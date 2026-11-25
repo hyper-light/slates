@@ -13278,7 +13278,8 @@ engine: the verdict, rebase, position mapping, the register).
 > object header (`<type> SP <decimal size> NUL`) as git does. A header longer than git's `MAX_HEADER_LEN` is refused,
 > and so is a non-canonical size; a pack-only type is refused by kind; the size is charged to the caller's admission
 > before any content is read. `object-format` maps both ways. An object is named in either format: SHA-1 with collision
-> detection (RustCrypto's `sha1-checked`, detection on and safe hash off as `git_SHA1DCInit`), which refuses git's own
+> detection (originally RustCrypto's `sha1-checked`; superseded in production by A-949's `slates_vcs::sha1dc` with
+> `sha1-checked` kept as the test oracle, detection on and safe hash off as `git_SHA1DCInit`), which refuses git's own
 > t0013 SHAttered vector by type and names its plain SHA-1 as git's refusal does; and SHA-256 through aws-lc-rs. Proven
 > against every object type and the empty blob as stock git 2.50.1 named them in a SHA-1 and a SHA-256 repository.
 >
@@ -14510,7 +14511,8 @@ signature verification).
 > escaped as `encodeextra` writes them), a flat manifest (`manifest`: sorted lines of a path, a lower-case node and an
 > `x` or `l` flag, refused where 7.2's C reader refuses), and a file revision (`filerev`: its metadata block apart from
 > its bytes, the copy 7.2's `renamed` reads, and the parents in the order 7.2 stores them). It computes each node
-> (`node`) as 7.2 does: the SHA-1 of the lower parent, the higher and the text, with sha1collisiondetection on, since
+> (`node`) as 7.2 does: the SHA-1 of the lower parent, the higher and the text, with sha1collisiondetection on
+> (`slates_vcs::sha1dc` since A-949, originally `sha1-checked`), since
 > 7.2's `hashutil.sha1` is sha1dc's wherever its C extension is built, so a known collision attack is refused
 > (`CollisionAttack`). Proven against every revision of one repository stock 7.2 stored (`crates/hg/fixtures/objects`:
 > each text from `hg debugdata`, each log from `hg debugindex --debug`, and what 7.2's own readers read; the command
@@ -43730,15 +43732,17 @@ Applied in the same change to:
   bytes that end before its NUL are not yet whole, and 32 bytes with no NUL are too long. The size is charged to the
   caller's admission before any content is read. Each refusal is typed and names where it stopped.
 - **The names.** SHA-1 through RustCrypto's `sha1-checked`, configured as git configures sha1dc (detection on, safe
-  hash off: `git_SHA1DCInit`). An input in which a block shows a known attack's disturbance is refused
-  (`CollisionAttack`) and named by its plain SHA-1, as `git_SHA1DCFinal`'s message names it. SHA-256 is hashed
-  through aws-lc-rs. `object-format`'s `sha1` and `sha256` map both ways, compared exactly as `hash_algo_by_name`
-  compares them.
+  hash off: `git_SHA1DCInit`). An input in which a
+  block shows a known attack's disturbance is refused (`CollisionAttack`) and named by its plain SHA-1, as
+  `git_SHA1DCFinal`'s message names it. SHA-256 is hashed through aws-lc-rs. `object-format`'s `sha1` and `sha256`
+  map both ways, compared exactly as `hash_algo_by_name` compares them.
 - **The dependency.** Main approved `sha1-checked` on three conditions, each checked here:
   - it is RustCrypto's (authors "RustCrypto Developers", repository RustCrypto/hashes);
   - it is pure Rust (`sha1`, `digest`, no C);
   - it refuses git's own t0013 vector: `t/t0013/shattered-1.pdf` at v2.50.1, SHA-256 `2bb787a7…`, byte-identical to
     the crate's own copy.
+  (Superseded in production by A-949's zero-`unsafe` `slates_vcs::sha1dc` paired with RustCrypto `sha1 0.11.0`;
+  `sha1-checked 0.10.0` remains a dev-dependency differential oracle.)
 - **Golden vectors.** `make-object-fixtures.sh` (run on the MacBook with git 2.50.1, Apple Git-155, 2026-11-19) makes
   one object of each type in a SHA-1 and a SHA-256 repository (a blob, a tree with a subtree, a commit, an annotated
   tag) and records each object's raw content and its name. Each name is computed by `git hash-object` from that content
@@ -43963,7 +43967,8 @@ refusals and piece 3), `crates/hg` (`changeset`, `manifest`, `filerev` and `node
   and refuses: `SHA1DCSetSafeHash(&(self->ctx), 0)` ("We don't want "safe" sha1s ... We just want to detect
   collisions") and, in `finalize`, `PyErr_SetString(PyExc_OverflowError, "sha1 collision attack detected")`
   (`mercurial/thirdparty/sha1dc/cext.c`, lines 36 and 83-84 of `mercurial-7.2.tar.gz`, SHA-256 `a250227e…`). So
-  aws-lc-rs would accept revisions 7.2 refuses. Nodes go through `sha1-checked`, configured as A-600 configures it for
+  aws-lc-rs would accept revisions 7.2 refuses. Nodes go through `sha1-checked` (superseded in production by A-949's
+  `slates_vcs::sha1dc`, with `sha1-checked` kept as the test oracle), configured as A-600 configures it for
   git (detection on, the safe hash off), and an attack is refused as `CollisionAttack`, named by its plain SHA-1.
 - **From the sources (`research/mercurial-server.md` §15).** 7.2's `changelog.py` (`changelogrevision`, `readfiles`,
   `add`, `encodeextra`, `decodeextra`, `_string_escape`, `_string_unescape`), `cext/manifest.c` (`find_lines`),
@@ -67692,3 +67697,83 @@ Applied in the same change to:
      - Add `static HEAP_TEST_HELD: AtomicBool` + panic-safe RAII `HeapTestGuard` (`compare_exchange(false, true, Acquire, Relaxed)` + `std::thread::yield_now()`, `Drop` releasing with `Release`, zero `Mutex`/`RwLock` per R2), acquired as the first statement in every `#[test]` in `text_cache_heap.rs` so local allocations drop before releasing the guard.
 - **Evidence.** Verified with `cargo fmt --all -- --check`, `cargo xtask check` (`structural`, `literals`, `unsafe` 0 new, `version`, `toolchain`, `capabilities` all ok), `cargo clippy --offline --workspace --all-targets -- -D warnings` (0 warnings), `slates-http --lib gzip::tests::` (`13/13`, including `a948_prefix_flushes_buffered_bytes_and_refuses_immediate_too_large` and `a948_one_byte_optional_headers_empty_members_and_mid_bomb_drop`), `slates-http-edge --lib` (`51/51`), `slates-http-edge --test reply_allocations` (`1/1`), `slates-git --lib http::` (`18/18`), `slates-merge --lib history::tests::` (`15/15`), `slates-store --test text_cache_heap -- --test-threads=8` (`8/8`, `1` ignored), `slates-server --lib vcs_http::git::tests::` (`32/32`, including exact `has_curl_send_header`, Windows-safe `assert_isolated_git_config_and_proxy_envs`, and live stock `git 2.56.1` gzip + chunked partial clones verifying all 6,000 working-tree files), `slates-server --lib vcs_http::tests::` (`17/17`), `slates-server --lib vcs_ssh::git::tests::` (`13/13`, pinning zero `room()`/`encode()`/`hold()` calls on standalone `0000` flushes), `slates-server --lib vcs_ssh::tests::` (`40/40`), `slates-server --lib vcs_store::upload::tests::` (`22/22`), `a_partial_clones_lazy_fetch_of_many_blobs_is_answered_over_the_daemons_edge` (`1/1`), `a_fetch_past_its_room_waits_for_more_and_is_answered_whole` (`1/1`), AND all saved repros/oracles exiting `0`: `run_gzip_parity.py --focus` (`base=Err(TooLarge { asked: 32795, left: 32768 })` == `head`, `0` prefix diffs) and full `run_gzip_parity.py` (`1586` valid-stream cases, `0` pre-EOF prefix diffs), `check_http_test_helpers.py` (`headers` 4/4 + `native-env`), `check_capacity_and_guard.py`, `stock_checkout.py` (6,000 files verified in both `gzip` and `chunked`), `repro_http_gunzip_budget_bypass` (`seat2_uncharged=32,768 B`, `single_16KiB_read=32,768 B` in `13 µs` release / `3,301 µs` debug), and `repro_ssh_flush_zero_room` (non-empty repo drained to `admittable == 0`: standalone `0000` exits `Some(0)`).
 - **Applied in the same change to:** `crates/http/src/{gzip.rs,tests/gzip.rs}`, `crates/http-edge/src/{connection.rs,tests/connection.rs}`, `crates/http-edge/tests/reply_allocations.rs`, `crates/server/src/{vcs_http.rs,vcs_http/{git.rs,git/upload.rs,tests/git.rs},vcs_ssh/{git.rs,tests/git.rs},vcs_store/upload.rs}`, `crates/merge/src/history.rs`, `crates/store/tests/text_cache_heap.rs`, `docs/wip/GAPS.md`, `docs/wip/SLATES_DESIGN.md`.
+
+### A-949 — Hardware-accelerated collision-detecting SHA-1 (`slates_vcs::sha1dc`: 8-lane SIMD UBC + RustCrypto `sha1` block compression) (2026-11-25; §4.17.2, §4.17.3; updates A-600, A-588)
+
+- **Design (`crates/vcs/src/sha1dc/`):**
+  - Replaces scalar `sha1-checked` on the production Git (`slates-git::object_name`) and Mercurial (`slates-hg::node`)
+    hashing paths with an in-house zero-`unsafe` Marc Stevens SHA-1DC implementation (`detect_collision = true`,
+    `safe_hash = false`, 100% parity with `git_SHA1DCInit` and Mercurial 7.2's `thirdparty/sha1dc/cext.c`).
+  - Splits each 64-byte block along the unavoidable bit-condition (UBC) boundary:
+    1. `ubc.rs` expands only `W[0..65]` (the highest word `ubc_check` reads is `W[64]`) eight blocks at a time in
+       8-lane `[u32; 8]` SOA arrays (`2 × u32x4` NEON/SSE registers) using table-driven Stage 1 filters followed by
+       guarded scalar Stage 2 refinement on surviving lanes. The 2,080-byte `OctetScratch` is allocated lazily inside
+       `Hasher::process_octets` only when `blocks.len() >= 8`, avoiding stack zero-fill on small commits, trees, and
+       blobs.
+    2. Contiguous zero-mask runs (measured `95.26%` of uniform random blocks, mean clean run ~20 blocks / ~1.3 KiB,
+       L1-hot) feed directly into `sha1::block_api::compress` (RustCrypto `sha1 0.11.0`, runtime dispatch to ARMv8
+       SHA crypto, x86 SHA-NI, or scalar fallback), paired under `#[cfg(miri)]` with canonical scalar
+       `recompress::compress_block` (identical signature, zero `unsafe`) because Miri does not emulate
+       `llvm.aarch64.crypto.sha1h`.
+    3. Only the measured `4.74%` of blocks with `ubc_mask != 0` run `recompress::compress_and_check`, capturing rounds
+       58 and 65 and executing Stevens's backward/forward recompression from four L1-resident shifted base tables
+       (`DM_1_0`, `DM_1_2`, `DM_2_0`, `DM_2_2`; 1.4 KiB vs 10 KiB) with compile-time-verified exact `[u32; 80]`
+       windows (`Dv::dm_words`).
+- **Measured evidence & rejected experiments (Apple M5 Max, 2026-11-25):**
+  - Uniform random block UBC hit rate: `4.74%` non-zero mask (`95.26%` fast-path clean blocks).
+  - Microbench `cargo run --release --offline -p slates-hg --example sha1_ab -- 64 5`:
+    - Initial Step 1 baseline (`c5d3d2cc3`): `714 → 1,363 MB/s` (`1.91×`).
+    - Post-remediation (with lazy `OctetScratch` and exact-length `dm_words`, 5 rounds under load): 240 KiB pieces
+      `1336 1368 1360 1348 1352 MB/s` (median `1,352 MB/s`, best `1,368 MB/s` vs `sha1-checked` `734 MB/s`, `1.84×`);
+      8 KiB pieces `1332 1328 1329 1311 1325 MB/s` (median `1,328 MB/s`, best `1,332 MB/s` vs `sha1-checked` `729 MB/s`,
+      `1.82×`).
+    - Small inputs (avoiding 2,080 B `OctetScratch` zero-fill): 128 B `231.7 ns/obj` (`553 MB/s`), 256 B `438.1 ns/obj`
+      (`584 MB/s`), 384 B `598.0 ns/obj` (`642 MB/s`); 8-lane SIMD crossover at 512 B `448.1 ns/obj` (`1,143 MB/s`),
+      1,024 B `789.4 ns/obj` (`1,297 MB/s`).
+  - Rejected designs kept on record: whole-object hardware-then-fallback (`> 99.999%` trigger probability on 80–150 KiB
+    manifests at `4.74%`/block); 4-lane `[u32; 4]` UBC (`924 MB/s`); `if`-branching Stage 1 (breaks LLVM SLP
+    auto-vectorization); raw NEON intrinsics without `unsafe` (`E0133`).
+- **A-600 dependency conditions, dependencies & upstream notices:**
+  - Evaluated against A-600's three conditions (`SLATES_DESIGN.md` A-600):
+    1. **RustCrypto's:** `sha1 0.11.0` (`authors = ["RustCrypto Developers"]`, repository `RustCrypto/hashes`,
+       `MIT OR Apache-2.0`);
+    2. **Pure Rust / zero `unsafe` in `slates`:** `sha1 0.11.0` (`default-features = false`, `build = false`, no C, no
+       `std`, no OID tables) paired with zero-`unsafe` `slates_vcs::sha1dc` (`unsafe-budget.toml` unchanged);
+    3. **Refuses Git `t0013` & Hg `sha1dc` collisions:** `slates_vcs::sha1dc` refuses both Git `t0013` and Mercurial
+       `sha1dc` SHAttered collision vectors (including `>= 512`-byte inputs driving the 8-lane SIMD path) while naming
+       the shared plain SHA-1 digest, and matches both `sha1-checked 0.10.0` (retained as dev-dependency oracle in
+       `slates-vcs` and `slates-hg`) and the in-tree 32-DV reference oracle (`crates/vcs/src/sha1dc/oracle.rs`)
+       bit-for-bit.
+  - Workspace lockfile additions: `sha1 0.11.0`, `digest 0.11.3`, `block-buffer 0.12.1`, `crypto-common 0.2.2`,
+    `hybrid-array 0.4.15` (`cpufeatures 0.3.1` was already present in `Cargo.lock` and is reused by `sha1 0.11.0`).
+  - Verbatim Marc Stevens & Dan Shumow (2017) MIT copyright and permission notice (`cr-marcstevens/sha1collisiondetection`)
+    and verbatim RustCrypto `sha1 0.11.0` `LICENSE-MIT` bundled in `NOTICE` and embedded in the `slates` executable via
+    `slates version --licenses` (`crates/cli/src/main.rs`) so single-binary release recipients receive both required
+    notices; Stevens & Shumow MIT notice also in `crates/vcs/src/sha1dc/{mod,ubc,recompress,oracle}.rs`, and RustCrypto
+    `sha1-checked 0.10.0` MIT/Apache-2.0 attribution in `NOTICE` and `crates/vcs/src/sha1dc/oracle.rs`.
+- **Verification:**
+  - `cargo test --offline -p slates-vcs --lib sha1dc`: 10/10 passing, covering all 32 `DVS[0..32]` `dm[80]` and
+    `T58`/`T65` entries against `oracle::SHA1_DVS`, full `recompress::compress_and_check` 32-DV dispatch observation
+    against `oracle::reference_dv_candidate` (mutation-checked against skipping 31/32 DVs and routing `T58` to
+    `state_65`), end-to-end public `Hasher -> process_triggered -> compress_and_check` seam observation across odd chunk
+    splits covering all 32 DV bits non-vacuously (`distinct_bits == u32::MAX`; mutation-checked against dropping
+    `DV_II_56_0` and restricting to `DV_II_52_0` at `process_triggered`), full `check_one`/`check_octet` vs
+    `oracle::ubc_check` across structured edge blocks (`0x00`, `0xff`, 1,024 single-bit blocks) and seeded random blocks
+    with all 32 mask bits non-vacuously observed (`seen == u32::MAX`; mutation-checked by dropping `DV_I_43_0`),
+    unperturbed `recompress_58`/`recompress_65` and Miri scalar `compress_block` parity, SHAttered-1/2 prefixes and
+    `>= 512`-byte extensions (`576 B`, `1,024 B`) driving `process_octets` (`octet_batches >= 1`), and proptest chunk
+    splits against `sha1-checked`.
+  - `cargo test --offline --locked -p slates-git --lib object_name`: 9/9 (`Hasher::{raw,object,name,finish}` and
+    `name_of` run inline 96-byte `slates_vcs::sha1dc::Hasher` with zero heap allocation); `cargo test --offline --locked -p slates-git --lib unpack::`: 25/25;
+    `cargo test --offline --locked -p slates-hg --lib node`: 22/22; `cargo test --offline --locked -p slates-hg --lib push::`: 99/99;
+    `cargo test --offline --locked -p slates-cli --bin slates licenses`: 3/3 and
+    `cargo test --offline --locked -p slates-cli --test cli the_binary_names_its_version`: 1/1 (verifying `slates version`,
+    byte-for-byte `slates version --licenses == NOTICE`, and exit-2 usage refusal on extra args and on `--licenses`
+    passed to `volume list`, `oci-check`, and `oci-runtime`).
+  - `slates-hg/examples/sha1_ab.rs` handles `CollisionAttack` explicitly instead of panicking on `.unwrap()` and builds cleanly (`cargo check --offline --locked -p slates-hg --example sha1_ab`).
+- **Applied in the same change to:** `Cargo.toml`, `Cargo.lock`, `NOTICE`,
+  `crates/vcs/{Cargo.toml,src/{lib.rs,sha1dc/{mod,ubc,recompress,oracle,tests}.rs}}`,
+  `crates/git/{Cargo.toml,src/object_name.rs}`,
+  `crates/hg/{Cargo.toml,src/{node.rs,push/intake_batch.rs},examples/sha1_ab.rs}`,
+  `crates/cli/{src/{args,main}.rs,tests/cli.rs}`,
+  `docs/cli.md`, `docs/wip/{SLATES_DESIGN.md,GAPS.md}`.

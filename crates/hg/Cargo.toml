@@ -15,10 +15,7 @@ description = "Mercurial's exchange formats and objects (§4.17.3, A-514, A-545,
 bzip2 = { workspace = true }
 flate2 = { workspace = true }
 zstd = { workspace = true }
-# The SHA-1 of a Mercurial node with collision detection, as 7.2's sha1dc computes it (A-588): the workspace's port of
-# sha1collisiondetection, which git's object names use (A-600; the workspace manifest says why this crate).
-sha1-checked = { workspace = true }
-# The shared object store's tables, which hold the repository's index (A-588 part 2, A-581).
+# The shared object store's tables and hardware-accelerated SHA-1DC (`slates_vcs::sha1dc`, A-949).
 slates-vcs = { workspace = true }
 # The merge engine a push becomes a work in (§4.17.1 shared piece 4, A-618): a push's trees, laid out from its flat
 # manifests, read by its builder (A-641 part 2), as slates-git's store is.
@@ -34,9 +31,15 @@ slates-mem = { workspace = true }
 proptest = { workspace = true }
 # The changeset A/B example (examples/changeset_ab.rs): a landed log's segments in LZ4.
 lz4_flex = { workspace = true }
-# The node-hash A/B example (examples/sha1_ab.rs): hardware SHA-1 beside the collision-detecting one the node check uses.
+# The node-hash A/B example (examples/sha1_ab.rs) and differential oracle: AWS-LC hardware SHA-1 and previous
+# `sha1-checked` baseline beside `node.rs`'s `slates_vcs::sha1dc` (A-949).
 aws-lc-rs = { workspace = true }
 sha1-checked = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# Direct stdout writes in `examples/sha1_ab.rs` through borrowed fd 1 without duplicating the descriptor or
+# suppressing `EBADF` on read-only stdout (A-949).
+rustix = { workspace = true }
 
 [lints]
 workspace = true

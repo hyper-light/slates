@@ -22,7 +22,7 @@ pub(crate) const USAGE: &str = "usage: slates [--instance NAME] <command>
            [--vcs-svn ADDRESS]                                 either role: serve svn:// (cleartext) at ADDRESS; loopback
                                                                alone unless --fleet
   profile  [--quick] [--json]                      measure and print the machine profile
-  version                                          print this binary's version (`slates VERSION`)
+  version  [--licenses]                            print this binary's version (`slates VERSION`), or third-party notices
   mcp [--instance NAME] [--http PORT]               serve the MCP tools (stdio, or loopback HTTP)
 
   volume create NAME (--bounded SIZE | --dynamic MAX) [--fold] [--locked] [--base DIR] [--json]
@@ -825,8 +825,11 @@ pub(crate) enum Command {
   Daemon(ProcessOptions),
   /// The profile.
   Profile(ProfileOptions),
-  /// The binary's version.
-  Version,
+  /// The binary's version, or bundled third-party software notices (`--licenses`).
+  Version {
+    /// Print bundled third-party software notices (`NOTICE`) instead of the version line.
+    licenses: bool,
+  },
   /// The MCP server (stdio, or Streamable HTTP on a loopback port).
   Mcp(McpOptions),
   /// A client verb.
@@ -920,6 +923,7 @@ const SWITCHES: &[&str] = &[
   "--apparmor-profile",
   "--hold",
   "--replace",
+  "--licenses",
 ];
 
 /// Takes the untouched command after `--` (`exec` and `run` share this boundary).
@@ -2215,7 +2219,7 @@ fn parse_on(arguments: &[String], hand_off: HandOffKind) -> Result<Command, Pars
     return Ok(command);
   }
   match words.as_slice() {
-    [] => Err(ParseError::Help),
+    [] => taken.only(&NONE).and(Err(ParseError::Help)),
     ["anchor" | "daemon"] => {
       taken.only(&Spec {
         values: &[
@@ -2247,6 +2251,7 @@ fn parse_on(arguments: &[String], hand_off: HandOffKind) -> Result<Command, Pars
       })
     }
     ["oci-check", source, mount_id, device] => {
+      taken.only(&NONE)?;
       let number = |what: &'static str, text: &str| {
         text.parse::<u64>().map_err(|e| ParseError::BadValue {
           what,
@@ -2259,10 +2264,18 @@ fn parse_on(arguments: &[String], hand_off: HandOffKind) -> Result<Command, Pars
         device: number("DEVICE", device)?,
       }))
     }
-    ["oci-runtime", runtime] => Ok(Command::OciRuntime((*runtime).to_owned())),
-    ["version"] => {
+    ["oci-runtime", runtime] => {
       taken.only(&NONE)?;
-      Ok(Command::Version)
+      Ok(Command::OciRuntime((*runtime).to_owned()))
+    }
+    ["version"] => {
+      taken.only(&Spec {
+        values: &[],
+        switches: &["--licenses"],
+      })?;
+      Ok(Command::Version {
+        licenses: taken.switch("--licenses"),
+      })
     }
     ["profile"] => {
       taken.only(&Spec {
@@ -4557,6 +4570,85 @@ mod tests {
       ),
     ] {
       assert_eq!(refusal(&line), expected, "{line}");
+    }
+  }
+
+  /// A-949. Do: parse `version`, `version --licenses`, `version extra`, `version --licenses=yes`, and `--licenses`
+  /// on unrelated verbs (`volume list`, `oci-check`, `oci-runtime`). Expect: `licenses` false by default, true with
+  /// `--licenses`, extra words and inline values refused as usage, and `--licenses` refused on unrelated verbs.
+  #[test]
+  fn version_accepts_optional_licenses_switch_and_refuses_misuse() {
+    assert_eq!(
+      parse(&args("version")),
+      Ok(Command::Version { licenses: false })
+    );
+    assert_eq!(
+      parse(&args("version --licenses")),
+      Ok(Command::Version { licenses: true })
+    );
+    assert_eq!(
+      parse(&args("version extra")),
+      Err(ParseError::Extra("extra".into()))
+    );
+    assert_eq!(
+      parse(&args("version --licenses=yes")),
+      Err(ParseError::BadValue {
+        what: "switch",
+        reason: "`--licenses` takes no value".into(),
+      })
+    );
+    for line in [
+      "volume list --licenses",
+      "oci-check /nonexistent 0 0 --licenses",
+      "oci-runtime docker --licenses",
+    ] {
+      assert_eq!(
+        parse(&args(line)),
+        Err(ParseError::UnknownFlag("--licenses".into())),
+        "{line}"
+      );
+    }
+  }
+
+  /// A-949. Do: parse bare `--licenses` (and `--instance demo --licenses`) with no verb, `version --licenses`, and
+  /// empty / `--help` invocations. Expect: bare `--licenses` refused as usage (`UnknownFlag`, exit 2), `version
+  /// --licenses` accepted, and empty / `--help` still returning `ParseError::Help`.
+  #[test]
+  fn bare_licenses_refuses_without_version_verb() {
+    for line in ["--licenses", "--instance demo --licenses"] {
+      assert_eq!(
+        parse(&args(line)),
+        Err(ParseError::UnknownFlag("--licenses".into())),
+        "{line}"
+      );
+    }
+    assert_eq!(
+      parse(&args("version --licenses")),
+      Ok(Command::Version { licenses: true })
+    );
+    assert_eq!(parse(&[]), Err(ParseError::Help));
+    assert_eq!(parse(&args("--help")), Err(ParseError::Help));
+  }
+
+  /// A-949. Do: parse `oci-check` and `oci-runtime` with `--licenses`, both with and without positional arguments.
+  /// Expect: every invocation refused as usage rather than succeeding or returning `ParseError::Help`.
+  #[test]
+  fn oci_verbs_refuse_licenses_switch() {
+    for line in [
+      "oci-check /nonexistent 0 0 --licenses",
+      "oci-runtime docker --licenses",
+    ] {
+      assert_eq!(
+        parse(&args(line)),
+        Err(ParseError::UnknownFlag("--licenses".into())),
+        "{line}"
+      );
+    }
+    for line in ["oci-check --licenses", "oci-runtime --licenses"] {
+      assert!(
+        !matches!(parse(&args(line)), Ok(_) | Err(ParseError::Help)),
+        "{line} must refuse as usage, not help"
+      );
     }
   }
 }
