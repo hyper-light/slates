@@ -375,6 +375,8 @@ async fn derive_bringing_back(
   brought: &mut super::read_through::BroughtBack,
   driver: Driver,
 ) {
+  // The window the last bring-back put back, pinned until the next turn has read it (`read_through::Reading`).
+  let mut reading = super::read_through::Reading::default();
   loop {
     let step = crate::state::with_state_counted(|state| {
       if driver == Driver::Behind
@@ -391,13 +393,15 @@ async fn derive_bringing_back(
       Some(turn_as(state, id, driver))
     })
     .flatten();
+    reading.read();
     match step {
       Some(Turned::More) => slates_rt::futures::yield_now().await,
-      // A window brought back, turned again; one that brought nothing back (back already, or refused) would only meet the
-      // same miss again, so the derivation stops there as a refused one does.
+      // A window brought back, turned again, held for that turn's read; one that brought nothing back (back already, or
+      // refused) would only meet the same miss again, so the derivation stops there as a refused one does.
       Some(Turned::Waiting(waited)) => {
-        if brought.keep(&super::read_through::bring_back_window(waited).await) == 0 {
-          return;
+        match brought.keep(super::read_through::bring_back_window(waited).await) {
+          Ok(held) if held.holds() => reading.hold(held),
+          _ => return,
         }
       }
       Some(Turned::Idle) | None => return,

@@ -336,6 +336,9 @@ pub(crate) mod returned {
     /// The frees of `crate::counting::LARGE_BYTES` or more an import batch's measure steps made on the thread (A-920:
     /// none, since the commit's state goes to the reaper whole).
     pub(crate) measure_large_frees: u64,
+    /// The frees of `crate::counting::LARGE_BYTES` or more a landing's apply made on the thread letting a version's run
+    /// and step go (A-920: none, since they go to the reaper whole).
+    pub(crate) apply_large_frees: u64,
   }
 
   std::thread_local! {
@@ -347,8 +350,19 @@ pub(crate) mod returned {
         slowest: (0, 0),
         prepare_large_frees: 0,
         measure_large_frees: 0,
+        apply_large_frees: 0,
       })
     };
+  }
+
+  /// A landing's apply that made `large` frees of `crate::counting::LARGE_BYTES` or more letting a version's run and step
+  /// go.
+  pub(crate) fn let_go(large: u64) {
+    RETURNED.with(|kept| {
+      let mut now = kept.get();
+      now.apply_large_frees = now.apply_large_frees.saturating_add(large);
+      kept.set(now);
+    });
   }
 
   /// An import batch's measure step that made `large` frees of `crate::counting::LARGE_BYTES` or more.

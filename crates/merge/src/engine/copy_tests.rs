@@ -3068,6 +3068,15 @@ proptest! {
         super::publish_tests::content_bytes_read(&staged),
         super::publish_tests::content_bytes_read(&serial)
       );
+      // Every chunk's holds the serial twin's, as a multiset (the two allocate slots in their own orders): a layered
+      // anchor's layers hold their chunks outside any value, so the recount from the values' pieces is not this
+      // history's guard.
+      let counts = |green: &Green| {
+        let mut counts: Vec<usize> = green.chunks.holds().into_values().collect();
+        counts.sort_unstable();
+        counts
+      };
+      prop_assert_eq!(counts(&staged), counts(&serial));
     }
   }
 
@@ -3084,4 +3093,72 @@ proptest! {
       }
     }
   }
+}
+
+/// A-752 part 3c Unit A's layered re-anchor under a stage (main 01a20182's ruling L2 of 2026-11-28 05:16), one scene
+/// driven both ways: every path made, `a`'s latest value its anchor whole, then a byte of `a` overwritten in place, staged. `readers`: a reader looking between every two steps (the stage spread over turns),
+/// or none (driven in one call). `publish`: published, or given up at its end. Expect the layered route taken under the
+/// stage (non-vacuous), the published content history's values' bytes read through the chunks as before until the
+/// publish, and after it the serial twin's bytes; given up, the history and every chunk's holds as before.
+fn layered_under_a_stage(readers: bool, publish: bool) -> Result<(), String> {
+  let (mut serial, mut staged) = (overwritten(&[]), overwritten(&[]));
+  let before = super::publish_tests::content_history_held(&staged);
+  let holds = staged.chunks.holds();
+  let edit = || overwrites(&[(0, 3, b'X')]);
+  let inc = edit().at(2, staged.head());
+  let Judgment::Accepted(held) = staged.judge(&inc) else {
+    return Err("the overwrite was not accepted".to_owned());
+  };
+  let layered_before = staged.staged_layered;
+  let mut staging = staged.begin_staging(held);
+  loop {
+    let stepped = staged.staging_step(&mut staging, &mut || true);
+    if readers && super::publish_tests::content_history_held(&staged) != before {
+      return Err(format!(
+        "a reader saw the stage's content history at unit {}",
+        staging.units()
+      ));
+    }
+    if let super::StagingStep::Staged = stepped {
+      break;
+    }
+  }
+  if !publish {
+    staged.abandon_staging(staging);
+    if super::publish_tests::content_history_held(&staged) != before
+      || staged.chunks.holds() != holds
+    {
+      return Err(
+        "a layered stage given up left the history or a chunk's holds changed".to_owned(),
+      );
+    }
+    return Ok(());
+  }
+  staged.publish(staging).ok_or("not published")?;
+  if staged.staged_layered <= layered_before {
+    return Err("no layered re-anchor was taken under the stage".to_owned());
+  }
+  accept(&mut serial, &edit(), 2);
+  let (staged_read, serial_read) = (
+    super::publish_tests::content_bytes_read(&staged),
+    super::publish_tests::content_bytes_read(&serial),
+  );
+  if staged_read != serial_read {
+    return Err(format!(
+      "published {staged_read} against the serial twin's {serial_read}"
+    ));
+  }
+  Ok(())
+}
+
+#[test]
+fn a_layered_re_anchor_under_a_stage_driven_in_one_call_reads_as_the_serial_twins() {
+  layered_under_a_stage(false, true).unwrap();
+  layered_under_a_stage(false, false).unwrap();
+}
+
+#[test]
+fn a_layered_re_anchor_under_a_stage_spread_over_turns_is_unseen_and_given_up_whole() {
+  layered_under_a_stage(true, true).unwrap();
+  layered_under_a_stage(true, false).unwrap();
 }

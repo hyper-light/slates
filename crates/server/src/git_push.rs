@@ -290,6 +290,9 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   /// ([`ReceivePack::take_waited`]; B1's second cause under load, main's lines of agents/w-git-b1-debug: on the
   /// repository's one slot, a derivation's turn cleared the note before the push's driver looked).
   waits: slates_git::away::Waits,
+  /// The window its driver brought back for its next step ([`ReceivePack::bring_back_waited`]), pinned until that step
+  /// has read it (`vcs_store::read_through::Reading`): let go as the step after it is taken.
+  reading: core::cell::Cell<crate::vcs_store::read_through::Reading>,
   /// The buffer its intake's queue copies a call's objects into, kept from call to call so no object makes a buffer of
   /// its own (`slates_git::unpack::Queued`; main 01a20182's ruling of 2026-11-28 01:23): at most one call's objects'
   /// room, which their holds charge while queued.
@@ -589,9 +592,19 @@ impl<P> ReceivePack<P> {
   }
 
   /// The let-go window the push's last step met, taken: what its driver brings back before the next step
-  /// (`vcs_store::upload::brought_back_own`). None where the step met none.
+  /// (`vcs_store::upload::brought_back_own`). None where the step met none. The window held for that step's read, if
+  /// any, is let go: the step has run.
   pub(crate) fn take_waited(&self) -> Option<slates_git::store::packed::Waited> {
+    drop(self.reading.take());
     self.waits.take()
+  }
+
+  /// Brings back the let-go window the push's last step met ([`ReceivePack::take_waited`]), held for its next step's
+  /// read (`vcs_store::read_through::Reading`), as its driver does between steps.
+  pub(crate) async fn bring_back_waited(&self) {
+    let waited = self.take_waited();
+    let held = crate::vcs_store::upload::brought_back_own(waited).await;
+    self.reading.set(held.unwrap_or_default());
   }
 
   /// Whether the client asked its answer multiplexed (`side-band-64k`), once its request is read: kept after the session
@@ -666,6 +679,7 @@ impl<P> ReceivePack<P> {
       unadmitted: None,
       refusal_names: None,
       waits: slates_git::away::Waits::default(),
+      reading: core::cell::Cell::default(),
       queue_bytes: Vec::new(),
       #[cfg(unix)]
       presenter,

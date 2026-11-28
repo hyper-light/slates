@@ -235,6 +235,22 @@ impl Source {
   }
 }
 
+/// A chunk table's byte counters (A-752 part 3c U9): what a stage keeps of its own while it runs, so a reader between its
+/// steps reads the published bytes ([`Chunks::swap_counters`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChunkCounters {
+  bytes: usize,
+  named: usize,
+  entries: usize,
+}
+
+impl ChunkCounters {
+  /// The bytes the live chunks hold, owned or named, and the layers' entries ([`Chunks::bytes`]).
+  pub(crate) fn bytes(&self) -> usize {
+    self.bytes.saturating_add(self.entries)
+  }
+}
+
 /// The arena of immutable chunks a green's history values share (module docs).
 #[derive(Debug, Default)]
 pub(crate) struct Chunks {
@@ -275,6 +291,23 @@ impl Chunks {
   /// The bytes the live chunks hold, owned or named, and the layers' entries.
   pub(crate) fn bytes(&self) -> usize {
     self.bytes.saturating_add(self.entries)
+  }
+
+  /// Exchanges this table's byte counters with `counters` (A-752 part 3c U9): a stage's in place for its step, the
+  /// published back after it. Twice is none.
+  pub(crate) fn swap_counters(&mut self, counters: &mut ChunkCounters) {
+    std::mem::swap(&mut self.bytes, &mut counters.bytes);
+    std::mem::swap(&mut self.named, &mut counters.named);
+    std::mem::swap(&mut self.entries, &mut counters.entries);
+  }
+
+  /// This table's byte counters, copied: where a stage's begin.
+  pub(crate) fn counters(&self) -> ChunkCounters {
+    ChunkCounters {
+      bytes: self.bytes,
+      named: self.named,
+      entries: self.entries,
+    }
   }
 
   /// The bytes the live chunks own: what the history copied (A-728: none for a value stored whole).
@@ -740,6 +773,8 @@ pub(crate) struct Reanchored {
   pub(crate) bytes_cut: usize,
   /// The values the re-anchor walked: the path's history (A-803's measure of what a change costs as history grows).
   pub(crate) values: usize,
+  /// Whether it took the layered route ([`overlay`]): a staged one's non-vacuity count (A-752 part 3c Unit A).
+  pub(crate) layered: bool,
 }
 
 /// A run of the bytes the engine's `apply` writes ([`Value::applied_runs`]): a run of the value it keeps, or bytes of the
@@ -1314,18 +1349,64 @@ impl Value {
 /// whose pieces then outweigh its bytes is stored whole. The new latest value names the new block whole, one holder of
 /// it taken. `None`, with nothing changed, when the ops do not reproduce the new block from the latest or keep none of
 /// it: the caller then names the new block whole and the history keeps the earlier one, as for a whole replace.
+/// A layered re-anchor's repoint held to its stage's publish (A-752 part 3c Unit A, main 01a20182's ruling L2 of
+/// 2026-11-28 05:16): the anchor chunk, its new block and length, the layer the re-anchor made on it and that layer's
+/// start offsets. Until the publish the anchor names its old block, so every published value naming it reads as before
+/// (the new layer gives the bytes the old block holds); [`apply_repoint`] names the new block at the publish, and
+/// [`drop_repoint`] takes the layer back at a refusal.
+#[derive(Debug)]
+pub(crate) struct Repoint {
+  anchor: usize,
+  block: Block,
+  len: usize,
+  number: u32,
+  starts: Vec<usize>,
+}
+
+/// Names `repoint`'s new block on its anchor and lets the old one go: a staged layered re-anchor published.
+pub(crate) fn apply_repoint(chunks: &mut Chunks, blocks: &mut Blocks, repoint: Repoint) {
+  if let Some(Some((source, _))) = chunks.slots.get_mut(repoint.anchor) {
+    let previous = std::mem::replace(
+      source,
+      Source::Block {
+        block: repoint.block,
+        len: repoint.len,
+      },
+    );
+    previous.let_go(blocks);
+  }
+}
+
+/// Takes `repoint`'s layer off its anchor and lets its new block go: a staged layered re-anchor refused. The anchor
+/// names its old block still; the layer's chunk is released once a range, as each range retained it.
+pub(crate) fn drop_repoint(chunks: &mut Chunks, blocks: &mut Blocks, repoint: Repoint) {
+  let mut gone = Vec::new();
+  if let Some(layers) = chunks.layers.get_mut(&repoint.anchor) {
+    layers.by_number.remove(&repoint.number);
+    for start in &repoint.starts {
+      if let Some(layer) = layers.by_start.remove(&(*start, repoint.number)) {
+        gone.push(layer.chunk);
+      }
+    }
+  }
+  for chunk in gone {
+    chunks.entries = chunks.entries.saturating_sub(LAYER_BYTES);
+    chunks.release(chunk, blocks);
+  }
+  blocks.release(repoint.block);
+}
+
 pub(crate) fn reanchor(
   mut values: Vec<&mut Value>,
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
-  layered: bool,
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
-  // `layered`: whether this history's anchor is its own to repoint, never while a stage's copies share it with the
-  // published values (A-752 part 3c U8).
-  if layered
-    && layered_allowed()
-    && let Some(overlaid) = overlay(&mut values, chunks, blocks, (block, ops))
+  // `repoints`: where the stage holds a layered re-anchor's repoint to its publish, so the published values naming the
+  // anchor read as before until then (A-752 part 3c Unit A, ruling L2).
+  if layered_allowed()
+    && let Some(overlaid) = overlay(&mut values, chunks, blocks, (block, ops), repoints)
   {
     return Some(overlaid);
   }
@@ -1388,6 +1469,7 @@ pub(crate) fn reanchor(
   let latest_after = values.last().map_or(0, |value| value.list_bytes());
   let walked = values.len();
   Some(Reanchored {
+    layered: false,
     values: walked,
     value: latest_value,
     lists: (lists_before, lists_after),
@@ -1437,6 +1519,7 @@ fn overlay(
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
   let latest = values.last()?;
   let latest_list = latest.list_bytes();
@@ -1514,12 +1597,17 @@ fn overlay(
   {
     piece.epoch = number;
   }
-  // The anchor names the new block; the old one is let go (its overwritten bytes are the layer's).
+  // The anchor names the new block and the old one is let go (its overwritten bytes are the layer's) at the stage's
+  // publish (A-752 part 3c Unit A), the published values naming the anchor reading it as before until then.
   blocks.hold(block);
-  if let Some(Some((source, _))) = chunks.slots.get_mut(anchor) {
-    let previous = std::mem::replace(source, Source::Block { block, len });
-    previous.let_go(blocks);
-  }
+  let repoint = Repoint {
+    anchor,
+    block,
+    len,
+    number,
+    starts: ranges.iter().map(|(start, _)| *start).collect(),
+  };
+  repoints.push(repoint);
   let mut value = Value {
     pieces: Vec::new(),
     len: 0,
@@ -1541,6 +1629,7 @@ fn overlay(
     blocks_cut: 1,
     bytes_cut: copied,
     values: 1,
+    layered: true,
   })
 }
 
@@ -1847,13 +1936,18 @@ mod tests {
       latest.supersede();
     }
     let block = files.block_of("f").unwrap();
+    // Published at once: no reader stands between this test's re-anchor and its repoint.
+    let mut repoints = Vec::new();
     let anchored = reanchor(
       values.iter_mut().collect(),
       chunks,
       files.blocks_mut(),
       (block, ops),
-      true,
+      &mut repoints,
     );
+    for repoint in repoints {
+      apply_repoint(chunks, files.blocks_mut(), repoint);
+    }
     let (value, anchored) = match anchored {
       Some(done) => (done.value, true),
       None => {

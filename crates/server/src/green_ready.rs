@@ -548,6 +548,8 @@ async fn materialize_bringing_back(
 ) {
   let mut past: Option<(u64, u64)> = None;
   let mut held = None;
+  // The window the last bring-back put back, pinned until the next turn has read it (`read_through::Reading`).
+  let mut reading = crate::vcs_store::read_through::Reading::default();
   loop {
     let step = crate::state::with_state(|state| {
       if let Some(refused) = past {
@@ -564,6 +566,7 @@ async fn materialize_bringing_back(
         }
       }
     });
+    reading.read();
     match step {
       Some(Step::Yield) => {
         if held.is_none() {
@@ -578,10 +581,9 @@ async fn materialize_bringing_back(
       // The window the build stopped at brought back (bounded by its patience, `read_through::PATIENCE_NS`), then the
       // unit taken again; refused, the build is: a window that cannot come back is never read again in a loop.
       Some(Step::BringBack(waited)) => {
-        let back = crate::vcs_store::read_through::bring_back_window(waited).await;
-        brought.keep(&back);
-        match back {
-          Ok(_) => {
+        match brought.keep(crate::vcs_store::read_through::bring_back_window(waited).await) {
+          Ok(held) => {
+            reading.hold(held);
             let _ = crate::state::with_state(|state| state.count(MATERIALIZE_BROUGHT_BACK, 1));
           }
           Err(refused) => {
@@ -614,22 +616,17 @@ async fn materialize_bringing_back(
 }
 
 /// `ask`'s texts, `answered` by the node's changeset store, brought back into repository `repository`'s content store
-/// (`hg_push::text_brought_back`), each counted [`MATERIALIZE_TEXTS_ASKED`] and the ask [`MATERIALIZE_TEXT_ASKS`]; none
-/// where the store answered no text, or one would not come back.
+/// (`hg_push::files_brought_back`), each counted [`MATERIALIZE_TEXTS_ASKED`] and the ask [`MATERIALIZE_TEXT_ASKS`];
+/// none where the store answered no text, or one would not come back.
 fn texts_brought(
   state: &mut ShardState,
   repository: RepositoryId,
   ask: slates_hg::push::held::FilesAsk,
   answered: bool,
 ) -> Option<()> {
-  let given = answered
-    .then(|| ask.taken())
-    .filter(|given| !given.is_empty())?;
+  let brought = crate::repository::hg_push::files_brought_back(state, repository, (ask, answered))?;
   state.count(MATERIALIZE_TEXT_ASKS, 1);
-  for text in given {
-    crate::repository::hg_push::text_brought_back(state, (repository, None), text)?;
-    state.count(MATERIALIZE_TEXTS_ASKED, 1);
-  }
+  state.count(MATERIALIZE_TEXTS_ASKED, brought);
   Some(())
 }
 
@@ -731,7 +728,10 @@ fn turn(state: &mut ShardState, green: DbVolumeId) -> Turned {
         .and_then(|(content, store)| {
           layout.waited_batch(&building, (&store.index, content), (batch, most))
         })
-        .map(|ask| Turned::Asked(ask, repository))
+        .map(|(ask, batched)| {
+          crate::repository::hg_push::batch_noted(state, batched);
+          Turned::Asked(ask, repository)
+        })
     }
     _ => None,
   };

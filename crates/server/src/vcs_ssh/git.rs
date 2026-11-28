@@ -175,17 +175,22 @@ impl<L: StoreLender> UploadCommand<L> {
   /// none brought back between ends the retries, the refusal answered.
   async fn serve(&mut self, asked: Option<&[u8]>) -> Result<(), Refused> {
     let mut last = None;
+    // The window the last bring-back put back, pinned until the answer made again has read it.
+    let mut reading = crate::vcs_store::read_through::Reading::default();
     loop {
       let away = match asked {
         None => self.serve_once(Asked::Advertise)?,
         Some(request) => self.serve_once(Asked::Request(request))?,
       };
-      match away {
-        Some(waited) if last != Some(waited) && self.lender.bring_back(waited).await => {
-          last = Some(waited)
-        }
-        _ => return Ok(()),
-      }
+      reading.read();
+      let Some(waited) = away.filter(|waited| last != Some(*waited)) else {
+        return Ok(());
+      };
+      let Some(held) = self.lender.bring_back(waited).await else {
+        return Ok(());
+      };
+      reading.hold(held);
+      last = Some(waited);
     }
   }
 
@@ -199,13 +204,16 @@ impl<L: StoreLender> UploadCommand<L> {
     let Some(made) = self.answer.as_mut() else {
       return Ok(());
     };
-    if self.last_away == Some(waited)
-      || self.generation.is_none()
-      || !self.lender.bring_back(waited).await
-    {
+    // The window brought back, pinned until the answer made again below has read it.
+    let brought = if self.last_away == Some(waited) || self.generation.is_none() {
+      None
+    } else {
+      self.lender.bring_back(waited).await
+    };
+    let Some(_reading) = brought else {
       made.give_up();
       return Ok(());
-    }
+    };
     self.last_away = Some(waited);
     let skip = made.written();
     let mut again_room = Admission::new(self.admitted);
