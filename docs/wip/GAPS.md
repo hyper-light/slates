@@ -1209,7 +1209,12 @@
 > (`t_goal93_a_large_landed_packs_let_go_is_sliced_within_the_step_quantum_never_one_walk`: 131 windows in 132 slices,
 > none within the owing step, each slice past the quantum one window, counted; before, all 34 MB in the step). On a
 > debug audit shard one window's let-go (about 25 µs) outlasts the 8 µs quantum, so every slice there is one window
-> past it.
+> past it. A slice also ends once it has freed its byte budget (`copy_slice_bytes`, main's 57k of 2026-11-27 19:00);
+> the tests judged the quantum alone, so a loaded machine's slower measured memcpy rate failed them ("a slice ended
+> before its quantum with windows left", main's suite at load 75 to 110, 2026-11-28). Each slice's trace now records its
+> budget and what it freed, and its end is judged by both rules (w-git, 2026-11-28):
+> `t_goal93_a_let_go_slice_ends_at_its_byte_budget_as_at_its_quantum` (the budget held under one window), red with the
+> quantum-alone rule (a one-window slice ended at 6.9 µs of a 22.3 µs quantum, its 191,400 B budget spent).
 > **LIFTED (w-git, 2026-11-22, on main 01a20182's word; put back above):** `vcs_store::commit` lets a landed push's pack go again, or
 > owes it to the push's end or the repository's idle give-back, with each gate on main: w-git's fetch-side readers
 > (A-864) and a push's readers, (b) its thin bases through `IndexedObjects::away` and (c) its policy and signature reads;
@@ -16163,6 +16168,16 @@ four liveness windows. Now `Peer::ended` reads until the close itself (`read_unt
 A-745's patient reads do: the SSH edge's phase waits close a stuck session, so a stuck server still ends it, and the seat
 tests count their reaps beside. Red: `a_connection_closed_past_the_clients_patience_is_seen_ended`, a fixed patience
 judging a connection closed three timeouts later not ended, the end itself seen.
+The hg helpers (`hg_unbundle`, `hg_command`) still read at a fixed patience through `typed_exchange`, and two pushes
+failed there at load 75 to 110 (main's suite on 00afe14bc, 2026-11-28: `a_fresh_repositorys_first_push_…`,
+`a_mercurial_push_is_admitted_its_known_need_…`, `WouldBlock` at `daemon_edge.rs:676`). Main's ruling of 10:49
+(w-git, w-hg being blocked): `typed_exchange` reads through `PatientSocket`, `typed_exchange_within` kept for a test
+whose own bound is what it asks; "taken at once" held by count (`vcs.hg.push_need_admitted` 1,
+`vcs.hg.push_intake_room_waits` 0), red with the begin admitting nothing ((0, 0) and (0, 1)). Open, the same shape
+(swept 2026-11-28, reported to main): a fixed read patience in `vcs_ssh/tests/daemon_edge.rs` `host_key_at`,
+`vcs_ssh/tests/serve.rs` `Peer::connect`, `vcs_ssh/tests/hg.rs` `PATIENCE` (four liveness windows on a session's
+outcome), stock hg's `http.timeout` in `hg_run`, `hg_unbundle_within`'s long-push patience; and counter polls with wall
+deadlines (`daemon_edge.rs` 3 s and 10 s let-go waits, `LISTING_PATIENCE` 2 s, `vcs_ssh/tests/receive.rs` 10 s).
 
 ### 8a-rustdoc. Nothing ever ran rustdoc; 95 references named things that do not exist (2026-10-20, closed)
 
