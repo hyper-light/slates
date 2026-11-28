@@ -891,3 +891,11 @@ Next: finding (2) re-measured on the merged tree; main runs git-2000.
   frees of 64 KiB or more 8/12 to 0; committing_reaped and committing_dropped_inline counted.
 - Pile by phase probe (patch 162): between polls 53-91 MB, landing.apply 26-37, stage.recording 24-30 (GAPS).
 - Next: (2) tag the between-polls frees by task and size (probe first), then (3) landing.apply, stage.recording.
+
+## 2026-11-28 13:29 — A-920 landing.apply to the reaper; arena-keep flake closed (main at 4bd8fbe1a)
+- b0a1a8585: a landing's finished version's Applying and Staged to the reaper (apply_large_frees 11/18 to 0).
+- 4bd8fbe1a: the arena-keep test after a tail holds the keep once the sweep settles (counted); deferred_releases counts
+  every publication's release. Red: daemon-first publication forced, released 0 B.
+- Probes saved: 167 (by task), 168 (by phase and size), 169/173 (sites, landing.apply and stage.recording).
+- Next: stage.recording's cut (plan to main first), then kind (a) as one reserve-once rule, then the checkpoint task's
+  (w-shared first) and the image catch-up's (w-perf first).
