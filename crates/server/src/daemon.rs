@@ -260,6 +260,34 @@ pub struct RecordDialReport {
   pub calls: u64,
 }
 
+/// Test support (A-727 (d1a-3), [`Daemon::region_holds`]): a region hold, its object's identity with the owners it is
+/// held for.
+pub type RegionHold = ([u8; 32], Vec<slates_cluster::homes::HomeOwner>);
+
+/// A node's homing window as its control shard last derived it, with its terms (A-914, `Daemon::homing_window`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomingWindowReading {
+  /// The deaths whose silence to their takeover install this node measured.
+  pub samples: u64,
+  /// The window a push's homing runs within, nanoseconds.
+  pub window_ns: u64,
+  /// Whether the window came from the learned silence rather than the failover estimate's terms.
+  pub learned: bool,
+  /// The learned silence's running tail, nanoseconds, `None` before a death.
+  pub silence_tail_ns: Option<u64>,
+  /// The longest death's silence to its takeover install this node measured, nanoseconds (`failover.silence_longest_ns`),
+  /// `None` before a death.
+  pub longest_silence_ns: Option<u64>,
+  /// The failover estimate's detection term, nanoseconds.
+  pub detection_ns: Option<u64>,
+  /// The failover estimate's confirmation term, nanoseconds.
+  pub confirmation_ns: Option<u64>,
+  /// The coordinator's measured period's running tail, nanoseconds.
+  pub period_tail_ns: Option<u64>,
+  /// The regional members this node holds.
+  pub members: usize,
+}
+
 /// The daemon.
 pub struct Daemon {
   /// Where [`Self::wait_for_stop`] hands the control shard its watch, taken in at the next heartbeat.
@@ -267,6 +295,8 @@ pub struct Daemon {
   runtime: Option<Runtime>,
   segment: AnchorSegment,
   doorbell: Option<DoorbellThread>,
+  /// The reaper (A-920): drops what the shards' releases took on its own thread, stopped after the shards.
+  reaper: Option<crate::reaper::Reaper>,
   /// The liveness watchdog (A-228): the beat's writer, stopped after the shards.
   watchdog: Option<crate::watchdog::Watchdog>,
   /// The writer of the shards' log lines (A-305), stopped after the shards, so it writes every line they queued.
@@ -285,6 +315,10 @@ pub struct Daemon {
   vcs_svn_port: Option<u16>,
   /// How many times the start beat before the watchdog took the beat over ([`StartBeat`]).
   start_beats: u64,
+  /// Where the control shard's owner hands back the daemon's spawner at its drop, joined here once the shards have
+  /// ended (A-924).
+  #[cfg(unix)]
+  spawner_join: std::sync::mpsc::Receiver<slates_ipc::confined_spawn::SpawnedChild>,
 }
 
 /// The version-control servers' SSH edge as a daemon started it (§4.17.2 "Transports" item 2; A-684): the port it
@@ -930,6 +964,41 @@ impl Daemon {
     Self::start_with_fleet(profile, config, source, None)
   }
 
+  /// The anchor segment a start serves, from wherever `source` says it is (§4.7, A-114): made at its name with its
+  /// content region, attached from the environment an anchor across the spawn set, or attached from the handoff an
+  /// anchor in this process made, adopting the content object it handed over with it.
+  fn segment_from(
+    source: SegmentSource,
+    identity: &Identity,
+    config: &DaemonConfig,
+  ) -> Result<AnchorSegment, ServerError> {
+    match source {
+      SegmentSource::Create { name } => {
+        let content_name = content_name_of(&name);
+        Ok(
+          AnchorSegment::create(&name, identity, config.geometry)?
+            .with_content(&content_name, config.content_bytes())?,
+        )
+      }
+      SegmentSource::FromEnv => Ok(AnchorSegment::attach_from_env(identity)?),
+      SegmentSource::Handoff {
+        handoff,
+        len,
+        content,
+        rendezvous: _,
+      } => {
+        let mut segment = AnchorSegment::attach(&handoff, len, identity)?;
+        if let Some((content_handoff, content_len)) = content {
+          let object =
+            slates_mem::SparseObject::open(&content_handoff, content_len, slates_mem::Words::new())
+              .map_err(slates_anchor::AnchorError::from)?;
+          segment.adopt_content(object);
+        }
+        Ok(segment)
+      }
+    }
+  }
+
   /// The observability gate (§2.6, §4.14): refused, naming what is missing, unless every chokepoint span has
   /// registered its emitter.
   fn chokepoints_ready() -> Result<(), ServerError> {
@@ -982,30 +1051,16 @@ impl Daemon {
     // installs the same one.
     #[cfg(target_os = "linux")]
     slates_seal::install();
+    // A dispatch's session whose stragglers were dropped goes back to its link, never to nobody (A-907).
+    slates_cluster::on_orphaned_session(crate::fleet::orphaned_session);
+    // An hg stream's chunk compression is timed on the shard's clock (goal 93 perf, `vcs_store.hg_stream_compress_*`);
+    // a second daemon in this process finds it installed.
+    slates_hg::revlog_chunk::install_clock(slates_rt::futures::now_ns);
+    // The changeset store reads a text kept as a revlog chunk through Mercurial's own decoder (goal 93, main's ruling (b)
+    // of 2026-11-25), which the store cannot build; a second daemon in this process finds it installed.
+    let _ = slates_store::texts::install_chunk_decoder(slates_hg::revlog_chunk::decode_within);
     let listener = Listener::open(&config.instance, adoption.as_ref())?;
-    let mut segment = match source {
-      SegmentSource::Create { name } => {
-        let content_name = content_name_of(&name);
-        AnchorSegment::create(&name, &identity, config.geometry)?
-          .with_content(&content_name, config.content_bytes())?
-      }
-      SegmentSource::FromEnv => AnchorSegment::attach_from_env(&identity)?,
-      SegmentSource::Handoff {
-        handoff,
-        len,
-        content,
-        rendezvous: _,
-      } => {
-        let mut segment = AnchorSegment::attach(&handoff, len, &identity)?;
-        if let Some((content_handoff, content_len)) = content {
-          let object =
-            slates_mem::SparseObject::open(&content_handoff, content_len, slates_mem::Words::new())
-              .map_err(slates_anchor::AnchorError::from)?;
-          segment.adopt_content(object);
-        }
-        segment
-      }
-    };
+    let mut segment = Self::segment_from(source, &identity, &config)?;
     // The start beats from here until the watchdog takes the beat over (§2.6 boot step 2, A-312; [`StartBeat`]).
     let mut start_beat = StartBeat::new();
     start_beat.beat(&segment.supervision()?);
@@ -1027,7 +1082,7 @@ impl Daemon {
     let region_names = region_name_key(&issuer_secret);
     // The client session secret (`crate::session_key`): adopted from the daemon before this one under the anchor, or
     // made and published by the first, so a client's session key still opens its session after a restart.
-    let fresh_segment = crate::session_key::adopt_or_mint(&mut segment)?;
+    crate::session_key::adopt_or_mint(&mut segment)?;
     // A full crash dump an administrator's setting would write of this daemon (A-239): read and logged once at start.
     let _ = crate::local_dumps::full();
     // The node's sealing root (A-92): adopted from the previous daemon under this anchor, or made and published into
@@ -1062,6 +1117,34 @@ impl Daemon {
       start_beat.beat(&beat_block)
     })?;
     let shards: Vec<ShardId> = runtime.shard_ids().to_vec();
+    // The reaper (A-920), before any shard starts: each shard's thread installs its end as it starts.
+    let reaper =
+      crate::reaper::Reaper::start(shards.first().map_or(0, |shard| shard.0), shards.len());
+    // The daemon's spawner (A-924): started now, before any client's descriptor is open, with an end a shard. Every hook
+    // and helper a shard starts is started by it, so a spawn never copies this process's descriptor table.
+    #[cfg(unix)]
+    let slates_ipc::spawner::Started {
+      child: spawner,
+      ends: spawner_ends,
+    } = slates_ipc::spawner::start_here(shards.len()).map_err(|error| {
+      ServerError::Ipc(slates_ipc::error::IpcError::OsRefused {
+        call: "the daemon's spawner",
+        code: error.raw_os_error(),
+      })
+    })?;
+    #[cfg(unix)]
+    let mut spawner_ends = spawner_ends.into_iter();
+    // The control shard owns it (`crate::spawning::own`): the one that restarts it, an end to each shard in this order.
+    // Where the owner hands the spawner back at its drop, for this process thread to join it once the shards have
+    // ended (`stop_parts`), never a shard's thread (a blocking wait there wedged a shard, 2026-11-25).
+    #[cfg(unix)]
+    let (spawner_join_send, spawner_join) = std::sync::mpsc::channel();
+    #[cfg(unix)]
+    let mut spawner_owner = Some((
+      spawner,
+      shards.iter().map(|shard| shard.0).collect::<Vec<u16>>(),
+      spawner_join_send,
+    ));
     // The lock ledger's entry for this daemon starts empty, before any shard recovers and reserves again.
     crate::lock_ledger::reset(shards.first().map_or(0, |shard| shard.0));
     // What the anchor held across the restart (A-61, A-113): the devices (FUSE devices on Linux, Shards streams' resync
@@ -1149,6 +1232,13 @@ impl Daemon {
       #[cfg(unix)]
       let holds = ShardHolds {
         stop_watch,
+        spawner: spawner_ends.next(),
+        spawner_owner: if index == 0 {
+          spawner_owner.take()
+        } else {
+          None
+        },
+        reaper: reaper.as_ref().map(crate::reaper::Reaper::end),
         devices: inherited_devices.next().unwrap_or_default(),
         #[cfg(target_os = "linux")]
         copies: inherited_copies.next().unwrap_or_default(),
@@ -1157,6 +1247,7 @@ impl Daemon {
       #[cfg(windows)]
       let holds = ShardHolds {
         stop_watch,
+        reaper: reaper.as_ref().map(crate::reaper::Reaper::end),
         winfsp: inherited_winfsp.next().unwrap_or_default(),
         channel: if index == 0 {
           windows_channel.take()
@@ -1192,7 +1283,7 @@ impl Daemon {
           config,
           env,
           identity,
-          (partition, sealing, learning, fresh_segment),
+          (partition, sealing, learning),
           all,
           retained,
           holds,
@@ -1278,6 +1369,13 @@ impl Daemon {
     // pulse (`Pulse::progress`), which an observer reads directly under CPU load (no shard round-trip)
     // and which outlives the shard as its entry does — no allocation per boot (before 2026-09-14 an atomic
     // was leaked per daemon start). A laptop spawns no coordinator, so it stays zero.
+    // Where a client reaches this node: its advertised host (A-277), which its edges are announced at (A-925).
+    let advertised_host = fleet_transport
+      .as_ref()
+      .map(|transport| match &transport.advertise {
+        crate::deploy::NodeAddress::Ip(address) => address.ip().to_string(),
+        crate::deploy::NodeAddress::Name { host, .. } => host.clone(),
+      });
     if let Some(transport) = fleet_transport {
       runtime.spawn_on(control, async move {
         crate::fleet::run_membership(transport).await;
@@ -1302,11 +1400,12 @@ impl Daemon {
     // The svn:// listener, when the operator asked for one (§4.17.4 piece 7, A-689, A-695): on the control shard too,
     // every shard keeping its seats for the connections that move to their repository's owner.
     let vcs_svn_port = crate::vcs_svn::start(&runtime, control, &shards, &config)?;
-    Ok(Daemon {
+    let daemon = Daemon {
       stop_watch_send,
       runtime: Some(runtime),
       segment,
       doorbell,
+      reaper,
       watchdog: Some(watchdog),
       log_writer: Some(log_writer),
       config,
@@ -1316,7 +1415,33 @@ impl Daemon {
       vcs_ssh,
       vcs_svn_port,
       start_beats: start_beat.beats,
-    })
+      #[cfg(unix)]
+      spawner_join,
+    };
+    // This node's edges as a client reaches them, set on the control shard for its peers (A-925): none on a laptop,
+    // which announces to nobody.
+    if let Some(host) = advertised_host {
+      let leaf = daemon
+        .config
+        .vcs_http
+        .as_ref()
+        .and_then(|edge| edge.identity.as_ref())
+        .and_then(crate::config::EdgeIdentity::leaf)
+        .map(<[u8]>::to_vec);
+      let http = daemon.vcs_http_port;
+      let ssh = daemon.vcs_ssh.as_ref().map(|edge| edge.port);
+      let set = daemon.observe(daemon.shards.first().copied(), move |s| {
+        let record =
+          crate::edges::local_record(s.origin_anchor, &host, (http, leaf.as_deref()), ssh);
+        s.edges.set_local(record);
+      });
+      if let Err(refused) = set {
+        slates_machine::log_line!(
+          "slates daemon: this node's edges were not set for its peers: {refused:?}"
+        );
+      }
+    }
+    Ok(daemon)
   }
 
   /// The loopback port the NFS transport (§4.6) is serving on, if the listener bound; a client mounts
@@ -1619,6 +1744,278 @@ impl Daemon {
     self.observe(self.shards.first().copied(), move |s| {
       s.record_refused_from = owners;
     })
+  }
+
+  /// Test support (A-727 (d1a-3)): every hold this node's shards keep for the region, each object's identity with its
+  /// owners. A one-shot observation of each shard; the typed refusal when one could not answer.
+  pub fn region_holds(&self) -> Result<Vec<RegionHold>, ObserveError> {
+    let mut holds = Vec::new();
+    for shard in self.shards.clone() {
+      holds.extend(self.observe(Some(shard), |_| {
+        crate::vcs_store::homes::region_holds_owned()
+      })?);
+    }
+    Ok(holds)
+  }
+
+  /// Test support, a fleet test's kill point (A-727 (d1a-3)): every shard's settles of its attempts' holds wait unsent
+  /// while `held` (`vcs_store::homes::hold_settles`), so a stop then leaves them unsent, as a crash after an attempt's
+  /// end and before its homes heard does.
+  pub fn hold_home_settles(&self, held: bool) -> Result<(), ObserveError> {
+    for shard in self.shards.clone() {
+      self.observe(Some(shard), move |_| {
+        crate::vcs_store::homes::hold_settles(held);
+      })?;
+    }
+    Ok(())
+  }
+
+  /// Test support (A-727 (d1a-3)): this node's resolutions of crash-left holds answer unresolved while `held`, as when
+  /// the repository's holder is unreachable (`vcs_store::homes::hold_resolutions`).
+  pub fn hold_home_resolutions(&self, held: bool) -> Result<(), ObserveError> {
+    self.observe(self.shards.first().copied(), move |_| {
+      crate::vcs_store::homes::hold_resolutions(held);
+    })
+  }
+
+  /// Test support (A-727 (d1a-3)): owes this node a resolution pass, as the healer's pass at a new configuration does
+  /// (`vcs_store::homes::resolve_owed`); the region's period turn runs it.
+  pub fn owe_home_resolution(&self) -> Result<(), ObserveError> {
+    self.observe(self.shards.first().copied(), |_| {
+      crate::vcs_store::homes::resolve_owed();
+    })
+  }
+
+  /// Test support (A-727 (d1a)): the most nanoseconds one homing on this node spent on its other homes, across its
+  /// shards (`vcs_store.homes.longest_homing_region_ns`).
+  pub fn longest_homing_ns(&self) -> Result<u64, ObserveError> {
+    let mut longest = 0u64;
+    for shard in self.shards.clone() {
+      let here = self.observe(Some(shard), |s| {
+        s.refusals
+          .get(crate::vcs_store::homes::HOMING_LONGEST_REGION_NS)
+          .copied()
+          .unwrap_or(0)
+      })?;
+      longest = longest.max(here);
+    }
+    Ok(longest)
+  }
+
+  /// Test support (A-727 (d1a)): the deadline a homing waits its homes within (`fleet::homing_budget`, A-912), nanoseconds.
+  pub fn homing_budget_ns(&self) -> u64 {
+    self
+      .observe(self.shards.first().copied(), |_| {
+        crate::fleet::homing_budget().max_deadline_ns()
+      })
+      .unwrap_or_else(|_| crate::fleet::live_budget().max_deadline_ns())
+  }
+
+  /// Test support (A-727 (d1a-3)'s trace of a repository's takeover, A-636 part 2c): across this node's shards, whether
+  /// one holds the register of `repository`'s record, holds it adopted and pending, still learns a register of its
+  /// family, and still waits to materialize a green of it; and its takeover counters (adopted, rebuilt, not rebuilt).
+  pub fn repository_takeover(
+    &self,
+    repository: [u8; 16],
+  ) -> Result<([bool; 4], [u64; 3]), ObserveError> {
+    let object = slates_db::register::ObjectId(repository);
+    let mut view = [false; 4];
+    let mut counts = [0u64; 3];
+    for shard in self.shards.clone() {
+      let (seen, counted) = self.observe(Some(shard), move |s| {
+        let counted = |name: &str| s.refusals.get(name).copied().unwrap_or(0);
+        (
+          crate::takeover::repository_takeover_view(s, object),
+          [
+            counted(crate::takeover::TAKEOVER_REPOSITORY_ADOPTED),
+            counted(crate::takeover::TAKEOVER_REPOSITORY_REBUILT),
+            counted(crate::takeover::TAKEOVER_REPOSITORY_UNREBUILT),
+          ],
+        )
+      })?;
+      for (into, at) in view.iter_mut().zip(seen) {
+        *into |= at;
+      }
+      for (into, at) in counts.iter_mut().zip(counted) {
+        *into = into.saturating_add(at);
+      }
+    }
+    Ok((view, counts))
+  }
+
+  /// Test support (A-727 (d1a-3)): owes this node a heal walk of every region hold, as a new configuration does
+  /// (`vcs_store::homes::owe_heal_walk`); the region's period turn runs it.
+  pub fn owe_heal_walk(&self) -> Result<(), ObserveError> {
+    self.observe(self.shards.first().copied(), |_| {
+      crate::vcs_store::homes::owe_heal_walk();
+    })
+  }
+
+  /// Test support (A-727 (d1a-3)): whether this node's heal walk of its current configuration has run through.
+  pub fn heal_walk_done(&self) -> Result<bool, ObserveError> {
+    self.observe(self.shards.first().copied(), |s| {
+      crate::vcs_store::homes::heal_walk_done(s.fleet.configuration().version)
+    })
+  }
+
+  /// Test support (A-727 (d1a-3)): this node's healer counts: objects offered, and offered or held back without an
+  /// ended attempt among their owners.
+  pub fn heal_counts(&self) -> Result<[u64; 2], ObserveError> {
+    self.observe(self.shards.first().copied(), |s| {
+      let counted = |name: &str| s.refusals.get(name).copied().unwrap_or(0);
+      [
+        counted(crate::vcs_store::homes::HEAL_OFFERED),
+        counted(crate::vcs_store::homes::HEAL_ENDED_WITHHELD),
+      ]
+    })
+  }
+
+  /// Test support (A-914): stretches every coordinator period of this node by `stretch_ns`
+  /// (`None` or zero: none), as a host whose steps run late under load: a death's silence then outruns the failover
+  /// estimate's terms measured before it. `Ok` once set on the control shard.
+  pub fn inject_period_stretch(&self, stretch_ns: Option<u64>) -> Result<(), ObserveError> {
+    self.observe(self.shards.first().copied(), move |s| {
+      s.period_stretch_ns = stretch_ns.unwrap_or(0);
+    })
+  }
+
+  /// Test support (A-919): the bytes of the state logs' parts this node's shards still hold as an owner, owed to some
+  /// candidate (`state_log::StateLogs::bytes`): a part is let go once every candidate holds it, so this falls back to
+  /// zero once each has caught up. Summed over the shards; the typed refusal when one could not be observed.
+  pub fn state_log_parts_bytes(&self) -> Result<usize, ObserveError> {
+    let mut bytes = 0usize;
+    for shard in self.shards.clone() {
+      bytes = bytes.saturating_add(self.observe(Some(shard), |s| s.state_logs.bytes())?);
+    }
+    Ok(bytes)
+  }
+
+  /// Test support (A-914): this node's homing window and the terms it was derived from ([`HomingWindowReading`]).
+  pub fn homing_window(&self) -> Result<HomingWindowReading, ObserveError> {
+    self.observe(self.shards.first().copied(), |s| {
+      let estimate = s.failover.estimate();
+      HomingWindowReading {
+        samples: s.failover.silence_tail().map_or(0, |term| term.samples),
+        window_ns: s.homing_window_ns,
+        learned: s.homing_window_learned,
+        silence_tail_ns: s.failover.silence_tail().map(|term| term.ns),
+        longest_silence_ns: s.refusals.get(crate::takeover::SILENCE_LONGEST_NS).copied(),
+        detection_ns: estimate.detection.map(|term| term.ns),
+        confirmation_ns: estimate.confirmation.map(|term| term.ns),
+        period_tail_ns: s.failover.period_tail_ns(),
+        members: s.fleet.members().len(),
+      }
+    })
+  }
+
+  /// Test support (A-915): while `held`, no shard of this node ships the state logs' parts it owes, so a repository's
+  /// creation here keeps its names-log part (its root's join) off the other members. `Ok` once set on every shard.
+  pub fn hold_state_log_shipping(&self, held: bool) -> Result<(), ObserveError> {
+    let hold = if held {
+      crate::state::StateLogShipHold::Held
+    } else {
+      crate::state::StateLogShipHold::Shipped
+    };
+    self.set_state_log_ship_hold(hold)
+  }
+
+  /// Test support (A-927 part 2): the positions of the names log of `member`'s family (a repository's id, or a green's of
+  /// it) this node's acceptors hold, ascending, across its shards.
+  pub fn names_log_positions(&self, member: [u8; 16]) -> Result<Vec<u64>, ObserveError> {
+    let green = slates_db::register::ObjectId(member);
+    let mut positions = Vec::new();
+    for shard in self.shards.clone() {
+      positions.extend(self.observe(Some(shard), move |s| {
+        crate::ledger_read::names_register_of(s, green)
+          .and_then(|register| {
+            s.holder_records.get(&register).map(|acceptor| {
+              acceptor
+                .positions_between(register, 0, u64::MAX)
+                .into_iter()
+                .map(|accepted| accepted.sequence)
+                .collect::<Vec<_>>()
+            })
+          })
+          .unwrap_or_default()
+      })?);
+    }
+    positions.sort_unstable();
+    Ok(positions)
+  }
+
+  /// Test support (A-921's second mode, A-919's start rule): the first position of the names log of `member`'s family
+  /// (a repository's id, or a green's of it) this node's own hold as an owner holds (`ShardState::owner_hold`), where its
+  /// holding begins; `None` where it holds none.
+  pub fn owner_hold_start(&self, member: [u8; 16]) -> Result<Option<u64>, ObserveError> {
+    let family = slates_db::register::ObjectId(member).line_key();
+    let names = slates_db::register::RegisterClass::State(slates_db::catalog::StateLog::Names);
+    self.observe(self.shards.first().copied(), move |s| {
+      s.owner_hold.as_ref().and_then(|hold| {
+        hold
+          .positions()
+          .filter(|(object, ..)| object.class() == names && object.line_key() == family)
+          .map(|(_, sequence, ..)| sequence)
+          .min()
+      })
+    })
+  }
+
+  /// Test support (A-927 part 2): no shard of this node ships the state logs' parts it owes to `peer`, and every other
+  /// candidate is shipped them, so a repository's creation here answers once another member holds its names-log part (its
+  /// root's join) while `peer`, its successor-to-be, holds none. `Ok` once set on every shard.
+  pub fn hold_state_log_shipping_from(&self, peer: slates_db::HostId) -> Result<(), ObserveError> {
+    self.set_state_log_ship_hold(crate::state::StateLogShipHold::HeldFrom(peer))
+  }
+
+  /// Sets every shard's state-log shipping hold (test support, [`crate::state::StateLogShipHold`]).
+  fn set_state_log_ship_hold(
+    &self,
+    hold: crate::state::StateLogShipHold,
+  ) -> Result<(), ObserveError> {
+    for shard in &self.shards {
+      self.observe(Some(*shard), move |s| s.state_log_ship_held = hold)?;
+    }
+    Ok(())
+  }
+
+  /// Test support (A-727 (d1a-3)): holds every rebuild of a repository this node took over while `held`
+  /// (`fleet::hold_repository_rebuilds`), so a test orders a resolution pass before a rebuild.
+  pub fn hold_repository_rebuilds(&self, held: bool) -> Result<(), ObserveError> {
+    self.observe(self.shards.first().copied(), move |_| {
+      crate::fleet::hold_repository_rebuilds(held);
+    })
+  }
+
+  /// Test support (A-727 (d1a-3)): this node's resolutions so far: holds moved to their records, let go, and kept.
+  pub fn home_resolutions(&self) -> Result<[u64; 3], ObserveError> {
+    self.observe(self.shards.first().copied(), |s| {
+      let counted = |name: &str| s.refusals.get(name).copied().unwrap_or(0);
+      [
+        counted(crate::vcs_store::homes::RESOLVED_RECORD),
+        counted(crate::vcs_store::homes::RESOLVED_LET_GO),
+        counted(crate::vcs_store::homes::RESOLVE_KEPT),
+      ]
+    })
+  }
+
+  /// Test support (A-727 (d1a)): this node answers every home message as a node of another home-wire version does
+  /// while `on` (`vcs_store::homes::answer_as_another_version`).
+  pub fn answer_homes_as_another_version(&self, on: bool) -> Result<(), ObserveError> {
+    self.observe(self.shards.first().copied(), move |_| {
+      crate::vcs_store::homes::answer_as_another_version(on);
+    })
+  }
+
+  /// Test support (A-907): this node waits `delay_ns` before serving each home message from the region while it is not
+  /// 0, on every shard (`vcs_store::homes::delay_answers`): a home slower than its sender's round, as one waiting for its
+  /// own install is (A-902).
+  pub fn delay_home_answers(&self, delay_ns: u64) -> Result<(), ObserveError> {
+    for shard in self.shards.clone() {
+      self.observe(Some(shard), move |_| {
+        crate::vcs_store::homes::delay_answers(delay_ns);
+      })?;
+    }
+    Ok(())
   }
 
   /// Test support: the version at which the council's configuration fixed `member`'s settled neighbourhood
@@ -2085,6 +2482,30 @@ impl Daemon {
     })
   }
 
+  /// Test support (A-921 part 5): how this node's membership plane holds `peer`: whether it is joined to the detector,
+  /// whether it is keyed by an installed epoch (and joined, as `PlaneState::keyed` says), and the process nonce of the
+  /// peer that epoch was agreed with (`PlaneState::keyed_process`). A one-shot control-shard question.
+  pub fn member_keying(
+    &self,
+    peer: slates_db::HostId,
+  ) -> Result<(bool, Option<bool>, Option<u64>), ObserveError> {
+    self.observe(self.shards.first().copied(), move |s| {
+      (
+        s.plane
+          .plane
+          .as_ref()
+          .is_some_and(|plane| plane.is_joined(peer)),
+        s.plane.keyed.get(&peer).copied(),
+        s.plane.keyed_process.get(&peer).copied(),
+      )
+    })
+  }
+
+  /// Test support (A-921's next mode): this node's member process nonce, which a peer learns it by on each announcement.
+  pub fn member_process_nonce(&self) -> Result<u64, ObserveError> {
+    self.observe(self.shards.first().copied(), |s| s.member_process_nonce)
+  }
+
   /// The membership plane's detector's belief about `host` (A-67 H-2): `Suspect` where its probes went unanswered,
   /// before (or, in a two-member view, instead of) a condemnation.
   pub fn fleet_plane_belief(
@@ -2386,6 +2807,50 @@ impl Daemon {
     self.observe(self.shards.first().copied(), |s| s.council.debug_state())
   }
 
+  /// Test support (A-925): where this node would send a client of a repository `member` owns, as `member`'s edges
+  /// record taught it: its SSH edge (`ssh`) or its git HTTP edge, as `(scheme, host, port)`; or the typed refusal naming
+  /// `member`'s id where none was learned. A one-shot control-shard question.
+  pub fn peer_edge(
+    &self,
+    member: slates_db::HostId,
+    ssh: bool,
+  ) -> Result<Result<(&'static str, String, u16), slates_db::HostId>, ObserveError> {
+    self.observe(self.shards.first().copied(), move |s| {
+      crate::edges::owner_edge(s, member, ssh)
+        .map(|edge| (edge.scheme.text(), edge.host, edge.port))
+        .map_err(|refused| refused.member)
+    })
+  }
+
+  /// Test support (A-921 part 2): the owner the one owner lookup's direct route names for `object` here
+  /// (`owner_location::Query::known_owner`, at the object's home region, no cached route): what a forward tries before a
+  /// location round. Never this node, and never a creator the configuration keeps a retirement or a completed takeover
+  /// of. A one-shot control-shard question.
+  pub fn known_owner(
+    &self,
+    object: slates_db::register::ObjectId,
+  ) -> Result<Option<slates_db::HostId>, ObserveError> {
+    self.observe(self.shards.first().copied(), move |s| {
+      crate::owner_location::home_query(s, object).known_owner(s, None)
+    })
+  }
+
+  /// `host`'s fencing epoch in the regional configuration this node holds (§4.8: a takeover bumps it), `None` before any
+  /// was recorded for it; and whether a kept retirement still names it (a re-admission waits on none naming it, A-919's
+  /// test settling, A-921). A one-shot control-shard question; its typed refusal when it could not be made.
+  pub fn council_host_standing(
+    &self,
+    host: slates_db::HostId,
+  ) -> Result<(Option<u64>, bool), ObserveError> {
+    self.observe(self.shards.first().copied(), move |s| {
+      let configuration = s.council.configuration();
+      (
+        configuration.epochs.get(&host).map(|epoch| epoch.0),
+        configuration.retired.contains_key(&host),
+      )
+    })
+  }
+
   /// The **regional membership** this daemon's configuration council has committed and applied so far
   /// (§4.8, D-14) — the members of the `RegionalConfiguration`, the region the council masters. A one-shot
   /// control-shard question ([`Self::observation`]); an observation the daemon could not make is its typed
@@ -2457,6 +2922,21 @@ impl Daemon {
     &self,
   ) -> Result<std::collections::BTreeMap<&'static str, u64>, ObserveError> {
     self.observe(self.shards.first().copied(), |s| s.refusals.clone())
+  }
+
+  /// Test support (A-921's second mode): the record each shard of this node last answered with no acknowledgement, by
+  /// why, each as its refusal kind and the record's and this holder's standing then (`fleet::RefusedRecord`), described.
+  pub fn last_record_refusals(&self) -> Result<Vec<(&'static str, String)>, ObserveError> {
+    let mut refusals = Vec::new();
+    for shard in self.shards.clone() {
+      refusals.extend(self.observe(Some(shard), |s| {
+        s.last_record_refusals
+          .iter()
+          .map(|(kind, refused)| (*kind, format!("{refused:?}")))
+          .collect::<Vec<_>>()
+      })?);
+    }
+    Ok(refusals)
   }
 
   /// [`Self::fleet_refusals`] within `budget_ns` rather than the generous observation budget: for a reader that
@@ -3107,7 +3587,10 @@ impl Daemon {
       return Ok(served);
     }
     self.observe(self.shards.first().copied(), move |s| {
-      s.merge.replicas.get(&object).map(history)
+      s.merge
+        .replicas
+        .lend(&crate::merge_service::replica_key(object))
+        .map(|engine| history(&engine))
     })
   }
 
@@ -3399,6 +3882,48 @@ impl Daemon {
     )
   }
 
+  /// Test support (A-921 part 5): this node's record serve side holds the answer to each announcement of a peer's member
+  /// loop of the kinds named, its plane epoch (`epochs`) or its edges (`edges`), after its request arrived, as a peer
+  /// that took a restarted node's session and died before answering does; every other stream and the probe plane answer
+  /// as usual, and neither kind lifts every hold. On every shard, as [`Self::inject_live_state_withhold`]; `Ok` once
+  /// installed, else the typed refusal.
+  pub fn inject_member_exchange_withhold(
+    &self,
+    epochs: bool,
+    edges: bool,
+  ) -> Result<(), ObserveError> {
+    let withheld: std::collections::BTreeSet<u64> = [
+      (epochs, crate::member_task::PLANE_EPOCH_STREAM),
+      (edges, crate::edges::EDGES_STREAM),
+    ]
+    .into_iter()
+    .filter_map(|(held, stream)| held.then_some(stream))
+    .collect();
+    for shard in self.shards.iter().copied() {
+      let withheld = withheld.clone();
+      self.observe(Some(shard), move |s| {
+        s.member_exchange_withheld = withheld;
+      })?;
+    }
+    Ok(())
+  }
+
+  /// Test support (A-921 part 5 follow-up): while `refused`, every task this node's member loop spawns for an
+  /// announcement (`member_task::spawn_exchange`) is refused as a full task arena refuses it, though nothing else on
+  /// the shard is: the pressure that refuses a spawn, without starving the shard's other work. On the control shard,
+  /// where the member loop runs; `Ok` once installed, else the typed refusal.
+  pub fn inject_member_spawn_refusal(&self, refused: bool) -> Result<(), ObserveError> {
+    self.observe(self.shards.first().copied(), move |s| {
+      s.member_spawns_refused = refused;
+    })
+  }
+
+  /// Test support (A-921 part 5 follow-up): this node owes its edges record again to every peer it holds a session to,
+  /// as when its edges change (`edges::owe_again`). On the control shard; `Ok` once done, else the typed refusal.
+  pub fn owe_edges_again(&self) -> Result<(), ObserveError> {
+    self.observe(self.shards.first().copied(), crate::edges::owe_again)
+  }
+
   /// Test support: while `withhold` is set, this node's record serve side holds each live-state reply (a takeover's
   /// report or log fetch) after its request arrived, and answers everything else, probes included, as usual: a holder
   /// alive and in contact whose answer to a takeover misses the asker's budget. Delivered like
@@ -3516,6 +4041,20 @@ impl Daemon {
     Ok(returned)
   }
 
+  /// Test support, behind the `test-support` feature (a release build of the daemon cannot reach it): every shard's
+  /// recovery memory taken as written whole (A-926), as a daemon over an image before its marks takes it, so a give-back
+  /// test has all of it to give back; a fresh daemon's memory is unwritten, and gives back nothing.
+  #[cfg(any(test, feature = "test-support"))]
+  pub fn take_recovery_memory_as_written_whole(&self) -> Result<(), ObserveError> {
+    for shard in self.shards.iter().copied() {
+      self.observe(Some(shard), |s| {
+        let totals = recovery_totals(s);
+        s.journal.forget_what_was_given_back(totals);
+      })?;
+    }
+    Ok(())
+  }
+
   /// Test support: the bytes of dead recovery memory every shard has still to give back (A-226): what the give-back's
   /// own record says is left, so a test waits on the give-back's completion rather than on how long it usually takes.
   pub fn recovery_left_to_give_back(&self) -> Result<u64, ObserveError> {
@@ -3609,7 +4148,7 @@ impl Daemon {
       .observe(shard, move |s| {
         // Only a shard with a committed image has dead memory to give back.
         let _ = crate::verbs::publish_shard(s);
-        s.journal.forget_what_was_given_back();
+        s.journal.forget_what_was_given_back(recovery_totals(s));
         s.give_back_rate = GiveBackRate::default();
         s.purge_seen_allocations = s.store.content.arena().allocations();
         if let Ok(task) = futures::spawn(probe_give_back(neighbour)) {
@@ -4280,6 +4819,17 @@ impl Daemon {
     {
       slates_machine::log_line!("slates-server: stopping the daemon's shards: {error}");
     }
+    // The spawner the control shard's owner handed back at its drop, joined on this thread now that every shard's end
+    // has closed with its shard (A-924).
+    #[cfg(unix)]
+    while let Ok(spawner) = self.spawner_join.try_recv() {
+      crate::spawning::join_spawner(spawner);
+    }
+    // The reaper after the shards, whose ends went with their threads: every batch they handed it is dropped first
+    // (A-920).
+    if let Some(mut reaper) = self.reaper.take() {
+      reaper.stop();
+    }
     // Last, so a draining daemon still beats while its shards step (A-228).
     if let Some(mut watchdog) = self.watchdog.take() {
       watchdog.stop();
@@ -4480,7 +5030,6 @@ fn content_slice(
   config: &DaemonConfig,
   partition: u16,
   content: Option<&mut slates_mem::SparseObject>,
-  fresh_segment: bool,
 ) -> (
   (usize, usize),
   Option<crate::write_log::WriteLog>,
@@ -4508,12 +5057,16 @@ fn content_slice(
       len: deltas.1.saturating_sub(deltas.0),
     },
   );
-  match crate::write_log::WriteLog::open_with_freshness(
+  // The journal's memories whole, as an image before A-926 leaves them: what a log of version 2 takes its marks as.
+  let journal_whole = slates_vfs::checkpoint_log::WrittenExtents::whole(
+    images.1.saturating_sub(images.0),
+    deltas.1.saturating_sub(deltas.0),
+  );
+  match crate::write_log::WriteLog::open(
     object,
-    log_start,
-    log_bytes,
+    (log_start, log_bytes),
     generation,
-    fresh_segment,
+    (config.page, journal_whole),
   ) {
     Some((log, recovered)) => (images, Some(log), recovered),
     None => (images, None, crate::write_log::Recovered::default()),
@@ -4568,6 +5121,13 @@ fn shard_arena(
 struct ShardHolds {
   /// Where the process thread's stop watch arrives (the control shard's alone; [`StopWatch`]).
   stop_watch: Option<std::sync::mpsc::Receiver<StopWatch>>,
+  /// This shard's end of the daemon's spawner (A-924).
+  spawner: Option<std::os::fd::OwnedFd>,
+  /// The spawner itself, the shards it serves in its ends' order, and how long its start took: the control shard's
+  /// alone, which owns and restarts it (A-924 piece 2b).
+  spawner_owner: Option<SpawnerOwner>,
+  /// This shard's end of the daemon's reaper (A-920).
+  reaper: Option<crate::reaper::ReaperEnd>,
   /// The held devices.
   devices: Vec<crate::fuse_hold::HeldDevice>,
   /// The held writable copies.
@@ -4583,6 +5143,8 @@ struct ShardHolds {
 struct ShardHolds {
   /// Where the process thread's stop watch arrives (the control shard's alone; [`StopWatch`]).
   stop_watch: Option<std::sync::mpsc::Receiver<StopWatch>>,
+  /// This shard's end of the daemon's reaper (A-920).
+  reaper: Option<crate::reaper::ReaperEnd>,
   /// The held WinFsp mounts.
   winfsp: Vec<crate::winfsp::InheritedMount>,
   /// The hold channel's daemon end: the control shard installs it.
@@ -4593,18 +5155,22 @@ struct ShardHolds {
   dax: Vec<crate::shards::dax_hold::InheritedDax>,
 }
 
+/// The spawner the control shard owns (A-924): the process, the shards it serves in its ends' order, and where its owner
+/// hands it back to be joined.
+#[cfg(unix)]
+type SpawnerOwner = (
+  slates_ipc::confined_spawn::SpawnedChild,
+  Vec<u16>,
+  std::sync::mpsc::Sender<slates_ipc::confined_spawn::SpawnedChild>,
+);
+
 /// A shard's start, run alone on its shard ([`futures::spawn_alone`]): its boot fault if the tests set one, then
 /// [`init_shard`], and the boot log's line of how long it took and in how many slices.
 async fn start_shard(
   config: DaemonConfig,
   env: Vec<(String, String)>,
   identity: Identity,
-  (partition, sealing, learning, fresh_segment): (
-    u16,
-    crate::seal_keys::RootState,
-    ShardLearning,
-    bool,
-  ),
+  (partition, sealing, learning): (u16, crate::seal_keys::RootState, ShardLearning),
   all: Vec<u16>,
   retained: Option<crate::retention::Retained>,
   holds: ShardHolds,
@@ -4622,7 +5188,7 @@ async fn start_shard(
     &config,
     &env,
     &identity,
-    (partition, sealing, learning, fresh_segment),
+    (partition, sealing, learning),
     &all,
     retained,
     holds,
@@ -4634,7 +5200,7 @@ async fn start_shard(
   }
   match outcome {
     Ok(sliced) => slates_machine::log_line!(
-      "slates-server: shard {partition} initialized in {took_us} µs, {} µs of its CPU, in {} slices of {} units; the longest slice {} µs, the most CPU in one {} µs, ending at unit {} (a slice's floor {} µs, {} µs yielding)",
+      "slates-server: shard {partition} initialized in {took_us} µs, {} µs of its CPU, in {} slices of {} units; the longest slice {} µs, the most CPU in one {} µs, ending at unit {}, its longest unit {} (a slice's floor {} µs, {} µs yielding)",
       sliced.cpu_ns.map_or_else(
         || "unread".to_owned(),
         |cpu| (cpu / NANOS_PER_MICRO).to_string()
@@ -4644,6 +5210,10 @@ async fn start_shard(
       sliced.longest_ns / NANOS_PER_MICRO,
       sliced.longest_cpu_ns / NANOS_PER_MICRO,
       sliced.longest_cpu_ended_at,
+      sliced.longest_cpu_unit.map_or_else(
+        || "unnamed".to_owned(),
+        |(kind, took)| format!("{kind} of {} µs", took / NANOS_PER_MICRO)
+      ),
       sliced.budget_ns / NANOS_PER_MICRO,
       sliced.yielding_ns / NANOS_PER_MICRO
     ),
@@ -4678,9 +5248,16 @@ async fn hold_start(fault: crate::config::BootFault, slice_ns: u64) {
       let mut slices = crate::recovery_slices::RecoverySlices::begin(slice_ns);
       while started.elapsed() < duration {
         std::hint::spin_loop();
-        slices.unit_done().await;
+        slices.unit_done("a boot fault's hold").await;
       }
       let _report = slices.finish();
+    }
+    // One poll, never a step: the boot tests' model of a recovery step past its window.
+    crate::config::BootFaultKind::Spinning => {
+      let started = std::time::Instant::now();
+      while started.elapsed() < duration {
+        std::hint::spin_loop();
+      }
     }
   }
 }
@@ -4761,13 +5338,13 @@ async fn replay_catalog(
   slices: &mut crate::recovery_slices::RecoverySlices,
 ) -> Result<(slates_db::Db, slates_db::Recovered, u64), ServerError> {
   let mut recovering = slates_db::replay::Recovering::begin(segment, partition, caps, now)?;
-  slices.unit_done().await;
+  slices.unit_done("the catalog's opening").await;
   let mut most = 0_u64;
   loop {
     let before = recovering.records();
     let done = recovering.step(segment, CATALOG_RECORDS_A_UNIT)?;
     most = most.max(recovering.records().saturating_sub(before));
-    slices.unit_done().await;
+    slices.unit_done("a catalog record").await;
     if done {
       break;
     }
@@ -4844,16 +5421,34 @@ fn node_seal_recipient(
   }
 }
 
+/// This shard's conversation with the daemon's spawner (A-924), before anything on the shard can start a hook: the
+/// control shard owns the spawner too, and restarts it on its death (piece 2b).
+#[cfg(unix)]
+fn install_spawner(
+  owner: Option<SpawnerOwner>,
+  end: Option<std::os::fd::OwnedFd>,
+  config: &DaemonConfig,
+  (config_shards, partition): (&[u16], u16),
+) -> Result<(), ServerError> {
+  if let Some((spawner, served, join_to)) = owner {
+    crate::spawning::own(spawner, served, Some(join_to));
+  }
+  if let Some(end) = end {
+    let placement = crate::spawning::Placement {
+      generation: 0,
+      owner: config_shards.first().copied().unwrap_or(partition),
+      bound: config.runtime.tasks_per_shard,
+    };
+    crate::spawning::install(end, placement).map_err(ServerError::Runtime)?;
+  }
+  Ok(())
+}
+
 async fn init_shard(
   config: &DaemonConfig,
   env: &[(String, String)],
   identity: &Identity,
-  (partition, sealing, learning, fresh_segment): (
-    u16,
-    crate::seal_keys::RootState,
-    ShardLearning,
-    bool,
-  ),
+  (partition, sealing, learning): (u16, crate::seal_keys::RootState, ShardLearning),
   config_shards: &[u16],
   retained: Option<crate::retention::Retained>,
   holds: ShardHolds,
@@ -4861,15 +5456,27 @@ async fn init_shard(
   #[cfg(windows)]
   let ShardHolds {
     stop_watch: stop_watch_install,
+    reaper,
     winfsp: inherited_winfsp,
     channel: windows_channel,
     resync: inherited_resync,
     dax: inherited_dax,
   } = holds;
   #[cfg(unix)]
+  let reaper = holds.reaper;
+  // This shard's end of the daemon's reaper (A-920), before anything on the shard can release a green.
+  crate::reaper::install(reaper);
+  #[cfg(unix)]
   let inherited_dax = holds.dax;
   #[cfg(unix)]
   let stop_watch_install = holds.stop_watch;
+  #[cfg(unix)]
+  install_spawner(
+    holds.spawner_owner,
+    holds.spawner,
+    config,
+    (config_shards, partition),
+  )?;
   // The carrier of what this shard sends other shards whose control channels are full (§4.3, `xshard::carrier`):
   // first, so nothing the shard sends is ever without it. Refused, the shard serves nothing: a typed initialization
   // failure, as a refused serve loop is below.
@@ -4970,7 +5577,7 @@ async fn init_shard(
   // Shards share the one object, partitioned by index: this shard owns the slice `[start, end)`.
   let mut content = AnchorSegment::open_content(env).transpose()?;
   let (content_range, write_log, recovered_writes) =
-    content_slice(config, partition, content.as_mut(), fresh_segment);
+    content_slice(config, partition, content.as_mut());
   // The DAX range table (A-365; Windows' sections, A-448), with what the previous daemon recorded in it.
   let dax_ranges = dax_range_table(config, partition, content_range, content.as_mut());
   slices
@@ -5021,16 +5628,13 @@ async fn init_shard(
     peer_recipients: std::collections::BTreeMap::new(),
     content,
     purge_seen_allocations: 0,
+    give_back_keep: None,
     content_sweep: crate::content_ranges::Sweep::default(),
     push_turns: crate::git_push::PushTurns::default(),
     give_back_rate: GiveBackRate::default(),
     content_range,
     delta_range: delta_range(config, partition, content_range),
-    journal: if fresh_segment {
-      slates_vfs::checkpoint_log::Journal::fresh()
-    } else {
-      slates_vfs::checkpoint_log::Journal::default()
-    },
+    journal: slates_vfs::checkpoint_log::Journal::default(),
     checkpoint_buffer: Vec::new(),
     published_keys: std::collections::BTreeSet::new(),
     deferred_kept: false,
@@ -5086,6 +5690,7 @@ async fn init_shard(
     mount_attachments: std::collections::BTreeMap::new(),
     unrecovered: std::collections::BTreeMap::new(),
     yielded: std::collections::BTreeSet::new(),
+    yielded_repositories: std::collections::BTreeSet::new(),
     relinquished: Vec::new(),
     candidate_claims: std::collections::BTreeMap::new(),
     #[cfg(target_os = "linux")]
@@ -5190,6 +5795,8 @@ async fn init_shard(
     nfs_service: crate::nfs::ServiceTimes::default(),
     callbacks: crate::callback::Callbacks::default(),
     forward_lanes: crate::forward_lane::ForwardLanes::default(),
+    council_rounds: crate::fleet::CouncilRounds::default(),
+    state_log_ship_held: crate::state::StateLogShipHold::Shipped,
     staging: crate::staging::Staging::default(),
     member_boot_nonce: incarnation,
     member_process_nonce: keyed_word(&issuer_secret, b"slates/member-process/v1"),
@@ -5230,6 +5837,8 @@ async fn init_shard(
     discovery_withhold_replies: false,
     shards_withhold_replies: false,
     live_state_withhold_replies: false,
+    member_exchange_withheld: std::collections::BTreeSet::new(),
+    member_spawns_refused: false,
     peer_paths: std::collections::BTreeMap::new(),
     probe_windows: crate::fleet::ProbeWindows::default(),
     probe_deaf_to: std::collections::BTreeSet::new(),
@@ -5249,6 +5858,7 @@ async fn init_shard(
     served_sessions: std::collections::BTreeMap::new(),
     campaign_session_hold: None,
     record_refused_from: std::collections::BTreeSet::new(),
+    last_record_refusals: std::collections::BTreeMap::new(),
     // The owner lease starts its bounded startup allowance at boot (§4.8 "Leases and reads", AUD-08): the
     // node has just installed its initial configuration, so within the first membership horizon it serves
     // its objects while its first probe acks accumulate, and no takeover can yet have committed.
@@ -5287,6 +5897,14 @@ async fn init_shard(
     failover,
     failover_ns,
     injected_failover_ns: None,
+    homing_window_ns: 0,
+    homing_window_learned: false,
+    takeover_epochs_seen: None,
+    last_answers: std::collections::BTreeMap::new(),
+    owner_hold: None,
+    ledger_reads: crate::ledger_read::LedgerReads::default(),
+    edges: crate::edges::Edges::default(),
+    period_stretch_ns: 0,
     attachment_paces: std::collections::BTreeMap::new(),
     council,
     consensus_ready: false,
@@ -5336,6 +5954,7 @@ async fn init_shard(
     svn_views: std::collections::BTreeMap::new(),
     pending_green_materializations: std::collections::BTreeMap::new(),
     pending_repositories: std::collections::BTreeMap::new(),
+    adopted_names: std::collections::BTreeMap::new(),
   };
   slices
     .piece_done("the secrets, failover and the shard's state")
@@ -5777,6 +6396,11 @@ pub const CONTENT_PURGE_KEPT_SHORT: &str = "content.purge_kept_short_bytes";
 /// Counter: recovery memory an idle shard gave back because no restart reads it (A-117).
 pub const RECOVERY_RETURNED: &str = "recovery.returned_bytes";
 
+/// Counter: the whole pages (`Geometry::page`) of the journal's dead recovery memory an idle shard asked the OS to take
+/// back (A-926's give-back): what the give-back offers, on every platform, whatever the OS then takes
+/// ([`RECOVERY_RETURNED`]; Windows' section views may take none).
+pub const RECOVERY_ASKED: &str = "recovery.asked_bytes";
+
 /// Gives back one slice of an idle shard's recovery memory that no restart reads (A-117): the checkpoint slot older than
 /// the committed one, and its delta log past the tail, each only as far as it was written since its last give-back
 /// (`Journal::dead_ranges`, A-226), taken from the top of each down so the journal can record a slice at a time. A
@@ -5784,6 +6408,16 @@ pub const RECOVERY_RETURNED: &str = "recovery.returned_bytes";
 /// give-back of memory a predecessor may have written (18 GB a shard on a 128 GiB Mac) holds the shard one quantum a
 /// step, not 18 to 21 ms. A busy shard never runs this. A range the object refuses stays owed and is asked for at the
 /// next give-back. The bytes given back, and whether any is left.
+/// The shard's recovery memories' lengths: its checkpoint memory's and its delta log's.
+fn recovery_totals(s: &ShardState) -> (usize, usize) {
+  let (slots_start, slots_end) = s.content_range;
+  let (log_start, log_end) = s.delta_range;
+  (
+    slots_end.saturating_sub(slots_start),
+    log_end.saturating_sub(log_start),
+  )
+}
+
 fn return_dead_recovery(s: &mut ShardState) -> (usize, bool) {
   return_dead_recovery_timed(s, &mut shard_thread_cpu_ns)
 }
@@ -5794,6 +6428,31 @@ fn return_dead_recovery_timed(
   s: &mut ShardState,
   cpu: &mut impl FnMut() -> Option<u64>,
 ) -> (usize, bool) {
+  let slice = give_back_slice(s);
+  let started = cpu();
+  let mut left = slice;
+  let (journal, journal_more) = give_back_dead_journal(s, &mut left);
+  // The partition's log ring past its tail and its snapshot slots past their payloads, in what the slice has left
+  // (A-926 part 2; A-746's owed give-back), whether or not the journal had any: their marks fall after.
+  let partition = s.partition;
+  let segment = s
+    .segment
+    .give_back_dead(partition, (left, None))
+    .unwrap_or_default();
+  left = left.saturating_sub(segment.walked);
+  learn_give_back_rate(s, slice.saturating_sub(left), spent_since(started, cpu()));
+  let returned = journal.saturating_add(segment.bytes);
+  s.count(
+    RECOVERY_RETURNED,
+    u64::try_from(returned).unwrap_or(u64::MAX),
+  );
+  (returned, journal_more || segment.more)
+}
+
+/// The journal's part of [`return_dead_recovery_timed`]: its dead ranges given back from the top, at most `left` bytes,
+/// `left` lowered by what it walked, and the slice's marks lowered after (A-926). The bytes the object took, and whether
+/// some is left; none where nothing is committed or the shard keeps no content object.
+fn give_back_dead_journal(s: &mut ShardState, left: &mut usize) -> (usize, bool) {
   let (slots_start, slots_end) = s.content_range;
   let (log_start, log_end) = s.delta_range;
   let Some(dead) = s.journal.dead_ranges(
@@ -5802,41 +6461,112 @@ fn return_dead_recovery_timed(
   ) else {
     return (0, false);
   };
-  let slice = give_back_slice(s);
-  let started = cpu();
+  // Each dead range runs to its memory's end (the stale slot whole, the log past its tail), so it is given back to the
+  // object's page boundary at or past its last byte, within that: the journal's extents are bytes (A-926), and a
+  // give-back takes whole pages only, so a range ending off a page left every page-sized piece of the top-down walk
+  // straddling two pages, and a one-page slice gave nothing back at all. In the object's own pages, since a region need
+  // not start on one.
+  let page = usize::try_from(s.config.geometry.page).unwrap_or(1).max(1);
+  let page_end = |base: usize, range: (usize, usize), limit: usize| -> (usize, usize) {
+    dead_to_pages(base, range, limit, page)
+  };
+  let (first, second) = slates_vfs::recover::slots_of_memory(slots_end.saturating_sub(slots_start));
+  let stale_end = if dead.stale_slot.0 == first.0 {
+    first.0.saturating_add(first.1)
+  } else {
+    second.0.saturating_add(second.1)
+  };
+  let dead = slates_vfs::checkpoint_log::DeadRanges {
+    stale_slot: page_end(slots_start, dead.stale_slot, stale_end),
+    log_past_tail: page_end(
+      log_start,
+      dead.log_past_tail,
+      log_end.saturating_sub(log_start),
+    ),
+  };
   let Some(object) = s.content.as_mut() else {
     return (0, false);
   };
-  let mut left = slice;
+  let mut asked = 0usize;
   // The top `left` bytes of `(offset, len)` within the region at `base`: given back, the offset they start at (what
-  // the journal records), and the bytes the object took. `None` when the object refused.
+  // the journal records), and the bytes the object took; the whole pages it was asked for counted in `asked`. `None`
+  // when the object refused.
   let mut give_back = |base: usize, (offset, len): (usize, usize)| -> Option<(usize, usize)> {
-    let piece = len.min(left);
+    let piece = len.min(*left);
     let from = offset.saturating_add(len).saturating_sub(piece);
     if piece == 0 {
       return Some((from, 0));
     }
-    let bytes = object.discard(base.checked_add(from)?, piece).ok()?;
-    left = left.saturating_sub(piece);
+    let start = base.checked_add(from)?;
+    let bytes = object.discard(start, piece).ok()?;
+    let whole = start
+      .saturating_add(piece)
+      .checked_div(page)
+      .unwrap_or(0)
+      .saturating_mul(page)
+      .saturating_sub(start.checked_next_multiple_of(page).unwrap_or(usize::MAX));
+    asked = asked.saturating_add(whole);
+    *left = left.saturating_sub(piece);
     Some((from, bytes))
   };
   let stale_slot = give_back(slots_start, dead.stale_slot);
   let log_past_tail = give_back(log_start, dead.log_past_tail);
+  s.count(RECOVERY_ASKED, u64::try_from(asked).unwrap_or(u64::MAX));
   s.journal.given_back_from(
     stale_slot.map(|(from, _)| from.saturating_sub(dead.stale_slot.0)),
     log_past_tail.map(|(from, _)| from),
   );
-  learn_give_back_rate(s, slice.saturating_sub(left), spent_since(started, cpu()));
+  // The marks fall with what was given back, after it (A-926): a crash between leaves them ahead, never behind.
+  if let (Some(log), Some(object)) = (s.write_log.as_mut(), s.content.as_mut()) {
+    let _lowered = log.lower_journal_marks(object, s.journal.written());
+  }
   let returned = stale_slot
     .map_or(0, |(_, bytes)| bytes)
     .saturating_add(log_past_tail.map_or(0, |(_, bytes)| bytes));
-  s.count(
-    RECOVERY_RETURNED,
-    u64::try_from(returned).unwrap_or(u64::MAX),
-  );
   let more = stale_slot.is_some_and(|(from, _)| from > dead.stale_slot.0)
     || log_past_tail.is_some_and(|(from, _)| from > dead.log_past_tail.0);
   (returned, more)
+}
+
+/// The dead range `(offset, len)` of a memory `limit` bytes long at `base` in the content object, as the journal's
+/// give-back walks it from the top (A-926): its end moved to an object page boundary, so a one-page piece from the top
+/// is a whole page. Up to the boundary at or past its last byte where the memory reaches it; else down to the last
+/// boundary inside the memory, the bytes past it lying in a page the next region shares, which no give-back takes
+/// (main's Windows CI red of 2026-11-27: a memory ending off a page left every one-page piece straddling two). A range
+/// already given back whole stays empty: rounded, an empty range's partial page took a share of every slice and gave
+/// nothing back, and the give-back never ended.
+fn dead_to_pages(
+  base: usize,
+  (offset, len): (usize, usize),
+  limit: usize,
+  page: usize,
+) -> (usize, usize) {
+  if len == 0 {
+    return (offset, 0);
+  }
+  let page = page.max(1);
+  let up = base
+    .saturating_add(offset)
+    .saturating_add(len)
+    .checked_next_multiple_of(page)
+    .unwrap_or(usize::MAX);
+  let memory_end = base.saturating_add(limit);
+  let end = if up <= memory_end {
+    up
+  } else {
+    memory_end.saturating_sub(memory_end.checked_rem(page).unwrap_or(0))
+  };
+  let end = end.saturating_sub(base).max(offset);
+  (offset, end.saturating_sub(offset))
+}
+
+/// The free blocks one step of a give-back walks (A-226): an archive slice's bytes over the discard size, one at least.
+pub(crate) fn purge_slice_blocks(s: &ShardState) -> usize {
+  usize::try_from(s.config.archive_slice_bytes())
+    .unwrap_or(usize::MAX)
+    .checked_div(s.config.discard_from_bytes.max(1))
+    .unwrap_or(0)
+    .max(1)
 }
 
 /// Gives an idle shard's resident free content, and its emptied write log's pages, back to the OS (A-105): when the
@@ -5864,11 +6594,7 @@ async fn purge_if_idle() -> GiveBack {
         return None;
       }
       s.count(TICKS_IDLE, 1);
-      let slice_blocks = usize::try_from(s.config.archive_slice_bytes())
-        .unwrap_or(usize::MAX)
-        .checked_div(s.config.discard_from_bytes.max(1))
-        .unwrap_or(0)
-        .max(1);
+      let slice_blocks = purge_slice_blocks(s);
       let purged = s.store.content.arena_mut().purge(slice_blocks);
       let (log, recovery_left) = if purged.more {
         (0, false)
@@ -5883,6 +6609,10 @@ async fn purge_if_idle() -> GiveBack {
         CONTENT_PURGE_KEPT_SHORT,
         u64::try_from(purged.kept_short).unwrap_or(u64::MAX),
       );
+      if !purged.more {
+        // Every free page given back: no give-back past a keep is owed (`ShardState::give_back_keep`, goal 93 P7).
+        s.give_back_keep = None;
+      }
       // While any give-back is left, the next turn gives back another (A-226).
       Some(purged.more || recovery_left)
     })
@@ -6707,6 +7437,19 @@ async fn boot_before_claims(listener: &mut Listener, control: u16, shards: &[Sha
   true
 }
 
+/// Marks in the anchor's segment that this daemon serves (`slates_anchor::layout::SUP_SERVING`), now in the heartbeat's
+/// host domain, over a mapping of its own; nothing where the segment cannot be mapped or holds no supervision block.
+fn mark_serving(handoff: &Handoff, len: usize, identity: &Identity) {
+  let Ok(segment) = AnchorSegment::attach(handoff, len, identity) else {
+    return;
+  };
+  if let Ok(supervision) = segment.supervision() {
+    supervision.mark_serving(slates_vfs::clock::Clock::monotonic_ns(
+      &mut slates_vfs::clock::HostClock::new(),
+    ));
+  }
+}
+
 /// The control shard's loop: the rendezvous, the heartbeat, and a client handed to its shard
 /// as a spawned task (sharing by move). Every client region is named under `region_names`
 /// ([`region_name_key`]).
@@ -6760,6 +7503,13 @@ async fn control_loop(
   // daemon served at once, so a create the moment it served was refused.
   #[cfg(windows)]
   crate::content_extents::hold_before_serving(&config).await;
+  // The start is done, every shard's recovery included: this loop runs on the control shard, which runs nothing until
+  // its own start ends, and the boot above asked every other shard, each answering only once its start ended. An exit
+  // from here on is a daemon that recovered, which the anchor's restart bound does not count; one before is a failed
+  // start (`slates_anchor::layout::SUP_SERVING`, A-311). Until 2026-11-24 the daemon's role marked it as soon as
+  // `Daemon::start` returned, before any shard's start ended: a start that spun past its window on every restart was
+  // never counted (r865, 1,189 restarts in 44 minutes).
+  mark_serving(&handoff, len, &identity);
   // Clients this daemon handed out, so a wanted id that is live is not given twice; bounded
   // by the daemon's client capacity, refused typed beyond it (AC-2.6). A client's shard is
   // its id's residue, so a client reconnecting under its old id after a restart lands on the
@@ -7986,19 +8736,20 @@ mod tests {
     let (sent, got) = std::sync::mpsc::channel();
     let put = object.clone();
     let (made, repository) = std::sync::mpsc::channel();
+    // A repository beside the object, so the successor's recovery replays its records and then frees every restored
+    // window nothing holds (`release_unheld`): the region hold must be what keeps the object.
+    let beside = crate::git_push::tests::git_repository_on(&first, "beside");
+    crate::git_push::tests::pushed_from_the_fixtures_on(&first, beside, &["create"]);
     first
-      .observe(shard, move |state| {
-        // A repository beside the object, so the successor's recovery replays its records and then frees every restored
-        // window nothing holds (`release_unheld`): the region hold must be what keeps the object.
-        let repository = crate::git_push::tests::git_repository(state, "beside");
-        crate::git_push::tests::pushed_from_the_fixtures(state, repository, &["create"]);
-        let _ = made.send(repository);
+      .observe(shard, move |_| {
+        let _ = made.send(beside);
       })
       .unwrap();
     let repository = repository.recv().expect("the repository made");
     first
       .observe(shard, move |state| {
         let origin = state.shard;
+        let local = state.fleet.host();
         let put = put.clone();
         let sent = sent.clone();
         let task = slates_rt::futures::spawn(async move {
@@ -8006,7 +8757,9 @@ mod tests {
           let mut answers = Vec::new();
           for (at, chunk) in put.chunks(part).enumerate() {
             let request = HomeMessage::PutPart {
+              configuration: 0,
               owners: vec![crate::vcs_store::homes::TEST_OWNER],
+              durable: true,
               identity,
               total,
               offset: u64::try_from(at * part).unwrap(),
@@ -8014,7 +8767,7 @@ mod tests {
             }
             .encode();
             let reply = crate::vcs_store::homes::serve_remote(
-              origin,
+              (origin, local),
               &request,
               crate::daemon::LIVENESS_BUDGET_NS,
             )
@@ -8039,6 +8792,7 @@ mod tests {
     let (sent, got) = std::sync::mpsc::channel();
     let read = move |state: &mut crate::state::ShardState| {
       let origin = state.shard;
+      let local = state.fleet.host();
       let sent = sent.clone();
       if let Ok(task) = slates_rt::futures::spawn(async move {
         // The read only once the repository is recovered, so every restored window nothing held is freed by then.
@@ -8061,7 +8815,7 @@ mod tests {
           }
           .encode();
           let reply = crate::vcs_store::homes::serve_remote(
-            origin,
+            (origin, local),
             &request,
             crate::daemon::LIVENESS_BUDGET_NS,
           )
@@ -8148,9 +8902,9 @@ mod tests {
     first.bootstrap(true).unwrap();
     let shard = first.shards.first().copied();
     let (sent, got) = std::sync::mpsc::channel();
+    let repository = crate::git_push::tests::git_repository_on(&first, "barrier");
     first
-      .observe(shard, move |state| {
-        let repository = crate::git_push::tests::git_repository(state, "barrier");
+      .observe(shard, move |_| {
         let request = crate::git_push::tests::chain()
           .into_iter()
           .next()
@@ -8375,7 +9129,7 @@ mod tests {
     let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
     first.bootstrap(true).unwrap();
     let shard = first.shards.first().copied();
-    let (pack, bytes, before) = first
+    let (pack, bytes, landing) = first
       .observe(shard, |state| {
         let window = state.store.content.chunk_bytes();
         state.vcs_stores.content_made(window).unwrap();
@@ -8403,11 +9157,19 @@ mod tests {
           sections: 0,
         };
         let parts = vec![(slates_store::log::SectionKind::Payload, bytes.clone())];
-        assert!(crate::test_store::land_blocking(
-          state.vcs_disk.clone().unwrap(),
-          header,
-          parts
-        ));
+        (
+          pack,
+          bytes,
+          (state.vcs_disk.clone().unwrap(), header, parts),
+        )
+      })
+      .unwrap();
+    // Landed from the test's thread, between observations: waited for on the shard's own thread, the store's commit
+    // would hold the shard (test_store::refuse_on_a_shard).
+    let (disk, header, parts) = landing;
+    assert!(crate::test_store::land_blocking(disk, header, parts));
+    let before = first
+      .observe(shard, move |state| {
         let here = state.shard;
         crate::vcs_store::let_go_landed_pack_among(state, &pack, &[here]);
         crate::verbs::publish_shard(state).unwrap();
@@ -8418,7 +9180,7 @@ mod tests {
             .filter(|(window, _)| content.is_away(window))
             .count()
         });
-        (pack, bytes, (records, gone))
+        (records, gone)
       })
       .unwrap();
     first.stop();
@@ -8447,7 +9209,11 @@ mod tests {
     assert!(records.len() > 1, "a record for each window: {records:?}");
     assert_eq!(gone, records.len(), "every recorded window let go");
     assert_eq!(restored, records, "each record taken back as it was");
-    assert!(read == Some(bytes), "the pack read whole after the restart");
+    assert!(
+      read.as_ref() == Ok(&bytes),
+      "the pack read whole after the restart: {:?}",
+      read.err()
+    );
   }
 
   /// Goal 93 item 2b(b), Mercurial's half of the seam (w-hg's note of 2026-11-22, main 01a20182's ruling of 18:43: an hg
@@ -8612,49 +9378,72 @@ mod tests {
       .collect();
     let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
     first.bootstrap(true).unwrap();
-    let (repository, packs) = first
-      .observe(first.shards.first().copied(), move |state| {
-        use crate::vcs_store::paths::tests::{ask, git_repository};
+    let (repository, packs) = crate::test_store::run_on_first(
+      &first,
+      move || async move {
+        use crate::vcs_store::paths::tests::{ask, git_made, recorded_git_submit_awaited};
+        use crate::vcs_store::tests::on_state;
         use slates_ipc::protocol::{ReplyBody, RequestBody};
-        let (repository, green) = git_repository(state, "held");
-        let ReplyBody::WorkCreated { id: work, .. } = ask(
-          state,
-          RequestBody::CreateWork {
-            green,
-            name: "work-held".to_owned(),
-          },
-        ) else {
+        let (repository, green) = git_made("held").await;
+        let work = on_state(|state| {
+          let ReplyBody::WorkCreated { id: work, .. } = ask(
+            state,
+            RequestBody::CreateWork {
+              green,
+              name: "work-held".to_owned(),
+            },
+          ) else {
+            return None;
+          };
+          ask(
+            state,
+            RequestBody::Edit {
+              work,
+              path: "/large".to_owned(),
+              at: 0,
+              delete_len: 0,
+              bytes: blob.clone(),
+            },
+          );
+          Some(work)
+        });
+        let Some(work) = work else {
           panic!("no work");
         };
-        ask(
-          state,
-          RequestBody::Edit {
-            work,
-            path: "/large".to_owned(),
-            at: 0,
-            delete_len: 0,
-            bytes: blob.clone(),
-          },
+        // A git green's submit is a client's recorded request (A-896), awaited from a task of the shard: its
+        // refinement, made commit and whole build run as the shard's own tasks run them.
+        let submitted =
+          recorded_git_submit_awaited(crate::identities::authored(work, "held")).await;
+        assert!(
+          matches!(
+            submitted,
+            ReplyBody::Submitted {
+              version: Some(_),
+              ..
+            }
+          ),
+          "{submitted:?}"
         );
-        ask(state, crate::identities::authored(work, "held"));
-        crate::vcs_store::paths::whole_build::settle(state);
-        let packs: Vec<slates_vcs::ContentId> = state
-          .vcs_stores
-          .git_ref(repository)
-          .map(|(_, store)| store.repository.packs().map(|(pack, _)| pack).collect())
-          .unwrap_or_default();
-        let here = state.shard;
-        for pack in &packs {
-          crate::vcs_store::let_go_landed_pack_among(state, pack, &[here]);
-        }
-        let away = state
-          .vcs_stores
-          .content()
-          .is_some_and(|content| packs.iter().any(|pack| !content.holds_whole(pack)));
-        assert!(away, "the commit's pack let go by hand");
-        (repository, packs)
-      })
-      .unwrap();
+        on_state(|state| {
+          let packs: Vec<slates_vcs::ContentId> = state
+            .vcs_stores
+            .git_ref(repository)
+            .map(|(_, store)| store.repository.packs().map(|(pack, _)| pack).collect())
+            .unwrap_or_default();
+          let here = state.shard;
+          for pack in &packs {
+            crate::vcs_store::let_go_landed_pack_among(state, pack, &[here]);
+          }
+          let away = state
+            .vcs_stores
+            .content()
+            .is_some_and(|content| packs.iter().any(|pack| !content.holds_whole(pack)));
+          assert!(away, "the commit's pack let go by hand");
+          (repository, packs)
+        })
+      },
+      crate::test_store::HISTORY_PATIENCE,
+    );
     assert!(!packs.is_empty(), "the commit landed a pack");
     first.publish_every_shard().unwrap();
     first.stop();
@@ -8709,6 +9498,185 @@ mod tests {
     }
   }
 
+  /// Bytes no deflate shortens (a xorshift's stream), `len` of them: a file whose pack is as long as it.
+  fn incompressible(len: usize) -> Vec<u8> {
+    let mut word = 0x9e37_79b9_7f4a_7c15u64;
+    (0..len)
+      .map(|_| {
+        word ^= word << 13;
+        word ^= word >> 7;
+        word ^= word << 17;
+        word.to_le_bytes()[0]
+      })
+      .collect()
+  }
+
+  /// What keeps a restarted daemon's segment, rendezvous and store alive: dropped after the daemon stops.
+  type Restarted = (
+    crate::test_store::TestStore,
+    slates_anchor::AnchorSegment,
+    slates_ipc::HeldRendezvous,
+  );
+
+  /// A store-backed daemon `instance` over a fresh segment, `request` pushed to its repository `landed` as an edge
+  /// drives a push (`git_push::tests::homed_drive`), every window of the pushed pack let go (marked landed, as goal
+  /// 93's landed let-go leaves it: [`let_go_picked`]) and the image published, then stopped (a crash) and a successor
+  /// started over the same segment and store, its content store holding none of the pack: the successor, what keeps it
+  /// alive, and the repository.
+  fn pushed_and_restarted(
+    instance: &str,
+    request: Vec<u8>,
+  ) -> (super::Daemon, Restarted, slates_db::catalog::RepositoryId) {
+    let store = crate::test_store::TestStore::start(instance);
+    let profile = test_profile();
+    let instance = format!("{instance}-{}", std::process::id());
+    let mut config = crate::DaemonConfig::derive(&profile, &instance, Some(1));
+    config.vcs_disk = Some(store.handle());
+    let segment =
+      slates_anchor::AnchorSegment::create(&instance, &profile.facts.identity, config.geometry)
+        .unwrap()
+        .with_content(&super::content_name_of(&instance), config.content_bytes())
+        .unwrap();
+    let rendezvous = slates_ipc::HeldRendezvous::hold(&instance).unwrap();
+    let source = || {
+      let (handoff, len) = segment.handoff().unwrap();
+      super::SegmentSource::Handoff {
+        handoff,
+        len,
+        content: segment.content_handoff().unwrap(),
+        rendezvous: rendezvous.adoption(),
+      }
+    };
+    let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
+    first.bootstrap(true).unwrap();
+    let repository = crate::git_push::tests::git_repository_on(&first, "landed");
+    let pack = request
+      .windows(4)
+      .position(|magic| magic == b"PACK")
+      .and_then(|at| request.get(at..))
+      .expect("the request's pack")
+      .to_vec();
+    let (sent, got) = std::sync::mpsc::channel();
+    first
+      .observe(first.shards.first().copied(), move |_| {
+        let task = slates_rt::futures::spawn(async move {
+          let answered = crate::git_push::tests::homed_drive(repository, &request).await;
+          let _ = sent.send(answered.map(|_| ()));
+        })
+        .unwrap();
+        slates_rt::futures::detach(task).unwrap();
+      })
+      .unwrap();
+    got
+      .recv()
+      .expect("the push answered")
+      .expect("the push homed, landed and answered");
+    first
+      .observe(first.shards.first().copied(), move |state| {
+        let window = state
+          .vcs_stores
+          .content()
+          .map_or(1, slates_vcs::ContentStore::window);
+        let windows: Vec<_> = pack.chunks(window).map(slates_vcs::ContentId::of).collect();
+        let_go_picked(state, &windows, &mut || true);
+      })
+      .unwrap();
+    first.publish_every_shard().unwrap();
+    first.stop();
+    let second = super::Daemon::start(&profile, config, source()).unwrap();
+    (second, (store, segment, rendezvous), repository)
+  }
+
+  /// What a successor's recovery of `repository` read, once it ended (recovered, or a replay refused): whether it
+  /// recovered, the replays refused, the changesets read, the most of its pack a replay held at once, and the bound a
+  /// replay's read of its pack is held within ([`crate::vcs_store::replay_pack_bound`]).
+  fn recovered_reading(
+    daemon: &super::Daemon,
+    repository: slates_db::catalog::RepositoryId,
+  ) -> (bool, u64, u64, u64, usize) {
+    let (sent, got) = std::sync::mpsc::channel();
+    let watch = move |_: &mut crate::state::ShardState| {
+      let sent = sent.clone();
+      let task = slates_rt::futures::spawn(async move {
+        loop {
+          let seen = crate::state::with_state(|state| {
+            let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+            let recovered = state.vcs_stores.unrecovered(repository).is_none()
+              && !state.vcs_stores.rebuilding(repository)
+              && state.vcs_stores.holds(repository);
+            let quantum = state.config.step_quantum_ns();
+            (
+              recovered,
+              count(crate::vcs_store::REPLAY_REFUSED),
+              count(crate::vcs_store::CHANGESET_READ),
+              count(crate::vcs_store::REPLAY_PACK_HELD_MOST),
+              crate::vcs_store::replay_pack_bound(&state.config, quantum),
+            )
+          });
+          if let Some(seen) = seen
+            && (seen.0 || seen.1 > 0)
+          {
+            let _ = sent.send(seen);
+            break;
+          }
+          slates_rt::futures::yield_now().await;
+        }
+      });
+      if let Ok(task) = task {
+        let _ = slates_rt::futures::detach(task);
+      }
+    };
+    let shard = daemon.shards.first().copied();
+    let started = std::time::Instant::now();
+    let bound = std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS);
+    while daemon.observe(shard, watch.clone()).is_err() {
+      assert!(
+        started.elapsed() < bound,
+        "the successor's shard never took the watch"
+      );
+      std::thread::park_timeout(std::time::Duration::from_millis(50));
+    }
+    got.recv().expect("recovered")
+  }
+
+  /// Main's order of 2026-11-26 (C2 of w-git's close list: a replay read its record's pack whole from the node's store,
+  /// one buffer as long as the pack, a working set that grows with the push, §2 item 8). Do: push a create whose one
+  /// file is incompressible and [`REPLAY_PACKS`] times the bound a replay's read of its pack is held within, its pack
+  /// as long; start a successor over the same segment and store, which recovers the repository by reading the push's
+  /// changeset. Expect: recovered, no replay refused, one changeset read; the most of its pack the replay held at once
+  /// (`vcs_store.git_replay_pack_held_most`) within the bound, the pack past it. Red before: the whole pack in one
+  /// buffer.
+  #[test]
+  fn t_c2_a_restarts_replay_reads_its_records_pack_a_piece_at_a_time_within_its_bound() {
+    let profile = test_profile();
+    let config = crate::DaemonConfig::derive(&profile, "c2-replay-bound", Some(1));
+    let bound = crate::vcs_store::replay_pack_bound(&config, config.step_quantum_ns());
+    let file = incompressible(bound.saturating_mul(REPLAY_PACKS));
+    let (request, _) = crate::git_push::tests::create_of_file(file.clone());
+    let (successor, kept, repository) = pushed_and_restarted("c2-replay-bound", request);
+    let (recovered, refused, read, held_most, bound) = recovered_reading(&successor, repository);
+    successor.stop();
+    drop(kept);
+    eprintln!(
+      "replay held at most {held_most} B of a pack past {} B, bound {bound} B",
+      file.len()
+    );
+    assert!(file.len() > bound, "the pack past the bound");
+    assert_eq!(
+      (recovered, refused, read),
+      (true, 0, 1),
+      "recovered from its changeset"
+    );
+    assert!(
+      held_most > 0 && held_most <= u64::try_from(bound).unwrap(),
+      "the replay held {held_most} B of its pack at once, past the bound {bound} B"
+    );
+  }
+
+  /// Shape: how many times [`crate::vcs_store::replay_pack_bound`] the C2 test's pack is: past it by more than its
+  /// pieces' rounding.
+  const REPLAY_PACKS: usize = 4;
+
   /// A-767 C5 (git onto the changeset store; main's order of 2026-11-20 ~21:20: "red first: a stock git push lands as
   /// one changeset, and a daemon restarted with kill -9 replays it"). Do: on a daemon over a retained anchor segment
   /// holding a store (the one shared test store), create a git repository and push the fixtures' `create` as stock git
@@ -8745,9 +9713,9 @@ mod tests {
     first.bootstrap(true).unwrap();
     let shard = first.shards.first().copied();
     let (sent, got) = std::sync::mpsc::channel();
+    let repository = crate::git_push::tests::git_repository_on(&first, "landed");
     first
-      .observe(shard, move |state| {
-        let repository = crate::git_push::tests::git_repository(state, "landed");
+      .observe(shard, move |_| {
         let request = crate::git_push::tests::chain()
           .into_iter()
           .next()
@@ -8940,36 +9908,55 @@ mod tests {
     let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
     first.bootstrap(true).unwrap();
     let written = blob.clone();
-    let before = first
-      .observe(first.shards.first().copied(), move |state| {
-        use crate::vcs_store::paths::tests::{ask, git_repository};
+    let before = crate::test_store::run_on_first(
+      &first,
+      move || async move {
+        use crate::vcs_store::paths::tests::{ask, git_made, recorded_git_submit_awaited};
+        use crate::vcs_store::tests::on_state;
         use slates_ipc::protocol::{ReplyBody, RequestBody};
-        let (_, green) = git_repository(state, "large");
-        let made = ask(
-          state,
-          RequestBody::CreateWork {
-            green,
-            name: "work-large".to_owned(),
-          },
+        let (_, green) = git_made("large").await;
+        let work = on_state(|state| {
+          let made = ask(
+            state,
+            RequestBody::CreateWork {
+              green,
+              name: "work-large".to_owned(),
+            },
+          );
+          let ReplyBody::WorkCreated { id: work, .. } = made else {
+            return None;
+          };
+          ask(
+            state,
+            RequestBody::Edit {
+              work,
+              path: "/large".to_owned(),
+              at: 0,
+              delete_len: 0,
+              bytes: written,
+            },
+          );
+          Some(work)
+        });
+        let work = work?;
+        // A git green's submit is a client's recorded request (A-896), awaited from a task of the shard: its
+        // refinement, made commit and whole build run as the shard's own tasks run them.
+        let submitted =
+          recorded_git_submit_awaited(crate::identities::authored(work, "large")).await;
+        assert!(
+          matches!(
+            submitted,
+            ReplyBody::Submitted {
+              version: Some(_),
+              ..
+            }
+          ),
+          "{submitted:?}"
         );
-        let ReplyBody::WorkCreated { id: work, .. } = made else {
-          return None;
-        };
-        ask(
-          state,
-          RequestBody::Edit {
-            work,
-            path: "/large".to_owned(),
-            at: 0,
-            delete_len: 0,
-            bytes: written,
-          },
-        );
-        ask(state, crate::identities::authored(work, "large"));
-        crate::vcs_store::paths::whole_build::settle(state);
-        read(state)
-      })
-      .unwrap();
+        on_state(|state| read(state))
+      },
+      crate::test_store::HISTORY_PATIENCE,
+    );
     first.publish_every_shard().unwrap();
     first.stop();
     let second = super::Daemon::start(&profile, config, source()).unwrap();
@@ -9023,10 +10010,10 @@ mod tests {
     );
   }
 
-  /// What a restart must keep of the repository content store whole (A-767 C1 step 2b): its windows let go with their
-  /// lengths, its lists and its names, each in order.
+  /// What a restart must keep of the repository content store whole (A-767 C1 step 2b): its windows let go at their
+  /// let-go numbers with their lengths (A-923), its lists and its names, each in order.
   type StoreWhole = (
-    Vec<(slates_vcs::ContentId, u64)>,
+    Vec<(slates_vcs::AwayAt, u64)>,
     Vec<slates_vcs::ContentId>,
     Vec<(slates_vcs::ContentId, slates_vcs::ContentId)>,
   );
@@ -9097,42 +10084,65 @@ mod tests {
     let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
     first.bootstrap(true).unwrap();
     let written = blob.clone();
-    let windows = first
-      .observe(first.shards.first().copied(), move |state| {
-        use crate::vcs_store::paths::tests::{ask, git_repository};
+    let windows = crate::test_store::run_on_first(
+      &first,
+      move || async move {
+        use crate::vcs_store::paths::tests::{ask, git_made, recorded_git_submit_awaited};
+        use crate::vcs_store::tests::on_state;
         use slates_ipc::protocol::{ReplyBody, RequestBody};
-        let (_, green) = git_repository(state, "large");
-        let ReplyBody::WorkCreated { id: work, .. } = ask(
-          state,
-          RequestBody::CreateWork {
-            green,
-            name: "work-large".to_owned(),
-          },
-        ) else {
+        let (_, green) = git_made("large").await;
+        let work = on_state(|state| {
+          let ReplyBody::WorkCreated { id: work, .. } = ask(
+            state,
+            RequestBody::CreateWork {
+              green,
+              name: "work-large".to_owned(),
+            },
+          ) else {
+            return None;
+          };
+          ask(
+            state,
+            RequestBody::Edit {
+              work,
+              path: "/large".to_owned(),
+              at: 0,
+              delete_len: 0,
+              bytes: written.clone(),
+            },
+          );
+          Some(work)
+        });
+        let Some(work) = work else {
           return Vec::new();
         };
-        ask(
-          state,
-          RequestBody::Edit {
-            work,
-            path: "/large".to_owned(),
-            at: 0,
-            delete_len: 0,
-            bytes: written.clone(),
-          },
+        // A git green's submit is a client's recorded request (A-896), awaited from a task of the shard: its
+        // refinement, made commit and whole build run as the shard's own tasks run them.
+        let submitted =
+          recorded_git_submit_awaited(crate::identities::authored(work, "large")).await;
+        assert!(
+          matches!(
+            submitted,
+            ReplyBody::Submitted {
+              version: Some(_),
+              ..
+            }
+          ),
+          "{submitted:?}"
         );
-        ask(state, crate::identities::authored(work, "large"));
-        crate::vcs_store::paths::whole_build::settle(state);
-        let window = state
-          .vcs_stores
-          .content()
-          .map_or(1, slates_vcs::ContentStore::window);
-        written
-          .chunks(window)
-          .map(slates_vcs::ContentId::of)
-          .collect::<Vec<_>>()
-      })
-      .unwrap();
+        on_state(|state| {
+          let window = state
+            .vcs_stores
+            .content()
+            .map_or(1, slates_vcs::ContentStore::window);
+          written
+            .chunks(window)
+            .map(slates_vcs::ContentId::of)
+            .collect::<Vec<_>>()
+        })
+      },
+      crate::test_store::HISTORY_PATIENCE,
+    );
     assert!(windows.len() > 1, "the file past one window");
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut daemon = first;
@@ -9278,13 +10288,10 @@ mod tests {
     };
     let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
     first.bootstrap(true).unwrap();
+    let repository = crate::git_push::tests::git_repository_on(&first, "large");
+    let _ = crate::git_push::tests::pushed_on(&first, repository, &request);
     let unread = first
-      .observe(first.shards.first().copied(), move |state| {
-        let repository = crate::git_push::tests::git_repository(state, "large");
-        let received = crate::git_push::tests::pushed(state, repository, &request);
-        let _ = received;
-        read(state)
-      })
+      .observe(first.shards.first().copied(), move |state| read(state))
       .unwrap();
     let before = until_read(&first);
     first.publish_every_shard().unwrap();
@@ -9315,6 +10322,12 @@ mod tests {
   /// recovery keeps it in RAM), and the text read back whole through the node's store. Before stage B the entry waited
   /// for the shard's image to keep the text (A-727 slice b's barrier); before part 2 (b) the recovery read every stored
   /// text back into the content store.
+  ///
+  /// The schedule ThreadSanitizer's lane met (diags 5 and 7), held natively: the first daemon publishes only the image
+  /// its commit's apply makes, the text whole in it, never its checkpoint's (`verbs::PUBLICATIONS_LEFT`). The successor
+  /// restores the text whole, and the chain names it as a run its replay never reads (a new file's whole text): the
+  /// recovery, with nothing to bring back, made no content store and found nothing whole, and the text stayed in RAM for
+  /// good. It now makes the store before it judges, and lets go every named text it finds whole.
   #[test]
   fn a_subversion_commits_stored_text_survives_a_crash_right_after_its_entry() {
     use slates_anchor::AnchorSegment;
@@ -9378,6 +10391,10 @@ mod tests {
             locks: slates_svn::lock::CommitLocks::default(),
           };
           let owner = crate::repository::svn_commit::tests::owner();
+          // The schedule TSan's lane met (diags 5 and 7): the commit's apply publishes its image, with the text whole,
+          // and the stop comes before the checkpoint's: the successor restores the text whole, and the chain's entry
+          // names it whole, read by no replay.
+          crate::verbs::PUBLICATIONS_LEFT.with(|left| left.set(Some(1)));
           let landed =
             crate::repository::svn_commit::land_work((&owner, repository), work, &texts).await;
           let _ = sent.send((repository, landed.map(|landed| landed.map(|_| ()))));
@@ -9400,6 +10417,16 @@ mod tests {
     let shard = second.shards.first().copied();
     let identity = text.identity;
     let size = text.size;
+    // Whether the successor's first look found the text whole in its content store: a restore that kept it, which a
+    // recovery bringing back only what it lacks never lets go (main's TSan diag 45544003056).
+    let whole_at_start = second
+      .observe(shard, move |state| {
+        state
+          .vcs_stores
+          .content()
+          .is_some_and(|content| content.holds_whole(&slates_vcs::ContentId(identity)))
+      })
+      .ok();
     let read = || {
       second
         .observe(shard, move |state| {
@@ -9420,15 +10447,34 @@ mod tests {
         })
         .ok()
     };
+    // Settled: recovered with nothing of the text resident, or a replay refused. A recovery goes on after the daemon's
+    // start returns and lets go what it read last, so a slow lane can read the repository recovered with the text still
+    // resident (main's TSan diag 45411303175: `(true, 0, true)` at the first recovered read); a let-go that never came
+    // still fails, at the lane's patience.
+    let patience = u32::try_from(600 * crate::test_lane::slowdown()).unwrap_or(u32::MAX);
     let deadline =
-      std::time::Instant::now() + std::time::Duration::from_millis(50).saturating_mul(600);
+      std::time::Instant::now() + std::time::Duration::from_millis(50).saturating_mul(patience);
+    let settled = |seen: &(bool, u64, bool)| (seen.0 && !seen.2) || seen.1 > 0;
     let mut seen = read();
-    while std::time::Instant::now() < deadline
-      && !seen.as_ref().is_some_and(|seen| seen.0 || seen.1 > 0)
-    {
+    while std::time::Instant::now() < deadline && !seen.as_ref().is_some_and(settled) {
       std::thread::park_timeout(std::time::Duration::from_millis(50));
       seen = read();
     }
+    // What the successor brought back, let go and kept pinned, and whether it held the text whole at its first look: a
+    // failure in a slow lane tells a pin's refusal, a whole restore and a text the recovery never named apart.
+    let counted = second
+      .observe(shard, |state| {
+        [
+          crate::vcs_store::svn_texts::PIECE_FETCHED,
+          crate::vcs_store::svn_texts::NAMED_BROUGHT_BACK,
+          crate::vcs_store::svn_texts::NAMED_FOUND_WHOLE,
+          crate::vcs_store::name_holds::LANDED_TEXT_LET_GO_BYTES,
+          crate::vcs_store::name_holds::LANDED_TEXT_PINNED_READER,
+          crate::vcs_store::name_holds::LANDED_TEXT_PINNED_HOMES,
+        ]
+        .map(|name| (name, state.refusals.get(name).copied().unwrap_or(0)))
+      })
+      .ok();
     // The text read back whole through the node's store, as a reader that needs it whole does, then given back.
     let (sent, got) = std::sync::mpsc::channel();
     let len = text.size;
@@ -9456,10 +10502,219 @@ mod tests {
       .expect("the read answered");
     second.stop();
     drop(segment);
-    assert_eq!(seen, Some((true, 0, false)));
+    assert_eq!(
+      seen,
+      Some((true, 0, false)),
+      "{counted:?}; whole at the successor's start: {whole_at_start:?}"
+    );
     assert!(
       whole == Some(bytes),
       "the text did not read back whole through the store"
+    );
+  }
+
+  /// Lands one Subversion work adding `/a.txt` of `bytes` on `daemon`'s first shard (`svn_commit::land_work`): the
+  /// repository and the text.
+  fn landed_svn_text(
+    daemon: &super::Daemon,
+    bytes: &[u8],
+  ) -> (slates_db::catalog::RepositoryId, slates_svn::index::Text) {
+    use slates_svn::commit::drive::TextSink;
+    let text = slates_svn::commit::drive::text_of(bytes).unwrap();
+    let (sent, got) = std::sync::mpsc::channel();
+    let put = bytes.to_vec();
+    daemon
+      .observe(daemon.shards.first().copied(), move |_state| {
+        let task = slates_rt::futures::spawn(async move {
+          let (repository, _) = crate::repository::svn_commit::tests::subversion("old-aways").await;
+          let texts = slates_svn::commit::drive::HeldTexts::new();
+          let staged = texts.stage(None).unwrap();
+          texts.append(staged, &put).unwrap();
+          texts.seal(staged, text.identity).unwrap();
+          let work = slates_svn::commit::drive::Work {
+            head: 0,
+            record: slates_svn::index::RevisionRecord {
+              transaction: "0-1".to_owned(),
+              changes: vec![slates_svn::index::ChangedPath {
+                path: "/a.txt".to_owned(),
+                action: slates_svn::index::Action::Add,
+                kind: slates_svn::index::NodeKind::File,
+                copy_from: None,
+                text: Some(text),
+                properties: None,
+                mergeinfo_modified: false,
+              }],
+            },
+            lock_entries: Vec::new(),
+            revision_properties: vec![(b"svn:author".to_vec(), b"alice".to_vec())],
+            texts: std::iter::once(text.identity).collect(),
+            property_lists: std::collections::BTreeMap::new(),
+            locks: slates_svn::lock::CommitLocks::default(),
+          };
+          let owner = crate::repository::svn_commit::tests::owner();
+          let landed =
+            crate::repository::svn_commit::land_work((&owner, repository), work, &texts).await;
+          let _ = sent.send((repository, landed.map(|landed| landed.is_ok())));
+        })
+        .unwrap();
+        slates_rt::futures::detach(task).unwrap();
+      })
+      .unwrap();
+    let (repository, landed) = got
+      .recv_timeout(std::time::Duration::from_millis(50).saturating_mul(600))
+      .expect("the landing answered");
+    assert_eq!(landed, Some(true), "the work landed");
+    (repository, text)
+  }
+
+  /// The text `identity` (`len` bytes) of `repository` read back whole through the node's store on `daemon`'s first
+  /// shard, as a reader that needs it whole does (`svn_texts::bring_whole`), then given back.
+  fn svn_text_read_whole(
+    daemon: &super::Daemon,
+    repository: slates_db::catalog::RepositoryId,
+    (identity, len): ([u8; 32], u64),
+  ) -> Option<Vec<u8>> {
+    let (sent, got) = std::sync::mpsc::channel();
+    daemon
+      .observe(daemon.shards.first().copied(), move |_state| {
+        let task = slates_rt::futures::spawn(async move {
+          let brought = crate::vcs_store::svn_texts::bring_whole(repository, identity, len).await;
+          let whole = crate::state::with_state(|state| {
+            let whole = crate::vcs_store::lent_state(state, |state| {
+              let store = state.vcs_stores.content()?;
+              store.object_bytes(&store.root_of(&slates_vcs::ContentId(identity)), len)
+            });
+            crate::repository::svn_commit::release_texts(state, None, &[identity]);
+            whole
+          })
+          .flatten();
+          let _ = sent.send(whole.filter(|_| brought));
+        })
+        .unwrap();
+        slates_rt::futures::detach(task).unwrap();
+      })
+      .unwrap();
+    got
+      .recv_timeout(std::time::Duration::from_millis(50).saturating_mul(600))
+      .expect("the read answered")
+  }
+
+  /// The windows the first shard's content store keeps let go, and whether any is held twice or let go while held: an
+  /// identity named at two let-go numbers, or one let go whose bytes the store holds.
+  fn aways_and_doubles(daemon: &super::Daemon) -> (usize, bool) {
+    daemon
+      .observe(daemon.shards.first().copied(), |state| {
+        let Some(content) = state.vcs_stores.content() else {
+          return (0, false);
+        };
+        let aways: Vec<slates_vcs::AwayAt> = content.aways().map(|(at, _)| at).collect();
+        let identities: std::collections::BTreeSet<slates_vcs::ContentId> =
+          aways.iter().map(|at| at.identity).collect();
+        let doubled = identities.len() != aways.len()
+          || identities
+            .iter()
+            .any(|identity| !content.is_away(identity) || content.holds_whole(identity));
+        (aways.len(), doubled)
+      })
+      .unwrap()
+  }
+
+  /// The entries of the form before A-923 in the committed image of `daemon`'s first shard, once it publishes.
+  fn aways_before_a923_published(daemon: &super::Daemon) -> usize {
+    daemon.publish_every_shard().unwrap();
+    daemon
+      .observe(daemon.shards.first().copied(), |state| {
+        crate::verbs::committed_held(state).map_or(0, |held| {
+          crate::content_holder::aways_before_a923_among(&crate::content_holder::paged_entries_of(
+            &held,
+          ))
+        })
+      })
+      .unwrap()
+  }
+
+  /// A-923 (main's rulings of 2026-11-25: the image's away entries carry their let-go numbers; an image written before
+  /// them is migrated at its restore, never refused, since a refused away loses a text read back by its bytes). Do: on a
+  /// daemon over a retained anchor segment holding a changeset store, its image's Aways family written in the form before
+  /// A-923, land a Subversion work, let its text's windows go and publish; stop; start a successor over the same segment
+  /// and store; read the text whole through the node's store; publish the successor's image. Expect: the image held
+  /// windows let go, every one taken back numbered (`vcs_store::AWAYS_RENUMBERED`), no replay refused, no window let go
+  /// twice or while held, the text the same bytes, and the successor's first publication carrying no entry of the old
+  /// form. Red with the old form refused: none renumbered.
+  #[test]
+  fn a_restart_on_an_image_written_before_a923_numbers_its_aways_and_reads_every_text_whole() {
+    use slates_anchor::AnchorSegment;
+    let profile = test_profile();
+    let instance = format!("a923-old-aways-{}", std::process::id());
+    let mut store = crate::test_store::TestStore::start("a923-old-aways");
+    let mut config = crate::DaemonConfig::derive(&profile, &instance, Some(1));
+    config.vcs_disk = Some(store.handle());
+    let segment = AnchorSegment::create(&instance, &profile.facts.identity, config.geometry)
+      .unwrap()
+      .with_content(&super::content_name_of(&instance), config.content_bytes())
+      .unwrap();
+    let rendezvous = slates_ipc::HeldRendezvous::hold(&instance).unwrap();
+    let source = || {
+      let (handoff, len) = segment.handoff().unwrap();
+      super::SegmentSource::Handoff {
+        handoff,
+        len,
+        content: segment.content_handoff().unwrap(),
+        rendezvous: rendezvous.adoption(),
+      }
+    };
+    let bytes: Vec<u8> = (0..3 * 65_536 + 17)
+      .map(|at: u32| (at % 251) as u8)
+      .collect();
+    let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
+    first.bootstrap(true).unwrap();
+    let (repository, text) = landed_svn_text(&first, &bytes);
+    let identity = text.identity;
+    let held_away = first
+      .observe(first.shards.first().copied(), move |state| {
+        crate::vcs_store::name_holds::let_go_landed_texts(state, &[identity]);
+        crate::content_holder::write_aways_before_a923(state)
+      })
+      .unwrap();
+    let old_form = aways_before_a923_published(&first);
+    first.stop();
+    config.vcs_disk = None;
+    store.restart_owner();
+    config.vcs_disk = Some(store.handle());
+    let second = super::Daemon::start(&profile, config, source()).unwrap();
+    let shard = second.shards.first().copied();
+    let counted = |state: &mut crate::state::ShardState| {
+      let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+      (
+        count(crate::vcs_store::AWAYS_RENUMBERED),
+        count(crate::vcs_store::REPLAY_REFUSED),
+      )
+    };
+    let (renumbered, refused) = second.observe(shard, counted).unwrap();
+    let (_, doubled) = aways_and_doubles(&second);
+    let whole = svn_text_read_whole(&second, repository, (identity, text.size));
+    let left_old = aways_before_a923_published(&second);
+    second.stop();
+    drop(segment);
+    println!(
+      "a923: {held_away} windows let go, {old_form} written in the old form, {renumbered} renumbered at the restart, \
+       {left_old} of the old form after its first publication"
+    );
+    assert!(held_away > 0, "the first daemon let the text's windows go");
+    assert_eq!(old_form, held_away, "every away written in the old form");
+    assert_eq!(
+      renumbered, held_away as u64,
+      "every old away taken back numbered"
+    );
+    assert_eq!(refused, 0, "no replay refused");
+    assert!(!doubled, "no window let go twice or while held");
+    assert!(
+      whole == Some(bytes),
+      "the text read back whole through the store"
+    );
+    assert_eq!(
+      left_old, 0,
+      "the successor's first publication in the new form"
     );
   }
 
@@ -9502,7 +10757,7 @@ mod tests {
       let Some(content) = lent.stores.content() else {
         return Vec::new();
       };
-      content
+      let mut list: Windows = content
         .identities()
         .filter(|identity| content.form(identity) == Some(slates_vcs::Form::Window))
         .map(|identity| {
@@ -9513,7 +10768,9 @@ mod tests {
             bytes.unwrap_or_default(),
           )
         })
-        .collect()
+        .collect();
+      list.sort_by_key(|(identity, _, _)| *identity);
+      list
     }
     let profile = test_profile();
     let instance = format!("a727-windows-{}", std::process::id());
@@ -9538,10 +10795,10 @@ mod tests {
     let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
     first.bootstrap(true).unwrap();
     let shard = first.shards.first().copied();
+    let repository = crate::git_push::tests::git_repository_on(&first, "kept");
+    crate::git_push::tests::pushed_from_the_fixtures_on(&first, repository, &["create", "update"]);
     let map_before = first
-      .observe(shard, |state| {
-        let repository = crate::git_push::tests::git_repository(state, "kept");
-        crate::git_push::tests::pushed_from_the_fixtures(state, repository, &["create", "update"]);
+      .observe(shard, move |state| {
         crate::vcs_store::paths::whole_build::settle(state);
         let map = main_map(state).and_then(|(_, map)| map);
         // The greens' maps are derived data: a successor replays a created green owing its push again, and derives its
@@ -9648,21 +10905,35 @@ mod tests {
   /// The `states` repository imported into a Mercurial repository a unit a turn and landed, as segment changesets
   /// whose records hold its rows by identity (A-767 C1 step 3), the register naming the import's run: the repository
   /// and its index's rows.
-  fn a729_imported_and_landed(
+  async fn a729_imported_and_landed() -> (
+    slates_db::catalog::RepositoryId,
+    crate::vcs_store::hg_import::tests::Rows,
+  ) {
+    use crate::repository::svn_commit::tests::on;
+    use crate::vcs_store::hg_import::tests::{created, directory, to_its_end};
+    let id = created("hg", slates_ipc::protocol::VcsTool::Mercurial).await;
+    on(|state| {
+      let laid = directory(crate::hg_base::tests::STATES.iter().copied());
+      assert_eq!(crate::vcs_store::hg_import::begin(state, id, laid), Ok(()));
+      assert!(to_its_end(state, id).1.is_ok(), "imported");
+    });
+    assert_eq!(
+      crate::vcs_store::hg_import::land_imported_awaited(id).await,
+      Ok(())
+    );
+    on(|state| a729_landed(state, id))
+  }
+
+  /// [`a729_imported_and_landed`]'s landing as the test reads it: segment changesets landed, the register naming the
+  /// import's run once; the repository and its index's rows.
+  fn a729_landed(
     state: &mut crate::state::ShardState,
+    id: slates_db::catalog::RepositoryId,
   ) -> (
     slates_db::catalog::RepositoryId,
     crate::vcs_store::hg_import::tests::Rows,
   ) {
-    use crate::vcs_store::hg_import::tests::{created, directory, rows_of, to_its_end};
-    let id = created(state, "hg", slates_ipc::protocol::VcsTool::Mercurial);
-    let laid = directory(crate::hg_base::tests::STATES.iter().copied());
-    assert_eq!(crate::vcs_store::hg_import::begin(state, id, laid), Ok(()));
-    assert!(to_its_end(state, id).1.is_ok(), "imported");
-    assert_eq!(
-      crate::vcs_store::hg_import::land_imported(state, id),
-      Ok(())
-    );
+    use crate::vcs_store::hg_import::tests::rows_of;
     let segments = state
       .refusals
       .get(crate::vcs_store::hg_import::SEGMENTS_LANDED)
@@ -9710,8 +10981,11 @@ mod tests {
     };
     let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
     first.bootstrap(true).unwrap();
-    let shard = first.shards.first().copied();
-    let (id, before) = first.observe(shard, a729_imported_and_landed).unwrap();
+    let (id, before) = crate::test_store::run_on_first(
+      &first,
+      a729_imported_and_landed,
+      std::time::Duration::from_secs(60),
+    );
     first.publish_every_shard().unwrap();
     first.stop();
     let second = super::Daemon::start(&profile, config, source()).unwrap();
@@ -9857,11 +11131,14 @@ mod tests {
   /// `a_learners_reports_reach_the_council_once_the_voter_it_joined_from_is_gone`, g251's diag run 44262759484, ubuntu,
   /// 2026-11-18): the pair's canonical dialer keeps contact with a peer that holds a record session it dialed to it, and
   /// only the canonical dialer does. Do: make this node a non-voting member of seven at `f = 1`, scatter three, all held
-  /// alive, and take a member its role rule drops (no neighbour, no holder, no voter); learn that member under an anchor
-  /// above this node's and then below, each with no session it dialed here and with one. Expect `Dialed`, kept, only
-  /// with the session and this node the lower anchor (the pair's canonical dialer); `OutsideNeighbourhood`, dropped,
-  /// otherwise, so two nodes never keep each other by their sessions alone. Before, the learner in the flake, the pair's
-  /// lower anchor and told stale voters, dropped a voter that kept it, and the pair's plane was never keyed.
+  /// alive, one of them a member its role rule drops (no neighbour, no holder, no voter), made so from the rule itself:
+  /// two members this node's neighbourhood draw ranks above it and two that its own draw ranks above this node; learn
+  /// that member under an anchor above this node's and then below, each with no session it dialed here and with one.
+  /// Expect `Dialed`, kept, only with the session and this node the lower anchor (the pair's canonical dialer);
+  /// `OutsideNeighbourhood`, dropped, otherwise, so two nodes never keep each other by their sessions alone. Before, the
+  /// learner in the flake, the pair's lower anchor and told stale voters, dropped a voter that kept it, and the pair's
+  /// plane was never keyed. Until 2026-11-24 the six were drawn from this node's host id and searched for such a member,
+  /// and in about 1 run of 60 the rule kept all six (1 of 60 on adacachy2; CI's Windows runner, run 45328569758).
   #[test]
   fn the_pairs_canonical_dialer_keeps_a_peer_that_dialed_it_and_only_it() {
     use slates_cluster::config_group::RegionalCouncil;
@@ -9870,8 +11147,29 @@ mod tests {
     use slates_db::register::{HostId, Quorum, RegionId};
     let (dropped, readings) = audit_on_shard(|state| {
       let local = state.fleet.host();
-      let others: Vec<HostId> = (1..=6u64).map(|n| HostId(local.0 ^ (n << 16))).collect();
-      let voter = others[0];
+      let candidate = |n: u64| HostId(local.0 ^ (n << 16));
+      let (voter, outside) = (candidate(1), candidate(2));
+      // Whether `owner`'s neighbourhood draw (`select_neighbourhood`: the owner and its highest-ranked members, scatter
+      // in all) ranks `a` above `b`.
+      let ranks_above = |owner: HostId, a: HostId, b: HostId| {
+        slates_db::register::select_neighbourhood(owner, &[a, b], 2) == [owner, a]
+      };
+      // At scatter three a neighbourhood is its owner and the two members it ranks highest, so two members ranked above
+      // `outside` by this node keep it out of this node's neighbourhood, and two ranked above this node by `outside` keep
+      // this node out of its: more members only push both further down.
+      let above_outside: Vec<HostId> = (3..)
+        .map(candidate)
+        .filter(|member| ranks_above(local, *member, outside))
+        .take(2)
+        .collect();
+      let above_local: Vec<HostId> = (3..)
+        .map(candidate)
+        .filter(|member| !above_outside.contains(member) && ranks_above(outside, *member, local))
+        .take(2)
+        .collect();
+      let mut others = vec![voter, outside];
+      others.extend_from_slice(&above_outside);
+      others.extend_from_slice(&above_local);
       let mut all = vec![local];
       all.extend_from_slice(&others);
       state.council = RegionalCouncil::new(
@@ -9892,13 +11190,10 @@ mod tests {
       for peer in &others {
         slates_cluster::fleet::apply_peer_state(&mut state.fleet, *peer, Some(alive));
       }
-      let Some(peer) = others
-        .iter()
-        .copied()
-        .find(|peer| crate::fleet::direct_contact_reason(state, *peer) == "OutsideNeighbourhood")
-      else {
+      if crate::fleet::direct_contact_reason(state, outside) != "OutsideNeighbourhood" {
         return (None, Vec::new());
-      };
+      }
+      let peer = outside;
       let origin = state.origin_anchor;
       let mut readings = Vec::new();
       for anchor in [
@@ -10167,6 +11462,7 @@ mod tests {
         signature: None,
         folded_below: 0,
         checkpoint_floor: 0,
+        lineage: None,
       };
       let record = Record {
         owner,
@@ -10243,7 +11539,7 @@ mod tests {
             archive,
           )
           .unwrap();
-        let changes = crate::content_holder::held_changes(state);
+        let changes = crate::content_holder::held_changes_carried(state);
         carried.insert(
           changes
             .put
@@ -10300,10 +11596,73 @@ mod tests {
     Put(u8),
     /// Everything held for object `object` released, as a tombstone releases it (A-376).
     Release(u8),
+    /// The next part of repository `which`'s names log owed to its candidates, as its owner shard holds it (A-921's second
+    /// mode).
+    Owe(u8),
+    /// Repository `which`'s names log's parts through its oldest owed one held by every candidate, so let go.
+    LetGo(u8),
     /// A delta published: what `held_changes` carries, folded over the model.
     Delta,
     /// A checkpoint published: everything held.
     Checkpoint,
+  }
+
+  /// The names log of the held-pieces oracle's repository `which` (A-921's second mode).
+  fn oracle_names_log(which: u8) -> slates_db::catalog::LogName {
+    slates_db::catalog::LogName::State {
+      repository: slates_db::catalog::RepositoryId {
+        bytes: [which.saturating_add(0x40); 16],
+      },
+      log: slates_db::catalog::StateLog::Names,
+    }
+  }
+
+  /// Owes the next part of repository `which`'s names log, from the position its newest owed part left the log at (or
+  /// the log's start), as its owner shard holds a part an operation made: its own operation, named by `at`.
+  fn owe_next_part(state: &mut crate::state::ShardState, which: u8, at: usize) {
+    let name = oracle_names_log(which);
+    let register = name.register();
+    let from = state
+      .state_logs
+      .parts()
+      .filter(|(owed, ..)| *owed == register)
+      .map(|(_, position, _)| position)
+      .max()
+      .unwrap_or(0);
+    let slates_db::catalog::LogName::State { repository, log } = name else {
+      return;
+    };
+    let record = slates_db::catalog::StateLogRecord {
+      repository,
+      log,
+      from,
+      to: from.saturating_add(1),
+      identity: slates_db::catalog::OperationIdentity {
+        digest: [u8::try_from(at % 256).unwrap(); 32],
+      },
+      spans: Vec::new(),
+      changes: Vec::new(),
+    };
+    state.state_logs.hold(&record);
+  }
+
+  /// Lets go of repository `which`'s names log's parts through its oldest owed one, as each of its candidates
+  /// acknowledging it does.
+  fn let_go_oldest_part(state: &mut crate::state::ShardState, which: u8) {
+    let register = oracle_names_log(which).register();
+    let oldest = state
+      .state_logs
+      .parts()
+      .find(|(owed, ..)| *owed == register)
+      .map(|(_, position, _)| position);
+    let Some(oldest) = oldest else {
+      return;
+    };
+    let candidate = slates_db::register::HostId(9);
+    state
+      .state_logs
+      .acknowledged(register, oldest, &[candidate]);
+    state.state_logs.let_go_held(register, &[candidate]);
   }
 
   /// Accepts into `acceptor` a record of `object` from the owner its authority names, under its generation: at
@@ -10343,9 +11702,10 @@ mod tests {
       .is_ok()
   }
 
-  /// A-270, A-367, the oracle of the incremental held image: do run a generated history of live copies kept, cleared,
-  /// let go and made again, and registers held, dropped, grown a position at a time, accepted again at a newer epoch,
-  /// compacted and replaced, publishing deltas and checkpoints between them. Expect after every publication the pieces a
+  /// A-270, A-367, A-921 part 3, the oracle of the incremental held image: do run a generated history of live copies
+  /// kept, cleared, let go and made again, registers held, dropped, grown a position at a time, accepted again at a newer
+  /// epoch, compacted and replaced, and state-log parts owed and let go as their owner's (a nonzero owed count, so the
+  /// owed pieces are under test), publishing deltas and checkpoints between them. Expect after every publication the pieces a
   /// restart would fold (each checkpoint's, each delta's put and removed applied in order) to equal everything the shard
   /// holds (`held_image`). A change the tracked maps or an acceptor's changes missed, a live slot reused by a copy made
   /// again, or a key both put and removed fails here as a difference, before it is a record a restart lost.
@@ -10357,7 +11717,7 @@ mod tests {
       type Model =
         std::collections::BTreeMap<[u8; slates_vfs::recover::HELD_PIECE_KEY_BYTES], Vec<u8>>;
       let local = state.fleet.host();
-      let step = (0u8..14, 0u8..3).prop_map(|(kind, which)| match kind {
+      let step = (0u8..16, 0u8..3).prop_map(|(kind, which)| match kind {
         0 | 1 => HeldStep::Push(which),
         2 => HeldStep::Clear(which),
         3 => HeldStep::Drop(which),
@@ -10369,6 +11729,8 @@ mod tests {
         10 => HeldStep::Renew(which),
         12 => HeldStep::Put(which),
         13 => HeldStep::Release(which),
+        14 => HeldStep::Owe(which),
+        15 => HeldStep::LetGo(which),
         _ if which == 0 => HeldStep::Checkpoint,
         _ => HeldStep::Delta,
       });
@@ -10388,6 +11750,7 @@ mod tests {
         state
           .held_content
           .forget_all(&mut crate::content_holder::hold_space(&mut state.store));
+        state.state_logs = crate::state_log::StateLogs::default();
         state.published_held = crate::content_holder::PublishedHeld::default();
         crate::content_holder::held_committed(state, std::collections::BTreeMap::new(), true);
         let mut model: Model = Model::new();
@@ -10472,6 +11835,8 @@ mod tests {
                 object(which),
               );
             }
+            HeldStep::Owe(which) => owe_next_part(state, which, at),
+            HeldStep::LetGo(which) => let_go_oldest_part(state, which),
             HeldStep::Renew(which) => {
               let mut fresh = Acceptor::new(
                 local,
@@ -10485,7 +11850,7 @@ mod tests {
               state.holder_records.insert(object(which), fresh);
             }
             HeldStep::Delta => {
-              let changes = crate::content_holder::held_changes(state);
+              let changes = crate::content_holder::held_changes_carried(state);
               for piece in &changes.put {
                 proptest::prop_assert!(
                   !changes.removed.contains(&piece.key),
@@ -10579,6 +11944,154 @@ mod tests {
     }
   }
 
+  /// Shape: the base page of both Windows CI runners (main's diag CI 2, run 45986066740).
+  const WINDOWS_PAGE: usize = 4096;
+  /// Shape: where a Windows runner's checkpoint slots begin in its slice of the content object: the write log's length,
+  /// `reserve_per_shard / 4` for its reserve of 5,724,786,688 bytes, which is 1,024 bytes past a page.
+  const WINDOWS_SLOTS_START: usize = 1_431_196_672;
+
+  /// Main's Windows CI red of 2026-11-27 (run 45986066740, both native Windows lanes): there a region starts 1,024
+  /// bytes past a page, as its reserve is no multiple of four pages. Do: take a memory at [`WINDOWS_SLOTS_START`], ten
+  /// pages and 1,000 bytes long, wholly dead (a restart's), as the give-back walks it ([`super::dead_to_pages`]), and a
+  /// short extent in it. Expect the whole memory's top end on an object page inside the memory, so a one-page piece
+  /// from the top is a whole page; the short extent's end up to its page; an empty range empty. Red before: the whole
+  /// memory's end was the memory's own, off a page, so every one-page piece straddled two pages and none was asked for.
+  #[test]
+  fn a_dead_memorys_top_end_lies_on_an_object_page_inside_it_wherever_the_memory_begins() {
+    let (page, base) = (WINDOWS_PAGE, WINDOWS_SLOTS_START);
+    let limit = 10 * page + 1_000;
+    let (offset, len) = super::dead_to_pages(base, (0, limit), limit, page);
+    let end = base + offset + len;
+    assert_eq!(end % page, 0, "the top end on an object page: {end}");
+    assert!(offset + len <= limit, "inside the memory");
+    let top = end - page;
+    assert!(
+      top >= base && top % page == 0,
+      "a one-page piece from the top is a whole page"
+    );
+    let short = super::dead_to_pages(base, (0, 46), limit, page);
+    assert_eq!(
+      (base + short.0 + short.1) % page,
+      0,
+      "a short extent's end up to its page"
+    );
+    assert_eq!(short, (0, page - base % page));
+    assert_eq!(
+      super::dead_to_pages(base, (7, 0), limit, page),
+      (7, 0),
+      "an empty range empty"
+    );
+  }
+
+  /// The bytes of whole object pages `dead`'s ranges hold on `state`'s layout, counted apart from the give-back's own
+  /// rounding: each non-empty range from its first byte to the page boundary at or past its last, cut at its memory's
+  /// end (the stale slot's, the log's), whole pages alone.
+  fn whole_pages_dead(
+    state: &crate::state::ShardState,
+    dead: slates_vfs::checkpoint_log::DeadRanges,
+  ) -> usize {
+    let page = usize::try_from(state.config.geometry.page).unwrap();
+    let (slots_start, slots_end) = state.content_range;
+    let (log_start, log_end) = state.delta_range;
+    let (first, second) = slates_vfs::recover::slots_of_memory(slots_end - slots_start);
+    let slot = if dead.stale_slot.0 == first.0 {
+      first
+    } else {
+      second
+    };
+    let whole = |base: usize, (offset, len): (usize, usize), memory_end: usize| -> usize {
+      if len == 0 {
+        return 0;
+      }
+      let from = base + offset;
+      let to = (from + len).next_multiple_of(page).min(memory_end);
+      let first_page = from.next_multiple_of(page);
+      let last_page = to - to % page;
+      last_page.saturating_sub(first_page)
+    };
+    whole(slots_start, dead.stale_slot, slots_start + slot.0 + slot.1)
+      + whole(log_start, dead.log_past_tail, log_end)
+  }
+
+  /// A-926's regression (main's ruling of 2026-11-25): since the journal keeps its memories' extents in bytes, a dead
+  /// range ends where its bytes did, off a page, and a give-back takes whole pages only. Do: on a fresh shard, publish
+  /// until a second checkpoint leaves a stale slot and a log written as far as their bytes reached; give back what is
+  /// dead with the slice at one page (the shard's thread clock reading nothing, so no rate is learned) until nothing is
+  /// left. Expect the whole pages the dead ranges hold on this platform's layout ([`whole_pages_dead`], counted apart,
+  /// more than none since the layout's regions begin on pages) asked back of the OS ([`super::RECOVERY_ASKED`]), not
+  /// only the extents fallen. Red before: every page-sized piece of the top-down give-back straddled two pages, so the
+  /// extents fell to nothing and no whole page was asked for; and on Windows, whose regions began 1,024 bytes past a
+  /// page (main's diag CI 2, run 45986066740), none could be (the layout fixed by
+  /// `every_region_of_a_shards_content_slice_begins_and_ends_on_a_page`). The rule is what is asked, on every platform:
+  /// what the OS then takes is its own, and Windows' section views took none (main's CI run 45948476737, both native
+  /// Windows jobs, failed this test's earlier form, which asserted the bytes taken).
+  #[test]
+  fn a_one_page_give_back_takes_the_pages_of_extents_that_end_off_a_page() {
+    /// Shape: the publications a shard may take to commit its second checkpoint.
+    const PUBLICATIONS: usize = 10_000;
+    /// Shape: the give-back steps the dead memory may take, a page each.
+    const STEPS: usize = 100_000;
+    let (dead, returned, left) = audit_on_shard(|state| {
+      let totals = super::recovery_totals(state);
+      let stale = |state: &crate::state::ShardState| {
+        state
+          .journal
+          .dead_ranges(totals.0, totals.1)
+          .map_or(0, |dead| dead.stale_slot.1)
+      };
+      for _ in 0..PUBLICATIONS {
+        let _ = crate::verbs::publish_shard(state);
+        if stale(state) > 0 {
+          break;
+        }
+      }
+      let dead = state.journal.dead_ranges(totals.0, totals.1);
+      let expected = dead.map_or(0, |dead| whole_pages_dead(state, dead));
+      state.give_back_rate = super::GiveBackRate::default();
+      let asked_before = state
+        .refusals
+        .get(super::RECOVERY_ASKED)
+        .copied()
+        .unwrap_or(0);
+      let mut returned = 0;
+      for _ in 0..STEPS {
+        let (bytes, more) = super::return_dead_recovery_timed(state, &mut || None);
+        returned += bytes;
+        if !more {
+          break;
+        }
+      }
+      let left = state
+        .journal
+        .dead_ranges(totals.0, totals.1)
+        .map_or(0, |dead| dead.stale_slot.1 + dead.log_past_tail.1);
+      let asked = state
+        .refusals
+        .get(super::RECOVERY_ASKED)
+        .copied()
+        .unwrap_or(0)
+        - asked_before;
+      (dead, (asked, returned, expected), left)
+    });
+    let (asked, returned, expected) = returned;
+    println!(
+      "daemon: dead {dead:?}, {asked} bytes of whole pages asked back a page a step ({returned} taken by the \
+       OS; {expected} lie in the dead ranges), {left} left"
+    );
+    let dead = dead.expect("a checkpoint committed");
+    assert!(dead.stale_slot.1 > 0, "a stale slot written: {dead:?}");
+    assert_eq!(left, 0, "nothing left dead");
+    assert!(
+      expected > 0,
+      "the dead ranges hold a whole page on this layout: {dead:?}"
+    );
+    assert_eq!(
+      asked,
+      u64::try_from(expected).unwrap(),
+      "the whole pages in the dead ranges asked back, not only the extents fallen: {dead:?}"
+    );
+  }
+
   /// A-491 (A-226's slice; CLAUDE.md "Bounded work everywhere": a step is held to its shard's quantum of its own CPU).
   /// Do: on a shard whose recovery memory is all dead (an image committed, the journal's record of what it gave back
   /// forgotten, as after a restart), take give-back steps timed by a controlled CPU clock: one spending a quantum, one
@@ -10591,7 +12104,9 @@ mod tests {
   fn a_give_back_step_learns_its_slice_from_its_own_cpu_not_the_wall_clock() {
     let seen = audit_on_shard(|state| {
       let _ = crate::verbs::publish_shard(state);
-      state.journal.forget_what_was_given_back();
+      state
+        .journal
+        .forget_what_was_given_back(super::recovery_totals(state));
       state.give_back_rate = super::GiveBackRate::default();
       let quantum = slates_rt::futures::step_budget_ns()
         .unwrap_or(state.config.runtime.step_budget_ns)
@@ -10944,6 +12459,81 @@ mod tests {
     );
   }
 
+  /// A-914 (a): a death's silence to its takeover install is learned where this node installs the takeover, from the
+  /// answer kept for it before the detector forgot it. Do: a region of this node and two peers; read once; keep an answer
+  /// of one peer a silence ago; take both peers over and admit a newcomer; read again. Expect the kept peer's silence
+  /// sampled (at least the silence), the peer with no answer kept counted unmeasured, the newcomer (absent from the last
+  /// read) never taken for a takeover, and the sampled answer no longer kept.
+  #[test]
+  fn a_takeover_install_learns_its_hosts_silence_from_the_answer_kept_for_it() {
+    use slates_cluster::config_group::{Reconfiguration, RegionalCouncil};
+    use slates_db::HostId;
+    use slates_db::register::Quorum;
+    /// Shape: a silence long enough to tell from a read's own clock reads.
+    const SILENCE_NS: u64 = 5 * super::HEARTBEAT_NS;
+    let (sampled, unmeasured, longest, tail, kept) = audit_on_shard(|state| {
+      let local = state.fleet.host();
+      let (answered, unanswered, newcomer) = (
+        HostId(local.0 ^ 0x40),
+        HostId(local.0 ^ 0x41),
+        HostId(local.0 ^ 0x42),
+      );
+      state.council = RegionalCouncil::new(
+        local,
+        vec![local, answered, unanswered],
+        vec![local],
+        Quorum { f: 1 },
+        std::collections::BTreeMap::new(),
+        3,
+        false,
+      );
+      crate::takeover::note_takeover_installs(state);
+      let now = slates_machine::clock::monotonic_ns();
+      state
+        .last_answers
+        .insert(answered, now.saturating_sub(SILENCE_NS));
+      assert!(state.council.propose(Reconfiguration::TakeOver(answered)));
+      assert!(state.council.propose(Reconfiguration::TakeOver(unanswered)));
+      assert!(state.council.propose(Reconfiguration::Admit {
+        host: newcomer,
+        domain: None,
+      }));
+      crate::takeover::note_takeover_installs(state);
+      (
+        state
+          .refusals
+          .get(crate::takeover::SILENCE_SAMPLED)
+          .copied(),
+        state
+          .refusals
+          .get(crate::takeover::SILENCE_UNMEASURED)
+          .copied(),
+        state
+          .refusals
+          .get(crate::takeover::SILENCE_LONGEST_NS)
+          .copied(),
+        state.failover.silence_tail().map(|term| term.samples),
+        state.last_answers.contains_key(&answered),
+      )
+    });
+    assert_eq!(
+      sampled,
+      Some(1),
+      "the answered peer's silence was sampled once"
+    );
+    assert_eq!(
+      unmeasured,
+      Some(1),
+      "the peer with no answer kept is counted unmeasured, the newcomer never"
+    );
+    assert!(
+      longest.is_some_and(|longest| longest >= SILENCE_NS),
+      "the silence runs from the kept answer: {longest:?}"
+    );
+    assert_eq!(tail, Some(1), "the failover estimator learned it");
+    assert!(!kept, "a sampled answer is no longer kept");
+  }
+
   /// §4.8 "Leases and reads"; AUD-08: the successor's own copy counts toward a cohort's `f + 1` only once its
   /// gate is open, as a holder's answer does — while this node has answered the retired owner within the horizon
   /// its round learns nothing from itself; once it has not, its copy is learned.
@@ -11229,7 +12819,7 @@ mod tests {
         .collect();
       // The move, then the delta after it, folded as recovery folds it (`ShardImage::apply`: puts, then removals).
       crate::fleet::reconcile_held_authority(state);
-      let changes = crate::content_holder::held_changes(state);
+      let changes = crate::content_holder::held_changes_carried(state);
       let in_delta = changes.put.len();
       for piece in &changes.put {
         journal.insert(piece.key, piece.bytes.clone());
@@ -11368,6 +12958,254 @@ mod tests {
       (refused, answered),
       (0, vec![adopted_at]),
       "the rerun's question by name is answered with this node's adoption, never refused as its own"
+    );
+  }
+
+  /// [`retire_a_named_owner_of_a_held_record`] for several objects at once: each held here at position 0 under the
+  /// retired owner's authority before the takeover. The retired member and the third.
+  fn retire_the_owner_of_held_objects(
+    state: &mut crate::state::ShardState,
+    objects: &[slates_db::register::ObjectId],
+  ) -> (slates_db::HostId, slates_db::HostId) {
+    use slates_cluster::config_group::{Reconfiguration, RegionalCouncil};
+    use slates_db::register::{Acceptor, Authority, FIRST_EPOCH, Quorum, Record};
+    let local = state.fleet.host();
+    let (departed, third) = (
+      slates_db::HostId(local.0 ^ 1),
+      slates_db::HostId(local.0 ^ 2),
+    );
+    state.council = RegionalCouncil::new(
+      local,
+      vec![local, departed, third],
+      vec![local],
+      Quorum { f: 1 },
+      std::collections::BTreeMap::new(),
+      3,
+      false,
+    );
+    install_council(state);
+    let generation = state.fleet.configuration().version;
+    for object in objects {
+      let mut acceptor = Acceptor::new(
+        local,
+        Authority {
+          generation,
+          owner: departed,
+        },
+      );
+      acceptor
+        .accept(&Record {
+          owner: departed,
+          object: *object,
+          sequence: 0,
+          epoch: FIRST_EPOCH,
+          generation,
+          value: b"head".to_vec(),
+        })
+        .unwrap();
+      state.holder_records.insert(*object, acceptor);
+      state.fleet.track_object_owner(*object, departed);
+    }
+    assert!(state.council.propose(Reconfiguration::TakeOver(departed)));
+    install_council(state);
+    crate::takeover::resolve_held_objects(state, local);
+    (departed, third)
+  }
+
+  /// Adopts `object` here as `departed`'s takeover round does at `epoch` (`takeover::adopted_acceptor`, its record
+  /// accepted here as the commit accepts it first), then restarts warm: writes the held image, drops the acceptors, the
+  /// routing and the round, which lived in memory, and restores them. Whether the restored acceptor equals the one written,
+  /// whole, its adoption record too (the recovery oracle).
+  fn adopt_then_restart_warm(
+    state: &mut crate::state::ShardState,
+    object: slates_db::register::ObjectId,
+    departed: slates_db::HostId,
+    epoch: slates_db::register::HostEpoch,
+  ) -> bool {
+    use slates_db::register::MovedFrom;
+    let local = state.fleet.host();
+    let adopted = state
+      .holder_records
+      .get(&object)
+      .and_then(|acceptor| acceptor.highest_accepted(object))
+      .unwrap();
+    let from = state
+      .council
+      .configuration()
+      .retirement_version(departed)
+      .map(|retired_at| MovedFrom {
+        owner: departed,
+        retired_at,
+      });
+    let (mut acceptor, _, _, record, _) =
+      crate::takeover::adopted_acceptor(state, object, adopted, (epoch, from), local);
+    acceptor.accept(&record).unwrap();
+    let written = acceptor.to_persisted();
+    state.holder_records.insert(object, acceptor);
+    let image = crate::content_holder::held_image(state);
+    let held: Vec<slates_db::register::ObjectId> = state.holder_records.keys().copied().collect();
+    state.holder_records.clear();
+    state.host_takeovers.clear();
+    for object in &held {
+      state.fleet.forget_object(*object);
+      state.departed_owners.remove(object);
+    }
+    let held_count = held.len();
+    let held = crate::content_holder::split_held(&image).unwrap();
+    assert_eq!(
+      crate::content_holder::restore_held_registers(state, local, held),
+      held_count
+    );
+    state
+      .holder_records
+      .get(&object)
+      .is_some_and(|restored| restored.to_persisted() == written)
+  }
+
+  /// A-890 (main 01a20182's ruling of 2026-11-23 on the rerun's second takeover): a successor restarted warm after it
+  /// adopted every object falling to it settles them in the round it runs again, at the adoption's epoch, never above it.
+  /// Do: make this node the successor of a held object of a retired member, adopt it at epoch 2 and restart warm
+  /// ([`adopt_then_restart_warm`]); then begin the round again (`takeover::begin_round`). Expect the restored acceptor
+  /// equal to the one written, the adoption counted settled once, and every question the round asks at epoch 2, so no
+  /// holder's fence for the object rises above the epoch its successor writes under. Before, the rerun counted its own
+  /// adoption's record and asked at 3: a holder fenced there refused the successor's log as stale, the successor marked
+  /// itself superseded, and every read through it was refused `Overloaded` (4 of 6 runs on adacachy2, 2026-11-23).
+  #[test]
+  fn a_successor_restarted_warm_settles_what_it_adopted_at_its_adoptions_epoch() {
+    use slates_db::register::{HostEpoch, ObjectId};
+    let (restored_whole, settled, epochs) = audit_on_shard(|state| {
+      let local = state.fleet.host();
+      let (object, departed) = (1..=u8::MAX)
+        .find_map(|byte| {
+          let object = ObjectId([byte; 16]);
+          state.holder_records.clear();
+          let (departed, successor) = retire_the_owner_of_a_held_object(state, object);
+          (successor == local).then_some((object, departed))
+        })
+        .unwrap();
+      let restored_whole = adopt_then_restart_warm(state, object, departed, HostEpoch(2));
+      let requests = crate::takeover::begin_round(state, departed, local).unwrap_or_default();
+      let settled = state
+        .refusals
+        .get("fleet.takeover.settled")
+        .copied()
+        .unwrap_or(0);
+      let epochs: Vec<u64> = requests
+        .iter()
+        .map(|(_, prepare)| prepare.epoch.0)
+        .collect();
+      (restored_whole, settled, epochs)
+    });
+    assert!(
+      restored_whole,
+      "the warm restart restores the adopted acceptor whole, its adoption record too"
+    );
+    assert_eq!(settled, 1, "the rerun settled the adoption by its record");
+    assert!(
+      !epochs.is_empty() && epochs.iter().all(|epoch| *epoch == 2),
+      "every question the rerun asks is at the adoption's epoch 2: {epochs:?}"
+    );
+  }
+
+  /// A-890, the partial case: a successor restarted warm after adopting only some of the objects falling to it pages at
+  /// the adoption's epoch, adopts nothing there, and goes above by name only, for the objects it did not settle. Do: make
+  /// this node the successor of two held objects of a retired member, adopt one at epoch 2 and restart warm; begin the
+  /// round; fold the third member's whole page listing both; judge what may be adopted (`takeover::adoptable`); begin the
+  /// round again. Expect the first questions at epoch 2 with no name, nothing adopted there, the second questions at
+  /// epoch 3 naming the unsettled object alone, and the settled copy's own fence still 2. Before, the rerun went above
+  /// at once and paged there, and every page promised the settled copy at 3, fencing it above its successor's writes.
+  #[test]
+  fn a_successor_restarted_warm_after_adopting_part_asks_above_by_name_only_for_the_rest() {
+    use slates_db::register::{HostEpoch, HostPromise, ObjectId};
+    let (below, adopted_there, above, settled_fence, unsettled) = audit_on_shard(|state| {
+      let local = state.fleet.host();
+      let candidates: Vec<ObjectId> = (1..=u8::MAX).map(|byte| ObjectId([byte; 16])).collect();
+      let (departed, third) = retire_the_owner_of_held_objects(state, &candidates);
+      let mut mine = candidates
+        .iter()
+        .copied()
+        .filter(|object| state.fleet.object_owner(*object) == Some(local));
+      let (adopted, unsettled) = (mine.next().unwrap(), mine.next().unwrap());
+      let others: Vec<ObjectId> = state
+        .holder_records
+        .keys()
+        .copied()
+        .filter(|object| *object != adopted && *object != unsettled)
+        .collect();
+      for object in others {
+        state.holder_records.remove(&object);
+      }
+      assert!(adopt_then_restart_warm(
+        state,
+        adopted,
+        departed,
+        HostEpoch(2)
+      ));
+      let below = crate::takeover::begin_round(state, departed, local).unwrap_or_default();
+      let generation = state.fleet.configuration().version;
+      let entries: Vec<_> = [adopted, unsettled]
+        .into_iter()
+        .map(|object| {
+          let highest = state
+            .holder_records
+            .get(&object)
+            .and_then(|acceptor| acceptor.highest_accepted(object))
+            .unwrap();
+          (object, highest)
+        })
+        .collect();
+      let page = HostPromise {
+        holder: third,
+        departed,
+        epoch: HostEpoch(2),
+        generation,
+        entries,
+        next: None,
+        fenced: None,
+        unpromised: 0,
+        nothing: Vec::new(),
+      };
+      crate::takeover::fold_answers(state, departed, vec![(third, page, false)]);
+      let ready = crate::takeover::ready_objects(state, departed, local);
+      let adopted_there = crate::takeover::adoptable(state, departed, local, ready).len();
+      let above = crate::takeover::begin_round(state, departed, local).unwrap_or_default();
+      let settled_fence = state
+        .holder_records
+        .get(&adopted)
+        .map(|acceptor| acceptor.fence());
+      let questions = |requests: Vec<(slates_db::HostId, slates_db::register::HostPrepare)>| {
+        requests
+          .into_iter()
+          .map(|(_, prepare)| (prepare.epoch.0, prepare.named))
+          .collect::<Vec<_>>()
+      };
+      (
+        questions(below),
+        adopted_there,
+        questions(above),
+        settled_fence,
+        unsettled,
+      )
+    });
+    assert!(
+      !below.is_empty()
+        && below
+          .iter()
+          .all(|(epoch, named)| *epoch == 2 && named.is_empty()),
+      "the rerun pages at the adoption's epoch 2: {below:?}"
+    );
+    assert_eq!(adopted_there, 0, "nothing is adopted at the settled epoch");
+    assert!(
+      !above.is_empty()
+        && above
+          .iter()
+          .all(|(epoch, named)| *epoch == 3 && *named == vec![unsettled]),
+      "above it, the rerun asks by name only, for the unsettled object alone: {above:?}"
+    );
+    assert_eq!(
+      settled_fence,
+      Some(HostEpoch(2)),
+      "the settled copy's own fence stays at the epoch its successor writes under"
     );
   }
 
@@ -13135,12 +14973,16 @@ mod tests {
 
   /// AC-6.3, §4.16; AUD-12: a stale epoch, foreign generation or conflicting accepted position
   /// must refuse before holder recomputation. A later legitimate origin must still seed and serve.
+  /// The green is one of no repository, its record naming no lineage (A-932): made at once, whatever its id. Its id is
+  /// still no family's, as A-908 had it here after `[20; 16]`, which carries the family bit, waited (TSan diag 3); that
+  /// wait was the fleet suite's red, a green standing alone being a family of its own (A-636 part 2b-2).
   #[test]
   fn refused_merge_authority_leaves_the_replica_unchanged() {
     use slates_db::register::{Acceptor, Ack, Authority, HostEpoch, ObjectId, Record};
     let (after_refusals, committed, after_commit) = audit_on_shard(|state| {
       let owner = state.fleet.host();
-      let object = ObjectId([20; 16]);
+      let object = ObjectId::new(owner, 20);
+      assert!(!object.is_family(), "a green of no repository");
       let generation = state.fleet.configuration().version;
       let value = crate::merge_service::MergeRecordValue {
         version: 0,
@@ -13159,6 +15001,7 @@ mod tests {
         signature: None,
         folded_below: 0,
         checkpoint_floor: 0,
+        lineage: None,
       };
       let record = Record {
         owner,
@@ -13359,14 +15202,42 @@ mod tests {
   }
 
   /// What a daemon over a retained segment saw of the oracle's repository: its changesets, the last sequence it counts
-  /// landed, the run its register names last, and the replays refused.
-  type B1Seen = (u32, u64, Option<slates_hg::import::record::Run>, u64);
+  /// landed, the sequences of the segments its register's last run names (record v12's list, read back from the node's
+  /// store), and the replays refused.
+  type B1Seen = (u32, u64, Option<Vec<u64>>, u64);
+
+  /// [`B1Seen`] as the shard sees it, the run named by its homed list (record v12), not yet read back.
+  type B1Look = (u32, u64, Option<slates_hg::import::record::HomedRun>, u64);
+
+  /// The oracle's look at `repository` on `daemon`'s shard ([`b1_seen`]), its run's segment sequences read back from the
+  /// node's store from a task there ([`crate::vcs_store::keyed_bytes`]), as a replay reads them.
+  fn b1_seen_on(daemon: &super::Daemon, look: B1Look) -> B1Seen {
+    let (changesets, landed, homed, refused) = look;
+    let sequences = homed.and_then(|homed| {
+      crate::test_store::run_on_first(
+        daemon,
+        move || async move {
+          let disk = crate::state::with_state(|state| state.vcs_disk.clone()).flatten()?;
+          let list = crate::vcs_store::keyed_bytes(&disk, homed.list, homed.len).await?;
+          let entries = slates_hg::import::record::segment_list_of(&list)?;
+          Some(
+            entries
+              .iter()
+              .map(|entry| entry.sequence)
+              .collect::<Vec<u64>>(),
+          )
+        },
+        std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS),
+      )
+    });
+    (changesets, landed, sequences, refused)
+  }
 
   /// The oracle's look at `repository` on `state`.
   fn b1_seen(
     state: &mut crate::state::ShardState,
     repository: slates_db::catalog::RepositoryId,
-  ) -> B1Seen {
+  ) -> B1Look {
     let changesets = state
       .vcs_stores
       .mercurial_ref(repository)
@@ -13376,7 +15247,7 @@ mod tests {
     let records = state.db.partition().repositories();
     let run = (0..)
       .map_while(|index| records.object_record(repository, index))
-      .filter_map(slates_hg::import::record::run_of)
+      .filter_map(slates_hg::import::record::homed_run_of)
       .last();
     (
       changesets,
@@ -13478,34 +15349,21 @@ mod tests {
     let first = super::Daemon::start(&profile, config.clone(), source()).unwrap();
     first.bootstrap(true).unwrap();
     let at = crash.unwrap_or(0);
-    let repository = first
-      .observe(first.shards.first().copied(), move |state| {
+    first
+      .observe(first.shards.first().copied(), move |_state| {
         crate::repository::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(B1_SEGMENT_BYTES));
         crate::repository::hg_run::TEST_PARK_AFTER_SEGMENTS.with(|park| park.set(at));
-        let reply = crate::test_store::create(
-          state,
-          &b1_owner(),
-          slates_ipc::protocol::RequestBody::CreateRepository {
-            name: "oracle".to_owned(),
-            tool: slates_ipc::protocol::VcsTool::Mercurial,
-            format: slates_ipc::protocol::ObjectFormat::Sha1,
-            default_branch: crate::repository::hg_push::line_name(b"default", 0),
-            green: None,
-          },
-        );
-        assert!(
-          matches!(reply, slates_ipc::protocol::ReplyBody::GreenCreated { .. }),
-          "{reply:?}"
-        );
-        state
-          .db
-          .partition()
-          .repositories()
-          .repository_named("oracle")
-          .unwrap()
-          .id
       })
       .unwrap();
+    // Made as a client's creation is, from the test's thread, the shard never held through its commit.
+    let line = crate::repository::hg_push::line_name(b"default", 0);
+    let asked = (
+      "oracle",
+      slates_ipc::protocol::VcsTool::Mercurial,
+      slates_ipc::protocol::ObjectFormat::Sha1,
+      line.as_str(),
+    );
+    let (repository, _) = crate::test_store::create_on(&first, 0, &b1_owner(), asked);
     let (sent, answered) = std::sync::mpsc::channel();
     b1_push(&first, repository, bundle, sent);
     let (outcome, unnamed) = match crash {
@@ -13528,6 +15386,7 @@ mod tests {
         b1_seen(state, repository)
       })
       .unwrap();
+    let before = b1_seen_on(&first, before);
     // The crash: nothing more published.
     first.stop();
     let second = super::Daemon::start(&profile, config, source()).unwrap();
@@ -13543,6 +15402,7 @@ mod tests {
       (done || refused > 0).then(|| b1_seen(state, repository))
     })
     .expect("the successor recovered the repository or refused its replay");
+    let recovered = b1_seen_on(&second, recovered);
     second
       .observe(second.shards.first().copied(), |_| {
         crate::repository::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(B1_SEGMENT_BYTES));
@@ -13560,6 +15420,7 @@ mod tests {
         b1_seen(state, repository)
       })
       .unwrap();
+    let after = b1_seen_on(&second, after);
     second.stop();
     drop(segment);
     (before, recovered, after, outcome, unnamed)
@@ -13569,7 +15430,7 @@ mod tests {
   /// changesets apart from its repository's landing turn; a crash oracle at each segment boundary,
   /// `crates/land/tests/oracle.rs`'s pattern, killed with an unnamed run's rows present). Do: push four changesets of 1.5
   /// KiB files cut at [`B1_SEGMENT_BYTES`] through [`b1_crash`]: once to its answer, then with a crash after each count of
-  /// segments its run lands. Expect, answered: the push accepted, its run named (record v11), and a successor holding its
+  /// segments its run lands. Expect, answered: the push accepted, its run named (record v12's list), and a successor holding its
   /// four changesets with no replay refused (a second push of the same bundle lands nothing new). Each crash: the run's
   /// segments landed, unnamed; a successor holding none of the push's changesets, counting its next sequence from the
   /// creation's, no replay refused; its push again accepted, its four changesets held, and its run beginning at the
@@ -13583,7 +15444,7 @@ mod tests {
       "{outcome:?}"
     );
     let named = before.2.expect("the answered push's run is named");
-    let segments = u64::try_from(named.sequences().count()).unwrap();
+    let segments = u64::try_from(named.len()).unwrap();
     assert!(segments > 1, "the push landed as {segments} segments");
     assert_eq!(
       recovered.0, 4,
@@ -13594,6 +15455,105 @@ mod tests {
     for crash in 1..=segments {
       b1_crash_leaves_none_then_whole(&bundle, crash, segments, &named);
     }
+  }
+
+  /// Shape: the heads [`t_goal93_a_push_of_many_heads_lands_its_new_lines_outside_its_landing_step`] pushes, each a line
+  /// green of its own: enough that their works in one step show, few enough that a debug build's step stays inside the
+  /// watchdog's window before the fix (64 greens' works, about 0.8 s at 12.5 ms a green, measured 2026-11-24).
+  const MANY_HEADS: usize = 64;
+
+  /// Goal 93, the landing spin (main's order of 2026-11-24 10:18 and 14:26: a 4,067-changeset history with 452 heads
+  /// spun shard 0 for 3,553 ms of CPU in one poll of `hg_push::landing`, the daemon ended by its watchdog). Do: push a
+  /// root and [`MANY_HEADS`] - 1 changesets on it, each a head of its own, through the daemon's driver
+  /// (`hg_push::unbundle`). Expect the push accepted, a line green for every head, and the landing's one step doing no
+  /// line's work itself (`repository.push.landing_step_works_most` 0: the existing line's judged ahead of it), each new
+  /// line made in the step owing its push, its work built only when it is first reached (P2 for Mercurial, main's ruling
+  /// (A) of 2026-11-26), none counted a miss (`repository.push.create_misses` 0). Red before 2026-11-24: every head's
+  /// work in the one step (64); until 2026-11-26 each new line's work was built and committed ahead a slice a step.
+  #[test]
+  fn t_goal93_a_push_of_many_heads_lands_its_new_lines_outside_its_landing_step() {
+    use crate::repository::hg_push::tests::history_of;
+    let names: Vec<String> = (0..MANY_HEADS).map(|at| format!("head-{at}")).collect();
+    let names: &'static [String] = Box::leak(names.into_boxed_slice());
+    let commits: Vec<crate::repository::hg_push::tests::Commit> = (0..MANY_HEADS)
+      .map(|at| {
+        let parent = if at == 0 { None } else { Some(0) };
+        (
+          names[at].as_str(),
+          names[at].as_str(),
+          names[at].as_bytes(),
+          parent,
+          "default",
+        )
+      })
+      .collect();
+    let made = history_of(&commits);
+    let all: Vec<usize> = (0..made.len()).collect();
+    let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
+    let profile = test_profile();
+    let instance = format!("many-heads-{}", std::process::id());
+    let store = crate::test_store::TestStore::start("many-heads");
+    let mut config = crate::DaemonConfig::derive(&profile, &instance, Some(1));
+    config.vcs_disk = Some(store.handle());
+    let daemon = super::Daemon::start(
+      &profile,
+      config,
+      super::SegmentSource::Create {
+        name: instance.clone(),
+      },
+    )
+    .unwrap();
+    daemon.bootstrap(true).unwrap();
+    // Made as a client's creation is, from the test's thread, the shard never held through its commit.
+    let line = crate::repository::hg_push::line_name(b"default", 0);
+    let asked = (
+      "many-heads",
+      slates_ipc::protocol::VcsTool::Mercurial,
+      slates_ipc::protocol::ObjectFormat::Sha1,
+      line.as_str(),
+    );
+    let (repository, _) = crate::test_store::create_on(&daemon, 0, &b1_owner(), asked);
+    let (sent, answered) = std::sync::mpsc::channel();
+    b1_push(&daemon, repository, &bundle, sent);
+    let outcome = answered.recv().ok().flatten();
+    let (lines, owing, (in_step, misses)) = daemon
+      .observe(daemon.shards.first().copied(), move |state| {
+        let members: Vec<_> = state
+          .db
+          .partition()
+          .repositories()
+          .members_of(repository)
+          .map(|member| member.green)
+          .collect();
+        let owing = members
+          .iter()
+          .filter(|green| state.greens.is_owing(green))
+          .count();
+        let counted = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+        (
+          members.len(),
+          owing,
+          (
+            counted(crate::repository::push::LANDING_STEP_WORKS),
+            counted(crate::repository::push::CREATE_MISSES),
+          ),
+        )
+      })
+      .unwrap();
+    daemon.stop();
+    assert!(
+      matches!(outcome, Some(slates_hg::push::Outcome::Accepted(_))),
+      "{outcome:?}"
+    );
+    assert_eq!(lines, MANY_HEADS, "a line green for every head");
+    assert_eq!(
+      in_step, 0,
+      "the landing's step did no line's work itself (the existing line's judged ahead, as each new one's was made)"
+    );
+    // The root's [`MANY_HEADS`] - 1 heads: one moves `default`, every other is a new line; the bookmark `main` is a green
+    // of its own, made at a line's version with no work.
+    assert_eq!(owing, MANY_HEADS - 2, "every new line owes its push");
+    assert_eq!(misses, 0, "no owed line counted a miss");
   }
 
   /// The oracle's push: four changesets on one line, each a file of 1,536 bytes, so that a push cut at
@@ -13630,12 +15590,7 @@ mod tests {
   /// held before the crash or after the successor's recovery (nothing unnamed applied), no replay is refused and no
   /// entry names the crashed run; and the push again is held whole, its run beginning at the sequence the answered
   /// push's run `named` began at, the last named plus one, each row there the newest landing's.
-  fn b1_crash_leaves_none_then_whole(
-    bundle: &[u8],
-    crash: u64,
-    segments: u64,
-    named: &slates_hg::import::record::Run,
-  ) {
+  fn b1_crash_leaves_none_then_whole(bundle: &[u8], crash: u64, segments: u64, named: &[u64]) {
     let (before, recovered, after, outcome, unnamed) =
       b1_crash(&format!("b1-crash-{crash}"), bundle, Some(crash));
     println!(

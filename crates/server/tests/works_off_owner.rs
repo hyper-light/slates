@@ -1913,3 +1913,8 @@ fn resolving_a_conflict_with_matching_tail_bytes_still_composes_on_work_shard() 
     "all off-owner submits and resolutions must compose on the work's shard: on_work={on_work}, by_owner={by_owner}"
   );
 }
+
+// This test binary's spawner role (A-924): a daemon it starts in process starts its spawner as this binary, which runs
+// this test alone and serves.
+#[cfg(unix)]
+slates_ipc::spawner_role!();

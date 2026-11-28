@@ -35,10 +35,12 @@ use slates_merge::push::{
 };
 use slates_vcs::{ContentId, ContentStore};
 
+use crate::away::Waits;
 use crate::object_name::{Kind, ObjectId};
 use crate::objects::Refusal;
 use crate::objects::tree::{Mode, Tree};
 use crate::receive;
+use crate::store::packed;
 use crate::{Admission, PastAdmission, to_u64};
 
 use super::naming::kind_of;
@@ -72,8 +74,11 @@ pub struct IndexedObjects<'a> {
   kept: Kept,
   /// What the view has lent.
   counters: Cell<ViewCounters>,
-  /// Where in its pack the last object asked met a window let go, its repository noting it (A-864's push readers).
+  /// The let-go, by the store's number for it, of the window the last object asked met (A-864's push readers;
+  /// `crate::away`).
   away: Cell<Option<u64>>,
+  /// Where that window is noted for its owner's driver: the owner's own slot, else the repository's ([`noted_for`]).
+  notes: Option<&'a Waits>,
 }
 
 impl<'a> IndexedObjects<'a> {
@@ -88,6 +93,16 @@ impl<'a> IndexedObjects<'a> {
       kept: Kept::default(),
       counters: Cell::new(ViewCounters::default()),
       away: Cell::new(None),
+      notes: None,
+    }
+  }
+
+  /// The view noting the let-go windows its reads meet in `waits`, its owner's own slot, and not on the repository's
+  /// (`crate::away::Waits`: a push's).
+  pub fn noting(self, waits: &'a Waits) -> Self {
+    Self {
+      notes: Some(waits),
+      ..self
     }
   }
 
@@ -122,11 +137,12 @@ impl<'a> IndexedObjects<'a> {
 
 impl receive::Repository for IndexedObjects<'_> {
   fn object(&self, id: &ObjectId) -> Option<(Kind, &[u8])> {
+    // A let-go met by an earlier ask is not this ask's, even where this one is answered from what the view kept.
+    self.away.set(None);
     if let Some(kept) = self.kept.get(id) {
       count(&self.counters, |counters| &mut counters.lent_again);
       return Some(kept);
     }
-    self.away.set(None);
     let (row, content) = self.repository.indexed(self.store, id)?;
     // A window the store lends is lent again with no copy; one it copies out, or one read where it lies in its pack,
     // is kept below, as an assembled object is.
@@ -140,12 +156,18 @@ impl receive::Repository for IndexedObjects<'_> {
     if !self.charge(row.len.saturating_add(kept_overhead())) {
       return None;
     }
-    let Some(read) = self.repository.read_stored(self.store, &stored, row.len) else {
-      // A read of a let-go window is noted on the repository, for the push's driver to bring it back.
-      self
-        .away
-        .set(self.repository.peek_waiting().map(|waited| waited.offset));
-      return None;
+    let read = match self
+      .repository
+      .read_stored_waited(self.store, &stored, row.len)
+    {
+      Ok(read) => read,
+      Err(waited) => {
+        // A read of a let-go window is noted for its owner's driver to bring it back.
+        self
+          .away
+          .set(noted_for((self.repository, self.store, self.notes), waited));
+        return None;
+      }
     };
     let bytes = read.into_owned();
     count(&self.counters, |counters| &mut counters.assembled);
@@ -157,6 +179,8 @@ impl receive::Repository for IndexedObjects<'_> {
   }
 
   fn kind(&self, id: &ObjectId) -> Option<Kind> {
+    // A let-go met by an earlier object() ask is not this index-only kind() ask's.
+    self.away.set(None);
     let position = self.repository.indexed_position(self.store, id)?;
     self
       .repository
@@ -165,10 +189,7 @@ impl receive::Repository for IndexedObjects<'_> {
   }
 
   fn away(&self) -> Option<u64> {
-    self
-      .away
-      .get()
-      .or_else(|| self.repository.peek_waiting().map(|waited| waited.offset))
+    self.away.get()
   }
 }
 
@@ -182,6 +203,9 @@ pub struct PushedObjects<'a> {
   push: &'a Push,
   /// What the view has lent.
   counters: Cell<ViewCounters>,
+  /// Where a let-go window its reads meet is noted for its owner's driver: the owner's own slot, else the
+  /// repository's ([`noted_for`]).
+  notes: Option<&'a Waits>,
 }
 
 impl<'a> PushedObjects<'a> {
@@ -192,6 +216,16 @@ impl<'a> PushedObjects<'a> {
       store,
       push,
       counters: Cell::new(ViewCounters::default()),
+      notes: None,
+    }
+  }
+
+  /// The view noting the let-go windows its reads meet in `waits`, its owner's own slot, and not on the repository's
+  /// (`crate::away::Waits`: a push's).
+  pub fn noting(self, waits: &'a Waits) -> Self {
+    Self {
+      notes: Some(waits),
+      ..self
     }
   }
 
@@ -227,13 +261,13 @@ impl<'a> PushedObjects<'a> {
     Ok((kind, at, held.len))
   }
 
-  /// Why a stored read of the repository's answered none: `NotYet` where it met a window let go (goal 93 item 2b,
-  /// `Repository::waiting`, noted again so the build's owner finds it and brings it back before the unit is taken
-  /// again); else `Malformed`, bytes that are not the object.
-  fn unread(&self) -> Unavailable {
-    match self.repository.waiting() {
+  /// Why a stored read of the repository's answered none: `NotYet` where it met `waited`, a window let go (goal 93
+  /// item 2b, noted for the build's owner to bring it back before the unit is taken again, [`noted_for`]); else
+  /// `Malformed`, bytes that are not the object.
+  fn unread(&self, waited: Option<packed::Waited>) -> Unavailable {
+    match waited {
       Some(waited) => {
-        self.repository.wait_for(waited);
+        let _ = noted_for((self.repository, self.store, self.notes), Some(waited));
         Unavailable::NotYet
       }
       None => Unavailable::Malformed,
@@ -250,8 +284,8 @@ impl<'a> PushedObjects<'a> {
         count(&self.counters, |counters| &mut counters.assembled);
         return self
           .repository
-          .read_stored(self.store, stored, len)
-          .ok_or_else(|| self.unread());
+          .read_stored_waited(self.store, stored, len)
+          .map_err(|waited| self.unread(waited));
       }
       At::Pushed(id) => {
         let outside = IndexBases {
@@ -262,14 +296,9 @@ impl<'a> PushedObjects<'a> {
         count(&self.counters, |counters| &mut counters.assembled);
         return match read {
           Some(Ok(bytes)) => Ok(bytes),
-          Some(Err(refused)) => {
-            if let Some(waited) = refused.waited() {
-              self.repository.wait_for(waited);
-              Err(Unavailable::NotYet)
-            } else {
-              Err(Unavailable::Malformed)
-            }
-          }
+          // A REF_DELTA's base outside the push met let go: not yet, noted for the view's owner to bring back (B5 of
+          // the landed let-go's lift); any other refusal is bytes that are not the object.
+          Some(Err(refused)) => Err(self.unread(refused.waited())),
           None => Err(Unavailable::Missing),
         };
       }
@@ -397,15 +426,19 @@ fn count(counters: &Cell<ViewCounters>, which: impl FnOnce(&mut ViewCounters) ->
 /// when they span several.
 fn as_kept<'s>(store: &'s ContentStore, root: &ContentId, len: u64) -> Option<Cow<'s, [u8]>> {
   let mut windows = store.windows(root);
-  let first = windows.next()?;
+  let first = windows.next()?.ok()?;
   (windows.next().is_none() && to_u64(first.len()) == len).then_some(first)
 }
 
-/// The bytes the store gives for `root`, counted: what a read of an object's windows found.
+/// The bytes the store gives for `root`, counted: what a read of an object's windows found, up to the first it could
+/// not read (a window let go, or not held), so a caller holding the object's length against it sees the shortfall.
 fn stored_len(store: &ContentStore, root: &ContentId) -> u64 {
-  store.windows(root).fold(0_u64, |total, window| {
-    total.saturating_add(to_u64(window.len()))
-  })
+  store
+    .windows(root)
+    .map_while(Result::ok)
+    .fold(0_u64, |total, window| {
+      total.saturating_add(to_u64(window.len()))
+    })
 }
 
 /// A tree the store gave whose listing git's tree walk cannot read, or which is past the store's room.
@@ -506,6 +539,22 @@ impl Kept {
     let (kind, bytes) = slot.get()?;
     Some((*kind, bytes))
   }
+}
+
+/// Notes `waited`, the let-go window a read met, for its owner's driver to bring back: in `notes`, the owner's own
+/// slot, where it has one (a push's, `crate::away::Waits`), else on `repository`'s slot, which the owners without one
+/// share; one slot a reader, never both. The let-go's number in `store` (`ContentStore::away_number`), the key its
+/// reader stops by (`crate::away`); none where the read met no let-go window.
+fn noted_for(
+  (repository, store, notes): (&Repository, &ContentStore, Option<&Waits>),
+  waited: Option<packed::Waited>,
+) -> Option<u64> {
+  let waited = waited?;
+  match notes {
+    Some(waits) => waits.note(waited),
+    None => repository.wait_for(waited),
+  }
+  store.away_number(&waited.pack, waited.len, waited.offset)
 }
 
 #[cfg(test)]

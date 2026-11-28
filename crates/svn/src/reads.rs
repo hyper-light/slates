@@ -1205,7 +1205,8 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
 
   /// A directory's entries as `get_dir` writes them (`svn_fs_dir_entries`), each one the session may not read left out
   /// (`lookup_access`); refused for an absent path and for a file. Uses [`Index::listing`] directly so each child
-  /// resolves by [`NodeRevisionId`] in O(1) without repeating path canonicalization or ancestor shape walks.
+  /// resolves by [`NodeRevisionId`](crate::index::NodeRevisionId) in O(1) without repeating path canonicalization or
+  /// ancestor shape walks.
   fn entries(
     &self,
     path: &str,

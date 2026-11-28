@@ -577,7 +577,6 @@ enum Last {
   Dropped,
   Ended,
   Hook,
-  NeedText,
   Close,
 }
 
@@ -590,7 +589,6 @@ fn kind_of(step: &Step) -> Last {
     Step::Dropped => Last::Dropped,
     Step::Ended => Last::Ended,
     Step::Hook(_) => Last::Hook,
-    Step::NeedText(_) => Last::NeedText,
     Step::Close => Last::Close,
   }
 }
@@ -802,7 +800,8 @@ fn a_resulting_text_whose_md5_is_not_the_clients_is_refused() {
 }
 
 /// A-617 (module documentation: the room). Do: open a delta on `a.txt` with a room of four bytes and send it eight.
-/// Expect: `E210009`, the work past its room, before the delta is read.
+/// Expect: `E210009`, the work past its room, before the delta is read; and the refusal described once for its owner's
+/// log (`Drive::take_refused`, main's finding of 2026-11-24: a refusal the client sees in a word went unexplained).
 #[test]
 fn a_work_past_its_room_is_refused() {
   let replay = replayed_until("edit-large");
@@ -833,6 +832,8 @@ fn a_work_past_its_room_is_refused() {
       "The client request size exceeds the configured limit".to_owned()
     ))
   );
+  assert_eq!(drive.take_refused().as_deref(), Some("Room { room: 4 }"));
+  assert_eq!(drive.take_refused(), None, "described once");
 }
 
 /// A-617 (module documentation: locks at each call; `tree.c` `fs_apply_textdelta`). Do: after bob locks `a.txt`, let
@@ -1473,6 +1474,8 @@ fn refused_by_hook(replay: &Replay, refused: &str) -> (Option<Vec<(u64, String)>
       let hook = match due {
         Due::StartCommit { .. } => "start-commit",
         Due::PreCommit { .. } => "pre-commit",
+        // Every base is held here: no delta waits for one.
+        Due::Text { .. } => "text",
       };
       let answer = if hook == refused {
         Err(hook_errors(hook))
@@ -1945,58 +1948,44 @@ fn single_file_edit_commands(open_prefix: &[u8], source: &[u8], target: &[u8]) -
   cmds
 }
 
-/// C2 stage B part 2: editing a file whose landed base text was let go (`Green::text` returns `None`,
-/// `Green::text_fetchable` returns `true`). Do: apply an svndiff copy-from-source delta against an away base text,
-/// verify the drive pauses with `Step::NeedText` without duplicating pending bytes, bring the base text back into the
-/// green, retry the identical `textdelta-chunk` item, and close the edit. Expect: accepted work producing the exact
-/// patched target text.
-#[test]
-fn editing_an_away_base_text_pauses_with_need_text_then_succeeds_on_retry() {
-  use std::borrow::Cow;
-  use std::cell::Cell;
+/// Test `Green` that initially withholds one base text (`missing_id`) until `brought` is set.
+struct AwayGreen<'a> {
+  inner: &'a crate::migration::Repository,
+  missing_id: ContentIdentity,
+  base_bytes: Vec<u8>,
+  brought: std::cell::Cell<bool>,
+}
 
-  struct AwayGreen<'a> {
-    inner: &'a crate::migration::Repository,
-    missing_id: ContentIdentity,
-    base_bytes: Vec<u8>,
-    brought: Cell<bool>,
+impl Green for AwayGreen<'_> {
+  fn text(&self, identity: &ContentIdentity) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if *identity == self.missing_id {
+      return self
+        .brought
+        .get()
+        .then_some(std::borrow::Cow::Borrowed(self.base_bytes.as_slice()));
+    }
+    self.inner.text(identity)
   }
 
-  impl Green for AwayGreen<'_> {
-    fn text(&self, identity: &ContentIdentity) -> Option<Cow<'_, [u8]>> {
-      if *identity == self.missing_id {
-        return self
-          .brought
-          .get()
-          .then_some(Cow::Borrowed(self.base_bytes.as_slice()));
-      }
-      self.inner.text(identity)
-    }
-
-    fn text_fetchable(&self, identity: &ContentIdentity) -> bool {
-      *identity == self.missing_id
-    }
-
-    fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {
-      Green::properties(self.inner, identity)
-    }
-
-    fn name_text(&self, text: &[u8]) -> ContentIdentity {
-      self.inner.name_text(text)
-    }
-
-    fn name_properties(&self, properties: &[(Vec<u8>, Vec<u8>)]) -> ContentIdentity {
-      self.inner.name_properties(properties)
-    }
+  fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {
+    Green::properties(self.inner, identity)
   }
 
-  let base = b"hello world from landed revision one\n".to_vec();
-  let updated = b"hello world from landed revision two!\n".to_vec();
-  let mut replay = Replay::new();
+  fn name_text(&self, text: &[u8]) -> ContentIdentity {
+    self.inner.name_text(text)
+  }
+
+  fn name_properties(&self, properties: &[(Vec<u8>, Vec<u8>)]) -> ContentIdentity {
+    self.inner.name_properties(properties)
+  }
+}
+
+/// Commits an initial `a.txt` revision with `base` bytes into `replay`'s repository.
+fn commit_initial_file(replay: &mut Replay, base: &[u8]) {
   let cmds1 = single_file_edit_commands(
     b"( open-root ( ( 0 ) 2:d0 ) ) ( add-file ( 5:a.txt 2:d0 2:c1 ( ) ) ) ( apply-textdelta ( 2:c1 ( ) ) ) ",
     &[],
-    &base,
+    base,
   );
   let mut drive1 = Drive::new(alice_setup("/", Vec::new()));
   let mut out = Vec::new();
@@ -2006,11 +1995,32 @@ fn editing_an_away_base_text_pauses_with_need_text_then_succeeds_on_retry() {
       work1 = Some(*work);
     }
   }
-  let base_id = *blake3::hash(&base).as_bytes();
   let rev1 =
     crate::commit::revision::Revision::of_work(work1.expect("r1 accepted"), AprTime(1_000_000))
       .unwrap();
   replay.repository.commit(rev1).unwrap();
+}
+
+/// Records an accepted work unit from `step` or panics on an unexpected refusal.
+fn record_step_outcome(step: Step, out: &[u8], accepted: &mut Option<Work>) {
+  match step {
+    Step::Accepted(work) => *accepted = Some(*work),
+    Step::Refused => panic!("unexpected refusal: {}", String::from_utf8_lossy(out)),
+    _ => {}
+  }
+}
+
+/// C2 stage B part 2 / A-760 (b) 4d: editing a file whose landed base text was let go (`Green::text` returns `None`).
+/// Do: apply an svndiff copy-from-source delta against an away base text, verify the drive pauses with
+/// `Step::Hook(Due::Text { identity })` without duplicating pending bytes, bring the base text back into the green,
+/// resume the paused chunk, and close the edit. Expect: accepted work producing the exact patched target text.
+#[test]
+fn editing_an_away_base_text_pauses_with_due_text_then_succeeds_on_resume() {
+  let base = b"hello world from landed revision one\n".to_vec();
+  let updated = b"hello world from landed revision two!\n".to_vec();
+  let mut replay = Replay::new();
+  commit_initial_file(&mut replay, &base);
+  let base_id = *blake3::hash(&base).as_bytes();
 
   let cmds2 = single_file_edit_commands(
     b"( open-root ( ( 1 ) 2:d0 ) ) ( open-file ( 5:a.txt 2:d0 2:c1 ( 1 ) ) ) ( apply-textdelta ( 2:c1 ( ) ) ) ",
@@ -2020,60 +2030,44 @@ fn editing_an_away_base_text_pauses_with_need_text_then_succeeds_on_retry() {
   let away = AwayGreen {
     inner: &replay.repository,
     missing_id: base_id,
-    base_bytes: base.clone(),
-    brought: Cell::new(false),
+    base_bytes: base,
+    brought: std::cell::Cell::new(false),
   };
   let texts2 = HeldTexts::new();
   let mut drive2 = Drive::new(alice_setup("/", Vec::new()));
+  let mut out = Vec::new();
   let mut needed_seen = 0_usize;
   let mut accepted = None;
   for (item, _) in items(&cmds2) {
-    loop {
-      let step = drive2
-        .command(
+    let step = drive2
+      .command(
+        replay.repository.index(),
+        &away,
+        replay.repository.locks(),
+        &texts2,
+        &item,
+        &mut out,
+      )
+      .unwrap();
+    if let Step::Hook(due) = step {
+      if let Due::Text { identity } = due {
+        assert_eq!(identity, base_id);
+        needed_seen += 1;
+        away.brought.set(true);
+      }
+      let resumed = drive2
+        .resume(
           replay.repository.index(),
           &away,
           replay.repository.locks(),
           &texts2,
-          &item,
+          Ok(()),
           &mut out,
         )
         .unwrap();
-      match step {
-        Step::Hook(_) => {
-          let resumed = drive2
-            .resume(
-              replay.repository.index(),
-              &away,
-              replay.repository.locks(),
-              &texts2,
-              Ok(()),
-              &mut out,
-            )
-            .unwrap();
-          if let Step::Accepted(work) = resumed {
-            accepted = Some(*work);
-          }
-          break;
-        }
-        Step::NeedText(need) => {
-          assert_eq!(
-            need,
-            NeedText {
-              identity: base_id,
-              len: u64::try_from(base.len()).unwrap()
-            }
-          );
-          needed_seen += 1;
-          away.brought.set(true);
-        }
-        Step::Accepted(work) => {
-          accepted = Some(*work);
-          break;
-        }
-        Step::Refused => panic!("unexpected refusal: {}", String::from_utf8_lossy(&out)),
-        _ => break,
-      }
+      record_step_outcome(resumed, &out, &mut accepted);
+    } else {
+      record_step_outcome(step, &out, &mut accepted);
     }
   }
   assert_eq!(needed_seen, 1, "must pause once for away base text");

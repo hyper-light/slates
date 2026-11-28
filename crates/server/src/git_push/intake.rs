@@ -9,100 +9,28 @@
 //! whole pack. A delta's base is read back from the queue or from the quarantine; a thin pack's
 //! from the repository's index.
 //!
-//! **Checked from the quarantine** ([`Quarantined`]): the pack's checks and a verdict read each
-//! object's bytes back by name, where it lies in the push's pack (main's ruling B part 2: the pack is
-//! kept as the client sent it, its objects never inflated beside it).
+//! **Checked from the quarantine** ([`Quarantined`]): the pack's checks and a verdict read each object's bytes back by
+//! name, where it lies in the push's pack (main's ruling B part 2: the pack is kept as the client sent it, its objects
+//! never inflated beside it). A read that meets a let-go window (a thin pack's REF_DELTA against the repository's
+//! object, whose window a landed pack's let-go gave back) answers none with the window noted, on the repository for the
+//! push's driver to bring back and on the quarantine for its reader to stop at ([`Contents::content_away`]; goal 93
+//! item 2b, precondition B1 of the landed let-go's lift, main's order of 2026-11-26).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use slates_git::away::Waits;
 use slates_git::object_name::{Kind, ObjectId};
 use slates_git::receive::Repository;
-use slates_git::store::packed::Waited;
 use slates_git::store::views::IndexedObjects;
-use slates_git::store::{IndexBases, Push, Repository as GitRepository};
+use slates_git::store::{IndexBases, Push, Repository as GitRepository, packed};
 use slates_git::unpack::{self, Contents, Keep, Object};
 use slates_git::{Admission, Hold};
-use slates_vcs::content::IDENTITY_BYTES;
-use slates_vcs::{ContentId, ContentStore};
+use slates_vcs::ContentStore;
 
 use crate::state::ShardState;
 use crate::vcs_store::{GitPush, GitRefused};
-
-/// Format: input bytes hashed by [`away_token`]: the 32-byte pack [`ContentId`] followed by the
-/// 8-byte little-endian byte offset within that pack.
-const AWAY_TOKEN_INPUT_BYTES: usize = IDENTITY_BYTES + core::mem::size_of::<u64>();
-
-/// Clears any prior let-go pack window noted on `repository` before a new read or turn so a
-/// non-away miss cannot inherit an earlier read's window and so `note_waited` records only the
-/// current read's own miss.
-pub(super) fn clear_waiting(repository: &GitRepository) {
-  let _cleared = repository.waiting();
-}
-
-/// Hashes `waited`'s pack identity and byte offset into a 64-bit BLAKE3 prefix used as a progress
-/// token by `away()` callers (`unpack::Reader`, `receive::Checking`, `receive::Verdicts`).
-///
-/// Using a 64-bit BLAKE3 prefix provides birthday-bound collision resistance across distinct
-/// `(pack, offset)` pairs (probabilistic rather than mathematically injective) so multi-pack
-/// `REF_DELTA`, connectivity-walk, and tag-peel chains advance across bring-back turns even when
-/// different packs place objects at the same byte offset, while an unchanged `(pack, offset)`
-/// after a failed bring-back yields the identical token so every progress guard still terminates.
-fn away_token(waited: Waited) -> u64 {
-  let mut input = [0_u8; AWAY_TOKEN_INPUT_BYTES];
-  if let Some((pack_slot, offset_slot)) = input.split_at_mut_checked(IDENTITY_BYTES) {
-    pack_slot.copy_from_slice(&waited.pack.0);
-    offset_slot.copy_from_slice(&waited.offset.to_le_bytes());
-  }
-  let digest = ContentId::of(&input);
-  let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = digest.0;
-  u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-/// [`IndexedObjects`] paired with its repository so [`Repository::away`] reports [`away_token`]
-/// (combining `Waited::pack` and `Waited::offset`) instead of the raw byte offset alone.
-pub(super) struct TrackedIndexed<'s> {
-  /// The repository's indexed object view.
-  indexed: IndexedObjects<'s>,
-  /// The repository whose `waiting` cell carries the full [`Waited`] pack identity and offset.
-  repository: &'s GitRepository,
-}
-
-impl<'s> TrackedIndexed<'s> {
-  /// Constructs a tracked index view over `repository` and `store` within `room` bytes.
-  pub(super) fn new(repository: &'s GitRepository, store: &'s ContentStore, room: u64) -> Self {
-    Self {
-      indexed: IndexedObjects::new(repository, store, room),
-      repository,
-    }
-  }
-
-  /// Borrows the underlying [`IndexedObjects`] view.
-  pub(super) fn inner(&self) -> &IndexedObjects<'s> {
-    &self.indexed
-  }
-}
-
-impl Repository for TrackedIndexed<'_> {
-  fn object(&self, id: &ObjectId) -> Option<(Kind, &[u8])> {
-    clear_waiting(self.repository);
-    self.indexed.object(id)
-  }
-
-  fn holds(&self, id: &ObjectId) -> bool {
-    self.indexed.holds(id)
-  }
-
-  fn kind(&self, id: &ObjectId) -> Option<Kind> {
-    clear_waiting(self.repository);
-    self.indexed.kind(id)
-  }
-
-  fn away(&self) -> Option<u64> {
-    let _ = Repository::away(&self.indexed)?;
-    self.repository.peek_waiting().map(away_token)
-  }
-}
 
 /// The session's site while it reads a pack into the quarantine (the module docs).
 pub(super) struct Intake<'s> {
@@ -116,7 +44,6 @@ pub(super) struct Intake<'s> {
 
 impl Repository for Intake<'_> {
   fn object(&self, id: &ObjectId) -> Option<(Kind, &[u8])> {
-    clear_waiting(self.quarantined.repository);
     self.indexed.object(id)
   }
 
@@ -125,26 +52,24 @@ impl Repository for Intake<'_> {
   }
 
   fn kind(&self, id: &ObjectId) -> Option<Kind> {
-    clear_waiting(self.quarantined.repository);
     self.indexed.kind(id)
   }
 
   fn away(&self) -> Option<u64> {
-    self.quarantined.repository.peek_waiting().map(away_token)
+    Repository::away(&self.indexed)
   }
 }
 
 impl Contents for Intake<'_> {
   fn content(&self, at: usize, id: &ObjectId) -> Option<Cow<'_, [u8]>> {
-    clear_waiting(self.quarantined.repository);
     if let Some((object, _)) = self.queue.get(&at) {
       return (object.id == *id).then_some(Cow::Borrowed(object.content.as_slice()));
     }
     self.quarantined.content(at, id)
   }
 
-  fn away(&self) -> Option<u64> {
-    self.quarantined.repository.peek_waiting().map(away_token)
+  fn content_away(&self) -> Option<u64> {
+    self.quarantined.content_away()
   }
 }
 
@@ -172,12 +97,52 @@ pub(crate) struct Quarantined<'s> {
   /// The store its objects are in.
   pub(crate) store: &'s ContentStore,
   /// The repository, whose index holds the objects a pack resends that the quarantine passed over (A-753).
-  pub(crate) repository: &'s GitRepository,
+  repository: &'s GitRepository,
+  /// The let-go, by the store's number for it, of the window the last read to answer none met
+  /// ([`Contents::content_away`]).
+  away: Cell<Option<u64>>,
+  /// Its owner's own slot for that window (a push's, `slates_git::away::Waits`); none for an owner that reads the
+  /// repository's (a replay).
+  notes: Option<&'s Waits>,
+}
+
+impl<'s> Quarantined<'s> {
+  /// The quarantine `push` (none before its first object) over `repository`'s objects in `store`, read only, the
+  /// let-go windows its reads meet noted in `notes`, its owner's own slot, where it has one, else on the repository's.
+  pub(crate) fn new(
+    push: Option<&'s Push>,
+    store: &'s ContentStore,
+    (repository, notes): (&'s GitRepository, Option<&'s Waits>),
+  ) -> Self {
+    Self {
+      push,
+      store,
+      repository,
+      away: Cell::new(None),
+      notes,
+    }
+  }
+
+  /// `waited`, the let-go window a read met, noted for its owner's driver to bring back (its own slot, else the
+  /// repository's: one slot, never both) and here, by its let-go's number, for the reader to stop at.
+  fn noted(&self, waited: Option<packed::Waited>) {
+    if let Some(waited) = waited {
+      match self.notes {
+        Some(waits) => waits.note(waited),
+        None => self.repository.wait_for(waited),
+      }
+      self.away.set(
+        self
+          .store
+          .away_number(&waited.pack, waited.len, waited.offset),
+      );
+    }
+  }
 }
 
 impl Contents for Quarantined<'_> {
   fn content(&self, _at: usize, id: &ObjectId) -> Option<Cow<'_, [u8]>> {
-    clear_waiting(self.repository);
+    self.away.set(None);
     // The push's object is read where it is: in the store, lent with no copy where it is one window there (A-727 a1), or
     // where it lies in the push's pack (`Push::pack_bytes`, main's ruling B part 2, covering objects passed over by the
     // quarantine because the repository already indexed them so in-RAM pack/recent reads never hit let-go seed windows),
@@ -187,24 +152,21 @@ impl Contents for Quarantined<'_> {
         repository: self.repository,
         store: self.store,
       };
-      match push.pack_bytes(self.store, &outside, id) {
-        Some(Ok(bytes)) => return Some(bytes),
-        Some(Err(refused)) => {
-          if let Some(waited) = refused.waited() {
-            self.repository.wait_for(waited);
-          }
-          return None;
-        }
-        None => {}
+      if let Some(read) = push.pack_bytes(self.store, &outside, id) {
+        return read.map_err(|refused| self.noted(refused.waited())).ok();
       }
     }
     // An object the repository indexed already and not carried in this push's pack is read back from the index (A-753).
     let (_, stored, len) = self.repository.stored(self.store, id)?;
-    self.repository.read_stored(self.store, &stored, len)
+    self
+      .repository
+      .read_stored_waited(self.store, &stored, len)
+      .map_err(|waited| self.noted(waited))
+      .ok()
   }
 
-  fn away(&self) -> Option<u64> {
-    self.repository.peek_waiting().map(away_token)
+  fn content_away(&self) -> Option<u64> {
+    self.away.get()
   }
 }
 
@@ -243,6 +205,8 @@ pub(super) fn admit_queued(
   for hold in holds {
     admission.release(hold);
   }
+  // What the push's reads keep lately widened for the chains it carries now, within what the shard grants.
+  quarantine.widen_reading(state);
   admitted
 }
 
@@ -250,6 +214,8 @@ pub(super) fn admit_queued(
 mod tests {
   use super::*;
   use slates_git::object_name::ObjectFormat;
+  use slates_git::store::packed::Waited;
+  use slates_vcs::ContentId;
 
   /// Shape: small in-memory content store budget for intake unit tests.
   const TEST_BUDGET: u64 = 1 << 20;
@@ -272,53 +238,38 @@ mod tests {
   }
 
   /// §4.17.2 (push intake let-go wait hygiene): do plant a stale let-go window wait on the
-  /// repository and call `TrackedIndexed::kind`, `Intake::kind`, and `TrackedIndexed::object` for
-  /// a missing object. Expect: each lookup clears the stale wait so `Repository::away` reports
-  /// `None` instead of inheriting the earlier read's window.
+  /// repository and call `IndexedObjects::kind`, `Intake::kind`, and `IndexedObjects::object` for
+  /// a missing object. Expect: each lookup reports `Repository::away == None` instead of
+  /// inheriting an earlier repository-level wait.
   #[test]
   fn kind_and_object_clear_stale_waiting_window() {
     let store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
     let repository = GitRepository::new(ObjectFormat::Sha1);
     let missing = ObjectId::from_bytes(ObjectFormat::Sha1, &MISSING_SHA1_BYTES).unwrap();
+    let waits = Waits::default();
 
-    let tracked = TrackedIndexed::new(&repository, &store, u64::MAX);
+    let indexed = IndexedObjects::new(&repository, &store, u64::MAX).noting(&waits);
     plant_stale_wait(&repository);
     assert_eq!(
-      (
-        tracked.kind(&missing),
-        Repository::away(&tracked),
-        repository.peek_waiting(),
-      ),
-      (None, None, None)
+      (indexed.kind(&missing), Repository::away(&indexed)),
+      (None, None)
     );
-
-    plant_stale_wait(&repository);
     assert_eq!(
-      (
-        tracked.object(&missing),
-        Repository::away(&tracked),
-        repository.peek_waiting(),
-      ),
-      (None, None, None)
+      (indexed.object(&missing), Repository::away(&indexed)),
+      (None, None)
     );
+    assert_eq!(waits.take(), None);
 
     let intake = Intake {
-      indexed: IndexedObjects::new(&repository, &store, u64::MAX),
-      quarantined: Quarantined {
-        push: None,
-        store: &store,
-        repository: &repository,
-      },
+      indexed: IndexedObjects::new(&repository, &store, u64::MAX).noting(&waits),
+      quarantined: Quarantined::new(None, &store, (&repository, Some(&waits))),
       queue: BTreeMap::new(),
     };
     plant_stale_wait(&repository);
     assert_eq!(
-      (
-        intake.kind(&missing),
-        Repository::away(&intake),
-        repository.peek_waiting(),
-      ),
-      (None, None, None)
+      (intake.kind(&missing), Repository::away(&intake)),
+      (None, None)
     );
+    assert_eq!(waits.take(), None);
   }
 }

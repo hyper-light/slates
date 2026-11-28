@@ -147,7 +147,7 @@ impl PushedRepo {
       format: ObjectFormat::Sha1,
     };
     let mut push = Push::new(ObjectFormat::Sha1);
-    push.extend_pack(&pack);
+    push.extend_pack(&mut store, &pack).unwrap();
     for ((kind, content), offset) in objects.iter().zip(offsets) {
       let incoming = Incoming {
         kind: *kind,

@@ -527,13 +527,29 @@ fn a_creation_after_a_restart_never_meets_a_killed_creations_orphaned_changeset(
 
 /// A daemon of one shard over the anchor's `segment` (and its content object) holding `store`'s handle: what a node's
 /// restart starts again over the segment and store the dead daemon left.
-fn daemon_over(
+pub(crate) fn daemon_over(
+  instance: &str,
+  anchor: (&slates_anchor::AnchorSegment, &slates_ipc::HeldRendezvous),
+  store: &TestStore,
+) -> Daemon {
+  daemon_over_paged(instance, anchor, store, None)
+}
+
+/// [`daemon_over`] at `page` bytes a page where one is named, else the host's: a page and so a content window (16 pages,
+/// `slates_vfs::content::chunk_bytes`) as another host derives them, so a text spans as many windows here as there
+/// (diag CI 9's TSan lane: a 106,766-byte text is one 256 KiB window on a 16 KiB-page Mac and two 64 KiB ones on a
+/// 4 KiB-page host). Its anchor must be made at the same page ([`anchor_of_paged`]).
+fn daemon_over_paged(
   instance: &str,
   (segment, rendezvous): (&slates_anchor::AnchorSegment, &slates_ipc::HeldRendezvous),
   store: &TestStore,
+  page: Option<usize>,
 ) -> Daemon {
   let profile = crate::daemon::test_profile();
-  let mut config = crate::DaemonConfig::derive(&profile, instance, Some(1));
+  let mut config = paged_config(
+    crate::DaemonConfig::derive(&profile, instance, Some(1)),
+    page,
+  );
   config.vcs_disk = Some(store.handle());
   let (handoff, len) = segment.handoff().unwrap();
   let source = SegmentSource::Handoff {
@@ -546,9 +562,31 @@ fn daemon_over(
 }
 
 /// The anchor's segment and content object for `instance`, sized as the anchor sizes them, and its rendezvous.
-fn anchor_of(instance: &str) -> (slates_anchor::AnchorSegment, slates_ipc::HeldRendezvous) {
+pub(crate) fn anchor_of(
+  instance: &str,
+) -> (slates_anchor::AnchorSegment, slates_ipc::HeldRendezvous) {
+  anchor_of_paged(instance, None)
+}
+
+/// `config` at `page` bytes a page where one is named ([`daemon_over_paged`]).
+fn paged_config(mut config: crate::DaemonConfig, page: Option<usize>) -> crate::DaemonConfig {
+  if let Some(page) = page {
+    config.page = page;
+    config.geometry.page = u64::try_from(page).expect("a page fits a u64");
+  }
+  config
+}
+
+/// [`anchor_of`] at `page` bytes a page where one is named ([`daemon_over_paged`]).
+fn anchor_of_paged(
+  instance: &str,
+  page: Option<usize>,
+) -> (slates_anchor::AnchorSegment, slates_ipc::HeldRendezvous) {
   let profile = crate::daemon::test_profile();
-  let config = crate::DaemonConfig::derive(&profile, instance, Some(1));
+  let config = paged_config(
+    crate::DaemonConfig::derive(&profile, instance, Some(1)),
+    page,
+  );
   let segment = slates_anchor::AnchorSegment::create(
     &format!("{instance}-seg"),
     &profile.facts.identity,
@@ -899,15 +937,24 @@ fn a_recovered_subversion_green_keeps_no_version_its_readers_do_not_name() {
 /// Since A-760 the batch's entries name their texts, which the killed daemon's content store took with it: the
 /// successor brings them back from the node's store before the green's replay (`svn_texts::bring_back_named`, counted,
 /// the non-vacuity of this case). Red before it: the green fenced, `ContentMissing { version: 1 }`.
+///
+/// Both recovery paths at every boundary (main's ruling of 2026-11-25): as killed, the image holds the batch's texts
+/// whole and the successor finds them whole and lets them go after its replay; and again with every named text's windows
+/// let go and published before the stop, so the successor brings each back from the node's store first.
 #[test]
 fn a_batch_killed_between_its_commits_slices_recovers_and_resumes_to_the_same_history() {
   use crate::vcs_store::svn_import::tests::{FULL, FULL_LAST, history, imported};
   /// Shape: the versions a slice of the recorded apply takes here, so `full.dump`'s 13 make five slices.
   const SLICE_VERSIONS: usize = 3;
   let slices = FULL_LAST.div_ceil(u64::try_from(SLICE_VERSIONS).unwrap());
-  for kill_at in 0..usize::try_from(slices).unwrap() {
-    let instance = format!("vcs-store-svn-killed-{}-{kill_at}", std::process::id());
-    let mut store = TestStore::start(&format!("svn-killed-{kill_at}"));
+  let boundaries =
+    (0..usize::try_from(slices).unwrap()).flat_map(|kill_at| [(kill_at, false), (kill_at, true)]);
+  for (kill_at, release) in boundaries {
+    let instance = format!(
+      "vcs-store-svn-killed-{}-{kill_at}-{release}",
+      std::process::id()
+    );
+    let mut store = TestStore::start(&format!("svn-killed-{kill_at}-{release}"));
     let anchor = anchor_of(&instance);
     let daemon = daemon_over(&instance, (&anchor.0, &anchor.1), &store);
     daemon.bootstrap(true).unwrap();
@@ -933,11 +980,26 @@ fn a_batch_killed_between_its_commits_slices_recovers_and_resumes_to_the_same_hi
       );
       std::thread::yield_now();
     }
+    if release {
+      // Every text the green names let go, its changeset durable, and the image published with them away.
+      crate::daemon::observe_first(&daemon, move |state| {
+        let green = super::svn_commit::green_of(state, repository).unwrap();
+        let named = crate::vcs_store::svn_texts::named_found_whole(state, green);
+        crate::vcs_store::within_budget(state, 0, |stores| {
+          if let Some(content) = stores.content_mut() {
+            for text in &named {
+              let _ = content.let_go_object_landed(&slates_vcs::ContentId(*text), &|_| None);
+            }
+          }
+        });
+        crate::verbs::publish_shard(state).expect("the image published");
+      });
+    }
     daemon.stop();
     store.restart_owner();
     let daemon = daemon_over(&instance, (&anchor.0, &anchor.1), &store);
     let folded = green_folded(&daemon, repository);
-    let brought = brought_back(&daemon);
+    let (brought, found) = brought_back(&daemon);
     let resumed = crate::test_store::run_on_first(
       &daemon,
       move || async move {
@@ -964,21 +1026,41 @@ fn a_batch_killed_between_its_commits_slices_recovers_and_resumes_to_the_same_hi
       exported == Some((FULL_LAST, FULL.to_vec())),
       "killed at {kill_at}: full.dump"
     );
-    assert!(
-      brought > 0,
-      "killed at {kill_at}: no named text brought back"
+    // As killed, the image restored every named text whole: none is brought back, each is found whole and let go once
+    // the green is replayed. Let go before the stop, each the replay reads lacks and is brought back; one no replay reads
+    // (a new file's whole text) is neither brought back nor found whole.
+    let expected = if release {
+      (FULL_NAMED_READ, 0)
+    } else {
+      (0, FULL_NAMED)
+    };
+    assert_eq!(
+      (brought, found),
+      expected,
+      "killed at {kill_at}, released {release}: named texts brought back, found whole"
     );
   }
 }
 
-/// The texts the daemon's recovery brought back for its Subversion greens' named runs (A-760's pre-pass).
-fn brought_back(daemon: &Daemon) -> u64 {
+/// Shape: the named texts `full.dump`'s history leaves its green's recovery (its checkpoint and chain), as measured.
+const FULL_NAMED: u64 = 13;
+
+/// Shape: those of [`FULL_NAMED`] its replay reads, as measured: the rest are runs an entry's apply names whole, which no
+/// replay reads (A-887, `Increment::replay_reads`).
+const FULL_NAMED_READ: u64 = 7;
+
+/// The named texts the daemon's recovery accounted for in its Subversion greens, each way apart: brought back before the
+/// replay (A-760's pre-pass), and found held whole and let go after it (`svn_texts::let_go_found_whole`). Since the
+/// recovery makes the content store before it judges what is lacking (TSan diags 5 and 7), a text the image restored
+/// whole is found, not fetched again; before, with no store made yet, every named text read as lacking and was brought
+/// back. Apart, so a recovery fetching again what the image restored whole shows (main's ruling of 2026-11-25).
+fn brought_back(daemon: &Daemon) -> (u64, u64) {
   crate::daemon::observe_first(daemon, |state| {
-    state
-      .refusals
-      .get(crate::vcs_store::svn_texts::NAMED_BROUGHT_BACK)
-      .copied()
-      .unwrap_or(0)
+    let count = |name| state.refusals.get(name).copied().unwrap_or(0);
+    (
+      count(crate::vcs_store::svn_texts::NAMED_BROUGHT_BACK),
+      count(crate::vcs_store::svn_texts::NAMED_FOUND_WHOLE),
+    )
   })
 }
 
@@ -1032,9 +1114,150 @@ fn a_batch_killed_between_its_changeset_and_its_entry_lands_again_whole() {
     std::time::Duration::from_secs(60),
   );
   daemon.stop();
-  assert_eq!(brought, 0, "a text brought back that no entry named");
+  assert_eq!(
+    brought,
+    (0, 0),
+    "a text brought back or let go that no entry named"
+  );
   assert_eq!(resumed, Ok((FULL_LAST, FULL_LAST)), "landed again");
   assert!(exported == Some((FULL_LAST, FULL.to_vec())), "full.dump");
+}
+
+/// The cut import's oracle at one bound: the regimes its batches are cut at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutAt {
+  /// Each batch one unit of the changeset store (`staging::texts_bound`'s floor; the room forced to it).
+  OneUnit,
+  /// The derived rent-or-buy bound, its flush forced to what copies [`DERIVED_UNITS`] units at the profile's memcpy
+  /// rate: a measured flush differs daemon to daemon, and the oracle compares one cut across its kills.
+  Derived,
+}
+
+/// Shape: the units the oracle's derived bound buys: a batch of several units, fewer batches than the import's texts.
+const DERIVED_UNITS: u64 = 6;
+
+/// What repository `repository` recovered to after its import of [`rewrites`]'s rewrites was killed at `stage` of its
+/// second batch's landing, cut at `cut` (`staging::KILL_AT_STAGE`), the daemon and the store's owner stopped and started
+/// again: its youngest revision, and whether its history, exported whole, is byte for byte that of a reference import of
+/// the same dump's first revisions as far as that youngest.
+fn killed_at(stage: super::svn_commit::staging::LandStage, cut: CutAt) -> (u64, bool) {
+  use super::svn_commit::staging::{FLUSH_NS, IMPORT_ROOM, KILL_AT_STAGE};
+  use crate::vcs_store::svn_import::tests::{
+    BOUNDED_REWRITE_BYTES, BOUNDED_REWRITES, history, imported, rewrites,
+  };
+  let instance = format!("vcs-store-svn-cut-{stage:?}-{cut:?}-{}", std::process::id());
+  let mut store = TestStore::start(&format!("svn-cut-{stage:?}-{cut:?}"));
+  let anchor = anchor_of(&instance);
+  let daemon = daemon_over(&instance, (&anchor.0, &anchor.1), &store);
+  daemon.bootstrap(true).unwrap();
+  let repository = created_subversion(&daemon, "cut");
+  crate::daemon::observe_first(&daemon, move |state| {
+    let unit = crate::vcs_store::hg_import::segment_bytes(state) as u64;
+    match cut {
+      CutAt::OneUnit => IMPORT_ROOM.with(|room| room.set(Some(unit))),
+      CutAt::Derived => {
+        let memcpy = u128::from(state.config.memcpy_bytes_per_second.max(1));
+        let flush_ns = u128::from(DERIVED_UNITS * unit) * 1_000_000_000 / memcpy;
+        FLUSH_NS.with(|flush| flush.set(Some(u64::try_from(flush_ns).unwrap().max(1))));
+      }
+    }
+    // The second batch's landing: one batch passes the stage first.
+    KILL_AT_STAGE.with(|kill| kill.set(Some((stage, 1))));
+    let task = slates_rt::futures::spawn(async move {
+      let _ = imported(
+        repository,
+        &rewrites(BOUNDED_REWRITES, BOUNDED_REWRITE_BYTES),
+      )
+      .await;
+    })
+    .expect("the import's task");
+    slates_rt::futures::detach(task).expect("detached");
+  });
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+  while crate::daemon::observe_first(&daemon, |_state| KILL_AT_STAGE.with(std::cell::Cell::get))
+    .is_some()
+  {
+    assert!(
+      std::time::Instant::now() < deadline,
+      "the kill at {stage:?} never fired"
+    );
+    std::thread::yield_now();
+  }
+  daemon.stop();
+  store.restart_owner();
+  let daemon = daemon_over(&instance, (&anchor.0, &anchor.1), &store);
+  let wait = std::time::Duration::from_secs(120);
+  let recovered = crate::test_store::run_on_first(&daemon, move || history(repository), wait)
+    .expect("the recovered history");
+  let reference = created_subversion(&daemon, "reference");
+  let youngest = recovered.0;
+  let referenced = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let prefix = rewrites(usize::try_from(youngest).unwrap(), BOUNDED_REWRITE_BYTES);
+      let _ = imported(reference, &prefix).await;
+      history(reference).await
+    },
+    wait,
+  );
+  daemon.stop();
+  (
+    youngest,
+    referenced.is_some_and(|referenced| referenced.1 == recovered.1),
+  )
+}
+
+/// Goal 93 P7 (main's ruling of 2026-11-25: the cut import's crash oracle, at the derived rent-or-buy bound and at a
+/// forced one unit, so both regimes are proven). Do: for each regime and each stage of a batch's landing
+/// (`staging::LAND_STAGES`: before its changeset, before its entry, before its apply, before its tail, landed), import
+/// [`crate::vcs_store::svn_import::tests::rewrites`]'s rewrites, killing the second batch's landing at that stage; stop
+/// the daemon and the store's owner, start both again, and read the repository's history. Expect, in each regime: the
+/// history a reference import of the same dump's first revisions makes, byte for byte, at whatever youngest it recovered
+/// to; the two kills before the entry recovering the batch before (old), the three after it the batch itself (new); and
+/// old before new.
+#[test]
+fn a_cut_import_killed_at_every_stage_of_a_batch_recovers_old_or_new() {
+  use super::svn_commit::staging::{LAND_STAGES, LandStage};
+  for cut in [CutAt::OneUnit, CutAt::Derived] {
+    let recovered: Vec<(LandStage, u64, bool)> = LAND_STAGES
+      .iter()
+      .map(|stage| {
+        let (youngest, same) = killed_at(*stage, cut);
+        (*stage, youngest, same)
+      })
+      .collect();
+    println!(
+      "store_tests: a cut import at {cut:?} killed at each stage recovered to {recovered:?}"
+    );
+    assert!(
+      recovered.iter().all(|(_, _, same)| *same),
+      "every recovery the reference's history at its youngest ({cut:?}): {recovered:?}"
+    );
+    let at = |stage: LandStage| {
+      recovered
+        .iter()
+        .find(|(at, ..)| *at == stage)
+        .map(|(_, youngest, _)| *youngest)
+    };
+    let old = at(LandStage::BeforeChangeset);
+    let new = at(LandStage::BeforeApply);
+    assert_eq!(
+      at(LandStage::BeforeEntry),
+      old,
+      "before its entry, the batch before ({cut:?})"
+    );
+    assert_eq!(
+      at(LandStage::BeforeTail),
+      new,
+      "after its entry, the batch itself ({cut:?})"
+    );
+    assert_eq!(
+      at(LandStage::Landed),
+      new,
+      "landed, the batch itself ({cut:?})"
+    );
+    assert!(old < new, "old {old:?} before new {new:?} ({cut:?})");
+  }
 }
 
 /// How many distinct objects repository `repository`'s green's checkpoint names its files by (A-869), once the
@@ -1073,18 +1296,131 @@ fn checkpoint_named_now(daemon: &Daemon, repository: RepositoryId, head: u64) ->
   })
 }
 
+/// How the image a restart would restore now holds repository `repository`'s green's checkpoint-named texts, read from
+/// the image's own entries (the shard's committed journal, `verbs::committed_held`, whose Aways family names each window
+/// let go, `content_holder::aways_among`): (held whole, held Away, texts of more than one window). A text is held Away
+/// when any of its windows is, as the store judges a text whole (`ContentStore::holds_whole`), each window found by the
+/// text's identity and length (`ContentStore::window_holding`). Until 2026-11-27 a text was matched to the Aways by its
+/// own identity, which names only a text of one window: a 106,766-byte text spans two 64 KiB windows on a 4 KiB-page
+/// host, so it read as whole, (1, 2) against the recovery's (0, 3), on every such host (diag CI 2's windows-latest, diag
+/// CI 9's TSan lane), and a 16 KiB-page Mac, one 256 KiB window, never saw it.
+///
+/// The image is made current in the same step: the shard's changes taken and its cut encoded whole, then published. A
+/// stop publishes nothing more (§4.8: "the daemon stopped with nothing more published"), so read just before one, it is
+/// what the successor restores. None for no green, no checkpoint, no content store, no journal or a refused publish.
+fn image_split(daemon: &Daemon, repository: RepositoryId) -> Option<(u64, u64, u64)> {
+  crate::daemon::observe_first(daemon, move |state| {
+    crate::content_holder::image_drain(state);
+    while !crate::content_holder::image_turn(state).caught_up {}
+    crate::verbs::publish_shard(state).ok()?;
+    let green = super::svn_commit::green_of(state, repository).ok()?;
+    let (_, named) = state.db.partition().green_checkpoint(green)?;
+    let bytes = crate::merge_service::checkpoint_bytes(state, green, &named)?;
+    let checkpoint = slates_merge::checkpoint::Checkpoint::decode(&bytes).ok()?;
+    let held = crate::verbs::committed_held(state)?;
+    let away: std::collections::BTreeSet<slates_vcs::ContentId> =
+      crate::content_holder::aways_among(&crate::content_holder::paged_entries_of(&held))
+        .into_iter()
+        .collect();
+    let content = state.vcs_stores.content()?;
+    let texts: std::collections::BTreeMap<[u8; 32], u64> = checkpoint
+      .named
+      .iter()
+      .map(|file| (file.identity.hash, file.identity.len))
+      .collect();
+    let window = u64::try_from(content.window()).ok()?;
+    let spanning = texts.values().filter(|len| **len > window).count();
+    let away_texts = texts
+      .iter()
+      .filter(|(text, len)| text_away(content, &away, (**text, **len)))
+      .count();
+    let count = |n: usize| u64::try_from(n).ok();
+    let whole = texts.len().checked_sub(away_texts)?;
+    Some((count(whole)?, count(away_texts)?, count(spanning)?))
+  })
+}
+
+/// Whether any window of the text `text`, `len` bytes, is among `away` ([`image_split`]).
+fn text_away(
+  content: &slates_vcs::ContentStore,
+  away: &std::collections::BTreeSet<slates_vcs::ContentId>,
+  (text, len): ([u8; 32], u64),
+) -> bool {
+  let root = slates_vcs::ContentId(text);
+  let mut at = 0u64;
+  while let Some((window, start, width)) = content.window_holding(&root, len, at) {
+    if away.contains(&window) {
+      return true;
+    }
+    at = start.saturating_add(width.max(1));
+  }
+  false
+}
+
+/// What the shard holds of repository `repository`'s green's named texts now, so a restart's failure says which side of
+/// its stop lost them (main 01a20182's loaded loop of 2026-11-25, run 6 of 7: all three brought back, none found whole):
+/// the named texts it lacks whole (`svn_texts::named_lacking`), the landed texts' bytes it has let go, and the windows a
+/// reader and a home kept from a let-go. None for no green.
+fn held_named(daemon: &Daemon, repository: RepositoryId) -> Option<(usize, u64, u64, u64)> {
+  crate::daemon::observe_first(daemon, move |state| {
+    use crate::vcs_store::name_holds::{
+      LANDED_TEXT_LET_GO_BYTES, LANDED_TEXT_PINNED_HOMES, LANDED_TEXT_PINNED_READER,
+    };
+    let green = super::svn_commit::green_of(state, repository).ok()?;
+    let lacking = crate::vcs_store::svn_texts::named_lacking(state, green).len();
+    let count = |name| state.refusals.get(name).copied().unwrap_or(0);
+    Some((
+      lacking,
+      count(LANDED_TEXT_LET_GO_BYTES),
+      count(LANDED_TEXT_PINNED_READER),
+      count(LANDED_TEXT_PINNED_HOMES),
+    ))
+  })
+}
+
 /// A-760's pre-pass on the cold path alone (main 01a20182's ruling of 2026-11-22 ~11:35), with A-869's checkpoint naming
-/// its files. Do: import `full.dump` whole on a daemon holding a store; wait for the batch's checkpoint at its head and
-/// count the objects it names; stop the daemon and the store's owner, start both again, read the history. Expect: the batch's checkpoint covers
-/// every entry, so what is brought back is the texts the checkpoint names and nothing for an entry (before A-869 the
-/// checkpoint carried their bytes, and nothing was brought); some named; the history `full.dump` byte for byte.
+/// its files, judged by the image the restart restores (main's ruling of 2026-11-25 on the loaded loop's run 6 of 7). Do:
+/// import `full.dump` whole on a daemon holding a store; wait for the batch's checkpoint at its head and count the
+/// objects it names; read, just before the stop, what the shard holds of them and how the image a restart would restore
+/// holds them; stop the daemon and the store's owner, start both again, read the history. Expect: the batch's checkpoint
+/// covers every entry, so what the recovery accounts for is the texts the checkpoint names; each named text the image
+/// holds whole is found whole (held by the content handoff and checked by identity), and each it holds Away is brought
+/// back: a stop is promised no current image (§4.8), and the import lets each landed text go once its changeset is
+/// durable, so either may hold. After the replay no named text keeps a window (main's ruling (B)), those found whole let
+/// go by the successor. The history `full.dump` byte for byte. At the host's page.
 #[test]
 fn a_cleanly_restarted_import_brings_back_only_its_checkpoints_named_texts() {
+  let spanning = cleanly_restarted_import("vcs-store-svn-clean", None);
+  eprintln!("clean restart: {spanning} named texts of more than one window at the host's page");
+}
+
+/// [`a_cleanly_restarted_import_brings_back_only_its_checkpoints_named_texts`] at a 4 KiB page, as Linux, Windows and
+/// CI's runners have, so the content window is 64 KiB and `full.dump`'s 106,766-byte text spans two (diag CI 9's TSan
+/// lane, 2026-11-27). Expect the same, and at least one named text of more than one window (non-vacuity). Red before the
+/// fix to `image_split` on any host: the image's (whole, Away) read (1, 2) against the recovery's (0, 3), the text of
+/// two windows read whole.
+/// This run closes CLAUDE.md's degenerate-parameter gotcha for the test: at a 16 KiB page every text of `full.dump` is
+/// one window, a degenerate case of the counting that certified nothing about a text of several, so the miscount stayed
+/// green on every Mac while it failed every 4 KiB-page lane.
+#[test]
+fn a_cleanly_restarted_import_counts_a_text_of_several_windows_by_its_windows() {
+  /// Shape: a 4 KiB page, the page of the hosts whose window a text of `full.dump` spans more than one of.
+  const PAGE: usize = 4096;
+  let spanning = cleanly_restarted_import("vcs-store-svn-paged", Some(PAGE));
+  assert!(
+    spanning > 0,
+    "no named text spans more than one window at a 4 KiB page"
+  );
+}
+
+/// The body of the clean restart's tests, at `page` bytes a page where one is named ([`daemon_over_paged`]): the named
+/// texts of more than one window.
+fn cleanly_restarted_import(prefix: &str, page: Option<usize>) -> u64 {
   use crate::vcs_store::svn_import::tests::{FULL, FULL_LAST, history, imported};
-  let instance = format!("vcs-store-svn-clean-{}", std::process::id());
-  let mut store = TestStore::start("svn-clean-restart");
-  let anchor = anchor_of(&instance);
-  let daemon = daemon_over(&instance, (&anchor.0, &anchor.1), &store);
+  let instance = format!("{prefix}-{}", std::process::id());
+  let mut store = TestStore::start(prefix);
+  let anchor = anchor_of_paged(&instance, page);
+  let daemon = daemon_over_paged(&instance, (&anchor.0, &anchor.1), &store, page);
   daemon.bootstrap(true).unwrap();
   let repository = created_subversion(&daemon, "clean");
   let loaded = crate::test_store::run_on_first(
@@ -1099,22 +1435,52 @@ fn a_cleanly_restarted_import_brings_back_only_its_checkpoints_named_texts() {
   );
   assert_eq!(loaded, Ok(FULL_LAST));
   let named = checkpoint_named(&daemon, repository, FULL_LAST);
+  let before_stop = held_named(&daemon, repository);
+  let image = image_split(&daemon, repository);
   daemon.stop();
   store.restart_owner();
-  let daemon = daemon_over(&instance, (&anchor.0, &anchor.1), &store);
+  let daemon = daemon_over_paged(&instance, (&anchor.0, &anchor.1), &store, page);
   let brought = brought_back(&daemon);
+  let after_replay = held_named(&daemon, repository);
   let exported = crate::test_store::run_on_first(
     &daemon,
     move || history(repository),
     std::time::Duration::from_secs(60),
   );
   daemon.stop();
+  let (fetched, found) = brought;
+  // Which branch this run took: every run shows it.
+  eprintln!(
+    "clean restart: {named} named; brought back {fetched}, found whole {found}; the restored image (whole, Away) \
+     {image:?}; before the stop (lacking, let go bytes, kept by a reader, by a home) {before_stop:?}; after the replay \
+     {after_replay:?}"
+  );
   assert!(named > 0, "the checkpoint names no file");
   assert_eq!(
-    brought, named,
-    "what was brought back is what the checkpoint names"
+    fetched.saturating_add(found),
+    named,
+    "every named text accounted for once"
+  );
+  // Found whole is what the image held whole, brought back what it held Away, both from the image's own entries.
+  assert_eq!(
+    image.map(|(whole, away, _)| (whole, away)),
+    Some((found, fetched)),
+    "the restored image's (whole, Away) against what the recovery found whole and brought back"
+  );
+  // Converged: after the replay no named text keeps a window (main's ruling (B): a landed text's bytes are the node's
+  // store's), whether the predecessor had let it go before the stop or the successor found it whole and let it go.
+  let (lacking, let_go, ..) = after_replay.expect("the green after the replay");
+  assert_eq!(
+    u64::try_from(lacking).unwrap(),
+    named,
+    "named texts lacking a window after the replay"
+  );
+  assert!(
+    found == 0 || let_go > 0,
+    "found whole, and the successor let nothing go: {after_replay:?}"
   );
   assert!(exported == Some((FULL_LAST, FULL.to_vec())), "full.dump");
+  image.map_or(0, |(_, _, spanning)| spanning)
 }
 
 /// A-760's pre-pass beside the image's own restores (main 01a20182's ruling of 2026-11-22 ~11:55): the pre-pass makes
@@ -1174,7 +1540,12 @@ fn a_region_held_window_is_restored_beside_the_named_texts_brought_back() {
   });
   let folded = green_folded(&daemon, repository);
   daemon.stop();
-  assert!(brought > 0, "the pre-pass brought nothing back");
+  // The pre-pass made the store, which took in the image's windows and region holds: every named text found whole.
+  assert_eq!(
+    brought,
+    (0, FULL_NAMED),
+    "named texts brought back, found whole"
+  );
   assert_eq!(region, (1, true), "the region's window after the restart");
   assert_eq!(folded, Some((FULL_LAST, FULL_LAST)), "recovered and folded");
 }
@@ -1416,7 +1787,7 @@ fn restart_with_two_named_texts(release_window: bool) {
   assert_eq!(
     reads.as_slice(),
     expected.as_slice(),
-    "first reads after reboot, {brought} named texts fetched"
+    "first reads after reboot, {brought:?} named texts brought back, found whole"
   );
 }
 
@@ -1466,11 +1837,7 @@ fn a_readopted_green_brings_back_the_texts_its_checkpoint_names_first() {
       }
     });
     if let Some((lineage, Ok(mut release))) = state.greens.retire(&green) {
-      while state
-        .greens
-        .release_step(lineage, &mut release)
-        .is_ok_and(|more| more)
-      {}
+      state.greens.release_whole(lineage, &mut release);
     }
     state.greens.remove(&green);
     state.merge.awaiting_adoption.insert(

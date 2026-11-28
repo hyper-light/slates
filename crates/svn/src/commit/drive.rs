@@ -144,6 +144,8 @@ const REVISION_AUTHOR: &[u8] = b"svn:author";
 /// `SVN_ERR_FS_GENERAL`: a copy from another repository.
 /// Format: the filesystem category's start, 120,000 + 8 × 5,000 = 160,000 (`svn_error_codes.h` 581-582).
 const SVN_ERR_FS_GENERAL: u32 = 160_000;
+/// Format: `SVN_ERR_FS_CORRUPT`, the filesystem category's start plus 4 (`svn_error_codes.h`).
+const SVN_ERR_FS_CORRUPT: u32 = 160_004;
 
 /// `SVN_ERR_FS_PATH_SYNTAX`: a path slates cannot hold.
 /// Format: the filesystem category's start plus 5 (`svn_error_codes.h`).
@@ -301,28 +303,12 @@ const SIXTY: i64 = 60;
 /// Format: `tree.c` `conflict_err`.
 const CONFLICT_AT: &str = "Conflict at";
 
-/// A stored base text the commit's drive needs whole before it can apply a text delta window (C2 stage B part 2:
-/// landed texts are kept on the node's changeset store and brought back on demand).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NeedText {
-  /// The text's content identity.
-  pub identity: ContentIdentity,
-  /// Its length in bytes.
-  pub len: u64,
-}
-
 /// What the drive reads from the green beyond the index, and how the green names what the work makes (§4.17.4 item 1:
 /// texts and property lists are content, named by their identity).
 pub trait Green {
   /// The text held as `identity`, borrowed where the green holds it in one piece, owned where it must copy it; `None`
   /// when the green does not hold it.
   fn text(&self, identity: &ContentIdentity) -> Option<std::borrow::Cow<'_, [u8]>>;
-
-  /// Whether the caller can bring `identity` back whole asynchronously when [`Green::text`] answered `None` (a landed
-  /// text whose windows were let go to the node's changeset store); false for a green holding every text in memory.
-  fn text_fetchable(&self, _identity: &ContentIdentity) -> bool {
-    false
-  }
 
   /// The property list held as `identity`, every property, in any order; `None` when the green does not hold it.
   fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>>;
@@ -618,6 +604,12 @@ pub enum DriveRefusal {
   Unwritable,
   /// A read the authorization rules deny (`commit.c` `check_authz`).
   Unreadable,
+  /// A text delta's base the green answered no bytes of even once its owner was asked to bring it back ([`Due::Text`]),
+  /// as FSFS answers a representation it cannot read (`SVN_ERR_FS_CORRUPT`).
+  BaseUnavailable {
+    /// The base's identity.
+    identity: ContentIdentity,
+  },
 }
 
 impl DriveRefusal {
@@ -648,6 +640,7 @@ impl DriveRefusal {
       }
       Self::Unwritable => SVN_ERR_AUTHZ_UNWRITABLE,
       Self::Unreadable => SVN_ERR_AUTHZ_UNREADABLE,
+      Self::BaseUnavailable { .. } => SVN_ERR_FS_CORRUPT,
     }
   }
 }
@@ -726,8 +719,6 @@ pub enum Edited {
   Accepted(Box<Work>),
   /// A hook is due: answer it with [`Drive::resume_edit`].
   Hook(Due),
-  /// A text delta waits for its landed base text to be brought back whole: fetch it, then repeat the command.
-  NeedText(NeedText),
   /// Refused, with `svnserve`'s errors, outermost first: the drive is over.
   Refused(Vec<(u32, String)>),
   /// The drive was over already, or the command could not be read: nothing more is taken.
@@ -752,8 +743,6 @@ pub enum Step {
   /// The command waits for a hook `svnserve` runs inside it (A-661): run it, then hand its answer to
   /// [`Drive::resume`] before any other item. Nothing is written.
   Hook(Due),
-  /// A text delta waits for its landed base text to be brought back whole: fetch it, then hand the same item again.
-  NeedText(NeedText),
   /// An item `svnserve` refuses outside a command error: the connection ends, nothing written.
   Close,
 }
@@ -775,6 +764,14 @@ pub enum Due {
   PreCommit {
     /// The transaction's name.
     transaction: String,
+  },
+  /// A text delta's base the green holds no bytes of now (A-760 (b) 4d: a landed text's windows are let go once its
+  /// changeset is durable, main's ruling (B)): its owner brings it back whole from the node's store and resumes the
+  /// drive, which takes the `textdelta-chunk` that met it again ([`Drive::resume`]); a resume that refuses, or a base
+  /// still missing after it, refuses the commit naming it. No `svnserve` waits here: FSFS reads every base from disk.
+  Text {
+    /// The base's identity.
+    identity: ContentIdentity,
   },
 }
 
@@ -865,6 +862,17 @@ enum Pause {
   OpenRoot,
   /// `close-edit`, for pre-commit.
   CloseEdit,
+  /// A `textdelta-chunk` whose base was brought back ([`Due::Text`]): the chunk kept, taken again.
+  Chunk,
+}
+
+/// The command `due` pauses.
+fn pause_of(due: &Due) -> Pause {
+  match due {
+    Due::StartCommit { .. } => Pause::OpenRoot,
+    Due::PreCommit { .. } => Pause::CloseEdit,
+    Due::Text { .. } => Pause::Chunk,
+  }
 }
 
 /// What `open-root` makes once start-commit passed: the root directory's token, and the revision the client holds it
@@ -896,8 +904,8 @@ struct Delta {
   decoder: Decoder,
   /// The bytes received and not yet read.
   pending: Vec<u8>,
-  /// The text it applies to: its identity and byte length, or `None` for an empty one.
-  source: Option<(ContentIdentity, u64)>,
+  /// The text it applies to: its identity, or `None` for an empty one.
+  source: Option<ContentIdentity>,
   /// The new text in the caller's sink, a window appended as each is applied.
   staged: StagedText,
   /// The new text's bytes so far.
@@ -1353,6 +1361,12 @@ pub struct Drive {
   held: usize,
   /// The kinds of the nodes the drive deleted and then replaced, by path, for a deletion of the replacement.
   replaced: BTreeMap<String, NodeKind>,
+  /// The `textdelta-chunk` waiting for its base to be brought back ([`Due::Text`]): the file's token and the chunk,
+  /// taken again on [`Drive::resume`].
+  paused_chunk: Option<(Vec<u8>, Vec<u8>)>,
+  /// The last refusal the drive answered, described for its owner's log ([`Drive::take_refused`]): the client is told
+  /// Subversion's words alone.
+  refused: Option<String>,
 }
 
 impl Drive {
@@ -1385,7 +1399,15 @@ impl Drive {
       property_lists: BTreeMap::new(),
       held: 0,
       replaced: BTreeMap::new(),
+      paused_chunk: None,
+      refused: None,
     }
+  }
+
+  /// The last refusal the drive answered, described (its typed cause, or the errors a hook's or its owner's answer
+  /// refused with), once: what its owner logs, so no refusal goes unexplained.
+  pub fn take_refused(&mut self) -> Option<String> {
+    self.refused.take()
   }
 
   /// Takes one item the client sent during the drive, writing what `svnserve` writes for it. An item handed in while a
@@ -1451,19 +1473,20 @@ impl Drive {
     };
     self.phase = Phase::Driving;
     if let Err(errors) = answer {
+      self.refused = Some(format!("{pause:?} answered {errors:?}"));
       write_failure_errors(&errors, out)?;
       self.phase = Phase::Dropping;
       return Ok(Step::Refused);
     }
-    let outcome = match pause {
-      Pause::OpenRoot => self.make_root(),
-      Pause::CloseEdit => self.judge(&World {
+    let outcome = self.resumed(
+      pause,
+      &World {
         index,
         green,
         locks,
         texts,
-      }),
-    };
+      },
+    );
     self.answer(outcome, out)
   }
 
@@ -1521,19 +1544,37 @@ impl Drive {
     };
     self.phase = Phase::Driving;
     if let Err(errors) = answer {
+      self.refused = Some(format!("{pause:?} answered {errors:?}"));
       self.phase = Phase::Done;
       return Edited::Refused(errors);
     }
-    let outcome = match pause {
-      Pause::OpenRoot => self.make_root(),
-      Pause::CloseEdit => self.judge(&World {
+    let outcome = self.resumed(
+      pause,
+      &World {
         index,
         green,
         locks,
         texts,
-      }),
-    };
+      },
+    );
     self.edited(outcome)
+  }
+
+  /// The paused command taken again once its wait was answered `Ok`: `open-root`'s transaction made, `close-edit`'s
+  /// verdict judged, or the `textdelta-chunk` whose base was brought back applied (a base still missing refused).
+  fn resumed<G: Green + ?Sized>(
+    &mut self,
+    pause: Pause,
+    world: &World<'_, G>,
+  ) -> Result<Outcome, Stop> {
+    match pause {
+      Pause::OpenRoot => self.make_root(),
+      Pause::CloseEdit => self.judge(world),
+      Pause::Chunk => match self.paused_chunk.take() {
+        Some((token, chunk)) => self.textdelta_chunk(world, &token, &chunk, false),
+        None => Err(Stop::Close),
+      },
+    }
   }
 
   /// What a command's outcome made, typed ([`Drive::edit`]).
@@ -1549,18 +1590,15 @@ impl Drive {
         Edited::Accepted(work)
       }
       Ok(Outcome::Hook(due)) => {
-        self.phase = Phase::Waiting(match due {
-          Due::StartCommit { .. } => Pause::OpenRoot,
-          Due::PreCommit { .. } => Pause::CloseEdit,
-        });
+        self.phase = Phase::Waiting(pause_of(&due));
         Edited::Hook(due)
       }
-      Ok(Outcome::NeedText(need)) => Edited::NeedText(need),
       Err(Stop::Close) => {
         self.phase = Phase::Done;
         Edited::Closed
       }
       Err(Stop::Refused(refusal)) => {
+        self.refused = Some(format!("{refusal:?}"));
         let errors = self.errors(&refusal);
         self.phase = Phase::Done;
         Edited::Refused(errors)
@@ -1604,13 +1642,9 @@ impl Drive {
         Ok(Step::Accepted(work))
       }
       Ok(Outcome::Hook(due)) => {
-        self.phase = Phase::Waiting(match due {
-          Due::StartCommit { .. } => Pause::OpenRoot,
-          Due::PreCommit { .. } => Pause::CloseEdit,
-        });
+        self.phase = Phase::Waiting(pause_of(&due));
         Ok(Step::Hook(due))
       }
-      Ok(Outcome::NeedText(need)) => Ok(Step::NeedText(need)),
       Err(Stop::Close) => {
         self.phase = Phase::Done;
         Ok(Step::Close)
@@ -1688,6 +1722,10 @@ impl Drive {
       DriveRefusal::Room { .. } => {
         "The client request size exceeds the configured limit".to_owned()
       }
+      DriveRefusal::BaseUnavailable { identity } => {
+        let named: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("The text {named} a delta is based on could not be read")
+      }
       other => default_message(other),
     }
   }
@@ -1703,6 +1741,7 @@ impl Drive {
 
   /// Writes a refusal's failure and turns to dropping (`editorp.c` 1149-1174).
   fn refuse(&mut self, refusal: &DriveRefusal, out: &mut Vec<u8>) -> Result<Step, ItemError> {
+    self.refused = Some(format!("{refusal:?}"));
     write_failure_errors(&self.errors(refusal), out)?;
     self.phase = Phase::Dropping;
     Ok(Step::Refused)
@@ -1794,7 +1833,7 @@ impl Drive {
         file,
         base_checksum,
       } => self.apply_textdelta(world, file, base_checksum),
-      EditCommand::TextdeltaChunk { file, chunk } => self.textdelta_chunk(world, file, chunk),
+      EditCommand::TextdeltaChunk { file, chunk } => self.textdelta_chunk(world, file, chunk, true),
       EditCommand::TextdeltaEnd { file } => self.textdelta_end(world, file),
       EditCommand::ChangeFileProp { file, name, value } => {
         let path = self.file(file)?.path.clone();
@@ -2149,7 +2188,7 @@ impl Drive {
     let delta = Delta {
       decoder: Decoder::new(),
       pending: Vec::new(),
-      source: node.text.map(|text| (text.identity, text.size)),
+      source: node.text.map(|text| text.identity),
       staged,
       size: 0,
       window: Vec::new(),
@@ -2162,39 +2201,53 @@ impl Drive {
     Ok(Outcome::Taken)
   }
 
-  /// `textdelta-chunk` (`editorp.c` 788-805): the chunk read on, every whole window applied to the file's text.
+  /// `textdelta-chunk` (`editorp.c` 788-805): the chunk read on, every whole window applied to the file's text. A
+  /// base the green holds no bytes of now pauses the drive for it ([`Due::Text`]) where `may_wait`, nothing of the
+  /// chunk taken, and is refused `Corrupt` where it is still missing once brought back.
   fn textdelta_chunk<G: Green + ?Sized>(
     &mut self,
     world: &World<'_, G>,
     token: &[u8],
     chunk: &[u8],
+    may_wait: bool,
   ) -> Result<Outcome, Stop> {
     let held = self.held;
     let room = self.setup.room;
     if held.saturating_add(chunk.len()) > room {
       return Err(DriveRefusal::Room { room }.into());
     }
-    let texts = &self.texts;
+    let Some(Baton::File(File {
+      delta: Some(delta), ..
+    })) = self.tokens.get(token)
+    else {
+      return Err(Stop::Close);
+    };
+    // The base first, before anything of the chunk is taken, so a chunk that waits for it is taken whole again.
+    let source = match delta.source {
+      Some(identity) if self.texts.contains(&identity) => world.texts.sealed(&identity),
+      Some(identity) => match world.green.text(&identity) {
+        Some(bytes) => Some(bytes),
+        None if may_wait => {
+          self.paused_chunk = Some((token.to_vec(), chunk.to_vec()));
+          return Ok(Outcome::Hook(Due::Text { identity }));
+        }
+        None => None,
+      },
+      None => Some(std::borrow::Cow::Borrowed(&[][..])),
+    };
+    let source = match (source, delta.source) {
+      (Some(source), _) => source,
+      (None, Some(identity)) => return Err(DriveRefusal::BaseUnavailable { identity }.into()),
+      (None, None) => {
+        return Err(DriveRefusal::Commit(CommitRefusal::Index(IndexRefusal::Corrupt)).into());
+      }
+    };
     let Some(Baton::File(File {
       delta: Some(delta), ..
     })) = self.tokens.get_mut(token)
     else {
       return Err(Stop::Close);
     };
-    let source = match delta.source {
-      Some((identity, _)) if texts.contains(&identity) => world.texts.sealed(&identity),
-      Some((identity, len)) => match world.green.text(&identity) {
-        Some(source) => Some(source),
-        None if world.green.text_fetchable(&identity) => {
-          return Ok(Outcome::NeedText(NeedText { identity, len }));
-        }
-        None => None,
-      },
-      None => Some(std::borrow::Cow::Borrowed(&[][..])),
-    };
-    let source = source.ok_or(DriveRefusal::Commit(CommitRefusal::Index(
-      IndexRefusal::Corrupt,
-    )))?;
     let before = delta.pending.len();
     delta.pending.extend_from_slice(chunk);
     read_windows(delta, &source, world.texts)?;
@@ -2655,8 +2708,6 @@ enum Outcome {
   Accepted(Box<Work>),
   /// Waiting for a hook.
   Hook(Due),
-  /// Waiting for a landed base text to be brought back whole.
-  NeedText(NeedText),
 }
 
 /// A deletion's row.

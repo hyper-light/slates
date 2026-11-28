@@ -148,6 +148,11 @@ pub(super) struct Selecting<N, G> {
 /// Where a selection is (the stages of [`Selecting`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
+  /// Checking one want per unit whether every unrun want has a precomputed reachability set.
+  CheckReached {
+    /// The index of the next want in `sides.wants`.
+    at: usize,
+  },
   /// Precomputed reachability sets unioned for a fresh clone with no haves or depth cuts.
   Reached {
     /// The next entry in `reached_targets`.
@@ -161,6 +166,11 @@ enum Stage {
   /// Ensuring wanted tags, trees and blobs themselves are included regardless of the filter.
   WantsReached {
     /// The next entry in `reached_targets`.
+    at: usize,
+  },
+  /// The walk's tips painted, a tip a unit ([`Selecting::tip`]): this one next.
+  Tips {
+    /// The index of the next tip.
     at: usize,
   },
   /// The commit walk.
@@ -218,6 +228,68 @@ struct Sets<N> {
   path: Vec<u8>,
   /// The path's cost: its longest.
   path_peak: Peak,
+  /// The tree opened and not yet taken: its entries' ids, the next first, and the depth they are met at, each taken in
+  /// a unit of its own (main 01a20182's order of 2026-11-25: a unit past the step quantum is the bounded-work rule's bug
+  /// signal, and a tree's entries are its user's to number). One tree at a time, its ids held from the admission while
+  /// it is taken and given back once its last is (a tree's ids are the walk's for a while, never its answer's).
+  taking: Option<Taking>,
+}
+
+/// A tree's entries being taken one a unit ([`Sets::taking`]).
+struct Taking {
+  /// The entries not yet taken, the next last.
+  entries: TakingEntries,
+  /// The depth they are met at.
+  depth: u64,
+  /// The admission the entries hold, given back once the last is taken.
+  held: Hold,
+}
+
+/// Entries queued inside [`Taking`]: plain ids when opening a whole tree (preserving the exact `ObjectId` admission
+/// charge), or `(id, counterpart_id)` pairs when opening a structural diff against an already-visited base tree.
+enum TakingEntries {
+  /// Whole tree entries, reversed so the next is last.
+  Plain(Vec<ObjectId>),
+  /// Diffed entries paired with optional counterpart subtree ids, reversed so the next is last.
+  Diff(Vec<(ObjectId, Option<ObjectId>)>),
+}
+
+impl TakingEntries {
+  /// Whether no entries remain.
+  fn is_empty(&self) -> bool {
+    match self {
+      TakingEntries::Plain(ids) => ids.is_empty(),
+      TakingEntries::Diff(pairs) => pairs.is_empty(),
+    }
+  }
+
+  /// Reverses the entries so [`Self::pop`] visits them in tree order.
+  fn reverse(&mut self) {
+    match self {
+      TakingEntries::Plain(ids) => ids.reverse(),
+      TakingEntries::Diff(pairs) => pairs.reverse(),
+    }
+  }
+
+  /// Bytes charged to the admission while these entries are held.
+  fn charge_bytes(&self) -> u64 {
+    match self {
+      TakingEntries::Plain(ids) => {
+        crate::to_u64(ids.len()).saturating_mul(crate::to_u64(core::mem::size_of::<ObjectId>()))
+      }
+      TakingEntries::Diff(pairs) => crate::to_u64(pairs.len()).saturating_mul(crate::to_u64(
+        core::mem::size_of::<(ObjectId, Option<ObjectId>)>(),
+      )),
+    }
+  }
+
+  /// Takes the next entry and its optional counterpart subtree id.
+  fn pop(&mut self) -> Option<(ObjectId, Option<ObjectId>)> {
+    match self {
+      TakingEntries::Plain(ids) => ids.pop().map(|id| (id, None)),
+      TakingEntries::Diff(pairs) => pairs.pop(),
+    }
+  }
 }
 
 /// The trees a walk opened: as runs where each opens once (every filter but `tree:`), with the depth each was last met
@@ -255,6 +327,16 @@ struct View<'v> {
   held: &'v Held,
 }
 
+/// Builds a read-only [`View`] from disjoint `asked` and `held` borrows so callers can mutably
+/// borrow `chosen` alongside it.
+fn view_of<'v>(asked: &'v Asked, held: &'v Held) -> View<'v> {
+  View {
+    filter: asked.filter.as_ref(),
+    patterns: asked.sparse.as_ref(),
+    held,
+  }
+}
+
 impl View<'_> {
   /// Whether the filter admits an object of `kind` and `size` met at `depth`.
   fn admits(&self, kind: Kind, size: u64, depth: u64) -> bool {
@@ -280,52 +362,35 @@ fn size_for<S: Graph>(filter: Option<&Filter>, graph: &S, node: S::Node, kind: K
 }
 
 impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
-  /// Begins the selection of what `request` asks over `sides`: when every want is a green head with
-  /// a precomputed reachability set and there are no haves, shallow cuts or depth-dependent filters,
-  /// answers directly from [`Graph::reached_set`] without walking commits or opening trees;
-  /// otherwise seeds the commit walk with the wants not answered by a run (and the parents of
-  /// commits a cut made whole) as wanted, and the common haves (and the commits a cut made whole,
-  /// and the wants a run answers) as had.
-  pub(super) fn begin<S: Graph<Node = N, Green = G>>(
-    graph: &S,
-    asked: Asked,
-    sides: Sides<N>,
-    runs: Vec<Run<G>>,
-    admission: &mut Admission,
-  ) -> Result<Selecting<N, G>, Refusal> {
-    let reached_targets = Self::precomputed_targets(graph, &asked, &sides, admission)?;
-    let mut paint = Paint::new();
-    let stage = if !reached_targets.is_empty() {
-      Stage::Reached { at: 0 }
-    } else {
-      let walked = sides
+  /// Begins the selection of what `request` asks over `sides`: when there are no common haves, shallow cuts or
+  /// depth-dependent filters, checks one want per unit ([`Stage::CheckReached`]) whether every unrun want has a
+  /// precomputed reachability set to answer directly without walking commits or trees; otherwise paints the walk's
+  /// tips a unit each ([`Stage::Tips`]).
+  pub(super) fn begin(asked: Asked, sides: Sides<N>, runs: Vec<Run<G>>) -> Selecting<N, G> {
+    let may_use_reached = sides.common.is_empty()
+      && sides.cut.wants.is_empty()
+      && sides.cut.haves.is_empty()
+      && sides.cut.grafts.is_empty()
+      && asked.filter.as_ref().is_none_or(Filter::is_per_object)
+      && sides
         .wants
         .iter()
-        .filter(|want| !sides.one_round.contains(want))
-        .chain(&sides.cut.wants);
-      for want in walked.filter_map(|node| commit_of(graph, *node)) {
-        paint.paint(graph, want, WANT, admission)?;
-      }
-      let had = sides
-        .common
-        .iter()
-        .chain(&sides.cut.haves)
-        .chain(&sides.one_round);
-      for have in had.filter_map(|node| commit_of(graph, *node)) {
-        paint.paint(graph, have, HAVE, admission)?;
-      }
-      Stage::Commits
+        .any(|want| !sides.one_round.contains(want));
+    let stage = if may_use_reached {
+      Stage::CheckReached { at: 0 }
+    } else {
+      Stage::Tips { at: 0 }
     };
     let depth_decides = asked
       .filter
       .as_ref()
       .is_some_and(|filter| !filter.is_per_object());
-    Ok(Selecting {
+    Selecting {
       asked,
       sides,
       runs,
       stage,
-      paint,
+      paint: Paint::new(),
       sent: Held::default(),
       held: Held::default(),
       mark: Vec::new(),
@@ -334,7 +399,7 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
       choose_stack: Vec::new(),
       choose_peak: Peak::default(),
       carried: RunsCarried::default(),
-      reached_targets,
+      reached_targets: Vec::new(),
       gathered: Positions::new(),
       gathered_charged: 0,
       chosen: Sets {
@@ -350,8 +415,9 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
         frames: Vec::new(),
         path: Vec::new(),
         path_peak: Peak::default(),
+        taking: None,
       },
-    })
+    }
   }
 
   /// Does units of the selection until `spent` says the owner's quantum is spent, at least one: the objects chosen and
@@ -375,9 +441,40 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
           };
         return Ok(Some((objects, held)));
       }
-      if graph.is_waiting() || spent() {
+      if graph.is_waiting() {
         return Ok(None);
       }
+      super::ask_next(self.unit_kind());
+      if spent() {
+        return Ok(None);
+      }
+    }
+  }
+
+  /// The kind of the unit [`Selecting::unit`] does next.
+  pub(super) fn unit_kind(&self) -> super::UnitKind {
+    use super::UnitKind;
+    if !self.mark.is_empty() {
+      return UnitKind::Mark;
+    }
+    if self.chosen.walking() {
+      return self.chosen.walk_kind();
+    }
+    if !self.choose_stack.is_empty() {
+      return UnitKind::Choose;
+    }
+    match self.stage {
+      Stage::CheckReached { .. } | Stage::Tips { .. } => UnitKind::Tips,
+      Stage::Reached { .. } | Stage::FilterReached { .. } => UnitKind::Choose,
+      Stage::WantsReached { .. } => UnitKind::Wants,
+      Stage::Commits => UnitKind::Commits,
+      Stage::Edges { .. } => UnitKind::Edges,
+      Stage::Haves => UnitKind::Haves,
+      Stage::Choose { .. } => UnitKind::Choose,
+      Stage::Wants { .. } => UnitKind::Wants,
+      Stage::Carried { .. } => UnitKind::Carried,
+      Stage::Tags { .. } => UnitKind::Tags,
+      Stage::Done => UnitKind::Done,
     }
   }
 
@@ -388,35 +485,40 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     admission: &mut Admission,
     counters: &mut Counters,
   ) -> Result<bool, Refusal> {
+    super::begin_unit(self.unit_kind());
     if let Some((node, against)) = self.mark.pop() {
       self.mark_one(graph, node, against, admission)?;
       return Ok(false);
     }
-    let view = View {
-      filter: self.asked.filter.as_ref(),
-      patterns: self.asked.sparse.as_ref(),
-      held: &self.held,
-    };
     if self.chosen.walking() {
+      let view = view_of(&self.asked, &self.held);
       self.chosen.walk_one(graph, &view, admission, counters)?;
       return Ok(false);
     }
     if let Some((tree, against)) = self.choose_stack.pop() {
       let base = against.or(self.last_root);
-      self
-        .chosen
-        .root(graph, &view, tree, base, admission, counters)?;
+      self.open_root_tree(graph, tree, base, admission, counters)?;
       if graph.is_waiting() {
         self.choose_stack.push((tree, against));
-        return Ok(false);
       }
-      self.last_root = Some(tree);
       return Ok(false);
     }
+    self.step_stage(graph, admission, counters)
+  }
+
+  /// Advances the active stage by one unit; returns `true` once selection is done.
+  fn step_stage<S: Graph<Node = N, Green = G>>(
+    &mut self,
+    graph: &S,
+    admission: &mut Admission,
+    counters: &mut Counters,
+  ) -> Result<bool, Refusal> {
     match self.stage {
+      Stage::CheckReached { at } => self.step_check_reached(graph, at, admission)?,
       Stage::Reached { at } => self.step_reached(graph, at, admission, counters)?,
       Stage::FilterReached { next } => self.step_filter_reached(graph, next, admission)?,
       Stage::WantsReached { at } => self.step_wants_reached(graph, at, admission)?,
+      Stage::Tips { at } => self.paint_tip(graph, at, admission)?,
       Stage::Commits => {
         if !self.paint.step(
           graph,
@@ -446,37 +548,88 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
         Some(position) => self.choose_one(graph, position, admission, counters)?,
         None => self.stage = Stage::Wants { at: 0 },
       },
-      Stage::Wants { at } => {
-        let want = self
-          .sides
-          .wants
-          .iter()
-          .skip(at)
-          .enumerate()
-          .find(|(_, want)| !self.sides.one_round.contains(want));
-        match want {
-          Some((past, want)) => {
-            self.chosen.want(graph, &view, *want, admission, counters)?;
-            if graph.is_waiting() {
-              return Ok(false);
-            }
-            self.stage = Stage::Wants {
-              at: at.saturating_add(past).saturating_add(1),
-            };
-          }
-          None => {
-            self.stage = if self.asked.include_tag {
-              Stage::Carried { run: 0, version: 0 }
-            } else {
-              Stage::Done
-            };
-          }
-        }
-      }
+      Stage::Wants { at } => self.step_want(graph, at, admission, counters)?,
       Stage::Carried { .. } | Stage::Tags { .. } => self.include_tag(graph, admission)?,
       Stage::Done => return Ok(true),
     }
     Ok(false)
+  }
+
+  /// One unit of [`Stage::Wants`]: includes the next want not answered by a run, pausing cleanly on a let-go window.
+  fn step_want<S: Graph<Node = N, Green = G>>(
+    &mut self,
+    graph: &S,
+    at: usize,
+    admission: &mut Admission,
+    counters: &mut Counters,
+  ) -> Result<(), Refusal> {
+    let want = self
+      .sides
+      .wants
+      .iter()
+      .skip(at)
+      .enumerate()
+      .find(|(_, want)| !self.sides.one_round.contains(want))
+      .map(|(past, want)| (past, *want));
+    match want {
+      Some((past, want)) => {
+        let view = view_of(&self.asked, &self.held);
+        self.chosen.want(graph, &view, want, admission, counters)?;
+        if graph.is_waiting() {
+          return Ok(());
+        }
+        self.stage = Stage::Wants {
+          at: at.saturating_add(past).saturating_add(1),
+        };
+      }
+      None => {
+        self.stage = if self.asked.include_tag {
+          Stage::Carried { run: 0, version: 0 }
+        } else {
+          Stage::Done
+        };
+      }
+    }
+    Ok(())
+  }
+
+  /// One unit of [`Stage::CheckReached`]: checks whether the next want not answered by a run has a precomputed
+  /// reachability set; falls back cleanly to [`Stage::Tips`] at the first want that does not.
+  fn step_check_reached<S: Graph<Node = N, Green = G>>(
+    &mut self,
+    graph: &S,
+    at: usize,
+    admission: &mut Admission,
+  ) -> Result<(), Refusal> {
+    let Some(&want) = self.sides.wants.get(at) else {
+      self.stage = if self.reached_targets.is_empty() {
+        Stage::Tips { at: 0 }
+      } else {
+        Stage::Reached { at: 0 }
+      };
+      return Ok(());
+    };
+    if self.sides.one_round.contains(&want) {
+      self.stage = Stage::CheckReached {
+        at: at.saturating_add(1),
+      };
+      return Ok(());
+    }
+    let Some((green, version)) = graph.reached_head(want) else {
+      self.reached_targets.clear();
+      self.stage = Stage::Tips { at: 0 };
+      return Ok(());
+    };
+    charge::<ReachedTarget<N, G>>(admission)?;
+    self.reached_targets.push(ReachedTarget {
+      want,
+      green,
+      version,
+    });
+    self.stage = Stage::CheckReached {
+      at: at.saturating_add(1),
+    };
+    Ok(())
   }
 
   /// One unit of [`Stage::Reached`]: unions the next want's precomputed reachability set into
@@ -586,6 +739,54 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     Ok(())
   }
 
+  /// The walk's tip at `at` and its paint (git's `limit_list` seeded): the wants no run answers and the commits the cut
+  /// made whole wanted, [`WANT`]; then the common haves, the commits the cut made whole, and the wants a run answers,
+  /// had, [`HAVE`]. A want a run answers, met among the wanted, paints nothing there (`None` paint); `None` past the
+  /// last tip.
+  fn tip(&self, at: usize) -> Option<(N, Option<u8>)> {
+    let sides = &self.sides;
+    let lists: [(&[N], u8); 5] = [
+      (&sides.wants, WANT),
+      (&sides.cut.wants, WANT),
+      (&sides.common, HAVE),
+      (&sides.cut.haves, HAVE),
+      (&sides.one_round, HAVE),
+    ];
+    let mut at = at;
+    for (index, (list, paint)) in lists.into_iter().enumerate() {
+      let Some(node) = list.get(at) else {
+        at = at.saturating_sub(list.len());
+        continue;
+      };
+      let answered = index == 0 && sides.one_round.contains(node);
+      return Some((*node, (!answered).then_some(paint)));
+    }
+    None
+  }
+
+  /// One unit of the tips: the tip at `at` painted where it peels to a commit, the walk begun after the last.
+  fn paint_tip<S: Graph<Node = N, Green = G>>(
+    &mut self,
+    graph: &S,
+    at: usize,
+    admission: &mut Admission,
+  ) -> Result<(), Refusal> {
+    let Some((node, paint)) = self.tip(at) else {
+      self.stage = Stage::Commits;
+      return Ok(());
+    };
+    self.stage = Stage::Tips {
+      at: at.saturating_add(1),
+    };
+    let Some(paint) = paint else {
+      return Ok(());
+    };
+    if let Some(commit) = commit_of(graph, node) {
+      self.paint.paint(graph, commit, paint, admission)?;
+    }
+    Ok(())
+  }
+
   /// One unit of `include-tag`: a version of a run joined to what the runs carry, or a tag judged.
   fn include_tag<S: Graph<Node = N, Green = G>>(
     &mut self,
@@ -681,11 +882,8 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     admission: &mut Admission,
     counters: &mut Counters,
   ) -> Result<(), Refusal> {
-    let view = View {
-      filter: self.asked.filter.as_ref(),
-      patterns: self.asked.sparse.as_ref(),
-      held: &self.held,
-    };
+    graph.commit_begun(admission);
+    let view = view_of(&self.asked, &self.held);
     self
       .chosen
       .root(graph, &view, tree, against, admission, counters)?;
@@ -827,47 +1025,6 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
       .reach::<(N, Option<N>)>(self.mark.len(), admission)
   }
 
-  /// Every want not answered by a run, paired with the `(green, version)` whose precomputed
-  /// reachability closure equals that want's closure, when the fast path applies: no common haves,
-  /// no shallow cuts, and no depth-dependent filter. Returns an empty list if any want lacks a
-  /// precomputed reachability set or the fast path does not apply.
-  fn precomputed_targets<S: Graph<Node = N, Green = G>>(
-    graph: &S,
-    asked: &Asked,
-    sides: &Sides<N>,
-    admission: &mut Admission,
-  ) -> Result<Vec<ReachedTarget<N, G>>, Refusal> {
-    if !sides.common.is_empty()
-      || !sides.cut.wants.is_empty()
-      || !sides.cut.haves.is_empty()
-      || !sides.cut.grafts.is_empty()
-      || !asked.filter.as_ref().is_none_or(Filter::is_per_object)
-    {
-      return Ok(Vec::new());
-    }
-    let mut targets = Vec::new();
-    for &want in sides
-      .wants
-      .iter()
-      .filter(|want| !sides.one_round.contains(want))
-    {
-      let Some((green, version)) = graph.reached_head(want) else {
-        return Ok(Vec::new());
-      };
-      targets.push(ReachedTarget {
-        want,
-        green,
-        version,
-      });
-    }
-    if !targets.is_empty() {
-      admission
-        .charge_items::<ReachedTarget<N, G>>(targets.len())
-        .map_err(Refusal::PastAdmission)?;
-    }
-    Ok(targets)
-  }
-
   /// Marks `node` held, and queues what a tree holds: a tree already held is skipped whole.
   /// Reads the tree's entries before marking it held so a pause on a let-go pack window leaves
   /// `self.mark` and `self.held` unchanged for in-place resumption.
@@ -905,10 +1062,22 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
 impl<N: Copy + Ord + Into<u64>> Sets<N> {
   /// Whether a tree walk is under way.
   fn walking(&self) -> bool {
-    !self.open.is_empty() || !self.frames.is_empty()
+    self.taking.is_some() || !self.open.is_empty() || !self.frames.is_empty()
   }
 
-  /// One entry of the walk under way: the next tree to open, or the `sparse:oid` walk's next entry.
+  /// The kind of the walk's next unit: an entry of the tree being taken, a tree to open, or a `sparse:oid` frame's entry.
+  fn walk_kind(&self) -> super::UnitKind {
+    if self.taking.is_some() {
+      super::UnitKind::TakeEntry
+    } else if !self.open.is_empty() {
+      super::UnitKind::OpenTree
+    } else {
+      super::UnitKind::Frame
+    }
+  }
+
+  /// One entry of the walk under way: the next entry of the tree being taken, the next tree to open, or the
+  /// `sparse:oid` walk's next entry.
   fn walk_one<S: Graph<Node = N>>(
     &mut self,
     graph: &S,
@@ -916,6 +1085,9 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
     admission: &mut Admission,
     counters: &mut Counters,
   ) -> Result<(), Refusal> {
+    if self.taking.is_some() {
+      return self.take_one(graph, view, admission, counters);
+    }
     if let Some((tree, depth, against)) = self.open.pop() {
       return self.open_one(graph, view, (tree, depth, against), admission, counters);
     }
@@ -967,8 +1139,9 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
       .reach::<(N, u64, Option<N>)>(self.open.len(), admission)
   }
 
-  /// Opens `tree`, its entries met at `depth`: each one the filter admits chosen, each tree among them queued.
-  /// Reads entries before mutating `self.opened` so a pause on a let-go pack window leaves the walk unchanged.
+  /// Opens `tree`, its entries met at `depth`: reads its entry ids (diffing against an already-visited `against` tree
+  /// when available) and queues them in [`Sets::taking`] to be resolved one a unit. Reads before mutating `self.opened`
+  /// so a pause on a let-go pack window leaves the walk unchanged.
   fn open_one<S: Graph<Node = N>>(
     &mut self,
     graph: &S,
@@ -977,14 +1150,7 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
     admission: &mut Admission,
     counters: &mut Counters,
   ) -> Result<(), Refusal> {
-    if !view.filter.is_none_or(|filter| filter.reaches(depth)) {
-      return Ok(());
-    }
-    let opened_before = match &self.opened {
-      Opened::Once(opened) => opened.contains(tree),
-      Opened::AtDepth(opened) => opened.get(&tree).is_some_and(|before| *before <= depth),
-    };
-    if opened_before {
+    if !view.filter.is_none_or(|filter| filter.reaches(depth)) || self.was_opened(tree, depth) {
       return Ok(());
     }
     let can_diff = match (&self.opened, against) {
@@ -995,22 +1161,30 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
       }
       _ => None,
     };
-    let entries: Vec<(N, Option<N>)> = match can_diff {
-      Some(base) => graph
-        .diff_entries(tree, base)
-        .into_iter()
-        .filter(|(entry, _)| !view.held.contains(*entry))
-        .collect(),
-      None => graph
-        .entries(tree)
-        .filter(|entry| !view.held.contains(*entry))
-        .map(|entry| (entry, None))
-        .collect(),
+    graph.opening_tree(tree, admission);
+    let entries = match can_diff {
+      Some(base) => TakingEntries::Diff(graph.diff_entry_ids(tree, base)),
+      None => TakingEntries::Plain(graph.entry_ids(tree)),
     };
     if graph.is_waiting() {
       self.open.push((tree, depth, against));
       return Ok(());
     }
+    self.mark_opened(tree, depth, admission)?;
+    counters.trees = counters.trees.saturating_add(1);
+    self.begin_taking(entries, depth, admission)
+  }
+
+  /// Whether `tree` has already been opened at a depth at least as shallow as `depth`.
+  fn was_opened(&self, tree: N, depth: u64) -> bool {
+    match &self.opened {
+      Opened::Once(opened) => opened.contains(tree),
+      Opened::AtDepth(opened) => opened.get(&tree).is_some_and(|before| *before <= depth),
+    }
+  }
+
+  /// Records `tree` as opened at `depth`.
+  fn mark_opened(&mut self, tree: N, depth: u64, admission: &mut Admission) -> Result<(), Refusal> {
     match &mut self.opened {
       Opened::Once(opened) => {
         opened.insert(tree, admission)?;
@@ -1021,21 +1195,72 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
         }
       }
     }
-    counters.trees = counters.trees.saturating_add(1);
-    for (entry, counterpart) in entries {
-      let kind = graph.kind(entry);
-      let size = view.size_of(graph, entry, kind);
-      if view.admits(kind, size, depth) {
-        self.objects.insert(entry, admission)?;
-      }
-      if kind == Kind::Tree {
-        self
-          .open
-          .push((entry, depth.saturating_add(1), counterpart));
-        self
-          .open_peak
-          .reach::<(N, u64, Option<N>)>(self.open.len(), admission)?;
-      }
+    Ok(())
+  }
+
+  /// Holds `entries` in [`Sets::taking`] charged to `admission`, reversed so [`Sets::take_one`] visits in tree order.
+  fn begin_taking(
+    &mut self,
+    mut entries: TakingEntries,
+    depth: u64,
+    admission: &mut Admission,
+  ) -> Result<(), Refusal> {
+    if entries.is_empty() {
+      return Ok(());
+    }
+    entries.reverse();
+    let held = admission
+      .hold(entries.charge_bytes())
+      .map_err(Refusal::PastAdmission)?;
+    self.taking = Some(Taking {
+      entries,
+      depth,
+      held,
+    });
+    Ok(())
+  }
+
+  /// The tree being taken's next entry, in a unit of its own: chosen where the filter admits it, queued to open where
+  /// it is a tree; the tree done once its last is taken.
+  fn take_one<S: Graph<Node = N>>(
+    &mut self,
+    graph: &S,
+    view: &View<'_>,
+    admission: &mut Admission,
+    counters: &mut Counters,
+  ) -> Result<(), Refusal> {
+    let Some(taking) = self.taking.as_mut() else {
+      return Ok(());
+    };
+    let (next, depth) = (taking.entries.pop(), taking.depth);
+    if taking.entries.is_empty()
+      && let Some(done) = self.taking.take()
+    {
+      admission.release(done.held);
+    }
+    let Some((id, counterpart_id)) = next else {
+      return Ok(());
+    };
+    counters.entries_most = counters.entries_most.max(1);
+    let Some(entry) = graph.entry_node(&id) else {
+      return Ok(());
+    };
+    if view.held.contains(entry) {
+      return Ok(());
+    }
+    let kind = graph.kind(entry);
+    let size = view.size_of(graph, entry, kind);
+    if view.admits(kind, size, depth) {
+      self.objects.insert(entry, admission)?;
+    }
+    if kind == Kind::Tree {
+      let counterpart = counterpart_id.and_then(|cid| graph.entry_node(&cid));
+      self
+        .open
+        .push((entry, depth.saturating_add(1), counterpart));
+      self
+        .open_peak
+        .reach::<(N, u64, Option<N>)>(self.open.len(), admission)?;
     }
     Ok(())
   }

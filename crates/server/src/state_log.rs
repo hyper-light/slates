@@ -35,11 +35,23 @@
 //! placed there through its new version ([`names_committed_within`], the barrier, §4.8's commit rule): the HTTP and SSH
 //! edges wait on it before the report goes out.
 //!
-//! **Owed** (A-636's entry): a candidate
-//! that joins a log's placement past parts every earlier candidate held, which needs the log's state installed before
-//! its next part (a state-log checkpoint, which also lets holders drop the records below it); the parts rebuilt after
-//! the owner restarts; parts batched a shipment; a repository's destroy forgetting its four state logs' registers; and
-//! the successor's adoption of the logs (part 2c).
+//! **A candidate that joins past parts every earlier one held** (A-919): it refuses the next part typed
+//! (`RegisterError::Behind`), reads the prefix from its cohort, the owner among them (`crate::ledger_read`), and
+//! continues; where its read is past tolerance it holds nothing, refused typed, and the owner keeps the parts until its
+//! candidacy is left (owed, the configuration's).
+//!
+//! **An owner's warm restart** (A-921's second mode, main 01a20182's ruling of 2026-11-26). The parts owed ride the
+//! shard's recovery image, a piece each (`content_holder`'s owed-part kind), and a warm start owes each again to every
+//! candidate, no acknowledgement known; a holder acknowledges the very record it holds again. A part is persisted before
+//! it ships: the record plane publishes the shard when it holds a part no committed image carries yet, and holds the
+//! state logs' heads back a pass where that publication is refused, counted; past [`held_back_bound`] passes in a row,
+//! [`admit`] refuses the repository's next change with the publication's refusal. An image whose parts pass the bound
+//! [`admit`] keeps is refused typed ([`restorable`]). Before, a warm restart rebuilt the parts empty: a holder that had
+//! missed one refused every later part `Behind`, and every push was refused.
+//!
+//! **Owed** (A-636's entry): a state-log checkpoint, which would let holders drop the records below it; parts batched a
+//! shipment; a repository's destroy forgetting its four state logs' registers; and the successor's adoption of the logs
+//! (part 2c).
 
 use std::collections::BTreeMap;
 
@@ -64,6 +76,14 @@ pub(crate) struct StateLogs {
   /// ([`take_made`]); a green leaves once placed or gone, so it holds at most the repository's greens.
   greens_owed:
     BTreeMap<slates_db::catalog::RepositoryId, BTreeMap<slates_db::catalog::VolumeId, u64>>,
+  /// The parts held or let go since the shard's last committed publication, each by its register and position (A-921's
+  /// second mode): what the next delta of its recovery image carries of them (`content_holder::held_changes`). Bounded
+  /// by the parts held and let go between two publications.
+  changed: std::collections::BTreeSet<(ObjectId, u64)>,
+  /// The record-plane passes in a row whose parts waited because the shard's publication carrying them was refused, and
+  /// that publication's refusal (A-921's second mode, main 01a20182's ruling of 2026-11-26: a held-back part never
+  /// stalls in silence). Past [`held_back_bound`] passes, [`admit`] refuses the repository's next change with it.
+  held_back: (u32, Option<Refusal>),
 }
 
 /// One state log's parts and what its candidates acknowledged.
@@ -82,10 +102,79 @@ impl StateLogs {
   pub(crate) fn hold(&mut self, record: &StateLogRecord) {
     let value = value_of(record);
     self.bytes = self.bytes.saturating_add(value.len());
-    let log = self.logs.entry(record.log_name().register()).or_default();
+    let register = record.log_name().register();
+    let log = self.logs.entry(register).or_default();
     if let Some(replaced) = log.parts.insert(record.to, value) {
       self.bytes = self.bytes.saturating_sub(replaced.len());
     }
+    self.changed.insert((register, record.to));
+  }
+
+  /// Puts back a part a recovered image carried (A-921's second mode, main 01a20182's ruling of 2026-11-26): owed again
+  /// to every candidate, none of their acknowledgements known, so each is shipped it once more and acknowledges it again
+  /// (a holder accepts the very record it holds). The image carries it, so it is owed to no publication.
+  pub(crate) fn restore(&mut self, register: ObjectId, position: u64, value: Vec<u8>) {
+    self.bytes = self.bytes.saturating_add(value.len());
+    let log = self.logs.entry(register).or_default();
+    if let Some(replaced) = log.parts.insert(position, value) {
+      self.bytes = self.bytes.saturating_sub(replaced.len());
+    }
+  }
+
+  /// Every part held, by register and position in order, with its value: what a checkpoint of the shard's recovery image
+  /// carries of them (A-921's second mode).
+  pub(crate) fn parts(&self) -> impl Iterator<Item = (ObjectId, u64, &[u8])> + '_ {
+    self.logs.iter().flat_map(|(register, log)| {
+      log
+        .parts
+        .iter()
+        .map(|(position, value)| (*register, *position, value.as_slice()))
+    })
+  }
+
+  /// The part held at `register`'s `position`, if any.
+  pub(crate) fn part(&self, register: ObjectId, position: u64) -> Option<&[u8]> {
+    self
+      .logs
+      .get(&register)
+      .and_then(|log| log.parts.get(&position))
+      .map(Vec::as_slice)
+  }
+
+  /// The parts held or let go since the last committed publication, in order.
+  pub(crate) fn changed(&self) -> impl Iterator<Item = (ObjectId, u64)> + '_ {
+    self.changed.iter().copied()
+  }
+
+  /// Whether a part held now is not yet carried by a committed publication: one the record plane must not ship before
+  /// the shard's image carries it (A-921's second mode, `fleet::ship_shard_heads`). A part held and let go since then
+  /// needs none.
+  pub(crate) fn holds_unpublished(&self) -> bool {
+    self
+      .changed
+      .iter()
+      .any(|(register, position)| self.part(*register, *position).is_some())
+  }
+
+  /// Notes a record-plane pass whose parts waited, the shard's publication carrying them refused `refusal`.
+  pub(crate) fn held_back(&mut self, refusal: Refusal) {
+    self.held_back = (self.held_back.0.saturating_add(1), Some(refusal));
+  }
+
+  /// Notes a record-plane pass whose parts a committed publication carries: the passes held back start again.
+  pub(crate) fn carried(&mut self) {
+    self.held_back = (0, None);
+  }
+
+  /// The refusal that held the parts back, where `bound` passes in a row or more have.
+  pub(crate) fn held_back_past(&self, bound: u32) -> Option<&Refusal> {
+    let (passes, refusal) = &self.held_back;
+    refusal.as_ref().filter(|_| *passes >= bound)
+  }
+
+  /// Forgets the changes a committed publication carried.
+  pub(crate) fn clear_changed(&mut self) {
+    self.changed.clear();
   }
 
   /// Notes the greens `record`'s operation moved, each owed to its newest version the operation took it to.
@@ -146,6 +235,16 @@ impl StateLogs {
       .unwrap_or(u64::MAX);
     let kept = log.parts.split_off(&held_everywhere.saturating_add(1));
     let released: usize = log.parts.values().map(Vec::len).sum();
+    // A part let go while it is still marked changed was held after the last committed publication, so none carried it:
+    // its mark goes, and the next delta neither puts nor removes it. One a publication carried (or an image restored) is
+    // marked, so the next delta removes its piece. At f = 0 every part is held and let go in one take, so nothing is ever
+    // marked (main 01a20182's ruling of 2026-11-27: before, each kept a key until a publication committed).
+    for position in log.parts.keys() {
+      let key = (register, *position);
+      if !self.changed.remove(&key) {
+        self.changed.insert(key);
+      }
+    }
     log.parts = kept;
     self.bytes = self.bytes.saturating_sub(released);
     if log.parts.is_empty() {
@@ -164,8 +263,7 @@ impl StateLogs {
       .map(|(register, log)| (*register, &log.parts, &log.acked))
   }
 
-  /// The bytes of every part held; only the tests read it.
-  #[cfg(test)]
+  /// The bytes of every part held: the unit tests and `Daemon::state_log_parts_bytes` (A-919) read it.
   pub(crate) fn bytes(&self) -> usize {
     self.bytes
   }
@@ -186,6 +284,33 @@ pub(crate) fn record_of(value: &[u8]) -> Option<StateLogRecord> {
   StateLogRecord::from_bytes(untagged(STATE_LOG_CLASS, value)?).ok()
 }
 
+#[cfg(test)]
+std::thread_local! {
+  /// The records [`take_made`] took on this shard while a test keeps them (`Some`, [`keep_for_test`]): for a test that
+  /// rebuilds a repository from its parts as a successor's acceptors hold them, whose push spans turns in which the
+  /// shard takes them.
+  static KEPT_FOR_TEST: core::cell::RefCell<Option<Vec<StateLogRecord>>> =
+    const { core::cell::RefCell::new(None) };
+}
+
+/// Starts keeping what [`take_made`] takes on this shard, from the records the partition holds untaken now.
+#[cfg(test)]
+pub(crate) fn keep_for_test(state: &mut ShardState) {
+  let untaken = state.db.take_state_log_records();
+  KEPT_FOR_TEST.with(|kept| kept.replace(Some(untaken)));
+}
+
+/// Stops keeping ([`keep_for_test`]) and gives back what was kept, then the records the partition has handed on since,
+/// in the order they were made.
+#[cfg(test)]
+pub(crate) fn kept_for_test(state: &mut ShardState) -> Vec<StateLogRecord> {
+  let mut kept = KEPT_FOR_TEST
+    .with(|kept| kept.replace(None))
+    .unwrap_or_default();
+  kept.extend(state.db.take_state_log_records());
+  kept
+}
+
 /// Takes the records the partition handed on since the last take into the parts this owner shard owes, and lets go at
 /// once of those no remote candidate needs (a laptop's, every one).
 pub(crate) fn take_made(state: &mut ShardState) {
@@ -193,6 +318,12 @@ pub(crate) fn take_made(state: &mut ShardState) {
   if records.is_empty() {
     return;
   }
+  #[cfg(test)]
+  KEPT_FOR_TEST.with(|kept| {
+    if let Some(kept) = kept.borrow_mut().as_mut() {
+      kept.extend(records.iter().cloned());
+    }
+  });
   let local = state.fleet.host();
   let config = state.fleet.configuration().clone();
   for record in &records {
@@ -392,8 +523,11 @@ pub(crate) fn barrier_window_ns(state: &ShardState) -> u64 {
     .max(crate::fleet::live_budget().deadline_ns)
 }
 
-/// Logs what a push refused at the barrier still waited for: each green owed and the version placed of it, and the
-/// names log's position beside its holders' acknowledgements, so a refusal names its cause.
+/// Logs what a push refused at the barrier still waited for: each green owed and the version placed of it, the names
+/// log's position beside its holders' acknowledgements, each pending version's waits (its record's candidates,
+/// acknowledgements and joint cohorts, its inputs', the targets lacking inputs or building a replica, the holders owed;
+/// A-918, what named a fresh candidate's stall) and the placement this node holds, so a refusal names its cause. On the
+/// refusal's cold path only; bounded by this shard's pending versions times the members, and the members.
 pub(crate) fn log_uncommitted(state: &ShardState, repository: slates_db::catalog::RepositoryId) {
   let greens: Vec<(String, u64, Option<u64>)> = state
     .state_logs
@@ -438,15 +572,26 @@ pub(crate) fn log_uncommitted(state: &ShardState, repository: slates_db::catalog
     .filter(|(kind, _)| kind.starts_with("merge."))
     .map(|(kind, count)| (*kind, *count))
     .collect();
-  let pending: Vec<(String, Vec<u64>)> = state
+  let pending: Vec<(String, String)> = state
     .merge
     .pending
     .iter()
-    .map(|(object, green)| (format!("{object:?}"), green.versions()))
+    .map(|(object, green)| (format!("{object:?}"), green.waits()))
     .collect();
+  let configuration = state.fleet.configuration();
+  let placement = (
+    configuration.version,
+    configuration.neighbourhood.clone(),
+    configuration
+      .settled
+      .as_ref()
+      .map(|settled| settled.hosts.clone()),
+    state.fleet.members().to_vec(),
+  );
   slates_machine::log_line!(
     "slates-server: partition {}: a push was refused at its barrier: greens owed (green, version, placed) {greens:?}; \
-     names log at {position:?}, acknowledged {acked:?}; merge counters {merge:?}; pending {pending:?}",
+     names log at {position:?}, acknowledged {acked:?}; merge counters {merge:?}; pending {pending:?}; placement \
+     (version, neighbourhood, settled, members) {placement:?}",
     state.partition
   );
 }
@@ -469,6 +614,8 @@ pub(crate) fn acknowledged(
     .acknowledged(register, sequence, &placement.acked);
   let remote = remote_candidates(state.fleet.configuration(), register, local);
   state.state_logs.let_go_held(register, &remote);
+  // A repository's creation held for its names log's parts may now be answered (A-915).
+  crate::live_ship::resolve_held_creations(state);
 }
 
 /// The candidates of `register`'s placement other than `local`.
@@ -494,6 +641,45 @@ pub(crate) fn bound(state: &ShardState) -> usize {
   state.db.partition().caps().green_chain_bytes
 }
 
+/// Whether owed parts a recovered image carried are within what [`admit`] lets an owner shard hold (A-921's second mode,
+/// main 01a20182's ruling of 2026-11-26: an image past it is refused typed): `Err` with their bytes less the largest
+/// share one operation's identity holds, beside `bound`. [`admit`] holds the parts under `bound` before each operation, so
+/// they pass it by at most the last admitted operation's own parts, which all name its identity: every state it lets
+/// stand, its newest operation's share taken away, is under `bound`, and so is checked exactly, with no margin.
+pub(crate) fn restorable(
+  parts: &[(ObjectId, u64, Vec<u8>)],
+  bound: usize,
+) -> Result<(), (usize, usize)> {
+  let mut shares: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+  let mut bytes = 0usize;
+  for (_, _, value) in parts {
+    bytes = bytes.saturating_add(value.len());
+    if let Some(part) = record_of(value) {
+      let share = shares.entry(part.identity.digest).or_insert(0);
+      *share = share.saturating_add(value.len());
+    }
+  }
+  let largest = shares.values().copied().max().unwrap_or(0);
+  let past = bytes.saturating_sub(largest);
+  if bytes == 0 || past < bound {
+    Ok(())
+  } else {
+    Err((past, bound))
+  }
+}
+
+/// Derived: the record-plane passes in a row an owner shard's state-log parts may wait on a refused publication before
+/// its repositories' next changes are refused with it: the failover delay's worth of the fleet's periods
+/// (`fleet::takeover_attempts`), the bound a taken-over object's materialization gets, one pass a period.
+pub(crate) fn held_back_bound(state: &ShardState) -> u32 {
+  crate::fleet::takeover_attempts(state.failover_ns)
+}
+
+/// Counter: a repository's change refused because its owner shard's state-log parts were held back past
+/// [`held_back_bound`] passes, their publication refused (A-921's second mode). Format: a refusal name in the daemon's
+/// status report.
+pub(crate) const STATE_LOG_PARTS_HELD_BACK: &str = "repository.state_log.parts_held_back";
+
 /// Counter: a repository's change refused `Overloaded` because the state logs' parts its owner shard holds reached
 /// [`bound`].
 /// Format: a refusal name in the daemon's status report.
@@ -504,6 +690,16 @@ pub(crate) const STATE_LOG_PARTS_FULL: &str = "repository.state_log.parts_full";
 /// acknowledgements let parts go.
 pub(crate) fn admit(state: &mut ShardState) -> Result<(), Refusal> {
   take_made(state);
+  // Parts held back past the bound, their publication refused pass after pass (A-921's second mode): the change is
+  // refused with the publication's own refusal, typed, never left to wait at its barrier in silence.
+  if let Some(refusal) = state
+    .state_logs
+    .held_back_past(held_back_bound(state))
+    .cloned()
+  {
+    state.count(STATE_LOG_PARTS_HELD_BACK, 1);
+    return Err(refusal);
+  }
   if state.state_logs.within(bound(state)) {
     return Ok(());
   }
@@ -573,6 +769,21 @@ pub(crate) fn check_held(
   });
   match judge((record.object, record.sequence), part.as_ref(), log, held) {
     Ok(()) => Ok(()),
+    // Past what this holder holds of the log (a candidate a death brought in, A-919): answered typed, with the newest
+    // position it holds, where it answered nothing.
+    Err(PartRefusal::Discontinuous) => {
+      state.count(PartRefusal::Discontinuous.counter(), 1);
+      let held = state
+        .holder_records
+        .get(&record.object)
+        .and_then(|acceptor| acceptor.highest(record.object))
+        .map(|(position, _)| position);
+      // The positions between read from the register's cohort (A-919, `crate::ledger_read`).
+      if let Some(part) = part.as_ref() {
+        crate::ledger_read::want(state, (record.object, record.owner), held, part.from);
+      }
+      Err(RegisterError::Behind { held })
+    }
     Err(refusal) => {
       state.count(refusal.counter(), 1);
       Err(RegisterError::MalformedRecord)

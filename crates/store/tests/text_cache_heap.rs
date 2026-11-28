@@ -99,6 +99,7 @@ fn land_chain(store: &mut Store) -> Vec<[u8; 32]> {
         offset: 0,
         len: payload.len() as u64,
       },
+      form: slates_store::texts::Form::Raw,
     }]);
     store
       .land(
@@ -332,6 +333,7 @@ fn land_big(store: &mut Store, sequence: u64) -> [u8; 32] {
       offset: 0,
       len: text.len() as u64,
     },
+    form: slates_store::texts::Form::Raw,
   }]);
   store
     .land(
@@ -409,5 +411,303 @@ fn a_walk_in_flight_keeps_its_text_through_other_reads() {
     cache.reserved_bytes() <= most,
     "reserved {} past one chunk and a text, {most}, once the walk ended",
     cache.reserved_bytes()
+  );
+}
+
+/// Shape: the distinct texts of several pieces the whole-read test lands, each [`BIG_TEXT`] bytes: past a chunk and a
+/// text together, so walks left in flight show past the bound.
+const WHOLE_TEXTS: u64 = 24;
+
+/// Lands [`WHOLE_TEXTS`] more changesets of repository 1 from `sequence` on, each a whole text of [`BIG_TEXT`] bytes of
+/// its own on its own path, as a history's manifests are: their identities, in order.
+fn land_whole_texts(store: &mut Store, sequence: u64) -> Vec<[u8; 32]> {
+  let staging = Staging::new(1 << 20);
+  (0..WHOLE_TEXTS)
+    .map(|nth| {
+      let text: Vec<u8> = (0..BIG_TEXT)
+        .map(|at| ((at as u64 + nth) % 239) as u8)
+        .collect();
+      let identity = *blake3::hash(&text).as_bytes();
+      let section = texts::encode(&[TextEntry {
+        path: format!("manifest-{nth}").into_bytes(),
+        tool_id: Vec::new(),
+        text: identity,
+        len: text.len() as u64,
+        base: None,
+        place: Place {
+          payload: identity,
+          offset: 0,
+          len: text.len() as u64,
+        },
+        form: slates_store::texts::Form::Raw,
+      }]);
+      let at = sequence + nth;
+      store
+        .land(
+          Header {
+            tool: Tool::Mercurial,
+            repository: 1,
+            sequence: at,
+            judged_over: at - 1,
+            grant: 1,
+            work: at,
+            time_ns: at,
+            sections: 0,
+          },
+          &[
+            (SectionKind::Record, Contents::Bytes(b"heads")),
+            (SectionKind::Payload, Contents::Bytes(&text)),
+            (SectionKind::Texts, Contents::Bytes(&section)),
+          ],
+          &staging,
+        )
+        .unwrap();
+      identity
+    })
+    .collect()
+}
+
+/// Goal 93 (main's round at 15b4f1061: hg's 57k clone peaked at 10,416 MiB and held 10,013 MiB after it, 4,792 mapped
+/// blocks of about a chunk each still live; at 2ed3eb139 it peaked at 5.7-6.0 GB). Since 9a5587e78 the owner makes a
+/// fetch's batch of texts whole in one request, each read once at its start and taken whole, so for a text longer than
+/// a piece (a manifest of Mercurial's history, 100-250 KB) the cache took that read for a walk's first piece, kept it in
+/// flight with no later piece ever to end it, and grew its bound by the text, up to the owner's room for waiting reads
+/// (`clients_per_shard` x shards). Do: land the chain and [`WHOLE_TEXTS`] distinct texts of several pieces; on a cache
+/// made for [`MANY_READS`] reads at once, read each whole ([`Store::text_whole`]) as the owner's batch does. Expect:
+/// every text's bytes as landed, whole; and the cache's bound and reserved bytes never past one chunk and a text, since a
+/// text read whole leaves no walk in flight. Failing first: the bound grown by every text read whole, about 4.7 MB here.
+#[test]
+fn a_text_read_whole_leaves_no_walk_in_flight() {
+  let dir = scratch("whole");
+  let mut store = open(&dir);
+  land_chain(&mut store);
+  let wholes = land_whole_texts(&mut store, VERSIONS + 1);
+  let staging = Staging::new(0);
+  let mut cache = TextCache::for_reads(MANY_READS);
+  let most = slates_mem::large::floor() as u64 + BIG_TEXT as u64;
+  let (mut largest_bound, mut largest_reserved) = (0, 0);
+  for identity in &wholes {
+    let bytes = store
+      .text_whole(&staging, 1, identity, &mut cache)
+      .unwrap()
+      .unwrap();
+    assert_eq!(bytes.len(), BIG_TEXT, "the text whole");
+    assert_eq!(
+      *blake3::hash(bytes).as_bytes(),
+      *identity,
+      "a text's bytes as landed"
+    );
+    largest_bound = largest_bound.max(cache.bound());
+    largest_reserved = largest_reserved.max(cache.reserved_bytes());
+  }
+  println!(
+    "text_cache_heap: {WHOLE_TEXTS} texts of {BIG_TEXT} B read whole: bound at most {largest_bound}, reserved at most \
+     {largest_reserved} (at most {most})"
+  );
+  assert!(
+    largest_bound <= most && largest_reserved <= most,
+    "bound {largest_bound} or reserved {largest_reserved} past one chunk and a text, {most}, with every text read whole"
+  );
+}
+
+/// Goal 93 (main's ruling of 2026-11-25: a fetch's text past a step's copy budget copied a slice of it a request,
+/// [`Store::text_slice`]). A slice reaches as far as its step, longer or shorter than a piece, so the walk must end at the
+/// slice that reaches the text's end, or the cache keeps it in flight as it kept a text read whole before 7c0ea35a1. Do:
+/// land [`WHOLE_TEXTS`] distinct texts of several pieces; on a cache made for [`MANY_READS`] reads at once, read each to
+/// its end in two slices, the last longer than a piece (so a walk judged by a piece's reach would not end there). Expect
+/// every text's bytes as landed; and, each time a text's last slice is read, the cache's bound and reserved bytes no
+/// more than one chunk and a text, no walk left in flight. Red with the read's reach taken for a piece's: the bound
+/// grown by every text.
+#[test]
+fn a_text_read_in_slices_past_a_piece_leaves_no_walk_in_flight() {
+  let dir = scratch("slices");
+  let mut store = open(&dir);
+  land_chain(&mut store);
+  let wholes = land_whole_texts(&mut store, VERSIONS + 1);
+  let staging = Staging::new(0);
+  let mut cache = TextCache::for_reads(MANY_READS);
+  let piece = slates_store::store::PIECE_BYTES;
+  // The first slice leaves a last one of a piece and a quarter: past a piece, within the step.
+  let step = (BIG_TEXT - piece - piece / 4) as u64;
+  let most = slates_mem::large::floor() as u64 + BIG_TEXT as u64;
+  let (mut largest_bound, mut largest_reserved) = (0, 0);
+  for identity in &wholes {
+    let mut text = Vec::new();
+    loop {
+      let slice = store
+        .text_slice(&staging, 1, (identity, text.len() as u64, step), &mut cache)
+        .unwrap()
+        .unwrap();
+      let len = slice.len() as u64;
+      text.extend_from_slice(slice);
+      if len < step {
+        break;
+      }
+    }
+    assert_eq!(
+      *blake3::hash(&text).as_bytes(),
+      *identity,
+      "a text's bytes as landed"
+    );
+    largest_bound = largest_bound.max(cache.bound());
+    largest_reserved = largest_reserved.max(cache.reserved_bytes());
+  }
+  println!(
+    "text_cache_heap: {WHOLE_TEXTS} texts read in slices of {step} B: bound at most {largest_bound}, reserved at most \
+     {largest_reserved} (at most {most})"
+  );
+  assert!(
+    largest_bound <= most && largest_reserved <= most,
+    "bound {largest_bound} or reserved {largest_reserved} past one chunk and a text, {most}, with every text read to its end"
+  );
+}
+
+/// Goal 93 (main's churn ruling of 2026-11-25: hg's 57k push mapped 4.5 GB of the text cache's chunks, 80.9% of its
+/// mapped churn, each a fresh mapping faulted in and unmapped as the oldest went; measured 2026-11-23, a fresh 1 MiB
+/// chunk 240 us against 85 us kept and refilled, `a_fresh_chunk_against_a_kept_one`). Do: land the chain; on a cache
+/// bounded to two chunks, read every version on a cold cache, so the cache lays many chunks and gives the oldest back as
+/// it goes. Expect every version's bytes as landed; texts let go at the bound (the cache cycled); and the chunks mapped
+/// fresh no more than the two the bound holds: each later chunk laid in the one just given back. Red before: a fresh
+/// mapping for every chunk laid.
+#[test]
+fn a_cache_lays_its_next_chunk_in_the_one_it_gives_back() {
+  let dir = scratch("chunk-reuse");
+  let mut store = open(&dir);
+  let identities = land_chain(&mut store);
+  let staging = Staging::new(0);
+  let chunk = slates_mem::large::floor() as u64;
+  let mut cache = TextCache::new(2 * chunk);
+  for identity in &identities {
+    let bytes = store
+      .text_at(&staging, 1, identity, 0, &mut cache)
+      .unwrap()
+      .unwrap();
+    assert_eq!(
+      *blake3::hash(bytes).as_bytes(),
+      *identity,
+      "a version's bytes as landed"
+    );
+  }
+  println!(
+    "text_cache_heap: {} versions of {TEXT} B through a two-chunk cache: {} chunks mapped fresh, {} texts let go",
+    identities.len(),
+    cache.chunks_mapped,
+    cache.let_go
+  );
+  assert!(cache.let_go > 0, "the cache gave texts back at its bound");
+  assert!(
+    cache.chunks_mapped <= 2,
+    "{} chunks mapped fresh through a two-chunk bound",
+    cache.chunks_mapped
+  );
+}
+
+/// Shape: the tiny texts the index test lands, enough that their index, unbounded, is many times a chunk.
+const TINY_TEXTS: u64 = 100_000;
+/// Shape: a tiny text's length: a file of a few bytes, as many of a history's are.
+const TINY: usize = 8;
+
+/// Lands one changeset of repository 1 at `sequence` holding [`TINY_TEXTS`] whole texts of [`TINY`] bytes, each on its
+/// own path: their identities and bytes, in order.
+fn land_tiny_texts(store: &mut Store, sequence: u64) -> Vec<([u8; 32], Vec<u8>)> {
+  let staging = Staging::new(1 << 20);
+  let texts: Vec<Vec<u8>> = (0..TINY_TEXTS)
+    .map(|nth| nth.to_le_bytes().to_vec())
+    .collect();
+  let payload = texts.concat();
+  let payload_identity = *blake3::hash(&payload).as_bytes();
+  let entries: Vec<TextEntry> = texts
+    .iter()
+    .enumerate()
+    .map(|(nth, text)| TextEntry {
+      path: format!("tiny-{nth}").into_bytes(),
+      tool_id: Vec::new(),
+      text: *blake3::hash(text).as_bytes(),
+      len: text.len() as u64,
+      base: None,
+      place: Place {
+        payload: payload_identity,
+        offset: (nth * TINY) as u64,
+        len: TINY as u64,
+      },
+      form: slates_store::texts::Form::Raw,
+    })
+    .collect();
+  let section = texts::encode(&entries);
+  store
+    .land(
+      Header {
+        tool: Tool::Mercurial,
+        repository: 1,
+        sequence,
+        judged_over: sequence - 1,
+        grant: 1,
+        work: sequence,
+        time_ns: sequence,
+        sections: 0,
+      },
+      &[
+        (SectionKind::Record, Contents::Bytes(b"heads")),
+        (SectionKind::Payload, Contents::Bytes(&payload)),
+        (SectionKind::Texts, Contents::Bytes(&section)),
+      ],
+      &staging,
+    )
+    .unwrap();
+  texts
+    .into_iter()
+    .map(|text| (*blake3::hash(&text).as_bytes(), text))
+    .collect()
+}
+
+/// The process's live heap: the system path's live bytes and the mapped blocks' resident ones.
+fn live() -> u64 {
+  let now = heap();
+  now.system_live + now.mapped_resident
+}
+
+/// Goal 93 (main's 57k rerun at c207c9f81: after the push the cache's texts held 1 MiB, its bound, while 35,951,082
+/// bytes stayed live under `make_chain`'s keep, and 10,827,585 more in the texts map's growth, through the clone). Do:
+/// land [`TINY_TEXTS`] texts of [`TINY`] bytes; read each once through a cache that keeps nothing, so the store's own
+/// caches are warm; then, on a cache made for [`READS`] reads at once, read every one twice, reading the live heap
+/// before and after. Expect every text's bytes as landed; and the live heap grown by at most four times the cache's
+/// bound: its chunks, and the index of the texts they hold (an entry's bytes counted in the chunk's room, and the
+/// index's capacity at most two doublings past what it holds). Red before: the bound counted the texts' bytes alone, so
+/// a chunk took as many tiny texts as fit and the index grew with every text and every read of an older chunk's text.
+#[test]
+fn a_cache_of_tiny_texts_holds_its_index_within_its_bound() {
+  let dir = scratch("tiny-index");
+  let mut store = open(&dir);
+  let texts = land_tiny_texts(&mut store, 1);
+  let staging = Staging::new(0);
+  let mut nothing = TextCache::new(0);
+  for (identity, _) in &texts {
+    store
+      .text_at(&staging, 1, identity, 0, &mut nothing)
+      .unwrap()
+      .unwrap();
+  }
+  let mut cache = TextCache::for_reads(READS);
+  let before = live();
+  for _ in 0..2 {
+    for (identity, text) in &texts {
+      let bytes = store
+        .text_at(&staging, 1, identity, 0, &mut cache)
+        .unwrap()
+        .unwrap();
+      assert_eq!(bytes, text.as_slice(), "a tiny text's bytes as landed");
+    }
+  }
+  let grown = live().saturating_sub(before);
+  let bound = cache.bound();
+  println!(
+    "text_cache_heap: {TINY_TEXTS} texts of {TINY} B read twice: the live heap grew {grown} B, the cache's bound \
+     {bound} B, its texts {} B, its figures {:?}",
+    cache.held_bytes(),
+    cache.figures()
+  );
+  assert!(
+    grown <= 4 * bound,
+    "the live heap grew {grown} B past four times the cache's bound, {bound} B"
   );
 }

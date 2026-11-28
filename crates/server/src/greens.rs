@@ -26,6 +26,7 @@ use std::ops::{Deref, DerefMut};
 
 use slates_db::catalog::{RepositoryId, VolumeId};
 use slates_merge::engine::{Green, Judged, Lent, Lineage, LineageGreen, LineageRefused, Release};
+use slates_merge::reaped::Reaped;
 
 /// The shard's green engines (module docs).
 #[derive(Default)]
@@ -46,6 +47,25 @@ pub struct Greens {
   releasing: bool,
   /// The holds the engines let go gave back (A-760 (b) 4d), owed to the content store's next free decision.
   given_back: Vec<slates_merge::engine::NameHold>,
+}
+
+/// A repository's lineage taken out of one [`Greens`] whole, with its members' handles, to be put in another
+/// ([`Greens::take_lineage`], [`Greens::put_lineage`]; A-908: a holder's replicas become a successor's greens at a
+/// takeover, the lineage the holder made by the owner's own found and branch).
+pub struct TakenLineage {
+  /// The repository.
+  repository: RepositoryId,
+  /// The lineage, its arenas in it.
+  lineage: Lineage,
+  /// Each member's green and its handle in the lineage.
+  members: Vec<(VolumeId, LineageGreen)>,
+}
+
+impl TakenLineage {
+  /// The members it carries.
+  pub fn member_ids(&self) -> Vec<VolumeId> {
+    self.members.iter().map(|(id, _)| *id).collect()
+  }
 }
 
 /// A held verdict previewed as a member of its green's lineage ([`Greens::preview`]).
@@ -169,7 +189,8 @@ impl Greens {
     self.owing_reached.get()
   }
 
-  /// `id`'s engine, lent whether or not it owes a push: the materializer's, a replay's and a create's lend alone (P2).
+  /// `id`'s engine, lent whether or not it owes a push: the materializer's, a replay's and a create's lend alone (P2), and
+  /// a Mercurial line's head read from its debt (`vcs_store::hg_made::head_of`, A-929), which reads no content.
   pub fn lend(&self, id: &VolumeId) -> Option<GreenRef<'_>> {
     if let Some(green) = self.alone.get(id) {
       return Some(GreenRef::Alone(green));
@@ -245,6 +266,13 @@ impl Greens {
     holds
   }
 
+  /// Puts `holds`, taken by [`Greens::take_name_holds`] and not yet applied, back before any owed since, in order: the
+  /// next free decision applies them first (`vcs_store::name_holds::apply_some`, A-920 7c).
+  pub fn put_back_name_holds(&mut self, mut holds: Vec<slates_merge::engine::NameHold>) {
+    holds.append(&mut self.given_back);
+    self.given_back = holds;
+  }
+
   /// Installs a lone engine for `id`; the engine it replaced, its holds given back (it is the caller's, untracked).
   pub fn insert(&mut self, id: VolumeId, green: Green) -> Option<Green> {
     let mut replaced = self.alone.insert(id, green)?;
@@ -280,12 +308,14 @@ impl Greens {
       .collect();
     for id in gone {
       if let Some((repository, Ok(mut release))) = self.retire(&id) {
-        while self
-          .release_step(repository, &mut release)
-          .is_ok_and(|more| more)
-        {}
+        self.release_whole(repository, &mut release);
       }
     }
+  }
+
+  /// Whether `repository` has a lineage here.
+  pub fn has_lineage(&self, repository: RepositoryId) -> bool {
+    self.lineages.contains_key(&repository)
   }
 
   /// Whether `id` is a member of a lineage, and whose.
@@ -387,15 +417,18 @@ impl Greens {
   /// Retires `preview`, its holds given back at once: a preview at its green's head shares every node but the ones its
   /// one version copied, so its release is that version's paths, never the tree.
   pub fn retire_preview(&mut self, preview: Preview) {
-    let Some(lineage) = self.lineages.get_mut(&preview.repository) else {
-      return;
-    };
-    if let Ok(mut release) = lineage.get_mut().retire(preview.handle) {
-      while self
-        .release_step(preview.repository, &mut release)
-        .is_ok_and(|more| more)
-      {}
+    if let Some((repository, mut release)) = self.retire_preview_begun(preview) {
+      self.release_whole(repository, &mut release);
     }
+  }
+
+  /// Retires `preview` from its lineage, its engine gone at once, and answers what it held as a [`Release`] for its owner
+  /// to step under its own budget ([`Greens::release_step`]; A-920 6a: an import's landing released a scratch member of
+  /// 9,000 files whole in one step, 16.9 ms debug). None where its lineage is gone or it is no preview there.
+  pub fn retire_preview_begun(&mut self, preview: Preview) -> Option<(RepositoryId, Release)> {
+    let lineage = self.lineages.get_mut(&preview.repository)?;
+    let release = lineage.get_mut().retire(preview.handle).ok()?;
+    Some((preview.repository, release))
   }
 
   /// Retires member `id` from its lineage: its engine is gone at once, and what it held comes back as a [`Release`] to
@@ -427,12 +460,14 @@ impl Greens {
 
   /// One unit of the queued releases: one node's hold of the oldest owed release given back, the release dropped once
   /// it is done. [`ReleaseProgress::Done`] once nothing is owed, when the release task is marked ended.
-  pub fn release_unit(&mut self) -> ReleaseProgress {
+  ///
+  /// What the unit frees is moved into `reaped`, for the caller to hand to the reaper ([`crate::reaper::reap`]).
+  pub fn release_unit(&mut self, reaped: &mut Reaped) -> ReleaseProgress {
     let Some((repository, mut release)) = self.pending.pop_front() else {
       self.releasing = false;
       return ReleaseProgress::Done;
     };
-    match self.release_step(repository, &mut release) {
+    match self.release_step(repository, &mut release, reaped) {
       Ok(true) => {
         self.pending.push_front((repository, release));
         ReleaseProgress::More
@@ -457,25 +492,41 @@ impl Greens {
   }
 
   /// One step of a retired member's release in `repository`'s lineage: false once it is done, when an emptied lineage
-  /// goes too.
+  /// goes too. What the step frees, the emptied lineage too, is moved into `reaped`, never dropped here: its caller hands
+  /// it to the reaper ([`crate::reaper::reap`], A-920).
   pub fn release_step(
     &mut self,
     repository: RepositoryId,
     release: &mut Release,
+    reaped: &mut Reaped,
   ) -> Result<bool, LineageRefused> {
     let lineage = self
       .lineages
       .get_mut(&repository)
       .ok_or(LineageRefused::Stale)?;
-    let more = lineage.get_mut().release_step(release)?;
+    let more = lineage.get_mut().release_step(release, reaped)?;
     if !more && lineage.get_mut().is_empty() {
       // Its holds given back before its arenas go (A-760 (b) 4d).
       if let Ok(given) = lineage.get_mut().give_back_name_holds() {
         self.given_back.extend(given);
       }
-      self.lineages.remove(&repository);
+      if let Some(lineage) = self.lineages.remove(&repository) {
+        reaped.whole(Box::new(lineage));
+      }
     }
     Ok(more)
+  }
+
+  /// A retired member's `release` in `repository`'s lineage stepped to its end in one call, what it frees handed to the
+  /// reaper ([`crate::reaper::reap`]): what a caller with no budget of its own to step it under does (a preview's
+  /// release, a member dropped whole; GAPS, A-920's unmeasured siblings of 6a). A lineage refused stops it.
+  pub fn release_whole(&mut self, repository: RepositoryId, release: &mut Release) {
+    let mut reaped = Reaped::default();
+    while self
+      .release_step(repository, release, &mut reaped)
+      .is_ok_and(|more| more)
+    {}
+    crate::reaper::reap(reaped);
   }
 
   /// Member `id`'s engine taken out of its lineage with the arenas in it, for a replay that runs over many slices (a
@@ -499,6 +550,92 @@ impl Greens {
       .ok_or(LineageRefused::Stale)?
       .get_mut()
       .put_back(handle, green)
+  }
+
+  /// `id`'s engine taken out for work that runs past one lend (A-908, a holder's replica built over many slices): a lone
+  /// engine as it stands, a member out of its lineage with the arenas in it ([`Greens::take`], every other lend of the
+  /// lineage refused until [`Greens::put_back_any`]). `None` when there is none, or its lineage is out already.
+  pub fn take_any(&mut self, id: &VolumeId) -> Option<Green> {
+    if let Some(green) = self.alone.remove(id) {
+      return Some(green);
+    }
+    self.take(id).ok()
+  }
+
+  /// Puts back the engine [`Greens::take_any`] took for `id`: a member into its lineage, a lone engine as one. A member
+  /// whose lineage refuses it back (none taken out) is dropped, counted as a busy lend.
+  pub fn put_back_any(&mut self, id: &VolumeId, green: Green) {
+    if self.members.contains_key(id) {
+      if self.put_back(id, green).is_err() {
+        self.busy.set(self.busy.get().saturating_add(1));
+      }
+      return;
+    }
+    self.alone.insert(*id, green);
+  }
+
+  /// Drops `id`'s engine whatever its kind (A-908, a holder's replica refused or forgotten): a lone engine at once, a
+  /// member retired from its lineage and released whole. Nothing when there is none.
+  pub fn drop_any(&mut self, id: &VolumeId) {
+    if self.remove(id).is_some() {
+      return;
+    }
+    if let Some((repository, Ok(mut release))) = self.retire(id) {
+      self.release_whole(repository, &mut release);
+    }
+  }
+
+  /// The members of `repository`'s lineage here, in id order.
+  pub fn lineage_members(&self, repository: RepositoryId) -> Vec<VolumeId> {
+    self
+      .members
+      .iter()
+      .filter(|(_, (of, _))| *of == repository)
+      .map(|(id, _)| *id)
+      .collect()
+  }
+
+  /// `repository`'s lineage taken out whole with its members (A-908), for another [`Greens`] to take
+  /// ([`Greens::put_lineage`]). `None` when there is none here, or a member of it is taken out or lent now.
+  pub fn take_lineage(&mut self, repository: RepositoryId) -> Option<TakenLineage> {
+    let members: Vec<(VolumeId, LineageGreen)> = self
+      .members
+      .iter()
+      .filter(|(_, (of, _))| *of == repository)
+      .map(|(id, (_, handle))| (*id, *handle))
+      .collect();
+    // A lend of any member is refused while one is taken out: the lineage is whole only then.
+    let (_, first) = members.first()?;
+    let lineage = self.lineages.get_mut(&repository)?;
+    if lineage.get_mut().with(*first, |_| ()).is_err() {
+      return None;
+    }
+    let lineage = self.lineages.remove(&repository)?.into_inner();
+    for (id, _) in &members {
+      self.members.remove(id);
+    }
+    Some(TakenLineage {
+      repository,
+      lineage,
+      members,
+    })
+  }
+
+  /// Puts a lineage another [`Greens`] gave up whole ([`Greens::take_lineage`]) here (A-908), its members with it.
+  /// Refused, handed back whole, when this one has a lineage of its repository or an engine of any of its members.
+  pub fn put_lineage(&mut self, taken: TakenLineage) -> Result<(), Box<TakenLineage>> {
+    if self.lineages.contains_key(&taken.repository)
+      || taken.members.iter().any(|(id, _)| self.contains_key(id))
+    {
+      return Err(Box::new(taken));
+    }
+    for (id, handle) in &taken.members {
+      self.members.insert(*id, (taken.repository, *handle));
+    }
+    self
+      .lineages
+      .insert(taken.repository, RefCell::new(taken.lineage));
+    Ok(())
   }
 
   /// Lends refused because a lineage was lent already: zero in every correct use (module docs).

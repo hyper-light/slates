@@ -1651,6 +1651,105 @@ async fn established_peer(endpoint: &mut Endpoint) -> Option<CertificateDer<'sta
   certificate
 }
 
+/// [`serve_peer_records`]' dispatch of one request `next`: a kind served on a task of its own, spawned on `forwards` (a
+/// forwarded verb, a takeover's live fetch, a large live message, a home exchange, a work route's question), so it holds
+/// no other request of the peer; any other kept for the loop to serve, one at a time.
+fn dispatched_request(
+  next: crate::forward_lane::Next,
+  forwards: &mut crate::forward_lane::ServedForwards,
+  (control, local, peer_anchor, seed): (u16, HostId, HostId, HostId),
+  enrolled: bool,
+) -> PeerRequestServed {
+  match next {
+    crate::forward_lane::Next::Forwarded { stream_id, reply } => {
+      PeerRequestServed::Spawned(stream_id, Some(reply))
+    }
+    crate::forward_lane::Next::Request {
+      stream_id,
+      kind,
+      request,
+    } if kind == FORWARD_STREAM && enrolled => {
+      let served = forwards.spawn(stream_id, async move {
+        injected_serve_delay().await;
+        verbs::injected_forward_silence(&request).await;
+        verbs::serve_forward(control, peer_anchor, &request).await
+      });
+      PeerRequestServed::Spawned(stream_id, served)
+    }
+    // A takeover's fetch of a live log is laid out in turns of this shard (g251), so it too runs on its own task: a
+    // long log's answer holds no other request of the peer.
+    crate::forward_lane::Next::Request {
+      stream_id,
+      kind,
+      request,
+    } if enrolled && is_live_fetch(kind, &request) => {
+      let peer_host = learned_host(peer_anchor, seed);
+      let served = forwards.spawn(stream_id, async move {
+        withheld_live_state().await;
+        crate::live_ship::serve_fetch(local, peer_host, request).await
+      });
+      PeerRequestServed::Spawned(stream_id, served)
+    }
+    // A large live message is taken in turns of its own (A-757 part 4): its entries' identities are hashed a slice a
+    // turn before they are taken, so it holds no other request of the peer and no poll of this shard long. The owner
+    // sends a holder's next message only once this one is answered, so its entries stay in order.
+    crate::forward_lane::Next::Request {
+      stream_id,
+      kind,
+      request,
+    } if enrolled && is_large_live_message(kind, &request) => {
+      let peer_host = learned_host(peer_anchor, seed);
+      let served = forwards.spawn(stream_id, async move {
+        let object = slates_db::live::object_of(&request);
+        let admission = crate::live_ship::admit_claim(control, local, peer_host, object).await;
+        match admission.refusal() {
+          Some(refusal) => refusal,
+          None => {
+            let batch = kind == slates_cluster::live::LIVE_ENTRIES_STREAM;
+            crate::live_ship::serve_entries_hashed(local, peer_host, batch, request).await
+          }
+        }
+      });
+      PeerRequestServed::Spawned(stream_id, served)
+    }
+    // A home exchange (A-724 piece 6) runs on its own task (A-907): its waits (a put's for its image's publication,
+    // A-727; a home's for its own install, A-902) held every other request of the peer, its configuration steps among
+    // them, which a home behind its sender was waiting for.
+    crate::forward_lane::Next::Request {
+      stream_id,
+      kind,
+      request,
+    } if kind == slates_cluster::homes::HOME_STREAM && enrolled => {
+      let peer_host = learned_host(peer_anchor, seed);
+      let served = forwards.spawn(stream_id, async move {
+        crate::vcs_store::homes::serve_remote(
+          (control, peer_host),
+          &request,
+          crate::daemon::LIVENESS_BUDGET_NS,
+        )
+        .await
+      });
+      PeerRequestServed::Spawned(stream_id, served)
+    }
+    // A work route's question (A-288) is answered on the green's shard, so it too runs on its own task.
+    crate::forward_lane::Next::Request {
+      stream_id,
+      kind,
+      request,
+    } if kind == crate::work_route::STREAM && enrolled => {
+      let served = forwards.spawn(stream_id, async move {
+        crate::work_route::serve(control, &request).await
+      });
+      PeerRequestServed::Spawned(stream_id, served)
+    }
+    crate::forward_lane::Next::Request {
+      stream_id,
+      kind,
+      request,
+    } => PeerRequestServed::Here(stream_id, kind, request),
+  }
+}
+
 /// The record serve side (§4.8 "records are sent to all candidates"; "Promotion and takeover"): complete
 /// the accepted session's handshake and loop answering the peer over this node's per-object holds — a
 /// **record** commit is accepted into the object's durable acceptor (this node backs the peer as a
@@ -1705,75 +1804,12 @@ async fn serve_peer_records(
     let Some(next) = next_or_end(&mut endpoint, &mut forwards).await else {
       return;
     };
-    let dispatched = match next {
-      crate::forward_lane::Next::Forwarded { stream_id, reply } => {
-        PeerRequestServed::Spawned(stream_id, Some(reply))
-      }
-      crate::forward_lane::Next::Request {
-        stream_id,
-        kind,
-        request,
-      } if kind == FORWARD_STREAM && enrolled => {
-        let served = forwards.spawn(stream_id, async move {
-          injected_serve_delay().await;
-          verbs::injected_forward_silence(&request).await;
-          verbs::serve_forward(control, peer_anchor, &request).await
-        });
-        PeerRequestServed::Spawned(stream_id, served)
-      }
-      // A takeover's fetch of a live log is laid out in turns of this shard (g251), so it too runs on its own task: a
-      // long log's answer holds no other request of the peer.
-      crate::forward_lane::Next::Request {
-        stream_id,
-        kind,
-        request,
-      } if enrolled && is_live_fetch(kind, &request) => {
-        let peer_host = learned_host(peer_anchor, seed);
-        let served = forwards.spawn(stream_id, async move {
-          withheld_live_state().await;
-          crate::live_ship::serve_fetch(local, peer_host, request).await
-        });
-        PeerRequestServed::Spawned(stream_id, served)
-      }
-      // A large live message is taken in turns of its own (A-757 part 4): its entries' identities are hashed a slice a
-      // turn before they are taken, so it holds no other request of the peer and no poll of this shard long. The owner
-      // sends a holder's next message only once this one is answered, so its entries stay in order.
-      crate::forward_lane::Next::Request {
-        stream_id,
-        kind,
-        request,
-      } if enrolled && is_large_live_message(kind, &request) => {
-        let peer_host = learned_host(peer_anchor, seed);
-        let served = forwards.spawn(stream_id, async move {
-          let object = slates_db::live::object_of(&request);
-          let admission = crate::live_ship::admit_claim(control, local, peer_host, object).await;
-          match admission.refusal() {
-            Some(refusal) => refusal,
-            None => {
-              let batch = kind == slates_cluster::live::LIVE_ENTRIES_STREAM;
-              crate::live_ship::serve_entries_hashed(local, peer_host, batch, request).await
-            }
-          }
-        });
-        PeerRequestServed::Spawned(stream_id, served)
-      }
-      // A work route's question (A-288) is answered on the green's shard, so it too runs on its own task.
-      crate::forward_lane::Next::Request {
-        stream_id,
-        kind,
-        request,
-      } if kind == crate::work_route::STREAM && enrolled => {
-        let served = forwards.spawn(stream_id, async move {
-          crate::work_route::serve(control, &request).await
-        });
-        PeerRequestServed::Spawned(stream_id, served)
-      }
-      crate::forward_lane::Next::Request {
-        stream_id,
-        kind,
-        request,
-      } => PeerRequestServed::Here(stream_id, kind, request),
-    };
+    let dispatched = dispatched_request(
+      next,
+      &mut forwards,
+      (control, local, peer_anchor, seed),
+      enrolled,
+    );
     let (stream_id, stream, request) = match dispatched {
       PeerRequestServed::Spawned(stream_id, served) => {
         if !replied(&mut endpoint, stream_id, served) {
@@ -1795,6 +1831,10 @@ async fn serve_peer_records(
         }
         if stream == slates_cluster::live::LIVE_STATE_STREAM {
           withheld_live_state().await;
+        }
+        if stream == crate::member_task::PLANE_EPOCH_STREAM || stream == crate::edges::EDGES_STREAM
+        {
+          withheld_member_exchange(stream).await;
         }
         match stream {
           crate::member_task::PLANE_EPOCH_STREAM => plane_secret
@@ -1887,6 +1927,20 @@ async fn serve_peer_records(
             crate::takeover::serve_ledger_prepare(s, local, peer_host, &request)
           })
           .unwrap_or_default(),
+          // A peer's version-control edges, held only where they name its authenticated anchor (A-925).
+          crate::edges::EDGES_STREAM => {
+            state::with_state(|s| crate::edges::serve_edges(s, peer_anchor, &request))
+              .unwrap_or_default()
+          }
+          // A current candidate reads a register's ledger it lacks (A-919).
+          crate::ledger_read::LEDGER_READ_STREAM => state::with_state(|s| {
+            let peer_host = s
+              .learned_members
+              .get(&peer_anchor)
+              .map_or(seed, |learned| learned.host);
+            crate::ledger_read::serve_ledger_read(s, local, peer_host, &request)
+          })
+          .unwrap_or_default(),
           // A moved volume's new owner asks its cohort by name (A-291).
           crate::moves::MOVE_STREAM => state::with_state(|s| {
             let peer_host = s
@@ -1896,16 +1950,6 @@ async fn serve_peer_records(
             crate::moves::serve_move_prepare(s, local, peer_host, &request)
           })
           .unwrap_or_default(),
-          // A window homed by its identity (A-724 piece 6, `slates_cluster::homes`): kept on this node's home shard
-          // for it, apart from the content plane's holds, and answered once its image is published.
-          slates_cluster::homes::HOME_STREAM => {
-            crate::vcs_store::homes::serve_remote(
-              control,
-              &request,
-              crate::daemon::LIVENESS_BUDGET_NS,
-            )
-            .await
-          }
           // A credential enrolled or revoked elsewhere in the region (A-764, `slates_cluster::credentials`): applied to
           // the partition its id routes to and answered whether it is held as asked.
           slates_cluster::credentials::CREDENTIAL_STREAM => {
@@ -1935,6 +1979,8 @@ async fn serve_peer_records(
           })
           .unwrap_or_default(),
           CONFIG_STREAM => state::with_state(|s| {
+            // A round passed through this node, a voter (A-912).
+            s.council_rounds.passed();
             serve_council(
               s,
               s.learned_members
@@ -2012,6 +2058,16 @@ async fn serve_peer_records(
     if served.is_err() {
       return;
     }
+  }
+}
+
+/// Test support: waits while a test withholds this node's answers to a peer member loop's exchange on `stream`, its
+/// plane epoch or its edges announcement (`Daemon::inject_member_exchange_withhold`, A-921 part 5;
+/// `ShardState::member_exchange_withheld`, never reachable from the wire).
+async fn withheld_member_exchange(stream: u64) {
+  while state::with_state(|state| state.member_exchange_withheld.contains(&stream)).unwrap_or(false)
+  {
+    crate::daemon::pace(HEARTBEAT_NS / POLL_PER_PERIOD).await;
   }
 }
 
@@ -2096,7 +2152,7 @@ pub(crate) fn accept_held_record(
     return Vec::new();
   }
   if let Err(error) = check_held_record(state, local, peer_host, record) {
-    count_record_refusal(state, &error);
+    count_record_refusal(state, record, &error);
     return encode_refusal(&error);
   }
   hold_checked_record(state, local, peer_host, record)
@@ -2110,7 +2166,7 @@ const RECORD_REFUSED_UNTRACKED: &str = "fleet.record.refused.untracked";
 /// Counts a held record this holder refused, by its register refusal kind (`fleet.record.refused.<kind>`), so a sender
 /// whose commit never places shows on the holder why: before these, a holder restarted warm refused a successor's
 /// adoption `ForeignGeneration` every period without a trace. Format: refusal names in the daemon's status report.
-fn count_record_refusal(state: &mut ShardState, error: &RegisterError) {
+pub(crate) fn count_record_refusal(state: &mut ShardState, record: &Record, error: &RegisterError) {
   let kind = match error {
     RegisterError::StaleEpoch { .. } => "fleet.record.refused.stale_epoch",
     RegisterError::ConfigurationStale { .. } => "fleet.record.refused.configuration_stale",
@@ -2119,8 +2175,60 @@ fn count_record_refusal(state: &mut ShardState, error: &RegisterError) {
     RegisterError::Unauthorized => "fleet.record.refused.unauthorized",
     RegisterError::ForeignGeneration { .. } => "fleet.record.refused.foreign_generation",
     RegisterError::ConflictingPosition => "fleet.record.refused.conflicting_position",
+    RegisterError::Behind { .. } => "fleet.record.refused.behind",
   };
   state.count(kind, 1);
+  note_unacknowledged(state, kind, record, Some(*error));
+}
+
+/// What a holder last answered with no acknowledgement of a record, by why (A-921's second mode; main 01a20182's order
+/// of 2026-11-26: which refusal, at what epoch and position): the record's object, position, epoch, generation and
+/// owner; the refusal, where a register refused it; and this holder's standing for the object then (its newest position
+/// held, at its epoch, its acceptor's authority) and its installed configuration's version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RefusedRecord {
+  /// The record's object.
+  pub(crate) object: ObjectId,
+  /// Its position.
+  pub(crate) sequence: u64,
+  /// Its epoch.
+  pub(crate) epoch: HostEpoch,
+  /// The configuration generation it names.
+  pub(crate) generation: u64,
+  /// Its owner.
+  pub(crate) owner: HostId,
+  /// The register's refusal, where one refused it; `None` for one accepted and not acknowledged.
+  pub(crate) error: Option<RegisterError>,
+  /// This holder's newest position of the object, at its epoch.
+  pub(crate) held: Option<(u64, HostEpoch)>,
+  /// This holder's acceptor's authority for the object.
+  pub(crate) authority: Option<Authority>,
+  /// This holder's installed configuration's version.
+  pub(crate) installed: u64,
+}
+
+/// Notes `record`, answered with no acknowledgement for `kind`, as this holder's last of that kind ([`RefusedRecord`]).
+fn note_unacknowledged(
+  state: &mut ShardState,
+  kind: &'static str,
+  record: &Record,
+  error: Option<RegisterError>,
+) {
+  let acceptor = state.holder_records.get(&record.object);
+  let refused = RefusedRecord {
+    object: record.object,
+    sequence: record.sequence,
+    epoch: record.epoch,
+    generation: record.generation,
+    owner: record.owner,
+    error,
+    held: acceptor
+      .and_then(|acceptor| acceptor.highest_accepted(record.object))
+      .map(|accepted| (accepted.sequence, accepted.epoch)),
+    authority: acceptor.map(Acceptor::authority),
+    installed: state.fleet.configuration().version,
+  };
+  state.last_record_refusals.insert(kind, refused);
 }
 
 /// The status count of held records accepted but not acknowledged because the shard's publish carrying them was
@@ -2147,9 +2255,9 @@ pub(crate) fn hold_checked_record(
     .holder_records
     .get(&record.object)
     .and_then(|acceptor| acceptor.value_at(record.object, record.sequence))
-    .is_some_and(|held| held != record.value.as_slice());
+    .is_some_and(|held| crate::merge_service::replaces(held, &record.value));
   let accepted = match state.holder_records.get_mut(&record.object) {
-    Some(acceptor) => acceptor.accept(record),
+    Some(acceptor) => acceptor.accept_merged(record, &crate::merge_service::joined_floors),
     None => {
       // The object's first record: the acceptor exists only once it has **accepted** one. A refused first
       // record — this holder has not yet installed the generation the record names (the owner installed the
@@ -2200,12 +2308,14 @@ pub(crate) fn hold_checked_record(
           // publish answers no acknowledgement, and the record rides the next publish that commits.
           if crate::verbs::publish_shard(state).is_err() {
             state.count(RECORD_UNPUBLISHED, 1);
+            note_unacknowledged(state, RECORD_UNPUBLISHED, record, None);
             return Vec::new();
           }
           ack.encode()
         }
         Err(error) => {
           state.count(RECORD_REFUSED_UNTRACKED, 1);
+          note_unacknowledged(state, RECORD_REFUSED_UNTRACKED, record, None);
           encode_refusal(&error)
         }
       }
@@ -2214,7 +2324,7 @@ pub(crate) fn hold_checked_record(
     // version, so a stale sender refreshes and retries); every other refusal is an empty reply the sender
     // counts as no acknowledgement ([`encode_refusal`]).
     Err(error) => {
-      count_record_refusal(state, &error);
+      count_record_refusal(state, record, &error);
       encode_refusal(&error)
     }
   }
@@ -2227,8 +2337,9 @@ pub(crate) fn hold_checked_record(
 /// ([`crate::tombstone::on_held`]).
 fn after_held_record(state: &mut ShardState, record: &Record) {
   // A state log's part is a ledger position of a repository's own state: nothing to compact, no content to judge, and
-  // never a tombstone (A-636 part 2b).
+  // never a tombstone (A-636 part 2b). A names-log part's lineage memberships are noted for the greens' replicas (A-908).
   if let RegisterClass::State(_) = record.object.class() {
+    crate::merge_service::note_names_part(state, &record.value);
     return;
   }
   if crate::catalog::is_single_value(&record.value)
@@ -2461,7 +2572,9 @@ pub(crate) fn check_held_record(
     });
   }
   match state.holder_records.get(&record.object) {
-    Some(acceptor) => acceptor.check(record),
+    // A merge record re-derived with other floors joins the one held, never refused as another (A-921's second mode
+    // (2), `merge_service::joined_floors`).
+    Some(acceptor) => acceptor.check_merged(record, &crate::merge_service::joined_floors),
     None => Acceptor::new(
       local,
       Authority {
@@ -2624,8 +2737,26 @@ fn owed_state_log_parts(
   local: HostId,
 ) -> Vec<Head> {
   let mut heads = Vec::new();
+  // Test support (A-915, A-927): held from every candidate, or from one.
+  let held_from = match state.state_log_ship_held {
+    crate::state::StateLogShipHold::Shipped => None,
+    crate::state::StateLogShipHold::Held => return heads,
+    crate::state::StateLogShipHold::HeldFrom(peer) => Some(peer),
+  };
   for (register, parts, acked) in state.state_logs.owed() {
-    let placement = config.place(register);
+    let mut placement = config.place(register);
+    if let Some(peer) = held_from {
+      placement.candidates.retain(|candidate| *candidate != peer);
+    }
+    // Written at the greater of the host's epoch and the epoch the log was adopted under, as `owed_record` writes a
+    // head: a successor's holders fenced the dead owner's logs at the takeover's epoch, and refused every part this
+    // node wrote at its own lower one `StaleEpoch`, so no push to a repository taken over ever committed (A-894's
+    // takeover test: the names log at 3, acknowledged by none, 19 refusals).
+    let epoch = state
+      .placed_heads
+      .get(&register)
+      .map_or(config.host_epoch, |head| head.epoch)
+      .max(config.host_epoch);
     for (sequence, value) in parts {
       let holding: Vec<HostId> = placement
         .candidates
@@ -2647,7 +2778,7 @@ fn owed_state_log_parts(
           owner: local,
           object: register,
           sequence: *sequence,
-          epoch: config.host_epoch,
+          epoch,
           generation: config.version,
           value: value.clone(),
         },
@@ -2766,16 +2897,28 @@ pub(crate) fn owed_work_catalog(
     .map(OwedCatalog)
 }
 
+/// The owner's hold of a record it commits (A-919): the commit takes it once, before it sends anything
+/// (`slates_cluster::OwnerHold`), borrowing the control shard's acceptor for that call alone. Whether it held it; never
+/// where the record plane has not begun (no hold yet).
+pub(crate) fn owner_hold() -> impl FnOnce(&Record) -> bool {
+  |record: &Record| with_owner_hold(|hold| hold.accept_own(record).is_ok()).unwrap_or(false)
+}
+
+/// Runs `f` over this node's own hold (`ShardState::owner_hold`, A-919) on the shard it is called on, borrowed for that
+/// call alone; `None` where there is none (another shard, or before the record plane began).
+pub(crate) fn with_owner_hold<T>(f: impl FnOnce(&mut Acceptor) -> T) -> Option<T> {
+  state::with_state(|s| s.owner_hold.as_mut().map(f)).flatten()
+}
+
 /// Ships an owed catalog register as the period's head shipment does ([`ship_head`]): to every candidate still missing
 /// it, committed at `f + 1`, its placement recorded on its owner shard.
 pub(crate) async fn ship_owed_catalog(
   origin: u16,
-  owner_acceptor: &mut Acceptor,
   local: HostId,
   catalog: &OwedCatalog,
   budget: CommitBudget,
 ) -> HeadShipped {
-  ship_head(origin, owner_acceptor, local, &catalog.0, budget).await
+  ship_head(origin, local, &catalog.0, budget).await
 }
 
 /// What shipping a head did ([`ship_head`]): the dispatch whose stragglers are still in flight, when anything was sent,
@@ -5033,6 +5176,8 @@ async fn adopt_and_serve(
   in_flight: &mut Vec<Dispatch>,
 ) {
   in_flight.extend(crate::takeover::drive_takeovers(local, budget).await);
+  // A register's ledger this node lacks the prefix of, read from its cohort (A-919).
+  in_flight.extend(crate::ledger_read::drive_ledger_reads(local, budget).await);
   // Each volume the configuration moved to this node: phase one over its recorded cohort, adoption, then its seal and
   // the report that it is adopted (A-291).
   crate::moves::drive_adoptions(origin, local, budget, in_flight).await;
@@ -5059,11 +5204,25 @@ async fn materialize_adopted_objects(
   rebuild_adopted_repositories(origin).await;
 }
 
+std::thread_local! {
+  /// Test support (A-727 (d1a-3)): while set on the control shard, no adopted repository is rebuilt, so a test orders a
+  /// resolution pass before a rebuild ([`hold_repository_rebuilds`]).
+  static REBUILDS_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test support (A-727 (d1a-3)): holds every rebuild of an adopted repository on this control shard while `held`.
+pub(crate) fn hold_repository_rebuilds(held: bool) {
+  REBUILDS_HELD.with(|rebuilds| rebuilds.set(held));
+}
+
 /// Rebuilds each repository this node took over once its logs and greens are in (A-636 part 2c-2,
 /// [`crate::takeover::repositories_ready`]), on the shard its id routes to ([`crate::takeover::rebuild_repository`]):
 /// one that stands there, or that the database refused (logged and counted there), is pending no more; one whose
 /// partition has no shard here, or whose shard does not answer within the period, is attempted again next period.
 async fn rebuild_adopted_repositories(origin: u16) {
+  if REBUILDS_HELD.with(std::cell::Cell::get) {
+    return;
+  }
   let ready: Vec<(crate::takeover::ReadyRepository, Option<u16>)> = state::with_state(|s| {
     crate::takeover::repositories_ready(s)
       .into_iter()
@@ -5088,6 +5247,14 @@ async fn rebuild_adopted_repositories(origin: u16) {
     .await;
     if answered.is_some() {
       state::with_state(|s| s.pending_repositories.remove(&object));
+    }
+    // Rebuilt: the answer its attempts' holds wait for exists now, so the region owes them a resolution pass (A-727
+    // (d1a-3), main 01a20182's ruling of 2026-11-24 01:36).
+    if answered == Some(true) {
+      state::with_state(|s| {
+        let members = s.fleet.members().to_vec();
+        crate::vcs_store::homes::rebuilt(object.0, (s.fleet.host(), &members));
+      });
     }
   }
 }
@@ -5460,7 +5627,10 @@ async fn materialize_green(
 /// installed after. The green is then no longer pending.
 async fn served_already(origin: u16, (object, target): (ObjectId, u16)) -> bool {
   let replica_gone = state::with_state(|s| {
-    !s.merge.replicas.contains_key(&object) && !s.merge.seeding.contains(&object)
+    !s.merge
+      .replicas
+      .contains_key(&crate::merge_service::replica_key(object))
+      && !s.merge.seeding.contains(&object)
   })
   .unwrap_or(false);
   if !replica_gone {
@@ -5580,9 +5750,22 @@ fn handed_green(
   };
   // Version 0's inputs manifest, as the ledger names it: what the adoption records of the origin.
   let origin = crate::merge_origin::ledger_value(state, object, 0).map(|zero| zero.inputs);
-  let (Some(origin), Some(engine)) = (origin, crate::green_adopt::take_engine(state, object))
-  else {
+  let Some(origin) = origin else {
     return Err(GreenWait::Chain);
+  };
+  // A lineage's member waits, as one whose replica is building, until every member of its lineage is at its adopted
+  // version (A-908, `green_adopt::take_engine`): no attempt is spent on it.
+  let Some(engine) = crate::green_adopt::take_engine(state, object) else {
+    let member = state
+      .merge
+      .replicas
+      .lineage_of(&crate::merge_service::replica_key(object))
+      .is_some();
+    return Err(if member {
+      GreenWait::Building
+    } else {
+      GreenWait::Chain
+    });
   };
   Ok(crate::green_adopt::AdoptedGreen {
     name: adopted.name.clone(),
@@ -5656,10 +5839,12 @@ const CATCH_UP_FETCHED: &str = "merge.catch_up.fetched";
 /// a refusal name in the daemon's status report.
 const CATCH_UP_UNSPAWNED: &str = "merge.catch_up.unspawned";
 
-/// Fetches by identity from `sender`, a merge record's owner, the inputs of the versions of the green `object` this holder's
-/// ledger holds without them (`unheld`, each version and manifest, lowest first), its replica behind that ledger (A-412,
-/// `merge_service::catch_up`): a takeover committed those versions again here through the register path, which carries no
-/// inputs. Each is staged as placed for its version, so the retention rule keeps it by that version's ledger position
+/// Fetches by identity from `sender`, a merge record's owner, and the green's other current candidates, hedged across
+/// them, the inputs of the versions of the green `object` this holder's ledger holds without them (`unheld`, each version
+/// and manifest, lowest first), its replica behind that ledger (A-412, `merge_service::catch_up`): a takeover committed
+/// those versions again here through the register path, which carries no inputs. A candidate a death brought in, which
+/// read the green's chain from its cohort (A-918 B), lacks every version's inputs, and the owner holds none below its
+/// floor (its checkpoint or adoption): the cohort that answered the read holds them (A-244), so it is asked too. Each is staged as placed for its version, so the retention rule keeps it by that version's ledger position
 /// ([`fetch_manifest_into_hold`]); the record's next shipment finds them held and advances the replica. One fetch a green
 /// at a time (`MergeShardState::catching_up`), in a detached task of this shard, each manifest within one live exchange's
 /// budget; it ends at the first manifest not fetched, and the next shipment begins another.
@@ -5673,10 +5858,23 @@ pub(crate) fn fetch_ledger_inputs(
     return;
   }
   state.count(CATCH_UP_BEGUN, 1);
+  // The sender first, then the green's other candidates: bounded by the placement's candidates.
+  let local = state.fleet.host();
+  let holders: Vec<HostId> = std::iter::once(sender)
+    .chain(
+      state
+        .fleet
+        .configuration()
+        .place(object)
+        .candidates
+        .into_iter()
+        .filter(|host| *host != sender && *host != local),
+    )
+    .collect();
   let fetching = async move {
     let budget = live_budget();
     for (version, manifest) in unheld {
-      if !fetch_manifest_into_hold(object, &[sender], move |_| version, manifest, budget).await {
+      if !fetch_manifest_into_hold(object, &holders, move |_| version, manifest, budget).await {
         break;
       }
       count_refusal(CATCH_UP_FETCHED);
@@ -8960,6 +9158,7 @@ async fn drive_council_replication(
   let sessions = take_sessions("fleet.lent_to.drive_council_replication", |host| {
     others.contains(&host)
   });
+  count_council_sessions_lent(others, &sessions);
   if sessions.is_empty() {
     return;
   }
@@ -9011,6 +9210,8 @@ async fn drive_council_replication(
     LateReplies::Council,
   ));
   return_sessions(recovered);
+  // A round passed through this node, the leader (A-912): what a put's sender asks a home behind it again after.
+  let _ = state::with_state(|s| s.council_rounds.passed());
 }
 
 /// The consensus group a drive step addresses (§4.8 mechanism 2): the regional council or the root group.
@@ -10545,7 +10746,7 @@ pub(crate) struct Fanned {
   holding_generation: u64,
   /// The failover delay each other shard last received from the beat's own fan ([`fan_failover`], A-574). Bounded by
   /// the daemon's shards.
-  failover: std::collections::BTreeMap<u16, u64>,
+  failover: std::collections::BTreeMap<u16, (u64, u64)>,
 }
 
 impl Fanned {
@@ -10561,24 +10762,27 @@ impl Fanned {
   /// as its routing names it, else the green's creator): a change since the last fanned list is a new generation. An
   /// unchanged list, a period's usual case, is compared in place and copies nothing.
   fn observe_holding(&mut self, state: &ShardState) {
-    let now = state.merge.replicas.keys().map(|object| {
-      (
-        *object,
-        state
-          .fleet
-          .object_owner(*object)
-          .unwrap_or_else(|| object.creator()),
-      )
-    });
+    let now = || {
+      state.merge.replicas.keys().map(|green| {
+        let object = ObjectId(green.bytes);
+        (
+          object,
+          state
+            .fleet
+            .object_owner(object)
+            .unwrap_or_else(|| object.creator()),
+        )
+      })
+    };
     if self
       .holding
       .iter()
       .map(|(object, owner)| (*object, *owner))
-      .eq(now.clone())
+      .eq(now())
     {
       return;
     }
-    self.holding = now.collect();
+    self.holding = now().collect();
     self.holding_generation = self.holding_generation.saturating_add(1);
   }
 
@@ -10613,13 +10817,13 @@ impl Fanned {
 
   /// The failover delay `shard` is owed: `failover_ns`, the control shard's, when it is not what the shard last received
   /// ([`fan_failover`], A-574).
-  fn failover_owed(&self, failover_ns: u64, shard: u16) -> Option<u64> {
-    (self.failover.get(&shard) != Some(&failover_ns)).then_some(failover_ns)
+  fn failover_owed(&self, failover: (u64, u64), shard: u16) -> Option<(u64, u64)> {
+    (self.failover.get(&shard) != Some(&failover)).then_some(failover)
   }
 
-  /// Records that `shard`'s channel accepted a failover delay of `failover_ns`.
-  fn record_failover(&mut self, shard: u16, failover_ns: u64) {
-    self.failover.insert(shard, failover_ns);
+  /// Records that `shard`'s channel accepted a failover delay and a homing window of `failover`.
+  fn record_failover(&mut self, shard: u16, failover: (u64, u64)) {
+    self.failover.insert(shard, failover);
   }
 }
 
@@ -10734,26 +10938,30 @@ pub(crate) const FAILOVER_FAN_REFUSED: &str = "fleet.failover_fan.refused";
 /// shards read the delay their boot set, for good.
 pub(crate) fn fan_failover() {
   let Some((origin, owed)) = state::with_state(|s| {
-    let owed: Vec<(u16, u64)> = s
+    let owed: Vec<(u16, (u64, u64))> = s
       .shards
       .iter()
       .copied()
       .filter(|shard| *shard != s.shard)
       .filter_map(|shard| {
         s.fanned
-          .failover_owed(s.failover_ns, shard)
-          .map(|failover_ns| (shard, failover_ns))
+          .failover_owed((s.failover_ns, s.homing_window_ns), shard)
+          .map(|failover| (shard, failover))
       })
       .collect();
     (s.shard, owed)
   }) else {
     return;
   };
-  for (shard, failover_ns) in owed {
-    match run_on(origin, shard, move |s| s.failover_ns = failover_ns) {
+  for (shard, failover) in owed {
+    let (failover_ns, homing_window_ns) = failover;
+    match run_on(origin, shard, move |s| {
+      s.failover_ns = failover_ns;
+      s.homing_window_ns = homing_window_ns;
+    }) {
       Ok(()) => {
         let _ = state::with_state_counted(|s| {
-          s.fanned.record_failover(shard, failover_ns);
+          s.fanned.record_failover(shard, failover);
           count_refusal_in(s, FAILOVER_FAN_SENT);
         });
       }
@@ -10780,7 +10988,111 @@ fn refresh_failover(state: &mut ShardState) {
     .and_then(|plane| plane.detection(now_ns));
   let timing = state.council_timing;
   state.failover.refresh(detection, &timing, HEARTBEAT_NS);
+  // A death taken over since the last period: its silence to the install, learned (A-914).
+  crate::takeover::note_takeover_installs(state);
+  // The recent periods' window: the failover delay's worth of the fleet's periods (A-914), what one recovery spans.
+  let window = usize::try_from(takeover_attempts(state.failover_ns)).unwrap_or(usize::MAX);
+  state.failover.set_recent_window(window);
+  if let Some(plane) = state.plane.plane.as_mut() {
+    plane.set_recent_window(window);
+  }
+  state.homing_window_ns = homing_window(state).get();
+  note_homing_window_source(state);
   publish_failover(state);
+}
+
+/// Test support (A-914): waits out this node's injected period stretch (`Daemon::inject_period_stretch`) once a
+/// coordinator period, as a loaded host's periods run late; nothing in production. The detector is not stretched: its
+/// loop takes one datagram a turn, so a sleep there starves its probes' answers, not a period. A sleep the runtime could
+/// not time is passed over.
+pub(crate) async fn stretched_period() {
+  let stretch = state::with_state(|s| s.period_stretch_ns).unwrap_or(0);
+  if stretch > 0 {
+    let _ = futures::sleep(stretch).await;
+  }
+}
+
+/// Logs the homing window's source once as it changes (A-914): the failover estimate's terms before this node measured
+/// a death's silence to its takeover install, the learned tail of those after; counted
+/// [`HOMING_WINDOW_LEARNED`] while learned.
+fn note_homing_window_source(state: &mut ShardState) {
+  let learned = state.failover.silence_tail().is_some();
+  if learned == state.homing_window_learned {
+    return;
+  }
+  state.homing_window_learned = learned;
+  slates_machine::log_line!(
+    "slates-server: a push's homing window now from {}: {} ns",
+    if learned {
+      "the learned silence to a takeover install"
+    } else {
+      "the failover estimate's detection and confirmation"
+    },
+    state.homing_window_ns
+  );
+  if learned {
+    state.count(HOMING_WINDOW_LEARNED, 1);
+  }
+}
+
+/// Counter: a push's homing window turned to the learned silence to a takeover install (A-914). Format: a counter name.
+pub(crate) const HOMING_WINDOW_LEARNED: &str = "fleet.homing_window.learned";
+
+/// The window a push's homing in the region must outlast for a member's death not to refuse it (A-912, main 01a20182's
+/// ruling of 2026-11-24): the failover estimate's detection and confirmation (A-363: the detector's periods to condemn a
+/// silent member, and the council's to confirm it), then the configuration changes one death makes, each a council
+/// round of the coordinator's measured period. A home that died stays ranked until the configuration drops it, and only
+/// then is a window homed again among the homes ranked without it (`vcs_store::homes::home_in_region`).
+pub(crate) fn homing_window(state: &ShardState) -> slates_machine::Derived<u64> {
+  let estimate = state.failover.estimate();
+  // Learned once this node measured a death (A-914): the tail of its silences to their takeover installs, the real
+  // thing; before, the estimate's detection and confirmation.
+  let condemned = state.failover.silence_tail().map_or_else(
+    || {
+      estimate
+        .detection
+        .map_or(0, |term| term.ns)
+        .saturating_add(estimate.confirmation.map_or(0, |term| term.ns))
+    },
+    |learned| learned.ns,
+  );
+  let members = u64::try_from(state.fleet.members().len()).unwrap_or(u64::MAX);
+  let period = state
+    .failover
+    .period_tail_ns()
+    .unwrap_or(HEARTBEAT_NS)
+    .max(HEARTBEAT_NS);
+  slates_machine::derived!(
+    condemned.saturating_add(takeover_steps(members).saturating_mul(period)),
+    "(learned silence to a takeover install, else detection + confirmation) + (2 + 2 (members − 1)) × coordinator period",
+    [
+      "a death's silence to its takeover install, learned (A-914)",
+      "failover detection (A-363)",
+      "failover confirmation (A-363)",
+      "members",
+      "coordinator period, measured (A-363)"
+    ]
+  )
+}
+
+/// The configuration changes one death makes at a council of `members` (A-912): the takeover, each survivor's settlement
+/// of the neighbourhood the takeover fixed and its confirmation of its share, and the council's seat of its voters
+/// without the dead. Derived: `2 + 2 (members − 1)`; measured 6 at three members (TakeOver, Settle, Settle, Confirm,
+/// Confirm, Seat: versions 7 to 12, A-912's timeline).
+pub(crate) fn takeover_steps(members: u64) -> u64 {
+  members
+    .saturating_sub(1)
+    .saturating_mul(2)
+    .saturating_add(2)
+}
+
+/// The budget a push's homing in the region runs within (A-912): the live commit's own deadline ([`live_budget`]), or
+/// this shard's homing window ([`homing_window`], fanned from the control shard) where that is longer; past it the push is
+/// refused `retry`, typed, as before.
+pub(crate) fn homing_budget() -> CommitBudget {
+  let live = live_budget();
+  let window = state::with_state(|s| s.homing_window_ns).unwrap_or(0);
+  CommitBudget::hard(live.max_deadline_ns().max(window), live.poll_interval_ns)
 }
 
 /// Reads this node's supervision for the beat (A-574): the widest window the watchdog judges this daemon's shards by
@@ -10837,7 +11149,10 @@ async fn run_record_plane(local: HostId) {
   let Some(authority) = owner_authority(local) else {
     return;
   };
-  let mut owner_acceptor = Acceptor::new(local, authority);
+  // The owner's own hold, in the control shard's state from here (A-919): a ledger read answers from it.
+  let _ = state::with_state(|s| s.owner_hold = Some(Acceptor::new(local, authority)));
+  // The home passes' lane (A-912): a child of this task, so it ends with it.
+  let mut home_passes = HomePassLane::default();
   // This shard (the control shard) holds the peer sessions and coordinates; every shard owns volumes, so
   // each period reaches every owner shard for its seals and heads (`xshard`).
   let (origin, shards) = state::with_state(|s| (s.shard, s.shards.clone())).unwrap_or_default();
@@ -10870,6 +11185,8 @@ async fn run_record_plane(local: HostId) {
     // replies from peers, so the round must outlast the farthest one's round trip ([`consensus_budget`]).
     // On one host every path is inside a heartbeat and this is the budget it always was (R8).
     let budget = consensus_budget(slowest_path_tail_ns());
+    // Test support (A-914): a period stretched as a loaded host's are (`Daemon::inject_period_stretch`).
+    stretched_period().await;
     // Drive the configuration authority first — an election or a replication heartbeat over the transport —
     // then the records under the configuration it maintains.
     drive_config_council(local, budget, &mut council_timer, &mut in_flight).await;
@@ -10884,35 +11201,19 @@ async fn run_record_plane(local: HostId) {
       &shards,
       local,
       budget,
-      &mut owner_acceptor,
+      &mut home_passes,
       &mut in_flight,
     )
     .await;
     for shard in shards.iter().copied() {
-      run_record_period(
-        origin,
-        shard,
-        local,
-        budget,
-        &mut owner_acceptor,
-        &mut in_flight,
-      )
-      .await;
+      run_record_period(origin, shard, local, budget, &mut in_flight).await;
     }
     // Drive each takeover this node owes a confirmation of: one batched phase-one round per retired host
     // across its recovery neighbourhoods, adopting each object once its cohorts have promised and confirming
     // the share once done (§4.8 "Promotion and takeover"; the takeover module). The holds and the rounds are
     // this node's (they arrive over this shard's sessions), so this runs here.
     adopt_and_serve(origin, local, budget, &mut in_flight).await;
-    pace_running_merges(
-      origin,
-      &shards,
-      local,
-      budget,
-      &mut owner_acceptor,
-      &mut in_flight,
-    )
-    .await;
+    pace_running_merges(origin, &shards, local, budget, &mut in_flight).await;
   }
 }
 
@@ -10929,7 +11230,6 @@ async fn pace_running_merges(
   shards: &[u16],
   local: HostId,
   budget: CommitBudget,
-  owner_acceptor: &mut Acceptor,
   in_flight: &mut Vec<Dispatch>,
 ) {
   let period_ends = slates_rt::futures::now_ns().saturating_add(HEARTBEAT_NS);
@@ -10942,15 +11242,7 @@ async fn pace_running_merges(
       Ok(Some(())) => {
         in_flight.retain_mut(|dispatch| !dispatch.settle());
         for shard in shards.iter().copied() {
-          crate::merge_service::run_merge_period(
-            origin,
-            shard,
-            local,
-            budget,
-            owner_acceptor,
-            in_flight,
-          )
-          .await;
+          crate::merge_service::run_merge_period(origin, shard, local, budget, in_flight).await;
         }
       }
       Ok(None) => return,
@@ -10963,6 +11255,212 @@ async fn pace_running_merges(
   }
 }
 
+/// The council's rounds that passed through this node (A-912): on the leader, each replication round it drove; on a voter,
+/// each council message it served. A put's sender whose home answered [`slates_cluster::homes::HomeOutcome::Behind`]
+/// asks that home again once a round has passed here ([`CouncilRound`]): the round that carries the configuration the
+/// home lacks, whose append reached it on the record session the put had given back. An event, never a timer.
+#[derive(Default)]
+pub(crate) struct CouncilRounds {
+  /// The rounds passed so far, a count a waiter compares.
+  passed: u64,
+  /// The next waiter's token.
+  next_token: u64,
+  /// The tasks waiting for the next round, by token, each woken and dropped at it.
+  /// Derived: at most one a region exchange this shard runs, each holding one registration (`CouncilRound`).
+  waiters: std::collections::BTreeMap<u64, std::task::Waker>,
+  /// Each voter whose record session the leader's last replication round found out on another plane's loan, with that
+  /// loan's session and borrower ([`count_council_sessions_lent`]): what tells a loan held across a round from one that
+  /// merely overlapped it. Derived: at most one a council voter.
+  lent_at_last_round: std::collections::BTreeMap<
+    HostId,
+    (
+      Option<slates_transport::endpoint::ConnectionId>,
+      &'static str,
+    ),
+  >,
+}
+
+impl CouncilRounds {
+  /// Notes a round passed, waking every waiter.
+  pub(crate) fn passed(&mut self) {
+    self.passed = self.passed.wrapping_add(1);
+    for (_, waker) in std::mem::take(&mut self.waiters) {
+      waker.wake();
+    }
+  }
+
+  /// The rounds passed so far.
+  pub(crate) fn count(&self) -> u64 {
+    self.passed
+  }
+}
+
+/// A wait for the council's next round to pass through this node after `seen` rounds ([`CouncilRounds`]): ready `true`
+/// once one has, `false` off a shard; dropped, it takes its registration away, so none outlives it.
+pub(crate) struct CouncilRound {
+  /// The rounds counted when the wait began.
+  pub(crate) seen: u64,
+  /// This wait's registration, once made.
+  pub(crate) token: Option<u64>,
+}
+
+impl std::future::Future for CouncilRound {
+  type Output = bool;
+
+  fn poll(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<bool> {
+    let this = self.get_mut();
+    state::with_state(|s| {
+      let rounds = &mut s.council_rounds;
+      if rounds.passed != this.seen {
+        if let Some(token) = this.token.take() {
+          rounds.waiters.remove(&token);
+        }
+        return std::task::Poll::Ready(true);
+      }
+      let token = *this.token.get_or_insert_with(|| {
+        rounds.next_token = rounds.next_token.wrapping_add(1);
+        rounds.next_token
+      });
+      rounds.waiters.insert(token, cx.waker().clone());
+      std::task::Poll::Pending
+    })
+    .unwrap_or(std::task::Poll::Ready(false))
+  }
+}
+
+impl Drop for CouncilRound {
+  fn drop(&mut self) {
+    if let Some(token) = self.token.take() {
+      let _ = state::with_state(|s| s.council_rounds.waiters.remove(&token));
+    }
+  }
+}
+
+/// Counts each council voter whose record session the leader found out on the same loan to another plane at two of its
+/// replication rounds in a row (A-912): a loan held across a council round, the breach of A-902's invariant (no exchange
+/// holds a peer's record session across a wait that needs the council's next round), a bug signal. A loan seen at one
+/// round alone overlapped it, as any exchange's brief round may; a session out on the council's own earlier round (a
+/// voter gone silent) is the council's. Moving at all after A-912 makes a council session of its own per peer (GAPS) a
+/// piece.
+fn count_council_sessions_lent(others: &[HostId], taken: &[(HostId, Endpoint)]) {
+  let _ = state::with_state(|s| {
+    let mut lent_now = std::collections::BTreeMap::new();
+    for host in others {
+      if taken.iter().any(|(taken, _)| taken == host) {
+        continue;
+      }
+      let Some(link) = s.record_sessions.get(host) else {
+        continue;
+      };
+      if let (None, Some(borrower)) = (&link.endpoint, link.lent_to)
+        && borrower != "fleet.lent_to.drive_council_replication"
+      {
+        lent_now.insert(*host, (link.borrowed, borrower));
+      }
+    }
+    let held = lent_now
+      .iter()
+      .filter(|(host, loan)| s.council_rounds.lent_at_last_round.get(*host) == Some(*loan))
+      .count();
+    s.council_rounds.lent_at_last_round = lent_now;
+    if held > 0 {
+      s.count(
+        COUNCIL_SESSION_LENT,
+        u64::try_from(held).unwrap_or(u64::MAX),
+      );
+    }
+  });
+}
+
+/// Counter: a council voter's record session found out on the same loan to another plane at two of the leader's
+/// replication rounds in a row (A-912): held across a council round, a bug signal. Format: a counter name.
+pub(crate) const COUNCIL_SESSION_LENT: &str = "fleet.council.session_lent";
+
+/// The coordinator's home passes on a lane of their own (A-912): `vcs_store::homes::heal_region`, `resolve_ended`,
+/// `announce_rebuilt` and `credentials::heal_region`, in that order, as one child task of the record-plane coordinator,
+/// at most one in flight. The coordinator drives the configuration council in the same task as its period's passes, and
+/// it had awaited these inline: at a new configuration its heal offered a window to a home still behind it, which holds
+/// the put until it installs that configuration (A-902), and the install needs the coordinator's next council append, so
+/// neither moved until the put's budget ran out (A-908 part 4's fleet scene with a holder stopped: `heal_region` took
+/// 1.0 s and 2.0 s, no council round between, the home installing 15 to 85 ms after; a push in that second refused
+/// `retry`). Now each period begins a pass where none is in flight and goes on; the pass tells its end on a channel, and
+/// the coordinator joins it at its next period. The lane's task is the coordinator's child, so it ends with the
+/// coordinator, and a lane dropped with a pass in flight cancels it: never fire-and-forget.
+#[derive(Default)]
+struct HomePassLane {
+  /// The pass in flight: its task and the channel it tells its end on, with the nanoseconds it took.
+  running: Option<(slates_rt::TaskId, slates_rt::sync::ChannelReceiver<u64>)>,
+}
+
+impl HomePassLane {
+  /// One period: a pass that told its end is joined, then the next begins where none is in flight. Awaits no home
+  /// exchange: the join is of a task already ended.
+  async fn drive(&mut self, origin: u16, shards: &[u16], budget: CommitBudget) {
+    if let Some((task, ended)) = self.running.as_mut() {
+      let told = match ended.try_recv() {
+        Ok(None) => {
+          count_refusal(HOME_PASS_IN_FLIGHT);
+          return;
+        }
+        Ok(Some(took_ns)) => Some(took_ns),
+        // Its sender gone untold: the task ended without telling (cancelled with the shard's state).
+        Err(_) => None,
+      };
+      let task = *task;
+      self.running = None;
+      let _ = slates_rt::futures::join(task).await;
+      if let Some(took_ns) = told {
+        let _ = state::with_state(|s| s.count_max(HOME_PASS_LONGEST_NS, took_ns));
+      }
+    }
+    let Ok((tell, ended)) = slates_rt::sync::channel(1) else {
+      count_refusal(HOME_PASS_UNSPAWNED);
+      return;
+    };
+    let shards = shards.to_vec();
+    let spawned = slates_rt::futures::spawn_child(async move {
+      let began = futures::now_ns();
+      crate::vcs_store::homes::heal_region(origin, &shards, budget).await;
+      // The holds an attempt a crash left, once its process ended (A-727 (d1a-3)): resolved by the repository's
+      // holder, where a death, a new process, this node's start or a new configuration owes it.
+      crate::vcs_store::homes::resolve_ended(origin, &shards, budget).await;
+      // A repository rebuilt here is told to the other members until each answers (A-727 (d1a-3)).
+      crate::vcs_store::homes::announce_rebuilt(origin, &shards, budget).await;
+      // Credentials as fleet state (A-764): at a new configuration, every credential this node holds offered to every
+      // other member (`credentials::heal_region`).
+      crate::credentials::heal_region(origin, &shards, budget).await;
+      // The channel holds this one message, so a send fails only when the lane is gone, which then reads nothing.
+      let _ = tell.try_send(futures::now_ns().saturating_sub(began));
+    });
+    match spawned {
+      Ok(task) => self.running = Some((task, ended)),
+      Err(_) => {
+        count_refusal(HOME_PASS_UNSPAWNED);
+      }
+    }
+  }
+}
+
+impl Drop for HomePassLane {
+  fn drop(&mut self) {
+    if let Some((task, _)) = self.running.take() {
+      let _ = slates_rt::futures::cancel(task);
+    }
+  }
+}
+
+/// Counter: a coordinator period whose home passes were still in flight, so it went on without them (A-912): the
+/// council's rounds no longer wait on a home exchange. Format: a counter name.
+pub(crate) const HOME_PASS_IN_FLIGHT: &str = "fleet.home_passes.in_flight";
+/// Counter: the longest one pass of the home passes took, nanoseconds (A-912). Format: a counter name.
+pub(crate) const HOME_PASS_LONGEST_NS: &str = "fleet.home_passes.longest_ns";
+/// Counter: a pass of the home passes not begun, its task or channel refused (A-912); begun again the next period.
+/// Format: a counter name.
+pub(crate) const HOME_PASS_UNSPAWNED: &str = "fleet.home_passes.unspawned";
+
 /// One period of following the council's configuration on the coordinator (§4.8, D-14): install what the
 /// council has agreed into this node's placement view — taking over any object whose owner it retired —, fan
 /// the committed configurations to every other shard, report this node's neighbourhood change placed once it
@@ -10972,7 +11470,7 @@ async fn follow_configuration(
   shards: &[u16],
   local: HostId,
   budget: CommitBudget,
-  owner_acceptor: &mut Acceptor,
+  home_passes: &mut HomePassLane,
   in_flight: &mut Vec<Dispatch>,
 ) {
   // Install the configuration the council has agreed into this node's placement view, and take over any
@@ -10988,15 +11486,11 @@ async fn follow_configuration(
   // period so a dispatch a full control channel refused self-heals; the receiving install/adopt are
   // version-gated, so an unchanged configuration is a no-op there (see `fan_configs_to_shards`).
   fan_configs_to_shards(origin, shards);
-  // Windows homed by identity in the region (A-724 piece 6): at a new configuration, offered to their homes and let go
-  // here once every home holds them, a turn a period (`vcs_store::homes::heal_region`).
-  crate::vcs_store::homes::heal_region(origin, shards, budget).await;
-  // Credentials as fleet state (A-764): at a new configuration, every credential this node holds offered to every other
-  // member, so one that joined or came back with nothing holds what the region holds (`credentials::heal_region`).
-  crate::credentials::heal_region(origin, shards, budget).await;
+  // The home passes (heal, resolve, announce, credentials) run on their own lane, never awaited here (A-912).
+  home_passes.drive(origin, shards, budget).await;
   // Planned moves (A-291): each move this node's shards began is reported until the switch, routed to its new owner
   // from then on, and released once adopted; a destroyed moved volume's exception is reported forgotten.
-  crate::moves::drive_outgoing(origin, local, owner_acceptor, budget, in_flight).await;
+  crate::moves::drive_outgoing(origin, local, budget, in_flight).await;
   crate::moves::report_forgotten(local, budget, in_flight).await;
   // Report this node's neighbourhood change placed once every shard holds all it owns at `f + 1` of each
   // cohort of its current placement, so the council retires the old set (§4.8 "Neighbourhood changes").
@@ -11007,7 +11501,7 @@ async fn follow_configuration(
   // this, no head provisioned after a membership change could ever place. Never refused: the version only
   // advances, and `install_authority` accepts an equal-or-higher generation.
   if let Some(authority) = owner_authority(local) {
-    let _ = owner_acceptor.install_authority(authority);
+    let _ = with_owner_hold(|hold| hold.install_authority(authority));
   }
 }
 
@@ -11062,7 +11556,6 @@ async fn run_record_period(
   shard: u16,
   local: HostId,
   budget: CommitBudget,
-  owner_acceptor: &mut Acceptor,
   in_flight: &mut Vec<Dispatch>,
 ) {
   // Advance the shard's seals one bounded slice each and put the completed archives' content to their
@@ -11076,18 +11569,17 @@ async fn run_record_period(
     crate::mirror::ship(origin, shard, local, budget, in_flight).await;
   }
   deliver_pairs(origin, shard, local, budget).await;
-  ship_shard_heads(origin, shard, local, budget, owner_acceptor, in_flight).await;
+  ship_shard_heads(origin, shard, local, budget, in_flight).await;
   // Live volumes' entries a holder still lacks (A-200): writes ship at their barrier; this catches up a lost message or
   // a holder that was away.
   crate::live_ship::period(origin, shard).await;
   // Record durably each seal whose content and head have both placed.
   crate::xshard::run_on_counted(origin, shard, record_placed_seals);
   crate::xshard::run_on_counted(origin, shard, record_mirrored_seals);
-  retire_shard_tombstones(origin, shard, local, owner_acceptor).await;
+  retire_shard_tombstones(origin, shard, local).await;
   // The greens' merge records (§4.16 "Commit"): each green's lowest pending version — its inputs put
   // while unplaced, its record shipped in order once they are.
-  crate::merge_service::run_merge_period(origin, shard, local, budget, owner_acceptor, in_flight)
-    .await;
+  crate::merge_service::run_merge_period(origin, shard, local, budget, in_flight).await;
 }
 
 /// Delivers `shard`'s pair key to each host of its neighbourhood it has not yet delivered one to in this daemon's life
@@ -11538,6 +12030,11 @@ const PAIR_SERVED: &str = "fleet.seal.pair_served";
 /// Counter: a pair key delivery too short for its partition and key id, answered empty.
 const PAIR_MALFORMED: &str = "fleet.seal.pair_malformed";
 
+/// Counter: a record-plane pass whose state-log parts waited, since the shard's publication carrying them was refused
+/// (A-921's second mode: a part ships only once its owner's image carries it). Format: a counter name in the daemon's
+/// status report.
+const STATE_LOG_PARTS_UNPUBLISHED: &str = "fleet.state_log.parts_unpublished";
+
 /// Ships each of `shard`'s unplaced heads — catalogs, heads and tombstones — to all its candidate holders at
 /// once, committed at `f + 1`.
 async fn ship_shard_heads(
@@ -11545,7 +12042,6 @@ async fn ship_shard_heads(
   shard: u16,
   local: HostId,
   budget: CommitBudget,
-  owner_acceptor: &mut Acceptor,
   in_flight: &mut Vec<Dispatch>,
 ) {
   let work = call_within(
@@ -11554,17 +12050,34 @@ async fn ship_shard_heads(
     move |s| {
       // The state logs' records the partition handed on since the last pass become parts owed (A-636 part 2b).
       crate::state_log::take_made(s);
-      unplaced_heads(s, local)
+      // Persisted before shipped (A-921's second mode): a part a candidate acknowledges is owed again after this node's
+      // warm restart only where its shard's image carries it, so a part not yet carried is published first, as a holder
+      // publishes before it acknowledges. Refused, the state logs' parts wait for the next pass, counted.
+      // Held back past `state_log::held_back_bound` passes, the repositories' next changes are refused with the
+      // publication's refusal (`state_log::admit`).
+      let published = if s.state_logs.holds_unpublished() {
+        crate::verbs::publish_shard(s).map(|_| ())
+      } else {
+        Ok(())
+      };
+      let mut heads = unplaced_heads(s, local);
+      match published {
+        Ok(()) => s.state_logs.carried(),
+        Err(refused) => {
+          s.count(STATE_LOG_PARTS_UNPUBLISHED, 1);
+          s.state_logs
+            .held_back(crate::error::refusal_of_vfs(&refused));
+          heads.retain(|head| !matches!(head.object.class(), RegisterClass::State(_)));
+        }
+      }
+      heads
     },
     HEARTBEAT_NS,
   )
   .await
   .unwrap_or_default();
   for head in work {
-    if let Some(dispatch) = ship_head(origin, owner_acceptor, local, &head, budget)
-      .await
-      .dispatch
-    {
+    if let Some(dispatch) = ship_head(origin, local, &head, budget).await.dispatch {
       in_flight.push(dispatch);
     }
   }
@@ -11572,12 +12085,7 @@ async fn ship_shard_heads(
 
 /// Retires each destroyed volume's tombstone on `shard` that every candidate holds (AUD-29-43); the owner's
 /// acceptor forgets the volume's and its catalog's registers with it.
-async fn retire_shard_tombstones(
-  origin: u16,
-  shard: u16,
-  local: HostId,
-  owner_acceptor: &mut Acceptor,
-) {
+async fn retire_shard_tombstones(origin: u16, shard: u16, local: HostId) {
   let retired = call_within(
     origin,
     shard,
@@ -11587,8 +12095,10 @@ async fn retire_shard_tombstones(
   .await
   .unwrap_or_default();
   for object in retired {
-    owner_acceptor.forget_object(object);
-    owner_acceptor.forget_object(object.catalog());
+    with_owner_hold(|hold| {
+      hold.forget_object(object);
+      hold.forget_object(object.catalog());
+    });
     // A destroyed volume this node owned under a moved-object exception: the exception goes with it (A-291).
     let _ = state::with_state_counted(|s| crate::moves::note_destroyed(s, object, local));
     // The routing forgets the volume too, as a holder's does when it accepts the retirement (`tombstone::on_held`).
@@ -11620,13 +12130,7 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// an earlier round, a later round re-shipping to a straggler is short of quorum on its own — `commit_record`
 /// counts only its own round — and discarding its acknowledgements re-shipped that straggler forever at
 /// `f > 1`. Returns the dispatch to settle, or `None` if no holder could be reached this period.
-async fn ship_head(
-  origin: u16,
-  owner_acceptor: &mut Acceptor,
-  local: HostId,
-  head: &Head,
-  budget: CommitBudget,
-) -> HeadShipped {
+async fn ship_head(origin: u16, local: HostId, head: &Head, budget: CommitBudget) -> HeadShipped {
   let holders = take_sessions("fleet.lent_to.ship_head", |host| {
     head.shape.candidates.contains(&host) && !head.acked.contains(&host)
   });
@@ -11651,7 +12155,7 @@ async fn ship_head(
   let taken: Vec<HostId> = holders.iter().map(|(host, _)| *host).collect();
   let committed = commit_record(
     local,
-    owner_acceptor,
+    owner_hold(),
     &head.shape,
     &head.record,
     head.quorum,
@@ -11696,7 +12200,7 @@ async fn ship_head(
   };
   // The owner's own acceptor keeps a single-value register at its newest position only (AUD-29-43).
   if crate::catalog::is_single_value(&head.record.value) {
-    owner_acceptor.compact_below(head.object, head.record.sequence);
+    with_owner_hold(|hold| hold.compact_below(head.object, head.record.sequence));
   }
   // The placement is the owner shard's fact: record it there.
   let (object, sequence, epoch) = (head.object, head.record.sequence, head.record.epoch);
@@ -11856,8 +12360,9 @@ fn record_acks_in(
   // A live volume's writes wait for its head's placement as well as their own durability (A-200): answer those it was
   // the last thing they waited for.
   crate::live_ship::resolve(state, object.0);
-  // A destroy is answered once its tombstone is placed (`live_ship::defer_destroy`).
-  crate::live_ship::resolve_destroys(state, object.0);
+  // A destroy is answered once its tombstone is placed, and a repository's creation once its record is (A-894;
+  // `live_ship::defer_until_placed`).
+  crate::live_ship::resolve_placed(state, object.0);
   // A live shipper waits for its holders' catalog to be placed before it ships (A-240).
   crate::live_ship::catalog_placed(state, object);
 }
@@ -12080,6 +12585,109 @@ pub(crate) fn return_sessions(sessions: Vec<(HostId, Endpoint)>) {
       s.count(SESSION_WAIT_RETURNED, woken);
     }
   });
+}
+
+/// Format: the status count of a straggler's session put back on its link after its round had stopped (A-907): settled
+/// by its caller ([`settled_stragglers`]) or handed to the orphan hook ([`orphaned_session`]).
+pub(crate) const STRAGGLER_RETURNED: &str = "fleet.stragglers.returned";
+/// Format: the status count of a straggler's link dropped to be dialed afresh, its request unanswered at its deadline
+/// (A-907).
+pub(crate) const STRAGGLER_REDIALED: &str = "fleet.stragglers.redialed";
+/// Format: the status count of an exchange's reply with no round trip (a deadline, a transport error), settled as no
+/// answer ([`settle_replies`], A-914).
+pub(crate) const REPLY_NO_ROUND_TRIP: &str = "fleet.replies.no_round_trip";
+
+/// A broadcast's stragglers settled by their caller (A-907): waited for within their dispatch's deadline
+/// (`Stragglers::settle`, woken by each report), each answered one's session put back on its link and its reply given
+/// back, each unanswered one's link dropped to be dialed afresh ([`settle_late`]). On the control shard, where the links
+/// live. What did not report (a task off a shard cannot wait) goes to the orphan hook as the stragglers drop.
+pub(crate) async fn settled_stragglers(
+  mut stragglers: slates_cluster::Stragglers,
+) -> Vec<(HostId, Vec<u8>)> {
+  let (late, _) = stragglers.settle().await;
+  settle_late(late)
+}
+
+/// Puts late stragglers where they belong, on the control shard (A-907), as [`settle_replies`] does, counting the
+/// sessions given back. The answered replies.
+pub(crate) fn settle_late(late: Vec<(HostId, TimedReply, Endpoint)>) -> Vec<(HostId, Vec<u8>)> {
+  let (answers, returned) = settle_replies(late);
+  let _ = state::with_state(|s| {
+    s.count(
+      STRAGGLER_RETURNED,
+      u64::try_from(returned).unwrap_or(u64::MAX),
+    );
+  });
+  answers
+}
+
+/// Settles an exchange's replies on the control shard, timely or late, by whether each peer answered (A-907, A-914):
+/// one with a round trip (`TimedReply::round_trip_ns`, Karn's rule: a reply that came back, however empty) is an answer,
+/// its session given back on its link ([`return_sessions`]); one without (a deadline, a transport error, its stream
+/// broken mid-exchange) is no answer, and its link, still out on loan, is dropped to be dialed afresh. Its empty bytes
+/// are never read as a reply. The answered replies, and how many sessions went back. Before (A-914), a home's put whose
+/// stream broke as the home died was read empty, so undecodable, and taken for a member of another home wire version,
+/// which ends a homing at once (A-727 (d1a)): a914's second push refused `retry` 2 s into its 18 s budget.
+pub(crate) fn settle_replies(
+  replies: Vec<(HostId, TimedReply, Endpoint)>,
+) -> (Vec<(HostId, Vec<u8>)>, usize) {
+  let mut answers = Vec::new();
+  let mut sessions = Vec::new();
+  let mut lost = Vec::new();
+  for (host, reply, endpoint) in replies {
+    if reply.round_trip_ns.is_none() {
+      lost.push(host);
+      continue;
+    }
+    answers.push((host, reply.bytes));
+    sessions.push((host, endpoint));
+  }
+  let returned = sessions.len();
+  let _ = state::with_state(|s| {
+    s.count(
+      REPLY_NO_ROUND_TRIP,
+      u64::try_from(lost.len()).unwrap_or(u64::MAX),
+    );
+    redial_lent(s, &lost);
+  });
+  return_sessions(sessions);
+  (answers, returned)
+}
+
+/// Drops the links of `hosts` still out on loan (their session gone with a straggler), so each link task dials afresh,
+/// and wakes the borrowers waiting for them; a link holding a session again is left alone. Counted (A-907).
+fn redial_lent(s: &mut ShardState, hosts: &[HostId]) {
+  for host in hosts {
+    if s
+      .record_sessions
+      .get(host)
+      .is_some_and(|link| link.endpoint.is_none())
+    {
+      s.record_sessions.remove(host);
+      s.count(STRAGGLER_REDIALED, 1);
+    }
+    sessions_changed(s, *host);
+  }
+}
+
+/// The daemon's orphan hook (A-907, `slates_cluster::on_orphaned_session`): a dispatch's session whose stragglers were
+/// dropped before it reported. On the control shard it is settled as a caller settles one ([`settle_late`]); elsewhere
+/// only its link is dropped there to be dialed afresh (the session is dropped here, never carried across shards), and
+/// off any shard nothing can be reached.
+pub(crate) fn orphaned_session(host: HostId, reply: TimedReply, endpoint: Endpoint) {
+  let Some((shard, control)) = state::with_state(|s| (s.shard, s.shards.first().copied())) else {
+    return;
+  };
+  match control {
+    Some(control) if control == shard => {
+      let _ = settle_late(vec![(host, reply, endpoint)]);
+    }
+    Some(control) => {
+      drop(endpoint);
+      crate::xshard::run_on_counted(shard, control, move |s| redial_lent(s, &[host]));
+    }
+    None => {}
+  }
 }
 
 /// Forwards a request to one peer over its record session and returns the reply bytes (§4.8 "Lookup" — a verb
@@ -12341,7 +12949,7 @@ mod request_kind_tests {
   /// took none of it (2026-11-17, g230).
   #[test]
   fn every_request_kind_the_record_session_dispatches_is_its_own() {
-    let kinds: [(&str, u64); 28] = [
+    let kinds: [(&str, u64); 30] = [
       ("record", slates_cluster::RECORD_STREAM),
       (
         "content offer",
@@ -12379,6 +12987,8 @@ mod request_kind_tests {
       ("ledger promote", slates_cluster::LEDGER_PROMOTE_STREAM),
       ("takeover ledger", crate::takeover::TAKEOVER_LEDGER_STREAM),
       ("move", crate::moves::MOVE_STREAM),
+      ("ledger read", crate::ledger_read::LEDGER_READ_STREAM),
+      ("edges", crate::edges::EDGES_STREAM),
     ];
     let mut shared = Vec::new();
     for (at, (name, kind)) in kinds.iter().enumerate() {
@@ -13500,22 +14110,23 @@ mod tests {
     });
   }
 
-  /// A-363, A-574. Do: ask what a shard is owed of the failover delay before any fan, record it delivered, move the
-  /// control shard's delay by a period, record that, and ask the configuration fan what the shard is owed. Expect the
-  /// delay owed at first; nothing once delivered; the moved delay owed; nothing once that is delivered; and no
-  /// configuration fan owed for a moved delay alone: every shard's waits read the control shard's estimate, sent only
-  /// when it moves, by the beat's own fan on every node, laptop or fleet.
+  /// A-363, A-574, A-912. Do: ask what a shard is owed of the failover delay and the homing window before any fan, record
+  /// it delivered, move the control shard's delay by a period, record that, move its homing window alone, and ask the
+  /// configuration fan what the shard is owed. Expect the pair owed at first; nothing once delivered; the moved delay
+  /// owed; the moved window owed alone too; nothing once delivered; and no configuration fan owed for either: every
+  /// shard's waits read the control shard's estimate, sent only when it moves.
   #[test]
   fn a_shard_is_fanned_the_failover_delay_when_it_moves() {
     crate::daemon::audit_on_shard(|s| {
+      let pair = |s: &ShardState| (s.failover_ns, s.homing_window_ns);
       assert_eq!(
-        s.fanned.failover_owed(s.failover_ns, OTHER_SHARD),
-        Some(s.failover_ns),
+        s.fanned.failover_owed(pair(s), OTHER_SHARD),
+        Some(pair(s)),
         "the first fan carries the delay"
       );
-      s.fanned.record_failover(OTHER_SHARD, s.failover_ns);
+      s.fanned.record_failover(OTHER_SHARD, pair(s));
       assert_eq!(
-        s.fanned.failover_owed(s.failover_ns, OTHER_SHARD),
+        s.fanned.failover_owed(pair(s), OTHER_SHARD),
         None,
         "nothing moved"
       );
@@ -13524,17 +14135,24 @@ mod tests {
       s.fanned.record(OTHER_SHARD, configuration.delivered());
       s.failover_ns = s.failover_ns.saturating_add(HEARTBEAT_NS);
       assert_eq!(
-        s.fanned.failover_owed(s.failover_ns, OTHER_SHARD),
-        Some(s.failover_ns),
+        s.fanned.failover_owed(pair(s), OTHER_SHARD),
+        Some(pair(s)),
         "the moved delay is owed"
       );
       assert!(
         s.fanned.owed(s, OTHER_SHARD).is_none(),
         "the configuration fan does not carry it"
       );
-      s.fanned.record_failover(OTHER_SHARD, s.failover_ns);
+      s.fanned.record_failover(OTHER_SHARD, pair(s));
+      s.homing_window_ns = s.homing_window_ns.saturating_add(HEARTBEAT_NS);
       assert_eq!(
-        s.fanned.failover_owed(s.failover_ns, OTHER_SHARD),
+        s.fanned.failover_owed(pair(s), OTHER_SHARD),
+        Some(pair(s)),
+        "a moved homing window is owed alone"
+      );
+      s.fanned.record_failover(OTHER_SHARD, pair(s));
+      assert_eq!(
+        s.fanned.failover_owed(pair(s), OTHER_SHARD),
         None,
         "delivered"
       );
@@ -13549,9 +14167,10 @@ mod tests {
   fn a_replica_taken_reaches_the_other_shards_with_its_owner_once() {
     crate::daemon::audit_on_shard(|s| {
       let green = ObjectId::new(HostId(7), 1);
-      s.merge
-        .replicas
-        .insert(green, slates_merge::engine::Green::new());
+      s.merge.replicas.insert(
+        crate::merge_service::replica_key(green),
+        slates_merge::engine::Green::new(),
+      );
       let mut fanned = std::mem::take(&mut s.fanned);
       fanned.observe_holding(s);
       s.fanned = fanned;
@@ -13680,45 +14299,34 @@ mod state_log_tests {
     }
   }
 
-  /// A repository `name` made on `state`'s shard with its default branch `main`, and a branch `topic` of it: its id.
-  fn repository_and_branch(state: &mut ShardState, name: &str) -> RepositoryId {
-    let created = crate::test_store::create(
-      state,
-      &owner(),
-      RequestBody::CreateRepository {
-        name: name.to_owned(),
-        tool: VcsTool::Git,
-        format: ObjectFormat::Sha1,
-        default_branch: "main".to_owned(),
-        green: None,
-      },
-    );
-    assert!(
-      matches!(created, ReplyBody::GreenCreated { .. }),
-      "{created:?}"
-    );
-    let branched = crate::verbs::dispatch(
-      state,
-      1,
-      &owner(),
-      RequestBody::CreateBranch {
-        repository: name.to_owned(),
-        name: "topic".to_owned(),
-        from: "main".to_owned(),
-        version: None,
-      },
-    );
+  /// `step` on the running shard's state.
+  fn on<T>(step: impl FnOnce(&mut ShardState) -> T) -> T {
+    crate::state::with_state(step).expect("the shard's state")
+  }
+
+  /// A repository `name` made on the running shard with its default branch `main`, as a client's creation is made, the
+  /// task awaiting its record (`test_store::created`), and a branch `topic` of it: its id.
+  async fn repository_and_branch(name: &str) -> RepositoryId {
+    let (repo, _) =
+      crate::test_store::created(&owner(), (name, VcsTool::Git, ObjectFormat::Sha1, "main")).await;
+    let branched = on(|state| {
+      crate::verbs::dispatch(
+        state,
+        1,
+        &owner(),
+        RequestBody::CreateBranch {
+          repository: name.to_owned(),
+          name: "topic".to_owned(),
+          from: "main".to_owned(),
+          version: None,
+        },
+      )
+    });
     assert!(
       matches!(branched, ReplyBody::GreenCreated { .. }),
       "{branched:?}"
     );
-    state
-      .db
-      .partition()
-      .repositories()
-      .repository_named(name)
-      .map(|record| record.id)
-      .unwrap()
+    repo
   }
 
   /// A-636 part 2b. Do: on an owner shard in a region of three at `f = 1`, create a repository and a branch of it, ask
@@ -13730,68 +14338,70 @@ mod state_log_tests {
   /// hold it, the second still owed to both; and no acknowledgement of a part kept as a head's placement.
   #[test]
   fn an_owners_state_log_records_are_owed_to_the_repositorys_candidates_in_order() {
-    crate::test_store::audit_on_stored_shard("fleet-state-log", |state| {
-      let (local, [b, c]) = region_of_three(state);
-      let repo = repository_and_branch(state, "shipped");
-      crate::state_log::take_made(state);
-      let register = LogName::State {
-        repository: repo,
-        log: StateLog::Names,
-      }
-      .register();
-      let config = state.fleet.configuration().clone();
-      let owed = super::owed_state_log_parts(state, &config, local);
-      let candidates = config.place(ObjectId(repo.bytes)).candidates;
-      assert_eq!(candidates.len(), 3, "{candidates:?}");
-      let parts: Vec<(ObjectId, u64, u64, Vec<HostId>)> = owed
-        .iter()
-        .map(|head| {
-          let part = crate::state_log::record_of(&head.record.value).unwrap();
-          assert_eq!(head.shape.candidates, candidates);
-          assert_eq!(
-            head.record.sequence, part.to,
-            "a part sits at the position it leaves"
-          );
-          (head.object, part.from, part.to, head.acked.clone())
-        })
-        .collect();
-      assert_eq!(
-        parts,
-        vec![(register, 0, 2, Vec::new()), (register, 2, 4, Vec::new())]
-      );
-      let placement = Placement {
-        acked: vec![local, b],
-        ..config.place(register)
-      };
-      super::record_acks_in(state, register, 2, FIRST_EPOCH, placement.clone());
-      let owed = super::owed_state_log_parts(state, &config, local);
-      let holding = |acked: &[HostId]| {
-        let mut acked = acked.to_vec();
-        acked.sort_unstable();
-        acked
-      };
-      assert_eq!(
-        owed
+    crate::test_store::run_on_stored_shard(|| async move {
+      let (local, [b, c]) = on(region_of_three);
+      let repo = repository_and_branch("shipped").await;
+      on(move |state| {
+        crate::state_log::take_made(state);
+        let register = LogName::State {
+          repository: repo,
+          log: StateLog::Names,
+        }
+        .register();
+        let config = state.fleet.configuration().clone();
+        let owed = super::owed_state_log_parts(state, &config, local);
+        let candidates = config.place(ObjectId(repo.bytes)).candidates;
+        assert_eq!(candidates.len(), 3, "{candidates:?}");
+        let parts: Vec<(ObjectId, u64, u64, Vec<HostId>)> = owed
           .iter()
-          .map(|head| (head.record.sequence, holding(&head.acked)))
-          .collect::<Vec<_>>(),
-        vec![(2, holding(&[local, b])), (4, Vec::new())],
-        "the owner's own hold and b's"
-      );
-      let placement = Placement {
-        acked: vec![c],
-        ..placement
-      };
-      super::record_acks_in(state, register, 2, FIRST_EPOCH, placement);
-      let owed = super::owed_state_log_parts(state, &config, local);
-      assert_eq!(
-        owed
-          .iter()
-          .map(|head| head.record.sequence)
-          .collect::<Vec<_>>(),
-        vec![4]
-      );
-      assert!(!state.placed_heads.contains_key(&register));
+          .map(|head| {
+            let part = crate::state_log::record_of(&head.record.value).unwrap();
+            assert_eq!(head.shape.candidates, candidates);
+            assert_eq!(
+              head.record.sequence, part.to,
+              "a part sits at the position it leaves"
+            );
+            (head.object, part.from, part.to, head.acked.clone())
+          })
+          .collect();
+        assert_eq!(
+          parts,
+          vec![(register, 0, 2, Vec::new()), (register, 2, 4, Vec::new())]
+        );
+        let placement = Placement {
+          acked: vec![local, b],
+          ..config.place(register)
+        };
+        super::record_acks_in(state, register, 2, FIRST_EPOCH, placement.clone());
+        let owed = super::owed_state_log_parts(state, &config, local);
+        let holding = |acked: &[HostId]| {
+          let mut acked = acked.to_vec();
+          acked.sort_unstable();
+          acked
+        };
+        assert_eq!(
+          owed
+            .iter()
+            .map(|head| (head.record.sequence, holding(&head.acked)))
+            .collect::<Vec<_>>(),
+          vec![(2, holding(&[local, b])), (4, Vec::new())],
+          "the owner's own hold and b's"
+        );
+        let placement = Placement {
+          acked: vec![c],
+          ..placement
+        };
+        super::record_acks_in(state, register, 2, FIRST_EPOCH, placement);
+        let owed = super::owed_state_log_parts(state, &config, local);
+        assert_eq!(
+          owed
+            .iter()
+            .map(|head| head.record.sequence)
+            .collect::<Vec<_>>(),
+          vec![4]
+        );
+        assert!(!state.placed_heads.contains_key(&register));
+      });
     });
   }
 
@@ -13803,66 +14413,68 @@ mod state_log_tests {
   /// the retire, the record owed again at 6 to both.
   #[test]
   fn an_owners_repository_record_is_owed_to_its_familys_candidates_at_each_change() {
-    crate::test_store::audit_on_stored_shard("fleet-state-log", |state| {
-      let (local, [b, c]) = region_of_three(state);
-      let repo = repository_and_branch(state, "recorded");
-      let object = ObjectId(repo.bytes);
-      let config = state.fleet.configuration().clone();
-      let owed_now = |state: &ShardState| {
-        super::owed_repositories(state, &config, local)
+    crate::test_store::run_on_stored_shard(|| async move {
+      let (local, [b, c]) = on(region_of_three);
+      let repo = repository_and_branch("recorded").await;
+      on(move |state| {
+        let object = ObjectId(repo.bytes);
+        let config = state.fleet.configuration().clone();
+        let owed_now = |state: &ShardState| {
+          super::owed_repositories(state, &config, local)
+            .into_iter()
+            .map(|head| {
+              (
+                head.object,
+                head.record.sequence,
+                head.shape.candidates,
+                head.record.value,
+              )
+            })
+            .collect::<Vec<_>>()
+        };
+        let record = state
+          .db
+          .partition()
+          .repositories()
+          .repository(repo)
+          .cloned()
+          .unwrap();
+        let candidates = config.place(object).candidates;
+        assert_eq!(
+          owed_now(state),
+          vec![(
+            object,
+            5,
+            candidates.clone(),
+            crate::catalog::repository_value(&record)
+          )]
+        );
+        assert_eq!(
+          crate::catalog::repository_of(&crate::catalog::repository_value(&record)),
+          Some(record)
+        );
+        let placement = Placement {
+          acked: vec![local, b, c],
+          ..config.place(object)
+        };
+        super::record_acks_in(state, object, 5, FIRST_EPOCH, placement);
+        assert_eq!(owed_now(state), Vec::new());
+        let retired = crate::verbs::dispatch(
+          state,
+          1,
+          &owner(),
+          RequestBody::RetireBranch {
+            repository: "recorded".to_owned(),
+            name: "topic".to_owned(),
+          },
+        );
+        assert!(matches!(retired, ReplyBody::Acknowledged), "{retired:?}");
+        let again: Vec<(u64, Vec<HostId>)> = owed_now(state)
           .into_iter()
-          .map(|head| {
-            (
-              head.object,
-              head.record.sequence,
-              head.shape.candidates,
-              head.record.value,
-            )
-          })
-          .collect::<Vec<_>>()
-      };
-      let record = state
-        .db
-        .partition()
-        .repositories()
-        .repository(repo)
-        .cloned()
-        .unwrap();
-      let candidates = config.place(object).candidates;
-      assert_eq!(
-        owed_now(state),
-        vec![(
-          object,
-          5,
-          candidates.clone(),
-          crate::catalog::repository_value(&record)
-        )]
-      );
-      assert_eq!(
-        crate::catalog::repository_of(&crate::catalog::repository_value(&record)),
-        Some(record)
-      );
-      let placement = Placement {
-        acked: vec![local, b, c],
-        ..config.place(object)
-      };
-      super::record_acks_in(state, object, 5, FIRST_EPOCH, placement);
-      assert_eq!(owed_now(state), Vec::new());
-      let retired = crate::verbs::dispatch(
-        state,
-        1,
-        &owner(),
-        RequestBody::RetireBranch {
-          repository: "recorded".to_owned(),
-          name: "topic".to_owned(),
-        },
-      );
-      assert!(matches!(retired, ReplyBody::Acknowledged), "{retired:?}");
-      let again: Vec<(u64, Vec<HostId>)> = owed_now(state)
-        .into_iter()
-        .map(|(_, sequence, candidates, _)| (sequence, candidates))
-        .collect();
-      assert_eq!(again, vec![(6, candidates)]);
+          .map(|(_, sequence, candidates, _)| (sequence, candidates))
+          .collect();
+        assert_eq!(again, vec![(6, candidates)]);
+      });
     });
   }
 
@@ -13877,7 +14489,9 @@ mod state_log_tests {
       log: StateLog::Names,
       from,
       to,
-      identity: [u8::try_from(to).unwrap(); 32],
+      identity: slates_db::catalog::OperationIdentity {
+        digest: [u8::try_from(to).unwrap(); 32],
+      },
       spans: vec![LogSpan { log, from, to }],
       changes: (from..to)
         .map(|position| LoggedChange::Named {
@@ -13888,6 +14502,63 @@ mod state_log_tests {
         })
         .collect(),
     }
+  }
+
+  /// A-919 (main 01a20182's rulings of 2026-11-25). Do: on a holder in a region of three at `f = 1` that holds none of a
+  /// repository's names log (a candidate a death brought in), receive the owner's part from 2 to 3; then the first, 0
+  /// to 2; then the part from 3 to 5, past what it holds. Expect each part past its copy refused typed, `Behind` with the
+  /// newest position held (none, then 2), counted `behind`, where it answered nothing before; the first acknowledged.
+  #[test]
+  fn a_holder_answers_a_state_log_part_past_its_copy_behind_with_the_position_it_holds() {
+    let replies = crate::daemon::audit_on_shard(|state| {
+      let (local, [owner, _]) = region_of_three(state);
+      let repo = RepositoryId {
+        bytes: ObjectId::new(owner, 6).0,
+      };
+      let register = LogName::State {
+        repository: repo,
+        log: StateLog::Names,
+      }
+      .register();
+      let generation = state.fleet.configuration().version;
+      let shipped = |part: &StateLogRecord| Record {
+        owner,
+        object: register,
+        sequence: part.to,
+        epoch: FIRST_EPOCH,
+        generation,
+        value: crate::state_log::value_of(part),
+      };
+      let replies: Vec<Vec<u8>> = [(2, 3), (0, 2), (3, 5)]
+        .into_iter()
+        .map(|span| {
+          super::accept_held_record(state, local, owner, &shipped(&names_part(repo, span)))
+        })
+        .collect();
+      (
+        replies,
+        state.refusals.get("fleet.record.refused.behind").copied(),
+      )
+    });
+    let decoded: Vec<_> = replies
+      .0
+      .iter()
+      .map(|reply| slates_db::register::decode_refusal(reply))
+      .collect();
+    assert_eq!(
+      decoded,
+      vec![
+        Some(slates_db::register::Refusal::Behind { held: None }),
+        None,
+        Some(slates_db::register::Refusal::Behind { held: Some(2) }),
+      ],
+      "{replies:?}"
+    );
+    assert!(
+      Ack::decode(&replies.0[1]).is_ok(),
+      "the first part acknowledged"
+    );
+    assert_eq!(replies.1, Some(2), "each counted");
   }
 
   /// A-636 part 2b. Do: on a holder in a region of three at `f = 1`, receive from a repository's owner its names log's
@@ -14046,7 +14717,9 @@ mod state_log_tests {
         log: StateLog::Names,
         from,
         to,
-        identity: [u8::try_from(to).unwrap_or(u8::MAX); 32],
+        identity: slates_db::catalog::OperationIdentity {
+          digest: [u8::try_from(to).unwrap_or(u8::MAX); 32],
+        },
         spans: std::iter::once(LogSpan {
           log: names,
           from,

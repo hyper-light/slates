@@ -140,6 +140,86 @@ fn read_in_steps(work: &mut Increment, plane: &Plane, slice: u64) -> u64 {
   steps
 }
 
+/// A work creating each of `files`, every file's bytes its object's named run, in order.
+fn named_creates(files: &[(String, Identity)]) -> Increment {
+  let journal: Vec<VolumeOp> = files
+    .iter()
+    .flat_map(|(path, object)| {
+      [
+        VolumeOp::Create { path: path.clone() },
+        VolumeOp::Extend {
+          path: path.clone(),
+          at: 0,
+          len: object.len,
+        },
+      ]
+    })
+    .collect();
+  let (doc, _) = compose_volume_planned(&Base::of_files(Vec::new()), &journal).unwrap();
+  let mut work = Increment {
+    id: [8; 32],
+    base: 0,
+    doc,
+    post_state: Vec::new(),
+    evidence: Vec::new(),
+    named: Default::default(),
+  };
+  let mut next = 0u64;
+  for (_, object) in files {
+    let src = work.push_named(NamedRun {
+      identity: *object,
+      offset: 0,
+      len: object.len,
+    });
+    assert_eq!(src, Some(next), "each run follows the one before");
+    next += object.len;
+  }
+  work
+}
+
+/// Shape: the files of the many-runs read test, each [`MANY_RUN_BYTES`]: enough that a run a call shows.
+const MANY_RUNS: usize = 64;
+
+/// Shape: each of the many-runs read test's files' bytes.
+const MANY_RUN_BYTES: usize = 100;
+
+/// Goal 93 (main 09:09 of 2026-11-24: a wide revision's staging step, `read_named`, was quadratic in its runs). Do: name
+/// [`MANY_RUNS`] texts a work creates and read them with a slice of their whole length, then again, fresh, a slice of
+/// one and a half runs. Expect: the first read whole in one call; the second in as many calls as its bytes take
+/// slices, no call reading past its slice; each file then committed with its own bytes. Before, a call read one run at
+/// most, so the whole slice took a call a run (and each call searched every run twice).
+#[test]
+fn a_works_runs_are_read_a_slice_a_call_across_runs() {
+  let mut plane = Plane::default();
+  let files: Vec<(String, Identity)> = (0..MANY_RUNS)
+    .map(|file| {
+      let bytes = vec![u8::try_from(file % 251).unwrap(); MANY_RUN_BYTES];
+      (format!("f{file:03}"), plane.put(bytes))
+    })
+    .collect();
+  let total = (MANY_RUNS * MANY_RUN_BYTES) as u64;
+  let mut work = named_creates(&files);
+  assert_eq!(
+    work.read_step(&plane, total),
+    Ok(true),
+    "read whole in one call"
+  );
+  let slice = (MANY_RUN_BYTES + MANY_RUN_BYTES / 2) as u64;
+  let mut again = named_creates(&files);
+  let before = plane.largest.get();
+  assert_eq!(
+    read_in_steps(&mut again, &plane, slice),
+    total.div_ceil(slice)
+  );
+  assert!(plane.largest.get() <= before.max(MANY_RUN_BYTES));
+  let mut green = Green::new();
+  assert_eq!(green.submit(&again), Outcome::Accepted { version: 1 });
+  for (file, (path, _)) in files.iter().enumerate() {
+    let bytes = vec![u8::try_from(file % 251).unwrap(); MANY_RUN_BYTES];
+    assert_eq!(read_through(&green, path, &plane), Some(bytes), "{path}");
+  }
+}
+
 /// A-760's hostile input. Do: decode a named work's encoding with its run count raised past the bytes left, and with a
 /// run reaching past its object's length. Expect: each refused `Truncated`, nothing allocated for the wild count.
 #[test]
@@ -201,15 +281,133 @@ fn a_named_texts_file_is_its_name_alone() {
     super::Judgment::Accepted(judged) => judged,
     other => panic!("not accepted: {other:?}"),
   };
-  assert!(
-    work.post().runs.iter().all(Vec::is_empty),
-    "the work kept its bytes"
-  );
+  assert!(work.post().runs.is_empty(), "the work kept its bytes");
   assert_eq!(
     green.commit_judged(judged).map(|(version, _)| version),
     Ok(1)
   );
   holds_its_name_alone(&mut green, (object, &plane), &bytes);
+}
+
+/// Each of `files` in `green` named for its text alone, and its bytes, read through `plane`, the text's own.
+fn assert_named_for_their_texts(
+  green: &Green,
+  files: &[(String, Identity)],
+  texts: &[Vec<u8>],
+  plane: &Plane,
+) {
+  for ((path, object), bytes) in files.iter().zip(texts) {
+    assert_eq!(
+      green.content(path),
+      Some(super::Content::Named(*object)),
+      "{path} named for its text"
+    );
+    assert_eq!(
+      read_through(green, path, plane).as_deref(),
+      Some(bytes.as_slice()),
+      "{path}'s bytes"
+    );
+  }
+}
+
+/// A-920 3n (a work's named texts read into one buffer, and a file named for its text given no bytes). Do: name eight
+/// texts of 1 KiB a work creates, each its own file, read them, judge the work with `judge_named` and commit the verdict.
+/// Expect: accepted as version 1; every file its text's name alone, each text's bytes the plane's; and no byte buffer
+/// let go for a named file at the commit (`Green::named_buffers_freed`: each had been a text's own buffer, one freed a
+/// commit unit, and the free that emptied the allocator's region cost a unit about 1 ms of the kernel's time).
+#[test]
+fn a_works_named_texts_commit_with_no_buffer_of_their_own_let_go() {
+  const TEXTS: usize = 8;
+  const TEXT: usize = 1024;
+  let mut plane = Plane::default();
+  let texts: Vec<Vec<u8>> = (0..TEXTS)
+    .map(|text| {
+      (0..TEXT)
+        .map(|at| u8::try_from((at + text) % 241).unwrap())
+        .collect()
+    })
+    .collect();
+  let files: Vec<(String, Identity)> = texts
+    .iter()
+    .enumerate()
+    .map(|(at, bytes)| (format!("f{at}"), plane.put(bytes.clone())))
+    .collect();
+  let mut work = named_creates(&files);
+  while !work.read_step(&plane, 1 << 12).unwrap() {}
+  let mut green = Green::new();
+  assert!(green.track_name_holds().is_empty());
+  let judged = match green.judge_named(&mut work) {
+    super::Judgment::Accepted(judged) => judged,
+    other => panic!("not accepted: {other:?}"),
+  };
+  assert_eq!(
+    green.commit_judged(judged).map(|(version, _)| version),
+    Ok(1)
+  );
+  assert_named_for_their_texts(&green, &files, &texts, &plane);
+  assert_eq!(
+    green.named_buffers_freed(),
+    0,
+    "buffers let go for named files"
+  );
+  // Its holds taken and given back, as an owner drains them, so no tracked green is dropped holding one.
+  assert_eq!(green.take_name_holds().len(), TEXTS);
+  assert_eq!(green.give_back_name_holds().len(), TEXTS);
+}
+
+/// A-920 piece 3c (a verdict computed a slice at a time reads what it read whole). Do: commit a named work creating
+/// `a` from a plane's object, so the green holds `a` by the object's name alone with none of it lent; judge a work
+/// renaming `a` to `b`, whose verdict reads `a`'s bytes, whole and a unit a step; lend the object and judge it again a
+/// unit a step. Expect both judges before the lend refused `ContentUnread` naming the object, the sliced one in more
+/// than one step; the one after it accepted.
+#[test]
+fn a_judge_a_unit_a_step_is_refused_for_a_text_its_verdict_reads_unlent() {
+  let bytes = vec![b'r'; 1 << 12];
+  let mut plane = Plane::default();
+  let object = plane.put(bytes.clone());
+  let mut create = named_create("a", object);
+  while !create.read_step(&plane, 1 << 20).unwrap() {}
+  let mut green = Green::new();
+  let super::Judgment::Accepted(judged) = green.judge_named(&mut create) else {
+    panic!("the create not accepted");
+  };
+  assert_eq!(
+    green.commit_judged(judged).map(|(version, _)| version),
+    Ok(1)
+  );
+  green.let_named_bytes_go();
+  let journal = [
+    VolumeOp::Rename {
+      from: "a".to_owned(),
+      to: "b".to_owned(),
+    },
+    VolumeOp::Create {
+      path: "c".to_owned(),
+    },
+  ];
+  let (doc, _) = compose_volume_planned(
+    &Base::of_files(vec![("a".to_owned(), object.len)]),
+    &journal,
+  )
+  .unwrap();
+  let rename = Increment {
+    id: [8; 32],
+    base: 1,
+    doc,
+    post_state: Vec::new(),
+    evidence: Vec::new(),
+    named: Default::default(),
+  };
+  let unread = super::Judgment::ContentUnread { identity: object };
+  let whole = green.judge_named_reads_later(&mut rename.clone());
+  assert_eq!(format!("{whole:?}"), format!("{unread:?}"));
+  let (sliced, steps) =
+    super::applying_tests::judged_a_unit_a_step(&mut green, &mut rename.clone());
+  assert_eq!(format!("{sliced:?}"), format!("{unread:?}"));
+  assert!(steps > 1, "judged in {steps} step");
+  assert!(green.lend(object, bytes) > 0, "a block took the object");
+  let (lent, _) = super::applying_tests::judged_a_unit_a_step(&mut green, &mut rename.clone());
+  assert!(matches!(lent, super::Judgment::Accepted(_)), "{lent:?}");
 }
 
 /// `green`'s file `big` is `object`'s name alone (A-760 (b) 4d): no byte held, one hold of the object taken, its bytes
@@ -597,6 +795,8 @@ struct NameCensus {
   /// Judges and replays refused over an unlent named text, then lent its object and run again (A-760 (b) 4d).
   judges_lent: u64,
   replays_lent: u64,
+  /// Commits whose check of their reads, left to them by their judge, asked for an unlent named text (A-920 piece 3a).
+  commits_lent: u64,
 }
 
 impl NameCensus {
@@ -610,6 +810,7 @@ impl NameCensus {
       && self.restored_below > 0
       && self.named_restored > 0
       && self.judges_lent > 0
+      && self.commits_lent > 0
       && self.replays_lent > 0
   }
 }
@@ -933,8 +1134,18 @@ fn judge_lending(
   plane: &Plane,
   census: &mut NameCensus,
 ) -> super::Judgment {
+  judge_lending_by(green, (work, plane), census, Green::judge_named)
+}
+
+/// [`judge_lending`] by `judge`, one of the green's named judges.
+fn judge_lending_by(
+  green: &mut Green,
+  (work, plane): (&mut Increment, &Plane),
+  census: &mut NameCensus,
+  judge: fn(&mut Green, &mut Increment) -> super::Judgment,
+) -> super::Judgment {
   for _ in 0..3 {
-    let judgment = green.judge_named(work);
+    let judgment = judge(green, work);
     let super::Judgment::ContentUnread { identity } = judgment else {
       return judgment;
     };
@@ -949,8 +1160,46 @@ fn judge_lending(
   panic!("a judge refused again with its objects lent");
 }
 
-/// `applied` applied to `green` for `work` as its entry records it, its unlent named texts lent from `plane` first,
-/// then let go: the version it committed.
+/// `work` judged on `green` a unit a step leaving its commit's reads to its commit ([`Green::begin_judging`], as
+/// [`Green::judge_named_reads_later`] judges; A-920 piece 3c), lent as its judge refuses, then committed a unit a step, each text the commit's check asks for lent as it asks, then let go: the
+/// version it committed, none where it was not accepted. No text is asked for again once lent.
+fn committed_reads_later(
+  green: &mut Green,
+  work: &mut Increment,
+  (plane, census): (&Plane, &mut NameCensus),
+) -> Option<u64> {
+  let judgment = judge_lending_by(green, (work, plane), census, judged_a_unit_a_step);
+  let super::Judgment::Accepted(judged) = judgment else {
+    return None;
+  };
+  let mut committing = green.begin_committing(judged);
+  let mut asked = BTreeSet::new();
+  loop {
+    match green.committing_step(&mut committing, &mut || true) {
+      super::CommitStep::More => {}
+      super::CommitStep::Lend(unlent) => {
+        assert!(unlent.is_disjoint(&asked), "asked again for {unlent:?}");
+        lend_all(green, &unlent, plane);
+        asked.extend(unlent);
+        census.commits_lent += 1;
+      }
+      super::CommitStep::Committed(version, _) => {
+        green.let_named_bytes_go();
+        return Some(version);
+      }
+    }
+  }
+}
+
+/// `work` judged on `green` a unit a step ([`super::applying_tests::judged_a_unit_a_step`]): the judgment.
+fn judged_a_unit_a_step(green: &mut Green, work: &mut Increment) -> super::Judgment {
+  super::applying_tests::judged_a_unit_a_step(green, work).0
+}
+
+/// `applied` applied to `green` for `work` as its entry records it, a unit a step (`Green::apply_step`), each named text
+/// its run asks for lent from `plane` as it asks (`ApplyStep::Lend`, its slice made again), then let go: the version it
+/// committed. The run asks for exactly what a walk of every effect first names (`Green::recorded_unlent`, A-917's
+/// cut 2), each text in a slice that meets it; and applied whole with none lent, the entry commits nothing.
 fn apply_lending(
   green: &mut Green,
   work: &mut Increment,
@@ -966,10 +1215,27 @@ fn apply_lending(
       head,
       "applied over an unlent text"
     );
-    lend_all(green, &unlent, plane);
     census.replays_lent += 1;
   }
-  let version = green.apply_recorded(work, applied);
+  let mut asked = std::collections::BTreeSet::new();
+  let version = match green.begin_applying(work, applied) {
+    super::Begun::Answered(version) => version,
+    super::Begun::Applying(mut run) => loop {
+      match green.apply_step(&mut run, work, applied, &mut || true) {
+        super::ApplyStep::More => {}
+        super::ApplyStep::Done(version) | super::ApplyStep::Answered(version) => break version,
+        super::ApplyStep::Lend(wanted) => {
+          assert!(
+            wanted.is_subset(&unlent) && !wanted.is_empty(),
+            "the run asked {wanted:?}, the walk named {unlent:?}"
+          );
+          lend_all(green, &wanted, plane);
+          asked.extend(wanted);
+        }
+      }
+    },
+  };
+  assert_eq!(asked, unlent, "the run asked for what the walk names");
   green.let_named_bytes_go();
   version
 }
@@ -986,6 +1252,9 @@ struct History {
   identities: Vec<Identity>,
   judging: Green,
   replaying: Green,
+  /// A green judging each version as the judging one does but leaving its commit's reads to its commit, committed a
+  /// unit a step (A-920 piece 3a).
+  deferring: Green,
   /// Each green's content store's holds of the objects (A-760 (b) 4d).
   judging_holds: BTreeMap<Identity, u64>,
   replaying_holds: BTreeMap<Identity, u64>,
@@ -1006,6 +1275,7 @@ impl History {
       identities,
       judging,
       replaying,
+      deferring: Green::new(),
       judging_holds: BTreeMap::new(),
       replaying_holds: BTreeMap::new(),
       model: Model::new(),
@@ -1042,7 +1312,9 @@ impl History {
       while !self.judging.make_step(&mut judged, 5).map_err(moved)?.done {}
       census.stepped += 1;
     }
+    let mapped_before = self.judging.mapped_files_made();
     let (number, applied) = self.judging.commit_judged(judged).map_err(moved)?;
+    let mapped = self.judging.mapped_files_made() - mapped_before;
     // Lent for the verdict and its commit, let go once it is committed.
     self.judging.let_named_bytes_go();
     let (mut recorded, _) = version_work(
@@ -1063,6 +1335,7 @@ impl History {
       ),
       number
     );
+    self.deferred(index, (version, (number, mapped)), census)?;
     count_names(&self.model, &after, version, census);
     let before = std::mem::replace(&mut self.model, after);
     self.committed.push(Committed {
@@ -1085,6 +1358,37 @@ impl History {
       "the replaying green",
     )?;
     prop_assert_eq!(self.replaying.head_identity(), self.judging.head_identity());
+    Ok(())
+  }
+
+  /// `version`, increment `index`, judged on the deferring green leaving its commit's reads to its commit and committed
+  /// a unit a step ([`committed_reads_later`]): the version `number` the judging green committed, and its head; and,
+  /// where the judging green made none of its files in steps first, as many files made by copying as its commit made
+  /// (`mapped`, `Green::mapped_files_made`): a file whose run makes no other moves the run's buffer, sliced or whole.
+  fn deferred(
+    &mut self,
+    index: usize,
+    (version, (number, mapped)): (&Version, (u64, u64)),
+    census: &mut NameCensus,
+  ) -> Result<(), TestCaseError> {
+    let (mut work, _) = version_work(
+      index,
+      self.deferring.head(),
+      &self.model,
+      version,
+      &self.identities,
+    )
+    .ok_or_else(|| TestCaseError::fail(format!("version {index} changed nothing deferred")))?;
+    read_all(&mut work, &self.plane);
+    let mapped_before = self.deferring.mapped_files_made();
+    prop_assert_eq!(
+      committed_reads_later(&mut self.deferring, &mut work, (&self.plane, census)),
+      Some(number)
+    );
+    prop_assert_eq!(self.deferring.head_identity(), self.judging.head_identity());
+    if !version.stepped {
+      prop_assert_eq!(self.deferring.mapped_files_made() - mapped_before, mapped);
+    }
     Ok(())
   }
 
@@ -1330,4 +1634,156 @@ fn a_file_made_whole_of_a_named_object_is_named_for_it_until_changed() {
     "a tracked green was dropped with a hold live"
   );
   eprintln!("name oracle census: {:?}", census.into_inner());
+}
+
+/// Bound: the most a replay's choice of runs may take over [`REPLAY_RUNS`] whole files. Derived: the shard's liveness
+/// window, 1 s (`slates_server::daemon::LIVENESS_BUDGET_NS`), within which the watchdog finds a recovery's step stuck;
+/// the choice is one step of a recovery's replay of one entry.
+const REPLAY_CHOICE_NS: u128 = 1_000_000_000;
+/// Shape: the whole files a push of a history's tree names in one entry, a few thousand (Mercurial's tip holds about
+/// that many).
+const REPLAY_RUNS: usize = 2_000;
+
+/// A push's chain entry: `files` files created, each made whole of a run of its own, its object whole.
+fn pushed_whole(files: usize) -> (Increment, Vec<crate::chain_entry::Applied>) {
+  let len = 100u64;
+  let mut work = Increment {
+    id: [0; 32],
+    base: 0,
+    doc: crate::ops_doc::OpsDoc::new(),
+    post_state: Vec::new(),
+    evidence: Vec::new(),
+    named: crate::named::Named::default(),
+  };
+  let mut applied = Vec::with_capacity(files);
+  for at in 0..files {
+    let file = u64::try_from(at).unwrap();
+    work.named.runs.push(NamedRun {
+      identity: Identity {
+        hash: *blake3::hash(&file.to_le_bytes()).as_bytes(),
+        len,
+      },
+      offset: 0,
+      len,
+    });
+    let op = crate::ops_doc::Op {
+      kind: crate::ops_doc::OpKind::Overwrite,
+      flags: 0,
+      path: 0,
+      at: 0,
+      len,
+      src: file * len,
+    };
+    applied.push(crate::chain_entry::Applied::Created(
+      format!("f{at}"),
+      vec![op],
+    ));
+  }
+  (work, applied)
+}
+
+/// A-887 (main 01a20182's red of 2026-11-24 04:40: the 57k restart ended by the watchdog, shard 0 spinning 1,138 ms of
+/// CPU in its start's recovery). Do: choose which runs a replay reads (`Increment::replay_reads`) and which files it
+/// names whole (`Increment::named_whole_files`) for a push's entry of [`REPLAY_RUNS`] files, each whole of a run of its
+/// own. Expect: no run read, every file named, within [`REPLAY_CHOICE_NS`]. Failing first: the choice compared each run
+/// with every change and each change's place in every pair named, cubic in the files: 10.1 s at 1,000 runs, 480 s at
+/// 4,000 (debug, the MacBook).
+#[test]
+fn a_replays_choice_of_runs_is_linear_in_a_pushs_files() {
+  let (work, applied) = pushed_whole(REPLAY_RUNS);
+  let began = std::time::Instant::now();
+  let reads = work.replay_reads(&applied);
+  let named = work.named_whole_files(&applied);
+  let took = began.elapsed().as_nanos();
+  assert_eq!(reads.iter().filter(|read| **read).count(), 0, "no run read");
+  assert_eq!(named.len(), REPLAY_RUNS, "every file named");
+  assert!(
+    took <= REPLAY_CHOICE_NS,
+    "{took} ns past {REPLAY_CHOICE_NS} for {REPLAY_RUNS} files"
+  );
+}
+
+/// A plane holding every run `work` names, each its run's length of bytes.
+fn plane_of(work: &Increment) -> Plane {
+  let mut objects = BTreeMap::new();
+  for run in &work.named.runs {
+    objects.insert(
+      run.identity.hash,
+      vec![7u8; usize::try_from(run.len).unwrap()],
+    );
+  }
+  Plane {
+    objects,
+    reads: Cell::new(0),
+    largest: Cell::new(0),
+  }
+}
+
+/// A-920 (an apply begun over runs all read plans no replay's reads). Do: begin applying a push's entry of
+/// [`REPLAY_RUNS`] files, each whole of a run of its own, once with every run read, as a landing reads them all before
+/// its apply begins, then with none read, as a recovery's replay begins. Expect: both begun; no plan of the replay's
+/// reads made for the first (`Green::replay_plans`), one for the second, which reads no run of an entry naming each
+/// whole. Before, every begin planned it, a pass over every effect and run: 4.46 ms of one step at 9,000 files (debug),
+/// answering that none was unread.
+#[test]
+fn an_apply_begun_with_every_run_read_plans_no_replays_reads() {
+  let (mut read, applied) = pushed_whole(REPLAY_RUNS);
+  let plane = plane_of(&read);
+  while !read.read_step(&plane, 1 << 20).unwrap() {}
+  let mut green = Green::new();
+  let begun = green.begin_applying(&mut read, &applied);
+  assert!(
+    matches!(begun, super::Begun::Applying(_)),
+    "read: not begun"
+  );
+  assert_eq!(green.replay_plans(), 0, "plans with every run read");
+  let (mut unread, applied) = pushed_whole(REPLAY_RUNS);
+  let mut replaying = Green::new();
+  let replayed = replaying.begin_applying(&mut unread, &applied);
+  assert!(
+    matches!(replayed, super::Begun::Applying(_)),
+    "unread: not begun"
+  );
+  assert_eq!(replaying.replay_plans(), 1, "plans with no run read");
+}
+
+/// A-920 (a replay's choice of runs made a unit a step, main's ruling of 2026-11-27 02:03: a recovery's replay made it
+/// whole at each step of an entry's reads). Do: make the choice for a push's entry of [`REPLAY_RUNS`] files, each whole
+/// of a run of its own, a unit a step. Expect no run read, as the whole choice answers, in a step for each run's place,
+/// each change and each run's answer at least.
+#[test]
+fn a_replays_choice_of_runs_is_made_a_unit_a_step() {
+  let (work, applied) = pushed_whole(REPLAY_RUNS);
+  let mut choosing = super::ReplayReads::default();
+  let mut steps = 1usize;
+  while !choosing.step(&work, &applied) {
+    steps += 1;
+  }
+  let reads = choosing.into_reads();
+  assert_eq!(reads, work.replay_reads(&applied));
+  assert_eq!(reads.iter().filter(|read| **read).count(), 0, "no run read");
+  assert!(
+    steps >= 3 * REPLAY_RUNS,
+    "{steps} steps for {REPLAY_RUNS} runs"
+  );
+}
+
+/// A-920 (a read goes on from the first run not read whole). Do: read a push's entry of [`REPLAY_RUNS`] runs a run's
+/// bytes a call. Expect every run read, the runs the calls visited about one a run and one a call, never the runs read
+/// before again at each call (quadratic: about half the runs' square).
+#[test]
+fn a_reads_calls_go_on_from_the_first_run_not_read_whole() {
+  let (mut work, _) = pushed_whole(REPLAY_RUNS);
+  let plane = plane_of(&work);
+  let mut calls = 1u64;
+  while !work.read_step(&plane, 100).unwrap() {
+    calls += 1;
+  }
+  assert!(work.unread().is_none(), "every run read");
+  let visited = work.named.read.runs_visited();
+  let runs = REPLAY_RUNS as u64;
+  assert!(
+    visited <= 2 * (runs + calls),
+    "{visited} runs visited over {calls} calls of {runs} runs"
+  );
 }

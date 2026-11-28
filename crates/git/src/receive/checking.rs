@@ -14,6 +14,7 @@ use super::{
   UNPACKER_ERROR, charged_vec, early_refusal, refused,
 };
 use crate::Admission;
+use crate::away::WaitOnce;
 use crate::object_name::Kind;
 use crate::object_name::ObjectId;
 use crate::store::hook_view::Quantum;
@@ -91,9 +92,9 @@ pub struct Checking {
   special: Vec<SpecialBlob>,
   /// Where the checks stand.
   stage: Stage,
-  /// Where the check last stopped for a let-go window `(stage, at, offset)` so a failed
-  /// bring-back terminates instead of looping.
-  stopped: Option<(StopStage, usize, u64)>,
+  /// Where the check last stopped for a let-go window `(stage, at, away_number)` so a failed
+  /// bring-back terminates instead of looping ([`crate::away`]'s one rule).
+  stopped: WaitOnce<(StopStage, usize, u64)>,
 }
 
 impl Checking {
@@ -115,7 +116,7 @@ impl Checking {
       unpacked,
       special: Vec::new(),
       stage,
-      stopped: None,
+      stopped: WaitOnce::default(),
     }
   }
 
@@ -162,6 +163,7 @@ impl Checking {
         clock: &mut *clock,
         ns: ns.saturating_sub(spent),
       };
+      // A unit stopped at a let-go window ends the turn, for its driver to bring the window back (`crate::away`).
       if self.unit((repository, contents), admission, left)? {
         break;
       }
@@ -176,7 +178,7 @@ impl Checking {
   /// One unit of the checks: one object checked as git checks a push, one special dotfile blob
   /// checked, the objects indexed, a turn of the walk for what is `left` of the quantum, or one
   /// branch target verified as a commit.
-  /// Returns `Ok(true)` when paused for a let-go window so the driver brings it back before retrying.
+  /// Returns `Ok(true)` when paused at a let-go window so the driver brings it back before retrying.
   fn unit<R: Repository + ?Sized, C: Contents>(
     &mut self,
     (repository, contents): (&R, &C),
@@ -216,7 +218,7 @@ impl Checking {
       return false;
     };
     let Some(command) = request.commands.get(*at) else {
-      *stopped = None;
+      stopped.answered();
       *stage = Stage::Connected {
         by_id: core::mem::take(by_id),
         connected: core::mem::take(connected),
@@ -233,8 +235,7 @@ impl Checking {
     );
     match check {
       TargetCheck::Ok => {}
-      TargetCheck::Away(away) if *stopped != Some((StopStage::BranchTargets, *at, away)) => {
-        *stopped = Some((StopStage::BranchTargets, *at, away));
+      TargetCheck::Away(away) if stopped.waits(Some((StopStage::BranchTargets, *at, away))) => {
         return true;
       }
       TargetCheck::NonCommit | TargetCheck::Away(_) => {
@@ -243,7 +244,7 @@ impl Checking {
         }
       }
     }
-    *stopped = None;
+    stopped.answered();
     *at = at.saturating_add(1);
     false
   }
@@ -273,18 +274,19 @@ impl Checking {
     );
     match finding {
       Some(finding) => {
-        if let Some(away) = contents.away()
-          && self.stopped != Some((StopStage::Fsck, *at, away))
-        {
-          self.stopped = Some((StopStage::Fsck, *at, away));
+        if self.stopped.waits(
+          contents
+            .content_away()
+            .map(|away| (StopStage::Fsck, *at, away)),
+        ) {
           return Ok(true);
         }
-        self.stopped = None;
+        self.stopped.answered();
         let (count, id) = (objects.len(), object.id);
         refuse_pack(&mut self.unpacked, &mut self.stage, count, id, finding);
       }
       None => {
-        self.stopped = None;
+        self.stopped.answered();
         *at = at.saturating_add(1);
       }
     }
@@ -301,7 +303,7 @@ impl Checking {
       Some(Ok(unpacked)) => unpacked.objects.as_slice(),
       _ => &[],
     };
-    self.stopped = None;
+    self.stopped.answered();
     let pushed = Pushed::new(objects, Some(contents), admission)?;
     self.stage = if self.special.is_empty() {
       let walk = Walk::new(&self.request, &pushed, admission)?;
@@ -335,7 +337,7 @@ impl Checking {
       return Ok(false);
     };
     let Some(entry) = self.special.get(*at).copied() else {
-      self.stopped = None;
+      self.stopped.answered();
       let pushed = Pushed {
         objects,
         by_id: core::mem::take(by_id),
@@ -348,14 +350,14 @@ impl Checking {
       };
       return Ok(false);
     };
-    let finding = check_special_entry(entry, objects, by_id, contents, repository);
-    if let Some(away) = contents.away().or_else(|| repository.away())
-      && self.stopped != Some((StopStage::SpecialBlobs, *at, away))
+    let (finding, away) = check_special_entry(entry, objects, by_id, contents, repository);
+    if self
+      .stopped
+      .waits(away.map(|away| (StopStage::SpecialBlobs, *at, away)))
     {
-      self.stopped = Some((StopStage::SpecialBlobs, *at, away));
       return Ok(true);
     }
-    self.stopped = None;
+    self.stopped.answered();
     if let Some(finding) = finding {
       let count = objects.len();
       refuse_pack(
@@ -535,25 +537,38 @@ fn refuse_pack(
 }
 
 /// Checks one `.gitmodules` or `.gitattributes` entry against the pushed pack first, then `repository`.
+/// Also returns the away token of any let-go pack window hit during lookup so the caller pauses and retries
+/// without reading a stale away token from an earlier unit.
 fn check_special_entry<R: Repository + ?Sized>(
   entry: SpecialBlob,
   objects: &[crate::unpack::Placed],
   by_id: &IdIndex,
   contents: &dyn Contents,
   repository: &R,
-) -> Option<crate::objects::FsckId> {
+) -> (Option<crate::objects::FsckId>, Option<u64>) {
+  let mut away = None;
   let lookup = |id: &ObjectId| {
     if let Some(at) = by_id.position(objects, id)
       && let Some(placed) = objects.get(at)
-      && let Some(bytes) = contents.content(at, id)
     {
-      return Some((placed.kind, bytes));
+      if let Some(bytes) = contents.content(at, id) {
+        return Some((placed.kind, bytes));
+      }
+      away = contents.content_away();
+      if away.is_some() {
+        return None;
+      }
     }
-    repository
-      .object(id)
-      .map(|(kind, bytes)| (kind, Cow::Borrowed(bytes)))
+    match repository.object(id) {
+      Some((kind, bytes)) => Some((kind, Cow::Borrowed(bytes))),
+      None => {
+        away = repository.away();
+        None
+      }
+    }
   };
-  fsck::check_special(entry, lookup, |id| repository.holds(id))
+  let finding = fsck::check_special(entry, lookup, |id| repository.holds(id));
+  (finding, away)
 }
 
 /// What a push's check finds against the object `placed` at position `at`, its bytes read from

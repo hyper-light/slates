@@ -1,7 +1,7 @@
 //! Mercurial's pushes landed (A-657; §4.17.3 "Push" steps 3 to 7, decisions 1 to 3 and 6; A-641 part 3): a push's
 //! bundle, read and verified by slates-hg, placed by its classifier on the repository's lines and bookmarks (each a
 //! green of the repository's namespace), its race checks made positions the append compares (A-642), its phase roots
-//! moved in the same entry, one entry appended through A-635's [`RepositoryLogs::append`], its revisions kept in the
+//! moved in the same entry, one entry appended through A-635's [`push::RepositoryLogs::append`], its revisions kept in the
 //! repository's index once the entry commits, and its reply written as 7.2's server writes it.
 //!
 //! **The namespace (decided here).** A Mercurial repository's namespace holds two kinds of name, each its own range:
@@ -87,12 +87,13 @@ use slates_ipc::protocol::{DatabaseRefusal, Refusal};
 use slates_merge::engine::Increment;
 use slates_vcs::{ContentStore, IndexRefused};
 
-use super::push::{self, AppendRefused, BranchChange, ChangeRefusal, EntryParts, RepositoryLogs};
+use super::push::{self, AppendRefused, BranchChange, ChangeRefusal, EntryParts};
 #[cfg(unix)]
 use crate::hook_driver::{self, Launch};
 use crate::state::ShardState;
 #[cfg(unix)]
 use crate::vcs_hooks::{self, CommittedView, ExitStatus, HookInput, Lesson, Outcome, PendingView};
+use crate::vcs_http::git::{ShardLender, ThisShard};
 use crate::vcs_policy::{self, Asked, Name, Namespace, PushRefusal, Right};
 use crate::vcs_store;
 use crate::vcs_store::hg_view;
@@ -151,8 +152,6 @@ const SHORT_DIGITS: usize = 12;
 const NOT_AUTHORIZED: &[u8] = b"push not authorized";
 /// Slates' words: the repository's policy holds a rule its matcher cannot read (the guard keeps such rules out).
 const POLICY_UNREADABLE: &[u8] = b"the repository's policy cannot be read";
-/// Slates' words: the repository's store is not held on this shard (the lender lends none it does not hold).
-const NO_STORE: &[u8] = b"the repository's store is not held here";
 /// Slates' words for a push whose fork was made from an index another push replaced before it landed (A-720 part 2a; a
 /// later part re-bases it instead).
 const MOVED: &[u8] = b"the repository changed while this push was taken; push again";
@@ -162,12 +161,37 @@ const UNREAD: &[u8] = b"the push's changesets could not be read back";
 const UNRECORDED: &[u8] = b"the push's record could not be written";
 /// Format: slates' words for a push the node's changeset log refused (its owner busy or gone, or its write failed).
 const UNLANDED: &[u8] = b"the push could not be landed on the repository's changeset log";
+/// Format: slates' words for a push whose changeset fell short of its homes in the region within its budget (ruling R;
+/// A-727's rule: no record names content not durable at `f + 1`): nothing of it is recorded, so it may be sent again.
+const HOMED_SHORT: &[u8] =
+  b"the push's changeset was not made durable at its homes in the region in time: send it again";
+/// Format: slates' words for a push refused before it homed anything because the shard's pushes in flight and the
+/// settles it owes the region were at their bound (`homes::settle_bound`): nothing of it is recorded.
+const PUSHES_AT_BOUND: &[u8] =
+  b"the server has as many pushes in flight as it holds at once: send it again once they end";
+
+/// Slates' words for a push whose object's homing `refused` it ([`HOMED_SHORT`], [`PUSHES_AT_BOUND`]).
+fn unhomed_words(refused: &crate::vcs_store::homes::HomeRefused) -> &'static [u8] {
+  match refused {
+    crate::vcs_store::homes::HomeRefused::AttemptsAtBound => PUSHES_AT_BOUND,
+    _ => HOMED_SHORT,
+  }
+}
 
 /// Counter: pushes landed as a changeset on the node's changeset log (A-767 C4).
 pub(crate) const PUSH_LANDED: &str = "hg_push.landed";
 /// Counter: the slices a push's intake took (A-783's paced turn): a slice that yielded at its first quantum took one
 /// step, so a push of hg-src's history was a slice a revision. Format: a counter name in the status report.
 pub(crate) const INTAKE_SLICES: &str = "hg_push.intake_slices";
+/// Counter: the most kept revisions one intake step's pins looked at (`slates_hg::push::pins::Counted::count_kept`),
+/// kept as a maximum: the step's new revisions, never every revision the push keeps unlanded (main's 57k push at
+/// 2dd25afe6: 615,194 slices each looking at every kept revision, 5 min 13 s of CPU 10 minutes in), nor a slice's
+/// (main's A/B at 608930048: 3,646 revisions pinned after one slice's steps, outside its pace). Format: a counter name in
+/// the status report.
+pub(crate) const PIN_REVISIONS_STEP_MOST: &str = "hg_push.pin_revisions_step_most";
+/// Counter: the most windows one intake step's pins pinned (`ContentStore::pin_unlanded`), kept as a maximum. Format: a
+/// counter name in the status report.
+pub(crate) const PIN_WINDOWS_STEP_MOST: &str = "hg_push.pin_windows_step_most";
 /// Counter: pushes the changeset log refused, answered `UNLANDED`: nothing of them is in the register.
 pub(crate) const PUSH_UNLANDED: &str = "hg_push.unlanded";
 /// Slates' words for a push refused while a Mercurial hook is configured (module docs, "The hook gate"), before the
@@ -494,14 +518,8 @@ pub(crate) struct Prepared {
   replied: Vec<Replied>,
   /// Whether the client asked for a reply (`replycaps`).
   wanted: bool,
-  /// The first and last changesets it adds, which its hooks name (`HG_NODE`, `HG_NODE_LAST`).
-  pub(crate) added: Option<(Node, Node)>,
   /// Each name it changes as its admission asks about it.
   pub(crate) asked: Vec<Ask>,
-  /// Its changegroup part's id, which a hook's `output` part names.
-  pub(crate) changegroup: Option<u32>,
-  /// Its transaction's id, which every hook of it reads (`HG_TXNID`; [`transaction_id`]).
-  pub(crate) transaction: String,
   /// Its works' increments held before its landing's step (`crate::held_ahead`): none for works built in that step.
   held_ahead: Vec<crate::held_ahead::HeldAhead>,
 }
@@ -535,19 +553,6 @@ impl Prepared {
       })
       .collect()
   }
-
-  /// Adds the `output` parts admission hooks wrote, after the changegroup's reply, as 7.2 writes them after the reply of
-  /// the part whose handler ran the hooks.
-  pub(crate) fn with_output(&mut self, output: Vec<Replied>) {
-    let at = self
-      .replied
-      .iter()
-      .position(|replied| matches!(replied, Replied::Changegroup { .. }))
-      .map_or(self.replied.len(), |at| at.saturating_add(1));
-    let tail = self.replied.split_off(at.min(self.replied.len()));
-    self.replied.extend(output);
-    self.replied.extend(tail);
-  }
 }
 
 /// The push's own terms: whether the repository publishes, the push's name (every work's identity begins with it), and
@@ -570,7 +575,7 @@ pub(crate) fn prepare<V: Repository>(
     CheckRefusal::View(_) => abort(VIEW_REFUSED.to_vec()),
   })?;
   let read = Read::of(state, repository, unbundle);
-  let (publishing, ..) = terms;
+  let (publishing, name, _) = terms;
   let plan = classify::classify(
     unbundle,
     (brought, held_changesets),
@@ -580,17 +585,14 @@ pub(crate) fn prepare<V: Repository>(
     admission,
   )
   .map_err(|refused| refused.refused())?;
-  let changes = changes((&plan, &read), works)?;
+  let changes = changes((&plan, &read), (name, works))?;
   let parts = entry_parts(unbundle, &plan, &read);
   Ok(Prepared {
     changes,
     parts,
     replied: plan.replied.clone(),
     wanted: unbundle.reply_caps().is_some(),
-    added: plan.added,
     asked: asked(&plan, &read),
-    changegroup: unbundle.changegroup().map(|(id, _)| id),
-    transaction: transaction_id(&terms.1),
     forked: None,
     held_ahead: Vec::new(),
   })
@@ -839,6 +841,9 @@ fn layout_refused_words(fault: &LayoutRefusal) -> String {
       format!("invalid manifest {}: {fault:?}", hex_of(node))
     }
     LayoutRefusal::Unnamed => "directory identity could not be named".to_owned(),
+    LayoutRefusal::NotAtHand { log, node } => {
+      format!("text not at hand in {log:?} for {}", hex_of(node))
+    }
     LayoutRefusal::PastAdmission(past) => {
       format!("tree layout exceeds admission limit ({past:?})")
     }
@@ -905,13 +910,14 @@ pub(crate) type WorkKey = (DbVolumeId, u64, Option<Node>, Node);
 /// one step spun its shard past the watchdog; main's ruling (1) of 2026-11-21 13:26).
 pub(crate) enum Works<'a> {
   /// Built before the landing a unit a turn ([`built_works`]): taken from here. One the landing's plan names that is
-  /// not here marks `missed`, and the landing gives its fork back to its driver, which builds again. Each key holds one
-  /// prepared copy per consumer in the plan so named runs stay read without cloning (`Increment::clone` clears `read`).
+  /// not here marks `missed`, and the landing gives its fork back to its driver, which builds again.
   Built {
-    /// The works built, by key (one entry per change in the plan).
-    built: &'a mut BTreeMap<WorkKey, Vec<Increment>>,
+    /// The works built, by key.
+    built: &'a mut BTreeMap<WorkKey, Increment>,
     /// Whether one the plan names was missing.
     missed: bool,
+    /// Remaining uses of each key in this landing's plan, so a key named by more than one change clones until its last.
+    uses: &'a mut BTreeMap<WorkKey, usize>,
     /// Their increments held in the content store before the landing (`crate::held_ahead`), which its step names.
     ahead: &'a [crate::held_ahead::HeldAhead],
   },
@@ -947,13 +953,22 @@ fn work((named, head): (&Named, &Node), works: &mut Works<'_>) -> Result<Increme
         named: slates_merge::named::Named::default(),
       })
     }
-    Works::Built { built, missed, .. } => {
-      if let Some(list) = built.get_mut(&key)
-        && let Some(work) = list.pop()
-      {
-        if list.is_empty() {
-          built.remove(&key);
+    Works::Built {
+      built,
+      missed,
+      uses,
+      ..
+    } => {
+      let left = uses.get(&key).copied().unwrap_or(0);
+      if left > 1 {
+        uses.insert(key, left.saturating_sub(1));
+        if let Some(work) = built.get(&key) {
+          // A clone carries no named run's bytes: the judge reads them from the content store, which holds them whole
+          // by the landing's step (A-887, `bring_back_named`).
+          return Ok(work.clone());
         }
+      }
+      if let Some(work) = built.remove(&key) {
         return Ok(work);
       }
       *missed = true;
@@ -962,10 +977,11 @@ fn work((named, head): (&Named, &Node), works: &mut Works<'_>) -> Result<Increme
   }
 }
 
-/// The branches the plan changes, as A-635's append takes them.
+/// The branches the plan changes, as A-635's append takes them: each moved line's work, and each new line owing its push
+/// ([`owed_line`]), so no new line's work is built before its green is first reached.
 fn changes(
   (plan, read): (&Plan, &Read),
-  works: &mut Works<'_>,
+  (name, works): ([u8; 32], &mut Works<'_>),
 ) -> Result<Vec<BranchChange>, Box<Refused>> {
   let mut changes = Vec::new();
   for moved in &plan.lines {
@@ -988,17 +1004,48 @@ fn changes(
   }
   for made in &plan.created {
     let base = read.line(made.base)?;
-    changes.push(BranchChange::Create {
+    changes.push(BranchChange::CreateDeferred {
       name: line_name(&made.branch, made.number),
       from: base.green,
       version: base.version,
-      work: Some(work((base, &made.head), works)?),
+      push: owed_line(name, base, &made.head)?,
     });
   }
   for moved in &plan.bookmarks {
     changes.push(mark_change((moved, read), works)?);
   }
   Ok(changes)
+}
+
+/// The push a new line owes from `base`, the line it is made from as the push read it, to changeset `head` (P2 for
+/// Mercurial, main's ruling (A) of 2026-11-26; the many-heads push's (2) and (3)): based at the new green's version 0,
+/// which holds `base`'s version, its trees named by their changesets (`slates_hg::push::tree::changeset_tree`), its head
+/// the changeset. Its work is built, a unit a turn, only when the green is first reached (`crate::green_ready`), over the
+/// trees laid out then: the work its eager create would have made, the same builder over the same trees, though the
+/// work's identity hashes its base (0 here; the eager create hashed `base`'s version and was rebased to 0). Before, every
+/// new line's work was built ahead of the landing and committed in it, its whole tree when its base was empty (a fresh
+/// history's every line), and its chain entry carried that tree into the landing's one record.
+fn owed_line(
+  name: [u8; 32],
+  base: &Named,
+  head: &Node,
+) -> Result<slates_merge::push::DeferredPush, Box<Refused>> {
+  let tree =
+    slates_hg::push::tree::changeset_tree(head).ok_or_else(|| abort(NOT_AVAILABLE.to_vec()))?;
+  let base_tree = base
+    .head
+    .filter(|node| *node != slates_hg::NULL_NODE)
+    .as_ref()
+    .and_then(slates_hg::push::tree::changeset_tree);
+  Ok(slates_merge::push::DeferredPush::of(
+    &slates_merge::push::Push {
+      name,
+      base_version: 0,
+      base_tree,
+      tree,
+      head: Some(head.as_slice()),
+    },
+  ))
 }
 
 /// One bookmark's change as A-635's append takes it: a move on its own green, a green made from a line's version (no
@@ -1495,6 +1542,7 @@ pub(crate) fn land(
   state: &mut ShardState,
   (principal, repository): (&Principal, RepositoryId),
   prepared: Prepared,
+  creates: Option<&mut push::PreparedCreates>,
 ) -> Landed {
   let Prepared {
     changes,
@@ -1527,7 +1575,14 @@ pub(crate) fn land(
     ..
   }) = forked
   else {
-    let appended = RepositoryLogs::append(state, principal, repository, changes, parts);
+    // A push bringing no changesets (`hg push -B` over changesets held) lands its creates made ahead too: their works
+    // were taken out of `changes` when they were planned.
+    let appended = push::push_unrecorded(
+      state,
+      (principal, repository),
+      (changes, &held_ahead, creates),
+      parts,
+    );
     return Landed {
       answer: appended
         .map(|_| Reply::accepted(&replied, wanted))
@@ -1554,11 +1609,16 @@ pub(crate) fn land(
     Some(record) => push::push_hg(
       state,
       (principal, repository),
-      (changes, &held_ahead),
+      (changes, &held_ahead, creates),
       parts,
       record,
     ),
-    None => RepositoryLogs::append(state, principal, repository, changes, parts),
+    None => push::push_unrecorded(
+      state,
+      (principal, repository),
+      (changes, &held_ahead, creates),
+      parts,
+    ),
   };
   match appended {
     Ok(_) => Landed {
@@ -1734,14 +1794,13 @@ async fn unbundled(
   };
   // Taken, its segments landed as they are cut, apart from the landing turn (`hg_run`); its entry committed in one step
   // under the turn, its fork re-based first where another landing replaced its index meanwhile (`Committing`).
-  let (mut forked, run) = match take_sliced(repository, changegroup, lend_of(bundle), room).await? {
-    Ok(taken) => taken,
-    Err(outcome) => return Some(outcome),
-  };
-  let outcome = match crate::state::with_state(|state| recorded(state, &mut forked, &run))? {
-    Ok(()) => {
-      landed_after_builds(repository, (principal, name), &unbundle, Some(forked), room).await
-    }
+  let (mut forked, mut run) =
+    match take_sliced(repository, changegroup, lend_of(bundle), room).await? {
+      Ok(taken) => taken,
+      Err(outcome) => return Some(outcome),
+    };
+  let outcome = match recorded(repository, &mut forked, &mut run).await? {
+    Ok(()) => landed_recorded(repository, (principal, name), &unbundle, forked, room).await,
     Err(outcome) => {
       give_back(Some(forked));
       Some(outcome)
@@ -1749,6 +1808,78 @@ async fn unbundled(
   };
   settle_run(run, outcome.as_ref()).await;
   outcome
+}
+
+/// [`unbundled`]'s landing once its run is recorded ([`landed_after_builds`]), held first where a test asked for it
+/// (`held_before_landing`).
+async fn landed_recorded(
+  repository: RepositoryId,
+  (principal, name): (&Principal, [u8; 32]),
+  unbundle: &Unbundle,
+  forked: Forked,
+  room: &mut Admission,
+) -> Option<PushOutcome> {
+  #[cfg(test)]
+  held_before_landing().await;
+  landed_after_builds(repository, (principal, name), unbundle, Some(forked), room).await
+}
+
+#[cfg(test)]
+std::thread_local! {
+  /// Set by a test on this shard's thread ([`hold_next_landing`]): the next push to reach its landing, its changegroup
+  /// taken and its segments landed, holds there until the test releases it ([`release_held_landing`]), so another push
+  /// can land between its intake and its landing. A test hold, since the product holds a push before its landing nowhere:
+  /// a green whose write policy asks for an approval refuses a push `ApprovalRequired` (`repository::push`), never
+  /// waiting on one, so a race between a push's read and its landing can be staged only so (main's ruling of
+  /// 2026-11-26 for hg_push's race histories).
+  static TEST_HOLD_NEXT_LANDING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+  /// Whether a push is held at its landing now ([`landing_held`]).
+  static TEST_LANDING_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+  /// Set by [`release_held_landing`]: the held push goes on.
+  static TEST_LANDING_RELEASED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+  /// The held push's task, woken by its release.
+  static TEST_HELD_LANDING: core::cell::RefCell<Option<core::task::Waker>> =
+    const { core::cell::RefCell::new(None) };
+}
+
+/// Holds a push at its landing where a test asked for the next one to hold ([`TEST_HOLD_NEXT_LANDING`]), until the test
+/// releases it: woken by the release itself, no timed poll (R3).
+#[cfg(test)]
+async fn held_before_landing() {
+  if !TEST_HOLD_NEXT_LANDING.with(|hold| hold.replace(false)) {
+    return;
+  }
+  TEST_LANDING_HELD.with(|held| held.set(true));
+  core::future::poll_fn(|context| {
+    if TEST_LANDING_RELEASED.with(|released| released.replace(false)) {
+      return core::task::Poll::Ready(());
+    }
+    TEST_HELD_LANDING.with(|held| *held.borrow_mut() = Some(context.waker().clone()));
+    core::task::Poll::Pending
+  })
+  .await;
+  TEST_LANDING_HELD.with(|held| held.set(false));
+}
+
+/// Asks the next push to reach its landing on this shard's thread to hold there ([`held_before_landing`]).
+#[cfg(test)]
+pub(crate) fn hold_next_landing() {
+  TEST_HOLD_NEXT_LANDING.with(|hold| hold.set(true));
+}
+
+/// Whether a push is held at its landing on this shard's thread now.
+#[cfg(test)]
+pub(crate) fn landing_held() -> bool {
+  TEST_LANDING_HELD.with(core::cell::Cell::get)
+}
+
+/// Releases the push held at its landing on this shard's thread: its flag set and its task woken.
+#[cfg(test)]
+pub(crate) fn release_held_landing() {
+  TEST_LANDING_RELEASED.with(|released| released.set(true));
+  if let Some(waker) = TEST_HELD_LANDING.with(|held| held.borrow_mut().take()) {
+    waker.wake();
+  }
 }
 
 /// A push's run once its outcome stands. Committed, its file revisions are noted for a home and let go a turn at a time
@@ -1783,79 +1914,131 @@ async fn landed_after_builds(
 ) -> Option<PushOutcome> {
   let mut last_plan: Option<Vec<WorkKey>> = None;
   let mut committing = Committing::default();
+  // The lines owing their pushes this push moves, made through the door and held until it ends (P2).
+  let mut pinned = crate::green_ready::Pinned::default();
   loop {
-    // A fork another landing made stale while its segments landed is re-based before its works are planned over it.
-    if let Err(outcome) = committing.fresh(repository, &mut forked).await? {
-      give_back(forked);
-      return Some(outcome);
-    }
-    let (plan, mut built, ahead) = match works_held_ahead(
+    let held = fresh_works_held_ahead(
       repository,
       (principal, name),
       unbundle,
-      forked.as_ref(),
-      room,
+      (&mut committing, &mut forked),
+      (room, &mut pinned),
     )
-    .await?
-    {
+    .await?;
+    let (plan, (mut built, named), ahead) = match held {
       Ok(prepared) => prepared,
       Err(outcome) => {
         give_back(forked);
         return Some(outcome);
       }
     };
-    match committing.ready(repository, &mut forked).await? {
-      Ok(true) => {}
-      Ok(false) => {
-        // Re-based: its works built again over the index as it is now.
-        crate::state::with_state(|state| crate::held_ahead::give_back(state, &ahead))?;
-        continue;
-      }
-      Err(outcome) => {
-        crate::state::with_state(|state| crate::held_ahead::give_back(state, &ahead))?;
+    // Its named texts held whole for the landing's judge, through its end (A-887).
+    let _pins = match readied(repository, (&mut committing, &mut forked), &named, &ahead).await? {
+      Readied::Land(pins) => pins,
+      Readied::Again => continue,
+      Readied::Refused(outcome) => {
         give_back(forked);
         return Some(outcome);
       }
-    }
-    let landing_step = slates_rt::futures::doing("hg_push::landing");
+    };
+    let judging_step = slates_rt::futures::doing("hg_push::landing");
     let tried = crate::state::with_state(|state| {
-      let tried = landing(
+      judge_built(
         state,
-        repository,
-        (principal, name),
-        unbundle,
-        forked.take(),
-        (
-          &mut Works::Built {
-            built: &mut built,
-            missed: false,
-            ahead: &ahead,
-          },
-          room,
-        ),
-      );
-      // What the landing's entry did not name is given back, whatever it answered.
-      crate::held_ahead::give_back(state, &ahead);
-      if matches!(tried, Landing::Done(_)) {
-        committing.landed(state);
-      }
-      tried
+        (repository, (principal, name), unbundle),
+        (forked.take(), &mut built, &plan, &ahead),
+        room,
+      )
     });
-    drop(landing_step);
-    match tried? {
-      Landing::Done(outcome) => return outcome,
+    drop(judging_step);
+    let landed = match tried? {
+      Judging::Done(outcome) => outcome,
+      // Its creates made a slice a turn ahead of its landing's step, under the turn it holds (goal 93, the landing spin).
+      Judging::Judged(prepared) => {
+        land_sliced((principal, repository), prepared, &ahead, room).await
+      }
       // The landing's plan named a work not built: the view moved between the plan and the landing. Built again while
       // the plan changes; the same plan missing twice is refused, typed, never looped on.
-      Landing::Unbuilt(back) => {
+      Judging::Unbuilt(back) => {
+        crate::state::with_state(|state| crate::held_ahead::give_back(state, &ahead))?;
         forked = *back;
         if last_plan.as_ref() == Some(&plan) {
           give_back(forked);
           return Some(PushOutcome::refused(&abort(UNBUILT.to_vec())));
         }
         last_plan = Some(plan);
+        continue;
       }
-    }
+    };
+    // What its entry did not name given back whatever it answered, and its turn noted landed.
+    crate::state::with_state(|state| {
+      crate::held_ahead::give_back(state, &ahead);
+      committing.landed(state);
+    })?;
+    return landed;
   }
+}
+
+/// Where a push stands once its works are built and held ahead ([`readied`]).
+enum Readied {
+  /// It lands now, its named texts held whole by these pins until the landing ends (A-887).
+  Land(Vec<vcs_store::named_objects::ReadPin>),
+  /// Its fork was re-based: its works are built again over the index as it is now.
+  Again,
+  /// It is refused so.
+  Refused(PushOutcome),
+}
+
+/// A push's landing turn taken ([`Committing::ready`]) and the named texts its works name brought back through its fork
+/// ([`bring_back_named`]): it lands, it is built again, or it is refused, what it held ahead given back but for the
+/// first. None where the store went away.
+async fn readied(
+  repository: RepositoryId,
+  (committing, forked): (&mut Committing, &mut Option<Forked>),
+  named: &[NamedRevision],
+  ahead: &[crate::held_ahead::HeldAhead],
+) -> Option<Readied> {
+  let readied = match committing.ready(repository, forked).await? {
+    Ok(true) => match bring_back_named(repository, forked.as_ref(), named).await {
+      Ok(pins) => return Some(Readied::Land(pins)),
+      Err(_) => Readied::Refused(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec()))),
+    },
+    Ok(false) => Readied::Again,
+    Err(outcome) => Readied::Refused(outcome),
+  };
+  crate::state::with_state(|state| crate::held_ahead::give_back(state, ahead))?;
+  Some(readied)
+}
+
+/// A push's landing judged in a step of its own, over its works built ([`judged_landing`]): its driver lands what it
+/// judged ([`land_sliced`]), then gives back what its entry did not name and notes its turn landed.
+fn judge_built(
+  state: &mut ShardState,
+  (repository, (principal, name), unbundle): (RepositoryId, (&Principal, [u8; 32]), &Unbundle),
+  (forked, built, plan, ahead): (
+    Option<Forked>,
+    &mut BTreeMap<WorkKey, Increment>,
+    &[WorkKey],
+    &[crate::held_ahead::HeldAhead],
+  ),
+  room: &mut Admission,
+) -> Judging {
+  judged_landing(
+    state,
+    repository,
+    (principal, name),
+    unbundle,
+    forked,
+    (
+      &mut Works::Built {
+        built,
+        missed: false,
+        ahead,
+        uses: &mut uses_of(plan),
+      },
+      room,
+    ),
+  )
 }
 
 /// A push's entry's commit under its repository's landing turn (main 01a20182's rulings of 2026-11-22 07:32 and 12:00):
@@ -1949,14 +2132,19 @@ fn uses_of(plan: &[WorkKey]) -> BTreeMap<WorkKey, usize> {
 
 /// Gives a push's fork back where its landing will not take it.
 fn give_back(forked: Option<Forked>) {
+  if forked.is_some() {
+    let _ = crate::state::with_state(|state| give_back_in(state, forked));
+  }
+}
+
+/// [`give_back`] on a shard whose state the caller holds already (a nested `with_state` would answer nothing).
+fn give_back_in(state: &mut ShardState, forked: Option<Forked>) {
   let Some(forked) = forked else {
     return;
   };
-  let _ = crate::state::with_state(|state| {
-    if release_index(state, forked.fork).is_err() {
-      state.count(vcs_store::RELEASE_REFUSED, 1);
-    }
-  });
+  if release_index(state, forked.fork).is_err() {
+    state.count(vcs_store::RELEASE_REFUSED, 1);
+  }
 }
 
 /// Counter: a push's work built a unit a turn before its landing (A-767 C1, the push spin; main's ruling (1)). Format: a
@@ -1964,6 +2152,29 @@ fn give_back(forked: Option<Forked>) {
 pub(crate) const WORKS_BUILT: &str = "vcs.hg.push_works_built";
 /// Counter: the turns a push's works took to build. Format: a counter name in the status report.
 pub(crate) const WORK_TURNS: &str = "vcs.hg.push_work_turns";
+
+/// [`landed_after_builds`]' try, before its judge: a fork another landing made stale while its segments landed re-based
+/// first ([`Committing::fresh`]), then its works built and held ahead over it ([`works_held_ahead`]). The push's refusal
+/// where either refused it; `None` where the store went away.
+async fn fresh_works_held_ahead(
+  repository: RepositoryId,
+  (principal, name): (&Principal, [u8; 32]),
+  unbundle: &Unbundle,
+  (committing, forked): (&mut Committing, &mut Option<Forked>),
+  (room, pinned): (&Admission, &mut crate::green_ready::Pinned),
+) -> Option<Result<(Vec<WorkKey>, BuiltWorks, Vec<crate::held_ahead::HeldAhead>), PushOutcome>> {
+  if let Err(outcome) = committing.fresh(repository, forked).await? {
+    return Some(Err(outcome));
+  }
+  works_held_ahead(
+    repository,
+    (principal, name),
+    unbundle,
+    forked.as_ref(),
+    (room, pinned),
+  )
+  .await
+}
 
 /// A landing try's works and their increments, held ahead of its step. The works first, a unit a turn (main's ruling
 /// (1)): the landing's one step takes them, never builds them. Their increments held in the content store next, a unit
@@ -1974,149 +2185,71 @@ async fn works_held_ahead(
   (principal, name): (&Principal, [u8; 32]),
   unbundle: &Unbundle,
   forked: Option<&Forked>,
-  room: &Admission,
-) -> Option<
-  Result<
-    (
-      Vec<WorkKey>,
-      BTreeMap<WorkKey, Vec<Increment>>,
-      Vec<crate::held_ahead::HeldAhead>,
-    ),
-    PushOutcome,
-  >,
-> {
-  let (plan, built) =
-    match built_works(repository, (principal, name), unbundle, forked, room).await? {
-      Ok(planned) => planned,
-      Err(outcome) => return Some(Err(outcome)),
-    };
-  let ahead = match held_ahead_waiting(repository, &built).await? {
+  (room, pinned): (&Admission, &mut crate::green_ready::Pinned),
+) -> Option<Result<(Vec<WorkKey>, BuiltWorks, Vec<crate::held_ahead::HeldAhead>), PushOutcome>> {
+  let (plan, built) = match built_works(
+    repository,
+    (principal, name),
+    unbundle,
+    forked,
+    (room, pinned),
+  )
+  .await?
+  {
+    Ok(planned) => planned,
+    Err(outcome) => return Some(Err(outcome)),
+  };
+  let ahead = match held_ahead_waiting(repository, &built.0).await? {
     Ok(ahead) => ahead,
     Err(refusal) => return Some(Err(hold_refused_outcome(refusal))),
   };
-  let uses = uses_of(&plan);
-  let mut copies: BTreeMap<WorkKey, Vec<Increment>> = built
-    .into_iter()
-    .map(|(key, work)| {
-      let count = uses.get(&key).copied().unwrap_or(1).max(1);
-      let mut list = Vec::with_capacity(count);
-      for _ in 1..count {
-        list.push(work.clone());
-      }
-      list.push(work);
-      (key, list)
-    })
-    .collect();
-  // Works name whole-file blobs in the content plane (A-760) so `held_ahead` holds only their
-  // identities; read each named run right before the landing step so `Green::judge_named` can
-  // commit them as `Content::Named` and drop the buffers immediately.
-  for list in copies.values_mut() {
-    for work in list {
-      if vcs_store::named_objects::read_named_work_async(repository, work)
-        .await?
-        .is_err()
-      {
-        let _ = crate::state::with_state(|state| crate::held_ahead::give_back(state, &ahead));
-        return Some(Err(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec()))));
-      }
-    }
-  }
-  Some(Ok((plan, copies, ahead)))
+  Some(Ok((plan, built, ahead)))
 }
 
-/// Advances one planned work `key` asynchronously to completion, fetching let-go endpoints and
-/// any let-go file revisions between turns.
-async fn build_one_work(
+/// A push's works by key, and each file revision they name by its stored bytes' object (A-887): the object, the path
+/// and the node it is brought back by, each once.
+type BuiltWorks = (BTreeMap<WorkKey, Increment>, Vec<NamedRevision>);
+
+/// A file revision a push's work names by its stored bytes' object (A-887): the object, the file's path and the
+/// revision's node.
+type NamedRevision = (slates_merge::named::Identity, Vec<u8>, Node);
+
+/// Brings back from the node's changeset store, through `forked`'s fork, each of `named` whose windows the content store
+/// let go once its segment was durable (A-887; main 01a20182's ruling of 2026-11-24 00:16 on the window before the
+/// entry commits): each pinned from a landed let-go before it is asked for, so none goes while another comes back, and
+/// kept until the pins drop at the landing's end. The judge then reads every named run from the content store
+/// (`svn_commit::read_named`), a clone's as the work's own. Refused as the first refused bring-back.
+async fn bring_back_named(
   repository: RepositoryId,
-  name: [u8; 32],
-  key: WorkKey,
   forked: Option<&Forked>,
-  room: &Admission,
-) -> Option<Result<Increment, PushOutcome>> {
-  let verified = Verified::default();
-  let (green, base_version, base, head) = key;
-  let moved = Move {
-    name,
-    base_version,
-    base: base.as_ref(),
-    head: &head,
-  };
-  let endpoints = [base, Some(head)];
-  let Ok(overlay_data) = fetch_work_endpoints(repository, forked, &endpoints).await? else {
-    return Some(Err(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec()))));
-  };
-  let mut layout_room = *room;
-  let begun = crate::state::with_state(|state| {
-    vcs_store::lent_state(state, |state| {
-      let held = held_over(state, repository, forked)?;
-      let overlay = slates_hg::push::held::OverlayHeld::new(
-        &held,
-        overlay_data.changesets,
-        overlay_data.manifests,
-      );
-      let pace = slates_merge::pace::Pace::new(slates_rt::futures::now_ns);
-      Some(tree::begin_work(
-        &moved,
-        (&verified, &overlay),
-        (room.left(), pace),
-        &mut layout_room,
-      ))
-    })
-  })
-  .flatten()?;
-  let mut building = match begun {
-    Ok(building) => building,
-    Err(refused) => {
-      return Some(Err(PushOutcome::refused(&abort(work_refused_words(
-        &refused,
-      )))));
+  named: &[NamedRevision],
+) -> Result<Vec<vcs_store::named_objects::ReadPin>, BringBackRefused> {
+  let mut pins = Vec::new();
+  for (identity, path, node) in named {
+    let whole = crate::state::with_state(|state| vcs_store::hg_named::held_whole(state, *identity));
+    if whole.unwrap_or(false) {
+      continue;
     }
-  };
-  loop {
-    let advanced = crate::state::with_state(|state| {
-      let quantum = state.config.step_quantum_ns() / 2;
-      building
-        .pace()
-        .turn(slates_rt::futures::now_ns().saturating_add(quantum.max(1)));
-      state.count(WORK_TURNS, 1);
-      vcs_store::lent_state(state, |state| {
-        let engine = state.greens.get(&green)?;
-        let held = held_over(state, repository, forked)?;
-        Some(building.advance(&engine, (&verified, &held)))
-      })
-    })
-    .flatten()?;
-    match advanced {
-      // The turn waited for a file revision the repository holds whose text is not at hand (A-767 C1: one an import
-      // let go): read from the node's changeset store between turns and brought back into the content store.
-      None if building.ask_waited(room.left()) => {
-        if !vcs_store::hg_view::answer_store_wants(&mut building, repository).await {
-          return None;
-        }
-        // Its window goes back into the shard's chunk store, lent to the content store for the step.
-        let brought = crate::state::with_state(|state| {
-          vcs_store::lent_state(state, |state| {
-            brought_back(state, repository, forked, &mut building)
-          })
-        })
-        .flatten();
-        if brought.is_none() {
-          return Some(Err(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec()))));
-        }
-      }
-      None => slates_rt::futures::yield_now().await,
-      Some(Ok(work)) => {
-        let _ = crate::state::with_state(|state| state.count(WORKS_BUILT, 1));
-        return Some(Ok(work.increment));
-      }
-      Some(Err(refused)) => {
-        return Some(Err(PushOutcome::refused(&abort(work_refused_words(
-          &refused,
-        )))));
-      }
+    let (pin, _) = vcs_store::named_objects::pin_range(*identity, (0, identity.len))
+      .map_err(|_| BringBackRefused::NotHeld)?;
+    pins.push(pin);
+    let revision = (path.clone(), *node);
+    match forked {
+      Some(forked) => bring_back_file_on(&mut ThisShard, repository, forked, revision).await?,
+      None => bring_back_file_on(&mut ThisShard, repository, Committed, revision).await?,
     }
+    let whole = crate::state::with_state(|state| vcs_store::hg_named::held_whole(state, *identity));
+    if !whole.unwrap_or(false) {
+      return Err(BringBackRefused::NotWhole);
+    }
+    crate::state::with_state(|state| state.count(PUSHED_TEXTS_BROUGHT_BACK, 1));
   }
+  Ok(pins)
 }
+
+/// Counter: a push's named file text brought back from the node's changeset store through its fork before its landing,
+/// its windows let go once its segment was durable (A-887). Format: a counter name in the status report.
+pub(crate) const PUSHED_TEXTS_BROUGHT_BACK: &str = "vcs.hg.pushed_texts_brought_back";
 
 /// The works `forked`'s push makes, built before its landing a unit a turn (A-767 C1, the push spin; main's ruling (1)
 /// of 2026-11-21 13:26): its moves planned as the landing will judge them ([`Works::Planning`], within a copy of
@@ -2129,8 +2262,8 @@ async fn built_works(
   (principal, name): (&Principal, [u8; 32]),
   unbundle: &Unbundle,
   forked: Option<&Forked>,
-  room: &Admission,
-) -> Option<Result<(Vec<WorkKey>, BTreeMap<WorkKey, Increment>), PushOutcome>> {
+  (room, pinned): (&Admission, &mut crate::green_ready::Pinned),
+) -> Option<Result<(Vec<WorkKey>, BuiltWorks), PushOutcome>> {
   // A-740: a shard stuck in a work's turn names it.
   let _doing = slates_rt::futures::doing("hg_push::works");
   let mut plan = Vec::new();
@@ -2151,19 +2284,225 @@ async fn built_works(
   if let Err(outcome) = planned {
     return Some(Err(outcome));
   }
+  // Each line the push moves that owes its push (P2: a line an earlier push made) is made through the door first, as a
+  // command reaches any green, and held made until the push ends: its work is built on its content.
+  let moved: BTreeSet<DbVolumeId> = plan.iter().map(|(green, ..)| *green).collect();
+  if let Err(outcome) = made_for_moved(moved, pinned).await? {
+    return Some(Err(outcome));
+  }
   let mut built = BTreeMap::new();
+  let mut named: Vec<NamedRevision> = Vec::new();
   for key in &plan {
     if built.contains_key(key) {
       continue;
     }
-    match build_one_work(repository, name, *key, forked, room).await? {
-      Ok(increment) => {
+    match built_one(repository, name, forked, key, room).await? {
+      Ok((increment, mut found)) => {
+        named.append(&mut found);
         built.insert(*key, increment);
       }
       Err(outcome) => return Some(Err(outcome)),
     }
   }
-  Some(Ok((plan, built)))
+  // Each once, in n log n: a push of a history's tree names thousands of files, a scan for each was quadratic.
+  named.sort_unstable();
+  named.dedup();
+  Some(Ok((plan, (built, named))))
+}
+
+/// [`built_works`]'s lines: each line the push moves that owes its push (P2: a line an earlier push made) made through
+/// the door, as a command reaches any green, and held made until the push ends. Refused not available for a line that
+/// could not be made; none when the store went away.
+async fn made_for_moved(
+  moved: BTreeSet<DbVolumeId>,
+  pinned: &mut crate::green_ready::Pinned,
+) -> Option<Result<(), PushOutcome>> {
+  for green in moved {
+    if !crate::green_ready::made_for(green, pinned).await? {
+      return Some(Err(PushOutcome::refused(&abort(NOT_AVAILABLE.to_vec()))));
+    }
+  }
+  Some(Ok(()))
+}
+
+/// [`built_works`]'s work for one planned `key`: begun ([`begun_work`]) and built ([`work_built`]), with the revisions
+/// its objects name. What refused it; none when the store went away.
+async fn built_one(
+  repository: RepositoryId,
+  name: [u8; 32],
+  forked: Option<&Forked>,
+  key: &WorkKey,
+  room: &Admission,
+) -> Option<Result<(Increment, Vec<NamedRevision>), PushOutcome>> {
+  let (green, base_version, base, head) = *key;
+  let moved = Move {
+    name,
+    base_version,
+    base: base.as_ref(),
+    head: &head,
+  };
+  let mut building = match begun_work(repository, forked, &moved, room).await? {
+    Ok(building) => building,
+    Err(outcome) => return Some(Err(outcome)),
+  };
+  let (increment, objects) =
+    match work_built(repository, forked, green, &mut building, room).await? {
+      Ok(built) => built,
+      Err(outcome) => return Some(Err(outcome)),
+    };
+  let named = objects
+    .into_iter()
+    .filter_map(|object| {
+      let node = Node::try_from(object.key.as_bytes()).ok()?;
+      Some((object.identity, object.path.into_bytes(), node))
+    })
+    .collect();
+  Some(Ok((increment, named)))
+}
+
+/// `moved`'s work begun ([`built_works`]): its base's and its head's trees laid out in a turn of their own
+/// (`tree::begin_work`), a changeset or manifest the repository holds whose text was let go once landed read whole from
+/// the node's changeset store and given to the layout in its object's place, and the trees laid out again (goal 93, C1
+/// (1)), each text once, at most [`LAYOUT_TEXTS`]. What refused it; none when the store went away.
+async fn begun_work(
+  repository: RepositoryId,
+  forked: Option<&Forked>,
+  moved: &Move<'_>,
+  room: &Admission,
+) -> Option<Result<tree::WorkBuild, PushOutcome>> {
+  let verified = Verified::default();
+  let mut given: Vec<(Node, Vec<u8>)> = Vec::new();
+  loop {
+    let mut layout_room = *room;
+    let begun = crate::state::with_state(|state| {
+      vcs_store::lent_state(state, |state| {
+        let held = held_over(state, repository, forked, &given)?;
+        let pace = slates_merge::pace::Pace::new(slates_rt::futures::now_ns);
+        Some(tree::begin_work(
+          moved,
+          (&verified, &held),
+          (room.left(), pace),
+          &mut layout_room,
+        ))
+      })
+    })
+    .flatten()?;
+    match begun {
+      Ok(building) => return Some(Ok(building)),
+      Err(tree::WorkRefused::Layout(tree::LayoutRefusal::NotAtHand { log, node }))
+        if given.len() < LAYOUT_TEXTS && !given.iter().any(|(read, _)| *read == node) =>
+      {
+        let read = match forked {
+          Some(forked) => log_text_read(&mut ThisShard, (repository, forked), (log, node)).await,
+          None => log_text_read(&mut ThisShard, (repository, Committed), (log, node)).await,
+        };
+        match read {
+          Some(text) => {
+            let _ = crate::state::with_state(|state| state.count(WORK_LOG_TEXTS_READ, 1));
+            given.push((node, text));
+          }
+          None => return Some(Err(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec())))),
+        }
+      }
+      Err(refused) => {
+        return Some(Err(PushOutcome::refused(&abort(work_refused_words(
+          &refused,
+        )))));
+      }
+    }
+  }
+}
+
+/// The whole text of the changeset or manifest `node` a reader found not at hand (goal 93, C1 (1): let go once landed;
+/// a work's layout, a made changeset's parent, a named file's resolution), read from the node's changeset store under
+/// its log's path within the length its row records over the push's fork or the store's own index (`over`): given to the reader
+/// in its object's place, so no delta chain is brought back link by link. None where the repository holds no such
+/// revision or the store gave no text.
+pub(crate) async fn log_text_read<L: ShardLender, O: IndexOver>(
+  lender: &mut L,
+  (repository, over): (RepositoryId, O),
+  (log, node): (slates_hg::index::Log<'static>, Node),
+) -> Option<Vec<u8>> {
+  let path = match log {
+    slates_hg::index::Log::Changelog => slates_hg::push::intake::CHANGELOG_PATH,
+    _ => slates_hg::push::intake::MANIFEST_PATH,
+  };
+  let len = lender
+    .lend(|state| log_held(state, (repository, over.forked()), log, &node))
+    .flatten()?
+    .len;
+  let (_, _, text) = asked_text_on(lender, repository, (path.to_vec(), node), len)
+    .await
+    .ok()?;
+  Some(text)
+}
+
+/// `building`'s work built ([`built_works`]): its builder advanced a turn at a time over `green` under half the shard's
+/// step quantum, the push's revisions read through its fork, a file revision a turn waited for read from the node's
+/// changeset store between turns ([`waited_text_brought`]). Its increment and the files it names by their stored objects
+/// (A-887), or what refused it; none when the store went
+/// away.
+async fn work_built(
+  repository: RepositoryId,
+  forked: Option<&Forked>,
+  green: DbVolumeId,
+  building: &mut tree::WorkBuild,
+  room: &Admission,
+) -> Option<Result<(Increment, Vec<slates_merge::push::NamedObject>), PushOutcome>> {
+  let verified = Verified::default();
+  loop {
+    let advanced = crate::state::with_state(|state| {
+      let quantum = state.config.step_quantum_ns() / 2;
+      building
+        .pace()
+        .turn(slates_rt::futures::now_ns().saturating_add(quantum.max(1)));
+      state.count(WORK_TURNS, 1);
+      vcs_store::lent_state(state, |state| {
+        let engine = state.greens.get(&green)?;
+        let held = held_over(state, repository, forked, &[])?;
+        Some(building.advance(&engine, (&verified, &held)))
+      })
+    })
+    .flatten()?;
+    match advanced {
+      None if building.ask_waited(room.left()) => {
+        if !waited_text_brought(repository, forked, building).await? {
+          return Some(Err(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec()))));
+        }
+      }
+      None => slates_rt::futures::yield_now().await,
+      Some(Ok(work)) => {
+        let _ = crate::state::with_state(|state| {
+          state.count(WORKS_BUILT, 1);
+          state.count(crate::repository::push::FILES_NAMED, work.reads.named);
+        });
+        return Some(Ok((work.increment, work.named)));
+      }
+      Some(Err(refused)) => {
+        return Some(Err(PushOutcome::refused(&abort(work_refused_words(
+          &refused,
+        )))));
+      }
+    }
+  }
+}
+
+/// The file revision a work's turn waited for, the repository's whose text is not at hand (A-767 C1: one an import let
+/// go), read from the node's changeset store between turns and brought back into the content store: its window goes back
+/// into the shard's chunk store, lent to the content store within the room its bytes take (`brought_back`'s
+/// `within_budget`, which grows the arena first: never inside a `lent_state`). Whether it was brought back; none where
+/// the store did not answer.
+async fn waited_text_brought(
+  repository: RepositoryId,
+  forked: Option<&Forked>,
+  building: &mut tree::WorkBuild,
+) -> Option<bool> {
+  if !vcs_store::hg_view::answer_store_wants(building, repository).await {
+    return None;
+  }
+  let brought =
+    crate::state::with_state(|state| brought_back(state, repository, forked, building)).flatten();
+  Some(brought.is_some())
 }
 
 /// Why [`held_ahead_waiting`] could not hold a push's works in the content store before its landing.
@@ -2285,14 +2624,26 @@ pub(crate) const WORK_TEXTS_READ: &str = "vcs.hg.push_work_texts_read";
 
 /// The text `building` was given for the file revision it waited for, brought back into repository `id`'s content
 /// store by the identities the push's index (its fork's, else the store's) names: none where nothing was given or the
-/// store refused it (its budget, bytes not the revision's own).
+/// store refused it (its budget, bytes not the revision's own). Called outside any `lent_state`, since its
+/// [`vcs_store::within_budget`] grows the arena before it lends the chunks (refused `OutOfReach` inside one).
 fn brought_back(
   state: &mut ShardState,
   id: RepositoryId,
   forked: Option<&Forked>,
   building: &mut tree::WorkBuild,
 ) -> Option<()> {
-  let (path, node, text) = building.take_given()?;
+  let given = building.take_given()?;
+  text_brought_back(state, (id, forked), given)
+}
+
+/// The text `given` for a file revision (its path, node and text), brought back into repository `id`'s content store
+/// by the identities the index names (`forked`'s, else the store's): [`brought_back`]'s, and a new line's owed build's
+/// at its materialization (`crate::green_ready`). None where the store refused it. Called outside any `lent_state`.
+pub(crate) fn text_brought_back(
+  state: &mut ShardState,
+  (id, forked): (RepositoryId, Option<&Forked>),
+  (path, node, text): (Vec<u8>, Node, Vec<u8>),
+) -> Option<()> {
   // Brought back within the room its bytes take, lent to the content store for the step.
   let lend = u64::try_from(text.len()).unwrap_or(u64::MAX);
   vcs_store::within_budget(state, lend, |stores| {
@@ -2309,49 +2660,169 @@ fn brought_back(
 /// status report.
 pub(crate) const LANDED_TEXTS_BROUGHT_BACK: &str = "vcs.hg.landed_texts_brought_back";
 
-/// Brings back the windows of the file revision `node` of `path` that repository `repository` holds (goal 93 item 2b(b);
-/// w-shared's seam 1, main's ruling of 2026-11-22 18:43): where any was let go once its segment landed
+/// Derived: the most texts a work's layout reads from the node's changeset store before it lays both trees out
+/// (goal 93, C1 (1)): it lays out two trees, the move's base and its head, each from a changeset and its manifest, and
+/// each text read is given to it when it lays out again.
+const LAYOUT_TEXTS: usize = 4;
+
+/// Counter: a changeset's or a manifest's text a push's work read from the node's changeset store, its windows let go
+/// once landed (goal 93, C1 (1)), before its trees were laid out: what main's P5 measures as a push's asks, the parent's
+/// manifest read back named apart from [`LANDED_LOG_TEXTS_BROUGHT_BACK`]'s homes. Format: a counter name in the status
+/// report.
+pub(crate) const WORK_LOG_TEXTS_READ: &str = "vcs.hg.push_work_log_texts_read";
+
+/// Counter: a landed revision's bring-back refused, the repository holding no such revision on the shard
+/// ([`BringBackRefused::NotHeld`]). Format: a counter name in the status report.
+pub(crate) const BRING_BACK_NOT_HELD: &str = "vcs.hg.landed_bring_back_not_held";
+/// Counter: a landed revision's bring-back refused, the node's changeset store not answering the ask for its text
+/// ([`BringBackRefused::StoreUnanswered`]). Format: a counter name in the status report.
+pub(crate) const BRING_BACK_STORE_UNANSWERED: &str = "vcs.hg.landed_bring_back_store_unanswered";
+/// Counter: a landed revision's bring-back refused, the store keeping no such revision or giving no text
+/// ([`BringBackRefused::NoText`]). Format: a counter name in the status report.
+pub(crate) const BRING_BACK_NO_TEXT: &str = "vcs.hg.landed_bring_back_no_text";
+/// Counter: a landed revision's bring-back refused by the content store ([`BringBackRefused::Content`]). Format: a
+/// counter name in the status report.
+pub(crate) const BRING_BACK_CONTENT_REFUSED: &str = "vcs.hg.landed_bring_back_content_refused";
+/// Counter: a landed revision put back, yet not held whole after ([`BringBackRefused::NotWhole`]). Format: a counter
+/// name in the status report.
+pub(crate) const BRING_BACK_NOT_WHOLE: &str = "vcs.hg.landed_bring_back_not_whole";
+
+/// Why [`bring_back`] did not bring a landed revision's windows back whole (goal 93 item 2b(b)): each kind counted where
+/// it is refused ([`BringBackRefused::counter`]) and handed to the home's read that asked
+/// (`vcs_store::homes::LandedRefused::Revision`), never a bare false (§2 item 9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BringBackRefused {
+  /// The repository holds no such revision on this shard.
+  NotHeld,
+  /// The node's changeset store did not answer the ask for its text: its owner busy, gone or refusing
+  /// ([`hg_view::answer_store_wants`]).
+  StoreUnanswered,
+  /// The store answered, but kept no such revision or gave no text for it.
+  NoText,
+  /// The content store refused the text: its room, or bytes not the revision's own.
+  Content(slates_vcs::ContentRefused),
+  /// Put back, yet its object not held whole after.
+  NotWhole,
+}
+
+impl BringBackRefused {
+  /// This kind's counter in the status report.
+  pub(crate) const fn counter(self) -> &'static str {
+    match self {
+      BringBackRefused::NotHeld => BRING_BACK_NOT_HELD,
+      BringBackRefused::StoreUnanswered => BRING_BACK_STORE_UNANSWERED,
+      BringBackRefused::NoText => BRING_BACK_NO_TEXT,
+      BringBackRefused::Content(_) => BRING_BACK_CONTENT_REFUSED,
+      BringBackRefused::NotWhole => BRING_BACK_NOT_WHOLE,
+    }
+  }
+}
+
+/// Brings back the windows of the revision `node` that repository `repository` holds under `path` (goal 93 item 2b(b);
+/// w-shared's seam 1, main's ruling of 2026-11-22 18:43): a file's, or the changelog's or manifest log's by the path
+/// their kept texts are named with (`bring_back_log`). Where any window was let go once its segment landed
 /// ([`hg_run::let_go_windows`](super::hg_run::let_go_windows)), its whole text is read from the node's changeset store
 /// off the shard's step ([`hg_view::answer_store_wants`]), then put back by the identities the repository's index
-/// names, within the room its bytes take. True where its block and bytes are held whole after (brought back, or never
-/// let go); false where the repository holds no such revision here, the store gave no text, or the content store
-/// refused it.
-pub(crate) async fn bring_back(repository: RepositoryId, (path, node): (Vec<u8>, Node)) -> bool {
-  if let Some(log) = whole_log(&path) {
-    return bring_back_log(repository, (log, path), node).await;
-  }
-  let Some((len, whole)) =
-    crate::state::with_state(|state| held_whole(state, repository, (&path, &node))).flatten()
-  else {
-    return false;
+/// names, within the room its bytes take ([`file_put_back`]). Ok where it is held whole after (brought back, or never
+/// let go); otherwise the refusal, counted by its kind. The shard's state is this thread's, lent a step at a time
+/// ([`bring_back_on`] over `ThisShard`).
+pub(crate) async fn bring_back(
+  repository: RepositoryId,
+  revision: (Vec<u8>, Node),
+) -> Result<(), BringBackRefused> {
+  bring_back_on(&mut ThisShard, repository, revision).await
+}
+
+/// [`bring_back`] over the shard's state as `lender` lends it a step at a time: this thread's (`ThisShard`), or one a
+/// caller holds already (`vcs_store::HeldShard`, a recovery's).
+pub(crate) async fn bring_back_on<L: ShardLender>(
+  lender: &mut L,
+  repository: RepositoryId,
+  (path, node): (Vec<u8>, Node),
+) -> Result<(), BringBackRefused> {
+  let brought = match whole_log(&path) {
+    Some(log) => bring_back_log_on(lender, repository, Committed, (log, path), node).await,
+    None => bring_back_file_on(lender, repository, Committed, (path, node)).await,
   };
+  if let Err(refused) = brought {
+    lender.lend(|state| state.count(refused.counter(), 1));
+  }
+  brought
+}
+
+/// Which index a bring-back finds a revision's names in (A-887): the repository's own ([`Committed`]), or a push's fork
+/// before its entry commits (`&Forked`). A type, not an `Option<&Forked>`, so the bring-back a read parks on, which
+/// never has a fork, holds nothing across its waits that cannot move between threads (a fork's index keeps cells).
+pub(crate) trait IndexOver: Copy {
+  /// The fork, if any.
+  fn forked(&self) -> Option<&Forked>;
+}
+
+/// The repository's own index ([`IndexOver`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Committed;
+
+impl IndexOver for Committed {
+  fn forked(&self) -> Option<&Forked> {
+    None
+  }
+}
+
+impl IndexOver for &Forked {
+  fn forked(&self) -> Option<&Forked> {
+    Some(self)
+  }
+}
+
+/// [`bring_back_on`] for a file's revision, its refusal not yet counted: by the revision the repository's index holds,
+/// or, for a push not yet landed, its fork's (A-887: a push's texts leave once their segment is durable, before its
+/// entry).
+async fn bring_back_file_on<L: ShardLender, O: IndexOver>(
+  lender: &mut L,
+  repository: RepositoryId,
+  over: O,
+  (path, node): (Vec<u8>, Node),
+) -> Result<(), BringBackRefused> {
+  let (len, whole) = lender
+    .lend(|state| held_whole(state, (repository, over.forked()), (&path, &node)))
+    .flatten()
+    .ok_or(BringBackRefused::NotHeld)?;
   if whole {
-    return true;
+    return Ok(());
   }
-  let mut ask = slates_hg::push::held::TextAsk::new(path, node, len);
-  if !hg_view::answer_store_wants(&mut ask, repository).await {
-    return false;
+  let (path, node, text) = asked_text_on(lender, repository, (path, node), len).await?;
+  lender
+    .lend(|state| file_put_back(state, (repository, over.forked()), (&path, &node), &text))
+    .unwrap_or(Err(BringBackRefused::NotHeld))
+}
+
+/// Puts the text `text` of `path`'s revision `node` back into repository `repository`'s content store by the identities
+/// its index names, within the room its bytes take, counted once held whole. [`vcs_store::within_budget`] grows the
+/// shard's arena from its pool before it lends the chunks, so it runs outside any `lent_state`: inside one the room
+/// is out of reach (`ContentRefused::OutOfReach`). Before 2026-11-23 it ran inside one, with only the arena's slack, and
+/// once a publication had given the idle extents back the 49th of 120 bring-backs was refused `OverBudget` (w-tsan).
+fn file_put_back(
+  state: &mut ShardState,
+  (repository, forked): (RepositoryId, Option<&Forked>),
+  (path, node): (&[u8], &Node),
+  text: &[u8],
+) -> Result<(), BringBackRefused> {
+  let lend = u64::try_from(text.len()).unwrap_or(u64::MAX);
+  let (_, whole) = vcs_store::within_budget(state, lend, |stores| {
+    let (content, store) = stores
+      .mercurial(repository)
+      .ok_or(BringBackRefused::NotHeld)?;
+    let index = forked.map_or(&store.index, |forked| &forked.fork);
+    slates_hg::push::held::bring_back_file((index, content), (path, node), text)
+      .map_err(BringBackRefused::Content)?;
+    slates_hg::push::held::file_text_held((index, content), (path, node))
+      .ok_or(BringBackRefused::NotHeld)
+  })?;
+  if !whole {
+    return Err(BringBackRefused::NotWhole);
   }
-  let Some((path, node, text)) = ask.taken() else {
-    return false;
-  };
-  crate::state::with_state(|state| {
-    let lend = u64::try_from(text.len()).unwrap_or(u64::MAX);
-    let back = vcs_store::lent_state(state, |state| {
-      vcs_store::within_budget(state, lend, |stores| {
-        let (content, store) = stores.mercurial(repository)?;
-        slates_hg::push::held::bring_back_file((&store.index, content), (&path, &node), &text)
-          .ok()?;
-        slates_hg::push::held::file_text_held((&store.index, content), (&path, &node))
-      })
-    });
-    let whole = back.is_some_and(|(_, whole)| whole);
-    if whole {
-      state.count(LANDED_TEXTS_BROUGHT_BACK, 1);
-    }
-    whole
-  })
-  .unwrap_or(false)
+  state.count(LANDED_TEXTS_BROUGHT_BACK, 1);
+  Ok(())
 }
 
 /// Counter: a changelog's or a manifest's revision brought back whole from the node's changeset store by its node, its
@@ -2371,63 +2842,77 @@ fn whole_log(path: &[u8]) -> Option<slates_hg::index::Log<'static>> {
   }
 }
 
-/// [`bring_back`] for the changelog's or the manifest log's revision `node` (goal 93, C1 (1)): where its object was let
-/// go, its text read from the node's changeset store under `path`, and for a manifest kept as a delta the text of the
-/// revision it is against too, the delta made again from the two and put back only as the very delta its row names
-/// ([`slates_hg::push::held::bring_back_log`]). True where its object is held whole after.
-async fn bring_back_log(
+/// [`bring_back_on`] for the changelog's or the manifest log's revision `node` (goal 93, C1 (1)): where its object was
+/// let go, its text read from the node's changeset store under `path`, and for a manifest kept as a delta the text of
+/// the revision it is against too, the delta made again from the two and put back only as the very delta its row names
+/// ([`slates_hg::push::held::bring_back_log`]). Ok where its object is held whole after; its refusal not yet counted.
+pub(crate) async fn bring_back_log_on<L: ShardLender, O: IndexOver>(
+  lender: &mut L,
   repository: RepositoryId,
+  over: O,
   (log, path): (slates_hg::index::Log<'static>, Vec<u8>),
   node: Node,
-) -> bool {
-  let Some(held) =
-    crate::state::with_state(|state| log_held(state, repository, log, &node)).flatten()
-  else {
-    return false;
-  };
+) -> Result<(), BringBackRefused> {
+  let held = lender
+    .lend(|state| log_held(state, (repository, over.forked()), log, &node))
+    .flatten()
+    .ok_or(BringBackRefused::NotHeld)?;
   if held.whole {
-    return true;
+    return Ok(());
   }
-  let Some(text) = asked_text(repository, (path.clone(), node), held.len).await else {
-    return false;
-  };
+  let (path, _, text) = asked_text_on(lender, repository, (path, node), held.len).await?;
   let against = match held.against {
     Some(against) => {
-      let Some(len) = crate::state::with_state(|state| log_held(state, repository, log, &against))
+      let len = lender
+        .lend(|state| log_held(state, (repository, over.forked()), log, &against))
         .flatten()
-        .map(|held| held.len)
-      else {
-        return false;
-      };
-      let Some(text) = asked_text(repository, (path, against), len).await else {
-        return false;
-      };
+        .ok_or(BringBackRefused::NotHeld)?
+        .len;
+      let (_, _, text) = asked_text_on(lender, repository, (path, against), len).await?;
       Some(text)
     }
     None => None,
   };
-  crate::state::with_state(|state| {
-    let lend = u64::try_from(text.len()).unwrap_or(u64::MAX);
-    let whole = vcs_store::lent_state(state, |state| {
-      vcs_store::within_budget(state, lend, |stores| {
-        let (content, store) = stores.mercurial(repository)?;
-        slates_hg::push::held::bring_back_log(
-          (&store.index, content),
-          log,
-          &node,
-          (&text, against.as_deref()),
-        )
-        .ok()?;
-        slates_hg::push::held::log_text_held((&store.index, content), log, &node)
-      })
+  lender
+    .lend(|state| {
+      log_put_back(
+        state,
+        (repository, over.forked(), log, &node),
+        (&text, against.as_deref()),
+      )
     })
-    .is_some_and(|held| held.whole);
-    if whole {
-      state.count(LANDED_LOG_TEXTS_BROUGHT_BACK, 1);
-    }
-    whole
-  })
-  .unwrap_or(false)
+    .unwrap_or(Err(BringBackRefused::NotHeld))
+}
+
+/// Puts the changelog's or the manifest log's revision `node` back into repository `repository`'s content store from its
+/// `text` (and for a delta the text it is `against`), within the room its bytes take, counted once held whole: outside
+/// any `lent_state`, as [`file_put_back`] puts a file's.
+fn log_put_back(
+  state: &mut ShardState,
+  (repository, forked, log, node): (
+    RepositoryId,
+    Option<&Forked>,
+    slates_hg::index::Log<'static>,
+    &Node,
+  ),
+  (text, against): (&[u8], Option<&[u8]>),
+) -> Result<(), BringBackRefused> {
+  let lend = u64::try_from(text.len()).unwrap_or(u64::MAX);
+  let held = vcs_store::within_budget(state, lend, |stores| {
+    let (content, store) = stores
+      .mercurial(repository)
+      .ok_or(BringBackRefused::NotHeld)?;
+    let index = forked.map_or(&store.index, |forked| &forked.fork);
+    slates_hg::push::held::bring_back_log((index, content), log, node, (text, against))
+      .map_err(BringBackRefused::Content)?;
+    slates_hg::push::held::log_text_held((index, content), log, node)
+      .ok_or(BringBackRefused::NotHeld)
+  })?;
+  if !held.whole {
+    return Err(BringBackRefused::NotWhole);
+  }
+  state.count(LANDED_LOG_TEXTS_BROUGHT_BACK, 1);
+  Ok(())
 }
 
 /// A manifest endpoint whose delta chain hits a let-go revision on `vcs_disk` (goal 93 C1 (1)):
@@ -2541,83 +3026,25 @@ pub(crate) async fn fetch_missing_endpoints(
 ) -> Result<EndpointOverlay, ()> {
   let mut overlay = EndpointOverlay::default();
   for (node, len) in missing_cs {
-    let text = asked_text(
+    let (_, _, text) = asked_text_on(
+      &mut ThisShard,
       repository,
       (slates_hg::push::intake::CHANGELOG_PATH.to_vec(), node),
       len,
     )
     .await
-    .ok_or(())?;
+    .map_err(|_| ())?;
     overlay.changesets.insert(node, text);
   }
   for needed in missing_mf {
-    let away_text = asked_text(
+    let (_, _, away_text) = asked_text_on(
+      &mut ThisShard,
       repository,
       (slates_hg::push::intake::MANIFEST_PATH.to_vec(), needed.away),
       needed.away_len,
     )
     .await
-    .ok_or(())?;
-    let text = apply_needed_manifest(away_text, &needed.deltas).ok_or(())?;
-    overlay.manifests.insert(needed.target, text);
-  }
-  Ok(overlay)
-}
-
-/// Fetches any let-go endpoint changeset/manifest texts for `tree::begin_work` directly from the
-/// changeset store (at most 2 changesets and 2 manifests, without touching `ContentStore`).
-async fn fetch_work_endpoints(
-  repository: RepositoryId,
-  forked: Option<&Forked>,
-  endpoints: &[Option<Node>],
-) -> Option<Result<EndpointOverlay, ()>> {
-  let missing = crate::state::with_state(|state| {
-    vcs_store::lent_state(state, |state| {
-      let (content, store) = state.vcs_stores.mercurial_ref(repository)?;
-      let index = forked.map_or(&store.index, |f| &f.fork);
-      Some(missing_endpoint_logs(index, content, endpoints))
-    })
-  })
-  .flatten()?;
-  Some(fetch_missing_endpoints(repository, missing).await)
-}
-
-/// Synchronous counterpart of [`fetch_work_endpoints`] for shard tests holding `ShardState`.
-#[cfg(test)]
-pub(crate) fn fetch_work_endpoints_blocking(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  index_missing: (Vec<(Node, u64)>, Vec<NeededManifest>),
-) -> Result<EndpointOverlay, ()> {
-  let (missing_cs, missing_mf) = index_missing;
-  let mut overlay = EndpointOverlay::default();
-  if missing_cs.is_empty() && missing_mf.is_empty() {
-    return Ok(overlay);
-  }
-  let disk = state.vcs_disk.clone().ok_or(())?;
-  let from = u128::from_be_bytes(repository.bytes);
-  for (node, len) in missing_cs {
-    let mut ask = slates_hg::push::held::TextAsk::new(
-      slates_hg::push::intake::CHANGELOG_PATH.to_vec(),
-      node,
-      len,
-    );
-    if !crate::test_store::answer_wants_blocking(&disk, from, &mut ask) {
-      return Err(());
-    }
-    let (_, _, text) = ask.taken().ok_or(())?;
-    overlay.changesets.insert(node, text);
-  }
-  for needed in missing_mf {
-    let mut ask = slates_hg::push::held::TextAsk::new(
-      slates_hg::push::intake::MANIFEST_PATH.to_vec(),
-      needed.away,
-      needed.away_len,
-    );
-    if !crate::test_store::answer_wants_blocking(&disk, from, &mut ask) {
-      return Err(());
-    }
-    let (_, _, away_text) = ask.taken().ok_or(())?;
+    .map_err(|_| ())?;
     let text = apply_needed_manifest(away_text, &needed.deltas).ok_or(())?;
     overlay.manifests.insert(needed.target, text);
   }
@@ -2625,80 +3052,177 @@ pub(crate) fn fetch_work_endpoints_blocking(
 }
 
 /// The whole text of the revision `node` kept under `path`, at most `most` bytes, read from the node's changeset store
-/// off the shard's step ([`hg_view::answer_store_wants`]); none where the store gave none.
-pub(crate) async fn asked_text(
+/// off the shard's step ([`hg_view::answer_store_wants_on`], over the state `lender` lends), with the path and node it
+/// was asked by: refused where the store did not answer, or kept no such revision or gave no text.
+async fn asked_text_on<L: ShardLender>(
+  lender: &mut L,
   repository: RepositoryId,
   (path, node): (Vec<u8>, Node),
   most: u64,
-) -> Option<Vec<u8>> {
+) -> Result<(Vec<u8>, Node, Vec<u8>), BringBackRefused> {
   let mut ask = slates_hg::push::held::TextAsk::new(path, node, most);
-  if !hg_view::answer_store_wants(&mut ask, repository).await {
-    return None;
+  if !hg_view::answer_store_wants_on(lender, &mut ask, repository).await {
+    return Err(BringBackRefused::StoreUnanswered);
   }
-  ask.taken().map(|(_, _, text)| text)
+  ask.taken().ok_or(BringBackRefused::NoText)
 }
 
 /// [`slates_hg::push::held::log_text_held`] in repository `id`, read with the shard's chunks lent.
 fn log_held(
   state: &mut ShardState,
-  id: RepositoryId,
+  (id, forked): (RepositoryId, Option<&Forked>),
   log: slates_hg::index::Log<'static>,
   node: &Node,
 ) -> Option<slates_hg::push::held::LogTextHeld> {
   vcs_store::lent_state(state, |state| {
     vcs_store::within_budget(state, 0, |stores| {
       let (content, store) = stores.mercurial(id)?;
-      slates_hg::push::held::log_text_held((&store.index, content), log, node)
+      let index = forked.map_or(&store.index, |forked| &forked.fork);
+      slates_hg::push::held::log_text_held((index, content), log, node)
     })
   })
 }
 
-/// The length of the text of `path`'s revision `node` repository `id` holds, and whether its windows are held whole
-/// ([`slates_hg::push::held::file_text_held`]), read with the shard's chunks lent; none where it holds no such revision.
+/// The length of the text of `path`'s revision `node` repository `id` holds (in `forked`'s fork, for a push not yet
+/// landed), and whether its windows are held whole ([`slates_hg::push::held::file_text_held`]), read with the shard's
+/// chunks lent; none where it holds no such revision.
 fn held_whole(
   state: &mut ShardState,
-  id: RepositoryId,
+  (id, forked): (RepositoryId, Option<&Forked>),
   (path, node): (&[u8], &Node),
 ) -> Option<(u64, bool)> {
   vcs_store::lent_state(state, |state| {
     vcs_store::within_budget(state, 0, |stores| {
       let (content, store) = stores.mercurial(id)?;
-      slates_hg::push::held::file_text_held((&store.index, content), (path, node))
+      let index = forked.map_or(&store.index, |forked| &forked.fork);
+      slates_hg::push::held::file_text_held((index, content), (path, node))
     })
   })
 }
 
+/// The trees a new line's owed push reads, laid out for its materialization (P2 for Mercurial, main's ruling (A) of
+/// 2026-11-26; `crate::green_ready`): its base's changeset and its head's, as the push names them
+/// (`slates_hg::push::tree::changeset_tree`), a turn each over the repository's committed index, within its room now. A
+/// changeset's or manifest's text let go once landed is read whole from the node's changeset store and given in its
+/// object's place, then the layout made again, as a push's work's layout reads one ([`begun_work`]), each text once, at
+/// most [`LAYOUT_TEXTS`]. The layout, or slates' words for why not; none when the shard's state went away.
+pub(crate) async fn owed_layout(
+  repository: RepositoryId,
+  owed: &slates_merge::push::DeferredPush,
+) -> Option<Result<tree::Layout, Vec<u8>>> {
+  let push = owed.push();
+  let changesets: Vec<Node> = [push.base_tree, Some(push.tree)]
+    .into_iter()
+    .flatten()
+    .filter_map(|key| Node::try_from(key.as_bytes()).ok())
+    .collect();
+  let verified = Verified::default();
+  let mut layout = tree::Layout::default();
+  let mut given: Vec<(Node, Vec<u8>)> = Vec::new();
+  for changeset in &changesets {
+    loop {
+      let laid = crate::state::with_state(|state| {
+        let mut room = Admission::new(crate::vcs_share::room(state, repository).bytes);
+        let held = held_over(state, repository, None, &given)?;
+        Some(layout.lay_out_owed(changeset, (&verified, &held), &mut room))
+      })
+      .flatten()?;
+      match laid {
+        Ok(()) => break,
+        Err(tree::LayoutRefusal::NotAtHand { log, node })
+          if given.len() < LAYOUT_TEXTS && !given.iter().any(|(read, _)| *read == node) =>
+        {
+          match log_text_read(&mut ThisShard, (repository, Committed), (log, node)).await {
+            Some(text) => {
+              let _ = crate::state::with_state(|state| state.count(OWED_LOG_TEXTS_READ, 1));
+              given.push((node, text));
+            }
+            None => return Some(Err(WORK_TEXT_UNREAD.to_vec())),
+          }
+        }
+        Err(refused) => return Some(Err(refused_message(&layout_refused_words(&refused)))),
+      }
+    }
+    slates_rt::futures::yield_now().await;
+  }
+  Some(Ok(layout))
+}
+
+/// Counter: a changeset's or a manifest's text a new line's owed build read from the node's changeset store, let go once
+/// landed, before its trees were laid out at its materialization ([`owed_layout`]). Format: a counter name in the status
+/// report.
+pub(crate) const OWED_LOG_TEXTS_READ: &str = "vcs.hg.owed_log_texts_read";
+
+/// `layout`, a new line's owed push's trees ([`owed_layout`]), over repository `id`'s committed index and content store,
+/// handed to `read` as the objects its owed build reads this turn: the Mercurial half of
+/// `vcs_store::with_owed_push_objects`. Whether the repository's store is held here.
+pub(crate) fn lend_owed(
+  state: &ShardState,
+  id: RepositoryId,
+  layout: &mut tree::Layout,
+  read: &mut dyn FnMut(&dyn slates_merge::push::PushObjects),
+) -> bool {
+  let Some(held) = held_over(state, id, None, &[]) else {
+    return false;
+  };
+  layout.lend((&Verified::default(), &held), read);
+  true
+}
+
 /// What repository `id` holds as a push's works read it: through the push's fork where it has one, else the store's
-/// own index; none where the store is not held here.
+/// own index, the changesets' and manifests' texts `given` by node read in their let-go objects' place; none where the
+/// store is not held here.
 fn held_over<'s>(
   state: &'s ShardState,
   id: RepositoryId,
   forked: Option<&'s Forked>,
+  given: &'s [(Node, Vec<u8>)],
 ) -> Option<IndexHeld<'s>> {
   let (content, store) = state.vcs_stores.mercurial_ref(id)?;
   let index = forked.map_or(&store.index, |forked| &forked.fork);
-  Some(IndexHeld::new(index, content))
+  Some(IndexHeld::with_given(index, content, given))
 }
 
-/// A push's record once its run of segment changesets landed ([`hg_run`](super::hg_run); main's ruling (b1)): the run's
-/// reference (record v9), so its entry names the run, counted landed. A push that kept no revision records none; one
-/// that kept some with no run landed is refused `UNLANDED`, nothing of it in the register (main's ruling of 2026-11-20,
-/// decision 1: no changeset store, no history).
-fn recorded(
-  state: &mut ShardState,
+/// A push's record once its run of segment changesets landed ([`hg_run`](super::hg_run); main's ruling (b1)): its
+/// segment list homed in the region and landed ([`hg_run::list_landed`](super::hg_run::list_landed); ruling R), and the
+/// register's reference naming it (record v12), so its entry names the run by one homed object, counted landed. A push
+/// that kept no revision records none; one that kept some with no list landed is refused, `HOMED_SHORT` where the list's
+/// homing fell short and `UNLANDED` otherwise, nothing of it in the register (main's ruling of 2026-11-20, decision 1: no
+/// changeset store, no history). None when the shard's state is gone.
+async fn recorded(
+  repository: RepositoryId,
   forked: &mut Forked,
-  run: &super::hg_run::Run,
-) -> Result<(), PushOutcome> {
+  run: &mut super::hg_run::Run,
+) -> Option<Result<(), PushOutcome>> {
   if forked.record.is_some() || forked.intaken.logs.is_empty() {
-    return Ok(());
+    return Some(Ok(()));
   }
-  let Some(reference) = run.reference(forked.room) else {
-    state.count(PUSH_UNLANDED, 1);
-    return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
-  };
-  state.count(PUSH_LANDED, 1);
-  forked.record = Some(reference);
-  Ok(())
+  let listed = super::hg_run::list_landed(run, repository).await?;
+  let attempt = run.attempt();
+  crate::state::with_state(|state| match (listed, attempt) {
+    (Ok((list, len, sequence)), Some(attempt)) => {
+      state.count(PUSH_LANDED, 1);
+      forked.record = Some(slates_hg::import::record::write_homed_run_reference(
+        forked.room,
+        (list.0, len),
+        (sequence, attempt),
+      ));
+      Ok(())
+    }
+    // A list homed has its attempt: none is no run this push homed.
+    (Ok(_), None) => {
+      state.count(PUSH_UNLANDED, 1);
+      Err(PushOutcome::refused(&abort(UNLANDED.to_vec())))
+    }
+    (Err(unlanded), _) => {
+      state.count(PUSH_UNLANDED, 1);
+      let words = match unlanded {
+        super::hg_run::ListUnlanded::Unhomed(refused) => unhomed_words(&refused),
+        _ => UNLANDED,
+      };
+      Err(PushOutcome::refused(&abort(words.to_vec())))
+    }
+  })
 }
 
 /// A push's changeset as the node's store lands it (A-767 C4): the store's handle, the header at the repository's next
@@ -2759,7 +3283,7 @@ pub(crate) fn changeset_landing(
   };
   // Each kept revision's text, base and place, for the derived per-path reads (w-perf's Texts section, A-645 on
   // A-767; fa5fd0023): its place is in this changeset's payload, named by the same identity the reference names.
-  let texts = super::hg_run::texts_section(&forked.intaken.texts, name.identity);
+  let texts = super::hg_run::texts_section(&forked.intaken.texts, (name.identity, None));
   let header = slates_store::log::Header {
     tool: slates_store::log::Tool::Mercurial,
     repository: u128::from_be_bytes(repository.bytes),
@@ -2781,102 +3305,33 @@ pub(crate) fn changeset_landing(
   Some((disk, header, parts, reference))
 }
 
-/// [`recorded`]'s landing for a test on a shard: `forked`'s segments landed on the shard's store as a run, apart from
-/// its repository's landing turn as the daemon's driver lands them ([`hg_run`](super::hg_run)), each through
-/// [`hg_run::segment_changeset`](super::hg_run::segment_changeset) and the store's own `land`, waited for on a thread
-/// of its own (`crate::test_store::land_blocking`); its record the run's reference (v11). A fork that brought no revision, or
-/// already names its run, lands nothing. A refused segment is the landing's refusal. The run is kept whatever the
-/// landing then answers: its caller settles it once its landing answers ([`settled_whole`]), as the driver does.
-#[cfg(test)]
-pub(crate) fn store_blocking(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  forked: &mut Forked,
-) -> Result<Option<super::hg_run::Run>, PushOutcome> {
-  if forked.record.is_some() || forked.intaken.logs.is_empty() {
-    return Ok(None);
-  }
-  let unlanded = || PushOutcome::refused(&abort(UNLANDED.to_vec()));
-  let mut run = super::hg_run::Run::new(repository);
-  let segments = core::mem::take(&mut forked.segments);
-  let landed = segments.into_iter().try_for_each(|(segment, record)| {
-    let changeset = super::hg_run::segment_changeset(
-      state,
-      repository,
-      (&segment, &forked.changegroup.1),
-      record,
-    );
-    let Some(Ok((disk, header, parts))) = changeset else {
-      return Err(unlanded());
-    };
-    let sequence = header.sequence;
-    let ok = crate::test_store::land_blocking(disk, header, parts);
-    landed_segment(state, (&mut run, &segment), sequence, ok)
-  });
-  let reference = run.reference(forked.room);
-  if let Err(outcome) = landed {
-    run.abandon(state);
-    return Err(outcome);
-  }
-  let Some(reference) = reference else {
-    run.abandon(state);
-    return Err(unlanded());
-  };
-  forked.record = Some(reference);
-  Ok(Some(run))
-}
-
-/// A test's run settled once its push's landing answered (`accepted`), as the driver settles one, every revision at once:
-/// a test holds the shard's state through its push. Committed, its file revisions noted and let go; else forgotten.
-#[cfg(test)]
-fn settled_whole(state: &mut ShardState, run: Option<super::hg_run::Run>, accepted: bool) {
-  let Some(run) = run else {
-    return;
-  };
-  if accepted {
-    let (repository, contents) = run.committed();
-    super::hg_run::let_go_landed(state, Some(repository), &contents);
-  } else {
-    run.abandon(state);
-  }
-}
-
-/// [`land`] for a test on a shard (main's ruling of 2026-11-20: the one landing path, the store first): `prepared`'s
-/// push landed on the shard's store ([`store_blocking`]), then landed as the driver lands it; a refused store landing
-/// leaves the fork naming no changeset, which [`land`] refuses.
-#[cfg(test)]
-pub(crate) fn land_stored(
-  state: &mut ShardState,
-  (principal, repository): (&Principal, RepositoryId),
-  mut prepared: Prepared,
-) -> Landed {
-  let run = match prepared.forked.as_mut() {
-    Some(forked) => store_blocking(state, repository, forked).ok().flatten(),
-    None => None,
-  };
-  let landed = land(state, (principal, repository), prepared);
-  settled_whole(state, run, landed.answer.is_ok());
-  landed
-}
-
 /// A push's segment changeset `sequence` landed (`ok`) or refused by the store ([`hg_run`](super::hg_run)): counted;
 /// landed, the run grows; refused, the push is answered `UNLANDED`, and its run, never named, is abandoned with it.
 fn landed_segment(
   state: &mut ShardState,
   (run, segment): (&mut super::hg_run::Run, &PushSegment),
-  sequence: u64,
-  ok: bool,
+  (entry, ok): (slates_hg::import::record::SegmentEntry, bool),
+  counted: Option<&mut slates_hg::push::pins::Counted>,
 ) -> Result<(), PushOutcome> {
   if !ok {
     state.count(super::hg_run::SEGMENTS_UNLANDED, 1);
     return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
   }
   state.count(super::hg_run::SEGMENTS_LANDED, 1);
-  run.landed(sequence, &segment.contents);
+  run.landed(entry, &segment.contents);
   // Durable on the node's changeset store, which serves them from here: its file texts leave the content store, their
   // entries kept, each brought back by the read that meets it (`hg_run`, "Let go"). What the push held just before,
   // its admission and its texts resident, is its high-water's sample.
   let kept = super::hg_run::contents_bytes(state, &segment.contents);
+  // Durable now: its own revisions unpinned just before its let-go, never at its taking (its record is written over
+  // turns before it lands; w-perf's review), a window a later kept revision names keeping that one's pin.
+  if let Some(counted) = counted {
+    vcs_store::within_budget(state, 0, |stores| {
+      stores
+        .content_mut()
+        .map(|content| counted.count_out(content, &segment.contents))
+    });
+  }
   // An elective change: none while a publication of the shard's image is owed past its bound (A-870 piece 2, main's
   // progress rule); the texts then stay until the run commits, whose let-go waits for the pause to end.
   let freed = if crate::content_holder::image_paused(state) {
@@ -2941,6 +3396,9 @@ pub(crate) struct Taking {
   generation: u64,
   /// An intake step's measured cost, across its slices (A-783's paced turn).
   costs: vcs_store::TurnCosts,
+  /// What its kept-but-unlanded revisions pin unlanded in its shard's content store (`ContentStore::pin_unlanded`),
+  /// pinned after each slice, a segment's unpinned just before its let-go, the rest given back however the push ends.
+  counted: slates_hg::push::pins::Counted,
 }
 
 impl Taking {
@@ -2969,7 +3427,8 @@ impl Taking {
     intake.prepare_batch(payload.as_slice(), content, room, (max_bytes, max_items))
   }
 
-  /// Commits a worker-verified batch in exact changegroup order on the owner shard.
+  /// Commits a worker-verified batch in exact changegroup order on the owner shard, pinning the
+  /// windows its kept revisions name until their segment lands (matching [`Self::slice`]).
   fn apply_batch(
     &mut self,
     state: &mut ShardState,
@@ -2978,11 +3437,27 @@ impl Taking {
     done: Vec<slates_hg::push::intake::BatchDone>,
   ) -> Option<Result<(), IntakeRefused>> {
     let intake = self.intake.as_mut()?;
+    let counted = &mut self.counted;
+    let mut most = slates_hg::push::pins::PinLook::default();
     let applied = vcs_store::within_budget(state, lend, |stores| {
       let content = stores.content_mut()?;
-      Some(intake.apply_batch(content, room, done))
+      let step = intake.apply_batch(content, room, done);
+      match counted.count_kept(content, intake) {
+        Ok(look) => {
+          most.revisions = most.revisions.max(look.revisions);
+          most.windows = most.windows.max(look.windows);
+        }
+        Err(refused) => {
+          return Some(Err(IntakeRefused::Unindexed(
+            slates_hg::push::commit::Unindexed::from(refused),
+          )));
+        }
+      }
+      Some(step)
     });
     state.count(INTAKE_SLICES, 1);
+    state.count_max(PIN_REVISIONS_STEP_MOST, most.revisions);
+    state.count_max(PIN_WINDOWS_STEP_MOST, most.windows);
     applied
   }
 
@@ -3001,23 +3476,43 @@ impl Taking {
     // yielded at its first quantum (2.2 us on an M4 Max) was one step, a turn a revision for hg-src's ~230,000.
     let mut paced = vcs_store::paced_turn(quantum, slates_rt::futures::now_ns());
     let costs = &mut self.costs;
+    let counted = &mut self.counted;
+    let mut most = slates_hg::push::pins::PinLook::default();
     let sliced = vcs_store::within_budget(state, lend, |stores| {
       let content = stores.content_mut()?;
-      Some(loop {
+      let stepped = loop {
         if !paced.more(vcs_store::ANSWER_STEP, costs) {
           break Ok(Stepped::More);
         }
-        match intake.step(payload.as_slice(), content, room) {
+        let step = intake.step(payload.as_slice(), content, room);
+        // What the step kept pins the windows it names until its own segment lands (goal 93, main's ruling of
+        // 2026-11-24): a pin past the bound refused typed, never grown. Pinned within the step, so the pace measures it
+        // as the step's own (main's A/B at 608930048: one slice's pins, after its steps, took 3,646 revisions at once).
+        match counted.count_kept(content, intake) {
+          Ok(look) => {
+            most.revisions = most.revisions.max(look.revisions);
+            most.windows = most.windows.max(look.windows);
+          }
+          Err(refused) => {
+            break Err(IntakeRefused::Unindexed(
+              slates_hg::push::commit::Unindexed::from(refused),
+            ));
+          }
+        }
+        match step {
           Ok(Stepped::More) if intake.has_segment() => break Ok(Stepped::More),
           Ok(Stepped::More) => {}
           // A push's changegroup arrived whole: a want names bytes past its end, a truncation.
           Ok(Stepped::Wanted(range)) => break Err(whole_wanted(payload, range)),
           other => break other,
         }
-      })
+      };
+      Some(stepped)
     });
     paced.close(slates_rt::futures::now_ns(), costs);
     state.count(INTAKE_SLICES, 1);
+    state.count_max(PIN_REVISIONS_STEP_MOST, most.revisions);
+    state.count_max(PIN_WINDOWS_STEP_MOST, most.windows);
     sliced
   }
 
@@ -3064,14 +3559,30 @@ impl Taking {
 
   /// Gives the fork back over `state`, counted where its release is refused.
   fn abandon_in(mut self, state: &mut ShardState) {
+    self.unpinned_in(state);
     if let Some(intake) = self.intake.take() {
       abandon(state, intake);
     }
+  }
+
+  /// Gives back what its kept revisions pin (`ContentStore::unpin_unlanded`) over `state`, which a caller holding the
+  /// shard's state passes before the taking drops: there its drop cannot borrow the state again, and the pins would stay.
+  fn unpinned_in(&mut self, state: &mut ShardState) {
+    let counted = &mut self.counted;
+    vcs_store::within_budget(state, 0, |stores| {
+      stores.content_mut().map(|content| counted.release(content))
+    })
+    .unwrap_or_default();
   }
 }
 
 impl Drop for Taking {
   fn drop(&mut self) {
+    // However the push ended: its pins given back on the shard that holds its store (none left where its caller gave
+    // them back over the state it held, `unpinned_in`).
+    if !self.counted.is_empty() {
+      crate::state::with_state(|state| self.unpinned_in(state)).unwrap_or_default();
+    }
     if let Some(intake) = self.intake.take() {
       // Dropped mid-intake (its connection ended): given back on the shard that holds its store.
       crate::state::with_state(|state| abandon(state, intake)).unwrap_or_default();
@@ -3113,6 +3624,7 @@ fn begin_intake(
           room: before,
           generation,
           costs: vcs_store::TurnCosts::ZERO,
+          counted: slates_hg::push::pins::Counted::default(),
         }),
         Err(refused) => Err(refused),
       },
@@ -3202,8 +3714,8 @@ async fn taking_begun(
     if left > 0 {
       let held = admitted.saturating_sub(room.left());
       *admitted = held.saturating_add(left);
-      *room = Admission::new(*admitted);
-      let _ = room.charge(held);
+      // What it holds is charged already: an admission of `held + left` with `held` charged leaves `left`.
+      *room = Admission::new(left);
     }
   }
   let sized = crate::state::with_state(|state| {
@@ -3221,53 +3733,6 @@ async fn store_wants_answered(taking: &mut Taking, repository: RepositoryId) -> 
     .then_some(())
 }
 
-/// One segment changeset currently landing asynchronously on `slates-store` while all shards
-/// verify and ingest the next segment in parallel (at most one in flight, bounding resident texts
-/// to two segments while hiding `F_FULLFSYNC` latency; cancel-safe via `disk.forget` on drop).
-struct InFlightSegment {
-  segment: PushSegment,
-  sequence: u64,
-  outcome: slates_rt::sync::ChannelReceiver<bool>,
-}
-
-/// Awaits and settles any in-flight segment landing, updating `run` and returning its charged
-/// admission room.
-async fn flush_segment(
-  in_flight: &mut Option<InFlightSegment>,
-  room: &mut Admission,
-  run: &mut super::hg_run::Run,
-) -> Option<Result<(), PushOutcome>> {
-  let Some(mut pending) = in_flight.take() else {
-    return Some(Ok(()));
-  };
-  let ok = pending.outcome.recv().await.unwrap_or(false);
-  let settled = crate::state::with_state(|state| {
-    landed_segment(state, (run, &pending.segment), pending.sequence, ok)
-  })?;
-  if let Err(outcome) = settled {
-    return Some(Err(outcome));
-  }
-  room.give_back(pending.segment.charged);
-  #[cfg(test)]
-  super::hg_run::parked_for_a_crash(run).await;
-  Some(Ok(()))
-}
-
-/// Handles an intake step refusal: if an in-flight segment holds admission room and the refusal is
-/// `PastAdmission`, flushes the segment first so its room returns; otherwise falls through to
-/// [`retaken`].
-async fn handle_step_refusal(
-  repository: RepositoryId,
-  (taking, refused): (&mut Taking, IntakeRefused),
-  (room, admitted): (&mut Admission, &mut u64),
-  (run, in_flight): (&mut super::hg_run::Run, &mut Option<InFlightSegment>),
-) -> Option<Result<(), PushOutcome>> {
-  if in_flight.is_some() && refused.past_admission().is_some() {
-    return flush_segment(in_flight, room, run).await;
-  }
-  retaken(repository, (taking, refused), (room, admitted)).await
-}
-
 /// Runs one multi-shard parallel verification batch if `taking` is at a batchable stage.
 /// Returns `Some(Ok(true))` when a batch was executed (caller should loop), `Some(Ok(false))` when
 /// no batch was ready (fall through to `taking.slice`), `Some(Err(outcome))` on refusal, or `None`
@@ -3277,7 +3742,7 @@ async fn try_batch_step(
   taking: &mut Taking,
   lend: u64,
   (room, admitted): (&mut Admission, &mut u64),
-  (run, in_flight): (&mut super::hg_run::Run, &mut Option<InFlightSegment>),
+  run: &mut super::hg_run::Run,
 ) -> Option<Result<bool, PushOutcome>> {
   let (origin, shards, quantum_ns, batch) = crate::state::with_state(|state| {
     (
@@ -3301,19 +3766,11 @@ async fn try_batch_step(
   .await?;
   let applied =
     crate::state::with_state(|state| taking.apply_batch(state, lend, room, done)).flatten()?;
-  if let Err(outcome) =
-    segments_pipelined(repository, taking, (room, *admitted), (run, in_flight)).await?
-  {
+  if let Err(outcome) = segments_landed(repository, taking, (room, *admitted), run).await? {
     return Some(Err(outcome));
   }
   if let Err(refused) = applied
-    && let Err(outcome) = handle_step_refusal(
-      repository,
-      (taking, refused),
-      (room, admitted),
-      (run, in_flight),
-    )
-    .await?
+    && let Err(outcome) = retaken(repository, (taking, refused), (room, admitted)).await?
   {
     return Some(Err(outcome));
   }
@@ -3321,70 +3778,53 @@ async fn try_batch_step(
   Some(Ok(true))
 }
 
-/// Runs one serial intake slice (when no multi-shard batch applies) and pipelines any cut segments.
+/// Runs one serial intake slice (when no multi-shard batch applies) and lands any cut segments.
 /// Returns `Some(Ok(true))` when intake is done, `Some(Ok(false))` to continue looping.
 async fn step_serial_slice(
   repository: RepositoryId,
   taking: &mut Taking,
   lend: u64,
   (room, admitted): (&mut Admission, &mut u64),
-  (run, in_flight): (&mut super::hg_run::Run, &mut Option<InFlightSegment>),
+  run: &mut super::hg_run::Run,
 ) -> Option<Result<bool, PushOutcome>> {
   let stepped = crate::state::with_state(|state| taking.slice(state, lend, room)).flatten()?;
   if matches!(stepped, Ok(Stepped::Done)) {
     taking.cut_rest();
   }
-  if let Err(outcome) =
-    segments_pipelined(repository, taking, (room, *admitted), (run, in_flight)).await?
-  {
+  if let Err(outcome) = segments_landed(repository, taking, (room, *admitted), run).await? {
     return Some(Err(outcome));
   }
-  settle_serial_outcome(
-    repository,
-    (taking, stepped),
-    (room, admitted),
-    (run, in_flight),
-  )
-  .await
+  settle_serial_outcome(repository, (taking, stepped), (room, admitted)).await
 }
 
-/// Completes the outcome of one serial slice after any cut segments have been pipelined.
+/// Completes the outcome of one serial slice after any cut segments have been landed.
 async fn settle_serial_outcome(
   repository: RepositoryId,
   (taking, stepped): (&mut Taking, Result<Stepped, IntakeRefused>),
   (room, admitted): (&mut Admission, &mut u64),
-  (run, in_flight): (&mut super::hg_run::Run, &mut Option<InFlightSegment>),
 ) -> Option<Result<bool, PushOutcome>> {
   match stepped {
     Ok(Stepped::More) => {
       slates_rt::futures::yield_now().await;
       Some(Ok(false))
     }
-    Ok(Stepped::Done) => Some(flush_segment(in_flight, room, run).await?.map(|()| true)),
+    Ok(Stepped::Done) => Some(Ok(true)),
     Ok(Stepped::Store) => {
-      if let Err(outcome) = flush_segment(in_flight, room, run).await? {
-        return Some(Err(outcome));
-      }
       store_wants_answered(taking, repository).await?;
       Some(Ok(false))
     }
     Ok(Stepped::Wanted(range)) => Some(Err(intake_outcome(&whole_wanted(&[], range)))),
     Err(refused) => Some(
-      handle_step_refusal(
-        repository,
-        (taking, refused),
-        (room, admitted),
-        (run, in_flight),
-      )
-      .await?
-      .map(|()| false),
+      retaken(repository, (taking, refused), (room, admitted))
+        .await?
+        .map(|()| false),
     ),
   }
 }
 
 /// `take_sliced`'s steps: multi-shard verification batches where eligible, falling back to a serial
-/// slice for single-unit/pending/store-wait steps, pipelining segment disk landings with compute
-/// until the intake is done.
+/// slice for single-unit/pending/store-wait steps, homing and landing each cut segment until the
+/// intake is done.
 async fn stepped_to_end(
   repository: RepositoryId,
   taking: &mut Taking,
@@ -3392,78 +3832,63 @@ async fn stepped_to_end(
   (room, admitted): (&mut Admission, &mut u64),
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
-  let mut in_flight: Option<InFlightSegment> = None;
   loop {
-    match try_batch_step(
-      repository,
-      taking,
-      lend,
-      (room, admitted),
-      (run, &mut in_flight),
-    )
-    .await?
-    {
+    match try_batch_step(repository, taking, lend, (room, admitted), run).await? {
       Ok(true) => continue,
       Ok(false) => {}
-      Err(outcome) => {
-        let _ = flush_segment(&mut in_flight, room, run).await;
-        return Some(Err(outcome));
-      }
+      Err(outcome) => return Some(Err(outcome)),
     }
-    match step_serial_slice(
-      repository,
-      taking,
-      lend,
-      (room, admitted),
-      (run, &mut in_flight),
-    )
-    .await?
-    {
+    match step_serial_slice(repository, taking, lend, (room, admitted), run).await? {
       Ok(true) => return Some(Ok(())),
       Ok(false) => {}
-      Err(outcome) => {
-        let _ = flush_segment(&mut in_flight, room, run).await;
-        return Some(Err(outcome));
-      }
+      Err(outcome) => return Some(Err(outcome)),
     }
   }
 }
 
-/// Pipelines each segment `taking` has cut onto `slates-store` (at most one `disk.land` in flight),
-/// flushing the previous in-flight landing before launching the next.
-async fn segments_pipelined(
+/// Lands each segment `taking` has cut onto the region and `slates-store` (`segment_landed`),
+/// returning its charged admission room once durable.
+async fn segments_landed(
   repository: RepositoryId,
   taking: &mut Taking,
   (room, admitted): (&mut Admission, u64),
-  (run, in_flight): (&mut super::hg_run::Run, &mut Option<InFlightSegment>),
+  run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
   while let Some(segment) = taking.take_segment() {
-    if let Err(outcome) = flush_segment(in_flight, room, run).await? {
-      return Some(Err(outcome));
-    }
     run.admission_held(admitted.saturating_sub(room.left()));
-    if let Err(outcome) =
-      start_segment_land(repository, taking, segment, (room, run), in_flight).await?
-    {
+    if let Err(outcome) = segment_landed(repository, taking, &segment, run).await? {
       return Some(Err(outcome));
     }
+    room.give_back(segment.charged);
+    #[cfg(test)]
+    super::hg_run::parked_for_a_crash(run).await;
   }
   Some(Ok(()))
 }
 
-/// Builds `segment`'s record and launches its `disk.land` asynchronously into `in_flight` (or
-/// settles synchronously if a test crash-point is armed or spawning fails).
-async fn start_segment_land(
+/// `segment` of `taking` landed on the node's store as a changeset at its repository's next sequence, noted in `run`
+/// ([`landed_segment`]): its `Record` and `Payload` put whole in the content store
+/// ([`hg_run::segment_held`](super::hg_run::segment_held)), each homed in the region at `f + 1` for the push's attempt
+/// ([`hg_run::homed_for`](super::hg_run::homed_for); ruling R, A-727's rule), then landed from there a piece at a time and
+/// let go. `HOMED_SHORT` where a homing fell short; `UNLANDED` where it could not be made or the store refused it; none
+/// where the store went away.
+async fn segment_landed(
   repository: RepositoryId,
-  taking: &Taking,
-  segment: PushSegment,
-  (room, run): (&mut Admission, &mut super::hg_run::Run),
-  in_flight: &mut Option<InFlightSegment>,
+  taking: &mut Taking,
+  segment: &PushSegment,
+  run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
   let _doing = slates_rt::futures::doing("hg_push::segment");
-  let (intake, (_, payload)) = (taking.intake.as_ref()?, taking.changegroup.as_ref()?);
+  let Taking {
+    intake,
+    changegroup,
+    room,
+    counted,
+    ..
+  } = taking;
+  let (intake, (_, payload)) = (intake.as_ref()?, changegroup.as_ref()?);
   let unlanded = || Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
-  let Ok(mut writer) = intake.record_writer(&segment, taking.room) else {
+  let Ok(mut writer) = intake.record_writer(segment, *room) else {
     return unlanded();
   };
   let mut costs = vcs_store::TurnCosts::ZERO;
@@ -3477,45 +3902,132 @@ async fn start_segment_land(
   let Some(written) = writer.finish() else {
     return unlanded();
   };
-  let changeset = crate::state::with_state(|state| {
-    super::hg_run::segment_changeset(state, repository, (&segment, payload), written)
-  })?;
-  let Some(Ok((disk, header, parts))) = changeset else {
+  // Its payload as stock's revlog chunks, made once as it lands, a turn's steps at a time (goal 93, main's ruling (b)).
+  let Some(slice) = segment_slice(segment, payload) else {
     return unlanded();
   };
-  let sequence = header.sequence;
-  #[cfg(test)]
-  let must_sync = super::hg_run::TEST_PARK_AFTER_SEGMENTS.with(core::cell::Cell::get) > 0;
-  #[cfg(not(test))]
-  let must_sync = false;
-  if !must_sync && let Ok((tx, rx)) = slates_rt::sync::channel::<bool>(1) {
-    let key = u128::from_be_bytes(repository.bytes);
-    let spawned = slates_rt::futures::spawn_detached(async move {
-      let ok = disk.land(header, parts).await.is_ok();
-      if tx.try_send(ok).is_err() && ok {
-        let _ = disk.forget(key, sequence).await;
-      }
-    });
-    if spawned.is_ok() {
-      *in_flight = Some(InFlightSegment {
-        segment,
-        sequence,
-        outcome: rx,
-      });
-      return Some(Ok(()));
-    }
+  let Some(chunks) = chunked_paced((&segment.texts, slice), &mut costs).await? else {
     return unlanded();
+  };
+  let held = crate::state::with_state(|state| {
+    super::hg_run::segment_held(state, repository, segment, (written, chunks))
+  })?;
+  let Some(Ok(held)) = held else {
+    return unlanded();
+  };
+  for (_, (identity, len)) in held.sections() {
+    let source = crate::vcs_store::homes::HomeSource::Held(identity, len);
+    let (homed, _) = super::hg_run::homed_for(run, source).await?;
+    if let Err(refused) = homed {
+      crate::state::with_state(|state| held.given_back(state, (false, &[])))?;
+      return Some(Err(PushOutcome::refused(&abort(
+        unhomed_words(&refused).to_vec(),
+      ))));
+    }
   }
-  let ok = disk.land(header, parts).await.is_ok();
-  let settled =
-    crate::state::with_state(|state| landed_segment(state, (run, &segment), sequence, ok))?;
-  if let Err(outcome) = settled {
-    return Some(Err(outcome));
+  let ok = held.landed().await.is_ok();
+  crate::state::with_state(|state| {
+    let shards = state.shards.clone();
+    held.given_back(state, (ok, &shards));
+    if ok {
+      super::hg_run::count_landed(state, held.section_bytes());
+    }
+    landed_segment(state, (run, segment), (held.entry(), ok), Some(counted))
+  })
+}
+
+/// Counter: the turns a push's or an import's segment payloads were made into stock's revlog chunks in ([`chunk_turn`];
+/// goal 93, main's ruling (b)). Format: a counter name in the status report.
+pub(crate) const SEGMENT_CHUNK_TURNS: &str = "vcs.hg.segment_chunk_turns";
+/// Counter: the most plain bytes one step of that chunking compressed, kept as a maximum: held to the shard's copy slice
+/// (main's ruling (b), its condition (1)). Format: a counter name in the status report.
+pub(crate) const COMPRESS_BYTES_MOST: &str = "vcs.hg.segment_compress_bytes_most";
+/// Counter: the most bytes one step of that chunking compressed past the copy slice it was given, kept as a maximum:
+/// zero but where a step's first unit is a short text longer than its slice. Format: a counter name in the status report.
+pub(crate) const COMPRESS_PAST_BUDGET_MOST: &str = "vcs.hg.segment_compress_past_budget_most";
+/// Counter: the plain bytes of the deltas made into chunks. Format: a counter name in the status report.
+pub(crate) const COMPRESS_PLAIN_BYTES: &str = "vcs.hg.segment_compress_plain_bytes";
+/// Counter: the bytes their chunks took: against [`COMPRESS_PLAIN_BYTES`], what keeping them as chunks saves. Format: a
+/// counter name in the status report.
+pub(crate) const COMPRESS_STORED_BYTES: &str = "vcs.hg.segment_compress_stored_bytes";
+/// Counter: the nanoseconds that chunking took, on the shard's clock. Format: a counter name in the status report.
+pub(crate) const COMPRESS_NS: &str = "vcs.hg.segment_compress_ns";
+
+/// `texts`' deltas at their places in `slice` made into stock's revlog chunks a turn's steps at a time, a yield between
+/// turns ([`chunk_turn`]): a push's segment as it lands, and an import's (`vcs_store::hg_import`). The chunks; inner none
+/// where zstd refused; `None` when the shard's state is gone.
+pub(crate) async fn chunked_paced(
+  (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
+  costs: &mut vcs_store::TurnCosts,
+) -> Option<Option<super::hg_run::Chunks>> {
+  let Ok(mut chunked) = slates_hg::push::chunked::Chunked::begin(texts.len()) else {
+    return Some(None);
+  };
+  loop {
+    match crate::state::with_state(|state| chunk_turn(state, &mut chunked, (texts, slice), costs))?
+    {
+      Ok(true) => slates_rt::futures::yield_now().await,
+      Ok(false) => return Some(Some(chunked.finish())),
+      Err(_) => return Some(None),
+    }
   }
-  room.give_back(segment.charged);
-  #[cfg(test)]
-  super::hg_run::parked_for_a_crash(run).await;
-  Some(Ok(()))
+}
+
+/// `texts`' deltas at their places in `slice` made into chunks whole, every step at once, counted as [`chunk_turn`]'s
+/// are: a test's landing, whose caller holds the shard.
+#[cfg(test)]
+pub(crate) fn chunked_whole_counted(
+  state: &mut ShardState,
+  (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
+) -> Option<super::hg_run::Chunks> {
+  let mut chunked = slates_hg::push::chunked::Chunked::begin(texts.len()).ok()?;
+  while chunked.step((texts, slice), u64::MAX).ok()? {}
+  let (plain, stored) = chunked.bytes();
+  state.count(COMPRESS_PLAIN_BYTES, plain);
+  state.count(COMPRESS_STORED_BYTES, stored);
+  Some(chunked.finish())
+}
+
+/// `segment`'s bytes of `payload`, the changegroup as received; none where its slice is not the payload's.
+fn segment_slice<'p>(segment: &PushSegment, payload: &'p [u8]) -> Option<&'p [u8]> {
+  let start = usize::try_from(segment.slice.start).ok()?;
+  let end = usize::try_from(segment.slice.end).ok()?;
+  payload.get(start..end)
+}
+
+/// One turn of `chunked`, a segment's payload made into chunks: its steps while the shard's paced turn has room, each
+/// compressing at most the shard's copy slice (`copy_slice_bytes`); whether more follow, or zstd's refusal. Counted
+/// ([`SEGMENT_CHUNK_TURNS`] and after it).
+fn chunk_turn(
+  state: &mut ShardState,
+  chunked: &mut slates_hg::push::chunked::Chunked,
+  (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
+  costs: &mut vcs_store::TurnCosts,
+) -> Result<bool, slates_hg::revlog_chunk::ChunkRefused> {
+  let quantum = vcs_store::hg_import::quantum_of(state);
+  let budget = state.config.copy_slice_bytes().max(1);
+  let began = slates_rt::futures::now_ns();
+  let mut paced = vcs_store::paced_turn(quantum, began);
+  let (plain_before, stored_before) = chunked.bytes();
+  let stepped = loop {
+    if !paced.more(vcs_store::ANSWER_STEP, costs) {
+      break Ok(true);
+    }
+    match chunked.step((texts, slice), budget) {
+      Ok(true) => {}
+      other => break other,
+    }
+  };
+  let ended = slates_rt::futures::now_ns();
+  paced.close(ended, costs);
+  let (plain, stored) = chunked.bytes();
+  state.count(SEGMENT_CHUNK_TURNS, 1);
+  state.count_max(COMPRESS_BYTES_MOST, chunked.most_step());
+  state.count_max(COMPRESS_PAST_BUDGET_MOST, chunked.most_past());
+  state.count(COMPRESS_PLAIN_BYTES, plain.saturating_sub(plain_before));
+  state.count(COMPRESS_STORED_BYTES, stored.saturating_sub(stored_before));
+  state.count(COMPRESS_NS, ended.saturating_sub(began));
+  stepped
 }
 
 /// Counter: the turns a push's segment records were written in, a turn's steps under the shard's paced turn each
@@ -3676,7 +4188,7 @@ async fn begun_after_waits(
         *room = Admission::new(grown);
       }
       Err(WaitEnded::PastCeiling) => return Some(Err(past_ceiling())),
-      Err(WaitEnded::Patience) => {
+      Err(WaitEnded::Patience | WaitEnded::SleepRefused(_)) => {
         return Some(Err(PushOutcome::refused(&intake_refused(&refused))));
       }
     }
@@ -3700,7 +4212,9 @@ async fn retaken(
   let grown = match room_after_wait(repository, *admitted, Some(needed)).await? {
     Ok(grown) => grown,
     Err(WaitEnded::PastCeiling) => return Some(Err(past_ceiling())),
-    Err(WaitEnded::Patience) => return Some(Err(intake_outcome(&refused))),
+    Err(WaitEnded::Patience | WaitEnded::SleepRefused(_)) => {
+      return Some(Err(intake_outcome(&refused)));
+    }
   };
   let mut regrown = Admission::new(grown);
   if regrown.charge(held).is_err() {
@@ -3739,13 +4253,22 @@ thread_local! {
 /// 2026-11-22 03:03). Format: a counter name in the status report.
 pub(crate) const INTAKE_ROOM_WAITS: &str = "vcs.hg.push_intake_room_waits";
 
+/// Counter: a push's wait for room ended by its sleep's refusal ([`WaitEnded::SleepRefused`]): zero in every correct
+/// use. Format: a counter name in the status report.
+pub(crate) const INTAKE_ROOM_WAIT_SLEEP_REFUSED: &str =
+  "vcs.hg.push_intake_room_wait_sleep_refused";
+
 /// How a push's wait for room ended without room (`vcs_share::wait`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum WaitEnded {
   /// No room came within the wait's patience: the push's step is answered its own refusal.
   Patience,
   /// Its need is past the most the repository could ever be lent: the push is answered [`PAST_CEILING`].
   PastCeiling,
+  /// The runtime refused the wait's sleep (polled off a shard, or by a waker that is no task's): ended at once, since a
+  /// turn taken again at once would spin the shard through the wait's patience; the push's step is answered its own
+  /// refusal, as past patience, and the end counted ([`INTAKE_ROOM_WAIT_SLEEP_REFUSED`]).
+  SleepRefused(slates_rt::RtError),
 }
 
 /// The push's refusal past the most its repository could ever be lent ([`PAST_CEILING`]).
@@ -3778,7 +4301,10 @@ async fn room_after_wait(
     match waited {
       crate::vcs_share::wait::Waited::Again(room) => return Some(Ok(room)),
       crate::vcs_share::wait::Waited::Wait(ns) => {
-        let _ = slates_rt::futures::sleep(ns).await;
+        if let Err(refused) = slates_rt::futures::sleep(ns).await {
+          crate::state::with_state(|state| state.count(INTAKE_ROOM_WAIT_SLEEP_REFUSED, 1));
+          return Some(Err(WaitEnded::SleepRefused(refused)));
+        }
       }
       crate::vcs_share::wait::Waited::GiveUp => {
         // Named in the daemon's log with its numbers, so a run that meets it says what the push needed against the
@@ -3807,15 +4333,35 @@ async fn room_after_wait(
   }
 }
 
-/// Counter: a push's file delta bases found in its cache of its own texts (A-767 C1, main's ruling (b2)). Format: a
+/// Counted: the changelog's and the manifests' texts a push's intake asked of the node's changeset store, let go once
+/// landed (goal 93, C1 (1) P5): a delta's base, or the manifest a new one is kept as a delta against. Format: a counter
+/// name in the status report.
+pub(crate) const LOG_TEXTS_ASKED: &str = "vcs.hg.push_log_texts_asked";
+
+/// Counted most: the most [`LOG_TEXTS_ASKED`] one push's intake asked. Format: a counter name in the status report.
+pub(crate) const MOST_LOG_TEXTS_ASKED: &str = "vcs.hg.push_log_texts_asked_most";
+
+/// Counted: of [`LOG_TEXTS_ASKED`], a manifest's base asked again, once, because a row above its chain's let-go link
+/// was let go between the ask and its use (a segment landed between the slices; main's ruling of 2026-11-27). Format: a
 /// counter name in the status report.
-pub(crate) const BASE_HITS: &str = "vcs.hg.push_base_hits";
-/// Counter: a push's file revisions rebuilt from its own deltas to make a base its cache did not hold ((b1)). Format: a
-/// counter name in the status report.
-pub(crate) const BASE_REBUILDS: &str = "vcs.hg.push_base_rebuilds";
-/// Counter: a push's file delta bases read from the node's changeset store: revisions landed before it. Format: a
-/// counter name in the status report.
+pub(crate) const LOG_TEXTS_REASKED: &str = "vcs.hg.push_log_texts_reasked";
+
+/// Counted: of [`LOG_TEXTS_ASKED`], the parent manifest's read-back, named apart: the manifest the fork holds last, which
+/// a new manifest's row is kept as a delta against, asked where it is not also the delta's base (goal 93, C1 (1) P5).
+/// Format: a counter name in the status report.
+pub(crate) const PREVIOUS_MANIFESTS_ASKED: &str = "vcs.hg.push_previous_manifests_asked";
+
+/// Counted most: the most [`PREVIOUS_MANIFESTS_ASKED`] one push's intake asked. Format: a counter name in the status
+/// report.
+pub(crate) const MOST_PREVIOUS_MANIFESTS_ASKED: &str = "vcs.hg.push_previous_manifests_asked_most";
+
+/// Counter: a push's file delta bases asked of the node's changeset store: revisions landed before it whose windows were
+/// let go (goal 93, C1 (2): every other base is read from the fork's rows). Format: a counter name in the status report.
 pub(crate) const BASE_STORE_READS: &str = "vcs.hg.push_base_store_reads";
+
+/// Counter: of [`BASE_STORE_READS`], a base asked again because its windows went again after it was brought back,
+/// once a revision at most (main's once rule of 2026-11-27). Format: a counter name in the status report.
+pub(crate) const BASE_STORE_REASKED: &str = "vcs.hg.push_base_store_reasked";
 
 /// Counter: the most runs only a push's fork held where no merge was due (goal 93, the index seal's reland), the most of
 /// every push's: what a lookup of a new row walked past its parent's runs, within `slates_vcs::Index::tiered_due`'s
@@ -3831,12 +4377,19 @@ pub(crate) const MOST_OWN_RUNS_IN_FLIGHT: &str = "vcs.hg.push_most_own_runs_in_f
 /// so [`MOST_OWN_RUNS`] is not met by sealing nothing. Format: a counter name in the status report.
 pub(crate) const TIERED_MERGES: &str = "vcs.hg.push_tiered_merges";
 
-/// Counts what a push's intake did to find its file delta bases ([`BASE_HITS`], [`BASE_REBUILDS`],
-/// [`BASE_STORE_READS`]) and how its fork's runs were kept ([`MOST_OWN_RUNS`], [`TIERED_MERGES`]).
+/// Counts the file delta bases a push's intake asked of the store ([`BASE_STORE_READS`]) and how its fork's runs were
+/// kept ([`MOST_OWN_RUNS`], [`TIERED_MERGES`]).
 fn count_bases(state: &mut ShardState, intaken: &slates_hg::push::intake::Intaken) {
-  state.count(BASE_HITS, intaken.base_hits);
-  state.count(BASE_REBUILDS, intaken.base_rebuilds);
   state.count(BASE_STORE_READS, intaken.base_store_reads);
+  state.count(BASE_STORE_REASKED, intaken.base_store_reasked);
+  state.count(LOG_TEXTS_ASKED, intaken.log_texts_asked);
+  state.count(LOG_TEXTS_REASKED, intaken.log_texts_reasked);
+  state.count_max(MOST_LOG_TEXTS_ASKED, intaken.log_texts_asked);
+  state.count(PREVIOUS_MANIFESTS_ASKED, intaken.previous_manifests_asked);
+  state.count_max(
+    MOST_PREVIOUS_MANIFESTS_ASKED,
+    intaken.previous_manifests_asked,
+  );
   state.count_max(MOST_OWN_RUNS, intaken.most_own_runs);
   state.count_max(MOST_OWN_RUNS_IN_FLIGHT, intaken.most_own_runs_in_flight);
   state.count(TIERED_MERGES, intaken.tiered_merges);
@@ -3857,332 +4410,105 @@ fn whole_wanted(payload: &[u8], range: core::ops::Range<u64>) -> IntakeRefused {
   ))
 }
 
-/// `changegroup` taken into its fork every slice at once, its kept texts cut into segments
-/// ([`hg_run`](super::hg_run)'s, landed by [`store_blocking`]): [`take_sliced`]'s steps for a caller that holds the
-/// shard's state, the tests'.
-#[cfg(test)]
-pub(crate) fn take_whole(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  changegroup: (Version, Vec<u8>),
-  room: &mut Admission,
-) -> Option<Result<Forked, Box<Refused>>> {
-  let bound = super::hg_run::segment_bytes(state);
-  taken_whole(state, repository, changegroup, (room, Some(bound)))
+/// Why a made changeset's changegroup was not taken into a fork ([`take_made`]).
+pub(crate) enum MadeTake {
+  /// The intake refused the changegroup, in its words.
+  Refused(Box<Refused>),
+  /// The node's changeset store left a want of the intake unanswered (a delta base of the parent's, let go once its
+  /// push landed): the store's own typed refusal, never taken for the version not being the head.
+  Store(vcs_store::hg_view::StoreUnanswered),
+  /// The repository's store is not held here, or the shard's state went away.
+  Gone,
 }
 
-/// `changegroup` taken into its fork every slice at once, uncut: a changeset the server made (`vcs_store::hg_made`),
-/// one version's change, taken in its task's step and landed as one changeset (record v7), its texts its own.
-pub(crate) fn take_made(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  changegroup: (Version, Vec<u8>),
-  room: &mut Admission,
-) -> Option<Result<Forked, Box<Refused>>> {
-  taken_whole(state, repository, changegroup, (room, None))
-}
-
-/// [`take_made`] and the tests' `take_whole`: cut at `cut` where given, the segments in the fork for its landing.
-fn taken_whole(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  changegroup: (Version, Vec<u8>),
-  (room, cut): (&mut Admission, Option<u64>),
-) -> Option<Result<Forked, Box<Refused>>> {
-  let lend = u64::MAX;
-  let mut taking = match begin_intake(state, repository, changegroup, lend, room)? {
-    Ok(taking) => taking,
-    Err(refused) => return Some(Err(intake_refused(&refused))),
-  };
-  if let Some(bound) = cut {
-    taking.cut_at(bound, super::hg_run::segment_resident_bytes(state));
+/// Written out rather than derived, as `hg_made::Unmade`'s is: a refusal's words are all that read its fields, and
+/// dead-code analysis ignores derived impls; the output is the derived one's.
+impl core::fmt::Debug for MadeTake {
+  fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      MadeTake::Refused(refused) => formatter.debug_tuple("Refused").field(refused).finish(),
+      MadeTake::Store(why) => formatter.debug_tuple("Store").field(why).finish(),
+      MadeTake::Gone => formatter.write_str("Gone"),
+    }
   }
-  let mut segments = Vec::new();
+}
+
+/// `changegroup` taken into its fork, uncut, from a made changeset's task (`vcs_store::hg_made`): one version's change,
+/// landed as one changeset (record v7), its texts its own. Its slices are taken a step each, and a want of the node's
+/// changeset store between them (a delta base the client's push before it let go) is answered by awaiting the store
+/// in the task, as a push's are ([`take_sliced`]'s [`store_wants_answered`]). Until 2026-11-25 the take was one step and
+/// such a want was answered `false` in production and by a blocking read in tests, so a made changeset over a let-go
+/// parent was never made there and was made here (docs/bugs/2026-11-25-a-made-changeset-over-a-let-go-parent-was-never-
+/// made.md).
+pub(crate) async fn take_made(
+  repository: RepositoryId,
+  changegroup: (Version, Vec<u8>),
+  room: &mut Admission,
+) -> Result<Forked, MadeTake> {
+  let lend = u64::MAX;
+  let begun =
+    crate::state::with_state(|state| begin_intake(state, repository, changegroup, lend, room))
+      .flatten();
+  let mut taking = match begun {
+    Some(Ok(taking)) => taking,
+    Some(Err(refused)) => return Err(MadeTake::Refused(intake_refused(&refused))),
+    None => return Err(MadeTake::Gone),
+  };
   loop {
-    let sliced = taking.slice(state, lend, room);
-    segments.extend(recorded_segments(state, &mut taking)?);
-    match sliced {
-      Some(Ok(Stepped::More)) => {}
-      Some(Ok(Stepped::Done)) => {
-        taking.cut_rest();
-        segments.extend(recorded_segments(state, &mut taking)?);
-        let mut forked = taking.finish()?;
-        forked.segments = segments;
-        return Some(Ok(forked));
+    let sliced = crate::state::with_state(|state| taking.slice(state, lend, room)).flatten();
+    let refused = match sliced {
+      Some(Ok(Stepped::More)) => {
+        slates_rt::futures::yield_now().await;
+        continue;
       }
-      Some(Ok(Stepped::Store)) => {
-        if !stored_now(state, repository, &mut taking) {
-          taking.abandon_in(state);
-          return None;
-        }
-      }
+      Some(Ok(Stepped::Done)) => return made_taken(taking),
+      Some(Ok(Stepped::Store)) => match made_wants_answered(&mut taking, repository).await {
+        Ok(()) => continue,
+        Err(why) => MadeTake::Store(why),
+      },
       Some(Ok(Stepped::Wanted(range))) => {
-        let refused = match taking.changegroup.as_ref() {
+        let wanted = match taking.changegroup.as_ref() {
           Some((_, payload)) => whole_wanted(payload, range),
           None => whole_wanted(&[], range),
         };
-        taking.abandon_in(state);
-        return Some(Err(intake_refused(&refused)));
+        MadeTake::Refused(intake_refused(&wanted))
       }
-      Some(Err(refused)) => {
-        taking.abandon_in(state);
-        return Some(Err(intake_refused(&refused)));
-      }
-      None => {
-        taking.abandon_in(state);
-        return None;
-      }
-    }
-  }
-}
-
-/// The segments `taking` has cut, each with its record written now from its fork ([`RecordedSegment`]); none where the
-/// store went away or a record could not be written.
-fn recorded_segments(state: &mut ShardState, taking: &mut Taking) -> Option<Vec<RecordedSegment>> {
-  let mut recorded = Vec::new();
-  while let Some(segment) = taking.take_segment() {
-    let intake = taking.intake.as_ref()?;
-    let mut writer = intake.record_writer(&segment, taking.room).ok()?;
-    let mut costs = vcs_store::TurnCosts::ZERO;
-    // The daemon's record turns, taken one after another: the test's caller holds the shard and cannot yield.
-    while record_turn(state, intake, &mut writer, &mut costs)?.ok()? {}
-    recorded.push((segment, writer.finish()?));
-  }
-  Some(recorded)
-}
-
-/// Answers the intake's want of the node's changeset store at once, for a caller that holds the shard's state and so
-/// cannot wait between steps: a test's, from the store on a thread of its own (`test_store::answer_wants_blocking`).
-/// Whether it was answered.
-#[cfg(test)]
-fn stored_now(state: &mut ShardState, repository: RepositoryId, taking: &mut Taking) -> bool {
-  let (Some(disk), Some(intake)) = (state.vcs_disk.clone(), taking.intake.as_mut()) else {
-    return false;
-  };
-  crate::test_store::answer_wants_blocking(&disk, u128::from_be_bytes(repository.bytes), intake)
-}
-
-/// The intake's want of the store, met by a caller that cannot wait between steps: a made changeset's, which sends
-/// every revision whole (`slates_hg::push::made::changegroup`), so never asks; unanswered.
-#[cfg(not(test))]
-fn stored_now(_state: &mut ShardState, _repository: RepositoryId, _taking: &mut Taking) -> bool {
-  false
-}
-
-/// A prepared push landed as the driver lands it once its intake is done: a fork another push made stale taken again
-/// from its changegroup, every slice at once (the driver takes it again inside its repository's landing turn,
-/// `hg_run`), then its segments landed on the store ([`store_blocking`]), then judged at landing and landed: the
-/// driver's steps for the tests, which land pushes side by side with no runtime.
-#[cfg(test)]
-pub(crate) fn land_in(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  (principal, bundle): (&Principal, &[u8]),
-  unbundle: &Unbundle,
-  forked: Option<Forked>,
-  room: &mut Admission,
-) -> Option<PushOutcome> {
-  let forked = match forked {
-    Some(stale) if is_stale(state, repository, &stale) => {
-      state.count(super::hg_run::REBASED, 1);
-      match rebase::rebase_whole(state, repository, stale)? {
-        Ok(rebased) => Some(rebased),
-        Err(outcome) => return Some(outcome),
-      }
-    }
-    fresh => fresh,
-  };
-  let mut forked = forked;
-  let mut run = None;
-  if let Some(fork) = forked.as_mut() {
-    match store_blocking(state, repository, fork) {
-      Ok(stored) => run = stored,
-      Err(outcome) => return Some(outcome),
-    }
-  }
-  // Its works planned as the landing judges them and built whole, as the driver plans and builds them a unit a turn.
-  let name = push_name(repository, bundle);
-  let mut plan = Vec::new();
-  let mut planning_room = *room;
-  let planned = vcs_store::lent_state(state, |state| {
-    judged_over(
-      state,
-      repository,
-      (principal, name),
-      unbundle,
-      forked.as_ref(),
-      (&mut Works::Planning(&mut plan), &mut planning_room),
-    )
-  });
-  let built = match planned {
-    Some(Ok(_)) => works_whole(state, repository, (forked.as_ref(), name), &plan, room)
-      .map_err(|refused| PushOutcome::refused(&refused)),
-    Some(Err(outcome)) => Err(outcome),
-    None => Err(PushOutcome::refused(&abort(NO_STORE.to_vec()))),
-  };
-  let mut built = match built {
-    Ok(built) => built,
-    Err(outcome) => {
-      if let Some(forked) = forked
-        && release_index(state, forked.fork).is_err()
-      {
-        state.count(vcs_store::RELEASE_REFUSED, 1);
-      }
-      settled_whole(state, run, false);
-      return Some(outcome);
-    }
-  };
-  let mut works = Works::Built {
-    built: &mut built,
-    missed: false,
-    ahead: &[],
-  };
-  match landing(
-    state,
-    repository,
-    (principal, name),
-    unbundle,
-    forked,
-    (&mut works, room),
-  ) {
-    Landing::Done(outcome) => {
-      let accepted = matches!(outcome, Some(PushOutcome::Accepted(_)));
-      settled_whole(state, run, accepted);
-      outcome
-    }
-    // Built from the plan its landing judges, it misses no work.
-    Landing::Unbuilt(_) => {
-      settled_whole(state, run, false);
-      None
-    }
-  }
-}
-
-/// The works `plan` names, built whole for a test that holds the shard's state through its push ([`land_in`],
-/// [`prepare_whole`], [`prepare_served`]): [`built_works`]' units at once over the push's fork (`forked`, else the
-/// store's index), a text not at hand read from the node's changeset store on a thread of its own
-/// (`test_store::answer_wants_blocking`) and brought back, as the driver reads one between turns.
-#[cfg(test)]
-fn works_whole(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  (forked, name): (Option<&Forked>, [u8; 32]),
-  plan: &[WorkKey],
-  room: &Admission,
-) -> Result<BTreeMap<WorkKey, Vec<Increment>>, Box<Refused>> {
-  let unread = || abort(WORK_TEXT_UNREAD.to_vec());
-  let verified = Verified::default();
-  let uses = uses_of(plan);
-  let mut built: BTreeMap<WorkKey, Vec<Increment>> = BTreeMap::new();
-  for key in plan {
-    if built.contains_key(key) {
-      continue;
-    }
-    let (green, base_version, base, head) = *key;
-    let moved = Move {
-      name,
-      base_version,
-      base: base.as_ref(),
-      head: &head,
+      Some(Err(refused)) => MadeTake::Refused(intake_refused(&refused)),
+      None => MadeTake::Gone,
     };
-    let endpoints = [base, Some(head)];
-    let missing = vcs_store::lent_state(state, |state| {
-      let (content, store) = state.vcs_stores.mercurial_ref(repository)?;
-      let index = forked.map_or(&store.index, |f| &f.fork);
-      Some(missing_endpoint_logs(index, content, &endpoints))
-    })
-    .ok_or_else(|| abort(NO_STORE.to_vec()))?;
-    let overlay_data =
-      fetch_work_endpoints_blocking(state, repository, missing).map_err(|()| unread())?;
-    let mut layout_room = *room;
-    let begun = vcs_store::lent_state(state, |state| {
-      let held = held_over(state, repository, forked)?;
-      let overlay = slates_hg::push::held::OverlayHeld::new(
-        &held,
-        overlay_data.changesets,
-        overlay_data.manifests,
-      );
-      let pace = slates_merge::pace::Pace::new(slates_rt::futures::now_ns);
-      Some(tree::begin_work(
-        &moved,
-        (&verified, &overlay),
-        (room.left(), pace),
-        &mut layout_room,
-      ))
-    })
-    .ok_or_else(|| abort(NO_STORE.to_vec()))?;
-    let mut building = begun.map_err(|refused| abort(work_refused_words(&refused)))?;
-    loop {
-      // Whole: every unit at once.
-      building.pace().turn(u64::MAX);
-      let advanced = vcs_store::lent_state(state, |state| {
-        let engine = state.greens.get(&green)?;
-        let held = held_over(state, repository, forked)?;
-        Some(building.advance(&engine, (&verified, &held)))
-      })
-      .ok_or_else(|| abort(NOT_AVAILABLE.to_vec()))?;
-      match advanced {
-        None if building.ask_waited(room.left()) => {
-          let disk = state.vcs_disk.clone().ok_or_else(unread)?;
-          if !crate::test_store::answer_wants_blocking(
-            &disk,
-            u128::from_be_bytes(repository.bytes),
-            &mut building,
-          ) {
-            return Err(unread());
-          }
-          vcs_store::lent_state(state, |state| {
-            brought_back(state, repository, forked, &mut building)
-          })
-          .ok_or_else(unread)?;
-        }
-        None => {}
-        Some(Ok(work)) => {
-          let count = uses.get(key).copied().unwrap_or(1).max(1);
-          let mut list = Vec::with_capacity(count);
-          for _ in 1..count {
-            list.push(work.increment.clone());
-          }
-          list.push(work.increment);
-          for inc in &mut list {
-            if vcs_store::named_objects::read_named_work_blocking(state, repository, inc).is_err() {
-              return Err(unread());
-            }
-          }
-          built.insert(*key, list);
-          break;
-        }
-        Some(Err(refused)) => return Err(abort(work_refused_words(&refused))),
-      }
-    }
+    let _ = crate::state::with_state(move |state| taking.abandon_in(state));
+    return Err(refused);
   }
-  Ok(built)
 }
 
-/// `judge` run as the driver runs a push's judging for a test holding the shard's state ([`prepare_whole`],
-/// [`prepare_served`]): once planning its works (its answer dropped), then over the works [`works_whole`] built.
-#[cfg(test)]
-fn judged_whole<T>(
-  state: &mut ShardState,
+/// [`take_made`]'s want of the node's changeset store answered by awaiting it ([`store_wants_answered`]'s, its refusal
+/// typed).
+async fn made_wants_answered(
+  taking: &mut Taking,
   repository: RepositoryId,
-  (forked, name): (Option<&Forked>, [u8; 32]),
-  room: &mut Admission,
-  mut judge: impl FnMut(&mut ShardState, &mut Works<'_>, &mut Admission) -> T,
-) -> Result<T, Box<Refused>> {
-  let mut plan = Vec::new();
-  let mut planning_room = *room;
-  drop(judge(
-    state,
-    &mut Works::Planning(&mut plan),
-    &mut planning_room,
-  ));
-  let mut built = works_whole(state, repository, (forked, name), &plan, room)?;
-  let mut works = Works::Built {
-    built: &mut built,
-    missed: false,
-    ahead: &[],
+) -> Result<(), vcs_store::hg_view::StoreUnanswered> {
+  let Some(intake) = taking.intake.as_mut() else {
+    return Err(vcs_store::hg_view::StoreUnanswered::ShardGone);
   };
-  Ok(judge(state, &mut works, room))
+  vcs_store::hg_view::answered_store_wants_on(
+    &mut crate::vcs_http::git::ThisShard,
+    intake,
+    repository,
+  )
+  .await
+}
+
+/// [`take_made`]'s end once its intake is done, in one step: its pins given back and its fork made. Unpinned before its
+/// landing: a made changeset's intake and record are made by its task holding its repository's landing turn, so
+/// nothing reads its texts while they are unpinned and not durable (its `disk.land` awaits after); once landed, a
+/// window let go meanwhile is brought back from the store.
+fn made_taken(mut taking: Taking) -> Result<Forked, MadeTake> {
+  crate::state::with_state(move |state| {
+    taking.cut_rest();
+    taking.unpinned_in(state);
+    taking.finish().ok_or(MadeTake::Gone)
+  })
+  .unwrap_or(Err(MadeTake::Gone))
 }
 
 /// What an intake's refusal answers: verification's and the keeping's words, as 7.2 aborts.
@@ -4196,120 +4522,6 @@ fn intake_refused(refused: &IntakeRefused) -> Box<Refused> {
 /// [`intake_refused`] as the push's outcome.
 fn intake_outcome(refused: &IntakeRefused) -> PushOutcome {
   PushOutcome::refused(&intake_refused(refused))
-}
-
-/// [`prepare`] over `view` with `unbundle`'s changegroup taken whole into a fork first, the prepared push holding the
-/// fork: the driver's steps for the tests, which judge a push over a view of their own.
-#[cfg(test)]
-pub(crate) fn prepare_whole<V: Repository>(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  unbundle: &Unbundle,
-  view: &V,
-  terms: Terms,
-  room: &mut Admission,
-) -> Result<Prepared, Box<Refused>> {
-  let forked = forked_whole(state, repository, unbundle, room)?;
-  let over = (forked.as_ref(), terms.1);
-  let prepared = judged_whole(state, repository, over, room, |state, works, room| {
-    vcs_store::lent_state(state, |state| {
-      match state.vcs_stores.mercurial_ref(repository) {
-        None => Err(abort(NO_STORE.to_vec())),
-        Some((content, _)) => {
-          brought_of(forked.as_ref(), content, room).and_then(|(brought, held_changesets)| {
-            prepare(
-              state,
-              repository,
-              unbundle,
-              view,
-              (&brought, &held_changesets),
-              terms,
-              (works, room),
-            )
-          })
-        }
-      }
-    })
-  })
-  .and_then(|prepared| prepared);
-  attach(state, prepared, forked)
-}
-
-/// [`prepare_whole`] over the served view.
-#[cfg(test)]
-pub(crate) fn prepare_served(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  unbundle: &Unbundle,
-  terms: Terms,
-  room: &mut Admission,
-) -> Result<Prepared, Box<Refused>> {
-  let forked = forked_whole(state, repository, unbundle, room)?;
-  let over = forked.as_ref().map(|forked| &forked.fork);
-  let named = (forked.as_ref(), terms.1);
-  let prepared = judged_whole(state, repository, named, room, |state, works, room| {
-    vcs_store::lent_state(state, |state| {
-      hg_view::with_view_over(state, repository, over, room, |view, _, content, room| {
-        brought_of(forked.as_ref(), content, room).and_then(|(brought, held_changesets)| {
-          prepare(
-            state,
-            repository,
-            unbundle,
-            view,
-            (&brought, &held_changesets),
-            terms,
-            (works, room),
-          )
-        })
-      })
-    })
-    .unwrap_or_else(|| Err(abort(NO_STORE.to_vec())))
-  })
-  .and_then(|prepared| prepared);
-  attach(state, prepared, forked)
-}
-
-/// `unbundle`'s changegroup taken whole into a fork, none without one.
-#[cfg(test)]
-fn forked_whole(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  unbundle: &Unbundle,
-  room: &mut Admission,
-) -> Result<Option<Forked>, Box<Refused>> {
-  // The tests keep their unbundle whole, so its changegroup is copied rather than moved out as the driver moves it.
-  let Some((_, part)) = unbundle.changegroup() else {
-    return Ok(None);
-  };
-  let changegroup = (part.version, part.payload.clone());
-  match take_whole(state, repository, changegroup, room) {
-    Some(Ok(forked)) => Ok(Some(forked)),
-    Some(Err(refused)) => Err(refused),
-    None => Err(abort(NO_STORE.to_vec())),
-  }
-}
-
-/// The prepared push holding `forked`, or the refusal with the fork given back.
-#[cfg(test)]
-fn attach(
-  state: &mut ShardState,
-  prepared: Result<Prepared, Box<Refused>>,
-  forked: Option<Forked>,
-) -> Result<Prepared, Box<Refused>> {
-  match prepared {
-    Ok(mut prepared) => {
-      prepared.forked = forked;
-      Ok(prepared)
-    }
-    Err(refused) => {
-      if let Some(forked) = forked
-        && release_index(state, forked.fork).is_err()
-      {
-        state.count(vcs_store::RELEASE_REFUSED, 1);
-      }
-      Err(refused)
-    }
-  }
 }
 
 /// The changesets a fork's push brought, read back from its rows, and those its changegroup carried that were held:
@@ -4328,17 +4540,27 @@ fn brought_of(
   Ok((read, forked.intaken.held_changesets.clone()))
 }
 
-/// The driver's last step (A-720): a fork made from an index another push has replaced since is refused; else the push
-/// judged over the served view as it is now, its texts read through its fork, admitted, and landed. Every refusal gives
-/// the fork back.
-fn landing(
+/// A landing judged ([`judged_landing`]).
+enum Judging {
+  /// Its outcome; none when no view could be made.
+  Done(Option<PushOutcome>),
+  /// A work its plan names was not built before it ([`Works::Built`]): its fork, for its driver to build again.
+  Unbuilt(Box<Option<Forked>>),
+  /// Judged and admitted, its fork in it: to land.
+  Judged(Box<Prepared>),
+}
+
+/// The driver's judging (A-720): a fork made from an index another push has replaced since is refused; else the push
+/// judged over the served view as it is now, its texts read through its fork, and admitted. Every refusal gives the fork
+/// back.
+fn judged_landing(
   state: &mut ShardState,
   repository: RepositoryId,
   (principal, name): (&Principal, [u8; 32]),
   unbundle: &Unbundle,
   forked: Option<Forked>,
   (works, room): (&mut Works<'_>, &mut Admission),
-) -> Landing {
+) -> Judging {
   let moved = forked
     .as_ref()
     .is_some_and(|forked| state.vcs_stores.generation_of(repository) != Some(forked.generation));
@@ -4359,7 +4581,7 @@ fn landing(
   };
   // A work the landing's plan names was not built before it: the fork goes back to the driver, which builds again.
   if matches!(works, Works::Built { missed: true, .. }) {
-    return Landing::Unbuilt(Box::new(forked));
+    return Judging::Unbuilt(Box::new(forked));
   }
   let mut prepared = match judged {
     Some(Ok(prepared)) => prepared,
@@ -4369,7 +4591,7 @@ fn landing(
       {
         state.count(vcs_store::RELEASE_REFUSED, 1);
       }
-      return Landing::Done(other.map(|judged| {
+      return Judging::Done(other.map(|judged| {
         judged
           .err()
           .unwrap_or(PushOutcome::Unprocessed(MOVED.to_vec()))
@@ -4380,22 +4602,103 @@ fn landing(
   if let Works::Built { ahead, .. } = works {
     prepared.held_ahead = ahead.to_vec();
   }
-  let landed = land(state, (principal, repository), prepared);
+  Judging::Judged(Box::new(prepared))
+}
+
+/// A judged push landed ([`land`]), its creates taken from `creates` where its driver made them ahead of this step: its
+/// outcome.
+fn landed_judged(
+  state: &mut ShardState,
+  (principal, repository): (&Principal, RepositoryId),
+  prepared: Prepared,
+  creates: Option<&mut push::PreparedCreates>,
+) -> Option<PushOutcome> {
+  let landed = land(state, (principal, repository), prepared, creates);
   if landed.released.is_err() {
     state.count(vcs_store::RELEASE_REFUSED, 1);
   }
-  Landing::Done(Some(match landed.answer {
+  Some(match landed.answer {
     Ok(reply) => PushOutcome::Accepted(reply),
     Err(refused) => PushOutcome::refused(&refused),
-  }))
+  })
 }
 
-/// What a landing came to ([`landing`]).
-enum Landing {
-  /// Its outcome; none when no view could be made.
-  Done(Option<PushOutcome>),
-  /// A work its plan names was not built before it ([`Works::Built`]): its fork, for its driver to build again.
-  Unbuilt(Box<Option<Forked>>),
+/// A judged push's creates made ahead of its landing's step, a slice a turn (goal 93, the landing spin;
+/// `push::PreparedCreates`): planned and charged to `room` in a step, made a slice of the shard's budget a step with a
+/// yield between, under the repository's landing turn its driver holds; then landed in a step of its own, and what the
+/// landing did not take given back. Refused typed where the plan or a create was, with what was made and the fork given
+/// back; none where the shard's state is gone.
+async fn land_sliced(
+  (principal, repository): (&Principal, RepositoryId),
+  mut prepared: Box<Prepared>,
+  ahead: &[crate::held_ahead::HeldAhead],
+  room: &mut Admission,
+) -> Option<PushOutcome> {
+  let give_back_fork = |state: &mut ShardState, prepared: Box<Prepared>| {
+    if let Some(forked) = prepared.forked
+      && release_index(state, forked.fork).is_err()
+    {
+      state.count(vcs_store::RELEASE_REFUSED, 1);
+    }
+  };
+  let planned = crate::state::with_state(|state| {
+    push::PreparedCreates::plan(
+      state,
+      (principal, repository),
+      &mut prepared.changes,
+      room.left(),
+    )
+  })?;
+  let mut creates = match planned {
+    Ok((creates, charged)) => {
+      // Checked against what was left: charged within it.
+      let _ = room.charge(charged);
+      creates
+    }
+    Err(refused) => {
+      crate::state::with_state(|state| give_back_fork(state, prepared))?;
+      return Some(PushOutcome::refused(&append_refused(&refused)));
+    }
+  };
+  loop {
+    let made = crate::state::with_state(|state| creates.prepare_some(state, ahead))?;
+    match made {
+      Ok(true) => break,
+      Ok(false) => slates_rt::futures::yield_now().await,
+      Err(refused) => {
+        crate::state::with_state(|state| {
+          creates.give_back(state);
+          give_back_fork(state, prepared);
+        })?;
+        return Some(PushOutcome::refused(&append_refused(&refused)));
+      }
+    }
+  }
+  // The moved lines' works judged ahead of the step too, a slice a step (goal 93, the landing spin's owed (1)): the step
+  // commits each verdict while its green is still at the head it was judged at.
+  loop {
+    let judged = crate::state::with_state(|state| {
+      creates.judge_updates_some(state, (repository, &mut prepared.changes))
+    })?;
+    if judged {
+      break;
+    }
+    slates_rt::futures::yield_now().await;
+  }
+  slates_rt::futures::yield_now().await;
+  let landing_step = slates_rt::futures::doing("hg_push::landing");
+  let landed = crate::state::with_state(|state| {
+    let outcome = landed_judged(
+      state,
+      (principal, repository),
+      *prepared,
+      Some(&mut creates),
+    );
+    creates.give_back(state);
+    outcome
+  });
+  drop(landing_step);
+  landed.flatten()
 }
 
 /// The landing's judging, in 7.2's order (module docs, "The driver"): over the served view as it is at landing, the
@@ -4448,18 +4751,8 @@ fn heads_hold(
 }
 
 /// A push's name (module docs, "The driver"; A-618: every work's identity begins with it), hashed from its repository
-/// and its bundle's bytes, whole: a test's, which holds the shard through its push ([`named_push`] hashes it a quantum
-/// at a time).
-#[cfg(test)]
-fn push_name(repository: RepositoryId, bundle: &[u8]) -> [u8; 32] {
-  let mut hasher = blake3::Hasher::new_derive_key(PUSH_NAME_CONTEXT);
-  hasher.update(&repository.bytes);
-  hasher.update(bundle);
-  *hasher.finalize().as_bytes()
-}
-
-/// A push's name as the tests' `push_name` hashes it, hashed once a quantum at a time (A-767 C1, the push spin: a 96 MiB
-/// bundle hashed in each judging's one step held the shard for seconds), so its judgings take it, never hash it again.
+/// and its bundle's bytes a quantum at a time (A-767 C1, the push spin: a 96 MiB bundle hashed in each judging's one
+/// step held the shard for seconds), so its judgings take it, never hash it again.
 async fn named_push(repository: RepositoryId, bundle: &[u8]) -> [u8; 32] {
   let mut hasher = blake3::Hasher::new_derive_key(PUSH_NAME_CONTEXT);
   hasher.update(&repository.bytes);

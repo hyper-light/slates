@@ -16,12 +16,29 @@
 //! ref's green. Every ref's head is a tip; the refs under `refs/tags/` whose head is an annotated tag are the tags
 //! `include-tag` reads.
 //!
+//! **Positions met again** (A-911; goal 93, main 01a20182's sample of a partial clone: 22,771 of 23,095 samples under
+//! [`StoreGraph::named`], clone-again's 71,056,607 content reads for 425,179 objects). A tree's entries are named by
+//! id, and each becomes a position through the index, a lookup across its runs. A walk opens each tree once, but a
+//! tree's versions repeat most of its entries: a root tree's unchanged entries are met again in every commit's root.
+//! So the ids met are resolved through a [`PositionCache`], exact and of a fixed size, owned by the answer across its
+//! steps and lent to each step's graph: a set-associative table of (id, position) slots, sized from the work as the walk
+//! meets it (the entries one sent commit's trees resolve, the root tree's first), so its cost is the walk's working
+//! set, never an entry an object (§4.17.1 "A fetch's answer" rule 1). Charged to the answer's admission as it grows;
+//! with no room it stays as it is, down to no slots, where every lookup misses: the same code, the walk as slow as
+//! before, never refused for it.
+//!
+//! **A tree read in one unit.** A walk takes a tree's entries one a unit (`negotiation::objects`), but reads the tree's
+//! ids in one: its bytes parsed whole ([`StoreGraph::entry_ids`]). That parse is not sliced: on git/git's clone its
+//! largest tree is 62,061 bytes, under the step quantum's bytes (~94,797 at the bench machine's copy rate; main 01a20182's
+//! git leg at 2dd25afe6, 2026-11-25). The longest tree a fetch parsed is counted
+//! (`vcs_store.git_upload.tree_parse_bytes_most`), so a repository whose tree passes the quantum shows it.
+//!
 //! **Faults.** The trait reads cannot fail, and a store whose index and content agree never fails them. Where one does
 //! (a position with no row, a tree or tag git's parser refuses), the read answers nothing and the first fault is kept
 //! ([`StoreGraph::fault`]); the service refuses an answer made while one was kept, so a broken store never yields a
 //! wrong pack.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeSet;
 
 use slates_vcs::ContentStore;
@@ -76,6 +93,207 @@ pub struct StoreGraph<'r> {
   /// Index in `refs` that most recently proved a non-tip object reachable, checked first on subsequent non-tip queries
   /// (e.g., partial-clone lazy blob batches).
   last_reach_ref: Cell<usize>,
+  /// The positions of ids met lately (module docs, **Positions met again**): none of its own unless lent one.
+  positions: RefCell<PositionCache>,
+}
+
+/// Derived: the slots a [`PositionCache`] gives each id one sent commit resolves, at least. A direct-mapped table of `m`
+/// slots holding `n` keys loses about `1 − e^(−n/m)` of them to a slot another took (each key's slot is uniform: an id
+/// is a uniform hash); at a load of at most 1/8 that is under 12 % of the ids met again, and the slots, rounded up to a
+/// power of two, hold the load between 1/16 and 1/8.
+const SLOTS_AN_ID: u64 = 8;
+
+/// Derived: the slots of one set of a [`PositionCache`], the ids its first bytes name among them, least recently used
+/// put out. At [`SLOTS_AN_ID`]'s load of at most 1/8 a slot, a set of `w` ways holds `w/8` ids on average (Poisson,
+/// each id's set uniform); the ids past its `w` are put out, `E[(X − w)⁺] / (w/8)` of them: about 12 % for one way (the
+/// direct-mapped table), 0.9 % for two, 0.03 % for four. Four is the least at which under 1 in 1,000 ids met again are
+/// put out by another's, at the same slots and bytes. Measured (main 01a20182's A/B of 2026-11-25, git/git's clone,
+/// three interleaved rounds): misses 11,438,922 direct-mapped against 3,963,393 at four ways (−65 %), the median first
+/// pack byte 45.8 → 38.4 s for a clone, 34.0 → 26.5 for a clone again, 28.4 → 22.7 for a partial clone; 32 slots an id,
+/// direct-mapped, missed 3,717,726 at four times the bytes and was no faster, so not taken.
+/// Measured: four ways, the A/B above.
+const WAYS: usize = 4;
+
+/// The positions of the ids a walk met lately (A-911, module docs **Positions met again**): exact, set-associative, an id
+/// in one of the [`WAYS`] slots of the set its first bytes name, the least recently used put out. Sized from the work, as the walk meets it: the most ids one sent commit's trees
+/// resolved, times [`SLOTS_AN_ID`], to a power of two. It costs `slots × size_of::<Slot>()` (48 bytes a slot), charged
+/// to the answer's admission as it grows, so at tens of thousands of concurrent fetches its memory is bounded by theirs:
+/// an answer whose room cannot take the next size keeps the size it has, none at first, and is counted
+/// ([`PositionCounts::unroomed`]).
+#[derive(Debug, Default)]
+pub struct PositionCache {
+  /// The slots: an id and its position, or none.
+  slots: Vec<Option<(ObjectId, u64)>>,
+  /// The ids resolved since the walk's last sent commit began.
+  met: u64,
+  /// The most ids one sent commit resolved.
+  most: u64,
+  /// The bytes of the trees the walk opened since its last sent commit began.
+  trees_met: u64,
+  /// The most bytes of trees one sent commit opened: the read cache's breadth ([`Repository::widen_read_cache`]).
+  trees_most: u64,
+  /// Whether a size the work asked for was refused room (counted once an answer).
+  unroomed: bool,
+  /// What it did since it was last asked.
+  counts: PositionCounts,
+}
+
+/// What a [`PositionCache`] did: the ids it resolved through the index (a lookup each), those it answered itself, and
+/// whether a size the work asked was refused room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PositionCounts {
+  /// Ids resolved through the index.
+  pub lookups: u64,
+  /// Ids the cache answered.
+  pub hits: u64,
+  /// Of the ids resolved through the index, those whose set was full, its least recently used then put out to take
+  /// it. An upper bound on the ids lost to another's slot, not their count: an id met the first time also finds its set
+  /// full once the cache is warm (A-911's 40-commit line: 59 of 157 lookups counted, where nearly every miss is a first
+  /// meeting). The A/B of more ways against more slots read lookups and time.
+  pub conflicts: u64,
+  /// Answers whose cache was refused the room its work asked (one an answer).
+  pub unroomed: u64,
+  /// The most entries one unit of the answer's walk took (`negotiation::Counters::entries_most`), told with these.
+  pub entries_most: u64,
+  /// The longest tree the walk read and parsed in one unit, in bytes: what a unit reading a tree whole costs, a tree's
+  /// size being its user's (main 01a20182's order of 2026-11-25: read on a whole clone against the step quantum's bytes).
+  pub tree_bytes_most: u64,
+  /// The most deltas one tree's read applied going back up its chain in the store, and their sum over the walk's tree
+  /// reads (main 01a20182's order of 2026-11-25: what a 0.45 to 0.59 ms `open_tree` spends, its parse or its read).
+  pub tree_deltas_most: u64,
+  /// The deltas the walk's tree reads applied, summed.
+  pub tree_deltas: u64,
+  /// Of those, each read's past its first, summed: what a read cache that kept every chain whole could have spared, since
+  /// a read of a tree stored as a delta applies that delta itself whatever is kept (main 01a20182's A/B of 2026-11-25:
+  /// 1,811,031 deltas over about 1.4 million reads, so whether the cache's order can gain is this share).
+  pub tree_deltas_past_one: u64,
+  /// The walk's tree reads that inflated their chain's root, an entry whole in its pack (`Repository::
+  /// last_read_inflated_base`): the roots inflated, where `tree_deltas` is the steps rebuilt over them. A read walks its
+  /// tree's chain down to the first entry kept or the root, then rebuilds each step back up, keeping the root and every
+  /// step's result; so the read cache spares both a root's inflation and the steps above it, and this count with
+  /// `tree_deltas` is what it did not spare.
+  ///
+  /// Derived: reuse = this ÷ distinct, the times each root was inflated; headroom = this − distinct, the inflations an
+  /// order keeping every root could spare. Distinct, the roots the walk's trees' chains end at, is read offline from
+  /// the pushed pack (`git verify-pack -v`: the whole entries that a delta's chain ends at), never counted here.
+  /// Shape: at least distinct on a walk reading every tree, each root met once at least; a star fixture of 9 bases
+  /// (main's order of 2026-11-26) read 44 kept oldest-laid first.
+  pub tree_bases_inflated: u64,
+  /// The walk's tree reads that found the tree, or an entry of its chain, kept by the read cache.
+  pub read_cache_hits: u64,
+  /// The times the walk widened the read cache before a tree's read (`Repository::widen_read_cache`).
+  pub read_cache_widened: u64,
+  /// The times its admission refused the read cache the room a tree's read asked.
+  pub read_cache_refused: u64,
+  /// The most bytes the read cache was allowed to keep.
+  pub read_cache_budget_most: u64,
+}
+
+impl PositionCache {
+  /// The slots of the set `id` lives in: its first bytes, under the sets' mask, [`WAYS`] slots each (fewer where the
+  /// slots are fewer). With no slots, none.
+  fn set_of(&self, id: &ObjectId) -> core::ops::Range<usize> {
+    let mut first = [0u8; core::mem::size_of::<u64>()];
+    for (to, from) in first.iter_mut().zip(id.as_bytes()) {
+      *to = *from;
+    }
+    let ways = WAYS.min(self.slots.len()).max(1);
+    let mask = self
+      .slots
+      .len()
+      .checked_div(ways)
+      .unwrap_or(0)
+      .wrapping_sub(1);
+    let set = usize::try_from(u64::from_le_bytes(first)).unwrap_or(usize::MAX) & mask;
+    let start = set.saturating_mul(ways);
+    start..start.saturating_add(ways)
+  }
+
+  /// The position of `id`: its set's, where a slot of it holds `id` (moved to the set's front, most recently used),
+  /// else `resolve`'s, kept at the set's front, its least recently used put out where the set is full.
+  fn position(&mut self, id: &ObjectId, resolve: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    self.met = self.met.saturating_add(1);
+    let set = self.set_of(id);
+    if let Some(ways) = self.slots.get_mut(set.clone())
+      && let Some(way) = ways
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(|(held, _)| held == id))
+      && let Some(used) = ways.get_mut(..=way)
+    {
+      used.rotate_right(1);
+      if let Some(Some((_, position))) = used.first() {
+        self.counts.hits = self.counts.hits.saturating_add(1);
+        return Some(*position);
+      }
+    }
+    self.counts.lookups = self.counts.lookups.saturating_add(1);
+    if self
+      .slots
+      .get(set.clone())
+      .is_some_and(|ways| ways.iter().all(Option::is_some))
+    {
+      self.counts.conflicts = self.counts.conflicts.saturating_add(1);
+    }
+    let position = resolve()?;
+    self.keep(set, (*id, position));
+    Some(position)
+  }
+
+  /// Keeps `held` at the front of the slots `set`, its least recently used (or an empty slot) put out.
+  fn keep(&mut self, set: core::ops::Range<usize>, held: (ObjectId, u64)) {
+    if let Some(ways) = self.slots.get_mut(set) {
+      ways.rotate_right(1);
+      if let Some(front) = ways.first_mut() {
+        *front = Some(held);
+      }
+    }
+  }
+
+  /// A sent commit's trees begin: the ids the last one resolved measured, and the cache grown to what that asks.
+  fn commit_begun(&mut self, admission: &mut Admission) {
+    self.most = self.most.max(self.met);
+    self.met = 0;
+    self.trees_most = self.trees_most.max(self.trees_met);
+    self.trees_met = 0;
+    self.grow_within(admission);
+  }
+
+  /// Grows to the size the work has asked so far, charged to `admission`; refused room, it keeps its size, counted once.
+  fn grow_within(&mut self, admission: &mut Admission) {
+    let asked = self
+      .most
+      .saturating_mul(SLOTS_AN_ID)
+      .checked_next_power_of_two();
+    let Some(asked) = asked.and_then(|slots| usize::try_from(slots).ok()) else {
+      return;
+    };
+    let have = self.slots.len();
+    if asked <= have {
+      return;
+    }
+    let more = u64::try_from(asked.saturating_sub(have))
+      .unwrap_or(u64::MAX)
+      .saturating_mul(
+        u64::try_from(core::mem::size_of::<Option<(ObjectId, u64)>>()).unwrap_or(u64::MAX),
+      );
+    if admission.charge(more).is_err() {
+      if !self.unroomed {
+        self.unroomed = true;
+        self.counts.unroomed = self.counts.unroomed.saturating_add(1);
+      }
+      return;
+    }
+    let held = core::mem::replace(&mut self.slots, vec![None; asked]);
+    for (id, position) in held.into_iter().flatten().rev() {
+      let set = self.set_of(&id);
+      self.keep(set, (id, position));
+    }
+  }
+
+  /// What it did since this was last asked.
+  pub fn take_counts(&mut self) -> PositionCounts {
+    core::mem::take(&mut self.counts)
+  }
 }
 
 impl<'r> StoreGraph<'r> {
@@ -93,7 +311,24 @@ impl<'r> StoreGraph<'r> {
       fault: Cell::new(None),
       visible_tips: OnceCell::new(),
       last_reach_ref: Cell::new(0),
+      positions: RefCell::new(PositionCache::default()),
     }
+  }
+
+  /// This graph, resolving ids through `positions` (module docs, **Positions met again**).
+  pub fn with_positions(mut self, positions: PositionCache) -> StoreGraph<'r> {
+    self.positions = RefCell::new(positions);
+    self
+  }
+
+  /// What its cache of positions did since this was last asked (A-911).
+  pub fn take_position_counts(&self) -> PositionCounts {
+    self.positions.borrow_mut().take_counts()
+  }
+
+  /// The positions it resolved through, to keep for the answer's next step.
+  pub fn into_positions(self) -> PositionCache {
+    self.positions.into_inner()
   }
 
   /// The first read that failed, if any: an answer made while one did is refused.
@@ -118,7 +353,8 @@ impl<'r> StoreGraph<'r> {
     self.indexed_at(position).map(|(id, row, _)| (id, row))
   }
 
-  /// The id, row, and root content of the object at `position` in a single index lookup pair.
+  /// The id, row, and root content of the object at `position` in a single index lookup pair (A-911 (b): its id's row
+  /// was read twice); a fault where either is missing.
   fn indexed_at(&self, position: u64) -> Option<(ObjectId, ObjectRow, slates_vcs::ContentId)> {
     let found = self.repository.id_at(self.store, position).and_then(|id| {
       self
@@ -132,15 +368,49 @@ impl<'r> StoreGraph<'r> {
     found
   }
 
+  /// Records the read-cache and delta counters from the most recent tree read.
+  fn record_tree_read(&self, row_len: u64) {
+    let deltas = self.repository.last_read_deltas();
+    let mut positions = self.positions.borrow_mut();
+    positions.counts.tree_bytes_most = positions.counts.tree_bytes_most.max(row_len);
+    positions.counts.tree_deltas_most = positions.counts.tree_deltas_most.max(deltas);
+    positions.counts.tree_deltas = positions.counts.tree_deltas.saturating_add(deltas);
+    positions.counts.tree_deltas_past_one = positions
+      .counts
+      .tree_deltas_past_one
+      .saturating_add(deltas.saturating_sub(1));
+    if self.repository.last_read_found_kept() {
+      positions.counts.read_cache_hits = positions.counts.read_cache_hits.saturating_add(1);
+    }
+    if self.repository.last_read_inflated_base() {
+      positions.counts.tree_bases_inflated = positions.counts.tree_bases_inflated.saturating_add(1);
+    }
+  }
+
   /// The objects the object at `position` names, read from its bytes: a tree's entries or a tag's object.
   fn named(&self, position: u64) -> Vec<u64> {
+    self
+      .ids_named(position)
+      .iter()
+      .filter_map(|id| self.position_of(id))
+      .collect()
+  }
+
+  /// The ids the object at `position` names, read from its bytes: a tree's entries or a tag's object (the tree's
+  /// bytes counted, [`PositionCounts::tree_bytes_most`]); none, a fault kept, where it cannot be read.
+  fn ids_named(&self, position: u64) -> Vec<ObjectId> {
     let Some((id, row, content)) = self.indexed_at(position) else {
       return Vec::new();
     };
     let kind = row.kind;
+    let row_len = row.len;
     let place = Place::Indexed { row, content };
     let named = match kind {
-      Kind::Tree => self.repository.tree_references(self.store, &id, &place),
+      Kind::Tree => {
+        let named = self.repository.tree_references(self.store, &id, &place);
+        self.record_tree_read(row_len);
+        named
+      }
       Kind::Tag => self
         .repository
         .tag_reference(self.store, &id, &place)
@@ -148,7 +418,44 @@ impl<'r> StoreGraph<'r> {
       Kind::Commit | Kind::Blob => Ok(Vec::new()),
     };
     match named {
-      Ok(ids) => ids.iter().filter_map(|id| self.position_of(id)).collect(),
+      Ok(ids) => ids,
+      Err(refused) => {
+        self.failed(GraphFault::Store(refused));
+        Vec::new()
+      }
+    }
+  }
+
+  /// Unresolved entry ids of `tree` that differ from already-visited tree `against`, paired with matching-name
+  /// changed subtree ids so unchanged entries skip index lookups completely.
+  fn diff_ids_named(&self, tree: u64, against: u64) -> Vec<(ObjectId, Option<ObjectId>)> {
+    let Some((id, row, content)) = self.indexed_at(tree) else {
+      return Vec::new();
+    };
+    if row.kind != Kind::Tree {
+      return Vec::new();
+    }
+    let base = self
+      .repository
+      .id_at(self.store, against)
+      .and_then(|base_id| self.repository.indexed(self.store, &base_id))
+      .filter(|(base_row, _)| base_row.kind == Kind::Tree);
+    let Some((base_row, base_content)) = base else {
+      return self
+        .ids_named(tree)
+        .into_iter()
+        .map(|oid| (oid, None))
+        .collect();
+    };
+    let row_len = row.len;
+    let diff = self.repository.tree_diff_references(
+      self.store,
+      (&id, &row, content),
+      (&base_row, base_content),
+    );
+    self.record_tree_read(row_len);
+    match diff {
+      Ok(pairs) => pairs,
       Err(refused) => {
         self.failed(GraphFault::Store(refused));
         Vec::new()
@@ -159,60 +466,15 @@ impl<'r> StoreGraph<'r> {
   /// Entries of `tree` that differ from already-visited tree `against`, paired with matching-name
   /// changed subtrees so unchanged entries skip index lookups completely.
   fn diff_named(&self, tree: u64, against: u64) -> Vec<(u64, Option<u64>)> {
-    let Some((id, row, content)) = self.indexed_at(tree) else {
-      return Vec::new();
-    };
-    if row.kind != Kind::Tree {
-      return Vec::new();
-    }
-    let base = self
-      .repository
-      .id_at(self.store, against)
-      .and_then(|base_id| self.repository.indexed(self.store, &base_id));
-    let Some((base_row, base_content)) = base else {
-      let place = Place::Indexed { row, content };
-      return match self.repository.tree_references(self.store, &id, &place) {
-        Ok(ids) => ids
-          .iter()
-          .filter_map(|oid| self.position_of(oid).map(|pos| (pos, None)))
-          .collect(),
-        Err(refused) => {
-          self.failed(GraphFault::Store(refused));
-          Vec::new()
-        }
-      };
-    };
-    if base_row.kind != Kind::Tree {
-      let place = Place::Indexed { row, content };
-      return match self.repository.tree_references(self.store, &id, &place) {
-        Ok(ids) => ids
-          .iter()
-          .filter_map(|oid| self.position_of(oid).map(|pos| (pos, None)))
-          .collect(),
-        Err(refused) => {
-          self.failed(GraphFault::Store(refused));
-          Vec::new()
-        }
-      };
-    }
-    match self.repository.tree_diff_references(
-      self.store,
-      (&id, &row, content),
-      (&base_row, base_content),
-    ) {
-      Ok(pairs) => pairs
-        .iter()
-        .filter_map(|(oid, counterpart)| {
-          let pos = self.position_of(oid)?;
-          let base_pos = counterpart.as_ref().and_then(|base| self.position_of(base));
-          Some((pos, base_pos))
-        })
-        .collect(),
-      Err(refused) => {
-        self.failed(GraphFault::Store(refused));
-        Vec::new()
-      }
-    }
+    self
+      .diff_ids_named(tree, against)
+      .iter()
+      .filter_map(|(oid, counterpart)| {
+        let pos = self.position_of(oid)?;
+        let base_pos = counterpart.as_ref().and_then(|base| self.position_of(base));
+        Some((pos, base_pos))
+      })
+      .collect()
   }
 
   /// The entries of the tree at `position`, each with its name, read from its bytes: none when it is no tree or the
@@ -312,7 +574,10 @@ impl<'r> StoreGraph<'r> {
 
   /// The position of `id`, a fault when the store does not hold it.
   fn position_of(&self, id: &ObjectId) -> Option<u64> {
-    let position = self.repository.indexed_position(self.store, id);
+    let position = self
+      .positions
+      .borrow_mut()
+      .position(id, || self.repository.indexed_position(self.store, id));
     if position.is_none() {
       self.failed(GraphFault::Store(StoreRefused::Missing { id: *id }));
     }
@@ -541,6 +806,44 @@ impl Graph for StoreGraph<'_> {
 
   fn diff_entries(&self, tree: u64, against: u64) -> Vec<(u64, Option<u64>)> {
     self.diff_named(tree, against)
+  }
+
+  fn diff_entry_ids(&self, tree: u64, against: u64) -> Vec<(ObjectId, Option<ObjectId>)> {
+    self.diff_ids_named(tree, against)
+  }
+
+  fn entry_ids(&self, tree: u64) -> Vec<ObjectId> {
+    self.ids_named(tree)
+  }
+
+  fn entry_node(&self, id: &ObjectId) -> Option<u64> {
+    self.position_of(id)
+  }
+
+  fn commit_begun(&self, admission: &mut Admission) {
+    self.positions.borrow_mut().commit_begun(admission);
+  }
+
+  fn opening_tree(&self, tree: u64, admission: &mut Admission) {
+    let Some((_, row)) = self.row(tree) else {
+      return;
+    };
+    let mut positions = self.positions.borrow_mut();
+    positions.trees_met = positions.trees_met.saturating_add(row.len);
+    let breadth = positions.trees_most.max(positions.trees_met);
+    let widening = self.repository.widen_read_cache(breadth, admission);
+    let budget = self.repository.read_cache_budget();
+    let counts = &mut positions.counts;
+    match widening {
+      super::Widening::Grown => {
+        counts.read_cache_widened = counts.read_cache_widened.saturating_add(1);
+      }
+      super::Widening::Refused => {
+        counts.read_cache_refused = counts.read_cache_refused.saturating_add(1);
+      }
+      super::Widening::Enough => {}
+    }
+    counts.read_cache_budget_most = counts.read_cache_budget_most.max(budget);
   }
 
   fn named_entries(&self, tree: u64) -> impl Iterator<Item = (u64, Vec<u8>)> {

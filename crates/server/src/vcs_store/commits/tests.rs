@@ -13,20 +13,21 @@ use slates_git::object_name::{Kind, ObjectFormat, ObjectId};
 use slates_git::objects::tree::{Mode, Tree};
 use slates_git::unpack::{self, NoIndex};
 use slates_git::upload::Asked;
-use slates_ipc::protocol::WorkOp;
+use slates_ipc::protocol::{ReplyBody, RequestBody, WorkOp};
 use slates_vfs::clock::{Clock, HostClock};
+use slates_wire::Wire;
 
-use super::{KILL_BEFORE_MADE_COMMIT, MAP_TURNS, TEST_MAP_BUDGET};
+use super::{KILL_BEFORE_MADE_COMMIT, MAP_TURNS, TEST_ENTRY_REFUSED, TEST_MAP_BUDGET, TEST_UNMADE};
 use super::{MADE, UNMADE};
 use crate::state::ShardState;
 use crate::vcs_store::green_key;
 use crate::vcs_store::paths::tests::{
-  Op, branch, count, create, git_repository, version, version_saying,
+  Op, branch, count, create, git_made, recorded_git_submit_awaited, version_awaited,
 };
 use crate::vcs_store::record::Record;
 use crate::vcs_store::tests::{
-  FIRST_DATE, assert_made_again_whole, commit_of, hex, owner, push_through, push_unsettled,
-  records, tree_of,
+  FIRST_DATE, assert_made_again_whole, commit_of, hex, on_state, owner, push_through_awaited,
+  push_unsettled_awaited, records, tree_of,
 };
 use crate::vcs_store::upload::tests::{answered, fetch, lines_of, ls_refs, pack_of};
 use crate::verbs::to_db_volume;
@@ -227,24 +228,25 @@ fn counts(state: &ShardState) -> (u64, u64) {
 /// made and none refused. Red before the commit was made: `main` was listed at nothing.
 #[test]
 fn t_a664_p3_a_submitted_version_is_a_commit_a_clone_fetches() {
-  let (clone, made, dated) =
-    crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-      let (repository, green) = git_repository(state, "made");
-      let before = wall_seconds();
-      let ops = vec![
-        mkdir("/d"),
-        create("/d/a", b"alpha"),
-        create("/f", b"hello"),
-        executable("/d/a"),
-      ];
-      version(state, green, 1, ops);
-      let after = wall_seconds();
+  let (clone, made, dated) = crate::test_store::run_on_stored_shard(|| async {
+    let (repository, green) = git_made("made").await;
+    let before = wall_seconds();
+    let ops = vec![
+      mkdir("/d"),
+      create("/d/a", b"alpha"),
+      create("/f", b"hello"),
+      executable("/d/a"),
+    ];
+    version_awaited(green, 1, ops).await;
+    let after = wall_seconds();
+    on_state(|state| {
       (
         cloned(state, repository, "main"),
         counts(state),
         (before, after),
       )
-    });
+    })
+  });
   let expected = listing(&[
     ("d/a", Mode::Executable, b"alpha"),
     ("f", Mode::File, b"hello"),
@@ -310,48 +312,50 @@ type RecordFacts = (Vec<(u64, u64, Option<ObjectId>)>, Vec<Kind>);
 /// whole, every record replayed; `main` fetched at the second made commit after it.
 #[test]
 fn t_a664_p3_made_commits_name_the_one_before_and_are_made_again_from_the_log() {
-  crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-    let (repository, green) = git_repository(state, "history");
+  crate::test_store::run_on_stored_shard(|| async {
+    on_state(|_| crate::vcs_store::KEEP_LANDED.with(|keep| keep.set(true)));
+    let (repository, green) = git_made("history").await;
     let root = to_db_volume(green);
     let key = green_key(root);
     let (objects, pushed) = commit_of(&[(b"README".to_vec(), b"one\n".to_vec())], &[], FIRST_DATE);
     let pushed_tree = tree_of(&objects);
-    push_through(
-      state,
-      (repository, root),
-      &objects,
-      (None, pushed, pushed_tree),
-    );
-    assert_eq!(kept_tree(state, repository, key), Some(pushed_tree));
-    version(state, green, 2, vec![Op::Edit("/README", 0, 4, b"two\n")]);
-    let second = cloned(state, repository, "main");
-    let before = tree_counters(state, repository);
+    push_through_awaited((repository, root), &objects, (None, pushed, pushed_tree)).await;
+    on_state(|state| assert_eq!(kept_tree(state, repository, key), Some(pushed_tree)));
+    version_awaited(green, 2, vec![Op::Edit("/README", 0, 4, b"two\n")]).await;
+    let (second, before) = on_state(|state| {
+      (
+        cloned(state, repository, "main"),
+        tree_counters(state, repository),
+      )
+    });
     let ops = vec![mkdir("/src"), create("/src/lib.rs", b"fn main() {}\n")];
-    version(state, green, 3, ops);
-    let after = tree_counters(state, repository);
-    let third = cloned(state, repository, "main");
-    assert_eq!(parents_of(&second.text), vec![pushed]);
-    assert_eq!(parents_of(&third.text), vec![second.head]);
-    let expected: Vec<RecordFacts> = vec![
-      (
-        vec![(key, 2, Some(second.head))],
-        vec![Kind::Tree, Kind::Blob, Kind::Commit],
-      ),
-      (
-        vec![(key, 3, Some(third.head))],
-        vec![Kind::Tree, Kind::Tree, Kind::Blob, Kind::Commit],
-      ),
-    ];
-    assert_eq!(recorded(state, repository, 1), expected);
-    let derived = (
-      after.directories - before.directories,
-      after.blobs - before.blobs,
-    );
-    assert_eq!(derived, (2, 1));
-    assert_eq!(counts(state), (2, 0));
-    assert_made_again_whole(state, repository, &[key]);
-    let again = cloned(state, repository, "main");
-    assert_eq!((again.head, again.files), (third.head, third.files));
+    version_awaited(green, 3, ops).await;
+    on_state(|state| {
+      let after = tree_counters(state, repository);
+      let third = cloned(state, repository, "main");
+      assert_eq!(parents_of(&second.text), vec![pushed]);
+      assert_eq!(parents_of(&third.text), vec![second.head]);
+      let expected: Vec<RecordFacts> = vec![
+        (
+          vec![(key, 2, Some(second.head))],
+          vec![Kind::Tree, Kind::Blob, Kind::Commit],
+        ),
+        (
+          vec![(key, 3, Some(third.head))],
+          vec![Kind::Tree, Kind::Tree, Kind::Blob, Kind::Commit],
+        ),
+      ];
+      assert_eq!(recorded(state, repository, 1), expected);
+      let derived = (
+        after.directories - before.directories,
+        after.blobs - before.blobs,
+      );
+      assert_eq!(derived, (2, 1));
+      assert_eq!(counts(state), (2, 0));
+      assert_made_again_whole(state, repository, &[key]);
+      let again = cloned(state, repository, "main");
+      assert_eq!((again.head, again.files), (third.head, third.files));
+    });
   });
 }
 
@@ -360,47 +364,90 @@ fn t_a664_p3_made_commits_name_the_one_before_and_are_made_again_from_the_log() 
 /// both. Expect: `topic` at a commit the server made whose parent is `main`'s commit, its tree holding `f` and `t`.
 #[test]
 fn t_a664_p3_a_branchs_first_made_commit_names_the_commit_it_was_made_at() {
-  let (main, topic) = crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-    let (repository, green) = git_repository(state, "branched");
-    version(state, green, 1, vec![create("/f", b"main")]);
-    let topic = branch(state, "branched", "topic");
-    version(state, topic, 2, vec![create("/t", b"topic")]);
-    (
-      cloned(state, repository, "main"),
-      cloned(state, repository, "topic"),
-    )
+  let (main, topic) = crate::test_store::run_on_stored_shard(|| async {
+    on_state(|_| crate::vcs_store::KEEP_LANDED.with(|keep| keep.set(true)));
+    let (repository, green) = git_made("branched").await;
+    version_awaited(green, 1, vec![create("/f", b"main")]).await;
+    let topic = on_state(|state| branch(state, "branched", "topic"));
+    version_awaited(topic, 2, vec![create("/t", b"topic")]).await;
+    on_state(|state| {
+      (
+        cloned(state, repository, "main"),
+        cloned(state, repository, "topic"),
+      )
+    })
   });
   assert_eq!(parents_of(&topic.text), vec![main.head]);
   let expected = listing(&[("f", Mode::File, b"main"), ("t", Mode::File, b"topic")]);
   assert_eq!(topic.files, expected);
 }
 
-/// A-664 part 3 (its commit; module docs, "Not made, and counted"). Do: submit a version whose message holds a NUL,
-/// which git's strict fsck refuses in a commit (`nulInCommit`); then submit a second version with a plain message, and
-/// clone. Expect: the first version accepted, its commit not made and counted, the repository's store holding no version
-/// of the green and its register only the commit the submit owed (A-664's live whole builds, part 2: staged before its
-/// map was built, settled by the next made commit); the second's commit made as the repository's first, with no parent,
-/// its tree holding both versions' files.
+/// A-664 part 3's message rule, refused before its verdict (main 01a20182's ruling of 2026-11-23 22:08: a version is never
+/// committed alone, its commit not made; w-svn's A-888). Do: submit a version whose message holds a NUL, which git's
+/// strict fsck refuses in a commit (`nulInCommit`); then submit a second version with a plain message, and clone. Expect:
+/// the first refused `BadRequest` before its verdict, the green's durable head still 0, no version of the green in the
+/// store and nothing counted unmade; the second's commit made as the repository's first, its tree holding its own file
+/// alone. Red before: the first was accepted, its version committed with no commit (the green past its store), counted
+/// unmade.
 #[test]
-fn t_a664_p3_a_commit_git_refuses_is_not_made_and_its_successor_holds_both() {
-  let (unmade, clone, made) =
-    crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-      let (repository, green) = git_repository(state, "refused");
-      version_saying(state, (green, 1), vec![create("/f", b"one")], "one\0two");
+fn t_a664_p3_a_submit_whose_message_git_refuses_is_refused_before_its_verdict() {
+  let (refused, clone, made) = crate::test_store::run_on_stored_shard(|| async {
+    let (repository, green) = git_made("refused").await;
+    let work = on_state(|state| {
+      let made = crate::vcs_store::paths::tests::ask(
+        state,
+        RequestBody::CreateWork {
+          green,
+          name: "work-1".to_owned(),
+        },
+      );
+      let ReplyBody::WorkCreated { id: work, .. } = made else {
+        panic!("no work: {made:?}")
+      };
+      let edited = crate::vcs_store::paths::tests::ask(
+        state,
+        RequestBody::Edit {
+          work,
+          path: "/f".to_owned(),
+          at: 0,
+          delete_len: 0,
+          bytes: b"one".to_vec(),
+        },
+      );
+      assert!(!matches!(edited, ReplyBody::Refused { .. }), "{edited:?}");
+      work
+    });
+    // A client's recorded submit, as `version_awaited` makes a git green's.
+    let submitted =
+      Some(recorded_git_submit_awaited(crate::identities::authored(work, "one\0two")).await);
+    let refused = on_state(|state| {
       let key = green_key(to_db_volume(green));
       let held = state
         .vcs_stores
         .git_ref(repository)
         .map(|(_, git)| git.versions(key).len());
-      let unmade = (counts(state), held, records(state, repository).len());
-      version(state, green, 2, vec![create("/g", b"two")]);
-      (unmade, cloned(state, repository, "main"), counts(state))
+      let head = state.db.partition().green_head(to_db_volume(green));
+      (
+        matches!(
+          submitted,
+          Some(ReplyBody::Refused {
+            refusal: slates_ipc::protocol::Refusal::BadRequest { .. },
+            ..
+          })
+        ),
+        head,
+        held,
+        counts(state),
+      )
     });
-  assert_eq!(unmade, ((0, 1), Some(0), 1));
+    version_awaited(green, 2, vec![create("/g", b"two")]).await;
+    on_state(|state| (refused, cloned(state, repository, "main"), counts(state)))
+  });
+  assert_eq!(refused, (true, 0, Some(0), (0, 0)));
   assert_eq!(parents_of(&clone.text), Vec::<ObjectId>::new());
-  let expected = listing(&[("f", Mode::File, b"one"), ("g", Mode::File, b"two")]);
+  let expected = listing(&[("g", Mode::File, b"two")]);
   assert_eq!(clone.files, expected);
-  assert_eq!(made, (1, 1));
+  assert_eq!(made, (1, 0));
 }
 
 /// A work's `mv` of `from` to `to`.
@@ -417,8 +464,9 @@ fn moved(from: &str, to: &str) -> Op {
 /// POSIX `rename` and `git mv` keep a file's mode.
 #[test]
 fn t_a664_p3_an_executable_file_moved_is_100755_in_its_commit() {
-  let (first, second) = crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-    let (repository, green) = git_repository(state, "moved");
+  let (first, second) = crate::test_store::run_on_stored_shard(|| async {
+    on_state(|_| crate::vcs_store::KEEP_LANDED.with(|keep| keep.set(true)));
+    let (repository, green) = git_made("moved").await;
     let ops = vec![
       mkdir("/d"),
       create("/d/a", b"alpha"),
@@ -426,12 +474,15 @@ fn t_a664_p3_an_executable_file_moved_is_100755_in_its_commit() {
       mkdir("/x"),
       moved("/d/a", "/x/a"),
     ];
-    version(state, green, 1, ops);
-    let first = cloned(state, repository, "main").files;
+    version_awaited(green, 1, ops).await;
+    let first = on_state(|state| cloned(state, repository, "main").files);
     let ops = vec![mkdir("/e"), create("/e/b", b"beta"), executable("/e/b")];
-    version(state, green, 2, ops);
-    version(state, green, 3, vec![mkdir("/y"), moved("/e/b", "/y/b")]);
-    (first, cloned(state, repository, "main").files)
+    version_awaited(green, 2, ops).await;
+    version_awaited(green, 3, vec![mkdir("/y"), moved("/e/b", "/y/b")]).await;
+    (
+      first,
+      on_state(|state| cloned(state, repository, "main").files),
+    )
   });
   assert_eq!(first, listing(&[("x/a", Mode::Executable, b"alpha")]));
   let expected = listing(&[
@@ -441,12 +492,8 @@ fn t_a664_p3_an_executable_file_moved_is_100755_in_its_commit() {
   assert_eq!(second, expected);
 }
 
-/// A pushed commit of three files on `repository`'s root green, its map left to its build (A-664's live whole builds):
-/// the pushed tree.
-fn pushed_three(
-  state: &mut ShardState,
-  (repository, root): (RepositoryId, slates_db::catalog::VolumeId),
-) -> ObjectId {
+/// [`pushed_three_awaited`]'s commit: its objects, the commit and its tree.
+fn three_files() -> (Vec<crate::vcs_store::tests::Brought>, ObjectId, ObjectId) {
   let files = [
     (b"README".to_vec(), b"one\n".to_vec()),
     (b"a".to_vec(), b"alpha\n".to_vec()),
@@ -454,7 +501,16 @@ fn pushed_three(
   ];
   let (objects, pushed) = commit_of(&files, &[], FIRST_DATE);
   let tree = tree_of(&objects);
-  push_unsettled(state, (repository, root), &objects, (None, pushed, tree));
+  (objects, pushed, tree)
+}
+
+/// A pushed commit of three files on `repository`'s root green, its map left to its build (A-664's live whole builds),
+/// pushed from a task of the shard ([`push_unsettled_awaited`]): the pushed tree.
+async fn pushed_three_awaited(
+  (repository, root): (RepositoryId, slates_db::catalog::VolumeId),
+) -> ObjectId {
+  let (objects, pushed, tree) = three_files();
+  push_unsettled_awaited((repository, root), &objects, (None, pushed, tree)).await;
   tree
 }
 
@@ -465,25 +521,27 @@ fn pushed_three(
 /// file, and kept the pushed commit's tree, built once.
 #[test]
 fn t_a664_live_a_pushs_whole_map_is_built_in_slices_after_its_answer() {
-  let seen = crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-    let (repository, green) = git_repository(state, "sliced");
+  let seen = crate::test_store::run_on_stored_shard(|| async {
+    let (repository, green) = git_made("sliced").await;
     let root = to_db_volume(green);
     let key = green_key(root);
-    let tree = pushed_three(state, (repository, root));
-    let building = crate::vcs_store::paths::whole_build::building;
-    let answered = (kept_tree(state, repository, key), building(state, root));
-    crate::vcs_store::paths::whole_build::settle(state);
-    let built = (
-      kept_tree(state, repository, key) == Some(tree),
-      building(state, root),
-    );
-    let slices = count(state, crate::vcs_store::paths::whole_build::SLICES);
-    (
-      answered,
-      built,
-      slices,
-      count(state, crate::vcs_store::paths::BUILT),
-    )
+    let tree = pushed_three_awaited((repository, root)).await;
+    on_state(|state| {
+      let building = crate::vcs_store::paths::whole_build::building;
+      let answered = (kept_tree(state, repository, key), building(state, root));
+      crate::vcs_store::paths::whole_build::settle(state);
+      let built = (
+        kept_tree(state, repository, key) == Some(tree),
+        building(state, root),
+      );
+      let slices = count(state, crate::vcs_store::paths::whole_build::SLICES);
+      (
+        answered,
+        built,
+        slices,
+        count(state, crate::vcs_store::paths::BUILT),
+      )
+    })
   });
   assert_eq!(seen, ((None, true), (true, false), 3, 1));
 }
@@ -505,10 +563,11 @@ fn t_a664_live_a_submit_waits_parked_for_its_greens_whole_build() {
     &daemon,
     || async move {
       let head = |state: &ShardState, root| state.greens.get(&root).map(|engine| engine.head());
+      let (repository, green) = git_made("parked").await;
+      let root = to_db_volume(green);
+      // Nothing yields between the push's last step and the submit, so the build is still under way when it parks.
+      let pushed = pushed_three_awaited((repository, root)).await;
       let begun = crate::state::with_state(|state| {
-        let (repository, green) = git_repository(state, "parked");
-        let root = to_db_volume(green);
-        let pushed = pushed_three(state, (repository, root));
         let ask = crate::vcs_store::paths::tests::ask;
         let made = ask(
           state,
@@ -585,128 +644,11 @@ fn recorded_submit(state: &mut ShardState, body: slates_ipc::protocol::RequestBo
   };
   state.db.begin();
   state.current_request = Some((1, id));
-  let reply = crate::test_store::create(state, &owner(), body);
+  let reply = crate::verbs::dispatch(state, 1, &owner(), body);
   state.current_request = None;
   let deferred = std::mem::take(&mut state.acceptance_deferred);
   let committed = state.db.commit(&mut state.segment);
   assert!(deferred && committed.is_ok(), "{reply:?}");
-}
-
-/// A work making `/README` submitted to `green`'s first version with `message`, its map and commit left to its build
-/// (A-664's live whole builds, part 2): the version.
-fn first_submit_unsettled(
-  state: &mut ShardState,
-  green: slates_ipc::protocol::VolumeId,
-  message: &str,
-) -> u64 {
-  let ask = crate::vcs_store::paths::tests::ask;
-  let made = ask(
-    state,
-    slates_ipc::protocol::RequestBody::CreateWork {
-      green,
-      name: "work-owed".to_owned(),
-    },
-  );
-  let slates_ipc::protocol::ReplyBody::WorkCreated { id: work, .. } = made else {
-    return 0;
-  };
-  ask(
-    state,
-    slates_ipc::protocol::RequestBody::Edit {
-      work,
-      path: "/README".to_owned(),
-      at: 0,
-      delete_len: 0,
-      bytes: b"owed\n".to_vec(),
-    },
-  );
-  match ask(state, crate::identities::authored(work, message)) {
-    slates_ipc::protocol::ReplyBody::Submitted {
-      version: Some(version),
-      ..
-    } => version,
-    _ => 0,
-  }
-}
-
-/// The commit `repository`'s register owes, read from its newest record.
-fn staged_owed(
-  state: &ShardState,
-  repository: RepositoryId,
-) -> Option<crate::vcs_store::owed::Owed> {
-  records(state, repository)
-    .last()
-    .and_then(|bytes| crate::vcs_store::owed::Owed::decode(bytes).ok())
-}
-
-/// A-664's live whole builds, part 2 (the owed commit). Do: submit a work making `/README` to a git repository's root
-/// green, its first version, whose map is built whole after it; read the register and the counts; drive the build to
-/// its end; clone `main`. Expect: the submit accepted as version 1 with its commit owed, staged in the register, none
-/// made yet; at the build's end the commit made, listed at `main`, dated at the second the submit staged and carrying
-/// its message, with no parent; nothing owed after it.
-#[test]
-fn t_a664_owed_a_first_submits_commit_is_owed_then_made_at_its_staged_second() {
-  let seen = crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-    let (repository, green) = git_repository(state, "owed");
-    let version = first_submit_unsettled(state, green, "the owed commit");
-    let owed = staged_owed(state, repository);
-    let before = (version, owed.is_some(), counts(state).0);
-    crate::vcs_store::paths::whole_build::settle(state);
-    let main = cloned(state, repository, "main");
-    let still = state
-      .vcs_stores
-      .git_ref(repository)
-      .map(|(_, git)| git.owed.len());
-    (before, owed, main, counts(state).0, still)
-  });
-  let (before, owed, main, made, still) = seen;
-  assert_eq!(before, (1, true, 0));
-  let owed = owed.expect("the staged commit");
-  assert_eq!(
-    (date_of(&main.text), parents_of(&main.text), made, still),
-    (owed.seconds, Vec::new(), 1, Some(0))
-  );
-  assert!(
-    main.text.ends_with("\n\nthe owed commit\n"),
-    "{}",
-    main.text
-  );
-}
-
-/// A-664's live whole builds, part 2 (main's determinism rule: a replay reads no clock). Do: submit a git repository's
-/// root green's first version, its commit owed; make the store again from the log twice, as two restarts before its
-/// build ends would; drive the build to its end; clone `main`; then make the store again once more, from a log that
-/// holds the made commit, and clone again. Expect: the commit made after the two restarts is the one the staged record
-/// names, byte for byte (its text the staged second, message and identity over its tree), and the store made again
-/// after it lists `main` at the same commit, holds it whole and owes nothing.
-#[test]
-fn t_a664_owed_a_commit_owed_across_two_restarts_is_made_byte_for_byte_from_its_record() {
-  let seen = crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-    let (repository, green) = git_repository(state, "restarted");
-    first_submit_unsettled(state, green, "made after two restarts");
-    let owed = staged_owed(state, repository);
-    crate::vcs_store::rebuild(state, repository);
-    crate::vcs_store::rebuild(state, repository);
-    crate::vcs_store::settle_rebuild(state, repository);
-    crate::vcs_store::paths::whole_build::settle(state);
-    let first = cloned(state, repository, "main");
-    crate::vcs_store::rebuild(state, repository);
-    crate::vcs_store::settle_rebuild(state, repository);
-    let again = cloned(state, repository, "main");
-    let owing = state
-      .vcs_stores
-      .git_ref(repository)
-      .map(|(_, git)| git.owed.len());
-    (owed, first, again, owing)
-  });
-  let (owed, first, again, owing) = seen;
-  let owed = owed.expect("the staged commit");
-  let expected = made_text(tree_named(&first.text), &[], owed.seconds, &owed.message);
-  assert_eq!(first.text, expected);
-  assert_eq!(
-    (again.head, again.text, owing),
-    (first.head, first.text, Some(0))
-  );
 }
 
 /// A-664's live whole builds (main's ruling of 2026-11-20: tens of thousands of concurrent pushes, so a busy green's
@@ -716,8 +658,11 @@ fn t_a664_owed_a_commit_owed_across_two_restarts_is_made_byte_for_byte_from_its_
 /// its slices' boundaries, built once, and the tree kept the last push's.
 #[test]
 fn t_a664_live_a_storm_of_fifty_pushes_never_restarts_a_whole_build() {
-  let seen = crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-    let (repository, green) = git_repository(state, "storm");
+  let seen = crate::test_store::run_on_stored_shard(|| async {
+    let (repository, green) = git_made("storm").await;
+    // The build's slices are the test's own, between its pushes, whose landings it awaits.
+    let driven = &crate::vcs_store::paths::whole_build::DRIVEN_BY_TEST;
+    driven.with(|held| held.set(true));
     let root = to_db_volume(green);
     let mut files: Vec<(Vec<u8>, Vec<u8>)> = (0..60)
       .map(|serial| {
@@ -730,31 +675,29 @@ fn t_a664_live_a_storm_of_fifty_pushes_never_restarts_a_whole_build() {
     files.insert(0, (b"README".to_vec(), b"one\n".to_vec()));
     let (objects, mut head) = commit_of(&files, &[], FIRST_DATE);
     let mut tree = tree_of(&objects);
-    push_unsettled(state, (repository, root), &objects, (None, head, tree));
+    push_unsettled_awaited((repository, root), &objects, (None, head, tree)).await;
     for push in 0..50u64 {
-      crate::vcs_store::paths::whole_build::step_once(state);
+      on_state(crate::vcs_store::paths::whole_build::step_once);
       if let Some(readme) = files.first_mut() {
         readme.1 = format!("push {push}\n").into_bytes();
       }
       let (objects, next) = commit_of(&files, &[head], FIRST_DATE.saturating_add(push + 1));
       let before = tree;
       tree = tree_of(&objects);
-      push_unsettled(
-        state,
-        (repository, root),
-        &objects,
-        (Some(before), next, tree),
-      );
+      push_unsettled_awaited((repository, root), &objects, (Some(before), next, tree)).await;
       head = next;
     }
-    crate::vcs_store::paths::whole_build::settle(state);
-    let whole_build = |name| count(state, name);
-    (
-      whole_build(crate::vcs_store::paths::whole_build::RESTARTED),
-      whole_build(crate::vcs_store::paths::whole_build::MOVED) > 0,
-      whole_build(crate::vcs_store::paths::BUILT),
-      kept_tree(state, repository, green_key(root)) == Some(tree),
-    )
+    on_state(|state| {
+      crate::vcs_store::paths::whole_build::settle(state);
+      driven.with(|held| held.set(false));
+      let whole_build = |name| count(state, name);
+      (
+        whole_build(crate::vcs_store::paths::whole_build::RESTARTED),
+        whole_build(crate::vcs_store::paths::whole_build::MOVED) > 0,
+        whole_build(crate::vcs_store::paths::BUILT),
+        kept_tree(state, repository, green_key(root)) == Some(tree),
+      )
+    })
   });
   assert_eq!(seen, (0, true, 1, true));
 }
@@ -766,36 +709,38 @@ fn t_a664_live_a_storm_of_fifty_pushes_never_restarts_a_whole_build() {
 /// the green still at the pushed version, since nothing of the submit ran (its retry runs it again).
 #[test]
 fn t_a664_live_a_parked_submit_waits_at_most_its_bound() {
-  let seen = crate::test_store::audit_on_stored_shard("vcs_store-commits", |state| {
-    let (repository, green) = git_repository(state, "overdue");
+  let seen = crate::test_store::run_on_stored_shard(|| async {
+    let (repository, green) = git_made("overdue").await;
     let root = to_db_volume(green);
-    pushed_three(state, (repository, root));
-    let ask = crate::vcs_store::paths::tests::ask;
-    let made = ask(
-      state,
-      slates_ipc::protocol::RequestBody::CreateWork {
-        green,
-        name: "work-overdue".to_owned(),
-      },
-    );
-    let slates_ipc::protocol::ReplyBody::WorkCreated { id: work, .. } = made else {
-      return (0, 0, 0, None);
-    };
-    recorded_submit(state, crate::identities::authored(work, "too late"));
-    let overdue = crate::vcs_store::paths::whole_build::OVERDUE;
-    let now = slates_rt::futures::now_ns();
-    crate::vcs_store::paths::whole_build::answer_overdue_at(state, (now, u64::MAX));
-    let within = count(state, overdue);
-    crate::vcs_store::paths::whole_build::answer_overdue_at(state, (u64::MAX, 0));
-    let past = count(state, overdue);
-    crate::vcs_store::paths::whole_build::settle(state);
-    let head = state.greens.get(&root).map(|engine| engine.head());
-    (
-      count(state, crate::vcs_store::paths::whole_build::PARKED),
-      within,
-      past,
-      head,
-    )
+    pushed_three_awaited((repository, root)).await;
+    on_state(|state| {
+      let ask = crate::vcs_store::paths::tests::ask;
+      let made = ask(
+        state,
+        slates_ipc::protocol::RequestBody::CreateWork {
+          green,
+          name: "work-overdue".to_owned(),
+        },
+      );
+      let slates_ipc::protocol::ReplyBody::WorkCreated { id: work, .. } = made else {
+        return (0, 0, 0, None);
+      };
+      recorded_submit(state, crate::identities::authored(work, "too late"));
+      let overdue = crate::vcs_store::paths::whole_build::OVERDUE;
+      let now = slates_rt::futures::now_ns();
+      crate::vcs_store::paths::whole_build::answer_overdue_at(state, (now, u64::MAX));
+      let within = count(state, overdue);
+      crate::vcs_store::paths::whole_build::answer_overdue_at(state, (u64::MAX, 0));
+      let past = count(state, overdue);
+      crate::vcs_store::paths::whole_build::settle(state);
+      let head = state.greens.get(&root).map(|engine| engine.head());
+      (
+        count(state, crate::vcs_store::paths::whole_build::PARKED),
+        within,
+        past,
+        head,
+      )
+    })
   });
   assert_eq!(seen, (1, 0, 1, Some(1)));
 }
@@ -831,8 +776,8 @@ fn t_c5b_p3_a_git_made_commit_is_answered_only_once_its_changeset_landed_and_com
         client: 7,
         sequence: 1,
       };
+      let (repository, green) = git_made("deferred").await;
       let (repository, root, in_the_verb) = crate::state::with_state(|state| {
-        let (repository, green) = git_repository(state, "deferred");
         let root = to_db_volume(green);
         let made = crate::vcs_store::paths::tests::ask(
           state,
@@ -942,8 +887,8 @@ fn t_c5b_p3_a_kill_between_a_made_commits_landing_and_its_step_recovers_to_befor
         client: 7,
         sequence: 1,
       };
+      let (repository, green) = git_made("killed").await;
       let (repository, root, work, held) = crate::state::with_state(|state| {
-        let (repository, green) = git_repository(state, "killed");
         let ask = crate::vcs_store::paths::tests::ask;
         let made = ask(
           state,
@@ -1051,6 +996,117 @@ fn t_c5b_p3_a_kill_between_a_made_commits_landing_and_its_step_recovers_to_befor
   );
 }
 
+/// A submit of a work making `/README` to a git repository's root green, as a client's recorded request, with `fault`
+/// set for it (a refusal of its made commit, [`TEST_UNMADE`] or [`TEST_ENTRY_REFUSED`]): once it is answered, the
+/// green's durable head, the store's versions of it, the register's records more than before, whether the request was
+/// completed, and whether its recorded answer is a refusal.
+fn refused_made(
+  name: &'static str,
+  fault: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+) -> (u64, usize, usize, bool, bool) {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let id = slates_wire::request::RequestId {
+        client: 7,
+        sequence: 1,
+      };
+      let (repository, green) = git_made(name).await;
+      let (repository, root, work, held) = crate::state::with_state(|state| {
+        let ask = crate::vcs_store::paths::tests::ask;
+        let made = ask(
+          state,
+          RequestBody::CreateWork {
+            green,
+            name: format!("work-{name}"),
+          },
+        );
+        let ReplyBody::WorkCreated { id: work, .. } = made else {
+          panic!("no work: {made:?}");
+        };
+        ask(
+          state,
+          RequestBody::Edit {
+            work,
+            path: "/README".to_owned(),
+            at: 0,
+            delete_len: 0,
+            bytes: b"made\n".to_vec(),
+          },
+        );
+        (
+          repository,
+          to_db_volume(green),
+          work,
+          records(state, repository).len(),
+        )
+      })
+      .expect("the shard's state");
+      fault.with(|set| set.set(true));
+      crate::state::with_state(|state| {
+        crate::verbs::run_recorded_for_test(
+          state,
+          (7, id),
+          &owner(),
+          crate::identities::authored(work, "made"),
+        );
+      })
+      .expect("the shard's state");
+      let deadline = slates_rt::futures::now_ns()
+        .saturating_add(u64::try_from(MADE_PATIENCE.as_nanos()).unwrap_or(u64::MAX));
+      while !crate::state::with_state(|state| completed(state, 7, id)).unwrap_or(false)
+        && slates_rt::futures::now_ns() < deadline
+      {
+        slates_rt::futures::yield_now().await;
+      }
+      crate::state::with_state(|state| {
+        let versions = state
+          .vcs_stores
+          .git_ref(repository)
+          .map_or(0, |(_, git)| git.versions(green_key(root)).len());
+        let refused = matches!(
+          state.db.partition().completion(7, id.client, id.sequence),
+          slates_wire::request::Seen::Completed(answer)
+            if matches!(ReplyBody::from_bytes(&answer), Ok(ReplyBody::Refused { .. }))
+        );
+        (
+          state.db.partition().green_head(root),
+          versions,
+          records(state, repository).len().saturating_sub(held),
+          completed(state, 7, id),
+          refused,
+        )
+      })
+      .expect("the shard's state")
+    },
+    MADE_PATIENCE,
+  );
+  daemon.stop();
+  seen
+}
+
+/// A-888's git half (main 01a20182's ruling of 2026-11-23 22:08: a version is never committed alone). Do: submit a work
+/// to a git repository's root green as a client's recorded request, its made commit's sealing refused once (as a map's
+/// or the store's refusal before the step leaves it, [`TEST_UNMADE`]). Expect: the request completed with a refusal
+/// recorded, the green's durable head 0, no store version of it, no record more. Red before: the version committed
+/// alone, its commit not made (durable head 1, answered accepted).
+#[test]
+fn t_a888_git_a_made_commit_not_made_refuses_its_submit_with_nothing_applied() {
+  let seen = refused_made("unmade", &TEST_UNMADE);
+  assert_eq!(seen, (0, 0, 0, true, true));
+}
+
+/// A-888's git half, its register guard (w-svn's A-891 `made_commit::commit_guarded`). Do: as above, the made commit's
+/// register entry refused once at its guard, after its changeset landed ([`TEST_ENTRY_REFUSED`]). Expect: the request
+/// completed with a refusal recorded, the green's durable head 0, no store version, no record more. Red before: the entry
+/// was judged after the version's parts committed, so the version committed alone and the accept was answered.
+#[test]
+fn t_a888_git_a_made_commits_refused_entry_refuses_its_submit_with_nothing_applied() {
+  let seen = refused_made("entry-refused", &TEST_ENTRY_REFUSED);
+  assert_eq!(seen, (0, 0, 0, true, true));
+}
+
 /// Shape: the files each version of [`t_a824_a_made_commits_map_is_put_a_slice_a_turn_over_the_preview`] makes or
 /// changes: enough that a version put whole in one turn is told from one put a path a turn.
 const SLICED_FILES: usize = 8;
@@ -1069,8 +1125,7 @@ fn t_a824_a_made_commits_map_is_put_a_slice_a_turn_over_the_preview() {
     &daemon,
     || async move {
       TEST_MAP_BUDGET.with(|budget| budget.set(Some(0)));
-      let (repository, green) =
-        crate::state::with_state(|state| git_repository(state, "sliced-made")).expect("the state");
+      let (repository, green) = git_made("sliced-made").await;
       let mut turns = Vec::new();
       for (sequence, word) in [(1u32, "one"), (2, "two")] {
         let id = slates_wire::request::RequestId {

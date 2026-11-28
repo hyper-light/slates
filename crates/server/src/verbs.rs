@@ -279,18 +279,20 @@ pub(crate) fn refused(refusal: Refusal) -> ReplyBody {
 fn report_first_budget_refusal(
   state: &crate::state::ShardState,
   dimension: &str,
-  requested: u64,
+  requested: Option<u64>,
   available: u64,
 ) {
   static REFUSE_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
   static COVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-  let (gate, kind) = if available == 0 {
-    (&REFUSE_ALL, "refuse-all")
-  } else if requested <= available {
-    (&COVERED, "refused what its available covers")
-  } else {
-    return;
+  // A refusal that names no request (the record step's catch-all, which sees only the reply) is logged where nothing
+  // was available; whether one covered its request is known only where it was asked (main's question of 2026-11-24:
+  // "requested=0" read as a counting bug).
+  let (gate, kind) = match requested {
+    _ if available == 0 => (&REFUSE_ALL, "refuse-all"),
+    Some(requested) if requested <= available => (&COVERED, "refused what its available covers"),
+    _ => return,
   };
+  let requested = requested.map_or_else(|| "unknown".to_owned(), |requested| requested.to_string());
   if gate.swap(true, std::sync::atomic::Ordering::Relaxed) {
     return;
   }
@@ -2302,7 +2304,7 @@ pub(crate) async fn resolve_and_forward(
       });
       Some(owner)
     }
-    None => match locate_within_budget(query).await {
+    None => match crate::owner_location::locate_owner(query, None).await {
       Some(owner) => Some(owner),
       None => match locate_work_green(volume, region).await {
         WorkGreen::Remote(owner) => Some(owner),
@@ -2527,7 +2529,7 @@ async fn locate_work_green(volume: VolumeId, region: u64) -> WorkGreen {
   if here {
     return WorkGreen::Here;
   }
-  match locate_within_budget(query).await {
+  match crate::owner_location::locate_owner(query, None).await {
     Some(owner) => {
       crate::state::with_state(|state| state.count(ROUTED_BY_WORK_GREEN, 1));
       WorkGreen::Remote(owner)
@@ -2549,91 +2551,6 @@ enum WorkGreen {
 /// The status count of a request for a work no member owns, whose green this node owns and whose completion it does not
 /// hold: refused `NotFound`, run nowhere (A-255).
 const WORK_GONE_HERE: &str = "fleet.owner_location.work_gone_here";
-
-/// The owner of `query`'s object, resolved again for as long as the location budget allows: the direct route (the
-/// volume's creator while eligible) and then a location round, asked again every poll interval. The requests are not
-/// sent until an owner is found, so a retry can never apply a verb twice. The owner can be briefly unfindable while it
-/// is live: the failure detector condemns a live member within its stated mistake allowance, the death is gossiped,
-/// and every node drops its routes and its link to that member until it refutes and is linked again (2026-10-08: a
-/// foreign node held a live successor dead that another node had condemned, 1 against an allowance of 4.9, and its
-/// client was refused `HomedElsewhere`). A takeover's adoption leaves the same window. Measured
-/// (`a_refuted_false_death_keeps_a_forward_out_for_less_than_its_location_budget`, 10 false deaths per arm): without the
-/// retry every false death refused a call, and the next call 10 ms later was served after 22–217 ms; with location
-/// rounds alone, paced a heartbeat, 1 s and still refused; with the direct route first, paced a heartbeat, none refused
-/// and 111–224 ms; paced a tenth of a heartbeat, none refused and 21–218 ms. Each retry is counted
-/// (`fleet.owner_location.retried`); `None` once the budget is spent with no owner found, counted by how it ended
-/// ([`LOCATION_SPENT`], [`LOCATION_SLO_ENDED`]) and in all ([`LOCATION_GAVE_UP`]).
-///
-/// The budget (A-317) is the membership horizon (`lease::horizon_ns`: the longest a live member can go unanswered
-/// before a detector declares it dead, the window in which a false death is gossiped and refuted; the supervisor's
-/// derivation of 2026-11-07), on the wall from the first look, and it ends only with a look begun after the horizon,
-/// which asks the direct route again once its round returns: a round waits on its peers while the shard runs its other
-/// work, so a refutation the shard read meanwhile is seen before the location gives up. Before, one liveness budget of
-/// wall time ran out on a control shard kept off its CPU while that gossip waited to be read (clients' runs, nice 19
-/// beside two spinners a CPU: 1 or 2 calls refused in every false death), and a single round waiting on silent peers
-/// spent it whole, so the location never looked again. Counted in polls (clients' `3c072f490`), a location whose
-/// rounds each wait a liveness budget on a silent peer ran to the failover SLO, ten times main's second; ended by the
-/// control shard's driver waits (A-292's rule), a busy shard, which rarely waits, held it to the SLO too (A-315 found
-/// the same on the forward lane). The operator's failover SLO caps the whole on the wall.
-async fn locate_within_budget(query: crate::owner_location::Query) -> Option<HostId> {
-  let located = locate_within_horizon(query).await;
-  if located.is_none() {
-    // Counted here, so any way the location gives up is seen; its budget's own two ends are counted within it.
-    crate::state::with_state(|state| state.count(LOCATION_GAVE_UP, 1));
-  }
-  located
-}
-
-/// [`locate_within_budget`]'s loop: a look every poll interval (the direct route, a round, and the direct route again,
-/// with what the shard read while the round waited), until an owner is found, a look begun after the membership
-/// horizon has found none, or the failover SLO has passed. Each round asks under the root this node holds at its look
-/// (`owner_location::Query::under_held_root`, A-504), so a newer root a peer's refusal sent its learner to fetch is the
-/// view the next round asks under; before, every round asked under the root the lookup began with.
-async fn locate_within_horizon(query: crate::owner_location::Query) -> Option<HostId> {
-  let pace = crate::daemon::HEARTBEAT_NS / crate::fleet::POLL_PER_PERIOD;
-  let began = slates_rt::futures::now_ns();
-  let horizon = crate::lease::horizon_ns();
-  let ceiling = crate::state::with_state(|state| state.failover_ns).unwrap_or(horizon);
-  let known = || crate::state::with_state(|state| query.known_owner(state, None)).flatten();
-  loop {
-    let look_began = slates_rt::futures::now_ns().saturating_sub(began);
-    // The direct route first (the volume's creator, while eligible), as a fresh call would take it.
-    if let Some(owner) = known() {
-      return Some(owner);
-    }
-    // Asked under the root this node holds now: one a peer's refusal sent its root learner to fetch since the lookup
-    // began is the view its peers answer under (A-504).
-    let asked = crate::state::with_state(|state| query.under_held_root(state)).unwrap_or(query);
-    if let Ok(owner) = crate::owner_location::locate(asked).await {
-      return Some(owner);
-    }
-    // The round waited on its peers while the shard ran its other work: a refutation read meanwhile is seen now.
-    if let Some(owner) = known() {
-      return Some(owner);
-    }
-    if slates_rt::futures::now_ns().saturating_sub(began) >= ceiling {
-      crate::state::with_state(|state| state.count(LOCATION_SLO_ENDED, 1));
-      return None;
-    }
-    if look_began >= horizon {
-      crate::state::with_state(|state| state.count(LOCATION_SPENT, 1));
-      return None;
-    }
-    if slates_rt::futures::sleep(pace).await.is_err() {
-      return None;
-    }
-    crate::state::with_state(|state| state.count("fleet.owner_location.retried", 1));
-  }
-}
-
-/// Counter: a forward's owner location ended by the operator's failover SLO, the owner still not found.
-const LOCATION_SLO_ENDED: &str = "fleet.owner_location.slo_ended";
-/// Counter: a forward's owner location spent its budget, a look begun past the membership horizon having found no
-/// owner.
-const LOCATION_SPENT: &str = "fleet.owner_location.budget_spent";
-/// Counter: a forward's owner location gave up with no owner found, for any reason: at most the budget's two ends,
-/// [`LOCATION_SLO_ENDED`] and [`LOCATION_SPENT`], when nothing gives up early (the shard stopping).
-const LOCATION_GAVE_UP: &str = "fleet.owner_location.gave_up";
 
 /// The refusal for a verb on a volume this node owns but has not materialized yet, asked on the control shard where
 /// the routing lives: the routing names this node the owner (it adopted the head in a takeover), yet the verb is being
@@ -3655,7 +3572,18 @@ fn run_recorded(
   if let Some(destroy_target) = destroy_target
     && !matches!(reply, ReplyBody::Refused { .. })
   {
-    crate::live_ship::defer_destroy(state, destroy_target, (origin, id), route, reply);
+    let (volume, sequence) = destroy_target;
+    crate::live_ship::defer_until_placed(
+      state,
+      (
+        crate::live_ship::PlacementOf::Tombstone,
+        volume.bytes,
+        sequence,
+      ),
+      (origin, id),
+      route,
+      reply,
+    );
     return None;
   }
   if deferred && !matches!(reply, ReplyBody::Refused { .. }) {
@@ -3878,7 +3806,7 @@ fn record_completion_routed(
     // restore), logs the store's breakdown once — the create path alone did before, and a takeover's
     // `BudgetExceeded { available: 0 }` on CI (run 36828863866, 2026-10-01) carried no breakdown.
     if let Refusal::BudgetExceeded { available } = refusal {
-      report_first_budget_refusal(state, "any verb", 0, *available);
+      report_first_budget_refusal(state, "any verb", None, *available);
     }
   }
   reply
@@ -3887,15 +3815,14 @@ fn record_completion_routed(
 /// Forwards a volume-bound request to its owner shard: a task there runs the verb on the
 /// owner's state and hands the reply back to this shard's queue (sharing by move both ways).
 /// Judges a request decoded at `now` against this shard's closed loop (§4.7; A-326). A request of the caller's own
-/// continues or ends the loop ([`loop_hold`]), its forward's hold set and its round's loop I/O marked. A client's
-/// acknowledgement, which it sends itself before a request every half ring of replies (§4.9), is the protocol's: it keeps
-/// a loop's clock running when it comes within F of the loop's last I/O and ends a loop it comes after a longer pause,
-/// but never lengthens a run or holds a shard. Skipped altogether, a debug build's acknowledgement ended the loop it
-/// sat in, the next create read more than F after the loop's last I/O (64 to 75 of a loop's 400 forwards unheld,
-/// against 20 to 31); counted as a request, it made a paced client's destroy the third request of a loop, which held
-/// its owner (closed_loop.rs, three runs each, the Mac Studio, 2026-11-18).
+/// continues or ends the loop ([`loop_hold`]), its forward's hold set and its round's loop I/O marked. A request that is
+/// no work of the caller's ([`holds_nothing`]) keeps a loop's clock running when it comes within F of the loop's last
+/// I/O and ends a loop it comes after a longer pause, but never lengthens a run or holds a shard. Skipped altogether, a
+/// debug build's acknowledgement ended the loop it sat in, the next create read more than F after the loop's last I/O
+/// (64 to 75 of a loop's 400 forwards unheld, against 20 to 31); counted as a request, it made a paced client's destroy
+/// the third request of a loop, which held its owner (closed_loop.rs, three runs each, the Mac Studio, 2026-11-18).
 fn judge_loop_request(state: &mut ShardState, body: &RequestBody, now: u64) {
-  if !matches!(body, RequestBody::Acknowledge { .. }) {
+  if !holds_nothing(body) {
     state.forward_hold_ns = loop_hold(state, now);
     state.loop_io = true;
   } else if now.saturating_sub(state.last_client_io_ns) <= crate::config::PROVISION_FLOOR_NS {
@@ -3903,6 +3830,22 @@ fn judge_loop_request(state: &mut ShardState, body: &RequestBody, now: u64) {
   } else {
     state.loop_run = 0;
   }
+}
+
+/// Whether a request is no work of its client's, so it holds no shard (§4.7; A-326's acknowledgement rule, A-901): a
+/// client's acknowledgement, which it sends itself before a request every half ring of replies (§4.9), or an observation
+/// of the daemon itself (§4.14's telemetry drain and status pages). Holds are bought for the verbs R9 and 84a hold to a
+/// bar, and no bar governs an observation's latency. Judged as the client's loop, `edit_merge_bench`'s telemetry drain
+/// after every sample held every shard it reached, about 7 of the bench's ~10 shard cores on jupiter, for no measured
+/// latency (A-897: with every hold off, 2.7-3.3 cores and the same failed runs).
+fn holds_nothing(body: &RequestBody) -> bool {
+  matches!(
+    body,
+    RequestBody::Acknowledge { .. }
+      | RequestBody::Telemetry { .. }
+      | RequestBody::DaemonStatus { .. }
+      | RequestBody::DaemonStatusNext { .. }
+  )
 }
 
 /// Judges a ring request read at `now` (§4.7; A-326) and returns the idle window a forward made for it holds its owner
@@ -5095,6 +5038,14 @@ pub fn shard_report(state: &mut ShardState, memory: bool) -> ShardReport {
           (
             crate::fleet::SERVE_HIGH_WATER,
             demux_sum(state, |c| c.high_water),
+          ),
+          (
+            crate::vcs_http::WRITES_WAITING,
+            crate::vcs_http::writes_waiting_here(),
+          ),
+          (
+            crate::vcs_ssh::WRITES_WAITING,
+            crate::vcs_ssh::writes_waiting_here(),
           ),
           (
             crate::fleet::DIAL_RECORD_DIALING,
@@ -7692,7 +7643,7 @@ pub(crate) fn admit_over(
         // (A-789) and the teardowns of the volumes this shard destroys (A-884), so only a refusal that waits for
         // nothing is the shard's first to report.
         if !crate::room_wait::note_refusal(state, crate::room_wait::Room::Bytes, limit, available) {
-          report_first_budget_refusal(state, "bytes", limit, available);
+          report_first_budget_refusal(state, "bytes", Some(limit), available);
         }
         return Err(Box::new(refused(Refusal::BudgetExceeded { available })));
       }
@@ -7728,7 +7679,7 @@ pub(crate) fn admit_over(
       // A teardown in flight gives its volume's inode allowance back as it ends (A-884): waited for, as bytes are.
       if !crate::room_wait::note_refusal(state, crate::room_wait::Room::Versions, wanted, available)
       {
-        report_first_budget_refusal(state, "versions", wanted, available);
+        report_first_budget_refusal(state, "versions", Some(wanted), available);
       }
       return Err(Box::new(give_back(
         state,
@@ -9697,6 +9648,7 @@ fn edit(
     let lent = greens.get(&w.green);
     let base = crate::work_files::Base {
       green: lent.as_deref(),
+      green_id: Some(w.green),
       fetched: home.fetched.as_ref(),
       version: w.base_version,
       entries: Some(&w.entries),
@@ -9935,6 +9887,7 @@ fn declare(state: &mut ShardState, principal: &Principal, work: VolumeId, op: Wo
     let lent = greens.get(&w.green);
     let base = crate::work_files::Base {
       green: lent.as_deref(),
+      green_id: Some(w.green),
       fetched: home.fetched.as_ref(),
       version: w.base_version,
       entries: Some(&w.entries),
@@ -10208,6 +10161,7 @@ fn build_increment(
   let base = engine.base_for(base_version, &sealed.journal);
   let files_base = crate::work_files::Base {
     green: Some(&*engine),
+    green_id: Some(green_id),
     fetched: None,
     version: base_version,
     entries: None,
@@ -10299,6 +10253,7 @@ pub(crate) fn composed_whole(
   let base = engine.base_for(base_version, &w.journal);
   let files_base = crate::work_files::Base {
     green: Some(&*engine),
+    green_id: Some(green),
     fetched: None,
     version: base_version,
     entries: None,
@@ -10988,6 +10943,10 @@ fn submit(
         crate::made_commit::Taken::Unrecorded(tool) => {
           return refused(Refusal::RecordedSubmitRequired { tool });
         }
+        // Its repository awaits its rebuild here: retryable, unrecorded (A-636 part 2c-2).
+        crate::made_commit::Taken::Unbuilt => {
+          return refused(Refusal::Overloaded { shard: state.shard });
+        }
         crate::made_commit::Taken::Held | crate::made_commit::Taken::Unhooked => {}
       }
       let Some(mut sealed) = take_sealed(state, work_id) else {
@@ -11107,7 +11066,14 @@ fn verdict_of(
     return Some(first);
   }
   let wanted = state.greens.get_mut(&green_id)?.unlent_reads(inc);
-  if name_holds::lend_from_plane(state, green_id, &wanted).is_err() {
+  let head = state.greens.get(&green_id)?.head();
+  if name_holds::lend_from_plane(
+    state,
+    &name_holds::ReadIn::verdict(green_id, head, inc),
+    &wanted,
+  )
+  .is_err()
+  {
     return Some(first);
   }
   state.count(name_holds::NAME_LENT_VERDICTS, 1);
@@ -11273,7 +11239,7 @@ pub(crate) fn secure_retention(
   let room = usize::try_from(secured).unwrap_or(usize::MAX);
   crate::merge_service::settle_green_retention_leaving(state, green_id, room)?;
   crate::merge_service::secure_green_retention(state, green_id, secured).inspect_err(|available| {
-    report_first_budget_refusal(state, "retention", secured, *available);
+    report_first_budget_refusal(state, "retention", Some(secured), *available);
     report_first_retention_cap_refusal(state, green_id, (secured, *available));
   })
 }
@@ -11373,6 +11339,10 @@ fn judge_submission(
   evidence: Vec<[u8; 32]>,
   policy: SubmitPolicy,
 ) -> ReplyBody {
+  // A green this shard did not recover takes no merge, its engine lent or not (A-927's sweep).
+  if let Err(refusal) = state.recovered(sealed.green) {
+    return refused(refusal);
+  }
   // The submit's judgment is one step today (its verdict, its commit with the history's re-anchor, its encode): its
   // longest, and those past the shard's derived step bound (the ceiling a paced step runs to, A-783), counted.
   let began = slates_rt::futures::now_ns();
@@ -11516,7 +11486,7 @@ fn increment_held(
 /// 356-429 ms (main's A/B, 2026-11-21). The bound is where the step's copy of the increment (about 2.6 ms a mebibyte at
 /// A-825's 256 MiB rate) is still of the order of one publication; it is a judgment, not a measured crossover, and a
 /// sweep across it is owed. A chain whose cap is small carries less ([`CARRIED_CHAIN_SHARE`]).
-pub(crate) const CARRIED_INCREMENT_MAX: usize = 1 << 20;
+pub const CARRIED_INCREMENT_MAX: usize = 1 << 20;
 
 /// Shape: the share of the partition's green-chain cap one carried increment may take, at most (A-854): a carrying chain
 /// holds at least this many versions before its cap, so carrying never makes a small chain fold or refuse an entry a
@@ -11606,8 +11576,6 @@ fn accepted_answer(
     Option<slates_merge::engine::Judged>,
   ),
 ) -> ReplyBody {
-  let authorship = parts.authorship.clone();
-  let authorship = &authorship;
   // A Subversion repository's green whose submit took the repository's landing turn before its verdict
   // (`crate::made_commit`, main's landing order): the version, its revision's register entry and the answer are one
   // durable step after the revision's changeset lands on the node's store, by a task holding the turn. Nothing of
@@ -11631,9 +11599,6 @@ fn accepted_answer(
   if let Err(refusal) = commit_accepted(state, parts) {
     return refused(refusal);
   }
-  // A Mercurial repository's green: the version becomes the changeset the server makes of it, recorded in this
-  // transaction (A-731, `vcs_store::hg_made`).
-  crate::vcs_store::hg_made::make(state, green_id, version, authorship, &copies);
   // The acceptance is published only once the version's merge record is **committed at the
   // quorum** (§4.16 "Commit": "committed at f+1 acknowledgements … issued only when every identity
   // the version references is placed"; AUD-11). At `f = 0` the append was the commit and the reply
@@ -11861,6 +11826,12 @@ impl AcceptedParts {
 /// Commits `parts` in the running transaction, under the running request (`state.current_request`): the wait staged
 /// first (A-252), the chain entry appended, the merge record enqueued, the retention trued up, and a git repository's
 /// commit recorded (A-664 part 3). Refused where the wait or the entry is.
+/// Gives back what an accept refused before its step holds (`made_commit::refuse`): its increment, which the content
+/// store held for its chain entry, released as a refused verdict's is.
+pub(crate) fn release_refused_parts(state: &mut ShardState, parts: AcceptedParts) {
+  crate::merge_service::release_refused_increment(state, parts.green, parts.held_increment);
+}
+
 pub(crate) fn commit_accepted(state: &mut ShardState, parts: AcceptedParts) -> Result<(), Refusal> {
   let AcceptedParts {
     green: green_id,
@@ -11872,7 +11843,7 @@ pub(crate) fn commit_accepted(state: &mut ShardState, parts: AcceptedParts) -> R
     applied,
     verification,
     computed,
-    authorship,
+    authorship: _,
   } = parts;
   // The wait goes first, in this transaction, so a version is never durable without it (A-252).
   if let Err(e) = crate::merge_service::stage_awaiting(state, green_id, version) {
@@ -11917,10 +11888,9 @@ pub(crate) fn commit_accepted(state: &mut ShardState, parts: AcceptedParts) -> R
   // only credits: nothing was retained beyond what was secured. The work's floor moves when it has settled
   // (`crate::work_home::tell_floor`), which folds the histories and may checkpoint the chain (W3).
   let _ = crate::merge_service::settle_green_retention(state, green_id);
-  // A git repository's green keeps the version's map of paths to git's files and its git trees (A-664 part 3,
-  // `vcs_store::paths`), and the version becomes git's commit the server makes, recorded with the version in this
-  // transaction and admitted to the repository's store (A-664 part 3, `vcs_store::commits`).
-  crate::vcs_store::commits::after_submit(state, green_id, version, &authorship);
+  // A git repository's green commits a version only in its made commit's step, its map and commit made before it
+  // (`vcs_store::commits::make_deferred`); one committed otherwise is counted as the bug it is.
+  crate::vcs_store::commits::after_submit(state, green_id, version);
   Ok(())
 }
 
@@ -12033,6 +12003,18 @@ pub(crate) fn publish_held_increments(state: &mut ShardState) -> Result<(), Refu
     remake_greens_ahead(state);
     refusal_of_vfs(&e)
   })
+}
+
+/// The content store's changes since the shard's last committed publication published now, outside any transaction,
+/// ahead of an op that will name them (A-920 13b): an import's landing publishes its versions' held increments in a step
+/// of its own, so the register's op finds them published and only records (A-727's order kept: published before
+/// recorded). Whether it published. A refusal leaves them unpublished for the op's own publication to meet and refuse,
+/// as it would have; nothing is remade here.
+pub(crate) fn publish_held_ahead(state: &mut ShardState) -> bool {
+  if !held_unpublished(state) || state.db.in_transaction() {
+    return false;
+  }
+  publish_shard(state).is_ok()
 }
 
 /// Whether the content store changed since the shard's last committed publication. A shard with no content object keeps
@@ -12507,15 +12489,23 @@ pub(crate) fn replica_rebase(
       Err(refusal) => return RebaseAnswer::Reply(refused(refusal)),
     },
   };
-  let Some(replica) = state.merge.replicas.get(&ObjectId(sealed.green.bytes)) else {
+  let Some(replica) = state
+    .merge
+    .replicas
+    .lend(&crate::merge_service::replica_key(ObjectId(
+      sealed.green.bytes,
+    )))
+  else {
     state.count(crate::work_home::REPLICA_BEHIND, 1);
     return RebaseAnswer::Reply(refused(Refusal::Overloaded { shard: state.shard }));
   };
   if inc.base > replica.head() {
+    drop(replica);
     state.count(crate::work_home::REPLICA_BEHIND, 1);
     return RebaseAnswer::Reply(refused(Refusal::Overloaded { shard: state.shard }));
   }
-  let answer = merge_answer(replica, (sealed.green, inc), true, sealed.merge.as_ref());
+  let answer = merge_answer(&replica, (sealed.green, inc), true, sealed.merge.as_ref());
+  drop(replica);
   state.count(REBASED_ON_REPLICA, 1);
   answer
 }
@@ -12537,7 +12527,9 @@ pub(crate) fn compose_on_replica(
   let Some(replica) = state
     .merge
     .replicas
-    .get(&ObjectId(sealed.green.bytes))
+    .lend(&crate::merge_service::replica_key(ObjectId(
+      sealed.green.bytes,
+    )))
     .filter(|replica| sealed.base_version <= replica.head())
   else {
     state.count(crate::work_home::REPLICA_BEHIND, 1);
@@ -12545,7 +12537,8 @@ pub(crate) fn compose_on_replica(
   };
   let base = replica.base_for(sealed.base_version, &sealed.journal);
   let files_base = crate::work_files::Base {
-    green: Some(replica),
+    green: Some(&replica),
+    green_id: None,
     fetched: None,
     version: sealed.base_version,
     entries: None,
@@ -12562,7 +12555,9 @@ pub(crate) fn compose_on_replica(
     (&sealed.files, files_base),
     &sealed.journal,
     evidence,
-  )?;
+  );
+  drop(replica);
+  let inc = inc?;
   state.count(COMPOSED_ON_REPLICA, 1);
   Ok(inc)
 }
@@ -12746,6 +12741,7 @@ fn apply_replacement(
   let mut files = crate::work_files::WorkFiles::from_parts(changed);
   let base = crate::work_files::Base {
     green: Some(engine),
+    green_id: None,
     fetched: None,
     version: head,
     entries: None,
@@ -13056,7 +13052,7 @@ fn admit_work(
 /// that holds it, which `work_home::answer_on_owner` has checked holds the work's base version.
 enum BaseEngine<'a> {
   Owned(crate::greens::GreenRef<'a>),
-  Replica(&'a slates_merge::engine::Green),
+  Replica(crate::greens::GreenRef<'a>),
 }
 
 impl std::ops::Deref for BaseEngine<'_> {
@@ -13081,7 +13077,7 @@ fn base_engine(state: &ShardState, green: DbVolumeId) -> Option<BaseEngine<'_>> 
   state
     .merge
     .replicas
-    .get(&ObjectId(green.bytes))
+    .lend(&crate::merge_service::replica_key(ObjectId(green.bytes)))
     .map(BaseEngine::Replica)
 }
 
@@ -13175,6 +13171,10 @@ fn submit_computed(
     }
     crate::made_commit::Taken::Unrecorded(tool) => {
       return refused(Refusal::RecordedSubmitRequired { tool });
+    }
+    // Its repository awaits its rebuild here: retryable, unrecorded (A-636 part 2c-2).
+    crate::made_commit::Taken::Unbuilt => {
+      return refused(Refusal::Overloaded { shard: state.shard });
     }
     crate::made_commit::Taken::Held | crate::made_commit::Taken::Unhooked => {}
   }
@@ -16322,11 +16322,7 @@ fn remake_green(state: &mut ShardState, record: &VolumeRecord) {
         return;
       }
       if let Some((repository, Ok(mut release))) = state.greens.retire(&record.id) {
-        while state
-          .greens
-          .release_step(repository, &mut release)
-          .is_ok_and(|more| more)
-        {}
+        state.greens.release_whole(repository, &mut release);
       }
     }
     None => {
@@ -17359,8 +17355,17 @@ pub(crate) fn adopt_taken_over_green(
   id: DbVolumeId,
   adopted: crate::green_adopt::AdoptedGreen,
 ) -> Result<(), Box<crate::green_adopt::AdoptedGreen>> {
-  if state.greens.contains_key(&id) {
+  // Served already: a green this shard installed and recorded. A lineage's member installed with its lineage by another
+  // member's adoption (A-908) is installed but not yet recorded, and is recorded below.
+  if state.greens.contains_key(&id) && state.db.partition().volume(id).is_some() {
     return Ok(());
+  }
+  // A member gone with its lineage is recorded only once the lineage is installed here: before, it waits on the control
+  // shard for the next attempt.
+  if matches!(adopted.engine, crate::green_adopt::AdoptedEngine::InLineage)
+    && !state.greens.contains_key(&id)
+  {
+    return Err(Box::new(adopted));
   }
   if let Err(refusal) = record_adopted_green(state, id, &adopted) {
     state.count(GREEN_TAKEOVER_ADOPTION_REFUSED, 1);
@@ -17375,13 +17380,29 @@ pub(crate) fn adopt_taken_over_green(
     return Err(Box::new(adopted));
   };
   let crate::green_adopt::AdoptedGreen {
-    mut engine,
+    engine,
     completions,
     head,
     ..
   } = adopted;
-  engine.set_rejected_budget(crate::merge_service::rejected_cache_budget(state));
-  state.greens.insert(id, engine);
+  match engine {
+    crate::green_adopt::AdoptedEngine::Alone(mut engine) => {
+      engine.set_rejected_budget(crate::merge_service::rejected_cache_budget(state));
+      state.greens.insert(id, engine);
+    }
+    // The holder's lineage becomes this owner's (A-908), every member's engine with it; each member is recorded by its own
+    // adoption. A lineage of this repository already here (another adoption's) leaves this one's engines unused, counted.
+    crate::green_adopt::AdoptedEngine::Lineage(taken) => {
+      if state.greens.put_lineage(*taken).is_err() {
+        state.count(GREEN_TAKEOVER_LINEAGE_REFUSED, 1);
+      }
+    }
+    crate::green_adopt::AdoptedEngine::InLineage => {}
+  }
+  let budget = crate::merge_service::rejected_cache_budget(state);
+  if let Some(mut engine) = state.greens.get_mut(&id) {
+    engine.set_rejected_budget(budget);
+  }
   // The adopted replica holds every history in full; it is folded oldest-first to the budget and its retention charged,
   // as a recovered green's is (`install_green`). A retention the budget cannot hold fences the green.
   if let Err(short) = crate::merge_service::settle_green_retention(state, id) {
@@ -17402,6 +17423,11 @@ pub(crate) fn adopt_taken_over_green(
   state.count(GREEN_TAKEOVER_ADOPTED, 1);
   Ok(())
 }
+
+/// Counter: an adopted lineage this owner shard could not take, a lineage of its repository or an engine of one of its
+/// members already here (A-908).
+/// Format: a counter name in the daemon's status report.
+const GREEN_TAKEOVER_LINEAGE_REFUSED: &str = "merge.takeover.lineage_refused";
 
 /// Records green `id` by its adoption (A-333), or finds it recorded by this same adoption: `Err` with the refusal when
 /// the id or the name is another volume's here, or the partition refuses the record.
@@ -20062,7 +20088,7 @@ pub(crate) async fn rebuild_recovered(
   // Plain volumes first, origins before their clones (A-64: a clone is rebuilt over its recovered origin's snapshot);
   // then greens, whose held origin is walked from a plain volume's snapshot (A-217); then works, each replayed over its
   // rebuilt green (§4.16, A-207). Every record is then reconciled the same way.
-  let max_prefix = rebuild_records(
+  let (max_prefix, after_stores) = rebuild_records(
     state,
     records,
     &images,
@@ -20081,13 +20107,15 @@ pub(crate) async fn rebuild_recovered(
     // So does a checkpoint's stage a stop left part-way, or one held before a kill kept its record (A-579).
     crate::merge_service::release_unnamed_checkpoints(state, green);
   }
-  slices.unit_done().await;
+  slices
+    .unit_done("the greens' unnamed increments let go")
+    .await;
   // The objects the anchor held are taken back first, at the handles their backings had and dormant through the
   // replay, since each already holds every write the dead daemon made, in order with the stores made through it: the
   // writable direct maps' copies (A-197, Linux) and the Shards streams' DAX objects (A-365; Windows' sections, A-448), in
   // one ascending order of their backings' handles (A-389).
   rebuilt.copies_adopted = crate::shards::dax_hold::adopt_inherited(state);
-  slices.unit_done().await;
+  slices.unit_done("the inherited copies adopted").await;
   // The writes acknowledged after the last publication, a FUSE mount's (Linux) and a Shards stream's (every platform;
   // A-316, A-339, A-402), back on top of the rebuilt volumes (A-63).
   rebuilt.writes_replayed = replay_writes(state, slices).await;
@@ -20100,12 +20128,14 @@ pub(crate) async fn rebuild_recovered(
   // volume's inode numbers (the prefixes came from the images, not from `next_prefix`).
   state.next_prefix = max_prefix;
   rebuilt.destroys_completed = complete_recovered_destroys(state);
-  slices.unit_done().await;
+  slices.unit_done("the recovered destroys completed").await;
   // Each repository's tool store made again, every entry's objects replayed through its admission and commit in log
   // order, a record a unit (A-662).
   crate::vcs_store::recover(state, slices).await;
+  // The greens whose replay reads a named base a repository's store resolves, rebuilt now the stores are (A-887).
+  rebuild_after_stores(state, &after_stores, (slices, &mut rebuilt), max_prefix).await;
   rebuilt.pins_reconciled = reconcile_clone_pins(state);
-  slices.unit_done().await;
+  slices.unit_done("the clone pins reconciled").await;
   // The recorded snapshot mounts' views, once the volumes and their pins are back (AUD-29-76).
   rebuilt.snapshot_views = crate::snapshot_view::rebuild(state);
   // The held connections' byte states, once the volumes are back and every write since the publication replayed onto
@@ -20126,7 +20156,11 @@ fn restore_held_image(
   // The held image's pieces carry the content hold, the held registers and the live copies (§4.8 persistence before
   // reply; A-270): split, the content claimed and rebuilt below, the registers rebuilt with their fences once the hold
   // is.
-  let held = match crate::content_holder::split_held(held) {
+  let split = crate::content_holder::split_held(held).and_then(|held| {
+    crate::content_holder::owed_within_bound(state, &held)?;
+    Ok(held)
+  });
+  let held = match split {
     Ok(held) => Some(held),
     Err(e) => {
       slates_machine::log_line!(
@@ -20148,7 +20182,13 @@ fn restore_held_image(
     crate::vcs_store::restore_windows(
       state,
       &held.windows,
-      (&held.lists, &held.names, &held.region_holds, &held.aways),
+      (
+        &held.lists,
+        &held.names,
+        &held.region_holds,
+        &held.aways,
+        &held.aways_unnumbered,
+      ),
     );
     // Where the windows landed packs carried lie on the node's store, as its homes recorded (goal 93 item 2b(b)).
     crate::vcs_store::homes::restore_landed(&held.landed);
@@ -20182,7 +20222,7 @@ fn restore_held_image(
 }
 
 /// Every recorded volume rebuilt in the order recovery takes them, a unit each, and reconciled; the prefix a new volume
-/// must start from.
+/// must start from, and the greens left for after the repositories' stores, in that order ([`rebuilt_after_stores`]).
 async fn rebuild_records(
   state: &mut ShardState,
   mut records: Vec<VolumeRecord>,
@@ -20190,7 +20230,7 @@ async fn rebuild_records(
   claims: Option<&slates_vfs::recover::Claims>,
   slices: &mut crate::recovery_slices::RecoverySlices,
   rebuilt: &mut Rebuilt,
-) -> u16 {
+) -> (u16, Vec<VolumeRecord>) {
   let mut max_prefix = state.next_prefix;
   // Each record's key is computed once: computed at every comparison, with a lineage walk that listed the whole catalog
   // each time, the sort alone took 132-141 ms of a 1,001-volume recovery's CPU (2026-11-07, step 1 of the slicing plan).
@@ -20207,36 +20247,122 @@ async fn rebuild_records(
       member_rank(state, record.id),
     )
   });
-  slices.unit_done().await;
+  slices.unit_done("the volume records ordered").await;
+  let mut after_stores = Vec::new();
   for record in &records {
-    if rebuild_record(
+    if rebuilt_after_stores(state, record) {
+      after_stores.push(record.clone());
+      slices.unit_done("a volume left for after the stores").await;
+      continue;
+    }
+    rebuild_reconciled(
       state,
       record,
-      images,
-      claims,
-      slices,
-      rebuilt,
+      (images, claims),
+      (slices, rebuilt),
       &mut max_prefix,
     )
-    .await
-    {
-      let (snapshots, attachments) = reconcile_lost(state, record);
-      rebuilt.snapshots_dropped = rebuilt.snapshots_dropped.saturating_add(snapshots);
-      rebuilt.attachments_dropped = rebuilt.attachments_dropped.saturating_add(attachments);
-      // The NFSv4 opens and delegations the partition journaled hold their files again before the settle reclaims the
-      // files no one holds (A-260): the image carries none of these holds.
-      crate::nfs_state::hold_recovered(state, record.id);
-      rebuilt.orphans_reclaimed = rebuilt
-        .orphans_reclaimed
-        .saturating_add(settle_references(state, record));
-    } else {
-      rebuilt.attachments_dropped = rebuilt
-        .attachments_dropped
-        .saturating_add(keep_unrecovered_mounts(state, record));
-    }
-    slices.unit_done().await;
+    .await;
   }
-  max_prefix
+  (max_prefix, after_stores)
+}
+
+/// Rebuilds `after_stores`, the greens recovery left for after the repositories' stores ([`rebuilt_after_stores`]), by
+/// the same rebuild, in the order it took them, and ends the order's notes: their works then wait no more.
+async fn rebuild_after_stores(
+  state: &mut ShardState,
+  after_stores: &[VolumeRecord],
+  (slices, rebuilt): (&mut crate::recovery_slices::RecoverySlices, &mut Rebuilt),
+  max_prefix: u16,
+) {
+  let mut prefix = max_prefix;
+  for record in after_stores {
+    rebuild_reconciled(
+      state,
+      record,
+      (&std::collections::BTreeMap::new(), None),
+      (slices, rebuilt),
+      &mut prefix,
+    )
+    .await;
+  }
+  state.merge.after_stores.clear();
+  state.next_prefix = state.next_prefix.max(prefix);
+}
+
+/// Counted: the content store refused to be made when recovery ordered a Mercurial green ([`rebuilt_after_stores`]).
+/// Format: a counter name in the status report.
+const CONTENT_UNMADE_AT_ORDER: &str = "merge.recovery.content_unmade_at_order";
+
+/// Counted: a green recovery rebuilt after the repositories' stores ([`rebuilt_after_stores`]). Format: a counter name
+/// in the status report.
+const GREENS_AFTER_STORES: &str = "merge.recovery.greens_after_stores";
+
+/// Whether recovery rebuilds green `record` after the repositories' stores (A-887; main 01a20182's ruling of 2026-11-24
+/// 03:00, a recovery order by dependency, decided from the replay's plan): a Mercurial green whose replay reads a named
+/// base the content store does not hold whole, which only its repository's index resolves
+/// (`vcs_store::hg_named::named_bases`), or a branch made from one such. Noted so its works wait as a work over a green
+/// awaiting adoption does ([`rebuild_work`]), and counted.
+fn rebuilt_after_stores(state: &mut ShardState, record: &VolumeRecord) -> bool {
+  if !matches!(record.policy.role, Role::Green { .. }) {
+    return false;
+  }
+  let from_one = state
+    .db
+    .partition()
+    .repositories()
+    .member(record.id)
+    .is_some_and(|member| match member.origin {
+      slates_db::catalog::MemberOrigin::Branch { from, .. } => {
+        state.merge.after_stores.contains(&from)
+      }
+      slates_db::catalog::MemberOrigin::Root => false,
+    });
+  // The content store made first, as a first repository makes it (`svn_texts::to_bring`): what it holds whole from the
+  // image is what the plan need not bring.
+  let mercurial = crate::vcs_store::hg_made::mercurial_repository_of(state, record.id).is_some();
+  if mercurial {
+    let window = state.store.content.chunk_bytes();
+    // Refused, the plan finds nothing held and the green waits for the stores: the order is only ever later.
+    if state.vcs_stores.content_made(window).is_err() {
+      state.count(CONTENT_UNMADE_AT_ORDER, 1);
+    }
+  }
+  if !from_one && !(mercurial && crate::vcs_store::hg_named::needs_store(state, record.id)) {
+    return false;
+  }
+  state.merge.after_stores.insert(record.id);
+  state.count(GREENS_AFTER_STORES, 1);
+  true
+}
+
+/// One record rebuilt by its role and reconciled, a unit of the recovery's slices ([`rebuild_records`]).
+async fn rebuild_reconciled(
+  state: &mut ShardState,
+  record: &VolumeRecord,
+  (images, claims): (
+    &std::collections::BTreeMap<[u8; 16], VolumeImage>,
+    Option<&slates_vfs::recover::Claims>,
+  ),
+  (slices, rebuilt): (&mut crate::recovery_slices::RecoverySlices, &mut Rebuilt),
+  max_prefix: &mut u16,
+) {
+  if rebuild_record(state, record, images, claims, slices, rebuilt, max_prefix).await {
+    let (snapshots, attachments) = reconcile_lost(state, record);
+    rebuilt.snapshots_dropped = rebuilt.snapshots_dropped.saturating_add(snapshots);
+    rebuilt.attachments_dropped = rebuilt.attachments_dropped.saturating_add(attachments);
+    // The NFSv4 opens and delegations the partition journaled hold their files again before the settle reclaims the
+    // files no one holds (A-260): the image carries none of these holds.
+    crate::nfs_state::hold_recovered(state, record.id);
+    rebuilt.orphans_reclaimed = rebuilt
+      .orphans_reclaimed
+      .saturating_add(settle_references(state, record));
+  } else {
+    rebuilt.attachments_dropped = rebuilt
+      .attachments_dropped
+      .saturating_add(keep_unrecovered_mounts(state, record));
+  }
+  slices.unit_done("a reconciled volume").await;
 }
 
 /// The FUSE mounts of a volume recovery could not rebuild (§4.8 `NotRecovered`; A-102; A-509): one whose device the
@@ -20327,6 +20453,48 @@ fn rebuild_mounted_slot(
   }
 }
 
+/// A green's record rebuilt from its own origin and chain, or as the member of its repository it joined as (A-575), the
+/// named texts its replay reads brought back first and let go after (A-760's pre-pass, A-887's), and every merge record
+/// its chain holds enqueued for its holders again.
+async fn rebuild_green_record(
+  state: &mut ShardState,
+  record: &VolumeRecord,
+  slices: &mut crate::recovery_slices::RecoverySlices,
+) {
+  // A restarted owner owes its holders every merge record its chain holds that they may not: the pending records
+  // lived in memory, so a version appended before the restart and not yet committed at `f + 1` was never shipped
+  // again (the bug record of 2026-11-07). Re-enqueued, each is placed from the current configuration; a holder that
+  // already holds a version acknowledges it again at no cost.
+  // A repository's member is rebuilt the way it joined, in the order it joined (A-575); a lone green from its own
+  // origin and chain.
+  let member = state
+    .db
+    .partition()
+    .repositories()
+    .member(record.id)
+    .cloned();
+  // A Subversion green's named texts the content store lacks brought back first (A-760's pre-pass), and given back
+  // once it is replayed.
+  // The landed texts it names that the restored store holds whole, read before anything is brought back: let go once it
+  // is replayed, as what is brought back is (TSan diag 45557094379).
+  let found_whole = crate::vcs_store::svn_texts::named_found_whole(state, record.id);
+  let brought = crate::vcs_store::svn_texts::bring_back_named(state, record.id, slices).await;
+  // A Mercurial green's named bases its replay reads, by the revisions its checkpoint's and chain's changesets name
+  // (A-887), let go again once it is replayed: a landed text's bytes are the node's store's.
+  let brought_hg = crate::vcs_store::hg_named::bring_back_named(state, record.id, slices).await;
+  let versions = match member {
+    Some(member) => rebuild_member_sliced(state, record, &member, slices).await,
+    None => rebuild_green_sliced(state, record, slices).await,
+  };
+  crate::vcs_store::name_holds::give_back_brought(state, &brought);
+  crate::vcs_store::svn_texts::let_go_found_whole(state, &found_whole);
+  crate::vcs_store::name_holds::let_go_landed_texts(state, &brought_hg);
+  for version in versions {
+    crate::merge_service::enqueue_recovered_record(state, record.id, version);
+    slices.unit_done("a green's record").await;
+  }
+}
+
 /// Rebuilds one recorded volume by its role; false when a plain volume could not be (refused and logged, never
 /// presented empty), which leaves it out of the reconciliation.
 async fn rebuild_record(
@@ -20345,30 +20513,7 @@ async fn rebuild_record(
       rebuilt.merge_volumes = rebuilt.merge_volumes.saturating_add(1);
     }
     Role::Green { .. } => {
-      // A restarted owner owes its holders every merge record its chain holds that they may not: the pending records
-      // lived in memory, so a version appended before the restart and not yet committed at `f + 1` was never shipped
-      // again (the bug record of 2026-11-07). Re-enqueued, each is placed from the current configuration; a holder that
-      // already holds a version acknowledges it again at no cost.
-      // A repository's member is rebuilt the way it joined, in the order it joined (A-575); a lone green from its own
-      // origin and chain.
-      let member = state
-        .db
-        .partition()
-        .repositories()
-        .member(record.id)
-        .cloned();
-      // A Subversion green's named texts the content store lacks brought back first (A-760's pre-pass), and given back
-      // once it is replayed.
-      let brought = crate::vcs_store::svn_texts::bring_back_named(state, record.id, slices).await;
-      let versions = match member {
-        Some(member) => rebuild_member_sliced(state, record, &member, slices).await,
-        None => rebuild_green_sliced(state, record, slices).await,
-      };
-      crate::vcs_store::name_holds::give_back_brought(state, &brought);
-      for version in versions {
-        crate::merge_service::enqueue_recovered_record(state, record.id, version);
-        slices.unit_done().await;
-      }
+      rebuild_green_record(state, record, slices).await;
       rebuilt.merge_volumes = rebuilt.merge_volumes.saturating_add(1);
     }
     Role::Work { green, .. } => {
@@ -20751,6 +20896,15 @@ fn begin_member_branch(
   record: &VolumeRecord,
   (from, version): (DbVolumeId, u64),
 ) -> Option<slates_merge::engine::Green> {
+  // A source awaiting its re-adoption here, or itself waiting on one, stands only once the boot re-adopts it: the branch
+  // waits for it rather than being fenced (main's item (2) of 2026-11-24 08:52).
+  if state.merge.awaiting_adoption.contains_key(&from)
+    || state.merge.after_source.contains_key(&from)
+  {
+    state.merge.after_source.insert(record.id, (from, version));
+    state.count(BRANCHES_AFTER_SOURCE, 1);
+    return None;
+  }
   let seeded = state
     .greens
     .branch(&from, version, record.id)
@@ -20765,6 +20919,106 @@ fn begin_member_branch(
       );
       None
     }
+  }
+}
+
+/// Counted: a boot's branch member that waited for its source's re-adoption before it was rebuilt over it
+/// ([`begin_member_branch`], [`begin_waiting_branches`]). Format: a counter name in the status report.
+const BRANCHES_AFTER_SOURCE: &str = "merge.recovery.branches_after_source";
+
+/// Begins, over `source` now re-adopted here, the replay of each branch member that waited for it
+/// ([`begin_member_branch`]): branched again at its version, its own checkpoint and chain to be replayed as a
+/// re-adoption's ([`step_readoption`], which puts its engine back in its lineage). The branches begun, for the boot to
+/// step; one that cannot be begun is fenced `SourceUnavailable`.
+pub(crate) fn begin_waiting_branches(
+  state: &mut ShardState,
+  source: DbVolumeId,
+) -> Vec<DbVolumeId> {
+  let waiting: Vec<(DbVolumeId, u64)> = state
+    .merge
+    .after_source
+    .iter()
+    .filter(|(_, (from, _))| *from == source)
+    .map(|(branch, (_, version))| (*branch, *version))
+    .collect();
+  let mut begun = Vec::with_capacity(waiting.len());
+  for (branch, version) in waiting {
+    state.merge.after_source.remove(&branch);
+    let replay = branched_again(state, branch, (source, version)).map(|seeded| {
+      GreenReplay::seeded(state, branch, seeded).map_err(|(fence, engine)| {
+        give_back_to_lineage(state, branch, *engine);
+        fence
+      })
+    });
+    match replay {
+      Some(Ok(replay)) => {
+        state.merge.awaiting_adoption.insert(
+          branch,
+          crate::green_adopt::AwaitingAdoption {
+            through: 0,
+            identity: None,
+            replay: Some(Box::new(replay)),
+          },
+        );
+        begun.push(branch);
+      }
+      Some(Err(fence)) => fence_branch(state, branch, fence),
+      None => fence_branch(
+        state,
+        branch,
+        crate::merge_service::GreenFence::SourceUnavailable,
+      ),
+    }
+  }
+  begun
+}
+
+/// Fences every branch member waiting for `source` (its re-adoption fenced, A-333), and every one waiting on those in
+/// turn: none waits past the boot.
+pub(crate) fn fence_waiting_branches(state: &mut ShardState, source: DbVolumeId) {
+  let mut sources = vec![source];
+  while let Some(source) = sources.pop() {
+    let waiting: Vec<DbVolumeId> = state
+      .merge
+      .after_source
+      .iter()
+      .filter(|(_, (from, _))| *from == source)
+      .map(|(branch, _)| *branch)
+      .collect();
+    for branch in waiting {
+      state.merge.after_source.remove(&branch);
+      fence_branch(
+        state,
+        branch,
+        crate::merge_service::GreenFence::SourceUnavailable,
+      );
+      sources.push(branch);
+    }
+  }
+}
+
+/// Fences every branch member still waiting for its source once the boot has re-adopted all it could: none waits past
+/// the boot.
+pub(crate) fn fence_stranded_branches(state: &mut ShardState) {
+  let stranded: Vec<DbVolumeId> = state.merge.after_source.keys().copied().collect();
+  state.merge.after_source.clear();
+  for branch in stranded {
+    fence_branch(
+      state,
+      branch,
+      crate::merge_service::GreenFence::SourceUnavailable,
+    );
+  }
+}
+
+/// Fences branch member `branch` with `fence`, by its record.
+fn fence_branch(
+  state: &mut ShardState,
+  branch: DbVolumeId,
+  fence: crate::merge_service::GreenFence,
+) {
+  if let Some(record) = state.db.partition().volume(branch).cloned() {
+    fence_green(state, &record, fence);
   }
 }
 
@@ -20812,7 +21066,7 @@ async fn replay_member_sliced(
   loop {
     match replay.step(state) {
       Ok(true) => break,
-      Ok(false) => slices.unit_done().await,
+      Ok(false) => slices.unit_done("a member's replay step").await,
       Err(fence) => return (Err(fence), replay.into_engine()),
     }
   }
@@ -20940,7 +21194,7 @@ async fn replay_green_sliced(
   loop {
     match replay.step(state) {
       Ok(true) => break,
-      Ok(false) => slices.unit_done().await,
+      Ok(false) => slices.unit_done("a green's chain step").await,
       Err(fence) => return (Err(fence), replay.load_steps),
     }
   }
@@ -20968,6 +21222,10 @@ pub(crate) struct GreenReplay {
   phase: GreenReplayPhase,
   /// The shares its origin was seeded in: more than one shows the seeding was sliced.
   load_steps: u64,
+  /// The steps its chain entries were applied in, each under a slice's floor ([`replay_apply_budget_ns`]): more than its
+  /// entries shows an entry's apply was sliced (r42, 2026-11-26: a restart's unit applied hg's whole tree in one, 329.6
+  /// ms of CPU).
+  apply_steps: u64,
 }
 
 /// Where a [`GreenReplay`] is.
@@ -20991,7 +21249,22 @@ enum GreenReplayPhase {
     /// The named texts the next entry's apply reads that the green holds by name alone, read from the content plane a
     /// copy slice a step and lent the green (A-760 (b) 4d), once its runs are read.
     lending: Option<Box<Lending>>,
+    /// The next entry's apply under way, a slice's floor a step (`Green::apply_step`), once its texts are lent.
+    applying: Option<Box<slates_merge::engine::Applying>>,
+    /// The next entry's choice of the runs its replay reads, made a unit at a time once and kept until the entry is
+    /// applied ([`ReplayPlan`]).
+    planning: Option<Box<ReplayPlan>>,
   },
+}
+
+/// A replayed entry's choice of the named runs its replay reads (A-887's rule, `Increment::replay_reads`): being made a
+/// unit at a time under the step's budget, or made (A-920: made whole at each of the entry's steps while its runs were
+/// read, a pass over its every change and run, and once more by its apply's begin).
+enum ReplayPlan {
+  /// Being made.
+  Choosing(slates_merge::engine::ReplayReads),
+  /// Made: for each run by its place, whether the replay reads it.
+  Chosen(Vec<bool>),
 }
 
 /// The texts a replayed entry's apply reads that its green holds by name alone (`Green::recorded_unlent`), being read
@@ -21075,6 +21348,7 @@ impl GreenReplay {
       id,
       phase,
       load_steps: 0,
+      apply_steps: 0,
     })
   }
 
@@ -21095,6 +21369,7 @@ impl GreenReplay {
       id,
       phase: chain_phase_or_back(state, id, seeded)?,
       load_steps: 0,
+      apply_steps: 0,
     })
   }
 
@@ -21149,12 +21424,15 @@ impl GreenReplay {
         head_check,
         reading,
         lending,
+        applying,
+        planning,
       } => {
         return replay_chain_entry(
           state,
           (id, green),
           (*held, *head_check),
-          (next, reading, lending),
+          (next, reading, lending, planning),
+          (applying, &mut self.apply_steps),
           replayed,
         );
       }
@@ -21218,17 +21496,23 @@ impl GreenReplay {
   }
 }
 
+/// A green's replay through its chain, where it stands: the next entry's index, the entry being read, the entry's lending
+/// and its replay plan ([`replay_chain_entry`]).
+type ReplayProgress<'a> = (
+  &'a mut usize,
+  &'a mut Option<Box<slates_merge::chain_entry::ChainEntry>>,
+  &'a mut Option<Box<Lending>>,
+  &'a mut Option<Box<ReplayPlan>>,
+);
+
 /// Applies green `id`'s next chain entry as its own version (A-257), keeping the version's merge record as its owner enqueued
 /// it, with the head identity the green has at that version; true once no entry is left.
 fn replay_chain_entry(
   state: &ShardState,
   (id, green): (DbVolumeId, &mut slates_merge::engine::Green),
   (held, head_check): (u64, Option<(u64, [u8; 32])>),
-  (next, reading, lending): (
-    &mut usize,
-    &mut Option<Box<slates_merge::chain_entry::ChainEntry>>,
-    &mut Option<Box<Lending>>,
-  ),
+  (next, reading, lending, planning): ReplayProgress<'_>,
+  (applying, apply_steps): (&mut Option<Box<slates_merge::engine::Applying>>, &mut u64),
   replayed: &mut Vec<crate::merge_service::ReplayedVersion>,
 ) -> Result<bool, crate::merge_service::GreenFence> {
   use crate::merge_service::GreenFence;
@@ -21241,6 +21525,8 @@ fn replay_chain_entry(
   let mut entry = match reading.take() {
     Some(entry) => entry,
     None => {
+      // A fresh entry: no choice of its runs made yet.
+      *planning = None;
       let Some(bytes) = state.db.partition().green_chain(id).get(*next) else {
         return Ok(true);
       };
@@ -21286,12 +21572,18 @@ fn replay_chain_entry(
     }
   };
   // An entry naming its content (A-760) reads it from the content plane first, a copy slice a step, so no step reads
-  // a large text whole: the step ends with the entry kept for the next.
-  if entry.increment.unread().is_some() {
+  // a large text whole: the step ends with the entry kept for the next. A run its apply names whole is never read: the
+  // apply keeps no byte of its file (A-887, `Increment::replay_reads`).
+  let Some(reads) = replay_chosen(state, &entry, planning) else {
+    *reading = Some(entry);
+    return Ok(false);
+  };
+  if entry.increment.unread_among(reads).is_some() {
     let objects = replay_objects(state);
+    let slice = state.config.copy_slice_bytes().max(1);
     let read = entry
       .increment
-      .read_step(&objects, state.config.copy_slice_bytes().max(1))
+      .read_step_among(&objects, slice, reads)
       .map_err(|_| GreenFence::ContentMissing { version })?;
     if !read {
       *reading = Some(entry);
@@ -21299,12 +21591,43 @@ fn replay_chain_entry(
     }
   }
   // The texts its apply reads that the green holds by name alone (A-760 (b) 4d) are lent it first, a copy slice a step.
-  if !lend_step(state, green, (&entry, version), lending)? {
+  if applying.is_none() && !lend_step(state, green, (&entry, version), lending)? {
     *reading = Some(entry);
     return Ok(false);
   }
-  let mut entry = *entry;
-  let accepted = green.apply_recorded(&mut entry.increment, &entry.applied);
+  // Then applied a slice's floor a step (`Green::apply_step`), the run kept with the entry between steps: an entry of a
+  // whole tree (a push's line from an empty root) applied in one unit held a restart's slice 329.6 ms of CPU (r42).
+  let run = match applying.take() {
+    Some(run) => Ok(run),
+    None => match green.begin_applying_planned(&mut entry.increment, &entry.applied, reads) {
+      slates_merge::engine::Begun::Applying(run) => Ok(run),
+      slates_merge::engine::Begun::Answered(version) => Err(version),
+    },
+  };
+  let accepted = match run {
+    // Answered at once: an owing green's tail (the entry kept in its order, once), or an increment accepted before, as
+    // `Green::apply_recorded` answers it. Never begun again: a second begin would keep an owing green's entry twice.
+    Err(version) => version,
+    Ok(mut run) => {
+      let deadline = slates_rt::futures::now_ns().saturating_add(replay_apply_budget_ns(state));
+      *apply_steps = apply_steps.saturating_add(1);
+      let stepped = green.apply_step(&mut run, &mut entry.increment, &entry.applied, &mut || {
+        slates_rt::futures::now_ns() >= deadline
+      });
+      match stepped {
+        slates_merge::engine::ApplyStep::More => {
+          *applying = Some(run);
+          *reading = Some(entry);
+          return Ok(false);
+        }
+        slates_merge::engine::ApplyStep::Done(version)
+        | slates_merge::engine::ApplyStep::Answered(version) => version,
+        // Every text it reads was lent above: one met unlent commits nothing, the head answered, as before.
+        slates_merge::engine::ApplyStep::Lend(_) => green.head(),
+      }
+    }
+  };
+  let entry = *entry;
   // Lent for the apply, let go once it is committed.
   green.let_named_bytes_go();
   if accepted != version {
@@ -21342,7 +21665,62 @@ fn replay_chain_entry(
       .map(crate::merge_service::SubmitCompletion::of_entry),
   });
   *next = next.saturating_add(1);
+  *planning = None;
   Ok(false)
+}
+
+/// The runs `entry`'s replay reads ([`ReplayPlan`]): its choice made a unit at a time under the replay's apply budget
+/// ([`replay_apply_budget_ns`]), once, and kept with the entry; none while the step is spent before it is made.
+fn replay_chosen<'p>(
+  state: &ShardState,
+  entry: &slates_merge::chain_entry::ChainEntry,
+  planning: &'p mut Option<Box<ReplayPlan>>,
+) -> Option<&'p [bool]> {
+  let plan = planning.get_or_insert_with(|| {
+    Box::new(ReplayPlan::Choosing(
+      slates_merge::engine::ReplayReads::default(),
+    ))
+  });
+  if let ReplayPlan::Choosing(choosing) = &mut **plan {
+    let deadline = slates_rt::futures::now_ns().saturating_add(replay_apply_budget_ns(state));
+    while !choosing.step(&entry.increment, &entry.applied) {
+      if slates_rt::futures::now_ns() >= deadline {
+        return None;
+      }
+    }
+    let chosen = std::mem::take(choosing).into_reads();
+    **plan = ReplayPlan::Chosen(chosen);
+  }
+  match &**plan {
+    ReplayPlan::Chosen(reads) => Some(reads),
+    ReplayPlan::Choosing(_) => None,
+  }
+}
+
+/// The budget of one step of a replayed chain entry's apply ([`replay_chain_entry`]): a slice's floor, half the live step
+/// quantum (`DaemonConfig::copy_slice_ns`), the budget a recovery's every other long unit is given.
+fn replay_apply_budget_ns(state: &ShardState) -> u64 {
+  #[cfg(test)]
+  if let Some(budget) = TEST_REPLAY_APPLY_BUDGET_NS.with(core::cell::Cell::get) {
+    return budget;
+  }
+  state.config.copy_slice_ns()
+}
+
+#[cfg(test)]
+thread_local! {
+  /// A test's budget for a replayed entry's apply step, in place of the slice's floor: a nanosecond makes every step a
+  /// unit of the apply.
+  pub(crate) static TEST_REPLAY_APPLY_BUDGET_NS: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
+}
+
+/// The steps green `id`'s replay applied its chain's entries in ([`GreenReplay`]'s count), for a test: none where the
+/// replay was refused.
+#[cfg(test)]
+pub(crate) fn replay_apply_steps_for_test(state: &ShardState, id: DbVolumeId) -> Option<u64> {
+  let mut replay = GreenReplay::begin(state, id).ok()?;
+  while !replay.step(state).ok()? {}
+  Some(replay.apply_steps)
 }
 
 /// Green `id`'s engine before its chain, from the origin recovery found (`None` for a green that started from
@@ -21451,6 +21829,8 @@ fn chain_from(
     head_check,
     reading: None,
     lending: None,
+    applying: None,
+    planning: None,
   })
 }
 
@@ -21547,17 +21927,76 @@ pub(crate) fn begin_readoption(
   {
     return false;
   }
-  let Ok(phase) = chain_phase(state, id, Some(engine)) else {
-    return false;
+  // A branch member whose source stands in its lineage here is rebuilt over that source, as a recovery rebuilds one
+  // (`rebuild_member_sliced`): branched again at its version, then its own checkpoint and chain replayed, so it joins its
+  // lineage and a server-made commit's preview over it is made through the lineage (A-891). The handed engine, the
+  // replica's over arenas of its own, goes.
+  let replay = match branch_source(state, id) {
+    Some(source) => {
+      drop(engine);
+      let Some(seeded) = branched_again(state, id, source) else {
+        return false;
+      };
+      match GreenReplay::seeded(state, id, seeded) {
+        Ok(replay) => replay,
+        Err((_, engine)) => {
+          give_back_to_lineage(state, id, *engine);
+          return false;
+        }
+      }
+    }
+    None => {
+      let Ok(phase) = chain_phase(state, id, Some(engine)) else {
+        return false;
+      };
+      GreenReplay {
+        id,
+        phase,
+        load_steps: 0,
+        apply_steps: 0,
+      }
+    }
   };
   if let Some(awaiting) = state.merge.awaiting_adoption.get_mut(&id) {
-    awaiting.replay = Some(Box::new(GreenReplay {
-      id,
-      phase,
-      load_steps: 0,
-    }));
+    awaiting.replay = Some(Box::new(replay));
   }
   true
+}
+
+/// The source green `id` was branched from and the version it was branched at, where `id` is a lineage's branch member
+/// and that source stands in the lineage here (A-575): what a re-adoption rebuilds it over ([`begin_readoption`]).
+fn branch_source(state: &ShardState, id: DbVolumeId) -> Option<(DbVolumeId, u64)> {
+  let member = state.db.partition().repositories().member(id).cloned()?;
+  let slates_db::catalog::MemberOrigin::Branch { from, version } = member.origin else {
+    return None;
+  };
+  (state.greens.lineage_of(&from) == Some(member.repository)).then_some((from, version))
+}
+
+/// Green `id` branched again from `source` at its version, its engine taken out of the lineage for its own replay; none
+/// where the lineage refuses it.
+fn branched_again(
+  state: &mut ShardState,
+  id: DbVolumeId,
+  (from, version): (DbVolumeId, u64),
+) -> Option<slates_merge::engine::Green> {
+  state
+    .greens
+    .branch(&from, version, id)
+    .and_then(|()| state.greens.take(&id))
+    .ok()
+}
+
+/// Gives green `id`'s engine back to its lineage after its replay, where it was taken out of one; counted where the
+/// lineage refuses it ([`MEMBER_ENGINE_LOST`]).
+fn give_back_to_lineage(
+  state: &mut ShardState,
+  id: DbVolumeId,
+  engine: slates_merge::engine::Green,
+) {
+  if state.greens.lineage_of(&id).is_some() && state.greens.put_back(&id, engine).is_err() {
+    state.count(MEMBER_ENGINE_LOST, 1);
+  }
 }
 
 /// What one call of a green's re-adoption replay did ([`step_readoption`]).
@@ -21598,6 +22037,9 @@ pub(crate) fn step_readoption(state: &mut ShardState, id: DbVolumeId) -> Readopt
       }
       Err(fence) => {
         state.merge.awaiting_adoption.remove(&id);
+        if let Some(engine) = replay.into_engine() {
+          give_back_to_lineage(state, id, *engine);
+        }
         if let Some(record) = state.db.partition().volume(id).cloned() {
           fence_green(state, &record, fence);
         }
@@ -21610,7 +22052,7 @@ pub(crate) fn step_readoption(state: &mut ShardState, id: DbVolumeId) -> Readopt
     return ReadoptionStep::Installed;
   };
   let replayed = replay.finish(state);
-  for version in install_green(state, &record, replayed) {
+  for version in install_readopted(state, &record, replayed) {
     crate::merge_service::enqueue_recovered_record(state, id, version);
   }
   // The adopted version was placed at the quorum before the restart (the takeover re-committed it); only the versions
@@ -21628,9 +22070,63 @@ pub(crate) fn step_readoption(state: &mut ShardState, id: DbVolumeId) -> Readopt
   ReadoptionStep::Installed
 }
 
+/// Counter: a re-adopted green its lineage's records name as a member that is installed standing alone, outside its
+/// lineage (a branch whose source does not stand in its lineage here, whose engine the replica built over arenas of its
+/// own, or a root whose repository has a lineage here already): it serves, but a server-made commit over it is refused,
+/// since a held verdict is previewed through the lineage (`Greens::preview`, A-891). A branch whose source stands is
+/// rebuilt over it instead ([`begin_readoption`]). Format: a counter name in the daemon's status report.
+pub(crate) const READOPTED_OUTSIDE_LINEAGE: &str = "merge.readoption.outside_lineage";
+
+/// Installs a re-adopted green's replay ([`step_readoption`]) the way its lineage's records say it joined, as a
+/// recovery's does (A-575, `install_member_root`): a lineage's root whose repository has no lineage here founds it again
+/// with its engine, nothing copied, so a server-made commit's preview of a held verdict over it (`Greens::preview`,
+/// A-891) is made as before the takeover; any other green is installed standing alone (`install_green`), a member among
+/// them counted ([`READOPTED_OUTSIDE_LINEAGE`]). Red before (main's order of 2026-11-24 05:51): a Mercurial edit over a
+/// re-adopted root refused `NotHead`, its preview `Stale`.
+fn install_readopted(
+  state: &mut ShardState,
+  record: &VolumeRecord,
+  replayed: Result<ReplayedGreen, crate::merge_service::GreenFence>,
+) -> Vec<crate::merge_service::ReplayedVersion> {
+  let member = state
+    .db
+    .partition()
+    .repositories()
+    .member(record.id)
+    .cloned();
+  match member {
+    Some(member)
+      if matches!(member.origin, slates_db::catalog::MemberOrigin::Root)
+        && !state.greens.has_lineage(member.repository) =>
+    {
+      install_member_root(state, record, &member, replayed)
+    }
+    // A branch rebuilt over its source ([`begin_readoption`]): its engine back in its lineage, as a recovery's.
+    Some(member)
+      if matches!(
+        member.origin,
+        slates_db::catalog::MemberOrigin::Branch { .. }
+      ) && state.greens.lineage_of(&record.id) == Some(member.repository) =>
+    {
+      let (replayed, engine) = match replayed {
+        Ok((engine, versions)) => (Ok(versions), Some(Box::new(engine))),
+        Err(fence) => (Err(fence), None),
+      };
+      finish_member_branch(state, record, replayed, engine)
+    }
+    Some(_) => {
+      state.count(READOPTED_OUTSIDE_LINEAGE, 1);
+      install_green(state, record, replayed)
+    }
+    None => install_green(state, record, replayed),
+  }
+}
+
 /// Fences green `id`, awaiting its re-adoption here, whose boot could not re-adopt it from this node's ledger (A-333):
 /// every verb on it refused typed from here, its records left as the evidence (AUD-29-18).
 pub(crate) fn fence_awaiting_adoption(state: &mut ShardState, id: DbVolumeId) {
+  // The branches waiting for it are fenced with it (main's item (2) of 2026-11-24 08:52).
+  fence_waiting_branches(state, id);
   if state.merge.awaiting_adoption.remove(&id).is_none() {
     return;
   }
@@ -21658,6 +22154,8 @@ fn rebuild_work(state: &mut ShardState, record: &VolumeRecord, green: DbVolumeId
   if holder
     || owner_of(to_wire_volume(green)) != state.partition
     || state.merge.awaiting_adoption.contains_key(&green)
+    || state.merge.after_stores.contains(&green)
+    || state.merge.after_source.contains_key(&green)
   {
     let created_at = match record.policy.role {
       Role::Work { base_version, .. } => base_version,
@@ -21889,11 +22387,51 @@ impl slates_vfs::recover::ImageRead for ContentView<'_> {
 }
 
 /// A shard's slice of the anchor content object, published by ranges (§4.8); only the frame written
-/// is backed.
+/// is backed. Where it names the write log that keeps the slice's marks, each write raises its memory's high-water mark
+/// before it is made (A-926): the one write boundary every checkpoint and delta passes.
 struct ContentSlots<'a> {
   object: &'a mut slates_mem::SparseObject,
   start: usize,
   len: usize,
+  marks: Option<(&'a mut crate::write_log::WriteLog, MarkedMemory)>,
+}
+
+/// Which journal memory a [`ContentSlots`] writes, for its marks (A-926).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkedMemory {
+  /// The checkpoint memory: its first slot's mark or its second's, by the write's place.
+  Checkpoints,
+  /// The delta log.
+  Deltas,
+}
+
+impl ContentSlots<'_> {
+  /// Raises the mark of the memory `[offset, offset + len)` lies in to cover it (A-926): before the write.
+  fn raise_mark(&mut self, offset: usize, len: usize) -> Result<(), slates_vfs::VfsError> {
+    let Some((log, memory)) = self.marks.as_mut() else {
+      return Ok(());
+    };
+    let end = offset
+      .checked_add(len)
+      .ok_or(slates_vfs::VfsError::NoSpace)?;
+    let (which, reach) = match memory {
+      MarkedMemory::Deltas => (crate::write_log::Marked::Deltas, end),
+      MarkedMemory::Checkpoints => {
+        let (_, second) = slates_vfs::recover::slots_of_memory(self.len);
+        if offset < second.0 {
+          (crate::write_log::Marked::FirstSlot, end)
+        } else {
+          (
+            crate::write_log::Marked::SecondSlot,
+            end.saturating_sub(second.0),
+          )
+        }
+      }
+    };
+    log
+      .raise_mark(self.object, which, reach)
+      .map_err(|_| slates_vfs::VfsError::NoSpace)
+  }
 }
 
 impl slates_vfs::recover::ImageRead for ContentSlots<'_> {
@@ -21913,6 +22451,8 @@ impl slates_vfs::recover::ImageWrite for ContentSlots<'_> {
     // A span past the slice, or memory the OS would not back (a Windows commit refused), is no space.
     let at = content_range(self.start, self.len, offset, from.len())
       .ok_or(slates_vfs::VfsError::NoSpace)?;
+    // The memory's mark first, so a crash between leaves it ahead of the bytes, never behind (A-926).
+    self.raise_mark(offset, from.len())?;
     self
       .object
       .write(at, from)
@@ -21957,9 +22497,15 @@ fn read_journal(
       0
     },
   };
+  // Over the extents the slice's marks record (A-926), every memory whole where the slice keeps none.
+  let written = state.write_log.as_ref().map_or_else(
+    || slates_vfs::checkpoint_log::WrittenExtents::whole_of(&checkpoints, &log),
+    crate::write_log::WriteLog::journal_extents,
+  );
   Some(slates_vfs::checkpoint_log::Journal::recover(
     &checkpoints,
     &log,
+    written,
   ))
 }
 
@@ -22067,6 +22613,14 @@ impl Published {
   }
 }
 
+#[cfg(test)]
+thread_local! {
+  /// A test's publications left on the shard's thread before every later one is refused (`publish_shard`): the shard's
+  /// last image older than its last steps, as a slow schedule leaves a stop to meet (TSan diags 5 and 7: the image the
+  /// commit's apply published, its checkpoint's never).
+  pub(crate) static PUBLICATIONS_LEFT: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
+}
+
 /// Publishes the shard's volumes as one recovery image into its slice of the anchor content object
 /// (§4.8), so a restart recovers their content from anchor-owned RAM. This is the **barrier** every
 /// acknowledgement of a mutation stands behind (D-18): a control verb publishes before its completion
@@ -22078,6 +22632,17 @@ impl Published {
 /// Efficiency gate: it re-images
 /// every volume on each call; an incremental publish is the owed refinement (docs/wip/recovery.md).
 pub fn publish_shard(state: &mut ShardState) -> Result<Published, slates_vfs::VfsError> {
+  #[cfg(test)]
+  if PUBLICATIONS_LEFT.with(|left| match left.get() {
+    Some(0) => true,
+    Some(more) => {
+      left.set(Some(more - 1));
+      false
+    }
+    None => false,
+  }) {
+    return Err(slates_vfs::VfsError::RecoveryIncomplete);
+  }
   let (start, end) = state.content_range;
   if state.content.is_none() || end <= start {
     return Err(slates_vfs::VfsError::RecoveryIncomplete);
@@ -22093,7 +22658,11 @@ pub fn publish_shard(state: &mut ShardState) -> Result<Published, slates_vfs::Vf
       // short sets the flag again at its next number.
       state.store.counters_low = false;
       keep_left_out_records_blocks(state, published);
+      let deferred = state.store.content.arena().deferred_bytes();
       state.store.content.arena_mut().commit_capture();
+      // The released frees given back past the arena's keep in the same step (goal 93 P7).
+      let released = deferred.saturating_sub(state.store.content.arena().deferred_bytes());
+      crate::repository::svn_commit::staging::give_back_released(state, released);
       crate::live_ship::ship_captured(state);
       // The committed image names no block of a wholly free extent, and no deferred free holds one: it goes back to
       // the pool for any shard to claim (A-98).
@@ -22290,9 +22859,21 @@ fn publish_checkpoint(state: &mut ShardState) -> Result<Published, slates_vfs::V
   // A-870 piece 2: the paged families' changes taken and a turn of their encoding run, at most a slice.
   crate::content_holder::image_drain(state);
   let _ = crate::content_holder::image_turn(state);
-  let (mut held, image_carried) = crate::content_holder::held_image_paged(state);
+  let held = crate::content_holder::held_image_unpaged(state);
   let whole = crate::content_holder::whole_of(&held);
   let owned = crate::content_holder::owned_of(&held);
+  // The paged families' pages encoded in place from the encoder (goal 93, main's ruling of 2026-11-25: copied into
+  // every checkpoint before): the encoder is taken out of the shard's state for the stream, which reads it nowhere, and
+  // put back as the stream ends, the pages borrowed from it dropped first. Until it is back the shard's encoder is an
+  // empty stand-in: nothing in the loop below may read or write `state.image_encoder` (a mark, `image_committed`, a
+  // turn), or it would be lost with the stand-in when the encoder is put back (w-shared's review).
+  let encoder = core::mem::take(&mut state.image_encoder);
+  let (pages, image_carried) = crate::content_holder::paged_whole(&encoder);
+  let mut pieces: Vec<slates_vfs::recover::HeldPieceRef<'_>> = held
+    .iter()
+    .map(slates_vfs::recover::HeldPiece::as_ref)
+    .chain(pages)
+    .collect();
   let mut replies = pending_replies(state);
   let mut calls = call_records_checkpoint(state);
   let mut nfs_replies = held_nfs_replies(state);
@@ -22317,7 +22898,7 @@ fn publish_checkpoint(state: &mut ShardState) -> Result<Published, slates_vfs::V
       state,
       &handles,
       (&skipped, &carried),
-      &mut held,
+      &mut pieces,
       (&mut replies, &mut calls, &mut nfs_replies, &mut nfs_states),
     ) {
       Ok(Streamed::Uncaptured(id, e)) => {
@@ -22329,6 +22910,8 @@ fn publish_checkpoint(state: &mut ShardState) -> Result<Published, slates_vfs::V
       Err(e) => break Err(e),
     }
   };
+  drop(pieces);
+  state.image_encoder = encoder;
   // Publish unaffected volumes even when another cannot be captured. Callers must check the touched volume against
   // the returned coverage; an omitted volume never receives a stable acknowledgement, and recovery refuses it instead
   // of rebuilding empty (§4.8, AUD-05).
@@ -22458,7 +23041,7 @@ fn stream_checkpoint(
   state: &mut ShardState,
   handles: &[Handle<VolumeSlot>],
   (skipped, carried): LeftOutVolumes<'_>,
-  held: &mut Vec<slates_vfs::recover::HeldPiece>,
+  held: &mut [slates_vfs::recover::HeldPieceRef<'_>],
   (replies, calls, nfs_replies, nfs_states): (
     &mut Vec<slates_vfs::recover::HeldReply>,
     &mut Vec<slates_vfs::recover::HeldCall>,
@@ -22484,6 +23067,10 @@ fn stream_checkpoint(
     object,
     start,
     len: end.saturating_sub(start),
+    marks: state
+      .write_log
+      .as_mut()
+      .map(|log| (log, MarkedMemory::Checkpoints)),
   };
   let mut stream = match state
     .journal
@@ -22702,16 +23289,34 @@ fn publish_delta_into(
   // The held connections' byte states (A-231), whole in every delta: a READ changes them without a publication of its
   // own, so a delta carries them as of its own moment.
   let mut nfs_states = crate::nfs_writeback::carry(state);
-  slates_vfs::checkpoint_log::ShardDelta::encode_finish(
-    encoded,
-    count_at,
-    count,
-    &mut removed,
-    (&mut held.put, &mut held.removed),
-    Some(&pending_replies(state)),
-    (&mut calls, &mut calls_removed),
-    (nfs_replies.as_deref_mut(), Some(&mut nfs_states[..])),
-  )?;
+  let replies = pending_replies(state);
+  // The encoder's re-encoded pages put borrowed beside the owned pieces (goal 93, main's ruling of 2026-11-25: copied
+  // into the delta before), the borrow ending with the encoding, before the publication touches the state again.
+  let carried = {
+    let mut put: Vec<slates_vfs::recover::HeldPieceRef<'_>> = held
+      .put
+      .iter()
+      .map(slates_vfs::recover::HeldPiece::as_ref)
+      .collect();
+    if held.image_carried {
+      put.extend(crate::content_holder::paged_cut(&state.image_encoder));
+    }
+    let carried = put
+      .iter()
+      .map(|piece| piece.bytes.len())
+      .fold(0usize, usize::saturating_add);
+    slates_vfs::checkpoint_log::ShardDelta::encode_finish(
+      encoded,
+      count_at,
+      count,
+      &mut removed,
+      (&mut put, &mut held.removed),
+      Some(&replies),
+      (&mut calls, &mut calls_removed),
+      (nfs_replies.as_deref_mut(), Some(&mut nfs_states[..])),
+    )?;
+    carried
+  };
   let (start, end) = state.delta_range;
   match state.content.as_ref() {
     None => return Err(slates_vfs::VfsError::RecoveryIncomplete),
@@ -22731,6 +23336,10 @@ fn publish_delta_into(
         object,
         start,
         len: end.saturating_sub(start),
+        marks: state
+          .write_log
+          .as_mut()
+          .map(|log| (log, MarkedMemory::Deltas)),
       };
       state.journal.append_encoded(&mut log, encoded)
     }
@@ -22751,11 +23360,6 @@ fn publish_delta_into(
     }
   }
   state.published_keys = present;
-  let carried = held
-    .put
-    .iter()
-    .map(|piece| piece.bytes.len())
-    .fold(0usize, usize::saturating_add);
   if carried > 0 {
     state.count(DELTA_HELD_BYTES, u64::try_from(carried).unwrap_or(u64::MAX));
   }
@@ -23352,7 +23956,7 @@ async fn replay_writes(
   let mut replayed: usize = 0;
   for (index, logged) in records.iter().enumerate() {
     if index > 0 {
-      slices.unit_done().await;
+      slices.unit_done("a logged write replayed").await;
     }
     let record = match logged {
       crate::write_log::Logged::Write(record) => record,
@@ -25136,6 +25740,7 @@ mod tests {
         start: deltas.0,
         len: deltas.1 - deltas.0,
       },
+      slates_vfs::checkpoint_log::WrittenExtents::default(),
     )
     .unwrap();
     image.map_or_else(Vec::new, |image| image.volumes)
@@ -25148,6 +25753,7 @@ mod tests {
       object: state.content.as_mut().unwrap(),
       start,
       len: end - start,
+      marks: None,
     };
     super::ShardImage::read_from(&slots).unwrap().unwrap()
   }
@@ -26926,7 +27532,7 @@ mod tests {
       identity,
       origin: None,
       epoch: 0,
-      engine,
+      engine: crate::green_adopt::AdoptedEngine::Alone(engine),
       completions: Vec::new(),
     }
   }
@@ -26962,7 +27568,10 @@ mod tests {
       let id = super::to_db_volume(wire);
       let answer = super::adopt_taken_over_green(state, id, adoption("green", &owner));
       (
-        answer.err().map(|back| back.engine.head()),
+        answer.err().and_then(|back| match back.engine {
+          crate::green_adopt::AdoptedEngine::Alone(engine) => Some(engine.head()),
+          _ => None,
+        }),
         state
           .refusals
           .get(super::GREEN_TAKEOVER_ADOPTION_REFUSED)

@@ -9,7 +9,10 @@
 //! and one push's objects stay one run. A position is below `u64::MAX`, which the repository never gives.
 //!
 //! The form is chosen when a set is made whole (`of`, `from_runs`, a union, an intersection, a difference): each costs
-//! one pass over the runs it holds. An insert keeps the set's form (a walk inserts an object at a time and is never made
+//! one pass over the runs it holds, and a bit table's a pass over its words, never its positions: a union, an
+//! intersection or a difference with a table on either side is taken a word at a time, and a table's runs, counts and
+//! bounds are read with a word's own counts (gate r870, main 01a20182 2026-11-24: a clone of git/git spent about 100 s
+//! before its first pack byte deriving 1,027 refs' sets, its set work position by position through iterator chains). An insert keeps the set's form (a walk inserts an object at a time and is never made
 //! to convert), but for a bit table it would grow past what the list form costs, where it becomes the list. Two sets are
 //! equal when they hold the same positions, whatever their forms; a set is encoded as its runs (`run_pairs`), so what
 //! is kept as content is the same whatever form a set was in.
@@ -40,6 +43,21 @@ impl Default for Form {
   fn default() -> Form {
     Form::Runs(Vec::new())
   }
+}
+
+/// Measurements [`Positions::settle`] uses to choose the cheapest representation and trim a live
+/// bit table in place.
+struct SettleStats {
+  /// Contiguous runs `[start, end)` in the set.
+  runs: u64,
+  /// Distinct positions in the set.
+  count: u64,
+  /// Lowest position in the set.
+  first: u64,
+  /// Highest position in the set.
+  last: u64,
+  /// Live word bounds `(first_word, last_word_excl)` when already stored as [`Form::Bits`].
+  bits_trim: Option<(usize, usize)>,
 }
 
 /// Format: the positions one word of a bit table holds.
@@ -94,9 +112,8 @@ impl Positions {
     if end <= start {
       return Positions::new();
     }
-    Positions {
-      form: Form::Runs(vec![(start, end)]),
-    }
+    // Settled as every made set is: one position is a list's 8 bytes, never a run's 16 (the sweep after r870's union).
+    Positions::of_runs(vec![(start, end)])
   }
 
   /// The set of runs `runs`, ascending and apart, in its cheapest form.
@@ -130,68 +147,191 @@ impl Positions {
     }
   }
 
+  /// This set, settled in its cheapest form ([`Positions::settle`]).
+  fn settled(&self) -> Positions {
+    let mut set = self.clone();
+    set.settle();
+    set
+  }
+
   /// Puts the set in its cheapest form (module docs): the runs, the list or the bit table, whichever costs fewest bytes,
   /// runs before the list and the list before the table where two tie.
   fn settle(&mut self) {
-    let (runs, count, first, last, bits_trim) = match &self.form {
-      Form::Bits { start, words } => match bits_stats(*start, words) {
-        Some((r, c, f, l, fw, lw)) => (r, c, f, l, Some((fw, lw))),
-        None => {
-          self.form = Form::Runs(Vec::new());
-          return;
-        }
-      },
-      _ => {
-        let (mut runs, mut count) = (0_u64, 0_u64);
-        let (mut first, mut last) = (None, None);
-        for (start, end) in self.runs_iter() {
-          runs = runs.saturating_add(1);
-          count = count.saturating_add(end.saturating_sub(start));
-          first.get_or_insert(start);
-          last = Some(end.saturating_sub(1));
-        }
-        let (Some(first), Some(last)) = (first, last) else {
-          self.form = Form::Runs(Vec::new());
-          return;
-        };
-        (runs, count, first, last, None)
-      }
+    let Some(stats) = self.settle_stats() else {
+      self.form = Form::Runs(Vec::new());
+      return;
     };
-    let span_words = (last / WORD_BITS)
-      .saturating_sub(first / WORD_BITS)
+    let span_words = (stats.last / WORD_BITS)
+      .saturating_sub(stats.first / WORD_BITS)
       .saturating_add(1);
     let costs = [
-      RUN_BYTES.saturating_mul(runs),
-      WORD_BYTES.saturating_mul(count),
+      RUN_BYTES.saturating_mul(stats.runs),
+      WORD_BYTES.saturating_mul(stats.count),
       WORD_BYTES.saturating_mul(span_words),
     ];
     let cheapest = (0..costs.len())
       .min_by_key(|at| costs.get(*at).copied().unwrap_or(u64::MAX))
       .unwrap_or(0);
     if cheapest == 2
-      && let (Form::Bits { start, words }, Some((fw, lw))) = (&mut self.form, bits_trim)
+      && let (Form::Bits { start, words }, Some(trim)) = (&mut self.form, stats.bits_trim)
     {
-      if lw < words.len() {
-        words.truncate(lw);
-      }
-      if fw > 0 {
-        words.drain(..fw);
-        *start = start.saturating_add(crate::to_u64(fw).saturating_mul(WORD_BITS));
-      }
+      trim_bits_in_place(start, words, trim);
       return;
     }
+    let start = stats.first.saturating_sub(stats.first % WORD_BITS);
     let form = match (cheapest, &self.form) {
       (0, Form::Runs(_)) | (1, Form::List(_)) | (2, Form::Bits { .. }) => return,
+      (0, Form::Bits { start, words }) => Form::Runs(runs_of_bits(*start, words)),
       (0, _) => Form::Runs(self.runs_iter().collect()),
       (1, _) => Form::List(self.iter().collect()),
-      _ => {
-        let start = first.saturating_sub(first % WORD_BITS);
-        let mut words = vec![0_u64; usize::try_from(span_words).unwrap_or(0)];
-        fill_bits_from_runs(start, &mut words, self.runs_iter());
-        Form::Bits { start, words }
-      }
+      _ => Form::Bits {
+        start,
+        words: self.table(start, usize::try_from(span_words).unwrap_or(0)),
+      },
     };
     self.form = form;
+  }
+
+  /// [`Self::stats`] plus, when kept as a bit table, its live word bounds so [`Self::settle`]
+  /// trims an already-cheapest table in place without allocating a second copy.
+  fn settle_stats(&self) -> Option<SettleStats> {
+    match &self.form {
+      Form::Bits { start, words } => {
+        let (runs, count, first, last, first_word, last_word) = bits_stats(*start, words)?;
+        Some(SettleStats {
+          runs,
+          count,
+          first,
+          last,
+          bits_trim: Some((first_word, last_word)),
+        })
+      }
+      _ => {
+        let (runs, count, first, last) = self.stats()?;
+        Some(SettleStats {
+          runs,
+          count,
+          first,
+          last,
+          bits_trim: None,
+        })
+      }
+    }
+  }
+
+  /// The set's runs, its positions, its first and its last position; none when empty. Each form's own way, a word at a
+  /// time for a bit table (gate r870: a clone's derivation spent most of its 100 s settling sets position by position).
+  fn stats(&self) -> Option<(u64, u64, u64, u64)> {
+    match &self.form {
+      Form::Runs(runs) => {
+        let first = runs.first()?.0;
+        let last = runs.last()?.1.saturating_sub(1);
+        let count = runs.iter().fold(0_u64, |count, run| {
+          count.saturating_add(run.1.saturating_sub(run.0))
+        });
+        Some((crate::to_u64(runs.len()), count, first, last))
+      }
+      Form::List(list) => {
+        let (first, last) = (*list.first()?, *list.last()?);
+        let breaks = list
+          .windows(2)
+          .filter(|pair| matches!(pair, [left, right] if right.saturating_sub(*left) > 1))
+          .count();
+        Some((
+          crate::to_u64(breaks).saturating_add(1),
+          crate::to_u64(list.len()),
+          first,
+          last,
+        ))
+      }
+      Form::Bits { start, words } => {
+        let (runs, count, first, last, ..) = bits_stats(*start, words)?;
+        Some((runs, count, first, last))
+      }
+    }
+  }
+
+  /// The set's first position and the position past its last; none when empty.
+  fn bounds(&self) -> Option<(u64, u64)> {
+    match &self.form {
+      Form::Runs(runs) => Some((runs.first()?.0, runs.last()?.1)),
+      Form::List(list) => Some((*list.first()?, list.last()?.saturating_add(1))),
+      Form::Bits { .. } => self
+        .stats()
+        .map(|(_, _, first, last)| (first, last.saturating_add(1))),
+    }
+  }
+
+  /// The set as a bit table of `len` words from `start` (a word's first position), a word at a time where it is runs or
+  /// a table, positions outside the table left out.
+  fn table(&self, start: u64, len: usize) -> Vec<u64> {
+    let mut words = vec![0_u64; len];
+    match &self.form {
+      Form::Runs(runs) => {
+        for run in runs {
+          fill(&mut words, start, *run);
+        }
+      }
+      Form::List(list) => {
+        for position in list {
+          fill(&mut words, start, (*position, position.saturating_add(1)));
+        }
+      }
+      Form::Bits {
+        start: from,
+        words: theirs,
+      } => {
+        // Both tables begin at a word's first position, so a word of one is a word of the other.
+        let shift = |position: u64| crate::to_u64(usize::MAX).min(position / WORD_BITS);
+        for (at, word) in theirs.iter().enumerate() {
+          let Some(target) = shift(*from)
+            .checked_add(crate::to_u64(at))
+            .and_then(|at| at.checked_sub(shift(start)))
+            .and_then(|at| usize::try_from(at).ok())
+          else {
+            continue;
+          };
+          if let Some(slot) = words.get_mut(target) {
+            *slot = *word;
+          }
+        }
+      }
+    }
+    words
+  }
+
+  /// This set and `other` combined a word at a time by `op` over the positions `[from, to)` (both sets read as bit
+  /// tables there), in its cheapest form.
+  fn combined(
+    &self,
+    other: &Positions,
+    (from, to): (u64, u64),
+    op: impl Fn(u64, u64) -> u64,
+  ) -> Positions {
+    if to <= from {
+      return Positions::new();
+    }
+    let start = from.saturating_sub(from % WORD_BITS);
+    let len = to
+      .saturating_sub(1)
+      .saturating_sub(start)
+      .checked_div(WORD_BITS)
+      .unwrap_or(0)
+      .saturating_add(1);
+    let len = usize::try_from(len).unwrap_or(0);
+    let (mine, theirs) = (self.table(start, len), other.table(start, len));
+    let words = mine
+      .iter()
+      .zip(&theirs)
+      .map(|(mine, theirs)| op(*mine, *theirs))
+      .collect();
+    Positions::of_bits(start, words)
+  }
+
+  /// Whether this set or `other` is a bit table: their union, intersection and difference are then taken a word at a
+  /// time (gate r870: position by position, a clone's derivation over git/git's 1,027 refs took about 100 s).
+  fn either_bits(&self, other: &Positions) -> bool {
+    matches!(self.form, Form::Bits { .. }) || matches!(other.form, Form::Bits { .. })
   }
 
   /// Whether the set holds `position`.
@@ -209,21 +349,11 @@ impl Positions {
     }
   }
 
-  /// The union of this set and `other`: word-wise bitwise OR when both are bit tables, else the
-  /// two sets' runs merged in one pass over both.
+  /// The union of this set and `other`: the two sets' runs merged in one pass over both, or word-wise bitwise OR when
+  /// either is a bit table.
   pub fn union(&self, other: &Positions) -> Positions {
-    if let (
-      Form::Bits {
-        start: s1,
-        words: w1,
-      },
-      Form::Bits {
-        start: s2,
-        words: w2,
-      },
-    ) = (&self.form, &other.form)
-    {
-      return bits_union((*s1, w1), (*s2, w2));
+    if self.either_bits(other) {
+      return self.union_with_bits(other);
     }
     let mut runs: Vec<(u64, u64)> = Vec::new();
     let (mut mine, mut theirs) = (self.runs_iter().peekable(), other.runs_iter().peekable());
@@ -241,6 +371,35 @@ impl Positions {
       }
     }
     Positions::of_runs(runs)
+  }
+
+  /// Word-wise union where at least one side is a bit table: single-buffer when both are tables, else word OR over
+  /// their combined span, settled when one side is empty (r870).
+  fn union_with_bits(&self, other: &Positions) -> Positions {
+    if let (
+      Form::Bits {
+        start: s1,
+        words: w1,
+      },
+      Form::Bits {
+        start: s2,
+        words: w2,
+      },
+    ) = (&self.form, &other.form)
+    {
+      return bits_union((*s1, w1), (*s2, w2));
+    }
+    match (self.bounds(), other.bounds()) {
+      (Some(mine), Some(theirs)) => self.combined(
+        other,
+        (mine.0.min(theirs.0), mine.1.max(theirs.1)),
+        |mine, theirs| mine | theirs,
+      ),
+      // The one side that holds anything, in its cheapest form: a table kept as it came can cost more than its
+      // positions do (r870's property test: a 3-word table of two positions, 24 bytes against a list's 16).
+      (Some(_), None) => self.settled(),
+      (None, _) => other.settled(),
+    }
   }
 
   /// The positions held.
@@ -269,7 +428,10 @@ impl Positions {
   pub fn runs(&self) -> usize {
     match &self.form {
       Form::Runs(runs) => runs.len(),
-      _ => self.runs_iter().count(),
+      Form::Bits { .. } => self
+        .stats()
+        .map_or(0, |(runs, ..)| usize::try_from(runs).unwrap_or(usize::MAX)),
+      Form::List(_) => self.runs_iter().count(),
     }
   }
 
@@ -277,7 +439,9 @@ impl Positions {
   pub(crate) fn run_pairs(&self) -> Cow<'_, [(u64, u64)]> {
     match &self.form {
       Form::Runs(runs) => Cow::Borrowed(runs),
-      _ => Cow::Owned(self.runs_iter().collect()),
+      // A table's runs read a word at a time (gate r870: a derived value's put read them position by position).
+      Form::Bits { start, words } => Cow::Owned(runs_of_bits(*start, words)),
+      Form::List(_) => Cow::Owned(self.runs_iter().collect()),
     }
   }
 
@@ -373,21 +537,11 @@ impl Positions {
     }
   }
 
-  /// The positions both this set and `other` hold (A-639): word-wise bitwise AND when both are bit
-  /// tables, else each run of one met with the runs of the other it overlaps in one pass over both.
+  /// The positions both this set and `other` hold (A-639): word-wise bitwise AND when either is a
+  /// bit table, else each run of one met with the runs of the other it overlaps in one pass over both.
   pub fn intersection(&self, other: &Positions) -> Positions {
-    if let (
-      Form::Bits {
-        start: s1,
-        words: w1,
-      },
-      Form::Bits {
-        start: s2,
-        words: w2,
-      },
-    ) = (&self.form, &other.form)
-    {
-      return bits_intersection((*s1, w1), (*s2, w2));
+    if self.either_bits(other) {
+      return self.intersection_with_bits(other);
     }
     let mut runs: Vec<(u64, u64)> = Vec::new();
     let (mut mine, mut theirs) = (self.runs_iter().peekable(), other.runs_iter().peekable());
@@ -405,9 +559,8 @@ impl Positions {
     Positions::of_runs(runs)
   }
 
-  /// The positions this set holds and `other` does not (A-639): word-wise bitwise AND-NOT when
-  /// both are bit tables, else each run cut by the runs of `other` it overlaps in one pass.
-  pub fn difference(&self, other: &Positions) -> Positions {
+  /// Word-wise intersection where at least one side is a bit table.
+  fn intersection_with_bits(&self, other: &Positions) -> Positions {
     if let (
       Form::Bits {
         start: s1,
@@ -419,7 +572,23 @@ impl Positions {
       },
     ) = (&self.form, &other.form)
     {
-      return bits_difference((*s1, w1), (*s2, w2));
+      return bits_intersection((*s1, w1), (*s2, w2));
+    }
+    match (self.bounds(), other.bounds()) {
+      (Some(mine), Some(theirs)) => self.combined(
+        other,
+        (mine.0.max(theirs.0), mine.1.min(theirs.1)),
+        |mine, theirs| mine & theirs,
+      ),
+      _ => Positions::new(),
+    }
+  }
+
+  /// The positions this set holds and `other` does not (A-639): word-wise bitwise AND-NOT when
+  /// either is a bit table, else each run cut by the runs of `other` it overlaps in one pass.
+  pub fn difference(&self, other: &Positions) -> Positions {
+    if self.either_bits(other) {
+      return self.difference_with_bits(other);
     }
     let mut runs: Vec<(u64, u64)> = Vec::new();
     let mut cuts = other.runs_iter().peekable();
@@ -444,6 +613,27 @@ impl Positions {
       }
     }
     Positions::of_runs(runs)
+  }
+
+  /// Word-wise difference `self \ other` where at least one side is a bit table.
+  fn difference_with_bits(&self, other: &Positions) -> Positions {
+    if let (
+      Form::Bits {
+        start: s1,
+        words: w1,
+      },
+      Form::Bits {
+        start: s2,
+        words: w2,
+      },
+    ) = (&self.form, &other.form)
+    {
+      return bits_difference((*s1, w1), (*s2, w2));
+    }
+    match self.bounds() {
+      Some(mine) => self.combined(other, mine, |mine, theirs| mine & !theirs),
+      None => Positions::new(),
+    }
   }
 
   /// Whether `other` holds every position this set holds (A-639), zero-allocation when both are
@@ -576,6 +766,94 @@ fn insert_run(runs: &mut Vec<(u64, u64)>, position: u64) -> bool {
     _ => runs.insert(after, (position, end)),
   }
   true
+}
+
+/// The bits `low..=high` of a word set, the rest clear (`high` at most the word's last bit).
+fn mask(low: u64, high: u64) -> u64 {
+  let below_high = u64::MAX
+    .checked_shr(
+      u32::try_from(WORD_BITS.saturating_sub(1).saturating_sub(high)).unwrap_or(u32::MAX),
+    )
+    .unwrap_or(0);
+  let from_low = u64::MAX
+    .checked_shl(u32::try_from(low).unwrap_or(u32::MAX))
+    .unwrap_or(0);
+  below_high & from_low
+}
+
+/// Sets the positions `[from, to)` in the bit table `words` from `start` (a word's first position), filling whole
+/// middle words with `u64::MAX`; positions outside the table are left out.
+fn fill(words: &mut [u64], start: u64, (from, to): (u64, u64)) {
+  let past = start.saturating_add(crate::to_u64(words.len()).saturating_mul(WORD_BITS));
+  let (from, to) = (from.max(start), to.min(past));
+  if to <= from {
+    return;
+  }
+  let (first, last) = (
+    from.saturating_sub(start),
+    to.saturating_sub(1).saturating_sub(start),
+  );
+  let (Ok(w_lo), Ok(w_hi)) = (
+    usize::try_from(first / WORD_BITS),
+    usize::try_from(last / WORD_BITS),
+  ) else {
+    return;
+  };
+  let (low, high) = (first % WORD_BITS, last % WORD_BITS);
+  if w_lo == w_hi {
+    if let Some(word) = words.get_mut(w_lo) {
+      *word |= mask(low, high);
+    }
+    return;
+  }
+  if let Some(word) = words.get_mut(w_lo) {
+    *word |= mask(low, WORD_BITS.saturating_sub(1));
+  }
+  if let Some(mid) = words.get_mut(w_lo.saturating_add(1)..w_hi) {
+    mid.fill(u64::MAX);
+  }
+  if let Some(word) = words.get_mut(w_hi) {
+    *word |= mask(0, high);
+  }
+}
+
+/// The runs `[start, end)` of the bit table `words` from `start`, ascending, found a word at a time by counting each
+/// stretch of ones and of zeros.
+fn runs_of_bits(start: u64, words: &[u64]) -> Vec<(u64, u64)> {
+  let mut runs: Vec<(u64, u64)> = Vec::new();
+  let mut open: Option<u64> = None;
+  for (at, word) in words.iter().enumerate() {
+    let base = start.saturating_add(crate::to_u64(at).saturating_mul(WORD_BITS));
+    let mut bit = 0_u64;
+    while bit < WORD_BITS {
+      let rest = word
+        .checked_shr(u32::try_from(bit).unwrap_or(u32::MAX))
+        .unwrap_or(0);
+      match open {
+        Some(from) => {
+          bit = bit
+            .saturating_add(u64::from(rest.trailing_ones()))
+            .min(WORD_BITS);
+          if bit < WORD_BITS {
+            runs.push((from, base.saturating_add(bit)));
+            open = None;
+          }
+        }
+        None if rest == 0 => break,
+        None => {
+          bit = bit.saturating_add(u64::from(rest.trailing_zeros()));
+          open = Some(base.saturating_add(bit));
+        }
+      }
+    }
+  }
+  if let Some(from) = open {
+    runs.push((
+      from,
+      start.saturating_add(crate::to_u64(words.len()).saturating_mul(WORD_BITS)),
+    ));
+  }
+  runs
 }
 
 /// Whether the bit table of `words` from `start` holds `position`.
@@ -743,39 +1021,18 @@ fn bits_stats(start: u64, words: &[u64]) -> Option<(u64, u64, u64, u64, usize, u
   ))
 }
 
-/// Sets every bit in `runs` into `words` anchored at `start`, filling whole words with `u64::MAX`.
-fn fill_bits_from_runs(start: u64, words: &mut [u64], runs: impl Iterator<Item = (u64, u64)>) {
-  for (run_start, run_end) in runs {
-    if run_end <= run_start {
-      continue;
-    }
-    let lo = run_start.saturating_sub(start);
-    let hi = run_end.saturating_sub(start).saturating_sub(1);
-    let Ok(w_lo) = usize::try_from(lo / WORD_BITS) else {
-      continue;
-    };
-    let Ok(w_hi) = usize::try_from(hi / WORD_BITS) else {
-      continue;
-    };
-    let b_lo = (lo % WORD_BITS) as u32;
-    let b_hi = (hi % WORD_BITS) as u32;
-    let lo_mask = u64::MAX << b_lo;
-    let hi_mask = u64::MAX >> (u64::BITS.saturating_sub(1).saturating_sub(b_hi));
-    if w_lo == w_hi {
-      if let Some(word) = words.get_mut(w_lo) {
-        *word |= lo_mask & hi_mask;
-      }
-      continue;
-    }
-    if let Some(word) = words.get_mut(w_lo) {
-      *word |= lo_mask;
-    }
-    if let Some(mid) = words.get_mut(w_lo.saturating_add(1)..w_hi) {
-      mid.fill(u64::MAX);
-    }
-    if let Some(word) = words.get_mut(w_hi) {
-      *word |= hi_mask;
-    }
+/// Trims leading and trailing zero words from `(start, words)` in place without allocating.
+fn trim_bits_in_place(
+  start: &mut u64,
+  words: &mut Vec<u64>,
+  (first_word, last_word): (usize, usize),
+) {
+  if last_word < words.len() {
+    words.truncate(last_word);
+  }
+  if first_word > 0 {
+    words.drain(..first_word);
+    *start = start.saturating_add(crate::to_u64(first_word).saturating_mul(WORD_BITS));
   }
 }
 
@@ -946,6 +1203,85 @@ mod tests {
     }
   }
 
+  /// `model` as a bit table from the word holding its first position to the word holding its last, kept a table
+  /// whatever would cost least: what the word-wise paths read.
+  fn as_table(model: &BTreeSet<u64>) -> Positions {
+    let first = model.first().copied().unwrap_or(0);
+    let start = first - first % super::WORD_BITS;
+    let end = model.last().map_or(start, |last| last + 1);
+    let mut words = vec![0_u64; usize::try_from((end - start).div_ceil(super::WORD_BITS)).unwrap()];
+    for position in model {
+      let offset = position - start;
+      words[usize::try_from(offset / super::WORD_BITS).unwrap()] |=
+        1u64 << (offset % super::WORD_BITS);
+    }
+    Positions {
+      form: super::Form::Bits { start, words },
+    }
+  }
+
+  /// The runs `[start, end)` an ordered set makes.
+  fn runs_of(model: &BTreeSet<u64>) -> Vec<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for position in model {
+      match runs.last_mut() {
+        Some(last) if last.1 == *position => last.1 += 1,
+        _ => runs.push((*position, position + 1)),
+      }
+    }
+    runs
+  }
+
+  proptest! {
+    #![proptest_config(slates_test_seeds::seeded(proptest::test_runner::Config::default(), include_str!("positions.proptest-regressions")).unwrap())]
+
+    /// Gate r870 (main 01a20182, 2026-11-24: a clone of git/git spent about 100 s before its first pack byte in its
+    /// derivation's set work, position by position). Do: draw two sets over a few hundred words, runs and scattered
+    /// positions alike, each from a drawn offset (so neither begins at the other's word) and kept as a bit table, and the
+    /// second also as its runs; take their union, intersection and difference (table with table, table with runs),
+    /// settle each, and read the first's runs. Expect: everything the ordered sets beside them answer, each result's runs
+    /// the model's runs, and each within its bound.
+    #[test]
+    fn r870_bit_tables_combined_a_word_at_a_time_are_the_sets_they_make(
+      left in proptest::collection::vec((0u64..3, 1u64..200, 1u64..90), 0..80),
+      right in proptest::collection::vec((0u64..3, 1u64..200, 1u64..90), 0..80),
+      left_from in 0u64..300,
+      right_from in 0u64..300,
+    ) {
+      let model = |steps: &[(u64, u64, u64)], from: u64| {
+        let mut at = from;
+        let mut set = BTreeSet::new();
+        for (kind, gap, run) in steps {
+          at += gap;
+          let length = if *kind == 0 { *run } else { 1 };
+          set.extend(at..at + length);
+          at += length;
+        }
+        set
+      };
+      let (model_mine, model_theirs) = (model(&left, left_from), model(&right, right_from));
+      let mine = as_table(&model_mine);
+      let theirs_table = as_table(&model_theirs);
+      let theirs_runs = Positions::of_runs(runs_of(&model_theirs));
+      prop_assert_eq!(mine.run_pairs().into_owned(), runs_of(&model_mine));
+      prop_assert_eq!(mine.len(), crate::to_u64(model_mine.len()));
+      prop_assert_eq!(mine.runs(), runs_of(&model_mine).len());
+      for theirs in [&theirs_table, &theirs_runs] {
+        let checks = [
+          (mine.union(theirs), model_mine.union(&model_theirs).copied().collect::<BTreeSet<_>>()),
+          (mine.intersection(theirs), model_mine.intersection(&model_theirs).copied().collect()),
+          (mine.difference(theirs), model_mine.difference(&model_theirs).copied().collect()),
+          (theirs.difference(&mine), model_theirs.difference(&model_mine).copied().collect()),
+        ];
+        for (got, want) in checks {
+          prop_assert_eq!(got.iter().collect::<BTreeSet<_>>(), want.clone());
+          prop_assert_eq!(got.run_pairs().into_owned(), runs_of(&want));
+          prop_assert!(within_bound(&got), "{:?}: {} bytes", got, got.bytes());
+        }
+      }
+    }
+  }
+
   /// The set `drawn` makes, built by inserts in the order drawn (a walk's way) or whole (`of`).
   fn built(drawn: &[u64], by_insert: bool) -> Positions {
     if !by_insert {
@@ -962,6 +1298,24 @@ mod tests {
   /// per-object handle it replaced) and no more than 16 a run.
   fn within_bound(set: &Positions) -> bool {
     set.bytes() <= 8 * set.len().max(1) && set.bytes() <= 16 * crate::to_u64(set.runs()).max(1)
+  }
+
+  /// r870's property test's minimal failure (found 2026-11-25): a set kept as a bit table of two positions three words
+  /// apart (24 bytes, where their list is 16), combined with an empty set. Expect: the union and the difference, either
+  /// way round, the two positions in their cheapest form, within the bound. Red before: the union kept the table as it
+  /// came (`Bits { start: 0, words: [131072, 0, 1] }`, 24 bytes).
+  #[test]
+  fn r870_a_table_combined_with_nothing_comes_back_in_its_cheapest_form() {
+    let table = as_table(&BTreeSet::from([17, 128]));
+    let empty = Positions::new();
+    for got in [
+      table.union(&empty),
+      empty.union(&table),
+      table.difference(&empty),
+    ] {
+      assert_eq!(got.iter().collect::<Vec<_>>(), [17, 128]);
+      assert!(within_bound(&got), "{got:?}: {} bytes", got.bytes());
+    }
   }
 
   proptest! {

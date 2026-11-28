@@ -386,9 +386,7 @@ pub(crate) fn relieve(
   let kept: Vec<((u64, usize), u64)> = {
     let stores = &state.vcs_stores;
     match (stores.content.as_ref(), stores.entries.get(&id)) {
-      (Some(content), Some(super::RepositoryStore::Git(store))) => {
-        store.repository.kept_fragments(content)
-      }
+      (Some(_), Some(super::RepositoryStore::Git(store))) => store.repository.kept_fragments(),
       _ => return 0,
     }
   };

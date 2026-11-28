@@ -47,6 +47,9 @@ const HELD_TAG: &str = "LONE-DAEMON-HELD";
 const END_WORDS: &str = "so the watchdog ends the daemon's process";
 const VERDICT_LATE_WORDS: &str = "the verdict came ";
 const LATE_WORDS: &str = "the watchdog's looks ran at most ";
+/// Format: the words of the end line right before the instant the watchdog judged the shard stuck, on the host's
+/// monotonic clock.
+const JUDGED_AT_WORDS: &str = "judged at monotonic ";
 /// Format: the held line's word for the hold's time on the host's monotonic clock.
 const AT_WORD: &str = "at_ns=";
 /// Shape: the probe budget of the quick profile (milliseconds).
@@ -74,6 +77,12 @@ enum Hold {
   /// Not held: the role holds this process's standard error for [`STALL_FOR`] while each shard writes a log line
   /// ([`stall_the_log`]).
   LogStalled,
+  /// As [`Hold::Wedged`], with a thread of the role holding standard error's lock for good from just before the wedge
+  /// ([`hold_the_log_for_good`]): a writer starved while it held the lock, or one blocked in a write to a full pipe.
+  WedgedLogHeld,
+  /// As [`Hold::Wedged`], with every new thread of the role's process refused from just after the wedge
+  /// ([`refuse_new_threads`], Linux): a machine on which no thread of the end's own could start or be scheduled in time.
+  WedgedNoThreads,
 }
 
 impl Hold {
@@ -83,6 +92,8 @@ impl Hold {
       Hold::Spinning => "spinning",
       Hold::Starved => "starved",
       Hold::LogStalled => "log-stalled",
+      Hold::WedgedLogHeld => "wedged-log-held",
+      Hold::WedgedNoThreads => "wedged-no-threads",
     }
   }
 
@@ -92,6 +103,8 @@ impl Hold {
       "spinning" => Hold::Spinning,
       "starved" => Hold::Starved,
       "log-stalled" => Hold::LogStalled,
+      "wedged-log-held" => Hold::WedgedLogHeld,
+      "wedged-no-threads" => Hold::WedgedNoThreads,
       other => panic!("no hold named {other:?}"),
     }
   }
@@ -166,7 +179,7 @@ fn hold_for_good(daemon: &Daemon, index: usize, hold: Hold) {
         std::sync::atomic::Ordering::Release,
       );
       match hold {
-        Hold::Wedged => {
+        Hold::Wedged | Hold::WedgedLogHeld | Hold::WedgedNoThreads => {
           let _ = std::io::Read::read_exact(&mut never, &mut byte);
         }
         Hold::Spinning => loop {
@@ -182,7 +195,11 @@ fn hold_for_good(daemon: &Daemon, index: usize, hold: Hold) {
   loop {
     let at = HELD_AT_NS.load(std::sync::atomic::Ordering::Acquire);
     if at != 0 {
-      println!("{HELD_TAG} shard={index} {} {AT_WORD}{at}", hold.word());
+      let refused = hold == Hold::WedgedNoThreads && refuse_new_threads();
+      println!(
+        "{HELD_TAG} shard={index} {} {AT_WORD}{at} {THREADS_REFUSED_WORD}{refused}",
+        hold.word()
+      );
       return;
     }
     pause(STEP_PAUSE);
@@ -232,6 +249,9 @@ fn a_lone_daemon_role() {
   let mut line = String::new();
   std::io::stdin().read_line(&mut line).unwrap();
   let client_id: u32 = line.trim().parse().unwrap();
+  if hold == Hold::WedgedLogHeld {
+    hold_the_log_for_good();
+  }
   hold_for_good(&daemon, serving(&daemon, client_id), hold);
   loop {
     std::thread::park();
@@ -272,6 +292,46 @@ fn stall_the_log(daemon: &Daemon) {
   }
   holder.join().unwrap();
   println!("{STALL_OVER_TAG}");
+}
+
+/// Format: the held line's word before whether the role's new threads are refused ([`Hold::WedgedNoThreads`]).
+const THREADS_REFUSED_WORD: &str = "threads_refused=";
+
+/// Refuses every new thread of this process from now on: the soft `RLIMIT_NPROC` lowered to the threads it runs now,
+/// which Linux counts with every other thread of the user's. Whether a thread started next was refused: a privileged
+/// process (root, or `CAP_SYS_RESOURCE`) is held to no such limit.
+#[cfg(target_os = "linux")]
+fn refuse_new_threads() -> bool {
+  use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+  let own = std::fs::read_dir("/proc/self/task").unwrap().count();
+  let limit = getrlimit(Resource::Nproc);
+  let lowered = Rlimit {
+    current: Some(u64::try_from(own).unwrap()),
+    maximum: limit.maximum,
+  };
+  setrlimit(Resource::Nproc, lowered).unwrap();
+  std::thread::Builder::new().spawn(|| {}).is_err()
+}
+
+/// [`refuse_new_threads`] where no per-process limit on threads exists: none refused.
+#[cfg(not(target_os = "linux"))]
+fn refuse_new_threads() -> bool {
+  false
+}
+
+/// Holds this process's standard error lock from a thread of its own until the process ends, once it is taken: every
+/// line written through the lock waits from then on, as behind a writer starved while it held the lock or one blocked
+/// in a write to a pipe nobody drains.
+fn hold_the_log_for_good() {
+  let (taken, locked) = channel();
+  std::thread::spawn(move || {
+    let _held = std::io::stderr().lock();
+    taken.send(()).unwrap();
+    loop {
+      std::thread::park();
+    }
+  });
+  locked.recv().unwrap();
 }
 
 /// Shape: the nice value the starved role takes, the lowest priority a process may give itself.
@@ -538,6 +598,40 @@ fn said_so_far(stderr: &Receiver<(u64, String)>) -> String {
   said.get(from..).unwrap_or_default().join("\n")
 }
 
+/// The rule's two halves for a stuck shard (A-232 step 5): the watchdog judged it within `rule` (`W + B + L`) of the
+/// wedge at `t0_ns`, by the verdict's own instant, which the end line names (`judged at monotonic N ns`); and the line
+/// was read within a beat of that verdict, the beat the watchdog writes its end line within (`end_process`), what is left
+/// being the line's way through the pipe to this test's reader. Until 2026-11-27 the read instant was held to the rule
+/// alone, and the TSan lane read a wedged-log-held verdict 0.63 ms past it (diag CI 7, run 46004209050): the rule names
+/// the verdict, not the line's delivery.
+fn assert_the_verdict_and_its_line(
+  name: &str,
+  line: &str,
+  (t0_ns, line_read_ns): (u64, u64),
+  rule: Duration,
+) {
+  let judged_at_ns: u64 = line
+    .split(JUDGED_AT_WORDS)
+    .nth(1)
+    .and_then(|rest| rest.split(' ').next())
+    .and_then(|number| number.parse().ok())
+    .unwrap_or_else(|| panic!("{name}: the end line names when the shard was judged: {line}"));
+  let judged_after = Duration::from_nanos(judged_at_ns.saturating_sub(t0_ns));
+  let read_after_verdict = Duration::from_nanos(line_read_ns.saturating_sub(judged_at_ns));
+  println!(
+    "A232-UNSUPERVISED {name}: judged {judged_after:?} after t0 against W + B + L = {rule:?}; the end line read \
+     {read_after_verdict:?} after the verdict, against a beat {BEAT:?}"
+  );
+  assert!(
+    judged_after <= rule,
+    "{name}: the watchdog judged the shard {judged_after:?} after the wedge, past the rule's W + B + L = {rule:?}"
+  );
+  assert!(
+    read_after_verdict <= BEAT,
+    "{name}: the end line was read {read_after_verdict:?} after its verdict, past the beat it is written within"
+  );
+}
+
 /// What the watchdog's end line names, from everything the child said on standard error: the verdict's lateness, the
 /// looks' lateness, when the parent read the line (the host's monotonic clock), and the line.
 fn end_line(stderr: &Receiver<(u64, String)>) -> Option<(Duration, Duration, u64, String)> {
@@ -598,6 +692,36 @@ fn judged_by(line: &str) -> Duration {
   Duration::from_millis(ms)
 }
 
+/// Format: the end line's words naming the thread that started the daemon: the role's, which libtest names after its
+/// test.
+const STARTED_ON_WORDS: &str = "the daemon was started on thread a_lone_daemon_role";
+/// Format: the end line's words after its window's major page faults, where the platform counts them.
+#[cfg(unix)]
+const FAULTS_WORDS: &str = " major page faults over its window (ru_majflt)";
+/// Format: the end line's words where the platform counts no major page faults.
+#[cfg(not(unix))]
+const FAULTS_WORDS: &str = "major page faults not counted on this platform (no ru_majflt)";
+
+/// Main's ruling of 2026-11-26 (an exit 4's line must name what it can): the end line `line` names the thread that
+/// started the daemon and the major page faults over the stuck shard's window, a number of them where the platform
+/// counts them.
+fn assert_names_its_start_and_faults(name: &str, line: &str) {
+  assert!(
+    line.contains(STARTED_ON_WORDS),
+    "{name}: the end line names the thread that started the daemon: {line}"
+  );
+  let faults = line
+    .split(FAULTS_WORDS)
+    .next()
+    .filter(|_| line.contains(FAULTS_WORDS));
+  #[cfg(unix)]
+  let faults = faults.and_then(|before| before.rsplit(' ').next()?.parse::<u64>().ok());
+  assert!(
+    faults.is_some(),
+    "{name}: the end line names its window's major page faults: {line}"
+  );
+}
+
 /// One lone daemon held `hold` with a call outstanding: the daemon must end itself within the rule's bound, with the
 /// failed exit code, and the call must end `DaemonGone`.
 ///
@@ -628,7 +752,15 @@ fn a_lone_daemons_stuck_shard_ends_it(name: &str, hold: Hold) {
   let stdin = daemon.stdin.as_mut().unwrap();
   writeln!(stdin, "{}", client.client_id()).unwrap();
   stdin.flush().unwrap();
-  let t0_ns = held_at_ns(&await_tag(&daemon.stdout, HELD_TAG));
+  let held = await_tag(&daemon.stdout, HELD_TAG);
+  if hold == Hold::WedgedNoThreads && !held.contains(&format!("{THREADS_REFUSED_WORD}true")) {
+    println!(
+      "SKIPPED {name}: this process's new threads could not be refused (a privileged process, or a platform with no \
+       per-process thread limit): {held}"
+    );
+    return;
+  }
+  let t0_ns = held_at_ns(&held);
   let held_at = Instant::now();
   let mut driver = Driver::new(&client);
   let ticket = driver
@@ -658,6 +790,7 @@ fn a_lone_daemons_stuck_shard_ends_it(name: &str, hold: Hold) {
   let gone_ns = ended
     .gone_at_ns
     .unwrap_or_else(|| panic!("{name}: the client's liveness never answered the daemon gone"));
+  assert_names_its_start_and_faults(name, &line);
   let window = judged_by(&line);
   assert!(
     window >= WINDOW,
@@ -690,10 +823,9 @@ fn a_lone_daemons_stuck_shard_ends_it(name: &str, hold: Hold) {
     "{name}: the watchdog's exit code"
   );
   match hold {
-    Hold::Wedged => assert!(
-      line_after <= rule,
-      "{name}: the watchdog's verdict was read {line_after:?} after the wedge, past the rule's W + B + L = {rule:?}"
-    ),
+    Hold::Wedged | Hold::WedgedLogHeld | Hold::WedgedNoThreads => {
+      assert_the_verdict_and_its_line(name, &line, (t0_ns, line_read_ns), rule);
+    }
     Hold::Starved | Hold::LogStalled => {
       panic!(
         "{name}: a starved daemon, or one whose log stalls, is not a stuck one; this case is not run here"
@@ -739,6 +871,28 @@ fn a_lone_daemons_wedged_shard_ends_its_process_and_the_call_ends_daemon_gone() 
 #[test]
 fn a_lone_daemons_spinning_shard_ends_its_process_and_the_call_ends_daemon_gone() {
   a_lone_daemons_stuck_shard_ends_it("spinning", Hold::Spinning);
+}
+
+/// A-232, A-305 (main's order of 2026-11-25: an exit 4 at load 21 to 27 left no verdict line, so nobody could tell
+/// which shard or task stood still). Do: as the wedged case, with a thread of the daemon's process holding standard
+/// error's lock for good from just before the wedge, as a writer starved while it held it would. Expect: the process
+/// exits with the failed exit code, and the watchdog's end line is read, naming the wedged shard, within `W + B + L` of
+/// the wedge. Red before: the end's writer took the lock, waited its beat, and the exit came without the line.
+#[test]
+fn a_lone_daemons_wedged_shard_ends_it_with_its_verdict_while_the_log_is_held() {
+  a_lone_daemons_stuck_shard_ends_it("wedged-log-held", Hold::WedgedLogHeld);
+}
+
+/// A-232, A-305 (main's ruling of 2026-11-25: at load 124 an exit 4 still came with no end line, its writer thread not
+/// scheduled within the end's beat). Do: as the wedged case, with every new thread of the daemon's process refused from
+/// just after the wedge (`RLIMIT_NPROC` lowered to its own threads; Linux, where the limit counts threads; skipped
+/// loudly where the process is privileged). Expect: the process exits with the failed exit code, and the watchdog's
+/// end line is read, naming the wedged shard, within `W + B + L` of the wedge. Red before: the end's writer thread
+/// could not be spawned, so the end skipped the line.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lone_daemons_wedged_shard_ends_it_with_its_verdict_when_no_thread_can_start() {
+  a_lone_daemons_stuck_shard_ends_it("wedged-no-threads", Hold::WedgedNoThreads);
 }
 
 /// Format: the environment variable that runs the starved case, and the words the watchdog's starved line carries.
@@ -987,3 +1141,8 @@ fn a_lone_daemon_whose_log_stalls_lives_on_and_serves() {
     "no end line: {said:?}"
   );
 }
+
+// This test binary's spawner role (A-924): a daemon it starts in process starts its spawner as this binary, which runs
+// this test alone and serves.
+#[cfg(unix)]
+slates_ipc::spawner_role!();

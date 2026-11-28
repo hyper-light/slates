@@ -6,16 +6,23 @@
 //! **A step** takes one unit: one revision, in 7.2's order (the changelog's group, the manifest log's, then each file
 //! log's), or one of the checks after them. A revision the log holds, or the push brought earlier, is passed over, as
 //! 7.2's `addgroup` passes it over. Any other is checked as verification checks it (its flags, its parents known), its
-//! text rebuilt from its delta against its base (the step [`rebuilt`]: the text before it in its group where its delta
-//! names that one, as 7.2's revision cache serves it, else the base's text read back from the fork), its node held to
-//! its text, its text read as its log's reader reads it (a changeset's manifest, a manifest's entries, a file
-//! revision's metadata block; a manifest's and a file revision's link a changeset the fork holds), and then kept: its
-//! text put into the content store once and its row appended to the fork ([`super::commit::keep_one`]). The fork holds
+//! text made from its delta against its base, its node held to its text, its text read as its log's reader reads it (a
+//! changeset's manifest, a manifest's entries, a file revision's metadata block; a manifest's and a file revision's link
+//! a changeset the fork holds), and then kept: its text put into the content store once and its row appended to the
+//! fork ([`super::commit::keep_one_prepared`]). A file revision's text is made a window a step and never whole ([`patched`]: its
+//! base read from the fork's rows a window at a time, each window made hashed, read and put as it is made; goal 93,
+//! C1 (2)); so is a manifest's ([`manifesting`]: its base read over its chain, its entries read as it streams, its row kept
+//! by [`super::manifest_row`]'s rule, the client's delta or its diff against the manifest the fork holds last, main's
+//! ruling (B')); a changeset's is rebuilt whole (the step [`rebuilt`]: the text before it in its group where its delta
+//! names that one, as 7.2's revision cache serves it, else the base's text read back from the fork). The fork holds
 //! the repository's revisions and the push's, so a later revision's parents and base are found there. After the logs,
 //! each new changeset's manifest is held to be present, then each new manifest's changed files, a manifest a step.
 //!
-//! **Bounded.** What a step holds is its revision's delta, the base's text and the rebuilt text, charged to a copy of
-//! the push's admission, since it is let go when the step ends; only the text before it is kept to the next step. What
+//! **Bounded.** What a file revision's step holds of its text is two windows, the one it makes and the one of its base
+//! it hashes, whatever the file; a manifest's, those and its diff's (a window and a line of each text and of its run),
+//! and its base's chain's deltas (`Intaken::most_text_held`, `Intaken::most_chain_held`). A changeset's step holds its
+//! delta, the base's text and the rebuilt text, charged to a copy of the push's admission, since it is let go when the
+//! step ends; only the text before it is kept to the next step (owed: changesets a window at a time). What
 //! the intake keeps across steps is per revision and fixed in size (a node, a changeset's manifest, a manifest's first
 //! parent), charged to the admission itself. The texts are kept in the content store, charged to its budget as every
 //! store's are, never held by the intake. So its working set is one revision's texts, whatever the push's size. The
@@ -121,12 +128,18 @@ pub struct Intaken {
   /// and memory are to grow with what it brings, not with the history under it): a delta base it did not hold as the
   /// text kept last. A new manifest's files are checked from the lines its delta wrote, rebuilding nothing.
   pub rebuilt: u64,
-  /// The file delta bases found in the push's cache of its own texts ([`BaseCache`]; A-767 C1, main's ruling (b2)).
-  pub base_hits: u64,
-  /// The file revisions rebuilt from the push's own deltas to make a base the cache did not hold ((b1), counted).
-  pub base_rebuilds: u64,
-  /// The file delta bases read from the node's changeset store between steps: a revision landed before the push.
+  /// The most delta bytes of a manifest base's chain loaded while it was read (goal 93, C1 (2), main's ruling (B)): at
+  /// most the base's own length, A-729's chain bound.
+  pub most_chain_held: u64,
+  /// The bytes of the manifests kept whole, charged to the push's admission until it lands: those whose delta's base is
+  /// not the row before them (a merge's), or whose chain passed its bound (main's ruling (B), condition 3).
+  pub manifests_kept_whole_bytes: u64,
+  /// The file delta bases asked of the node's changeset store between steps: a revision landed before the push whose
+  /// windows were let go, brought back to be read.
   pub base_store_reads: u64,
+  /// Of those, a base asked again because its windows went again after it was brought back (main's once rule of
+  /// 2026-11-27: at most once a revision, a third ask refused).
+  pub base_store_reasked: u64,
   /// The most text bytes one step hashed and kept (A-767 C1, the push spin): a revision longer than the content
   /// store's window is taken over as many steps as it has windows ([`Pending`]), so no step's work grows with a file.
   pub longest_step_bytes: u64,
@@ -141,6 +154,21 @@ pub struct Intaken {
   /// [`Intaken::most_own_runs`]'s bound (the run a seal wrote, until the merge it made due ends; Derived in
   /// [`slates_vcs::Index::tiered_due`]).
   pub most_own_runs_in_flight: u64,
+  /// The changelog's and the manifests' texts the intake asked of the node's changeset store, their windows let go once
+  /// landed (goal 93, C1 (1)): a delta's base, or the manifest a new one is kept as a delta against.
+  pub log_texts_asked: u64,
+  /// Of a manifest's bases asked of the store over its chain's let-go link, those asked again once because a row above
+  /// the link was let go between the ask and its use (its segment landed meanwhile): asked again for that row, now
+  /// landed and in the store, once at most (main's ruling of 2026-11-27).
+  pub log_texts_reasked: u64,
+  /// The most bytes of whole text the intake held at once (goal 93, C1 (2): a revision rebuilt into one buffer, its base
+  /// read whole, the text kept last for the next delta and the push's own bases cached): what a step's working set
+  /// holds of texts, which a windowed rebuild bounds by the content store's window.
+  pub most_text_held: u64,
+  /// Of [`Intaken::log_texts_asked`], the parent manifest's read-back: the manifest the fork holds last, which a new
+  /// manifest's row is kept as a delta against (`HgIndex::append_revisions_after`), asked where it is not also the
+  /// delta's base, so what the kept form costs is told apart from what the push's own deltas cost.
+  pub previous_manifests_asked: u64,
 }
 
 /// Format: the path a `Texts` entry gives the changelog's revisions: no tracked path holds a NUL (7.2's
@@ -433,11 +461,6 @@ struct Taker {
   fork: HgIndex,
   /// The buffers a revision's text is rebuilt into ([`Spares`]; goal 93, no allocation by design).
   spares: Spares,
-  /// Whether a delta past the next one rests on the revision being taken ([`Frame::based_later`]), told by its step.
-  taking_later: bool,
-  /// Whether a delta past the next one rests on the text kept last: only such a text is kept in the cache once another
-  /// is kept, every other handed to the spares.
-  last_later: bool,
   /// The unit next.
   stage: Stage,
   /// The nodes the push brought in the log being taken, to tell a revision brought earlier from one held.
@@ -451,8 +474,15 @@ struct Taker {
   /// The file revisions the push's framing brings: the most [`Taker::awaited`] may name, since a file revision neither
   /// held nor brought is missing.
   bringing: u64,
-  /// The text kept last, and its node: the next revision's base where its delta names it.
+  /// The changeset's or manifest's text kept last, and its node: the next revision's base where its delta names it. A file
+  /// revision's base is read from the fork's rows ([`patched`]).
   last: Option<(Node, Vec<u8>)>,
+  /// Whether `self.last` is referenced by a later delta past the next revision (for batched intake).
+  last_later: bool,
+  /// Bounded cache of earlier bases referenced by later deltas during batched intake (`intake_batch`).
+  cache: BaseCache,
+  /// Stream positions of file revisions taken in the active file group (for batched intake).
+  positions: BTreeMap<Node, usize>,
   /// Next revision number for the active log, initialized once per log to avoid repeated
   /// `HgIndex::len` (`first_missing`) binary searches on multi-revision file logs.
   next_rev: Option<u32>,
@@ -465,15 +495,21 @@ struct Taker {
   path: Option<Vec<u8>>,
   /// What was brought.
   intaken: Intaken,
-  /// Each file revision the push brought in the group being taken, by node: its place in the group, from which its
-  /// text is rebuilt where a later delta names it as its base ((b1)).
-  positions: BTreeMap<Node, usize>,
-  /// The push's own file texts kept for later deltas' bases ((b2)), let go as each file group ends.
-  cache: BaseCache,
   /// A file delta's base asked of the store, and its answer.
   asked: Option<StoreAsk>,
-  /// A revision longer than one window, being taken a window a step.
+  /// The changelog's and the manifest log's texts the store gave for the unit being taken (goal 93, C1 (1): those
+  /// logs' texts let go once landed): its delta's base and, for a manifest, the one before it that its row is kept as a
+  /// delta against; two at most, given up once the unit is taken whole ([`Taker::log_texts_ready`]).
+  logs_given: Vec<(Node, Vec<u8>)>,
+  /// A changeset or manifest longer than one window, being taken a window a step.
   pending: Option<Box<Pending>>,
+  /// A file revision being taken a window a step, its text never whole ([`patched`]).
+  patched: Option<patched::Patched>,
+  /// A manifest being taken a window a step, its text never whole ([`manifesting`]).
+  manifesting: Option<manifesting::Manifesting>,
+  /// The base of the manifest begun again because a window of its chain could not be read: asked of the store at its
+  /// next begin ([`manifesting`]).
+  base_asked: Option<Node>,
   /// The merge of the fork's newest runs the size-tiered rule named, a table a step until it ends
   /// ([`Taker::merge_step`]).
   merging: Option<Merge>,
@@ -495,6 +531,9 @@ struct Cutting {
   open: Option<Open>,
   /// The segments cut and not yet taken, oldest first.
   ready: VecDeque<PushSegment>,
+  /// The revisions' contents kept so far, all told, taken or not: what a push's pins count from
+  /// ([`Intake::kept_newest`]).
+  kept_total: u64,
 }
 
 impl Cutting {
@@ -515,7 +554,10 @@ impl Cutting {
       text_bytes: 0,
       contents: Vec::new(),
     });
-    open.contents.extend(contents);
+    if let Some(contents) = contents {
+      open.contents.push(contents);
+      self.kept_total = self.kept_total.saturating_add(1);
+    }
     open.slice.end = open.slice.end.max(kept.place.end);
     match open.ranges.last_mut() {
       Some((last, _, end)) if *last == log && *end == rev => *end = rev.saturating_add(1),
@@ -648,8 +690,6 @@ struct Pending {
   writing: Option<slates_vcs::Writing>,
   /// The stage after it.
   after: Stage,
-  /// A file revision's position in its group, for a later delta's base.
-  position: Option<usize>,
 }
 
 /// The log of a [`Pending`] revision.
@@ -673,12 +713,11 @@ impl PendingLog {
   }
 }
 
-/// The push's own file texts a later delta names as its base (A-767 C1, main's ruling (b2)): of the texts kept before
-/// the one kept last, those a delta past the next one in their group rests on ([`Frame::based_later`]; goal 93: kept
-/// whole, every text a file's group brought was a buffer of its own, 1.08 copies an edit at a 160 KiB file), oldest out
-/// first, at most the room the push was admitted (derived: what one step of the push may hold, so the intake's working
-/// set is at most twice its room), let go as each file group ends and with the push, each text let go handed to the
-/// [`Spares`]. A miss is rebuilt from the push's own deltas ((b1)), the one source; the cache only saves the rebuild.
+/// The push's own texts a later delta names as its base during multi-shard batched intake (`batch`):
+/// of the texts kept before the one kept last, those a delta past the next one in their group rests
+/// on ([`Frame::based_later`]), oldest out first, at most the room the push was admitted (derived:
+/// what one step of the push may hold, so the intake's working set is at most twice its room), let go
+/// as each log ends and with the push, each text let go handed to [`Spares`].
 #[derive(Debug, Default)]
 struct BaseCache {
   /// The texts, by node.
@@ -707,13 +746,8 @@ impl BaseCache {
     self.identities.get(node).copied()
   }
 
-  /// Keeps `text` as `node`'s, letting the oldest go until it fits, each text let go handed to `spares`; a text past
-  /// the bound alone is not kept, and handed to them too.
-  fn put(&mut self, node: Node, text: Vec<u8>, spares: &mut Spares) {
-    self.put_with_identity(node, text, None, spares);
-  }
-
-  /// [`BaseCache::put`] storing an optional pre-computed BLAKE3 identity alongside `text`.
+  /// Keeps `text` as `node`'s with an optional pre-computed BLAKE3 identity, letting the oldest go
+  /// until it fits, each text let go handed to `spares`; a text past the bound alone is not kept.
   fn put_with_identity(
     &mut self,
     node: Node,
@@ -744,8 +778,8 @@ impl BaseCache {
     }
   }
 
-  /// Lets `node`'s text go, handed to `spares`, where the cache holds it (its place in the order is passed over when
-  /// the oldest are let go).
+  /// Lets `node`'s text go, handed to `spares`, where the cache holds it (its place in the order is
+  /// passed over when the oldest are let go).
   fn release(&mut self, node: &Node, spares: &mut Spares) {
     if let Some(text) = self.held.remove(node) {
       self.identities.remove(node);
@@ -764,7 +798,6 @@ impl BaseCache {
     self.bytes = 0;
   }
 }
-
 /// Shape: the most buffers [`Spares`] keeps: a step rebuilds one text, and a file group's end lets go of a few.
 const SPARES: usize = 4;
 
@@ -774,6 +807,10 @@ const SPARES: usize = 4;
 /// manifest's text once the next is kept, since no later delta rests on it; a base read whole for one step), at most
 /// [`SPARES`] of them and the cache's bound in bytes, so the intake's working set stays its step's and twice its room. A
 /// rebuild takes the largest, so a text no longer than one let go allocates nothing.
+///
+/// Beside them, the room a manifest's chain was loaded into and the readers of its text (main's churn of hg's 57k push at
+/// e51d998bf, bisected to b47217878: each manifest loaded its base's chain and began its readers anew, a revision's
+/// worth of lists a link), at most [`SPARES`] of each, so a manifest's steps allocate nothing once the push has them.
 #[derive(Debug, Default)]
 struct Spares {
   /// The buffers, each emptied.
@@ -782,6 +819,10 @@ struct Spares {
   bytes: u64,
   /// The most bytes they may hold.
   bound: u64,
+  /// Chains' rooms let go.
+  rooms: Vec<crate::push::chain_read::ChainRoom>,
+  /// Chain readers let go.
+  cursors: Vec<crate::push::chain_read::Cursor>,
 }
 
 impl Spares {
@@ -808,6 +849,32 @@ impl Spares {
         buffer
       }
       None => Vec::new(),
+    }
+  }
+
+  /// A chain's room let go, or a new one.
+  fn room(&mut self) -> crate::push::chain_read::ChainRoom {
+    self.rooms.pop().unwrap_or_default()
+  }
+
+  /// Keeps a chain's room for the next, while fewer than [`SPARES`] are kept.
+  fn give_room(&mut self, room: crate::push::chain_read::ChainRoom) {
+    if self.rooms.len() < SPARES {
+      self.rooms.push(room);
+    }
+  }
+
+  /// A chain reader let go, begun again; or a new one.
+  fn cursor(&mut self) -> crate::push::chain_read::Cursor {
+    let mut cursor = self.cursors.pop().unwrap_or_default();
+    cursor.reset();
+    cursor
+  }
+
+  /// Keeps a chain reader for the next, while fewer than [`SPARES`] are kept.
+  fn give_cursor(&mut self, cursor: crate::push::chain_read::Cursor) {
+    if self.cursors.len() < SPARES {
+      self.cursors.push(cursor);
     }
   }
 
@@ -860,6 +927,23 @@ struct StoreAsk {
   refused: Option<Refused>,
 }
 
+/// What a revision taken a window a step hands its keep ([`Taker::keep_taken`]) in place of what its whole text would
+/// tell: its bytes' or text's object kept already, its identity hashed, its whole length, a manifest row's stored fields
+/// (main's ruling (B): its client's delta, or its text whole), and what reading it found. Default for a whole text.
+#[derive(Default)]
+struct Streamed {
+  /// The object kept already: a file revision's bytes, a manifest's delta or text.
+  kept: Option<ContentId>,
+  /// Its identity, hashed as it streamed.
+  identity: Option<[u8; 32]>,
+  /// Its whole length, where the text handed is not it.
+  len: Option<u64>,
+  /// A manifest row's delta base, delta length and chain, where its content is kept already.
+  stored: Option<crate::index::Stored>,
+  /// What reading it found as it streamed.
+  read: Option<ReadAs>,
+}
+
 /// What reading a revision's text as its log's reader reads it found ([`Taker::read_of`]), noted once it is kept
 /// ([`Taker::apply_read`]).
 enum ReadAs {
@@ -879,17 +963,16 @@ enum ReadAs {
   File,
 }
 
-/// What a file delta's base came to ([`Taker::file_base`]).
-enum Based {
-  /// Its text.
-  Text(Vec<u8>),
-  /// Its text as the push's cache holds it: read there by the step ([`Taker::base_text`]), never copied out (goal 93,
-  /// C1: each base the cache held was copied whole for its step, 1.08 copies a revision of a 160 KiB file).
-  Cached,
-  /// The changegroup's bytes the rebuild needs: put them in and step again.
-  Wanted(Range<u64>),
-  /// The store is asked: answer it and step again.
-  Store,
+/// The log a text asked of the store is kept under (a file's path, or [`CHANGELOG_PATH`] or [`MANIFEST_PATH`]), as a
+/// refusal names it.
+fn log_of_path(path: &[u8]) -> LogOf {
+  if path == CHANGELOG_PATH {
+    LogOf::Changelog
+  } else if path == MANIFEST_PATH {
+    LogOf::Manifests
+  } else {
+    LogOf::File(path.to_vec())
+  }
 }
 
 impl crate::render::StoreWants for Intake {
@@ -920,7 +1003,7 @@ impl crate::render::StoreWants for Intake {
       None => {
         asked.want = None;
         asked.refused = Some(Refused::Unverified(Unverified::UnknownDeltaBase {
-          log: log_of_asked_path(&asked.path),
+          log: log_of_path(&asked.path),
           node: asked.node,
           base: asked.node,
         }));
@@ -942,7 +1025,7 @@ impl crate::render::StoreWants for Intake {
     asked.text = texts.into_iter().next();
     if asked.text.is_none() {
       asked.refused = Some(Refused::Unverified(Unverified::UnknownDeltaBase {
-        log: log_of_asked_path(&asked.path),
+        log: log_of_path(&asked.path),
         node: asked.node,
         base: asked.node,
       }));
@@ -965,16 +1048,39 @@ impl crate::render::StoreWants for Intake {
 }
 
 impl Intake {
-  /// The intake with its cache of the push's own texts bounded at `bound` bytes ((b2)): zero leaves (b1) alone, the
-  /// A/B's other arm and a test's rebuilds.
-  #[cfg(test)]
-  pub(crate) fn with_base_cache(mut self, bound: u64) -> Self {
-    self.taker.cache = BaseCache::within(bound);
-    self
-  }
-
   /// Answers the store's want from the fork's own texts, as a test's stand-in for the node's changeset store (the tests
   /// keep no store): the base the step asked for, read back from the fork's content store.
+  #[cfg(test)]
+  /// The text a step asked of the store, by its log's path and its node, if any: the tests' stand-in for the node's
+  /// changeset store reads it.
+  #[cfg(test)]
+  pub(crate) fn asked_text(&self) -> Option<(Vec<u8>, Node)> {
+    self
+      .taker
+      .asked
+      .as_ref()
+      .map(|asked| (asked.path.clone(), asked.node))
+  }
+
+  /// The tests' stand-in for the node's changeset store answering the text asked with `text`, none where it keeps none.
+  #[cfg(test)]
+  pub(crate) fn answer_text(&mut self, text: Option<Vec<u8>>) {
+    let Some(asked) = self.taker.asked.as_mut() else {
+      return;
+    };
+    asked.want = None;
+    match text {
+      Some(text) => asked.text = Some(text),
+      None => {
+        asked.refused = Some(Refused::Unverified(Unverified::UnknownDeltaBase {
+          log: log_of_path(&asked.path),
+          node: asked.node,
+          base: asked.node,
+        }));
+      }
+    }
+  }
+
   #[cfg(test)]
   pub(crate) fn answer_from_fork(&mut self, store: &ContentStore) {
     let Some(asked) = self.taker.asked.as_mut() else {
@@ -986,7 +1092,7 @@ impl Intake {
       Some(text) => asked.text = Some(text.into_owned()),
       None => {
         asked.refused = Some(Refused::Unverified(Unverified::UnknownDeltaBase {
-          log: LogOf::File(asked.path.clone()),
+          log: log_of_path(&asked.path),
           node: asked.node,
           base: asked.node,
         }));
@@ -1041,28 +1147,31 @@ impl Intake {
         awaited: BTreeSet::new(),
         bringing,
         last: None,
+        last_later: false,
+        cache: BaseCache::within(room),
+        positions: BTreeMap::new(),
         next_rev: None,
         spares: Spares::within(room),
-        taking_later: false,
-        last_later: false,
         last_identity: None,
         logged: false,
         path: None,
         intaken: Intaken::default(),
-        positions: BTreeMap::new(),
-        cache: BaseCache::within(room),
         asked: None,
+        logs_given: Vec::new(),
         pending: None,
+        patched: None,
+        manifesting: None,
+        base_asked: None,
         merging: None,
         cutting: None,
       },
     })
   }
 
-  /// The intake, its kept texts cut into segments of at least `bound` bytes of the changegroup (or `bound` resident
-  /// stored bytes) as they are taken ([`Intake::take_segment`]), never held whole (main's ruling (b1)).
+  /// The intake, its kept texts cut into segments of at least `bound` bytes of the changegroup as they are taken
+  /// ([`Intake::take_segment`]), never held whole (main's ruling (b1)).
   pub fn cutting(self, bound: u64) -> Self {
-    self.cutting_with_resident(bound, bound)
+    self.cutting_with_resident(bound, u64::MAX)
   }
 
   /// The intake, its kept texts cut into segments at `slice_bound` bytes of the changegroup or `resident_bound` bytes
@@ -1074,8 +1183,61 @@ impl Intake {
       resident_bound: resident_bound.max(1),
       open: None,
       ready: VecDeque::new(),
+      kept_total: 0,
     });
     self
+  }
+
+  /// The contents of every revision kept and not yet taken in a segment: the one being cut's, then those of the segments
+  /// cut and not taken, oldest first (goal 93: what a push pins against a landed segment's let-go, `super::pins`). Empty
+  /// where the intake cuts no segments.
+  pub fn kept_contents(&self) -> impl Iterator<Item = &FileContents> + '_ {
+    self.taker.cutting.iter().flat_map(|cutting| {
+      cutting
+        .open
+        .iter()
+        .flat_map(|open| open.contents.iter())
+        .chain(
+          cutting
+            .ready
+            .iter()
+            .flat_map(|segment| segment.contents.iter()),
+        )
+    })
+  }
+
+  /// The revisions' contents kept so far, all told, taken in a segment or not: none where the intake cuts no segments.
+  pub fn kept_total(&self) -> u64 {
+    self
+      .taker
+      .cutting
+      .as_ref()
+      .map_or(0, |cutting| cutting.kept_total)
+  }
+
+  /// The contents of the `count` revisions kept last, newest first, among those not yet taken in a segment: what a slice
+  /// kept since a pin last looked, in time of its own count (main's 57k push at 2dd25afe6: every kept revision looked at
+  /// after every slice, its CPU the push's revisions times its slices).
+  pub fn kept_newest(&self, count: u64) -> impl Iterator<Item = &FileContents> + '_ {
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    self
+      .taker
+      .cutting
+      .iter()
+      .flat_map(|cutting| {
+        cutting
+          .open
+          .iter()
+          .flat_map(|open| open.contents.iter().rev())
+          .chain(
+            cutting
+              .ready
+              .iter()
+              .rev()
+              .flat_map(|segment| segment.contents.iter().rev()),
+          )
+      })
+      .take(count)
   }
 
   /// The next segment cut, oldest first; none while the one being cut is short of its bound.
@@ -1131,6 +1293,12 @@ impl Intake {
     if taker.pending.is_some() {
       return taker.advance_pending(store, admission);
     }
+    if taker.patched.is_some() {
+      return taker.advance_patched((frame, payload), store, admission);
+    }
+    if taker.manifesting.is_some() {
+      return taker.advance_manifest((frame, payload), store, admission);
+    }
     if let Some(stepped) = taker.merge_step(store)? {
       return Ok(stepped);
     }
@@ -1145,7 +1313,6 @@ impl Intake {
           Log::Changelog,
           (store, admission),
           Stage::Manifests(0),
-          (false, false),
         )
       }
       Stage::Manifests(at) => {
@@ -1153,12 +1320,7 @@ impl Intake {
           Ok(next) => next,
           Err(wanted) => return Ok(Stepped::Wanted(wanted.range)),
         };
-        let after = Stage::Files { file: 0, at: 0 };
-        let base_flags = (
-          frame.based_later(&frame.0.manifests, at),
-          frame.last_on_base(&frame.0.manifests, at),
-        );
-        taker.take_or(next, Log::Manifest, (store, admission), after, base_flags)
+        taker.manifest_stage((frame, payload), (next, at), (store, admission))
       }
       Stage::Files { file, at } => taker.file_step((frame, payload), (file, at), store, admission),
       Stage::ManifestsPresent(at) => taker.manifest_present(at, store),
@@ -1178,7 +1340,10 @@ impl Intake {
   /// `manifests-present`, `files-present`, `done`). What a caller timing its steps reads to tell which unit a long one
   /// took.
   pub fn unit(&self) -> &'static str {
-    if self.taker.pending.is_some() {
+    if self.taker.pending.is_some()
+      || self.taker.patched.is_some()
+      || self.taker.manifesting.is_some()
+    {
       return "pending";
     }
     if self.taker.merging.is_some() {
@@ -1214,219 +1379,142 @@ impl Intake {
     {
       store.abandon_object(writing);
     }
+    // A revision taken a window a step gives back its object being put, and a manifest the base the store gave it.
+    if let Some(patched) = self.taker.patched.take() {
+      patched::give_back(store, patched);
+    }
+    if let Some(manifesting) = self.taker.manifesting.take() {
+      manifesting::give_back(store, manifesting, &mut self.taker.spares);
+    }
     self.taker.fork.release(store)
   }
 }
 
 impl Taker {
-  /// Takes `next` of `log` (`Log::Changelog` or `Log::Manifest`), or moves to `after` where its
-  /// group has no more. If a delta base or the previous manifest needed to delta-encode the first
-  /// incoming manifest was let go to the changeset store (goal 93 C1 (1)), asks the store between
-  /// steps (`Stepped::Store`).
+  /// Takes manifest `next`, at `at` of its group, a window a step ([`manifesting`]); or moves to the files where the
+  /// group has no more.
+  fn manifest_stage<S: Source + ?Sized>(
+    &mut self,
+    (frame, payload): (&Frame, &S),
+    (next, at): (Option<(Revision<'_>, Range<u64>)>, usize),
+    (store, admission): (&mut ContentStore, &mut Admission),
+  ) -> Result<Stepped, Refused> {
+    let Some((revision, place)) = next else {
+      self.enter(Stage::Files { file: 0, at: 0 });
+      return Ok(Stepped::More);
+    };
+    let after = Stage::Manifests(at.saturating_add(1));
+    if self.begin_manifest((&revision, place), (at, after), (store, admission))? {
+      self.stage = after;
+      return Ok(Stepped::More);
+    }
+    // Its first window made in this same step, so a manifest of one window is taken in one step as before.
+    self.advance_manifest((frame, payload), store, admission)
+  }
+
+  /// Takes `next` of `log`, or moves to `after` where its group has no more.
   fn take_or(
     &mut self,
     next: Option<(Revision<'_>, Range<u64>)>,
     log: Log<'_>,
     (store, admission): (&mut ContentStore, &mut Admission),
     after: Stage,
-    (based_later, last_on_base): (bool, bool),
   ) -> Result<Stepped, Refused> {
     let Some((revision, place)) = next else {
       self.enter(after);
       return Ok(Stepped::More);
-    };
-    let already = self.seen_revision(log, &revision.node, store);
-    let kept_before = already.is_some();
-    // For a non-empty manifest log, `HgIndex::append_revisions_after` needs the previous manifest's
-    // text to delta-encode the first incoming manifest. If it (or its delta base chain) was let go
-    // (`Kept::Away`) and is not in `self.last`, resolve it via the changeset store before taking.
-    if !kept_before
-      && log == Log::Manifest
-      && let Some((prev_rev, prev_node)) = self
-        .fork
-        .len(store, Log::Manifest)
-        .checked_sub(1)
-        .and_then(|prev_rev| {
-          let row = self.fork.revision(store, Log::Manifest, prev_rev)?;
-          let already_last = self.last.as_ref().is_some_and(|(n, _)| *n == row.node);
-          (!already_last
-            && self
-              .fork
-              .revision_text(store, Log::Manifest, prev_rev)
-              .is_none())
-          .then_some((prev_rev, row.node))
-        })
-    {
-      match self.resolve_stored_log_text(Log::Manifest, prev_rev, store, admission)? {
-        Some(text) => {
-          if let Some((_, old)) = self.last.replace((prev_node, text)) {
-            self.spares.give(old);
-          }
-        }
-        None => return Ok(Stepped::Store),
-      }
-    }
-    // If the incoming delta rests on a revision the fork holds whose text (or manifest delta base
-    // chain) was let go, resolve it by fetching the first let-go ancestor from the changeset store
-    // and applying any resident suffix deltas in memory.
-    let given = if !kept_before
-      && revision.base != NULL_NODE
-      && self.base_text(log, &revision, store).is_none()
-      && let Some(base_rev) = self.fork.rev(store, log, &revision.base)
-    {
-      match self.resolve_stored_log_text(log, base_rev, store, admission)? {
-        Some(text) => Some(text),
-        None => return Ok(Stepped::Store),
-      }
-    } else {
-      None
     };
     let after = match self.stage {
       Stage::Changelog(at) => Stage::Changelog(at.saturating_add(1)),
       Stage::Manifests(at) => Stage::Manifests(at.saturating_add(1)),
       other => other,
     };
+    if let Some(stepped) = self.log_texts_ready(log, &revision, store)? {
+      return Ok(stepped);
+    }
     // A revision longer than a window is taken over the steps after this one ([`Pending`]), which move the stage on.
-    self.taking_later = based_later;
-    if self.take(
-      log,
-      (&revision, place),
-      (already, given),
-      (store, admission),
-      (after, None),
-    )? {
-      if last_on_base {
-        self.cache.release(&revision.base, &mut self.spares);
-      }
+    if self.take(log, (&revision, place), None, (store, admission), after)? {
       self.stage = after;
+      self.logs_given.clear();
     }
     Ok(Stepped::More)
   }
 
-  /// Reconstructs the full text of `target_rev` in `log` (`Log::Changelog` or `Log::Manifest`)
-  /// when its windows (or a manifest delta ancestor's windows) were let go to the changeset store:
-  /// walks backwards across any resident unlanded manifest deltas until the first let-go ancestor
-  /// (which is guaranteed landed on the changeset store), fetches that ancestor via
-  /// [`Self::ask_stored_text`], and applies the resident delta suffix in memory.
-  fn resolve_stored_log_text(
+  /// Whether the texts a changelog's or a manifest's revision's step reads are at hand (goal 93, C1 (1): those logs'
+  /// texts let go once landed, main's ruling of 2026-11-23 20:53): its delta's base, and for a manifest the one the fork
+  /// holds last, which its row is kept as a delta against (`HgIndex::append_revisions_after`). One the fork holds whose
+  /// text is not at hand is asked of the node's changeset store ([`StoreAsk`] under its log's path) and the step taken
+  /// again once given, nothing taken meanwhile: `Store`; the text given is kept for the unit ([`Taker::logs_given`]).
+  /// None where the step may go on. Refused where the store gave nothing for the one asked.
+  fn log_texts_ready(
     &mut self,
     log: Log<'_>,
-    target_rev: u32,
+    revision: &Revision<'_>,
     store: &ContentStore,
-    admission: &mut Admission,
-  ) -> Result<Option<Vec<u8>>, Refused> {
-    if log == Log::Changelog {
-      let Some(row) = self.fork.changeset(store, target_rev) else {
-        return Err(
-          Unverified::UnknownDeltaBase {
-            log: LogOf::Changelog,
-            node: NULL_NODE,
-            base: NULL_NODE,
-          }
-          .into(),
-        );
-      };
-      return self.ask_stored_text(CHANGELOG_PATH, row.node, admission);
-    }
-    let mut cursor = target_rev;
-    let mut deltas: Vec<Vec<u8>> = Vec::new();
-    let base_text = loop {
-      let Some(row) = self.fork.revision(store, Log::Manifest, cursor) else {
-        return Err(
-          Unverified::UnknownDeltaBase {
-            log: LogOf::Manifests,
-            node: NULL_NODE,
-            base: NULL_NODE,
-          }
-          .into(),
-        );
-      };
-      if row.base != NONE && row.stored == 0 {
-        cursor = row.base;
-        continue;
-      }
-      if row.base == NONE && row.len == 0 {
-        break Vec::new();
-      }
-      if !store.holds_whole(&row.bytes) {
-        let Some(text) = self.ask_stored_text(MANIFEST_PATH, row.node, admission)? else {
-          return Ok(None);
-        };
-        break text;
-      }
-      let bytes_len = if row.base == NONE {
-        row.len
-      } else {
-        row.stored
-      };
-      let Some(bytes) = store.object_bytes(&row.bytes, bytes_len) else {
-        return Err(
-          Unverified::UnknownDeltaBase {
-            log: LogOf::Manifests,
-            node: row.node,
-            base: row.node,
-          }
-          .into(),
-        );
-      };
-      if row.base == NONE {
-        break bytes;
-      }
-      deltas.push(bytes);
-      cursor = row.base;
+  ) -> Result<Option<Stepped>, Refused> {
+    let path = match log {
+      Log::Changelog => CHANGELOG_PATH,
+      Log::Manifest => MANIFEST_PATH,
+      Log::File(_) => return Ok(None),
     };
-    let mut text = base_text;
-    let mut room = *admission;
-    while let Some(delta_bytes) = deltas.pop() {
-      text = delta::apply(&text, &delta_bytes, &mut room).map_err(|fault| Unverified::Delta {
-        log: LogOf::Manifests,
-        node: NULL_NODE,
-        fault,
-      })?;
+    if let Some(asked) = self.asked.take() {
+      if asked.path != path {
+        self.asked = Some(asked);
+      } else if let Some(refused) = asked.refused {
+        return Err(refused);
+      } else if let Some(text) = asked.text {
+        self.logs_given.push((asked.node, text));
+      } else {
+        self.asked = Some(asked);
+        return Ok(Some(Stepped::Store));
+      }
     }
-    Ok(Some(text))
+    if self.fork.rev(store, log, &revision.node).is_some() {
+      return Ok(None);
+    }
+    let previous = match log {
+      Log::Manifest => self
+        .fork
+        .len(store, log)
+        .checked_sub(1)
+        .and_then(|rev| self.fork.revision(store, log, rev))
+        .map(|row| row.node),
+      _ => None,
+    };
+    let wanted = [Some(revision.base), previous]
+      .into_iter()
+      .flatten()
+      .filter(|node| *node != NULL_NODE)
+      .filter(|node| !self.has_text(node))
+      .find_map(|node| {
+        let (len, at_hand) = crate::push::held::log_text_at_hand((&self.fork, store), log, &node)?;
+        (!at_hand).then_some((node, len))
+      });
+    let Some((node, most)) = wanted else {
+      return Ok(None);
+    };
+    if previous == Some(node) && revision.base != node {
+      self.intaken.previous_manifests_asked =
+        self.intaken.previous_manifests_asked.saturating_add(1);
+    }
+    self.asked = Some(StoreAsk {
+      path: path.to_vec(),
+      node,
+      want: Some(crate::render::Want::Rows {
+        logs: vec![(path.to_vec(), vec![node])],
+      }),
+      most,
+      text: None,
+      refused: None,
+    });
+    self.intaken.log_texts_asked = self.intaken.log_texts_asked.saturating_add(1);
+    Ok(Some(Stepped::Store))
   }
 
-  /// Fetches `(path, node)`'s full text from the changeset store via `self.asked`: returns
-  /// `Ok(Some(text))` once answered, `Ok(None)` when `Stepped::Store` must be returned first.
-  fn ask_stored_text(
-    &mut self,
-    path: &[u8],
-    node: Node,
-    admission: &mut Admission,
-  ) -> Result<Option<Vec<u8>>, Refused> {
-    match self.asked.take() {
-      Some(asked) if asked.node == node && asked.path == path => {
-        if let Some(refused) = asked.refused {
-          return Err(refused);
-        }
-        match asked.text {
-          Some(text) => {
-            self.intaken.base_store_reads = self.intaken.base_store_reads.saturating_add(1);
-            let mut room = *admission;
-            room.charge(to_u64(text.len()))?;
-            Ok(Some(text))
-          }
-          None => {
-            self.asked = Some(asked);
-            Ok(None)
-          }
-        }
-      }
-      _ => {
-        self.asked = Some(StoreAsk {
-          path: path.to_vec(),
-          node,
-          want: Some(crate::render::Want::Rows {
-            logs: vec![(path.to_vec(), vec![node])],
-          }),
-          most: admission.left(),
-          text: None,
-          refused: None,
-        });
-        Ok(None)
-      }
-    }
+  /// Whether the text of `node` is the one kept last or one the store gave for the unit ([`Taker::logs_given`]).
+  fn has_text(&self, node: &Node) -> bool {
+    self.last.as_ref().is_some_and(|(last, _)| last == node)
+      || self.logs_given.iter().any(|(given, _)| given == node)
   }
 
   /// One step of the file groups: a group opened (its path read, audited and kept, charged to `admission`), then its
@@ -1466,80 +1554,36 @@ impl Taker {
       });
       return Ok(Stepped::More);
     };
-    // A file delta's base other than the text kept last: rebuilt from the push's own deltas, read from its cache, or
-    // read from the store between steps for a revision landed before the push (A-767 C1).
-    let already = self.seen_revision(Log::File(&path), &revision.node, store);
-    let kept_before = already.is_some();
-    let names_last = self
-      .last
-      .as_ref()
-      .is_some_and(|(node, _)| *node == revision.base);
-    let given = if kept_before || revision.base == NULL_NODE || names_last {
-      None
-    } else {
-      let mut room = *admission;
-      match self.file_base(
-        (frame, payload),
-        (&path, &revisions),
-        revision.base,
-        (store, &mut room),
-      ) {
-        Ok(Based::Text(text)) => Some(text),
-        Ok(Based::Cached) => None,
-        Ok(Based::Wanted(range)) => {
-          self.path = Some(path);
-          return Ok(Stepped::Wanted(range));
-        }
-        Ok(Based::Store) => {
-          self.path = Some(path);
-          return Ok(Stepped::Store);
-        }
-        Err(refused) => {
-          self.path = Some(path);
-          return Err(refused);
-        }
-      }
-    };
+    // Taken a window a step, its base read from the fork's rows ([`patched`]): begun, then its first window made in this
+    // same step, so a revision of one window is taken in one step as before.
     let after = Stage::Files {
       file,
       at: at.saturating_add(1),
     };
-    let position = (!kept_before).then_some(at);
-    self.taking_later = frame.based_later(&revisions, at);
-    let taken = self.take(
-      Log::File(&path),
-      (&revision, place),
-      (already, given),
+    let begun = self.begin_patched(
+      (&path, &revision, place),
+      (&revisions, at, after),
       (store, admission),
-      (after, position),
     );
     self.path = Some(path);
-    // A revision longer than a window is taken over the steps after this one ([`Pending`]), which move the stage on.
-    if taken? {
-      if let Some(position) = position {
-        self.positions.insert(revision.node, position);
-      }
-      // No delta after this one rests on its base: the cache lets the base go, its buffer a later rebuild's.
-      if frame.last_on_base(&revisions, at) {
-        self.cache.release(&revision.base, &mut self.spares);
-      }
+    if begun? {
       self.stage = after;
+      return Ok(Stepped::More);
     }
-    Ok(Stepped::More)
+    self.advance_patched((frame, payload), store, admission)
   }
 
   /// Moves to `stage`, a new log's: what the last one brought is let go.
   fn enter(&mut self, stage: Stage) {
     self.path = None;
-    self.positions.clear();
-    self.cache.clear(&mut self.spares);
     self.asked = None;
     self.brought.clear();
     if let Some((_, text)) = self.last.take() {
       self.spares.give(text);
     }
-    self.taking_later = false;
     self.last_later = false;
+    self.cache.clear(&mut self.spares);
+    self.positions.clear();
     self.last_identity = None;
     self.next_rev = None;
     self.logged = false;
@@ -1556,6 +1600,22 @@ impl Taker {
     } else {
       None
     }
+  }
+
+  /// Whether `node` of `log` is already brought or held in the fork: passed over and counted (a
+  /// changelog node already held noted among `held_changesets`).
+  fn already_brought(
+    &mut self,
+    log: Log<'_>,
+    node: Node,
+    store: &ContentStore,
+    admission: &mut Admission,
+  ) -> Result<bool, Refused> {
+    let Some(held) = self.seen_revision(log, &node, store) else {
+      return Ok(false);
+    };
+    self.record_passed_over(log, node, held, admission)?;
+    Ok(true)
   }
 
   /// The name `log` takes among the intake's logs, once per log, its name charged to `admission`; nothing is noted
@@ -1651,12 +1711,11 @@ impl Taker {
     &mut self,
     log: Log<'_>,
     (revision, place): (&Revision<'_>, Range<u64>),
-    (already, given): (Option<bool>, Option<Vec<u8>>),
+    given: Option<Vec<u8>>,
     (store, admission): (&mut ContentStore, &mut Admission),
-    (after, position): (Stage, Option<usize>),
+    after: Stage,
   ) -> Result<bool, Refused> {
-    if let Some(held) = already {
-      self.record_passed_over(log, revision.node, held, admission)?;
+    if self.already_brought(log, revision.node, store, admission)? {
       return Ok(true);
     }
     self.check_known(log, revision, store)?;
@@ -1675,10 +1734,14 @@ impl Taker {
       (None, _) => None,
     };
     let text = rebuilt(base_text.as_deref(), revision, log, (&mut room, into))?;
+    let held = to_u64(text.len())
+      .saturating_add(base_text.as_deref().map_or(0, |base| to_u64(base.len())))
+      .saturating_add(self.last.as_ref().map_or(0, |(_, last)| to_u64(last.len())));
     // A base read whole for this step alone is a later rebuild's buffer.
     if let Some(Cow::Owned(base)) = base_text {
       self.spares.give(base);
     }
+    self.intaken.most_text_held = self.intaken.most_text_held.max(held);
     if base_rebuilt {
       self.intaken.rebuilt = self.intaken.rebuilt.saturating_add(1);
     }
@@ -1694,7 +1757,7 @@ impl Taker {
     };
     let window = store.window();
     if text.len() > window {
-      self.begin_pending(log, revision, (text, base, place), (after, position))?;
+      self.begin_pending(log, revision, (text, base, place), after)?;
       return Ok(false);
     }
     self.intaken.longest_step_bytes = self.intaken.longest_step_bytes.max(to_u64(text.len()));
@@ -1709,7 +1772,7 @@ impl Taker {
       log,
       revision,
       (text, base, place),
-      (None, None),
+      Streamed::default(),
       (store, admission),
     )?;
     Ok(true)
@@ -1722,7 +1785,7 @@ impl Taker {
     log: Log<'_>,
     revision: &Revision<'_>,
     (text, base, place): (Vec<u8>, Option<[u8; 32]>, Range<u64>),
-    (after, position): (Stage, Option<usize>),
+    after: Stage,
   ) -> Result<(), Refused> {
     let (pending_log, bytes_from) = match log {
       Log::Changelog => (PendingLog::Changelog, None),
@@ -1750,7 +1813,6 @@ impl Taker {
       bytes_from,
       writing: None,
       after,
-      position,
     }));
     Ok(())
   }
@@ -1804,7 +1866,6 @@ impl Taker {
       identity,
       writing,
       after,
-      position,
       ..
     } = *pending;
     let log = log.log();
@@ -1851,14 +1912,41 @@ impl Taker {
       log,
       &revision,
       (text, base, place),
-      (kept, Some(identity)),
+      Streamed {
+        kept,
+        identity: Some(identity),
+        ..Streamed::default()
+      },
       (store, admission),
     )?;
-    if let Some(position) = position {
-      self.positions.insert(node, position);
-    }
     self.stage = after;
+    self.logs_given.clear();
     Ok(Stepped::More)
+  }
+
+  /// Resolves what reading a revision's text found, charging pre-streamed manifest awaited entries
+  /// to `trial` or parsing `text` via [`Taker::read_of`].
+  fn charge_read(
+    &self,
+    log: Log<'_>,
+    revision: &Revision<'_>,
+    text: &[u8],
+    read: Option<ReadAs>,
+    (store, trial): (&ContentStore, &mut Admission),
+  ) -> Result<ReadAs, Refused> {
+    match read {
+      // Read as it streamed ([`manifesting`]'s manifests): what noting it holds charged here, as `awaited_of` charges it.
+      Some(read) => {
+        if let ReadAs::Manifest { awaited } = &read {
+          trial.charge_items::<(Vec<u8>, Node)>(awaited.len())?;
+          for (path, _) in awaited {
+            trial.charge(to_u64(path.len()))?;
+          }
+        }
+        Ok(read)
+      }
+      None => self.read_of(log, revision, text, store, trial),
+    }
   }
 
   /// Keeps a revision whose node is checked (module docs): read as its log reads it, its row appended into the fork
@@ -1869,14 +1957,21 @@ impl Taker {
     log: Log<'_>,
     revision: &Revision<'_>,
     (text, base, place): (Vec<u8>, Option<[u8; 32]>, Range<u64>),
-    (kept, identity): (Option<ContentId>, Option<[u8; 32]>),
+    streamed: Streamed,
     (store, admission): (&mut ContentStore, &mut Admission),
   ) -> Result<(), Refused> {
+    let Streamed {
+      kept,
+      identity,
+      len: whole,
+      stored,
+      read,
+    } = streamed;
     // Every charge first, to a trial of the admission, then the keep, then every note and the trial taken: a refusal
     // anywhere leaves the intake where it was and the admission unspent, so the step is taken again whole once its room
     // has grown (main 01a20182's ruling of 2026-11-22 03:03: an intake past its admission waits, never refused).
     let mut trial = *admission;
-    let read = self.read_of(log, revision, &text, store, &mut trial)?;
+    let read = self.charge_read(log, revision, &text, read, (store, &mut trial))?;
     let next_rev = self.next_rev.unwrap_or_else(|| self.fork.len(store, log));
     let logged = self.logged_of(log, next_rev, &mut trial)?;
     let path = match log {
@@ -1887,6 +1982,8 @@ impl Taker {
     trial.charge_items::<Node>(1)?;
     trial.charge_items::<KeptText>(1)?;
     trial.charge(to_u64(path.len()))?;
+    // A file revision taken a window a step carries its framing alone: its length is the whole text's.
+    let len = whole.unwrap_or_else(|| to_u64(text.len()));
     let mut room = *admission;
     let arrived = Arrived {
       node: revision.node,
@@ -1895,21 +1992,22 @@ impl Taker {
       link: revision.link,
       text,
     };
-    let previous = self
-      .last
-      .as_ref()
+    // The manifest the fork holds last, which this one's row is kept as a delta against: the text kept last, else one
+    // the store gave for the unit (`Taker::log_texts_ready`).
+    let held_last = match log {
+      Log::Manifest => self
+        .fork
+        .len(store, log)
+        .checked_sub(1)
+        .and_then(|rev| self.fork.revision(store, log, rev))
+        .map(|row| row.node),
+      _ => None,
+    };
+    let previous = held_last
+      .and_then(|held_last| self.logs_given.iter().find(|(node, _)| *node == held_last))
+      .or(self.last.as_ref())
       .map(|(node, text)| (node, text.as_slice()));
-    let precomputed = (log == Log::Manifest && !revision.data.is_empty()).then_some(
-      PrecomputedKeep::Manifest(PrecomputedManifest {
-        text: arrived.text.as_slice(),
-        hashed_text: None,
-        incoming_delta: Some(IncomingDelta {
-          base: revision.base,
-          bytes: revision.data,
-          hashed: None,
-        }),
-      }),
-    );
+    let precomputed = precomputed_for(log, revision, arrived.text.as_slice(), (whole, stored, len));
     let kept_one = keep_one_prepared(
       &mut self.fork,
       store,
@@ -1924,10 +2022,7 @@ impl Taker {
     self.note_logged(logged);
     self.brought.insert(revision.node);
     self.intaken.kept = self.intaken.kept.saturating_add(1);
-    self.intaken.bytes = self
-      .intaken
-      .bytes
-      .saturating_add(to_u64(arrived.text.len()));
+    self.intaken.bytes = self.intaken.bytes.saturating_add(len);
     let identity = identity
       .or_else(|| {
         kept_one.and_then(|info| {
@@ -1941,7 +2036,7 @@ impl Taker {
       path: path.to_vec(),
       node: revision.node,
       identity,
-      len: to_u64(arrived.text.len()),
+      len,
       base,
       place,
     };
@@ -1968,25 +2063,17 @@ impl Taker {
       }
       None => self.intaken.texts.push(kept),
     }
-    let prev_id = self.last_identity;
     self.last_identity = Some((revision.node, identity));
-    // Only a text a delta past the next one rests on is kept in BaseCache (both files and
-    // manifests, auto-evicted at `last_on_base` and cleared on log transitions); the next delta
-    // rests on `self.last`.
-    match (log, self.last.take()) {
-      (Log::File(_) | Log::Manifest, Some((node, text))) if self.last_later => {
-        self.cache.put_with_identity(
-          node,
-          text,
-          prev_id.filter(|(n, _)| *n == node).map(|(_, id)| id),
-          &mut self.spares,
-        );
-      }
-      (_, Some((_, text))) => self.spares.give(text),
-      (_, None) => {}
+    // A changeset's text is the next one's base (each rests on the one before); the one before it is no
+    // later delta's, so its buffer is the next rebuild's. A file revision's and a manifest's later bases
+    // are read from the fork's rows ([`patched`], [`manifesting`]).
+    if let Some((_, text)) = self.last.take() {
+      self.spares.give(text);
     }
-    self.last_later = core::mem::take(&mut self.taking_later);
-    self.last = Some((revision.node, arrived.text));
+    match log {
+      Log::Changelog => self.last = Some((revision.node, arrived.text)),
+      _ => self.spares.give(arrived.text),
+    }
     Ok(())
   }
 
@@ -2017,114 +2104,9 @@ impl Taker {
     }
   }
 
-  /// The text of file delta base `base` (A-767 C1, main's ruling (b2) over (b1)): from the push's cache where it holds
-  /// it; else rebuilt from the push's own deltas, walked back from `base` through the revisions the group brought to a
-  /// text in hand (the null base, the text kept last, the cache's, or a revision landed before the push, read from the
-  /// store between steps), each rebuilt text kept in the cache; refused where the base is none of those.
-  fn file_base<S: Source + ?Sized>(
-    &mut self,
-    (frame, payload): (&Frame, &S),
-    (path, revisions): (&[u8], &Range<usize>),
-    base: Node,
-    (store, room): (&ContentStore, &mut Admission),
-  ) -> Result<Based, Refused> {
-    let unknown = |node: Node| {
-      Refused::Unverified(Unverified::UnknownDeltaBase {
-        log: LogOf::File(path.to_vec()),
-        node,
-        base,
-      })
-    };
-    let mut chain: Vec<usize> = Vec::new();
-    let mut at = base;
-    let start = loop {
-      if at == NULL_NODE {
-        break Vec::new();
-      }
-      if let Some((node, text)) = &self.last
-        && *node == at
-      {
-        break text.clone();
-      }
-      if let Some(text) = self.cache.held.get(&at) {
-        self.intaken.base_hits = self.intaken.base_hits.saturating_add(1);
-        // The base itself: the step reads it where the cache holds it.
-        if chain.is_empty() {
-          return Ok(Based::Cached);
-        }
-        break text.clone();
-      }
-      if let Some(index) = self.positions.get(&at).copied() {
-        let revision = match frame.placed(payload, revisions, index) {
-          Ok(Some((revision, _))) => revision,
-          Ok(None) => return Err(unknown(at)),
-          Err(wanted) => return Ok(Based::Wanted(wanted.range)),
-        };
-        room.charge_items::<usize>(1)?;
-        chain.push(index);
-        at = revision.base;
-        continue;
-      }
-      if self.fork.rev(store, Log::File(path), &at).is_none() {
-        return Err(unknown(at));
-      }
-      // Landed before the push: its text read from the store between steps.
-      match self.asked.take() {
-        Some(asked) if asked.node == at && asked.path == path => {
-          if let Some(refused) = asked.refused {
-            return Err(refused);
-          }
-          match asked.text {
-            Some(text) => {
-              self.intaken.base_store_reads = self.intaken.base_store_reads.saturating_add(1);
-              room.charge(to_u64(text.len()))?;
-              break text;
-            }
-            None => {
-              self.asked = Some(asked);
-              return Ok(Based::Store);
-            }
-          }
-        }
-        _ => {
-          self.asked = Some(StoreAsk {
-            path: path.to_vec(),
-            node: at,
-            want: Some(crate::render::Want::Rows {
-              logs: vec![(path.to_vec(), vec![at])],
-            }),
-            most: room.left(),
-            text: None,
-            refused: None,
-          });
-          return Ok(Based::Store);
-        }
-      }
-    };
-    let mut text = start;
-    while let Some(index) = chain.pop() {
-      let revision = match frame.placed(payload, revisions, index) {
-        Ok(Some((revision, _))) => revision,
-        Ok(None) => return Err(unknown(at)),
-        Err(wanted) => return Ok(Based::Wanted(wanted.range)),
-      };
-      room.charge(to_u64(text.len()))?;
-      text = delta::apply(&text, revision.data, room).map_err(|fault| Unverified::Delta {
-        log: LogOf::File(path.to_vec()),
-        node: revision.node,
-        fault,
-      })?;
-      self.intaken.base_rebuilds = self.intaken.base_rebuilds.saturating_add(1);
-      self
-        .cache
-        .put(revision.node, text.clone(), &mut self.spares);
-    }
-    Ok(Based::Text(text))
-  }
-
-  /// The text of `revision`'s delta base: empty for the null node, the text kept last where it is that one, a file's as
-  /// the push's cache holds it where it does (read there, [`Based::Cached`]), else the fork's; `None` where the fork does
-  /// not hold it.
+  /// The text of `revision`'s delta base, a changeset's or a manifest's (a file revision's is read in ranges, [`patched`]):
+  /// empty for the null node, the text kept last where it is that one, one the store gave for the unit, else the fork's;
+  /// `None` where the fork does not hold it.
   fn base_text<'s>(
     &'s self,
     log: Log<'_>,
@@ -2136,6 +2118,13 @@ impl Taker {
     }
     if let Some((node, text)) = &self.last
       && *node == revision.base
+    {
+      return Some(Cow::Borrowed(text.as_slice()));
+    }
+    if let Some((_, text)) = self
+      .logs_given
+      .iter()
+      .find(|(node, _)| *node == revision.base)
     {
       return Some(Cow::Borrowed(text.as_slice()));
     }
@@ -2312,11 +2301,39 @@ pub struct Rebase {
   logged: bool,
   /// What the push brings over the index as it is now.
   intaken: Intaken,
-  /// A let-go manifest text asked of the changeset store when another push slipped between this
-  /// push's stale fork and the current index (goal 93 C1 (1)).
-  asked: Option<StoreAsk>,
-  /// Cached manifest texts fetched for the current rebase step (at most 2: `prev` and `target`).
-  fetched_manifests: BTreeMap<Node, Vec<u8>>,
+  /// A manifest's text not at hand, asked of the node's changeset store ([`Rebase::texts_ready`]).
+  asked: Option<crate::push::held::TextAsk>,
+  /// The manifests' texts the store gave for the row being re-appended: the one its chain rests on and the one the fork
+  /// holds last, two at most, given up once the row is appended (goal 93, C1 (1); main's ruling of 2026-11-24 02:55:
+  /// one way to read a text not at hand, everywhere).
+  given: Vec<(Node, Vec<u8>)>,
+}
+
+impl crate::render::StoreWants for Rebase {
+  fn wants(&self) -> Option<&crate::render::Want> {
+    self
+      .asked
+      .as_ref()
+      .and_then(crate::render::StoreWants::wants)
+  }
+
+  fn give_rows(&mut self, rows: Vec<Vec<Option<crate::render::StoredRevision>>>) {
+    if let Some(asked) = self.asked.as_mut() {
+      asked.give_rows(rows);
+    }
+  }
+
+  fn give_chunks(&mut self, chunks: Vec<Vec<u8>>) {
+    if let Some(asked) = self.asked.as_mut() {
+      asked.give_chunks(chunks);
+    }
+  }
+
+  fn give_texts(&mut self, texts: Vec<Vec<u8>>) {
+    if let Some(asked) = self.asked.as_mut() {
+      asked.give_texts(texts);
+    }
+  }
 }
 
 impl Rebase {
@@ -2349,7 +2366,7 @@ impl Rebase {
       logged: false,
       intaken,
       asked: None,
-      fetched_manifests: BTreeMap::new(),
+      given: Vec::new(),
     })
   }
 
@@ -2364,14 +2381,91 @@ impl Rebase {
     if rev >= self.stale.len(store, log) {
       self.at = (at.saturating_add(1), 0);
       self.logged = false;
-      self.fetched_manifests.clear();
       return Ok(Stepped::More);
     }
-    if !self.again(log, &named, rev, store)? {
-      return Ok(Stepped::Store);
+    if let Some(stepped) = self.texts_ready(log, rev, store)? {
+      return Ok(stepped);
     }
+    self.again(log, &named, rev, store)?;
+    self.given.clear();
     self.at = (at, rev.saturating_add(1));
     Ok(Stepped::More)
+  }
+
+  /// The ask of the node's changeset store the re-base waits on, by its path and node, if any: the tests' stand-in for
+  /// the store reads it.
+  #[cfg(test)]
+  pub(crate) fn asked_text(&self) -> Option<(Vec<u8>, Node)> {
+    self.asked.as_ref().map(|asked| {
+      let (path, node) = asked.asked();
+      (path.to_vec(), node)
+    })
+  }
+
+  /// The tests' stand-in for the node's changeset store answering the ask with `text`, none where it keeps none.
+  #[cfg(test)]
+  pub(crate) fn answer_text(&mut self, text: Option<Vec<u8>>) {
+    if let Some(asked) = self.asked.as_mut() {
+      asked.answered(text);
+    }
+  }
+
+  /// Whether the manifests' texts re-appending the stale fork's manifest `rev` reads are at hand (goal 93, C1 (1)): the
+  /// one its chain rests on whose object was let go ([`crate::push::held::text_wanted`]), and the one the fork holds
+  /// last, which the fork keeps it as a delta against. One not at hand is asked of the node's changeset store and the
+  /// step taken again once given, nothing re-appended meanwhile: `Store`. None where the step may go on; refused where
+  /// the store gave no text for the one asked.
+  fn texts_ready(
+    &mut self,
+    log: Log<'_>,
+    rev: u32,
+    store: &ContentStore,
+  ) -> Result<Option<Stepped>, Unindexed> {
+    if log != Log::Manifest {
+      return Ok(None);
+    }
+    if let Some(asked) = self.asked.take() {
+      if crate::render::StoreWants::wants(&asked).is_some() {
+        self.asked = Some(asked);
+        return Ok(Some(Stepped::Store));
+      }
+      let (node, text) = asked
+        .taken()
+        .map(|(_, node, text)| (node, text))
+        .ok_or(Unindexed::Index(crate::index::Refused::Unread { rev }))?;
+      self.given.push((node, text));
+    }
+    let rests_on = crate::push::held::text_wanted((&self.stale, store), log, rev);
+    let held_last = self
+      .fork
+      .len(store, log)
+      .checked_sub(1)
+      .and_then(|last| self.fork.revision(store, log, last))
+      .and_then(|row| {
+        let (len, at_hand) =
+          crate::push::held::log_text_at_hand((&self.fork, store), log, &row.node)?;
+        (!at_hand).then_some((row.node, len))
+      });
+    let wanted = [rests_on, held_last]
+      .into_iter()
+      .flatten()
+      .find(|(node, _)| !self.given.iter().any(|(given, _)| given == node));
+    let Some((node, most)) = wanted else {
+      return Ok(None);
+    };
+    if held_last.is_some_and(|(last, _)| last == node)
+      && rests_on.is_none_or(|(rests, _)| rests != node)
+    {
+      self.intaken.previous_manifests_asked =
+        self.intaken.previous_manifests_asked.saturating_add(1);
+    }
+    self.asked = Some(crate::push::held::TextAsk::new(
+      MANIFEST_PATH.to_vec(),
+      node,
+      most,
+    ));
+    self.intaken.log_texts_asked = self.intaken.log_texts_asked.saturating_add(1);
+    Ok(Some(Stepped::Store))
   }
 
   /// The fork of the index as it is now, holding the push, and what it brings over that index; the stale fork given
@@ -2396,352 +2490,129 @@ impl Rebase {
     stale.and(fork)
   }
 
-  /// Resolves a manifest's text in `index` at `rev` using resident deltas and `fetched_manifests`,
-  /// asking the changeset store via `self.asked` if a let-go ancestor is reached.
-  fn manifest_text_or_ask(
-    &mut self,
-    use_fork: bool,
-    rev: u32,
-    store: &ContentStore,
-  ) -> Result<Option<Vec<u8>>, Unindexed> {
-    let index = if use_fork { &self.fork } else { &self.stale };
-    let mut cursor = rev;
-    let mut deltas = Vec::new();
-    let base_text = loop {
-      let row = index
-        .revision(store, Log::Manifest, cursor)
-        .ok_or(Unindexed::Index(crate::index::Refused::Unread { rev }))?;
-      if let Some(cached) = self.fetched_manifests.get(&row.node) {
-        break cached.clone();
-      }
-      if row.base != NONE && row.stored == 0 {
-        cursor = row.base;
-        continue;
-      }
-      if row.base == NONE && row.len == 0 {
-        break Vec::new();
-      }
-      if !store.holds_whole(&row.bytes) {
-        // Fetch this let-go ancestor from `MANIFEST_PATH`.
-        match self.asked.take() {
-          Some(asked) if asked.node == row.node && asked.path == MANIFEST_PATH => {
-            if asked.refused.is_some() {
-              return Err(Unindexed::Index(crate::index::Refused::Unread { rev }));
-            }
-            match asked.text {
-              Some(text) => {
-                self.fetched_manifests.insert(row.node, text.clone());
-                break text;
-              }
-              None => {
-                self.asked = Some(asked);
-                return Ok(None);
-              }
-            }
-          }
-          _ => {
-            self.asked = Some(StoreAsk {
-              path: MANIFEST_PATH.to_vec(),
-              node: row.node,
-              want: Some(crate::render::Want::Rows {
-                logs: vec![(MANIFEST_PATH.to_vec(), vec![row.node])],
-              }),
-              most: row.len,
-              text: None,
-              refused: None,
-            });
-            return Ok(None);
-          }
-        }
-      }
-      let bytes_len = if row.base == NONE {
-        row.len
-      } else {
-        row.stored
-      };
-      let bytes = store
-        .object_bytes(&row.bytes, bytes_len)
-        .ok_or(Unindexed::Index(crate::index::Refused::Unread { rev }))?;
-      if row.base == NONE {
-        break bytes;
-      }
-      deltas.push(bytes);
-      cursor = row.base;
-    };
-    let mut text = base_text;
-    while let Some(delta_bytes) = deltas.pop() {
-      let mut room = Admission::new(u64::MAX);
-      text = delta::apply(&text, &delta_bytes, &mut room)
-        .map_err(|_| Unindexed::Index(crate::index::Refused::Unread { rev }))?;
-    }
-    Ok(Some(text))
-  }
-
   /// Appends the stale fork's revision `rev` of `log` to the fork, by node; passed over where the fork holds it.
-  /// Returns `Ok(false)` when paused on `self.asked` (`Stepped::Store`).
   fn again(
     &mut self,
     log: Log<'_>,
     named: &LogOf,
     rev: u32,
     store: &mut ContentStore,
-  ) -> Result<bool, Unindexed> {
-    let missing = || Unindexed::Index(crate::index::Refused::MissingLink { node: NULL_NODE });
-    if log == Log::Changelog {
-      let row = self.stale.changeset(store, rev).ok_or_else(missing)?;
-      let node = row.node;
-      if self.fork.rev(store, log, &node).is_some() {
-        self.intaken.passed_over = self.intaken.passed_over.saturating_add(1);
+  ) -> Result<(), Unindexed> {
+    let kept = crate::import::record::kept_over(&self.stale, store, log, rev, &self.given).ok_or(
+      Unindexed::Index(crate::index::Refused::MissingLink { node: NULL_NODE }),
+    )?;
+    let node = kept.node;
+    if self.fork.rev(store, log, &node).is_some() {
+      self.intaken.passed_over = self.intaken.passed_over.saturating_add(1);
+      if log == Log::Changelog {
         self.intaken.held_changesets.push(node);
-        return Ok(true);
       }
-      let parent = |num: u32| -> Option<Node> {
-        if num == NONE {
-          Some(NULL_NODE)
-        } else {
-          self.stale.changeset(store, num).map(|r| r.node)
-        }
-      };
-      let p1 = parent(row.p1).ok_or_else(missing)?;
-      let p2 = parent(row.p2).ok_or_else(missing)?;
-      let flags = row.flags;
-      let len = row.len;
-      let text = row.text;
-      let manifest = row.manifest;
-      let closed = row.closed;
+      return Ok(());
+    }
+    if !self.logged {
+      self
+        .intaken
+        .logs
+        .push((named.clone(), self.fork.len(store, log)));
+      self.logged = true;
+    }
+    if log == Log::Changelog {
+      let row = self.stale.changeset(store, rev).ok_or(Unindexed::Index(
+        crate::index::Refused::MissingLink { node },
+      ))?;
       let branch = row.branch.to_vec();
-      if !self.logged {
-        self
-          .intaken
-          .logs
-          .push((named.clone(), self.fork.len(store, log)));
-        self.logged = true;
-      }
       let again = crate::index::NewChangeset {
         node,
-        p1,
-        p2,
-        flags,
-        len,
-        text,
-        manifest,
-        closed,
+        p1: kept.p1,
+        p2: kept.p2,
+        flags: kept.flags,
+        len: kept.len,
+        text: row.text,
+        manifest: row.manifest,
+        closed: row.closed,
         branch: &branch,
       };
       self.fork.append_changesets(store, &[again])?;
       self.intaken.changesets.push(node);
-      self.intaken.kept = self.intaken.kept.saturating_add(1);
-      return Ok(true);
-    }
-    let row = self.stale.revision(store, log, rev).ok_or_else(missing)?;
-    let node = row.node;
-    if self.fork.rev(store, log, &node).is_some() {
-      self.intaken.passed_over = self.intaken.passed_over.saturating_add(1);
-      return Ok(true);
-    }
-    let parent = |num: u32| -> Option<Node> {
-      if num == NONE {
-        Some(NULL_NODE)
-      } else {
-        self.stale.revision(store, log, num).map(|r| r.node)
-      }
-    };
-    let p1 = parent(row.p1).ok_or_else(missing)?;
-    let p2 = parent(row.p2).ok_or_else(missing)?;
-    let link = self
-      .stale
-      .changeset(store, row.link)
-      .map(|r| r.node)
-      .ok_or_else(missing)?;
-    let flags = row.flags;
-    let len = row.len;
-    let stored_len = row.stored;
-    let chain = row.chain;
-    let row_base = row.base;
-    let row_bytes = row.bytes;
-    let row_block = row.block;
-    let base_node = (row_base != NONE)
-      .then(|| {
-        self
-          .stale
-          .revision(store, log, row_base)
-          .map(|base_row| base_row.node)
-      })
-      .flatten();
-    let as_stored = match (log, base_node) {
-      (Log::Manifest, Some(base_node)) => self
-        .fork
-        .len(store, log)
-        .checked_sub(1)
-        .and_then(|last| Some((last, self.fork.revision(store, log, last)?)))
-        .and_then(|(last, last_row)| {
-          let new_chain = last_row.chain.saturating_add(stored_len);
-          (last_row.node == base_node && new_chain <= len).then_some((last, stored_len, new_chain))
-        }),
-      (Log::Manifest, None) if self.fork.len(store, log) == 0 || !store.holds_whole(&row_bytes) => {
-        Some((NONE, stored_len, chain))
-      }
-      _ => None,
-    };
-    if let Some(stored) = as_stored {
-      if !self.logged {
-        self
-          .intaken
-          .logs
-          .push((named.clone(), self.fork.len(store, log)));
-        self.logged = true;
-      }
-      let again = crate::index::NewRevision {
-        node,
-        p1,
-        p2,
-        link,
-        flags,
-        len,
-        bytes: row_bytes,
-        block: row_block,
-      };
-      self.fork.append_stored(store, log, &[(again, stored)])?;
-    } else if log == Log::Manifest {
-      // Another push slipped between the stale fork and the current index: resolve both this
-      // manifest and the current fork's last manifest (asking `vcs_disk` if either was let go),
-      // then re-delta against the fork's last manifest.
-      let Some(target_text) = self.manifest_text_or_ask(false, rev, store)? else {
-        return Ok(false);
-      };
-      let prev = match self.fork.len(store, Log::Manifest).checked_sub(1) {
-        Some(prev_rev) => {
-          let prev_node = self
-            .fork
-            .revision(store, Log::Manifest, prev_rev)
-            .ok_or(Unindexed::Index(crate::index::Refused::Unread {
-              rev: prev_rev,
-            }))?
-            .node;
-          let Some(prev_text) = self.manifest_text_or_ask(true, prev_rev, store)? else {
-            return Ok(false);
-          };
-          Some((prev_node, prev_text))
-        }
-        None => None,
-      };
-      if !self.logged {
-        self
-          .intaken
-          .logs
-          .push((named.clone(), self.fork.len(store, log)));
-        self.logged = true;
-      }
-      let put = store.put_object(&target_text)?;
-      let again = crate::index::NewRevision {
-        node,
-        p1,
-        p2,
-        link,
-        flags,
-        len,
-        bytes: put,
-        block: row_block,
-      };
-      let previous = prev.as_ref().map(|(n, t)| (n, t.as_slice()));
-      let given = [(node, target_text.as_slice())];
-      let appended = self
-        .fork
-        .append_revisions_after(store, log, &[again], (previous, &given));
-      store.release(&put)?;
-      appended?;
-      self.fetched_manifests.insert(node, target_text);
     } else {
-      if !self.logged {
-        self
-          .intaken
-          .logs
-          .push((named.clone(), self.fork.len(store, log)));
-        self.logged = true;
-      }
+      let row = self
+        .stale
+        .revision(store, log, rev)
+        .ok_or(Unindexed::Index(crate::index::Refused::MissingLink {
+          node,
+        }))?;
       let again = crate::index::NewRevision {
         node,
-        p1,
-        p2,
-        link,
-        flags,
-        len,
-        bytes: row_bytes,
-        block: row_block,
+        p1: kept.p1,
+        p2: kept.p2,
+        link: kept.link.unwrap_or(NULL_NODE),
+        flags: kept.flags,
+        len: kept.len,
+        bytes: row.bytes,
+        block: row.block,
       };
-      self.fork.append_revisions(store, log, &[again])?;
+      // Kept by the intake's own rule (`push::manifest_row`, main's ruling (B')), so a re-based fork's rows are a fresh
+      // intake's: as stored where its delta rests on the manifest the fork holds last and the chain allows; else its text
+      // rebuilt over the stale fork's chain and kept as its diff against that last one, or whole.
+      // A file revision is appended as stored: its bytes and block, whole.
+      if log != Log::Manifest {
+        self
+          .fork
+          .append_stored(store, log, &[(again, super::manifest_row::WHOLE)])?;
+        self.intaken.kept = self.intaken.kept.saturating_add(1);
+        return Ok(());
+      }
+      let last = super::manifest_row::last(&self.fork, store);
+      let base = (row.base != crate::index::NONE)
+        .then(|| {
+          self
+            .stale
+            .revision(store, log, row.base)
+            .map(|base| base.node)
+        })
+        .flatten();
+      let as_sent = base
+        .and_then(|base| super::manifest_row::as_sent(last.as_ref(), &base, row.stored, kept.len));
+      match as_sent {
+        Some(stored) => {
+          self.fork.append_stored(store, log, &[(again, stored)])?;
+        }
+        None => {
+          let text = self
+            .stale
+            .revision_text_over(store, log, rev, &self.given)
+            .ok_or(Unindexed::Index(crate::index::Refused::Unread { rev }))?;
+          super::manifest_row::kept_from_text(&mut self.fork, store, (again, &text), &self.given)?;
+        }
+      }
     }
     self.intaken.kept = self.intaken.kept.saturating_add(1);
-    Ok(true)
+    Ok(())
   }
 }
 
-impl crate::render::StoreWants for Rebase {
-  fn wants(&self) -> Option<&crate::render::Want> {
-    self.asked.as_ref().and_then(|asked| asked.want.as_ref())
+/// Builds the [`PrecomputedKeep`] hint for [`Taker::keep_taken`]: streamed length/stored fields
+/// for windowed revisions, or incoming manifest delta reuse for non-streamed manifests.
+fn precomputed_for<'a>(
+  log: Log<'_>,
+  revision: &Revision<'a>,
+  text: &'a [u8],
+  (whole, stored, len): (Option<u64>, Option<crate::index::Stored>, u64),
+) -> Option<PrecomputedKeep<'a>> {
+  if whole.is_some() || stored.is_some() {
+    return Some(PrecomputedKeep::Streamed { whole: len, stored });
   }
-
-  fn give_rows(&mut self, rows: Vec<Vec<Option<crate::render::StoredRevision>>>) {
-    let Some(asked) = self.asked.as_mut() else {
-      return;
-    };
-    match rows
-      .into_iter()
-      .next()
-      .and_then(|log| log.into_iter().next())
-      .flatten()
-    {
-      Some(row) => {
-        asked.want = Some(crate::render::Want::Texts {
-          texts: vec![row.text],
-          most: asked.most,
-        });
-      }
-      None => {
-        asked.want = None;
-        asked.refused = Some(Refused::Unverified(Unverified::UnknownDeltaBase {
-          log: log_of_asked_path(&asked.path),
-          node: asked.node,
-          base: asked.node,
-        }));
-      }
-    }
-  }
-
-  fn give_chunks(&mut self, _chunks: Vec<Vec<u8>>) {
-    if let Some(asked) = self.asked.as_mut() {
-      asked.want = None;
-    }
-  }
-
-  fn give_texts(&mut self, texts: Vec<Vec<u8>>) {
-    let Some(asked) = self.asked.as_mut() else {
-      return;
-    };
-    asked.want = None;
-    asked.text = texts.into_iter().next();
-    if asked.text.is_none() {
-      asked.refused = Some(Refused::Unverified(Unverified::UnknownDeltaBase {
-        log: log_of_asked_path(&asked.path),
-        node: asked.node,
-        base: asked.node,
-      }));
-    }
-  }
-
-  fn reads_bases(&self) -> bool {
-    true
-  }
-
-  fn texts_past(&mut self) {
-    if let Some(asked) = self.asked.as_mut() {
-      asked.want = None;
-      asked.refused = Some(Refused::from(crate::PastAdmission {
-        asked: asked.most.saturating_add(1),
-        left: asked.most,
-      }));
-    }
-  }
+  (log == Log::Manifest && !revision.data.is_empty()).then_some(PrecomputedKeep::Manifest(
+    PrecomputedManifest {
+      text,
+      hashed_text: None,
+      incoming_delta: Some(IncomingDelta {
+        base: revision.base,
+        bytes: revision.data,
+        hashed: None,
+      }),
+    },
+  ))
 }
 
 /// The index's log `named` names.
@@ -2750,18 +2621,6 @@ fn log_named(named: &LogOf) -> Log<'_> {
     LogOf::Changelog => Log::Changelog,
     LogOf::Manifests => Log::Manifest,
     LogOf::File(path) => Log::File(path),
-  }
-}
-
-/// The `LogOf` corresponding to a `Texts` section path (`CHANGELOG_PATH`, `MANIFEST_PATH`, or a
-/// file path).
-fn log_of_asked_path(path: &[u8]) -> LogOf {
-  if path == CHANGELOG_PATH {
-    LogOf::Changelog
-  } else if path == MANIFEST_PATH {
-    LogOf::Manifests
-  } else {
-    LogOf::File(path.to_vec())
   }
 }
 
@@ -2898,6 +2757,12 @@ fn log_of(log: Log<'_>) -> LogOf {
   }
 }
 
+#[path = "intake_patched.rs"]
+mod patched;
+
+#[path = "intake_manifest.rs"]
+mod manifesting;
+
 #[cfg(test)]
 #[path = "intake_tests.rs"]
-mod tests;
+pub(crate) mod tests;

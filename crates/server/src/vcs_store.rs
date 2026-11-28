@@ -89,7 +89,7 @@ use slates_git::lfs::Oid;
 use slates_git::lfs::objects::{LfsObjects, ObjectRefused};
 use slates_git::object_name::{ObjectFormat, ObjectId};
 use slates_git::store::views::PushedObjects;
-use slates_git::store::{Incoming, Move, Push, PushRefused, ReachSets, Repository, StoreRefused};
+use slates_git::store::{Incoming, Move, Push, PushRefused, Repository, StoreRefused};
 use slates_hg::index::HgIndex;
 use slates_ipc::protocol::Refusal;
 use slates_svn::commit::record::{Record as SvnRecord, RecordRefused as SvnRecordRefused};
@@ -97,7 +97,7 @@ use slates_svn::commit::revision::StepRefusal;
 use slates_svn::dav::commit::DavCommit;
 use slates_svn::index::Index as SvnIndex;
 use slates_svn::migration::{Repository as SvnRecords, Room as SvnRoom};
-use slates_vcs::{Admitted, ContentCounters, ContentRefused, ContentStore, Derivations, Mode};
+use slates_vcs::{Admitted, ContentCounters, ContentRefused, ContentStore};
 use slates_vfs::volume::Store;
 
 use crate::state::ShardState;
@@ -112,6 +112,7 @@ pub(crate) mod git_encode;
 pub(crate) mod git_replay;
 pub(crate) mod hg_import;
 pub(crate) mod hg_made;
+pub(crate) mod hg_named;
 pub(crate) mod hg_tags;
 pub(crate) mod hg_view;
 pub(crate) mod homes;
@@ -155,9 +156,9 @@ pub(crate) const RELEASE_REFUSED: &str = "vcs_store.release_refused";
 /// Counter: bytes a step held that the shard's budget would not take, which the next step's settle charges: zero in every
 /// correct use, since a step uses only the room it was lent. Format: a counter name.
 pub(crate) const CHARGE_SHORT: &str = "vcs_store.charge_short";
-/// Counter: a moved green's derived value not kept after its commit: the value is derived again when read. Format: a
-/// counter name.
-pub(crate) const VALUE_UNKEPT: &str = "vcs_store.value_unkept";
+/// Counter: room asked for a step while the shard's chunk store was lent ([`lent_state`]), so out of reach and refused
+/// by its kind ([`lend`]): zero in every correct use. Format: a counter name.
+pub(crate) const ROOM_OUT_OF_REACH: &str = "vcs_store.room_out_of_reach";
 /// Counter: a record replayed into its store by a recovery or a rebuild: the replay's non-vacuity counter. Format: a
 /// counter name.
 pub(crate) const REPLAYED: &str = "vcs_store.replayed";
@@ -177,9 +178,18 @@ pub(crate) const CONTENT_LET_GO: &str = "vcs_store.content.let_go";
 /// name.
 pub(crate) const CONTENT_BROUGHT_BACK: &str = "vcs_store.content.brought_back";
 
-/// The shard's content store's figures for its status report, each named ([`CONTENT_READS`] and the four after it); none
+/// Figure: windows a let-go kept because an unlanded object named them (`ContentCounters::kept_unlanded`; goal 93, main's
+/// ruling (B) of 2026-11-24: a push's kept-but-unlanded revisions pin their windows, `ContentStore::pin_unlanded`).
+/// Format: a counter name.
+pub(crate) const CONTENT_KEPT_UNLANDED: &str = "vcs_store.content.kept_unlanded";
+
+/// Figure: windows found let go as their unlanded holder pinned them (`ContentCounters::pinned_away`; ruling (B)): that
+/// holder's bytes gone before it landed, a bug signal that must stay 0. Format: a counter name.
+pub(crate) const CONTENT_PINNED_AWAY: &str = "vcs_store.content.pinned_away";
+
+/// The shard's content store's figures for its status report, each named ([`CONTENT_READS`] and the six after it); none
 /// where the shard made no content store.
-pub(crate) fn content_figures(stores: &VcsStores) -> [(&'static str, u64); 5] {
+pub(crate) fn content_figures(stores: &VcsStores) -> [(&'static str, u64); 7] {
   let (reads, counters) = stores
     .content()
     .map_or((0, ContentCounters::default()), |content| {
@@ -191,6 +201,8 @@ pub(crate) fn content_figures(stores: &VcsStores) -> [(&'static str, u64); 5] {
     (CONTENT_FREED, counters.freed),
     (CONTENT_LET_GO, counters.let_go),
     (CONTENT_BROUGHT_BACK, counters.brought_back),
+    (CONTENT_KEPT_UNLANDED, counters.kept_unlanded),
+    (CONTENT_PINNED_AWAY, counters.pinned_away),
   ]
 }
 /// Counter (A-727 slice a3): repository windows a recovery took back from the shard image, their chunks claimed.
@@ -203,6 +215,9 @@ pub(crate) const WINDOWS_UNHELD: &str = "vcs_store.windows_unheld";
 pub(crate) const NODES_RESTORED: &str = "vcs_store.nodes_restored";
 /// Counter (A-727 slice a3b): lists and names of the shard image a recovery could not take back.
 pub(crate) const NODES_UNRESTORED: &str = "vcs_store.nodes_unrestored";
+/// Counter (A-923): windows let go a shard image carried in the form before their let-go numbers, taken back numbered
+/// at its restore (`ContentStore::restore_away_renumbered`).
+pub(crate) const AWAYS_RENUMBERED: &str = "vcs_store.image.aways_renumbered";
 /// Counter (A-724 piece 8c): region holds of the shard image a recovery held again.
 pub(crate) const REGION_HOLDS_RESTORED: &str = "vcs_store.region_holds_restored";
 /// Counter (goal 93 item 2b; main 01a20182's ruling of 2026-11-22 07:33): region holds of the shard image a recovery
@@ -241,6 +256,10 @@ pub(crate) struct VcsStores {
   /// The repositories whose stores a recovery could not make again, and why: each is served no more until a reviewed
   /// recovery; bounded by the partition's repositories.
   unrecovered: BTreeMap<RepositoryId, ReplayRefused>,
+  /// The windows brought back on the shard (`replica::brought_back_here`) when each replica store was begun
+  /// (`replica::begin`): a refused replica is begun again from the same records only once this has moved. Bounded by
+  /// the repositories this node holds a replica of; [`free`] forgets it.
+  replica_begun: BTreeMap<RepositoryId, u64>,
   /// What the content store holds of the shard's budget, charged as retention.
   charged: u64,
   /// The last generation a Mercurial store's index was given ([`HgStore::generation`]); counts up.
@@ -259,6 +278,9 @@ pub(crate) struct VcsStores {
   /// The git records whose replay is under way a turn at a time (A-722 part 4, [`git_replay`]): at most one a
   /// repository, the record its rebuild or recovery replays now; bounded by the partition's repositories.
   git_replays: BTreeMap<RepositoryId, Box<git_replay::GitReplay>>,
+  /// The packs those replays read from the node's store a piece at a time, where the content store holds none of them
+  /// whole (C2 of w-git's close list, [`ReplayPack`]): at most one a repository; bounded as `git_replays` is.
+  replay_packs: BTreeMap<RepositoryId, ReplayPack>,
   /// The Subversion revision records whose replay is under way a turn at a time (R4 of Ada's close list,
   /// `slates_svn::migration::RevisionReplay`): at most one a repository, the record its rebuild or recovery replays
   /// now; bounded by the partition's repositories.
@@ -299,13 +321,23 @@ pub(crate) struct VcsStores {
   /// Where the content store keeps its windows once it is made (A-727 slice a2): the shard's repository arena, given by
   /// the shard's start; none in a test's stores, whose content store keeps them in memory.
   window_storage: Option<Box<dyn slates_vcs::WindowStorage>>,
+  /// Whether the shard's chunk store is lent to the content store, or to the storage it will be made over, now
+  /// ([`lent_state`], [`Lent`]): room asked then is out of reach, since the arena and its pool went with the chunks
+  /// ([`lend`]).
+  chunks_lent: bool,
   /// A recovery's lists and names of the content store (A-727 slice a3b), taken in when the store is made.
   restored_nodes: Option<RestoredNodes>,
   /// A recovery's windows let go of the content store, each with its length (A-767 C1 step 2b), taken in before the
   /// lists when the store is made.
-  restored_aways: Vec<(slates_vcs::ContentId, u64)>,
+  restored_aways: Vec<(slates_vcs::AwayAt, u64)>,
+  /// A recovery's windows let go in the form before A-923, with no let-go number, taken in numbered after
+  /// [`VcsStores::restored_aways`].
+  restored_aways_unnumbered: Vec<(slates_vcs::ContentId, u64)>,
   /// What the content store took back of them: restored, refused (counted by the recovery).
   nodes_restored: (u64, u64),
+  /// Of [`VcsStores::restored_aways_unnumbered`], those taken back numbered (counted by the recovery,
+  /// [`AWAYS_RENUMBERED`]).
+  aways_renumbered: u64,
   /// A recovery's region holds (A-724 piece 8c), held again when the content store is made over the restored windows.
   restored_region: Vec<(slates_vcs::ContentId, Vec<slates_cluster::homes::HomeOwner>)>,
   /// What the content store took back of them: held, and the ones it could not take (counted and logged by the
@@ -327,9 +359,6 @@ pub(crate) struct VcsStores {
   /// Each git green's whole map built in slices after a push, between its slices ([`paths::whole_build`], A-664's live
   /// whole builds): one a green, so bounded by the partition's greens.
   whole_builds: paths::whole_build::Builds,
-  /// The git commits the server makes of versions already committed, landed and recorded a job at a time
-  /// ([`commits::MadeAfter`], C5 part 2b piece 3): bounded by the shard's client seats.
-  pub(crate) made_after: commits::MadeAfter,
   /// Each repository's index merge under way between its slices ([`index_upkeep`]): one a repository, so bounded by the
   /// partition's repositories.
   index_upkeep: index_upkeep::Upkeep,
@@ -366,10 +395,6 @@ pub(crate) enum RepositoryStore {
 pub(crate) struct GitStore {
   /// The store.
   pub(crate) repository: Repository,
-  /// Its derived values, kept under (type, version).
-  pub(crate) derivations: Derivations,
-  /// The reach sets' type, eager: each version's value kept as it commits, from the admission's own walks.
-  pub(crate) reach: ReachSets,
   /// The path map's type over the repository's greens (A-664 part 3, [`paths`]): what each green's map of its head in
   /// `heads` is made and read by. Declared with the content store's window when the store is made ([`made`]); `None`
   /// for a window too small for the map's branches, which no content plane's window is.
@@ -394,9 +419,6 @@ pub(crate) struct GitStore {
   /// of an index apart from the git objects', put there by its entry's append ([`admit_lfs`]) and by a recovery's
   /// replay of that entry's record ([`lfs_record`]), and given back with the store.
   pub(crate) lfs: LfsObjects,
-  /// The commits owed by submits whose maps are built whole after them (A-664's live whole builds, part 2, [`owed`]),
-  /// by the green's key: one a green, each settled as the made commit's move of its green to its version commits.
-  pub(crate) owed: BTreeMap<u64, owed::Owed>,
   /// The sequence of the changeset this repository landed last on the node's changeset log (A-767 C5): 0 its creation's
   /// (046628f88), then each push's, taken in turn on this shard ([`VcsStores::next_changeset`]) and read back from the
   /// register's records at recovery, so the next push after a crash lands at the last one named + 1.
@@ -407,12 +429,10 @@ pub(crate) struct GitStore {
 }
 
 impl GitStore {
-  /// An empty store of `format`, its values' trees shaped by `window`, its content store's (A-647 part 4).
-  fn new(format: ObjectFormat, window: usize) -> GitStore {
+  /// An empty store of `format`.
+  fn new(format: ObjectFormat) -> GitStore {
     GitStore {
       repository: Repository::new(format),
-      derivations: Derivations::new(),
-      reach: ReachSets::declare(window, Mode::Eager),
       paths: None,
       trees: None,
       commits: None,
@@ -420,7 +440,6 @@ impl GitStore {
       versions: BTreeMap::new(),
       charged: 0,
       lfs: LfsObjects::new(),
-      owed: BTreeMap::new(),
       landed: 0,
       store_rev: 1,
     }
@@ -488,12 +507,14 @@ pub(crate) struct HgStore {
   /// The index's generation (A-720): a number of the shard's, taken afresh whenever the store is made or its index
   /// replaced, so a push's fork made from one index is known stale once another landed ([`VcsStores::generation_of`]).
   pub(crate) generation: u64,
-  /// Its derived values.
-  pub(crate) derivations: Derivations,
   /// The sequence of the changeset this repository landed last on the node's changeset log (A-767 C4): 0 its creation's
   /// (046628f88), then each push's, taken in turn on this shard ([`VcsStores::next_changeset`]) and read back from the
   /// register's references at recovery.
   pub(crate) landed: u64,
+  /// The revisions its replays kept from texts the node's changeset store gave them (let go once landed, or never known
+  /// here: a takeover's successor's, A-636 part 2c-2), let go again once the replay ends ([`replay_ended`]), as a landed
+  /// push's are (goal 93, C1 (1) P5).
+  pub(crate) brought_back: Vec<slates_hg::filerev::FileContents>,
 }
 
 /// A Subversion repository's store: its records, beside its one green (A-655 part 2b; module docs, "Subversion").
@@ -542,6 +563,14 @@ pub(crate) enum ReplayRefused {
   Pack(slates_git::unpack::Refusal),
   /// An owed commit's record's bytes (A-664's live whole builds, part 2).
   Owed(owed::OwedRefused),
+  /// An owed commit's record, read whole: a version of the green keyed `key` committed before its commit was made,
+  /// which no server writes since main 01a20182's ruling of 2026-11-24 01:36 ([`owed`]), so nothing makes it.
+  OwedCommit {
+    /// The green's key in the store.
+    key: u64,
+    /// The version the commit was owed of.
+    version: u64,
+  },
   /// A version-3 git record's names (A-724 piece 8c) not read: the store holds no content of their identity whole (not
   /// yet fetched from their region homes), or its rows are refused.
   Names(record_names::NamesRefused),
@@ -1052,6 +1081,18 @@ impl VcsStores {
     }
   }
 
+  /// The git repository whose store here holds pack `pack`, where one does: whose cache a window of it a read brought
+  /// back is (`vcs_share::read_backs`, §4.17.5 "The cold trigger"). A scan of this shard's git stores' packs,
+  /// `O(repositories × packs)`, asked only on a bring-back, which has already waited on the node's store.
+  pub(crate) fn git_holding_pack(&self, pack: &slates_vcs::ContentId) -> Option<RepositoryId> {
+    self.entries.iter().find_map(|(id, entry)| match entry {
+      RepositoryStore::Git(store) if store.repository.packs().any(|(held, _)| held == *pack) => {
+        Some(*id)
+      }
+      _ => None,
+    })
+  }
+
   /// The Subversion repository whose records keep the text `identity` stored on the node's store (C2 stage B), where
   /// one held here does: whose changesets a let-go window of it is read back from (A-760 (b) 4d).
   pub(crate) fn subversion_storing(&self, identity: &[u8; 32]) -> Option<RepositoryId> {
@@ -1127,7 +1168,7 @@ fn made(stores: &mut VcsStores, record: &RepositoryRecord, window: usize) -> Res
   let store = match record.tool {
     VcsTool::Git => {
       let format = git_format(record.format).ok_or(Unmade)?;
-      let mut git = GitStore::new(format, window);
+      let mut git = GitStore::new(format);
       git.store_rev = stores.next_generation();
       // The map, the trees and the commits split by the content store's own window, which their types' names carry
       // (A-647, A-664 part 2).
@@ -1234,6 +1275,7 @@ pub(crate) fn free(state: &mut ShardState, id: RepositoryId) {
     state.store.budget.credit_retention(charged);
   }
   state.vcs_stores.unrecovered.remove(&id);
+  state.vcs_stores.replica_begun.remove(&id);
   state.vcs_usage.forget(&id);
   keep_held_svn(&mut state.vcs_stores, id);
   if !release_charged(state, id) {
@@ -1415,26 +1457,36 @@ fn release(stores: &mut VcsStores, id: RepositoryId) -> bool {
     RepositoryStore::Git(store) => {
       stores.generations = stores.generations.max(store.store_rev);
       let versions = content.discharge(store.charged).is_ok();
-      let values = store.derivations.release(content).is_ok();
       // Every head's map is released, whichever fails: no short circuit.
       let mut maps = true;
       for head in store.heads.values() {
         maps &= paths::release_head(content, head);
       }
       let lfs = store.lfs.release(content).is_ok();
-      store.repository.release(content).is_ok() && values && versions && maps && lfs
+      store.repository.release(content).is_ok() && versions && maps && lfs
     }
-    RepositoryStore::Mercurial(store) => {
-      let values = store.derivations.release(content).is_ok();
-      store.index.release(content).is_ok() && values
-    }
+    RepositoryStore::Mercurial(store) => store.index.release(content).is_ok(),
     RepositoryStore::Subversion(_) => true,
   }
 }
 
 /// Lends the stores room for one step (module docs): the arena grown by `bytes` from its pool where it can be, then
 /// every byte the shard's budget could admit now given to the content store as room beside what it holds.
+///
+/// Room asked while the shard's chunk store is lent ([`lent_state`]) is out of reach: the store left in its place is a
+/// placeholder whose arena has no pool, so it could grow nothing, and the step would have only the arena's slack, which a
+/// publication's give-back (`Store::release_idle`) shrinks. So every put of the step is refused
+/// `ContentRefused::OutOfReach` instead, at its first byte, and the caller makes its room outside the lend
+/// ([`within_budget`] lends the chunks itself). Before 2026-11-23 a home's bring-back and the works' read-backs asked
+/// inside one and were refused `OverBudget` only once the slack ran out (w-tsan: 2 runs of 100 at a load of 47).
 fn lend(store: &mut Store, stores: &mut VcsStores, bytes: u64) {
+  if bytes > 0 && stores.chunks_lent {
+    let charged = stores.charged;
+    if let Some(content) = stores.content.as_mut() {
+      content.set_budget_out_of_reach(charged);
+    }
+    return;
+  }
   store.make_room(bytes);
   let room = store.admittable();
   let budget = stores.charged.saturating_add(room);
@@ -1615,6 +1667,9 @@ pub(crate) fn within_budget<T>(
   bytes: u64,
   step: impl FnOnce(&mut VcsStores) -> T,
 ) -> T {
+  if bytes > 0 && state.vcs_stores.chunks_lent {
+    state.count(ROOM_OUT_OF_REACH, 1);
+  }
   lend(&mut state.store, &mut state.vcs_stores, bytes);
   let answer = {
     let lent = Lent::new(&mut state.store, &mut state.vcs_stores);
@@ -1656,9 +1711,19 @@ impl VcsStores {
       // A recovery's windows let go, then its lists and names (a3b), over the windows the storage handed back: counted
       // by the owner. The windows let go first, since a list holds the nodes it names.
       let aways = std::mem::take(&mut self.restored_aways);
-      let (mut offered, mut refused) = (u64::try_from(aways.len()).unwrap_or(u64::MAX), 0u64);
+      let unnumbered = std::mem::take(&mut self.restored_aways_unnumbered);
+      let unnumbered_offered = u64::try_from(unnumbered.len()).unwrap_or(u64::MAX);
+      let (mut offered, mut refused) = (
+        u64::try_from(aways.len())
+          .unwrap_or(u64::MAX)
+          .saturating_add(unnumbered_offered),
+        0u64,
+      );
       if let Some(content) = self.content.as_mut() {
         refused = content.restore_away(aways);
+        let left_out = content.restore_away_renumbered(unnumbered);
+        refused = refused.saturating_add(left_out);
+        self.aways_renumbered = unnumbered_offered.saturating_sub(left_out);
       }
       if let (Some((lists, names)), Some(content)) =
         (self.restored_nodes.take(), self.content.as_mut())
@@ -1683,20 +1748,24 @@ impl VcsStores {
   /// Lends `chunks` to the content store's windows, or to the storage a content store not made yet will keep them in,
   /// so a store made inside the step finds it lent (`Lent`): whether it took them.
   fn lend_in(&mut self, chunks: &mut slates_vfs::content::ChunkStore) -> bool {
-    match (self.content.as_mut(), self.window_storage.as_mut()) {
+    let took = match (self.content.as_mut(), self.window_storage.as_mut()) {
       (Some(content), _) => content.lend_in(chunks),
       (None, Some(storage)) => storage.lend_in(chunks),
       (None, None) => false,
-    }
+    };
+    self.chunks_lent |= took;
+    took
   }
 
   /// Hands back what [`VcsStores::lend_in`] took, from the content store or the storage not made into one yet.
   fn hand_back(&mut self, chunks: &mut slates_vfs::content::ChunkStore) -> bool {
-    match (self.content.as_mut(), self.window_storage.as_mut()) {
+    let handed = match (self.content.as_mut(), self.window_storage.as_mut()) {
       (Some(content), _) => content.hand_back(chunks),
       (None, Some(storage)) => storage.hand_back(chunks),
       (None, None) => false,
-    }
+    };
+    self.chunks_lent &= !handed;
+    handed
   }
 }
 
@@ -1819,7 +1888,8 @@ pub(crate) fn with_room<T>(state: &mut ShardState, read: impl FnOnce(&ShardState
 /// Runs `step` over the whole shard state with the shard's chunk store lent to the repository content store (`Lent`'s
 /// rule, for a step that needs more of the state than the stores): taken in before and handed back after, nothing
 /// between the two able to leave another way. Within it the volume store's chunk store is the placeholder, so the step
-/// grows nothing and reads no volume chunk; [`lend`] runs before it.
+/// grows nothing and reads no volume chunk; [`lend`] runs before it, and room asked within it (a [`within_budget`] of
+/// any byte) is refused `ContentRefused::OutOfReach` at its first put, since the pool went with the chunks.
 pub(crate) fn lent_state<T>(state: &mut ShardState, step: impl FnOnce(&mut ShardState) -> T) -> T {
   let took = lend_chunks(&mut state.store.content, &mut state.vcs_stores);
   let answer = step(state);
@@ -1828,6 +1898,17 @@ pub(crate) fn lent_state<T>(state: &mut ShardState, step: impl FnOnce(&mut Shard
   } = &mut *state;
   hand_chunks_back(&mut store.content, &mut store.budget, vcs_stores, took);
   answer
+}
+
+/// A lender of a shard's state its caller holds already (`crate::vcs_http::git::ShardLender`): a recovery's, which owns
+/// the state through its replays and has no thread-local state to lend from, so a step that the daemon runs over
+/// `ThisShard` runs over the same state there (an hg revision's bring-back, `hg_push::bring_back_on`).
+pub(crate) struct HeldShard<'s>(pub(crate) &'s mut ShardState);
+
+impl crate::vcs_http::git::ShardLender for HeldShard<'_> {
+  fn lend<R>(&mut self, step: impl FnOnce(&mut ShardState) -> R) -> Option<R> {
+    Some(step(self.0))
+  }
 }
 
 /// Sets the content store's budget back to what is charged after a read lent room ([`lent_to_read`], [`with_room`]).
@@ -1869,6 +1950,9 @@ pub(crate) struct SealedPush {
   /// Moves admitted a turn at a time before their append (A-722 part 4c, `git_push`'s judge), each taken by its append
   /// while its green's head is still the one it was admitted from.
   prepared: Vec<Move>,
+  /// The let-go, by its number, an admission's turn last stopped at ([`SealedPush::admission_turn`],
+  /// `slates_git::away`'s one rule): met again with nothing read between, the turn answers its refusal's way.
+  admission_seen: slates_git::away::WaitOnce<u64>,
   /// The names homed in the region at `f + 1` before the record (A-724 piece 8c): their content's identity and count, so
   /// the record is written as version 4 if they are still the names it would write and its pack is homed too; none for
   /// version 2.
@@ -1879,9 +1963,9 @@ pub(crate) struct SealedPush {
   /// The sequence of the changeset the node's store landed the names and the pack as, before the record names it
   /// (A-767 C5); 0 for none.
   landed: u64,
-  /// Who its holds in the region are for until its record commits (A-727 (d1a)): this attempt, made at its homing's
-  /// first ask ([`SealedPush::home_owner`]); none before.
-  owner: Option<slates_cluster::homes::HomeOwner>,
+  /// Its holds in the region and the attempt they are for until its record commits (A-727 (d1a)): made at its homing's
+  /// first ask ([`SealedPush::home_owner`]), let go if the push is dropped in flight (`homes::AttemptHolds`).
+  attempt: homes::AttemptHolds,
 }
 
 /// Puts a push's names' rows `bytes` into the shard's content store as one content, held for its record (A-724 piece
@@ -1964,20 +2048,22 @@ impl SealedPush {
   /// they are still its names and its pack is homed too.
   pub(crate) fn homed_as(&mut self, named: (slates_vcs::ContentId, u64)) {
     self.named = Some(named);
+    self.attempt.homed(named.0);
   }
 
-  /// The push's pack to home in the region for a version 4 record (A-722's record v4): its bytes, and the identity and
-  /// length its staging put it in the store under; none for a push that put no pack. The bytes are copied for the
-  /// homing, which runs off the shard's step.
-  pub(crate) fn pack_to_home(&self) -> Option<(Vec<u8>, (slates_vcs::ContentId, u64))> {
+  /// The push's pack to home in the region for a version 4 record (A-722's record v4): held whole in the content store
+  /// it was put in as it arrived, by the identity and length its staging finished it under, its bytes read only where a
+  /// home needs them (b2a, main's order of 2026-11-26: `homes::HomeSource::Held`); none for a push that put no pack.
+  pub(crate) fn pack_to_home(&self) -> Option<(homes::HomeSource, (slates_vcs::ContentId, u64))> {
     let stored = self.push.stored_pack()?;
-    Some((self.push.pack().to_vec(), stored))
+    Some((homes::HomeSource::Held(stored.0, stored.1), stored))
   }
 
   /// Keeps `packed`, the push's pack homed in the region under its identity and length: the record is version 5 while
   /// it is still the push's stored pack and the names homed are still its names.
   pub(crate) fn pack_homed_as(&mut self, packed: (slates_vcs::ContentId, u64)) {
     self.packed = Some(packed);
+    self.attempt.homed(packed.0);
   }
 
   /// Keeps `sequence`, the changeset the node's store landed the homed names and pack as (A-767 C5): the version 5 record
@@ -1988,26 +2074,26 @@ impl SealedPush {
 
   /// Gives back the hold the store took of `identity` for a record that will never name it (its homing fell short), and
   /// the attempt's holds of it in the region, let go at every home that kept it (A-727 (d1a)).
-  pub(crate) fn release_unhomed(&self, state: &mut ShardState, identity: &slates_vcs::ContentId) {
+  pub(crate) fn release_unhomed(
+    &mut self,
+    state: &mut ShardState,
+    identity: &slates_vcs::ContentId,
+  ) {
     release_names(state, identity);
-    if let Some(owner) = self.owner {
-      homes::settle_later(homes::Settle::Release {
-        identity: *identity,
-        owner,
-      });
-    }
+    self.attempt.release_one(*identity);
   }
 
   /// The attempt its holds in the region are for, once its homing began ([`SealedPush::home_owner`]).
   pub(crate) fn owner_now(&self) -> Option<slates_cluster::homes::HomeOwner> {
-    self.owner
+    self.attempt.owner_now()
   }
 
   /// Who the push's holds in the region are for while it is in flight (A-727 (d1a)): this attempt, made once.
-  pub(crate) fn home_owner(&mut self, state: &ShardState) -> slates_cluster::homes::HomeOwner {
-    *self
-      .owner
-      .get_or_insert_with(|| homes::attempt_owner(state, self.repository.bytes))
+  pub(crate) fn home_owner(
+    &mut self,
+    state: &mut ShardState,
+  ) -> Result<slates_cluster::homes::HomeOwner, homes::HomeRefused> {
+    self.attempt.owner(state, self.repository.bytes)
   }
 
   /// Gives back the holds the homed names and pack took for a record that will never name them (a push refused after
@@ -2018,24 +2104,14 @@ impl SealedPush {
       .flatten()
     {
       release_names(state, &identity);
-      if let Some(owner) = self.owner {
-        homes::settle_later(homes::Settle::Release { identity, owner });
-      }
     }
+    self.attempt.released();
   }
 
   /// The push's record committed (A-727 (d1a)): its holds in the region moved from the attempt to the repository's
   /// records, at every home.
-  fn homed_committed(&self) {
-    let Some(from) = self.owner else {
-      return;
-    };
-    let to = slates_cluster::homes::HomeOwner::Record {
-      repository: self.repository.bytes,
-    };
-    for (identity, _) in [self.named, self.packed].into_iter().flatten() {
-      homes::settle_later(homes::Settle::Move { identity, from, to });
-    }
+  fn homed_committed(&mut self) {
+    self.attempt.committed(self.repository.bytes);
   }
 
   /// The repository it is a push to.
@@ -2057,7 +2133,7 @@ impl SealedPush {
   /// are still the names it would write (another push may have committed one of its objects since: refused, for the
   /// client's retry, never written inline). One bringing objects nobody homed and landed is refused `Unlanded`: no record
   /// carries a push's objects (C5 part 2b piece 3; a server-made commit lands as a client's push does,
-  /// `commits::make_deferred` and `commits::MadeAfter`).
+  /// `commits::make_deferred`).
   pub(crate) fn record(&self, stores: &VcsStores) -> Result<Vec<u8>, GitRefused> {
     let (bytes, now) = self.names_now(stores)?;
     // A-850: each move's base, the version it was made at, as its admission found it, so a replay takes the same.
@@ -2207,40 +2283,81 @@ impl SealedPush {
     state: &mut ShardState,
     (green, to): (u64, ObjectId),
     (admitting, ns): (&mut Option<slates_git::store::Admitting>, u64),
+    waits: &slates_git::away::Waits,
   ) -> bool {
     let (repository, push, prepared) = (self.repository, &self.push, &mut self.prepared);
     if prepared.iter().any(|admitted| admitted.to() == Some(to)) {
       return true;
     }
-    let turned = lent_to_read((&mut state.store, &mut state.vcs_stores), |stores| {
-      let (content, store) = stores.git_ref(repository).ok_or(GitRefused::NoStore)?;
-      let mut begun = match admitting.take() {
-        Some(begun) => begun,
-        None => store
-          .repository
-          .admitting(content, push, green, to)
-          .map_err(GitRefused::Store)?,
+    // B3 (main's ruling of 2026-11-26: a ready answered over a swallowed refusal is a lost error): the turn's reads are
+    // quiet, so a let-go window one meets is the push's own to bring back and never the repository's shared slot's.
+    let (turned, met) = lent_to_read((&mut state.store, &mut state.vcs_stores), |stores| {
+      let Some((content, store)) = stores.git_ref(repository) else {
+        return (Err(GitRefused::NoStore), None);
       };
-      let mut clock = crate::git_push::ShardClock;
-      let quantum = slates_git::store::hook_view::Quantum {
-        clock: &mut clock,
-        ns,
-      };
-      let done = store
-        .repository
-        .admit_turn(content, push, &mut begun, quantum)
-        .map_err(GitRefused::Store)?;
-      if done {
-        if let Some(admitted) = begun.admitted() {
-          prepared.push(admitted);
-        }
-      } else {
-        *admitting = Some(begun);
-      }
-      Ok::<bool, GitRefused>(done)
+      let (turned, met) = store.repository.reading_quietly(|| {
+        admission_unit_turn(
+          content,
+          store,
+          (push, prepared),
+          (green, to),
+          (admitting, ns),
+        )
+      });
+      let number =
+        met.and_then(|waited| content.away_number(&waited.pack, waited.len, waited.offset));
+      (turned, met.map(|waited| (waited, number)))
     });
-    turned.unwrap_or(true)
+    match (turned, met) {
+      (Ok(done), _) => {
+        self.admission_seen.answered();
+        done
+      }
+      // Its read met a let-go window: noted in the push's own slot for its driver to bring back, the turn not ready;
+      // the same let-go met again with nothing read between answers ready, the append's own admission refusing typed.
+      (Err(_), Some((waited, number))) if self.admission_seen.waits(number) => {
+        waits.note(waited);
+        false
+      }
+      (Err(_), _) => true,
+    }
   }
+}
+
+/// One turn of the admission of the move of the green keyed `green` to `to` in `push`, begun where `admitting` holds
+/// none, for `ns` of the shard's clock ([`SealedPush::admission_turn`]): whether it is done, its move kept in
+/// `prepared`.
+fn admission_unit_turn(
+  content: &ContentStore,
+  store: &GitStore,
+  (push, prepared): (&Push, &mut Vec<Move>),
+  (green, to): (u64, ObjectId),
+  (admitting, ns): (&mut Option<slates_git::store::Admitting>, u64),
+) -> Result<bool, GitRefused> {
+  let mut begun = match admitting.take() {
+    Some(begun) => begun,
+    None => store
+      .repository
+      .admitting(content, push, green, to)
+      .map_err(GitRefused::Store)?,
+  };
+  let mut clock = crate::git_push::ShardClock;
+  let quantum = slates_git::store::hook_view::Quantum {
+    clock: &mut clock,
+    ns,
+  };
+  let done = store
+    .repository
+    .admit_turn(content, push, &mut begun, quantum)
+    .map_err(GitRefused::Store)?;
+  if done {
+    if let Some(admitted) = begun.admitted() {
+      prepared.push(admitted);
+    }
+  } else {
+    *admitting = Some(begun);
+  }
+  Ok(done)
 }
 
 impl GitPush {
@@ -2260,14 +2377,53 @@ impl GitPush {
     &self.push
   }
 
-  /// Keeps the pack the client sent as far as `sent` bytes, the push's objects' one copy (`Push::extend_pack`): what it
-  /// lacks of it is the end of `input`, the bytes of the call that brought them. The push's first record holds it in
-  /// place of its objects' bytes (A-723).
-  pub(crate) fn keep_pack_to(&mut self, sent: u64, input: &[u8]) {
-    let kept = u64::try_from(self.push.pack().len()).unwrap_or(u64::MAX);
-    let owed = usize::try_from(sent.saturating_sub(kept)).unwrap_or(usize::MAX);
+  /// Puts the pack the client sent as far as `sent` bytes in the content store as it arrives, the push's objects' one
+  /// copy (`Push::extend_pack`; main's order of 2026-11-26, C3: content once on arrival): what it lacks of it is the end
+  /// of `input`, the bytes of the call that brought them, put within the room the shard lends the step. The most the
+  /// push itself held of its pack then counted ([`PUSH_PACK_BUFFER_MOST`]). Refused (the budget, the storage), the push
+  /// keeps what it put, for its caller to abandon.
+  pub(crate) fn keep_pack_to(
+    &mut self,
+    state: &mut ShardState,
+    sent: u64,
+    input: &[u8],
+  ) -> Result<(), GitRefused> {
+    let owed = usize::try_from(sent.saturating_sub(self.push.pack_len())).unwrap_or(usize::MAX);
     let from = input.len().saturating_sub(owed);
-    self.push.extend_pack(input.get(from..).unwrap_or_default());
+    let piece = input.get(from..).unwrap_or_default();
+    let push = &mut self.push;
+    let put = within_budget(
+      state,
+      u64::try_from(piece.len()).unwrap_or(u64::MAX),
+      |stores| {
+        let content = stores.content_mut().ok_or(GitRefused::NoStore)?;
+        push.extend_pack(content, piece).map_err(content_refused)
+      },
+    );
+    state.count_max(
+      PUSH_PACK_BUFFER_MOST,
+      u64::try_from(self.push.pack_held()).unwrap_or(u64::MAX),
+    );
+    put
+  }
+
+  /// Widens what the push's reads keep of the objects read lately for the chains its pack carries, within what the
+  /// shard grants now (`Push::widen_reading`, the fetch's widening's rule): its growth asked of the room the shard can
+  /// admit (`Store::admittable`), never of the reading's own admission, which is the room its reader holds objects in;
+  /// what the cache keeps is charged on the store's room as it keeps it (A-861, `Push::true_up_recent`). Counted
+  /// [`PUSH_READ_CACHE_WIDENED`], [`PUSH_READ_CACHE_REFUSED`] past the grant, and the budget's most
+  /// ([`PUSH_READ_CACHE_BUDGET_MOST`]).
+  pub(crate) fn widen_reading(&self, state: &mut ShardState) {
+    let mut grant = slates_git::Admission::new(state.store.admittable());
+    match self.push.widen_reading(&mut grant) {
+      slates_git::store::Widening::Grown => state.count(PUSH_READ_CACHE_WIDENED, 1),
+      slates_git::store::Widening::Refused => state.count(PUSH_READ_CACHE_REFUSED, 1),
+      slates_git::store::Widening::Enough => {}
+    }
+    state.count_max(
+      PUSH_READ_CACHE_BUDGET_MOST,
+      u64::try_from(self.push.reading_budget()).unwrap_or(u64::MAX),
+    );
   }
 
   /// Admits `objects`, pre-verified and pre-hashed on worker shards (`slates_git::receive::verify_unpacked`),
@@ -2337,9 +2493,9 @@ impl GitPush {
         .map(|incoming| (incoming.kind, incoming.content)),
     )
     .map_err(|_| GitRefused::Allocation)?;
-    let sent = u64::try_from(self.push.pack().len().saturating_add(pack.len())).unwrap_or(u64::MAX);
-    let base = u64::try_from(self.push.pack().len()).unwrap_or(u64::MAX);
-    self.keep_pack_to(sent, &pack);
+    let base = self.push.pack_len();
+    let sent = base.saturating_add(u64::try_from(pack.len()).unwrap_or(u64::MAX));
+    self.keep_pack_to(state, sent, &pack)?;
     within_budget(state, 0, |stores| {
       let (content, store) = stores.git(self.repository).ok_or(GitRefused::NoStore)?;
       for (incoming, offset) in objects.iter().zip(offsets) {
@@ -2347,7 +2503,7 @@ impl GitPush {
           content,
           store,
           (&mut self.push, &mut self.record),
-          (*incoming, Some(base.saturating_add(offset))),
+          (*incoming, Some(base.saturating_add(offset)), Named::Here),
         )?;
       }
       Ok(())
@@ -2468,10 +2624,11 @@ impl SealingPush {
         keyed: Vec::new(),
         objects: self.push.record,
         prepared: Vec::new(),
+        admission_seen: slates_git::away::WaitOnce::default(),
         named: None,
         packed: None,
         landed: 0,
-        owner: None,
+        attempt: homes::AttemptHolds::default(),
       }))),
       Err(refused) => {
         self.abandon(state);
@@ -2509,7 +2666,18 @@ fn abandon_push(state: &mut ShardState, push: Push) {
   settle(state);
 }
 
-/// Admits one object into `push`: named by git's rule and checked against the id its source claims (A-614). An object
+/// Who named an object [`admit_object`] admits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Named {
+  /// The pack's reader, by git's rule from the bytes handed over, in the repository's format: its claimed id is that
+  /// name, so it is not hashed again (gate r870: every pushed object was SHA-1'd twice).
+  ByReader,
+  /// Another source: the object is named here and checked against the id it claims.
+  Here,
+}
+
+/// Admits one object into `push`: named by git's rule and checked against the id its source claims (A-614), or, named
+/// by the pack's reader from these bytes ([`Named::ByReader`]), taken under that name. An object
 /// arriving under a claimed id the repository indexes already is passed over, since the store reads an indexed object
 /// from its index before any push (A-638's order). Every object new to the push is noted for the record by the root its
 /// quarantine holds it under, whether or not the repository holds it now: which of them the record holds is decided
@@ -2577,7 +2745,7 @@ fn admit_object(
   content: &mut ContentStore,
   store: &GitStore,
   (push, record): (&mut Push, &mut RecordWriter),
-  (incoming, offset): (Incoming<'_>, Option<u64>),
+  (incoming, offset, named): (Incoming<'_>, Option<u64>, Named),
 ) -> Result<(), GitRefused> {
   if let Some(claimed) = incoming.claimed
     && store.repository.object(content, &claimed).is_some()
@@ -2591,9 +2759,15 @@ fn admit_object(
   let naming = store.repository.naming();
   // An object of the push's own pack is held where it lies there (`slates_git::store::Push::admit_placed`); one no pack
   // brought (the server's own commits, a replay's) in the content store.
-  let (id, admitted) = match offset {
-    Some(offset) => push.admit_placed::<_, Infallible>(content, &naming, (incoming, offset)),
-    None => push.admit::<_, Infallible>(content, &naming, incoming),
+  let (id, admitted) = match (offset, named, incoming.claimed) {
+    // Named by the pack's reader from these bytes: not hashed again (`Push::admit_placed_named`).
+    (Some(offset), Named::ByReader, Some(id)) => {
+      push.admit_placed_named::<Infallible>(content, (incoming, offset), id)
+    }
+    (Some(offset), _, _) => {
+      push.admit_placed::<_, Infallible>(content, &naming, (incoming, offset))
+    }
+    (None, _, _) => push.admit::<_, Infallible>(content, &naming, incoming),
   }
   .map_err(GitRefused::Object)?;
   if admitted == Admitted::New {
@@ -2679,7 +2853,7 @@ pub(crate) fn commit(state: &mut ShardState, sealed: &mut SealedPush) -> Result<
   let landed_pack = (sealed.landed > 0)
     .then(|| sealed.push.stored_pack())
     .flatten();
-  let unkept = within_budget(state, 0, |stores| {
+  within_budget(state, 0, |stores| {
     let (content, store) = stores.git(repository).ok_or(GitRefused::NoStore)?;
     commit_moves(
       content,
@@ -2689,7 +2863,6 @@ pub(crate) fn commit(state: &mut ShardState, sealed: &mut SealedPush) -> Result<
     )
   })?;
   sealed.objects = RecordWriter::default();
-  state.count(VALUE_UNKEPT, unkept);
   sealed.homed_committed();
   // A synchronous audit shard's history can bring nothing back (a bring-back awaits the node's store), so its landed
   // packs stay resident ([`KEEP_LANDED`]); a daemon's edges and tasks, and every let-go test, let them go.
@@ -2720,7 +2893,7 @@ pub(crate) fn commit(state: &mut ShardState, sealed: &mut SealedPush) -> Result<
 #[cfg(test)]
 thread_local! {
   /// Whether a push's commit keeps its landed pack resident on this shard (true: the guard's old behaviour): set by
-  /// `test_store::audit_on_stored_shard` for a synchronous history, whose reads are the store's own calls with no driver
+  /// `test_store::keep_landed` for a history whose point is residency, or whose reads are the store's own calls with no driver
   /// to bring a let-go window back, as the edges', the green build's and the rebuild's do.
   pub(crate) static KEEP_LANDED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
@@ -3129,8 +3302,9 @@ pub(crate) fn let_go_landed_pack_among(
 /// so it holds across a restart. None for a window whose home recorded what brings it back, and for any other window:
 /// where an identity ranks pins nothing, since nothing is homed by that rank but what the region holds.
 pub(crate) fn landed_pin(window: &slates_vcs::ContentId) -> Option<&'static str> {
-  // A live reader brought it back or pinned it and reads it still (A-760 (b) 4d, A-864): kept
-  // until every concurrent reader drops its pin, even when its home recorded a disk bring-back.
+  // A live reader brought it back or pinned it and reads it still (A-760 (b) 4d, A-864): kept until every
+  // concurrent reader drops its pin. Asked before a home's landed note: until 2026-11-24 the note was asked first,
+  // so a read-pinned window with a note was let go mid-read.
   if named_objects::read_pinned(window) {
     return Some("reader");
   }
@@ -3152,15 +3326,17 @@ pub(crate) const LANDED_HOME_UNTOLD: &str = "vcs_store.landed.home_untold";
 /// Format: the status counter of landed packs' windows kept because a home holds them here ([`landed_pin`]).
 pub(crate) const LANDED_PINNED: &str = "vcs_store.landed.pinned";
 
-/// A-614's commit of `push` with `moves`, each green's version kept with its key, charged first ([`versions_cost`]), then
-/// each moved green's newest value of the reach sets kept ([`keep_values`]). Refused, the charge is given back and
-/// nothing of the store changed. The values not kept: each is derived again when read.
+/// A-614's commit of `push` with `moves`, each green's version kept with its key, charged first ([`versions_cost`]).
+/// Refused, the charge is given back and nothing of the store changed. The sets a version's admission walked are its
+/// value in the store, which serves them; a version admitted with no walk has its sets derived when first read
+/// (A-614 amended, `git_derive`). No second copy is kept: the copy under (type, version) that A-647 part 2 kept was read
+/// by nothing (A-916).
 fn commit_moves(
   content: &mut ContentStore,
   store: &mut GitStore,
   push: &mut Push,
   (moves, keyed): (&[Move], &[RecordedMove]),
-) -> Result<u64, GitRefused> {
+) -> Result<(), GitRefused> {
   let cost = versions_cost(&store.versions, keyed);
   content.charge(cost).map_err(content_refused)?;
   if let Err(refused) = store.repository.commit(content, push, moves) {
@@ -3171,16 +3347,8 @@ fn commit_moves(
   store.store_rev = store.store_rev.saturating_add(1);
   for (key, version, _) in keyed {
     store.versions.entry(*key).or_default().push(*version);
-    // A made commit's move of its green to the version a commit was owed of settles it ([`owed`]).
-    if store
-      .owed
-      .get(key)
-      .is_some_and(|owed| owed.version <= *version)
-    {
-      store.owed.remove(key);
-    }
   }
-  Ok(keep_values(content, store, moves))
+  Ok(())
 }
 
 /// Derived: the bytes a kept version takes in its green's list, one word.
@@ -3206,37 +3374,6 @@ fn versions_cost(versions: &BTreeMap<u64, Vec<u64>>, keyed: &[RecordedMove]) -> 
     }
   }
   u64::try_from(cost).unwrap_or(u64::MAX)
-}
-
-/// Each moved green's newest value of the reach sets kept as the store's admission computed it, with no second walk
-/// (A-647 part 2), the caller's own hold of it given back once the row holds it. The values not kept: each is derived
-/// again when read.
-fn keep_values(content: &mut ContentStore, store: &mut GitStore, moves: &[Move]) -> u64 {
-  let mut unkept = 0u64;
-  for movement in moves {
-    let green = movement.green();
-    let (version, root) = match store.repository.reach_value(content, green) {
-      Ok(Some(value)) => value,
-      // Admitted with no walk: its sets are its first reader's to derive (A-614 amended), nothing to keep now.
-      Ok(None) => continue,
-      Err(_) => {
-        unkept = unkept.saturating_add(1);
-        continue;
-      }
-    };
-    let kept = store.derivations.keep(
-      content,
-      &store.reach,
-      &store.repository,
-      (green, version),
-      root,
-    );
-    let released = content.release(&root);
-    if kept.is_err() || released.is_err() {
-      unkept = unkept.saturating_add(1);
-    }
-  }
-  unkept
 }
 
 /// The wire's refusal for a store that refused a commit: the shard's budget, by the room it had (a record's room the
@@ -3269,18 +3406,16 @@ fn replay_git(
   content: &mut ContentStore,
   store: &mut GitStore,
   bytes: &[u8],
-) -> Result<u64, ReplayRefused> {
-  // An owed commit's record (A-664's live whole builds, part 2): owed again, unless a made commit settled it already.
+) -> Result<(), ReplayRefused> {
+  // An owed commit's record (A-664's live whole builds, part 2), which no server since main 01a20182's ruling of
+  // 2026-11-24 01:36 writes: a git green's version commits with its made commit or not at all, so a log holding one has
+  // a version whose commit nothing will make. Refused typed, naming the green's key and the version ([`owed`]).
   if owed::is_owed(bytes) {
     let owed = owed::Owed::decode(bytes).map_err(ReplayRefused::Owed)?;
-    let settled = store
-      .versions(owed.key)
-      .last()
-      .is_some_and(|made| *made >= owed.version);
-    if !settled {
-      store.owed.insert(owed.key, owed);
-    }
-    return Ok(0);
+    return Err(ReplayRefused::OwedCommit {
+      key: owed.key,
+      version: owed.version,
+    });
   }
   let format = store.repository.format();
   let record = Record::decode(bytes, format).map_err(ReplayRefused::Record)?;
@@ -3288,9 +3423,9 @@ fn replay_git(
   let replayed = replay_push(content, store, &mut push, &record);
   // A committed push holds nothing, so this gives back only what a refused replay held.
   let given = push.abandon(content);
-  let unkept = replayed?;
+  replayed?;
   given.map_err(|refused| ReplayRefused::Git(GitRefused::Object(PushRefused::Content(refused))))?;
-  Ok(unkept)
+  Ok(())
 }
 
 /// [`replay_git`]'s steps over `push`: the record's deepest chain carried (every record of a push carries it, the ones
@@ -3301,7 +3436,7 @@ fn replay_push(
   store: &mut GitStore,
   push: &mut Push,
   record: &Record,
-) -> Result<u64, ReplayRefused> {
+) -> Result<(), ReplayRefused> {
   push.carried(record.deepest);
   // A version-4 record's names and pack (A-724 piece 8c; A-722's record v4): read by their identity before anything is
   // admitted, and held for the record when nothing holds them (a3: a window restored from the shard image is held for
@@ -3427,8 +3562,11 @@ fn replay_pack(
       .map_err(ReplayRefused::Pack)?
   };
   // Each object is held where it lies in the record's pack, as the live push held it (A-722's record v4: rows by pack
-  // place), so the store made again from the log is the live one.
-  push.extend_pack(pack);
+  // place), so the store made again from the log is the live one; its windows a landed push let go brought back.
+  push.bringing_back();
+  push
+    .extend_pack(content, pack)
+    .map_err(|refused| ReplayRefused::Git(content_refused(refused)))?;
   for object in &unpacked.objects {
     let incoming = Incoming {
       kind: object.kind,
@@ -3440,7 +3578,7 @@ fn replay_pack(
       content,
       store,
       (&mut *push, &mut *remade),
-      (incoming, Some(object.offset)),
+      (incoming, Some(object.offset), Named::ByReader),
     )
     .map_err(ReplayRefused::Git)?;
   }
@@ -3494,7 +3632,7 @@ fn replay_record(
   if !whole {
     state.count(CHARGE_SHORT, 1);
   }
-  Some(replayed.map(|unkept| state.count(VALUE_UNKEPT, unkept)))
+  Some(replayed)
 }
 
 /// Replays `bytes`, a record read back from the node's store, into repository `id`'s store, as [`replay_record`]
@@ -3527,7 +3665,7 @@ fn replay_bytes(
   if !whole {
     state.count(CHARGE_SHORT, 1);
   }
-  replayed.map(|unkept| state.count(VALUE_UNKEPT, unkept))
+  replayed
 }
 
 /// Repository `id`'s Subversion record at register `index`, as read back from the node's store before its replay
@@ -3663,7 +3801,7 @@ async fn replay_hg_sliced(
 ) -> Option<Result<(), ReplayRefused>> {
   let begun = hg_record_step(state, id, index, None, slices.budget_ns())?;
   let mut replay = match begun {
-    Ok(HgStep::Begun(replay)) => replay,
+    Ok(HgStep::Begun(replay) | HgStep::Asked(replay)) => replay,
     Ok(HgStep::Stepped(..)) => return Some(Ok(())),
     Err(refused) => return Some(Err(refused)),
   };
@@ -3671,7 +3809,20 @@ async fn replay_hg_sliced(
     match hg_record_step(state, id, index, Some(replay), slices.budget_ns())? {
       Ok(HgStep::Stepped(Some(more))) => {
         replay = more;
-        slices.unit_done().await;
+        slices.unit_done("a Mercurial record's revision").await;
+      }
+      Ok(HgStep::Asked(mut more)) => {
+        let Some(disk) = state.vcs_disk.clone() else {
+          let _ = with_released(state, more);
+          return Some(Err(ReplayRefused::Unlanded));
+        };
+        let step = hg_view::text_bytes_a_step(state);
+        let Some(asked) = replay_answered(&disk, id, (&mut more, step)).await else {
+          let _ = with_released(state, more);
+          return Some(Err(ReplayRefused::Unlanded));
+        };
+        count_asked(state, asked);
+        replay = more;
       }
       Ok(HgStep::Stepped(None) | HgStep::Begun(_)) => return Some(Ok(())),
       Err(refused) => return Some(Err(refused)),
@@ -3686,6 +3837,51 @@ enum HgStep {
   Begun(slates_hg::import::record::Replay),
   /// A unit replayed: the replay while more follow.
   Stepped(Option<slates_hg::import::record::Replay>),
+  /// The replay asks the node's changeset store for texts let go once landed (goal 93, C1 (1)): answered between units
+  /// ([`replay_answered`]), then stepped again.
+  Asked(slates_hg::import::record::Replay),
+}
+
+/// Counter: the changesets' and manifests' texts a Mercurial replay asked of the node's changeset store, let go once
+/// landed (goal 93, C1 (1); main's ruling of 2026-11-24 03:17): what a recovery read back, the number main's restart round
+/// reads. Format: a counter name in the status report.
+pub(crate) const HG_REPLAY_TEXTS_ASKED: &str = "vcs_store.hg_replay_texts_asked";
+
+/// Counter: the changesets' texts and the manifests' and file revisions' rows a Mercurial replay asked of the node's
+/// changeset store for identities its content store never knew (A-636 part 2c-2; main 01a20182's ruling of 2026-11-24
+/// 12:25: a takeover's successor makes the store again over a content store that never held them), apart from those let
+/// go once landed ([`HG_REPLAY_TEXTS_ASKED`]). Format: a counter name in the status report.
+pub(crate) const HG_REPLAY_UNKNOWN_ASKED: &str = "vcs_store.hg_replay_unknown_asked";
+
+/// Counts what [`replay_answered`] answered: `(asked, unknown)`, the texts asked and those of them for identities the
+/// store never knew.
+fn count_asked(state: &mut ShardState, (asked, unknown, asks): (u64, u64, hg_view::TextAsks)) {
+  state.count(HG_REPLAY_TEXTS_ASKED, asked.saturating_sub(unknown));
+  state.count(HG_REPLAY_UNKNOWN_ASKED, unknown);
+  state.count(hg_view::TEXT_REQUESTS, asks.requests);
+  state.count_max(hg_view::TEXT_COPIED_MOST_BYTES, asks.most_copied);
+}
+
+/// Answers `replay`'s ask of the node's changeset store (`Replay::store_wants`) over `disk`, the owner copying at most
+/// `step` bytes a request (the replaying shard's `hg_view::text_bytes_a_step`): the texts it asked, counted by its first
+/// want (their rows), those of them for identities the content store never knew, and what it asked of the owner; none
+/// where the store did not answer.
+async fn replay_answered(
+  disk: &slates_store::owner::StoreHandle,
+  id: RepositoryId,
+  (replay, step): (&mut slates_hg::import::record::Replay, u64),
+) -> Option<(u64, u64, hg_view::TextAsks)> {
+  let repository = u128::from_be_bytes(id.bytes);
+  let unknown = replay.asked_unknown();
+  let wants = replay.store_wants()?;
+  let asked = match wants.wants() {
+    Some(slates_hg::render::Want::Rows { logs }) => logs.iter().fold(0_u64, |asked, (_, nodes)| {
+      asked.saturating_add(u64::try_from(nodes.len()).unwrap_or(u64::MAX))
+    }),
+    _ => 0,
+  };
+  let asks = hg_view::answer_wants_over(disk, repository, wants, step).await?;
+  Some((asked, unknown, asks))
 }
 
 /// [`replay_hg_sliced`]'s one unit over the shard's state (its type's docs): the record's steps taken under one lend
@@ -3805,9 +4001,11 @@ fn hg_piece_in(
       Ok(Progress::Wanted(range)) => return Ok(PieceStep::Wanted(replay, range)),
       Ok(Progress::Store) => return Ok(PieceStep::Store(replay)),
       Ok(Progress::Done) => {
+        let brought_back = replay.take_brought_back();
         let replayed = replay
           .finish(&mut store.index, content)
           .map_err(ReplayRefused::Mercurial)?;
+        store.brought_back.extend(brought_back);
         return replayed_hg(store, &replayed).map(|_| PieceStep::Done);
       }
       Err(refused) => {
@@ -3909,19 +4107,35 @@ fn changeset_wanted(
   (always || !wanted.names_held || !wanted.pack_held).then_some(wanted)
 }
 
-/// What [`read_changeset`] read: the names' rows and the pack's bytes, each only where the content store lacks it.
+/// What [`read_changeset`] read: the names' rows where the content store lacks them, and whether the pack is to be read
+/// from the node's store a piece at a time as its replay reads it ([`ReplayPack`]).
 #[derive(Debug, Default)]
 struct ChangesetRead {
   /// The names' rows.
   names: Option<Vec<u8>>,
-  /// The pack.
-  pack: Option<Vec<u8>>,
+  /// Whether the content store holds the pack whole: if not, its replay reads it a piece at a time.
+  pack_held: bool,
+}
+
+/// A git record's pack its replay reads from the node's store a piece at a time (C2 of w-git's close list; main's
+/// order of 2026-11-26: read whole, one buffer as long as the pack): the store's pieces it holds (`StorePacks`, within
+/// [`replay_pack_bound`]), the pack, and the bytes its replay's last turn wanted, which its recovery's or rebuild's
+/// loop fills off the step ([`filled`]) before the next.
+#[derive(Debug)]
+struct ReplayPack {
+  /// The pieces held.
+  pieces: store_packs::StorePacks,
+  /// The pack: its identity and length.
+  pack: (slates_vcs::ContentId, u64),
+  /// The range its replay wants next: from an offset, its turn's chunk long.
+  wanted: Option<(u64, u64)>,
 }
 
 /// Reads `wanted`'s changeset from the node's store (A-767 C5): its row and sections, its `Names` section checked
 /// against the record's identity, its `Payload` found under the pack's identity and length (the store keys a payload by
-/// the plain BLAKE3 of its bytes, which the record's pack identity is); the names and the pack read only where the
-/// content store lacks them, the pack a piece at a time. Refused `Unlanded` where any of it is missing or differs.
+/// the plain BLAKE3 of its bytes, which the record's pack identity is); the names read only where the content store
+/// lacks them. The pack is never read whole here: where the content store does not hold it whole, its replay reads it a
+/// piece at a time ([`ReplayPack`], C2). Refused `Unlanded` where any of it is missing or differs.
 async fn read_changeset(
   disk: &slates_store::owner::StoreHandle,
   wanted: &ChangesetWanted,
@@ -3950,24 +4164,16 @@ async fn read_changeset(
   if slates_vcs::ContentId::of(&names) != wanted.named.0 {
     return Err(unlanded());
   }
-  let pack = if wanted.pack_held {
-    // Held already: the store's payload row under the record's identity is the check.
-    disk
-      .piece(wanted.packed.0.0, wanted.packed.1, 0)
-      .await
-      .map_err(|_| unlanded())?
-      .ok_or_else(unlanded)?;
-    None
-  } else {
-    Some(
-      payload_bytes(disk, wanted.packed)
-        .await
-        .ok_or_else(unlanded)?,
-    )
-  };
+  // The store's payload row under the record's identity is the check; the pack itself is read a piece at a time as
+  // its replay reads it, where the content store does not hold it whole ([`ReplayPack`]).
+  disk
+    .piece(wanted.packed.0.0, wanted.packed.1, 0)
+    .await
+    .map_err(|_| unlanded())?
+    .ok_or_else(unlanded)?;
   Ok(ChangesetRead {
     names: (!wanted.names_held).then_some(names),
-    pack,
+    pack_held: wanted.pack_held,
   })
 }
 
@@ -3996,23 +4202,57 @@ async fn section_bytes(
   (bytes.len() == len).then_some(bytes)
 }
 
-/// A landed payload's bytes read by its identity a piece at a time ([`slates_store::owner::StoreHandle::piece`]).
-async fn payload_bytes(
-  disk: &slates_store::owner::StoreHandle,
-  (identity, len): (slates_vcs::ContentId, u64),
-) -> Option<Vec<u8>> {
-  let whole = usize::try_from(len).ok()?;
-  let mut bytes = Vec::new();
-  bytes.try_reserve_exact(whole).ok()?;
-  while bytes.len() < whole {
-    let at = u64::try_from(bytes.len()).ok()?;
-    let piece = disk.piece(identity.0, len, at).await.ok()??;
-    if piece.is_empty() {
-      return None;
+#[cfg(test)]
+thread_local! {
+  /// The fills of their packs' pieces this shard's rebuilds make before they hold between two pieces, until a test sets
+  /// it again (none: never held): a test cancelling a rebuild between two pieces (C2) holds it there to do so.
+  pub(crate) static REPLAY_FILLS_BEFORE_HOLD: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
+}
+
+/// Repository `id`'s replay's wanted range of its pack filled ([`filled`]) by a recovery holding the shard's state:
+/// whether the replay goes on. Refused, the replay is given back and its refusal recorded.
+async fn filled_here(state: &mut ShardState, id: RepositoryId) -> bool {
+  let Some(pack) = state.vcs_stores.replay_packs.remove(&id) else {
+    return true;
+  };
+  let (pack, fill) = filled(pack).await;
+  pack_filled(state, id, (pack, fill))
+}
+
+/// What a fill of repository `id`'s replay's pack left, taken back by the shard: its pieces' most held counted, and
+/// kept for the next turn; refused, the replay given back and its refusal recorded. Whether the replay goes on.
+fn pack_filled(
+  state: &mut ShardState,
+  id: RepositoryId,
+  (pack, fill): (ReplayPack, Result<(), ReplayRefused>),
+) -> bool {
+  state.count_max(
+    REPLAY_PACK_HELD_MOST,
+    u64::try_from(pack.pieces.held_bytes()).unwrap_or(u64::MAX),
+  );
+  match fill {
+    Ok(()) => {
+      state.vcs_stores.replay_packs.insert(id, pack);
+      true
     }
-    bytes.extend_from_slice(&piece);
+    Err(refused) => {
+      abandon_git_replay(state, id);
+      let _ = replayed(state, id, Err(refused));
+      false
+    }
   }
-  (bytes.len() == whole).then_some(bytes)
+}
+
+/// `pack`'s next wanted range read from the node's store into its pieces (`StorePacks::fill`), awaited by its
+/// recovery's or rebuild's loop between two steps of its replay, never in one; its pieces' most held counted
+/// ([`REPLAY_PACK_HELD_MOST`]). Refused `Unlanded` where the store lacks a piece or the range passes the bound.
+async fn filled(mut pack: ReplayPack) -> (ReplayPack, Result<(), ReplayRefused>) {
+  let Some((offset, until)) = pack.wanted.take() else {
+    return (pack, Ok(()));
+  };
+  let (identity, len) = pack.pack;
+  let fill = pack.pieces.fill(&identity, len, offset, until).await;
+  (pack, fill.map_err(|_| ReplayRefused::Unlanded))
 }
 
 /// Whether a landed push's pack may be let go once landed (goal 93 item 2b): enabled so landed packs leave RAM on both
@@ -4031,18 +4271,28 @@ fn put_changeset(
   wanted: &ChangesetWanted,
   read: ChangesetRead,
 ) -> Result<(), ReplayRefused> {
-  let pack_read = read.pack.is_some();
-  for (bytes, identity) in [(read.names, wanted.named.0), (read.pack, wanted.packed.0)] {
-    if let Some(bytes) = bytes
-      && put_names_whole(state, &bytes) != Some(identity)
-    {
-      return Err(ReplayRefused::Unlanded);
-    }
+  let pack_read = !read.pack_held;
+  if let Some(bytes) = read.names
+    && put_names_whole(state, &bytes) != Some(wanted.named.0)
+  {
+    return Err(ReplayRefused::Unlanded);
   }
-  // The pack read whole for the replay is a landed push's, as its commit lets it go (goal 93 item 2b): owed its let-go
-  // again, run once a recovery ends (`recover_repository`), so a warm restart leaves out of RAM what its predecessor let
-  // go; a live rebuild's owes it to the repository's idle give-back, as a live commit under a push does. Never while the
-  // landed let-go is held ([`LANDED_LET_GO`]): this is the same let-go a commit's is.
+  if pack_read {
+    let disk = state.vcs_disk.clone().ok_or(ReplayRefused::Unlanded)?;
+    let bound = replay_pack_bound(&state.config, state.config.step_quantum_ns());
+    state.vcs_stores.replay_packs.insert(
+      id,
+      ReplayPack {
+        pieces: store_packs::StorePacks::new(disk, bound),
+        pack: wanted.packed,
+        wanted: None,
+      },
+    );
+  }
+  // The pack its replay reads from the node's store is a landed push's, as its commit lets it go (goal 93 item 2b):
+  // owed its let-go again, run once a recovery ends (`recover_repository`), so a warm restart leaves out of RAM what
+  // its predecessor let go; a live rebuild's owes it to the repository's idle give-back, as a live commit under a push
+  // does. Never while the landed let-go is held ([`LANDED_LET_GO`]): this is the same let-go a commit's is.
   #[cfg(test)]
   let pack_read = pack_read && !KEEP_LANDED.with(core::cell::Cell::get);
   if pack_read && LANDED_LET_GO {
@@ -4061,6 +4311,39 @@ fn put_changeset(
 /// Counter: git changesets a recovery or rebuild read from the node's store before replaying the record naming them
 /// (A-767 C5). Format: a counter name.
 pub(crate) const CHANGESET_READ: &str = "vcs_store.git_changeset_read";
+
+/// Counted most: the most bytes a git push itself held of its own pack at once: its put's window being filled, the pack
+/// put in the content store as it arrives (main's order of 2026-11-26, C3; `Push::pack_held`). At most a window. Format: a
+/// counter name.
+pub(crate) const PUSH_PACK_BUFFER_MOST: &str = "git_push.pack_buffer_most";
+/// Counter: the times a git push's reads widened what they keep of the objects read lately (`Push::widen_reading`).
+/// Format: a counter name.
+pub(crate) const PUSH_READ_CACHE_WIDENED: &str = "git_push.read_cache_widened";
+/// Counter: the times a git push's admission refused its read cache the room its chains asked: its reads past the grant
+/// rebuilt from their bases, never refused. Format: a counter name.
+pub(crate) const PUSH_READ_CACHE_REFUSED: &str = "git_push.read_cache_refused";
+/// Counted most: the most bytes a git push's read cache was allowed to keep. Format: a counter name.
+pub(crate) const PUSH_READ_CACHE_BUDGET_MOST: &str = "git_push.read_cache_budget_most";
+
+/// Counted most: the most bytes of its record's pack a git replay held at once while reading it from the node's store
+/// (C2 of w-git's close list, main's order of 2026-11-26: read whole, one buffer as long as the pack, a working set
+/// that grows with the push, §2 item 8). Within [`replay_pack_bound`]. Format: a counter name.
+pub(crate) const REPLAY_PACK_HELD_MOST: &str = "vcs_store.git_replay_pack_held_most";
+
+/// The most bytes of its record's pack a git replay reading it from the node's store holds at once (`StorePacks`'
+/// bound): the store's pieces that cover one turn's read of the pack, a chunk of `quantum_ns`
+/// (`DaemonConfig::archive_slice_bytes_within`, what a replay's turn reads, [`record_turn`]), and one piece more, since
+/// a chunk need not begin at a piece's start.
+///
+/// Derived: (the chunk over a piece, rounded up, and one) pieces of `slates_store::store::PIECE_BYTES`.
+pub(crate) fn replay_pack_bound(config: &crate::DaemonConfig, quantum_ns: u64) -> usize {
+  let piece = slates_store::store::PIECE_BYTES;
+  let chunk = usize::try_from(config.archive_slice_bytes_within(quantum_ns)).unwrap_or(usize::MAX);
+  chunk
+    .div_ceil(piece.max(1))
+    .saturating_add(1)
+    .saturating_mul(piece)
+}
 
 /// Repository `id`'s record at `index` where it names a changeset on the changeset log (record v7, A-767 C4).
 fn hg_reference(
@@ -4097,7 +4380,7 @@ async fn replay_hg_referenced(
     match stepped {
       PieceStep::More(more) => {
         replay = Some(more);
-        slices.unit_done().await;
+        slices.unit_done("a Mercurial changeset's revision").await;
       }
       PieceStep::Wanted(more, wanted) => {
         let room = crate::vcs_share::room(state, id).bytes;
@@ -4114,7 +4397,16 @@ async fn replay_hg_referenced(
       PieceStep::Store(mut more) => {
         let repository = u128::from_be_bytes(id.bytes);
         let answered = match more.store_wants() {
-          Some(wants) => hg_view::answer_wants_over(&disk, repository, wants).await,
+          Some(wants) => {
+            let step = hg_view::text_bytes_a_step(state);
+            hg_view::answer_wants_over(&disk, repository, wants, step)
+              .await
+              .map(|asks| {
+                state.count(hg_view::TEXT_REQUESTS, asks.requests);
+                state.count_max(hg_view::TEXT_COPIED_MOST_BYTES, asks.most_copied);
+              })
+              .is_some()
+          }
           None => false,
         };
         if !answered {
@@ -4169,15 +4461,21 @@ fn hg_step_in(
     return begun.map(HgStep::Begun).map_err(ReplayRefused::Mercurial);
   };
   let mut stepped = replay.step(bytes, content);
-  while matches!(stepped, Ok(true)) && slates_rt::futures::now_ns() < deadline_ns {
+  while matches!(stepped, Ok(true))
+    && slates_rt::futures::now_ns() < deadline_ns
+    && !replay.asking()
+  {
     stepped = replay.step(bytes, content);
   }
   match stepped {
+    Ok(true) if replay.asking() => Ok(HgStep::Asked(replay)),
     Ok(true) => Ok(HgStep::Stepped(Some(replay))),
     Ok(false) => {
+      let brought_back = replay.take_brought_back();
       let replayed = replay
         .finish(&mut store.index, content)
         .map_err(ReplayRefused::Mercurial)?;
+      store.brought_back.extend(brought_back);
       replayed_hg(store, &replayed).map(|_| HgStep::Stepped(None))
     }
     Err(refused) => {
@@ -4196,17 +4494,15 @@ fn replay_into(
   id: RepositoryId,
   bytes: &[u8],
   svn_room: Option<SvnRoom>,
-) -> Result<u64, ReplayRefused> {
+) -> Result<(), ReplayRefused> {
   let unheld = ReplayRefused::Git(GitRefused::NoStore);
   let content = stores.content.as_mut().ok_or(unheld.clone())?;
   match stores.entries.get_mut(&id) {
     Some(RepositoryStore::Git(store)) if lfs_record::is_lfs(bytes) => {
-      replay_lfs(content, store, bytes).map(|()| 0)
+      replay_lfs(content, store, bytes)
     }
     Some(RepositoryStore::Git(store)) => replay_git(content, store, bytes),
-    Some(RepositoryStore::Subversion(store)) => {
-      replay_svn(store, bytes, svn_room.ok_or(unheld)?).map(|()| 0)
-    }
+    Some(RepositoryStore::Subversion(store)) => replay_svn(store, bytes, svn_room.ok_or(unheld)?),
     Some(RepositoryStore::Mercurial(store)) => replay_hg(content, store, bytes),
     None => Err(unheld),
   }
@@ -4222,7 +4518,7 @@ fn replay_hg(
   content: &mut ContentStore,
   store: &mut HgStore,
   bytes: &[u8],
-) -> Result<u64, ReplayRefused> {
+) -> Result<(), ReplayRefused> {
   let replayed = slates_hg::import::record::replay(bytes, &mut store.index, content)
     .map_err(ReplayRefused::Mercurial)?;
   replayed_hg(store, &replayed)
@@ -4233,7 +4529,7 @@ fn replay_hg(
 fn replayed_hg(
   store: &mut HgStore,
   replayed: &slates_hg::import::record::Replayed,
-) -> Result<u64, ReplayRefused> {
+) -> Result<(), ReplayRefused> {
   if let Some((green, version, node)) = replayed.made {
     let newer = store
       .made
@@ -4244,7 +4540,7 @@ fn replayed_hg(
     }
   }
   if replayed.whole {
-    Ok(0)
+    Ok(())
   } else {
     Err(ReplayRefused::Released)
   }
@@ -4369,11 +4665,52 @@ fn svn_texts_inline(revision: &slates_svn::commit::revision::Revision) -> bool {
     })
 }
 
-/// Replay's end for repository `id`: its index, built whole, merged a slice at a time ([`index_upkeep::built`]). A
-/// Subversion repository's stored texts are not held again: they are its changesets' on the node's store, read through
-/// it (C2 stage B part 2 (b)).
+/// Replay's end for repository `id`: its index, built whole, merged a slice at a time ([`index_upkeep::built`]); a
+/// Mercurial store's revisions its replays kept from texts the node's changeset store gave noted for a home and let go,
+/// a turn at a time, as a landed push's are ([`let_go_brought_back`]). A Subversion repository's stored texts are not
+/// held again: they are its changesets' on the node's store, read through it (C2 stage B part 2 (b)). A git store's
+/// rebuild holds what its records name, as its live store does: nothing brought back to let go.
 fn replay_ended(state: &mut ShardState, id: RepositoryId) {
   index_upkeep::built(state, id);
+  let brought_back = match state.vcs_stores.entries.get_mut(&id) {
+    Some(RepositoryStore::Mercurial(store)) => core::mem::take(&mut store.brought_back),
+    _ => return,
+  };
+  if brought_back.is_empty() {
+    return;
+  }
+  let letting = let_go_brought_back(id, brought_back);
+  if slates_rt::futures::spawn_detached(letting).is_err() {
+    state.count(HG_BROUGHT_BACK_UNLET, 1);
+  }
+}
+
+/// Counter: the revisions a Mercurial replay kept from texts the node's changeset store gave (let go once landed, or
+/// never known here: a takeover's successor's, A-636 part 2c-2) and let go again once the replay ended, through the
+/// landed let-go (`hg_run::let_go_committed`; main 01a20182's ruling of 2026-11-24 13:12). Format: a counter name in the
+/// status report.
+pub(crate) const HG_BROUGHT_BACK_LET_GO: &str = "vcs_store.hg_brought_back_let_go";
+/// Counter: the bytes those revisions' let-go freed. Format: a counter name.
+pub(crate) const HG_BROUGHT_BACK_BYTES_LET_GO: &str = "vcs_store.hg_brought_back_bytes_let_go";
+/// Counter: their windows kept, a home holding them here. Format: a counter name.
+pub(crate) const HG_BROUGHT_BACK_PINNED: &str = "vcs_store.hg_brought_back_pinned";
+/// Counter: a replay's brought-back revisions with no task to let them go: they stay held. Format: a counter name.
+pub(crate) const HG_BROUGHT_BACK_UNLET: &str = "vcs_store.hg_brought_back_unlet";
+
+/// Lets go of repository `id`'s `brought_back` revisions ([`HgStore::brought_back`]), a turn at a time, then counts
+/// them ([`HG_BROUGHT_BACK_LET_GO`]).
+async fn let_go_brought_back(
+  id: RepositoryId,
+  brought_back: Vec<slates_hg::filerev::FileContents>,
+) {
+  let revisions = u64::try_from(brought_back.len()).unwrap_or(u64::MAX);
+  crate::repository::hg_run::let_go_committed(
+    id,
+    brought_back,
+    (HG_BROUGHT_BACK_BYTES_LET_GO, HG_BROUGHT_BACK_PINNED),
+  )
+  .await;
+  let _ = crate::state::with_state(|state| state.count(HG_BROUGHT_BACK_LET_GO, revisions));
 }
 
 /// The outcome of one record's replay, counted; a refused one leaves repository `id`'s store unserved, given back, with
@@ -4477,6 +4814,7 @@ pub(crate) type NodesToRestore<'a> = (
   &'a [(slates_vcs::ContentId, Vec<u8>)],
   &'a [(slates_vcs::ContentId, slates_vcs::ContentId)],
   &'a [(slates_vcs::ContentId, Vec<slates_cluster::homes::HomeOwner>)],
+  &'a [(slates_vcs::AwayAt, u64)],
   &'a [(slates_vcs::ContentId, u64)],
 );
 
@@ -4486,7 +4824,7 @@ pub(crate) type NodesToRestore<'a> = (
 pub(crate) fn restore_windows(
   state: &mut ShardState,
   pieces: &[(u64, Vec<u8>)],
-  (lists, names, region, aways): NodesToRestore<'_>,
+  (lists, names, region, aways, unnumbered): NodesToRestore<'_>,
 ) {
   if state.vcs_stores.content.is_some() {
     return;
@@ -4495,6 +4833,7 @@ pub(crate) fn restore_windows(
   state.vcs_stores.restored_region = region.to_vec();
   // The windows let go are taken in before the lists that name them, when the content store is made (A-767 C1 step 2b).
   state.vcs_stores.restored_aways = aways.to_vec();
+  state.vcs_stores.restored_aways_unnumbered = unnumbered.to_vec();
   // The lists and names are taken in when the content store is made over the windows (`VcsStores::content_made`).
   if !lists.is_empty() || !names.is_empty() {
     state.vcs_stores.restored_nodes = Some((lists.to_vec(), names.to_vec()));
@@ -4518,6 +4857,8 @@ fn release_unheld_windows(state: &mut ShardState) {
   let (restored, refused) = std::mem::take(&mut state.vcs_stores.nodes_restored);
   state.count(NODES_RESTORED, restored);
   state.count(NODES_UNRESTORED, refused);
+  let renumbered = std::mem::take(&mut state.vcs_stores.aways_renumbered);
+  state.count(AWAYS_RENUMBERED, renumbered);
   count_region_restored(state);
   // The free decision: the replayed greens' holds on their named objects taken first (A-760 (b) 4d), so no window a
   // green names is freed as unheld.
@@ -4552,15 +4893,192 @@ pub(crate) const HG_REPLAY_SEGMENTS: &str = "vcs_store.hg_replay_segments";
 /// counter name.
 pub(crate) const HG_REPLAY_RECORD_BYTES: &str = "vcs_store.hg_replay_record_bytes";
 
-/// Repository `id`'s record at `index` where it names an import's run of segment changesets (record v9, A-767 C1 step
-/// 3).
-fn hg_run(
-  state: &ShardState,
-  id: RepositoryId,
-  index: usize,
-) -> Option<slates_hg::import::record::Run> {
+/// A run of segment changesets a Mercurial record names (A-767 C1 step 3): an import's, by its sequences (record v9), or
+/// a push's, by its segment list homed and landed (record v12, ruling R).
+enum HgRun {
+  /// An import's run.
+  Import(slates_hg::import::record::Run),
+  /// A push's run.
+  Push(slates_hg::import::record::HomedRun),
+}
+
+/// Repository `id`'s record at `index` where it names a run of segment changesets ([`HgRun`]).
+fn hg_run(state: &ShardState, id: RepositoryId, index: usize) -> Option<HgRun> {
   let bytes = object_record(&state.db, &state.vcs_replica_records, id, index)?;
   slates_hg::import::record::run_of(bytes)
+    .map(HgRun::Import)
+    .or_else(|| slates_hg::import::record::homed_run_of(bytes).map(HgRun::Push))
+}
+
+/// The sequences of `run`'s segments in order, and the last sequence the run landed (a push's, its list's own): an
+/// import's from its record, a push's from its segment list read back from the node's store `disk` by its identity
+/// ([`keyed_bytes`]). None where the list is not there whole, or does not read as one.
+async fn run_sequences(
+  disk: &slates_store::owner::StoreHandle,
+  run: HgRun,
+) -> Option<(Vec<u64>, u64)> {
+  match run {
+    HgRun::Import(run) => Some((run.sequences().collect(), run.last()?)),
+    HgRun::Push(homed) => {
+      let bytes = keyed_bytes(disk, homed.list, homed.len).await?;
+      let entries = slates_hg::import::record::segment_list_of(&bytes)?;
+      Some((
+        entries.iter().map(|entry| entry.sequence).collect(),
+        homed.sequence,
+      ))
+    }
+  }
+}
+
+/// Counter: a push's segment, or its segment list, read from its region homes by identity and landed on this node's
+/// store at the owner's sequence, verbatim, before a rebuild replays it (ruling R piece (ii): a holder's replica).
+/// Format: a counter name.
+pub(crate) const HG_RUN_FETCHED: &str = "vcs_store.hg_run_fetched";
+/// Counter: one that could not be had: a section no home answered with bytes of its identity, or a landing the store
+/// refused; the rebuild is refused `Unlanded`. Format: a counter name.
+pub(crate) const HG_RUN_UNFETCHED: &str = "vcs_store.hg_run_unfetched";
+
+/// A push's run `homed` (record v12) of repository `id` made whole on this node's store `disk` (ruling R piece (ii),
+/// main 01a20182's ruling of 2026-11-26: the segment homed as it landed): its segment list, and each segment it names,
+/// kept where the store holds it at its sequence by its `Record`'s identity, else each of its three sections read from
+/// their region homes by identity ([`homes::read_in_region`], which takes only bytes of the identity asked) and landed
+/// verbatim at the owner's sequence. So a holder's replica replays the owner's changesets, the same bytes under the same
+/// identities (A-767 item 5). A section at a time is held, one segment's at most. The run's sequences and its last;
+/// none where any of it could not be had, counted. Off a shard (a recovery's replay, which reads its own store), the
+/// region is not asked.
+pub(crate) async fn homed_run_on_store(
+  disk: &slates_store::owner::StoreHandle,
+  id: RepositoryId,
+  homed: slates_hg::import::record::HomedRun,
+) -> Option<(Vec<u64>, u64)> {
+  let list = segment_list_on_store(disk, id, &homed).await?;
+  let entries = slates_hg::import::record::segment_list_of(&list)?;
+  for entry in &entries {
+    segment_on_store(disk, id, entry).await?;
+  }
+  Some((
+    entries.iter().map(|entry| entry.sequence).collect(),
+    homed.sequence,
+  ))
+}
+
+/// [`homed_run_on_store`]'s segment list: where `disk` holds it by its identity, else read from its region homes and
+/// landed verbatim at the run's sequence. None where it could not be had, counted.
+async fn segment_list_on_store(
+  disk: &slates_store::owner::StoreHandle,
+  id: RepositoryId,
+  homed: &slates_hg::import::record::HomedRun,
+) -> Option<Vec<u8>> {
+  if let Some(bytes) = keyed_bytes(disk, homed.list, homed.len).await {
+    return Some(bytes);
+  }
+  let bytes = fetched(homed.list).await?;
+  landed_verbatim(
+    disk,
+    (id, homed.sequence),
+    vec![(slates_store::log::SectionKind::Record, bytes.clone())],
+  )
+  .await?;
+  Some(bytes)
+}
+
+/// [`homed_run_on_store`]'s segment `entry`: kept where `disk` holds it at its sequence by its `Record`'s identity, else
+/// each of its three sections read from their region homes by identity and landed verbatim at the owner's sequence.
+/// None where any of it could not be had, counted.
+async fn segment_on_store(
+  disk: &slates_store::owner::StoreHandle,
+  id: RepositoryId,
+  entry: &slates_hg::import::record::SegmentEntry,
+) -> Option<()> {
+  use slates_store::log::SectionKind;
+  let repository = u128::from_be_bytes(id.bytes);
+  let held = segment_record(disk, repository, entry.sequence)
+    .await
+    .is_some_and(|record| blake3::hash(&record).as_bytes() == &entry.record.0);
+  if held {
+    return Some(());
+  }
+  let mut parts = Vec::new();
+  for (kind, (identity, _)) in [
+    (SectionKind::Record, entry.record),
+    (SectionKind::Payload, entry.payload),
+    (SectionKind::Texts, entry.texts),
+  ] {
+    parts.push((kind, fetched(identity).await?));
+  }
+  landed_verbatim(disk, (id, entry.sequence), parts).await
+}
+
+/// The object `identity` read from its region homes ([`homes::read_in_region`]) from this shard; none where no home
+/// answered with its bytes, counted [`HG_RUN_UNFETCHED`].
+async fn fetched(identity: [u8; 32]) -> Option<Vec<u8>> {
+  let (origin, shards) = crate::state::with_state(|state| (state.shard, state.shards.clone()))?;
+  let bytes = homes::read_in_region(
+    origin,
+    &shards,
+    slates_vcs::ContentId(identity),
+    crate::fleet::live_budget(),
+  )
+  .await;
+  if bytes.is_none() {
+    crate::state::with_state(|state| state.count(HG_RUN_UNFETCHED, 1));
+  }
+  bytes
+}
+
+/// `parts`, a changeset's sections as its owner landed them, landed on `disk` as repository `id`'s changeset `sequence`
+/// (the owner's), counted [`HG_RUN_FETCHED`]; none where the store refused it, counted [`HG_RUN_UNFETCHED`].
+async fn landed_verbatim(
+  disk: &slates_store::owner::StoreHandle,
+  (id, sequence): (RepositoryId, u64),
+  parts: Vec<slates_store::owner::Part>,
+) -> Option<()> {
+  let header = slates_store::log::Header {
+    tool: slates_store::log::Tool::Mercurial,
+    repository: u128::from_be_bytes(id.bytes),
+    sequence,
+    judged_over: sequence.saturating_sub(1),
+    grant: 0,
+    work: 0,
+    time_ns: slates_rt::futures::now_ns(),
+    sections: 0,
+  };
+  let landed = disk.land(header, parts).await.is_ok();
+  crate::state::with_state(|state| {
+    state.count(
+      if landed {
+        HG_RUN_FETCHED
+      } else {
+        HG_RUN_UNFETCHED
+      },
+      1,
+    );
+  });
+  landed.then_some(())
+}
+
+/// The `len` bytes the node's store `disk` keeps under `identity` (a keyed section: `SectionKind::keyed`), read a piece
+/// at a time and held to their identity before anyone decodes them; none where the store refuses or answers short, the
+/// heap refuses room for them, or they hash to another identity.
+pub(crate) async fn keyed_bytes(
+  disk: &slates_store::owner::StoreHandle,
+  identity: [u8; 32],
+  len: u64,
+) -> Option<Vec<u8>> {
+  let mut bytes = Vec::new();
+  bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+  let mut offset = 0u64;
+  while offset < len {
+    let piece = disk.piece(identity, len, offset).await.ok()??;
+    if piece.is_empty() {
+      return None;
+    }
+    let want = usize::try_from(len.saturating_sub(offset)).ok()?;
+    let taken = piece.get(..want.min(piece.len()))?;
+    bytes.extend_from_slice(taken);
+    offset = offset.saturating_add(u64::try_from(taken.len()).ok()?);
+  }
+  (blake3::hash(&bytes).as_bytes() == &identity).then_some(bytes)
 }
 
 /// The `Record` section of repository `repository`'s changeset `sequence`, read back from the node's changeset log: its
@@ -4648,12 +5166,15 @@ fn hg_segment_step(
 async fn replay_hg_run(
   state: &mut ShardState,
   id: RepositoryId,
-  run: slates_hg::import::record::Run,
+  run: HgRun,
   slices: &mut crate::recovery_slices::RecoverySlices,
 ) -> Result<(), ReplayRefused> {
   let disk = state.vcs_disk.clone().ok_or(ReplayRefused::Unlanded)?;
   let repository = u128::from_be_bytes(id.bytes);
-  for sequence in run.sequences() {
+  let (sequences, last) = run_sequences(&disk, run)
+    .await
+    .ok_or(ReplayRefused::Unlanded)?;
+  for sequence in sequences {
     let bytes = segment_record(&disk, repository, sequence)
       .await
       .ok_or(ReplayRefused::Unlanded)?;
@@ -4663,26 +5184,48 @@ async fn replay_hg_run(
       u64::try_from(bytes.len()).unwrap_or(u64::MAX),
     );
     let mut replay = None;
-    while let HgStep::Begun(begun) | HgStep::Stepped(Some(begun)) =
-      hg_segment_step(state, id, &bytes, replay.take(), slices.budget_ns())?
-    {
-      replay = Some(begun);
-      slices.unit_done().await;
+    loop {
+      match hg_segment_step(state, id, &bytes, replay.take(), slices.budget_ns())? {
+        HgStep::Begun(begun) | HgStep::Stepped(Some(begun)) => {
+          replay = Some(begun);
+          slices.unit_done("a Mercurial segment's step").await;
+        }
+        HgStep::Asked(mut more) => {
+          let step = hg_view::text_bytes_a_step(state);
+          let Some(asked) = replay_answered(&disk, id, (&mut more, step)).await else {
+            let _ = with_released(state, more);
+            return Err(ReplayRefused::Unlanded);
+          };
+          count_asked(state, asked);
+          replay = Some(more);
+        }
+        HgStep::Stepped(None) => break,
+      }
     }
   }
-  if let Some(last) = run.last() {
-    state.vcs_stores.landed_changeset(id, last);
-  }
+  state.vcs_stores.landed_changeset(id, last);
   Ok(())
 }
 
 /// [`replay_hg_run`] for a rebuild's task, which reaches the shard's state a step at a time.
-async fn rebuild_hg_run(id: RepositoryId, run: slates_hg::import::record::Run) -> Unit {
-  let Some(disk) = crate::state::with_state(|state| state.vcs_disk.clone()).flatten() else {
+async fn rebuild_hg_run(id: RepositoryId, run: HgRun) -> Unit {
+  let Some((disk, step)) = crate::state::with_state(|state| {
+    let step = hg_view::text_bytes_a_step(state);
+    state.vcs_disk.clone().map(|disk| (disk, step))
+  })
+  .flatten() else {
     return Unit::Refused(ReplayRefused::Unlanded);
   };
   let repository = u128::from_be_bytes(id.bytes);
-  for sequence in run.sequences() {
+  // A push's run made whole on this node's store first, its segments a holder lacks fetched from their homes.
+  let sequences = match run {
+    HgRun::Push(homed) => homed_run_on_store(&disk, id, homed).await,
+    run => run_sequences(&disk, run).await,
+  };
+  let Some((sequences, last)) = sequences else {
+    return Unit::Refused(ReplayRefused::Unlanded);
+  };
+  for sequence in sequences {
     let Some(bytes) = segment_record(&disk, repository, sequence).await else {
       return Unit::Refused(ReplayRefused::Unlanded);
     };
@@ -4702,6 +5245,21 @@ async fn rebuild_hg_run(id: RepositoryId, run: slates_hg::import::record::Run) -
       });
       match stepped {
         Some(Ok(HgStep::Begun(begun) | HgStep::Stepped(Some(begun)))) => replay = Some(begun),
+        Some(Ok(HgStep::Asked(mut more))) => {
+          match replay_answered(&disk, id, (&mut more, step)).await {
+            Some(asked) => {
+              crate::state::with_state(|state| count_asked(state, asked)).unwrap_or_default();
+              replay = Some(more);
+            }
+            None => {
+              crate::state::with_state(|state| {
+                let _ = with_released(state, more);
+              })
+              .unwrap_or_default();
+              return Unit::Refused(ReplayRefused::Unlanded);
+            }
+          }
+        }
         Some(Ok(HgStep::Stepped(None))) => break,
         Some(Err(refused)) => return Unit::Refused(refused),
         None => return Unit::Gone,
@@ -4709,10 +5267,7 @@ async fn rebuild_hg_run(id: RepositoryId, run: slates_hg::import::record::Run) -
       slates_rt::futures::yield_now().await;
     }
   }
-  if let Some(last) = run.last() {
-    crate::state::with_state(|state| state.vcs_stores.landed_changeset(id, last))
-      .unwrap_or_default();
-  }
+  crate::state::with_state(|state| state.vcs_stores.landed_changeset(id, last)).unwrap_or_default();
   Unit::Replayed
 }
 
@@ -4764,18 +5319,10 @@ async fn recover_repository(
     let outcome = if record.tool == VcsTool::Mercurial {
       hg_record_replayed(state, (record.id, index), slices).await
     } else {
-      if !fetched_before_turn(state, (record.id, index), &mut read_index).await {
-        break;
-      }
-      // A git record carrying a pack is replayed a turn's units a unit of the recovery (A-722 part 4).
-      let ns = state.config.step_quantum_ns();
-      match record_turn(state, (record.id, index), ns) {
-        Some(RecordTurn::More) => {
-          slices.unit_done().await;
-          continue;
-        }
-        Some(RecordTurn::Replayed(outcome)) => Some(outcome),
-        None => None,
+      match git_recovery_turn(state, (record.id, index), &mut read_index, slices).await {
+        Recovering::Again => continue,
+        Recovering::Stopped => break,
+        Recovering::Turned(outcome) => outcome,
       }
     };
     let Some(outcome) = outcome else {
@@ -4786,13 +5333,53 @@ async fn recover_repository(
       break;
     }
     index = index.saturating_add(1);
-    slices.unit_done().await;
+    slices.unit_done("a repository record's turn").await;
   }
   remake_greens(state, record, slices).await;
   // The landed packs its replay read whole from the node's store, let go again as their commits let them go
   // ([`put_changeset`]), once its greens' maps are made again: a warm restart leaves out of RAM what its predecessor
   // let go.
   let_go_owed(state, record.id);
+}
+
+/// What one turn of a git record's replay left its recovery ([`git_recovery_turn`]).
+enum Recovering {
+  /// The record replayed, or refused; none where it has no record there.
+  Turned(Option<Result<(), ReplayRefused>>),
+  /// More of the record to turn.
+  Again,
+  /// Its changeset's read or its pack's fill refused: the recovery stops.
+  Stopped,
+}
+
+/// One turn of repository `id`'s git record at `index` in its recovery: its changeset read from the node's store before
+/// its first turn ([`fetched_before_turn`]), then a turn's units a unit of the recovery (A-722 part 4), its pack's
+/// wanted range filled between two turns where it reads the pack a piece at a time (C2, [`filled_here`]).
+async fn git_recovery_turn(
+  state: &mut ShardState,
+  (id, index): (RepositoryId, usize),
+  read_index: &mut Option<usize>,
+  slices: &mut crate::recovery_slices::RecoverySlices,
+) -> Recovering {
+  if !fetched_before_turn(state, (id, index), read_index).await {
+    return Recovering::Stopped;
+  }
+  let ns = state.config.step_quantum_ns();
+  match record_turn(state, (id, index), ns) {
+    Some(RecordTurn::More) => {
+      slices.unit_done("a git record's turn").await;
+      Recovering::Again
+    }
+    Some(RecordTurn::Wants) => {
+      if filled_here(state, id).await {
+        Recovering::Again
+      } else {
+        Recovering::Stopped
+      }
+    }
+    Some(RecordTurn::Replayed(outcome)) => Recovering::Turned(Some(outcome)),
+    None => Recovering::Turned(None),
+  }
 }
 
 /// Each of `record`'s greens' map of its head made again as the live store holds it (A-664 part 3), and a Subversion
@@ -4819,9 +5406,8 @@ async fn remake_greens(
       svn_texts::rehold_head(state, record.id, green);
       crate::repository::svn_commit::fold_to_readers(state, green);
     }
-    slices.unit_done().await;
+    slices.unit_done("a repository's green made again").await;
   }
-  paths::whole_build::resume_owed(state, record.id);
 }
 
 /// Makes repository `id`'s store again from the log (module docs): what a commit whose entry was not made durable left
@@ -4862,7 +5448,7 @@ pub(crate) fn rebuild(state: &mut ShardState, id: RepositoryId) {
 /// records replayed in one step held its shard past the watchdog's window and crash-looped the daemon, as Mercurial's did.
 /// Its store made empty now and lent to nothing ([`VcsStores::rebuild_turns`]), its records replayed a record a turn by
 /// a task ([`rebuild_turn`]), and once the last is in, each green's map made again in slices by its build
-/// (`paths::whole_build`), whose end makes any commit owed.
+/// (`paths::whole_build`).
 fn rebuild_sliced(state: &mut ShardState, id: RepositoryId) {
   free(state, id);
   let Some(record) = state.db.partition().repositories().repository(id).cloned() else {
@@ -4895,57 +5481,138 @@ fn rebuild_sliced_from(state: &mut ShardState, record: &RepositoryRecord) {
 /// finds them held. One that no home answers is left missing, and the replay refuses it typed.
 async fn rebuild_turns(id: RepositoryId, generation: u64) {
   loop {
-    // A version-5 record's names and pack read from the node's store where this node lacks them (A-767 C5).
-    if let Some(Some((wanted, disk))) = crate::state::with_state(|state| {
-      let under_way = state.vcs_stores.rebuild_turns.get(&id).copied()?;
-      if under_way.0 != generation || state.vcs_stores.git_replays.contains_key(&id) {
-        return None;
-      }
-      let wanted = changeset_wanted(state, id, under_way.1, false)?;
-      Some((wanted, state.vcs_disk.clone()?))
-    }) {
-      let read = read_changeset(&disk, &wanted).await;
-      let _ = crate::state::with_state(|state| {
-        read.and_then(|read| put_changeset(state, id, &wanted, read))
-      });
-    }
-    while let Some(Some((origin, shards, identity))) =
-      crate::state::with_state(|state| names_to_fetch(state, id, generation))
-    {
-      let fetched =
-        homes::read_in_region(origin, &shards, identity, crate::fleet::live_budget()).await;
-      let put = crate::state::with_state(|state| match fetched {
-        Some(bytes) if put_names_whole(state, &bytes) == Some(identity) => {
-          state.count(NAMES_FETCHED, 1);
-          true
-        }
-        _ => {
-          state.count(NAMES_UNFETCHED, 1);
-          false
-        }
-      });
-      if put != Some(true) {
-        break;
-      }
-    }
-    // A Subversion record is read back from the node's store before its replay (C2): the register names it alone.
-    let place = crate::state::with_state(|state| {
-      let (current, index) = state.vcs_stores.rebuild_turns.get(&id).copied()?;
-      (current == generation)
-        .then(|| svn_to_fetch(state, id, index).map(|place| (index, place)))
-        .flatten()
-    })
-    .flatten();
-    if let Some((index, place)) = place
-      && let Some(fetched) = fetch_svn(id, index, place).await
-    {
-      crate::state::with_state(|state| state.vcs_stores.svn_fetched.insert(id, fetched));
+    changeset_read_for_rebuild(id, generation).await;
+    names_fetched_for_rebuild(id, generation).await;
+    svn_fetched_for_rebuild(id, generation).await;
+    if !pack_filled_for_rebuild(id, generation).await {
+      return;
     }
     if crate::state::with_state(|state| rebuild_turn(state, id, generation)) != Some(true) {
       return;
     }
     slates_rt::futures::yield_now().await;
   }
+}
+
+/// A version-5 record's names and pack read from the node's store where this node lacks them, before its replay begins
+/// in repository `id`'s rebuild of `generation` (A-767 C5; [`read_changeset`], [`put_changeset`]). The node's store is
+/// the first source, not the only one: a changeset it does not hold (a holder's of its owner's pushes, GAPS (d)) leaves
+/// what the content store lacks to the region's homes, asked next ([`names_fetched_for_rebuild`]), and a pack neither
+/// can fill is refused by the replay itself, `Unlanded` (`git_replay`). So a refused read or put here is not the
+/// rebuild's refusal; it is counted ([`CHANGESET_UNREAD`]), never dropped unseen (main 01a20182's ruling of 2026-11-27
+/// 06:00, (d)'s first standing defect; CLAUDE.md §2 item 9: ending the rebuild here refused every holder's replica).
+async fn changeset_read_for_rebuild(id: RepositoryId, generation: u64) {
+  let Some(Some((wanted, disk))) = crate::state::with_state(|state| {
+    let under_way = state.vcs_stores.rebuild_turns.get(&id).copied()?;
+    if under_way.0 != generation || state.vcs_stores.git_replays.contains_key(&id) {
+      return None;
+    }
+    let wanted = changeset_wanted(state, id, under_way.1, false)?;
+    Some((wanted, state.vcs_disk.clone()?))
+  }) else {
+    return;
+  };
+  let read = read_changeset(&disk, &wanted).await;
+  let _ = crate::state::with_state(|state| {
+    if read
+      .and_then(|read| put_changeset(state, id, &wanted, read))
+      .is_err()
+    {
+      state.count(CHANGESET_UNREAD, 1);
+    }
+  });
+}
+
+/// Counter: a changeset a rebuild wanted that the node's store did not give ([`changeset_read_for_rebuild`]): left to
+/// the region's homes, and refused by the replay where they cannot give it either. Format: a counter name in the
+/// daemon's status report.
+pub(crate) const CHANGESET_UNREAD: &str = "vcs_store.changeset_unread";
+
+/// A version-4 record's names and pack read from their region homes where this node does not hold them, before its
+/// replay begins in repository `id`'s rebuild of `generation` (A-724 piece 8c; [`names_to_fetch`]): each put into the
+/// content store, so the replay finds them held; one no home answers left missing, which the replay refuses typed.
+async fn names_fetched_for_rebuild(id: RepositoryId, generation: u64) {
+  while let Some(Some((origin, shards, identity))) =
+    crate::state::with_state(|state| names_to_fetch(state, id, generation))
+  {
+    let fetched =
+      homes::read_in_region(origin, &shards, identity, crate::fleet::live_budget()).await;
+    let put = crate::state::with_state(|state| match fetched {
+      Some(bytes) if put_names_whole(state, &bytes) == Some(identity) => {
+        state.count(NAMES_FETCHED, 1);
+        true
+      }
+      _ => {
+        state.count(NAMES_UNFETCHED, 1);
+        false
+      }
+    });
+    if put != Some(true) {
+      return;
+    }
+  }
+}
+
+/// A Subversion record read back from the node's store before its replay in repository `id`'s rebuild of `generation`
+/// (C2: the register names it alone).
+async fn svn_fetched_for_rebuild(id: RepositoryId, generation: u64) {
+  let place = crate::state::with_state(|state| {
+    let (current, index) = state.vcs_stores.rebuild_turns.get(&id).copied()?;
+    (current == generation)
+      .then(|| svn_to_fetch(state, id, index).map(|place| (index, place)))
+      .flatten()
+  })
+  .flatten();
+  if let Some((index, place)) = place
+    && let Some(fetched) = fetch_svn(id, index, place).await
+  {
+    crate::state::with_state(|state| state.vcs_stores.svn_fetched.insert(id, fetched));
+  }
+}
+
+/// A git record's pack read from the node's store a piece at a time (C2): the range its replay's last turn wanted in
+/// repository `id`'s rebuild of `generation`, filled here, off the step, and taken back only while this rebuild is
+/// still the repository's (a rebuild begun meanwhile gave this one's replay back). Whether the rebuild goes on.
+async fn pack_filled_for_rebuild(id: RepositoryId, generation: u64) -> bool {
+  #[cfg(test)]
+  while REPLAY_FILLS_BEFORE_HOLD.with(|left| left.get() == Some(0)) {
+    slates_rt::futures::yield_now().await;
+  }
+  let current = |state: &ShardState| {
+    state
+      .vcs_stores
+      .rebuild_turns
+      .get(&id)
+      .is_some_and(|(at, _)| *at == generation)
+  };
+  let wanting = crate::state::with_state(|state| {
+    let wants = current(state)
+      && state
+        .vcs_stores
+        .replay_packs
+        .get(&id)
+        .is_some_and(|pack| pack.wanted.is_some());
+    wants
+      .then(|| state.vcs_stores.replay_packs.remove(&id))
+      .flatten()
+  })
+  .flatten();
+  let Some(pack) = wanting else {
+    return true;
+  };
+  let left = filled(pack).await;
+  #[cfg(test)]
+  REPLAY_FILLS_BEFORE_HOLD.with(|left| left.set(left.get().map(|n| n.saturating_sub(1))));
+  crate::state::with_state(|state| {
+    if !current(state) {
+      return false;
+    }
+    let goes_on = pack_filled(state, id, left);
+    if !goes_on {
+      rebuild_ended(state, id);
+    }
+    goes_on
+  }) == Some(true)
 }
 
 /// Counter: a version-4 record's names or pack read from their region homes before its replay (A-724 piece 8c; A-722's
@@ -5003,7 +5670,7 @@ fn rebuild_turn_within(
     return false;
   }
   let advanced = match record_turn(state, (id, index), ns) {
-    Some(RecordTurn::More) => return true,
+    Some(RecordTurn::More | RecordTurn::Wants) => return true,
     Some(RecordTurn::Replayed(outcome)) => replayed(state, id, outcome),
     None => false,
   };
@@ -5022,6 +5689,9 @@ fn rebuild_turn_within(
 enum RecordTurn {
   /// A git record's replay under way: more turns remain.
   More,
+  /// A git record's replay under way, wanting its pack's next range read from the node's store
+  /// ([`ReplayPack::wanted`], filled by its loop before the next turn).
+  Wants,
   /// The record replayed, or refused.
   Replayed(Result<(), ReplayRefused>),
 }
@@ -5071,6 +5741,7 @@ fn record_turn(
     let lent = Lent::new(&mut *store, vcs_stores);
     git_turn_in(lent.stores, id, bytes, under_way, (deadline_ns, chunk))
   };
+  let chunk_bytes = u64::try_from(chunk).unwrap_or(u64::MAX);
   if !settle_in(store, vcs_stores) {
     state.count(CHARGE_SHORT, 1);
   }
@@ -5079,11 +5750,21 @@ fn record_turn(
       state.vcs_stores.git_replays.insert(id, replay);
       RecordTurn::More
     }
-    Ok(git_replay::Stepped::Done(unkept)) => {
-      state.count(VALUE_UNKEPT, unkept);
+    Ok(git_replay::Stepped::Wants(replay, offset)) => {
+      state.vcs_stores.git_replays.insert(id, replay);
+      if let Some(pack) = state.vcs_stores.replay_packs.get_mut(&id) {
+        pack.wanted = Some((offset, offset.saturating_add(chunk_bytes)));
+      }
+      RecordTurn::Wants
+    }
+    Ok(git_replay::Stepped::Done) => {
+      state.vcs_stores.replay_packs.remove(&id);
       RecordTurn::Replayed(Ok(()))
     }
-    Err(refused) => RecordTurn::Replayed(Err(refused)),
+    Err(refused) => {
+      state.vcs_stores.replay_packs.remove(&id);
+      RecordTurn::Replayed(Err(refused))
+    }
   })
 }
 
@@ -5106,7 +5787,8 @@ fn git_turn_in(
   };
   let turn = git_replay::Turn { deadline_ns, chunk };
   let mut now = slates_rt::futures::now_ns;
-  replay.step((content, store), (turn, &mut now))
+  let pieces = stores.replay_packs.get(&id).map(|pack| &pack.pieces);
+  replay.step((content, store), (turn, &mut now), pieces)
 }
 
 /// Counter: the turns a Subversion revision record's replay took (R4 of Ada's close list), each its rows' texts kept until
@@ -5223,6 +5905,7 @@ fn svn_step_in(
 
 /// Gives back what repository `id`'s git record's replay under way holds, where one is: its rebuild ended or replaced.
 fn abandon_git_replay(state: &mut ShardState, id: RepositoryId) {
+  state.vcs_stores.replay_packs.remove(&id);
   let Some(replay) = state.vcs_stores.git_replays.remove(&id) else {
     return;
   };
@@ -5419,38 +6102,61 @@ async fn replay_sliced(id: RepositoryId, aside: Option<slates_hg::index::HgIndex
         Opened::Units => {}
       }
     }
-    let outcome = match sectioned.as_mut() {
-      Some(changeset) => sectioned_unit(id, changeset, &mut replay).await,
-      None => record_unit(id, index, &mut replay),
-    };
-    match outcome {
-      Unit::More => {}
-      Unit::Replayed => {
-        sectioned = None;
-        let next = crate::state::with_state(|state| replayed(state, id, Ok(()))).unwrap_or(false);
-        if !next {
-          break;
-        }
-        index = index.saturating_add(1);
-      }
-      Unit::Refused(refused) => {
-        crate::state::with_state(|state| {
-          let _ = replayed(state, id, Err(refused));
-        })
-        .unwrap_or_default();
-        break;
-      }
-      Unit::Gone => break,
+    let outcome = next_unit(id, index, &mut sectioned, &mut replay).await;
+    if !unit_taken(id, outcome, (&mut sectioned, &mut index)) {
+      break;
     }
     slates_rt::futures::yield_now().await;
   }
   crate::state::with_state(|state| {
     state.vcs_stores.rebuilding.remove(&id);
-    index_upkeep::built(state, id);
+    replay_ended(state, id);
     state.vcs_stores.index_changed(id);
     release_aside(state, aside);
   })
   .unwrap_or_default();
+}
+
+/// [`replay_sliced`]'s next unit: of the changeset under way read from the changeset log, else of the register's record
+/// at `index`.
+async fn next_unit(
+  id: RepositoryId,
+  index: usize,
+  sectioned: &mut Option<Sectioned>,
+  replay: &mut Option<slates_hg::import::record::Replay>,
+) -> Unit {
+  match sectioned.as_mut() {
+    Some(changeset) => sectioned_unit(id, changeset, replay).await,
+    None => record_unit(id, index, replay).await,
+  }
+}
+
+/// What a unit's `outcome` leaves [`replay_sliced`] to do: whether the rebuild goes on, a record replayed moving it to
+/// the next (`index`), a refusal or a state gone ending it, either counted.
+fn unit_taken(
+  id: RepositoryId,
+  outcome: Unit,
+  (sectioned, index): (&mut Option<Sectioned>, &mut usize),
+) -> bool {
+  match outcome {
+    Unit::More => true,
+    Unit::Replayed => {
+      *sectioned = None;
+      let next = crate::state::with_state(|state| replayed(state, id, Ok(()))).unwrap_or(false);
+      if next {
+        *index = index.saturating_add(1);
+      }
+      next
+    }
+    Unit::Refused(refused) => {
+      crate::state::with_state(|state| {
+        let _ = replayed(state, id, Err(refused));
+      })
+      .unwrap_or_default();
+      false
+    }
+    Unit::Gone => false,
+  }
 }
 
 /// A changeset of the changeset log a rebuild is replaying (A-767 C4, C1).
@@ -5525,7 +6231,23 @@ async fn sectioned_unit(
     Some(Ok(PieceStep::Store(mut more))) => {
       let repository = u128::from_be_bytes(id.bytes);
       let answered = match more.store_wants() {
-        Some(wants) => hg_view::answer_wants_over(disk, repository, wants).await,
+        Some(wants) => {
+          let step = crate::state::with_state(|state| hg_view::text_bytes_a_step(state));
+          match step {
+            Some(step) => match hg_view::answer_wants_over(disk, repository, wants, step).await {
+              Some(asks) => {
+                crate::state::with_state(|state| {
+                  state.count(hg_view::TEXT_REQUESTS, asks.requests);
+                  state.count_max(hg_view::TEXT_COPIED_MOST_BYTES, asks.most_copied);
+                })
+                .unwrap_or_default();
+                true
+              }
+              None => false,
+            },
+            None => false,
+          }
+        }
         None => false,
       };
       if !answered {
@@ -5544,8 +6266,9 @@ async fn sectioned_unit(
   }
 }
 
-/// One unit of a register-held record's replay in a rebuild ([`hg_record_step`]).
-fn record_unit(
+/// One unit of a register-held record's replay in a rebuild ([`hg_record_step`]), an ask of the node's changeset store
+/// answered after it ([`replay_answered`]).
+async fn record_unit(
   id: RepositoryId,
   index: usize,
   replay: &mut Option<slates_hg::import::record::Replay>,
@@ -5559,6 +6282,33 @@ fn record_unit(
       *replay = Some(begun);
       Unit::More
     }
+    Some(Ok(HgStep::Asked(mut more))) => {
+      let Some((disk, step)) = crate::state::with_state(|state| {
+        let step = hg_view::text_bytes_a_step(state);
+        state.vcs_disk.clone().map(|disk| (disk, step))
+      })
+      .flatten() else {
+        crate::state::with_state(|state| {
+          let _ = with_released(state, more);
+        })
+        .unwrap_or_default();
+        return Unit::Refused(ReplayRefused::Unlanded);
+      };
+      match replay_answered(&disk, id, (&mut more, step)).await {
+        Some(asked) => {
+          crate::state::with_state(|state| count_asked(state, asked)).unwrap_or_default();
+          *replay = Some(more);
+          Unit::More
+        }
+        None => {
+          crate::state::with_state(|state| {
+            let _ = with_released(state, more);
+          })
+          .unwrap_or_default();
+          Unit::Refused(ReplayRefused::Unlanded)
+        }
+      }
+    }
     Some(Ok(HgStep::Stepped(None))) => Unit::Replayed,
     Some(Err(refused)) => Unit::Refused(refused),
     None => Unit::Gone,
@@ -5569,21 +6319,31 @@ fn record_unit(
 /// in, as a push's work is built from it, handed over rather than returned so a view borrowing the shard's state
 /// outlives nothing. For git, the push's own view over an empty push (`PushedObjects`), which reads every object from
 /// the repository's committed index once the push that brought them landed: the objects the eager create's build read
-/// from the same index and the push's quarantine. Its caller lends the stores room and the shard's chunk store first
-/// (`vcs_store::with_room`), as a push's build has them: the pack's windows are read from that chunk store, and its
+/// from the same index and the push's quarantine. For Mercurial, `layout`, the owed line's trees its materialization
+/// laid out (`hg_push::owed_layout`, main's ruling (A) of 2026-11-26), over the repository's committed index and content
+/// store (`hg_push::lend_owed`); none laid out, none lent. Its caller lends the stores room and the shard's chunk store
+/// first (`vcs_store::with_room`), as a push's build has them: the pack's windows are read from that chunk store, and its
 /// parses are admitted the lent room. None for another tool's repository, or a store not held here, whose owing green
 /// answers its readers `ContentUnavailable`. Whether there were any.
 pub(crate) fn with_owed_push_objects(
   state: &crate::state::ShardState,
-  repository: Option<RepositoryId>,
+  (repository, layout): (
+    Option<RepositoryId>,
+    Option<&mut slates_hg::push::tree::Layout>,
+  ),
   read: &mut dyn FnMut(&dyn slates_merge::push::PushObjects),
 ) -> bool {
-  let Some((content, git)) = repository.and_then(|repository| state.vcs_stores.git_ref(repository))
-  else {
+  let Some(repository) = repository else {
     return false;
   };
-  let empty = Push::new(git.repository.format());
-  let objects = slates_git::store::views::PushedObjects::new(&git.repository, content, &empty);
-  read(&objects);
-  true
+  if let Some((content, git)) = state.vcs_stores.git_ref(repository) {
+    let empty = Push::new(git.repository.format());
+    let objects = slates_git::store::views::PushedObjects::new(&git.repository, content, &empty);
+    read(&objects);
+    return true;
+  }
+  match layout {
+    Some(layout) => crate::repository::hg_push::lend_owed(state, repository, layout, read),
+    None => false,
+  }
 }

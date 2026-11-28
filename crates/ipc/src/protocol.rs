@@ -4881,7 +4881,7 @@ pub enum Refusal {
     owner: Option<u64>,
   },
   /// A submit to the green of a repository whose server makes a commit of each version (a Subversion repository's: its
-  /// revision) ran outside a recorded request, a dispatch no answer can wait on (goal 93, main's rulings of 2026-11-23:
+  /// revision; a git repository's: its commit, since 2026-11-24, A-896) ran outside a recorded request, a dispatch no answer can wait on (goal 93, main's rulings of 2026-11-23:
   /// the store is the truth, with no second path). The version, its commit on the node's changeset store and the
   /// register's entry are one durable step whose answer waits for the store's landing, so only a recorded verb can
   /// make it. Nothing was judged or recorded, and the same dispatch again is refused the same way. Until 2026-11-23
@@ -4989,6 +4989,20 @@ pub enum ImportFault {
     revision: Option<u64>,
     /// The path the refusal names, empty where it names none.
     path: String,
+    /// The repository's youngest revision as the refusal left it: the last that landed.
+    landed: u64,
+  },
+  /// A Subversion dump's revision whose history and change index alone would reserve more of its green's retention than
+  /// the green may hold (goal 93, main's red of 2026-11-23: the green's cap, `caps.green_chain_bytes`, less what it
+  /// holds once its history is folded): the revision, what it would reserve, the room, and the last revision that
+  /// landed. Nothing of the revision was staged; the repository stands at `landed`. Appended.
+  RetentionPastRoom {
+    /// The revision.
+    revision: u64,
+    /// What its version would reserve of the green's retention, in bytes.
+    reserved: u64,
+    /// What the green may reserve, in bytes.
+    room: u64,
     /// The repository's youngest revision as the refusal left it: the last that landed.
     landed: u64,
   },

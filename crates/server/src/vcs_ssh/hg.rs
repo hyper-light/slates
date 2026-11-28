@@ -263,6 +263,7 @@ fn answered_step<S: HgStores>(
 ) -> Result<Progress, Refused> {
   // A-740: a shard stuck in a step names it.
   let _doing = slates_rt::futures::doing("vcs_ssh::hg::answered_step");
+  let began = thread_cpu_ns();
   let answer_room = stores
     .fetch_turn(repository)
     .map_or(room, |(turn_room, _)| turn_room);
@@ -276,7 +277,46 @@ fn answered_step<S: HgStores>(
     let mut held = Admission::new(room);
     *generation = Some(stores.hold(repository, &mut held).ok_or_else(unheld)?);
   }
+  step_ran(began);
   Ok(progress)
+}
+
+/// Counter: the most thread CPU one step of a Mercurial SSH session's serving took on its shard, kept as a maximum (an
+/// answered step, or a stream's turn past its store asks): what a poll of the session holds the shard for, by the CPU so
+/// that a loaded machine's preemption is not counted (main's watchdog A/B at a95b34dfa: a clone's session held its shard
+/// 1,023 ms at load 54). Format: a counter name in the status report.
+pub(crate) const STEP_MOST_CPU_NS: &str = "vcs_store.hg_ssh_step_most_cpu_ns";
+/// Counter: those serving steps. Format: a counter name in the status report.
+pub(crate) const STEPS: &str = "vcs_store.hg_ssh_steps";
+
+/// The calling thread's CPU time, nanoseconds (`slates_rt::registry::calling_thread_cpu`); none where the platform reads
+/// none.
+#[cfg(not(windows))]
+pub(crate) fn thread_cpu_ns() -> Option<u64> {
+  slates_rt::registry::calling_thread_cpu().map(|reading| reading.spent_ns)
+}
+
+/// [`thread_cpu_ns`] on Windows: the thread's cycles at the rate measured once a process (`slates_machine::own_cpu`, as
+/// `daemon::shard_thread_cpu_ns` reads it). The thread time Windows keeps (`GetThreadTimes`) is charged a scheduler tick
+/// at a time, about 15.6 ms, so a serving step of under a millisecond read none: on CI's windows-11-arm (diag run
+/// 45986066740) a clone's 6 serving steps and 13 polls all read 0 ns, and its step counter recorded nothing.
+#[cfg(windows)]
+pub(crate) fn thread_cpu_ns() -> Option<u64> {
+  slates_machine::own_cpu::own_cpu_ns()
+}
+
+/// A serving step that began at thread CPU `began` ended: counted ([`STEPS`]), and its CPU ([`STEP_MOST_CPU_NS`]) where
+/// the thread's CPU can be read.
+fn step_ran(began: Option<u64>) {
+  let ran = began
+    .zip(thread_cpu_ns())
+    .map(|(began, ended)| ended.saturating_sub(began));
+  let _ = crate::state::with_state(|state| {
+    state.count(STEPS, 1);
+    if let Some(ran) = ran {
+      state.count_max(STEP_MOST_CPU_NS, ran);
+    }
+  });
 }
 
 /// A stream's turn (A-745, §4.17.1 "A fetch's answer"): what its next step asks of the node's changeset store answered
@@ -302,6 +342,7 @@ async fn streamed_turn<S: HgStores>(
     {
       return Err(unheld());
     }
+    let began = thread_cpu_ns();
     let mut admission = Admission::new(turn_room);
     let start = slates_rt::futures::now_ns();
     let bound = usize::try_from(turn_room).unwrap_or(usize::MAX);
@@ -322,6 +363,7 @@ async fn streamed_turn<S: HgStores>(
       })
       .ok_or_else(unheld)?;
     paced.close(slates_rt::futures::now_ns(), costs);
+    step_ran(began);
     crate::vcs_store::hg_view::turn_taken();
     // A-724 piece 3d: what the turn wrote, learned as the fetch's demand once its answer ends.
     stores.wrote(

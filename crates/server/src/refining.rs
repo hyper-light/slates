@@ -19,6 +19,11 @@
 //! (`verbs::compose_increment`). A verb whose work changed since (another journal length) finds none and owes one
 //! again.
 //!
+//! The job is a state machine, [`RefineJob`], whose [`RefineJob::turn`] takes one turn on the shard's state; its task
+//! calls it between yields and brings back what a turn's read met let go. It is the job's only driver: a test-only one
+//! that took the turns on a held shard gave a job up where a turn met a let-go window, which the task brings back
+//! (`tests`, the let-go base's red; main's ruling of 2026-11-26).
+//!
 //! **Bounds.**
 //! - A copy slice is the shard's derived copy slice (its measured memcpy rate over half its quantum).
 //! - A refinement unit is `refine::WORK_PER_TICK` of work.
@@ -37,6 +42,9 @@ use slates_merge::increment::{PostStatePlan, VolumeOp};
 use slates_merge::ops_doc::OpsDoc;
 
 use crate::state::ShardState;
+
+#[cfg(test)]
+mod tests;
 
 /// Format: a refinement job started, the non-vacuity count of this module.
 pub(crate) const REFINE_STARTED: &str = "merge.refine.started";
@@ -133,7 +141,9 @@ fn compose_base(
   if let Some(replica) = state
     .merge
     .replicas
-    .get(&slates_db::register::ObjectId(green.bytes))
+    .lend(&crate::merge_service::replica_key(
+      slates_db::register::ObjectId(green.bytes),
+    ))
   {
     return Some(replica.base_for(base_version, journal));
   }
@@ -181,6 +191,7 @@ pub(crate) fn owed_pairs(
       if let Some(work_state) = w {
         let files_base = crate::work_files::Base {
           green: None,
+          green_id: None,
           fetched: None,
           version: base_version,
           entries: Some(&work_state.entries),
@@ -383,7 +394,7 @@ fn copy_named(
   let take = slice.min(total.saturating_sub(from));
   let plane = crate::vcs_store::named_objects::plane(&state.vcs_stores, &state.store.content);
   let page = crate::vcs_store::named_objects::page_of(
-    "",
+    ("", None),
     slates_merge::engine::ContentAt::Named(identity),
     (u64::try_from(from).ok()?, u64::try_from(take).ok()?),
     plane.as_ref(),
@@ -438,7 +449,9 @@ fn copy_step(
       if let Some(replica) = state
         .merge
         .replicas
-        .get(&slates_db::register::ObjectId(green.bytes))
+        .lend(&crate::merge_service::replica_key(
+          slates_db::register::ObjectId(green.bytes),
+        ))
       {
         let content = replica.content_ref_at(&copy.base_path, base_version)?;
         let bytes = crate::vcs_store::named_objects::bytes_of(&copy.base_path, content).ok()?;
@@ -459,6 +472,7 @@ fn with_base<R>(
   if let Some(engine) = state.greens.get(&green) {
     return f(crate::work_files::Base {
       green: Some(&*engine),
+      green_id: Some(green),
       fetched: None,
       version,
       entries: None,
@@ -468,10 +482,13 @@ fn with_base<R>(
   if let Some(replica) = state
     .merge
     .replicas
-    .get(&slates_db::register::ObjectId(green.bytes))
+    .lend(&crate::merge_service::replica_key(
+      slates_db::register::ObjectId(green.bytes),
+    ))
   {
     return f(crate::work_files::Base {
-      green: Some(replica),
+      green: Some(&replica),
+      green_id: None,
       fetched: None,
       version,
       entries: None,
@@ -480,6 +497,7 @@ fn with_base<R>(
   }
   f(crate::work_files::Base {
     green: None,
+    green_id: None,
     fetched: crate::work_home::parked_fetched(state, work),
     version,
     entries: None,
@@ -493,17 +511,441 @@ type Job = (
   Key,
 );
 
-/// `work`'s refinement job for `owed` (module docs).
+/// `work`'s refinement job for `owed` (module docs): its task runs [`RefineJob::turn`] on the shard's state a turn at a
+/// time, yielding between turns, and brings back what a turn's read met let go before the turn is taken again.
 fn job(work: DbVolumeId, green: DbVolumeId, owed: Owed) -> Job {
-  let Owed {
-    key,
-    doc,
-    plan,
-    pairs,
-  } = owed;
-  let task = async move {
-    let at = (work, green, key.0);
-    let mut copies: Vec<Copy> = pairs
+  let key = owed.key;
+  (Box::pin(task_of(RefineJob::new(work, green, owed))), key)
+}
+
+/// `job`'s task (module docs).
+async fn task_of(mut job: RefineJob) {
+  loop {
+    match crate::state::with_state(|s| job.turn(s)) {
+      Some(Turned::More) => slates_rt::futures::yield_now().await,
+      // A read of a let-go window (A-760 (b) 4d) is never lost: its windows are brought back and kept, and the same
+      // slice copied again at once; a store that cannot give them back gives the job up, counted.
+      Some(Turned::BringBack(away)) => {
+        let brought = crate::vcs_store::named_objects::bring_back_reads(&away)
+          .await
+          .ok();
+        let _ = crate::state::with_state(|s| job.brought(s, brought));
+      }
+      Some(Turned::Done) | None => return,
+    }
+  }
+}
+
+/// What a turn of a job left ([`RefineJob::turn`]).
+pub(crate) enum Turned {
+  /// More turns are owed: the task yields first.
+  More,
+  /// A copy step met these let-go windows: brought back, then the same step taken again.
+  BringBack(Vec<crate::vcs_store::named_objects::AwayRead>),
+  /// The job ended: its result kept, or given up.
+  Done,
+}
+
+/// What a job's refinement gives back: the refined document and plan, the refiner's scratch, and the copies it read.
+type Refined = (
+  OpsDoc,
+  PostStatePlan,
+  slates_merge::refine::Refiner,
+  Vec<Copy>,
+);
+
+/// A refinement job between its turns (module docs), its stages in order: the copies a slice a turn, the refinement a
+/// pace turn a step, what it held given back a buffer a turn, and the parked submit's increment, verdict and encoding
+/// a bounded slice a turn (A-787 part 3). Each turn is one call over the shard's state ([`RefineJob::turn`]), so the
+/// task and a test's driver take the same turns.
+pub(crate) struct RefineJob {
+  work: DbVolumeId,
+  green: DbVolumeId,
+  key: Key,
+  stage: Stage,
+  turns: TurnCounts,
+  longest: u64,
+  /// The windows a copy step's read brought back, kept until that step is copied again (A-760 (b) 4d).
+  pins: Vec<crate::vcs_store::named_objects::ReadPin>,
+}
+
+/// Where a job stands ([`RefineJob`]).
+enum Stage {
+  /// Copying pair `index`'s `side`.
+  Copying {
+    copies: Vec<Copy>,
+    index: usize,
+    side: Side,
+    doc: OpsDoc,
+    plan: PostStatePlan,
+  },
+  /// The refinement, driven a pace turn a step.
+  Refining {
+    refining: core::pin::Pin<Box<dyn core::future::Future<Output = Refined>>>,
+    pace: slates_merge::pace::Pace,
+  },
+  /// What it held given back a buffer a turn.
+  Releasing {
+    doc: OpsDoc,
+    plan: PostStatePlan,
+    copies: std::vec::IntoIter<Copy>,
+    refiner: slates_merge::refine::Refiner,
+  },
+  /// The parked submit's increment, verdict and encoding.
+  Preparing {
+    doc: OpsDoc,
+    plan: PostStatePlan,
+    preparing: Preparing,
+  },
+  /// Its result to keep at its next turn. What it prepared stays boxed, as its step left it: it holds the increment, its
+  /// verdict and its encoding, several times any other stage's size.
+  Finishing {
+    refined: Option<(OpsDoc, PostStatePlan)>,
+    prepared: Option<Box<Prepared>>,
+  },
+  /// Ended.
+  Done,
+}
+
+/// Where a preparation stands ([`Stage::Preparing`]).
+enum Preparing {
+  /// Its evidence not yet read.
+  Begun,
+  /// The post-state laid from op `next` (byte `sub_off` within that op), then resized up to `size`.
+  Laying {
+    evidence: Vec<[u8; 32]>,
+    post: Vec<u8>,
+    size: usize,
+    next: usize,
+    sub_off: u64,
+  },
+  /// The document's encoding next.
+  Encoding {
+    evidence: Vec<[u8; 32]>,
+    post: Vec<u8>,
+  },
+  /// The identity hashed incrementally across the document's encoding and post-state ([`HashingState`]).
+  Hashing(HashingState),
+  /// The increment made; checked whole against the one the submit's step composes (a debug build's oracle, A-821).
+  Checking {
+    evidence: Vec<[u8; 32]>,
+    increment: Box<slates_merge::engine::Increment>,
+  },
+  /// Owner-shard sliced preparation: increment encoding, large-increment staging, verdict computation, and pre-making.
+  Owner(Box<OwnerPrep>),
+}
+
+/// State carried across bounded turns while hashing an increment's identity ([`Preparing::Hashing`]).
+struct HashingState {
+  /// Submit evidence carried into the finished increment.
+  evidence: Vec<[u8; 32]>,
+  /// Laid post-state bytes hashed after `doc_bytes` and moved into the increment.
+  post: Vec<u8>,
+  /// Encoded [`OpsDoc`] bytes hashed before `post`; dropped once finalized.
+  doc_bytes: Vec<u8>,
+  /// Running BLAKE3 hasher for the increment identity.
+  hasher: Box<blake3::Hasher>,
+  /// Bytes hashed so far across `doc_bytes` followed by `post`.
+  hashed: usize,
+}
+
+/// Owner-shard cooperative preparation shared by local ([`RefineJob`]) and cross-shard ([`start_owner_prepare`])
+/// submits (A-892): slices `IncrementEncoder`, `AheadHold` content-store staging, verdict computation, and
+/// `Green::make_step` file assembly across bounded shard turns.
+struct OwnerPrep {
+  green: DbVolumeId,
+  evidence: Vec<[u8; 32]>,
+  increment: Option<Box<slates_merge::engine::Increment>>,
+  stage: OwnerStage,
+}
+
+/// Where an [`OwnerPrep`] stands.
+enum OwnerStage {
+  Encoding {
+    encoder: slates_merge::engine::IncrementEncoder,
+  },
+  Staging {
+    hold: Box<crate::held_ahead::AheadHold>,
+  },
+  Computing {
+    encoded: Option<Vec<u8>>,
+    held: Option<crate::held_ahead::HeldAhead>,
+  },
+  Judging {
+    computed: Box<slates_merge::engine::Computed>,
+    encoded: Option<Vec<u8>>,
+    held: Option<crate::held_ahead::HeldAhead>,
+  },
+  Making {
+    judged: Box<slates_merge::engine::Judged>,
+    encoded: Option<Vec<u8>>,
+    held: Option<crate::held_ahead::HeldAhead>,
+  },
+  Done,
+}
+
+/// What one bounded turn of [`OwnerPrep::step`] left.
+enum OwnerStepped {
+  More,
+  Ended(Option<Box<Prepared>>),
+}
+
+impl OwnerPrep {
+  fn new(
+    green: DbVolumeId,
+    evidence: Vec<[u8; 32]>,
+    increment: Box<slates_merge::engine::Increment>,
+  ) -> Self {
+    let encoder = increment.begin_encode();
+    Self {
+      green,
+      evidence,
+      increment: Some(increment),
+      stage: OwnerStage::Encoding { encoder },
+    }
+  }
+
+  fn finish_prepared(
+    &mut self,
+    computed: Option<slates_merge::engine::Computed>,
+    made: Option<slates_merge::engine::Judged>,
+    encoded: Option<Vec<u8>>,
+    held: Option<crate::held_ahead::HeldAhead>,
+  ) -> Option<Box<Prepared>> {
+    let increment = *self.increment.take()?;
+    let id = increment.id;
+    Some(Box::new(Prepared {
+      evidence: std::mem::take(&mut self.evidence),
+      increment: Some(increment),
+      id,
+      computed,
+      made,
+      encoded,
+      held,
+    }))
+  }
+
+  fn step(
+    &mut self,
+    state: &mut ShardState,
+    still_live: &impl Fn(&ShardState) -> Option<()>,
+  ) -> OwnerStepped {
+    match std::mem::replace(&mut self.stage, OwnerStage::Done) {
+      OwnerStage::Encoding { encoder } => self.step_encoding(state, encoder, still_live),
+      OwnerStage::Staging { hold } => self.step_staging(state, hold, still_live),
+      OwnerStage::Computing { encoded, held } => {
+        self.step_computing(state, encoded, held, still_live)
+      }
+      OwnerStage::Judging {
+        computed,
+        encoded,
+        held,
+      } => self.step_judging(state, computed, (encoded, held), still_live),
+      OwnerStage::Making {
+        judged,
+        encoded,
+        held,
+      } => self.step_making(state, judged, (encoded, held), still_live),
+      OwnerStage::Done => OwnerStepped::Ended(None),
+    }
+  }
+
+  fn step_encoding(
+    &mut self,
+    state: &ShardState,
+    mut encoder: slates_merge::engine::IncrementEncoder,
+    still_live: &impl Fn(&ShardState) -> Option<()>,
+  ) -> OwnerStepped {
+    let (Some(()), Some(increment)) = (still_live(state), self.increment.as_deref()) else {
+      return OwnerStepped::Ended(None);
+    };
+    let slice = state
+      .config
+      .copy_slice_bytes_within(state.config.step_quantum_ns())
+      .max(1);
+    if !encoder.step(increment, slice) {
+      self.stage = OwnerStage::Encoding { encoder };
+      return OwnerStepped::More;
+    }
+    let encoded = encoder.finish();
+    if crate::verbs::carries(state, encoded.len()) {
+      self.stage = OwnerStage::Computing {
+        encoded: Some(encoded),
+        held: None,
+      };
+    } else {
+      let version = state
+        .db
+        .partition()
+        .green_head(self.green)
+        .saturating_add(1);
+      let hold =
+        crate::held_ahead::AheadHold::from_encoded(self.green, version, increment.id, encoded);
+      self.stage = OwnerStage::Staging {
+        hold: Box::new(hold),
+      };
+    }
+    OwnerStepped::More
+  }
+
+  fn step_staging(
+    &mut self,
+    state: &mut ShardState,
+    mut hold: Box<crate::held_ahead::AheadHold>,
+    still_live: &impl Fn(&ShardState) -> Option<()>,
+  ) -> OwnerStepped {
+    if still_live(state).is_none() {
+      return OwnerStepped::Ended(None);
+    }
+    match hold.unit(state) {
+      Ok(crate::held_ahead::Ahead::More) => {
+        self.stage = OwnerStage::Staging { hold };
+      }
+      Ok(crate::held_ahead::Ahead::Held(held)) => {
+        self.stage = OwnerStage::Computing {
+          encoded: None,
+          held: Some(held),
+        };
+      }
+      Err(_) => {
+        self.stage = OwnerStage::Computing {
+          encoded: None,
+          held: None,
+        };
+      }
+    }
+    OwnerStepped::More
+  }
+
+  fn step_computing(
+    &mut self,
+    state: &mut ShardState,
+    encoded: Option<Vec<u8>>,
+    held: Option<crate::held_ahead::HeldAhead>,
+    still_live: &impl Fn(&ShardState) -> Option<()>,
+  ) -> OwnerStepped {
+    let computed = still_live(state).and_then(|()| {
+      let increment = self.increment.as_deref()?;
+      state.greens.get(&self.green)?.compute(increment).ok()
+    });
+    let Some(computed) = computed else {
+      if let Some(h) = held {
+        crate::held_ahead::give_back(state, &[h]);
+      }
+      return OwnerStepped::Ended(None);
+    };
+    let slice = state
+      .config
+      .copy_slice_bytes_within(state.config.step_quantum_ns());
+    let post_len = self.increment.as_deref().map_or(0, |inc| {
+      u64::try_from(inc.post_state.len()).unwrap_or(u64::MAX)
+    });
+    if post_len <= slice {
+      return OwnerStepped::Ended(self.finish_prepared(Some(computed), None, encoded, held));
+    }
+    self.stage = OwnerStage::Judging {
+      computed: Box::new(computed),
+      encoded,
+      held,
+    };
+    OwnerStepped::More
+  }
+
+  fn step_judging(
+    &mut self,
+    state: &mut ShardState,
+    computed: Box<slates_merge::engine::Computed>,
+    (encoded, held): (Option<Vec<u8>>, Option<crate::held_ahead::HeldAhead>),
+    still_live: &impl Fn(&ShardState) -> Option<()>,
+  ) -> OwnerStepped {
+    if still_live(state).is_none() {
+      if let Some(h) = held {
+        crate::held_ahead::give_back(state, &[h]);
+      }
+      return OwnerStepped::Ended(None);
+    }
+    let judged = self.increment.as_deref_mut().and_then(|increment| {
+      let mut engine = state.greens.get_mut(&self.green)?;
+      match engine.judge_computed_taking(increment, *computed) {
+        Ok(slates_merge::engine::Judgment::Accepted(judged)) => Some(judged),
+        _ => None,
+      }
+    });
+    match judged {
+      Some(judged) => {
+        self.stage = OwnerStage::Making {
+          judged: Box::new(judged),
+          encoded,
+          held,
+        };
+        OwnerStepped::More
+      }
+      None => OwnerStepped::Ended(self.finish_prepared(None, None, encoded, held)),
+    }
+  }
+
+  fn step_making(
+    &mut self,
+    state: &mut ShardState,
+    mut judged: Box<slates_merge::engine::Judged>,
+    (encoded, held): (Option<Vec<u8>>, Option<crate::held_ahead::HeldAhead>),
+    still_live: &impl Fn(&ShardState) -> Option<()>,
+  ) -> OwnerStepped {
+    let Some(increment) = self.increment.as_deref_mut() else {
+      if let Some(h) = held {
+        crate::held_ahead::give_back(state, &[h]);
+      }
+      return OwnerStepped::Ended(None);
+    };
+    if still_live(state).is_none() {
+      judged.restore_into(increment);
+      if let Some(h) = held {
+        crate::held_ahead::give_back(state, &[h]);
+      }
+      return OwnerStepped::Ended(None);
+    }
+    let slice = state
+      .config
+      .copy_slice_bytes_within(state.config.step_quantum_ns())
+      .max(1);
+    let step = state
+      .greens
+      .get(&self.green)
+      .map(|engine| engine.make_step(&mut judged, slice));
+    match step {
+      Some(Ok(made)) if made.done => {
+        // Restore post_state/read onto `increment` (zero clone) so all submit-time checks
+        // (`retention_secured`, `chain_room_admitted`, retries, head-moved fallback) see the full
+        // increment while `judged.effects` retains every pre-made file buffer for `commit_judged_for`.
+        judged.restore_buffers_into(increment);
+        OwnerStepped::Ended(self.finish_prepared(None, Some(*judged), encoded, held))
+      }
+      Some(Ok(_)) => {
+        self.stage = OwnerStage::Making {
+          judged,
+          encoded,
+          held,
+        };
+        OwnerStepped::More
+      }
+      _ => {
+        judged.restore_into(increment);
+        OwnerStepped::Ended(self.finish_prepared(None, None, encoded, held))
+      }
+    }
+  }
+}
+
+impl RefineJob {
+  /// `work`'s job for `owed`, at its first copy (or straight to preparation when `pairs` is empty).
+  fn new(work: DbVolumeId, green: DbVolumeId, owed: Owed) -> RefineJob {
+    let Owed {
+      key,
+      doc,
+      plan,
+      pairs,
+    } = owed;
+    let copies: Vec<Copy> = pairs
       .into_iter()
       .map(|(base_path, path)| Copy {
         base_path,
@@ -512,144 +954,572 @@ fn job(work: DbVolumeId, green: DbVolumeId, owed: Owed) -> Job {
         post: Vec::new(),
       })
       .collect();
-    let mut turns = (0u64, [0u64; PAST_MULTIPLES.len()]);
-    let mut longest = 0u64;
-    // The windows a copy step's read brought back, kept until that step is copied again (A-760 (b) 4d).
-    let mut pins: Vec<crate::vcs_store::named_objects::ReadPin> = Vec::new();
-    // The copies, a slice a turn.
-    for index in 0..copies.len() {
-      for side in [Side::Base, Side::Post] {
-        loop {
-          let began = slates_rt::futures::now_ns();
-          let stepped = crate::state::with_state(|s| {
-            // Half the quantum's copying: the turn's budget, as a refinement turn's is.
-            let slice = s
-              .config
-              .copy_slice_bytes_within(s.config.step_quantum_ns() / 2);
-            let slice = usize::try_from(slice).unwrap_or(usize::MAX).max(1);
-            crate::vcs_store::named_objects::away_scope(|| {
-              copies
-                .get_mut(index)
-                .and_then(|copy| copy_step(s, at, (copy, side, slice)))
-            })
-          });
-          let (step, away) = stepped.unwrap_or((None, Vec::new()));
-          turn(&mut turns, &mut longest, began);
-          // A read of a let-go window (A-760 (b) 4d) is never lost: its windows are brought back, kept, and the same
-          // slice copied again, which meets none let go; a store that cannot give them back gives the job up, counted.
-          if step.is_none() && !away.is_empty() && pins.is_empty() {
-            match crate::vcs_store::named_objects::bring_back_reads(&away).await {
-              Ok(brought) => {
-                pins = brought;
-                let _ = crate::state::with_state(|s| s.count(COPY_BROUGHT_BACK, 1));
-                continue;
-              }
-              Err(_) => {
-                let _ = crate::state::with_state(|s| s.count(COPY_NOT_BROUGHT_BACK, 1));
-              }
-            }
-          } else if step.is_none() && !away.is_empty() {
-            let _ = crate::state::with_state(|s| s.count(COPY_AWAY_AGAIN, 1));
+    let stage = if copies.is_empty() {
+      Stage::Preparing {
+        doc,
+        plan,
+        preparing: Preparing::Begun,
+      }
+    } else {
+      Stage::Copying {
+        copies,
+        index: 0,
+        side: Side::Base,
+        doc,
+        plan,
+      }
+    };
+    RefineJob {
+      work,
+      green,
+      key,
+      stage,
+      turns: (0, [0; PAST_MULTIPLES.len()]),
+      longest: 0,
+      pins: Vec::new(),
+    }
+  }
+
+  /// Takes the job's next turn over `state` (module docs): what it then owes. Steps that end within a turn go on in it,
+  /// as the task's one poll went on through them; a turn that ends yields, or brings back what its read met let go.
+  pub(crate) fn turn(&mut self, state: &mut ShardState) -> Turned {
+    loop {
+      match std::mem::replace(&mut self.stage, Stage::Done) {
+        Stage::Copying {
+          mut copies,
+          index,
+          side,
+          doc,
+          plan,
+        } => {
+          if index >= copies.len() {
+            self.stage = Stage::Refining {
+              refining: refining_of(doc, plan, copies),
+              pace: slates_merge::pace::Pace::new(slates_rt::futures::now_ns),
+            };
+            continue;
           }
-          pins = Vec::new();
+          let began = slates_rt::futures::now_ns();
+          // Half the quantum's copying: the turn's budget, as a refinement turn's is.
+          let slice = state
+            .config
+            .copy_slice_bytes_within(state.config.step_quantum_ns() / 2);
+          let slice = usize::try_from(slice).unwrap_or(usize::MAX).max(1);
+          let at = (self.work, self.green, self.key.0);
+          let (step, away) = crate::vcs_store::named_objects::away_scope(|| {
+            copies
+              .get_mut(index)
+              .and_then(|copy| copy_step(state, at, (copy, side, slice)))
+          });
+          self.counted(state, began);
+          if step.is_none() && !away.is_empty() && self.pins.is_empty() {
+            self.stage = Stage::Copying {
+              copies,
+              index,
+              side,
+              doc,
+              plan,
+            };
+            return Turned::BringBack(away);
+          }
+          if step.is_none() && !away.is_empty() {
+            state.count(COPY_AWAY_AGAIN, 1);
+          }
+          self.pins = Vec::new();
           match step {
-            Some(true) => break,
-            Some(false) => slates_rt::futures::yield_now().await,
+            Some(true) => {
+              let (index, side) = match side {
+                Side::Base => (index, Side::Post),
+                Side::Post => (index.saturating_add(1), Side::Base),
+              };
+              self.stage = Stage::Copying {
+                copies,
+                index,
+                side,
+                doc,
+                plan,
+              };
+            }
+            Some(false) => {
+              self.stage = Stage::Copying {
+                copies,
+                index,
+                side,
+                doc,
+                plan,
+              };
+              return Turned::More;
+            }
             None => {
-              let _ =
-                crate::state::with_state(|s| finish(s, work, (key, None, None), (turns, longest)));
-              return;
+              self.stage = Stage::Finishing {
+                refined: None,
+                prepared: None,
+              };
             }
           }
         }
+        Stage::Refining { mut refining, pace } => {
+          let budget = state.config.step_quantum_ns() / 2;
+          let began = slates_rt::futures::now_ns();
+          pace.turn(began.saturating_add(budget.max(1)));
+          let polled = pace.drive(refining.as_mut());
+          self.counted(state, began);
+          match polled {
+            core::task::Poll::Ready((doc, plan, refiner, copies)) => {
+              self.stage = Stage::Releasing {
+                doc,
+                plan,
+                copies: copies.into_iter(),
+                refiner,
+              };
+            }
+            core::task::Poll::Pending => {
+              self.stage = Stage::Refining { refining, pace };
+              return Turned::More;
+            }
+          }
+        }
+        // What the job held, given back a buffer a turn: freed together, the copies and the scratch of a 2 MiB rewrite
+        // cost about a millisecond in one step (A-787 part 2).
+        Stage::Releasing {
+          doc,
+          plan,
+          mut copies,
+          mut refiner,
+        } => {
+          let began = slates_rt::futures::now_ns();
+          let done = match copies.next() {
+            Some(copy) => {
+              drop(copy);
+              false
+            }
+            None => refiner.release_step(),
+          };
+          self.counted(state, began);
+          if done {
+            self.stage = Stage::Preparing {
+              doc,
+              plan,
+              preparing: Preparing::Begun,
+            };
+            continue;
+          }
+          self.stage = Stage::Releasing {
+            doc,
+            plan,
+            copies,
+            refiner,
+          };
+          return Turned::More;
+        }
+        Stage::Preparing {
+          doc,
+          plan,
+          preparing,
+        } => match self.prepare_step(state, (&doc, &plan), preparing) {
+          PrepareStepped::Next(preparing, yielded) => {
+            self.stage = Stage::Preparing {
+              doc,
+              plan,
+              preparing,
+            };
+            if yielded {
+              return Turned::More;
+            }
+          }
+          PrepareStepped::Ended(prepared, yielded) => {
+            self.stage = Stage::Finishing {
+              refined: Some((doc, plan)),
+              prepared,
+            };
+            if yielded {
+              return Turned::More;
+            }
+          }
+        },
+        Stage::Finishing { refined, prepared } => {
+          finish(
+            state,
+            self.work,
+            (self.key, refined, prepared.map(|prepared| *prepared)),
+            (self.turns, self.longest),
+          );
+          return Turned::Done;
+        }
+        Stage::Done => return Turned::Done,
       }
     }
-    let (doc, plan) = if copies.is_empty() {
-      (doc, plan)
-    } else {
-      // The refinement, a pace turn a step.
-      let refining = async move {
-        let (mut doc, mut plan) = (doc, plan);
-        let mut refiner = slates_merge::refine::Refiner::new();
-        let ticks = slates_merge::pace::Ticks;
-        let mut files = |base_path: &str, path: &str| {
-          copies
-            .iter()
-            .find(|copy| copy.base_path == base_path && copy.path == path)
-            .map(|copy| {
-              (
-                std::borrow::Cow::Borrowed(copy.base.as_slice()),
-                std::borrow::Cow::Borrowed(copy.post.as_slice()),
-              )
-            })
-        };
-        slates_merge::refine::refine_rewrites_paced(
-          &mut doc,
-          &mut plan,
-          &mut refiner,
-          (&mut files, &ticks),
-        )
-        .await;
-        // The scratch and the copies go back to the owner, to be given back a slice a turn.
-        (doc, plan, refiner, copies)
-      };
-      let mut refining = core::pin::pin!(refining);
-      let pace = slates_merge::pace::Pace::new(slates_rt::futures::now_ns);
-      let (doc, plan, mut refiner, copies) = loop {
-        let budget = crate::state::with_state(|s| s.config.step_quantum_ns() / 2).unwrap_or(1);
-        let began = slates_rt::futures::now_ns();
-        pace.turn(began.saturating_add(budget.max(1)));
-        let polled = pace.drive(refining.as_mut());
-        turn(&mut turns, &mut longest, began);
-        if let core::task::Poll::Ready(refined) = polled {
-          break refined;
-        }
-        slates_rt::futures::yield_now().await;
-      };
-      // What the job held, given back a buffer a turn: freed together, the copies and the scratch of a 2 MiB rewrite cost
-      // about a millisecond in one step (A-787 part 2).
-      let mut copies = copies.into_iter();
-      loop {
-        let began = slates_rt::futures::now_ns();
-        let done = match copies.next() {
-          Some(copy) => {
-            drop(copy);
-            false
-          }
-          None => refiner.release_step(),
-        };
-        turn(&mut turns, &mut longest, began);
-        if done {
-          break;
-        }
-        slates_rt::futures::yield_now().await;
+  }
+
+  /// What the task brought back for the copy step a turn stopped at ([`Turned::BringBack`]): kept, and the step taken
+  /// again; none brought, the job given up, counted.
+  pub(crate) fn brought(
+    &mut self,
+    state: &mut ShardState,
+    brought: Option<Vec<crate::vcs_store::named_objects::ReadPin>>,
+  ) {
+    match brought {
+      Some(pins) => {
+        self.pins = pins;
+        state.count(COPY_BROUGHT_BACK, 1);
       }
-      (doc, plan)
-    };
-    // The parked submit's increment, verdict and encoding, a bounded slice a turn (A-787 part 3).
-    let prepared = prepare(
-      (work, green, key),
-      (&doc, &plan),
-      (&mut turns, &mut longest),
-    )
-    .await;
-    let _ = crate::state::with_state(|s| {
-      finish(
-        s,
-        work,
-        (key, Some((doc, plan)), prepared),
-        (turns, longest),
-      )
+      None => {
+        state.count(COPY_NOT_BROUGHT_BACK, 1);
+        self.pins = Vec::new();
+        finish(
+          state,
+          self.work,
+          (self.key, None, None),
+          (self.turns, self.longest),
+        );
+        self.stage = Stage::Done;
+      }
+    }
+  }
+
+  /// Counts a job turn begun at `began` ([`turn`]).
+  fn counted(&mut self, state: &ShardState, began: u64) {
+    turn(
+      &mut self.turns,
+      &mut self.longest,
+      (began, state.config.step_quantum_ns()),
+    );
+  }
+
+  /// One step of the parked submit's preparation over `(doc, plan)`, the refinement's result (A-787 part 3, A-892):
+  /// works on both the green's owner shard and an off-owner work shard.
+  fn prepare_step(
+    &mut self,
+    state: &mut ShardState,
+    (doc, plan): (&OpsDoc, &PostStatePlan),
+    preparing: Preparing,
+  ) -> PrepareStepped {
+    match preparing {
+      Preparing::Begun => self.prepare_begun(state, doc),
+      Preparing::Laying {
+        evidence,
+        post,
+        size,
+        next,
+        sub_off,
+      } => self.prepare_laying(state, (doc, plan), (evidence, post, size, next, sub_off)),
+      Preparing::Encoding { evidence, post } => self.prepare_encoding(state, doc, evidence, post),
+      Preparing::Hashing(hashing) => self.prepare_hashing(state, doc, hashing),
+      Preparing::Checking {
+        evidence,
+        increment,
+      } => self.prepare_checking(state, (doc, plan), evidence, increment),
+      Preparing::Owner(owner) => self.prepare_owner(state, owner),
+    }
+  }
+
+  fn prepare_begun(&mut self, state: &ShardState, doc: &OpsDoc) -> PrepareStepped {
+    let at = (self.work, self.green, self.key);
+    let evidence = still_owed(state, at).and_then(|()| {
+      state
+        .refining
+        .parked
+        .get(&self.work)
+        .and_then(|parked| crate::verbs::parked_local_evidence(parked))
+        .or_else(|| crate::work_home::parked_submit_evidence(state, self.work))
     });
-  };
-  (Box::pin(task), key)
+    let size = usize::try_from(crate::verbs::post_state_size(doc)).ok();
+    let (Some(evidence), Some(size)) = (evidence, size) else {
+      return PrepareStepped::Ended(None, false);
+    };
+    let mut post = Vec::new();
+    if post.try_reserve_exact(size).is_err() {
+      return PrepareStepped::Ended(None, false);
+    }
+    PrepareStepped::Next(
+      Preparing::Laying {
+        evidence,
+        post,
+        size,
+        next: 0,
+        sub_off: 0,
+      },
+      false,
+    )
+  }
+
+  fn prepare_laying(
+    &mut self,
+    state: &mut ShardState,
+    (doc, plan): (&OpsDoc, &PostStatePlan),
+    (evidence, mut post, size, next, sub_off): (Vec<[u8; 32]>, Vec<u8>, usize, usize, u64),
+  ) -> PrepareStepped {
+    let at = (self.work, self.green, self.key);
+    if next < doc.ops.len() {
+      let laid = self.prepare_turn(state, |s| {
+        still_owed(s, at)?;
+        lay_post_state_slice(s, at, (doc, plan), &mut post, (next, sub_off))
+      });
+      return match laid {
+        Some((next, sub_off)) => PrepareStepped::Next(
+          Preparing::Laying {
+            evidence,
+            post,
+            size,
+            next,
+            sub_off,
+          },
+          true,
+        ),
+        None => PrepareStepped::Ended(None, true),
+      };
+    }
+    if post.len() < size {
+      let resized = self.prepare_turn(state, |s| {
+        still_owed(s, at)?;
+        let slice = usize::try_from(
+          s.config
+            .copy_slice_bytes_within(s.config.step_quantum_ns())
+            .max(1),
+        )
+        .unwrap_or(usize::MAX);
+        post.resize(post.len().saturating_add(slice).min(size), 0);
+        Some(())
+      });
+      return match resized {
+        Some(()) => PrepareStepped::Next(
+          Preparing::Laying {
+            evidence,
+            post,
+            size,
+            next,
+            sub_off,
+          },
+          true,
+        ),
+        None => PrepareStepped::Ended(None, true),
+      };
+    }
+    PrepareStepped::Next(Preparing::Encoding { evidence, post }, false)
+  }
+
+  fn prepare_encoding(
+    &mut self,
+    state: &mut ShardState,
+    doc: &OpsDoc,
+    evidence: Vec<[u8; 32]>,
+    post: Vec<u8>,
+  ) -> PrepareStepped {
+    let at = (self.work, self.green, self.key);
+    match self.prepare_turn(state, |s| {
+      still_owed(s, at)?;
+      Some(doc.encode())
+    }) {
+      Some(doc_bytes) => PrepareStepped::Next(
+        Preparing::Hashing(HashingState {
+          evidence,
+          post,
+          doc_bytes,
+          hasher: Box::new(crate::verbs::identity_hasher(self.work, self.key.0)),
+          hashed: 0,
+        }),
+        true,
+      ),
+      None => PrepareStepped::Ended(None, true),
+    }
+  }
+
+  fn prepare_hashing(
+    &mut self,
+    state: &mut ShardState,
+    doc: &OpsDoc,
+    mut hashing: HashingState,
+  ) -> PrepareStepped {
+    let whole = hashing.doc_bytes.len().saturating_add(hashing.post.len());
+    if hashing.hashed >= whole {
+      let HashingState {
+        evidence,
+        post,
+        doc_bytes,
+        hasher,
+        hashed: _,
+      } = hashing;
+      let id = *hasher.finalize().as_bytes();
+      drop(doc_bytes);
+      let increment = Box::new(slates_merge::engine::Increment {
+        id,
+        base: self.key.0,
+        doc: doc.clone(),
+        post_state: post,
+        evidence: evidence.clone(),
+        named: Default::default(),
+      });
+      if !state.greens.contains_key(&self.green) {
+        return PrepareStepped::Ended(
+          Some(Box::new(Prepared {
+            evidence,
+            increment: Some(*increment),
+            id,
+            computed: None,
+            made: None,
+            encoded: None,
+            held: None,
+          })),
+          false,
+        );
+      }
+      // Debug oracle compares small/medium increments whole; skip past CARRIED_INCREMENT_MAX so a 1 GiB
+      // submit never clones/lays 1 GiB synchronously in a debug test.
+      return if cfg!(debug_assertions) && !needs_sliced_prepare(doc) {
+        PrepareStepped::Next(
+          Preparing::Checking {
+            evidence,
+            increment,
+          },
+          false,
+        )
+      } else {
+        PrepareStepped::Next(
+          Preparing::Owner(Box::new(OwnerPrep::new(self.green, evidence, increment))),
+          false,
+        )
+      };
+    }
+    let end = self.prepare_turn(state, |s| {
+      let slice = s
+        .config
+        .archive_slice_bytes_within(s.config.step_quantum_ns())
+        .max(1);
+      let end = hashing
+        .hashed
+        .saturating_add(usize::try_from(slice).unwrap_or(usize::MAX))
+        .min(whole);
+      let doc_end = hashing.doc_bytes.len();
+      if hashing.hashed < doc_end {
+        hashing.hasher.update(
+          hashing
+            .doc_bytes
+            .get(hashing.hashed..end.min(doc_end))
+            .unwrap_or_default(),
+        );
+      }
+      if end > doc_end {
+        let from = hashing.hashed.saturating_sub(doc_end);
+        hashing.hasher.update(
+          hashing
+            .post
+            .get(from..end.saturating_sub(doc_end))
+            .unwrap_or_default(),
+        );
+      }
+      Some(end)
+    });
+    match end {
+      Some(hashed) => {
+        hashing.hashed = hashed;
+        PrepareStepped::Next(Preparing::Hashing(hashing), true)
+      }
+      None => PrepareStepped::Ended(None, true),
+    }
+  }
+
+  fn prepare_checking(
+    &mut self,
+    state: &mut ShardState,
+    (doc, plan): (&OpsDoc, &PostStatePlan),
+    evidence: Vec<[u8; 32]>,
+    increment: Box<slates_merge::engine::Increment>,
+  ) -> PrepareStepped {
+    // The oracle, in a debug build: the increment composed whole as the submit's own step composes it (main's
+    // `compose_increment`), compared whole with the sliced one, in a turn of its own (A-821).
+    let (work, green, base) = (self.work, self.green, self.key.0);
+    let _ = self.prepare_turn(state, |s| {
+      let whole = crate::verbs::composed_whole(
+        s,
+        (work, green, base),
+        (doc.clone(), plan.clone()),
+        evidence.clone(),
+      )?;
+      s.count(PREPARED_CHECKED, 1);
+      if whole != *increment {
+        s.count(PREPARED_MISMATCH, 1);
+      }
+      Some(())
+    });
+    PrepareStepped::Next(
+      Preparing::Owner(Box::new(OwnerPrep::new(self.green, evidence, increment))),
+      true,
+    )
+  }
+
+  fn prepare_owner(&mut self, state: &mut ShardState, mut owner: Box<OwnerPrep>) -> PrepareStepped {
+    let at = (self.work, self.green, self.key);
+    let began = slates_rt::futures::now_ns();
+    let stepped = owner.step(state, &|s| still_owed(s, at));
+    state.count(PREPARE_SLICES, 1);
+    self.counted(state, began);
+    match stepped {
+      OwnerStepped::More => PrepareStepped::Next(Preparing::Owner(owner), true),
+      OwnerStepped::Ended(prepared) => PrepareStepped::Ended(prepared, true),
+    }
+  }
+
+  /// One bounded turn of a preparation: runs `step` on the shard's state and counts the turn and the slice; the task
+  /// yields after it ([`PrepareStepped`]).
+  fn prepare_turn<T>(
+    &mut self,
+    state: &mut ShardState,
+    step: impl FnOnce(&mut ShardState) -> Option<T>,
+  ) -> Option<T> {
+    let began = slates_rt::futures::now_ns();
+    let done = step(state);
+    state.count(PREPARE_SLICES, 1);
+    self.counted(state, began);
+    done
+  }
 }
 
-/// Counts a job turn begun at `began`: `turns` the turns and those past each multiple of the shard's whole step quantum,
-/// `longest` the longest, nanoseconds.
-fn turn(turns: &mut TurnCounts, longest: &mut u64, began: u64) {
+/// What a preparation's step left ([`RefineJob::prepare_step`]): its next stage, or its end (what it prepared, or none);
+/// each with whether it was a bounded turn the task yields after. What it prepared is boxed: it holds the increment, its
+/// verdict and its encoding inline, many times a stage's size, and every step's answer would carry that room.
+enum PrepareStepped {
+  Next(Preparing, bool),
+  Ended(Option<Box<Prepared>>, bool),
+}
+
+/// The refinement of `doc` and `plan` over `copies` (`slates_merge::refine::refine_rewrites_paced`), as one future that
+/// owns them and gives them back with the refiner's scratch ([`Refined`]), driven a pace turn a step.
+fn refining_of(
+  doc: OpsDoc,
+  plan: PostStatePlan,
+  copies: Vec<Copy>,
+) -> core::pin::Pin<Box<dyn core::future::Future<Output = Refined>>> {
+  Box::pin(async move {
+    let (mut doc, mut plan) = (doc, plan);
+    let mut refiner = slates_merge::refine::Refiner::new();
+    let ticks = slates_merge::pace::Ticks;
+    let mut files = |base_path: &str, path: &str| {
+      copies
+        .iter()
+        .find(|copy| copy.base_path == base_path && copy.path == path)
+        .map(|copy| {
+          (
+            std::borrow::Cow::Borrowed(copy.base.as_slice()),
+            std::borrow::Cow::Borrowed(copy.post.as_slice()),
+          )
+        })
+    };
+    slates_merge::refine::refine_rewrites_paced(
+      &mut doc,
+      &mut plan,
+      &mut refiner,
+      (&mut files, &ticks),
+    )
+    .await;
+    // The scratch and the copies go back to the owner, to be given back a slice a turn.
+    (doc, plan, refiner, copies)
+  })
+}
+
+/// Counts a job turn begun at `began`, the shard's step quantum `quantum`: `turns` the turns and those past each
+/// multiple of the quantum, `longest` the longest, nanoseconds.
+fn turn(turns: &mut TurnCounts, longest: &mut u64, (began, quantum): (u64, u64)) {
   let took = slates_rt::futures::now_ns().saturating_sub(began);
-  let quantum = crate::state::with_state(|s| s.config.step_quantum_ns()).unwrap_or(u64::MAX);
   turns.0 = turns.0.saturating_add(1);
   for (count, multiple) in turns.1.iter_mut().zip(PAST_MULTIPLES) {
     *count = count.saturating_add(u64::from(took > quantum.saturating_mul(multiple)));
@@ -750,24 +1620,28 @@ pub(crate) fn start_owner_prepare(
   if state.refining.running.get(&work) == Some(&key) {
     return true;
   }
-  let id = inc.id;
   let task = async move {
     let mut turns = (0u64, [0u64; PAST_MULTIPLES.len()]);
     let mut longest = 0u64;
-    let mut increment = inc;
-    let parts = prepare_owner_parts(green, &mut increment, (&mut turns, &mut longest), |s| {
-      s.greens.contains_key(&green).then_some(())
-    })
-    .await;
-    let prepared = parts.map(|(computed, made, encoded, held)| Prepared {
-      evidence: increment.evidence.clone(),
-      increment: Some(increment),
-      id,
-      computed,
-      made,
-      encoded,
-      held,
-    });
+    let mut prep = OwnerPrep::new(green, inc.evidence.clone(), Box::new(inc));
+    let prepared = loop {
+      let stepped = crate::state::with_state(|s| {
+        let began = slates_rt::futures::now_ns();
+        let out = prep.step(s, &|s| s.greens.contains_key(&green).then_some(()));
+        s.count(PREPARE_SLICES, 1);
+        turn(
+          &mut turns,
+          &mut longest,
+          (began, s.config.step_quantum_ns()),
+        );
+        out
+      });
+      match stepped {
+        Some(OwnerStepped::More) => slates_rt::futures::yield_now().await,
+        Some(OwnerStepped::Ended(prepared)) => break prepared.map(|p| *p),
+        None => break None,
+      }
+    };
     let _ = crate::state::with_state(|s| {
       finish_owner(s, work, (key, prepared), (turns, longest));
     });
@@ -833,300 +1707,18 @@ pub(crate) const PREPARED: &str = "merge.refine.prepared";
 pub(crate) const PREPARE_SLICES: &str = "merge.submit.prepare_slices";
 /// Counter: a prepared increment compared whole with the one `verbs::compose_increment` composes (a debug build's
 /// oracle, A-821), and those that differed. Format: counter names in the daemon's status report.
-#[cfg(any(debug_assertions, test))]
 pub(crate) const PREPARED_CHECKED: &str = "merge.refine.prepared_checked";
 /// Counter: see [`PREPARED_CHECKED`].
-#[cfg(any(debug_assertions, test))]
 pub(crate) const PREPARED_MISMATCH: &str = "merge.refine.prepared_mismatch";
 /// Counter: a prepared increment, verdict or encoding the submit took (each part once). Format: a counter name in the
 /// daemon's status report.
 pub(crate) const PREPARED_TAKEN: &str = "merge.submit.prepared_taken";
-
-/// One bounded turn of a prepare: runs `step` on the shard's state, counts the turn and the slice, and yields.
-async fn prepare_turn<T>(
-  (turns, longest): (&mut TurnCounts, &mut u64),
-  step: impl FnOnce(&mut ShardState) -> Option<T>,
-) -> Option<T> {
-  let began = slates_rt::futures::now_ns();
-  let done = crate::state::with_state(|s| {
-    let done = step(s);
-    s.count(PREPARE_SLICES, 1);
-    done
-  })
-  .flatten();
-  turn(turns, longest, began);
-  slates_rt::futures::yield_now().await;
-  done
-}
 
 /// What the work still is for a prepare's turn: `None` once the work is gone or changed (another
 /// key). Works on both the green's owner shard and an off-owner work shard (Wave 9).
 fn still_owed(s: &ShardState, (work, _green, key): (DbVolumeId, DbVolumeId, Key)) -> Option<()> {
   let w = s.works.get(&work)?;
   ((w.base_version, w.journal.len()) == key).then_some(())
-}
-
-/// Prepares the parked submit's increment (and, when the green lives on this shard, its verdict,
-/// pre-made file buffers, and encoding/content-store hold) over `(doc, plan)` a bounded slice a
-/// turn ([`Prepared`]). `None`, nothing kept, where nothing waits for it or the work changed: the
-/// submit then composes and judges in its step as before.
-async fn prepare(
-  (work, green, key): (DbVolumeId, DbVolumeId, Key),
-  (doc, plan): (&OpsDoc, &PostStatePlan),
-  (turns, longest): (&mut TurnCounts, &mut u64),
-) -> Option<Prepared> {
-  let at = (work, green, key);
-  let evidence = crate::state::with_state(|s| {
-    still_owed(s, at)?;
-    s.refining
-      .parked
-      .get(&work)
-      .and_then(|parked| crate::verbs::parked_local_evidence(parked))
-      .or_else(|| crate::work_home::parked_submit_evidence(s, work))
-  })
-  .flatten()?;
-  let post = laid_post_state(at, (doc, plan), (&mut *turns, &mut *longest)).await?;
-  let doc_bytes = prepare_turn((&mut *turns, &mut *longest), |s| {
-    still_owed(s, at)?;
-    Some(doc.encode())
-  })
-  .await?;
-  let id = hashed_identity(at, (&doc_bytes, &post), (&mut *turns, &mut *longest)).await?;
-  drop(doc_bytes);
-  let mut increment = slates_merge::engine::Increment {
-    id,
-    base: key.0,
-    doc: doc.clone(),
-    post_state: post,
-    evidence: evidence.clone(),
-    named: Default::default(),
-  };
-  let local_green = crate::state::with_state(|s| s.greens.contains_key(&green)).unwrap_or(false);
-  let (computed, made, encoded, held) = if local_green {
-    prepare_local_parts(
-      at,
-      (doc, plan),
-      &mut increment,
-      (&mut *turns, &mut *longest),
-    )
-    .await?
-  } else {
-    (None, None, None, None)
-  };
-  Some(Prepared {
-    evidence,
-    increment: Some(increment),
-    id,
-    computed,
-    made,
-    encoded,
-    held,
-  })
-}
-
-/// Output of owner-side sliced preparation: computed verdict, optional pre-made accepted `Judged`,
-/// optional carried `encoded` bytes, and optional staged `HeldAhead`.
-type OwnerParts = (
-  Option<slates_merge::engine::Computed>,
-  Option<slates_merge::engine::Judged>,
-  Option<Vec<u8>>,
-  Option<crate::held_ahead::HeldAhead>,
-);
-
-/// Runs the local-green half of [`prepare`]: debug-build whole-compose oracle check (for carried
-/// sizes), sliced increment encoding, sliced content-store staging for large increments, and
-/// sliced `Green::make_step` file assembly.
-async fn prepare_local_parts(
-  at: (DbVolumeId, DbVolumeId, Key),
-  (_doc, _plan): (&OpsDoc, &PostStatePlan),
-  increment: &mut slates_merge::engine::Increment,
-  (turns, longest): (&mut TurnCounts, &mut u64),
-) -> Option<OwnerParts> {
-  let (_work, green, _key) = at;
-  // Debug oracle compares small/medium increments whole; skip past CARRIED_INCREMENT_MAX so a 1 GiB
-  // submit never clones/lays 1 GiB synchronously in a debug test.
-  #[cfg(debug_assertions)]
-  if !needs_sliced_prepare(_doc) {
-    let _ = prepare_turn((&mut *turns, &mut *longest), |s| {
-      let whole = crate::verbs::composed_whole(
-        s,
-        (_work, green, _key.0),
-        (_doc.clone(), _plan.clone()),
-        increment.evidence.clone(),
-      )?;
-      s.count(PREPARED_CHECKED, 1);
-      if whole != *increment {
-        s.count(PREPARED_MISMATCH, 1);
-      }
-      Some(())
-    })
-    .await;
-  }
-  prepare_owner_parts(green, increment, (turns, longest), |s| still_owed(s, at)).await
-}
-
-/// Owner-shard cooperative preparation shared by local (`prepare_local_parts`) and cross-shard
-/// (`start_owner_prepare`) submits: encodes `increment` in copy slices, stages large encodings
-/// chunk-by-chunk via `AheadHold` (freeing the encoding buffer immediately before `make_step`),
-/// computes the verdict, and slices `Green::make_step` across turns so commit copies zero bytes.
-async fn prepare_owner_parts(
-  green: DbVolumeId,
-  increment: &mut slates_merge::engine::Increment,
-  (turns, longest): (&mut TurnCounts, &mut u64),
-  still_live: impl Fn(&ShardState) -> Option<()>,
-) -> Option<OwnerParts> {
-  let encoded =
-    encode_increment_sliced(increment, (&mut *turns, &mut *longest), &still_live).await?;
-  let (encoded, held) = stage_encoded_if_large(
-    green,
-    increment.id,
-    encoded,
-    (&mut *turns, &mut *longest),
-    &still_live,
-  )
-  .await?;
-  let computed = prepare_turn((&mut *turns, &mut *longest), |s| {
-    still_live(s)?;
-    s.greens.get(&green)?.compute(increment).ok()
-  })
-  .await;
-  let Some(computed) = computed else {
-    if let Some(h) = held {
-      let _ = crate::state::with_state(|s| crate::held_ahead::give_back(s, &[h]));
-    }
-    return None;
-  };
-  let (computed, made) = make_verdict_if_large(
-    green,
-    increment,
-    computed,
-    (&mut *turns, &mut *longest),
-    &still_live,
-  )
-  .await;
-  Some((computed, made, encoded, held))
-}
-
-/// Encodes `increment` in `copy_slice_bytes` slices using [`slates_merge::engine::IncrementEncoder`].
-async fn encode_increment_sliced(
-  increment: &slates_merge::engine::Increment,
-  (turns, longest): (&mut TurnCounts, &mut u64),
-  still_live: &impl Fn(&ShardState) -> Option<()>,
-) -> Option<Vec<u8>> {
-  let mut encoder = increment.begin_encode();
-  loop {
-    let done = prepare_turn((&mut *turns, &mut *longest), |s| {
-      still_live(s)?;
-      let slice = s
-        .config
-        .copy_slice_bytes_within(s.config.step_quantum_ns())
-        .max(1);
-      Some(encoder.step(increment, slice))
-    })
-    .await?;
-    if done {
-      return Some(encoder.finish());
-    }
-  }
-}
-
-/// Stages `encoded` chunk-by-chunk into `state.held_content` via `AheadHold` when it exceeds the
-/// carried increment threshold, freeing the `encoded` buffer immediately once staged.
-async fn stage_encoded_if_large(
-  green: DbVolumeId,
-  id: [u8; 32],
-  encoded: Vec<u8>,
-  (turns, longest): (&mut TurnCounts, &mut u64),
-  still_live: &impl Fn(&ShardState) -> Option<()>,
-) -> Option<(Option<Vec<u8>>, Option<crate::held_ahead::HeldAhead>)> {
-  let next_version = crate::state::with_state(|s| {
-    still_live(s)?;
-    if crate::verbs::carries(s, encoded.len()) {
-      return Some(None);
-    }
-    Some(Some(s.db.partition().green_head(green).saturating_add(1)))
-  })
-  .flatten()?;
-  let Some(version) = next_version else {
-    return Some((Some(encoded), None));
-  };
-  let mut hold = crate::held_ahead::AheadHold::from_encoded(green, version, id, encoded);
-  loop {
-    let step = prepare_turn((&mut *turns, &mut *longest), |s| {
-      still_live(s)?;
-      Some(hold.unit(s))
-    })
-    .await?;
-    match step {
-      Ok(crate::held_ahead::Ahead::More) => {}
-      Ok(crate::held_ahead::Ahead::Held(held)) => return Some((None, Some(held))),
-      Err(_) => return Some((None, None)),
-    }
-  }
-}
-
-/// Pre-makes an accepted large verdict's file buffers via `Green::make_step` across copy-slice
-/// turns (moving `increment.post_state` with zero clone, and restoring it if the green's head
-/// moves before completion).
-async fn make_verdict_if_large(
-  green: DbVolumeId,
-  increment: &mut slates_merge::engine::Increment,
-  computed: slates_merge::engine::Computed,
-  (turns, longest): (&mut TurnCounts, &mut u64),
-  still_live: &impl Fn(&ShardState) -> Option<()>,
-) -> (
-  Option<slates_merge::engine::Computed>,
-  Option<slates_merge::engine::Judged>,
-) {
-  let should_slice = crate::state::with_state(|s| {
-    let slice = s.config.copy_slice_bytes_within(s.config.step_quantum_ns());
-    u64::try_from(increment.post_state.len()).unwrap_or(u64::MAX) > slice
-  })
-  .unwrap_or(false);
-  if !should_slice {
-    return (Some(computed), None);
-  }
-  let mut computed_opt = Some(computed);
-  let judged = prepare_turn((&mut *turns, &mut *longest), |s| {
-    still_live(s)?;
-    let comp = computed_opt.take()?;
-    let mut engine = s.greens.get_mut(&green)?;
-    match engine.judge_computed_taking(increment, comp) {
-      Ok(slates_merge::engine::Judgment::Accepted(judged)) => Some(Some(judged)),
-      _ => Some(None),
-    }
-  })
-  .await
-  .flatten();
-  let Some(mut judged) = judged else {
-    return (computed_opt, None);
-  };
-  loop {
-    let step = prepare_turn((&mut *turns, &mut *longest), |s| {
-      still_live(s)?;
-      let slice = s
-        .config
-        .copy_slice_bytes_within(s.config.step_quantum_ns())
-        .max(1);
-      let engine = s.greens.get(&green)?;
-      Some(engine.make_step(&mut judged, slice))
-    })
-    .await;
-    match step {
-      Some(Ok(made)) if made.done => {
-        // Restore post_state/read onto `increment` (zero clone) so all submit-time checks
-        // (`retention_secured`, `chain_room_admitted`, retries, head-moved fallback) see the full
-        // increment while `judged.effects` retains every pre-made file buffer for `commit_judged_for`.
-        judged.restore_buffers_into(increment);
-        return (None, Some(judged));
-      }
-      Some(Ok(_)) => {}
-      _ => {
-        judged.restore_into(increment);
-        return (None, None);
-      }
-    }
-  }
 }
 
 /// The prepared part of `work`'s submit `take` reads (A-787 part 3), counted when taken.
@@ -1234,47 +1826,7 @@ pub(crate) fn take_computed(
       .flatten()
   })
 }
-
-/// The increment's post-state laid over `(doc, plan)` a copy slice a turn ([`prepare`]): reserves
-/// virtual capacity without upfront zero-fill and copies each op (or sub-slice of a large op)
-/// within the shard's derived copy slice so even a 1 GiB seed changeset never stalls a shard.
-async fn laid_post_state(
-  at: (DbVolumeId, DbVolumeId, Key),
-  (doc, plan): (&OpsDoc, &PostStatePlan),
-  (turns, longest): (&mut TurnCounts, &mut u64),
-) -> Option<Vec<u8>> {
-  let size = usize::try_from(crate::verbs::post_state_size(doc)).ok()?;
-  let mut post = Vec::new();
-  post.try_reserve_exact(size).ok()?;
-  let ops = doc.ops.len();
-  let (mut next, mut sub_off) = (0usize, 0u64);
-  while next < ops {
-    let (new_next, new_sub) = prepare_turn((&mut *turns, &mut *longest), |s| {
-      still_owed(s, at)?;
-      lay_post_state_slice(s, at, (doc, plan), &mut post, (next, sub_off))
-    })
-    .await?;
-    next = new_next;
-    sub_off = new_sub;
-  }
-  while post.len() < size {
-    prepare_turn((&mut *turns, &mut *longest), |s| {
-      still_owed(s, at)?;
-      let slice = usize::try_from(
-        s.config
-          .copy_slice_bytes_within(s.config.step_quantum_ns())
-          .max(1),
-      )
-      .unwrap_or(usize::MAX);
-      post.resize(post.len().saturating_add(slice).min(size), 0);
-      Some(())
-    })
-    .await?;
-  }
-  Some(post)
-}
-
-/// One bounded copy-slice turn of [`laid_post_state`].
+/// One bounded copy-slice turn of [`RefineJob::prepare_laying`].
 fn lay_post_state_slice(
   s: &ShardState,
   (work, green, key): (DbVolumeId, DbVolumeId, Key),
@@ -1291,6 +1843,7 @@ fn lay_post_state_slice(
   let base = match engine.as_deref() {
     Some(engine) => crate::work_files::Base {
       green: Some(engine),
+      green_id: Some(green),
       fetched: None,
       version: key.0,
       entries: None,
@@ -1298,6 +1851,7 @@ fn lay_post_state_slice(
     },
     None => crate::work_files::Base {
       green: None,
+      green_id: None,
       fetched: crate::work_home::parked_fetched(s, work),
       version: key.0,
       entries: Some(&w.entries),
@@ -1329,44 +1883,4 @@ fn lay_post_state_slice(
     }
   }
   Some((next, sub_off))
-}
-
-/// The increment's identity hashed a hash slice a turn ([`prepare`]): the work and its base, then the encoded document
-/// and the post-state, as `verbs::compose_increment` hashes them, each turn the shard's hash slice within its quantum
-/// (its measured BLAKE3 rate).
-async fn hashed_identity(
-  at: (DbVolumeId, DbVolumeId, Key),
-  (doc_bytes, post): (&[u8], &[u8]),
-  (turns, longest): (&mut TurnCounts, &mut u64),
-) -> Option<[u8; 32]> {
-  let (work, _, key) = at;
-  let mut hasher = crate::verbs::identity_hasher(work, key.0);
-  let whole = doc_bytes.len().saturating_add(post.len());
-  let mut hashed = 0usize;
-  while hashed < whole {
-    hashed = prepare_turn((&mut *turns, &mut *longest), |s| {
-      let slice = s
-        .config
-        .archive_slice_bytes_within(s.config.step_quantum_ns())
-        .max(1);
-      let end = hashed
-        .saturating_add(usize::try_from(slice).unwrap_or(usize::MAX))
-        .min(whole);
-      let doc_end = doc_bytes.len();
-      if hashed < doc_end {
-        hasher.update(doc_bytes.get(hashed..end.min(doc_end)).unwrap_or_default());
-      }
-      if end > doc_end {
-        let from = hashed.saturating_sub(doc_end);
-        hasher.update(
-          post
-            .get(from..end.saturating_sub(doc_end))
-            .unwrap_or_default(),
-        );
-      }
-      Some(end)
-    })
-    .await?;
-  }
-  Some(*hasher.finalize().as_bytes())
 }

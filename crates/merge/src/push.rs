@@ -196,9 +196,9 @@ pub trait PushObjects {
   fn blob_len(&self, id: ObjectKey) -> Result<u64, Unavailable>;
   /// The bytes of the blob `id`.
   fn blob(&self, id: ObjectKey) -> Result<Cow<'_, [u8]>, Unavailable>;
-  /// The content-plane identity of the blob `id` where the store already keeps its plain bytes
-  /// under that BLAKE3 identity (A-760): a whole-file write then names the run instead of copying
-  /// the blob's bytes into the increment's post-state and green heap. None by default (inline).
+  /// The identity of the object whose bytes are the blob `id`'s whole, where the store holds it as an object of its own
+  /// (A-887): a file the work writes whole from it is named for it, not carried, so the green holds no second copy.
+  /// None by default: the blob is carried in the work's post-state.
   fn blob_named(&self, _id: ObjectKey) -> Option<crate::named::Identity> {
     None
   }
@@ -288,6 +288,8 @@ pub struct Reads {
   pub blobs: u64,
   /// The subtrees it never read, the base and the push naming the same tree at their path.
   pub skipped: u64,
+  /// The files it named for an object the store holds whole rather than carried (A-887, [`PushObjects::blob_named`]).
+  pub named: u64,
 }
 
 /// A push refused, typed, before any work is made of it.
@@ -353,6 +355,21 @@ pub struct Built {
   pub increment: Increment,
   /// What building it read.
   pub reads: Reads,
+  /// Each file the work names by its stored object (A-887): what the tool brings the object back by, should its
+  /// windows be let go before the work lands (a Mercurial push's file texts leave once their segment is durable).
+  pub named: Vec<NamedObject>,
+}
+
+/// A file a push's work names by its stored object (A-887): the object, the file's path and the tool's name for the
+/// object (a Mercurial file revision's node).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedObject {
+  /// The object.
+  pub identity: crate::named::Identity,
+  /// The file's path in the work.
+  pub path: String,
+  /// The tool's name for the object.
+  pub key: ObjectKey,
 }
 
 /// Builds `push`'s work against `green`, reading its objects from `objects`, within `room` bytes (module docs): the
@@ -480,7 +497,10 @@ impl DeferredPush {
     Building::new(&self.push(), room, pace)
   }
 
-  /// Its record: the magic, the version, the push, and the digest of them.
+  /// Its record: the magic, the version, the push, and the digest of them. The push is recorded as owed, based at the
+  /// new green's version 0, so the work its build makes hashes that base (A-618's identity: the push's name and base,
+  /// then the document and post-state): a create whose eager work was hashed at its source's version and rebased to 0
+  /// (Mercurial's new lines before A-929) made the same files, head and head identity under another work id.
   pub fn encode(&self) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&DEFERRED_MAGIC.to_le_bytes());
@@ -783,12 +803,11 @@ impl Building {
         };
         match laid {
           None => Stage::Post(posting),
-          Some(posted) => Stage::Identity(Box::new(Hashing::new(
+          Some((doc, post_state, reads, named)) => Stage::Identity(Box::new(Hashing::new(
             (&self.push.name, self.push.base_version),
-            posted.doc,
-            posted.post_state,
-            posted.named,
-            posted.reads,
+            doc,
+            (post_state, named),
+            reads,
           ))),
         }
       }
@@ -1413,35 +1432,14 @@ struct Posting {
   plan: PostStatePlan,
   /// The walk's files, links and reads.
   walk: Walk,
-  /// The post-state so far (inline bytes only when named runs are present).
+  /// The post-state so far.
   post: Vec<u8>,
-  /// Named runs for whole-file blobs the store already holds in the content plane (A-760).
-  named: crate::named::Named,
-  /// Operation indices whose whole-file bytes are named rather than laid inline, in op order.
-  named_ops: Vec<(usize, crate::named::Identity)>,
-  /// Operation indices that stay inline, paired with their original `op.src`, in op order.
-  inline_ops: Vec<(usize, u64)>,
-  /// Cursor into `named_ops` during the laying phase.
-  named_cursor: usize,
   /// Its length once laid; none until the operations have been read for it.
   size: Option<usize>,
   /// The end found so far.
   end: u64,
   /// The next operation.
   at: usize,
-}
-
-/// The finished result of [`Posting::unit`]: the compacted document, inline post-state bytes,
-/// named whole-file runs, and walk read counts.
-struct Posted {
-  /// The composed operations document.
-  doc: OpsDoc,
-  /// Inline post-state bytes (excluding named runs).
-  post_state: Vec<u8>,
-  /// Whole-file runs backed by external named objects.
-  named: crate::named::Named,
-  /// What the walk read.
-  reads: Reads,
 }
 
 impl Posting {
@@ -1452,10 +1450,6 @@ impl Posting {
       plan,
       walk,
       post: Vec::new(),
-      named: crate::named::Named::default(),
-      named_ops: Vec::new(),
-      inline_ops: Vec::new(),
-      named_cursor: 0,
       size: None,
       end: 0,
       at: 0,
@@ -1463,87 +1457,24 @@ impl Posting {
   }
 
   /// One unit: the length found an operation a unit, the post-state zeroed a copy slice a unit, then each operation's run
-  /// laid. The document, the post-state, any named runs, and the reads once laid. Its length was charged as the walk made
-  /// the runs.
+  /// laid. The document, the post-state and the reads once laid. Its length was charged as the walk made the runs.
   fn unit<O: PushObjects + ?Sized>(
     &mut self,
     objects: &O,
     head: Option<&[u8]>,
     slices: Slices,
-  ) -> Result<Option<Posted>, PushRefused> {
+  ) -> Result<Option<Laid>, PushRefused> {
     let Some(size) = self.size else {
-      match self.doc.ops.get(self.at).copied() {
+      match self.doc.ops.get(self.at) {
         Some(op) => {
           if op.src != u64::MAX && adds_bytes(op.kind) {
-            let named_id = matches!(op.kind, OpKind::Overwrite | OpKind::Insert | OpKind::Extend)
-              .then(|| {
-                if op.len == 0 || self.plan.get(&op.src) != Some(&0) {
-                  return None;
-                }
-                let path = self.doc.paths.path(op.path)?;
-                let (id, said) = self.walk.contents.get(path).copied()?;
-                if op.len != said {
-                  return None;
-                }
-                let identity = objects.blob_named(id)?;
-                (identity.len == said).then_some(identity)
-              })
-              .flatten();
-            match named_id {
-              Some(identity) => self.named_ops.push((self.at, identity)),
-              None => {
-                self.inline_ops.push((self.at, op.src));
-                self.end = self.end.max(op.src.saturating_add(op.len));
-              }
-            }
+            self.end = self.end.max(op.src.saturating_add(op.len));
           }
           self.at = self.at.saturating_add(1);
         }
         None => {
-          let inline_end = if self.named_ops.is_empty() {
-            self.end
-          } else {
-            // Compact inline runs first, then place named runs right after them so `op.src` stays
-            // one contiguous address space (`crate::named`: inline bytes, then each named run).
-            let mut inline_cursor = 0u64;
-            let mut new_plan = PostStatePlan::new();
-            for &(idx, old_src) in &self.inline_ops {
-              if let Some(op) = self.doc.ops.get_mut(idx) {
-                let new_src = inline_cursor;
-                if let Some(&from) = self.plan.get(&old_src) {
-                  new_plan.insert(new_src, from);
-                }
-                op.src = new_src;
-                inline_cursor = inline_cursor.saturating_add(op.len);
-              }
-            }
-            self.plan = new_plan;
-            self.named.inline_len = inline_cursor;
-            let mut run_cursor = inline_cursor;
-            let mut seen: BTreeMap<crate::named::Identity, u64> = BTreeMap::new();
-            for &(idx, identity) in &self.named_ops {
-              let src = match seen.get(&identity).copied() {
-                Some(src) => src,
-                None => {
-                  let src = run_cursor;
-                  seen.insert(identity, src);
-                  self.named.runs.push(crate::named::NamedRun {
-                    identity,
-                    offset: 0,
-                    len: identity.len,
-                  });
-                  run_cursor = run_cursor.saturating_add(identity.len);
-                  src
-                }
-              };
-              if let Some(op) = self.doc.ops.get_mut(idx) {
-                op.src = src;
-              }
-            }
-            inline_cursor
-          };
-          let size = usize::try_from(inline_end).map_err(|_| PushRefused::PastRoom {
-            asked: inline_end,
+          let size = usize::try_from(self.end).map_err(|_| PushRefused::PastRoom {
+            asked: self.end,
             room: self.walk.room,
           })?;
           self.size = Some(size);
@@ -1552,11 +1483,10 @@ impl Posting {
             .post
             .try_reserve_exact(size)
             .map_err(|_| PushRefused::PastRoom {
-              asked: inline_end,
+              asked: self.end,
               room: self.walk.room,
             })?;
           self.at = 0;
-          self.named_cursor = 0;
         }
       }
       return Ok(None);
@@ -1569,27 +1499,13 @@ impl Posting {
       self.post.resize(to, 0);
       return Ok(None);
     }
-    let op_index = self.at;
-    let Some(op) = self.doc.ops.get(op_index).copied() else {
+    let Some(op) = self.doc.ops.get(self.at).copied() else {
+      let named = whole_named_runs(&self.doc, &self.plan, &self.walk, objects);
       let doc = core::mem::take(&mut self.doc);
-      let post_state = core::mem::take(&mut self.post);
-      let named = core::mem::take(&mut self.named);
-      return Ok(Some(Posted {
-        doc,
-        post_state,
-        named,
-        reads: self.walk.reads,
-      }));
+      let post = core::mem::take(&mut self.post);
+      return Ok(Some((doc, post, self.walk.reads, named)));
     };
     self.at = self.at.saturating_add(1);
-    if self
-      .named_ops
-      .get(self.named_cursor)
-      .is_some_and(|(idx, _)| *idx == op_index)
-    {
-      self.named_cursor = self.named_cursor.saturating_add(1);
-      return Ok(None);
-    }
     if op.src == u64::MAX {
       return Ok(None);
     }
@@ -1667,18 +1583,16 @@ struct Hashing {
   hasher: blake3::Hasher,
   /// The document.
   doc: OpsDoc,
-  /// The post-state (inline bytes).
+  /// The post-state.
   post_state: Vec<u8>,
-  /// Any named runs carried by identity rather than inline bytes (A-760).
-  named: crate::named::Named,
+  /// Each operation that writes a file whole from an object the store holds, and that object (A-887), named once hashed.
+  named: Vec<WholeRun>,
   /// What the walk read.
   reads: Reads,
   /// The next piece of the document.
   piece: usize,
   /// The post-state's bytes hashed.
   hashed: usize,
-  /// The named runs hashed so far.
-  hashed_runs: usize,
   /// A piece's bytes.
   scratch: Vec<u8>,
 }
@@ -1688,8 +1602,7 @@ impl Hashing {
   fn new(
     (name, base): (&[u8; 32], u64),
     doc: OpsDoc,
-    post_state: Vec<u8>,
-    named: crate::named::Named,
+    (post_state, named): (Vec<u8>, Vec<WholeRun>),
     reads: Reads,
   ) -> Hashing {
     let mut hasher = blake3::Hasher::new_derive_key(IDENTITY_CONTEXT);
@@ -1703,7 +1616,6 @@ impl Hashing {
       reads,
       piece: 0,
       hashed: 0,
-      hashed_runs: 0,
       scratch: Vec::new(),
     }
   }
@@ -1716,60 +1628,187 @@ impl Hashing {
       self.hasher.update(&self.scratch);
       return false;
     }
-    if self.hashed < self.post_state.len() || self.named.runs.is_empty() {
-      let to = self.post_state.len().min(
-        self.hashed.saturating_add(
-          usize::try_from(slices.hash_bytes)
-            .unwrap_or(usize::MAX)
-            .max(1),
-        ),
-      );
-      if let Some(bytes) = self.post_state.get(self.hashed..to) {
-        self.hasher.update(bytes);
-      }
-      self.hashed = to;
-      return self.hashed == self.post_state.len() && self.named.runs.is_empty();
+    let to = self.post_state.len().min(
+      self.hashed.saturating_add(
+        usize::try_from(slices.hash_bytes)
+          .unwrap_or(usize::MAX)
+          .max(1),
+      ),
+    );
+    if let Some(bytes) = self.post_state.get(self.hashed..to) {
+      self.hasher.update(bytes);
     }
-    if self.hashed_runs == 0 {
-      self
-        .hasher
-        .update(&(self.named.runs.len() as u64).to_le_bytes());
-    }
-    let runs_per_unit = usize::try_from(slices.hash_bytes)
-      .unwrap_or(usize::MAX)
-      .saturating_div(crate::named::RUN_BYTES)
-      .max(1);
-    let to = self
-      .named
-      .runs
-      .len()
-      .min(self.hashed_runs.saturating_add(runs_per_unit));
-    if let Some(runs) = self.named.runs.get(self.hashed_runs..to) {
-      for run in runs {
-        self.hasher.update(&run.identity.hash);
-        self.hasher.update(&run.identity.len.to_le_bytes());
-        self.hasher.update(&run.offset.to_le_bytes());
-        self.hasher.update(&run.len.to_le_bytes());
-      }
-    }
-    self.hashed_runs = to;
-    self.hashed_runs == self.named.runs.len()
+    self.hashed = to;
+    self.hashed == self.post_state.len()
   }
 
-  /// The work, hashed.
+  /// The work, hashed, then its whole named files' runs taken out of its post-state into named runs (A-887), its
+  /// identity the one its carried form hashes to.
   fn built(self, base: u64) -> Built {
+    let mut increment = Increment {
+      id: *self.hasher.finalize().as_bytes(),
+      base,
+      doc: self.doc,
+      post_state: self.post_state,
+      evidence: Vec::new(),
+      named: Default::default(),
+    };
+    let mut reads = self.reads;
+    let mut named: Vec<NamedObject> = self
+      .named
+      .iter()
+      .filter_map(|(at, identity, key)| {
+        let op = increment.doc.ops.get(*at)?;
+        Some(NamedObject {
+          identity: *identity,
+          path: increment.doc.paths.path(op.path)?.to_owned(),
+          key: *key,
+        })
+      })
+      .collect();
+    let runs = self
+      .named
+      .into_iter()
+      .map(|(at, identity, _)| (at, identity));
+    reads.named = name_runs(&mut increment, runs.collect());
+    // The objects its runs name, found in log time: a push of a history's tree names thousands of files.
+    let runs: std::collections::BTreeSet<crate::named::Identity> = increment
+      .named
+      .runs
+      .iter()
+      .map(|run| run.identity)
+      .collect();
+    named.retain(|object| runs.contains(&object.identity));
     Built {
-      increment: Increment {
-        id: *self.hasher.finalize().as_bytes(),
-        base,
-        doc: self.doc,
-        post_state: self.post_state,
-        evidence: Vec::new(),
-        named: self.named,
-      },
-      reads: self.reads,
+      increment,
+      reads,
+      named,
     }
   }
+}
+
+/// What a [`Posting`] lays: the document, the post-state, what the walk read, and each operation that writes a file
+/// whole from an object the store holds, with that object ([`whole_named_runs`]).
+type Laid = (OpsDoc, Vec<u8>, Reads, Vec<WholeRun>);
+
+/// An operation that writes a file whole from an object the store holds ([`whole_named_runs`]): its index, the object's
+/// stored identity, and the tool's name for the object.
+type WholeRun = (usize, crate::named::Identity, ObjectKey);
+
+/// Each operation of `doc` that writes a file's blob whole, from its first byte, the only operation adding bytes to its
+/// path, where `objects` holds the blob as an object of its own (A-887, [`PushObjects::blob_named`]): its index and the
+/// object's identity. A loose reading is safe: the commit names a file only where its bytes are exactly one named run
+/// whole (`Green::commit_held`'s `sole_runs`), and makes every other from the same bytes.
+fn whole_named_runs<O: PushObjects + ?Sized>(
+  doc: &OpsDoc,
+  plan: &PostStatePlan,
+  walk: &Walk,
+  objects: &O,
+) -> Vec<WholeRun> {
+  let mut adding: BTreeMap<u64, usize> = BTreeMap::new();
+  for op in &doc.ops {
+    if op.src != u64::MAX && adds_bytes(op.kind) {
+      let count = adding.entry(op.path).or_default();
+      *count = count.saturating_add(1);
+    }
+  }
+  doc
+    .ops
+    .iter()
+    .enumerate()
+    .filter_map(|(at, op)| {
+      let writes = matches!(op.kind, OpKind::Overwrite | OpKind::Insert | OpKind::Extend);
+      if !writes || op.src == u64::MAX || op.at != 0 || adding.get(&op.path) != Some(&1) {
+        return None;
+      }
+      if plan.get(&op.src).copied() != Some(0) {
+        return None;
+      }
+      let path = doc.paths.path(op.path)?;
+      let (id, len) = walk.contents.get(path).copied()?;
+      if len == 0 || op.len != len {
+        return None;
+      }
+      let identity = objects.blob_named(id)?;
+      (identity.len == len).then_some((at, identity, id))
+    })
+    .collect()
+}
+
+/// Takes each of `named`'s runs (an operation's index and the object its bytes are whole) out of `increment`'s inline
+/// post-state into a named run of that object (A-760), its read buffer the bytes taken, and points the operation at it;
+/// every later inline run moves down by the bytes taken before it. The files named.
+fn name_runs(increment: &mut Increment, mut named: Vec<(usize, crate::named::Identity)>) -> u64 {
+  let ranges: Vec<(usize, crate::named::Identity, u64, u64)> = {
+    named.sort_by_key(|(at, _)| increment.doc.ops.get(*at).map_or(u64::MAX, |op| op.src));
+    named
+      .into_iter()
+      .filter_map(|(at, identity)| {
+        let op = increment.doc.ops.get(at)?;
+        let end = op.src.checked_add(op.len)?;
+        (end <= to_u64(increment.post_state.len())).then_some((at, identity, op.src, end))
+      })
+      .collect()
+  };
+  // Runs that overlap one before them are left carried: each named run is a range of its own.
+  let mut kept: Vec<(usize, crate::named::Identity, u64, u64)> = Vec::new();
+  for range in ranges {
+    if kept.last().is_none_or(|last| last.3 <= range.2) {
+      kept.push(range);
+    }
+  }
+  if kept.is_empty() {
+    return 0;
+  }
+  let removed_before = |src: u64| -> u64 {
+    kept
+      .iter()
+      .filter(|(_, _, _, end)| *end <= src)
+      .map(|(_, _, start, end)| end.saturating_sub(*start))
+      .fold(0u64, u64::saturating_add)
+  };
+  let old = core::mem::take(&mut increment.post_state);
+  let mut inline = Vec::with_capacity(old.len());
+  // The runs' bytes in one buffer, sized at their total (A-920 3n: never a buffer a run, each let go at its commit).
+  let runs_bytes = kept
+    .iter()
+    .map(|(_, _, start, end)| usize::try_from(end.saturating_sub(*start)).unwrap_or(0))
+    .fold(0usize, usize::saturating_add);
+  let mut buffer = Vec::with_capacity(runs_bytes);
+  let mut lens = Vec::with_capacity(kept.len());
+  let mut at = 0usize;
+  for (_, _, start, end) in &kept {
+    let (start, end) = (
+      usize::try_from(*start).unwrap_or(usize::MAX),
+      usize::try_from(*end).unwrap_or(usize::MAX),
+    );
+    inline.extend_from_slice(old.get(at..start).unwrap_or_default());
+    let run = old.get(start..end).unwrap_or_default();
+    buffer.extend_from_slice(run);
+    lens.push(run.len());
+    at = end;
+  }
+  inline.extend_from_slice(old.get(at..).unwrap_or_default());
+  drop(old);
+  let named_places: BTreeSet<usize> = kept.iter().map(|(place, ..)| *place).collect();
+  for (place, op) in increment.doc.ops.iter_mut().enumerate() {
+    if op.src != u64::MAX && adds_bytes(op.kind) && !named_places.contains(&place) {
+      op.src = op.src.saturating_sub(removed_before(op.src));
+    }
+  }
+  increment.post_state = inline;
+  for (place, identity, start, end) in &kept {
+    let run = crate::named::NamedRun {
+      identity: *identity,
+      offset: 0,
+      len: end.saturating_sub(*start),
+    };
+    if let (Some(src), Some(op)) = (increment.push_named(run), increment.doc.ops.get_mut(*place)) {
+      op.src = src;
+    }
+  }
+  increment.named.read = crate::named::Read::whole(buffer, lens);
+  to_u64(kept.len())
 }
 
 /// Whether an operation of `kind` adds bytes the post-state holds.

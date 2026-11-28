@@ -184,7 +184,7 @@ pub(super) fn answer<P: PackSource>(
       .map_err(|refusal| refused(Refusal::Negotiation(refusal)))?
     {
       negotiation::Begun::Answered(outcome) => {
-        written(served, &asked, outcome, packs, sparse, admission)
+        written(served, &asked, *outcome, packs, sparse, admission)
       }
       negotiation::Begun::Selecting(negotiating) => {
         choosing(served, &asked, *negotiating, sparse, admission)

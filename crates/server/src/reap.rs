@@ -4,10 +4,11 @@
 //! new attachment. Work is bounded by the client table and sliced by the runtime batch. Evidence: the two-owner SIGKILL
 //! history in `client/tests/reap.rs`, which failed with the former local-partition sweep.
 //!
-//! **A death is an event (A-475).** Each seated client has a watch, a task of its shard that awaits the client's
-//! hang-up through the shard's driver (`crate::hangup`) and reports it once ([`watch`]): a slot that never proved its
-//! id is ended there, any other is marked retiring, which closes admission from its ring, and queued for the shard's
-//! reaper ([`reaper`]), which retires the dead a batch at a time and idles while none is owed. Until A-475 a sweep each
+//! **A death is an event (A-475).** Each seated client is armed with a hang-up watch ([`seat_client`]: one shared
+//! [`exit_watcher`] per shard on macOS, one per-PID task on Windows, one per-client `crate::hangup` task on Linux)
+//! that reports its exit once ([`hung_up`]): a slot that never proved its id is ended there, any other is marked
+//! retiring, which closes admission from its ring, and queued for the shard's reaper ([`reaper`]), which retires the
+//! dead a batch at a time and idles while none is owed. Until A-475 a sweep each
 //! liveness budget asked every client silent for a budget whether its peer was gone (`peer_gone`), so a client killed
 //! with `SIGKILL` kept its seat, its attachments and its id for one to two budgets, and every shard woke each second to
 //! ask. The jobs that sweep also did went elsewhere: the forwards a dead client left waiting for room go at its report,

@@ -105,12 +105,12 @@ pub use push::{
 pub use repository::abbrev::Abbrev;
 pub use repository::admitting::Admitting;
 pub use repository::deriving::{Derived, Deriving};
-pub use repository::graph::{GraphFault, NamedRef, StoreGraph};
+pub use repository::graph::{GraphFault, NamedRef, PositionCache, PositionCounts, StoreGraph};
 pub use repository::protect::{Change, CommitSigners, Unsigned, UnsignedCommit};
 pub use repository::reach::{ReachRefused, ReachSets, Sets};
 pub use repository::staging::Staging;
 pub use repository::{
-  Found, IndexBases, Move, Repository, RepositoryHeld, StoreCounters, StoreRefused,
+  Found, IndexBases, Move, Repository, RepositoryHeld, StoreCounters, StoreRefused, Widening,
 };
 pub use upload::{Answered, Progress, Turn, Upload, UploadCounters, Versions};
 

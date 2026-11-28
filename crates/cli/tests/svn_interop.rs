@@ -2885,10 +2885,9 @@ struct UseLeg {
 }
 
 impl UseLeg {
-  /// `text` with this leg's URL replaced by [`USE_URL`] and each XML tag's attributes in one order
-  /// ([`canonical_tags`]).
+  /// `text` with this leg's URL made plain ([`plain_answer`]).
   fn plain(&self, text: &str) -> String {
-    canonical_tags(&text.replace(&self.url, USE_URL))
+    plain_answer(text, &self.url)
   }
 
   /// `svn args` against this leg (each `{url}` in `args` its URL), in `dir`: its standard output with the URL made
@@ -2905,6 +2904,18 @@ impl UseLeg {
     } else {
       format!("exit {code}: {}", self.plain(&err))
     }
+  }
+}
+
+/// `text`, a leg's answer, with its URL `url` replaced by [`USE_URL`] and, where it is an XML document, each tag's
+/// attributes in one order ([`canonical_tags`]); any other answer as it was.
+fn plain_answer(text: &str, url: &str) -> String {
+  let text = text.replace(url, USE_URL);
+  // `svn --xml` writes its declaration first. A diff, a file's text or a blame is no XML, and a `<` in it is no tag.
+  if text.starts_with("<?xml") {
+    canonical_tags(&text)
+  } else {
+    text
   }
 }
 
@@ -3009,10 +3020,12 @@ fn info_entries_in_order(text: &str) -> String {
   head + &entries.concat() + &tail
 }
 
-/// The files a blame at revision `at` reads (main 01a20182's ruling of 2026-11-23): those revision `at` added or
-/// modified, as `leg`'s `svn log -v -r AT` names them, that `copy` (a working copy of the repository's root at `at`)
-/// holds; where `at` changed no file the copy holds, those of the nearest earlier revision that did. The paths beneath
-/// the copy, and the revision they were taken from. Read from one leg (the control), so both legs blame the same files.
+/// The files a blame at revision `at` reads (main 01a20182's rulings of 2026-11-23): those revision `at` changed with a
+/// history to blame ([`files_changed_in`]: modified, replaced, or added as a copy), as `leg`'s `svn log -v -r AT` names
+/// them, that `copy` (a working copy of the repository's root at `at`) holds; where `at` changed none, those of the
+/// nearest earlier revision that did; none at all where no revision up to `at` did (revision 1, an import of added files),
+/// so that sample blames nothing. The paths beneath the copy, and the revision they were taken from (0 for none). Read
+/// from one leg (the control), so both legs blame the same files.
 fn blamed_files(leg: &UseLeg, scratch: &str, at: u64, copy: &str) -> (Vec<String>, u64) {
   for revision in (1..=at).rev() {
     let rev = revision.to_string();
@@ -3029,13 +3042,17 @@ fn blamed_files(leg: &UseLeg, scratch: &str, at: u64, copy: &str) -> (Vec<String
 }
 
 /// The files `log`, an `svn log -v --xml` answer made plain (each `<path ...>` tag one line, [`UseLeg::plain`]), names
-/// as added, modified or replaced, by their repository paths without the leading `/`; a deletion and a directory are left
-/// out.
+/// as changed with a history to blame: modified, replaced, or added as a copy (`copyfrom-path`), by their repository
+/// paths without the leading `/`. A deletion and a directory are left out, and so is a file added without a source
+/// (main 01a20182's ruling of 2026-11-23): its history is the one revision, so its blame names that revision on every
+/// line and shows nothing, and the sample that later changes it blames its whole history. Over git-2000 that was
+/// revision 1's 4,523 added files, 308 of stock's 393 s of blame.
 fn files_changed_in(log: &str) -> Vec<String> {
   log
     .lines()
     .filter(|line| line.contains("<path ") && line.contains("kind=\"file\""))
     .filter(|line| !line.contains("action=\"D\""))
+    .filter(|line| !line.contains("action=\"A\"") || line.contains("copyfrom-path="))
     .filter_map(|line| {
       let start = line.find('>')?.checked_add(1)?;
       let end = line.find("</path>")?;
@@ -3278,6 +3295,7 @@ fn use_verb_compared(
     }),
     "dump" => {
       let [a, b] = legs.map(|leg| leg.svn.charged(|| rdump_of(leg, scratch)));
+      let [a, b] = [a, b].map(|dump| sibling_deletes_in_order(&dump));
       compare(failed, "svnrdump dump", "0:HEAD", &a, &b);
     }
     "svnsync" => {
@@ -3365,11 +3383,19 @@ fn working_copies_compared(
       }
       held_by.push(if verb == "blame" {
         let (files, from) = blamed_files(legs[0], scratch, *at, &copy);
-        eprintln!(
-          "svn use: blame r{at} on {}: {} files, those r{from} changed",
-          leg.name,
-          files.len()
-        );
+        if files.is_empty() {
+          eprintln!(
+            "svn use: blame r{at} on {}: none, no revision up to r{at} changed a file with a history (only files \
+             added without a source, whose blame names their one revision)",
+            leg.name
+          );
+        } else {
+          eprintln!(
+            "svn use: blame r{at} on {}: {} files, those r{from} changed with a history",
+            leg.name,
+            files.len()
+          );
+        }
         files
           .iter()
           .map(|file| leg.answer(&copy, &["blame", "-v", "-r", &rev, file]))
@@ -3382,6 +3408,142 @@ fn working_copies_compared(
     }
     compare(failed, verb, &format!("r{at}"), &held_by[0], &held_by[1]);
   }
+}
+
+/// `dump`, an `svnrdump dump` stream, with each run of deletions of one directory's children in path order and
+/// everything else as written: stock's dump editor queues a directory's deletions in a hash and writes them when it
+/// closes the directory, in the order its hash iterates (`libsvn_repos/dump_editor.c` `close_directory`, over
+/// `apr_hash_first` of `deleted_entries`, unsorted; `svnrdump` wraps that editor), and APR seeds every hash afresh from
+/// the clock and the table's and the stack's addresses (`tables/apr_hash.c` `apr_hash_make`), so two stock runs over
+/// one repository may write them in two orders. Found by main's round of 2026-11-23 (run 45330574435, git-2000 over
+/// HTTP): one difference at line 1,608,541, the same deletions of `trunk/templates/` in another order. A record's body
+/// is skipped by its `Content-length`, so no text it carries is read as a record.
+fn sibling_deletes_in_order(dump: &str) -> String {
+  let records = dump_records(dump);
+  let parent = |path: &str| {
+    path
+      .rsplit_once('/')
+      .map_or("", |(parent, _)| parent)
+      .to_owned()
+  };
+  let mut out = Vec::with_capacity(dump.len());
+  let mut index = 0;
+  while index < records.len() {
+    let Some(first) = records[index].1 else {
+      out.extend_from_slice(records[index].0);
+      index += 1;
+      continue;
+    };
+    let mut end = index + 1;
+    while records
+      .get(end)
+      .and_then(|record| record.1)
+      .is_some_and(|path| parent(path) == parent(first))
+    {
+      end += 1;
+    }
+    let mut run: Vec<&(&[u8], Option<&str>)> = records[index..end].iter().collect();
+    run.sort_by_key(|record| record.1);
+    for record in run {
+      out.extend_from_slice(record.0);
+    }
+    index = end;
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One record of an `svnrdump` stream as [`sibling_deletes_in_order`] reads it: its bytes, and the path it deletes where
+/// it is a deletion alone.
+type DumpRecord<'a> = (&'a [u8], Option<&'a str>);
+
+/// The records of `dump` in order ([`sibling_deletes_in_order`]): each one's headers to the blank line that ends them,
+/// then its body by its `Content-length`, then the blank lines after it.
+fn dump_records(dump: &str) -> Vec<DumpRecord<'_>> {
+  let bytes = dump.as_bytes();
+  let mut records = Vec::new();
+  let mut at = 0;
+  while at < bytes.len() {
+    let start = at;
+    let (headers_end, deletion, content) = record_headers(dump, at);
+    at = (headers_end + content).min(bytes.len());
+    while bytes.get(at) == Some(&b'\n') {
+      at += 1;
+    }
+    records.push((&bytes[start..at], deletion));
+  }
+  records
+}
+
+/// The headers of `dump`'s record starting at `at`, to the blank line that ends them ([`dump_records`]): where they end,
+/// the path the record deletes where it is a deletion alone, and its `Content-length`.
+fn record_headers(dump: &str, mut at: usize) -> (usize, Option<&str>, usize) {
+  let bytes = dump.as_bytes();
+  let (mut path, mut deletes, mut other_header, mut content) = (None, false, false, 0usize);
+  while at < bytes.len() {
+    let end = bytes[at..]
+      .iter()
+      .position(|byte| *byte == b'\n')
+      .map_or(bytes.len(), |line| at + line + 1);
+    let line = std::str::from_utf8(&bytes[at..end])
+      .unwrap_or("")
+      .trim_end_matches('\n');
+    at = end;
+    if line.is_empty() {
+      break;
+    }
+    if let Some(named) = line.strip_prefix("Node-path: ") {
+      path = Some(named);
+    } else if line == "Node-action: delete" {
+      deletes = true;
+    } else if let Some(length) = line.strip_prefix("Content-length: ") {
+      content = length.parse().unwrap_or(0);
+      other_header = true;
+    } else {
+      other_header = true;
+    }
+  }
+  (
+    at,
+    (deletes && !other_header).then_some(path).flatten(),
+    content,
+  )
+}
+
+/// Stock's dump order of a directory's deletions is its hash's ([`sibling_deletes_in_order`]). Do: put two dumps that
+/// differ only in the order of one revision's deletions in one directory (and one that differs in which paths it
+/// deletes, and one that deletes in two directories) through it. Expect: the first two alike; the others not; the record
+/// bodies untouched, a body holding a deletion's lines read as a body.
+#[test]
+fn a_dumps_order_of_a_directorys_deletions_is_no_part_of_an_answer() {
+  let deletion = |path: &str| format!("Node-path: {path}\nNode-action: delete\n\n\n");
+  let body = "Node-path: trunk/f\nNode-kind: file\nNode-action: add\nText-content-length: 40\nContent-length: 40\n\nNode-path: trunk/z\nNode-action: delete\n\n\n";
+  let head = "SVN-fs-dump-format-version: 3\n\nRevision-number: 1\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n";
+  let dump = |paths: &[&str]| {
+    let mut text = head.to_owned();
+    for path in paths {
+      text.push_str(&deletion(path));
+    }
+    text.push_str(body);
+    text
+  };
+  let stock = dump(&["trunk/t/this--description", "trunk/t/hooks--x.sample"]);
+  let slates = dump(&["trunk/t/hooks--x.sample", "trunk/t/this--description"]);
+  let other = dump(&["trunk/t/hooks--x.sample", "trunk/t/another"]);
+  let two_directories = dump(&["trunk/u/b", "trunk/t/a"]);
+  let two_directories_swapped = dump(&["trunk/t/a", "trunk/u/b"]);
+  assert_eq!(
+    sibling_deletes_in_order(&stock),
+    sibling_deletes_in_order(&slates)
+  );
+  assert_ne!(
+    sibling_deletes_in_order(&stock),
+    sibling_deletes_in_order(&other)
+  );
+  assert_ne!(
+    sibling_deletes_in_order(&two_directories),
+    sibling_deletes_in_order(&two_directories_swapped)
+  );
+  assert!(sibling_deletes_in_order(&stock).ends_with(body));
 }
 
 /// `svnrdump dump` of `leg`'s repository, or its exit and error.
@@ -3712,6 +3874,24 @@ fn an_xml_tags_attribute_order_is_no_part_of_an_answer() {
   );
 }
 
+/// Main's round at 39a1dcd4a (2026-11-24, git-2000 over HTTP: "diff r251: line 362"). Do: put one `svn diff`'s two
+/// per-path blocks through the comparison's rules ([`plain_answer`], then [`canonical_diff`]) in each order a server may
+/// drive them, the first block's C text holding a `<` (`i <ARRAY_SIZE(values)`) and the second's a `>` (`buf->len`).
+/// Expect one text for both orders, every line as `svn` wrote it. Before, every answer's text was read as XML: the `<`
+/// opened a "tag" that ran to the next `>`, across the block boundary in each server's order, and its words were sorted
+/// onto one line, so stock's drive (t-hashmap.c, then t-strcmp-offset.c) and slates' (t-hashmap.c, then t-strbuf.c)
+/// differed though each file's block was byte for byte the same.
+#[test]
+fn a_diffs_text_is_compared_as_written_whatever_its_blocks_order() {
+  let hashmap = "Index: trunk/t-hashmap.c\n===\n-\tfor (size_t i = 0; i <ARRAY_SIZE(values); i++)\n-\t\tcheck(\"add works\");\n";
+  let strbuf = "Index: trunk/t-strbuf.c\n===\n-\tif (!check(!!buf->buf))\n-\t\treturn 0;\n";
+  let url = "svn://127.0.0.1:1/repository";
+  let one = canonical_diff(&plain_answer(&format!("{hashmap}{strbuf}"), url));
+  let other = canonical_diff(&plain_answer(&format!("{strbuf}{hashmap}"), url));
+  assert_eq!(one, other);
+  assert_eq!(one, format!("{hashmap}{strbuf}"), "every line as written");
+}
+
 /// The comparison's rule for an `svnsync` mirror ([`mirror_dump_of`]). Do: mirror one stock repository (the reads
 /// fixtures' `crates/svn/fixtures/dump/full.dump`, loaded) from two stock servers on two URLs, `svnserve` through the
 /// control's tunnel and `file://`, as the use test mirrors stock `svnserve` and slates. Expect the two mirrors' dumps
@@ -3810,22 +3990,24 @@ fn an_infos_entry_order_is_no_part_of_an_answer() {
   );
 }
 
-/// The blame rule's reading of a revision's changes ([`files_changed_in`], main 01a20182's ruling of 2026-11-23). Do: read
-/// a plain `svn log -v --xml` answer naming a modified file, an added file, a deleted file, a replaced file and a changed
-/// directory. Expect the three files still there after the revision, by their paths without the leading `/`, in the
-/// log's order.
+/// The blame rule's reading of a revision's changes ([`files_changed_in`], main 01a20182's rulings of 2026-11-23). Do:
+/// read a plain `svn log -v --xml` answer naming a modified file, a file added without a source, a file added as a copy,
+/// a deleted file, a replaced file and a changed directory. Expect the modified, copied and replaced files, by their
+/// paths without the leading `/`, in the log's order: the plain add has no history to blame, and the deletion and the
+/// directory are no files to blame.
 #[test]
 fn a_revisions_changed_files_are_read_from_its_log() {
   let log = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<log>\n<logentry revision=\"7\">\n<author>t</author>\n<paths>\n\
 <path action=\"M\" kind=\"file\" prop-mods=\"false\" text-mods=\"true\">/trunk/a.c</path>\n\
 <path action=\"A\" kind=\"file\" prop-mods=\"false\" text-mods=\"true\">/trunk/dir/new.h</path>\n\
+<path action=\"A\" copyfrom-path=\"/trunk/a.c\" copyfrom-rev=\"6\" kind=\"file\" prop-mods=\"false\" text-mods=\"false\">/trunk/b.c</path>\n\
 <path action=\"D\" kind=\"file\" prop-mods=\"false\" text-mods=\"false\">/trunk/gone.c</path>\n\
 <path action=\"R\" kind=\"file\" prop-mods=\"false\" text-mods=\"true\">/trunk/again.c</path>\n\
 <path action=\"M\" kind=\"dir\" prop-mods=\"true\" text-mods=\"false\">/trunk/dir</path>\n\
 </paths>\n<msg>m</msg>\n</logentry>\n</log>\n";
   assert_eq!(
     files_changed_in(log),
-    ["trunk/a.c", "trunk/dir/new.h", "trunk/again.c"]
+    ["trunk/a.c", "trunk/b.c", "trunk/again.c"]
   );
 }
 
@@ -3875,3 +4057,8 @@ fn a_diffs_path_order_is_no_part_of_an_answer() {
   let changed = format!("{deep}{dir}{}", link.replace("-link a.txt", "-link b.txt"));
   assert_ne!(canonical_diff(&stock), canonical_diff(&changed));
 }
+
+// This test binary's spawner role (A-924): a daemon it starts in process starts its spawner as this binary, which runs
+// this test alone and serves.
+#[cfg(unix)]
+slates_ipc::spawner_role!();

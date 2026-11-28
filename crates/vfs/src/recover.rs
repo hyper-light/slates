@@ -108,9 +108,18 @@ const SHARD_MAGIC: u32 = u32::from_le_bytes(*b"SLS1");
 /// (`slates_db::register::MovedFrom`), so a warm restart keeps which retirement a move belongs to: a host admitted again
 /// under its id retires again, and a move made at its first retirement says nothing of its next. No reader of 33's
 /// layout is kept: it is refused by its version (CLAUDE.md §2.7).
+/// 35 (A-890, 2026-11-23) each held register also carries the retirement its node adopted the object in as that
+/// retirement's successor (`slates_db::register::Acceptor::adopted`), so a successor restarted warm settles its own
+/// adoption in the round it runs again instead of taking the object over again. No reader of 34's layout is kept: it is
+/// refused by its version (CLAUDE.md §2.7).
+/// 36 (A-921's second mode, 2026-11-26) the held replicas' image may carry the state-log parts the shard owes some
+/// candidate as their logs' owner, a piece each, so a warm restart owes each again instead of forgetting it (a holder
+/// that had missed one refused every later part, and every push was refused). An image of 35 never carried them, so
+/// reading it as owing none would lose them without a word: no reader of 35's layout is kept, and it is refused by its
+/// version (CLAUDE.md §2.7).
 /// Format: the image layout version, bumped with any change to the types below, to what they may hold, or to the held
 /// replicas' image they carry.
-pub const IMAGE_VERSION: u16 = 34;
+pub const IMAGE_VERSION: u16 = 36;
 
 /// A recorded attachment's references in an image (A-61): its durable id and its share by inode.
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
@@ -735,6 +744,47 @@ pub struct HeldPiece {
   pub bytes: Vec<u8>,
 }
 
+impl HeldPiece {
+  /// This piece as a [`HeldPieceRef`], its bytes borrowed.
+  pub fn as_ref(&self) -> HeldPieceRef<'_> {
+    HeldPieceRef {
+      key: self.key,
+      bytes: &self.bytes,
+    }
+  }
+}
+
+/// A held piece whose bytes are borrowed (goal 93, main's ruling of 2026-11-25 on a shard image's publication churn): what
+/// a publication encodes in place of a [`HeldPiece`] where its owner keeps the bytes (the server's image encoder keeps
+/// each page it re-encoded for the next checkpoint, and copied each into a `HeldPiece` to publish it). Encoded byte for
+/// byte as a `HeldPiece` is (its key, then its bytes' length and the bytes), so a reader decodes `HeldPiece`s and no
+/// format changes; it lives only for the encoding call that takes it, so its owner's bytes cannot change under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldPieceRef<'a> {
+  /// The piece's key.
+  pub key: [u8; HELD_PIECE_KEY_BYTES],
+  /// The piece's bytes.
+  pub bytes: &'a [u8],
+}
+
+impl HeldPieceRef<'_> {
+  /// Writes the piece as [`HeldPiece`]'s `Wire::encode` writes it.
+  pub fn encode(&self, out: &mut Vec<u8>) {
+    self.key.encode(out);
+    slates_wire::codec::encode_len(self.bytes.len(), out);
+    out.extend_from_slice(self.bytes);
+  }
+}
+
+/// Writes `held`, in key order, as a `Vec<HeldPiece>` of the same pieces is encoded: their count, then each piece.
+pub fn encode_held_pieces(held: &mut [HeldPieceRef<'_>], out: &mut Vec<u8>) {
+  held.sort_by_key(|piece| piece.key);
+  slates_wire::codec::encode_len(held.len(), out);
+  for piece in held.iter() {
+    piece.encode(out);
+  }
+}
+
 /// Format: the bytes of a held call record's key: an NFSv4.1 session id (16 bytes) and its slot (a big-endian word).
 pub const HELD_CALL_KEY_BYTES: usize = 16 + size_of::<u32>();
 
@@ -773,7 +823,7 @@ impl ShardImage {
   /// .with_nfs_replies(nfs).with_nfs_states(states)`'s `encode` writes them after the volumes.
   pub fn encode_finish(
     out: &mut Vec<u8>,
-    held: &mut Vec<HeldPiece>,
+    held: &mut [HeldPieceRef<'_>],
     (replies, calls, nfs_replies, nfs_states): (
       &mut Vec<HeldReply>,
       &mut Vec<HeldCall>,
@@ -781,8 +831,7 @@ impl ShardImage {
       &mut Vec<HeldNfsStates>,
     ),
   ) {
-    held.sort_by_key(|piece| piece.key);
-    held.encode(out);
+    encode_held_pieces(held, out);
     replies.sort_by_key(|reply| reply.attachment);
     replies.encode(out);
     calls.sort_by_key(|call| call.key);
@@ -1322,7 +1371,7 @@ const SLOT_GEN_WIDTH: usize = size_of::<u64>();
 
 /// The two slots of image memory `total` bytes long: the first half and the rest.
 /// The two slots of image memory `total` bytes long, each as `(offset, len)` ([`slots_of`]).
-pub(crate) fn slots_of_memory(total: usize) -> ((usize, usize), (usize, usize)) {
+pub fn slots_of_memory(total: usize) -> ((usize, usize), (usize, usize)) {
   let (first, second) = slots_of(total);
   ((first.offset, first.len), (second.offset, second.len))
 }
@@ -1361,6 +1410,16 @@ impl CommittedSlot {
     let (first, second) = slots_of(total);
     let stale = if self.second { first } else { second };
     (stale.offset, stale.len)
+  }
+
+  /// This slot's place in the checkpoint memory: 0 for the first half, 1 for the second.
+  pub fn index(self) -> usize {
+    usize::from(self.second)
+  }
+
+  /// The other slot's place in the checkpoint memory ([`CommittedSlot::index`]).
+  pub fn stale_index(self) -> usize {
+    usize::from(!self.second)
   }
 
   /// This slot of image memory `total` bytes long, as `(offset, len)`.

@@ -84,6 +84,12 @@
 >   - `an_anchor_started_again_and_again_hands_each_daemon_its_objects_once`: `[8, 8]` after 7 starts, then `[1, 1]`.
 >   - `a_claim_refused_for_want_of_a_descriptor_leaves_none_of_its_region`: `remaining=1`, then 0.
 >   - Doc: docs/bugs/2026-11-23-a-hand-off-left-an-inheritable-duplicate-at-every-call.md.
+> - **Amended 2026-11-27 (A-931, w-interop; main's TSan sweep):** what A-878 left inheritable in the anchor (its
+>   listeners, the rendezvous, its hold table) reached every child of a process an anchor shares (tests, embeddings):
+>   an unrelated shell held a held rendezvous (run 45993337450). Each is now close-on-exec in the anchor and cleared in
+>   the daemon's child alone, on every Unix. Red then green: `a_child_spawned_beside_a_held_rendezvous_holds_none_of_it`;
+>   with it `a_held_listener_reaches_its_daemon_alone`. OWED (main): the TSan lane and the anchor's cross-process tests
+>   on Linux. Doc: docs/bugs/2026-11-27-an-anchors-held-sockets-reached-every-child-of-their-holders-process.md.
 > **Open (Windows, recorded, not changed):** a map reply whose operation was abandoned is dropped on arrival
 > (`Client::buffer`'s `unawaited_dropped` branch), so the section handle the daemon duplicated into the client stays in
 > its table, and the daemon keeps the copy for the client until its release or reap. Closing the handle there is one
@@ -98,9 +104,34 @@
 > **Main's, not family three's:** the same 2 fail on origin/main 3b664fb alone (kiln r29, adacachy): the zero-budget
 > round's slices are `[1, 1, ...]` (41) where the test expects the root and one file first, `[2, 1, ...]` (40)
 > (`takeover_round.rs:259`, `:294`). Owner to be assigned by main.
-> **Open (w-shared, 2026-11-21): `content_ranges` `a_status_requests_sweep_runs_on_the_shards_idle_time_and_is_spaced_by_its_length`
-> fails some runs** (macOS arm64; local at load 20 alone, kiln r28 on the big Studio at load 2 to 7 in the whole lib;
-> passed in r19): no sweep completes on idle time within 10 s, 200,000+ idle slices counted. Untouched by A-825/A-826.
+> **CLOSED by A-926 part 1 (w-perf, 2026-11-25; opened by w-shared, 2026-11-21): `content_ranges`
+> `a_status_requests_sweep_runs_on_the_shards_idle_time_and_is_spaced_by_its_length` failed some runs** (macOS arm64;
+> main's full suite at f954135af: (sweeps, idle slices, armed) (0, 3,348,409, true) at its bound, passing alone in
+> 29.7 s). No slice failed to advance. The sweep was 12,582,958 pages of a fresh 1-shard audit daemon:
+> - 8,388,609 of them its checkpoint slots and delta log, and 699,051 its write log, walked whole since their extents
+>   were unknown (A-744's split assumed a predecessor wrote them);
+> - under in-process load each idle slice walked 4.1 pages against 10.6 alone, so the sweep took 55.5 s of its 60
+>   against 23.7 s.
+>
+> A-926 keeps a high-water mark for each written memory, so a successor knows its extents. Now the sweep is 3,495,300
+> pages, and it completes in 1.6 s both alone (40,988 slices) and loaded (40,730, two hogs a core), held by
+> `a_status_requests_sweep_completes_within_its_bound_under_load` and
+> `a_fresh_daemons_sweep_walks_what_its_marks_cover_not_its_unwritten_journal`. A-926 part 2 gave the segment's log
+> ring and snapshot slots their marks too: a fresh daemon's sweep is 46 pages, two sweeps completing in one idle slice
+> (the spacing test now holds the rule itself: a request right after a sweep arms none, or one no sooner than the last
+> took).
+> A-926 part 1's sibling red, fixed (w-hg, 2026-11-26, main's order; w-perf held on a permission prompt):
+> `idle_sweep::tests::a_pass_cut_short_at_each_start_settles_in_that_pass_at_the_shards_idle_points` failed 20 of 20
+> from 3aa1ad9e8 (main's bisect: b2af92cae 3 of 3 green), "resumed 0". The product was right; the test's premise was
+> not: it took its give-back work from what a fresh daemon leaves, and with the marks a fresh daemon leaves two journal
+> pages, one step, so the poller had no step to cut. Its work is now its own, made at the start in the poller's step:
+> 32 files written and every other one freed, 16 free runs no free coalesces, each four times the size the arena purges
+> from (`discard_from_bytes`, derived from the host), a run a give-back step. It holds: the give-back took 17 steps, cut
+> once by the poller and resumed once at the shard's idle points in that pass, settling the shard (left and resumed
+> both 1). With the poller removed the same 17 steps run, left 0 and resumed 0
+> (`~/.local/state/w-hg-logs/2026-11-26-idle-sweep-no-poller.txt`), so the count is not vacuous. Its old
+> `started == 1` could not hold: written files take their sealing and busy passes first (4 started), so it counts the
+> one cut and its one resume instead, which a give-back left for later passes would exceed.
 
 > **Open (w-shared, 2026-11-21; closed by A-826 when it lands): a holder-route submit of 320 MiB and above does not
 > complete under load.** Its `SubmitComputed` carried the whole increment over the forward lane; on a loaded machine
@@ -167,10 +198,328 @@
 > **OPEN (A-727 (d1a), w-shared; main 01a20182's rulings of 2026-11-23): region holds name their owners; what is owed.**
 > BUILT: an attempt's holds move to its records at its commit and are let go at its refusal (`homes::settle_later`), so
 > a refused push holds nothing and another repository's hold of the same object stays; the image and the home wire carry
-> owners, version 2, refusing the old forms typed. OWED (d1a-3): an attempt a crash left between homing and its end
-> (or whose settle a home did not answer, counted `vcs_store.homes.settle_unanswered`) keeps its holds until it is
-> resolved from the homes' side once its process ended, by `HomeMessage::Resolve` to its repository's current owner;
-> bounded meanwhile by the attempts a crash or a lost answer left, each one's homed objects. OWED (fleet memory, one item
+> owners, version 2, refusing the old forms typed. BUILT (d1a-3): an attempt a crash left between homing and its end
+> is resolved from the homes' side once its process ended, by `HomeMessage::Resolve` to its repository's holder, a pass
+> owed by an event (a death, a new process, a start, a new configuration, and a repository's rebuild on its successor,
+> told to every member by `HomeMessage::Rebuilt`, home wire version 0x83, until each answers); red first, the unreachable
+> holder's fleet test, its rebuild held until a pass kept every hold, then resolved by the rebuild's event alone. An
+> ended attempt is never spread by the healer, only resolved (red first: a resolved home joined it back from one not yet
+> resolved). BUILT (A-894, 2026-11-24): a repository's creation answers once its record is placed at f + 1 (its reply
+> held on the destroy's hold, made general: `live_ship::defer_until_placed`), so `git_fleet` no longer waits for it.
+> **FIXED (A-903, w-shared, 2026-11-24): after a repository's takeover, a push to its successor was refused `unable to
+> commit`.** The successor wrote its adopted state logs' parts at its own host epoch, below the takeover's fence, and
+> the other survivor refused each `StaleEpoch`; now at the adopted epoch (A-894's takeover test pushes to it, red first).
+> **OPEN, FOR ADA (A-904, w-shared; main 01a20182's rulings of 2026-11-24 10:54 and 10:56): a repository is reachable
+> only at its owner's edge, and its name is not region-unique.** D-14 promises that lookups route by id to the current
+> owner, and the edges locate a repository by its name's route (A-651 part 4), so reach through any member's edge is
+> owed. Main ruled the mechanism: (a), the edge forwards the whole exchange to the owner over the fleet session, for
+> HTTP and SSH alike. w-git and w-shared agreed the edge's seam: `Located::Remote(host)`, asked only after today's local
+> locate misses, `Answer::Forward { host }` for HTTP with the exchange proved at the owner, and the SSH channel forwarded
+> after the session's key proof. What is missing is a resolver from a name to its owner:
+> - `verbs::owner_of_name` routes a name to a shard of one node, and the configuration routes ids (`RegionalConfiguration::
+>   owner_of`: creator, moved, lineage), never names.
+> - A repository is created on whichever node the client reached (A-575), so an edge holding only a name cannot find the
+>   repository's owner, or its id, without something new.
+> - From reading, unproven by test: a name is unique only within one node's partition, so two nodes can each create
+>   `project`.
+> Measured symptom (A-894's takeover test, three daemons at f = 1, its owner killed): the survivor that is not the
+> successor answers a clone and a push "repository not found"; that red is kept, not landed, until a resolver exists.
+> The resolver changes the naming model and sits beside §2 item 12 and D-14's "no global catalog or index", so it is
+> Ada's to rule. Options:
+> 1. **Name homes** (recommended, w-shared). A repository's name is a small record (name → repository id) kept at the
+>    name's f + 1 homes, ranked over the members by the name's hash, as A-724 homes content by identity, and carried
+>    across membership changes by the same healer. Creation claims the name at its homes first, which makes names
+>    region-unique. An edge whose local locate misses asks one home for the id (one directed exchange, cacheable), then
+>    reads the owner from the configuration (`owner_of`, takeovers included). This routes by hash to known homes; it is
+>    neither a broadcast nor a central catalog, but it is a per-name record.
+> 2. **The repository placed at its name's first-ranked member** at creation, a lookup ranking the name over the
+>    members. Joins and leaves move the rank, and after a takeover the successor is ranked by the id the edge lacks.
+> 3. **A location round by name** to every member. Main ruled it out (no location round).
+> **CLOSED (A-902 with A-894, A-903 and A-907, w-shared, 2026-11-24; gate 12: 40 of 40, its NotAHome refusals gone):
+> a fresh fleet's first push refused `HomedShort` by a
+> home answering `NotAHome` before it had installed its sender's configuration** (gate 8 2 of 40, gate 9 3 of 40, each
+> 0.83 to 1.89 ms into a 2 s homing). A put now carries its sender's configuration version (home wire 0x84), and a home
+> behind it (that version newer than its own, or the sender not among its members) waits for its own install within the
+> put's budget; red first in-process (`vcs_store::homes::tests::a_home_behind_its_senders_configuration_...`). OWED
+> (main): gate 10 at the landing, 0 of 40 to close. Noted (w-git): a sender since removed from the region is waited
+> for too, bounded by the put's budget and counted `install_wait_elapsed`; a sender the receiver's configuration once
+> held and dropped could be answered at once, if a gate shows it.
+> **CLOSED (A-907, w-shared, 2026-11-24; gate 12, 45482482443 at a551b0a88: 40 of 40, release 4.9-8.9 s and debug
+> 7.1-13.9 s a run, ubuntu-latest at load under 3): gate 10 failed 31 of 31 at A-902.** A-902's slow
+> home outlasted the healer's round. The healer, the homes' exchange and credentials' exchange dropped their
+> stragglers, so the peer's session stayed lent for good, and the council's appends and the takeover's pages to it went
+> unsent. Now every straggler ends on its link: settled by its caller, or handed back when dropped. A home message is
+> served on its own task. Red first (`a907_...`).
+> **OPEN, FOR ADA (w-shared, 2026-11-24; main 01a20182's ruling of 14:54): must a rolling upgrade keep NoLoss across a
+> merge-record format change?** A holder refuses a merge record of another format whole (`MergeRecordValue::decode_record`,
+> `RecordRefused::Version`, counted `merge.record.version_refused`; CLAUDE.md §2 item 7: no second decode path). After an
+> upgrade it therefore cannot rebuild a replica from the old-format records it holds (`merge_origin::rebuild_replica_through`
+> finds nothing), and the owner reships only versions not yet placed. Until each green's next version places at f + 1 in
+> the new format, its acknowledged versions are held only on the owner's own chain, and an owner lost for good in that
+> window leaves its successor records it refuses: those versions lost. Every bump so far (formats 1 to 5: A-255, A-288,
+> A-385, A-404, A-932) had this window; nothing written says whether a fleet is upgraded whole or rolling. A-908 avoided
+> a format change for this reason (a holder reads a green's lineage membership from the names log it already holds);
+> A-932 made one anyway, by main's ruling (a) of 2026-11-27, since the family bit A-908 read instead cannot decide.
+> Nothing is built on either answer.
+> **BUILT (A-908 with part 4, w-shared, 2026-11-24): a branch's green is replicated by its lineage.** A holder reads a
+> green's membership from the names log it holds and makes version 0 as the owner made the green (a root founds its
+> lineage, a branch is branched from its source); a successor adopts a lineage whole. The push red
+> (`a_new_branchs_push_after_a_push_to_main_lands_in_a_fleet`) red at origin/main, green. Part 4: a holder's rebuild
+> after a warm restart makes a member by its lineage too (a root founds it, a branch is branched from its source, a
+> missing source rebuilt first a level an ask); red first in `merge_origin` (the branch had been refused as a mismatch).
+> End to end (fleet, `a908_a_holder_restarted_warm_between_a_branchs_versions_serves_the_branch_after`): b restarted
+> warm between the branch's versions, c refusing a's records, the branch's next push lands on a and b; red with part 4's
+> rebuild reverted in a scratch copy (`unable to commit`, b's `merge.recompute_mismatch` 1). Gate 16 (`v3_takeover` at
+> b7e65cc63, part 4 in) held: 40 of 40, release and debug.
+> **FIXED (A-932, w-interop, 2026-11-27; main's ruling (a)): in a fleet, a green created alone never committed a
+> version.** A holder made version 0 by the family bit, waiting for a family green's join (A-908), and every green made
+> alone has been a family of its own since A-636 part 2b-2. So its holders refused each of its records
+> `merge.replica.member_unknown` without end, and a restarted holder's rebuild did too. First bad 02bd0ec94: main's A/B
+> against 41e00948e, good 9 s and 8 s, bad 39 s and 35 s. Now the merge record names the green's lineage (format 5; 4
+> refused typed), and a holder makes a green whose record names none at once
+> (`docs/bugs/2026-11-27-a-green-standing-alone-waited-on-its-holders-for-a-join-that-never-comes.md`). Red first: two
+> `merge_service` units and one `merge_origin` unit. The fleet probe test passed in 5.82 s. OWED (main): the whole
+> `tests/fleet.rs` on the Mac and the Windows lanes, then the gap that no Unix lane runs it.
+> **FIXED (w-interop, 2026-11-27; main's ruling of 07:08; A-932's sibling): a green made alone and adopted later as a
+> repository's root kept a standalone replica on its holders, so a branch of it never reached them.** Its version 0
+> shipped standing alone, and the owner moved its engine into the new lineage without a new version 0
+> (`repository::install_root`), so each holder's `Greens::branch` refused the branch `Stale`, counted
+> `merge.replica.branch_source_behind` without end; a restarted holder's rebuild did the same. Now a holder founds the
+> lineage with the lone replica where the names log joins it as its repository's root, at the first branch of it made
+> there, a record's or a rebuild's (`merge_service::adopted_root_founded`, counted `merge.replica.adopted_root_founded`)
+> (`docs/bugs/2026-11-27-a-lone-green-adopted-as-a-root-left-its-branches-unreplicated.md`). Red first:
+> `merge_service` `a_lone_green_adopted_as_a_root_is_branched_on_its_holder` (`Err("merge.out_of_order")`) and
+> `merge_origin` `a_restarted_holder_rebuilds_a_branch_of_a_lone_green_adopted_as_a_root` (`[Later, Later, Later,
+> Later]`).
+> **OPEN, coverage (w-interop, 2026-11-27; main's ruling of 12:17): the same root adopted by a takeover successor before
+> any branch of it reached the successor.** The successor installs the root alone (`green_adopt`), from the
+> predecessor's lone replica. A later branch record there takes `make_origin_replica`'s same branch arm, so
+> `adopted_root_founded` should found the lineage there as on any holder. No test runs that path: main's fleet run was
+> at bfdacf8ea, before the fix, and a pass would not show the path ran. A fleet test of it must see
+> `merge.replica.adopted_root_founded` move on the successor. Worked when measured, or when w-shared's A-918 B touches
+> `green_adopt`.
+> **FIXED (A-912, w-shared, 2026-11-24; main 01a20182's rulings): a push made right after a member died was refused
+> `retry` for a second or more.** A home behind its sender held the put for its install, which needed the council's next
+> append on the very record session the put held, and the coordinator awaited its healer inline; and a home that died
+> stayed ranked past the push's 2 s homing budget. Now a behind home answers `Behind` at once and its sender asks again
+> after a council round, the coordinator's home passes run on their own lane, and a push's homing runs within a window
+> derived from detection, confirmation and the takeover's configuration steps, ranking its homes again at each install.
+> Red first (both `a912_` fleet tests). OWED (main): gate 17 (`v3_takeover`) and a lint diag.
+> **FIXED (A-915, w-shared, 2026-11-24; main 01a20182's ruling (1)): a repository's successor never served it when its
+> owner died as its creation answered (a894, 3 of 120 gate runs since A-908 part 4).** The creation answered once its
+> record was at f + 1, its root's join shipped after, and A-908 part 4's rebuild waited for that join forever. Now the
+> creation answers once its join is at f + 1 too (one wait, a push's barrier), and an adoption refuses a green whose
+> join it does not hold, given up typed. An unacknowledged creation's retry answers typed and the name names one
+> repository: made afresh before the successor adopts the record (the adopted one refused and dropped at its rebuild),
+> or refused `AlreadyExists` naming the adopted one, whose name is reserved until its rebuild (before, the retry made
+> a second repository of the name). Red first (`a915_...`, the kill held between the record and the join). OWED
+> (main): gate 19 at 40 + 40 with each failed run's daemon log.
+> **FIXED in part (A-927 part 1, w-shared, 2026-11-25; main 01a20182's ruling): after A-915, a894's loop refused the
+> first push "the default branch holds files no commit names" on a successor that had given the root green up.** A
+> create on a default green this node has not recovered now says so, naming the green and its cause, and one not made
+> here yet says to retry; before, both read as files, and a green not recovered whose engine was still lent took the
+> create. Red first (`t_a927_...`). Part 1b swept that class: a push's changes, an import batch, the owner's branch
+> verbs and a submit's verdict each refused `NotRecovered` on a green this shard did not recover, by one check
+> (`ShardState::recovered`) where each takes the green; before, each read only whether the engine was lent, and a
+> holder's replica stays lent past its give-up. Red first (four `t_a927_` tests in `repository::push::tests`).
+> **FIXED (A-927 part 2, w-shared, 2026-11-26; main 01a20182's ruling): a894's cause, 3 of 41 runs at any load.** A
+> takeover adopted the names log's newest part into the successor's acceptor without noting its lineage memberships,
+> so a successor the join never shipped to answered its root green `Unjoined` and gave it up. The adoption now notes
+> it; an `Unjoined` adoption re-notes the family's held names-log parts, then reads the positions it lacks below the
+> log's adopted position from its cohort (A-919's read), refusing only past the read's tolerance, with the log whole
+> or with no names log, counted by why. And a lineage's hand-over waited without end on a member never pending (its
+> branch rebuilt a second root after the first had gone, 2 of 5 runs of the read test): it now waits for the family's
+> members pending here, each in the lineage at its adopted version, bounded by their own attempts. Red first (two
+> `a927_` fleet tests, the join held off the successor-to-be alone; three `merge_origin` units). The a894 loop's after met its
+> bar (main, 2026-11-26, c207c9f81 with a52c0aa1e, debug): 0 of 40, 20 ambient (mean 7.2 s, max 15 s) and 20 under 12
+> burners (mean 12.3 s, max 62 s), interleaved, load 17 to 31, every marker zero (files-no-commit, not-materialized,
+> not-recovered, barrier, wedged); before, 3 of 41 at 03c736286, each "files no commit names"
+> (~/.local/state/main-01a20182/rounds/loop-a894-after/summary.txt).
+> **FIXED (A-913, w-shared, 2026-11-24; A-912's sibling): a branch created while a member died refused `unable to
+> commit` at its record barrier (3 of 25 runs).** The restarted holder held its source's records but no replica, and
+> the record path branched only from a replica already there; now it makes a missing source first, as a branch's
+> rebuild does (A-908 part 4). Red first (`merge_origin::tests::a913_...`, never acknowledged before), and A-912's
+> push test asserts no created branch is refused at its barrier. OWED (main): a gate and a lint diag; whether A-913
+> plays any part in the window below, main's interleaved batches.
+> **FIXED in part (A-914 (a), w-shared, 2026-11-25; main 01a20182's rulings of 2026-11-24 and 2026-11-25): a push's
+> homing window was derived from typical terms, short under load.** With A-912's push test asserting every created
+> branch lands, at a load of about 48 on 18 cores it failed 5 of 10, each at its homing, the window (2.7 to 4.1 s) short
+> of a member's stop to its takeover (2.2 to 4.7 s). Now every member measures each death's silence to its takeover
+> install (from the host's last answer, kept each coordinator period, to the install that raised its epoch) and the
+> window is that learned tail once there is one (`fleet.homing_window.learned`); counted `failover.silence_sampled`,
+> `silence_longest_ns`, `silence_unmeasured`, each death logged beside the detector's and the coordinator's period tails
+> and their recent maxima. Red first: `a914_a_second_stretched_deaths_homing_window_is_the_silence_learned_at_the_first`
+> (coordinator periods stretched 300 ms; 7 of 7 learned) and a unit test of the install's sample. Still OPEN:
+> - **(c) A first death's prior** (w-shared, after the barrier piece below), from main's batch of 10 ambient and 10
+>   loaded runs of A-912's push test. Recorded red: the first stretched death's silence 3.99 to 5.24 s against the
+>   estimate's window of 3.3 to 3.8 s, that push refused `retry` at its homing 4 of 7.
+> - **FIXED, the named debt: a914's second push (A-914 (d), w-shared, 2026-11-27; main 01a20182's rulings of 09:33 and
+>   09:43).** Its record-barrier refusals were A-918 B's (fixed). Its homing shortfall (1 of 7, then 1 of 3) was a
+>   home's put whose stream broke as the home died: the reply came back empty with no round trip, and `exchange_round`
+>   read it as another home wire version's (A-727 (d1a)), which ends a homing at once, 2 s into its 18 s window. Now
+>   every reply is settled by its round trip (`fleet::settle_replies`, one path for timely replies and stragglers): one
+>   with none is no answer, its host left, its link dialed afresh, and the homing waits and ranks its homes again once
+>   the death installs (A-912). Red first: `a_home_that_died_mid_put_leaves_the_homing_waiting_never_short_at_once`.
+>   a914 asserts its second push lands.
+> - **OPEN, found by A-914 (d)'s sweep: replies with no round trip read as answers** (to be worked when measured or
+>   blocking; main's ruling of 09:43). `TimedReply::bytes` is empty on a refusal, a deadline or a transport error, and
+>   only `round_trip_ns` says the peer answered. Of 26 readers of a `broadcast` or `request_within` reply, 20 read empty
+>   bytes as no reply. The others:
+>   1. **State changes:** `slates_cluster::commit_record_sent_as` (`cluster/src/lib.rs` ~1116) keeps every non-ack
+>      reply as an answer, and `merge_service::record_inputs_answers` (~4707) then drops a holder from the version's
+>      inputs acks on a transport failure, as if it said it no longer held them. A fleet test failing on a lost inputs
+>      ack makes this its own piece, red first.
+>   2. `owner_location::fold_replies` (~648): an empty reply is counted `REFUSED_BY_PEER`, the peer leaving `no_reply`
+>      (counters; the owner's answer unaffected).
+>   3. `moves::ask` (~1498) and `takeover::ask_pages` (~1722): an empty reply is counted `MOVE_ANSWER_UNBOUND` and
+>      `TAKEOVER_PAGE_UNBOUND` (counters; the folds unaffected).
+>   4. Unclear: `collect_ledger_promises` and `commit_record` (`cluster/src/lib.rs` ~898, ~1144, ~1277, ~1295) and
+>      `content.rs` (~3013, ~3078, ~3088): a broken child still reports, so a round can end `NotPlaced` where a holder
+>      whose stream broke may have accepted (`Uncertain`); in the server mostly the ship counters (`fleet.rs` ~12278).
+>   5. Unclear: `broadcast`'s `keep_waiting(replies.len())` (`cluster/src/lib.rs` ~839) counts a broken stream as
+>      progress toward its stall window.
+>   6. Unclear: the pre-vote rounds (`fleet.rs` ~9536, ~10151) pass every replied endpoint, broken ones too, into
+>      `drive_vote_round`.
+> - **Noted, not to fix now (main's ruling):** the learned tail from one sample is wide (about 13.3 s from a 4.5 s
+>   silence; 11 to 14 s from two). After (c), whether the tail's estimator should weight its sample count.
+> **OPEN, w-shared's next pieces (A-918 and A-919; A-912's sibling; main 01a20182's rulings of 2026-11-25): a candidate a
+> death brings in holds none of a green and refuses every later version of it for good.** In a914's scene the second
+> death's push was refused `unable to commit` (2 of 7, then 4 of 6). Logged (the barrier refusal now names each pending
+> version's candidates, acknowledgements, joint cohorts, inputs, builds and behind targets, and the placement): after a
+> death at 3 members every member is a green's candidate, so a node that never held the green joined its cohort; it
+> answered each record out of order (`merge.out_of_order`, 4006 over one red run), untyped, and nothing ships a placed
+> version again (A-412), so it never reached v2. Durability held: A-546's settle certifies `f + 1`, met by the owner
+> and the old candidate. Liveness did not: an `f + 1` for the next version can need the newcomer. Red:
+> `a918_a_candidate_a_death_brings_in_is_shipped_the_greens_chain_and_holds_the_next_version` (newcomer at `None` after
+> 430 s). The pieces, in main's order:
+> - **(i) FIXED (A-918 (i)):** the holder answers typed, `ContentMessage::Behind { reached }` (kind 11), where it
+>   counted `OUT_OF_ORDER` and answered nothing; the owner records it on the pending version (`merge.behind.heard`)
+>   and the barrier's log names it.
+> - **(iii) FIXED (A-919):** a candidate joining a state log's placement past parts every earlier one held reads the
+>   prefix from its cohort, the owner among them, under the start rule, and continues. Red: a's parts stayed at 933
+>   bytes, refused 12,002 times; green: held 2 positions, the parts let go to 0. OWED (main): the TLC run of
+>   `FencedLedger_forget.cfg` (must hold) and `FencedLedger_forget_norule.cfg` (must fail Continuity), with the three
+>   older configurations (verdicts unchanged); the model is written, its run is not yet made.
+> - **OPEN, the open edge (A-919, the configuration's):** a newcomer whose read is past tolerance (the owner's hold
+>   forgotten at its restart, the departed gone) adopts nothing, refused typed (`fleet.ledger_read.past_tolerance`),
+>   and pins the owner's let-go of the register's parts. The answer is a candidate that cannot hold a register
+>   leaving its candidacy. In the owner-restart test the push after was refused `unable to commit` too.
+> - **A-921 (found by A-919's owner-restart scene; main 01a20182's rulings of 2026-11-25).** About 1 run in 3 to 5,
+>   a's warm restart outlasted detection (1.40 to 1.79 s of silence to the takeover installed): a was taken over,
+>   refuted at incarnation 1, and readmitted. A silence past detection is a death by design, and the false-death path
+>   is typed. Three landings, in main's order:
+>   - **FIXED, the test's settling (A-921 part 1):** `restart_warm` returns once the node is settled (a council member
+>     at every node, named by no kept retirement); the owner-restart test asserts a was not taken over (its fencing
+>     epoch unchanged at every other node) before it stops anyone, and forms the scene afresh, at most three times,
+>     where it was. Still `#[ignore]`d, for the second mode below.
+>   - **FIXED, A-921's second mode's (1) (A-921 part 3, w-shared, 2026-11-26):** the old holder had missed a names-log
+>     part a owed it before a's warm restart, which rebuilt a's parts empty, so it refused every later part
+>     `Behind { held }` and every push was refused. The parts owed now ride the shard's recovery image (image 36, delta
+>     14), are owed again at a warm start to every candidate, and are persisted before they ship. Red first, made
+>     deterministic (a holds its parts off the old holder). "held 1" is measured: every newcomer position at or above
+>     a's restarted hold start.
+>   - **FIXED, A-921's second mode's (2) (A-921 part 4, w-shared, 2026-11-27):** a's replay re-derived the green's
+>     pending v2 with a checkpoint floor of 0 where the old holder held 1, refused `ConflictingPosition` (19 a run, then
+>     uncounted on the merge path) so v2 never placed and every push was refused. A holder now joins a record differing
+>     only in its owner's floors (each by its greater) and acknowledges it. And a replica store made before the missed
+>     part arrived refused every build `Missing` (94 a run): after a refused build, the store is made again from every
+>     part held. Red first: the push lands, 5 of 5. Every silent exit of the merge plane's ship and hold is now counted.
+>   - **FIXED, A-921's next (A-921 part 5, w-shared, 2026-11-27):** 3 of 10 owner-restart scenes, a survivor adopted
+>     a's green with a candidate's death though a lived. Two stalls on a's restart, each behind its record to the
+>     candidate stopped just then. Its epoch announcements went in turn, so every other peer kept a under its old keys
+>     and condemned it. Its member loop awaited its edges records (A-925) in turn, so a answered no probe for an
+>     exchange budget and more. Both passes now run each peer's announcement on its own task, owned by the member loop,
+>     which no longer waits on them. Red first, both: the peers re-keyed a within its 1 s detection (22 to 197 ms,
+>     against 4.4 to 7.6 s), and no peer condemned a while a silent one held its edges (3 of 3 red before). The
+>     adoption guard is gone, and A919's owner-restart test runs again (6 of 6 with the owed-part scene).
+>   - **FIXED, v3_takeover's adoption stall (A-933, w-shared, 2026-11-27):** about 1 run in 80 on Linux CI, a
+>     successor gave a taken-over green up "waiting on its adoption". Its rebuild could reach neither the record
+>     adoption (A-364: it checked the adopted record alone, so a successor short of version 0 never became
+>     `RecordsShort`) nor its owed push's build (a chain refused `REPLICA_OWES` dropped the replica and began again
+>     from version 0). Both are reached now. Red first: a successor holding none of the green's records gave it up after
+>     37 attempts; it adopts it in 7 now, and takes a push. A-918 B's newcomer half is closed below. **Owed (main):**
+>     gate 24.
+>   - **KNOWN LIMIT (main 01a20182's ruling of 2026-11-27): a forward's first try may go to a readmitted creator.**
+>     A readmission drops the host's completed takeover (`RegionalConfiguration::admit`, A-309) and its retirement is
+>     gone once that completes, so A-921 part 2's creator skip has nothing to read for it: a node that has not yet
+>     learned an object's adopter offers the readmitted creator first. It costs a redirect, never a wrong answer. The
+>     warm-restart scene (`a921_a_warm_restarted_node_serves_a_false_death_victims_old_volume`) asserts the status
+>     served and records the naming (3 of 3 named a on main past 03c736286; no regression: the order of a's eligibility
+>     and the restarted node's routing). Closing it needs a fact kept past A-309's removal (the creator's id counter at
+>     its readmission, or a record for this use only): a design change of its own.
+>   - **FIXED, its prerequisite (A-925):** each node announces its own edges (git HTTP or HTTPS, SSH) to its peers over
+>     stream 33, as a client reaches them, held only from its own authenticated session; an owner of no learned edge is
+>     the typed refusal naming its member id.
+>   - **FIXED, the product half (A-921 part 2):** a readmitted node answers a request for a repository a takeover moved
+>     from it with where it went: `307` to the adopter's announced edge (git, Mercurial over HTTP; Subversion names the
+>     target and stops), a typed `503` naming the owner where it announced no edge, "moved, owner unknown here" where
+>     none claimed it; SSH refused typed. Found by the one owner lookup (`owner_location::locate_owner`), shared with the
+>     volume forward and the homes' resolution. For a cross-node `307`, git needs a credential helper answering every
+>     node's edge (curl drops a custom `Authorization` field on an origin change).
+>   - **FIXED (w-git, 2026-11-26; main's order, from w-shared's A-921 test): the shared owner lookup holds a bounded
+>     caller to its bound.** `locate_within_horizon` slept a whole pace (`HEARTBEAT_NS / POLL_PER_PERIOD`, 10 ms)
+>     between looks whatever was left of its caller's bound, so the home healer's resolution pass, which bounds it by
+>     what is left of its own budget, ran one pace and a wait's lateness past that budget (main's sets: 10.08 to 10.57
+>     ms past 1,998 ms, 6 times in 4 sets). Now it sleeps the pace or what is left before its ceiling, whichever is
+>     less. Red: `owner_location::tests::a921_a_bounded_owner_lookup_ends_within_its_bound_and_its_waits_lateness` (a
+>     lookup bounded at two paces and a half: 33.2 ms against 25 ms, 1.87 ms of measured lateness and a 0.55 ms look);
+>     both tests bound the lookup by its bound (the pass by its budget), the most its own waits came back late and its
+>     longest look, each measured in the lookup and counted on its shard (`owner_location::WAIT_LATE_MOST`,
+>     `LOOK_MOST`), not a pace, nor the shard's overall overrun and a look timed beforehand, which main's 9 runs found
+>     short by 9 to 110 us under load (after: 0.15 ms past the pass's budget; main's runs 9 to 110 us). The lookup's
+>     test asserts the lookup's own time (`ELAPSED_MOST`, before its first look to its answer), not the test task's
+>     resume after it, which main's next 9 found 2.6 to 6.2 us past. Each finer term in turn (a pre-emption term, the
+>     thread's CPU clock read at each wait) left the lookup's own fixed cost, microseconds, over it, and the reads added
+>     cost, so the lookup's test asserts the regression itself: its own time past its bound and its waits' lateness
+>     under half a pace (`HEARTBEAT_NS / POLL_PER_PERIOD / 2`); a whole pace's sleep past the bound overruns it by 8 ms
+>     against that 5 ms. The resolution pass's test keeps its bound, which passed every run.
+>   - **OPEN, waits for Ada's word: fleet-wide repository name routing.** A node holding no copy of a repository answers
+>     `404` (the fleet test: the third node's `ls-remote` "not found"): a name resolves only where a partition holds it
+>     (D-12, no directory; D-14, no global catalog), so it cannot even form the owner's query. Not started.
+>   - **OPEN, A-922:** a node whose authority over a repository moved forgets its partition's copy, sliced and bounded,
+>     as `forget_owned_by` does for volumes (AUD-08).
+> - **OPEN, narrowed (found by A-919; w-shared since 2026-11-26): an owner's hold is never recovered at a restart.** It
+>   counts among `f + 1`, but the record plane builds it empty. A-921 part 3 closed it for a state-log part still owed:
+>   the parts owed ride the shard's recovery image and are owed again at a warm start. A let-go part is held by every
+>   remote candidate: `2f` copies without the owner at the candidate floor `2f + 1`, at least `f + 1`, so the owner's
+>   hold is surplus there. Left open: a placement short of the floor (`c` candidates, `f + 1 <= c < 2f + 1`) lets a
+>   part go at `c - 1` copies, exactly `f` at `c = f + 1`, where an owner's warm restart still spends one of `f`. And
+>   (§2 item 8) the owner's hold keeps a state log whole, unbounded (`compact_below` is for single-value registers
+>   only): a bounded owner hold is this item's fix.
+> - **B FIXED (A-918 B, w-shared, 2026-11-27):** on `Behind`, the holder reads the green's chain from its cohort
+>   through A-919's read, holds it under the start rule, fetches the versions' inputs from the cohort too (the owner
+>   holds none below its floor), and rebuilds. Red first: the A-918 fleet test's newcomer, at `None` after 424 s and
+>   4,002 `Behind`, holds version 2 in 21 s. a914 asserts its second death's push is never refused at its record
+>   barrier. GAP-A9-7's record half is closed for both askers: a successor through its takeover round (A-933), a
+>   newcomer through this read. **Still open:** the second death's push may be refused `retry` at its homing (a914, 1
+>   of 3), a mode of its own; AUD-14's new candidate set needs the configuration's answer to a read past tolerance
+>   (A-919's open edge, above).
+> **OPEN, a piece (A-912's (3); main 01a20182's rulings of 2026-11-24): a council session of its own per peer.** The
+> council's replication shares a node's one record session per peer with every exchange, each borrower taking it whole.
+> A-912 removed the hold found (a home holding a put across the install the council's next append brings) and counts any
+> breach, `fleet.council.session_lent` (a voter's session on the same loan to another plane at two replication rounds in
+> a row). It moved after A-912: in A-912's push test at a load of about 48, 8 and 19 in 2 of 8 runs, "voter 877 held by
+> vcs_store.homes.exchange across rounds, liveness Alive", about 2 s, a put's answer held at a live voter (from reading
+> the code, its image publication behind A-727's `published` barrier: to be logged at its wait point before the piece).
+> The lane test, which pushes nothing during the death, asserts it 0; the piece's red takes back the push test's.
+> **FIXED (A-909, w-shared, 2026-11-24): a branch made on a repository's successor after its owner died was refused
+> `unable to commit`.** The successor's own hold refused the new green's records `StaleEpoch { current: 2 }`: its one
+> owner acceptor had been fenced at the takeover's epoch by the registers it adopted, so at two survivors nothing it
+> made after a takeover was placed. An owner's hold now fences each object as its holders do (`Acceptor::accept_own`);
+> red first (`a908_a_branch_is_made_on_a_repositorys_successor_after_its_owner_dies`, and `slates-db`'s `a909_` tests).
+> Gate 15 (`v3_takeover` at f387b56d3) held: 40 of 40, release and debug; OWED (main): TSan diag 3 and a lint diag.
+> UNOBSERVED since A-909: the second new branch's `cannot lock
+> ref` 2.3 s after a refused push; no test makes it, and it is not chased by reading (main's ruling).
+> **OPEN (A-727 (d1a-3), w-shared; main 01a20182's note of 2026-11-24 05:45): a takeover view and the rebuild's own watch
+> disagreed, cause unknown.** In the MacBook's group runs of the A-727 fleet tests (2026-11-24, branch
+> agents/w-shared-a727d1a3, `t_a727_d1a3_a_hold_whose_holder_is_unreachable_...` and `..._an_owner_killed_after_homing_...`,
+> the failing runs of the healer flake), `Daemon::repository_takeover`'s fifth flag (the repository in
+> `partition().repositories()`, observed on each of `Daemon::shards` and OR'd) read false on both survivors at the end,
+> while a period watch on the rebuilder (`call_within` to `state.shards[partition]`, the shard `fleet`'s
+> `rebuild_adopted_repositories` rebuilt it on, the same accessor) read it held for 3,980 to 3,985 consecutive periods,
+> its counters rebuilt 1, unrebuilt 0. The flag was dropped from the view; the disagreement may be a real inconsistency
+> between the observed shard and the routed one, not a bad flag: start from comparing `Daemon::shards` with
+> `state.shards` and the shard `verbs::owner_of` routes a repository id to. OWED (fleet memory, one item
 > for all three tools): a remote home keeps what it homes in RAM for the history's life, and assembles an object sent
 > in parts whole before keeping it (`homes::stage_part`: a git pack, and Subversion texts once homed): a remote home
 > should land what it keeps on its own node's store, streamed, and let it go, as this node's home does by its record.
@@ -188,12 +537,62 @@
 > (`capture_deferred` whole) and the publication owed; past its bound elective let-gos pause, woken by the publication
 > that carries the cut; red 1,068,980 bytes encoded in one publication's step at a 4,096-byte page, now at most three
 > pages; held by an oracle of generated let-go, put, publish and crash histories, one continuous (A-870 "Evidence (piece
-> 2)"). OPEN: the lag bound holds only while the encoder outpaces the changes that never pause (puts, bring-backs);
-> a put stream that outpaces a turn a yield is unmeasured until arena-12 reads it: `vcs_store.image.paused_encoded_bytes`
-> against `paused_imposed_bytes` over `paused_turns`, and `longest_lag_turns` (main's addition of 2026-11-23). Counters
+> 2)"). F2 BUILT (main's rulings of 2026-11-23): a cut of one moment encoded over turns, each store keeping an entry's
+> value at the cut before it changes in a page not yet encoded (`slates_vcs::preimage`), so a publication carries a cut
+> of P pages within P turns whatever is dirtied after; red a ticket's wait `Unanswered` while the shard homed 256
+> objects a turn, now durable; the pre-images within E + I and the chunks held for a cut within a turn's frees times
+> its pages, both asserted by the oracle (A-870 "Evidence (F2)"). CI run 45354317783 at 427ad2389, the starvation test
+> ten times each: release ubuntu-latest 10/10, debug ubuntu-latest 10/10, release macos-latest 10/10, debug
+> macos-latest 10/10 (6/10 at 2cdd88fa3, run 45336582846, before the directory was read in place). The pause stays, reached only under refused
+> publications. Counters
 > for main's rounds: `vcs_store.image.*` (skipped, longest lag, pauses, the longest turn's bytes). Ranges per object rejected on arena-5's numbers (main agreed). OWED:
 > piece 3 (pages restored a page a turn, reads waiting), and a 100k-file volume's longest image step measured against
 > the step budget (the volumes' images paged too only if past it).
+> **Publication churn (goal 93, w-perf; main's ruling of 2026-11-25 (a), w-shared's go):** at 2,000 changesets about
+> 65% of a push's system allocations were its publications (`crates/server/tests/hg_fetch_heap.rs`'s churn by site): a
+> delta re-encodes only the pages its changes lie in, but a re-encoded page was read a buffer of entries and a heap
+> buffer an entry, then copied into the delta's or checkpoint's piece. Now a page's entries are read into the encoder's
+> buffer, lent and kept (`FamilyReader`), each entry's bytes inline where they fit two identities (`EntryBytes`):
+> counted `vcs_store.image.read_allocated_bytes` beside `encoded_bytes`; red
+> `a_re_encoded_page_allocates_no_more_than_it_encodes` (a cut of 300 let-goes over small pages: 557,456 bytes
+> allocated for 306,607 encoded; now 229,392, the windows' pieces read out of the arena and every buffer moved in
+> counted); the buffer kept a capped read's after a page of one coordinate is read whole
+> (`a_whole_read_of_a_page_of_one_coordinate_leaves_the_encoders_buffer_a_capped_reads`: 4,096 entries' room, now 32;
+> w-shared's review). The encoder's pages are handed to a delta and a checkpoint borrowed, never copied
+> (`slates_vfs::recover::HeldPieceRef`, encoded byte for byte as a `HeldPiece`, held by the golden vector
+> `a_borrowed_held_piece_encodes_byte_for_byte_as_an_owned_one` and `check_publication`; a delta's borrow ends with
+> its encoding, a checkpoint's encoder taken out of the state for its stream and put back as it ends). (b) DONE as
+> A-923 (w-perf; main's churn ruling of 2026-11-25: at 57k the Aways family's cut reads, `overlay_within`, were 1.92 GB
+> and `encode_page` 2.39 GB of a push's 26.55 GB of system allocations): each window let go takes the store's next
+> let-go number, the family's coordinate, so a push's let-gos fill the family's tail page; red
+> `a_pushs_let_goes_re_encode_the_aways_pages_they_fill_not_every_page_of_the_aways_held` (20 let-goes over 1,500 held
+> aways: 47,887 bytes of the family re-encoded, now 3,701; bound 9,732). Counted by family,
+> `vcs_store.image.encoded_bytes.<family>`. The image's away entry carries the number (piece kind 21); an image written
+> before A-923 (kind 15, no number) is migrated at its restore, never refused: each old away taken back numbered after
+> the numbered ones, its old and new pages re-encoded by the next publication (`vcs_store.image.aways_renumbered`;
+> reds `a_restart_on_an_image_written_before_a923_numbers_its_aways_and_reads_every_text_whole`, Subversion, and
+> `a_restart_on_an_image_written_before_a923_reads_every_named_pushed_file`, Mercurial: with the old form refused, none
+> renumbered; at the store, a refused away leaves an object brought back by its bytes unreadable). OWED: the kind-15
+> reader removed once every daemon has published since A-923 (images live in RAM alone, so none can carry the kind
+> then), with the two restart reds and `content_holder::AWAYS_BEFORE_A923`. Found beside it and fixed in the same
+> change: every capped cut read (lists, names, windows let go, windows, region holds, landed records) counted entries
+> without the page head each costs, so it held past its cap, 1.9 times it for the aways (a split's step encoded 14,814
+> bytes against a three-page bound of 12,288); red `a_capped_cut_read_holds_its_cap_counting_each_entrys_head`.
+> A-930 (w-perf; main's ruling of 2026-11-25 on the 57k churn, whose push encoded 43,141,224 Aways bytes, 58% of its
+> image): a page changed only past its committed piece's last coordinate appends to the piece, and its split copies the
+> piece's entries, so a publication encodes only what was appended. Red: 600 let-goes published one at a time encoded
+> 2,588,710 bytes of the family (600 times a 4,314.5-byte tail) for 46,275 appended; now 46,300. Part 2: a window let
+> go is a cut of its committed piece (the windows family was 21,192,055 bytes, 28.5%): 60 let-goes over 300 kept
+> windows, a publication each, encoded 266,160 bytes of the family; now 0. OWED: main's in-place 57k rerun for the
+> after, with its publication count and page.
+> **Part 3 REVERTED (main 01a20182, 2026-11-27 08:33):** 7acfd685c's cadence (a cut nobody waits on deferred until its
+> changes and held frees reach its cost) lost a named text across a Subversion restart:
+> `repository::store_tests::a_subversion_restart_replays_a_named_text_with_one_released_window` and
+> `…a_subversion_restart_replays_two_named_texts_whose_windows_are_resident` failed at store_tests.rs:1695, 2 of 2,
+> "(0, 6) named texts brought back", the text reading None after the reboot; w-svn's bisect: with 7acfd685c's crates
+> diff reversed both pass, 2 of 2. Its 57k effect, measured before the revert (main's a930-57k run 1 at 81950e77c, load
+> 62-66): cuts 3,291 to 5, bytes copied 697,376,174 to 7,084,213, held-deferred peak 148,221,952 bytes, resident after
+> the push 845,504 KiB (834,960 at 894a1e111). Re-lands with the restart's red first (w-perf).
 > **HELD (main 01a20182, 2026-11-22 15:40):** no landed pack is let go or owed from a push's commit (`vcs_store::commit`),
 > since r52 (the big Studio, main 6f6e87d82) found readers that do not bring a let-go window back: once git/git's push
 > ended and its pack was let go, every fetch was refused `Store(Unreadable)` (the advertisement's tag peel through
@@ -216,8 +615,175 @@
 > value's peel fails and the repository names a let-go window (`Repository::away`), the push's driver bringing it back;
 > the same window twice ends in the typed refusal. Red at the session: git_correctness's verbs on a six-commit dataset
 > with the lift on locally failed push-tag-of-a-tag, delete-tags and both refs rows; all pass after; at the guard r89's
-> verbs over git/git pass all 26. Owed: its unit red at the edge (a push of a tag of a tag over a pack let go by hand
-> did not reach the miss).
+> verbs over git/git pass all 26. Its unit red at the edge BUILT (w-git, 2026-11-26, the lift's precondition (a)):
+> `a_push_of_a_tag_of_a_tag_whose_inner_tags_window_was_let_go_brings_it_back_and_lands` (every window of a tagged
+> create let go by hand and the repository idle, its reads' cache given back, then a tag of the first tag pushed alone:
+> `ok refs/tags/b`, `read_through.brought_back` moved; with `peel_away` off, `ng refs/tags/b missing necessary
+> objects`). The earlier try missed because the inner tag was read from what the reads kept lately. The mirror clone's
+> stall is not the lift's (main's r229, 2026-11-23: 2 of 2 at a patience of 360 s, the HTTP mirror clone 97.9 and 107.7
+> s, CPU-bound at 97% of a core in blake3, `Index::get` and the content store's reads): slowness, a P line below, off
+> the lift's preconditions.
+> **The read sweep's B items, preconditions of the flip (w-git's sweep, inbox main-from-w-git-read-sweep.md; main's
+> order of 2026-11-26).** Each is a push reader that refuses on a let-go window where it should stop and be brought
+> back; each lands alone, red first at the lowest level reaching it, through the store's own let-go, with
+> `read_through.brought_back` asserted moved. The one rule they share is `slates_git::away::WaitOnce` (stop once a
+> window, the driver brings it back, the same let-go again with nothing read between ends typed), with its own unit
+> tests; the tag peel (`Verdicts::peel_away`) and the unpack's outside bases (`Resolving::stopped`) moved onto it. A
+> stop is keyed by the let-go's number (`ContentStore::away_number`), not the window's place: a window another reader
+> brought back and let go again before this one read it is a new stop. Keyed by place, B1's red failed once in the
+> parallel run of `git_push`'s tests, passing alone.
+> (b), the shallow fetch's `Unreadable`, was BUILT at 050ef43c2 (2026-11-23, the entry below); its sweep of upload's
+> reads found no B: what an answer reads of a landed pack stops and is brought back, and the rest reads kept parts and
+> whole contents, which no landed let-go reaches (the C list).
+> - **B1 BUILT (w-git, 2026-11-26): the push's quarantine reads.** A thin pack's REF_DELTA against the repository's
+>   object is read back through its base's window (`Push::bytes`, `IndexBases`); let go, the read answered none with
+>   nothing noted, and the connectivity check took the object as unreadable: `missing necessary objects`. Now the
+>   quarantine notes the window (`PackedRefused::Away`, on the repository for the driver and as `Contents::content_away`
+>   for the reader), and the walk stops its turn there in either pass; its second pass took an unread object's edges as
+>   none before, which could leave a tip `Complete`, and now takes it as `Missing`. Red:
+>   `git_push::tests::b1_a_thin_pushs_check_brings_its_trees_let_go_base_back_and_lands` (the base's window let go once
+>   the pack is read and its checks are due). The forced interleaving's stand-in reader asks again where the node's
+>   store did not answer within the read-through's patience, as the drivers do (main's run 10 of 16 under 12 burners:
+>   `Unanswered`), its asks bounded by the test's patience over it. The A-753 resend path cannot miss now: a resent
+>   object is read from the push's own pack (A-864's noted entry). The fsck stage's read is reached by no push (a
+>   session's fsck is made as each object is kept, from its bytes), so it keeps its refusal. Its failures under load
+>   (main's 4 of 4 at b95e9ddb1, then 3 of 16 at the diagnostic branch agents/w-git-b1-debug, 884538b14) had two causes,
+>   each named by main's lines and fixed red first:
+>   - a stop ends the check's whole turn (`Walk::stopped`; `Checking::unit` and `Checking::turn` return not done).
+>     The check's own turn loop took the walk again at once after its stop, while its quantum was unspent, and the
+>     same let-go met twice with nothing brought back refused the object (`receive::tests::session::
+>     a_checks_turn_ends_at_its_walks_stop_on_a_let_go_window_and_is_whole_once_it_is_back`, a quantum never
+>     spent: done and `Missing` in the first turn before);
+>   - a push's wait is its own (`slates_git::away::Waits` on `ReceivePack`, taken by its HTTP, SSH and test drivers,
+>     `upload::brought_back_own`). Its readers (the quarantine, `IndexedObjects`, `PushedObjects`) note there alone and
+>     no longer on the repository's one slot, where a derivation's turn clears "a miss an earlier step left noted" at
+>     its start (`git_derive::turn`), so the driver found nothing to bring back and the push was refused (main's run
+>     15). `Repository::read_stored_waited` answers the let-go a read met and writes no slot, so each reader notes its
+>     own and never a stale one. Red: `b1_a_note_cleared_on_the_repository_between_a_pushs_stop_and_its_driver_leaves_
+>     the_push_its_own` (`missing necessary objects` before).
+> **OPEN (w-git, 2026-11-26): the repository's one wait slot is still shared by every owner but a push**, and each can
+> lose another's note of a let-go window: a derivation's turn clears it at its start (`git_derive::turn`), the
+> encoding's read clears it (`store/encoding.rs`) and takes it, a fetch's stream clears it before every read
+> (`store/upload.rs` `read_or_stop`) and its edges and answer take it, and a green build and a replica build take it
+> (`green_ready`, `replica_build`). A lost note is a window not brought back, so that owner's read refuses typed where
+> it should have waited. The fix is B1's: each owner its own `Waits`. Also still on the repository's slot from inside a
+> push: the admission's peel and references (B3), which refuse anyway until B3 moves them onto the push's slot. The
+> upload stream's and the encoding's stop rules are their own copies of the one rule, keyed by a window's place, not
+> its let-go's number (`Upload::stop_at`; the encoding's `stopped_at` set never waits twice for one window in a whole
+> encoding): owed onto `slates_git::away::WaitOnce`, as B1's readers are.
+> - **B1b BUILT (w-git, 2026-11-26): unpack's read of an in-pack base back from the quarantine** (`Reader::applied`),
+>   reached where that base is itself a thin delta over a let-go window and the two resolve in different turns. Its
+>   miss was taken for a base held nowhere (`DeltaBaseMissing`, the pack refused `unpacker error`). Now `applied`
+>   answers the base read through a let-go window (`Applied::BaseAway`): in the read the delta waits, and in a
+>   resolution turn the turn stops with the pair put back, by the one rule (`Stop::Base`, keyed apart from the outside
+>   bases' rows, `Stop::Outside`). Reds: `unpack::tests::b1b_a_deltas_in_pack_base_read_back_through_a_let_go_window_
+>   stops_the_resolution_until_it_is_back` and `git_push::tests::b1b_a_thin_pushs_delta_on_a_delta_whose_base_was_
+>   let_go_is_resolved_once_it_is_back` (a nanosecond step budget, the first push's pack let go once the middle tree
+>   is admitted).
+> - **B2 BUILT (w-git, 2026-11-26): the server's tag-headed green.** `ShardGreens::tree_of` reads the annotated tag at a
+>   green's head through the push's `IndexedObjects`; on a let-go window it answered no version, and the verdicts took
+>   the ref as moved (`failed to update ref`, "cannot lock ref"), for an update and for a delete alike. Now
+>   `Verdicts::prepare` asks an update's and a delete's base through `Verdicts::base_of`, which answers wait where the
+>   version is none and the repository names a let-go window, by the one rule, so the push's driver brings it back (a
+>   delete was answered ready at once by `ServerJudge::ready`, and now takes the build turn its preparation needs);
+>   `IndexedObjects` drops a let-go met by an earlier ask before one answered from what it kept. Reds:
+>   `git_push::tests::b2_an_update_of_a_ref_whose_green_is_headed_by_a_let_go_tag_brings_it_back_and_lands` and
+>   `b2_a_delete_of_...` (the tag in a window of its own past a filler blob; once the create's derivation has ended,
+>   every window let go and the repository idle in the push's own task before its first step, the tag's window asserted
+>   let go by its number; both `failed to update ref` before, and after, the push's own driver bringing it back; main's
+>   run 10 of 16 had the delete pass with nothing brought back when the let-go was made before the push's task). No unit
+>   red below the server: the miss is `ShardGreens`', and `prepare` is driven only by the server's judge.
+> - **B3 BUILT (w-git, 2026-11-26): the admission's reads.** The admission (`admitting.rs`) reads bytes through
+>   `Repository::bytes_of` for a tag's peel and for the trees its walk of an update meets unreached (a commit's parents,
+>   generation and references come from its index row), and the server's `SealedPush::admission_turn` answered ready
+>   over its refusal, so the append's own admission answered it: a lost error (CLAUDE.md §2 item 9, main's ruling). Its
+>   harm is narrow: in the same `ServerJudge::ready` the command's preparation re-reads the same tag or trees, waits on
+>   their let-go window and its driver brings it back, so on any one push's path it heals; it bites where another party
+>   lets the window go between a finished preparation and an unfinished admission. Now the turn's reads are quiet
+>   (`Repository::reading_quietly`: `wait_for` keeps a read's let-go for its reader, never the repository's shared slot;
+>   `bytes_of`'s pushed arm names `Push::bytes`'s let-go), and `admission_turn` notes the let-go in the push's own slot
+>   and answers not ready, by the one rule keyed by its number (`SealedPush::admission_seen`). Red at the site:
+>   `git_push::tests::b3_an_admission_turn_over_a_let_go_tag_answers_not_ready_and_notes_the_push_alone` (ready before).
+>   The healed path's net: `b3_a_create_at_a_commit_a_green_holds_lands_over_let_go_windows`,
+>   `b3_a_create_whose_base_search_runs_over_a_let_go_commit_lands`,
+>   `b3_a_merge_whose_admission_walks_a_let_go_parent_brings_it_back_and_lands`.
+> - **B4 BUILT (w-git, 2026-11-27): the policy's reads.** A rule requiring signed commits or a linear history (A-644) is
+>   judged in the verdict (`ServerJudge::admitted`), whose reads go through `Repository::bytes_of`: a let-go commit or
+>   tag declined the command `Unjudged` ("its commits cannot be read"). A signed-commits rule reads every commit a move
+>   brings, below a tip a trusted key signed too, which the command's preparation never reads; a linear history reads
+>   bytes only for its peels of an annotated tag at the new value or the old head (a commit's parents come from its
+>   row), which the preparation's `peel_away` and `base_of` read first in the same `ServerJudge::ready`, so on one
+>   push's path it heals and bites only on another party's let-go between the preparation and the verdict. Now `ready`
+>   asks the policy's check last, once the command is otherwise ready, its reads quiet (`Repository::reading_quietly`),
+>   a let-go it meets noted in the push's own slot and the command not ready by the one rule keyed by its number
+>   (`DecidingPush::policy_away`), so the verdict in the same step reads what the check read; the check is shared
+>   (`git_push::policy_check`). Reds:
+>   `git_push::tests::b4_a_signed_commits_rule_reading_a_let_go_commit_brings_it_back_and_judges_it` (A-644's golden
+>   `signed` vectors, `second` and `first` in a window of their own: declined before, `ok` after) and, at the judge's
+>   own site, `b4_a_linear_rules_check_over_a_let_go_old_tag_waits_for_it_before_its_verdict` (ready over the let-go old
+>   tag before, the verdict `Unjudged`; after, not ready with the push's slot noted and the shared one empty, the same
+>   let-go twice its typed refusal, brought back its verdict `Ok`). The healed path's net:
+>   `b4_a_linear_rules_update_of_a_let_go_tag_head_lands`. The reds were taken with the policy step alone disabled
+>   (`true || policy_ready`), the tests needing its new field to compile.
+> - **B5 BUILT (w-git, 2026-11-27): a pushed object read through the verdict's view.** `views::PushedObjects::bytes` of
+>   a pushed object answered `Malformed` where `Push::bytes` met a let-go window (a REF_DELTA's base outside the push),
+>   noting nothing, so the verdict's build refused the command. On one push's own path its reads keep the pushed tree
+>   its checks resolved, so the build reads it kept; it bites once the push's read cache has turned that tree over. Now
+>   the refusal that met a let-go is not yet (`Unavailable::NotYet`), noted for the view's owner as the indexed arm's is
+>   (the push's own slot, `PushedObjects::noting`), and the preparation waits on it; any other refusal stays
+>   `Malformed`. Red at the site:
+>   `git_push::tests::b5_a_pushed_delta_read_over_a_let_go_base_is_not_yet_and_noted_for_the_push` (a push that has read
+>   nothing over the create's let-go pack: `Malformed` before; `NotYet`, the push's slot noted and the shared one empty,
+>   after). Net: `b5_a_verdicts_build_of_a_pushed_delta_over_a_let_go_base_lands`.
+> - **B6 CLOSED ON THE SERVER PATH (w-git, 2026-11-27, main's ruling): a verdict's one-call build.** `Verdicts::work`
+>   builds an update's work in one call where no prepared build of its push is left to take, and its `build` answers a
+>   let-go read `NotYet`, which `work_refused` takes for `MISSING_OBJECTS`. The server never reaches it: a create's
+>   verdict builds nothing (a deferred push its green owes, P2) and `Verdicts::prepare` returns at once for one; an
+>   update's verdict takes its base from `version_of` of its old value, which answers only while that is still the
+>   green's head at its current version, the base its preparation began from, and a moved green declines both before any
+>   build; and `receive::atomic_step` judges each command in the step that readied it. Pinned by a counter, not a mode
+>   (CLAUDE.md §2 item 7): `Verdicts::one_call_builds`, counted `git_push.verdict.one_call_builds`, 0 across
+>   `git_push::tests::b1_a_thin_pushs_check_brings_its_trees_let_go_base_back_and_lands` and 1 for
+>   `receive::tests::works::an_update_is_its_branchs_next_work_appended_at_the_position_read` over memory, which
+>   prepares nothing.
+> - **B7 CLOSED ON THE SERVER PATH (w-git, 2026-11-27, main's ruling): `push_of`'s peel at judge time.**
+>   `Verdicts::peel_away` peels the new value at the top of every `Verdicts::prepare`, before its done check, waiting on
+>   a let-go window it meets (A-864's tag peel, precondition (a)), and the verdict runs in the same synchronous step as
+>   the `ready` that answered true, so its peel meets what `peel_away` read in that step.
+> - **B8 BUILT (w-git, 2026-11-27): the encoding's tree walk.** `Encoding::walk` read a version's root tree and its
+>   previous version's through `Repository::tree_entries`, whose let-go read answered `Unreadable`, so a walk that met a
+>   let-go window refused the whole encoding: the version left unencoded and counted `vcs_store.git_encode.refused`, and
+>   the fetch's stream searched its objects again, offered again at the next fetch (time, not an answer; goal 93 item
+>   2a makes an encoding's packs resident before it begins, so only a let-go during the encoding reached it). Now both
+>   trees are read quietly before the pair is noted, and a read that met a let-go window stops the walk with the pair
+>   held to walk again once the window is brought back, as the encoding's other units stop (`stopped_unit`); a window
+>   met again, or a read that met none, refuses as before. Red at the site:
+>   `store::tests::packed::b8_an_encodings_tree_walk_stops_at_a_let_go_tree_and_keeps_the_same_fragments` (two
+>   versions landed as packs of whole entries, every window let go: `Unreadable` on the walk's tree before; after, the
+>   walk stops, walks the one pair the resident encoding walks, and the clone is byte for byte the resident one's).
+> - **B9 BUILT (w-git, 2026-11-27, main's ruling of 07:21): a hook's view**, a reader the read sweep missed, found by
+>   the flip's focused run (`git_hooks::tests::a_git_hook_runs_in_its_view_at_each_of_receive_packs_points`: `a turn of
+>   sealing: Seal(Read(Unreadable))`). A view holds whole the objects no kept part holds, each read where it lies in
+>   its landed pack (`hook_view::units::stored_range`), and opening reads each tag a ref names; a let-go window answered
+>   none, `Unreadable`, and the view was closed, the hook not run and the push declined. Now both reads answer `NotYet`
+>   naming the window (`ReadRefused::NotYet`, `ViewRefused::NotYet`); `GitHookView::seal_within` keeps its sealing
+>   where it stopped; and the push's hook turn (`git_push::hooks`) notes the window in the push's own slot, keyed by
+>   the let-go's number (`slates_git::away::WaitOnce`), for its driver to bring back, the same let-go met again with
+>   nothing read between ending the hook's run typed. A hook's file reads follow its seal, which read every byte, while
+>   the push's intake holds the landed let-go off; one that meets a let-go window is refused `NotYet`, typed. Red at the
+>   site: `store::tests::packed::b9_a_hook_views_seal_stops_at_a_let_go_window_and_seals_as_it_would_resident`
+>   (`Read(Unreadable)` before; stops, then the resident seals, after). Net:
+>   `git_push::tests::b9_a_hooked_push_over_a_let_go_pack_brings_its_views_windows_back_and_lands` (a new branch at
+>   `main`'s commit over the create's let-go pack: declined `hook not run` before; lands, windows brought back, after;
+>   its driver, like the HTTP edge, now brings back the push's waited window after a turn).
+> - OPEN (sibling of B8; left recorded by main's ruling of 2026-11-27 04:41, by reading alone, its cost time): the
+>   encoding's stop rule (`Encoding::stop_at`, A-864 piece 2) is keyed by a window's place, once an encoding, not by the
+>   let-go's number as `slates_git::away::WaitOnce` is, so a window brought back by another reader and let go again
+>   before the encoding reads it refuses the encoding (time, as B8's was). It becomes an item, that run its red, if a
+>   57k or interop fetch shows `vcs_store.git_encode.refused` moving.
+> **P OPEN (w-git; main's r229, 2026-11-23): git/git's HTTP mirror clone takes about 100 s** (97.9 and 107.7 s, 556 MB
+> against stock git's 612 MB; the work clone 92.9 and 97.2 s), the daemon CPU-bound at 97% of one core: blake3,
+> `Index::get`, `ContentStore::get` / `len_of` / `window_at_in`, `Positions::settle`. No stall; to be profiled.
 > **r227's SSH regression FIXED (w-git, 2026-11-23):** with the lift, stock git's fetch over SSH ended mid-answer
 > (`unexpected disconnect while reading sideband packet`; on a made history, the shallow clone right after its
 > `packfile` header): an answer whose pack's choice read a let-go window is held for it (`Answer::held_away`) with its
@@ -226,6 +792,88 @@
 > Red at the session: git_interop's whole session over SSH on a made history failed 3 of 3, every step held after.
 > Owed: a unit red at the edge (the single-shard edge tests reach no held answer); the SSH edge's wait for room
 > (A-855: an answer held for room is dropped the same way; the HTTP edge's `wait_for_room` has no SSH twin).
+> **RETURNED (w-git, 2026-11-25, after both reds below went red then green; was: OWED, withdrawn):** a push's versions
+> derived behind it, the task behind handing a reader the derivation and turning a quantum at most (the design's status,
+> "Deriving a push's versions behind it"). Was: Built at
+> 750d2bca3 (`git_derive::derive_behind`), reverted after two failures: a clone arriving mid-derivation ran it in
+> slivers, the task behind and the fetch each yielding to the other at every unit (main's git leg: first pack byte 40.3 →
+> 61.9 s, 721,260 derive turns); and a ref listing after a push waited behind it under ThreadSanitizer (diag 9,
+> `a_ref_listing_after_a_push_waits_for_no_derivation_or_encoding`, 9 against 4). It returns with two reds: a fetch
+> arriving mid-derivation no later to its first pack byte than one with nothing behind; a listing after a push waiting
+> for no derivation, under slow scheduling too. The design's status says the same ("Deriving a push's versions behind
+> it").
+> **The fetch's read cache on git/git (w-git, 2026-11-26; main's ruling under Ada's freeze): OPEN, no piece of its own.**
+> Built: `tree_bases_inflated`, the roots a fetch's tree reads inflate, beside `tree_deltas`, the steps rebuilt over them
+> (38f37c8c4); `tree_deltas_past_one` summed at last (4d50698f4: the server's sum had dropped it, so it read 0); the
+> eviction order, a base found kept again laid again with the newest (`packed::Recent::refresh`, 2f8b9d9f9: kept, the
+> star fixture's roots inflated 44 -> 23, git/git neutral); the budget past the two chunks its turnover holds idle
+> (`Recent::budget_keeping`, aea6024e7, its git/git A/B queued). Measured on git/git (main's legs at 1e58953e0 and
+> 003e4d7c7, counters deterministic): read cache hits 31,620 -> 31,858 of `units.open_tree` 3,093,691 (1.02 % either
+> way), `tree_bases_inflated` 138,556 -> 138,318, `tree_deltas` 1,810,257 -> 1,810,435, `tree_deltas_past_one`
+> 1,648,331 -> 1,648,509, budget at most 10,150,020 B in both. Why, from the code:
+> (1) The budget rule is not small: `widen_read_cache` asks (learned depth + 1) x breadth, the breadth the most bytes of
+> trees one sent commit opens (`PositionCache::trees_most`), which the walk's dedup makes the first commit's whole
+> snapshot: 10,150,020 = 51 x 199,020, git's depth limit 50 and one snapshot's trees.
+> (2) Every tree in the pack is read exactly once: hits + roots inflated = 170,176 in both arms, the pack's trees (`git
+> verify-pack -v`: 162,542 deltas, 7,634 whole). 81 % of reads walk to a root no read kept; the reads applying a delta
+> (`tree_deltas` - `tree_deltas_past_one` = 161,926) rebuild about 11 steps each.
+> (3) The rule's model does not hold for git's packs: it keeps "every tree's chain the walk reads between two revisions
+> of one tree", a chain taken for one tree's revisions read close together, where `pack-objects` picks a delta's base in
+> a window sorted by type, name hash and size, so a chain's members spread across the history and two reads sharing a
+> prefix lie far apart in the walk. A step built survives only so many reads at any order, so the order cannot help:
+> the LRU's ±238 is that reuse distance, not noise. The 7,139 roots (of the 165,574 trees `git rev-list --objects
+> f7de81456940` reaches, whole in pack-c9d34d16) were each inflated about 19 times.
+> (4) The working set is the bytes built and still on an unread tree's chain, at most every tree inflated: on main's
+> git/git copy (2026-11-26 04:23, `git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectsize)'`),
+> 170,176 trees, 2,633,099,758 B inflated (2,511.1 MiB; mean 15,473 B, largest 62,061 B; 79,879,040 B on disk), about
+> 250 x the 10 MB budget. No budget rule reaches it within a fetch's bounded working set.
+> The open path: a budget sized from the pack's own chains, or an enumeration that reads no trees at all. Stock git
+> answers a clone's object enumeration from reachability bitmaps, without walking trees, where a pack has them: git's
+> documentation, the bitmap format (`gitformat-bitmap`, https://git-scm.com/docs/bitmap-format) and `pack.useBitmaps`
+> in `git config` (https://git-scm.com/docs/git-config).
+> **(d) CLOSED AS UNREACHABLE ON HOLDERS (w-git, 2026-11-27, main 01a20182's ruling of 06:00): a holder's replica
+> build over a let-go pack.** Found 2026-11-25 writing the red for main's ruling of 2026-11-24 (a write path's
+> bring-back lets go at its owner's end, a64f385b1): on a three-node `f = 1` fleet, a holder whose windows were let go
+> refused its replica's owed push. The parked red (`patches/w-git-replica-red.patch` on `agents/fanout-state`) let go
+> every identity a holder's content store held, the index's rows and names too, which no let-go does; narrowed to what
+> a landed let-go lets go (a pack's windows, its home told first), its holders' replica stores were made again from
+> their records about 8,000 times in one test, each refused `Pack(Truncated { at: 0 })` at the replay's piece read
+> (`git_replay`, no pieces). The control, the same scene with nothing let go, lands every push. Tagged runs named why:
+> `changeset_wanted` asks for the pack (not held whole), and `read_changeset` on a holder answered `Unlanded` 4,023 of
+> 4,023 times, since **a holder's node store holds no changeset row for the owner's pushes**. So nothing lets a
+> holder's pack go, the lift or not: a commit's let-go is the owner's; `put_changeset`'s follows a read of this node's
+> store, which a holder cannot make; and `homes::landed_pack_here` is reached only from `let_go_landed_pack_among`,
+> which the landing node's commit runs among its own shards, never a holder node's. The hook made a state production
+> never does, so its red would have certified the wrong rule; it and its hooks did not land. **Consequence: if a
+> holder's copy is ever let go, its bring-back must come from the region (`homes::read_in_region`), never its own
+> store.** OWED with the flip: the rule checked, not read: the control scene with the let-go on and no hooks, each
+> holder's landed let-go staying 0 while the owner's moves, so a change that lets a holder's pack go fails it and
+> reopens (d) with a real red. Two defects the runs found stood without any let-go:
+> - **FIXED (w-git, 2026-11-27): the dropped `Unlanded` and the false `Truncated`** (CLAUDE.md §2 item 9).
+>   `changeset_read_for_rebuild` dropped a refused changeset read unseen. The node's store is the first source, not
+>   the only one: the region's homes are asked next (`names_fetched_for_rebuild`) for what the content store lacks, and
+>   ending the rebuild at the read refused every holder's replica in the fleet tests (`a908_…`, `a_new_branchs_push_…`:
+>   `unable to commit`). So the refusal is counted, `vcs_store.changeset_unread`, and left to the region. A pack the
+>   content store holds let go is not fetched from the region, so where the node's store cannot fill it either the
+>   replay refused `Pack(Truncated { at: 0 })`, a pack cut short, which it is not; it now refuses `Unlanded`
+>   (`git_replay`'s piece read). Red: `vcs_store::replica::tests::a_replicas_replay_over_a_let_go_pack_nothing_fills_is_
+>   refused_unlanded` (a replica begun from records whose changesets this node's store holds none of, its pack let go:
+>   `Truncated` and nothing counted before; `changeset_unread` counted and `Unlanded` after).
+> - **FIXED (w-git, 2026-11-27): a refused replica store begun again with no bound** (§2 item 8; main's keying of
+>   05:52). `replica_build::wanted` begins a replica store wherever none stands, and a refused replay leaves none, so
+>   each version waited for replayed the same records into the same refusal. Now `replica::begin` refuses at once,
+>   `ReplicaRefused::Unchanged`, counted `vcs_store.replica.unchanged_refused` and not logged, while the store is
+>   unrecovered from the same records and no window has been brought back on the shard since it was begun
+>   (`read_through::BROUGHT_BACK`, `homes::LANDED_BROUGHT_BACK`); other records, or a window brought back, begin it
+>   again. Red: `vcs_store::replica::tests::a_replica_store_refused_is_not_begun_again_from_the_same_records` (records
+>   that are not push records: begun and replayed twice before; refused `Unchanged` the second time after, one replay
+>   refused, other records begun).
+> The lift must also keep `landed_let_go_may`'s wait on live intakes (`intakes_live(id) <= own`, `vcs_store.rs`): it is
+> what keeps a landed pack's windows while a later push of the repository, or the same push's later refs, still reads
+> them (main 01a20182's sibling sweep of 2026-11-25). A lift that drops it opens Mercurial's bug in git: a window let go
+> under a live push, its object then read as a missing delta base (`UnknownDeltaBase`, w-hg's 57k push 2 of 9 times),
+> and the rule it would need is w-hg's push pin (7ad0c7931): a push's kept, unlanded objects' windows held until they
+> land.
 > **LIFTED AGAIN (w-git, 2026-11-23, main 01a20182's order after r165):** `vcs_store::LANDED_LET_GO` on, one switch for
 > a commit's let-go and a recovery's or rebuild's (w-shared's `put_changeset`): the commit owes its pack and the push's
 > end or the repository's idle give-back lets it go a slice a turn (3e1588a54, the quantum alone ending a slice), every
@@ -325,6 +973,94 @@
 > deterministic in `crates/rt/tests/spin_kick.rs` (3 of 3 hung, shard parked), green 3 of 3
 > (`docs/bugs/2026-11-20-a-shards-idle-spin-took-a-clients-kick.md`).
 
+> **Open (A-920, w-svn, 2026-11-26; goal 93): a wide import's steps under 1 ms.** The staging's steps, the commit and
+> the landing's entry are sliced (A-920 pieces 1-6b, 7a, 7b), and the checkpoint's identity fold takes at most the step ceiling a
+> turn (A-579's bounded share past its deadline: it had taken 406 ms in one step, debug). Left, on the import's history
+> task (debug, 9,000 files): the tail's `fold_to_readers` (7.6 ms), the register's op
+> (`publish_held_increments` and `record_all`, 8-9 ms), and the landing's other whole sections a probe named after 7b
+> (A-920 Piece 7: the changeset's storing and hand-over 14.2 ms, three paced steps run past their deadline 4.6-10.7
+> ms, `apply_slice` 4.5, `retire_begun` 4.5, a staging step 4.3, the text release 4.2). A turn is under 6 ms since 7a
+> (an event a unit) and 7b (the close a unit a step). Since 7c each section is a step of its own and every paced loop
+> stops at its deadline, but release probe 10 (after 7b) read every wide test past 1 ms: the landing's sections 3.0-4.2
+> ms of thread CPU (add, copy), and the checkpoint task's `CheckpointHold::begin` 5.3-7.8 ms (move). Since 8a the
+> checkpoint is built a copied key a unit (debug: 52.5 ms whole before, the move test's longest step now the history's),
+> and since 9a a staging's recording walks a copied or deleted tree a node a unit (debug: 21-31 ms a tree before). Move's
+> build unit (20.2 ms, debug) is a path a unit since 9b. Release probe 13 named the leaders: the landing's fold
+> (move, 3.3 ms p50), its release of the scratch member (copy, 2.7) and `texts_carried` (add, 1.3). The fold is a
+> unit a step since 11a, and the release since 11b (the retired member's own maps let go an entry a step, 5.2 ms
+> whole, debug), and `texts_carried` since 11c (a text put and a row a unit, 12.3 ms whole, debug). Next by release
+> size: the register's op (`landing.record`, atomic by main's ruling). The reserve's copy entry room resolves the copy
+> ops alone since 12a (11.5 ms whole, debug); move's other named units are the judge's `finish_resolving` (5.8 ms)
+> and a `decide_some` unit (4.9) and the commit's `Prep::Beginning` (7.7-7.9). The storing's begin is a text a unit
+> since 13a (release probe 15's leader at about 1.4 ms p50). Copy's `landing.release` unit is kernel time in debug
+> (3.0 ms, 99.8% system: an allocator region's return, owed its own piece). The register's op publishes ahead of
+> itself since 13b; the publication is one whole step (8.8 ms debug, owed turns if release finds it past the bar), and
+> the record's inline chain entry (430,978 bytes) was to be next, (a). Measured and rejected: the log's write of it was 0.32
+> ms of the op's 4.29 (debug), and the cost was the identity's hash of the whole op (4.92 ms), which hashes each entry as
+> its digest since 13c. The log write's about 48 bytes a path stays, for a wider probe to judge. Release probe 17's
+> move leader was the test's own setup (the simulated host's copy of the dump), which now holds the dump moved in, never copied; the
+> product's create and begin print apart (`SETUP`). Copy's release unit was an allocator's batch of freed pages returned
+> in one free (1.2-1.3 ms of system time in release); since the reaper, what a release frees is dropped on the daemon's
+> reaper thread (25 µs the longest unit, debug), owed probe 18's release read. The shard's handed and in-place counts are
+> read by the tests alone, not yet the status report. Move's `stage.committing` was the commit's node moves, a walk of
+> every effect in one unit (7.99 ms debug), which walks nothing since where no node has a link, and an effect a unit
+> where one has. `landing.apply`'s remaining unit
+> was its begin's plan of a replay's reads (4.46 ms debug), made since only where a run is unread; a replay's plan is made
+> a unit a step since and kept with the entry, and the runs read whole are counted, not walked; still one linear unit
+> each: the plan where made whole (`recorded_unlent`, svn_texts' wanted runs, `begin_applying` without one), the
+> begin's list of copies, `named_whole_files`. Next, by size:
+> `stage.judging` is out of move's leaders since a directory removal's children are counted and the resolution's end
+> taken an entry a unit, and `stage.recording` since the staging applies the pending holds a slice a step before its
+> free decision and its walks read a directory a child a unit, and `stage.check` since a revision's record is encoded a
+> part at a time; `stage.canonical`'s 5.4 ms was the named-run reads'
+> re-walk the run count removed, `parse`'s excess preemption, and `landing.changeset`'s `Texts` section is made an entry
+> a unit since; move's `stage.build` (2.1 ms debug) walks a deleted
+> tree a node a unit since (a replacement's tree is still listed whole, gauged `BUILD_MOST_LISTED_A_UNIT`); next by CPU,
+> the cold first `create` (2.3 ms); the landing's
+> publication (9.3-24.8 ms since today's merges) is A-930's image cut, w-perf's. Each section left is owed its release size: a staging step 29-30 ms in debug (copy and move), the tail's end
+> 13-21, the storing's begin and `texts_carried` 14-19 each, `record_landed`'s op 9.7-16. Owed:
+> the release reads of all of these (probe 9). Unmeasured siblings of 6a's whole release of a scratch member (`Greens::retire_preview`
+> steps a release to its end in one call; what scales with it is the scratch member's nodes, so a wide made commit's
+> files): `made_commit.rs` (two calls), `vcs_store/svn_made.rs`, `vcs_store/hg_made.rs`, `greens.rs`'s own caller. A
+> probe of a wide made commit on each VCS would name any past the bar.
+
+> **Open (84a, a restart under load, w-svn for main, 2026-11-26): a shard's start runs pieces of its own past 1 ms.**
+> The start runs in `RecoverySlices`, each slice ending at a named piece, so a piece is one poll whole. Release probe 15
+> put the start's first poll (`daemon.rs:1274`, `spawn_alone(start_shard)`) past 1 ms in 25 copy, 5 add and 4 move runs
+> of 99. That is the daemon's, not the import's: A-920 is judged by the history's own longest poll. The pieces that were
+> a start's longest, across 310 starts of the server set's test daemons (debug, small arenas):
+> - "the content object, its write log and DAX table": 2.6-3.5 ms, in 53 starts;
+> - "the pool's segment and its content regions": 1.3-1.5 ms, in 129;
+> - "the catalog's opening": about 1.45 ms, in 110.
+> Each scales with the shard's arena or records. Owed: their release sizes (main's probe 16), then a piece's slicing.
+
+> **Open (A-920's sweep, w-svn for main, 2026-11-26): four tests whose counts hold only in one load regime.** A test
+> that counts a step's units or turns against the shard's live quantum certifies nothing when the quantum moves. Each
+> of these is to be worked when it fails, by the 7c test's fix (the step takes its slice or budget as an argument, the
+> test chooses it, and the count is asserted from it; the model is `vcs_store/named_objects.rs`'s `read_step`):
+> - `image_pages.rs:1774`: it reads the live `copy_slice_bytes` and asserts it is past three pages ("or the test asks
+>   nothing"). That fails on a quiet shard with a small quantum, and the turns a slice takes move with it.
+> - `vcs_http/tests/daemon_edge.rs:5603` (`turns > 1`): the hg commit's let-go runs a turn until half the live
+>   quantum over 120 changesets' windows. A loaded quantum near 500 µs makes 250 µs turns, so it goes to one turn
+>   where every window lets go within that (release, likely).
+> - `vcs_store/svn_import/tests.rs:1019` (`slices >= 2`, w-svn's): `apply_slice` runs until the live
+>   `step_budget_ns`, against 400 revisions. It holds while their applies take more than the 500 µs ceiling: yes in
+>   debug, borderline in release.
+> - `refining/tests.rs:256` (`turns > 1`): the copy slice is `copy_slice_bytes_within(quantum / 2)`, live, against a
+>   fixed rewrite, and the refining pace is by the clock.
+> Not affected: `merge_origin.rs:2126` (a fixed chunk a unit of gathering already makes `units > chunks`) and
+> `daemon_edge.rs:5218` (the let-go's listing is a slice of its own, so `slices > 1` in any regime). Neither
+> certifies the live share's slicing.
+
+> **Held (A-928, w-svn, 2026-11-25; goal 93, 84a): a shard's step quantum stays under half the loaded bar.** The
+> quantum is the shard's wake estimate, and load grew it: A-920's release probe 5 read it at about 1.05 ms at load 38-56,
+> so every step that filled it passed 1 ms. It is now held to `STEP_QUANTUM_CEILING` (bar / 2, 500 µs), since a step is
+> at most its quantum and the unit begun before its check. That premise, a unit within a quantum, did not hold for the
+> import judge's first unit (`Green::decide_first`: 557 µs median, past 1 ms in 39 of probe 5's steps). A-920 3j now
+> walks it a content path a step. Probe 6 (99 release runs, quanta 2-500 µs): only the gathering's free (3l, now none)
+> and the check's last unit (2c, 15 steps, 1,368 µs at most) passed 1 ms; 802 steps ran past twice a 2-77 µs quantum, a
+> unit's own cost, so the premise holds only while every unit stays under the bar less the quantum. Owed: main's macOS 84a round, release probe 6 with each step's quantum, and the loaded long-step counts.
+
 > **Open (84a, g222, 2026-11-20): where a loaded edit and merge's tail waits — a 1 ms band on macOS and on Linux.**
 > A diagnostic (branches `diag-g222-hops*`, never main) stamped every request from its landing in the ring (A-559) to
 > its shard taking it and to its reply: under two spinners a CPU the daemon's part is the queue, not the service
@@ -358,6 +1094,25 @@
 >   `the_platform_reads_a_kernel_sleep_blocked_and_a_spin_long` (`slates-rt`: a 5 ms kernel sleep `Blocked`, a 5 ms
 >   spin `Long`; red `NoClock` with main's account) at 291 ns a read, taken only at a long poll's end and while armed.
 >   Owed: a round on jupiter that names its long polls' holders.
+>   **Every single run: not met on jupiter, and not slates' to meet (A-897, w-84a-win for main 01a20182, 2026-11-24;
+>   BENCHMARKS "84a on Windows bare metal: whose time a slow sample is").** The bar is every run's p99 and p999 under
+>   1 ms, so a run of 1,000 samples may hold one sample over it. At main, 1 of 96 loaded runs and 15 of 114 quiet runs
+>   held two or more (143 interleaved invocations, six rounds). The quiet rate is 3-7e-4 samples over 1 ms a sample,
+>   λ 0.3-0.7 a run, so 4-15% of runs fail; holding every run of 72 needs λ ≤ 0.05. The OS's own floor sits around that
+>   rate: main's AutoResetEvent ping-pong (`pingpong.ps1`) woke a blocked thread 1-12 ms late at 2e-4 to 1e-3 a wake.
+>   `edit_merge_bench` now splits each sample over 1 ms on one clock (its `slow` lines). Of 239 such samples the client's
+>   own thread held 177: its send path, µs of code stalled 1-29 ms, in 97, and its take in 80. The seat's pickup held 29
+>   and the service 33. No arm moved the rate: a 2 ms shard idle window (direction (a)), a client spin for its reply
+>   (direction (b)), the seat holding for its own loop, A-326's holds off, the client's thread at ABOVE_NORMAL, HIGHEST
+>   or TIME_CRITICAL for the whole run, or fixed to one of four CPUs. Inferred, not measured: hypervisor- or DPC-class
+>   preemption of whichever thread is on the path. The evidence is the client stalling 3-12 ms at TIME_CRITICAL, DPC and
+>   interrupt time of 1.6-2.7% on every CPU, and the hypervisor present (WHP). No product latency change lands; the bar
+>   on this machine is Ada's to restate. A measured waste, found on the way: the bench's per-sample telemetry drain
+>   touches every shard, and A-326's holds keep each one spinning, about 7 of the bench's ~10 shard cores, for no
+>   measured latency (holds off: 2.7-3.3 cores, failed runs unchanged). An observation now holds no shard (A-901,
+>   2026-11-24: the telemetry drain and status pages keep a loop's clock as an acknowledgement does; red first, 390 holds
+>   asked by 200 drains before, none after). Owed: A-901's jupiter A/B (shard CPU, every run's p99/p999) and main's
+>   provision_bench round on the Mac and Windows (R9's p99 unmoved).
 > - **The client's share:** `edit_merge_bench`'s client spins for its reply at default priority beside the load, so
 >   accept's p99/p999 beyond the daemon's part (macOS 0.8–2.6 / 7–9 ms with the nap fixed) is the harness's own
 >   thread waiting for a CPU.
@@ -818,8 +1573,202 @@
 > moves).** `create_blocking`, `land_blocking` and `land_segments_blocking` wait in a `join` on the shard's own thread
 > while the store commits. An `fdatasync` longer than the 1000 ms window then ends the test binary with the watchdog's
 > exit 4 (w-tsan: 1 of 100 `daemon_edge` runs at load 47; reproduced 3 of 3 on adacachy2 with the store's `fdatasync`
-> delayed 1.5 s). `daemon_edge`'s creations moved to `create_on`, which waits on the test's thread; about 45 sites in
-> other files follow. Record: `docs/bugs/2026-11-24-a-test-creation-held-its-shard-through-the-stores-commit.md`.
+> delayed 1.5 s). Each landing is one `fdatasync` of exposure, and every in-process test daemon runs its watchdog alone,
+> so one slow commit ends every test in the binary. The rule (main's ruling of 2026-11-24): the test's thread waits, never
+> the shard: a creation through `test_store::create_on`, a landing through `land_blocking` called between two
+> observations, an import's segments through `hg_import::land_imported_on`. Moved, each red under the 1.5 s `fdatasync`
+> and green after: `daemon_edge`'s creations and its import (076a4adb5 and the next change), the ssh serve test's
+> creation, `vcs_store::read_through`'s six tests, `vcs_store::upload`'s three landing tests and `hg_import`'s rebuild
+> test, and `lfs`'s five tests (`test_store::audit_on_stored_shard_made`: the repository made first, then the history).
+> - **Held by design (main's ruling of 2026-11-24 23:15; not moved).** Three families check a model deterministically by
+>   holding their shard on purpose (A-767 item 7), so a store commit slower than the shard's liveness window ends their
+>   binary with exit 4. Measured: 1 run in 100 at load 47 on adacachy2 (w-tsan), none in CI's recent runs.
+>   - `repository/hg_push/tests.rs`' push tests (`Hg`: 18 creations in 16 tests): each push lands its segments through
+>     `hg_push::land_stored` and `store_blocking` between prepare and land ("a test holds the shard's state through its
+>     push", `settled_whole`).
+>   - `git_push/tests.rs`' synchronous driver (`pushed` and `carry_blocking`, 30 calls): "a synchronous driver holds the
+>     shard", each changeset landed with `land_answered_blocking`.
+>   - `repository.rs`' creation-reply tests (`ask`, 32 calls; `create`, 17): they read the creation's own reply, which on
+>     a store-holding daemon goes by its reply route.
+>   The fix if CI ever shows the exit 4: the push tests re-targeted at the async drivers (`hg_run`; `carry_awaited` in
+>   a `run_on_first` history), the creation-reply tests at a client that captures the routed reply.
+> - **Still to move** (each in its own change, red under the 1.5 s `fdatasync` and green after; stopped and named here
+>   where a synchronous driver appears): `git_repository`'s other callers (101 calls in 12 files with the driver's),
+>   `vcs_store/paths/tests.rs` `ask`, `vcs_store/tests.rs` `repository`, `appended` and `push_unsettled`,
+>   `hg_import/tests.rs` `created` and its five direct `land_imported` histories, `repository/push/tests.rs`
+>   `repository`, `hg_view/tests.rs` `created` and `imported`, `identities/tests.rs` `ask` and `created`,
+>   `repository/import/tests.rs` `created`, `hg_made/tests.rs` `mercurial`, `vcs_share/tests.rs` `hg_repository`,
+>   `vcs_ssh/tests/hg.rs`, `commits/tests.rs` `recorded_submit`, `fleet.rs` `repository_and_branch`; the direct histories
+>   in `index_upkeep.rs`, `upload/tests.rs` and `repository.rs`; and the test helpers in product files (`commits.rs`
+>   `home_and_land_blocking` and `made_after_now`, `daemon.rs` `b1_crash` and two histories).
+>   Record: `docs/bugs/2026-11-24-a-test-creation-held-its-shard-through-the-stores-commit.md`.
+> - **The guard (main's ruling (a) of 2026-11-25).** A test helper's wait on the store (`land_answered_blocking`, under
+>   `land_blocking` and `create_blocking`, and `answer_wants_blocking`) is refused on a daemon shard's own thread
+>   (`slates-shard-N`), so the shape fails every test that has it on any machine, never only under a slow `fdatasync`. A
+>   bare runtime runs on the test's thread and is not refused. The fixtures still blocking are named in
+>   `test_store::SHARD_BLOCKING_ALLOWED`, each with its owner and how many sites reach it, and run their blocking body
+>   through `allowing_shard_blocking`; there is no global off-switch. The list only shrinks.
+>   **The shard-blocking allow-list: emptied and removed (w-hg, 2026-11-26).** No fixture may block a shard's thread on
+>   the store: `test_store::refuse_on_a_shard` refuses every such wait on a `slates-shard-N` thread, with no allowance
+>   left to lift it, so `SHARD_BLOCKING_ALLOWED`, `Allowed`, `allowing_shard_blocking` and the figure's test are gone. Its
+>   last two entries went in one landing: `test_store::create` (reach re-counted by probe at 11 tests, not the 9
+>   recorded: `vcs_store::commits::tests` 5, `vcs_ssh::tests::hg` 4, `daemon::tests` 2, `t_b1_a_crash…` and
+>   `t_goal93_a_push_of_many_heads…`; logs `~/.local/state/w-hg-logs/2026-11-26-probe-create-*.txt`), its creations
+>   now made by `paths::tests::git_made().await` in tasks or `test_store::create_on` from the test's thread, so `create`,
+>   `paths::tests::git_repository` and `repository::create_blocking` were deleted and their callers dispatch; and
+>   `repository::hg_push::land_stored` (2: `vcs_ssh::tests::hg`'s `drafted_history`, now made and pushed from a task by
+>   `hg_push::tests::made_non_publishing_and_pushed_on`, then set publishing again as 7.2's server was), with the whole
+>   test-only synchronous driver it held up (`prepare_served`, `judged_whole`, `works_whole`, `take_whole`,
+>   `taken_whole`, `store_blocking`, `test_store::answer_wants_blocking` and their kin). A probe after, the creation's
+>   blocking arm panicking over the same modules, found 0. History of the list, as it was kept:
+>   **Taken by w-git (2026-11-26, main's order: w-shared and w-perf held on a permission prompt since 18:03): their
+>   `audit_on_stored_shard` and `test_store::create` sites, a file at a time, each landing with its counts.** w-shared's:
+>   `repository/push/tests.rs`, `repository.rs`, `vcs_share/grants.rs`, `vcs_share/read_backs.rs`, `identities/tests.rs`,
+>   `repository/import/tests.rs`, `fleet.rs`, `replica.rs`, `daemon::tests`; w-perf's: `vcs_store/tests.rs`,
+>   `vcs_store/paths/tests.rs`, `vcs_store/commits/tests.rs`, `vcs_store/index_upkeep.rs`, `vcs_store/named_objects.rs`.
+>   Edit none of them meanwhile; main assigns them back if either agent returns. **Passed to w-hg (2026-11-26, main's
+>   order: claimed in e15868057, not started):** `identities/tests.rs`, `vcs_store/index_upkeep.rs`,
+>   `repository/import/tests.rs` and `fleet.rs`; w-git keeps `vcs_store/paths/tests.rs` and `vcs_store/commits/tests.rs`.
+>   - `test_store::audit_on_stored_shard`: 0 sites; the fixture and its allow-list entry are gone (w-hg, 2026-11-26).
+>     `repository/import/tests.rs`' 2 moved by w-hg (2026-11-26) to `audit_on_stored_shard_made` and `_made_all`, its
+>     repositories made from the test's thread. `fleet.rs`' 2 moved by w-hg (2026-11-26) to `run_on_stored_shard`
+>     tasks: the region of three set first, the repository made by `created().await`, its branch dispatched after.
+>     `vcs_store/commits/tests.rs`' 8 moved by w-git (2026-11-26) to
+>     `run_on_stored_shard` tasks: created with `created().await`, submitted with `paths::tests::version_awaited`,
+>     pushed with `push_through_awaited` or `push_unsettled_awaited`; the storm's build slices held to the test's own by
+>     `whole_build::DRIVEN_BY_TEST` (a test-only hold: awaiting its pushes' landings let the build's task finish it
+>     between them, red `MOVED` 0). The probe (`home_and_land_blocking` and a held made landing panicking) failed only
+>     `t_a664_live_a_submit_waits_parked_for_its_greens_whole_build` of `commits::tests`, through its sync
+>     `pushed_three`. Its cost (main's acceptance of 2026-11-26): the storm no longer covers the build's own task slicing
+>     between live pushes, and no other test drives that interleaving (`whole_build::MOVED` and `RESTARTED` are read by
+>     the storm alone). Open, with no piece of its own. `identities/tests.rs`' 8 moved by w-hg
+>     (2026-11-26): the six that wait on nothing to `on_a_stored_shard`; the two that make git repositories to
+>     `run_on_stored_shard` tasks, made by `created().await`, the owner's submit awaited where it records its answer
+>     (`paths::tests::recorded_git_submit_as_awaited`), so `home_and_land_blocking`'s reach did not grow.
+>     `index_upkeep.rs`' 2 moved by w-hg (2026-11-26) to `audit_on_stored_shard_made`, the repository made from the
+>     test's thread. `vcs_store/paths/tests.rs`' 11 moved by w-git (2026-11-26): the plain green's, whose submit is a
+>     bare dispatch, to `on_a_stored_shard`; the 10 on git repositories to `run_on_stored_shard` tasks creating with
+>     `created().await` and submitting with `paths::tests::version_awaited` (`recorded_git_submit_as_awaited`: the
+>     submit a client's recorded request with nothing held for the test, its made commit landed by the shard's own
+>     task, the answer awaited where the request records it). A probe making `home_and_land_blocking` and a held made
+>     landing panic passed `paths::tests` and `vcs_store::tests` whole (39), so neither file reaches either. `vcs_store/tests.rs`' 14 moved by w-git (2026-11-26): the one that waits on
+>     nothing to `on_a_stored_shard`; the 13 that push to `test_store::run_on_stored_shard` tasks, each creating with
+>     `created().await` and landing with `push_through_awaited` or `appended_awaited` (new: `pushed_many_awaited`,
+>     `push_unsettled_awaited`), so `home_and_land_blocking`'s reach did not grow; its `repository` helper removed. `repository/push/tests.rs`' 18 moved by w-git (2026-11-26): 17 histories that create to
+>     `audit_on_stored_shard_made` or `_made_all` (git repositories by `push::tests::git`, made from the test's thread),
+>     the one that creates nothing to `on_a_stored_shard`; none reached another blocking helper. `repository.rs`' 10
+>     moved by w-git (2026-11-26): eight that create first to `audit_on_stored_shard_made` or `_made_all` (its svn and
+>     hg repositories among them), and the two that create mid-history (the destroy's name made again, the adopting
+>     creation) to two looks at the shard with `test_store::create_on` or `create_adopting_on` between them from the
+>     test's thread; its `ask` now dispatches, its refused creation through `test_store::routed_create`. `vcs_share/grants.rs`' 4 and `read_backs.rs`' 3 moved by w-git (2026-11-26): three histories that
+>     wait on nothing to `test_store::on_a_stored_shard` (no allowance, so the guard refuses any blocking they reach),
+>     those that only create to `audit_on_stored_shard_made_all`, and the one that pushes to
+>     `test_store::run_on_stored_shard`, creating with `created().await` and landing with
+>     `vcs_store::tests::push_through_awaited` (`appended_awaited`, `commits::home_and_land` awaited). Moved by w-git (2026-11-25)
+>     to forms that make a history's repositories from the test's thread first: `git_push::tests::on_stored_shard_with`
+>     (`git_push/tests.rs` 23, `vcs_share/tests.rs` 9, `vcs_share/wait.rs` 2, `vcs_store/tests.rs` 2, `replica.rs` 1,
+>     `named_objects.rs` 1) and `test_store::audit_on_stored_shard_made_all`, any tool's (`upload/tests.rs` 12,
+>     `git_hooks/tests.rs` 2).
+>   - `test_store::create` (a creation landed in an observation or a shard task, outside that runner): 0, gone (see
+>     above; the probe's 11 before its last move). Recorded before as 9 tests, hg 4 (`vcs_ssh` 4), other 5
+>     (`daemon::tests` 5). `repository::import`'s 2 moved by w-hg (2026-11-26): their
+>     repositories made from the test's thread (`create_on`), and the A-687 test's read-back of let-go changeset texts
+>     awaited from a task (`served_awaited`, the store's answers by `hg_view::answer_store_wants`), so
+>     `repository::import::tests::served`'s allow-list entry is gone. `identities`' 1 moved by w-hg (2026-11-26):
+>     its session test's repository made from the test's thread (`create_on`). `repository::tests`' 1 moved
+>     by w-git (2026-11-26): its checkpoint test's repository made by `test_store::create_on` first.
+>     `repository::push`'s 5 moved by w-git (2026-11-26): each observation's repository made first by
+>     `test_store::create_on` from the test's thread, and `push::tests`' `repository` helper, which created on the
+>     shard, removed. Counted by the tests refused with its allowance taken away (w-git,
+>     2026-11-25): `vcs_http::daemon_edge`, `vcs_store::upload` and `vcs_share` reach it no more, `vcs_share`'s three
+>     Mercurial creations made from the test's thread (`hg_on`, `test_store::create_on`), one inside
+>     `audit_on_stored_shard_made_all`; and `hg_made`'s 10 made from the test's thread (w-hg, `create_on`).
+> - **Production's let-go in the stored tests (main's ruling A3 of 2026-11-26).** The stored test runners
+>   (`audit_on_stored_shard` and its configured, made and made-all forms, `run_on_stored_shard`) no longer set
+>   `vcs_store::KEEP_LANDED`, so a stored test's landed packs let go as production lets them go; a test whose point is
+>   residency keeps them by name (`test_store::keep_landed`, `keep_landed_pinned`). It brought 7 reds, all w-hg's.
+>   `test_store::on_a_stored_shard` (w-git's, for histories that wait on nothing) set it still, and no longer does
+>   (w-hg, 2026-11-26, main's order): its 12 callers' modules (`identities` 6, `repository::push` 1,
+>   `vcs_share::grants` 3, `vcs_store::paths` 1, `vcs_store::tests` 1) pass with production's let-go, 0 reds.
+>   - The test-only holds left in production code, each pausing a driver for a test, changing when and never what:
+>     `hg_push::hold_next_landing` (the four race histories), `whole_build::DRIVEN_BY_TEST` (the storm's build
+>     slices) and `vcs_store::REPLAY_FILLS_BEFORE_HOLD` (w-git, C2: a rebuild held between two of its pack's pieces, so
+>     its cancellation there is the test's, `t_c2_a_rebuild_cancelled_between_two_pieces_…`). `refining::HELD_FOR_TEST` is gone (w-hg, 2026-11-26, main's ruling), with `HELD_JOBS`, `refined_now` and
+>     `refining::start`'s `cfg(test)` arm: it changed what refining answered. Red first,
+>     `refining::tests::a_refinement_whose_base_was_let_go_brings_it_back_and_refines` (a Subversion text of 2,000
+>     functions, every window let go, `test_store::a_text_whose_windows_are_away`, re-indented whole): under the task
+>     brought back 1, refined, accepted at version 2; under `refined_now` brought back 0, not brought back 1, the job
+>     given up and the submit never answered (`~/.local/state/w-hg-logs/2026-11-26-refined-now-red.txt`). Its doc's
+>     premise, that a test's shard keeps its landed packs, had ended with A3. t_a787 is now a test of the task alone
+>     (`t_a787_a_recorded_submit_parks_until_its_refinements_task_ends_in_turns`).
+>   - Fixed, 3 in `vcs_store/hg_view/tests.rs`: the every-format oracle takes each changeset's and manifest's text from
+>     the same history imported in one call into a store of its own that lets nothing go, never from the store under
+>     test; the let-go tag test holds every object not held whole after its let-go, which its landing had already
+>     done; the name-lookup test holds each branch's door read, `mark`'s now its let-go manifest's.
+>   - Pinned, 4 in `repository/hg_push/tests.rs` (unpinned 2026-11-26 when hg_push's race histories moved), each failing
+>     "push refused: its re-base asked for bytes of its
+>     changegroup" without the pin, since a synchronous audit history cannot bring a let-go base back. They are the
+>     15-race piece's reds, unpinned when those histories move to tasks.
+>   **The landed-pack pins: 0 tests** (`test_store::LANDED_KEPT_PINNED`, a test holds its length to this figure; w-hg,
+>   until hg_push's 15 race histories move to tasks).
+> - **hg_push's race histories as tasks (main's ruling of 2026-11-26).** 13 of `repository/hg_push/tests.rs`' 15
+>   `audit_on_stored_shard` histories run as tasks on a store-backed daemon (`run_on_stored_shard`), each push through the
+>   daemon's own driver (`hg_push::unbundle`), their repositories not publishing (`Hg::made_non_publishing`, as the tests'
+>   prepared pushes were judged). The four races are staged by holding a push at its landing (`hg_push::hold_next_landing`,
+>   `cfg(test)`: the product holds a push before its landing nowhere, since an ask-mode write policy refuses a push
+>   `ApprovalRequired`), another push landing meanwhile, then releasing it: its stale fork re-based by awaiting the store.
+>   The four pinned tests are unpinned (their red: "push refused: its re-base asked for bytes of its changegroup"). The
+>   policy histories read `acl`'s words in the push's own refusal; the transaction-id one is a unit test; the test-only
+>   synchronous driver (`land_in`, `landing`, `rebase_whole`, `push_name`, `Prepared::transaction`) is gone. The
+>   hook-words history and `Prepared::with_output`, which no production path called, are deleted (main's ruling (b));
+>   the owed behaviour is recorded as its red under §4.17.3's pushes, the admission hook's words in the push's reply.
+>   - (`git_push::tests::carry_blocking`, 8 direct sites, and `git_push::tests::git_repository`, 41 sites: both emptied
+>     and removed by w-git, 2026-11-25. Every test that pushed through the synchronous driver (`answered`, `pushed`,
+>     `pushed_from_the_fixtures`, removed with it) pushes by awaiting: `git_push::tests::on_stored_shard_awaited` and its
+>     configured and made forms run the history as a shard task, `pushed_awaited` and `answered_awaited` carry with
+>     `carry_awaited` and drop the push where the state is lent, as a step did, and `pushed_on` /
+>     `pushed_from_the_fixtures_on` push from the test's thread: `git_push/tests.rs`, `git_encode/tests.rs`,
+>     `vcs_share/tests.rs`, `replica.rs`, `daemon.rs`. Each caller of `git_repository` makes its repository from the
+>     test's thread, `git_repository_on`, or through `on_stored_shard_with`.)
+>   - w-hg's push and import helpers, counted by the tests refused without each once the entries above let them
+>     through: `repository::hg_push::land_stored` (0, gone 2026-11-26 with the synchronous driver; was 2 tests,
+>     `vcs_ssh::tests::hg`),
+>     `vcs_store::commits::home_and_land_blocking` (0, gone 2026-11-26, w-hg, with `made_landing_now`,
+>     `made_before_step_blocking`, the test-only hold of made commits in `made_accepted` (`MADE_HELD_FOR_TEST`,
+>     `HELD_MADE`), `paths::tests::recorded_git_submit` and `_as`, and `git_push::tests::carried_blocking`: no caller
+>     left, so the lib compiles without them). Its last 9: `repository::tests`' 6 run as tasks
+>     (`run_on_stored_shard_made_all`, or `run_on_first` where a creation sits between two looks), each write's submit
+>     awaited (`paths::tests::submit_as_taken_awaited`); the 3 daemon tests that submit a git green
+>     (`t_goal93_a_recovery_keeps_a_landed_pack…`, `t_a727_a3b…`, `t_c1_windows_let_go…`) make it by `git_made().await`
+>     and submit by `recorded_git_submit_awaited`. The synchronous `submit_as_taken` now refuses a git green. Before
+>     that: `vcs_store::upload::tests`' 12 and `git_hooks::tests`' 2 moved by w-hg (2026-11-26) to
+>     `test_store::run_on_stored_shard_made_all` tasks pushing by `push_through_awaited` and `appended_awaited`
+>     (`upload::tests::made_pushing`; A-745's mid-answer push lands between the answer's steps, `InTurns`), and the
+>     synchronous `push_through` and `appended` were deleted; `commits::tests` 0 since t_a664's parked submit moved
+>     to `pushed_three_awaited`. Counts by w-hg's probes of 2026-11-26 (the fixture and `made_landing_now` panicking in
+>     turn): first 14 over `vcs_store::` and `git_hooks::` alone, then 9 more found in `repository::tests` and three
+>     daemon tests; the 7 before was an undercount whose cause is not on record. Logs
+>     `~/.local/state/w-hg-logs/2026-11-26-probe{2,3}-*.txt`), and
+>     `repository::import::tests::served`'s read-back (1, gone 2026-11-26).
+>   Moved instead of listed: `daemon::tests::t_goal93_a_homes_landed_records_survive_a_restart…` lands between two
+>   observations. Shrunk: `repository/hg_push/tests.rs`' 17 daemon tests push through the daemon's own driver
+>   (`hg_push::unbundle`) from a task on the shard, their repositories made there (`created().await`), so
+>   `prepare_whole`'s entry is gone and `land_stored`'s and `create`'s fell by 15 and 16. The two that rebuild from the
+>   state logs' parts keep the parts the shard takes between the push's turns (`state_log::keep_for_test`). Left in
+>   that file: its 15 `audit_on_stored_shard` histories, which judge pushes over views of their own and race two pushes
+>   by hand (`prepare_whole`, `land_in`). Shrunk again: `vcs_store/hg_view/tests.rs`' 10
+>   histories run as tasks on a store-backed daemon (`on_stored_shard`): repositories made by `created().await`, imports
+>   through the import verb awaited to their end (`test_store::imported_through_the_verb`), pushes through
+>   `hg_push::unbundle`, the store's answers by the daemon's own `answer_store_wants`, and a branch's `.hgtags` read at
+>   the verb's door by `hg_tags::dispatch_awaited`, which replaces `dispatch_blocking`. And again: `vcs_store/hg_import/tests.rs`' 7 histories
+>   and its 2 shard creations, and `daemon::tests`' A-729 import, run as tasks, their imports turned by hand, then
+>   landed by `hg_import::land_imported_awaited` (each segment's store landing awaited, the bookmark works built a
+>   unit a turn by `built_works`); `land_imported_on` is that landing run as a task, so `land_imported`,
+>   `land_segments_blocking` and `built_works_whole` are gone with both their entries. And `vcs_store/hg_made/tests.rs`'
+>   10: each repository made from the test's thread (`create_on`), and the client's push on a made changeset sent
+>   through `hg_push::unbundle` from a task (`pushed_changegroup`), so `land_in`'s and `stored_now`'s entries are gone
+>   (`hg_push`'s race histories still reach both, under `audit_on_stored_shard`'s). The pattern to move to is `audit_on_stored_shard_made`, `created().await` in a task
+>   (`run_on_first`), `create_on` from the test's thread, or `hg_push::unbundle` from a shard task.
 > **The piece-reading replay (A-767 C1; R2's replay half). CLOSED.** A changeset's payload is read back a piece at a
 > time as its replay wants it, never whole. `slates_hg::framing` is the one walk of a changegroup's chunks over a
 > `Source`, which answers a range or `Wanted`; a whole changegroup's decoding and the live push frame a slice, which
@@ -916,7 +1865,8 @@
 > - Staging BUILT (2026-11-22, w-hg; main 01a20182's rulings of 07:32 and 12:00): a push lands its segments apart from
 >   its repository's landing turn, at sequences its owner shard allocates (serialized with no lock), other landings
 >   between them; its entry names them as ranges (record v11, `record::write_push_runs_reference`, at most one range a
->   segment; golden `a_pushs_runs_reference_is_the_golden_bytes_and_reads_back_as_its_ranges`), and the turn is taken
+>   segment; golden `a_pushs_runs_reference_is_the_golden_bytes_and_reads_back_as_its_ranges`; since ruling R piece
+>   (i), 2026-11-26, A-929, withdrawn for record v12, one homed segment list, v11 no longer read), and the turn is taken
 >   for the entry's commit alone. A fork another landing made stale is re-based by node (`hg_push::rebase`) before its
 >   works are planned, off the turn; stale again once the turn is taken, re-based holding it, the turn held to the end,
 >   so at most one re-base off it and one in it (counted `vcs.hg.push_rebased`, `..._rebased_in_turn`). The live
@@ -942,8 +1892,9 @@
 >   it is durable on the changeset store its windows are let go (`hg_run::let_go_landed`, `let_go_object_landed` with
 >   `vcs_store::landed_pin`, as a landed git pack's), and once more when the entry commits, since the push's works
 >   bring back the texts they read between. Entries stay; a read brings a text back from the store, the works' own
->   included (`brought_back`, now within a lent budget and the chunk store's lend: its bring-back was refused
->   `OverBudget { room: 0 }` outside them). Counted `vcs.hg.push_text_bytes_let_go`, `..._texts_pinned`. Held by
+>   included (`brought_back`, within a lent budget: its bring-back was refused `OverBudget { room: 0 }` with none; a
+>   `lent_state` wrapper put on it then hid the pool, and since 2026-11-23 room asked inside a lend is refused
+>   `OutOfReach`, docs/bugs/2026-11-23-a-bring-back-asked-for-room-inside-a-lend.md). Counted `vcs.hg.push_text_bytes_let_go`, `..._texts_pinned`. Held by
 >   `a_long_pushs_file_texts_leave_the_content_store_once_their_segments_land` (120 files of 8 KiB: every window let go
 >   but the 71 a home pins; the clone carries them). OPEN, main's: the pin keeps every window whose home by identity
 >   is this shard (`homes::read_here` serves any identity homed here and cannot bring one back), so about one shard's
@@ -951,7 +1902,8 @@
 >   only what homes keep, would let them go. 2b(b)'s hg half, part 1 BUILT (w-hg, w-shared's seam 1, main's ruling of
 >   18:43): a landed file revision is brought back whole by its (path, node) (`hg_push::bring_back`: its row read, its
 >   text asked of the changeset store off the step through the work builder's own ask, `slates_hg::push::held::TextAsk`,
->   then put back within its lent room), counted `vcs.hg.landed_texts_brought_back`. Held by
+>   then put back within its lent room; refused by kind since 2026-11-23, `BringBackRefused`, each counted), counted
+>   `vcs.hg.landed_texts_brought_back`. Held by
 >   `a_landed_file_revisions_let_go_windows_are_brought_back_whole_by_its_path_and_node` (49 of 120 let go, each back
 >   whole, counted once). Part 2 BUILT (w-hg, over w-shared's fc42f581c and 7663054bb): once a push's entry commits
 >   (`hg_run::Run::settle`) or an import lands, each file revision's windows a home holds (held for the region,
@@ -974,6 +1926,17 @@
 >   markers obsolete left out), and the branch heads of such a view kept rather than walked
 >   (`discovery::walked_branch_head_revs`, the one view the kept heads do not answer for, below). After arena-6's and
 >   arena-7's reads, unless they name a memory or time item first.
+>   The matrix's row BUILT (2026-11-25, w-interop; main's order): `ci/interop/hg-matrix.sh` makes a non-publishing
+>   repository of its own (`evo-repository`) and runs stock hg with `experimental.evolution = all`: drafts pushed then
+>   one amended and pushed, the server telling `1 new obsolescence markers` (`evo-amend-push`); a draft rebased onto the
+>   amend and pushed (`evo-rebase-push`); a clone holding the 2 markers and exactly the successors, all draft, none of
+>   the drafts they obsolete (`evo-clone`), verifying clean (`evo-verify`); and a marker made on the clone's side pushed
+>   and pulled back by the first client, its 3 markers and 3 obsolete changesets (`evo-markers-back`). Locally against
+>   stock hg 7.2.4 at 29221d5ab (debug, the r400 cut of hg's history as the source): the six rows 6 of 6. The same run's
+>   `merge-push` and `rebase-push` were refused `UnknownDeltaBase { log: Manifests }` (the store answered no text for a
+>   manifest an earlier push landed), sent to w-hg as found; fixed by w-hg at 0c4bd26fd (d33fc0b64: the chain asked
+>   through the let-go tip manifest, now its let-go link asked and the chain above it read from the fork). Rerun at
+>   0c4bd26fd: 30 of 30, both rows and the six evolution rows among them.
 >   Piece 1 BUILT (2026-11-23, w-hg): pushed markers kept and served. `crates/server/tests/hg_evolution.rs` (real `hg`
 >   with `experimental.evolution = all` against an in-process daemon, `tests/common/hg.rs`): an amend and a rebase
 >   pushed, a clone holding their 2 markers and the successors, none of the rewritten drafts; a marker pruning public
@@ -1178,6 +2141,18 @@
 >   the cause, as first thought. The test now runs on a daemon, waits until no checkpoint is under way, and reads the
 >   status, twice: once with the hold paused through the submit's step (`hold_pause_at`), which pins the checkpoint in
 >   turns, and once as the budget falls.
+> - A pushed file held twice, as the green's bytes and the content store's object. FIXED for Mercurial (A-887, w-perf,
+>   2026-11-24; main's order on r583: 55,981,957 bytes live under `Green::make_mapped` at the 57k push's end, a third
+>   of system_live). A push names each file whose bytes the content store holds whole; a read that meets its let-go
+>   windows parks and brings them back by the revision the green's changeset names (`vcs_store::hg_named`); a push
+>   brings back through its fork what was let go before its entry commits; a replay reads no run its apply names whole,
+>   and recovery rebuilds a green whose replay reads a named base after the stores whose index resolves it. Reds green:
+>   the naming, a mount's read, an in-place edit, a second work naming the same bytes, two restarts. Owed: main's rerun
+>   of the 57k lifetimes sampler (the greens' bytes the gate; VERIFIED r851, 2026-11-24: live under the mapped floor
+>   at the push's end 114,954,401 B against r583's ~170 MB, the greens' heap copies gone); git as its own piece. A
+>   takeover's re-adoption brings back the named bases a Mercurial green's replay reads, by the plan a recovery runs
+>   (`hg_named::bring_back_named_live`, 2026-11-24; red `a_readopted_green_brings_back_the_named_base_its_chain_splices_first`:
+>   not re-adopted, the edit's replay fencing `ContentMissing`).
 > - A create refused `BudgetExceeded` with the pool's room free, its claim ended by one extent the OS would not map.
 >   FIXED (w-perf, 2026-11-23, main's r578 at 80fbd5249: the big Studio's provision_bench refused 67 and 44 creates of
 >   1 MiB in the 64-client sweep, `available: 33945026560`; the daemon's once-line read `room_lost=1 refused=5` with no
@@ -1283,7 +2258,8 @@
 > escaped one said 29 for 25 bytes). Swept: the served view and the index frame a block with its markers against the
 > row's length (`indexed.rs`, `index.rs` `framed_text`), and the intake and the work's own texts split through
 > `filerev::split`; this was the one count off.
-> **C1 step 2 for the import, the import keeping no file text (main 01a20182's ruling of 2026-11-22 00:05). IN FLIGHT.**
+> **C1 step 2 for the import, the import keeping no file text (main 01a20182's ruling of 2026-11-22 00:05). BUILT
+> (P5, 2026-11-24): an import's and a push's changelog and manifest texts leave the content store once landed.**
 > - 2a BUILT (2026-11-22, w-hg): the read-through. `slates_merge::push::Unavailable::NotYet`, a blob the store holds
 >   but has not at hand: the sliced build (`Building`) takes the unit that read it again once its owner fetched it
 >   (`Building::waiting`); the posting's file reads are taken again, a one-call `build` is refused with it. Mercurial's
@@ -1303,11 +2279,531 @@
 > - 2b, next: each import segment's file windows marked landed and let go once the segment is durable; a symlink's
 >   target read again in the walk; main's red (after a fixture import `ContentStore::used` is the changelog's and the
 >   manifests' bytes alone; a clone and a push over the import verify clean against stock 7.2).
-> - IN FLIGHT, the immediately next piece (main's ruling: the import's resident bound reached in two consecutive
+> - BUILT (P5), the immediately next piece (main's ruling: the import's resident bound reached in two consecutive
 >   pieces): the changelog's and the manifests' texts off the content store too, read through the store as file texts
 >   are.
+>   In five pieces (main's ruling of 2026-11-23 20:53: readers first, the let-go switched on last, P5; no manifest
+>   pinned, the learned cache alone). P1 BUILT (95a6be82f): `push::held::log_text_held`, `bring_back_log` (a manifest
+>   delta made again from its two texts, checked against its row's identity), `hg_push::bring_back` for the two logs'
+>   paths, `vcs.hg.landed_log_texts_brought_back`. P2 BUILT (serving): a fetch's changeset and manifest units ask a
+>   text not at hand of the changeset store under its log's path and take the same place again (`getbundle::LogTexts`,
+>   `Store::log_text_len`, `Store::manifest_entry`, `Walk::log_texts_asked`), and a lookup's `.hgtags` reading asks the
+>   heads' manifests first (`Repository::manifest_not_at_hand`); held by
+>   `a_fetch_reads_a_changelog_or_manifest_text_let_go_from_the_changeset_store` (a clone and a pull) and
+>   `a_lookup_reads_a_heads_manifest_let_go_from_the_changeset_store`. P3 BUILT (5de28ccb2): a push's work lays its
+>   trees out again once a changeset or manifest `NotAtHand` is brought back (`LAYOUT_TEXTS`,
+>   `vcs.hg.push_work_log_texts_read`). P4 BUILT (63e25a1ca): the intake asks its delta base and previous manifest
+>   through `Stepped::Store`. The reach BUILT: a stale re-base (a313f83d9) and a replay (b82590ddf; changeset texts
+>   batched by the record's room, `vcs_store.hg_replay_texts_asked`) ask likewise; a push's segment record reads no
+>   text (a guard). P4b BUILT: a made changeset brings its parent's texts back before it is made, in one place
+>   (`hg_made::parent_texts_at_hand`, `vcs.hg.made_parent_texts_read`; the deferred path makes in its landing task).
+>   Found and closed with it: a Mercurial green's second deferred submit was unmade `NotHead` and its version committed
+>   with nothing behind it, the held verdict's preview (a branch whose head is its version 1, `Lineage::preview`) read at
+>   the green's own versions; every made-changeset test submitted once, which hid it
+>   (`a_second_deferred_submit_to_a_mercurial_green_makes_its_changeset`). Next: the commit-alone reds with w-svn's
+>   `commit_held` guard (A-891), then P5. P5 BUILT (2026-11-24, w-hg): the let-go switched on. The import notes each
+>   changeset's text and manifest's row object under `CHANGELOG_PATH` and `MANIFEST_PATH`, the intake keeps every
+>   log's contents for its segment, and `hg_run` lets them go once the push commits or the import lands, never before.
+>   A reader finding one not at hand reads its whole text from the node's changeset store and is given it in its
+>   object's place (`IndexHeld::with_given`, `HgIndex::revision_text_over`), so no delta chain is brought back link by
+>   link: a work's layout (`hg_push::log_text_read`, `vcs.hg.push_work_log_texts_read`), a made changeset's parent
+>   (`hg_made::parent_texts_read`, `vcs.hg.made_parent_texts_read`) and a named file's resolution
+>   (`hg_named::resolve_at`, `vcs.hg.named_log_texts_read`); a bring-back of a deep chain had looped `NotAtHand`. A
+>   push's asks are counted, the parent manifest's read-back apart (`vcs.hg.push_log_texts_asked`,
+>   `vcs.hg.push_previous_manifests_asked`, each with its most for one push). Held by
+>   `landed_changelog_and_manifest_texts_leave_the_content_store_and_a_clone_and_a_pull_verify` (an import and a push
+>   in two: every changelog and manifest object let go before and after a clone and a pull, each changegroup verified
+>   by the push's own verifier; red: 10 and 14 held). Owed: stock 7.2's clone, pull and verify (main's `hg_interop`).
+>   Found by main's `hg_interop` round at a30ffbdb8 and closed: a fetch's changelog and manifest texts read whole from
+>   the changeset store (to send a changeset, or diff a manifest against the client's) were counted as file revisions
+>   sent whole (`vcs_store.hg_pull_whole_texts`: 3 for a one-changeset pull, its changeset, its manifest and the parent
+>   manifest), though the pull sent the stored delta; now counted apart (`StoreWants::reads_logs`,
+>   `vcs_store.hg_pull_log_texts`). Held by P5's red above (red: 3 whole, 0 log texts).
+>   Also found there and closed: `branch create --from v1` hung (`stock_hg_pulls_by_a_tag_over_http_and_a_branch_is_made_
+>   from_the_tag`). The verb parked on its `.hgtags` read ran again and judged the read held by its files, which a read
+>   begun over heads whose manifests are let go does not know yet, so it parked again, for ever. A held read is now judged
+>   by the heads it began over (`TagsRead::same_heads`). Held by
+>   `a_branch_from_a_tag_whose_heads_manifests_were_let_go_reads_them_once_and_is_made` (red: refused
+>   `ContentUnavailable`).
+> Found and closed (main's orders of 2026-11-24 10:18, 14:26 and 14:32; w-git's written OK of 14:57): a push of a
+> history with many heads spun its landing's one step. Each head is a line green of its own, and the step made,
+> secured, judged, held and committed every new green: a 4,067-changeset history with 452 heads held shard 0 for 3,553
+> ms of CPU (debug, the daemon ended by its watchdog); 152 heads took 1.89 s. A new green is no reader's until its record
+> lands, so each create is now made by one function (`push::prepare_create`) a slice at a time before the step, under
+> the repository's landing turn (`hg_push::land_sliced`, `push::PreparedCreates`, w-svn's loop; counted
+> `repository.push.create_slices`): its id minted once and reserved (`ShardState::family_reserved_through`, every family
+> id minted through `verbs::fresh_family_id_at`), its retention charged to the push's room before the first slice
+> (refused `BudgetExceeded` past it), its chain entry encoded with it; the step takes each by name (misses counted,
+> `repository.push.create_misses`), and what it does not take is given back. git's pushes make their creates by the same
+> function within the step. After (debug): 152 heads, the step 166 ms, 151 slices of at most 23 ms; 452 heads, the step
+> 567 ms, 451 slices of at most 123 ms, the push accepted. Held by
+> `t_goal93_a_push_of_many_heads_lands_its_new_lines_outside_its_landing_step` (red: the step did 64 greens' works, now
+> 1), `creates_made_ahead_of_a_landing_and_not_taken_are_given_back` and
+> `creates_past_their_pushs_room_are_refused_before_any_is_made`. (1) FIXED (w-hg, 2026-11-26, main's order): a push
+> that moved hundreds of existing heads did their works in the one step, since an update's green is a reader's and is
+> not made ahead. Now each update is secured and judged ahead of the step too, a slice a step under the repository's
+> landing turn (`PreparedCreates::judge_updates_some`, counted `repository.push.update_slices`), in place in the push's
+> own changes; nothing is committed ahead. The step takes each verdict only while its green is still at the head it
+> was judged at (`take_update`), else gives it back, judges the work itself and counts a miss
+> (`repository.push.update_misses`); its commit's own head check stands behind that. `secure` and `judge` are one
+> code path for both (`secure_one`, `judge_one`). Held by
+> `hg_push::tests::t_goal93_a_push_moving_many_heads_judges_their_works_ahead_of_its_landing_step` (32 lines pushed,
+> then all moved by one push: red, the step did 31 lines' works; now 0, misses 0, and the first push's root line's work
+> judged ahead too, so the many-heads test's step does 0 where it did 1); it prints the landing step's longest and the
+> shard's and the history's longest poll by the wall and the thread's CPU (`svn_import::tests::cpu_timed`,
+> `longest_poll`) for main's release probe. (2) and (3) CLOSED (w-hg, 2026-11-26, main's ruling (A); A-929, P2's
+> Mercurial half): they were one cause. Each new line was made from the line it branched from as read before the push,
+> in a fresh history the empty `default`, so its work was its whole tree: (2) its chain entry carried the tree into the
+> landing's record, which grew with heads times tree (377 ms of the 452-head step, debug; w-hg's probe: 32 lines of a
+> 200-file tree, 329,007 bytes of versions, about 10 KB a line for a one-file change); (3) a slice made one green whole,
+> its tree's work (123 ms at 452 heads). A new line now owes its push (`BranchChange::CreateDeferred`, its trees named
+> by their changesets), made in the step with no work, its record the debt's (about 150 bytes); its tree is built a
+> unit a turn when first reached (`crate::green_ready`), over the trees laid out then and lent through
+> `with_owed_push_objects` (`hg_push::owed_layout`, `slates_hg::push::tree::Layout::lend`), let-go texts awaited from
+> the changeset store. A line's head is read from its debt (`hg_made::head_of`), and a push moving an owing line makes
+> it through the door first, pinned until the push ends (`green_ready::made_for`). Measured (debug): the fixture's
+> record 14,335 bytes of versions (red 329,007), no line's work in the step, a line's first read 156 ms for its build
+> (`merge.green.materialize_wait_ns_most`, printed with the longest poll for main's release probe on the 452-head
+> history). Held by `hg_push::tests::t_goal93_a_push_of_many_new_lines_records_each_as_its_owed_push_not_its_tree`,
+> `an_owed_line_made_after_a_restart_reads_as_the_eager_line` (made after a restart that replays the debt, reading as a
+> line holding the same head eagerly: the same files and head identity), `an_owed_lines_build_dropped_mid_way_names_
+> nothing_and_is_made_again` (A-857's past-room drop: made once after one wait, its chain the debt alone), and the hg
+> crate's `a_lines_owed_push_materialized_is_the_eager_work_byte_for_byte`. Owed: (4) git's pushes (git/git's 1,027
+> refs) take the same slices once their driver hands its creates in (w-git's piece); the release measure of a line's
+> first read on the 452-head history (main's). The replica half CLOSED FOR AN EMPTY ROOT ONLY (same day): a holder's
+> replica of an owing line is laid out and lent as its owner's (`replica_build::laid_out`, through
+> `with_owed_push_objects`), held by `hg_push::tests::a_holders_replica_of_an_owed_line_is_made_and_reads_as_the_owners_line`
+> (red: made 0, refused 1) for a line made from `default`'s empty root. OPEN: a line made from a non-empty base, whose
+> source replica a test rebuilt from the owner's shipped records refused `merge.recompute_mismatch` (hg's named files).
+> A real holder meets it too: hg's texts are not homed for the region and its changeset segments are not replicated.
+> Main's ruling R (2026-11-26 ~09:55) homes the changeset through git's homing path and the A-727 barrier, the
+> record naming one homed segment list. Piece (i) BUILT (2026-11-26, w-hg; A-929's ruling R): each push segment's
+> `Record` and `Payload` homed at `f + 1` before it lands and let go at its home once landed, the entry naming one
+> homed list (record v12, v11 withdrawn), a homing short refusing the push with nothing recorded
+> (`a_push_whose_changeset_is_not_durable_at_its_homes_is_refused_and_records_nothing`). CLOSED the same day: its
+> settles, one region exchange an object in an unbounded queue, now one batched settle an attempt (home wire 0x86) in a
+> queue bounded with the attempts in flight (`homes::settle_bound`, refused typed at it). (ii)'s first half BUILT the
+> same day: the segment homed as it landed (`Texts` with `Record` and `Payload`, list v2), and a rebuild lands the
+> segments its store lacks from the region verbatim at the owner's sequences
+> (`a_holders_run_lands_the_owners_segments_byte_for_byte_by_identity`). CLOSED the same day: one barrier a home
+> shard on this node (r42's push 89 to 123 s), a crash's holds resolved by the attempt record v13 names, and homes ranked
+> by partition, never by a runtime shard id (A-929). CLOSED the same day: a remote home's barrier, one exchange a home a
+> push (home wire 0x87; `homes::barrier_published`), with the Mercurial fleet-takeover flow `#[ignore]`d with its command
+> (`crates/cli/tests/hg_takeover.rs`), main's to run. OPEN: (ii)'s rest: the holder's recompute
+> accepted with the owner's identity, with svn's holder red and an
+> `#[ignore]`d fleet-takeover CLI test for Mercurial, which no test drives yet; then an import's run (v9) and a single
+> changeset (v7) homed the same way.
+> Found and closed (main's order of 2026-11-24 08:55, ahead of P5): a pushed repository was not made again after a
+> restart, `Unheld { 00manifest, rev }` (r915, Mercurial's own 57k history, rev 4222; here its first 5,000, rev 4281),
+> so the edge answered 503. The row named the empty window (a manifest whose text is its parent's, kept as an empty
+> delta), which an empty file revision's let-go had marked away with a length of 0: that freed nothing, and an image
+> carries no window let go of no length (`ContentStore::restore_away`), so the restart lost it. The content store now
+> refuses to let the empty window go (`LetGoRefused::Empty`), on both paths a landed text is let go; held by
+> `the_empty_window_is_never_let_go_so_a_restart_never_loses_it` (red: let go of 0 bytes) and the 5,000-revision push and
+> restart of `hg_push_restart` (red: `Unheld` at rev 4281; green: the tip served after the restart).
 > Owed (C1's remaining steps, main's order): step 1, file texts read through the store; step 2, the intake keeping no
 > whole text. Then w-perf measures R2.
+> Ruling (b), step 1 BUILT (2026-11-25, w-hg; main's ruling: content kept once, on arrival, as stock's revlog chunks):
+> the changeset store's `Texts` entries and `T` rows name each place's form by their mark (`slates_store::texts::Form`;
+> marks 2 and 3, which no store before wrote, so old rows read raw), never by a chunk's first byte; a chunk is read
+> through the decoder the daemon installs (`texts::install_chunk_decoder`, `slates_hg::revlog_chunk::decode_within`:
+> the decoder's memory charged apart, its bytes held to the text's length), counted `TextCache::decoded` and
+> `decoded_most`. Held by `a_texts_chunked_and_raw_rows_make_the_same_bytes`, `a_raw_text_beginning_with_a_chunk_types_
+> byte_reads_as_it_is` and `a_chunked_text_with_no_decoder_installed_is_refused` (`slates-store` tests `chunk_form`,
+> `chunk_form_undecoded`).
+> Steps 2 to 4 BUILT as one wave (2026-11-25, w-hg): a push's segment lands its payload as stock's revlog chunks, made as
+> it lands a turn's steps at a time (`slates_hg::push::chunked`: zstd's streaming context, each frame's size pledged, so
+> each chunk is the one-shot chunk byte for byte at every step size; a step compressing at most the shard's copy slice;
+> counted `vcs.hg.segment_compress_bytes_most`, `_plain_bytes`, `_stored_bytes`, `_ns`, `segment_chunk_turns`), each
+> `Texts` entry held as a chunk there. The segment's record names its rows by identity and never reads the payload, so no
+> record changes. A fetch's file section decodes a chunk on its shard, one a step within the step's room
+> (`revlog_chunk::decode_counted`; `vcs_store.hg_fetch_decompress_ns`, `_plain_bytes`, `_bytes_most`), a text made whole
+> coming back decoded by the store; a stream copies a chunk as it lies, sized by its length, compressing only a raw
+> place. Held by `a_segments_chunks_made_a_step_at_a_time_are_the_one_shot_chunks` (hg) and
+> `a_pushs_file_lands_as_a_chunk_the_stream_copies_and_the_clone_decodes` (server: the push chunked within the copy
+> slice, the stream compressing nothing again, the clone decoding the file's chunk). An import's landings chunked too
+> (2026-11-25, w-hg; main's order): its segment's record names its rows by identity as a push segment's does, so its
+> payload is made into chunks between the import's turns (`hg_push::chunked_paced`, the same paced steps and counters)
+> and its `Texts` entries held as chunks. Held by `an_imports_files_land_as_chunks_the_clone_decodes` (red: nothing
+> chunked at the import, the clone decoding nothing) and `an_imports_file_texts_held_between_landings_are_bounded_by_its_
+> segment` (the production step's chunk turns counted, none past its copy slice). A made changeset's payload stays raw:
+> its record replays the changegroup itself (`write_made_record`), and no push lands whole any more (every push lands
+> as segments), so a stream compresses only a made changeset's places at stream time (`Streaming::sized` stays for
+> them). The count pass sizes a chunk place by its length since (2026-11-25, w-hg): its batch asks only raw places'
+> bytes, which it must compress to size, so a stream reads each chunk once, in its send pass. Held by
+> `a_streams_count_pass_sizes_a_chunk_place_by_its_length_never_reading_it` (the `states` stream from a store keeping
+> each revision as its chunk equals the stream from wholes byte for byte; the chunk bytes asked equal those sent, 907;
+> red: 1,814, each read by both passes).
+> Found by w-interop's matrix at 29221d5ab and fixed (2026-11-25): stock 7.2.4's merge-push and rebase-push were refused
+> `UnknownDeltaBase { log: Manifests }` on the manifest of a changeset the same push carried before the merge. That
+> manifest was kept as a client's delta on the repository's tip manifest, itself a delta landed and let go, so its chain
+> was not at hand, and the intake asked the store for it, which keeps no row of a revision the push has not landed (since
+> this piece's windowed intake; before it the last manifest was held whole). Now the topmost link let go is asked
+> (`chain_read::Chain::let_go_link`) and the chain above it read over its given text from the fork
+> (`Chain::over`). Held by `a_pushs_manifest_reads_one_the_same_push_kept_over_a_let_go_chain` (a repository whose tip
+> manifest was pushed as a delta, let go; two more pushed in one changegroup, each manifest a client's delta, asks
+> answered from the store alone: red, refused on the first's manifest itself; now both taken). File revisions are not of
+> this shape: a file row holds its whole text, and one this push kept is pinned unlanded.
+> Found by w-perf's harness hunting main's 57k intake hang and fixed (2026-11-27, main's ruling the same day): the chain
+> above an asked link is read from the fork once the store answers, and a segment that lands between the ask and that
+> read (the server lands segments between slices, after the slice that asked and before the one that uses the answer)
+> lets go a row above the link, so the push was refused `UnknownDeltaBase { log: Manifests }`, a transient refused as
+> final. Now `Taker::bring_in` asks again, once, for the topmost link let go then, which, landed, the store keeps
+> (`Base::Asked::again`); a chain that fails so a second time, or a link that did not move, is refused as before, since
+> an ask made again without bound is a livelock's shape. Counted `vcs.hg.push_log_texts_reasked`
+> (`Intaken::log_texts_reasked`). Held by
+> `a_pushs_logs_taken_while_its_segments_land_ask_the_store_a_bounded_number_of_times` (an 80-changeset line over let-go
+> logs, driven as the server drives it, the cut segments landed every 2, 3, 5, 8 and 16 steps: red, refused landing
+> every 2 steps after 3 asks and 96 steps; now every cadence taken, 79 to 119 asks, 6 to 41 asked again). OWED: whether
+> this race is also main's 57k hang (a stack of the hung build, main's).
+> Main's 57k intake hang found and fixed (2026-11-27, w-perf;
+> docs/bugs/2026-11-27-a-file-base-framed-without-its-let-go-block-was-asked-again-without-end.md): a file delta's base
+> whose metadata block its landing let go before the delta began was framed short (`ContentStore::windows` stops at a
+> window let go) and its bytes read at a length long by the block's, which every read refused; the bring-back restored
+> the windows but not the base captured at begin, so the intake asked the store two asks a slice without end. Now
+> `FileBase::stored` marks a base not whole, the step asks for it before reading any of it, the base is made again from
+> the fork after its bring-back, and a base is asked twice at most (a third refused `UnknownDeltaBase`), counted
+> `vcs.hg.push_base_store_reasked` beside `vcs.hg.push_base_store_reads`. Red:
+> `a_file_delta_on_a_base_whose_block_was_let_go_is_taken_after_its_base_is_brought_back` (still stepping at its derived
+> bound, 16 steps and 11 asks; now 12 steps and one ask). The manifests' race above was a sibling, not the hang. OWED:
+> main's 57k runs on the tip, the new counter moving in them. FIXED (main, 2026-11-27 05:06): the 57k push at 95eaebdf1
+> went 6 of 6 under its 360 s bound (113, 98, 119, 108, 108 and 136 s at load 30 to 56), `vcs.hg.push_base_store_reads`
+> 1, 1, 3, 2, 2 and 0 by run, no re-ask; with the deterministic unit red, the hang is called fixed. Record:
+> `~/.local/state/main-01a20182/rounds/hang-final/summary.txt`.
+> Its root made loud (main's ruling of 2026-11-27 04:41; w-perf): `ContentStore::windows` yields a typed miss
+> (`WindowMiss`) at the first window or list it cannot read, never a short object, and all its readers (hg's render,
+> index, serve, record, chain read and file intake; the server's commits and homes; vcs's blame and `object_bytes`;
+> git's tree, push and views) take it as a refusal or a none their callers already handle. Reds at the store, blame and
+> git's tree, each red with the old silent stop. Record: the hang's bug record, its siblings section.
+> C1 (2), second piece BUILT (main's ruling (B') of 2026-11-24): a push's manifest is taken a window a step and never
+> whole. Its text is made by `delta::Patching` over its base read front to back over its chain (`push::chain_read`, the
+> chain's deltas loaded: at most the base's length, A-729's bound); its lines checked and its written entries found as it
+> streams (`manifest::Checking`, `delta::Written`). Its row is kept by one rule (`push::manifest_row`), which the live
+> intake, a pushed segment's replay (`import::record`'s `append_over_given`, w-perf's written go) and a stale fork's
+> re-base all apply, so their rows agree by construction: the client's delta where its base is the manifest the fork
+> holds last and the chain allows; else its diff against that last one, a merge of the two sorted texts as they stream
+> (`manifest_diff::Diffing`, as 7.2's manifest fastdelta; a run cut into hunks of a window); else whole (the fork's
+> first, or a chain past its bound, made again in a second pass that checks nothing twice). No manifest is kept whole
+> otherwise, so a merge or a snapshot costs a diff, never a whole text. Held by
+> `a_line_of_long_manifests_is_taken_within_the_window_bound` (12 manifests of several 4 KiB windows: red 43,329 bytes of
+> text held at once on main, now within 4 windows and 3 lines, 16,528), `a_merge_heavy_push_keeps_its_manifests_as_diffs_
+> and_replays_to_its_rows` (merges kept as diffs, the replay's rows the fork's), the proptest
+> `a_manifest_diffed_as_it_streams_makes_its_text` (Diffing over generated sorted manifests, every piece and window size:
+> applied over the base it makes the new text, as `encode_lines`' delta does), `a_manifest_chain_read_in_ranges_is_its_text`,
+> `a_manifest_read_as_it_streams_finds_what_its_whole_text_finds`, and the three row-equality tests (segment replay,
+> moved-base replay, stale re-base) and `a_push_of_many_whole_manifest_snapshots_keeps_one_copy_of_their_entries`.
+> I was wrong when I told main a streaming diff of two manifests needs lookahead: their lines are sorted by path.
+> Found and closed with it, a leak of mine from C1 (2)'s first piece (4885954fa): a landed base whose windows were let go
+> was brought back for one revision (a file's by `held::bring_back_file`; a manifest's text put as a temporary object,
+> which content addressing makes the landed row's own again) and nothing let it go after, so each incremental push left
+> its bases' bytes resident. A revision now lets go again what it brought back once it ends, kept or given back. Held by
+> `a_file_delta_base_before_the_last_text_is_read_from_the_forks_rows` (red: the base still held after its revision) and
+> P5's daemon-edge let-go test (red: 1 manifest object of 288 bytes held). Sibling sweep (CLAUDE.md, main's order):
+> reported to main the same day, every bring-back site with its let-go or none. main's order on w-hg's own write-path sites
+> (2026-11-24): (1) `hg_push::brought_back`, a push's work reading a let-go file revision, measured, not a leak: it is
+> brought back under `vcs_store::within_budget`, lent for its step (P5's daemon-edge test: 7 texts read back, 0 file
+> objects held after the pushes; kept as a guard); (2) `hg_named::bring_back_named`'s group refused partway left what it
+> had brought out of the recovery's and the re-adoption's let-go: `bring_back_on` now notes each object as it comes
+> back, before any later one can refuse the group (`a_named_group_refused_partway_lets_go_what_it_brought_back`: red,
+> nothing returned and the base held); (3) a replay refused at its finish drops its brought-back list, but its refusal
+> releases the repository's store whole (`vcs_store::replayed`'s `release_charged`), its rows' holds with it: no leak.
+> Owed: changesets a window at a time; a let-go base's or last manifest's store answer arrives whole for one step; the
+> base's identity hashed by a second read.
+> Found by main's push loop at 2ed3eb139 and closed (2026-11-24; main's ruling, w-perf's design, w-hg's build): hg's 57k
+> push refused `UnknownDeltaBase` on `i18n/da.po` (2 of 8 pushes; revs 103-106, one chain of a 260 KB text with small
+> deltas). A landed segment's let-go (`let_go_object_landed`, whatever its holders) took a window a later revision of the
+> same push still named, kept and not landed (an unchanged run of the file); the next delta on it found its base's window
+> away and asked the store, which keeps no row of an unlanded revision. The windowed intake (C1 (2)) exposed it, reading
+> a base's windows where it once held the base whole. Now one rule at the one let-go every path uses (main's ruling (B)):
+> the content store keeps beside each window how many unlanded objects name it, and no let-go takes a window while any
+> does (`ContentStore::pin_unlanded`/`unpin_unlanded`, refused `LetGoRefused::Unlanded`, counted
+> `vcs_store.content.kept_unlanded`; the count's width refused typed, `ContentRefused::CountExhausted`, never wrapped; a
+> pin of nothing refused `NotHeld`; a window found let go as it is pinned counted `vcs_store.content.pinned_away`, a bug
+> signal that must stay 0; an unpin comes before its holder releases the object; the count is the live process's alone,
+> never in the shard image, so a restart after a crash with texts pinned finds every count at 0, since no pinning push or
+> import outlives the process: `a_windows_unlanded_count_is_never_carried_across_a_restart`, through the daemon's own
+> restore, red with the restore carrying a count). Found by main's 57k push at 2dd25afe6 and fixed (2026-11-25): the
+> push's pins looked at every kept-but-unlanded revision after every slice (each skipped by a lookup once pinned), so
+> their work was the push's slices times its kept revisions (615,194 slices; 5 min 13 s of the daemon's CPU 10 minutes
+> in, against 93.5 s for the whole push before (B)); now each slice looks at the revisions kept since the last
+> (`Intake::kept_newest`, `kept_total`), counted `hg_push.pin_revisions_slice_most` and `hg_push.pin_windows_slice_most`
+> (red: 37,777 looks for 192 kept revisions, now 192). A
+> push pins each revision as its intake keeps it (`slates_hg::push::pins::Counted` over `Intake::kept_contents`, after
+> each slice), unpins a segment's own just before that segment's let-go (`landed_segment`; never at its taking, since its
+> record is written over turns before it lands), and the rest however the push ends (`Taking`'s drop). `landed_pin` asks
+> the reader's pin before a home's landed note (the note first let a read-pinned window go mid-read). Held by
+> `a_window_an_unlanded_object_names_is_never_let_go_until_it_is_unpinned` (the store's rule) and
+> `a_landed_segments_let_go_never_takes_a_window_a_kept_revision_shares` (without the pins: refused `UnknownDeltaBase`
+> for the kept revision, main's failure; with them: taken, `kept_unlanded` moved, `pinned_away` 0, nothing left pinned)
+> and `a_pin_that_finds_a_window_let_go_counts_it_and_a_pin_of_nothing_is_refused`. Sibling sweep:
+> git's push and hg's import not of this shape; svn's import batches were (fixed in d3539309d, to move onto the store's
+> pins). A made changeset's (`hg_made`, and the tests' `take_whole`) texts are unpinned at their intake's finish, before
+> the `disk.land` it awaits: nothing reads them between (since 2026-11-25 its intake is taken a slice a step by its
+> task, which holds the repository's landing turn throughout, its store wants awaited; docs/bugs/2026-11-25-a-made-
+> changeset-over-a-let-go-parent-was-never-made.md), and once landed a window let go meanwhile comes back from the
+> store; a reader before the landing would need the pins kept to its let-go.
+> Owed: main's push loop re-run.
+> Found by main's round 2 at f8fe97e5e (the clone about 1.7x its load's slowing past stock's) and cut (2026-11-24): a
+> fetch made each let-go changelog and manifest text by its own request of the store's owner, a piece a request
+> (`hg_view::texts_made`: 28 requests for a 7-changeset clone's 14 texts; over 100,000 for hg's 57k). A want's texts are
+> now made by one request (`slates_store::owner::StoreHandle::texts`, `MadeTexts`), counted
+> `vcs_store.hg_text_requests`. Measured in-process (debug, 800 files on a line, 16 MB of texts): the clone's store wait
+> 987 ms to 53 ms, the clone 2.15 s to 1.17 s (a stream of the same bytes: 0.35 s). Held by P5's daemon-edge clone check
+> (red: 28 requests for 6 asks, now 2). Owed: the walk's own cost beside the store's (the clone still 3.3x the stream's
+> time for the same bytes), and the stream clone's 4.7x on main's round, unexplained at this scale (3 store asks a
+> stream whatever its logs).
+> A clone's let-go manifests sent as the changeset store keeps them (2026-11-25, w-hg; main's ruling on main's churn at
+> fed0b8164, 40.89 GB a 57k clone, and on its measure here: at hg-src's r4000 every one of 6,391 manifest visits made
+> its text whole on the store's owner, 79.2% of the store wait, none sent as a delta, none rebuilt): read a batch ahead
+> as a file revision is, each sent as its stored delta where it rests on the manifest sent just before it (versions 02
+> and 03), its stored whole against the null base, and whole from a made text only where its delta rests on another.
+> Counted `vcs_store.hg_fetch_manifest_at_hand_delta`, `_at_hand_whole`, `_stored_delta`, `_stored_whole`,
+> `_stored_fallback`, and `hg_fetch_manifests_rebuilt`. Held by `a_clone_sends_each_let_go_manifest_as_its_stored_delta_
+> on_the_one_before` (a pushed line let go; the stand-in store makes no text whole, which it refuses: red with the
+> stored send off; every manifest the changegroup carries, applied on the base it names, the repository's text) and, at
+> hg-src's r4000 in process (`hg_clone_store_wait`, debug), stock `hg verify` clean on the clone and its 4,001
+> changesets' manifests the source's: 3,392 sent as stored deltas, 14 stored wholes, 594 whole from a made text (their
+> stored delta the client's own base, a merge's p1); the owner's requests 4,846 to 1,248, the store wait 1.96 s to
+> 1.49 s. The 594 since sent on the parent the client holds (2026-11-25, w-hg; main's ruling, the rule's exact form):
+> a stored delta whose base is a parent's text, that parent a manifest before it a missing changeset links (so sent
+> earlier in this changegroup), goes as that delta, the parents' rows asked in the same want as the batch's, kept only
+> for the batch (no set growing with the repository). Counted `_stored_parent_delta`. Held by
+> `a_clone_sends_a_let_go_manifest_on_its_first_parent_sent_earlier` (two lines over the stock tip, each manifest kept
+> on its first parent; red with the rule off: the stand-in refused a text made whole) and
+> `a_clone_whose_first_manifest_batch_is_the_root_alone_sends_it` (an empty parents log asked beside the root's was
+> taken for a lost row: refused "a manifest revision", as were the daemon-edge and ssh clones past a request's room).
+> At r4000 in process: 3,392 stored deltas, 562 on a parent, 14 wholes, 32 whole from a made text (a delta on neither
+> the one before nor a parent sent); the owner's requests 1,248 to 80, the store wait 1.27 s, `hg verify` clean, every
+> manifest the source's. A pull's base in `::common` is not this walk's: a pull (`Named`) reads each manifest whole to
+> plan its files, so its text is made whatever is sent. Main's 57k churn at e51d998bf (2026-11-25): the clone's system
+> churn 9.67 GB (40.89 at fed0b8164), 5.51 GB of it `object_text` under `revision_text` under the view's manifest read
+> and 0.79 GB `revision_text_over`'s chain, none rebuilt: the walk asks the view for each manifest before it sends the
+> stored delta, and a let-go manifest's read began its chain's whole text before finding its windows away (about a
+> manifest a changeset). Nothing of the file walk reads a manifest: a clone walks the file logs by position (A-745).
+> Since (w-hg): `revision_text_over` looks at its revision's own object first and stops where the store holds it with
+> its windows away, and `object_text` makes a text only once its first window is read. Held by
+> `a_views_read_of_a_let_go_manifest_allocates_no_text` (`crates/hg/tests/push_heap.rs`: 103,218 B a read of a let-go
+> 91,200 B manifest, none made; now 74 B). Owed: the 32; the 57k churn rerun (main's). Found beside it, failing on main
+> before this change (the same bytes with it): that binary's `a_pushs_churn_per_changeset_is_its_file_alone` (145,223 B
+> an edit at a 91,200 B manifest, 1.59 manifests, against its 16 KiB bound; 10,284 B when it landed) and
+> `a_cached_file_base_is_read_where_it_lies` (192,642 B a revision of a 160 KiB file, 1.18 files): the push's intake
+> churn main measured (`manifest_step`, `put_window`). Bisected (2026-11-25, w-hg): the cached base's to 4885954fa (a
+> file revision taken a window a step: 14,007 B to 184,743 B a revision), whose object began its window's buffer empty
+> and grew it to the file's length each revision (`put_window` under `put_bytes`); the edit's to b47217878 (a manifest
+> taken a window a step: 17,899 B to 136,995 B), which copied each text of one window or less into a buffer grown from
+> empty (`Manifesting::small`, under `manifest_take`) and loaded each base chain's deltas into new buffers
+> (`object_bytes` under `Chain::of`). Since: a file revision's object begins over a buffer the push let go and gives it
+> back once kept; the small copy is taken from those, reserved to the text's length, and given back; a chain's deltas
+> lie in one such buffer; the let-go link is looked for only where the chain is not read. The cached base 28,578 B a
+> revision (0.17 files), passing; the edit 41,988 B at the 91,200 B manifest (145,223 B before), still past its 16 KiB.
+> Then (w-hg), attributed by allocation site under the test's allocator (each allocation's first `slates_hg` frames
+> summed over an 80-edit history): the push's file and manifest revisions were boxed anew each one, about 7 KB and 7.7 KB
+> (`Patched` and `Manifesting` carry BLAKE3 hashers), now held in the intake in place; a base's chain was looked over a
+> link at a time before it was read (`log_text_at_hand`, a window list a link), now read once, its root looked at alone;
+> a chain's readers and the bytes each level skips keep their buffers among the push's spares; a log's length is probed
+> with one key. Both tests pass: the edit 9,774 B at the 91,200 B manifest (11,059 B before either regression), the
+> cached base 11,851 B a revision (14,007 B before).
+> The owner spins before it parks (2026-11-25, w-hg; main's ruling on the 57k split at 44db3dc17, release: the clone
+> 225.7 s, 812,896 requests waiting 167.27 s, the owner's wake 144.82 s of it, 86.6%, about 178 µs a request; serve
+> 7.4%, back 4.9%, behind 0.8%, disk 0.3%): waiting for work, it polls its queue for the gap it has learned (RFC 6298's
+> smoothed mean and four mean deviations), at most the machine's measured wake (`spin_before_park_ns`), then parks.
+> Counted `vcs_store.hg_owner_spin_hits`, `_parks`, `_spin_ns`. Held by `back_to_back_reads_are_met_spinning_not_parked`
+> (64 reads back to back: with no spin 64 parks, the red; with a 2 ms cap 61 met spinning, 3 parked while the window was
+> learned). Main's 57k split at b4aa00ef8 (release, load ~34) showed no spin: 461,484 parks, 0 hits, because the
+> measurement's daemon (`crates/server/tests/common/hg.rs`) started its owner with a cap of 0; a daemon takes the
+> profile's (9,385 ns on the MacBook at load 27, `slates profile --quick`), and the fixture now does too. Main's split
+> with the real cap at 7a9cb385e: asks 12.7 ms apart, a park's wake 1.36 ms; 52 met spinning, 3,237 parked. Main's ruling
+> then: rent or buy, never a cap. Since (w-hg): the owner learns what a park's wake costs it where it runs (`Wake`: from
+> the later of a request's send and the park to its taking, gain 1/8, seeded by the profile's wake), and spins, at most
+> that wake, only where the next gap is predicted within it; else it parks at once. Held by
+> `reads_further_apart_than_a_wake_park_at_once` (16 reads 20 ms apart, the wake seeded at 2 ms: every read parked,
+> none spun; red under the capped rule: 40.56 ms spun, none met), and over fixed histories by `owner/tests.rs`
+> (`a_gap_predicted_past_the_wake_parks_at_once`, red under the capped rule; within the wake spun for at most it; a wake
+> cheaper than the gap parks; the learned wake displaces the seed; a burst after an idle gap spun again). Back to back the
+> owner spins where its asker's gap is within the wake (64 of 64 on the MacBook at load 30, five runs of eight) and parks
+> where the asker is descheduled as long as a wake (the rest): the machine decides, so that test holds the count and the
+> parts' sum alone. Found on the way: a gap learned to the request's taking holds the wake itself, so one park kept the
+> owner parked for good; the gap is learned to the request's send, and the owner's start is never one. Owed: the 57k split under the rule (main's); the request count (3,387 at
+> 7a9cb385e) with w-perf.
+> A stream's turns about 100 ms apart, near the daemon's heartbeat (main's hg leg at 608930048: 164 turns in about 15 s
+> of an 18 s stream past its compression and store waits): the gap from a reply run's yield to the connection's next poll
+> is counted where a stream's turns yield (2026-11-25, w-hg: `vcs_http.reply_yields`, `reply_yield_gap_ns`,
+> `_most_ns`). Since a0afa2370 it had been counted at a request body run's yield, which a stream, a GET, never takes, so
+> no measurement showed it. Held by `a_streamed_answers_reply_runs_count_their_yield_to_the_next_poll` (red with the
+> count at the body's yield: none). In process (debug, this MacBook, load about 30): 4 yields over 4 turns, 37 µs of gaps,
+> the longest 26 µs, so the yield is not what paces a turn there. Owed: the 57k's figures with it (main's), then what
+> lies between its turns by the counters beside it (`hg_stream_span_ns` against turns, store waits and writes).
+> An hg-over-SSH clone's session judged wedged at its first poll (main's watchdog A/B at a95b34dfa, 12 burners, load
+> about 54: 1,023 ms with no CPU progress, never runnable, in `a_mercurial_clone_larger_than_a_requests_room_is_answered_
+> over_ssh`'s task). That test's loop stepped its command without yielding, where the daemon's session yields after
+> every step (`vcs_ssh`'s `step`); it now yields too (2026-11-25, w-hg). Each SSH hg serving step is counted with its
+> thread CPU (`vcs_store.hg_ssh_steps`, `_step_most_cpu_ns`). Held by `a_clone_over_ssh_under_burners_holds_its_shard_a_
+> step_a_poll` (two spinners a core in process; the task's polls numbered and timed: no two steps in one poll; red with
+> the yield removed, 2 steps sharing one). Measured: the first poll 0.3 ms of CPU (2.1 ms cold), its wall time its CPU,
+> so the A/B's second was the thread blocked in the kernel (a cold page-in of the store's windows on that hour's
+> near-full disk is the likeliest, not shown), not the session's work. w-git's `an_ssh_clone_past_many_windows_is_
+> answered_whole` and `a_rekey_during_a_blocked_write_sends_no_byte_twice` run through the production edge and its
+> yields, so not this cause. Owed: the blocked first poll's call, if the A/B meets it again (the watchdog's log names
+> the poll, not the call).
+> Two hg-over-SSH clones through the production edge read the whole 41,998,230-byte answer and exit-status 0 but missed
+> the session's end (`(Some(0), false)`, overdue 2, at load 39 to 45 in a whole run of the lib; main's order of
+> 2026-11-25, moved from w-git): `an_ssh_clone_past_many_windows_is_answered_whole` and `a_rekey_during_a_blocked_write_
+> sends_no_byte_twice`. The client calls the session ended when the server ends the connection within its patience
+> (four liveness windows) after the client's close. Not reproduced (w-hg, the MacBook): 6 rounds of the two alone and 4
+> of the whole `vcs_ssh` filter, each beside two spinning threads a core in process, load up to 131: every run saw
+> exit-status, EOF and close in order (`[94, 98, 96, 97]`) and the connection's end 3 µs to 47 ms after the close.
+> Since, a failure names which end it missed: the channel messages' order and the wait for the connection's end after
+> the close (`Adjusted::ending` in `vcs_ssh/tests/hg.rs`). Owed: the next red's line (main's whole runs).
+> A push's manifest chain read a stack frame a delta (2026-11-25, w-hg; main's order: a 2,000-changeset push overflowed
+> a debug shard's 2 MiB stack in `hg_clone_store_wait`): `chain_read` made the text level by level, each delta's
+> patching reading the level below, so a read of a line no delta touched recursed through every delta to the whole text,
+> its depth the chain's links (bounded by bytes, never by links). Since, the chain's deltas are folded once, lowest first,
+> into one list of pieces over the text (`mpatch`'s fold), each a range of the whole text or of a delta's bytes, on the
+> heap in the chain's room: nothing recurses, and a read is a search and copies. Held by
+> `a_deep_chain_is_read_on_a_shards_stack` (10,000 one-line deltas over a 1,000-line text read in pieces of 1 to 4,096
+> bytes, in a re-invoked child on a thread of a shard's 2 MiB: red, the child aborted on the overflow; now the text the
+> deltas make). The 2,000-changeset measurement now runs on 2 MiB stacks (46.6 s, 87.8 s at 8 MiB before). Swept: no
+> other recursion in `slates-hg` or `slates-store` follows the data's depth (`render::next_log` recurses at most twice);
+> elsewhere git's `reach` recurses by its index's levels, svn's `children` by its tree's height, vcs's merge sort to lg k,
+> and svn's ra_svn items by a nesting depth its parser bounds (`Bounds::depth`).
+> The hg-over-SSH clone tests' fixture held its shard through the store's commit (main's 8a burner loop at 228d0dc97,
+> load about 50: exit 4 in 3 of 6 rounds and a fourth wedge, each `vcs_ssh/tests/hg.rs:1448` at its poll 1, 1,084 to
+> 1,156 ms with no CPU progress and never runnable). `one_file_history` landed its push inside an observation through
+> `test_store::land_blocking`, which joins a thread waiting on the owner's commit, so the shard's thread sat blocked
+> through an fsync (one landing served in 3.4 s at load about 45 in a run of the measurement). Since (w-hg), the fixture
+> pushes from a task on the shard through `hg_push::unbundle`, which awaits the store's landing, as a client's push does.
+> The fold of 459c07141 is not on this path (a one-changeset push reads no chain). No red reproduces a slow fsync on
+> demand; main's loop is the check.
+> The 57k clone's store asks and turns doubled at 459c07141 against the morning (2,508 and 1,326 against 1,140 and 669)
+> with every manifest path the same (main's table). A fetch's read-ahead and a text's slices are sized by the shard's
+> step bytes, half its step quantum at the memcpy rate, the quantum its live wake estimate, so asks grow as the shard's
+> measured wake shrinks; turns follow asks (a turn ends at an ask; two asks a turn in both runs). Now counted: each ask's
+> step bytes (`vcs_store.hg_store_ask_step_bytes`, its mean over the asks printed by `hg_clone_store_wait`; 34,829 bytes
+> over the 2,000-changeset history in debug), and the owner logs each request whose service passes twice the longest
+> it logged before, by kind and parts (`slates-store: the owner's longest service yet`), so a run's slowest request names
+> itself (the table's 863 ms one was unnamed; a landing of 3.4 s logged in a debug measurement). Owed: the 57k figures
+> with them (main's).
+> Instrumented (2026-11-25, w-hg; main's order: the 57k clone at 15b4f1061 waited 121.35 s on 6,232 store asks, about
+> 19 ms each, of its 165.8 s): each request of the store's owner splits its wait into parts that sum to it to the
+> nanosecond (`slates_store::owner`'s `Served` and `AskWaits`; a store test holds the sum), counted for a fetch's reads
+> as `vcs_store.hg_owner_{requests,total_ns,behind_ns,wake_ns,serve_ns,disk_ns,back_ns,most_ns}`. In-process (debug,
+> a 2,000-changeset `debugbuilddag` history, this MacBook, `hg_clone_store_wait`): the clone 17.2 s, its store wait
+> 5.77 s over 4,015 requests: the owner's wake from its blocking receive 85.5% (about 1.2 ms a request), its service
+> 12.2%, the hop back 1.8%, its log reads 0.4%, queued behind other work 0.1%. Owed: the 57k clone's split on a release
+> build (main's), then the cut it names (the owner spinning before it parks over a measured inter-arrival, or a fetch
+> keeping its next ask in flight).
+> Found by main's round at 15b4f1061 and cut (2026-11-25, w-perf): with that request hg's 57k clone peaked at 10,416
+> MiB and held 10,013 MiB after it (2ed3eb139: 5.7-6.0 GB), 165.8 s; the status after it named 4,792 mapped blocks of
+> about a chunk each still live (5.07 GB mapped, 4.09 GB resident). The owner read each text of the batch once at its
+> start and took it whole, so the text cache took a text longer than a piece (a manifest, 100-250 KB) for a walk's first
+> piece and kept it in flight, its bound grown by the text, up to the owner's room for waiting reads (`clients_per_shard`
+> x shards) and never back. `slates_store::Store::text_whole` reads a text whole as its walk's end, and the owner's batch
+> reads through it (`a_text_read_whole_leaves_no_walk_in_flight`: red, the bound 6,291,456 bytes for 24 texts of 197,608
+> read whole against one chunk and a text, 1,246,184; now 1,048,576). The cache's chunks churned: each a fresh mapping
+> of the allocator's floor, faulted in and unmapped as the oldest went (hg's 57k push mapped 4.5 GB of them, 80.9% of
+> its mapped churn; a fresh 1 MiB chunk 240 us against 85 us kept). Now the chunk the room was made from is laid again
+> when it is an ordinary one of the length wanted, held for no longer than that call so the bound holds
+> (`TextCache::chunks_mapped`; `a_cache_lays_its_next_chunk_in_the_one_it_gives_back`: red, 7 chunks mapped fresh for
+> 400 texts through a two-chunk cache; now 2). A text the owner answers in slices is assembled in the asker's buffer,
+> handed to the owner and back a request, no slice a buffer of its own (`StoreHandle::text_slice_into`; hg's 57k clone
+> allocated 6.2 GB in those answers, 15.3% of its system churn; `owner_slices_heap`: red, 331,464 bytes allocated for a
+> 307,200-byte text read in 64 KiB slices; now 24,264). After the push at e51d998bf the cache's chunks held 32.0 MB
+> live (`texts.rs:708`), the same bytes through the clone, and nothing reported why: a memory status now names the
+> owner's text cache as the owner took the shard's last read (`mem.gauge.store.text_cache_reserved_bytes`,
+> `_bound_bytes`, `_walks`, `_walk_bytes`; `owner::text_cache_seen`, carried on each read's timing). The lead,
+> shown by `the_owners_text_cache_is_seen_by_its_asker_and_a_read_left_partway_holds_its_bound`: a read left part-way
+> stays a walk in flight and holds the bound (3 reads of 300 KB left: 3 walks, 921,600 bytes walked, bound 2 MiB) until
+> it ends or more walks than the owner's room evict it. Main's 57k reruns read the gauges: reserved and bound 1 MiB,
+> walks 0, so no walk held it. Main's rerun at c207c9f81, with symbols, named the holder: 35,951,082 bytes live under
+> `make_chain`'s keep (`texts.rs:1607`) and 10,827,585 in the texts map's growth, the same after the push, at the
+> clone's peak and as it ended. It was the cache's index. Its bound counted the texts' bytes alone, so a chunk took as
+> many tiny texts as fit, and every read of a text in an older chunk added an order entry until that chunk went; the map
+> and the queue kept the capacity they grew to. Fixed (w-perf, 2026-11-27): each text laid costs its chunk an index
+> entry's bytes beside its own (`INDEX_ENTRY_BYTES`, derived from the entries' types), so a chunk of tiny texts fills
+> and goes with its entries; the index shrinks to a doubling past what it holds when it stands two doublings past it
+> (`INDEX_SLACK`); and its bytes are a gauge (`mem.gauge.store.text_cache_index_bytes`). Red:
+> `a_cache_of_tiny_texts_holds_its_index_within_its_bound`, 100,000 texts of 8 B read twice through an owner's cache:
+> the live heap grew 12,304,632 bytes against its 1 MiB bound; now 131,872 (index 46,016). OWED: main's next 57k run for
+> the after. Main's ruling (b) (a walk ended by its reader's handle as it drops) stays owed on its own. The clone's scans of
+> the store's rows (hg's 57k at 35b155312: 2.08 GB of 3.72, `reserve` under mantle's `scan_inner`, 55.8%) laid each page
+> in buffers their caller made afresh, and an ask by tool id kept a set of the asks, a map of the found and two copies
+> of each row's id: the store now keeps one scan's buffers (`Store::scan_rows`), and the ask writes each version into
+> its answer as a page's rows pass its sorted asks, no map and no copy; mantle itself unchanged, its scan reusing
+> what its caller lends (`an_ask_by_tool_id_scans_into_the_stores_own_buffers`: an ask of 2,000 versions allocated
+> 1,406,209 bytes, 5.2 times its answer; now 305,865, the answer's 272,000 and its order). The batch itself was sized by the fetch's room
+> (`LogTexts::ask_batch`, gigabytes at 57k) and copied text by text on the owner: the status's other 5.25 GB is the
+> system allocator's, reserved and not in use (5.41 GB reserved, 157 MB in use), and an in-process clone of 2,000
+> changesets peaked at 111.6 MB of live heap, 83% the batch's copies (`crates/server/tests/hg_fetch_heap.rs`). Cut
+> (main's ruling of 2026-11-25, w-perf): a want of texts holds at most a step's copy budget
+> (`slates_hg::serve::getbundle::Store::text_bytes_a_step`, the daemon's `copy_slice_bytes`: memcpy rate x step quantum
+> x the copy share, 94,797 B on main's bench), one text at least; the owner copies at most that a request, a text past it
+> in slices across requests (`StoreHandle::text_slice`, `Store::text_slice`, its read's reach told to the text cache so
+> the slice that reaches the text's end ends its walk). Counted `vcs_store.hg_text_copied_most_bytes` (the most one
+> request copied). Reds: `a_fetchs_wants_of_let_go_texts_hold_a_steps_bytes` (a clone of `divergent` walked by its
+> links: two wants of three texts, 236 and 215 B, against a 172 B step; now four of at most 152 B),
+> `a_text_past_a_step_is_copied_a_step_a_request` (one request copying 11,290 B against a 1,024 B step; now 12 of at
+> most 1,024), and `a_text_read_in_slices_past_a_piece_leaves_no_walk_in_flight` (a slice's reach taken for a piece's:
+> bound 6,291,456 B; now 1,048,576). The request count is what the rule makes: about one a manifest at 57k (about
+> 57,000; 3,062 before, over 100,000 before 9a5587e78), main's to measure. A replay's base asks (recovery's and the
+> rebuild's, `hg_view::answer_wants_over`) are held to the same rule, each caller naming its replaying shard's step, and
+> counted alike (`vcs_store.hg_text_requests`, `vcs_store.hg_text_copied_most_bytes`); red
+> `a_replays_ask_past_a_step_is_copied_a_step_a_request` (one request copying 10,990 B against a 1,024 B step; now 11
+> of at most 1,024). The step bounds a request's copy, not what the shard holds: a want past it is one text, held whole
+> as the changegroup sends it. A sliced read that stops before its text's end (past the want's room, or the owner's
+> refusal) leaves that text's walk in flight in the owner's cache until its walks past `reads` push it out: bounded,
+> the shape 7c0ea35a1 closed for every read (w-hg's review). Owed: the 418 GB of fresh pages
+> `mem.large.returned_bytes` counted by the 15b4f1061 clone's end, split between push and clone.
+> Found by main's interop bench at ed71ac0be and closed (2026-11-24): after P5, `hg clone` of hg's 57k history ran past
+> 13.5 minutes (stock 7.2: 42.4 s; round 2 before P5: 10.1 s). A clone's changelog and manifest texts, let go once
+> landed, were asked of the changeset store one at a time, a row and then its text, and the store answered a row by
+> scanning the log's tool id rows from the prefix's first in pages as large as the ask: one row a page up to the node,
+> half the log a text, a clone quadratic in its history. `slates_store::Store::texts_by_tools` now begins each scan at
+> the next asked id not yet passed (a lone ask reads at its own key; a whole log's ask is still one scan), and the fetch
+> asks a unit's text with the next units' in one batch within its room (`serve::getbundle`'s `LogTexts::ask_batch`).
+> Held by `a_lone_version_asked_by_tool_id_is_read_at_its_own_key` (store: 200 engine reads for a lone ask, now 1) and
+> P5's daemon-edge test (a clone of a 7-changeset line: 30 store asks, now 6). Owed: the bookmark and branch walks
+> still ask one text at a time (cheap since the store's fix); main's hg leg of the interop bench re-measures the clone.
+> C1 (2), first piece BUILT (main's order of 2026-11-24 16:10; main's r618 reading: a long revision rebuilt into one
+> buffer, the 57k intake's pending steps 51% of its time): a push's file revision is taken a window a step and never
+> whole. Its text is made from its delta over its base by `delta::Patching`, the base read in ranges (`delta::BaseRead`)
+> from the fork's row: its metadata block framed before its bytes, read through the content store's windows
+> (`ContentStore::run_at`), the push's own earlier revisions among them. A landed base whose windows were let go is asked
+> of the changeset store, brought back (`push::held::bring_back_file`) and read the same way. Each window made is hashed
+> into the node's check and the identity, its metadata block read off its front, and its bytes put through the streamed
+> put; the base's identity is the text kept last's, else hashed a window a step (`push::intake`'s `patched`). It
+> replaces rulings (b1) and (b2) for files: the chain rebuild from the push's own deltas, the push's cache of its own
+> texts and the file text kept last are gone. Held by
+> `a_long_revision_is_rebuilt_holding_no_more_than_two_windows_of_text` (a new `Intaken::most_text_held`; a 3.5-window
+> file and a delta at a 4 KiB window: red 43,025 bytes held at once, now at most 8,192),
+> `a_file_delta_base_before_the_last_text_is_read_from_the_forks_rows` (nothing rebuilt or asked; a let-go base asked
+> once) and `a_delta_patched_a_slice_at_a_time_makes_the_same_text` (`Patching` against `apply`, every fill size and
+> refusal). Owed: the manifests a window at a time (kept as a delta against the one before, `Taker::last`, and
+> `read_of` parsing every entry), then the changesets; a let-go base's answer still arrives from the store whole, held
+> for the step that brings it back; and the base's identity hashed by reading the base a second time.
+> R, the import's peak (w-perf, 2026-11-24, main's order of 15:21). Measured at 15e739357, Mercurial's own history
+> (57,036 changesets) imported on an in-process daemon (`hg_import_memory`, ignored, run by name with
+> `SLATES_HG_IMPORT_SOURCE`): peak RSS 1,076,144 KiB, from D's 5.73 GB. Named by the per-shard gauges: the content
+> object's high-water, set by one segment's file texts held whole until it landed (744 MB used before the first file
+> segment's cut, 628 MB let go at its landing). A segment was cut by its changegroup's bytes alone (`segment_bytes`, 2
+> MiB here), and a text runs to hundreds of times its delta. Now it is cut too once the whole file texts it keeps reach
+> the same bound (`Emitter::due`), counted `vcs_store.hg_import.segments_cut_by_texts` apart from `_by_bytes`
+> (0d05da26e). Main's 57k rerun at it: 2,087 segments (2,062 by texts), peak sampled 361,024 KiB; at 1227afcb1 the
+> landings' own wait was 20.3 s, about 18 % of the import (`segment_land_wait_ns`, 9.7 ms a landing), each awaited
+> before the next turn. Since then a segment's landing runs beside the next turns (`hg_import::step`, one in flight,
+> the next handed over once it answered, landings in order, texts let go on each one's own durable answer), counted
+> `segments_landed_overlapped` and the wait held against `segment_land_ns`. Derived bound: two segments' file texts,
+> the one in flight and the one being written, each under the bound plus the text that crosses it: under four times
+> the bound. Held by `an_imports_file_texts_held_between_landings_are_bounded_by_its_segment` on the production step
+> (red: 46,162,339 bytes held after one turn, 8,950 at the end, a 2 MiB bound; then no landing overlapped). Since
+> 2026-11-27 (w-interop, main's ruling (a')) a landing also counts as overlapped where the store's owner sent its
+> answer before the import's hand-over began, by the owner's own stamp (`slates_store::owner::Landed::sent_ns`). At a
+> 4 KiB page the bound is 512 KiB, every turn cuts a segment, and no yield follows the turn a landing ends in, so on
+> diag CI 9's Windows lanes 0 of 67 counted though each landing's answer was sent 0.5 to 3.9 ms into a 49 ms turn
+> (`docs/bugs/2026-11-27-an-imports-landings-overlapped-unseen-where-every-turn-cuts-a-segment.md`; the test now runs
+> at 4 KiB too). Owed:
+> main's interleaved A/B of 0d05da26e^, 1227afcb1 and the pipelined landing over the 57k; the
+> changelog's and manifests' texts held until the import lands (about 90 MB of the 57k's), w-hg's after C1 (2)'s
+> manifest piece (the import's manifest keep reads the previous text in its step, with no ask between turns).
 > - a clone's file revisions served from the Texts rows.
 > **A-767 (2026-11-20, w-store; Ada's storage and changeset rulings).** DESIGNED: one unit, the changeset; RAM holds
 > the change in flight and a learned cache; history an append-only changeset log on each holder's disk under the
@@ -1365,11 +2861,56 @@
 > the held verdict's preview, its changeset homed and landed, then recorded version 5 with its version in one step
 > (`t_c5b_p3_…`; counter `vcs_commits.made_landed`); a kill between the landing and the step recovers to before and the
 > retry lands once (`t_c5b_p3_a_kill_…`). Part 2 BUILT (A-824): every made commit lands, version 2 is written by no path and
-> refused `Retired` at replay with version 1; a made commit's map is put a slice a turn over the preview. Owed (w-git):
-> the replay reading the pack a piece at
-> a time through `StorePacks` rather than whole; the push's pack held twice in RAM until it lands (its own
-> buffer and the content store's windows); a node whose store lacks a record's changeset reading its names from their
-> region homes, held by a test of its own (the rebuild test now reads the node's store).
+> refused `Retired` at replay with version 1; a made commit's map is put a slice a turn over the preview. The replay
+> reading the pack a piece at a time through `StorePacks` BUILT (w-git, 2026-11-26, C2 of the close list): where the
+> content store does not hold it whole, a replay's turn reads its pack from the store's pieces (`vcs_store::ReplayPack`,
+> held within `replay_pack_bound`, the pieces covering a turn's chunk and one), a piece it lacks ending the turn
+> wanting it, filled off the step by its recovery's or rebuild's loop; the staging puts what lands as a live push's
+> does, and the record's hold on a pack named only then is taken once put. Red:
+> `t_c2_a_restarts_replay_reads_its_records_pack_a_piece_at_a_time_within_its_bound` (524,574 B held at once, the
+> whole pack, against a bound of 131,072; now 131,072); a rebuild cancelled between two pieces names no pack and the
+> next reads it back byte for byte (`t_c2_a_rebuild_cancelled_between_two_pieces_…`). The push's pack held once BUILT
+> (w-git, 2026-11-26, C3 (b), main's ruling: content once on arrival): a push puts its pack in the content store a piece
+> at a time as the client sends it (`Push::extend_pack`, the store's `Writing`, readable while under way:
+> `ContentStore::writing_piece`), its judge, its rows' CRC and raw lengths and its staging reading the entries where
+> they lie there, the staging finishing the put; `Push.pack: Vec<u8>` is gone, and a push refused before its staging
+> gives the put back, naming nothing. Its read cache's budget is widened within what the shard grants
+> (`Push::widen_reading`: `Recent::budget_keeping` of its deepest chain and one times its longest object, asked of
+> `Store::admittable`; counted `git_push.read_cache_widened`, `_refused`, `_budget_most`), never the pack's length. Red:
+> `git_push::tests::a_pushs_pack_is_put_as_it_arrives_its_buffer_a_window_and_its_cache_its_chains` (a 2,213,177-byte
+> pack: the push held at most 262,143 B, within its window, `git_push.pack_buffer_most`, and its cache's budget 87,382
+> B; with the old shape both the pack's length);
+> `a_pushs_read_cache_is_widened_within_its_grant_and_reads_past_it_whole` (git crate: a one-byte grant refused, the
+> budget as it was, every object read back whole). C5's resident reader is now paired (`git_interop::resident_of`: macOS
+> `phys_footprint`, `proc_pid_rusage`; Linux `ps`'s RSS). **b2 IN FLIGHT (w-git, main's order of 2026-11-26, the next
+> piece):** the homing and the landing still carry the pack as whole buffers, `SealedPush::pack_to_home`'s copy into
+> `Carry::Home(bytes, owner)` and `git_push::landing_of`'s parts built from the homed bytes, each a whole-pack copy that
+> grows with the push (main's reading: the likely reason C5's peak, 551.6 MiB, sits far above its after-push figure).
+> b2a BUILT (w-git, 2026-11-26): the pack is homed as `homes::HomeSource::Held`, its identity and length in the content
+> store it was put in; this node's keep, where the origin is its home shard, is a hold by identity
+> (`homes::keep_held_for_region`), no bytes; its bytes read once, and only for another home shard or a remote home
+> (counted `git_push.carry_buffer_most`); the landing read it once for its `Payload` then (`git_push.land_buffer_most`,
+> the copy b2b took out). Red: the one-shard push of a 2,213,177-byte pack in `a_pushs_pack_is_put_as_it_arrives_…`: the
+> homing held 0 B of it, 4,426,354 B (two copies) in the old shape. b2b BUILT (w-git, 2026-11-26): git's changeset lands
+> through the store's sliced landing (`git_push::landed_in_pieces`: `StoreHandle::begin`, its `Names` and then its
+> `Payload` a piece at a time, `PIECE_BYTES` each, read from the origin's content store into one buffer each part hands
+> back, then the commit), counted `git_push.land_buffer_most` (red: a 2,213,177-byte pack's landing held its whole
+> length at 0f3e49ab9, now within one piece). One landing path in the store (CLAUDE.md §2 item 7): `Store::land` is the
+> sliced landing's own steps (`open_landing`, each section's pieces, `commit_landing`), a whole landing every piece at
+> once, where it was a second append through `ChangesetLog::begin` with its rows applied inline; each payload is named
+> by the identity its pieces hashed to as they were written, so the commit reads none back. Oracle
+> (`crates/store/tests/store.rs`): `a_changeset_landed_in_pieces_is_the_changeset_landed_whole_byte_for_byte` (pieces of
+> 997 B and of `PIECE_BYTES`, the same log bytes and rows),
+> `a_landing_crashed_at_each_piece_recovers_to_the_changeset_before_and_lands_again_whole` (a crash after every count of
+> pieces: the changeset before alone, then landed again to the reference's log). The C5 test prints the daemon's gauges
+> beside its resident figure at each settled point, and since d350346f5 the bytes it holds by them (`held_of`: the
+> live heap, the mapped blocks, each shard's stored windows, no overlap), judged in the landed let-go's flip by
+> `2N + O × R + W` (O the push's objects, R a row's held cost from the index's own layout; main's ruling B of
+> 2026-11-26), the resident bound until then. Owed: the names' rows still one buffer per landing (about 40 B an
+> object); and the Mac's footprint and Linux's RSS readings after b2b (main's). Unmeasured, owed (w-git) once a fleet
+> RSS round measures it: `put_remote` ships the whole pack in one buffer to each remote home (f ≥ 1); another shard of
+> this node as the pack's home is handed its bytes too. Owed (w-git): a node whose store lacks a record's changeset
+> reading its names from their region homes, held by a test of its own (the rebuild test now reads the node's store).
 > OPEN (goal 93, w-git; w-sessionlog's reduction 2026-11-21): a whole clone of git/git with 506 tags or more is aborted
 > "possible repository corruption on the remote side". The repository's encoding never finishes (its first version,
 > master's whole history, begun and never kept; each tag's first version is encoded over everything it reaches, so the
@@ -1479,6 +3020,44 @@
 > `vcs_http.git.push_refused_after_body`; one wording for both edges (`git_push::words`, the SSH site's). Red 2 of 2 on
 > 94ff89fe5 (`vcs_http::git::receive::tests`, the body's end failed, nothing answered), green 2 of 2. Owed: a refusal
 > while the body is still read still cuts the connection, as git's `http-backend` does when receive-pack dies mid-body.
+> Gate 4's push 0 (run 45363070862, `v3_takeover`'s first debug run, 2026-11-24): stock git's push to a repository
+> created a moment before was answered `200` and an empty chunked body, git saying "unexpected disconnect while reading
+> sideband packet", the edge counting it completed and logging nothing. The receive exchange answers a request whose
+> bytes never reached it so: read as cut short before its first command (`Truncated` at 0), its refusal had no
+> side-band and no command to give words to, so nothing was written. GUARDED (w-git, 2026-11-24): such a reply is failed,
+> counted `vcs_http.git.push_ended_empty` and logged with the bytes read, and every refusal after the body is logged with
+> its cause (`a_push_whose_request_never_arrived_is_failed_never_answered_with_an_empty_body`, red then green; the probe
+> of a flush alone still answered with nothing). Gate 5 (run 45386968890) named it: the body arrived whole (385 bytes),
+> the push was refused `Unlanded` while it was answered, and the log said "side-band false" though git asked it: the
+> session lets its request go once the push is checked and taken, and side-band was read from it. FIXED (w-git,
+> 2026-11-24): the push keeps what its request asked (`ReceivePack::side_band`), so such a refusal goes on band 3
+> (`a_push_refused_while_answered_is_still_answered_on_band_three`, red at the shard fenced for the third lend after
+> the body: "side-band false", failed empty; green after); and `Unlanded` names where it fell short
+> (`git_push::Unlanded`: names not put, homing untaken, pack not held, homed short of f + 1, no landing, landing
+> untaken, store refused), in the log and in the client's words. NAMED (gates 7 to 9): `HomedShort`, a remote home
+> answering `Refused(NotAHome)` 0.83-1.89 ms in, right after formation, its installed configuration behind the sender's;
+> FIXED by w-shared's A-902 (d48863ddb: the put carries the sender's configuration version, and a home behind it waits
+> for its own install within the put's budget).
+>
+> A git push of many new refs makes every new green in one landing step only under `atomic`, MEASURED (w-git,
+> 2026-11-24, main's order of 15:06; corrected the same day). A git create is P2's deferred one
+> (`BranchChange::CreateDeferred`: made by identity and owing its push, none of the secure, judge, hold and commit that
+> cost Mercurial's 452 heads 3.5 s), and a push without `atomic` appends each ref in an entry of its own, so git/git's
+> ~1,027 new refs, pushed as stock git pushes them, are ~1,027 small steps, never one
+> (`a_push_of_new_refs_counts_the_creates_its_landing_step_made_and_the_steps_time`: five new tags, one create the most
+> a step made; with `atomic`, five in one step). Counted from now (`repository.push.landing_step_creates_most`, the
+> creates a landing step made itself; `repository.push.landing_step_ns_most`, its time). OWED only for an `atomic` push
+> of many refs, should those counters show its step past the quantum: w-hg's prepared-creates seam
+> (`repository/push.rs`, `PreparedCreates`, fda5613a1), its plan taught deferred creates.
+>
+> One push's reading spread over several shards, NOT IN THE DESIGN (for Ada; w-git, 2026-11-24, main's order of 09:50):
+> stock git's `index-pack` resolves one pack's deltas over threads; slates reads one push on one shard. §4.17.1 item 2
+> ("one repository's greens serialize on its owner shard") and §4.17.5 "Giant repositories" ("An intake's decoding,
+> hashing and checks run on the shard its connection arrived at ... so one hot repository uses every core") spread many
+> pushes, never one. Measured on the big Studio over git/git, best of 5 (main's git legs): r870 at 21b8b5311, slates
+> 80.872 s against stock 10.797 s; r940 at 0ebf10cf4 (one SHA-1 an object, not two), slates 69.016 s against 10.815 s,
+> its time one SHA-1, one BLAKE3 and zlib an object on one shard. Intake off the owner (§4.17.5 piece 5) is A-905,
+> w-shared's, and moves a push's reading off the owner, not across shards.
 > Layer 2 OPEN (main's order 01:56 PST, before C5 2b piece 3): the cause of that push's refusal, measured on Studio-2
 > at 94ff89fe5 by a diagnostic build: the pack's checks (`unbegun/checking`) asked 485,230,824 bytes in one charge with
 > 300,809,433 left. The charge is the connectivity walk's edge table (`receive::connect`'s `begin_edges`: a `usize` an
@@ -1553,6 +3132,11 @@
 > A-534, A-575, A-581; UI goal 91; owners g261 git, g291 Mercurial, g292 Subversion; the object store g083).**
 > **A-645 (Ada, 2026-11-19): agentic Meta scale, held to Scion.** Derived data as one mechanism, part 1 BUILT (A-647, g302, 2026-11-19): `slates-vcs`'s `derived` module (a type a pure function of a version's change and its parents' values; values kept as content under (type, version) in an index whose rows never change, `Identical` or `Diverged`; eager or lazy by the type's declaration; a fill walking up to the nearest kept ancestors and deriving down a unit a step, its waiting versions charged to the budget; typed refusals; `Form::Derived` nodes that hold and free what they name) and its first type, a version's map of paths to contents (one hash array mapped trie a directory, the shape the names' alone, derived by path copying through the change's directories); its oracle holds every value to the map built from scratch and counts each derivation's directories against the change's (`cargo test --locked -p slates-vcs --lib`, 45 of 45, Mac Studio). Part 2 BUILT (A-647): A-614's D(k) and reached sets are a type (`slates-git`'s `store::ReachSets`), each version recording the version its set was remade from; over A-614's generated histories every derived value is the store's own sets and the value it kept, and each derivation walks what its admission walked (`slates-git --lib` 446 of 446). Part 3 BUILT (A-647 part 3, g302, 2026-11-19): the git store keeps each version's two sets as its value alone, put as it commits and held by the version's record, and serves every version's D(k) and reached set from it (an older version's reached set too), the chains' copies dropped; a value names its sets' bytes as an object of any length (format 2), so a set of more runs than one window holds is kept (macOS arm64, Mac Studio, slates-git's store-building modules 185 of 185, slates-server's `vcs_store` 13 and its git service and pushes 14; red first, 5 of 86 failing). Part 4 BUILT (A-647 part 4, g294 from g302's draft, 2026-11-19): each of a version's sets a tree of derived nodes over fixed blocks of positions shaped by the store's window (format 3), so a version's value adds only the nodes on the paths to the blocks its D(k) touches, never its reached set again; over 801 versions of a ref pushed by turns and then merged with 400 older roots in a 256-byte window, the most a version added fell from 7,740 bytes (format 2) to 938 against its bound of 4,352, and 1,077,340 bytes in all to 378,007 (macOS arm64, Mac Studio: red 6 of 7; green slates-git's store-building modules 208 of 208, slates-server's `vcs_store`, git services and pushes 46 of 46, and 52 of 52 as it landed over main 5206419b). Queries by API, part 1 BUILT (A-666, g302, 2026-11-19): `slates-vcs`'s `derived::ancestry`, a type whose value holds Mononoke's commit-graph fields (generation, first-parent and skip-tree skew jumps by Myers' rule, run bottom, skip-tree parent: a dominator), and is-ancestor, the merge bases (git's `--all` set) and bisect's midpoint answered from the values, logarithmic along runs and linear only in the merges a question opens; held to a naive walk over generated histories, to Myers' bound and to the immediate dominator (`research/ancestry-queries.md`). Part 2 BUILT (A-666 part 2, g302, 2026-11-19): `slates-vcs`'s `derived::history`, a type whose value names a version's path map and a history tree of each path's node (Mononoke's unodes), a path keeping the node of the first parent it is TREESAME to (git's default mode exactly; a directory compared by its files, a removal a node), renames and copies as the works recorded them (`PathSources`; a copy from an older version read through `DerivedType::inputs`), and `log <path>` and `--follow` reading at most one node more than the versions they list; held to git's walk over generated histories (`research/path-history.md`; Windows x86_64, jupiter, 65 of 65; the macOS run owed). Part 3 BUILT (A-666 part 3, g302, 2026-11-19): `slates-vcs`'s `derived::blame`, a type whose value keeps each file's blame (runs of lines, each naming its introducing version, the file's path there and its first line there), kept from the first parent whose file holds the same content, else made from the parents' blames, the recorded rename's or copy's source, and one diff with each (Myers' linear-space diff), never a diff of the history; a line both parents of a merge changed attributed by the merge's recorded content (D-27); a question reads the path's trie nodes and the file's spans; held to blame recomputed by replaying every version, each derivation's lines read to the replay's (`research/path-history.md` §6; Windows x86_64, jupiter, 75 of 75; the macOS run owed). OWED: A-553's and A-588's stores as types; the server's use of it; dropping values no version needs; releases and large derivations sliced; merges computed anywhere and committed by position (BUILT, A-658 parts 1 and 2, g305, 2026-11-19: `Green::compute` and `Green::rebase` pure over the versions a work is judged over, a `Computed` holding nothing of the green that computed it and naming its head, typed refusals `BaseUnavailable`/`BaseAhead`, a base past the owner's head no longer judged as if at the head; the owner's `Green::judge_computed` taking a computed verdict by position, judging again only the units whose paths the change index names since or that read the links naming a file one of whose links changed since (A-669, A-670), a content edit from where its ops stood, typed refusals `OtherWork`/`Ahead`/`NotRecorded`, the counter `judged_again`; part 3a BUILT (2026-11-19, g305): a computed verdict's wire form, `Computed::encode` and the owner's `Green::computed_from` against the increment it judged (effects as chain entry records, windows, placements, digest; the oracle takes every held verdict through it); the fleet's route, a holder computing on its replica and the owner appending, BUILT (3b, A-697 part c, in force since A-697 part f, 2026-11-20); OWED: a push taking verdicts computed elsewhere (3c), meaning a push served on a holder, its works built against the holder's replica and its verdicts committed by position at the owner. Main's ruling, 2026-11-20 18:30 PST: (3c) waits for the repository's store replicated to holders, which is A-767's changeset store (w-store) and its server wiring, and is built on it once that wiring is on main. Rejected the same day: committing the owner's own push verdicts by position (git's receive-pack judges and appends in one step, so it would move a computation within that step with no measurable effect); a rename's edits placed as an edit's are); a blame's spans shared between versions by identity, git's other simplification modes as types, and the server's verbs over A-666's types (each repository's values on its owner shard, A-662; a `PathSources` over each green's versions), with corrected commit dates where a history has them and questions cut into the shard's slices; fetches naming immutable objects through strict tiers; tests at ten times Scion's published numbers.
 >
+> **A-916 (w-git, 2026-11-25):** git's reach sets have no value under "values offered between tiers by identity" now:
+> the owner's second copy of them in `slates_vcs::Derivations` (A-647 part 2's) was a dead write and is deleted; the
+> sets live in the version's record, or the repository's memo when derived on read (`Repository::value_of`). A tier
+> sharing git's reach sets would offer from those, or keep them as a type's values again with a reader that asks.
+>
 > **A-664 (2026-11-19, g308; §4.17.1 "A push is a work" items 3 and 4; §4.17.2 piece 13; §4.17.3 decision 7 and piece
 > 6): the commits the server makes.** Part 2 BUILT (main 78a670256): `slates-git`'s `derived` module makes a version's git objects as
 > two types of A-647's derived data: its trees (`Trees`, derived from the change the path map reads: each file's mode
@@ -1608,7 +3192,10 @@
 > holding the blobs its version's chain entry holds already, once, by reference; the maps' live whole builds (a
 > push's BUILT 2026-11-20, `paths::whole_build`: sliced by a task under the step budget, submits to the green parked
 > until it ends; a green's first submit's and one past a copy BUILT 2026-11-20 too, its commit owed durably,
-> `vcs_store::owed`, made at its build's end from what the submit staged; a push mid-build moves the build to the newest
+> `vcs_store::owed`, made at its build's end from what the submit staged, WITHDRAWN 2026-11-24 by A-896: a git green's
+> submit is a recorded request alone, refused `RecordedSubmitRequired { tool: Git }` otherwise, its made commit's map put
+> over the held verdict's preview (whole past a copy) before one step commits both, and a replay refuses an owed
+> record `OwedCommit { key, version }`; a push mid-build moves the build to the newest
 > head at a slice's boundary, never restarting it, and a parked submit's wait bounded by the failover delay, BUILT
 > 2026-11-20) and a whole
 > map's release sliced a unit at a time, and the build of the put files in slices of its own (a recovery's remake puts
@@ -2113,6 +3700,44 @@
 > inline (`data/a.i` alone), the changelog's `.d` before its `.i`, cache files (`branch2-served`, `rbc-names-v2`,
 > `rbc-revs-v2`, `tags2`) after; an empty `phaseroots` left out. Open before it is served: which store files a draft
 > repository's stream carries (`phaseroots`, `obsstore`), and the requirements a server without zstd revlogs names.
+> BUILT (2026-11-25, w-hg; main 01a20182's order after w-interop's comparison found 7.2's client falling back to
+> `stream_out` against slates): `bundle2` lists `stream=v2` while a stream is served, and `getbundle`'s `stream=1`
+> answers one mandatory `STREAM2` part, its `bytecount`, `filecount` and quoted `requirements` as 7.2 writes them, its
+> payload `render::Streaming` framed as `_emit2` frames it (`s`, the name's length and the size as uvarints, the store
+> path before encoding), counted before its header is written, then sent a step at a time as `stream_out` is; a
+> non-publishing repository's draft roots follow as `phaseroots` (none where no changeset is draft), since the client
+> asks no phases beside a stream; no changegroup beside it. Refused before anything is written: a client listing no
+> stream version (7.2's "no common supported version"), a store serving no stream (a secret changeset). Held by
+> `bundle2_lists_stream_v2_only_while_a_stream_is_served`,
+> `a_stream_clone_over_bundle2_sends_the_rendered_revlogs_as_a_stream2_part` (the payload `render::revlogs`' files
+> byte for byte, publishing and not) and `..._is_refused_without_a_common_version_or_a_served_stream` (all three red
+> with the change off). Markers travel as the `OBSMARKERS` part the client asks beside the stream, not as an `obsstore`
+> file; no cache file is sent (each is optional to 7.2's client). Owed: stock `hg clone --stream` negotiating `stream2`
+> by use (`crates/cli/bench/hg_stream_compare.sh`), then the bytes (zstd chunks) and the files (small revlogs inline).
+> BUILT (2026-11-25, w-interop; main 01a20182's ruling (a)): every chunk a stream or a rendering writes is stored as 7.2
+> stores it (`slates_hg::revlog_chunk`: zstd at level 3 from 50 bytes where shorter, a leading NUL raw, else `u`; its
+> `decode` every kind 7.2 reads), every log but the changelog inline under 131,072 bytes of chunks (`_maxinline`;
+> `changelog.py`'s `may_inline=False`), and `revlog-compression-zstd` in `.hg/requires` and the stream's requirements.
+> A stream compresses twice, a count pass sizing each chunk for the head and a send pass writing it, held to the count's
+> length (`vcs_store.hg_stream_compress_count_ns`, `_send_ns`, `_send_plain_bytes`, `_send_stored_bytes`). By use at r400
+> of hg's history (debug, 2026-11-25 09:39 UTC): 99 files and 466 KB streamed against stock `hg serve`'s 102 and 470 KB
+> (0.97x and 0.99x; 195 files and 813 KB at b2888af84), each class's bytes and every chunk kind's count stock's. Held by
+> `a_rendered_revlog_stores_its_chunks_and_inlines_as_7_2_does` (red: no `revlog-compression-zstd`, every chunk `u`),
+> `every_stock_chunk_decodes_and_a_zstd_stores_chunks_encode_byte_for_byte` (stock's own zstd chunks re-encoded byte for
+> byte) and `stock_hg_clone_stream_streams_a_pushed_repository_and_an_imported_one` (stock `hg verify` clean; the
+> compression counters moving until ruling (b), since which each stored chunk is copied as it lies: from 2026-11-26
+> (w-hg; main's hg_interop round at b8ba82ad3 read the three counters `[0, 0, 0]` before and after both clones, an
+> assertion stale since 3d9d08c9d) each clone's copy counted, `vcs_store.hg_stream_send_kept_bytes`, the compression's
+> counters unmoved). Owed: the CPU of the two passes on hg-src and the 57k history (main's run), which w-hg's
+> piece (b) removes by keeping each chunk in its stored form from arrival; and with it `Streaming::sized`, each log's
+> chunk lengths kept from the count to the send (4 bytes a revision, a few MB at the 57k's million revisions: the walk
+> holding more than its place, w-hg's review), which (b) deletes, the lengths then the places'. CLOSED (2026-11-25, w-interop; main's order):
+> the changelog's header, which 7.2 writes without generaldelta (`changelog.py` clears it on a new changelog) where
+> slates set it: now `0x00000001`, each changelog delta against the revision before and its entry's base its chain's
+> start; a store whose changelog holds a delta against another revision serves no stream (`1\n`, the client clones).
+> Red: `a_rendered_revlog_stores_its_chunks_and_inlines_as_7_2_does` (the changelog's header `0x00020001`); held by
+> `a_streamed_changelog_has_no_generaldelta_and_its_deltas_name_their_chains_start`; by use, `hg_stream_compare.sh`'s
+> headers at r400 (2026-11-25 10:08 UTC): 98 of 98 revlogs' headers stock's (`00000001` x1, `00030001` x97).
 > **A-731 (2026-11-20, w-hg; A-664 item 4's Mercurial half).** BUILT: a version a work submits to a Mercurial
 > repository's green is the changeset the server makes of it (`vcs_store::hg_made::make` in `verbs::judge_submission`;
 > `slates-hg` `push::made`, held to stock 7.2's nodes for an add, a change, an executable file and a removal on a
@@ -2194,10 +3819,87 @@
 > call: A-420's measure and guard). Windows' residency BUILT (2026-11-23, w-win for main 01a20182): `QueryWorkingSetEx`,
 > a page of entries a call, a page in RAM when it is in the working set, no written bit; it had been a typed refusal, so
 > `large::heap`'s `mapped_resident` read 0 there (CI run 45176536354, both Windows lanes).
+> The content arena under an import (goal 93 P7, w-perf; main's ruling of 2026-11-25): an import never leaves its shard
+> idle, so the idle purge (A-105) never ran under it, and git-2000's let-go texts stayed resident as free pages (bound
+> arm, round 1: `object_resident` 268 MB, `arena_resident_free` 204 MB, `arena_deferred` 73 MB, 2.3 MB of live texts).
+> Now each batch's tail gives back the arena's resident free pages past the batch's own bound, an idle purge's slice a
+> step (`ChunkArena::purge_past`, `daemon::purge_slice_blocks`): a batch takes at most its bound before it lands, so
+> pages kept past it are pages no batch of the import refills. Counted `repository.svn_import.purged_past_bound_bytes`.
+> Red `an_imports_arena_keeps_no_more_resident_free_than_its_bound` (16 MiB of rewrites at a bound of two units,
+> published each turn): 6,250,496 bytes resident and free as the import ended against a keep of 4,202,496; now
+> 2,449,408, 3,801,088 given back. Main's fourth P7 arm (2b977b986): the recorded resident free within the bound each
+> round; the last batches' deferred frees (A-64) and free space the purge does not record ended above it, and the
+> resident free gauge read above the arena's mapped bytes in the other arms (116.7 MB against 33.6). That gauge's drift
+> fixed (w-perf; main's ruling of 2026-11-25): a region shrunk back to the pool took its recorded freed blocks out of
+> the arena but not out of the count, and a recovery's commit (`settle`) counted blocks it released unscrubbed, which no
+> region records; the count is now what the regions record, held by
+> `the_resident_free_count_is_what_the_regions_record_through_growth_and_shrink` (an arena growing from a pool, a seeded
+> mix of allocate, free, captured free, commit live, purge and shrink; red at step 59). The storage test reads the gauges
+> again once a publication has released the import's deferred frees (main's claim: deferred 0 and free within the
+> keep by then). The purge's kept-short runs (shorter than the discard size) stay recorded now (main's ruling of
+> 2026-11-25): taken out of the record with their pages resident, no later purge or coalesce saw them again, free space a
+> long-lived daemon lost without bound; recorded, a later free beside one joins it into a run a purge gives back
+> (`a_run_kept_short_stays_recorded_so_a_later_free_beside_it_goes_back`: red, the second purge gave back nothing; now
+> the joined two pages). An idle purge walks nothing while no recorded run reaches the discard size (main's ruling of
+> 2026-11-25: kept runs recorded made every idle pass walk them, an idle daemon's CPU and wakeups growing with
+> fragmentation): a mark that makes a run that long owes the next walk (`UnitSet::run_reaches`, a scan bounded by the
+> discard size), a walk's start clears it (`an_idle_purge_walks_nothing_while_no_recorded_run_reaches_the_discard_size`:
+> red, every pass walked the short run; now none, until a free joins it into a run the next pass gives back). A grown
+> region's never-used space is not resident (measured: a fresh shared region reads `mincore` 0), so that owed line is
+> withdrawn (main). On macOS a purge's discard is `MADV_FREE_REUSABLE`, and `mincore` and the process's resident size
+> keep counting a reusable page until the kernel takes it; only the physical footprint drops (measured,
+> `crates/mem/tests/macos_residency.rs`: 32 MiB given back, footprint 33 MiB to 1, resident size 38 flat, `mincore` 32
+> before and after). `object_resident_bytes` now reads `mincore` less the pages a region holds marked reusable, the
+> pages the process still owns (`Region::residency_in_use`; main's ruling of 2026-11-25): red
+> `a_purged_shared_region_reads_its_purged_pages_out_of_its_residency`, 32 MiB read resident after the purge; now 0.
+> A memory status now names the process's resident size (`mem.gauge.process.resident_bytes`) and, on macOS, its
+> physical footprint beside it (`mem.gauge.process.footprint_bytes`, `Facts::footprint_now`); `svn_import_storage`
+> prints both in both readings, and BENCHMARKS' method note says why RSS across a purge on macOS compares nothing
+> (`the_control_shards_memory_status_names_the_processs_resident_and_on_macos_its_footprint`: red, no such rows). P7's
+> after arm is judged on the footprint on macOS against the bound arm's, at the settled reading (main).
+> A publication that releases deferred frees (A-64) gives back past the keep the arena's last give-back held, in the
+> same step (`staging::give_back_released`, `ShardState::give_back_keep`; main's ruling of 2026-11-25): a batch's
+> let-go texts were released by a publication after its tail, so round 1's settled reading held 103.7 MB resident and
+> free over the bound's 91.9. Its work is as many purge slices as the released bytes span and one more, what the
+> release scrubbed bounding it; an idle purge that settles clears the keep. Red
+> `an_imports_arena_holds_its_keep_once_a_publication_releases_its_deferred_texts` (each releasing publication read in
+> its own step): 6,021,120 B resident and free against a keep of 4,227,072; now at most 4,186,112 of 4,202,496.
+> The same rule closes `an_imports_arena_keeps_no_more_resident_free_than_its_bound`'s flake (one full parallel run,
+> 4,587,520 B against 4,210,688; main's ruling of 2026-11-25): its daemon is its own, and a loaded run moves when the
+> daemon's own sweep publishes. Red `an_imports_arena_holds_its_keep_when_the_sweep_publishes_after_its_last_tail` (the
+> import's frees left deferred past its last tail, then a sweep pass): with `give_back_released`'s call taken out, the
+> sweep released 1,048,576 B and left 4,939,776 resident and free against 4,202,496; at 6e002e057, 786,432.
+> **P7 CLOSED (main's after arm, 2026-11-25 08:48-08:49 PST; main b8b3c741d, binary sha 46a0ed338b35; load 18 to 21;
+> three rounds interleaved with the bound arm; record `~/.cache/main-rounds/bench7/p7-after.txt`, `p7a-*.log`).** At
+> the settled reading (deferred 0 every round) the arena's resident free bytes were 14.8, 28.1 and 56.7 MB against
+> keeps (the bound, B) of 53.4, 28.2 and 125.8 MB: within the keep in all three, round 2 by 0.1 MB. The footprint
+> (macOS, `mem.gauge.process.footprint_bytes`) was 35.2 MB before the import, 223.1 MB at its end and 130.8 MB settled
+> in round 1; rounds 2 and 3 settled at 156.5 and 184.6 MB, the settled figure following each round's B, as the keep
+> should. `object_resident` settled at 20.0, 52.3 and 68.6 MB; `arena_free` at 79.8, 84.7 and 111.9 MB, mapped and
+> given back, so not in the footprint. The bound arm's binary has no footprint gauge, so there is no footprint A/B
+> against it, and its RSS across a purge is not comparable on macOS (BENCHMARKS' method note at its head).
 >
 > **A-746 (2026-11-20, w-engine):** the register split by kind: chain entries + checkpoints 270.5 MiB lead repository
 > records 222.4 MiB after the svn import. OWED: items 3-7 (a green's bytes named, on A-727's seam, agreed with w-perf);
-> the log ring's released pages given back (88 MiB resident past the live tail); `projected_snapshot_bytes`'s encode.
+> `projected_snapshot_bytes`'s encode. The log ring's released pages given back (88 MiB resident past the live tail):
+> DONE by A-926 part 2 (w-perf, 2026-11-25). An idle shard gives back its partition's ring past its tail, once a
+> snapshot released it (A-71's reset), and each snapshot slot past its payload, a slice at a time beside the
+> journal's give-back, lowering their marks after. `a_released_rings_pages_go_back_to_the_os` (macOS, by the
+> physical footprint): 96 MiB logged and released, the process charged 98 MiB, then 4 MiB after the give-back, 94 MiB
+> given back. On Linux, by RSS (main's diag run 45946142955 at d295fc3ca, debug, five runs a runner, every one exit 0
+> and identical): ubuntu-latest (x86_64) 3 MiB before, 99 MiB with the released ring, 3 MiB after its give-back, 96 MiB
+> given back; ubuntu-24.04-arm 2, 99 and 2 MiB, 96 MiB given back; on both the ring's mark 64 and its tail 0.
+> Windows (main's diag CI 2, run 45986066740, both native lanes, 2026-11-27): the one-page give-back test asked no whole
+> page there. A shard's content slice was laid from its reserve unrounded, and a Windows runner's reserve of
+> 5,724,786,688 bytes put the slots and the delta log 1,024 bytes past a page, so no dead range of a few bytes held a
+> whole page. Fixed (w-perf, main's ruling of 05:00): every region laid in whole pages (`DaemonConfig::content_reserve`,
+> `write_log_bytes`; the anchor's layout version 21), and a whole dead memory's top end on the last page inside it
+> (`daemon::dead_to_pages`). Reds `every_region_of_a_shards_content_slice_begins_and_ends_on_a_page` and
+> `a_dead_memorys_top_end_lies_on_an_object_page_inside_it_wherever_the_memory_begins`; the give-back test now asserts
+> the whole pages its dead ranges hold on the platform's layout (32,768 of 32,768 on the MacBook, 16,384 before: its
+> delta log was off a page too). Record:
+> docs/bugs/2026-11-27-a-content-slices-regions-began-off-a-page-so-a-give-back-asked-nothing.md. OWED: main's Windows
+> lanes on the tip.
 >
 > **A-752 (2026-11-20, w-engine; Ada's rule, main's order):** a push's work build a unit at a time: part 1 the
 > deriver's replay indexed (O(n^2) -> O(n log n)); part 2 `push::Building` over the turns before the verdict
@@ -2798,8 +4500,8 @@
 > page, the record plane's counters and acknowledgements, a holder's check and keep. Tests (macOS arm64, Mac Studio):
 > see A-636 part 2b's amendment entry. Owed: a push's answer waiting for its records to commit (the barrier); a
 > candidate that joins a log's placement past parts every earlier one held (the log's state installed first, with a
-> state-log checkpoint, which also bounds the holders' copies); the parts rebuilt after the owner restarts; parts
-> batched; a destroyed repository's state-log registers forgotten; the successor adopting a repository's logs by the
+> state-log checkpoint, which also bounds the holders' copies); ~~the parts rebuilt after the owner restarts~~ (done,
+> A-921 part 3); parts batched; a destroyed repository's state-log registers forgotten; the successor adopting a repository's logs by the
 > rule (2c).
 > **A-636 part 2b-2 (2026-11-20, w-shared; routed by id):** a repository's id and every green minted to join it carry
 > its family (`ObjectId::family`; tag, number), and rendezvous hashes the family (`ObjectId::line_key`), so a
@@ -3057,6 +4759,12 @@
 > **A-724 piece 2a (2026-11-21, w-multirepo, A-844): the working set's miss-ratio curve built, not yet fed.**
 > `slates_vcs::mrc::Curve` (fixed-size SHARDS; `cargo test -p slates-vcs --lib mrc`, 4 of 4, macOS arm64, this Mac).
 > Open: nothing reads content through it yet; the marginal-utility partition and the CPU weights follow.
+> A re-read of the key read last counted in place (w-perf, 2026-11-24, main 01a20182's item, w-git's guard): the curve was
+> about a fifth of a git clone's object-choosing walk (`Curve::read` 2,906 and its key map's insert 1,749 of 23,095 work
+> samples), the walk re-reading a few table windows so every read went through the map. Such a read is now counted at
+> its own length and touches neither the map nor the tree, answering as moving it would; held by
+> `a_reread_of_the_key_read_last_inserts_nothing_and_answers_as_before` (`Curve::key_inserts`; red: 2,529 inserts for
+> 1,766 runs; every answer equal to the moving reference's to the last bit). Open: the walk's own re-reads measured again.
 > **A-724 piece 2b (A-845): the learned rates built, not yet fed** (`slates_vcs::rate`, `cargo test -p slates-vcs --lib
 > rate::`, 5 of 5, macOS arm64, this Mac); since 2026-11-21 the one learned demand: it replaced `usage::Learned`, fed
 > at each answered work (`slates_vcs::usage`); each principal's rate read from its usage slot.
@@ -3069,11 +4777,26 @@
 > **A-724 piece 7 (A-849): the load proof's fetches** (`multi_repo_load.py --fetches`; harness daemons given a
 > `--vcs-store`, without which `repository create --tool git` failed since A-767 C5); hg and svn by their stock clients
 > (`multi_repo_stock.py`, main's 21:35 ruling (a)). Open: the rounds (main's).
-> **A-724 piece 4 (A-851): let go past the grant, built, no reader yet** (`ContentStore::let_go`/`bring_back`,
+> **A-724 piece 4 (A-851): let go past the grant, built** (`ContentStore::let_go`/`bring_back`,
 > `vcs_share::grants::let_go_past_grant`; tests `a_landed_window_is_let_go_and_brought_back_by_its_own_bytes`,
-> `t_a724_a_repositorys_coldest_windows_past_its_grant_are_let_go`). Open: git's and hg's read-through (w-git, w-hg:
-> red tests queued in their inboxes), landed marks and window lists from the tools; a restart's image no longer holding
-> a let-go window (recovery reads it back through the node's store, with the read-through).
+> `t_a724_a_repositorys_coldest_windows_past_its_grant_are_let_go`). Its reader WIRED (2026-11-25, w-perf; main
+> 01a20182's rulings (b) and (i'), from w-hg's sweep of the bring-back sites): what a read brings back is a cache the
+> division bounds (`vcs_share::read_backs`; §4.17.5's status). Each window attributed at the one bring-back step to the
+> repository whose store holds its object (`VcsStores::subversion_storing`, `VcsStores::git_holding_pack`: a scan of the
+> shard's git stores' packs, `O(repositories × packs)`, only on a bring-back; a home's landed note), let go past its
+> grant at each division (`grants::current_at`), coldest first, never a pinned window; one no store claims let go at
+> the division. A home's read is one task holding its object's windows from their bring-back to its read
+> (`homes::read_brought_back`, `named_objects::pin_windows`; red `a_homes_read_holds_its_windows_from_their_bring_back_
+> to_its_read`: `NotHeld` with the cold trigger forced between them, unpinned); a git reader brings a let-go window
+> back again. Counted `vcs_share.read_backs_attributed_{text,pack,hg}`, `_unattributed`,
+> `_let_go`, `_unattributed_let_go`, `_pinned_kept`, `_past_bound`. Held by
+> `what_a_read_brings_back_is_let_go_past_its_repositorys_grant` (red: 1,048,576 B of sixteen read-back texts resident
+> against a 196,608 B grant; the hot text kept, the cold let go), `a_pinned_read_back_is_never_let_go_however_cold`,
+> `a_read_back_no_store_claims_is_let_go_once_unpinned`, `a_homes_mercurial_window_is_attributed_to_its_revisions_
+> repository` (the hg clone's read-backs, w-interop's round 2 peak of 5,987 MiB in the hg leg) and
+> `a_packs_window_is_attributed_to_the_repository_whose_store_holds_it` (24 repositories, the scan's time printed).
+> Open: a pack-to-repository index, should the scan ever show beside the store read it follows; a restart's image no
+> longer holding a let-go window (recovery reads it back through the node's store, with the read-through).
 > **A-724 piece 6 DEFERRED (main 01a20182, 2026-11-21 21:35):** the fleet's placement of content by identity (amends
 > §4.10) waits until goal 93's servers are complete and correct; Ada asked for many repositories on a single server, and
 > the N=1 homes and the region rule exist (1729a9c5a, 58f756e0a, 9f57e4810).
@@ -3090,6 +4813,44 @@
 > `hg_push::unbundle`); the anchor kills the daemon, and stock hg reads `bad HTTP status line: ''` (SSH: `stream ended
 > unexpectedly`). One 64 MiB file, or 16 MiB changed in place, passes.
 >
+> **Goal 93 perf, Subversion's bytes on the store against FSFS's (2026-11-24, w-perf; main 01a20182's order, item 4 of
+> the note of 11-21 21:50, "an order of magnitude faster" after C and R).** Measured, bytes only (BENCHMARKS, "A
+> Subversion repository's bytes on the changeset store against FSFS's"): git-2000's 2,000 revisions take 468,604 KiB
+> allocated (452,617 apparent) on the node's changeset store against stock FSFS's 51,020 (40,183), 9.2 and 11.3 times.
+> Under Ada's changeset ruling each revision's changed texts are kept whole (its changeset's Payload and Texts rows),
+> where FSFS keeps skip-deltas; deltas are derived, never stored (A-842). Owed: nothing before Subversion's C and R
+> close; any change keeps the ruling. Found beside it, P7's (where a Subversion import's memory is), named the same
+> night (w-perf, main's ruling, w-svn's go on `staging.rs`): the 489,299,968 B of the arena's deferred frees at the
+> import's end were transient (released by the next publication within a second); what climbed was the content
+> store's own windows, 41 MiB at revision 1 to 426 MiB at revision 2,000, none let go, since `Staging::due_before`
+> flushed a batch only for the shard's whole admission, 65,533 records or the end, and a batch gives its texts back
+> only when it lands: git-2000 was one batch. Now a batch also lands once the texts it carries and the next revision's
+> would pass the changeset store's unit (`staging::texts_bound`, `segment_bytes`; `Flush::Texts`, counted
+> `repository.svn_import.flushed_texts`): derived, an import holds at most twice the larger of that unit and its
+> largest revision's texts. Held by `an_imports_texts_are_held_a_batch_at_a_time_within_their_bound` (red: 16,777,216
+> B held after a turn against a 2 MiB bound, 64 rewrites one batch; the oracle, the same history exported with and
+> without the bound). Main's measure at 084ffb65d: the one-unit bound cost 40% of the import's time (git-2000 5.90 to
+> 8.28 s best, resident 3.7x lower), 88-95% of it the 179 extra durable flushes (about 23.5 ms each). Cut (main's rulings
+> of 2026-11-25, w-perf): the bound is rent or buy at the daemon's own exchange of memory against time,
+> `clamp(F x M, U, max(U, R / 2))`: `F` the device's durable flush, the least the shard timed a batch's changeset
+> landing (the unit until one has; the span holds what else the shard ran, so contention only inflates it), `M` the boot profile's memcpy rate (a byte of RAM worth the time to move it, the codec's
+> `byte_worth_from_memcpy`), `U` the store's unit (the floor), `R` the import's admitted room (`vcs_share::room`;
+> half of it the cap, since the next revision's texts are put before the cut and an import holds up to twice its bound;
+> under load toward `U`; w-svn's review). Per operation: never the history's length nor the shard's free memory alone. Logged with
+> its inputs once an import ends. Measured (debug, a MacBook, loaded): F 23.5 ms (main's release figure) x M 13.27 GB/s =
+> 312 MB, git-2000 in 2 batches against 180, 415 MB resident against 224 MB (the profile's M read 4.06 GB/s in another
+> run: its swing is the profile's to settle). Relaxing A-767's durable-read rule (a batch written, flushed at the
+> acknowledgement) was ruled out: a reader would serve what a power loss takes back. Reds:
+> `an_imports_batches_fall_as_its_durable_flush_buys_more_bytes` (8 batches at one unit, 3 at four; red: 8 either way),
+> `an_imports_room_bounds_its_batch_where_it_is_smaller` (2 in a room of four units, 1 without; red: 1 either way); the
+> oracle `a_cut_import_killed_at_every_stage_of_a_batch_recovers_old_or_new` (each stage of the second batch's landing
+> killed, the daemon and its store's owner restarted, at one unit and at the derived bound: recovered to the reference's
+> history at 8 before the entry and 16 (one unit) or 64 (derived) after it). Owed: main's release A/B against 084ffb65d
+> and a387b13c3 (wall, resident, `land_batches`, `land_flush_ns`). `F` is the store's own `sync_data` as the commit
+> times it (`Located::flush_ns`, left on the asking thread by the owner's `land` and sliced `commit`,
+> `owner::take_landed_flush_ns`), never the landing's await, which holds the shard's other work and the owner's queue
+> (main's ruling, 2026-11-25): red `an_imports_durable_flush_is_the_stores_own_not_its_await` (a hog holding the shard
+> 500 ms between yields beside the import: `F` from the await 46,015,129,583 ns; the store's own, under half a hold).
 > **Stock baselines at scale (A-699, 2026-11-20, w-perf, UI goal 93):** `crates/cli/bench/{git,hg,svn}_scale.sh` time
 > stock git, hg and svn against their stock servers over git/git, Mercurial's repository and git/git's newest 5,000
 > commits as svn (`git_to_svn_dump.py`); numbers in BENCHMARKS.md. Owed: slates' side of each (git's whole push waits on
@@ -3271,6 +5032,16 @@
 > presenter, a read-only attachment the mount edges serve (a read-only volume whose base-plane host reads the
 > repository's content store, under the root mount): until it lands a push whose repository configures a git hook is
 > refused `hook not run`, as before; the edges' signal of a client gone; the hooks' learned times; the SSH channel's call.
+> **OPEN (test, found under battery throttling and at load 50 and more on AC, 2026-11-26, main's B1b and B2 rounds; not
+> worked now):** the A-665 hooks tests' bound between two progress reports (`git_push::tests::pushed_with_hooks`,
+> `git_hooks::tests::TEST_BOUND_NS`, ten liveness budgets) failed 4 times in 3 of 8 runs of `git_push::` with 12
+> burners while the Mac ran on battery at 29 to 22% (runs 21 to 88 s, against 8 to 21 s on AC):
+> `t_a665_a_push_whose_hooks_accept_lands_and_post_receive_runs_after_the_update` once, then it, the pre-receive
+> refusal and the update refusal of its own command together, each "the push went no further within the test's bound
+> after 20 / 21 / 48 steps"; on AC, 8 of 8 at load 46 to 106 with burners passed then. On AC with no burners it failed
+> too, at main's code as well as B2's (w-git's runs): all three after 20 / 21 / 21 steps in `git_push::` with
+> `git_hooks::` at load 50 to 60; the three alone after 15 / 18 / 15 at load 54 to 60; and alone with B2's change
+> reversed after 35 / 36 / 35 at load 85 to 106. At load about 48 they passed.
 > **A-665 part 4a (2026-11-20, w-git):** the HTTP edge's signal of a client gone (`vcs_http::ClientGone`, the socket's
 > close after the body) ends a hook's run. Owed: the SSH edge's; a TLS `close_notify` ahead of the close is not seen.
 > **A-665 part 4b (2026-11-20, w-git):** git's hooks held to the bound each learned on the owner shard
@@ -3588,7 +5359,7 @@
 > before what is missing, in 7.2's order (a bundle1 client was sent a bundle2 abort for a head the view lacked); the
 > daemon's site (`vcs_http::hg`): hgweb's route, git's credentials (A-625 part 3's record), a proven request moved to
 > its repository's shard, the policy in hgweb's order, `503` for hgweb's 20 non-wire views (and `400` for unknown,
-> empty, or bare `?cmd=`, hardened in A-893 alongside 40-hex node-preserving bundle2 push errors, stage-race-only
+> empty, or bare `?cmd=`, hardened in A-937 alongside 40-hex node-preserving bundle2 push errors, stage-race-only
 > `error:pushraced` via `AheadRefusal::{NoCapacity, Raced, Corrupt}`, and SSH out-of-band refusal on incomplete EOF),
 > the media type named as the reply begins. `slates-hg --lib` 306 of 306, the 13 captured exchanges among them, and `slates-server --lib vcs_http` 40 of
 > 40 on macOS arm64 (Mac Studio, kiln r137, 2026-11-19); the other platforms owed.
@@ -3836,6 +5607,37 @@
 >
 > hg 24 of 24 over Mercurial's whole history, on ubuntu-latest x86_64 (glibc's default and tuned malloc) and on
 > ubuntu-24.04-arm, under twice the CPUs in busy loops (run 45303764098, arena-19).
+>
+> **Later rounds (2026-11-24):**
+> - **Linux git, run 3** (45445378898, at c53777733): 27 of 27 again.
+> - **Linux svn, runs 3 and 4** (45445378898 at c53777733; 45477825824 at 4664f8d26, svn legs only): **26 of 33 on
+>   both routes**, the same seven rows each time, against run 1's 33 of 33.
+>   - commit-edit, propset, switch and merge were refused `E160004: Corrupt` at their commits;
+>   - delete, revert and status failed after them, on the edit left behind.
+>   - w-svn reproduced it on the MacBook and found the cause: an edit's delta base was a landed text let go (A-760 4c and
+>     4d), and nothing brought it back.
+>   - **Fixed, 33 of 33 again on both routes:** run 5 (45495209005, at 92516ced4, ubuntu-latest). w-svn's c0ca9df03 makes
+>     a commit's text delta whose base the content store let go wait while its edge brings the base back whole, then take
+>     its chunk again, on all three edges, counted.
+> - **Linux hg, run 6 (2026-11-25)** (45605246530, `diag-measurer-main-interop-linux-6` at f5b283016, main 387322d5c with
+>   w-hg's d33fc0b64; release slates, stock hg 7.2.4 installed in the job, the r400 cut of hg's history): **30 of 30 on
+>   ubuntu-latest and 30 of 30 on ubuntu-24.04-arm**, the six changeset evolution rows (ad36e5f09) among them.
+>   Windows pending: run 6's windows-latest leg failed every row at exit 127 on the workflow's own wrapper path (bash
+>   dropped `D:\a\_temp`'s backslashes), not slates; ade67baf3 passes it as a Unix path, for run 7.
+> - **Windows hg, CLOSED by use (2026-11-25):** run 8 (45624253901, `diag-measurer-main-interop-linux-8` at 8143c35a6,
+>   with 0e73ff11d) passed the hg matrix on windows-latest, ubuntu-latest and ubuntu-24.04-arm, the evolution rows
+>   included. Run 7 (45612515778) had passed 24 of 30 on Windows: `evo-repository` pasted the binary's Windows path into
+>   its shell's command, which took its backslashes, and the five rows after it failed on the missing repository;
+>   0e73ff11d passes the path through the environment.
+> - **All three matrices on all three runners, green (2026-11-26):** run 10 (45944507454,
+>   `diag-measurer-main-interop-linux-10` at 80eccadbd, main 8eac5188a, release slates), every leg exit 0: git 27 of 27
+>   on ubuntu-latest, ubuntu-24.04-arm and windows-latest; hg 30 of 30 on all three; svn 33 of 33 on both Linux runners
+>   over svn:// and HTTP. Run 9 (45644433352) had passed Windows git 23 of 27: `GIT_SSH_COMMAND` pasted the key's and
+>   known hosts' paths bare, and the shell took the Windows path's backslashes; 9099f5055 quotes them, and every matrix
+>   prints `unmeasured` where ps lists no resident sizes (Windows' every row had read 0 MiB). svn on Windows waits on
+>   Ada's go.
+> - **macOS hg** (P5's round, at a30ffbdb8): 14 ok, 3 ignored, 1 failed and 1 hung. The failure: a pull sent 3 file
+>   revisions whole where stock sends 0. The hang: pulls by a tag over HTTP. Both are w-hg's.
 > Mercurial's sibling (w-hg, 2026-11-20) FIXED: its namespace spells a bookmark `bookmark:<label>:`, so a branch the
 > verbs named `topic` was no bookmark and `--from one` was refused `NotFound`. In a Mercurial repository the three verbs
 > now read a plain name as the bookmark of that name and pass a line's or bookmark's namespace spelling through
@@ -3894,7 +5696,16 @@
 > step budget, and the index's kept heads in place of the walks over the whole view; (5, rest) pushes (A-657 part 4
 > built the policy before the verdict in `acl`'s words and the `pretxnchangegroup` and `changegroup` hooks through
 > the driver): the principal's Mercurial identity in `acl`'s words (§4.13);
-> part 2's refusals in Mercurial's own words (slates' words name them now); the pushkey compatibility hooks; a
+> part 2's refusals in Mercurial's own words (slates' words name them now); the pushkey compatibility hooks; an
+> admission hook's words in the push's reply: a push to a repository with a `pretxnchangegroup` hook is refused "the
+> repository's pretxnchangegroup.<name> hook cannot run here yet: its view of the push is not served" until the hooks'
+> repository is served, so no hook's output reaches a reply. Owed with it, as the red that work starts from (main's
+> ruling (b) of 2026-11-26, which deleted the test of `Prepared::with_output`, a method no production path called):
+> push stock `push-plain` to the rebuilt repository with an admission hook that accepts and prints
+> `pretxnchangegroup.words: checked`; expect its hooks handed the push's one changeset as first and last (`HG_NODE`,
+> `HG_NODE_LAST`), and the reply 7.2's `push-plain` reply with the hook's words as an `output` part in reply to the
+> changegroup part (`in-reply-to` its id), right after `reply:changegroup` (7.2's `bundle2._processpart` writes what a
+> part's handler printed after that handler's reply); a
 > compressed bundle inflated in slices within the shard's step budget (A-598's inflater runs a stream whole in one call,
 > bounded by the admission), and the bundle read in slices too (part 1 holds it whole); a stricter-than-7.2
 > `check:phases` (one position for every phase) measured under concurrent pushes before it is kept; (6) the changesets
@@ -4328,7 +6139,59 @@
 > submit's step saw head 1 and the new bytes). (b) BUILT (A-888, 2026-11-23): a submit dispatched outside a recorded
 > request (no answer waits on it) is refused `RecordedSubmitRequired` before its verdict, and the old path (the version
 > committed in its step, its revision landed after it) is gone; held by
-> `a_submit_to_a_subversion_green_outside_a_recorded_request_is_refused_and_moves_nothing`. (c) a Mercurial
+> `a_submit_to_a_subversion_green_outside_a_recorded_request_is_refused_and_moves_nothing`. Guard-then-apply BUILT
+> (A-891, 2026-11-23, main 20:51): a Subversion version no revision can be made of (a special file, a link with its own
+> properties, an undeclared copy, the records or the store's check refusing) is refused typed and recorded with nothing
+> applied, never committed alone (it had left the green past its records, every later revision not the next), and the
+> register entry is judged before the verdict applies (`made_commit::commit_guarded`, `MadeEntry::guard`,
+> `push::check_entry`), so the step is not refused after it applied anything; held by
+> `a_special_file_refuses_its_submit_and_the_repository_takes_the_next` and
+> `a_made_entry_its_guard_refuses_leaves_nothing_of_the_version` (each red before: accepted at version 1, no revision).
+> Git's half BUILT (w-git, 2026-11-23 and 24): a git made commit goes only through `made_commit::commit_guarded`
+> (`commits::guard_made`: the record written, the register's entry judged, the store committed, before anything
+> applies), `refuse` (its commit not made: refused typed and recorded, nothing applied), `give_up` and `abandon` (its
+> changeset not landed: retryable); held by `t_a888_git_a_made_commit_not_made_refuses_its_submit_with_nothing_applied`
+> and `t_a888_git_a_made_commits_refused_entry_refuses_its_submit_with_nothing_applied` (red first at 22a88984b), and a
+> bare git submit is refused `RecordedSubmitRequired` since A-896. Mercurial's half BUILT (w-hg, 2026-11-24): a
+> Mercurial made changeset goes only through `made_commit::commit_guarded` (`hg_made::guard_made`: the record's node,
+> its fork not made stale, the register's entry judged, before anything applies; `apply_made` appends it) and `refuse`
+> (its changeset not made or its landing refused: refused typed, `hg_made::Unmade::refusal`), `abandon` where the store
+> refused it; a bare Mercurial submit is refused `RecordedSubmitRequired` and the bare path is gone; held by the four
+> `hg_made` reds `a_deferred_submit_whose_*_commits_no_version_alone` and
+> `a_bare_submit_to_a_mercurial_green_is_refused_recorded_submit_required`. `made_commit::commit`, with no caller left,
+> is removed (agreed with w-git). Found after it (w-perf, main 05:51 2026-11-24) and closed: a made changeset over a
+> green re-adopted at boot was refused `NotHead`, its held verdict's preview `Stale`, since a re-adoption installed
+> every green standing alone and a preview is made through the lineage; a re-adopted lineage root now founds its lineage
+> again as a recovery's does (`verbs::install_readopted`), held by the second edit of
+> `a_readopted_green_brings_back_the_named_base_its_chain_splices_first` (red: `NotHead`). A re-adopted branch
+> member whose source stands in its lineage is rebuilt over that source, branched again at its version and its own
+> chain replayed, as a recovery rebuilds one (`verbs::begin_readoption`, `install_readopted`; w-perf, 2026-11-24, main's
+> item (1) of 08:52; red `a_readopted_branch_member_is_rebuilt_over_its_source_and_takes_a_made_commit`: installed
+> alone, `merge.readoption.outside_lineage` 1). A boot's branch member whose source awaits
+> re-adoption waits for it (`merge_service::MergeShardState::after_source`, counted
+> `merge.recovery.branches_after_source`, its works through `work_home.unbuilt`), is rebuilt over it once it is
+> re-adopted (`verbs::begin_waiting_branches`, stepped by `green_adopt::readopt_with`), and is fenced with it if it is
+> fenced, or at the boot's end if still waiting (w-perf, 2026-11-24, main's item (2) of 08:52; red
+> `a_branch_whose_root_awaits_readoption_waits_and_is_rebuilt_over_it`: fenced `SourceUnavailable`). A submit over a
+> green whose repository a takeover adopted but has not yet rebuilt (`ShardState::pending_repositories`; no membership
+> joined here yet) is refused `Overloaded`, retryable, counted `merge.made.unbuilt` and logged once a repository
+> (`made_commit::Taken::Unbuilt`; w-perf, 2026-11-24, main's (a) of 09:46): before, it was taken for no repository's
+> green and committed with no commit, revision or changeset made of it. Reds for each tool, each committing bare with
+> the fix out; each tool's resend after the rebuild lands, its store gone as a successor holds none. A-636 part 2c-2's
+> "the store's objects rebuilt by content identity" BUILT for Mercurial (w-perf, 2026-11-24, main's ruling of 12:25,
+> w-hg's review): a record's replay asks the node's changeset store for a changeset's text, a manifest's or a file
+> revision's whole text whose identity the content store never knew, as for one let go once landed, batched by the
+> record's room, each held to its node (`node::compute`) before it is kept, counted `vcs_store.hg_replay_unknown_asked`
+> (`slates_hg` `a_record_replayed_where_its_content_was_never_kept_asks_the_changeset_store`; the hg twin with its store
+> gone). Subversion owed nothing: its rebuild's task reads its records back (the earlier `Unlanded` was a test's
+> one-step settle). What a replay keeps from texts the changeset store gave (a successor's never known here, a
+> restart's let go once landed, a manifest kept again over them) is let go again once the replay ends: every replay,
+> one rule (main's rulings of 13:12 and 13:22), through P5's landed let-go (`hg_run::let_go_committed`), counted
+> `vcs_store.hg_brought_back_let_go`, equal to the texts asked
+> (`a_successors_rebuild_lets_go_the_texts_it_brought_back_once_it_lands`, `a_restarts_replay_lets_go_the_texts_it_brought_back`;
+> w-perf, w-hg's review note (c)). Not owed by the other tools (main's ruling of 13:22): a git rebuild keeps the pack it reads whole
+> (`put_changeset`), as a live commit keeps its landed pack while `LANDED_LET_GO` is held (whether a landed pack goes
+> at all is w-git's); a Subversion rebuild keeps none, its texts read through the node's store. (c) a Mercurial
 > repository's made changeset takes the hook since A-807 (the turn first, the verdict held, the version and the
 > changeset committed in one step after it, then the answer;
 > `a_mercurial_made_changeset_is_answered_only_after_its_one_step`,
@@ -4427,7 +6290,9 @@
 >   `vcs_store.hg_intake_base_asks`) and the recovery's and rebuild's piece replays (`PieceStep::Store`,
 >   `hg_view::answer_wants_over` over the disk alone, since a recovery holds the state). A whole replay cannot wait,
 >   so it is refused typed (`record::Refused::StoreWanted`): no register-held push record remains since e6c3f10cd.
->   The daemon counts each push's `vcs.hg.push_base_hits`, `_rebuilds` and `_store_reads`.
+>   The daemon counts each push's `vcs.hg.push_base_hits`, `_rebuilds` and `_store_reads`. Superseded 2026-11-24 by C1
+>   (2)'s first piece: file bases are read from the fork's rows a window at a time; the cache, the rebuild and their two
+>   counters are gone, and `vcs.hg.push_base_store_reads` counts only a let-go base asked of the store.
 > - Held by `push::intake::tests::a_file_delta_base_before_the_last_text_comes_from_the_cache_the_push_or_the_store`
 >   (one file's four revisions, two deltas against a revision before the last: with the cache 2 hits and nothing
 >   rebuilt; with none every base rebuilt and the rows equal; a later push's base landed before, read from the store
@@ -4622,6 +6487,62 @@
 > `GreenReplay::step`). Owed: git-2000 re-measured on the merged tree (main's run), which closes P7's finding (2) or
 > not. Still one step a batch: `append_versions`' loop before the record (each version's increment held, its entry
 > encoded; w-rewrite-ops'), and `follow`, the fold and the texts' release after the last slice.
+> **A held verdict's base let go between its judge and its apply never makes another green; it costs a run (2026-11-24,
+> w-svn; main's question of 2026-11-23).** The made commit's step applies the verdict as its chain entry records it
+> (`Green::apply_recorded`, named bytes lent by identity from the content plane, `name_holds::apply_recorded_lent`); a
+> base window let go meanwhile cannot be lent in the synchronous step, so the step gives the accept up with nothing
+> applied (`made_commit::abandon`, `Overloaded` unrecorded) and the retry judges, lands and applies anew. Held by
+> `a_base_let_go_between_a_held_verdicts_judge_and_apply_never_makes_another_green` (the base let go in the step through
+> `svn_made::LET_GO_BEFORE_APPLY`: given up, then revision 2 once, the file the verdict judged, head 2). Owed, on the
+> speed list: bring the apply's unlent objects back in the task before its step (the turn is held), so a let-go costs a
+> fetch, not a whole run and a changeset landed again at its sequence.
+> **The use test's dump comparison reads a directory's deletions as a set (2026-11-24, w-svn; main's interop red of
+> 2026-11-23, run 45330574435).** `svnrdump dump 0:HEAD` differed at line 1,608,541 only in the order of one revision's
+> deletions in `trunk/templates/`. Stock's own order is no fixed rule: its dump editor queues a directory's deletions in
+> a hash and writes them in the order the hash iterates when it closes the directory (`libsvn_repos/dump_editor.c`
+> `close_directory`; `svnrdump` wraps that editor), and APR seeds every hash from the clock and addresses
+> (`tables/apr_hash.c` `apr_hash_make`), so two stock runs may differ. `svn_interop`'s dump comparison sorts each run of
+> one directory's pure deletions (`sibling_deletes_in_order`, a record's body skipped by its `Content-length`); held by
+> `a_dumps_order_of_a_directorys_deletions_is_no_part_of_an_answer`. Not a server change.
+> **A guest's read of a let-go named text parks on virtio-fs too, BUILT (A-898, 2026-11-24, w-svn; main's order and
+> rulings of 2026-11-24 02:25, 03:35, 03:41).** A-760 (b) 4d parks a read that meets a let-go window of a named text
+> on NFS (`nfs::serve_local_parked`), FUSE (`bridge_fuse::channel::dispatch_kept`), WinFsp (`Request::kept`) and the
+> verbs (`verbs::park_on_away`); a virtio-fs guest's was answered from the dispatch that met it. Now the device keeps
+> that chain unpublished (one a device), its loop awaits the access's bring-back and serves it again first, what was
+> brought pinned until that pass ends; a second miss is answered. The device learns of the miss through the probe
+> every access states in `BridgeAccess::with_bridge` (the server's from the pass's `away_scope` notes). Held by
+> `a_guests_read_that_met_content_not_at_hand_is_kept_brought_back_and_served_again` (red with the keep taken out: the
+> first dispatch's bytes, no bring-back). Owed: a guest over a work on a Subversion green, Linux (main's run of
+> `crates/server/tests/virtiofs.rs`). Reached since A-899 (2026-11-24): a virtio-fs device serves a work (its
+> attach makes the slot, its pass lends the green's tree), held by
+> `a_guests_read_of_a_let_go_subversion_text_is_brought_back_and_answered` (before, the guest's first LOOKUP over a work
+> was never answered).
+> **A depth-1 PROPFIND streams its children; a server error names its cause, BUILT (A-893, 2026-11-24, w-svn; main's
+> interop red of 2026-11-23, run 45330574435).** `svn info -R` over HTTP of git-2000 answered `500` at
+> `!svn/rvr/N/trunk/t` at all 17 sampled revisions: a collection's depth-1 multistatus was written into one body bounded
+> by the request's room, and `trunk/t`'s children overflowed it (`OutputRoom`), answered as a bare `500` that named
+> nothing. Now the children's responses stream a slice at a time (`site::PropfindWalk`, a `Report` answered `207`),
+> depth 0 whole; a site refusal answered `500` names its cause in Subversion's error form, and the edge logs it
+> (counted `vcs.svn.http_server_refusals`). Held by `a_depth_one_propfind_past_its_room_is_streamed_whole` (red: `500`
+> with an empty body). Owed: main's git-2000 info round.
+> **An import batch is bounded by its green's retention room, BUILT (A-892, 2026-11-24, w-svn; main's red of 2026-11-23
+> on the Studio's 23 shards).** git-2000.dump's import was refused `BudgetExceeded { available: 373475417 }` in every
+> run: one batch's versions reserved 422,803,669 bytes of the green's retention against its cap of 373,475,417
+> (`caps.green_chain_bytes`), the batch bounded by the shard's memory alone; a 4-CPU runner, whose shards are fewer and
+> larger, imported it. Now a batch takes its room when it begins (the cap less what the green holds once folded), and a
+> revision whose reservation would take it past is deferred whole to the next batch (`Flush::Retention`, counted
+> `repository.svn_import.flushed_retention`); one past the room alone is refused `ImportFault::RetentionPastRoom`,
+> naming it, both numbers and what landed. Held by
+> `t_c2c_an_import_past_the_greens_retention_cap_lands_a_batch_within_it_at_a_time` (red: refused at the first batch's
+> landing) and `t_c2c_a_revision_past_the_greens_retention_room_alone_is_refused_naming_it_and_both_numbers`. Owed: the
+> Studio's interop round 3 (main's run). The batch's chain entries, held to the same cap in the `green_chains` table
+> (under a 16 KiB cap a batch of two revisions adding 400 paths was refused `TableAtCapacity { table: "green_chains"
+> }` at its landing; found writing A-892's red), BUILT (A-895, 2026-11-24): the batch takes its chains' room when it
+> begins, each verdict is judged and held, its entry sized exactly, and a revision that would take the batch past the
+> room is deferred whole (`Flush::Chain`); a lone entry past it keeps the append's typed refusal. An import reports its
+> batches by cause (`Loaded::batches`, logged at its end). Held by
+> `t_c2c_an_import_past_the_chains_room_lands_a_batch_within_it_at_a_time` (two revisions of 190 new paths; red with the
+> check out: refused at the landing). The 400-path revision's entry is past the room alone and is refused typed.
 > **C2 stage C waits: a Subversion import's per-revision landing, a measured regression (2026-11-21, w-svn; main's
 > ruling of 01:02).** git-2000's import takes 24.5 s against 8.2 s before the store (the real daemon 26.2 s): ~8 ms a
 > revision, one F_FULLFSYNC of the store's owner per landing (BENCHMARKS "Subversion on the changeset store").
@@ -4695,8 +6616,30 @@
 > (`docs/bugs/2026-11-23-the-svn-use-tests-commands-each-paid-a-stretched-poll.md`). Blame was of every file at every
 > sample, 155,904 commands over git-2000 (4,872 files × 16 samples × 2 legs). By main 01a20182's ruling it is now of
 > the files each sampled revision changed, or those of the nearest earlier change (`blamed_files`,
-> `files_changed_in`), the count printed at each sample. **Owed:** the sizing run (a diag lane on ubuntu-latest,
-> stock svn 1.15 built in the job), then git-2000's rerun on the big Studio, its bound derived from the per-verb lines.
+> `files_changed_in`), the count printed at each sample. **Sized (run 45330574435, diag 1a3f1079b, ubuntu-latest, 4
+> CPUs, load 1.2 to 2.3, stock svn 1.15.0 built in the job, git-2000.dump made in it):** the whole use test over HTTP
+> took 900.37 s, its verbs about 851 s of it, in seconds per leg:
+> - checkout 78.4 (stock 33.5, slates 37.6);
+> - update 126.4 (54.9, 58.6);
+> - switch 81.7 (36.2, 38.1);
+> - blame 393.0 (308.4, 72.8), most of it revision 1, whose 4,523 added files the rule blames, the later samples 1 to
+>   10 files each;
+> - svnsync 137.4 (67.3, 70.0);
+> - svnrdump's dump 9.1 (2.3, 6.6);
+> - the writing session 15.3 (0.6, 14.7);
+> - info, diff, revprops and log about 10 together.
+>
+> **The bound for git-2000's run is 1,800 s:** twice the slowest whole run measured (2 × 900.37 s on a 4-CPU runner).
+> Past twice that a run is stuck, not slow. It ended with 18 differences, server reds sent to w-svn by main: `info`
+> answered 500 on `/project/!svn/rvr/N/trunk/t` at all 17 samples, and svnrdump's dump differs in one deletion's order.
+> Slates is well over stock in the writing session (14.7 s against 0.6 s) and the dump (6.6 s against 2.3 s), also for
+> w-svn. Since then (main's ruling) blame leaves out a file added without a source, whose blame names its one revision
+> on every line, so revision 1's import is blamed no more; a later sample that changes such a file blames its whole
+> history. **Done (main 01a20182's round on the big Studio, 2026-11-24, a0c46b705):** green, 0 differences across
+> every verb over HTTPv2 with git-2000, its verbs about 1,359 s within the 1,800 s bound. Slates is at parity or
+> faster on reads (checkout, update and switch within 13%; diff, info, log and revprops 2.6 to 14 times faster) and
+> slower on the dump (3.0×), the writing session (2.1×, down from 24×) and svnsync (1.27×, noisy). See BENCHMARKS,
+> "The svn use test over HTTP with git-2000". The dump and the writing session are w-svn's.
 > **svnsync over svn:// measured quiet: 146.1 ms a revision against 135 ms, its time svnsync's own (w-svnperf for
 > main 01a20182, 2026-11-23; goal 93):** a loaded round of `an_svnsync_measured` on the big Studio (main 1d06ab306) had
 > svn:// at 510.4 s, 255.2 ms a revision, and an HTTP import of 111.1 s. The test now prints every counter the daemon
@@ -5673,6 +7616,14 @@
 > The restarted daemon's start spin (`daemon.rs:1186`, `start_shard`, "the most CPU in one [slice] 962,859 µs, ending
 > at unit 1") was the catalog's whole replay in one unit of the sliced start: it is replayed a record a unit since this
 > change (w-bugs; `a_shards_start_replays_its_catalog_a_record_a_unit`, 256 records in one unit before, 1 after).
+> Unit 43 (2026-11-26, w-hg; main 01a20182's r42 on hg-src's 57,170 revisions: "the most CPU in one 329,608 µs, ending
+> at unit 43" at 6a4dcbc6a, 952,728 µs at unit 46 at 20a49642c): a green's chain entry naming a whole tree (a push's
+> line from an empty root) was applied in one unit, one `apply_recorded` call. Its replay now applies it a slice's floor
+> a step (`verbs::replay_chain_entry` through `Green::begin_applying` and `apply_step`, `copy_slice_ns`), the run kept
+> with the entry between steps (`a_restarts_replay_applies_a_whole_trees_entry_a_slice_at_a_time`: one entry of 200
+> files in 2,813 steps at a 1 ns budget, one before). The start line now names the heaviest slice's longest unit by its
+> kind and time ("its longest unit a green's chain step of N µs"; `RecoverySlices::unit_done` takes its unit's kind),
+> so the next reading says which unit held it. Owed: main's r42 rerun.
 
 > **A daemon whose control shard was busy with recovered work stopped itself, and its anchor restarted it into the same
 > work (2026-11-20; CLOSED, g226; found by w-interop's git matrix).** On debug main 3e1983bc9, a 56 MB push of git/git
@@ -7745,6 +9696,11 @@
 >   charged the client's own shard, which counts no periods on a two-shard node, and 3 of its 6 runs failed anyway, two
 >   at `FROZEN_CAP` (304 s) and one at its 900 s timeout. **Open (daemon):** the takeover a restarted successor runs on
 >   its own live volume leaves the owner shard without the volume while the routing names the node its owner.
+>   **FIXED 2026-11-23 (w-chaos; A-890, main's rulings of 22:12 to 22:30).** The cause was the rerun fencing its own
+>   adoption one epoch up through its holders' pages: a holder refused the successor's resumed log as stale, and the
+>   successor marked itself superseded. The adoption is now persisted with its copy (`Acceptor::adopted`, image 35, delta
+>   13), and the rerun settles it at its own epoch; above that epoch it asks by name only. The fleet tests retry
+>   `Overloaded`, charged in the slowest fleet coordinator. Reds: the two daemon tests in A-890.
 > - `each_candidate_stopped_in_turn_holds_no_write_and_catches_up` (live_fleet): one write took 1.539 s with a
 >   candidate stopped, 6.2 times its bound `STOPPED_WAIT` (a quarter of the liveness budget, 250 ms). The bound is the
 >   test's timing bet, placed between the two regimes it was derived from (3–5 ms and 489–783 ms).
@@ -13405,6 +15361,122 @@ population by its **median**, which a handful of merges cannot move and a grain 
 huge page would move all sixty-four of. **A sum cannot tell a merge from a regression; an order statistic
 can.**
 
+### 8a-tsan-sweep. One sweep held the TSan lane for hours, and one Subversion test fails under it (2026-11-24, open)
+
+Main's TSan step (62 minutes, three times diag 45315777446's 20 min 38 s) timed out on main run 45461883678 at
+62.6 minutes. Diag 45411303175 (7d6874639, ubuntu-latest, its step held to 300 minutes) took 234 minutes. Its log's
+timestamps put 3 h 26 min of that in one test, `content_ranges::tests::a_sweep_completes_within_its_bound_and_holds_every_range_to_its_bytes`
+(14:34 to 18:00), where the rest of the server's library took 16 min 15 s. The sweep runs on one shard, so it has no
+second thread for ThreadSanitizer to watch, while every byte it holds to is read through the shared object's atomics
+(A-171), each intercepted. The lane now leaves it out (`SERVER_SKIPPED` in `xtask/src/tsan.rs`, with that reason;
+it runs in every other lane), and the step's limit is three times the measured pass without it: 31 min 41 s,
+95 minutes.
+
+Open (w-svn): the same diag's one failure in 1,306 library tests,
+`daemon::tests::a_subversion_commits_stored_text_survives_a_crash_right_after_its_entry` (daemon.rs:9662,
+`seen` other than `Some((true, 0, false))` under the instrumentation's slowdown). The lane cannot pass until it is
+fixed or explained.
+
+### 8a-hook-exit. Under load, a hook's exit completes seconds late, in batches, and the hook tests' fixed bounds fail on it (2026-11-25, open)
+
+Main's flake list (w-hg's parallel runs; w-git's loops under 8 to 24 CPU burners, full output kept in
+`~/.cache/w-git-ssh-flake-run*.log` and `~/.cache/w-git-hook-red-run*.log` on the MacBook, 18 cores). At load 35 to 48,
+these fail together in one run, never alone:
+- `hook_driver::tests::hooks_spawned_at_once_each_end_at_their_own_exit` (a refusing hook's run 2.2 to 9.4 s against
+  2 s);
+- `git_hooks::tests::a_git_hook_runs_in_its_view_at_each_of_receive_packs_points` ("the run answered within the
+  test's bound", 10 s);
+- `git_push::tests::t_a665_a_push_whose_hooks_accept_lands_and_post_receive_runs_after_the_update` and
+  `t_a665_an_update_hook_refuses_its_own_command_alone` ("the push went no further within the test's bound").
+
+What was measured (temporary instrumentation in `hook_driver`, since removed):
+- **A stranded run.** The run waits with its words ended, its exit unseen and no deadline (a first run has none; its
+  client leaving is its only end, by design). 16 to 29 strands a run under burners, none in quiet runs.
+- **Not a lost wake.** At the moment it strands, the hook's status is not readable (`waitid` with `NOWAIT | NOHANG`) in
+  79 of 82 strands; the 3 readable were within the kernel's microseconds between the exit note and the status. The
+  run's wait is not missing an event: the hook has closed its descriptors and not finished exiting.
+- **Not starved teardown.** `ps` on a lingering hook reads `?E` (exiting), wait channel `-`, 0 CPU time, 0 RSS, 4 to
+  9 s after its start: its threads and address space are already gone.
+- **Not the sleeping hooks.** Killing the test's sleeping hooks at 8 s instead of 4 s left no run over 1 s in 4 runs at
+  load 53 to 65; with the kill back at 4 s, stranded runs ended at 1.37 and 1.54 s, not at 4.
+- **Released in batches.** Nine refusing hooks' exits completed within 5 ms of each other (1.368 to 1.373 s), four
+  more within 0.5 ms: one process-wide hold, released at once.
+- **Same moments, same process: the SSH edge.** The four seat and client-gone tests in `vcs_ssh::tests::serve` and
+  the two hg-over-SSH tests (`a_rekey_during_a_blocked_write_sends_no_byte_twice`,
+  `an_ssh_clone_past_many_windows_is_answered_whole`) failed in the same runs, each with the server's close not seen
+  within the client's 4 s. `vcs_ssh` alone stayed green 6 of 6 under 24 burners (load about 32): its stalls come with
+  activity elsewhere in its own test process.
+
+**The tests' bounds stay.** They are liveness-derived Shapes (`hook_driver`'s `QUICK_RUN_NS`, half a holder's four
+windows; `git_hooks::tests::TEST_BOUND_NS`, ten windows), and they are what fails during the stall. A bound measured
+at a test's start cannot see an episode that begins mid-test, and a quiet exit (2 to 18 ms) would make it tighter, not
+safer (main's ruling, 2026-11-25). Re-judged once A-924's spawner lands: if the stall is the test process's own spawn
+bursts, the spawner takes them out of it.
+
+**Not named.** The object the exits wait on is unknown: no root on the machine, so no kernel stacks (`spindump`,
+`dtrace`). The hook driver is right to wait for the exit (git waits on a hook's exit, not its pipe; a deadline at
+words-end would cut hooks that close their output and work on). Next: a kernel stack of a stranded hook from a
+machine where one can be taken.
+
+**What it led to (a product finding).** One `posix_spawn` call costs its calling thread about 0.1 ms per 1,000 of the
+parent's open descriptors with `POSIX_SPAWN_CLOEXEC_DEFAULT`, which `slates_ipc::confined_spawn` sets on macOS
+(`~/.cache/w-git-spawnbench`, 7 reps, medians, load ~30): 0.2 to 0.45 ms at 100 descriptors, 1.2 to 4.0 ms at 10,000,
+8.0 to 13.3 ms at 100,000 (max 32 ms); without the flag, 0.5 ms at 10,000 and 1.9 to 3.2 ms at 100,000. The 342 MB
+debug test binary costs about what `/usr/bin/true` does. No measurable hold on the parent's other threads: a second
+thread's worst `dup` + `close` was 6.6 ms during the spawns and 6.0 ms with none. So a hook spawn is a long step on
+the shard that makes it, against the 1 ms bar, in a daemon holding its clients' sockets. Owed: the spawner, A-924 (w-git's
+next piece).
+
+**After A-924 (main's 8a loop at 523c522c2, 2026-11-25, 12 burners, 6 rounds, load 30 to 65, logs
+`~/.cache/main-rounds/loop-8a/run-*.log` on the MacBook).** 8 wedges in 6 rounds against 120 in 4 at 5ce5e0b5f: the
+spawn storm is gone. Every wedge was "in task spawned at hook_driver.rs:842", no CPU progress and no wait for a CPU,
+1,011 to 1,031 ms, at the task's last poll (2, 4, 5 or 6 by test: the poll-2 one beside
+`a_hook_that_cannot_start_is_unstartable_by_its_cause`, which ends on its second). That poll drops the test's
+`TestSpawner`, which joined its spawner on the shard: `wait` for one installed, `join_spawner`'s liveness window and
+then the kill's `wait` for one owned, while a spawner still starting under load could not yet see its end close. Fixed:
+both joins run on a thread of their own (`spawning::join_off_the_shard`); reds
+`a_test_spawners_drop_never_joins_its_spawner_on_the_shard` (3.07 s on the shard before, a stopped spawner standing in
+for an unstarted one) and `an_owned_test_spawners_drop_never_joins_its_spawner_on_the_shard` (1.005 s, the window).
+Test-only: a daemon's owner hands its spawner to the process thread (A-924's start off the shard).
+
+`hooks_spawned_at_once_each_end_at_their_own_exit` failed 3 of 6 rounds (3.26, 3.50 and 5.92 s against `QUICK_RUN_NS`,
+2 s for the whole run). The whole run holds two starts of the 342 MB debug test binary, the spawner's and the hook's,
+which load stretches, so the bound raced the machine. Its question is whether a run ends at its hook's exit, so it is
+asked of that now: a run answers when the spawner answered its hook's exit (`hook_driver::Ended::exited_at_ns`), and a
+refusing run must end within a liveness window of it (`AFTER_EXIT_NS`), where a leaked words stream holds it its
+holder's four windows. `a_hooks_run_ends_at_its_exit_whatever_another_spawner_holds` asks the same. If the loop still
+fails either, the message now prints the time after the exit, which tells a hold from a slow start.
+
+**The rest of that loop (2026-11-25, w-git).** Main's loop at 228d0dc97 had no wedge at hook_driver.rs:842 in 6 rounds
+and both hold tests green. The other hook tests that timed a run from before its spawn are judged from their own moment
+now (`Ended::started_at_ns` beside `exited_at_ns`): `a_hooks_first_run_ends_when_its_client_leaves_and_teaches_nothing`
+from its client's leaving (1.18 s "in" failed it against one window for the whole run),
+`a_hook_past_its_learned_bound_is_killed_with_its_group_and_reaped` and the lingering child's from the hook's start,
+where the bound runs from. `git_hooks::tests::ran` holds the hook to `TEST_BOUND_NS` from its start (its client leaves
+then) and the whole to twice that (`SPAWNED_AND_RUN_NS`: the spawner's start, a start of the same binary, before it).
+`git_push`'s `a_fetch_arriving_mid_derivation_is_no_later_than_one_with_nothing_behind` failed when the task behind the
+push finished before the test thread's read arrived (0 turns, 0 handed): its read now waits on the shard for the
+derivation under way (`git_derive::behind_and_under_way`) and begins in the poll that sees it; red, the thread held 3 s
+after the push, 0 handed before and 1 now. The DAV proppatch 500 of that loop was the product: A-622's bound learned
+from one fast run killed a slower second `post-revprop-change`. Main's ruling of 2026-11-25: no bound holds a run
+until `vcs_hooks::RUNS_FOR_A_BOUND` (99) runs support the 99th percentile it claims; until then the client's
+connection is the deadline (A-622 part 3, "The bound rests on enough runs").
+`daemon_edge.rs:418` ("the answer ended inside a line (WouldBlock)", in both arms of main's join A/B at load 52 to 99):
+the edge's test clients read at a fixed patience, ten liveness windows a read, and a push's answer has no deadline of
+its own. Main's ruling (a) of 2026-11-25: every client of `vcs_http::daemon_edge`'s connect helpers (`tls_client`,
+`cleartext_client`) reads through `PatientSocket`, which waits a liveness window for a byte, and only then looks at the
+steps of the daemon serving its port (`EDGE_SHARDS`, registered by `daemon_configured`; `slates_rt::registry`'s pulse),
+waits a heartbeat and looks again: stepped, it reads on; not, it gives up typed. Reds:
+`a_patient_read_waits_for_an_answer_while_its_daemon_steps` (a fixed patience of one look gives up where the patient read
+is answered three looks later) and `a_patient_read_gives_up_on_a_daemon_that_makes_no_step` (within a look and a beat).
+The SSH seat tests' `ended: false` (the 8a loop at 228d0dc97, round 4: `a_slow_push_is_reaped_when_a_new_connection_needs_its_seat`,
+`a_passphrase_pause_is_not_cut_while_a_seat_is_free`, `a_slow_push_is_not_cut_while_a_seat_is_free`, each a whole session,
+`order [94, 98, 96, 97]`, status 0): the client judged its connection ended only where its close came within its patience,
+four liveness windows. Now `Peer::ended` reads until the close itself (`read_until_closed`), each timeout read again, as
+A-745's patient reads do: the SSH edge's phase waits close a stuck session, so a stuck server still ends it, and the seat
+tests count their reaps beside. Red: `a_connection_closed_past_the_clients_patience_is_seen_ended`, a fixed patience
+judging a connection closed three timeouts later not ended, the end itself seen.
+
 ### 8a-rustdoc. Nothing ever ran rustdoc; 95 references named things that do not exist (2026-10-20, closed)
 
 The only `RUSTDOCFLAGS` in the tree was in `xtask/src/tsan.rs`, for sanitizer flags. No lane, no xtask and no
@@ -15378,7 +17450,7 @@ or executable regression was performed by this docs change.
 | GAP-A9-11 | Separate frame classes do not bound CPU, device, arena or full-object transfer costs; resumable helper is not bounded end-to-end ingest. | §4.2/§4.9: all-resource QoS, bounded quanta/credits, verified named and unknown-length transfer, cancellation and release. | AC-0.10/T-0.10; AC-7.7/T-7.8; Phases 0/7/8. |
 | GAP-A9-12 | Closed registry, distinct identities with type-enforced causation, and typed loss/absence markers built and proven by use single-node (`e18619a`); open: cross-node trace propagation and the fleet/archive emitters (§4.8/§4.10 integration). (Was: signal names/absence and request-vs-trace causation not enforced end to end; nine spans were called seven.) | §4.14: closed registry, absence/freshness semantics, distinct identities and telemetry loss markers. | AC-0.11/T-0.11; Phase 0 foundation with surface/fleet integration. |
 | GAP-A9-13 | **Built single-node (2026-09-14, `docs/wip/clean-digest.md`):** verified current digest only (`Overlay::digest`, the `Digest` verb on the wire/CLI/MCP); invalidated before any mutation (`copy_up`, `base_forget`, listing refresh); bounded cache discovery (`Store.digests`, `digest_capacity`, typed counted `DigestCacheFull`); watcher hints backed by revalidation, overflow drops all. Owed: cooperative slicing of the hash, sealed-content digests, SDK exposure. (Was: clean-file digest export and bounded cache discovery not implemented; stale source knowledge must not imply clean content.) | §4.15: verified current digest only; invalidate before mutation; watcher hints backed by revalidation. | AC-1.17/T-1.21; Phase 1 core and bridge integration. |
-| GAP-A9-14 | Service-level Work/Green roles, CLI/MCP flow, pinned attachments and distributed recomputation **built** (2026-09-13, `docs/wip/merge-service.md`). **Mounted work and green landing built** (2026-11-20, A-774, `crates/server/src/mounted_work.rs`): a work mounts like any volume (a slot under its id, seeded over its base), its mount's journal is declared into it at submit, and a green's head lands under a grant; ten editors by use (`crates/server/tests/mounted_work.rs`). A mount follows its work's base once it moves (2026-11-20, A-774 R4; a file the mount changed stays its own, so another work's later change to it is undone by the mount's next save of it). A save through a mount is refined into the edits it made (2026-11-20, A-774 part 5 with A-776). A mount's unsubmitted writes survive a restart (2026-11-20, A-774 part 4: the slot rebuilt from its image). A mount reads its green's pinned version where it lies (2026-11-20, A-774 part 2: 8 mounts over 64 MiB add 1.5 MB, 548 MB before; `tests/mounted_work_cow.rs`). Remain: a work over a green on another shard mounts nothing, a green landed again into a directory holding its earlier landing conflicts on every changed file (part 3 lands its head without a copy, but the plan holds no witness of the earlier landing; incremental landing owed), the landing view's tree is loaded in one step (slicing owed), a work with declared changes is refused a mount, only the NFS, FUSE and WinFsp bridges lend the green to a mount's base (virtio-fs and the file verbs refuse typed), the extent-backed chain. A work over a green costs its divergence, not the green (2026-11-20, `tests/work_cow.rs`: 16 works over 64 MiB add 1.2 MB, 975 MB with a copy per work; the 1 to 100 k files, 1 MB to 1 GB, 1 to 100 works grid is in run-requests). A work's first edit holds what it wrote as pieces over the base, never the file (A-790, 2026-11-20: 8 one-byte edits of a 64 MiB file add 32 KiB, were 201 MB). (Was: pure merge core lacked service-level Work/Green roles, CLI/MCP flow, pinned attachments and distributed recomputation.) | §4.16: complete immutable green base, writeback barrier, declared operations only, input retention and placed-before-reference. | AC-6.13/T-6.15; AC-8.19/T-8.17; Phases 6/8. |
+| GAP-A9-14 | Service-level Work/Green roles, CLI/MCP flow, pinned attachments and distributed recomputation **built** (2026-09-13, `docs/wip/merge-service.md`). **Mounted work and green landing built** (2026-11-20, A-774, `crates/server/src/mounted_work.rs`): a work mounts like any volume (a slot under its id, seeded over its base), its mount's journal is declared into it at submit, and a green's head lands under a grant; ten editors by use (`crates/server/tests/mounted_work.rs`). A mount follows its work's base once it moves (2026-11-20, A-774 R4; a file the mount changed stays its own, so another work's later change to it is undone by the mount's next save of it). A save through a mount is refined into the edits it made (2026-11-20, A-774 part 5 with A-776). A mount's unsubmitted writes survive a restart (2026-11-20, A-774 part 4: the slot rebuilt from its image). A mount reads its green's pinned version where it lies (2026-11-20, A-774 part 2: 8 mounts over 64 MiB add 1.5 MB, 548 MB before; `tests/mounted_work_cow.rs`). Remain: a work over a green on another shard mounts nothing, a green landed again into a directory holding its earlier landing conflicts on every changed file (part 3 lands its head without a copy, but the plan holds no witness of the earlier landing; incremental landing owed), the landing view's tree is loaded in one step (slicing owed), a work with declared changes is refused a mount, the NFS, FUSE, WinFsp and (since A-899, 2026-11-24) virtio-fs bridges lend the green to a mount's base (the file verbs refuse typed), the extent-backed chain. A work over a green costs its divergence, not the green (2026-11-20, `tests/work_cow.rs`: 16 works over 64 MiB add 1.2 MB, 975 MB with a copy per work; the 1 to 100 k files, 1 MB to 1 GB, 1 to 100 works grid is in run-requests). A work's first edit holds what it wrote as pieces over the base, never the file (A-790, 2026-11-20: 8 one-byte edits of a 64 MiB file add 32 KiB, were 201 MB). (Was: pure merge core lacked service-level Work/Green roles, CLI/MCP flow, pinned attachments and distributed recomputation.) | §4.16: complete immutable green base, writeback barrier, declared operations only, input retention and placed-before-reference. | AC-6.13/T-6.15; AC-8.19/T-8.17; Phases 6/8. |
 | GAP-A9-15 | Evidence surface built (2026-09-14, `docs/wip/conformance.md`): a typed record per transport × suite rendered as a doc-truth matrix, with `cargo xtask conformance` driving the real binary over a real mount and a CI `conformance` lane; on macOS NFS fsx and fsstress pass, the workloads differ by two declared NFS limits (AppleDouble sidecars, SQLite WAL) and pjdfstest ran unprivileged (3,348/3,331/2,007) with its failures categorized, none reviewed as expected; Linux runs as a LIMITED root-NFS adapter, Windows/virtio-fs/OCI and the pressure/failure suites are typed skips. Historical overstatement is closed by construction; the transport guarantees themselves remain open. (Was: native/guest POSIX, strict RAM residency and grant-only disk effects lack complete transport-specific evidence; historical stages overstate coverage.) | §4.6, Part 6 and EQUIVALENCE.md: explicit semantics/boundaries; report skipped lanes and limited adapters honestly. | AC-9.7/T-9.1 plus original conformance/workload gates; Phase 9, prerequisite gates run in their owning phase. |
 
 **Additional decisions/evidence owed.** Phase 4 must establish the supported VMM/device seam,
@@ -26607,7 +28679,7 @@ three runs of three on the merge 287055d5b: 41-42 MiB before the burst, 1,341-1,
 256 MiB burst (bound: under a quarter of the burst). The same with the wait's original 250 ms sleep as with a yield, so
 the wait is not the cause. Not chased.
 
-### 2026-11-20: one submit of a 1 GiB or 100,000-file changeset holds its shard past the liveness window — CLOSED (Wave 9 `e03254380`, 2026-11-24; A-892, 2026-11-25)
+### 2026-11-20: one submit of a 1 GiB or 100,000-file changeset holds its shard past the liveness window — CLOSED (Wave 9 `e03254380`, 2026-11-24; A-936, 2026-11-25)
 A seed work holding a whole 1 GiB green (1,000 files of 1 MiB) or a 32 MiB green of 100,000 files, submitted at once,
 spun shard 0 for 1,097 ms of CPU without a step against its 1,025 ms window; with no anchor the watchdog ended the
 daemon (exit 4: "shard 0 is spinning ... in task spawned at crates/server/src/identities.rs:243"). Release, Mac Studio
@@ -26618,7 +28690,7 @@ before its seed was split.
   large (`> CARRIED_INCREMENT_MAX`) local and off-owner submits across shard turns under the step quantum. Verified:
   `edit_merge_bench --quiet-only --files 100000` now completes 3/3 runs across all 5 forms (`accept`, `identical`,
   `conflict`, `rebase`, `accept_one`) with 0 watchdog kills and flat p50 (`26.8–44.2 µs`).
-- **Closed for 1 GiB single-changeset submit, checkpoint, and disk landing (A-892, 2026-11-25):**
+- **Closed for 1 GiB single-changeset submit, checkpoint, and disk landing (A-936, 2026-11-25):**
   1. **Submit & commit (local and cross-shard):** `laid_post_state` reserves virtually with zero upfront zero-fill and
      copies per-op sub-slices (`verbs::lay_op_slice`); `IncrementEncoder` encodes in `copy_slice_bytes` slices;
      `AheadHold::from_encoded` stages large encodings chunk-by-chunk into `state.held_content` and frees the buffer
@@ -26785,9 +28857,15 @@ A plain debug build on adacachy2 (db3ddff02) sorted the reds:
   - Both A-859 tests (`vcs_http`'s and `vcs_ssh`'s, a client that reads late): none of the edge's 63 and 30 writes
     found the socket full, the client's tenth of a liveness window over before the slowed edge had filled it.
     `vcs_ssh`'s had also failed on plain Linux at a load of 35 to 70 on adacachy2, where no slowdown is declared, so a
-    scaled lateness would leave it. **Open, next:** the edges tell the exchange or command when a write first waits,
-    and status counts the writes waiting on a client now; the client reads once one waits (main 01a20182's ruling of
-    2026-11-23 20:08).
+    scaled lateness would leave it. **Fixed (2026-11-23, w-tsan; main 01a20182's ruling (a) of 20:08):** each edge
+    counts a write live from its first pend until it ends or is dropped (`vcs_http.writes_waiting`,
+    `vcs_ssh.writes_waiting` in the status report, readings, not counts) and tells the exchange or the command at that
+    pend (`Exchange::write_waits`, `Command::write_waits`, which the SSH wrappers pass on); each test's client reads
+    nothing until a write waits, then checks every byte. The SSH test's 960 KiB never filled a loopback socket pair whose
+    reader reads nothing (with the gate, no write waited in 20 runs of 20), so it writes 8 MiB, as the HTTP test's reply.
+    On adacachy2 at a load of 45 to 70: the old SSH test 0 of 20 green and the new 20 of 20; the old HTTP test 20 of 20
+    there (it failed under TSan) and the new 20 of 20; with the gate removed the HTTP client, reading at once, saw no
+    write wait in 20 runs of 20, while the SSH client, slower than its edge, still saw one in 20 of 20.
   - `memory_gauges`'s `the_control_shards_memory_status_names_glibcs_bytes_where_glibc_runs`: no `malloc_*` row, since
     the runtime's allocator replaces glibc's and glibc's figures read zero. **Fixed:** the test tells that build by
     `cfg(slates_tsan)` and expects no row there.
@@ -26808,8 +28886,16 @@ A plain debug build on adacachy2 (db3ddff02) sorted the reds:
   go before; 81 brought back", file 81's bring-back false. Not a patience: the bring-backs run in one task on the
   shard, whose 60 s wait held. `hg_push::bring_back` answers a bare false for each of four refusals (no such revision,
   no text from the store, nothing taken, no room in the content store), each through `.ok()?`, so nothing says which.
-  **Open:** reproduced first, then a typed refusal passed on through `homes::bring_back_landed`, a counter for each
-  kind (main 01a20182's ruling of 2026-11-23 20:08, §2 item 9).
+  **Fixed (2026-11-23, w-tsan; main 01a20182's rulings of 21:25 and 21:30):** the content store's room, asked inside
+  `lent_state`, where the shard's chunk store, and with it the arena's pool, is the content store's for the step. The
+  step had only the arena's slack, which a publication's give-back (`Store::release_idle`) leaves at 407,277 bytes, so
+  the 49th file of 120 was refused `OverBudget { need: 8192, room: 5869 }`. Plainly 2 runs of 100 on adacachy2 at a load
+  of 47; with a publication pinned before the bring-backs 10 of 10 red, and 10 of 10 green with the room made outside
+  the lend. Six steps asked so (`bring_back`, `bring_back_log`, two `brought_back` sites in `hg_push`, two in
+  `hg_import`), all moved out. Room asked inside a lend is now refused by its own kind at its first put
+  (`ContentRefused::OutOfReach`, counted `vcs_store.room_out_of_reach`), and the bring-back's refusal is typed through
+  `homes::bring_back_landed` and `homes::read` (`BringBackRefused`, `LandedRefused`, `HomeReadRefused`), each kind
+  counted. docs/bugs/2026-11-23-a-bring-back-asked-for-room-inside-a-lend.md.
 
 ### 2026-11-23: the Miri lane stalled in the runtime's cell table — fixed (w-tsan, main 01a20182's order; w-wall's finding)
 CI's Miri lane ("miri + loom (mem, rt, wire)") would next stall in slates-rt's
@@ -26831,7 +28917,7 @@ stall fails the lane in bounded time rather than holding main's CI group: the st
 45251228315, and every main run behind it waited and was replaced unrun. Not run on a Mac first: this MacBook was at
 load 87 to 145, kiln's Studios refused the tree's sync, and adacachy2 has no Miri component.
 
-### 2026-11-24: per-client FD exhaustion and clean-disconnect seat/FD leak on macOS, Linux, and Windows — CLOSED (A-890; `1d97b6793`, `56658a5e5`)
+### 2026-11-24: per-client FD exhaustion and clean-disconnect seat/FD leak on macOS, Linux, and Windows — CLOSED (A-934; `1d97b6793`, `56658a5e5`)
 Under 10,000-client concurrency runs, the daemon and clients exhausted host file descriptors (`EMFILE` / `kern.num_files`)
 and leaked seats, attachments, and ring mappings on macOS and Windows when in-process clients dropped without process
 exit.
@@ -26851,7 +28937,7 @@ exit.
   seats/attachments/FDs on drop); `kern.num_files` delta ~0 across 40,000+ TCP sockets (Axis A1), 10,000 agentic IPC
   clients (Axis B), 800-client mixed chaos (Axis D), and 117/117 compliance rows.
 
-### 2026-11-24: Meta-scale tip-to-toe optimization waves (Waves 7–10: `5e4fcc9fb`..`b42ff020a`, A-891) — recorded, remaining structural ceilings noted
+### 2026-11-24: Meta-scale tip-to-toe optimization waves (Waves 7–10: `5e4fcc9fb`..`b42ff020a`, A-935) — recorded, remaining structural ceilings noted
 All four subsystem waves (Wave 7 runtime/memory/VCS acceptors, Wave 8.1/8.2A/8.2B merge & conflict engine, Wave 9
 VFS/IPC/large-submit slicing, Wave 10 Hg/SVN/Git hot paths & SVN 2.48× index heap compaction) landed with 117/117 VCS
 compliance matrices green, 0 oracle/lost failures at 10,000 agentic clients (`24,070 verdicts/s`), and full
@@ -26866,7 +28952,7 @@ interleaved head-to-head stock results recorded in `BENCHMARKS.md`.
     queue drops (`ETIMEDOUT`) and loopback mbuf exhaustion (`ENOBUFS`); slates survives with 0 crashes/restarts and
     bounded RSS (`246.6 MiB` peak on `git-http N=10,000`).
 
-### 2026-11-26: Git wire-protocol hardening (`object-info`, edge-kind validation, D/F parity, hidden-ref redaction, O(1) cooperative atomic pacing) — CLOSED (A-895)
+### 2026-11-26: Git wire-protocol hardening (`object-info`, edge-kind validation, D/F parity, hidden-ref redaction, O(1) cooperative atomic pacing) — CLOSED (A-938)
 Live adversarial probing against stock Git 2.56.1 over HTTP and SSH closed pack edge-kind validation against existing
 objects, `(pack, offset)` away-progress keying, `object-info=size type` and bare missing/unreachable `<oid> ` parity
 (SHA-1 and SHA-256, hidden-ref visibility enforced), stock Git 2.56.1 atomic/non-atomic D/F and porcelain parity with

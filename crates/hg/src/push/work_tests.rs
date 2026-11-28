@@ -41,6 +41,11 @@ struct Kept {
 }
 
 impl Held for Kept {
+  /// Texts in memory: no content store holds their bytes, so a push names no file for them.
+  fn stores_bytes(&self) -> bool {
+    false
+  }
+
   fn changeset_text(&self, node: &Node) -> Option<Cow<'_, [u8]>> {
     self
       .changesets
@@ -710,6 +715,11 @@ struct LetGo<'k> {
 }
 
 impl Held for LetGo<'_> {
+  /// Texts in memory: no content store holds their bytes, so a push names no file for them.
+  fn stores_bytes(&self) -> bool {
+    false
+  }
+
   fn changeset_text(&self, node: &Node) -> Option<Cow<'_, [u8]>> {
     self.kept.changeset_text(node)
   }
@@ -787,6 +797,7 @@ fn a_work_reading_texts_not_at_hand_waits_and_asks_the_store_for_each() {
       payload: [0; 32],
       offset: 0,
       len: 0,
+      chunk: false,
     };
     building.give_rows(vec![vec![Some(StoredRevision {
       text: [1; 32],
@@ -808,4 +819,183 @@ fn a_work_reading_texts_not_at_hand_waits_and_asks_the_store_for_each() {
   };
   assert_eq!(built.unwrap(), whole, "the work the one-call build makes");
   assert!(waits > 0, "the read-through ran");
+}
+
+/// A repository whose manifest texts are not at hand until fetched (goal 93, C1 (1): the manifests' texts let go once
+/// landed): it knows each manifest it holds, and gives a manifest's text only once its owner fetched it.
+struct ManifestsLetGo<'k> {
+  /// The repository whose texts it gives once fetched.
+  kept: &'k Kept,
+  /// The manifests fetched so far.
+  fetched: BTreeSet<Node>,
+}
+
+impl Held for ManifestsLetGo<'_> {
+  fn changeset_text(&self, node: &Node) -> Option<Cow<'_, [u8]>> {
+    self.kept.changeset_text(node)
+  }
+
+  fn manifest_text(&self, node: &Node) -> Option<Cow<'_, [u8]>> {
+    if !self.fetched.contains(node) {
+      return None;
+    }
+    self.kept.manifest_text(node)
+  }
+
+  fn holds_manifest(&self, node: &Node) -> bool {
+    self.kept.manifest_text(node).is_some()
+  }
+
+  fn file_text(&self, path: &[u8], node: &Node) -> Option<Cow<'_, [u8]>> {
+    self.kept.file_text(path, node)
+  }
+
+  /// As the repository it gives texts of (A-887).
+  fn stores_bytes(&self) -> bool {
+    self.kept.stores_bytes()
+  }
+}
+
+/// Goal 93, C1 (1) P3 (main's ruling of 2026-11-23 20:53: the manifests' texts off the content store, the push's work
+/// reading one not at hand through the changeset store). Do: land `default`'s line to revision 3 of the stock bundle;
+/// begin the work moving it to revision 7 over a repository that holds every revision but gives no manifest text until
+/// fetched, fetching each manifest the layout says is not at hand and beginning again; build the work. Expect: each
+/// refusal `NotAtHand` naming a manifest the repository holds, at most one for each tree's manifest; then the work the
+/// one-call build makes over the whole repository. Red before: refused `MissingManifest`, the push refused.
+#[test]
+fn a_work_over_manifests_not_at_hand_asks_for_each_and_lays_out_again() {
+  use crate::index::Log;
+  let verified = verify::verify(&stock_part(Version::V03), &Kept::default(), &mut room()).unwrap();
+  let mut kept = Kept::default();
+  kept.keep(&verified, |_| true);
+  let mut green = Green::new();
+  let third = log_node(3);
+  land(&mut green, None, &third, (&verified, &Kept::default()));
+  let head = log_node(7);
+  let moved = Move {
+    name: NAME,
+    base_version: green.head(),
+    base: Some(&third),
+    head: &head,
+  };
+  let nothing = Verified::default();
+  let whole = tree::work(&moved, &green, (&nothing, &kept), WORK_ROOM, &mut room()).unwrap();
+  let mut away = ManifestsLetGo {
+    kept: &kept,
+    fetched: BTreeSet::new(),
+  };
+  let mut asked = Vec::new();
+  let mut building = loop {
+    let pace = slates_merge::pace::Pace::unbounded();
+    match tree::begin_work(&moved, (&nothing, &away), (WORK_ROOM, pace), &mut room()) {
+      Ok(building) => break building,
+      Err(tree::WorkRefused::Layout(tree::LayoutRefusal::NotAtHand { log, node })) => {
+        assert_eq!(log, Log::Manifest);
+        assert!(kept.manifest_text(&node).is_some(), "a manifest it holds");
+        asked.push(node);
+        away.fetched.insert(node);
+      }
+      Err(other) => panic!("refused {other:?}"),
+    }
+    assert!(
+      asked.len() <= 2,
+      "one ask for each tree's manifest: {asked:?}"
+    );
+  };
+  assert_eq!(asked.len(), 2, "the base's and the head's manifests asked");
+  let built = loop {
+    if let Some(built) = building.advance(&green, (&nothing, &away)) {
+      break built;
+    }
+  };
+  assert_eq!(built.unwrap(), whole);
+}
+
+/// The clock a test's owed build is paced by: none, so a turn holds the whole of its deadline's quantum.
+fn no_clock() -> u64 {
+  0
+}
+
+/// `green` owes the push moving it from `base` (its version and head changeset) to `head` (P2), its trees named by their
+/// changesets (`tree::changeset_tree`), then is materialized as the server materializes a line: both changesets laid out
+/// over `revisions` (`Layout::lay_out_owed`), the green's own owed build advanced over them as the materializer lends them
+/// (`Layout::lend`) and the
+/// work committed (`Green::materialize`). The work it committed.
+fn materialized(
+  green: &mut Green,
+  base: Option<(u64, &Node)>,
+  head: &Node,
+  revisions: (&Verified, &Kept),
+) -> slates_merge::Increment {
+  let push = slates_merge::push::Push {
+    name: NAME,
+    base_version: base.map_or(0, |(version, _)| version),
+    base_tree: base.and_then(|(_, node)| tree::changeset_tree(node)),
+    tree: tree::changeset_tree(head).unwrap(),
+    head: Some(head.as_slice()),
+  };
+  let owed = slates_merge::push::DeferredPush::of(&push);
+  assert_eq!(green.defer(owed), Some(push.base_version + 1));
+  let mut layout = tree::Layout::default();
+  if let Some((_, node)) = base {
+    layout.lay_out_owed(node, revisions, &mut room()).unwrap();
+  }
+  layout.lay_out_owed(head, revisions, &mut room()).unwrap();
+  assert!(layout.laid_out(head));
+  let mut building = green
+    .materializing(slates_merge::pace::Pace::new(no_clock), WORK_ROOM)
+    .unwrap();
+  let built = loop {
+    building.pace().turn(u64::MAX);
+    let mut advanced = None;
+    layout.lend(revisions, &mut |objects| {
+      advanced = building.advance(green, objects)
+    });
+    if let Some(built) = advanced {
+      break built.unwrap();
+    }
+  };
+  assert_eq!(green.materialize(&built.increment).map(|_| ()), Ok(()));
+  built.increment
+}
+
+/// Whether two works are the same bytes: their identity, base, document and post-state.
+fn same_work(owed: &slates_merge::Increment, eager: &slates_merge::Increment) -> bool {
+  owed.id == eager.id
+    && owed.base == eager.base
+    && owed.doc.encode() == eager.doc.encode()
+    && owed.post_state == eager.post_state
+}
+
+/// P2 for Mercurial (main's ruling (A) of 2026-11-26, the many-heads push's (2) and (3)): a line's push owed rather
+/// than built when it lands, its trees named by their changesets. Do: for each of stock 7.2's heads (`default`'s revision
+/// 7, `stable`'s 2), owe an empty green the line's push and materialize it (`materialized`); make the same work eagerly
+/// (`tree::work`) on another empty green. Then on two greens holding revision 1, owe one the move to revision 3 and
+/// materialize it, and make the other's eagerly. Expect: each owed work the eager one byte for byte (its identity,
+/// base, document and post-state), each green holding what `hg cat` recorded, and both greens' identities alike.
+#[test]
+fn a_lines_owed_push_materialized_is_the_eager_work_byte_for_byte() {
+  let verified = verify::verify(&stock_part(Version::V03), &Kept::default(), &mut room()).unwrap();
+  let revisions = (&verified, &Kept::default());
+  for rev in [7, 2] {
+    let (mut owed, mut eager) = (Green::new(), Green::new());
+    let made = materialized(&mut owed, None, &log_node(rev), revisions);
+    let built = land(&mut eager, None, &log_node(rev), revisions);
+    assert!(same_work(&made, &built.increment), "revision {rev}");
+    holds_checkout(&owed, rev);
+    assert_eq!(
+      owed.head_identity(),
+      eager.head_identity(),
+      "revision {rev}"
+    );
+  }
+  let (mut owed, mut eager) = (Green::new(), Green::new());
+  land(&mut owed, None, &log_node(1), revisions);
+  land(&mut eager, None, &log_node(1), revisions);
+  let base = (owed.head(), &log_node(1));
+  let made = materialized(&mut owed, Some(base), &log_node(3), revisions);
+  let built = land(&mut eager, Some(base), &log_node(3), revisions);
+  assert!(same_work(&made, &built.increment), "the move from 1 to 3");
+  holds_checkout(&owed, 3);
+  assert_eq!(owed.head_identity(), eager.head_identity());
 }

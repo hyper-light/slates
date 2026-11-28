@@ -371,3 +371,8 @@ fn land_and_verify_single_seed(
   }
   land_wall
 }
+
+// This test binary's spawner role (A-924): a daemon it starts in process starts its spawner as this binary, which runs
+// this test alone and serves.
+#[cfg(unix)]
+slates_ipc::spawner_role!();

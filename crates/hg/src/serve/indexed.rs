@@ -56,7 +56,7 @@ use std::borrow::Cow;
 
 use slates_vcs::{ContentId, ContentStore};
 
-use super::getbundle::{Linked, Logged, Store, StoredDelta};
+use super::getbundle::{FileEntry, Linked, Logged, Store, StoredDelta, WholeLog};
 use super::{Refusal, Repository, Rev};
 use crate::filerev::MARKER;
 use crate::index::{ChangesetRow, HgIndex, Log, NONE};
@@ -113,6 +113,9 @@ pub struct Lends {
   pub in_place: u64,
   /// Texts copied: longer than a window, or a file revision's block and bytes put back together.
   pub copied: u64,
+  /// Manifests rebuilt whole from their chains (each its chain's root copied and its deltas applied): what a fetch
+  /// sends whole of a manifest it could send as its stored delta (main's churn at fed0b8164: 30.7% of a 57k clone's).
+  pub rebuilt: u64,
 }
 
 /// A served changeset from the first that is not public on: its changelog revision and its phase.
@@ -149,6 +152,11 @@ impl Walked {
   }
 }
 
+/// The changelog's and the manifests' texts by (log path, node), as the tests' changeset store answers them
+/// ([`Indexed::answering_log_texts`]).
+#[cfg(test)]
+pub(crate) type LogTexts = std::collections::BTreeMap<(Vec<u8>, Node), Vec<u8>>;
+
 /// A repository's served view over its index (module docs).
 #[derive(Debug)]
 pub struct Indexed<'a> {
@@ -173,10 +181,19 @@ pub struct Indexed<'a> {
   census: Census,
   /// How the texts were lent.
   lends: Cell<Lends>,
+  /// The most bytes of texts one want of a fetch asks the changeset store for ([`Store::text_bytes_a_step`]).
+  text_step: u64,
   /// The tests' changeset store answered at once from the index's own texts ([`Indexed::answering_from_its_texts`]),
   /// each text by its identity as the rows named it; none in the daemon, whose changeset store answers between steps.
   #[cfg(test)]
   from_texts: Option<core::cell::RefCell<std::collections::BTreeMap<[u8; 32], Vec<u8>>>>,
+  /// The changelog's and the manifests' texts the tests' changeset store answers with, by (log path, node), saved
+  /// before their windows were let go ([`Indexed::answering_log_texts`]); and how many it answered.
+  #[cfg(test)]
+  log_texts: (LogTexts, Cell<u64>),
+  /// Each want of texts the tests' changeset store answered: how many texts, and the bytes they held together.
+  #[cfg(test)]
+  texts_asked: core::cell::RefCell<Vec<(usize, u64)>>,
 }
 
 impl<'a> Indexed<'a> {
@@ -184,12 +201,13 @@ impl<'a> Indexed<'a> {
   /// changeset the changelog holds that 7.2's `served` filter keeps, numbered densely from 0, oldest first. The
   /// filter's state and the view's are charged to `room` before they are made. Refused past `room`; for a marker the
   /// store cannot read; and for a changelog row from the first changeset that is not public on that the index cannot
-  /// read, or that names a parent at or after itself (`Graph` then names the changelog's revision).
+  /// read, or that names a parent at or after itself (`Graph` then names the changelog's revision). A fetch over it asks
+  /// the changeset store for at most `text_step` bytes of texts a want ([`Store::text_bytes_a_step`]).
   pub fn new(
     index: &'a HgIndex,
     store: &'a ContentStore,
     state: State<'a>,
-    room: &mut Admission,
+    (text_step, room): (u64, &mut Admission),
   ) -> Result<Indexed<'a>, Refusal> {
     let lends = Cell::new(Lends::default());
     let markers = lend_markers(index, store, state.markers, &lends, room)?;
@@ -217,8 +235,13 @@ impl<'a> Indexed<'a> {
       markers,
       census,
       lends,
+      text_step: text_step.max(1),
       #[cfg(test)]
       from_texts: None,
+      #[cfg(test)]
+      log_texts: Default::default(),
+      #[cfg(test)]
+      texts_asked: Default::default(),
     })
   }
 
@@ -230,29 +253,25 @@ impl<'a> Indexed<'a> {
     self
   }
 
-  /// Reads one revision's full text for [`given_from_texts`].
+  /// The view answering as [`Indexed::answering_from_its_texts`] does, the changelog's and the manifests' texts from
+  /// `texts`, by (log path, node), saved before their windows were let go (goal 93, C1 (1)).
   #[cfg(test)]
-  fn text_for_log(&self, path: &[u8], node: &Node) -> Option<Option<Vec<u8>>> {
-    let mut room = Admission::new(u64::MAX);
-    if path == crate::push::intake::CHANGELOG_PATH {
-      let text = self
-        .index
-        .rev(self.store, Log::Changelog, node)
-        .and_then(|rev| self.index.changeset(self.store, rev))
-        .and_then(|row| self.store.object_bytes(&row.text, row.len));
-      return Some(text);
-    }
-    let log = if path == crate::push::intake::MANIFEST_PATH {
-      Log::Manifest
-    } else {
-      Log::File(path)
-    };
-    Some(
-      self
-        .logged(log, node, &mut room)
-        .ok()?
-        .map(|logged| logged.text.into_owned()),
-    )
+  pub(crate) fn answering_log_texts(mut self, texts: LogTexts) -> Self {
+    self.log_texts.0 = texts;
+    self.answering_from_its_texts()
+  }
+
+  /// How many of the changelog's and the manifests' texts the tests' changeset store answered
+  /// ([`Indexed::answering_log_texts`]).
+  #[cfg(test)]
+  pub(crate) fn log_texts_answered(&self) -> u64 {
+    self.log_texts.1.get()
+  }
+
+  /// Each want of texts the tests' changeset store answered: how many texts, and the bytes they held together.
+  #[cfg(test)]
+  pub(crate) fn texts_asked(&self) -> Vec<(usize, u64)> {
+    self.texts_asked.borrow().clone()
   }
 
   /// [`Store::stored_now`] from the index's own texts ([`Indexed::answering_from_its_texts`]).
@@ -269,7 +288,21 @@ impl<'a> Indexed<'a> {
         for (path, nodes) in logs {
           let mut log = Vec::new();
           for node in nodes {
-            let text = self.text_for_log(path, node)?;
+            let mut room = Admission::new(u64::MAX);
+            let saved = self.log_texts.0.get(&(path.clone(), *node)).cloned();
+            if saved.is_some() {
+              self
+                .log_texts
+                .1
+                .set(self.log_texts.1.get().saturating_add(1));
+            }
+            let text = match saved {
+              Some(text) => Some(text),
+              None => self
+                .logged(Log::File(path), node, &mut room)
+                .ok()?
+                .map(|logged| logged.text.into_owned()),
+            };
             log.push(text.map(|text| {
               let identity = *blake3::hash(&text).as_bytes();
               let len = to_u64(text.len());
@@ -281,6 +314,7 @@ impl<'a> Indexed<'a> {
                   payload: identity,
                   offset: 0,
                   len,
+                  chunk: false,
                 },
               }
             }));
@@ -310,6 +344,7 @@ impl<'a> Indexed<'a> {
           }
           made.push(text.clone());
         }
+        self.texts_asked.borrow_mut().push((made.len(), total));
         Some(super::getbundle::Given::Texts(made))
       }
     }
@@ -403,6 +438,9 @@ impl<'a> Indexed<'a> {
         let rebuilt = self.index.revision_text(self.store, log, rev);
         if rebuilt.is_some() {
           count_lend(&self.lends, false);
+          let mut now = self.lends.get();
+          now.rebuilt = now.rebuilt.saturating_add(1);
+          self.lends.set(now);
         }
         rebuilt.map(Cow::Owned)
       }
@@ -517,6 +555,28 @@ impl Repository for Indexed<'_> {
     self.draft_roots.iter().copied()
   }
 
+  fn manifest_not_at_hand(&self, rev: Rev) -> Option<(Node, u64)> {
+    let row = self.row(rev)?;
+    if row.manifest == NULL_NODE {
+      return None;
+    }
+    let log = Log::Manifest;
+    let at = self.index.rev(self.store, log, &row.manifest)?;
+    let manifest = self.index.revision(self.store, log, at)?;
+    // Its text is at hand where every object of its chain is held whole (a delta's base before it, A-729).
+    let (mut link, mut walked) = (manifest, 0_u32);
+    loop {
+      if !self.store.holds_whole(&link.bytes) {
+        return Some((row.manifest, manifest.len));
+      }
+      if link.base == NONE || walked >= at {
+        return None;
+      }
+      walked = walked.saturating_add(1);
+      link = self.index.revision(self.store, log, link.base)?;
+    }
+  }
+
   fn tags_file(&self, rev: Rev, admission: &mut Admission) -> Result<Option<Node>, Refusal> {
     let row = self.row(rev).ok_or(Refusal::Graph { rev })?;
     if row.manifest == NULL_NODE {
@@ -529,10 +589,6 @@ impl Repository for Indexed<'_> {
     }
     let manifest = self.text_of(Log::Manifest, &row.manifest, admission)?;
     Ok(crate::manifest::find(&manifest, TAGS_PATH).map(|entry| entry.node))
-  }
-
-  fn manifest_node(&self, rev: Rev) -> Option<Node> {
-    self.row(rev).map(|row| row.manifest)
   }
 }
 
@@ -567,6 +623,10 @@ impl Store for Indexed<'_> {
     crate::render::rows_a_step(self.store)
   }
 
+  fn text_bytes_a_step(&self) -> u64 {
+    self.text_step
+  }
+
   fn changeset_text(
     &self,
     rev: Rev,
@@ -598,22 +658,6 @@ impl Store for Indexed<'_> {
   /// A file revision as its log's row holds it, no text read (A-767 C1).
   fn file_entry(&self, path: &[u8], node: &Node) -> Option<super::getbundle::FileEntry> {
     let log = Log::File(path);
-    let rev = self.index.rev(self.store, log, node)?;
-    let row = self
-      .index
-      .revision(self.store, log, rev)
-      .filter(|row| row.node == *node)?;
-    Some(super::getbundle::FileEntry {
-      position: u64::from(rev),
-      parents: [self.log_node(log, row.p1)?, self.log_node(log, row.p2)?],
-      link: self.index.changeset(self.store, row.link)?.node,
-      flags: row.flags,
-    })
-  }
-
-  /// A manifest revision as its log's row holds it, no text read (goal 93 C1 (1)).
-  fn manifest_entry(&self, node: &Node) -> Option<super::getbundle::FileEntry> {
-    let log = Log::Manifest;
     let rev = self.index.rev(self.store, log, node)?;
     let row = self
       .index
@@ -678,6 +722,37 @@ impl Store for Indexed<'_> {
     self.index.rev(self.store, Log::Manifest, node).is_some()
   }
 
+  fn log_text_len(&self, log: WholeLog, node: &Node) -> Option<u64> {
+    match log {
+      WholeLog::Changelog => {
+        let rev = self.index.rev(self.store, Log::Changelog, node)?;
+        let row = self.index.changeset(self.store, rev)?;
+        (row.node == *node).then_some(row.len)
+      }
+      WholeLog::Manifest => {
+        let rev = self.index.rev(self.store, Log::Manifest, node)?;
+        let row = self.index.revision(self.store, Log::Manifest, rev)?;
+        (row.node == *node).then_some(row.len)
+      }
+    }
+  }
+
+  fn manifest_entry(&self, node: &Node) -> Option<FileEntry> {
+    let log = Log::Manifest;
+    let rev = self.index.rev(self.store, log, node)?;
+    let row = self
+      .index
+      .revision(self.store, log, rev)
+      .filter(|row| row.node == *node)?;
+    let link = self.index.changeset(self.store, row.link)?.node;
+    Some(FileEntry {
+      position: u64::from(rev),
+      parents: [self.log_node(log, row.p1)?, self.log_node(log, row.p2)?],
+      link,
+      flags: row.flags,
+    })
+  }
+
   fn serves_every_changeset(&self) -> bool {
     self.count() == self.index.len(self.store, Log::Changelog)
   }
@@ -723,9 +798,13 @@ fn lend_markers<'a>(
   let mut markers = Vec::with_capacity(all);
   for number in 0..count {
     let content = index.marker(store, number).ok_or_else(unreadable_marker)?;
-    let len = store.windows(&content).fold(0_u64, |total, window| {
-      total.saturating_add(to_u64(window.len()))
-    });
+    // A window let go: refused unreadable, never lent at a short length.
+    let len = store
+      .windows(&content)
+      .try_fold(0_u64, |total, window| {
+        window.map(|window| total.saturating_add(to_u64(window.len())))
+      })
+      .map_err(|_| unreadable_marker())?;
     let lent = lend(store, &content, len, lends, room)?.ok_or_else(unreadable_marker)?;
     obsmarkers::decode(&lent).map_err(|_| unreadable_marker())?;
     markers.push(lent);
@@ -1019,7 +1098,8 @@ fn lend<'a>(
   room: &mut Admission,
 ) -> Result<Option<Cow<'a, [u8]>>, PastAdmission> {
   let mut windows = store.windows(root);
-  let Some(first) = windows.next() else {
+  // A window let go, or not held: none, never lent or copied short.
+  let Some(Ok(first)) = windows.next() else {
     return Ok(None);
   };
   if windows.next().is_none() {
@@ -1029,7 +1109,7 @@ fn lend<'a>(
     count_lend(lends, matches!(first, Cow::Borrowed(_)));
     return Ok(Some(first));
   }
-  let bytes = copied(store.windows(root), len, room)?;
+  let bytes = copied(store.windows(root).map_while(Result::ok), len, room)?;
   if bytes.is_some() {
     count_lend(lends, false);
   }
@@ -1047,9 +1127,9 @@ fn framed<'a>(
   room: &mut Admission,
 ) -> Result<Option<Cow<'a, [u8]>>, PastAdmission> {
   let parts = core::iter::once(Cow::Borrowed(MARKER))
-    .chain(store.windows(block))
+    .chain(store.windows(block).map_while(Result::ok))
     .chain(core::iter::once(Cow::Borrowed(MARKER)))
-    .chain(store.windows(bytes));
+    .chain(store.windows(bytes).map_while(Result::ok));
   let text = copied(parts, len, room)?;
   if text.is_some() {
     count_lend(lends, false);

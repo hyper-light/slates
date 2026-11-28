@@ -400,6 +400,10 @@ pub struct HostEpoch(pub u64);
 /// The first epoch a host serves under.
 pub const FIRST_EPOCH: HostEpoch = HostEpoch(1);
 
+/// How a holder joins two values at one position its caller deems the same proposal ([`Acceptor::accept_merged`]):
+/// `(held, sent)` to the value to hold, or `None` where they are different proposals.
+pub type ValueMerge<'a> = dyn Fn(&[u8], &[u8]) -> Option<Vec<u8>> + 'a;
+
 /// A register refusal (the closed taxonomy of §4.8 that this core can raise).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegisterError {
@@ -431,6 +435,14 @@ pub enum RegisterError {
   /// value a position (§4.8, BUG-12). A higher epoch's different value replaces a held one, which never committed
   /// (A-373).
   ConflictingPosition,
+  /// A ledger position past what this holder holds of its register, which holds only a prefix of it (a state log's part
+  /// whose predecessor it lacks, A-919): `held` is the newest position it holds, `None` for none of the register. A
+  /// candidate a death brought in answers so where it answered nothing, and fetches the positions between from the
+  /// register's other candidates.
+  Behind {
+    /// The newest position this holder holds of the register, `None` for none.
+    held: Option<u64>,
+  },
 }
 
 /// What `await placed` waits for (§4.8 "Mirroring", D-18): the home region's commit, or the
@@ -1076,6 +1088,13 @@ impl Ack {
 /// piggyback rule). A `ConfigurationStale` reply is `[STALE_REFUSAL_TAG][version: u64 LE]` — nine bytes,
 /// which [`Ack::decode`] rejects on length ([`ACK_BYTES`] is 72), so the two reply shapes never collide.
 const STALE_REFUSAL_TAG: u8 = 1;
+/// Format: the tag byte of a carried `Behind` refusal (A-919): then a flag byte, [`HELD_NONE`] or [`HELD_SOME`] and the
+/// held position's eight bytes, so 2 or 10 bytes, which no [`Ack`] (72 bytes) or `ConfigurationStale` (9) matches.
+const BEHIND_REFUSAL_TAG: u8 = 2;
+/// Format: a `Behind` refusal's flag byte for no position held.
+const HELD_NONE: u8 = 0;
+/// Format: a `Behind` refusal's flag byte before the held position.
+const HELD_SOME: u8 = 1;
 
 /// A record refusal a *sender* acts on, decoded from a holder's reply that is not an [`Ack`]. The only
 /// refusal carried back on the record wire is [`ConfigurationStale`](RegisterError::ConfigurationStale): a
@@ -1090,11 +1109,18 @@ pub enum Refusal {
     /// The holder's current (newer) configuration version.
     version: u64,
   },
+  /// The holder holds a prefix of the register short of the record's predecessor (A-919, [`RegisterError::Behind`]):
+  /// it is fetching the positions between, so the sender keeps shipping as before.
+  Behind {
+    /// The newest position the holder holds, `None` for none of the register.
+    held: Option<u64>,
+  },
 }
 
 /// The wire form of a record refusal the sender acts on (§4.8 the piggyback rule). A
 /// [`ConfigurationStale`](RegisterError::ConfigurationStale) rides back so a sender on an older configuration
-/// refreshes and retries within its budget. Every other refusal encodes to an **empty** reply — the sender
+/// refreshes and retries within its budget, and a [`Behind`](RegisterError::Behind) so it learns the holder is fetching
+/// what it lacks (A-919). Every other refusal encodes to an **empty** reply — the sender
 /// counts no acknowledgement and retries as before: an [`Unauthorized`](RegisterError::Unauthorized) or
 /// [`ConflictingPosition`](RegisterError::ConflictingPosition) is not a staleness a refresh resolves, and a
 /// [`StaleEpoch`](RegisterError::StaleEpoch) on the record path is shadowed by this gate — a superseded owner
@@ -1109,6 +1135,16 @@ pub fn encode_refusal(error: &RegisterError) -> Vec<u8> {
       out.extend_from_slice(&version.to_le_bytes());
       out
     }
+    RegisterError::Behind { held } => match held {
+      None => vec![BEHIND_REFUSAL_TAG, HELD_NONE],
+      Some(held) => {
+        let mut out = Vec::with_capacity(size_of::<u64>().saturating_add(2));
+        out.push(BEHIND_REFUSAL_TAG);
+        out.push(HELD_SOME);
+        out.extend_from_slice(&held.to_le_bytes());
+        out
+      }
+    },
     _ => Vec::new(),
   }
 }
@@ -1119,12 +1155,21 @@ pub fn encode_refusal(error: &RegisterError) -> Vec<u8> {
 /// `ConfigurationStale` is exactly `1 + 8` bytes led by [`STALE_REFUSAL_TAG`], which no [`Ack`] (72 bytes)
 /// can match.
 pub fn decode_refusal(bytes: &[u8]) -> Option<Refusal> {
-  let (&tag, version) = bytes.split_first()?;
-  if tag != STALE_REFUSAL_TAG {
-    return None;
+  let (&tag, rest) = bytes.split_first()?;
+  match tag {
+    STALE_REFUSAL_TAG => {
+      let version = u64::from_le_bytes(rest.try_into().ok()?);
+      Some(Refusal::ConfigurationStale { version })
+    }
+    BEHIND_REFUSAL_TAG => match rest.split_first()? {
+      (&HELD_NONE, []) => Some(Refusal::Behind { held: None }),
+      (&HELD_SOME, held) => Some(Refusal::Behind {
+        held: Some(u64::from_le_bytes(held.try_into().ok()?)),
+      }),
+      _ => None,
+    },
+    _ => None,
   }
-  let version = u64::from_le_bytes(version.try_into().ok()?);
-  Some(Refusal::ConfigurationStale { version })
 }
 
 /// The highest record a holder has accepted for one object (§4.8 "reports the highest record it holds
@@ -1599,6 +1644,71 @@ impl LedgerPrepare {
   }
 }
 
+/// A current candidate's read of a ledger's positions (A-919, main 01a20182's ruling of 2026-11-25: the ledger question
+/// split into a read and a promise): every position the answering candidate holds of `object` in `from..to`, under the
+/// configuration `generation` both hold. It moves nothing: no authority installed, no fence raised. A candidate a death
+/// brought in reads the prefix it lacks from the others so; a takeover's [`LedgerPrepare`] is this read after its
+/// promise. Answered as a [`LedgerPromise`] that promises nothing ([`LEDGER_READ_EPOCH`], the asker in its `departed`
+/// slot), which [`LedgerRead::answers`] binds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerRead {
+  /// The candidate asking.
+  pub asker: HostId,
+  /// The configuration generation it asks under; a candidate on another refuses.
+  pub generation: u64,
+  /// The ledger asked about.
+  pub object: ObjectId,
+  /// The first position asked.
+  pub from: u64,
+  /// The position past the last asked.
+  pub to: u64,
+}
+
+/// Format: a [`LedgerRead`]'s bytes: asker, generation (u64 LE each), the object, then the range's ends (u64 LE each).
+pub const LEDGER_READ_BYTES: usize = 4 * size_of::<u64>() + OBJECT_BYTES;
+
+/// Format: the epoch a [`LedgerRead`]'s answer carries: none, since a read promises nothing (no epoch is 0, `FIRST_EPOCH`
+/// is 1).
+pub const LEDGER_READ_EPOCH: HostEpoch = HostEpoch(0);
+
+impl LedgerRead {
+  /// The canonical bytes, [`LEDGER_READ_BYTES`] of them.
+  pub fn encode(&self) -> Vec<u8> {
+    let mut out = Vec::with_capacity(LEDGER_READ_BYTES);
+    out.extend_from_slice(&self.asker.0.to_le_bytes());
+    out.extend_from_slice(&self.generation.to_le_bytes());
+    out.extend_from_slice(&self.object.0);
+    out.extend_from_slice(&self.from.to_le_bytes());
+    out.extend_from_slice(&self.to.to_le_bytes());
+    out
+  }
+
+  /// Reconstructs a read from its bytes, or [`RegisterError::MalformedRecord`] for anything short or long (hostile
+  /// input).
+  pub fn decode(bytes: &[u8]) -> Result<LedgerRead, RegisterError> {
+    let mut reader = WireReader::new(bytes);
+    let read = LedgerRead {
+      asker: HostId(reader.word()?),
+      generation: reader.word()?,
+      object: reader.object()?,
+      from: reader.word()?,
+      to: reader.word()?,
+    };
+    reader.finish()?;
+    Ok(read)
+  }
+
+  /// Whether `answer` answers this read: no promise ([`LEDGER_READ_EPOCH`], no fence), to this asker, under this
+  /// generation, of this ledger.
+  pub fn answers(&self, answer: &LedgerPromise) -> bool {
+    answer.departed == self.asker
+      && answer.epoch == LEDGER_READ_EPOCH
+      && answer.fenced.is_none()
+      && answer.generation == self.generation
+      && answer.object == self.object
+  }
+}
+
 /// A holder's answer to a [`LedgerPrepare`] (A-364): every position of the ledger it accepted in the asked range,
 /// ascending, each under the epoch it was accepted at, its fence raised to the round's epoch before the answer was
 /// formed; where the answer stopped when the range did not fit one frame (`next`, the next position to ask); or the
@@ -1622,13 +1732,16 @@ pub struct LedgerPromise {
   pub next: Option<u64>,
   /// The holder's fence above the epoch, when it could not promise; its positions are then empty.
   pub fenced: Option<HostEpoch>,
+  /// The lowest position the holder's acceptor holds of the ledger, `None` for none (A-919, main 01a20182's start
+  /// rule): its answer names nothing only from here; below it, it covers nothing.
+  pub held_from: Option<u64>,
 }
 
 /// Format: the widest [`LedgerPromise`] header: holder, departed, epoch, generation (u64 LE each), the object, the next
-/// position's and the fence's presence bytes and values (u64 LE each), and the position count (u32 LE). A holder pages
-/// against it, so an answer with either field absent stays within its frame too.
+/// position's, the fence's and the held start's presence bytes and values (u64 LE each, A-919 the third), and the
+/// position count (u32 LE). A holder pages against it, so an answer with any of them absent stays within its frame too.
 pub const LEDGER_PROMISE_HEADER_BYTES: usize =
-  4 * size_of::<u64>() + OBJECT_BYTES + 2 * (1 + size_of::<u64>()) + size_of::<u32>();
+  4 * size_of::<u64>() + OBJECT_BYTES + 3 * (1 + size_of::<u64>()) + size_of::<u32>();
 
 /// Format: one [`LedgerPromise`] position's fixed bytes: its sequence and epoch (u64 LE each) and its value's length
 /// (u32 LE).
@@ -1660,6 +1773,7 @@ impl LedgerPromise {
     out.extend_from_slice(&self.object.0);
     put_optional_word(&mut out, self.next);
     put_optional_word(&mut out, self.fenced.map(|fence| fence.0));
+    put_optional_word(&mut out, self.held_from);
     let count = u32::try_from(self.positions.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count.to_le_bytes());
     for accepted in &self.positions {
@@ -1684,6 +1798,7 @@ impl LedgerPromise {
     let object = reader.object()?;
     let next = reader.optional_word()?;
     let fenced = reader.optional_word()?.map(HostEpoch);
+    let held_from = reader.optional_word()?;
     let count = usize::try_from(reader.half()?).map_err(|_| RegisterError::MalformedRecord)?;
     if count > reader.remaining() / LEDGER_POSITION_BYTES {
       return Err(RegisterError::MalformedRecord);
@@ -1711,6 +1826,7 @@ impl LedgerPromise {
       positions,
       next,
       fenced,
+      held_from,
     })
   }
 }
@@ -1879,6 +1995,10 @@ pub struct Acceptor {
   /// a takeover moves a retired owner's copies to its successor, and only this keeps whose object the copy was once the
   /// authority names the successor.
   moved_from: Option<MovedFrom>,
+  /// The retirement whose takeover this node adopted the object in, as that round's successor ([`Acceptor::adopt`];
+  /// [`Acceptor::adopted`]): what a round run again after this node restarted warm settles instead of taking the object
+  /// over again.
+  adopted: Option<MovedFrom>,
   /// The owner whose record this copy holds, as far as this process knows (A-484, [`Acceptor::written_by`]).
   written_by: Option<HostId>,
   fence: Fence,
@@ -1938,14 +2058,16 @@ pub struct MovedFrom {
 }
 
 /// One acceptor's durable state as a recovery image keeps it (§4.8 "persistence before reply"; A-251): the owner and
-/// configuration generation it serves under, the epoch its fence has seen, every position it accepted, and the retired
-/// owner an install last moved its authority from with the retirement that moved it (A-883). [`Acceptor::to_persisted`]
+/// configuration generation it serves under, the epoch its fence has seen, every position it accepted, the retired owner
+/// an install last moved its authority from with the retirement that moved it (A-883), and the retirement this node
+/// adopted the object in as its successor ([`Acceptor::adopted`]). [`Acceptor::to_persisted`]
 /// makes it and [`Acceptor::from_persisted`] rebuilds the same acceptor from it, so a restarted holder lists, refuses
 /// and accepts as it did before.
 ///
-/// Format: the `Wire` encoding of its fields in this order. The moved-from record is last, so the layout without it (the
-/// held image's register before A-251) is refused as truncated, never read as "moved from none" (CLAUDE.md §2.7), as is
-/// the layout whose record is the host alone (before A-883); the image's version is what refuses an older image whole.
+/// Format: the `Wire` encoding of its fields in this order. The adoption record is last and the moved-from record before
+/// it, so a layout without either (the held image's register before A-251, or before the adoption was kept) is refused
+/// as truncated, never read as "moved from none" or "adopted in none" (CLAUDE.md §2.7), as is the layout whose
+/// moved-from record is the host alone (before A-883); the image's version is what refuses an older image whole.
 #[derive(slates_wire::Wire, Clone, Debug, PartialEq, Eq)]
 pub struct PersistedAcceptor {
   /// The owner it serves under ([`Authority::owner`]).
@@ -1959,6 +2081,8 @@ pub struct PersistedAcceptor {
   /// The retired owner an install last moved its authority from, with the retirement that moved it
   /// ([`Acceptor::moved_from`]).
   pub moved_from: Option<MovedFrom>,
+  /// The retirement whose takeover this node adopted the object in ([`Acceptor::adopted`]).
+  pub adopted: Option<MovedFrom>,
 }
 
 /// One accepted position of a [`PersistedAcceptor`]: the object, its ledger position, the epoch it was accepted at and
@@ -1982,6 +2106,7 @@ impl Acceptor {
       id,
       authority,
       moved_from: None,
+      adopted: None,
       written_by: None,
       fence: Fence::new(),
       accepted: std::collections::BTreeMap::new(),
@@ -2051,6 +2176,7 @@ impl Acceptor {
       promised: self.fence.seen.0,
       accepted: Vec::new(),
       moved_from: self.moved_from,
+      adopted: self.adopted,
     }
   }
 
@@ -2073,6 +2199,7 @@ impl Acceptor {
       id,
       authority,
       moved_from: None,
+      adopted: None,
       written_by: None,
       fence,
       accepted,
@@ -2132,6 +2259,7 @@ impl Acceptor {
         })
         .collect(),
       moved_from: self.moved_from,
+      adopted: self.adopted,
     }
   }
 
@@ -2159,6 +2287,7 @@ impl Acceptor {
       accepted,
     );
     acceptor.moved_from = persisted.moved_from;
+    acceptor.adopted = persisted.adopted;
     // The writer is not persisted (A-484): an authority no install moved from a retired owner is still the writer's,
     // and one an install moved names a successor that may never have written the copy, so its writer is unknown.
     acceptor.written_by = persisted.moved_from.is_none().then_some(persisted.owner);
@@ -2209,6 +2338,44 @@ impl Acceptor {
   pub fn accept(&mut self, record: &Record) -> Result<Ack, RegisterError> {
     self.check(record)?;
     self.fence.accept(record.epoch)?;
+    Ok(self.store(record))
+  }
+
+  /// Accepts `record` into its owner's own hold (§4.8 "the owner among them"; A-909), fenced for its object alone, as
+  /// every other candidate fences it: a holder keeps one acceptor an object (the server's `holder_records`), while an
+  /// owner keeps one acceptor for every object it writes, so [`accept`](Acceptor::accept)'s fence, raised by any
+  /// object's record, would refuse one object's record for another's epoch. A successor that wrote a register it
+  /// adopted at the takeover's epoch then refused its own record of every object it made after, written at its host
+  /// epoch (`StaleEpoch`), and at two survivors that record never reached `f + 1`. The floor is the greater of the
+  /// promise this acceptor made ([`raise_fence`](Acceptor::raise_fence), [`prepare`](Acceptor::prepare)), which binds
+  /// every object as a holder's promise for a departed host does, and the epoch the object's highest position was
+  /// accepted under. The authority and position rules are [`check`](Acceptor::check)'s. The promise is not raised: an
+  /// owner's epoch is its configuration's to move, never its own record's.
+  ///
+  /// `StaleNeverCommits` is the holders': a deposed owner, still writing under its old epoch, passes its own floor for an
+  /// object it wrote under that epoch, and every other candidate refuses it (their fence for it was raised by the
+  /// successor's phase one), so it is short of `f + 1` for every `f > 0`, as it was before. At `f = 0` the owner's hold
+  /// is the object's only holder, so its floor for the object is the object's whole fence, and no takeover raises
+  /// another (one node takes nothing over): the same code refuses there exactly what a fence of one object would.
+  pub fn accept_own(&mut self, record: &Record) -> Result<Ack, RegisterError> {
+    self.check_against(record, self.own_floor(record.object), None)?;
+    Ok(self.store(record))
+  }
+
+  /// The epoch below which [`accept_own`](Acceptor::accept_own) refuses `object`'s record: this acceptor's promise, or
+  /// the epoch its highest position of `object` was accepted under where that is higher.
+  fn own_floor(&self, object: ObjectId) -> HostEpoch {
+    self
+      .accepted
+      .range((object, 0)..=(object, u64::MAX))
+      .next_back()
+      .map_or(self.fence.seen, |(_, (epoch, _))| {
+        (*epoch).max(self.fence.seen)
+      })
+  }
+
+  /// Keeps `record` as accepted at its position and acknowledges it: the step after a check passed.
+  fn store(&mut self, record: &Record) -> Ack {
     // Store the accepted value and the raised promise before acknowledging.
     self.accepted.insert(
       (record.object, record.sequence),
@@ -2218,13 +2385,36 @@ impl Acceptor {
     if let Some(changes) = self.changes.as_mut() {
       changes.note_written((record.object, record.sequence));
     }
-    Ok(Ack {
+    Ack {
       holder: self.id,
       object: record.object,
       sequence: record.sequence,
       generation: record.generation,
       identity: record.identity(),
-    })
+    }
+  }
+
+  /// Holds a ledger position a read adopted (A-919, `takeover::read_ledger`): a candidate that holds none of a register,
+  /// or a prefix of it short of what its owner ships, takes the positions between from its cohort, written under
+  /// earlier configurations, so without the generation and authority checks a shipped record passes; the read's fold
+  /// at its cohort's quorum vouches for each. Never over a position held at the same or a higher epoch (that value is
+  /// the newer, A-373). Whether it was held.
+  pub fn hold_read(&mut self, object: ObjectId, accepted: &Accepted) -> bool {
+    let position = (object, accepted.sequence);
+    if self
+      .accepted
+      .get(&position)
+      .is_some_and(|(epoch, _)| *epoch >= accepted.epoch)
+    {
+      return false;
+    }
+    self
+      .accepted
+      .insert(position, (accepted.epoch, accepted.value.clone()));
+    if let Some(changes) = self.changes.as_mut() {
+      changes.note_written(position);
+    }
+    true
   }
 
   /// Drops every accepted position of `object` below `sequence` (AUD-29-43). For a **single-value** register
@@ -2285,6 +2475,18 @@ impl Acceptor {
       })
   }
 
+  /// The lowest position of `object` this acceptor holds, `None` for none of it (A-919, main 01a20182's start rule): where
+  /// it began holding the object, or was rebuilt or compacted to. A holder's positions of a ledger are contiguous from it
+  /// (a holder refuses a part past its copy, an owner writes in order), so below it the acceptor knows nothing and its
+  /// silence names nothing there.
+  pub fn held_from(&self, object: ObjectId) -> Option<u64> {
+    self
+      .accepted
+      .range((object, 0)..=(object, u64::MAX))
+      .next()
+      .map(|((_, position), _)| *position)
+  }
+
   /// The value accepted for `object` at `sequence`, if this acceptor holds that position: one lookup, where
   /// [`Acceptor::values`] walks every position the object holds.
   pub fn value_at(&self, object: ObjectId, sequence: u64) -> Option<&[u8]> {
@@ -2337,6 +2539,62 @@ impl Acceptor {
   /// A holder uses this before recomputing a merge record: a refused record cannot mutate its replica.
   /// The check and acceptance must run in the same owning-shard turn, with no intervening await.
   pub fn check(&self, record: &Record) -> Result<(), RegisterError> {
+    self.check_against(record, self.fence.seen, None)
+  }
+
+  /// [`check`](Acceptor::check), where a different value held at the record's position that `merge` deems the same
+  /// proposal is no conflict ([`accept_merged`](Acceptor::accept_merged)).
+  pub fn check_merged(&self, record: &Record, merge: &ValueMerge<'_>) -> Result<(), RegisterError> {
+    self.check_against(record, self.fence.seen, Some(merge))
+  }
+
+  /// Accepts `record` as [`accept`](Acceptor::accept) does, where its position may hold, at its epoch or above, a
+  /// different value `merge` deems the same proposal (A-921's second mode (2), main 01a20182's ruling of 2026-11-27): a
+  /// value whose owner re-derived it after a restart, differing only in fields of the owner's own state the merge knows
+  /// how to join. `merge(held, sent)` answers the value to hold there, the two joined; `None` names another proposal,
+  /// refused `ConflictingPosition` as before. The merged value is held at the held epoch, and the record the owner sent is
+  /// acknowledged, so its commit counts this holder. The register stays opaque to values: the merge is its caller's, and
+  /// with none every rule is [`accept`](Acceptor::accept)'s.
+  pub fn accept_merged(
+    &mut self,
+    record: &Record,
+    merge: &ValueMerge<'_>,
+  ) -> Result<Ack, RegisterError> {
+    self.check_against(record, self.fence.seen, Some(merge))?;
+    self.fence.accept(record.epoch)?;
+    let position = (record.object, record.sequence);
+    let joined = self
+      .accepted
+      .get(&position)
+      .filter(|(held_epoch, held)| held != &record.value && *held_epoch >= record.epoch)
+      .and_then(|(held_epoch, held)| {
+        merge(held, &record.value).map(|merged| (*held_epoch, merged))
+      });
+    let Some((held_epoch, merged)) = joined else {
+      return Ok(self.store(record));
+    };
+    self.accepted.insert(position, (held_epoch, merged));
+    self.written_by = Some(record.owner);
+    if let Some(changes) = self.changes.as_mut() {
+      changes.note_written(position);
+    }
+    Ok(Ack {
+      holder: self.id,
+      object: record.object,
+      sequence: record.sequence,
+      generation: record.generation,
+      identity: record.identity(),
+    })
+  }
+
+  /// [`check`](Acceptor::check) with `floor` as the epoch fence, and `merge` deciding whether a different value held at
+  /// the position is the same proposal ([`accept_merged`](Acceptor::accept_merged)).
+  fn check_against(
+    &self,
+    record: &Record,
+    floor: HostEpoch,
+    merge: Option<&ValueMerge<'_>>,
+  ) -> Result<(), RegisterError> {
     if record.generation < self.authority.generation {
       return Err(RegisterError::ConfigurationStale {
         version: self.authority.generation,
@@ -2350,10 +2608,8 @@ impl Acceptor {
     if record.owner != self.authority.owner {
       return Err(RegisterError::Unauthorized);
     }
-    if record.epoch < self.fence.seen {
-      return Err(RegisterError::StaleEpoch {
-        current: self.fence.seen.0,
-      });
+    if record.epoch < floor {
+      return Err(RegisterError::StaleEpoch { current: floor.0 });
     }
     let position = (record.object, record.sequence);
     // One ballot proposes one value a position: a second value under the epoch the position already holds is refused. A
@@ -2364,6 +2620,7 @@ impl Acceptor {
     if let Some((held_epoch, existing)) = self.accepted.get(&position)
       && existing != &record.value
       && *held_epoch >= record.epoch
+      && merge.is_none_or(|merge| merge(existing, &record.value).is_none())
     {
       return Err(RegisterError::ConflictingPosition);
     }
@@ -2428,7 +2685,17 @@ impl Acceptor {
   pub fn adopt(&mut self, authority: Authority, from: MovedFrom) -> Result<(), RegisterError> {
     self.install_authority(authority)?;
     self.moved_from = Some(from);
+    self.adopted = Some(from);
     Ok(())
+  }
+
+  /// The retirement whose takeover this node adopted the object in, as its successor ([`Acceptor::adopt`]), `None` when
+  /// it adopted none. Persisted with the acceptor, so a successor restarted warm before it confirmed its share settles
+  /// its own adoption in the round it runs again instead of taking the object over again above it (main 01a20182's
+  /// ruling of 2026-11-23). An install records the same move on a copy it moves before any adoption
+  /// ([`Acceptor::moved_from`]), and no record's epoch names who wrote it, so only this says the copy was adopted here.
+  pub fn adopted(&self) -> Option<MovedFrom> {
+    self.adopted
   }
 
   /// Answers a new owner's phase-one [`Prepare`] (§4.8 "Promotion and takeover"): raises this holder's
@@ -4887,6 +5154,146 @@ mod tests {
     );
   }
 
+  /// An owner's record of `object` (a small per-owner number) at `sequence` under `epoch`, for the A-909 tests.
+  fn own_record(owner: HostId, object: u64, sequence: u64, epoch: HostEpoch) -> Record {
+    Record {
+      owner,
+      object: ObjectId::new(owner, object),
+      sequence,
+      epoch,
+      generation: 0,
+      value: format!("{object} at {sequence}").into_bytes(),
+    }
+  }
+
+  /// A-909 (an owner's own hold fenced per object). Do: as a successor does, write one object's record at the takeover's
+  /// epoch 2 into the owner's acceptor, then a second object's at the host's epoch 1, then the first object's next
+  /// position at epoch 1. Expect the second accepted (red before A-909: `StaleEpoch { current: 2 }`, the first object's
+  /// epoch fencing the second) and the first's refused, its own epoch still its fence.
+  #[test]
+  fn a909_an_owners_hold_takes_a_second_objects_record_below_the_epoch_it_wrote_another_at() {
+    let owner = HostId(1);
+    let mut hold = Acceptor::new(
+      owner,
+      Authority {
+        generation: 0,
+        owner,
+      },
+    );
+    let adopted = own_record(owner, 1, 0, HostEpoch(2));
+    assert!(hold.accept_own(&adopted).is_ok(), "the adopted object at 2");
+    let made = own_record(owner, 2, 0, FIRST_EPOCH);
+    assert_eq!(
+      hold.accept_own(&made).map(|ack| ack.identity),
+      Ok(made.identity()),
+      "a second object at the host's epoch"
+    );
+    assert_eq!(
+      hold.accept_own(&own_record(owner, 1, 1, FIRST_EPOCH)),
+      Err(RegisterError::StaleEpoch { current: 2 }),
+      "the adopted object stays fenced at its own epoch"
+    );
+  }
+
+  /// A-909, `StaleNeverCommits` after the change. Do: an owner writes an object at epoch 1 to itself and two holders (f =
+  /// 1); a takeover raises both holders' fence for it to 2; the deposed owner, unaware, writes the object's next position
+  /// at epoch 1. Expect its own hold to take it (its floor for the object is 1) and both holders to refuse it, so it is
+  /// never placed: the holders' per-object fences keep it short of `f + 1`.
+  #[test]
+  fn a909_a_deposed_owners_record_after_a_takeover_never_places() {
+    let owner = HostId(1);
+    let authority = Authority {
+      generation: 0,
+      owner,
+    };
+    let candidates = [owner, HostId(2), HostId(3)];
+    let mut own = Acceptor::new(owner, authority);
+    let mut holders = [
+      Acceptor::new(HostId(2), authority),
+      Acceptor::new(HostId(3), authority),
+    ];
+    let before = own_record(owner, 1, 0, FIRST_EPOCH);
+    assert!(own.accept_own(&before).is_ok());
+    for holder in &mut holders {
+      assert!(holder.accept(&before).is_ok());
+      holder.raise_fence(HostEpoch(2));
+    }
+    let stale = own_record(owner, 1, 1, FIRST_EPOCH);
+    let mut acked = Vec::new();
+    acked.extend(own.accept_own(&stale).ok().map(|ack| ack.holder));
+    acked.extend(
+      holders
+        .iter_mut()
+        .filter_map(|holder| holder.accept(&stale).ok().map(|ack| ack.holder)),
+    );
+    assert_eq!(acked, vec![owner], "the holders refuse the deposed owner");
+    let placement = Placement {
+      acked,
+      ..Placement::of(&candidates)
+    };
+    assert!(
+      !placement.placed(Quorum { f: 1 }),
+      "short of f + 1: never placed"
+    );
+  }
+
+  /// A-909, a promise binds every object. Do: raise an owner's own acceptor's fence to 2, as a phase one or a bumped
+  /// configuration would, then write an object it never held at epoch 1. Expect `StaleEpoch { current: 2 }`: an owner told
+  /// it was deposed refuses its own records of every object, the floor being the promise where that is higher.
+  #[test]
+  fn a909_an_owners_hold_whose_fence_was_raised_refuses_every_objects_record_below_it() {
+    let owner = HostId(1);
+    let mut hold = Acceptor::new(
+      owner,
+      Authority {
+        generation: 0,
+        owner,
+      },
+    );
+    hold.raise_fence(HostEpoch(2));
+    assert_eq!(
+      hold.accept_own(&own_record(owner, 5, 0, FIRST_EPOCH)),
+      Err(RegisterError::StaleEpoch { current: 2 })
+    );
+    assert!(
+      hold
+        .accept_own(&own_record(owner, 5, 0, HostEpoch(2)))
+        .is_ok()
+    );
+  }
+
+  /// A-909 at f = 0 (R8, AC-2.5). Do: a laptop's owner, its own hold the only candidate, writes two objects through the
+  /// same per-object check, one after a record of the other at a higher epoch. Expect each placed at one: the same code
+  /// with f = 0, the owner's floor for an object that object's whole fence.
+  #[test]
+  fn a909_a_laptops_owner_places_each_object_alone_through_the_same_check() {
+    let owner = HostId(1);
+    let mut hold = Acceptor::new(
+      owner,
+      Authority {
+        generation: 0,
+        owner,
+      },
+    );
+    let laptop = Placement::of(&[owner]);
+    for record in [
+      own_record(owner, 1, 0, HostEpoch(2)),
+      own_record(owner, 2, 0, FIRST_EPOCH),
+    ] {
+      let acked: Vec<HostId> = hold
+        .accept_own(&record)
+        .ok()
+        .map(|ack| ack.holder)
+        .into_iter()
+        .collect();
+      let placement = Placement {
+        acked,
+        ..laptop.clone()
+      };
+      assert!(placement.placed(Quorum { f: 0 }), "placed at one");
+    }
+  }
+
   /// The configuration version fences a stale request with the current version; at f=0 the
   /// version never advances, so the request always matches (one voter).
   #[test]
@@ -5149,6 +5556,27 @@ mod tests {
     assert_eq!(decode_refusal(&[9, 0, 0, 0, 0, 0, 0, 0, 0]), None); // right length, unknown tag
   }
 
+  /// A-919: a `Behind` refusal rides back with the newest position the holder holds, or none, and decodes to exactly
+  /// that; a flag past its two values, or a short or long held position, decodes as nothing actionable.
+  #[test]
+  fn a_behind_refusal_rides_back_with_the_position_held() {
+    for held in [None, Some(0), Some(7)] {
+      let wire = encode_refusal(&RegisterError::Behind { held });
+      assert_eq!(decode_refusal(&wire), Some(Refusal::Behind { held }));
+    }
+    assert_eq!(
+      encode_refusal(&RegisterError::Behind { held: None }),
+      vec![BEHIND_REFUSAL_TAG, HELD_NONE]
+    );
+    assert_eq!(decode_refusal(&[BEHIND_REFUSAL_TAG]), None);
+    assert_eq!(
+      decode_refusal(&[BEHIND_REFUSAL_TAG, HELD_SOME.saturating_add(1)]),
+      None
+    );
+    assert_eq!(decode_refusal(&[BEHIND_REFUSAL_TAG, HELD_NONE, 0]), None);
+    assert_eq!(decode_refusal(&[BEHIND_REFUSAL_TAG, HELD_SOME, 1, 2]), None);
+  }
+
   /// AC (§4.8, A-9 — the per-host epoch fence): when the configuration group bumps a failed owner's fencing
   /// epoch, a holder raises its fence to it, and the owner's later records under the **old** epoch are
   /// refused `StaleEpoch` — the immediate fence a configuration install installs, before any per-object
@@ -5252,6 +5680,77 @@ mod tests {
     assert_eq!(
       recovered.accept(&stale),
       Err(RegisterError::StaleEpoch { current: 3 })
+    );
+  }
+
+  /// A-921's second mode (2) (main 01a20182's ruling of 2026-11-27): a holder joins a value its caller deems the same
+  /// proposal instead of refusing it. Do: accept a record; send at its position and epoch a value the merge joins (here:
+  /// one whose last byte is a floor, joined by the greater), then one it does not. Expect: the joined value acknowledged
+  /// as the record sent, the value held its join at the held epoch, a smaller floor acknowledged with the larger kept;
+  /// another value refused `ConflictingPosition`, as `accept` refuses it, and by `check_merged` too.
+  #[test]
+  fn a_value_the_merge_joins_is_acknowledged_and_another_is_still_refused() {
+    let owner = HostId(1);
+    let mut acceptor = Acceptor::new(
+      HostId(2),
+      Authority {
+        generation: 0,
+        owner,
+      },
+    );
+    let record = Record {
+      owner,
+      object: ObjectId::new(HostId(1), 6),
+      sequence: 2,
+      epoch: HostEpoch(1),
+      generation: 0,
+      value: b"v2 floor\x01".to_vec(),
+    };
+    acceptor.accept(&record).unwrap();
+    // Joins values equal but for their last byte, keeping the greater.
+    let merge = |held: &[u8], sent: &[u8]| -> Option<Vec<u8>> {
+      let (held_floor, held_content) = held.split_last()?;
+      let (sent_floor, sent_content) = sent.split_last()?;
+      (held_content == sent_content)
+        .then(|| [held_content, &[*held_floor.max(sent_floor)]].concat())
+    };
+    let lower = Record {
+      value: b"v2 floor\x00".to_vec(),
+      ..record.clone()
+    };
+    assert_eq!(
+      acceptor
+        .accept_merged(&lower, &merge)
+        .map(|ack| ack.identity),
+      Ok(lower.identity()),
+      "the record sent acknowledged"
+    );
+    assert_eq!(
+      acceptor.value_at(record.object, 2),
+      Some(&b"v2 floor\x01"[..]),
+      "the greater floor kept"
+    );
+    let higher = Record {
+      value: b"v2 floor\x05".to_vec(),
+      ..record.clone()
+    };
+    assert!(acceptor.accept_merged(&higher, &merge).is_ok());
+    assert_eq!(
+      acceptor.value_at(record.object, 2),
+      Some(&b"v2 floor\x05"[..]),
+      "joined upward"
+    );
+    let other = Record {
+      value: b"another\x05".to_vec(),
+      ..record.clone()
+    };
+    assert_eq!(
+      acceptor.check_merged(&other, &merge),
+      Err(RegisterError::ConflictingPosition)
+    );
+    assert_eq!(
+      acceptor.accept_merged(&other, &merge),
+      Err(RegisterError::ConflictingPosition)
     );
   }
 
@@ -7472,6 +7971,7 @@ mod tests {
       ],
       next: Some(5),
       fenced: None,
+      held_from: Some(3),
     }
   }
 
@@ -7873,25 +8373,29 @@ mod tests {
   }
 
   /// A-251: an acceptor's persisted state round-trips through its encoding whole, its moved-from owner and the
-  /// retirement that moved it too (A-883), and the encoding is canonical. Do: encode a moved acceptor's state, decode it,
-  /// rebuild, and encode again. Expect: the same authority, moved-from record, fence and positions, and the same bytes.
+  /// retirement that moved it too (A-883), and the retirement it was adopted in (the rerun's settle), and the encoding is
+  /// canonical. Do: encode a moved acceptor's state and an adopted one's, decode each, rebuild, and encode again. Expect:
+  /// the same authority, moved-from and adoption records, fence and positions, and the same bytes.
   #[test]
   fn an_acceptors_persisted_state_round_trips_through_its_encoding() {
     use slates_wire::Wire;
-    let acceptor = moved_acceptor();
-    let bytes = acceptor.to_persisted().to_bytes();
-    let rebuilt =
-      Acceptor::from_persisted(HostId(5), PersistedAcceptor::from_bytes(&bytes).unwrap());
-    assert_eq!(rebuilt.authority(), acceptor.authority());
-    assert_eq!(
-      rebuilt.moved_from(),
-      Some(MovedFrom {
-        owner: HostId(1),
-        retired_at: MOVED_AT,
-      })
-    );
-    assert_eq!(rebuilt.persisted(), acceptor.persisted());
-    assert_eq!(rebuilt.to_persisted().to_bytes(), bytes);
+    let from = MovedFrom {
+      owner: HostId(1),
+      retired_at: MOVED_AT,
+    };
+    let moved = moved_acceptor();
+    let mut adopted = moved_acceptor();
+    adopted.adopt(adopted.authority(), from).unwrap();
+    for (acceptor, adopted_in) in [(moved, None), (adopted, Some(from))] {
+      let bytes = acceptor.to_persisted().to_bytes();
+      let rebuilt =
+        Acceptor::from_persisted(HostId(5), PersistedAcceptor::from_bytes(&bytes).unwrap());
+      assert_eq!(rebuilt.authority(), acceptor.authority());
+      assert_eq!(rebuilt.moved_from(), Some(from));
+      assert_eq!(rebuilt.adopted(), adopted_in);
+      assert_eq!(rebuilt.persisted(), acceptor.persisted());
+      assert_eq!(rebuilt.to_persisted().to_bytes(), bytes);
+    }
   }
 
   /// A-484: an acceptor knows whose record its copy holds while this process saw it written, keeps that writer while an
@@ -7963,17 +8467,29 @@ mod tests {
   }
 
   /// Hostile input on an acceptor's persisted encoding (A-251; CLAUDE.md §4), its bounds: a body cut at every byte and a
-  /// stray byte after it are each a typed refusal, with and without a moved-from record. The layout before A-251 (no
-  /// moved-from owner) is refused as truncated, never read as "moved from none" (§2.7), and so is the layout before
-  /// A-883 (the owner without the retirement that moved it), never read as a move from an unnamed retirement.
+  /// stray byte after it are each a typed refusal, with and without a moved-from record, and with an adoption record.
+  /// The layout before A-251 (no moved-from owner) is refused as truncated, never read as "moved from none" (§2.7), and so
+  /// is the layout before A-883 (the owner without the retirement that moved it), never read as a move from an unnamed
+  /// retirement, and the layout before the adoption record, never read as "adopted in none".
   #[test]
   fn a_cut_or_overlong_persisted_acceptor_is_refused() {
     use slates_wire::{Wire, WireError};
     let mut acceptor = moved_acceptor();
     let moved = acceptor.to_persisted().to_bytes();
+    let mut adopting = moved_acceptor();
+    adopting
+      .adopt(
+        adopting.authority(),
+        MovedFrom {
+          owner: HostId(1),
+          retired_at: MOVED_AT,
+        },
+      )
+      .unwrap();
+    let adopted = adopting.to_persisted().to_bytes();
     acceptor.moved_from = None;
     let unmoved = acceptor.to_persisted().to_bytes();
-    for bytes in [&moved, &unmoved] {
+    for bytes in [&moved, &unmoved, &adopted] {
       for cut in 0..bytes.len() {
         assert!(
           matches!(
@@ -7993,9 +8509,10 @@ mod tests {
     expect_earlier_layouts_refused(&moved);
   }
 
-  /// The layouts before A-251 (no moved-from record's option) and before A-883 (the moved-from owner without the
-  /// retirement that moved it), cut from `moved`, a moved acceptor's encoding: each refused as truncated, never read as
-  /// "moved from none" or as a move from an unnamed retirement (§2.7).
+  /// The layouts before the adoption record (no adoption option), before A-251 (no moved-from record's option either)
+  /// and before A-883 (the moved-from owner without the retirement that moved it), cut from `moved`, the encoding of a
+  /// moved acceptor that adopted nothing, which ends with the adoption's empty option, one byte: each refused as
+  /// truncated, never read as "adopted in none", "moved from none" or a move from an unnamed retirement (§2.7).
   fn expect_earlier_layouts_refused(moved: &[u8]) {
     use slates_wire::{Wire, WireError};
     let moved_bytes = MovedFrom {
@@ -8004,9 +8521,10 @@ mod tests {
     }
     .to_bytes()
     .len();
-    let before_a251 = &moved[..moved.len() - 1 - moved_bytes];
-    let before_a883 = &moved[..moved.len() - size_of::<u64>()];
-    for earlier in [before_a251, before_a883] {
+    let before_adoption = &moved[..moved.len() - 1];
+    let before_a251 = &before_adoption[..before_adoption.len() - 1 - moved_bytes];
+    let before_a883 = &before_adoption[..before_adoption.len() - size_of::<u64>()];
+    for earlier in [before_adoption, before_a251, before_a883] {
       assert!(matches!(
         PersistedAcceptor::from_bytes(earlier),
         Err(WireError::Truncated { .. })
@@ -8014,10 +8532,70 @@ mod tests {
     }
   }
 
+  /// Golden vector: an adopted acceptor's persisted encoding, derived by hand from the format (`PersistedAcceptor`'s
+  /// fields in order, each `u64` eight little-endian bytes, a list's count a `u32`, an option a tag byte, 0 none and 1
+  /// some, then its value). Do: adopt on a fresh acceptor of holder 5 serving owner 2 at generation 9 holding nothing, as
+  /// the successor of host 1 retired at version 7, and encode its persisted state. Expect exactly these bytes, the
+  /// adoption record last.
+  #[test]
+  fn an_adopted_acceptors_persisted_encoding_is_its_golden_vector() {
+    use slates_wire::Wire;
+    let authority = Authority {
+      generation: 9,
+      owner: HostId(2),
+    };
+    let mut acceptor = Acceptor::new(HostId(5), authority);
+    acceptor
+      .adopt(
+        authority,
+        MovedFrom {
+          owner: HostId(1),
+          retired_at: 7,
+        },
+      )
+      .unwrap();
+    let le = |value: u64| value.to_le_bytes().to_vec();
+    let moved_from_host_1_at_7 = [vec![1], le(1), le(7)].concat();
+    let expected = [
+      le(2),
+      le(9),
+      le(FIRST_EPOCH.0),
+      0u32.to_le_bytes().to_vec(),
+      moved_from_host_1_at_7.clone(),
+      moved_from_host_1_at_7,
+    ]
+    .concat();
+    assert_eq!(acceptor.to_persisted().to_bytes(), expected);
+  }
+
+  /// A foreign tag where `moved`'s moved-from record's option is, and where its adoption record's option is, the last
+  /// byte (a moved acceptor that adopted nothing): each a typed refusal, never read as some or none.
+  fn expect_foreign_option_tags_refused(moved: &[u8]) {
+    use slates_wire::{Wire, WireError};
+    let moved_bytes = MovedFrom {
+      owner: HostId(0),
+      retired_at: 0,
+    }
+    .to_bytes()
+    .len();
+    // The moved-from record's option sits before the adoption's empty option, the last byte.
+    for tag_at in [moved.len() - 1 - 1 - moved_bytes, moved.len() - 1] {
+      let mut foreign = moved.to_vec();
+      foreign[tag_at] = slates_wire::codec::OPTION_SOME + 1;
+      assert!(
+        matches!(
+          PersistedAcceptor::from_bytes(&foreign),
+          Err(WireError::BadTag { .. })
+        ),
+        "a foreign option tag at {tag_at}"
+      );
+    }
+  }
+
   /// Hostile input on an acceptor's persisted encoding (A-251; CLAUDE.md §4), its contents: an accepted count and a
-  /// record length of `u32::MAX` and a foreign tag where the moved-from owner's option is are each a typed refusal, and
-  /// no single flipped bit panics: it is refused or decodes to a state that rebuilds and encodes back to the flipped
-  /// bytes.
+  /// record length of `u32::MAX` and a foreign tag where the moved-from owner's option or the adoption's is are each a
+  /// typed refusal, and no single flipped bit panics: it is refused or decodes to a state that rebuilds and encodes back
+  /// to the flipped bytes.
   #[test]
   fn a_hostile_persisted_acceptor_is_refused() {
     use slates_wire::{Wire, WireError};
@@ -8037,19 +8615,7 @@ mod tests {
         "a length of u32::MAX at {at}"
       );
     }
-    let mut foreign = moved.clone();
-    let moved_bytes = MovedFrom {
-      owner: HostId(0),
-      retired_at: 0,
-    }
-    .to_bytes()
-    .len();
-    let tag_at = moved.len() - 1 - moved_bytes;
-    foreign[tag_at] = slates_wire::codec::OPTION_SOME + 1;
-    assert!(matches!(
-      PersistedAcceptor::from_bytes(&foreign),
-      Err(WireError::BadTag { .. })
-    ));
+    expect_foreign_option_tags_refused(&moved);
     for bit in 0..moved.len() * 8 {
       let mut flipped = moved.clone();
       flipped[bit / 8] ^= 1 << (bit % 8);
@@ -8057,6 +8623,7 @@ mod tests {
         let rebuilt = Acceptor::from_persisted(HostId(5), decoded.clone());
         assert_eq!(decoded.to_bytes(), flipped, "bit {bit} decodes canonically");
         assert_eq!(rebuilt.moved_from(), decoded.moved_from, "bit {bit}");
+        assert_eq!(rebuilt.adopted(), decoded.adopted, "bit {bit}");
       }
     }
   }
@@ -8743,5 +9310,48 @@ mod tests {
       r2,
       "the promotion chain r0 -> r1 -> r2 resolves to the surviving region"
     );
+  }
+
+  /// A-908's proof (main 01a20182's ruling of 2026-11-24 14:54): a holder of a green's merge records holds its
+  /// repository's names log too, so the join a holder waits for always comes to it. Do: for a formed configuration and
+  /// one with a change in flight, place every owner's view of a repository's names-log register (its id in the state
+  /// class) and of greens of its family minted by other creators under other numbers; and, as a control, an id of no
+  /// family. Expect one placement, candidates and joint cohorts both, for the register and every green of the family,
+  /// for every owner; the control placed elsewhere for some owner (so equality is not vacuous). Red with `line_key`
+  /// replaced by `placement_key` in [`rendezvous_weight`]: the family's ids rank apart.
+  #[test]
+  fn a908_a_repositorys_names_log_and_its_greens_share_one_placement() {
+    let members: Vec<HostId> = (1..=7).map(HostId).collect();
+    let formed = RegionalConfiguration::formed(
+      members.clone(),
+      Quorum { f: 1 },
+      std::collections::BTreeMap::new(),
+      // Every member in each neighbourhood, so each object's copyset is one of many: a placement that differs by key.
+      7,
+      false,
+    );
+    let (in_flight, ..) = change_in_flight();
+    let family = |creator: u64, number: u32| {
+      ObjectId::family(HostId(creator), 0, 7, number).expect("a family id")
+    };
+    let names_log = family(1, 1).in_class(RegisterClass::State(crate::catalog::StateLog::Names));
+    let greens = [family(1, 2), family(4, 9), family(6, 31)];
+    let mut apart = false;
+    for regional in [&formed, &in_flight] {
+      for &owner in &regional.members {
+        let configuration = regional.configuration_for(owner).unwrap();
+        let log = configuration.place(names_log);
+        for green in greens {
+          let placed = configuration.place(green);
+          assert_eq!(
+            (&placed.candidates, &placed.joint),
+            (&log.candidates, &log.joint),
+            "owner {owner:?}, green {green:?}"
+          );
+        }
+        apart |= configuration.place(ObjectId::new(HostId(3), 77)).candidates != log.candidates;
+      }
+    }
+    assert!(apart, "an id of no family is placed by its own key");
   }
 }

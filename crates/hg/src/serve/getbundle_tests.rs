@@ -129,13 +129,6 @@ impl Repository for Served {
   ) -> Result<Option<Node>, crate::serve::Refusal> {
     Ok(None)
   }
-
-  fn manifest_node(&self, rev: Rev) -> Option<Node> {
-    let node = self.history.node(rev)?;
-    let text = self.changesets.get(&node)?;
-    let (manifest, _) = super::read_changeset(text).ok()?;
-    Some(manifest)
-  }
 }
 
 impl Served {
@@ -160,6 +153,7 @@ impl Served {
           payload: identity,
           offset: 0,
           len: u64::try_from(text.len()).unwrap(),
+          chunk: false,
         },
       });
     }
@@ -181,6 +175,7 @@ impl Served {
         payload: identity,
         offset: u64::from(before.is_some()),
         len: u64::try_from(kept.text.len() + before.map_or(0, |_| delta::HUNK_HEADER_LEN)).unwrap(),
+        chunk: false,
       },
     })
   }
@@ -217,6 +212,9 @@ impl Served {
 impl Store for Served {
   fn rows_a_step(&self) -> u64 {
     self.rows_a_step.unwrap_or(u64::MAX)
+  }
+  fn text_bytes_a_step(&self) -> u64 {
+    u64::MAX
   }
 
   /// The test's changeset store answered at once (A-767 C1): each revision kept as its whole or delta,
@@ -316,6 +314,17 @@ impl Store for Served {
 
   fn holds_manifest(&self, node: &Node) -> bool {
     self.manifests.contains_key(node)
+  }
+
+  fn log_text_len(&self, log: super::WholeLog, node: &Node) -> Option<u64> {
+    if !self.logs_away {
+      return None;
+    }
+    let len = match log {
+      super::WholeLog::Changelog => self.changesets.get(node)?.len(),
+      super::WholeLog::Manifest => self.manifests.get(node)?.text.len(),
+    };
+    u64::try_from(len).ok()
   }
 
   fn serves_every_changeset(&self) -> bool {
@@ -583,11 +592,11 @@ fn asked<'a>(arguments: &Arguments<'a>) -> Asked<'a> {
     common: arguments.entry(b"common").unwrap_or_default(),
     bundlecaps: arguments.entry(b"bundlecaps").unwrap_or_default(),
     cg: arguments.entry(b"cg"),
-    stream: arguments.entry(b"stream"),
     phases: arguments.entry(b"phases"),
     bookmarks: arguments.entry(b"bookmarks"),
     obsmarkers: arguments.entry(b"obsmarkers"),
     listkeys: arguments.entry(b"listkeys"),
+    stream: arguments.entry(b"stream"),
   }
 }
 
@@ -1840,11 +1849,11 @@ proptest! {
       common: field(1),
       bundlecaps: &bundlecaps,
       cg: maybe(1, 3),
-      stream: None,
       phases: maybe(2, 4),
       bookmarks: maybe(4, 5),
       obsmarkers: maybe(8, 6),
       listkeys: maybe(16, 7),
+      stream: None,
     };
     let mut out = Vec::new();
     if getbundle(&cloned(), &asked, &mut Admission::new(1 << 20), &mut out).is_ok() {

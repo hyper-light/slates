@@ -114,8 +114,9 @@ pub trait Repository {
     self.object(id).map(|(kind, _)| kind)
   }
 
-  /// Where in its pack the last object asked was not read because it lies in a window let go (A-864's push readers,
-  /// [`crate::unpack::Outside::away`]). None by default.
+  /// The let-go, by the content store's number for it (`ContentStore::away_number`), of the window the last object
+  /// asked was not read from (A-864's push readers, [`crate::unpack::Outside::away`]; [`crate::away`]). None by
+  /// default.
   fn away(&self) -> Option<u64> {
     None
   }
@@ -535,9 +536,10 @@ impl<'a> Pushed<'a> {
     self.contents?.content(at, &placed.id)
   }
 
-  /// Where in its pack the last content read met a window let go, if any.
+  /// The let-go, by the store's number for it, of the window the last read of these objects to answer none met, if one
+  /// did ([`Contents::content_away`]): what a reader of them stops for ([`crate::away`]).
   pub fn away(&self) -> Option<u64> {
-    self.contents.and_then(Contents::away)
+    self.contents?.content_away()
   }
 
   /// The position in pack order of the object named `id`, if the pack brought it.
@@ -596,10 +598,6 @@ impl<R: Repository + ?Sized> Contents for InMemory<'_, R> {
   fn content(&self, at: usize, id: &ObjectId) -> Option<Cow<'_, [u8]>> {
     self.held.content(at, id)
   }
-
-  fn away(&self) -> Option<u64> {
-    self.repository.away()
-  }
 }
 
 impl<R: Repository + ?Sized> Keep for InMemory<'_, R> {
@@ -637,8 +635,8 @@ impl<S: Contents + ?Sized> Contents for Thin<'_, S> {
     self.0.content(at, id)
   }
 
-  fn away(&self) -> Option<u64> {
-    self.0.away()
+  fn content_away(&self) -> Option<u64> {
+    self.0.content_away()
   }
 }
 

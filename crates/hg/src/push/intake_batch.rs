@@ -665,6 +665,8 @@ impl Intake {
   ) -> Option<Vec<BatchWork>> {
     if self.taker.pending.is_some()
       || self.taker.merging.is_some()
+      || self.taker.patched.is_some()
+      || self.taker.manifesting.is_some()
       || self.has_segment()
       || max_bytes == 0
       || max_items == 0

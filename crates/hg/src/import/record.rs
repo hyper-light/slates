@@ -113,17 +113,24 @@ const PUSH_SEGMENT_VERSION: u32 = 10;
 /// Format: its number, 9.
 const RUN_VERSION: u32 = 9;
 
-/// Format: the version of a push's record in the repository's register once its segments are on the changeset log at
-/// sequences other landings may lie between (main 01a20182's rulings of 2026-11-22 07:32 and 12:00: a push lands its
-/// segments apart from its repository's landing turn, which it takes only for its entry's commit): the head, a push's
-/// source, then the count of ranges and each range's first and last sequence, ascending and apart
-/// ([`write_push_runs_reference`], [`run_of`]). Bound: at most one range a segment, so never past the push's segments.
-/// Format: its number, 11.
-const RUNS_VERSION: u32 = 11;
+/// Format: the version of a push's record in the repository's register once its segments are on the changeset log and
+/// homed in the region (main 01a20182's ruling R of 2026-11-26, with its corrections: the changeset homed, never each
+/// named text; the record O(1), naming one homed object, as A-722's v4 keeps git's O(moves)): the head, a push's source,
+/// then its segment list's identity (the plain BLAKE3 of its bytes, [`write_segment_list`]), its length, and the
+/// sequence of the changeset the list landed as ([`write_homed_run_reference`], [`homed_run_of`]). The list names each
+/// segment's sequence and its `Record` and `Payload` by identity and length, so a node that has not landed them fetches
+/// them from their region homes by identity. It replaces version 11 outright (each range of a push's segment sequences
+/// written into the register), which is no longer read (CLAUDE.md §2 item 7), as version 3 was not after 4. Version 13
+/// (the same day) adds the push's attempt (its node, process and number, A-727 (d1a)): a resolution of a hold a crash
+/// left its attempt's asks whether a record committed that attempt, since the record names its segments only through the
+/// list (`vcs_store::homes`' resolution; before, a crash between the entry and its settle let every segment's hold go);
+/// version 12, without it, is no longer read.
+/// Format: its number, 13.
+const HOMED_RUNS_VERSION: u32 = 13;
 
 /// An import's or a push's run of segment changesets on the changeset log, as its register record names it: the
-/// sequences of its segments, as ranges ascending and apart, one for an import's ([`RUN_VERSION`]), as many as other
-/// landings cut it into for a push's ([`RUNS_VERSION`]).
+/// sequences of its segments, one range for an import's ([`RUN_VERSION`]); a push's names its segments by a homed list
+/// ([`HomedRun`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
   /// Whose run it is: an import's or a push's.
@@ -163,23 +170,169 @@ pub fn write_run_reference(room: u64, (first, last): (u64, u64)) -> Vec<u8> {
   out
 }
 
-/// The register's record of a push landed as the segment changesets at `ranges`' sequences ([`RUNS_VERSION`]); none for
-/// no range, or ranges not ascending and apart. A made changeset lands as one changeset ([`write_made_reference`]).
-pub fn write_push_runs_reference(room: u64, ranges: &[(u64, u64)]) -> Option<Vec<u8>> {
-  if !apart(ranges) {
+/// A push's run of segment changesets as its register record names it ([`HOMED_RUNS_VERSION`]): the room its intake ran
+/// within, and its segment list ([`write_segment_list`]) by identity and length, landed as changeset `sequence`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HomedRun {
+  /// The room the push's intake ran within.
+  pub room: u64,
+  /// The segment list's identity: the plain BLAKE3 of its bytes.
+  pub list: [u8; 32],
+  /// Its length.
+  pub len: u64,
+  /// The sequence of the changeset it landed as: the run's last.
+  pub sequence: u64,
+  /// The attempt that homed it (A-727 (d1a)): the node, the process and the number its holds in the region were for.
+  pub attempt: (u64, u64, u64),
+}
+
+/// The register's record of a push landed as the segment changesets its segment list names, the list `list` (its
+/// identity and length) landed as changeset `sequence`, homed by `attempt` (its node, process and number)
+/// ([`HOMED_RUNS_VERSION`]).
+pub fn write_homed_run_reference(
+  room: u64,
+  (list, len): ([u8; 32], u64),
+  (sequence, attempt): (u64, (u64, u64, u64)),
+) -> Vec<u8> {
+  let mut out = Vec::new();
+  out.extend_from_slice(&MAGIC.to_le_bytes());
+  out.extend_from_slice(&HOMED_RUNS_VERSION.to_le_bytes());
+  out.push(Source::Push.byte());
+  out.extend_from_slice(&room.to_le_bytes());
+  out.extend_from_slice(&list);
+  out.extend_from_slice(&len.to_le_bytes());
+  out.extend_from_slice(&sequence.to_le_bytes());
+  let (node, process, number) = attempt;
+  for long in [node, process, number] {
+    out.extend_from_slice(&long.to_le_bytes());
+  }
+  out
+}
+
+/// The homed run a register record names, where it is a push's [`HOMED_RUNS_VERSION`] reference read whole; `None` for
+/// any other record.
+pub fn homed_run_of(bytes: &[u8]) -> Option<HomedRun> {
+  let mut reader = Reader { rest: bytes };
+  let (version, source, room) = head(&mut reader).ok()?;
+  if version != HOMED_RUNS_VERSION || source != Source::Push {
+    return None;
+  }
+  let list = <[u8; 32]>::try_from(reader.take(slates_vcs::content::IDENTITY_BYTES).ok()?).ok()?;
+  let len = reader.long().ok()?;
+  let sequence = reader.long().ok()?;
+  let attempt = (
+    reader.long().ok()?,
+    reader.long().ok()?,
+    reader.long().ok()?,
+  );
+  reader.rest.is_empty().then_some(HomedRun {
+    room: room.left(),
+    list,
+    len,
+    sequence,
+    attempt,
+  })
+}
+
+/// Format: a segment list's magic, "SHGL" (a slates Mercurial list) little-endian ([`write_segment_list`]).
+const LIST_MAGIC: u32 = u32::from_le_bytes(*b"SHGL");
+/// Format: the segment list's version: 2 names each segment's `Texts` beside its `Record` and `Payload` (main 01a20182's
+/// ruling on ruling R's piece (ii), 2026-11-26: the segment homed as it landed); version 1, without it, is no longer read.
+const LIST_VERSION: u32 = 2;
+/// Format: one segment's entry in a segment list: its sequence, then its `Record`'s identity and length, its
+/// `Payload`'s, and its `Texts`', each long little-endian: 128 bytes.
+const SEGMENT_ENTRY_BYTES: usize = LONG_BYTES
+  + slates_vcs::content::IDENTITY_BYTES
+  + LONG_BYTES
+  + slates_vcs::content::IDENTITY_BYTES
+  + LONG_BYTES
+  + slates_vcs::content::IDENTITY_BYTES
+  + LONG_BYTES;
+
+/// One segment changeset of a push's run as its segment list names it ([`write_segment_list`]): its sequence, and its
+/// `Record`, `Payload` and `Texts` sections each by identity (the plain BLAKE3 of its bytes, the key the node's store and
+/// the region's homes keep it under) and length, so a node that has not landed it lands the owner's segment verbatim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentEntry {
+  /// The changeset's sequence in its repository.
+  pub sequence: u64,
+  /// Its `Record`'s identity and length.
+  pub record: ([u8; 32], u64),
+  /// Its `Payload`'s identity and length.
+  pub payload: ([u8; 32], u64),
+  /// Its `Texts`' identity and length.
+  pub texts: ([u8; 32], u64),
+}
+
+/// A push's segment list (ruling R: one homed object naming its segments, so the register's record stays O(1)): the
+/// magic, the version, the count, then each [`SegmentEntry`] in sequence order. None for no segment, or sequences not
+/// ascending and apart.
+pub fn write_segment_list(entries: &[SegmentEntry]) -> Option<Vec<u8>> {
+  let ascending = entries
+    .windows(2)
+    .all(|pair| matches!(pair, [before, after] if after.sequence > before.sequence));
+  if entries.is_empty() || !ascending {
     return None;
   }
   let mut out = Vec::new();
-  out.extend_from_slice(&MAGIC.to_le_bytes());
-  out.extend_from_slice(&RUNS_VERSION.to_le_bytes());
-  out.push(Source::Push.byte());
-  out.extend_from_slice(&room.to_le_bytes());
-  out.extend_from_slice(&to_u64(ranges.len()).to_le_bytes());
-  for (first, last) in ranges {
-    out.extend_from_slice(&first.to_le_bytes());
-    out.extend_from_slice(&last.to_le_bytes());
+  out
+    .try_reserve_exact(
+      WORD_BYTES
+        .saturating_mul(2)
+        .saturating_add(LONG_BYTES)
+        .saturating_add(entries.len().saturating_mul(SEGMENT_ENTRY_BYTES)),
+    )
+    .ok()?;
+  out.extend_from_slice(&LIST_MAGIC.to_le_bytes());
+  out.extend_from_slice(&LIST_VERSION.to_le_bytes());
+  out.extend_from_slice(&to_u64(entries.len()).to_le_bytes());
+  for entry in entries {
+    out.extend_from_slice(&entry.sequence.to_le_bytes());
+    out.extend_from_slice(&entry.record.0);
+    out.extend_from_slice(&entry.record.1.to_le_bytes());
+    out.extend_from_slice(&entry.payload.0);
+    out.extend_from_slice(&entry.payload.1.to_le_bytes());
+    out.extend_from_slice(&entry.texts.0);
+    out.extend_from_slice(&entry.texts.1.to_le_bytes());
   }
   Some(out)
+}
+
+/// A segment list read back ([`write_segment_list`]): its entries; none for another magic or version, a count the bytes
+/// cannot hold (checked before anything is allocated), bytes left over, or sequences not ascending and apart.
+pub fn segment_list_of(bytes: &[u8]) -> Option<Vec<SegmentEntry>> {
+  let mut reader = Reader { rest: bytes };
+  if reader.word().ok()? != LIST_MAGIC || reader.word().ok()? != LIST_VERSION {
+    return None;
+  }
+  let count = usize::try_from(reader.long().ok()?).ok()?;
+  if count == 0 || count.checked_mul(SEGMENT_ENTRY_BYTES)? != reader.rest.len() {
+    return None;
+  }
+  let mut entries = Vec::new();
+  entries.try_reserve_exact(count).ok()?;
+  let identity = |reader: &mut Reader<'_>| {
+    <[u8; 32]>::try_from(reader.take(slates_vcs::content::IDENTITY_BYTES).ok()?).ok()
+  };
+  for _ in 0..count {
+    let sequence = reader.long().ok()?;
+    let record = (identity(&mut reader)?, reader.long().ok()?);
+    let payload = (identity(&mut reader)?, reader.long().ok()?);
+    let texts = (identity(&mut reader)?, reader.long().ok()?);
+    if entries
+      .last()
+      .is_some_and(|before: &SegmentEntry| before.sequence >= sequence)
+    {
+      return None;
+    }
+    entries.push(SegmentEntry {
+      sequence,
+      record,
+      payload,
+      texts,
+    });
+  }
+  Some(entries)
 }
 
 /// Whether `ranges` are one at least, each first no later than its last, and each past the one before.
@@ -192,26 +345,15 @@ fn apart(ranges: &[(u64, u64)]) -> bool {
     })
 }
 
-/// The run a register record names, where it is an import's run reference ([`RUN_VERSION`]) or a push's
-/// ([`RUNS_VERSION`]); `None` for any other record (a push's [`RUN_VERSION`] among them: no push writes one), ranges
-/// not ascending and apart, and a reference that does not read whole.
+/// The run a register record names, where it is an import's run reference ([`RUN_VERSION`]); `None` for any other record
+/// (a push's [`RUN_VERSION`] among them: no push writes one; a push's run is a [`HomedRun`]), ranges not ascending and
+/// apart, and a reference that does not read whole.
 pub fn run_of(bytes: &[u8]) -> Option<Run> {
   let mut reader = Reader { rest: bytes };
   let (version, source, room) = head(&mut reader).ok()?;
   let ranges = match (version, source) {
     (RUN_VERSION, Source::Import) => {
       vec![(reader.long().ok()?, reader.long().ok()?)]
-    }
-    (RUNS_VERSION, Source::Push) => {
-      let count = usize::try_from(reader.long().ok()?).ok()?;
-      if count.checked_mul(LONG_BYTES.saturating_mul(2))? != reader.rest.len() {
-        return None;
-      }
-      let mut ranges = Vec::with_capacity(count);
-      for _ in 0..count {
-        ranges.push((reader.long().ok()?, reader.long().ok()?));
-      }
-      ranges
     }
     _ => return None,
   };
@@ -418,6 +560,12 @@ impl Source {
 pub enum Refused {
   /// The bytes end before what they declare.
   Truncated,
+  /// A text the replay reads was let go once landed and is asked of the node's changeset store (goal 93, C1 (1)):
+  /// never answered past [`Replay::step`], which turns it into an ask ([`Replay::store_wants`]) and takes the unit again
+  /// once given.
+  TextsWanted,
+  /// The node's changeset store gave none of the texts asked (goal 93, C1 (1)).
+  TextsUnread,
   /// A record replayed whole whose push named a file delta base landed before it, which only the node's changeset
   /// store holds and only a replay that waits between steps reads (A-767 C1; [`Progress::Store`]).
   StoreWanted,
@@ -537,6 +685,13 @@ pub struct Replayed {
   pub whole: bool,
   /// For a made changeset's record (A-731): the green's key, the version, and the changeset the server made of it.
   pub made: Option<(u64, u64, Node)>,
+  /// The changesets' and manifests' texts the replay asked of the node's changeset store, let go once landed (goal 93,
+  /// C1 (1)): what a recovery read back.
+  pub texts_asked: u64,
+  /// The changesets' texts and the manifests' and file revisions' rows the replay asked of the node's changeset store
+  /// for identities the content store never knew (A-636 part 2c-2: a takeover's successor makes the store again over a
+  /// content store that never held them), apart from those let go once landed ([`Replayed::texts_asked`]).
+  pub unknown_asked: u64,
 }
 
 /// One revision a push's record holds ([`write_revisions`]): its node, parents, link (the null node for a changeset,
@@ -789,7 +944,7 @@ fn write_kept_revision(out: &mut Vec<u8>, store: &ContentStore, kept: &Kept) -> 
   }
   out.extend_from_slice(&kept.flags.to_le_bytes());
   out.extend_from_slice(&kept.len.to_le_bytes());
-  (write_text(out, store, kept) == kept.len).then_some(())
+  (write_text(out, store, kept) == Some(kept.len)).then_some(())
 }
 
 /// One revision as a [`IDENTITY_VERSION`] record names it (A-729 part 2): its node, its parents' nodes, a manifest's or
@@ -820,12 +975,6 @@ fn write_identity_revision(
     out.extend_from_slice(&row.flags.to_le_bytes());
     out.extend_from_slice(&row.len.to_le_bytes());
     out.extend_from_slice(&row.text.0);
-    // Changeset index metadata recorded inline so replay appends the row by identity without
-    // reading a let-go changeset text from `ContentStore` (goal 93 C1 (1)).
-    out.extend_from_slice(&row.manifest);
-    out.push(u8::from(row.closed));
-    out.extend_from_slice(&to_u64(row.branch.len()).to_le_bytes());
-    out.extend_from_slice(row.branch);
     return Some(());
   }
   let row = index.revision(store, log, rev)?;
@@ -1165,10 +1314,13 @@ fn write_revision_head(out: &mut Vec<u8>, log: Log<'_>, revision: &Revision<'_>)
 }
 
 /// The bytes a content's windows hold.
-fn window_bytes(store: &ContentStore, root: &ContentId) -> u64 {
-  store.windows(root).fold(0, |bytes, window| {
-    bytes.saturating_add(to_u64(window.len()))
-  })
+fn window_bytes(store: &ContentStore, root: &ContentId) -> Option<u64> {
+  store
+    .windows(root)
+    .try_fold(0_u64, |bytes, window| {
+      window.map(|window| bytes.saturating_add(to_u64(window.len())))
+    })
+    .ok()
 }
 
 /// A record writer's refusal naming `radix` and `rev`.
@@ -1182,6 +1334,19 @@ fn unreadable(radix: &[u8], rev: u32) -> WriteRefused {
 /// Revision `rev` of `log` as the record holds it, its parents and link read back to their nodes; `None` where the
 /// index does not answer one of them.
 pub(crate) fn kept(index: &HgIndex, store: &ContentStore, log: Log<'_>, rev: u32) -> Option<Kept> {
+  kept_over(index, store, log, rev, &[])
+}
+
+/// [`kept`] where the texts of some revisions of `log` are `given` by node (goal 93, C1 (1): a manifest kept as a delta
+/// whose chain rests on one let go once landed, its text read back from the node's changeset store), read in their
+/// objects' place ([`HgIndex::revision_text_over`]).
+pub(crate) fn kept_over(
+  index: &HgIndex,
+  store: &ContentStore,
+  log: Log<'_>,
+  rev: u32,
+  given: &[(Node, Vec<u8>)],
+) -> Option<Kept> {
   if log == Log::Changelog {
     let row = index.changeset(store, rev)?;
     let parent = |number: u32| changeset_node(index, store, number);
@@ -1208,7 +1373,7 @@ pub(crate) fn kept(index: &HgIndex, store: &ContentStore, log: Log<'_>, rev: u32
   let rebuilt = if row.base == NONE {
     None
   } else {
-    Some(index.revision_text(store, log, rev)?)
+    Some(index.revision_text_over(store, log, rev, given)?)
   };
   Some(Kept {
     node: row.node,
@@ -1231,8 +1396,10 @@ fn changeset_node(index: &HgIndex, store: &ContentStore, number: u32) -> Option<
   index.changeset(store, number).map(|row| row.node)
 }
 
-/// Writes a revision's text as 7.2 stores it, a file revision's block between its markers first: the bytes written.
-pub(crate) fn write_text(out: &mut Vec<u8>, store: &ContentStore, kept: &Kept) -> u64 {
+/// Writes a revision's text as 7.2 stores it, a file revision's block between its markers first: the bytes written, or
+/// none where a window of its block or bytes could not be read (let go, or not held), its caller then refusing it
+/// rather than writing a short text.
+pub(crate) fn write_text(out: &mut Vec<u8>, store: &ContentStore, kept: &Kept) -> Option<u64> {
   let mut written = 0u64;
   let mut put = |bytes: &[u8], written: &mut u64| {
     out.extend_from_slice(bytes);
@@ -1240,19 +1407,19 @@ pub(crate) fn write_text(out: &mut Vec<u8>, store: &ContentStore, kept: &Kept) -
   };
   if let Some(text) = &kept.rebuilt {
     put(text, &mut written);
-    return written;
+    return Some(written);
   }
   if let Some(block) = kept.block {
     put(MARKER, &mut written);
     for window in store.windows(&block) {
-      put(&window, &mut written);
+      put(&window.ok()?, &mut written);
     }
     put(MARKER, &mut written);
   }
   for window in store.windows(&kept.bytes) {
-    put(&window, &mut written);
+    put(&window.ok()?, &mut written);
   }
-  written
+  Some(written)
 }
 
 /// Writes the markers: their count, then each one's length and bytes; refused naming a marker the store lacks.
@@ -1261,9 +1428,9 @@ fn write_markers(out: &mut Vec<u8>, index: &HgIndex, store: &ContentStore) -> Re
   out.extend_from_slice(&count.to_le_bytes());
   for number in 0..count {
     let marker = index.marker(store, number).ok_or(number)?;
-    out.extend_from_slice(&window_bytes(store, &marker).to_le_bytes());
+    out.extend_from_slice(&window_bytes(store, &marker).ok_or(number)?.to_le_bytes());
     for window in store.windows(&marker) {
-      out.extend_from_slice(&window);
+      out.extend_from_slice(&window.map_err(|_| number)?);
     }
   }
   Ok(())
@@ -1388,7 +1555,12 @@ pub fn replay(
 ) -> Result<Replayed, Refused> {
   let mut replay = Replay::begin(bytes, index, store)?;
   loop {
-    match replay.step(bytes, store) {
+    // A whole replay waits on no store: a text let go once landed is refused, never awaited (goal 93, C1 (1)).
+    let stepped = match replay.step(bytes, store) {
+      Ok(true) if replay.asking() => Err(replay.unheld().unwrap_or(Refused::StoreWanted)),
+      other => other,
+    };
+    match stepped {
       Ok(true) => {}
       Ok(false) => return replay.finish(index, store),
       Err(refused) => {
@@ -1437,6 +1609,26 @@ struct Revisions {
   base_by_node: bool,
   /// The manifest replayed last and its text: the next one's base where its delta names it.
   last: Option<(Node, Vec<u8>)>,
+  /// The texts asked of the node's changeset store, let go once landed, while asked ([`Replay::store_wants`]).
+  asked: Option<crate::push::held::TextsAsk>,
+  /// The changesets' texts the store gave, by node, each taken by its row's unit: as many as a unit's room held.
+  given_changesets: Vec<(Node, Vec<u8>)>,
+  /// The manifests' texts the store gave for the unit being replayed, given up once it is.
+  given_manifests: Vec<(Node, Vec<u8>)>,
+  /// Whether the ask under way is of rows the content store never knew ([`Revisions::ask_rows`]), its texts given to
+  /// [`Revisions::given_rows`].
+  asking_rows: bool,
+  /// The manifests' and file revisions' whole texts the store gave for rows whose content the content store never knew,
+  /// by node, each taken by its row's unit: as many as a unit's room held.
+  given_rows: Vec<(Node, Vec<u8>)>,
+  /// What a replay that asks nothing refuses in place of the ask under way: [`Refused::Unheld`] where it asks for a
+  /// content the store never knew ([`replay`]).
+  unheld: Option<Refused>,
+  /// How many of the ask under way's texts are for identities the store never knew ([`Replay::asked_unknown`]).
+  asked_unknown: u64,
+  /// The revisions kept from texts the node's changeset store gave, by their log's path, node and objects as the fork
+  /// keeps them ([`Replay::take_brought_back`]).
+  brought_back: Vec<crate::filerev::FileContents>,
 }
 
 /// A record replayed a unit at a time (A-732: a recovery of a large repository's record in one step spun its shard past
@@ -1642,7 +1834,70 @@ impl Replay {
   pub fn store_wants(&mut self) -> Option<&mut dyn crate::render::StoreWants> {
     match &mut self.kind {
       Kind::Changegroup(retaken) => Some(&mut retaken.intake),
-      Kind::Revisions(_) | Kind::Framing(_) => None,
+      Kind::Revisions(revisions) => revisions
+        .asked
+        .as_mut()
+        .filter(|asked| crate::render::StoreWants::wants(*asked).is_some())
+        .map(|asked| asked as &mut dyn crate::render::StoreWants),
+      Kind::Framing(_) => None,
+    }
+  }
+
+  /// Whether the replay waits on an ask of the node's changeset store ([`Replay::store_wants`] wanting something now).
+  pub fn asking(&mut self) -> bool {
+    self
+      .store_wants()
+      .is_some_and(|wants| wants.wants().is_some())
+  }
+
+  /// How many of the texts the ask under way asks are for identities the content store never knew (A-636 part 2c-2),
+  /// apart from those let go once landed: what its driver counts as it answers the ask.
+  pub fn asked_unknown(&self) -> u64 {
+    match &self.kind {
+      Kind::Revisions(revisions) if revisions.asked.is_some() => revisions.asked_unknown,
+      _ => 0,
+    }
+  }
+
+  /// The revisions the replay kept from texts the node's changeset store gave it (let go once landed, or never known
+  /// here: A-636 part 2c-2), by their log's path (`\0changelog`, `\0manifest`, a file's tracked path), node and the
+  /// objects the fork keeps them as, taken: what its owner lets go again once the store it made stands, as an import's
+  /// or a push's landed texts are (goal 93, C1 (1) P5), else they stay held. Taken before [`Replay::finish`].
+  pub fn take_brought_back(&mut self) -> Vec<crate::filerev::FileContents> {
+    match &mut self.kind {
+      Kind::Revisions(revisions) => core::mem::take(&mut revisions.brought_back),
+      _ => Vec::new(),
+    }
+  }
+
+  /// What a replay that waits on no store refuses in place of the ask under way ([`replay`]): [`Refused::Unheld`] where
+  /// the ask is for a content the store never knew; none for a text let go once landed.
+  fn unheld(&self) -> Option<Refused> {
+    match &self.kind {
+      Kind::Revisions(revisions) => revisions.unheld.clone(),
+      _ => None,
+    }
+  }
+
+  /// The ask the replay waits on, by its log's path and nodes, if any: the tests' stand-in for the store reads it.
+  #[cfg(test)]
+  pub(crate) fn asked_texts(&self) -> Option<(Vec<u8>, Vec<Node>)> {
+    match &self.kind {
+      Kind::Revisions(revisions) => revisions
+        .asked
+        .as_ref()
+        .map(|asked| (asked.path().to_vec(), asked.nodes().to_vec())),
+      _ => None,
+    }
+  }
+
+  /// The tests' stand-in for the node's changeset store answering the replay's ask with `texts`, in the order asked.
+  #[cfg(test)]
+  pub(crate) fn answer_texts(&mut self, texts: Option<Vec<Vec<u8>>>) {
+    if let Kind::Revisions(revisions) = &mut self.kind
+      && let Some(asked) = revisions.asked.as_mut()
+    {
+      asked.answered(texts);
     }
   }
 
@@ -1721,14 +1976,9 @@ impl Retaken {
       Progress::Done => Ok(false),
       // A record holds its changegroup whole: a want names bytes past its end.
       Progress::Wanted(_) => Err(Refused::Truncated),
-      // A test keeps no store: the fork's own texts stand in for it.
-      #[cfg(test)]
-      Progress::Store => {
-        self.intake.answer_from_fork(store);
-        Ok(true)
-      }
-      #[cfg(not(test))]
-      Progress::Store => Err(Refused::StoreWanted),
+      // The intake's ask stays pending: a replay that waits between units answers it ([`Replay::store_wants`]); a whole
+      // replay refuses it (`replay`).
+      Progress::Store => Ok(true),
     }
   }
 
@@ -1801,6 +2051,8 @@ impl Retaken {
       markers: 0,
       whole: replaced.release(store).is_ok(),
       made,
+      texts_asked: intaken.log_texts_asked,
+      unknown_asked: 0,
     })
   }
 }
@@ -1839,6 +2091,14 @@ impl Revisions {
       segment,
       base_by_node,
       last: None,
+      asked: None,
+      given_changesets: Vec::new(),
+      given_manifests: Vec::new(),
+      asking_rows: false,
+      given_rows: Vec::new(),
+      unheld: None,
+      asked_unknown: 0,
+      brought_back: Vec::new(),
     })
   }
 
@@ -1847,12 +2107,294 @@ impl Revisions {
     if self.done {
       return Ok(false);
     }
+    // An ask the store has not answered yet: the unit waits ([`Replay::store_wants`]).
+    if self
+      .asked
+      .as_ref()
+      .is_some_and(|asked| crate::render::StoreWants::wants(asked).is_some())
+    {
+      return Ok(true);
+    }
+    if let Some(asked) = self.asked.take() {
+      let changesets = asked.path() == crate::push::intake::CHANGELOG_PATH;
+      let given = asked.taken().ok_or(Refused::TextsUnread)?;
+      self.unheld = None;
+      self.asked_unknown = 0;
+      if changesets {
+        self.given_changesets.extend(given);
+      } else if core::mem::take(&mut self.asking_rows) {
+        self.given_rows.extend(given);
+      } else {
+        self.given_manifests.extend(given);
+      }
+    }
     let mut reader = Reader {
       rest: bytes.get(self.at..).ok_or(Refused::Truncated)?,
     };
-    self.unit(&mut reader, bytes, store)?;
+    match self.unit(&mut reader, bytes, store) {
+      // A text let go once landed: asked, nothing taken; the unit is taken again once the store gives it.
+      Err(Refused::TextsWanted) => {
+        if self.asked.is_none() {
+          match self.group {
+            Some((CHANGELOG_TAG, ..)) => self.ask_changesets(bytes, store)?,
+            _ => self.ask_rows(bytes, store)?,
+          }
+        }
+        return Ok(true);
+      }
+      other => other?,
+    }
+    self.given_manifests.clear();
     self.at = bytes.len().saturating_sub(reader.rest.len());
     Ok(!self.done)
+  }
+
+  /// Asks the node's changeset store for the texts of the changelog group's revisions from this unit's, each let go once
+  /// landed and none given yet, as many as the room the record was written within holds (one at least; main's ruling
+  /// of 2026-11-24 03:17: one want for as many as a unit's room holds), read ahead from the record's bytes without
+  /// replaying them.
+  fn ask_changesets(&mut self, bytes: &[u8], store: &ContentStore) -> Result<(), Refused> {
+    let Some((CHANGELOG_TAG, _, left, _)) = self.group else {
+      return Err(Refused::TextsUnread);
+    };
+    let mut reader = Reader {
+      rest: bytes.get(self.at..).ok_or(Refused::Truncated)?,
+    };
+    let room = self.room.left();
+    let (mut nodes, mut most, mut unknown) = (Vec::new(), 0_u64, 0_u64);
+    for _ in 0..left {
+      let node = reader.node()?;
+      let _parents = (reader.node()?, reader.node()?);
+      let _flags = flags_of(&mut reader)?;
+      let len = reader.long()?;
+      let text = identity_of(&mut reader)?;
+      let held = self.fork.rev(store, Log::Changelog, &node).is_some()
+        || store.holds_whole(&text)
+        || self
+          .given_changesets
+          .iter()
+          .any(|(given, _)| *given == node);
+      if held {
+        continue;
+      }
+      if !nodes.is_empty() && most.saturating_add(len) > room {
+        break;
+      }
+      most = most.saturating_add(len);
+      nodes.push(node);
+      unknown = unknown.saturating_add(u64::from(store.len_of(&text).is_none()));
+    }
+    if nodes.is_empty() {
+      return Err(Refused::TextsUnread);
+    }
+    self.replayed.unknown_asked = self.replayed.unknown_asked.saturating_add(unknown);
+    self.asked_unknown = unknown;
+    self.replayed.texts_asked = self
+      .replayed
+      .texts_asked
+      .saturating_add(to_u64(nodes.len()).saturating_sub(unknown));
+    self.asked = Some(crate::push::held::TextsAsk::new(
+      crate::push::intake::CHANGELOG_PATH.to_vec(),
+      nodes,
+      most,
+    ));
+    Ok(())
+  }
+
+  /// Asks the node's changeset store for the whole texts of the manifest or file log group's rows from this unit's
+  /// whose contents the content store never knew (A-636 part 2c-2) and none given yet, by node under the log's path as
+  /// the store keeps it (`\0manifest`, a file's tracked path), as many as the room the record was written within holds
+  /// (one at least), read ahead from the record's bytes without replaying them. Counted
+  /// ([`Replayed::unknown_asked`]).
+  fn ask_rows(&mut self, bytes: &[u8], store: &ContentStore) -> Result<(), Refused> {
+    let Some((tag, (start, end), left, _)) = self.group else {
+      return Err(Refused::TextsUnread);
+    };
+    let (log, path) = match tag {
+      MANIFEST_TAG => (Log::Manifest, crate::push::intake::MANIFEST_PATH),
+      FILE_TAG => {
+        let path = bytes.get(start..end).ok_or(Refused::Truncated)?;
+        (Log::File(path), path)
+      }
+      _ => return Err(Refused::TextsUnread),
+    };
+    let mut reader = Reader {
+      rest: bytes.get(self.at..).ok_or(Refused::Truncated)?,
+    };
+    let room = self.room.left();
+    let (mut nodes, mut most) = (Vec::new(), 0_u64);
+    for _ in 0..left {
+      let (node, p1, p2) = (reader.node()?, reader.node()?, reader.node()?);
+      let stored = stored_row(&mut reader, self.base_by_node)?;
+      let row = NewRevision {
+        node,
+        p1,
+        p2,
+        link: stored.link,
+        flags: stored.flags,
+        len: stored.len,
+        bytes: stored.bytes,
+        block: stored.block,
+      };
+      let held = (self.base_by_node && self.fork.rev(store, log, &node).is_some())
+        || known(store, &row)
+        || self.given_rows.iter().any(|(given, _)| *given == node);
+      if held {
+        continue;
+      }
+      if !nodes.is_empty() && most.saturating_add(row.len) > room {
+        break;
+      }
+      most = most.saturating_add(row.len);
+      nodes.push(node);
+    }
+    if nodes.is_empty() {
+      return Err(Refused::TextsUnread);
+    }
+    self.replayed.unknown_asked = self
+      .replayed
+      .unknown_asked
+      .saturating_add(to_u64(nodes.len()));
+    self.asking_rows = true;
+    self.asked_unknown = to_u64(nodes.len());
+    self.asked = Some(crate::push::held::TextsAsk::new(path.to_vec(), nodes, most));
+    Ok(())
+  }
+
+  /// Keeps `row`, whose content the store never knew, from `text`, its whole text the node's changeset store gave
+  /// ([`Revisions::ask_rows`]): held to its length and to its node with its parents (`node::compute`, as a push's
+  /// verify holds a revision), else refused [`Refused::Unheld`]. A manifest kept again over it as the index keeps a new
+  /// one ([`Revisions::append_over_given`]): the row's object may then differ from the one the record named, which no
+  /// later step compares, rows matching by node. A file revision's block and bytes put whole, each held to the record's
+  /// identities where the record stored it whole, and appended whole.
+  fn given_row(
+    &mut self,
+    store: &mut ContentStore,
+    (log, radix, rev): (Log<'_>, &[u8], u32),
+    (mut row, base): (NewRevision, Base),
+    text: Vec<u8>,
+  ) -> Result<(), Refused> {
+    let unheld = || Refused::Unheld {
+      revlog: Box::from(radix),
+      rev,
+    };
+    if to_u64(text.len()) != row.len
+      || node::compute(&row.p1, &row.p2, &text).ok() != Some(row.node)
+    {
+      return Err(unheld());
+    }
+    let content = |refused| {
+      Refused::Import(ImportRefused::Index(crate::index::Refused::Index(
+        IndexRefused::Content(refused),
+      )))
+    };
+    if log == Log::Manifest {
+      // Put whole first: a manifest the index keeps whole (a log's first, or one past its chain's bound) is held by its
+      // row's object, which no delta replaces.
+      let put = store.put_object(&text).map_err(content)?;
+      row.bytes = put;
+      let node = row.node;
+      self.given_manifests.push((node, text));
+      let appended = self.append_over_given(store, log, row);
+      drop(store.release(&put));
+      let numbers = appended.map_err(ImportRefused::<Infallible>::Index)?;
+      settle::<Infallible>(radix, rev, &numbers)?;
+      // The object the fork keeps it as: whole, or its own delta against the manifest before it.
+      if let Some(kept) = self.fork.revision(store, log, rev) {
+        self.brought_back.push(crate::filerev::FileContents {
+          path: crate::push::intake::MANIFEST_PATH.to_vec(),
+          node,
+          bytes: kept.bytes,
+          block: None,
+        });
+      }
+      return Ok(());
+    }
+    let split = filerev::split(&text).map_err(|_| unheld())?;
+    let mut puts = Vec::with_capacity(2);
+    let put = store.put_object(split.bytes).map_err(content)?;
+    puts.push(put);
+    let block = match split.metadata {
+      Some(metadata) => {
+        let block = store.put_object(metadata);
+        if let Ok(block) = block {
+          puts.push(block);
+        }
+        Some(block.map_err(content))
+      }
+      None => None,
+    }
+    .transpose();
+    let whole =
+      matches!(base, Base::Number(NONE)) || matches!(base, Base::Node(node) if node == NULL_NODE);
+    let node = row.node;
+    let kept = block.and_then(|block| {
+      if whole && (put != row.bytes || block != row.block) {
+        return Err(unheld());
+      }
+      row.bytes = put;
+      row.block = block;
+      self
+        .fork
+        .append_stored(store, log, &[(row, (NONE, 0, 0))])
+        .map(|numbers| (numbers, block))
+        .map_err(|refused| Refused::Import(ImportRefused::Index(refused)))
+    });
+    for put in &puts {
+      drop(store.release(put));
+    }
+    let (numbers, block) = kept?;
+    settle::<Infallible>(radix, rev, &numbers)?;
+    if let Log::File(path) = log {
+      self.brought_back.push(crate::filerev::FileContents {
+        path: path.to_vec(),
+        node,
+        bytes: put,
+        block,
+      });
+    }
+    Ok(())
+  }
+
+  /// Asks the node's changeset store for the manifests' texts a manifest kept again reads (its own, `own`, where it is
+  /// kept whole and its object was let go; its base's, by node, where its delta names one; and the one the fork holds
+  /// last, which the fork keeps it as a delta against), each not at hand and not given: asked, the unit refused
+  /// [`Refused::TextsWanted`] and taken again; none asked where every one is at hand.
+  fn manifests_ready(
+    &mut self,
+    store: &ContentStore,
+    base: Option<&Node>,
+    own: Option<(Node, u64)>,
+  ) -> Result<(), Refused> {
+    let log = Log::Manifest;
+    let given = |node: &Node, given: &[(Node, Vec<u8>)]| given.iter().any(|(n, _)| n == node);
+    let base_wanted = base
+      .and_then(|base| self.fork.rev(store, log, base))
+      .and_then(|on| crate::push::held::text_wanted((&self.fork, store), log, on));
+    let last_wanted = self
+      .fork
+      .len(store, log)
+      .checked_sub(1)
+      .and_then(|last| self.fork.revision(store, log, last))
+      .and_then(|row| {
+        let (len, at_hand) =
+          crate::push::held::log_text_at_hand((&self.fork, store), log, &row.node)?;
+        (!at_hand).then_some((row.node, len))
+      });
+    let wanted = [own, base_wanted, last_wanted]
+      .into_iter()
+      .flatten()
+      .find(|(node, _)| !given(node, &self.given_manifests));
+    let Some((node, most)) = wanted else {
+      return Ok(());
+    };
+    self.replayed.texts_asked = self.replayed.texts_asked.saturating_add(1);
+    self.asked = Some(crate::push::held::TextsAsk::new(
+      crate::push::intake::MANIFEST_PATH.to_vec(),
+      vec![node],
+      most,
+    ));
+    Err(Refused::TextsWanted)
   }
 
   /// The fork in the index's place, what was replayed answered.
@@ -1998,54 +2540,68 @@ impl Revisions {
       let flags = flags_of(reader)?;
       let len = reader.long()?;
       let text_id = identity_of(reader)?;
-      let manifest = reader.node()?;
-      let closed = match reader.byte()? {
-        0 => false,
-        1 => true,
-        tag => return Err(Refused::Tag { tag }),
-      };
-      let branch = reader.bytes()?;
       // A changeset another push brought meanwhile is held already: passed over.
       if held {
         return Ok(());
       }
-      if store.len_of(&text_id).is_none() {
-        return Err(unheld());
-      }
-      refuse_flags::<Infallible>(CHANGELOG, rev, flags)?;
-      let planned = PlannedChangeset {
+      let mut given = false;
+      let text = match store.object_bytes(&text_id, len) {
+        Some(text) => text,
+        // Let go once landed (goal 93, C1 (1)): the text the store gave, held to its identity, else asked.
+        None => match self
+          .given_changesets
+          .iter()
+          .position(|(given, _)| *given == node)
+        {
+          Some(at) => {
+            let (_, text) = self.given_changesets.swap_remove(at);
+            if slates_vcs::ContentId::of(&text) != text_id {
+              return Err(unheld());
+            }
+            given = true;
+            text
+          }
+          // Let go once landed, or never known here (A-636 part 2c-2: a takeover's successor makes the store again over a
+          // content store that never held it): asked alike, a replay that asks nothing refused `Unheld` for the latter.
+          None => {
+            if store.len_of(&text_id).is_none() {
+              self.unheld = Some(unheld());
+            }
+            return Err(Refused::TextsWanted);
+          }
+        },
+      };
+      let read = Read {
         node,
         p1,
         p2,
+        link: NULL_NODE,
         flags,
-        len,
-        text: text_id,
-        manifest,
-        closed,
-        branch: branch.to_vec(),
+        text: &text,
       };
-      return Ok(append_changeset(&mut self.fork, store, rev, &planned)?);
-    }
-    let link = reader.node()?;
-    let flags = flags_of(reader)?;
-    let len = reader.long()?;
-    let base = if self.base_by_node {
-      Base::Node(reader.node()?)
-    } else {
-      Base::Number(reader.word()?)
-    };
-    let (delta_len, chain) = (reader.long()?, reader.long()?);
-    let bytes = identity_of(reader)?;
-    let block = match reader.byte()? {
-      0 => None,
-      1 => Some(identity_of(reader)?),
-      tag => return Err(Refused::Tag { tag }),
-    };
-    if held {
+      replay_changeset(&mut self.fork, store, (rev, &read), self.room)?;
+      if given {
+        self.brought_back.push(crate::filerev::FileContents {
+          path: crate::push::intake::CHANGELOG_PATH.to_vec(),
+          node,
+          bytes: text_id,
+          block: None,
+        });
+      }
       return Ok(());
     }
-    if store.len_of(&bytes).is_none() || block.is_some_and(|block| store.len_of(&block).is_none()) {
-      return Err(unheld());
+    let StoredRow {
+      link,
+      flags,
+      len,
+      base,
+      delta_len,
+      chain,
+      bytes,
+      block,
+    } = stored_row(reader, self.base_by_node)?;
+    if held {
+      return Ok(());
     }
     let row = NewRevision {
       node,
@@ -2057,7 +2613,36 @@ impl Revisions {
       bytes,
       block,
     };
-    let numbers = match self.stored_on(store, log, base, &row) {
+    // A content the store never knew (A-636 part 2c-2: a takeover's successor makes the store again over a content store
+    // that never held it): its whole text asked of the node's changeset store by node, checked, then kept.
+    if !known(store, &row) {
+      let Some(at) = self.given_rows.iter().position(|(given, _)| *given == node) else {
+        self.unheld = Some(unheld());
+        return Err(Refused::TextsWanted);
+      };
+      let (_, text) = self.given_rows.swap_remove(at);
+      return self.given_row(store, (log, radix, rev), (row, base), text);
+    }
+    let keeping = self.stored_on(store, log, base);
+    let again = match keeping {
+      Keeping::AsStored(_, Some(below)) => below.saturating_add(delta_len) > len,
+      Keeping::AsStored(_, None) => false,
+      Keeping::Again => true,
+    };
+    if again && log == Log::Manifest {
+      let base = match base {
+        Base::Node(base) if base != NULL_NODE => Some(base),
+        _ => None,
+      };
+      // A manifest kept whole is appended by its own object's text, which the store may have let go too.
+      let own = base
+        .is_none()
+        .then_some((node, bytes, len))
+        .filter(|(_, bytes, _)| !store.holds_whole(bytes))
+        .map(|(node, _, len)| (node, len));
+      self.manifests_ready(store, base.as_ref(), own)?;
+    }
+    let numbers = match keeping {
       // Its chain rests on its base's as the fork keeps it now: past its text's length, the index would keep it whole
       // (`index::kept_as`'s bound), and so does the replay.
       Keeping::AsStored(_, Some(below)) if below.saturating_add(delta_len) > len => {
@@ -2073,32 +2658,33 @@ impl Revisions {
     }
     .map_err(ImportRefused::<Infallible>::Index)?;
     settle::<Infallible>(radix, rev, &numbers)?;
+    // A manifest kept again over texts the store gave (its own, let go once landed, or its base's): the object the fork
+    // now keeps it as was put by this replay, and goes again with what it brought back.
+    if again
+      && log == Log::Manifest
+      && !self.given_manifests.is_empty()
+      && let Some(kept) = self.fork.revision(store, log, rev)
+    {
+      self.brought_back.push(crate::filerev::FileContents {
+        path: crate::push::intake::MANIFEST_PATH.to_vec(),
+        node,
+        bytes: kept.bytes,
+        block: None,
+      });
+    }
     Ok(())
   }
 
   /// How a row is kept over the fork as it is now: as stored where its record names its base by number
-  /// ([`SEGMENT_VERSION`]), where it is a file revision's whole, where it is a manifest kept whole
-  /// whose log is empty or whose text was let go (`Kept::Away`), or where its stored delta rests on
-  /// the log's last revision by node ([`PUSH_SEGMENT_VERSION`]); else again ([`Revisions::kept_again`]).
-  fn stored_on(
-    &self,
-    store: &ContentStore,
-    log: Log<'_>,
-    base: Base,
-    row: &NewRevision,
-  ) -> Keeping {
+  /// ([`SEGMENT_VERSION`]), where it is a file revision's whole, or where its stored delta rests on the log's last
+  /// revision by node ([`PUSH_SEGMENT_VERSION`]); else again ([`Revisions::kept_again`]): a manifest kept whole, or as a
+  /// delta on a revision before the log's last, is kept as the index keeps a new manifest (A-729), against the revision
+  /// before it, as a stale fork's re-base keeps it, whether or not another push landed between.
+  fn stored_on(&self, store: &ContentStore, log: Log<'_>, base: Base) -> Keeping {
     let node = match base {
       Base::Number(number) => return Keeping::AsStored(number, None),
       Base::Node(node) if node == NULL_NODE && log != Log::Manifest => {
         return Keeping::AsStored(NONE, None);
-      }
-      Base::Node(node) if node == NULL_NODE => {
-        // Manifest stored whole: keep as stored when the manifest log is empty or its windows were
-        // let go (`Kept::Away`) so replay never fails trying to delta against an evicted text.
-        if self.fork.len(store, log) == 0 || !store.holds_whole(&row.bytes) {
-          return Keeping::AsStored(NONE, None);
-        }
-        return Keeping::Again;
       }
       Base::Node(node) => node,
     };
@@ -2123,12 +2709,16 @@ impl Revisions {
       return Err(unread);
     };
     if base == NULL_NODE {
-      return self.fork.append_revisions(store, log, &[row]);
+      return self.append_over_given(store, log, row);
     }
     let text = self
       .fork
       .rev(store, log, &base)
-      .and_then(|on| self.fork.revision_text(store, log, on))
+      .and_then(|on| {
+        self
+          .fork
+          .revision_text_over(store, log, on, &self.given_manifests)
+      })
       .zip(store.object_bytes(&row.bytes, delta_len))
       .and_then(|(on, delta)| crate::delta::apply(&on, &delta, &mut self.room).ok())
       .ok_or(unread)?;
@@ -2136,9 +2726,39 @@ impl Revisions {
       |refused| crate::index::Refused::Index(slates_vcs::IndexRefused::Content(refused));
     let put = store.put_object(&text).map_err(content)?;
     row.bytes = put;
-    let appended = self.fork.append_revisions(store, log, &[row]);
+    let appended = self.append_over_given(store, log, row);
     store.release(&put).map_err(content)?;
     appended
+  }
+
+  /// Appends `row`, a manifest whose row names its whole text, to `log` of the fork as the push's intake keeps a manifest
+  /// it re-keeps (`push::manifest_row`, main's ruling (B'): its diff against the manifest the fork holds last, where the
+  /// chain allows, else whole), so a replay makes the live push's rows: its text its own given by the store where its
+  /// object was let go once landed (goal 93, C1 (1)), the last row's read over the texts the store gave.
+  fn append_over_given(
+    &mut self,
+    store: &mut ContentStore,
+    log: Log<'_>,
+    row: NewRevision,
+  ) -> Result<Vec<u32>, crate::index::Refused> {
+    let unread = crate::index::Refused::Unread { rev: NONE };
+    if log != Log::Manifest {
+      return Err(unread);
+    }
+    let own = self
+      .given_manifests
+      .iter()
+      .find(|(node, _)| *node == row.node)
+      .map(|(_, text)| text.clone());
+    let text = own
+      .or_else(|| store.object_bytes(&row.bytes, row.len))
+      .ok_or(unread)?;
+    crate::push::manifest_row::kept_from_text(
+      &mut self.fork,
+      store,
+      (row, &text),
+      &self.given_manifests,
+    )
   }
 
   /// A group read whole: counted, and the next group's head next.
@@ -2175,6 +2795,60 @@ enum Base {
   Node(Node),
 }
 
+/// A manifest's or file revision's row as a record that names identities stores it, past its node and parents.
+struct StoredRow {
+  /// The node of the changeset that brought it.
+  link: Node,
+  /// 7.2's index flags.
+  flags: u16,
+  /// Its whole text's length, its block included.
+  len: u64,
+  /// What its stored delta rests on.
+  base: Base,
+  /// Its stored delta's length.
+  delta_len: u64,
+  /// Its chain's delta bytes.
+  chain: u64,
+  /// Its stored content's identity.
+  bytes: ContentId,
+  /// A file revision's metadata block's identity, when it has one.
+  block: Option<ContentId>,
+}
+
+/// A [`StoredRow`] read, its base by node where `base_by_node`.
+fn stored_row(reader: &mut Reader<'_>, base_by_node: bool) -> Result<StoredRow, Refused> {
+  let link = reader.node()?;
+  let flags = flags_of(reader)?;
+  let len = reader.long()?;
+  let base = if base_by_node {
+    Base::Node(reader.node()?)
+  } else {
+    Base::Number(reader.word()?)
+  };
+  let (delta_len, chain) = (reader.long()?, reader.long()?);
+  let bytes = identity_of(reader)?;
+  let block = match reader.byte()? {
+    0 => None,
+    1 => Some(identity_of(reader)?),
+    tag => return Err(Refused::Tag { tag }),
+  };
+  Ok(StoredRow {
+    link,
+    flags,
+    len,
+    base,
+    delta_len,
+    chain,
+    bytes,
+    block,
+  })
+}
+
+/// Whether the content store knows every content `row` names, held or let go once landed.
+fn known(store: &ContentStore, row: &NewRevision) -> bool {
+  store.len_of(&row.bytes).is_some() && row.block.is_none_or(|block| store.len_of(&block).is_some())
+}
+
 /// A revision's flags, read.
 fn flags_of(reader: &mut Reader<'_>) -> Result<u16, Refused> {
   let flags =
@@ -2204,7 +2878,7 @@ fn head(reader: &mut Reader<'_>) -> Result<(u32, Source, Admission), Refused> {
     SEGMENT_VERSION,
     RUN_VERSION,
     PUSH_SEGMENT_VERSION,
-    RUNS_VERSION,
+    HOMED_RUNS_VERSION,
   ]
   .contains(&version)
   {

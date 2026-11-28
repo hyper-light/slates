@@ -87,7 +87,7 @@ use crate::vcs_http::svn::Lent;
 use crate::vcs_http::waits::first_rto_ns;
 use crate::vcs_http::{Bounds, awaited};
 use crate::vcs_store::svn_view::{
-  BroughtText, FetchedPiece, SvnHold, hold_in, lend_held_in, lend_in,
+  BroughtBases, FetchedPiece, SvnHold, hold_in, lend_held_in, lend_in,
 };
 
 /// Counter: a listener the control shard could not keep the state of, or whose task its arena refused.
@@ -713,9 +713,6 @@ enum Next {
   /// A drive waits for a text's piece read through the node's changeset store (C2 stage B part 2): fetch it, then
   /// call again with the same input.
   Fetch(slates_svn::reads::Wanted),
-  /// A commit's text delta waits for its landed base text to be brought back whole: bring it into the content store,
-  /// then call again with the same input.
-  NeedText(slates_svn::commit::drive::NeedText),
   /// End the connection.
   End,
 }
@@ -744,9 +741,9 @@ struct Conversation {
   /// it: given back when the drive waits for another, when the read's answer ends, before the conversation moves to
   /// another shard, or with the conversation.
   fetched: Option<FetchedPiece>,
-  /// A landed base text brought back whole while a commit applies delta windows against it: given back when the edit
-  /// moves to another text, leaves the edit phase, migrates, or drops.
-  brought: Option<BroughtText>,
+  /// The bases its commit's drive waited for and the conversation brought back (`Due::Text`), held for the commit's life:
+  /// given back once no commit is under way, or with the conversation.
+  brought: BroughtBases,
 }
 
 /// The repository a conversation opened: its id and name on the owner shard.
@@ -791,7 +788,7 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
     commits: 0,
     held: None,
     fetched: None,
-    brought: None,
+    brought: BroughtBases::default(),
   };
   go_on(stream, conversation, seat).await;
 }
@@ -836,7 +833,7 @@ async fn go_on(stream: TcpStream, mut conversation: Conversation, seat: Seat) {
         // A hold is given back on the shard that holds its records, and so is a fetched piece or brought base text.
         conversation.held = None;
         conversation.fetched = None;
-        conversation.brought = None;
+        conversation.brought.give_back();
         migrate(Moving {
           stream: stream.into_owned(),
           conversation,
@@ -871,11 +868,11 @@ async fn step(
   if !conversation.connection.fetching() {
     conversation.fetched = None;
   }
-  if !matches!(
+  if matches!(
     conversation.connection.waiting(),
-    slates_svn::serve::Waiting::Edit
+    slates_svn::serve::Waiting::Command | slates_svn::serve::Waiting::Ended
   ) {
-    conversation.brought = None;
+    conversation.brought.give_back();
   }
   if !out.is_empty() && !written_timed(stream, out).await {
     return Stepped::End;
@@ -914,7 +911,6 @@ async fn follow(
     }
     Next::Again => return Stepped::Go,
     Next::Fetch(wanted) => return fetch_piece(conversation, wanted).await,
-    Next::NeedText(need) => return bring_text(conversation, need).await,
     Next::End => return Stepped::End,
     Next::Challenge(consumed) => {
       consume(conversation, consumed);
@@ -965,6 +961,19 @@ async fn follow_write(
     }
     _ => false,
   };
+  // A refusal the commit's drive answered, named in the daemon's log: the client is told Subversion's words alone.
+  if let Some(refused) = conversation.connection.take_drive_refused() {
+    slates_machine::log_line!(
+      "slates-server: a Subversion commit's drive refused over svn://: {refused}"
+    );
+  }
+  // The bases a commit brought back are its own: given back once none is under way (landed, refused or aborted).
+  if matches!(
+    conversation.connection.waiting(),
+    slates_svn::serve::Waiting::Command | slates_svn::serve::Waiting::Ended
+  ) {
+    conversation.brought.give_back();
+  }
   written(stream, went, out).await
 }
 
@@ -984,25 +993,6 @@ async fn fetch_piece(
     return Stepped::End;
   };
   conversation.fetched = Some(piece);
-  Stepped::Go
-}
-
-/// Brings a landed base text back whole into the shard's content store for an open commit delta.
-async fn bring_text(
-  conversation: &mut Conversation,
-  need: slates_svn::commit::drive::NeedText,
-) -> Stepped {
-  let Some(repository) = conversation.opened.as_ref().map(|opened| opened.id) else {
-    return Stepped::End;
-  };
-  conversation.brought = None;
-  let fetching = now_ns();
-  let brought = BroughtText::bring(repository, need).await;
-  count_since(FETCH_WAIT_NS, fetching);
-  let Some(brought) = brought else {
-    return Stepped::End;
-  };
-  conversation.brought = Some(brought);
   Stepped::Go
 }
 
@@ -1210,7 +1200,6 @@ fn next_of(
     ) => Next::Consume(consumed),
     Ok(Turn::Wrote) => Next::Again,
     Ok(Turn::Waiting(wanted)) => Next::Fetch(wanted),
-    Ok(Turn::NeedText(need)) => Next::NeedText(need),
     Ok(Turn::Opened { open, consumed }) => match find_repository(open.url) {
       Ok(found) => Next::Locate { found, consumed },
       Err(unserved) => {
@@ -1643,6 +1632,16 @@ async fn answer_hook(
         |env, repos| vcs_hooks::svn_pre_commit(PendingView(base), env, repos, transaction, &tokens),
       )
       .await
+    }
+    // A delta's base let go (A-760 (b) 4d): brought back whole for the drive, which takes its chunk again.
+    Due::Text { identity } => {
+      let Some(id) = conversation.opened.as_ref().map(|opened| opened.id) else {
+        return false;
+      };
+      HookAnswer {
+        verdict: Some(conversation.brought.bring(id, *identity).await),
+        ..HookAnswer::default()
+      }
     }
   };
   let Some(answer) = ran.verdict else {

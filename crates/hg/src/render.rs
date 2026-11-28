@@ -3,24 +3,30 @@
 //! `stream_out` and a `stream2` part send (parts 2 and 3), and what stock `hg verify` reads back as a whole repository.
 //!
 //! **The shape.** `.hg/requires` names a store 7.2 makes by default without `share-safe`: `dotencode`, `fncache`,
-//! `generaldelta`, `revlogv1`, `sparserevlog` and `store`. Every log is a revlog version 1 with generaldelta, split (an
-//! index file of 64-byte entries and a data file), never inline but where the data file would be empty (every text
-//! empty): that log is inline, its index file alone, as 7.2 keeps it, since a client lists in its fncache the files it
-//! was sent and a split log missing its data file there fails `hg verify` (hg-src's `mercurial/__init__.py`). Each revision is stored whole (its delta base itself, a full snapshot, which `sparserevlog` allows), its chunk
-//! as 7.2's `revlog.compress` stores what it does not compress: `u` and the text, or the text itself when it is empty or
-//! begins with a NUL. Its entry holds the chunk's offset, the revision's flags, the chunk's and the text's lengths, the
-//! base, the link (a changeset's own number), the parents' numbers (-1 for none) and the node, all big-endian, the
-//! first four bytes the header (version 1 with the generaldelta flag). The file logs are named by the dotencode
-//! encoding ([`crate::store::encode_path`]) and listed in `store/fncache`, both files each, as 7.2's opener lists every
-//! data file it writes. `store/phaseroots` holds each phase root (`<phase> <node>`), `.hg/bookmarks` each bookmark (`<node>
+//! `generaldelta`, `revlog-compression-zstd`, `revlogv1`, `sparserevlog` and `store`. Every log is a revlog version 1
+//! with generaldelta, inline (its index file alone, each entry followed by its chunk) or split (an index file of 64-byte
+//! entries and a data file) exactly where 7.2 keeps it so ([`crate::revlog_chunk::inline`]: any log but the changelog
+//! whose chunks hold under 131,072 bytes is inline). A client lists in its fncache the files it was sent, so a split
+//! log's data file is always sent, and an inline log's never exists (a split log missing its data file there fails `hg
+//! verify`, hg-src's `mercurial/__init__.py`). Each revision is stored whole (its delta base itself, a full snapshot,
+//! which `sparserevlog` allows), its chunk as 7.2's `revlog.compress` stores it with its default zstd engine
+//! ([`crate::revlog_chunk::chunk`]: one zstd frame where shorter, the text itself where it begins with a NUL, else `u`
+//! and the text; none for an empty text). Its entry holds the chunk's offset among the chunks, the revision's flags,
+//! the chunk's and the text's lengths, the base, the link (a changeset's own number), the parents' numbers (-1 for
+//! none) and the node, all big-endian, the first four bytes the header (version 1 with the generaldelta flag, and the
+//! inline flag where inline; the changelog's with neither, as 7.2 writes a new one, each delta in it against the revision
+//! before and its entry's base its chain's start). The file logs are named by the dotencode encoding ([`crate::store::encode_path`]) and
+//! listed in `store/fncache`, each file it has, as 7.2's opener lists every data file it writes. `store/phaseroots` holds each phase root (`<phase> <node>`), `.hg/bookmarks` each bookmark (`<node>
 //! <name>`), and `store/obsstore` the markers after their format's version byte, when there are any.
 //!
 //! **Bounded.** Every byte rendered is charged to the caller's admission first; a revision the index cannot give back
 //! whole is refused by its log and number.
 //!
-//! **Not compressed, on purpose for now.** A stream clone sends the files as they are, so a rendered store is as large
-//! as its texts; compressing each chunk (7.2's zlib or zstd) and storing deltas are a later part's, with the learned
-//! choice the wire's compression makes (§4.17.3).
+//! **Compressed as stock's** (goal 93 perf, main's ruling of 2026-11-25): a stream clone sends the files as they are,
+//! and at r400 of Mercurial's history slates' uncompressed, always split logs streamed 1.94x stock's bytes and 1.97x
+//! its files (`crates/cli/bench/hg_stream_compare.sh`). Each chunk is compressed as the stream writes it, a count pass
+//! and a send pass ([`Streaming`]), until the changeset store keeps each revision's chunk as 7.2 stores it from its
+//! arrival (w-hg's piece (b)), which [`crate::revlog_chunk`] serves alike.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -31,6 +37,7 @@ use crate::index::{HgIndex, Log, NONE};
 use crate::node::CollisionAttack;
 use crate::phases::PhaseHead;
 use crate::read::to_u64;
+use crate::revlog_chunk::{self, ChunkRefused, Pass};
 use crate::store::{encode_dir, encode_path};
 use crate::{Admission, NODE_LEN, Node, PastAdmission};
 
@@ -40,29 +47,40 @@ const STORE: &[u8] = b".hg/store/";
 const DATA: &[u8] = b"data/";
 /// Format: the requirements a rendered store needs of a stream clone's client, as `streamreqs` lists them (7.2's
 /// `streamed_requirements`: the store's formats among `.hg/requires`, sorted and joined by commas).
-pub const STREAM_REQUIREMENTS: &[u8] = b"generaldelta,revlogv1,sparserevlog";
-/// Format: [`STREAM_REQUIREMENTS`] URL-quoted as Mercurial 7.2's `bundle2._formatrequirementsspec` writes the
-/// `STREAM2` part's mandatory `requirements` parameter.
-pub const STREAM2_REQUIREMENTS: &[u8] = b"generaldelta%2Crevlogv1%2Csparserevlog";
+pub const STREAM_REQUIREMENTS: &[u8] =
+  b"generaldelta,revlog-compression-zstd,revlogv1,sparserevlog";
 /// Format: `.hg/requires`, sorted as 7.2 writes it.
-const REQUIRES: &[u8] = b"dotencode\nfncache\ngeneraldelta\nrevlogv1\nsparserevlog\nstore\n";
+const REQUIRES: &[u8] =
+  b"dotencode\nfncache\ngeneraldelta\nrevlog-compression-zstd\nrevlogv1\nsparserevlog\nstore\n";
 /// Format: the most bytes a count takes as decimal text (`u64::MAX`'s 20 digits).
 const DECIMAL_BYTES: u64 = 20;
 /// Format: the index header: revlog version 1 with generaldelta (`FLAG_GENERALDELTA`, bit 17), big-endian.
 const HEADER: [u8; 4] = [0, 2, 0, 1];
-/// Format: the index header of a log whose every chunk is empty: [`HEADER`] with the inline flag (`FLAG_INLINE_DATA`,
-/// bit 16), as 7.2 keeps such a log (its data, none, inside the index file). Module docs, "The shape".
+/// Format: the index header of an inline log: [`HEADER`] with the inline flag (`FLAG_INLINE_DATA`, bit 16), its chunks
+/// inside the index file. Module docs, "The shape".
 const INLINE_HEADER: [u8; 4] = [0, 3, 0, 1];
+/// Format: the changelog's index header: revlog version 1 with no flag, as 7.2 writes a new changelog (`changelog.py`
+/// clears `FLAG_GENERALDELTA`, "changelogs don't benefit from generaldelta"; never inline, `may_inline=False`). Without
+/// generaldelta a delta is against the revision before, and an entry's base names its delta chain's start.
+const CHANGELOG_HEADER: [u8; 4] = [0, 0, 0, 1];
 /// Format: a version 1 index entry's bytes: the node's field is 32 bytes, its last 12 zero.
 const ENTRY_BYTES: usize = 64;
 /// Format: the node field's padding after the node.
 const NODE_PADDING: [u8; 12] = [0; 12];
 /// Format: the bits of an index entry's first field the flags take, below the offset (`offset << 16 | flags`).
 const FLAGS_BITS: u32 = 16;
-/// Format: the chunk header of a text stored as it is (`revlog.compress`'s `u`).
-const UNCOMPRESSED: u8 = b'u';
 /// Format: the obsstore's name in a refusal of a marker the index cannot give back.
 const OBSSTORE: &[u8] = b"obsstore";
+/// Format: a `stream2` file's source byte for the store (7.2's `_srcstore`).
+const STORE_SOURCE: u8 = b's';
+/// Format: the most bytes an unsigned varint of a `u64` takes (64 bits at seven a byte, rounded up).
+const UVARINT_BYTES: u64 = 10;
+/// Format: the bits of a varint's byte that carry the value.
+const UVARINT_LOW: u64 = 0x7f;
+/// Format: the bits a varint's byte carries.
+const UVARINT_SHIFT: u32 = 7;
+/// Format: the bit of a varint's byte that says another follows.
+const UVARINT_MORE: u8 = 0x80;
 
 /// One rendered file: its path from the repository's root, and its bytes.
 pub type File = (Vec<u8>, Vec<u8>);
@@ -84,11 +102,19 @@ pub enum Refused {
   TooLong,
   /// Past the caller's admission.
   Past(PastAdmission),
+  /// A chunk could not be compressed ([`crate::revlog_chunk`]).
+  Chunk(ChunkRefused),
 }
 
 impl From<PastAdmission> for Refused {
   fn from(past: PastAdmission) -> Self {
     Refused::Past(past)
+  }
+}
+
+impl From<ChunkRefused> for Refused {
+  fn from(refused: ChunkRefused) -> Self {
+    Refused::Chunk(refused)
   }
 }
 
@@ -135,9 +161,9 @@ pub fn render(
   Ok(files)
 }
 
-/// Every log as a split revlog, each file by its store path before encoding (`data/<path>.i`, `00manifest.d`), in the
-/// order 7.2's `store.walk` lists them for a stream: the file logs by path, then the manifest log, then the changelog,
-/// each index file before its data file (stream clones part 2's `stream_out` sends them so).
+/// Every log as a revlog, each file by its store path before encoding (`data/<path>.i`, `00manifest.d`), in the order
+/// 7.2's `store.walk` lists them for a stream: the file logs by path, then the manifest log, then the changelog, each
+/// index file before its data file, which only a split log has (stream clones part 2's `stream_out` sends them so).
 pub fn revlogs(
   index: &HgIndex,
   store: &ContentStore,
@@ -155,7 +181,9 @@ pub fn revlogs(
   for (log, radix) in logs {
     let (index_file, data) = revlog(index, store, log, admission)?;
     files.push(([radix.as_slice(), b".i"].concat(), index_file));
-    files.push(([radix.as_slice(), b".d"].concat(), data));
+    if let Some(data) = data {
+      files.push(([radix.as_slice(), b".d"].concat(), data));
+    }
   }
   Ok(files)
 }
@@ -189,15 +217,20 @@ fn lines<'l>(
   Ok((path.to_vec(), out))
 }
 
-/// One log rendered as a split revlog: its index file and its data file (module docs).
+/// Whether `log` may be inline (any but the changelog: 7.2's `changelog.py` opens it `may_inline=False`).
+fn may_inline(log: Log<'_>) -> bool {
+  log != Log::Changelog
+}
+
+/// One log rendered as a revlog (module docs): its index file, and its data file where it is split.
 fn revlog(
   index: &HgIndex,
   store: &ContentStore,
   log: Log<'_>,
   admission: &mut Admission,
-) -> Result<(Vec<u8>, Vec<u8>), Refused> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>), Refused> {
   let count = index.len(store, log);
-  let (mut entries, mut data) = (Vec::new(), Vec::new());
+  let (mut entries, mut data, mut ends) = (Vec::new(), Vec::new(), Vec::new());
   for rev in 0..count {
     let unreadable = || Refused::Unreadable {
       log: match log {
@@ -210,24 +243,18 @@ fn revlog(
     let (parents, link) = numbers(index, store, log, rev).ok_or_else(unreadable)?;
     let kept = kept(index, store, log, rev).ok_or_else(unreadable)?;
     let mut text = Vec::new();
+    // A chunk is at most its text and one header byte ([`revlog_chunk::chunk`]).
     admission.charge(kept.len.saturating_add(to_u64(ENTRY_BYTES + 1)))?;
-    if write_text(&mut text, store, &kept) != kept.len {
+    if write_text(&mut text, store, &kept) != Some(kept.len) {
       return Err(unreadable());
     }
     let offset = to_u64(data.len());
-    // The `u` that marks a chunk stored as it is, on every chunk but an empty one: 7.2's reader strips it whatever
-    // follows, and the stream marks its chunks alike ([`Streaming`]).
-    let stored = if text.is_empty() {
-      0
-    } else {
-      data.push(UNCOMPRESSED);
-      1
-    };
-    data.extend_from_slice(&text);
+    let chunk = revlog_chunk::chunk(&text, Pass::Send, &mut data)?;
+    ends.push(data.len());
     let entry = Entry {
       offset,
       flags: kept.flags,
-      chunk: text.len().saturating_add(stored),
+      chunk: usize::try_from(chunk).map_err(|_| Refused::TooLong)?,
       text: text.len(),
       base: rev,
       link,
@@ -236,14 +263,20 @@ fn revlog(
     };
     entry.write(&mut entries)?;
   }
-  if let Some(header) = entries.get_mut(..HEADER.len()) {
-    header.copy_from_slice(if data.is_empty() {
-      &INLINE_HEADER
-    } else {
-      &HEADER
-    });
+  let inline = revlog_chunk::inline(may_inline(log), to_u64(data.len()));
+  put_header(&mut entries, 0, header_of(log, inline));
+  if !inline {
+    return Ok((entries, Some(data)));
   }
-  Ok((entries, data))
+  // Inline: each entry, then its chunk.
+  let mut joined = Vec::with_capacity(entries.len().saturating_add(data.len()));
+  let mut begun = 0;
+  for (entry, end) in entries.chunks(ENTRY_BYTES).zip(ends) {
+    joined.extend_from_slice(entry);
+    joined.extend_from_slice(data.get(begun..end).ok_or(Refused::TooLong)?);
+    begun = end;
+  }
+  Ok((joined, None))
 }
 
 /// One log of the walk a stream makes (A-745): a file log by its path, the manifest log, then the changelog.
@@ -297,42 +330,33 @@ impl Walked {
   }
 }
 
-/// Wire framing for a [`Streaming`] revlog transfer: legacy `stream_out` v1 (`encodedir` paths + decimal sizes) or
-/// bundle2 `STREAM2` v2 (unencoded store paths + LEB128 varints prefixed with `_srcstore` `'s'`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WireFormat {
-  /// Legacy `stream_out` v1 (`0\n<files> <bytes>\n`, then `<encodedir>\0<size>\n<bytes>`).
-  #[default]
-  V1,
-  /// Bundle2 `STREAM2` v2 payload (`'s'`, `uvarint(name_len)`, `uvarint(size)`, `<unencoded_name>`, `<bytes>`).
-  V2,
-}
-
-/// Format: Mercurial 7.2's `_srcstore` destination tag in `stream2` entries (`streamclone.py`).
-const STREAM2_SRC_STORE: u8 = b's';
-
-/// Format: most bytes an unsigned 64-bit LEB128 varint takes (`ceil(64 / 7)` = 10).
-const UVARINT_MAX_BYTES: u64 = 10;
-
-/// Where a streamed `stream_out` or `STREAM2` stands (A-745).
+/// Where a streamed `stream_out` or `stream2` stands (A-745).
 /// Kept `Copy` (the active log lives in [`Streaming::current`]) so advancing one revision never
 /// clones a file path `Vec<u8>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
   /// Not begun: the first log the walk writes is found.
   Start,
-  /// Counting the files and their bytes, which the answer's head names first: the log in `current`.
-  Counting,
-  /// The head: `0`, then the files' count and bytes; or `1`, no stream served (or `STREAM2` part header in V2).
+  /// Counting the files and their bytes, which the answer's head names first: the log in `current` and its next
+  /// revision.
+  Counting(u32),
+  /// The head: `0`, then the files' count and bytes; or `1`, no stream served (or `stream2`'s transition to sending).
   Head,
   /// A log's index file: its next revision, and its data file's bytes before it.
   Index(u32, u64),
   /// A log's data file: its next revision.
   Data(u32),
-  /// Extra store files emitted after the revlogs in `STREAM2` (such as `phaseroots`), indexed by position.
-  Extra(usize),
   /// Ended.
   Done,
+}
+
+/// Which places a stream's batch of stored bytes asks for ([`Streaming`]'s `chunk_at`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Places {
+  /// Every place: the send pass, which writes each.
+  All,
+  /// Raw places alone: the count pass, which sizes a chunk place by its length.
+  Raw,
 }
 
 /// A place in the changeset store (its `texts::Place`): a payload section by its identity, an offset into it and a
@@ -345,6 +369,9 @@ pub struct StoredPlace {
   pub offset: u64,
   /// The bytes.
   pub len: u64,
+  /// Whether they are a revlog chunk as stock stores it (`slates_store::texts::Form::Chunk`; goal 93, main's ruling
+  /// (b)): a stream copies it as it lies, a fetch decodes it; else its delta or whole as it is.
+  pub chunk: bool,
 }
 
 /// A revision as the changeset store keeps it (its `I` row: the version of a log by its node, as it landed): its full
@@ -419,6 +446,12 @@ pub trait StoreWants {
   /// Whether the asker is a push's intake reading a file delta's base (`crate::push::intake::Stepped::Store`): what the
   /// daemon counts its asks by.
   fn reads_bases(&self) -> bool {
+    false
+  }
+  /// Whether the asker's next want reads a changeset's or a manifest's text whole, its window let go once landed (goal
+  /// 93, C1 (1) P5; a fetch's `crate::serve::getbundle` `LogTexts`): a text it reads to send or diff, never a revision it
+  /// sends whole, so the daemon counts it apart. Read before the want is answered.
+  fn reads_logs(&self) -> bool {
     false
   }
 }
@@ -528,30 +561,28 @@ struct StoredLog {
   revisions: Vec<StoredRevision>,
   meta: Vec<IndexMeta>,
   first: FirstBase,
-  /// Whether every revision of this log has a zero-byte data chunk (inline revlog header).
-  no_data: bool,
 }
 
 /// `stream_out`'s answer made a step at a time (A-745; §4.17.1 "A fetch's answer"), each revision sent as the changeset
 /// store keeps it (goal 93 perf; main's ruling of 2026-11-21 00:30): its stored edit against its stored base, read in
 /// place, or its whole where the store keeps one, never a text made whole (a stream of Mercurial's history was 4.3 GiB of
-/// whole texts where `hg serve` copies an 84 MB store). The answer names its files' count and bytes first, so a first
-/// walk counts them from each log's rows (an entry 64 bytes, a chunk its stored bytes and the `u` that marks a chunk
-/// stored as it is, which 7.2's reader strips whatever follows); then each log in [`revlogs`]' order is written, its
-/// index file's entries a row a step (each entry's base the revision of the log that first holds its base's text), then
-/// its data file's chunks, a batch a step. A log whose revision the store does not keep (an imported repository's,
+/// whole texts where `hg serve` copies an 84 MB store), each chunk stored as 7.2 stores it ([`crate::revlog_chunk`]). The
+/// answer names its files' count and bytes first, so a first walk, the count pass, reads each log's chunks a batch at a
+/// time and sizes each one compressed (an entry 64 bytes, a chunk its stored length), which decides whether the log is
+/// inline ([`revlog_chunk::inline`]); then each log in [`revlogs`]' order is written, the send pass, its index file's
+/// entries a row a step (each entry's base the revision of the log that first holds its base's text), each followed by
+/// its chunk where the log is inline, then a split log's data file's chunks, a batch a step, each compressed again and
+/// held to the length the count gave it (one compressor, the same bytes: a chunk that differs is refused as unreadable
+/// rather than sent past what the head named). A log whose revision the store does not keep (an imported repository's,
 /// before its import lands as changesets) serves no stream: the answer is `1\n`, 7.2's "operation forbidden by
-/// server", and the client clones. What the walk holds: its place, two counts, a batch of logs' rows and a batch of
+/// server", and the client clones. What the walk holds: its place, two counts, each log's chunk lengths from the count
+/// to the send (4 bytes a revision, less than the index's own row of it), a batch of logs' rows and a batch of
 /// chunks, each as much as the room the last step was given holds (one log, one chunk at least); a chunk batch runs on
 /// into the logs held after the one being written, so the store is asked by the stream's bytes, never once a log.
 /// The store's rows and chunks are asked for by [`Streaming::wants`] and given back before the next step
 /// ([`Streaming::give_rows`], [`Streaming::give_chunks`]).
 #[derive(Debug)]
 pub struct Streaming {
-  /// Wire framing (`V1` for `stream_out`, `V2` for bundle2 `STREAM2`).
-  format: WireFormat,
-  /// Extra store files (e.g. `phaseroots`) emitted after the revlogs in `V2`.
-  extra: Vec<(Vec<u8>, Vec<u8>)>,
   /// Where it stands.
   stage: Stage,
   /// The log currently walked in `Stage::Counting`, `Stage::Index`, or `Stage::Data`.
@@ -564,7 +595,7 @@ pub struct Streaming {
   wanted_logs: Vec<Walked>,
   /// Index metadata parallel to `wanted_logs`, carried into `StoredLog` on `give_rows`.
   wanted_meta: Vec<Vec<IndexMeta>>,
-  /// The rows of the logs held, the one being walked first.
+  /// The rows of the logs held, the one being walked first (or at `held_at` while counting).
   held: VecDeque<StoredLog>,
   /// Cursor into `held` during `Stage::Counting` so logs that fit `room_hint` are retained into
   /// `Stage::Index` without a second `Want::Rows` pass.
@@ -583,6 +614,57 @@ pub struct Streaming {
   room_hint: u64,
   /// The rows' ask being gathered, a window of nodes a step ([`Streaming::rows_held`]).
   gathering: Option<Gathering>,
+  /// How each file it sends is framed: `stream_out`'s, or a `stream2` part's.
+  framing: Framing,
+  /// The logs the count sized and the send has not ended, in the walk's order.
+  sized: VecDeque<SizedLog>,
+  /// The chunk lengths of the log the count is sizing, so far.
+  sizing: Vec<u32>,
+  /// The base the last entry written names: for the changelog, its delta chain's start ([`CHANGELOG_HEADER`]).
+  chain_base: u32,
+}
+
+/// A log the count pass sized, for the send pass: each revision's stored chunk length, their sum, and whether the log is
+/// inline.
+#[derive(Debug)]
+struct SizedLog {
+  /// The log.
+  log: Walked,
+  /// Each revision's stored chunk length, in order.
+  chunks: Vec<u32>,
+  /// Their sum: the data file's size, or the chunks' share of an inline index file.
+  data: u64,
+  /// Whether its chunks follow its entries in its index file.
+  inline: bool,
+}
+
+/// How a stream frames the files it sends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Framing {
+  /// `stream_out`'s (7.2's `generatev1`): a head of `0` and the counts, then each file's line, its store path through
+  /// `encodedir`, a NUL, its size and a line end, before its bytes.
+  #[default]
+  V1,
+  /// A `stream2` part's payload (7.2's `generatev2` and `_emit2`): no head, since the part's parameters carry the counts;
+  /// each file its source (`s`, the store), its name's length and its size as unsigned varints, and its store path
+  /// before encoding (the client's store opener encodes it and lists it in its fncache), before its bytes.
+  V2,
+}
+
+/// Where a stream's count stands ([`Streaming::counted`]): what a `stream2` part's parameters name before its payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counted {
+  /// Still counting.
+  Counting,
+  /// A revision the store does not keep was met: no stream is served.
+  Unserved,
+  /// Counted: the files it sends and their bytes.
+  Served {
+    /// The files.
+    files: u64,
+    /// Their bytes.
+    bytes: u64,
+  },
 }
 
 /// A [`Want::Rows`] being gathered (main 01a20182's order of 2026-11-22 10:40: a stream of a 57,054-changeset history
@@ -605,8 +687,6 @@ struct Gathering {
 impl Default for Streaming {
   fn default() -> Self {
     Streaming {
-      format: WireFormat::V1,
-      extra: Vec::new(),
       stage: Stage::Start,
       current: None,
       counted: (0, 0),
@@ -622,36 +702,36 @@ impl Default for Streaming {
       not_served: false,
       room_hint: 0,
       gathering: None,
+      framing: Framing::V1,
+      sized: VecDeque::new(),
+      sizing: Vec::new(),
+      chain_base: 0,
     }
   }
 }
 
 impl Streaming {
-  /// A bundle2 `STREAM2` stream over the repository's revlogs plus any non-empty `extra` store
-  /// files (such as `phaseroots`).
-  pub fn v2(extra: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
+  /// A stream framed as a `stream2` part's payload ([`Framing::V2`]): its steps count first and write nothing until
+  /// [`Streaming::counted`] answers, then send each file.
+  pub fn v2() -> Self {
     Streaming {
-      format: WireFormat::V2,
-      extra,
+      framing: Framing::V2,
       ..Streaming::default()
     }
   }
 
-  /// Whether counting has finished and the stream is paused at `Stage::Head`, ready to write the
-  /// `STREAM2` part header with [`Self::counts`].
-  pub fn at_head(&self) -> bool {
-    self.stage == Stage::Head
+  /// Where its count stands: counting until every log is counted; then the files and bytes it sends, or unserved.
+  pub fn counted(&self) -> Counted {
+    match self.stage {
+      Stage::Start | Stage::Counting(_) => Counted::Counting,
+      _ if self.not_served => Counted::Unserved,
+      _ => Counted::Served {
+        files: self.counted.0,
+        bytes: self.counted.1,
+      },
+    }
   }
 
-  /// Whether counting met a revision the changeset store does not keep.
-  pub fn is_not_served(&self) -> bool {
-    self.not_served
-  }
-
-  /// The `(filecount, bytecount)` counted so far (exact once [`Self::at_head`] is true).
-  pub fn counts(&self) -> (u64, u64) {
-    self.counted
-  }
   /// What the next step needs of the changeset store, if anything: given back by [`Streaming::give_rows`] or
   /// [`Streaming::give_chunks`] before the next step.
   pub fn wants(&self) -> Option<&Want> {
@@ -671,12 +751,10 @@ impl Streaming {
     for (log, rows) in wanted.into_iter().zip(rows) {
       let meta = wanted_meta.next().unwrap_or_default();
       let mut revisions = Vec::with_capacity(rows.len());
-      let mut no_data = true;
       let mut any_based = false;
       for row in rows {
         match row {
           Some(row) => {
-            no_data &= sent_len(&row) == Some(0);
             any_based |= row.base.is_some();
             revisions.push(row);
           }
@@ -693,7 +771,6 @@ impl Streaming {
         revisions,
         meta,
         first,
-        no_data,
       });
       self.next_seq = self.next_seq.saturating_add(1);
     }
@@ -727,26 +804,17 @@ impl Streaming {
     self.room_hint = admission.left();
     self.stage = match self.stage {
       Stage::Start => {
-        if self.format == WireFormat::V2 {
-          for (_, bytes) in &self.extra {
-            if !bytes.is_empty() {
-              self.counted.0 = self.counted.0.saturating_add(1);
-              self.counted.1 = self.counted.1.saturating_add(to_u64(bytes.len()));
-            }
-          }
-        }
         self.current = first_log(index, store);
         if self.current.is_some() {
-          Stage::Counting
+          Stage::Counting(0)
         } else {
           Stage::Head
         }
       }
-      Stage::Counting => self.count(index, store)?,
+      Stage::Counting(rev) => self.count(index, store, rev)?,
       Stage::Head => self.head(index, store, admission, out)?,
       Stage::Index(rev, offset) => self.index_entry(index, store, (rev, offset), admission, out)?,
       Stage::Data(rev) => self.data_chunk(index, store, rev, admission, out)?,
-      Stage::Extra(at) => self.extra_file(at, admission, out)?,
       Stage::Done => return Ok(false),
     };
     Ok(self.stage != Stage::Done)
@@ -762,13 +830,8 @@ impl Streaming {
       if self.held.get(self.held_at).is_some_and(|h| h.log == *log) {
         return true;
       }
-      for _ in 0..self.held_at {
-        if let Some(dropped) = self.held.pop_front() {
-          self.held_bytes = self
-            .held_bytes
-            .saturating_sub(to_u64(dropped.revisions.len()).saturating_mul(row_bytes));
-        }
-      }
+      self.held.clear();
+      self.held_bytes = 0;
       self.held_at = 0;
     } else {
       while let Some(front) = self.held.front() {
@@ -854,55 +917,225 @@ impl Streaming {
     Ok(false)
   }
 
-  /// One log of the count, once its rows are held: its index file and data file counted; then the next log, or the head.
-  fn count(&mut self, index: &HgIndex, store: &ContentStore) -> Result<Stage, Refused> {
+  /// One step of the count, once the log's rows are held: its next revision's chunk sized compressed (its stored bytes
+  /// asked for a batch at a time); past its last, the log counted, inline as one file of its entries and chunks or split
+  /// as its index file and (where it holds any) its data file, then the next log, or the head.
+  fn count(&mut self, index: &HgIndex, store: &ContentStore, rev: u32) -> Result<Stage, Refused> {
     let log = self.current.take().ok_or(Refused::TooLong)?;
-    let held = match self.rows_held(index, store, &log, true) {
-      Ok(held) => held,
+    match self.count_log(index, store, &log, rev) {
+      Ok(CountOutcome::Stay(next_rev)) => {
+        self.current = Some(log);
+        Ok(Stage::Counting(next_rev))
+      }
+      Ok(CountOutcome::Finish {
+        chunks,
+        data,
+        inline,
+      }) => {
+        self.held_at = self.held_at.saturating_add(1);
+        let next = self.next_after(self.held_at, &log, index, store);
+        self.sized.push_back(SizedLog {
+          log,
+          chunks,
+          data,
+          inline,
+        });
+        self.current = next;
+        Ok(if self.current.is_some() {
+          Stage::Counting(0)
+        } else {
+          Stage::Head
+        })
+      }
+      Ok(CountOutcome::Head) => Ok(Stage::Head),
       Err(err) => {
         self.current = Some(log);
-        return Err(err);
+        Err(err)
       }
-    };
-    if !held {
-      self.current = Some(log);
-      return Ok(Stage::Counting);
+    }
+  }
+
+  /// Counts one step of `log` at `rev`, leaving `self.current` management to [`Streaming::count`].
+  fn count_log(
+    &mut self,
+    index: &HgIndex,
+    store: &ContentStore,
+    log: &Walked,
+    rev: u32,
+  ) -> Result<CountOutcome, Refused> {
+    if !self.rows_held(index, store, log, true)? {
+      return Ok(CountOutcome::Stay(rev));
     }
     if self.not_served {
-      return Ok(Stage::Head);
+      return Ok(CountOutcome::Head);
     }
-    let Some(stored) = self.held.get(self.held_at) else {
-      self.current = Some(log);
-      return Err(Refused::TooLong);
+    let (seq, count) = self.held_log(self.held_at)?;
+    if rev < count {
+      return self.size_revision(seq, rev);
+    }
+    if *log == Walked::Changelog && !self.held.get(self.held_at).is_some_and(changelog_servable) {
+      self.not_served = true;
+      return Ok(CountOutcome::Head);
+    }
+    let chunks = core::mem::take(&mut self.sizing);
+    let data = chunks
+      .iter()
+      .map(|length| u64::from(*length))
+      .fold(0_u64, u64::saturating_add);
+    let inline = revlog_chunk::inline(may_inline(log.log()), data);
+    let entries = u64::from(count).saturating_mul(to_u64(ENTRY_BYTES));
+    let files = if inline {
+      [entries.saturating_add(data), 0]
+    } else {
+      [entries, data]
     };
-    let entries = to_u64(stored.revisions.len()).saturating_mul(to_u64(ENTRY_BYTES));
-    let data = stored.revisions.iter().try_fold(0_u64, |data, row| {
-      sent_len(row).map(|sent| data.saturating_add(sent))
-    });
-    // A place too short for the trivial hunk it must hold: the store's row is not one a stream can send.
-    let Some(data) = data else {
-      let name = unreadable_name(&log);
-      self.current = Some(log);
-      return Err(Refused::Unreadable { log: name, rev: 0 });
-    };
-    for bytes in [entries, data] {
+    for bytes in files {
       if bytes > 0 {
         self.counted.0 = self.counted.0.saturating_add(1);
         self.counted.1 = self.counted.1.saturating_add(bytes);
       }
     }
-    self.held_at = self.held_at.saturating_add(1);
-    self.current = self.next_after(self.held_at, &log, index, store);
-    Ok(if self.current.is_some() {
-      Stage::Counting
-    } else {
-      Stage::Head
+    Ok(CountOutcome::Finish {
+      chunks,
+      data,
+      inline,
     })
   }
 
+  /// Sizes revision `rev` of held log `seq`: chunk places by length directly, raw places by compressing their bytes.
+  fn size_revision(&mut self, seq: u64, rev: u32) -> Result<CountOutcome, Refused> {
+    // A chunk place is sized by its length, never read: only a raw place is read, to be sized as 7.2 compresses it.
+    let length = match self.chunk_place_len(seq, rev) {
+      Some(len) => len,
+      None => {
+        let Some(plain) = self.chunk_at(seq, rev, Places::Raw)? else {
+          return Ok(CountOutcome::Stay(rev));
+        };
+        revlog_chunk::chunk_len(&plain, Pass::Count)?
+      }
+    };
+    if rev == 0 {
+      self.sizing.clear();
+    }
+    self
+      .sizing
+      .push(u32::try_from(length).map_err(|_| Refused::TooLong)?);
+    Ok(CountOutcome::Stay(rev.saturating_add(1)))
+  }
+
+  /// Whether revision `rev` of the log numbered `seq` has its place held as a revlog chunk (goal 93, main's ruling (b)):
+  /// sent as it lies, sized by its length, never compressed again.
+  fn chunk_place(&self, seq: u64, rev: u32) -> bool {
+    self.chunk_place_len(seq, rev).is_some()
+  }
+
+  /// The length of revision `rev`'s place in the log numbered `seq` where it is held as a revlog chunk: its chunk's
+  /// length, which the count pass takes without reading it. None for a raw place.
+  fn chunk_place_len(&self, seq: u64, rev: u32) -> Option<u64> {
+    let stored = self
+      .held
+      .front()
+      .filter(|held| held.seq == seq)
+      .or_else(|| self.held.get(self.held_at).filter(|held| held.seq == seq))
+      .or_else(|| self.held.iter().find(|held| held.seq == seq))?;
+    stored
+      .revisions
+      .get(usize::try_from(rev).ok()?)
+      .filter(|row| row.place.chunk)
+      .map(|row| row.place.len)
+  }
+
+  /// Revision `rev`'s chunk of the log numbered `seq` written to `out` from `plain`, its place's bytes: as they lie where
+  /// they are a chunk already ([`Streaming::chunk_place`]); else made into one by 7.2's rule (a place kept before the
+  /// ruling, or one a store keeps raw). Its length.
+  fn stored_into(
+    &self,
+    (seq, rev): (u64, u32),
+    plain: &[u8],
+    out: &mut Vec<u8>,
+  ) -> Result<u64, Refused> {
+    if self.chunk_place(seq, rev) {
+      out.extend_from_slice(plain);
+      revlog_chunk::count_kept(to_u64(plain.len()));
+      return Ok(to_u64(plain.len()));
+    }
+    Ok(revlog_chunk::chunk(plain, Pass::Send, out)?)
+  }
+
+  /// The number and revision count of the log held at slot `at`.
+  fn held_log(&self, at: usize) -> Result<(u64, u32), Refused> {
+    let stored = self.held.get(at).ok_or(Refused::TooLong)?;
+    let count = u32::try_from(stored.revisions.len()).map_err(|_| Refused::TooLong)?;
+    Ok((stored.seq, count))
+  }
+
+  /// The number and revision count of the log whose rows are held first.
+  fn front_log(&self) -> Result<(u64, u32), Refused> {
+    self.held_log(0)
+  }
+
+  /// Slot in `self.held` of the first log at or after `seq`, O(1) on both send (`front`) and count (`held_at`).
+  fn held_start(&self, seq: u64) -> usize {
+    if self.held.front().is_some_and(|held| held.seq == seq) {
+      return 0;
+    }
+    if self
+      .held
+      .get(self.held_at)
+      .is_some_and(|held| held.seq == seq)
+    {
+      return self.held_at;
+    }
+    self
+      .held
+      .iter()
+      .position(|held| held.seq >= seq)
+      .unwrap_or(self.held.len())
+  }
+
+  /// Revision `rev`'s stored bytes in the log numbered `seq` (its delta or its whole, as the store keeps it), when the
+  /// batch given holds it next; else none, a batch from it on asked for, running into the logs held after this one: as
+  /// many places as fit the room the last step was given, at least one, of the kinds `places` names (the count pass
+  /// reads raw places alone, so its batch skips chunk places, which it never asks for).
+  fn chunk_at(
+    &mut self,
+    seq: u64,
+    rev: u32,
+    places_asked: Places,
+  ) -> Result<Option<Vec<u8>>, Refused> {
+    if self
+      .chunks
+      .front()
+      .is_some_and(|(at_seq, at_rev, _)| (*at_seq, *at_rev) == (seq, rev))
+    {
+      return Ok(self.chunks.pop_front().map(|(_, _, chunk)| chunk));
+    }
+    self.chunks.clear();
+    let start = self.held_start(seq);
+    let (mut places, mut tags, mut bytes) = (Vec::new(), Vec::new(), 0_u64);
+    'logs: for held in self.held.iter().skip(start) {
+      let from = if held.seq == seq { rev } else { 0 };
+      for (at, row) in (0_u32..)
+        .zip(&held.revisions)
+        .skip(usize::try_from(from).map_err(|_| Refused::TooLong)?)
+        .filter(|(_, row)| places_asked == Places::All || !row.place.chunk)
+      {
+        if !places.is_empty() && bytes.saturating_add(row.place.len) > self.room_hint {
+          break 'logs;
+        }
+        bytes = bytes.saturating_add(row.place.len);
+        places.push(row.place);
+        tags.push((held.seq, at));
+      }
+    }
+    self.want = Some(Want::Chunks { places });
+    self.wanted_chunks = tags;
+    Ok(None)
+  }
+
   /// The answer's head: in V1, `0` and the counts, or `1` where a revision the store does not keep
-  /// was met; in V2, the bundle2 caller writes the `STREAM2` part header itself, so this advances
-  /// directly to the first log (or extra file).
+  /// was met; in V2, the bundle2 caller writes the `stream2` part header once [`Streaming::counted`]
+  /// answers, so this advances directly to the first log.
   fn head(
     &mut self,
     index: &HgIndex,
@@ -911,7 +1144,9 @@ impl Streaming {
     out: &mut Vec<u8>,
   ) -> Result<Stage, Refused> {
     self.held_at = 0;
-    if self.format == WireFormat::V2 {
+    self.chunks.clear();
+    if self.framing == Framing::V2 {
+      // A `stream2` part's counts are its parameters, written by its caller once [`Streaming::counted`] answers.
       if self.not_served {
         return Ok(Stage::Done);
       }
@@ -919,7 +1154,7 @@ impl Streaming {
       return Ok(if self.current.is_some() {
         Stage::Index(0, 0)
       } else {
-        next_extra(self.format, &self.extra, 0)
+        Stage::Done
       });
     }
     if self.not_served {
@@ -943,25 +1178,8 @@ impl Streaming {
     })
   }
 
-  /// Emits one extra store file (such as `phaseroots`) in `STREAM2` format.
-  fn extra_file(
-    &mut self,
-    at: usize,
-    admission: &mut Admission,
-    out: &mut Vec<u8>,
-  ) -> Result<Stage, Refused> {
-    let Some((name, bytes)) = self.extra.get(at) else {
-      return Ok(Stage::Done);
-    };
-    if !bytes.is_empty() {
-      stream2_entry_head(name, to_u64(bytes.len()), admission, out)?;
-      admission.charge(to_u64(bytes.len()))?;
-      out.extend_from_slice(bytes);
-    }
-    Ok(next_extra(self.format, &self.extra, at.saturating_add(1)))
-  }
-
-  /// The index file's next entry (its line first, at its first), or the index file's end and the data file next.
+  /// The index file's next entry (its line first, at its first), followed by its chunk where the log is inline; or the
+  /// index file's end ([`Streaming::index_end`]).
   fn index_entry(
     &mut self,
     index: &HgIndex,
@@ -971,51 +1189,155 @@ impl Streaming {
     out: &mut Vec<u8>,
   ) -> Result<Stage, Refused> {
     let log = self.current.take().ok_or(Refused::TooLong)?;
-    let held = match self.rows_held(index, store, &log, false) {
-      Ok(held) => held,
-      Err(err) => {
+    match self.index_entry_log(index, store, &log, (rev, offset), admission, out) {
+      Ok(IndexOutcome::Stay(stage)) => {
         self.current = Some(log);
-        return Err(err);
+        Ok(stage)
       }
-    };
-    if !held {
-      self.current = Some(log);
-      return Ok(Stage::Index(rev, offset));
-    }
-    self.current = Some(log);
-    // The log's length is its held rows' count: asked of the index, each entry took a search of the log's keys.
-    let count = self.held.front().map_or(Ok(0), |stored| {
-      u32::try_from(stored.revisions.len()).map_err(|_| Refused::TooLong)
-    })?;
-    if rev >= count {
-      let Some(log) = self.current.as_ref() else {
-        return Err(Refused::TooLong);
-      };
-      if offset == 0 {
-        self.current = self.next_after(1, log, index, store);
-        return Ok(if self.current.is_some() {
+      Ok(IndexOutcome::NextLog(next)) => {
+        self.current = next;
+        Ok(if self.current.is_some() {
           Stage::Index(0, 0)
         } else {
-          next_extra(self.format, &self.extra, 0)
-        });
+          Stage::Done
+        })
       }
-      let name = log.store_path(b".d");
-      entry_head(self.format, &name, offset, admission, out)?;
-      return Ok(Stage::Data(0));
+      Err(err) => {
+        self.current = Some(log);
+        Err(err)
+      }
     }
-    let Some(log) = self.current.as_ref() else {
-      return Err(Refused::TooLong);
-    };
+  }
+
+  /// Emits one step of `log`'s index file, leaving `self.current` restoration to [`Streaming::index_entry`].
+  fn index_entry_log(
+    &mut self,
+    index: &HgIndex,
+    store: &ContentStore,
+    log: &Walked,
+    (rev, offset): (u32, u64),
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<IndexOutcome, Refused> {
+    if !self.rows_held(index, store, log, false)? {
+      return Ok(IndexOutcome::Stay(Stage::Index(rev, offset)));
+    }
+    // The log's length is its held rows' count: asked of the index, each entry took a search of the log's keys.
+    let (seq, count) = self.front_log()?;
+    let (inline, data, length) = self.sized_at(log, rev)?;
+    if rev >= count {
+      return self.index_end(index, store, (log, inline, data), admission, out);
+    }
     let unreadable = || Refused::Unreadable {
       log: unreadable_name(log),
       rev,
     };
+    let length = u64::from(length.ok_or_else(unreadable)?);
+    // An inline log's chunk is had before anything is written, so a step that must ask the store writes nothing.
+    let plain = if inline {
+      self.chunk_at(seq, rev, Places::All)?
+    } else {
+      None
+    };
+    if inline && plain.is_none() {
+      return Ok(IndexOutcome::Stay(Stage::Index(rev, offset)));
+    }
     if rev == 0 {
       let name = log.store_path(b".i");
-      let size = u64::from(count).saturating_mul(to_u64(ENTRY_BYTES));
-      entry_head(self.format, &name, size, admission, out)?;
+      let entries = u64::from(count).saturating_mul(to_u64(ENTRY_BYTES));
+      let chunks = plain.as_ref().map_or(0, |_| data);
+      file_head(
+        self.framing,
+        (&name, entries.saturating_add(chunks)),
+        admission,
+        out,
+      )?;
     }
-    admission.charge(to_u64(ENTRY_BYTES))?;
+    self.write_index_entry(
+      (seq, log, rev, offset),
+      (inline, length, plain.as_deref()),
+      admission,
+      out,
+    )?;
+    Ok(IndexOutcome::Stay(Stage::Index(
+      rev.saturating_add(1),
+      offset.saturating_add(length),
+    )))
+  }
+
+  /// Charges and writes one index entry (and its inline chunk, if any) to `out`.
+  fn write_index_entry(
+    &mut self,
+    (seq, log, rev, offset): (u64, &Walked, u32, u64),
+    (inline, length, plain): (bool, u64, Option<&[u8]>),
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Refused> {
+    admission.charge(to_u64(ENTRY_BYTES).saturating_add(plain.map_or(0, |_| length)))?;
+    let entry = self.entry_of((log, rev, offset), length)?;
+    let at = out.len();
+    entry.write(out)?;
+    if rev == 0 {
+      put_header(out, at, header_of(log.log(), inline));
+    }
+    self.chain_base = entry.base;
+    if let Some(plain) = plain
+      && self.stored_into((seq, rev), plain, out)? != length
+    {
+      return Err(Refused::Unreadable {
+        log: unreadable_name(log),
+        rev,
+      });
+    }
+    Ok(())
+  }
+
+  /// What the count gave `log`: whether it is inline, its chunks' bytes, and revision `rev`'s chunk length (none past
+  /// its last); refused unreadable where the count sized another log.
+  fn sized_at(&self, log: &Walked, rev: u32) -> Result<(bool, u64, Option<u32>), Refused> {
+    let sized = self
+      .sized
+      .front()
+      .filter(|sized| sized.log == *log)
+      .ok_or_else(|| Refused::Unreadable {
+        log: unreadable_name(log),
+        rev,
+      })?;
+    let at = usize::try_from(rev).map_err(|_| Refused::TooLong)?;
+    Ok((sized.inline, sized.data, sized.chunks.get(at).copied()))
+  }
+
+  /// The index file's end: an inline log (or one with no chunk to send) ends there and the next log begins; a split log's
+  /// data file is next, its line first.
+  fn index_end(
+    &mut self,
+    index: &HgIndex,
+    store: &ContentStore,
+    (log, inline, data): (&Walked, bool, u64),
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<IndexOutcome, Refused> {
+    if inline || data == 0 {
+      self.sized.pop_front();
+      return Ok(IndexOutcome::NextLog(self.next_after(1, log, index, store)));
+    }
+    let name = log.store_path(b".d");
+    file_head(self.framing, (&name, data), admission, out)?;
+    Ok(IndexOutcome::Stay(Stage::Data(0)))
+  }
+
+  /// Revision `rev`'s entry in `log`, its chunk `length` bytes at `offset` among the chunks: its row's base as the
+  /// revision of the log that first holds its base's text, its parents, link, node and flags from the gathered metadata.
+  /// A revision against the null base is refused unreadable unless its place holds its text whole (or a stored chunk).
+  fn entry_of(
+    &self,
+    (log, rev, offset): (&Walked, u32, u64),
+    length: u64,
+  ) -> Result<Entry, Refused> {
+    let unreadable = || Refused::Unreadable {
+      log: unreadable_name(log),
+      rev,
+    };
     let stored = self.held.front().ok_or_else(unreadable)?;
     let rev_index = usize::try_from(rev).map_err(|_| Refused::TooLong)?;
     let row = stored.revisions.get(rev_index).ok_or_else(unreadable)?;
@@ -1023,47 +1345,39 @@ impl Streaming {
     let based = row.base.is_some();
     let base = match row.base {
       None => rev,
-      Some(base) => stored
-        .first
-        .get(&base)
-        .filter(|base| *base < rev)
-        .ok_or_else(unreadable)?,
+      Some(base) => {
+        let base = stored
+          .first
+          .get(&base)
+          .filter(|base| *base < rev)
+          .ok_or_else(unreadable)?;
+        match log.log() {
+          // No generaldelta ([`CHANGELOG_HEADER`]): against the revision before, its entry naming the chain's start.
+          Log::Changelog if Some(base) == rev.checked_sub(1) => self.chain_base,
+          Log::Changelog => return Err(unreadable()),
+          _ => base,
+        }
+      }
     };
-    // A revision against the null base is sent as its text alone, which its place holds (a whole kept raw, A-767 C1).
-    let whole_text = row.place.len == meta.len;
-    let chunk = sent_len(row)
-      .filter(|_| based || whole_text)
-      .ok_or_else(unreadable)?;
-    let entry = Entry {
+    // A revision against the null base is sent as its text alone, which a raw place holds whole (A-767 C1); a chunk's
+    // place holds its stored chunk, whatever its length (ruling (b)).
+    if !based && !row.place.chunk && row.place.len != meta.len {
+      return Err(unreadable());
+    }
+    Ok(Entry {
       offset,
       flags: meta.flags,
-      chunk: usize::try_from(chunk).map_err(|_| Refused::TooLong)?,
+      chunk: usize::try_from(length).map_err(|_| Refused::TooLong)?,
       text: usize::try_from(meta.len).map_err(|_| Refused::TooLong)?,
       base,
       link: meta.link,
       parents: meta.parents,
       node: meta.node,
-    };
-    let at = out.len();
-    entry.write(out)?;
-    if rev == 0
-      && let Some(header) = out.get_mut(at..at.saturating_add(HEADER.len()))
-    {
-      // Once a log, at its first entry: inline where no revision has a chunk to send.
-      header.copy_from_slice(if stored.no_data {
-        &INLINE_HEADER
-      } else {
-        &HEADER
-      });
-    }
-    Ok(Stage::Index(
-      rev.saturating_add(1),
-      offset.saturating_add(chunk),
-    ))
+    })
   }
 
-  /// The data file's next chunk, its stored bytes as they lie (asked for a batch at a time), or the log's end and the
-  /// next log's index file.
+  /// A split log's data file's next chunk, its stored bytes (asked for a batch at a time) compressed to the length the
+  /// count gave it, or the log's end and the next log's index file.
   fn data_chunk(
     &mut self,
     index: &HgIndex,
@@ -1072,67 +1386,121 @@ impl Streaming {
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Stage, Refused> {
-    let Some(log) = self.current.as_ref() else {
-      return Err(Refused::TooLong);
-    };
+    let log = self.current.take().ok_or(Refused::TooLong)?;
+    match self.data_chunk_log(index, store, &log, rev, admission, out) {
+      Ok(IndexOutcome::Stay(stage)) => {
+        self.current = Some(log);
+        Ok(stage)
+      }
+      Ok(IndexOutcome::NextLog(next)) => {
+        self.current = next;
+        Ok(if self.current.is_some() {
+          Stage::Index(0, 0)
+        } else {
+          Stage::Done
+        })
+      }
+      Err(err) => {
+        self.current = Some(log);
+        Err(err)
+      }
+    }
+  }
+
+  /// Writes one split-log chunk for `log` at `rev`, leaving `self.current` management to [`Streaming::data_chunk`].
+  fn data_chunk_log(
+    &mut self,
+    index: &HgIndex,
+    store: &ContentStore,
+    log: &Walked,
+    rev: u32,
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<IndexOutcome, Refused> {
     let unreadable = || Refused::Unreadable {
       log: unreadable_name(log),
       rev,
     };
-    let stored = self.held.front().ok_or_else(unreadable)?;
-    let count = u32::try_from(stored.revisions.len()).map_err(|_| Refused::TooLong)?;
+    let (seq, count) = self.front_log()?;
     if rev >= count {
       // The next log's rows let go of this one's ([`Streaming::rows_held`]); chunks asked for after it are kept.
-      self.current = self.next_after(1, log, index, store);
-      return Ok(if self.current.is_some() {
-        Stage::Index(0, 0)
-      } else {
-        next_extra(self.format, &self.extra, 0)
-      });
+      self.sized.pop_front();
+      return Ok(IndexOutcome::NextLog(self.next_after(1, log, index, store)));
     }
-    let seq = stored.seq;
-    if self
-      .chunks
+    let length = self
+      .sized
       .front()
-      .is_none_or(|(at_seq, at_rev, _)| (*at_seq, *at_rev) != (seq, rev))
-    {
-      // A batch from this revision on, running into the logs held after this one: as many places as fit the room the
-      // last step was given, at least one.
-      self.chunks.clear();
-      let (mut places, mut tags, mut bytes) = (Vec::new(), Vec::new(), 0_u64);
-      'logs: for held in &self.held {
-        let from = if held.seq == seq { rev } else { 0 };
-        for (at, row) in (0_u32..)
-          .zip(&held.revisions)
-          .skip(usize::try_from(from).map_err(|_| Refused::TooLong)?)
-        {
-          if !places.is_empty() && bytes.saturating_add(row.place.len) > self.room_hint {
-            break 'logs;
-          }
-          bytes = bytes.saturating_add(row.place.len);
-          places.push(row.place);
-          tags.push((held.seq, at));
-        }
-      }
-      self.want = Some(Want::Chunks { places });
-      self.wanted_chunks = tags;
-      return Ok(Stage::Data(rev));
+      .filter(|sized| sized.log == *log)
+      .and_then(|sized| sized.chunks.get(usize::try_from(rev).ok()?).copied())
+      .ok_or_else(unreadable)?;
+    let Some(plain) = self.chunk_at(seq, rev, Places::All)? else {
+      return Ok(IndexOutcome::Stay(Stage::Data(rev)));
+    };
+    admission.charge(u64::from(length))?;
+    if self.stored_into((seq, rev), &plain, out)? != u64::from(length) {
+      return Err(unreadable());
     }
-    // A whole's chunk is its raw text and an edit's its delta (A-767 C1): either is sent as it lies.
-    let (_, _, chunk) = self.chunks.pop_front().ok_or_else(unreadable)?;
-    let sent = chunk.as_slice();
-    admission.charge(chunk_len(to_u64(sent.len())))?;
-    if !sent.is_empty() {
-      out.push(UNCOMPRESSED);
-      out.extend_from_slice(sent);
-    }
-    Ok(Stage::Data(rev.saturating_add(1)))
+    Ok(IndexOutcome::Stay(Stage::Data(rev.saturating_add(1))))
   }
+}
+
+/// Outcome of one [`Streaming::count_log`] step.
+enum CountOutcome {
+  /// Stay on the current log at this next revision.
+  Stay(u32),
+  /// Finished sizing every revision of the current log.
+  Finish {
+    /// Each revision's stored chunk length, in order.
+    chunks: Vec<u32>,
+    /// Total chunk bytes of this log.
+    data: u64,
+    /// Whether the log is inline.
+    inline: bool,
+  },
+  /// Transition straight to `Stage::Head` (`not_served`).
+  Head,
+}
+
+/// Outcome of one [`Streaming::index_entry_log`] or [`Streaming::data_chunk_log`] step.
+enum IndexOutcome {
+  /// Stay on the current log at `Stage`.
+  Stay(Stage),
+  /// Finished this log; advance to the next log (or `Stage::Done` if none).
+  NextLog(Option<Walked>),
 }
 
 /// Derived: byte cost of one held revision row (`StoredRevision` + `IndexMeta`) in `Streaming::held`.
 fn held_row_bytes() -> u64 {
   to_u64(core::mem::size_of::<StoredRevision>().saturating_add(core::mem::size_of::<IndexMeta>()))
+}
+
+/// The header 7.2 writes for `log`: the changelog's without generaldelta, an inline log's, or a split one's.
+fn header_of(log: Log<'_>, inline: bool) -> &'static [u8; 4] {
+  if log == Log::Changelog {
+    &CHANGELOG_HEADER
+  } else if inline {
+    &INLINE_HEADER
+  } else {
+    &HEADER
+  }
+}
+
+/// Writes `header` over the first four bytes of a log's first entry, written at `at`.
+fn put_header(out: &mut [u8], at: usize, header: &[u8; 4]) {
+  if let Some(over) = out.get_mut(at..at.saturating_add(header.len())) {
+    over.copy_from_slice(header);
+  }
+}
+
+/// Whether the changelog's stored rows can be sent without generaldelta ([`CHANGELOG_HEADER`]): each delta against
+/// the revision before it. Stock 7.2 sends its changelog whole, so a push's rows are; a store holding one delta
+/// against another revision serves no stream, and the client clones.
+fn changelog_servable(stored: &StoredLog) -> bool {
+  (0_u32..).zip(&stored.revisions).all(|(rev, row)| {
+    row
+      .base
+      .is_none_or(|base| stored.first.get(&base) == rev.checked_sub(1))
+  })
 }
 
 /// Builds the delta base lookup map only when at least one revision in the log carries a base.
@@ -1373,83 +1741,51 @@ fn unreadable_name(log: &Walked) -> Vec<u8> {
   }
 }
 
-/// A stored revision's chunk length as a stream sends it ([`chunk_len`]): its stored delta's, or for a whole its text's,
-/// which its place holds (A-767 C1).
-fn sent_len(row: &StoredRevision) -> Option<u64> {
-  Some(chunk_len(row.place.len))
-}
-
-/// A chunk's length in its data file: its stored bytes and the `u` that marks a chunk stored as it is (7.2's reader
-/// strips it whatever follows), none for an empty chunk.
-fn chunk_len(stored: u64) -> u64 {
-  if stored == 0 {
-    0
-  } else {
-    stored.saturating_add(1)
+/// A file's head in the answer, framed as `framing` frames it, before its bytes.
+fn file_head(
+  framing: Framing,
+  (name, size): (&[u8], u64),
+  admission: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<(), Refused> {
+  match framing {
+    Framing::V1 => file_line(name, size, admission, out),
+    Framing::V2 => file_entry(name, size, admission, out),
   }
 }
 
-/// The next non-empty extra store file stage under `format`, or `Stage::Done`.
-fn next_extra(format: WireFormat, extra: &[(Vec<u8>, Vec<u8>)], from: usize) -> Stage {
-  if format != WireFormat::V2 {
-    return Stage::Done;
-  }
-  extra
-    .iter()
-    .enumerate()
-    .skip(from)
-    .find(|(_, (_, bytes))| !bytes.is_empty())
-    .map_or(Stage::Done, |(at, _)| Stage::Extra(at))
-}
-
-/// Writes a file's entry header in `format` (`V1` `encodedir` line or `V2` `STREAM2` varint record).
-fn entry_head(
-  format: WireFormat,
+/// A file's head in a `stream2` part's payload (7.2's `_emit2`): its source, the store (`s`); its name's length and its
+/// size, each an unsigned varint; then its store path before encoding.
+pub(crate) fn file_entry(
   name: &[u8],
   size: u64,
   admission: &mut Admission,
   out: &mut Vec<u8>,
 ) -> Result<(), Refused> {
-  match format {
-    WireFormat::V1 => file_line(name, size, admission, out),
-    WireFormat::V2 => stream2_entry_head(name, size, admission, out),
-  }
-}
-
-/// Writes one `STREAM2` entry header (`streamclone._emit2`): `_srcstore` (`'s'`), `uvarint(name.len())`,
-/// `uvarint(size)`, and the unencoded internal store filename `name`.
-fn stream2_entry_head(
-  name: &[u8],
-  size: u64,
-  admission: &mut Admission,
-  out: &mut Vec<u8>,
-) -> Result<(), Refused> {
+  // Format: the source's byte, two varints of at most `UVARINT_BYTES` each, and the name.
   admission.charge(
-    1_u64
-      .saturating_add(UVARINT_MAX_BYTES.saturating_mul(2))
-      .saturating_add(to_u64(name.len())),
+    to_u64(name.len())
+      .saturating_add(UVARINT_BYTES.saturating_mul(2))
+      .saturating_add(1),
   )?;
-  out.push(STREAM2_SRC_STORE);
-  uvarint_encode(to_u64(name.len()), out);
-  uvarint_encode(size, out);
+  out.push(STORE_SOURCE);
+  put_uvarint(to_u64(name.len()), out);
+  put_uvarint(size, out);
   out.extend_from_slice(name);
   Ok(())
 }
 
-/// Unsigned LEB128 varint matching Mercurial 7.2's `util.uvarintencode`.
-fn uvarint_encode(mut value: u64, out: &mut Vec<u8>) {
-  // Format: 7 payload bits per varint byte, MSB set on all but the final byte (LEB128).
-  const PAYLOAD_MASK: u64 = 0x7f;
-  const CONTINUE_BIT: u8 = 0x80;
-  const SHIFT: u32 = 7;
+/// Appends `value` as an unsigned varint (7.2's `util.uvarintencode`): seven bits a byte, least significant first, the
+/// high bit set on every byte but the last.
+pub(crate) fn put_uvarint(mut value: u64, out: &mut Vec<u8>) {
   loop {
-    let bits = u8::try_from(value & PAYLOAD_MASK).unwrap_or(0);
-    value >>= SHIFT;
+    let low = u8::try_from(value & UVARINT_LOW).unwrap_or(0);
+    value >>= UVARINT_SHIFT;
     if value == 0 {
-      out.push(bits);
-      break;
+      out.push(low);
+      return;
     }
-    out.push(bits | CONTINUE_BIT);
+    out.push(low | UVARINT_MORE);
   }
 }
 
@@ -1552,6 +1888,8 @@ fn obsstore(
     let marker = index.marker(store, number).ok_or_else(unreadable)?;
     let mut alone = Vec::new();
     for window in store.windows(&marker) {
+      // A window let go or not held: refused unreadable, never read as a short marker.
+      let window = window.map_err(|_| unreadable())?;
       admission.charge(to_u64(window.len()))?;
       alone.extend_from_slice(&window);
     }

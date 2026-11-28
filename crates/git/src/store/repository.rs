@@ -211,6 +211,9 @@ pub struct StoreCounters {
   pub deferred: u64,
   /// Versions whose sets a reader derived ([`Repository::derive_turn`]), each once while its memo is kept.
   pub derived: u64,
+  /// Versions [`Repository::derivations_due`] looked at to answer: what a derivation's every turn asks before it begins
+  /// one (main 01a20182's sample of 2026-11-25: the question took a third of a git/git encoding's time behind a push).
+  pub due_looked: u64,
   /// Bytes the versions' values added to the content store as their commits put them: what the store held new, never
   /// what it held already and was held once more by (A-647 part 4).
   pub value_bytes: u64,
@@ -292,6 +295,12 @@ pub(super) struct Kept {
   /// budget, read for every kept part each time a repository's holding is weighed (main 01a20182's r100: git/git's work
   /// clone spent 85% of its shard counting them again, a set's runs walked whole each turn of its encoding ahead).
   pub(super) runs: usize,
+  /// The bytes the store holds under its content, its whole tree of windows and lists (`ContentStore::tree_bytes`), read
+  /// once as it is kept, since a kept part's content never changes: what weighing a repository's kept fragments reads
+  /// ([`Repository::kept_fragments`]). It read `len_of` from the store's map for every kept part on every weighing (gate
+  /// r935: 2,270 of a clone's 24,971 samples), and that was the root node's length alone, so a fragment kept as a tree
+  /// was weighed at a few dozen bytes (main 01a20182's ruling of 2026-11-24 10:56).
+  pub(super) held: u64,
 }
 
 /// A version's two fragments, or a base pack's two parts: commits, trees and tags, then blobs.
@@ -318,6 +327,17 @@ struct Chain {
 }
 
 impl Chain {
+  /// How many of its versions hold no value of their own ([`Repository::unvalued`]).
+  fn unvalued(&self) -> u64 {
+    to_u64(
+      self
+        .versions
+        .iter()
+        .filter(|version| version.value.is_none())
+        .count(),
+    )
+  }
+
   fn head(&self) -> Option<u64> {
     self.versions.last().and_then(|version| version.head)
   }
@@ -514,6 +534,17 @@ impl Bases for IndexBases<'_> {
   }
 }
 
+/// What [`Repository::widen_read_cache`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Widening {
+  /// The cache already kept enough: nothing charged.
+  Enough,
+  /// It was widened, the growth charged.
+  Grown,
+  /// Its admission had no room for the growth: it stays as it is.
+  Refused,
+}
+
 /// What a repository holds outside the content store ([`Repository::held`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RepositoryHeld {
@@ -534,6 +565,10 @@ pub struct Repository {
   index: Index,
   next_position: u64,
   chains: BTreeMap<u64, Chain>,
+  /// The versions its chains hold with no value of their own (each left for its first reader, A-614 amended), counted
+  /// as [`Repository::commit`] adds them: a version's value is never set after its commit, and the memo holds sets for
+  /// such versions alone, so the versions due are this count less the memo's ([`Repository::derivations_due`]).
+  unvalued: u64,
   /// For each commit some green's current head names, by its position, those greens.
   heads: BTreeMap<u64, BTreeSet<u64>>,
   /// For each commit a committed version's head peels to, by its position, the first such version (A-850): what a
@@ -559,9 +594,19 @@ pub struct Repository {
   /// The buffers its objects are read from their packs with, and the objects read lately (`packed::Scratch`), held to
   /// its largest pack's length; in a cell because a read is a look, not a change.
   reading: RefCell<Scratch>,
+  /// The deltas its last read of a stored object applied (`Scratch::deltas_applied`; none for one held whole): what a
+  /// tree's open costs in the store, read by the fetch's walk ([`Repository::last_read_deltas`]).
+  last_deltas: std::cell::Cell<u64>,
+  /// Whether its last read of a stored object found an entry of its chain kept ([`Repository::last_read_found_kept`]).
+  last_found_kept: std::cell::Cell<bool>,
+  /// Whether its last read of a stored object inflated its chain's root whole ([`Repository::last_read_inflated_base`]).
+  last_inflated_base: std::cell::Cell<bool>,
   /// The first let-go piece a read met since its owner last asked ([`Repository::waiting`]): a read that meets one answers
   /// none, and its owner brings the piece back and takes the step again.
   waiting: Cell<Option<packed::Waited>>,
+  /// While a reader with a slot of its own reads ([`Repository::reading_quietly`]): the first let-go its reads met,
+  /// kept here and never on [`Repository::waiting`]'s shared slot. None outside such a read.
+  quiet: Cell<Option<Option<packed::Waited>>>,
   /// The longest object its packs hold: what a read from them is held to (§4.9: every size a stored entry's header
   /// names, and its chain's, checked against it before a buffer grows to it; a read allocates nothing in the store, so
   /// the store's lent room is no bound for it).
@@ -585,10 +630,6 @@ pub struct Repository {
   /// maintained incrementally in O(1) on `install`/`drop_fragments` so `kept_fragment_bytes()` never
   /// scans all chains and versions per turn.
   kept_fragment_bytes: u64,
-  /// Count of committed versions whose reach sets are neither recorded (`record.value.is_some()`)
-  /// nor memoized (`memo.values`), maintained incrementally in O(1) so `derivations_due()` never
-  /// walks all chains per turn.
-  undecided_derivations: Cell<usize>,
   /// The sets derived for versions admitted with no walk (A-614 amended), each held once by the memo, and for each
   /// commit a version whose sets are known peels to, that version: what a derivation searches back for its base. In a
   /// cell because a derivation's reader holds the repository to read (a fork a fetch serves from); a cache of values
@@ -613,6 +654,7 @@ impl Repository {
       index: Index::new(),
       next_position: 0,
       chains: BTreeMap::new(),
+      unvalued: 0,
       heads: BTreeMap::new(),
       peeled: BTreeMap::new(),
       holders: BTreeMap::new(),
@@ -622,7 +664,11 @@ impl Repository {
       kinds: BTreeMap::new(),
       packs: BTreeMap::new(),
       reading: RefCell::new(Scratch::default()),
+      last_deltas: std::cell::Cell::new(0),
+      last_found_kept: std::cell::Cell::new(false),
+      last_inflated_base: std::cell::Cell::new(false),
       waiting: Cell::new(None),
+      quiet: Cell::new(None),
       largest: 0,
       landings_charged: 0,
       counters: Cell::new(StoreCounters::default()),
@@ -631,7 +677,6 @@ impl Repository {
       depth: Depth::default(),
       unpacked_objects: 0,
       kept_fragment_bytes: 0,
-      undecided_derivations: Cell::new(0),
       memo: RefCell::new(Memo::default()),
     }
   }
@@ -672,6 +717,37 @@ impl Repository {
   /// (A-614 part 2's learned depth). What a store made again from its pushes' records must learn alike (A-662).
   pub fn learned_depth(&self) -> u64 {
     self.depth.limit()
+  }
+
+  /// Widens what its reads keep of the objects read lately (`packed::Recent`, git's delta base cache) for a walk that
+  /// opens up to `breadth` bytes of trees for one commit (the most one sent commit's trees came to so far, which may
+  /// grow past the first commit's, since a later commit the walk reads can open more): to the entries of a chain as
+  /// deep as its learned depth ([`Repository::learned_depth`], its deltas and its base) times `breadth`, so every
+  /// tree's chain the walk reads between two revisions of one tree stays whole, each revision no longer than the tree
+  /// it leads to. The growth alone is charged to `admission`, a fetch's own (main 01a20182's ruling of 2026-11-25: a
+  /// fork a fetch reads through kept no cache, so every tree read rebuilt its chain from its base, 78 deltas for a
+  /// 13-tree chain). Sized for one tree's chain alone, git/git's clone hit it 6,702 times and applied 2,004,133 deltas
+  /// (main's leg at 47de9566d): the directories read between two of one directory's revisions put its chain out.
+  /// Refused room, it stays as it is.
+  pub fn widen_read_cache(&self, breadth: u64, admission: &mut Admission) -> Widening {
+    let wanted = super::packed::Recent::budget_keeping(
+      self
+        .learned_depth()
+        .saturating_add(1)
+        .saturating_mul(breadth),
+    );
+    let mut reading = self.reading.borrow_mut();
+    let have = to_u64(reading.recent().budget());
+    if wanted <= have {
+      return Widening::Enough;
+    }
+    if admission.charge(wanted.saturating_sub(have)).is_err() {
+      return Widening::Refused;
+    }
+    reading
+      .recent()
+      .set_budget(usize::try_from(wanted).unwrap_or(usize::MAX));
+    Widening::Grown
   }
 
   /// The bytes its reads keep of the objects read lately (`packed::Recent`, git's delta base cache).
@@ -821,6 +897,9 @@ impl Repository {
     len: u64,
     use_bytes: impl FnOnce(&[u8]) -> R,
   ) -> Option<R> {
+    self.last_deltas.set(0);
+    self.last_found_kept.set(false);
+    self.last_inflated_base.set(false);
     match stored {
       StoredAt::Whole(content) => {
         let bytes = stored_bytes(store, content, len)?;
@@ -839,8 +918,15 @@ impl Repository {
           (&mut *reading, self.largest.max(len)),
         );
         self.note_waited(&read);
-        let (_, bytes) = read.ok()?;
-        (u64::try_from(bytes.len()).ok() == Some(len)).then(|| use_bytes(bytes))
+        let result = read.ok().and_then(|(_, bytes)| {
+          (u64::try_from(bytes.len()).ok() == Some(len)).then(|| use_bytes(bytes))
+        });
+        self
+          .last_deltas
+          .set(u64::try_from(reading.deltas_applied()).unwrap_or(u64::MAX));
+        self.last_found_kept.set(reading.found_kept());
+        self.last_inflated_base.set(reading.base_inflated());
+        result
       }
     }
   }
@@ -854,8 +940,29 @@ impl Repository {
     stored: &StoredAt,
     len: u64,
   ) -> Option<Cow<'s, [u8]>> {
+    self
+      .read_stored_waited(store, stored, len)
+      .map_err(|waited| {
+        if let Some(waited) = waited {
+          self.wait_for(waited);
+        }
+      })
+      .ok()
+  }
+
+  /// [`Repository::read_stored`] noting nothing: the bytes, or the let-go window the read met (none for any other
+  /// refusal), for a reader with a slot of its own to note it there alone (`crate::away::Waits`).
+  pub fn read_stored_waited<'s>(
+    &self,
+    store: &'s ContentStore,
+    stored: &StoredAt,
+    len: u64,
+  ) -> Result<Cow<'s, [u8]>, Option<packed::Waited>> {
+    self.last_deltas.set(0);
+    self.last_found_kept.set(false);
+    self.last_inflated_base.set(false);
     match stored {
-      StoredAt::Whole(content) => stored_bytes(store, content, len),
+      StoredAt::Whole(content) => stored_bytes(store, content, len).ok_or(None),
       StoredAt::InPack(place) => {
         let bases = IndexBases {
           repository: self,
@@ -870,9 +977,15 @@ impl Repository {
           (&mut *reading, self.largest.max(len)),
           &mut out,
         );
-        self.note_waited(&read);
-        read.ok()?;
-        (u64::try_from(out.len()).ok() == Some(len)).then_some(Cow::Owned(out))
+        self
+          .last_deltas
+          .set(u64::try_from(reading.deltas_applied()).unwrap_or(u64::MAX));
+        self.last_found_kept.set(reading.found_kept());
+        self.last_inflated_base.set(reading.base_inflated());
+        read.map_err(|refused| refused.waited())?;
+        (u64::try_from(out.len()).ok() == Some(len))
+          .then_some(Cow::Owned(out))
+          .ok_or(None)
       }
     }
   }
@@ -924,9 +1037,8 @@ impl Repository {
   fn note_waited<T>(&self, read: &Result<T, packed::PackedRefused>) {
     if let Err(refused) = read
       && let Some(waited) = refused.waited()
-      && self.waiting.get().is_none()
     {
-      self.waiting.set(Some(waited));
+      self.wait_for(waited);
     }
   }
 
@@ -947,9 +1059,25 @@ impl Repository {
   /// Notes `waited` as what a step waits for, where none is noted yet ([`Repository::waiting`]): what a caller that took
   /// a step's miss to act on it gives back when another step of its turn is the one its driver brings it back for.
   pub fn wait_for(&self, waited: packed::Waited) {
-    if self.waiting.get().is_none() {
-      self.waiting.set(Some(waited));
+    match self.quiet.get() {
+      // A quiet read's own: kept for its reader alone (B3; one slot a reader).
+      Some(None) => self.quiet.set(Some(Some(waited))),
+      Some(Some(_)) => {}
+      None if self.waiting.get().is_none() => self.waiting.set(Some(waited)),
+      None => {}
     }
+  }
+
+  /// `read` run with every let-go window its reads meet kept for its caller alone, never noted on the repository's
+  /// shared slot ([`Repository::waiting`]), which a derivation's turn clears and other owners take: what it answered,
+  /// and the first let-go it met (B3 of the landed let-go's lift, main's ruling of 2026-11-26: a push's admission notes
+  /// its let-go in the push's own slot). A read already quiet keeps its own scope: the inner one answers what it met
+  /// and leaves the outer's as it was.
+  pub fn reading_quietly<T>(&self, read: impl FnOnce() -> T) -> (T, Option<packed::Waited>) {
+    let outer = self.quiet.replace(Some(None));
+    let answered = read();
+    let met = self.quiet.replace(outer).flatten();
+    (answered, met)
   }
 
   /// The packs the repository's objects lie in, each with its length (goal 93 item 2a: what a fetch or an encoding
@@ -966,6 +1094,29 @@ impl Repository {
     content: ContentId,
   ) -> Option<Cow<'s, [u8]>> {
     self.read_stored(store, &self.stored_of(row, content), row.len)
+  }
+
+  /// The deltas its last read of a stored object applied going back up the object's chain: none for one held whole or
+  /// kept lately (`packed::Scratch::deltas_applied`).
+  pub fn last_read_deltas(&self) -> u64 {
+    self.last_deltas.get()
+  }
+
+  /// Whether its last read of a stored object found the object, or an entry of its chain, among the objects read lately
+  /// (`packed::Scratch::found_kept`): a hit of its read cache.
+  pub fn last_read_found_kept(&self) -> bool {
+    self.last_found_kept.get()
+  }
+
+  /// Whether its last read of a stored object inflated its chain's root, an entry whole in its pack
+  /// (`packed::Scratch::base_inflated`): none for one held whole, kept lately, or a delta whose base was kept.
+  pub fn last_read_inflated_base(&self) -> bool {
+    self.last_inflated_base.get()
+  }
+
+  /// The most bytes its reads keep of the objects read lately now (`packed::Recent`'s budget).
+  pub fn read_cache_budget(&self) -> u64 {
+    to_u64(self.reading.borrow_mut().recent().budget())
   }
 
   /// The tail and runs of its index its lookups have visited since the index's merge rule last took them.
@@ -1019,7 +1170,13 @@ impl Repository {
         };
         match push.bytes(store, &outside, id) {
           Some(Ok(bytes)) => use_bytes(&bytes),
-          _ => Err(unreadable),
+          Some(Err(refused)) => {
+            if let Some(waited) = refused.waited() {
+              self.wait_for(waited);
+            }
+            Err(unreadable)
+          }
+          None => Err(unreadable),
         }
       }
     }
@@ -1043,7 +1200,14 @@ impl Repository {
         };
         match push.bytes(store, &outside, id) {
           Some(Ok(bytes)) => Ok(bytes),
-          _ => Err(unreadable),
+          // A REF_DELTA's base outside the push met let go: named for the reader's owner to bring back (B3).
+          Some(Err(refused)) => {
+            if let Some(waited) = refused.waited() {
+              self.wait_for(waited);
+            }
+            Err(unreadable)
+          }
+          None => Err(unreadable),
         }
       }
     }
@@ -1310,7 +1474,7 @@ impl Repository {
           store,
         };
         let mut reading = self.reading.borrow_mut();
-        match packed::read_pair_in_place(
+        let read = packed::read_pair_in_place(
           store,
           (place, base_place, self.format),
           &bases,
@@ -1319,26 +1483,34 @@ impl Repository {
             self.largest.max(row.len),
             self.largest.max(base_row.len),
           ),
-        ) {
+        );
+        let matched = match read {
           Ok((tree_bytes, base_bytes))
             if u64::try_from(tree_bytes.len()).ok() == Some(row.len)
               && u64::try_from(base_bytes.len()).ok() == Some(base_row.len) =>
           {
-            diff(tree_bytes, base_bytes)
+            Some(diff(tree_bytes, base_bytes))
           }
-          _ => {
-            drop(reading);
-            // Clear any waiting mark from reading the optional base and read `tree` alone.
-            let _ = self.waiting();
-            let place = Place::Indexed {
-              row: row.clone(),
-              content,
-            };
-            self
-              .tree_references(store, id, &place)
-              .map(|ids| ids.into_iter().map(|oid| (oid, None)).collect())
-          }
+          _ => None,
+        };
+        if let Some(result) = matched {
+          self
+            .last_deltas
+            .set(u64::try_from(reading.deltas_applied()).unwrap_or(u64::MAX));
+          self.last_found_kept.set(reading.found_kept());
+          self.last_inflated_base.set(reading.base_inflated());
+          return result;
         }
+        drop(reading);
+        // Clear any waiting mark from reading the optional base and read `tree` alone.
+        let _ = self.waiting();
+        let place = Place::Indexed {
+          row: row.clone(),
+          content,
+        };
+        self
+          .tree_references(store, id, &place)
+          .map(|ids| ids.into_iter().map(|oid| (oid, None)).collect())
       }
       (stored, base_stored) => {
         let Some(base_bytes) = self.read_stored(store, &base_stored, base_row.len) else {
@@ -1760,6 +1932,26 @@ impl Repository {
     store.discharge(self.charged.saturating_sub(total))?;
     self.charged = total;
     self.count(|counters| counters.value_bytes = counters.value_bytes.saturating_add(added));
+    let versions = self.install_versions(store, moves, chains, (heads, next));
+    self.count(|counters| counters.positions = counters.positions.saturating_add(given));
+    self.depth.seen(push.deepest());
+    push.release_holds(store)?;
+    // The push's objects read lately go with it, their charge given back (A-861).
+    push.release_recent(store);
+    Ok(versions)
+  }
+
+  /// The versions `commit` makes, put in place once everything is charged and the stage adopted: `chains` (each moved
+  /// green's chain with its new version) installed, the versions with no value counted (`unvalued`), the head map and
+  /// the next position taken, each version's commit noted for a later create's search back (A-850) and its holders, and
+  /// each version committed with its value noted known. The versions made, one for each move, in order.
+  fn install_versions(
+    &mut self,
+    store: &ContentStore,
+    moves: &[Move],
+    chains: BTreeMap<u64, Chain>,
+    (heads, next): (HeadMap, u64),
+  ) -> Vec<u64> {
     let versions: Vec<u64> = moves
       .iter()
       .map(|movement| {
@@ -1770,23 +1962,13 @@ impl Repository {
         })
       })
       .collect();
-    let added_undecided = chains.iter().fold(0_usize, |acc, (green, chain)| {
-      let old_len = self.chains.get(green).map_or(0, |old| old.versions.len());
-      let added = chain
-        .versions
-        .get(old_len..)
-        .unwrap_or_default()
-        .iter()
-        .filter(|version| version.value.is_none())
-        .count();
-      acc.saturating_add(added)
-    });
-    self.undecided_derivations.set(
-      self
-        .undecided_derivations
-        .get()
-        .saturating_add(added_undecided),
-    );
+    for (green, chain) in &chains {
+      let was = self.chains.get(green).map_or(0, Chain::unvalued);
+      self.unvalued = self
+        .unvalued
+        .saturating_sub(was)
+        .saturating_add(chain.unvalued());
+    }
     self.chains.extend(chains);
     self.heads = heads;
     self.next_position = next;
@@ -1817,12 +1999,7 @@ impl Repository {
         self.note_known(store, (movement.green(), version));
       }
     }
-    self.count(|counters| counters.positions = counters.positions.saturating_add(given));
-    self.depth.seen(push.deepest());
-    push.release_holds(store)?;
-    // The push's objects read lately go with it, their charge given back (A-861).
-    push.release_recent(store);
-    Ok(versions)
+    versions
   }
 
   /// Derived: the repository's delta-base scratch budget (largest stored pack length, R3).
@@ -2380,13 +2557,12 @@ impl Repository {
       let _ = store.discharge(charge);
       return Err(refused);
     }
-    let mut reading = Scratch::default();
-    reading.recent().set_budget(self.largest_pack_budget());
     Ok(Repository {
       format: self.format,
       index,
       next_position: self.next_position,
       chains: self.chains.clone(),
+      unvalued: self.unvalued,
       heads: self.heads.clone(),
       peeled: self.peeled.clone(),
       holders: self.holders.clone(),
@@ -2395,8 +2571,12 @@ impl Repository {
       landings: self.landings.clone(),
       kinds: self.kinds.clone(),
       packs: self.packs.clone(),
-      reading: RefCell::new(reading),
+      reading: RefCell::new(Scratch::default()),
+      last_deltas: std::cell::Cell::new(0),
+      last_found_kept: std::cell::Cell::new(false),
+      last_inflated_base: std::cell::Cell::new(false),
       waiting: Cell::new(None),
+      quiet: Cell::new(None),
       largest: self.largest,
       landings_charged: self.landings_charged,
       counters: Cell::new(StoreCounters::default()),
@@ -2405,7 +2585,6 @@ impl Repository {
       depth: self.depth,
       unpacked_objects: self.unpacked_objects,
       kept_fragment_bytes: self.kept_fragment_bytes,
-      undecided_derivations: Cell::new(self.undecided_derivations.get()),
       memo: RefCell::new(self.memo.borrow().clone()),
     })
   }
@@ -2429,6 +2608,7 @@ impl Repository {
   /// Gives back everything the repository holds: its rows' holds, their tables, its versions' values and their charge.
   /// It goes on past a refusal and answers the first.
   pub fn release(self, store: &mut ContentStore) -> Result<(), StoreRefused> {
+    // The objects its reads kept (a fetch's fork widens its cache as its walk opens trees): given back with it.
     let _ = self.let_go_recent(store);
     let mut first = self.index.release(store).map_err(StoreRefused::from);
     for kept in self.chains.values().flat_map(Chain::kept) {
@@ -2578,14 +2758,14 @@ type HeadMap = BTreeMap<u64, BTreeSet<u64>>;
 /// A tree's entries that are objects of this repository: name, whether a subtree, id.
 pub(super) type TreeEntries = BTreeMap<Vec<u8>, (bool, ObjectId)>;
 
-/// Total bytes a version's two kept fragments hold: their content in `store` plus placed entries,
-/// position-order indexes, and position/reference runs.
-fn fragments_footprint(store: &ContentStore, fragments: &Fragments) -> u64 {
+/// Total bytes a version's two kept fragments hold: their held tree bytes (read once when kept,
+/// `ContentStore::tree_bytes`) plus placed entries, position-order indexes, and position/reference runs.
+fn fragments_footprint(fragments: &Fragments) -> u64 {
   [&fragments.objects, &fragments.blobs]
     .into_iter()
     .map(|kept| {
-      let content = store.len_of(&kept.content).unwrap_or(0);
-      content
+      kept
+        .held
         .saturating_add(bytes(
           kept.placed.len(),
           PLACED_BYTES.saturating_add(ORDER_BYTES),
@@ -2633,6 +2813,7 @@ fn keep(((bytes, placed), content): (fragment::Encoded, ContentId)) -> Result<Ke
     offsets: to_u64(offsets),
     order,
     runs,
+    held: 0,
   })
 }
 
@@ -2660,7 +2841,12 @@ fn keep_both(
 ) -> Result<Fragments, StoreRefused> {
   let roots = [objects.1, blobs.1];
   match (keep(objects), keep(blobs)) {
-    (Ok(objects), Ok(blobs)) => Ok(Fragments { objects, blobs }),
+    (Ok(mut objects), Ok(mut blobs)) => {
+      for kept in [&mut objects, &mut blobs] {
+        kept.held = store.tree_bytes(&kept.content);
+      }
+      Ok(Fragments { objects, blobs })
+    }
     (Err(refused), _) | (_, Err(refused)) => {
       for root in roots {
         store.release(&root)?;
@@ -2807,7 +2993,7 @@ impl Repository {
   /// Bytes held by `green`'s version `version`'s kept fragments in O(1); zero while not kept.
   pub fn version_fragments_bytes(
     &self,
-    store: &ContentStore,
+    _store: &ContentStore,
     (green, version): (u64, usize),
   ) -> u64 {
     self
@@ -2815,13 +3001,13 @@ impl Repository {
       .get(&green)
       .and_then(|chain| chain.versions.get(version))
       .and_then(|record| record.fragments.as_ref())
-      .map_or(0, |fragments| fragments_footprint(store, fragments))
+      .map_or(0, fragments_footprint)
   }
 
   /// Every version whose fragments are kept, by green and then version, with the bytes dropping
   /// them gives back: their content and what their entries are charged (A-724 piece 4): what a repository over its memory share may drop, since a version
   /// whose fragments are gone is encoded again by the next fetch (A-718), as after a recovery.
-  pub fn kept_fragments(&self, store: &ContentStore) -> Vec<((u64, usize), u64)> {
+  pub fn kept_fragments(&self) -> Vec<((u64, usize), u64)> {
     self
       .chains
       .iter()
@@ -2832,7 +3018,7 @@ impl Repository {
           .enumerate()
           .filter_map(move |(version, record)| {
             let fragments = record.fragments.as_ref()?;
-            Some(((*green, version), fragments_footprint(store, fragments)))
+            Some(((*green, version), fragments_footprint(fragments)))
           })
       })
       .collect()
@@ -2850,7 +3036,7 @@ impl Repository {
     else {
       return Ok(false);
     };
-    let dropped = fragments_footprint(store, &fragments);
+    let dropped = fragments_footprint(&fragments);
     self.kept_fragment_bytes = self.kept_fragment_bytes.saturating_sub(dropped);
     store.release(&fragments.objects.content)?;
     store.release(&fragments.blobs.content)?;
@@ -2943,7 +3129,7 @@ impl Repository {
     fragments: Fragments,
   ) -> Result<(), StoreRefused> {
     let contents = [fragments.objects.content, fragments.blobs.content];
-    let added = fragments_footprint(store, &fragments);
+    let added = fragments_footprint(&fragments);
     self.count_entries(&fragments.objects.placed);
     self.count_entries(&fragments.blobs.placed);
     if let Some(kept) = fragments_slot(&mut self.chains, green, version) {

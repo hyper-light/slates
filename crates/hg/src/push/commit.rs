@@ -132,7 +132,7 @@ pub fn fork_with(
   }
 }
 
-/// Summary of one revision kept by [`keep_one`], avoiding follow-up `HgIndex::len` and
+/// Summary of one revision kept by [`keep_one_prepared`], avoiding follow-up `HgIndex::len` and
 /// `HgIndex::revision` readbacks during segmented intake.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeptOne {
@@ -188,16 +188,24 @@ pub(crate) enum PrecomputedKeep<'a> {
   Manifest(PrecomputedManifest<'a>),
   /// File revision already split and BLAKE3-hashed on a worker shard.
   File(PrecomputedFile<'a>),
+  /// Streamed file or manifest revision taken a window at a time (goal 93, C1 (2)): its whole
+  /// length told apart from `Arrived::text`, and for a streamed manifest its pre-stored fields.
+  Streamed {
+    /// Whole revision text length (framing included for files).
+    whole: u64,
+    /// Manifest delta fields `(base, delta_len, chain)` when its row content is already stored.
+    stored: Option<crate::index::Stored>,
+  },
 }
 
 /// Keeps one revision a push brought in `fork`'s `log` (A-720, the sliced intake) with optional
-/// [`PrecomputedKeep`] data computed on a worker shard or supplied from the incoming changegroup
-/// delta: its text kept as content once and its row appended, numbered its log's next, as
-/// [`fork_with`] keeps a group; the holds its puts took given back. `previous` is the node and
-/// whole text of the revision the intake kept last, so a manifest's delta is made against it rather
-/// than a text rebuilt from its chain (`HgIndex::append_revisions_after`, A-732). `known_next`
-/// optionally supplies the caller-tracked next revision number for `log`. Refused, what it put is
-/// given back and `fork` holds none of it.
+/// [`PrecomputedKeep`] data computed on a worker shard, supplied from the incoming changegroup
+/// delta, or streamed a window at a time: its text kept as content once and its row appended,
+/// numbered its log's next, as [`fork_with`] keeps a group; the holds its puts took given back.
+/// `previous` is the node and whole text of the revision the intake kept last, so a manifest's
+/// delta is made against it rather than a text rebuilt from its chain
+/// (`HgIndex::append_revisions_after`, A-732). `known_next` optionally supplies the caller-tracked
+/// next revision number for `log`. Refused, what it put is given back and `fork` holds none of it.
 pub(crate) fn keep_one_prepared(
   fork: &mut HgIndex,
   store: &mut ContentStore,
@@ -208,7 +216,7 @@ pub(crate) fn keep_one_prepared(
 ) -> Result<Option<KeptOne>, Unindexed> {
   let mut puts = Puts::default();
   let one = core::slice::from_ref(arrived);
-  let outcome = match (log, precomputed) {
+  let outcome = match (log, precomputed, kept) {
     (
       Log::Changelog,
       Some(PrecomputedKeep::Changeset {
@@ -217,6 +225,7 @@ pub(crate) fn keep_one_prepared(
         branch,
         closed,
       }),
+      _,
     ) => keep_precomputed_changeset(
       fork,
       store,
@@ -224,38 +233,39 @@ pub(crate) fn keep_one_prepared(
       (hashed, manifest, branch, closed),
       &mut puts,
     ),
-    (Log::Changelog, _) => changesets(fork, store, one, &mut puts, admission),
-    (Log::Manifest, Some(PrecomputedKeep::Manifest(manifest))) => {
+    (Log::Changelog, _, _) => changesets(fork, store, one, &mut puts, admission),
+    (
+      Log::Manifest,
+      Some(PrecomputedKeep::Streamed {
+        whole,
+        stored: Some(stored),
+      }),
+      Some(content),
+    ) => keep_stored_manifest(
+      fork,
+      store,
+      (arrived, content, whole, stored),
+      (&mut puts, admission),
+    ),
+    (Log::Manifest, Some(PrecomputedKeep::Manifest(manifest)), _) => {
       keep_manifest_one(fork, store, (arrived, previous), manifest, known_next)
     }
-    (Log::File(_), Some(PrecomputedKeep::File(file))) => {
+    (Log::File(_), Some(PrecomputedKeep::File(file)), _) => {
       keep_precomputed_file(fork, store, log, arrived, file, (known_next, &mut puts))
     }
-    (Log::Manifest | Log::File(_), _) => {
-      let files = matches!(log, Log::File(_));
-      revisions(store, (one, kept), &mut puts, admission, files).and_then(|group| {
-        let (revs, last) = fork
-          .append_revisions_at(
-            store,
-            log,
-            &group,
-            (previous, &[(arrived.node, arrived.text.as_slice())]),
-            known_next,
-          )
-          .map_err(Unindexed::from)?;
-        Ok(
-          revs
-            .first()
-            .copied()
-            .zip(last)
-            .map(|(rev, (bytes, block, stored_bytes))| KeptOne {
-              rev,
-              bytes,
-              block,
-              stored_bytes,
-            }),
-        )
-      })
+    (Log::Manifest | Log::File(_), other, kept) => {
+      let whole = match other {
+        Some(PrecomputedKeep::Streamed { whole, .. }) => Some(whole),
+        _ => None,
+      };
+      keep_default_revision(
+        fork,
+        store,
+        log,
+        (arrived, previous),
+        (kept, whole, known_next),
+        (&mut puts, admission),
+      )
     }
   };
   let given = puts.give_back(store).map_err(IndexRefused::Content);
@@ -268,6 +278,79 @@ pub(crate) fn keep_one_prepared(
       release,
     }),
   }
+}
+
+/// Appends one manifest taken a window at a time (main's ruling (B)): its content is already kept
+/// in `store` and its stored fields `(base, delta_len, chain)` are already known.
+fn keep_stored_manifest(
+  fork: &mut HgIndex,
+  store: &mut ContentStore,
+  (arrived, content, whole, stored): (&Arrived, ContentId, u64, crate::index::Stored),
+  (puts, admission): (&mut Puts, &mut Admission),
+) -> Result<Option<KeptOne>, Unindexed> {
+  puts.0.push(content);
+  admission
+    .charge_items::<NewRevision>(1)
+    .map_err(Unindexed::from)?;
+  let row = NewRevision {
+    node: arrived.node,
+    p1: arrived.p1,
+    p2: arrived.p2,
+    link: arrived.link,
+    flags: 0,
+    len: whole,
+    bytes: content,
+    block: None,
+  };
+  let revs = fork
+    .append_stored(store, Log::Manifest, &[(row, stored)])
+    .map_err(Unindexed::from)?;
+  let stored_bytes = if stored.0 != crate::index::NONE {
+    stored.1
+  } else {
+    whole
+  };
+  Ok(revs.first().copied().map(|rev| KeptOne {
+    rev,
+    bytes: content,
+    block: None,
+    stored_bytes,
+  }))
+}
+
+/// Appends one manifest or file revision via [`revisions`] and [`HgIndex::append_revisions_at`].
+fn keep_default_revision(
+  fork: &mut HgIndex,
+  store: &mut ContentStore,
+  log: Log<'_>,
+  (arrived, previous): (&Arrived, Option<(&Node, &[u8])>),
+  (kept, whole, known_next): (Option<ContentId>, Option<u64>, Option<u32>),
+  (puts, admission): (&mut Puts, &mut Admission),
+) -> Result<Option<KeptOne>, Unindexed> {
+  let one = core::slice::from_ref(arrived);
+  let files = matches!(log, Log::File(_));
+  let group = revisions(store, (one, kept, whole), puts, admission, files)?;
+  let (revs, last) = fork
+    .append_revisions_at(
+      store,
+      log,
+      &group,
+      (previous, &[(arrived.node, arrived.text.as_slice())]),
+      known_next,
+    )
+    .map_err(Unindexed::from)?;
+  Ok(
+    revs
+      .first()
+      .copied()
+      .zip(last)
+      .map(|(rev, (bytes, block, stored_bytes))| KeptOne {
+        rev,
+        bytes,
+        block,
+        stored_bytes,
+      }),
+  )
 }
 
 /// Appends one changeset whose text was already decoded and BLAKE3-hashed on a worker shard.
@@ -394,7 +477,13 @@ fn append(
   admission: &mut Admission,
 ) -> Result<(), Unindexed> {
   let _ = changesets(fork, store, &verified.changesets, puts, admission)?;
-  let manifests = revisions(store, (&verified.manifests, None), puts, admission, false)?;
+  let manifests = revisions(
+    store,
+    (&verified.manifests, None, None),
+    puts,
+    admission,
+    false,
+  )?;
   let given: Vec<(Node, &[u8])> = verified
     .manifests
     .iter()
@@ -402,7 +491,7 @@ fn append(
     .collect();
   fork.append_revisions_after(store, Log::Manifest, &manifests, (None, &given))?;
   for (path, arrived) in &verified.files {
-    let group = revisions(store, (arrived, None), puts, admission, true)?;
+    let group = revisions(store, (arrived, None, None), puts, admission, true)?;
     fork.append_revisions(store, Log::File(path), &group)?;
   }
   Ok(())
@@ -469,7 +558,7 @@ fn changesets(
 /// put's hold is, and given back with them.
 fn revisions(
   store: &mut ContentStore,
-  (arrived, kept): (&[Arrived], Option<ContentId>),
+  (arrived, kept, whole): (&[Arrived], Option<ContentId>, Option<u64>),
   puts: &mut Puts,
   admission: &mut Admission,
   files: bool,
@@ -507,7 +596,8 @@ fn revisions(
       p2,
       link: revision.link,
       flags: 0,
-      len: to_u64(revision.text.len()),
+      // A file revision taken a window a step arrives as its framing alone, its whole length told apart.
+      len: whole.unwrap_or_else(|| to_u64(revision.text.len())),
       bytes,
       block,
     });

@@ -151,6 +151,8 @@ pub struct Curve {
   sampled: f64,
   /// `Σ R` over every read: the reads counted, in sampled units.
   expected: f64,
+  /// The key map's inserts a read made ([`Curve::key_inserts`]).
+  inserts: u64,
 }
 
 impl PartialEq for Curve {
@@ -194,6 +196,7 @@ impl Curve {
       cold: 0.0,
       sampled: 0.0,
       expected: 0.0,
+      inserts: 0,
     }
   }
 
@@ -211,8 +214,30 @@ impl Curve {
     self.rate
   }
 
-  /// One read of the object whose uniform hash is `key` and whose length is `bytes`.
+  /// One read of the object whose uniform hash is `key` and whose length is `bytes`. A read of the key read last, at
+  /// the same length, is counted at its own length alone and touches neither the key map nor the tree: no byte was read
+  /// since it, and it is already the newest (a walk re-reading a table's windows read every time through the map, about
+  /// a fifth of a git clone's object-choosing walk; main 01a20182's item of 2026-11-24). It answers as moving it would:
+  /// the same distance counted, the same bytes in the tree, the keys in the same order.
   pub fn read(&mut self, key: u64, bytes: u64) {
+    self.read_guarded(key, bytes, true);
+  }
+
+  /// [`Curve::read`], its guard for the key read last kept or not: the tests' reference, every sampled read moving
+  /// its key, as before the guard.
+  #[cfg(test)]
+  pub(crate) fn read_moving(&mut self, key: u64, bytes: u64) {
+    self.read_guarded(key, bytes, false);
+  }
+
+  /// The key map's inserts the reads made: one a sampled read that moves its key, none a re-read of the key read last
+  /// ([`Curve::read`]).
+  pub fn key_inserts(&self) -> u64 {
+    self.inserts
+  }
+
+  /// [`Curve::read`], the re-read of the key read last counted in place where `guarded`.
+  fn read_guarded(&mut self, key: u64, bytes: u64, guarded: bool) {
     self.expected += self.rate;
     if key >= self.threshold {
       return;
@@ -221,7 +246,7 @@ impl Curve {
     if let Some(&(slot, held)) = self.keys.get(&key) {
       // Back-to-back read of the most recently read key: reuse distance after it is zero, and
       // leaving it in place leaves every other key's prefix sum unchanged without advancing slots.
-      if slot.saturating_add(1) == self.next_slot && held == bytes {
+      if guarded && slot.saturating_add(1) == self.next_slot && held == bytes {
         self.count(0, held);
         return;
       }
@@ -362,6 +387,7 @@ impl Curve {
     if let Some(entry) = self.keys.get_mut(&key) {
       *entry = (slot, bytes);
     }
+    self.inserts = self.inserts.saturating_add(1);
     self.next_slot = slot.saturating_add(1);
   }
 
@@ -377,6 +403,7 @@ impl Curve {
     self.add(slot, bytes, true);
     self.keys.insert(key, (slot, bytes));
     self.largest.push(key);
+    self.inserts = self.inserts.saturating_add(1);
     self.next_slot = slot.saturating_add(1);
   }
 

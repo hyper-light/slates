@@ -59,7 +59,7 @@
 use crate::repository::svn_commit::{Committed, Uncommitted};
 use crate::vcs_hooks::{self, CommittedView, HookPoint, LockToken, PendingView};
 use crate::vcs_store::svn_texts::SvnView;
-use crate::vcs_store::svn_view::{BroughtText, FetchedPiece};
+use crate::vcs_store::svn_view::{BroughtBases, FetchedPiece};
 use crate::vcs_svn::{HookSite, Hooked, MERGEINFO, run_hook};
 use slates_db::catalog::{Principal, RepositoryId, RepositoryRecord, VcsTool};
 use slates_http::Admission;
@@ -70,10 +70,10 @@ use slates_http_edge::connection::{Fields, StatusMode};
 use slates_http_edge::credential;
 use slates_rt::futures::yield_now;
 use slates_svn::authz::PrincipalRules;
-use slates_svn::commit::drive::{Due, NeedText, Setup, Work};
+use slates_svn::commit::drive::{Due, Setup, Work};
 use slates_svn::dav::Bounds as XmlBounds;
 use slates_svn::dav::commit::{
-  self as commit, DavCommit, Hooks, MergeStep, Merged, PutChunk, PutStart, World as CommitWorld,
+  self as commit, Chunked, DavCommit, Hooks, MergeStep, Merged, PutStart, World as CommitWorld,
 };
 use slates_svn::dav::locking::{self, HttpAnswer, LockHttp, UnlockHttp};
 use slates_svn::dav::response::MergeResponse;
@@ -266,13 +266,6 @@ pub(crate) trait SvnStores {
     None
   }
 
-  /// Brings back a landed base text `need` of repository `id` whole into this shard's content store for an open PUT's
-  /// delta (`BroughtText::bring`); none where the store cannot give it or all texts stay in memory.
-  async fn bring(&mut self, id: RepositoryId, need: NeedText) -> Option<BroughtText> {
-    let _ = (id, need);
-    None
-  }
-
   /// Lands an accepted `work` on repository `id`'s logs by `principal` through the owner's commit step
   /// (`crate::repository::svn_commit::land_work`): none where this lender serves no commits.
   async fn land(
@@ -363,6 +356,12 @@ impl<A: Authenticator, R: Repositories, S: SvnStores + Clone> SvnSite<A, R, S> {
     else {
       return refused_with(Status::NOT_FOUND, Fields::new(), true);
     };
+    // A repository a takeover moved from this node is answered with where it went (A-921 part 2): Subversion does not
+    // follow a `307` but names its target, "Repository moved temporarily to '<url>'" (measured, svn 1.15), for its user
+    // to relocate to.
+    if let Some(elsewhere) = self.repositories.elsewhere(&repository).await {
+      return super::git::moved(head, elsewhere);
+    }
     match vcs_policy::reaches(&repository, &principal, &[Right::Read]) {
       Ok(true) => {}
       Ok(false) => return refused_with(Status::FORBIDDEN, Fields::new(), true),
@@ -682,10 +681,11 @@ struct Streamed {
   path: String,
   /// Whether the file's delta is open.
   begun: bool,
-  /// A landed base text brought back whole while this PUT applies delta windows against it; given back on drop.
-  brought: Option<BroughtText>,
   /// The refusal met, which the PUT is answered with.
   refused: Option<HttpAnswer>,
+  /// The base its delta waited for and the exchange brought back (`Due::Text`), held while the PUT's runs read it and
+  /// given back as it ends (its drop).
+  brought: BroughtBases,
 }
 
 /// The streamed PUT `method` on `path` names, when it is a PUT under a transaction's root (`!svn/txr/NAME/...`) or a
@@ -705,8 +705,8 @@ fn streamed_put(method: &str, path: &str) -> Option<Streamed> {
     activity,
     path: format!("/{}", rest.join("/")),
     begun: false,
-    brought: None,
     refused: None,
+    brought: BroughtBases::default(),
   })
 }
 
@@ -1042,6 +1042,8 @@ impl<S: SvnStores> SvnExchange<S> {
       .unwrap_or_default();
     let named = match &due {
       Due::StartCommit { transaction } | Due::PreCommit { transaction } => transaction.clone(),
+      // Only a PUT's run waits for a base (`put_step`).
+      Due::Text { .. } => return Err(commit::unserved("A base waited for outside a PUT")),
     };
     let ran = run_hook(
       HookSite::Http(gone, &self.policy),
@@ -1428,6 +1430,8 @@ impl<S: SvnStores> SvnExchange<S> {
         // pre-commit, run where `mod_dav_svn` runs it: before the verdict (A-733).
         let named = match &due {
           Due::StartCommit { transaction } | Due::PreCommit { transaction } => transaction.clone(),
+          // Only a PUT's run waits for a base (`put_step`).
+          Due::Text { .. } => return commit::unserved("A base waited for outside a PUT"),
         };
         let tokens: Vec<LockToken> = presented
           .into_iter()
@@ -1496,43 +1500,46 @@ impl<S: SvnStores> SvnExchange<S> {
 
 impl<S: SvnStores> SvnExchange<S> {
   /// One run of a streamed PUT's body handed to its transaction's drive (the file begun at the first run, its `If`
-  /// tokens presented then), and held no longer; a run after a refusal is dropped. If the delta's base text was let go
-  /// to the node's changeset store, brings it back whole and retries the chunk once.
+  /// tokens presented then), and held no longer; a run after a refusal is dropped. A run whose delta's base was let go
+  /// (A-760 (b) 4d) waits while the base is brought back whole, then is taken again: once, since the run taken again
+  /// waits for nothing.
   async fn stream(&mut self, run: &[u8]) {
     let Some(mut streamed) = self.streamed.take() else {
       return;
     };
-    let mut brought_once = false;
-    while streamed.refused.is_none() {
-      match self.put_step(&streamed, Some(run)) {
-        Ok(PutChunk::Taken) => {
-          streamed.begun = true;
-          break;
-        }
-        Ok(PutChunk::NeedText(need)) => {
-          streamed.begun = true;
-          if brought_once {
-            streamed.refused = Some(bare_status(HTTP_INTERNAL_SERVER_ERROR));
-            break;
-          }
-          brought_once = true;
-          streamed.brought = None;
-          match self.stores.bring(self.repository, need).await {
-            Some(brought) => streamed.brought = Some(brought),
-            None => {
-              streamed.refused = Some(bare_status(HTTP_SERVICE_UNAVAILABLE));
-              break;
-            }
-          }
-        }
-        Err(refused) => {
-          streamed.begun = true;
-          streamed.refused = Some(refused);
-          break;
-        }
+    if streamed.refused.is_none() {
+      let mut outcome = self.put_step(&streamed, Some(run));
+      streamed.begun = true;
+      if let Ok(Chunked::Wants(identity)) = outcome {
+        let answer = streamed.brought.bring(self.repository, identity).await;
+        outcome = self.resume_put(&streamed, answer);
       }
+      streamed.refused = match outcome {
+        Ok(Chunked::Taken) => None,
+        Ok(Chunked::Wants(_)) => Some(commit::unserved("A base waited for twice")),
+        Err(refused) => Some(refused),
+      };
     }
     self.streamed = Some(streamed);
+  }
+
+  /// The run a streamed PUT left waiting for its base, taken again with `answer` (`DavCommit::resume_chunk`).
+  fn resume_put(
+    &mut self,
+    streamed: &Streamed,
+    answer: Result<(), Vec<(u32, String)>>,
+  ) -> Result<Chunked, HttpAnswer> {
+    let name = self.streamed_transaction(streamed)?;
+    let hooks = self.hooks();
+    match self
+      .stores
+      .on_commit(self.repository, &self.principal, &name, |commit, world| {
+        commit.resume_chunk(world, &hooks, answer)
+      }) {
+      Some(Some(resumed)) => resumed,
+      Some(None) => Err(commit::no_such_transaction(&name)),
+      None => Err(commit::unserved("Commits")),
+    }
   }
 
   /// A streamed PUT's end: its refusal, or its file begun (a body with no run) and ended.
@@ -1541,9 +1548,9 @@ impl<S: SvnStores> SvnExchange<S> {
       return refused;
     }
     let started = if streamed.begun {
-      Ok(PutChunk::Taken)
+      Ok(())
     } else {
-      self.put_step(&streamed, None)
+      self.put_step(&streamed, None).map(|_| ())
     };
     if let Err(refused) = started {
       return refused;
@@ -1569,7 +1576,7 @@ impl<S: SvnStores> SvnExchange<S> {
 
   /// One step of a streamed PUT on its transaction: the file begun where it is not yet, then `run` as the delta's next
   /// chunk where one is given.
-  fn put_step(&mut self, streamed: &Streamed, run: Option<&[u8]>) -> Result<PutChunk, HttpAnswer> {
+  fn put_step(&mut self, streamed: &Streamed, run: Option<&[u8]>) -> Result<Chunked, HttpAnswer> {
     let name = self.streamed_transaction(streamed)?;
     let headers = self.commit_headers.clone();
     let hooks = self.hooks();
@@ -1589,7 +1596,7 @@ impl<S: SvnStores> SvnExchange<S> {
             };
             commit.begin_put(world, &hooks, path, &start)?;
           }
-          run.map_or(Ok(PutChunk::Taken), |run| {
+          run.map_or(Ok(Chunked::Taken), |run| {
             commit.put_chunk(world, &hooks, run)
           })
         });
@@ -2090,6 +2097,23 @@ fn not_committed(uncommitted: &Uncommitted) -> HttpAnswer {
   commit::refusal(code, &message)
 }
 
+/// Logs a request the site refused with a server error (`5xx`): the method, the path and the cause its body names
+/// (`site::refused_body`), so the daemon's log says why (main's ruling of 2026-11-24: a bare `500` over git-2000's
+/// `trunk/t` named nothing). Counted [`SERVER_REFUSALS`]; one line a refused request, which a client's request bounds.
+fn server_refusal_logged(method: &str, path: &str, answer: &HttpAnswer) {
+  let cause = String::from_utf8_lossy(&answer.body);
+  slates_machine::log_line!(
+    "slates-server: svn over HTTP answered {} to {method} {path}: {}",
+    answer.status,
+    cause.trim()
+  );
+  let _ = crate::state::with_state(|state| state.count(SERVER_REFUSALS, 1));
+}
+
+/// Counter: a request over HTTP the Subversion site refused with a server error (`5xx`), logged with its cause.
+/// Format: a counter name in the status report.
+pub(crate) const SERVER_REFUSALS: &str = "vcs.svn.http_server_refusals";
+
 /// The status a site's answer names, by its code (RFC 9110 §15, RFC 4918 §11.1); a code this site never answers is
 /// `500`.
 fn status_of(code: u16) -> Status {
@@ -2152,11 +2176,16 @@ impl<S: SvnStores> Exchange for SvnExchange<S> {
       })
       .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
     let answered = match answer {
-      SiteAnswer::Whole(whole) => Answered::Whole {
-        status: status_of(whole.status),
-        headers: v1_only_headers(&self.name, &self.method, whole.headers),
-        body: whole.body,
-      },
+      SiteAnswer::Whole(whole) => {
+        if whole.status >= HTTP_INTERNAL_SERVER_ERROR {
+          server_refusal_logged(&self.method, &self.path, &whole);
+        }
+        Answered::Whole {
+          status: status_of(whole.status),
+          headers: v1_only_headers(&self.name, &self.method, whole.headers),
+          body: whole.body,
+        }
+      }
       SiteAnswer::Text { headers, text } => Answered::Text {
         headers,
         text,
@@ -2184,7 +2213,9 @@ impl<S: SvnStores> Exchange for SvnExchange<S> {
   fn reply_status(&self) -> Status {
     match &self.answered {
       Some(Answered::Whole { status, .. }) => *status,
-      Some(Answered::Text { .. } | Answered::Report { .. }) => Status::OK,
+      Some(Answered::Text { .. }) => Status::OK,
+      // A REPORT's `200`, a PROPFIND's multistatus `207`.
+      Some(Answered::Report { report, .. }) => status_of(report.status()),
       None => Status::INTERNAL_SERVER_ERROR,
     }
   }

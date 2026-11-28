@@ -233,6 +233,10 @@ const TAKEOVER_RECOVERED_PAST_TOLERANCE: &str = "fleet.takeover.recovered_past_t
 /// The status count under which a successor records an object it adopted and placed under itself.
 /// Format: a refusal name in the daemon's status report.
 const TAKEOVER_ADOPTED: &str = "fleet.takeover.adopted";
+/// Counter: an object a takeover round found already adopted here by its persisted adoption when it began, after this
+/// node restarted warm, and settled instead of taking it over again ([`adopted_in_its_round`], A-890).
+/// Format: a counter name in the daemon's status report.
+const TAKEOVER_SETTLED: &str = "fleet.takeover.settled";
 
 /// Counter: a repository's state log's register adopted by this successor (A-636 part 2b): owned and placed here, never
 /// taken for a volume's head; the repository's state rebuilt from its logs is part 2c's.
@@ -294,7 +298,8 @@ pub struct HostTakeover {
   learned: BTreeMap<ObjectId, BTreeMap<HostId, Accepted>>,
   /// The objects adopted and placed under this node.
   adopted: BTreeSet<ObjectId>,
-  /// The highest fence a holder reported above the epoch; the next round runs above it.
+  /// The highest fence a holder reported above the epoch, or the round's own epoch once a round at its settled epoch has
+  /// learned what it must adopt (A-890, [`adoptable`]); the next round runs above it.
   fenced: Option<HostEpoch>,
   /// Per learned object, the members that answered for it by name holding nothing of it (A-251 (b)): their promise of
   /// that object alone. A member's complete pages promise nothing of an object they did not list.
@@ -324,6 +329,13 @@ pub struct HostTakeover {
   began_ns: u64,
   /// Whether that recovery has been timed: a share stays done while its retirement completes, and is timed once.
   timed: bool,
+  /// The highest epoch of the adoptions this round settled when it began, found by their persisted record after this
+  /// node restarted warm ([`adopted_in_its_round`], A-890); `None` for a round that settled none. At or below it the
+  /// round pages, which raises no fence above it, and adopts nothing, since a run before the restart may have proposed
+  /// there. Above it the round asks by name only, for the objects it learned below it (A-251 (b)'s question), since a
+  /// page promises every copy falling here and would fence the settled ones above the epoch their successor writes
+  /// under. The names it asks are its own `learned` keys, so this adds no state beyond the objects learned.
+  settles_at: Option<HostEpoch>,
 }
 
 /// One learned object's wait for its recovery cohorts' promises (§4.8 phase one), as the round's bound counts it: the
@@ -384,6 +396,7 @@ impl HostTakeover {
       judged_incarnation: incarnation,
       began_ns,
       timed: false,
+      settles_at: None,
     }
   }
 
@@ -434,6 +447,17 @@ impl HostTakeover {
   /// Whether `object` is settled in this round, so no answer makes it learned again: adopted, or given up on.
   fn settled(&self, object: &ObjectId) -> bool {
     self.adopted.contains(object) || self.given_up.contains(object)
+  }
+
+  /// Whether this round runs at or below the epoch of the adoptions it settled when it began, where it adopts nothing
+  /// (A-890, [`HostTakeover::settles_at`]).
+  fn adopts_nothing(&self) -> bool {
+    self.settles_at.is_some_and(|at| self.epoch <= at)
+  }
+
+  /// Whether this round runs above that epoch, where it asks by name only (A-890).
+  fn by_name_only(&self) -> bool {
+    self.settles_at.is_some_and(|at| self.epoch > at)
   }
 
   /// Records `host`'s answer to a page as its progress `page`, counting it in [`HostTakeover::page_advances`] when it
@@ -837,7 +861,10 @@ pub(crate) fn drop_copy(state: &mut ShardState, object: ObjectId) {
   );
   state.fleet.forget_object(object);
   state.departed_owners.remove(&object);
-  state.merge.replicas.remove(&object);
+  state
+    .merge
+    .replicas
+    .drop_any(&crate::merge_service::replica_key(object));
   // Its durable checkpoint goes with it (A-404).
   crate::merge_service::forget_checkpoint(state, object);
 }
@@ -1167,6 +1194,7 @@ async fn drive_host_takeover(
     dispatches.extend(ask_pages(departed, requests, budget).await);
   }
   let ready = state::with_state(|s| ready_objects(s, departed, local)).unwrap_or_default();
+  let ready = state::with_state(|s| adoptable(s, departed, local, ready)).unwrap_or_default();
   for (object, adopted) in ready {
     dispatches.extend(adopt(departed, object, adopted, local, budget).await);
   }
@@ -1206,6 +1234,78 @@ async fn drive_host_takeover(
   dispatches
 }
 
+/// Measures each death's silence to its takeover install as this node installs it (A-914), once a coordinator period on
+/// the control shard: a host whose fencing epoch rose in the regional configuration since the last period's read was
+/// taken over by an install between (`RegionalConfiguration::take_over` bumps it; a host absent from that read is not
+/// one), and its silence runs from its last answer to this node's detector to now, within a period of the install.
+/// Every member installs the takeover, so every member learns, not only the round's successor. The last answers are
+/// kept here each period ([`ShardState::last_answers`]), since the detector forgets a dead peer once its death stands,
+/// before a loaded council has taken it over. Folded into the failover estimator's learned tail and logged once a death
+/// beside the detector's and the coordinator's period tails and their recent maxima, the numbers main 01a20182's batch
+/// reads. Counted [`SILENCE_SAMPLED`], its longest [`SILENCE_LONGEST_NS`]; a taken-over host this node never held an
+/// answer from is counted [`SILENCE_UNMEASURED`].
+pub(crate) fn note_takeover_installs(state: &mut ShardState) {
+  let configuration = state.council.configuration();
+  let epochs = configuration.epochs.clone();
+  let members = configuration.members.clone();
+  if let Some(seen) = state.takeover_epochs_seen.replace(epochs.clone()) {
+    for (host, epoch) in &epochs {
+      if seen.get(host).is_some_and(|before| before.0 < epoch.0) {
+        note_silence(state, *host);
+      }
+    }
+  }
+  let answers: Vec<(HostId, u64)> = state.plane.plane.as_ref().map_or_else(Vec::new, |plane| {
+    members
+      .iter()
+      .filter_map(|member| plane.last_answer_ns(*member).map(|last| (*member, last)))
+      .collect()
+  });
+  state.last_answers.retain(|host, _| members.contains(host));
+  for (member, last) in answers {
+    let kept = state.last_answers.entry(member).or_insert(last);
+    *kept = (*kept).max(last);
+  }
+}
+
+/// One taken-over host's silence to its takeover install, now (A-914): see [`note_takeover_installs`].
+fn note_silence(state: &mut ShardState, departed: HostId) {
+  let now = slates_machine::clock::monotonic_ns();
+  let Some(last) = state.last_answers.remove(&departed) else {
+    state.count(SILENCE_UNMEASURED, 1);
+    slates_machine::log_line!(
+      "slates-server: {departed:?} was taken over with no answer of its kept here: its silence unmeasured"
+    );
+    return;
+  };
+  let (detector_tail, detector_max) = state.plane.plane.as_ref().map_or(
+    (None, None),
+    slates_cluster::member_plane::MemberPlane::period_reading,
+  );
+  let silence = now.saturating_sub(last);
+  state.failover.silence_to_install(silence);
+  state.count(SILENCE_SAMPLED, 1);
+  state.count_max(SILENCE_LONGEST_NS, silence);
+  slates_machine::log_line!(
+    "slates-server: a death's silence to its takeover install: {silence} ns from {departed:?}'s last answer; detector \
+     period tail {detector_tail:?} recent max {detector_max:?}; coordinator period tail {:?} recent max {:?}; recent \
+     window {} periods; estimate detection {:?} confirmation {:?}",
+    state.failover.period_tail_ns(),
+    state.failover.recent_period_max_ns(),
+    state.failover.recent_window(),
+    state.failover.estimate().detection.map(|term| term.ns),
+    state.failover.estimate().confirmation.map(|term| term.ns),
+  );
+}
+
+/// Counter: a taken-over host whose silence this node could not measure, its detector holding no answer from it
+/// (A-914). Format: a counter name.
+pub(crate) const SILENCE_UNMEASURED: &str = "failover.silence_unmeasured";
+/// Counter: deaths whose silence to their takeover install this node measured (A-914). Format: a counter name.
+pub(crate) const SILENCE_SAMPLED: &str = "failover.silence_sampled";
+/// Counter: the longest such silence, nanoseconds (A-914). Format: a counter name.
+pub(crate) const SILENCE_LONGEST_NS: &str = "failover.silence_longest_ns";
+
 /// Readies this period's round of `departed`'s takeover: starts it (or starts it over, on a new configuration,
 /// above a fence a holder reported, or once `departed` is heard alive again after the round gave objects up, A-351),
 /// promises this node's own copies of the objects that fall to it, and
@@ -1222,27 +1322,51 @@ pub(crate) fn begin_round(
     state.count(TAKEOVER_ROUND_BEHIND, 1);
     return None;
   }
-  let Some(first_epoch) = initial_epoch(state, &regional, departed, local) else {
+  // A round begun after this node restarted warm settles what its earlier run adopted, by the record each adoption
+  // persisted with its copy, instead of taking it over again (A-890).
+  let fresh = !state.host_takeovers.contains_key(&departed);
+  let (settled, settles_at) = if fresh {
+    adopted_in_its_round(state, &regional, departed, local)
+  } else {
+    (BTreeSet::new(), None)
+  };
+  let Some(first_epoch) = initial_epoch(state, &regional, departed, local, (&settled, settles_at))
+  else {
     state.count(TAKEOVER_EPOCH_EXHAUSTED, 1);
     return None;
   };
+  if !settled.is_empty() {
+    state.count(
+      TAKEOVER_SETTLED,
+      u64::try_from(settled.len()).unwrap_or(u64::MAX),
+    );
+  }
   let held = state.fleet.membership().state(departed);
   let incarnation = held.map_or(0, |held| held.incarnation);
   let take = state.host_takeovers.entry(departed).or_insert_with(|| {
-    HostTakeover::new(
+    let mut take = HostTakeover::new(
       regional.version,
       first_epoch,
       incarnation,
       slates_rt::futures::now_ns(),
-    )
+    );
+    take.adopted = settled;
+    take.settles_at = settles_at;
+    take
   });
+  // What a round above its settled epoch asks by name after a restart: the objects it had learned (A-890).
+  let learned_names: Vec<ObjectId> = take.learned.keys().copied().collect();
   let mut restarted = false;
   if take.generation != regional.version {
     let epoch = take.epoch.max(first_epoch);
     take.restart(regional.version, epoch, incarnation);
     restarted = true;
   }
-  if let Some(fence) = take.fenced {
+  // A round at or below its settled epoch goes above only once its pages are complete, so every object it must adopt
+  // is learned before it asks by name alone (A-890).
+  if let Some(fence) = take.fenced
+    && (!take.adopts_nothing() || pages_complete(take, &regional, departed, local))
+  {
     let Some(above) = fence.0.checked_add(1) else {
       state.count(TAKEOVER_EPOCH_EXHAUSTED, 1);
       return None;
@@ -1255,6 +1379,9 @@ pub(crate) fn begin_round(
   if judged_afresh {
     let epoch = take.epoch;
     take.restart(regional.version, epoch, incarnation);
+  }
+  if (restarted || judged_afresh) && take.by_name_only() {
+    asks_by_name_only(take, &regional, (departed, local), &learned_names);
   }
   let (epoch, generation) = (take.epoch, take.generation);
   if restarted {
@@ -1355,12 +1482,16 @@ fn initial_epoch(
   regional: &RegionalConfiguration,
   departed: HostId,
   local: HostId,
+  (settled, settles_at): (&BTreeSet<ObjectId>, Option<HostEpoch>),
 ) -> Option<HostEpoch> {
   let bumped = regional
     .epochs
     .get(&departed)
     .copied()
     .unwrap_or(slates_db::register::FIRST_EPOCH);
+  // A round that settles adoptions runs at their epoch, never above it, so the holders it pages keep the fence its
+  // successor writes under (A-890).
+  let floor = settles_at.map_or(bumped, |at| bumped.max(at));
   let adopted = state
     .host_takeovers
     .get(&departed)
@@ -1370,12 +1501,120 @@ fn initial_epoch(
     .iter()
     .filter(|(object, acceptor)| {
       copy_falls_to(regional, acceptor, **object, departed, local)
+        && !settled.contains(*object)
         && !adopted.is_some_and(|adopted| adopted.contains(*object))
     })
     .flat_map(|(_, acceptor)| acceptor.persisted().1)
-    .try_fold(bumped, |highest, (_, _, epoch, _)| {
+    .try_fold(floor, |highest, (_, _, epoch, _)| {
       Some(highest.max(HostEpoch(epoch.0.checked_add(1)?)))
     })
+}
+
+/// The objects this node adopted in `departed`'s retirement as its successor, by the record each adoption persisted
+/// with its copy ([`Acceptor::adopted`], A-890), and the highest epoch any of them holds a record at: what a round run
+/// again after this node restarted warm settles when it begins, instead of taking it over again above the epoch its
+/// successor writes under (main 01a20182's ruling of 2026-11-23). Only the retirement the configuration keeps counts, so
+/// an adoption at an earlier retirement of a host admitted again says nothing of this one (A-883's rule for a move), and
+/// only a copy still under this node's authority.
+fn adopted_in_its_round(
+  state: &ShardState,
+  regional: &RegionalConfiguration,
+  departed: HostId,
+  local: HostId,
+) -> (BTreeSet<ObjectId>, Option<HostEpoch>) {
+  let Some(retired_at) = regional.retirement_version(departed) else {
+    return (BTreeSet::new(), None);
+  };
+  let this_retirement = MovedFrom {
+    owner: departed,
+    retired_at,
+  };
+  let mut settled = BTreeSet::new();
+  let mut highest: Option<HostEpoch> = None;
+  for (object, acceptor) in &state.holder_records {
+    if acceptor.owner() != local || acceptor.adopted() != Some(this_retirement) {
+      continue;
+    }
+    settled.insert(*object);
+    let held = acceptor
+      .persisted()
+      .1
+      .into_iter()
+      .map(|(_, _, epoch, _)| epoch)
+      .max();
+    highest = highest.max(held);
+  }
+  (settled, highest)
+}
+
+/// Whether every member `departed`'s round asks has answered its pages whole.
+fn pages_complete(
+  take: &HostTakeover,
+  regional: &RegionalConfiguration,
+  departed: HostId,
+  local: HostId,
+) -> bool {
+  regional
+    .recovery_hosts(departed)
+    .into_iter()
+    .filter(|host| *host != local && regional.members.contains(host))
+    .all(|host| take.pages.get(&host).is_some_and(|page| page.complete))
+}
+
+/// Readies a round above its settled epoch to ask by name only (A-890): every member's page counts as complete, so
+/// none is asked for one, and each of `learned`, the objects the round learned before it started over, is learned again
+/// to be asked by name. A complete page promises nothing of an object it did not list (`CountingRule::NamedAnswer`).
+fn asks_by_name_only(
+  take: &mut HostTakeover,
+  regional: &RegionalConfiguration,
+  (departed, local): (HostId, HostId),
+  learned: &[ObjectId],
+) {
+  for host in regional
+    .recovery_hosts(departed)
+    .into_iter()
+    .filter(|host| *host != local && regional.members.contains(host))
+  {
+    take.pages.insert(
+      host,
+      Page {
+        after: None,
+        complete: true,
+      },
+    );
+  }
+  for object in learned {
+    if !take.settled(object) {
+      take.learned.entry(*object).or_default();
+    }
+  }
+}
+
+/// The ready objects `departed`'s round may adopt this period (A-890): all of them, unless the round runs at or below the
+/// epoch of the adoptions it settled, where it adopts none, since a run before this node's restart may have proposed
+/// there. Such a round goes above once its pages are complete and it learned an object to adopt: its fence is marked at
+/// its own epoch, so the next period starts it over above it, asking by name only.
+pub(crate) fn adoptable(
+  state: &mut ShardState,
+  departed: HostId,
+  local: HostId,
+  ready: Vec<(ObjectId, Accepted)>,
+) -> Vec<(ObjectId, Accepted)> {
+  let regional = state.council.configuration().clone();
+  let Some(take) = state.host_takeovers.get_mut(&departed) else {
+    return ready;
+  };
+  if !take.adopts_nothing() {
+    return ready;
+  }
+  if !take.learned.is_empty() && pages_complete(take, &regional, departed, local) {
+    take.fenced = Some(
+      take
+        .fenced
+        .map_or(take.epoch, |fence| fence.max(take.epoch)),
+    );
+  }
+  Vec::new()
 }
 
 /// The retirements the council's configuration keeps, each host's with the version that retired it
@@ -2228,10 +2467,16 @@ async fn commit_adopted_at(
   // engine is advanced from the version before, never served from a value the ledger no longer holds.
   let replaced =
     replaces && acceptor.value_at(object, record.sequence) == Some(record.value.as_slice());
+  let held = acceptor.value_at(object, record.sequence) == Some(record.value.as_slice());
   state::with_state(|s| {
     s.holder_records.insert(object, acceptor);
     if replaced {
       crate::merge_origin::rewind_past_replaced(s, &record);
+    }
+    // A names-log part held by the adoption: its lineage memberships noted, as a shipped part's are
+    // (`fleet::after_held_record`), so a family green's adoption knows its join (A-927 part 2).
+    if held && matches!(object.class(), RegisterClass::State(_)) {
+      crate::merge_service::note_names_part(s, &record.value);
     }
   });
   Some((dispatch, record, placement))
@@ -2295,9 +2540,8 @@ fn ledger_question(
     .collect();
   let mut answers = BTreeMap::new();
   if gate_open(state, departed) {
-    let own = state
-      .holder_records
-      .get(&object)
+    let held = state.holder_records.get(&object);
+    let own = held
       .map(|acceptor| acceptor.positions_between(object, from, to))
       .unwrap_or_default();
     answers.insert(
@@ -2308,6 +2552,8 @@ fn ledger_question(
           .map(|accepted| (accepted.sequence, accepted))
           .collect(),
         covered_to: to,
+        // The successor answering itself is held to the start rule as any member is (A-919).
+        held_from: held.and_then(|acceptor| acceptor.held_from(object)),
       },
     );
   }
@@ -2380,6 +2626,7 @@ pub(crate) async fn adopt_ledger_positions(
             host,
             LedgerAnswered {
               covered_to: promise.next.unwrap_or(to),
+              held_from: promise.held_from,
               positions: promise
                 .positions
                 .into_iter()
@@ -2579,6 +2826,7 @@ fn adopt_own(
   } else if let Some(repository) = crate::catalog::repository_of(&record.value) {
     // A repository's record (A-636 part 2c-1): kept for its rebuild from it and its state logs (part 2c-2), never
     // queued as a volume or a green.
+    reserve_adopted_name(state, object, &repository);
     state
       .pending_repositories
       .insert(object, (record.sequence, repository));
@@ -2611,6 +2859,27 @@ pub(crate) type ReadyRepository = (
   slates_db::catalog::RepositoryRecord,
   Vec<slates_db::catalog::StateLogRecord>,
 );
+
+/// Test support (A-727 (d1a-3)'s trace of a repository's takeover): on this shard, whether it holds the register of
+/// repository `object`'s record, whether it holds it adopted and pending, whether a takeover round still learns a
+/// register of its family, and whether a green of its family waits to be materialized.
+pub(crate) fn repository_takeover_view(state: &ShardState, object: ObjectId) -> [bool; 4] {
+  let family = object.line_key();
+  [
+    state.holder_records.get(&object).is_some(),
+    state.pending_repositories.contains_key(&object),
+    state.host_takeovers.values().any(|take| {
+      take
+        .learned
+        .keys()
+        .any(|learned| learned.line_key() == family)
+    }),
+    state
+      .pending_green_materializations
+      .keys()
+      .any(|green| green.line_key() == family),
+  ]
+}
 
 /// The repositories this node adopted whose rebuild can run (A-636 part 2c-2): each whose record was adopted
 /// ([`adopt_own`]) and no register of whose family any takeover round still learns, its state logs' and its greens'
@@ -2667,6 +2936,28 @@ pub(crate) fn held_parts(
   .collect()
 }
 
+/// Reserves an adopted repository's name on the shard its partition routes to (A-915, `ShardState::adopted_names`),
+/// where a creation of the name runs and its rebuild will: directly when that is this shard, else as a task there,
+/// counted where refused (the reservation is then missing, as it was before A-915).
+fn reserve_adopted_name(
+  state: &mut ShardState,
+  object: ObjectId,
+  repository: &slates_db::catalog::RepositoryRecord,
+) {
+  let partition = crate::verbs::owner_of(slates_ipc::protocol::VolumeId { bytes: object.0 });
+  let Some(target) = state.shards.get(usize::from(partition)).copied() else {
+    return;
+  };
+  let (name, id) = (repository.name.clone(), repository.id);
+  if target == state.shard {
+    state.adopted_names.insert(name, id);
+  } else {
+    crate::xshard::run_on_counted(state.shard, target, move |s| {
+      s.adopted_names.insert(name, id);
+    });
+  }
+}
+
 /// Rebuilds a repository taken over on the shard its id routes to (A-636 part 2c-2): keeps the parts of its state logs
 /// held whole by A-636 part 1's rule, each green's log judged by its head here ([`slates_db::repository::whole_parts`]),
 /// records it whole from its adopted record and those parts (`Op::RepositoryRebuilt`), and makes its store from the
@@ -2678,6 +2969,10 @@ pub(crate) fn rebuild_repository(
   record: slates_db::catalog::RepositoryRecord,
   parts: Vec<slates_db::catalog::StateLogRecord>,
 ) -> bool {
+  // Its name's reservation goes as the rebuild runs, recorded or refused (A-915).
+  if state.adopted_names.get(&record.name) == Some(&record.id) {
+    state.adopted_names.remove(&record.name);
+  }
   if state
     .db
     .partition()
@@ -3279,6 +3574,7 @@ mod tests {
         signature: None,
         folded_below: 0,
         checkpoint_floor: 0,
+        lineage: None,
       };
       state.pending_green_materializations.insert(
         green,
@@ -3656,7 +3952,7 @@ mod tests {
       log: slates_db::catalog::StateLog::Names,
       from: 0,
       to: 2,
-      identity: [2; 32],
+      identity: slates_db::catalog::OperationIdentity { digest: [2; 32] },
       spans: vec![slates_db::catalog::LogSpan {
         log,
         from: 0,

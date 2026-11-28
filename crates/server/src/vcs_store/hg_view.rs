@@ -147,11 +147,23 @@ pub(crate) fn walks_noted(state: &mut crate::state::ShardState, index: &slates_h
 /// Counter: the asks a fetch's streamed answer made of the node's changeset store ([`answer_store_wants`]), each a
 /// batch of rows or of chunks. Format: a counter name in the status report.
 pub(crate) const STORE_ASKS: &str = "vcs_store.hg_stream_store_asks";
+/// Counter: the step bytes each of those asks was sized by (`text_bytes_a_step`: half the shard's step quantum at the
+/// machine's memcpy rate, the quantum the shard's own wake estimate), summed: over [`STORE_ASKS`], the mean, which sizes a
+/// fetch's read-ahead and the slices a text made whole is read in, so asks and turns grow as it shrinks (main's 57k table
+/// at 459c07141: asks 2,508 and turns 1,326 against 1,140 and 669 with every manifest path the same). Format: a counter
+/// name in the status report.
+pub(crate) const STORE_ASK_STEP_BYTES: &str = "vcs_store.hg_store_ask_step_bytes";
 
 /// Counter: the file revisions a pull sent whole against the null base, each a text the store made from its chain since
 /// its stored base was neither on the client nor sent earlier in the answer (A-767 C1 step 1b, main's ruling of
 /// 2026-11-21 08:45; `slates_hg::serve::getbundle::Pull`). Format: a counter name in the status report.
 pub(crate) const PULL_WHOLE_TEXTS: &str = "vcs_store.hg_pull_whole_texts";
+
+/// Counter: the changelog's and the manifests' texts a fetch read whole from the node's changeset store, their windows
+/// let go once landed (goal 93, C1 (1) P5; `slates_hg::serve::getbundle`'s `LogTexts`): a text a fetch reads to send a
+/// changeset or diff a manifest, never a revision it sends whole, so counted apart from [`PULL_WHOLE_TEXTS`]. Format: a
+/// counter name in the status report.
+pub(crate) const PULL_LOG_TEXTS: &str = "vcs_store.hg_pull_log_texts";
 
 /// Counter: the asks a `lookup` or a `batch` made of the node's changeset store for the heads' `.hgtags` (A-767 C1,
 /// main's ruling (A) of 2026-11-21; `slates_hg::serve::lookup::TagsRead`), each a want of rows or of texts. Format: a
@@ -162,9 +174,124 @@ pub(crate) const LOOKUP_STORE_ASKS: &str = "vcs_store.hg_lookup_store_asks";
 /// ([`STORE_ASKS`]). Format: a counter name in the status report.
 pub(crate) const STORE_WAIT_NS: &str = "vcs_store.hg_stream_store_wait_ns";
 
-/// Counts one turn of a fetch's streamed answer ([`STREAM_TURNS`]) on the shard serving it; nothing off a shard.
+/// Counter: the nanoseconds a stream's count pass spent compressing chunks to size them (goal 93 perf, main's ruling of
+/// 2026-11-25: each chunk compressed as stock's, at stream time until the store keeps it so; `slates_hg::revlog_chunk`).
+/// Format: a counter name in the status report.
+pub(crate) const COMPRESS_COUNT_NS: &str = "vcs_store.hg_stream_compress_count_ns";
+/// Counter: the nanoseconds a stream's send pass spent compressing the chunks it wrote ([`COMPRESS_COUNT_NS`]'s
+/// second pass). Format: a counter name in the status report.
+pub(crate) const COMPRESS_SEND_NS: &str = "vcs_store.hg_stream_compress_send_ns";
+/// Counter: the plain bytes of the chunks a stream's send pass compressed. Format: a counter name in the status report.
+pub(crate) const COMPRESS_SEND_PLAIN_BYTES: &str = "vcs_store.hg_stream_compress_send_plain_bytes";
+/// Counter: the bytes those chunks were stored as, headers in: against [`COMPRESS_SEND_PLAIN_BYTES`], the ratio the
+/// stream gained. Format: a counter name in the status report.
+pub(crate) const COMPRESS_SEND_STORED_BYTES: &str =
+  "vcs_store.hg_stream_compress_send_stored_bytes";
+/// Counter: the bytes of the chunks a stream's send pass copied as the changeset store keeps them, compressing nothing
+/// (goal 93, main's ruling (b): a place held as a revlog chunk is sent as it lies; `slates_hg::revlog_chunk::count_kept`).
+/// Against [`COMPRESS_SEND_PLAIN_BYTES`], the share of a stream the store kept as stock's chunks. Format: a counter name
+/// in the status report.
+pub(crate) const STREAM_SEND_KEPT_BYTES: &str = "vcs_store.hg_stream_send_kept_bytes";
+
+/// Counter: the nanoseconds a fetch's streamed answer spent inside its turns, summed (main's hg leg at 608930048: a
+/// 57k stream's 164 turns about 100 ms apart, its compression 1.6 s of 18 s; what a turn does, against what is between
+/// turns). Format: a counter name in the status report.
+pub(crate) const STREAM_TURN_NS: &str = "vcs_store.hg_stream_turn_ns";
+/// Counter: the nanoseconds the writes of a fetch's streamed answer took, each to its peer taking its last byte, summed.
+/// Format: a counter name in the status report.
+pub(crate) const STREAM_WRITE_NS: &str = "vcs_store.hg_stream_write_ns";
+/// Counter: the longest one such write took, kept as a maximum. Format: a counter name in the status report.
+pub(crate) const STREAM_WRITE_MOST_NS: &str = "vcs_store.hg_stream_write_most_ns";
+/// Counter: the writes that found the socket full and waited for the peer. Format: a counter name in the status report.
+pub(crate) const STREAM_WRITE_WAITS: &str = "vcs_store.hg_stream_write_waits";
+
+/// Counter: the nanoseconds a fetch's streamed answers took on the server, each from its beginning to its last turn,
+/// summed: against [`STREAM_TURN_NS`], [`STORE_WAIT_NS`] and [`STREAM_WRITE_NS`], what lies between its turns. Format: a
+/// counter name in the status report.
+pub(crate) const STREAM_SPAN_NS: &str = "vcs_store.hg_stream_span_ns";
+
+/// Counts a fetch's streamed answer's span ([`STREAM_SPAN_NS`]); nothing off a shard.
+pub(crate) fn stream_spanned(ns: u64) {
+  let _ = crate::state::with_state(|state| state.count(STREAM_SPAN_NS, ns));
+}
+
+/// Counter: the steps a fetch's streamed answer took in its turns, summed (each an index entry, a data chunk, a count
+/// of a log, a file's head): against [`STREAM_TURN_NS`], a step's cost. Format: a counter name in the status report.
+pub(crate) const STREAM_STEPS: &str = "vcs_store.hg_stream_steps";
+/// Counter: the turns of a fetch's streamed answer that stopped at the pace's ceiling, no one waiting on the shard: a
+/// turn as long as the ceiling allows, its work, not a wait. Format: a counter name in the status report.
+pub(crate) const STREAM_TURNS_AT_CEILING: &str = "vcs_store.hg_stream_turns_at_ceiling";
+
+/// Counts how long one turn of a fetch's streamed answer took ([`STREAM_TURN_NS`]), its steps ([`STREAM_STEPS`]) and
+/// whether its pace stopped it at the ceiling ([`STREAM_TURNS_AT_CEILING`]); nothing off a shard.
+pub(crate) fn turn_lasted(ns: u64, report: &slates_pace::Report) {
+  let _ = crate::state::with_state(|state| {
+    state.count(STREAM_TURN_NS, ns);
+    state.count(STREAM_STEPS, report.units);
+    if report.stop == Some(slates_pace::Stop::Ceiling) {
+      state.count(STREAM_TURNS_AT_CEILING, 1);
+    }
+  });
+}
+
+/// Counts one write of a fetch's streamed answer: how long its peer took it ([`STREAM_WRITE_NS`], the most), and whether
+/// it waited for the peer ([`STREAM_WRITE_WAITS`]); nothing off a shard.
+pub(crate) fn write_taken(ns: u64, waited: bool) {
+  let _ = crate::state::with_state(|state| {
+    state.count(STREAM_WRITE_NS, ns);
+    state.count_max(STREAM_WRITE_MOST_NS, ns);
+    if waited {
+      state.count(STREAM_WRITE_WAITS, 1);
+    }
+  });
+}
+
+/// Counter: the nanoseconds a fetch spent decoding the stored chunks it sent as deltas (goal 93, main's ruling (b):
+/// content kept as stock's chunks, a pull's changegroup sending them plain; `slates_hg::revlog_chunk::decode_counted`).
+/// Format: a counter name in the status report.
+pub(crate) const DECOMPRESS_NS: &str = "vcs_store.hg_fetch_decompress_ns";
+/// Counter: the bytes those decodes made. Format: a counter name in the status report.
+pub(crate) const DECOMPRESS_PLAIN_BYTES: &str = "vcs_store.hg_fetch_decompress_plain_bytes";
+/// Counter: the most bytes one decode made, kept as a maximum (main's ruling (b), its condition (1): held to a step's
+/// room). Format: a counter name in the status report.
+pub(crate) const DECOMPRESS_BYTES_MOST: &str = "vcs_store.hg_fetch_decompress_bytes_most";
+
+/// Counts one turn of a fetch's streamed answer ([`STREAM_TURNS`]) on the shard serving it, and the chunks its thread
+/// compressed since the last turn ([`COMPRESS_COUNT_NS`] and its siblings); nothing off a shard.
 pub(crate) fn turn_taken() {
-  let _ = crate::state::with_state(|state| state.count(STREAM_TURNS, 1));
+  let chunks = slates_hg::revlog_chunk::take_counts();
+  let _ = crate::state::with_state(|state| {
+    state.count(STREAM_TURNS, 1);
+    for (name, by) in [
+      (COMPRESS_COUNT_NS, chunks.count.ns),
+      (COMPRESS_SEND_NS, chunks.send.ns),
+      (COMPRESS_SEND_PLAIN_BYTES, chunks.send.plain_bytes),
+      (COMPRESS_SEND_STORED_BYTES, chunks.send.stored_bytes),
+      (STREAM_SEND_KEPT_BYTES, chunks.kept.stored_bytes),
+      (DECOMPRESS_NS, chunks.decode.ns),
+      (DECOMPRESS_PLAIN_BYTES, chunks.decode.plain_bytes),
+    ] {
+      if by > 0 {
+        state.count(name, by);
+      }
+    }
+    if chunks.decode_most > 0 {
+      state.count_max(DECOMPRESS_BYTES_MOST, chunks.decode_most);
+    }
+    let paths = slates_hg::serve::getbundle::take_manifest_paths();
+    for (name, by) in [
+      (MANIFEST_AT_HAND_DELTA, paths.at_hand_delta),
+      (MANIFEST_AT_HAND_WHOLE, paths.at_hand_whole),
+      (MANIFEST_STORED_DELTA, paths.stored_delta),
+      (MANIFEST_STORED_PARENT_DELTA, paths.stored_parent_delta),
+      (MANIFEST_STORED_WHOLE, paths.stored_whole),
+      (MANIFEST_STORED_FALLBACK, paths.stored_fallback),
+    ] {
+      if by > 0 {
+        state.count(name, by);
+      }
+    }
+  });
 }
 
 /// Answers what a stream's next step needs of the node's changeset store (goal 93 perf: each revision sent as the store
@@ -176,15 +303,76 @@ pub(crate) async fn answer_store_wants(
   wants: &mut dyn slates_hg::render::StoreWants,
   id: RepositoryId,
 ) -> bool {
+  answer_store_wants_on(&mut crate::vcs_http::git::ThisShard, wants, id).await
+}
+
+/// [`answer_store_wants`] over the shard's state as `lender` lends it a step at a time: this thread's (`ThisShard`), or
+/// one a caller holds already (`vcs_store::HeldShard`, a recovery's).
+pub(crate) async fn answer_store_wants_on<L, W>(
+  lender: &mut L,
+  wants: &mut W,
+  id: RepositoryId,
+) -> bool
+where
+  L: crate::vcs_http::git::ShardLender,
+  W: slates_hg::render::StoreWants + ?Sized,
+{
+  answered_store_wants_on(lender, wants, id).await.is_ok()
+}
+
+/// Why a want of the node's changeset store went unanswered ([`answered_store_wants_on`]): the caller's typed refusal,
+/// never taken for another (a made changeset's intake once answered a store's refusal as its version not the head).
+pub(crate) enum StoreUnanswered {
+  /// The shard's state could not be lent to read the store's handle.
+  ShardGone,
+  /// The daemon keeps no changeset store, and the want is one only a store answers.
+  NoStore,
+  /// The store's owner refused the request, in its own words: busy past its queue's bound, gone, or the store's own
+  /// refusal.
+  Owner(slates_store::owner::OwnerError),
+  /// The store keeps no text of an identity asked.
+  Missing,
+  /// A text's length or the texts' count past what this platform's sizes hold.
+  Unsized,
+}
+
+/// Written out rather than derived, as `Unmade`'s is (`vcs_store::hg_made`): a refusal's words are all that read its
+/// fields, and dead-code analysis ignores derived impls; the output is the derived one's.
+impl std::fmt::Debug for StoreUnanswered {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      StoreUnanswered::ShardGone => formatter.write_str("ShardGone"),
+      StoreUnanswered::NoStore => formatter.write_str("NoStore"),
+      StoreUnanswered::Owner(refused) => formatter.debug_tuple("Owner").field(refused).finish(),
+      StoreUnanswered::Missing => formatter.write_str("Missing"),
+      StoreUnanswered::Unsized => formatter.write_str("Unsized"),
+    }
+  }
+}
+
+/// [`answer_store_wants_on`] with its refusal typed: every want answered, or why one was not.
+pub(crate) async fn answered_store_wants_on<L, W>(
+  lender: &mut L,
+  wants: &mut W,
+  id: RepositoryId,
+) -> Result<(), StoreUnanswered>
+where
+  L: crate::vcs_http::git::ShardLender,
+  W: slates_hg::render::StoreWants + ?Sized,
+{
   use slates_hg::render::Want;
   let repository = u128::from_be_bytes(id.bytes);
-  let disk = crate::state::with_state(|state| state.vcs_disk.clone()).flatten();
   while let Some(want) = wants.wants().cloned() {
     let asked_at = slates_rt::futures::now_ns();
-    let Some(disk) = disk.as_ref() else {
+    let Some((disk, step)) =
+      lender.lend(|state| (state.vcs_disk.clone(), text_bytes_a_step(state)))
+    else {
+      return Err(StoreUnanswered::ShardGone);
+    };
+    let Some(disk) = disk else {
       // A daemon holding no store keeps no revision: a rows' want is answered none, any other refused.
       let Want::Rows { logs } = want else {
-        return false;
+        return Err(StoreUnanswered::NoStore);
       };
       wants.give_rows(
         logs
@@ -194,25 +382,102 @@ pub(crate) async fn answer_store_wants(
       );
       continue;
     };
-    let Some(whole) = answer_one(disk, repository, want, wants).await else {
-      return false;
-    };
+    // Read before the answer, which ends the want it names.
+    let logs = wants.reads_logs();
+    let (whole, asks) = answer_one(&disk, repository, (want, step), wants).await?;
     let waited = slates_rt::futures::now_ns().saturating_sub(asked_at);
+    let owner = slates_store::owner::take_read_waits();
     let (tags, bases) = (wants.reads_tags(), wants.reads_bases());
-    let _ = crate::state::with_state(|state| {
+    let _ = lender.lend(|state| {
       state.count(STORE_ASKS, 1);
+      state.count(STORE_ASK_STEP_BYTES, step);
       state.count(STORE_WAIT_NS, waited);
+      count_owner_waits(state, &owner);
+      state.count(TEXT_REQUESTS, asks.requests);
+      state.count_max(TEXT_COPIED_MOST_BYTES, asks.most_copied);
       if tags {
         state.count(LOOKUP_STORE_ASKS, 1);
       } else if bases {
         state.count(INTAKE_BASE_ASKS, 1);
+      } else if logs {
+        state.count(PULL_LOG_TEXTS, whole);
       } else {
         state.count(PULL_WHOLE_TEXTS, whole);
       }
     });
   }
-  true
+  Ok(())
 }
+
+/// Counter: the requests a fetch's store asks ([`STORE_ASKS`]) made of the node's changeset store's owner, each one
+/// trip to the owner's thread and back (goal 93, main's order of 2026-11-25: the clone's store wait split by part; the
+/// parts below sum to [`OWNER_TOTAL_NS`], and [`STORE_WAIT_NS`] past it is the asking shard's own work between its
+/// requests). Format: a counter name in the status report.
+pub(crate) const OWNER_REQUESTS: &str = "vcs_store.hg_owner_requests";
+
+/// Counter: the nanoseconds those requests waited, each from its send to its answer's taking on the asking task.
+/// Format: a counter name in the status report.
+pub(crate) const OWNER_TOTAL_NS: &str = "vcs_store.hg_owner_total_ns";
+
+/// Counter: of [`OWNER_TOTAL_NS`], the nanoseconds queued behind other requests the owner was serving when each was
+/// sent (another repository's landing and its flush, another fetch's asks). Format: a counter name in the status report.
+pub(crate) const OWNER_BEHIND_NS: &str = "vcs_store.hg_owner_behind_ns";
+
+/// Counter: of [`OWNER_TOTAL_NS`], the owner thread's wake from waiting for work to taking the request. Format: a
+/// counter name in the status report.
+pub(crate) const OWNER_WAKE_NS: &str = "vcs_store.hg_owner_wake_ns";
+
+/// Counter: of [`OWNER_TOTAL_NS`], the owner's service but its log reads: making texts from their chains, reading the
+/// engine's rows, copying the answer. Format: a counter name in the status report.
+pub(crate) const OWNER_SERVE_NS: &str = "vcs_store.hg_owner_serve_ns";
+
+/// Counter: of [`OWNER_TOTAL_NS`], the changeset log's reads within the owner's service (`ChangesetLog::read_ns`).
+/// Format: a counter name in the status report.
+pub(crate) const OWNER_DISK_NS: &str = "vcs_store.hg_owner_disk_ns";
+
+/// Counter: of [`OWNER_TOTAL_NS`], from the owner's answer to the asking task's taking it: the hop back to the asking
+/// shard and that shard's own turn. Format: a counter name in the status report.
+pub(crate) const OWNER_BACK_NS: &str = "vcs_store.hg_owner_back_ns";
+
+/// Counter: the longest one request's whole wait ([`OWNER_TOTAL_NS`]'s), kept as a maximum. Format: a counter name in
+/// the status report.
+pub(crate) const OWNER_MOST_NS: &str = "vcs_store.hg_owner_most_ns";
+
+/// Counter: the requests the store's owner met spinning, no wake (`slates_store::owner::StoreOwner::start`'s spin;
+/// main's ruling of 2026-11-25, the 57k clone's wait 86.6% the owner's wake). Format: a counter name in the status report.
+pub(crate) const OWNER_SPIN_HITS: &str = "vcs_store.hg_owner_spin_hits";
+/// Counter: the requests the owner met parked, woken for them. Format: a counter name in the status report.
+pub(crate) const OWNER_PARKS: &str = "vcs_store.hg_owner_parks";
+/// Counter: the nanoseconds the owner spun waiting for those requests, hits and misses: the spin's price. Format: a
+/// counter name in the status report.
+pub(crate) const OWNER_SPIN_NS: &str = "vcs_store.hg_owner_spin_ns";
+
+/// Counts what a want's requests of the store's owner waited on, split by part ([`OWNER_REQUESTS`] and the counters
+/// after it).
+fn count_owner_waits(state: &mut ShardState, owner: &slates_store::owner::AskWaits) {
+  state.count(OWNER_REQUESTS, owner.asks);
+  state.count(OWNER_TOTAL_NS, owner.total_ns);
+  state.count(OWNER_BEHIND_NS, owner.behind_ns);
+  state.count(OWNER_WAKE_NS, owner.wake_ns);
+  state.count(OWNER_SERVE_NS, owner.serve_ns);
+  state.count(OWNER_DISK_NS, owner.disk_ns);
+  state.count(OWNER_BACK_NS, owner.back_ns);
+  state.count_max(OWNER_MOST_NS, owner.most_ns);
+  state.count(OWNER_SPIN_HITS, owner.spin_hits);
+  state.count(OWNER_PARKS, owner.parks);
+  state.count(OWNER_SPIN_NS, owner.spin_ns);
+}
+
+/// Counter: the requests a fetch's texts made of the node's changeset store's owner, each the texts of one want made
+/// whole there (goal 93: a request a text, and a piece a request, before: over 100,000 for hg's 57k clone). Format: a
+/// counter name in the status report.
+pub(crate) const TEXT_REQUESTS: &str = "vcs_store.hg_text_requests";
+
+/// Counter: the most bytes one request of a fetch's or a replay's texts copied on the store's owner (goal 93, main's
+/// ruling of 2026-11-25): held to a step's copy budget ([`text_bytes_a_step`]), a text past it copied in slices; the
+/// bytes a want past the step holds on the shard are still its one text, whole, as the changegroup sends it. Format: a
+/// counter name in the status report.
+pub(crate) const TEXT_COPIED_MOST_BYTES: &str = "vcs_store.hg_text_copied_most_bytes";
 
 /// Counter: the asks a push's intake (or its replay) made of the node's changeset store for a file delta's base landed
 /// before the push (A-767 C1, main's ruling (b2); `slates_hg::push::intake::Stepped::Store`), each a want of rows or of
@@ -220,28 +485,35 @@ pub(crate) async fn answer_store_wants(
 pub(crate) const INTAKE_BASE_ASKS: &str = "vcs_store.hg_intake_base_asks";
 
 /// [`answer_store_wants`] over `disk` alone, touching no shard state (a recovery's replay holds the state across its
-/// waits): whether every want was answered.
+/// waits), the owner copying at most `step` bytes a request (the replaying shard's [`text_bytes_a_step`]; goal 93,
+/// main's ruling of 2026-11-25, the fetch's rule for a replay's base asks too): what it asked of the owner, all its wants
+/// together; none where a want went unanswered.
 pub(crate) async fn answer_wants_over(
   disk: &slates_store::owner::StoreHandle,
   repository: u128,
   wants: &mut dyn slates_hg::render::StoreWants,
-) -> bool {
+  step: u64,
+) -> Option<TextAsks> {
+  let mut asked = TextAsks::default();
   while let Some(want) = wants.wants().cloned() {
-    if answer_one(disk, repository, want, wants).await.is_none() {
-      return false;
-    }
+    let (_, asks) = answer_one(disk, repository, (want, step), wants)
+      .await
+      .ok()?;
+    asked.requests = asked.requests.saturating_add(asks.requests);
+    asked.most_copied = asked.most_copied.max(asks.most_copied);
   }
-  true
+  Some(asked)
 }
 
-/// Answers one `want` of `repository` from `disk` into `wants`: the whole texts it gave (zero for any other want), or
-/// none where the store refused or was gone.
-async fn answer_one(
+/// Answers one `want` of `repository` from `disk` into `wants`, the owner copying at most `step` bytes a request: the
+/// whole texts it gave (zero for any other want) and what it asked of the owner, or none where the store refused or
+/// was gone.
+async fn answer_one<W: slates_hg::render::StoreWants + ?Sized>(
   disk: &slates_store::owner::StoreHandle,
   repository: u128,
-  want: slates_hg::render::Want,
-  wants: &mut dyn slates_hg::render::StoreWants,
-) -> Option<u64> {
+  (want, step): (slates_hg::render::Want, u64),
+  wants: &mut W,
+) -> Result<(u64, TextAsks), StoreUnanswered> {
   use slates_hg::render::{StoredPlace, StoredRevision, Want};
   match want {
     Want::Rows { logs } => {
@@ -254,7 +526,10 @@ async fn answer_one(
           )
         })
         .collect();
-      let found = disk.texts_by_tool(repository, asked).await.ok()?;
+      let found = disk
+        .texts_by_tool(repository, asked)
+        .await
+        .map_err(StoreUnanswered::Owner)?;
       wants.give_rows(
         found
           .into_iter()
@@ -269,6 +544,7 @@ async fn answer_one(
                     payload: row.place.payload,
                     offset: row.place.offset,
                     len: row.place.len,
+                    chunk: row.form == slates_store::texts::Form::Chunk,
                   },
                 })
               })
@@ -276,7 +552,7 @@ async fn answer_one(
           })
           .collect(),
       );
-      Some(0)
+      Ok((0, TextAsks::default()))
     }
     Want::Chunks { places } => {
       let asked = places
@@ -287,21 +563,23 @@ async fn answer_one(
           len: place.len,
         })
         .collect();
-      let chunks = disk.places(asked).await.ok()?;
+      let chunks = disk.places(asked).await.map_err(StoreUnanswered::Owner)?;
       wants.give_chunks(chunks);
-      Some(0)
+      Ok((0, TextAsks::default()))
     }
-    Want::Texts { texts, most } => match texts_made(disk, repository, &texts, most).await? {
-      MadeTexts::Past => {
-        wants.texts_past();
-        Some(0)
+    Want::Texts { texts, most } => {
+      match texts_made(disk, repository, &texts, (most, step)).await? {
+        (MadeTexts::Past, asks) => {
+          wants.texts_past();
+          Ok((0, asks))
+        }
+        (MadeTexts::Made(made), asks) => {
+          let whole = u64::try_from(made.len()).unwrap_or(u64::MAX);
+          wants.give_texts(made);
+          Ok((whole, asks))
+        }
       }
-      MadeTexts::Made(made) => {
-        let whole = u64::try_from(made.len()).unwrap_or(u64::MAX);
-        wants.give_texts(made);
-        Some(whole)
-      }
-    },
+    }
   }
 }
 
@@ -314,36 +592,100 @@ pub(crate) enum MadeTexts {
   Past,
 }
 
-/// The full texts `texts` (each by its identity) of `repository`, made by the store's owner from their chains and read
-/// a piece at a time to their end (`StoreHandle::text`, empty at a text's end; A-767 C1: a pull's revision sent whole,
-/// a lookup's `.hgtags`), together at most `most` bytes: past them the reading stops, so a hostile or huge text is
-/// never held whole ([`MadeTexts::Past`]). None where the store keeps no such text.
+/// What a [`texts_made`] read asked of the store's owner: its requests, and the most bytes one of them copied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextAsks {
+  /// The requests made of the owner.
+  pub(crate) requests: u64,
+  /// The most bytes one request's answer copied.
+  pub(crate) most_copied: u64,
+}
+
+impl TextAsks {
+  /// One request more, whose answer copied `bytes`.
+  fn asked(&mut self, bytes: u64) {
+    self.requests = self.requests.saturating_add(1);
+    self.most_copied = self.most_copied.max(bytes);
+  }
+}
+
+/// The full texts `texts` (each by its identity) of `repository`, made by the store's owner from their chains (A-767
+/// C1: a fetch's let-go changelog and manifest texts, a pull's revision sent whole, a lookup's `.hgtags`), together at
+/// most `most` bytes: past them the reading stops, so a hostile or huge text is never held whole ([`MadeTexts::Past`]).
+/// The owner copies at most `step` bytes a request (a step's copy budget, [`text_bytes_a_step`]; goal 93, main's ruling
+/// of 2026-11-25). What it asked, beside them; refused where the store's owner refused, or keeps no such text
+/// ([`StoreUnanswered`]).
 pub(crate) async fn texts_made(
   disk: &slates_store::owner::StoreHandle,
   repository: u128,
   texts: &[[u8; 32]],
-  most: u64,
-) -> Option<MadeTexts> {
+  (most, step): (u64, u64),
+) -> Result<(MadeTexts, TextAsks), StoreUnanswered> {
+  let step = step.max(1);
+  let mut asks = TextAsks::default();
+  if most <= step {
+    // The want within one step (a fetch's batch, `LogTexts::ask_batch`, holds a step's bytes): one request of the
+    // store's owner for all of it (goal 93: a request a text and a piece before, over 100,000 trips to the owner for hg's
+    // 57k clone), counted ([`TEXT_REQUESTS`]).
+    let made = match disk
+      .texts(repository, texts.to_vec(), most)
+      .await
+      .map_err(StoreUnanswered::Owner)?
+    {
+      slates_store::owner::MadeTexts::Made(made) => made,
+      slates_store::owner::MadeTexts::Past => {
+        asks.asked(0);
+        return Ok((MadeTexts::Past, asks));
+      }
+      slates_store::owner::MadeTexts::Missing => return Err(StoreUnanswered::Missing),
+    };
+    let copied = made
+      .iter()
+      .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX))
+      .fold(0, u64::saturating_add);
+    asks.asked(copied);
+    return Ok((MadeTexts::Made(made), asks));
+  }
+  // Past a step: each text copied a step's slice a request, to its end (an empty slice, or one short of the step), each
+  // slice appended by the owner to the text's own buffer, handed to it and back a request (goal 93, main's churn ruling
+  // of 2026-11-25: each slice a buffer of its own, copied again into the text, 6.2 GB of hg's 57k clone).
   let mut made = Vec::new();
-  made.try_reserve_exact(texts.len()).ok()?;
+  made
+    .try_reserve_exact(texts.len())
+    .map_err(|_| StoreUnanswered::Unsized)?;
   let mut total = 0_u64;
   for identity in texts {
     let mut text = Vec::new();
     loop {
-      let at = u64::try_from(text.len()).ok()?;
-      let piece = disk.text(repository, *identity, at).await.ok()??;
-      if piece.is_empty() {
+      let at = u64::try_from(text.len()).map_err(|_| StoreUnanswered::Unsized)?;
+      text = disk
+        .text_slice_into(repository, *identity, (at, step), text)
+        .await
+        .map_err(StoreUnanswered::Owner)?
+        .ok_or(StoreUnanswered::Missing)?;
+      let len = u64::try_from(text.len())
+        .map_err(|_| StoreUnanswered::Unsized)?
+        .saturating_sub(at);
+      asks.asked(len);
+      total = total.saturating_add(len);
+      if total > most {
+        return Ok((MadeTexts::Past, asks));
+      }
+      if len < step {
         break;
       }
-      total = total.saturating_add(u64::try_from(piece.len()).ok()?);
-      if total > most {
-        return Some(MadeTexts::Past);
-      }
-      text.extend_from_slice(&piece);
     }
     made.push(text);
   }
-  Some(MadeTexts::Made(made))
+  Ok((MadeTexts::Made(made), asks))
+}
+
+/// The most bytes of texts one want of a fetch over the shard's view asks the store's owner to make and copy at once
+/// (`slates_hg::serve::getbundle::Store::text_bytes_a_step`; goal 93, main's ruling of 2026-11-25): the copy budget of
+/// one step on the calling shard, `copy_slice_bytes` (the machine's measured memcpy rate over the copy share of its
+/// step quantum; 94,797 B on main's bench), one byte at least.
+pub(crate) fn text_bytes_a_step(state: &ShardState) -> u64 {
+  state.config.copy_slice_bytes().max(1)
 }
 
 /// [`held`], for the tests.
@@ -524,14 +866,45 @@ pub(crate) fn lend_held_in<R>(
       .iter()
       .find(|fork| fork.stamp == stamp)?;
     let read = generation.register.state();
-    let view = Indexed::new(&fork.index, content, read, room).ok()?;
-    Some(step(&view, room))
+    let view = Indexed::new(&fork.index, content, read, (text_bytes_a_step(state), room)).ok()?;
+    let stepped = step(&view, room);
+    Some((stepped, view.lends()))
   });
-  if made.is_none() {
+  let Some((made, lends)) = made else {
     crate::fleet::count_refusal_in(state, UNMADE);
+    return None;
+  };
+  if lends.rebuilt > 0 {
+    state.count(MANIFESTS_REBUILT, lends.rebuilt);
   }
-  made
+  Some(made)
 }
+
+/// Counter: the manifests a fetch's walk sent at hand as the delta their rows keep on the one it sent before
+/// (`slates_hg::serve::getbundle::ManifestPaths`; main's ruling of 2026-11-25). Format: a counter name in the status
+/// report.
+pub(crate) const MANIFEST_AT_HAND_DELTA: &str = "vcs_store.hg_fetch_manifest_at_hand_delta";
+/// Counter: the manifests sent at hand whole (lent, or rebuilt from their chains). Format: a counter name in the status
+/// report.
+pub(crate) const MANIFEST_AT_HAND_WHOLE: &str = "vcs_store.hg_fetch_manifest_at_hand_whole";
+/// Counter: the manifests let go sent as the delta the changeset store keeps on the one sent before: no text made.
+/// Format: a counter name in the status report.
+pub(crate) const MANIFEST_STORED_DELTA: &str = "vcs_store.hg_fetch_manifest_stored_delta";
+/// Counter: the manifests let go sent as the delta the changeset store keeps on a parent sent earlier in the
+/// changegroup (a merge's p1, the client's own base; main's ruling of 2026-11-25, the rule's exact form). Format: a counter
+/// name in the status report.
+pub(crate) const MANIFEST_STORED_PARENT_DELTA: &str =
+  "vcs_store.hg_fetch_manifest_stored_parent_delta";
+/// Counter: the manifests let go sent as the whole the changeset store keeps. Format: a counter name in the status report.
+pub(crate) const MANIFEST_STORED_WHOLE: &str = "vcs_store.hg_fetch_manifest_stored_whole";
+/// Counter: the manifests let go sent whole from a text the store made, their stored delta resting on another manifest.
+/// Format: a counter name in the status report.
+pub(crate) const MANIFEST_STORED_FALLBACK: &str = "vcs_store.hg_fetch_manifest_stored_fallback";
+
+/// Counter: the manifests a fetch's streamed answer sent whole, rebuilt from their chains where it could not send the
+/// delta its row keeps (`slates_hg::serve::indexed::Lends::rebuilt`; main's churn at fed0b8164: `object_text` under
+/// `revision_text`, 30.7% of a 57k clone's 40.89 GB). Format: a counter name in the status report.
+pub(crate) const MANIFESTS_REBUILT: &str = "vcs_store.hg_fetch_manifests_rebuilt";
 
 /// Whether repository `id`'s Mercurial store is held here with no import filling it.
 fn held(state: &ShardState, id: RepositoryId) -> bool {
@@ -603,7 +976,13 @@ pub(crate) fn with_view<R>(
   let (content, store) = shard.vcs_stores.mercurial_ref(id)?;
   let register = register_of(shard, id, room).ok()?;
   let read = register.state();
-  let view = Indexed::new(&store.index, content, read, room).ok()?;
+  let view = Indexed::new(
+    &store.index,
+    content,
+    read,
+    (text_bytes_a_step(shard), room),
+  )
+  .ok()?;
   Some(step(&view, IndexHeld::new(&store.index, content), room))
 }
 
@@ -620,7 +999,13 @@ pub(crate) fn with_view_over<R>(
   let (content, store) = shard.vcs_stores.mercurial_ref(id)?;
   let register = register_of(shard, id, room).ok()?;
   let read = register.state();
-  let view = Indexed::new(&store.index, content, read, room).ok()?;
+  let view = Indexed::new(
+    &store.index,
+    content,
+    read,
+    (text_bytes_a_step(shard), room),
+  )
+  .ok()?;
   let held = IndexHeld::new(over.unwrap_or(&store.index), content);
   Some(step(&view, held, content, room))
 }

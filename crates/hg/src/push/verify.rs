@@ -82,6 +82,17 @@ pub trait Held {
   fn changeset_text(&self, node: &Node) -> Option<Cow<'_, [u8]>>;
   /// The text of the manifest `node`, if the manifest log holds it.
   fn manifest_text(&self, node: &Node) -> Option<Cow<'_, [u8]>>;
+  /// Whether the changelog holds the changeset `node`, its text at hand or not (goal 93, C1 (1): the changelog's texts
+  /// let go once landed): a reader finding no text of one it holds waits while its owner reads it from the node's
+  /// changeset store ([`crate::push::tree::LayoutRefusal::NotAtHand`]). By default, where it gives its text.
+  fn holds_changeset(&self, node: &Node) -> bool {
+    self.changeset_text(node).is_some()
+  }
+  /// Whether the manifest log holds the manifest `node`, its text at hand or not, as [`Held::holds_changeset`] tells a
+  /// changeset.
+  fn holds_manifest(&self, node: &Node) -> bool {
+    self.manifest_text(node).is_some()
+  }
   /// The text (its metadata block, then its bytes) of the revision `node` of `path`'s file log, if it holds it.
   fn file_text(&self, path: &[u8], node: &Node) -> Option<Cow<'_, [u8]>>;
   /// The names of the revision `node` of `path`'s file log, if it holds it: its metadata block's and its bytes'
@@ -91,6 +102,11 @@ pub trait Held {
     let text = self.file_text(path, node)?;
     FileNames::of(&text)
   }
+  /// Whether each file revision's bytes are an object of their own in the node's content store, named by their identity
+  /// ([`FileNames::bytes`]), so a push's work may name a file for them rather than carry them (A-887). Every holder
+  /// states it (no default): one with no content store behind it (a test's texts in memory) has nothing a name could be
+  /// read back from.
+  fn stores_bytes(&self) -> bool;
   /// The length of the revision `node` of `path`'s file log's bytes (its text past its metadata block), if the log
   /// holds it. By default told from its text; a store keeping its rows tells it unread, so a revision whose text is not
   /// at hand (let go to the node's changeset store, A-767 C1) still has its length.
@@ -98,12 +114,6 @@ pub trait Held {
     let text = self.file_text(path, node)?;
     let split = crate::filerev::split(&text).ok()?;
     Some(crate::read::to_u64(split.bytes.len()))
-  }
-  /// Whether this store keeps file revisions without a metadata block in the shared content plane
-  /// under their plain BLAKE3 identity (`file_names().bytes`), so a push's work can name them
-  /// whole (A-760) instead of carrying their bytes inline. False by default for synthetic stores.
-  fn stores_named_files(&self) -> bool {
-    false
   }
 }
 

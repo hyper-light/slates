@@ -63,6 +63,250 @@ fn patience_ns() -> u64 {
   PATIENCE_NS.saturating_mul(crate::test_lane::slowdown())
 }
 
+/// Derived: how long a client's read waits for a byte before it asks whether the daemon serving it still steps (main
+/// 01a20182's ruling of 2026-11-25 on `daemon_edge.rs:418`: a push's answer has no deadline of its own, and stock git
+/// waits as long as its server works): one liveness window, the watchdog's own judgement of a shard stuck.
+const STALL_LOOK: Duration = Duration::from_nanos(crate::daemon::LIVENESS_BUDGET_NS);
+/// Derived: how long a stalled read waits between two looks at the daemon's steps: the heartbeat, the cadence the
+/// watchdog itself looks at its shards in (`daemon::HEARTBEAT_NS`).
+const STALL_BEAT: Duration = Duration::from_nanos(crate::daemon::HEARTBEAT_NS);
+
+/// The shards serving each edge port's daemon in this test process: registered as [`daemon_configured`] starts one,
+/// read by a client's stalled read ([`edge_steps`]).
+#[allow(clippy::disallowed_types)] // D-8's test-harness exception: two owners, the test thread that starts a daemon and any client thread that reads its edge.
+static EDGE_SHARDS: std::sync::Mutex<std::collections::BTreeMap<u16, Vec<u16>>> =
+  std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The steps the shards of the daemon serving `port` have run, summed (`slates_rt::registry`'s pulse, read on any
+/// thread): none for a port no daemon of this process registered.
+fn edge_steps(port: u16) -> Option<u64> {
+  let shards = EDGE_SHARDS.lock().ok()?.get(&port).cloned()?;
+  Some(
+    shards
+      .iter()
+      .filter_map(|shard| slates_rt::registry::with_entry(*shard, |entry| entry.pulse.steps()))
+      .sum(),
+  )
+}
+
+/// A client's socket that waits for its answer as long as the daemon serving it works (main 01a20182's ruling of
+/// 2026-11-25, CLAUDE.md's liveness pattern: a liveness question asked on a cold path only). Each read waits
+/// [`STALL_LOOK`] for a byte; only when one passes with none does it look at the daemon's steps (`steps`), wait a beat
+/// ([`STALL_BEAT`]) and look again: stepped, it reads on; not, it gives up, typed `TimedOut`, naming how long it waited
+/// and the steps it saw. A fixed patience gave up on a working daemon under load (main's join A/B, load 52 to 99: "the
+/// answer ended inside a line (WouldBlock)" in both arms).
+struct PatientSocket<P> {
+  /// The connection.
+  socket: ClientStream,
+  /// The daemon's steps now; none where it cannot be asked.
+  steps: P,
+  /// How long a look and a beat last.
+  look: (Duration, Duration),
+  /// How far past their length its waits woke, summed (each look's read and each beat's park, timed on the reading
+  /// thread as it waited): what a loaded host's scheduler added, which a bound on the give-up allows for.
+  overrun: Duration,
+}
+
+impl<P: FnMut() -> Option<u64>> PatientSocket<P> {
+  /// `socket` read patiently, the daemon's steps asked of `steps`, each read waiting `look` before it asks and `beat`
+  /// between its two looks.
+  fn new(socket: ClientStream, steps: P, (look, beat): (Duration, Duration)) -> Self {
+    socket.set_read_timeout(Some(look)).expect("a read timeout");
+    PatientSocket {
+      socket,
+      steps,
+      look: (look, beat),
+      overrun: Duration::ZERO,
+    }
+  }
+}
+
+impl<P: FnMut() -> Option<u64>> Read for PatientSocket<P> {
+  fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    let began = std::time::Instant::now();
+    loop {
+      let asked = std::time::Instant::now();
+      match self.socket.read(buf) {
+        Err(error)
+          if matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+          ) =>
+        {
+          let late = asked.elapsed().saturating_sub(self.look.0);
+          self.overrun = self.overrun.saturating_add(late);
+          let before = (self.steps)();
+          let parked = std::time::Instant::now();
+          std::thread::park_timeout(self.look.1);
+          let late = parked.elapsed().saturating_sub(self.look.1);
+          self.overrun = self.overrun.saturating_add(late);
+          let after = (self.steps)();
+          if before.is_some() && after != before {
+            continue;
+          }
+          return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+              "no byte for {:?} and the daemon made no step over a beat ({:?}): its shards at {after:?} steps",
+              began.elapsed(),
+              self.look.1
+            ),
+          ));
+        }
+        other => return other,
+      }
+    }
+  }
+}
+
+impl<P> Write for PatientSocket<P> {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    self.socket.write(buf)
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    self.socket.flush()
+  }
+}
+
+/// Shape: the look and the beat [`PatientSocket`]'s own tests use: a tenth of [`STALL_LOOK`] and of [`STALL_BEAT`], so
+/// they run in a second; what they pin is the order of events, not the lengths.
+const TEST_LOOK: (Duration, Duration) = (
+  Duration::from_nanos(crate::daemon::LIVENESS_BUDGET_NS / 10),
+  Duration::from_nanos(crate::daemon::HEARTBEAT_NS / 10),
+);
+
+/// Parks this thread until `ending` has passed (a park may wake early, so it parks again until then).
+fn parked_until(ending: std::time::Instant) {
+  while std::time::Instant::now() < ending {
+    std::thread::park_timeout(ending.saturating_duration_since(std::time::Instant::now()));
+  }
+}
+
+/// A loopback listener that takes one connection and, `delay` after, writes `answer` (none: writes nothing) and holds
+/// the connection a further `delay`: its port, and its thread.
+fn answering_after(
+  delay: Duration,
+  answer: Option<&'static [u8]>,
+) -> (u16, std::thread::JoinHandle<()>) {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+  let port = listener.local_addr().expect("its address").port();
+  let serving = std::thread::spawn(move || {
+    let (mut taken, _) = listener.accept().expect("the connection");
+    parked_until(std::time::Instant::now() + delay);
+    if let Some(answer) = answer {
+      taken.write_all(answer).expect("the answer written");
+    }
+    parked_until(std::time::Instant::now() + delay);
+  });
+  (port, serving)
+}
+
+/// Main 01a20182's ruling of 2026-11-25 (`daemon_edge.rs:418`: a client gave up on a working daemon at a fixed patience
+/// under load, in both arms of the join A/B). Do: from a loopback listener answering only three looks after it takes the
+/// connection, read a line once through a socket of a fixed patience of one look, as the edge's clients read before,
+/// and once through a [`PatientSocket`] whose daemon steps at every look. Expect: the fixed patience gives up, nothing
+/// read; the patient read answered.
+#[test]
+fn a_patient_read_waits_for_an_answer_while_its_daemon_steps() {
+  let (look, _) = TEST_LOOK;
+  let (port, serving) = answering_after(3 * look, Some(b"answered\n"));
+  let mut fixed =
+    ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).expect("connected");
+  fixed.set_read_timeout(Some(look)).expect("a read timeout");
+  let gave_up = fixed.read(&mut [0u8; 16]);
+  drop(fixed);
+  serving.join().expect("the listener's thread");
+  assert!(
+    gave_up.as_ref().is_err_and(|error| matches!(
+      error.kind(),
+      std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )),
+    "a fixed patience gave up: {gave_up:?}"
+  );
+  let (port, serving) = answering_after(3 * look, Some(b"answered\n"));
+  let socket =
+    ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).expect("connected");
+  let mut stepped = 0u64;
+  let mut patient = PatientSocket::new(
+    socket,
+    move || {
+      stepped += 1;
+      Some(stepped)
+    },
+    TEST_LOOK,
+  );
+  assert_eq!(line_of(&mut patient), b"answered\n");
+  serving.join().expect("the listener's thread");
+}
+
+/// The same ruling's other half. Do: from a loopback listener that never answers, read through a [`PatientSocket`]
+/// whose daemon makes no step, once as the host wakes it and once with its look's wait woken twelve beats late (its
+/// socket's timeout set past the look, as a loaded host's scheduler wakes a thread late: main's reading of w-hg's gate
+/// at load 56 to 62, given up after 221.76 ms against a look of 100 ms and a beat of 10 ms). Expect: each given up
+/// typed (`TimedOut`, naming the steps it saw), after one look and one beat (the daemon's steps asked twice, before
+/// and after the beat), never before the look, and within [`gave_up_within`]'s bound, which allows the overrun its
+/// waits measured. Red before the overrun was allowed: the late one past two looks and a beat.
+#[test]
+fn a_patient_read_gives_up_on_a_daemon_that_makes_no_step() {
+  let (look, beat) = TEST_LOOK;
+  for late in [Duration::ZERO, 12 * beat] {
+    let (port, serving) = answering_after(4 * look + late, None);
+    let socket =
+      ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).expect("connected");
+    let mut asked = 0u32;
+    let mut patient = PatientSocket::new(
+      socket,
+      || {
+        asked = asked.saturating_add(1);
+        Some(7)
+      },
+      TEST_LOOK,
+    );
+    patient
+      .socket
+      .set_read_timeout(Some(look + late))
+      .expect("a read timeout");
+    let began = std::time::Instant::now();
+    let read = patient.read(&mut [0u8; 16]);
+    let waited = began.elapsed();
+    let overrun = patient.overrun;
+    drop(patient);
+    serving.join().expect("the listener's thread");
+    let error = read.expect_err("given up");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert!(error.to_string().contains("Some(7) steps"), "{error}");
+    assert_eq!(asked, 2, "one look and one beat, then given up");
+    gave_up_within(waited, overrun);
+  }
+}
+
+/// Asserts a patient read that gave up after `waited`, its waits woken `overrun` past their lengths in all, waited at
+/// least a look ([`TEST_LOOK`]) and less than two looks and a beat past what its host's scheduler added.
+fn gave_up_within(waited: Duration, overrun: Duration) {
+  let (look, beat) = TEST_LOOK;
+  assert!(
+    waited >= look,
+    "given up after {waited:?}, before a look {look:?}"
+  );
+  assert!(
+    waited < 2 * look + beat + overrun,
+    "given up after {waited:?}, a look {look:?}, a beat {beat:?} and its waits {overrun:?} late"
+  );
+}
+
+/// A client's socket to the edge on `port`, read patiently ([`PatientSocket`]).
+type EdgeSocket = PatientSocket<Box<dyn FnMut() -> Option<u64> + Send>>;
+
+/// [`PatientSocket`] over `socket`, a connection to the edge on `port` of a daemon [`daemon_configured`] started.
+fn patient(socket: ClientStream, port: u16) -> EdgeSocket {
+  PatientSocket::new(
+    socket,
+    Box::new(move || edge_steps(port)),
+    (STALL_LOOK, STALL_BEAT),
+  )
+}
+
 /// The repository's owner, the principal of the human's channel that created it.
 fn owner() -> Principal {
   Principal::Uid {
@@ -117,6 +361,9 @@ fn daemon_configured(
   daemon
     .bootstrap(true)
     .expect("the daemon creates its initial group");
+  if let (Some(port), Ok(mut ports)) = (daemon.vcs_http_port(), EDGE_SHARDS.lock()) {
+    ports.insert(port, daemon.shards().iter().map(|shard| shard.0).collect());
+  }
   (daemon, instance)
 }
 
@@ -195,17 +442,31 @@ fn enroll(daemon: &Daemon, token: &str, uid: u32, expires_ns: Option<u64>) {
 fn tls_client(
   port: u16,
   certificate: &CertificateDer<'static>,
-) -> StreamOwned<ClientConnection, ClientStream> {
-  tls_client_within(port, certificate, Duration::from_nanos(patience_ns()))
+) -> StreamOwned<ClientConnection, EdgeSocket> {
+  let (connection, socket) = tls_connection(port, certificate);
+  StreamOwned::new(connection, patient(socket, port))
 }
 
-/// [`tls_client`], its reads waiting at most `patience` for an answer.
-#[allow(clippy::disallowed_types)] // rustls takes its configuration and provider as `Arc` by signature (D-8's test-harness exception).
+/// [`tls_client`], its reads waiting at most `patience` for an answer, however the daemon steps: a test that asks
+/// whether an answer comes within a bound of its own.
 fn tls_client_within(
   port: u16,
   certificate: &CertificateDer<'static>,
   patience: Duration,
 ) -> StreamOwned<ClientConnection, ClientStream> {
+  let (connection, socket) = tls_connection(port, certificate);
+  socket
+    .set_read_timeout(Some(patience))
+    .expect("a read timeout");
+  StreamOwned::new(connection, socket)
+}
+
+/// A TLS client's connection trusting `certificate`, and its socket to the edge on `port`.
+#[allow(clippy::disallowed_types)] // rustls takes its configuration and provider as `Arc` by signature (D-8's test-harness exception).
+fn tls_connection(
+  port: u16,
+  certificate: &CertificateDer<'static>,
+) -> (ClientConnection, ClientStream) {
   let mut roots = RootCertStore::empty();
   roots
     .add(certificate.clone())
@@ -223,10 +484,7 @@ fn tls_client_within(
   .expect("a client connection");
   let socket = ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
     .expect("the edge's listener takes the connection");
-  socket
-    .set_read_timeout(Some(patience))
-    .expect("a read timeout");
-  StreamOwned::new(connection, socket)
+  (connection, socket)
 }
 
 /// The status of the answer to `GET target` with `fields`, on a new TLS connection to the edge on `port`.
@@ -606,6 +864,27 @@ fn advertised(edge: (u16, &CertificateDer<'static>), name: &str) -> (u16, Vec<u8
   exchange(port, certificate, request.as_bytes())
 }
 
+/// Goal 93 (main's ruling of 2026-11-24 00:44): an hg reply answered whole, judged by its body as well as its status:
+/// Mercurial answers a refused push or fetch `200` with an abort part in its bundle (`ERROR:ABORT`, its words after
+/// it), so a status alone hid `push refused: Index(Unread { rev: 5 })` (C1 (1)'s red).
+fn assert_hg_answered(reply: &(u16, String, Vec<u8>)) {
+  let body = String::from_utf8_lossy(&reply.2);
+  assert_eq!(reply.0, 200, "{body}");
+  assert!(
+    !body.contains("ERROR:ABORT"),
+    "answered with an abort: {body}"
+  );
+}
+
+/// Goal 93 (main's ruling of 2026-11-24 00:44): a git push accepted, judged by its report as well as its status: a
+/// refused ref is reported `ng` in a `200` answer, so a status alone cannot tell it.
+fn assert_git_pushed(reply: &(u16, Vec<u8>)) {
+  let report = String::from_utf8_lossy(&reply.1);
+  assert_eq!(reply.0, 200, "{report}");
+  assert!(report.contains("unpack ok"), "unpacked: {report}");
+  assert!(!report.contains("ng refs/"), "every ref taken: {report}");
+}
+
 /// `request` pushed to repository `name` by its owner as stock git posts it, with its length: the answer's status and
 /// body.
 fn pushed(edge: (u16, &CertificateDer<'static>), name: &str, request: &[u8]) -> (u16, Vec<u8>) {
@@ -928,7 +1207,7 @@ fn a_fetch_whose_let_go_window_the_store_never_answers_fails_cleanly_within_its_
   enroll(&daemon, OWNER_TOKEN, OWNER, None);
   let (request, commit) = large_create(1 << 20);
   let created = pushed((port, &certificate), &name, &request);
-  assert_eq!(created.0, 200, "{}", String::from_utf8_lossy(&created.1));
+  assert_git_pushed(&created);
   let (_, commands_end) = packets_from(&request, 0);
   let pack = request
     .get(commands_end..)
@@ -1048,6 +1327,99 @@ fn tagged_create() -> (Vec<u8>, ObjectId, Vec<ObjectId>) {
   (request, commit_id, tag_ids)
 }
 
+/// Precondition (a) of the landed let-go's lift (main's order of 2026-11-26; r18's push-tag-of-a-tag, fixed at
+/// 6eae9f8bb, its unit red at the edge owed: an earlier one never reached the miss, the inner tag read from what the
+/// repository's reads kept lately). Do: on a daemon with its edge, push as stock git posts it a commit of [`TAGS`]
+/// files and an annotated tag of it for each, each tag in a window of its own; let every window of the pushed pack go as
+/// a landed pack's let-go lets it go (its home told first, each window marked landed) and the repository go idle, what
+/// its reads keep lately given back (`git_encode::give_back_idle`); then push a tag of the first tag, its pack that tag
+/// alone. Expect: the second push `200` and `ok refs/tags/b`, the peel having read the inner tag from its let-go window
+/// brought back (`vcs_store.read_through.brought_back` moved). Red before 6eae9f8bb: declined "an object it names cannot
+/// be read", the peel's miss the ref's refusal.
+#[test]
+fn a_push_of_a_tag_of_a_tag_whose_inner_tags_window_was_let_go_brings_it_back_and_lands() {
+  use slates_git::object_name::Kind;
+  let (identity, certificate) = identity();
+  let daemon = daemon(identity);
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = name_on_the_repositorys_partition();
+  create(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let edge = (port, &certificate);
+  let (request, _, tags) = tagged_create();
+  assert_git_pushed(&pushed(edge, &name, &request));
+  let (_, commands_end) = packets_from(&request, 0);
+  let pack = request
+    .get(commands_end..)
+    .expect("the push's pack")
+    .to_vec();
+  let brought_before = let_go_pack_by_hand(&daemon, &pack);
+  let inner = *tags.first().expect("a tag");
+  let outer = format!(
+    "object {inner}\ntype tag\ntag b\ntagger A <a@example.com> 1700000001 +0000\n\na tag of a tag\n"
+  )
+  .into_bytes();
+  let outer_id = git_name(Kind::Tag, &outer);
+  let mut second = Vec::new();
+  let line = format!("{ZERO} {outer_id} refs/tags/b\0 report-status");
+  pktline::write(Packet::Data(line.as_bytes()), &mut second).expect("the command");
+  pktline::write(Packet::Flush, &mut second).expect("the flush");
+  second.extend_from_slice(&stored_pack(&[(Kind::Tag, &outer)]));
+  let tagged = pushed(edge, &name, &second);
+  let brought = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::read_through::BROUGHT_BACK,
+  );
+  daemon.stop();
+  let report = String::from_utf8_lossy(&tagged.1).into_owned();
+  assert_eq!(tagged.0, 200, "{report}");
+  assert!(
+    report.contains("ok refs/tags/b"),
+    "the tag of a tag landed: {report}"
+  );
+  assert!(
+    brought > brought_before,
+    "the inner tag's window brought back: {brought_before} -> {brought}"
+  );
+}
+
+/// Every window of `pack`, pushed to the repository on [`REPOSITORY`]'s partition, let go by hand as a landed pack's
+/// let-go lets it go (its home told first, each window marked landed), and every repository gone idle, what its reads
+/// keep lately given back (`git_encode::give_back_idle`): the windows brought back so far (`read_through.brought_back`).
+fn let_go_pack_by_hand(daemon: &Daemon, pack: &[u8]) -> u64 {
+  let window = crate::daemon::observe_at(daemon, REPOSITORY, |state| {
+    state
+      .vcs_stores
+      .content()
+      .map(slates_vcs::ContentStore::window)
+  })
+  .expect("the repository's content store");
+  let ids: Vec<slates_vcs::ContentId> =
+    pack.chunks(window).map(slates_vcs::ContentId::of).collect();
+  let pack_identity = slates_vcs::ContentId::of(pack);
+  crate::daemon::observe_at(daemon, REPOSITORY, move |state| {
+    crate::vcs_store::homes::landed_pack_here(state, pack_identity);
+    crate::vcs_store::within_budget(state, 0, |stores| {
+      let content = stores.content_mut().expect("the content store");
+      for id in &ids {
+        content.mark_landed(id);
+      }
+    });
+    for id in &ids {
+      let _ = crate::vcs_store::let_go_read(state, id);
+    }
+    for id in state.vcs_stores.git_repositories() {
+      crate::vcs_store::git_encode::give_back_idle(state, id);
+    }
+    state
+      .refusals
+      .get(crate::vcs_store::read_through::BROUGHT_BACK)
+      .copied()
+      .unwrap_or(0)
+  })
+}
+
 /// Goal 93 item 2b(a) (main 01a20182's r52, 2026-11-22: once git/git's push ended its landed pack was let go, and every
 /// fetch of it failed, ls-remote and clone alike, "aborting due to possible repository corruption on the remote side":
 /// the advertisement's tag peel read a window let go, `Unreadable`, where no read brings it back). Do: on a two-shard
@@ -1147,6 +1519,28 @@ fn a_push_of_annotated_tags_is_listed_and_fetched_whole_once_its_pack_is_landed(
   );
 }
 
+/// Shape: a `tree:<depth>` filter depth past every directory in the tree-read tests' histories (their files sit at
+/// depth 1 or 2), so the filter sends the complete pack while bypassing `Stage::Reached` (`!Filter::is_per_object`)
+/// and exercising the tree-opening walk (`OpenTree`, `TREE_DELTAS`, `TREE_BASES_INFLATED`, `READ_CACHE_HITS`).
+const PAST_THE_TREE: u64 = 5;
+
+/// A v2 `fetch` of `want` under `filter tree:<depth>` with `done` and no progress.
+fn fetch_under_depth(want: ObjectId, depth: u64) -> Vec<u8> {
+  let mut request = Vec::new();
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut request).expect("the command");
+  pktline::write(Packet::Delim, &mut request).expect("the delimiter");
+  for argument in [
+    format!("want {want}\n"),
+    format!("filter tree:{depth}\n"),
+    "no-progress\n".to_owned(),
+    "done\n".to_owned(),
+  ] {
+    pktline::write(Packet::Data(argument.as_bytes()), &mut request).expect("an argument");
+  }
+  pktline::write(Packet::Flush, &mut request).expect("the flush");
+  request
+}
+
 /// A v2 `fetch` of `want` with `done` and no progress, as `git clone` asks for a branch's commit.
 pub(crate) fn fetch_of(want: ObjectId) -> Vec<u8> {
   let mut request = Vec::new();
@@ -1195,6 +1589,14 @@ pub(crate) fn fetched_pack_after(answer: &[u8]) -> Vec<u8> {
 /// that its answer takes many turns.
 pub(crate) const KEPT_ALIVE_HISTORY: usize = 300;
 
+/// The step ceiling the keepalive tests hold their repository's shard to (A-783's `set_step_ceiling_ns`): none, so a
+/// paced step's ceiling is its quantum (a shard's ceiling is never below it), each step ending there as when someone
+/// waits. A lone step otherwise takes quanta to the daemon's 100 ms ceiling, and a choose of
+/// [`KEPT_ALIVE_HISTORY`] commits may end within the two steps that decide and write the `packfile` head, leaving no
+/// silent step for a keepalive (red 3 of 6 in parallel at load ~42).
+/// Derived: zero, below every quantum.
+pub(crate) const KEPT_ALIVE_CEILING_NS: u64 = 0;
+
 /// A-722's keepalive (the load-only edge tests: a long push's answer wrote nothing until its report, and the client's
 /// read gave up on the silence at a load of 56 to 67; git's receive-pack writes `0005\1` every `receive.keepAlive`
 /// while it processes a push under side-band-64k). Do: start a daemon whose keepalive interval is none; push a history
@@ -1232,7 +1634,7 @@ fn a_long_pushs_answer_is_kept_alive_with_gits_keepalive_until_its_report() {
 /// A-722's keepalive on the fetch (main's goal-93 piece, 2026-11-21: a fetch's answer wrote nothing from its
 /// `packfile` section's head until its pack's first packet while the pack's objects were chosen over many turns; git's
 /// upload-pack writes `0005\1` while `pack-objects` is silent, git 2.50.1's `create_pack_file`). Do: start a daemon
-/// whose keepalive interval is none; push a history of [`KEPT_ALIVE_HISTORY`] commits; fetch its last commit at
+/// whose keepalive interval is none, its repository's shard's steps held to one quantum ([`KEPT_ALIVE_CEILING_NS`]); push a history of [`KEPT_ALIVE_HISTORY`] commits; fetch its last commit at
 /// protocol v2 with `done`, as `git clone` asks. Expect: `200`; the `packfile` section's first packet git's keepalive
 /// (an empty band-1 packet), and the section's pack whole after the keepalives, every object pushed.
 /// Shape: how much of each of a fetch's first packets [`a_long_fetchs_answer_is_kept_alive_with_gits_keepalive_while_its_pack_is_chosen`]
@@ -1247,12 +1649,15 @@ fn a_long_fetchs_answer_is_kept_alive_with_gits_keepalive_while_its_pack_is_chos
   let name = name_on_the_repositorys_partition();
   create(&daemon, &name);
   enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  crate::daemon::observe_at(&daemon, REPOSITORY, |_| {
+    slates_rt::futures::set_step_ceiling_ns(KEPT_ALIVE_CEILING_NS)
+  });
   let edge = (port, &certificate);
   let (request, last) = long_history(KEPT_ALIVE_HISTORY);
   let created = pushed(edge, &name, &request);
   let fetched = uploaded(edge, &name, &fetch_of(last));
   daemon.stop();
-  assert_eq!(created.0, 200, "{}", String::from_utf8_lossy(&created.1));
+  assert_git_pushed(&created);
   assert_eq!(fetched.0, 200);
   let (lines, _) = packets_from(&fetched.1, 0);
   let opening: Vec<&[u8]> = lines
@@ -1292,7 +1697,7 @@ fn a_long_history_pushed_over_the_daemons_edge_is_fetched_whole_over_it() {
   let created = pushed(edge, &name, &request);
   let fetched = uploaded(edge, &name, &fetch_of(last));
   daemon.stop();
-  assert_eq!(created.0, 200, "{}", String::from_utf8_lossy(&created.1));
+  assert_git_pushed(&created);
   assert_eq!(fetched.0, 200);
   let (_, commands_end) = packets_from(&request, 0);
   let pushed_pack = request.get(commands_end..).expect("the push's pack");
@@ -1491,12 +1896,13 @@ fn create_hg_from_states(daemon: &Daemon, name: &str) {
       ),
       "the import did not end: {ended:?}"
     );
-    // A done import waits to land (A-687); landed, its index is the store's and the store is lent again.
-    assert_eq!(
-      crate::vcs_store::hg_import::land_imported(state, id),
-      Ok(())
-    );
   });
+  // A done import waits to land (A-687); landed from this thread, which waits, so the shard is never held through a
+  // segment's commit; landed, its index is the store's and the store is lent again.
+  assert_eq!(
+    crate::vcs_store::hg_import::land_imported_on(daemon, REPOSITORY, id),
+    Ok(())
+  );
 }
 
 /// The status and body of `GET /<name>?cmd=<command>` by the owner's bearer token, as stock hg asks a command.
@@ -2046,7 +2452,7 @@ fn a_mercurial_clone_larger_than_one_ring_region_is_answered_through_the_daemons
   let tip = crate::verbs::hex_of(&made[0].node);
   let cloned = hg_getbundle(edge, &name, &tip);
   daemon.stop();
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
+  assert_hg_answered(&pushed);
   assert_eq!(
     (cloned.0, cloned.1.as_str()),
     (200, "application/mercurial-0.2"),
@@ -2078,8 +2484,9 @@ fn a_mercurial_clone_larger_than_one_ring_region_is_answered_through_the_daemons
 /// A-745 (§4.17.1 "A fetch's answer"; found by use, w-interop: `clone --stream` of Mercurial's own history refused
 /// `PastAdmission`). Do: start a two-shard daemon whose edge serves loopback TLS, each request admitted one ring region;
 /// push one changeset whose one file is twice that room; then ask `stream_out` as `hg clone --stream` asks it. Expect
-/// `200` in `application/mercurial-0.1`, the answer `0` and its counts, and the file's revlog carrying its bytes whole:
-/// the revlogs sent a row at a time, never rendered whole within one request's room.
+/// `200` in `application/mercurial-0.1`, the answer `0` and its counts, and the file's revlog carrying its chunk whole,
+/// as 7.2 stores it (`slates_hg::revlog_chunk`: every byte odd, the text compresses, so one zstd frame): the revlogs
+/// sent a row at a time, never rendered whole within one request's room.
 #[test]
 fn a_mercurial_stream_clone_larger_than_one_ring_region_is_answered_through_the_daemons_edge() {
   let (identity, certificate) = identity();
@@ -2114,7 +2521,7 @@ fn a_mercurial_stream_clone_larger_than_one_ring_region_is_answered_through_the_
   );
   let streamed = typed_exchange(port, certificate, request.as_bytes());
   daemon.stop();
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
+  assert_hg_answered(&pushed);
   assert_eq!(
     (streamed.0, streamed.1.as_str()),
     (200, "application/mercurial-0.1"),
@@ -2126,12 +2533,209 @@ fn a_mercurial_stream_clone_larger_than_one_ring_region_is_answered_through_the_
     "{:?}",
     &streamed.2[..streamed.2.len().min(40)]
   );
+  let mut chunk = Vec::new();
+  slates_hg::revlog_chunk::chunk(large, slates_hg::revlog_chunk::Pass::Send, &mut chunk)
+    .expect("the file's chunk");
+  assert_eq!(chunk.first(), Some(&b'('), "a zstd frame");
   let found = streamed
     .2
     .windows(64)
-    .position(|window| window == &large[..64])
-    .expect("the file's bytes");
-  assert_eq!(streamed.2.get(found..found + large.len()), Some(large));
+    .position(|window| window == &chunk[..64])
+    .expect("the file's chunk");
+  assert_eq!(
+    streamed.2.get(found..found + chunk.len()),
+    Some(chunk.as_slice())
+  );
+}
+
+/// Goal 93, main's ruling (b) (content kept once, on arrival, as stock's revlog chunks). Do: through a two-shard daemon's
+/// edge, push one changeset whose file is twice a request's room and compresses (every byte odd); stream-clone it; clone
+/// it. Expect: the push's segment made into chunks as it landed, no step compressing past the copy slice it was given;
+/// the stream sending the file's chunk byte for byte with nothing compressed again (its count and send passes' zstd at
+/// zero), its copy counted (`vcs_store.hg_stream_send_kept_bytes` at least the chunk's length); the clone's
+/// changegroup carrying the file's bytes whole, its chunk decoded on the shard (non-vacuity: the decoded bytes at least
+/// the file's). Red before: the stream compressed every chunk twice, and nothing was chunked at arrival; and, for the
+/// copy's count, nothing counted a chunk sent as it lies (main's hg_interop round at b8ba82ad3 read the compress
+/// counters at zero and could not tell a copy from a count dropped).
+#[test]
+fn a_pushs_file_lands_as_a_chunk_the_stream_copies_and_the_clone_decodes() {
+  let (identity, certificate) = identity();
+  let (daemon, instance) = daemon_named(Some(identity));
+  let config = crate::DaemonConfig::derive(&crate::daemon::test_profile(), &instance, Some(SHARDS));
+  let room = super::bounds_of(&config).room;
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = hg_name_on_the_repositorys_partition();
+  create_empty_hg(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let edge = (port, &certificate);
+  let large: Vec<u8> = (0..usize::try_from(room * 2).expect("a size"))
+    .map(|at| b"abcdefgh"[at % 8] | 1)
+    .collect();
+  let large: &'static [u8] = Box::leak(large.into_boxed_slice());
+  let made = history_of(&[("large", "large", large, None, "default")]);
+  let pushed = hg_unbundle(edge, &name, &history_bundle(&made, &[0]));
+  let chunked = (
+    counted_on(
+      &daemon,
+      REPOSITORY,
+      crate::repository::hg_push::COMPRESS_PLAIN_BYTES,
+    ),
+    counted_on(
+      &daemon,
+      REPOSITORY,
+      crate::repository::hg_push::COMPRESS_BYTES_MOST,
+    ),
+    counted_on(
+      &daemon,
+      REPOSITORY,
+      crate::repository::hg_push::COMPRESS_PAST_BUDGET_MOST,
+    ),
+  );
+  let request = format!(
+    "GET /{name}?cmd=stream_out HTTP/1.1\r\nHost: localhost\r\nAccept: application/mercurial-0.1\r\n{}\r\n\r\n",
+    owner_bearer()
+  );
+  let streamed = typed_exchange(port, &certificate, request.as_bytes());
+  let recompressed = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::COMPRESS_COUNT_NS,
+  ) + counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::COMPRESS_SEND_NS,
+  );
+  let kept = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::STREAM_SEND_KEPT_BYTES,
+  );
+  let tip = crate::verbs::hex_of(&made[0].node);
+  let cloned = hg_getbundle(edge, &name, &tip);
+  let decoded = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::DECOMPRESS_PLAIN_BYTES,
+  );
+  daemon.stop();
+  assert_hg_answered(&pushed);
+  assert!(
+    chunked.0 >= large.len() as u64,
+    "the push's file made into a chunk: {chunked:?}"
+  );
+  assert!(
+    chunked.1 > 0 && chunked.2 == 0,
+    "steps of compression, none past the copy slice it was given: {chunked:?}"
+  );
+  let mut chunk = Vec::new();
+  slates_hg::revlog_chunk::chunk(large, slates_hg::revlog_chunk::Pass::Send, &mut chunk)
+    .expect("the file's chunk");
+  assert!(
+    streamed
+      .2
+      .windows(chunk.len().min(64))
+      .any(|window| window == &chunk[..64]),
+    "the stream carries the file's chunk"
+  );
+  assert_eq!(recompressed, 0, "the stream compressed nothing again");
+  assert!(
+    kept >= chunk.len() as u64,
+    "the stream copied the file's chunk as the store keeps it: {kept} bytes counted, the chunk {}",
+    chunk.len()
+  );
+  assert!(
+    decoded >= large.len() as u64,
+    "the clone decoded the file's chunk: {decoded}"
+  );
+  let stream = cloned
+    .2
+    .strip_prefix(b"\x04none")
+    .expect("an uncompressed answer");
+  assert!(
+    stream.windows(64).any(|window| window == &large[..64]),
+    "the clone carries the file's bytes"
+  );
+}
+
+/// Goal 93, main's ruling (b), its owed half (2026-11-25): an import's landings kept as stock's revlog chunks, as a push's
+/// segments are. Do: through a two-shard daemon's edge, import `fixtures/state`'s `states` repository and land it; clone
+/// its served head. Expect: the import's segments made into chunks as they landed (non-vacuity: plain bytes chunked); the
+/// clone answered, its file section decoding the imported chunks on the shard. Red before: an import's payload landed as
+/// the changegroup it cut, raw, so nothing was chunked and the clone decoded nothing.
+#[test]
+fn an_imports_files_land_as_chunks_the_clone_decodes() {
+  let (identity, certificate) = identity();
+  let (daemon, _) = daemon_named(Some(identity));
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = hg_name_on_the_repositorys_partition();
+  create_hg_from_states(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let chunked = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::repository::hg_push::COMPRESS_PLAIN_BYTES,
+  );
+  let head = STATES_SERVED_HEADS.trim_end();
+  let cloned = hg_getbundle((port, &certificate), &name, head);
+  let decoded = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::DECOMPRESS_PLAIN_BYTES,
+  );
+  daemon.stop();
+  assert!(chunked > 0, "the import's payloads made into chunks");
+  assert_eq!(cloned.0, 200, "the clone answered");
+  assert!(decoded > 0, "the clone decoded the imported chunks");
+}
+
+/// Main's hg leg at 608930048 (2026-11-25: a stream's turns about 100 ms apart, near the daemon's heartbeat; count the gap
+/// from a turn's yield to its next poll before changing what wakes it). Do: through a two-shard daemon's edge, push one
+/// changeset whose file is twice a request's room, then ask `stream_out`. Expect: the answer streamed in turns, each
+/// reply run's yield counted with its gap to the next poll (`vcs_http.reply_yields` at least the stream's turns,
+/// `reply_yield_gap_ns` and its most moved). Red before: the gap was counted at a request body run's yield, which a
+/// stream (a GET) never takes, so none was counted.
+#[test]
+fn a_streamed_answers_reply_runs_count_their_yield_to_the_next_poll() {
+  let (identity, certificate) = identity();
+  let (daemon, instance) = daemon_named(Some(identity));
+  let config = crate::DaemonConfig::derive(&crate::daemon::test_profile(), &instance, Some(SHARDS));
+  let room = super::bounds_of(&config).room;
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = hg_name_on_the_repositorys_partition();
+  create_empty_hg(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let large: Vec<u8> = (0..usize::try_from(room * 2).expect("a size"))
+    .map(|at| b"abcdefgh"[at % 8] | 1)
+    .collect();
+  let large: &'static [u8] = Box::leak(large.into_boxed_slice());
+  let made = history_of(&[("large", "large", large, None, "default")]);
+  let pushed = hg_unbundle((port, &certificate), &name, &history_bundle(&made, &[0]));
+  let counted = |kind| counted_on(&daemon, REPOSITORY, kind);
+  let before = (
+    counted(crate::vcs_http::REPLY_YIELDS),
+    counted(crate::vcs_store::hg_view::STREAM_TURNS),
+  );
+  let request = format!(
+    "GET /{name}?cmd=stream_out HTTP/1.1\r\nHost: localhost\r\nAccept: application/mercurial-0.1\r\n{}\r\n\r\n",
+    owner_bearer()
+  );
+  let streamed = typed_exchange(port, &certificate, request.as_bytes());
+  let yields = counted(crate::vcs_http::REPLY_YIELDS) - before.0;
+  let turns = counted(crate::vcs_store::hg_view::STREAM_TURNS) - before.1;
+  let gap = (
+    counted(crate::vcs_http::REPLY_YIELD_GAP_NS),
+    counted(crate::vcs_http::REPLY_YIELD_GAP_MOST_NS),
+  );
+  daemon.stop();
+  assert_hg_answered(&pushed);
+  assert_eq!(streamed.0, 200, "the stream answered");
+  assert!(turns > 0, "the stream took turns");
+  assert!(
+    yields >= turns,
+    "a yield counted for each reply run: {yields} yields, {turns} turns"
+  );
+  assert!(gap.0 > 0 && gap.1 > 0, "the gaps counted: {gap:?}");
+  println!("reply yields {yields} over {turns} turns, gaps {gap:?}");
 }
 
 /// The answer to a clone of Mercurial repository `name` at `head` by its owner, as stock hg 7.2 asks one over HTTP
@@ -2142,8 +2746,16 @@ fn hg_getbundle(
   name: &str,
   head: &str,
 ) -> (u16, String, Vec<u8>) {
+  hg_getbundle_over(edge, name, (&"0".repeat(40), head))
+}
+
+/// [`hg_getbundle`] over `common` (a pull's: the client holds it), for `heads` (`+` between several).
+fn hg_getbundle_over(
+  edge: (u16, &CertificateDer<'static>),
+  name: &str,
+  (common, head): (&str, &str),
+) -> (u16, String, Vec<u8>) {
   let (port, certificate) = edge;
-  let common = "0".repeat(40);
   let arguments = format!(
     "bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%252C03&cg=1&common={common}&heads={head}"
   );
@@ -2208,13 +2820,10 @@ fn reply_parts(stream: &[u8], outputs: bool) -> Vec<(Vec<u8>, PartParameters)> {
 }
 
 /// A plain connection to the edge on loopback `port`, its reads waiting [`patience_ns`].
-fn cleartext_client(port: u16) -> ClientStream {
+fn cleartext_client(port: u16) -> EdgeSocket {
   let socket = ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
     .expect("the edge's listener takes the connection");
-  socket
-    .set_read_timeout(Some(Duration::from_nanos(patience_ns())))
-    .expect("a read timeout");
-  socket
+  patient(socket, port)
 }
 
 /// The head and the body of the answer to `request`, sent whole on `stream`.
@@ -2852,6 +3461,74 @@ fn a_dav_proppatch_of_a_revision_changes_its_property_through_its_revprop_hooks(
   );
 }
 
+/// Main 01a20182's ruling of 2026-11-25 on A-622 (its 8a loop: a `post-revprop-change` whose first run was a few
+/// milliseconds taught a bound of about a liveness window, and its next run under load was killed past it, the PROPPATCH
+/// answered 500 "did not exit cleanly ... exitcode was 9"). Do: through a repository whose `post-revprop-change` records
+/// its input, fast the first time and sleeping [`SLOWER_SECOND_RUN_NS`] the second, PROPPATCH `!svn/rev/1`'s `svn:log`
+/// twice. Expect: both `207`, the second run's input recorded: a bound learned from one run holds no run, so the slower
+/// run ends by its own exit inside its client's patience. Red before: the second answered `500`, its hook killed.
+#[cfg(unix)]
+#[test]
+fn a_revprop_hook_slower_than_its_one_fast_run_is_not_killed() {
+  use slates_ipc::protocol::HookPointName;
+  let dir = crate::git_hooks::tests::ScratchDir::new();
+  let at = dir.path.display().to_string();
+  let seconds = SLOWER_SECOND_RUN_NS.div_ceil(1_000_000_000);
+  let post = crate::vcs_svn::tests::hook_script(
+    &dir.path,
+    "post-revprop-change",
+    &format!(
+      // A run with no arguments is `hook_script`'s own, in place, before any revision's: no run of the hook's.
+      "[ -n \"$1\" ] || exit 0\nif [ -e {at}/post.ran ]; then sleep {seconds}; fi\ntouch {at}/post.ran\n\
+       cat > {at}/post.in"
+    ),
+  );
+  let pre = crate::vcs_svn::tests::hook_script(&dir.path, "pre-revprop-change", "cat > /dev/null");
+  let (identity, certificate) = identity();
+  let daemon = daemon(identity);
+  let port = daemon.vcs_http_port().expect("the edge serves");
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let name = svn_name_on_the_repositorys_partition();
+  create_svn_hooked(
+    &daemon,
+    &name,
+    vec![
+      (HookPointName::SvnPreRevpropChange, pre),
+      (HookPointName::SvnPostRevpropChange, post),
+    ],
+  );
+  let (_, _, merged, _) = dav_commit((port, &certificate), &name, b"hello\n");
+  let revision = format!("/{name}/!svn/rev/1");
+  let patch = |body: Vec<u8>| {
+    dav(
+      (port, &certificate),
+      ("PROPPATCH", &revision),
+      &["Content-Type: text/xml"],
+      &body,
+    )
+  };
+  let first = patch(log_proppatch("an edit", None));
+  let second = patch(log_proppatch("a second edit", Some("an edit")));
+  daemon.stop();
+  #[allow(clippy::disallowed_methods)]
+  // test code: what the hook recorded in its own scratch directory
+  let recorded = std::fs::read_to_string(dir.path.join("post.in")).unwrap_or_default();
+  assert_eq!(
+    (merged, first.0, second.0),
+    (200, 207, 207),
+    "first: {}\nsecond: {}",
+    first.2,
+    second.2
+  );
+  assert_eq!(recorded, "an edit", "the second run's input, the old value");
+}
+
+/// Shape: how long [`a_revprop_hook_slower_than_its_one_fast_run_is_not_killed`]'s hook sleeps on its second run: past
+/// the bound one fast run would teach (its tail of a few milliseconds and a liveness window), two windows, and inside
+/// its client's patience ([`PATIENCE_NS`], ten).
+#[cfg(unix)]
+const SLOWER_SECOND_RUN_NS: u64 = 2 * crate::daemon::LIVENESS_BUDGET_NS;
+
 /// A-733 (`mod_dav_svn`'s LOCK runs pre-lock through `svn_repos_fs_lock`, its refusal "Failed to create new lock." with
 /// the hook's error, `lock.c`). Do: commit a file over DAV, then LOCK it as stock svn does, through a repository whose
 /// policy runs a pre-lock hook that writes to standard error and exits 1. Expect: the LOCK refused, its error in
@@ -2940,7 +3617,7 @@ fn a_partial_clones_lazy_fetch_of_many_blobs_is_answered_over_the_daemons_edge()
     .collect();
   let fetched = uploaded(edge, &name, &lazy_fetch_of(&blobs));
   daemon.stop();
-  assert_eq!(created.0, 200, "{}", String::from_utf8_lossy(&created.1));
+  assert_git_pushed(&created);
   let answer = String::from_utf8_lossy(
     fetched
       .1
@@ -3046,7 +3723,7 @@ fn a_shallow_clone_of_a_merge_heavy_history_is_deepened_over_the_daemons_edge() 
   let created = pushed(edge, &name, &request);
   let deepened = uploaded(edge, &name, &deepen_of(tip, 100));
   daemon.stop();
-  assert_eq!(created.0, 200, "{}", String::from_utf8_lossy(&created.1));
+  assert_git_pushed(&created);
   let answer = String::from_utf8_lossy(
     deepened
       .1
@@ -3136,7 +3813,7 @@ fn a_shallow_clone_deepened_by_one_unshallows_its_tip_over_the_daemons_edge() {
   let moved = pushed(edge, &name, &on_top);
   let deepened = uploaded(edge, &name, &stock_deepen_of(tip, 1));
   daemon.stop();
-  assert_eq!(created.0, 200, "{}", String::from_utf8_lossy(&created.1));
+  assert_git_pushed(&created);
   assert_eq!(moved.0, 200, "{}", String::from_utf8_lossy(&moved.1));
   let whole = String::from_utf8_lossy(&deepened.1).into_owned();
   let info = whole
@@ -3513,96 +4190,102 @@ pub(crate) fn whole_fetch_of(wants: &[ObjectId]) -> Vec<u8> {
 }
 
 /// The room the answer to `fetch` of repository `name` takes, answered whole on its shard in an unbounded room: what its
-/// walk's tables, its request and its pack's buffers are charged, bringing back any let-go pack windows as the edge does
-/// and yielding between turns so debug builds stay within the watchdog window.
-fn room_needed(daemon: &Daemon, name: &str, fetch: &[u8]) -> u64 {
+/// walk's tables, its request and its pack's buffers are charged; and the shard steps it took. It runs as a task of the
+/// repository's shard, bringing back any let-go pack windows as the edge does, one step its request's serve and then
+/// one step each write of its answer, yielding between them, as the edge's own answer runs: answered whole in one step,
+/// it held the shard past the watchdog's window under ThreadSanitizer's slowdown (main's TSan lane, run 45385055058:
+/// 23,056 ms of CPU against a 22,998 ms window, the lib run killed).
+fn room_needed(daemon: &Daemon, name: &str, fetch: &[u8]) -> (u64, u64) {
   use crate::vcs_http::git::upload::StoreLender as _;
   let (name, fetch) = (name.to_owned(), fetch.to_vec());
+  let measured = move || async move {
+    let id = crate::state::with_state(|state| {
+      state
+        .db
+        .partition()
+        .repositories()
+        .repository_named(&name)
+        .expect("the repository")
+        .id
+    })
+    .expect("on shard");
+    let mut lender = crate::vcs_store::upload::ShardStores;
+    let unbounded = u64::MAX >> 1;
+    let mut admission = slates_git::Admission::new(unbounded);
+    let mut answer = loop {
+      let made = crate::state::with_state(|state| {
+        crate::vcs_store::upload::lend_on(state, (id, Some(&owner())), |served, packs| {
+          slates_git::upload::serve_in_turns(
+            served,
+            slates_git::http::Version::V2,
+            slates_git::upload::Asked::Request(&fetch),
+            packs,
+            &mut admission,
+          )
+          .holding()
+        })
+        .expect("lent")
+      })
+      .expect("on shard");
+      if let Some(waited) = made.held_away() {
+        assert!(lender.bring_back(waited).await, "bring back let-go window");
+        admission = slates_git::Admission::new(unbounded);
+        continue;
+      }
+      break made;
+    };
+    let mut steps = 1u64;
+    let mut out = Vec::new();
+    loop {
+      slates_rt::futures::yield_now().await;
+      steps = steps.saturating_add(1);
+      let written = crate::state::with_state(|state| {
+        crate::vcs_store::upload::lend_on(state, (id, None), |served, packs| {
+          answer.write(
+            served,
+            packs,
+            &mut admission,
+            &mut out,
+            slates_git::pktline::MAX_LEN,
+          )
+        })
+        .expect("lent")
+      })
+      .expect("on shard");
+      if let Some(waited) = answer.held_away() {
+        assert!(lender.bring_back(waited).await, "bring back let-go window");
+        if !answer.resume_away() {
+          let skip = answer.written();
+          admission = slates_git::Admission::new(unbounded);
+          answer = crate::state::with_state(|state| {
+            crate::vcs_store::upload::lend_on(state, (id, Some(&owner())), |served, packs| {
+              slates_git::upload::serve_in_turns(
+                served,
+                slates_git::http::Version::V2,
+                slates_git::upload::Asked::Request(&fetch),
+                packs,
+                &mut admission,
+              )
+              .holding()
+              .skip_written(skip)
+            })
+            .expect("lent")
+          })
+          .expect("on shard");
+        }
+        continue;
+      }
+      if written != slates_git::upload::Written::More {
+        break;
+      }
+    }
+    (unbounded.saturating_sub(admission.left()), steps)
+  };
   crate::test_store::run_at(
     daemon,
     REPOSITORY,
-    move || async move {
-      let id = crate::state::with_state(|state| {
-        state
-          .db
-          .partition()
-          .repositories()
-          .repository_named(&name)
-          .expect("the repository")
-          .id
-      })
-      .expect("on shard");
-      let mut lender = crate::vcs_store::upload::ShardStores;
-      let unbounded = u64::MAX >> 1;
-      let mut admission = slates_git::Admission::new(unbounded);
-      let mut answer = loop {
-        let made = crate::state::with_state(|state| {
-          crate::vcs_store::upload::lend_on(state, (id, Some(&owner())), |served, packs| {
-            slates_git::upload::serve_in_turns(
-              served,
-              slates_git::http::Version::V2,
-              slates_git::upload::Asked::Request(&fetch),
-              packs,
-              &mut admission,
-            )
-            .holding()
-          })
-          .expect("lent")
-        })
-        .expect("on shard");
-        if let Some(waited) = made.held_away() {
-          assert!(lender.bring_back(waited).await, "bring back let-go window");
-          admission = slates_git::Admission::new(unbounded);
-          continue;
-        }
-        break made;
-      };
-      let mut out = Vec::new();
-      loop {
-        let written = crate::state::with_state(|state| {
-          crate::vcs_store::upload::lend_on(state, (id, None), |served, packs| {
-            answer.write(
-              served,
-              packs,
-              &mut admission,
-              &mut out,
-              slates_git::pktline::MAX_LEN,
-            )
-          })
-          .expect("lent")
-        })
-        .expect("on shard");
-        if let Some(waited) = answer.held_away() {
-          assert!(lender.bring_back(waited).await, "bring back let-go window");
-          if !answer.resume_away() {
-            let skip = answer.written();
-            admission = slates_git::Admission::new(unbounded);
-            answer = crate::state::with_state(|state| {
-              crate::vcs_store::upload::lend_on(state, (id, Some(&owner())), |served, packs| {
-                slates_git::upload::serve_in_turns(
-                  served,
-                  slates_git::http::Version::V2,
-                  slates_git::upload::Asked::Request(&fetch),
-                  packs,
-                  &mut admission,
-                )
-                .holding()
-                .skip_written(skip)
-              })
-              .expect("lent")
-            })
-            .expect("on shard");
-          }
-          continue;
-        }
-        if written == slates_git::upload::Written::End {
-          break;
-        }
-        slates_rt::futures::yield_now().await;
-      }
-      unbounded.saturating_sub(admission.left())
-    },
-    Duration::from_secs(60),
+    measured,
+    std::time::Duration::from_nanos(patience_ns()),
   )
 }
 
@@ -3635,10 +4318,14 @@ fn a_clone_of_git_gits_many_refs_is_answered_whole_over_the_daemons_edge() {
   let created = pushed(edge, &name, &request);
   let edge_room = crate::vcs_http::daemon_edge::bounds_of(daemon.config()).room;
   let fetch = whole_fetch_of(&wants);
-  let needed = room_needed(&daemon, &name, &fetch);
+  let (needed, steps) = room_needed(&daemon, &name, &fetch);
   let fetched = uploaded(edge, &name, &fetch);
   daemon.stop();
   assert_eq!(created.0, 200, "{}", opening(&created.1));
+  assert!(
+    steps > 2,
+    "the measurement took its answer's writes a shard step each: {steps} steps"
+  );
   assert!(
     needed > edge_room,
     "the shape's answer needs {needed}, within one region's {edge_room}"
@@ -3817,8 +4504,11 @@ fn a_mercurial_push_parks_for_its_repositorys_landing_turn_and_no_other_waits() 
     counted(crate::repository::hg_run::TURN_WAITS),
     parked.is_finished(),
   );
-  give_back_turn(&daemon);
+  // Read before the release begins: the push waits from before it was seen to past the release, while the release's own
+  // round trip back to this thread (`give_back_turn`) may end after the push was woken (TSan diag 3, run 45527257702:
+  // read after it, the parked interval came out 0.56 ms past the push's wait under the lane's slowdown).
   let held_after_park = seen_parked.elapsed();
+  give_back_turn(&daemon);
   let parked = parked.join().expect("the parked push answered");
   let waited_ns = counted(crate::repository::hg_run::TURN_WAITED_NS);
   let heads = hg_command((port, &certificate), &first, "heads");
@@ -3829,10 +4519,10 @@ fn a_mercurial_push_parks_for_its_repositorys_landing_turn_and_no_other_waits() 
   let unmoved = hg_command((port, &certificate), &first, "heads");
   daemon.stop();
   println!("(i) a push parked {waited_ns} ns behind a held landing turn");
-  assert_eq!(other.0, 200, "{}", String::from_utf8_lossy(&other.2));
+  assert_hg_answered(&other);
   assert_eq!(other_waits, 0, "another repository's push never waits");
   assert_eq!(waiting, (1, false), "the first's push parked, unanswered");
-  assert_eq!(parked.0, 200, "{}", String::from_utf8_lossy(&parked.2));
+  assert_hg_answered(&parked);
   let tip = crate::verbs::hex_of(&made[0].node);
   assert_eq!(heads, (200, format!("{tip}\n").into_bytes()));
   assert!(
@@ -3970,7 +4660,7 @@ fn a_one_changeset_push_lands_during_a_long_push_and_readers_see_only_named() {
   println!(
     "staging: a one-changeset push took {small_took:?} during a {FRESH_CHANGESETS}-changeset push"
   );
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
+  assert_hg_answered(&pushed);
   assert_eq!(waits, 0, "the small push never waited for the landing turn");
   assert_eq!(empty, (200, format!("{}\n", "0".repeat(40)).into_bytes()));
   let small_tip = crate::verbs::hex_of(&small[0].node);
@@ -4003,7 +4693,7 @@ fn assert_the_long_push_re_based_and_landed(
   after: &(u16, Vec<u8>),
   tips: [String; 2],
 ) {
-  assert_eq!(long.0, 200, "{}", String::from_utf8_lossy(&long.2));
+  assert_hg_answered(long);
   assert_eq!(
     rebased, 1,
     "the long push's fork re-based over the small push's entry"
@@ -4051,8 +4741,8 @@ fn a_long_push_stale_twice_is_re_based_once_holding_the_turn_and_lands() {
   );
   let after = hg_command(edge, &name, "heads");
   daemon.stop();
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
-  assert_eq!(long.0, 200, "{}", String::from_utf8_lossy(&long.2));
+  assert_hg_answered(&pushed);
+  assert_hg_answered(&long);
   assert_eq!(
     rebased,
     (2, 1),
@@ -4091,7 +4781,7 @@ fn a_clone_of_a_pushed_pack_let_go_is_whole_holding_at_most_a_turns_windows() {
   let edge = (port, &certificate);
   let (request, commit) = large_create(LET_GO_FILE);
   let created = pushed(edge, &name, &request);
-  assert_eq!(created.0, 200, "{}", String::from_utf8_lossy(&created.1));
+  assert_git_pushed(&created);
   let (_, commands_end) = packets_from(&request, 0);
   let pack = request
     .get(commands_end..)
@@ -4440,7 +5130,7 @@ fn a_push_whose_barrier_sees_no_progress_is_reported_ng_not_cut_off() {
       log: slates_db::catalog::StateLog::Names,
       from: 0,
       to: 0,
-      identity: [0; 32],
+      identity: slates_db::catalog::OperationIdentity { digest: [0; 32] },
       spans: vec![slates_db::catalog::LogSpan {
         log: slates_db::catalog::LogName::Green { green: main },
         from: 0,
@@ -4502,19 +5192,29 @@ fn a_ref_listing_after_a_push_waits_for_no_derivation_or_encoding() {
   enroll(&daemon, OWNER_TOKEN, OWNER, None);
   let edge = (port, &certificate);
   let chained = chained_create(CHAIN_FILE, CHAIN_SHALLOW);
+  let pushed_pack_objects = {
+    let (_, commands_end) = packets_from(&chained.request, 0);
+    ids_in(&chained.request[commands_end..]).len()
+  };
   let created = pushed(edge, &name, &chained.request);
   let tip = chained.commits.last().expect("a tip").0;
   let turns = || {
-    counted_on(&daemon, REPOSITORY, "vcs_store.git_derive.turns")
-      + counted_on(&daemon, REPOSITORY, "vcs_store.git_encode.turns")
+    counted_on(
+      &daemon,
+      REPOSITORY,
+      crate::vcs_store::git_derive::READ_TURNS,
+    ) + counted_on(&daemon, REPOSITORY, "vcs_store.git_encode.turns")
   };
   let before = turns();
   let listed = uploaded(edge, &name, &ls_refs_all());
   let after_listing = turns();
   let fetched = uploaded(edge, &name, &fetch_of(tip));
-  let after_fetch = turns();
+  // With `derive_behind` running behind the push and `encode_for_fetch` skipping already-packed objects, `READ_TURNS`
+  // and `git_encode.turns` can both remain 0 on a packed fetch; total derivation turns (`TURNS`) still prove the
+  // derivation ran while `ls-refs` never drove or waited on `READ_TURNS` or encoding.
+  let derived_turns = counted_on(&daemon, REPOSITORY, crate::vcs_store::git_derive::TURNS);
   daemon.stop();
-  assert_eq!(created.0, 200, "{}", String::from_utf8_lossy(&created.1));
+  assert_git_pushed(&created);
   assert_eq!(listed.0, 200);
   let main = format!("{tip} refs/heads/main");
   assert!(
@@ -4527,9 +5227,10 @@ fn a_ref_listing_after_a_push_waits_for_no_derivation_or_encoding() {
     "the listing waited for the derivation or the encoding"
   );
   assert_eq!(fetched.0, 200);
+  assert_eq!(ids_in(&fetched_pack(&fetched.1)).len(), pushed_pack_objects);
   assert!(
-    after_fetch > after_listing,
-    "the fetch readied the store: {before} {after_listing} {after_fetch}"
+    derived_turns > 0,
+    "derivation ran for the repository: {derived_turns}"
   );
 }
 
@@ -4596,7 +5297,7 @@ fn a_pushed_pack_is_let_go_by_its_commit_in_slices_and_a_clone_after_is_whole() 
   let shallow = uploaded(edge, &name, &shallow_fetch_of(commit));
   let listed = uploaded(edge, &name, LS_REFS_HEAD);
   daemon.stop();
-  assert_eq!(created.0, 200, "{}", String::from_utf8_lossy(&created.1));
+  assert_git_pushed(&created);
   assert!(
     let_go > 0,
     "the push's commit let its landed pack go: {let_go} bytes"
@@ -4857,7 +5558,7 @@ fn held_and_rows_of(changesets: usize) -> (u64, u64, u64) {
   enroll(&daemon, OWNER_TOKEN, OWNER, None);
   create_empty_hg(&daemon, &name);
   let (_, _, pushed) = a_push_of_own_texts(&daemon, (port, &certificate), (&name, changesets));
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
+  assert_hg_answered(&pushed);
   let held = counted_on(
     &daemon,
     REPOSITORY,
@@ -4979,7 +5680,7 @@ fn a_long_pushs_file_texts_leave_the_content_store_once_their_segments_land() {
   daemon.stop();
   let gone = windows.iter().filter(|(here, ..)| !here).count();
   println!("let go: {let_go} bytes; {gone} of {TEXTS_CHANGESETS} files' windows gone");
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
+  assert_hg_answered(&pushed);
   assert_every_files_window_let_go(&windows);
   assert!(gone > 0, "some window let go");
   // At the derived budget (half the shard's step quantum) the commit's let-go is spread over turns too.
@@ -5003,9 +5704,9 @@ fn a_long_pushs_file_texts_leave_the_content_store_once_their_segments_land() {
 /// as a whole-history push's committed file revisions were noted and let go in one step, and the daemon was killed).
 /// Do: start a two-shard daemon over loopback TLS; push [`a_long_push_of_own_texts`]'s line with the let-go's turn
 /// budget at a nanosecond (`hg_run::TEST_LET_GO_TURN_NS`); read the let-go's counters. Expect the push `200`; its file
-/// revisions let go over a turn each, one at a time ([`TEXTS_CHANGESETS`] turns: a turn ends at the first revision past
-/// its budget, a revision being the let-go's unit), the longest counted; every file's window let go. Red before: one
-/// turn took them all (1 turn, 642,500 ns in debug).
+/// revisions let go over a turn each, one at a time ([`TEXTS_CHANGESETS`] times [`LET_GO_UNITS_A_CHANGESET`] turns: a
+/// turn ends at the first revision past its budget, a revision being the let-go's unit), the longest counted; every
+/// file's window let go. Red before: one turn took them all (1 turn, 642,500 ns in debug).
 #[test]
 fn a_committed_pushs_file_revisions_are_let_go_a_turn_at_a_time() {
   let (identity, certificate) = identity();
@@ -5028,28 +5729,43 @@ fn a_committed_pushs_file_revisions_are_let_go_a_turn_at_a_time() {
   let held = windows_held(&daemon, texts);
   daemon.stop();
   println!("let go over {turns} turns, the longest {longest} ns of a {quantum} ns quantum");
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
-  // Every committed revision — file, changelog, and manifest — is let go one revision a turn under the 1 ns test budget.
-  /// Shape: the three Mercurial revlogs whose landed revisions are let go cooperatively after commit (files, changelog, manifest).
-  const LET_GO_LOGS: usize = 3;
+  assert_hg_answered(&pushed);
   assert_eq!(
     turns,
-    u64::try_from(TEXTS_CHANGESETS * LET_GO_LOGS).unwrap(),
-    "one revision (file, changelog, or manifest) a turn"
+    u64::try_from(TEXTS_CHANGESETS * LET_GO_UNITS_A_CHANGESET).unwrap(),
+    "a revision a turn"
   );
   assert!(longest > 0, "the longest turn counted");
   assert!(held.iter().all(|here| !here), "every file's window let go");
 }
 
-/// codex-review's region-object pin (2026-11-22, main's order to w-hg) through a real push, and goal 93 item 2b(b). Do:
-/// start a two-shard daemon over loopback TLS; on the repository's shard, keep for the region an object one byte longer
-/// than a window, its first window ranking on the other shard (so no hold here names it); push one changeset whose file
-/// is exactly that first window; once landed, look at the window, then read the object from its home
-/// (`homes::read`). Expect the push `200`; the shared window let go of the content store; the home's read the whole
-/// object, brought back by the file revision noted with it (`vcs.hg.landed_texts_brought_back` 1). Red before: the
-/// window was let go unnoted and the home read none.
-#[test]
-fn a_region_object_sharing_a_landed_files_window_is_read_whole_from_its_home() {
+/// Shape: the revisions a changeset of [`a_long_push_of_own_texts`] lets go, each its own unit of the let-go: its file's,
+/// its changeset's text and its manifest's (goal 93, C1 (1) P5: the logs' texts let go with the files').
+const LET_GO_UNITS_A_CHANGESET: usize = 3;
+
+/// A region object one byte longer than a window kept on the repository's shard, and a landed changeset whose file is
+/// exactly its first window ([`a_region_object_sharing_a_landed_files_window`]): the daemon, its shards, the object and
+/// its identity, the push's answer, and whether the shared window was held once landed.
+struct SharedWindow {
+  /// The daemon.
+  daemon: crate::test_store::StoredDaemon,
+  /// Its shards.
+  shards: Vec<u16>,
+  /// The region's object.
+  object: Vec<u8>,
+  /// Its identity.
+  object_id: slates_vcs::ContentId,
+  /// The push's answer.
+  pushed: (u16, String, Vec<u8>),
+  /// Whether the repository's content store held the shared window once the push landed.
+  window_held: Option<bool>,
+}
+
+/// codex-review's region-object pin (2026-11-22, main's order to w-hg) through a real push: start a two-shard daemon over
+/// loopback TLS; on the repository's shard, keep for the region an object one byte longer than a window, its first
+/// window ranking on the other shard (so no hold here names it); push one changeset whose file is exactly that first
+/// window. What it left.
+fn a_region_object_sharing_a_landed_files_window() -> SharedWindow {
   let (identity, certificate) = identity();
   let (daemon, _instance) = daemon_named(Some(identity));
   let port = daemon.vcs_http_port().expect("the edge started");
@@ -5116,31 +5832,63 @@ fn a_region_object_sharing_a_landed_files_window_is_read_whole_from_its_home() {
       })
     })
   });
-  let reading = shards.clone();
-  let read = crate::test_store::run_at(
-    &daemon,
+  SharedWindow {
+    daemon,
+    shards,
+    object,
+    object_id,
+    pushed,
+    window_held,
+  }
+}
+
+/// Reads `object_id` from its home among `shards` on the listener's shard (`homes::read`), answered or refused.
+fn home_read(
+  daemon: &Daemon,
+  shards: &[u16],
+  object_id: slates_vcs::ContentId,
+) -> Result<Vec<u8>, crate::vcs_store::homes::HomeReadRefused> {
+  let reading = shards.to_vec();
+  crate::test_store::run_at(
+    daemon,
     LISTENER,
     move || async move {
       let origin = reading.first().copied().unwrap();
       crate::vcs_store::homes::read(origin, &reading, object_id, u64::MAX).await
     },
     Duration::from_secs(60),
-  );
+  )
+}
+
+/// codex-review's region-object pin through a real push, and goal 93 item 2b(b). Do: as
+/// [`a_region_object_sharing_a_landed_files_window`]; once landed, look at the window, then read the object from its home
+/// (`homes::read`). Expect the push `200`; the shared window let go of the content store; the home's read the whole
+/// object, brought back by the file revision noted with it (`vcs.hg.landed_texts_brought_back` 1). Red before: the
+/// window was let go unnoted and the home read none.
+#[test]
+fn a_region_object_sharing_a_landed_files_window_is_read_whole_from_its_home() {
+  let shared = a_region_object_sharing_a_landed_files_window();
+  let read = home_read(&shared.daemon, &shared.shards, shared.object_id);
   let brought = counted_on(
-    &daemon,
+    &shared.daemon,
     REPOSITORY,
     crate::repository::hg_push::LANDED_TEXTS_BROUGHT_BACK,
   );
-  daemon.stop();
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
+  shared.daemon.stop();
   assert_eq!(
-    window_held,
+    shared.pushed.0,
+    200,
+    "{}",
+    String::from_utf8_lossy(&shared.pushed.2)
+  );
+  assert_eq!(
+    shared.window_held,
     Some(false),
     "the shared window let go once landed"
   );
   assert_eq!(
-    read.map(|bytes| bytes == object),
-    Some(true),
+    read.map(|bytes| bytes == shared.object),
+    Ok(true),
     "the home reads its object whole"
   );
   assert_eq!(
@@ -5149,11 +5897,96 @@ fn a_region_object_sharing_a_landed_files_window_is_read_whole_from_its_home() {
   );
 }
 
+/// Each kind of `hg_push::bring_back`'s refusal as the repository's shard counted it, in `BringBackRefused`'s order:
+/// not held, store unanswered, no text, content refused, not whole.
+fn bring_back_refusals(daemon: &Daemon) -> [u64; 5] {
+  use crate::repository::hg_push::{
+    BRING_BACK_CONTENT_REFUSED, BRING_BACK_NO_TEXT, BRING_BACK_NOT_HELD, BRING_BACK_NOT_WHOLE,
+    BRING_BACK_STORE_UNANSWERED,
+  };
+  [
+    BRING_BACK_NOT_HELD,
+    BRING_BACK_STORE_UNANSWERED,
+    BRING_BACK_NO_TEXT,
+    BRING_BACK_CONTENT_REFUSED,
+    BRING_BACK_NOT_WHOLE,
+  ]
+  .map(|kind| counted_on(daemon, REPOSITORY, kind))
+}
+
+/// The typed refusal a home's read passes on (main 01a20182's ruling of 2026-11-23 21:25; §2 item 9). Do: as
+/// [`a_region_object_sharing_a_landed_files_window_is_read_whole_from_its_home`], then hold back the repository's
+/// shard's whole room, every byte it holds or could claim (§4.2: a host under memory pressure), read the object from its
+/// home, release the hold and read it again. Expect: the first read refused `NotBroughtBack` with the revision's
+/// bring-back refused by the content store's room (`OverBudget`, a window's need), counted once under that kind and
+/// under no other; the second read the whole object, brought back once, nothing more counted refused. Red before: the
+/// read answered a bare none and no counter named the kind.
+#[test]
+fn a_homes_read_whose_bring_back_is_refused_room_fails_with_that_refusal_counted_once() {
+  use crate::repository::hg_push::BringBackRefused;
+  use crate::vcs_store::homes::{HomeReadRefused, LandedRefused};
+  let shared = a_region_object_sharing_a_landed_files_window();
+  crate::daemon::observe_at(&shared.daemon, REPOSITORY, |state| {
+    state.pressure_pinned = true;
+    let claimable = u64::try_from(state.store.content.arena().claimable()).unwrap();
+    let all = state.store.budget.capacity().saturating_add(claimable);
+    state.store.budget.set_hold(all);
+  });
+  let refused = home_read(&shared.daemon, &shared.shards, shared.object_id);
+  let counted_refused = bring_back_refusals(&shared.daemon);
+  crate::daemon::observe_at(&shared.daemon, REPOSITORY, |state| {
+    state.store.budget.set_hold(0);
+  });
+  let read = home_read(&shared.daemon, &shared.shards, shared.object_id);
+  let counted_after = bring_back_refusals(&shared.daemon);
+  let brought = counted_on(
+    &shared.daemon,
+    REPOSITORY,
+    crate::repository::hg_push::LANDED_TEXTS_BROUGHT_BACK,
+  );
+  shared.daemon.stop();
+  let window = u64::try_from(shared.object.len() - 1).unwrap();
+  assert!(
+    matches!(
+      refused,
+      Err(HomeReadRefused::NotBroughtBack(LandedRefused::Revision(
+        BringBackRefused::Content(slates_vcs::ContentRefused::OverBudget { need, .. })
+      ))) if need == window
+    ),
+    "the home's read refused with the bring-back's room refusal: {:?}",
+    refused.map(|bytes| bytes.len())
+  );
+  assert_eq!(
+    counted_refused,
+    [0, 0, 0, 1, 0],
+    "counted once, under the content store's kind alone"
+  );
+  assert_eq!(
+    read.map(|bytes| bytes == shared.object),
+    Ok(true),
+    "the hold released, the home reads its object whole"
+  );
+  assert_eq!(
+    counted_after, counted_refused,
+    "the read after the release refused nothing"
+  );
+  assert_eq!(brought, 1, "brought back once, after the release");
+}
+
 /// w-shared's seam 1 of goal 93 item 2b(b) (main's ruling of 2026-11-22 18:43): a home reads a landed file revision by
-/// its (path, node). Do: start a two-shard daemon over loopback TLS; push [`a_long_push_of_own_texts`]'s line; on the
-/// repository's shard, bring each file revision back by its path and node (`hg_push::bring_back`), then look at its
-/// window again. Expect the push `200`; some window let go; every bring-back true; every window held whole after, each let
-/// go read from the changeset store and counted once. Red before: none could be brought back by its (path, node).
+/// its (path, node). Do: start a two-shard daemon over loopback TLS; push [`a_long_push_of_own_texts`]'s line; publish
+/// the repository's shard, which gives the arena's idle extents back to the pool as the sweep's publication may at any
+/// moment ([`published_down_to_demand`]); on that shard, bring each file revision back by its path and node
+/// (`hg_push::bring_back`), then look at its window again. Expect the push `200`; some window let go; every bring-back
+/// answered `Ok`; every window held whole after, each let go read from the changeset store and counted once; and every
+/// bring-back's room made outside a lend, where the pool is reachable: each let go brought back once
+/// (`vcs.hg.landed_texts_brought_back`, the non-vacuity count) and no room asked inside a lend
+/// (`vcs_store.room_out_of_reach` 0), whatever slack this machine's publication left. Red before: none could be brought
+/// back by its (path, node); then, with the publication (w-tsan, 2026-11-23), 10 runs of 10 refused
+/// `OverBudget { need: 8192, room: 5869 }` from the 49th file, the room asked inside `lent_state`, where the pool is out
+/// of reach (plainly 2 runs of 100 at a load of 47, at the 49th and the 81st). A first form asserted the arena grew past
+/// the publication, which held only where the slack was short: on w-hg's MacBook the publication left 16 MiB, room for
+/// all 120, and it failed 3 runs of 3 with every bring-back answered.
 #[test]
 fn a_landed_file_revisions_let_go_windows_are_brought_back_whole_by_its_path_and_node() {
   let (identity, certificate) = identity();
@@ -5163,7 +5996,7 @@ fn a_landed_file_revisions_let_go_windows_are_brought_back_whole_by_its_path_and
   enroll(&daemon, OWNER_TOKEN, OWNER, None);
   create_empty_hg(&daemon, &name);
   let (made, texts, pushed) = a_long_push_of_own_texts(&daemon, (port, &certificate), &name);
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
+  assert_hg_answered(&pushed);
   let named = name.clone();
   let repository = crate::daemon::observe_at(&daemon, REPOSITORY, move |state| {
     state
@@ -5175,6 +6008,7 @@ fn a_landed_file_revisions_let_go_windows_are_brought_back_whole_by_its_path_and
   })
   .expect("the repository's record");
   let before = windows_held(&daemon, texts);
+  let published = published_down_to_demand(&daemon);
   let files: Vec<(Vec<u8>, slates_hg::Node)> = made
     .iter()
     .map(|made| (made.file.0.clone(), made.file.1))
@@ -5197,14 +6031,23 @@ fn a_landed_file_revisions_let_go_windows_are_brought_back_whole_by_its_path_and
     REPOSITORY,
     crate::repository::hg_push::LANDED_TEXTS_BROUGHT_BACK,
   );
+  let grown = crate::daemon::observe_at(&daemon, REPOSITORY, |state| state.store.budget.capacity());
+  let out_of_reach = counted_on(&daemon, REPOSITORY, crate::vcs_store::ROOM_OUT_OF_REACH);
   daemon.stop();
   let gone = before.iter().filter(|here| !**here).count();
-  println!("{gone} of {TEXTS_CHANGESETS} files' windows let go before; {counted} brought back");
+  println!(
+    "{gone} of {TEXTS_CHANGESETS} files' windows let go before; {counted} brought back; the shard's capacity \
+     {published} after the publication, {grown} after"
+  );
   assert!(gone > 0, "some window let go");
   for (at, (brought, here)) in brought.iter().zip(&after).enumerate() {
-    assert!(brought, "file {at} brought back");
+    assert_eq!(*brought, Ok(()), "file {at} brought back");
     assert!(here, "file {at}'s window held whole after");
   }
+  assert_eq!(
+    out_of_reach, 0,
+    "no room asked inside a lend: each bring-back's room made where the pool is reachable"
+  );
   assert_eq!(
     counted,
     u64::try_from(gone).unwrap(),
@@ -5216,9 +6059,11 @@ fn a_landed_file_revisions_let_go_windows_are_brought_back_whole_by_its_path_and
 /// store, brought back through the node's changeset store; a manifest delta made again from its two texts). Do: start a
 /// two-shard daemon over loopback TLS; push [`a_long_push_of_own_texts`]'s line; on the repository's shard, let go every
 /// object the repository's changelog and manifest rows name; bring each revision back by its log's path and its node
-/// (`hg_push::bring_back`); read every text again. Expect the push `200`; objects let go (the non-vacuity count); every
-/// bring-back true; every changeset's and manifest's text read back the same; each let go counted once
-/// (`vcs.hg.landed_log_texts_brought_back`). Red before: a bring-back by those paths looked for a file revision.
+/// (`hg_push::bring_back`) after a publication gave the arena's idle extents back ([`published_down_to_demand`]); read
+/// every text again. Expect the push `200`; objects let go (the non-vacuity count); every bring-back answered `Ok`;
+/// every changeset's and manifest's text read back hashing to its node (the landing let them go before any was read
+/// here, since P5); each let go counted once (`vcs.hg.landed_log_texts_brought_back`); no room asked inside a lend. Red
+/// before: a bring-back by those paths looked for a file revision.
 #[test]
 fn a_landed_changelog_and_manifest_revision_let_go_is_brought_back_by_its_log_and_node() {
   let (identity, certificate) = identity();
@@ -5228,7 +6073,7 @@ fn a_landed_changelog_and_manifest_revision_let_go_is_brought_back_by_its_log_an
   enroll(&daemon, OWNER_TOKEN, OWNER, None);
   create_empty_hg(&daemon, &name);
   let (_, _, pushed) = a_long_push_of_own_texts(&daemon, (port, &certificate), &name);
-  assert_eq!(pushed.0, 200, "{}", String::from_utf8_lossy(&pushed.2));
+  assert_hg_answered(&pushed);
   let named = name.clone();
   let repository = crate::daemon::observe_at(&daemon, REPOSITORY, move |state| {
     state
@@ -5240,15 +6085,8 @@ fn a_landed_changelog_and_manifest_revision_let_go_is_brought_back_by_its_log_an
   })
   .expect("the repository's record");
   let before = log_texts(&daemon, repository);
-  // Commit already lets go landed changelog and manifest revisions (Wave 5C); count those already away plus any
-  // remaining ones let go now.
-  let already_gone = before
-    .0
-    .iter()
-    .chain(&before.1)
-    .filter(|(_, text)| text.is_none())
-    .count();
-  let let_go = already_gone + let_go_logs(&daemon, repository);
+  let let_go = let_go_logs(&daemon, repository);
+  published_down_to_demand(&daemon);
   let asks: Vec<(Vec<u8>, slates_hg::Node)> = before
     .0
     .iter()
@@ -5273,30 +6111,31 @@ fn a_landed_changelog_and_manifest_revision_let_go_is_brought_back_by_its_log_an
     Duration::from_secs(60),
   );
   let after = log_texts(&daemon, repository);
+  let daemon_rows = log_rows(&daemon, repository);
   let counted = counted_on(
     &daemon,
     REPOSITORY,
     crate::repository::hg_push::LANDED_LOG_TEXTS_BROUGHT_BACK,
   );
+  let out_of_reach = counted_on(&daemon, REPOSITORY, crate::vcs_store::ROOM_OUT_OF_REACH);
   daemon.stop();
   println!(
     "{let_go} of {} changelog and manifest objects let go; {counted} brought back",
     brought.len()
   );
   assert!(let_go > 0, "objects let go");
-  assert!(brought.iter().all(|brought| *brought), "{brought:?}");
-  assert!(
-    after
-      .0
-      .iter()
-      .chain(&after.1)
-      .all(|(_, text)| text.as_ref().is_some_and(|bytes| !bytes.is_empty())),
-    "every let-go changelog and manifest text read back whole after bring_back"
+  assert!(brought.iter().all(Result::is_ok), "{brought:?}");
+  assert_eq!(out_of_reach, 0, "no room asked inside a lend");
+  let read = |texts: &LogTexts| texts.iter().filter(|(_, text)| text.is_some()).count();
+  assert_eq!(
+    (read(&after.0), read(&after.1)),
+    (before.0.len(), before.1.len()),
+    "every text read back"
   );
   assert_eq!(
-    after.0.len() + after.1.len(),
+    log_texts_hashing_to_their_nodes(&daemon_rows),
     before.0.len() + before.1.len(),
-    "same revision count before and after"
+    "every text read back hashes to its node"
   );
   assert_eq!(
     counted,
@@ -5305,7 +6144,488 @@ fn a_landed_changelog_and_manifest_revision_let_go_is_brought_back_by_its_log_an
   );
 }
 
-/// Lets go every object `repository`'s changelog and manifest rows name on its shard: how many let any window go.
+/// Shape: the line the let-go work test pushes: all but its last changeset first, then its last alone.
+const LET_GO_LINE: usize = 7;
+
+/// Goal 93, C1 (1) P3 (main's ruling of 2026-11-23 20:53: the changelog's and the manifests' texts off the content
+/// store, a push's work reading one not at hand through the changeset store). Do: start a two-shard daemon over
+/// loopback TLS; push a line of [`LET_GO_LINE`] changesets but its last; let go every object the repository's changelog
+/// and manifest rows name; push the last changeset alone, its work's base the line's head, whose changeset and manifest
+/// were let go. Expect both pushes `200`; objects let go; the second push's work read texts from the changeset store
+/// (`vcs.hg.push_work_log_texts_read`) and the line's head the last changeset after. Red before: the second push
+/// refused in its reply, `Index(Unread { rev: 5 })`: its intake could not read the previous manifest it deltas
+/// against (P4), and past that its work's layout would find no manifest (P3).
+#[test]
+fn a_push_whose_works_base_was_let_go_reads_it_from_the_changeset_store() {
+  let (identity, certificate) = identity();
+  let (daemon, _instance) = daemon_named(Some(identity));
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let edge = (port, &certificate);
+  let name = hg_name_on_the_repositorys_partition();
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  create_empty_hg(&daemon, &name);
+  let paths: &'static [String] = Box::leak(
+    (0..LET_GO_LINE)
+      .map(|at| format!("line-{at}"))
+      .collect::<Vec<_>>()
+      .into_boxed_slice(),
+  );
+  let commits: Vec<Commit> = (0..LET_GO_LINE)
+    .map(|at| {
+      (
+        paths[at].as_str(),
+        paths[at].as_str(),
+        paths[at].as_bytes(),
+        at.checked_sub(1),
+        "default",
+      )
+    })
+    .collect();
+  let made = history_of(&commits);
+  let first: Vec<usize> = (0..LET_GO_LINE - 1).collect();
+  let pushed = hg_unbundle(edge, &name, &history_bundle(&made, &first));
+  let named = name.clone();
+  let repository = crate::daemon::observe_at(&daemon, REPOSITORY, move |state| {
+    state
+      .db
+      .partition()
+      .repositories()
+      .repository_named(&named)
+      .map(|record| record.id)
+  })
+  .expect("the repository's record");
+  let let_go = let_go_logs(&daemon, repository);
+  let last = hg_unbundle(edge, &name, &history_bundle(&made, &[LET_GO_LINE - 1]));
+  let read = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::repository::hg_push::WORK_LOG_TEXTS_READ,
+  );
+  let heads = hg_command(edge, &name, "heads");
+  daemon.stop();
+  assert_hg_answered(&pushed);
+  assert!(let_go > 0, "objects let go");
+  assert_hg_answered(&last);
+  assert!(
+    !String::from_utf8_lossy(&last.2).contains("ERROR:ABORT"),
+    "the last push accepted: {}",
+    String::from_utf8_lossy(&last.2)
+  );
+  assert!(read > 0, "the work read its base from the changeset store");
+  let tip = crate::verbs::hex_of(&made[LET_GO_LINE - 1].node);
+  assert_eq!(heads, (200, format!("{tip}\n").into_bytes()));
+}
+
+/// Goal 93, C1 (1) P5 (main's order of 2026-11-24: the changelog's and the manifests' texts leave the content store once
+/// landed, an import's as a push's). Do: start a two-shard daemon over loopback TLS; import the `states` repository into
+/// one Mercurial repository and land it; into another, empty, push a line of [`LET_GO_LINE`] changesets but its last,
+/// then its last alone; look at every changelog and manifest row's object in the repositories' shard's content store;
+/// clone each whole (`getbundle`), and pull the second's last changeset over its line before it. Expect every such
+/// object let go (no window of it held), before the clones and after; each clone's and the pull's changegroup verified
+/// by the push's own verifier, every text hashing to its node (the pull's over what the line's clone brought); the
+/// second push's intake asked its texts of the node's changeset store, the parent manifest's read-back counted apart;
+/// the pull's changelog and manifest texts read whole counted as such (`vcs_store.hg_pull_log_texts`), never as file
+/// revisions sent whole (`vcs_store.hg_pull_whole_texts` unmoved: main's hg_interop round at a30ffbdb8,
+/// `a_pull_of_one_changeset_sends_its_large_files_stored_delta_as_stock_does`, counted 3). Red before: the import and the
+/// push kept every changelog and manifest object whole.
+#[test]
+fn landed_changelog_and_manifest_texts_leave_the_content_store_and_a_clone_and_a_pull_verify() {
+  let (identity, certificate) = identity();
+  let (daemon, _instance) = daemon_named(Some(identity));
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let edge = (port, &certificate);
+  let names = hg_names_on_the_repositorys_partition(2);
+  let (imported, pushed) = (names[0].clone(), names[1].clone());
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  create_hg_from_states(&daemon, &imported);
+  create_empty_hg(&daemon, &pushed);
+  let paths: &'static [String] = Box::leak(
+    (0..LET_GO_LINE)
+      .map(|at| format!("line-{at}"))
+      .collect::<Vec<_>>()
+      .into_boxed_slice(),
+  );
+  let commits: Vec<Commit> = (0..LET_GO_LINE)
+    .map(|at| {
+      (
+        paths[at].as_str(),
+        paths[at].as_str(),
+        paths[at].as_bytes(),
+        at.checked_sub(1),
+        "default",
+      )
+    })
+    .collect();
+  let made = history_of(&commits);
+  let first: Vec<usize> = (0..LET_GO_LINE - 1).collect();
+  let line = hg_unbundle(edge, &pushed, &history_bundle(&made, &first));
+  let last = hg_unbundle(edge, &pushed, &history_bundle(&made, &[LET_GO_LINE - 1]));
+  let ids = [imported.clone(), pushed.clone()].map(|name| repository_named(&daemon, name));
+  let held_before = ids.map(|id| log_windows_held(&daemon, id));
+  let heads = hg_command(edge, &imported, "heads");
+  let imported_heads = String::from_utf8_lossy(&heads.1)
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join("+");
+  let null = "0".repeat(40);
+  let (before, tip) = (
+    crate::verbs::hex_of(&made[LET_GO_LINE - 2].node),
+    crate::verbs::hex_of(&made[LET_GO_LINE - 1].node),
+  );
+  let imported_clone = hg_getbundle_over(edge, &imported, (&null, &imported_heads));
+  let line_clone = hg_getbundle_over(edge, &pushed, (&null, &before));
+  let clone_before = clone_reads(&daemon);
+  let whole_clone = hg_getbundle_over(edge, &pushed, (&null, &tip));
+  let clone_read = clone_reads(&daemon);
+  let whole_before = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::PULL_WHOLE_TEXTS,
+  );
+  let logs_before = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::PULL_LOG_TEXTS,
+  );
+  let pull = hg_getbundle_over(edge, &pushed, (&before, &tip));
+  let pulled_whole = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::PULL_WHOLE_TEXTS,
+  )
+  .saturating_sub(whole_before);
+  let pulled_logs = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::PULL_LOG_TEXTS,
+  )
+  .saturating_sub(logs_before);
+  let held_after = ids.map(|id| log_windows_held(&daemon, id));
+  let files_after = file_windows_held(&daemon, ids[1]);
+  let work_texts = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::repository::hg_push::WORK_TEXTS_READ,
+  );
+  let asked = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::repository::hg_push::LOG_TEXTS_ASKED,
+  );
+  let previous = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::repository::hg_push::PREVIOUS_MANIFESTS_ASKED,
+  );
+  daemon.stop();
+  println!(
+    "log objects held before {held_before:?}, after {held_after:?}; the pushes asked {asked} texts, {previous} of them \
+     the parent manifest"
+  );
+  assert_hg_answered(&line);
+  assert_hg_answered(&last);
+  assert_log_rows_kept_and_no_text_held(&held_before, &held_after);
+  let nothing = NothingHeld;
+  let imported_verified = verified_clone(&imported_clone, &nothing);
+  assert!(
+    !imported_verified.changesets.is_empty(),
+    "the import's clone brings changesets"
+  );
+  let whole = verified_clone(&whole_clone, &nothing);
+  assert_eq!(
+    whole.changesets.len(),
+    LET_GO_LINE,
+    "the line's clone brings every changeset"
+  );
+  let line_verified = verified_clone(&line_clone, &nothing);
+  let pulled = verified_clone(&pull, &ClonedHeld(&line_verified));
+  assert_eq!(
+    pulled
+      .changesets
+      .iter()
+      .map(|arrived| arrived.node)
+      .collect::<Vec<_>>(),
+    vec![made[LET_GO_LINE - 1].node],
+    "the pull brings the last changeset"
+  );
+  assert!(
+    asked > 0,
+    "the last push's intake asked its texts of the store"
+  );
+  assert_eq!(pulled_whole, 0, "no file revision the pull sent whole");
+  assert!(
+    pulled_logs > 0,
+    "the pull read its changeset's and manifests' texts whole from the store"
+  );
+  assert_clone_reads_its_texts_in_batches(clone_before, clone_read);
+  assert_the_pushes_file_texts_let_go(work_texts, files_after);
+}
+
+/// Every repository keeps changelog and manifest rows, and holds none of their texts, before the clones and after
+/// (`log_windows_held`'s rows, windows held and bytes, one a repository).
+fn assert_log_rows_kept_and_no_text_held(
+  before: &[(usize, usize, u64)],
+  after: &[(usize, usize, u64)],
+) {
+  for (rows, held, bytes) in before.iter().chain(after) {
+    assert!(
+      *rows > 0,
+      "the repository keeps changelog and manifest rows"
+    );
+    assert_eq!(
+      (*held, *bytes),
+      (0, 0),
+      "no changelog or manifest text held"
+    );
+  }
+}
+
+/// The last push's work read a let-go file text back (`work_texts`, `hg_push::WORK_TEXTS_READ`), and no landed file
+/// text is held once the pushes end (`file_windows_held`'s windows and bytes).
+fn assert_the_pushes_file_texts_let_go(work_texts: u64, files_after: (usize, usize, u64)) {
+  println!(
+    "file objects held after the pushes {files_after:?}; the works read {work_texts} texts back"
+  );
+  assert!(
+    work_texts > 0,
+    "the last push's work read a let-go file text back"
+  );
+  assert_eq!(
+    (files_after.1, files_after.2),
+    (0, 0),
+    "no landed file text held once the pushes end"
+  );
+}
+
+/// What a daemon's fetches have read of the changeset store so far: the changelog's and manifests' texts read whole
+/// (`vcs_store.hg_pull_log_texts`) and the store's asks (`vcs_store.hg_stream_store_asks`).
+fn clone_reads(daemon: &crate::daemon::Daemon) -> (u64, u64, u64, u64) {
+  (
+    counted_on(
+      daemon,
+      REPOSITORY,
+      crate::vcs_store::hg_view::PULL_LOG_TEXTS,
+    ),
+    counted_on(daemon, REPOSITORY, crate::vcs_store::hg_view::STORE_ASKS),
+    counted_on(daemon, REPOSITORY, crate::vcs_store::hg_view::TEXT_REQUESTS),
+    counted_on(
+      daemon,
+      REPOSITORY,
+      crate::vcs_store::hg_view::MANIFEST_STORED_DELTA,
+    ) + counted_on(
+      daemon,
+      REPOSITORY,
+      crate::vcs_store::hg_view::MANIFEST_STORED_WHOLE,
+    ),
+  )
+}
+
+/// Goal 93 (main's interop bench at ed71ac0be: `hg clone` of the 57k history after P5 ran 13.5 minutes, stock's 42.4 s;
+/// the daemon's sample a store scan a text). A clone of the whole line, its changelog's and manifests' texts let go,
+/// reads each of the line's changesets once, and sends each manifest as the changeset store keeps it, no text made
+/// (main's ruling of 2026-11-25: a let-go manifest sent as its stored delta on the one before, or its stored whole),
+/// asking the store in batches: a want of rows and one of texts or chunks for each of the changelog, the manifests and
+/// the files, within the fetch's room, each want's texts made by one request of the store's owner
+/// (`vcs_store.hg_text_requests`). Red before: 30 asks, a want of a row and one of its text for every changeset and
+/// manifest; then a request of the owner a text.
+fn assert_clone_reads_its_texts_in_batches(
+  before: (u64, u64, u64, u64),
+  after: (u64, u64, u64, u64),
+) {
+  let texts = after.0.saturating_sub(before.0);
+  let asks = after.1.saturating_sub(before.1);
+  let requests = after.2.saturating_sub(before.2);
+  let stored = after.3.saturating_sub(before.3);
+  assert_eq!(
+    stored,
+    u64::try_from(LET_GO_LINE).unwrap(),
+    "each manifest sent as the store keeps it"
+  );
+  println!(
+    "a clone of {LET_GO_LINE} changesets read {texts} log texts in {asks} store asks, {requests} owner requests"
+  );
+  assert!(
+    requests <= asks,
+    "the clone's texts made by {requests} requests of the store's owner: one a want, never one a text"
+  );
+  assert_eq!(
+    texts,
+    u64::try_from(LET_GO_LINE).unwrap(),
+    "each changeset's text read once, no manifest's"
+  );
+  assert!(
+    asks <= 6,
+    "a clone asked the store {asks} times for {texts} texts: a batch of rows and of texts a log"
+  );
+}
+
+/// A repository holding nothing: what a clone's changegroup is verified against.
+struct NothingHeld;
+
+impl slates_hg::push::verify::Held for NothingHeld {
+  fn changeset_text(&self, _node: &slates_hg::Node) -> Option<std::borrow::Cow<'_, [u8]>> {
+    None
+  }
+
+  fn manifest_text(&self, _node: &slates_hg::Node) -> Option<std::borrow::Cow<'_, [u8]>> {
+    None
+  }
+
+  fn file_text(&self, _path: &[u8], _node: &slates_hg::Node) -> Option<std::borrow::Cow<'_, [u8]>> {
+    None
+  }
+
+  fn stores_bytes(&self) -> bool {
+    false
+  }
+}
+
+/// What a verified clone brought, as a pull over it is verified against.
+struct ClonedHeld<'v>(&'v slates_hg::push::verify::Verified);
+
+impl slates_hg::push::verify::Held for ClonedHeld<'_> {
+  fn changeset_text(&self, node: &slates_hg::Node) -> Option<std::borrow::Cow<'_, [u8]>> {
+    self
+      .0
+      .changeset(node)
+      .map(|arrived| std::borrow::Cow::Borrowed(arrived.text.as_slice()))
+  }
+
+  fn manifest_text(&self, node: &slates_hg::Node) -> Option<std::borrow::Cow<'_, [u8]>> {
+    self
+      .0
+      .manifest(node)
+      .map(|arrived| std::borrow::Cow::Borrowed(arrived.text.as_slice()))
+  }
+
+  fn file_text(&self, path: &[u8], node: &slates_hg::Node) -> Option<std::borrow::Cow<'_, [u8]>> {
+    self
+      .0
+      .file(path, node)
+      .map(|arrived| std::borrow::Cow::Borrowed(arrived.text.as_slice()))
+  }
+
+  fn stores_bytes(&self) -> bool {
+    false
+  }
+}
+
+/// The changegroup of `answer` (a `getbundle` answered `200`, uncompressed) verified against `held` by the push's own
+/// verifier: every text rebuilt and hashed to its node.
+fn verified_clone(
+  answer: &(u16, String, Vec<u8>),
+  held: &dyn slates_hg::push::verify::Held,
+) -> slates_hg::push::verify::Verified {
+  assert_eq!(answer.0, 200, "{}", String::from_utf8_lossy(&answer.2));
+  let stream = answer
+    .2
+    .strip_prefix(b"\x04none")
+    .expect("an uncompressed answer");
+  let mut room = slates_hg::Admission::new(u64::MAX);
+  let bundle = Bundle2::decode(stream, &mut room).expect("a bundle2");
+  let (index, part) = bundle
+    .top_level()
+    .find(|(_, part)| part.is(b"changegroup"))
+    .expect("a changegroup part");
+  let version =
+    slates_hg::changegroup::Version::from_part_param(part.param(b"version")).expect("a version");
+  let part = slates_hg::push::ChangegroupPart {
+    version,
+    changesets: None,
+    target_phase: None,
+    tree_manifests: false,
+    payload: bundle.payload_bytes(index, &mut room).expect("its payload"),
+  };
+  slates_hg::push::verify::verify(&part, held, &mut room).expect("every text hashes to its node")
+}
+
+/// The id of the repository named `name` on [`REPOSITORY`]'s partition.
+fn repository_named(daemon: &Daemon, name: String) -> slates_db::catalog::RepositoryId {
+  crate::daemon::observe_at(daemon, REPOSITORY, move |state| {
+    state
+      .db
+      .partition()
+      .repositories()
+      .repository_named(&name)
+      .map(|record| record.id)
+  })
+  .expect("the repository's record")
+}
+
+/// `repository`'s changelog and manifest rows on its shard: how many, how many of their objects with any bytes have any
+/// window held in its content store, and those objects' bytes. The empty window (a manifest kept as an empty delta) is
+/// never let go and holds no bytes (`LetGoRefused::Empty`), so it is not counted.
+fn log_windows_held(
+  daemon: &Daemon,
+  repository: slates_db::catalog::RepositoryId,
+) -> (usize, usize, u64) {
+  crate::daemon::observe_at(daemon, REPOSITORY, move |state| {
+    crate::vcs_store::lent_state(state, |state| {
+      let (content, store) = state.vcs_stores.mercurial_ref(repository)?;
+      let index = &store.index;
+      let changesets = (0..index.len(content, slates_hg::index::Log::Changelog))
+        .map(|rev| index.changeset(content, rev).map(|row| (row.text, row.len)));
+      let manifests = (0..index.len(content, slates_hg::index::Log::Manifest)).map(|rev| {
+        index
+          .revision(content, slates_hg::index::Log::Manifest, rev)
+          .map(|row| (row.bytes, row.len))
+      });
+      let objects = changesets.chain(manifests).collect::<Option<Vec<_>>>()?;
+      let held: Vec<u64> = objects
+        .iter()
+        .filter(|(object, _)| content.len_of(object).is_some_and(|len| len > 0))
+        .filter(|(object, _)| {
+          content
+            .object_layout(object)
+            .iter()
+            .any(|(window, _)| !content.is_away(window))
+        })
+        .map(|(_, len)| *len)
+        .collect();
+      Some((objects.len(), held.len(), held.iter().sum()))
+    })
+  })
+  .expect("the repository's rows")
+}
+
+/// `repository`'s file revisions on its shard: how many, how many of their bytes' objects with any bytes have a window
+/// held in its content store, and those objects' bytes (as [`log_windows_held`] counts the logs').
+fn file_windows_held(
+  daemon: &Daemon,
+  repository: slates_db::catalog::RepositoryId,
+) -> (usize, usize, u64) {
+  crate::daemon::observe_at(daemon, REPOSITORY, move |state| {
+    crate::vcs_store::lent_state(state, |state| {
+      let (content, store) = state.vcs_stores.mercurial_ref(repository)?;
+      let index = &store.index;
+      let mut objects = Vec::new();
+      let paths: Vec<Vec<u8>> = index.file_logs(content).map(<[u8]>::to_vec).collect();
+      for path in &paths {
+        let log = slates_hg::index::Log::File(path);
+        for rev in 0..index.len(content, log) {
+          let row = index.revision(content, log, rev)?;
+          objects.push(row.bytes);
+        }
+      }
+      let held: Vec<u64> = objects
+        .iter()
+        .filter(|object| content.len_of(object).is_some_and(|len| len > 0))
+        .filter(|object| {
+          content
+            .object_layout(object)
+            .iter()
+            .any(|(window, _)| !content.is_away(window))
+        })
+        .map(|object| content.len_of(object).unwrap_or(0))
+        .collect();
+      Some((objects.len(), held.len(), held.iter().sum()))
+    })
+  })
+  .expect("the repository's file rows")
+}
+
+/// Lets go every object `repository`'s changelog and manifest rows name on its shard: how many of those with any bytes
+/// are let go after, by the landing (goal 93, C1 (1) P5: once its push committed) or here.
 fn let_go_logs(daemon: &Daemon, repository: slates_db::catalog::RepositoryId) -> usize {
   crate::daemon::observe_at(daemon, REPOSITORY, move |state| {
     crate::vcs_store::lent_state(state, |state| {
@@ -5320,16 +6640,91 @@ fn let_go_logs(daemon: &Daemon, repository: slates_db::catalog::RepositoryId) ->
             .map(|row| row.bytes)
         });
         let identities = changesets.chain(manifests).collect::<Option<Vec<_>>>()?;
+        for identity in &identities {
+          content.let_go_object(identity);
+        }
         Some(
           identities
             .iter()
-            .filter(|identity| content.let_go_object(identity) > 0)
+            .filter(|identity| content.len_of(identity).is_some_and(|len| len > 0))
+            .filter(|identity| {
+              let layout = content.object_layout(identity);
+              !layout.is_empty() && layout.iter().all(|(window, _)| content.is_away(window))
+            })
             .count(),
         )
       })
     })
   })
   .expect("the repository's rows")
+}
+
+/// One changelog or manifest revision as [`log_rows`] reads it: its node, its parents' nodes, and its text read from the
+/// content store (none where not held).
+type LogRow = (
+  slates_hg::Node,
+  (slates_hg::Node, slates_hg::Node),
+  Option<Vec<u8>>,
+);
+
+/// Each changelog and manifest revision of `repository` as its shard holds it ([`LogRow`]).
+fn log_rows(daemon: &Daemon, repository: slates_db::catalog::RepositoryId) -> Vec<LogRow> {
+  crate::daemon::observe_at(daemon, REPOSITORY, move |state| {
+    crate::vcs_store::lent_state(state, |state| {
+      crate::vcs_store::within_budget(state, 0, |stores| {
+        let (content, store) = stores.mercurial(repository)?;
+        let index = &store.index;
+        let mut rows = Vec::new();
+        for log in [
+          slates_hg::index::Log::Changelog,
+          slates_hg::index::Log::Manifest,
+        ] {
+          let parent = |rev: u32| match log {
+            _ if rev == slates_hg::index::NONE => Some(slates_hg::NULL_NODE),
+            slates_hg::index::Log::Changelog => index.changeset(content, rev).map(|row| row.node),
+            _ => index.revision(content, log, rev).map(|row| row.node),
+          };
+          for rev in 0..index.len(content, log) {
+            let (node, p1, p2, text) = match log {
+              slates_hg::index::Log::Changelog => {
+                let row = index.changeset(content, rev)?;
+                (
+                  row.node,
+                  row.p1,
+                  row.p2,
+                  content.object_bytes(&row.text, row.len),
+                )
+              }
+              _ => {
+                let row = index.revision(content, log, rev)?;
+                (
+                  row.node,
+                  row.p1,
+                  row.p2,
+                  index.revision_text(content, log, rev),
+                )
+              }
+            };
+            rows.push((node, (parent(p1)?, parent(p2)?), text));
+          }
+        }
+        Some(rows)
+      })
+    })
+  })
+  .expect("the repository's rows")
+}
+
+/// How many of `rows` ([`log_rows`]) have a text that hashes, with their parents, to their node.
+fn log_texts_hashing_to_their_nodes(rows: &[LogRow]) -> usize {
+  rows
+    .iter()
+    .filter(|(node, (p1, p2), text)| {
+      text
+        .as_deref()
+        .is_some_and(|text| slates_hg::node::compute(p1, p2, text).ok() == Some(*node))
+    })
+    .count()
 }
 
 /// A log's revisions as [`log_texts`] reads them: each one's node and its text, none where it is not held.
@@ -5366,6 +6761,17 @@ fn log_texts(
     })
   })
   .expect("the repository's rows")
+}
+
+/// Publishes the repository's shard and answers its capacity after. A committed publication gives the arena's wholly free
+/// extents back to the pool (`Store::release_idle`), as the sweep's may at any moment, so what follows grows from the
+/// pool for its room, never only from the slack a push left behind (w-tsan, 2026-11-23: a bring-back that met the slack
+/// alone was refused at the 49th of 120 files).
+fn published_down_to_demand(daemon: &Daemon) -> u64 {
+  crate::daemon::observe_at(daemon, REPOSITORY, |state| {
+    crate::verbs::publish_shard(state).expect("the repository's shard published");
+    state.store.budget.capacity()
+  })
 }
 
 /// Whether the repository's shard's content store reads each of `texts`' windows (none for one let go).
@@ -6046,4 +7452,676 @@ fn concurrent_fetches_over_a_let_go_pack_all_succeed_without_evicting_each_other
       "worker {idx} failed: status={status}, whole={whole}"
     );
   }
+}
+
+/// The stages of a fetch steps' work as the repository's shard counted them: the steps long by their work, by its longest
+/// stage (choose, begin, write), and each stage's longest.
+fn work_stages(daemon: &Daemon) -> ([u64; 3], [u64; 3]) {
+  let by = |names: [&'static str; 3]| names.map(|name| counted_on(daemon, REPOSITORY, name));
+  (
+    by(crate::vcs_store::upload::LONG_WORK_BY_STAGE),
+    by(crate::vcs_store::upload::WORK_NS_MOST),
+  )
+}
+
+/// The phases of a fetch's steps as the repository's shard counted them: the steps past the quantum by their longest
+/// phase, and each phase's longest.
+fn step_phases(daemon: &Daemon) -> ([u64; 5], [u64; 5]) {
+  let by = |names: [&'static str; 5]| names.map(|name| counted_on(daemon, REPOSITORY, name));
+  (
+    by(crate::vcs_store::upload::LONG_STEPS_BY_PHASE),
+    by(crate::vcs_store::upload::PHASE_NS_MOST),
+  )
+}
+
+/// Main 01a20182's order of 2026-11-25 (78 to 87 % of a clone's polls still past the step quantum once the walk took a
+/// tree's entries one a unit; which part of a fetch's step runs long). Do: start a two-shard store-backed daemon with its
+/// edge; push a create of `main` at a commit of one [`LET_GO_FILE`]-byte file; clone it over the edge. Expect: the clone
+/// `200`; each phase of its steps timed (the answer's own step the longest of some, above nothing); and the steps past
+/// the quantum counted each under one phase (`vcs_store.git_upload.long_steps.{refs,lend,work,settle,count}`), no more of
+/// them than the fetch's steps. Red before: no phase counted.
+#[test]
+fn a_fetchs_long_steps_are_counted_by_the_phase_of_the_step_that_ran_longest() {
+  let (identity, certificate) = identity();
+  let daemon = daemon(identity);
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = name_on_the_repositorys_partition();
+  create(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let edge = (port, &certificate);
+  let (request, commit) = large_create(LET_GO_FILE);
+  assert_git_pushed(&pushed(edge, &name, &request));
+  let steps_counted = || counted_on(&daemon, REPOSITORY, crate::vcs_store::upload::STEPS);
+  let steps_before = steps_counted();
+  let fetched = uploaded(edge, &name, &fetch_of(commit));
+  let steps = steps_counted().saturating_sub(steps_before);
+  let (long, most) = step_phases(&daemon);
+  let (long_work, work_most) = work_stages(&daemon);
+  let units = |names: [&'static str; slates_git::negotiation::KINDS]| {
+    names.map(|name| counted_on(&daemon, REPOSITORY, name))
+  };
+  let (long_units, unit_most) = (
+    units(crate::vcs_store::upload::LONG_UNITS),
+    units(crate::vcs_store::upload::UNIT_NS_MOST),
+  );
+  daemon.stop();
+  eprintln!("choosing units by kind: long {long_units:?}, longest ns {unit_most:?}");
+  assert!(
+    unit_most.iter().any(|most| *most > 0),
+    "the choosing's units timed by kind: {unit_most:?}"
+  );
+  eprintln!("work by stage (choose, begin, write): long {long_work:?}, longest ns {work_most:?}");
+  assert!(work_most[2] > 0, "the pack's writes timed: {work_most:?}");
+  assert!(
+    long_work.iter().sum::<u64>() <= long[2],
+    "a step long by its work counted under one stage: {long_work:?} of {}",
+    long[2]
+  );
+  eprintln!("fetch steps by phase: long {long:?}, longest ns {most:?}, of {steps} steps");
+  assert_eq!(fetched.0, 200);
+  assert!(most[2] > 0, "the answer's own step timed: {most:?}");
+  assert!(
+    steps > 0 && long.iter().sum::<u64>() <= steps,
+    "a long step counted once: {long:?} of {steps}"
+  );
+}
+
+/// Shape: the commits of [`tagged_line_create`]'s line, every second one tagged: a derivation of many versions, so the
+/// one begun behind the push is still under way when a request arrives.
+const LISTED_LINE: usize = 300;
+
+/// Stock git's request creating `main` at a line of [`LISTED_LINE`] commits of one file each and a lightweight tag at every
+/// second commit, `refs/tags/v<n>`.
+fn tagged_line_create() -> Vec<u8> {
+  use slates_git::object_name::Kind;
+  let mut texts: Vec<(Kind, Vec<u8>)> = Vec::new();
+  let mut commits: Vec<ObjectId> = Vec::new();
+  for at in 0..LISTED_LINE {
+    let blob = format!("line {at}\n").into_bytes();
+    let mut tree = b"100644 f\0".to_vec();
+    tree.extend_from_slice(git_name(Kind::Blob, &blob).as_bytes());
+    let parent = commits
+      .last()
+      .map(|parent| format!("parent {parent}\n"))
+      .unwrap_or_default();
+    let commit = format!(
+      "tree {}\n{parent}author A <a@example.com> {} +0000\ncommitter A <a@example.com> {} +0000\n\nline {at}\n",
+      git_name(Kind::Tree, &tree),
+      1_700_000_000 + at,
+      1_700_000_000 + at,
+    )
+    .into_bytes();
+    commits.push(git_name(Kind::Commit, &commit));
+    texts.extend([
+      (Kind::Commit, commit),
+      (Kind::Tree, tree),
+      (Kind::Blob, blob),
+    ]);
+  }
+  let objects: Vec<(Kind, &[u8])> = texts
+    .iter()
+    .map(|(kind, bytes)| (*kind, bytes.as_slice()))
+    .collect();
+  let pack = stored_pack(&objects);
+  let mut request = Vec::new();
+  let head = commits.last().expect("a head");
+  let line = format!("{ZERO} {head} refs/heads/main\0 report-status");
+  pktline::write(Packet::Data(line.as_bytes()), &mut request).expect("the command");
+  for at in 0..LISTED_LINE / 2 {
+    let line = format!("{ZERO} {} refs/tags/v{at}", commits[2 * at]);
+    pktline::write(Packet::Data(line.as_bytes()), &mut request).expect("a command");
+  }
+  pktline::write(Packet::Flush, &mut request).expect("the flush");
+  request.extend_from_slice(&pack);
+  request
+}
+
+/// Shape: how long a listing of a repository's refs may take on a developer's debug build while a derivation runs behind
+/// a push of it, scaled by the lane's slowdown (`crate::test_lane`: a bet on the daemon's speed, not the rule; the rule is
+/// the reader's turns unmoved).
+const LISTING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The derive turns a request drove and the encoding's, on the repository's shard.
+fn read_driven_turns(daemon: &Daemon) -> u64 {
+  counted_on(daemon, REPOSITORY, crate::vcs_store::git_derive::READ_TURNS)
+    + counted_on(daemon, REPOSITORY, "vcs_store.git_encode.turns")
+}
+
+/// Main 01a20182's ruling of 2026-11-25 (TSan diag 9: a listing after a push read as waiting for the derivation, the
+/// counter moved 4 → 9 by the task deriving behind the push, which a listing never drives). Do: start a store-backed
+/// daemon with its edge; push [`tagged_line_create`] (a derivation of 151 versions begins behind it as it ends); list its
+/// refs over v2 `ls-refs` at once, the derivation still under way. Expect: the listing `200`, naming `main`; no derive or
+/// encoding turn a request drove moved by it (`vcs_store.git_derive.read_turns`, `git_encode.turns`), however far the task
+/// behind got meanwhile; and its answer within [`LISTING_PATIENCE`] times the lane's slowdown, the task behind yielding the
+/// shard each quantum. Red with one count of every derive turn: the task behind's turns moved it.
+#[test]
+fn a_ref_listing_during_a_derivation_behind_a_push_drives_none_of_it() {
+  let (identity, certificate) = identity();
+  let daemon = daemon(identity);
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = name_on_the_repositorys_partition();
+  create(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let edge = (port, &certificate);
+  let created = pushed(edge, &name, &tagged_line_create());
+  let before = read_driven_turns(&daemon);
+  let began = std::time::Instant::now();
+  let listed = uploaded(edge, &name, &ls_refs_all());
+  let took = began.elapsed();
+  let after = read_driven_turns(&daemon);
+  let behind = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::git_derive::BEHIND_TURNS,
+  );
+  daemon.stop();
+  eprintln!(
+    "listing: {took:?}, read-driven turns {before} → {after}, the task behind's turns {behind}"
+  );
+  assert_git_pushed(&created);
+  assert_eq!(listed.0, 200);
+  assert!(
+    String::from_utf8_lossy(&listed.1).contains("refs/heads/main"),
+    "the listing names main"
+  );
+  assert!(behind > 0, "a derivation ran behind the push");
+  assert_eq!(
+    after, before,
+    "no derive or encoding turn the listing drove"
+  );
+  let patience = LISTING_PATIENCE
+    .saturating_mul(u32::try_from(crate::test_lane::slowdown()).unwrap_or(u32::MAX));
+  assert!(
+    took <= patience,
+    "the listing answered within {patience:?}: {took:?}"
+  );
+}
+
+/// The choosing units' counters name the negotiation's kinds in its order (`slates_git::negotiation::UnitKind::ALL`), so a
+/// unit's time is counted under its own kind.
+#[test]
+fn the_choosing_units_counters_follow_the_negotiations_kinds() {
+  use slates_git::negotiation::{KINDS, UnitKind};
+  let named: [(UnitKind, &str); KINDS] = [
+    (UnitKind::Ready, "ready"),
+    (UnitKind::Cut, "cut"),
+    (UnitKind::Tips, "tips"),
+    (UnitKind::Mark, "mark"),
+    (UnitKind::OpenTree, "open_tree"),
+    (UnitKind::TakeEntry, "take_entry"),
+    (UnitKind::Frame, "frame"),
+    (UnitKind::Commits, "commits"),
+    (UnitKind::Edges, "edges"),
+    (UnitKind::Haves, "haves"),
+    (UnitKind::Choose, "choose"),
+    (UnitKind::Wants, "wants"),
+    (UnitKind::Carried, "carried"),
+    (UnitKind::Tags, "tags"),
+    (UnitKind::Done, "done"),
+  ];
+  for (at, (kind, name)) in named.iter().enumerate() {
+    assert_eq!(UnitKind::ALL[at], *kind);
+    assert!(crate::vcs_store::upload::UNITS_BY_KIND[at].ends_with(&format!(".{name}")));
+    assert!(crate::vcs_store::upload::LONG_UNITS[at].ends_with(&format!(".{name}")));
+    assert!(crate::vcs_store::upload::UNIT_NS_MOST[at].ends_with(&format!(".{name}")));
+  }
+}
+
+/// Fetches at once of one history ([`a_fetchs_choosing_steps_end_within_the_span_their_pace_allowed`]): enough that
+/// each one's steps find the others waiting.
+/// Derived: four clients, three waiting behind any one's step.
+const FETCHERS: usize = 4;
+
+/// `request` sent on `FETCHERS` connections at once; each answer's status.
+fn fetched_at_once(
+  port: u16,
+  certificate: &CertificateDer<'static>,
+  name: &str,
+  request: &[u8],
+) -> Vec<u16> {
+  std::thread::scope(|scope| {
+    let asks: Vec<_> = (0..FETCHERS)
+      .map(|_| scope.spawn(|| uploaded((port, certificate), name, request).0))
+      .collect();
+    asks
+      .into_iter()
+      .map(|ask| ask.join().expect("a fetch"))
+      .collect()
+  })
+}
+
+/// A-783's pace for a fetch's choosing (main's order of 2026-11-25: a choose step asked whether it was spent only after
+/// each unit, so every step ran past its quantum by up to a unit, 82 % of a clone's polls). Do: start a store-backed
+/// daemon with its edge; push [`tagged_line_create`]; list its refs; fetch `main`'s head on [`FETCHERS`] connections at
+/// once, each one's steps finding the others waiting. Expect: every fetch `200`; the choosing units timed by kind; and
+/// no choosing step past the span its pace allowed (its quantum, or the quanta it took while nobody waited) by more than
+/// its last unit ran past that kind's estimate, unless one unit alone was past the quantum
+/// (`vcs_store.git_upload.choose_overran` zero; those units counted by kind, `long_units`). Red before: a step granted
+/// its next unit while its quantum had any time left, whatever the unit's kind cost.
+#[test]
+fn a_fetchs_choosing_steps_end_within_the_span_their_pace_allowed() {
+  let (identity, certificate) = identity();
+  let daemon = daemon(identity);
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = name_on_the_repositorys_partition();
+  create(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  assert_git_pushed(&pushed((port, &certificate), &name, &tagged_line_create()));
+  let listed = uploaded((port, &certificate), &name, &ls_refs_all());
+  let head = String::from_utf8_lossy(&listed.1)
+    .lines()
+    .find(|line| line.ends_with("refs/heads/main"))
+    .and_then(|line| line.get(4..44))
+    .map(named)
+    .expect("main listed");
+  let statuses = fetched_at_once(port, &certificate, &name, &fetch_of(head));
+  let overran = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::upload::CHOOSE_OVERRAN,
+  );
+  let most =
+    crate::vcs_store::upload::UNIT_NS_MOST.map(|name| counted_on(&daemon, REPOSITORY, name));
+  let long = crate::vcs_store::upload::LONG_UNITS.map(|name| counted_on(&daemon, REPOSITORY, name));
+  daemon.stop();
+  eprintln!("choose: {overran} overran; units past the quantum alone {long:?}; longest {most:?}");
+  assert!(
+    statuses.iter().all(|status| *status == 200),
+    "every fetch answered: {statuses:?}"
+  );
+  assert!(most.iter().any(|ns| *ns > 0), "the choosing units timed");
+  assert_eq!(
+    overran, 0,
+    "no choosing step past the span its pace allowed"
+  );
+}
+
+/// Shape: the commits past the first in [`tree_chained_create`]'s line: enough that its trees' chain runs past one
+/// delta, as a directory's revisions do in `git pack-objects`' pack.
+const TREE_CHAIN: usize = 12;
+
+/// Stock git's request creating `main` at the last of `depth + 1` commits, each a child of the one before, commit `k`'s
+/// tree naming files `f000` to its own `k`, each a small blob of its own: each tree is the one before with one entry
+/// more, and the pack holds the first whole and each later one as an offset delta against the one before it, as
+/// `git pack-objects` stores a directory's revisions. The request, and the last commit.
+fn tree_chained_create(depth: usize) -> (Vec<u8>, ObjectId) {
+  use slates_git::entry::{self, Header, Representation};
+  use slates_git::object_name::Kind;
+  let blobs: Vec<Vec<u8>> = (0..=depth)
+    .map(|k| format!("file {k}\n").into_bytes())
+    .collect();
+  let mut trees: Vec<Vec<u8>> = Vec::new();
+  let mut tree = Vec::new();
+  for (k, blob) in blobs.iter().enumerate() {
+    tree.extend_from_slice(format!("100644 f{k:03}\0").as_bytes());
+    tree.extend_from_slice(git_name(Kind::Blob, blob).as_bytes());
+    trees.push(tree.clone());
+  }
+  let mut commits: Vec<Vec<u8>> = Vec::new();
+  let mut parent: Option<ObjectId> = None;
+  for tree in &trees {
+    let parent_line = parent
+      .map(|id| format!("parent {id}\n"))
+      .unwrap_or_default();
+    let commit = format!(
+      "tree {}\n{parent_line}author A <a@example.com> 1700000000 +0000\n\
+       committer A <a@example.com> 1700000000 +0000\n\ntree chained\n",
+      git_name(Kind::Tree, tree)
+    )
+    .into_bytes();
+    parent = Some(git_name(Kind::Commit, &commit));
+    commits.push(commit);
+  }
+  let count = u32::try_from(blobs.len() * 3).expect("a count");
+  let mut pack = Vec::new();
+  let mut writer = slates_git::pack::Writer::new(GitFormat::Sha1, count, &mut pack);
+  let mut at = entry::PACK_HEADER_LEN;
+  let mut put = |representation: Representation, data: &[u8], size: usize, at: &mut u64| {
+    let header = Header {
+      representation,
+      size: u64::try_from(size).expect("a size"),
+    };
+    let zlib = stored_zlib(data);
+    let began = *at;
+    entry::write(header, began, &mut writer).expect("the entry's header");
+    slates_git::out::Out::put(&mut writer, &zlib);
+    *at = began
+      + entry::written_len(header, began).expect("the header's length")
+      + u64::try_from(zlib.len()).expect("a length");
+    began
+  };
+  for blob in &blobs {
+    put(Representation::Whole(Kind::Blob), blob, blob.len(), &mut at);
+  }
+  let mut base = put(
+    Representation::Whole(Kind::Tree),
+    &trees[0],
+    trees[0].len(),
+    &mut at,
+  );
+  for k in 1..trees.len() {
+    let delta = slates_git::store::delta_of(&trees[k - 1], &trees[k]).expect("a delta");
+    base = put(
+      Representation::OfsDelta { base },
+      &delta,
+      delta.len(),
+      &mut at,
+    );
+  }
+  for commit in &commits {
+    put(
+      Representation::Whole(Kind::Commit),
+      commit,
+      commit.len(),
+      &mut at,
+    );
+  }
+  writer.finish().expect("the trailer");
+  let tip = parent.expect("a commit");
+  let mut request = Vec::new();
+  let line = format!("{ZERO} {tip} refs/heads/main\0 report-status");
+  pktline::write(Packet::Data(line.as_bytes()), &mut request).expect("the command");
+  pktline::write(Packet::Flush, &mut request).expect("the flush");
+  request.extend_from_slice(&pack);
+  (request, tip)
+}
+
+/// Main's order of 2026-11-25 (its git leg at b4aa00ef8: `open_tree` ran 0.45 to 0.59 ms a unit, about 97 % of the
+/// clone's long units; find what it spends, the parse or the store's read, before slicing it). Do: push
+/// [`tree_chained_create`] of [`TREE_CHAIN`], its trees an offset-delta chain in the pack the store keeps; fetch its
+/// last commit. Expect: `200`, the pack whole; the fetch's tree reads counted applying deltas going up their chains
+/// (`vcs_store.git_upload.tree_deltas` past zero, `tree_deltas_most` at least one), so a clone's `open_tree` can be read
+/// against what its reads apply; and the chain built once over the whole walk, at most [`TREE_CHAIN`] deltas, each tree
+/// after the first read found in the read cache (the walk reads the newest first, so that first read applies the whole
+/// chain), so `tree_deltas_past_one` is that read's all but one. Red before the fetch's read cache: 78 deltas,
+/// 0+1+...+12, every tree's chain rebuilt from its base, since the fork a fetch reads through kept no cache. Red before
+/// the fetch summed `tree_deltas_past_one` with the others: 0 counted, so git/git's leg read 0 past one over 1,810,257
+/// deltas.
+#[test]
+fn a_fetchs_tree_reads_count_the_deltas_they_apply_and_build_a_chain_once() {
+  let (identity, certificate) = identity();
+  let daemon = daemon(identity);
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = name_on_the_repositorys_partition();
+  create(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let edge = (port, &certificate);
+  let (request, tip) = tree_chained_create(TREE_CHAIN);
+  let pushed_pack_objects = {
+    let (_, commands_end) = packets_from(&request, 0);
+    ids_in(&request[commands_end..]).len()
+  };
+  assert_git_pushed(&pushed(edge, &name, &request));
+  let fetched = uploaded(edge, &name, &fetch_under_depth(tip, PAST_THE_TREE));
+  let deltas = counted_on(&daemon, REPOSITORY, crate::vcs_store::upload::TREE_DELTAS);
+  let most = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::upload::TREE_DELTAS_MOST,
+  );
+  let past_one = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::upload::TREE_DELTAS_PAST_ONE,
+  );
+  daemon.stop();
+  eprintln!(
+    "tree reads: {deltas} deltas applied, at most {most} in one, {past_one} past each read's first"
+  );
+  assert_eq!(fetched.0, 200);
+  assert_eq!(ids_in(&fetched_pack(&fetched.1)).len(), pushed_pack_objects);
+  assert!(deltas > 0, "the tree reads applied deltas: {deltas}");
+  assert!(most >= 1, "one tree read applied at least one: {most}");
+  assert_eq!(
+    past_one,
+    most.saturating_sub(1),
+    "the one read building the chain applied all but its first past one"
+  );
+  assert!(
+    deltas <= u64::try_from(TREE_CHAIN).expect("a count"),
+    "the chain built once over the walk: {deltas} deltas against {TREE_CHAIN}"
+  );
+}
+
+/// Shape: the directories [`spread_chained_create`]'s every commit changes, each its own chain of tree revisions.
+const SPREAD_DIRS: usize = 8;
+/// Shape: the commits past the first in [`spread_chained_create`]'s line: each directory's chain runs that deep.
+const SPREAD_DEPTH: usize = 12;
+
+/// Stock git's request creating `main` at the last of `depth + 1` commits, each a child of the one before, whose root
+/// names `dirs` directories, each commit adding one small file to every one of them. So every directory's tree and the
+/// root's change in every commit, and the pack holds each one's first revision whole and every later revision as an
+/// offset delta against that directory's (or the root's) revision before it, as `git pack-objects` chains a project's
+/// directories. A walk reading the newest commit first meets every directory's chain in turn, interleaved, as a real
+/// clone's walk does. The request, the last commit, and the trees it holds.
+fn spread_chained_create(dirs: usize, depth: usize) -> (Vec<u8>, ObjectId, usize) {
+  spread_create(dirs, depth, Deltas::Chained)
+}
+
+/// How [`spread_create`]'s revisions of each directory are stored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Deltas {
+  /// Each against the revision before it: one chain a directory.
+  Chained,
+  /// Each against the directory's first revision, held whole: a base every revision shares, as `git pack-objects`'s
+  /// window often deltas many of a path's revisions against one of them.
+  Star,
+}
+
+/// [`spread_chained_create`]'s history, its directories' revisions stored as `deltas` says.
+fn spread_create(dirs: usize, depth: usize, deltas: Deltas) -> (Vec<u8>, ObjectId, usize) {
+  use slates_git::entry::{self, Header, Representation};
+  use slates_git::object_name::Kind;
+  let mut blobs: Vec<Vec<u8>> = Vec::new();
+  let mut dir_trees: Vec<Vec<Vec<u8>>> = vec![Vec::new(); dirs];
+  let mut dir_tree: Vec<Vec<u8>> = vec![Vec::new(); dirs];
+  let mut roots: Vec<Vec<u8>> = Vec::new();
+  for k in 0..=depth {
+    let mut root = Vec::new();
+    for d in 0..dirs {
+      let blob = format!("dir {d} file {k}\n").into_bytes();
+      dir_tree[d].extend_from_slice(format!("100644 f{k:03}\0").as_bytes());
+      dir_tree[d].extend_from_slice(git_name(Kind::Blob, &blob).as_bytes());
+      blobs.push(blob);
+      dir_trees[d].push(dir_tree[d].clone());
+      root.extend_from_slice(format!("40000 d{d:03}\0").as_bytes());
+      root.extend_from_slice(git_name(Kind::Tree, &dir_tree[d]).as_bytes());
+    }
+    roots.push(root);
+  }
+  let mut commits: Vec<Vec<u8>> = Vec::new();
+  let mut parent: Option<ObjectId> = None;
+  for root in &roots {
+    let parent_line = parent
+      .map(|id| format!("parent {id}\n"))
+      .unwrap_or_default();
+    let commit = format!(
+      "tree {}\n{parent_line}author A <a@example.com> 1700000000 +0000\n\
+       committer A <a@example.com> 1700000000 +0000\n\nspread\n",
+      git_name(Kind::Tree, root)
+    )
+    .into_bytes();
+    parent = Some(git_name(Kind::Commit, &commit));
+    commits.push(commit);
+  }
+  let trees = dirs
+    .saturating_add(1)
+    .saturating_mul(depth.saturating_add(1));
+  let count = u32::try_from(blobs.len() + trees + commits.len()).expect("a count");
+  let mut pack = Vec::new();
+  let mut writer = slates_git::pack::Writer::new(GitFormat::Sha1, count, &mut pack);
+  let mut at = entry::PACK_HEADER_LEN;
+  let mut put = |representation: Representation, data: &[u8], size: usize, at: &mut u64| {
+    let header = Header {
+      representation,
+      size: u64::try_from(size).expect("a size"),
+    };
+    let zlib = stored_zlib(data);
+    let began = *at;
+    entry::write(header, began, &mut writer).expect("the entry's header");
+    slates_git::out::Out::put(&mut writer, &zlib);
+    *at = began
+      + entry::written_len(header, began).expect("the header's length")
+      + u64::try_from(zlib.len()).expect("a length");
+    began
+  };
+  for blob in &blobs {
+    put(Representation::Whole(Kind::Blob), blob, blob.len(), &mut at);
+  }
+  for revisions in dir_trees.iter().chain(std::iter::once(&roots)) {
+    let mut base = put(
+      Representation::Whole(Kind::Tree),
+      &revisions[0],
+      revisions[0].len(),
+      &mut at,
+    );
+    let first = base;
+    for k in 1..revisions.len() {
+      let (from, against) = match deltas {
+        Deltas::Chained => (&revisions[k - 1], base),
+        Deltas::Star => (&revisions[0], first),
+      };
+      let delta = slates_git::store::delta_of(from, &revisions[k]).expect("a delta");
+      base = put(
+        Representation::OfsDelta { base: against },
+        &delta,
+        delta.len(),
+        &mut at,
+      );
+    }
+  }
+  for commit in &commits {
+    put(
+      Representation::Whole(Kind::Commit),
+      commit,
+      commit.len(),
+      &mut at,
+    );
+  }
+  writer.finish().expect("the trailer");
+  let tip = parent.expect("a commit");
+  let mut request = Vec::new();
+  let line = format!("{ZERO} {tip} refs/heads/main\0 report-status");
+  pktline::write(Packet::Data(line.as_bytes()), &mut request).expect("the command");
+  pktline::write(Packet::Flush, &mut request).expect("the flush");
+  request.extend_from_slice(&pack);
+  (request, tip, trees)
+}
+
+/// Main's order of 2026-11-26 (the eviction order needs what a fetch's tree reads inflate whole, against the distinct
+/// bases `git verify-pack -v` finds in the pack offline). Do: push [`spread_create`] of [`SPREAD_DIRS`] directories
+/// [`SPREAD_DEPTH`] revisions deep, each directory's revisions (and the root's) a delta against its first
+/// ([`Deltas::Star`]); fetch its last commit. Expect: `200`, the pack whole; `tree_bases_inflated` at least the
+/// fixture's distinct bases (one a directory and the root's, known from its construction: the floor, every base kept),
+/// and every read that found nothing kept inflating its root (a star's chain is one step, so a read either finds its
+/// tree or its base kept, or inflates the base), its headroom over the floor those reads past each base's first. Red
+/// before the count: 0. Kept oldest-laid first it read 44 (9 first reads and 35 bases given back while their
+/// revisions were still read); with a base found kept again laid again with the newest (`packed::Recent::refresh`), 23
+/// (94 hits), the rest the budget's turnover, its capacity and not its order. With the budget asked past the two chunks
+/// its turnover holds idle (`packed::Recent::budget_keeping`), each base inflated less than twice on average over the
+/// walk (reuse = inflated ÷ distinct under 2): 11 (106 hits). Red before: 23, reuse 2.6.
+#[test]
+fn a_fetchs_tree_reads_count_the_bases_they_inflate_whole() {
+  let (identity, certificate) = identity();
+  let daemon = daemon(identity);
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = name_on_the_repositorys_partition();
+  create(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let edge = (port, &certificate);
+  let (request, tip, trees) = spread_create(SPREAD_DIRS, SPREAD_DEPTH, Deltas::Star);
+  let pushed_pack_objects = {
+    let (_, commands_end) = packets_from(&request, 0);
+    ids_in(&request[commands_end..]).len()
+  };
+  assert_git_pushed(&pushed(edge, &name, &request));
+  let fetched = uploaded(edge, &name, &fetch_under_depth(tip, PAST_THE_TREE));
+  let read = |counter| counted_on(&daemon, REPOSITORY, counter);
+  let (inflated, hits) = (
+    read(crate::vcs_store::upload::TREE_BASES_INFLATED),
+    read(crate::vcs_store::upload::READ_CACHE_HITS),
+  );
+  daemon.stop();
+  let distinct = u64::try_from(SPREAD_DIRS.saturating_add(1)).expect("a count");
+  let trees = u64::try_from(trees).expect("a count");
+  eprintln!(
+    "{trees} star tree reads: {inflated} bases inflated, {distinct} distinct, {hits} read cache hits"
+  );
+  assert_eq!(fetched.0, 200);
+  assert_eq!(ids_in(&fetched_pack(&fetched.1)).len(), pushed_pack_objects);
+  assert!(
+    inflated >= distinct,
+    "each base inflated at least once: {inflated} of {distinct}"
+  );
+  assert!(
+    inflated < distinct.saturating_mul(2),
+    "each base inflated less than twice on average: {inflated} for {distinct}"
+  );
+  assert_eq!(
+    inflated,
+    trees.saturating_sub(hits),
+    "every read finding nothing kept inflated its base"
+  );
+}
+
+/// Main 01a20182's reading of 2026-11-25: on git/git the fetch's read cache cut chain rebuilds by 2.1 % (2,047,136
+/// deltas against 2,004,133; 6,702 hits, its budget at most 3.1 MB, never refused), where a one-directory fixture cut
+/// 85 %: sized for the longest tree's chain alone, every other directory's chain read between two of one directory's
+/// revisions put that chain out. Do: push [`spread_chained_create`] of [`SPREAD_DIRS`] directories [`SPREAD_DEPTH`]
+/// revisions deep; fetch its last commit. Expect: `200`, the pack whole; the read cache widened, never refused, and
+/// every directory's chain (and the root's) kept whole across the interleaved walk: each chain built once, by its first
+/// read, every later read a hit that applies no delta.
+#[test]
+fn a_fetchs_read_cache_keeps_every_interleaved_chain_whole() {
+  let (identity, certificate) = identity();
+  let daemon = daemon(identity);
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = name_on_the_repositorys_partition();
+  create(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let edge = (port, &certificate);
+  let (request, tip, trees) = spread_chained_create(SPREAD_DIRS, SPREAD_DEPTH);
+  let pushed_pack_objects = {
+    let (_, commands_end) = packets_from(&request, 0);
+    ids_in(&request[commands_end..]).len()
+  };
+  assert_git_pushed(&pushed(edge, &name, &request));
+  let fetched = uploaded(edge, &name, &fetch_under_depth(tip, PAST_THE_TREE));
+  let read = |counter| counted_on(&daemon, REPOSITORY, counter);
+  let (hits, widened, refused, budget, deltas) = (
+    read(crate::vcs_store::upload::READ_CACHE_HITS),
+    read(crate::vcs_store::upload::READ_CACHE_WIDENED),
+    read(crate::vcs_store::upload::READ_CACHE_REFUSED),
+    read(crate::vcs_store::upload::READ_CACHE_BUDGET_MOST),
+    read(crate::vcs_store::upload::TREE_DELTAS),
+  );
+  let open_tree = slates_git::negotiation::UnitKind::ALL
+    .iter()
+    .position(|kind| *kind == slates_git::negotiation::UnitKind::OpenTree)
+    .expect("an open_tree kind");
+  let opened = read(crate::vcs_store::upload::UNITS_BY_KIND[open_tree]);
+  daemon.stop();
+  eprintln!(
+    "read cache over {trees} tree reads: {hits} hits, widened {widened}, refused {refused}, budget {budget} B, {deltas} deltas applied, {opened} open_tree units"
+  );
+  assert_eq!(
+    opened,
+    u64::try_from(trees).expect("a count"),
+    "every tree read counted among the open_tree units, what the hits are a share of"
+  );
+  assert_eq!(fetched.0, 200);
+  assert_eq!(ids_in(&fetched_pack(&fetched.1)).len(), pushed_pack_objects);
+  assert!(widened >= 1, "the read cache widened: {widened}");
+  assert_eq!(refused, 0, "never refused room");
+  assert!(budget > 0, "its budget counted: {budget}");
+  let chains = SPREAD_DIRS.saturating_add(1);
+  let later_reads = trees.saturating_sub(chains);
+  assert!(
+    hits >= u64::try_from(later_reads).expect("a count"),
+    "every read past each chain's first a hit: {hits} of {later_reads}"
+  );
+  assert!(
+    deltas <= u64::try_from(chains.saturating_mul(SPREAD_DEPTH)).expect("a count"),
+    "each chain built once: {deltas} deltas against {chains} chains {SPREAD_DEPTH} deep"
+  );
 }

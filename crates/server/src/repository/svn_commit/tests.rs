@@ -219,14 +219,30 @@ pub(crate) fn stored<T: Send + 'static, F: std::future::Future<Output = T> + 'st
 }
 
 /// [`stored`] on a daemon whose configuration `configure` changed first.
-fn stored_configured<T: Send + 'static, F: std::future::Future<Output = T> + 'static>(
+pub(crate) fn stored_configured<T: Send + 'static, F: std::future::Future<Output = T> + 'static>(
   history: impl FnOnce() -> F + Clone + Send + 'static,
   configure: impl FnOnce(&mut crate::DaemonConfig),
 ) -> T {
+  stored_patient(history, (configure, PATIENCE))
+}
+
+/// [`stored_configured`] with `patience` for the history in place of [`PATIENCE`]: for a history whose length is a bet
+/// on the lane's speed ([`lane_patience`]).
+pub(crate) fn stored_patient<T: Send + 'static, F: std::future::Future<Output = T> + 'static>(
+  history: impl FnOnce() -> F + Clone + Send + 'static,
+  (configure, patience): (impl FnOnce(&mut crate::DaemonConfig), std::time::Duration),
+) -> T {
   let (_store, daemon) = crate::test_store::audit_daemon_stored_configured(configure);
-  let out = crate::test_store::run_on_first(&daemon, history, PATIENCE);
+  let out = crate::test_store::run_on_first(&daemon, history, patience);
   daemon.stop();
   out
+}
+
+/// [`PATIENCE`] scaled by the lane's declared slowdown (`crate::test_lane::slowdown`): the patience of a history whose
+/// length is a bet on the lane's speed, never a bound the test asserts the daemon keeps (A-920: a wide import's history
+/// ran past the unscaled patience under ThreadSanitizer, diag 46018002586).
+pub(crate) fn lane_patience() -> std::time::Duration {
+  PATIENCE.saturating_mul(u32::try_from(crate::test_lane::slowdown()).unwrap_or(u32::MAX))
 }
 
 /// The shard's state, borrowed for one step of a history.
@@ -1554,6 +1570,150 @@ fn a_submit_to_a_subversion_green_outside_a_recorded_request_is_refused_and_move
   });
 }
 
+/// Guard-then-apply for a made commit (main's ruling of 2026-11-23 20:51, piece 2; goal 93's correctness): a version no
+/// revision can be made of is refused, never committed alone. Do: submit, as client 7's recorded request 1, a work
+/// making `/trunk/a.txt` and a FIFO `/trunk/p` (a special file, no Subversion node); read its recorded answer, the
+/// green's durable head and the records' youngest revision; then submit a work making `/trunk/b.txt` as request 2.
+/// Expect: the first refused `Unsupported`, recorded, the green's head 0 and the records at revision 0; the second
+/// lands revision 1, the green's head 1. Until then the first committed version 1 alone, with no revision, and the
+/// second was not the revision after the youngest, so none was made: one special file left the green past its records
+/// for good.
+#[test]
+fn a_special_file_refuses_its_submit_and_the_repository_takes_the_next() {
+  stored(|| async move {
+    let (svn, green) = subversion("special").await;
+    let ipc_green = slates_ipc::protocol::VolumeId { bytes: green.bytes };
+    let pipe = crate::vcs_store::paths::tests::Op::Declare(slates_ipc::protocol::WorkOp::Mknod {
+      path: "/trunk/p".to_owned(),
+      node: crate::vcs_store::paths::tests::fifo(),
+    });
+    let alpha = crate::vcs_store::paths::tests::create("/trunk/a.txt", b"alpha\n");
+    on(|state| {
+      crate::vcs_store::paths::tests::submitted_recorded(state, ipc_green, 1, vec![alpha, pipe]);
+    });
+    let first = slates_wire::request::RequestId {
+      client: 7,
+      sequence: 1,
+    };
+    let answered = answer_of(7, first).await;
+    let after_first = on(|state| (state.db.partition().green_head(green), kept(state, svn).0));
+    assert!(
+      matches!(
+        answered,
+        slates_ipc::protocol::ReplyBody::Refused {
+          refusal: Refusal::Unsupported { .. }
+        }
+      ),
+      "a special file's submit is refused typed: {answered:?}"
+    );
+    assert_eq!(after_first, (0, 0), "nothing of the refused version stands");
+    let beta = crate::vcs_store::paths::tests::create("/trunk/b.txt", b"beta\n");
+    on(|state| crate::vcs_store::paths::tests::submitted_recorded(state, ipc_green, 2, vec![beta]));
+    youngest_reaches(svn, 1).await;
+    assert_eq!(on(|state| state.db.partition().green_head(green)), 1);
+  });
+}
+
+/// Guard-then-apply for a made commit's register entry (main's ruling of 2026-11-23 20:51, piece 2). Do: with the
+/// shard's budget refusing the next made revision's growth, submit a work making `/trunk/a.txt` as client 7's recorded
+/// request 1; read its recorded answer, the green's durable head, the records' youngest revision and the register's
+/// entries; then submit a work making `/trunk/b.txt` as request 2. Expect: the first refused `BudgetExceeded`,
+/// recorded, the green's head 0, the records at revision 0 and the register holding the creation alone; the second
+/// lands revision 1, the green's head 1. Until then the entry's commit ran after the version's parts in the one step,
+/// and its refusal left the version committed and answered with no revision on the store or entry in the register.
+#[test]
+fn a_made_entry_its_guard_refuses_leaves_nothing_of_the_version() {
+  stored(|| async move {
+    let (svn, green) = subversion("guarded").await;
+    let ipc_green = slates_ipc::protocol::VolumeId { bytes: green.bytes };
+    super::REFUSE_MADE_ENTRY.with(|refuse| refuse.set(true));
+    let alpha = crate::vcs_store::paths::tests::create("/trunk/a.txt", b"alpha\n");
+    on(|state| {
+      crate::vcs_store::paths::tests::submitted_recorded(state, ipc_green, 1, vec![alpha])
+    });
+    let first = slates_wire::request::RequestId {
+      client: 7,
+      sequence: 1,
+    };
+    let answered = answer_of(7, first).await;
+    let after_first = on(|state| {
+      (
+        state.db.partition().green_head(green),
+        kept(state, svn).0,
+        logged(state, svn).len(),
+      )
+    });
+    assert!(
+      matches!(
+        answered,
+        slates_ipc::protocol::ReplyBody::Refused {
+          refusal: Refusal::BudgetExceeded { available: 0 }
+        }
+      ),
+      "the guard's refusal answers the submit: {answered:?}"
+    );
+    assert_eq!(
+      after_first,
+      (0, 0, 1),
+      "nothing of the refused version stands"
+    );
+    let beta = crate::vcs_store::paths::tests::create("/trunk/b.txt", b"beta\n");
+    on(|state| crate::vcs_store::paths::tests::submitted_recorded(state, ipc_green, 2, vec![beta]));
+    youngest_reaches(svn, 1).await;
+    assert_eq!(on(|state| state.db.partition().green_head(green)), 1);
+  });
+}
+
+/// A-664's Subversion objects (main's question of 2026-11-23 22:08: what makes a copy the index names without the
+/// submit's copy). Do: make a Subversion repository; submit a work making `/trunk/a.txt` and `/branches`; submit a work
+/// copying `/trunk` to `/branches/b`; then submit a work editing `/branches/b/a.txt`, each a recorded request. Expect:
+/// revision 3 made, one row modifying `/branches/b/a.txt`, the green's head 3.
+#[test]
+fn t_a664_svn_an_edit_beneath_an_earlier_copy_is_a_revision() {
+  stored(|| async move {
+    let (svn, green) = subversion("beneath").await;
+    let ipc_green = slates_ipc::protocol::VolumeId { bytes: green.bytes };
+    let first = vec![
+      crate::vcs_store::paths::tests::create("/trunk/a.txt", b"alpha\n"),
+      crate::vcs_store::paths::tests::Op::Declare(slates_ipc::protocol::WorkOp::Mkdir {
+        path: "/branches".to_owned(),
+      }),
+    ];
+    on(|state| crate::vcs_store::paths::tests::submitted_recorded(state, ipc_green, 1, first));
+    youngest_reaches(svn, 1).await;
+    let copy = crate::vcs_store::paths::tests::Op::Declare(slates_ipc::protocol::WorkOp::Copy {
+      from: "/trunk".to_owned(),
+      to: "/branches/b".to_owned(),
+      version: None,
+      replace: false,
+    });
+    on(|state| crate::vcs_store::paths::tests::submitted_recorded(state, ipc_green, 2, vec![copy]));
+    youngest_reaches(svn, 2).await;
+    let edit = crate::vcs_store::paths::tests::Op::Edit("/branches/b/a.txt", 6, 0, b"beta\n");
+    on(|state| crate::vcs_store::paths::tests::submitted_recorded(state, ipc_green, 3, vec![edit]));
+    let third = slates_wire::request::RequestId {
+      client: 7,
+      sequence: 3,
+    };
+    let answered = answer_of(7, third).await;
+    let rows: Vec<(String, Action)> = on(|state| {
+      state
+        .vcs_stores
+        .subversion_records(svn)
+        .and_then(|records| records.index().changes(3).ok().map(<[ChangedPath]>::to_vec))
+    })
+    .unwrap_or_default()
+    .into_iter()
+    .map(|row| (row.path, row.action))
+    .collect();
+    assert_eq!(
+      (rows, on(|state| state.db.partition().green_head(green))),
+      (vec![("/branches/b/a.txt".to_owned(), Action::Modify)], 3),
+      "the edit's answer: {answered:?}"
+    );
+  });
+}
+
 /// Main's landing order, its crash case. Do: submit a work to a Subversion repository's green as a client's recorded
 /// request, the made-landing task killed before it commits (as a `kill -9` between the store's land and the register's
 /// commit leaves it); make the green and the records again from what is durable, as a restart does; then run the same
@@ -1692,6 +1852,342 @@ fn a_submit_meeting_its_repositorys_landing_turn_held_waits_and_lands_once_it_is
 /// the text resident (the landing lets them go once its changeset is durable), with the green's one hold and no byte
 /// held by its named blocks. It did not weaken: an entry holds no bytes. The green's file and the session's read bring
 /// the windows back from the node's store.
+/// w-hg's let-go sweep, site 2 (main's ruling of 2026-11-24: a write path's bring-back lets go at its owner's end on every
+/// path; measure each suspect). Do: commit a text, whose landing lets its windows go while the green keeps it by name;
+/// then commit a second work whose row names that text (so its staging brings it back whole) and copies from a path no
+/// revision holds (so it is refused after the bring-back). Expect the second commit refused, and no window of the text
+/// resident once it answered.
+#[test]
+fn a_commit_refused_after_bringing_a_landed_text_back_lets_it_go() {
+  use slates_svn::commit::drive::TextSink;
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let asked = (
+    "refused-bring",
+    slates_ipc::protocol::VcsTool::Subversion,
+    slates_ipc::protocol::ObjectFormat::Sha1,
+    "trunk",
+  );
+  let (id, _green) = crate::test_store::create_on(&daemon, 0, &owner(), asked);
+  let bytes = crate::test_store::noise(200 << 10);
+  let committed = bytes.clone();
+  let named = text(&bytes);
+  let second = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let texts = slates_svn::commit::drive::HeldTexts::new();
+      let staged = texts.stage(None).unwrap();
+      texts.append(staged, &committed).unwrap();
+      texts.seal(staged, named.identity).unwrap();
+      let work = Work {
+        head: 0,
+        record: RevisionRecord {
+          transaction: "0-1".to_owned(),
+          changes: vec![
+            row("/trunk", Action::Add, NodeKind::Directory),
+            ChangedPath {
+              path: "/trunk/a.bin".to_owned(),
+              action: Action::Add,
+              kind: NodeKind::File,
+              copy_from: None,
+              text: Some(named),
+              properties: None,
+              mergeinfo_modified: false,
+            },
+          ],
+        },
+        lock_entries: Vec::new(),
+        revision_properties: vec![(b"svn:log".to_vec(), b"first".to_vec())],
+        texts: std::iter::once(named.identity).collect(),
+        property_lists: BTreeMap::new(),
+        locks: CommitLocks::default(),
+      };
+      let landed = super::land_work((&owner(), id), work, &texts).await;
+      assert!(matches!(landed, Some(Ok(_))), "{landed:?}");
+      let copied = Work {
+        head: 1,
+        record: RevisionRecord {
+          transaction: "1-1".to_owned(),
+          changes: vec![ChangedPath {
+            path: "/trunk/b.bin".to_owned(),
+            action: Action::Add,
+            kind: NodeKind::File,
+            copy_from: Some(slates_svn::index::CopySource {
+              path: "/trunk/missing.bin".to_owned(),
+              revision: 1,
+            }),
+            text: Some(named),
+            properties: None,
+            mergeinfo_modified: false,
+          }],
+        },
+        lock_entries: Vec::new(),
+        revision_properties: vec![(b"svn:log".to_vec(), b"refused".to_vec())],
+        texts: std::collections::BTreeSet::new(),
+        property_lists: BTreeMap::new(),
+        locks: CommitLocks::default(),
+      };
+      let texts = slates_svn::commit::drive::HeldTexts::new();
+      super::land_work((&owner(), id), copied, &texts)
+        .await
+        .map(|landed| landed.map(|committed| committed.revision))
+    },
+    std::time::Duration::from_secs(60),
+  );
+  let kept = crate::daemon::observe_first(&daemon, move |state| {
+    resident(state, (named.identity, named.size))
+  });
+  daemon.stop();
+  eprintln!("site 2: the second commit answered {second:?}; the text resident after: {kept}");
+  assert!(matches!(second, Some(Err(_))), "{second:?}");
+  assert!(
+    !kept,
+    "a window of the text brought back stayed resident after the refusal"
+  );
+}
+
+/// w-hg's let-go sweep, site 3 (`svn_texts::bring_whole` failing part way). Do: commit a text, whose landing lets its
+/// windows go while the green keeps it by name; then bring it back whole asking one byte past its length, so every piece
+/// is fetched and put and the read then finds nothing more, and the bring-back is abandoned. Expect it refused, and no
+/// window of the text resident after.
+#[test]
+fn a_bring_back_failing_part_way_leaves_no_window_resident() {
+  use slates_svn::commit::drive::TextSink;
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let asked = (
+    "partial-bring",
+    slates_ipc::protocol::VcsTool::Subversion,
+    slates_ipc::protocol::ObjectFormat::Sha1,
+    "trunk",
+  );
+  let (id, _green) = crate::test_store::create_on(&daemon, 0, &owner(), asked);
+  let bytes = crate::test_store::noise(300 << 10);
+  let committed = bytes.clone();
+  let named = text(&bytes);
+  let brought = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let texts = slates_svn::commit::drive::HeldTexts::new();
+      let staged = texts.stage(None).unwrap();
+      texts.append(staged, &committed).unwrap();
+      texts.seal(staged, named.identity).unwrap();
+      let work = Work {
+        head: 0,
+        record: RevisionRecord {
+          transaction: "0-1".to_owned(),
+          changes: vec![
+            row("/trunk", Action::Add, NodeKind::Directory),
+            ChangedPath {
+              path: "/trunk/a.bin".to_owned(),
+              action: Action::Add,
+              kind: NodeKind::File,
+              copy_from: None,
+              text: Some(named),
+              properties: None,
+              mergeinfo_modified: false,
+            },
+          ],
+        },
+        lock_entries: Vec::new(),
+        revision_properties: vec![(b"svn:log".to_vec(), b"partial".to_vec())],
+        texts: std::iter::once(named.identity).collect(),
+        property_lists: BTreeMap::new(),
+        locks: CommitLocks::default(),
+      };
+      let landed = super::land_work((&owner(), id), work, &texts).await;
+      assert!(matches!(landed, Some(Ok(_))), "{landed:?}");
+      crate::vcs_store::svn_texts::bring_whole(id, named.identity, named.size + 1).await
+    },
+    std::time::Duration::from_secs(60),
+  );
+  let kept = crate::daemon::observe_first(&daemon, move |state| {
+    resident(state, (named.identity, named.size))
+  });
+  daemon.stop();
+  eprintln!("site 3: the bring-back answered {brought}; the text resident after: {kept}");
+  assert!(!brought, "a bring-back past the text's end refused");
+  assert!(
+    !kept,
+    "a window of the abandoned bring-back stayed resident"
+  );
+}
+
+/// w-hg's let-go sweep, site 2's bring-back branch (`bring_texts` refused part way gives back what it brought). Do:
+/// commit two texts, whose landing lets their windows go while the green keeps them by name; then commit a work whose
+/// rows name both, the second with a length one past its own, so the first is brought back whole and the second's
+/// bring-back fails, and the commit is refused `Unstored`. Expect the refusal, and no window of the first text resident.
+#[test]
+fn a_bring_back_refused_part_way_lets_go_what_it_brought() {
+  use slates_svn::commit::drive::TextSink;
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let asked = (
+    "two-brought",
+    slates_ipc::protocol::VcsTool::Subversion,
+    slates_ipc::protocol::ObjectFormat::Sha1,
+    "trunk",
+  );
+  let (id, _green) = crate::test_store::create_on(&daemon, 0, &owner(), asked);
+  let first_bytes = crate::test_store::noise(200 << 10);
+  let second_bytes: Vec<u8> = crate::test_store::noise(201 << 10)
+    .into_iter()
+    .rev()
+    .collect();
+  let (first, second) = (text(&first_bytes), text(&second_bytes));
+  let file = |path: &str, named: Text| ChangedPath {
+    path: path.to_owned(),
+    action: Action::Add,
+    kind: NodeKind::File,
+    copy_from: None,
+    text: Some(named),
+    properties: None,
+    mergeinfo_modified: false,
+  };
+  let answered = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let texts = slates_svn::commit::drive::HeldTexts::new();
+      for (bytes, named) in [(&first_bytes, first), (&second_bytes, second)] {
+        let staged = texts.stage(None).unwrap();
+        texts.append(staged, bytes).unwrap();
+        texts.seal(staged, named.identity).unwrap();
+      }
+      let work = Work {
+        head: 0,
+        record: RevisionRecord {
+          transaction: "0-1".to_owned(),
+          changes: vec![
+            row("/trunk", Action::Add, NodeKind::Directory),
+            file("/trunk/a.bin", first),
+            file("/trunk/b.bin", second),
+          ],
+        },
+        lock_entries: Vec::new(),
+        revision_properties: vec![(b"svn:log".to_vec(), b"two".to_vec())],
+        texts: [first.identity, second.identity].into_iter().collect(),
+        property_lists: BTreeMap::new(),
+        locks: CommitLocks::default(),
+      };
+      let landed = super::land_work((&owner(), id), work, &texts).await;
+      assert!(matches!(landed, Some(Ok(_))), "{landed:?}");
+      let mut wrong = second;
+      wrong.size = second.size + 1;
+      let both = Work {
+        head: 1,
+        record: RevisionRecord {
+          transaction: "1-1".to_owned(),
+          changes: vec![file("/trunk/c.bin", first), file("/trunk/d.bin", wrong)],
+        },
+        lock_entries: Vec::new(),
+        revision_properties: vec![(b"svn:log".to_vec(), b"refused".to_vec())],
+        texts: std::collections::BTreeSet::new(),
+        property_lists: BTreeMap::new(),
+        locks: CommitLocks::default(),
+      };
+      let texts = slates_svn::commit::drive::HeldTexts::new();
+      super::land_work((&owner(), id), both, &texts)
+        .await
+        .map(|landed| landed.map(|committed| committed.revision))
+    },
+    std::time::Duration::from_secs(60),
+  );
+  let kept = crate::daemon::observe_first(&daemon, move |state| {
+    resident(state, (first.identity, first.size))
+  });
+  daemon.stop();
+  eprintln!(
+    "site 2 (bring_texts): the commit answered {answered:?}; the first text resident after: {kept}"
+  );
+  assert!(
+    matches!(answered, Some(Err(Uncommitted::Unstored))),
+    "{answered:?}"
+  );
+  assert!(
+    !kept,
+    "a window of the text brought back before the refusal stayed resident"
+  );
+}
+
+/// TSan diag 45557094379 (the svn crash test's successor held a landed text whole at its start, fetched nothing, let
+/// nothing go, no pin; w-hg's sweep, site 4: `named_lacking` skips a text the restored store holds whole). Do: commit a
+/// text, whose landing lets its windows go; bring it back whole and keep that hold, as the successor's restored store
+/// held it; then take what a recovery of the green reads before its replay (`named_found_whole`) and lets go after it
+/// (`let_go_found_whole`). Expect the text among those found whole and resident until then, and no window of it resident
+/// after, its let-go counted. Red before: the recovery let go only what it brought back, and this text stayed in RAM.
+#[test]
+fn a_recovery_lets_go_a_named_landed_text_it_found_whole() {
+  use slates_svn::commit::drive::TextSink;
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let asked = (
+    "found-whole",
+    slates_ipc::protocol::VcsTool::Subversion,
+    slates_ipc::protocol::ObjectFormat::Sha1,
+    "trunk",
+  );
+  let (id, green) = crate::test_store::create_on(&daemon, 0, &owner(), asked);
+  let bytes = crate::test_store::noise(200 << 10);
+  let committed = bytes.clone();
+  let named = text(&bytes);
+  let brought = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let texts = slates_svn::commit::drive::HeldTexts::new();
+      let staged = texts.stage(None).unwrap();
+      texts.append(staged, &committed).unwrap();
+      texts.seal(staged, named.identity).unwrap();
+      let work = Work {
+        head: 0,
+        record: RevisionRecord {
+          transaction: "0-1".to_owned(),
+          changes: vec![
+            row("/trunk", Action::Add, NodeKind::Directory),
+            ChangedPath {
+              path: "/trunk/a.bin".to_owned(),
+              action: Action::Add,
+              kind: NodeKind::File,
+              copy_from: None,
+              text: Some(named),
+              properties: None,
+              mergeinfo_modified: false,
+            },
+          ],
+        },
+        lock_entries: Vec::new(),
+        revision_properties: vec![(b"svn:log".to_vec(), b"found whole".to_vec())],
+        texts: std::iter::once(named.identity).collect(),
+        property_lists: BTreeMap::new(),
+        locks: CommitLocks::default(),
+      };
+      let landed = super::land_work((&owner(), id), work, &texts).await;
+      assert!(matches!(landed, Some(Ok(_))), "{landed:?}");
+      crate::vcs_store::svn_texts::bring_whole(id, named.identity, named.size).await
+    },
+    std::time::Duration::from_secs(60),
+  );
+  assert!(brought, "the landed text brought back whole");
+  let (found, before, after, counted) = crate::daemon::observe_first(&daemon, move |state| {
+    let found = crate::vcs_store::svn_texts::named_found_whole(state, green);
+    let before = resident(state, (named.identity, named.size));
+    crate::vcs_store::svn_texts::let_go_found_whole(state, &found);
+    let after = resident(state, (named.identity, named.size));
+    let counted = state
+      .refusals
+      .get(crate::vcs_store::svn_texts::NAMED_FOUND_WHOLE)
+      .copied()
+      .unwrap_or(0);
+    (found, before, after, counted)
+  });
+  daemon.stop();
+  assert!(
+    found.contains(&named.identity),
+    "the green names the text and the store holds it whole: {found:?}"
+  );
+  assert!(before, "resident before the recovery's let-go");
+  assert!(
+    !after,
+    "a window of the text still resident after the recovery"
+  );
+  assert!(counted >= 1, "its let-go counted");
+}
+
 #[test]
 fn a_committed_text_is_let_go_by_the_content_store_and_read_through_the_store() {
   use slates_svn::commit::drive::TextSink;
@@ -1822,21 +2318,10 @@ fn a_committed_text_is_let_go_by_the_content_store_and_read_through_the_store() 
 /// 2026-11-23 (A-760 (b) 4d) a landed text's entry stays, held once by the green's name for it, and its windows go
 /// once its changeset is durable on the node's store, so RAM holds nothing of it.
 fn resident(state: &ShardState, (identity, len): (ContentIdentity, u64)) -> bool {
-  let Some(content) = state.vcs_stores.content() else {
-    return false;
-  };
-  let root = slates_vcs::ContentId(identity);
-  let mut at = 0u64;
-  while at < len.max(1) {
-    let Some((window, start, width)) = content.window_holding(&root, len, at) else {
-      return false;
-    };
-    if !content.is_away(&window) {
-      return true;
-    }
-    at = start.saturating_add(width.max(1));
-  }
-  false
+  state
+    .vcs_stores
+    .content()
+    .is_some_and(|content| crate::vcs_store::name_holds::resident(content, identity, len))
 }
 
 /// The content store's holders of the text `identity`: one, the green's, for a text the head names (A-760 (b) 4c).
@@ -2818,6 +3303,103 @@ fn a_work_over_a_subversion_green_reads_and_edits_a_named_text_its_windows_let_g
   });
 }
 
+/// Main's question of 2026-11-23 (the made commit's held verdict, A-805 with A-760 (b) 4d): can the base's windows let go
+/// between the verdict's judge and its apply make the green other than the verdict judged? Do: commit revision 1
+/// (`trunk/a.txt` "alpha\n"); over a work on the green insert "x" at offset 1 of `trunk/a.txt` and submit it as a client's
+/// recorded request, the base text's windows let go in the made commit's step, after its changeset landed and before its
+/// held verdict applies (`svn_made::LET_GO_BEFORE_APPLY`); where the step gave the accept up (counted
+/// `vcs.made.abandoned`, answered `Overloaded` unrecorded), send the same request again. Expect: revision 2 landed once,
+/// the green's file "axlpha\n", what the verdict judged, and the green's head 2; never another file.
+#[test]
+fn a_base_let_go_between_a_held_verdicts_judge_and_apply_never_makes_another_green() {
+  stored(|| async move {
+    use slates_ipc::protocol::{ReplyBody, RequestBody};
+    let (svn, green) = subversion("let-go-apply").await;
+    assert_eq!(commit((&owner(), svn), first(), None).await, answered(1));
+    let alpha = identity(b"alpha\n");
+    let ipc_green = slates_ipc::protocol::VolumeId { bytes: green.bytes };
+    let work = on(|state| made_work(state, ipc_green, ("let-go-apply", "trunk/c.txt", b"c\n")));
+    let edited = on(|state| {
+      crate::vcs_store::paths::tests::ask(
+        state,
+        RequestBody::Edit {
+          work,
+          path: "trunk/a.txt".to_owned(),
+          at: 1,
+          delete_len: 0,
+          bytes: b"x".to_vec(),
+        },
+      )
+    });
+    assert!(!matches!(edited, ReplyBody::Refused { .. }), "{edited:?}");
+    let abandoned = |state: &ShardState| {
+      state
+        .refusals
+        .get(crate::made_commit::ABANDONED)
+        .copied()
+        .unwrap_or(0)
+    };
+    let abandoned_before = on(|state| abandoned(state));
+    crate::vcs_store::svn_made::LET_GO_BEFORE_APPLY.with(|texts| texts.borrow_mut().push(alpha));
+    let submit = slates_wire::request::RequestId {
+      client: 7,
+      sequence: 1,
+    };
+    let send = move |state: &mut ShardState| {
+      crate::verbs::run_recorded_for_test(
+        state,
+        (7, submit),
+        &owner(),
+        crate::identities::authored(work, "edit a named text"),
+      )
+    };
+    let _ = on(send);
+    // The step either applied (revision 2) or gave the accept up; wait for one of them.
+    let deadline = slates_rt::futures::now_ns()
+      .saturating_add(u64::try_from(PATIENCE.as_nanos()).unwrap_or(u64::MAX));
+    let gave_up = loop {
+      let (youngest, given_up) =
+        on(|state| (kept(state, svn).0, abandoned(state) > abandoned_before));
+      if youngest == 2 {
+        break false;
+      }
+      if given_up {
+        break true;
+      }
+      assert!(
+        slates_rt::futures::now_ns() < deadline,
+        "the made commit never ended"
+      );
+      slates_rt::futures::yield_now().await;
+    };
+    eprintln!("held verdict over a base let go before its apply: given up {gave_up}");
+    if gave_up {
+      // Nothing of the accept applied or durable: the same request again runs the verb anew.
+      assert_eq!(
+        on(|state| (state.db.partition().green_head(green), kept(state, svn).0)),
+        (1, 1),
+        "nothing of the given-up accept stands"
+      );
+      let _ = on(send);
+    }
+    let submitted = answer_of(7, submit).await;
+    assert!(
+      !matches!(submitted, ReplyBody::Refused { .. }),
+      "{submitted:?}"
+    );
+    youngest_reaches(svn, 2).await;
+    let file = crate::vcs_store::named_objects::read_file_brought(green, "trunk/a.txt").await;
+    assert_eq!(
+      (
+        file.as_deref(),
+        on(|state| state.db.partition().green_head(green))
+      ),
+      (Some(&b"axlpha\n"[..]), 2),
+      "the green the verdict judged (given up and run again: {gave_up})"
+    );
+  });
+}
+
 /// A-760 (b) 4d (main's order: a server test reading an svn file over a mount after its text left the green, through the
 /// refuse-and-bring-back, with its window let go). A mount's read reaches a green's file through one chain whatever
 /// its bridge (`GreenTree::read_at`, under NFS's, FUSE's and WinFsp's `Bridge::read`), so it is read here as a mount
@@ -2838,7 +3420,7 @@ fn a_mount_read_of_a_named_text_let_go_is_noted_brought_back_and_read_again() {
           let engine = state.greens.get(&green).expect("the green");
           let tree = crate::green_tree::GreenTree::reading(
             &engine,
-            engine.head(),
+            (green, engine.head()),
             crate::vcs_store::named_objects::plane(&state.vcs_stores, &()),
           );
           crate::vcs_store::named_objects::away_scope(|| {
@@ -2856,14 +3438,21 @@ fn a_mount_read_of_a_named_text_let_go_is_noted_brought_back_and_read_again() {
       hash: identity(b"alpha\n"),
       len: 6,
     };
+    let read_at = away.first().and_then(|read| read.at.clone());
     assert_eq!(
       away,
       vec![crate::vcs_store::named_objects::AwayRead {
         identity: alpha,
         offset: 0,
-        len: 6
+        len: 6,
+        at: read_at.clone(),
       }],
       "the miss noted"
+    );
+    assert_eq!(
+      read_at.map(|at| (at.green, at.path)),
+      Some((green, "trunk/a.txt".to_owned())),
+      "noted where it was read"
     );
     let _pins = crate::vcs_store::named_objects::bring_back_reads(&away)
       .await
@@ -2876,4 +3465,161 @@ fn a_mount_read_of_a_named_text_let_go_is_noted_brought_back_and_read_again() {
     );
     assert!(away_again.is_empty(), "met a let-go window again");
   });
+}
+
+/// The Subversion twin of `hg_push::tests::a_submit_over_a_green_whose_repository_awaits_its_rebuild_is_refused_until_it_is_rebuilt`
+/// (main 01a20182's ruling of 2026-11-24 09:46: the refusal is tool-neutral, so its tests hold every tool). Do: make a
+/// Subversion repository and land revision 1 through a client's recorded submit; leave the repository awaiting its
+/// rebuild, its store gone as a successor holds none (`test_store::awaiting_rebuild`); over a work on its green add `/trunk/b.txt` and submit it as a client's
+/// recorded request; then rebuild the repository as its successor does (`test_store::rebuild_after_takeover`, its
+/// records read back from the node's store by the rebuild's task) and resend the submit under the same id. Expect: the
+/// first refused `Overloaded`, counted `merge.made.unbuilt`, the green's head unmoved; the resend accepted, revision 2
+/// made of it. Failing first: a version committed with no revision made of it.
+#[test]
+fn a_submit_over_a_subversion_green_whose_repository_awaits_its_rebuild_is_refused_until_it_is_rebuilt()
+ {
+  stored(|| async move {
+    let (svn, green) = subversion("pending-svn").await;
+    let ipc_green = slates_ipc::protocol::VolumeId { bytes: green.bytes };
+    let first = vec![crate::vcs_store::paths::tests::create(
+      "/trunk/a.txt",
+      b"alpha\n",
+    )];
+    on(|state| crate::vcs_store::paths::tests::submitted_recorded(state, ipc_green, 1, first));
+    youngest_reaches(svn, 1).await;
+    let head = on(|state| state.db.partition().green_head(green));
+    let adopted = on(|state| {
+      let parts = state.db.take_state_log_records();
+      (crate::test_store::awaiting_rebuild(state, svn, true), parts)
+    });
+    let work = on(|state| {
+      made_work(
+        state,
+        ipc_green,
+        ("pending-work", "/trunk/b.txt", b"beta\n"),
+      )
+    });
+    let submit = slates_wire::request::RequestId {
+      client: 7,
+      sequence: 2,
+    };
+    let send = || {
+      on(|state| {
+        crate::verbs::run_recorded_for_test(
+          state,
+          (7, submit),
+          &owner(),
+          crate::identities::authored(work, "pending"),
+        )
+      })
+    };
+    let refused = send();
+    let unbuilt = on(|state| {
+      state
+        .refusals
+        .get(crate::made_commit::MADE_UNBUILT)
+        .copied()
+        .unwrap_or(0)
+    });
+    let unmoved = on(|state| state.db.partition().green_head(green)) == head;
+    assert!(
+      matches!(
+        refused,
+        Some(slates_ipc::protocol::ReplyBody::Refused {
+          refusal: slates_ipc::protocol::Refusal::Overloaded { .. }
+        })
+      ),
+      "refused Overloaded: {refused:?}"
+    );
+    assert_eq!(unbuilt, 1, "counted merge.made.unbuilt");
+    assert!(unmoved, "nothing committed while it awaited");
+    on(|state| crate::test_store::rebuild_after_takeover(state, adopted));
+    crate::vcs_store::rebuilt(svn).await;
+    assert_eq!(on(|state| kept(state, svn).0), 1, "rebuilt to revision 1");
+    let _ = send();
+    youngest_reaches(svn, 2).await;
+    assert_ne!(
+      on(|state| state.db.partition().green_head(green)),
+      head,
+      "the resend committed"
+    );
+  });
+}
+
+proptest::proptest! {
+  #![proptest_config(slates_test_seeds::unseeded(proptest::test_runner::Config::default()))]
+
+  /// A-920 piece 4b (oracle). Do: hash records of up to 4 KiB, the empty one among them, a slice a step
+  /// (`staging::hash_some`, every step spent after its first slice) in slices of 1 to 64 bytes. Expect the record's
+  /// identity (`identity`), byte for byte, in as many steps as it has slices.
+  #[test]
+  fn a_records_identity_hashed_a_slice_a_step_is_its_identity_whole(
+    record in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096),
+    slice in 1usize..64,
+  ) {
+    let mut hasher = blake3::Hasher::new_derive_key(super::IDENTITY_CONTEXT);
+    let mut rest = record.as_slice();
+    let mut steps = 1usize;
+    while !super::staging::hash_some((&mut hasher, &mut rest), slice, &mut || true) {
+      steps += 1;
+    }
+    proptest::prop_assert_eq!(*hasher.finalize().as_bytes(), super::identity(&record));
+    proptest::prop_assert_eq!(steps, record.len().div_ceil(slice).max(1));
+  }
+}
+
+/// The texts a changeset carries as the walk took them whole before A-920 11c (`texts_carried` then): its oracle.
+fn carried_whole(
+  changes: &[ChangedPath],
+  put: &[ContentIdentity],
+) -> Vec<super::landing::LandedText> {
+  let put: std::collections::BTreeSet<&ContentIdentity> = put.iter().collect();
+  let mut seen = std::collections::BTreeSet::new();
+  let mut carried = Vec::new();
+  for change in changes {
+    let Some(text) = change.text else {
+      continue;
+    };
+    if put.contains(&text.identity) && seen.insert(text.identity) {
+      carried.push(super::landing::LandedText {
+        path: change.path.as_bytes().to_vec(),
+        identity: text.identity,
+        len: text.size,
+      });
+    }
+  }
+  carried
+}
+
+/// A-920 11c. Do: walk the texts a changeset of six rows carries a unit a call (`Carrying::unit`): rows whose texts
+/// were put, one whose text was not, one text set at two paths, a deletion with none. Expect: what the whole walk
+/// carries, in the same order (each text once, at its first path), in a unit for every text put and every row.
+#[test]
+fn the_texts_a_changeset_carries_walked_a_unit_a_call_are_the_whole_walks() {
+  let rows = vec![
+    file("/a", Action::Add, b"alpha"),
+    file("/b", Action::Add, b"beta"),
+    file("/c", Action::Add, b"gamma"),
+    file("/d", Action::Add, b"alpha"),
+    row("/e", Action::Delete, NodeKind::File),
+    file("/f", Action::Modify, b"delta"),
+  ];
+  let put = vec![identity(b"alpha"), identity(b"beta"), identity(b"delta")];
+  let mut carrying = super::Carrying::new(put.len());
+  let mut units = 1usize;
+  while !carrying.unit(&rows, &put) {
+    units += 1;
+  }
+  assert_eq!(carrying.carried, carried_whole(&rows, &put));
+  let paths: Vec<Vec<u8>> = carrying
+    .carried
+    .iter()
+    .map(|text| text.path.clone())
+    .collect();
+  assert_eq!(paths, vec![b"/a".to_vec(), b"/b".to_vec(), b"/f".to_vec()]);
+  assert_eq!(
+    units,
+    put.len() + rows.len() + 1,
+    "a unit a text put and a row, then the end"
+  );
 }

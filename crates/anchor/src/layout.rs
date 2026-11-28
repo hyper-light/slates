@@ -18,17 +18,22 @@ pub const MAGIC: u32 = 0x4E41_4C53;
 /// 13 the copies' section and the sum each behind a presence byte, written beside a copy's record alone (checkpoint
 /// version 5, A-626 part 3, continued (1), 2026-11-19), 14 a work's logged journal may hold a copy (`LoggedOp::Copy`,
 /// A-626 part 4, 2026-11-19), 15 a token's credential record keeps its CRAM-MD5 keyed contexts beside its hash
-/// (`CredentialKind::HttpToken`'s field, A-692, 2026-11-19), 16 a green's checkpoint is named, not carried: its record and
-/// a snapshot hold the identity and length its encoding is held under in the owner shard's content store (A-579's last
-/// step, on chain entry format 6's rule, 2026-11-21), 17 a slice's pool extents a run doubling from one unit before the
-/// rest's binary parts, so an extent id names another range of the content object (A-848, 2026-11-21), 18 the pool
-/// region a want word a partition after its owner words (A-853, 2026-11-21), 19 a green's head identity hashes each
-/// file's path, length and plain BLAKE3, not its bytes (A-873, A-760 (b) piece 4a, 2026-11-23): every identity a
+/// (`CredentialKind::HttpToken`'s field, A-692, 2026-11-19), 16 a green's checkpoint is named, not carried: its record
+/// and a snapshot hold the identity and length its encoding is held under in the owner shard's content store (A-579's
+/// last step, on chain entry format 6's rule, 2026-11-21), 17 a slice's pool extents a run doubling from one unit
+/// before the rest's binary parts, so an extent id names another range of the content object (A-848, 2026-11-21), 18
+/// the pool region a want word a partition after its owner words (A-853, 2026-11-21), 19 a green's head identity hashes
+/// each file's path, length and plain BLAKE3, not its bytes (A-873, A-760 (b) piece 4a, 2026-11-23): every identity a
 /// segment of 18 records (chain entries, checkpoints' head checks, merge records, the ledger) was made under the other
-/// rule, and would fence the green it names as diverged, so the segment is refused at adoption. An older segment is
-/// refused, never misread.
+/// rule, and would fence the green it names as diverged, so the segment is refused at adoption, 20 the pool region a
+/// generation word after the want words, moved at every claim and release of an extent (A-906, 2026-11-24: a shard
+/// reads it to know its last count of the pool's free room still holds, where every lend scanned every owner word), 21
+/// a shard's content slice laid in whole pages: its reserve and its write log rounded down to pages, so the checkpoint
+/// slots and the delta log begin on one (main's Windows CI red of 2026-11-27: a reserve no multiple of four pages put
+/// them 1,024 bytes past a page, which a give-back could not take), the slots and the delta log at other offsets of the
+/// content object wherever the reserve was no such multiple. An older segment is refused, never misread.
 /// Format: this layout's number in the history above.
-pub const LAYOUT_VERSION: u32 = 19;
+pub const LAYOUT_VERSION: u32 = 21;
 /// Format: the layout before A-237's host-scoped principals, refused with what to do about it.
 pub const LAYOUT_BEFORE_HOST_SCOPED_PRINCIPALS: u32 = 4;
 /// Format: one content-pool extent's owner word (A-98): 0 while the extent is free, else its owning partition plus
@@ -38,6 +43,29 @@ pub const POOL_WORD_BYTES: usize = 8;
 /// A-848 a run doubling from one unit, then the rest's binary parts: about two per bit of its length in units, cut
 /// off at this many). Extent `partition × this + part`.
 pub const POOL_EXTENTS_PER_PARTITION: usize = 64;
+/// Format: the line a hot word of the segment has to itself (A-906; CLAUDE.md §3, "hot atomics are cache-line
+/// padded"): 128 bytes, the widest cache line slates runs on (Apple silicon's), so a word every lend reads shares its
+/// line with nothing written.
+pub const HOT_LINE_BYTES: usize = 128;
+
+/// Format: the pool region's owner and want words for `partitions` partitions: [`POOL_EXTENTS_PER_PARTITION`] owner words
+/// and one want word a partition (A-98, A-853).
+pub fn pool_owner_and_want_words(partitions: u16) -> u64 {
+  u64::from(partitions).saturating_mul(
+    u64::try_from(POOL_EXTENTS_PER_PARTITION)
+      .unwrap_or(u64::MAX)
+      .saturating_add(1),
+  )
+}
+
+/// Format: the pool generation word's offset in the pool region (A-906): the first [`HOT_LINE_BYTES`] boundary past the
+/// owner and want words, so its line holds nothing else (the region begins on a page).
+pub fn pool_generation_offset(partitions: u16) -> u64 {
+  pool_owner_and_want_words(partitions)
+    .saturating_mul(u64::try_from(POOL_WORD_BYTES).unwrap_or(u64::MAX))
+    .next_multiple_of(u64::try_from(HOT_LINE_BYTES).unwrap_or(u64::MAX))
+}
+
 /// Format: the snapshot slots a partition holds (the committed one and the one being written).
 const SNAPSHOT_SLOTS: usize = 2;
 /// Format: the node-wide consensus publications (regional and root).
@@ -256,6 +284,22 @@ pub const RING_CAPACITY: usize = 16;
 pub const RING_SEQ_BASE: usize = 24;
 /// Format: the byte ring's offset (one cache line of words before it).
 pub const RING_BYTES: usize = 64;
+/// Format: the ring header's marks (A-926; goal 93, main's ruling of 2026-11-25), in the four words after the ring's
+/// own: a version word ([`RING_MARKS`]), then the high-water mark of the partition's log ring and of each of its two
+/// snapshot slots, bytes from each region's start: how far each may hold pages since it was last given back. A mark is
+/// raised, page-stepped, before the write that passes it, and falls after a give-back, so a successor walks and gives
+/// back what was written, never a region whole. A segment made before them reads zero here: every region whole until
+/// its daemon adopts it.
+/// Format: an offset in the log ring's header, in bytes.
+pub const RING_MARKS_VERSION: usize = 32;
+/// Format: the log ring's mark's offset ([`RING_MARKS_VERSION`]).
+pub const RING_MARK_RING: usize = 40;
+/// Format: the first snapshot slot's mark's offset; the second's is the word after.
+pub const RING_MARK_SNAPSHOTS: usize = 48;
+/// Format: the marks' words, the version word among them.
+pub const RING_MARK_WORDS: usize = 4;
+/// Format: the marks' version word, "RMRK" and version 1.
+pub const RING_MARKS: u64 = u64::from_le_bytes(*b"RMRK\x01\x00\x00\x00");
 
 /// The supervision state word's values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,15 +446,11 @@ impl Geometry {
   }
 
   /// The pool region's bytes (A-98): [`POOL_EXTENTS_PER_PARTITION`] owner words a partition, then one want word a
-  /// partition (A-853: the room a partition was refused, posted for the others to give back toward).
+  /// partition (A-853: the room a partition was refused, posted for the others to give back toward), then the pool's
+  /// generation word on a line of its own (A-906: moved at every claim and release, read at every lend).
   fn pool_bytes(&self) -> u64 {
-    u64::from(self.partitions)
-      .saturating_mul(
-        u64::try_from(POOL_EXTENTS_PER_PARTITION)
-          .unwrap_or(u64::MAX)
-          .saturating_add(1),
-      )
-      .saturating_mul(u64::try_from(POOL_WORD_BYTES).unwrap_or(u64::MAX))
+    pool_generation_offset(self.partitions)
+      .saturating_add(u64::try_from(HOT_LINE_BYTES).unwrap_or(u64::MAX))
   }
 
   /// The region of `kind`, by arithmetic over the layout, or `None` for a kind this geometry has no region of. The

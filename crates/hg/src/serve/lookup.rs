@@ -56,38 +56,22 @@ enum Resolved {
 /// Format: the path of the file Mercurial keeps its global tags in.
 pub(crate) const TAGS_PATH: &[u8] = b".hgtags";
 
-/// Which phase of reading `.hgtags` through the changeset store [`TagsRead`] is in:
-/// when the repository exposes head manifest nodes (`Repository::manifest_node`), head manifests
-/// are read from the changeset store first (goal 93 C1 (1): manifest texts let go from RAM), then
-/// the distinct `.hgtags` file revisions those manifests name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TagsStage {
-  /// Waiting for rows of the heads' manifests (`MANIFEST_PATH`).
-  ManifestRows,
-  /// Waiting for texts of the heads' manifests (`MANIFEST_PATH`).
-  ManifestTexts,
-  /// Waiting for rows of the heads' `.hgtags` revisions (`TAGS_PATH`).
-  FileRows,
-  /// Waiting for texts of the heads' `.hgtags` revisions (`TAGS_PATH`).
-  FileTexts,
-  /// Finished (succeeded or refused).
-  Done,
-}
-
-/// The `.hgtags` of the served view's heads, read from the node's changeset store (module docs):
-/// when the repository exposes head manifest nodes without reading manifest texts, the distinct
-/// head manifests are read from the changeset store first to extract each head's `.hgtags` node,
-/// then the distinct `.hgtags` file revisions are read in one batch, oldest head first (7.2's
-/// `_filterfnodes`), each text's metadata block left out (7.2's `filectx.data()`).
+/// The `.hgtags` of the served view's heads, read from the node's changeset store (module docs): the distinct file
+/// revisions the heads' manifests name, oldest head first (7.2's `_filterfnodes`); then their rows, asked in one want;
+/// then their texts, asked in one, within the room the reading began in; each text's metadata block left out
+/// (7.2's `filectx.data()`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagsRead {
-  /// The distinct non-null head manifest nodes, in head order (empty when `repo.manifest_node`
-  /// returned `None` and `files` was populated directly from `repo.tags_file`).
-  manifests: Vec<Node>,
+  /// The heads' changeset nodes it began over, in head order: what tells a read made earlier still answers
+  /// ([`TagsRead::same_heads`]), known before any text is (goal 93, C1 (1) P5: a head's manifest may be let go).
+  head_nodes: Vec<Node>,
   /// The `.hgtags` file revisions, in the order read.
   files: Vec<Node>,
-  /// Which stage of the changeset-store exchange is active.
-  stage: TagsStage,
+  /// Each head's `.hgtags` revision in head order, or the manifest to read it from where the manifest's text is not at
+  /// hand (goal 93, C1 (1)): asked of the store first, the files read once those manifests are given.
+  heads: Vec<HeadTags>,
+  /// The manifests asked, in `heads`' order: what the first want of rows names, before the files.
+  manifests: Vec<Node>,
   /// What the next read asks of the store.
   want: Option<Want>,
   /// Each text, in `files`' order, once given.
@@ -98,69 +82,114 @@ pub struct TagsRead {
   refused: Option<Refusal>,
 }
 
+/// A head's `.hgtags` as a reading finds it ([`TagsRead::heads`]): its file revision, none, or its manifest to ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadTags {
+  /// The `.hgtags` revision its manifest names, or none.
+  File(Option<Node>),
+  /// Its manifest, whose text is not at hand: asked of the store.
+  Manifest(Node),
+}
+
 impl TagsRead {
-  /// Begins reading the `.hgtags` of `repo`'s heads, within `admission`'s room: what [`TagsRead::wants`] asks first.
+  /// Begins reading the `.hgtags` of `repo`'s heads, within `admission`'s room: what [`TagsRead::wants`] asks first (the
+  /// rows of the manifests whose texts are not at hand, else of the `.hgtags` revisions).
   pub fn begin(repo: &impl Repository, admission: &mut Admission) -> Result<TagsRead, Refusal> {
-    let heads = head_revs(repo, admission)?;
-    admission.charge_items::<Node>(heads.len().saturating_mul(2))?;
+    let revs = head_revs(repo, admission)?;
+    /// Shape: the nodes charged for each head this read holds.
+    const NODES_A_HEAD: usize = 3;
+    admission.charge_items::<Node>(revs.len().saturating_mul(NODES_A_HEAD))?;
+    let mut heads = Vec::with_capacity(revs.len());
     let mut manifests = Vec::new();
-    let mut seen_manifests: HashSet<Node> = HashSet::new();
-    let mut files = Vec::new();
-    let mut seen_files: HashSet<Node> = HashSet::new();
-    let mut deferred_manifests = false;
-    for head in &heads {
-      match repo.tags_file(*head, admission) {
-        Ok(Some(file)) => {
-          if seen_files.insert(file) {
-            files.push(file);
-          }
-        }
-        Ok(None) => {}
-        Err(Refusal::Store { .. }) if repo.manifest_node(*head).is_some() => {
-          // A head manifest was let go to the changeset store (goal 93 C1 (1)): read all distinct
-          // non-null head manifests from the store in order so tag precedence stays exact.
-          deferred_manifests = true;
-          break;
-        }
-        Err(refused) => return Err(refused),
-      }
-    }
-    if deferred_manifests {
-      files.clear();
-      for head in heads {
-        if let Some(manifest) = repo.manifest_node(head)
-          && manifest != NULL_NODE
-          && seen_manifests.insert(manifest)
-        {
+    let head_nodes = revs
+      .iter()
+      .map(|rev| repo.node(*rev).ok_or(Refusal::Graph { rev: *rev }))
+      .collect::<Result<Vec<_>, _>>()?;
+    for head in revs {
+      match repo.manifest_not_at_hand(head) {
+        Some((manifest, _)) => {
           manifests.push(manifest);
+          heads.push(HeadTags::Manifest(manifest));
         }
+        None => heads.push(HeadTags::File(repo.tags_file(head, admission)?)),
       }
     }
-    let (stage, want, texts) = if deferred_manifests {
-      if manifests.is_empty() {
-        (TagsStage::Done, None, Some(Vec::new()))
-      } else {
-        let logs = vec![(
-          crate::push::intake::MANIFEST_PATH.to_vec(),
-          manifests.clone(),
-        )];
-        (TagsStage::ManifestRows, Some(Want::Rows { logs }), None)
-      }
-    } else if files.is_empty() {
-      (TagsStage::Done, None, Some(Vec::new()))
-    } else {
-      let logs = vec![(TAGS_PATH.to_vec(), files.clone())];
-      (TagsStage::FileRows, Some(Want::Rows { logs }), None)
-    };
-    Ok(TagsRead {
+    let mut read = TagsRead {
+      head_nodes,
+      files: Vec::new(),
+      heads,
       manifests,
-      files,
-      stage,
-      want,
-      texts,
+      want: None,
+      texts: None,
       most: admission.left(),
       refused: None,
-    })
+    };
+    if read.manifests.is_empty() {
+      read.ask_files();
+    } else {
+      let logs = vec![(
+        crate::push::intake::MANIFEST_PATH.to_vec(),
+        read.manifests.clone(),
+      )];
+      read.want = Some(Want::Rows { logs });
+    }
+    Ok(read)
+  }
+
+  /// The heads' `.hgtags` revisions, each once in head order: their rows asked, or nothing where there are none.
+  fn ask_files(&mut self) {
+    let mut seen: HashSet<Node> = HashSet::with_capacity(self.heads.len());
+    self.files = self
+      .heads
+      .iter()
+      .filter_map(|head| match head {
+        HeadTags::File(file) => *file,
+        HeadTags::Manifest(_) => None,
+      })
+      .filter(|file| seen.insert(*file))
+      .collect();
+    if self.files.is_empty() {
+      self.texts = Some(Vec::new());
+    } else {
+      let logs = vec![(TAGS_PATH.to_vec(), self.files.clone())];
+      self.want = Some(Want::Rows { logs });
+    }
+  }
+
+  /// Whether the manifests asked are still being read (their texts not given).
+  fn reading_manifests(&self) -> bool {
+    !self.manifests.is_empty()
+  }
+
+  /// The texts of the manifests asked: each head's `.hgtags` revision read from its manifest, then the files asked.
+  fn give_manifests(&mut self, texts: Vec<Vec<u8>>) {
+    if texts.len() != self.manifests.len() {
+      return self.fail(Refusal::Store {
+        what: "a manifest text the changeset store gave short",
+      });
+    }
+    let found: Vec<(Node, Option<Node>)> = self
+      .manifests
+      .iter()
+      .zip(&texts)
+      .map(|(manifest, text)| {
+        (
+          *manifest,
+          crate::manifest::find(text, TAGS_PATH).map(|entry| entry.node),
+        )
+      })
+      .collect();
+    for head in &mut self.heads {
+      if let HeadTags::Manifest(manifest) = *head {
+        let file = found
+          .iter()
+          .find(|(asked, _)| *asked == manifest)
+          .and_then(|(_, file)| *file);
+        *head = HeadTags::File(file);
+      }
+    }
+    self.manifests.clear();
+    self.ask_files();
   }
 
   /// The `.hgtags` of `store`'s heads read at once from what it answers now ([`Store::stored_now`], a whole answer's);
@@ -193,91 +222,52 @@ impl TagsRead {
     }
   }
 
-  /// The rows of the requested manifests or `.hgtags` revisions: their texts asked next, within the
-  /// room; refused where one has none.
+  /// The rows of the manifests asked, or of the `.hgtags` revisions: their texts asked next, within the room; refused
+  /// where one has none.
   pub fn give_rows(&mut self, rows: Vec<Vec<Option<StoredRevision>>>) {
     self.want = None;
-    let expected = match self.stage {
-      TagsStage::ManifestRows => self.manifests.len(),
-      TagsStage::FileRows => self.files.len(),
-      _ => {
-        return self.fail(Refusal::Store {
-          what: "a .hgtags revision row answered out of turn",
-        });
-      }
-    };
     let log = rows.into_iter().next().unwrap_or_default();
-    let identities: Option<Vec<[u8; 32]>> = (log.len() == expected)
+    let asked = if self.reading_manifests() {
+      self.manifests.len()
+    } else {
+      self.files.len()
+    };
+    let identities: Option<Vec<[u8; 32]>> = (log.len() == asked)
       .then(|| log.into_iter().map(|row| row.map(|row| row.text)).collect())
       .flatten();
     match identities {
       Some(texts) => {
-        self.stage = match self.stage {
-          TagsStage::ManifestRows => TagsStage::ManifestTexts,
-          TagsStage::FileRows => TagsStage::FileTexts,
-          other => other,
-        };
         self.want = Some(Want::Texts {
           texts,
           most: self.most,
         });
       }
       None => self.fail(Refusal::Store {
-        what: "a .hgtags revision the changeset store keeps no row of",
+        what: "a .hgtags or manifest revision the changeset store keeps no row of",
       }),
     }
   }
 
-  /// The texts of the head manifests (extracting `.hgtags` file nodes) or the `.hgtags` revisions
-  /// (each with its metadata block left out).
+  /// The texts of the manifests asked ([`TagsRead::give_manifests`]), or of the `.hgtags` revisions, each with its
+  /// metadata block left out.
   pub fn give_texts(&mut self, texts: Vec<Vec<u8>>) {
     self.want = None;
-    match self.stage {
-      TagsStage::ManifestTexts => {
-        if texts.len() != self.manifests.len() {
-          return self.fail(Refusal::Store {
-            what: "a manifest text the changeset store gave short",
-          });
-        }
-        let mut seen: HashSet<Node> = HashSet::with_capacity(texts.len());
-        self.files.clear();
-        for text in texts {
-          if let Some(entry) = crate::manifest::find(&text, TAGS_PATH)
-            && seen.insert(entry.node)
-          {
-            self.files.push(entry.node);
-          }
-        }
-        if self.files.is_empty() {
-          self.stage = TagsStage::Done;
-          self.texts = Some(Vec::new());
-        } else {
-          self.stage = TagsStage::FileRows;
-          self.want = Some(Want::Rows {
-            logs: vec![(TAGS_PATH.to_vec(), self.files.clone())],
-          });
-        }
-      }
-      TagsStage::FileTexts => {
-        if texts.len() != self.files.len() {
-          return self.fail(Refusal::Store {
-            what: "a .hgtags text the changeset store gave short",
-          });
-        }
-        let mut read = Vec::with_capacity(texts.len());
-        for text in texts {
-          match crate::filerev::split(&text) {
-            Ok(split) => read.push(split.bytes.to_vec()),
-            Err(_) => return self.fail(Refusal::Store { what: "tags" }),
-          }
-        }
-        self.stage = TagsStage::Done;
-        self.texts = Some(read);
-      }
-      _ => self.fail(Refusal::Store {
-        what: "a .hgtags text answered out of turn",
-      }),
+    if self.reading_manifests() {
+      return self.give_manifests(texts);
     }
+    if texts.len() != self.files.len() {
+      return self.fail(Refusal::Store {
+        what: "a .hgtags text the changeset store gave short",
+      });
+    }
+    let mut read = Vec::with_capacity(texts.len());
+    for text in texts {
+      match crate::filerev::split(&text) {
+        Ok(split) => read.push(split.bytes.to_vec()),
+        Err(_) => return self.fail(Refusal::Store { what: "tags" }),
+      }
+    }
+    self.texts = Some(read);
   }
 
   /// The texts hold more than the room the reading began in: the lookup is refused past it.
@@ -290,7 +280,6 @@ impl TagsRead {
 
   /// Ends the read refused.
   fn fail(&mut self, refused: Refusal) {
-    self.stage = TagsStage::Done;
     self.want = None;
     self.refused = Some(refused);
   }
@@ -338,14 +327,12 @@ impl crate::render::StoreWants for TagsRead {
 }
 
 impl TagsRead {
-  /// Whether `self` read the same `.hgtags` revisions `other` begins to: the heads' tags unchanged between them, so a
-  /// read made earlier answers a lookup now.
-  pub fn same_files(&self, other: &TagsRead) -> bool {
-    if !self.manifests.is_empty() || !other.manifests.is_empty() {
-      self.manifests == other.manifests
-    } else {
-      self.files == other.files
-    }
+  /// Whether `self` was read over the heads `other` begins over: the same heads name the same `.hgtags` revisions, so a
+  /// read made earlier answers a lookup now. Judged by the heads, never by the files: a read begun where a head's
+  /// manifest is not at hand knows no file yet (goal 93, C1 (1) P5; judged by the files, a verb parked on the read ran
+  /// again, found it unlike its new one, and parked again, for ever: main's hg_interop round at a30ffbdb8).
+  pub fn same_heads(&self, other: &TagsRead) -> bool {
+    self.head_nodes == other.head_nodes
   }
 }
 

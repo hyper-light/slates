@@ -19,7 +19,7 @@
 )]
 #![cfg(unix)]
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -200,10 +200,14 @@ fn port_blocks() -> Vec<HeldBlock> {
   blocks
 }
 
-fn inheritable(socket: &std::net::UdpSocket) -> std::os::fd::OwnedFd {
-  let duplicate: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
-  rustix::io::fcntl_setfd(&duplicate, rustix::io::FdFlags::empty()).unwrap();
-  duplicate
+#[path = "support/hand_on.rs"]
+mod hand_on;
+use hand_on::HandOn as _;
+
+/// A close-on-exec duplicate of `socket` for the one slates process a spawn hands it to (`.handing_on`,
+/// `support/hand_on.rs`): the test's own socket keeps the port, and the duplicate is closed here once the child has it.
+fn held_duplicate(socket: &std::net::UdpSocket) -> std::os::fd::OwnedFd {
+  socket.try_clone().unwrap().into()
 }
 
 /// Starts node `node` as an anchor of the fleet in `manifest` with its HTTP edge on loopback and its changeset store in
@@ -219,7 +223,7 @@ fn start_node(
   let [probe, record] = held.sockets.as_slice() else {
     panic!("a node's block is its probe and record ports");
   };
-  let (probe, record) = (inheritable(probe), inheritable(record));
+  let (probe, record) = (held_duplicate(probe), held_duplicate(record));
   let mut anchor = Command::new(env!("CARGO_BIN_EXE_slates"))
     .args([
       "--instance",
@@ -243,6 +247,7 @@ fn start_node(
     )
     .stdout(Stdio::null())
     .stderr(Stdio::piped())
+    .handing_on(&[probe.as_raw_fd(), record.as_raw_fd()])
     .spawn()
     .unwrap();
   // The anchor's lines read on a thread, so a line that never comes ends the test at the fleet wait, never hangs it.
@@ -377,6 +382,11 @@ fn git(dir: &str, token: &str, args: &[&str]) -> (i32, String, String) {
     .args(args)
     .current_dir(dir)
     .env("GIT_TERMINAL_PROMPT", "0")
+    // What the client read before a hang-up, on its standard error, which a failed step's assertion prints (goal 93:
+    // gate 3's push-0 disconnect named nothing on the server). Credentials are redacted by git's default; no pack data.
+    .env("GIT_TRACE_PACKET", "1")
+    .env("GIT_TRACE_CURL", "1")
+    .env("GIT_TRACE_CURL_NO_DATA", "1")
     .env_remove("GIT_DIR")
     .env_remove("GIT_WORK_TREE")
     .stdin(Stdio::null())
@@ -384,6 +394,28 @@ fn git(dir: &str, token: &str, args: &[&str]) -> (i32, String, String) {
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
+  // Each pipe read on a thread of its own, so a trace past a pipe's buffer never holds git (`GIT_TRACE_*` above).
+  let read_all = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+    std::thread::spawn(move || {
+      let mut bytes = Vec::new();
+      if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut bytes);
+      }
+      String::from_utf8_lossy(&bytes).into_owned()
+    })
+  };
+  let stdout = read_all(
+    output
+      .stdout
+      .take()
+      .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>),
+  );
+  let stderr = read_all(
+    output
+      .stderr
+      .take()
+      .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>),
+  );
   // Bounded: a command that hangs fails the test at twice the fleet wait, never stalls it.
   let deadline = Instant::now() + FLEET_WAIT * 2;
   while output.try_wait().unwrap().is_none() {
@@ -393,12 +425,20 @@ fn git(dir: &str, token: &str, args: &[&str]) -> (i32, String, String) {
     }
     pause();
   }
-  let output = output.wait_with_output().unwrap();
-  (
-    output.status.code().unwrap_or(-1),
-    String::from_utf8_lossy(&output.stdout).into_owned(),
-    String::from_utf8_lossy(&output.stderr).into_owned(),
-  )
+  let code = output.wait().unwrap().code().unwrap_or(-1);
+  let (out, err) = (stdout.join().unwrap(), stderr.join().unwrap());
+  // A command that spoke to a server traced it (main 01a20182's order of 2026-11-24 00:44): its packets, or at least
+  // curl's lines where no packet came (a push to an owner already killed is refused its connection). A trace gone
+  // missing would leave the next disconnect as unexplained as gate 3's, so its absence fails the test here.
+  let networked = matches!(
+    args.first().copied(),
+    Some("push" | "ls-remote" | "clone" | "fetch")
+  );
+  assert!(
+    !networked || err.contains("packet:") || err.contains("http.c:"),
+    "git {args:?} wrote no trace (GIT_TRACE_PACKET, GIT_TRACE_CURL): {err}"
+  );
+  (code, out, err)
 }
 
 /// A commit on `dir`'s `main`, a file of its own, whose id is answered.
@@ -487,6 +527,17 @@ fn survivors_seen(nodes: &[Node], survivors: &[usize], (work, token): (&str, &st
     .collect()
 }
 
+/// `node`'s status lines of the two counter families a green's adoption moves, its replica's (`merge.replica.`, its
+/// builds `merge.replica_build.` among them) and its takeover's (`merge.takeover_`), bounded to those.
+fn adoption_counts(node: &Node) -> Vec<String> {
+  let (_, status, _) = slates(&node.instance, &node.issuer, &["status"]);
+  status
+    .lines()
+    .filter(|line| line.contains("merge.replica") || line.contains("merge.takeover_"))
+    .map(str::to_owned)
+    .collect()
+}
+
 /// The survivor that serves the repository once the owner is gone, waited for under [`FLEET_WAIT`] three times over: its
 /// place, `main` there and its own token. Fails naming what each survivor answered.
 fn successor_after(
@@ -502,6 +553,15 @@ fn successor_after(
       return (at, head, token);
     }
     if Instant::now() >= deadline {
+      // Each survivor's adoption counts first, each on a line of its own ahead of the panic's long payload, so a gate's
+      // log names CI's mode (main 01a20182's order of 2026-11-27 06:37): a successor short of the green's records
+      // (`merge.replica.records_short`) or of a push's objects (`Missing`).
+      for at in survivors {
+        eprintln!(
+          "V3TAKEOVER: node {at} adoption counts {:?}",
+          adoption_counts(&nodes[*at])
+        );
+      }
       // What each survivor answers, and what its takeover counted, so a failure names its cause.
       let seen = survivors_seen(nodes, survivors, (work, token));
       panic!("no survivor served the repository: {seen:#?}");
@@ -684,3 +744,8 @@ fn a_repositorys_acknowledged_pushes_survive_its_owners_death_whole_and_in_order
   drop(nodes);
   drop(scratch);
 }
+
+// This test binary's spawner role (A-924): a daemon it starts in process starts its spawner as this binary, which runs
+// this test alone and serves.
+#[cfg(unix)]
+slates_ipc::spawner_role!();

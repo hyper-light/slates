@@ -5,6 +5,19 @@ measurement reported. A number without those three is not a benchmark and does n
 Format: environment line, the command, the reading with its interval, and what it means for the
 design (Part 6 of `SLATES_DESIGN.md`).
 
+**Method note: memory given back on macOS is read in the footprint, never the resident size (goal 93 P7, main's ruling
+of 2026-11-25).** A purge on macOS marks pages `MADV_FREE_REUSABLE` (A-110). The pages leave the process's physical
+footprint (`phys_footprint`, what memory pressure and jetsam count) at once. `ps`'s RSS (`resident_size`) and
+`mincore` keep counting them until the kernel takes them, which an idle machine may never do. Measured on the M5 Max,
+2026-11-25: 32 MiB written into a shared region, then freed and purged. The footprint went from 33 MiB to 1. The
+resident size stayed at 38 MiB and `mincore` at 32 before and after (`cargo test -p slates-mem --test macos_residency
+-- --ignored --nocapture`). So an RSS compared across a purge on macOS measures nothing. Compare
+`mem.gauge.process.footprint_bytes` from a memory status, or the footprint `svn_import_storage` prints, and compare
+`mem.gauge.content.object_resident_bytes`, which reads out the pages marked reusable. On Linux the resident size is
+honest: the content object's discard is `MADV_REMOVE`, which punches a hole in the shared object, so the pages leave
+at once (`a_deleted_files_memory_goes_back_to_the_os`, `crates/server/tests/recovery.rs`). Readings of RSS on macOS
+before this date that span a purge (P7's arms among them) are not comparable with each other on memory given back.
+
 ## Phase 0 baseline: the machine profile (2026-09-04)
 
 Environment: Apple M5 Max (6 "Super" cores with 16 MiB L2, 12 "Performance" cores with 8 MiB L2),
@@ -17721,6 +17734,84 @@ held a fixed shard was not separated (DPC time on the busiest CPUs was 7.8-10.9%
 second machine-wide). The runtime's long polls on Windows carry no attribution (`NoClock`): its attribution has no
 per-thread clock there, a gap of its own.
 
+## 84a on Windows bare metal: whose time a slow sample is, and the arms that did not move it (A-897; w-84a-win for main 01a20182; 2026-11-24)
+
+**The bar.** Every run's p99 and p999 of a full edit and merge under 1 ms, loaded and quiet (`--loaded-only` and
+`--quiet-only`, `--spinners-per-core 2 --files 10 --form accept --form conflict`). A run holds 1,000 samples, so it may
+hold one sample over 1 ms. A run **fails** when its p999 is over 1 ms.
+
+**Machine and launch.** jupiter, as in the section above (AMD Ryzen AI Max+ 395, 16 cores and 32 threads, Windows 11
+build 26200, Balanced plan, 16 of 32 logical CPUs parked by the OS throughout; 15 shards). Every invocation was started
+at Normal through WMI's `Win32_Process.Create`, outside kiln's agent job, by
+`C:\Users\corph\.cache\w-84a-win\{launch2.ps1,round.sh,ab.sh}`.
+
+**How the arms were run.** One prototype binary per round (main eb60e1c3e, this change's bench lines, main's DIAG split
+of a slow sample from `main01a20182/84a-win-diag`, and DIAG environment switches, never main), so every arm in a round
+ran the same code and only its switch differed. Arms were interleaved within each round in balanced orders. D is main.
+Shard CPU is the shards' and the client thread's CPU over the accept form's wall time (the bench's `cpu` line), as a
+range over the arm's invocations.
+
+| arm | what it changes | rounds | inv. L/Q | failed runs L | failed runs Q | cores, accept form |
+|---|---|---|---|---|---|---|
+| D | nothing (main) | 1-6 | 16/19 | 1/96 | 15/114 | 3.1-11.0 L, 4.4-13.1 Q |
+| W | every shard's idle window 2 ms (direction (a)) | 1, 2 | 8/5 | 0/48 vs D 1/48 | 6/30 vs D 6/30 | 13.7-14.9 |
+| C | the client spins 1 ms for each reply (direction (b)) | 1 | 4/2 | 2/24 vs D 0/24 | 1/12 vs D 3/12 | 10.1-13.2 |
+| WC | W and C | 1 | 4/2 | 5/24 vs D 0/24 | 0/12 vs D 3/12 | 14.0-15.6 |
+| S | the client's own shard holds for its loop as A-326's owners do | 2, 3 | 6/6 | 0/36 vs D 1/36 | 7/36 vs D 5/36 | 4.9-12.8 |
+| S2 | S, and the client spins 200 µs | 2 | 4/3 | 0/24 vs D 1/24 | 2/18 vs D 3/18 | 7.1-12.4 |
+| R | the client's thread one level above normal for the whole run | 3, 4 | 5/7 | 1/30 vs D 0/30 | 2/42 vs D 3/42 | 4.4-12.5 |
+| SR | S and R | 3 | 2/3 | 0/12 vs D 0/12 | 3/18 vs D 2/18 | 9.8-12.8 |
+| NH | A-326's closed-loop holds off | 4 | 3/4 | 0/18 vs D 0/18 | 1/24 vs D 1/24 | 2.7-3.3 |
+| NHC | NH, and the client spins 1 ms | 4 | 3/4 | 3/18 vs D 0/18 | 1/24 vs D 1/24 | 3.6-4.7 |
+| H | the client's thread at HIGHEST for the whole run | 5 | 3/4 | 0/18 vs D 0/18 | 3/24 vs D 4/24 | 9.5-12.3 |
+| T | the client's thread at TIME_CRITICAL (15) for the whole run | 5 | 3/4 | 2/18 vs D 0/18 | 5/24 vs D 4/24 | 4.6-12.9 |
+| NHT | NH and T | 5 | 3/4 | 0/18 vs D 0/18 | 1/24 vs D 4/24 | 2.7-3.4 |
+| P1, P2, P8, P14 | the client's thread fixed to logical CPU 1, 2, 8 or 14 | 6 | 0/3 each | none run loaded | 1/18 each vs D 2/18 | 6.0-12.7 |
+
+143 invocations in all: 24, 28, 20, 28, 28 and 15 a round.
+
+**Whose time a slow sample is.** Rounds 3-6 split each sample over 1 ms on one clock: the client's send (its call to
+its request landing in the command ring), the seat's pickup (landing to its shard reading it), the service (the
+`ring.request` span), and the client's take (its reply landing to the call returning). Of 239 such samples, by their
+largest part:
+
+| largest part | samples |
+|---|---|
+| the client's send: µs of its own code, stalled 1-29 ms | 97 |
+| the client's take: its wake, or a stall right after it | 80 |
+| the seat's pickup, 0.85-12 ms | 29 |
+| the service, or spread over several parts | 33 |
+
+So the client's own thread held 177 of 239. Main's DIAG split had read "before pickup" as the shard's. The ring stamps
+(A-559) show most of it was the client's send path. The stalls cluster near 3.5-4 ms and 7.3-7.9 ms.
+
+**The rate against the floor.** At main the quiet rate is 3-7e-4 samples over 1 ms a sample, λ 0.3-0.7 a run, so 4-15% of
+runs hold two or more. Measured: 15 of 114 quiet runs failed, and 1 of 96 loaded runs. Holding every run of 72 needs
+λ ≤ 0.05. The operating system's own floor sits around that rate. Main's AutoResetEvent ping-pong
+(`C:\Users\corph\.cache\main-84a-win\pingpong.ps1`, 200,000 wakes) woke a blocked thread 1-12 ms late at 1.8e-4 a wake
+after 50 µs idle and 1.1e-3 after 500 µs. The bench's own `floor` line (6,000 std parks after 50 µs, quiet) counted
+0-5 over 1 ms.
+
+**Why no arm moved it (inferred, not measured).** The client's thread stalls 3-12 ms in its send path even at
+TIME_CRITICAL, where only real-time-class threads and deferred procedure calls or interrupts preempt it. It stalls on
+every logical CPU it was fixed to. DPC and interrupt time ran 1.6-2.7% on every CPU during the runs
+(`\Processor(*)\% DPC Time`, `% Interrupt Time`, sampled each second). The hypervisor is present (WHP). Hypervisor- or
+DPC-class preemption of whichever thread is on the path fits all of it. Whatever the source, slates does not cause it
+and cannot schedule around it.
+
+**Verdict (main's ruling, 2026-11-24 05:35).** No product latency change lands. Direction (a) (W) ties D and costs
+4-5 more shard cores. Direction (b) (C, WC, NHC) helps quiet and hurts loaded: a client spinning for its replies uses
+up its quantum and is then round-robined behind the load in its own normal-level code. Raising, fixing or freeing the
+client's thread does not remove its stalls. The bar on this machine is Ada's to restate.
+
+**A measured waste found on the way.** The bench's per-sample telemetry drain forwards a request to every shard, and
+each forward carries A-326's closed-loop hold. Every shard stays held, about 7 of the bench's ~10 shard cores. Holds
+off (NH), the shards spent 2.7-3.3 cores, and the failed runs were D's in the same round. An observation holding no
+shard is its own change (main's ruling).
+
+**Landed with this record.** `edit_merge_bench` prints the `floor` line before each sweep, a `cpu` line per form, every
+run's p99 and p999 on the `goal` line, and a `slow` line per sample over the required bound with its split.
+
 ## 84a on Linux bare metal: the shards in the round-robin real-time class where granted, accepted; the client's whole-wait raise not taken (A-872; main 01a20182's A/Bs, w-perf's arms; 2026-11-23)
 
 **Machine.** adacachy2: x86_64, 32 CPUs, CachyOS on kernel 7.3.3 (`CONFIG_PREEMPT=y`, full preemption, `HZ=1000`).
@@ -18349,6 +18440,27 @@ left over the turns before its doubling deadline (310288b17). The fold: 0.33-0.4
   whole fold killed a daemon on w-git's push); the Z = 20 ms p99 is a measured gap in GAPS, and the fold's work itself
   is the next cut.
 
+**Pass 3, the share past the deadline bounded (2026-11-26, main for w-svn; A-920's checkpoint piece):** A = 16a473db1,
+B = 031bcf6e9 (each fold turn past its doubling deadline takes at most the step ceiling, `STEP_QUANTUM_CEILING_NS`,
+where it had taken whatever was left: 406 ms in one step of a wide import, debug). The same `load_bench` (1,000 clients,
+`--hot-files 800`, `--per-connection 32`, `--rounds 20`), release, in process, in ABBA order at each Z, but on a MacBook
+(Apple M5 Max) at load about 30, over git/git v2.40.0 (4,338 files): the Linux tree is on the Studio, which kiln could not
+reach that day. 0 oracle failures in all 8 runs. Server-side, milliseconds, A's rounds then B's.
+
+| Z | kind | A p99 | B p99 | A p999 | B p999 |
+|---|---|---|---|---|---|
+| 50 ms | SubmitAccepted | 11.38, 10.88 | 12.58, 12.46 | 16.60, 28.69 | 23.95, 20.75 |
+| 50 ms | Rebase | 10.17, 9.74 | 10.62, 11.53 | | |
+| 20 ms | SubmitAccepted | 21.65, 51.73 | 52.75, 49.54 | 27.09, 69.10 | 69.92, 63.74 |
+
+- **What it says.** Even. At Z = 20 ms only A's first round (run 1 of A1, B2, B3, A4) stands apart, which fits the load
+  rising through the run, not the arm. The bound changes no turn's speed. It only stops a fold turn from running past
+  the ceiling, so an even result is what it should give, and it stays (main's verdict). Its completion in turns, from
+  A-920's probe 9 (release, 594 runs of the three wide import tests): p50 20-21 ms, p90 32-41 ms, at most 102-140 ms,
+  never seconds. Caveat: these absolute figures are not comparable with passes 1 and 2. The machine (M5 Max laptop, not
+  the M3 Ultra Studio), the load (about 30, not 6-27) and the tree (git's 4,338 files, not Linux `fs`) all differ, and
+  this Mac's p99 at Z = 50 ms is about 11 ms.
+
 
 ## Offset-shift layers for a path's history: writes win, old reads lose (A-803 (b); measured and REJECTED; 2026-11-21)
 
@@ -18910,68 +19022,1073 @@ Every run: oracle failures 0, refusals 0, lost 0.
   The table now grows a page at a time, every 64 chunks at a 16 KiB page, and nothing reserves its segments ahead
   (`Slab::reserve_segments`); main's AC-0.4 provisioning A/B reads whether that moves the seal path.
 
-## Slates against every stock server of each tool, interleaved on one machine (goal 93 perf, §4.17.1's method; harness ready 2026-11-23, NOT YET RUN)
+## Slates against every stock server of each tool, interleaved on one machine: round 2, the first measured (goal 93 perf, §4.17.1's method; main 01a20182's r655, 2026-11-24 05:28 to 06:42 UTC)
 
 The order-of-magnitude record: each stock client against slates and against its stock servers, one machine, the servers
-interleaved run by run (stock first), best of N with all N shown, the host's load and each server kind's peak memory
-and CPU beside the times. This entry is the shape and the contract; its numbers are main's run on a quiet big Studio.
+interleaved run by run (stock first), best of five with all five shown, the host's load and each server kind's peak
+memory and CPU beside the times. Round 1 (r592) measured no slates git or svn step: the harness ran slates' anchor
+without `--vcs-store`, fixed in a51b627f5
+(`docs/bugs/2026-11-23-the-speed-harness-ran-slates-git-and-svn-without-a-store.md`).
 
-- **Command** (repository root, release slates, stock svn 1.15 first on the PATH):
-  `PATH=/opt/homebrew/bin:$PATH crates/cli/bench/interop_speed.sh target/release/slates WORK src.git HG hg-src git-2000.dump src.git master 5 3600`.
-  It runs `git_scale.sh` (`SERVERS="stock stock-http slates"`), `hg_scale.sh` and `svn_scale.sh` (`SERVERS="stock
-  slates"`), and samples every 5 s.
-- **Competitors, exact:**
-  - git: `git daemon --reuseaddr --listen=127.0.0.1 --port=P --base-path=ROOT --export-all --enable=receive-pack ROOT`
-    (`uploadpack.allowFilter` on), and `git http-backend` under Apache httpd. The latter is prefork with mod_cgi,
-    `ScriptAlias /git/ $(git --exec-path)/git-http-backend/`, `GIT_PROJECT_ROOT` and `GIT_HTTP_EXPORT_ALL`, with
-    `http.receivepack` and `uploadpack.allowFilter` on.
-  - Mercurial: `hg serve` over HTTP, `web.push_ssl=False`, `web.allow-push=*`.
-  - Subversion: `svnserve -d` over svn://.
-  - `mod_dav_svn`: measured by no harness. The record says whether the host has it; the big Studio has Apache 2.4 with
-    mod_dav but no mod_dav_svn (checked 2026-11-23).
-- **Datasets:** git/git bare (its refs and tags pushed whole); Mercurial's own repository; git-2000.dump
-  (`git_to_svn_dump.py src.git master 2000`).
-- **The record's parts, in this order:** the date and machine; slates' version and commit; every client's and server's
-  version; which competitors the host has; each harness's table; each server kind's peak resident memory and most CPU
-  time seen; the highest 1-minute load sampled.
+- **Machine:** the big Studio (Mac15,14, Apple M3 Ultra, 32 cores, 96 GiB, macOS 26.4). Load average 1.86 at the start
+  and 5.73 at the end. It peaked at 43.63 and 59.11 (1-minute) during git's slates runs 4 and 5, from other work on the
+  box, and at 48.84 during an hg stock run: the git rows' runs 4 and 5, of every server, were taken under that load.
+- **Builds and versions:** slates 0.1.0, release, at a51b627f5. git 2.50.1 (Apple Git-155); Mercurial 7.2 (through
+  `uvx`); Subversion 1.15.0 (Homebrew); Apache 2.4.66 (`/usr/sbin/httpd`) with the Command Line Tools'
+  `git-http-backend`. `mod_dav_svn` is absent from the box, so it was not measured.
+- **Datasets:** git/git bare at f7de81456940 (8 branches, 1,019 tags, 206,375 commits); Mercurial's own repository at
+  57035:a933409955d2 (57,036 changesets, 308 tags); git-2000.dump (437 MiB, `git_to_svn_dump.py src.git master 2000`).
+- **Command:** `crates/cli/bench/interop_speed.sh target/release/slates WORK git-git.git HG hg-src git-2000.dump
+  git-git.git master 5 3600` (HG a wrapper of `uvx --from mercurial==7.2 hg`). The record is
+  `~/.cache/main-rounds/interop-speed/work/interop-speed.txt` on the Studio, with `samples.txt` and every log.
+- **Checks:** refs identical on all three git servers (1,027), each incremental fetch holding its new commit. hg's
+  changesets (57,036) and tags (307) were identical on both servers, each incremental pull holding its new changeset.
+  git's object check read every server, stock included, as 436,736 objects short, because it compared a clone with every
+  object of the source while the push sends branches and tags only. The harness now compares with what the push
+  sends; the refs check stands.
 
-| git | stock (git daemon) 1..N | best | stock-http (http-backend) 1..N | best | slates 1..N | best |
-|---|---|---|---|---|---|---|
-| push, every branch and tag | | | | | | |
-| clone `--mirror` | | | | | | |
-| clone again | | | | | | |
-| one-commit push | | | | | | |
-| fetch of it | | | | | | |
-| clone `--depth 1` | | | | | | |
-| clone `--filter=blob:none` | | | | | | |
+Seconds, wall clock at the client, every run shown (runs 4 and 5 of git under load 43 to 59):
 
-| Mercurial | stock (hg serve) 1..N | best | slates 1..N | best |
-|---|---|---|---|---|
-| push, every changeset | | | | |
-| clone `-U` | | | | |
-| one-changeset push | | | | |
-| pull of it | | | | |
-| clone `--stream` | | | | |
+| git | git daemon 1-5 | best | git http-backend 1-5 | best | slates 1-5 | best | slates ÷ best stock |
+|---|---|---|---|---|---|---|---|
+| push, every branch and tag | 11.646 11.544 11.602 13.728 12.700 | 11.544 | 13.328 13.428 13.309 13.050 40.234 | 13.050 | 89.051 89.786 87.834 95.429 95.226 | 87.834 | 7.6× slower |
+| clone `--mirror` | 10.926 10.933 10.965 34.713 31.608 | 10.926 | 10.949 11.026 10.969 14.305 10.551 | 10.551 | 149.374 156.865 151.884 174.969 191.667 | 149.374 | 14.2× slower |
+| clone again | 10.864 10.971 10.953 10.539 46.417 | 10.539 | 10.987 10.965 11.081 36.192 10.615 | 10.615 | 92.535 93.503 148.896 99.609 216.787 | 92.535 | 8.8× slower |
+| one-commit push | 0.137 0.139 0.146 0.128 0.156 | 0.128 | 0.167 0.164 0.171 0.410 0.154 | 0.154 | 0.103 0.084 0.211 0.078 0.120 | 0.078 | 1.6× faster |
+| fetch of it | 0.145 0.155 0.154 0.134 0.168 | 0.134 | 0.181 0.173 0.174 0.546 0.160 | 0.160 | 2.247 2.243 2.601 2.183 0.166 | 0.166 | 1.2× slower |
+| clone `--depth 1` | 0.955 0.969 0.974 0.919 1.064 | 0.919 | 0.987 0.993 1.004 9.428 0.938 | 0.938 | 3.798 5.376 11.980 5.116 1.801 | 1.801 | 2.0× slower |
+| clone `--filter=blob:none` | 6.436 6.523 6.523 6.239 8.828 | 6.239 | 6.619 6.576 6.564 33.004 6.613 | 6.564 | 73.254 74.574 94.116 109.241 92.908 | 73.254 | 11.7× slower |
 
-| Subversion | stock (svnserve) 1..N | best | slates 1..N | best |
-|---|---|---|---|---|
-| load / import (once) | | | | |
-| checkout of trunk | | | | |
-| `log -q`, whole history | | | | |
-| one-file commit | | | | |
-| update to it | | | | |
-| update across 1,000 revisions | | | | |
+| Mercurial | hg serve 1-5 | best | slates 1-5 | best | slates ÷ stock |
+|---|---|---|---|---|---|
+| push, every changeset | 12.708 17.180 40.893 11.524 11.877 | 11.524 | 91.426 75.746 66.836 66.403 66.398 | 66.398 | 5.8× slower |
+| clone `-U` | 7.726 8.065 9.296 8.416 8.605 | 7.726 | 18.107 63.100 10.166 10.108 10.086 | 10.086 | 1.3× slower |
+| one-changeset push | 0.832 0.167 0.192 0.183 0.202 | 0.167 | 0.246 0.342 0.205 0.196 0.195 | 0.195 | 1.2× slower |
+| pull of it | 0.778 0.159 0.185 0.170 0.193 | 0.159 | 0.255 0.597 0.203 0.203 0.201 | 0.201 | 1.3× slower |
+| clone `--stream` | 0.532 0.417 0.491 0.455 0.480 | 0.417 | 7.787 57.005 3.925 3.829 3.927 | 3.829 | 9.2× slower |
 
-| server kind | peak resident MiB | most CPU s |
+Subversion: **blocked**. stock `svnadmin load` took 103.969 s (once), and its checkout of trunk 3.374 s best (3.712
+3.374 3.635 4.080 4.161), whole-history `log -q` 0.172, one-file commit 2.882 and update 0.950. Every slates import was
+refused `BudgetExceeded { available: 373475417 }` on git-2000.dump, w-svn's open item, so slates has no Subversion
+number. Its `log` rows (0.04 s) read a repository of no revisions and are not a result. The table then marked `load` on
+slates and `import` on stock FAILED, steps those servers do not run; the harness no longer does.
+
+| server kind | peak resident | most CPU |
 |---|---|---|
-| slates daemon / anchor, git daemon, httpd with git-http-backend, hg serve, svnserve | | |
+| slates daemon | 2,934 MiB | 414 s (git's slates run 5) |
+| slates anchor | 42 MiB | 1 s |
+| git daemon | 42 MiB | 0 s (its forked `upload-pack`s are not counted) |
+| httpd with git-http-backend | 29 MiB | 1 s |
+| svnserve | 35 MiB | 1 s |
+| hg serve | not sampled: the sampler matched `hg serve`, and the harness runs `hg -R ROOT serve` (fixed) | |
 
-The verdict per row is slates' best against the best stock server's best, as a ratio; "an order of magnitude" is a ratio
-of 10 or better.
+What it says against the 10× goal: slates is nowhere near it. The whole-history transfers are 6 to 14 times slower
+than the stock servers (git clone 14.2×, partial clone 11.7×, push 7.6×; hg push 5.8×, stream clone 9.2×). Only the
+one-commit git push is faster (1.6×), and hg's small steps are within 1.3×. The slates daemon held about 2.9 GB through
+each git run, against stock servers of 30 to 40 MB.
 
-Tried on the MacBook (2026-11-23, Apple M5 Max, load ~70, a 3-commit repository, `SERVERS="stock stock-http"`, one
-run): every step of both stock servers passed, each clone identical to the source in refs and objects. That only proves
-the harness runs; its seconds are no record.
+Outliers, explained where the logs can:
+- **git runs 4 and 5, every server:** the host's load (43.63 and 59.11) during them. The stock rows' fourth and fifth
+  runs rose the same way (git daemon clone 34.7 and 31.6 s against 10.9).
+- **hg slates run 2:** clone 63.1 s and stream 57.0 s, against about 10.1 and 3.9 in runs 3 to 5. Its daemon used 64 s
+  of CPU over the run against 66 s in run 1 and 59 to 61 in runs 3 to 5. Its log shows no restart, spin or refusal, and
+  the host's load stayed at or under 17. So the extra time was spent waiting outside slates' daemon, by the client or
+  the host; the logs cannot say which. The best rests on runs 3 to 5, which agree within 0.1 s.
+- **A stray `git daemon`:** the samples show one of about 40 MB from the git leg onward, which used no CPU. The harness
+  kills `git daemon`'s wrapper, and git starts the daemon as a child the kill does not reach (fixed with the rest).
+## Slates against every stock server of each tool, interleaved on one machine: round 3, svn measured (goal 93 perf, §4.17.1's method; main 01a20182's r811, 2026-11-24 10:01 to about 10:58 UTC)
+
+Round 2's harness and arguments, at a51883940 with w-svn's import fix (A-892), on a quiet box. Every leg was measured,
+svn's for the first time, and the harness exited 0 (no check found the served data unlike the source).
+
+- **Machine:** the big Studio (Mac15,14, Apple M3 Ultra, 32 cores, 96 GiB, macOS 26.4). Load average 2.29 at the start
+  and 3.56 at the end, sampled every 5 s; the highest 1-minute was 5.73, so no row was taken under load.
+- **Builds, versions and datasets:** round 2's, slates at a51883940. Record:
+  `~/.cache/main-rounds/interop-speed-r3/` on the Studio (`summary.txt`, `work/interop-speed.txt`, samples, logs).
+- **Checks:**
+  - git: refs (1,027) and objects (424,912, reachable from the pushed branches and tags) identical on all three
+    servers;
+  - hg: changesets (57,036) and tags (307) identical on both;
+  - svn: each checkout's 4,872 files identical to git's tree, and each log named 2,000 revisions, on both;
+  - every incremental change arrived.
+
+Seconds, wall clock at the client, every run shown:
+
+| git | git daemon 1-5 | best | git http-backend 1-5 | best | slates 1-5 | best | slates against best stock |
+|---|---|---|---|---|---|---|---|
+| push, every branch and tag | 11.243 11.140 11.106 11.012 11.000 | 11.000 | 12.809 12.879 12.823 13.013 12.733 | 12.733 | 82.490 81.940 83.455 83.202 82.623 | 81.940 | 7.45× slower |
+| clone `--mirror` | 10.791 10.675 10.720 10.652 10.818 | 10.652 | 10.709 10.596 10.968 10.745 10.796 | 10.596 | 130.829 127.323 136.120 133.168 127.345 | 127.323 | 12.02× slower |
+| clone again | 10.660 10.662 10.643 10.763 10.626 | 10.626 | 10.675 10.606 10.862 10.780 10.880 | 10.606 | 120.308 81.868 82.820 82.365 80.837 | 80.837 | 7.62× slower |
+| one-commit push | 0.135 0.134 0.144 0.138 0.133 | 0.133 | 0.154 0.154 0.155 0.154 0.192 | 0.154 | 0.097 0.078 0.095 0.077 0.081 | 0.077 | 1.73× faster |
+| fetch of it | 0.143 0.141 0.148 0.141 0.142 | 0.141 | 0.178 0.163 0.165 0.161 0.180 | 0.161 | 0.132 1.189 1.215 1.170 1.173 | 0.132 | 1.07× faster (run 1 only; see below) |
+| clone `--depth 1` | 0.947 0.925 0.933 0.928 0.934 | 0.925 | 0.940 0.969 0.951 0.943 0.986 | 0.940 | 1.358 3.771 3.806 3.848 3.816 | 1.358 | 1.47× slower (run 1 only; see below) |
+| clone `--filter=blob:none` | 6.270 6.256 6.358 6.405 6.255 | 6.255 | 6.345 6.265 6.289 6.362 6.506 | 6.265 | 72.113 76.481 89.286 86.288 83.391 | 72.113 | 11.53× slower |
+
+| Mercurial | hg serve 1-5 | best | slates 1-5 | best | slates against stock |
+|---|---|---|---|---|---|
+| push, every changeset | 11.204 10.756 10.836 11.005 10.697 | 10.697 | 60.192 59.851 60.397 60.242 60.490 | 59.851 | 5.60× slower |
+| clone `-U` | 7.793 8.000 7.918 7.917 7.704 | 7.704 | 9.471 9.577 9.085 9.039 9.124 | 9.039 | 1.17× slower |
+| one-changeset push | 0.160 0.161 0.161 0.162 0.166 | 0.160 | 0.184 0.180 0.180 0.172 0.178 | 0.172 | 1.07× slower |
+| pull of it | 0.154 0.156 0.153 0.149 0.161 | 0.149 | 0.181 0.182 0.181 0.179 0.182 | 0.179 | 1.20× slower |
+| clone `--stream` | 0.411 0.434 0.415 0.405 0.448 | 0.405 | 3.571 3.654 3.677 3.696 3.656 | 3.571 | 8.82× slower |
+
+| Subversion | svnserve 1-5 | best | slates 1-5 | best | slates against stock |
+|---|---|---|---|---|---|
+| fill from the dump: stock `svnadmin load` (once), slates `repository import` | 111.230 | 111.230 | 3.667 3.616 3.636 3.667 3.674 | 3.616 | 30.76× faster (two different operations: see below) |
+| checkout of trunk | 3.433 3.504 3.689 3.741 3.609 | 3.433 | 3.557 3.406 3.738 3.169 3.892 | 3.169 | 1.08× faster |
+| `log -q`, whole history | 0.195 0.156 0.163 0.165 0.163 | 0.156 | 0.053 0.058 0.060 0.057 0.060 | 0.053 | 2.94× faster |
+| one-file commit | 2.892 2.270 2.247 2.194 2.356 | 2.194 | 2.165 2.312 2.429 2.255 2.373 | 2.165 | 1.01× faster |
+| update to it | 1.138 1.098 1.008 0.997 0.891 | 0.891 | 1.063 1.000 0.999 1.122 1.040 | 0.999 | 1.12× slower |
+| update across 1,000 revisions | 1.973 2.002 2.002 1.998 1.999 | 1.973 | 1.997 1.870 1.946 2.089 2.021 | 1.870 | 1.06× faster |
+
+| server kind | peak resident | most CPU |
+|---|---|---|
+| slates daemon | 2,933 MiB | 338 s |
+| slates anchor | 40 MiB | 1 s |
+| hg serve | 742 MiB | 55 s |
+| httpd with git-http-backend | 28 MiB | 1 s |
+| svnserve | 34 MiB | 1 s |
+| git daemon | 7 MiB | 0 s (its forked `upload-pack`s are not counted) |
+
+What it says against the 10× goal:
+- **Subversion is at parity with stock**, within about 12% either way on every client operation, with log 2.9× faster.
+  Its fill is 30.8× faster, but `slates repository import` and `svnadmin load` are different operations: the first
+  lays the dump's revisions into slates' records, the second has FSFS write and flush each revision. It is no
+  like-for-like client step.
+- **git and Mercurial are still far behind on whole-history transfers:** git clone 12.0×, partial clone 11.5×, push
+  7.5× and clone-again 7.6× slower; hg push 5.6× and stream clone 8.8× slower.
+- **Only git's one-commit push is faster (1.73×).** hg's small steps are within 1.2×.
+- **Memory:** the slates daemon held about 2.9 GB through the git runs, against stock git servers of 7 to 28 MB; hg
+  serve peaked at 742 MB.
+
+Shapes to note:
+- **git's fetch of one commit and its shallow clone are fast once, then slow** (sent to w-git by main). Slates' first
+  run matches stock: a fetch in 0.132 s against stock's 0.141, a shallow clone in 1.358 s against 0.925. Runs 2 to 5
+  are slower:
+  - the fetch at 1.17 to 1.22 s, about 8.9 times its first run and 8.4 times stock;
+  - the shallow clone at 3.77 to 3.85 s, about 2.8 times its first run and 4.1 times stock.
+
+  Each run starts a fresh server over a fresh repository, so the slower runs are not the first run's daemon carrying
+  state forward. The record cannot say what differs, and the cause is w-git's to find. The best columns above rest on
+  run 1 alone.
+- **git's clone-again on slates:** run 1 took 120.3 s, like a first clone, and runs 2 to 5 took 80.8 to 82.8 s. Stock's
+  clone-again equals its clone throughout.
+- Round 2's outliers did not recur: this round's runs agree within a few percent wherever load did not move.
+## Slates against stock git: round 4, the git leg alone with A-900 in, first bytes measured (goal 93 perf; main 01a20182's r870, 2026-11-24)
+
+The git leg of round 3, alone, at 21b8b5311 (A-900 in, and the harness's counters, first bytes and sampled pass, all
+read outside each step's timing). Stock is `git daemon` alone this round. Five runs interleaved, stock first, with
+`SAMPLE=1`.
+
+- **Machine:** the big Studio (Apple M3 Ultra, 32 cores, 96 GiB, macOS 26.4). Load 2.19 at the start and 1.83 at the
+  end; the round was quiet throughout.
+- **Dataset and versions:** git/git bare at f7de81456940 (8 branches, 1,019 tags, 206,375 commits, 424,912 objects
+  pushed); git 2.50.1 (Apple Git-155); slates 0.1.0, release.
+- **Command:** `SAMPLE=1 SERVERS="stock slates" KEEP_LOGS=… crates/cli/bench/git_scale.sh SLATES git-git.git WORK 5`.
+  The record, logs, status files, packet traces and both call trees are in `~/.cache/main-rounds/git-leg-2/` on the
+  Studio.
+- **Checks:** refs (1,027) and objects (424,912) identical on both servers; each incremental fetch held its commit.
+
+Seconds, wall clock at the client, every run shown:
+
+| git | git daemon 1-5 | best | slates 1-5 | best | slates against stock |
+|---|---|---|---|---|---|
+| push, every branch and tag | 11.024 10.812 10.821 10.797 10.834 | 10.797 | 82.436 81.593 81.778 80.988 80.872 | 80.872 | 7.49× slower |
+| clone `--mirror` | 10.587 10.551 10.540 10.580 10.588 | 10.540 | 133.029 129.051 128.571 122.352 124.379 | 122.352 | 11.61× slower |
+| clone again | 10.602 10.597 10.638 10.536 10.593 | 10.536 | 121.106 80.729 81.061 80.719 81.012 | 80.719 | 7.66× slower |
+| one-commit push | 0.136 0.133 0.149 0.133 0.132 | 0.132 | 0.078 0.075 0.078 0.079 0.081 | 0.075 | 1.76× faster |
+| fetch of it | 0.145 0.146 0.144 0.141 0.140 | 0.140 | 0.134 1.181 1.213 1.210 1.183 | 0.134 | 1.04× faster (run 1 only) |
+| clone `--depth 1` | 0.931 0.932 0.936 0.920 0.928 | 0.920 | 1.346 3.753 3.755 3.667 3.628 | 1.346 | 1.46× slower (run 1 only) |
+| clone `--filter=blob:none` | 6.291 6.239 6.266 6.213 6.214 | 6.213 | 73.431 78.542 83.559 76.606 78.754 | 73.431 | 11.82× slower |
+
+Slates' first bytes, in seconds after each clone began, runs 1 to 5 (from the client's packet trace; the first packet is
+the ref advertisement, the first pack bytes where git stops tracing):
+
+| slates step | first packet | first pack bytes | its total |
+|---|---|---|---|
+| clone `--mirror` | 0.072 0.079 0.080 0.081 0.078 | 111.332 108.399 107.645 102.369 104.188 | 133.029 129.051 128.571 122.352 124.379 |
+| clone again | 0.029 0.029 0.030 0.029 0.029 | 87.980 54.899 54.981 55.270 55.149 | 121.106 80.729 81.061 80.719 81.012 |
+| clone `--filter=blob:none` | 0.029 0.030 0.030 0.029 0.030 | 63.028 67.869 72.801 66.214 68.276 | 73.431 78.542 83.559 76.606 78.754 |
+
+What it says:
+- **A slates clone spends most of its time before it sends the pack's first byte.** The ref advertisement is
+  answered at once (0.03 to 0.08 s). The first pack bytes come 102 to 111 s into a 122 to 133 s clone, about 84% of
+  it. The pack's transfer then takes 21 to 25 s, about twice stock's whole clone.
+- **The same holds for partial clone and clone-again.** A partial clone's first pack bytes come at 63 to 73 s of 73 to
+  84 s. Clone-again's come at about 55 s of about 81 in runs 2 to 5. Its run 1 took 88 s of 121, like a first clone,
+  as in round 3.
+- **Against round 3 (a51883940), A-900 moved little:** push 80.9 s against 81.9, clone 122.4 against 127.3,
+  clone-again 80.7 against 80.8, partial 73.4 against 72.1, every one within 4%.
+- **Fetch and shallow kept round 3's shape:** run 1 matches stock (0.134 s against 0.140; 1.346 against 0.920), runs 2
+  to 5 are slower (about 1.2 s and 3.7 s). That is w-git's item.
+- **The sampled pass (`SAMPLE=1`), outside the timed runs:** both call trees came back (`sample-push.txt`,
+  `sample-clone.txt`), w-svn's check of A-900 and w-git's of the clone. The profiled clone's counters went from zero to
+  `upload.parts_copied=34`, `parts_by_entry=315`, `entries_judged=46,260`, `entries_copied=28,501`,
+  `headers_rewritten=9,567` and `made_whole=8,192`. Its whole counter line, and every timed clone's before and after,
+  are in the record.
+
+## Slates against stock git: rounds 5 and 6, the git leg alone at 2dfda25d4 and 0ebf10cf4 (goal 93 perf; main 01a20182's r935 and r940, 2026-11-24)
+
+Round 4's harness and arguments (`git_scale.sh`, `SERVERS="stock slates"`, five runs interleaved, stock first) on the
+big Studio (Apple M3 Ultra, 32 cores, 96 GiB, macOS 26.4) over git/git at f7de81456940 (1,027 refs, 424,912 objects
+pushed). Refs and objects were identical on both servers in both rounds, and each incremental fetch held its commit.
+Records, counters, packet traces and call trees: `~/.cache/main-rounds/git-leg-3/` (r935) and `git-leg-4/` (r940) on the
+Studio.
+
+- **r935, at 2dfda25d4, ended 10:07:59 local.** It began as an earlier round's load was falling (1-, 5- and 15-minute
+  averages 2.19, 8.92 and 21.97), and runs 3 and 4 of both servers rose with it: stock push 11.59 and 11.58 s against
+  10.83, slates clone-again 129.3 s in run 3. Load 1.94 at the end.
+- **r940, at 0ebf10cf4, 10:42 to 11:20 local, load 1.9 to 3.3:** quiet throughout.
+
+Seconds, wall clock at the client, every run shown:
+
+| git | r935 git daemon 1-5 | best | r935 slates 1-5 | best | × | r940 git daemon 1-5 | best | r940 slates 1-5 | best | × |
+|---|---|---|---|---|---|---|---|---|---|---|
+| push | 10.984 10.870 11.588 11.578 10.828 | 10.828 | 81.921 83.450 88.976 88.933 81.590 | 81.590 | 7.54 slower | 10.982 10.875 11.039 10.851 10.815 | 10.815 | 69.383 70.488 69.684 69.413 69.016 | 69.016 | 6.38 slower |
+| clone `--mirror` | 10.608 10.661 10.978 10.955 10.577 | 10.577 | 118.416 134.423 149.512 126.841 117.838 | 117.838 | 11.14 slower | 10.630 10.611 10.607 10.602 10.615 | 10.602 | 148.596 179.951 157.787 153.501 148.103 | 148.103 | 13.97 slower |
+| clone again | 10.633 10.698 10.988 10.957 10.566 | 10.566 | 103.707 76.823 129.250 69.958 69.562 | 69.562 | 6.58 slower | 10.588 10.640 10.620 10.607 10.602 | 10.588 | 64.057 64.807 65.049 64.269 64.007 | 64.007 | 6.05 slower |
+| one-commit push | 0.133 0.137 0.154 0.146 0.132 | 0.132 | 0.068 0.078 0.079 0.072 0.067 | 0.067 | 1.97 faster | 0.133 0.132 0.133 0.132 0.131 | 0.131 | 0.090 0.091 0.092 0.095 0.069 | 0.069 | 1.90 faster |
+| fetch of it | 0.143 0.150 0.152 0.151 0.142 | 0.142 | 0.135 1.218 0.140 1.195 1.178 | 0.135 | 1.05 faster | 0.139 0.146 0.143 0.143 0.142 | 0.139 | 0.133 0.133 0.130 0.130 0.136 | 0.130 | 1.07 faster |
+| clone `--depth 1` | 0.919 0.934 0.984 0.974 0.923 | 0.919 | 1.337 3.953 1.471 3.760 3.677 | 1.337 | 1.45 slower | 0.924 0.953 0.934 0.926 0.921 | 0.921 | 1.337 1.361 1.334 1.340 1.334 | 1.334 | 1.45 slower |
+| clone `--filter=blob:none` | 6.232 6.240 6.580 6.510 6.225 | 6.225 | 65.118 81.537 74.380 72.130 69.570 | 65.118 | 10.46 slower | 6.216 6.207 6.287 6.224 6.232 | 6.207 | 68.304 66.028 67.343 66.927 68.185 | 66.028 | 10.64 slower |
+
+Slates' first pack bytes, in seconds after each step began, runs 1 to 5 (the first packet, the ref advertisement, came
+at 0.03 to 0.08 s throughout):
+
+| slates step | r935 first pack bytes | r940 first pack bytes |
+|---|---|---|
+| clone `--mirror` | 100.274 115.435 126.533 106.977 99.938 | 104.204 112.506 106.558 105.865 104.565 |
+| clone again | 85.815 61.051 99.489 54.003 54.703 | 52.949 53.292 53.868 53.108 52.899 |
+| clone `--filter=blob:none` | 60.365 76.096 69.216 66.974 64.642 | 63.601 61.103 62.657 62.217 63.493 |
+
+What moved, and why (from the commits between the rounds' builds):
+- **r870 (round 4) to r935:** 21b8b5311..2dfda25d4 changed no git path but general work: a replay's choice of named
+  runs made n log n (5606962eb), and bit tables read as runs (9d362b188). r935's rows are round 4's within its noise.
+- **Push, 81.6 s in r935 to 69.0 s in r940 (6.4× stock, from 7.5×):** w-git's b4f3a74f6 (merged at 0ebf10cf4). An object
+  the pack's reader named is admitted under that name, not SHA-1'd a second time.
+- **Clone, 117.8 s to 148.1 s (14.0× stock, from 11.1×), with the time before the pack unchanged:** the first pack bytes
+  still come at 104 to 112 s, but the stream after them grew from about 18 s (r935: 117.8 − 99.9) to about 44 s (r940:
+  148.1 − 104.6). r940's call tree has `ContentStore::len_of` and `ContentPool::available` on top during it, which
+  w-git's 197b0bc4f and A-906 address. The one git change between the builds was b4f3a74f6.
+- **Fetch and shallow clone are fast in every run at r940:** 0.130 to 0.136 s and 1.334 to 1.361 s across all five
+  runs. Rounds 3 and 4 had runs 2 to 5 at about 1.2 s and 3.7 s; r935 alternated, runs 1 and 3 fast and 2, 4 and 5 slow.
+  The fix falls within 21b8b5311..0ebf10cf4; which commit made it is w-git's to say.
+- **Clone-again is steady at r940** (64.0 to 65.0 s, its first pack bytes at 52.9 to 53.9 s, run 1 included), where earlier
+  rounds' run 1 was slow like a first clone.
+
+## LOADED: slates against every stock server on the MacBook while the fleet's agents ran (goal 93 perf; main 01a20182's round, 2026-11-25 02:39 to 04:55 UTC, main ed71ac0be)
+
+**A loaded point, not the order-of-magnitude record.** The big Studio was offline, so Ada chose to run the round on
+the MacBook with the fleet's agents running throughout. Load ran 33 to 76 on 18 cores, peaking at 193 for a minute.
+Load slowed stock's single-process servers far more than slates: stock `git daemon`'s clone took 43 to 64 s here
+against 10.6 s on the quiet Studio, while slates' clone took 113 to 140 s against 118 to 149 s there. So the ratios
+below are narrower than the Studio's for that reason, not because slates got faster. Read them as how each server
+holds up on a busy machine.
+
+- **Machine:** Mac17,6, Apple M5 Max, 18 cores, 128 GiB, macOS 26.4.1.
+- **Builds and versions:** slates 0.1.0 at ed71ac0be, release. git 2.50.1; Mercurial 7.2.4 (Homebrew); svn and
+  svnserve 1.15.0; Apache 2.4.66 with Xcode's `git-http-backend`.
+- **Datasets:** git/git bare at 77904e546de3 (8 branches, 1,019 tags, 425,179 objects pushed); git-2000.dump of
+  f7de81456940 (458,114,318 bytes); Mercurial at 57035:a933409955d2. The git dataset is newer than rounds 2 to 6's
+  f7de81456940, so compare ratios, not seconds.
+- **Command:** `interop_speed.sh`, one tool per invocation through a local copy with a LEGS filter
+  (`~/slates-work/main-ship/interop_speed_legs.sh`), since the shell caps a command at 2 h. git ran as three invocations
+  of RUNS=1, in order (best of three); svn ran RUNS=3 once. The record is in
+  `~/.cache/main-rounds/interop-speed-mac-1/{git-1,git-2,git-3,svn-1}/` on the MacBook, with slates' clone profiles in
+  `git-2-samples` and `git-3-samples`.
+- **Checks:** refs (1,027) and objects (425,179) identical on all three git servers in every part. Each svn checkout
+  had 4,872 files identical to git's tree, and each log named 2,000 revisions, on both servers.
+
+The load each git part ran under (1-minute averages: at its start, at its end, and the highest sampled every 5 s):
+
+| part | UTC start | load at start | load at end | highest |
+|---|---|---|---|---|
+| git run 1 | 02:39:55 | 48.75 | 70.06 | 193.19 |
+| git run 2 | 03:07:32 | 71.06 | 33.17 | 101.06 |
+| git run 3 | 03:34:14 | 39.94 | 36.71 | 60.76 |
+| svn runs 1-3 | 04:38:38 | 57.35 | 36.26 | 103.59 |
+
+Seconds, wall clock at the client, every run shown (git runs 1 to 3 are the three parts above):
+
+| git | git daemon 1-3 | best | git http-backend 1-3 | best | slates 1-3 | best | slates against best stock | round 2 (Studio) |
+|---|---|---|---|---|---|---|---|---|
+| push, every branch and tag | 74.658 87.912 64.524 | 64.524 | 85.946 58.427 91.318 | 58.427 | 101.801 50.002 74.052 | 50.002 | 1.17× faster | 7.6× slower |
+| clone `--mirror` | 43.356 63.625 63.591 | 43.356 | 112.965 60.916 79.752 | 60.916 | 140.119 124.515 113.063 | 113.063 | 2.61× slower | 14.2× slower |
+| clone again | 108.364 60.326 40.579 | 40.579 | 135.373 102.713 93.752 | 93.752 | 140.897 120.546 149.713 | 120.546 | 2.97× slower | 8.8× slower |
+| one-commit push | 0.896 1.084 5.058 | 0.896 | 3.061 2.251 6.475 | 2.251 | 0.385 0.819 1.165 | 0.385 | 2.33× faster | 1.6× faster |
+| fetch of it | 0.478 0.956 1.494 | 0.478 | 1.077 7.051 6.439 | 1.077 | 1.522 1.823 1.828 | 1.522 | 3.18× slower | 1.2× slower |
+| clone `--depth 1` | 7.755 5.294 6.480 | 5.294 | 7.550 6.230 7.715 | 6.230 | 2.900 1.665 1.990 | 1.665 | 3.18× faster | 2.0× slower |
+| clone `--filter=blob:none` | 31.587 29.775 35.724 | 29.775 | 39.897 50.918 45.248 | 39.897 | 115.303 105.841 81.851 | 81.851 | 2.75× slower | 11.7× slower |
+
+Slates' first bytes in git, seconds after each step began (the first packet is the ref advertisement):
+
+| slates step | first packet, runs 1-3 | first pack bytes, runs 1-3 | its total |
+|---|---|---|---|
+| clone `--mirror` | 0.201 0.197 0.178 | 70.093 68.992 71.142 | 140.119 124.515 113.063 |
+| clone again | 0.326 0.180 0.231 | 65.165 60.003 82.288 | 140.897 120.546 149.713 |
+| clone `--filter=blob:none` | 0.130 0.237 0.239 | 65.382 83.830 67.081 | 115.303 105.841 81.851 |
+
+| Subversion | svnserve 1-3 | best | slates 1-3 | best | slates against stock | round 3 (Studio) |
+|---|---|---|---|---|---|---|
+| fill from the dump: stock `svnadmin load` (once), slates `repository import` | 369.674 | 369.674 | 11.619 9.322 6.928 | 6.928 | 53.4× faster (two different operations) | 30.8× faster |
+| checkout of trunk | 84.173 25.314 12.058 | 12.058 | 23.193 12.473 14.670 | 12.473 | 1.03× slower | 1.08× faster |
+| `log -q`, whole history | 0.855 1.466 0.973 | 0.855 | 0.341 0.205 0.180 | 0.180 | 4.75× faster | 2.94× faster |
+| one-file commit | 13.381 13.567 8.511 | 8.511 | 7.440 5.859 5.577 | 5.577 | 1.53× faster | 1.01× faster |
+| update to it | 0.967 0.893 0.929 | 0.893 | 0.942 1.005 1.028 | 0.942 | 1.05× slower | 1.12× slower |
+| update across 1,000 revisions | 13.987 11.966 6.009 | 6.009 | 16.031 3.011 6.043 | 3.011 | 2.00× faster | 1.06× faster |
+
+Mercurial: **pending.** Stock pushed in 66.0 s, cloned in 42.4 and stream-cloned in 6.061. Slates pushed in 96.3 s, and
+its clone was stopped after 30 minutes. That is the regression w-hg found: a let-go text read by a store scan from the
+log's start. The hg leg reruns after its fix.
+
+| server kind | peak resident | most CPU |
+|---|---|---|
+| slates daemon, git leg | 2,899 to 2,906 MiB | 199 to 244 s a part |
+| slates daemon, svn leg | 680 MiB | 7 s |
+| slates anchor | 40 to 43 MiB | 1 to 2 s |
+| git daemon | 7 to 11 MiB | 0 s (its forked `upload-pack`s are not counted) |
+| httpd with git-http-backend | 23 to 24 MiB | 1 to 2 s |
+| svnserve | 37 MiB | 1 s |
+
+What it says against the 10× goal: **nothing new; it measures load, not speed.**
+- **git:** on a busy machine slates holds its time while stock's grows. Slates' whole-history git steps (push 50 to
+  102 s, clone 113 to 140 s) are about what they are on the quiet Studio. Stock's grew three to six times (clone 43 to
+  113 s against 10.6). So slates' ratios shrink (clone 2.6× against round 2's 14.2×), and on push and the shallow clone
+  slates is ahead.
+- **svn:** keeps its quiet-machine standing, at parity or faster on every client step.
+- **Where slates stands on a quiet machine** is the Studio's record (round 3 for svn and hg; r940 for git). Slates is
+  still 6 to 14 times slower than stock on whole-history git transfers there.
+- **Slates' clone still waits before the pack:** its first pack bytes come 60 to 84 s into each clone, faster than on
+  the Studio (102 to 112 s), on the M5's faster cores.
+
+Outliers, explained where the logs can:
+- **Stock's first svn checkout, 84.2 s against 25.3 and 12.1:** run 1 began at load 57 with a peak of 103.6 in this leg.
+  The later checkouts ran as the load fell (36.3 at the end).
+- **git run 1, under the round's highest load (1-minute 193.19):** stock's clone-again took 108.4 s against 40.6 in run 3,
+  http-backend's clone 113.0 against 60.9 in run 2, and slates' push 101.8 against 50.0 in run 2.
+- **The fetch and shallow pattern of rounds 3 to 5 does not show:** slates' fetch was 1.52 to 1.83 s in every run, and its
+  shallow clone 1.67 to 2.90 s. Under this load the runs cannot tell whether r940's fix holds; the quiet Studio showed
+  it did.
+
+## LOADED, round 2 on the MacBook: slates' git clones 42 to 47% faster than round 1, hg's clone working (goal 93 perf; main 01a20182's round, 2026-11-25 05:34 to 06:50 UTC, f8fe97e5e)
+
+**Loaded, like round 1, and read the same way.** The fleet's agents ran throughout (load 25 to 77 on 18 cores), and load
+moves stock's servers more than slates. **The result is slates' own before and after** against round 1, on the same
+machine and datasets. The ratios against stock are loaded points only.
+
+- **Machine, versions, datasets:** round 1's (Mac17,6, Apple M5 Max, 18 cores, 128 GiB, macOS 26.4.1; git 2.50.1,
+  Mercurial 7.2.4, Apache 2.4.66; git/git at 77904e546de3 with 425,179 objects; Mercurial at 57035:a933409955d2).
+- **Build:** slates 0.1.0 at f8fe97e5e, release. Since round 1's ed71ac0be it has A-911 (git's position cache), w-hg's
+  clone fix (4f9438625) and w-perf's pipelined hg landing.
+- **Harness:** `interop_speed.sh` as at ed71ac0be, run by `~/slates-work/main-ship/mac-interop-speed-2.sh` from worktree
+  `~/slates-work/main-bench2`, one tool per invocation. git ran as three one-run parts; hg ran three runs once; svn was not
+  rerun. One local change: `git_scale_traced.sh` traces each incremental fetch for w-git, and the trace's writes add to
+  that step. So slates' fetch rows are not comparable with round 1's.
+- **Records:** `~/.cache/main-rounds/interop-speed-mac-2/{hg-1,git-1,git-2,git-3}/` with `git-all.txt`, on the MacBook.
+- **Checks:** refs (1,027) and objects (425,179) identical on all three git servers in every part; hg's changesets
+  (57,036) and tags (307) identical on both servers.
+
+The load each part ran under (1-minute averages):
+
+| part | UTC start | load at start | load at end | highest |
+|---|---|---|---|---|
+| hg runs 1-3 | 05:34:13 | 46.37 | 45.57 | 76.62 |
+| git run 1 | 06:05:39 | 43.83 | 56.95 | 59.80 |
+| git run 2 | 06:23:17 | 47.17 | 28.55 | 47.17 |
+| git run 3 | 06:35:55 | 28.74 | 31.59 | 32.17 |
+
+**Slates against itself**, best of three, round 1 (ed71ac0be) and round 2 (f8fe97e5e):
+
+| slates step | round 1 | round 2 | change |
+|---|---|---|---|
+| git push | 50.002 | 50.493 | same |
+| git clone `--mirror` | 113.063 | 65.808 | 42% less |
+| git clone again | 120.546 | 63.874 | 47% less |
+| git clone `--filter=blob:none` | 81.851 | 44.638 | 45% less |
+| git clone's first pack bytes | 68.992 to 71.142 | 43.357 to 44.376 | about 37% sooner |
+| git clone-again's first pack bytes | 60.003 to 82.288 | 30.830 to 31.469 | about half |
+| git partial's first pack bytes | 65.382 to 83.830 | 28.201 to 29.199 | about 55% sooner |
+| hg push | 96.3 | 87.926 | 9% less |
+| hg clone `-U` | stopped past 30 min | 96.329 | now finishes (w-hg's clone fix) |
+
+Seconds, wall clock at the client, every run shown:
+
+| git | git daemon 1-3 | best | git http-backend 1-3 | best | slates 1-3 | best | slates against best stock (loaded) |
+|---|---|---|---|---|---|---|---|
+| push, every branch and tag | 54.626 58.577 32.873 | 32.873 | 49.282 35.361 55.038 | 35.361 | 52.470 50.493 52.528 | 50.493 | 1.54× slower |
+| clone `--mirror` | 31.603 31.461 25.466 | 25.466 | 33.673 34.462 36.363 | 33.673 | 80.987 65.808 95.804 | 65.808 | 2.58× slower |
+| clone again | 72.264 27.967 46.660 | 27.967 | 49.307 35.230 44.102 | 35.230 | 81.817 63.874 69.844 | 63.874 | 2.28× slower |
+| one-commit push | 0.794 0.859 1.064 | 0.794 | 2.168 0.813 1.115 | 0.813 | 0.816 0.491 0.937 | 0.491 | 1.62× faster |
+| fetch of it (slates traced) | 0.696 0.745 0.767 | 0.696 | 1.159 0.669 0.882 | 0.669 | 1.093 0.855 6.673 | 0.855 | 1.28× slower |
+| clone `--depth 1` | 3.731 3.454 4.407 | 3.454 | 4.484 2.649 3.148 | 2.649 | 1.822 1.917 2.201 | 1.822 | 1.45× faster |
+| clone `--filter=blob:none` | 21.927 15.165 22.260 | 15.165 | 23.015 14.715 17.142 | 14.715 | 48.996 44.638 46.614 | 44.638 | 3.03× slower |
+
+| Mercurial | hg serve 1-3 | best | slates 1-3 | best | slates against stock (loaded) |
+|---|---|---|---|---|---|
+| push, every changeset | 174.764 50.497 68.298 | 50.497 | 92.300 91.695 87.926 | 87.926 | 1.74× slower |
+| clone `-U` | 106.933 48.864 51.764 | 48.864 | 96.329 131.613 118.711 | 96.329 | 1.97× slower |
+| one-changeset push | 1.218 0.561 0.701 | 0.561 | 0.666 1.833 0.543 | 0.543 | 1.03× faster |
+| pull of it | 0.748 0.510 2.313 | 0.510 | 1.296 0.867 0.505 | 0.505 | 1.01× faster |
+| clone `--stream` | 4.071 2.390 8.755 | 2.390 | 11.255 13.414 21.787 | 11.255 | 4.71× slower |
+
+| server kind | peak resident | most CPU |
+|---|---|---|
+| slates daemon, hg leg | 5,987 MiB | 72 s |
+| slates daemon, git leg | 2,817 to 2,913 MiB | 78 to 138 s a part |
+| hg serve | 268 MiB | 37 s |
+| git daemon / httpd with git-http-backend | 7 to 27 MiB | 0 to 2 s |
+
+What it says:
+- **Slates' git clones fell by about half since round 1, on the same machine:** clone 113 to 66 s, clone-again 121 to
+  64 s, partial 82 to 45 s. The time before the pack's first byte fell most (clone 69-71 to 43-44 s), which points at
+  A-911's position cache. The push did not move.
+- **Slates' hg clone now finishes (96 s),** where round 1's ran past 30 minutes: w-hg's clone fix. Its push fell 9%.
+- **Against the 10× goal: still no evidence either way.** These are loaded points. The quiet-machine standing is the
+  Studio's, and the clone's gain needs its quiet Studio round to be measured against stock.
+- **Slates' hg daemon peaked at 5,987 MiB,** about twice its git leg's, against hg serve's 268 MiB. That is worth w-hg's
+  and w-sizing's look.
+
+Outliers, where the logs can say:
+- **Slates' fetch in git run 3, 6.673 s against 0.855 and 1.093:** that run's fetch was traced (`git_scale_traced.sh`),
+  and the trace's writes count in it. The trace file says how much.
+- **hg stock run 1** (push 174.8 s, clone 106.9) ran at the leg's start, where load peaked at 76.6. Slates' stream clone
+  grew run by run (11.3, 13.4, 21.8 s) at load 45 to 50; the record does not say why.
+
+## LOADED, the night's rerun on the MacBook: hg at 2ed3eb139 and 15b4f1061, the six-push loop, P7 again (goal 93 perf; main 01a20182's runs, 2026-11-24/25)
+
+All on the MacBook (adas-macbook-pro-2: Apple M5 Max, 18 cores, 128 GiB), release builds, with the fleet's six agents
+running. The load is given beside each figure, and these are loaded points as in rounds 1 and 2. Datasets as round 2
+(Mercurial at 57035:a933409955d2; git-2000.dump of f7de81456940).
+
+**hg leg at 2ed3eb139, slates alone, two runs** (round 2's harness through main's LEGS copy; load 40 to 60):
+
+| step | run 1 | run 2 |
+|---|---|---|
+| push, every changeset | 99.284 s, 691 MiB resident after | **refused** after 68.732 s: `UnknownDeltaBase`, i18n/da.po rev 105 (4c823fa0c331) |
+| clone `-U` | **VOID**: failed (255) at 173.319 s (see below) | 112.096 s as "incremental-pull" (not an incremental; see below) |
+| one-changeset push | failed after the void clone | 115.070 s as "incremental-push" (not an incremental; see below) |
+| clone `--stream` | 10.154 s | 13.880 s |
+| daemon peak | 5,724 MiB (main's 2 s sampler, before the kill) | 5,966 MiB, 5,659 MiB at the end |
+
+- **Why run 1's clone is void:** main's `vmmap` suspended the daemon past a second, and the anchor judged it stuck and
+  killed it ("no progress for 1012 ms"). It says nothing about the clone. The run's incremental pull then failed and its
+  check missed as a consequence.
+- **Run 2's incremental rows are not incremental:** with the full push refused, the harness of then timed a full push
+  as "incremental-push" and a full fetch as "incremental-pull". The harness now skips a run's incremental steps when its
+  fill or clone failed (67ec37368).
+
+**The six-push loop at 2ed3eb139** (a fresh anchor for each push; full pushes of Mercurial's history):
+
+| push | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| seconds | 93.487 | 90.827 | 101.023 | 100.056 **refused** | 112.115 | 105.021 |
+| resident after, MiB | 692 | 724 | 845 | 519 | 773 | 773 |
+
+Push 4 was refused `UnknownDeltaBase` on i18n/da.po rev 103 (58829f4841d3). With run 2 above, **2 of 9 full pushes were
+refused at 2ed3eb139**, where f8fe97e5e pushed 3 of 3. The cause: a landed segment's let-go took windows a later,
+not yet landed revision shares. The svn import had the same shape (w-svn's d3539309d). The fix in flight is one
+content-store rule (w-hg).
+
+**P7, `svn_import_storage` over git-2000.dump, interleaved three times** (load 44 to 50):
+
+| build | import, s (1-3) | best | resident after the import, KiB (1-3) | the import's turns (1-3) |
+|---|---|---|---|---|
+| a387b13c3 | 10.49 11.29 9.28 | 9.28 | 698,128 700,624 694,720 | 14,007 16,840 19,293 |
+| 084ffb65d | 15.15 13.96 13.45 | 13.45 | 191,584 189,296 191,648 | 53,014 10,779 13,959 |
+
+The best import takes 45% longer at 084ffb65d (9.28 to 13.45 s) for 3.7 times less memory after it, as main's run at
+22:25 found.
+
+P7's landing stages, measured again interleaved three times at lower load (26 to 36). 084ffb65d's binary carried a
+local, uncommitted print of `repository.svn_import.*`, added by main for this measurement; the import code is
+unchanged.
+
+| build | import, s (1-3) | resident after, KiB (1-3) |
+|---|---|---|
+| a387b13c3 | 6.58 8.43 5.90 | 700,416 696,592 697,344 |
+| 084ffb65d | 8.37 8.28 13.69 | 188,192 188,704 188,848 |
+
+| 084ffb65d's landing stage, ms | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| `land_flush_ns` (the durable flush) | 4,223 | 4,351 | 10,183 |
+| `land_commit_ns` | 85 | 85 | 85 |
+| `land_apply_ns` | 211 | 201 | 214 |
+| `land_tail_ns` | 273 | 300 | 282 |
+| the flush's share of the stages | 88.1% | 88.1% | 94.6% |
+| the flush per batch (180 batches) | 23.5 | 24.2 | 56.6 |
+
+Each run landed 180 batches (`land_batches`) and flushed 179 texts (`flushed_texts`). **The durable flush is P7's time
+cost:** 88 to 95% of the landing stages, about 23.5 ms a batch at 180 batches, where a387b13c3 landed the import in
+one. The earlier run's first 084ffb65d import took 53,014 turns against about 11,000 to 14,000 for the others; it did
+not recur here, and the turn spread follows the load.
+
+**hg leg at 15b4f1061 with the harness at 67ec37368, stock then slates, one run** (load 29 to 36):
+
+| step | stock (hg serve) | slates | slates against stock |
+|---|---|---|---|
+| push, every changeset | 87.403 | 93.486 (888 MiB resident after) | 1.07× slower |
+| clone `-U` | 25.810 | 165.831 | 6.43× slower |
+| one-changeset push | 0.874 | 0.453 | 1.93× faster |
+| pull of it | 0.690 | 0.365 | 1.89× faster |
+| clone `--stream` | 4.290: 4,284 files, 74.1 MB | 6.055: 8,454 files, 144 MB | 1.41× slower, sending twice the files and bytes |
+
+- **The stream counters** around slates' stream clone (`vcs_store.hg_stream_*`, from 67ec37368's harness): store asks
+  6,232 → 6,270, store wait 121.35 → 123.35 s and turns 153 → 205. The stream itself asked the store 38 times and
+  waited 2.0 s on it.
+- **Slates' stream clone sent 8,454 files and 144 MB, against stock's 4,284 files and 74.1 MB from the same
+  repository.** That is twice the data for one store, and w-hg's to explain.
+- **The daemon peaked at 10,416 MiB,** against 5.7 to 6.0 GB in the runs before. That is a regression traced to 9a5587e78
+  (one owner texts request a want), measured once, and w-perf's piece.
+
+**git at 15b4f1061, slates alone, one run** (harness 67ec37368; load 29 to 36), with A-911's position cache counted:
+
+| step | seconds | first pack bytes |
+|---|---|---|
+| push, every branch and tag | 50.725 | |
+| clone `--mirror` | 68.743 | 45.777 |
+| clone again | 59.147 | 31.428 |
+| clone `--depth 1` | 1.772 | |
+| clone `--filter=blob:none` | 39.476 | 28.841 |
+
+| A-911's counters over the step | clone | clone again | partial |
+|---|---|---|---|
+| `git_upload.position_lookups` | 11,438,922 | 11,438,922 | 11,438,954 |
+| `git_upload.position_cache_hits` | 48,667,293 | the same as the clone's | |
+| `git_upload.position_cache_conflicts` | 11,372,728 | 11,372,728 | 11,372,760 |
+| `git_upload.position_cache_unroomed` | 0 | 0 | |
+
+`position_cache_conflicts` is an upper bound (a8ca56a4f's doc). The runtime's long steps against all its steps, per
+step's fetch: 293,850 of 298,815, then 332,411 against 281,158, then 194,387 of 198,505. Nearly every step of a clone's
+serve runs long, which is w-git's next piece. Slates' clone (68.7 s) and clone-again (59.1 s) are within loaded round 2's
+range at f8fe97e5e (65.8 and 63.9 s best). The A/B of A-911's arms is its own record: "A-911's position cache, three
+arms" below (three arms, three rounds, as main ran it).
+
+## The svn use test over HTTP with git-2000: green, every verb timed against stock svnserve (goal 93; main 01a20182's round, 2026-11-24, a0c46b705)
+
+`a_dump_reads_and_writes_alike_through_slates_and_stock_svnserve` over HTTPv2 (`SLATES_SVN_USE_ROUTE=http`) with
+git-2000.dump, release, stock Subversion 1.15.0, on the big Studio (Apple M3 Ultra) at a0c46b705. It found **0
+differences** across log, info, checkout, update, switch, blame (17 sampled revisions, the files each changed with a
+history; `blamed_files`), diff, revprops, svnrdump's dump, svnsync, and the writing session (commit, copy, merge,
+propset). Its verbs took about 1,359 s, within the round's 1,800 s bound (GAPS, sized from run 45330574435).
+
+Seconds per leg, from the test's own per-verb lines (each leg's share of the verb; one run, so no best):
+
+| verb | stock svnserve | slates over HTTPv2 | slates against stock |
+|---|---|---|---|
+| log | 0.4 | 0.1 | 4.0× faster |
+| info | 6.6 | 2.5 | 2.6× faster |
+| checkout | 62.6 | 55.7 | 1.12× faster |
+| update | 99.6 | 95.2 | 1.05× faster |
+| switch | 86.6 | 76.6 | 1.13× faster |
+| blame | 85.6 | 63.2 | 1.35× faster |
+| diff | 8.3 | 1.8 | 4.6× faster |
+| revprops | 4.2 | 0.3 | 14.0× faster |
+| svnrdump's dump | 2.5 | 7.6 | 3.0× slower |
+| svnsync | 299.2 | 379.8 | 1.27× slower (noisy: it overlapped another round on the box) |
+| commit + copy + merge + propset | 6.8 | 14.2 | 2.1× slower |
+
+What it says:
+- **Correct over HTTPv2 on a real 2,000-revision history**, with every verb answered as stock svnserve answers it.
+- **Reads are at parity or faster.** Checkout, update and switch are within about 13% of stock. Diff, info, log and
+  revprops are 2.6 to 14 times faster.
+- **Slower than stock on three verbs:** the dump (3.0×), the writing session (2.1×) and svnsync (1.27×, noisy).
+  Against the sizing run on a 4-CPU Linux runner (run 45330574435, before w-svn's fixes), the writing session fell from
+  24× to 2.1×, and the dump stays about 3×: both w-svn's.
+- **svnsync's row overlapped another round on the box,** so its times are not comparable with the rest of the table.
+
+## A Subversion repository's bytes on the changeset store against FSFS's: git-2000, 9.2 times (goal 93 perf; main 01a20182's order, 2026-11-24)
+
+- **What, and why.** Item 4 of main's note of 11-21 21:50: the storage half of "an order of magnitude faster", taken as a
+  measurement only, bytes and no seconds, one run each. Under Ada's changeset ruling the node's changeset store keeps
+  each revision's changed texts whole (its changeset's Payload with Texts rows); FSFS keeps skip-deltas. No storage
+  change follows from it before Subversion's C and R close, and any change keeps the ruling (deltas derived, never
+  stored).
+- **Machine, date, load, tree.** Adas-MacBook-Pro-2.local (M-series, 18 cores, 128 GB), 2026-11-24 evening PST, load
+  about 40 to 47 (other agents' builds; bytes do not depend on it). slates: main 1227afcb1 with the measurement's
+  harness (this change), release. FSFS: Homebrew's svnadmin 1.15.0 (r1937767).
+- **Dataset.** `~/.cache/main-rounds/data/git-2000.dump`: 458,114,318 bytes, a format-3 dump of git/git's 2,000 newest
+  first-parent commits at f7de81456940.
+- **FSFS command.** `svnadmin create <scratch>/repo && svnadmin load -q <scratch>/repo < git-2000.dump`, then
+  `du -sk` and `du -sk -A` of `db` (scratch under `~/.cache/w-perf/svn-ab`, outside the tree).
+- **slates command.** `SLATES_SVN_IMPORT_DUMP=~/.cache/main-rounds/data/git-2000.dump cargo test --release -p
+  slates-server --test svn_import_storage -- --ignored --nocapture`: an in-process two-shard daemon over a changeset
+  store (its disk a 64 GiB growth cap, never made at it), one Subversion repository, the dump through
+  `import_repository`; the store's directory measured empty, live after the import, and after the daemon and the
+  store's owner stop; the process's resident set and the daemon's per-shard gauges after the import.
+
+| | allocated (`du -sk`), KiB | apparent (`du -sk -A`), KiB |
+|---|---|---|
+| FSFS `db` (format 8, sharded 1000; youngest 2000) | 51,020 (revs 42,020, revprops 8,004) | 40,183 |
+| slates, the repository on the changeset store (after the stop, less the empty store's 520/517) | 468,604 | 452,617 |
+| slates over FSFS | 9.2 times | 11.3 times |
+
+- **Resident (slates).** The test process: 48,128 KiB before the import, 691,504 KiB after. Shard 0's gauges after it:
+  the content arena maps 1,118,306,304 B, 494,387,200 B of its object resident, 489,299,968 B of frees held for a
+  committed image (`arena_deferred_bytes`) and 627,953,664 B free; the content store holds 2,624 B (50,527,383 B of
+  texts let go, 4,817 entries). P7's question (GAPS): what holds the image.
+
+## Mercurial's own history imported: segments cut by their texts, their landings serial and pipelined (goal 93 hg, R; main 01a20182's A/B, 2026-11-24)
+
+- **What, and why.** w-perf's 0d05da26e cut an import's segment once the whole file texts it keeps reach the changeset
+  store's unit (`segment_bytes`), so an import holds a segment's texts, never a history's; it made 2,087 segment
+  landings of the 76 before, each one durable flush, awaited before the next turn (1227afcb1 counts the wait). d41c93388
+  lands a segment beside the next turns, one in flight (`hg_import::step`). Three arms, interleaved.
+- **Arms.** A: 15e739357 with the measurement test (`hg_import_memory`), segments cut by their changegroup's bytes
+  alone. B: 1227afcb1, cut by texts, landings serial, the wait counted. C: d41c93388, cut by texts, landings pipelined.
+  Each built `cargo test --release --locked -p slates-server --test hg_import_memory --no-run` at its commit (three
+  distinct binaries by checksum), kept as `~/.cache/main-rounds/ab57k/{A-15e739357,B-1227afcb1,C-d41c93388}`.
+- **Command.** `SLATES_HG_IMPORT_SOURCE=~/.cache/main-rounds/data/hg-src <binary>
+  a_mercurial_imports_peak_resident_set_is_named_by_the_daemons_gauges --ignored --nocapture` (Mercurial's own
+  repository at 57035:a933409955d2, 57,036 changesets, 115,443 file revisions), rounds A, B, C three times, 21:20 to
+  21:34 PST. Results and logs: `~/.cache/main-rounds/ab57k/results.txt` and `run-*.log`.
+- **Machine and load.** Adas-MacBook-Pro-2.local (M-series, 18 cores, 128 GB), load 29 to 60 (other agents' builds):
+  the seconds are loaded, read as ratios between interleaved arms.
+
+| round | arm | import, s | peak RSS, KiB | segments | landing wait, s | landings' own time, s | overlapped | load (1 min) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | A | 83.05 | 1,080,448 | 76 | | | | 36.15 |
+| 1 | B | 94.01 | 478,544 | 2,087 | 16.21 | | | 29.26 |
+| 1 | C | 80.43 | 514,624 | 2,087 | 1.30 | 15.88 | 1,879 | 47.26 |
+| 2 | A | 83.60 | 1,080,112 | 76 | | | | 33.77 |
+| 2 | B | 91.20 | 444,128 | 2,087 | 16.20 | | | 37.89 |
+| 2 | C | 83.44 | 524,032 | 2,087 | 9.43 | 31.04 | 941 | 45.43 |
+| 3 | A | 86.26 | 1,063,392 | 76 | | | | 59.32 |
+| 3 | B | 112.42 | 547,264 | 2,087 | 33.57 | | | 60.18 |
+| 3 | C | 77.49 | 627,376 | 2,087 | 5.06 | 25.68 | 1,124 | 42.48 |
+
+- **What it says.** Best of three: C 77.49 s against A's 83.05 (7 % faster; 4 % at the median, 80.43 against 83.60)
+  and B's 91.20 (15 %), at about half A's peak (514,624 against 1,063,392 KiB at best). The cut by texts alone (B)
+  traded A's peak for its landings' serial flushes (16.2 to 33.6 s); pipelined (C), the import waited 1.3 to 9.4 s of
+  landings that took 15.9 to 31.0 s. The landings' own time doubles with the machine's load, and the overlap hides less
+  of it as they slow (941 of 2,087 overlapped at 31.0 s, 1,879 at 15.9 s). Kept: C.
+
+## A Subversion import's batches cut by their texts: git-2000's resident set 3.7 times lower, its time about 40 % higher (goal 93 P7; main 01a20182's A/B, 2026-11-24)
+
+- **What, and why.** e6710411a lands an import's batch once the texts it carries and the next revision's would pass the
+  changeset store's unit (`staging::texts_bound`, `segment_bytes`), so an import holds a batch's texts, never a
+  history's: before it, git-2000's 2,000 revisions were one batch, its texts all held until the end (w-perf's probe: the
+  content store's windows 41 MiB at revision 1 to 426 MiB at revision 2,000).
+- **Arms.** Before: a387b13c3 (e6710411a's parent). After: e6710411a. Each `cargo test --release -p slates-server --test
+  svn_import_storage --no-run` at its commit, kept as `~/.cache/main-rounds/p7ab/{before-a387b13c3,after-e6710411a}`.
+- **Command.** `SLATES_SVN_IMPORT_DUMP=~/.cache/main-rounds/data/git-2000.dump <binary>
+  a_subversion_imports_bytes_on_the_store_are_measured_against_fsfs --ignored --nocapture`, the arms interleaved three
+  rounds, 22:25 to 22:26 PST. Results and logs: `~/.cache/main-rounds/p7ab/results.txt` and `run-*.log`.
+- **Machine and load.** Adas-MacBook-Pro-2.local (M-series, 18 cores, 128 GB), load 28 to 31; the seconds are loaded
+  and whole (the test's own), read as ratios.
+
+| round | arm | resident after the import, KiB | wall, s |
+|---|---|---|---|
+| 1 | before | 696,688 | 10 |
+| 1 | after | 189,744 | 13 |
+| 2 | before | 697,856 | 8 |
+| 2 | after | 189,888 | 12 |
+| 3 | before | 700,896 | 9 |
+| 3 | after | 189,632 | 14 |
+
+- **The gauges.** Before: the content object 494,387,200 B resident after the import, the import one batch. After: 20,971,520
+  B resident, its windows 3,080,192 B, 48,051,358 B let go; batches landed for their texts 179, at the end 1.
+- **What it says.** Resident after the import 3.7 times lower; the time about 40 % higher (8 to 10 s against 12 to 14
+  s), the Mercurial import's pattern before its pipelining: each of the 180 batches' flushes awaited in turn. Owed: the
+  batches' landings pipelined, as the Mercurial import's segments are (main's ruling).
+
+## The git incremental fetch, traced: no server time left to cut (goal 93 perf; main 01a20182's round 2 on the MacBook, binary f8fe97e5e, 2026-11-25; w-git's reading)
+
+**Closed.** The loaded round put slates' incremental fetch at 3.2 times stock's best (1.522 s against `git daemon`'s
+0.478). Traced, that gap is HTTP's own client-side cost: over the same transport slates is the faster server.
+
+- **Command.** The git leg's incremental fetch (`git -C <mirror> fetch -q` of a 1,027-ref mirror after one pushed
+  commit), run once against each server under `GIT_TRACE`, `GIT_TRACE_PACKET`, `GIT_TRACE_CURL` (headers redacted) and
+  `GIT_TRACE_PERFORMANCE`. Traces: `~/.cache/main-rounds/interop-speed-mac-2/git-1/work/logs/git/trace.ifetch-*-1`.
+  MacBook (M5 Max, 18 cores), loaded; the tracing's own writes add to each run.
+- **Each server's time, request by request** (from the request's last byte sent to its answer's last byte received):
+
+| request | slates (HTTP) | stock `git-http-backend` |
+|---|---|---|
+| `info/refs` | ~17 ms | ~106 ms |
+| `ls-refs` (1,027 refs) | 31 ms | 75 ms |
+| `fetch` (one commit's pack) | 27 ms | 184 ms |
+| **server, all requests** | **~75 ms** | **~365 ms** |
+
+- **The whole fetch** (`GIT_TRACE_PERFORMANCE`): slates 0.949 s (its `remote-http` helper 0.786 s); stock over HTTP
+  1.113 s (0.983 s); stock `git daemon` 0.602 s, with no helper.
+- **Where the rest goes: the client.** Between `ls-refs` and `fetch` the client works ~470 ms on the 1,027-ref mirror
+  (474 ms against slates, 462 against stock HTTP); then it spawns `unpack-objects` and finishes the helper, under load.
+  Slates' whole answer was in at 03.116 (curl: the connection left intact), and the helper exited at 03.352. The gap to
+  `git daemon` is the HTTP helper's process and its exchange, which stock's HTTP server pays the same.
+
+## A-911's position cache, three arms: 4-way set-associative lands, 4x the slots measured and rejected (goal 93 perf; main 01a20182's A/B, 2026-11-25 00:35 to 01:31 PST)
+
+**Verdict.** B, 4-way set-associative at A's slots and charge, lands (d9af8b94f): position lookups 65 % fewer, the
+clone's median first pack byte 7.4 s sooner. C, direct-mapped at 4x the slots, is **measured and rejected**: it misses
+about as often as B (6.2 % against 6.6 % of probes) and is dead even with B on time, at 4x the charge per answer.
+
+- **Command.** The in-tree harness at 67ec37368 (`crates/cli/bench/git_scale.sh`), slates alone, a git/git clone set,
+  release builds of each arm. Three rounds, the arms rotated (A B C, then B C A, then C A B). Files:
+  `~/.cache/main-rounds/a911-ab/`.
+- **Machine and load.** The MacBook (adas-macbook-pro-2), loaded: load average 21 to 40 through the rounds. Round 1's A
+  overlapped one of main's compiles. These are loaded points, compared only with each other.
+- **The arms**, distinct by sha:
+  - A: main at 15b4f1061, the cache direct-mapped, 8 slots an id.
+  - B: 11128da63, 4-way set-associative, the same slots and charge.
+  - C: 0c8e7d496, direct-mapped, 32 slots an id (4x).
+
+**The cache, per clone** (each identical in every round):
+
+| arm | `git_upload.position_lookups` | `position_cache_hits` | probes (both) | missed |
+|---|---|---|---|---|
+| A | 11,438,922 | 48,667,293 | 60,106,215 | 19.0 % |
+| B | 3,963,393 (−65.4 %) | 56,142,822 | 60,106,215 | 6.6 % |
+| C | 3,717,726 (−67.5 %) | 56,388,489 | 60,106,215 | 6.2 % |
+
+**Seconds to the first pack byte, and the whole clone** (each run in round order, then the median and the best of 3):
+
+| arm | step | round 1 | round 2 | round 3 | median | best |
+|---|---|---|---|---|---|---|
+| A | clone | 49.311 | 45.796 | 43.313 | 45.796 | 43.313 |
+| B | clone | 37.609 | 40.852 | 38.428 | **38.428** | 37.609 |
+| C | clone | 34.389 | 41.237 | 39.179 | 39.179 | 34.389 |
+| A | clone again | 34.561 | 34.003 | 30.528 | 34.003 | 30.528 |
+| B | clone again | 26.501 | 26.650 | 24.637 | **26.501** | 24.637 |
+| C | clone again | 24.159 | 25.790 | 27.348 | 25.790 | 24.159 |
+| A | partial | 28.350 | 28.342 | 29.233 | 28.350 | 28.342 |
+| B | partial | 22.745 | 22.823 | 22.583 | **22.745** | 22.583 |
+| C | partial | 21.793 | 21.379 | 21.989 | 21.793 | 21.379 |
+| A | whole clone | 81.663 | 79.410 | 77.219 | 79.410 | 77.219 |
+| B | whole clone | 83.841 | 62.083 | 86.706 | 83.841 | 62.083 |
+| C | whole clone | 71.148 | 74.823 | 90.969 | 74.823 | 71.148 |
+
+- **B against A**, by the median first pack byte: −7.368 s on the clone, −7.502 s again, −5.605 s partial; at A's
+  charge. The first pack byte is the measure here: the cache serves the walk before it.
+- **C against B**: +0.751 s, −0.711 s and −0.952 s, either side of zero within each arm's own spread (B's clone
+  37.6 to 40.9 s, C's 34.4 to 41.2 s). A dead-even A/B does not land, and C costs 4x the slots per answer.
+- **The whole clone** is noise after the pack begins (B 62.1 to 86.7 s, C 71.1 to 91.0 s, A 77.2 to 81.7 s) and judges
+  no arm.
+- **The daemon's peak** was alike: A 2,902 to 2,946 MiB, B 2,904 to 2,978, C 2,909 to 2,911.
+
+## The 57k hg clone's memory after its two fixes: the clone adds 27 MiB to a resident 983 MiB, in process (goal 93 perf; w-perf's `what_holds`, main 01a20182's run, 2026-11-25 02:05 to 02:10 PST)
+
+**Fixed, by an in-process measure.** With 7c0ea35a1 (the text cache's walk ended for whole reads) and fffd95f79 (a
+fetch's batch bounded by `copy_slice_bytes`), a clone of the 57k history adds 27 MiB to the daemon's resident set. The
+same clone at 15b4f1061 had peaked at 10,416 MiB (BENCHMARKS, "the night's rerun").
+
+- **Command.** `crates/server/tests/hg_fetch_heap.rs`'s `what_holds` at main d3057763e: release with
+  `line-tables-only`, an in-process daemon, Mercurial's own history (57k changesets, hg-src) pushed then cloned.
+- **Machine and load.** The MacBook, load average 39 to 57.
+
+| point | resident (KiB) | live sampled heap |
+|---|---|---|
+| after the push | 1,006,496 | 150.9 MB |
+| the clone's peak | | 202.4 MB |
+| after the clone | 1,034,192 (+27 MiB) | 144.2 MB |
+
+- **Against the daemon's resident peak through a 57k clone** in the earlier rounds: 5,987 MiB at f8fe97e5e (loaded round
+  2), 5,966 MiB at 2ed3eb139, 10,416 MiB at 15b4f1061.
+- **Caveat.** This is an in-process figure from a test binary, against the earlier rounds' daemon RSS, not yet the same
+  harness. **Superseded** by the harness's own hg leg at 608930048 ("The 57k hg push A/B ... and the hg leg", below):
+  the daemon at 863 MiB after a clone and a stream.
+
+## The 57k hg push A/B: rule (B) closes UnknownDeltaBase at the same speed; and the hg leg at 608930048, the daemon at 863 MiB (goal 93 perf; main 01a20182's runs, 2026-11-25 02:38 to about 03:40 PST)
+
+**Verdicts.** (1) Rule (B) with w-hg's quadratic fix (8ec5fb287) lands. The 57k push was refused `UnknownDeltaBase` in 0
+of 6 runs, against 1 of 3 for A in the same rounds and 2 of 9 earlier that night, at A's speed (best 95.224 s against
+93.936). (2) Through the in-tree harness the daemon ends a 57k push, clone and stream at 863 MiB, against 5,659 to
+10,013 MiB in the rounds before. That confirms the memory fix in the harness itself and supersedes the in-process
+entry above. Slates' hg stream now sends stock's bytes (73.7 MB against 74.1) but takes 13.5 times stock's time.
+
+### (1) The push A/B
+
+- **Command.** `hg_push_loop2` at `RUNS=1`, Mercurial's own history (57k changesets) pushed into a fresh daemon each run.
+  Interleaved A, B, B in each of three rounds. Files: `~/.cache/main-rounds/hg-push-ab/`.
+- **Machine and load.** The MacBook, load average 36 to 48: loaded points, compared only with each other.
+- **The arms.** A: 15b4f1061, before rule (B). B: 608930048, rule (B) with 8ec5fb287.
+
+| round | A (s) | B (s) | B (s) |
+|---|---|---|---|
+| 1 | 69.796, **refused** `UnknownDeltaBase` | 109.605 | 115.228 |
+| 2 | 108.205 | 98.884 | 104.148 |
+| 3 | 93.936 | 95.224 | 101.539 |
+
+- **Medians.** B 102.844 s over its 6 runs, best 95.224. A 101.071 s over its 2 that landed, best 93.936. Even.
+- **B's counters, run by run.**
+  - `kept_unlanded`: 99, 74, 61, 94, 95, 95.
+  - `pinned_away`: 0 in every run.
+  - The longest pin slice: 3,571 to 7,611.
+  - The daemon's resident set after the push: 689 to 730 MiB.
+
+### (2) The hg leg at 608930048, stock then slates
+
+- **Command.** The in-tree harness at 67ec37368, its hg leg, one run each, stock `hg serve` then slates. Files:
+  `~/.cache/main-rounds/interop-speed-mac-5/hg-1/`. Load about 30 to 35.
+
+| step | stock (s) | slates (s) | slates / stock |
+|---|---|---|---|
+| push | 55.838 | 92.397 | 1.65x |
+| clone | 28.533 | 174.367 | 6.11x |
+| stream clone | 1.333 | 18.008 | 13.51x |
+
+- **The stream's size.** Stock sent 4,284 files and 74.1 MB; slates sent 4,280 files and 73.7 MB (0.999x and 0.995x),
+  with 70fa2080f's chunks compressed as stock's and small logs inline. It was 8,454 files and 144 MB at 15b4f1061.
+- **The stream's compression, per the counters.** Count pass 0.791 s, send pass 0.794 s: 1.585 s, 8.8 % of the 18.0 s
+  stream. 136.1 MB plain stored as 62.5 MB (0.459). That is the per-stream cost w-hg's piece (b) removes by keeping
+  each chunk compressed from the push.
+- **The daemon's resident set.** 726 MiB after the push and 863 MiB at the end.
+- **Open, with w-hg.**
+  - The stream's time: 164 turns at about 100 ms each.
+  - The clone's time: 117,848 changeset store asks at about 1 ms each.
+
+## The svn leg at 44db3dc17, the first since round 1: slates ahead of stock svnserve on every step but the two updates, which tie (goal 93 perf; main 01a20182's bench7, 2026-11-25 04:23 to 04:35 PST)
+
+- **Command.** The in-tree harness at 67ec37368, its svn leg: stock `svnserve` 1.15.0 against a release slates at main
+  44db3dc17, over git-2000.dump. One run each. Files: main's bench7 round.
+- **Machine and load.** The MacBook, load average about 30 to 35: loaded points, compared only with each other.
+
+| step | stock `svnserve` (s) | slates (s) | slates / stock | slates in round 1 (s) |
+|---|---|---|---|---|
+| load (stock `svnadmin load`) / import (slates) | 267.115 | 5.572 | 0.021x | 6.928 |
+| checkout | 15.344 | 9.758 | 0.636x | 12.473 |
+| log | 0.958 | 0.284 | 0.296x | 0.180 |
+| commit | 7.402 | 3.664 | 0.495x | 5.577 |
+| update | 0.934 | 0.957 | 1.025x | |
+| update `-r 1000` | 5.022 | 5.022 | 1.000x | 3.011 |
+
+- **The daemon's peak** was 716 MiB.
+- **Against round 1.** Each is one run at a different load, so the column is context, not an A/B. Import, checkout and
+  commit are faster now. Log (+0.104 s) and update `-r 1000` (+2.011 s) are slower, and are the steps to watch in the
+  next unloaded round.
+
+## Where a 57k hg clone's 167 s of store waiting goes: 87 % is the owner's wake (goal 93 perf; main 01a20182's bench7 part B, 2026-11-25)
+
+- **Command.** `hg_clone_store_wait`: a release build, in process, Mercurial's own history (57k changesets) cloned.
+  Load about 35.
+- **The clone took 225.733 s.** It made 812,896 requests of the changeset store's owner, which waited 167.27 s in all:
+  74.1 % of the clone, 0.206 ms a request on average, 66.0 ms at most.
+
+| part of the wait | seconds | share |
+|---|---|---|
+| wake: the owner waking to take the request | 144.82 | 86.6 % |
+| serve: the owner answering it | 12.45 | 7.4 % |
+| back: the answer's return to the asker | 8.27 | 4.9 % |
+| behind: queued behind another request | 1.31 | 0.8 % |
+| disk | 0.43 | 0.3 % |
+
+- **What it says.** The owner's own work (serve, disk) is under 8 % of the wait. Nearly all of it is waking a parked
+  owner. w-hg is building the owner's spin before it parks, from this split.
+
+**Follow-up, main 7a9cb385e: the clone in 43.150 s (one loaded run).** w-hg's let-go manifests are sent as their stored
+deltas (21f7f7743, 7a9cb385e). The owner requests fell from 593,413 to 3,387, and the store wait from 129.3 s to 11.3 s.
+
+- **Command.** `~/slates-work/main-ship/hg-rerun-7a9.sh`: `hg_clone_store_wait`, release, in process, stock hg 7.2.4
+  as the client, over hg-src (57,036 changesets). 2026-11-25 08:08 to 08:12 PST, the MacBook at load about 24.
+  Record: `~/.cache/main-rounds/hg-rerun-7a9/store-wait.log`.
+- **The clone took 43.150 s and verified**, every manifest equal to the source's.
+
+| build | the clone (s) | this build against it |
+|---|---|---|
+| 44db3dc17 (above) | 225.733 | 5.23x faster |
+| b4aa00ef8 | 176.4 | 4.09x faster |
+| 7a9cb385e | 43.150 | |
+| stock `hg serve`, for scale | 25.810 | slates 1.67x its time |
+
+- **Stock's 25.810 s** is not from this run. It is the hg leg at 15b4f1061 through the harness at 67ec37368, on the
+  MacBook at load 29 to 36, 2026-11-24/25 ("LOADED, the night's rerun on the MacBook", above). That's a different
+  harness and load, so the ratio is a scale only. The harness's hg leg against stock remains the order-of-magnitude
+  record.
+
+## P7's true F: an svn import's text batches bounded by the machine's own drain time, three arms (goal 93 P7; main 01a20182's bench7, 2026-11-25 04:35 to 04:45 PST)
+
+**No verdict yet.** At this load the wall times do not separate the arms. The bound arm's resident set is about half the
+before arm's (0.50 to 0.63), but sits 155 to 245 MiB above the 2 MiB unit's. That excess is open with w-perf, and this
+entry makes no closing claim until it is explained.
+
+- **Command.** `~/slates-work/main-ship/p7-true-f.sh`: the `svn_import_storage` release test over git-2000.dump (2,000
+  revisions), each arm's binary built at its commit, three rounds interleaved. Logs: `~/.cache/main-rounds/bench7/`
+  (`p7tf-*.log`, `summary.txt`).
+- **Machine and load.** The MacBook (adas-macbook-pro-2, arm64), load average 21 to 23 with the fleet's agents
+  running: loaded points, compared only with each other.
+- **The arms.**
+  - before, a387b13c3: an import's texts held to its end.
+  - after, 084ffb65d: batches of a fixed 2 MiB unit ("A Subversion import's batches cut by their texts", above).
+  - bound, eedfd23e1: true F, a batch's bound `clamp(F x M, U, max(U, R/2))`.
+
+| arm | wall, rounds 1 / 2 / 3 (s) | median | resident after the import (MiB) | text batches |
+|---|---|---|---|---|
+| before | 6.06 / 8.67 / 6.84 | 6.84 | 680 / 685 / 685 | |
+| after | 7.58 / 14.41 / 9.67 | 9.67 | 182 / 184 / 186 | 179 |
+| bound | 10.17 / 8.28 / 6.80 | 8.28 | 427 / 359 / 341 | 4 / 5 / 7 |
+
+**The bound's inputs, by round:**
+
+| round | F (ms) | M (GB/s) | F x M (MB) | U | R/2 |
+|---|---|---|---|---|---|
+| 1 | 9.463 | 9.64 | 91.2 | 2 MiB | 11.45 GB |
+| 2 | 6.596 | 13.57 | 89.5 | 2 MiB | 11.45 GB |
+| 3 | 4.659 | 12.89 | 60.1 | 2 MiB | 11.45 GB |
+
+- **Wall.** Not separated at this load: the after arm alone spans 7.58 to 14.41 s.
+- **Resident.** The bound arm's is 0.63, 0.52 and 0.50 of the before arm's round by round, and 245, 175 and 155 MiB
+  above the after arm's. Its batches of 60 to 91 MB (4 to 7 of them, against 179 of 2 MiB) account for some of that
+  excess; how much is w-perf's to explain.
+- **The excess, explained (w-perf, from the same logs' gauges; main checked round 1).** It is the content arena's
+  retained free extents, not live texts and not malloc: A-742's rule is not yet applied to the content arena. Round 1:
+  `arena_mapped` 336 MB, `arena_free` 256 MB, `object_resident` 268 MB against the unit arm's 19. Rounds 2 and 3:
+  `object_resident` 198 and 183 MB, `arena_free` 175 and 161 MB. w-perf is fixing it, and main's rerun adds the fix as
+  a fourth arm.
+
+**The fourth arm: the arena's purge (2b977b986, with ac8fa0cf0).** It does not yet bring the arena's free space within
+its keep at this scale: free over its bound 1.4 to 2.8 with the purge, 2.5 to 3.0 without. That is open with w-perf.
+
+- **Command.** `~/slates-work/main-ship/p7-fourth-arm.sh`, the same test and dataset, three rounds interleaved,
+  2026-11-25 05:35 to 05:38 PST, load average 20 to 32. Record: `~/.cache/main-rounds/bench7/p7-fourth.txt`.
+- **Compare within a run.** Each round's bound is its own measure. In this run memcpy measured 4.3 to 9.5 GB/s under a
+  build's load, so the bounds came out smaller than in the first run. Compare a round's free space against that round's
+  bound, never against the first run's.
+
+| arm | wall, rounds 1 / 2 / 3 (s) | median | resident (MiB) | `arena_free` at the end (MB) | its bound (MB) | free / bound |
+|---|---|---|---|---|---|---|
+| purge, 2b977b986 | 11.29 / 9.00 / 9.18 | 9.18 | 242 / 250 / 295 | 53.8 / 54.5 / 145.9 | 19.0 / 38.0 / 54.9 | 2.83 / 1.43 / 2.66 |
+| bound, eedfd23e1 | 9.81 / 11.40 / 15.54 | 11.40 | 258 / 257 / 241 | 75.0 / 73.7 / 52.2 | 25.4 / 29.8 / 20.2 | 2.95 / 2.47 / 2.58 |
+| unit, 084ffb65d | 12.90 / 12.65 / 27.92 | 12.90 | 189 / 179 / 189 | | | |
+| before, a387b13c3 | 12.00 / 10.15 / 12.08 | 12.00 | 683 to 684 | | | |
+
+- **Wall** is not separated at this load: the unit arm alone spans 12.65 to 27.92 s.
+
+**The after arm, and P7 closed (main b8b3c741d: w-perf's (a) 50b991d7f, (b) b2b4e00a7, (c) 6e002e057).** The give-back
+holds the arena's free space within its keep at the settled reading in every round.
+
+- **Command.** `~/slates-work/main-ship/p7-after.sh`, three rounds interleaved with the bound arm (eedfd23e1),
+  2026-11-25 08:48 to 08:49 PST, the MacBook at load 18 to 21. Record: `~/.cache/main-rounds/bench7/p7-after.txt`.
+- **Method: on macOS, judge give-back by footprint, never RSS.** Memory given back lazily (`MADV_FREE`) stays counted
+  in RSS until the kernel takes it. `phys_footprint`, what the kernel charges the process, leaves it out, so the
+  give-back is judged by it.
+
+| round | settled `arena_free` (MB), deferred 0 | its keep (MB) | free / keep | `phys_footprint` settled (MB) |
+|---|---|---|---|---|
+| 1 | 14.8 | 53.4 | 0.28 | 130.8 (35.2 before the import, 223.1 at its end) |
+| 2 | 28.1 | 28.2 | 1.00 | 156.5 |
+| 3 | 56.7 | 125.8 | 0.45 | 184.6 |
+
+- **The bound arm's footprint is unmeasured:** its binary predates the footprint gauge.
+- **Verdict: P7 is closed.** The settled free space is within its keep in all three rounds (round 2 at its edge,
+  28.1 against 28.2 MB).
+
+## The git leg at eedfd23e1, one loaded run: the clone's first pack byte 14.8 s later than at 2dd25afe6, the derivation's units slower (goal 93 perf; main 01a20182's bench7, 2026-11-25 04:53 to 04:59 PST)
+
+**A loaded point, no verdict.** At eedfd23e1 the clone's first pack byte came at 55.112 s, against 40.3 s at 2dd25afe6.
+The derivation took 21.8 ms a unit, against 11.8 ms there. That is open with w-git, and main has an interleaved A/B
+of e89adba55 against its parent queued. This entry makes no closing claim on `derive_behind`.
+
+- **Command.** `~/slates-work/main-ship/git-leg-counters.sh`, run from `p7-true-f.sh`: the in-tree harness's git leg,
+  slates alone, release at eedfd23e1. Record: `~/.cache/main-rounds/git-leg-eedfd23e1/work/interop-speed.txt`.
+- **Machine and load.** The MacBook (adas-macbook-pro-2), load average 18 to 25 with the fleet's agents running. One
+  run. The 2dd25afe6 column was measured at load 38 to 56, so the two are context for each other, not an A/B.
+
+| step | eedfd23e1 (s) | first pack bytes (s) | 2dd25afe6 (s) | its first pack bytes (s) |
+|---|---|---|---|---|
+| push, every branch and tag | 50.943 | | 47.6 | |
+| clone `--mirror` | 95.834 | 55.112 | 79.6 | 40.3 |
+| clone again | 61.220 | 33.437 | 63.4 | |
+| clone `--filter=blob:none` | 34.338 | 27.993 | 53.8 | |
+| incremental push | 0.162 | | | |
+| incremental fetch | 0.278 | | | |
+
+- **The daemon's peak** was 2,978 MiB.
+- **What moved.** The clone's first pack byte is 14.8 s later, the derivation's units running at 21.8 against 11.8 ms
+  each. The partial clone is 19.5 s sooner and the clone-again about even, both at different loads.
+
+**Follow-up: `derive_behind` (e89adba55) A/B, two interleaved rounds. It stays.** At best the two arms are even: the
+first pack byte came at 38.39 s in both. A is the steadier, and the derivation doubling seen at eedfd23e1 is not
+reproduced. The clone's whole time differs for reasons beyond the derivation: other changes sit between the two arms'
+commits, so this makes no claim on it.
+
+- **Command.** `~/slates-work/main-ship/derive-ab.sh`, 2026-11-25 05:51 to 06:14 PST on the MacBook, load average 21 to
+  34, two rounds interleaved. Record: `~/.cache/main-rounds/derive-ab/summary.txt`.
+- **The arms.**
+  - A: main ae4557eba, with `derive_behind`.
+  - C: 44db3dc17, the inline form before it.
+
+| arm | push (s) | clone (s) | its first pack bytes (s) | clone again (s) | derivation, 1,027 units (s) | a unit (ms) |
+|---|---|---|---|---|---|---|
+| A | 52.653 / 53.365 | 64.301 / 85.851 | 38.390 / 39.825 | 58.488 / 50.263 | 14.20 / 14.80 | 13.83 / 14.41 |
+| C | 49.352 / 53.093 | 78.839 / 112.240 | 38.389 / 67.616 | 62.372 / 64.339 | 13.65 / 24.99 | 13.29 / 24.33 |
+
+- **The derivation.** A's units took 13.8 to 14.4 ms in both rounds, so the 21.8 ms of the eedfd23e1 run above is
+  not reproduced with `derive_behind`. C's took 13.3 ms in one round and 24.3 ms in the other: without it, a unit's time
+  also doubled at this load.
+
+
+## The fetch's read cache given back least recently used: dead even in work on git/git, kept for the fixtures (goal 93 perf; main's A/B, 2026-11-26)
+
+**Verdict.** Kept (2f8b9d9f9, `packed::Recent::refresh`: an object found kept for the second time or more, in the older
+half of the chunks, laid again with the newest). On git/git it is dead even in work, by the reuse distance the GAPS
+entry derives ("The fetch's read cache on git/git"): every tree in the pack is read once, and a chain's members lie
+farther apart in the walk than any order keeps. The times are mixed, none regressed. It is kept for the fixtures'
+shape: the star fixture's roots inflated 44 -> 23 (`a_fetchs_tree_reads_count_the_bases_they_inflate_whole`).
+
+- **Command.** `git-leg-counters5.sh` over git/git, release `slates-cli` of each arm, two rounds in ABBA order.
+- **Machine and load.** An Apple M5 Max MacBook Pro (18 cores, 6 performance and 12 efficiency; 128 GiB; macOS
+  26.4.1), under other sessions' load: load average 15 to 22. Loaded points, compared only with each other.
+- **The arms**, distinct by sha:
+  - before: 1e58953e0 (binary sha 9e38e1ebb6c9), oldest laid given back first.
+  - after: 003e4d7c7 (binary sha b68dc2789334), the refresh.
+
+**The read cache, per clone** (identical within each arm, so deterministic):
+
+| arm | `read_cache_hits` | `units.open_tree` | hit rate | `tree_bases_inflated` | `tree_deltas` | `tree_deltas_past_one` | budget at most |
+|---|---|---|---|---|---|---|---|
+| before | 31,620 | 3,093,691 | 1.02 % | 138,556 | 1,810,257 | 1,648,331 | 10,150,020 B |
+| after | 31,858 (+238) | 3,093,691 | 1.03 % | 138,318 (−238) | 1,810,435 (+178) | 1,648,509 (+178) | 10,150,020 B |
+
+Hits and roots inflated sum to 170,176 in both arms, the pack's trees: each read either finds an entry of its chain
+kept or inflates its root, and every tree is read once.
+
+**Seconds a step** (before's two legs, then after's, and the least of each):
+
+| step | before | after | least, after against before |
+|---|---|---|---|
+| clone | 66.55, 59.37 | 62.41, 57.56 | −3.1 % |
+| clone again | 60.65, 59.29 | 52.69, 51.74 | −12.7 % |
+| partial | 40.64, 32.78 | 33.63, 34.27 | +2.6 % |
+| push | 48.35, 47.78 | 52.84, 47.66 | −0.3 % |
+
+- **Not claimed:** clone again's 7.5 s. The counters are dead even, and nothing in them explains it.
+- **Not work:** the long-step and long-unit counts swing with load (`open_tree`'s long units 161,869 -> 327 between
+  legs of the same binaries).
+- **Why no order helps, and what would:** the GAPS entry (2,511 MiB of trees inflated on git/git against a 10 MB
+  budget; a budget from the pack's own chains, or an enumeration that reads no trees, the open path).
+
+## The fetch's read cache asked past the chunks its turnover holds idle: a win in work on git/git, kept (goal 93 perf; main's A/B, 2026-11-26)
+
+**Verdict.** Kept (aea6024e7, `packed::Recent::budget_keeping`: the budget the bytes to keep and the two chunks that
+keep nothing at a moment, the oldest given back whole and the newest not yet laid). Unlike the eviction order above,
+it is real capacity on git/git: fewer roots inflated and steps rebuilt, more hits, the clones faster.
+
+- **Command.** `git-leg-counters5.sh` over git/git, release `slates-cli` of each arm, two rounds in ABBA order.
+- **Machine and load.** An Apple M5 Max MacBook Pro (18 cores, 6 performance and 12 efficiency; 128 GiB; macOS
+  26.4.1), under other sessions' load: load average 13 to 30. Loaded points, compared only with each other.
+- **The arms**, distinct by sha:
+  - before: 087826ef2 (binary sha 1c9cce990211), the budget sized for what it keeps alone.
+  - after: ee9f617df (binary sha 9dcfecef4bd6), `budget_keeping`.
+
+**The read cache, per clone** (identical within each arm):
+
+| arm | budget at most | `read_cache_hits` | `tree_deltas` | `tree_deltas_past_one` | `tree_bases_inflated` |
+|---|---|---|---|---|---|
+| before | 10,150,020 B | 31,858 | 1,810,435 | 1,648,509 | 138,318 |
+| after | 12,247,172 B (+20.7 %) | 37,720 (+18.4 %) | 1,761,550 (−2.70 %) | 1,599,769 | 132,456 (−4.24 %) |
+
+**Seconds a step** (before's legs 1 and 4, then after's legs 2 and 3, and the least of each):
+
+| step | before | after | least, after against before |
+|---|---|---|---|
+| clone | 59.66, 62.31 | 54.95, 60.35 | −7.9 % |
+| clone again | 49.45, 51.00 | 46.59, 44.23 | −10.6 % |
+| partial | 31.11, 34.37 | 37.51, 31.64 | +1.7 % |
+| push | 50.03, 50.84 | 52.91, 56.29 | +5.8 % |
+
+- **The push** reads no read cache: its +5.8 % is the after arm's heavier load, so the clones' figures understate the
+  gain if anything.
+- **What is left:** git/git's working set is 2,511 MiB of trees inflated against this 12 MB budget (the GAPS entry "The
+  fetch's read cache on git/git"); this piece takes the budget's own idle share back, not the working set.
 
 ## Tip-to-Toe Meta-Scale Optimization & "Wreck It" Suite (Waves 7–10, FD Fix; 2026-11-24 to 2026-11-25)
 
@@ -19110,7 +20227,7 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
 
 ---
 
-## Multi-Shard Full Git/Hg Push & 1 GiB Single-Changeset Submit/Landing Slicing (A-892; 2026-11-25)
+## Multi-Shard Full Git/Hg Push & 1 GiB Single-Changeset Submit/Landing Slicing (A-936; 2026-11-25)
 
 **Hardware & environment:** Apple M5 Max, 18 cores, 128 GiB RAM, macOS arm64, Rust 1.98.1 (`--release`), stock `git 2.56.1`,
 `hg 7.2.4`, `svn 1.15.0`. Host `vm.loadavg` during measurements: `25–53` (interleaved head-to-head against baseline
@@ -19123,7 +20240,7 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
   - **Stock `git push` (local):** `11.014s`, `10.195s`, **`9.839s`** (best-of-3: **`9.839s`**).
   - **Baseline (`8dc22f950`, single-shard):** **`41.962s`** (568.5 MiB), `42.698s` (568.6 MiB), `42.982s` (828.7 MiB)
     (best-of-3: **`41.962s`**, `4.26×` stock).
-  - **Multi-shard (`A-892`):** **`17.487s`** (1,418.7 MiB, `scatter=276`), `18.273s` (1,382.1 MiB, `scatter=276`),
+  - **Multi-shard (`A-936`):** **`17.487s`** (1,418.7 MiB, `scatter=276`), `18.273s` (1,382.1 MiB, `scatter=276`),
     `18.191s` (1,479.7 MiB, `scatter=268`) — best-of-3: **`17.487s`** (**`2.40×` faster** than baseline, `-58.3%`;
     `1.78×` local stock over HTTP).
 - **Hg full push** (`hg-src`, 57,036 changesets, `--force --new-branch`; stock = local `hg init`, slates = loopback HTTP
@@ -19131,7 +20248,7 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
   - **Stock `hg push` (local):** **`10.251s`**, `13.882s`, `14.545s` (best-of-3: **`10.251s`**).
   - **Baseline (`8dc22f950`, single-shard):** **`48.600s`** (413.1 MiB), `50.878s` (387.9 MiB), `50.141s` (409.6 MiB)
     (best-of-3: **`48.600s`**, `4.74×` stock).
-  - **Multi-shard (`A-892`):** `19.808s` (444.2 MiB, `scatter=5,874`), **`18.051s`** (506.5 MiB, `scatter=5,957`),
+  - **Multi-shard (`A-936`):** `19.808s` (444.2 MiB, `scatter=5,874`), **`18.051s`** (506.5 MiB, `scatter=5,957`),
     `18.360s` (519.5 MiB, `scatter=5,850`) — best-of-3: **`18.051s`** (**`2.69×` faster** than baseline, `-62.9%`;
     `1.76×` local stock over HTTP).
 
@@ -19155,7 +20272,7 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
   - 1 GiB (`16,384 × 64 KiB`): **0 watchdog kills** (`23.88s`), `presenting +18.25 MiB` (~1.1 KiB/file inode + plan
     entry overhead; down **105×** from `+2,006 MiB` prior to cooperative `CheckpointEncoder`), `landing +0 B`.
 
-### 3. Compliance Matrices & Static Gates (`A-892`, 2026-11-25)
+### 3. Compliance Matrices & Static Gates (`A-936`, 2026-11-25)
 
 - **VCS Interop Compliance Matrices (`slates-multishard`):** **117 / 117 PASS** (`git-matrix.sh` 27/27 peak RSS 125 MiB;
   `hg-matrix.sh PUSH_REV=1.5` 24/24 peak RSS 205 MiB; `svn-matrix.sh ROUTE=svn` 33/33 peak RSS 1,202 MiB;

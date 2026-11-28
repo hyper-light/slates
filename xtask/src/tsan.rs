@@ -12,7 +12,8 @@
 //! 2. **The suites.** Every library and integration test of [`CRATES`], instrumented, with `--no-fail-fast`.
 //!    A report makes the test binary exit non-zero (ThreadSanitizer's `exitcode`, 66 by default), so any
 //!    race fails the task. Only the tests in [`SKIPPED`] are left out, each with its measured reason.
-//! 3. **The server.** Its library and in-process daemon suites ([`SERVER_TARGETS`]), the same way.
+//! 3. **The server.** Its library and in-process daemon suites ([`SERVER_TARGETS`]), the same way, but for the tests in
+//!    [`SERVER_SKIPPED`].
 //!
 //! ThreadSanitizer needs the nightly toolchain (`-Zsanitizer=thread`) and the standard library rebuilt with
 //! the same instrumentation (`-Zbuild-std`, so a race through std's own code is seen and std's
@@ -106,6 +107,37 @@ const SKIPPED: [(&str, &str); 8] = [
      the next `pthread_detach` of a test thread fails `CHECK(t)` in `ConsumeThreadUserId`: main 5a930fc64's run \
      44347203376 aborted there, at the second scoped thread's handle (thread_clock.rs:907). The test reads kernel \
      thread states and shares no memory to race on; it runs in every other Linux lane",
+  ),
+];
+
+/// Shape: the server's tests the lane leaves out, each with why. A test here has no second thread for ThreadSanitizer to
+/// watch, and its instrumented run passes the step's limit; it still runs in every other lane.
+const SERVER_SKIPPED: [(&str, &str); 4] = [
+  (
+    "content_ranges::tests::a_sweep_completes_within_its_bound_and_holds_every_range_to_its_bytes",
+    "it sweeps one shard's content ranges alone, so it has no second thread to race, while every byte it holds to is \
+     read through the shared object's atomics (A-171), each of which the instrumentation intercepts: diag 45411303175 \
+     (2026-11-24, ubuntu-latest) ran it from 14:34 to 18:00, 3 h 26 min, where the rest of the server's library took \
+     16 min; main run 45294047051 had seen it pass 90 minutes before",
+  ),
+  (
+    "vcs_store::svn_import::tests::t_c2c_a_revision_of_thousands_of_files_imports_with_every_step_under_the_shards_window",
+    "it holds an import's longest step to the shard's native liveness window, a time the instrumentation's 10 to 20 \
+     times slowdown of every step cannot keep (diag 45527257702, 2026-11-24, ubuntu-latest, main f387b56d3: its only \
+     failure); scaled by the build's cost the window would pass the unsliced import too (1,208 ms red against a 3.4 s \
+     debug window), so the claim runs only where a step's time is the rule's",
+  ),
+  (
+    "vcs_store::svn_import::tests::t_a920_a_revision_copying_a_tree_of_thousands_of_files_imports_with_every_step_under_the_shards_window",
+    "its sibling's claim (the one above): every step of an import held to the shard's native liveness window, which \
+     the instrumentation's 10 to 20 times slowdown cannot keep; its history did not even end within the test's 120 s \
+     patience (diag 46018002586, 2026-11-27, main 56b609053: the history ended: Timeout)",
+  ),
+  (
+    "vcs_store::svn_import::tests::t_a920_a_revision_moving_a_tree_of_thousands_of_files_imports_with_every_step_under_the_shards_window",
+    "its sibling's claim (the one above): every step of an import held to the shard's native liveness window, which \
+     the instrumentation's 10 to 20 times slowdown cannot keep; its history did not even end within the test's 120 s \
+     patience (diag 46018002586, 2026-11-27, main 56b609053: the history ended: Timeout)",
   ),
 ];
 
@@ -235,11 +267,16 @@ fn suites(root: &Path, target: &str) -> Result<(), Failure> {
   }
 }
 
-/// Step 3: the server's [`SERVER_TARGETS`], instrumented; any report fails.
+/// Step 3: the server's [`SERVER_TARGETS`] but [`SERVER_SKIPPED`], instrumented; any report fails.
 fn server(root: &Path, target: &str) -> Result<(), Failure> {
   let mut command = instrumented(root, target);
   command.args(["--no-fail-fast", "-p", "slates-server"]);
   command.args(SERVER_TARGETS);
+  command.arg("--");
+  for (test, reason) in SERVER_SKIPPED {
+    eprintln!("tsan: skipping {test}: {reason}");
+    command.args(["--skip", test]);
+  }
   eprintln!(
     "tsan: the server's {} under ThreadSanitizer",
     SERVER_TARGETS.join(" ")

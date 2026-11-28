@@ -111,8 +111,9 @@ pub(crate) enum Refusal {
   Unordered,
 }
 
-/// One version of a file's content: a held root in the arena. Not `Clone`: [`PieceTrees::fork`] makes another hold,
-/// and [`PieceTrees::release`] gives one back.
+/// One version of a file's content: a held root in the arena. Not `Clone`: [`PieceTrees::retain`] takes another hold
+/// (via [`PieceTrees::slice`] in production, or `PieceTrees::fork` in tests), and [`PieceTrees::release`] gives one
+/// back.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Version {
   root: Tree,
@@ -193,12 +194,6 @@ impl PieceTrees {
   /// Gives `version`'s hold back, freeing the nodes no other holder names.
   pub(crate) fn release(&mut self, version: Version) {
     self.release_tree(version.root);
-  }
-
-  /// Drops every node in the arena (for a retired green whose values are all dropped together).
-  pub(crate) fn clear(&mut self) {
-    self.slots.clear();
-    self.free.clear();
   }
 
   /// Collects every distinct node slot reachable from `version` (for balanced-accounting recounts).

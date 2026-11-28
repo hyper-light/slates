@@ -81,6 +81,17 @@ use crate::merge_service::{
 };
 use crate::state::ShardState;
 
+/// Counter: a successor's adoption of a family green whose join no names-log part held here records (A-915): never
+/// acknowledged as a member, its adoption refused and given up typed. Format: a counter name in the daemon's status report.
+pub(crate) const ADOPTED_UNJOINED: &str = "merge.takeover.adopted_unjoined";
+/// Counter: such an adoption waiting while its names log's lacking positions are read from the log's cohort (A-927 part
+/// 2, `ledger_read::join_read`). Format: a counter name in the daemon's status report.
+pub(crate) const ADOPTED_UNJOINED_READING: &str = "merge.takeover.adopted_unjoined_reading";
+/// Counter: a rebuilt lineage root not installed because its repository already has a lineage on this holder without
+/// it (A-908 part 4): a bug signal, since a holder makes a lineage's members only from its root.
+/// Format: a counter name in the daemon's status report.
+pub(crate) const LINEAGE_FOUND_REFUSED: &str = "merge.replica.lineage_found_refused";
+
 /// Counted on an owner each time version 0's inputs of a green were made whole (A-286): the non-vacuity counter of the
 /// made-once path, one a green.
 /// Format: a refusal name in the daemon's status report.
@@ -191,10 +202,16 @@ fn inputs_extents(bytes: &[u8]) -> (Vec<Extent>, u64) {
 /// of the piece. [`inputs_extents`] a piece at a time, so a large encoding's manifest is hashed over a shard's turns (a
 /// green's checkpoint, A-579, `merge_service::CheckpointHold`).
 pub(crate) fn inputs_extent(offset: u64, piece: &[u8]) -> Extent {
+  inputs_extent_hashed(offset, piece.len(), slates_archive::archive::hash_of(piece))
+}
+
+/// [`inputs_extent`] of a chunk of `len` bytes at `offset` whose identity, the BLAKE3 of its bytes, was hashed already
+/// (`chunk`): a caller that hashes a chunk a slice at a time (`merge_service::IncrementHold`, A-920 7c).
+pub(crate) fn inputs_extent_hashed(offset: u64, len: usize, chunk: [u8; 32]) -> Extent {
   Extent {
     offset,
-    len: u64::try_from(piece.len()).unwrap_or(u64::MAX),
-    chunk: slates_archive::archive::hash_of(piece),
+    len: u64::try_from(len).unwrap_or(u64::MAX),
+    chunk,
     chunk_offset: 0,
   }
 }
@@ -721,7 +738,12 @@ pub(crate) fn seed_version_zero(
     return Vec::new();
   }
   let ended = build(state, ReplicaSeed::new(object, manifest, value.identity));
-  if ended && state.merge.replicas.contains_key(&object) {
+  if ended
+    && state
+      .merge
+      .replicas
+      .contains_key(&crate::merge_service::replica_key(object))
+  {
     return crate::fleet::accept_held_record(state, local, peer_host, record);
   }
   Vec::new()
@@ -738,6 +760,14 @@ pub(crate) enum Rebuild {
   /// This holder accepted no record of the green: there is nothing to rebuild from.
   Nothing,
 }
+
+/// A green of a repository's family whose join no names-log part held here records, asked by a successor's adoption
+/// (A-915, [`rebuild_adopted_through`]): the successor holds the repository's names log its takeover gathered from a
+/// quorum, and every acknowledged green's join is in it (a creation answers once its root's join is at `f + 1`), so
+/// this green was never acknowledged as a member. Nothing is built; its adoption is refused, given up typed within its
+/// attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unjoined;
 
 /// Rebuilds `object`'s replica on a holder that accepted the green's records but holds no replica of it (§4.16 "Apply
 /// on holders", §4.8 "Recovery", A-313): a warm restart keeps the records a holder accepted and the inputs it held
@@ -765,25 +795,191 @@ pub(crate) fn rebuild_replica_through(
   object: ObjectId,
   through: u64,
 ) -> Rebuild {
+  // A green's records arriving: the join it lacks is owed by its owner, so it is waited for (`Later`), never `Unjoined`.
+  rebuild_through(state, object, through, Asker::Records).unwrap_or(Rebuild::Later)
+}
+
+/// [`rebuild_replica_through`] for a successor's adoption of `object` (A-333): the same build, but a family green whose
+/// join is unknown here is [`Unjoined`] rather than waited for (A-915), since no owner is left to ship it.
+pub(crate) fn rebuild_adopted_through(
+  state: &mut ShardState,
+  object: ObjectId,
+  through: u64,
+) -> Result<Rebuild, Unjoined> {
+  rebuild_through(state, object, through, Asker::Adoption)
+}
+
+/// Who asks for a rebuild ([`rebuild_through`]): a green's records arriving, whose owner owes the join it lacks, or a
+/// successor's adoption, which holds every join its repository acknowledged (A-915).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asker {
+  Records,
+  Adoption,
+}
+
+/// [`rebuild_replica_through`] for `asker`: [`Unjoined`] only for an adoption.
+fn rebuild_through(
+  state: &mut ShardState,
+  object: ObjectId,
+  through: u64,
+  asker: Asker,
+) -> Result<Rebuild, Unjoined> {
   if state.merge.seeding.contains(&object) {
     state.count(REPLICA_SEEDING, 1);
-    return Rebuild::Later;
+    return Ok(Rebuild::Later);
   }
   if newest_accepted(state, object).is_none() {
-    return Rebuild::Nothing;
+    return Ok(Rebuild::Nothing);
   }
   let Some(zero) = ledger_value(state, object, 0) else {
     state.count(REPLICA_RECORDS_SHORT, 1);
-    return Rebuild::Later;
+    return Ok(Rebuild::Later);
   };
+  // Version 0 by the green's membership of its repository's lineage (A-908 part 4), as a record's own version 0 is made
+  // (`merge_service::make_origin_replica`): a green with no origin inputs only, since one seeded from its inputs stands
+  // alone there too (`seed_version_zero`), and one whose version 0 names its lineage (A-932), since one that names none
+  // stands alone whatever its id (a green made alone is a family of its own, A-636 part 2b-2).
+  let mut lineage = None;
+  if zero.inputs.is_none() && zero.lineage.is_some() {
+    use slates_db::catalog::MemberOrigin;
+    match crate::merge_service::membership(state, crate::merge_service::replica_key(object)) {
+      Some(member) => match member.origin {
+        MemberOrigin::Root => lineage = Some(member.repository),
+        MemberOrigin::Branch { from, version } => {
+          return Ok(rebuild_branch(
+            state,
+            object,
+            (from, version),
+            zero.identity,
+            through,
+          ));
+        }
+      },
+      // The join unknown to a successor's adoption: read from the names log's cohort before refusing (A-927 part 2).
+      None if asker == Asker::Adoption => match crate::ledger_read::join_read(state, object) {
+        crate::ledger_read::JoinRead::Joined => {
+          return rebuild_through(state, object, through, asker);
+        }
+        crate::ledger_read::JoinRead::Reading => {
+          state.count(ADOPTED_UNJOINED_READING, 1);
+          return Ok(Rebuild::Later);
+        }
+        crate::ledger_read::JoinRead::Unjoined(why) => {
+          state.count(ADOPTED_UNJOINED, 1);
+          state.count(why, 1);
+          return Err(Unjoined);
+        }
+      },
+      None => {
+        state.count(crate::merge_service::MEMBER_UNKNOWN, 1);
+        return Ok(Rebuild::Later);
+      }
+    }
+  }
   build(
     state,
-    ReplicaSeed::rebuild(object, zero.inputs, zero.identity, through),
+    ReplicaSeed::rebuild(object, zero.inputs, zero.identity, through).founding(lineage),
   );
-  match state.merge.replicas.get(&object) {
-    Some(replica) => Rebuild::Installed(replica.reached()),
-    None => Rebuild::Later,
+  match state
+    .merge
+    .replicas
+    .lend(&crate::merge_service::replica_key(object))
+  {
+    Some(replica) => Ok(Rebuild::Installed(replica.reached())),
+    None => Ok(Rebuild::Later),
   }
+}
+
+/// Rebuilds a branch's replica (A-908 part 4) as its holder first made it (`merge_service::make_origin_replica`): branched
+/// from its source's replica at the version it was made at (`crate::greens::Greens::branch`: lent, nothing copied), its
+/// head checked against version 0's record `identity`, then advanced through `through` from the records this holder
+/// accepted ([`advance_replica`]). Before, a rebuild seeded every version 0 as an empty green, so a restarted holder's
+/// branch was a mismatch, refused on it for good. A source not there yet is made first ([`make_source`]); meanwhile the
+/// rebuild is `Later`, counted `merge.replica.branch_source_behind`, and its record retried by its sender.
+fn rebuild_branch(
+  state: &mut ShardState,
+  object: ObjectId,
+  (from, version): (DbVolumeId, u64),
+  identity: [u8; 32],
+  through: u64,
+) -> Rebuild {
+  let key = crate::merge_service::replica_key(object);
+  if !source_reached(state, from, version) && !make_source(state, from, version) {
+    state.count(crate::merge_service::BRANCH_SOURCE_BEHIND, 1);
+    return Rebuild::Later;
+  }
+  crate::merge_service::adopted_root_founded(state, from);
+  if state.merge.replicas.branch(&from, version, key).is_err() {
+    state.count(crate::merge_service::BRANCH_SOURCE_BEHIND, 1);
+    // A source owing its push (a created ref's, P2) is made through its door first (A-886), as a record's branch is.
+    let owes = state
+      .merge
+      .replicas
+      .lend(&from)
+      .is_some_and(|source| !source.is_materialized());
+    if owes {
+      crate::replica_build::wanted(state, ObjectId(from.bytes));
+    }
+    return Rebuild::Later;
+  }
+  state.count(crate::merge_service::MEMBER_BRANCHED, 1);
+  let agrees = state
+    .merge
+    .replicas
+    .lend_mut(&key)
+    .is_some_and(|mut replica| replica.head_identity() == identity);
+  if !agrees {
+    state.count(RECOMPUTE_MISMATCH, 1);
+    state.merge.refused.insert(object);
+    state.merge.replicas.drop_any(&key);
+    slates_machine::log_line!(
+      "slates-server: merge record for green {} version 0: the rebuilt branch's identity does not match the record; the green is refused on this holder",
+      hex(&object.0)
+    );
+    return Rebuild::Later;
+  }
+  if through == 0 {
+    crate::work_home::replica_reached(state, object);
+    return Rebuild::Installed(0);
+  }
+  advance_replica(state, object, through)
+}
+
+/// Whether this holder's replica of `from` has reached `version`.
+fn source_reached(state: &ShardState, from: DbVolumeId, version: u64) -> bool {
+  state
+    .merge
+    .replicas
+    .lend(&from)
+    .is_some_and(|source| source.reached() >= version)
+}
+
+/// Brings a branch's source `from` to `version` where it can be now: a replica behind is advanced from the records this
+/// holder accepted; a missing one is rebuilt, or, where its own source is missing too, the nearest missing ancestor whose
+/// source is here (or a root) is rebuilt instead, a level an ask, never by recursion, the walk bounded by the
+/// memberships this holder knows. Whether `from` is at `version` now.
+pub(crate) fn make_source(state: &mut ShardState, from: DbVolumeId, version: u64) -> bool {
+  use slates_db::catalog::MemberOrigin;
+  if state.merge.replicas.contains_key(&from) {
+    return matches!(
+      advance_replica(state, ObjectId(from.bytes), version),
+      Rebuild::Installed(head) if head >= version
+    );
+  }
+  let mut missing = from;
+  let bound = state.merge.memberships.len();
+  for _ in 0..bound {
+    match crate::merge_service::membership(state, missing).map(|member| member.origin) {
+      Some(MemberOrigin::Branch { from: above, .. })
+        if !state.merge.replicas.contains_key(&above) =>
+      {
+        missing = above;
+      }
+      _ => break,
+    }
+  }
+  let made = rebuild_replica(state, ObjectId(missing.bytes));
+  missing == from && matches!(made, Rebuild::Installed(head) if head >= version)
 }
 
 /// Advances this node's replica of `object` from its head to `through` (A-333): the versions after its head recomputed
@@ -796,16 +992,27 @@ pub(crate) fn advance_replica(state: &mut ShardState, object: ObjectId, through:
     state.count(REPLICA_SEEDING, 1);
     return Rebuild::Later;
   }
-  let Some(replica) = state.merge.replicas.remove(&object) else {
+  let Some(replica) = state
+    .merge
+    .replicas
+    .take_any(&crate::merge_service::replica_key(object))
+  else {
     return Rebuild::Nothing;
   };
   let head = replica.reached();
   if head >= through {
-    state.merge.replicas.insert(object, replica);
+    state
+      .merge
+      .replicas
+      .put_back_any(&crate::merge_service::replica_key(object), replica);
     return Rebuild::Installed(head);
   }
   build(state, ReplicaSeed::advance(object, replica, through));
-  match state.merge.replicas.get(&object) {
+  match state
+    .merge
+    .replicas
+    .lend(&crate::merge_service::replica_key(object))
+  {
     Some(replica) => Rebuild::Installed(replica.reached()),
     None => Rebuild::Later,
   }
@@ -822,7 +1029,10 @@ pub(crate) fn rewind_replica(state: &mut ShardState, object: ObjectId, version: 
     state.count(REPLICA_SEEDING, 1);
     return Rebuild::Later;
   }
-  state.merge.replicas.remove(&object);
+  state
+    .merge
+    .replicas
+    .drop_any(&crate::merge_service::replica_key(object));
   state.count(REPLICA_REWOUND, 1);
   match version.checked_sub(1) {
     Some(before) => rebuild_replica_through(state, object, before),
@@ -838,7 +1048,11 @@ pub(crate) fn rewind_past_replaced(state: &mut ShardState, record: &Record) {
   let Some(value) = MergeRecordValue::from_record_bytes(&record.value) else {
     return;
   };
-  let Some(replica) = state.merge.replicas.get_mut(&record.object) else {
+  let Some(mut replica) = state
+    .merge
+    .replicas
+    .lend_mut(&crate::merge_service::replica_key(record.object))
+  else {
     return;
   };
   let head = replica.reached();
@@ -847,6 +1061,7 @@ pub(crate) fn rewind_past_replaced(state: &mut ShardState, record: &Record) {
   {
     return;
   }
+  drop(replica);
   // The green's next record or adoption reads the replica where this leaves it: rebuilt, or building.
   let _ = rewind_replica(state, record.object, record.sequence);
 }
@@ -877,8 +1092,43 @@ pub(crate) fn ledger_unheld(
   Ok(unheld)
 }
 
+/// What a rebuild of `object`'s replica through `through` reads, checked before it begins (A-933, A-918 B): version 0's
+/// record, then each version's from its durable checkpoint's (or 1) through `through`, as [`ledger_unheld`] answers
+/// them: `Err` with the first version whose record this node lacks, else `Ok` with each one whose inputs it does not
+/// hold. A takeover's adoption (`green_adopt::rebuild`) and a holder's record path (`merge_service::record_standing`)
+/// each ask it, and bring what is missing their own way.
+pub(crate) fn rebuild_needs(
+  state: &ShardState,
+  object: ObjectId,
+  through: u64,
+) -> Result<Vec<(u64, [u8; 32])>, u64> {
+  if ledger_value(state, object, 0).is_none() {
+    return Err(0);
+  }
+  let from = state
+    .merge
+    .checkpoints
+    .get(&object)
+    .filter(|held| held.at <= through)
+    .map_or(1, |held| held.at);
+  ledger_unheld(state, object, (from.min(through), through))
+}
+
+/// The newest version of `object` through which this holder's ledger holds every record from version 0, looked at
+/// through `through` (A-918 B: where a read of the green's chain begins); `None` where it lacks version 0's.
+pub(crate) fn chained_through(state: &ShardState, object: ObjectId, through: u64) -> Option<u64> {
+  let mut held = None;
+  for version in 0..=through {
+    if ledger_value(state, object, version).is_none() {
+      break;
+    }
+    held = Some(version);
+  }
+  held
+}
+
 /// The newest version of `object` this holder accepted (its acceptor's highest position), if it accepted any.
-fn newest_accepted(state: &ShardState, object: ObjectId) -> Option<u64> {
+pub(crate) fn newest_accepted(state: &ShardState, object: ObjectId) -> Option<u64> {
   state
     .holder_records
     .get(&object)?
@@ -998,6 +1248,10 @@ pub(crate) struct ReplicaSeed {
   /// The head of the replica an advance began from (A-333), `None` for a build that seeds version 0: what its install
   /// counts.
   advanced_from: Option<u64>,
+  /// The repository whose lineage the built replica founds (A-908 part 4): a lineage's root, rebuilt, is installed as
+  /// its lineage's first member, as a record's version 0 founds it (`merge_service::make_origin_replica`). None for a
+  /// replica that stands alone or is already a member.
+  lineage: Option<slates_db::catalog::RepositoryId>,
   /// Where the build has reached.
   stage: SeedStage,
 }
@@ -1175,8 +1429,15 @@ impl ReplicaSeed {
       held: manifest,
       reached: 0,
       advanced_from: None,
+      lineage: None,
       stage: SeedStage::Begin,
     }
+  }
+
+  /// This build, its replica founding `lineage`'s lineage at its install when it is a repository's.
+  fn founding(mut self, lineage: Option<slates_db::catalog::RepositoryId>) -> ReplicaSeed {
+    self.lineage = lineage;
+    self
   }
 
   /// An advance of `object`'s `replica` from its head to version `through` (A-333): every version after the head
@@ -1192,6 +1453,7 @@ impl ReplicaSeed {
       held: None,
       reached: next,
       advanced_from: Some(head),
+      lineage: None,
       stage: SeedStage::Chain(Box::new(ChainStep {
         replica,
         version: next,
@@ -1227,7 +1489,10 @@ impl ReplicaSeed {
     state.count(reason, 1);
     if reason == RECOMPUTE_MISMATCH {
       state.merge.refused.insert(self.object);
-      state.merge.replicas.remove(&self.object);
+      state
+        .merge
+        .replicas
+        .drop_any(&crate::merge_service::replica_key(self.object));
       slates_machine::log_line!(
         "slates-server: merge record for green {} version {}: the rebuilt identity does not match the record; the green is refused on this holder",
         hex(&self.object.0),
@@ -1356,22 +1621,49 @@ impl ReplicaSeed {
     mut step: Box<ChainStep>,
   ) -> Result<Option<()>, &'static str> {
     let Some((identity, mut gather)) = step.reading.take() else {
-      let value = ledger_value(state, self.object, step.version).ok_or(REPLICA_RECORDS_SHORT)?;
-      let manifest = value.inputs.ok_or(INPUTS_UNDECODABLE)?;
-      step.reading = Some((value.identity, Gather::of(state, self.object, manifest)?));
+      let Some(value) = ledger_value(state, self.object, step.version) else {
+        return self.chain_failed(state, step, REPLICA_RECORDS_SHORT);
+      };
+      let Some(manifest) = value.inputs else {
+        return self.chain_failed(state, step, INPUTS_UNDECODABLE);
+      };
+      let gather = match Gather::of(state, self.object, manifest) {
+        Ok(gather) => gather,
+        Err(reason) => return self.chain_failed(state, step, reason),
+      };
+      step.reading = Some((value.identity, gather));
       self.stage = SeedStage::Chain(step);
       return Ok(None);
     };
-    let Some(bytes) = gather.step(state, self.object)? else {
-      step.reading = Some((identity, gather));
-      self.stage = SeedStage::Chain(step);
-      return Ok(None);
+    let bytes = match gather.step(state, self.object) {
+      Ok(Some(bytes)) => bytes,
+      Ok(None) => {
+        step.reading = Some((identity, gather));
+        self.stage = SeedStage::Chain(step);
+        return Ok(None);
+      }
+      Err(reason) => return self.chain_failed(state, step, reason),
     };
     // An increment judged afresh, or a deferred push's record deferring the replica (P2), as the record's recomputation
     // applies them.
-    crate::merge_service::apply_inputs(&mut step.replica, &bytes, step.version)?;
+    if let Err(reason) = crate::merge_service::apply_inputs(&mut step.replica, &bytes, step.version)
+    {
+      // A replica owing its push (P2) is kept at the version it reached and its build asked for, as a record's
+      // recomputation keeps and asks for it (`merge_service::build_if_owing`), so the next ask advances it once the
+      // build is made. Dropped instead, a takeover successor's adoption rebuilt it from version 0 each attempt, owing
+      // again, and gave the green up at its bound (A-933: v3_takeover's adoption stall, `merge.replica.owes` once
+      // an attempt).
+      if reason == crate::merge_service::REPLICA_OWES {
+        self.install(state, step.replica);
+        crate::merge_service::build_if_owing(state, self.object, reason);
+        return Err(reason);
+      }
+      return self.chain_failed(state, step, reason);
+    }
     self.held = Some(gather.manifest);
-    self.check(state, &mut step.replica, identity)?;
+    if let Err(reason) = self.check(state, &mut step.replica, identity) {
+      return self.chain_failed(state, step, reason);
+    }
     if let Some(value) = ledger_value(state, self.object, step.version) {
       // The version's provenance (A-321), as its record carries it: an adopted replica answers it as its owner judged it.
       if let Some(signature) = value.signature {
@@ -1400,6 +1692,23 @@ impl ReplicaSeed {
     Ok(None)
   }
 
+  /// Ends a chain step refused `reason` (A-908): a lineage's member taken out of its lineage for this build goes back to
+  /// it, so the lineage is never left lent ([`crate::greens::Greens::put_back_any`]); a replica standing alone is dropped
+  /// with the build, as before, and rebuilt from the ledger at the next ask. A mismatch then refuses the green, dropping
+  /// the member from its lineage ([`ReplicaSeed::fail`]).
+  fn chain_failed(
+    &mut self,
+    state: &mut ShardState,
+    step: Box<ChainStep>,
+    reason: &'static str,
+  ) -> Result<Option<()>, &'static str> {
+    let key = crate::merge_service::replica_key(self.object);
+    if state.merge.replicas.lineage_of(&key).is_some() {
+      state.merge.replicas.put_back_any(&key, step.replica);
+    }
+    Err(reason)
+  }
+
   /// Whether `replica`'s head is `identity` on a green this holder still backs. A green whose newest inputs the build
   /// read are no longer held was forgotten meanwhile (a tombstone or a takeover's reclaim forgot everything held for it
   /// and dropped its replica while this build was past reading the hold): unheld, and never refused, so it is checked
@@ -1426,7 +1735,12 @@ impl ReplicaSeed {
   /// replica whose head is no longer its ledger's record there — replaced by a higher epoch's value while this build ran
   /// (A-373) — is not installed: counted, and built again by the green's next record or adoption.
   fn install(&self, state: &mut ShardState, mut replica: Green) {
+    let key = crate::merge_service::replica_key(self.object);
+    // A lineage's member was taken out of its lineage for this build (A-908): it goes back whatever the outcome, and is
+    // dropped from the lineage where a standing-alone replica would not be installed.
+    let member = state.merge.replicas.lineage_of(&key).is_some();
     if state.merge.refused.contains(&self.object) {
+      put_back_and_drop_member(state, &key, replica, member);
       return;
     }
     let head = replica.reached();
@@ -1434,11 +1748,46 @@ impl ReplicaSeed {
       .is_some_and(|value| value.identity != replica.head_identity())
     {
       state.count(REPLICA_SUPERSEDED, 1);
+      put_back_and_drop_member(state, &key, replica, member);
       return;
     }
-    state.merge.replicas.entry(self.object).or_insert(replica);
+    if member {
+      state.merge.replicas.put_back_any(&key, replica);
+    } else if !state.merge.replicas.contains_key(&key) && !self.install_alone(state, key, replica) {
+      return;
+    }
     // What waited for this replica on this holder: a submit's settling (A-697 part d), a recovered work's replay (e).
     crate::work_home::replica_reached(state, self.object);
+    self.count_installed(state);
+  }
+
+  /// Installs `replica` where none of the green stands: a lineage's root founds its lineage (A-908), any other green
+  /// stands alone. False where the repository already has a lineage here without this root: nothing a holder makes
+  /// leaves one (a branch is made only from a member), so it is counted as the bug it would be, and the replica not
+  /// installed.
+  fn install_alone(&self, state: &mut ShardState, key: DbVolumeId, replica: Green) -> bool {
+    match self.lineage {
+      Some(repository) => {
+        if state
+          .merge
+          .replicas
+          .found(repository, key, replica)
+          .is_err()
+        {
+          state.count(LINEAGE_FOUND_REFUSED, 1);
+          return false;
+        }
+        state.count(crate::merge_service::MEMBER_FOUNDED, 1);
+      }
+      None => {
+        state.merge.replicas.insert(key, replica);
+      }
+    }
+    true
+  }
+
+  /// Counts what an installed replica was: seeded from a manifest, advanced from a version, or rebuilt.
+  fn count_installed(&self, state: &mut ShardState) {
     if self.manifest.is_some() {
       state.count(REPLICA_SEEDED, 1);
     }
@@ -1447,6 +1796,20 @@ impl ReplicaSeed {
       None if self.through > 0 => state.count(REPLICA_REBUILT, 1),
       None => {}
     }
+  }
+}
+
+/// A lineage's member taken out of its lineage for a build that is not installed (A-908): put back, then dropped from
+/// the lineage, as a standing-alone replica would not be installed. A replica of no lineage is simply dropped.
+fn put_back_and_drop_member(
+  state: &mut ShardState,
+  key: &DbVolumeId,
+  replica: Green,
+  member: bool,
+) {
+  if member {
+    state.merge.replicas.put_back_any(key, replica);
+    state.merge.replicas.drop_any(key);
   }
 }
 
@@ -1709,6 +2072,26 @@ mod tests {
     object: ObjectId,
     records: &[(AcceptedRecord, u64)],
   ) {
+    accept_lineage_records(state, object, fixture_lineage(object), records);
+  }
+
+  /// The lineage these tests' greens are members of (A-932): the one repository's, `family(1, 1)`, for a green of its
+  /// family as [`family`] mints them; none for any other green. A green standing alone is a family of its own, so a test
+  /// of one names its lineage itself ([`accept_lineage_records`]).
+  fn fixture_lineage(object: ObjectId) -> Option<slates_db::catalog::RepositoryId> {
+    let repository = family(1, 1);
+    (object.family_tag() == repository.family_tag()).then_some(slates_db::catalog::RepositoryId {
+      bytes: repository.0,
+    })
+  }
+
+  /// [`accept_folded_records`], each record naming `lineage` as the green's (A-932).
+  fn accept_lineage_records(
+    state: &mut ShardState,
+    object: ObjectId,
+    lineage: Option<slates_db::catalog::RepositoryId>,
+    records: &[(AcceptedRecord, u64)],
+  ) {
     let owner = HostId(2);
     let mut acceptor = slates_db::register::Acceptor::new(
       HostId(1),
@@ -1735,6 +2118,7 @@ mod tests {
         signature: None,
         folded_below: *folded_below,
         checkpoint_floor: 0,
+        lineage,
       };
       acceptor
         .accept(&Record {
@@ -1790,18 +2174,24 @@ mod tests {
         let identical = state
           .merge
           .replicas
-          .get_mut(&good)
-          .map(Green::head_identity)
+          .lend_mut(&crate::merge_service::replica_key(good))
+          .map(|mut replica| replica.head_identity())
           == Some(expected);
         let mut wrong = ReplicaSeed::new(bad, other, [7; 32]);
         seed_to_end(state, &mut wrong);
         let mismatched = (
-          state.merge.replicas.contains_key(&bad),
+          state
+            .merge
+            .replicas
+            .contains_key(&crate::merge_service::replica_key(bad)),
           state.merge.refused.contains(&bad),
         );
         let mut missing = ReplicaSeed::new(absent, manifest, expected);
         seed_to_end(state, &mut missing);
-        let unheld = state.merge.replicas.contains_key(&absent);
+        let unheld = state
+          .merge
+          .replicas
+          .contains_key(&crate::merge_service::replica_key(absent));
         let counts = [
           count_of(state, REPLICA_SEEDED),
           count_of(state, RECOMPUTE_MISMATCH),
@@ -1851,7 +2241,10 @@ mod tests {
       );
       seed_to_end(state, &mut seed);
       (
-        state.merge.replicas.contains_key(&object),
+        state
+          .merge
+          .replicas
+          .contains_key(&crate::merge_service::replica_key(object)),
         state.merge.refused.contains(&object),
         [
           count_of(state, REPLICA_SEEDED),
@@ -1907,8 +2300,8 @@ mod tests {
       let rebuilt = state
         .merge
         .replicas
-        .get_mut(&object)
-        .map(|replica| (replica.reached(), replica.head_identity()));
+        .lend_mut(&crate::merge_service::replica_key(object))
+        .map(|mut replica| (replica.reached(), replica.head_identity()));
       (
         accepted_first && accepted_second && rebuilt == Some((2, two)),
         units,
@@ -1928,6 +2321,698 @@ mod tests {
       "rebuilt a unit at a time ({units} units for {chunks} chunks and two versions)"
     );
     assert_eq!(counts, [1, 1, 2], "seeded, rebuilt, versions recomputed");
+  }
+
+  /// A repository family's id for A-908 part 4's tests: `number` 1 the repository's, others its greens'.
+  fn family(creator: u64, number: u32) -> ObjectId {
+    ObjectId::family(HostId(creator), 0, 7, number).expect("a family id")
+  }
+
+  /// Notes on `state` a names-log part of `repository` joining each of `members` (a green and its origin), as a holder
+  /// notes the parts it accepts (`merge_service::note_names_part`), with its memberships read.
+  fn note_joins(
+    state: &mut ShardState,
+    repository: slates_db::catalog::RepositoryId,
+    members: &[(ObjectId, slates_db::catalog::MemberOrigin)],
+  ) {
+    let changes: Vec<slates_db::catalog::LoggedChange> = members
+      .iter()
+      .map(|(green, origin)| slates_db::catalog::LoggedChange::Joined {
+        member: slates_db::catalog::MemberRecord {
+          repository,
+          green: DbVolumeId { bytes: green.0 },
+          origin: *origin,
+        },
+      })
+      .collect();
+    let record = slates_db::catalog::StateLogRecord {
+      repository,
+      log: slates_db::catalog::StateLog::Names,
+      from: 0,
+      to: u64::try_from(changes.len()).unwrap(),
+      identity: slates_db::catalog::OperationIdentity { digest: [3; 32] },
+      spans: Vec::new(),
+      changes,
+    };
+    crate::merge_service::note_names_part(state, &crate::state_log::value_of(&record));
+    state.merge.memberships_built = true;
+  }
+
+  /// The identities an owner's greens reach (A-908 part 4): a root at versions 0 and 1 (`first` submitted), and a branch
+  /// made at the root's version 1 at its versions 0 and 1 (`second` submitted), each through the owner's own lineage.
+  fn lineage_identities(first: &Increment, second: &Increment) -> ([[u8; 32]; 2], [[u8; 32]; 2]) {
+    let repository = slates_db::catalog::RepositoryId {
+      bytes: family(1, 1).0,
+    };
+    let (root, branch) = (
+      DbVolumeId {
+        bytes: family(1, 2).0,
+      },
+      DbVolumeId {
+        bytes: family(2, 3).0,
+      },
+    );
+    let mut owner = crate::greens::Greens::default();
+    assert!(owner.found(repository, root, Green::new()).is_ok());
+    let identity = |owner: &mut crate::greens::Greens, id: &DbVolumeId| {
+      owner
+        .lend_mut(id)
+        .map(|mut green| green.head_identity())
+        .unwrap()
+    };
+    let root_zero = identity(&mut owner, &root);
+    let submitted = owner.lend_mut(&root).map(|mut green| green.submit(first));
+    assert!(matches!(submitted, Some(Outcome::Accepted { version: 1 })));
+    let root_one = identity(&mut owner, &root);
+    assert!(owner.branch(&root, 1, branch).is_ok());
+    let branch_zero = identity(&mut owner, &branch);
+    let submitted = owner
+      .lend_mut(&branch)
+      .map(|mut green| green.submit(second));
+    assert!(matches!(submitted, Some(Outcome::Accepted { version: 1 })));
+    (
+      [root_zero, root_one],
+      [branch_zero, identity(&mut owner, &branch)],
+    )
+  }
+
+  /// Shape: a test's bound on a rebuild of a few units ending on a loaded machine, which is the norm here.
+  const REBUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+  /// A kept one-shard audit daemon whose step quantum is the least the runtime takes, so each slice of a build runs one
+  /// unit and a rebuild spans several turns, as on a loaded machine (w-hg's runs at load 38 to 47: the test asked within
+  /// one observation, where no turn after the first could run, and 4 of 5 read `Later`).
+  fn one_unit_slices() -> crate::daemon::Daemon {
+    crate::daemon::audit_daemon_configured(|config| config.runtime.step_budget_ns = 1)
+  }
+
+  /// Asks `daemon`'s holder for `object`'s replica as a record of it arriving does (`merge_service::record_standing`): its
+  /// head where it has one, else a rebuild ([`rebuild_replica`]). One ask a turn, each once the build the last began has
+  /// ended (within [`REBUILD_WAIT`]), until one answers installed or `asks` were made: every answer.
+  fn rebuild_asks(daemon: &crate::daemon::Daemon, object: ObjectId, asks: usize) -> Vec<Rebuild> {
+    let mut answers = Vec::new();
+    for _ in 0..asks {
+      let answer = crate::daemon::observe_first(daemon, move |state| {
+        let key = crate::merge_service::replica_key(object);
+        match state
+          .merge
+          .replicas
+          .lend(&key)
+          .map(|replica| replica.reached())
+        {
+          Some(head) => Rebuild::Installed(head),
+          None => rebuild_replica(state, object),
+        }
+      });
+      answers.push(answer);
+      if matches!(answer, Rebuild::Installed(_)) {
+        break;
+      }
+      let began = std::time::Instant::now();
+      while !crate::daemon::observe_first(daemon, |state| state.merge.seeding.is_empty())
+        && began.elapsed() < REBUILD_WAIT
+      {
+        std::thread::yield_now();
+      }
+    }
+    answers
+  }
+
+  /// Gives `daemon`'s holder, with no replicas, what a warm restart leaves of a root and a branch made at its version 1
+  /// (and of `twig`, a branch made at the branch's version 0, where named): the names-log part joining them, their
+  /// records, and the increments of versions 1, as [`lineage_identities`] reached them.
+  fn hold_restarted_lineage(
+    daemon: &crate::daemon::Daemon,
+    (first, second): (Increment, Increment),
+    (roots, branches): ([[u8; 32]; 2], [[u8; 32]; 2]),
+    twig: Option<ObjectId>,
+  ) {
+    crate::daemon::observe_first(daemon, move |state| {
+      let repository = slates_db::catalog::RepositoryId {
+        bytes: family(1, 1).0,
+      };
+      let (root, branch) = (family(1, 2), family(2, 3));
+      let mut joins = branch_joins(root, branch).to_vec();
+      if let Some(twig) = twig {
+        joins.push((
+          twig,
+          slates_db::catalog::MemberOrigin::Branch {
+            from: DbVolumeId { bytes: branch.0 },
+            version: 0,
+          },
+        ));
+        accept_records(state, twig, &[(0, None, branches[0])]);
+      }
+      note_joins(state, repository, &joins);
+      let first_inputs = hold_encoded(state, root, &first.encode());
+      let second_inputs = hold_encoded(state, branch, &second.encode());
+      accept_records(
+        state,
+        root,
+        &[(0, None, roots[0]), (1, Some(first_inputs), roots[1])],
+      );
+      accept_records(
+        state,
+        branch,
+        &[
+          (0, None, branches[0]),
+          (1, Some(second_inputs), branches[1]),
+        ],
+      );
+    });
+  }
+
+  /// What `daemon`'s holder shows of `greens`: each one's lineage, and its counters `names`.
+  fn lineage_seen<const N: usize, const C: usize>(
+    daemon: &crate::daemon::Daemon,
+    greens: [ObjectId; N],
+    names: [&'static str; C],
+  ) -> ([Option<slates_db::catalog::RepositoryId>; N], [u64; C]) {
+    crate::daemon::observe_first(daemon, move |state| {
+      (
+        greens.map(|green| {
+          state
+            .merge
+            .replicas
+            .lineage_of(&crate::merge_service::replica_key(green))
+        }),
+        names.map(|name| count_of(state, name)),
+      )
+    })
+  }
+
+  /// A-932 (main's ruling (a) of 2026-11-27): a restarted holder rebuilds a green standing alone at once, as a record's
+  /// version 0 makes it. Do: give a holder with no replicas the records of a green minted as `CreateGreen` mints one
+  /// standing alone (`verbs::fresh_family_id_at` with no family: a family of its own, A-636 part 2b-2), versions 0 and
+  /// 1, and version 1's increment, with no names-log part naming it, as a warm restart leaves it; ask for it as its next
+  /// records arriving would. Expect it installed at version 1 with the owner's identity and no
+  /// `merge.replica.member_unknown` counted. Red before: `Later` at every ask, the wait counted, for good, since the
+  /// rebuild took the family bit for a repository's member.
+  #[test]
+  fn a932_a_restarted_holder_rebuilds_a_green_standing_alone() {
+    let first = creating("alone-1", b"one", 1, 0);
+    let daemon = one_unit_slices();
+    let (green, one) = crate::daemon::observe_first(&daemon, move |state| {
+      let id = crate::verbs::fresh_family_id_at(state, None, 0).expect("a family id");
+      let green = ObjectId(id.bytes);
+      assert!(
+        green.is_family(),
+        "a green standing alone is a family of its own"
+      );
+      state.merge.memberships_built = true;
+      let mut serial = Green::new();
+      let zero = serial.head_identity();
+      let _ = serial.submit(&first);
+      let one = serial.head_identity();
+      let manifest = hold_encoded(state, green, &first.encode());
+      accept_lineage_records(
+        state,
+        green,
+        None,
+        &[((0, None, zero), 0), ((1, Some(manifest), one), 0)],
+      );
+      (green, one)
+    });
+    let asks = rebuild_asks(&daemon, green, 3);
+    let (identity, unknown) = crate::daemon::observe_first(&daemon, move |state| {
+      let identity = state
+        .merge
+        .replicas
+        .lend_mut(&crate::merge_service::replica_key(green))
+        .map(|mut replica| replica.head_identity());
+      (
+        identity,
+        count_of(state, crate::merge_service::MEMBER_UNKNOWN),
+      )
+    });
+    daemon.stop();
+    assert_eq!(
+      asks.last(),
+      Some(&Rebuild::Installed(1)),
+      "installed within its asks: {asks:?}"
+    );
+    assert_eq!(identity, Some(one), "the owner's identity");
+    assert_eq!(unknown, 0, "no wait counted");
+  }
+
+  /// A-932's sibling (GAPS, main's ruling of 2026-11-27 07:08): a restarted holder rebuilds a branch of a green made alone
+  /// and adopted later as its repository's root. Do: give a holder with no replicas the version 0 record of a green
+  /// minted standing alone (its record naming no lineage, as it was made), a branch's version 0 made from it at version
+  /// 0 (its record naming the repository), and the names-log part joining both, as a warm restart leaves them; ask for
+  /// the branch as its next records arriving would. Expect the branch installed at version 0, the adopted root founding
+  /// the lineage and the branch its member. Red before: the root rebuilt standing alone, as its version 0 says, so the
+  /// branch could not be branched from it, `Later` at every ask.
+  #[test]
+  fn a_restarted_holder_rebuilds_a_branch_of_a_lone_green_adopted_as_a_root() {
+    let daemon = one_unit_slices();
+    let repository = slates_db::catalog::RepositoryId {
+      bytes: family(1, 1).0,
+    };
+    let branch = family(2, 3);
+    let root = crate::daemon::observe_first(&daemon, move |state| {
+      let id = crate::verbs::fresh_family_id_at(state, None, 0).expect("a family id");
+      let root = ObjectId(id.bytes);
+      let zero = Green::new().head_identity();
+      accept_lineage_records(state, root, None, &[((0, None, zero), 0)]);
+      accept_records(state, branch, &[(0, None, zero)]);
+      note_joins(
+        state,
+        repository,
+        &[
+          (root, slates_db::catalog::MemberOrigin::Root),
+          (
+            branch,
+            slates_db::catalog::MemberOrigin::Branch {
+              from: DbVolumeId { bytes: root.0 },
+              version: 0,
+            },
+          ),
+        ],
+      );
+      root
+    });
+    let asks = rebuild_asks(&daemon, branch, 4);
+    let (lineages, _) = lineage_seen(
+      &daemon,
+      [root, branch],
+      [crate::merge_service::MEMBER_BRANCHED],
+    );
+    daemon.stop();
+    assert_eq!(
+      asks.last(),
+      Some(&Rebuild::Installed(0)),
+      "installed within its asks: {asks:?}"
+    );
+    assert_eq!(
+      lineages,
+      [Some(repository), Some(repository)],
+      "the adopted root founds the lineage, the branch its member"
+    );
+  }
+
+  /// A-908 part 4, §4.16 "Apply on holders": a restarted holder rebuilds a branch by its lineage, as it first made it. Do:
+  /// give a holder with no replicas the records of a root (versions 0 and 1) and of a branch made at the root's version 1
+  /// (versions 0 and 1), their increments, and the names-log part joining both, as a warm restart leaves it; ask for the
+  /// branch as its next records arriving would, a slice a unit ([`one_unit_slices`]), until it answers. Expect the branch
+  /// installed at version 1 with the owner's identity within the lineage's members and one asks, the root rebuilt
+  /// first and founding the lineage, the branch its member, counted founded and branched, not refused. Red before part
+  /// 4: version 0 rebuilt as an empty green, a mismatch, the branch refused on the holder for good.
+  #[test]
+  fn a908_a_restarted_holder_rebuilds_a_branch_by_its_lineage() {
+    let (first, second) = (
+      creating("main-1", b"one", 1, 0),
+      creating("branch-1", b"two", 2, 0),
+    );
+    let identities = lineage_identities(&first, &second);
+    let daemon = one_unit_slices();
+    hold_restarted_lineage(&daemon, (first, second), identities, None);
+    let (root, branch) = (family(1, 2), family(2, 3));
+    let asks = rebuild_asks(&daemon, branch, 3);
+    let identity = crate::daemon::observe_first(&daemon, move |state| {
+      let key = crate::merge_service::replica_key(branch);
+      let identity = state
+        .merge
+        .replicas
+        .lend_mut(&key)
+        .map(|mut replica| replica.head_identity());
+      (identity, state.merge.refused.contains(&branch))
+    });
+    let (lineages, counts) = lineage_seen(
+      &daemon,
+      [root, branch],
+      [
+        crate::merge_service::MEMBER_FOUNDED,
+        crate::merge_service::MEMBER_BRANCHED,
+      ],
+    );
+    daemon.stop();
+    assert_eq!(
+      asks.last(),
+      Some(&Rebuild::Installed(1)),
+      "installed within its asks: {asks:?}"
+    );
+    assert_eq!(
+      identity,
+      (Some(identities.1[1]), false),
+      "the owner's identity, not refused"
+    );
+    let repository = slates_db::catalog::RepositoryId {
+      bytes: family(1, 1).0,
+    };
+    assert_eq!(lineages, [Some(repository); 2], "one lineage");
+    assert_eq!(counts, [1, 1], "founded, branched");
+  }
+
+  /// The joins of `root` and of `branch`, made at the root's version 1.
+  fn branch_joins(
+    root: ObjectId,
+    branch: ObjectId,
+  ) -> [(ObjectId, slates_db::catalog::MemberOrigin); 2] {
+    [
+      (root, slates_db::catalog::MemberOrigin::Root),
+      (
+        branch,
+        slates_db::catalog::MemberOrigin::Branch {
+          from: DbVolumeId { bytes: root.0 },
+          version: 1,
+        },
+      ),
+    ]
+  }
+
+  /// A branch's version 0 record as its owner, this node, ships it (A-913): authorized by this node's own configuration.
+  fn branch_version_zero(state: &ShardState, branch: ObjectId, identity: [u8; 32]) -> Record {
+    let owner = state.fleet.host();
+    let value = MergeRecordValue {
+      version: 0,
+      increment: [0; 32],
+      base: 0,
+      inputs: None,
+      identity,
+      evidence: Vec::new(),
+      name: "green".to_owned(),
+      require_evidence: false,
+      owner: slates_db::catalog::Principal::Uid {
+        host: owner,
+        uid: 0,
+      },
+      completion: None,
+      signature: None,
+      folded_below: 0,
+      checkpoint_floor: 0,
+      lineage: fixture_lineage(branch),
+    };
+    Record {
+      owner,
+      object: branch,
+      sequence: 0,
+      epoch: slates_db::HostEpoch(1),
+      generation: state.fleet.configuration().version,
+      value: value.to_record_bytes(),
+    }
+  }
+
+  /// A-913 (A-912's sibling, main 01a20182's ruling of 2026-11-24): a branch's version 0 arriving at a holder that holds
+  /// its source's records but no replica of it (a warm restart keeps the records, not the replicas) makes the source
+  /// first, as a rebuild of the branch does (A-908 part 4). Do: give a holder the root's records (versions 0 and 1), its
+  /// increment and the names-log part joining the root and a branch made at its version 1, no replicas, and offer the
+  /// branch's version 0 record as its owner ships it, a turn at a time ([`one_unit_slices`]), until it is acknowledged or
+  /// as many offers as the lineage's members and one were made. Expect it acknowledged, the root rebuilt as the
+  /// lineage's root and the branch its member. Red before: the record path branched only from a replica already there,
+  /// so the root was never rebuilt and every offer was answered out of order (A-912's push test: a branch created while a
+  /// member died refused at its barrier, 3 of 25 runs, b's source "at None" from +0.5 s to +4.4 s).
+  #[test]
+  fn a913_a_branchs_record_on_a_holder_without_its_source_makes_the_source_and_is_acknowledged() {
+    let (first, second) = (
+      creating("main-1", b"one", 1, 0),
+      creating("branch-1", b"two", 2, 0),
+    );
+    let (roots, branches) = lineage_identities(&first, &second);
+    let (root, branch) = (family(1, 2), family(2, 3));
+    let daemon = one_unit_slices();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let repository = slates_db::catalog::RepositoryId {
+        bytes: family(1, 1).0,
+      };
+      note_joins(state, repository, &branch_joins(root, branch));
+      let first_inputs = hold_encoded(state, root, &first.encode());
+      accept_records(
+        state,
+        root,
+        &[(0, None, roots[0]), (1, Some(first_inputs), roots[1])],
+      );
+    });
+    let mut offers = Vec::new();
+    for _ in 0..3 {
+      let acknowledged = crate::daemon::observe_first(&daemon, move |state| {
+        let record = branch_version_zero(state, branch, branches[0]);
+        let local = state.fleet.host();
+        let reply = crate::merge_service::accept_merge_record(state, local, local, &record);
+        slates_db::register::Ack::decode(&reply).is_ok()
+      });
+      offers.push(acknowledged);
+      if acknowledged {
+        break;
+      }
+      let began = std::time::Instant::now();
+      while !crate::daemon::observe_first(&daemon, |state| state.merge.seeding.is_empty())
+        && began.elapsed() < REBUILD_WAIT
+      {
+        std::thread::yield_now();
+      }
+    }
+    let lineages = crate::daemon::observe_first(&daemon, move |state| {
+      [root, branch].map(|green| {
+        state
+          .merge
+          .replicas
+          .lineage_of(&crate::merge_service::replica_key(green))
+      })
+    });
+    daemon.stop();
+    assert_eq!(
+      offers.last(),
+      Some(&true),
+      "the branch's version 0 acknowledged within its offers: {offers:?}"
+    );
+    let repository = slates_db::catalog::RepositoryId {
+      bytes: family(1, 1).0,
+    };
+    assert_eq!(
+      lineages,
+      [Some(repository); 2],
+      "the root rebuilt as the lineage's root, the branch its member"
+    );
+  }
+
+  /// A-915: a successor's adoption never waits for a join no owner is left to ship. Do: give a holder a family green's
+  /// records (version 0 and 1) and its increment but no names-log part naming it, as a successor holds a green whose
+  /// creation was never acknowledged; ask it to rebuild the green for an adoption, and as its records arriving ask.
+  /// Expect the adoption answered `Unjoined` at once, counted `merge.takeover.adopted_unjoined`, and the records' ask
+  /// still waiting for the join its owner owes (`Later`, counted `merge.replica.member_unknown`), no replica either way.
+  #[test]
+  fn a915_an_adoption_of_a_green_whose_join_is_unknown_is_refused_while_its_records_wait() {
+    let first = creating("main-1", b"one", 1, 0);
+    let (roots, _) = lineage_identities(&first, &creating("branch-1", b"two", 2, 0));
+    let (adopted, recorded, counts, kept) = crate::daemon::audit_on_shard(move |state| {
+      let green = family(1, 2);
+      state.merge.memberships_built = true;
+      let inputs = hold_encoded(state, green, &first.encode());
+      accept_records(
+        state,
+        green,
+        &[(0, None, roots[0]), (1, Some(inputs), roots[1])],
+      );
+      let adopted = rebuild_adopted_through(state, green, 1);
+      let recorded = rebuild_replica_through(state, green, 1);
+      let counts =
+        [ADOPTED_UNJOINED, crate::merge_service::MEMBER_UNKNOWN].map(|name| count_of(state, name));
+      let kept = state
+        .merge
+        .replicas
+        .contains_key(&crate::merge_service::replica_key(green));
+      (adopted, recorded, counts, kept)
+    });
+    assert_eq!(adopted, Err(Unjoined), "the adoption refused at once");
+    assert_eq!(
+      recorded,
+      Rebuild::Later,
+      "the records' ask waits for its owner's join"
+    );
+    assert_eq!(counts, [1, 1], "adopted unjoined, member unknown");
+    assert!(!kept, "no replica built either way");
+  }
+
+  /// Marks each of `greens` pending adoption at its record of `version` this holder accepted, as a takeover's adoption
+  /// marks it (`state::PendingGreen::adopted`).
+  fn pending_at(state: &mut ShardState, greens: &[ObjectId], version: u64) {
+    for green in greens {
+      let merge = ledger_value(state, *green, version).expect("the adopted record");
+      state.pending_green_materializations.insert(
+        *green,
+        crate::state::PendingGreen::adopted(merge, None, Vec::new()),
+      );
+    }
+  }
+
+  /// A-927 part 2 (its read test, 2 of 5 runs: a branch's adoption waited for good, `lineage_waits_for_members` 3,977): a
+  /// lineage moves to its successor only once every member still pending adoption here is in it at its adopted version
+  /// (A-908). Do: rebuild a holder's root alone, a lineage of one, at version 1; mark the root and its branch pending;
+  /// hand the root's engine over; then settle the branch (given up, or adopted) and hand it over again. Expect: no
+  /// engine while the branch is pending outside the lineage, then the lineage. Red before: the root took the lineage
+  /// alone, so the branch's own adoption later rebuilt a root of its own and waited for it without end.
+  #[test]
+  fn a927_a_lineage_waits_for_a_pending_member_not_in_it_yet() {
+    let (first, second) = (
+      creating("main-1", b"one", 1, 0),
+      creating("branch-1", b"two", 2, 0),
+    );
+    let identities = lineage_identities(&first, &second);
+    let daemon = one_unit_slices();
+    hold_restarted_lineage(&daemon, (first, second), identities, None);
+    let (root, branch) = (family(1, 2), family(2, 3));
+    let asks = rebuild_asks(&daemon, root, 3);
+    let taken = crate::daemon::observe_first(&daemon, move |state| {
+      pending_at(state, &[root, branch], 1);
+      let while_pending = crate::green_adopt::take_engine(state, root).is_some();
+      state.pending_green_materializations.remove(&branch);
+      let once_settled = crate::green_adopt::take_engine(state, root).is_some();
+      (while_pending, once_settled)
+    });
+    daemon.stop();
+    assert_eq!(
+      asks.last(),
+      Some(&Rebuild::Installed(1)),
+      "the root rebuilt: {asks:?}"
+    );
+    assert_eq!(
+      taken,
+      (false, true),
+      "no engine while the branch is pending outside the lineage, then the lineage"
+    );
+  }
+
+  /// A-927 part 2: a lineage's member no longer pending here (adopted already, or given up) is never waited for. Do:
+  /// rebuild a holder's branch, its root rebuilt first, the two one lineage at version 1; mark the root alone pending;
+  /// hand its engine over. Expect the lineage. Red before: the branch, never pending, was never "at its adopted version",
+  /// and the root waited for it without end, no attempt spent.
+  #[test]
+  fn a927_a_lineage_never_waits_for_a_member_no_longer_pending() {
+    let (first, second) = (
+      creating("main-1", b"one", 1, 0),
+      creating("branch-1", b"two", 2, 0),
+    );
+    let identities = lineage_identities(&first, &second);
+    let daemon = one_unit_slices();
+    hold_restarted_lineage(&daemon, (first, second), identities, None);
+    let (root, branch) = (family(1, 2), family(2, 3));
+    let asks = rebuild_asks(&daemon, branch, 3);
+    let taken = crate::daemon::observe_first(&daemon, move |state| {
+      pending_at(state, &[root], 1);
+      crate::green_adopt::take_engine(state, root).is_some()
+    });
+    daemon.stop();
+    assert_eq!(
+      asks.last(),
+      Some(&Rebuild::Installed(1)),
+      "the branch rebuilt: {asks:?}"
+    );
+    assert!(
+      taken,
+      "the lineage handed over, its other member not pending"
+    );
+  }
+
+  /// Holds a names-log part of `repository` joining `root` as its lineage's root in this holder's acceptor of the log at
+  /// position 1, unnoted, as a takeover's adoption of the log's newest part held it before A-927 part 2.
+  fn hold_unnoted_root_join(
+    state: &mut ShardState,
+    repository: slates_db::catalog::RepositoryId,
+    root: ObjectId,
+  ) {
+    let record = slates_db::catalog::StateLogRecord {
+      repository,
+      log: slates_db::catalog::StateLog::Names,
+      from: 0,
+      to: 1,
+      identity: slates_db::catalog::OperationIdentity { digest: [3; 32] },
+      spans: Vec::new(),
+      changes: vec![slates_db::catalog::LoggedChange::Joined {
+        member: slates_db::catalog::MemberRecord {
+          repository,
+          green: DbVolumeId { bytes: root.0 },
+          origin: slates_db::catalog::MemberOrigin::Root,
+        },
+      }],
+    };
+    let register = slates_db::catalog::LogName::State {
+      repository,
+      log: slates_db::catalog::StateLog::Names,
+    }
+    .register();
+    let mut acceptor = slates_db::register::Acceptor::new(
+      HostId(1),
+      slates_db::register::Authority {
+        generation: 0,
+        owner: HostId(2),
+      },
+    );
+    let accepted = slates_db::register::Accepted {
+      sequence: 1,
+      epoch: slates_db::register::HostEpoch(1),
+      value: crate::state_log::value_of(&record),
+    };
+    assert!(acceptor.hold_read(register, &accepted), "the part held");
+    state.holder_records.insert(register, acceptor);
+  }
+
+  /// A-927 part 2 (the a894 loop, 3 of 41 runs): a successor's adoption sees a join its acceptor holds, however it came
+  /// to hold it. Do: as A-915's test, give a holder a family root's records and its increment, its memberships built
+  /// already; then hold the names-log part joining the root without noting it, as a takeover's adoption of the log's
+  /// newest part held it; rebuild the root for an adoption. Expect not `Unjoined`: the root's join known and its
+  /// rebuild under way or done. Red before: `Unjoined` at once, and the root given up within its attempts.
+  #[test]
+  fn a927_an_adoption_sees_a_join_held_but_never_noted() {
+    let first = creating("main-1", b"one", 1, 0);
+    let (roots, _) = lineage_identities(&first, &creating("branch-1", b"two", 2, 0));
+    let (adopted, joined) = crate::daemon::audit_on_shard(move |state| {
+      let root = family(1, 2);
+      let repository = slates_db::catalog::RepositoryId {
+        bytes: family(1, 1).0,
+      };
+      state.merge.memberships_built = true;
+      let inputs = hold_encoded(state, root, &first.encode());
+      accept_records(
+        state,
+        root,
+        &[(0, None, roots[0]), (1, Some(inputs), roots[1])],
+      );
+      hold_unnoted_root_join(state, repository, root);
+      let adopted = rebuild_adopted_through(state, root, 1);
+      let joined =
+        crate::merge_service::membership(state, crate::merge_service::replica_key(root)).is_some();
+      (adopted, joined)
+    });
+    assert_ne!(adopted, Err(Unjoined), "the adoption sees the held join");
+    assert!(joined, "the root's membership noted from the held part");
+  }
+
+  /// A-908 part 4: a branch of a branch whose sources are both missing is rebuilt a level an ask, never by recursion. Do:
+  /// as above, with a second branch made at the first branch's version 0, and ask for the second branch until it
+  /// answers. Expect the first ask `Later` (the root rebuilt, the first branch not yet), counted `branch_source_behind`,
+  /// the last installed at version 0 within the lineage's members and one asks, the three one lineage.
+  #[test]
+  fn a908_a_branch_of_a_missing_branch_is_rebuilt_a_level_an_ask() {
+    let (first, second) = (
+      creating("main-1", b"one", 1, 0),
+      creating("branch-1", b"two", 2, 0),
+    );
+    let identities = lineage_identities(&first, &second);
+    let (root, branch, twig) = (family(1, 2), family(2, 3), family(3, 4));
+    let daemon = one_unit_slices();
+    hold_restarted_lineage(&daemon, (first, second), identities, Some(twig));
+    let asks = rebuild_asks(&daemon, twig, 4);
+    let (lineages, [behind]) = lineage_seen(
+      &daemon,
+      [root, branch, twig],
+      [crate::merge_service::BRANCH_SOURCE_BEHIND],
+    );
+    daemon.stop();
+    assert_eq!(
+      asks.first(),
+      Some(&Rebuild::Later),
+      "the first ask waits on its sources: {asks:?}"
+    );
+    assert_eq!(
+      asks.last(),
+      Some(&Rebuild::Installed(0)),
+      "installed within its asks: {asks:?}"
+    );
+    assert!(behind >= 1, "an ask waited on its source");
+    let repository = slates_db::catalog::RepositoryId {
+      bytes: family(1, 1).0,
+    };
+    assert_eq!(lineages, [Some(repository); 3], "one lineage");
   }
 
   /// §4.16 "Apply on holders", D-27 "mismatch fatal-and-loud" (A-313): a rebuild installs a replica only from the whole
@@ -1954,7 +3039,10 @@ mod tests {
       let mut seed = ReplicaSeed::rebuild(gap, None, zero, 2);
       seed_to_end(state, &mut seed);
       let short = (
-        state.merge.replicas.contains_key(&gap),
+        state
+          .merge
+          .replicas
+          .contains_key(&crate::merge_service::replica_key(gap)),
         state.merge.refused.contains(&gap),
       );
       let diverged_first = hold_encoded(state, diverged, &first.encode());
@@ -1971,7 +3059,10 @@ mod tests {
       let mut seed = ReplicaSeed::rebuild(diverged, None, zero, 2);
       seed_to_end(state, &mut seed);
       let wrong = (
-        state.merge.replicas.contains_key(&diverged),
+        state
+          .merge
+          .replicas
+          .contains_key(&crate::merge_service::replica_key(diverged)),
         state.merge.refused.contains(&diverged),
       );
       let counts = [
@@ -2024,7 +3115,10 @@ mod tests {
         .finish(0, 4096)
         .manifest_identity();
       accept_records(state, object, &[(0, None, zero), (1, Some(manifest), one)]);
-      state.merge.replicas.insert(object, Green::new());
+      state
+        .merge
+        .replicas
+        .insert(crate::merge_service::replica_key(object), Green::new());
       let unheld = engine_for_adoption(state, object, (1, one));
       let held = hold_encoded(state, object, &first.encode());
       (manifest, held, one, unheld)
@@ -2036,8 +3130,8 @@ mod tests {
         let at = state
           .merge
           .replicas
-          .get_mut(&object)
-          .map(|replica| (replica.reached(), replica.head_identity() == one));
+          .lend_mut(&crate::merge_service::replica_key(object))
+          .map(|mut replica| (replica.reached(), replica.head_identity() == one));
         let counts = [
           count_of(state, REPLICA_ADVANCED),
           count_of(state, REPLICA_REBUILT),
@@ -2090,6 +3184,7 @@ mod tests {
       signature: None,
       folded_below: 0,
       checkpoint_floor: 0,
+      lineage: fixture_lineage(object),
     };
     Record {
       owner,
@@ -2129,7 +3224,10 @@ mod tests {
       acceptor.accept(&record).unwrap();
     }
     state.holder_records.insert(object, acceptor);
-    state.merge.replicas.insert(object, replica);
+    state
+      .merge
+      .replicas
+      .insert(crate::merge_service::replica_key(object), replica);
     host
   }
 
@@ -2147,8 +3245,8 @@ mod tests {
     state
       .merge
       .replicas
-      .get_mut(&object)
-      .map(|replica| (replica.reached(), replica.head_identity()))
+      .lend_mut(&crate::merge_service::replica_key(object))
+      .map(|mut replica| (replica.reached(), replica.head_identity()))
   }
 
   /// The merge shipment (`fleet::serve_merge_shipment`'s request) of `record`, carrying the whole inputs archive of
@@ -2273,7 +3371,10 @@ mod tests {
       .manifest_identity();
     let outcome = crate::daemon::audit_on_shard(move |state| {
       let host = holder_of_a_dying_owners_version(state, object, &x);
-      state.merge.replicas.remove(&object);
+      state
+        .merge
+        .replicas
+        .drop_any(&crate::merge_service::replica_key(object));
       let mut seed = ReplicaSeed::rebuild(object, None, zero, 1);
       // Two units: version 0 built, then version 1's record read and its inputs' gathering begun.
       let _ = seed.step(state);
@@ -2291,7 +3392,10 @@ mod tests {
       seed_to_end(state, &mut seed);
       (
         replaced,
-        state.merge.replicas.contains_key(&object),
+        state
+          .merge
+          .replicas
+          .contains_key(&crate::merge_service::replica_key(object)),
         state.merge.refused.contains(&object),
         count_of(state, REPLICA_SUPERSEDED),
       )
@@ -2430,15 +3534,19 @@ mod tests {
         crate::fleet::serve_merge_shipment(state, host.0, host.0, &shipment_of(&record, &two));
       let acked =
         Ack::decode(&reply).is_ok_and(|ack| ack.sequence == 2 && ack.identity == record.identity());
-      let replica = state.merge.replicas.get_mut(&object).map(|replica| {
-        (
-          replica.reached(),
-          replica.head_identity(),
-          replica.folded_below(),
-          replica.content_at_bytes("f", 1),
-          replica.content_at_bytes("f", 2),
-        )
-      });
+      let replica = state
+        .merge
+        .replicas
+        .lend_mut(&crate::merge_service::replica_key(object))
+        .map(|mut replica| {
+          (
+            replica.reached(),
+            replica.head_identity(),
+            replica.folded_below(),
+            replica.content_at_bytes("f", 1),
+            replica.content_at_bytes("f", 2),
+          )
+        });
       (
         acked,
         replica,
@@ -2484,14 +3592,18 @@ mod tests {
       );
       let mut seed = ReplicaSeed::rebuild(object, None, zero, 2);
       let _ = seed_to_end(state, &mut seed);
-      state.merge.replicas.get_mut(&object).map(|replica| {
-        (
-          replica.reached(),
-          replica.head_identity(),
-          replica.folded_below(),
-          replica.content_at("f", 1),
-        )
-      })
+      state
+        .merge
+        .replicas
+        .lend_mut(&crate::merge_service::replica_key(object))
+        .map(|mut replica| {
+          (
+            replica.reached(),
+            replica.head_identity(),
+            replica.folded_below(),
+            replica.content_at("f", 1),
+          )
+        })
     });
     assert_eq!(
       rebuilt,
@@ -2784,7 +3896,10 @@ mod tests {
         .unwrap_or_default();
       let held = manifests.map(|manifest| state.held_content.holds_manifest(object, &manifest));
       let released = count_of(state, crate::merge_service::REPLICA_COMPACTED_INPUTS);
-      state.merge.replicas.remove(&object);
+      state
+        .merge
+        .replicas
+        .drop_any(&crate::merge_service::replica_key(object));
       let mut seed = ReplicaSeed::rebuild(object, None, zero, 3);
       let _ = seed_to_end(state, &mut seed);
       (acked, positions, held, released, replica_at(state, object))

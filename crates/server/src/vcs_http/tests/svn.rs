@@ -614,7 +614,9 @@ async fn read_through_the_lender(id: RepositoryId) -> (bool, bool, Vec<u8>, Vec<
       })
       .expect("the records lent")
   };
-  let SiteAnswer::Whole(listing) = answer("PROPFIND", "/trunk", Some("1"), PROPFIND_KIND) else {
+  // A collection's depth-1 PROPFIND streams its children (A-893): its multistatus read a slice at a time.
+  let SiteAnswer::Report(mut listed) = answer("PROPFIND", "/trunk", Some("1"), PROPFIND_KIND)
+  else {
     panic!("no listing");
   };
   let SiteAnswer::Text {
@@ -626,6 +628,18 @@ async fn read_through_the_lender(id: RepositoryId) -> (bool, bool, Vec<u8>, Vec<
   let SiteAnswer::Report(mut report) = answer("REPORT", "/", None, LOG_EVERY) else {
     panic!("no report");
   };
+  let mut listing = Vec::new();
+  while stores
+    .lend(id, &owner, |lent| {
+      listed.resume(
+        &served_of(lent, &root),
+        &mut listing,
+        super::slice_budget(room, None),
+      )
+    })
+    .expect("the records lent")
+    == ReportProgress::More
+  {}
   let mut fetched_piece = None;
   let fetched = match stores
     .lend(id, &owner, |lent| {
@@ -668,7 +682,7 @@ async fn read_through_the_lender(id: RepositoryId) -> (bool, bool, Vec<u8>, Vec<
     .expect("the records lent")
     == ReportProgress::More
   {}
-  (held.0, held.1, listing.body, fetched, log)
+  (held.0, held.1, listing, fetched, log)
 }
 
 /// A-681 (`crate::vcs_store::svn_view`, the daemon's lender; `Index::children`): do make a Subversion repository on a
@@ -680,6 +694,10 @@ async fn read_through_the_lender(id: RepositoryId) -> (bool, bool, Vec<u8>, Vec<
 #[test]
 fn the_daemons_lender_serves_a_repositorys_committed_records() {
   let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  // The read below takes the text with one synchronous `Repository::text`, which can bring back no window: a landed
+  // text's windows go once its changeset is durable (A-760 (b) 4d, main's ruling (B)), and every production reader
+  // waits for such a piece through the node's store instead (`svn_texts::fetch_piece`). So the committed texts stay.
+  crate::test_store::keep_landed(&daemon);
   let id = crate::test_store::run_on_first(
     &daemon,
     committed_repository,

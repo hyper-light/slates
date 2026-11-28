@@ -128,6 +128,14 @@ impl CompactLabel {
   fn first(&self) -> Option<&u8> {
     self.as_slice().first()
   }
+
+  /// Moves any heap label buffer into a `Vec<u8>` without copying or dropping on the shard.
+  fn into_heap_vec(self) -> Vec<u8> {
+    match self {
+      Self::Inline { .. } => Vec::new(),
+      Self::Heap(bytes) => bytes.into_vec(),
+    }
+  }
 }
 
 /// Format: inline child entries fitting within `size_of::<Vec<(u8, Slot)>>()` (24B on 64-bit:
@@ -358,6 +366,14 @@ impl CompactChildren {
       }
     }
   }
+
+  /// Moves any heap child list out without copying or dropping on the shard.
+  fn into_heap_vec(self) -> Vec<(u8, Slot)> {
+    match self {
+      Self::Empty | Self::One(_, _) | Self::Small { .. } => Vec::new(),
+      Self::Many(vec) => vec,
+    }
+  }
 }
 
 /// One node: the edge bytes from its parent, the value whose key ends here, and its children.
@@ -381,6 +397,9 @@ pub trait Holders<V> {
   fn copied(&mut self, value: &V);
   /// The last node holding `value` was freed.
   fn freed(&mut self, value: V);
+  /// A node no holder names any more was freed by a release ([`Nodes::release_step`]): its label and its child list,
+  /// which a release moves out to be dropped on another thread ([`crate::reaped`]). Dropped here by default.
+  fn node_freed(&mut self, _label: Vec<u8>, _children: Vec<(u8, u32)>) {}
 }
 
 /// The holders of values that name nothing outside the arena: both events are nothing to them.
@@ -516,12 +535,17 @@ impl<V> Nodes<V> {
       return true;
     }
     if let Some(node) = self.take(slot) {
-      node
-        .children
-        .for_each(|_, child| releasing.pending.push(child));
-      if let Some(value) = node.value {
+      let Node {
+        label,
+        value,
+        children,
+        ..
+      } = node;
+      children.for_each(|_, child| releasing.pending.push(child));
+      if let Some(value) = value {
         holders.freed(value);
       }
+      holders.node_freed(label.into_heap_vec(), children.into_heap_vec());
     }
     true
   }
@@ -805,9 +829,18 @@ impl<V: Clone> Ptrie<V> {
 
   /// The keys that start with `prefix` and their values, in byte order: one descent, then the keys it answers.
   pub fn prefix<'a>(&self, nodes: &'a Nodes<V>, prefix: &[u8]) -> Iter<'a, V> {
+    Iter {
+      nodes,
+      cursor: self.prefix_cursor(nodes, prefix),
+    }
+  }
+
+  /// [`Ptrie::prefix`] as a [`Cursor`], which borrows no arena between its keys: one descent now, then a key a
+  /// [`Cursor::next`].
+  pub fn prefix_cursor(&self, nodes: &Nodes<V>, prefix: &[u8]) -> Cursor {
     match self.under(nodes, prefix) {
-      Some((slot, above, _)) => Iter::start(nodes, Some(slot), above),
-      None => Iter::start(nodes, None, Vec::new()),
+      Some((slot, above, _)) => Cursor::start(Some(slot), above),
+      None => Cursor::start(None, Vec::new()),
     }
   }
 
@@ -1297,20 +1330,16 @@ fn relink_child<V>(
 /// A walk of a map in byte order, each node it visits counted.
 pub struct Iter<'a, V> {
   nodes: &'a Nodes<V>,
-  /// The key bytes down to the current node.
-  key: Vec<u8>,
-  /// Each node being walked: its slot, its next child, the key's length above its label, whether it was visited.
-  stack: Vec<(Slot, usize, usize, bool)>,
+  /// Where the walk is, the arena lent it a key at a time.
+  cursor: Cursor,
 }
 
 impl<'a, V> Iter<'a, V> {
   /// A walk of the subtree at `top`, whose label starts after the key bytes `above`.
   fn start(nodes: &'a Nodes<V>, top: Option<Slot>, above: Vec<u8>) -> Self {
-    let base = above.len();
     Iter {
       nodes,
-      key: above,
-      stack: top.map(|slot| (slot, 0, base, false)).into_iter().collect(),
+      cursor: Cursor::start(top, above),
     }
   }
 }
@@ -1319,7 +1348,35 @@ impl<'a, V> Iterator for Iter<'a, V> {
   type Item = (Vec<u8>, &'a V);
 
   fn next(&mut self) -> Option<Self::Item> {
-    let nodes: &'a Nodes<V> = self.nodes;
+    self.cursor.next(self.nodes)
+  }
+}
+
+/// A walk of a map's keys in byte order that borrows no arena between its keys ([`Ptrie::prefix_cursor`]): what a walk
+/// taken over steps keeps between them, each [`Cursor::next`] lent the arena it walks (A-920: a deleted directory's
+/// every node listed in one unit of a build, 2.2 ms for 9,000, debug). [`Iter`] is a cursor and the arena it is lent.
+/// The arena must not change between the cursor's keys (a node freed between them is passed over, as a link that names
+/// no node is).
+#[derive(Debug, Default)]
+pub struct Cursor {
+  /// The key bytes down to the current node.
+  key: Vec<u8>,
+  /// Each node being walked: its slot, its next child, the key's length above its label, whether it was visited.
+  stack: Vec<(Slot, usize, usize, bool)>,
+}
+
+impl Cursor {
+  /// A walk of the subtree at `top`, whose label starts after the key bytes `above`.
+  fn start(top: Option<Slot>, above: Vec<u8>) -> Self {
+    let base = above.len();
+    Cursor {
+      key: above,
+      stack: top.map(|slot| (slot, 0, base, false)).into_iter().collect(),
+    }
+  }
+
+  /// The walk's next key and its value in `nodes`, the arena the walk began in: none once it has ended.
+  pub fn next<'a, V>(&mut self, nodes: &'a Nodes<V>) -> Option<(Vec<u8>, &'a V)> {
     loop {
       let (slot, next, base, visited) = *self.stack.last()?;
       let Some(node) = nodes.node(slot) else {

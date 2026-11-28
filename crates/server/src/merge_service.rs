@@ -56,6 +56,78 @@ use crate::verbs::{
   core_snapshot, find, forbidden, refused, rights_of, to_db_snapshot, to_db_volume, wire_id,
 };
 
+/// The key a holder's replica of `object` is kept under in [`MergeShardState::replicas`] (A-908): the green's volume id,
+/// the key the owner's greens use, so a replica is kept by the owner's type ([`crate::greens::Greens`]).
+pub(crate) fn replica_key(object: ObjectId) -> DbVolumeId {
+  DbVolumeId { bytes: object.0 }
+}
+
+/// Notes the lineage memberships a held names-log part records (A-908): each green that joined, and each that left.
+/// A part of another log, or a value that is no part, changes nothing.
+pub(crate) fn note_names_part(state: &mut ShardState, value: &[u8]) {
+  let Some(part) = crate::state_log::record_of(value) else {
+    return;
+  };
+  if part.log != slates_db::catalog::StateLog::Names {
+    return;
+  }
+  for change in part.changes {
+    match change {
+      slates_db::catalog::LoggedChange::Joined { member } => {
+        state.merge.memberships.insert(member.green, member);
+      }
+      slates_db::catalog::LoggedChange::Left { green } => {
+        state.merge.memberships.remove(&green);
+      }
+      _ => {}
+    }
+  }
+}
+
+/// Notes the lineage memberships every part of names-log `register` held here records, in the log's order (A-927 part
+/// 2): a part a takeover adopted into the acceptor, or any held without [`note_names_part`], is seen. Bounded by the
+/// log's parts held here.
+pub(crate) fn note_names_register(state: &mut ShardState, register: ObjectId) {
+  let parts: Vec<Vec<u8>> = state
+    .holder_records
+    .get(&register)
+    .map(|acceptor| acceptor.values(register).map(<[u8]>::to_vec).collect())
+    .unwrap_or_default();
+  for part in parts {
+    note_names_part(state, &part);
+  }
+}
+
+/// `green`'s membership of its repository's lineage as this holder's names logs record it (A-908), read from every
+/// names-log part held here the first time after a start ([`MergeShardState::memberships_built`]). `None` for a green
+/// no names log held here names.
+pub(crate) fn membership(
+  state: &mut ShardState,
+  green: DbVolumeId,
+) -> Option<slates_db::catalog::MemberRecord> {
+  if !state.merge.memberships_built {
+    let parts: Vec<Vec<u8>> = state
+      .holder_records
+      .iter()
+      .filter(|(object, _)| {
+        object.class()
+          == slates_db::register::RegisterClass::State(slates_db::catalog::StateLog::Names)
+      })
+      .flat_map(|(object, acceptor)| {
+        acceptor
+          .values(*object)
+          .map(<[u8]>::to_vec)
+          .collect::<Vec<_>>()
+      })
+      .collect();
+    for part in parts {
+      note_names_part(state, &part);
+    }
+    state.merge.memberships_built = true;
+  }
+  state.merge.memberships.get(&green).cloned()
+}
+
 /// The merge plane's per-shard state (§4.16): one field on [`ShardState`], so the join with the
 /// rest of the daemon is a single line there and a single line at init.
 #[derive(Default)]
@@ -85,7 +157,7 @@ pub struct MergeShardState {
   /// This holder's replica of each green it backs (§4.16 "Apply on holders"): the engine the
   /// holder recomputes every version into before accepting the record that names it. Empty on a
   /// laptop (no records arrive).
-  pub replicas: BTreeMap<ObjectId, Green>,
+  pub replicas: crate::greens::Greens,
   /// This holder's durable checkpoint of each green it backs (A-404): its replica's state at the newest committed
   /// version a record named, kept as a held piece (`content_holder`), so a rebuild after a restart starts there.
   /// Bounded by the greens it backs, one each, dropped with the green.
@@ -94,6 +166,17 @@ pub struct MergeShardState {
   pub(crate) checkpoints_changed: BTreeSet<ObjectId>,
   /// The greens this holder refused for good after a recomputation mismatch (fatal-and-loud).
   pub refused: BTreeSet<ObjectId>,
+  /// On a holder: each green's membership of its repository's lineage, as the names-log parts this node holds record it
+  /// (A-908; `LoggedChange::Joined`, removed at `Left`): how a holder makes a member's replica as the owner makes the
+  /// member, a root founding its lineage, a branch branched from its source. One entry a member of a names log held here.
+  pub(crate) memberships: BTreeMap<DbVolumeId, slates_db::catalog::MemberRecord>,
+  /// Whether [`MergeShardState::memberships`] was read from every names-log part held here, once after a start; the parts
+  /// accepted since are noted as they come ([`note_names_part`]).
+  pub(crate) memberships_built: bool,
+  /// On a takeover successor's control shard: the greens whose engines went to their owner shard with their lineage, by
+  /// another member's adoption (A-908, `green_adopt::take_engine`), until their own adoption hands them on. Bounded by
+  /// the members of the lineages adopted here.
+  pub(crate) moved_with_lineage: BTreeSet<ObjectId>,
   /// The greens whose ledger inputs this holder is fetching from a record's sender, its replica behind its own ledger
   /// (A-412, `fleet::fetch_ledger_inputs`): one fetch a green at a time. Bounded by the greens this holder backs.
   pub catching_up: BTreeSet<ObjectId>,
@@ -140,6 +223,17 @@ pub struct MergeShardState {
   /// (`crate::green_adopt::readopt_at_boot`). Every verb on it is answered `Overloaded` meanwhile. Bounded by the greens
   /// this shard owns; empty once the boot has re-adopted or fenced each.
   pub(crate) awaiting_adoption: BTreeMap<DbVolumeId, crate::green_adopt::AwaitingAdoption>,
+  /// During a recovery: each green whose replay reads a named base its repository's store resolves (A-887; main
+  /// 01a20182's ruling of 2026-11-24 03:00, a recovery order by dependency), rebuilt once the stores are, with the
+  /// branches made from it; their works wait as a work over a green awaiting adoption does (`work_home.unbuilt`).
+  /// Bounded by the greens this shard owns; empty once the recovery has rebuilt them, in the same recovery.
+  pub(crate) after_stores: BTreeSet<DbVolumeId>,
+  /// During a boot: each branch member whose source awaits its re-adoption here (A-333; main 01a20182's item (2) of
+  /// 2026-11-24 08:52), with the source and the version it was branched at: begun over the source once that is
+  /// re-adopted (`verbs::begin_waiting_branches`), fenced with it if it is fenced, and fenced at the boot's end if still
+  /// here, so none waits past the boot. Its works wait as a work over a green awaiting adoption does
+  /// (`work_home.unbuilt`). Bounded by the greens this shard owns.
+  pub(crate) after_source: BTreeMap<DbVolumeId, (DbVolumeId, u64)>,
   /// Each mounted work's pin (A-774, `crate::mounted_work::MountPin`): the green version its mount's base reads, kept
   /// readable while the mount lives ([`reachable_floor`]). One entry a mounted work, dropped with its slot.
   pub(crate) mounted: crate::mounted_work::MountedPins,
@@ -240,6 +334,18 @@ pub(crate) fn checkpoint_floor(state: &ShardState, green: DbVolumeId) -> u64 {
 /// Never refuses the verb that called it: a checkpoint the engine cannot take at the floor (its histories already
 /// folded past it) or the partition refuses is counted and skipped, and the chain stays whole and correct.
 pub(crate) fn checkpoint_green(state: &mut ShardState, green: DbVolumeId) {
+  checkpoint_green_with(state, green, true);
+}
+
+/// [`checkpoint_green`] with none of its work in the caller's step: its task begun at once, the identity's fold and the
+/// hold all in its turns (A-920's checkpoint piece: an import's landing took the first fold and hold steps inline in one
+/// poll, 16 ms debug at 9,000 files, since a paced step with no one waiting runs on past its quantum, A-783).
+pub(crate) fn checkpoint_green_in_turns(state: &mut ShardState, green: DbVolumeId) {
+  checkpoint_green_with(state, green, false);
+}
+
+/// [`checkpoint_green`], its first fold and hold steps taken in the caller's step where `inline`.
+fn checkpoint_green_with(state: &mut ShardState, green: DbVolumeId, inline: bool) {
   if state.merge.checkpointing.contains(&green) {
     return;
   }
@@ -262,7 +368,10 @@ pub(crate) fn checkpoint_green(state: &mut ShardState, green: DbVolumeId) {
   // 527 ms of one step, w-work-cow 2026-11-21). When a step's quantum ends with someone waiting, the rest is done in
   // turns by a task of its own.
   let quantum = state.config.step_quantum_ns();
-  let hold = if identity_folded_in_a_step(state, green, quantum) {
+  if inline {
+    state.count(CHECKPOINT_BEGUN_INLINE, 1);
+  }
+  let hold = if inline && identity_folded_in_a_step(state, green, quantum) {
     let Some(mut hold) = CheckpointHold::begin(state, green, Doubling::Wait) else {
       checkpoint_ended(state, green);
       return;
@@ -304,22 +413,36 @@ fn checkpoint_ended(state: &mut ShardState, green: DbVolumeId) {
 /// (`left_ns`), spread over the turns left before its deadline, a turn every `gap_ns` (the time since the last turn, the
 /// shard's measured cycle through its ready tasks). The deadline is the doubling interval (`interval_ns`, the time the
 /// increments it folds took to come, from `began_ns`): the next checkpoint is due after as much again, so this one
-/// ends within it. Never under the quantum; past the deadline, what is left at once (a step stops at its ceiling).
+/// ends within it. Never under the quantum, and never over the step ceiling ([`crate::config::STEP_QUANTUM_CEILING_NS`],
+/// A-928's cap, half 84a's loaded bar): past the deadline a turn takes the ceiling, not everything left (main 01a20182's
+/// ruling of 2026-11-26, A-920's checkpoint piece: everything left at once folded a 7,441-key backlog in one step of
+/// 406 ms, debug), so the checkpoint lands later, by its backlog over a ceiling-turn's keys; the chain's cap stays the
+/// hard bound (`Doubling::Now` at the cap), so nothing grows without end. A turn of the quantum alone was measured and
+/// rejected (A-579: one key a trip round the owner's ready queue, 7.2-13.0 s under steady contention). A first
+/// checkpoint's interval is nothing, so it has no deadline to spread over: the quantum a turn, as the hold's share is
+/// (goal 93: an import's first checkpoint folded 8,991 keys in one poll of 495 ms, debug, its deadline passed at its
+/// first turn).
 fn turn_budget_ns(
   left_ns: u64,
   (gap_ns, quantum_ns): (u64, u64),
   (began_ns, interval_ns, now_ns): (u64, u64, u64),
 ) -> u64 {
+  let ceiling = crate::config::STEP_QUANTUM_CEILING_NS.max(quantum_ns);
+  if interval_ns == 0 {
+    return quantum_ns;
+  }
   let deadline = began_ns.saturating_add(interval_ns);
   let remaining = deadline.saturating_sub(now_ns);
   if remaining <= gap_ns {
-    return left_ns.max(quantum_ns);
+    return ceiling;
   }
   let share = u128::from(left_ns)
     .saturating_mul(u128::from(gap_ns))
     .checked_div(u128::from(remaining))
     .unwrap_or(u128::from(left_ns));
-  u64::try_from(share).unwrap_or(u64::MAX).max(quantum_ns)
+  u64::try_from(share)
+    .unwrap_or(u64::MAX)
+    .clamp(quantum_ns, ceiling)
 }
 
 /// Folds `green`'s identity backlog a key a unit in one paced step (`slates_pace::Step`, A-579): whether it is all
@@ -349,11 +472,14 @@ const IDENTITY_KEY: usize = 0;
 const CHUNK_HASHED: usize = 1;
 /// The pace kind of one chunk of a checkpoint's encoding copied into its content store stage ([`CheckpointHold::step`]).
 const CHUNK_STAGED: usize = 2;
+/// The pace kind of one copied key read for a checkpoint's build ([`CheckpointHold::step`], A-920 8a).
+/// Shape: its index among the pace kinds.
+const CHECKPOINT_KEY: usize = 3;
 /// Format: pace kind index of one copy slice of a checkpoint's encoding streamed directly from the
-/// green's content history ([`CheckpointHold::step`]).
-const CHUNK_ENCODED: usize = CHUNK_STAGED + 1;
-/// The pace kinds a checkpoint's work is measured in: [`IDENTITY_KEY`], [`CHUNK_HASHED`],
-/// [`CHUNK_STAGED`], and [`CHUNK_ENCODED`].
+/// green's content history ([`CheckpointHold::step`], A-892).
+const CHUNK_ENCODED: usize = CHECKPOINT_KEY + 1;
+/// The pace kinds a checkpoint's work is measured in: [`IDENTITY_KEY`], [`CHUNK_HASHED`], [`CHUNK_STAGED`],
+/// [`CHECKPOINT_KEY`], and [`CHUNK_ENCODED`].
 pub(crate) const CHECKPOINT_KINDS: usize = CHUNK_ENCODED + 1;
 
 /// Takes `green`'s checkpoint in turns (A-579): its identity's backlog folded a paced step a turn, then its encoding held
@@ -428,7 +554,9 @@ fn checkpoint_turn(
 }
 
 /// A green's checkpoint on its way into the owner shard's content store (A-579's last step, chain entry format 6's rule):
-/// built and encoded, then its encoding's chunks hashed into the inputs archive's manifest a unit at a time, then copied
+/// built a unit at a time (A-920 8a: each copied tree's keys gathered, each of their keys read, then the rest whole,
+/// [`slates_merge::engine::Green::checkpoint_unit`]; built whole at its begin, 52.5 ms of one checkpoint turn, debug,
+/// for a green holding two copied trees of 9,000 files), encoded, then its encoding's chunks hashed into the inputs archive's manifest a unit at a time, then copied
 /// into the store's stage of that manifest a unit at a time, then the stage completed, the shard published and the
 /// checkpoint recorded by name ([`Op::GreenCheckpointed`]). Owned by the step or the task taking it, so dropping it
 /// mid-way leaves nothing but its stage, which the next checkpoint's stage replaces and recovery gives back
@@ -438,10 +566,10 @@ pub(crate) struct CheckpointHold {
   green: DbVolumeId,
   /// The version the checkpoint is the green's state at: its checkpoint floor when it was built.
   version: u64,
-  /// Cooperative encoder streaming the green's carried files directly into `encoding` a copy slice
-  /// at a time (`None` once encoding is complete).
-  encoder: Option<slates_merge::engine::CheckpointEncoder>,
-  /// The checkpoint's encoding (`slates_merge::checkpoint`), populated once `encoder` finishes.
+  /// What is left to make before the encoding is hashed: copied-tree building and encoding (A-920 8a), or sliced
+  /// file streaming directly into `encoding` (A-892); none once encoded.
+  making: Option<Making>,
+  /// The checkpoint's encoding (`slates_merge::checkpoint`), once made.
   encoding: Vec<u8>,
   /// The manifest's extents hashed so far, one a chunk in order.
   extents: Vec<slates_archive::manifest::Extent>,
@@ -451,6 +579,18 @@ pub(crate) struct CheckpointHold {
   staging: Option<[u8; 32]>,
   /// The chunks copied into the stage so far.
   staged: usize,
+}
+
+/// What a [`CheckpointHold`] makes before its encoding is hashed (A-920 8a, A-892).
+enum Making {
+  /// The checkpoint being built a copied key at a time (A-920 8a), and the head and its identity read when it began
+  /// (A-257), which it records.
+  Building(Box<slates_merge::engine::CheckpointBuild>, (u64, [u8; 32])),
+  /// The checkpoint built, to be encoded in a unit of its own.
+  Encoding(Box<slates_merge::checkpoint::Checkpoint>),
+  /// Cooperative encoder streaming carried file bytes directly into `encoding` a copy slice at a time (A-892),
+  /// used when no copied trees need sliced key walking.
+  Streaming(Box<slates_merge::engine::CheckpointEncoder>),
 }
 
 /// What a step of a [`CheckpointHold`] left.
@@ -463,9 +603,10 @@ pub(crate) enum Held {
 }
 
 impl CheckpointHold {
-  /// Begins cooperatively encoding `green`'s checkpoint at its checkpoint floor when the doubling
-  /// rule takes one now (always, with [`Doubling::Now`]): collects metadata only (zero file-byte
-  /// clone) so even a 1 GiB green begins in O(files) without stalling its shard.
+  /// Begins cooperatively building/encoding `green`'s checkpoint at its checkpoint floor when the doubling
+  /// rule takes one now (always, with [`Doubling::Now`]): uses sliced copied-tree building (A-920 8a) when
+  /// the green holds grafted copies, or sliced file streaming (`CheckpointEncoder`, A-892) otherwise so even
+  /// a 1 GiB green begins without cloning file bytes.
   pub(crate) fn begin(
     state: &mut ShardState,
     green: DbVolumeId,
@@ -477,9 +618,15 @@ impl CheckpointHold {
     }
     let floor = inputs.floor;
     // The head's identity beside it (A-257): the amortized rule above bounds how often this reads the identity.
-    let Some(encoder) = state.greens.get_mut(&green).and_then(|mut engine| {
-      let head_check = Some((engine.head(), engine.head_identity()));
-      engine.begin_checkpoint_encode(floor, head_check)
+    let Some(making) = state.greens.get_mut(&green).and_then(|mut engine| {
+      let head_check = (engine.head(), engine.head_identity());
+      if engine.copies_grafted() > 0 {
+        let build = engine.checkpoint_begin(floor)?;
+        Some(Making::Building(Box::new(build), head_check))
+      } else {
+        let encoder = engine.begin_checkpoint_encode(floor, Some(head_check))?;
+        Some(Making::Streaming(Box::new(encoder)))
+      }
     }) else {
       state.count(CHECKPOINT_UNAVAILABLE, 1);
       return None;
@@ -487,7 +634,7 @@ impl CheckpointHold {
     Some(CheckpointHold {
       green,
       version: floor,
-      encoder: Some(encoder),
+      making: Some(making),
       encoding: Vec::new(),
       extents: Vec::new(),
       hashed: 0,
@@ -512,20 +659,28 @@ impl CheckpointHold {
         env.quantum_ns = budget_ns.max(env.quantum_ns);
         let mut costs = state.merge.checkpoint_costs;
         let mut step = slates_pace::Step::begin(env, (env.clock)());
+        let mut taken = 0u32;
         let held = loop {
-          let kind = if self.encoder.is_some() {
-            CHUNK_ENCODED
-          } else if self.staging.is_some() {
-            CHUNK_STAGED
-          } else {
-            CHUNK_HASHED
+          let kind = match (&self.making, self.staging.is_some()) {
+            (Some(Making::Streaming(_)), _) => CHUNK_ENCODED,
+            (Some(_), _) => CHECKPOINT_KEY,
+            (None, true) => CHUNK_STAGED,
+            (None, false) => CHUNK_HASHED,
           };
-          if !step.more(kind, &mut costs) {
+          // A whole part of the build begins a step, never ends one past its quantum (A-920 piece 2c's rule).
+          let part_after_units = taken > 0 && self.next_is_part();
+          let spent = part_after_units
+            || match hold_units_a_step() {
+              Some(units) => taken >= units,
+              None => !step.more(kind, &mut costs),
+            };
+          if spent {
             break Held::More;
           }
           if self.unit(state) == Held::Ended {
             break Held::Ended;
           }
+          taken = taken.saturating_add(1);
         };
         step.close((env.clock)(), &mut costs);
         state.merge.checkpoint_costs = costs;
@@ -542,12 +697,51 @@ impl CheckpointHold {
     held
   }
 
-  /// Advances the cooperative checkpoint encoder by one copy slice; returns `Held::Ended` if the
+  /// Whether the next unit is a whole part: a copied tree's keys gathered, the build's rest, or the encoding.
+  fn next_is_part(&self) -> bool {
+    match &self.making {
+      Some(Making::Building(build, _)) => build.next_is_part(),
+      Some(Making::Encoding(_)) => true,
+      Some(Making::Streaming(_)) | None => false,
+    }
+  }
+
+  /// Advances one unit of a copied-tree checkpoint build (A-920 8a).
+  fn build_unit(
+    &mut self,
+    state: &mut ShardState,
+    mut build: Box<slates_merge::engine::CheckpointBuild>,
+    head_check: (u64, [u8; 32]),
+  ) -> Held {
+    state.count(CHECKPOINT_BUILD_UNITS, 1);
+    let step = state
+      .greens
+      .get(&self.green)
+      .and_then(|engine| engine.checkpoint_unit(&mut build));
+    match step {
+      Some(slates_merge::engine::CheckpointStep::More) => {
+        self.making = Some(Making::Building(build, head_check));
+        Held::More
+      }
+      Some(slates_merge::engine::CheckpointStep::Built(mut checkpoint)) => {
+        checkpoint.head_check = Some(head_check);
+        self.making = Some(Making::Encoding(checkpoint));
+        Held::More
+      }
+      None => {
+        state.count(CHECKPOINT_UNAVAILABLE, 1);
+        Held::Ended
+      }
+    }
+  }
+
+  /// Advances the cooperative checkpoint encoder by one copy slice (A-892); returns `Held::Ended` if the
   /// green disappeared or folded past `self.version`.
-  fn encode_unit(&mut self, state: &mut ShardState) -> Held {
-    let Some(mut encoder) = self.encoder.take() else {
-      return Held::More;
-    };
+  fn encode_unit(
+    &mut self,
+    state: &mut ShardState,
+    mut encoder: Box<slates_merge::engine::CheckpointEncoder>,
+  ) -> Held {
     let slice = state
       .config
       .copy_slice_bytes_within(state.config.step_quantum_ns())
@@ -562,7 +756,7 @@ impl CheckpointHold {
         Held::More
       }
       Some(false) => {
-        self.encoder = Some(encoder);
+        self.making = Some(Making::Streaming(encoder));
         Held::More
       }
       None => {
@@ -572,11 +766,25 @@ impl CheckpointHold {
     }
   }
 
-  /// One unit: an encode slice, a chunk hashed, the stage opened once every chunk is, a chunk staged, or the stage completed and the
-  /// checkpoint recorded.
+  /// One unit of the checkpoint's making (A-920 8a, A-892): a unit of its copied-tree build, its encoding once built,
+  /// or one copy slice of its streamed encoding. Unavailable part-way (its floor folded past, a push owed), counted
+  /// and ended.
+  fn making_unit(&mut self, state: &mut ShardState, making: Making) -> Held {
+    match making {
+      Making::Building(build, head_check) => self.build_unit(state, build, head_check),
+      Making::Encoding(checkpoint) => {
+        self.encoding = checkpoint.into_encoded();
+        Held::More
+      }
+      Making::Streaming(encoder) => self.encode_unit(state, encoder),
+    }
+  }
+
+  /// One unit: a unit of the checkpoint's making, a chunk hashed, the stage opened once every chunk is, a chunk staged,
+  /// or the stage completed and the checkpoint recorded.
   fn unit(&mut self, state: &mut ShardState) -> Held {
-    if self.encoder.is_some() {
-      return self.encode_unit(state);
+    if let Some(making) = self.making.take() {
+      return self.making_unit(state, making);
     }
     let object = checkpoint_object(self.green);
     let Some(manifest) = self.staging else {
@@ -777,11 +985,37 @@ pub(crate) fn release_unnamed_checkpoints(state: &mut ShardState, green: DbVolum
 pub(crate) const CHECKPOINT_IN_TURNS: &str = "merge.checkpoint.in_turns";
 /// Counter: the longest a checkpoint in turns took from its first step to its record, nanoseconds (A-579).
 pub(crate) const CHECKPOINT_IN_TURNS_LONGEST_NS: &str = "merge.checkpoint.in_turns_longest_ns";
+
+/// Counter: a checkpoint whose first fold and hold steps ran in its caller's step ([`checkpoint_green`]), not its task's
+/// turns ([`checkpoint_green_in_turns`]): none from an import's landing (A-920's checkpoint piece). Format: a counter name
+/// in the daemon's status report.
+pub(crate) const CHECKPOINT_BEGUN_INLINE: &str = "merge.checkpoint.begun_inline";
 /// Counter: the paced steps that folded a checkpoint's identity backlog (A-579).
 pub(crate) const CHECKPOINT_IDENTITY_STEPS: &str = "merge.checkpoint.identity_steps";
 /// Counter: the steps that held a checkpoint's encoding in the content store (A-579's last step), the non-vacuity count
 /// of [`CheckpointHold::step`]: more than one for a checkpoint is the hold spread over turns.
 pub(crate) const CHECKPOINT_HOLD_STEPS: &str = "merge.checkpoint.hold_steps";
+
+/// How many units a checkpoint hold's paced step takes where a test pins it (`HOLD_UNITS_A_STEP`); none in the
+/// product, where the step's quantum decides (`slates_pace::Step::more`).
+fn hold_units_a_step() -> Option<u32> {
+  #[cfg(test)]
+  {
+    HOLD_UNITS_A_STEP.with(std::cell::Cell::get)
+  }
+  #[cfg(not(test))]
+  {
+    None
+  }
+}
+
+#[cfg(test)]
+std::thread_local! {
+  /// Test support: every checkpoint hold step on this shard takes exactly this many units, as a step whose quantum
+  /// holds that many would: budget alone, through the hold's own units, so a test states the hold's rule for a quantum
+  /// it chooses instead of the one the machine learned (main's order of 2026-11-25).
+  pub(crate) static HOLD_UNITS_A_STEP: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
 /// Counter: the longest step that held a checkpoint's encoding, nanoseconds (A-579's last step).
 pub(crate) const CHECKPOINT_HOLD_LONGEST_STEP_NS: &str = "merge.checkpoint.hold_longest_step_ns";
 /// Counter: a checkpoint's hold whose stage gave way to another checkpoint's, or whose green went (A-579).
@@ -893,6 +1127,11 @@ pub(crate) fn settle_checkpoints(state: &mut ShardState) {
   }
 }
 
+/// Counter: a unit of a checkpoint's build ([`CheckpointHold`], A-920 8a): a copied tree's keys gathered, one of its
+/// keys read, or the rest made; many a checkpoint of a green holding a wide copy shows its build was taken a unit at a
+/// time, never whole at its begin. Format: a counter name in the daemon's status report.
+pub(crate) const CHECKPOINT_BUILD_UNITS: &str = "merge.checkpoint.build_units";
+
 /// Counter: a green's chain checkpointed (W3), the non-vacuity count of [`checkpoint_green`].
 pub(crate) const CHECKPOINT_TAKEN: &str = "merge.checkpoint.taken";
 /// Counter: a checkpoint the engine could not take at the floor (its histories folded past it); the chain stays
@@ -912,6 +1151,7 @@ pub(crate) fn with_work_base<R>(
   let lent = state.greens.get(&work.green);
   read(crate::work_files::Base {
     green: lent.as_deref(),
+    green_id: Some(work.green),
     fetched: state.work_home.fetched.as_ref(),
     version: work.base_version,
     entries: Some(&work.entries),
@@ -1116,11 +1356,7 @@ pub(crate) fn merge_role(state: &ShardState, volume: DbVolumeId) -> Option<Merge
 pub(crate) fn find_record(state: &ShardState, volume: VolumeId) -> Result<VolumeRecord, Refusal> {
   // A volume recovery could not rebuild answers why to every verb that reads its record alone, a share among them, as
   // `verbs::find` does for the rest (GAPS, 2026-11-08); only its destroy is served (`verbs::destroy_unrecovered`).
-  if let Some(cause) = state.unrecovered.get(&to_db_volume(volume)) {
-    return Err(Refusal::NotRecovered {
-      cause: cause.clone(),
-    });
-  }
+  state.recovered(to_db_volume(volume))?;
   let record = state
     .db
     .partition()
@@ -1794,7 +2030,12 @@ fn read_green_range(
   let plane = crate::vcs_store::named_objects::plane(&state.vcs_stores, &state.store.content);
   match engine.content_page_at(path, version, range) {
     Some((page, total)) => {
-      match crate::vcs_store::named_objects::page_of(path, page, range, plane.as_ref()) {
+      match crate::vcs_store::named_objects::page_of(
+        (path, Some((green, version))),
+        page,
+        range,
+        plane.as_ref(),
+      ) {
         Ok(bytes) => ReplyBody::ReadPage {
           bytes: bytes.into_owned(),
           total,
@@ -2115,9 +2356,7 @@ use std::collections::BTreeSet;
 use slates_archive::Archive;
 use slates_cluster::content::{chunk_requests, offer_request, raw_chunk_request};
 use slates_cluster::{ClusterError, CommitBudget, commit_record_sent_as};
-use slates_db::register::{
-  Acceptor, Configuration, HostEpoch, HostId, ObjectId, Placement, Quorum, Record,
-};
+use slates_db::register::{Configuration, HostEpoch, HostId, ObjectId, Placement, Quorum, Record};
 use slates_merge::engine::{Green, Increment, Outcome};
 use slates_wire::Wire;
 
@@ -2168,6 +2407,14 @@ pub(crate) const RECOMPUTE_MISMATCH: &str = "merge.recompute_mismatch";
 /// version 0 for a green it already replicates differently); the owner re-ships in order.
 /// Format: a refusal name in the daemon's status report.
 pub(crate) const OUT_OF_ORDER: &str = "merge.out_of_order";
+/// Counted on a holder for each merge record it answered behind (A-918, `ContentMessage::Behind`): a version past what
+/// its replica holds that its own ledger cannot bring it to. Format: a counter name.
+pub(crate) const BEHIND_ANSWERED: &str = "merge.behind.answered";
+/// Counter: a read of a green's chain a holder behind it wanted from its cohort (A-918 B, [`read_chain`]). Format: a
+/// counter name in the daemon's status report.
+pub(crate) const CHAIN_READ: &str = "merge.behind.chain_read";
+/// Counted on an owner for each behind answer a target gave a pending version's record (A-918). Format: a counter name.
+pub(crate) const BEHIND_HEARD: &str = "merge.behind.heard";
 /// Counted on a holder whose held inputs did not decode as an increment or origin (a corrupt hold).
 /// Format: a refusal name in the daemon's status report.
 pub(crate) const INPUTS_UNDECODABLE: &str = "merge.inputs_undecodable";
@@ -2286,13 +2533,40 @@ const CORRUPTION_MASK: u8 = 0xff;
 /// Counted each pass a version's record waits for its submitting work's catalog record to commit (A-255).
 /// Format: a refusal name in the daemon's status report.
 pub(crate) const RECORD_AWAITS_WORK_CATALOG: &str = "merge.record.awaits_work_catalog";
+
+/// Counter: a version's record shipment with no session free to any of its targets this pass, so none was sent.
+/// Format: a counter name in the daemon's status report.
+pub(crate) const RECORD_SHIP_NO_SESSION: &str = "merge.record.ship_no_session";
+
+/// Counter: a merge record a holder answered nothing for, its green refused on this holder for good (a recomputation
+/// mismatch, D-27). Format: a counter name in the daemon's status report.
+pub(crate) const RECORD_GREEN_REFUSED: &str = "merge.record.green_refused";
+
+/// Counter: a merge record a holder answered nothing for, having no standing to judge it from (`record_standing`).
+/// Format: a counter name in the daemon's status report.
+pub(crate) const RECORD_NO_STANDING: &str = "merge.record.no_standing";
+
+/// Counter: a version's record shipments sent to their targets. Format: a counter name in the daemon's status report.
+pub(crate) const RECORD_SHIPPED: &str = "merge.record.shipped";
+
+/// Counter: the acknowledgements a version's record shipments gathered, the owner's own among them. Format: a counter name
+/// in the daemon's status report.
+pub(crate) const RECORD_SHIP_ACKS: &str = "merge.record.ship_acks";
+
+/// Counter: a pass over a green with versions pending that shipped none of them because the green's catalog register is
+/// not committed (AUD-29-17). Format: a counter name in the daemon's status report.
+pub(crate) const GREEN_AWAITS_CATALOG: &str = "merge.green.awaits_catalog";
+
+/// Counter: a pass over a green with versions pending that shipped none of them because its version 0's inputs are not
+/// made yet (A-286). Format: a counter name in the daemon's status report.
+pub(crate) const GREEN_AWAITS_ORIGIN: &str = "merge.green.awaits_origin";
 /// Format: a merge record's magic, "GMRC" little-endian, after the register's class byte: an unversioned record an
 /// earlier layout wrote begins with its version number, whose low word is the magic only at version 1,129,467,207.
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"GMRC");
 /// Format: a merge record's format version (A-255: 1 is the first versioned format, with the submit's completion key; 2
 /// carries the submitting work beside the key, A-288; 3 carries the owner's fold floor, A-385; 4 its committed floor,
-/// A-404); a decoder refuses any other.
-const RECORD_VERSION: u32 = 4;
+/// A-404; 5 the green's lineage, A-932); a decoder refuses any other.
+const RECORD_VERSION: u32 = 5;
 /// Format: a merge record's magic and its version are each a little-endian `u32`.
 const RECORD_WORD_BYTES: usize = size_of::<u32>();
 /// Format: the magic and version before a merge record's value.
@@ -2348,6 +2622,13 @@ pub struct MergeRecordValue {
   /// version, so every version up to it is placed at `f + 1` and no live reader names one. A holder keeps a durable
   /// checkpoint of its replica there (`checkpoint_replica`). 0 for version 0. Appended.
   pub checkpoint_floor: u64,
+  /// The repository whose lineage the green was a member of when its owner made this record, as the owner's catalog
+  /// records its join (A-932); `None` for a green standing alone. A holder makes version 0 by it
+  /// ([`make_origin_replica`], `crate::merge_origin` on a rebuild): a green standing alone at once, a member by its
+  /// membership once the names log's join is held here. Until A-932 a holder took a family id for a member, and every
+  /// green made alone has been a family of its own since A-636 part 2b-2, so it waited for a join that never comes.
+  /// The id cannot tell the two apart: a green made alone may be adopted as a repository's root later. Appended.
+  pub lineage: Option<slates_db::catalog::RepositoryId>,
 }
 
 /// A submit's completion key as a merge record carries it ([`MergeRecordValue::completion`]): the client's host, the
@@ -2537,9 +2818,30 @@ pub struct PendingGreen {
 }
 
 impl PendingGreen {
-  /// The versions whose records are not yet placed, oldest first: what a refused push barrier names.
-  pub(crate) fn versions(&self) -> Vec<u64> {
-    self.records.keys().copied().collect()
+  /// What each pending version waits for, for a refused push barrier's log (A-918): its record's candidates,
+  /// acknowledgements and joint cohorts, its inputs' acknowledgements, the targets still lacking inputs or building a
+  /// replica, and the holders still owed each version. Text, for the log alone, on the refusal's cold path; bounded by
+  /// the pending versions times the members.
+  pub(crate) fn waits(&self) -> String {
+    let versions: Vec<String> = self
+      .records
+      .iter()
+      .map(|(version, pending)| {
+        format!(
+          "v{version}: record candidates {:?} acked {:?} joint {:?}; inputs acked {:?}; lacking {:?}; building {:?}; \
+           behind {:?}; shipments {}",
+          pending.record.candidates,
+          pending.record.acked,
+          pending.record.joint,
+          pending.inputs.acked,
+          pending.lacking.keys().collect::<Vec<_>>(),
+          pending.building,
+          pending.behind,
+          pending.shipments,
+        )
+      })
+      .collect();
+    format!("{versions:?} owed {:?}", self.owed)
   }
 
   /// The oldest version whose record is not yet placed, if any: its inputs are read from the chain until it is.
@@ -2652,6 +2954,10 @@ pub struct PendingMergeRecord {
   /// (`ContentMessage::ReplicaBuilding`, A-813's limit): the latest alone, so it holds one word a target; a push's
   /// barrier reads it rising as progress ([`replica_builds_done`]).
   pub building: BTreeMap<HostId, u64>,
+  /// Each target that answered it is behind the record (`ContentMessage::Behind`, A-918), with the newest version its
+  /// replica holds, `None` for none of the green: the latest answer alone, so it holds one entry a target. Bounded by
+  /// the candidates; a target leaves once it acknowledges.
+  pub behind: BTreeMap<HostId, Option<u64>>,
   /// When it was enqueued, on the host's monotonic clock: what [`SUBMIT_PLACE`] times its placement from.
   pub enqueued_ns: u64,
   /// The shipments that carried its inputs so far ([`SUBMIT_SHIPMENTS`]): inputs larger than one shipment's bound
@@ -2959,6 +3265,170 @@ pub(crate) fn hold_increment(
   }
 }
 
+/// [`hold_increment`] taken a unit at a time (A-920 6b: 23.6 ms whole for an import's revision of 9,000 files, debug, one
+/// step of its landing's entry): the encoding's chunks hashed into the inputs archive's manifest a copy slice a unit
+/// (A-920 7c: a chunk a unit, up to 1 MiB, was 10.4 ms of one step, debug), then its
+/// stage opened in the content store under the green's object, the chunks copied in a chunk a unit
+/// (`stage_lent_piece`, `hold_lent`'s piece at a time), and the stage completed. The same identity, charges and
+/// refusals as [`hold_increment`]; dropped part-way, it leaves only its stage, which the next hold of the green's object
+/// gives way to.
+///
+pub(crate) struct IncrementHold {
+  /// The green.
+  green: DbVolumeId,
+  /// The version whose inputs it holds.
+  version: u64,
+  /// The manifest's extents hashed so far, one a chunk in order.
+  extents: Vec<slates_archive::manifest::Extent>,
+  /// The encoding's bytes hashed so far.
+  hashed: usize,
+  /// Where the chunk being hashed begins in the encoding.
+  chunk_start: usize,
+  /// The chunk being hashed, its bytes from [`IncrementHold::chunk_start`] to [`IncrementHold::hashed`] so far.
+  chunk_hasher: blake3::Hasher,
+  /// The manifest's identity once its stage is open, and whether the store held it only from this hold.
+  staging: Option<([u8; 32], bool)>,
+  /// The chunks copied into the stage so far.
+  staged: usize,
+}
+
+impl IncrementHold {
+  /// A hold of `green`'s `version`'s increment, begun.
+  pub(crate) fn begin(green: DbVolumeId, version: u64) -> IncrementHold {
+    IncrementHold {
+      green,
+      version,
+      extents: Vec::new(),
+      hashed: 0,
+      chunk_start: 0,
+      chunk_hasher: blake3::Hasher::new(),
+      staging: None,
+      staged: 0,
+    }
+  }
+
+  /// One unit of the hold of `increment`, the encoding, its chunks hashed `slice` bytes a unit (the caller's copy slice,
+  /// `DaemonConfig::copy_slice_bytes`, so a test chooses it): none while units are left; once it ends,
+  /// [`hold_increment`]'s answer.
+  pub(crate) fn unit(
+    &mut self,
+    state: &mut ShardState,
+    (increment, slice): (&[u8], usize),
+  ) -> Option<Result<HeldIncrement, Refusal>> {
+    let object = ObjectId(self.green.bytes);
+    let Some((manifest, fresh)) = self.staging else {
+      let chunk = crate::merge_origin::inputs_chunk_bytes().max(1);
+      let chunk_end = self.chunk_start.saturating_add(chunk).min(increment.len());
+      if self.hashed < chunk_end {
+        // A slice of the chunk hashed a unit; its extent named once the chunk's last slice is.
+        let end = self.hashed.saturating_add(slice.max(1)).min(chunk_end);
+        if let Some(piece) = increment.get(self.hashed..end) {
+          self.chunk_hasher.update(piece);
+        }
+        self.hashed = end;
+        if end == chunk_end {
+          let offset = u64::try_from(self.chunk_start).unwrap_or(u64::MAX);
+          let identity = *self.chunk_hasher.finalize().as_bytes();
+          self.extents.push(crate::merge_origin::inputs_extent_hashed(
+            offset,
+            chunk_end.saturating_sub(self.chunk_start),
+            identity,
+          ));
+          self.chunk_hasher.reset();
+          self.chunk_start = chunk_end;
+        }
+        return None;
+      }
+      // The extents cloned, as a checkpoint's hold does: one a chunk of the encoding, so few.
+      let archive = crate::merge_origin::inputs_manifest_archive_of(
+        self.extents.clone(),
+        u64::try_from(increment.len()).unwrap_or(u64::MAX),
+        0,
+        archive_page(state),
+      );
+      let identity = archive.manifest_identity();
+      let opened = state.held_content.stage_fetched(
+        &mut crate::content_holder::hold_space(&mut state.store),
+        object,
+        slates_cluster::content::Placed {
+          sequence: self.version,
+        },
+        &archive,
+      );
+      return match opened {
+        // Held already (the same increment held for this version before): nothing to copy, and nothing of it this
+        // hold's to give back.
+        Ok(None) => Some(Ok(held_increment(
+          state,
+          (identity, increment.len()),
+          false,
+        ))),
+        Ok(Some(_)) => {
+          self.staging = Some((identity, true));
+          None
+        }
+        Err(refused) => Some(Err(held_refusal(refused))),
+      };
+    };
+    let Some(extent) = self.extents.get(self.staged) else {
+      let completed = state.held_content.complete_stage(
+        &mut crate::content_holder::hold_space(&mut state.store),
+        object,
+      );
+      return Some(
+        completed
+          .map(|_| held_increment(state, (manifest, increment.len()), fresh))
+          .map_err(held_refusal),
+      );
+    };
+    let start = usize::try_from(extent.offset).unwrap_or(usize::MAX);
+    let end = usize::try_from(extent.len).map_or(usize::MAX, |len| start.saturating_add(len));
+    let staged = match increment.get(start..end) {
+      Some(piece) => state.held_content.stage_lent_piece(
+        &mut crate::content_holder::hold_space(&mut state.store),
+        object,
+        &manifest,
+        extent.chunk,
+        piece,
+      ),
+      None => Err(slates_cluster::content::ContentRefusal::Unstaged),
+    };
+    match staged {
+      Ok(_) => {
+        self.staged = self.staged.saturating_add(1);
+        None
+      }
+      Err(refused) => Some(Err(held_refusal(refused))),
+    }
+  }
+}
+
+/// A held increment of `identity` and `len` bytes, counted: what its chain entry names.
+fn held_increment(
+  state: &mut ShardState,
+  (identity, len): ([u8; 32], usize),
+  fresh: bool,
+) -> HeldIncrement {
+  state.count(INPUTS_HELD_BY_OWNER, 1);
+  HeldIncrement {
+    inputs: slates_merge::chain_entry::Inputs {
+      identity,
+      len: u64::try_from(len).unwrap_or(u64::MAX),
+    },
+    fresh,
+  }
+}
+
+/// The refusal a hold of an increment answers for the store's: the room's at its capacity, else the content's.
+fn held_refusal(refused: slates_cluster::content::ContentRefusal) -> Refusal {
+  match refused {
+    slates_cluster::content::ContentRefusal::NoCapacity { available, .. } => {
+      Refusal::BudgetExceeded { available }
+    }
+    _ => Refusal::ContentUnavailable,
+  }
+}
+
 /// What placing a version's increment `increment` in its chain entry did (format 7, A-854): nothing held, so nothing to
 /// give back (`fresh` false), named by the identity [`hold_increment`] would have held it under, so its merge record
 /// names its inputs alike whichever way they are kept. Counted.
@@ -3253,6 +3723,14 @@ fn enqueue_record_with(
     .map_or(0, |engine| engine.folded_below());
   // The newest version known committed (A-404): never this one, which waits for its placement.
   let committed = checkpoint_floor(state, green).min(version.saturating_sub(1));
+  // The green's lineage as this owner's catalog records its join (A-932): every version 0 is enqueued once the green's
+  // records, its join among them, are committed.
+  let lineage = state
+    .db
+    .partition()
+    .repositories()
+    .member(green)
+    .map(|member| member.repository);
   let mut value = MergeRecordValue {
     version,
     increment,
@@ -3267,6 +3745,7 @@ fn enqueue_record_with(
     signature,
     folded_below,
     checkpoint_floor: committed,
+    lineage,
   };
   // Version 0 of a green over a base names its origin as its inputs: made a share at a time, and the record enqueued
   // once they are (A-286), never walked, encoded and archived in this poll.
@@ -3344,6 +3823,7 @@ pub(crate) fn insert_pending(
       work,
       lacking: BTreeMap::new(),
       building: BTreeMap::new(),
+      behind: BTreeMap::new(),
       enqueued_ns: slates_machine::clock::monotonic_ns(),
       shipments: 0,
       inputs_manifest: None,
@@ -3586,11 +4066,13 @@ pub(crate) fn next_merge_work(
     // The green's catalog register first (AUD-29-17): a successor that adopted a merge record and no catalog could
     // not say who may use the green, so no record ships before the catalog's current version is committed.
     if !crate::fleet::catalog_committed(state, DbVolumeId { bytes: object.0 }, local) {
+      state.count(GREEN_AWAITS_CATALOG, 1);
       continue;
     }
     // Nothing of a green ships while its version 0's inputs are not made (A-286): a holder takes its records in
     // version order, so a later one shipped first would only be refused.
     if crate::merge_origin::inputs_pending(state, object) {
+      state.count(GREEN_AWAITS_ORIGIN, 1);
       continue;
     }
     let placement = config.place(object);
@@ -4047,7 +4529,6 @@ pub(crate) async fn run_merge_period(
   shard: u16,
   local: HostId,
   budget: CommitBudget,
-  owner_acceptor: &mut Acceptor,
   in_flight: &mut Vec<Dispatch>,
 ) {
   // The coordinator period this pass runs in, read on the control shard, where the coordinator counts them.
@@ -4077,7 +4558,6 @@ pub(crate) async fn run_merge_period(
           origin,
           shard,
           local,
-          owner_acceptor,
           (object, version, record, (inputs, manifest)),
           targets,
           shape,
@@ -4087,8 +4567,7 @@ pub(crate) async fn run_merge_period(
         .await
       }
       MergeWork::ShipWorkCatalog(catalog) => {
-        let shipped =
-          crate::fleet::ship_owed_catalog(origin, owner_acceptor, local, &catalog, budget).await;
+        let shipped = crate::fleet::ship_owed_catalog(origin, local, &catalog, budget).await;
         // A placement that came back is recorded on the catalog's owner shard ahead of the next pass's question there,
         // which this wakes, so the version that waited for it ships at once. Only that nudges, as only an event that
         // makes new work does ([`nudge_record_plane`]): a ship that found no session, or that the runtime refused, sent
@@ -4125,7 +4604,6 @@ async fn ship_record(
   origin: u16,
   shard: u16,
   local: HostId,
-  owner_acceptor: &mut Acceptor,
   (object, version, record, (inputs, manifest)): (ObjectId, u64, Record, VersionInputs),
   targets: Vec<HostId>,
   shape: Placement,
@@ -4134,6 +4612,7 @@ async fn ship_record(
 ) -> Option<Dispatch> {
   let holders = take_sessions("fleet.lent_to.ship_record", |host| targets.contains(&host));
   if holders.is_empty() {
+    let _ = crate::state::with_state_counted(|s| s.count(RECORD_SHIP_NO_SESSION, 1));
     return None;
   }
   let taken: Vec<HostId> = holders.iter().map(|(host, _)| *host).collect();
@@ -4146,7 +4625,7 @@ async fn ship_record(
   let committed = commit_record_sent_as(
     MERGE_RECORD_STREAM,
     local,
-    owner_acceptor,
+    crate::fleet::owner_hold(),
     &shape,
     &record,
     encode_shipment(&frames),
@@ -4171,12 +4650,55 @@ async fn ship_record(
   };
   let answers = committed.answers;
   crate::xshard::run_on_counted(origin, shard, move |s| {
+    s.count(RECORD_SHIPPED, 1);
+    if let Some(placement) = placement.as_ref() {
+      s.count(
+        RECORD_SHIP_ACKS,
+        u64::try_from(placement.acked.len()).unwrap_or(u64::MAX),
+      );
+    }
     if let Some(placement) = placement {
       record_merge_acks_in(s, local, object, version, placement, quorum, period);
     }
+    record_behind_answers(s, (object, version), &answers);
     record_inputs_answers(s, (object, version, manifest), answers, carried);
   });
   Some(dispatch)
+}
+
+/// Records each target that answered `version`'s record of `object` behind (A-918, `ContentMessage::Behind`) on its
+/// pending record, counted [`BEHIND_HEARD`], so a refused barrier names it and the catch-up reads it; a target that
+/// acknowledged leaves. A record no longer pending records nothing.
+fn record_behind_answers(
+  state: &mut ShardState,
+  (object, version): (ObjectId, u64),
+  answers: &[(HostId, Vec<u8>)],
+) {
+  let mut heard = 0u64;
+  if let Some(pending) = state
+    .merge
+    .pending
+    .get_mut(&object)
+    .and_then(|pending_green| pending_green.records.get_mut(&version))
+  {
+    pending
+      .behind
+      .retain(|host, _| !pending.record.acked.contains(host));
+    for (host, answer) in answers {
+      if let Ok(slates_cluster::content::ContentMessage::Behind {
+        object: behind,
+        sequence,
+        reached,
+      }) = slates_cluster::content::ContentMessage::decode(answer)
+        && behind == object
+        && sequence == version
+      {
+        pending.behind.insert(*host, reached);
+        heard = heard.saturating_add(1);
+      }
+    }
+  }
+  state.count(BEHIND_HEARD, heard);
 }
 
 /// Records what each target that did not acknowledge `version`'s record answered about its inputs, `manifest` (§4.16
@@ -4379,6 +4901,8 @@ fn record_merge_acks(
   // now — its completion recorded, its reply delivered (§4.16 "Commit"; AUD-11).
   if let Some(placed) = newly_placed {
     resolve_accepted(state, object, placed);
+    // A repository's creation held for its greens' versions may now be answered (A-915).
+    crate::live_ship::resolve_held_creations(state);
   }
 }
 
@@ -4805,11 +5329,19 @@ const ACCEPTANCE_UNDELIVERED: &str = "merge.acceptance_undelivered";
 const RECORD_WITHHELD: &str = "merge.record_withheld";
 
 /// Where a merge record's version stands against this holder's replica of its green (§4.16 "Apply on holders").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecordStanding {
   /// A version the replica already applied: the acceptor re-acknowledges it (idempotent).
   Applied,
   /// The replica's next version, or version 0 of a green this holder has no replica of: it is recomputed here.
   Next,
+  /// Ahead of what this holder holds, which it cannot catch up to from its own ledger (A-918): answered typed
+  /// ([`ContentMessage::Behind`](slates_cluster::content::ContentMessage::Behind)) with the newest version its replica
+  /// holds, `None` for none of the green, so the owner learns it rather than a silence.
+  Behind {
+    /// The newest version this holder's replica holds, `None` for none of the green.
+    reached: Option<u64>,
+  },
 }
 
 /// The standing of `version` of `object`'s merge records on this holder, or `None` when nothing may be acknowledged now:
@@ -4821,26 +5353,86 @@ fn record_standing(
   version: u64,
   sender: HostId,
 ) -> Option<RecordStanding> {
-  let next = match state.merge.replicas.get(&object) {
-    Some(replica) => Some(replica.reached().saturating_add(1)),
+  let reached = state
+    .merge
+    .replicas
+    .lend(&crate::merge_service::replica_key(object))
+    .map(|replica| replica.reached());
+  let next = match reached {
+    Some(reached) => Some(reached.saturating_add(1)),
     // No replica of a green whose records this holder accepted: a warm restart keeps the records and the inputs it held
     // (AUD-29-59), not the engine, which is rebuilt from them a slice at a time (A-313). Before, every later record was
     // refused out of order here, for good.
-    None => match crate::merge_origin::rebuild_replica(state, object) {
-      crate::merge_origin::Rebuild::Installed(head) => Some(head.saturating_add(1)),
-      crate::merge_origin::Rebuild::Later => return None,
-      crate::merge_origin::Rebuild::Nothing => None,
-    },
+    None => {
+      if let RebuildWait::Answered(standing) = rebuild_wait(state, object, sender) {
+        return standing;
+      }
+      match crate::merge_origin::rebuild_replica(state, object) {
+        crate::merge_origin::Rebuild::Installed(head) => Some(head.saturating_add(1)),
+        crate::merge_origin::Rebuild::Later => return None,
+        crate::merge_origin::Rebuild::Nothing => None,
+      }
+    }
   };
   match (next, version) {
     (Some(next), version) if version < next => Some(RecordStanding::Applied),
     (None, 0) => Some(RecordStanding::Next),
     (Some(next), version) if version == next => Some(RecordStanding::Next),
     (Some(next), version) => catch_up(state, object, (next, version), sender),
+    // None of the green held: a candidate a death brought in (A-918), which reads the green's chain from its cohort.
     _ => {
       state.count(OUT_OF_ORDER, 1);
-      None
+      read_chain(state, object, sender, version);
+      Some(RecordStanding::Behind { reached: None })
     }
+  }
+}
+
+/// Whether a holder with no replica of a green rebuilds it now, or answers the record first ([`rebuild_wait`]).
+enum RebuildWait {
+  /// Every record and input the rebuild reads is held, or no record is: the rebuild's own answer stands.
+  Ready,
+  /// Something the rebuild reads is being brought: the record's standing meanwhile.
+  Answered(Option<RecordStanding>),
+}
+
+/// What a holder with `object`'s records and no replica of it waits on before it rebuilds one (A-918 B): ready where it
+/// holds every record and input the rebuild reads (`merge_origin::rebuild_needs`); a record it lacks is read from the
+/// green's cohort ([`read_chain`]) and the version answered behind; inputs it lacks are fetched from `sender`, the
+/// record's owner (`fleet::fetch_ledger_inputs`, as [`catch_up`] does), and nothing acknowledged yet.
+fn rebuild_wait(state: &mut ShardState, object: ObjectId, sender: HostId) -> RebuildWait {
+  let Some(through) = crate::merge_origin::newest_accepted(state, object) else {
+    return RebuildWait::Ready;
+  };
+  match crate::merge_origin::rebuild_needs(state, object, through) {
+    Ok(unheld) if unheld.is_empty() => RebuildWait::Ready,
+    Ok(unheld) => {
+      crate::fleet::fetch_ledger_inputs(state, object, sender, unheld);
+      RebuildWait::Answered(None)
+    }
+    Err(_) => {
+      read_chain(state, object, sender, through.saturating_add(1));
+      RebuildWait::Answered(Some(RecordStanding::Behind { reached: None }))
+    }
+  }
+}
+
+/// Reads the records of `object`'s versions below `version` this holder lacks from the green's cohort, the owner among
+/// them (A-918 B, main 01a20182's ruling B of 2026-11-25: the takeover successor's own read, A-919's): a candidate a
+/// death brought in holds none of the green, and the owner holds no per-version records below its floor, so it cannot
+/// ship the chain itself. Each position read is held in this holder's acceptor in order, under the start rule
+/// (`ledger_read`); the owner's next shipment then finds the records and rebuilds the replica from them. Counted
+/// [`CHAIN_READ`] where a read is wanted.
+fn read_chain(state: &mut ShardState, object: ObjectId, sender: HostId, version: u64) {
+  let Some(through) = version.checked_sub(1) else {
+    return;
+  };
+  let held = crate::merge_origin::chained_through(state, object, through);
+  if held.is_some_and(|held| held >= through) {
+    return;
+  }
+  if crate::ledger_read::want_chain(state, (object, sender), held, through) {
+    state.count(CHAIN_READ, 1);
   }
 }
 
@@ -4852,21 +5444,24 @@ fn record_standing(
 /// from this holder's own ledger: with their inputs held, the replica is advanced through the version before and the
 /// record served as its next; with an input not held, it is fetched by identity from `sender`, the record's owner, which
 /// holds every version's inputs while its records name them (A-244), and the record waits for the owner's next
-/// shipment. A version between whose record this holder lacks is out of order, as before.
+/// shipment. A version between whose record this holder lacks is out of order, and answered behind (A-918), typed.
 fn catch_up(
   state: &mut ShardState,
   object: ObjectId,
   (next, version): (u64, u64),
   sender: HostId,
 ) -> Option<RecordStanding> {
+  let reached = next.checked_sub(1);
   let Some(through) = version.checked_sub(1) else {
     state.count(OUT_OF_ORDER, 1);
-    return None;
+    return Some(RecordStanding::Behind { reached });
   };
   match crate::merge_origin::ledger_unheld(state, object, (next, through)) {
+    // A version between whose record this holder lacks (A-918: answered typed), read from the green's cohort (A-918 B).
     Err(_) => {
       state.count(OUT_OF_ORDER, 1);
-      None
+      read_chain(state, object, sender, version);
+      Some(RecordStanding::Behind { reached })
     }
     Ok(unheld) if !unheld.is_empty() => {
       crate::fleet::fetch_ledger_inputs(state, object, sender, unheld);
@@ -4888,7 +5483,41 @@ fn replaces_held_value(state: &ShardState, record: &Record) -> bool {
     .holder_records
     .get(&record.object)
     .and_then(|acceptor| acceptor.value_at(record.object, record.sequence))
-    .is_some_and(|held| held != record.value.as_slice())
+    .is_some_and(|held| replaces(held, &record.value))
+}
+
+/// Whether `sent` replaces `held` at one position: a different value, and not the same version's record re-derived with
+/// other floors ([`joined_floors`]), which joins it instead of replacing it.
+pub(crate) fn replaces(held: &[u8], sent: &[u8]) -> bool {
+  held != sent && joined_floors(held, sent).is_none()
+}
+
+/// Joins two merge records of one version that differ only in the owner's own state when each was made (A-921's second
+/// mode (2), main 01a20182's ruling of 2026-11-27; `slates_db::register::Acceptor::accept_merged`): its checkpoint floor
+/// and its fold floor, each the newest the owner knew then, which a holder already takes monotonically
+/// ([`checkpoint_replica`] keeps a checkpoint below a held one, [`fold_replica`] folds no lower), so each is joined by its
+/// greater. An owner restarted warm re-derives a pending version's record from its replay, and knows no committed floor
+/// yet: its v2 shipped with floor 0 where the holder held floor 1, refused `ConflictingPosition` for good, so the version
+/// never placed and every push stayed refused. Every other field is the version's own content (increment, base, inputs,
+/// head identity, evidence, completion, signature) or its catalog's facts, compared whole: `None` where any differs, or
+/// where either is no merge record, another proposal.
+pub(crate) fn joined_floors(held: &[u8], sent: &[u8]) -> Option<Vec<u8>> {
+  let held = MergeRecordValue::from_record_bytes(held)?;
+  let sent = MergeRecordValue::from_record_bytes(sent)?;
+  let content = |value: &MergeRecordValue| MergeRecordValue {
+    checkpoint_floor: 0,
+    folded_below: 0,
+    ..value.clone()
+  };
+  if content(&held) != content(&sent) {
+    return None;
+  }
+  let joined = MergeRecordValue {
+    checkpoint_floor: held.checkpoint_floor.max(sent.checkpoint_floor),
+    folded_below: held.folded_below.max(sent.folded_below),
+    ..held
+  };
+  Some(joined.to_record_bytes())
 }
 
 /// Holds `record`, a green's merge record, in this holder's register before its inputs and its recomputation when it
@@ -4932,10 +5561,12 @@ pub(crate) fn accept_merge_record(
   record: &Record,
 ) -> Vec<u8> {
   if let Err(error) = crate::fleet::check_held_record(state, local, peer_host, record) {
+    crate::fleet::count_record_refusal(state, record, &error);
     return slates_db::register::encode_refusal(&error);
   }
   let object = record.object;
   if state.merge.refused.contains(&object) {
+    state.count(RECORD_GREEN_REFUSED, 1);
     return Vec::new();
   }
   if state.merge.fault.refuse_records {
@@ -4958,12 +5589,24 @@ pub(crate) fn accept_merge_record(
   // it replaces; the record is then served as the replica's next version (A-373).
   hold_replacing_record(state, local, peer_host, record);
   match record_standing(state, object, value.version, peer_host) {
-    None => return Vec::new(),
+    None => {
+      state.count(RECORD_NO_STANDING, 1);
+      return Vec::new();
+    }
     // A version this replica already applied: re-acknowledge from the acceptor (idempotent).
     Some(RecordStanding::Applied) => {
       return crate::fleet::accept_held_record(state, local, peer_host, record);
     }
     Some(RecordStanding::Next) => {}
+    Some(RecordStanding::Behind { reached }) => {
+      state.count(BEHIND_ANSWERED, 1);
+      return slates_cluster::content::ContentMessage::Behind {
+        object,
+        sequence: value.version,
+        reached,
+      }
+      .encode();
+    }
   }
   // Version 0 of a green over a base: its replica is seeded from the origin a share at a time (A-286).
   if value.version == 0
@@ -4998,7 +5641,10 @@ pub(crate) fn accept_merge_record(
       state.count(reason, 1);
       if reason == RECOMPUTE_MISMATCH {
         state.merge.refused.insert(object);
-        state.merge.replicas.remove(&object);
+        state
+          .merge
+          .replicas
+          .drop_any(&crate::merge_service::replica_key(object));
         slates_machine::log_line!(
           "slates-server: merge record for green {} version {} from {:?}: the recomputed identity does not match the record; the green is refused on this holder",
           hex(&object.0),
@@ -5088,23 +5734,29 @@ pub(crate) fn inputs_held(state: &ShardState, local: HostId, record: &Record) ->
 }
 
 /// Recomputes `value.version` into this holder's replica of `object` from `inputs` and compares the
-/// head identity with the record's. Version 0 here is a scratch green's, an empty replica (a green over a base seeds
-/// its version 0 from the origin a share at a time, `crate::merge_origin::seed_version_zero`, A-286); a later
-/// version submits the increment, which must accept as exactly that version. `Err` names the
-/// counter for the reason.
+/// head identity with the record's. Version 0 is made as its owner made the green ([`make_origin_replica`], A-908): a
+/// lineage's root founds the lineage, a branch is branched from its source's replica, a green of no repository is an
+/// empty replica (a green over a base seeds its version 0 from the origin a share at a time,
+/// `crate::merge_origin::seed_version_zero`, A-286); a later version submits the increment, which must accept as exactly
+/// that version. The replica is taken out for the step and put back ([`crate::greens::Greens::take_any`]), so a
+/// lineage's member is judged with its lineage's arenas. `Err` names the counter for the reason.
 fn recompute(
   state: &mut ShardState,
   object: ObjectId,
   value: &MergeRecordValue,
   inputs: Option<&[u8]>,
 ) -> Result<(), &'static str> {
-  let mut replica = if value.version == 0 {
-    Green::new()
-  } else {
+  let key = crate::merge_service::replica_key(object);
+  let made = value.version == 0 && !state.merge.replicas.contains_key(&key);
+  if made {
+    make_origin_replica(state, object, value.lineage)?;
+  }
+  let mut replica = state.merge.replicas.take_any(&key).ok_or(OUT_OF_ORDER)?;
+  if value.version > 0 {
     let Some(bytes) = inputs else {
+      state.merge.replicas.put_back_any(&key, replica);
       return Err(INPUTS_UNHELD);
     };
-    let mut replica = state.merge.replicas.remove(&object).ok_or(OUT_OF_ORDER)?;
     let started = slates_machine::clock::monotonic_ns();
     let applied = apply_inputs(&mut replica, bytes, value.version);
     count_phase(
@@ -5114,28 +5766,20 @@ fn recompute(
     );
     if let Err(reason) = applied {
       // Given back as it was: a later record or an adoption meets it again.
-      state.merge.replicas.insert(object, replica);
-      // A replica owing its push is made from the repository's objects on this node, and the record judged once it is
-      // (A-813's limit, `crate::replica_build`).
-      if reason == REPLICA_OWES {
-        crate::replica_build::wanted(state, object);
-      }
+      state.merge.replicas.put_back_any(&key, replica);
+      build_if_owing(state, object, reason);
       return Err(reason);
     }
-    replica
-  };
+  }
   if replica.head_identity() != value.identity {
-    return Err(RECOMPUTE_MISMATCH);
-  }
-  // Version 0 of a green this holder already replicates: accepted only if it is the same origin.
-  if value.version == 0
-    && let Some(existing) = state.merge.replicas.get_mut(&object)
-    && existing.head_identity() != value.identity
-  {
-    return Err(OUT_OF_ORDER);
-  }
-  if value.version == 0 && state.merge.replicas.contains_key(&object) {
-    replica = state.merge.replicas.remove(&object).ok_or(OUT_OF_ORDER)?;
+    // Put back, so its caller drops it whatever its kind. Version 0 of a green this holder already replicated is another
+    // origin's, refused out of order as before; one made here now, or a later version, is a mismatch.
+    state.merge.replicas.put_back_any(&key, replica);
+    return Err(if value.version == 0 && !made {
+      OUT_OF_ORDER
+    } else {
+      RECOMPUTE_MISMATCH
+    });
   }
   // The version's provenance (A-321), as the record carries it: the replica a takeover adopts (A-333) answers it as the
   // owner judged it.
@@ -5147,15 +5791,159 @@ fn recompute(
   // Folded where the owner had folded when it made this record (A-385): nothing at or past the floor is lost, and no
   // later increment is based below it.
   fold_replica(state, &mut replica, value.folded_below);
-  state.merge.replicas.insert(object, replica);
+  state.merge.replicas.put_back_any(&key, replica);
   // A submit of a work on this holder node waits for its version here (A-697 part d).
   crate::work_home::replica_reached(state, object);
   Ok(())
 }
 
+/// Makes version 0 of this holder's replica of `object` as its owner made the green (A-908), from its membership of its
+/// repository's lineage as this holder's names logs record it ([`membership`]):
+/// - a lineage's root founds the lineage here, an empty green (`crate::greens::Greens::found`, the owner's);
+/// - a branch is branched from its source's replica at the version it was made at (`crate::greens::Greens::branch`, the
+///   owner's: lent, nothing copied), a source with no replica here made first from its records (A-913,
+///   `crate::merge_origin::make_source`, counted [`BRANCH_SOURCE_MADE`]), refused [`OUT_OF_ORDER`] (counted
+///   [`BRANCH_SOURCE_BEHIND`]) while the source's replica is missing or has not reached that version, a source that owes
+///   its push made first (A-886's door);
+/// - a green whose record names its repository's lineage (`lineage`, A-932) while no names-log part held here records
+///   its join yet waits, [`OUT_OF_ORDER`] (counted [`MEMBER_UNKNOWN`]): its join is a part of the names log, which the
+///   owner owes every holder of the green (one placement: a family's greens and its names log share their line key), so
+///   it comes; the record stays with its sender, and nothing is kept here meanwhile;
+/// - a green whose record names no lineage stands alone, an empty green, made at once. Its id is a family's all the
+///   same (a green made alone is a family of its own, A-636 part 2b-2), which is why the record says it: before A-932
+///   the family bit decided, and such a green waited for a join that never comes.
+fn make_origin_replica(
+  state: &mut ShardState,
+  object: ObjectId,
+  lineage: Option<slates_db::catalog::RepositoryId>,
+) -> Result<(), &'static str> {
+  use slates_db::catalog::MemberOrigin;
+  let key = crate::merge_service::replica_key(object);
+  if lineage.is_none() {
+    state.merge.replicas.insert(key, Green::new());
+    return Ok(());
+  }
+  match membership(state, key) {
+    Some(member) => match member.origin {
+      MemberOrigin::Root => {
+        if state
+          .merge
+          .replicas
+          .found(member.repository, key, Green::new())
+          .is_err()
+        {
+          return Err(OUT_OF_ORDER);
+        }
+        state.count(MEMBER_FOUNDED, 1);
+      }
+      MemberOrigin::Branch { from, version } => {
+        // A source with no replica here (a warm restart keeps the records, not the replicas) is made first, as a branch's
+        // rebuild makes it (A-913, `crate::merge_origin::make_source`): before, nothing here made it, and the branch waited
+        // until some other record of the source happened to (a branch created while a member died refused at its barrier).
+        if !state.merge.replicas.contains_key(&from) {
+          state.count(BRANCH_SOURCE_MADE, 1);
+          let _ = crate::merge_origin::make_source(state, from, version);
+        }
+        adopted_root_founded(state, from);
+        if state.merge.replicas.branch(&from, version, key).is_err() {
+          state.count(BRANCH_SOURCE_BEHIND, 1);
+          // A source whose replica owes its push (a created ref's, P2) is made first, through the door its owner made it
+          // by before branching it (A-886, `crate::replica_build`); the branch's record is retried meanwhile.
+          let owes = state
+            .merge
+            .replicas
+            .lend(&from)
+            .is_some_and(|source| !source.is_materialized());
+          if owes {
+            crate::replica_build::wanted(state, ObjectId(from.bytes));
+          }
+          return Err(OUT_OF_ORDER);
+        }
+        state.count(MEMBER_BRANCHED, 1);
+      }
+    },
+    None => {
+      state.count(MEMBER_UNKNOWN, 1);
+      return Err(OUT_OF_ORDER);
+    }
+  }
+  Ok(())
+}
+
+/// Founds `from`'s repository's lineage with `from`'s replica where it stands alone here and the names log held here
+/// joins it as its repository's root: a green made alone and adopted later as a root (`repository::install_root` with
+/// an adopted green, A-636 part 2b-2), whose version 0 its holders made standing alone, as its record says (A-932). The
+/// owner moved its engine into the new lineage and shipped no new version 0, so before this a branch of it was refused
+/// on every holder (`Greens::branch`: `Stale`, no lineage's member), counted [`BRANCH_SOURCE_BEHIND`] and retried
+/// without end (GAPS, A-932's sibling). Founded where a branch of it is first made here, a record's or a rebuild's
+/// (`crate::merge_origin`), so a holder restarted warm, whose rebuild of the root follows its version 0, does the same.
+/// A lineage the repository already has here refuses it (counted `crate::merge_origin::LINEAGE_FOUND_REFUSED`, a bug
+/// signal) and the replica stands alone as before.
+pub(crate) fn adopted_root_founded(state: &mut ShardState, from: DbVolumeId) {
+  if state.merge.replicas.lineage_of(&from).is_some() || !state.merge.replicas.contains_key(&from) {
+    return;
+  }
+  let Some(member) = membership(state, from) else {
+    return;
+  };
+  if !matches!(member.origin, slates_db::catalog::MemberOrigin::Root) {
+    return;
+  }
+  let Some(root) = state.merge.replicas.take_any(&from) else {
+    return;
+  };
+  match state.merge.replicas.found(member.repository, from, root) {
+    Ok(()) => state.count(ADOPTED_ROOT_FOUNDED, 1),
+    Err(root) => {
+      state.merge.replicas.insert(from, *root);
+      state.count(crate::merge_origin::LINEAGE_FOUND_REFUSED, 1);
+    }
+  }
+}
+
+/// Counter: a green made alone and adopted later as its repository's root, whose lone replica founded its lineage on
+/// this holder when a branch of it was first made here ([`adopted_root_founded`]). Format: a counter name in the
+/// daemon's status report.
+pub(crate) const ADOPTED_ROOT_FOUNDED: &str = "merge.replica.adopted_root_founded";
+
+/// Counter: a lineage's root whose replica founded its lineage on this holder (A-908).
+/// Format: a counter name in the daemon's status report.
+pub(crate) const MEMBER_FOUNDED: &str = "merge.replica.member_founded";
+/// Counter: a branch whose replica was branched from its source's on this holder, lent and nothing copied (A-908).
+/// Format: a counter name in the daemon's status report.
+pub(crate) const MEMBER_BRANCHED: &str = "merge.replica.member_branched";
+/// Counter: a branch's version 0 that found no replica of its source here and made it first, a rebuild from the source's
+/// records (A-913). Format: a counter name in the daemon's status report.
+pub(crate) const BRANCH_SOURCE_MADE: &str = "merge.replica.branch_source_made";
+/// Counter: a branch's version 0 refused out of order because its source's replica here is missing or behind the
+/// version it was made at (A-908): retried by its sender.
+/// Format: a counter name in the daemon's status report.
+pub(crate) const BRANCH_SOURCE_BEHIND: &str = "merge.replica.branch_source_behind";
+/// Counter: a family green's version 0 refused out of order because no names-log part held here records its
+/// membership yet (A-908): retried by its sender until the join is held.
+/// Format: a counter name in the daemon's status report.
+pub(crate) const MEMBER_UNKNOWN: &str = "merge.replica.member_unknown";
+
 /// Counter: a record of a version after an owed one met a replica that still owes it (P2): refused, counted, the record
 /// left for a later attempt (GAPS A-812, a holder's replica is not made from its tool's objects yet).
 pub(crate) const REPLICA_OWES: &str = "merge.replica.owes";
+
+/// What a replica of `object` refused [`REPLICA_OWES`] is owed: made from the repository's objects on this node (A-813's
+/// limit, `crate::replica_build::wanted`), so the version after its owed push is judged once it is. Both doors that apply
+/// a version's inputs to a replica call it, each having kept the replica at the version it reached: a record's
+/// recomputation, and a rebuild's chain (`merge_origin::ReplicaSeed`, a takeover's adoption among its askers, A-933).
+/// Whether `reason` was that refusal.
+pub(crate) fn build_if_owing(
+  state: &mut ShardState,
+  object: ObjectId,
+  reason: &'static str,
+) -> bool {
+  let owes = reason == REPLICA_OWES;
+  if owes {
+    crate::replica_build::wanted(state, object);
+  }
+  owes
+}
 
 /// Applies a version's inputs to a holder's `replica` as exactly `version` (§4.16 "Apply on holders"): an increment
 /// judged afresh and accepted as that version; or a deferred push's record (P2, `DeferredPush`), the replica then owing
@@ -5206,7 +5994,11 @@ pub(crate) fn fold_replica(state: &mut ShardState, replica: &mut Green, floor: u
 /// A holder's view of `object`'s replica, for a test.
 pub(crate) fn holder_state(state: &ShardState, object: ObjectId) -> HolderMergeState {
   HolderMergeState {
-    version: state.merge.replicas.get(&object).map(Green::reached),
+    version: state
+      .merge
+      .replicas
+      .lend(&crate::merge_service::replica_key(object))
+      .map(|replica| replica.reached()),
     refused: state.merge.refused.contains(&object),
   }
 }
@@ -5240,10 +6032,14 @@ mod checkpoint_hold_tests;
 mod tests {
   use super::*;
 
-  /// A-579 (a checkpoint's identity fold paced to end within its doubling interval). Do: ask a turn's budget for 80 ms
+  /// A-579 (a checkpoint's identity fold paced to end within its doubling interval) and A-920's checkpoint piece (main
+  /// 01a20182's ruling of 2026-11-26: a share past the deadline that stays bounded). Do: ask a turn's budget for 80 ms
   /// of fold left, a turn every 0.5 ms, at several points of a 1 s interval; and past its end; and for almost nothing
-  /// left. Expect: the fold spread evenly over the turns left (80 ms x 0.5 / 1000 = 40 us at the start, twice that half
-  /// way), all of it once the deadline has passed, and never less than the quantum.
+  /// left; and for 1.6 s left at the start, whose share (800 us) passes the step ceiling. Expect: the fold spread evenly over
+  /// the turns left (80 ms x 0.5 / 1000 = 40 us at the start, twice that half way); the step ceiling once the deadline
+  /// has passed, never everything left (A-928's cap, half 84a's loaded bar: past it, a 7,441-key backlog folded in one
+  /// step of 406 ms, debug); the ceiling too where the share passes it; the quantum for a first checkpoint (its interval
+  /// nothing, so no deadline) and for almost nothing left.
   #[test]
   fn a_folds_turn_budget_spreads_what_is_left_over_the_turns_before_its_deadline() {
     const MS: u64 = 1_000_000;
@@ -5260,9 +6056,15 @@ mod tests {
     );
     assert_eq!(
       turn_budget_ns(left, (gap, QUANTUM), (0, 1_000 * MS, 1_000 * MS)),
-      left
+      crate::config::STEP_QUANTUM_CEILING_NS
     );
-    assert_eq!(turn_budget_ns(left, (gap, QUANTUM), (0, 0, 7)), left);
+    assert_eq!(
+      turn_budget_ns(20 * left, (gap, QUANTUM), (0, 1_000 * MS, 0)),
+      crate::config::STEP_QUANTUM_CEILING_NS,
+      "a share past the ceiling"
+    );
+    // A first checkpoint's interval is nothing: no deadline to spread over, so a quantum a turn.
+    assert_eq!(turn_budget_ns(left, (gap, QUANTUM), (0, 0, 7)), QUANTUM);
     assert_eq!(
       turn_budget_ns(1_000, (gap, QUANTUM), (0, 1_000 * MS, 0)),
       QUANTUM
@@ -5385,6 +6187,7 @@ mod tests {
         signature: None,
         folded_below: 0,
         checkpoint_floor: 0,
+        lineage: None,
       },
       inputs: Placement {
         candidates: candidates.clone(),
@@ -5402,6 +6205,7 @@ mod tests {
       work: None,
       lacking: BTreeMap::new(),
       building: BTreeMap::new(),
+      behind: BTreeMap::new(),
       enqueued_ns: 0,
       shipments: 0,
       inputs_manifest: None,
@@ -5459,6 +6263,121 @@ mod tests {
   /// AC-6.3, §4.16 ordered holder replication; AUD-13: A and B place version 0 while C is
   /// unavailable. Expect version 1 to be shipped to B while C's version 0 remains owed. Once C
   /// acknowledges 0, its next shipment must be 1, preserving its contiguous chain.
+  /// A-918: a holder that holds none of a green answers a later version of it behind, reached none, where it answered
+  /// nothing before; its version 0 is still its next.
+  #[test]
+  fn a_holder_holding_none_of_a_green_stands_behind_a_later_version_and_next_at_version_zero() {
+    let (later, zero, counted) = crate::daemon::audit_on_shard(|state| {
+      let object = ObjectId([31; 16]);
+      let sender = HostId(state.fleet.host().0 ^ 1);
+      let later = record_standing(state, object, 2, sender);
+      let zero = record_standing(state, object, 0, sender);
+      (later, zero, state.refusals.get(OUT_OF_ORDER).copied())
+    });
+    assert_eq!(later, Some(RecordStanding::Behind { reached: None }));
+    assert_eq!(zero, Some(RecordStanding::Next));
+    assert_eq!(counted, Some(1), "still counted out of order");
+  }
+
+  /// A-918: an owner records a target's behind answer to a pending version on that version, counted, and ignores one for
+  /// another version; a target that then acknowledged leaves.
+  #[test]
+  fn an_owner_records_a_targets_behind_answer_on_its_pending_version() {
+    let (recorded, after_ack, heard, newcomer) = crate::daemon::audit_on_shard(|state| {
+      let local = state.fleet.host();
+      let newcomer = HostId(local.0 ^ 1);
+      let object = ObjectId([32; 16]);
+      let candidates = vec![local, newcomer];
+      state.merge.pending.entry(object).or_default().insert(
+        2,
+        PendingMergeRecord {
+          value: MergeRecordValue {
+            version: 2,
+            increment: [1; 32],
+            base: 1,
+            inputs: None,
+            identity: [3; 32],
+            evidence: Vec::new(),
+            name: String::new(),
+            require_evidence: false,
+            owner: Principal::Uid {
+              host: slates_db::HostId(0),
+              uid: 0,
+            },
+            completion: None,
+            signature: None,
+            folded_below: 0,
+            checkpoint_floor: 0,
+            lineage: None,
+          },
+          inputs: Placement {
+            candidates: candidates.clone(),
+            acked: candidates.clone(),
+            mirror_acked: None,
+            joint: Vec::new(),
+          },
+          record: Placement {
+            candidates,
+            acked: vec![local],
+            mirror_acked: None,
+            joint: Vec::new(),
+          },
+          first_period: None,
+          work: None,
+          lacking: BTreeMap::new(),
+          building: BTreeMap::new(),
+          behind: BTreeMap::new(),
+          enqueued_ns: 0,
+          shipments: 0,
+          inputs_manifest: None,
+        },
+      );
+      let behind = |sequence| {
+        slates_cluster::content::ContentMessage::Behind {
+          object,
+          sequence,
+          reached: None,
+        }
+        .encode()
+      };
+      record_behind_answers(
+        state,
+        (object, 2),
+        &[(newcomer, behind(2)), (newcomer, behind(3))],
+      );
+      let pending_behind = |state: &ShardState| {
+        state
+          .merge
+          .pending
+          .get(&object)
+          .and_then(|green| green.records.get(&2))
+          .map(|pending| pending.behind.clone())
+      };
+      let recorded = pending_behind(state);
+      if let Some(pending) = state
+        .merge
+        .pending
+        .get_mut(&object)
+        .and_then(|green| green.records.get_mut(&2))
+      {
+        pending.record.acked.push(newcomer);
+      }
+      record_behind_answers(state, (object, 2), &[]);
+      (
+        recorded,
+        pending_behind(state),
+        state.refusals.get(BEHIND_HEARD).copied(),
+        newcomer,
+      )
+    });
+    assert_eq!(recorded, Some(BTreeMap::from([(newcomer, None)])));
+    assert_eq!(heard, Some(1), "the answer of its own version alone");
+    assert!(
+      after_ack.is_some_and(|behind| behind.is_empty()),
+      "an acknowledging target leaves"
+    );
+  }
+
   #[test]
   fn a_silent_candidate_does_not_block_the_next_versions_quorum() {
     let (before, after, placed) = crate::daemon::audit_on_shard(|state| {
@@ -5490,6 +6409,7 @@ mod tests {
               signature: None,
               folded_below: 0,
               checkpoint_floor: 0,
+              lineage: None,
             },
             inputs: Placement {
               candidates: candidates.clone(),
@@ -5507,6 +6427,7 @@ mod tests {
             work: None,
             lacking: BTreeMap::new(),
             building: BTreeMap::new(),
+            behind: BTreeMap::new(),
             enqueued_ns: 0,
             shipments: 0,
             inputs_manifest: None,
@@ -5597,7 +6518,57 @@ mod tests {
       }),
       folded_below: 2,
       checkpoint_floor: 1,
+      lineage: Some(slates_db::catalog::RepositoryId { bytes: [16u8; 16] }),
     }
+  }
+
+  /// A-921's second mode (2) (main 01a20182's ruling of 2026-11-27): a version's record re-derived by its owner after a
+  /// warm restart joins the one a holder holds where only the owner's floors differ. Do: join records of one version
+  /// differing in their checkpoint floor, then in their fold floor, then in a content field (the head identity), and one
+  /// with a value that is no merge record. Expect: the floors joined by their greater, the rest the held record's; the
+  /// identity's difference another proposal, as is a value that is not a merge record; and neither joined value said to
+  /// replace the held one, while the other proposal does.
+  #[test]
+  fn a_versions_record_with_other_floors_joins_the_held_one_and_other_content_does_not() {
+    let held = MergeRecordValue {
+      checkpoint_floor: 1,
+      folded_below: 3,
+      ..value()
+    };
+    let restarted = MergeRecordValue {
+      checkpoint_floor: 0,
+      folded_below: 4,
+      ..held.clone()
+    };
+    let joined = joined_floors(&held.to_record_bytes(), &restarted.to_record_bytes())
+      .and_then(|bytes| MergeRecordValue::from_record_bytes(&bytes));
+    let expected = MergeRecordValue {
+      checkpoint_floor: 1,
+      folded_below: 4,
+      ..held.clone()
+    };
+    assert_eq!(
+      joined,
+      Some(expected),
+      "each floor its greater, the rest the held record's"
+    );
+    assert!(!replaces(
+      &held.to_record_bytes(),
+      &restarted.to_record_bytes()
+    ));
+    let other = MergeRecordValue {
+      identity: [9; 32],
+      ..held.clone()
+    };
+    assert_eq!(
+      joined_floors(&held.to_record_bytes(), &other.to_record_bytes()),
+      None
+    );
+    assert!(replaces(&held.to_record_bytes(), &other.to_record_bytes()));
+    assert_eq!(
+      joined_floors(&held.to_record_bytes(), b"no merge record"),
+      None
+    );
   }
 
   /// A merge record's value encodes deterministically and round-trips exactly.
@@ -5623,10 +6594,131 @@ mod tests {
       signature: None,
       folded_below: 0,
       checkpoint_floor: 0,
+      lineage: None,
     };
     assert_eq!(
       MergeRecordValue::from_record_bytes(&origin_only.to_record_bytes()),
       Some(origin_only)
+    );
+  }
+
+  /// A-932's sibling (GAPS, main's ruling of 2026-11-27 07:08): a green made alone and adopted later as a repository's
+  /// root is a lineage's root on its holder too. Do: recompute version 0 of a green minted standing alone, its record
+  /// naming no lineage, so its replica stands alone; then note the names-log part a repository's creation ships when it
+  /// adopts it as its root, and a branch made from it at version 0; recompute the branch's version 0. Expect the branch
+  /// made (branched, lent, nothing copied), the root and the branch members of the repository's lineage, no
+  /// `merge.replica.branch_source_behind`. Red before: the branch refused out of order, its source standing alone and
+  /// so no lineage's member (`Greens::branch` refuses it `Stale`), counted behind, retried without end.
+  #[test]
+  fn a_lone_green_adopted_as_a_root_is_branched_on_its_holder() {
+    let (zero, branched, lineages, behind) = crate::daemon::audit_on_shard(|state| {
+      let empty = Green::new().head_identity();
+      let root = green_standing_alone(state);
+      state.merge.memberships_built = true;
+      let zero = recompute(state, root, &version_zero(empty), None);
+      let repository = slates_db::catalog::RepositoryId { bytes: root.0 };
+      let branch = family_id(2, 3);
+      note_names_part(
+        state,
+        &names_part(
+          repository,
+          vec![
+            joined(repository, root, slates_db::catalog::MemberOrigin::Root),
+            joined(
+              repository,
+              branch,
+              slates_db::catalog::MemberOrigin::Branch {
+                from: DbVolumeId { bytes: root.0 },
+                version: 0,
+              },
+            ),
+          ],
+        ),
+      );
+      let branched = recompute(state, branch, &member_version_zero(repository, empty), None);
+      let lineages =
+        [root, branch].map(|green| state.merge.replicas.lineage_of(&replica_key(green)));
+      (
+        zero,
+        branched,
+        (lineages, repository),
+        counted(state, BRANCH_SOURCE_BEHIND),
+      )
+    });
+    assert_eq!(zero, Ok(()), "the lone green made at once");
+    assert_eq!(branched, Ok(()), "the branch made from the adopted root");
+    let (lineages, repository) = lineages;
+    assert_eq!(
+      lineages,
+      [Some(repository), Some(repository)],
+      "one lineage, founded by the adopted root"
+    );
+    assert_eq!(behind, 0, "never behind its source");
+  }
+
+  /// A-932, golden vector: version 0's record of a member of a repository's lineage, format 5, byte for byte (the class
+  /// byte, the magic "GMRC", the version 5, then the value by the canonical codec, the lineage last). A change here is a
+  /// wire change between holders: bump [`RECORD_VERSION`] with it.
+  #[test]
+  fn a932_a_members_version_zero_record_is_its_golden_bytes() {
+    let record = MergeRecordValue {
+      version: 0,
+      increment: [0u8; 32],
+      base: 0,
+      inputs: None,
+      identity: [7u8; 32],
+      evidence: Vec::new(),
+      name: "g".to_owned(),
+      require_evidence: false,
+      owner: Principal::Uid {
+        host: slates_db::HostId(2),
+        uid: 1,
+      },
+      completion: None,
+      signature: None,
+      folded_below: 0,
+      checkpoint_floor: 0,
+      lineage: Some(slates_db::catalog::RepositoryId { bytes: [16u8; 16] }),
+    };
+    let bytes = record.to_record_bytes();
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, GOLDEN_MEMBER_VERSION_ZERO);
+    let alone = MergeRecordValue {
+      lineage: None,
+      ..record
+    }
+    .to_record_bytes();
+    let hex: String = alone.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, GOLDEN_ALONE_VERSION_ZERO);
+  }
+
+  /// The golden bytes of [`a932_a_members_version_zero_record_is_its_golden_bytes`]'s member record, in hex.
+  const GOLDEN_MEMBER_VERSION_ZERO: &str = concat!(
+    "02474d524305000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000707070707070707070707070707070707070707070707070707070707070707000000000100",
+    "000067000000000002000000000000000100000000000000000000000000000000000000000001101010101010101010",
+    "10101010101010"
+  );
+  /// The same record standing alone: its last byte the lineage's absence.
+  const GOLDEN_ALONE_VERSION_ZERO: &str = concat!(
+    "02474d524305000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000707070707070707070707070707070707070707070707070707070707070707000000000100",
+    "000067000000000002000000000000000100000000000000000000000000000000000000000000"
+  );
+
+  /// A-932, hostile input: a record of format 4, which named no lineage, is refused typed, never read as standing alone.
+  #[test]
+  fn a932_a_merge_record_of_format_4_is_refused_typed() {
+    let mut format_4 = value().to_record_bytes();
+    if let Some(version) = format_4.get_mut(5..9) {
+      version.copy_from_slice(&4u32.to_le_bytes());
+    }
+    assert_eq!(
+      MergeRecordValue::decode_record(&format_4),
+      Err(RecordRefused::Version {
+        found: 4,
+        expected: RECORD_VERSION,
+      })
     );
   }
 
@@ -5966,6 +7058,40 @@ mod tests {
     assert_eq!(carried(Some(&ids[2..]), chunk), (ids[2..].to_vec(), true));
   }
 
+  /// A-920 7c. Do: hold an input of two and a half chunks through `IncrementHold`, a unit a call, its chunks hashed a
+  /// quarter chunk a unit (the slice the test chooses, never the shard's live quantum: a copy slice from a loaded
+  /// shard's quantum is a chunk or more, and the count then certified nothing, w-hg's focused set at load 50-60), and
+  /// the same bytes through `hold_increment` for another green. Expect: the same inputs named, identity and length, in
+  /// exactly the units the slice makes: each chunk's hashing a unit a slice (4, 4 and 2), the stage opened, each chunk
+  /// copied and the stage completed, 15.
+  #[test]
+  fn an_increment_held_a_slice_a_unit_names_the_inputs_held_whole() {
+    let chunk = crate::merge_origin::inputs_chunk_bytes();
+    let slice = chunk / 4;
+    let bytes: Vec<u8> = (0..chunk * 2 + chunk / 2)
+      .map(|at| u8::try_from(at % 247).unwrap())
+      .collect();
+    let (stepped, whole, units) = crate::daemon::audit_on_shard(move |state| {
+      let mut hold = IncrementHold::begin(DbVolumeId { bytes: [45; 16] }, 1);
+      let mut units = 0u64;
+      let stepped = loop {
+        units += 1;
+        if let Some(held) = hold.unit(state, (&bytes, slice)) {
+          break held.expect("room for the input");
+        }
+      };
+      let whole = hold_increment(state, DbVolumeId { bytes: [46; 16] }, 1, &bytes)
+        .expect("room for the input");
+      (stepped.inputs, whole.inputs, units)
+    });
+    assert_eq!(stepped, whole, "the inputs held a slice a unit");
+    // Hashing: two whole chunks of four slices each and a half chunk of two; then the stage opened, three chunks
+    // copied and the stage completed.
+    let hashing = 2 * chunk.div_ceil(slice) + (chunk / 2).div_ceil(slice);
+    assert_eq!(units, (hashing + 1 + 3 + 1) as u64, "the hold's units");
+    assert_eq!(units, 15, "the hold's units at a quarter chunk a slice");
+  }
+
   /// A later version's shipments cut as views of the owner's content store (chain entry format 6: its increment held as
   /// the version's inputs archive, its manifest read once, its chunks lent from their blocks) are byte for byte the
   /// shipments a whole archive of the same bytes makes: the same offer, the same chunk requests in the same order, the
@@ -6068,6 +7194,7 @@ mod tests {
           work: None,
           lacking: BTreeMap::new(),
           building: BTreeMap::new(),
+          behind: BTreeMap::new(),
           enqueued_ns: 0,
           shipments: 0,
           inputs_manifest: None,
@@ -6146,5 +7273,345 @@ mod tests {
       "C, answering nothing to the record alone, is offered the inputs again: {second:?}"
     );
     assert_eq!(progressed, Some(1), "one shipment's answers made progress");
+  }
+
+  /// A family's ids for A-908's tests: the repository's (its number 1), and greens minted to join it, each by another
+  /// creator and number, as branches made on other nodes' requests are.
+  fn family_id(creator: u64, number: u32) -> ObjectId {
+    ObjectId::family(slates_db::HostId(creator), 0, 7, number).expect("a family id")
+  }
+
+  /// A names-log part recording `changes`, as an owner ships one (A-636 part 2b).
+  fn names_part(
+    repository: slates_db::catalog::RepositoryId,
+    changes: Vec<slates_db::catalog::LoggedChange>,
+  ) -> Vec<u8> {
+    let to = u64::try_from(changes.len()).unwrap();
+    let record = slates_db::catalog::StateLogRecord {
+      repository,
+      log: slates_db::catalog::StateLog::Names,
+      from: 0,
+      to,
+      identity: slates_db::catalog::OperationIdentity { digest: [3u8; 32] },
+      spans: Vec::new(),
+      changes,
+    };
+    crate::state_log::value_of(&record)
+  }
+
+  /// A lineage join as the names log records it.
+  fn joined(
+    repository: slates_db::catalog::RepositoryId,
+    green: ObjectId,
+    origin: slates_db::catalog::MemberOrigin,
+  ) -> slates_db::catalog::LoggedChange {
+    slates_db::catalog::LoggedChange::Joined {
+      member: slates_db::catalog::MemberRecord {
+        repository,
+        green: DbVolumeId { bytes: green.0 },
+        origin,
+      },
+    }
+  }
+
+  /// Version 0's record of a green standing alone whose head identity is `identity`.
+  fn version_zero(identity: [u8; 32]) -> MergeRecordValue {
+    MergeRecordValue {
+      version: 0,
+      increment: [0u8; 32],
+      base: 0,
+      inputs: None,
+      identity,
+      completion: None,
+      signature: None,
+      folded_below: 0,
+      checkpoint_floor: 0,
+      lineage: None,
+      ..value()
+    }
+  }
+
+  /// Version 0's record of a member of `repository`'s lineage whose head identity is `identity` (A-932).
+  fn member_version_zero(
+    repository: slates_db::catalog::RepositoryId,
+    identity: [u8; 32],
+  ) -> MergeRecordValue {
+    MergeRecordValue {
+      lineage: Some(repository),
+      ..version_zero(identity)
+    }
+  }
+
+  /// What a holder counted under `name`.
+  fn counted(state: &ShardState, name: &str) -> u64 {
+    state.refusals.get(name).copied().unwrap_or(0)
+  }
+
+  /// A-908, §4.16 "Apply on holders": a holder makes a branch's replica as the owner makes the branch. Do: note a names-log
+  /// part joining a root and a branch made at the root's version 0, then recompute each one's version 0. Expect the root
+  /// to found its repository's lineage here and the branch to be branched from it (its member, lent, nothing copied),
+  /// each counted, both members of one lineage.
+  #[test]
+  fn a908_a_holder_founds_a_roots_lineage_and_branches_a_branch_from_it() {
+    let (outcomes, counts, lineages) = crate::daemon::audit_on_shard(|state| {
+      let repository = slates_db::catalog::RepositoryId {
+        bytes: family_id(1, 1).0,
+      };
+      let (root, branch) = (family_id(1, 2), family_id(2, 3));
+      let empty = Green::new().head_identity();
+      let part = names_part(
+        repository,
+        vec![
+          joined(repository, root, slates_db::catalog::MemberOrigin::Root),
+          joined(
+            repository,
+            branch,
+            slates_db::catalog::MemberOrigin::Branch {
+              from: DbVolumeId { bytes: root.0 },
+              version: 0,
+            },
+          ),
+        ],
+      );
+      note_names_part(state, &part);
+      state.merge.memberships_built = true;
+      let zero = member_version_zero(repository, empty);
+      let outcomes = [
+        recompute(state, root, &zero, None),
+        recompute(state, branch, &zero, None),
+      ];
+      let counts = [
+        counted(state, MEMBER_FOUNDED),
+        counted(state, MEMBER_BRANCHED),
+      ];
+      let lineages =
+        [root, branch].map(|green| state.merge.replicas.lineage_of(&replica_key(green)));
+      (outcomes, counts, (lineages, repository))
+    });
+    assert_eq!(outcomes, [Ok(()), Ok(())]);
+    assert_eq!(counts, [1, 1], "founded, branched");
+    let (lineages, repository) = lineages;
+    assert_eq!(
+      lineages,
+      [Some(repository), Some(repository)],
+      "one lineage"
+    );
+  }
+
+  /// A-908's ordering rule (main 01a20182's ruling of 2026-11-24 15:00): a family green's version 0 before its join waits,
+  /// and nothing is kept for it meanwhile. Do: with a root founded, recompute a branch's version 0 before any names-log
+  /// part names it, then note its join and recompute it again. Expect the first refused out of order, counted
+  /// `merge.replica.member_unknown`, no replica of it kept; the second branched.
+  #[test]
+  fn a908_a_version_zero_before_its_join_waits_and_is_judged_once_the_join_is_held() {
+    let (first, kept, unknown, second) = crate::daemon::audit_on_shard(|state| {
+      let repository = slates_db::catalog::RepositoryId {
+        bytes: family_id(1, 1).0,
+      };
+      let (root, branch) = (family_id(1, 2), family_id(2, 3));
+      let empty = Green::new().head_identity();
+      note_names_part(
+        state,
+        &names_part(
+          repository,
+          vec![joined(
+            repository,
+            root,
+            slates_db::catalog::MemberOrigin::Root,
+          )],
+        ),
+      );
+      state.merge.memberships_built = true;
+      let zero = member_version_zero(repository, empty);
+      let _ = recompute(state, root, &zero, None);
+      let first = recompute(state, branch, &zero, None);
+      let kept = state.merge.replicas.contains_key(&replica_key(branch));
+      let unknown = counted(state, MEMBER_UNKNOWN);
+      note_names_part(
+        state,
+        &names_part(
+          repository,
+          vec![joined(
+            repository,
+            branch,
+            slates_db::catalog::MemberOrigin::Branch {
+              from: DbVolumeId { bytes: root.0 },
+              version: 0,
+            },
+          )],
+        ),
+      );
+      let second = recompute(state, branch, &zero, None);
+      (first, kept, unknown, second)
+    });
+    assert_eq!(first, Err(OUT_OF_ORDER), "waits for its join");
+    assert!(!kept, "nothing kept for it meanwhile");
+    assert_eq!(unknown, 1);
+    assert_eq!(second, Ok(()), "branched once the join is held");
+  }
+
+  /// A green minted as `CreateGreen` mints one standing alone (`verbs::found_green`): a family of its own (A-636 part
+  /// 2b-2), so its id carries the family bit like every repository member's.
+  fn green_standing_alone(state: &mut ShardState) -> ObjectId {
+    let id = crate::verbs::fresh_family_id_at(state, None, 0).expect("a family id");
+    let green = ObjectId(id.bytes);
+    assert!(
+      green.is_family(),
+      "a green standing alone is a family of its own"
+    );
+    green
+  }
+
+  /// A-908, A-932: a green of no repository is judged at once, as before. Do: recompute version 0 of a green minted as
+  /// one standing alone is, naming a head identity no empty green has. Expect a mismatch at once, no wait counted.
+  /// Until A-932 this test minted its green with an id of no family (`ObjectId::new`), which no green has been minted
+  /// with since A-636 part 2b-2, and passed while every real green standing alone waited for a join that never comes
+  /// (the fleet suite's red, `docs/bugs/2026-11-27-a-green-standing-alone-waited-on-its-holders-for-a-join-that-never-comes.md`):
+  /// CLAUDE.md's gotcha, an oracle run at a degenerate parameter certifies nothing about it.
+  #[test]
+  fn a908_a_version_zero_of_a_green_of_no_repository_is_judged_at_once() {
+    let (outcome, unknown) = crate::daemon::audit_on_shard(|state| {
+      let green = green_standing_alone(state);
+      state.merge.memberships_built = true;
+      let outcome = recompute(state, green, &version_zero([7u8; 32]), None);
+      (outcome, counted(state, MEMBER_UNKNOWN))
+    });
+    assert_eq!(outcome, Err(RECOMPUTE_MISMATCH));
+    assert_eq!(unknown, 0);
+  }
+
+  /// A-932 (main's ruling (a) of 2026-11-27): a holder makes a green standing alone at once and waits for a member's
+  /// join. Do: recompute version 0 of a green minted standing alone, its record naming no lineage; then version 0 of a
+  /// green of a repository's family whose record names that repository, before any names-log part joins it. Expect the
+  /// first's replica made at once with no `merge.replica.member_unknown` counted; the second refused out of order,
+  /// counted once, nothing kept. Red before: both waited, since both ids carry the family bit.
+  #[test]
+  fn a932_a_green_standing_alone_is_made_at_once_and_a_member_waits_for_its_join() {
+    let (alone, made, unknown_after_alone, member, kept, unknown) =
+      crate::daemon::audit_on_shard(|state| {
+        let empty = Green::new().head_identity();
+        let green = green_standing_alone(state);
+        state.merge.memberships_built = true;
+        let alone = recompute(state, green, &version_zero(empty), None);
+        let made = state.merge.replicas.contains_key(&replica_key(green));
+        let unknown_after_alone = counted(state, MEMBER_UNKNOWN);
+        let branch = family_id(2, 3);
+        let repository = slates_db::catalog::RepositoryId {
+          bytes: family_id(1, 1).0,
+        };
+        let member = recompute(state, branch, &member_version_zero(repository, empty), None);
+        let kept = state.merge.replicas.contains_key(&replica_key(branch));
+        (
+          alone,
+          made,
+          unknown_after_alone,
+          member,
+          kept,
+          counted(state, MEMBER_UNKNOWN),
+        )
+      });
+    assert_eq!(alone, Ok(()), "made at once");
+    assert!(made, "its replica kept");
+    assert_eq!(unknown_after_alone, 0, "no wait counted for it");
+    assert_eq!(member, Err(OUT_OF_ORDER), "the member waits for its join");
+    assert!(!kept, "nothing kept for the member meanwhile");
+    assert_eq!(unknown, 1);
+  }
+
+  /// A-908: a branch whose version 0 the holder's own branch does not reproduce is refused as a mismatch once its join
+  /// is held, and a branch whose source's replica is behind the version it was made at waits. Do: with a root founded at
+  /// version 0, recompute version 0 of one branch made at the root's version 0 naming another identity, and of one made
+  /// at the root's version 5. Expect the first a mismatch, the second refused out of order, counted
+  /// `merge.replica.branch_source_behind`.
+  #[test]
+  fn a908_a_branch_that_disagrees_is_a_mismatch_and_one_past_its_source_waits() {
+    let (disagrees, ahead, behind) = crate::daemon::audit_on_shard(|state| {
+      let repository = slates_db::catalog::RepositoryId {
+        bytes: family_id(1, 1).0,
+      };
+      let (root, wrong, early) = (family_id(1, 2), family_id(2, 3), family_id(3, 4));
+      let from = DbVolumeId { bytes: root.0 };
+      note_names_part(
+        state,
+        &names_part(
+          repository,
+          vec![
+            joined(repository, root, slates_db::catalog::MemberOrigin::Root),
+            joined(
+              repository,
+              wrong,
+              slates_db::catalog::MemberOrigin::Branch { from, version: 0 },
+            ),
+            joined(
+              repository,
+              early,
+              slates_db::catalog::MemberOrigin::Branch { from, version: 5 },
+            ),
+          ],
+        ),
+      );
+      state.merge.memberships_built = true;
+      let empty = Green::new().head_identity();
+      let _ = recompute(state, root, &member_version_zero(repository, empty), None);
+      let disagrees = recompute(
+        state,
+        wrong,
+        &member_version_zero(repository, [7u8; 32]),
+        None,
+      );
+      let ahead = recompute(state, early, &member_version_zero(repository, empty), None);
+      (disagrees, ahead, counted(state, BRANCH_SOURCE_BEHIND))
+    });
+    assert_eq!(disagrees, Err(RECOMPUTE_MISMATCH));
+    assert_eq!(ahead, Err(OUT_OF_ORDER));
+    assert_eq!(behind, 1);
+  }
+
+  /// A-908: after a start a holder reads its memberships from the names-log parts it holds. Do: hold a names-log part
+  /// joining a green in the shard's holder records, as a restart restores them, with nothing noted, and ask the green's
+  /// membership. Expect the join the part records.
+  #[test]
+  fn a908_a_holders_memberships_are_read_from_its_held_names_log_after_a_start() {
+    let found = crate::daemon::audit_on_shard(|state| {
+      let repository = slates_db::catalog::RepositoryId {
+        bytes: family_id(1, 1).0,
+      };
+      let green = family_id(1, 2);
+      let register = slates_db::catalog::LogName::State {
+        repository,
+        log: slates_db::catalog::StateLog::Names,
+      }
+      .register();
+      let owner = slates_db::HostId(5);
+      let mut acceptor = slates_db::register::Acceptor::new(
+        state.fleet.host(),
+        slates_db::register::Authority {
+          generation: state.fleet.configuration().version,
+          owner,
+        },
+      );
+      let accepted = acceptor.accept(&Record {
+        owner,
+        object: register,
+        sequence: 1,
+        epoch: HostEpoch(1),
+        generation: state.fleet.configuration().version,
+        value: names_part(
+          repository,
+          vec![joined(
+            repository,
+            green,
+            slates_db::catalog::MemberOrigin::Root,
+          )],
+        ),
+      });
+      state.holder_records.insert(register, acceptor);
+      state.merge.memberships_built = false;
+      (
+        accepted.is_ok(),
+        membership(state, DbVolumeId { bytes: green.0 }).map(|member| member.origin),
+      )
+    });
+    assert_eq!(found, (true, Some(slates_db::catalog::MemberOrigin::Root)));
   }
 }

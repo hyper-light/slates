@@ -14,17 +14,27 @@ fn window(index: usize) -> Vec<u8> {
   format!("window {index} of a monorepo's cold content\n").into_bytes()
 }
 
-/// A-724 piece 5. Do: rank four shards for many identities. Expect: each identity's home the head of the one rendezvous
-/// ranking every placement uses; every shard some identity's home; none for no shards.
+/// A-724 piece 5. Do: rank four shards for many identities, and the same four renumbered, as a successor's start numbers
+/// them. Expect: each identity's home the shard at the head of the one rendezvous ranking every placement uses, over the
+/// shards' places (their partitions); the same place whatever the shards' ids (w-hg, 2026-11-26: ranked by id, an
+/// in-process successor numbered 1 and 3 where its predecessor had 0 and 2 read its homed objects as held nowhere);
+/// every shard some identity's home; none for no shards.
 #[test]
 fn an_identitys_home_is_the_head_of_the_one_rendezvous_ranking_and_homes_spread() {
   let shards = [3u16, 5, 8, 13];
+  let renumbered = [1u16, 2, 4, 9];
   let mut used = std::collections::BTreeSet::new();
   for index in 0..WINDOWS {
     let identity = ContentId::of(&window(index));
     let home = home_of(&shards, &identity).unwrap();
-    let ranked = rendezvous_ranked_by_key(&shards.map(u64::from), &identity.0);
-    assert_eq!(u64::from(home), ranked[0]);
+    let ranked = rendezvous_ranked_by_key(&[0, 1, 2, 3], &identity.0);
+    assert_eq!(home, shards[usize::try_from(ranked[0]).unwrap()]);
+    // The same partition, whatever ids the node's shards were given at this start.
+    let place = |shards: &[u16], home| shards.iter().position(|shard| *shard == home);
+    assert_eq!(
+      place(&shards, home),
+      place(&renumbered, home_of(&renumbered, &identity).unwrap())
+    );
     used.insert(home);
   }
   assert_eq!(used.len(), shards.len(), "every shard homes something");
@@ -62,7 +72,7 @@ fn windows_are_homed_read_and_let_go_at_their_identitys_shard() {
           continue;
         };
         homes.insert(home_of(&shards, &identity));
-        if read(origin, &shards, identity, budget).await != Some(bytes) {
+        if read(origin, &shards, identity, budget).await != Ok(bytes) {
           outcome.push(format!("window {index} not read back"));
         }
       }
@@ -87,7 +97,7 @@ fn windows_are_homed_read_and_let_go_at_their_identitys_shard() {
           outcome.push(format!("window {index} not let go"));
         }
       }
-      if read(origin, &shards, identity, budget).await.is_some() {
+      if read(origin, &shards, identity, budget).await.is_ok() {
         outcome.push("a window kept twice for the region outlived its one let-go".to_owned());
       }
       if let_go_region_at_home(origin, &shards, identity, Some(super::TEST_OWNER), budget)
@@ -99,7 +109,7 @@ fn windows_are_homed_read_and_let_go_at_their_identitys_shard() {
       for index in 0..WINDOWS {
         if read(origin, &shards, ContentId::of(&window(index)), budget)
           .await
-          .is_some()
+          .is_ok()
         {
           outcome.push(format!("window {index} kept after its last let-go"));
         }
@@ -248,6 +258,99 @@ fn a_homed_windows_ticket_is_published_only_once_its_homes_image_is() {
   assert!(outcome.is_empty(), "{outcome:#?}");
 }
 
+/// Home wire 0x87 (main 01a20182's order of 2026-11-26 after r42: a homed object's put waited for its remote home's image,
+/// once an object). Do: on a two-shard daemon, the region's one member at f = 0 (so every window's home), serve eight
+/// puts from the region asked at once (`durable` false); then one barrier naming the tickets they answered, each home
+/// shard's latest. Expect: each put answered `Kept` at once with its home shard's place, no publication made for any of
+/// them (`vcs_store.homes.published_for_ticket` unmoved); the barrier answered `Published` with all its tickets, the
+/// publications its home shards' alone, at most two. Red before 0x87: each put waited for its own home's publication.
+#[test]
+fn puts_asked_at_once_are_kept_unpublished_and_one_barrier_a_home_publishes_them() {
+  use super::{HOME_PUBLISHED, serve_remote};
+  use slates_cluster::homes::{HomeMessage, HomeOutcome};
+  let daemon = crate::daemon::audit_daemon_of(2);
+  let (sent, answered) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(&daemon, move |state| {
+    let origin = state.shard;
+    let local = state.fleet.host();
+    let shards = state.shards.clone();
+    let task = slates_rt::futures::spawn(async move {
+      let budget = crate::daemon::LIVENESS_BUDGET_NS;
+      let published = || {
+        let shards = shards.clone();
+        async move {
+          let mut total = 0u64;
+          for shard in shards {
+            total += crate::xshard::call_in_shard_time(
+              origin,
+              shard,
+              |state| state.refusals.get(HOME_PUBLISHED).copied().unwrap_or(0),
+              budget,
+            )
+            .await
+            .unwrap_or(0);
+          }
+          total
+        }
+      };
+      let before = published().await;
+      let mut latest: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
+      let mut unkept = Vec::new();
+      for index in 0..8 {
+        let bytes = window(index);
+        let put = HomeMessage::Put {
+          identity: ContentId::of(&bytes).0,
+          configuration: 0,
+          owners: vec![super::TEST_OWNER],
+          durable: false,
+          bytes,
+        }
+        .encode();
+        match HomeMessage::decode(&serve_remote((origin, local), &put, budget).await) {
+          Ok(HomeMessage::Answer {
+            outcome: HomeOutcome::Kept { place, generation },
+            ..
+          }) => {
+            let at = latest.entry(place).or_insert(generation);
+            *at = (*at).max(generation);
+          }
+          other => unkept.push(format!("{other:?}")),
+        }
+      }
+      let after_puts = published().await;
+      let tickets: Vec<(u16, u64)> = latest.into_iter().collect();
+      let count = u64::try_from(tickets.len()).unwrap();
+      let barrier = HomeMessage::Durable { tickets }.encode();
+      let answer = HomeMessage::decode(&serve_remote((origin, local), &barrier, budget).await);
+      let after_barrier = published().await;
+      let _ = sent.send((
+        unkept,
+        after_puts - before,
+        answer,
+        count,
+        after_barrier - after_puts,
+      ));
+    })
+    .unwrap();
+    slates_rt::futures::detach(task).unwrap();
+  });
+  let (unkept, for_puts, answer, count, for_barrier) = answered.recv().unwrap();
+  assert!(unkept.is_empty(), "each put kept at once: {unkept:?}");
+  assert_eq!(for_puts, 0, "no publication made for a put asked at once");
+  assert_eq!(
+    answer,
+    Ok(HomeMessage::Answer {
+      identity: [0; 32],
+      outcome: HomeOutcome::Published { published: count },
+    }),
+    "every ticket published"
+  );
+  assert!(
+    (1..=2).contains(&for_barrier),
+    "one publication a home shard: {for_barrier} for {count} tickets"
+  );
+}
+
 /// A-724 piece 6's region half (main's ruling: a home acknowledges only once its image holds the window). Do: on a
 /// two-shard daemon, the region's one member at f = 0 (so every window's home), serve a put from the region before the
 /// home shard has published the image that holds it, then while that image is published; read it back; let it go; read
@@ -263,6 +366,7 @@ fn a_put_from_the_region_is_kept_on_its_home_shard_and_acknowledged_only_once_it
   let (sent, answered) = std::sync::mpsc::sync_channel(1);
   crate::daemon::observe_first(&daemon, move |state| {
     let origin = state.shard;
+    let local = state.fleet.host();
     let shards = state.shards.clone();
     let task = slates_rt::futures::spawn(async move {
       let budget = crate::daemon::LIVENESS_BUDGET_NS;
@@ -272,17 +376,19 @@ fn a_put_from_the_region_is_kept_on_its_home_shard_and_acknowledged_only_once_it
       let identity = ContentId::of(&bytes).0;
       let home = home_of(&shards, &ContentId(identity)).unwrap();
       let put = HomeMessage::Put {
+        configuration: 0,
         owners: vec![super::TEST_OWNER],
+        durable: true,
         identity,
         bytes: bytes.clone(),
       }
       .encode();
       // The put's wait publishes its home itself when nothing else has (group commit): kept only once an image of the
       // generation it names is published there.
-      let before = HomeMessage::decode(&serve_remote(origin, &put, short).await);
+      let before = HomeMessage::decode(&serve_remote((origin, local), &put, short).await);
       let durable = match &before {
         Ok(HomeMessage::Answer {
-          outcome: HomeOutcome::Kept { generation },
+          outcome: HomeOutcome::Kept { generation, .. },
           ..
         }) => home_published(origin, home, *generation, budget).await,
         Ok(HomeMessage::Answer {
@@ -302,21 +408,32 @@ fn a_put_from_the_region_is_kept_on_its_home_shard_and_acknowledged_only_once_it
         origin,
         home,
         move |_| {
-          image_begun(1);
-          image_published(2);
+          let generation = super::ticket_here(home).generation;
+          image_begun(generation);
+          image_published(generation);
         },
         budget,
       )
       .await;
-      match HomeMessage::decode(&serve_remote(origin, &put, budget).await) {
+      // Kept again, held once more, under a ticket its home has published (A-870 F2: a cut's generation and the
+      // publication's after it are two, so the ticket's number is not fixed here; that it is published is the rule).
+      let again = HomeMessage::decode(&serve_remote((origin, local), &put, budget).await);
+      let published = match &again {
         Ok(HomeMessage::Answer {
-          outcome: HomeOutcome::Kept { generation },
+          outcome: HomeOutcome::Kept { generation, .. },
           ..
-        }) if generation <= 2 => {}
+        }) => home_published(origin, home, *generation, budget).await,
+        _ => false,
+      };
+      match again {
+        Ok(HomeMessage::Answer {
+          outcome: HomeOutcome::Kept { .. },
+          ..
+        }) if published => {}
         other => outcome.push(format!("not kept once published: {other:?}")),
       }
       let read = HomeMessage::Read { identity }.encode();
-      match HomeMessage::decode(&serve_remote(origin, &read, budget).await) {
+      match HomeMessage::decode(&serve_remote((origin, local), &read, budget).await) {
         Ok(HomeMessage::Answer {
           outcome: HomeOutcome::Bytes(got),
           ..
@@ -327,7 +444,7 @@ fn a_put_from_the_region_is_kept_on_its_home_shard_and_acknowledged_only_once_it
       // frees it, and a second finds it no longer held for the region.
       let answer = HomeMessage::decode(
         &serve_remote(
-          origin,
+          (origin, local),
           &HomeMessage::LetGo {
             identity,
             owner: Some(super::TEST_OWNER),
@@ -348,7 +465,7 @@ fn a_put_from_the_region_is_kept_on_its_home_shard_and_acknowledged_only_once_it
       }
       let again = HomeMessage::decode(
         &serve_remote(
-          origin,
+          (origin, local),
           &HomeMessage::LetGo {
             identity,
             owner: Some(super::TEST_OWNER),
@@ -367,7 +484,7 @@ fn a_put_from_the_region_is_kept_on_its_home_shard_and_acknowledged_only_once_it
       ) {
         outcome.push(format!("a second region let-go found a hold: {again:?}"));
       }
-      let gone = HomeMessage::decode(&serve_remote(origin, &read, budget).await);
+      let gone = HomeMessage::decode(&serve_remote((origin, local), &read, budget).await);
       if !matches!(
         gone,
         Ok(HomeMessage::Answer {
@@ -378,12 +495,14 @@ fn a_put_from_the_region_is_kept_on_its_home_shard_and_acknowledged_only_once_it
         outcome.push(format!("read after its last let-go: {gone:?}"));
       }
       let misnamed = HomeMessage::Put {
+        configuration: 0,
         owners: vec![super::TEST_OWNER],
+        durable: true,
         identity,
         bytes: b"other bytes".to_vec(),
       }
       .encode();
-      let refused = HomeMessage::decode(&serve_remote(origin, &misnamed, budget).await);
+      let refused = HomeMessage::decode(&serve_remote((origin, local), &misnamed, budget).await);
       if !matches!(
         refused,
         Ok(HomeMessage::Answer {
@@ -493,10 +612,11 @@ fn the_healer_on_a_lone_node_moves_nothing_and_region_offers_are_idempotent() {
 }
 
 /// A-724 with A-727 a3, the barrier driven by the daemon's own publications. Do: keep a window on this shard (its
-/// ticket), then commit a publication that carried an older cut of the paged families, then one that carried the
-/// encoder's cut, as `verbs::publish_shard` does (`content_holder::image_committed`, A-870 piece 2), then keep a second.
-/// Expect: the first ticket not published before the publications nor after the older cut's, published after the
-/// encoder's cut; the second's generation past it, so a window kept after a publication waits for the next.
+/// ticket); begin the encoder's cut with a turn, as a publication does, and commit a publication that carried the older
+/// cut again; turn until the cut is encoded and commit one that carried it (`content_holder::image_committed`, A-870
+/// piece 2 with F2); then keep a second. Expect: the first ticket not published before the publications nor after the
+/// older cut's, published after the encoder's cut; the second's generation past it, so a window kept after a
+/// publication waits for the next.
 #[test]
 fn a_committed_publication_publishes_the_tickets_of_windows_kept_before_it() {
   use super::{keep_here, published_here};
@@ -508,11 +628,13 @@ fn a_committed_publication_publishes_the_tickets_of_windows_kept_before_it() {
     );
     // A-870 piece 2: a publication that carried the committed cut again (a change not yet encoded) carried no window
     // kept since, so its ticket waits; one that carried the encoder's cut publishes it.
+    let _ = crate::content_holder::image_turn(state);
     crate::content_holder::image_committed(state, false);
     assert!(
       !published_here(first.generation),
       "a publication that carried an older cut published the ticket"
     );
+    while !crate::content_holder::image_turn(state).caught_up {}
     crate::content_holder::image_committed(state, true);
     assert!(
       published_here(first.generation),
@@ -549,10 +671,15 @@ fn an_object_is_homed_in_the_region_only_once_its_homes_image_is_published() {
       let short = slates_cluster::CommitBudget::hard(budget / 50, (budget / 500).max(1));
       // Homed only once its home has published an image holding it: the wait publishes the home itself where nothing
       // else has, counted.
-      if home_in_region(origin, &shards, (bytes.clone(), super::TEST_OWNER), short)
-        .await
-        .outcome
-        .is_ok()
+      if home_in_region(
+        origin,
+        &shards,
+        (super::HomeSource::Bytes(bytes.clone()), super::TEST_OWNER),
+        short,
+      )
+      .await
+      .outcome
+      .is_ok()
         && crate::xshard::call_in_shard_time(
           origin,
           home,
@@ -579,9 +706,14 @@ fn an_object_is_homed_in_the_region_only_once_its_homes_image_is_published() {
       .unwrap();
       slates_rt::futures::detach(publisher).unwrap();
       let full = slates_cluster::CommitBudget::hard(budget, (budget / 100).max(1));
-      match home_in_region(origin, &shards, (bytes, super::TEST_OWNER), full)
-        .await
-        .outcome
+      match home_in_region(
+        origin,
+        &shards,
+        (super::HomeSource::Bytes(bytes), super::TEST_OWNER),
+        full,
+      )
+      .await
+      .outcome
       {
         Ok(homed) if homed == identity => {}
         other => outcome.push(format!("not homed after the publication: {other:?}")),
@@ -639,9 +771,14 @@ fn an_object_longer_than_a_window_is_homed_and_read_back_by_its_blake3() {
         .map(|at| u8::try_from(at % 251).unwrap_or(0))
         .collect();
       let identity = ContentId::of(&bytes);
-      match home_in_region(origin, &shards, (bytes.clone(), super::TEST_OWNER), full)
-        .await
-        .outcome
+      match home_in_region(
+        origin,
+        &shards,
+        (super::HomeSource::Bytes(bytes.clone()), super::TEST_OWNER),
+        full,
+      )
+      .await
+      .outcome
       {
         Ok(homed) if homed == identity => {}
         other => outcome.push(format!("not homed under its BLAKE3: {other:?}")),
@@ -690,7 +827,7 @@ fn a_region_object_remains_readable_when_a_landed_file_shares_its_first_window()
     .expect("an independent file whose window may leave this shard");
   let (before, after, freed) = crate::daemon::observe_at(&daemon, partition, move |state| {
     let (object, _) = super::keep_for_region(state, &bytes, &[super::TEST_OWNER]).unwrap();
-    let before = super::read_here(state, &object).as_deref() == Some(bytes.as_slice());
+    let before = super::read_here(state, &object).as_deref() == Ok(bytes.as_slice());
     let files =
       crate::vcs_store::within_budget(state, (window + independent.len()) as u64, |stores| {
         let content = stores.content_mut().unwrap();
@@ -726,7 +863,7 @@ fn a_region_object_remains_readable_when_a_landed_file_shares_its_first_window()
   );
   assert_eq!(
     after,
-    Some(window + 1),
+    Ok(window + 1),
     "the region's object must remain readable after the release of a shared window; {freed} bytes left RAM"
   );
 }
@@ -793,7 +930,7 @@ fn a_segments_texts_that_rank_on_their_shard_are_let_go_at_its_durability() {
   assert!(freed > 0, "the bytes let go counted");
   assert_eq!(
     read.as_deref(),
-    Some(b"an object the region holds here".as_slice()),
+    Ok(b"an object the region holds here".as_slice()),
     "the region's object still read whole from its home"
   );
 }
@@ -938,8 +1075,10 @@ fn a_home_message_of_another_version_is_refused_at_once_and_typed() {
       first.extend_from_slice(&[5; 32]);
       first.extend_from_slice(&3u32.to_le_bytes());
       first.extend_from_slice(b"abc");
-      let origin = crate::state::with_state(|state| state.shard).unwrap();
-      let answer = super::serve_remote(origin, &first, crate::daemon::LIVENESS_BUDGET_NS).await;
+      let (origin, local) =
+        crate::state::with_state(|state| (state.shard, state.fleet.host())).unwrap();
+      let answer =
+        super::serve_remote((origin, local), &first, crate::daemon::LIVENESS_BUDGET_NS).await;
       let refused = crate::state::with_state(|state| {
         state
           .refusals
@@ -963,4 +1102,175 @@ fn a_home_message_of_another_version_is_refused_at_once_and_typed() {
   );
   assert_eq!(refused, Some(1), "counted");
   assert_eq!(held, 0, "nothing kept");
+}
+
+/// A recovered region hold is taken only once the region's set can name it (main 01a20182's commit-2 list: a hold taken
+/// first, then given back with its release's refusal dropped, could leave the store's count and the set apart). Do:
+/// keep an object in a content store; borrow the region's set, as a step already holding it would; restore a region hold
+/// of the object. Expect: the hold refused, the object's holders as before (no hold taken that the set could not name);
+/// with the set free, the hold restored and counted in the store. Not driven red: a release of a hold just taken is
+/// never refused, so the old order's dropped refusal cannot be met.
+#[test]
+fn a_region_hold_the_set_cannot_name_is_never_taken_in_the_store() {
+  let mut content = slates_vcs::ContentStore::new(1 << 16, 1 << 8).unwrap();
+  let object = content
+    .put(b"an object a recovery holds for the region")
+    .unwrap();
+  let before = content.holders(&object);
+  let holds = [(object, vec![super::TEST_OWNER])];
+  let borrowed = super::REGION_HELD.with(|region| {
+    let _named = region.borrow_mut();
+    super::restore_region_holds(&mut content, &holds)
+  });
+  assert_eq!(
+    borrowed,
+    (0, vec![object]),
+    "refused while the set is borrowed"
+  );
+  assert_eq!(content.holders(&object), before, "no hold taken unnamed");
+  let free = super::restore_region_holds(&mut content, &holds);
+  assert_eq!(free, (1, Vec::new()), "restored once the set is free");
+  assert_eq!(content.holders(&object), before + 1, "held once more");
+}
+
+/// Main 01a20182's gate 7 (run 45398593779, release run 6: a push's pack homed short 0.9 ms after its body, never waiting
+/// its homing's budget), w-shared agreeing the instrumentation in writing, 2026-11-24. Do: on an audit daemon's shard, wait
+/// for its own image of a generation no publication will reach, so its ticket is stranded (not published and no image
+/// owed). Expect: answered not durable at once, far inside the wait's budget, never left to run it out; counted
+/// `vcs_store.homes.ticket_stranded` (and the branch logged), the counter that names this fast branch in a gate's log.
+#[test]
+fn a_stranded_tickets_wait_is_answered_not_durable_at_once_and_counted() {
+  let budget = crate::daemon::LIVENESS_BUDGET_NS;
+  let (answer, took_ns, stranded) = crate::test_store::run_on_first(
+    &crate::daemon::audit_daemon(),
+    move || async move {
+      let shard = crate::state::with_state(|state| state.shard).unwrap();
+      let ticket = super::HomeTicket {
+        shard,
+        generation: u64::MAX >> 1,
+      };
+      let began = slates_rt::futures::now_ns();
+      let answer = super::published_within(shard, ticket, budget).await;
+      let took_ns = slates_rt::futures::now_ns().saturating_sub(began);
+      let stranded = crate::state::with_state(|state| {
+        state
+          .refusals
+          .get(super::HOME_TICKET_STRANDED)
+          .copied()
+          .unwrap_or(0)
+      })
+      .unwrap_or(0);
+      (answer, took_ns, stranded)
+    },
+    std::time::Duration::from_nanos(budget.saturating_mul(4)),
+  );
+  assert_eq!((answer, stranded), (Some(false), 1));
+  assert!(
+    took_ns < budget / 2,
+    "answered at once, not at the budget: {took_ns} of {budget} ns"
+  );
+}
+
+/// A-902's rule under A-912 (main 01a20182's ruling of 2026-11-24: a home behind its sender answers at once, never holding
+/// the put). One node plays the home, its shard's configuration installed by the test. Do: install a configuration (one
+/// past the node's own) that ranks every window at another member, then serve puts from the region:
+/// (a) from a member carrying the next version;
+/// (b) from a member this node's configuration does not name, at this node's own version;
+/// (c) from a member carrying this node's own version;
+/// (d) after installing the carried version, ranking this node (its only member), the put of (a) again.
+/// Expect: (a) and (b) answered `Behind` with the installed version at once (within a tenth of the budget), counted
+/// answered behind; (c) refused `NotAHome` at once, not counted; (d) kept. Red before A-912: (a) and (b) held for this
+/// node's install (A-902's wait), answered only once it landed or the budget ran out.
+#[test]
+fn a_home_behind_its_senders_configuration_answers_behind_at_once_and_keeps_once_it_installs() {
+  use slates_cluster::homes::{HomeMessage, HomeOutcome, HomeRefusal};
+  let outcome = crate::test_store::run_on_first(
+    &crate::daemon::audit_daemon_of(2),
+    || async {
+      let budget = crate::daemon::LIVENESS_BUDGET_NS;
+      let mut outcome: Vec<String> = Vec::new();
+      let Some((origin, local, own)) = crate::state::with_state(|state| {
+        (
+          state.shard,
+          state.fleet.host(),
+          state.fleet.configuration().clone(),
+        )
+      }) else {
+        return vec!["no shard state".to_owned()];
+      };
+      let other = slates_db::HostId(local.0 ^ 1);
+      let stranger = slates_db::HostId(local.0 ^ 2);
+      let answered = || {
+        crate::state::with_state(|state| {
+          state
+            .refusals
+            .get(super::BEHIND_ANSWERED)
+            .copied()
+            .unwrap_or(0)
+        })
+        .unwrap_or(0)
+      };
+      let install = |version: u64, members: Vec<slates_db::HostId>| {
+        let mut configuration = own.clone();
+        configuration.version = version;
+        let _ = crate::state::with_state(|state| {
+          state.fleet.install_configuration(configuration, &members)
+        });
+      };
+      let put = |index: usize, configuration: u64| {
+        let bytes = window(1000 + index);
+        HomeMessage::Put {
+          identity: ContentId::of(&bytes).0,
+          configuration,
+          owners: vec![super::TEST_OWNER],
+          durable: true,
+          bytes,
+        }
+        .encode()
+      };
+      let outcome_of = |reply: &[u8]| match HomeMessage::decode(reply) {
+        Ok(HomeMessage::Answer { outcome, .. }) => Some(outcome),
+        _ => None,
+      };
+      let behind = own.version.saturating_add(1);
+      let ahead = behind.saturating_add(1);
+      install(behind, vec![other]);
+      for (case, sender, carried) in [("(a)", other, ahead), ("(b)", stranger, behind)] {
+        let before = answered();
+        let began = slates_rt::futures::now_ns();
+        let reply = super::serve_remote((origin, sender), &put(0, carried), budget).await;
+        let took = slates_rt::futures::now_ns().saturating_sub(began);
+        let got = outcome_of(&reply);
+        if got != Some(HomeOutcome::Behind { installed: behind }) || took > budget / 10 {
+          outcome.push(format!(
+            "{case} not answered Behind at once: {got:?} in {took} ns"
+          ));
+        }
+        if answered() != before + 1 {
+          outcome.push(format!("{case} not counted answered behind"));
+        }
+      }
+      let before = answered();
+      let reply = super::serve_remote((origin, other), &put(2, behind), budget).await;
+      if outcome_of(&reply) != Some(HomeOutcome::Refused(HomeRefusal::NotAHome))
+        || answered() != before
+      {
+        outcome.push(format!(
+          "(c) not refused NotAHome at once: {:?}",
+          outcome_of(&reply)
+        ));
+      }
+      install(ahead, vec![local]);
+      let reply = super::serve_remote((origin, other), &put(0, ahead), budget).await;
+      if !matches!(outcome_of(&reply), Some(HomeOutcome::Kept { .. })) {
+        outcome.push(format!(
+          "(d) not kept once installed: {:?}",
+          outcome_of(&reply)
+        ));
+      }
+      outcome
+    },
+    std::time::Duration::from_secs(60),
+  );
+  assert!(outcome.is_empty(), "{outcome:#?}");
 }

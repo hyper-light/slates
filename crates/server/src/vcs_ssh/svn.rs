@@ -68,7 +68,7 @@
 //! canonical URLs); the drop's ending above.
 
 use slates_db::catalog::{Principal, RepositoryId, RepositoryRecord, VcsTool};
-use slates_svn::commit::drive::{Due, Green, HeldTexts, NeedText, TextSink, Work};
+use slates_svn::commit::drive::{Due, Green, HeldTexts, TextSink, Work};
 use slates_svn::commit::record::Record;
 use slates_svn::find::{Found as FoundUrl, find_repository};
 use slates_svn::handshake::{self, Access, Repository, Unserved as Refusal};
@@ -85,7 +85,7 @@ use crate::repository::svn_commit::{self, Committed};
 use crate::vcs_hooks::{self, CommittedView, HookPoint, LockToken, PendingView};
 use crate::vcs_http::git::Repositories;
 use crate::vcs_policy::{self, Right};
-use crate::vcs_store::svn_view::{BroughtText, FetchedPiece};
+use crate::vcs_store::svn_view::{BroughtBases, FetchedPiece};
 use crate::vcs_svn::{
   HookSite, Hooked, Located, Location, MERGEINFO, post_lock_hook, pre_lock_hooks,
   revision_property_hook, run_hook,
@@ -185,12 +185,6 @@ pub(crate) trait SvnStores {
     wanted: slates_svn::reads::Wanted,
   ) -> Option<FetchedPiece> {
     let _ = (id, wanted);
-    None
-  }
-  /// Brings back a landed base text `need` of repository `id` whole into this shard's content store for a commit's
-  /// text delta (`BroughtText::bring`); none where the store cannot give it or all texts stay in memory.
-  async fn bring(&mut self, id: RepositoryId, need: NeedText) -> Option<BroughtText> {
-    let _ = (id, need);
     None
   }
   /// Locates which shard holds the repository named by `found` across the daemon's partitions (`vcs_svn::locate`);
@@ -309,6 +303,13 @@ impl<C: Command, T: Command> Command for EitherCommand<C, T> {
       Self::Tunnel(command) => command.paced(sent),
     }
   }
+
+  fn write_waits(&mut self) {
+    match self {
+      Self::Other(command) => command.write_waits(),
+      Self::Tunnel(command) => command.write_waits(),
+    }
+  }
 }
 
 impl<S, R, V> Services for SvnServices<S, R, V>
@@ -343,9 +344,9 @@ pub(crate) struct SvnCommand<R, V> {
   /// The text piece a drive waited for and the session fetched (C2 stage B part 2), held while the drive reads on in it:
   /// given back when the drive waits for another, when the read's answer ends, or with the session.
   fetched: Option<FetchedPiece>,
-  /// A landed base text brought back whole while a commit applies delta windows against it: given back on drop, file
-  /// change, exit from edit, or shard migration.
-  brought: Option<BroughtText>,
+  /// The bases its commit's drive waited for and the session brought back (`Due::Text`), held for the commit's life:
+  /// given back once no commit is under way, before shard migration, or with the session.
+  brought: BroughtBases,
   /// A repository located on another shard, carried across `Next::Move` and opened immediately on arrival on the owner
   /// shard.
   pending_open: Option<(FoundUrl, Located)>,
@@ -387,8 +388,6 @@ enum Received {
   Wrote,
   /// A drive waits for a text's piece read through the node's changeset store (C2 stage B part 2).
   Waiting(slates_svn::reads::Wanted),
-  /// A commit's text delta waits for its landed base text to be brought back whole.
-  NeedText(NeedText),
   /// The client answered the greeting with this URL.
   Opened {
     /// The URL.
@@ -443,7 +442,6 @@ impl Received {
       }
       Turn::Wrote => Received::Wrote,
       Turn::Waiting(wanted) => Received::Waiting(wanted),
-      Turn::NeedText(need) => Received::NeedText(need),
       Turn::Opened { open, consumed } => Received::Opened {
         url: open.url.to_vec(),
         consumed,
@@ -476,7 +474,7 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
       repositories,
       stores,
       fetched: None,
-      brought: None,
+      brought: BroughtBases::default(),
       pending_open: None,
       principal: principal.clone(),
       user: crate::lfs::owner_name(principal).into_bytes(),
@@ -493,12 +491,34 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
     })
   }
 
+  /// What a step settles before it answers its call ([`Self::stepped`]): the piece the last wait fetched stays held while
+  /// the read goes on, since a call reads only a quantum of the drive's steps in it (goal 93), and goes once its answer
+  /// ended; a refusal the commit's drive answered is named in the daemon's log (the client is told Subversion's words
+  /// alone); and the bases a commit brought back, its own, are given back once none is under way (landed, refused or
+  /// aborted).
+  fn settle_before_step(&mut self) {
+    if !self.connection.fetching() {
+      self.fetched = None;
+    }
+    if let Some(refused) = self.connection.take_drive_refused() {
+      slates_machine::log_line!(
+        "slates-server: a Subversion commit's drive refused over SSH: {refused}"
+      );
+    }
+    if matches!(
+      self.connection.waiting(),
+      slates_svn::serve::Waiting::Command | slates_svn::serve::Waiting::Ended
+    ) {
+      self.brought.give_back();
+    }
+  }
+
   /// One step (the module doc): the connection's call over the input held, the tunnel's answer to what it asks, and the
   /// bytes it took given back.
   async fn stepped(&mut self, gone: ClientGone<'_>) -> Stepped {
     if let Some(status) = self.exit {
       self.fetched = None;
-      self.brought = None;
+      self.brought.give_back();
       return exited(status);
     }
     if let Some((found_url, located)) = self.pending_open.take() {
@@ -506,14 +526,7 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
       return self.consumed(0);
     }
     let received = self.received();
-    // The piece the last wait fetched stays held while the read goes on, since a call reads only a quantum of the
-    // drive's steps in it (goal 93); its answer ended, the piece goes.
-    if !self.connection.fetching() {
-      self.fetched = None;
-    }
-    if !matches!(self.connection.waiting(), Waiting::Edit) {
-      self.brought = None;
-    }
+    self.settle_before_step();
     self.dispatch_received(received, gone).await
   }
 
@@ -524,10 +537,6 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
       Received::Wrote => 0,
       Received::Waiting(wanted) => {
         self.fetch_piece(wanted).await;
-        0
-      }
-      Received::NeedText(need) => {
-        self.bring_text(need).await;
         0
       }
       Received::Took(consumed) => consumed,
@@ -585,19 +594,6 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
     // A piece the node's store cannot give ends the session: the drive would wait for it again.
     match self.stores.fetch(id, wanted).await {
       Some(piece) => self.fetched = Some(piece),
-      None => self.not_held(),
-    }
-  }
-
-  /// Brings back one let-go base text for an edit drive, ending the session if absent.
-  async fn bring_text(&mut self, need: NeedText) {
-    self.brought = None;
-    let Some(id) = self.opened.as_ref().map(|record| record.id) else {
-      self.not_held();
-      return;
-    };
-    match self.stores.bring(id, need).await {
-      Some(brought) => self.brought = Some(brought),
       None => self.not_held(),
     }
   }
@@ -691,7 +687,7 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
           let here = crate::state::with_state(|state| state.shard);
           if here != Some(located.shard) {
             self.fetched = None;
-            self.brought = None;
+            self.brought.give_back();
             let target = located.shard;
             self.pending_open = Some((found_url, located));
             return Some(target);
@@ -725,7 +721,7 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
       }
     };
     let root_url = url.get(..root).unwrap_or(url);
-    self.open_record(record, root_url);
+    self.open_record(record, root_url, url);
     None
   }
 
@@ -742,11 +738,21 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
       return;
     };
     let root_url = found_url.root_url(located.depth);
-    self.open_record(record, &root_url);
+    self.open_record(record, &root_url, &found_url.url);
   }
 
-  /// Checks policy and store presence on the owner shard and opens `record` with `root_url`.
-  fn open_record(&mut self, record: RepositoryRecord, root_url: &[u8]) {
+  /// Checks takeover move, policy, and store presence on the owner shard and opens `record` with `root_url`.
+  fn open_record(&mut self, record: RepositoryRecord, root_url: &[u8], url: &[u8]) {
+    // A repository a takeover moved from this node (A-921 part 2): svnserve's vocabulary has no move, so it is refused as
+    // a repository not here, counted and logged, never served from the stale copy.
+    if self.repositories.moved_here(&record) {
+      crate::fleet::count_refusal(crate::vcs_ssh::site::MOVED_REFUSED);
+      slates_machine::log_line!(
+        "slates-server: svnserve over SSH refused repository {:?}: moved to another node by a takeover",
+        record.id
+      );
+      return self.refuse_url(Refusal::NoRepository { url });
+    }
     if !matches!(
       vcs_policy::reaches(&record, &self.principal, &TUNNEL_RIGHTS),
       Ok(true)
@@ -1048,6 +1054,11 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
         )
         .await
       }
+      // A delta's base let go (A-760 (b) 4d): brought back whole for the drive, which takes its chunk again.
+      Due::Text { identity } => crate::vcs_svn::HookAnswer {
+        verdict: Some(self.brought.bring(id, *identity).await),
+        ..crate::vcs_svn::HookAnswer::default()
+      },
     };
     // No verdict: the client left during the run (the module doc's hooks).
     let Some(answer) = ran.verdict else {

@@ -260,21 +260,22 @@ fn incoming(object: &unpack::Object) -> Incoming<'_> {
 /// B2, a push read in place while judged (main's ruling B part 2). Do: for each captured push, hand a push its pack
 /// seven bytes a call, as a client's bytes arrive, and admit each object its reader resolved where its entry begins,
 /// keeping none of the objects' bytes; read every object back through the push. Expect: each object's bytes those of
-/// the whole read, deltas against an earlier entry and against an object held outside the pack among them; the content
-/// store holding nothing more; what the push keeps lately within its pack's length.
+/// the whole read, deltas against an earlier entry and against an object held outside the pack among them, read from
+/// the pack's put as it is under way (main's order of 2026-11-26, C3: content once on arrival); the content store grown
+/// by no more than the pack, none of its objects inflated; what the push keeps lately within its pack's length.
 #[test]
 fn b2_every_object_of_a_push_read_where_it_lies_in_its_pack_is_the_object_read_whole() {
   for (name, request, before) in PUSHES {
     let (pack, held) = captured(request, before);
     let whole = read_whole(&pack, &held);
-    let store = ContentStore::new(1 << 26, SMALL_WINDOW).unwrap();
+    let mut store = ContentStore::new(1 << 26, SMALL_WINDOW).unwrap();
     let used = store.used();
     let naming = GitNaming {
       format: ObjectFormat::Sha1,
     };
     let mut push = Push::new(ObjectFormat::Sha1);
     for piece in pack.chunks(7) {
-      push.extend_pack(piece);
+      push.extend_pack(&mut store, piece).unwrap();
     }
     for object in &whole.objects {
       push
@@ -297,10 +298,12 @@ fn b2_every_object_of_a_push_read_where_it_lies_in_its_pack_is_the_object_read_w
         object.offset
       );
     }
-    assert_eq!(
-      store.used(),
-      used,
-      "{name}: the store holds none of the push's objects"
+    // The push's pack is put in the store as it arrives (content once on arrival), never its objects inflated.
+    let grown = store.used().saturating_sub(used);
+    assert!(
+      grown <= u64::try_from(pack.len()).unwrap(),
+      "{name}: the store grew {grown} bytes for a {}-byte pack",
+      pack.len()
     );
     assert!(
       push.kept_lately() <= pack.len(),
@@ -310,11 +313,59 @@ fn b2_every_object_of_a_push_read_where_it_lies_in_its_pack_is_the_object_read_w
   }
 }
 
+/// Gate r870 (main 01a20182: SHA-1 with collision detection was 13,182 of a push's 23,218 samples, half of it each
+/// object named a second time on admission). Do: for each captured push, admit every object its reader resolved twice
+/// over, into two pushes: once named again (`admit_placed`) and once under the name the reader gave it
+/// (`admit_placed_named`). Expect: each object admitted under the same id with the same outcome in both, and every
+/// object read back alike through each: the reader's name is the store's naming of the same bytes.
+#[test]
+fn r870_an_object_admitted_under_its_readers_name_is_the_object_named_again() {
+  for (name, request, before) in PUSHES {
+    let (pack, held) = captured(request, before);
+    let whole = read_whole(&pack, &held);
+    let mut store = ContentStore::new(1 << 26, SMALL_WINDOW).unwrap();
+    let naming = GitNaming {
+      format: ObjectFormat::Sha1,
+    };
+    let (mut named_again, mut named_by_reader) =
+      (Push::new(ObjectFormat::Sha1), Push::new(ObjectFormat::Sha1));
+    named_again.extend_pack(&mut store, &pack).unwrap();
+    named_by_reader.extend_pack(&mut store, &pack).unwrap();
+    for object in &whole.objects {
+      let again = named_again
+        .admit_placed::<_, Infallible>(&store, &naming, (incoming(object), object.offset))
+        .unwrap_or_else(|refused| panic!("{name} at {}: {refused:?}", object.offset));
+      let by_reader = named_by_reader
+        .admit_placed_named::<Infallible>(&store, (incoming(object), object.offset), object.id)
+        .unwrap_or_else(|refused| panic!("{name} at {}: {refused:?}", object.offset));
+      assert_eq!(again, by_reader, "{name} at {}", object.offset);
+    }
+    let outside = Located {
+      entries: BTreeMap::new(),
+      held: &held,
+    };
+    for object in &whole.objects {
+      let read = |push: &Push| {
+        push
+          .bytes(&store, &outside, &object.id)
+          .and_then(Result::ok)
+          .map(|read| read.as_ref().to_vec())
+      };
+      assert_eq!(
+        read(&named_again),
+        read(&named_by_reader),
+        "{name} at {}",
+        object.offset
+      );
+    }
+  }
+}
+
 /// B2's resident bound (Ada's MEMORY SIZING rule: resident ≤ k×N + base). Do: push 64 blobs of 64 KiB each, each one
 /// byte repeated (git/git's v1.5.0 push is 9.4 MiB of pack for 304.6 MiB of objects; these deflate further), once held
 /// in the content store as they arrive (`Push::admit`, what a push did before) and once where each lies in the pack
 /// (`Push::admit_placed`), its reader's bytes kept as read lately. Expect: held in place, the push's resident (what the
-/// store grew by, its pack and what it keeps lately) within twice its pack; held in the store, past it, every object
+/// store grew by, its pack put there, the window its put holds and what it keeps lately) within twice its pack; held in the store, past it, every object
 /// inflated. Both printed, before and after.
 #[test]
 fn b2_an_in_flight_push_holds_its_pack_and_not_its_objects_inflated() {
@@ -345,7 +396,7 @@ fn b2_an_in_flight_push_holds_its_pack_and_not_its_objects_inflated() {
 
   let used = store.used();
   let mut placed = Push::new(ObjectFormat::Sha1);
-  placed.extend_pack(&pack);
+  placed.extend_pack(&mut store, &pack).unwrap();
   for object in read_whole(&pack, &Held(BTreeMap::new())).objects {
     placed
       .admit_placed::<_, Infallible>(&store, &naming, (incoming(&object), object.offset))
@@ -353,7 +404,7 @@ fn b2_an_in_flight_push_holds_its_pack_and_not_its_objects_inflated() {
     placed.keep_read(object.offset, object.kind, object.content);
   }
   let grown = usize::try_from(store.used().saturating_sub(used)).unwrap();
-  let after = grown + placed.pack().len() + placed.kept_lately();
+  let after = grown + placed.pack_held() + placed.kept_lately();
   println!(
     "b2 in-flight resident: {BLOBS} objects, {inflated} bytes inflated, a pack of {} bytes; held in the store {before} \
      bytes, held in place {after} bytes ({grown} in the store, {} kept lately)",
@@ -388,7 +439,7 @@ fn a_landed_push_is_read_where_it_lies_in_its_stored_pack() {
     format: ObjectFormat::Sha1,
   };
   let mut push = Push::new(ObjectFormat::Sha1);
-  push.extend_pack(&pack);
+  push.extend_pack(&mut store, &pack).unwrap();
   let used = store.used();
   for object in &whole.objects {
     push
@@ -542,7 +593,7 @@ fn landed_create_in(window: usize) -> (Repository, ContentStore, Vec<unpack::Obj
     format: ObjectFormat::Sha1,
   };
   let mut push = Push::new(ObjectFormat::Sha1);
-  push.extend_pack(&pack);
+  push.extend_pack(&mut store, &pack).unwrap();
   for object in &whole.objects {
     push
       .admit_placed::<_, Infallible>(&store, &naming, (incoming(object), object.offset))
@@ -755,7 +806,7 @@ fn landed_ofs_in(window: usize) -> (Repository, ContentStore, Vec<unpack::Object
     format: ObjectFormat::Sha1,
   };
   let mut push = Push::new(ObjectFormat::Sha1);
-  push.extend_pack(&pack);
+  push.extend_pack(&mut store, &pack).unwrap();
   for object in &whole.objects {
     push
       .admit_placed::<_, Infallible>(&store, &naming, (incoming(object), object.offset))
@@ -1038,6 +1089,255 @@ fn r165_an_encodings_object_read_past_its_header_reads_stops_at_a_window_let_go_
   assert!(kept_again == kept, "the same clone of the same fragments");
 }
 
+/// Shape: the files of each version's tree in B8's red, enough that its root tree crosses a `PIECE2_WINDOW` window.
+const WALKED_FILES: usize = 12;
+
+/// B8 of the landed let-go's lift (main's order of 2026-11-26, the read sweep's B8: the encoding's tree walk). A
+/// version's encoding walks its root tree beside its previous version's to name each changed file's base, and both
+/// trees lie in landed packs whose windows may be let go. Do: land green 1's two versions of [`WALKED_FILES`] files,
+/// each its own pack of whole entries, in a store of 256-byte windows; let every window of both packs go; encode
+/// version 1 a unit a turn, bringing back the window each turn stopped at (`Encoding::waiting`); then encode it with
+/// nothing let go; clone each. Expect: the let-go encoding stopped in its walk and walked the one pair of trees the
+/// resident one walked, and the two clones are byte for byte the same. Red before: the walk's tree read refused the
+/// encoding `Unreadable`.
+#[test]
+fn b8_an_encodings_tree_walk_stops_at_a_let_go_tree_and_keeps_the_same_fragments() {
+  let (walk_stops, walked, kept) = walked_encoding(false);
+  let (walk_stops_again, walked_again, kept_again) = walked_encoding(true);
+  assert_eq!((walk_stops, walked, walked_again), (0, 1, 1));
+  assert!(walk_stops_again > 0, "the walk met a let-go tree");
+  assert!(kept_again == kept, "the same clone of the same fragments");
+}
+
+/// Version 1's encoding in [`b8_an_encodings_tree_walk_stops_at_a_let_go_tree_and_keeps_the_same_fragments`], every
+/// window of both packs let go first where `let_go`: the stops its walk made, the pairs of trees it walked, and the
+/// clone after it, every window brought back.
+fn walked_encoding(let_go: bool) -> (u64, u64, Vec<u8>) {
+  use crate::store::{Encoding, Progress, Turn};
+  let (mut repository, mut store, packs) = landed_versions_in(PIECE2_WINDOW);
+  if let_go {
+    packs
+      .iter()
+      .for_each(|pack| let_go_every_window(&mut store, pack));
+  }
+  let mut encoding = Encoding::fragments(&repository, &store, 1, 1).unwrap();
+  let mut clock = super::Ticks(0);
+  let mut walk_stops = 0;
+  for _ in 0..100_000 {
+    let turn = Turn {
+      clock: &mut clock,
+      exchange: super::EXCHANGE,
+      quantum_ns: 1,
+    };
+    let progress = encoding
+      .advance(&mut repository, &mut store, turn)
+      .unwrap_or_else(|refused| panic!("the encoding after {walk_stops} walk stops: {refused:?}"));
+    if progress == Progress::Done {
+      break;
+    }
+    if let Some(waited) = encoding.waiting() {
+      walk_stops += u64::from(encoding.stage_index() == 0);
+      bring_back_from_either(&mut store, &packs, &waited);
+    }
+  }
+  let walked = encoding.counters().trees_walked;
+  packs
+    .iter()
+    .for_each(|pack| bring_back_every_window(&mut store, pack));
+  let clone = super::Answer::objects(&super::reached_now(&repository, &store, 1));
+  let (cloned, _) = super::streamed(&repository, &store, clone, u64::MAX);
+  (walk_stops, walked, cloned)
+}
+
+/// Green 1 at two versions of [`WALKED_FILES`] files in one tree, the second changing every other file, each version
+/// landed as a push's pack of whole entries in a store of `window`-byte windows: the repository, the store, the packs.
+fn landed_versions_in(window: usize) -> (Repository, ContentStore, [Vec<u8>; 2]) {
+  let mut store = ContentStore::new(1 << 26, window).unwrap();
+  let mut repository = Repository::new(ObjectFormat::Sha1);
+  let mut parent = None;
+  let packs = [0, 1].map(|version| {
+    let (objects, head) = walked_version(version, parent);
+    let pack = whole_entries_pack(&objects);
+    land_whole_pack(&mut repository, &mut store, (&pack, head));
+    parent = Some(head);
+    pack
+  });
+  (repository, store, packs)
+}
+
+/// Version `version`'s commit over its files, its parent `parent`: the objects it pushes (the commit, the tree, and
+/// the files it changed, every file in version 0) and the commit's id.
+fn walked_version(version: u64, parent: Option<ObjectId>) -> (Vec<super::Made>, ObjectId) {
+  use crate::objects::tree::Mode;
+  let format = ObjectFormat::Sha1;
+  let changed = |at: usize| version == 0 || at.is_multiple_of(2);
+  let files: Vec<super::Made> = (0..WALKED_FILES)
+    .map(|at| {
+      let made_in = if changed(at) { version } else { 0 };
+      super::blob(format, format!("file {at}, version {made_in}\n").as_bytes())
+    })
+    .collect();
+  let names: Vec<String> = (0..WALKED_FILES).map(|at| format!("f{at:03}")).collect();
+  let entries: Vec<(Mode, &[u8], ObjectId)> = names
+    .iter()
+    .zip(&files)
+    .map(|(name, file)| (Mode::File, name.as_bytes(), file.id))
+    .collect();
+  let root = super::tree(format, &entries);
+  let parents: Vec<ObjectId> = parent.into_iter().collect();
+  let head = super::commit(format, root.id, &parents, version + 1);
+  let id = head.id;
+  let mut objects = vec![head, root];
+  objects.extend(
+    files
+      .into_iter()
+      .enumerate()
+      .filter(|(at, _)| changed(*at))
+      .map(|(_, file)| file),
+  );
+  (objects, id)
+}
+
+/// `objects` as a pack of whole entries, each deflated.
+fn whole_entries_pack(objects: &[super::Made]) -> Vec<u8> {
+  use std::io::Write as _;
+
+  use crate::entry::{self, Header, Representation};
+  let mut pack = Vec::new();
+  let count = u32::try_from(objects.len()).unwrap();
+  let mut writer = crate::pack::Writer::new(ObjectFormat::Sha1, count, &mut pack);
+  let mut at = entry::PACK_HEADER_LEN;
+  for object in objects {
+    let header = Header {
+      representation: Representation::Whole(object.kind),
+      size: crate::to_u64(object.content.len()),
+    };
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&object.content).unwrap();
+    let zlib = encoder.finish().unwrap();
+    entry::write(header, at, &mut writer).unwrap();
+    crate::out::Out::put(&mut writer, &zlib);
+    at += entry::written_len(header, at).unwrap() + crate::to_u64(zlib.len());
+  }
+  writer.finish().unwrap();
+  pack
+}
+
+/// `pack` landed as a push's, held where it lies, moving green 1 to `head`, as [`landed_create_in`] lands its push.
+fn land_whole_pack(
+  repository: &mut Repository,
+  store: &mut ContentStore,
+  (pack, head): (&[u8], ObjectId),
+) {
+  let whole = read_whole(pack, &Held(BTreeMap::new()));
+  let naming = GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  let mut push = Push::new(ObjectFormat::Sha1);
+  push.extend_pack(store, pack).unwrap();
+  for object in &whole.objects {
+    push
+      .admit_placed::<_, Infallible>(store, &naming, (incoming(object), object.offset))
+      .unwrap();
+  }
+  repository.seal(store, &mut push).unwrap();
+  repository.stage(store, &mut push).unwrap();
+  let moved = repository.admit(store, &push, 1, Some(head)).unwrap();
+  repository.commit(store, &mut push, &[moved]).unwrap();
+  super::derive_all(repository, store);
+  push.abandon(store).unwrap();
+}
+
+/// Brings back the window a turn stopped at (`waited`) from whichever of `packs` holds it.
+fn bring_back_from_either(store: &mut ContentStore, packs: &[Vec<u8>], waited: &Waited) {
+  let (window, start, len) = store
+    .away_window(&waited.pack, waited.len, waited.offset)
+    .expect("the window met is let go");
+  let from = usize::try_from(start).unwrap();
+  let to = from + usize::try_from(len).unwrap();
+  let bytes = packs
+    .iter()
+    .find_map(|pack| {
+      pack
+        .get(from..to)
+        .filter(|bytes| ContentId::of(bytes) == window)
+    })
+    .expect("one of the packs holds the window");
+  store.bring_back(&window, bytes).unwrap();
+}
+
+/// B9 of the landed let-go's lift (main 01a20182's ruling of 2026-11-27 07:21: a hook's view, a reader the read sweep
+/// missed). A hook's view holds whole the objects no kept part holds, each read where it lies in its landed pack, which
+/// may be let go. Do: land the `create` push in a store of 256-byte windows, nothing encoded; open the view of `main`
+/// at its version; let every window of the pack go; seal each of the view's packs a unit a turn, bringing back the
+/// window a refused step names and taking the step again; then the same with nothing let go. Expect: the let-go seal
+/// stopped at least once, each stop `ReadRefused::NotYet` naming a let-go window, and its seals the resident ones.
+/// Red before: the seal refused `Read(Unreadable)`.
+#[test]
+fn b9_a_hook_views_seal_stops_at_a_let_go_window_and_seals_as_it_would_resident() {
+  let (resident, _) = hook_view_sealed(false);
+  let (let_go, stops) = hook_view_sealed(true);
+  assert!(stops > 0, "a let-go window met");
+  assert!(let_go == resident, "the same seals");
+}
+
+/// [`b9_a_hook_views_seal_stops_at_a_let_go_window_and_seals_as_it_would_resident`]'s view of the landed `create`
+/// push sealed, every window let go first where `let_go`: its packs' seals, and the stops the sealing made.
+fn hook_view_sealed(let_go: bool) -> (Vec<crate::store::hook_view::Seal>, usize) {
+  use crate::store::hook_view::{HookView, Quantum, ReadRefused, SealRefused, ShownRef, Snapshot};
+  let (repository, mut store, _, pack) = landed_create_in(PIECE2_WINDOW);
+  let refs = [ShownRef {
+    name: b"refs/heads/main",
+    green: 1,
+    version: 0,
+  }];
+  let snapshot = Snapshot {
+    refs: &refs,
+    head: b"refs/heads/main",
+  };
+  let view = HookView::open(
+    &repository,
+    &mut store,
+    &snapshot,
+    None,
+    &mut Admission::new(1 << 26),
+  )
+  .unwrap();
+  if let_go {
+    let_go_every_window(&mut store, &pack);
+  }
+  let names: Vec<ObjectId> = view.packs().map(|(name, _)| name).collect();
+  let mut stops = 0;
+  let mut seals = Vec::new();
+  for name in names {
+    let mut sealing = view.sealing(&name).unwrap();
+    let mut clock = super::Ticks(0);
+    for _ in 0..100_000 {
+      let quantum = Quantum {
+        clock: &mut clock,
+        ns: 0,
+      };
+      match view.seal_step(&mut sealing, (&store, &repository), quantum) {
+        Ok(true) => break,
+        Ok(false) => {}
+        Err(SealRefused::Read(ReadRefused::NotYet { waited })) => {
+          stops += 1;
+          bring_back_the_window_met(&mut store, &pack, &waited);
+        }
+        Err(other) => panic!("the seal after {stops} stops: {other:?}"),
+      }
+    }
+    let seal = view.seal(
+      sealing,
+      &repository,
+      &mut store,
+      &mut Admission::new(1 << 26),
+    );
+    seals.push(seal.unwrap());
+  }
+  (seals, stops)
+}
+
 /// Lets go every `PIECE2_WINDOW` window of `pack` the store still holds, each marked landed first.
 fn let_go_every_window(store: &mut ContentStore, pack: &[u8]) {
   for window in pack.chunks(PIECE2_WINDOW).map(ContentId::of) {
@@ -1233,6 +1533,37 @@ fn a864_a_window_never_brought_back_is_stopped_at_once_then_refused_never_waited
   );
 }
 
+/// Forks `repository`, widens the fork's read cache within a fetch admission, reads `commit`
+/// through the fork so its delta-base scratch populates, charges it to `store`, and verifies that
+/// releasing the fork restores `store.used()` exactly.
+fn assert_fork_release_discharges_recent_charges(
+  repository: &mut Repository,
+  store: &mut ContentStore,
+  commit: &ObjectId,
+) {
+  let before_fork = store.used();
+  let fork = repository.fork(store).unwrap();
+  let obj_row = fork.object(store, commit).unwrap();
+  let (row, content) = fork.indexed(store, commit).unwrap();
+  assert_eq!(
+    fork.widen_read_cache(row.len, &mut Admission::new(u64::MAX)),
+    crate::store::Widening::Grown
+  );
+  assert!(fork.row_bytes(store, &row, content).is_some());
+  assert_eq!(obj_row.position, row.position);
+  assert!(
+    fork.recent_bytes() > 0,
+    "a widened forked repository must cache read objects"
+  );
+  fork.true_up_recent(store);
+  fork.release(store).unwrap();
+  assert_eq!(
+    store.used(),
+    before_fork,
+    "releasing a fork must discharge all recent charges"
+  );
+}
+
 /// Wave 6C regression (bug fix = failing test first): committing a push whose pack populated
 /// `Push::keep_read` + `true_up_recent` must discharge its recent-reads charge on `ContentStore`
 /// before discarding `Scratch`; releasing a forked `Repository` whose reads populated `recent` must
@@ -1247,11 +1578,17 @@ fn committing_a_push_and_releasing_a_fork_discharge_recent_charges() {
     format: ObjectFormat::Sha1,
   };
   let mut push = Push::new(ObjectFormat::Sha1);
-  push.extend_pack(&pack);
+  push.extend_pack(&mut store, &pack).unwrap();
   for object in &whole.objects {
     push
       .admit_placed::<_, Infallible>(&store, &naming, (incoming(object), object.offset))
       .unwrap();
+  }
+  assert_eq!(
+    push.widen_reading(&mut Admission::new(u64::MAX)),
+    crate::store::Widening::Grown
+  );
+  for object in &whole.objects {
     push.keep_read(object.offset, object.kind, object.content.clone());
   }
   push.true_up_recent(&mut store);
@@ -1268,31 +1605,75 @@ fn committing_a_push_and_releasing_a_fork_discharge_recent_charges() {
   repository.commit(&mut store, &mut push, &[moved]).unwrap();
   push.abandon(&mut store).unwrap();
 
-  // Fork the repository, read an object through the fork so its delta-base scratch populates,
-  // charge it to `store`, and release the fork; the fork's recent budget must be non-zero AND its
-  // release must restore `store.used()` exactly.
-  let before_fork = store.used();
-  let fork = repository.fork(&mut store).unwrap();
-  let obj_row = fork.object(&store, &commit).unwrap();
-  let (row, content) = fork.indexed(&store, &commit).unwrap();
-  assert!(fork.row_bytes(&store, &row, content).is_some());
-  assert_eq!(obj_row.position, row.position);
-  assert!(
-    fork.recent_bytes() > 0,
-    "a forked repository must inherit the delta-base scratch budget"
-  );
-  fork.true_up_recent(&mut store);
-  fork.release(&mut store).unwrap();
-  assert_eq!(
-    store.used(),
-    before_fork,
-    "releasing a fork must discharge all recent charges"
-  );
+  assert_fork_release_discharges_recent_charges(&mut repository, &mut store, &commit);
 
   repository.release(&mut store).unwrap();
   assert_eq!(
     store.used(),
     0,
     "committing a push and releasing the repository must leave zero leaked charge"
+  );
+}
+
+/// Main's order of 2026-11-26 (C3 (b): a push's read cache asked within what its admission grants, never sized by its
+/// input alone: one object of 100 MB at depth 50 would ask 5 GB). Do: hand a push the captured `create` push's pack and
+/// admit its objects where they lie; widen its reads with an admission of one byte, then of all it asks. Expect: the
+/// first refused, the budget as it was (none), every object still read back whole, its chain rebuilt; the second grown
+/// to the chain's ask, `Recent::budget_keeping` of (its deepest chain and one) times its longest object.
+#[test]
+fn a_pushs_read_cache_is_widened_within_its_grant_and_reads_past_it_whole() {
+  let (name, request, before) = PUSHES[0];
+  let (pack, held) = captured(request, before);
+  let whole = read_whole(&pack, &held);
+  let mut store = ContentStore::new(1 << 26, SMALL_WINDOW).unwrap();
+  let naming = GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  let mut push = Push::new(ObjectFormat::Sha1);
+  push.extend_pack(&mut store, &pack).unwrap();
+  for object in &whole.objects {
+    push
+      .admit_placed::<_, Infallible>(&store, &naming, (incoming(object), object.offset))
+      .unwrap_or_else(|refused| panic!("{name} at {}: {refused:?}", object.offset));
+  }
+  let refused = push.widen_reading(&mut Admission::new(1));
+  assert_eq!(
+    refused,
+    crate::store::Widening::Refused,
+    "{name}: past the grant"
+  );
+  assert_eq!(push.reading_budget(), 0, "{name}: the budget as it was");
+  let outside = Located {
+    entries: BTreeMap::new(),
+    held: &held,
+  };
+  for object in &whole.objects {
+    let read = push
+      .bytes(&store, &outside, &object.id)
+      .unwrap_or_else(|| panic!("{name}: {} not held", object.id))
+      .unwrap_or_else(|refused| panic!("{name} at {}: {refused:?}", object.offset));
+    assert_eq!(
+      read.as_ref(),
+      object.content.as_slice(),
+      "{name} at {}",
+      object.offset
+    );
+  }
+  let asked = crate::store::packed::Recent::budget_keeping(
+    push
+      .deepest()
+      .saturating_add(1)
+      .saturating_mul(push.largest()),
+  );
+  let grown = push.widen_reading(&mut Admission::new(u64::MAX));
+  assert_eq!(
+    grown,
+    crate::store::Widening::Grown,
+    "{name}: within the grant"
+  );
+  assert_eq!(
+    u64::try_from(push.reading_budget()).unwrap(),
+    asked,
+    "{name}: the chain's ask"
   );
 }

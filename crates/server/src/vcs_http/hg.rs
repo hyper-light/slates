@@ -542,6 +542,11 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
     else {
       return refused_with(Status::NOT_FOUND, Fields::new(), true);
     };
+    // A repository a takeover moved from this node is answered with where it went (A-921 part 2): Mercurial follows a
+    // `307` at its first request, as git does (measured, hg 7.2.4).
+    if let Some(elsewhere) = self.repositories.elsewhere(&repository).await {
+      return super::git::moved(head, elsewhere);
+    }
     if let Some(refused) = judged(&repository, &principal, head, routed.command) {
       return refused;
     }
@@ -795,6 +800,9 @@ pub(crate) struct HgExchange<S: HgStores> {
   past_room: bool,
   /// Write-wait tracker feeding the shard's learned compression estimator (§4.17.3).
   pacing: crate::vcs_store::upload::Pacing,
+  /// When a streamed answer began, until it ends: its span counted then
+  /// ([`crate::vcs_store::hg_view::STREAM_SPAN_NS`]).
+  streamed_since: Option<u64>,
 }
 
 impl<S: HgStores> HgExchange<S> {
@@ -844,11 +852,22 @@ impl<S: HgStores> HgExchange<S> {
       request_room: room,
       past_room: false,
       pacing: crate::vcs_store::upload::Pacing::default(),
+      streamed_since: None,
     })
   }
 }
 
 impl<S: HgStores> Exchange for HgExchange<S> {
+  fn sent(&mut self, sent: crate::vcs_store::upload::Sent) {
+    // Main's hg leg at 608930048 (2026-11-25): a stream's turns ran about 100 ms apart; each write of its turns counted.
+    if self.answered.is_some() || self.generation.is_some() {
+      crate::vcs_store::hg_view::write_taken(sent.ns, sent.waited);
+    }
+    if let Some(taught) = self.pacing.sent(sent) {
+      HG_COMPRESSION.with(|cell| cell.borrow_mut().learn_link(taught));
+    }
+  }
+
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
     if self.past_room {
       return Ok(());
@@ -917,6 +936,7 @@ impl<S: HgStores> Exchange for HgExchange<S> {
     .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
     let mut made = made;
     if let Made::Streamed(ref mut streamed) = made {
+      self.streamed_since = Some(slates_rt::futures::now_ns());
       // Taken in the turn the answer began, with no wait between, so every later turn reads what this one read.
       let mut held = Admission::new(self.request_room);
       let generation = self
@@ -982,6 +1002,11 @@ impl<S: HgStores> Exchange for HgExchange<S> {
           let more = self.turn(&mut streamed, out)?;
           if !more {
             self.generation = None;
+            if let Some(since) = self.streamed_since.take() {
+              crate::vcs_store::hg_view::stream_spanned(
+                slates_rt::futures::now_ns().saturating_sub(since),
+              );
+            }
             return Ok(false);
           }
           let elapsed = slates_rt::futures::now_ns().saturating_sub(started);
@@ -995,12 +1020,6 @@ impl<S: HgStores> Exchange for HgExchange<S> {
         }
       }
       None => Ok(false),
-    }
-  }
-
-  fn sent(&mut self, sent: crate::vcs_store::upload::Sent) {
-    if let Some(taught) = self.pacing.sent(sent) {
-      HG_COMPRESSION.with(|cell| cell.borrow_mut().learn_link(taught));
     }
   }
 }
@@ -1025,11 +1044,14 @@ impl<S: HgStores> HgExchange<S> {
     let before_out = out.len();
     let before_plain = streamed.plain_bytes();
     let engine = streamed.engine();
+    let mut units = 0u64;
+    let mut at_ceiling = false;
     let turned = self
       .stores
       .lend_held(generation, &mut admission, |store, room| {
         let mut taken = false;
         loop {
+          units = units.saturating_add(1);
           match streamed.step(store, room, out) {
             // A step that asks the changeset store ends the turn: the store answers before the next one.
             Ok(true) if slates_hg::render::StoreWants::wants(&*streamed).is_some() => {
@@ -1041,11 +1063,10 @@ impl<S: HgStores> HgExchange<S> {
                 break Ok(true);
               }
               let elapsed = slates_rt::futures::now_ns().saturating_sub(start);
-              if elapsed >= quantum
-                && (slates_rt::futures::others_waiting()
-                  || out.len().saturating_sub(before_out) >= slates_http::MAX_LINE
-                  || elapsed >= ceiling)
-              {
+              let stop_waiting = slates_rt::futures::others_waiting()
+                || out.len().saturating_sub(before_out) >= slates_http::MAX_LINE;
+              if elapsed >= quantum && (stop_waiting || elapsed >= ceiling) {
+                at_ceiling = !stop_waiting;
                 break Ok(true);
               }
             }
@@ -1060,6 +1081,11 @@ impl<S: HgStores> HgExchange<S> {
         }
       });
     let finished = slates_rt::futures::now_ns();
+    let report = slates_pace::Report {
+      units,
+      stop: at_ceiling.then_some(slates_pace::Stop::Ceiling),
+      ..slates_pace::Report::default()
+    };
     crate::vcs_store::hg_view::turn_taken();
     let out_delta = u64::try_from(out.len().saturating_sub(before_out)).unwrap_or(u64::MAX);
     let plain_delta = streamed.plain_bytes().saturating_sub(before_plain);
@@ -1073,6 +1099,7 @@ impl<S: HgStores> HgExchange<S> {
         );
       });
     }
+    crate::vcs_store::hg_view::turn_lasted(finished.saturating_sub(start), &report);
     // A-724 piece 3d: what the turn wrote, learned as the fetch's demand once its answer ends.
     self.stores.wrote(generation, out_delta);
     match turned {

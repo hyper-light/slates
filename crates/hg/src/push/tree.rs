@@ -77,6 +77,14 @@ pub enum LayoutRefusal {
   },
   /// A directory's name A-618's key cannot hold: never met, every name being thirty-two bytes.
   Unnamed,
+  /// A changeset or manifest the repository holds whose text is not at hand (goal 93, C1 (1): those logs' texts let go
+  /// once landed): its owner reads it from the node's changeset store, brings it back and lays the tree out again.
+  NotAtHand {
+    /// Its log: the changelog or the manifest log.
+    log: crate::index::Log<'static>,
+    /// Its node.
+    node: Node,
+  },
   /// More than the request's admission had left.
   PastAdmission(PastAdmission),
 }
@@ -107,6 +115,9 @@ pub struct Trees<'v, H: ?Sized> {
   dirs: BTreeMap<ObjectKey, Vec<TreeEntry>>,
   /// Each file node a laid-out manifest names, with the path naming it: where its revision is found.
   paths: BTreeMap<Node, Vec<u8>>,
+  /// A line's owed push's trees, named by their changesets ([`changeset_tree`]), each with its root directory's name:
+  /// what [`Layout::lay_out_owed`] resolved. Empty for a push's own works, which name their roots.
+  roots: BTreeMap<ObjectKey, ObjectKey>,
 }
 
 /// One directory being laid out: its path and its entries so far.
@@ -125,6 +136,7 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
       held,
       dirs: BTreeMap::new(),
       paths: BTreeMap::new(),
+      roots: BTreeMap::new(),
     }
   }
 
@@ -136,10 +148,16 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
   ) -> Result<ObjectKey, LayoutRefusal> {
     let text = match self.verified.changeset(changeset) {
       Some(arrived) => Cow::Borrowed(arrived.text.as_slice()),
-      None => self
-        .held
-        .changeset_text(changeset)
-        .ok_or(LayoutRefusal::MissingChangeset { node: *changeset })?,
+      None => match self.held.changeset_text(changeset) {
+        Some(text) => text,
+        None if self.held.holds_changeset(changeset) => {
+          return Err(LayoutRefusal::NotAtHand {
+            log: crate::index::Log::Changelog,
+            node: *changeset,
+          });
+        }
+        None => return Err(LayoutRefusal::MissingChangeset { node: *changeset }),
+      },
     };
     let manifest = changeset::decode(&text)
       .and_then(|read| read.manifest_node())
@@ -158,8 +176,16 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
   ) -> Result<ObjectKey, LayoutRefusal> {
     let verified = self.verified;
     let held = self.held;
-    let text =
-      manifest_text(verified, held, node).ok_or(LayoutRefusal::MissingManifest { node: *node })?;
+    let text = match manifest_text(verified, held, node) {
+      Some(text) => text,
+      None if held.holds_manifest(node) => {
+        return Err(LayoutRefusal::NotAtHand {
+          log: crate::index::Log::Manifest,
+          node: *node,
+        });
+      }
+      None => return Err(LayoutRefusal::MissingManifest { node: *node }),
+    };
     let entries =
       manifest::decode(&text).map_err(|fault| LayoutRefusal::Manifest { node: *node, fault })?;
     let mut stack = vec![Open {
@@ -288,8 +314,10 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
 }
 
 impl<H: Held + ?Sized> PushObjects for Trees<'_, H> {
+  /// The directory `id` names; a changeset's tree an owed push names ([`changeset_tree`]) is its root directory.
   fn tree(&self, id: ObjectKey) -> Result<Vec<TreeEntry>, Unavailable> {
-    self.dirs.get(&id).cloned().ok_or(Unavailable::Missing)
+    let dir = self.roots.get(&id).copied().unwrap_or(id);
+    self.dirs.get(&dir).cloned().ok_or(Unavailable::Missing)
   }
 
   fn blob_len(&self, id: ObjectKey) -> Result<u64, Unavailable> {
@@ -300,20 +328,21 @@ impl<H: Held + ?Sized> PushObjects for Trees<'_, H> {
     self.bytes(id)
   }
 
+  /// The file revision `id`'s bytes named by their identity (A-887): the repository's content store holds a revision's
+  /// bytes as an object of their own, its metadata block apart (`verify::FileNames`, A-767 C1), so a file written whole
+  /// from them is named for that object, with or without a copy's metadata. A revision the push brought is named from
+  /// its text; one the repository holds, by its names, unread.
   fn blob_named(&self, id: ObjectKey) -> Option<slates_merge::named::Identity> {
-    if !self.held.stores_named_files() {
+    if !self.held.stores_bytes() {
       return None;
     }
     let node = Node::try_from(id.as_bytes()).ok()?;
     let path = self.paths.get(&node)?;
-    if self.verified.file(path, &node).is_some() {
-      return None;
-    }
-    let names = self.held.file_names(path, &node)?;
-    if names.block.is_some() {
-      return None;
-    }
-    let len = self.held.file_bytes_len(path, &node)?;
+    let names = match self.verified.file(path, &node) {
+      Some(arrived) => crate::push::verify::FileNames::of(&arrived.text)?,
+      None => self.held.file_names(path, &node)?,
+    };
+    let len = self.bytes_len(id).ok()?;
     Some(slates_merge::named::Identity {
       hash: names.bytes.0,
       len,
@@ -437,11 +466,94 @@ pub fn work(
 
 /// A version's trees laid out, owned (A-767 C1, the push spin w-balance found): what a work's build keeps between its
 /// turns, so its manifests are laid out once, not a turn at a time.
+#[derive(Default)]
 pub struct Layout {
   /// Every directory laid out, by its name.
   dirs: BTreeMap<ObjectKey, Vec<TreeEntry>>,
   /// Each file node a laid-out manifest names, with the path naming it.
   paths: BTreeMap<Node, Vec<u8>>,
+  /// The changesets laid out for a line's owed push, each with its root directory's name ([`Trees::roots`]).
+  roots: BTreeMap<ObjectKey, ObjectKey>,
+}
+
+/// The name a line's owed push gives changeset `node`'s tree (P2 for Mercurial, main's ruling (A) of 2026-11-26): the
+/// changeset's own node, so the push owes its trees by what Mercurial names them and lays none out when it lands; its
+/// materialization lays out both and resolves each to its root directory ([`Layout::lay_out_owed`]). Twenty bytes, so
+/// never a directory's thirty-two; a file node is twenty too, but a builder asks a tree only of what it holds as a tree.
+/// None only for a node no key can hold, which a twenty-byte node never is.
+pub fn changeset_tree(node: &Node) -> Option<ObjectKey> {
+  ObjectKey::new(node.as_slice())
+}
+
+impl Layout {
+  /// Lays out changeset `changeset`'s tree for a line's owed push, over `revisions` (the repository's, through the
+  /// materialization's lend), its root resolved from the changeset's name ([`changeset_tree`]): one changeset a call, so
+  /// a materialization lays out its base's and its head's a turn each. A text not at hand is refused
+  /// ([`LayoutRefusal::NotAtHand`]) for its owner to read from the node's changeset store and give back, then call again.
+  pub fn lay_out_owed(
+    &mut self,
+    changeset: &Node,
+    revisions: (&Verified, &(impl Held + ?Sized)),
+    admission: &mut Admission,
+  ) -> Result<(), LayoutRefusal> {
+    let key =
+      changeset_tree(changeset).ok_or(LayoutRefusal::MissingChangeset { node: *changeset })?;
+    if self.roots.contains_key(&key) {
+      return Ok(());
+    }
+    let (verified, held) = revisions;
+    let mut trees = Trees {
+      verified,
+      held,
+      dirs: core::mem::take(&mut self.dirs),
+      paths: core::mem::take(&mut self.paths),
+      roots: core::mem::take(&mut self.roots),
+    };
+    let root = trees.lay_out_changeset(changeset, admission);
+    self.dirs = trees.dirs;
+    self.paths = trees.paths;
+    self.roots = trees.roots;
+    self.roots.insert(key, root?);
+    Ok(())
+  }
+
+  /// Whether changeset `changeset`'s tree is laid out ([`Layout::lay_out_owed`]).
+  pub fn laid_out(&self, changeset: &Node) -> bool {
+    changeset_tree(changeset).is_some_and(|key| self.roots.contains_key(&key))
+  }
+
+  /// These trees over `revisions` (the repository's, lent for one turn of a line's owed build) handed to `read` as the
+  /// objects the build reads ([`PushObjects`]), as a push's work's turn reads them ([`WorkBuild::advance`]): what the
+  /// materializer's lend gives the green's own owed build (`slates_merge::Green::materializing`), so one builder makes
+  /// every tool's owed push.
+  pub fn lend(
+    &mut self,
+    (verified, held): (&Verified, &(impl Held + ?Sized)),
+    read: &mut dyn FnMut(&dyn PushObjects),
+  ) {
+    let trees = Trees {
+      verified,
+      held,
+      dirs: core::mem::take(&mut self.dirs),
+      paths: core::mem::take(&mut self.paths),
+      roots: core::mem::take(&mut self.roots),
+    };
+    read(&trees);
+    self.dirs = trees.dirs;
+    self.paths = trees.paths;
+    self.roots = trees.roots;
+  }
+
+  /// The ask of the node's changeset store for the file revision `building`'s last turn waited for
+  /// ([`push::Building::waiting`]), its text within `most` bytes, as [`WorkBuild::ask_waited`] asks a push's: none where
+  /// it waited for nothing these trees name.
+  pub fn waited(&self, building: &push::Building, most: u64) -> Option<super::held::TextAsk> {
+    let node = building
+      .waiting()
+      .and_then(|id| Node::try_from(id.as_bytes()).ok())?;
+    let path = self.paths.get(&node).cloned()?;
+    Some(super::held::TextAsk::new(path, node, most))
+  }
 }
 
 /// A push's work built a unit a turn (A-767 C1, the push spin: a 64 MiB file's work built in one step spun its shard
@@ -491,6 +603,7 @@ pub fn begin_work(
     layout: Layout {
       dirs: trees.dirs,
       paths: trees.paths,
+      roots: trees.roots,
     },
     building,
     asked: None,
@@ -540,11 +653,13 @@ impl WorkBuild {
       held,
       dirs: core::mem::take(&mut self.layout.dirs),
       paths: core::mem::take(&mut self.layout.paths),
+      roots: core::mem::take(&mut self.layout.roots),
     };
     let advanced = self.building.advance(green, &trees);
     self.layout = Layout {
       dirs: trees.dirs,
       paths: trees.paths,
+      roots: trees.roots,
     };
     advanced.map(|built| built.map_err(WorkRefused::Push))
   }

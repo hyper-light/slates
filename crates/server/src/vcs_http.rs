@@ -257,6 +257,16 @@ impl<'s> ClientGone<'s> {
   }
 }
 
+/// Counter: the nanoseconds from a reply run's yield to the connection's next poll, summed over the edge's replies (main's
+/// hg leg at 608930048: a stream's turns about 100 ms apart). Until 2026-11-25 it was counted at a request body run's
+/// yield, so a streamed answer, which has no body, counted none. Format: a counter name in the status report.
+pub(crate) const REPLY_YIELD_GAP_NS: &str = "vcs_http.reply_yield_gap_ns";
+/// Counter: the longest such gap, kept as a maximum. Format: a counter name in the status report.
+pub(crate) const REPLY_YIELD_GAP_MOST_NS: &str = "vcs_http.reply_yield_gap_most_ns";
+/// Counter: the reply runs' yields those gaps were counted over: against [`REPLY_YIELD_GAP_NS`], a gap's mean. Format: a
+/// counter name in the status report.
+pub(crate) const REPLY_YIELDS: &str = "vcs_http.reply_yields";
+
 /// A service's exchange for one request: it takes the request's body a run at a time and gives its reply a run at a time,
 /// each run handed on before the next is asked (the engine writes before it reads again).
 pub(crate) trait Exchange {
@@ -297,6 +307,11 @@ pub(crate) trait Exchange {
   /// pack-streaming service to release its per-repository fetch gate so a slow reader never
   /// head-of-line blocks sibling fetches.
   fn reply_overdue(&mut self) {}
+
+  /// Hears that a write of what the connection sends while this exchange is served found the socket full and now waits
+  /// for the peer (A-859; main 01a20182's ruling (a) of 2026-11-23 20:08): told at the write's first pend, once the
+  /// edge counts it live ([`WRITES_WAITING`]), before its [`Exchange::sent`]. Nothing by default.
+  fn write_waits(&mut self) {}
 }
 
 /// How a site answers a request's head.
@@ -477,6 +492,14 @@ impl<G: Exchange, H: Exchange, S: Exchange> Exchange for ToolExchange<G, H, S> {
       Self::Svn(exchange) => exchange.reply_overdue(),
     }
   }
+
+  fn write_waits(&mut self) {
+    match self {
+      Self::Git(exchange) => exchange.write_waits(),
+      Self::Hg(exchange) => exchange.write_waits(),
+      Self::Svn(exchange) => exchange.write_waits(),
+    }
+  }
 }
 
 /// Whether `head` is a Git LFS request (the batch, locks and transfer API under `<repo>/info/lfs`), read within `room`:
@@ -544,6 +567,9 @@ pub(crate) struct EdgeState {
   waits: RefCell<PhaseWaits>,
   /// The counts.
   counts: Cell<Counts>,
+  /// The writes waiting on their clients now, each from its first pend until it ends or is dropped ([`WriteWaiting`]):
+  /// at most one a seat.
+  writes_waiting: Cell<u64>,
 }
 
 impl EdgeState {
@@ -556,12 +582,18 @@ impl EdgeState {
       arriving: Cell::new(0),
       waits: RefCell::new(PhaseWaits::default()),
       counts: Cell::new(Counts::default()),
+      writes_waiting: Cell::new(0),
     }
   }
 
   /// What the edge has counted.
   pub(crate) fn counts(&self) -> Counts {
     self.counts.get()
+  }
+
+  /// The writes waiting on their clients now ([`WRITES_WAITING`]).
+  pub(crate) fn writes_waiting(&self) -> u64 {
+    self.writes_waiting.get()
   }
 
   /// The connections being served: the seats taken, in O(1).
@@ -818,6 +850,44 @@ fn here() -> Option<Kept<EdgeState>> {
   HERE.with(Cell::get)
 }
 
+/// Format: the status row of the writes this shard's HTTP edge has waiting on their clients now (A-859; main
+/// 01a20182's ruling (a) of 2026-11-23 20:08): a reading at the report, not a count, each write from its first pend to
+/// its end ([`WriteWaiting`]).
+pub(crate) const WRITES_WAITING: &str = "vcs_http.writes_waiting";
+
+/// [`WRITES_WAITING`]'s reading on this shard: none where no edge is kept here.
+pub(crate) fn writes_waiting_here() -> u64 {
+  here()
+    .and_then(|edge| edge.with(EdgeState::writes_waiting))
+    .unwrap_or(0)
+}
+
+/// A write of the edge waiting on its client, counted live in the edge's state ([`WRITES_WAITING`]) from its first pend
+/// until it ends or is dropped, its connection reaped or cancelled included.
+struct WriteWaiting(Kept<EdgeState>);
+
+impl WriteWaiting {
+  /// Counts a write of `state`'s edge waiting.
+  fn begin(state: Kept<EdgeState>) -> WriteWaiting {
+    state.with(|state| {
+      state
+        .writes_waiting
+        .set(state.writes_waiting.get().saturating_add(1));
+    });
+    WriteWaiting(state)
+  }
+}
+
+impl Drop for WriteWaiting {
+  fn drop(&mut self) {
+    self.0.with(|state| {
+      state
+        .writes_waiting
+        .set(state.writes_waiting.get().saturating_sub(1));
+    });
+  }
+}
+
 /// Serves the edge `state` keeps on `listener` until the listener fails or its task ends (the module doc): each
 /// connection a child task deciding its requests with a site `site` makes for it, here or on the shard it moves to.
 /// Refused at once for a cleartext edge off loopback, and when `state` is not on this shard.
@@ -872,11 +942,17 @@ where
       Ok(task) => {
         let _ = state.with(|state| state.set_task(slot, task));
         if detach(task).is_err() {
+          slates_machine::log_line!(
+            "slates-server: a version-control HTTP connection's task was not detached"
+          );
           crate::fleet::count_refusal(NOT_DETACHED);
         }
       }
       // The refused task's future, its seat with it, was dropped: the seat is given back.
       Err(_) => {
+        slates_machine::log_line!(
+          "slates-server: a version-control HTTP connection's task could not be spawned; the connection closed"
+        );
         crate::fleet::count_refusal(SPAWN_REFUSED);
       }
     }
@@ -957,6 +1033,15 @@ thread_local! {
   static HTTP_READ_SCRATCH: core::cell::RefCell<Vec<u8>> = const { core::cell::RefCell::new(Vec::new()) };
 }
 
+/// What [`Socket::write`] tells its caller while writing: the socket filled and now waits on the peer (once, at the
+/// first pend after [`WriteWaiting`] is live), or the phase's wait bound passed (once).
+enum WriteNotice {
+  /// The write pended for the first time and is counted live.
+  Pending,
+  /// The wait deadline passed while writing.
+  Overdue,
+}
+
 /// A connection's socket (holds no per-connection read buffer; reads borrow [`HTTP_READ_SCRATCH`] synchronously).
 struct Socket {
   /// The stream.
@@ -1007,23 +1092,44 @@ impl Socket {
     }
   }
 
-  /// Writes `bytes` whole, `overdue` called if `deadline_ns` passes first: whether the write found the socket full and
-  /// waited for the peer to take bytes (A-859 part A: a link's pace), and whether the wait was overdue.
+  /// Writes `bytes` whole, calling `notify(WriteNotice::Pending)` once at the write's first pend after [`WriteWaiting`]
+  /// counts it live in `state` (A-859), and `notify(WriteNotice::Overdue)` once if `deadline_ns` passes first: returns
+  /// whether the write found the socket full and waited for the peer (A-859 part A: a link's pace), and whether the
+  /// wait was overdue.
   async fn write(
     &mut self,
+    state: Kept<EdgeState>,
     bytes: &[u8],
     deadline_ns: u64,
-    overdue: impl FnMut(),
+    mut notify: impl FnMut(WriteNotice),
   ) -> (Waited<bool>, bool) {
     let started_ns = now_ns();
     let mut write = std::pin::pin!(self.stream.write_all(bytes));
-    let mut pended = false;
-    let write = std::future::poll_fn(move |cx| {
-      let polled = write.as_mut().poll(cx);
-      pended |= polled.is_pending();
-      polled.map(|written| written.map(|()| pended))
-    });
-    waited(awaited(write, deadline_ns, overdue).await, started_ns)
+    let mut deadline = std::pin::pin!(sleep(deadline_ns.saturating_sub(started_ns)));
+    let mut held = None;
+    let mut passed = false;
+    let outcome = std::future::poll_fn(|cx| {
+      if let Poll::Ready(written) = write.as_mut().poll(cx) {
+        return Poll::Ready(Ok((written.map(|()| held.is_some()), passed)));
+      }
+      if held.is_none() {
+        held = Some(WriteWaiting::begin(state));
+        notify(WriteNotice::Pending);
+      }
+      if !passed {
+        match deadline.as_mut().poll(cx) {
+          Poll::Ready(Ok(())) => {
+            passed = true;
+            notify(WriteNotice::Overdue);
+          }
+          Poll::Ready(Err(refusal)) => return Poll::Ready(Err(refusal)),
+          Poll::Pending => {}
+        }
+      }
+      Poll::Pending
+    })
+    .await;
+    waited(outcome, started_ns)
   }
 }
 
@@ -1056,6 +1162,9 @@ struct Started<E> {
   /// Body runs already handed to the exchange for this request: the first run avoids a pointless yield so
   /// single-packet POSTs proceed straight to `body_end`, while multi-run uploads yield cooperatively between runs.
   body_runs: usize,
+  /// Whether this exchange has already returned `Ok(true)` from `reply`, so even its terminal run yields and counts
+  /// `REPLY_YIELDS` while single-shot replies skip the trailing yield.
+  streamed: bool,
 }
 
 /// One connection's parts beside its engine: its socket, its edge and seat, its waits, its site and the service its
@@ -1077,6 +1186,8 @@ struct Parts<S: Site> {
   service: Option<Started<S::Exchange>>,
   /// The reply's run being handed on.
   reply: Vec<u8>,
+  /// The bytes the connection has written on this shard: what an abnormal end logs beside its reason ([`count_end`]).
+  written: u64,
 }
 
 impl<S: Site> Parts<S> {
@@ -1137,6 +1248,7 @@ impl<S: Site> Parts<S> {
       return Flow::End(Why::Failed);
     };
     let bytes = u64::try_from(connection.output().len()).unwrap_or(u64::MAX);
+    self.written = self.written.saturating_add(bytes);
     let waited = {
       let Self {
         socket,
@@ -1147,13 +1259,22 @@ impl<S: Site> Parts<S> {
       } = self;
       let state = *state;
       let slot = *slot;
-      let marker = move || {
-        let _ = state.with(|state| state.mark(slot, Some(overdue)));
-        if let Some(started) = service.as_mut() {
-          started.exchange.reply_overdue();
+      let notify = move |notice: WriteNotice| match notice {
+        WriteNotice::Pending => {
+          if let Some(started) = service.as_mut() {
+            started.exchange.write_waits();
+          }
+        }
+        WriteNotice::Overdue => {
+          let _ = state.with(|state| state.mark(slot, Some(overdue)));
+          if let Some(started) = service.as_mut() {
+            started.exchange.reply_overdue();
+          }
         }
       };
-      socket.write(connection.output(), deadline_ns, marker).await
+      socket
+        .write(state, connection.output(), deadline_ns, notify)
+        .await
     };
     connection.written();
     let took = match &waited.0 {
@@ -1266,6 +1387,7 @@ impl<S: Site> Parts<S> {
           head_only,
           fields_given: false,
           body_runs: 0,
+          streamed: false,
         });
         connection.decide(Decision::Serve {
           fields,
@@ -1305,6 +1427,9 @@ impl<S: Site> Parts<S> {
         }
       }
       Err(Failed(status)) => {
+        slates_machine::log_line!(
+          "slates-server: a version-control HTTP request's body was refused {status:?}"
+        );
         self.service = None;
         connection.fail(status);
       }
@@ -1323,37 +1448,56 @@ impl<S: Site> Parts<S> {
       None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     };
     if let Err(Failed(status)) = ended {
+      slates_machine::log_line!(
+        "slates-server: a version-control HTTP request's end was refused {status:?}"
+      );
       self.service = None;
       connection.fail(status);
     }
     Flow::Go
   }
 
-  /// Passes the service's next reply run to the engine, or the reply's end, then yields: one run a turn. The service's
-  /// reply status and its reply fields go to the engine first, once, before any of the reply.
+  /// Sends the service's reply status and reply fields to the engine once before the first reply run; returns `false`
+  /// when the request was failed or left the reply phase.
+  async fn give_reply_fields(&mut self, connection: &mut Connection) -> bool {
+    let Some(started) = self.service.as_mut() else {
+      connection.fail(Status::INTERNAL_SERVER_ERROR);
+      return false;
+    };
+    if started.fields_given {
+      return true;
+    }
+    started.fields_given = true;
+    connection.reply_status(started.exchange.reply_status());
+    // A status the engine refused (another than `200` on a streamed route, or one no reply's content may follow)
+    // failed the request.
+    if connection.phase() != Phase::Reply {
+      self.service = None;
+      return false;
+    }
+    match started.exchange.reply_fields().await {
+      Ok(fields) => {
+        connection.reply_fields(fields);
+        true
+      }
+      Err(Failed(status)) => {
+        self.service = None;
+        connection.fail(status);
+        false
+      }
+    }
+  }
+
+  /// Passes the service's next reply run to the engine, or the reply's end, yielding on streamed runs: one run a turn.
+  /// The service's reply status and its reply fields go to the engine first, once, before any of the reply.
   async fn reply(&mut self, connection: &mut Connection) -> Flow {
+    if !self.give_reply_fields(connection).await {
+      return Flow::Go;
+    }
     let Some(started) = self.service.as_mut() else {
       connection.fail(Status::INTERNAL_SERVER_ERROR);
       return Flow::Go;
     };
-    if !started.fields_given {
-      started.fields_given = true;
-      connection.reply_status(started.exchange.reply_status());
-      // A status the engine refused (another than `200` on a streamed route, or one no reply's content may follow)
-      // failed the request.
-      if connection.phase() != Phase::Reply {
-        self.service = None;
-        return Flow::Go;
-      }
-      match started.exchange.reply_fields().await {
-        Ok(fields) => connection.reply_fields(fields),
-        Err(Failed(status)) => {
-          self.service = None;
-          connection.fail(status);
-          return Flow::Go;
-        }
-      }
-    }
     if started.head_only {
       self.service = None;
       connection.reply_end();
@@ -1361,11 +1505,12 @@ impl<S: Site> Parts<S> {
     }
     self.reply.clear();
     let gone = ClientGone::watching(&self.socket.stream);
-    match started.exchange.reply(&mut self.reply, gone).await {
+    let was_streamed = started.streamed;
+    let should_yield = match started.exchange.reply(&mut self.reply, gone).await {
       Ok(true) => {
+        started.streamed = true;
         connection.reply(&self.reply);
-        // Streaming reply with more runs to come: yield so large transfers share the shard.
-        yield_now().await;
+        true
       }
       Ok(false) => {
         if !self.reply.is_empty() {
@@ -1374,12 +1519,21 @@ impl<S: Site> Parts<S> {
         self.reply = Vec::new();
         self.service = None;
         connection.reply_end();
+        was_streamed
       }
       Err(Failed(status)) => {
         self.reply = Vec::new();
+        // Its head is out, so the client sees its connection end, not this status: logged (goal 93).
+        slates_machine::log_line!(
+          "slates-server: a version-control HTTP reply under way was failed {status:?}"
+        );
         self.service = None;
         connection.fail(status);
+        false
       }
+    };
+    if should_yield {
+      yield_reply_run().await;
     }
     Flow::Go
   }
@@ -1420,9 +1574,20 @@ impl<S: Site> Parts<S> {
   /// The module doc's loop: takes `connection`'s steps until it ends or moves to another shard.
   async fn serve(&mut self, connection: &mut Connection) -> Exit {
     loop {
+      let phase = connection.phase();
       match self.step(connection).await {
         Flow::Go => {}
-        Flow::End(why) => return Exit::Ended(why),
+        Flow::End(why) => {
+          // A connection that ends on a failure, not a close, ends a client's request it may be part way through
+          // answering: logged with the phase it failed in, as nothing the client sees names it (goal 93, the
+          // `v3_takeover` gate's push-0 disconnect).
+          if matches!(why, Why::Failed) {
+            slates_machine::log_line!(
+              "slates-server: a version-control HTTP connection failed in {phase:?}"
+            );
+          }
+          return Exit::Ended(why);
+        }
         Flow::Move(shard) => return Exit::Moved(shard),
       }
     }
@@ -1445,6 +1610,19 @@ impl<S: Site> Parts<S> {
       Next::Close => Flow::End(Why::Closed),
     }
   }
+}
+
+/// Yields between streamed reply runs and records the gap to the next poll (`REPLY_YIELDS`,
+/// `REPLY_YIELD_GAP_NS`, `REPLY_YIELD_GAP_MOST_NS`; main's hg leg at 608930048).
+async fn yield_reply_run() {
+  let yielded = now_ns();
+  yield_now().await;
+  let gap = now_ns().saturating_sub(yielded);
+  let _ = crate::state::with_state(|state| {
+    state.count(REPLY_YIELDS, 1);
+    state.count(REPLY_YIELD_GAP_NS, gap);
+    state.count_max(REPLY_YIELD_GAP_MOST_NS, gap);
+  });
 }
 
 /// How a connection's loop left: it ended, or its connection moves to another shard.
@@ -1476,10 +1654,11 @@ async fn drive<S, M>(
     secure: connection.secure(),
     service: None,
     reply: Vec::new(),
+    written: 0,
   };
   match parts.serve(&mut connection).await {
     Exit::Ended(why) => {
-      count_end(parts.state, why, connection.ended());
+      count_end(parts.state, why, (connection.ended(), parts.written));
       drop(seat);
     }
     Exit::Moved(shard) => {
@@ -1536,6 +1715,11 @@ where
   if slates_rt::registry::send_control(shard, slates_rt::control::Control::Spawn(Box::new(arrive)))
     .is_err()
   {
+    // Logged as well as counted (goal 93, the `v3_takeover` gate's push-0 disconnect named nothing): the client sees
+    // only its connection end.
+    slates_machine::log_line!(
+      "slates-server: a version-control HTTP connection's move to shard {shard} was refused; the connection closed"
+    );
     crate::fleet::count_refusal(MOVE_REFUSED);
   }
 }
@@ -1555,6 +1739,9 @@ where
     make,
   } = moving;
   let (Some(state), Ok(stream)) = (here(), TcpStream::from_owned(stream)) else {
+    slates_machine::log_line!(
+      "slates-server: a version-control HTTP connection moved here was lost: no edge state, or its socket not adopted"
+    );
     crate::fleet::count_refusal(ARRIVAL_LOST);
     return;
   };
@@ -1563,10 +1750,16 @@ where
   )) {
     Ok(task) => {
       if detach(task).is_err() {
+        slates_machine::log_line!(
+          "slates-server: a version-control HTTP connection's task was not detached"
+        );
         crate::fleet::count_refusal(NOT_DETACHED);
       }
     }
     Err(_) => {
+      slates_machine::log_line!(
+        "slates-server: a version-control HTTP connection's task could not be spawned; the connection closed"
+      );
       crate::fleet::count_refusal(SPAWN_REFUSED);
     }
   }
@@ -1643,9 +1836,17 @@ impl Drop for Arriving {
 /// Counts how a connection ended: by its loop's reason, then by the engine's. Called before the connection's socket
 /// closes, so its client cannot see the end before the count; a refusal was counted as it ended the connection
 /// (`Parts::close_write`), a reap as it was chosen ([`EdgeState::seating`]).
-fn count_end(state: Kept<EdgeState>, why: Why, ended: Option<Ended>) {
+fn count_end(state: Kept<EdgeState>, why: Why, (ended, written): (Option<Ended>, u64)) {
   if why == Why::Failed {
     crate::fleet::count_refusal(SOCKET_FAILED);
+  }
+  // Any end but a client's close between requests or a completed reply is logged with the engine's reason (goal 93:
+  // the `v3_takeover` gate's push-0 disconnect ended where nothing said why).
+  if why == Why::Failed || !matches!(ended, Some(Ended::Peer | Ended::Completed)) {
+    slates_machine::log_line!(
+      "slates-server: a version-control HTTP connection ended {why:?}, the engine's end {ended:?}, {written} bytes \
+       written (a chunked reply has no length to set them against)"
+    );
   }
   let failed = why == Why::Failed || matches!(ended, Some(Ended::Tls | Ended::Aborted));
   if failed {

@@ -26,12 +26,33 @@ pub struct IndexHeld<'a> {
   index: &'a HgIndex,
   /// The store holding its rows' contents.
   store: &'a ContentStore,
+  /// Changesets' and manifests' texts given by node, read in their objects' place: texts let go once landed, read
+  /// back from the node's changeset store whole (goal 93, C1 (1)).
+  given: &'a [(Node, Vec<u8>)],
 }
 
 impl<'a> IndexHeld<'a> {
   /// What `index` holds, its rows' contents in `store`.
   pub fn new(index: &'a HgIndex, store: &'a ContentStore) -> Self {
-    IndexHeld { index, store }
+    IndexHeld {
+      index,
+      store,
+      given: &[],
+    }
+  }
+
+  /// [`IndexHeld::new`] reading the changesets' and manifests' texts `given` by node in their objects' place: a text let
+  /// go once landed, read back from the node's changeset store whole, so no chain is brought back link by link.
+  pub fn with_given(
+    index: &'a HgIndex,
+    store: &'a ContentStore,
+    given: &'a [(Node, Vec<u8>)],
+  ) -> Self {
+    IndexHeld {
+      index,
+      store,
+      given,
+    }
   }
 
   /// The text of `node` in the manifest log or a file log: a manifest's text, or a file revision's block and bytes.
@@ -41,7 +62,9 @@ impl<'a> IndexHeld<'a> {
     if row.node != *node {
       return None;
     }
-    self.index.revision_text(self.store, log, rev)
+    self
+      .index
+      .revision_text_over(self.store, log, rev, self.given)
   }
 }
 
@@ -52,6 +75,9 @@ impl Held for IndexHeld<'_> {
     if row.node != *node {
       return None;
     }
+    if let Some((_, text)) = self.given.iter().find(|(given, _)| given == node) {
+      return Some(Cow::Borrowed(text.as_slice()));
+    }
     self.store.object_bytes(&row.text, row.len).map(Cow::Owned)
   }
 
@@ -59,8 +85,32 @@ impl Held for IndexHeld<'_> {
     self.revision_text(Log::Manifest, node).map(Cow::Owned)
   }
 
+  /// The changelog's row, no text read (goal 93, C1 (1)).
+  fn holds_changeset(&self, node: &Node) -> bool {
+    self
+      .index
+      .rev(self.store, Log::Changelog, node)
+      .and_then(|rev| self.index.changeset(self.store, rev))
+      .is_some_and(|row| row.node == *node)
+  }
+
+  /// The manifest log's row, no text read (goal 93, C1 (1)).
+  fn holds_manifest(&self, node: &Node) -> bool {
+    self
+      .index
+      .rev(self.store, Log::Manifest, node)
+      .and_then(|rev| self.index.revision(self.store, Log::Manifest, rev))
+      .is_some_and(|row| row.node == *node)
+  }
+
   fn file_text(&self, path: &[u8], node: &Node) -> Option<Cow<'_, [u8]>> {
     self.revision_text(Log::File(path), node).map(Cow::Owned)
+  }
+
+  /// The content store keeps each file revision's bytes as an object of their own, its metadata block apart (the
+  /// intake's `bytes_from`; A-767 C1).
+  fn stores_bytes(&self) -> bool {
+    true
   }
 
   /// The row's own names (A-767 C1): its block's and its bytes' identities as the intake kept them, no text read.
@@ -92,10 +142,6 @@ impl Held for IndexHeld<'_> {
       None => 0,
     };
     row.len.checked_sub(block)
-  }
-
-  fn stores_named_files(&self) -> bool {
-    true
   }
 }
 
@@ -154,8 +200,8 @@ impl<H: Held + ?Sized> Held for OverlayHeld<'_, H> {
     self.inner.file_bytes_len(path, node)
   }
 
-  fn stores_named_files(&self) -> bool {
-    self.inner.stores_named_files()
+  fn stores_bytes(&self) -> bool {
+    self.inner.stores_bytes()
   }
 }
 
@@ -190,6 +236,19 @@ impl TextAsk {
     }
   }
 
+  /// The path and node asked.
+  pub fn asked(&self) -> (&[u8], Node) {
+    (&self.path, self.node)
+  }
+
+  /// The tests' stand-in for the node's changeset store answering the ask with `text` at once, none where it keeps
+  /// none.
+  #[cfg(test)]
+  pub(crate) fn answered(&mut self, text: Option<Vec<u8>>) {
+    self.want = None;
+    self.text = text;
+  }
+
   /// The text the store gave, with its path and node; none where the store kept no such revision or gave no text.
   pub fn taken(self) -> Option<(Vec<u8>, Node, Vec<u8>)> {
     let text = self.text?;
@@ -221,6 +280,92 @@ impl crate::render::StoreWants for TextAsk {
   fn give_texts(&mut self, texts: Vec<Vec<u8>>) {
     self.want = None;
     self.text = texts.into_iter().next();
+  }
+}
+
+/// The texts of revisions of one log asked of the node's changeset store at once, by node (goal 93, C1 (1); main's ruling
+/// of 2026-11-24 03:17: a replay reads the changesets' texts let go once landed, as many as a unit's room holds in one
+/// want): their rows under the log's path, then their texts within `most` bytes. Taken, each node with its text, in
+/// the order asked; none where the store kept a row of none of them or gave fewer texts.
+pub struct TextsAsk {
+  /// The log's path in the store.
+  path: Vec<u8>,
+  /// The revisions asked, by node.
+  nodes: Vec<Node>,
+  /// What is asked next.
+  want: Option<crate::render::Want>,
+  /// The most bytes the texts may hold together.
+  most: u64,
+  /// The texts, once given.
+  texts: Option<Vec<Vec<u8>>>,
+}
+
+impl TextsAsk {
+  /// The ask of the texts of `nodes` kept under `path`, within `most` bytes: their rows first.
+  pub fn new(path: Vec<u8>, nodes: Vec<Node>, most: u64) -> Self {
+    TextsAsk {
+      want: Some(crate::render::Want::Rows {
+        logs: vec![(path.clone(), nodes.clone())],
+      }),
+      path,
+      nodes,
+      most,
+      texts: None,
+    }
+  }
+
+  /// The log's path asked under.
+  pub fn path(&self) -> &[u8] {
+    &self.path
+  }
+
+  /// The nodes asked.
+  pub fn nodes(&self) -> &[Node] {
+    &self.nodes
+  }
+
+  /// The tests' stand-in for the node's changeset store answering the ask at once with `texts`, in the order asked.
+  #[cfg(test)]
+  pub(crate) fn answered(&mut self, texts: Option<Vec<Vec<u8>>>) {
+    self.want = None;
+    self.texts = texts;
+  }
+
+  /// Each node asked with its text, in the order asked; none where the store gave fewer.
+  pub fn taken(self) -> Option<Vec<(Node, Vec<u8>)>> {
+    let texts = self.texts?;
+    (texts.len() == self.nodes.len()).then(|| self.nodes.into_iter().zip(texts).collect())
+  }
+}
+
+impl crate::render::StoreWants for TextsAsk {
+  fn wants(&self) -> Option<&crate::render::Want> {
+    self.want.as_ref()
+  }
+
+  fn give_rows(&mut self, rows: Vec<Vec<Option<crate::render::StoredRevision>>>) {
+    let identities: Option<Vec<[u8; 32]>> = rows
+      .into_iter()
+      .next()
+      .filter(|log| log.len() == self.nodes.len())
+      .and_then(|log| log.into_iter().map(|row| row.map(|row| row.text)).collect());
+    self.want = identities.map(|texts| crate::render::Want::Texts {
+      texts,
+      most: self.most,
+    });
+  }
+
+  fn give_chunks(&mut self, _chunks: Vec<Vec<u8>>) {
+    self.want = None;
+  }
+
+  fn give_texts(&mut self, texts: Vec<Vec<u8>>) {
+    self.want = None;
+    self.texts = Some(texts);
+  }
+
+  fn texts_past(&mut self) {
+    self.want = None;
   }
 }
 
@@ -280,6 +425,60 @@ pub fn log_text_held(
     }
     Log::File(_) => None,
   }
+}
+
+/// The revision whose text a read of the changelog's or the manifest log's revision `rev` needs from the node's
+/// changeset store (goal 93, C1 (1): those logs' texts let go once landed): the first of its chain, from `rev` down, whose
+/// object `store` does not hold whole, by node with its text's length; none where every object it reads is held. With
+/// that one's text given, [`HgIndex::revision_text_over`] rebuilds `rev`'s from it.
+pub fn text_wanted(
+  (index, store): (&HgIndex, &ContentStore),
+  log: Log<'_>,
+  rev: u32,
+) -> Option<(Node, u64)> {
+  if log == Log::Changelog {
+    let row = index.changeset(store, rev)?;
+    return (!store.holds_whole(&row.text)).then_some((row.node, row.len));
+  }
+  let mut at = rev;
+  let mut row = index.revision(store, log, at)?;
+  loop {
+    if !store.holds_whole(&row.bytes) {
+      return Some((row.node, row.len));
+    }
+    // Each base is before its revision, so the walk takes at most `rev` steps.
+    if row.base == crate::index::NONE || row.base >= at {
+      return None;
+    }
+    at = row.base;
+    row = index.revision(store, log, at)?;
+  }
+}
+
+/// The length of the text of the changelog's or the manifest log's revision `node` that `index` holds, and whether its
+/// text is at hand: the object its row names held whole, and for a manifest kept as a delta every object of its chain
+/// (A-729), so [`HgIndex::revision_text`] would read it (goal 93, C1 (1): what the push's intake checks before a step
+/// that reads it). None where the index holds no such revision, or `log` is a file log.
+pub fn log_text_at_hand(
+  (index, store): (&HgIndex, &ContentStore),
+  log: Log<'_>,
+  node: &Node,
+) -> Option<(u64, bool)> {
+  let held = log_text_held((index, store), log, node)?;
+  if log == Log::Changelog || !held.whole {
+    return Some((held.len, held.whole));
+  }
+  let mut at = index.rev(store, log, node)?;
+  let mut row = index.revision(store, log, at)?;
+  // Each base is before its revision, so the walk takes at most `at` steps.
+  while row.base != crate::index::NONE && row.base < at {
+    at = row.base;
+    row = index.revision(store, log, at)?;
+    if !store.holds_whole(&row.bytes) {
+      return Some((held.len, false));
+    }
+  }
+  Some((held.len, true))
 }
 
 /// A changelog's or a manifest log's revision as [`log_text_held`] reads it.

@@ -227,6 +227,10 @@ fn finish_brought(
   });
   if !made {
     state.count(PIECE_UNFETCHED, 1);
+    // The pieces put before it failed brought the text's let-go windows back (a put of a window the store keeps let go
+    // brings it back): the text is landed, so they go again, as a whole bring-back's give-back lets them go (w-hg's
+    // sweep, site 3: an abandoned bring-back's windows stayed resident).
+    crate::vcs_store::name_holds::let_go_landed_texts(state, &[identity]);
   }
   made
 }
@@ -269,7 +273,9 @@ pub(crate) async fn bring_back_named(
       state.count(NAMED_BROUGHT_BACK, 1);
       brought.push(identity);
     }
-    slices.unit_done().await;
+    slices
+      .unit_done("a named Subversion text brought back")
+      .await;
   }
   brought
 }
@@ -341,17 +347,94 @@ pub(crate) fn named_lacking(
   state: &ShardState,
   green: slates_db::catalog::VolumeId,
 ) -> Vec<(ContentIdentity, u64)> {
-  let mut wanted: Vec<(ContentIdentity, u64)> = Vec::new();
+  named_texts(state, green)
+    .into_iter()
+    .filter(|named| named.read && !named.whole)
+    .map(|named| (named.identity, named.len))
+    .collect()
+}
+
+/// Lets go, after its replay, each landed text green `green`'s checkpoint and chain name that its recovery found held
+/// whole (`found_whole`, read before the replay; its windows restored resident with the shard's image): what the
+/// recovery did not bring back, so its give-back never lets it go (TSan diag 45557094379: the successor held the text
+/// whole at its start, fetched nothing, let nothing go, and kept it in RAM for good). Each is landed, its changeset
+/// durable on the node's store before any entry named it, so its first reader brings it back (main's ruling (B)).
+pub(crate) fn let_go_found_whole(state: &mut ShardState, found_whole: &[ContentIdentity]) {
+  if !found_whole.is_empty() {
+    state.count(
+      NAMED_FOUND_WHOLE,
+      u64::try_from(found_whole.len()).unwrap_or(u64::MAX),
+    );
+    crate::vcs_store::name_holds::let_go_landed_texts(state, found_whole);
+  }
+}
+
+/// The landed texts green `green`'s checkpoint and chain name that the content store holds whole now, for its recovery
+/// to let go once it has replayed ([`let_go_found_whole`]); none for a green of no Subversion repository. The content
+/// store is made first where it is not yet, as [`to_bring`] makes it, over the image's windows the recovery restored
+/// before its replays: else a text the image restored whole reads as no text at all, and is never let go (TSan diags 5
+/// and 7: a recovery with nothing to bring back made no store, and the text was whole once the shard made one).
+pub(crate) fn named_found_whole(
+  state: &mut ShardState,
+  green: slates_db::catalog::VolumeId,
+) -> Vec<ContentIdentity> {
+  if subversion_of(state, green).is_none() {
+    return Vec::new();
+  }
+  let window = state.store.content.chunk_bytes();
+  if state.vcs_stores.content_made(window).is_err() {
+    return Vec::new();
+  }
+  named_texts(state, green)
+    .into_iter()
+    .filter(|named| named.whole)
+    .map(|named| named.identity)
+    .collect()
+}
+
+/// Counter: a named landed text a recovery found held whole and let go after its replay ([`let_go_found_whole`]).
+/// Format: a counter name in the daemon's status report.
+pub(crate) const NAMED_FOUND_WHOLE: &str = "vcs_store.svn_texts.named_found_whole";
+
+/// A text green `green`'s checkpoint or chain names ([`named_texts`]).
+struct Named {
+  /// Its identity.
+  identity: ContentIdentity,
+  /// Its length.
+  len: u64,
+  /// Whether the content store holds it whole.
+  whole: bool,
+  /// Whether the replay reads it: the checkpoint's, and a chain entry's run its apply does not name whole (A-887,
+  /// `Increment::replay_reads`). One no replay reads is never brought back, but is let go where it is found whole (TSan
+  /// diags 5 and 7: a new file's text, named whole by its entry, restored whole and never let go).
+  read: bool,
+}
+
+/// The texts green `green`'s checkpoint (A-869) and chain entries name, each once ([`Named`]).
+fn named_texts(state: &ShardState, green: slates_db::catalog::VolumeId) -> Vec<Named> {
+  let mut wanted: Vec<Named> = Vec::new();
+  let mut seen: std::collections::BTreeMap<ContentIdentity, usize> =
+    std::collections::BTreeMap::new();
   // Held whole, or brought: a restored store keeps the name of a text whose window was let go, and the restore and the
   // replay read every byte (codex-review's restart of 2026-11-22: r1 fenced `ContentMissing` for one six-byte window).
-  let mut want = |identity: slates_merge::named::Identity| {
-    let held = state
+  let mut want = |identity: slates_merge::named::Identity, read: bool| {
+    if let Some(at) = seen.get(&identity.hash) {
+      if let Some(named) = wanted.get_mut(*at) {
+        named.read |= read;
+      }
+      return;
+    }
+    let whole = state
       .vcs_stores
       .content()
       .is_some_and(|content| content.holds_whole(&slates_vcs::ContentId(identity.hash)));
-    if !held && !wanted.iter().any(|(wanted, _)| *wanted == identity.hash) {
-      wanted.push((identity.hash, identity.len));
-    }
+    seen.insert(identity.hash, wanted.len());
+    wanted.push(Named {
+      identity: identity.hash,
+      len: identity.len,
+      whole,
+      read,
+    });
   };
   let partition = state.db.partition();
   if let Some((_, named)) = partition.green_checkpoint(green)
@@ -359,7 +442,7 @@ pub(crate) fn named_lacking(
     && let Ok(checkpoint) = slates_merge::checkpoint::Checkpoint::decode(&bytes)
   {
     for file in &checkpoint.named {
-      want(file.identity);
+      want(file.identity, true);
     }
   }
   for bytes in partition.green_chain(green).iter() {
@@ -379,8 +462,11 @@ pub(crate) fn named_lacking(
     let Ok(entry) = slates_merge::chain_entry::decode(bytes, &increment) else {
       continue;
     };
-    for run in &entry.increment.named.runs {
-      want(run.identity);
+    // A run the replay's apply names whole is never read for it (A-887, `Increment::replay_reads`): nothing to bring,
+    // but named all the same.
+    let reads = entry.increment.replay_reads(&entry.applied);
+    for (at, run) in entry.increment.named.runs.iter().enumerate() {
+      want(run.identity, reads.get(at).copied().unwrap_or(true));
     }
   }
   wanted
@@ -495,12 +581,6 @@ impl TextSource for HeadTexts<'_> {
       && self.text_at(identity, offset).is_none()
   }
 
-  /// A stored text whose windows were let go to the node's changeset store and can be brought back whole for a commit's
-  /// text delta (`BroughtText::bring`, `bring_whole`).
-  fn text_fetchable(&self, identity: &ContentIdentity) -> bool {
-    self.pieces.is_some() && self.stored_len(identity).is_some()
-  }
-
   /// [`TextSource::text_at`] for a reader keeping `cache` across its steps: the green's and the content store's runs
   /// lent in place as `text_at` lends them; a text the records hold, lent in place from them.
   fn text_in<'a>(
@@ -556,48 +636,103 @@ impl TextSource for HeadTexts<'_> {
 pub(crate) type SvnView<'a> = slates_svn::migration::WithTexts<'a, HeadTexts<'a>>;
 
 /// A file's text identity and its path in the green, as a walk finds it.
-type FileText = (ContentIdentity, String);
+pub(crate) type FileText = (ContentIdentity, String);
 
 /// The files at and beneath `path` in `revision`, each with its text, appended to `out` in byte order; a file with no
-/// text (empty) is left out. A path the index cannot read adds nothing.
+/// text (empty) is left out. A path the index cannot read adds nothing. [`FilesWalk::tree`] run to its end.
 fn files_at(index: &Index, path: &str, revision: u64, out: &mut Vec<FileText>) {
-  let mut stack = vec![path.to_owned()];
-  while let Some(at) = stack.pop() {
-    let Ok(Some(node)) = index.node(&at, revision) else {
-      continue;
-    };
-    match node.kind() {
-      NodeKind::File => {
-        if let Some(text) = node.text() {
-          out.push((text.identity, green_path(&at).to_owned()));
-        }
-      }
-      NodeKind::Directory => {
-        let Ok(Some(mut names)) = index.children(&at, revision) else {
-          continue;
-        };
-        names.sort_unstable_by(|left, right| right.cmp(left));
-        for name in names {
-          stack.push(if at == "/" {
-            format!("/{name}")
-          } else {
-            format!("{at}/{name}")
-          });
-        }
-      }
+  FilesWalk::tree(path, revision).run(index, out);
+}
+
+/// A walk of the files a path holds in a revision, a node a unit (A-920 9a: a copied or deleted tree's 9,000 files
+/// walked in one unit of a staging step, 21-31 ms, debug): [`files_at`]'s, and a single file's, resumable between units.
+/// A directory's children are read a child a unit through the index's cursor ([`Index::listing_after`]), never listed
+/// whole in one (A-920: a directory of 9,000 files listed, sorted and its paths made in one unit, 1.8 ms debug).
+#[derive(Debug)]
+pub(crate) struct FilesWalk {
+  /// The revision it reads.
+  revision: u64,
+  /// What is left to visit, the next last: paths, and directories being listed from their last child.
+  stack: Vec<Visit>,
+  /// Whether a directory's children are walked: a tree's walk, not a single file's.
+  tree: bool,
+}
+
+impl FilesWalk {
+  /// The walk of the files at and beneath `path` in `revision`, in byte order ([`files_at`]).
+  pub(crate) fn tree(path: &str, revision: u64) -> FilesWalk {
+    FilesWalk {
+      revision,
+      stack: vec![Visit::Path(path.to_owned())],
+      tree: true,
     }
+  }
+
+  /// The walk of the file at `path` in `revision` alone: a directory there adds nothing.
+  pub(crate) fn file(path: &str, revision: u64) -> FilesWalk {
+    FilesWalk {
+      revision,
+      stack: vec![Visit::Path(path.to_owned())],
+      tree: false,
+    }
+  }
+
+  /// One unit of the walk: a path visited (a file's text appended to `out`, none for an empty file or a path the
+  /// index cannot read; a directory's listing put next), or a directory's next child read and put next, the directory
+  /// after it, so its children are visited in byte order, each one's tree before the next. Whether the walk has ended.
+  pub(crate) fn step(&mut self, index: &Index, out: &mut Vec<FileText>) -> bool {
+    match self.stack.pop() {
+      Some(Visit::Path(at)) => {
+        if let Ok(Some(node)) = index.node(&at, self.revision) {
+          match node.kind() {
+            NodeKind::File => {
+              if let Some(text) = node.text() {
+                out.push((text.identity, green_path(&at).to_owned()));
+              }
+            }
+            NodeKind::Directory if self.tree => self.stack.push(Visit::Listing(at, None)),
+            NodeKind::Directory => {}
+          }
+        }
+      }
+      Some(Visit::Listing(dir, after)) => self.next_child(index, dir, after),
+      None => {}
+    }
+    self.stack.is_empty()
+  }
+
+  /// The walk run to its end.
+  fn run(mut self, index: &Index, out: &mut Vec<FileText>) {
+    while !self.step(index, out) {}
+  }
+
+  /// The child of the directory `dir` after `after` (its first without one) put next on the walk, the directory's
+  /// listing after it beneath: nothing once none is left.
+  fn next_child(&mut self, index: &Index, dir: String, after: Option<String>) {
+    let Ok(Some((listed, _))) = index.listing_after(&dir, self.revision, after.as_deref(), 1)
+    else {
+      return;
+    };
+    let Some((name, _)) = listed.into_iter().next() else {
+      return;
+    };
+    let path = if dir == "/" {
+      format!("/{name}")
+    } else {
+      format!("{dir}/{name}")
+    };
+    self.stack.push(Visit::Listing(dir, Some(name)));
+    self.stack.push(Visit::Path(path));
   }
 }
 
-/// The file at `path` in `revision` with its text, appended to `out`; a directory (whose property change changes no
-/// file beneath it), an empty file or a path the index cannot read adds nothing.
-fn file_at(index: &Index, path: &str, revision: u64, out: &mut Vec<FileText>) {
-  if let Ok(Some(node)) = index.node(path, revision)
-    && node.kind() == NodeKind::File
-    && let Some(text) = node.text()
-  {
-    out.push((text.identity, green_path(path).to_owned()));
-  }
+/// What a [`FilesWalk`] has left to visit.
+#[derive(Debug)]
+enum Visit {
+  /// A path.
+  Path(String),
+  /// A directory's children, from the one after this name (its first without one).
+  Listing(String, Option<String>),
 }
 
 /// A Subversion path's place in the green: without its leading `/`.
@@ -612,16 +747,34 @@ pub(crate) fn released_before(
   changes: &[ChangedPath],
   youngest: u64,
 ) -> Vec<FileText> {
-  let index = records.index();
   let mut released = Vec::new();
   for change in changes {
-    match change.action {
-      Action::Delete | Action::Replace => files_at(index, &change.path, youngest, &mut released),
-      Action::Modify => file_at(index, &change.path, youngest, &mut released),
-      Action::Add => {}
-    }
+    released_by(records, change, youngest, &mut released);
   }
   once_a_path(released)
+}
+
+/// [`released_before`]'s one row, `change`: the texts it lets go at `youngest`, added to `released` (A-920 piece 5, a
+/// row a unit of a staging step).
+pub(crate) fn released_by(
+  records: &SvnRecords,
+  change: &ChangedPath,
+  youngest: u64,
+  released: &mut Vec<FileText>,
+) {
+  if let Some(walk) = released_walk(change, youngest) {
+    walk.run(records.index(), released);
+  }
+}
+
+/// [`released_by`]'s walk of `change` at `youngest`, a node a unit (A-920 9a): every file at or beneath a deleted or
+/// replaced path, a modified file alone, none for an addition.
+pub(crate) fn released_walk(change: &ChangedPath, youngest: u64) -> Option<FilesWalk> {
+  match change.action {
+    Action::Delete | Action::Replace => Some(FilesWalk::tree(&change.path, youngest)),
+    Action::Modify => Some(FilesWalk::file(&change.path, youngest)),
+    Action::Add => None,
+  }
 }
 
 /// The texts the paths `changes` changes hold at `revision`, once it applied: a modified file's, and every file's at or
@@ -631,16 +784,34 @@ pub(crate) fn held_after(
   changes: &[ChangedPath],
   revision: u64,
 ) -> Vec<FileText> {
-  let index = records.index();
   let mut held = Vec::new();
   for change in changes {
-    match change.action {
-      Action::Add | Action::Replace => files_at(index, &change.path, revision, &mut held),
-      Action::Modify => file_at(index, &change.path, revision, &mut held),
-      Action::Delete => {}
-    }
+    held_by(records, change, revision, &mut held);
   }
   once_a_path(held)
+}
+
+/// [`held_after`]'s one row, `change`: the texts it holds at `revision`, added to `held` (A-920 piece 5, a row a unit of
+/// a staging step).
+pub(crate) fn held_by(
+  records: &SvnRecords,
+  change: &ChangedPath,
+  revision: u64,
+  held: &mut Vec<FileText>,
+) {
+  if let Some(walk) = held_walk(change, revision) {
+    walk.run(records.index(), held);
+  }
+}
+
+/// [`held_by`]'s walk of `change` at `revision`, a node a unit (A-920 9a): every file at or beneath an added or
+/// replaced path, a modified file alone, none for a deletion.
+pub(crate) fn held_walk(change: &ChangedPath, revision: u64) -> Option<FilesWalk> {
+  match change.action {
+    Action::Add | Action::Replace => Some(FilesWalk::tree(&change.path, revision)),
+    Action::Modify => Some(FilesWalk::file(&change.path, revision)),
+    Action::Delete => None,
+  }
 }
 
 /// `files` with each path once, in byte order: a path two rows reach (a file changed beneath a directory the same
@@ -673,23 +844,55 @@ pub(crate) fn follow(
   released: &[FileText],
   held: &[FileText],
 ) {
-  set_room(state, green);
+  let mut at = 0;
+  follow_some(state, green, (released, held), (&mut at, u64::MAX));
+}
+
+/// [`follow`] a slice at a time (goal 93: an import's landing followed 9,000 paths in one step): from `at`, a place
+/// among `released` then `held`, until the shard's clock passes `deadline_ns`, at least one; `at` moved past those
+/// followed. Whether every one is followed. The held room is set at the first.
+pub(crate) fn follow_some(
+  state: &mut ShardState,
+  green: DbVolumeId,
+  (released, held): (&[FileText], &[FileText]),
+  (at, deadline_ns): (&mut usize, u64),
+) -> bool {
+  if *at == 0 {
+    set_room(state, green);
+  }
+  let total = released.len().saturating_add(held.len());
   let (mut refused, mut holds) = (0u64, 0u64);
   if let Some(mut engine) = state.greens.get_mut(&green) {
-    for (identity, _) in released {
-      if engine.release_held(identity).is_err() {
-        refused = refused.saturating_add(1);
+    while *at < total {
+      let place = *at;
+      *at = place.saturating_add(1);
+      match place.checked_sub(released.len()) {
+        None => {
+          if let Some((identity, _)) = released.get(place)
+            && engine.release_held(identity).is_err()
+          {
+            refused = refused.saturating_add(1);
+          }
+        }
+        Some(place) => {
+          if let Some((identity, path)) = held.get(place) {
+            match engine.hold_path(*identity, path) {
+              Ok(()) => holds = holds.saturating_add(1),
+              Err(_) => refused = refused.saturating_add(1),
+            }
+          }
+        }
+      }
+      if slates_rt::futures::now_ns() >= deadline_ns {
+        break;
       }
     }
-    for (identity, path) in held {
-      match engine.hold_path(*identity, path) {
-        Ok(()) => holds = holds.saturating_add(1),
-        Err(_) => refused = refused.saturating_add(1),
-      }
-    }
+  } else {
+    *at = total;
   }
   state.count(HELD, holds);
   state.count(REFUSED, refused);
+  *at >= total
 }
 
 /// Holds every file of repository `id`'s head in its green, in byte order, where the green holds none (module docs: a

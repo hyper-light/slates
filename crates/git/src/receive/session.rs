@@ -848,8 +848,8 @@ impl<S: Contents + Repository + ?Sized> Contents for Fscking<'_, S> {
     self.site.content(at, id)
   }
 
-  fn away(&self) -> Option<u64> {
-    Contents::away(&*self.site).or_else(|| Repository::away(&*self.site))
+  fn content_away(&self) -> Option<u64> {
+    self.site.content_away()
   }
 }
 

@@ -1040,8 +1040,9 @@ volume requires a matching profile), `MeasurementTimeout`.
 **Derived constants.** Spin window = wake_ns.mean (Karlin: the 2-competitive threshold is the
 expected cost of parking, and the wake's heavy tail is part of that cost, not noise), the runtime's own
 spin-then-park; the daemon's idle window is §4.7's, which no estimate prices on Linux and macOS (A-223); the cooperative
-step quantum = wake_ns.mean — both as the prior of the online estimate a shard and a client refine
-from their own confirmed wakes (A-31), weighted over about 2^shift wakes with shift =
+step quantum = wake_ns.mean, at most half 84a's 1 ms loaded bar (A-928: a step is at most its quantum and the unit
+begun before its check, a unit within a quantum, so two quanta within the bar) — both as the prior of the online
+estimate a shard and a client refine from their own confirmed wakes (A-31), the estimate itself unbent by the ceiling, weighted over about 2^shift wakes with shift =
 ⌈log₂ (1.96 · wake_ns.sd / (0.05 · wake_ns.mean))²⌉, the sample size at which the estimate is as
 precise as the probe asks of itself; shard count = performance-class physical cores minus one control core
 (minimum one); ring depth = ceil(arrival_rate × service_time × safety) from measured rates with a
@@ -1390,6 +1391,15 @@ pressure, fragmentation, restart and open/close behavior, not assertions on quot
 > 1,000-revision Subversion import ends at 1,431 to 1,495 MB of footprint against 2,417 to 2,551 MB, at once and steady,
 > in the same time (BENCHMARKS.md). `slates status --json` prints each shard's `retained_bytes` and `retained_versions`,
 > and the control shard's `mem.large.*` give-back counters.
+>
+> **Status (2026-11-25, A-742 for the content arena under an import; goal 93 P7, main's ruling).** The idle purge (A-105)
+> gives a shard's resident free content pages back only once the shard is idle, and an import never leaves it so: an
+> import's batch tail now gives back the content arena's resident free pages past the batch's own texts bound, a slice of
+> the idle purge's size a step (`ChunkArena::purge_past`, `daemon::purge_slice_blocks`), counted
+> `repository.svn_import.purged_past_bound_bytes` and `purged_kept_short_bytes`. The keep is the bound because a batch
+> takes at most it before it lands. Main's fourth P7 arm (2b977b986, git-2000) holds the arena's recorded resident free
+> within the bound each round; the free space it does not record (the last batches' deferred frees until the next
+> publication, and free space past the purge's reach) is the open part (GAPS, A-742).
 
 > **Status (2026-11-20, A-744: the anchor's memory, range by range).** `slates status --json` prints, per shard,
 > `content_ranges`: its slice of the anchor content object (write log, image slots, delta log, DAX range table, chunk
@@ -5624,6 +5634,17 @@ idle turn a request meets, E[T²]/E[T] over the turns of its own idle spins, is 
 > destroy (the first request of a run) hold nothing. No estimate is an input, so (i) still holds. Test:
 > `crates/server/tests/closed_loop.rs` (a loop over three shards finds them polling; a paced client holds none).
 
+> **Status (2026-11-24, A-901: an observation holds no shard).** A request that is no work of its client's keeps a
+> closed loop's clock as A-326's acknowledgement does: within F of the shard's last client I/O it continues the loop,
+> after a longer pause it ends it. It never lengthens a run or holds a shard. Two kinds: a client's acknowledgement
+> (§4.9), and the daemon's observations of itself, §4.14's telemetry drain and status pages (`verbs::holds_nothing`).
+> Holds are bought for the verbs R9 and 84a hold to a bar, and no bar governs an observation's latency. Judged as the
+> loop's, `edit_merge_bench`'s telemetry drain after every sample held every shard it reached, about 7 of the bench's
+> ~10 shard cores on jupiter, for no measured latency (A-897: with every hold off, 2.7–3.3 cores and the same failed
+> runs). Test: `crates/server/tests/closed_loop.rs`
+> (`an_observation_holds_no_shard_while_a_closed_loop_still_does`: 200 rounds draining three shards asked 390 holds
+> before and none after, and a closed loop run after them still asks its owners for holds).
+
 > **Status (2026-11-18, A-361: Windows' own window, and every idle spin under the watchdog's).** Windows wakes a thread
 > blocked on an event, a semaphore or an address a priority level up, and a thread dequeued from an I/O completion port
 > at its own level, which is how a parked shard waited. Beside two spinners a logical CPU at the shard's level, on CI's
@@ -6231,6 +6252,27 @@ one adopts a committed value), and a second value under the epoch the position a
 refused, since one ballot proposes one value a position (A-373; the `Accept` of
 `docs/wip/models/FencedLedger.tla`). What a holder derived from a replaced value, a green's
 replica, is rebuilt below it.
+
+The owner's own hold is a candidate like any other and is fenced as each holder is: for the
+object alone (A-909). A holder keeps an acceptor an object; an owner keeps one acceptor for every
+object it writes, so its check refuses a record below the greater of that acceptor's promise
+(a phase one's or a raised fence's, which binds every object, as a holder's promise for a
+departed host does) and the epoch at which the object's highest position was accepted, never
+another object's epoch. Each model in `docs/wip/models/` (`FencedRegister`, `FencedLedger`,
+`InstallInTurns`) has one register, each acceptor's fence that register's, so the models fence
+per register; the code now matches them. `StaleNeverCommits` is the holders': a deposed owner
+passes its own check for an object it wrote under its old epoch, and the holders, fenced for it
+by the successor's phase one, refuse it, so it stays short of `f + 1` for every `f > 0`. At
+`f = 0` the owner's hold is the object's only holder and no takeover raises another fence, so
+the same check refuses exactly what that object's fence does.
+
+> **Status (2026-11-24, A-909).** `Acceptor::accept_own` is the owner's check, called by
+> `slates_cluster::commit_record_sent_as` (and so `commit_record`). Before, the owner's hold ran
+> the holder's check, whose one fence a successor raised to the takeover's epoch by writing a
+> register it adopted, and then refused its own record of everything it made after. At two
+> survivors such a record was never placed. Database tests: one object's epoch does not fence
+> another; a deposed owner's record is never placed; a raised promise binds every object; the
+> laptop places each object alone. Fleet: a branch made on the successor lands.
 
 Epoch allocation derives from configuration authority, not a simulation's access to unreachable
 holders' internal state. Checked counters refuse exhaustion. Quorum counts exclude duplicate,
@@ -6932,6 +6974,17 @@ version.
 > beside two spinners a CPU: 1 or 2 calls refused in every false death under one liveness budget of wall time). The
 > operator's failover SLO caps the whole on the wall. Counted: `fleet.owner_location.gave_up`, and the budget's two
 > ends, `budget_spent` and `slo_ended`.
+>
+> **Amended by A-921 part 2 (2026-11-25, AUD-08's rule for every object).** That loop is now the one owner lookup,
+> `owner_location::locate_owner(query, bound)`, called by the volume forward, the version-control edges and the homes'
+> resolution (`vcs_store::homes::resolve_elsewhere`, whose own sequence, routing then lineage then one region-0 round
+> with no filter and no budget, is gone).
+> - A caller's bound only stops the one sequence sooner: the home healer passes what is left of its pass, and the
+>   forward and the edges pass none.
+> - The query is at the object's home region (`owner_location::home_query`).
+> - The direct route never offers a first owner the configuration keeps a retirement or a completed takeover of: a host
+>   readmitted after a false death is a member again, but not the owner of what it held then. The location round finds
+>   the adopter, which claims while it serves, so letting the takeover's records go (A-309) opens no gap.
 
 > **Status (2026-11-06, A-236: a clone's name at its name's partition).** Within a daemon a name routes by its hash to
 > one partition (`owner_of_name`), where it is looked up and where its uniqueness is decided. A clone lives beside its
@@ -8901,7 +8954,8 @@ mirroring have no targets and their verbs refuse `Unsupported`.
 >   successor, by computation from the id with nothing stored per green (§2 item 12), and an atomic record across a
 >   green's log and a state log is kept or dropped whole by one takeover. A green joins only its repository's family
 >   (`slates_db::repository::in_family`, both guards; else `NotFound`). A green made alone starts a family of its own, so
->   a repository adopting it joins its family; one minted under no family is refused `Unsupported` (re-keying it would
+>   a repository adopting it joins its family (so the family bit does not say a green is a repository's member: its
+>   merge record does, A-932); one minted under no family is refused `Unsupported` (re-keying it would
 >   move every register it has to another id). Placement follows the family, not the successor alone: a green's
 >   successor adopts it from its own holder ledger (A-333), so it must be one of its holders. The cost: a repository's
 >   greens share their holders, so A-642's copyset spreading gives way for them. An id of no family is placed as
@@ -10203,7 +10257,12 @@ for trace context. Status exposes these definitions consistently through CLI/MCP
 > neither wedge nor end a daemon serving held mounts (the rule A-213 set for a closed one). Every other thread writes as
 > before. Regressions: `a_lone_daemon_whose_log_stalls_lives_on_and_serves` (`crates/client/tests/lone_daemon.rs`:
 > standard error held three windows while each shard logs; exit 4 within the stall before) and
-> `a_routed_thread_never_waits_on_standard_error_and_a_full_queue_refuses` (`crates/machine/src/log.rs`).
+> `a_routed_thread_never_waits_on_standard_error_and_a_full_queue_refuses` (`crates/machine/src/log.rs`). Since
+> 2026-11-25 the watchdog's end line is written past that lock as well (`watchdog::write_end_line`, the system's own
+> write), so a thread holding it no longer costs the verdict of an exit 4
+> (`a_lone_daemons_wedged_shard_ends_it_with_its_verdict_while_the_log_is_held`), and on Unix by the watchdog's own
+> thread within the beat, behind `poll` for `POLLOUT`, so the end waits on no thread being started or scheduled
+> (`a_lone_daemons_wedged_shard_ends_it_with_its_verdict_when_no_thread_can_start`, Linux).
 
 > **Status (2026-11-18, A-308): a wedge is judged only over a window the watchdog watched.** The rule calls a shard
 > wedged once a window passed with no CPU progress and never seen runnable, and "never seen" is sampled at each look. A
@@ -11826,6 +11885,34 @@ the replica owing, a turn at a time (`crate::replica_build`). While it builds, s
 `ReplicaBuilding { object, sequence, slices_done }` on the shipment's own channel (`ContentMessage`, kind 10), the
 build's turns done so far, which only rise: the owner keeps the latest a holder, and a push's barrier reads it rising
 as progress. A takeover adopts the replica store as it stands, so it is warm.
+A holder keeps its replicas by the owner's own type, `crate::greens::Greens`, each keyed by its green's id
+(`merge_service::replica_key`; A-908 part 1), and a repository's greens there are one lineage as on their owner (A-908
+part 2): a green's version 0 is made as its owner made the green, from its membership as the names log the holder holds
+records it (`LoggedChange::Joined`, indexed as each names-log part is accepted). A lineage's root founds the lineage
+(`Greens::found`); a branch is branched from its source's replica at the version it was made at (`Greens::branch`: lent,
+nothing copied), a source that owes its push made first through A-886's door, and the branch's record refused
+`OUT_OF_ORDER` while its source is behind; a green whose version 0 record names its repository's lineage
+(`MergeRecordValue::lineage`, A-932) while no part held here records its join yet waits `OUT_OF_ORDER`, since the owner
+owes its names log to every holder of its greens (one placement: a family's ids share their line key). A green whose
+record names no lineage stands alone and is made at once: its id cannot say so, since a green made alone is a family of
+its own (A-636 part 2b-2), so its owner's record does, from the join its catalog holds when it makes the record. A
+green made alone and adopted later as a repository's root was made standing alone, as its record says; where a branch
+of it is first made here, the holder founds the lineage with it, the names log joining it as the root (A-932's sibling,
+`merge_service::adopted_root_founded`).
+Nothing acknowledged rests on a join only its owner held (A-915): a repository's creation answers once its root's join
+is at `f + 1` as well as its record, so a successor's adoption, which holds the names log its takeover gathered from a
+quorum, finds every acknowledged green's join; one whose join it does not find was never acknowledged a member, and its
+adoption is refused (`merge.takeover.adopted_unjoined`) and given up typed, never waited for.
+At a takeover the successor adopts a lineage whole, its members' engines with it, once every member's replica is at its
+adopted version (`green_adopt::take_engine`).
+A holder restarted warm keeps its records, not its replicas, and rebuilds a replica as it first made it (A-908 part 4,
+`merge_origin::rebuild_replica_through`): a root founds its lineage at the rebuild's install; a branch is branched from
+its source's replica and advanced from the records held. A source not rebuilt yet is rebuilt first, or the nearest
+missing ancestor whose own source is there, a level an ask (never by recursion), and the branch waits meanwhile
+(`merge.replica.branch_source_behind`). A green seeded from origin inputs stands alone, there as on a record's arrival,
+and so does one whose version 0 record names no lineage (A-932).
+A branch's version 0 arriving as a record makes a missing source the same way (A-913, counted
+`merge.replica.branch_source_made`), so a restarted holder serves a branch created after its restart.
 
 > **Status (A-247, 2026-11-08).** A green's works are served on the partitions their names hash to, and only the verdict
 > and a first read of a base file are the green's: a verb that needs either is parked on the work's shard and resumed
@@ -13501,12 +13588,18 @@ engine: the verdict, rebase, position mapping, the register).
 > **Status (2026-11-19, A-647 part 2: D(k) as derived data, A-645).** A version's D(k) and its reached set are a type of
 > `slates-vcs`'s derived data (`store::ReachSets`, `crates/git/src/store/reach.rs`): a pure function of the version's
 > record and its parents' values, version `k - 1`'s and that of the version a remade set was taken from, which each
-> version now records (`Followed`). Its derivation is the admission's own walks over the committed index, and the owner
-> keeps the admission's sets as the type's value with no second walk (`Repository::reach_value`). Since A-647 part 3
+> version now records (`Followed`). Its derivation is the admission's own walks over the committed index. ~~The owner
+> keeps the admission's sets as the type's value with no second walk (`Repository::reach_value`).~~ **Struck (A-916,
+> 2026-11-25):** that second copy, kept under (type, version) in the server's `slates_vcs::Derivations`
+> (`vcs_store::keep_values`), was read by nothing (its only uses its keep and its release) and is deleted with its
+> fields; found by t_a724's replay oracle, which a fetch's derivation between two pushes made differ (the live store's
+> commit kept the copy, the replay's, committing with nothing derived between, could not). Since A-647 part 3
 > the store keeps the sets as the values alone: its commit puts each version's sets, as its admission walked them, as
 > the version's value, held by the version's record, and it serves every version's D(k) and reached set from it
 > (`Repository::brought`, `Repository::reached`), an older version's reached set as well as the newest's; the chains'
-> copies are gone. Since A-647 part 4 each set is a tree of derived nodes over fixed blocks of positions, shaped by the
+> copies are gone. **(A-916:)** a version admitted with no walk (A-614 amended) has no value in its record: its sets
+> are derived when first read (`git_derive`) into the repository's memo, which serves them the same way
+> (`Repository::value_of`: the record's value, else the memo's). Since A-647 part 4 each set is a tree of derived nodes over fixed blocks of positions, shaped by the
 > store's window (format 3): a block's runs kept relative to it and a range the set holds whole one node a level, so
 > the same set is the same root on every tier, no set is too large to keep, and a version's value adds to the store
 > only the nodes on the paths to the blocks its D(k) touches, never its reached set again.
@@ -14161,7 +14254,7 @@ create or update a reference named "refs/for/master", but may create or update a
      cache can hold. git's client indexes the inline pack before it downloads any URI's (`fetch-pack.c`), so the inline
      pack carries a prefix of the fetch's units, and the URI packs tile the rest, in order (A-624).
 4. `object-info` advertises `object-info=size type` and answers `size`, `type`, or bare `<oid> ` (missing or unreachable
-   objects answered with `<oid> ` per stock Git 2.56.1) from the repository's index rows and visibility graph (A-895).
+   objects answered with `<oid> ` per stock Git 2.56.1) from the repository's index rows and visibility graph (A-938).
 
 **Large files.** Git LFS's batch API [B: git-lfs `docs/api/batch.md`, `basic-transfers.md`, `locking.md`]: a
 `POST` to `<repo>.git/info/lfs/objects/batch` names an `operation` (upload or download) and objects by SHA-256 `oid` and
@@ -15132,6 +15225,18 @@ Status (A-706, stream clones part 1): `slates_hg::render` renders the index whol
 text in a split revlog (no deltas or compression yet), and stock 7.2's `hg verify` passes on what it renders; the
 deltas, the rendering appended as versions commit and `stream2` are later parts; `stream_out` (A-712) sends the
 rendered revlogs as 7.2's version 1 stream, refused `1\n` while a changeset is secret.
+Status (2026-11-25, stream clones part 3: `stream2`): `bundle2` lists `stream=v2` while a stream is served, and a
+`getbundle` asking `stream=1` is answered one `STREAM2` part (its counts and requirements mandatory, its payload the
+same rendering framed as `_emit2` frames it, a non-publishing repository's `phaseroots` after the revlogs), refused
+before anything is written for a client naming no common version or a store serving no stream.
+Status (2026-11-25, chunks as stock's): each chunk is stored as 7.2's `revlog.compress` stores it with its default zstd
+engine, and every log but the changelog is inline while its chunks hold under 131,072 bytes (`slates_hg::revlog_chunk`,
+the one codec the stream and, next, the changeset store's intake share); `revlog-compression-zstd` is required. A
+stream compresses at its time, a count pass and a send pass, until the store keeps each chunk in that form from its
+arrival. At r400 of hg's history the stream is 99 files and 466 KB against stock's 102 and 470 KB (before: 195 and
+813 KB). The changelog is written without generaldelta, as 7.2 writes a new one: each delta in it against the
+revision before, its entry's base its chain's start, and a store holding another serves no stream. Still owed: the
+deltas the pinned writer would choose.
 
 **hgweb.** hgweb's read URLs (`log`, `changeset`, `file`, `rawfile`, `annotate`, `filelog`, `archive`, `graph`,
 `branches`, `bookmarks`, `tags`, `summary`) in the `json` and `raw` styles (`/json-log`, or `?style=json` [B:
@@ -15313,7 +15418,10 @@ daemon through the rendezvous, and HTTP is served on loopback. The code is the f
    pushback (decision 8). Status (A-731): a version a work submits to a line's green is the changeset the server
    makes of it (`vcs_store::hg_made`, as 7.2's `commit` writes one), recorded in the submit's transaction
    (`Source::Made`) and its line's head until a push on top is the newer version; merged requests, rebases and
-   pushback owed.
+   pushback owed. Its changegroup is taken by the push's own intake in the made commit's task, a slice a step, a want
+   of the node's changeset store (a parent's text a push let go) answered by awaiting the store, and a store that
+   answers nothing refuses the version in the store's own words (`Unmade::Store`), never `NotHead`
+   (docs/bugs/2026-11-25-a-made-changeset-over-a-let-go-parent-was-never-made.md).
 7. Markers and their exchange; topics as review requests.
 8. Access and hooks: the repository's rules, acl's, the narrow ACL, the admission and observing hooks, the built-in
    ones.
@@ -16791,6 +16899,18 @@ times predicted reads against their bytes); let go the repository's coldest wind
 landed changeset on the node's store holds and no other holder keeps, each read back through the node's store when
 next read (A-851, replacing "compress cold content"); hold cold content only at its f+1 holders (§4.10), fetched by
 identity when read.
+
+> **Status (2026-11-25, w-perf; main 01a20182's rulings (b) and (i')): the cold trigger is wired for what reads bring
+> back.** Each window a read brings back from the node's store is attributed, at the one step it takes into the content
+> store, to the repository whose store holds its object (a Subversion text's, the git store holding its pack, a home's
+> landed note), never a map of its own (`vcs_share::read_backs`). At each division (`grants::current_at`, which a
+> read asks too, so a shard that only reads still divides at its cadence) each repository's read-backs past its grant
+> go, coldest by last read first; a read taking a repository past its grant plus the spare lets go at once. A window a
+> reader pins and one a home holds here stay; a window no store here claims goes at the next division. A reader that
+> reads once holds what it brought back until it has read it: a named read's pin, and a home's read as one task over
+> its object's windows pinned (main's ruling of 2026-11-25: a let-go between a home's bring-back and its read refused
+> it); a git reader reads again after a let-go and brings the window back again. Write paths let go what they brought
+> back at their own ends (w-git's `read_through::BroughtBack`), not through this cache.
 
 **Giant repositories** (pieces 5, 6). Load never moves ownership (§4.10). The owner keeps the repository's register (its
 refs and the ordered landing, §4.17.1 intake rule 4), its indexes' tails and fences and its hot set; everything else
@@ -19837,6 +19957,14 @@ Status: built 2026-10-03. A barrier's publication went from 75.4 ms to 0.11–0.
   over that range, AUD-29-09: no other mapping reaches those bytes; the daemon's copies of the object stay in
   the log and slots, and the anchor never touches the object's bytes). File bytes are written there once, by
   the write itself, and they survive the daemon because the anchor holds the object.
+  Since 2026-11-27 (layout version 21; main's Windows CI red, run 45986066740) every region of the slice is laid in
+  whole pages of the base page: the reserve (each slot's length and the delta log's) and the write log (a quarter of
+  it) are rounded down to pages, one at least (`DaemonConfig::content_reserve`, `write_log_bytes`), so the slots and
+  the delta log begin on a page. A Windows runner's reserve of 5,724,786,688 bytes, no multiple of four pages, had put
+  them 1,024 bytes past one, and a give-back could take no page a region shares with the one before it
+  (`every_region_of_a_shards_content_slice_begins_and_ends_on_a_page`). The give-back's top-down walk also ends a
+  whole dead memory on the last page inside it where the memory's end is off a page (`daemon::dead_to_pages`), so a
+  one-page piece from the top is a whole page on any layout.
 - The image: a file's runs, and a base-backed file's pinned ranges, carry **chunk references**: the block's
   offset and order within the arena range, the bytes used, and the birth epoch. A table lists each block once,
   so CoW sharing between versions, snapshots and clones is preserved by identity, not found by checksum.
@@ -21531,6 +21659,12 @@ Status: built 2026-10-06. Windows was owed (A-105) and is built by A-205.
   - A recovery's claim forgets the record without a call. No mark can be on a claimed block: marks go only on free
     blocks; a block leaves the free lists only through an allocation, which clears it; and an image names only blocks
     live at its commit (A-64's deferred frees).
+- What reads residency (goal 93 P7, main's ruling of 2026-11-25): a marked page stays in `mincore`'s count and in the
+  process's resident size until the kernel takes it; only the physical footprint drops (measured,
+  `crates/mem/tests/macos_residency.rs`: 32 MiB given back, footprint 33 MiB to 1, `mincore` 32 before and after). So
+  the arena's residency (`mem.gauge.content.object_resident_bytes`) is `Region::residency_in_use`: `mincore` less the
+  pages the region records as marked, the pages the process still owns. On macOS a resident size compared across a
+  purge says nothing; the footprint does.
 - The purge, on every platform: it gave back every free block of the arena whenever anything had been freed, including
   never-touched ones. That had three costs:
   - on Linux, a `madvise` over the whole free arena after each free, and a count (`content.purged_bytes`) that counted
@@ -26000,6 +26134,11 @@ the record `docs/bugs/2026-11-05-winfstest-found-win32-semantics-the-drive-broke
 
 ### A-235 — The merge record plane runs when there is merge work, and a version's inputs go only to holders whose next record it is (accepted 2026-11-06)
 
+> **Amended by A-919 (2026-11-25):** the owner's acceptor no longer lives with the coordinator. It is in the control
+> shard's state (`ShardState::owner_hold`), borrowed briefly and never across an await, so a ledger read can answer
+> from it. This entry's reason for keeping it here, a second dispatcher contending for it and for the sessions, does
+> not apply to a read that moves nothing.
+
 §4.16 "Commit" ran the record plane only on the coordinator's period, so a submit at `f > 0`, answered once its record
 commits, waited one to two periods (208 to 647 ms at `f = 1`), against goal 4's 1 ms. Replace that: an owner shard
 nudges the coordinator when it has merge work it can do now, which is a version enqueued, a version's inputs newly
@@ -29997,12 +30136,14 @@ pages left 620 committed objects unlearned. Two shapes were run against that nem
     - where they disagreed (a holder whose copy came after the move refuses it by name), the object was never promised
       and was given up, and the retirement was never confirmed, so the fleet never settled (the chaos nemesis, seeds
       14946995733817154046 and 8173581894251929445).
-  - **An adoption records its move (A-885, 2026-11-23).** A takeover's adoption makes the copy the successor's with
-    `Acceptor::adopt`, recording `MovedFrom { departed, retirement }` whatever the copy served before. A round lives
-    in its successor's memory, so a successor restarted warm before it confirmed its share runs the round again; its
-    adopted copy then falls there by that move, and the rerun counts the adoption as the successor's own promise
-    (re-adopting the object at the rerun's epoch) instead of refusing it by name and giving the object up. A round never
-    promises again what it adopted.
+  - **An adoption records its move (A-885, 2026-11-23), and itself (A-890).** A takeover's adoption makes the copy the
+    successor's with `Acceptor::adopt`, recording `MovedFrom { departed, retirement }` whatever the copy served before,
+    and since A-890 the same record as `Acceptor::adopted`, persisted with the copy. A round lives in its successor's
+    memory, so a successor restarted warm before it confirmed its share runs the round again. That rerun settles the
+    copies whose adoption record names its retirement, at the adoption's epoch, and above that epoch it asks by name
+    only, so no page fences a settled copy above the epoch its successor writes under. Until A-890 the rerun counted the
+    adoption as the successor's own promise and re-adopted the object one epoch up, which fenced the successor's own log
+    (the asker's own objects never fall here, and an adopted one is the asker's own).
   - **The encoding.** `slates_db::register::PersistedAcceptor` is the acceptor's whole durable state, the moved-from
     owner last (`Acceptor::to_persisted`, `Acceptor::from_persisted`). It round-trips canonically. Its hostile-input
     test refuses, each as a typed refusal: a cut at every byte, lengths of `u32::MAX`, a foreign option tag, and a stray
@@ -32023,6 +32164,10 @@ materialization; an unrecovered volume is answered on its owner shard, never for
   rule); a given-up object keeps the share unconfirmed (A-272), so the retirement stays kept and its holders keep their
   copies; a new configuration judges it afresh, so a member retired late (detection past the SLO under load) costs a
   refusal, never the object.
+- **Amended by A-927 part 1b** (2026-11-25): "every verb on it" now includes the writes that name a given-up green
+  through its repository, not by its volume id: a push's changes, an import batch, the owner's branch verbs and a
+  submit's verdict. Each asks `ShardState::recovered` where it takes the green. Before, they read only whether the
+  engine was lent, and a holder's replica stays lent after its give-up.
 
 ### A-305 — A daemon's shards write their log lines through an owned writer and never wait on standard error (2026-11-18, goal g251: every open slates bug fixed)
 Applied in the same change to: §4.14 `daemon.alive` (status), GAPS (2026-11-18 entry), `crates/machine/src/log.rs`
@@ -32041,6 +32186,25 @@ shard routed, stopped after them).
   without end.
 - **What it does not change.** The watchdog's verdicts, window and ends (A-228, A-232); the lines' text; the CLI's, the
   anchor's and every other thread's direct writes, whose order with their output stays as it was.
+- **The end's line (2026-11-25, main's order after w-hg's exit 4 with no verdict).** The watchdog's end line is written
+  past the process's standard-error lock too: its writer thread writes the line with the system's own write to the
+  descriptor (`rustix::io::write`; `WriteFile` on Windows), a part at a time, and the end still waits at most a beat for
+  it (`watchdog::write_end_line`). Through the lock the verdict was lost behind any thread holding it: w-hg's 28-module
+  run at loads 21 to 27 exited 4 with no end line, and the red
+  `a_lone_daemons_wedged_shard_ends_it_with_its_verdict_while_the_log_is_held` (`crates/client/tests/lone_daemon.rs`,
+  the lock held for good from the wedge) exited 4 without the line, 1 of 1, before; the line is read after. A pipe
+  nobody drains still blocks the write itself, which the beat bounds.
+- **The end's line from the watchdog's own thread (2026-11-25, main's ruling after the line was lost at load 124).**
+  The writer thread was not scheduled within its beat at load 124, and the line was lost again (w-hg's guarded run,
+  `~/.local/state/w-hg-logs/2026-11-25-guarded-modules-exit4-b.log`); a writer that could not be spawned was skipped. So on
+  Unix the watchdog's own thread, already running as it judges, writes the line in parts of at most `PIPE_BUF` bytes,
+  each behind `poll` for `POLLOUT` bounded by what is left of the beat (an interrupted wait or write taken again), and
+  then exits: no thread is started for it. Red where it is deterministic:
+  `a_lone_daemons_wedged_shard_ends_it_with_its_verdict_when_no_thread_can_start` (Linux, new threads refused by
+  `RLIMIT_NPROC` from just after the wedge). Measured on CI run 45762765907 (diag-a305-nproc, ubuntu-latest and
+  ubuntu-24.04-arm, uid 1001, the limit bound on both): green at f582d50bf in 2.53 s and 2.71 s; red with 48e8f83a5's
+  `watchdog.rs`, "exited (exit status: 4) without the watchdog's end line", on both. Windows has no wait for a pipe's write side, so its arm keeps a writer
+  thread bounded by the same beat.
 
 ### A-308 — The watchdog judges a wedge only over a window it watched (2026-11-18, goal g251: every open slates bug fixed)
 Applied in the same change to: §4.14 `daemon.alive` (status), GAPS (2026-11-18 entry), `crates/server/src/watchdog.rs`
@@ -33794,6 +33958,10 @@ BENCHMARKS ("Windows' own window"), `crates/rt` (`iocp.rs`: `RaisedForWait`, `mo
   boosts the wake (an address of its parking word), which needs the parking protocol to name the object its kickers
   signal, and the loom model with it.
 ### A-364 — A ledger is adopted position by position: modelled, and the record half of GAP-A9-7 built on it (2026-11-18, kiln goal g250; §4.8 "Promotion and takeover", §4.16 "Commit"; GAP-A9-7, BUG-12)
+
+> **Amended by A-919 (2026-11-25):** an answer names nothing only from where its acceptor's holding begins (the
+> start rule). Below that, it counts toward a cohort's size, not its promises. The question is split into a read and a
+> promise, and the read is also answered under a live owner.
 
 - **The model.** `docs/wip/models/FencedLedger.tla` (text, configurations `FencedLedger.cfg`, `FencedLedger_3.cfg`,
   `FencedLedger_register.cfg`) models a green's merge-record log as §4.8 states its takeover: each holder keeps an
@@ -46495,6 +46663,20 @@ Applied in the same change to:
   (unstartable, not found). Red on a mutated copy, each caught by its test: no kill at the runner's kill (the deadline
   test ran to the test's own bound), no kill of leftovers (the child outlived the run), the client's leaving never seen
   (the first run never ended).
+- **The bound rests on enough runs (2026-11-25, w-git for main 01a20182, its ruling on A-622).** A hook's learned
+  bound held its second run: one finished run taught the tail of that one sample plus a liveness window. Main's 8a
+  loop showed the cost: a `post-revprop-change` (`cat > post.in`) whose first run took a few milliseconds was held to
+  about a window, its next run under load was killed past it (exit 9), and the PROPPATCH answered 500. A kill before
+  the client's own deadline saves the client nothing and fails its verb. Now `HookTimes::bound_ns` answers no bound
+  until `RUNS_FOR_A_BOUND` runs have finished: the bound claims the 99th percentile of its hook's runs
+  (`BOUND_QUANTILE_PERCENT`), and with `n` runs the largest is at best about the `n/(n+1)` quantile, so `q/(1 − q)` =
+  99 runs. Until then a run's deadline is its operation's own, its client's connection: every hook here runs inside its
+  client's request (git's `post-receive`, Subversion's `post-commit` and `post-revprop-change` answer it). Once the runs
+  are in, the learned bound cuts as before, backing off on each cut. Red:
+  `vcs_http::daemon_edge::tests::a_revprop_hook_slower_than_its_one_fast_run_is_not_killed`, a `post-revprop-change`
+  fast once and two windows slower the second time: the second PROPPATCH 500, "exitcode was 9", under the one-sample
+  rule; 207 now. The hung hook's red stays (`a_hook_past_its_learned_bound_is_killed_with_its_group_and_reaped`, its
+  times taught the full count).
 - **Owed:** the Windows driver (a job object for the hook's descendants and `slates_ipc::win_spawn`'s handle-list
   spawn); the launcher's namespace for a hook on Linux (§4.6); the push pieces' calls, each with its view and its tool's
   words for the outcomes; the hook times' table on the owner shard, one a configured hook.
@@ -53515,7 +53697,8 @@ and `ref_of` crate-visible), `crates/client` (`RepositorySpec`, `Client::create_
   recovery's whole builds sliced (BUILT 2026-11-20: the head's files put one a unit of its slices,
   `paths::remake_green_sliced`), a push's whole build sliced by a task with submits parked until it ends (BUILT
   2026-11-20, `paths::whole_build`), a submit's own whole build too, its commit owed durably in the submit's
-  transaction and made at the build's end from what it staged (BUILT 2026-11-20, `vcs_store::owed`), a whole map's
+  transaction and made at the build's end from what it staged (BUILT 2026-11-20, `vcs_store::owed`; WITHDRAWN by
+  A-896 on 2026-11-24: a git green's version is never committed before its commit is made, so nothing is owed), a whole map's
   release owed; a copy made through a work
   driven through the whole build by a test, once a client verb makes one; Subversion's revision of a submitted version
   (BUILT 2026-11-20, `vcs_store::svn_made`, its author the principal's own name, its symbolic links `svn:special`
@@ -53846,7 +54029,8 @@ Applied in the same change to:
   which needs the log's state installed before its next part (a state-log checkpoint, which also lets holders and the
   owner's acceptor drop the records below it, as A-404 does for a green's chain); a neighbourhood change's settle
   waiting for the state logs' parts on the new cohort (`records_placed_on_current_neighbourhood` reads heads and greens
-  only); the parts rebuilt after the owner restarts (the partition's replay hands none on); parts batched a shipment; a
+  only); ~~the parts rebuilt after the owner restarts (the partition's replay hands none on)~~ (done, A-921 part 3: the
+  parts owed ride the shard's recovery image and are owed again at a warm start); parts batched a shipment; a
   destroyed repository's four state-log registers forgotten by its holders and its owner; the repository record and
   its policy replicated (their own register); the greens placed on their repository's holders (2b-2); the successor
   adopting a repository's logs and each operation whole (2c). Main's gates: clippy, xtask, the doc build, other
@@ -55785,18 +55969,45 @@ Applied in the same change to:
   of nine keep it, others refused `NotAHome`; other bytes under its name `Misnamed`; hostile lengths and kinds). Owed
   (6c-2): the daemon serving the stream (the home shard's `keep_here`, the answer after its image is published), the
   sender's batched calls and the healer's loop at each configuration change.
-- **Piece 6's region half, served (2026-11-20).** The record session dispatches `slates_cluster::homes::HOME_STREAM` to
-  `crate::vcs_store::homes::serve_remote`: a put kept only where the configuration this node knows (`fleet.members()`,
-  its quorum's f) ranks it among the window's homes and the bytes hash to their name, on the node's own home shard for
-  the window, and answered `Kept` only once that shard's image holding it is published (`published`, A-727's barrier);
-  reads and let-goes by identity. Until A-727 a3 calls the barrier's hooks no image holds the content store, so a put
-  from the region answers `Unanswered`, never a `Kept` the image could not back; a put so answered may have kept the
-  window, which the sender's let-go or the healer releases. Test: `vcs_store::homes::tests::a_put_from_the_region_is_kept_on_its_home_shard_and_acknowledged_only_once_its_image_is_published`
+- **Piece 6's region half, served (2026-11-20).** The record session dispatches `slates_cluster::homes::HOME_STREAM`
+  to `crate::vcs_store::homes::serve_remote`: a put kept only where the configuration this node knows
+  (`fleet.members()`, its quorum's f; a node behind the configuration its sender ranked by answers `Behind` with its
+  installed version at once, A-912, where A-902 had held the put for its install) ranks it among the window's homes and
+  the bytes hash to their name, on the node's own home shard for the window, and answered `Kept` only once that shard's
+  image holding it is published (`published`, A-727's barrier); reads and let-goes by identity. Until A-727 a3 calls the
+  barrier's hooks no image holds the content store, so a put from the region answers `Unanswered`, never a `Kept` the
+  image could not back; a put so answered may have kept the window, which the sender's let-go or the healer releases.
+  Test:
+  `vcs_store::homes::tests::a_put_from_the_region_is_kept_on_its_home_shard_and_acknowledged_only_once_its_image_is_published`
   (the barrier played by hand: no `Kept` before publication, `Kept` after, read back, let go, gone, misnamed refused).
   Owed: the sender (batched puts to the homes `homes()` names) and the healer's loop at each configuration change.
+- **A home behind its sender, and the invariant (A-912, 2026-11-24; A-902's wait moved from the home to the sender).**
+  No exchange holds a peer's record session across a wait that needs the council's next round. A node keeps one record
+  session per peer and a borrower takes it whole (`fleet::take_sessions`), and the council's replication rides it too: a
+  home that held a put until its own install (A-902) held its sender's session across the very append that brings the
+  install, and the coordinator awaited its healer inline, so neither moved until the put's budget ran out. Now a home
+  behind its sender (not ranked by its own configuration, the sender's version newer or the sender not among its
+  members) answers `Behind { installed }` at once (home wire 0x85), and the sender's exchange keeps that home and asks
+  it again once a council round has passed through its node (`fleet::CouncilRound`: the leader's replication round, or a
+  council message a voter served), its session given back meanwhile. The coordinator's home passes (`heal_region`,
+  `resolve_ended`, `announce_rebuilt`, `credentials::heal_region`) run on a lane of their own, one child task in flight,
+  joined at the next period (`fleet::HomePassLane`). A push's homing runs within a window derived from the failover
+  estimate's detection and confirmation and the configuration changes one death makes, each a council round of the
+  coordinator's measured period (`fleet::homing_window`: `detection + confirmation + (2 + 2 (members − 1)) × period`,
+  fanned to every shard with the failover delay); within it a home that does not keep the window is ranked again once
+  the node installs a configuration (A-902's install wake), and the window is homed among the homes ranked then. Past it
+  the push is refused `retry`, typed, as before.
+
+> **Status (2026-11-24, A-912).** Built. The invariant's breach is counted: the leader finding a voter's record session
+> on the same loan to another plane at two of its replication rounds in a row (`fleet.council.session_lent`), held at 0
+> by the A-912 fleet tests. Counters `vcs_store.homes.behind_answered`, `behind_asked_again`, `behind_kept_after`,
+> `homing_reranked_kept`, `fleet.home_passes.{in_flight, longest_ns, unspawned}`. A council session of its own per peer,
+> never lent to another plane, is the structural alternative, not built (GAPS).
+
 - **Piece 6's region half, the sender and the healer (2026-11-20; the transport done).** A home keeps one region hold
   a window however often the region offers it (`keep_for_region`, `let_go_for_region`), so offers are idempotent. The
-  healer (`vcs_store::homes::heal_region`), called from the control shard's `follow_configuration` every period, begins
+  healer (`vcs_store::homes::heal_region`), begun from the control shard's `follow_configuration` every period (on the
+  home passes' own lane since A-912, never awaited there), begins
   a pass only at a new configuration version (never on a write's path, §2 ban 10): it walks the windows this node holds
   for the region, a turn a period within the round budget, offers each to its homes (`homes()`, a `Put` broadcast on
   `HOME_STREAM` over the record sessions), and lets this node's hold go once `heal()` finds every home holding it and
@@ -56053,6 +56264,39 @@ Applied in the same change to: GAPS (§4.17). Status: designed; slices (a1) to (
     `git_push::tests::t_a727_d1a_a_push_refused_after_its_names_were_homed_leaves_no_hold_in_the_region` (red first: the
     names' hold stayed for the home's life), `t_a727_d1a_a_refused_push_leaves_another_repositorys_hold_of_the_same_object`,
     and slates-cluster `homes::tests::a_home_message_of_another_version_or_without_an_owner_is_refused_typed`.
+  - **(d1a-3) A crash-left attempt's holds are resolved from the homes' side** (main 01a20182's rulings of 2026-11-23,
+    (u), and of 2026-11-24 01:36). A home's holds for an attempt whose process ended (`homes::process_ended`: this
+    member's earlier process, a member dead, or one announcing another process nonce) are asked of the repository's
+    holder (`homes::resolve_one`: this node first, then its routing, then the committed configuration's lineage, then a
+    location round), which walks the repository's records a slice a turn (`homes::resolve_step`): named, the hold moves
+    to the records; not named, it is let go; unanswered, it stays, counted `vcs_store.homes.resolve_kept`. A pass is owed
+    by an event, never a timer: a member's death, a member's new process, this node's start, the healer's pass at a new
+    configuration, **and a repository's rebuild on its successor** (`homes::rebuilt`, at `takeover`'s rebuild, A-636
+    part 2c-2): the answer a resolution asks for exists only once the repository stands there, so a pass the death or the
+    configuration owed, run before the rebuild, keeps every hold, and before this nothing asked again (flaky by
+    construction: three of four runs of the unreachable test red, the green one where a pass fell after the rebuild).
+    The rebuilder owes itself a pass and owes each other member of the configuration word of the rebuild
+    (`HomeMessage::Rebuilt`, home wire version 0x83), told from its period until the member answers that it owes itself a
+    pass (`HomeOutcome::Owed`; owing twice is harmless), an unanswered one asked again next period and counted
+    (`vcs_store.homes.rebuilt_unanswered`), one whose member left the configuration dropped: bounded by the members a
+    rebuild, one word each per takeover, at membership-change time (D-14). A member of version 0x82 is refused at once,
+    typed, by (d1a)'s version rule. **An ended attempt is never spread, only resolved, so the resolution's answer is
+    the only way a hold changes owner** (main 01a20182's ruling of 2026-11-24 04:40): the healer offers an object for
+    every owner its hold has except an ended attempt (`homes::heal_one`, judged by `process_ended` on the control
+    shard; counted `vcs_store.homes.heal_ended_withheld`), and one whose every owner is an ended attempt waits where it
+    is until its resolution moves it to the records or lets it go. Before, a home not yet resolved offered the attempt
+    to one that had moved it to the records, which joined it back after its last owed pass, and the hold stayed an
+    attempt's (the group runs' flake, 1 in 4: the logs showed each hold moved to the records, then the attempt back
+    beside them). Tests: `git_push::tests::t_a727_d1a3_a_crash_left_attempts_holds_resolve_by_the_repositorys_records`
+    (N = 1), and the fleet's `t_a727_d1a3_a_hold_whose_holder_is_unreachable_is_kept_then_resolved_on_the_next_pass`
+    (every survivor's rebuild held until a pass ran and kept every hold, then let go with nothing more owed: resolved by
+    the rebuild's event alone; red without it), `..._an_owner_killed_after_its_entry_before_its_homes_heard_...`,
+    `..._an_owner_killed_after_homing_before_its_entry_...` (the other nodes refuse the owner's register records once its
+    repository is made, so its push is refused after homing), `..._a_healer_never_spreads_an_ended_attempt_to_a_home_that_resolved_it`
+    (one survivor resolved and its resolutions then held, the other walks its holds still the attempt's: the first's stay
+    its records' alone; red without the filter) and `..._a_push_homing_to_a_node_of_another_home_wire_version_...`
+    (judged by the homing's own time with its other homes against its deadline,
+    `vcs_store.homes.longest_homing_region_ns`, never a push's wall time).
 
 ### A-664 Subversion objects — A version a work submits to a Subversion repository's green becomes the revision the server makes of it (bug, 2026-11-20, w-shared for UI goal 93)
 - **What was there.** A submitted version moved a Subversion repository's one green and made no revision, so the
@@ -56284,7 +56528,8 @@ back a step at a time); §4.16's status; GAPS (§4.17, A-723).
   143 of 143; fmt clean.
 - **Owed.** Part 2: a submit's own whole build (a green's first submit, one past a copy) with its made commit owed
   durably in the submit's transaction (main's ruling: replay reads no clock, the completion settles the owed entry,
-  one owed a green); a parked submit's wait bounded by the failover delay as `base_wait`'s is; a push storm that
+  one owed a green; built 2026-11-20 and withdrawn by A-896 on 2026-11-24, the made commit's map now put whole over
+  the held verdict's preview before the one step commits both); a parked submit's wait bounded by the failover delay as `base_wait`'s is; a push storm that
   restarts a build at every push; a whole map's release sliced; the timing of a large repository's first push by use
   (main's).
 
@@ -57279,6 +57524,12 @@ control shard reports `mem.large.*`); `crates/mcp` (a shard's `retained_bytes`, 
   (`WorkOp 10 Copy`); fmt clean.
 - **Owed.** The SDKs' (Python, Node), MCP's and the CLI's surfaces for a copy; Subversion's copy-from rows over it
   (`vcs_store::svn_made`, next).
+- **Its made commit (A-896, 2026-11-24).** A copy names a tree at its destination alone, so a version whose change
+  names one has no change to step its map over. With the submit a recorded request (A-896), the made commit puts the
+  version's map over the held verdict's preview, and a map before held with a copy in the change is put whole from the
+  preview (`paths::over_preview_step` answers `Whole`, as `advance` builds a committed version's). Before, it answered
+  `HeadFirst`, built the head before's map again, met the copy again and refused the submit `NoTrees`: the bare path's
+  owed commit had hidden it.
 
 ### A-744 — The anchor's memory, range by range: the 581 MiB is the owner partition's durable register, not the content object; and A-742's leftovers (2026-11-20, w-engine; main's rulings; §4.2, §4.8, §4.14, §4.17.1; A-64, A-420, A-626, A-727, A-742)
 
@@ -57928,7 +58179,11 @@ Applied in the same change to: part e's entry (its "Owed" closed), GAPS (A-247's
 - **Tests** (macOS arm64, Mac Studio, local). `slates-server --test fleet
   a_captured_clone_moved_to_another_node_is_found_there_by_its_name` (three daemons at `f = 1`, four shards each: a
   captured clone named for another partition, moved a to b; b serves it and resolves its name as a mount does,
-  `Daemon::mount_capability`): red before the change (`Ok(None)`), green after.
+  `Daemon::mount_capability`): red before the change (`Ok(None)`), green after. Since 2026-11-24 the test snapshots
+  the clone before sharing it and asserts the carry it waits for. A clone's head is its origin's until its first
+  snapshot, so nothing was carried. The wait was unasserted, so it ran out its whole budget and the test passed late:
+  407 s on a Mac (4.29 s now). Windows CI's 240 s per-test deadline killed it first, a red on every Windows run of main. The red
+  with the assertion alone failed on the Mac at the carry.
 
 ### A-754 — The Linux issuer surface: the anchor prints an issuer route and its secret, and a separate process that presents the secret is handed the segment (2026-11-20, w-reaper, main's ruling; §4.13 "Grants", A-299; closes the Linux issuer surface owed since 2026-09-13)
 
@@ -58068,6 +58323,21 @@ BENCHMARKS (two sections), `crates/server/src/verbs.rs` (`await_deferred_complet
   once in all.
 - **Applied in the same change to** `crates/merge` (`named`, `engine::Increment`, the refusal variants, every
   `Increment` built), GAPS, amendments.tsv.
+- **A replay reads only the runs a splice consumes** (2026-11-24, w-perf; main 01a20182's ruling of 02:17 under A-887,
+  one rule for every green's replay). A chain entry's apply names a file made of one run alone, the run its object
+  whole, and keeps none of its bytes (`Green::set_file`'s `insert_named`), so a replay reads that run no more: a restart
+  over a push of thousands of files brought each text back from disk only to drop it. `Increment::replay_reads` names
+  the runs to read, from the entry alone: every run but one a created or spliced file is made of whatever its length
+  before (one operation adds bytes, from the run's first byte to its last, and the length after is the run's from no
+  base and from any), its object whole, and read by no other change nor by a payload of the document (an attribute's,
+  a node's, a link's value). The replay reads those (`read_step_among`), the apply waits on those alone
+  (`unread_among`), and a recovery's pre-pass brings back no other (`svn_texts::named_lacking`). The post-state places
+  each run by its declared length (`named::Post`), so a run never read moves no later run's address. The choice is n log
+  n in the entry's operations (a whole operation's run found by halving the runs' ascending spans, each run's other
+  readers marked in one pass): first written cubic, it ran past a shard's liveness window on a push of a history's
+  tree (docs/bugs/2026-11-24-a-replays-choice-of-named-runs-was-cubic-in-a-pushs-files.md). Red:
+  `repository::hg_push::tests::a_restart_replays_a_push_naming_its_files_without_reading_their_texts` (the green fenced
+  `ContentMissing { version: 1 }`, the push's runs read from a content store that had let them go).
 
 ### A-763 — A live write ships the bytes it changed (2026-11-20, w-forming; main's order, item 1; found by use: 32 KiB NFS writes to a 3 MiB live file shipped about 245 KB of delta each, 54 MB over 221 appends; §4.10 "Live shipping"; A-126, A-200)
 
@@ -58622,7 +58892,11 @@ the pinned commit): about 106,000 lines (the engine 65,687), 54 lines naming `Ar
 > `Payload` its slice of the changegroup, `Texts` its texts; what the texts charged the push's admission is given back
 > once each lands. Segments land at the repository's next sequences, which its owner shard allocates, other landings
 > between them; the push's entry names them as ranges (record v11), and a restart replays exactly those, each record's
-> rows by node over the index as it stands then. The repository's landing turn (Subversion's, which Mercurial's made
+> rows by node over the index as it stands then. Since ruling R piece (i) (2026-11-26, A-929) each segment's `Record`
+> and `Payload` are homed in the region before it lands and the entry names one homed segment list (record v12, since
+> the same day v13, which names the push's attempt too), which replaced v11 outright: v11 and v12 are no longer read. Since piece (ii) (same day) the segment is homed as it landed, its `Texts`
+> with its `Record` and `Payload`, and a holder lands the owner's segments verbatim from the region before it replays
+> them (A-929). The repository's landing turn (Subversion's, which Mercurial's made
 > changesets hold too) is taken for the entry's commit alone: a fork another landing made stale is re-based by node
 > first, off the turn, and once more holding it at most. Readers see only what an entry names. A run no entry names
 > is forgotten as it ends. The store drops its rows and retains every payload another changeset still holds (C3).
@@ -59355,6 +59629,27 @@ C1's, keeps the paths the verb's fetch holds only lengths of), `verbs.rs` (`edit
   polls' length histogram; `futures`; `tests/pacing.rs`), `crates/merge` (`pace`, `push`), `crates/git`
   (`receive::works`), `crates/server` (`git_push`, `daemon`, `content_ranges`: the runtime's counters as status rows),
   `crates/cli/bench/pacing_ab.py` (new), §4.3, GAPS, BENCHMARKS.md, amendments.tsv.
+- **The ask harvests I/O once a harvest period (2026-11-25, w-git for main 01a20182, its ruling on the period).** A
+  3 s sample of git/git's clone waiting for its first pack bytes found the encoding behind the push spending 39 % of
+  its time in the `kevent` of `harvest_io` under `others_waiting` (375 of its 951 samples): one ask a quantum, as
+  built, but the quantum is the wake estimate, a few microseconds, raised to the ask's own measured cost, so asking
+  could take half a step. Now an ask looks at the inbound rings, the ready queue and the step's batch, due timers,
+  ready pollers and the driver's pending completions every time, and harvests I/O only once the last harvest (by any
+  path) is `ShardContext::harvest_period_ns` old: `P = max(c, o)`, `c` a harvest's cost measured as the pace measures
+  its probe (`slates_pace::UnitCost`), `o` the shard's measured scheduler overrun. No waiter on the shard is woken more
+  precisely than the scheduler lets it run, so a harvest sooner than `o` buys nothing, and a harvest takes at most
+  `c / o` of a paced step; on a quiet host every ask a harvest's cost apart harvests, as before. Its cost: a socket's
+  arrival mid-step is seen up to `P` later, never past the step's end (where the run loop harvests); a ring's word, a
+  due timer, a ready task or poller at the next ask, so the client ring path is untouched. The first rule tried, `P =
+  c / s` with `s` the pace's target error (`slates_pace::target_ppm`, moved there from the server so the runtime reads
+  it), fell at both ends: `s` clamps to the whole wherever the overrun passes a quantum, so every ask harvested under
+  load, and to a part in a million on a quiet host, so `tests/pacing.rs`'s
+  `a_connection_arriving_on_a_busy_shard_is_seen_waiting` saw no connection for its 2 s. Counted:
+  `Counters::paced_harvests` beside `waiting_asked`. Reds (`shard::harvest_tests`):
+  `a_loaded_shards_asks_harvest_io_once_its_overrun`, the overrun held at 200 µs and the loop asking for 4 ms, 219
+  harvests of 219 asks before, the harvests within the time over the period plus one now, the asks many more; and
+  `a_quiet_shards_asks_a_harvests_cost_apart_each_harvest`, every ask harvesting with no overrun. Main judges it on the
+  interleaved git/git A/B: first pack bytes, and the VCS edge's socket latency under load against the overrun.
 
 ### A-791 — A volume over an S3 base is made through the wire, its credential handed with the create (2026-11-20, w-k90-whp; main's dispatch 15:52 PST, goal 92's A-555 parts 2 and 3; §4.15 "An S3 base", A-464, A-524, A-555; R1, R3)
 > **Removed (A-795, 2026-11-20).** The S3 base this entry built is removed whole (Ada: never asked for; she said
@@ -60376,6 +60671,25 @@ Applied in the same change to:
   to 47.6-52.6 s at 1,000 clients (hot files change several times a second), past its doubling deadline, where a turn's
   share is all that is left: steps of up to the ceiling for the rest of the run. Reverted; owed again with a slice that
   keeps a hot file's partial short and a share past the deadline that stays bounded (main's 23:50 ruling).
+- **The share past the deadline, bounded (A-920's checkpoint piece, w-svn for main 01a20182, its ruling of 2026-11-26).**
+  A wide import's checkpoint task (`merge_service.rs:359`) held its shard 400,899-405,990 µs in one fold step (debug, a
+  7,441-key backlog), its turn's budget everything left once the deadline had passed (`left.max(quantum)`), and its
+  spread share 40-44 ms before it. `turn_budget_ns` now clamps the share to between the quantum and the step ceiling
+  (`config::STEP_QUANTUM_CEILING_NS`, A-928's cap, half 84a's loaded bar), and past the deadline a turn takes the
+  ceiling, never everything left. A key's hash stays the unit (no slicing inside a key: d4c7e1f42's lesson), so a turn
+  takes keys until the next would pass its budget, at least one. The checkpoint then lands later, by its backlog over a
+  ceiling-turn's keys; the chain's cap stays the hard bound (`Doubling::Now` at the cap), so nothing grows without end.
+  Measured after (debug, the three wide tests): no checkpoint task's poll is the shard's longest any more, and a
+  checkpoint took 477-686 ms in turns (`in_turns_longest_ns`, which the wide tests print). Red first:
+  `a_folds_turn_budget_spreads_what_is_left_over_the_turns_before_its_deadline` expects the ceiling past the deadline
+  and for a share past it (red: 80 ms, everything left). The begin's build and encode (`CheckpointHold::begin`), first
+  taken for the 428 ms, are 1.6 and 1.2 ms (debug, 9,000 files, 512 KB): the 428 ms poll was the fold in the same task.
+  Main's A/B at A-579's Z, before and after, is owed (completion must not fall back into seconds).
+  An import's landing begins its checkpoints in their task's turns (`checkpoint_green_in_turns`), at its versions'
+  apply's end and its tail: `checkpoint_green` took the first fold and hold steps in its caller's step, 16 ms of one
+  landing poll (debug, 9,000 files), since a paced step with no one waiting runs on past its quantum (A-783). Other
+  callers keep the inline first steps. Counter `merge.checkpoint.begun_inline`: none from a wide landing in `t_c2c`
+  (red: one, before).
 - **The checkpoint by name, held in turns (A-579's last step, piece 1; main's order of 15:00, goal 93's, since it
   scales).** w-work-cow measured a 1 GiB green's checkpoint right after its sliced submit at 650-1,063 ms in one step:
   build 52, encode 71, record 527 ms of `db.mutate_owned`. That stalls the watchdog for any green that large, a big
@@ -61700,7 +62014,8 @@ Status: built 2026-11-22, macOS arm64 (focused tests); main's daemon A/B (`an_im
   A publication first takes the changes since into dirty pages (`content_holder::image_drain`, the encoder their one
   reader) and runs one turn (`image_turn`: dirty pages re-encoded from the source maps until the copy slice is spent,
   at least one page). Where nothing is dirty after it, the publication carries the re-encoded pages, and they and the
-  committed ones are the shard's entries at that moment exactly (`content_holder::image_cut`). Otherwise it carries the
+  committed ones are the shard's entries at that moment exactly (`content_holder::image_cut`; since F2, below, the
+  moment its cut began, carried once the cut's pages are encoded whatever is dirty after). Otherwise it carries the
   committed cut again, so an image is always one moment's cut, never a mix of two. It is then counted skipped
   (`vcs_store.image.publications_skipped`), every block the arena would free at its commit is kept
   (`capture_deferred`, A-64: the cut may name it; kept whole, a selective keep only if the counters show deferred
@@ -61742,10 +62057,76 @@ Status: built 2026-11-22, macOS arm64 (focused tests); main's daemon A/B (`an_im
   `catch_up_retried`) and does not settle the shard while it is owed. Test
   `vcs_store::durable::tests::a_tickets_wait_is_answered_after_its_catch_ups_publication_was_refused` (red first, the
   retry cut out: the wait unanswered after six sweep intervals; green: answered, the refusal and the retry counted).
-- **Limit (piece 2, GAPS).** The bound is kept only while the encoder outpaces the changes that never pause (puts,
-  bring-backs): each turn encodes at least one page, so the lag past the bound is at most the pages dirty when the
-  pause began plus those such changes dirty since, plus two (the oracle's allowance). A shard runs a turn each yield, many
-  a publication, so a put stream that outpaces it is a measurement owed, not seen.
+- **F2, a cut of one moment encoded over turns (BUILT 2026-11-23; main 01a20182's rulings of 2026-11-23: F2 over F1,
+  copy-on-write by entry, the E + I bound, the shapes, the pause kept).** Red first: a ticket's wait on a shard that
+  homes 256 fresh objects a turn was refused `Unanswered` (r8): a publication carried the encoder's pages only where no
+  page was dirty, so a shard that kept dirtying pages never carried one, and every homing waited out its budget (the
+  git mirror stall's hypothesis). Encoding a cut's pages in one step instead (F1) is user-scaled work in a step, a bug
+  signal; reading each page as it stands when encoded mixes two moments (a window let go after the cut placed in the
+  windows page and away in the aways page, its block not deferred, since no committed image names it yet). So a turn
+  begins a cut where none is in flight (`content_holder::image_begin`, after the changes are taken): the pages dirty
+  then are the cut's, each frozen in its store (`slates_vcs::preimage`: the content store's lists, names and windows let
+  go, `ChunkWindows`' pieces, homes' region holds and landed records). A store about to change an entry in a frozen page
+  keeps its value at the cut first, once (its old value, or an absent marker of its key alone); a turn encodes the cut's
+  pages read through those pre-images, at least one a turn, and thaws each as it is encoded; the publication carries the
+  cut once every page of it is encoded, whatever is dirtied after (`Encoder::complete`), so a cut of P pages is carried
+  within P turns. A change after the cut marks its page for the next cut, which the carrying publication's commit
+  begins and owes, so a ticket kept after a cut is never left with nothing to publish it. Homes' tickets move to the
+  cut's moment: its generation begun as it begins (`homes::cut_begun`) and published as it is carried. `ChunkWindows`
+  holds every chunk it would free while a cut is in flight and frees them at the carry, A-64's deferral taking over
+  from there, since the cut may name a block no committed image yet does. A ticket's wait that finds its image
+  unpublished and nothing owed is answered not durable at once and counted (`vcs_store.homes.ticket_stranded`), a bug
+  signal; its only wakes are publications and its first poll publishes, so it is checked at every poll. A page a gap
+  left (a family's first: its directory empty, so one page covers every coordinate) can hold the family's every entry,
+  which one turn encoded whole (327,620 bytes at a 4,096-byte page, found by F2; unseen before, since the step test's
+  check compared the journal with the encoder's committed cut, which it always equals while a cut is in flight). So a
+  turn reads a page only until twice the page size (`Encoder::read_cap`); a read stopped there is planned over the
+  page as a whole page's would be, the planned pages that end before its last coordinate encoded and the rest put back
+  in the cut, still frozen (`Encoder::split_at_stop`; thawing is interval subtraction, so a split page's other part
+  stays frozen). Pages stay aligned halves rather than ending at the read's stop: a page piece's key names its depth
+  and start, the image's format, from which a recovered directory is rebuilt, and piece 1's bound on a family's pages
+  rests on halving by bytes. A read counts every entry it visits against the cap, the ones inserted since the cut that
+  it passes over too, else a frozen page's tail (where every handle put after the cut lands) is walked whole each
+  read; where it kept too little to complete a planned page, the page is halved instead, shrinking toward the stop.
+  What a split visits and does not keep is at most the cap and an entry, a turn splitting once at most, read again
+  later. Bounds, each on a `Derived:` line and asserted by the oracle: the
+  pre-images at most E + I (E the entries in the cut's pages at the cut; I at most a turn's inserts into them times the
+  turns the cut lasts, its pages and the pages its splits put back), the chunks held at most a turn's frees times those
+  turns. A turn, a drain and a split read and change a family's directory in place: `Directories::of` copied it whole
+  at every mark (each family, every drain) and every page encoded, a family's size of work a turn, which made a third
+  of the catch-up's time (CI's macOS debug runs of the starvation test red 4 of 10, the cut of 65,536 windows and as
+  many region holds needing about 1,754 turns against the about 1,700 a 3-core debug runner fit in the wait's 1 s of
+  shard CPU; measured on a loaded Mac, debug: the catch-up's 1.11 s in all, 0.32 s of it the begin's drain and count;
+  after, 0.24 to 0.26 s, the drain 6 to 9 ms; red `a_turn_and_a_drain_copy_no_directory_however_many_pages_it_holds`,
+  20,000 directory pages copied by one mark and one turn over 10,000, now none). The catch-up's step no longer drains
+  twice. CI run 45354317783 at 427ad2389, the starvation test ten times on each: release and debug, ubuntu-latest and
+  macos-latest, 10/10 every one (macOS debug 6/10 at 2cdd88fa3, run 45336582846). The catch-up spends a copy slice's bytes a wake, turns until then (`content_holder::image_catch_up_slice`;
+  main's ruling (a) of 2026-11-23 19:16): a turn spends the page size, which a test sets far below the slice, so the
+  slice is what a yield's work is judged by, a step's share of the shard's own owed work whatever the page size. The
+  pause stays (main's ruling (a)): with F2 it is reached only while publications are refused, where it bounds
+  the let-gos, and so the deferred frees, that pile up meanwhile. Counters: `vcs_store.image.{cuts,
+  cut_preimages_old, cut_preimages_absent, longest_cut_step_bytes, cut_left, pages_split, split_discarded_bytes,
+  longest_split_discard_bytes}` (`cut_left` a bug signal).
+- **Evidence (F2).** `vcs_store::durable::tests::a_tickets_wait_is_answered_while_the_shard_keeps_dirtying_its_image`
+  (red `Err(Unanswered)` at 256 objects a turn, r8; its dirtier then shaped as a landing in the field, main's ruling (c)
+  of 2026-11-23 20:26: a round keeps objects until half the shard's step quantum is spent, the 65,536-object backlog
+  before the wait asserted reached and the dirtier asserted keeping objects in every round of the wait; green: durable,
+  publications skipped meanwhile; red again with a publication carrying only where nothing is dirty, the rule before
+  F2). Measured on a loaded Mac (debug): the field-shaped dirtier leaves the encoder CPU enough that the test stays
+  green with the catch-up's byte slice removed and with the capped read's hole put back, so each has its own red:
+  `image_pages::tests::a_catch_up_wake_spends_a_copy_slice_not_one_turn` (red: one turn, 5,055 of 41,509 bytes) and
+  `slates_vcs::preimage::tests::a_capped_read_of_a_frozen_range_stops_within_its_cap_however_much_was_inserted_since`
+  (red: no stop, every inserted key walked).
+  `image_pages::tests::a_window_let_go_while_its_cut_is_encoded_leaves_the_carried_image_one_moment` (the committed
+  image equal to the shard's at the cut, the window let go after it placed and not let go, its chunk held then freed,
+  an old value kept; red with the stores' hooks turned off). The oracle
+  (`generated_histories_restore_one_committed_cut_reuse_no_named_block_and_keep_their_lag_bound`) now holds every
+  carried image to the shard's entries at its cut's moment, the E + I and held-frees bounds, and no stranded ticket or
+  pre-image left; it no longer asks that a history pause.
+  `a_publication_encodes_at_most_a_slice_in_its_step_and_its_cuts_catch_up` now checks the committed image against the
+  shard's entries now, asserts pages split (the capped read ran on every family's first page) and holds each
+  publication's discarded read within the read's cap and an entry. The pause under refusals:
+  `a_cut_owed_past_its_bound_while_its_publications_are_refused_pauses_let_gos_until_one_commits`.
 
 ### A-871 — On Windows the OS places every shard, and a client waits for its reply one level above normal (2026-11-23, main 01a20182; goal 84a; A-361, A-834, A-831, A-41, A-208)
 
@@ -62034,6 +62415,8 @@ name whatever their `cfg`; `async.mjs`; `tests/sdk.test.mjs`, `tests/sdk_async.t
   - A descriptor is close-on-exec everywhere except in the one exec that needs it.
   - A hand-off names the object's own descriptor. An open duplicates it and owns the duplicate. A spawn that hands it to
     a child clears close-on-exec in that child alone: the anchor's `hand_on_in_child`, between the fork and the exec.
+    *Amended by A-931 (2026-11-27):* this now holds for everything the anchor hands its daemon, its listeners, the
+    rendezvous and its hold table too, which this entry had left inheritable in the anchor.
   - The daemon's first step at its start makes every descriptor it inherited close-on-exec
     (`confined_spawn::close_inherited_on_exec`); a daemon that cannot does not start.
   - Its own copies are made with `fcntl_dupfd_cloexec`, never a plain `dup`.
@@ -62425,17 +62808,19 @@ Applied in the same change to: A-789's record (its room wait), GAPS (item 3b's e
     owner's object moved to its successor at that retirement. The record is persisted with the acceptor.
   - A rerun therefore lists the adopted copy as the successor's own promise (`promise_local_copies`) and answers it by
     name. The volume is ready with the other survivor's promise and adopted again at the rerun's epoch. Nothing is
-    given up.
+    given up. **Superseded by A-890:** the rerun settles the adoption at its own epoch instead.
   - A round never promises again what it adopted (`promise_local_copies` leaves its `adopted` set out), so a round
     started over above its epoch never fences an adoption its successor writes under.
   - A moved volume's adoption (A-291) records no move. A later retirement of the same host never counts this one
     (A-883).
-- **Why the rerun's second adoption is harmless (main's ruling of 2026-11-23).**
-  - The rerun adopts the object again at its own epoch, one above the first run's, and fences its holders there.
-  - That is not A-883's spurious self-takeover coming back. There, a live owner's own object was taken over again by
-    another host's later round, with its requests in flight.
-  - Here, the warm restart has already ended every request in flight from the first run. So the extra fence costs
-    nothing a client can see beyond the restart itself, and the successor's next writes go out under the new epoch.
+- **The rerun's second adoption was not harmless (corrected by A-890, 2026-11-23; main's ruling of that day, withdrawn
+  the same evening).** The ruling held that the warm restart had ended every request in flight, so a fence one epoch up
+  cost nothing a client could see. But the successor's live log resumes at the first run's epoch after a warm restart
+  (A-344), and a holder fenced one epoch up refused it as stale. The successor marked the volume superseded by its own
+  new epoch, and every verb on it was refused `Overloaded`: 4 of 6 runs of a diagnostic build on adacachy2 (kiln r649),
+  `fleet.live.hold_refused.stale_epoch` 1 on a holder, `fleet.owner_location.owned_unmaterialized` 4,165 to 4,774 on the
+  successor, every read refused for a whole 60 s window while both coordinators ran about 585 periods a minute. See
+  A-890.
 - **Rejected (main's ruling):** clearing a copy's move once its successor has written it (A-484's ownership rule).
   That widens what a move means for every copy, and still misses a restart that comes before any write.
 - **Tests** (adacachy2):
@@ -62508,6 +62893,84 @@ Applied in the same change to: §4.4's taxonomy, GAPS (C2's owed (b)), `crates/i
 `crates/ipc/tests/wire_order.{rs,txt}`, `crates/api/src/{error,lib}.rs`,
 `crates/server/src/{made_commit,verbs}.rs`, `crates/server/src/vcs_store/svn_made.rs`, and the tests named above.
 
+### A-887 — A push's files are held by the names of the objects the content store holds whole, not as a second copy (2026-11-23, w-perf; main 01a20182's order on r583's greens' 56 MB, goal 93; A-760, A-767 C1, A-869)
+
+- **Why.** r583 (the 57k push of Mercurial's history, 80fbd5249) left 55,981,957 bytes under `Green::make_mapped` live
+  at the push's end, a third of the daemon's system allocator's live bytes. Each pushed file's bytes were made whole in
+  the green's heap (`commit_held` makes every file no named run makes whole), while the repository's content store
+  held the same bytes as an object. The push's work carried them inline: merge's push builder lays each written blob
+  into the post-state (`Walk::write`, `Posting`), so the commit read no named run and named no file.
+- **The rule.** A push's builder asks its objects for a blob's stored identity (`PushObjects::blob_named`, none by
+  default); a file the work writes whole from such a blob is taken out of the inline post-state into a named run of
+  that identity (A-760), its read buffer the bytes the builder already holds. The commit then names the file
+  (`named_files`) and keeps no bytes (`Green::set_file`'s `insert_named`). The work's identity is hashed before the
+  runs are named, so it is the one it was. Mercurial first: the content store keeps a file revision's bytes as an
+  object of their own, its metadata block apart (`verify::FileNames`, A-767 C1), so a file is named for that object
+  with or without a copy's metadata. A holder must say whether it keeps bytes so (`Held::stores_bytes`, required: a
+  holder with no store names nothing). Git once its blobs are content-plane objects by that identity. The builder
+  hands back each file it named with its path and the tool's name for the object (`slates_merge::push::NamedObject`,
+  a Mercurial node).
+- **Reads: one bring-back path, its source by the reader's site** (main's ruling (B) of 2026-11-24 00:16; A-760 (b)
+  4d). A read that meets a let-go window notes what the reader knew: the object, its range, and where it read it, the
+  green, the path there and the version (`named_objects::AwayRead::at`; a mount's tree, a work's base, a green's page,
+  and a judge's or a commit's or a replay's lend, whose path and version are found among its increment's paths at the
+  head and its base, `name_holds::ReadIn`). The parked call's frame brings them back (`bring_back_reads`): a
+  Subversion text by its repository and identity, a landed pack's by identity, and a Mercurial green's file by the
+  revision its green's changeset names there (`vcs_store::hg_named`). No record per named file is kept for it: the
+  green's head attribute at the version (`Green::xattr_at`) names the changeset, its text names the manifest, the
+  manifest names the path's revision (found by halving its sorted lines), and the repository's index gives the
+  revision's bytes' object and length, which must be the identity the green named, or the read is refused
+  `Mismatch`, naming both. Each green's and version's paths resolve in one read of one manifest; a changeset's or a
+  manifest's text let go comes back first through the same bring-back by its log's name, at most two before the third
+  resolution finds the revisions (`RESOLUTIONS`). The content store hashes the bytes given back against the identity
+  before it takes them. Rejected: a record per named file, about 100 bytes and the path for as long as its green
+  lives, paid always for a cold path (main, 00:16).
+- **The window before a push's entry commits.** A push's file texts leave the content store once its segment is
+  durable, before its entry commits, and its revisions are then its fork's alone. A work moved to several greens is
+  judged as a clone for all but one, and a clone carries no run's bytes (`slates_merge::named::Read`), so its judge
+  reads them from the content store (`svn_commit::read_named`). Before the landing's step, the driver brings back each
+  named text whose windows are away through the push's fork by its path and node (`hg_push::bring_back_named`,
+  `bring_back_file` over the fork's index), pinned until the landing ends; a text it cannot bring back refuses the push
+  (`WORK_TEXT_UNREAD`). The tests' driver does the same after its segments land (`bring_back_named_whole`).
+- **Recovery: what a replay reads, and in what order** (main's rulings of 2026-11-24 02:17 and 03:00). A replay reads
+  no run its apply names whole (A-760's line of 2026-11-24): a restart over a push brings back none of its texts. What
+  a Mercurial green's replay still reads is a named base a later splice keeps (a work's edit of a pushed file), and the
+  same resolver brings it back (`hg_named::resolve_at`, over the recovery's held state, `vcs_store::HeldShard`): the
+  pre-pass (`hg_named::bring_back_named`) plans from the green's checkpoint and chain alone, its named files and its
+  root's head attribute, then each entry's splices that read a base (`slates_merge::engine::splice_reads_base`), the
+  files it leaves named whole (`Increment::named_whole_files`) and the head attribute it sets. Only the repository's
+  index resolves a revision, and recovery remade the stores after the greens, so recovery orders by dependency, not by
+  mode: the greens whose plan reads no store first, then the stores (`vcs_store::recover`), then the greens whose plan
+  needs an index and the branches made from them (`verbs::rebuilt_after_stores`, counted
+  `merge.recovery.greens_after_stores`), in the same recovery. Their works wait as a work over a green awaiting
+  adoption does (`work_home.unbuilt`), replayed through the green once it is in, before any client is admitted. The
+  texts brought are let go again once the green is replayed (`name_holds::let_go_landed_texts`). A takeover's
+  re-adoption runs the same plan on its live shard before it replays (`hg_named::bring_back_named_live` beside
+  `svn_texts::bring_back_named_live` in `green_adopt::readopt_with`; one planner, `hg_named::to_bring`). Rejected: recovering
+  one repository's store before its greens (a store's replay reads greens: an import's bookmarks, a cycle), and a
+  second resolver over the node's store without the index.
+- **Counters.** `repository.push.files_named` (named rather than made); `vcs.hg.pushed_texts_brought_back` (a named
+  text brought back through the fork before a landing); `merge.name_read.brought_back` counts a Mercurial set's reads
+  as any other's; `vcs.hg.named_recovery_brought_back` (a recovery's pre-pass); `merge.recovery.greens_after_stores`;
+  `merge.recovery.content_unmade_at_order` (the content store refused at the order's decision: the green waits).
+- **Proven.** In `repository::hg_push::tests`: `a_pushed_file_the_content_store_holds_whole_is_held_by_its_name`
+  (red: both of the fixtures' files held as bytes, none named); `a_named_pushed_file_let_go_is_read_back_through_its_name`
+  (a mount's read; red: none, the read-through finding no object of that identity on the node's store);
+  `a_work_editing_a_named_pushed_file_in_place_brings_its_text_back_and_lands` (red: the parked submit's bring-back
+  refused `Missing`, its judge's note naming no green or path);
+  `a_second_work_naming_a_pushed_text_let_go_before_its_entry_reads_it_back` (red: the push refused
+  `ContentUnavailable`, a clone's run unread); `a_restart_replays_a_push_naming_its_files_without_reading_their_texts`
+  (red: fenced `ContentMissing { version: 1 }`); `a_restart_recovers_a_green_whose_named_pushed_file_a_work_edited`
+  (red: fenced `ContentMissing { version: 2 }`, the splice's base unread with the greens rebuilt before the stores;
+  green: two greens rebuilt after the stores, the base brought back once, the work served after its green, never
+  refused). w-svn's two reds and its recovery reds hold, and A-866's oracle with restores.
+- **Applied in the same change to:** `crates/merge/src/{push,engine}.rs`, `crates/hg/src/push/{verify,held,tree}.rs`
+  and its tests' holders, `crates/server/src/vcs_store/{hg_named,named_objects,name_holds,read_through}.rs`,
+  `crates/server/src/repository/{hg_push,hg_run,push}.rs`, the readers that note a site (`green_tree`, `work_files`,
+  `merge_service`, `mounted_work`, `landing`, `fuse`, `nfs`, `winfsp`, `verbs`), recovery's order (`verbs`,
+  `merge_service::MergeShardState::after_stores`), `crates/merge/src/{named,engine}.rs` (the replay's runs),
+  `vcs_store::svn_texts::named_lacking`, A-760's line, GAPS.
+
 ### A-889 — The record period publishes a live volume that owes an install image while a change no verb recorded leaves it unpublished (2026-11-24, w-ci for main 01a20182, its approval of 2026-11-23 21:49; amends §4.10 "An install image beside the log (2026-11-07)"; A-377, A-64)
 
 - **Why.** CI's conformance lane failed the live-shipped fsstress in 37 of 55 main runs from 2026-11-21 06:34 to
@@ -62545,7 +63008,3428 @@ Applied in the same change to: §4.4's taxonomy, GAPS (C2's owed (b)), `crates/i
   counters, the test and its helpers); §4.10 "An install image beside the log (2026-11-07)"; GAPS (the live-shipped
   fsstress over FUSE); docs/bugs/2026-11-24-a-forgotten-orphan-left-a-live-volume-owing-its-install-image.md.
 
-### A-890 — Close shared-memory FDs after mapping/handoff, multiplex client exit watches, and retire clean client drops immediately (bug, 2026-11-24; §4.3, §4.4, §4.14; commits `1d97b6793`, `56658a5e5`)
+### A-890 — A takeover's adoption is persisted with its copy, so a round run again after a warm restart settles it instead of taking the object over again (2026-11-23, w-chaos for main 01a20182, its rulings of 2026-11-23 22:12, 22:17 and 22:30; corrects A-885; A-251, A-344, A-883)
+
+- **Why.** A-885's rerun re-adopted the successor's own object one epoch up. Its holders' pages promised every copy
+  falling to the successor at that epoch, the adopted one included, so its fence rose above the epoch the successor's
+  live log resumes at after a warm restart (A-344). A holder refused that log as stale, the successor marked the volume
+  superseded by its own new epoch (`live_ship::learn_superseded`), its owner shard forwarded every verb to the control
+  shard, and there the routing named the successor the owner with nothing pending, so every verb was refused
+  `Overloaded` (`verbs::owned_unmaterialized`) with no end. A-885's own words forbid it: "a takeover round re-run after
+  a crash must reach the same end as the run it replaces", and "a round started over above its epoch never fences an
+  adoption its successor writes under". Evidence: a diagnostic build on adacachy2 (kiln r649, load 38 to 57), 4 of 6
+  runs of the A-885 leg and the A-344 write test. A holder counted `fleet.live.hold_refused.stale_epoch` 1, the
+  successor `fleet.owner_location.owned_unmaterialized` 4,165 to 4,774 and `fleet.live.taken_over` 1 since its
+  restart, and every read was refused for a whole 60 s window while both coordinators ran about 585 periods a minute.
+  The 2 passing runs took nothing over again. CI's windows-latest run at f9a5539b5 (job 138224257079) read the same
+  seven files false.
+- **The rule.**
+  - `Acceptor::adopt` records the retirement it adopts in (`Acceptor::adopted`, a `MovedFrom`), persisted with the
+    copy. An install records the same move on a copy before any adoption, and a record's epoch does not name its
+    writer: `RegionalConfiguration::take_over` sets a retired host's epoch to its own plus one, every host starting at
+    `FIRST_EPOCH`, so a chain of retirements (D to S1 to S2) gives S1's records epochs S2's rerun could read as its own.
+    Only the adoption record says the copy was adopted here.
+  - A round begun after its successor restarted warm settles the copies under its own authority whose adoption record
+    names the retirement the configuration keeps (`takeover::adopted_in_its_round`), counted `fleet.takeover.settled`.
+    It begins at the highest epoch they hold a record at, never above it (`initial_epoch`'s floor), so its pages raise no
+    fence above it (`Fence::accept` takes an equal epoch).
+  - At or below that epoch the round adopts nothing (`takeover::adoptable`), since a run before the restart may have
+    proposed there. Once its pages are complete and it learned an object to adopt, it goes above by its fence mark, and
+    above that epoch it asks by name only (A-251 (b)'s question), for the objects it learned below it: every member's
+    page counts as complete there, and a complete page promises nothing of an object it did not list
+    (`CountingRule::NamedAnswer`). No settled copy is ever fenced above its epoch, and a holder that restarted too
+    answers by name like any other. The names it asks are the round's own learned objects, so this state is bounded by
+    them (`HostTakeover::settles_at`).
+- **Rejected.**
+  - Carrying the settled copies to the round's new epoch (main's ruling of 22:17, withdrawn at 22:30). It is safe, since
+    a successor ships only from publications it committed locally, but the write epoch is fixed when a live shipper is
+    made (`live_ship::planned`), and no path remakes a running shipper at a new epoch. That path's absence is also why
+    A-885's second adoption left the fenced shipper running.
+  - Holders leaving out a copy last written by the asker (`Acceptor::written_by`). That is known only in memory (A-484),
+    so a holder that restarted too would list it again.
+- **Format.** `PersistedAcceptor`'s last field is the adoption record. The image is version 35 and the delta 13. No
+  reader of the old layouts is kept: an older image or delta is refused by its version, and a register without the
+  record is refused as truncated (§2.7). Golden vector: `an_adopted_acceptors_persisted_encoding_is_its_golden_vector`,
+  derived by hand from the format.
+- **The fleet tests retry `Overloaded`** (`Client::call_admitted` in `crates/server/tests/fleet.rs`, for
+  `write_attachment` and `continuity_read`), as `verbs::await_materialization`'s contract expects of a client. The
+  retries are charged in the slowest fleet coordinator in the process, never shorter than the client's own daemon's
+  liveness window, with `FROZEN_CAP` the only wall bound.
+- **Tests** (adacachy2):
+  - `a_successor_restarted_warm_settles_what_it_adopted_at_its_adoptions_epoch` (`crates/server/src/daemon.rs`): adopt
+    at epoch 2, restart warm through the held image, the restored acceptor compared whole, begin the round again.
+  - `a_successor_restarted_warm_after_adopting_part_asks_above_by_name_only_for_the_rest` (same file): adopt one of two
+    objects, restart warm, page at 2, adopt nothing there, ask at 3 by name for the other alone, the settled copy's fence
+    still 2.
+  - The register nemesis's three scenes (`crates/db/src/register_nemesis.rs`), owners restarting warm beside every
+    fault, at `f = 1` and `f = 2`, 48 seeds each, every invariant checked: an owner that promoted restarted warm twice,
+    settling at its epoch each time; a successor restarted warm before it promoted, running phase one again; a settled
+    owner met by a later phase one. None broke. The mutation, a warm restart that settles an owner that never promoted,
+    broke 41 and 42 of 48 seeds, each first at Continuity.
+  - The register's persisted-state, hostile-input and golden-vector tests; the image's and delta's version refusals.
+  - `a_successor_restarted_warm_owing_its_share_promises_the_volume_it_adopted` and
+    `a_successor_restarted_warm_takes_a_write_to_the_volume_it_took_over` (`crates/server/tests/fleet.rs`): every file
+    read back, nothing refused as owned but unmade (`owned_unmaterialized` 0), the adoption settled (the first).
+- **Applied in the same change to:**
+  - `crates/db/src/register.rs`: `Acceptor::adopted`, `Acceptor::adopt`, `PersistedAcceptor`, the tests.
+  - `crates/db/src/register_nemesis.rs`: the warm restart, the three scenes and the mutation.
+  - `crates/vfs/src/recover.rs` (image 35) and `checkpoint_log.rs` (delta 13).
+  - `crates/server/src/takeover.rs`: `HostTakeover::settles_at`, `adopted_in_its_round`, `begin_round`,
+    `initial_epoch`, `pages_complete`, `asks_by_name_only`, `adoptable`, `drive_host_takeover`.
+  - `crates/server/src/daemon.rs` and `crates/server/tests/fleet.rs`: the tests and the retry.
+  - A-885's entry, A-251 (i)'s text, GAPS.
+  - docs/bugs/2026-11-23-a-successor-restarted-warm-gave-up-the-volume-it-had-adopted.md.
+
+### A-891 — A Subversion made commit is guard-then-apply: a version no revision can be made of is refused typed and recorded, and the register entry is judged before the verdict applies (2026-11-23, w-svn for main 01a20182, its rulings of 2026-11-23 20:51 and 22:08; goal 93's correctness; A-805, A-888, `crates/db/src/partition.rs`'s check before apply)
+
+- **What was there.** A Subversion green's held verdict (A-805) was committed by a task holding the landing turn. Where
+  no revision could be made of the version (a special file, a symbolic link with properties of its own, a copy the
+  submit did not declare, a property list the records do not hold, the records past it) or the store's check refused
+  the revision, the task committed the version alone, counted `vcs.svn.revision_unmade`: the green stood past its
+  records, so every later made revision was not the one after the youngest and every client commit was refused (the
+  green no longer at the youngest). One special file broke a repository for good. And the one step ran the register
+  entry's commit (`commit_made`: the records' stamp, their being held, the store's admission, the records' growth, the
+  register's append) after the version's parts: refused there, the step committed the version and answered the accept
+  with no entry naming its revision.
+- **The rule** (main's ruling, `Partition::check` before `apply`): everything that can refuse is judged before
+  anything applies. A version no revision can be made of, or one the check refuses, is refused typed with its refusal
+  recorded as the request's completion and nothing applied (`made_commit::refuse`): `Unsupported` for a special file,
+  a link with its own properties or an undeclared copy; `StoreRefused`, in its words, for the rest. A store's refusal
+  of the changeset stays retryable (`abandon`, `Overloaded`): its I/O can clear. Then `made_commit::commit_guarded`
+  runs the tool's guard before the verdict applies (`MadeEntry::guard`: the records' stamp and their being held, the
+  reference within the store's admission, the register's entry judged as its append judges it,
+  `push::check_entry`, and the records' growth reserved last); refused, the submit is refused typed and recorded. Past
+  the guard, the verdict, the version's parts and the entry's append (`GuardedMade::commit`) apply and are not refused;
+  where the verdict or the version's parts are refused all the same (a green made again meanwhile, the step's own
+  record), the guard's reservation is given back. The one failure left after the guard is the step's own database
+  commit: a transaction, nothing durable, its in-memory effects made again from the chain as every verb's are. An
+  append refused after its guard passed is counted `vcs.svn.made_entry_refused`, zero in every correct use.
+- **Shared, changed for Subversion alone.** `made_commit::commit` (git's and Mercurial's) is `commit_guarded` with a
+  guard that never refuses, as before; their own unmade and refused-tool paths are their owners' (main's sweep).
+- **Evidence.** Red first on main a018ee86b (macOS, debug):
+  `a_special_file_refuses_its_submit_and_the_repository_takes_the_next` was answered `Submitted { version: Some(1) }`
+  for a work holding a FIFO; `a_made_entry_its_guard_refuses_leaves_nothing_of_the_version`, with the entry's commit
+  refused for the budget, was answered `Submitted { version: Some(1) }`. Green after: refused
+  `Unsupported` and `BudgetExceeded { available: 0 }`, recorded, the green's head 0, the records at revision 0 and the
+  register holding the creation alone; the next submit lands revision 1. `svn_commit::tests`' made-commit tests 20 of
+  20, with `t_a664_svn_an_edit_beneath_an_earlier_copy_is_a_revision` (main's question: an edit beneath an earlier
+  copy is made, so `Unmade::Copy` is no stock client's operation).
+
+Applied in the same change to: GAPS (C2's made commits), `crates/server/src/{made_commit,verbs}.rs`,
+`crates/server/src/repository/{svn_commit,push}.rs`, `crates/server/src/vcs_store/svn_made.rs`, and the tests named
+above.
+
+### A-892 — An import batch is bounded by its green's retention room as well as the shard's memory (2026-11-24, w-svn for main 01a20182, its rulings of 2026-11-24 00:09 and 00:49; goal 93, the Studio's interop round 2; amends A-822's batch rule; A-814, A-835)
+
+- **What was there.** A Subversion import lands its revisions a batch at a time (A-822), the batch flushed when the next
+  revision's memory would not be admitted (`Staging::due_before`) or its changeset is full. Its landing secures every
+  staged version's history and change-index reservation at once against the green's retention cap
+  (`push::append_versions`, `verbs::secure_retention`; the cap is `caps.green_chain_bytes`, the derived merge byte bound
+  a green's history and chain are held to). Nothing bounded the batch by that cap. On the Studio's 23 shards (main
+  a51b627f5, round 2) git-2000.dump's first batch secured 422,803,669 bytes against a cap of 373,475,417 with nothing
+  charged, and the import was refused `BudgetExceeded { available: 373475417 }` in all five runs; a 4-CPU runner's
+  larger shards imported it.
+- **The rule.** A batch takes its room when it begins: the green's cap less what it holds once its history is folded as
+  far as its readers let it (`ImportBatch::begin` settles first, as the landing's securing does). `ImportBatch::stage`
+  measures a work's reservation in the scratch member before its verdict, as the verdict would (`reservation_of`), and a
+  work that would take the batch past its room is refused `StageRefused::PastRoom` with nothing judged; the import's
+  staging hands the revision, its texts put and their holds kept, to the next batch (`staging::Deferred`), the
+  revision's records not yet applied, and lands this one (`Flush::Retention`, counted
+  `repository.svn_import.flushed_retention`). A revision past the room alone, in a batch of none, is refused
+  `Uncommitted::PastRetention`, on the wire `ImportFault::RetentionPastRoom { revision, reserved, room, landed }`
+  (appended, tag 11; the API's contract 64): nothing of it staged, the repository at `landed`.
+- **A budget log names what it knows.** The record step logs every `BudgetExceeded` reply once, where its request is
+  unknown; it logged `requested=0` and so classed the refusal as one its available covered (main's question of
+  2026-11-24). `report_first_budget_refusal` takes the request as an `Option`: unknown is logged `unknown`, and only a
+  refusal with nothing available is logged there.
+- **Evidence.** Red first on main 891de2741 (macOS, debug): under a green cap of 256 KiB,
+  `t_c2c_an_import_past_the_greens_retention_cap_lands_a_batch_within_it_at_a_time` (200 rewrites of an 8 KiB file) was
+  refused `Uncommitted { refusal: Append(Entry(BudgetExceeded { available: 262144 })), revision: 0, landed: 0 }`. Green
+  after: the import whole at revision 200, landed in batches (`flushed_retention` moved);
+  `t_c2c_a_revision_past_the_greens_retention_room_alone_is_refused_naming_it_and_both_numbers` (under a 16 KiB cap, one
+  revision adding 1,000 paths) refused at revision 1, reserved past the room, none landed, the wire fault as named; the
+  fault's golden vector in `crates/ipc/tests/wire_order.rs`. Owed: the Studio's round 3 (main's).
+
+Applied in the same change to: GAPS (C2 stage C), `crates/ipc/src/protocol.rs`, `crates/ipc/tests/wire_order.{rs,txt}`,
+`crates/api/src/lib.rs`, `crates/server/src/{import_batch,verbs}.rs`,
+`crates/server/src/repository/{import,svn_commit}.rs`, `crates/server/src/repository/svn_commit/staging.rs`,
+`crates/server/src/vcs_store/svn_import.rs`, and the tests named above.
+
+### A-893 — A depth-1 PROPFIND of a collection streams its children's responses, and a server error names its cause (2026-11-24, w-svn for main 01a20182, its order of 2026-11-23 22:52 and ruling of 2026-11-24 01:57; goal 93's svn use test over HTTP; A-681, A-749)
+
+- **What was there.** The HTTP edge's PROPFIND (`slates_svn::dav::site::propfind`) wrote a collection's multistatus,
+  its own response and then every child's, into one body bounded by the request's room, and a body past it was refused
+  `OutputRoom`, answered as a bare `500`. Main's svn use test over HTTP with git-2000.dump on ubuntu (run
+  45330574435, stock svn 1.15.0) failed `svn info -R` at all 17 sampled revisions: "E175002: Unexpected server error
+  500 'Internal Server Error' on '/project/!svn/rvr/N/trunk/t'", git's test directory past the room; stock answered
+  the entries. The daemon's log named nothing.
+- **The rule.** `mod_dav` streams a multistatus however many children a directory holds. A depth-1 PROPFIND of a
+  collection is now answered as a streamed walk (`Walk::Propfind`, `PropfindWalk`), its status `207`
+  (`Report::status`; a REPORT's stays `200`): the opening and the collection's own response are written when the
+  request is read, then its children's, the repository lent again for each slice, until a slice's bytes reach its
+  room or its steps are spent, at least one; then the multistatus is closed. One child's response past the request's
+  room alone, or the index's refusal of a child, ends the answer after it began (`ReportProgress::Broken`), as
+  `mod_dav` ends a multistatus it cannot finish. Depth 0, and every other PROPFIND, is answered whole as before.
+- **A server error says why.** A site refusal answered `500` (a body past its room, a drive out of order, an aborted
+  drive, a value an answer cannot carry) names its cause in Subversion's error form (`site::refused_body`,
+  `cause_of`); a request's own fault stays a bare `4xx`, as `mod_dav` answers it. The edge logs each `5xx` it answers
+  with the method, the path and that cause (`server_refusal_logged`, counted `vcs.svn.http_server_refusals`).
+- **Evidence.** Red first (macOS, debug, on main a51883940): `a_depth_one_propfind_past_its_room_is_streamed_whole`
+  (`svn info`'s PROPFIND of a directory at depth 1, within a room half its multistatus) answered `(500, "")`; green
+  after: `207` and the same multistatus as within a room for all of it. `slates-svn --lib` and the server's svn and
+  HTTP tests pass (the counts in the commit). Owed: main's git-2000 info round over HTTP.
+
+Applied in the same change to: GAPS (the svn HTTP edge), `crates/svn/src/dav/site.rs` and its tests,
+`crates/server/src/vcs_http/svn.rs`.
+
+### A-896 — A git repository's green takes a submit as a client's recorded request alone, and no commit is owed (2026-11-24, w-git for main 01a20182, its rulings of 2026-11-24 01:36, 01:51 and 02:08 ("Option A"); goal 93's correctness; A-664's live whole builds part 2 withdrawn; A-626 part 4; A-888's rule for git)
+
+- **What was there.** A submit to a git repository's green outside a recorded request (a bare dispatch) committed its
+  version in its own step and made the commit after it: queued on the shard's made queue (`commits::make`,
+  `MadeAfter`), or, where the green's map had to be built whole (its first submit, one past a copy), staged as an owed
+  commit in the submit's transaction (`commits::staged`, `vcs_store::owed`) and made at the build's end
+  (`make_owed`), a recovery starting the build again (`resume_owed`). Either way the version was durable before its
+  commit was: a store's refusal, a full queue or a crash before the build's end left a version with no commit, its
+  green ahead of the store, which main's ruling of 2026-11-23 22:08 forbids (a version is never committed alone).
+- **The rule** (main's ruling of 01:36). A git green's submit is a client's recorded request alone: a bare one is
+  refused `RecordedSubmitRequired { tool: Git }` before its verdict (`made_commit::take_turn`'s `Taken::Unrecorded`, as
+  A-888 refuses Subversion's), so every git version is made by the held verdict's made commit
+  (`commits::make_deferred`): the map put over the preview a slice a turn, the commit made, sealed, homed and landed,
+  then one step commits the version and its record together. `commits::make`, the made queue and the owed commit's
+  staging, making and resuming are removed. `commits::after_submit` keeps one check: a git green's version committed
+  outside its made commit's step is counted `vcs_commits.committed_alone` and logged, zero in every correct use.
+  Mercurial's bare submits are untouched (`Taken::Unhooked`).
+- **A log holding an owed record** (main's ruling of 01:51). No server writes one now, and nothing makes its commit:
+  a replay refuses it typed, `ReplayRefused::OwedCommit { key, version }`, naming the green's key and the version,
+  rather than keep a version whose commit nothing will make. `vcs_store::owed` keeps the record's reader for that.
+- **Production paths.** Every client submit runs through `verbs::run_recorded`, and the owner's judgment of a
+  forwarded submit (`owner_judge`) is recorded too; every other `RequestBody::submit` is in a test module. So no
+  slates production path submits bare; kiln's use was not checked from this machine (its source is not here).
+- **The gap it found** (main's ruling of 02:19). Recorded submits whose work copies a tree were refused `NoTrees`:
+  the made commit's map step over the preview answered `HeadFirst` for a change naming a copy even with the map
+  before held, then met the copy again (A-626 part 4's line above). Fixed in the same change.
+- **Tests** (macOS arm64, this Mac, debug, own target, 2026-11-24). Red first under the recorded submit:
+  `vcs_store::paths::tests::t_a626_p4_a_work_copies_a_tree_and_its_version_holds_it` and `..._holding_a_hard_link`
+  were refused `StoreRefused { "the commit could not be made: NoTrees" }`; green after. New:
+  `vcs_store::tests::t_a664_an_owed_commits_record_is_refused_typed_naming_its_green_and_version` (a push's log, then an
+  owed record of key 0's version 2: refused `OwedCommit { key: 0, version: 2 }`, the store as the push left it; before
+  this change the replay kept it owed, by reading, not run red). Moved to recorded submits (`paths::tests::
+  submit_as_taken` and `recorded_git_submit`, which take the refinement through `refining::refined_now` and the made
+  commit through `commits::made_landing_now`; all three gone 2026-11-26, the submits awaited from tasks and the
+  refinement run by its task alone, since `refined_now` gave a job up over a let-go window): every git `version` of the paths, commits, identities and repository
+  tests, the NUL message test and the copy of nothing. Removed: the two owed tests. `cargo test -p slates-server
+  --lib -- vcs_store:: identities:: made_commit:: repository:: git_push:: refining:: verbs::` 389 of 389 in 7 of 10
+  runs. One ended at the watchdog (exit 4: `t_a238_a_pushs_append_meeting_the_chains_cap_checkpoints_nothing_in_its_step`'s
+  shard unmoved for 1,001 ms, a push test this change does not reach); two earlier, unlogged, ended one failed with the
+  test unnamed and one with no result line. Reported to main as open.
+
+Applied in the same change to: GAPS, `crates/ipc/src/protocol.rs` and `crates/api/src/error.rs` (the refusal's
+words: git's too, no wire change), `crates/server/src/{made_commit,verbs}.rs`,
+`crates/server/src/vcs_store{.rs,/commits.rs,/owed.rs,/paths.rs,/paths/whole_build.rs,/git_replay.rs}`, and the tests
+named above.
+
+### A-895 — An import batch is bounded by its chains' room: each verdict is held and its entry sized before it applies (2026-11-24, w-svn for main 01a20182, its rulings of 2026-11-24 02:25 and 02:46; goal 93; amends A-892; A-822, A-635)
+
+- **What was there.** A batch's landing appends every staged version's chain entry with the register's parts as one
+  record (`push::append_versions`), judged by the register's guard against the partition's green chains' cap
+  (`caps.green_chain_bytes`); the admission checkpoints the batch's green where the cap refuses, then judges again. A
+  batch was bounded by the shard's memory (A-822) and its green's retention (A-892), never by its entries: under a 16
+  KiB cap two revisions each adding 190 paths, each entry within the room and their reservations within the retention
+  room, together past the chains' room, were refused `TableAtCapacity { table: "green_chains" }` at their batch's
+  landing and the import ended there. (A-892's note named two revisions of 400 paths: one such revision's entry, 18,778
+  bytes, is past the room alone, which the append refuses typed, as it should.)
+- **The rule.** A batch takes its chains' room when it begins: what the chains may still grow by, and its green's own
+  chain, which the landing's checkpoint can fold (`ImportBatch::chain_room`). `ImportBatch::stage` judges a work and
+  holds the verdict (`Green::judge_named`), sizes its chain entry exactly as the batch's record will write it
+  (`chain_entry::encoded_len`, the entry `push::recorded_entry` encodes), and where the batch holds versions already
+  and the entry would take it past its room, refuses `StageRefused::PastChainRoom` with nothing applied: the import
+  hands the revision to the next batch whole, as A-892 hands one past the retention room, and lands this one
+  (`Flush::Chain`, counted `repository.svn_import.flushed_chain`). Otherwise the held verdict commits
+  (`Green::commit_judgment`, public now). A lone revision whose entry alone is past the room keeps the append's typed
+  `TableAtCapacity { table: "green_chains" }`: no new refusal.
+- **An import says why it took its batches.** `Loaded::batches` counts its batches by cause (admission, sections,
+  retention, chain, end), and the import logs them at its end (main's ruling of 2026-11-24 02:46).
+- **Evidence.** `t_c2c_an_import_past_the_chains_room_lands_a_batch_within_it_at_a_time` (16 KiB cap, two revisions of
+  190 new paths each): with the chain check taken out it is refused `Uncommitted { refusal: Append(Entry(TableAtCapacity
+  { table: "green_chains" })), revision: 0, landed: 0 }` (macOS, debug, 2026-11-24); with it, imported whole at revision
+  2, its report "batches landed for ... retention 0, chain 1, end 1". The focused counts are in the commit.
+
+Applied in the same change to: GAPS (C2 stage C, A-892's owed line), `crates/merge/src/{engine,chain_entry}.rs`,
+`crates/server/src/import_batch.rs`, `crates/server/src/repository/svn_commit/staging.rs`,
+`crates/server/src/vcs_store/svn_import.rs` and its tests.
+
+### A-898 — A virtio-fs guest's read that met a let-go window is kept, brought back and served again (2026-11-24, w-svn for main 01a20182, its order of 2026-11-24 02:25 and rulings of 03:35 and 03:41; goal 93's completeness; A-760 (b) 4d)
+
+- **What was there.** A-760 (b) 4d lets a named text's windows go once its changeset is durable and brings a read of
+  one back: NFS parks the call (`nfs::serve_local_parked`), FUSE keeps the request (`dispatch_kept`), WinFsp keeps
+  it (`Request::kept`), and a verb parks (`verbs::park_on_away`), each served again over the windows brought back and
+  pinned. A virtio-fs device served its chains in one synchronous pass and published each reply: a guest's read of a
+  work over a Subversion green that met a let-go window was answered from that dispatch.
+- **The rule.** `BridgeAccess::with_bridge` hands its pass an `AwayProbe` beside the bridge and the attachments, one
+  signature, so every access states whether a dispatch met content not at hand (the server from the pass's
+  `away_scope` notes, `named_objects::noted_in_scope`; a test access from its hook; no silent default, main's ruling of
+  03:41). After each chain the device asks; one that met it is kept unpublished (`Device::kept`, one a device, its
+  credits charged once) and nothing more is served on any queue that pass. The loop then awaits
+  `BridgeAccess::bring_back` (the server's: `bring_back_reads` over the pass's notes, a `Send` future, counted
+  `virtiofs.brought_back`, a refusal `virtiofs.bring_back_refused`), holds what it brought (`hold_brought`: the server
+  keeps the `ReadPin`s until the next pass has ended), and serves the kept chain again first, published or held as any
+  chain. A second dispatch that meets content not at hand again is answered with that dispatch's answer (counted
+  `away_again`), so a bring-back that could not bring cannot loop. Counted on the device (`kept_away`) and the loop
+  (`ServeEnd::brought_back`).
+- **Evidence.** `a_guests_read_that_met_content_not_at_hand_is_kept_brought_back_and_served_again`
+  (`crates/bridge-virtiofs/tests/serve.rs`; the test access's probe says the first dispatch met content not at hand,
+  and its bring-back rewrites the file): with the keep taken out the guest read the first dispatch's bytes (0x11) with
+  no bring-back; with it, the second dispatch's (0x2B), one bring-back, every credit given back (macOS, 2026-11-24).
+  Owed: a guest over a work on a Subversion green on Linux (main's run of `crates/server/tests/virtiofs.rs`).
+
+Applied in the same change to: GAPS (goal 93's entries), `crates/bridge-virtiofs/src/{device,admission,serve}.rs` and
+its serve tests, `crates/server/src/virtiofs.rs`, `crates/server/src/vcs_store/named_objects.rs`.
+
+### A-899 — A virtio-fs device serves a work: its attach makes the work's slot and its pass lends the green's tree, as the other bridges do (2026-11-24, w-svn for main 01a20182, its order of 2026-11-24 04:16; goal 93's completeness; closes A-774's virtio-fs line; A-898)
+
+- **What was there.** A work mounts like any volume (A-774): its first mount makes its slot, an overlay whose base is
+  the work's green at its pin (`mounted_work::ensure_slot`), and each NFS, FUSE or WinFsp turn lends that slot's tree
+  host the green's tree (`mounted_work::source`, `mounted_work::lend`, refreshed by `mounted_work::refresh`, the texts
+  lent where the base is held by name). A virtio-fs device did neither: its pass found no slot for a work under
+  `ShardState::by_id`, so every pass was refused `NotFound` and a guest's first request over a work was never
+  answered (A-774's owed line: "virtio-fs and the file verbs refuse a mounted work's base reads typed"). A-898's park
+  was therefore reachable on virtio-fs by no Subversion text.
+- **The rule.** A device's attach makes the work's slot on its owner (`virtiofs::open_view` and the handed attach,
+  through `mounted_work::ensure_slot`, as NFS's first look does), and each pass lends the slot's tree host the green's
+  tree with the same calls a FUSE turn makes (`mounted_work::refresh`, `source`, `GreenTree::reading` over the named
+  objects' plane, `lend`), inside `svn_presenter::lent_if` where the base is held by name. One lend, called from both
+  bridges. The file verbs still refuse a mounted work's base reads typed.
+- **Evidence.** `a_guests_read_of_a_let_go_subversion_text_is_brought_back_and_answered`
+  (`crates/server/tests/virtiofs.rs`, over the in-process seam, so on every Unix host): a store-keeping daemon, a
+  Subversion repository imported from a one-revision dump (its landing lets the text's windows go), a work over its
+  green, a guest LOOKUP `trunk` and `a.txt`, OPEN and READ. Before, the guest's first LOOKUP was never answered (every
+  pass `NotFound`); after, the READ answered with the text's bytes, `virtiofs.brought_back` moved and the loop awaited a
+  bring-back (A-898's park reached), on macOS, 2026-11-24. Owed: the same on Linux (main's run).
+
+Applied in the same change to: GAPS (GAP-A9-14's row), `crates/server/src/{virtiofs,mounted_work}.rs`,
+`crates/server/tests/virtiofs.rs`.
+
+### A-900 — A lineage member is lent in place: no engine moved by value, none made or dropped for a lend (2026-11-24, w-svn for main 01a20182, its order of 2026-11-23 and approval of 2026-11-24 04:42; goal 93's speed list; amends A-575's `Lent`)
+
+- **What was there.** A lend of a lineage's member (`Lent`, A-575) took the member's engine out of its seat by value
+  into the lineage's slot for the one member out, with the arenas swapped into it, and its drop put it back by value
+  after taking an empty engine into the slot (`mem::take`). Every lend, a read-only one too (`Greens::is_owing`,
+  `repository::branch_version`), moved a `Green` twice and made and dropped an empty one: w-git's push profile counted
+  about 10,000 memmove samples in 30 s there.
+- **The rule.** A lend is made in place: `Lent::new` swaps the lineage's arenas into the seated engine and marks it out,
+  the guard reads and writes it where it sits, and its drop swaps the arenas back. No engine is moved by value, and
+  none is made or dropped for a lend. `Lineage::take` and `put_back`, which move an engine out by value, stay for a
+  replay that holds one across slices. `Lineage::lend_counts` counts engines taken by value, lends made in place and
+  engines dropped making a lend, the non-vacuity counters of the rule.
+- **Evidence.** `a_lend_moves_no_engine_and_drops_none` (`crates/merge/src/engine/branch/tests.rs`): one lend counted
+  `(taken, dropped, borrowed) = (1, 1, 0)` before, `(0, 0, 1)` after (macOS, debug, 2026-11-24); the merge crate's
+  tests and the server's lend-heavy filters pass (counts in the commit). Owed: main's push profile again.
+
+Applied in the same change to: `crates/merge/src/engine/branch.rs` and its tests.
+
+### A-897 — 84a's every-run bar on Windows bare metal is held back by stalls of the path's own threads, which no scheduling change on slates' side removes; the bench names whose time each slow sample is (2026-11-24, w-84a-win for main 01a20182, its rulings of 2026-11-24 04:55 and 05:35; goal 84a; A-871, A-799, A-326, A-559)
+
+- **Why.** A-871 held jupiter's p99 and p999 under 1 ms as each invocation's median of three runs, but single runs
+  still crossed it. The bar is every run (a run of 1,000 samples may hold one sample over 1 ms). Two directions were to
+  be built: (a) a shard's idle window priced on its measured wake tail, rent or buy, and (b) a client spinning for its
+  reply within a window derived from the service time.
+- **Measured instead of built** (BENCHMARKS "84a on Windows bare metal: whose time a slow sample is"; 143 invocations
+  at Normal outside kiln's job, six rounds, every arm against main in the same round). Main failed 1 of 96 loaded runs
+  and 15 of 114 quiet runs, a quiet rate of 3-7e-4 samples over 1 ms a sample. Split on one clock with the slots'
+  stamps (A-559), 177 of 239 slow samples were the client's own thread (its send path stalled 1-29 ms, or its take), and
+  29 were the seat's pickup. No arm moved the rate:
+  - (a) as a 2 ms window tied main, at 4-5 more shard cores.
+  - (b) helped quiet and hurt loaded (with (a): 5 of 24 loaded runs failed against 0). A client spinning for its
+    replies uses up its quantum, and is then round-robined behind the load in its own normal-level code.
+  - Neither did the client's shard holding for its loop, A-326's holds off, the client's thread at ABOVE_NORMAL,
+    HIGHEST or TIME_CRITICAL, or fixed to one of four CPUs.
+  The client stalls 3-12 ms even at TIME_CRITICAL, DPC and interrupt time ran 1.6-2.7% on every CPU, and the hypervisor
+  is present: hypervisor- or DPC-class preemption, inferred, not measured. The operating system's own floor
+  (`pingpong.ps1`: a blocked thread woken 1-12 ms late at 2e-4 to 1e-3 a wake) sits around slates' rate.
+- **The change.** No scheduling change: §4.3's idle window and §4.7's reply wait stand as A-223, A-326 and A-799 left
+  them. `crates/client/examples/edit_merge_bench.rs` carries each judgment's context. A `floor` line before each sweep
+  times the operating system's own wake of a parked thread under the sweep's load. A `cpu` line per form gives the
+  CPU of the shards and of the client thread. The `goal` line lists every run's p99 and p999 beside w-perf's verdict.
+  A `slow` line per sample over the bound splits its edit and its submit into the client's send, the seat's pickup,
+  the service and the client's take, which add up to the call.
+- **Found on the way.** The bench's per-sample telemetry drain touches every shard, and A-326's holds keep each one
+  spinning: about 7 of its ~10 shard cores, for no measured latency (holds off: 2.7-3.3 cores, failed runs unchanged).
+  That observations hold no shard is its own amendment (main's ruling).
+
+Applied in the same change to: `crates/client/examples/edit_merge_bench.rs` (and its unit test of the split),
+`crates/client/Cargo.toml` (`slates-rt` for the client thread's clock), BENCHMARKS, GAPS (84a).
+
+### A-901 — An observation keeps a closed loop's clock and holds no shard (2026-11-24, w-84a-win for main 01a20182, its ruling of 2026-11-24 05:35; A-897's measured waste; amends A-326's acknowledgement rule)
+
+- **Why.** A-326 judges every request a client's ring brings, except its acknowledgement, as its closed loop's, and a
+  forward made for one carries a hold for its owner. `edit_merge_bench` drains every shard's telemetry after every
+  sample, so its drain was a loop over every shard, and A-326 held all of them: about 7 of the bench's ~10 shard cores
+  on jupiter. With every hold off the same rounds measured 2.7-3.3 shard cores and the same failed runs (A-897). The
+  CPU bought no latency, and no bar governs an observation's.
+- **The change.** `verbs::holds_nothing` names the requests that are no work of their client's: an acknowledgement,
+  `Telemetry`, `DaemonStatus` and `DaemonStatusNext`. Each keeps a loop's clock as an acknowledgement did, and none
+  lengthens a run or sets a forward's hold.
+- **Test** (macOS arm64, debug, 2026-11-24). Red first: `an_observation_holds_no_shard_while_a_closed_loop_still_does`
+  (`crates/server/tests/closed_loop.rs`). 200 rounds draining a three-shard daemon's telemetry asked 390 holds (1 kept,
+  389 declined) before the change and none after. A closed loop of creates and destroys run after the drain still asked
+  its owners for holds, so the count can see one. A-326's own test passes unchanged.
+
+Applied in the same change to: §4.7 (a status), `crates/server/src/verbs.rs`, `crates/server/tests/closed_loop.rs`,
+GAPS (84a's owed line).
+
+### A-902 — A home behind its sender's configuration waits for its own install, within the put's budget, rather than refusing it (2026-11-24, w-shared for main 01a20182, its orders of 2026-11-24 06:01 and 09:10; one wait agreed in writing with w-git; gate 8 and gate 9; A-724 piece 6's door rule, A-727 (d1a)'s wire version rule)
+
+- **Why.** A fresh fleet's first push, right after its repository was made, was refused `Unlanded(HomedShort)`: two
+  of gate 8's runs and three of gate 9's 40 (run 45411079579 at 7d6874639). In every one a remote home answered
+  `Refused(NotAHome)` 0.83 to 1.89 ms into a homing budget of about 2 s. A home keeps an object only where its own
+  installed configuration ranks it among the object's homes. Both sides rank over `fleet.members()`, the members of the
+  last configuration that node installed, and at formation the home had not yet installed the configuration its
+  sender ranked by. Its refusal was final, so the homing fell short. A session not yet made was ruled out by reading:
+  `fleet::session_returned` waits for an install or a drop up to the budget, about 2 s, not 1 ms. Gate 9's logging
+  (w-git, 7d6874639) named `NotAHome` in all three.
+- **The change.** A put and a put's first part carry the configuration version the sender ranked the homes by
+  (`HomeMessage::Put` and `PutPart`'s `configuration`; home wire version 0x84, so an 0x83 member is refused typed at once
+  both ways by A-727 (d1a)'s rule). A home not ranked by its own configuration that is behind its sender waits, within
+  the message's budget, for its own next changing install, then ranks again (`vcs_store::homes::caught_up`). Behind
+  means the carried version is newer than its own installed one, or the sender is not among its members. The second
+  test covers a joiner: until it installs the region's configuration it holds its own council's, whose versions are
+  not the region's. An install wakes the wait (`FleetNode::await_install`, woken only by an install that changes the
+  version or the members, so a period's repeated install wakes nothing); there is no timer. A home ranked, or at the
+  sender's version with the sender among its members, is not behind: a true `NotAHome` or a stale sender is answered
+  at once. Past the budget the put is refused `NotAHome` as before, counted, so a home that never installs that
+  version (removed, cut off) costs its sender its budget once. The wait spends the message's budget; what is left of
+  it is the keep's. Nothing in `git_push` changes: a homing comes back kept, or short as before (w-git, in writing).
+  Counters: `vcs_store.homes.install_waits`, `install_wait_caught_up`, `install_wait_elapsed`.
+- **Rejected.** A-894's creation waiting for every home's configuration instead. That condition is region-wide
+  ("every member holds every other alive") and is wrong for a push into a fleet already formed, where a member still
+  installing the last change is the same case. The sender ranking again on a refusal naming a newer version was also
+  rejected: a second path, and gate 9 showed no stale sender. A-894 stays the record's own wait.
+- **Test** (macOS arm64, debug, 2026-11-24). `vcs_store::homes::tests::
+  a_home_behind_its_senders_configuration_waits_for_its_install_and_refuses_at_once_when_not_behind`. One node plays the
+  home under a configuration the test installs, ranking every window at another member:
+  - (a) a put carrying the next version, that version installed once the put waits: kept, counted caught up;
+  - (b) a put carrying a version never installed: refused `NotAHome` once its budget is spent, counted elapsed;
+  - (c) the node's own version: refused at once, no wait begun;
+  - (d) a sender the node's configuration does not name: waited for, refused past its budget.
+  Red before the change: (a) refused `NotAHome` at once; (a), (b) and (d) began no wait, (b) answered in 7,375 ns of
+  its 20 ms budget; (c) held.
+  Green: all four (2.25 s). Focused: `vcs_store::homes` 16 of 16, `slates-cluster` homes and fleet 15 of 15 (two
+  hand-built puts given the new field), `daemon::tests` 62, `git_push` 41.
+
+Applied in the same change to: §4.10 "Content homed by identity" (piece 6's served line), `crates/cluster/src/homes.rs`
+(wire 0x84), `crates/cluster/src/fleet.rs` (`installs`, `await_install`), `crates/server/src/vcs_store/homes.rs`,
+`crates/server/src/fleet.rs` (the sender's host passed to the home), GAPS.
+
+### A-894 — A repository's creation answers once its record is placed at f + 1; a destroy's tombstone hold becomes the one hold for a register's placement (2026-11-24, w-shared for main 01a20182, its order of 2026-11-24 02:17; found tracing A-727 (d1a-3); NoLoss; A-636 part 2c-1, AUD-29-43, A-354)
+
+- **Why.** A repository's creation answered its client once its changeset landed and it was recorded on its owner.
+  Its own register (its record, A-636 part 2c-1) shipped to its candidates afterwards, so an owner lost right after
+  the answer left no node to take the repository over, and the acknowledged repository was gone. Tracing A-727
+  (d1a-3) found it: the fleet harness waited for the record at every other node by hand, and the tests that killed
+  the owner sooner were red one run in three or four.
+- **The change.** At `f > 0` a client's creation records the repository, its root and the rest in one transaction as
+  before, but not its completion. Its reply is held until the repository's register is placed at `f + 1` at the
+  sequence the creation committed (`live_ship::repository_target`). Its completion is recorded and its reply delivered
+  then; a retry meanwhile joins the wait (`live_ship::join`). At `f = 0` nothing waits (R8). The hold is the destroy's,
+  made general rather than doubled: `live_ship::defer_until_placed` holds a verb's reply until a register's record is
+  placed (`PlacementOf::Tombstone`, a destroy's, AUD-29-43; `PlacementOf::Repository`, a creation's). It is resolved
+  where every placement acknowledgement is folded (`fleet::record_acks_in` → `live_ship::resolve_placed`), with no
+  timer. It is judged at the failover SLO as a held write is (`judge_held_placements`, `DurabilityPending`, A-354),
+  refused at a fence or a yield, and bounded with the shard's other held replies. A creation takes its seat before its
+  changeset lands (`live_ship::take_placement_seat`): refused `Overloaded` with nothing changed when the shard holds
+  its bound, the seat given back if it answers without waiting. Counters: `fleet.creation.awaited`,
+  `fleet.creation.awaited_ns` (the wait's time, summed), `fleet.creation.held_gave_up`.
+- **Measured** (macOS arm64, debug, 2026-11-24, three daemons at `f = 1` on one Mac): a creation's answer held 63.8 ms
+  for its record's `f + 1`.
+- **Rejected.** Waiting in the creation's task on A-886's push barrier: it re-asks at the record plane's poll, and a
+  creation's resend would run it again instead of joining it. And a second hold beside the destroy's.
+- **Amended by A-915** (2026-11-24): the creation's hold waits for its names log's parts (its root's join) and its
+  greens' versions at `f + 1` as well as its record, one wait through a push's own barrier
+  (`state_log::names_committed`, `live_ship::placement_done`); the join's wait overlaps the record's (held 52 to 100
+  ms against 63.8 ms here).
+- **Test** (macOS arm64, debug). `slates-server --test fleet
+  a894_a_repository_whose_owner_dies_as_its_creation_answers_is_taken_over_and_served_by_a_survivor`: `git_fleet`
+  checks, with no wait, that another node holds the record as the creation answers, and that the answer was held.
+  Then the owner is killed at once, a survivor takes the repository over and rebuilds it, and a survivor's edge serves
+  it by name (`git ls-remote`). Red before the change at `git_fleet`'s check (0 of 2 holders). The harness's poll for
+  the record at every node is gone. Focused: `t_a727` (5) and the destroy's
+  `a_destroyed_volume_is_retired_on_its_holders_and_no_takeover_brings_it_back` green; `live_ship` and `repository`
+  lib, 163.
+- **Found, not changed (GAPS).** After the takeover, a push to the repository was refused at both survivors: "not
+  found" at the survivor that is not the successor, and `unable to commit` at the successor (the push barrier).
+
+Applied in the same change to: `crates/server/src/live_ship.rs`, `crates/server/src/repository.rs`,
+`crates/server/src/fleet.rs`, `crates/server/src/verbs.rs`, `crates/server/tests/fleet.rs` (`git_fleet`), GAPS.
+
+### A-903 — A successor writes its adopted state logs' parts at the epoch they were adopted under, so a push to a repository it took over commits (2026-11-24, w-shared for main 01a20182, its order of 2026-11-24 10:07; found by A-894's takeover test; A-636 part 2b, AUD-29-17's epoch rule for heads)
+
+- **Why.** After a repository's owner died and a survivor took it over and rebuilt it, every push to the successor
+  was refused `unable to commit` (git's `[remote rejected]`). The push's barrier logged its names log at position 3,
+  acknowledged by no candidate, every green placed. The other survivor had refused each of the successor's parts
+  `StaleEpoch`, 19 a run. At the takeover its holders fence the dead owner's registers at the takeover's epoch, and the
+  successor keeps that epoch with the adopted register (`takeover::record_adoption`'s `placed_heads`). A head ships at
+  the greater of the two (`fleet::owed_record`), but a state log's parts shipped at the successor's own host epoch
+  (`fleet::owed_state_log_parts`), below the fence. No fleet test had pushed after a repository's takeover.
+- **The change.** `owed_state_log_parts` writes each part at the greater of the host's epoch and the epoch its log's
+  register was adopted under: the rule heads follow. A log this node made itself has no adopted entry and ships at its
+  host epoch, as before.
+- **Test** (macOS arm64, debug, 2026-11-24). A-894's takeover test pushes to the successor's edge too
+  (`a894_a_repository_whose_owner_dies_as_its_creation_answers_is_taken_over_and_served_by_a_survivor`). Red: `unable
+  to commit`, names log acknowledged by none, the other survivor's `fleet.record.refused.stale_epoch` 19. Green: the
+  push lands, the other survivor's `fleet.ship.state_log.placed` 1 (9.4 s). Focused: `t_a727` (5), and the
+  `state_log` and `takeover` lib tests (39).
+- **Found, not changed (GAPS).** The other survivor's edge answers "repository not found". That is not the takeover's
+  doing: an edge serves only the repositories its own node holds (`vcs_http::git::Repositories::locate` looks over this
+  node's shards alone), so a repository is reachable only at its owner's edge, before a death as after.
+
+Applied in the same change to: `crates/server/src/fleet.rs` (`owed_state_log_parts`), `crates/server/tests/fleet.rs`,
+GAPS.
+
+### A-906 — The content pool's free room is counted once a generation of the pool, not at every lend (2026-11-24, w-git for main 01a20182, its rulings of 2026-11-24 10:56 and 11:27; goal 93's clone, gate r935; A-98, A-848, A-853, A-789; CLAUDE.md §3's hot atomics)
+
+- **What was there.** Every lend of a shard's stores, a read's too, sets the content store's budget to all the shard
+  could admit now (`vcs_store::lend`, `Store::admittable`), and that counts the pool's free room
+  (`ContentPool::available`) by reading every candidate extent's owner word in the anchor segment. A fetch lends once a
+  write step: in gate r935's clone of git/git, 3,516 of 24,971 samples (`ExtentSource::available`,
+  `SparseObject::atomic_u64`).
+- **The change.** The anchor segment's pool region gains one generation word (layout 20, an older segment refused
+  typed), on a 128-byte line of its own past the want words, moved by every claim and release of an extent that wins
+  its compare-and-swap (`AnchorSegment::pool_moved`). Each shard's pool keeps its last full count with the generation,
+  its hold's openness and (Windows) the process's count of extent readiness moves it was taken at, and counts again in
+  full only when one of them moved; the generation is read before the count and moved after the owner word, so a kept
+  count never outlives a claim it missed.
+- **Why not a free-bytes word** (main's first shape). Two words cannot move in one compare-and-swap, the extents'
+  lengths are the server's, and a crash between the swap and the add would leave the count short until a recount,
+  which at a daemon's start races other shards' claims. A generation never needs a recount: a count is always a full
+  scan, kept while nothing moved.
+- **Evidence.** `slates-anchor` `a906_the_pool_generation_moves_at_each_claim_and_release_that_wins_and_no_other`;
+  `slates-server` `content_pool::tests::a906_the_pools_room_equals_a_full_count_after_every_move_and_is_kept_between`
+  (after a claim, a give-back, another partition's claim through its own mapping, a hold move, the hold opened and
+  closed, and their give-back: the answer equals a full count each time; the kept count answered between, its skipped
+  count moved). The time saved is main's to measure.
+
+Applied in the same change to: `crates/anchor/src/{layout,segment}.rs`, `crates/anchor/tests/anchor.rs`,
+`crates/server/src/{content_pool,content_extents_windows}.rs`.
+
+### A-907 — Every broadcast's stragglers end on their links: settled by their caller, or handed back when dropped; a home message is served on its own task (2026-11-24, w-shared for main 01a20182, its rulings of 2026-11-24 11:49; gate 10; fixes what A-902 exposed in A-724 piece 8c's exchange and the healer)
+
+- **Why.** Gate 10 (v3_takeover at d48863ddb, 31 of 31 runs): after the owner's death no survivor took the repository
+  over (`takeovers 0 volumes 0`, both survivors' edges 404). In every run one home waited out its budget for an
+  install (A-902: `install_waits 1`, `install_wait_elapsed 1`), and the other survivor counted
+  `fleet.takeover.pages_unsent` about 1,650 times: every takeover period, no session to the one member it asked.
+  - The healer offers windows under the coordinator's round budget (`fleet::follow_configuration`), which stops on a
+    stall of two periods. A home waiting for its install answered after that, so its session was a straggler.
+  - `vcs_store::homes::put_whole` (the healer), `homes::exchange_round` and `credentials`' exchange bound
+    `slates_cluster::broadcast`'s stragglers to `_stragglers` and dropped them. A dropped straggler's session never
+    went back to its link, so the link stayed lent for good (the 2026-11-08 bug `live_ship` settles against).
+  - With it went the council's appends and the takeover's pages to that member, so the install the home waited for
+    never came and no takeover completed. Before A-902 every home answered within milliseconds, so none straggled.
+- **The change.**
+  - One settle (`fleet::settled_stragglers`): the three callers await their stragglers within their dispatch's
+    deadline. A late answer counts as an answer and its session goes back to its link; an unanswered one's link,
+    still out on loan, is dropped to be dialed afresh.
+  - Structural, so the next `_stragglers` costs no session: `slates_cluster::Stragglers`' drop hands every reply still
+    in its channels to the process's orphan hook (`slates_cluster::on_orphaned_session`). A straggler that reports
+    after its stragglers were dropped finds no collector and hands its session to the same hook (`ReplyTx::send`, where
+    the failed send was swallowed). The daemon installs `fleet::orphaned_session`, which settles it on the control
+    shard. On another shard it drops only the link there, the session never carried across shards. With no hook (a
+    crate's own tests) the session is dropped, as before. A reply still in flight at a drop is caught at its send, so
+    `Drop` needs no host list and no link table.
+  - `HOME_STREAM` is served on its own task of the peer's serve loop (`forward_lane::ServedForwards`, as forwarded
+    verbs, live fetches and work routes are), so a home's waits (A-727's publication, A-902's install) hold no other
+    request of its peer.
+  - Still served one at a time per peer, inline: `RECORD_STREAM`, `CONFIG_STREAM`, `TAKEOVER_STREAM`,
+    `TAKEOVER_LEDGER_STREAM`, `MOVE_STREAM`, `CREDENTIAL_STREAM`, the content streams, `MERGE_RECORD_STREAM` and the
+    smaller kinds. A wait added to any of them holds the peer's configuration steps too.
+  - Counters: `fleet.stragglers.returned`, `fleet.stragglers.redialed`.
+- **Test** (macOS arm64, debug, 2026-11-24). `slates-server --test fleet
+  a907_a_home_slower_than_its_senders_round_costs_the_sender_no_session`:
+  - Setup: on a three-node `f = 1` fleet, push, then make b and c wait a quarter of the homing budget before
+    answering each home message (`Daemon::delay_home_answers`), past the round's stall.
+  - Owe a a heal walk and wait until it has run through and offered a window. Then answer at once again, and push a
+    commit on top of `main`.
+  - Red, with the settle and the hook switched off: the push refused `unable to commit`, a's exchange logging its home
+    "unanswered after 1,999 ms: no session or no reply" (3 runs). Green: `fleet.stragglers.returned` 2 and the push
+    lands, 3.9 s (2 of 2).
+  - Focused: `slates-cluster` lib (broadcast, stragglers, homes, live: 11) and `--test live`'s
+    `a_lane_that_ends_with_a_holder_unanswered_gets_every_session_back`; `slates-server` lib `vcs_store::homes` and
+    `credentials` (29); fleet `t_a727` (5), `a894_`, `a907_`.
+- **Found, not changed (GAPS).** In the same harness a second push creating a new branch (a fresh history to
+  `refs/heads/after`) is refused `unable to commit`, with or without slow homes or a heal walk. Its barrier logged the
+  new branch's green at version 1 unplaced, `merge.inputs_unplaced` 4, and the names log acknowledged by none, while a
+  placed every names part (`fleet.ship.state_log.placed` 6) and no holder refused one.
+
+Applied in the same change to: `crates/cluster/src/lib.rs` (`Stragglers`' drop, `ReplyTx::send`,
+`on_orphaned_session`), `crates/server/src/fleet.rs` (`settled_stragglers`, `orphaned_session`, `HOME_STREAM` on its own
+task), `crates/server/src/vcs_store/homes.rs`, `crates/server/src/credentials.rs`, `crates/server/src/daemon.rs`, GAPS.
+
+### A-908 — A holder replicates a branched green by its lineage, as its owner made the branch; a successor adopts a lineage whole (2026-11-24, w-shared for main 01a20182, its rulings of 2026-11-24 12:36 to 15:00; found writing A-907's test; A-575, A-636 part 2b-2, A-886, A-333)
+
+- **Why.** A push that made a branch in a fleet was refused `unable to commit`, every run: both holders counted
+  `merge.recompute_mismatch` on the new green's version 0. A branch's green is made at a version of its source
+  (`Lineage::branch`, A-575), so its version 0 is that state, while a holder recomputed every version 0 as an empty green
+  and kept each replica alone. And a successor installed every adopted green alone, so a branch made there after a
+  takeover was refused `ContentUnavailable` (`Greens::branch` needs a lineage's member).
+- **The change.**
+  - A holder keeps its replicas by the owner's own type, `crate::greens::Greens` (part 1). It reads each green's
+    membership from the names-log parts it holds (`merge_service::membership`, indexed at acceptance and read once
+    from the held parts after a start), not from a new merge-record field: a format change would leave a window in
+    a rolling upgrade (GAPS, for Ada).
+  - Version 0 by membership (`make_origin_replica`): a root founds its lineage; a branch is branched from its
+    source's replica, a source owing its push made first (`replica_build::wanted`); refused `OUT_OF_ORDER` while the
+    source is behind (counted `merge.replica.branch_source_behind`) or, for a family green, while no held part
+    records its join (`merge.replica.member_unknown`). A green of no repository is the empty start, as before.
+  - The proof the join comes: a family's repository, its registers and every green minted to join it rank by their
+    family's line key (`ObjectId::line_key`, A-636 part 2b-2), so a holder of a green's records is a candidate of
+    its names log, which the owner owes it until held. No cap is needed; the wait is the record plane's delivery.
+  - Nothing grows while a version 0 waits: `OUT_OF_ORDER` leaves the record with its sender; the index holds one
+    entry a member of a names log held here, dropped at its `Left`. A destroyed repository's greens are destroyed
+    in its transaction (A-843), each dropping its owner's pending records, so none is retried after.
+  - Adoption (A-333): a lineage's member takes its lineage whole to the successor's owner shard
+    (`AdoptedEngine::Lineage`, `Greens::take_lineage`, `put_lineage`) once every member's replica is at its adopted
+    version, waiting as a building replica does meanwhile; the members that went with it are adopted as installed
+    (`AdoptedEngine::InLineage`). A replica rebuilt alone after a restart is taken alone, as before.
+  - Counters: `merge.replica.member_founded`, `member_branched`, `branch_source_behind`, `member_unknown`;
+    `merge.takeover.lineage_adopted`, `lineage_waits_for_members`, `lineage_refused`.
+- **Tests** (macOS arm64, debug, 2026-11-24).
+  - Fleet `a_new_branchs_push_after_a_push_to_main_lands_in_a_fleet`: red at origin/main (`unable to commit`), green
+    (7.0 s).
+  - `slates-db` `a908_a_repositorys_names_log_and_its_greens_share_one_placement`: formed and change-in-flight
+    configurations, every owner; an id of no family placed apart (the control).
+  - `merge_service` (5): a root founded and a branch branched; a version 0 before its join waits and is branched once
+    the join is noted; a green of no repository judged at once; a branch that disagrees a mismatch and one past its
+    source waiting; memberships read from held parts after a start. Focused lib set 100 green.
+- **Owed.** A branch made on a successor after its owner died: no longer refused `ContentUnavailable` (the lineage is
+  adopted), but refused `unable to commit`, a retry `cannot lock ref` (fixed by A-909: the successor's own hold refused
+  the new green's records).
+- **Part 4** (2026-11-24, w-shared for main 01a20182, its order after A-909). A holder restarted warm rebuilt every
+  replica's version 0 as an empty green (`ReplicaSeed::rebuild`), so a branch's rebuild was a mismatch and the branch
+  was refused on that holder for good. Now `rebuild_replica_through` makes version 0 by the green's membership, as a
+  record's version 0 is made: a root founds its lineage at the rebuild's install (`ReplicaSeed::founding`); a branch is
+  branched from its source's replica, its head checked against version 0's record, then advanced from the records held
+  (`advance_replica`). A missing source is rebuilt first, or the nearest missing ancestor whose own source is here, a
+  level an ask, the walk bounded by the memberships the holder knows: never a recursion. A green with origin inputs
+  stands alone, as on a record's arrival. Counter `merge.replica.lineage_found_refused`, a bug signal: a root not
+  installed because its repository already has a lineage without it. Tests (`merge_origin`, macOS arm64, debug):
+  `a908_a_restarted_holder_rebuilds_a_branch_by_its_lineage` (red before: `(Later, None)`, the branch refused) and
+  `a908_a_branch_of_a_missing_branch_is_rebuilt_a_level_an_ask` (red before: `[Later, Later]`). End to end, fleet
+  `a908_a_holder_restarted_warm_between_a_branchs_versions_serves_the_branch_after` (main 01a20182's order): a git fleet
+  over anchors (`anchored_git_fleet`, `GitFleet::restart_warm`); `main` and a branch pushed, b restarted warm once it
+  had branched, c refusing a's records (`Daemon::inject_record_refusal`), a commit pushed on top of the branch. Green 4
+  of 4 (6.9 to 23.5 s), b counting `member_branched` 1 and no mismatch; red with the rebuild's membership step turned
+  off in a scratch copy (`unable to commit`, b's `merge.recompute_mismatch` 1). A c stopped instead of refusing left
+  the push refused `retry` 3 of 3: its takeover moved the configuration 7 to 13 within the push, and a put to a home
+  behind its sender's configuration waits for that install (A-902) past the put's budget.
+
+Applied in the same change to: §4.16 "Apply on holders", `crates/server/src/{merge_service,merge_origin,green_adopt,
+greens,fleet,verbs}.rs`, `crates/db/src/register.rs` (its test), `crates/server/tests/fleet.rs`, GAPS. Part 4: §4.16
+"Apply on holders", `crates/server/src/merge_origin.rs`, GAPS.
+
+- **Amended by A-932** (2026-11-27): a holder decides version 0 from the lineage the green's merge record names, not
+  from the family bit. "Not from a new merge-record field" above is reversed by main's ruling (a) of 2026-11-27, since
+  the bit says nothing: every green made alone has been a family of its own since A-636 part 2b-2, and waited here for
+  a join that never comes (the fleet suite's red, first bad 02bd0ec94).
+- **Amended by A-927 part 2** (2026-11-26): a lineage moves to its successor once every member of its family still
+  pending adoption here is in the lineage at its adopted version (`green_adopt::take_engine`). Before, the wait named
+  the lineage's current members, which was wrong both ways. A root could take a lineage of one while its branch was
+  still pending outside it. And a member no longer pending was never "at its adopted version", so the wait had no end.
+
+### A-909 — An owner's own hold fences each object as its holders do, so what a successor makes after a takeover is placed (2026-11-24, w-shared for main 01a20182, its ruling of 2026-11-24 (B, at the source); found by A-908's successor test; the sibling of A-903; §4.8, D-16, AC-2.5)
+
+- **Why.** A branch pushed to a repository's successor after its owner died was refused `unable to commit`, every run
+  (three daemons at `f = 1`, one killed). The barrier waited on the new green's versions 0 and 1. The other survivor
+  acknowledged both, so every remote candidate held them, but neither was placed: each record's acknowledgements were
+  that survivor's alone. The successor's own hold had refused them: `StaleEpoch { current: 2 }`, the records written at
+  its host epoch 1. The record plane keeps one owner acceptor for every object the node writes
+  (`fleet::run_record_plane`), and the holder's check it ran fenced at the highest epoch of any record accepted. Writing
+  a register it adopted at the takeover's epoch 2 (A-903's state-log parts, an adopted head, a taken-over green's
+  version) raised that fence for every object. Holders keep an acceptor an object (`holder_records`), so the other
+  survivor took epoch 1. At three survivors two remote acknowledgements hid it; at two, nothing the successor made after
+  a takeover was ever placed (a new green, repository head, catalog or volume) until it restarted.
+- **The change.** `Acceptor::accept_own`, the owner's own check (`slates_cluster::commit_record_sent_as`): the floor is
+  the greater of the acceptor's promise and the epoch of the object's highest accepted position. Authority and position
+  are `Acceptor::check`'s rules. It does not raise the promise. The holders' `accept` is unchanged.
+- **The models.** `FencedRegister`, `FencedLedger` and `InstallInTurns` model one register each, every acceptor's fence
+  that register's: they fence the owner's hold, an acceptor among the holders, per register. The node-wide fence was
+  stricter than the models (it refused more, never less), so it broke liveness, not safety, and the change brings the
+  code to what they model. The specs are unchanged.
+- **A deposed owner.** It writes an object it held under its old epoch and its own check passes (the object's floor is
+  that epoch, as the node-wide fence was). Every holder refuses it, fenced at the takeover's epoch by the successor's
+  phase one, so it stays short of `f + 1` for every `f > 0` (`StaleNeverCommits`, the holders' as before). An owner
+  whose acceptor's fence was raised (`raise_fence`, `prepare`) refuses its own record of every object below it: a promise
+  binds every object.
+- **`f = 0`** (R8, AC-2.5). The same code with `f = 0`. The owner's hold is the object's only holder, so its floor is
+  the object's whole fence, and one node takes nothing over, so no other object's epoch could have fenced it anyway.
+- **Tests** (macOS arm64, debug, 2026-11-24).
+  - Fleet `a908_a_branch_is_made_on_a_repositorys_successor_after_its_owner_dies`: red without `accept_own` at today's
+    main (`unable to commit`, 12.9 s), green (7.3 s).
+  - `slates-db` (4): a second object below the epoch another was written at (red before: `StaleEpoch { current: 2 }`), a
+    deposed owner's record after a takeover never placed, a raised promise refusing every object, and a laptop placing
+    each object alone. Focused: `register` (109), `slates-cluster` `commit` (26), `slates-server` lib `takeover` and
+    `state_log` (39), fleet `a894` and `a908` and the new branch's push (3).
+- **Unobserved since.** The retry A-908's GAPS noted (`cannot lock ref`, a second new branch 2.3 s after the refused
+  push) followed a refused push; no test makes it, and it is not chased by reading (main's ruling).
+
+Applied in the same change to: §4.8 (the owner's own hold, with a status line), `crates/db/src/register.rs`,
+`crates/cluster/src/lib.rs`, `crates/server/tests/fleet.rs`, the A-908 entry's owed line, GAPS.
+
+
+### A-910 — A green's fold visits only the paths changed since its last floor (2026-11-24, w-svn for main 01a20182, goal 93; found by timing an import's landing at 9,000 files; §4.16 "delta retention before folding", AUD-16)
+
+- **Why.** An import's landing ended in `fold_to_readers`, whose `Green::fold_history_before` walked every path's history
+  in every dimension (content, specials, mode, symlink, hard link, attributes, directories) on every floor move. The
+  floor moves at every batch an import lands, so each landing paid a walk of the whole green, quadratic over an import
+  of many batches; at 9,000 files it was 494 ms of one step on a debug build, folding nothing.
+- **The change.** The fold visits only the paths the change index names at a version from the last floor to the new
+  one, both included. Every other path's history holds at most the one entry below the last floor that fold left it,
+  and none from it to the new floor, so it folds to itself. The last floor's own version is visited again: a history
+  may hold more than one entry at one version (one work setting an attribute twice), which that fold kept as the value
+  at its floor. The cost is the changes since the last fold, never the green.
+- **The oracle.** `engine::fold_tests`: two greens take the same generated works in every dimension, with the floor
+  moved between them; one folds the index's paths, the other every path (`fold_history_before_every_path`, test only).
+  After every move their histories, recounted history bytes and retained bytes are equal. It found the visit of the
+  last floor's version necessary. A counted test holds a fold's visits to the paths changed since its last floor (2 of
+  a green of 50, where the whole walk visited 50).
+- **Applied in the same change to** `crates/merge/src/engine.rs` and `crates/merge/src/engine/fold_tests.rs`.
+
+### A-911 — A fetch's walk resolves an id met again from a cache of positions, not from the index (2026-11-24, w-git for main 01a20182, its rulings of that evening; goal 93's clone, clone-again and partial; §4.17.1 "A fetch's answer" rule 1; A-745, A-855; R3)
+
+- **What was there.** Choosing a pack's objects (`negotiation::objects::Selecting`) opens each tree once, but every entry
+  of it is resolved from id to position through the repository's index (`StoreGraph::named` → `position_of` →
+  `Index::get` across the runs, each table window read through `ContentStore::get`). A tree's versions repeat most of its
+  entries, so the same ids were looked up in every version. Main's samples of slates' partial clone and clone-again on
+  this Mac (40 s each, before the first pack byte): 22,771 of 23,095 and most of 28,736 work samples under
+  `StoreGraph::named`; clone-again's 71,056,607 content reads for 425,179 objects; ~65 s before `PACK`, the client sent
+  a keepalive every 5 s meanwhile.
+- **The change.** The answer keeps a `PositionCache` across its steps, lent to each step's graph: exact (id, position)
+  slots, direct-mapped by the id's first bytes (ids are uniform hashes). Its size comes from the work as the walk meets
+  it: at each sent commit the most ids one commit's trees resolved, times 8 slots an id (`SLOTS_AN_ID`, derived: a
+  direct-mapped table at load at most 1/8 loses under 12 % of its keys to collisions), to a power of two. Each growth
+  is charged to the answer's admission (48 bytes a slot), so concurrent fetches' memory stays bounded by theirs; with no
+  room it keeps its size, down to no slots, every lookup missing: the same code, counted once an answer
+  (`vcs_store.git_upload.position_cache_unroomed`), never a refusal. Also (b): `named` and `named_entries_of` read a
+  tree's id and its row with one lookup after `id_at`, not two.
+- **Why not a memo of every id.** Rule 1 holds a fetch's working set to a bit or a word an object; an exact id map is
+  ~28 bytes an object, and a word-a-slot table cannot check a hit (`id_at` is itself an index lookup). The cache's size
+  is one commit's working set, not the repository's objects.
+- **Evidence.** `vcs_store::upload::tests::a911_the_walk_resolves_each_id_met_again_once_not_in_every_trees_version`: a
+  line of 40 commits over a root tree of 60 files, one changed a commit, fetched under `filter tree:5` (no run of
+  versions answers it, so the walk chooses): red with no slots, 2,400 lookups for 179 objects; green, 383 lookups and
+  2,017 hits, the pack whole. Counted: `vcs_store.git_upload.position_lookups`, `position_cache_hits`. The time saved
+  is main's to measure.
+
+Applied in the same change to: `crates/git/src/store/{graph,mod}.rs`, `crates/git/src/negotiation/{mod,objects}.rs`,
+`crates/git/src/upload/{answer,mod}.rs`, `crates/server/src/vcs_store/upload.rs` and its tests.
+
+> **The fork's read cache (2026-11-25, w-git for main 01a20182, its order on `open_tree` and its ruling on the shape).**
+> A fetch reads through a fork of its repository (A-745 rule 4), and the fork began with a read cache of no bytes
+> (`packed::Recent`, git's delta base cache), so every tree the walk opened rebuilt its chain from its base: 78 deltas
+> for a 13-tree chain, 0+1+...+12, O(depth²) over a walk; on git/git `open_tree` ran 0.45 to 0.59 ms a unit, about 97 %
+> of a clone's long units, while its parse stayed under 62,061 bytes. Now the walk tells its graph before each tree's
+> ids are read (`Graph::opening_tree`, a no-op by default), and the store widens the fork's cache to its learned chain
+> depth times that tree's length (`Repository::widen_read_cache`), the growth charged to the fetch's admission, as the
+> position cache is; refused room, the cache stays as it is. A chain whose revisions are no longer than the tree
+> being read stays whole for its next revisions; a longer one keeps its newest, the oldest given back first. The fork's release gives the cache back.
+> Counted: `vcs_store.git_upload.tree_deltas` and `tree_deltas_most`. Red: the 13-tree chain's fetch applied 78
+> deltas; now 12, the chain built once (the walk reads the newest first, whose read applies the whole chain).
+>
+> **Its size: every chain one commit's walk reads (2026-11-25, main's git/git leg at 47de9566d).** Sized for the tree
+> being read, the cache kept one chain: on git/git's clone it widened 13 times to at most 3,103,050 B, was never
+> refused, and hit 6,702 times while the walk applied 2,004,133 deltas, every clone alike (the cache lives with the
+> fetch's fork). A clone's walk reads every directory's chain interleaved, so the directories read between two of one
+> directory's revisions put its chain out. Now the walk's graph sums the bytes of the trees it opens for each sent
+> commit (`PositionCache`'s `trees_met`, its most `trees_most`, measured as the position cache measures ids), and the
+> cache widens to a chain's entries (the learned depth's deltas and their base) times the most of those: the first
+> commit opens every tree, so every directory's chain fits. And the cache is laid in at least eight chunks
+> (`packed::CHUNKS_A_BUDGET`): under the mapped floor its one chunk was its whole budget, and gave everything back each
+> time it filled. Red: `a_fetchs_read_cache_keeps_every_interleaved_chain_whole`, eight directories and the root 12
+> revisions deep, 117 tree reads: 12 hits and 698 deltas before (budget 4,992 B); 94 hits and 187 deltas with the size
+> alone (budget 46,488 B); 108 hits, every read past each chain's first, and 108 deltas with the chunks.
+
+### A-912 — A push during a member's death is accepted: no exchange holds a peer's record session across a wait that needs the council's next round, and a push's homing outlasts a death (2026-11-24, w-shared for main 01a20182, its rulings of 2026-11-24 ((i), (1), (a), (b)); found by A-908 part 4's fleet test; amends A-902; A-363, A-724 piece 6, A-727 (d1a), A-907)
+
+- **Why.** A git push made right after a member died was refused `retry` ("the push's objects were not kept by enough
+  homes in the region yet"), 3 of 3 in the scene of A-908 part 4's fleet test with c stopped (macOS arm64, debug,
+  timestamped logs over 8 runs). Two windows, measured:
+  - **Detection.** c stopped until a's detector condemned it: 1.27 to 3.02 s; until the leader proposed its takeover,
+    0.97 to 2.43 s more. A window whose homes ranked c stayed short within the push's 2 s homing budget.
+  - **Churn.** One death makes six configuration changes at three members (TakeOver, each survivor's Settle and
+    Confirm, the council's Seat: versions 7 to 12), a coordinator period (about 104 ms) apart. b followed a 35 to 130
+    ms behind when nothing held it, but 2.1 to 3.1 s behind in every other run: a's coordinator awaited its healer
+    inline, whose put b held for its own install (A-902), and that install needed the coordinator's next council
+    append (`heal_region` took 1.0 s and 2.0 s, no council round between). With the healer on its own lane, the put
+    held a's record session to b instead, and the council skipped b (`council replication finds b's session lent to
+    vcs_store.homes.heal`), b's wait running out 3 of 3: a circular wait on one exclusive resource either way.
+- **The change.**
+  - The coordinator's home passes (`heal_region`, `resolve_ended`, `announce_rebuilt`, `credentials::heal_region`) run
+    on a lane of their own, `fleet::HomePassLane`: one child task of the coordinator in flight, its end told on a
+    channel and joined at the next period, cancelled with the lane; counted `fleet.home_passes.{in_flight, longest_ns,
+    unspawned}`. The council's rounds never wait on a home exchange.
+  - A home behind its sender answers `Behind { installed }` at once (home wire 0x85; a member of 0x84 is refused typed
+    by A-727 (d1a)'s rule), counted `vcs_store.homes.behind_answered`. The sender's exchange keeps that home and asks it
+    again once a council round has passed through its node (`fleet::CouncilRound`: the leader's replication round, or a
+    council message a voter served; an event, never a timer), its session given back meanwhile: counted
+    `behind_asked_again`, and `behind_kept_after` where it then kept.
+  - The invariant, written in the A-724 entry's piece 6 region half: no exchange holds a peer's record session across a
+    wait that needs the council's next round. Its breach is counted, `fleet.council.session_lent`: the leader finding a
+    voter's session on the same loan to another plane at two of its replication rounds in a row, a hold across a round
+    (a loan seen at one round only overlapped it; the council's own earlier round's loan not counted).
+  - A push's homing runs within `fleet::homing_budget`: the live commit's deadline, or the homing window where that is
+    longer, `derived!` `detection + confirmation + (2 + 2 (members − 1)) × period` from the failover estimate (A-363;
+  since A-914 (a), the learned silence to a takeover install in place of `detection + confirmation` once one is measured)
+    and the coordinator's measured period, derived on the control shard and fanned with the failover delay. Within it
+    `home_in_region` ranks the window's homes, puts to those that have not kept it (a round within the live deadline),
+    and where one did not keep it waits for this node's next configuration install (A-902's install wake) and ranks
+    again: a home a death dropped is passed over, the window homed among the homes ranked then (counted
+    `homing_reranked_kept`). One path; past the window the push is refused `retry`, typed. A home of another wire
+    version ends the homing short at once, never waited for (A-727 (d1a)).
+- **Models.** None of `docs/wip/models/` models the home exchanges, the healer's timing or A-902's hold:
+  `InstallInTurns` models a configuration installed on a holder's register copies, `FencedRegister` and `FencedLedger`
+  a register's acceptance. This is scheduling outside the register's state machine; the specs are unchanged.
+- **Tests** (macOS arm64, debug, 2026-11-24).
+  - Fleet `a912_a_coordinators_home_passes_never_hold_its_council_through_a_takeover`: b installs each of the
+    takeover's six steps within one put's budget of a, and no session is found lent. Red before (as an install wait
+    then): the original coordinator, 2 of 2 (b's wait ran out); the lane alone, 3 of 3. Green: b's longest lag 176 ms,
+    `session_lent` 0.
+  - Fleet `a912_a_push_while_a_holders_takeover_moves_the_configuration_is_accepted` (the A-908 part 4 scene, c stopped,
+    the push at once, with three branches created at once beside it, since one push misses c as a home about 1 time in
+    9): red 3 of 3 (`retry`, homed short); green, the branch's next version landed every run, `homing_reranked_kept` 3
+    to 4, `session_lent` 0, no created branch refused at its homing. A created branch refused at the record barrier (2
+    of 4 runs, its new green's merge records not placed while the death moved the candidates) is A-912's sibling, owed.
+  - `vcs_store::homes::tests::a_home_behind_its_senders_configuration_answers_behind_at_once_and_keeps_once_it_installs`
+    (A-902's test rewritten: `Behind` at once for a newer sender and for one not among the members, `NotAHome` at the
+    same version, kept once installed); `slates-cluster` homes wire round trips `Behind`; the failover fan carries the
+    homing window (`a_shard_is_fanned_the_failover_delay_when_it_moves`).
+  - Focused: homes, fan, takeover and state_log lib (56), `slates-cluster` homes (4), fleet A-727 (d1a)'s mixed-version
+    homing, a894, a907, both a908 and the new branch's push (6).
+- **GAPS.** A council session of its own per peer, never lent to another plane, is the structural alternative, not
+  built: a piece if `fleet.council.session_lent` ever moves. The record barrier's window during a death (A-912's
+  sibling) is owed.
+
+Applied in the same change to: the A-724 entry's piece 6 region half (the invariant, the home's answer, the healer's
+lane, and a status line), `crates/cluster/src/{homes,failover}.rs`,
+`crates/server/src/{fleet,state,daemon,git_push}.rs`, `crates/server/src/vcs_store/homes.rs` and its tests,
+`crates/server/tests/fleet.rs`, GAPS.
+
+### A-913 — A branch's record on a holder with no replica of its source makes the source first, so a branch created while a member dies is placed (2026-11-24, w-shared for main 01a20182, its ruling (a) on A-912; A-912's sibling; amends A-908 part 4)
+
+- **Why.** In A-912's push test (three branches created while c dies, b restarted warm before), a created branch was
+  refused `unable to commit` at its record barrier, 3 of 25 instrumented runs (macOS arm64, debug). Measured: in the 22
+  others every new green's versions 0 and 1 placed 0.18 to 1.1 s after enqueue, within the barrier's 2 s window; in the
+  3, the branch was enqueued 0.32 to 0.67 s after c stopped and its version 0 shipped to b and c every coordinator
+  period for 2 s, acknowledged only by its owner. b, the only live holder, logged "branch … waits: source … at None":
+  it held the source's records but no replica of it (a warm restart keeps records, not replicas) from +0.5 s until +4.4
+  to 5.2 s, when another record of the source happened to rebuild it, well past the barrier giving up at +2.35 to 2.78
+  s. A-908 part 4 makes a missing source on a branch's rebuild (`merge_origin::make_source`); the record path,
+  `merge_service::make_origin_replica`, branched only from a replica already there.
+- **The change.** `make_origin_replica` makes a source it has no replica of before branching, by the same
+  `make_source` (the source rebuilt from its records, or the nearest missing ancestor whose own source is here, a level
+  an ask, never by recursion), counted `merge.replica.branch_source_made`; the branch is tried at once after, and waits
+  `OUT_OF_ORDER` (its sender ships it again) while the source's build runs, as before.
+- **Tests** (macOS arm64, debug, 2026-11-24).
+  - `merge_origin::tests::a913_a_branchs_record_on_a_holder_without_its_source_makes_the_source_and_is_acknowledged`:
+    a holder with the root's records and the join, no replicas, offered the branch's version 0 through the record path
+    (`accept_merge_record`) a turn at a time, one unit a slice. Red before: `[false, false, false]`, never acknowledged.
+    Green: acknowledged, the root rebuilt as the lineage's root, the branch its member.
+  - Fleet `a912_a_push_while_a_holders_takeover_moves_the_configuration_is_accepted` asserts no created branch is
+    refused at its barrier (red before: 3 of 25). Asserting every created branch lands showed A-912's homing window
+    short under load (5 of 10 at about 48 on 18 cores, at the homing): A-912's follow-up, owed (GAPS).
+- **Applied in the same change to** §4.16 "Apply on holders", `crates/server/src/{merge_service,merge_origin}.rs`,
+  `crates/server/tests/fleet.rs`, GAPS.
+
+### A-914 (a) — A push's homing window is the silence to a takeover install this deployment measured, once it has measured one (2026-11-25, w-shared for main 01a20182, its rulings of 2026-11-24 and 2026-11-25 ((1), and (a) of its split); A-912's follow-up; amends A-912 and A-363)
+
+- **Why.** A-912's homing window was `detection + confirmation + (2 + 2 (members − 1)) × period`, its first two terms
+  A-363's estimate from typical timings. At a load of about 48 on 18 cores, A-912's push test failed 5 of 10 at its
+  homing: the window (2.7 to 4.1 s) was short of a member's stop to its takeover (2.2 to 4.7 s). Load is the normal case
+  here, so the window is to come from the real thing on this deployment: a death's silence to its takeover install.
+- **The change.**
+  - Every member learns at the install, not only the round's successor. Once a coordinator period, the control shard
+    reads the regional configuration's fencing epochs (`takeover::note_takeover_installs`). A host whose epoch rose
+    since the last read was taken over by an install between (`RegionalConfiguration::take_over` bumps it). A host
+    absent from the last read is not one, so a newcomer's first epoch is no takeover.
+  - The silence runs from the host's last answer to this node's detector to that read, within a period of the install.
+    The last answers are kept each period (`ShardState::last_answers`, bounded by the members), because the detector
+    forgets a dead peer once its death stands, before a loaded council has taken it over. A first version read the
+    detector at the successor's round and found nothing.
+  - Each silence is folded into the failover estimator (`Failover::silence_to_install`). The homing window
+    (`fleet::homing_window`, still `derived!`) is its running tail plus the takeover's steps once there is one, and
+    the estimate's detection and confirmation before.
+  - Counted: `failover.silence_sampled`, `failover.silence_longest_ns`, `failover.silence_unmeasured` (a taken-over
+    host with no answer kept) and `fleet.homing_window.learned`. Each death is logged ("a death's silence to its
+    takeover install") beside the detector's and the coordinator's period tails, their maxima over a recent window
+    (`failover::RecentMax`, the failover delay's worth of periods), and the estimate's terms. Main's batch reads these
+    for (c).
+  - Test support: `Daemon::inject_period_stretch` sleeps before each coordinator period; `Daemon::homing_window` reads
+    the window and its terms.
+- **Measured** (macOS arm64, debug, 2026-11-25, 7 runs of a 4-node `f = 1` fleet, coordinator periods stretched 300 ms,
+  two deaths). Silence to a takeover install: 3.99 to 5.24 s, at every member, at both deaths.
+  - First death: the estimate's window was 3.3 to 3.8 s, and that push was refused `retry` at its homing in 4 of 7.
+    This is the red for a first death's prior, (c), which is still owed.
+  - Second death: the window was learned (16.9 to 18.7 s) in 7 of 7. Its push landed 4 of 7. Two were refused at the
+    record barrier: the new version's merge records were still unplaced 13 s after the takeover installed. That is
+    A-912's sibling, the next piece. One fell short at its homing, cause not yet seen. Once the test awaited each
+    death's unseating from the council, 2 of 6 landed and 4 were refused at the barrier. Without that wait, 2 runs in
+    11 never took the second death over: at `f = 1`, a second death before the first's voter was replaced leaves no
+    council majority. That is the fault model, not a defect.
+  - The learned tail from one sample is wide (about 13.3 s from a 4.5 s silence). Main's ruling: after (c), see
+    whether the estimator should weight its sample count.
+  - A detector stretched as well (a sleep each turn of its loop, one datagram a turn) starved its probes' answers and
+    stated a 949 s window: that is not a loaded host, so only the coordinator is stretched.
+- **Tests.**
+  - Fleet `a914_a_second_stretched_deaths_homing_window_is_the_silence_learned_at_the_first`. At the second death a's
+    window is learned (samples ≥ 1, its source logged as learned). The first death's measured silence beside the
+    estimate's window is recorded, not asserted.
+  - A named debt: the second push is not asserted to land until the barrier piece (GAPS). Red before: nothing was
+    learned, so the window was always the estimate's.
+  - `daemon::tests::a_takeover_install_learns_its_hosts_silence_from_the_answer_kept_for_it`: the kept peer's silence
+    is sampled, the peer with none kept is counted unmeasured, and a newcomer is never taken for a takeover.
+  - `slates-cluster` failover: `a_recent_maximum_forgets_a_slow_stretch_once_its_window_passes` and
+    `the_learned_silence_is_none_before_a_death_and_counts_its_deaths_after`.
+  - Focused fleet runs: a912, a894 and a915.
+- **Models.** None of `docs/wip/models/` models the failover estimate or a push's homing; no spec changed.
+
+Applied in the same change to: the A-912 entry's homing window (learned once measured), `crates/cluster/src/
+{failover,member_plane}.rs`, `crates/server/src/{fleet,takeover,state,daemon,lib}.rs`, `crates/server/tests/fleet.rs`,
+GAPS.
+
+### A-918 (i) — A holder behind a green's record answers it typed (2026-11-25, w-shared for main 01a20182, its rulings of 2026-11-25 ((3), (2) and B; this is B's first piece); A-912's sibling; amends A-412)
+
+- **Why.** In a914's scene a push during a death was refused at its record barrier, `unable to commit` (2 of 7, then 4
+  of 6). The barrier refusal's log, now naming each pending version's waits, showed the cause. After a death at 3
+  members every member is a green's candidate, so a node that held none of the green joined its cohort. It refused
+  each record above v0 out of order (`record_standing`: no replica, no records), answered nothing, and was shipped the
+  same record every pass for good: `merge.out_of_order` reached 4006 in one red run of the A-918 fleet test. A-412
+  brings a holder up from its own ledger only, and the record plane never ships a placed version again.
+  - Durability held. A-546's settle certifies `f + 1` (`greens_placed_on_current_cohort`), met by the owner and the
+    old candidate.
+  - Liveness did not: once an `f + 1` for the next version needs the newcomer, the version never places.
+- **The change (i).**
+  - Every refusal is typed. A holder behind a record answers `ContentMessage::Behind { object, sequence, reached }`
+    (kind 11; `reached` is the newest version its replica holds, `None` for none of the green). It answers so where it
+    counted `OUT_OF_ORDER` and answered nothing: holding none of the green, or lacking a record its ledger cannot
+    bring it to (`catch_up`). Counted `merge.behind.answered`.
+  - The owner records each behind target on the pending version (`PendingMergeRecord::behind`, bounded by the
+    candidates; a target leaves once it acknowledges), counted `merge.behind.heard`. A refused barrier's log names it,
+    with the version's other waits and the placement: on the refusal's cold path, bounded by the pending versions
+    times the members.
+  - An owner whose build predates kind 11 refuses it typed (`ContentError::UnknownKind`) and reads it as no answer, as
+    it read the silence before. A flag byte past its two values is `ContentError::BadFlag`.
+- **What follows (main's order).** A-919 ships a state log's prefix to a candidate joining past parts every earlier
+  one held. Then B: on `Behind`, the newcomer rebuilds the green through a takeover successor's own path from a live
+  holder, never an owner-pushed second path. The owner holds no per-version records or inputs below a green's floor,
+  so it could not push the chain from v0 anyway.
+- **Tests.**
+  - `slates-cluster` content: `a_behind_answer_has_a_golden_encoding`, and `every_message_round_trips` with both
+    `reached` forms.
+  - `merge_service::tests::a_holder_holding_none_of_a_green_stands_behind_a_later_version_and_next_at_version_zero`.
+  - `merge_service::tests::an_owner_records_a_targets_behind_answer_on_its_pending_version`.
+  - The fleet test `a918_a_candidate_a_death_brings_in_is_shipped_the_greens_chain_and_holds_the_next_version` is red
+    until B and lands with it.
+- **Amended by A-918 B** (2026-11-27): B landed with that test; a holder behind reads the chain from its cohort.
+- **Models.** None of `docs/wip/models/` models a holder's merge answers; no spec changed.
+
+Applied in the same change to: the A-412 note in `merge_service::catch_up`'s doc (it now answers behind),
+`crates/cluster/src/content.rs`, `crates/server/src/{merge_service,state_log}.rs`, `crates/server/tests/fleet.rs`
+(a914's wait factored out as `poll_taken_over_and_unseated`), GAPS.
+
+### A-919 — A candidate a death brings in reads the ledger it lacks from its cohort, the owner among them, an answer naming nothing only from where its holding begins (2026-11-25, w-shared for main 01a20182, its rulings of 2026-11-25: the split, (a) and the start rule; A-918's (iii); amends A-364, A-235 and state_log's owed list)
+
+- **Why.** After a death at three members every member is a candidate of every register, so a node that never held a
+  repository's state logs joined their placement.
+  - The owner shipped it each part, which continues the log from a position it lacked. It refused every one
+    (`Discontinuous`), with an empty reply.
+  - Nothing ships the prefix: the owner lets a part go once every candidate holds it.
+  - Worse, the newcomer's acknowledgement never came, so the owner kept every part from then on, toward the
+    partition's bound (`repository.state_log.parts_full`), past which every change to the repository is refused
+    `Overloaded`.
+  - Red, the fleet test below: a's parts stayed at 933 bytes after two pushes; the newcomer refused 12,002 parts.
+- **The change.**
+  - Every refusal is typed. A part past a holder's copy answers `RegisterError::Behind { held }` (register refusal
+    tag 2: the newest position it holds, or none), counted `fleet.record.refused.behind`, where it answered nothing.
+  - **The ledger question is split into a read and a promise.** The read is `slates_db::takeover::read_ledger` and
+    `LedgerRead`: `positions_between`, paged by `page_budget`, with where the answerer's holding begins. It is
+    answered only to a current candidate of the register under the installed generation (stream 32,
+    `ledger_read::serve_ledger_read`), and it moves nothing. A takeover's `answer_ledger` is the read after its
+    promise. One read serves a successor's takeover, a state log's newcomer, and A-918 B's green chains under a live
+    owner.
+  - **The owner answers too** (main's ruling (a)), from its own hold. §4.8 counts it among `f + 1` (":308", ":24277
+    once the owner and f of them hold it"), so a fold that left it out could miss a committed value.
+    - Its acceptor moved from the record plane's coordinator, where A-235 kept it, into the control shard's state
+      (`ShardState::owner_hold`).
+    - It is borrowed briefly, never across an await. The commits take it once, before they send, through
+      `slates_cluster::OwnerHold`.
+    - A-235's reason (a second dispatcher contending for it and for the sessions) does not apply to a read that
+      borrows it for one page and moves nothing.
+    - A read may see a record the owner accepted before its `f + 1`: the owner's own proposal at its epoch, one value
+      a position (A-373), so adopting it equals being shipped it.
+  - **The start rule** (main's condition, red first; amends A-364's fold).
+    - An answer names nothing only from where its acceptor's holding begins: `Acceptor::held_from`, for a state log
+      past its first part's `from`. Below that it covers nothing, and only its reports count there.
+    - Below its start a member counts as A-309 counts one gone: toward the cohort's size, not its promises.
+    - One rule for every answer, the asker's and a takeover successor's own included.
+    - Without it, an owner's hold rebuilt empty at a restart named nothing at every position it forgot. The fold then
+      met quorum on an old holder's lower-epoch value and adopted it.
+  - The newcomer reads `[its position, the refused part's from]` from the other candidates, folds the answers with
+    its own at the cohort's quorum (`ledger_positions_chained`), and holds each adopted position in order
+    (`Acceptor::hold_read`). Each part must continue the copy before it (`state_log::judge`). The routing view
+    learns the register then, as an accepted record makes it learn one, so each install raises the new acceptor with
+    the others. Without that, one run in six kept its acceptor at the read's generation, and every later part was
+    refused `ForeignGeneration` for good. Swept for a third holder of a new acceptor that skips routing (main's
+    ruling): the production sites are `fleet::hold_checked_record` (routes on accept),
+    `content_holder::restore_held_registers` (routes at restore), `takeover::commit_adopted_at` (the successor's own
+    copy, routed by `record_adoption`'s `track_owner_on_every_shard`) and this one; every other site is a test. The
+    owner's next shipment continues it.
+    - **Continuity is the fold's one rule, a parameter** (main's ruling). The fold passes over a position its cohorts
+      are ready at with no report: a quorum named nothing there, so nothing committed there. It adopts a reported
+      position only if it continues the last adopted, and stops at the first that is not ready or breaks the chain.
+    - A green's dense chain continues at the next position, which adopts exactly what the dense rule did: a hole
+      followed by a report now stops at the report, and its one caller's "whole" is unchanged.
+    - A state log's positions are sparse (each part is held at the position it leaves the log at), and a part
+      continues where its `from` is the last part's position. So a part past a missing one (parts at 10 and 30, 20
+      ready and empty) is a stray, never adopted.
+  - **Bounded.** One read in flight per register per node, one page a period. Counted: `fleet.ledger_read.asked`,
+    `answered`, `positions_held`, `bytes_held`, `past_tolerance`, `refused` and `discontinuous`.
+- **The open edge (named, not built).** A newcomer whose fold is past tolerance adopts nothing and is refused typed
+  (`fleet.ledger_read.past_tolerance`, logged): what committed is the owner's applied state, never the newest
+  surviving older value. The case is the owner's hold forgotten at its restart and the departed gone.
+  - It then pins the owner's let-go of the register's parts, as before.
+  - The answer is the configuration's: a candidate that cannot hold a register leaves its candidacy. Owed.
+- **The sibling (OPEN, found by A-919, owner main; not built here).** The owner's hold counts among `f + 1`, but no
+  restart recovers it: the record plane builds it empty, and "an owner's acceptor, whose positions no image carries"
+  (register.rs). A holder publishes each accept before it acknowledges and is rebuilt from that
+  (`Acceptor::recovered`).
+  - So an owner's warm restart spends one of `f`, unseen, on every record it counted itself in. Example: commit at
+    {owner, departed}, the owner restarts warm, the departed retires, and the record is gone after one failure anyone
+    saw. Traced from the code, not observed.
+  - The root fix: the owner's hold published and recovered as a holder's is. The start rule still guards compaction
+    and newcomers after that.
+- **Models.** `docs/wip/models/FencedLedger.tla` gains a holder that forgets its log (`Forget`, at most `MaxForgets`
+  times; its fence stays) and the start rule (`StartRule`; a report counted at a position only from its start;
+  adoption needs a majority counted at every position).
+  - `FencedLedger_forget.cfg` must hold every invariant.
+  - `FencedLedger_forget_norule.cfg` must fail Continuity: a forgotten holder's silence taken as a promise, and a
+    lower epoch's value adopted.
+  - The older configurations keep their meaning: no forget, and the rule changes nothing.
+  - The model's ledger is dense. A state log keeps AdoptedIsPrefix because the chain check makes it the dense case
+    over part indexes: a part is adopted only where it continues the last one, so the adopted parts are the first k
+    links of the chain. The dense spec's run covers it.
+  - Both TLC runs are in main's run-request queue (§8: no agent runs TLC).
+- **Tests** (macOS arm64, debug, 2026-11-25).
+  - Fleet `a919_a_candidate_a_death_brings_in_catches_up_a_repositorys_state_logs_and_their_parts_are_let_go`: red
+    before (933 bytes kept, 12,002 refusals). Green: the newcomer read once, held 2 positions (500 bytes), and a's
+    parts fell back to 0 bytes.
+  - Fleet `a919_a_newcomer_never_adopts_a_prefix_below_where_a_restarted_owners_hold_begins` (a restarted warm before
+    the newcomer reads): the read is past tolerance and the newcomer holds nothing. Without the start rule it adopted
+    the old holder's prefix. Its scene fails to form about 1 run in 3: the surviving holder refuses a's records after
+    its warm restart, so no part reaches the newcomer. Since A-921 part 1 it asserts a was not taken over by its
+    restart (its fencing epoch unchanged) before it stops anyone, and forms the scene afresh, at most three times,
+    where a was. The rule's own guard is the unit red above.
+  - `slates_db::takeover::tests::an_answer_names_nothing_only_from_the_first_position_it_holds` (main's red: Ready
+    with epoch 1 before, past tolerance after), `a_read_lists_what_a_candidate_holds_with_its_start_and_moves_nothing`,
+    `a_state_logs_fold_adopts_only_parts_that_continue_the_last` (main's red: the part at 30 past a missing 20 never
+    adopted, stopped at 30);
+    `register::tests::a_behind_refusal_rides_back_with_the_position_held`; and fleet.rs's
+    `a_holder_answers_a_state_log_part_past_its_copy_behind_with_the_position_it_holds`.
+
+Applied in the same change to: A-364 (the fold's start rule; the question split into a read and a promise), A-235 (the
+owner's acceptor in the control shard's state), the state_log module doc (its owed transfer done; the open edge),
+`crates/db/src/{register,takeover}.rs`, `crates/cluster/src/lib.rs`,
+`crates/server/src/{ledger_read,state_log,fleet,moves,merge_service,takeover,state,daemon,lib}.rs`,
+`crates/server/tests/fleet.rs`, `docs/wip/models/FencedLedger.tla` and its configurations, GAPS.
+
+- **Amended by A-927 part 2** (2026-11-26): the read has a second asker, a successor's adoption of a family green whose
+  join it lacks (`ledger_read::join_read`). It reads the names log's positions below its adopted position. A read past
+  tolerance is kept per register, bounded by the registers held, so that adoption refuses on it. A read's held
+  names-log parts are noted as a shipped part's are.
+
+### A-921 part 2 — A repository a takeover moved from a node is answered there with where it went, found by the one owner lookup (2026-11-25, w-shared for main 01a20182, its rulings of 2026-11-25; amends AUD-08's lookup status)
+
+- **Why.** A node readmitted after a false death kept serving pushes as the repository's owner. The VCS edges route by
+  the partition that holds a repository's name, never by its owner. Its records were refused `Unauthorized` (38 at each
+  holder) and every push `unable to commit`. Red: `a921_a_push_to_an_owner_readmitted_after_a_false_death_lands_through_its_successor`.
+- **The change.**
+  - **The moved set.** At a re-admission (`readmission::install_placement`'s readmitted branch, beside the volumes'
+    `yield_catalogued`), each shard marks every repository its partition holds as yielded
+    (`ShardState::yielded_repositories`, counted `fleet.readmission.repositories_yielded`). It is bounded by the
+    partition's repositories; A-922 releases the copies.
+  - **The one owner lookup.** A yielded repository's owner is found on the control shard by
+    `owner_location::locate_owner`: the volume forward's loop, lifted so the forward, the edges and the homes'
+    resolution share it (AUD-08's status, amended). The query is at the object's home region. The direct route never
+    offers a creator retired by a kept takeover, so the location round finds the adopter.
+  - **The answer, git and Mercurial over HTTP.** `307 Temporary Redirect` to the owner's announced edge (A-925), with
+    the request's path and query, counted `vcs_http.git.moved_redirected`. It is temporary because a takeover may move
+    the repository again. Two typed `503`s carry the answer in `Slates-Repository-Owner`: "member <id>" where the owner
+    announced no edge (`moved_no_edge`), and "moved, owner unknown here" where no owner claimed it within the lookup's
+    budget (`moved_owner_unknown`, the existing `OwnerUnreachable`, not a new variant).
+  - **Subversion over HTTP** gets the same answers.
+  - **SSH** has no redirect; a moved repository is refused typed ("moved to another node by a takeover; this node no
+    longer serves it", `vcs_ssh.moved_refused`). The SSH dispatch is synchronous, so it does not name the owner.
+    svnserve's vocabulary has no move, so it answers no repository there, counted and logged.
+  - **The home healer** passes what is left of its pass to the shared lookup. A pass over unclaimed attempts ends
+    within its budget; an attempt left unasked stays kept, and the pass is owed again.
+- **Measured, clients' redirects** (stock clients against a local `307`, macOS arm64, 2026-11-25):
+  - **git** follows a `307` at its first request (`http.followRedirects`'s default, `initial`).
+  - **Mercurial 7.2.4** follows it at its first request (`capabilities`).
+  - **Subversion 1.15** does not follow. It stops with `E170011: Repository moved temporarily to '<url>'`, naming the
+    target for its user to `svn relocate` to.
+  - **Credentials (git):** curl drops a custom `Authorization` field, here git's `http.extraHeader` bearer, once a
+    redirect changes origin, and a different port is a different origin. The owner then answers `401`, and git asks
+    its credential helper for the new origin.
+  - **What a user must configure for a `307` across nodes:** a credential helper that answers the fleet's token for
+    every node's edge (keyed by host and port, or one entry for the fleet's host with `credential.useHttpPath`
+    unset). A bearer in `http.extraHeader` alone reaches only the first node. The fleet tests' push helpers carry one
+    (`token_helper`).
+- **The window before a node learns it was taken over.** A readmitted node learns it lost its repositories when it
+  installs the configuration that bumped its epoch, which can come after every council names it a member again. Until
+  then it serves as their owner, its records are refused, and a push there is refused `unable to commit`, typed. The
+  fleet test waits for its yield before it pushes; a run on the merged base that did not wait met that window once.
+  **The client's contract:** that refusal is retryable. Nothing the push wrote is acknowledged, since a push is answered
+  only once its barrier holds. The window ends when the node installs its committed configuration, which it fetches every
+  coordinator period. So a client retries after the failover delay the fleet publishes (`failover_ns`, the bound its
+  takeover is held to). The retry finds the node knowing its takeover and is answered `307` to the adopter, or `503`
+  typed.
+- **Not reproduced end to end: the stale-creator window** (main's ruling).
+  - Across three fleet scenes (a cold four-node fleet, and one with the non-holder restarted warm after a's
+    readmission), the direct route never named a with the skip turned off. The non-holder's routing, learned again,
+    named the adopter before a became eligible again.
+  - The skip guards the window between them. Its red is the unit test on the exact state.
+- **Fleet-wide name routing is not in this piece** (main's ruling (a)). A node holding no copy of a repository answers
+  `404` as before: a name resolves only where a partition holds it (D-12, no directory). It is in GAPS, owed, waiting
+  for Ada's word.
+- **Tests** (macOS arm64, debug, 2026-11-25).
+  - Fleet `a921_a_push_to_an_owner_readmitted_after_a_false_death_lands_through_its_successor`: green, the push at a
+    redirected and landed at the adopter. The adopter alone serves the repository, and the node that never held it
+    answers not found.
+  - Fleet `a921_a_false_death_victims_old_volume_is_forwarded_to_its_adopter_never_to_it` and
+    `a921_a_warm_restarted_node_never_names_a_false_death_victim_its_old_volumes_owner` (since 2026-11-27
+    `a921_a_warm_restarted_node_serves_a_false_death_victims_old_volume`, asserting the status served alone; see the
+    amendment below): served forwards, never a.
+  - Unit `owner_location::tests::the_direct_route_never_names_a_creator_a_kept_takeover_retired`: red without the skip
+    (the creator named).
+  - Unit `vcs_http::git::tests::a_request_for_a_moved_repository_is_answered_with_where_it_went`: `307` with its path,
+    the `503` naming the owner, and the `503` unknown.
+  - `git_push::tests::a_resolution_pass_over_unclaimed_attempts_ends_within_its_budget`.
+  - Fleet runs were made directly, past the A-924 2b spawner's wedges (`spawning.rs:668`), which ended about 2 runs in
+    3 at their start.
+- **Models.** None; routing and lookups are outside the register's state machine.
+
+Applied in the same change to: AUD-08's lookup status (§4.8), `crates/server/src/{owner_location,verbs,readmission,state,
+daemon}.rs`, `crates/server/src/vcs_http/{git,hg,svn,daemon_edge}.rs`, `crates/server/src/vcs_ssh/{site,svn}.rs`,
+`crates/server/src/vcs_store/homes.rs`, `crates/http/src/reply.rs`, `crates/server/tests/fleet.rs` and
+`crates/server/src/{vcs_http/tests/git,git_push/tests}.rs`, GAPS.
+
+- **Amended 2026-11-27 (main 01a20182's ruling): the creator skip cannot fire after a readmission.** A readmission drops
+  the readmitted host's completed takeover (`RegionalConfiguration::admit`, A-309: an earlier takeover of the id says
+  nothing of the member it names now), and its retirement is gone once that takeover completes, so a readmitted creator
+  is named by neither record the skip reads. Its warm-restart scene named a 3 of 3 on main past 03c736286, a becoming
+  eligible before the restarted node's own routing learned the adopter; it passed at this landing with that order
+  reversed, which is what the scene measured. The scene now asserts the status served, with the direct route's naming
+  and the location round's claims recorded; the skip's case, a retirement kept, stays its unit red's. GAPS records the
+  limit: a forward's first try may go to a readmitted creator, costing a redirect, never a wrong answer. Keeping a fact
+  past A-309's removal to close it is a design change of its own.
+
+### A-925 — A node announces its own version-control edges to its peers, as a client reaches them (2026-11-25, w-shared for main 01a20182, its rulings of 2026-11-25; A-921 part 2's prerequisite)
+
+- **Why.** A-921's product half answers a request at a node that is not a repository's owner with where to go. A node
+  knew a repository's owner by member id, but not where a client reaches it. Its peers learn its probe and record
+  addresses at discovery (A-277), never its edges, which are its own: the operator binds each where it likes, and a test
+  binds them at port 0.
+- **The change.**
+  - Each node sends each peer one **edges record** over its own authenticated record session (stream 33,
+    `crate::edges`). It goes once a session and again when its edges change, as its epoch announcement rides.
+  - The record carries the node's git HTTP or HTTPS edge and its SSH edge, as a client reaches them. That is the
+    node's advertised host (A-277's reachable name, never a bind address such as `0.0.0.0` or `[::]`), each edge's
+    bound port (never 0), and its scheme.
+  - An HTTPS edge is announced only where its certificate names that host (`rustls::client::verify_server_name`). A
+    node with no reachable host, or none its certificate names, announces no edge. The daemon builds the record once
+    its edges are bound (the ports live on the `Daemon`) and sets it on the control shard. A laptop announces to nobody.
+  - Peers keep each record per anchor, bounded by the members. A departed member's record goes at the reaper's look
+    (`remote_attach::sweep_departed`).
+  - **Only its own** (main's condition 1). A record is held only where its anchor is the authenticated session's
+    anchor. Otherwise it is refused typed (`fleet.edges.refused.foreign`) and nothing is learned, so one member cannot
+    send another's clients elsewhere.
+  - **Bounded parsing** (condition 3). A record is at most 523 bytes, and each host is checked against a DNS name's 253
+    bytes before it is read. An oversized record, a cut, an unknown scheme, a bind address, port 0, trailing bytes and
+    another version are each a typed refusal.
+  - **Where to go:** `edges::owner_edge`, a member's edge of a kind, or the typed refusal naming the member where none
+    was learned (an older peer, a node serving no such edge). That is the one path, the same as a node with no edge.
+- **Why not discovery's `Announcement`** (main's ruling). `slates_wire` refuses trailing bytes and discovery maps any
+  decode error to `Malformed`, so a longer announcement would cost an older peer the whole enrollment exchange. An older
+  peer answers stream 33 empty, as any unknown kind: it learns nothing, and membership is untouched.
+- **Tests** (macOS arm64, debug, 2026-11-25).
+  - Fleet `a925_a_node_learns_its_peers_edges_as_each_bound_them`: three nodes, each with a git HTTP and an SSH edge at
+    port 0. a learned b's edges as b bound them (127.0.0.1:60773 HTTP, :60774 SSH in the run), and a member it holds no
+    record of got the typed refusal naming it.
+  - Unit `edges::tests::{an_edges_record_reads_back_whole_and_refuses_every_cut_of_it,
+    an_edges_record_refuses_a_trailing_byte_an_oversized_record_and_another_version,
+    an_edges_record_refuses_an_unknown_scheme_and_a_host_past_a_dns_name, an_edges_record_refuses_a_bind_address_and_port_0,
+    a_node_announces_only_edges_a_client_reaches, an_https_edge_is_announced_only_at_a_name_its_certificate_carries,
+    a_record_naming_another_anchor_is_refused_and_teaches_nothing}`.
+  - `fleet::every_request_kind_the_record_session_dispatches_is_its_own`, with streams 32 and 33 added.
+- **Models.** None; the record is per-node fact, never consensus (D-14).
+
+Applied in the same change to: `crates/server/src/{edges,daemon,fleet,state,lib,member_task,remote_attach,config}.rs`,
+`crates/server/tests/fleet.rs`, GAPS.
+
+### A-915 — Nothing acknowledged rests on a part only the dead owner held: a repository's creation answers once its root's join is at f + 1 too, and an adoption never waits for a join no owner is left to ship (2026-11-24, w-shared for main 01a20182, its ruling (1); a894's flake, my regression from A-908 part 4; amends A-894 and A-908)
+
+- **Why.** a894 (a repository's owner killed as its creation answers) failed under load, about 1 run in 3 at load 60 to
+  74 and 3 of 120 in gates 16 to 18 since A-908 part 4 (160 of 160 in gates 12 to 15 before it): its successor never
+  served the repository, "a taken-over green … was not materialized after 36 attempts … waiting on its adoption".
+  Logged on the successor, every attempt: "rebuild <the root green>: member unknown", then "adoption rebuild … through
+  v0: Later", 36 of each. A-894's creation answered once its record was at `f + 1`; the names-log part carrying the
+  root's join shipped after, and an owner killed between left no survivor the join. A-908 part 4's rebuild waits
+  `Later` for an unknown join, which its owner owes; with the owner dead, forever. Before part 4 the rebuild built the
+  green alone.
+- **The change.**
+  - The creation's hold (`live_ship::defer_until_placed`, `PlacementOf::Repository`) is resolved by one check,
+    `live_ship::placement_done`: its record region-placed, and `state_log::names_committed` (a push's own barrier: its
+    names log's parts held at `f + 1`, its greens' versions placed). It is checked again as a names-log part or a
+    green's version is acknowledged (`live_ship::resolve_held_creations`), with no timer. At `f = 0` both are true at
+    once: the same code.
+  - A successor's adoption asks `merge_origin::rebuild_adopted_through`, which answers a family green whose join no
+    held part records `Unjoined`: its adoption is refused (`Engine::Refused`), its attempts count, and it is given up
+    typed (`NotRecovered`) within the failover delay's worth of periods, counted `merge.takeover.adopted_unjoined`. A
+    green's records arriving still wait for the join (`rebuild_replica_through`, `Later`): its owner owes it.
+- **The unacknowledged creation.** An owner killed while its creation waits for its join leaves the creation
+  unacknowledged (the client's call fails with the connection). The survivors hold its record. A client's retry of the
+  creation at a survivor answers typed, one of two ways. Before the successor adopts the record, the name is free
+  there: the retry makes the repository afresh, and the adopted record, never acknowledged, is refused at its rebuild
+  (`AlreadyExists`) and dropped, its adoption settled. Once the successor adopts it, the record's name is reserved on
+  the shard its partition routes to until its rebuild (`ShardState::adopted_names`, set by
+  `takeover::reserve_adopted_name`, let go in `takeover::rebuild_repository`): the retry is refused `AlreadyExists`
+  naming it, and its rebuild stands it, empty, as a create whose answer was lost. Before A-915 a retry in that window
+  made a second repository of the name, and the adopted one's rebuild was then refused against it. Either way the name
+  names one repository after.
+- **Measured** (macOS arm64, debug, 2026-11-24): a894's creation held 52 to 100 ms for its record's and its join's
+  `f + 1`, against 63.8 ms (A-894) for the record alone: the join's wait overlaps the record's.
+- **Tests.**
+  - Fleet `a915_a_creation_is_unacknowledged_while_its_roots_join_is_held_off_the_other_members` (a hook holds the
+    owner's state logs' shipping, `Daemon::hold_state_log_shipping`, so the kill falls between the record and the join
+    every run): the creation unanswered over 20 periods, then the owner killed; the client's retry at a survivor
+    answered typed; every survivor's adoption settled (rebuilt, or refused and dropped); a creation of the name again
+    naming the repository the retry left it to (`AlreadyExists`, one family with the root the retry made). Red in a
+    scratch copy without the change: the creation answered in the watch, and the retry at a survivor created another
+    repository beside the adopted one.
+  - `merge_origin::tests::a915_an_adoption_of_a_green_whose_join_is_unknown_is_refused_while_its_records_wait`.
+  - `repository::tests::a915_a_creation_of_a_name_taken_over_and_not_yet_rebuilt_is_refused_naming_it`: the reservation
+    path alone (in the fleet test the retry came before the adoption in every run seen).
+  - a894, its own flake's scene, green.
+- **Models.** None of `docs/wip/models/` models a creation's answer, the names log or an adoption's wait; no spec
+  changed.
+- **Amended by A-927 part 2** (2026-11-26): "every acknowledged green's join is in it" held for the log its takeover
+  adopted, but not for what the successor saw of it. The takeover adopted the log's newest part into the acceptor
+  without noting its memberships. An `Unjoined` adoption now notes the held parts again and reads the positions it
+  lacks from the log's cohort before refusing (`ledger_read::join_read`).
+- **Amended by A-927 part 1** (2026-11-25): the green an adoption gives up is not said to hold files. A create on it
+  is refused naming the green and its cause (`NotRecovered`'s kind), where before it was refused "the default branch
+  holds files no commit names" (a894's loop after A-915).
+
+Applied in the same change to: §4.16 "Apply on holders", the A-894 entry, `crates/server/src/{live_ship,state_log,
+merge_service,merge_origin,green_adopt,fleet,state,daemon,repository,takeover}.rs`, `crates/server/tests/fleet.rs`,
+GAPS.
+
+### A-916 — The git store's second copy of a version's reach sets is deleted: a dead write (2026-11-25, w-git for main 01a20182, its ruling (b1); A-647 parts 2-3 amended above)
+
+- **Found.** t_a724's replay oracle (`vcs_store::tests::assert_made_again_whole`) differed once a push's versions were
+  derived behind it: by instrument on main's base, a fetch's derivation between two pushes left the live store keeping a
+  reach value for the second version ([false, true] by version) that the store made again from its records did not
+  ([false, false]), even after deriving whole.
+- **Why.** `keep_values` kept, at a commit, the moved green's newest reach value under (type, version) in
+  `slates_vcs::Derivations` where the admission had walked the sets, which it does only when the version before is
+  known. The replay commits with nothing derived between, so it kept none; and deriving fills the repository's memo,
+  never `Derivations`. No code read the copy: its only uses were its keep and its release. The value itself is the
+  version record's, or the memo's, and the store serves from those (`Repository::value_of`).
+- **Change.** Deleted: `keep_values`, `GitStore::derivations` and `GitStore::reach`, Mercurial's `HgStore::derivations`
+  (never written), their releases, the `vcs_store.value_unkept` counter and the replay plumbing that carried it; the test
+  oracle compares the sets as the store serves them. `slates_vcs::derived` stays: A-664's `Trees`, `Commits` and the
+  path map are its types in production (`vcs_store::paths`, `vcs_store::commits`).
+- **Evidence.** `git_push::tests::a916_a_fetch_derived_between_two_pushes_leaves_the_store_its_records_make_again`: red
+  on main (the oracle differing), green with the write gone.
+
+### Deriving a push's versions behind it: built, withdrawn, returned (2026-11-25, w-git for main 01a20182; status)
+
+- **Built** (750d2bca3): `git_derive::derive_behind`, a task of the shard turning `derive_for_read` as a git push ended,
+  so the first fetch after it found its versions derived (git/git's first clone had spent 12.15 s of its 40.34 s first
+  pack byte deriving the 1,027 versions its push left unknown, `vcs_store.git_derive.ns`).
+- **Withdrawn** (main 01a20182's ruling, the revert after it): two failures. (1) A clone arriving mid-derivation ran the
+  shared derivation in slivers: the task behind and the fetch's own `derive_for_read` both runnable, `paced` stops a
+  turn where someone else waits, so each yielded to the other at every unit (main's git leg: 721,260 turns and 22.69 s
+  for 877 versions, against 338 turns and 12.15 s for 1,027 with nothing behind; the first pack byte 40.3 → 61.9 s).
+  (2) `vcs_http::daemon_edge::tests::a_ref_listing_after_a_push_waits_for_no_derivation_or_encoding` failed under
+  ThreadSanitizer (diag 9, run 45595905963): a listing after the push waited behind the derivation.
+- **Returned** (the commit after the revert's, main 01a20182's go): the task behind a push stops before its next turn
+  wherever a reader drives the repository (`derive_for_read` marks it read-driven while it runs; counted
+  `vcs_store.git_derive.behind_handed`), so the reader turns the kept derivation alone at full turns and keeps what was
+  derived; and, being no reader, the task behind turns a quantum at most (its ceiling the quantum), so whatever comes to
+  the shard meets it within one. Turns are counted by driver (`vcs_store.git_derive.read_turns`, `behind_turns`): a
+  listing never derives (a request derives only where it fetches), and TSan diag 9's listing failure was the old count
+  taking the task behind's turns for the listing's (4 before it, 9 after, where a store with nothing behind counts 0).
+- **Evidence.** `git_push::tests::a_fetch_arriving_mid_derivation_is_no_later_than_one_with_nothing_behind`: red with the
+  task behind turning to the ceiling and never handing over, 446 turns against 1 alone; green, 2 turns and 42.9 ms
+  against 1 and 47.3 ms, handed once. `vcs_http::daemon_edge::tests::a_ref_listing_during_a_derivation_behind_a_push_drives_none_of_it`:
+  red with one count of every derive turn (100 → 117 across the listing); green, a reader's turns 0 → 0 while the task
+  behind turned 364, the listing answered in 14.8 ms (its patience scaled by `test_lane::slowdown`).
+- **Whether any is due, from counts (2026-11-25, main 01a20182's sample).** A 3 s sample of git/git's clone waiting for
+  its first pack bytes found the encoding behind the push spending a third of its time in
+  `Repository::derivations_due` (309 of its 951 samples), which every derivation and encoding turn asks before it
+  begins one, and which walked every chain's versions to answer. It now looks at none: the repository counts the
+  versions it commits with no value of their own (`unvalued`, kept at `commit`'s one place versions are added; a
+  version's value is never set after), the memo holds derived sets for such versions alone, so derivations are due
+  while the memo holds fewer than that count. Red: `t_a614a_whether_derivations_are_due_is_answered_without_walking_the_versions`,
+  one ask after every version was derived looked at 9 of 9 versions (`StoreCounters::due_looked`); now 0, and due,
+  known and due again after `forget_derived` as before. The same sample's other third, the pace's I/O harvest on every
+  ask, awaits main's ruling on its period (A-783).
+
+### A-917 — A recorded version is applied a slice at a time, and `apply_recorded` is that run carried to its end (2026-11-25, w-svn for main 01a20182, goal 93's slicing piece 3; §4.16, A-760, A-910)
+
+- **Why.** An import's batch applies each recorded version to its green (`RecordedBatch::apply_slice`), a version in one
+  call of `Green::apply_recorded`: at a revision of 9,000 files that was one call of about 120 ms of a debug build's
+  shard (its effects made 14 ms, mapped files 15, effects applied 21, files set 63), the apply's longest slice 196 ms.
+  The call is linear in the version's files, so a larger revision holds its shard longer, without bound.
+- **The change.** `Green::begin_applying(inc, applied)` begins a run (`Applying`), or answers at once where
+  `apply_recorded` did (a green owing a push, an increment accepted already, a run not read); `Green::apply_step(run, inc,
+  applied, units)` takes it on by `units`: the entry's effects made a slice at a time (each slice's reads checked for a
+  text held by name alone with no bytes lent, `crate::unlent`), then the commit's preparation, then its effects applied,
+  its files removed and its files set a unit each (`Green::commit_begin`, `Green::commit_step`, `CommitRun`). One path:
+  `apply_recorded` is the run with no bound on its units, and `Green::commit`, every verdict's commit, is the commit's
+  run carried to its end. The server's batch takes units until its slice's budget is spent (no count: a unit's cost varies, a
+  file set against a file removed), carrying a version's run from one slice to the next.
+- **The contract.** Between a run's begin and its end no reader may read the green and nothing else may change it: its
+  histories hold the version's values before its head names the version. An import's batch keeps it (no session is
+  served while it imports, its landing turn held) and so does a recovery's replay (not served until rebuilt). A run
+  dropped before its end leaves the green part applied; its owner makes the green again from its chain, which holds the
+  version, as a kill between a batch's slices recovers today.
+- **The oracle.** `engine::applying_tests`: generated works in every dimension, submitted to a green, each committed
+  version replayed into one green whole and one a unit a step; after every version the two and the submitter read alike
+  (histories, recounted bytes, head, head identity). A counted test holds a version of 200 files to more steps than its
+  files; the 9,000-file import asserts its version took more than one call (`repository.import_batch.apply_steps`).
+- **Measured** (9,000 files, debug, load about 58): the apply's longest slice 196 ms before, 71 ms after.
+- **The three whole phases, cut (main's ruling (a) of 2026-11-25).** (1) The run takes units until its caller's slice is
+  spent, with no count of units, and the batch reads a version's named texts a copy slice a step before it begins it
+  (`InVersion::Reading`): 71 → 29-39 ms. (2) The run asks its owner to lend the texts it meets, a slice at a time
+  (`ApplyStep::Lend`, the slice made again once lent), so no walk of every effect learns them first: the named-texts
+  oracle replays a unit a step and asks for exactly what the walk names. (3) The commit's preparation is phases of
+  its own (`Prep`: each effect's sole run, its read checked, its mapped file made), and the batch's retention settle
+  and checkpoint take a slice apart from its last version's. By each slice's CPU time on its thread (wall time at load
+  30-60 measured the host as much): the apply's own longest slice 29-77 ms before the cuts, 7.3-7.7 ms after. The slice
+  of the retention and checkpoint alone is 0.3 ms, or up to 47 ms where the checkpoint's paced step runs to its ceiling
+  with no one waiting (A-579's design, ended within a quantum by a waiter's arrival).
+- **Still whole** (each linear in a version's files, about 4 ms of the 7 at 9,000): `Green::begin_applying`'s check that
+  every run the replay reads is read (`replay_reads`, `unread_among`), and the preparation's transitions (the runs'
+  places, `alone`, `named_files`, `commit_begin`'s node moves, links and changed set).
+- **Applied in the same change to** `crates/merge/src/engine.rs`, `engine/copy.rs`, `engine/applying_tests.rs`,
+  `crates/server/src/repository/push.rs`, `vcs_store/name_holds.rs` and the import's wide-revision test.
+
+### A-920 — An import revision's staging is taken a slice at a time (2026-11-25, w-svn for main 01a20182, goal 93's slicing 2b; on A-917's run machinery)
+
+- **Why.** A revision's staging (`svn_commit::staging::Staging::stage_in`) was three whole steps at 9,000 files on a debug
+  build, by each step's CPU time on its shard's thread: the record check 101-105 ms, the build 51-55 ms and the judge
+  step 262-265 ms, the longest step an import had left once A-917 cut the apply to 7 ms. The judge step was the work's
+  retention reservation, twice (29 ms each), its verdict (`Green::judge_named`, 57 ms: `compute` 40, `commit_reads` 16),
+  the verdict's commit into the batch's scratch member (`commit_judgment`, 110 ms), the records' apply (12.5 ms) and the
+  held tables (17 ms). Each is linear in the revision's files.
+- **The order** (main's ruling of 2026-11-25): the reservation once; the scratch commit on A-917's `commit_begin` and
+  `commit_step`; the record check; the judge, with the reservation as a walk over the ops; the build; the held tables and
+  the records' apply. Each lands alone with its step's CPU before and after.
+- **The contracts.** The scratch member is read by nothing until the batch lands (the batch holds it, the landing turn
+  keeps every other commit out), and a drop midway abandons the batch with its scratch member. The records are unchanged
+  under the held turn. The green is unchanged between a judge's begin and its verdict; the judge's one write (the
+  rejected cache, the hold) is its last step's.
+- **Piece 0, the reservation once.** `ImportBatch::stage` computed the work's reservation for its room check
+  (`reservation_of`), and `judge_staged` walked the same work at the same head again; the first result is passed
+  through, the scratch member unchanged between but for the texts lent it. The judge step 262-265 ms → 227-228 ms.
+- **Piece 1, the scratch commit.** The accepted verdict is committed into the scratch member on A-917's run machinery
+  (`Green::begin_committing`, `committing_step` over `Prep` and `commit_step`, without the replay-reads check, which
+  the verdict made), `ImportBatch::stage_begin` judging and `stage_step` committing a slice until the step's clock
+  passes its quantum, a unit at least; `stage` is the two carried to their end. Staging's steps
+  (`Staging::staged_in`, `staging_step`) each do what their slice holds: the judge, the commit's slices, then the
+  records' apply in the step the commit ends in where its slice is not spent, else in one of their own, so a revision
+  that fits a slice stages in one step. A step with no commit begun is refused, never "more". At 9,000 files the judge
+  step 227-228 ms → 89-92 ms (the reservation 29, the verdict 57 and the commit's first unit), the commit's steps
+  under the quantum but two whole parts, the preparation's turn from its sole runs (`named_files`, `alone`: 6.8 ms) and
+  the commit's end (`commit_finish` 6.6 ms with the batch's keep, 12.9-13.6 ms in all), and the records' step 29-30 ms;
+  the record check (101-105 ms) and the build (51-53 ms) unchanged. Oracle: over generated works, a verdict committed
+  a unit a step equals the verdict committed whole (`a_verdict_committed_a_unit_a_step_is_the_verdict_committed_whole`,
+  1,000 cases); the svn import tests unchanged. The contended-flush test's hog holds the shard's flush measured by
+  an import alone first, not 500 ms: every staging step waits a hold, and the first batch's 151 steps took it past its
+  patience (61 s at 150 ms; 3.5-5.3 s at a flush, its await 0.45-1.1 s against `F` 5.6-9.8 ms).
+  **1b, the commit's end** (12.7-13.6 ms at 9,000 files after 4c: `commit_finish` 6.6-7.0, then the batch's
+  `finish_staged` 6.7). `commit_finish` and `record_changes` are now phases of the commit run (`CommitPhase::Emptied`,
+  `Links`, `Changes`), a unit each: the metadata of each emptied path where nothing stands there; the links naming
+  each changed path that was a special, then joined to the changed paths; then each changed path recorded (its last
+  change, its earlier version's entry no longer the last, its bytes), its entry numbered as it is taken from the
+  ordered set, so the version's list is the one `numbered` made, kept once every path is (none for a version that
+  changed nothing). The commit's end step 12.7-13.6 ms → 6.2-6.4 ms (`finish_staged`'s `encoded_len`, 1c). Oracles:
+  the applying oracle's greens, whole and a unit a step, now compare their change index too (each version's entries,
+  each path's last change, their bytes); `changed_since_reports_every_dimension_as_changed_between_does` and
+  `changed_since_reads_the_span_alone_and_folds_with_the_histories` (merge's integration tests) fail where an earlier
+  entry stays marked last, which no lib test caught; a version's list never kept fails 33 lib tests.
+  **1c, the entry's measure.** What was left of the commit's end step (6.2-6.7 ms) was the batch measuring its chain
+  entry whole (`chain_entry::encoded_len` in `finish_staged`). `chain_entry::measuring` and `measure_step` take it a
+  unit a step: what the work declares indexed an op a unit, its names held by the measure itself
+  (`DeclaredBy<String>`; `Declared` is the same index borrowing the work's names, both built by one `declare`), then
+  each effect's bytes added an effect a unit, then the same trailers (`tail_bytes`). The batch's commit ends in
+  `committed` (outcome, the head's identity, the copies' versions back in the green's numbering) and the measure is a
+  phase of the pending work (`ImportBatch::measure_pending`). The commit's end step 6.2-6.7 ms → under 5 ms (2 runs,
+  load 38-82). Oracle: over generated works of every kind, renames and edits, every accepted verdict's entry measured a
+  unit a step is `encoded_len`'s, with a head identity and without, and some verdict records a splice, the effect whose
+  length reads what the work declares (`an_entry_measured_a_unit_a_step_is_the_entry_measured_whole`; a resumed index
+  that skips an op fails it, which the first generator, with no edits, did not).
+- **Piece 2, the record check.** Its 101-106 ms at 9,000 files were the index's plan of the revision's rows
+  (`Index::plan`, 96 ms: its builder's apply of each row 87, the rows' sort 3.9, the plan's finish 4.4), the fresh
+  texts (9 ms), the record's encoding (4 ms) and the stored filter (1.6 ms). The plan is taken a slice at a time:
+  `Index::plan_begin` sorts the rows and makes the new root, `plan_step` applies rows until the step's clock passes its
+  quantum, a row at least, its builder held between steps without the index (`Builder::detach`, `attach`) and refused
+  out of date where a revision was appended since the plan began; `plan` is the two carried to their end.
+  `Repository::check_begin` and `check_step` carry the rest of the check beside it, and staging's check
+  (`staging::checked_in`, `check_slice`) checks as far as each step's slice holds. The record check step 101-106 ms →
+  17 ms (the encoding, the fresh texts, the sort and the stored filter, whole), its rows' steps under the quantum but
+  the last, the plan's finish (4.4 ms). Oracles: over the naive-filesystem oracle's generated histories, and over
+  every revision of every dump `svnadmin` wrote, a record planned a row a step is the record planned whole, the plans
+  and the indexes after each alike (`a_record_planned_a_row_a_step_is_the_record_planned_whole`,
+  `every_revision_svnadmin_wrote_planned_a_row_a_step_is_the_revision_planned_whole`; a builder taken up without its
+  next node number fails both); a plan's step after an append is refused out of date.
+  **2b, the rest of the check** (17 ms at 9,000 files after pieces 1 to 5: the fresh texts 9.1 ms, the record's
+  encoding 4.0, the rows' sort 3.6, the stored filter 1.5). `Repository::check_begin` checks the head and the lock
+  entries alone; `check_step` takes the rest on in phases, a unit at least a step and stopping between phases where
+  the step is spent: the texts and property lists the rows name, a row a unit (into the ordered set `named_as` made,
+  so they are taken in its order); those the records do not hold taken from what the revision brought or passed as
+  stored, a name a unit, then the room checked; the stored texts filtered, a text a unit, and the plan begun; then the
+  plan's rows. The check step 17 ms → under 5 ms (the probe's floor); still whole, each in a step of its own, the
+  record's encoding (4.0 ms) and the rows' sort (3.6). Oracle: every dump `svnadmin` wrote imported with every check
+  taken a unit a step holds `full.dump`'s history and exports it byte for byte
+  (`every_dump_svnadmin_wrote_imports_alike_with_every_check_a_unit_a_step`; a resumed naming that skips a row
+  fails it).
+  **2c, the plan's two whole parts begin a step.** The plan's begin (`Index::plan_begin`: the rows sorted, the new
+  root made; 3.4 ms whole at 9,000 files, debug) ran in the step its stored filter's last text ended, and its finish
+  (the revision built and checked as `Index::plan` checks it; 4.4 ms, debug) in the step its last row was applied in,
+  each past that step's quantum: release probe 5's check steps reached 1,030 µs twice in 413, probe 6's 1,368 µs
+  (15 of 1,673 over 1 ms). Each is now the first unit of a step of its own: the stored filter leaves the plan to
+  begin next (`CheckPhase::PlanBegin`, begun only as a step's first unit), and the plan's last row ends its step, its
+  finish taken at the next. Each is still whole (3.4-4.4 ms a unit in debug at a 4 µs quantum); release probe 7 reads
+  them. No test observes which step a whole part runs in; the dump oracle with every check a unit a step holds the
+  history.
+  **2d, the plan a unit a step.** Release probe 7 (99 runs at 67db69be9): the check's only steps over 1 ms were 2c's
+  whole parts alone in their steps (5 steps, 1,013-1,122 µs, at a quantum of 4-16 µs). `Index::plan_begin` now checks
+  the transaction's name and makes the new root, nothing more. `Index::plan_step` takes the rest a unit at a time:
+  - each row checked, as `Index::plan` checks it;
+  - the rows put in path order with no sort of the whole (`RowOrder`): their sorted runs found a row a unit (a dump
+    lists a revision's paths in path order), then merged by a heap of the runs a row a unit, a path met twice refused
+    `Duplicate` where its two rows meet;
+  - the rows applied in that order;
+  - the revision's paths numbered a path a unit, each event checked against the paths numbered so far (which is
+    `check_plan`'s check, made as each is numbered);
+  - its maps' bytes summed a map a unit;
+  - the rows put in path order in place, a swap a unit, then the plan checked against the room.
+
+  Counter: `Planned::units`, the units a plan took, more than its rows. Oracles: the proptest of a record planned a row
+  a step against whole, the dump oracle, and `a_record_listed_out_of_path_order_plans_a_unit_a_step_as_whole` (rows out
+  of path order, and a path listed twice refused alike both ways). Planted: a merge that drops its second row fails the
+  commit drive's and the index's tests.
+- **Piece 3, the judge** (89-92 ms at 9,000 files after piece 1: the reservation's history walk 19.6 ms and changes
+  walk 10.9, `resolve` 11.6, `decide_units` 24.5, `Reached::of` 1.5, `position::verdict` 2.6, `commit_reads` 15.3),
+  in parts. **3a, the commit's reads.** `commit_reads` is the check the commit's own preparation makes a slice at a
+  time (`Prep::Sole`, `Prep::Reads`, A-917), which piece 1 left off since the judge had made it. The import's judge
+  (`Green::judge_named_reads_later`) leaves it to its commit: `Judged::reads_checked` says whether its judge made it,
+  `begin_committing` checks the reads where it did not (from `Prep::Reads` where `make_step` found the runs), and
+  `committing_step` answers `CommitStep::Lend` with the texts it met unlent, its slice undone, which the import batch
+  reads from the content plane and lends (`ImportBatch::lend_pending`, counted `repository.import_batch.commit_lent`;
+  a text asked for again once lent is refused, counted as a judge's second miss). The verdict is the same; only where
+  its check is made moves. The judge step 89-92 ms → 77 ms. Oracle: the named-texts history oracle commits every version
+  on a third green judged with its reads left to its commit, a unit a step, lending as asked: the same version and head
+  identity as the judging green, never a text asked for twice, a commit lent in the census
+  (`commits_lent`); and a server batch staging an append over a text its scratch member holds by name alone is lent
+  it once by its commit and makes the file (`a_staged_commit_is_lent_the_named_text_its_reads_meet`).
+  **3b, the reservation.** `Green::history_reservation` plus `changes_reservation` (30 ms whole, computed once since
+  piece 0) are walked a unit at a time (`engine::reserving`): `Green::begin_reserving` and `reserving_step` note each
+  op's path once in an owned map (its content ops, whether an op replaces it, whether the change index records it;
+  a work decoded from bytes is not taken to name a path once), then charge each path its history's and change
+  index's bytes (`superseded_bytes`, a special's node, its change bytes and the links naming a special); the copies'
+  and replaces' shares (`Green::reservation_shares`, whole, nothing for a work with neither) read versions and are
+  added once with the work moved into the scratch member's numbering. Each charge is a saturating sum of charges
+  that are never negative, so the order changes nothing. The import batch takes it as a phase of its own before the
+  judge (`ImportBatch::stage_begin` begins it; `stage_step` takes it on, then judges, `judge_reserved`). The judge
+  step 77 ms → 47 ms. Oracle: over generated works of every kind and renames, on the histories every earlier work
+  left, the reservation taken a unit a step equals the two whole, before each work is submitted and after
+  (`a_reservation_taken_a_unit_a_step_is_the_reservation_taken_whole`; a rename's source left uncharged, or a
+  special's node, fails it). Still whole: the shares, 0.86 ms at 9,000 files with no copy or replace (their scans
+  and the move into the member's numbering); `copy_entry_room` resolves the work whole where it copies.
+  **3c, the verdict.** The judge step's 47 ms after 3b were its verdict's compute: `resolve` 11.6 ms, `decide_units`
+  24.5 (the node-exclusive rule 11.1, the creates 9.4, the first unit's walk of the content 4.0), `Reached::of` 1.5,
+  `position::verdict` 2.6. `Green::compute` is now its steps carried to their end (`engine::computing`):
+  `begin_computing` answers at once what it answered before resolving anything; `computing_step` resolves the ops an
+  op a unit (`resolve_some`, then `Resolved::finish_resolving` and the copies' refusal), then decides the units a unit
+  at a time (`engine::deciding`: `decide_units` is seventeen phases over the resolution's maps, sets and lists, each
+  taken on from the key or the index after the last one decided, in the order the whole verdict pushes its units),
+  each step's unlent reads kept so that the verdict is refused naming the least of them, as the whole computation
+  refused it. A judge so (`Green::begin_judging`, `judging_step`, as `judge_named_reads_later`) is the rejected-result
+  cache's answer, the computation, then its one write, the verdict held or a conflict cached (`hold_unlent`), in its
+  last step. The import batch judges as a phase of its own (`ImportBatch::begin_judging_work`, `judge_step`, `judged`;
+  a refusal for unlent texts lent and judged again once, `judge_lent`). The judge's longest step 47 ms → 10-10.5 ms.
+  Still whole: the first unit (its walk of the content for edits that do not fit, run only when the unit is judged,
+  as A-658's again-judging needs), `Reached::of`, the verdict and the hold. Oracles: over generated works of every
+  kind and renames, each judged twice on two greens, whole and a unit a step, the same judgment every time and the
+  greens alike after each commit, a first judge of more than one op in more than one step
+  (`a_work_judged_a_unit_a_step_is_the_work_judged_whole`; a phase that keeps the last key of the one before fails
+  it); the named-texts history oracle's deferring green judges a unit a step; a rename of a file held by name alone,
+  unlent, refused `ContentUnread` naming its object whole and a unit a step, accepted once lent
+  (`a_judge_a_unit_a_step_is_refused_for_a_text_its_verdict_reads_unlent`; a step's unlent reads dropped fails it,
+  which no test caught before); and a server batch staging that rename lent `a`'s text once by its judge
+  (`a_staged_judge_is_lent_the_named_text_its_verdict_reads`).
+  **4b, the identity.** The work's identity, its record's BLAKE3 hash (`svn_commit::identity`), was 13.4 ms of the
+  build step whole; staging hashes it a slice a step (`staging::identified_in`, `hash_some`), each slice half the
+  step's quantum at the machine's measured BLAKE3 rate (`DaemonConfig::archive_slice_bytes_within`), until the step's
+  clock passes its quantum, a slice at least, before the build (`Staging::built_in`). The build step 25-27 ms →
+  13.6-13.8 ms (its rows, 12.3). Oracle: over records of up to 4 KiB, the empty one among them, in slices of 1 to 64
+  bytes, the identity hashed a slice a step is the identity whole, in as many steps as slices
+  (`a_records_identity_hashed_a_slice_a_step_is_its_identity_whole`).
+  **4c, the rows.** The build's walk of the revision's rows (12.3 ms of the 13.7-14.1 ms build step after 4b) is taken
+  a row a unit: `Building::begin` sizes the post-state, `Building::step` builds rows until the step's clock passes its
+  quantum, a row at least, and once every row is, finishes (what the revision restores and removes, the run ops moved
+  past the inline bytes, the increment); `build_unordered` is the three carried to their end. Between steps the build
+  holds its own state alone (`BuildState`, `Building::detach`, `attach`), each step lending it the records, the
+  scratch member and the checked revision again; it looked a path's row up in a map of borrowed rows, and now
+  searches the checked revision's rows, which are sorted by path and each path once (`migration::before`). The build
+  step 13.7-14.1 ms → under 5 ms (3 of 4 runs; the fourth under load 35-43). Still whole, in the build's last step:
+  the restores, the removals' ops and the runs. Oracle: the svn import tests, at a test quantum of a few
+  microseconds, build every golden dump's revisions a row about a step; a resumed build that skips a row fails four
+  of them.
+- **Piece 5, the records and the held tables** (29-31 ms at 9,000 files: the records' `apply` 13.0 ms, the held table
+  after with the released fold 12.3, the holding fold 5.8, the held table before 0.5), in parts. **5a, the held
+  tables.** The step that kept a revision applied the records and followed the batch's held table whole
+  (`Staging::recorded_in`); now `Staging::record_some` takes a `Recording` on in phases, each until the step's clock
+  passes its quantum, a unit at least, and stopping between phases where it is spent: the texts its rows let go
+  (`svn_texts::released_by`, a row a unit, before the records apply it), the records' apply (whole, 5b), the texts
+  its rows hold (`svn_texts::held_by`, a row a unit), then the held table followed a path a unit and the record kept.
+  Each walk gathers into an ordered map, so each path is kept once, its last row's, and the folds run in the order
+  `once_a_path` gave them; `released_before` and `held_after`, which a single commit takes whole, are the same rows'
+  walks. The records step 29-31 ms → 12.4 ms (the apply). Oracle: the svn import tests, whose shard quantum of a few
+  microseconds takes these walks a row a step over the golden dumps, hold the texts each batch lets go and keeps;
+  focused set 110 passed. Still whole: a row that adds or replaces a directory walks its tree in one unit.
+  **5a', the released fold** (main's order of 2026-11-25). The held table's fold looked a path up among the batch's
+  released texts by a scan of them (`released.iter().any`), so a batch removing N paths whose texts came from before
+  it cost N²: a revision removing 9,000 files took 246 ms of CPU over its fold's steps, its longest call 70 µs, once
+  its first import landed (`t_a920_a_revision_removing_thousands_of_files_imports_whole`). The released paths are now
+  a set beside the list (`Staging::released_paths`): 7.2-7.6 ms over the same steps, the longest call 10-28 µs.
+  **5b, the records' apply** (12.2-12.5 ms at 9,000 files after 1b: the index's commit of the planned revision 6.3,
+  the stored texts named 6.3). `Repository::apply_begin` checks the plan's revision, its lock entries and the room
+  again (`apply_checks`, which a recovery's replay shares) and keeps its property lists; `apply_step` names its stored
+  texts a text a unit, then commits its rows through `Index::commit_begin` and `commit_step` (its new paths a path a
+  unit, its node-revisions and maps, its events an event a unit), and in its last step adds the revision itself, its
+  lock entries, its properties and what the records hold; `apply` and `Index::commit_planned` are these carried to
+  their end. Until that last step the records and the index read as before the apply began: what a step adds is
+  reached only through the revision, and every read is at or below the youngest. The records step 12.2-12.5 ms →
+  under 5 ms (2 runs, load 33-48). Still whole: a recovery's replay of a revision, in its two stages
+  (`Repository::replay_step`: its rows, then its lists and stored texts). Its callers in the server's recovery drive
+  one stage a call with no budget of their own, so slicing it is a change to recovery's pacing, a piece of its own,
+  not the import's staging; it shares the apply's checks (`apply_checks`) and the index's commit. Oracles: over
+  generated histories and every revision of every dump `svnadmin` wrote, a revision committed a unit a step equals it
+  committed whole, and between every two of its steps every path at every revision reads as before the commit began
+  (`a_record_planned_a_row_a_step_is_the_record_planned_whole` and its golden twin; a youngest moved at the first unit
+  fails both); every dump imported with every check and apply a unit a step exports `full.dump` byte for byte (a
+  stored text dropped fails it). With it, the change index's rule stated on its own (main's order of 2026-11-25): after
+  every generated work, each changed path has exactly one entry marked last, at its last change
+  (`only_a_paths_newest_change_is_marked_last`; an earlier entry left marked last fails it, which no lib test caught).
+  **3d, the runs' places.** The import judge's last step (10.6 ms after 5b: the commit's begin 4.1, the hold 3.5,
+  `Reached::of` 1.5) began the verdict's commit with its preparation's first phase whole: the places of every named
+  run (`Post::run_places`, a map over 9,000 runs). They are now a phase of their own (`Prep::Places`), found a run a
+  unit (`Post::run_place`) until the step is spent, for every commit and apply that prepares so. The judge's last step
+  10.6 ms → 6.2-6.3 ms (2 runs, load 35-60). Still whole in it: the hold (the verdict, 2.6) and `Reached::of`.
+  Oracle: the named-texts history oracle's commits and applies prepare a unit a step; a resumed walk of the places that
+  skips a run fails it.
+  **3e, the preparation's turn.** The step a commit's preparation left its sole runs in (7.0-7.3 ms at 9,000 files)
+  named every file a run makes whole (`named_files`) and kept the files whose run makes no other (`alone`), each a
+  walk of every sole run. Each file's name and its run's count of files are now kept as the sole runs are found
+  (`whole_object`, shared with `named_files`), and the files kept are their own phase (`Prep::Alone`), a file a unit.
+  The step 7.0-7.3 ms → under 5 ms (2 runs, load 32-50). Oracle: the named-texts history oracle's deferring green, its
+  commits prepared a unit a step, makes as many files by copying as the judging green's whole commits
+  (`Green::mapped_files_made`, for every version not made in steps first); a resumed `Alone` that skips a file, which
+  moves no bytes differently and so passed every oracle before this count, fails it.
+  **3f, the judge's remainder** (5.9-6.2 ms after 3e: `Reached::of` 1.5, then the hold: `position::verdict` 1.5,
+  what the chain records of the effects again 0.5, the clones 0.07). What the units reach is a phase of the
+  computation (`ComputePhase::Reaching`), a unit a unit (`Reached::reach_unit`, which `Reached::of` is carried to its
+  end): each unit's windows, and what the chain records of its effects while no unit holds a window. The hold reuses
+  that list where the verdict was reached at the head with nothing since, its effects the ones reached, instead of
+  mapping them again. The judge's last step 5.9-6.2 ms → 2.7 ms (labelled debug run); the judge's longest is now its
+  first unit's walk (4.0). Oracles: the applying and named oracles' judges a unit a step; a hold that reuses the list
+  after the head moved fails three tests. A list kept after a window appears fails none: no reader takes a conflicted
+  verdict's list (`Computed::applied` answers none for it, the wire form writes the units, the hold reuses it only
+  for an accepted verdict).
+  **3g, the verdict's gathering.** In release the judge's last step was the only one past 84a's 1 ms loaded bar
+  (1.32-1.52 ms, labelled release probe on bcb1e4106; 2.7 ms debug), and in it `position::verdict`'s gathering of
+  every unit's effects and windows into one list was 2.26 of the hold's 2.34 ms (debug; `since` and `at_head` 6 and 1
+  µs with nothing since, the held verdict built in 53). The hold is now `Green::hold_begin` (the cache's and the
+  checkpoint's answers, the units brought to the head), `holding_step` (each unit's effects and windows gathered, a unit
+  at least a step) and `hold_end` (the verdict held, or a conflict cached: the judge's one write, in its last step);
+  `hold_computed` is the three carried to their end, and `Green::unlent_rule` applies a hold's unlent reads alike to
+  the whole and the sliced judge, which keeps every step's. The judge's last step 2.7 ms → under 1 ms (debug, 2 runs,
+  load 22-26). Oracle: the applying and named oracles judge a unit a step; a resumed gathering that drops a unit fails
+  two of them.
+  **3h, the judge's release of its resolution.** After 3g one release step was still past the bar: the judge's third
+  step, 1,107 µs (labelled release probe on 02602af52, run 2; run 1's steps all filled a learned quantum near 0.73
+  ms). It was no work but a drop: the resolution and the decision's sets let go whole as the decision ended (9,000
+  paths with their ops, and the node-exclusive rule's 9,000 judged paths), 1.53 ms debug. They are now let go a unit
+  at a time before the reach begins (`Resolved::release_one`, its copies' resolution last; `Deciding::release_one`),
+  until the step is spent. In debug the judge's third step over 1 ms is gone (2 runs, load 22-32): its steps past 1
+  ms are its first unit (3.9) and its second (1.1-1.2, 0.33 ms in release).
+  **3i, the gathered lists sized once.** Release probe 5 (99 runs on 352866fca with each part timed, load 38-56) put
+  554 steps of every label over 1 ms. Two causes. First, the learned quantum itself was about 1.05 ms, which A-928
+  holds to half the bar. Second, the judge's gathering ran a median 0.27 ms past it (gather the largest part in 93 of
+  172 judge steps over 1 ms, median 1,320 µs): the list a held verdict gathers its units' effects into, and the one the
+  reach maps them into, grew as they were gathered, so the unit that crossed a doubling copied the whole list. Both are
+  now sized once at every unit's effects (`Green::hold_begin`, the decision's end in `computing.rs`). The hold's end is
+  40 µs median, 100 µs at most. Still past a quantum: the judge's first unit (`Green::decide_first`, every content
+  path's fit to its base walked whole; 557 µs median, past 1 ms in 39 steps), next.
+  **3j, the judge's first unit.** The first unit (`Green::decide_first`: the work's invalid operations and every
+  content path whose ops do not fit what they edit at its base, A-669's links naming the files it removes its
+  footprint) was one unit, whole, so its step walked every content path with a base-length lookup each. It is now
+  judged over steps. Its first asks whether it is judged at all (`position::Units::judges`, the peek `Units::unit`
+  decides by), so a unit taken as reached costs nothing, and finds the paths the work removes itself, which the
+  cleared phase then reuses. Each content path's fit is then a unit of the walk (`Green::content_fits`), the unfit
+  kept in the decision, and the unit is pushed whole when the walk ends, so the units are the same however it is
+  sliced. Oracle: `a_works_first_unit_walked_a_content_path_a_step_is_its_first_unit_decided_whole` decides a work
+  with fitting and unfitting writes whole and a unit a step. A walk that drops the path a step ends on fails it, and
+  no other test.
+  **3k, a unit's effects an effect at a time.** With each step's quantum printed (a debug probe at 4e048d71d, where the
+  test daemon's quantum is 4 µs, so every step is one unit), the gathering's one long step was one unit, 1,058 µs:
+  a unit can hold most of a work's effects (its copies' is one unit whole), and the hold moved them in one extend
+  and the reach mapped them in one go (probe 5's reach: 592 µs median, 978 at most). Both now walk a unit's effects
+  an effect a unit (`Holding::gathering`, `Reaching::effect_at`), a unit's windows taken as it is begun. Oracles: the
+  applying and named oracles' judges a unit a step fail when the gathering drops the effect a step ends on. A reach
+  that dropped it failed no test, so `a_verdict_reached_an_effect_a_step_records_what_the_verdict_reached_whole_does`
+  now compares what the chain records of a work computed whole and a unit a step: red with that drop (none against
+  five), green without.
+  **3l, one flat list a verdict.** With the gathering an effect a step (3k), its one long step was a single free. A
+  debug probe timing each operation of a gather step (at 4e048d71d, load ~50) read `judge 1219 us q 3 [g_swap 1204]`,
+  and 1,397 µs with `g_swap` 1,380 before: `g_swap` dropped the drained list of the unit before, of capacity at most 4,
+  since the work's 18,001 units hold 0 or 1 effect each. About 9,000 such lists were freed a unit at a time, and the
+  free that emptied the system allocator's region cost 1.2 ms of thread CPU wherever it landed. Release probe 6 (99
+  runs at ad01a4a61 with each step's quantum, load 66-88): the judge's only steps over 1 ms, one a run, are the
+  gathering's, 1,046-2,136 µs (median 1,271), many at a quantum of 4-77 µs, so each is one unit. A verdict's units are
+  now flat (`position::Verdict`): every unit's effects, windows and placements in three lists in unit order, each unit
+  its ends in them, written by its verdict function through a `position::UnitSink`. A unit allocates nothing of its
+  own. The hold takes the lists whole (`Green::hold_end`, the gathering gone), the reach maps them an item a step, and
+  a verdict judged again at a later head moves each standing unit's parts across in order. The wire form's bytes are
+  unchanged (`put_unit` writes each unit from its ranges, `units_from` builds the lists; nothing persists it, since it
+  rides a sealed work to its owner in memory), so its golden test is the proof. Counter: `Green::unit_effect_lists`,
+  the effect lists units allocated of their own, red first at 10 for a work of five effects computed whole and a unit
+  a step, 0 after (`a_verdicts_units_allocate_no_effect_list_of_their_own`). Planted: a standing unit that moves one
+  effect too few fails three position oracles.
+  **3m, the commit's beginning a part a step, its paths ordered with no tree.** Release probe 7 (99 runs at 67db69be9,
+  load 17-40, quanta mostly 2-5 µs): the judge's steps were all under 1 ms (at most 664 µs), and the only steps over it
+  were the check's whole parts (5 steps, 1,013-1,122 µs; 2c) and one commit step a run (97 steps, 1,120-1,864 µs, at a
+  quantum of 2-3 µs, so one unit each). A debug pass timing each commit unit named it: the preparation's last mapped
+  file, then in the same step `move_whole_runs` (107-110 µs over 9,000 runs) and `commit_begin` (`make_mapped` again
+  117, `node_moves` 37-51, `copy_link_effects` 25, `commit_copies` 39-51, and the changed-path set 730-778: 9,000
+  String clones into a tree, its nodes then freed as the commit's changes took them). The preparation now ends there,
+  and the whole runs are moved a run a unit (`Prep::Moving`). The beginning is its own phase (`Prep::Beginning`):
+  - each mapped file made a file a unit;
+  - the node moves, the copied trees' links and the copies each a whole part, run only as a step's first unit;
+  - the effects' paths put in order with no tree (`PathOrder`): their sorted runs found an effect a unit, then merged
+    by a heap of the runs a path a unit, each distinct path ranked;
+  - the commit's paths (`ChangedPaths`) are those ranks, each String made as its effect is applied, the one its change
+    entry keeps; the links and the changes walk them, the copies' paths and the links found by cursor, with no tree and
+    no clone of a path a unit (the links' walk had cloned each).
+
+  Counters: `Green::commit_tree_paths` (changed paths a commit put in a tree of its own), red first at 5 for a work of
+  five distinct paths, 0 after; a copy's paths still come as `commit_copies`' set and count there. And
+  `Green::commit_paths_made`, one a distinct path, so each String is made once
+  (`a_commits_changed_paths_are_ordered_without_a_tree_each_made_once`). Planted: a merge that never ranks its second
+  path fails fourteen oracles (position, copy, branch, fold, node-exclusive and replaced-node).
+  **3n, a work's named texts in one buffer.** Release probe 8 (198 runs at f930fe857, ambient and with 12 burners):
+  the commit's steps were the only ones over 1 ms, 71 of 202 ambient (1,012-1,473 µs) and 92 of 313 with burners,
+  one a run, each at a quantum of 4-10 µs, so each one unit. Debug passes named it:
+  - a Set unit, at a different file each run (the 2,096th, 2,579th, 3,550th), with no arena growing in it;
+  - all of it system time (`getrusage`: 947 of 959 µs, 1,226 of 1,237; one minor fault), so the allocator returning a
+    region to the kernel;
+  - for a file named for its run's object, `set_file` let go the run's own buffer, moved into the file's bytes: 9,000
+    frees of about 1 KiB, one a unit, and the free that emptied the region cost about 1 ms, whichever unit met it.
+    With those buffers kept instead of freed (a probe), the longest commit step was 364-410 µs in 3 of 3 runs.
+
+  A work's named runs are now read into one buffer (`named::Read`): each run takes its place as its first byte is read,
+  after the run before it (a read step finishes the first unread run before it begins the next), and the buffer's room
+  is reserved once at every run's total, its pages made only as bytes are read, so a run a replay leaves unread costs
+  none. A push's runs taken out of its inline bytes go into one buffer too (`push.rs`). A whole file named for its
+  run's object is given no bytes (`move_whole_runs`); any other takes a copy of its run's bytes, which it keeps. A held
+  verdict's copy of the runs is one buffer's copy (`Read::copied`), not a buffer each. Counter:
+  `Green::named_buffers_freed`, the byte buffers commits let go for named files, red at 8 for a work of eight named
+  texts with each given a copy, 0 now (`a_works_named_texts_commit_with_no_buffer_of_their_own_let_go`). The one free
+  left a work, of its one buffer, is measured by `crates/merge/examples/text_frees.rs` (a buffer each against one
+  buffer, every round printed; macOS debug: the longest single free of a buffer each median 8-37 µs, most 168-407 µs;
+  the one buffer's 0-1 µs; release on macOS and Linux is main's to run).
+- **Piece 4, the build** (51-55 ms at 9,000 files: `OpsDoc::canonicalize` 27.2 ms, the record's identity hash 13.4,
+  the rows 12.3, the rest 2), in parts by size. **4a, the canonical order.** Nothing of an import's increment but its
+  document's order depends on `canonicalize`, so its build leaves it unordered (`Building::build_unordered`; `build`
+  is it plus `canonicalize`, as every other commit takes it) and the staging puts it in order a slice a step
+  (`staging::canonical_in`, inside `readied_in` with the named texts' reads), driving A-752's paced canonicalize, owned
+  (`OpsDoc::canonicalized`), a `Pace` turn to each step's quantum. The build step 51-55 ms → 26-27 ms. Oracle: over
+  generated documents of every op kind with hard links, declared in random order, the document canonicalized a unit
+  a turn encodes as the one canonicalized whole, in more than one turn wherever it has more than one op
+  (`a_document_canonicalized_a_unit_a_turn_is_the_document_canonicalized_whole`).
+- **Piece 6, the landing** (main's ruling of 2026-11-26: the import's landing is A-920's own). A runtime probe printing
+  every poll over 20 ms with its task's spawn site named the wide import's longest polls outside its staging steps
+  (debug, t_c2c at 9,000 files): the landing's entry, `Staging::record_landed`, 75 ms in one synchronous section, and
+  one poll of its versions' apply, 40 ms (the inline checkpoint's begin, the checkpoint's own piece, A-869). The entry's
+  parts: `unpin_texts` 14.3 ms over 9,000 texts, the scratch member's retire 16.9, then the append's increment encoding
+  3.4, its hold in the content store 23.6, its chain entry's encoding 12.5, and the register's op 8.5 (publish and
+  record). **6a, the unpin and the release.** The texts are unpinned a text a unit (`staging::unpin_some`), still
+  before the entry (a kill after the entry never reaches the tail; a kill between slices leaves texts unpinned whose
+  changeset is durable), and the scratch member is retired before the append, its release stepped a unit at a time
+  (`Greens::retire_preview_begun`, `staging::released_some`); the batch's commit and abandon then retire nothing more.
+  Counters: `LANDING_UNPIN_SLICES` and `LANDING_RELEASE_STEPS`, each more than two a wide landing in `t_c2c`; red with
+  both run whole (one slice each).
+  **6b, the append made ready before the register's op.** Each of the batch's versions is made ready by the landing a
+  unit a step (`Staging::prepared`, `push::Prepared`), at the version it takes after the green's head then: its
+  increment encoded (`Increment::encode_step`: its ops document a piece a unit, `OpsDoc::encode_piece`, its length
+  filled in after; its inline bytes a copy slice a unit; each evidence reference and named run a unit), held where its
+  chain entry names it (`merge_service::IncrementHold`: the encoding's chunks hashed a chunk a unit, the green
+  object's stage opened, each chunk copied in by `stage_lent_piece`, the stage completed; `hold_increment`'s identity,
+  charges and refusals), and its entry encoded (`chain_entry::encode_step`: the entry measured first a unit at a time,
+  `Measuring`, so its buffer is reserved once at its exact length, then an effect a unit). `append_versions` then
+  takes the versions made ready and does the register's one op alone (`publish_held_increments`, `record_all`); a
+  head moved since, a version not made ready, or any refusal before the op gives every hold back
+  (`push::release_prepared`). The wide tests print their longest poll's task (`registry::Pulse::longest_polling`, the
+  polling word copied only as a poll sets a new longest): after 6b it is the checkpoint task (`merge_service.rs:359`,
+  236-344 ms debug), the checkpoint's own piece (A-869, A-579). Oracles: an entry and an increment encoded a unit a
+  step are the ones encoded whole (`an_entry_encoded_a_unit_a_step_is_the_entry_encoded_whole`,
+  `an_increment_encoded_a_unit_a_step_is_the_increment_encoded_whole`), and the batch's commit tests through the same
+  preparation run whole (`staging::prepared_whole`). Counter: `LANDING_PREPARE_STEPS`, more than two a wide landing;
+  red with the preparation run whole (one step). `a_shards_longest_poll_names_its_task` (`slates-rt`): red with the
+  longest poll's task never recorded.
+- **Piece 7, the import's turn** (main's ruling of 2026-11-26: a turn's units, t1 then t2). The history task's longest
+  polls after 6b (debug, 9,000 files) were a turn's units: its parse, a copy slice of 68 KB of the dump a call, 3.9-5.3
+  ms each, since a dump's parse costs far more than its bytes' copy; and its close, `Importer::close_revision`'s
+  `revision_of` whole, 20.4 ms. **7a, an event a unit.** `Importer::import_within` stops after any whole event once the
+  caller's `spent` says its slice is spent, at least one event a call, and answers `Importing::NeedMore` with the bytes
+  done with and none more needed; `Importer::import` is it never spent. The import's `unit` passes its turn's deadline,
+  so a turn is units of events until its copy slice of time is spent. Counter: `vcs_store.svn_import.pauses`
+  (`svn_import::IMPORT_PAUSES`), more than two a wide revision in `t_c2c`; red at 0 with the call taking its whole
+  buffer. The landing's own step, `Staging::land`, is split into its parts (`recorded`, `let_go`,
+  `prepared_if_landed`, `applied`), each await-bearing part a helper, the order unchanged. The wide tests now print
+  their history's longest poll by the wall and by its thread's CPU (`cpu_timed`, `registry::calling_thread_cpu`
+  around each poll; main's order after probe 9, whose release longest steps of 22-98 ms were wall clock on loaded,
+  time-shared shard threads): in debug, after 7a, 27.3, 30.2 and 30.1 ms by the wall against 27.3, 27.0 and 29.6 ms
+  of CPU (add, copy, move), so held work, not a paused thread.
+  **7b, the close a unit a step.** A revision's close (`Repository::close_begin`, `close_step`, `records::Closing`)
+  makes its rows a path a unit, names their contents a row a unit, takes each named content the repository does not
+  hold out of the transaction a name a unit (a set, where a list's search made it quadratic), then names stored each
+  text the transaction set that the rows name, a row a unit. It stops between units once the caller's `spent` says so,
+  at least one unit a step. The importer keeps a stopped close (`Importer::closing`) and steps it first at its next
+  call, which answers `NeedMore` with none of the buffer done with and none more needed until the record is handed
+  over. `Importer::import`, never spent, closes whole in its call as before. Oracle:
+  `every_dump_svnadmin_wrote_imports_alike_with_every_close_a_unit_a_step` (golden: every close a unit a step,
+  `records::CLOSE_A_UNIT_A_STEP`; each dump holds the history `full.dump` makes closed whole and exports as `full.dump`
+  byte for byte). Planted bugs: a stop that drops the next path's row, and a stop that skips a row's stored text, each
+  red. Counter: `vcs_store.svn_import.close_steps` (`svn_import::IMPORT_CLOSE_STEPS`), more than two in `t_c2c`; red at
+  0 with the close whole. After 7b, every one of `t_c2c`'s turns is under 6 ms (debug), but its history's longest poll
+  is still 29-30 ms of thread CPU. It is the landing (`land_owed`), not a turn. A probe of every state borrow over 3 ms
+  (debug, kept in `~/.local/state/w-svn/logs/t2-probe-sites-kept.log`) named:
+  - `svn_commit::stage_texts`'s storing and hand-over (`storing_of`, `hand_over`), 14.2 ms;
+  - three paced steps past their deadline (`staging::until_done`), 10.7, 8.2 and 4.6 ms;
+  - `record_landed`, the register's op, 9.1 ms;
+  - the tail's end (`checkpoint_green_in_turns` and `fold_to_readers`), 7.4 ms;
+  - `apply_slice`, 4.5 ms;
+  - `retire_begun`, 4.5 ms;
+  - a staging step, 4.3 ms;
+  - the landing's text release, 4.2 ms;
+  - the checkpoint's turns, 5.0 and 3.9 ms.
+  The longest poll runs several of these with no yield between them. Owed: their release sizes (main's probe 10).
+  **Release probe 10** (main, at 9a8ab7387, after 7a and 7b; 99 runs of each wide test at load 21-31, then 99 with 12
+  burners at load 27-44, all rc 0; record `~/.local/state/main-01a20182/rounds/svn-probe10/summary.txt`). The longest
+  step's p50, p90 and p99 in ms, ambient then with burners, with probe 9's ambient figures in brackets:
+  - add: 3.04, 3.18, 3.31, then 2.96, 3.09, 3.36 [23.0, 72.2, 97.4];
+  - copy: 3.12, 3.57, 4.04, then 3.13, 3.84, 4.19 [23.6, 54.7, 85.7];
+  - move: 5.34, 6.45, 7.50, then 5.30, 5.85, 7.75 [39.2, 84.2, 97.3].
+  The history's thread CPU equals its wall time, and the burners leave it where it was: held work, not a preempted
+  thread. Every run of every test is still past 1 ms. Add's and copy's longest step is the history's (the landing's
+  sections, 3.0-4.2 ms of CPU). Move's is the checkpoint task's (`merge_service.rs:374`, 5.3-7.8 ms), so
+  `CheckpointHold::begin`'s build and encode is past the bar in release for a tree of copies and a move (main's next
+  order: a file a unit inside the hold).
+  **7c, each of the landing's sections a step of its own** (main's order after probe 10). A debug probe of every state
+  borrow over 300 µs inside each long poll named two chains: the storing's begin (`stage_texts`: `storing_of` and
+  `hand_over`, 15.4 ms) ran on into the carried texts (`texts_carried`, 14.3 ms, outside any borrow) in one poll of
+  31 ms, and each paced loop's last slice ran on into the section after it. Now `svn_commit::section_yield` yields,
+  counted, after the storing begins and before the carried texts, and `until_done` yields after its last slice. Three
+  paced loops ran units past their deadline. Each now stops at it:
+  - The preparation's hold hashed a content chunk a unit, up to 1 MiB (10.4 ms of one step, debug). It now hashes a
+    copy slice a unit (`IncrementHold::chunk_hasher`, `merge_origin::inputs_extent_hashed`). Oracle:
+    `an_increment_held_a_slice_a_unit_names_the_inputs_held_whole`, the same inputs as `hold_increment`. Since main's
+    finding of 2026-11-26, the hold takes its slice as an argument (`IncrementHold::unit`; the preparation passes
+    `copy_slice_bytes`), and the test passes a quarter chunk and asserts the exact count it makes, 15. Before, the
+    test read the shard's live copy slice: a loaded shard's slice is a chunk or more, so it took 8 units against
+    `> 8`, in w-hg's focused set at load 50-60. Red at 8 with a chunk's slice. The model is
+    `vcs_store/named_objects.rs`'s `read_step(&objects, slice)`.
+  - The chain entry's encoding hashed the whole entry in its last unit (4.7 ms, debug). It now hashes what each unit
+    writes (`chain_entry::Encoding::digest`). Oracle: `an_entry_encoded_a_unit_a_step_is_the_entry_encoded_whole`,
+    unchanged.
+  - The tail's first text release applied the greens' 9,000 pending name holds at one free decision (7.8 ms, debug).
+    `name_holds::apply_some` now applies them a hold a unit before the release, every take before any give, putting
+    those left first in line (`Greens::put_back_name_holds`), so a free decision between steps applies the rest whole
+    as before. Oracle: `a_drain_applied_a_hold_a_step_leaves_the_holders_applied_whole_leaves` (a drain that gives a
+    text back and takes it again: the same holders a hold a step as whole). Planted bug, red: the holds applied in
+    order, which frees the text before its take.
+  Counters, each more than two in `t_c2c`: `repository.svn_commit.landing_section_yields` and
+  `merge.name_hold.apply_steps`; red at 0 before. After 7c (debug), add's longest poll is 14.4 ms, its largest single
+  section (the storing's begin), where it had been 31 ms. In copy and move every long poll is one section. What is
+  left, each one section (debug, the probe's largest):
+  - a staging step (`staging::within_records`, its check, build, reads or judge), 29-30 ms for copy and move;
+  - the tail's end (checkpoint begun, `fold_to_readers`), 13-21 ms;
+  - the storing's begin, 14-19 ms;
+  - `texts_carried`, 14-19 ms;
+  - `record_landed`'s register op, 9.7-16 ms;
+  - `apply_slice`, `retire_begun` and the text release, 4-5 ms each.
+  These are to be sized in release next (main's order: each section left judged against the bar).
+- **Piece 8, the checkpoint's build a unit at a time** (main's order after probe 10: move's longest step, 5.3-7.8 ms in
+  release, was the checkpoint task's). A debug probe of `CheckpointHold::begin` on the move test read the green's
+  second checkpoint at 52.5 ms of one turn, nearly all of it the build (`Green::checkpoint`), 48.3 ms of that its two
+  copied trees' 18,002 keys. 21.8 ms went to gathering them: `every_key` walked every key of the green once a tree,
+  keeping those inside it. The rest was reading each key at the checkpoint's version. The encode was 1.0 ms.
+  **8a.** `every_key` now walks each map from the tree's root alone: a descent of each trie (`Dim::prefix`,
+  `Files::keys_with_prefix`, `Xattrs::iter_tree`) and a range of each history, with the same keys in the same order.
+  The build is `Green::checkpoint_begin` and `checkpoint_unit` (`engine::CheckpointBuild`), and `Green::checkpoint`
+  runs its units to their end:
+  - each copied tree's keys gathered, a tree a unit;
+  - each key read at the checkpoint's version, a key a unit (`copied_key`);
+  - then the rest made whole: the changed keys, the increments, the copies' records and the sum, the copied keys left
+    out of the changed ones, canonical.
+  Between units the green may take versions past the checkpoint's, which change nothing it reads. A fold past it or a
+  push owed ends it, unavailable. `CheckpointHold` builds it this way (`Making`), then encodes it in a unit of its own
+  before hashing. A gathering, the rest and the encoding each begin a step, never end one past its quantum. A copied key
+  is its own pace kind (`CHECKPOINT_KEY`). Oracles:
+  - `every_key_walks_its_tree_alone_and_finds_what_a_whole_walk_finds`: the keys a walk of every key finds, beside a
+    sibling `trunk-x` whose name begins with the trunk's. Planted bug, red: the in-tree filter dropped from the files.
+  - `a_checkpoint_built_a_unit_at_a_time_across_later_versions_is_the_one_built_whole`: versions accepted part-way, a
+    file made and a copied file unlinked inside the copy. Planted bug, red: a key read at the head, not the
+    checkpoint's version.
+  Counter: `merge.checkpoint.build_units`, more than two in the move test (18,006 in debug). After 8a the move test's
+  longest step is the history's (a staging step, 30-33 ms in debug), not the checkpoint task's (54 ms before). With the
+  import's own longest poll at 14.9 ms, the add test's longest step is now the daemon's shard start
+  (`daemon.rs:1274`'s `start_shard`, its sixth poll, 32.6 ms in debug), outside the import.
+  **Release probe 11** (main, at bdfcb33ff with 7c and 8a; 99 runs at load 43-58, then 99 with 12 burners at load
+  55-64, all rc 0; `~/.local/state/main-01a20182/rounds/svn-probe11/summary.txt`). The longest step's p50, p90 and p99
+  in ms, quiet then loaded:
+  - add: 1.59, 1.72, 2.31, then 1.60, 1.83, 2.09;
+  - copy: 2.87, 3.40, 4.11, then 2.83, 3.28, 4.02;
+  - move: 3.55, 4.16, 5.24, then 3.49, 4.11, 6.07.
+  The history's thread CPU is within 1-3% of its wall time. The longest step is almost always the history's own poll,
+  no longer the checkpoint task's on move.
+- **Piece 9, the staging's units on a copy and a move** (main's order after 8a: name the 29-33 ms staging step first).
+  Measured before any change (debug): on copy and on move it was the recording phase, `Recording::walk`'s row a unit.
+  An added or replaced directory's row (`svn_texts::held_by`) and a deleted or replaced one's (`released_by`) ran
+  `files_at` over the whole tree beneath it, 9,000 files in one unit: `After(0)` 21.6-30.6 ms, the move's `Before(1)`
+  21.4 ms. Move also had a build unit of 20.2 ms and commit steps of 4.9-12.1 ms, named next, before any change.
+  **9a, the walk a node a unit.** `svn_texts::FilesWalk` (`tree`, `file`) visits a node a unit: a file's text found, or
+  a directory's children put next in byte order. `files_at` and `file_at` run it to its end, and `held_walk` and
+  `released_walk` give a row's walk. The recording keeps a row's walk left part-way (`Recording::walking`) and takes it
+  up where it stopped. A directory's listing is still one unit, its children named at once by `Index::children`.
+  - Oracle: `a_moves_recording_walked_a_node_a_step_finds_the_texts_the_whole_walk_finds`. A move's rows walked a
+    node a step (`staging::walked_a_unit_a_step`) let go and hold the texts the whole walks do (`released_before`,
+    `held_after`), by path. Planted bug, red: a stop that ends its row.
+  - Gauge: `repository.svn_commit.recording_walk_most_files`, the most files one unit found, at most one in the copy
+    and move tests; red at 9,000 with a row a unit. Counter: `repository.svn_commit.recording_walk_units`.
+  - After 9a (debug), the copy test's longest step is 14.2 ms (30-33 before) and the move test's 23.4 ms, now its
+    build unit.
+  **9b, a deleted tree in the build a path a unit.** Named before the change (debug, the move test): the 20.2 ms build
+  unit was revision 3's last step. The `/trunk` Delete row (`Building::remove`, 13.7-14.4 ms) listed the green's
+  9,001 paths beneath it into `gone`; `engine.beneath` alone was 2.2 ms of that. Then, in the same unit, `finish`
+  made an Unlink or Rmdir op for each, 6.5-6.6 ms. Now a Delete row (`Building::remove_begin`) notes its own path and
+  lists the tree beneath, a unit, then notes it gone a path a unit (`Removing`, `gone_beneath_one`), the row ending
+  once its last path is. `Building::ends_some` then takes the restores and each gone path's op a unit each, before
+  `finish`'s tail. A replacement without history still notes its tree whole, since it remakes the node in the same
+  row (`replace`).
+  - Gauge: `repository.svn_commit.build_most_gone_a_unit`, the most gone paths one unit noted or made ops of. It is 1
+    in the move test, and 9,001 red with a Delete row noted whole.
+  - Oracle: `a_moves_build_a_unit_a_step_makes_the_green_its_build_whole_makes`. A move imported with every build
+    step spent after each unit, and with every build whole (`staging::BUILD_SPENT`), makes the same green, head and
+    identity. Planted bug, red: a step that stops inside a tree drops the rest (the import is refused).
+  - Move's commit steps were measured on revision 3 (`ImportBatch::stage_step`): reserve 12.3 ms in one call, judge
+    6.0 and 4.8, a committing step 8.3. They are inside `slates-merge`, to be named there next.
+  - Named inside `slates-merge` (debug, revision 3), kept on file until a release read says which leads:
+    - the reserve's `Green::copy_entry_room`, 11.6-11.8 ms: the whole increment resolved and its `copy_fixes` taken
+      in one call;
+    - the judge's `Resolved::finish_resolving`, 5.8 ms, and one `decide_some` unit, 4.9 ms;
+    - the commit's `Prep::Beginning` unit, 7.7-7.9 ms, twice.
+  **The phase tag** (main's order after release probe 12, where 9a moved copy's p50 by 4-7% and move's not at all, so
+  release's longest unit is not debug's). `svn_import::phase` is test support: each step of the import's history tags
+  its phase as it begins (`phase::tag`), as follows:
+  - `parse`, `owed`;
+  - `storing`, `storing.carried`;
+  - `stage.check`, `.identify`, `.build`, `.ready`, `.canonical`, `.bringing`, `.judge`, `.reserving`, `.judging`,
+    `.measuring`, `.committing`, `.recording`;
+  - `landing.place`, `.changeset`, `.unpin`, `.release`, `.prepare`, `.record`, `.apply`, `.identity`, `.tail_end`,
+    `.follow`, `.holds`, `.give_back`, `.purge`.
+
+  The history's poll timer (`cpu_timed`) charges each poll's time to the phases set in it, in order, by the wall and
+  by the thread's CPU. Each poll resumes in the phase its last one ended in, so the checkpoint task's polls on the same
+  thread are not the history's. The wide tests print the longest poll's spans:
+  `PHASES <test> wall_ns=<n> cpu_ns=<n> spans=<tag>:<wall_ns>:<cpu_ns>,...`. In debug: add's and copy's longest poll
+  was `storing.carried` (13.2 and 18.2 ms) and then `stage.bringing` (1.2 ms) in the same poll; move's was
+  `landing.tail_end` (21.7 ms) between brief `landing.identity` and `landing.follow` spans.
+  **Release probe 13** (main, at 932a0aa92 with the tag; the quiet half, 99 runs each, all rc 0; every leader's CPU
+  within 1% of its wall):
+  - add: led by `storing.carried` in 94 of 99 runs, its span p50 1.27 and p90 1.41 ms;
+  - copy: led by `landing.release` in 92 runs, 2.69 and 3.00 ms;
+  - move: led by `landing.tail_end` in 98 runs, 3.32 and 4.36 ms, at most 14.2 ms.
+  Main's order: slice all three, biggest first.
+- **Piece 11, the leaders of release probe 13.** **11a, the landing's fold a unit a step.** Named before the change
+  (debug, the move test): `landing.tail_end` was `fold_to_readers`, nearly all of it `Green::fold_history_before`
+  (7.5 ms folding nothing at floor 1, 23.4 ms releasing 9.3 MB at floor 3). Its parts:
+  - gathering the 9,001-9,003 paths the change index names: 0.7-1.8 ms;
+  - moving the versions passed below the change index's floor: 6.5 ms;
+  - folding the content histories: 4.0-14.6 ms;
+  - folding the other dimensions: 2.4-2.9 ms.
+  The count, `batch_landed`, the checkpoint's begin and the retention's settle were 1-16 µs each. Now the fold is held
+  in the green (`Green::folding`, `engine::Folding`). `Green::fold_begin` finishes any fold under way, raises the
+  floor at once (every read at or above it answers alike, folded or not) and begins. `Green::fold_some` then takes it
+  a unit at a time:
+  - each change-index entry's path gathered;
+  - the copies' kept fixes let go;
+  - each passed version's entry moved below the floor;
+  - each path's content history folded, each dropped value let go, each path left alone named whole;
+  - each path's other histories folded.
+  `fold_history_before` is that run to its end, and the old whole fold (`fold_paths_before`) is kept, test-only, as
+  the oracle it is held to. The landing's tail begins the fold (`svn_commit::fold_to_readers_begin`) and steps it
+  (`fold_to_readers_some`, counted `repository.svn_commit.fold_steps`, more than two in `t_c2c`; red at 2 with the
+  fold whole).
+  - Oracle: `a_fold_taken_a_unit_at_a_time_across_later_works_equals_the_fold_whole` (generated histories). One twin
+    folds whole; the other takes a few units and judges the next works with the fold part-way. They keep the same
+    head after every work, and at the end the same reads from the floor to the head, histories and counted bytes.
+    Chunk numbers are left out: a later release lets a new work's chunk take another number.
+  - Planted bug, red: a begin that does not finish the fold under way.
+  - After 11a (debug), the move test's longest poll is `storing.carried`, as add's and copy's are, no longer the tail.
+  **11b, a retired scratch member's own histories let go an entry a step.** Named before the change (debug, the copy
+  test): `landing.release`'s retire (`Lineage::retire`) unseated the member, took its maps and chunks for the stepped
+  release (1-6 µs) and dropped the rest of the green whole, 5.2 ms. The largest parts of that drop:
+  - `content_history`, 3.0 ms;
+  - `deltas`, 0.58 ms;
+  - `identity_dirty`, 0.57 ms;
+  - `identity_out`, 0.51 ms;
+  - `last_changed`, 0.50 ms;
+  - `latest_change`, 0.49 ms.
+  Now the retire keeps the rest of the green in the `Release` (`remains`). Once its holds are back,
+  `Lineage::release_step` lets the green's own maps go an entry a step (`Green::let_go_entry`: its histories, its
+  deltas, its change index, its identity's sets and its records, the largest first), then drops the emptied shell.
+  `Release::is_done` waits for them.
+  - Oracle: `a_retired_branchs_own_histories_are_let_go_an_entry_a_step`. Twin lineages retire the same branch of a
+    thousand files with a hundred changed; one drops the remains whole. The stepped one takes at least a step more
+    for each changed file, and both free exactly what the branch alone held.
+  - Red: 321 steps against 321 with the remains dropped at the retire.
+  **11c, the texts a changeset carries walked a unit at a time.** Named before the change (debug, the add test):
+  `storing.carried` was `texts_carried` in one unit. It made the set of the 9,000 texts put (4.2 ms), then read the
+  9,000 rows, carrying each text once at its first path (8.1 ms). Its end and the brought texts' first part
+  (`stage.bringing`, 1.1-1.3 ms) shared a poll. Now `texts_carried` is a walk (`svn_commit::Carrying`): a text put
+  noted, or a row read, a unit; a slice of the shard's budget a step; each step counted
+  (`repository.svn_commit.carried_steps`, more than two in `t_c2c`). `stage_texts` yields after it, so the staging's
+  next part begins a step of its own. A client commit's landing walks it the same way.
+  - Oracle: `the_texts_a_changeset_carries_walked_a_unit_a_call_are_the_whole_walks`. Rows whose texts were put, one
+    whose text was not, one text at two paths and a deletion give what the old whole walk carried, in order, a unit
+    a text put and a row.
+  - In debug the walk is now the step's: the add test's longest poll is the register's op (`landing.record`, 19.2
+    ms in one run), already on file as owed.
+  **Main's partial probe 14** (4 runs a test in release at 3e98db372, 11a alone, under another session's load). Move
+  was led by `stage.reserving` at 1.82-2.62 ms, against `landing.tail_end`'s 3.32 ms p50 in probe 13, so 11a took
+  about 40% off move's longest.
+- **Piece 12, the staging's reserve.** **12a, the copy entry room from the copy ops alone.** Named before the change
+  (debug, move's revision 3): `stage.reserving`'s whole step was the reservation's shares, and in them
+  `Green::copy_entry_room` was 11.5 ms. Of that, `Green::resolve` walked all 9,002 ops and 9,002 paths, resolving the
+  whole increment, while `copy_fixes`, the one copy's fix, took 13 µs. A resolution's copies are its copy ops' alone:
+  `declare_copy` makes them, and the resolution's end (`split_copies`) moves other ops into their trees, never a copy.
+  So the room now resolves the copy ops alone (`Green::resolve_op` on each), the same copies and fixes.
+  - Oracle: `the_copy_entry_room_from_the_copy_ops_alone_is_the_whole_resolutions`. A copy from before a change, with
+    edits beneath; a copy of the head; two copies each with a fix, one inside the other's tree; and none. Each gives
+    the room the whole resolution gave.
+  - Planted bug, red: only the first copy op resolved, 44 bytes against 88.
+  - After 12a (debug), the move test's longest poll is `storing`, the storing's begin (`stage_texts`' `storing_of`
+    and `hand_over`, 14.0 ms), already on file.
+  **Release probe 15** (main, at 5d9a36bd1 with 11a-12a; 99 quiet runs at load 34-53, then 99 with 12 burners at
+  load 34-70, all rc 0; CPU equals wall on every leader). The longest step's p50, p90 and p99 in ms, quiet then loaded:
+  - add: 1.43, 1.59, 2.11, then 1.43, 1.64, 2.60;
+  - copy: 1.65, 2.02, 2.36, then 1.62, 1.91, 3.72;
+  - move: 1.46, 1.67, 2.79, then 1.45, 1.77, 2.38.
+  Against probe 13's 1.59, 2.72 and 3.49 at p50. The leader is `storing` in 99, 31 and 95 of the quiet runs (p50
+  about 1.4 ms), then copy's `landing.release` (1.60 ms) and the register's op (`landing.record`, which leads more
+  runs under load). Outside the history: the shard's start (`daemon.rs:1274`), the harness's observe closure
+  (`test_store.rs:157`) and a task spawned at `daemon.rs:5829`.
+- **Piece 13, the storing's begin.** **13a.** Named before the change (debug, the add test), the storing's begin was
+  one unit:
+  - `storing_of` built a length map over the revision's 9,000 rows for the 0 texts an import hands it, 5.4 ms;
+  - `hand_over` took the sink's holds on the 9,000 imported texts as put, each checked against the records, 10.5 ms.
+  Now `storing_of` returns at once with no texts to store, and the hand-over is a walk (`svn_commit::HandingOver`): a
+  text taken or kept spare, then a spare text unpinned and given back, a unit each. It is a slice of the shard's
+  budget a step, each counted (`repository.svn_commit.hand_over_steps`, more than two in `t_c2c`; red at 1 with the
+  hand-over whole).
+  - Planted bug, red in `store_tests`: every other imported text skipped. A killed batch's recovery and a clean
+    restart's named texts both fail; the import tests alone did not catch it.
+  - After 13a (debug), every wide test's longest poll is the register's op (`landing.record`, 9.0-10.0 ms).
+  **Release probe 16** (main, at cb73f520b with 13a; by the history's own longest poll, A-920's measure; 99 quiet runs
+  at load 33-42, then 99 with 12 burners at load 42-62, all rc 0):
+  - add: p50 705 µs and p90 1,106 quiet, then 713 and 912 loaded; over 1 ms in 12 and 7 of 99. Led by
+    `stage.recording`, then the register's op (`landing.record`).
+  - copy: p50 1,578 µs; led by `landing.release` in 98 of 99.
+  - move: p50 1,090 µs; led by `stage.committing`, then `landing.apply`, then `landing.record`.
+  **The landing release's units, timed** (main's order). Each unit of a landing's release of its scratch member is
+  timed by the wall and by the thread's CPU (test-only, `svn_import::phase::release_unit`). The wide tests print the
+  longest: `RELEASE <test> unit_wall_ns=<n> unit_cpu_ns=<n> units=<n>`. In debug, copy's longest unit is 1.3-4.3 ms,
+  its CPU its wall, against 19-36 µs in add and move. Probes of each unit's kind and each map's pop find none large:
+  a history chunk at most 2 µs, a map node 26, a remains entry's pop 20, the emptied shell 15. The long unit lands on a
+  different kind from run to run. That fits a free that empties an allocator region, its kernel work counted as the
+  thread's CPU, but it is a claim until a read of system against user time names it.
+  Since then the line splits the longest unit's thread CPU into user and system time
+  (`slates_rt::registry::calling_thread_user_system_ns`, macOS's `THREAD_BASIC_INFO`, none elsewhere):
+  `RELEASE <test> unit_wall_ns=<n> unit_cpu_ns=<n> unit_user_ns=<n> unit_sys_ns=<n> units=<n>`. In debug, move's
+  longest unit read 3,016 µs of CPU, 3,012 of it system and 5 user: kernel work in the unit, as a free that empties an
+  allocator region would be. If release shows the same, the fix is in how memory is given back (the region kept, or
+  returned off the shard's step), not in the release's walk (main's ruling).
+  **13b, the held increments published ahead of the register's op.** Named before the change (debug, the add test):
+  the register's op (`landing.record`) was 10.5 ms in one section. The admission took 14 µs. `publish_held_increments`
+  took 5.8 ms: `publish_shard`'s delta carries the content store's changed pieces, chiefly the version's held
+  increment of about 1.2 MB, whole. `record_all` took 4.7 ms, writing the version's chain entry inline (430,978
+  bytes, about 48 a path).
+  Now the landing publishes in a step of its own just before the op (`verbs::publish_held_ahead`), so the op finds
+  nothing unpublished and only records. A-727's order holds: published before recorded. A kill between the two
+  leaves an increment no record names, which a recovery gives back as any unnamed hold. A refused publication ahead
+  leaves the pieces for the op's own publication, which meets and refuses it as before; nothing is remade ahead.
+  - Counter: `repository.svn_commit.published_ahead`, more than zero in `t_c2c`; red at 0 without the step.
+  - After 13b (debug), no wide test's longest poll is the op:
+    - copy's is the publication ahead (`landing.publish`, 8.8 ms), now one whole step of its own;
+    - move's is `landing.apply` (8.5 ms);
+    - add's is `stage.recording` (5.4 ms).
+  - The publication is not yet a piece a step: the delta carries the held pieces whole, so carrying them in turns is
+    owed if release finds the step past the bar.
+  **(a), the record naming its chain entry held, measured and rejected** (main's ruling of 2026-11-26 21:24, on these
+  figures). After 13b the op was `record_all`, 4.29 ms in debug at 9,000 paths:
+  - the log's write of the record with its 431 KB chain entry inline: 0.32 ms;
+  - the partition's check: 1 µs;
+  - the partition's apply: 4.25 ms. Of that, `apply_op` was 148 µs and `Repositories::seal_made` 4.06 ms, its
+    re-encoding of the op 15.6 µs and its BLAKE3 over 431,081 bytes 4.92 ms.
+  So the record's inline bytes were not the cost, and a chain-entry format change across `slates-merge`, the server and
+  recovery would have left most of it. The log write's about 48 bytes a path stays, for a wider probe to judge.
+  **13c, the op's identity over each chain entry's digest.** `seal_made` stamps the op's state-log records with its
+  identity, which hashed the op's whole encoding, so what it hashed grew with the revision's width in one step (bounded
+  work, §3). The identity is now `catalog::OperationIdentity`: BLAKE3 over the spans and the op's identity encoding
+  (`repository::identity_encoding`), the op's encoding with each chain entry standing in as its own trailing 32-byte
+  digest (chain entry format 6's).
+  - Its own type: every record and message carrying one changes schema, so no identity of the definition before is
+    read beside one of this.
+  - An entry's digest is verified against its bytes where they are read back: the log record's CRC32C at a replay,
+    the chain entry's own check at its decode. Holders never recompute an identity; they keep the owner's.
+  - Gauge: `repository.push.sealed_bytes_most`, the most an op's identity hashed, under 4 KB in `t_c2c`; red at about
+    431 KB with the definition before.
+  - Test: `an_ops_identity_hashes_each_entry_as_its_digest_alike_at_the_owner_and_its_replay`. The encoding is the
+    same for the op read back as a replay reads it; a 431 KB entry's is no longer than a 100-byte one's; a one-byte
+    change of an entry gives a different encoding.
+  **Release probe 17** (main, at a52c0aa1e with 13b and the release's user and system split, before 13c; by the
+  history's longest poll; 99 runs at load 50-56, then 99 with burners; all rc 0):
+  - add: p50 714 µs, then 695 with burners; over 1 ms in 14 and 4 of 99. Led by `stage.recording`.
+  - copy: p50 1,326 µs, then 1,242; led by `landing.release` in 78 and 75. Its longest release unit is p50 1,226 to
+    1,302 µs, all of it system time (user 3 to 5 µs).
+  - move: p50 1,548 µs, then 1,556; over 1 ms in 99 and 98. Led by an untagged span, the whole poll, in 98 and 96.
+  **The untagged span is the test's own setup** (main's ruling: measure the product, not the oracle). A history's
+  phase is "untagged" until its first tag, so the span was what the history did before the import's first turn.
+  Tagged once (debug), move's first poll was 1,623 µs:
+  - the simulated host's copy of the 10.5 MB dump, 1,438 µs. `to_vec` was 1,486 µs, 1,232 of it system time
+    faulting the copy's pages in; `replace_file`'s own work 300. The harness alone: no product code runs in it.
+  - the import's `begin`, 178 µs; the repository's create, 7 µs warm and 1,796 µs cold (the process's first).
+  The host now holds the dump the test's thread made as it is, moved in and never copied
+  (`SimHost::replace_file_owned`), so its hold costs the history nothing that grows with the dump; it was first made
+  before the history under an `Arc` and a `Mutex`, which R2 and D-7 forbid, and is replaced. The product's create and
+  begin stay in the history under tags of their own ("create", "begin"). Their longest spans print apart from the
+  import's turns: `SETUP <test> create_ns=<n> begin_ns=<n>`. In debug, create is 167-202 µs warm and 1,957 µs cold,
+  and begin is 615-1,141 µs. Probe 16 at cb73f520b read move at p50 1,090 µs with the same setup code. Unmeasured
+  guess: 7fcc72414's harness fix removed a clone and drop of the history's dump on the shard just before. Its freed
+  pages had made the host's copy cheap.
+  **Copy's release unit: an allocator's batch of freed pages returned in one free.** By the unit's kind (debug), the
+  long unit is a map node's release in most runs and a remains entry's pop in one. Inside it, the time is in one
+  free whose value varies from run to run: a named block's (1.30-1.56 ms), a node's 160-byte child list (1.32 ms).
+  The task's VM counters (`TASK_VM_INFO`) around that free:
+  - `internal` and `phys_footprint` drop by 39-44 MB;
+  - `reusable` rises by 28-33 MB.
+  That is the allocator marking freed pages reusable in a batch (`madvise`), paid by whichever free crosses its
+  threshold. The release's walk does not decide which free that is. Main's ruling: what the release takes goes by
+  move to a reaper thread the daemon owns, not to a swap of the global allocator (a C dependency on every platform,
+  and every memory figure rebaselined).
+  **The reaper** (`slates_merge::reaped`, `crates/server/src/reaper.rs`). A release's walk stays on the shard: a node's
+  hold given back, its slot freed, its children queued, its block's holder let go. What each unit frees is moved into a
+  `Reaped` and never dropped on the shard:
+  - a freed node's label and child list, and its value's heap;
+  - a freed block's bytes and an owned history chunk;
+  - the history arena's emptied lists;
+  - once the holds are back, the retired green's remains whole (11b's pop an entry a step is gone);
+  - an emptied lineage whole.
+  A block's release no longer copies a shared block's bytes only to drop them. The landing gathers its release's
+  `Reaped` over its slices and hands it once, at the release's end, to the daemon's reaper (`reaper::reap`), a thread
+  the daemon starts with its shards and joins after them. Each shard thread holds a sender, installed at its start as the
+  spawner's end is. The channel holds two batches a shard. At the bound, or on a thread with no reaper, the shard drops
+  the batch in place and counts it; it never waits. A batch a slice was tried first: about 2,500 small sends a copy,
+  which a reaper slow to wake under load met at its bound, so 1,872 to 9,245 things were dropped in place.
+  The release task (`repository::run_releases`) hands a slice's `Reaped` at its end. The releases run whole in one call
+  (a preview's, a member dropped whole) go through `Greens::release_whole`, which hands its `Reaped` at its end.
+  - Test: `wide_release_reaped` (in `t_c2c`): the releases handed the reaper more things than the revision's files and
+    dropped none in place. Red with a batch a slice: 1,344 handed, 8,560 in place.
+  - The wide tests print `REAPER <test> handed= batches= inline= reaper_cpu_ns= reaper_user_ns= reaper_sys_ns=
+    reaper_taken=`. The reaper's time is its own thread's, kept per daemon by its control shard as the doorbell's flags
+    are.
+  - Debug, after: copy's longest release unit is 25 µs (22 of it system), against 1.3-1.7 ms before. In each wide test
+    the shard handed 9,904 to 9,916 things in one or two batches, none in place, and the reaper spent 4.8 to 10.3 ms of
+    its own CPU dropping them.
+  - merge test `a_retired_branchs_release_hands_what_it_frees_to_its_reaped` replaces 11b's stepped-remains test: the
+    steps take more things than the nodes they free, and the lineage keeps exactly the root's nodes.
+  **A commit's node moves walk nothing where no node has a link.** Move's `stage.committing` and `landing.apply` were
+  named one unit (debug, at 0cd0186b7). A probe of each preparation phase's and begin stage's longest call, and of
+  each commit phase's longest unit, read the commit beginning's node moves (`BeginStage::Moves`, `Green::node_moves`)
+  at 7,991 µs in one unit. Nothing else in the preparation or the commit was past 0.39 ms a unit (prep.Sole 389,
+  prep.Alone 357, commit.Set 109).
+  The walk gathers move's 18,000 effects into a removed set, a copied list and the version's links. For each copied
+  pair it looks the source up, records the rename and finds the links that survive it; then the destinations' contents,
+  the left set and a hand-over a home. It found nothing: a node moves only to a link that survives its home, and a
+  Subversion green has none.
+  Now the beginning counts the version's own link effects as its remapping visits each effect. Where that count is
+  zero and the head's link map is empty (its count read with no walk), the Moves stage adds nothing and walks nothing.
+  That is every import (Subversion, git and Mercurial make no hard links) and every version of a green with no link.
+  - Counter: `Green::node_moves_walked`, the effects commits walked for their node moves.
+  - Test `a_commit_walks_no_effect_for_node_moves_where_no_node_has_a_link`: 0 for a rename and a removal on a green no
+    link names, more than 0 for a rename of a linked home, whose links follow it. Red at 3 with the walk unconditional.
+  - Debug, after: move's `stage.committing` is out of its eight longest spans (8.55 ms before). `landing.apply` is
+    still 4.5 ms in move and 4.8 in copy: another unit, named next.
+  - A green with a link anywhere walked every effect whole in this unit (a volume push with a hard link in its head).
+    Main's ruling of 2026-11-27 02:03: a defect by §3 whether a probe finds it or not. Now sliced
+    (`engine/node_moves.rs`, `NodeMoves`), an effect a unit until the step is spent:
+    - the version's links gathered;
+    - each removal, rename and replacement kept only where some link may survive its path, in owned paths, so the
+      walk lives across the beginning's steps;
+    - each kept rename's links named at its new path;
+    - each kept home handed over.
+    A home no link survives moves no node, renamed or not, so the moves are the whole walk's, in its order.
+    `Green::node_moves` is the same walk run to its end (the rebase's `heirs_of`), one implementation.
+    - Counter: `Green::node_moves_units`, the units that walked an effect.
+    - Test `a_wide_renames_node_moves_on_a_linked_green_walk_an_effect_a_unit`: 500 renames on a green holding one
+      link, applied a unit a step, at the version the whole submit committed, the link kept. It walked 1,000 or more
+      effects, one a unit. Red with the walk unstopped: one unit for all of them.
+  **An apply begun over runs all read plans no replay's reads.** `landing.apply`'s remaining unit, named (debug): its
+  slice's `begin_version` at 4.46 ms in one call. The rest of the apply slice was under 1 ms: reads, runs, the
+  retention's settle 17-95 µs and the checkpoint's start 36-64 µs. `Green::begin_applying` planned which named runs a
+  replay of the entry reads (`Increment::replay_reads`: a pass over every applied effect and run, A-887). The plan only
+  answered whether a wanted run was unread, and a landing reads every run before its apply begins
+  (`read_named_slice`), so none was. Now the plan is made only where some run is unread (`Increment::unread`, a scan of
+  the runs that stops at the first unread): a recovery's replay, which reads only the runs it plans. Where every run is
+  read, the plan's answer could only be "none unread", so the answer is the same.
+  - Counter: `Green::replay_plans`.
+  - Test `an_apply_begun_with_every_run_read_plans_no_replays_reads` (2,000 runs): 0 plans with every run read, one
+    with none read; red at 1 with the plan unconditional.
+  - Debug, after: `landing.apply` is out of the eight longest spans of add, copy and move (4.5-4.8 ms before). Their
+    leaders now: `landing.publish` (9.3-24.8 ms, A-930's cut copies), then `stage.judging` (5.8, move),
+    `stage.recording` (5.0-5.3) and `stage.check` (3.8-4.2).
+  **A directory's removal counts its children, a unit a step.** Move's `stage.judging` named (debug, a probe of each
+  judging part's and each decision phase's longest call): the resolution's end (`Resolved::finish_resolving`, its
+  `split_copies`) at 5.86 ms whole, and the decision's directory removals (`decide_rmdirs_some`) at 4.96 ms in one
+  call. Everything else of the judge was 56 µs or less.
+  The removal's one unit (`merge_rmdir`) walked every key under the directory in each of the head's node maps
+  (`has_live_child`) for one the work does not remove itself: 9,000 files for the move's source directory. Now:
+  - the checks before the children run first (a node of another kind, none, changed since the base);
+  - the head's keys under the directory in each map are counted with no walk (`Ptrie::prefix_len`, a descent each);
+  - the paths the work removes itself under it are counted a path a unit where each map holds them, taken on from the
+    last across steps (`RmdirWalk`), and the unit is pushed when the count ends.
+  A child survives exactly where a map holds more keys under the directory than the count there, so the verdict is the
+  walk's: delete against modify, or the directory removed. `merge_rmdir` and `Green::has_live_child` go: one
+  implementation.
+  - Counter: `Green::rmdir_children`, the children counted and the units that counted them.
+  - Test `a_directorys_removal_counts_its_children_a_unit_a_step` (400 files): computed alike whole and a unit a step,
+    the directory removed, a child a unit; with one file kept, alike both ways and not removed. Red with the count
+    unstopped: the units fewer than the children.
+  **The resolution's end, an entry a unit** (`engine/finishing.rs`, `Finishing`). `Resolved::finish_resolving` marked
+  invalid each IPC node the work also made or removed as another kind, then split every container of the resolution
+  between the copies' trees and what stays (`split_copies`). That was eleven containers partitioned whole, renames and
+  hard links reaching a copy marked across copies, each path tested against every copy's destination: 5.86 ms of one
+  call (debug), quadratic in a revision of many copies. Now:
+  - the IPC nodes are checked from the last one checked;
+  - each container is drained in the whole split's order, every entry routed back into the resolution or into the
+    copied tree.
+  A path lies in a copy's tree exactly where the root or one of its own ancestors (itself included) is a copy's
+  destination, a lookup a level of the path. The judge's compute takes the end in a phase of its own
+  (`ComputePhase::Finishing`), an entry a unit until the step is spent, then checks the copies and begins the decision;
+  `finish_resolving` is the same end taken whole. `split_copies` and its partitions go: one implementation.
+  - Counter: `Green::resolution_ends`, the entries ends took and the units that took them.
+  - Test `a_resolutions_end_with_a_copy_is_taken_an_entry_a_unit`: a copy of `trunk` and 600 files made in and out of
+    it, computed alike whole and a unit a step, an entry a unit. Red with the end unstopped: 1,201 entries in 1 unit.
+  - Debug, after: move's `stage.judging` is out of its eight longest spans (5.8-6.4 ms before). The leaders of all
+    three wide tests now, publication aside: `stage.recording` 5.3-5.5 ms, `stage.check` 3.6-3.9, `landing.changeset`
+    2.3-2.4.
+  **`stage.recording` named: a free decision's whole apply of the pending holds, and a directory listed whole.**
+  - The recording's phases were each under 1.9 ms (debug). The 5.2-5.5 ms span, in all three wide tests and in add, was
+    what ran after the staging's last step under its tag. A probe split it at `stage_deferred`'s release of the texts
+    brought for the increment: `release_texts` took 4.72 ms with no text to release. It is a free decision
+    (`name_holds::freeing`), which applies the greens' pending holds whole before it frees, and the revision's
+    staging had just named its 9,000 texts.
+  - Now the staging applies the pending holds a slice a step first (`name_holds::apply_some`, as the landing's tail
+    does since 7c), so the free decision finds none.
+    - Counter: `name_holds::NAME_HOLD_APPLIED_FREEING`, the holds a free decision applied whole.
+    - `t_c2c` holds it at 0; red at 9,000 without the sliced apply.
+  - The recording's walks of the texts a revision lets go and holds (`svn_texts::FilesWalk`, 9a) visited a node a
+    unit, but a directory's visit listed all its children, sorted them and made their paths in that one unit: 1.8 ms
+    for 9,000, in move's and copy's walks. Now each directory is read a child a unit through the index's cursor
+    (`Index::listing_after`, one entry), the directory's place kept after the child it put next. That is the same
+    visit: children in byte order, each one's tree before the next.
+    - The 9a test (`a_moves_recording_walked_a_node_a_step_finds_the_texts_the_whole_walk_finds`) holds the stepped
+      walks to the whole ones and at least two units a file; red at 84 units for 80 files with the listing whole.
+  - Debug, after: `stage.recording` is 1.3 ms in add and copy and out of move's six longest spans (5.2-5.5 ms before).
+    The leaders, publication aside: `stage.check` 3.7-3.9 ms and `landing.changeset` 2.3-2.4 ms in all three, then
+    move's `stage.build` 2.0.
+  **A revision's record encoded a part at a time** (`slates_svn::commit::record::RevisionEncoding`). `stage.check`
+  named (debug): its first step encoded the revision's record whole (`Record::revision_bytes`): 1.22-1.28 MB, its
+  9,000 rows, at 3.8 ms. `check_begin` was 2-3 µs, and no check step reached 0.5 ms. The record was reserved at its
+  exact length by a walk of every row (`revision_len`), then written whole (`put_revision`).
+  - Now `RevisionEncoding` measures the length an entry a unit and reserves it once, never grown (A-742's rule). It
+    then writes the entries in the record's order an entry a unit, each list's count as the list begins, a content's
+    bytes a copy slice a unit.
+  - `revision_bytes` is the same encoder run to its end; `revision_len` and `put_revision` go.
+  - The check encodes the record first, a slice of the shard's budget a step, contents a copy slice a unit
+    (`staging::encoded_in`), then begins its checks.
+  - Counter: `staging::RECORD_ENCODE_STEPS`; `t_c2c` holds the encoding to more than two steps, red at one with it
+    whole.
+  - Test `a_revisions_record_written_a_unit_a_step_is_its_record`: the tests' revision written a unit a step, contents
+    two bytes a unit. It gives the hand-written layout's bytes, reserved once at its length.
+  - Debug, after: `stage.check` is out of the six longest spans of all three wide tests (3.7-3.9 ms before). The
+    leaders now, publication aside: `stage.canonical` 5.4-5.5 ms, `landing.prepare` 3.8 and `parse` 3.6-3.8, at a
+    load at which the publication read 17-32 ms.
+  - A replay's plan and the scan of the runs were each still one linear unit: owed by §3, taken next (below).
+  **A replay's choice of runs made a unit a step; the runs read whole counted, never walked.**
+  - The runs' unread scan walked every run, and every read call (`read_step_among`) began again at run 0: reading
+    9,000 runs over many slices walked the runs read before at every call. The read state now counts the runs read
+    whole from the first (`named::Read::whole`, advanced as each read ends, each run passed once). Where every run is
+    read, the unread check answers with no walk, and a read goes on from that count.
+    - Test `a_reads_calls_go_on_from_the_first_run_not_read_whole`: 2,000 runs read a run's bytes a call visit about
+      one run a run and one a call (`Read::visited`). Red with each call from the first: 2,004,999 visits.
+  - The choice of the runs a replay reads (`Increment::replay_reads`, A-887) was a pass over the entry's every change
+    and run in one unit. A recovery's replay made it at each step of an entry's reads (`verbs::replay_chain_entry`),
+    and once more by the apply's begin. It is now `engine::ReplayReads`, a unit a step:
+    - each run's place;
+    - each changed file, its whole run named and the runs its adding operations read marked;
+    - each payload operation of the document;
+    - each run's answer.
+    A change's whole run only excuses its own operations, so one pass over the changes decides what the whole rule's
+    two did. `replay_reads` is it run to its end.
+  - The replay keeps it beside the entry (`ReplayPlan`), made once under the step's apply budget, and begins the apply
+    with it (`Green::begin_applying_planned`). `begin_applying` makes it whole only where a run is unread and no plan
+    was made.
+    - Test `a_replays_choice_of_runs_is_made_a_unit_a_step`: 2,000 runs, the whole choice's answer, three steps a run
+      at least.
+  - Left, each one linear unit:
+    - the choice where it is still made whole: `recorded_unlent`, svn_texts' wanted runs of a recovery's plan,
+      `begin_applying` without a plan;
+    - the begin's list of the entry's copies;
+    - `named_whole_files`.
+  **`stage.canonical` named; a changeset's `Texts` section made an entry a unit.**
+  - `stage.canonical`'s 5.4 ms (debug) was `readied_in`'s reads of the named runs, which run after the canonical order
+    under its tag, each call walking the runs read before. The count of runs read whole (above) removed it. With the
+    reads tagged apart, neither is among the leaders.
+  - `landing.changeset` (2.4 ms, all three wide tests) was named in the sliced landing (`landing::land_sliced`). After
+    the payload's last piece, every text's entry was made (0.61 ms, a path cloned each) and the whole `Texts` section
+    encoded (`slates_store::texts::encode`, 998 KB, 1.9 ms) in one unit.
+    - `slates_store::texts` now writes an entry at a time (`put_count`, `put_entry`, `entry_bytes`), and `encode` is
+      that run over every entry.
+    - The landing measures the payload's and the section's lengths a text a unit, a slice of the shard's budget a step
+      (`measured`), before it begins. It makes the section an entry a unit, sending each store piece (64 KiB) as it
+      fills, with a yield where the budget is spent between pieces (`sent_texts`).
+    - Gauge `landing::LANDING_TEXT_ENTRIES_MOST`, the most entries made between two awaits; `t_c2c` holds it under a
+      quarter of the revision's files, red at 9,000.
+  - Debug, after: `landing.changeset` is out of the eight longest spans of all three wide tests. By thread CPU, the
+    leaders now are move's `stage.build` (2.1 ms) and the cold first `create` (2.3), then `stage.recording`,
+    `landing.follow`, `stage.bringing` and `landing.holds` at 1.0-1.4 ms. Copy's `landing.prepare` read 11 ms of wall
+    against 32 µs of CPU: preemption, not work.
+  **A removed directory's tree walked a node a unit in the build** (`ptrie::Cursor`, `Green::beneath_cursor`). Move's
+  `stage.build` (2.1 ms) named (debug): the step that took its trunk's deletion, 2.2 ms. Its `remove_begin` listed
+  every node the green held beneath the directory and sorted them (`Green::beneath`, 9,000) in the row's one unit,
+  then noted them gone a node a unit (9b). Every other build step was under 0.7 ms.
+  - The ptrie's walk is now a `Cursor` that borrows no arena between its keys, each `next` lent the arena; `Iter` is a
+    cursor and its arena, one walk.
+  - `Dim` and `Files` give prefix cursors, and `Green::beneath_cursor` and `beneath_next` walk a path's files, then its
+    directories, a node a call.
+  - The build's `Removing` keeps the cursor between steps in place of the listed tree. The order is the cursor's: each
+    node is only noted in a map of gone paths.
+  - A replacement, which remakes the node in its row, still lists its tree whole (`Building::remove`). Gauge
+    `svn_commit::BUILD_MOST_LISTED_A_UNIT`, the most nodes a build unit listed whole, recorded where one is listed.
+  - The move test bounds a build unit's gone paths and listed nodes at one; red at 9,000 with the deletion's tree
+    listed.
+  **The wide tests under ThreadSanitizer** (main's order, diag 46018002586 at 56b609053). The copy's and the move's
+  wide tests hold every step to the shard's native window, which the lane's 10 to 20 times slowdown cannot keep; their
+  histories did not even end within the 120 s patience. They join `t_c2c` in the lane's `SERVER_SKIPPED`
+  (`xtask/src/tsan.rs`), with the run cited. The removal's wide test asserts no step's time, so its history's patience
+  is the lane's (`svn_commit::tests::lane_patience`: 120 s times `test_lane::slowdown`, 25 in that lane), through
+  `stored_patient`, of which `stored_configured` is the unscaled case.
+
+### A-924 — A child is started by the daemon's spawner, so a spawn costs the calling shard nothing that grows with the daemon's descriptors (2026-11-25, w-git for main 01a20182, its rulings of 2026-11-25 on 8a-hook-exit; amends A-622's driver and `slates_ipc::confined_spawn`; R1, R3, R8)
+
+**Why.** One `posix_spawn` call costs its calling thread about 0.1 ms per 1,000 of the parent's open descriptors with
+`POSIX_SPAWN_CLOEXEC_DEFAULT`, which `confined_spawn` sets on macOS to close the pipe-to-`fcntl` window (GAPS
+8a-hook-exit; `~/.cache/w-git-spawnbench`, 7 reps, medians): 0.2 to 0.45 ms at 100 descriptors, 1.2 to 4.0 ms at
+10,000, 8.0 to 13.3 ms at 100,000 (max 32 ms); about the same for `/usr/bin/true` as for a 342 MB binary. A daemon
+serving tens of thousands of concurrent pushes holds that many sockets, so each hook it spawns was a step of 8 to
+13 ms on the shard that made it, against the 1 ms bar. Dropping the flag cuts the cost only 3 to 4 times and
+reopens the window (main's ruling). glibc's `posix_spawn` clones without `CLONE_FILES`, so Linux copies the table
+too; measured by a CI diag once this API stands.
+
+**What.** On Unix every `confined_spawn` is a request to the daemon's **spawner**, a process the daemon starts while
+it still holds few descriptors (the first step of its role's start, after `close_inherited_on_exec`), and owns:
+- **Its start.** The current executable in its spawner role (`slates spawner`; a test binary's gated role entry, as
+  the hook tests' `a_hook_role` is), with an empty environment, standard streams on the null device, and one end of
+  an anonymous message pair a shard (`slates_ipc::stream::message_pair`). Each shard holds its own end, so no lock is
+  shared between shards; the spawner holds one descriptor a shard, and spawns from that table.
+- **A request.** An id, the program, its arguments, its environment resolved on the daemon's side (`Inherited` is
+  the daemon's environment copied in, so the daemon's own variables never live in the spawner's), its directory,
+  whether it leads its own group, and its standard streams by `SCM_RIGHTS` (the null device opened by the spawner).
+  The spawner calls the same `confined_spawn::spawn` the daemon called, so the child is confined exactly as before:
+  the same file actions, signal mask and default, group and directory (confinement parity; a test holds a hook
+  confined the same through the spawner as before). It closes the streams it was handed and answers the id with the
+  child's pid, or with the spawn's error.
+- **An exit.** The spawner watches each child (`NOTE_EXIT` on a kqueue, a pidfd on Linux), reads its status with
+  `waitid(WNOWAIT)`, and answers the id with it. It reaps the child only when the daemon releases the id, so the pid
+  and the group name the child until its owner lets it go, as before ("never reaped behind its owner's back").
+  `kill_group` and `group_has_others` stay on the daemon's side (a group of the daemon's own user). The hook driver's
+  run waits on its id's exit answer rather than an exit watch and `waitid`: the status comes with the event, so the
+  gap between macOS's exit note and a readable status, which the driver works around today, is gone.
+- **Its death.** The daemon reads its end's end: every spawn in flight is refused `SpawnerGone`, and every running
+  child's exit answered `SpawnerGone`. The driver kills that child's group (its children are reparented to init) and
+  ends the run typed ("the spawner died"), never a hang. The daemon starts a new spawner; a spawn while it starts waits
+  its restart's bound, then is refused typed. Its back-off, the in-flight bound and the restart wait are each derived
+  on their constants.
+- **Bound to the daemon.** The spawner reads its ends; when every end has closed (the daemon exited or crashed), it
+  kills every group it holds and exits, so a dead daemon leaves no hook running. A warm restart's new daemon starts
+  its own spawner; the old one's children are gone with it, never seen on the new side.
+- **Its cost.** One more process; its resident size measured and stated here once built.
+- **Windows** keeps `CreateProcess` behind the same seam (paired `#[cfg]`): an explicit
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` duplicates only the handles it lists, not the parent's table. Held to the same
+  red on Windows CI rather than assumed.
+
+**Red.** One spawn's time on its calling thread at 100, 10,000 and 100,000 open descriptors: today 0.2, 1.2 to 4,
+and 8 to 13 ms; through the spawner, the request's send alone, flat: the 100,000 figure within the same test's
+measured noise of the 100 figure, not a literal.
+
+> **Status (2026-11-25).** Piece 1 built: the spawner and its conversation (`slates_ipc::spawner`; `confined_spawn`'s
+> `Spawn::handed` places its ends). Its frames are a fixed header and a body; a body past five times `ARG_MAX` plus
+> two `PATH_MAX`, or more descriptors waiting than one request's streams, ends the conversation as if gone. Its exits
+> come by `SIGCHLD` to a self-pipe, installed before its first spawn, since it is every child's parent. Its ends are
+> marked close-on-exec at its start, where Linux's spawn closes nothing by default. The red, on the MacBook (debug,
+> load about 30; `spawner::tests::a_spawns_cost_on_its_calling_thread_is_flat_in_the_daemons_descriptors`), median a
+> spawn on the asking thread: through the spawner 79 to 89 µs at 100 descriptors, 73 to 79 at 10,000, 69 to 72 at
+> 100,000; direct 0.34 ms, 1.33 to 1.35 ms, 10.4 to 15.6 ms (worst 40 ms). Parity: a child through the spawner lists
+> the same descriptors as a direct one. Linux (main's diag run 45666757721, 4-core runners, debug): through the
+> spawner 69.9 and 69.8 µs at 100 and 10,000 descriptors on x86_64, 96.9 and 98.5 on arm; direct 193.1 → 531.9 µs on
+> x86_64, 284.3 → 332.7 on arm. The runners' hard `RLIMIT_NOFILE` is 65,536, so the measure holds the most it may and
+> says so (`SPAWN-HELD`). Since 2026-11-27 (diag CI 10's macos-latest, whose per-process cap is about 10,240) the most is
+> also the system's own cap, less the descriptor numbers a spawn's streams need (`SPAWN_STREAMS`, 3). A count no
+> larger than the row before makes no row, and fewer than two rows skip the test, saying so.
+>
+> **Piece 2a built (2026-11-25).** `Daemon::start` starts the spawner once its runtime is built, before any client's
+> descriptor is open (`slates_ipc::spawner::start_here`: this executable with `spawner_role --exact --nocapture`; the
+> `slates` binary serves before it reads an argument, a test binary runs its root's `spawner_role!()` test), an end a
+> shard (`ShardHolds::spawner`), and joins it at its stop once the shards' ends have closed (a window later it is
+> killed with its group). Each shard's conversation is one task that owns the end (`crate::spawning`: a readiness
+> registration is one a descriptor and direction, A-149), the requests and exits slots it fills; one spawn request in
+> flight at a time; an asker gone before its answer has its child killed and let go when the answer comes. The hook
+> driver and `run_helper` start through it, and wait on its exit answer: the exit watch, `waitid` and the reaper task
+> are gone, and with them the yield the driver made between macOS's exit note and a readable status. The spawner's
+> death ends a run typed (`StartRefused::SpawnerGone`, worded as a server that could not start a process), the
+> hook's group killed. Red: a hook's parent is the spawner, not the shard's process
+> (`a_hook_is_started_by_the_shards_spawner_not_by_the_shard`).
+>
+> **Piece 2b built (2026-11-25).** The control shard owns the spawner (`crate::spawning::own`, handed it by the
+> daemon's start with the measured length of that start). A shard whose end closes answers that generation's waiters
+> `SpawnerGone` and tells the owner; the owner restarts once per generation, after a back-off (`back_off_ns`: none
+> after one death, a whole liveness window after each later death within a window of its start, so a spawner that
+> cannot stay up starts at most twice a window; until 2026-11-25 it doubled a start's measured milliseconds, 12 starts
+> in a window and a half), and sends each shard its new end (`run_on_waiting`), or tells each
+> the attempt failed and tries again after a longer back-off. The restart wait is no timer: a spawn asked while a
+> restart is awaited waits for that attempt's answer, which always comes (the new end or the failure); between
+> attempts it is refused at once. Ids keep rising across generations and a handle of a gone generation answers
+> `SpawnerGone`, so no handle names a new spawner's child. A shard's spawns in flight (asked, running, not let go) are
+> at most its task bound (`RuntimeConfig::tasks_per_shard`, from the admission limit: each task asks for one child at a
+> time), one past it refused `Busy` (`StartRefused::NoRoom` to a hook). The owner joins the spawner when it is dropped
+> at the stop, killing it with its group a liveness window later. Red: a spawn after the spawner's death gets its
+> child from a new spawner (`a_dead_spawner_is_restarted_and_a_spawn_asked_after_its_death_gets_its_child`); before,
+> every spawn after it was refused.
+>
+> **Fixed (2026-11-25): no wait on a shard.** 2b's restart reaped the dead spawner with a blocking `wait()` on the
+> control shard, and its owner joined the spawner on that shard's thread at the stop. A spawner whose ends closed
+> before the kernel made it waitable (a test binary naming no `spawner_role!()`, whose spawner ends at once, restarted
+> once a window; or an exit the kernel finished late under load) held the shard past its window, and the watchdog ended
+> the process: `reap_map` exit 4, "shard 3 is wedged, unmoved for 1140 ms … in task spawned at spawning.rs:668", and
+> main's watchdog A/B, 1 wedge in 4 rounds before A-924 against 120 at 2b. Now the dead spawner is reaped by a task of
+> its own awaiting its exit watch (`reaped`), so no dead spawner delays the next, and the owner hands its spawner to the
+> daemon's process thread at its drop (`Daemon::stop_parts` joins it, `join_spawner`, once the runtime has ended). Red:
+> a spawner that ends its conversation at once and lingers outside its group held its shard 3.07 s against a 1 s window
+> (`a_spawner_that_ends_its_conversation_and_lingers_is_reaped_while_its_shard_steps`, its bound kept off the shard).
+>
+> **The start off the shard too (2026-11-25).** The restart's start of the next spawner, a `posix_spawn` of the daemon's
+> executable, ran on the control shard, and under load it held the shard past its window (main's store-wait at
+> 1948dbdcc: "shard 0 is wedged, unmoved for 1028 ms … spawning.rs:687"). Now a thread of its own starts it
+> (`started_off_shard`), hands it back and wakes the shard's task through a pipe the task awaits, and is joined once it
+> has answered; the start's length is counted (`spawner.start_ns_most`, and `spawner.starts_past_window` past the
+> liveness window). Red: a start slowed 3 s, as a loaded machine slows one, held its shard 3.11 s on the shard; off it,
+> the shard steps (`a_spawners_start_slowed_past_the_window_never_holds_its_shard`).
+>
+> **Every received descriptor close-on-exec (2026-11-25).** Main's diag run 45672799755 found a child started through
+> the spawner on both Linux lanes holding a descriptor a direct child did not (fd 6). The spawner received the child's
+> streams by `SCM_RIGHTS` without close-on-exec, and Linux's spawn hands a child every descriptor not so marked
+> (macOS's `POSIX_SPAWN_CLOEXEC_DEFAULT` hid it). Now `Inbound::read` receives with `MSG_CMSG_CLOEXEC` on Linux and
+> marks each descriptor just after elsewhere, and the spawner's self-pipe is made with `pipe2(O_CLOEXEC)` on Linux.
+> Red: `a_descriptor_riding_a_request_is_received_close_on_exec` (received without the flag on every platform).
+>
+> **Its cost** (main's measurements, 2026-11-25). macOS, release daemon at 5c7381734, idle: the spawner's footprint
+> 1,984K fresh and 2,000K 60 s later (RSS 6,576 KiB), against the daemon's 38M (RSS 49,568 KiB): about 5 %, flat; no
+> process of the binary left after the stop. Linux (diag 2, debug, 4-core runners), a start's median on the asking
+> thread through the spawner against direct: x86_64 94.3 / 102.7 / 96.1 µs at 100 / 10,000 / 65,527 descriptors
+> against 214.4 µs / 674.5 µs / 3.26 ms; arm64 94.5 / 94.8 / 80.5 µs against 272.7 / 354.3 / 670.2 µs. Diag 3 (run
+> 45711714350 at 0b9a3f9e8, after the close-on-exec fix): `slates-ipc --lib spawner` 8 of 8 on both Linux lanes,
+> `a_child_started_through_the_spawner_holds_what_a_direct_one_holds` included, so the parity condition is met on
+> Linux. Through the spawner against direct, least / median / most: x86_64 at 100 descriptors 68.6 / 74.1 / 90.2 µs
+> against 178.3 / 188.7 / 243.2 µs; at 10,000, 66.2 / 68.5 / 76.8 against 506.2 / 534.0 / 578.3 µs; at 65,527, 65.7 /
+> 65.8 / 74.5 µs against 2.32 / 2.34 / 2.36 ms. arm64 at 100, 89.5 / 105.2 / 117.7 against 270.9 / 313.3 / 394.5 µs; at
+> 10,000, 84.4 / 100.3 / 152.6 against 371.3 / 390.7 / 424.6 µs; at 65,527, 80.9 / 91.5 / 157.9 against 674.7 / 705.9 /
+> 746.9 µs. A start through the spawner stays at 66 to 105 µs at the median whatever the daemon holds open.
+
+### A-923 — The Aways family is keyed by let-go number, and every capped cut read counts each entry's page head (2026-11-25, w-perf for main 01a20182, its churn ruling (b) and its rulings on the format and the read cap; A-870, A-767 C1 step 2b)
+
+- **Why.** At 57k a push's system allocations were 26.55 GB (main e51d998bf, 08:11 to 08:33 PST). The Aways family's
+  cut reads (`Preimages::overlay_within` over `(ContentId, u64)`) were 1.92 GB, and `encode_page` 2.39 GB across
+  families. An away's coordinate was its identity's first eight bytes, a hash. A push's let-gos therefore landed one to
+  a page, and every publication read and re-encoded each page a let-go or a bring-back touched. As history grew, that
+  became every page of the family.
+- **The key.** Each window let go takes the content store's next let-go number (`ContentStore::next_away`, never
+  reused). The number is the Aways family's coordinate (`AwayAt { number, identity }`, `Paged::coordinate`). The store
+  keeps the aways by number (`aways_by_number`) and records the numbers whose pages changed (`away_changes`). A push's
+  let-gos fill the family's tail page. A bring-back or a free touches only its own number's page. Red
+  `a_pushs_let_goes_re_encode_the_aways_pages_they_fill_not_every_page_of_the_aways_held`: 20 let-goes over 1,500 held
+  aways re-encoded 47,887 bytes of the family before, 3,701 now, against a bound of two pages and the let-goes' own
+  entries (9,732). `the_aways_lie_in_let_go_order_and_keep_their_numbers_across_a_restore` holds that a restore keeps
+  each away's number, refuses a number taken twice, and starts the next let-go past every number restored.
+- **The format.** An away's piece (kind 21) is its identity, its length and its let-go number. A restore must put each
+  away at the number its page recorded. Otherwise an unchanged page's piece and a re-encoded page disagree on where a
+  window lies, and an away can be named twice or a brought-back one kept as let go.
+- **An image written before A-923** carries kind 15: an identity and a length, no number. Main ruled it a migration,
+  not a shim. Kind 15 is read only at restore and never written. Each such away is taken back as let go, numbered after
+  every numbered away in the image's order (`ContentStore::restore_away_renumbered`). It is noted changed at its new
+  number and at its old coordinate, so the shard's next publication writes it in kind 21's form and empties its old page.
+  Counted `vcs_store.image.aways_renumbered`.
+- **Why not refuse them.** A refused away leaves its window absent. A list naming it is refused at the restore. An
+  object brought back by its bytes (`bring_back_object`, a Mercurial named file's read) finds nothing to bring back and
+  stays unread: measured at the store. At the daemon, with the old form refused, the texts still read back byte-equal,
+  by paths that are no guarantee. Subversion's whole-text read (`svn_texts::bring_whole`) puts a text's pieces, which
+  makes an absent window again. Mercurial's named files `a` and `b` came back through the recovery's segment replay
+  (`vcs_store::replay_answered`, A-636 part 2c-2). It asks the node's store for each text its records name that the
+  content store never knew, and puts it back, then lets it go (`vcs_store.hg_replay_unknown_asked` 6,
+  `vcs_store.hg_brought_back_let_go` 6, beside `vcs_store.nodes_unrestored` 6 for the refused aways' lists). That path
+  serves only texts a replayed segment names, and was made for a takeover's successor whose store never held them. The
+  bring-back by bytes a named file's later read takes (`slates_hg::push::held::bring_back_file`, then
+  `ContentStore::bring_back_object`) finds nothing to bring back where the window is absent. The reds
+  (`a_restart_on_an_image_written_before_a923_numbers_its_aways_and_reads_every_text_whole`,
+  `a_restart_on_an_image_written_before_a923_reads_every_named_pushed_file`) hold every old away renumbered, every text
+  read back, and the successor's first publication carrying no kind-15 entry.
+- **What a restart on an old image costs.** One pass over its old aways at the restore, each a map insert. The next
+  publication re-encodes the pages they lay in and the pages their numbers fill. No text is read from the node's store
+  for it.
+- **The reader goes** once every daemon has published since A-923. Images live in RAM alone, so none can carry kind 15
+  after that. The two restart reds and the test switch `content_holder::AWAYS_BEFORE_A923` go with it (GAPS).
+- **The read cap** (main's ruling: a capped read holding past its cap is a correctness bug). Every capped cut read
+  (`lists_at_cut`, `names_at_cut`, `aways_at_cut`, `pieces_at_cut`, `region_held_at_cut`, `landed_at_cut`) counted an
+  entry's bytes without the head its page spends on it (`image_pages::ENTRY_HEAD`, its key and length). A read held
+  past its cap by the heads: 1.9 times the cap for the aways, whose entries are 48 bytes against a 28-byte head. With
+  the aways' dense numbers, a split then encoded all of it in one step (14,814 bytes against the three-page bound of
+  12,288). Each read now takes `(cap, head)` and counts both. Red
+  `a_capped_cut_read_holds_its_cap_counting_each_entrys_head` (the lists held past their cap with no head counted).
+- **Measured and rejected.** Halving a split page toward its stop in one split, rather than once a turn: dead even once
+  the reads count their heads (68,712 bytes discarded and 100 turns, with and without it), so it is not in.
+- **Applied in the same change to:** `crates/vcs/src/content.rs` (`AwayAt`, `AWAY_BYTES`, `Kept::Away`'s number,
+  `aways_by_number`, `next_away`, `away_changes`, `restore_away`, `restore_away_renumbered`, the cut readers' head);
+  `crates/vcs/src/preimage.rs` (`Paged for AwayAt`); `crates/server/src/content_holder.rs` (kinds 21 and 15, the
+  Aways family's coordinates, `IMAGE_FAMILY_ENCODED_BYTES`); `crates/server/src/image_pages.rs` (`Turned`'s
+  `encoded_by_family`, the split's encoded bytes); `crates/server/src/vcs_store.rs` (`AWAYS_RENUMBERED`, the restore's
+  plumbing); `crates/server/src/vcs_store/homes.rs` and `arena_windows.rs` (the cut readers' head);
+  `crates/server/src/verbs.rs`; A-870's owed (b); GAPS.
+
+### A-926 — A shard slice's written memories keep high-water marks a successor reads, so a residency sweep walks what was written, not what may have been (2026-11-25, w-perf for main 01a20182, its rulings of 2026-11-25 on A-826's flaky sweep; amends A-744's split, A-226, A-68's journal and A-63's write log)
+
+- **Why.** `content_ranges`' status sweep failed in main's full server suite: (sweeps, idle slices, armed) (0, 3,348,409,
+  true) at its bound of sixty liveness budgets, passing alone in 29.7 s. No idle slice failed to advance. A fresh
+  1-shard audit daemon's sweep was 12,582,958 pages:
+  - the two checkpoint slots, 5,592,406, with 48 KiB resident;
+  - the delta log, 2,796,203, with 16 KiB;
+  - the write log, 699,051, with 32 KiB;
+  - the segment's log and snapshot regions, 3,495,255.
+
+  The journal and the write log were walked whole because their extents were unknown (`UNKNOWN_EXTENT`, "a predecessor
+  may have written"). Under in-process load (two spinning threads a core) each idle slice walked 4.1 pages against
+  10.6 alone, the live step quantum halved, so a sweep took 55.5 s of its 60 against 23.7 alone. The kernel's per-mapping
+  figures cannot split it: macOS answers per map entry (`mach_vm_region`), Linux per VMA (`/proc/self/smaps`), and the
+  content object is one mapping holding every shard's slice (main withdrew its ruling to skip ranges on the kernel's
+  word when shown this).
+- **The marks.**
+  - **Where:** a block in the last 40 bytes of the shard's write log region: a version word ("MARK", 1), then the
+    high-water mark of each written memory of the slice (`write_log::Marked`: the write log's region, the first and
+    second checkpoint slot, the delta log), bytes from its memory's start. No other offset moves.
+  - **Raised before the write:** the new end, rounded up to a page, is stored before the write that passes the mark,
+    with a release fence between, at the one write boundary each memory has (`WriteLog::append`; every checkpoint and
+    delta write through `verbs::ContentSlots`). A crash leaves the mark ahead of the bytes, never behind.
+  - **Falls after a give-back:** `WriteLog::purge`, and the journal's give-back (`daemon::return_dead_recovery`),
+    once the pages past it are given back.
+  - **Read at the open:** the journal is recovered over the extents (`checkpoint_log::WrittenExtents`, a slot's by its
+    place), and the write log over its own. `UNKNOWN_EXTENT` is gone: an extent is always a length.
+- **The format.** The write log's layout goes to version 3 ("WLOG", 3), its record area stopping before the block.
+  - **Version 2:** has no block, and its records may run to the region's end. It is read as before, every mark whole
+    (the assumption before A-926), until its first clear uncovers its records, writes the block, then the version 3
+    word. A crash between leaves an empty version 2 log, read whole again. Its scrub stops at the new record area,
+    since the block takes the old records' last 40 bytes.
+  - **A fresh slice:** every header word zero (no daemon opened it), so every mark is zero.
+  - **Counted** `content_range.marks.adopted`, `marks.raised` and `marks.appends`.
+  - **What a restart on an old image costs:** one sweep and one give-back of each memory whole, as before A-926, then
+    marks.
+- **Reds:**
+  - `a_version_2_log_filled_to_its_end_is_replayed_whole_then_cleared_into_version_3`: the record in the last 40 bytes
+    replayed byte for byte, every memory whole until the first clear, the append that did not fit refused full, then
+    version 3 with its marks read back. It found the first clear's scrub wiping the block it had written.
+  - `a_crash_after_a_records_bytes_leaves_the_mark_covering_them`: with the raise after the record's bytes, the
+    successor's mark read 8,192 against bytes written to 12,704.
+  - `a_growing_log_raises_its_mark_once_a_page`: one raise each of 4 pages over 116 appends; best of five interleaved
+    rounds 360 ns an append with the marks against 351 without (619 and 619 in another run): the write path's cost
+    unchanged.
+  - `a_fresh_daemons_sweep_walks_what_its_marks_cover_not_its_unwritten_journal`: the journal and write log plan 2
+    pages against 8,388,607 whole.
+  - `a_status_requests_sweep_completes_within_its_bound_under_load`.
+  - The journal's give-back oracle (`a_give_back_names_every_dead_written_byte_and_stops_at_the_last`): each restart
+    now opens over the extents its predecessor's marks carry, and every written byte stays inside the written ranges.
+- **Measured** (debug, the MacBook, 2026-11-25): the sweep 3,495,300 pages (12,582,958 before). Alone, 1.6 s over
+  40,988 idle slices (23.7 s, 1,185,392 before). Loaded, two hogs a core, 1.6 s over 40,730 (55.5 s, 3,075,443 before).
+- **The regression part 1 left, fixed (2026-11-25, main's ruling the same day).** The journal's extents are bytes, so a
+  dead range ended where its bytes did, off a page, and a give-back takes whole pages only. Every page-sized piece of
+  the top-down give-back straddled two pages: a one-page slice (the slice before a rate is learned) gave nothing back,
+  the extents fell anyway, and the recovery test's wait for pages given back never ended (38 minutes on the Studio).
+  - **The rule:** each dead range is given back to the object's page boundary at or past its last byte, within its
+    memory (the stale slot's end, the log's end), in the object's own pages, since a region need not start on one. An
+    empty range stays empty: rounded, its partial page took a share of every slice and the give-back never ended (the
+    unit test's first green run found it, 77,485 steps of nothing).
+  - **Red:** `a_one_page_give_back_takes_the_pages_of_extents_that_end_off_a_page` (daemon unit test): on main, dead
+    stale slot (0, 46) and log (0, 73) fell to nothing with 0 bytes given back; with the rule, 16,384 bytes given back
+    and 0 left. The test holds what is asked, on every platform (2026-11-27, main's Windows CI run 45948476737: both
+    native Windows jobs failed its first form, which asserted the bytes the OS took, and Windows' section views took
+    none): the whole pages the give-back asks the OS for, counted `recovery.asked_bytes` (`daemon::RECOVERY_ASKED`), 0
+    on the old rounding on any platform, 16,384 with the rule on the MacBook, all of them taken there.
+    `returned_after_idle` in `tests/recovery.rs` is bounded at sixty liveness budgets with a typed failure.
+  - **The boot test's premise:** a fresh daemon's marks say its recovery memory is unwritten, so it has nothing to
+    give back, and `a_boot_give_back_holds_its_shard_a_slice_of_cpu_a_step` failed typed on main. It now takes the
+    memory as written whole first (`Daemon::take_recovery_memory_as_written_whole`), as a daemon over an image before
+    the marks would. That method is test support only, behind `slates-server`'s `test-support` feature (and
+    `cfg(test)`), turned on by the crate's own dev-dependency on itself; with resolver 2 a dev-dependency's features
+    stay out of a normal build: `cargo tree -p slates-cli -e features --edges normal`, the `slates` binary that runs
+    the daemon, and the same for `slates-server`, `-api`, `-client`, `-mcp`, `-archive` and `--workspace` show no
+    `test-support` (0 lines each), while the dev edges show it.
+- **Part 2** (main's ruling (b) of 2026-11-25: marks, and the give-back A-746 owed): the segment's log ring and snapshot
+  slots, 3,495,255 of the fresh daemon's pages.
+  - **Where:** each partition's log ring header's spare words (32 to 56, `layout::RING_MARKS_VERSION` and after) hold
+    a version word ("RMRK", 1) and the marks of its ring and of each of its snapshot slots. No offset moves, and the
+    anchor's layout version stays.
+  - **Raised before the write:** `LogRing::write` raises the ring's mark (the record's end, or the whole ring once it
+    wraps) before its copy, and `AnchorSegment::publish` raises a snapshot slot's (its payload's end) before the
+    payload, each with a release fence.
+  - **The give-back** (`AnchorSegment::give_back_dead`, run beside the journal's in `daemon::return_dead_recovery`, in
+    what its slice leaves) takes only what no read reaches again: the ring past its tail while it has not wrapped since
+    a snapshot released it (replay reads from the head to the tail, A-71's reset putting both at the first byte), and
+    each snapshot slot past its payload (a seqlock reader takes the length only; `SparseObject::discard_racy`, its
+    bytes being racy). It works from the top down, then lowers the mark.
+  - **The migration:**
+    - a segment made before part 2 (the version word zero) is adopted at `AnchorSegment::attach`: every mark whole,
+      then the version word;
+    - a fresh segment's version word is set at creation (`init_rings`), its marks zero;
+    - an adopted segment's whole falls at its first give-back after a release.
+  - **What a restart on an old segment costs:** one walk and one give-back of each region whole.
+  - **Reds:**
+    - `an_old_segment_is_adopted_whole_then_its_give_back_makes_its_marks_exact`;
+    - `a_crash_at_every_store_of_a_give_back_recovers_the_database_and_resumes_to_the_reference`: each of seven crash
+      points recovers the history's database, and the resumed give-back reaches the reference's marks;
+    - `a_crash_after_a_payloads_bytes_leaves_its_slots_mark_covering_them` and
+      `a_crash_after_a_records_bytes_leaves_the_rings_mark_covering_them`: with the raise after the write, mark 0
+      against a payload to 12,304, and 12,288 against a record to 16,524;
+    - `a_growing_log_raises_its_mark_once_a_page` (`crates/db/tests/segment_marks.rs`): one raise a page the tail
+      crosses, 11.9 against 13.4 us an append with the marks whole (debug);
+    - `a_released_rings_pages_go_back_to_the_os`: 96 MiB released, the physical footprint 98 MiB to 4 MiB on macOS.
+  - **The sweep:** a fresh daemon's is 46 pages (3,495,300 after part 1), completing in one idle slice.
+- **Applied in the same change to:**
+  - `crates/vfs/src/checkpoint_log.rs` (`WrittenExtents`, `Journal::over`, `Journal::recover`'s extents, the extents
+    a slot by place);
+  - `crates/vfs/src/recover.rs` (`CommittedSlot::index`, `stale_index`; `slots_of_memory` public);
+  - `crates/server/src/write_log.rs` (the marks block, version 3, the migration);
+  - `crates/server/src/verbs.rs` (`ContentSlots`' raise, `read_journal`'s extents);
+  - `crates/server/src/daemon.rs` (the open, the give-back's lowering);
+  - `crates/server/src/content_ranges.rs` (the block's page in the plan, the marks' rows, the segment's regions by
+    their marks);
+  - part 2: `crates/anchor/src/layout.rs` and `segment.rs` (the ring header's marks, `region_marks`,
+    `raise_region_mark`, `give_back_dead`, `unmark`), `crates/mem/src/shared.rs` (`discard_racy`),
+    `crates/db/src/record.rs` (the ring's raise), `crates/db/tests/segment_marks.rs` and
+    `segment_give_back_footprint.rs`;
+  - A-826's and A-746's GAPS entries.
+
+### A-927 part 1 — A create on a default green this node cannot read says why: not recovered, or not made here yet, the green named (2026-11-25, w-shared for main 01a20182, its ruling of 2026-11-25 step 1; the a894 loop after A-915; amends A-654 and A-915)
+
+- **Why.** In main's a894 loop after A-915, a successor whose adoption of a repository's root green was refused
+  (A-915's `Unjoined`: the names-log part carrying the join reached only the other survivor) gave the green up. The
+  client's first push then created `main` there and was refused "the default branch holds files no commit names"
+  (`NO_EMPTY_DEFAULT`). The green held nothing; this node held no engine for it. `git_push::empty_default` answered
+  `None` for every way the default green was not an unborn, empty one. Unbound, holding files, given up and not made
+  here yet all read alike, as files. And a green this node had not recovered, whose engine was still lent, took the
+  create: an unrecovered green was written.
+- **The change.** `empty_default` answers why not (`NoEmptyDefault`), and the create's refusal carries its own words on
+  band 2 (git's `failed to update ref` in the report, as every refusal of slates' own):
+  - the default green in `ShardState::unrecovered`: "the default branch's green `<hex>` is not recovered here
+    (`<RecoveryCause::kind>`)", read before the engine, so a lent engine of a green not recovered is never written;
+  - the repository's git store or the green's engine not lent here (an adoption still materializing it, or its lineage
+    lent out): "the default branch's green `<hex>` is not made here yet; retry";
+  - no default branch, no green bound to it, or a green holding a git version, a file at its version 0 or a push it
+    owes (P2; lent as a create lends, `Greens::lend`): the old words, which are then true.
+- **Part 2, next:** an `Unjoined` adoption reads the names-log part carrying the join from its cohort through A-919's
+  read before refusing, and the deterministic red (state-log shipping held to the successor-to-be).
+- **Tests.** Red on the code before (the source change reverse-applied, the tests kept):
+  - `git_push::tests::t_a927_a_create_on_a_default_green_not_recovered_is_refused_naming_it`: the create landed (`ok`)
+    on the green recorded not recovered.
+  - `git_push::tests::t_a927_a_create_on_a_default_green_not_made_here_is_refused_to_retry` (its engine taken out of
+    its lineage): refused "the default branch holds files no commit names", a894's very words.
+- **Models.** None of `docs/wip/models/` models a push's create; no spec changed.
+- **Applied in the same change to:** `crates/server/src/git_push.rs` (the module docs' "A create", `NoEmptyDefault`,
+  `empty_default`), its tests, A-915's entry, GAPS (A-915's entry).
+
+### A-927 part 1b — Every write naming a green this shard did not recover is refused `NotRecovered`, by one check where the write takes the green (2026-11-25, w-shared for main 01a20182, its ruling of 2026-11-25 on part 1's second bug; amends A-304)
+
+- **Why.** Part 1's red found a create landing on a green recorded unrecovered whose engine was still lent. A takeover
+  that gives a green up records it in `ShardState::unrecovered` and leaves `state.greens` as it was, and a holder's
+  replica (A-908) is lent there. A verb addressed by the green's volume id answers `NotRecovered` (`verbs::find`,
+  `merge_service::find_record`). A write addressed by the green's repository read only whether the engine was lent, and
+  wrote to state this node had not recovered.
+- **The sweep** (every path that writes a green or a repository's name for one, followed to where it takes the green):
+  - `repository::push::plan`: the one interface for git's receive-pack, Mercurial's unbundle and import, the LFS locks
+    and a Subversion commit (`RepositoryLogs::append`). Each change's green is checked before its own rules: an
+    update's, a deferred update's, a create's source and a delete's (the green its name binds).
+  - `repository::push::append_versions`: an import batch's versions, appended past the plan.
+  - `repository::{create_branch, bind_branch, retire_branch}`: the owner's branch verbs (the source, the green bound,
+    the green the retired name binds).
+  - `verbs::judge_submission`: a submit's verdict, the owner's half, local or asked by `work_home` (`owner_judge`).
+  - Part 1's `git_push::empty_default`, already landed, keeps its own words, which name the green.
+  - Not a boundary: a work's edits, reads and conflicts (`merge_service::require_work`), which write the work and not
+    its green; `DestroyRepository`, still served, as `verbs::destroy_unrecovered` serves a volume's destroy; the
+    store's internal holds (`vcs_store::name_holds`, `svn_texts`), which run under the verbs above.
+- **The check.** One method, `ShardState::recovered(green) -> Result<(), Refusal>`: `NotRecovered` with the recorded
+  cause, or `Ok`. Each boundary above calls it before it reads the engine, and `merge_service::find_record` now calls
+  it too.
+- **Tests.** Red on the code before, each for one boundary (`repository::push::tests`):
+  - `t_a927_a_push_naming_greens_not_recovered_refuses_each_change`: an update, a create from it and a delete, each
+    refused by index (before, all three applied);
+  - `t_a927_an_import_batch_onto_a_green_not_recovered_is_refused` (before, recorded);
+  - `t_a927_the_branch_verbs_naming_a_green_not_recovered_are_refused` (before, `CreateBranch` made the green);
+  - `t_a927_a_submit_into_a_green_not_recovered_is_refused` (before, accepted at version 1).
+- **Models.** None of `docs/wip/models/` models a give-up's record or a verb's refusal of it; no spec changed.
+- **Applied in the same change to:** `crates/server/src/{state,repository,merge_service,verbs}.rs`,
+  `crates/server/src/repository/push.rs` and its tests, A-304's entry, GAPS (A-915's entry).
+
+### A-927 part 2 — A successor sees a join its takeover adopted, reads one it lacks from the names log's cohort, and hands a lineage over only once its pending members are in it (2026-11-26, w-shared for main 01a20182, its ruling of 2026-11-25; the a894 loop, 3 of 41 runs; amends A-908, A-915 and A-919)
+
+- **Why.** main's a894 loop (debug, 03c736286, 2026-11-25) failed 3 of 41 runs at any load. In each the successor
+  gave the root green up ("waiting on its refused"), and the first push was refused. The root's join shipped to the
+  owner and the other survivor, its f + 1, and never to the successor.
+- **The cause.** A takeover adopts a state log's newest part and commits it under the successor
+  (`takeover::commit_adopted_at`), which installs the acceptor directly. A shipped part goes through
+  `fleet::after_held_record`, which notes a names-log part's lineage memberships (`merge_service::note_names_part`);
+  the adoption skipped that. `memberships` is built once and then only noted, so it never learned the join the
+  successor's own acceptor now held. Each adoption attempt answered `Unjoined` (A-915) until the green was given up.
+- **The change.**
+  - The adoption commit notes a state-log part it holds, as a shipped part's hold does.
+  - An adoption that finds no membership for a family green asks `ledger_read::join_read` before refusing:
+    - it notes the held parts of the family's names log again (`merge_service::note_names_register`): a join held but
+      not noted is seen;
+    - the join still unknown, it reads the positions the successor lacks below the log's adopted position from the
+      log's cohort, A-919's one read (`ledger_read::want`), and waits (`Later`, counted
+      `merge.takeover.adopted_unjoined_reading`; each wait an attempt toward the takeover's bound);
+    - it refuses `Unjoined` only where the read went past tolerance, where it holds the log chained whole through its
+      adopted position with the join in none of it (A-915's case), or where no names log of the family is held or
+      adopted here, each counted by why (`merge.takeover.adopted_unjoined.{past_tolerance,log_whole,no_names_log}`).
+  - A read's held parts are noted too (`ledger_read::hold_adopted`).
+  - The lineage's hand-over (`green_adopt::take_engine`) waits for the family's members still pending adoption here,
+    each in the lineage at its adopted version, not for the lineage's current members. The read test found the old
+    rule's unbounded wait 2 times in 5 (`merge.takeover.lineage_waits_for_members` 3,977, no attempt spent). The
+    root's replica reached its version before its branch was in the lineage and took the lineage alone. The branch's
+    adoption then rebuilt a second root to branch from, never pending, so never "at its adopted version", and waited
+    for it without end. The wait is now bounded by the awaited members' own adoptions: each is pending, so it spends
+    attempts toward the bound and is given up past it, or it waits on a finite build. A member whose replica is at its
+    version waits on no other member that is also at its version.
+- **Test support.** `Daemon::hold_state_log_shipping_from(peer)`: the owner ships its state logs' parts to every
+  candidate but `peer` (`state::StateLogShipHold`, test-support only, never set outside a test's hook);
+  `Daemon::names_log_positions(member)`: the positions of a family's names log a node holds.
+- **Tests.**
+  - Fleet `a927_a_successor_the_roots_join_was_held_from_adopts_it_and_takes_a_push`. The creation holds its parts off
+    every member until a has listed the root, ranks the survivors for the family as a takeover will
+    (`rendezvous_first`), and then holds the parts off that one alone, so the other survivor holds the join. a is then
+    killed and the push goes to the successor. Red before: 51 `Unjoined` answers, the root given up, the push refused
+    (part 1's words).
+  - Fleet `a927_a_successor_reads_a_join_below_its_names_logs_newest_part_and_takes_a_push`: as above, then a branch
+    made, its part held off the successor too. The takeover adopts the branch's part, and the root's join comes only
+    by the read (`fleet.ledger_read.join_wanted` 1, asked 2, the first refused by a cohort member not yet on the
+    takeover's generation). Red 2 of 5 before the hand-over's change; red without the read.
+  - `merge_origin::tests::a927_an_adoption_sees_a_join_held_but_never_noted` (red: `Unjoined` at once).
+  - `merge_origin::tests::a927_a_lineage_waits_for_a_pending_member_not_in_it_yet` (red: the root took the lineage
+    alone).
+  - `merge_origin::tests::a927_a_lineage_never_waits_for_a_member_no_longer_pending` (red: no engine, for good).
+  - A-915's and A-908's unit tests, and a894's and A-915's fleet tests.
+- **Models.** None of `docs/wip/models/` models the memberships a holder notes, an adoption's wait for a join or a
+  lineage's hand-over. `FencedLedger.tla` models the read's fold, which this change calls unchanged.
+- **Applied in the same change to:** `crates/server/src/{takeover,ledger_read,merge_origin,merge_service,green_adopt,
+  state,daemon,fleet}.rs` (each module's docs where it states the rule), `crates/server/tests/fleet.rs`, A-908's,
+  A-915's and A-919's entries, GAPS (A-915's entry).
+
+### A-928 — A shard's step quantum is its wake estimate held to half 84a's loaded bar (2026-11-25, w-svn for main 01a20182, its rulings of 2026-11-25 on release probe 5 (a) and (b); goal 93, 84a; amends §4.3's derived quantum and A-31)
+
+- **Why.** A step runs to the first check at or past its quantum, so it is one quantum and the unit begun before that
+  check. The quantum is the shard's online wake estimate (§4.3, A-31), seeded with the boot probe's mean wake, and the
+  daemon's fixed step budget is that mean too. Load delays wakes, so it grows both, and nothing bounded them. In A-920's
+  release probe 5 (99 runs, load 38-56) the learned quantum read about 1.05 ms: every step that filled it, of every
+  label, was past 84a's 1 ms loaded bar, which goal 93 holds each step to. 554 steps were over 1 ms. While the quantum
+  stands above the bar, no slicing meets it.
+- **The change.** `WakeTracking::quantum_ceiling_ns` bounds `ShardContext::quantum_ns`, the estimate min the ceiling,
+  so the harvest cadence, the long-step count and every cooperative slice (`step_budget_ns`,
+  `DaemonConfig::step_quantum_ns`) read the bounded quantum. `wake_cost_ns` stays the estimate, since what a wake
+  costs (a hold's pay-off, the counters, the pulse) is not a step's length. The daemon derives the ceiling as
+  `STEP_QUANTUM_CEILING = LOADED_LATENCY_BAR / 2 = 500 µs` and holds its fixed step budget to it too, so the boot's
+  slices are sized by it. The runtime's own configuration has no ceiling (`NO_QUANTUM_CEILING_NS`).
+- **The formula and its premise.** A step is at most its quantum plus one unit. A unit is sized within a quantum, so a
+  step is at most two quanta, and 2q ≤ bar is q ≤ bar / 2. Each slicing's own size holds a unit there: a copy-bound or
+  hashed slice is half the live quantum at the machine's measured rate; a paced walk's unit is one key, path or
+  effect; and a gathered list is sized once (A-920 3i), so no unit's extend copies the list at a doubling (probe 5's
+  gather ran 0.27 ms past the check before it). The import judge's first unit was not (`Green::decide_first`,
+  557 µs median, past 1 ms in 39 steps), and A-920 3j walks it a content path a step. A quiet wake is 1.7-10 µs (A-223), so the
+  ceiling binds only under load.
+- **Tests.** Red first: `a_wake_learned_past_the_bar_steps_by_the_quantum_ceiling` (`crates/rt/tests/wake_estimate.rs`)
+  tracks a shard whose estimate stands at 2 ms, with a 500 µs ceiling. With the field present but unread, its task's
+  `step_budget_ns` was `Some(2000000)` against `Some(500000)`. It now reads the ceiling, the wake cost stays 2 ms, and
+  a shard with no ceiling steps by its estimate. `a_quantum_learned_past_the_loaded_bar_is_held_to_half_of_it` (server
+  `config`) holds a 2 ms boot's budget to the ceiling and leaves a 10 µs boot's its own, both estimates ceilinged.
+- **Owed:** main's macOS 84a round, since the ceiling changes loaded latency; release probe 6, each step judged against
+  the quantum it ran under; and the loaded long-step counts, which a smaller loaded quantum can raise.
+- **Models.** None of `docs/wip/models/` models the step quantum; no spec changed.
+- **Applied in the same change to:** `crates/rt/src/runtime.rs` (`WakeTracking`, `NO_QUANTUM_CEILING_NS`),
+  `crates/rt/src/shard.rs` (`quantum_ns`, `wake_cost_ns`), `crates/server/src/config.rs` (`LOADED_LATENCY_BAR`,
+  `STEP_QUANTUM_CEILING`, `hold_quantum_to_bar`), `crates/merge/src/engine.rs` and `engine/computing.rs` (A-920 3i's
+  sizing), §4.3's derived constants, A-920's 3i, GAPS (84a's step quantum).
+
+### A-929 — A new Mercurial line owes its push and is made when first reached, through the one door: P2's Mercurial half (2026-11-26, w-hg for main 01a20182, its ruling (A) of 2026-11-26 on the many-heads push's (2) and (3); A-812, A-823, A-857, A-618, A-641)
+Applied in the same change to:
+- `crates/hg/src/push/tree.rs`: `changeset_tree`, the name an owed push gives a changeset's tree (its node); a
+  `Layout` laid out for an owed push (`Layout::lay_out_owed`, a changeset a call), each changeset resolved to its root
+  directory (`Trees`' roots), and lent as the build's objects for a turn (`Layout::lend`); the file revision a turn
+  waited for asked of the node's changeset store (`Layout::waited`). Held by
+  `push::work_tests::a_lines_owed_push_materialized_is_the_eager_work_byte_for_byte`.
+- `crates/server/src/repository/hg_push.rs`: a new line is `BranchChange::CreateDeferred` (`owed_line`), its work never
+  built at the push; its trees laid out at materialization (`owed_layout`, a let-go changeset or manifest text read from
+  the node's changeset store and given in its object's place, as a push's work's layout reads one) and lent
+  (`lend_owed`); a waited file text brought back (`text_brought_back`, the push's own); a push moving a line that owes
+  makes it through the door first (`built_works`, `green_ready::made_for`), pinned until the push ends.
+- `crates/server/src/vcs_store.rs`: `with_owed_push_objects` takes the owed line's layout beside its repository and
+  lends Mercurial's objects through it; git's unchanged.
+- `crates/server/src/vcs_store/hg_made.rs`: `head_of` answers a line that owes its push from the debt's head, so a
+  push's read of the lines and the served view's bookmarks never materialize one.
+- `crates/server/src/green_ready.rs`: a Mercurial line's trees laid out before its build's first turn (`laid_out`),
+  kept for its turns and dropped at its end; a waited file revision asked and brought back (`Turned::Asked`,
+  counted `merge.green.materialize_texts_asked`); the first read's wait counted most
+  (`merge.green.materialize_wait_ns_most`); pins (`Pinned`, `made_for`), never dropped back to owing by the bound
+  while held.
+- `crates/server/src/repository/push.rs`: a deferred create counts no miss; the record's version bytes counted most
+  (`repository.push.entry_versions_bytes_most`).
+- `crates/server/src/replica_build.rs`: a holder's replica of an owing line laid out and lent as its owner's (`laid_out`,
+  `Turned::Asked`; the replica half, below); `begin`, the build `wanted` begins, apart from it.
+- GAPS (the landing spin's (2) and (3); A-812).
+
+- **Why.** A push of a history with many heads made each new line from the line it branched from at the version read
+  before the push. In a fresh history that base is the empty `default`, so each new line's work was its whole tree: its
+  build and commit walked the tree (the landing spin's (3): 123 ms a line at 452 heads, debug), and its chain entry
+  carried the tree into the landing's one record, which grew with heads times tree (the landing spin's (2): 377 ms of
+  the 452-head step; w-hg's probe, 2026-11-26, debug: 32 lines of a 200-file tree, 33 versions in 329,007 bytes, about
+  10 KB a line for a one-file change). git's creates had owed their pushes since A-823; Mercurial was the one tool left
+  making a whole tree a new line, eagerly. Main ruled (A): P2 for Mercurial, over (B) (a create from a version its own
+  entry makes, which still leaves a lone new line whole) and (C) (the chain entries out of the record and the judge in
+  units, which changes the most and fixes nothing at the root).
+- **What.**
+  - A new line's change is `BranchChange::CreateDeferred`: the push its green owes is `DeferredPush::of` the push the
+    eager create would have built, based at the new green's version 0, its trees named by their changesets' nodes
+    (`changeset_tree`), its head the head changeset. The landing makes the green and makes it owe (A-812): no work is
+    built, judged or committed for it, and the record carries the debt's encoding (about 150 bytes), not a tree.
+  - A materialization lays out the push's base changeset's tree and its head's, a turn each, over the repository's
+    committed index. A changeset's or manifest's text let go once landed (A-767 C1's P5) is read whole from the node's
+    changeset store and given in its object's place. The layout is then lent each turn of the green's own owed build
+    (`Green::materializing`) as its objects, through `with_owed_push_objects`, the one lend behind which git's objects
+    are lent too: one builder over one input, A-618's, as the eager create's and a push's work's. A file revision whose
+    text was let go stops the turn `NotYet`; its text is asked of the changeset store and brought back into the content
+    store, then the unit taken again.
+  - The work's identity hashes its push's name and base (A-618), so an owed line's work is a hash apart from the eager
+    create's, which hashed the base line's version and was rebased to 0; its files, its head and its head's identity
+    are the eager create's, by construction, and held so twice: the work byte for byte in the hg crate, and a line made
+    after a restart against a repository whose `default` holds the same head eagerly.
+  - A line's head is read from its debt while it owes (`hg_made::head_of`): the push's classifier and the served view
+    read the lines' heads without making any. A push moving a line that owes makes it first, through the door
+    (`green_ready::made_for`), as git's commands do, since its work is built on the line's content; the lines it made
+    stay pinned until the push ends, so the bound on materialized greens drops none of them back meanwhile.
+  - A line's first read waits for its build (P2's rule), counted most from the build's start to its commit.
+- **Measured** (debug, this Mac, 2026-11-26): the 200-file, 32-head push's record carries 14,335 bytes of versions
+  against the eager 329,007, its landing step building no line's work; a line's first read waited 156 ms for its build.
+  Release: main's probe on the 452-head history.
+- **Held by.** `hg_push::tests::t_goal93_a_push_of_many_new_lines_records_each_as_its_owed_push_not_its_tree` (red:
+  329,007 bytes of versions, a tenth the bound), `an_owed_line_made_after_a_restart_reads_as_the_eager_line`,
+  `an_owed_lines_build_dropped_mid_way_names_nothing_and_is_made_again`,
+  `t_goal93_a_push_moving_many_heads_judges_their_works_ahead_of_its_landing_step` (the moved lines made through the
+  door, then judged ahead), `daemon::tests::t_goal93_a_push_of_many_heads_lands_its_new_lines_outside_its_landing_step`,
+  and the hg crate's oracle above.
+- **The replica half** (same day, main's order): a holder's replica of a line that owes is made as its owner's line is.
+  `replica_build` lays the push's trees out before the build's first turn over the repository's store on the holder
+  (`laid_out`, `hg_push::owed_layout`, its store's replay waited for first), lends them each turn through
+  `with_owed_push_objects`, and brings a waited file text back from the changeset store. Red first:
+  `hg_push::tests::a_holders_replica_of_an_owed_line_is_made_and_reads_as_the_owners_line` (made 0, refused 1 before;
+  made 1, refused 0 after), its replica's files and head identity the owner's line's.
+- **Ruling R, piece (i)** (main 01a20182's ruling of 2026-11-26 ~09:55 with its corrections of 10:50: a holder replica
+  can only be made of a changeset the region holds, so the changeset is homed, through git's homing path and A-727's
+  barrier, never each named text; shipping bytes inline, S, rejected). Applied in the same change to:
+  - `crates/store`: a changeset's `Record` section keyed by its identity as its `Payload` is (`SectionKind::keyed`):
+    hashed as written, kept on replay, forgotten with the changeset, read back by `Store::piece`.
+  - `crates/hg/src/import/record.rs`: record v12 (`write_homed_run_reference`, `homed_run_of`): the head, then the
+    segment list's identity, length and the sequence it landed at. The segment list (`write_segment_list`,
+    `segment_list_of`: "SHGL", version 1, a count, then each segment's sequence and its `Record` and `Payload` by
+    identity and length, 88 bytes a segment). v11 (ranges) is withdrawn, no longer written or read (CLAUDE.md §2
+    item 7).
+  - `crates/server/src/repository/hg_run.rs`: a segment's `Record` and `Payload` are put whole in the content store,
+    their buffers dropped (`segment_held`), and each is homed at `f + 1` for the push's attempt (`homed_for`). It then
+    lands from the content store a piece at a time (`HeldSegment::landed`), and each section is let go at its home as
+    a landed git pack is (`Landed::Pack`, brought back by `disk.piece`). (`Texts` not homed, an index derived from the
+    other two, was main's ruling 1, superseded on piece (ii), below.) At the entry, the list is homed, landed as a changeset of its own and let go (`list_landed`);
+    it is never held for the region past its landing (correction 3). A homing short refuses the push (`hg_push`'s
+    `HOMED_SHORT`) with nothing recorded and the attempt's holds let go (A-727 (d1a)); committed, they move to the
+    repository's records.
+  - `crates/server/src/vcs_store.rs`: a v12 record's replay reads its list back from the node's store by identity
+    (`keyed_bytes`, held to its BLAKE3 before it is decoded) and replays the sequences it names.
+  - Each landed segment is counted by section (`vcs.hg.segment_landed_{record,payload,texts}_bytes`, for a push and an
+    import), so main reads the held bytes from status.
+- **Held by.**
+  - `hg_push::tests::a_push_whose_changeset_is_not_durable_at_its_homes_is_refused_and_records_nothing`. A successor
+    daemon over the same segment, its anchor's content object gone, publishes no image, so no home can make anything
+    durable. The push is refused `HOMED_SHORT`, its homing counted short, with nothing in the register and nothing held
+    for the region. Red with the homing bypassed: accepted, its entry naming segments no home held.
+  - `a_pushs_landed_segments_are_counted_by_section` (red: 0 payload bytes against 410 chunked).
+  - The store's `a_landed_record_is_read_back_by_its_identity_until_its_changeset_is_forgotten` (red: the record read
+    `None`).
+  - The hg crate's golden and hostile tests of v12 and the list, and `a_dropped_run_is_forgotten_and_the_next_push_lands_past_it`,
+    which now reads the run's first sequence from the list.
+  - Conditions tried for the red that the product cannot reach: a daemon with no content object refuses the
+    repository's create (`ContentUnavailable`) before any push, and the homing budget has no input a configuration can
+    shorten (`fleet::homing_budget`: the live commit's deadline or the homing window, whichever is longer).
+- **Owed** (ruling R, piece by piece). (ii): a holder fetches the segments its store lacks by identity from the region
+  before each replay, and its recompute of an hg line's second version is accepted with the owner's identity (today
+  `merge.recompute_mismatch`); svn's holder path red in the same piece; the Mercurial fleet-takeover CLI test
+  `#[ignore]`d with its command. Then an import's run (v9) and a single pushed or made changeset (v7), homed the same
+  way, before unit 43.
+- **Ruling R, piece (ii): the segment homed as it landed, and a holder lands it verbatim** (main 01a20182's ruling of
+  2026-11-26 on w-hg's finding, Option A; its ruling 1, `Texts` derived on the holder, superseded). Why: `Texts` is the
+  intake's index (each revision's text identity and length, its base text's identity, its chunk's place in the
+  `Payload`), which a segment's `Record` does not carry (its rows name the base by node and the plain delta's length,
+  and a stock chunk is not self-delimiting). Deriving it on a holder would be a second producer that must equal the
+  intake's byte for byte: a chunk-boundary walker, a new parser of external bytes (zstd's frame size), a dependence on
+  the `Record`'s row order and base resolution through a part-replayed index (CLAUDE.md §2 item 7). Homed as landed, it
+  has one producer, and each holder appends "the same changesets with the same identities" (A-767 item 5) by
+  construction. It holds no RAM: about 150 bytes a revision, homed and let go at its home once landed, as the other two
+  are (about 150 MB more of region wire and disk for the 57k, read from the section counters). Applied in the same
+  change to:
+  - `crates/store`: a `Texts` section keyed by its identity too (`SectionKind::keyed`), forgotten with its changeset.
+  - `crates/hg/src/import/record.rs`: segment list version 2, each entry naming its `Texts` by identity and length (128
+    bytes a segment); version 1 no longer read.
+  - `crates/server/src/repository/hg_run.rs`: a segment's `Texts` put, homed, landed from the content store and let go as
+    its `Record` and `Payload` are.
+  - `crates/server/src/vcs_store.rs`: `homed_run_on_store`. Before a rebuild replays a v12 run (a holder's replica, a
+    takeover's rebuild), the list and each segment the node's store lacks at its sequence (by its `Record`'s identity)
+    are read from their region homes by identity (`homes::read_in_region`, which takes only bytes of the identity asked)
+    and landed verbatim at the owner's sequence (counted `vcs_store.hg_run_fetched`, refused `Unlanded` and counted
+    `..._unfetched` where a section could not be had). A recovery's own replay reads its own store.
+  - Held by `hg_push::tests::a_holders_run_lands_the_owners_segments_byte_for_byte_by_identity`, the oracle: a push of
+    several segments made whole on a second node's store, each segment and the list fetched once and none on a second
+    pass, every section on the second store the owner's byte for byte by identity. Red with the fetch refused: the run
+    not made whole.
+  - Owed in R (ii)'s next pieces: the holder's recompute of an hg line's second version accepted with the owner's
+    identity (today `merge.recompute_mismatch`); svn's holder path red; the Mercurial fleet-takeover CLI test
+    `#[ignore]`d with its command. A remote home that never lands an object it keeps holds it in RAM, as git's do.
+- **One barrier a home shard, and a crash's holds resolved by the attempt** (main 01a20182's order of 2026-11-26 after
+  r42 at 20a49642c: a push 89 to 123 s and a restart's CPU 48.0 to 57.7 s; each homed object waited for its own home's
+  publication, and `verbs::publish_shard` re-images every volume of the shard; homes.rs: "One barrier serves every
+  window kept before it: group commit per shard"). Applied in the same change to:
+  - `crates/server/src/vcs_store/homes.rs`: `home_in_region_deferred`, this node's keep not waited for, its home shard's
+    latest ticket kept for the caller. A remote home still answers kept once its own image is published: the next piece
+    (main's order: the remote acknowledges at once, and one "published through ticket N" exchange a home a push carries
+    the barrier, a wire version of its own, with the Mercurial fleet-takeover CLI test `#[ignore]`d with its command).
+  - `crates/server/src/repository/hg_run.rs`: a push's homings deferred, and after its list is homed and landed it waits
+    once on each home shard's latest ticket (`list_landed`), before its record names anything. A wait short refuses it
+    `HOMED_SHORT`.
+  - Record v13 (`crates/hg/src/import/record.rs`) names the push's attempt (its node, process and number); v12 is no
+    longer read. A resolution of a hold a crash left (`homes::resolve_step`) now has a Mercurial arm: the hold of an
+    attempt some record committed is named, since the record names its segments only through its list. Before, no
+    Mercurial record named a hold, so a crash between the entry and its settle let every segment's hold go.
+  - `homes::home_of` ranks a node's shards by their place (their partition), never by their runtime id. A shard's id is
+    made afresh each start and numbered across a process's daemons. Ranked by it, an in-process successor numbered 1 and
+    3 where its predecessor had 0 and 2 moved every home and read 54 of 55 homed objects as held nowhere, while the shard
+    image keeps what each partition held. A sibling, not changed here: `vcs_share::place` ranks the node's shards by id
+    for where a push's work runs, which nothing persists.
+  - Held by:
+    - `hg_push::tests::a_many_segment_pushs_homing_publishes_once_a_home_shard`: red 55 publications for 55 objects on one
+      shard, at most the shards after.
+    - `a_crash_after_a_pushs_answer_loses_no_object_its_record_names`: two shards, crash after the answer. Red with the
+      barrier taken out: 29 of 55 lost.
+    - `a_crash_between_a_pushs_entry_and_its_settle_resolves_every_hold_by_the_attempt_its_record_names`: settles held
+      unsent, then a resolution pass on the successor. Red with the Mercurial arm off: 26 of 55 lost.
+    - `homes::tests::an_identitys_home_is_the_head_of_the_one_rendezvous_ranking_and_homes_spread`: the same place
+      whatever the shards' ids.
+- **The remote home's barrier, one exchange a home a push** (main 01a20182's order of 2026-11-26: "a measured gap is
+  fixed now, never left owed"; r42 at 30de9030f read the local barrier once a home shard, push 63 s). Applied in the same
+  change to:
+  - `crates/cluster/src/homes.rs`: home wire 0x87. A put and a put's part say whether they are answered once durable
+    (`durable`, as every put was) or at once. `Kept` names the home shard's place among the member's shards (never its
+    runtime id) beside the generation. `HomeMessage::Durable` carries a sender's tickets at one home (at most
+    `DURABLE_MOST`) and is answered `Published` with how many of their images are. A member of 0x86 is refused typed by
+    the version rule.
+  - `crates/server/src/vcs_store/homes.rs`:
+    - a remote home answers a put asked at once as soon as it is kept (`keep_put`), and serves a barrier
+      (`durable_answer`);
+    - `home_in_region_deferred` asks remote homes at once and keeps each home shard's latest ticket in a `Barrier`;
+    - `barrier_published` waits on this node's tickets and sends one `Durable` a remote home, counted
+      `vcs_store.homes.remote_barriers`;
+    - git's homings and the healer still ask durable, unchanged.
+  - `crates/server/src/repository/hg_run.rs`: a push's one barrier is `barrier_published` over its run's `Barrier`.
+  - `crates/server/src/vcs_share/place.rs`: `first_by_place`, the one ranking of a node's shards by place.
+    `homes::home_of` and a push's `intake_shard` both use it (the sibling found above).
+  - Held by:
+    - `homes::tests::puts_asked_at_once_are_kept_unpublished_and_one_barrier_a_home_publishes_them`: eight puts kept with
+      no publication, then one barrier publishing once a home shard. Red with the flag ignored: 8 publications.
+    - `vcs_share::place::tests::a_pushs_intake_shard_is_ranked_by_place_whatever_the_shards_ids`: red, renumbered shards
+      moved push 0 from place 3 to 0.
+    - The wire's `a_barrier_reads_back_whole_and_a_hostile_one_is_refused_by_kind`.
+    - Across real processes, `crates/cli/tests/hg_takeover.rs` (`#[ignore]`d, run as
+      `SLATES_TEST_HG=hg cargo test -p slates-cli --test hg_takeover -- --ignored`): three anchors at `f = 1`, stock hg
+      pushes, the owner killed with one in flight, a survivor serving every acknowledged changeset in order, `hg verify`
+      clean.
+- **The settle queue, batched and bounded** (main 01a20182's order of 2026-11-26, after piece (i): its settles were one
+  region exchange an object, two a segment, about 4,200 for the 57k, in a queue with no bound; CLAUDE.md §2 item 8).
+  Applied in the same change to:
+  - `crates/cluster/src/homes.rs`: home wire 0x86, `HomeMessage::Settle` (an attempt's holds of many objects moved or
+    let go in one message, its identity field all zeros, at most `SETTLE_MOST`, the chunk cap over 32) answered
+    `HomeOutcome::Settled { settled }`; a member of 0x85 is refused typed by the version rule.
+  - `crates/server/src/vcs_store/homes.rs`: an attempt owes one `Settle` of every object it homed (a short homing's
+    object let go with the rest); `settle_in_region` settles it with one call a home shard on this node and one message
+    a remote home (in parts of `SETTLE_MOST`); a home serves one with one call a shard, a move counted once that shard's
+    image holding it is published. Bound: `settle_bound`, `clients_per_shard × region slots` (the requests a shard holds
+    at once), over the attempts in flight and the settles owed together, so the queue never passes it; an attempt past
+    it is refused its owner, `HomeRefused::AttemptsAtBound`, counted `vcs_store.homes.attempts_at_bound`, before
+    anything is homed. A git push so refused answers `Unlanded::AttemptsAtBound`, a Mercurial push `PUSHES_AT_BOUND`,
+    each in slates' words to send it again.
+  - Held by `hg_push::tests::a_many_segment_pushs_attempt_settles_its_homed_objects_as_one` (red: 37 settles for a
+    push of 18 segments; 1 after) and `a_push_past_the_shards_attempts_bound_is_refused_typed_and_the_next_lands` (red:
+    no bound, the push accepted), the wire's `a_settle_reads_back_whole_and_a_hostile_one_is_refused_by_kind`, and git's
+    A-727 (d1a) tests, which now wait for one settle an attempt.
+- **Owed.** The release measure of the first read's wait on the 452-head history (main's probe).
+
+### A-921 part 3 — An owner's owed state-log parts ride its shard's recovery image, are owed again at a warm start, and are persisted before they ship (2026-11-26, w-shared for main 01a20182, its rulings of 2026-11-26 22:39 to 23:00; A-921's second mode's (1); closes A-636's owed "parts rebuilt after the owner restarts")
+
+- **Why.** A-921's second mode, about 1 run in 6 of the owner-restart scene: a not taken over by its warm restart,
+  every push after it refused `unable to commit`. Red with the old holder's refusals printed
+  (`fleet::RefusedRecord`, `Daemon::last_record_refusals`): a's post-restart names-log part refused 21 times
+  `Behind { held: Some(2) }` at position 4. Record and holder agreed on generation, epoch and authority; the holder
+  lacked position 3. Part 3 had shipped before the restart. The candidate the scene later stops acknowledged it, and
+  the old holder had not yet. A warm restart rebuilt the owner's parts (`ShardState::state_logs`) empty, so nothing
+  re-shipped part 3. The old holder's own read could not fill it either: below where a's restarted hold begins, a
+  counts as one gone, and the newcomer held nothing.
+- **The image's new field.** The shard's held image carries every part its owner shard still owes some candidate, a
+  piece each (`content_holder`'s kind 22), keyed by the log's register and the part's position; its bytes are the
+  part's register value. It rides the one held-piece path: a checkpoint's every piece (`held_image_unpaged`), a
+  delta's put and removed pieces from the parts held or let go since the last committed publication
+  (`StateLogs::changed`, `held_changes`), the commit (`held_committed`), the split (`split_held`, a part that is not
+  its register's record refused typed) and the restore. Image layout 36 and delta format 14. No reader of 35 or 13 is
+  kept: an older image never carried the parts, so reading it as owing none would lose them without a word, and it is
+  refused by its version (CLAUDE.md §2.7). Key order is register, then position, so two builds encode alike.
+- **The warm start's re-owe rule.** Each restored part is owed again to every candidate, none of their
+  acknowledgements known, so the record plane ships it once more. A holder acknowledges a record it already holds
+  (the same value at the same epoch is accepted, `Acceptor::check`), so a re-ack is idempotent, and the part is let
+  go once every candidate's acknowledgement comes, as before. Restore is guard-then-apply: an image whose parts pass
+  the bound `state_log::admit` keeps is refused typed before anything of it is restored (`state_log::restorable`,
+  `HeldRefused::OwedPastBound`). The check is exact: `admit` holds the parts under `state_log::bound` before each
+  operation, so they pass it by at most the newest admitted operation's own parts, which all name its identity. The
+  parts' bytes, less the largest share one operation's identity holds, must be under the bound.
+- **Persisted before shipped.** A part was taken into `StateLogs` after its operation's publication (`take_made`),
+  so a restart before the shard's next publication lost it with the image none the wiser. This was the fix's first
+  run, still red. The record plane now publishes the shard when it holds a part no committed image carries yet,
+  before that pass's heads ship (`fleet::ship_shard_heads`), as a holder publishes before it acknowledges. A refused
+  publication holds the state logs' heads back that pass, counted `fleet.state_log.parts_unpublished`. Past
+  `state_log::held_back_bound` passes in a row (the failover delay's worth of the fleet's periods, the bound a
+  taken-over object's materialization gets), `admit` refuses the repository's next change with the publication's
+  own refusal, counted `repository.state_log.parts_held_back`. A refusal that persists is then surfaced typed, never
+  left to stall at the barrier in silence.
+- **Copies once a part is let go.** A part is let go once every remote candidate acknowledged it
+  (`StateLogs::let_go_held`). At the candidate floor `2f + 1` (`register::candidates_for`, a domain-rich
+  neighbourhood) that is `2f` copies without the owner, at least `f + 1` for every `f >= 1`, so the owner's hold is
+  surplus for a let-go part. A placement short of the floor (a region of fewer members, or a domain-poor
+  neighbourhood) has `c` candidates, `c >= f + 1` since a commit needs `f + 1`, and lets a part go at `c - 1` copies:
+  exactly `f` where `c = f + 1`. There an owner's warm restart still spends one of `f` on a let-go part, so GAPS keeps
+  the owner's-hold item open, narrowed to that case. The owner's hold itself keeps a state log whole, unbounded
+  (`compact_below` is for single-value registers only), a §2 item 8 finding recorded with it.
+- **(2), owed and named.** The green's next version stayed unacknowledged at the old holder. Before the restart that
+  follows from (1): a holder builds an owing replica from the repository's objects, which ride the names log
+  (`replica_build`), so v2's deferred push could not build without the missed part. With (1) fixed the build runs
+  (`replica_build.made` 1), but a's merge plane never ships a pending version again after its restart: v2 acked [a]
+  and shipped once, v3 and on shipped none, nothing to the newcomer. So the push still never lands, 3 of 3 pushes
+  refused. GAPS names it; its fix will owe a warm start's pending versions again by the same rule, and assert the push.
+- **"held 1", measured.** The owner-restart scene asserts that every position the newcomer holds is at or above where
+  a's restarted hold begins (`Daemon::owner_hold_start`), so none was adopted on the old holder's word alone; both are
+  recorded. The scene stays ignored for (2).
+- **Tests.**
+  - Fleet `a921_a_holder_that_missed_an_owners_part_before_its_warm_restart_is_shipped_it_after`. Its red is
+    deterministic: a holds its state-log parts off the old holder (`Daemon::hold_state_log_shipping_from`, lifted by
+    a's restart), so the old holder misses a push's part every run. Before: the old holder held positions 2 and 3 and
+    refused position 5 `Behind { held: Some(3) }` 21 times. After: it holds 2 to 7, none refused.
+  - Units: `state_log::tests::an_owners_parts_restored_from_its_image_are_owed_again_to_every_candidate`,
+    `an_images_owed_parts_past_one_operations_share_of_the_bound_are_refused`,
+    `parts_held_back_past_the_bound_surface_the_publications_refusal`; the held-pieces oracle
+    (`daemon::tests::folding_every_held_delta_over_its_checkpoint_gives_what_the_shard_holds`) now owes and lets go
+    parts in its histories, so it runs at a nonzero owed count.
+- **Models.** None of `docs/wip/models/` models the recovery image's pieces or the owner's parts; no spec changed.
+- **Applied in the same change to:** `crates/vfs/src/{recover,checkpoint_log}.rs` (the versions),
+  `crates/server/src/{content_holder,state_log,fleet,verbs,state,daemon}.rs`, `crates/server/src/state_log/tests.rs`,
+  `crates/server/tests/fleet.rs`, A-636 part 2b's owed list, GAPS.
+- **Amended 2026-11-27 (main 01a20182's ruling):** a part let go while still marked changed was held after the last
+  committed publication, so none carried it: its mark goes rather than staying for a delta to remove a piece never
+  published (`StateLogs::let_go_held`). At f = 0 every part is held and let go in one take, so nothing is ever marked;
+  before, each kept a key until a publication committed, and each delta carried a removal per part made since the last
+  (found looking at the 57k hg push's hang, of which part 3 is cleared: a push at ca78de951, which contains it,
+  finished). Red first: `state_log::tests::a_part_let_go_before_any_publication_carried_it_leaves_no_change` (4 marks,
+  now 0).
+- **Amended by A-921 part 4** (2026-11-27): (2) is fixed. Its cause was not shipping: the record a warm start
+  re-derives differs from the one shipped, which a holder joins now.
+
+### A-930 — A page changed only past its committed piece's last coordinate appends to it, and its split copies the piece's entries (2026-11-26, w-perf for main 01a20182, its ruling of 2026-11-25 on the 57k churn: the Aways append rule; goal 93, A-870, A-923)
+
+- **Why.** In main's 57k churn (release, 0b9a3f9e8, 2026-11-25) a push encoded 74,340,245 bytes of image pages, and
+  43,141,224 of them (58%) were the Aways family, a few thousand short entries. Since A-923 a let-go takes the store's
+  next number, its coordinate, so every let-go falls in the family's tail page; and every publication re-encoded that
+  page whole. So the family's encoded bytes are the publications times the tail page's bytes, not the bytes let go.
+  - **At test scale, from the counters:** `a_push_of_let_goes_encodes_its_aways_appended_not_the_tail_again_each_publication`
+    publishes 600 let-goes one at a time on a 4,096-byte page. Before this change the family encoded 2,588,710 bytes
+    (`vcs_store.image.encoded_bytes.aways`) for 46,275 bytes of entries appended: 600 publications, each re-encoding a
+    tail of 4,314.5 bytes on the mean (1.05 pages).
+  - **At 57k:** the same product, 43,141,224 bytes, at the run's page (the copy slice; 18,324 bytes on the MacBook's
+    checkpoint test) and a tail of about 1.05 pages, is about 2,240 publications. OWED: the run's own publication
+    count and page from main's in-place rerun, which states both.
+- **The rule.** The encoder keeps each committed page's last coordinate (`Encoder::committed_last`, set wherever it
+  encodes a page; a recovered image's pages have none until re-encoded once), and for each dirty page the least
+  coordinate a change since lies at (`dirty_from`, a cut's `from`; a page dirtied whole by a split is zero).
+  - **Append:** a page whose least change is past its committed piece's last coordinate changed only past it. Its
+    entries past that coordinate are read at the cut, and the piece is copied with its count raised and only those
+    entries encoded (`append_page`), while the page stays within twice the page size.
+  - **Split:** past twice the page size it splits. The page is read whole (its committed bytes and what was just read,
+    so bounded), planned as before (`plan`), and each planned page's committed entries are copied from the committed
+    piece and only the rest encoded (`CommittedPiece::piece_of`). The copy is taken only where the read's first entries
+    are the piece's, key for key (`CommittedPiece::leads`); otherwise the page is re-encoded whole.
+  - **Every other page** (a change at or before its last coordinate, a new page, a recovered one, a read that stopped
+    at its cap) is re-encoded whole, as before.
+  - The bytes are the whole encoding's either way: what a restore reads and a checkpoint copies is unchanged, and no
+    format moves. Only the appended entries count as encoded (`ENCODED`, `encoded_by_family`); a turn's `spent` counts
+    the copy too.
+- **Reds:**
+  - `a_push_of_let_goes_encodes_its_aways_appended_not_the_tail_again_each_publication`: 2,588,710 bytes encoded
+    before. Appending alone took it to 87,110: the family's pages went from 7 to 22, and each split re-encoded its page.
+    With the split's copy, 46,300 bytes for 46,275 appended (the 25 more are the five new pages' heads), against main's
+    bound of the appended bytes plus a page. The same test holds the oracle: the image holds the shard's entries, and
+    every page piece is the bytes a whole encoding of its entries makes.
+  - `an_appended_page_piece_is_the_whole_encoding_of_its_entries`: appended at every split of 40 generated entries, the
+    piece byte for byte `encode_page`'s of all of them, only the appended entries counted encoded; a foreign version
+    and empty bytes refused.
+  - `a_pushs_let_goes_re_encode_the_aways_pages_they_fill_not_every_page_of_the_aways_held` (A-923's): 20 let-goes over
+    1,500 held aways re-encoded 8,639 bytes of the family before (under its bound of 9,732), 1,555 now.
+- **Part 2, the rule's other half: a window let go is a cut of its committed piece** (2026-11-26, main's order of
+  22:39; the windows family was 21,192,055 bytes, 28.5% of the 57k push's image). A let-go takes a window's entry out
+  anywhere in its page, so it is no append. The encoder now keeps every coordinate a page's changes lie at since the
+  committed cut (`Marked`, which replaced part 1's least coordinate; a split's pages are marked whole).
+  - **The cut:** each committed entry's coordinate is read back from its key and bytes (`content_holder::entry_coordinate`:
+    a window's handle is its key's position, a window let go's number its bytes' last eight, every other family's
+    identity's first eight bytes its key's object's). At the cut, the entries at each changed coordinate are read
+    afresh, and the entries past the last coordinate as part 1 reads them. The new piece is the committed one with its
+    entries at the changed coordinates taken out and the fresh ones put in their place, then the ones past its end:
+    the unchanged runs copied, only what was read encoded (`Encoder::cut_committed`, `PieceCut`). A page of no entry
+    left has no piece, as a whole re-encoding leaves it.
+  - **Where it is not taken:** an entry of the piece whose coordinate does not read back inside the page, in order,
+    ending at the recorded last; a read that stops at its cap; or a page that would pass twice the page size, which
+    splits. Each is re-encoded whole, as before. So a cut piece is a whole encoding's bytes, and no format moves.
+  - **Red:** `a_windows_let_go_cuts_its_committed_piece_not_re_encodes_its_page`, 300 landed windows kept and
+    checkpointed at a 4,096-byte page, then 60 let go one publication each: 266,160 bytes encoded before (about a 4,436-byte page each publication); 0 bytes encoded with
+    the cut, the family 31,535 bytes in the image before and 25,235 after; the same oracle as part 1's (the image the
+    shard's entries, each piece a whole encoding's bytes). Part 1's red is unchanged by the cut: 46,300 bytes.
+- **What it costs past encoding (main's 57k rerun at c207c9f81, 2026-11-26 23:37):** the families' encoded bytes fell
+  (aways 43,141,224 to 19,129,720, windows 21,192,055 to 12,235,090), but `vcs_store.image.encoded_bytes` rose from
+  74,340,245 to 295,619,288. Since part 1 a turn's spent bytes count the committed bytes each append, cut or split
+  copies, so 263,910,185 bytes of that were copies, counted as encoding. They are counted apart now
+  (`vcs_store.image.copied_bytes`, `Turned::copied`; `encoded_bytes` is encoding and splits' reads again, as its
+  definition says), with the page size a turn planned by (`vcs_store.image.page_bytes`), and `hg_fetch_heap`'s
+  `what_holds` prints every `vcs_store.image.*` counter. At test scale: the Aways red's 600 cuts encoded 160,860
+  bytes in all and copied 5,326,728 (two pages a cut: the Aways tail and the landed records' page); the windows red's 60
+  cuts encoded 4,625 and copied 402,745. A publication moves its dirty pages' bytes whole either way, since a delta
+  carries a page's piece whole; the copy only replaced the encoding. OWED: the 57k's cut count from the rerun with
+  these counters, and main's ruling on carrying a piece in parts (the committed bytes by reference), which would take
+  the copy out.
+- **Applied in the same change to:** `crates/server/src/image_pages.rs` (the encoder's lasts and least changes,
+  `append_page`, `entry_ends`, `CommittedPiece`, `Encoder::appends`, `append`, `split_appended`, `dirty_whole`); the
+  goal 93 line in GAPS (A-923's entry). Part 2: `image_pages.rs` (`Marked`, `EntryCoordinate`, `Changed`, `PieceCut`,
+  `CommittedPiece::coordinates`, `Encoder::changed_since`, `changed_turn`, `cut_committed`; `Encoder::turn` takes the
+  coordinate reader beside the family reader) and `crates/server/src/content_holder.rs` (`entry_coordinate`).
+
+### A-921 part 4 — A holder joins a version's record its owner re-derived with other floors, instead of refusing it as another proposal (2026-11-27, w-shared for main 01a20182, its ruling of 2026-11-27 (B); A-921's second mode's (2); amends §4.16 "Apply on holders" and the register's position rule)
+
+- **Why.** After A-921 part 3, the deterministic owner-restart red still refused every push. Counters added on every
+  exit that had recorded nothing showed the cause. The owner sent the green's pending records every pass (184 sends,
+  186 acknowledgements, its own alone), so shipping was never the problem. The old holder refused v2
+  `ConflictingPosition`, 19 times a run, and the merge path had counted none of it. Decoded, the two values differed in
+  one field: `checkpoint_floor`, 1 in the v2 the holder accepted before a's restart, 0 in the v2 a re-derived from its
+  replay after it (`merge_service::enqueue_recovered_record`). A warm-started owner knows no committed floor yet. A
+  different value at a held position and epoch is another proposal, refused for good, so v2 never placed, nothing after
+  it shipped, and every push stayed refused.
+- **The rule.** A merge record carries the version's content and two fields of its owner's own state when it made the
+  record:
+  - `checkpoint_floor`, the newest version known committed; a holder keeps a checkpoint at it only past the one it
+    holds (`checkpoint_replica`), and a committed version stays committed, so the greater of two is always true.
+  - `folded_below`, the owner's fold floor; a holder folds no lower (`fold_replica`), and the owner never unfolds.
+  - Every other field is the version's content, stable per version, or its catalog's facts:
+    - the increment, base, inputs, evidence and completion;
+    - the signature, read from the chain entry recorded when the version became durable, which the replay reads again;
+    - the head identity, for a deferred push (P2) the base's in both the first enqueue and the replay.
+
+  A holder that holds a different record at the position and epoch now asks `merge_service::joined_floors`. Records
+  equal in all but the two floors are one proposal: it holds the join, each floor its greater, at the held epoch, and
+  acknowledges the record sent, so its commit counts the holder (`Acceptor::accept_merged`, `Acceptor::check_merged`).
+  Anything else is another proposal, refused `ConflictingPosition` as before. The register stays opaque to values: the
+  join is its caller's (`ValueMerge`). A joined value is no replacement, so it rewinds no replica
+  (`merge_service::replaces`). Residual: the catalog's facts (`name`, `require_evidence`, `owner`) are read when a
+  record is made, so a catalog changed while a version was pending would re-derive differently and still conflict.
+  They are not floors and are compared whole.
+- **A replica store made again after a refused build.** With the join, v2 placed in most runs. In the rest the old
+  holder's replica, owing v2's deferred push, refused every build `Object { why: Missing }` (94 of 94 a run, the
+  natural mode's ~20). A holder's replica store is made once, from the names-log parts it holds then
+  (`vcs_store::replica::begin`). One made before the missed part arrived never took that push's objects, which ride the
+  names log (A-724 piece 8c). So a refused build now marks its repository (`replica_build::ReplicaBuilds::refused_over`),
+  and the next build wanted makes the store again, where it was made from other push records than the held parts now
+  carry (`vcs_store::replica::drop_if_stale`, counted `vcs_store.replica.made_again`). It happens only after a refusal,
+  so an ordinary build replays no store.
+- **Why not persist the shipped bytes.** The other fix carried each pending version's record in the recovery image and
+  published it before it shipped. That puts an image publication in front of every merge's ship, which is a merge's
+  acknowledgement path, the one 84a's loaded p99 and p999 under 1 ms measure. This fix changes no format and adds no
+  wait.
+- **The silent exits, counted** (§2 item 9):
+  - a green with pending versions skipped for its uncommitted catalog (`merge.green.awaits_catalog`) or its unmade
+    origin (`merge.green.awaits_origin`);
+  - a record shipment with no session free (`merge.record.ship_no_session`), each sent (`merge.record.shipped`) and
+    the acknowledgements gathered (`merge.record.ship_acks`);
+  - on the holder, a green refused for good (`merge.record.green_refused`) and a record with no standing
+    (`merge.record.no_standing`);
+  - the merge path's authority check counted, and noted in the last-refusal record, as the register path's is.
+- **Tests.**
+  - Fleet `a921_a_holder_that_missed_an_owners_part_before_its_warm_restart_is_shipped_it_after` asserts the push
+    lands and no `ConflictingPosition` at the old holder. Before: 19 refusals, 3 of 3 pushes refused, and with the join
+    alone, 2 of 5 runs refused every build `Missing`. After both: none, and the push lands, 5 of 5.
+  - A919's owner-restart scene, one run by name: its push lands, and the start rule holds (the newcomer holds nothing,
+    a's restarted hold starts at 3). It stays ignored, now for A-921's next mode alone.
+  - That mode: a survivor adopts a's green with a candidate's death though a lives and its fencing epoch never moved;
+    a's records are then refused `Unauthorized` and its repository's `main` leaves a. 3 of 10 scenes met it. The
+    owed-part scene forms afresh where any survivor adopted a's repository or green, or holds a's root green under
+    another owner, after a's restart and again after the first candidate's takeover (`adopted_elsewhere_of`,
+    `Daemon::holder_owner`). GAPS keeps it as A-921's next.
+  - Units: `register::tests::a_value_the_merge_joins_is_acknowledged_and_another_is_still_refused` and
+    `merge_service::tests::a_versions_record_with_other_floors_joins_the_held_one_and_other_content_does_not`.
+- **Models.** `docs/wip/models/FencedLedger.tla` holds one value a position per ballot. Agreement now holds over a
+  record's content, its owner's floors joined. **Owed (main):** a TLC run with the join as a value class. Not run yet:
+  this Mac has no `tla2tools.jar`, and kiln does not reach the Studios that have it.
+- **Applied in the same change to:** `crates/db/src/register.rs`,
+  `crates/server/src/{merge_service,fleet,replica_build,daemon}.rs`, `crates/server/src/vcs_store/replica.rs`,
+  `crates/server/tests/fleet.rs`, A-921 part 3's entry, GAPS.
+- **Amended by A-921 part 5** (2026-11-27): A-921's next mode is fixed. The owed-part scene's adoption guard and
+  `Daemon::holder_owner` are gone, and A919's owner-restart test runs again.
+
+### A-931 — Everything an anchor holds for its daemon is close-on-exec in the anchor and reaches the daemon's child alone (2026-11-27, w-interop for main 01a20182, its ruling of 2026-11-27 on the TSan lane; amends A-878; §2.6, §4.7, A-114)
+
+- **Why.** A-878 left the anchor's held listeners and its hold table inheritable in the anchor, on the rule that "the
+  anchor's only child is the daemon". That holds for a standalone `slates anchor`. It is false in the holder's process
+  wherever an anchor shares it, which `Adoption`'s doc admits: tests and embeddings. There every child of the process,
+  the daemon's spawner (A-924) and its hooks among them, kept each held socket for its life, and the address with it.
+  - The TSan lane's parity listing showed a held rendezvous in both children of a test: `socket:[22118]`, flags `04002`.
+  - A red test's unrelated shell held a held rendezvous: run 45993337450, `socket:[16158]` at the instance's abstract
+    address.
+- **The rule.** Every descriptor the anchor hands its daemon is close-on-exec in the anchor, as it is made or received,
+  and is cleared in the daemon's child alone (`hand_on_in_child`, between the fork and the exec, on every Unix):
+  - the client rendezvous's listening socket (Linux; `HeldRendezvous::handed_descriptor`, handed on through
+    `Supervisor::hand_on_descriptor`);
+  - the NFS, VCS HTTP, SSH and svn listeners and a fleet node's serve sockets (the supervisor's own);
+  - the hold table's channel end, every held device, connection and copy, and the table's object (`device_env` returns
+    their numbers rather than clearing the flag).
+  The daemon still marks everything it inherited close-on-exec at its start (A-878). An anchor in the daemon's own
+  process hands the rendezvous over by its number, which `adopt` duplicates close-on-exec.
+- **Not changed.** A close-on-exec descriptor is still copied into a child between its fork and its exec, so the client
+  tests' `hold_once_released` stays (that window measured 14 to 36 µs); what goes is the lifetime hold.
+- **Tests.**
+  - `a_child_spawned_beside_a_held_rendezvous_holds_none_of_it` (`crates/ipc/tests/rendezvous.rs`, Linux): red in run
+    45993337450, green with the change.
+  - `a_held_listener_reaches_its_daemon_alone` (`crates/anchor/tests/anchor.rs`, Linux): the supervised child holds a
+    held close-on-exec listener once, and an unrelated shell none.
+  - The Linux runs are main's: the TSan lane and the anchor's cross-process tests.
+- **Applied in the same change to:**
+  - `crates/ipc/src/rendezvous.rs`: `HeldRendezvous::hold`, `handed_descriptor`; `crates/ipc/tests/rendezvous.rs`.
+  - `crates/anchor/src/supervise.rs`: `hand_on_descriptor`, `device_env`, the spawn, `hand_on_in_child` on every Unix,
+    the listeners' docs; `crates/anchor/tests/anchor.rs`.
+  - `crates/api/src/role/anchor.rs`: the six listener sites and the rendezvous's hand-on.
+  - `crates/cli/tests/cli.rs`: its supervisor's rendezvous.
+  - A-878's entry, its bug record, GAPS, and
+    docs/bugs/2026-11-27-an-anchors-held-sockets-reached-every-child-of-their-holders-process.md.
+
+### A-921 part 5 — A restarted node announces its new process and its edges to each peer on its own task, so a peer that died meanwhile holds neither the others' re-key nor its member loop (2026-11-27, w-shared for main 01a20182, its rulings of 2026-11-27 03:33 and 03:38; A-921's next mode)
+
+- **Why.** In 3 of 10 owner-restart scenes, a survivor adopted a's green when the first candidate died, though a was
+  alive and its fencing epoch never moved. The mode was diagnosed with read-only observations.
+  - `restart_warm` settles once a is a council member at every node and named by no retirement. At that point a's new
+    record plane has not yet announced its epochs.
+  - a's new process announced itself to its peers one at a time, each exchange waited out before the next. Its
+    announcement to the first candidate, stopped by the scene just then, went unanswered (a's
+    `fleet.plane.epoch_unanswered` 1). That held every other peer's re-key for the whole exchange budget.
+  - Meanwhile the survivors still held a under its old process's keys. They probed it, got no answer, and condemned it
+    beside the stopped candidate: two deaths at `f = 1`.
+- **The second stall.** With the epoch pass fixed, A919's scene still met the mode 1 run in 5. Read at the stop and at
+  the end: every survivor still held a under its old process at the stop, and re-keyed it later. No survivor's
+  detector had condemned a by its own probes; the takeover installed a's death from its silence, 1.46 to 1.7 s from
+  its last answer. The member loop also sends this node's edges record (A-925, `edges::announce_edges`) to each peer
+  in turn and awaited it. A restarted node owes its edges to every peer on its new sessions. Its record to the peer
+  that died just then held the member loop for the exchange budget (about 1.2 s, past a's 1 s detection), and again
+  each turn as the lost exchange is owed again. Meanwhile a answered no probe and refuted nothing.
+- **The rule.** Both of the member loop's announcement passes, its epochs (`member_task::announce_epochs`) and its
+  edges (`edges::announce_edges`), spawn each owed member's announcement as its own task, a child of the loop
+  (`futures::spawn_child`). Each task borrows only that member's session and returns it when its exchange ends.
+  - The loop does not wait on these tasks. It keeps stepping the detector and answering probes, and it joins each task
+    on the turn after the task records its end (`PlaneState::announce_done`, `Edges::announce_done`), so the task's
+    slot is released.
+  - The tasks are bounded at one per member and pass. A member in flight has its session lent, so the pass owes it
+    nothing more. The loop's own end cancels and joins any task still running, so none is orphaned.
+  - Of the epoch pass, at most one task per anchor is in flight. A canonical announcement reads the anchor's last
+    epoch and records the next one once answered. Two at once (the session under the anchor's seed id and the one
+    under its learned id) would both name the same epoch.
+  - A task the runtime refuses leaves its member owed, so a later turn tries again, and is counted by pass and by the
+    refusal's kind (`member_task::count_spawn_refused`: `fleet.plane.announce_refused.<kind>` and
+    `fleet.edges.announce_refused.<kind>`, the kinds admission refuses with, `too_many_tasks`, `mem` and
+    `not_on_shard_thread`, and `other`). The loop never runs an exchange itself. As landed first, a refused task ran
+    inline: under the very pressure that refuses a spawn, the loop again held for an exchange budget a member, the
+    mechanism this part removed, and the refusal's kind was dropped (main 01a20182's ruling of 2026-11-27 05:11, §2
+    items 7 and 9). Off a shard thread cannot happen in the member loop; its count would be a bug's, surfaced typed.
+  - main's 03:38 ruling offered two ways: settle only once every peer re-keyed, or announce at once to every peer.
+    This is the second. A peer's re-key no longer depends on any other peer's answer, so the first is not needed.
+- **Keyed under which process.** Each side now records the process nonce of the peer its installed epoch was agreed
+  with (`PlaneState::keyed_process`): the acceptor from the announcement, the dialer from the answer. It is bounded as
+  `keyed` is. It is what tells a peer re-keyed under a restarted process from one still on the old keys: `keyed` alone
+  stays set across the redial.
+- **Observability.** The per-peer route record used in the diagnosis (direct and indirect answers by relay) does not
+  land. Its acknowledgement path would grow entries for any sender, not only the view, and main's 03:33 note asked for
+  counters, not a new interface. The new counters are the refused tasks by kind, above. The others already existed:
+  `fleet.plane.announcements_sent`, `fleet.plane.announce_lends`, `fleet.plane.epoch_unanswered`, `fleet.edges.sent`.
+- **Tests.** One test hook: a node withholds its answer to a peer member loop's epoch or edges announcement, or both
+  (`Daemon::inject_member_exchange_withhold`), as `inject_live_state_withhold` does for its kind. Each fleet red runs on
+  a four-node `f = 1` anchored git fleet and judges on the wall clock against the restarted node's own detection term
+  (`Daemon::failover_detection_ns`, 1 s).
+  - `a921_a_warm_restarted_node_is_heard_under_its_new_process_within_a_detection` (red first). The peer a announces
+    to first withholds epochs, and a restarts warm. Each other peer must re-key a within the detection: joined, keyed,
+    and the epoch agreed with a's new process (`Daemon::member_keying`). Before: 3 of 3 red, at 4.4 to 7.6 s. After:
+    22 to 197 ms.
+  - `a921_a_warm_restarted_highest_anchor_is_rekeyed_by_its_dialers_within_a_detection`: the other orientation. The
+    node with the highest anchor restarts, so every peer is its pair's dialer and must redial and announce. 54 to 246
+    ms. It met no red: the slow re-key it was written for was the edges stall.
+  - `a921_a_warm_restarted_node_answers_its_peers_while_a_silent_one_holds_its_announcements` (red first). The silent
+    peer withholds edges only: withholding epochs too, it would never key a and would gossip its own suspicion of it.
+    No other node may hold a dead, or move its fencing epoch, for [`DOUBT_WINDOW_DETECTIONS`] (4) detections. A
+    suspicion is no fault there: a peer's probe under a's old keys goes unanswered until it re-keys a, and a refutes it.
+    With the edges pass in turn: 3 of 3 red (a held dead 119 to 410 ms after the settle). After: 4 of 4 green.
+  - `a921_a_member_loop_refused_a_task_keeps_answering_and_tries_again` (red first, the follow-up). Node c withholds
+    edges; node b's member loop has every announcement task refused (`Daemon::inject_member_spawn_refusal`, as a full
+    arena refuses) and owes its edges to every peer again (`Daemon::owe_edges_again`). No node may condemn b for four
+    of b's detections, b's refusals are counted by kind more than once, and its record is sent once the refusal lifts.
+    With the inline path: red, every other node held b dead within 460 ms, and no refusal counted. After: 3 of 3
+    green, the refusals counted once a member a turn (2,042 to 24,899 over the window). Checked, not asserted
+    (main's 05:52): the member loop counts its turns (`fleet.plane.loop_turns`), and the test asserts the refusals at
+    most its owed members times its turns over the same window, so a spin cannot pass as the turn rate. Measured
+    exactly 3.0 a turn with 3 owed (2,523 over 841 turns, 2,382 over 794).
+  - The owed-part scene and A919's owner-restart scene no longer guard against the adoption (`adopted_elsewhere_of`
+    and `Daemon::holder_owner` are removed), and A919's test is no longer ignored. Both, after both fixes: 6 runs each,
+    none formed afresh, none failed.
+- **Applied in the same change to:** `crates/server/src/{member_task,edges,fleet,state,daemon}.rs`,
+  `crates/cluster/src/member_plane.rs` (`MemberPlane::is_joined`), `crates/server/tests/fleet.rs`, A-921 part 4's
+  entry, GAPS.
+- **Amended** (2026-11-27, main 01a20182's order of 09:50): the re-key watch is judged from each node's last look that
+  saw it not yet re-keyed, so the test's own looks (one control-shard question a node in turn) add nothing, and its
+  bound is the restarted node's detection plus both nodes' measured wake lateness (`detector_granularity_ns`), never a
+  bare 1 s. Diag 10's Windows x86_64 lane met node 2 first seen at 1,010 ms: a timer tick of 15.625 ms on each look.
+
+### A-932 — A merge record names its green's lineage, and a holder makes a green standing alone at once (2026-11-27, w-interop for main 01a20182, its ruling (a) of 2026-11-27 07:06 and its approval of 07:08; the fleet suite's red; amends A-908 and A-908 part 4; A-636 part 2b-2, A-145, A-255)
+
+- **Why.** In a fleet, a green created alone never committed a version. The owner shipped version 1's record about 10
+  times a second, and its holder refused each `OUT_OF_ORDER`, counted `merge.replica.member_unknown`, about 20 per 2 s
+  each way (sampled on the MacBook, debug, main f7a97ead9).
+  - A-908 decided a green's version 0 by the family bit: a family id with no held join waits for it. But every green
+    made alone is a family of its own (A-636 part 2b-2, `verbs::found_green`), so it waited for a join no names log
+    ships. A-908 part 4's rebuild carried the same predicate.
+  - First bad 02bd0ec94: main's A/B against its parent 41e00948e, run alone A B A B, was good in 9 and 8 s, then bad in
+    39 and 35 s (`client Submit: deadline exceeded`; `~/.local/state/main-01a20182/rounds/ab-02bd/summary.txt`).
+  - A-908's unit test of a green of no repository used an id of no family, which no green has. It certified the
+    degenerate case only (CLAUDE.md's gotcha).
+  - The bug record: `docs/bugs/2026-11-27-a-green-standing-alone-waited-on-its-holders-for-a-join-that-never-comes.md`.
+- **The change.**
+  - `MergeRecordValue::lineage`: the repository whose lineage the green had joined when its owner made the record, from
+    the owner's catalog (`Repositories::member`), or `None` for a green standing alone.
+    - Every version 0 is enqueued after the green's records commit, its join among them: a root's (`install_root`), a
+      branch's (`record_branch`) and a push's create (`push::after`).
+    - A green made alone and adopted as a root later names its lineage only from its next record on. Its holders made
+      it standing alone (GAPS, OPEN: its branches on those holders).
+  - Format 5 (`RECORD_VERSION`). A record of format 4 is refused typed (`RecordRefused::Version`, counted
+    `merge.record.version_refused`), never read as standing alone. There is no second path (A-145: no build crosses).
+    This bump has every earlier bump's rolling-upgrade window (GAPS); A-908 avoided a format change for that reason,
+    and main ruled the window acceptable against a predicate that cannot decide.
+  - `make_origin_replica` and `merge_origin::rebuild_through` decide version 0 from the record:
+    - with no lineage, the green stands alone and an empty green is made at once;
+    - with one, the green's membership decides as before (a root founds, a branch is branched);
+    - with no held join, it waits `OUT_OF_ORDER`, counted `merge.replica.member_unknown`, or for an adoption reads the
+      join from the names log's cohort (A-927 part 2).
+  - A-921's join of a re-derived record compares the lineage as content, as it does the green's name.
+- **Tests** (MacBook, arm64, debug, 2026-11-27).
+  - Red at a05f07e5f, green after:
+    - `merge_service` `a932_a_green_standing_alone_is_made_at_once_and_a_member_waits_for_its_join`;
+    - A-908's `a908_a_version_zero_of_a_green_of_no_repository_is_judged_at_once`, its green now minted as `found_green`
+      mints one;
+    - `merge_origin` `a932_a_restarted_holder_rebuilds_a_green_standing_alone` (red: `[Later, Later, Later]`).
+  - Golden vectors: a member's and a lone green's version 0 at format 5. Format 4 is refused typed.
+  - Focused lib set: 86 of 86.
+  - Fleet: the probe test `a_holders_submit_names_its_increment_and_the_owner_fetches_it_by_identity` passed in
+    5.82 s. A-908's two fleet tests passed too.
+- **Owed (main).** The whole `tests/fleet.rs` on the Mac and the Windows lanes, then the Unix lanes' gap: none runs it.
+- **Applied in the same change to:** §4.16 "Apply on holders", A-636 part 2b-2's note on a green made alone, A-908's
+  entry, `crates/server/src/{merge_service,merge_origin,daemon,content_retention,state,takeover}.rs`,
+  `crates/server/tests/fleet.rs`, GAPS.
+
+### A-933 — A takeover successor's adoption reaches the record adoption and the replica build it needs (2026-11-27, w-shared for main 01a20182, its rulings of 2026-11-27 06:37 and 06:55; v3_takeover's adoption stall; GAP-A9-7's record half, A-364)
+
+- **Why.** About 1 run in 80 of `v3_takeover` on Linux CI, a taken-over green "was not materialized after 35 attempts
+  without progress, ... the last waiting on its adoption", and no survivor served the repository (gates 21 and 22).
+  In both failed runs, and in 5 of 158 passing ones, a holder's replica refused every owed push's build
+  `Object { why: Missing }` from the first push on; none of the other 153 did. A fleet scene that keeps the successor-to-be
+  off the green's records reproduces the give-up deterministically. Its successor holds the adopted record alone. Two
+  mechanisms that exist and are bounded were unreachable from the adoption's rebuild:
+  - **The records.** `green_adopt::rebuild` checked the adopted version's record alone. The rebuild then found version
+    0 unrecorded (`merge.replica.records_short`) and ended `Later`, so the attempt waited "on its adoption", never
+    `Engine::RecordsShort`, the outcome that adopts the missing records position by position
+    (`fleet::adopt_missing_records`, A-364).
+  - **The owed push.** A rebuild's chain whose replica owes its push (P2, `merge_service::REPLICA_OWES`) dropped the
+    replica, so the next attempt rebuilt it from version 0, owing again. A record's recomputation keeps the replica
+    and asks for its build (`replica_build::wanted`, A-813's limit); the rebuild never did.
+- **The rule.**
+  - A successor's rebuild checks every version it reads, version 0 and from its checkpoint's (or 1) through the adopted
+    one. A shortfall anywhere below the adopted record is `RecordsShort(v)`, and A-364 adopts the records; a version
+    whose inputs are unheld is `Unheld`, and they are fetched (`fleet::fetch_green_inputs`).
+  - A rebuild's chain refused `REPLICA_OWES` installs the replica at the version it reached and asks for its build.
+    The record path and the rebuild share that handling (`merge_service::build_if_owing`). The next ask advances the
+    replica once the build is made.
+  - No new mechanism and no new bound: A-364's adoption and the replica build are each bounded already, and the
+    attempts count toward `fleet::takeover_attempts` as before.
+- **Not done here (main's ruling (ii)).** A-918 B, a newcomer reading a green's chain it lacks on `Behind`, stays open
+  in GAPS, to be worked with its own red. Folding A-364 onto `ledger_read` is not ordered.
+- **Tests.** Fleet `a_successor_lacking_a_greens_chain_records_adopts_it_once_the_owner_dies` (red first). Three nodes
+  at `f = 1`; the creation's names-log parts are held off the successor-to-be
+  (`git_fleet_with_join_held_from_successor`), so it refuses the green's version 0 and accepts none of its records;
+  two pushes, the hold lifted, a killed. The successor must take the repository over and take a push, and no survivor
+  may give the green up.
+  - Red on main: given up after 37 attempts, the push refused "Remote branch main not found".
+  - With the records half alone: `merge.replica.owes` 43 and `rebuilt_versions` 43, still given up after 44 attempts.
+  - With both halves: green in 7 attempts (`merge.replica_build.made` 1, `merge.replica.advanced` 1,
+    `merge.takeover.adopted` 1), the push landed. 3 of 3.
+- **CI's mode.** The survivor that gave up in gate 22 counted `merge.takeover_started` 35, `takeover_inputs_fetched` 1
+  and `vcs_store.replica.adopted` 1, and no `records_short`: the owed-push half. `v3_takeover` now prints each
+  survivor's `merge.replica.*` and `merge.takeover_*` before its panic (f9a62af6b), so a gate's failure names its mode.
+  **Owed (main):** gate 24, after this lands.
+- **Applied in the same change to:** `crates/server/src/{green_adopt,merge_origin,merge_service}.rs`,
+  `crates/server/tests/fleet.rs`, GAPS.
+
+### A-918 B — A holder behind a green reads its chain from the green's cohort, and its inputs from there too (2026-11-27, w-shared for main 01a20182, its rulings B of 2026-11-25 and (ii) of 2026-11-27 06:55; A-918's newcomer half; amends A-412 and A-918 (i))
+
+- **Why.** After a death at three members every member is a green's candidate, so a node that held none of a green
+  joined its cohort. Since A-918 (i) it answers each record behind, typed, and nothing brought it the chain. In the
+  A-918 fleet test it answered `Behind` 4,002 times and held none of the green 424 s after the push. A push whose next
+  version's `f + 1` needs it is refused at its record barrier (a914: `unable to commit` 2 of 7, then 4 of 6). The
+  owner cannot ship the chain itself: below the green's floor (its checkpoint or adoption) it holds no per-version
+  records or inputs.
+- **The rule.** One read, A-919's, the same a takeover successor's join read makes.
+  - A holder that answers a record `Behind` (it holds none of the green, or `catch_up` met a version whose record it
+    lacks) wants a read of the green's register, its records' positions from past the version through which it holds
+    every record from 0 (`merge_origin::chained_through`) to the version before the record's
+    (`merge_service::read_chain`, `ledger_read::want_chain`, counted `merge.behind.chain_read`). The read asks the
+    green's other current candidates, the owner among them from its own hold, folds their answers under the start rule,
+    and holds each position in order in this holder's acceptor. A read whose fold went past tolerance is not wanted
+    again; the record is answered behind, typed, as before (A-919's open edge).
+  - A holder with records and no replica checks what a rebuild reads before it begins (`merge_origin::rebuild_needs`,
+    A-933's check, now shared by both askers): a record it lacks is read as above, and the version answered behind;
+    inputs it lacks are fetched; then the rebuild goes ahead (A-313).
+  - The inputs fetch (`fleet::fetch_ledger_inputs`, A-412's) asks the record's sender first, then the green's other
+    current candidates, hedged across them. Before, it asked the sender alone, the owner, which holds no inputs below
+    its floor; the cohort that answered the read holds them (A-244).
+- **Bounds.** One read in flight per register, a page a period, its range what the record named; wanted registers at
+  most the greens this node is a candidate of (A-919's). One inputs fetch a green at a time (A-412's), its holders the
+  placement's candidates. The read is wanted again only on a later `Behind`, never by itself.
+- **Not done here.** Folding A-364's record adoption onto `ledger_read` is not ordered (main's (ii)): a successor adopts
+  missing records through its takeover round (A-933), a newcomer through this read.
+- **Tests.**
+  - Fleet `a918_a_candidate_a_death_brings_in_is_shipped_the_greens_chain_and_holds_the_next_version` (red first; A-918
+    (i) named it, uncommitted until now). Four nodes at `f = 1`; push `main`; stop one of a's two remote candidates, so
+    the fourth node, holding none of the green, becomes a candidate; push on top. The newcomer must hold the green
+    through version 2.
+    - Red on main: `version: None` after 424 s, `Behind` 4,002.
+    - With the read alone (the inputs fetched from the sender): the records held (`chain_read` 1, 2 positions), but
+      the fetch began 4,001 times and never finished.
+    - With the cohort asked for inputs too: version 2 in 21 s (`catch_up.fetched` 1, its replica's owed push built,
+      `replica_build.made` 1).
+  - Fleet a914 now asserts the second death's push is never refused at its record barrier, A-912's sibling, which
+    this closes. It may still be refused `retry` at its homing (1 of 3), a mode of its own, recorded.
+- **Applied in the same change to:** `crates/server/src/{merge_service,merge_origin,ledger_read,green_adopt,fleet}.rs`,
+  `crates/server/tests/fleet.rs`, A-918 (i)'s entry, GAPS.
+
+### A-914 (d) — A reply with no round trip is no answer: a home whose put broke as it died never ends a homing short (2026-11-27, w-shared for main 01a20182, its rulings of 2026-11-27 09:33 and 09:43; a914's named debt; amends A-907 and A-727 (d1a))
+
+- **Why.** a914's second push, during the second stretched death, was refused `retry` at its homing (1 of 7, then 1 of
+  3), its window 18 s. The failing run's log names it: the dying home "answered a put … other than kept after 1999 ms:
+  unreadable: Truncated", and the homing "fell short: 1 of 2 homes kept it" at once. The home's stream broke, so the
+  exchange reported empty bytes with no round trip (`TimedReply::round_trip_ns` is `None`: a deadline or a transport
+  error, Karn's rule). `vcs_store::homes::exchange_round` never read the round trip. It decoded the empty bytes,
+  failed, and counted them a member of another home wire version's reply (A-727 (d1a)), which ends a homing at once.
+  The straggler path already read the round trip (`fleet::settle_late`); the timely one did not.
+- **The rule.** One settle path for every reply an exchange gets, timely or late (`fleet::settle_replies`). A reply
+  with a round trip is an answer, its session given back on its link. One without is no answer: its empty bytes are
+  never read, its link (still out on loan) is dropped to be dialed afresh, counted `fleet.replies.no_round_trip`.
+  `settle_late` is that path with its own count. A homes exchange takes only the answered replies, timely or late; a home
+  with none stays left (counted `vcs_store.homes.reply_unanswered`), and the homing waits within its budget and ranks its homes
+  again once a configuration installs (A-912), as for any home that died unseen. A peer of another home wire version
+  answers empty with a round trip, so A-727 (d1a) still ends that homing at once, unchanged.
+- **Not done here (main's ruling).** The sweep's siblings, the other readers of a reply's bytes that never read its
+  round trip, are recorded in GAPS under A-914 and worked when measured or blocking; one of them changes state (a
+  commit's holder dropped from a version's inputs acks on a transport failure).
+- **Tests.**
+  - Fleet `a_home_that_died_mid_put_leaves_the_homing_waiting_never_short_at_once` (red first). Three nodes at
+    `f = 1`. b and c hold each home message a homing budget before answering (`Daemon::delay_home_answers`). a pushes,
+    and the node first asked a home put (`vcs_store.homes.remote_asked`, counted as a message arrives: so it is one of
+    the window's homes, never vacuous) is stopped. a must count no reply of another version, at least one settled as
+    unanswered, and its push land or be refused only after its window.
+  - a914 asserts its second push lands, closing its named debt.
+- **Applied in the same change to:** `crates/server/src/{fleet,vcs_store/homes}.rs`, `crates/server/tests/fleet.rs`
+  (`push_on_top_at_edge`, shared by `GitFleet::push_on_top_of`), GAPS.
+
+### A-934 — Close shared-memory FDs after mapping/handoff, multiplex client exit watches, and retire clean client drops immediately (bug, 2026-11-24; §4.3, §4.4, §4.14; commits `1d97b6793`, `56658a5e5`)
 
 - **Why.** High-concurrency client runs (10,000 clients) exhausted host file descriptors (`EMFILE` / system `kern.num_files`
   pressure) and leaked client seats, attachments, and ring mappings on macOS and Windows until the client process exited.
@@ -62578,7 +66462,7 @@ Applied in the same change to: §4.4's taxonomy, GAPS (C2's owed (b)), `crates/i
   `crates/rt/src/{driver,interest,kqueue,shard}.rs`, `crates/server/src/{daemon,hangup,reap,state,verbs}.rs`,
   `crates/bridge-virtiofs/{src/dax.rs,tests/common/mod.rs,tests/device.rs}`, `crates/client/tests/reap.rs`, GAPS, BENCHMARKS.
 
-### A-891 — Meta-scale engine, VFS, runtime, and VCS data-structure compaction and algorithmic fast paths (2026-11-24; §4.2, §4.3, §4.5, §4.16, §4.17; commits `5e4fcc9fb`, `aa3f7a981`, `bd9712925`, `5e5eef2c0`, `e03254380`, `b42ff020a`)
+### A-935 — Meta-scale engine, VFS, runtime, and VCS data-structure compaction and algorithmic fast paths (2026-11-24; §4.2, §4.3, §4.5, §4.16, §4.17; commits `5e4fcc9fb`, `aa3f7a981`, `bd9712925`, `5e5eef2c0`, `e03254380`, `b42ff020a`)
 
 - **Runtime, memory & VCS acceptors (Wave 7 `5e4fcc9fb`):** lazy 1-segment task arena reservation in `slates-rt`, sparse
   `UnitSet::whole` in `slates-mem`, virgin-segment freshness propagation through `WriteLog`/`Journal` (eliminating virgin
@@ -62604,7 +66488,7 @@ Applied in the same change to: §4.4's taxonomy, GAPS (C2's owed (b)), `crates/i
   `slates-git` while preserving exact `LongerThanSize`-before-`Inflate` refusal precedence.
 - **Applied in the same change to:** `crates/{rt,mem,anchor,store,merge,vfs,ipc,server,git,hg,svn,client}/`, BENCHMARKS, GAPS.
 
-### A-892 — Multi-shard Git/Hg full push verification, runtime I/O harvest precision, and end-to-end 1 GiB single-changeset submit/checkpoint/landing slicing (2026-11-25; §4.3, §4.15, §4.16, §4.17)
+### A-936 — Multi-shard Git/Hg full push verification, runtime I/O harvest precision, and end-to-end 1 GiB single-changeset submit/checkpoint/landing slicing (2026-11-25; §4.3, §4.15, §4.16, §4.17)
 
 - **Lock-free multi-shard compute scatter & pre-hashed content seam (R2, D-8, D-9):**
   - Added unforgeable `slates_vcs::Hashed<B>` + `ContentStore::put_object_whole_hashed` / `keep_with_id` so worker shards
@@ -62650,7 +66534,7 @@ Applied in the same change to: §4.4's taxonomy, GAPS (C2's owed (b)), `crates/i
   `crates/server/{src/{xshard,vcs_store,git_push,git_push/intake,vcs_http/git/receive,vcs_ssh/receive,repository/hg_push,held_ahead,merge_service,refining,verbs,work_files}.rs,tests/{work_cow,green_landing_cow}.rs}`,
   BENCHMARKS, GAPS.
 
-### A-893 — Mercurial wire-protocol hardening: 40-hex node-preserving push errors, stock hgweb 20-view `503` vs unknown `?cmd=` `400`, stage-race-only `error:pushraced`, and SSH EOF refusal (2026-11-26; §4.17.3, after A-650, A-679, A-892)
+### A-937 — Mercurial wire-protocol hardening: 40-hex node-preserving push errors, stock hgweb 20-view `503` vs unknown `?cmd=` `400`, stage-race-only `error:pushraced`, and SSH EOF refusal (2026-11-26; §4.17.3, after A-650, A-679, A-936)
 - **What was there.** Three wire-protocol divergences and one concurrency misclassification surfaced under live Mercurial 7.2.4 adversarial probing:
   1. Push refusal strings (`hg_push::log_message`) formatted `[u8; 20]` hashes with `Debug` byte arrays and placed the path before both hashes, so bundle2's 255-byte parameter cap (`PARAM_VALUE_MAX`) truncated long paths right over the 40-hex node IDs.
   2. `vcs_http::hg` returned `503 Service Unavailable` for unknown, empty, or bare `?cmd=` queries instead of distinguishing stock hgweb's 20 non-wire views (`503`) from invalid wire commands (`400 Bad Request`, matching stock Mercurial 7.2.4 `webcommands.__all__` minus wire `branches`).
@@ -62664,7 +66548,7 @@ Applied in the same change to: §4.4's taxonomy, GAPS (C2's owed (b)), `crates/i
 - **Evidence.** Verified across unit tests (`slates-hg`, `slates-server`), `cargo clippy --all-targets -- -D warnings`, `cargo xtask check`, and two independent blind post-fix live Mercurial 7.2.4 reviews (`CLEAR`, 0 blocking findings): 199–500 B long-path 40-hex node preservation over HTTP and SSH, 20/20 hgweb views (`503`) vs unknown/empty/bare `?cmd=` (`400`) vs 21/21 wire commands (`200`), 4/4 HTTP/SSH/2 MiB/bookmark concurrent push races returning `error:pushraced` with clean single-head post-race history, and SSH truncated/malformed EOF refusals.
 - **Applied in the same change to:** `crates/hg/src/{http,push/reply,serve/http,serve/stdio}.rs`, `crates/server/src/{held_ahead,repository/hg_push,repository/hg_push/tests,vcs_http/hg,vcs_http/tests/hg,vcs_ssh/hg,vcs_ssh/tests/hg}.rs`, GAPS.
 
-### A-895 — Git wire-protocol hardening: `object-info=size type` & bare-missing parity, edge-kind validation, stock Git 2.56.1 D/F & porcelain parity, hidden-ref D/F redaction, and O(1) cooperative atomic D/F pacing (2026-11-26; §4.17.2, after A-639, A-892, A-893)
+### A-938 — Git wire-protocol hardening: `object-info=size type` & bare-missing parity, edge-kind validation, stock Git 2.56.1 D/F & porcelain parity, hidden-ref D/F redaction, and O(1) cooperative atomic D/F pacing (2026-11-26; §4.17.2, after A-639, A-936, A-937)
 - **What was there.** Live adversarial probing against stock Git 2.56.1 over HTTP and SSH uncovered five protocol, correctness, and pacing gaps:
   1. `git-receive-pack` keyed `away()` progress tokens without `(pack, offset)` discrimination and collapsed malformed pack refusals without logging typed diagnostics; crafted commits/trees/tags naming wrong-kind edges against already-in-repo objects were not rejected before append.
   2. `git-upload-pack` protocol v2 `object-info` did not advertise or answer `type`, did not emit `<oid> ` for missing or unreachable OIDs on bare queries, and risked exposing objects reachable only from hidden refs.

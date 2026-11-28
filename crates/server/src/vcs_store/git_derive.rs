@@ -26,7 +26,7 @@
 //! **Cancellation.** The derivation lives in the map, keyed by its repository; a request dropped between turns leaks
 //! nothing, the next fetch carries it on, and freeing the repository drops it ([`abandon`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use slates_db::catalog::RepositoryId;
@@ -38,14 +38,36 @@ use crate::state::ShardState;
 
 /// Counter: a version's sets derived and kept. Format: a counter name.
 pub(crate) const DERIVED: &str = "vcs_store.git_derive.derived";
-/// Counter: a derivation's turns. Format: a counter name.
+/// Counter: the nanoseconds a derivation's turns took on the shard's clock, each turn that turned one (main 01a20182's
+/// order of 2026-11-25: what a first clone's first pack byte spends deriving its tags, measured rather than told by
+/// difference). Format: a counter name.
+pub(crate) const NS: &str = "vcs_store.git_derive.ns";
+/// Counter: a derivation's turns: those that turned one, never a call that found nothing to derive (every encoding turn
+/// asks first). Format: a counter name.
 pub(crate) const TURNS: &str = "vcs_store.git_derive.turns";
 /// Counter: a derivation refused (the content store's room, a damaged record), dropped. Format: a counter name.
 pub(crate) const REFUSED: &str = "vcs_store.git_derive.refused";
+/// Counter: a derivation's turns that ended early because someone else waited on the shard (A-783's pace: it runs to the
+/// step's ceiling only while nobody waits). Read beside [`TURNS`], what tells turns the work's time took from turns its
+/// shard's other work asked for. Format: a counter name.
+pub(crate) const TURNS_YIELDED: &str = "vcs_store.git_derive.turns_yielded";
 
-/// The derivations under way, one a repository (the module doc's bounds).
+/// The derivations under way, one a repository (the module doc's bounds), and the repositories a task derives behind a
+/// push ([`derive_behind`]).
 #[derive(Default)]
-pub(crate) struct Derivings(BTreeMap<RepositoryId, Deriving>);
+pub(crate) struct Derivings(
+  BTreeMap<RepositoryId, Deriving>,
+  BTreeSet<RepositoryId>,
+  BTreeMap<RepositoryId, u64>,
+);
+
+/// Counter: a derivation behind a push that stopped because a reader came to drive it ([`derive_behind`]): the reader
+/// turns the derivation kept under way alone. Format: a counter name.
+pub(crate) const BEHIND_HANDED: &str = "vcs_store.git_derive.behind_handed";
+
+/// Counter: a derivation begun behind a push as it ended ([`derive_behind`]), so the repository's first fetch after it
+/// finds its versions' sets known. Format: a counter name.
+pub(crate) const BEHIND: &str = "vcs_store.git_derive.behind";
 
 impl fmt::Debug for Derivings {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -66,8 +88,36 @@ pub(crate) enum Turned {
   Waiting(slates_git::store::packed::Waited),
 }
 
-/// One turn of repository `id`'s derivation (the module doc), within the shard's quantum on its clock.
+/// Counter: a derivation's turns a reader drove (a request's [`derive_for_read`], an encoding's turn): what a request
+/// waited on. Format: a counter name.
+pub(crate) const READ_TURNS: &str = "vcs_store.git_derive.read_turns";
+/// Counter: a derivation's turns the task behind a push drove ([`derive_behind`]), each a quantum at most. Format: a
+/// counter name.
+pub(crate) const BEHIND_TURNS: &str = "vcs_store.git_derive.behind_turns";
+/// Counters: the nanoseconds and the versions a reader's turns took and derived, and the task behind's, beside [`NS`] and
+/// [`DERIVED`] (main 01a20182's order of 2026-11-25: whether the clone's slower units were a reader's or the task behind's,
+/// and its turns' before or after the hand-over). Format: counter names, in the order read ns, read derived, behind ns,
+/// behind derived.
+pub(crate) const BY_DRIVER: [&str; 4] = [
+  "vcs_store.git_derive.read_ns",
+  "vcs_store.git_derive.read_derived",
+  "vcs_store.git_derive.behind_ns",
+  "vcs_store.git_derive.behind_derived",
+];
+/// Counter: a reader's derivation that ended with versions still due (a window it could not bring back, or a turn that
+/// found none to take while others remained): the reader went on without them. Format: a counter name.
+pub(crate) const READ_LEFT_DUE: &str = "vcs_store.git_derive.read_left_due";
+
+/// One turn of repository `id`'s derivation (the module doc), within the shard's quantum on its clock, as a reader turns
+/// it.
 pub(crate) fn turn(state: &mut ShardState, id: RepositoryId) -> Turned {
+  turn_as(state, id, Driver::Reader)
+}
+
+/// [`turn`], driven by `driver`: a reader's runs while nobody else waits, to the step's ceiling (A-783); the task behind a
+/// push's one quantum at most, since no client waits on it (main 01a20182's ruling of 2026-11-25), so whatever comes to
+/// the shard meets it within a quantum. Counted [`READ_TURNS`] or [`BEHIND_TURNS`] beside [`TURNS`].
+fn turn_as(state: &mut ShardState, id: RepositoryId, driver: Driver) -> Turned {
   let has_work = state.vcs_stores.derivings.0.contains_key(&id)
     || state
       .vcs_stores
@@ -77,10 +127,36 @@ pub(crate) fn turn(state: &mut ShardState, id: RepositoryId) -> Turned {
     return Turned::Idle;
   }
   let quantum_ns = state.config.step_quantum_ns();
+  let began = slates_rt::futures::now_ns();
   super::lend(&mut state.store, &mut state.vcs_stores, 0);
-  let (turned, derived, refused) =
-    super::lent_state(state, |state| turn_lent(state, id, quantum_ns));
+  let Some((turned, derived, refused)) =
+    super::lent_state(state, |state| turn_lent(state, id, (quantum_ns, driver)))
+  else {
+    // Nothing to derive: no turn of a derivation, and none counted (main 01a20182, 2026-11-25: every encoding turn asks
+    // here first, so counting these read as a derivation spinning, 63,153 turns deriving nothing in one clone).
+    return Turned::Idle;
+  };
   state.count(TURNS, 1);
+  state.count(
+    match driver {
+      Driver::Reader => READ_TURNS,
+      Driver::Behind => BEHIND_TURNS,
+    },
+    1,
+  );
+  let took = slates_rt::futures::now_ns().saturating_sub(began);
+  state.count(NS, took);
+  let [ns, kept] = match driver {
+    Driver::Reader => [BY_DRIVER[0], BY_DRIVER[1]],
+    Driver::Behind => [BY_DRIVER[2], BY_DRIVER[3]],
+  };
+  state.count(ns, took);
+  if derived > 0 {
+    state.count(kept, derived);
+  }
+  if YIELDED.with(|yielded| yielded.replace(false)) {
+    state.count(TURNS_YIELDED, 1);
+  }
   if derived > 0 {
     state.count(DERIVED, derived);
   }
@@ -90,14 +166,19 @@ pub(crate) fn turn(state: &mut ShardState, id: RepositoryId) -> Turned {
   turned
 }
 
-/// [`turn`]'s work inside its lend: what it came to, the versions it kept, and whether it was refused.
-fn turn_lent(state: &mut ShardState, id: RepositoryId, quantum_ns: u64) -> (Turned, u64, bool) {
+/// [`turn`]'s work inside its lend: what it came to, the versions it kept, and whether it was refused; none where there
+/// was no derivation to turn (no git store of `id` here, or every version's sets known).
+fn turn_lent(
+  state: &mut ShardState,
+  id: RepositoryId,
+  (quantum_ns, driver): (u64, Driver),
+) -> Option<(Turned, u64, bool)> {
   let stores = &mut state.vcs_stores;
   let (Some(content), Some(super::RepositoryStore::Git(store))) =
     (stores.content.as_mut(), stores.entries.get_mut(&id))
   else {
     super::settle(state);
-    return (Turned::Idle, 0, false);
+    return None;
   };
   let repository = &store.repository;
   let deriving = match stores.derivings.0.remove(&id) {
@@ -105,13 +186,13 @@ fn turn_lent(state: &mut ShardState, id: RepositoryId, quantum_ns: u64) -> (Turn
     None if repository.derivations_due() => repository.deriving_due(content),
     None => {
       super::settle(state);
-      return (Turned::Idle, 0, false);
+      return None;
     }
   };
   let mut deriving = deriving;
   // A miss an earlier step left noted is not this turn's: cleared, so only a read of this turn names what it waits for.
   let _ = repository.waiting();
-  let (outcome, derived) = paced(repository, content, &mut deriving, quantum_ns);
+  let (outcome, derived) = paced(repository, content, &mut deriving, (quantum_ns, driver));
   let answer = match outcome {
     Ok(Turned::More) => {
       // Kept for the next turn unless it is done.
@@ -136,7 +217,13 @@ fn turn_lent(state: &mut ShardState, id: RepositoryId, quantum_ns: u64) -> (Turn
     },
   };
   super::settle(state);
-  answer
+  Some(answer)
+}
+
+thread_local! {
+  /// Whether this shard's turn under way ended early because someone else waited ([`TURNS_YIELDED`]), read and cleared
+  /// by [`turn`] once its lend ends.
+  static YIELDED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// Turns of `deriving` while nobody else waits on the shard, to the step's ceiling (A-783's pace, the module doc), each
@@ -145,42 +232,62 @@ fn paced(
   repository: &slates_git::store::Repository,
   content: &mut slates_vcs::ContentStore,
   deriving: &mut Deriving,
-  quantum_ns: u64,
+  (quantum_ns, driver): (u64, Driver),
 ) -> (Result<Turned, slates_git::store::StoreRefused>, u64) {
-  let mut costs = super::TurnCosts::ZERO;
-  let mut pacer = super::paced_turn(quantum_ns, slates_rt::futures::now_ns());
+  let began = slates_rt::futures::now_ns();
+  // The task behind a push turns one quantum (a ceiling of the quantum ends it after its first); a reader to the ceiling.
+  let ceiling = match driver {
+    Driver::Behind => quantum_ns,
+    Driver::Reader => slates_rt::futures::step_ceiling_ns()
+      .unwrap_or(quantum_ns)
+      .max(quantum_ns),
+  };
+  let go_on = || {
+    if slates_rt::futures::others_waiting() {
+      YIELDED.with(|yielded| yielded.set(true));
+      return false;
+    }
+    slates_rt::futures::now_ns().saturating_sub(began) < ceiling.saturating_sub(quantum_ns)
+  };
   let mut clock = ShardClock;
   let mut derived = 0u64;
-  let result = loop {
-    if !pacer.more(super::ANSWER_STEP, &mut costs) {
-      break Ok(Turned::More);
-    }
+  loop {
     let quantum = Quantum {
       clock: &mut clock,
       ns: quantum_ns,
     };
     match repository.derive_turn(content, deriving, quantum) {
-      Ok(Derived::More) => {}
+      Ok(Derived::More) if go_on() => {}
+      Ok(Derived::More) => return (Ok(Turned::More), derived),
       Ok(Derived::Sets {
         green,
         version,
         sets,
       }) => {
         if let Err(refused) = repository.keep_derived(content, (green, version), &sets) {
-          break Err(refused);
+          return (Err(refused), derived);
         }
         derived = derived.saturating_add(1);
+        if !go_on() {
+          return (Ok(Turned::More), derived);
+        }
       }
       // Done with the versions it queued; a push meanwhile may have left more, which the next turn queues.
       Ok(Derived::Done) => {
         let due = repository.derivations_due();
-        break Ok(if due { Turned::More } else { Turned::Idle });
+        return (Ok(if due { Turned::More } else { Turned::Idle }), derived);
       }
-      Err(refused) => break Err(refused),
+      Err(refused) => return (Err(refused), derived),
     }
-  };
-  pacer.close(slates_rt::futures::now_ns(), &mut costs);
-  (result, derived)
+  }
+}
+
+/// Where repository `id`'s derivation behind a push stands (a test's look, for a read that must arrive mid-derivation):
+/// whether the task behind still runs ([`derive_behind`]), and whether a derivation is kept under way between its turns.
+#[cfg(test)]
+pub(crate) fn behind_and_under_way(state: &ShardState, id: RepositoryId) -> (bool, bool) {
+  let derivings = &state.vcs_stores.derivings;
+  (derivings.1.contains(&id), derivings.0.contains_key(&id))
 }
 
 /// Drops repository `id`'s derivation under way, if any: its repository is freed.
@@ -188,80 +295,123 @@ pub(crate) fn abandon(state: &mut ShardState, id: RepositoryId) {
   state.vcs_stores.derivings.0.remove(&id);
 }
 
-/// Turns repository `id`'s derivation until every version's sets are known, yielding between turns (the module doc):
-/// what a fetch's request runs before it holds its generation. Any landed pack windows brought back for the derivation
-/// are let go again in quantum-bounded slices once derivation finishes so pack windows do not remain pinned in RAM.
-/// Returns at once where the shard's state is not lent.
-pub(crate) async fn derive_for_read(id: RepositoryId) {
-  let mut brought: Vec<super::named_objects::WindowPin> = Vec::new();
-  loop {
-    match crate::state::with_state_counted(|state| turn(state, id)) {
-      Some(Turned::More) => slates_rt::futures::yield_now().await,
-      // A window brought back (or brought back concurrently by another reader) and pinned so no concurrent
-      // `let_go_behind` can evict it before the next derivation turn reads it.
-      Some(Turned::Waiting(waited)) => {
-        let window = crate::state::with_state(|state| {
-          state
-            .vcs_stores
-            .content()?
-            .window_holding(&waited.pack, waited.len, waited.offset)
-            .map(|(window, _, _)| window)
-        })
-        .flatten();
-        let Some(window) = window else {
-          break;
-        };
-        let pin = super::named_objects::WindowPin::of(window);
-        if super::read_through::bring_back(waited).await.is_err() {
-          break;
-        }
-        let resident = crate::state::with_state(|state| {
-          state
-            .vcs_stores
-            .content()
-            .is_some_and(|content| !content.is_away(&window))
-        })
-        .unwrap_or(false);
-        if !resident {
-          break;
-        }
-        if !brought.iter().any(|held| held.window() == window) {
-          brought.push(pin);
-        }
-      }
-      Some(Turned::Idle) | None => break,
-    }
+/// Derives repository `id`'s versions behind a push of it as the push ends (main 01a20182's order of 2026-11-25: a first
+/// clone after git/git's push spent about a third of its wait for its first pack byte deriving the 1,027 tags' versions
+/// the push left unknown): a task of the shard turning [`derive_for_read`], so the derivation is sliced as a fetch's is,
+/// each turn yielding to whoever waits on the shard. A fetch that arrives meanwhile turns the same derivation (it is kept
+/// under way between turns, one a repository): it picks up where the task stopped, never derives a version again, and
+/// waits no longer than it would have alone. None begun where every version is known, or one already derives it;
+/// counted [`BEHIND`].
+/// It pays where the gap between a push and its first fetch covers the derivation: on git/git about 14 s of it (main
+/// 01a20182's A/B of 2026-11-25: 1,027 versions in 14.2-14.8 s); a fetch a few seconds after still derives most of it
+/// itself (about 90 % there), handed the derivation at no cost against deriving alone.
+pub(crate) fn derive_behind(state: &mut ShardState, id: RepositoryId) {
+  let due = state
+    .vcs_stores
+    .git(id)
+    .is_some_and(|(_, store)| store.repository.derivations_due());
+  if !due || !state.vcs_stores.derivings.1.insert(id) {
+    return;
   }
-  if super::LANDED_LET_GO && !brought.is_empty() {
-    let_go_brought_windows(brought).await;
+  state.count(BEHIND, 1);
+  let behind = async move {
+    let mut brought = super::read_through::BroughtBack::default();
+    derive_bringing_back(id, &mut brought, Driver::Behind).await;
+    brought.let_go();
+    let _ = crate::state::with_state_counted(|state| {
+      super::release_excess_extents(state);
+      state.vcs_stores.derivings.1.remove(&id);
+    });
+  };
+  match slates_rt::futures::spawn(behind) {
+    Ok(task) => {
+      let _ = slates_rt::futures::detach(task);
+    }
+    // No task to spare: the first fetch derives, as before.
+    Err(_) => {
+      state.vcs_stores.derivings.1.remove(&id);
+    }
   }
 }
 
-/// Lets go `windows` that [`derive_for_read`] brought back from the node's store, unpinning each before releasing so
-/// only other active readers keep it resident, sliced within the shard's step quantum.
-async fn let_go_brought_windows(mut windows: Vec<super::named_objects::WindowPin>) {
-  while !windows.is_empty() {
-    let advanced = crate::state::with_state_counted(|state| {
-      let quantum = state.config.step_quantum_ns();
-      let started = slates_rt::futures::now_ns();
-      let mut done = 0_usize;
-      while let Some(pin) = windows.pop() {
-        let window = pin.window();
-        drop(pin);
-        let _ = super::let_go_read(state, &window);
-        done = done.saturating_add(1);
-        if slates_rt::futures::now_ns().saturating_sub(started) >= quantum {
-          break;
+/// Turns repository `id`'s derivation until every version's sets are known, yielding between turns (the module doc):
+/// what a fetch's request runs before it holds its generation. Returns at once where the shard's state is not lent.
+/// The windows it brought back are let go again once it ends, whichever way (`read_through::BroughtBack`). While it
+/// runs the repository is marked read-driven, so a derivation behind a push stops and leaves it the derivation kept
+/// under way ([`derive_behind`]): two tasks turning one derivation each yield to the other at every unit (`paced` stops
+/// where someone else waits), a sliver a turn (main 01a20182's git leg of 2026-11-25: 721,260 turns, 22.69 s, for what
+/// one reader alone derives in 338 turns, 12.15 s).
+pub(crate) async fn derive_for_read(id: RepositoryId) {
+  let _ = crate::state::with_state_counted(|state| {
+    let readers = state.vcs_stores.derivings.2.entry(id).or_default();
+    *readers = readers.saturating_add(1);
+  });
+  let mut brought = super::read_through::BroughtBack::default();
+  derive_bringing_back(id, &mut brought, Driver::Reader).await;
+  brought.let_go();
+  let _ = crate::state::with_state_counted(super::release_excess_extents);
+  let _ = crate::state::with_state_counted(|state| {
+    let due = state
+      .vcs_stores
+      .git(id)
+      .is_some_and(|(_, store)| store.repository.derivations_due());
+    if due {
+      state.count(READ_LEFT_DUE, 1);
+    }
+  });
+  let _ = crate::state::with_state_counted(|state| {
+    let readers = &mut state.vcs_stores.derivings.2;
+    let left = readers.get(&id).map_or(0, |count| count.saturating_sub(1));
+    if left == 0 {
+      readers.remove(&id);
+    } else {
+      readers.insert(id, left);
+    }
+  });
+}
+
+/// Who turns a derivation: a reader (a fetch's request, [`derive_for_read`]) or the task behind a push
+/// ([`derive_behind`]), which stops wherever a reader drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Driver {
+  /// A reader, which turns to the end.
+  Reader,
+  /// The task behind a push, which leaves the derivation to a reader that comes.
+  Behind,
+}
+
+/// [`derive_for_read`]'s and [`derive_behind`]'s turns, each window brought back kept in `brought`; the task behind a push
+/// stopping before a turn where a reader drives the repository, counted [`BEHIND_HANDED`].
+async fn derive_bringing_back(
+  id: RepositoryId,
+  brought: &mut super::read_through::BroughtBack,
+  driver: Driver,
+) {
+  loop {
+    let step = crate::state::with_state_counted(|state| {
+      if driver == Driver::Behind
+        && state
+          .vcs_stores
+          .derivings
+          .2
+          .get(&id)
+          .is_some_and(|readers| *readers > 0)
+      {
+        state.count(BEHIND_HANDED, 1);
+        return None;
+      }
+      Some(turn_as(state, id, driver))
+    })
+    .flatten();
+    match step {
+      Some(Turned::More) => slates_rt::futures::yield_now().await,
+      // A window brought back from the node's store is kept in `brought` and let go again once this derivation ends.
+      Some(Turned::Waiting(waited)) => {
+        if brought.keep(&super::read_through::bring_back_window(waited).await) == 0 {
+          return;
         }
       }
-      done
-    });
-    if advanced.is_none_or(|done| done == 0) {
-      break;
-    }
-    if !windows.is_empty() {
-      slates_rt::futures::yield_now().await;
+      Some(Turned::Idle) | None => return,
     }
   }
-  let _ = crate::state::with_state_counted(super::release_excess_extents);
 }

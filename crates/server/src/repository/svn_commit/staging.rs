@@ -20,14 +20,23 @@
 //!
 //! **Bounded by the import's admission** (main's ruling of 08:17). The batch's increments' post-state bytes are charged
 //! to the shard as the import's holding (`vcs_store::svn_import`), beside the texts the content store charges as it
-//! takes them. A revision that the shard could not admit flushes the batch first. So under concurrency the batch shrinks
-//! by itself, and a flush's cost amortizes over what memory allows. A changeset holds at most [`MAX_RECORDS`] records.
+//! takes them. A revision that the shard could not admit flushes the batch first. So under concurrency the batch
+//! shrinks by itself, and a flush's cost amortizes over what memory allows. A changeset holds at most [`MAX_RECORDS`]
+//! records. And a batch holds no more of its green's retention than the green may: a revision whose reservation would
+//! take it past its room (`ImportBatch::room`) is handed to the next batch whole ([`Deferred`], [`Flush::Retention`]),
+//! and one past the room alone is refused (A-892; main's red of 2026-11-23, the Studio's git-2000 import); and its
+//! chain entries take no more of the partition's green chains than their room when it began
+//! (`ImportBatch::chain_room`): a revision whose entry would take it past is handed to the next batch whole
+//! ([`Flush::Chain`], A-895).
 
 use slates_db::catalog::{Principal, RepositoryId, VolumeId as DbVolumeId};
 use slates_svn::commit::revision::Revision;
 use slates_svn::index::ContentIdentity;
 
-use super::{Building, Uncommitted, brought, checked, green_of, grown, identity, landing, restore};
+use slates_merge::engine::Increment;
+use slates_svn::migration::{CheckStep, Checked};
+
+use super::{Building, Uncommitted, brought, green_of, grown, landing, restore};
 use crate::import_batch::ImportBatch;
 use crate::repository::push::EntryParts;
 use crate::state::ShardState;
@@ -40,8 +49,184 @@ pub(crate) const MAX_RECORDS: usize = (u16::MAX as usize) - 2;
 pub(crate) const FLUSHED_ADMISSION: &str = "repository.svn_import.flushed_admission";
 /// Counter: a batch landed at [`MAX_RECORDS`]. Format: a counter name.
 pub(crate) const FLUSHED_SECTIONS: &str = "repository.svn_import.flushed_sections";
+/// Counter: a batch landed because the next revision's reservation would take it past the green's retention room
+/// (`ImportBatch::room`). Format: a counter name.
+pub(crate) const FLUSHED_RETENTION: &str = "repository.svn_import.flushed_retention";
+/// Counter: a batch landed because the next revision's chain entry would take it past its chains' room
+/// (`ImportBatch::chain_room`, A-895). Format: a counter name.
+pub(crate) const FLUSHED_CHAIN: &str = "repository.svn_import.flushed_chain";
 /// Counter: a batch landed at the import's end, or before a record that moves no version. Format: a counter name.
 pub(crate) const FLUSHED_END: &str = "repository.svn_import.flushed_end";
+/// Counter: a batch landed to its end ([`Staging::land`]): what its stages' times below are summed over (main 01a20182's
+/// ruling of 2026-11-25: where an import's per-batch time goes, before any pipelining). Format: a counter name.
+pub(crate) const LAND_BATCHES: &str = "repository.svn_import.land_batches";
+/// Counter: the nanoseconds batches' changesets took to land durable on the node's store (`landing::land_changeset`,
+/// one flush each), summed. Format: a counter name.
+pub(crate) const LAND_FLUSH_NS: &str = "repository.svn_import.land_flush_ns";
+/// Counter: the nanoseconds batches' entries took to commit to the register (the reference admitted, the batch
+/// committed), summed. Format: a counter name.
+pub(crate) const LAND_COMMIT_NS: &str = "repository.svn_import.land_commit_ns";
+/// Counter: the nanoseconds batches' versions took to apply to the green, a slice a turn (`apply_slices`), summed.
+/// Format: a counter name.
+pub(crate) const LAND_APPLY_NS: &str = "repository.svn_import.land_apply_ns";
+/// Counter: the nanoseconds batches' tails took (`Staging::land_tail`: the green checkpointed and folded, its held table
+/// followed, its texts given back and let go, its landing turn given back), summed. Format: a counter name.
+pub(crate) const LAND_TAIL_NS: &str = "repository.svn_import.land_tail_ns";
+/// Counter: a batch landed because the texts it carries and the next revision's would pass the batch's bound
+/// ([`texts_bound`]; goal 93 P7, main 01a20182's ruling of 2026-11-24). Format: a counter name.
+pub(crate) const FLUSHED_TEXTS: &str = "repository.svn_import.flushed_texts";
+
+#[cfg(test)]
+thread_local! {
+  /// A test's import with no texts bound ([`Staging::due_before`] passes over [`Flush::Texts`]), as an import was before
+  /// it: the oracle's other leg, the same repository made with a batch's texts unbounded.
+  pub(crate) static TEXTS_UNBOUNDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Derived: the most bytes of texts a batch carries before it lands (goal 93 P7; main's rulings of 2026-11-24 and
+/// 2026-11-25), rent or buy at the daemon's own exchange of memory against time:
+///
+/// `bound = clamp(F × M, U, max(U, R / 2))`
+///
+/// - `F`, the device's durable flush ([`durable_flush_ns`]): what landing a batch costs, the store's own `sync_data` as
+///   each batch this shard lands durably took it (`slates_store::owner::take_landed_flush_ns`; the landing's await holds
+///   the owner's queue and the writes before the flush, which would overstate it, main's ruling of 2026-11-25), the
+///   least so far (w-svn's review). Until one has landed, unknown, and the bound is `U`.
+/// - `M`, the machine's memcpy rate, bytes a second, the boot profile's figure as every derived value takes it
+///   (`DaemonConfig::memcpy_bytes_per_second`; the profile prices a byte of RAM at the time it takes to move it,
+///   `CodecPolicy::byte_worth_from_memcpy`). Holding `B` bytes of texts is worth `B / M` of time, so a batch grows while
+///   holding its bytes costs less than the flush it saves: `B < F × M`. Its swing across samples is the profile's.
+/// - `U`, the node's changeset store's own unit, one trunk node of its memtable (`vcs_store::hg_import::segment_bytes`:
+///   the content plane's chunk times SplinterDB's fanout; 512 KiB at a 4 KiB page, 2 MiB at 16 KiB): the floor, P7's
+///   bound before.
+/// - `R`, the import's admitted room on its shard ([`import_room`]), halved: the next revision's texts are put before
+///   the batch is judged, so an import holds up to twice its bound, which stays within the room (w-svn's review). Under
+///   load it shrinks the bound toward `U`.
+///
+/// Per operation: it scales with the device's flush and copy, never with the history's length or the shard's free
+/// memory alone. Measured at git-2000 on a MacBook (F 23.5 ms, M 13.27 GB/s): 312 MB, 2 batches against 180 at `U`,
+/// 415 MB resident against 224 MB (debug; main's release rows in BENCHMARKS). One revision's texts past the bound stay one
+/// revision, since a revision is staged whole; a batch's texts are given back only once it lands, and the next
+/// revision's are put as the dump is read, so an import holds at most twice the larger of the bound and its largest
+/// revision's texts.
+pub(crate) fn texts_bound(state: &mut ShardState, repository: RepositoryId) -> TextsBound {
+  let unit = u64::try_from(crate::vcs_store::hg_import::segment_bytes(state)).unwrap_or(u64::MAX);
+  let room = import_room(state, repository);
+  let flush_ns = durable_flush_ns();
+  let memcpy = state.config.memcpy_bytes_per_second;
+  let rent_or_buy = flush_ns.map_or(unit, |flush_ns| {
+    u64::try_from(u128::from(flush_ns).saturating_mul(u128::from(memcpy)) / NANOS_A_SECOND)
+      .unwrap_or(u64::MAX)
+  });
+  let bytes = rent_or_buy.clamp(unit, (room / 2).max(unit));
+  #[cfg(test)]
+  let bytes = TEXTS_BOUND.with(std::cell::Cell::get).unwrap_or(bytes);
+  TextsBound {
+    bytes,
+    flush_ns,
+    memcpy,
+    unit,
+    room,
+  }
+}
+
+/// Format: nanoseconds in a second, for a rate in bytes a second.
+const NANOS_A_SECOND: u128 = 1_000_000_000;
+
+/// A batch's texts bound ([`texts_bound`]) with the inputs it was derived from, logged once an import ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextsBound {
+  /// The bound, bytes of texts.
+  pub(crate) bytes: u64,
+  /// The device's durable flush, nanoseconds; none before this shard landed a batch.
+  pub(crate) flush_ns: Option<u64>,
+  /// The boot profile's memcpy rate, bytes a second.
+  pub(crate) memcpy: u64,
+  /// The changeset store's unit, the floor.
+  pub(crate) unit: u64,
+  /// The import's admitted room, whose half is the cap.
+  pub(crate) room: u64,
+}
+
+impl std::fmt::Display for TextsBound {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self.flush_ns {
+      Some(flush_ns) => write!(
+        f,
+        "{} B (a durable flush {flush_ns} ns x memcpy {} B/s, within the unit {} B and half the room {} B)",
+        self.bytes, self.memcpy, self.unit, self.room
+      ),
+      None => write!(
+        f,
+        "{} B (the unit {} B: no durable flush measured yet; memcpy {} B/s, room {} B)",
+        self.bytes, self.unit, self.memcpy, self.room
+      ),
+    }
+  }
+}
+
+std::thread_local! {
+  /// The device's durable flush as this shard measured it ([`durable_flush_ns`]): the least of its batches' changesets
+  /// written and flushed on the node's store.
+  static DURABLE_FLUSH_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The device's durable flush, nanoseconds ([`texts_bound`]'s `F`): the least the store's own flush took for a batch
+/// this shard landed; none before it has.
+pub(crate) fn durable_flush_ns() -> Option<u64> {
+  #[cfg(test)]
+  if let Some(forced) = FLUSH_NS.with(std::cell::Cell::get) {
+    return Some(forced);
+  }
+  DURABLE_FLUSH_NS.with(std::cell::Cell::get)
+}
+
+/// Test support: forgets the device's flush this shard measured, and the last landing's await, so a test reads its own
+/// batch's.
+#[cfg(test)]
+pub(crate) fn forget_durable_flush() {
+  DURABLE_FLUSH_NS.with(|measured| measured.set(None));
+  LANDING_AWAITED_NS.with(|awaited| awaited.set(None));
+}
+
+#[cfg(test)]
+thread_local! {
+  /// Test support: the last batch's changeset landing as its task awaited it, set as its flush is taken for `F`.
+  pub(crate) static LANDING_AWAITED_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Records `flush_ns`, the store's flush of a batch's changeset, as the device's where it is the least this shard met.
+fn flushed_in(flush_ns: u64) {
+  DURABLE_FLUSH_NS.with(|measured| {
+    let least = measured
+      .get()
+      .map_or(flush_ns, |least| least.min(flush_ns))
+      .max(1);
+    measured.set(Some(least));
+  });
+}
+
+/// The room repository `repository`'s import is admitted on its shard now (`vcs_share::room`): alone there, what the
+/// shard admits; beside other works, its claim's share of the shard's capacity as the room divides it.
+fn import_room(state: &mut ShardState, repository: RepositoryId) -> u64 {
+  #[cfg(test)]
+  if let Some(room) = IMPORT_ROOM.with(std::cell::Cell::get) {
+    return room;
+  }
+  crate::vcs_share::room(state, repository).bytes
+}
+
+#[cfg(test)]
+thread_local! {
+  /// A test's admitted room for an import in place of the shard's ([`import_room`]): a cut import's batches at a room
+  /// it chooses, as a loaded shard's would be.
+  pub(crate) static IMPORT_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+  /// A test's durable flush in place of the device's ([`durable_flush_ns`]): the bound's `F` at a figure it chooses.
+  pub(crate) static FLUSH_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+  /// A test's texts bound in place of the derived one ([`texts_bound`]): another host's, whose page, and so whose
+  /// changeset store's unit, differs from this one's (a Linux runner's 4 KiB page makes it 512 KiB, a Mac's 16 KiB 2 MiB).
+  pub(crate) static TEXTS_BOUND: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
 
 #[cfg(test)]
 thread_local! {
@@ -78,6 +263,285 @@ async fn kill_before_entry_where_set() {
   }
 }
 
+/// Counter: the bytes of the content arena's resident free pages an import's batches gave back past their bound
+/// ([`give_back_past`]). Format: a counter name in the status report.
+pub(crate) const PURGED_PAST_BOUND: &str = "repository.svn_import.purged_past_bound_bytes";
+/// Counter: the bytes of free runs an import's give-back walked and kept resident, each shorter than the discard size
+/// ([`give_back_past`]; the arena counts them out of its resident free bytes though their pages stay). Format: a counter
+/// name in the status report.
+pub(crate) const PURGE_KEPT_SHORT: &str = "repository.svn_import.purged_kept_short_bytes";
+
+/// Runs `step` a slice a step, yielding between slices, until it answers that it is done: each slice within the shard's
+/// budget, as the step bounds itself. Its last slice yields too, so what the caller runs next begins a step of its own
+/// ([`super::section_yield`], A-920 7c). None where the shard's state is gone.
+async fn until_done(mut step: impl FnMut(&mut ShardState) -> bool) -> Option<()> {
+  while !crate::state::with_state(&mut step)? {
+    slates_rt::futures::yield_now().await;
+  }
+  super::section_yield().await
+}
+
+/// Unpins `texts` from `at`, a text a unit, until the shard's clock passes `deadline_ns`, at least one: whether every one
+/// is ([`Staging::land`]).
+fn unpin_some(
+  state: &mut ShardState,
+  texts: &[ContentIdentity],
+  (at, deadline_ns): (&mut usize, u64),
+) -> bool {
+  while let Some(text) = texts.get(*at) {
+    *at = at.saturating_add(1);
+    crate::vcs_store::name_holds::unpin_texts(state, core::slice::from_ref(text));
+    if slates_rt::futures::now_ns() >= deadline_ns {
+      break;
+    }
+  }
+  *at >= texts.len()
+}
+
+/// Steps `release`, a retired scratch member's in `lineage`, until the shard's clock passes `deadline_ns`, at least one
+/// unit: whether it is done ([`Staging::land`]); a lineage gone is done. What the units free is moved into `reaped`, for
+/// the daemon's reaper, never dropped on the shard (A-920, main's ruling after release probe 17: one free among them
+/// paid the allocator's return of a batch of pages, 1.2-1.3 ms of system time in release).
+fn released_some(
+  state: &mut ShardState,
+  (lineage, release): (RepositoryId, &mut slates_merge::engine::Release),
+  (reaped, deadline_ns): (&mut slates_merge::reaped::Reaped, u64),
+) -> bool {
+  loop {
+    #[cfg(test)]
+    let began = crate::vcs_store::svn_import::phase::release_unit_begun();
+    let stepped = state.greens.release_step(lineage, release, reaped);
+    // Each unit timed by the wall and the thread's CPU, the longest printed by the wide tests (A-920, main's order
+    // after release probe 15: the release led copy's longest poll at 1.6 ms with no unit past 150 µs in debug).
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::release_unit(began);
+    match stepped {
+      Ok(true) => {}
+      Ok(false) | Err(_) => return true,
+    }
+    if slates_rt::futures::now_ns() >= deadline_ns {
+      return false;
+    }
+  }
+}
+
+/// A batch's versions being made ready for the register's op ([`Staging::prepared`]): the green's head they follow, the
+/// versions ready so far, and where the next stands.
+struct Preparing {
+  head: u64,
+  ready: Vec<crate::repository::push::Prepared>,
+  phase: PreparePhase,
+}
+
+/// Where the next version of a [`Preparing`] stands.
+enum PreparePhase {
+  /// Its increment being encoded.
+  Encoding(slates_merge::engine::IncrementEncoding),
+  /// Its increment's encoding being held.
+  Holding(Vec<u8>, crate::merge_service::IncrementHold),
+  /// Its chain entry being encoded, its increment held.
+  Entry(
+    crate::merge_service::HeldIncrement,
+    slates_merge::chain_entry::Encoding,
+  ),
+}
+
+/// [`Staging::prepared`]'s units until the shard's clock passes `deadline_ns`, at least one: whether every version of
+/// `batch` is ready; what a hold was refused.
+fn prepare_some(
+  state: &mut ShardState,
+  (batch, green): (&ImportBatch, DbVolumeId),
+  preparing: &mut Preparing,
+  deadline_ns: u64,
+) -> Result<bool, slates_ipc::protocol::Refusal> {
+  let mut spent = || slates_rt::futures::now_ns() >= deadline_ns;
+  loop {
+    let index = preparing.ready.len();
+    let Some(staged) = batch.staged_works().get(index) else {
+      return Ok(true);
+    };
+    let version = preparing
+      .head
+      .saturating_add(u64::try_from(index).unwrap_or(u64::MAX))
+      .saturating_add(1);
+    let chunk = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+    preparing.phase = match core::mem::replace(
+      &mut preparing.phase,
+      PreparePhase::Encoding(slates_merge::engine::IncrementEncoding::default()),
+    ) {
+      PreparePhase::Encoding(mut encoding) => {
+        match staged
+          .increment
+          .encode_step(&mut encoding, chunk, &mut spent)
+        {
+          Some(encoded) => PreparePhase::Holding(
+            encoded,
+            crate::merge_service::IncrementHold::begin(green, version),
+          ),
+          None => PreparePhase::Encoding(encoding),
+        }
+      }
+      PreparePhase::Holding(encoded, mut hold) => match hold.unit(state, (&encoded, chunk)) {
+        Some(Ok(held)) => PreparePhase::Entry(
+          held,
+          slates_merge::chain_entry::encoding(held.inputs, staged.identity),
+        ),
+        Some(Err(refusal)) => return Err(refusal),
+        None => PreparePhase::Holding(encoded, hold),
+      },
+      PreparePhase::Entry(held, mut encoding) => {
+        match slates_merge::chain_entry::encode_step(
+          (&staged.increment, &staged.applied),
+          &mut encoding,
+          &mut spent,
+        ) {
+          Some(entry) => {
+            preparing.ready.push(crate::repository::push::Prepared {
+              version,
+              held,
+              entry,
+            });
+            PreparePhase::Encoding(slates_merge::engine::IncrementEncoding::default())
+          }
+          None => PreparePhase::Entry(held, encoding),
+        }
+      }
+    };
+    if spent() {
+      return Ok(false);
+    }
+  }
+}
+
+/// [`Staging::prepared`]'s units for `batch` run to their end in one call, for a test that commits a batch with no
+/// landing: the versions ready, or what a hold was refused, the holds made before it given back.
+#[cfg(test)]
+pub(crate) fn prepared_whole(
+  state: &mut ShardState,
+  batch: &ImportBatch,
+) -> Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal> {
+  let green = batch.green();
+  let head = state.greens.get(&green).map_or(0, |engine| engine.head());
+  let mut preparing = Preparing {
+    head,
+    ready: Vec::new(),
+    phase: PreparePhase::Encoding(slates_merge::engine::IncrementEncoding::default()),
+  };
+  match prepare_some(state, (batch, green), &mut preparing, u64::MAX) {
+    Ok(_) => Ok(preparing.ready),
+    Err(refusal) => {
+      crate::repository::push::release_prepared(state, green, preparing.ready);
+      Err(refusal)
+    }
+  }
+}
+
+/// Counter: a step of a landing's making its versions ready for the register's op ([`Staging::prepared`]): more than one
+/// a landing shows it was sliced. Format: a counter name in the daemon's status report.
+pub(crate) const LANDING_PREPARE_STEPS: &str = "repository.svn_commit.landing_prepare_steps";
+
+/// Counter: a step of a landing's unpin of its texts ([`Staging::land`]): more than one a landing shows it was sliced.
+/// Format: a counter name in the daemon's status report.
+pub(crate) const LANDING_UNPIN_SLICES: &str = "repository.svn_commit.landing_unpin_slices";
+
+/// Counter: a step of a landing's release of its scratch member ([`Staging::land`]): more than one a landing shows it was
+/// sliced. Format: a counter name in the daemon's status report.
+pub(crate) const LANDING_RELEASE_STEPS: &str = "repository.svn_commit.landing_release_steps";
+
+/// One step of a batch's give-back: the content arena's resident free pages past `keep` bytes given back, an idle
+/// purge's slice of blocks (`daemon::purge_slice_blocks`), counted. Whether more is left past `keep`.
+fn give_back_past(state: &mut ShardState, keep: usize) -> bool {
+  state.give_back_keep = Some(keep);
+  let slice = crate::daemon::purge_slice_blocks(state);
+  let purged = state.store.content.arena_mut().purge_past(keep, slice);
+  state.count(
+    PURGED_PAST_BOUND,
+    u64::try_from(purged.bytes).unwrap_or(u64::MAX),
+  );
+  state.count(
+    PURGE_KEPT_SHORT,
+    u64::try_from(purged.kept_short).unwrap_or(u64::MAX),
+  );
+  purged.more && state.store.content.arena().resident_free_bytes() > keep
+}
+
+/// A publication's give-back of the `released` bytes of deferred frees it released (A-64) past the keep the arena's last
+/// give-back held (`ShardState::give_back_keep`; goal 93 P7, main's ruling of 2026-11-25). An import's batch tail holds
+/// the arena's resident free pages to its bound, but its let-go texts are deferred while a published image names them,
+/// and the publication that releases them came after the tail: round 1's settled reading held 103.7 MB resident and
+/// free over a bound of 91.9 until the next tail or an idle pass. Run in the same step as the release, slices of an idle
+/// purge's walk ([`give_back_past`]), as many as the released bytes span and one more, so the work is bounded by what
+/// the release itself scrubbed. Nothing with no keep held.
+pub(crate) fn give_back_released(state: &mut ShardState, released: usize) {
+  let Some(keep) = state.give_back_keep else {
+    return;
+  };
+  let slice_bytes = crate::daemon::purge_slice_blocks(state)
+    .saturating_mul(state.config.discard_from_bytes)
+    .max(1);
+  let slices = released.div_ceil(slice_bytes).saturating_add(1);
+  for _ in 0..slices {
+    if !give_back_past(state, keep) {
+      break;
+    }
+  }
+}
+
+/// A stage of a batch's landing ([`Staging::land`]) a test may kill it at ([`KILL_AT_STAGE`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LandStage {
+  /// Before its changeset is written on the node's store.
+  BeforeChangeset,
+  /// Its changeset durable, before its entry is appended.
+  BeforeEntry,
+  /// Its entry appended, before its versions are applied to the green.
+  BeforeApply,
+  /// Its versions applied, before its tail (the green's fold, its texts followed, given back and let go).
+  BeforeTail,
+  /// Landed whole, before the import goes on.
+  Landed,
+}
+
+/// Every stage of [`LandStage`], in a landing's order.
+#[cfg(test)]
+pub(crate) const LAND_STAGES: [LandStage; 5] = [
+  LandStage::BeforeChangeset,
+  LandStage::BeforeEntry,
+  LandStage::BeforeApply,
+  LandStage::BeforeTail,
+  LandStage::Landed,
+];
+
+#[cfg(test)]
+thread_local! {
+  /// A test's kill of a batch's landing at a stage, once as many batches as it names have passed that stage (the cut
+  /// import's crash oracle, main's ruling of 2026-11-25): nothing after it runs, as after a `kill -9`; it clears itself
+  /// as it fires.
+  pub(crate) static KILL_AT_STAGE: std::cell::Cell<Option<(LandStage, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The kill [`KILL_AT_STAGE`] sets, at `stage` in [`Staging::land`]: once its batches have passed, it clears itself and
+/// never returns.
+#[cfg(test)]
+async fn kill_at_stage_where_set(stage: LandStage) {
+  let fires = KILL_AT_STAGE.with(|kill| match kill.get() {
+    Some((at, 0)) if at == stage => {
+      kill.set(None);
+      true
+    }
+    Some((at, passing)) if at == stage => {
+      kill.set(Some((at, passing - 1)));
+      false
+    }
+    _ => false,
+  });
+  if fires {
+    // A kill: nothing after it runs, as after a `kill -9` at this stage.
+    std::future::pending::<()>().await;
+  }
+}
+
 /// The kill [`KILL_AT_COMMIT_SLICE`] sets, at its point in [`Staging::land`] after `slices` slices of the recorded
 /// apply: at that count, it clears itself and never returns.
 #[cfg(test)]
@@ -96,8 +560,14 @@ pub(crate) enum Flush {
   Admission,
   /// The changeset holds [`MAX_RECORDS`].
   Sections,
+  /// The next revision's reservation would take the batch past the green's retention room.
+  Retention,
+  /// The next revision's chain entry would take the batch past its chains' room.
+  Chain,
   /// The import's end, or a record that moves no version next.
   End,
+  /// The texts the batch carries and the next revision's would pass its bound ([`texts_bound`]).
+  Texts,
 }
 
 impl Flush {
@@ -106,8 +576,48 @@ impl Flush {
     match self {
       Flush::Admission => FLUSHED_ADMISSION,
       Flush::Sections => FLUSHED_SECTIONS,
+      Flush::Retention => FLUSHED_RETENTION,
+      Flush::Chain => FLUSHED_CHAIN,
       Flush::End => FLUSHED_END,
+      Flush::Texts => FLUSHED_TEXTS,
     }
+  }
+}
+
+/// What [`Staging::stage_in`] did with a revision.
+enum StagedIn {
+  /// Staged: checked, its version judged into the scratch member, the records applied.
+  Staged,
+  /// Not staged: its reservation would take the batch past the green's retention room (`ImportBatch::room`), or its
+  /// chain entry past the batch's chains' room (`ImportBatch::chain_room`): the cause the batch lands for.
+  PastRoom(Flush),
+}
+
+/// A revision whose texts are put, not yet staged ([`Staging::stage_deferred`]): what a batch with no room for it hands
+/// the next, its texts' holds with it.
+pub(crate) struct Deferred {
+  /// The revision, its texts named stored.
+  revision: Revision,
+  /// The texts it put into the content store, one hold each.
+  put: Vec<ContentIdentity>,
+  /// Those of `put` its import's sink pinned unlanded (`svn_import::texts`), unpinned before their holds go.
+  pinned: Vec<ContentIdentity>,
+  /// What its changeset carries of them.
+  carried: Vec<landing::LandedText>,
+  /// Why the batch before had no room for it: what that batch lands for.
+  cause: Flush,
+}
+
+impl Deferred {
+  /// Why the batch before had no room for it.
+  pub(crate) fn cause(&self) -> Flush {
+    self.cause
+  }
+
+  /// Gives its texts' holds back: the import refused before it was staged.
+  pub(crate) fn give_back(self, state: &mut ShardState) {
+    crate::vcs_store::name_holds::unpin_texts(state, &self.pinned);
+    super::release_texts(state, None, &self.put);
   }
 }
 
@@ -130,6 +640,608 @@ fn admission_charge(revision: &Revision) -> u64 {
     .saturating_add(stored_bytes(revision))
 }
 
+/// Counter: a slice of an import batch's landing tail ([`Staging::land`]): the green's held table followed and the
+/// batch's texts given back, each a slice of the shard's budget a step; more than one a landing shows its tail was
+/// sliced. Format: a counter name in the daemon's status report.
+pub(crate) const TAIL_SLICES: &str = "repository.svn_commit.landing_tail_slices";
+
+/// Where a slice of the shard's step budget begun now ends, on its clock.
+fn slice_deadline_ns() -> u64 {
+  slates_rt::futures::now_ns().saturating_add(slates_rt::futures::step_budget_ns().unwrap_or(0))
+}
+
+/// Brings green `green`'s identity to its head a key at a time (`Green::fold_identity_step`) until the shard's clock
+/// passes `deadline_ns`, at least one: whether no key is left (so for a green the shard does not hold).
+fn identity_some(state: &mut ShardState, green: DbVolumeId, deadline_ns: u64) -> bool {
+  let Some(mut engine) = state.greens.get_mut(&green) else {
+    return true;
+  };
+  loop {
+    if engine.fold_identity_step(1) {
+      return true;
+    }
+    if slates_rt::futures::now_ns() >= deadline_ns {
+      return false;
+    }
+  }
+}
+
+/// Gives back the landing's hold of each of `put` from `at`, and lets its windows go, until the shard's clock passes
+/// `deadline_ns`, at least one: durable on the node's store since the changeset landed, RAM holds nothing of the batch's
+/// texts, the green's holds keep their entries (A-760 (b) 4d, main's (B)). `at` moved past those given back; whether
+/// every one is.
+fn give_back_put_some(
+  state: &mut ShardState,
+  put: &[ContentIdentity],
+  (at, deadline_ns): (&mut usize, u64),
+) -> bool {
+  while let Some(text) = put.get(*at) {
+    *at = at.saturating_add(1);
+    let one = core::slice::from_ref(text);
+    super::release_texts(state, None, one);
+    crate::vcs_store::name_holds::let_go_landed_texts(state, one);
+    if slates_rt::futures::now_ns() >= deadline_ns {
+      break;
+    }
+  }
+  *at >= put.len()
+}
+
+/// Counter: a landing whose versions' held increments were published ahead of the register's op ([`Staging::land`],
+/// A-920 13b): many a wide import shows the op found them published, its own publication nothing to do. Format: a counter
+/// name in the status report.
+pub(crate) const LANDING_PUBLISHED_AHEAD: &str = "repository.svn_commit.published_ahead";
+
+/// Counter: a step of an imported revision's staging ([`Staging::stage_in`]): its check, its build, each slice of its
+/// named texts' read, and its judge with the records' apply; four or more a revision shows its staging was split.
+/// Format: a counter name in the daemon's status report.
+pub(crate) const STAGING_STEPS: &str = "repository.svn_commit.staging_steps";
+
+/// One step of a revision's staging (`Staging::stage_in`) after a yield, counted: `step` within the records' room lent
+/// for `lent` bytes, the room settled after. None where the shard's state is gone.
+async fn within_records<T>(
+  repository: RepositoryId,
+  lent: u64,
+  step: impl FnOnce(&mut ShardState) -> Result<T, Uncommitted>,
+) -> Option<Result<T, Uncommitted>> {
+  slates_rt::futures::yield_now().await;
+  crate::state::with_state(|state| {
+    state.count(STAGING_STEPS, 1);
+    if !crate::vcs_store::lend_svn(state, repository, lent) {
+      return Err(Uncommitted::NotHeld);
+    }
+    let stepped = step(state);
+    crate::vcs_store::settle_svn(state, repository);
+    stepped
+  })
+}
+
+/// Where a revision's build stands between its steps ([`build_some_in`]).
+enum BuildAt {
+  /// Not begun: the restores of its copies.
+  Begin(restore::CopyPlans),
+  /// Begun.
+  Going(Box<super::BuildState>),
+  /// Taken by the step under way.
+  Taken,
+}
+
+/// One step of `checked`'s increment's build against the batch's scratch member (A-920 piece 4c: its rows 12.3 ms at
+/// 9,000 files whole, debug): begun where `at` has not, then its rows built a row a unit until the step's clock passes
+/// its quantum, a row at least; the increment once built, identified by `work_identity`. Refused where the records no
+/// longer stand at the batch's head.
+fn build_some_in(
+  state: &mut ShardState,
+  (repository, batch): (RepositoryId, &mut ImportBatch),
+  (checked, at, work_identity): (&Checked, &mut BuildAt, [u8; 32]),
+) -> Result<Option<Increment>, Uncommitted> {
+  let head = batch.head();
+  let deadline = slice_deadline_ns();
+  crate::vcs_store::lent_state(state, |state| {
+    let ShardState {
+      greens, vcs_stores, ..
+    } = state;
+    let records = vcs_stores
+      .subversion_records(repository)
+      .ok_or(Uncommitted::NotHeld)?;
+    if records.youngest() != head {
+      return Err(Uncommitted::Diverged);
+    }
+    batch
+      .with_engine_in(greens, |engine| {
+        // Begun once, its state kept in place from then on: no step moves or boxes it.
+        if matches!(at, BuildAt::Begin(_)) {
+          let BuildAt::Begin(plans) = core::mem::replace(at, BuildAt::Taken) else {
+            return Err(Uncommitted::NotHeld);
+          };
+          let begun = Building::begin(records, engine, (checked, plans))?;
+          *at = BuildAt::Going(Box::new(begun));
+        }
+        let BuildAt::Going(building) = at else {
+          return Err(Uncommitted::NotHeld);
+        };
+        let mut spent = || build_spent(slates_rt::futures::now_ns() >= deadline);
+        let stepped = Building::step(
+          (records, engine, checked),
+          building,
+          &mut spent,
+          (head, work_identity),
+        );
+        Ok((stepped, (building.most_gone(), building.most_listed())))
+      })
+      .ok_or(Uncommitted::NotHeld)?
+  })
+  .and_then(|(stepped, mosts)| {
+    build_gauges_kept(state, mosts);
+    stepped
+  })
+}
+
+/// A build step's most gone paths a unit and most nodes listed whole a unit kept in the shard's gauges, each its largest
+/// ([`super::BUILD_MOST_GONE_A_UNIT`], [`super::BUILD_MOST_LISTED_A_UNIT`]).
+fn build_gauges_kept(state: &mut ShardState, (most_gone, most_listed): (u64, u64)) {
+  for (gauge, value) in [
+    (super::BUILD_MOST_GONE_A_UNIT, most_gone),
+    (super::BUILD_MOST_LISTED_A_UNIT, most_listed),
+  ] {
+    let most = state.refusals.entry(gauge).or_insert(0);
+    *most = (*most).max(value);
+  }
+}
+
+/// Whether a build step's slice is spent ([`build_some_in`]): `by_clock`, but in the tests that take every build a unit a
+/// step or whole (`BUILD_SPENT`).
+fn build_spent(by_clock: bool) -> bool {
+  #[cfg(test)]
+  {
+    BUILD_SPENT.with(std::cell::Cell::get).unwrap_or(by_clock)
+  }
+  #[cfg(not(test))]
+  {
+    by_clock
+  }
+}
+
+#[cfg(test)]
+std::thread_local! {
+  /// Test support: every import build's step spent after each unit (`Some(true)`, a unit a step) or never (`Some(false)`,
+  /// the build whole in one step), whatever its clock says; none, by its clock (A-920 9b's oracle).
+  pub(crate) static BUILD_SPENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A revision's record's identity (`svn_commit::identity`), the record hashed a slice a step, each counted
+/// ([`STAGING_STEPS`]; A-920 piece 4b: 13.4 ms of the build step whole at 9,000 files, debug): each step hashes slices
+/// of half its quantum at the machine's measured BLAKE3 rate (`DaemonConfig::archive_slice_bytes_within`, R3) until the
+/// step's clock passes its quantum, a slice at least. None where the shard's state is gone.
+async fn identified_in(record: &[u8]) -> Option<[u8; 32]> {
+  #[cfg(test)]
+  crate::vcs_store::svn_import::phase::tag("stage.identify");
+  let mut hasher = blake3::Hasher::new_derive_key(super::IDENTITY_CONTEXT);
+  let mut rest = record;
+  loop {
+    slates_rt::futures::yield_now().await;
+    let done = crate::state::with_state(|state| {
+      state.count(STAGING_STEPS, 1);
+      let deadline = slice_deadline_ns();
+      let slice = state
+        .config
+        .archive_slice_bytes_within(state.config.step_quantum_ns());
+      let slice = usize::try_from(slice).unwrap_or(usize::MAX);
+      hash_some((&mut hasher, &mut rest), slice, &mut || {
+        slates_rt::futures::now_ns() >= deadline
+      })
+    })?;
+    if done {
+      return Some(*hasher.finalize().as_bytes());
+    }
+  }
+}
+
+/// `rest` hashed into `hasher` `slice` bytes at a time (one at least), a slice at least, until `spent`: whether all of
+/// it is, `rest` what remains.
+pub(super) fn hash_some(
+  (hasher, rest): (&mut blake3::Hasher, &mut &[u8]),
+  slice: usize,
+  spent: &mut dyn FnMut() -> bool,
+) -> bool {
+  loop {
+    let (now, later) = rest.split_at(slice.max(1).min(rest.len()));
+    hasher.update(now);
+    *rest = later;
+    if rest.is_empty() {
+      return true;
+    }
+    if spent() {
+      return false;
+    }
+  }
+}
+
+/// `built`, a revision's increment as its build left it, readied for its judge a slice a step: its document put into
+/// canonical order ([`canonical_in`]), then the texts it names read (A-760), a copy slice a step, held as its post-state
+/// is. None where the shard's state is gone.
+async fn readied_in(mut built: Increment) -> Option<Result<Increment, Uncommitted>> {
+  #[cfg(test)]
+  crate::vcs_store::svn_import::phase::tag("stage.ready");
+  built.doc = canonical_in(std::mem::take(&mut built.doc)).await?;
+  loop {
+    slates_rt::futures::yield_now().await;
+    let read = crate::state::with_state(|state| {
+      state.count(STAGING_STEPS, 1);
+      super::read_named_slice(state, &mut built)
+    })?;
+    match read {
+      Ok(true) => return Some(Ok(built)),
+      Ok(false) => {}
+      Err(refused) => return Some(Err(refused)),
+    }
+  }
+}
+
+/// `doc`, a revision's increment's document as its build left it (`Building::build_unordered`), put into canonical order
+/// a slice a step, each counted ([`STAGING_STEPS`]; A-920 piece 4a: 27 ms of the build step at 9,000 files, debug), a
+/// unit at least a step. None where the shard's state is gone.
+async fn canonical_in(doc: slates_merge::ops_doc::OpsDoc) -> Option<slates_merge::ops_doc::OpsDoc> {
+  #[cfg(test)]
+  crate::vcs_store::svn_import::phase::tag("stage.canonical");
+  let pace = slates_merge::pace::Pace::new(slates_rt::futures::now_ns);
+  let mut canonical = core::pin::pin!(slates_merge::ops_doc::OpsDoc::canonicalized(doc));
+  loop {
+    slates_rt::futures::yield_now().await;
+    let polled = crate::state::with_state(|state| {
+      state.count(STAGING_STEPS, 1);
+      pace.turn(slice_deadline_ns());
+      pace.drive(canonical.as_mut())
+    })?;
+    if let core::task::Poll::Ready(doc) = polled {
+      return Some(doc);
+    }
+  }
+}
+
+/// A revision's records waiting to be applied once its verdict is committed ([`Staging::staged_in`]): its check, its
+/// encoded record, and the bytes its increment adds ([`post_bytes`]); taken when they are applied.
+type ToRecord = Option<Recording>;
+
+/// A kept revision's records being applied and the batch's held table followed a slice at a time
+/// ([`Staging::record_some`], A-920 piece 5).
+struct Recording {
+  /// The checked revision, until the records' apply of it begins.
+  checked: Option<Checked>,
+  /// The records' apply of it, between its steps.
+  applying: Option<slates_svn::migration::Applying>,
+  /// Its changed-path rows, which the held table's walks read.
+  changes: Vec<slates_svn::index::ChangedPath>,
+  /// Its record.
+  record: Vec<u8>,
+  /// The post-state bytes its increment holds.
+  post: u64,
+  /// Where it stands.
+  phase: RecordPhase,
+  /// The texts it lets go, each path once (its last row's), found before the records apply it.
+  before: std::collections::BTreeMap<String, ContentIdentity>,
+  /// The texts it holds, each path once, found once they do.
+  after: std::collections::BTreeMap<String, ContentIdentity>,
+  /// The units its walks took ([`RECORDING_WALK_UNITS`]).
+  walked: u64,
+  /// The most files one unit of its walks found ([`RECORDING_WALK_MOST_FILES`]).
+  most_found: u64,
+  /// The walk of the row the phase stands at, where a step ended part-way through it.
+  walking: Option<crate::vcs_store::svn_texts::FilesWalk>,
+}
+
+/// Counter: a unit of a kept revision's walks of the texts its rows let go and hold ([`Staging::record_some`], A-920
+/// 9a): many a wide copy's or move's revision shows its walk was taken a file a unit, never a copied or deleted tree in
+/// one. Format: a counter name in the daemon's status report.
+pub(crate) const RECORDING_WALK_UNITS: &str = "repository.svn_commit.recording_walk_units";
+
+/// Gauge: the most files one unit of a kept revision's walks found (A-920 9a), the shard's longest so far: one where a
+/// tree is walked a node a unit, a copied or deleted tree's every file where a row was one unit. Format: a counter name
+/// in the daemon's status report, its largest value.
+pub(crate) const RECORDING_WALK_MOST_FILES: &str =
+  "repository.svn_commit.recording_walk_most_files";
+
+/// Where a [`Recording`] stands.
+#[derive(Clone, Copy)]
+enum RecordPhase {
+  /// The texts its rows let go, found from this row.
+  Before(usize),
+  /// The records to apply.
+  Apply,
+  /// The texts its rows hold at its revision, found from this row.
+  After(usize, u64),
+  /// The held table to follow.
+  Fold,
+}
+
+/// How far a phase of [`Staging::record_some`] came.
+enum Recorded {
+  /// Its phase ended and the step goes on.
+  More,
+  /// The step is spent.
+  Spent,
+  /// The record kept: the revision staged.
+  Kept,
+}
+
+impl Recorded {
+  /// A phase ended: the step goes on unless `spent`.
+  fn after(spent: &mut dyn FnMut() -> bool) -> Recorded {
+    if spent() {
+      Recorded::Spent
+    } else {
+      Recorded::More
+    }
+  }
+}
+
+impl Recording {
+  /// `checked`'s recording, `record` its record and `post` its increment's post-state bytes: nothing found yet.
+  fn new((checked, record, post): (Checked, Vec<u8>, u64)) -> Recording {
+    Recording {
+      changes: checked.changes().to_vec(),
+      checked: Some(checked),
+      applying: None,
+      record,
+      post,
+      phase: RecordPhase::Before(0),
+      before: std::collections::BTreeMap::new(),
+      after: std::collections::BTreeMap::new(),
+      walked: 0,
+      most_found: 0,
+      walking: None,
+    }
+  }
+
+  /// The phase's walk of the rows from `at`, over `records` at `revision`, a node a unit until `spent` (A-920 9a: a row a
+  /// unit walked a copied or deleted tree's every file in one): the texts each lets go (before the records apply it) or
+  /// holds (after), each path once, its last row's. A row's walk left part-way is taken up where it stopped.
+  fn walk(
+    &mut self,
+    (records, revision, mut at): (&slates_svn::migration::Repository, u64, usize),
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Recorded {
+    use crate::vcs_store::svn_texts::{held_walk, released_walk};
+    let applied = matches!(self.phase, RecordPhase::After(..));
+    let mut found = Vec::new();
+    while let Some(change) = self.changes.get(at) {
+      let walk = self.walking.take().or_else(|| {
+        if applied {
+          held_walk(change, revision)
+        } else {
+          released_walk(change, revision)
+        }
+      });
+      let row_done = match walk {
+        None => true,
+        Some(mut walk) => {
+          let ended = walk.step(records.index(), &mut found);
+          if !ended {
+            self.walking = Some(walk);
+          }
+          ended
+        }
+      };
+      self.most_found = self
+        .most_found
+        .max(u64::try_from(found.len()).unwrap_or(u64::MAX));
+      let into = if applied {
+        &mut self.after
+      } else {
+        &mut self.before
+      };
+      into.extend(found.drain(..).map(|(identity, path)| (path, identity)));
+      self.walked = self.walked.saturating_add(1);
+      if row_done {
+        at = at.saturating_add(1);
+      }
+      if (at < self.changes.len() || self.walking.is_some()) && spent() {
+        self.phase = if applied {
+          RecordPhase::After(at, revision)
+        } else {
+          RecordPhase::Before(at)
+        };
+        return Recorded::Spent;
+      }
+    }
+    self.phase = if applied {
+      RecordPhase::Fold
+    } else {
+      RecordPhase::Apply
+    };
+    Recorded::after(spent)
+  }
+}
+
+/// The texts a kept revision's walks let go and those they hold, each path once, its last row's
+/// ([`walked_a_unit_a_step`]).
+#[cfg(test)]
+pub(crate) type WalkedTexts = (
+  std::collections::BTreeMap<String, ContentIdentity>,
+  std::collections::BTreeMap<String, ContentIdentity>,
+);
+
+/// A kept revision's walks of `changes` taken a unit a step, as [`Staging::record_some`] takes them with every step
+/// spent: the texts they let go over `records` at `youngest`, then those they hold at `revision`, each path once, its
+/// last row's; and the units the walks took. For a test that holds them to the whole walks (`svn_texts::released_before`,
+/// `held_after`; A-920 9a).
+#[cfg(test)]
+pub(crate) fn walked_a_unit_a_step(
+  records: &slates_svn::migration::Repository,
+  changes: &[slates_svn::index::ChangedPath],
+  (youngest, revision): (u64, u64),
+) -> (WalkedTexts, u64) {
+  let mut recording = Recording {
+    checked: None,
+    applying: None,
+    changes: changes.to_vec(),
+    record: Vec::new(),
+    post: 0,
+    phase: RecordPhase::Before(0),
+    before: std::collections::BTreeMap::new(),
+    after: std::collections::BTreeMap::new(),
+    walked: 0,
+    most_found: 0,
+    walking: None,
+  };
+  let mut spent = || true;
+  while let RecordPhase::Before(at) = recording.phase {
+    recording.walk((records, youngest, at), &mut spent);
+  }
+  recording.phase = RecordPhase::After(0, revision);
+  while let RecordPhase::After(at, revision) = recording.phase {
+    recording.walk((records, revision, at), &mut spent);
+  }
+  ((recording.before, recording.after), recording.walked)
+}
+
+/// Where a revision's staging stands between its steps ([`Staging::staged_in`]).
+enum StagingAt {
+  /// Built, to be judged (boxed: an increment is far larger than the other states).
+  Judging(Box<Increment>),
+  /// Its verdict being committed into the scratch member.
+  Committing,
+  /// Kept in the batch, the records to apply.
+  Recording,
+}
+
+/// [`Staging::stage_in`]'s record check, a slice a step each lending the records' room (A-920 piece 2: the index's
+/// plan of a revision's rows one call of 87 ms at 9,000 files, debug): the record encoded first in steps of its own
+/// ([`encoded_in`]), then every other check made in the next, and the rows planned as far as each step's slice holds.
+/// The landing turn keeps every other commit out between steps, and the index refuses a plan's step once a revision was
+/// committed since it began. None where the shard's state is gone.
+async fn checked_in(
+  repository: RepositoryId,
+  lent: u64,
+  revision: Revision,
+) -> Option<Result<(Checked, Vec<u8>), Uncommitted>> {
+  #[cfg(test)]
+  crate::vcs_store::svn_import::phase::tag("stage.check");
+  let (revision, record) = encoded_in(revision).await?;
+  let mut at = CheckAt::Begin(revision);
+  loop {
+    let stepped =
+      within_records(repository, lent, |state| check_slice(state, repository, at)).await?;
+    match stepped {
+      Ok(CheckStep::Checked(checked)) => return Some(Ok((*checked, record))),
+      Ok(CheckStep::More(more)) => at = CheckAt::Going(more),
+      Err(refused) => return Some(Err(refused)),
+    }
+  }
+}
+
+/// `revision`'s record encoded a unit at a time, a slice of the shard's budget a step, a content's bytes a copy slice a
+/// unit ([`slates_svn::commit::record::RevisionEncoding`]; A-920: a revision of 9,000 rows, 1.2 MB, encoded whole in its
+/// check's first step, 3.8 ms debug): the revision and its record's bytes. None where the shard's state is gone.
+async fn encoded_in(revision: Revision) -> Option<(Revision, Vec<u8>)> {
+  let mut encoding = slates_svn::commit::record::RevisionEncoding::default();
+  loop {
+    let encoded = crate::state::with_state(|state| {
+      state.count(RECORD_ENCODE_STEPS, 1);
+      let slice = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+      let deadline = slice_deadline_ns();
+      loop {
+        if encoding.step(&revision, slice) {
+          break true;
+        }
+        if slates_rt::futures::now_ns() >= deadline {
+          break false;
+        }
+      }
+    })?;
+    if encoded {
+      return Some((revision, encoding.into_bytes()));
+    }
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// Counter: a step of a revision's record encoding ([`encoded_in`], A-920): many a wide revision shows its record was
+/// encoded a slice a step, never whole in its check's first. Format: a counter name in the daemon's status report.
+pub(crate) const RECORD_ENCODE_STEPS: &str = "repository.svn_commit.record_encode_steps";
+
+/// One of [`checked_in`]'s steps, from `at`, until the shard's clock passes its quantum.
+fn check_slice(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  at: CheckAt,
+) -> Result<CheckStep, Uncommitted> {
+  let records = state
+    .vcs_stores
+    .subversion_records(repository)
+    .ok_or(Uncommitted::NotHeld)?;
+  let deadline = slice_deadline_ns();
+  let checking = match at {
+    CheckAt::Begin(revision) => records.check_begin(revision).map_err(Uncommitted::Step)?,
+    CheckAt::Going(checking) => *checking,
+  };
+  records
+    .check_step(checking, &mut || slates_rt::futures::now_ns() >= deadline)
+    .map_err(Uncommitted::Step)
+}
+
+/// Where a revision's record check stands between its steps ([`checked_in`]).
+enum CheckAt {
+  /// Not begun.
+  Begin(Revision),
+  /// Begun, its rows planned in part.
+  Going(Box<slates_svn::migration::Checking>),
+}
+
+/// What a revision's judge or commit step left ([`Staging::judged_in`], [`Staging::commit_in`]).
+enum JudgedIn {
+  /// Kept in the batch, its commit ended.
+  Kept,
+  /// Its verdict's commit going on.
+  Committing,
+  /// Past the batch's room: nothing of it staged, for the next batch.
+  PastRoom(Flush),
+}
+
+/// What a refused staging of a revision comes to (`ImportBatch::stage_begin`, `stage_step`), its records' reservation
+/// `growth` given back: past the green's retention room, for the next batch, or refused alone past it; past the batch's
+/// chains' room, for the next batch; any other refusal logged and counted as the records' divergence.
+fn stage_refused(
+  state: &mut ShardState,
+  (repository, growth): (RepositoryId, u64),
+  refused: crate::import_batch::StageRefused,
+) -> Result<Flush, Uncommitted> {
+  crate::vcs_store::unreserve_svn(state, repository, growth);
+  match refused {
+    crate::import_batch::StageRefused::PastRoom {
+      reserved: 0,
+      work,
+      room,
+      ..
+    } => Err(Uncommitted::PastRetention {
+      reserved: work,
+      room,
+    }),
+    crate::import_batch::StageRefused::PastRoom { .. } => Ok(Flush::Retention),
+    crate::import_batch::StageRefused::PastChainRoom { .. } => Ok(Flush::Chain),
+    refused => {
+      slates_machine::log_line!(
+        "slates-server: partition {}: an imported revision's version was not staged: {refused:?}",
+        state.partition
+      );
+      state.count(super::DIVERGED, 1);
+      Err(Uncommitted::Diverged)
+    }
+  }
+}
+
+/// The post-state bytes `built` holds beside the content store's own charge: its inline bytes and its named runs'.
+fn post_bytes(built: &Increment) -> u64 {
+  let named = built
+    .named
+    .runs
+    .iter()
+    .fold(0u64, |total, run| total.saturating_add(run.len));
+  u64::try_from(built.post_state.len())
+    .unwrap_or(u64::MAX)
+    .saturating_add(named)
+}
+
 /// An import's revisions staged since its last landing (module docs).
 pub(crate) struct Staging {
   /// The repository's landing turn, held for the batch's life.
@@ -144,6 +1256,9 @@ pub(crate) struct Staging {
   records: Vec<Vec<u8>>,
   /// The texts the batch put into the content store, one hold each, given back once it lands or is abandoned.
   put: Vec<ContentIdentity>,
+  /// Those of `put` the import's sink pinned unlanded (`svn_import::texts`): unpinned once the batch's changeset is
+  /// durable (its texts landed), or as the batch is abandoned before.
+  pinned: Vec<ContentIdentity>,
   /// What the changeset carries of them: a path and a length each.
   carried: Vec<landing::LandedText>,
   /// The staged increments' post-state bytes: the batch's holding beside the content store's own charge.
@@ -153,8 +1268,13 @@ pub(crate) struct Staging {
   /// The texts the green's held table holds at the paths the batch changes, as it held them before the batch: let go
   /// once the batch commits (S4 c1, `vcs_store::svn_texts`).
   released: Vec<(ContentIdentity, String)>,
+  /// The paths of `released`, looked up as the held table is followed ([`Staging::fold_some`]): a scan of `released`
+  /// a path cost a batch removing N paths N² (A-920 piece 5: 246 ms at 9,000, debug).
+  released_paths: std::collections::BTreeSet<String>,
   /// The text each path the batch changed holds after it, by path: held once the batch commits.
   holding: std::collections::BTreeMap<String, ContentIdentity>,
+  /// The most bytes of texts the batch carries before it lands, read as it began, with its inputs ([`texts_bound`]).
+  bound: TextsBound,
 }
 
 impl Staging {
@@ -163,6 +1283,7 @@ impl Staging {
   pub(crate) async fn begin(repository: RepositoryId) -> Option<Result<Staging, Uncommitted>> {
     let turn = landing::turn(repository).await?;
     crate::state::with_state(|state| {
+      let bound = texts_bound(state, repository);
       let begun = green_of(state, repository).and_then(|green| {
         ImportBatch::begin(state, green)
           .map(|batch| (green, batch))
@@ -176,11 +1297,14 @@ impl Staging {
           green,
           records: Vec::new(),
           put: Vec::new(),
+          pinned: Vec::new(),
           carried: Vec::new(),
           held: 0,
           staged: 0,
           released: Vec::new(),
+          released_paths: std::collections::BTreeSet::new(),
           holding: std::collections::BTreeMap::new(),
+          bound,
         }),
         Err(refused) => {
           turn.give_back(state);
@@ -190,20 +1314,44 @@ impl Staging {
     })
   }
 
+  /// The green's retention the batch may reserve (`ImportBatch::room`); none where its batch is gone.
+  pub(crate) fn room(&self) -> u64 {
+    self.batch.as_ref().map_or(0, ImportBatch::room)
+  }
+
   /// The batch's holding beyond what the content store charges: its increments' post-state bytes.
   pub(crate) fn held(&self) -> u64 {
     self.held
   }
 
-  /// Why the batch must land before `revision` is staged, if it must: the shard could not admit what the revision
-  /// brings twice (its texts in the content store, and again in its increment's post-state), or the changeset is full.
-  /// An empty batch never flushes.
+  /// Why the batch must land before `revision` is staged, if it must: the changeset is full; the texts the batch
+  /// carries and the revision's would pass the batch's bound ([`texts_bound`], derived: an import holds at most twice
+  /// the larger of it and its largest revision's texts); or the shard could not admit what the revision brings twice
+  /// (its texts in the content store, and again in its increment's post-state). An empty batch never flushes, so a
+  /// revision past the bound alone is one batch.
+  /// Whether the texts the batch carries and `revision`'s would pass the batch's bound ([`texts_bound`]); never in a
+  /// test that unbounds them (`TEXTS_UNBOUNDED`).
+  fn texts_past_bound(&self, revision: &Revision) -> bool {
+    #[cfg(test)]
+    if TEXTS_UNBOUNDED.with(std::cell::Cell::get) {
+      return false;
+    }
+    let carried = self
+      .carried
+      .iter()
+      .fold(0u64, |total, text| total.saturating_add(text.len));
+    carried.saturating_add(stored_bytes(revision)) > self.bound.bytes
+  }
+
   pub(crate) fn due_before(&self, state: &ShardState, revision: &Revision) -> Option<Flush> {
     if self.records.is_empty() {
       return None;
     }
     if self.records.len() >= MAX_RECORDS {
       return Some(Flush::Sections);
+    }
+    if self.texts_past_bound(revision) {
+      return Some(Flush::Texts);
     }
     let charge = admission_charge(revision);
     let admittable = state.store.admittable();
@@ -233,147 +1381,365 @@ impl Staging {
     &mut self,
     revision: Revision,
     imported: Vec<ContentIdentity>,
-  ) -> Option<Result<(), Uncommitted>> {
+  ) -> Option<Result<Option<Deferred>, Uncommitted>> {
     let repository = self.repository;
     let mut revision = revision;
     let (storing, carried) = match super::stage_texts(repository, &mut revision, imported).await? {
       Ok(staged) => staged,
       Err(refused) => return Some(Err(refused)),
     };
-    self.put.extend(storing.put.iter().copied());
-    self.carried.extend(carried);
+    let deferred = Deferred {
+      revision,
+      put: storing.put,
+      pinned: storing.pinned,
+      carried,
+      cause: Flush::End,
+    };
+    self.stage_deferred(deferred).await
+  }
+
+  /// Stages `deferred`, a revision whose texts are put already ([`Staging::stage`], or a batch before this one that
+  /// had no room for it): the deferred revision again where its reservation would take the batch past the green's
+  /// retention room ([`Flush::Retention`]), nothing of it staged, for the caller to land this batch and stage it in the
+  /// next. Refused, its texts are the batch's, given back with it.
+  pub(crate) async fn stage_deferred(
+    &mut self,
+    deferred: Deferred,
+  ) -> Option<Result<Option<Deferred>, Uncommitted>> {
+    let repository = self.repository;
+    let Deferred {
+      revision,
+      put,
+      pinned,
+      carried,
+      ..
+    } = deferred;
     // A stored text a row names that the content store let go, and the texts its copies set back, are brought back
     // whole for the increment, and given back once it is built.
-    let brought_texts = match super::bring_stored(repository, &revision.record.changes).await? {
+    let BroughtForStaging {
+      texts: brought_texts,
+      plans,
+      restoring,
+    } = match brought_for_staging(repository, &revision).await? {
       Ok(brought) => brought,
-      Err(refused) => return Some(Err(refused)),
-    };
-    let plans = match restore::plan(repository, &revision.record.changes).await? {
-      Ok(plans) => plans,
       Err(refused) => {
-        let _ = crate::state::with_state(|state| super::release_texts(state, None, &brought_texts));
+        self.put.extend(put);
+        self.pinned.extend(pinned);
+        self.carried.extend(carried);
         return Some(Err(refused));
       }
     };
-    let restoring = match super::bring_texts(repository, restore::texts_of(&plans).into_iter())
-      .await?
-    {
-      Ok(restoring) => restoring,
-      Err(refused) => {
-        let _ = crate::state::with_state(|state| super::release_texts(state, None, &brought_texts));
-        return Some(Err(refused));
-      }
-    };
-    crate::state::with_state(|state| {
-      let staged = self.stage_in(state, repository, (revision, plans));
+    // Kept for the next batch, where this one has no room for it.
+    let kept = revision.clone();
+    // The staging step is a step of its own, never the tail of the texts' last put (goal 93: a revision of 9,000 files
+    // put its texts' last slice and staged in one poll of 952 ms on a debug build). The brought texts are held across
+    // the yield, and the landing turn keeps every other commit out.
+    slates_rt::futures::yield_now().await;
+    let staged = self.stage_in(repository, (revision, plans)).await;
+    // The greens' pending holds, the revision's every named text's among them, applied a slice a step before the free
+    // decision that releases what was brought, which applies them whole otherwise (A-920: a wide revision's 9,000 in
+    // one step, 4.72 ms debug, with no text brought to release).
+    until_done(|state| crate::vcs_store::name_holds::apply_some(state, slice_deadline_ns()))
+      .await?;
+    let released = crate::state::with_state(|state| {
       super::release_texts(state, None, &brought_texts);
       super::release_texts(state, None, &restoring);
-      staged
-    })
-  }
-
-  /// [`Staging::stage`]'s step: the check, the increment built against the scratch member and staged, the records
-  /// applied, the record kept.
-  fn stage_in(
-    &mut self,
-    state: &mut ShardState,
-    repository: RepositoryId,
-    (revision, plans): (Revision, restore::CopyPlans),
-  ) -> Result<(), Uncommitted> {
-    // The records' room lent for the whole step, check to apply, as a landing's commit lends it.
-    let lent = brought(&revision);
-    if !crate::vcs_store::lend_svn(state, repository, lent) {
-      return Err(Uncommitted::NotHeld);
-    }
-    let staged = self.staged_in(state, repository, (revision, plans));
-    crate::vcs_store::settle_svn(state, repository);
-    staged
-  }
-
-  /// [`Staging::stage_in`] within the records' lent room.
-  fn staged_in(
-    &mut self,
-    state: &mut ShardState,
-    repository: RepositoryId,
-    (revision, plans): (Revision, restore::CopyPlans),
-  ) -> Result<(), Uncommitted> {
-    let (checked, record) = checked(state, repository, revision, None)?;
-    let batch = self.batch.as_mut().ok_or(Uncommitted::NotHeld)?;
-    let head = batch.head();
-    let work_identity = identity(&record);
-    let built = crate::vcs_store::lent_state(state, |state| {
-      let ShardState {
-        greens, vcs_stores, ..
-      } = state;
-      let records = vcs_stores
-        .subversion_records(repository)
-        .ok_or(Uncommitted::NotHeld)?;
-      if records.youngest() != head {
-        return Err(Uncommitted::Diverged);
+    });
+    let staged = released.and(staged)?;
+    match staged {
+      Ok(StagedIn::Staged) => {
+        self.put.extend(put);
+        self.pinned.extend(pinned);
+        self.carried.extend(carried);
+        Some(Ok(None))
       }
-      batch
-        .with_engine_in(greens, |engine| {
-          Building::new(records, engine, (&checked, plans)).build(head, work_identity)
-        })
-        .ok_or(Uncommitted::NotHeld)?
-    })?;
-    // The texts it names read before the scratch member judges it (A-760), and held as its post-state is.
-    let mut built = built;
-    super::read_named(state, &mut built)?;
-    let named = built
-      .named
-      .runs
-      .iter()
-      .fold(0u64, |total, run| total.saturating_add(run.len));
-    let post = u64::try_from(built.post_state.len())
-      .unwrap_or(u64::MAX)
-      .saturating_add(named);
+      Ok(StagedIn::PastRoom(cause)) => Some(Ok(Some(Deferred {
+        revision: kept,
+        put,
+        pinned,
+        carried,
+        cause,
+      }))),
+      Err(refused) => {
+        self.put.extend(put);
+        self.pinned.extend(pinned);
+        self.carried.extend(carried);
+        Some(Err(refused))
+      }
+    }
+  }
+
+  /// [`Staging::stage`]'s steps, each a step of the shard's own and counted ([`STAGING_STEPS`]; goal 93: a revision of
+  /// 9,000 files staged in one step of 476 ms on a debug build): the record checked; the increment built against the
+  /// scratch member; the texts it names read a copy slice a step; then the increment judged, its verdict committed into
+  /// the scratch member a slice a step, and the records applied with the held table followed (A-920). A drop between
+  /// steps drops the batch, its scratch member given back unread; a refusal abandons it. Each step lends the records'
+  /// room and settles it. The landing turn keeps every other commit out between steps, so the records stand unchanged
+  /// from the judge to their apply, and the build and the judge each check they still stand where the batch does. None
+  /// where the shard's state is gone.
+  async fn stage_in(
+    &mut self,
+    repository: RepositoryId,
+    (revision, plans): (Revision, restore::CopyPlans),
+  ) -> Option<Result<StagedIn, Uncommitted>> {
+    let lent = brought(&revision);
+    let (checked, record) = match checked_in(repository, lent, revision).await? {
+      Ok(checked) => checked,
+      Err(refused) => return Some(Err(refused)),
+    };
+    let built = match self
+      .built_in(repository, lent, (&checked, plans, &record))
+      .await?
+    {
+      Ok(built) => built,
+      Err(refused) => return Some(Err(refused)),
+    };
+    self
+      .staged_in(repository, lent, (checked, record, built))
+      .await
+  }
+
+  /// The increment of `checked` built against the batch's scratch member and readied for its judge, a slice a step:
+  /// named by its record `record`'s identity, hashed a slice a step ([`identified_in`], A-920 piece 4b); built
+  /// ([`build_some_in`]); then its document put in order and the texts it names read ([`readied_in`]). None where the
+  /// shard's state is gone.
+  async fn built_in(
+    &mut self,
+    repository: RepositoryId,
+    lent: u64,
+    (checked, plans, record): (&Checked, restore::CopyPlans, &[u8]),
+  ) -> Option<Result<Increment, Uncommitted>> {
+    let work_identity = identified_in(record).await?;
+    let mut at = BuildAt::Begin(plans);
+    let built = loop {
+      let Some(batch) = self.batch.as_mut() else {
+        return Some(Err(Uncommitted::NotHeld));
+      };
+      #[cfg(test)]
+      crate::vcs_store::svn_import::phase::tag("stage.build");
+      let stepped = within_records(repository, lent, |state| {
+        build_some_in(
+          state,
+          (repository, batch),
+          (checked, &mut at, work_identity),
+        )
+      })
+      .await?;
+      match stepped {
+        Ok(Some(built)) => break built,
+        Ok(None) => {}
+        Err(refused) => return Some(Err(refused)),
+      }
+    };
+    readied_in(built).await
+  }
+
+  /// [`Staging::stage_in`]'s last steps, each a slice of the shard's budget lending the records' room (A-920 piece 1:
+  /// the judge's commit one call of 110 ms at 9,000 files, debug): the increment judged, its verdict committed into the
+  /// scratch member a slice at a time, then the records applied and the held table followed, as many of them a step as
+  /// its slice holds, so a revision that fits one stages in one step. None where the shard's state is gone.
+  async fn staged_in(
+    &mut self,
+    repository: RepositoryId,
+    lent: u64,
+    (checked, record, built): (Checked, Vec<u8>, Increment),
+  ) -> Option<Result<StagedIn, Uncommitted>> {
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("stage.judge");
     let growth = grown(&checked);
+    let post = post_bytes(&built);
+    let mut at = StagingAt::Judging(Box::new(built));
+    let mut recording = Some(Recording::new((checked, record, post)));
+    loop {
+      let stepped = within_records(repository, lent, |state| {
+        self.staging_step(state, (repository, growth), (&mut at, &mut recording))
+      })
+      .await?;
+      if let Some(ended) = stepped.transpose() {
+        return Some(ended);
+      }
+    }
+  }
+
+  /// One of [`Staging::staged_in`]'s steps, from `at`: None while the revision is not yet staged, `at` where it goes
+  /// on; else staged, or past the batch's room. The records are applied in the step the commit ends in where its slice
+  /// is not spent, else in a step of their own.
+  fn staging_step(
+    &mut self,
+    state: &mut ShardState,
+    (repository, growth): (RepositoryId, u64),
+    (at, recording): (&mut StagingAt, &mut ToRecord),
+  ) -> Result<Option<StagedIn>, Uncommitted> {
+    let deadline = slice_deadline_ns();
+    let (judged, recording_now) = match std::mem::replace(at, StagingAt::Committing) {
+      StagingAt::Judging(built) => (
+        self.judged_in(state, (repository, growth, deadline), *built)?,
+        false,
+      ),
+      StagingAt::Committing => (
+        self.commit_in(state, (repository, growth, deadline))?,
+        false,
+      ),
+      StagingAt::Recording => (JudgedIn::Kept, true),
+    };
+    match judged {
+      JudgedIn::Committing => Ok(None),
+      JudgedIn::PastRoom(cause) => Ok(Some(StagedIn::PastRoom(cause))),
+      JudgedIn::Kept if !recording_now && slates_rt::futures::now_ns() >= deadline => {
+        *at = StagingAt::Recording;
+        Ok(None)
+      }
+      JudgedIn::Kept => {
+        let recording = recording.as_mut().ok_or(Uncommitted::NotHeld)?;
+        let recorded = self.record_some(state, repository, (recording, deadline))?;
+        if recorded.is_none() {
+          *at = StagingAt::Recording;
+        }
+        Ok(recorded)
+      }
+    }
+  }
+
+  /// [`Staging::staged_in`]'s judge begun, within the records' lent room: the records' room for the revision reserved
+  /// and its increment's staging begun in the batch, then stepped until `deadline` ([`Staging::commit_in`]).
+  fn judged_in(
+    &mut self,
+    state: &mut ShardState,
+    (repository, growth, deadline): (RepositoryId, u64, u64),
+    built: Increment,
+  ) -> Result<JudgedIn, Uncommitted> {
+    let batch = self.batch.as_mut().ok_or(Uncommitted::NotHeld)?;
     crate::vcs_store::reserve_svn(state, repository, growth)
       .map_err(|available| Uncommitted::Budget { available })?;
-    if let Err(refused) = batch.stage(state, built) {
-      slates_machine::log_line!(
-        "slates-server: partition {}: an imported revision's version was not staged: {refused:?}",
-        state.partition
-      );
-      crate::vcs_store::unreserve_svn(state, repository, growth);
-      state.count(super::DIVERGED, 1);
-      return Err(Uncommitted::Diverged);
+    match batch.stage_begin(state, built) {
+      Ok(()) => self.commit_in(state, (repository, growth, deadline)),
+      Err(refused) => stage_refused(state, (repository, growth), refused).map(JudgedIn::PastRoom),
     }
-    let changes = checked.changes().to_vec();
-    let before = state
-      .vcs_stores
-      .subversion_records(repository)
-      .map(|records| {
-        crate::vcs_store::svn_texts::released_before(records, &changes, records.youngest())
-      })
-      .unwrap_or_default();
-    let applied = state
+  }
+
+  /// The staging [`Staging::judged_in`] began (the increment's reservation a slice at a time, its judge, then its
+  /// verdict's commit into the scratch member a slice at a time; A-920), stepped until the shard's clock passes
+  /// `deadline`, a unit at least: whether it goes on, or ended, the work kept or past the batch's room.
+  fn commit_in(
+    &mut self,
+    state: &mut ShardState,
+    (repository, growth, deadline): (RepositoryId, u64, u64),
+  ) -> Result<JudgedIn, Uncommitted> {
+    let batch = self.batch.as_mut().ok_or(Uncommitted::NotHeld)?;
+    match batch.stage_step(state, &mut || slates_rt::futures::now_ns() >= deadline) {
+      None => Ok(JudgedIn::Committing),
+      Some(Ok(_)) => Ok(JudgedIn::Kept),
+      Some(Err(refused)) => {
+        stage_refused(state, (repository, growth), refused).map(JudgedIn::PastRoom)
+      }
+    }
+  }
+
+  /// [`Staging::stage_in`]'s last steps, within the records' lent room, until the shard's clock passes `deadline`, a
+  /// unit at least (A-920 piece 5: 31 ms at 9,000 files, debug, one call): the texts the revision lets go found a row a
+  /// unit, the records applied, the texts it holds found a row a unit, then the held table followed a path a unit and
+  /// the record kept. None while more remains.
+  fn record_some(
+    &mut self,
+    state: &mut ShardState,
+    repository: RepositoryId,
+    (recording, deadline): (&mut Recording, u64),
+  ) -> Result<Option<StagedIn>, Uncommitted> {
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("stage.recording");
+    let mut spent = || slates_rt::futures::now_ns() >= deadline;
+    loop {
+      match self.record_phase(state, repository, (recording, &mut spent))? {
+        Recorded::More => {}
+        Recorded::Spent => return Ok(None),
+        Recorded::Kept => return Ok(Some(StagedIn::Staged)),
+      }
+    }
+  }
+
+  /// One phase of [`Staging::record_some`], as far as `spent` lets it go.
+  fn record_phase(
+    &mut self,
+    state: &mut ShardState,
+    repository: RepositoryId,
+    (recording, spent): (&mut Recording, &mut dyn FnMut() -> bool),
+  ) -> Result<Recorded, Uncommitted> {
+    let records = || {
+      state
+        .vcs_stores
+        .subversion_records(repository)
+        .ok_or(Uncommitted::NotHeld)
+    };
+    let walked = recording.walked;
+    let phase = match recording.phase {
+      RecordPhase::Before(at) => {
+        let records = records()?;
+        recording.walk((records, records.youngest(), at), spent)
+      }
+      RecordPhase::Apply => self.apply_records(state, repository, (recording, spent))?,
+      RecordPhase::After(at, revision) => recording.walk((records()?, revision, at), spent),
+      RecordPhase::Fold => self.fold_some(recording, spent),
+    };
+    state.count(
+      RECORDING_WALK_UNITS,
+      recording.walked.saturating_sub(walked),
+    );
+    let most = state.refusals.entry(RECORDING_WALK_MOST_FILES).or_insert(0);
+    *most = (*most).max(recording.most_found);
+    Ok(phase)
+  }
+
+  /// The records applied with `recording`'s checked revision a slice at a time until `spent`, a unit at least (A-920
+  /// piece 5b: 12-12.5 ms whole at 9,000 files, debug; `Repository::apply_begin`, `apply_step`), counted staged once
+  /// applied: the phase after, or the step spent.
+  fn apply_records(
+    &mut self,
+    state: &mut ShardState,
+    repository: RepositoryId,
+    (recording, spent): (&mut Recording, &mut dyn FnMut() -> bool),
+  ) -> Result<Recorded, Uncommitted> {
+    let records = state
       .vcs_stores
       .subversion(repository)
       .and_then(|svn| svn.records.as_mut())
-      .map(|records| records.apply(checked))
       .ok_or(Uncommitted::NotHeld)?;
-    let revision = applied.map_err(Uncommitted::Step)?;
+    let mut applying = match (recording.applying.take(), recording.checked.take()) {
+      (Some(applying), _) => applying,
+      (None, Some(checked)) => records.apply_begin(checked).map_err(Uncommitted::Step)?,
+      (None, None) => return Err(Uncommitted::NotHeld),
+    };
+    let Some(revision) = records
+      .apply_step(&mut applying, spent)
+      .map_err(Uncommitted::Step)?
+    else {
+      recording.applying = Some(applying);
+      return Ok(Recorded::Spent);
+    };
     self.staged = self.staged.saturating_add(1);
-    let after = state
-      .vcs_stores
-      .subversion_records(repository)
-      .map(|records| crate::vcs_store::svn_texts::held_after(records, &changes, revision))
-      .unwrap_or_default();
-    // The held table follows the batch's net effect: a path's text from before the batch let go the first time the
-    // batch reaches it; each path's last text held.
-    for (identity, path) in before {
-      if self.holding.remove(&path).is_none() && !self.released.iter().any(|(_, at)| *at == path) {
+    recording.phase = RecordPhase::After(0, revision);
+    Ok(Recorded::after(spent))
+  }
+
+  /// The held table following the batch's net effect, a path a unit until `spent`: a path's text from before the batch
+  /// let go the first time the batch reaches it; each path's last text held. Then the record kept.
+  fn fold_some(&mut self, recording: &mut Recording, spent: &mut dyn FnMut() -> bool) -> Recorded {
+    while let Some((path, identity)) = recording.before.pop_first() {
+      if self.holding.remove(&path).is_none() && self.released_paths.insert(path.clone()) {
         self.released.push((identity, path));
       }
+      if spent() {
+        return Recorded::Spent;
+      }
     }
-    for (identity, path) in after {
+    while let Some((path, identity)) = recording.after.pop_first() {
       self.holding.insert(path, identity);
+      if spent() {
+        return Recorded::Spent;
+      }
     }
-    self.records.push(record);
-    self.held = self.held.saturating_add(post);
-    Ok(())
+    self.records.push(core::mem::take(&mut recording.record));
+    self.held = self.held.saturating_add(recording.post);
+    Recorded::Kept
   }
 
   /// Lands the batch (module docs) for `cause`, counted: one changeset, then one register entry by `principal`, its
@@ -384,80 +1750,357 @@ impl Staging {
     principal: &Principal,
     cause: Flush,
   ) -> Option<Result<usize, Uncommitted>> {
-    let repository = self.repository;
-    let place = crate::state::with_state(|state| landing::landing_place(state, repository))?;
-    let (disk, sequence) = match place {
-      Ok(place) => place,
-      Err(refused) => {
-        let _ = crate::state::with_state(|state| self.abandon(state));
-        return Some(Err(refused));
-      }
-    };
-    let records = std::mem::take(&mut self.records);
-    let revisions = records.len();
-    // The changeset, every text the batch's entry names in its Payload, is durable before the entry is appended: so a
-    // named text outlives every entry naming it (A-760; `vcs_store::svn_texts::bring_back_named` relies on it).
-    let landed =
-      landing::land_changeset(&disk, (repository, sequence), records, &self.carried).await;
-    #[cfg(test)]
-    kill_before_entry_where_set().await;
-    let recorded = crate::state::with_state(|state| {
-      landed.and_then(|()| {
-        if landing::next_sequence(state, repository) != sequence {
-          state.count(super::DIVERGED, 1);
-          return Err(Uncommitted::Diverged);
-        }
-        let reference = landing::reference(sequence);
-        crate::vcs_store::admit_objects(state, reference.len())
-          .map_err(|available| Uncommitted::Budget { available })?;
-        let batch = self.batch.take().ok_or(Uncommitted::NotHeld)?;
-        let parts = EntryParts {
-          objects: reference,
-          ..EntryParts::default()
-        };
-        batch
-          .commit(state, (principal, repository), parts)
-          .map_err(Uncommitted::Append)
-      })
-    })?;
-    let mut recorded = match recorded {
+    let revisions = self.records.len();
+    let (mut recorded, timings) = match self.recorded(principal).await? {
       Ok(recorded) => recorded,
       Err(refused) => {
         let _ = crate::state::with_state(|state| self.abandon(state));
         return Some(Err(refused));
       }
     };
-    // The batch is the register's now: its versions applied to the green a slice a turn (`RecordedBatch`), the
-    // landing turn and the import's read gate held until the last; a kill between slices recovers from the record.
-    let mut slices = 0usize;
-    loop {
-      #[cfg(test)]
-      kill_at_commit_slice_where_set(slices).await;
-      if crate::state::with_state(|state| recorded.apply_slice(state))?.is_some() {
-        break;
-      }
-      slices = slices.saturating_add(1);
-      slates_rt::futures::yield_now().await;
+    self.applied(&mut recorded, cause, timings).await?;
+    #[cfg(test)]
+    kill_at_stage_where_set(LandStage::Landed).await;
+    Some(Ok(revisions))
+  }
+
+  /// The landing's changeset made durable, its texts and scratch member let go and its register entry recorded
+  /// ([`Staging::land`]), with when the flush and the commit began. Refused, the refusal, for the caller to abandon the
+  /// batch on. None where the shard's state is gone.
+  async fn recorded(
+    &mut self,
+    principal: &Principal,
+  ) -> Option<Result<(crate::repository::push::RecordedBatch, (u64, u64)), Uncommitted>> {
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.place");
+    let repository = self.repository;
+    let place = crate::state::with_state(|state| landing::landing_place(state, repository))?;
+    let (disk, sequence) = match place {
+      Ok(place) => place,
+      Err(refused) => return Some(Err(refused)),
+    };
+    let (landed, flushing, committing) = self
+      .land_changeset_timed(&disk, (repository, sequence))
+      .await;
+    self.let_go(landed.is_ok()).await?;
+    let prepared = match self.prepared_if_landed(&landed).await? {
+      Ok(prepared) => prepared,
+      Err(refused) => return Some(Err(refused)),
+    };
+    // The versions' held increments published ahead of the register's op, in a step of their own (A-920 13b: inside
+    // the op, 5.8 ms of its 10.5 at 9,000 files, debug; published before recorded all the same). A kill between the
+    // two leaves an increment no record names, which a recovery gives back as any unnamed hold.
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.publish");
+    if landed.is_ok() {
+      crate::state::with_state(|state| {
+        if crate::verbs::publish_held_ahead(state) {
+          state.count(LANDING_PUBLISHED_AHEAD, 1);
+        }
+      })?;
+      super::section_yield().await?;
     }
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.record");
+    let recorded = crate::state::with_state(|state| {
+      self.record_landed(state, landed, principal, ((repository, sequence), prepared))
+    })?;
+    Some(recorded.map(|recorded| (recorded, (flushing, committing))))
+  }
+
+  /// The batch's texts unpinned where its changeset `landed`, and its scratch member let go, each a unit at a time, a
+  /// slice of the shard's budget a step (A-920 6a). None where the shard's state is gone.
+  async fn let_go(&mut self, landed: bool) -> Option<()> {
+    // Landed: the changeset holding every text the batch put is durable on the node's store, so its texts are no
+    // unlanded holders now (ruling (B)), whatever the register answers next. Unpinned before the entry, not at the tail:
+    // a kill after the entry never reaches the tail, and the texts are landed all the same (w-perf's red at a55d7cfa6,
+    // `store_tests::a_subversion_restart_replays_a_named_text_with_one_released_window`). A text a unit, a slice of the
+    // shard's budget a step (A-920 6a: 9,000 texts unpinned in one step, 14.3 ms debug); a kill between slices leaves
+    // texts unpinned whose changeset is durable, which is what the landing makes true.
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.unpin");
+    if landed {
+      let pinned = std::mem::take(&mut self.pinned);
+      let mut at = 0usize;
+      until_done(|state| {
+        state.count(LANDING_UNPIN_SLICES, 1);
+        unpin_some(state, &pinned, (&mut at, slice_deadline_ns()))
+      })
+      .await?;
+    }
+    // The scratch member let go a unit at a time before the append (A-920 6a: released whole in one step, 16.9 ms
+    // debug at 9,000 files): landed or not, its batch commits or abandons next, and neither retires it again.
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.release");
+    let begun = crate::state::with_state(|state| {
+      self
+        .batch
+        .as_mut()
+        .and_then(|batch| batch.retire_begun(state))
+    })?;
+    if let Some((lineage, mut release)) = begun {
+      // What its units free, gathered over its slices and handed to the daemon's reaper once at its end (A-920): a batch
+      // a slice was thousands of small sends, and a reaper slow to wake met them at its bound, which dropped them here.
+      let mut reaped = slates_merge::reaped::Reaped::default();
+      until_done(|state| {
+        state.count(LANDING_RELEASE_STEPS, 1);
+        released_some(
+          state,
+          (lineage, &mut release),
+          (&mut reaped, slice_deadline_ns()),
+        )
+      })
+      .await?;
+      crate::reaper::reap(reaped);
+    }
+    Some(())
+  }
+
+  /// Each version made ready for the register's op a unit a step where the changeset `landed` (A-920 6b): its increment
+  /// encoded, held and its chain entry encoded, never whole in the entry's step ([`Staging::prepared`]). None made where
+  /// the changeset did not land; a hold refused, the refusal as the entry's. None where the shard's state is gone.
+  async fn prepared_if_landed(
+    &self,
+    landed: &Result<(), Uncommitted>,
+  ) -> Option<Result<Vec<crate::repository::push::Prepared>, Uncommitted>> {
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.prepare");
+    if landed.is_err() {
+      return Some(Ok(Vec::new()));
+    }
+    let prepared = self.prepared().await?;
+    Some(prepared.map_err(|refused| Uncommitted::Append(super::AppendRefused::Entry(refused))))
+  }
+
+  /// The recorded batch applied and the landing's tail run (each a slice of the shard's budget a step), then the
+  /// landing's parts counted from `(flushing, committing)`, when its flush and its commit began. None where the shard's
+  /// state is gone.
+  async fn applied(
+    &mut self,
+    recorded: &mut crate::repository::push::RecordedBatch,
+    cause: Flush,
+    (flushing, committing): (u64, u64),
+  ) -> Option<()> {
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.apply");
+    let (applying, tailing) = apply_recorded(recorded).await?;
+    self.land_tail(cause).await?;
+    let ended = slates_rt::futures::now_ns();
+    crate::state::with_state(|state| {
+      state.count(LAND_BATCHES, 1);
+      state.count(LAND_FLUSH_NS, committing.saturating_sub(flushing));
+      state.count(LAND_COMMIT_NS, applying.saturating_sub(committing));
+      state.count(LAND_APPLY_NS, tailing.saturating_sub(applying));
+      state.count(LAND_TAIL_NS, ended.saturating_sub(tailing));
+    })
+  }
+
+  /// Each of the batch's versions made ready for the register's op, a unit at a time, a slice of the shard's budget a
+  /// step (A-920 6b): its increment encoded ([`slates_merge::engine::Increment::encode_step`], its inline bytes a copy
+  /// slice a unit), held where its chain entry names it ([`crate::merge_service::IncrementHold`]) and its entry encoded
+  /// ([`slates_merge::chain_entry::encode_step`]), each version at the one it takes after the green's head now. What a
+  /// hold was refused, the holds made before it given back. None where the shard's state is gone.
+  async fn prepared(
+    &self,
+  ) -> Option<Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal>> {
+    let green = self.green;
+    let head =
+      crate::state::with_state(|state| state.greens.get(&green).map(|engine| engine.head()))??;
+    let mut preparing = Preparing {
+      head,
+      ready: Vec::new(),
+      phase: PreparePhase::Encoding(slates_merge::engine::IncrementEncoding::default()),
+    };
+    let mut refused = None;
+    until_done(|state| {
+      state.count(LANDING_PREPARE_STEPS, 1);
+      let Some(batch) = self.batch.as_ref() else {
+        return true;
+      };
+      match prepare_some(state, (batch, green), &mut preparing, slice_deadline_ns()) {
+        Ok(done) => done,
+        Err(refusal) => {
+          refused = Some(refusal);
+          true
+        }
+      }
+    })
+    .await?;
+    if let Some(refusal) = refused {
+      let _ = crate::state::with_state(|state| {
+        crate::repository::push::release_prepared(
+          state,
+          green,
+          core::mem::take(&mut preparing.ready),
+        );
+      });
+      return Some(Err(refusal));
+    }
+    Some(Ok(preparing.ready))
+  }
+
+  /// Lands the batch's changeset at `place` on `disk`: every text the batch's entry names in its Payload is durable
+  /// before the entry is appended, so a named text outlives every entry naming it (A-760;
+  /// `vcs_store::svn_texts::bring_back_named` relies on it). The landing's outcome, and when its flush began and ended.
+  async fn land_changeset_timed(
+    &mut self,
+    disk: &slates_store::owner::StoreHandle,
+    place: (RepositoryId, u64),
+  ) -> (Result<(), Uncommitted>, u64, u64) {
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.changeset");
+    let records = std::mem::take(&mut self.records);
+    #[cfg(test)]
+    kill_at_stage_where_set(LandStage::BeforeChangeset).await;
+    let flushing = slates_rt::futures::now_ns();
+    let landed = landing::land_changeset(disk, place, records, &self.carried).await;
+    let committing = slates_rt::futures::now_ns();
+    // The device's durable flush, the least this shard meets: the bound's `F` (`texts_bound`), as the store's own
+    // `sync_data` took it, never the landing's await, which holds the owner's queue and the writes before it.
+    if landed.is_ok()
+      && let Some(flush_ns) = slates_store::owner::take_landed_flush_ns()
+    {
+      #[cfg(test)]
+      LANDING_AWAITED_NS.with(|awaited| awaited.set(Some(committing.saturating_sub(flushing))));
+      flushed_in(flush_ns);
+    }
+    #[cfg(test)]
+    kill_before_entry_where_set().await;
+    #[cfg(test)]
+    kill_at_stage_where_set(LandStage::BeforeEntry).await;
+    (landed, flushing, committing)
+  }
+
+  /// The batch's register entry by `principal`, once its changeset `landed` at `sequence`: the batch's texts unpinned
+  /// first, then the entry appended, refused `Diverged` where the register moved past `sequence`. The recorded batch,
+  /// whose versions are applied next.
+  fn record_landed(
+    &mut self,
+    state: &mut ShardState,
+    landed: Result<(), Uncommitted>,
+    principal: &Principal,
+    ((repository, sequence), prepared): (
+      (RepositoryId, u64),
+      Vec<crate::repository::push::Prepared>,
+    ),
+  ) -> Result<crate::repository::push::RecordedBatch, Uncommitted> {
+    let green = self.green;
+    let give_back = |state: &mut ShardState, prepared, refusal| {
+      crate::repository::push::release_prepared(state, green, prepared);
+      Err(refusal)
+    };
+    // Its texts were unpinned once landed, and its scratch member retired, a unit at a time ([`Staging::land`]).
+    if let Err(unlanded) = landed {
+      return give_back(state, prepared, unlanded);
+    }
+    if landing::next_sequence(state, repository) != sequence {
+      state.count(super::DIVERGED, 1);
+      return give_back(state, prepared, Uncommitted::Diverged);
+    }
+    let reference = landing::reference(sequence);
+    if let Err(available) = crate::vcs_store::admit_objects(state, reference.len()) {
+      return give_back(state, prepared, Uncommitted::Budget { available });
+    }
+    let Some(batch) = self.batch.take() else {
+      return give_back(state, prepared, Uncommitted::NotHeld);
+    };
+    let parts = EntryParts {
+      objects: reference,
+      ..EntryParts::default()
+    };
+    batch
+      .commit(state, (principal, repository), (parts, prepared))
+      .map_err(Uncommitted::Append)
+  }
+
+  /// A landed batch's tail, once its versions are applied: counted, its green checkpointed and folded to its readers;
+  /// then the per-text work a slice of the shard's budget a step, counted (goal 93: a revision of 9,000 files ran its
+  /// tail in one step of 580 ms on a debug build): the green's held table follows the batch, then the batch's texts are
+  /// given back and let go; then its landing turn given back. None where the shard's state is gone.
+  async fn land_tail(&mut self, cause: Flush) -> Option<()> {
+    self.tail_folded(cause).await?;
+    self.tail_let_go().await
+  }
+
+  /// [`Staging::land_tail`]'s first part: the green's identity brought to its head, the batch counted and checkpointed,
+  /// and the green folded to its readers' floor, each a slice of the shard's budget a step. None where the shard's
+  /// state is gone.
+  async fn tail_folded(&mut self, cause: Flush) -> Option<()> {
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.identity");
+    let green = self.green;
+    // The green's identity brought to its head a slice of the shard's budget a step, counted, before the fold reads it
+    // (A-910; goal 93: the fold brought 9,000 changed keys' identity to the head in one step of 482 ms, debug).
+    until_done(|state| {
+      state.count(TAIL_SLICES, 1);
+      identity_some(state, green, slice_deadline_ns())
+    })
+    .await?;
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.tail_end");
     crate::state::with_state(|state| {
       state.count(cause.counter(), 1);
-      let green = self.green;
-      crate::merge_service::checkpoint_green(state, green);
-      super::fold_to_readers(state, green);
-      let holding: Vec<(ContentIdentity, String)> = std::mem::take(&mut self.holding)
-        .into_iter()
-        .map(|(path, identity)| (identity, path))
-        .collect();
-      crate::vcs_store::svn_texts::follow(state, green, &self.released, &holding);
-      super::release_texts(state, None, &self.put);
-      // Durable on the node's store since the changeset landed: RAM holds nothing of the batch's texts, the green's
-      // holds keep their entries (A-760 (b) 4d, main's (B)).
-      crate::vcs_store::name_holds::let_go_landed_texts(state, &self.put);
+      crate::vcs_store::svn_import::batch_landed(state, self.repository, (cause, self.bound));
+      crate::merge_service::checkpoint_green_in_turns(state, green);
+      super::fold_to_readers_begin(state, green);
+    })?;
+    // The green's fold to its readers' floor a slice of the shard's budget a step (A-920 11a: whole in this section,
+    // 7.5-23.4 ms for a landing of 9,001 paths, debug, the release leader of a wide move's landing).
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.fold");
+    until_done(|state| super::fold_to_readers_some(state, green, slice_deadline_ns())).await
+  }
+
+  /// [`Staging::land_tail`]'s per-text part, a slice of the shard's budget a step: the green's held table follows the
+  /// batch, the greens' pending holds applied, the batch's texts given back and the content arena's free pages past the
+  /// batch's bound given back; then its landing turn given back. None where the shard's state is gone.
+  async fn tail_let_go(&mut self) -> Option<()> {
+    let green = self.green;
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.follow");
+    let holding: Vec<(ContentIdentity, String)> = std::mem::take(&mut self.holding)
+      .into_iter()
+      .map(|(path, identity)| (identity, path))
+      .collect();
+    let mut at = 0usize;
+    until_done(|state| {
+      state.count(TAIL_SLICES, 1);
+      crate::vcs_store::svn_texts::follow_some(
+        state,
+        green,
+        (&self.released, &holding),
+        (&mut at, slice_deadline_ns()),
+      )
+    })
+    .await?;
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.holds");
+    // The greens' pending holds applied a slice at a time before the first text is given back, so that free decision
+    // applies none whole (A-920 7c: the batch's 9,000 named texts' holds, 7.8 ms of its first step, debug).
+    until_done(|state| crate::vcs_store::name_holds::apply_some(state, slice_deadline_ns()))
+      .await?;
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.give_back");
+    let mut at = 0usize;
+    until_done(|state| {
+      state.count(TAIL_SLICES, 1);
+      give_back_put_some(state, &self.put, (&mut at, slice_deadline_ns()))
+    })
+    .await?;
+    // The content arena's resident free pages past what the next batch refills given back, a slice a step (goal 93,
+    // main's ruling of 2026-11-25: A-742's rule for the content plane; an import never leaves its shard idle, so the idle
+    // purge never ran under it, and git-2000's let-go texts stayed resident as free pages, 204 MB of a 438 MB daemon).
+    // The keep is the batch's own bound: a batch takes at most that before it lands, so pages kept past it are pages no
+    // batch of this import refills (`texts_bound`).
+    #[cfg(test)]
+    crate::vcs_store::svn_import::phase::tag("landing.purge");
+    let keep = usize::try_from(self.bound.bytes).unwrap_or(usize::MAX);
+    until_done(|state| !give_back_past(state, keep)).await?;
+    crate::state::with_state(|state| {
       self.put.clear();
       if let Some(turn) = self.turn.take() {
         turn.give_back(state);
       }
-      Ok(revisions)
     })
   }
 
@@ -468,6 +2111,7 @@ impl Staging {
     if let Some(batch) = self.batch.take() {
       batch.abandon(state);
     }
+    crate::vcs_store::name_holds::unpin_texts(state, &std::mem::take(&mut self.pinned));
     super::release_texts(state, None, &self.put);
     self.put.clear();
     if self.staged > 0 {
@@ -476,6 +2120,81 @@ impl Staging {
     if let Some(turn) = self.turn.take() {
       turn.give_back(state);
     }
+  }
+}
+
+/// What a revision's staging brings back whole before it stages ([`brought_for_staging`]).
+struct BroughtForStaging {
+  /// The stored texts its rows name that the content store had let go.
+  texts: Vec<ContentIdentity>,
+  /// Its copies' restore plans.
+  plans: restore::CopyPlans,
+  /// The texts those plans set back.
+  restoring: Vec<ContentIdentity>,
+}
+
+/// What staging `revision` brings back whole first ([`Staging::stage_deferred`]): the stored texts its rows name that the
+/// content store let go, its copies' restore plans, and the texts those plans set back, in that order. A refusal gives
+/// back what was brought before it; `None` where the store went away.
+async fn brought_for_staging(
+  repository: RepositoryId,
+  revision: &Revision,
+) -> Option<Result<BroughtForStaging, Uncommitted>> {
+  #[cfg(test)]
+  crate::vcs_store::svn_import::phase::tag("stage.bringing");
+  let texts = match super::bring_stored(repository, &revision.record.changes).await? {
+    Ok(brought) => brought,
+    Err(refused) => return Some(Err(refused)),
+  };
+  let plans = match restore::plan(repository, &revision.record.changes).await? {
+    Ok(plans) => plans,
+    Err(refused) => {
+      let _ = crate::state::with_state(|state| super::release_texts(state, None, &texts));
+      return Some(Err(refused));
+    }
+  };
+  match super::bring_texts(repository, restore::texts_of(&plans).into_iter()).await? {
+    Ok(restoring) => Some(Ok(BroughtForStaging {
+      texts,
+      plans,
+      restoring,
+    })),
+    Err(refused) => {
+      let _ = crate::state::with_state(|state| super::release_texts(state, None, &texts));
+      Some(Err(refused))
+    }
+  }
+}
+
+/// A recorded batch applied: the batch is the register's now, its versions applied to the green a slice a turn
+/// (`RecordedBatch`), the landing turn and the import's read gate held until the last; a kill between slices recovers
+/// from the record. When the apply began and ended; None where the shard's state is gone.
+async fn apply_recorded(
+  recorded: &mut crate::repository::push::RecordedBatch,
+) -> Option<(u64, u64)> {
+  #[cfg(test)]
+  kill_at_stage_where_set(LandStage::BeforeApply).await;
+  let applying = slates_rt::futures::now_ns();
+  apply_slices(recorded).await?;
+  slates_rt::futures::yield_now().await;
+  #[cfg(test)]
+  kill_at_stage_where_set(LandStage::BeforeTail).await;
+  Some((applying, slates_rt::futures::now_ns()))
+}
+
+/// Applies a recorded batch's versions to its green ([`crate::repository::push::RecordedBatch::apply_slice`]), each slice
+/// a step of its own and the first apart from the commit (goal 93: a revision of 9,000 files applied its last slice and
+/// ran the tail in one poll of 833 ms on a debug build). None where the shard's state is gone.
+async fn apply_slices(recorded: &mut crate::repository::push::RecordedBatch) -> Option<()> {
+  let mut slices = 0usize;
+  loop {
+    #[cfg(test)]
+    kill_at_commit_slice_where_set(slices).await;
+    slates_rt::futures::yield_now().await;
+    if crate::state::with_state(|state| recorded.apply_slice(state))?.is_some() {
+      return Some(());
+    }
+    slices = slices.saturating_add(1);
   }
 }
 

@@ -40,6 +40,7 @@ use super::{Followed, Place, Repository, StoreRefused};
 use crate::object_name::{Kind, ObjectId};
 use crate::store::hook_view::Quantum;
 use crate::store::{Positions, Push};
+use crate::to_u64;
 
 /// Shape: bit shift for indexing a dense `u64`-word position bitset (`log2(u64::BITS)`).
 const SEEN_WORD_SHIFT: u32 = u64::BITS.trailing_zeros();
@@ -303,9 +304,13 @@ impl Repository {
     }
   }
 
-  /// Whether any version's sets are not known: whether [`Self::deriving_due`] has anything to do.
+  /// Whether any version's sets are not known: whether [`Self::deriving_due`] has anything to do. Asked before every
+  /// turn of a derivation or an encoding (`slates_server::vcs_store::git_derive`), so it is answered from counts and
+  /// looks at no version: the versions with no value of their own (`Repository::unvalued`) outnumber the sets the memo
+  /// derived for them, which it holds for such versions alone (module docs, "Kept"). It walked every chain's versions
+  /// before: a third of a git/git encoding's time behind its push (main 01a20182's sample of 2026-11-25).
   pub fn derivations_due(&self) -> bool {
-    self.undecided_derivations.get() > 0
+    to_u64(self.memo.borrow().values.len()) < self.unvalued
   }
 
   /// The generation number of the commit the object at `position` peels to; none for one that peels to no commit.
@@ -360,17 +365,11 @@ impl Repository {
     }
     let shape = reach::shape_of(store.window())?;
     let value = sets.put(store, shape)?;
-    if self
+    self
       .memo
       .borrow_mut()
       .values
-      .insert((green, version), value)
-      .is_none()
-    {
-      self
-        .undecided_derivations
-        .set(self.undecided_derivations.get().saturating_sub(1));
-    }
+      .insert((green, version), value);
     self.count(|counters| counters.derived = counters.derived.saturating_add(1));
     self.note_known(store, (green, version));
     Ok(())
@@ -420,12 +419,6 @@ impl Repository {
         .is_some_and(|record| record.value.is_some())
     });
     drop(memo);
-    self.undecided_derivations.set(
-      self
-        .undecided_derivations
-        .get()
-        .saturating_add(values.len()),
-    );
     let mut first = Ok(());
     for value in values.values() {
       if let Err(refused) = store.release(value) {

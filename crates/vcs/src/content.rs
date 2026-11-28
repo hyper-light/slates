@@ -51,15 +51,18 @@
 //! store under it, and never drops what is held.
 //!
 //! Lookups (`entries`, `objects`, `rooted`) are O(1) hash maps keyed directly by the first eight
-//! bytes of each cryptographic BLAKE3 [`ContentId`]; the three paged-image families (`lists`,
-//! `names`, `aways`) keep ordered [`BTreeSet`] indexes so every image page (`lists_in`, `names_in`,
-//! `aways_in`) and walk (`lists`, `names`, `aways`) is deterministic and bounded by the page.
+//! bytes of each cryptographic BLAKE3 [`ContentId`]; the paged-image families keep ordered indexes
+//! (`lists` and `names` as [`BTreeSet`]s, `aways_by_number` as a [`BTreeMap`] by let-go number per
+//! A-923) so every image page (`lists_in`, `names_in`, `aways_in`) and walk (`lists`, `names`,
+//! `aways`) is deterministic and bounded by the page.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::mem::size_of;
 use std::num::NonZeroUsize;
+
+use crate::preimage::{PreimageCounts, Preimages};
 
 /// Zero-overhead hasher for [`ContentId`]: every content identity is already a 256-bit
 /// cryptographic BLAKE3 digest, so its first eight bytes are uniform and collision-resistant
@@ -239,6 +242,17 @@ pub enum ContentRefused {
   /// The storage the windows are kept in ([`WindowStorage`], A-727) refused to keep a window: its room, or the arena
   /// under it.
   Storage,
+  /// `need` more bytes asked for in a step whose room its owner could not grow, since it asked inside a lend of the
+  /// chunks the windows live in, where the pool they grow from is out of reach ([`ContentStore::set_budget_out_of_reach`]):
+  /// refused whatever room is left, so the misuse fails at its first put, never only once the slack runs out.
+  OutOfReach {
+    /// The bytes the request needed.
+    need: u64,
+  },
+  /// A window or list of the content could not be read ([`WindowMiss`]): let go and not brought back, or a node the
+  /// store does not hold. Its reader brings it back where its path can, else refuses (main's ruling of 2026-11-27:
+  /// never a short content read as whole).
+  Missed(WindowMiss),
 }
 
 /// A window kept by a [`WindowStorage`]: the handle the storage names it by, opaque to the store.
@@ -350,6 +364,9 @@ impl WindowStorage for HeapWindows {
   }
 }
 
+/// The lists read at a cut, and where the read stopped short of its range ([`ContentStore::lists_at_cut`]).
+pub type CutLists = (Vec<(ContentId, Box<[u8]>)>, Option<u64>);
+
 /// Where a held content's bytes are: in the store's own memory (its lists, tables and derived nodes), or kept by its
 /// window storage (its windows).
 #[derive(Debug)]
@@ -368,6 +385,8 @@ enum Kept {
   Away {
     /// The window's length.
     len: usize,
+    /// Its let-go number ([`AwayAt::number`]), the Aways family's coordinate (A-923).
+    number: u64,
   },
 }
 
@@ -423,6 +442,12 @@ pub struct ContentCounters {
   pub let_go: u64,
   /// Windows let go and brought back ([`ContentStore::bring_back`], or a put of the same bytes).
   pub brought_back: u64,
+  /// Windows a let-go kept because an unlanded holder names them ([`ContentStore::pin_unlanded`]): the rule's
+  /// non-vacuity counter.
+  pub kept_unlanded: u64,
+  /// Windows found let go as their unlanded holder pinned them ([`ContentStore::pin_unlanded`]): its bytes gone before
+  /// it landed, the very fault the pin exists against, so a named bug signal and never a later unknown base.
+  pub pinned_away: u64,
 }
 
 /// What a put did: the content's identity, and whether its bytes were stored new or were held already.
@@ -443,6 +468,9 @@ struct Held {
   /// Whether a landed changeset on the node's store holds its bytes ([`ContentStore::mark_landed`]): only such a
   /// window may be let go.
   landed: bool,
+  /// How many objects that no landed changeset holds yet name it ([`ContentStore::pin_unlanded`]): while any does, no
+  /// let-go takes it, whatever its holders.
+  unlanded: u32,
   /// The store's read count at its last read ([`ContentStore::last_read`]): the coldest is let go first.
   last_read: core::cell::Cell<u64>,
 }
@@ -460,7 +488,7 @@ impl Held {
   fn len(&self) -> usize {
     match &self.kept {
       Kept::Here(bytes) => bytes.len(),
-      Kept::Stored { len, .. } | Kept::Away { len } => *len,
+      Kept::Stored { len, .. } | Kept::Away { len, .. } => *len,
     }
   }
 }
@@ -475,12 +503,20 @@ pub struct Writing {
   hasher: blake3::Hasher,
   /// The identities kept so far, in order.
   windows: Vec<ContentId>,
+  /// Whether each window it keeps that the store holds let go is brought back from its bytes
+  /// ([`ContentStore::begin_object_whole`]).
+  whole: bool,
 }
 
 impl Writing {
   /// The windows kept so far.
   pub fn windows_kept(&self) -> usize {
     self.windows.len()
+  }
+
+  /// The bytes of the window being filled: at most a window, what the writer itself holds.
+  pub fn pending_len(&self) -> usize {
+    self.pending.len()
   }
 
   /// The buffer the object's windows were filled in, taken out, emptied: what a writer that puts object after object
@@ -491,6 +527,45 @@ impl Writing {
     buffer.clear();
     buffer
   }
+}
+
+/// A paged family of the content store's, as a shard image's cut freezes it (A-870 piece 2, F2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutFamily {
+  /// The lists, by identity.
+  Lists,
+  /// The names, by the object's identity.
+  Names,
+  /// The windows let go, by identity.
+  Aways,
+}
+
+/// A window let go, as the shard image's Aways family pages it (A-923; goal 93, main's churn ruling (b) of 2026-11-25):
+/// its let-go number, then its identity. Each let-go takes the store's next number, never reused, so a push's let-gos
+/// lie together at the family's tail: keyed by identity, a hash, they lay one a page, and every publication re-read and
+/// re-encoded each page a let-go or a bring-back touched (at 57k, about 4.3 GB of a push's 26.55 GB of system
+/// allocations). The image carries the number, so a restart keeps each away where its page has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AwayAt {
+  /// The let-go number: the Aways family's coordinate.
+  pub number: u64,
+  /// The window's identity.
+  pub identity: ContentId,
+}
+
+/// Format: an away's bytes in the shard image's Aways family (A-923): its identity, then its length and its let-go
+/// number, each a `u64`.
+pub const AWAY_BYTES: usize = IDENTITY_BYTES + 2 * size_of::<u64>();
+
+/// The content store's pre-images of an image cut, a family each ([`crate::preimage`]).
+#[derive(Debug, Default)]
+struct CutPreimages {
+  /// The lists' bytes at the cut.
+  lists: Preimages<ContentId, Box<[u8]>>,
+  /// The names' roots at the cut.
+  names: Preimages<ContentId, ContentId>,
+  /// The windows let go at the cut, by length.
+  aways: Preimages<AwayAt, u64>,
 }
 
 /// The content store (module docs).
@@ -506,15 +581,21 @@ pub struct ContentStore {
   lists: BTreeSet<ContentId>,
   /// Ordered index of multi-window object identities (`objects` keys) for `names_in` / `names`.
   names: BTreeSet<ContentId>,
-  /// Ordered index of let-go (`Kept::Away`) windows for O(log A + page) `aways_in` / `aways`.
-  aways: BTreeSet<ContentId>,
   /// The lists kept or freed since its owner last took the changes (A-727 slice a3b: the shard image carries them).
   lists_changed: BTreeSet<ContentId>,
   /// The objects named or unnamed since its owner last took the changes (A-727 slice a3b).
   names_changed: BTreeSet<ContentId>,
-  /// The windows let go, brought back or freed away since its owner last took the changes (A-767 C1 step 2b): the
-  /// shard image carries every window let go, so a restart keeps it as let go, never as absent.
-  away_changed: BTreeSet<ContentId>,
+  /// The let-go numbers of the windows let go, brought back or freed away since its owner last took the changes (A-767
+  /// C1 step 2b; A-923): the shard image carries every window let go, so a restart keeps it as let go, never as absent,
+  /// and the pages these numbers lie in are those it re-encodes.
+  away_changed: BTreeSet<u64>,
+  /// The windows let go, by let-go number (A-923): the Aways family in its coordinates' order.
+  aways_by_number: BTreeMap<u64, ContentId>,
+  /// The next let-go number (A-923): one past every number taken, restored ones included.
+  next_away: u64,
+  /// The image cut's pre-images of the lists, names and windows let go (A-870 piece 2, F2; [`crate::preimage`]): each
+  /// entry's value at the cut, kept before it changes in a page the cut has not yet encoded.
+  cut: CutPreimages,
   /// Where the windows' bytes are kept (A-727).
   storage: Box<dyn WindowStorage>,
   /// The longest content the store holds: the content plane's window.
@@ -522,6 +603,9 @@ pub struct ContentStore {
   /// The identities one list names at most: the window over an identity's bytes, at least two.
   fanout: NonZeroUsize,
   budget: u64,
+  /// Whether the budget is one its owner could not grow for the step ([`ContentStore::set_budget_out_of_reach`]): every
+  /// put that needs a byte is refused [`ContentRefused::OutOfReach`] until the next [`ContentStore::set_budget`].
+  out_of_reach: bool,
   /// The bytes of every content held.
   content_bytes: u64,
   /// The bytes structures beside the store charged to it.
@@ -552,6 +636,13 @@ pub enum LetGoRefused {
     /// The holder that pins it.
     by: &'static str,
   },
+  /// It holds no bytes (the empty window: an empty file's, or a Mercurial manifest kept as an empty delta): letting it go
+  /// would free nothing, and a shard image carries no window let go of no length ([`ContentStore::restore_away`]), so
+  /// one let go would be lost at a restart while a row still names it. It stays held.
+  Empty,
+  /// An object no landed changeset holds yet names it ([`ContentStore::pin_unlanded`]): letting it go would lose bytes
+  /// that object still needs and no node's store keeps for it. It stays held.
+  Unlanded,
 }
 
 /// A byte count as the store keeps it.
@@ -712,14 +803,17 @@ impl ContentStore {
       rooted: HashMap::with_hasher(ContentIdBuildHasher),
       lists: BTreeSet::new(),
       names: BTreeSet::new(),
-      aways: BTreeSet::new(),
       lists_changed: BTreeSet::new(),
       names_changed: BTreeSet::new(),
       away_changed: BTreeSet::new(),
+      aways_by_number: BTreeMap::new(),
+      next_away: 0,
+      cut: CutPreimages::default(),
       storage: Box::new(HeapWindows::default()),
       window,
       fanout,
       budget,
+      out_of_reach: false,
       content_bytes: 0,
       charged_bytes: 0,
       counters: ContentCounters::default(),
@@ -736,6 +830,16 @@ impl ContentStore {
   /// Sets the budget the caller derived again. Nothing held is dropped; past it, new bytes are refused.
   pub fn set_budget(&mut self, budget: u64) {
     self.budget = budget;
+    self.out_of_reach = false;
+  }
+
+  /// Sets `budget` as one its owner could not grow for the step: room was asked inside a lend of the chunks the windows
+  /// live in, where the pool they grow from is out of reach (the server's `vcs_store::lent_state`). Every put that needs
+  /// a byte is refused [`ContentRefused::OutOfReach`], whatever room is left, until the next
+  /// [`ContentStore::set_budget`]; reads and frees go on.
+  pub fn set_budget_out_of_reach(&mut self, budget: u64) {
+    self.budget = budget;
+    self.out_of_reach = true;
   }
 
   /// The budget.
@@ -753,8 +857,12 @@ impl ContentStore {
     self.budget.saturating_sub(self.used())
   }
 
-  /// Refuses `need` more bytes unless the budget has room for them once `freed` charged bytes are given back.
+  /// Refuses `need` more bytes unless the budget has room for them once `freed` charged bytes are given back, and any
+  /// byte at all while the budget is out of reach ([`ContentStore::set_budget_out_of_reach`]).
   fn admit(&self, need: u64, freed: u64) -> Result<(), ContentRefused> {
+    if self.out_of_reach && need > 0 {
+      return Err(ContentRefused::OutOfReach { need });
+    }
     let room = self
       .budget
       .saturating_sub(self.used().saturating_sub(freed));
@@ -829,6 +937,9 @@ impl ContentStore {
       .content_bytes
       .checked_add(width(bytes.len())?)
       .ok_or(ContentRefused::CountExhausted)?;
+    if form == Form::List {
+      self.before_list_change(identity);
+    }
     let kept = if form == Form::Window {
       let window = self.storage.put(bytes)?;
       self.storage.named(window, &identity);
@@ -846,6 +957,7 @@ impl ContentStore {
         form,
         holders: 1,
         landed: false,
+        unlanded: 0,
         last_read: core::cell::Cell::new(0),
       },
     );
@@ -875,7 +987,9 @@ impl ContentStore {
   /// `identity`, the BLAKE3 of an object's bytes, named for `root`, the tree this store keeps it as (module docs, "The
   /// identity rule"): a root that is the identity itself (an object of at most one window) needs no name. The identity.
   fn named_object(&mut self, identity: ContentId, root: ContentId) -> ContentId {
-    if identity != root && self.objects.insert(identity, root).is_none() {
+    if identity != root && !self.objects.contains_key(&identity) {
+      self.before_name_change(identity);
+      self.objects.insert(identity, root);
       self.rooted.insert(root, identity);
       self.names.insert(identity);
       self.names_changed.insert(identity);
@@ -973,6 +1087,34 @@ impl ContentStore {
     Writing::default()
   }
 
+  /// Starts an object put a window at a time as [`ContentStore::begin_object`] does, each window it keeps that the store
+  /// holds let go brought back from the bytes it is handed, as [`ContentStore::put_object_whole`] brings one back: what a
+  /// replay reading a let-go pack from the node's store puts, so the object it names reads whole by its identity.
+  pub fn begin_object_whole(&self) -> Writing {
+    Writing {
+      whole: true,
+      ..Writing::default()
+    }
+  }
+
+  /// The bytes of `writing`, an object put a window at a time and not yet finished, from `offset` to the end of the
+  /// window that holds them: lent from the window the store keeps (or copied out, as [`ContentStore::bytes_of`]), or
+  /// borrowed from its pending bytes. None past what it has taken, or where that window is let go.
+  pub fn writing_piece<'s>(&'s self, writing: &'s Writing, offset: u64) -> Option<Cow<'s, [u8]>> {
+    let offset = usize::try_from(offset).ok()?;
+    let window = self.window.get();
+    let (index, within) = (offset.checked_div(window)?, offset.checked_rem(window)?);
+    let piece = match writing.windows.get(index) {
+      Some(identity) => match self.bytes_of(identity)? {
+        Cow::Borrowed(bytes) => Cow::Borrowed(bytes.get(within..)?),
+        Cow::Owned(bytes) => Cow::Owned(bytes.get(within..)?.to_vec()),
+      },
+      None if index == writing.windows.len() => Cow::Borrowed(writing.pending.get(within..)?),
+      None => return None,
+    };
+    (!piece.is_empty()).then_some(piece)
+  }
+
   /// Starts an object of `len` bytes put a window at a time, as [`ContentStore::begin_object`] does, its window's buffer
   /// reserved once now at the window or `len` if shorter, so no piece grows or moves it (goal 93, svn finding (2)):
   /// begun empty, the buffer doubled from the first piece, and a 256 KiB text put in 65 KB copy slices made allocations
@@ -1023,12 +1165,24 @@ impl ContentStore {
       writing.pending.extend_from_slice(taken);
       rest = left;
       if writing.pending.len() == window {
-        let identity = self.put(&writing.pending)?;
+        let identity = self.put_kept(&writing.pending, writing.whole)?;
         writing.windows.push(identity);
         writing.pending.clear();
       }
     }
     Ok(())
+  }
+
+  /// [`ContentStore::put`] of a writer's window, brought back first where the store holds it let go and the writer is
+  /// whole ([`ContentStore::begin_object_whole`]).
+  fn put_kept(&mut self, bytes: &[u8], whole: bool) -> Result<ContentId, ContentRefused> {
+    if whole {
+      let identity = ContentId::of(bytes);
+      if self.is_away(&identity) {
+        self.bring_back(&identity, bytes)?;
+      }
+    }
+    self.put(bytes)
   }
 
   /// Ends the object: its last window kept, then the lists naming its windows, `fanout` a list, level by level, as
@@ -1046,7 +1200,7 @@ impl ContentStore {
   /// [`ContentStore::finish_object`]'s tree: its root.
   fn finish_root(&mut self, writing: &mut Writing) -> Result<ContentId, ContentRefused> {
     if !writing.pending.is_empty() || writing.windows.is_empty() {
-      let identity = self.put(&writing.pending)?;
+      let identity = self.put_kept(&writing.pending, writing.whole)?;
       writing.windows.push(identity);
       writing.pending.clear();
     }
@@ -1315,12 +1469,26 @@ impl ContentStore {
       held.holders = held.holders.saturating_sub(1);
       return Ok(None);
     }
+    // Only the families the entry is in change with it, so no other family keeps a marker for it.
+    let (list, away) = (
+      held.form == Form::List,
+      matches!(held.kept, Kept::Away { .. }),
+    );
+    if list {
+      self.before_list_change(*identity);
+    }
+    if away && let Some(at) = self.away_at(identity) {
+      self.before_away_change(at);
+    }
+    if let Some(named) = self.rooted.get(identity).copied() {
+      self.before_name_change(named);
+    }
     let Some(freed) = self.entries.remove(identity) else {
       return Err(ContentRefused::NotHeld);
     };
-    if matches!(freed.kept, Kept::Away { .. }) {
-      self.aways.remove(identity);
-      self.away_changed.insert(*identity);
+    if let Kept::Away { number, .. } = freed.kept {
+      self.aways_by_number.remove(&number);
+      self.away_changed.insert(number);
     }
     // A freed root takes its object's name with it (module docs, "The identity rule").
     if let Some(named) = self.rooted.remove(identity) {
@@ -1337,7 +1505,13 @@ impl ContentStore {
     self.counters.freed = self.counters.freed.saturating_add(1);
     // Only a list's, a derived node's and a table's bytes are read: they name what is given back next.
     let named = matches!(freed.form, Form::List | Form::Derived | Form::Table);
-    let bytes = match freed.kept {
+    let bytes = self.freed_bytes(freed.kept, named);
+    Ok(Some((bytes, freed.form)))
+  }
+
+  /// A freed entry's bytes where the cascade reads them (`named`), its storage window let go either way.
+  fn freed_bytes(&mut self, kept: Kept, named: bool) -> Option<Box<[u8]>> {
+    match kept {
       Kept::Here(bytes) => named.then_some(bytes),
       // Its bytes are the node's store's: nothing kept here to free or to give back.
       Kept::Away { .. } => None,
@@ -1350,8 +1524,7 @@ impl ContentStore {
         self.storage.release(window);
         bytes
       }
-    };
-    Ok(Some((bytes, freed.form)))
+    }
   }
 
   /// The bytes of the content `identity` names: a window's, a list's identities, or a table's. Lists and tables are the
@@ -1403,6 +1576,79 @@ impl ContentStore {
     }
   }
 
+  /// Pins every window of the object `identity` names (its layout, let go or not) for an unlanded holder of it: an object
+  /// a write kept that no landed changeset on the node's store holds yet (goal 93, main's ruling (B) of 2026-11-24: a
+  /// landed segment's let-go took a window a later, unlanded revision of the same push shared by content, and that one's
+  /// next reader found it away and asked a store that keeps no row of it). While pinned, no let-go takes the window,
+  /// whatever its holders ([`LetGoRefused::Unlanded`]); its holder unpins it once it lands, or however its write ends
+  /// ([`ContentStore::unpin_unlanded`]). The windows pinned.
+  ///
+  /// A window found let go as it is pinned is pinned all the same (a put brings it back with its count) and counted
+  /// `pinned_away`: its unlanded holder's bytes were already gone, the fault the pin exists against.
+  ///
+  /// # Errors
+  /// `NotHeld` where the store holds no such object or a window of it: nothing pinned. `CountExhausted` where a
+  /// window's count would pass its width: nothing pinned.
+  pub fn pin_unlanded(&mut self, identity: &ContentId) -> Result<usize, ContentRefused> {
+    if !self.contains(identity) {
+      return Err(ContentRefused::NotHeld);
+    }
+    let windows: Vec<ContentId> = self
+      .object_layout(identity)
+      .into_iter()
+      .map(|(window, _)| self.resolve(&window))
+      .collect();
+    let mut refused = None;
+    for window in &windows {
+      match self.entries.get(window) {
+        None => refused = Some(ContentRefused::NotHeld),
+        Some(held) if held.unlanded == u32::MAX => {
+          refused = refused.or(Some(ContentRefused::CountExhausted));
+        }
+        Some(_) => {}
+      }
+    }
+    if let Some(refused) = refused {
+      return Err(refused);
+    }
+    let mut pinned = 0usize;
+    let mut away = 0u64;
+    for window in &windows {
+      if let Some(held) = self.entries.get_mut(window)
+        && held.form == Form::Window
+      {
+        held.unlanded = held.unlanded.saturating_add(1);
+        pinned = pinned.saturating_add(1);
+        if matches!(held.kept, Kept::Away { .. }) {
+          away = away.saturating_add(1);
+        }
+      }
+    }
+    self.counters.pinned_away = self.counters.pinned_away.saturating_add(away);
+    Ok(pinned)
+  }
+
+  /// Unpins every window of the object `identity` names, once each, as [`ContentStore::pin_unlanded`] pinned them: its
+  /// unlanded holder landed, or its write ended. A window no longer pinned may be let go again.
+  ///
+  /// Precondition: unpin before the holder releases the object. A pinned window freed (its last holder released) takes
+  /// its count with it and a window put again starts at none, so an unpin after the release would find no count, or
+  /// take a later pinner's.
+  pub fn unpin_unlanded(&mut self, identity: &ContentId) {
+    let windows: Vec<ContentId> = self
+      .object_layout(identity)
+      .into_iter()
+      .map(|(window, _)| self.resolve(&window))
+      .collect();
+    for window in &windows {
+      if let Some(held) = self.entries.get_mut(window)
+        && held.form == Form::Window
+      {
+        held.unlanded = held.unlanded.saturating_sub(1);
+      }
+    }
+  }
+
   /// Lets go the bytes of the window `identity` names, past its repository's memory grant (A-724 piece 4, §4.17.5
   /// "The cold trigger"): only a window a landed changeset holds ([`ContentStore::mark_landed`]) and one holder alone
   /// keeps, so content another repository holds is never let go here. Its entry stays (its holders, form and length),
@@ -1425,6 +1671,13 @@ impl ContentStore {
     if !held.landed {
       return Err(LetGoRefused::NotLanded);
     }
+    if len == 0 {
+      return Err(LetGoRefused::Empty);
+    }
+    if held.unlanded > 0 {
+      self.counters.kept_unlanded = self.counters.kept_unlanded.saturating_add(1);
+      return Err(LetGoRefused::Unlanded);
+    }
     if held.holders > 1 {
       return Err(LetGoRefused::Shared);
     }
@@ -1440,7 +1693,7 @@ impl ContentStore {
   /// where the identity's home is: `slates-server`'s homes), which holds across a restart. The bytes freed.
   ///
   /// # Errors
-  /// `NotHeld`, `NotAWindow`, `Away` and `NotLanded` as [`ContentStore::let_go`]; `Pinned` naming the holder.
+  /// `NotHeld`, `NotAWindow`, `Away`, `NotLanded` and `Empty` as [`ContentStore::let_go`]; `Pinned` naming the holder.
   pub fn let_go_landed(
     &mut self,
     identity: &ContentId,
@@ -1459,6 +1712,14 @@ impl ContentStore {
     if !held.landed {
       return Err(LetGoRefused::NotLanded);
     }
+    if len == 0 {
+      return Err(LetGoRefused::Empty);
+    }
+    // Whatever its holders, never a window an unlanded object names (goal 93, main's ruling (B) of 2026-11-24).
+    if held.unlanded > 0 {
+      self.counters.kept_unlanded = self.counters.kept_unlanded.saturating_add(1);
+      return Err(LetGoRefused::Unlanded);
+    }
     if let Some(by) = pinned_by {
       return Err(LetGoRefused::Pinned { by });
     }
@@ -1466,7 +1727,8 @@ impl ContentStore {
   }
 
   /// Every window of the object `identity` names marked landed and let go ([`ContentStore::let_go_landed`]), each but
-  /// those `pinned_by` names a pinning holder of: the bytes freed and the windows kept pinned.
+  /// those `pinned_by` names a pinning holder of and those an unlanded object names ([`ContentStore::pin_unlanded`]): the
+  /// bytes freed and the windows kept.
   pub fn let_go_object_landed(
     &mut self,
     identity: &ContentId,
@@ -1479,7 +1741,9 @@ impl ContentStore {
       }
       match self.let_go_landed(&window, pinned_by(&window)) {
         Ok(bytes) => freed = freed.saturating_add(bytes),
-        Err(LetGoRefused::Pinned { .. }) => pinned = pinned.saturating_add(1),
+        Err(LetGoRefused::Pinned { .. } | LetGoRefused::Unlanded) => {
+          pinned = pinned.saturating_add(1)
+        }
         Err(_) => {}
       }
     }
@@ -1498,11 +1762,20 @@ impl ContentStore {
 
   /// Marks the window `identity` (kept as `window`, `len` bytes) let go, its storage given back: the bytes freed.
   fn released_away(&mut self, identity: ContentId, window: StoredWindow, len: usize) -> u64 {
+    let at = AwayAt {
+      number: self.next_away,
+      identity,
+    };
+    self.before_away_change(at);
     if let Some(held) = self.entries.get_mut(&identity) {
-      held.kept = Kept::Away { len };
+      held.kept = Kept::Away {
+        len,
+        number: at.number,
+      };
+      self.next_away = self.next_away.saturating_add(1);
+      self.aways_by_number.insert(at.number, identity);
+      self.away_changed.insert(at.number);
     }
-    self.aways.insert(identity);
-    self.away_changed.insert(identity);
     self.storage.release(window);
     let freed = u64::try_from(len).unwrap_or(u64::MAX);
     self.content_bytes = self.content_bytes.saturating_sub(freed);
@@ -1518,8 +1791,8 @@ impl ContentStore {
   /// refusal past it, as a put's.
   pub fn bring_back(&mut self, identity: &ContentId, bytes: &[u8]) -> Result<(), ContentRefused> {
     let identity = self.resolve(identity);
-    let len = match self.entries.get(&identity).map(|held| &held.kept) {
-      Some(Kept::Away { len }) => *len,
+    let (len, number) = match self.entries.get(&identity).map(|held| &held.kept) {
+      Some(Kept::Away { len, number }) => (*len, *number),
       _ => return Err(ContentRefused::NotHeld),
     };
     if bytes.len() != len || ContentId::named(Form::Window, bytes) != identity {
@@ -1529,11 +1802,12 @@ impl ContentStore {
     self.admit(need, 0)?;
     let window = self.storage.put(bytes)?;
     self.storage.named(window, &identity);
+    self.before_away_change(AwayAt { number, identity });
     if let Some(held) = self.entries.get_mut(&identity) {
       held.kept = Kept::Stored { window, len };
     }
-    self.aways.remove(&identity);
-    self.away_changed.insert(identity);
+    self.aways_by_number.remove(&number);
+    self.away_changed.insert(number);
     self.content_bytes = self.content_bytes.saturating_add(need);
     self.counters.brought_back = self.counters.brought_back.saturating_add(1);
     Ok(())
@@ -1690,6 +1964,7 @@ impl ContentStore {
           form: Form::Window,
           holders: 0,
           landed: false,
+          unlanded: 0,
           last_read: core::cell::Cell::new(0),
         },
       );
@@ -1750,15 +2025,161 @@ impl ContentStore {
       .filter_map(|identity| Some((*identity, *self.objects.get(identity)?)))
   }
 
-  /// [`ContentStore::aways`] whose identities' first eight bytes lie in `lo..=hi` (A-870).
-  pub fn aways_in(&self, lo: u64, hi: u64) -> impl Iterator<Item = (ContentId, u64)> + '_ {
+  /// [`ContentStore::aways`] whose let-go numbers lie in `lo..=hi` (A-870; A-923), in their order.
+  pub fn aways_in(&self, lo: u64, hi: u64) -> impl Iterator<Item = (AwayAt, u64)> + '_ {
     self
-      .aways
-      .range(Self::identities_in(lo, hi))
-      .filter_map(|identity| match self.entries.get(identity)?.kept {
-        Kept::Away { len } => Some((*identity, u64::try_from(len).unwrap_or(u64::MAX))),
-        _ => None,
+      .aways_by_number
+      .range(lo..=hi)
+      .filter_map(|(number, identity)| {
+        let at = AwayAt {
+          number: *number,
+          identity: *identity,
+        };
+        Some((at, self.away_now(&at)?))
       })
+  }
+
+  /// The window `identity` let go, as the Aways family keys it ([`AwayAt`]): none where it is not let go.
+  fn away_at(&self, identity: &ContentId) -> Option<AwayAt> {
+    match self.entries.get(identity).map(|held| &held.kept) {
+      Some(Kept::Away { number, .. }) => Some(AwayAt {
+        number: *number,
+        identity: *identity,
+      }),
+      _ => None,
+    }
+  }
+
+  /// The list `identity` as [`ContentStore::lists_in`] reads it, its bytes copied: none where it is no list kept here.
+  fn list_now(&self, identity: &ContentId) -> Option<Box<[u8]>> {
+    self
+      .entries
+      .get(identity)
+      .filter(|held| held.form == Form::List)
+      .and_then(Held::here)
+      .map(Box::from)
+  }
+
+  /// The window `at` names let go at its number, as [`ContentStore::aways_in`] reads it: its length, none where it is
+  /// not let go or was let go at another number.
+  fn away_now(&self, at: &AwayAt) -> Option<u64> {
+    match self.entries.get(&at.identity).map(|held| &held.kept) {
+      Some(Kept::Away { len, number }) if *number == at.number => {
+        Some(u64::try_from(*len).unwrap_or(u64::MAX))
+      }
+      _ => None,
+    }
+  }
+
+  /// Before the list `identity` is kept or freed: its value at the cut kept where its page is frozen (F2).
+  fn before_list_change(&mut self, identity: ContentId) {
+    let now = self.list_now(&identity);
+    self.cut.lists.before(identity, || now, |bytes| bytes.len());
+  }
+
+  /// Before the name `identity` is made or dropped: its root at the cut kept where its page is frozen (F2).
+  fn before_name_change(&mut self, identity: ContentId) {
+    let now = self.objects.get(&identity).copied();
+    self.cut.names.before(identity, || now, |_| IDENTITY_BYTES);
+  }
+
+  /// Before the window `at` names is let go at its number, brought back or freed: whether it was let go there at the
+  /// cut, and its length, kept where its page is frozen (F2).
+  fn before_away_change(&mut self, at: AwayAt) {
+    let now = self.away_now(&at);
+    self
+      .cut
+      .aways
+      .before(at, || now, |_| core::mem::size_of::<u64>());
+  }
+
+  /// Freezes `family`'s coordinates `lo..=hi`, a page of the shard image's cut (A-870 piece 2, F2): an entry there
+  /// keeps its value at the cut before it changes, until the page is thawed ([`ContentStore::thaw`]).
+  pub fn freeze(&mut self, family: CutFamily, (lo, hi): (u64, u64)) {
+    match family {
+      CutFamily::Lists => self.cut.lists.freeze(lo, hi),
+      CutFamily::Names => self.cut.names.freeze(lo, hi),
+      CutFamily::Aways => self.cut.aways.freeze(lo, hi),
+    }
+  }
+
+  /// Thaws `family`'s coordinates `lo..=hi`, a page of the cut now encoded: its pre-images dropped.
+  pub fn thaw(&mut self, family: CutFamily, (lo, hi): (u64, u64)) {
+    match family {
+      CutFamily::Lists => self.cut.lists.thaw(lo, hi),
+      CutFamily::Names => self.cut.names.thaw(lo, hi),
+      CutFamily::Aways => self.cut.aways.thaw(lo, hi),
+    }
+  }
+
+  /// The cut ended, its publication committed: every range thawed and pre-image dropped. How many were left (none
+  /// where every page was thawed as it was encoded).
+  pub fn end_cut(&mut self) -> usize {
+    self
+      .cut
+      .lists
+      .end()
+      .saturating_add(self.cut.names.end())
+      .saturating_add(self.cut.aways.end())
+  }
+
+  /// The pre-images kept since this was last asked, the counts started again.
+  pub fn take_cut_counts(&mut self) -> PreimageCounts {
+    self
+      .cut
+      .lists
+      .take_counts()
+      .and(self.cut.names.take_counts())
+      .and(self.cut.aways.take_counts())
+  }
+
+  /// [`ContentStore::lists_in`] as at the cut: the lists now with their pre-images laid over them (F2), read until
+  /// their bytes (each `head`, an identity and the list's) pass `cap`; where the read stopped short of the range, the
+  /// coordinate it stopped at (`crate::preimage::Preimages::overlay_within`). `head` is what the page an entry is
+  /// encoded into spends on it beyond its bytes: a read that left it out held more than its cap, 1.9 times it for the
+  /// windows let go (A-923, main's ruling of 2026-11-25: a broken bound).
+  pub fn lists_at_cut(&self, (lo, hi): (u64, u64), (cap, head): (usize, usize)) -> CutLists {
+    self.cut.lists.overlay_within(
+      (lo, hi),
+      self
+        .lists_in(lo, hi)
+        .map(|(identity, bytes)| (identity, Box::from(bytes))),
+      (cap, &|_, bytes| {
+        head
+          .saturating_add(IDENTITY_BYTES)
+          .saturating_add(bytes.len())
+      }),
+    )
+  }
+
+  /// [`ContentStore::names_in`] as at the cut (F2), read until their bytes (each `head` and two identities) pass `cap`
+  /// (`head` as [`ContentStore::lists_at_cut`]'s).
+  pub fn names_at_cut(
+    &self,
+    (lo, hi): (u64, u64),
+    (cap, head): (usize, usize),
+  ) -> (Vec<(ContentId, ContentId)>, Option<u64>) {
+    self.cut.names.overlay_within(
+      (lo, hi),
+      self.names_in(lo, hi),
+      (cap, &|_, _| {
+        head.saturating_add(IDENTITY_BYTES.saturating_mul(2))
+      }),
+    )
+  }
+
+  /// [`ContentStore::aways_in`] as at the cut (F2), read until their bytes (each `head` and [`AWAY_BYTES`]) pass `cap`
+  /// (`head` as [`ContentStore::lists_at_cut`]'s).
+  pub fn aways_at_cut(
+    &self,
+    (lo, hi): (u64, u64),
+    (cap, head): (usize, usize),
+  ) -> (Vec<(AwayAt, u64)>, Option<u64>) {
+    self.cut.aways.overlay_within(
+      (lo, hi),
+      self.aways_in(lo, hi),
+      (cap, &|_, _| head.saturating_add(AWAY_BYTES)),
+    )
   }
 
   /// The lists the store keeps, each with its bytes (A-727 slice a3b): what the shard image carries whole beside the
@@ -1810,58 +2231,73 @@ impl ContentStore {
 
   /// Every window let go ([`ContentStore::let_go`]) and not brought back, with its length: what a shard image carries
   /// whole, so a restart keeps each as let go (A-767 C1 step 2b, main's ruling (a) of 2026-11-22 02:52).
-  pub fn aways(&self) -> impl Iterator<Item = (ContentId, u64)> + '_ {
-    self
-      .aways
-      .iter()
-      .filter_map(|identity| match self.entries.get(identity)?.kept {
-        Kept::Away { len } => Some((*identity, u64::try_from(len).unwrap_or(u64::MAX))),
-        _ => None,
-      })
+  pub fn aways(&self) -> impl Iterator<Item = (AwayAt, u64)> + '_ {
+    self.aways_in(0, u64::MAX)
   }
 
-  /// The windows let go, brought back or freed since the owner last took the changes: each with its length while it is
-  /// let go, none once it is not (brought back, or freed): what a delta carries of [`ContentStore::aways`].
-  pub fn away_changes(&self) -> Vec<(ContentId, Option<u64>)> {
-    self
-      .away_changed
-      .iter()
-      .map(|identity| {
-        let away = match self.entries.get(identity).map(|held| &held.kept) {
-          Some(Kept::Away { len }) => Some(u64::try_from(*len).unwrap_or(u64::MAX)),
-          _ => None,
-        };
-        (*identity, away)
-      })
-      .collect()
+  /// The let-go numbers of the windows let go, brought back or freed since the owner last took the changes (A-923): the
+  /// Aways family's coordinates a delta re-encodes the pages of.
+  pub fn away_changes(&self) -> Vec<u64> {
+    self.away_changed.iter().copied().collect()
   }
 
   /// Takes back the windows let go that a shard image carried ([`ContentStore::aways`]), before its lists
   /// ([`ContentStore::restore_nodes`], which hold the nodes they name): each an entry of no bytes and its length, landed,
   /// held by no one until a list or a row holds it again, read as nothing until brought back by its own bytes. One the
   /// store holds already, or of no length or past a window, is left out: the image recorded it, so the store never
-  /// infers one (a window the image never named stays absent, a reader's typed `NotHeld`). The count left out.
-  pub fn restore_away(&mut self, aways: Vec<(ContentId, u64)>) -> u64 {
+  /// infers one (a window the image never named stays absent, a reader's typed `NotHeld`). Each keeps the let-go number
+  /// the image recorded (A-923), so it lies where its page has it; one whose number another holds is left out too, and
+  /// the next let-go takes a number past every one restored. The count left out.
+  pub fn restore_away(&mut self, aways: Vec<(AwayAt, u64)>) -> u64 {
     let mut refused = 0u64;
-    for (identity, len) in aways {
+    for (AwayAt { number, identity }, len) in aways {
       let len = usize::try_from(len)
         .ok()
         .filter(|len| *len > 0 && *len <= self.window.get());
-      let Some(len) = len.filter(|_| !self.entries.contains_key(&identity)) else {
+      let Some(len) = len.filter(|_| {
+        !self.entries.contains_key(&identity) && !self.aways_by_number.contains_key(&number)
+      }) else {
         refused = refused.saturating_add(1);
         continue;
       };
+      self.aways_by_number.insert(number, identity);
+      self.next_away = self.next_away.max(number.saturating_add(1));
       self.entries.insert(
         identity,
         Held {
-          kept: Kept::Away { len },
+          kept: Kept::Away { len, number },
           form: Form::Window,
           holders: 0,
           landed: true,
+          unlanded: 0,
           last_read: core::cell::Cell::new(0),
         },
       );
-      self.aways.insert(identity);
+    }
+    refused
+  }
+  /// Takes back the windows let go that an image written before A-923 carried, with no let-go number (main's ruling of
+  /// 2026-11-25: a migration, read at restore alone): each as [`ContentStore::restore_away`] takes one, numbered after
+  /// every away taken back so far in the order given, the image's, and noted changed at its number and at the
+  /// coordinate its entry had (its identity's, the Aways family's before A-923), so the next publication writes it in
+  /// the numbered form and removes the old entry's page. Refused away, a window brought back by bytes finds nothing to
+  /// bring back, and a list naming it is refused, so a text read through either is lost (measured before this pass).
+  /// After called with `restore_away`'s: the numbered come first. The count left out.
+  pub fn restore_away_renumbered(&mut self, aways: Vec<(ContentId, u64)>) -> u64 {
+    let mut refused = 0u64;
+    for (identity, len) in aways {
+      let at = AwayAt {
+        number: self.next_away,
+        identity,
+      };
+      if self.restore_away(vec![(at, len)]) > 0 {
+        refused = refused.saturating_add(1);
+        continue;
+      }
+      self.away_changed.insert(at.number);
+      self
+        .away_changed
+        .insert(crate::preimage::Paged::coordinate(&identity));
     }
     refused
   }
@@ -1897,6 +2333,7 @@ impl ContentStore {
           form: Form::List,
           holders: 0,
           landed: false,
+          unlanded: 0,
           last_read: core::cell::Cell::new(0),
         },
       );
@@ -1956,20 +2393,52 @@ impl ContentStore {
       .and_then(|held| u64::try_from(held.len()).ok())
   }
 
+  /// The bytes the store holds under the content `identity` names, its whole tree: each window and each list naming
+  /// them, as held now (an object one window long, that window alone). What letting it go gives back where no other
+  /// content shares a node of it; [`ContentStore::len_of`] is the root node's alone (main 01a20182's ruling of
+  /// 2026-11-24: a git fragment kept as a tree was weighed at its root's length, a few dozen bytes).
+  pub fn tree_bytes(&self, identity: &ContentId) -> u64 {
+    let mut total = 0_u64;
+    let mut pending = vec![self.resolve(identity)];
+    while let Some(node) = pending.pop() {
+      let Some(held) = self.entries.get(&node) else {
+        continue;
+      };
+      total = total.saturating_add(u64::try_from(held.len()).unwrap_or(u64::MAX));
+      if held.form == Form::List
+        && let Some(list) = held.here()
+      {
+        pending.extend(
+          list
+            .as_chunks::<IDENTITY_BYTES>()
+            .0
+            .iter()
+            .copied()
+            .map(ContentId),
+        );
+      }
+    }
+    total
+  }
+
   /// The form of the content `identity` names.
   pub fn form(&self, identity: &ContentId) -> Option<Form> {
     let identity = &self.resolve(identity);
     self.entries.get(identity).map(|held| held.form)
   }
 
-  /// An object's windows in order, read from its root ([`ContentStore::put_object`]). A tree the store no longer holds
-  /// whole ends the walk early, so a reader holds the object's length (its row's) against what it read.
+  /// An object's windows in order, read from its root ([`ContentStore::put_object`]). Where the store no longer holds
+  /// the tree whole, the walk yields a typed miss ([`WindowMiss`]) at the first window or list it cannot read, and
+  /// nothing after (main's ruling of 2026-11-27): until then it ended early without a word, and a reader that did not
+  /// hold the object's length against what it read took a short object for a whole one (the 57k hg push's intake hang,
+  /// docs/bugs/2026-11-27-a-file-base-framed-without-its-let-go-block-was-asked-again-without-end.md).
   pub fn windows(&self, root: &ContentId) -> Windows<'_> {
     let root = &self.resolve(root);
     Windows {
       store: self,
       stack: Vec::new(),
       root: Some(*root),
+      missed: false,
     }
   }
 
@@ -2092,11 +2561,24 @@ impl ContentStore {
     }
     let height = list_levels(windows, fanout)?;
     let identity = self.window_identity(root, (height, fanout), index)?;
-    let Kept::Away { len: away } = self.entries.get(&identity)?.kept else {
+    let Kept::Away { len: away, .. } = self.entries.get(&identity)?.kept else {
       return None;
     };
     let start = index.checked_mul(window)?;
     Some((identity, start, u64::try_from(away).ok()?))
+  }
+
+  /// The number of the let-go that gave back the window holding byte `offset` of the object `root` names (`len` bytes
+  /// long), where that window is let go. Each let-go numbers its window afresh (`next_away`), so a window brought back
+  /// and let go again has a new number: a reader that met it once tells a second let-go from the same one met again
+  /// (`slates_git::away`, the push readers' one rule: the same let-go twice with nothing brought back between ends the
+  /// read typed). `None` where the window is held, or the store does not hold the path down to it.
+  pub fn away_number(&self, root: &ContentId, len: u64, offset: u64) -> Option<u64> {
+    let (identity, _, _) = self.away_window(root, len, offset)?;
+    match self.entries.get(&identity)?.kept {
+      Kept::Away { number, .. } => Some(number),
+      _ => None,
+    }
   }
 
   /// The window holding byte `offset` of the object `root` names (`len` bytes long), let go or held: its identity and its
@@ -2155,7 +2637,7 @@ impl ContentStore {
   pub fn object_bytes(&self, root: &ContentId, len: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     for window in self.windows(root) {
-      bytes.extend_from_slice(&window);
+      bytes.extend_from_slice(&window.ok()?);
     }
     (u64::try_from(bytes.len()).ok()? == len).then_some(bytes)
   }
@@ -2179,12 +2661,21 @@ impl ContentStore {
   /// Whether the store holds the object `identity` names whole in memory: held, and none of its windows let go
   /// ([`ContentStore::let_go`]). A reader that needs its bytes and finds it not whole reads it again from where it was
   /// landed, and its put brings the windows let go back.
+  ///
+  /// Its windows are walked in place, none collected: a look allocates nothing for an object of one window, and only its
+  /// walk's list stack for a longer one (main's churn of hg's 57k push at e51d998bf: 1.27 GB of window lists under this
+  /// look, one a call; `push_heap`'s `a_holds_whole_look_allocates_nothing`: 128 B a look before).
   pub fn holds_whole(&self, identity: &ContentId) -> bool {
-    self.contains(identity)
-      && self
-        .object_windows(identity)
-        .iter()
-        .all(|window| !self.is_away(window))
+    if !self.contains(identity) {
+      return false;
+    }
+    let mut walk = self.windows(identity);
+    while let Some(window) = walk.next_window() {
+      if self.is_away(&window) {
+        return false;
+      }
+    }
+    true
   }
 
   /// Whether the store holds the content `identity` names.
@@ -2361,7 +2852,25 @@ impl<'a> DerivedNode<'a> {
   }
 }
 
-/// An object's windows in order ([`ContentStore::windows`]).
+/// Why an object's window could not be read ([`ContentStore::windows`]): a typed miss, never a short object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMiss {
+  /// The window was let go ([`ContentStore::let_go`]) and not brought back: its bytes are the node's store's to give.
+  Away(ContentId),
+  /// The store holds no entry for this node of the tree, or could not read it.
+  Unread(ContentId),
+}
+
+impl WindowMiss {
+  /// The node of the tree that could not be read.
+  pub fn identity(&self) -> ContentId {
+    match self {
+      WindowMiss::Away(identity) | WindowMiss::Unread(identity) => *identity,
+    }
+  }
+}
+
+/// An object's windows in order ([`ContentStore::windows`]), or a typed miss at the first it cannot read.
 #[derive(Debug)]
 pub struct Windows<'s> {
   store: &'s ContentStore,
@@ -2369,6 +2878,8 @@ pub struct Windows<'s> {
   stack: Vec<(&'s [u8], usize)>,
   /// The root, until it is read.
   root: Option<ContentId>,
+  /// Whether a miss was yielded: nothing is read after it.
+  missed: bool,
 }
 
 impl Windows<'_> {
@@ -2403,20 +2914,41 @@ impl Windows<'_> {
 }
 
 impl<'s> Iterator for Windows<'s> {
-  type Item = Cow<'s, [u8]>;
+  type Item = Result<Cow<'s, [u8]>, WindowMiss>;
 
-  fn next(&mut self) -> Option<Cow<'s, [u8]>> {
+  fn next(&mut self) -> Option<Result<Cow<'s, [u8]>, WindowMiss>> {
+    if self.missed {
+      return None;
+    }
+    let read = self.read_next()?;
+    self.missed = read.is_err();
+    Some(read)
+  }
+}
+
+impl<'s> Windows<'s> {
+  /// The next window's bytes, or the miss at the first node of the tree it cannot read; none once every list is read.
+  fn read_next(&mut self) -> Option<Result<Cow<'s, [u8]>, WindowMiss>> {
     loop {
       let identity = self.next_identity()?;
-      let held = self.store.entries.get(&identity)?;
+      let Some(held) = self.store.entries.get(&identity) else {
+        return Some(Err(WindowMiss::Unread(identity)));
+      };
       if held.form != Form::List {
-        return match &held.kept {
-          Kept::Here(bytes) => Some(Cow::Borrowed(bytes)),
-          Kept::Stored { window, .. } => self.store.storage.read(*window),
-          Kept::Away { .. } => None,
-        };
+        return Some(match &held.kept {
+          Kept::Here(bytes) => Ok(Cow::Borrowed(bytes)),
+          Kept::Stored { window, .. } => self
+            .store
+            .storage
+            .read(*window)
+            .ok_or(WindowMiss::Unread(identity)),
+          Kept::Away { .. } => Err(WindowMiss::Away(identity)),
+        });
       }
-      self.stack.push((held.here()?, 0));
+      let Some(list) = held.here() else {
+        return Some(Err(WindowMiss::Unread(identity)));
+      };
+      self.stack.push((list, 0));
     }
   }
 }
@@ -2510,6 +3042,28 @@ mod tests {
     store.release(&eight).unwrap();
     assert_eq!(store.used(), 0);
     assert!(store.put(b"x").is_ok());
+  }
+
+  /// The guard on room asked inside a lend (main 01a20182's ruling of 2026-11-23 21:30). Do: set a budget out of reach
+  /// with room left; put new bytes, charge, put bytes held already, release; set the budget again and put. Expect: the
+  /// put and the charge refused `OutOfReach` with their need, whatever room is left, nothing changed; the put of held
+  /// bytes (it needs none) and the release go on; once the budget is set again the put is taken.
+  #[test]
+  fn a_budget_out_of_reach_refuses_every_byte_by_its_own_kind_until_it_is_set_again() {
+    let mut store = ContentStore::new(64, NARROW).unwrap();
+    let held = store.put(b"held").unwrap();
+    store.set_budget_out_of_reach(64);
+    assert!(store.room() > 3, "room left, so the kind alone refuses");
+    assert_eq!(
+      store.put(b"new"),
+      Err(ContentRefused::OutOfReach { need: 3 })
+    );
+    assert_eq!(store.charge(1), Err(ContentRefused::OutOfReach { need: 1 }));
+    assert_eq!((store.len(), store.used()), (1, 4));
+    assert_eq!(store.put(b"held"), Ok(held));
+    assert_eq!(store.release(&held), Ok(Freed::Held));
+    store.set_budget(64);
+    assert!(store.put(b"new").is_ok());
   }
 
   /// Five windows of `NARROW` bytes, the first and the third equal, and a short sixth: an object two levels of lists
@@ -2691,7 +3245,8 @@ mod tests {
       ] {
         let bytes: Vec<u8> = (0..len).map(|at| u8::try_from(at % 251).unwrap()).collect();
         let root = store.put_object(&bytes).unwrap();
-        let walked: Vec<std::borrow::Cow<'_, [u8]>> = store.windows(&root).collect();
+        let walked: Vec<std::borrow::Cow<'_, [u8]>> =
+          store.windows(&root).collect::<Result<_, _>>().unwrap();
         let whole = u64::try_from(len).unwrap();
         for (index, expected) in walked.iter().enumerate() {
           let at = u64::try_from(index).unwrap();
@@ -2751,7 +3306,7 @@ mod tests {
     assert!(
       store
         .windows(&root)
-        .all(|window| matches!(window, Cow::Owned(_)))
+        .all(|window| matches!(window, Ok(Cow::Owned(_))))
     );
     assert!(
       store.get(&root).is_some(),
@@ -3249,9 +3804,191 @@ mod tests {
     assert_eq!(store.content_bytes, before);
   }
 
+  /// Goal 93 item 2b, the push readers' one rule (`slates_git::away`). Do: let a landed window go, read its let-go's
+  /// number, bring it back, let it go again. Expect: a number while it is away, none while it is held, and a new one
+  /// for the second let-go, so a reader that met the first tells the two apart.
+  #[test]
+  fn a_window_let_go_again_after_its_bring_back_has_a_new_let_go_number() {
+    let mut store = ContentStore::new(1 << 20, 4096).unwrap();
+    let bytes = vec![7u8; 1000];
+    let id = store.put(&bytes).unwrap();
+    assert!(store.mark_landed(&id));
+    store.let_go(&id).unwrap();
+    let first = store.away_number(&id, 1000, 0);
+    assert!(first.is_some(), "a number while away");
+    store.bring_back(&id, &bytes).unwrap();
+    assert_eq!(store.away_number(&id, 1000, 0), None, "none while held");
+    store.let_go(&id).unwrap();
+    let second = store.away_number(&id, 1000, 0);
+    assert!(
+      second.is_some() && second != first,
+      "{first:?} then {second:?}"
+    );
+  }
+
   /// `len` bytes of a pattern that repeats every 251, so no two windows of a test's object are alike.
   fn patterned(len: usize) -> Vec<u8> {
     (0..len).map(|at| u8::try_from(at % 251).unwrap()).collect()
+  }
+
+  /// Shape: what the cap test's pages spend on an entry beyond its bytes (a page piece's key and length).
+  const PAGE_HEAD: usize = 28;
+
+  /// Whether `held` entries, each costing `cost`, lie within `cap` and the one entry that crosses it.
+  fn within_cap<T>(held: &[T], cost: impl Fn(&T) -> usize, cap: usize) -> bool {
+    let bytes: usize = held.iter().map(&cost).sum();
+    let most = held.iter().map(&cost).max().unwrap_or(0);
+    bytes <= cap + most
+  }
+
+  /// A-923 (main's ruling of 2026-11-25: a capped read holding past its cap is a broken bound). Do: put objects longer
+  /// than a window (each a list and a name) and let their windows go; read the lists, names and windows let go at a
+  /// cut over every coordinate with a cap of a few entries and a page's head on each. Expect each read stopped short of
+  /// the range, and what it held, each entry's head and bytes, within the cap and the one entry that crosses it. Red
+  /// before: the heads uncounted, each read held its cap's worth of bytes alone, past the cap with their heads.
+  #[test]
+  fn a_capped_cut_read_holds_its_cap_counting_each_entrys_head() {
+    let window = 256usize;
+    let mut store = ContentStore::new(1 << 24, window).unwrap();
+    for at in 0..64usize {
+      let mut bytes = patterned(window * 3 + 10);
+      bytes[0] = u8::try_from(at).unwrap_or(u8::MAX);
+      let object = store.put_object(&bytes).unwrap();
+      store.let_go_object(&object);
+    }
+    let cap = 8 * (PAGE_HEAD + 2 * IDENTITY_BYTES);
+    let all = (0, u64::MAX);
+    let (lists, stopped) = store.lists_at_cut(all, (cap, PAGE_HEAD));
+    assert!(stopped.is_some(), "the lists' read stopped at its cap");
+    assert!(
+      within_cap(
+        &lists,
+        |(_, bytes)| PAGE_HEAD + IDENTITY_BYTES + bytes.len(),
+        cap
+      ),
+      "the lists held past their cap"
+    );
+    let (names, stopped) = store.names_at_cut(all, (cap, PAGE_HEAD));
+    assert!(stopped.is_some(), "the names' read stopped at its cap");
+    assert!(
+      within_cap(&names, |_| PAGE_HEAD + 2 * IDENTITY_BYTES, cap),
+      "the names held past their cap"
+    );
+    let (aways, stopped) = store.aways_at_cut(all, (cap, PAGE_HEAD));
+    assert!(stopped.is_some(), "the aways' read stopped at its cap");
+    assert!(
+      within_cap(&aways, |_| PAGE_HEAD + AWAY_BYTES, cap),
+      "the aways held past their cap"
+    );
+  }
+
+  /// Goal 93, main's ruling (B) of 2026-11-24 (one rule at the one let-go every path uses: a landed object's let-go never
+  /// takes a window an unlanded object names). Do: put a landed object A of two windows and an unlanded object B whose
+  /// first window is A's; pin B unlanded; let A go as a landed segment's let-go does (whatever its holders), and as the
+  /// cold trigger does; then unpin B and let A go again. Expect, pinned: A's second window let go, the shared one kept,
+  /// counted (`kept_unlanded`), every let-go of it refused `Unlanded`; unpinned: the shared window let go.
+  #[test]
+  fn a_window_an_unlanded_object_names_is_never_let_go_until_it_is_unpinned() {
+    let window = 4096usize;
+    let mut store = ContentStore::new(1 << 22, window).unwrap();
+    let shared = patterned(window);
+    let a_bytes = [&shared[..], &patterned(window)[1..], b"a"].concat();
+    let b_bytes = [&shared[..], b"the rest of b".as_slice()].concat();
+    let a = store.put_object(&a_bytes).unwrap();
+    let b = store.put_object(&b_bytes).unwrap();
+    let shared_id = ContentId::of(&shared);
+    let a_second = ContentId::of(a_bytes.get(window..window * 2).unwrap());
+    assert_eq!(store.pin_unlanded(&b), Ok(2), "B's two windows pinned");
+    let before = store.counters().kept_unlanded;
+    let (freed, kept) = store.let_go_object_landed(&a, &|_| None);
+    assert!(
+      freed > 0 && kept == 1,
+      "A's own window let go, the shared one kept: {freed} {kept}"
+    );
+    assert!(store.is_away(&a_second), "A's own window let go");
+    assert!(!store.is_away(&shared_id), "the window B names kept");
+    assert_eq!(store.let_go(&shared_id), Err(LetGoRefused::Unlanded));
+    assert!(
+      store.counters().kept_unlanded > before,
+      "the kept window counted"
+    );
+    store.unpin_unlanded(&b);
+    let (freed, _) = store.let_go_object_landed(&a, &|_| None);
+    assert!(freed > 0, "unpinned, the shared window let go");
+    assert!(
+      store.is_away(&shared_id),
+      "the shared window let go once unpinned"
+    );
+  }
+
+  /// Goal 93, ruling (B), w-svn's question through main (2026-11-25): a window's unlanded count is the live process's
+  /// alone, never carried across a restart, since the push or import that pinned it does not outlive the process and
+  /// nothing would unpin it after. Do: put an object of two windows, let one go, and pin it unlanded; carry what a shard
+  /// image carries of the store (its windows kept by the storage, its windows let go, its lists and names) into a fresh
+  /// store through the restore the daemon makes its store with (`with_storage`, `restore_away`, `restore_nodes`); hold
+  /// the object again, as a replayed row does, and let it go as a landed segment's let-go does. Expect: before the
+  /// restart, the pinned window kept (non-vacuity); after it, every window let go, none kept and no let-go refused
+  /// `Unlanded` (`kept_unlanded` unmoved).
+  #[test]
+  fn a_windows_unlanded_count_is_never_carried_across_a_restart() {
+    let window = 4096usize;
+    let mut before = ContentStore::new(1 << 22, window).unwrap();
+    let bytes = patterned(window * 2);
+    let object = before.put_object(&bytes).unwrap();
+    let_go_each(&mut before, &[ContentId::of(bytes.get(window..).unwrap())]);
+    assert_eq!(before.pin_unlanded(&object), Ok(2));
+    let mut storage = RestoredWindows::default();
+    for (identity, held) in &before.entries {
+      if let (Form::Window, Some(kept)) = (held.form, before.bytes_of(identity)) {
+        let stored = storage.inner.put(&kept).unwrap();
+        storage.kept.push((*identity, stored, kept.len()));
+      }
+    }
+    let aways: Vec<(AwayAt, u64)> = before.aways().collect();
+    let lists: Vec<(ContentId, Vec<u8>)> = before
+      .lists()
+      .map(|(identity, bytes)| (identity, bytes.to_vec()))
+      .collect();
+    let names: Vec<(ContentId, ContentId)> = before.names().collect();
+    let (_, kept) = before.let_go_object_landed(&object, &|_| None);
+    assert_eq!(kept, 1, "before the restart, the pinned window kept");
+    let mut after = ContentStore::with_storage(1 << 22, window, Box::new(storage)).unwrap();
+    assert_eq!(after.restore_away(aways), 0);
+    assert_eq!(after.restore_nodes(lists, names), 0);
+    after.hold(&object).unwrap();
+    let (freed, kept) = after.let_go_object_landed(&object, &|_| None);
+    assert!(
+      freed > 0 && kept == 0,
+      "after it, nothing kept: {freed} {kept}"
+    );
+    assert_eq!(
+      after.counters().kept_unlanded,
+      0,
+      "no let-go refused Unlanded"
+    );
+    assert!(after.is_away(&ContentId::of(bytes.get(..window).unwrap())));
+  }
+
+  /// Goal 93, ruling (B), w-perf's review: a pin that finds its object's bytes already gone is a named bug signal, and a
+  /// pin of nothing is refused. Do: let one window of a two-window object go, then pin the object; pin an object the store
+  /// never held. Expect: the object pinned whole, the away window counted (`pinned_away` 1), and a put of its bytes
+  /// bringing it back still pinned (its let-go refused `Unlanded`); the unheld object refused `NotHeld`, nothing pinned.
+  #[test]
+  fn a_pin_that_finds_a_window_let_go_counts_it_and_a_pin_of_nothing_is_refused() {
+    let window = 4096usize;
+    let mut store = ContentStore::new(1 << 22, window).unwrap();
+    let bytes = patterned(window * 2);
+    let object = store.put_object(&bytes).unwrap();
+    let second = ContentId::of(bytes.get(window..).unwrap());
+    let_go_each(&mut store, &[second]);
+    assert_eq!(store.pin_unlanded(&object), Ok(2), "both windows pinned");
+    assert_eq!(store.counters().pinned_away, 1, "the away window counted");
+    store.put(bytes.get(window..).unwrap()).unwrap();
+    assert!(!store.is_away(&second), "the put brought it back");
+    assert_eq!(store.let_go(&second), Err(LetGoRefused::Unlanded));
+    let never = ContentId::of(b"never held");
+    assert_eq!(store.pin_unlanded(&never), Err(ContentRefused::NotHeld));
+    assert_eq!(store.counters().pinned_away, 1, "nothing more pinned");
   }
 
   /// A-767 C1 step 2a (a push's work reading a text an import let go). Do: put an object of three windows and a part,
@@ -3320,6 +4057,66 @@ mod tests {
   }
 
   /// Each of `windows` marked landed and let go.
+  /// A-923. Do: put five windows and let them go in an order unlike their identities' ; bring the second back; take the
+  /// aways into a fresh store as a restart's image does, then let one more go there. Expect the aways in let-go order
+  /// by number (the pages a push fills lie at the family's tail), each number kept across the restore, a bring-back
+  /// changing only its own number, a number taken twice refused at the restore, and the next let-go past every number
+  /// restored.
+  #[test]
+  fn the_aways_lie_in_let_go_order_and_keep_their_numbers_across_a_restore() {
+    let mut before = ContentStore::new(1 << 20, 4096).unwrap();
+    let windows: Vec<ContentId> = (0..6u8).map(|at| before.put(&[at; 100]).unwrap()).collect();
+    let mut order: Vec<ContentId> = windows.iter().take(5).copied().collect();
+    order.sort_by_key(|identity| core::cmp::Reverse(*identity));
+    let_go_each(&mut before, &order);
+    let aways: Vec<AwayAt> = before.aways().map(|(at, _)| at).collect();
+    assert_eq!(
+      aways.iter().map(|at| at.identity).collect::<Vec<_>>(),
+      order,
+      "in let-go order"
+    );
+    before.clear_changes();
+    let second = order[1];
+    let made_of =
+      u8::try_from(windows.iter().position(|id| *id == second).unwrap()).unwrap_or(u8::MAX);
+    let bytes = [made_of; 100];
+    before.bring_back(&second, &bytes).unwrap();
+    assert_eq!(
+      before.away_changes(),
+      vec![aways[1].number],
+      "its own number alone"
+    );
+    let kept: Vec<(AwayAt, u64)> = before.aways().collect();
+    let mut after = ContentStore::new(1 << 20, 4096).unwrap();
+    let mut doubled = kept.clone();
+    doubled.push((
+      AwayAt {
+        number: kept[0].0.number,
+        identity: windows[5],
+      },
+      100,
+    ));
+    assert_eq!(
+      after.restore_away(doubled),
+      1,
+      "a number taken twice refused"
+    );
+    assert_eq!(
+      after.aways().collect::<Vec<_>>(),
+      kept,
+      "each at its number"
+    );
+    let extra = after.put(&[9; 100]).unwrap();
+    let_go_each(&mut after, &[extra]);
+    let last = after.aways().last().map(|(at, _)| at);
+    let highest = kept.iter().map(|(at, _)| at.number).max().unwrap();
+    assert_eq!(
+      last.map(|at| (at.identity, at.number > highest)),
+      Some((extra, true)),
+      "the next let-go past every number restored"
+    );
+  }
+
   fn let_go_each(store: &mut ContentStore, windows: &[ContentId]) {
     for id in windows {
       assert!(store.mark_landed(id));
@@ -3469,15 +4266,18 @@ mod tests {
     for (object, _) in &objects {
       before.let_go_object(object);
     }
-    let aways: Vec<(ContentId, u64)> = before.aways().collect();
+    let aways: Vec<(AwayAt, u64)> = before.aways().collect();
     assert_eq!(
       aways.len(),
       5,
       "four windows of the first and the second whole"
     );
     assert!(
-      before.away_changes().iter().all(|(_, len)| len.is_some()),
-      "each let go, named with its length"
+      before
+        .away_changes()
+        .iter()
+        .all(|number| aways.iter().any(|(at, _)| at.number == *number)),
+      "each let go, named by its let-go number"
     );
     let lists: Vec<(ContentId, Vec<u8>)> = before
       .lists()
@@ -3508,6 +4308,71 @@ mod tests {
       after.hold(&ContentId::of(b"never named")),
       Err(ContentRefused::NotHeld)
     );
+  }
+
+  /// Goal 93 durability (main's order of 2026-11-24 08:55: Mercurial's own history pushed and restarted, the store not
+  /// made again, `Unheld { 00manifest, rev: 4222 }`; here rev 4281 of its first 5,000). Do: hold the empty window twice,
+  /// as a Mercurial store holds it for an empty file revision's bytes and for a manifest kept as an empty delta (a
+  /// manifest whose text is its parent's); mark it landed and let it go both ways a landed text is let go
+  /// (`let_go_landed` for a push's windows, `let_go` for an import's); carry what a restart's image carries of the
+  /// windows let go into a fresh store. Expect: each refused `Empty`, nothing freed; the window held, never away; the
+  /// image carrying nothing let go; the fresh store refusing nothing. Red before: let go of no bytes, carried with a
+  /// length of 0, which `restore_away` refuses, so after a restart the manifest's row named a window the store did not
+  /// hold and its replay was refused `Unheld`.
+  #[test]
+  fn the_empty_window_is_never_let_go_so_a_restart_never_loses_it() {
+    let mut store = ContentStore::new(1 << 20, 4096).unwrap();
+    let id = store.put(b"").unwrap();
+    assert_eq!(store.put(b"").unwrap(), id, "one window, held twice");
+    assert!(store.mark_landed(&id));
+    assert_eq!(store.let_go_landed(&id, None), Err(LetGoRefused::Empty));
+    store.hold(&id).unwrap();
+    let mut alone = ContentStore::new(1 << 20, 4096).unwrap();
+    let single = alone.put(b"").unwrap();
+    alone.mark_landed(&single);
+    assert_eq!(alone.let_go(&single), Err(LetGoRefused::Empty));
+    assert_eq!(alone.let_go_object(&single), 0);
+    for held in [&store, &alone] {
+      assert_the_empty_window_is_held(held, &id);
+    }
+  }
+
+  /// The empty window as a store that kept it shows it: held, never away, read as no bytes, and nothing let go for a
+  /// restart's image to carry, so a fresh store refuses nothing.
+  fn assert_the_empty_window_is_held(held: &ContentStore, id: &ContentId) {
+    assert!(!held.is_away(id), "the empty window held");
+    assert_eq!(held.len_of(id), Some(0));
+    assert_eq!(held.bytes_of(id).as_deref(), Some(&b""[..]));
+    let aways: Vec<(AwayAt, u64)> = held.aways().collect();
+    assert!(aways.is_empty(), "nothing let go to carry: {aways:?}");
+    let mut after = ContentStore::new(1 << 20, 4096).unwrap();
+    assert_eq!(
+      after.restore_away(aways),
+      0,
+      "nothing refused at the restart"
+    );
+  }
+
+  /// Main's ruling of 2026-11-27 (the 57k hg push's hang: a walk that stopped silently at a window let go framed a file
+  /// base short). Do: put an object several windows long, let its windows go as a landing does, and walk it. Expect the
+  /// walk's first item a typed miss naming the window let go (`WindowMiss::Away`) and nothing after it; the object's
+  /// bytes none. Before: the walk ended at once, as an empty object's would.
+  #[test]
+  fn a_walk_over_an_object_whose_windows_were_let_go_misses_typed_never_short() {
+    let mut store = ContentStore::new(1 << 20, 64).unwrap();
+    let bytes: Vec<u8> = (0..400u32)
+      .map(|at| u8::try_from(at % 251).unwrap())
+      .collect();
+    let root = store.put_object(&bytes).unwrap();
+    assert!(store.let_go_object(&root) > 0, "its windows let go");
+    let walked: Vec<Result<std::borrow::Cow<'_, [u8]>, WindowMiss>> =
+      store.windows(&root).collect();
+    assert_eq!(walked.len(), 1, "a miss and nothing after it: {walked:?}");
+    assert!(
+      matches!(walked[0], Err(WindowMiss::Away(_))),
+      "the window let go named: {walked:?}"
+    );
+    assert_eq!(store.object_bytes(&root, 400), None);
   }
 
   /// A-724 piece 4. Do: let go a landed window, then put the same bytes again (a new push bringing them). Expect: the put

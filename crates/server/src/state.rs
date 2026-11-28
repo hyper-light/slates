@@ -305,6 +305,11 @@ pub struct ShardState {
   /// The content arena's allocation count at the last sweep pass: unchanged at the next means the shard allocated
   /// nothing in between, so its free blocks can go back to the OS (A-105, `daemon::purge_if_idle`).
   pub(crate) purge_seen_allocations: u64,
+  /// The resident free bytes the content arena's last give-back past a bound held it to (goal 93 P7: a Subversion
+  /// import's batch bound, `repository::svn_commit::staging::give_back_past`), so a publication that releases deferred
+  /// frees gives back past it too (`staging::give_back_released`); `None` until such a give-back, and again once an idle
+  /// purge settles, which gives back every free page.
+  pub(crate) give_back_keep: Option<usize>,
   /// The sweep of the shard's slice of the anchor content object that the status report advances (A-744,
   /// `crate::content_ranges`).
   pub(crate) content_sweep: crate::content_ranges::Sweep,
@@ -540,8 +545,10 @@ pub struct ShardState {
   /// partition's attachment cap: one entry per live catalog attachment at most.
   pub mount_attachments: BTreeMap<u64, MountAttachment>,
   /// The volumes this shard's catalog holds that recovery could not rebuild, and why (§4.8): each is listed, and every
-  /// verb on it answers `Refusal::NotRecovered` with its cause (`verbs::find`). Bounded by the partition's volume cap:
-  /// one entry per catalog volume at most, made once at the shard's start.
+  /// verb on it answers `Refusal::NotRecovered` with its cause (`verbs::find`; a write naming a green through its
+  /// repository, [`ShardState::recovered`]). Made at the shard's start and by a takeover that gave an object up (A-304);
+  /// a green's engine may stay lent, a holder's replica (A-908). Bounded by the partition's volume cap: one entry per
+  /// catalog volume at most.
   pub(crate) unrecovered:
     BTreeMap<slates_db::catalog::VolumeId, slates_ipc::protocol::RecoveryCause>,
   /// The volumes this shard catalogued when its node's host epoch last advanced at a configuration it installed: the
@@ -551,6 +558,11 @@ pub struct ShardState {
   /// (`verbs::lease_verdict`). Bounded by the partition's volume cap: a subset of the catalog, pruned to it at each
   /// yield (`crate::readmission`).
   pub(crate) yielded: std::collections::BTreeSet<slates_db::catalog::VolumeId>,
+  /// The repositories this shard's partition held when this host was taken over and admitted again (A-921 part 2,
+  /// beside [`ShardState::yielded`]): each a successor's now, never served here; a request for one is answered with
+  /// where its owner is (`owner_location::locate_owner`). Bounded by the partition's repositories, pruned to them at each
+  /// yield (`crate::readmission`); A-922 releases the copies.
+  pub(crate) yielded_repositories: std::collections::BTreeSet<slates_db::catalog::RepositoryId>,
   /// The slots of stale copies this shard relinquished to a takeover that named this node again (A-362,
   /// `verbs::materialize_taken_over`), each torn down a destroy slice at a time by the serve loop (`verbs::step_destroys`)
   /// after its record went, since the volume made from the adopted state took its id. Bounded by the partition's volume
@@ -977,6 +989,13 @@ pub struct ShardState {
   pub(crate) callbacks: crate::callback::Callbacks,
   /// The forwards to each peer, multiplexed over its record session (`crate::forward_lane`; the control shard's).
   pub(crate) forward_lanes: crate::forward_lane::ForwardLanes,
+  /// The council's rounds that passed through this node, and the tasks waiting for the next (`crate::fleet::CouncilRounds`,
+  /// A-912; the control shard's).
+  pub(crate) council_rounds: crate::fleet::CouncilRounds,
+  /// Test support (A-915, A-927): which candidates this shard ships the state logs' parts it owes to
+  /// (`Daemon::hold_state_log_shipping`, `Daemon::hold_state_log_shipping_from`), so a test holds a creation's names-log
+  /// part off the other members, or off one of them. Never set outside a test's hook.
+  pub(crate) state_log_ship_held: StateLogShipHold,
   /// The staging buffers of edits too large for one request, for the works this shard owns (`crate::staging`).
   pub(crate) staging: crate::staging::Staging,
   /// This start's random nonce, announced with its derived member id on SWIM contact (§4.8).
@@ -1158,6 +1177,14 @@ pub struct ShardState {
   /// other stream and the probe plane answer as usual: a holder alive and in contact whose report misses an asker's
   /// budget, as one retransmission on a lossy path made it (`Daemon::inject_live_state_withhold`).
   pub live_state_withhold_replies: bool,
+  /// Test support (A-921 part 5): the streams of a peer member loop's announcements, its plane epoch
+  /// (`member_task::PLANE_EPOCH_STREAM`) or its edges (`edges::EDGES_STREAM`), this node answers none of after its
+  /// request arrived, while every other stream and the probe plane answer as usual: a peer that took a restarted node's
+  /// session and died before answering (`Daemon::inject_member_exchange_withhold`). Empty but in a test.
+  pub member_exchange_withheld: std::collections::BTreeSet<u64>,
+  /// Test support (A-921 part 5 follow-up): while set, the member loop's announcement tasks are refused as a full arena
+  /// refuses them (`member_task::spawn_exchange`, `Daemon::inject_member_spawn_refusal`). False but in a test.
+  pub member_spawns_refused: bool,
   /// The measured **path** to each peer (§4.8 "Derived constants": "election timeout ≥ 10 × broadcast RTT
   /// p99"; `slates_cluster::timing::PathRtt`): the transport's RFC 9002 estimator over every round trip
   /// this node timed to that peer — its SWIM probe's acknowledgement each period, and every consensus
@@ -1235,6 +1262,10 @@ pub struct ShardState {
   /// report traffic on the same session still flows (`fleet::accept_held_record`). Empty in production
   /// (`Daemon::inject_record_refusal`).
   pub record_refused_from: std::collections::BTreeSet<slates_db::HostId>,
+  /// The record this holder last answered with no acknowledgement, by why (A-921's second mode; main 01a20182's order of
+  /// 2026-11-26: which refusal, at what epoch and position), read by `Daemon::last_record_refusals`. Bounded by the
+  /// kinds of refusal: one entry each, replaced by the next of its kind.
+  pub(crate) last_record_refusals: BTreeMap<&'static str, crate::fleet::RefusedRecord>,
   /// This node's owner-lease evidence (§4.8 "Leases and reads"; AUD-08): each peer's latest direct
   /// acknowledgement that reported this node alive under the installed configuration version, and any
   /// newer version a peer announced. Written on the control shard by the probe tasks
@@ -1345,6 +1376,37 @@ pub struct ShardState {
   /// set by its refresh each period and fanned to every other shard (`fleet::Fan`) when it moves; the recovery prior
   /// until the first fan. Nothing sets it but the estimate (or a test's injection, [`ShardState::injected_failover_ns`]).
   pub failover_ns: u64,
+  /// The window a push's homing in the region runs within, as the control shard last derived it
+  /// (`crate::fleet::homing_window`, A-912) and fanned to every shard with the failover delay; 0 before the first.
+  pub(crate) homing_window_ns: u64,
+  /// Whether the homing window was last derived from the learned silence to a takeover install (A-914), so its source
+  /// is logged once as it changes (`fleet::note_homing_window_source`).
+  pub(crate) homing_window_learned: bool,
+  /// Each host's fencing epoch in the regional configuration this node last installed, as the control shard last read
+  /// it (A-914, `takeover::note_takeover_installs`): a host whose epoch rose since was taken over by the install between.
+  /// `None` before the first read. Bounded by the configuration's epochs.
+  pub(crate) takeover_epochs_seen:
+    Option<BTreeMap<slates_db::HostId, slates_db::register::HostEpoch>>,
+  /// Each regional member's latest answer to this node's detector, on the plane's clock, as the control shard last read
+  /// it (A-914): kept past the detector's own report, which forgets a dead peer once its death stands, so a takeover
+  /// installed later still knows where its host's silence began. Bounded by the members.
+  pub(crate) last_answers: BTreeMap<slates_db::HostId, u64>,
+  /// The owner's own hold of every record this node writes as an owner (§4.8 "the owner among them"; A-909's
+  /// `Acceptor::accept_own`), on the control shard, from the record plane's start (`None` before, and on every other
+  /// shard). A-919 (main 01a20182's ruling of 2026-11-25) moved it here from the record plane's coordinator, where A-235
+  /// kept it: a ledger read answers from it, the owner counting among `f + 1`. Borrowed briefly, never across an await
+  /// (the commits hold it through `slates_cluster::OwnerHold`, once, before they send). Rebuilt empty at a restart, as
+  /// before: no image carries its positions (A-919's sibling, owed).
+  pub(crate) owner_hold: Option<slates_db::register::Acceptor>,
+  /// The registers this node reads a ledger range of from its cohort, a part past its copy refused (A-919,
+  /// `crate::ledger_read`). At most one a register.
+  pub(crate) ledger_reads: crate::ledger_read::LedgerReads,
+  /// This node's version-control edges as a client reaches them, and its peers' as they announced them (A-925,
+  /// `crate::edges`), on the control shard. Bounded by the members.
+  pub(crate) edges: crate::edges::Edges,
+  /// Test support (A-914): the nanoseconds each coordinator period waits before it runs
+  /// (`Daemon::inject_period_stretch`), 0 in production.
+  pub(crate) period_stretch_ns: u64,
   /// Test support: while `Some`, the control shard publishes this as its failover delay in place of its estimate, so a
   /// test can hold a wait's bound below a path's floor, or short enough to watch a give-up (`Daemon::inject_failover`).
   /// `None` in every deployment.
@@ -1460,6 +1522,11 @@ pub struct ShardState {
   /// (part 2c-2). Bounded by the repositories this node owns, at most a partition's volume capacity a partition; empty
   /// on a laptop.
   pub pending_repositories: BTreeMap<ObjectId, (u64, slates_db::catalog::RepositoryRecord)>,
+  /// On the shard a repository's partition routes to: the names of repositories this node took over and has not yet
+  /// rebuilt (A-915), each with its id, so a creation of the name meanwhile is refused `AlreadyExists` naming it rather
+  /// than made a second repository of the name, whose record the rebuild would then meet. Set as the takeover adopts
+  /// the record ([`ShardState::pending_repositories`]), let go as the rebuild runs. Bounded by those.
+  pub(crate) adopted_names: BTreeMap<String, slates_db::catalog::RepositoryId>,
   /// Taken-over volumes whose register this node adopted as a **tombstone** (AUD-29-43), each with the tombstone's
   /// sequence and the attempts to record it: awaiting `Op::TombstoneAdopted` on the shard the id routes to, from where
   /// the record plane ships the tombstone's remaining stages. Never materialized. One given up on past the failover
@@ -1579,7 +1646,38 @@ impl std::fmt::Debug for PendingForward {
   }
 }
 
+/// Test support (A-915, A-927): which candidates a shard ships the state logs' parts it owes to
+/// ([`ShardState::state_log_ship_held`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StateLogShipHold {
+  /// Every candidate, as every daemon outside a test ships them.
+  #[default]
+  Shipped,
+  /// None (A-915: a creation's root's join kept off the other members).
+  Held,
+  /// Every candidate but this one (A-927 part 2: the join kept off the successor-to-be alone, the other survivor holding
+  /// it, so the creation answers at f + 1 without it).
+  HeldFrom(slates_db::HostId),
+}
+
 impl ShardState {
+  /// `Err(NotRecovered)` with its cause where this shard records `volume` not recovered ([`ShardState::unrecovered`]),
+  /// else `Ok`: the one check every boundary where a verb takes a green to write it, or its repository's name for it,
+  /// asks before it reads the engine (A-927's sweep): a push's plan (`repository::push`), an import batch's append, the
+  /// owner's branch verbs (`repository`) and a submit's verdict (`verbs::judge_submission`). The engine of a green given
+  /// up may still be lent (a holder's replica), so its presence never says the green is recovered.
+  pub(crate) fn recovered(
+    &self,
+    volume: slates_db::catalog::VolumeId,
+  ) -> Result<(), slates_ipc::protocol::Refusal> {
+    match self.unrecovered.get(&volume) {
+      Some(cause) => Err(slates_ipc::protocol::Refusal::NotRecovered {
+        cause: cause.clone(),
+      }),
+      None => Ok(()),
+    }
+  }
+
   /// Runs `with` on `object`'s placement under the configuration in force, computed once a configuration
   /// ([`crate::placement_cache`]); computed afresh only while the cache is already borrowed (a nested ask).
   pub(crate) fn with_placement<R>(
@@ -2294,6 +2392,7 @@ mod tests {
       signature: None,
       folded_below: 0,
       checkpoint_floor: 0,
+      lineage: None,
     }
   }
 

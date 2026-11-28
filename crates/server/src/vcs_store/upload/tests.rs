@@ -21,7 +21,8 @@ use slates_ipc::protocol::{
 use super::super::Target;
 use super::super::hg_view::ServedViews;
 use super::super::tests::{
-  Brought, FIRST_DATE, appended, begun, commit_of, owner, push_through, repository, tree_of,
+  Brought, FIRST_DATE, appended_awaited, begun, commit_of, on_state, owner, push_through_awaited,
+  tree_of,
 };
 use super::{ShardStores, lend_on};
 use crate::repository::push::BranchChange;
@@ -322,16 +323,18 @@ pub(crate) fn ref_line(head: ObjectId, name: &str, target: Option<&str>) -> Vec<
 }
 
 /// Makes branch `name` of `repository` at `version` of `from`, whose commit is `head`, from a push of `objects` that
-/// an earlier push committed: the branch's store move with no object, as a push of several refs appends each.
-fn branch_at(
-  state: &mut ShardState,
+/// an earlier push committed: the branch's store move with no object, as a push of several refs appends each. From a
+/// task of the shard, its landing awaited ([`appended_awaited`]).
+async fn branch_at(
   (repository, objects): (RepositoryId, &[Brought]),
   (name, from, version): (&str, DbVolumeId, u64),
   head: ObjectId,
 ) {
-  let mut sealed = begun(state, repository, objects)
-    .seal(state)
-    .expect("sealed");
+  let mut sealed = on_state(|state| {
+    begun(state, repository, objects)
+      .seal(state)
+      .expect("sealed")
+  });
   let changes = vec![BranchChange::Create {
     name: name.to_owned(),
     from,
@@ -339,23 +342,51 @@ fn branch_at(
     work: None,
   }];
   let moves = [(Target::Created(name.to_owned()), Some(head))];
-  appended(state, repository, changes, (&mut sealed, &moves)).expect("the branch");
-  sealed.abandon(state);
+  appended_awaited(repository, changes, (&mut sealed, &moves))
+    .await
+    .expect("the branch");
+  on_state(|state| sealed.abandon(state));
 }
 
-/// A git repository `name` on the shard whose default branch `main` holds one commit, and each of `branches` made at
-/// that commit: its id, the commit's objects and the commit.
-fn pushed_repository(
-  state: &mut ShardState,
-  name: &str,
+/// A git repository `name` asked as a client's creation asks it ([`crate::test_store::run_on_stored_shard_made_all`]).
+fn git(name: &str) -> crate::test_store::Asked<'_> {
+  (
+    name,
+    VcsTool::Git,
+    slates_ipc::protocol::ObjectFormat::Sha1,
+    "main",
+  )
+}
+
+/// Runs `history` on a stored shard with the repositories `asked` made first from the test's thread, never on the shard
+/// (`test_store::refuse_on_a_shard`): their ids and root greens, in order. For a history that pushes nothing.
+fn made<T: Send + 'static, const N: usize>(
+  asked: [crate::test_store::Asked<'static>; N],
+  history: impl FnOnce(&mut ShardState, [(RepositoryId, DbVolumeId); N]) -> T + Clone + Send + 'static,
+) -> T {
+  crate::test_store::audit_on_stored_shard_made_all((&owner(), asked), history)
+}
+
+/// [`made`] for a history that pushes: run as a task on the shard, each push's landing awaited
+/// (`test_store::run_on_stored_shard_made_all`), its looks at the shard through [`on_state`].
+fn made_pushing<T: Send + 'static, F: std::future::Future<Output = T> + 'static, const N: usize>(
+  asked: [crate::test_store::Asked<'static>; N],
+  history: impl FnOnce([(RepositoryId, DbVolumeId); N]) -> F + Clone + Send + 'static,
+) -> T {
+  crate::test_store::run_on_stored_shard_made_all((&owner(), asked), history)
+}
+
+/// A git repository on the shard whose default branch `main` holds one commit, and each of `branches` made at that
+/// commit, pushed from a task of the shard: its id, the commit's objects and the commit.
+async fn pushed_repository(
+  (id, root): (RepositoryId, DbVolumeId),
   branches: &[&str],
 ) -> (RepositoryId, Vec<Brought>, ObjectId) {
-  let (id, root) = repository(state, name, VcsTool::Git);
   let files = [(b"README".to_vec(), b"one\n".to_vec())];
   let (objects, head) = commit_of(&files, &[], FIRST_DATE);
-  let version = push_through(state, (id, root), &objects, (None, head, tree_of(&objects)));
+  let version = push_through_awaited((id, root), &objects, (None, head, tree_of(&objects))).await;
   for branch in branches {
-    branch_at(state, (id, &objects), (branch, root, version), head);
+    branch_at((id, &objects), (branch, root, version), head).await;
   }
   (id, objects, head)
 }
@@ -400,14 +431,15 @@ fn reader_reads_main(state: &mut ShardState, name: &str) {
 /// and its blob; neither answer refused.
 #[test]
 fn t_a682_a_pushed_branch_is_listed_and_fetched_whole_from_the_store() {
-  let (listed, fetched, objects, head) =
-    crate::test_store::audit_on_stored_shard("vcs_store-upload", |state| {
-      let (id, objects, head) = pushed_repository(state, "lent", &[]);
+  let (listed, fetched, objects, head) = made_pushing([git("lent")], |[made]| async move {
+    let (id, objects, head) = pushed_repository(made, &[]).await;
+    on_state(move |state| {
       let listed = answered(state, (id, &owner()), Asked::Request(&ls_refs()));
       let wants = fetch(&[head], &[]);
       let fetched = answered(state, (id, &owner()), Asked::Request(&wants));
       (listed, fetched, objects, head)
-    });
+    })
+  });
   let expected = vec![
     ref_line(head, "HEAD", Some("refs/heads/main")),
     ref_line(head, "refs/heads/main", None),
@@ -424,31 +456,36 @@ fn t_a682_a_pushed_branch_is_listed_and_fetched_whole_from_the_store() {
 /// holds no curve: a step's reads are noted in its own repository's alone.
 #[test]
 fn t_a724_a_fetchs_reads_are_noted_in_its_own_repositorys_curve() {
-  let (read, kept, cold, other) =
-    crate::test_store::audit_on_stored_shard("vcs_store-upload", |state| {
-      let (id, _, head) = pushed_repository(state, "curved", &[]);
-      let (quiet, _, _) = pushed_repository(state, "quiet", &[]);
-      let wants = fetch(&[head], &[]);
-      for _ in 0..2 {
-        let fetched = answered(state, (id, &owner()), Asked::Request(&wants));
-        assert_eq!(fetched.1, None);
-      }
-      let row = state
-        .vcs_usage
-        .usage(&id)
-        .expect("the fetched repository's row");
-      let curve = row.curve().expect("its curve");
-      let other = state
-        .vcs_usage
-        .usage(&quiet)
-        .is_some_and(|row| row.curve().is_some());
-      (
-        curve.reads(),
-        curve.miss_ratio(curve.edges().last().unwrap_or(0)),
-        curve.miss_ratio(0),
-        other,
-      )
-    });
+  let (read, kept, cold, other) = made_pushing(
+    [git("curved"), git("quiet")],
+    |[curved, quiet]| async move {
+      on_state(|_| crate::vcs_store::KEEP_LANDED.with(|keep| keep.set(true)));
+      let (id, _, head) = pushed_repository(curved, &[]).await;
+      let (quiet, _, _) = pushed_repository(quiet, &[]).await;
+      on_state(move |state| {
+        let wants = fetch(&[head], &[]);
+        for _ in 0..2 {
+          let fetched = answered(state, (id, &owner()), Asked::Request(&wants));
+          assert_eq!(fetched.1, None);
+        }
+        let row = state
+          .vcs_usage
+          .usage(&id)
+          .expect("the fetched repository's row");
+        let curve = row.curve().expect("its curve");
+        let other = state
+          .vcs_usage
+          .usage(&quiet)
+          .is_some_and(|row| row.curve().is_some());
+        (
+          curve.reads(),
+          curve.miss_ratio(curve.edges().last().unwrap_or(0)),
+          curve.miss_ratio(0),
+          other,
+        )
+      })
+    },
+  );
   assert!(read > 0.0, "no read noted");
   assert!(kept < cold, "kept {kept} vs cold {cold}");
   assert!(!other, "a read noted in another repository's curve");
@@ -462,19 +499,21 @@ fn t_a724_a_fetchs_reads_are_noted_in_its_own_repositorys_curve() {
 #[test]
 fn t_a682_a_ref_the_reader_may_not_read_is_neither_listed_nor_wanted() {
   let (by_owner, by_reader, wanted, head) =
-    crate::test_store::audit_on_stored_shard("vcs_store-upload", |state| {
-      let (id, root) = repository(state, "hidden", VcsTool::Git);
-      reader_reads_main(state, "hidden");
+    made_pushing([git("hidden")], |[(id, root)]| async move {
+      on_state(|state| reader_reads_main(state, "hidden"));
       let files = [(b"README".to_vec(), b"one\n".to_vec())];
       let (objects, head) = commit_of(&files, &[], FIRST_DATE);
-      let version = push_through(state, (id, root), &objects, (None, head, tree_of(&objects)));
-      branch_at(state, (id, &objects), ("topic", root, version), head);
-      let ls_refs = ls_refs();
-      let by_owner = answered(state, (id, &owner()), Asked::Request(&ls_refs));
-      let by_reader = answered(state, (id, &reader()), Asked::Request(&ls_refs));
-      let topic = fetch(&[], &["refs/heads/topic"]);
-      let wanted = answered(state, (id, &reader()), Asked::Request(&topic));
-      (by_owner, by_reader, wanted, head)
+      let version =
+        push_through_awaited((id, root), &objects, (None, head, tree_of(&objects))).await;
+      branch_at((id, &objects), ("topic", root, version), head).await;
+      on_state(move |state| {
+        let ls_refs = ls_refs();
+        let by_owner = answered(state, (id, &owner()), Asked::Request(&ls_refs));
+        let by_reader = answered(state, (id, &reader()), Asked::Request(&ls_refs));
+        let topic = fetch(&[], &["refs/heads/topic"]);
+        let wanted = answered(state, (id, &reader()), Asked::Request(&topic));
+        (by_owner, by_reader, wanted, head)
+      })
     });
   let main = vec![
     ref_line(head, "HEAD", Some("refs/heads/main")),
@@ -496,10 +535,12 @@ fn t_a682_a_ref_the_reader_may_not_read_is_neither_listed_nor_wanted() {
 /// cannot carry; one ref listed twice, which upload-pack's order check refuses).
 #[test]
 fn t_a682_a_name_that_is_no_git_ref_is_not_lent() {
-  let (listed, head) = crate::test_store::audit_on_stored_shard("vcs_store-upload", |state| {
-    let (id, _, head) = pushed_repository(state, "spaced", &["my topic", "refs/heads/main"]);
-    let listed = answered(state, (id, &owner()), Asked::Request(&ls_refs()));
-    (listed, head)
+  let (listed, head) = made_pushing([git("spaced")], |[made]| async move {
+    let (id, _, head) = pushed_repository(made, &["my topic", "refs/heads/main"]).await;
+    on_state(move |state| {
+      let listed = answered(state, (id, &owner()), Asked::Request(&ls_refs()));
+      (listed, head)
+    })
   });
   let expected = vec![
     ref_line(head, "HEAD", Some("refs/heads/main")),
@@ -514,26 +555,21 @@ fn t_a682_a_name_that_is_no_git_ref_is_not_lent() {
 /// (its store held, its objects still lent to an answer's later steps), and the unnamed one holds nothing here.
 #[test]
 fn t_a682_a_store_not_held_here_is_not_lent() {
-  let lent = crate::test_store::audit_on_stored_shard("vcs", |state| {
-    let (mercurial, _) = repository(state, "elsewhere", VcsTool::Mercurial);
-    let reply = crate::test_store::create(
-      state,
-      &owner(),
-      RequestBody::CreateRepository {
-        name: "unnamed-head".to_owned(),
-        tool: VcsTool::Git,
-        format: slates_ipc::protocol::ObjectFormat::Sha1,
-        default_branch: "my main".to_owned(),
-        green: None,
-      },
-    );
-    assert!(matches!(reply, ReplyBody::GreenCreated { .. }), "{reply:?}");
-    let spaced = state
-      .db
-      .partition()
-      .repositories()
-      .repository_named("unnamed-head");
-    let spaced = spaced.map(|record| record.id).expect("the record");
+  let asked = [
+    (
+      "elsewhere",
+      VcsTool::Mercurial,
+      slates_ipc::protocol::ObjectFormat::Sha1,
+      "main",
+    ),
+    (
+      "unnamed-head",
+      VcsTool::Git,
+      slates_ipc::protocol::ObjectFormat::Sha1,
+      "my main",
+    ),
+  ];
+  let lent = made(asked, |state, [(mercurial, _), (spaced, _)]| {
     let nobody = RepositoryId { bytes: [0xa6; 16] };
     let asked = |state: &mut ShardState, id| {
       let request = lend_on(state, (id, Some(&owner())), |_, _| ()).is_some();
@@ -607,11 +643,16 @@ async fn ssh_session(
 #[test]
 fn t_a682_an_ssh_session_fetches_through_the_daemons_lender() {
   let (_store, daemon) = crate::test_store::audit_daemon_stored();
-  let (record, objects, head) = crate::daemon::observe_first(&daemon, |state| {
-    let (id, objects, head) = pushed_repository(state, "over-ssh", &[]);
-    let record = state.db.partition().repositories().repository(id).cloned();
-    (record.expect("the record"), objects, head)
-  });
+  let made = crate::test_store::create_on(&daemon, 0, &owner(), git("over-ssh"));
+  let (record, objects, head) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let (id, objects, head) = pushed_repository(made, &[]).await;
+      let record = on_state(|state| state.db.partition().repositories().repository(id).cloned());
+      (record.expect("the record"), objects, head)
+    },
+    crate::test_store::HISTORY_PATIENCE,
+  );
   let requests = vec![ls_refs(), fetch(&[head], &[]), FLUSH.to_vec()];
   let (sent, outcome) = mpsc::sync_channel(1);
   crate::daemon::observe_first(&daemon, move |_state| {
@@ -656,18 +697,20 @@ fn t_a682_an_ssh_session_fetches_through_the_daemons_lender() {
 #[test]
 fn t_a718_a_pushed_version_is_encoded_once_and_fetched_from_its_kept_fragments() {
   let (before, after, encoded_count, again, objects) =
-    crate::test_store::audit_on_stored_shard("vcs_store-upload", |state| {
-      let (id, objects, head) = pushed_repository(state, "encoded", &[]);
-      let wants = fetch(&[head], &[]);
-      let before = fetched_with_counters(state, (id, &owner()), &wants);
-      encoded(state, id);
-      let again = encoded(state, id);
-      let encoded_count = state
-        .refusals
-        .get(super::super::git_encode::ENCODED)
-        .copied();
-      let after = fetched_with_counters(state, (id, &owner()), &wants);
-      (before, after, encoded_count, again, objects)
+    made_pushing([git("encoded")], |[made]| async move {
+      let (id, objects, head) = pushed_repository(made, &[]).await;
+      on_state(move |state| {
+        let wants = fetch(&[head], &[]);
+        let before = fetched_with_counters(state, (id, &owner()), &wants);
+        encoded(state, id);
+        let again = encoded(state, id);
+        let encoded_count = state
+          .refusals
+          .get(super::super::git_encode::ENCODED)
+          .copied();
+        let after = fetched_with_counters(state, (id, &owner()), &wants);
+        (before, after, encoded_count, again, objects)
+      })
     });
   assert_eq!((encoded_count, again), (Some(1), 0));
   let fresh = |counters: &slates_git::store::UploadCounters| {
@@ -705,9 +748,8 @@ fn annotated_tag(
 }
 
 /// Pushes annotated tag `name` of commit `target` to repository `id` as the ref `refs/tags/<name>`, from `main`'s green
-/// `root` at `version`.
-fn tagged(
-  state: &mut ShardState,
+/// `root` at `version`, from a task of the shard.
+async fn tagged(
   (id, root, version): (RepositoryId, DbVolumeId, u64),
   target: ObjectId,
   name: &str,
@@ -715,11 +757,89 @@ fn tagged(
   let tag = annotated_tag(target, name);
   let tag_id = tag.1;
   branch_at(
-    state,
     (id, &[tag]),
     (&format!("refs/tags/{name}"), root, version),
     tag_id,
-  );
+  )
+  .await;
+}
+
+/// A fetch's answer written in turns, one unit a step, as the lender's hold serves it ([`Judge`] its drive): the answer,
+/// its room, and its bytes so far.
+struct InTurns {
+  /// The answer, begun on a generation.
+  answer: Answer<Streamed>,
+  /// Its room.
+  admission: Admission,
+  /// Its bytes so far.
+  out: Vec<u8>,
+  /// Its drive's judge.
+  judge: Judge<(usize, Option<slates_git::store::UploadCounters>)>,
+  /// Whether its last step ended it.
+  ended: bool,
+}
+
+impl InTurns {
+  /// `wants` answered in turns from generation `hold`, nothing written yet.
+  fn begun(state: &mut ShardState, hold: &super::GitGeneration, wants: &[u8]) -> Self {
+    let mut admission = Admission::new(ROOM);
+    let answer = super::lend_held_in(state, hold, |served, packs| {
+      upload::serve_in_turns(
+        served,
+        Version::V2,
+        Asked::Request(wants),
+        packs,
+        &mut admission,
+      )
+    })
+    .expect("the request's step lent");
+    let out = Vec::new();
+    let judge = Judge::new("an answer in turns", answer_seen(&answer, &out));
+    InTurns {
+      answer,
+      admission,
+      out,
+      judge,
+      ended: false,
+    }
+  }
+
+  /// One step, lent from generation `hold` where `held`, else from repository `id` as it stands, its objects alone.
+  fn step(
+    &mut self,
+    state: &mut ShardState,
+    (id, hold, held): (RepositoryId, &super::GitGeneration, bool),
+  ) {
+    let (answer, admission, out) = (&mut self.answer, &mut self.admission, &mut self.out);
+    let write = |served: &upload::Served<'_>, packs: &mut super::ShardPacks| {
+      answer.write_within(served, packs, admission, out, MAX_LEN, &mut || true)
+    };
+    let written = if held {
+      super::lend_held_in(state, hold, write)
+    } else {
+      lend_on(state, (id, None), write)
+    }
+    .expect("the answer's step lent");
+    if written == Written::End {
+      self.ended = true;
+      return;
+    }
+    if let Err(stalled) = self.judge.stepped(answer_seen(&self.answer, &self.out)) {
+      panic!("{stalled}: (bytes written, its pack's counters)")
+    }
+  }
+
+  /// Its steps to its end ([`InTurns::step`]): its bytes.
+  fn stepped_to_end(
+    mut self,
+    state: &mut ShardState,
+    lent: (RepositoryId, &super::GitGeneration, bool),
+  ) -> Vec<u8> {
+    while !self.ended {
+      self.step(state, lent);
+    }
+    self.out
+  }
 }
 
 /// A-745 (§4.17.1 "A fetch's answer" rule 4: a fetch reads the index as it stood when it began, so a push landing
@@ -733,83 +853,41 @@ fn tagged(
 /// ref, so the tag is lost), so the hold is what keeps it.
 #[test]
 fn a745_a_fetch_answers_from_the_generation_it_began_on_whatever_lands_meanwhile() {
-  let (start, held, unheld) =
-    crate::test_store::audit_on_stored_shard("vcs_store-upload", |state| {
-      let (id, root) = repository(state, "generations", VcsTool::Git);
-      let files = [(b"README".to_vec(), b"one\n".to_vec())];
-      let (objects, first) = commit_of(&files, &[], FIRST_DATE);
-      let first_tree = tree_of(&objects);
-      let version = push_through(state, (id, root), &objects, (None, first, first_tree));
-      tagged(state, (id, root, version), first, "v1");
-      let mut wants = fetch(&[first], &[]);
-      // `include-tag` beside the request's other arguments, before its flush.
-      let flush_at = wants.len() - FLUSH.len();
-      wants.splice(flush_at..flush_at, packet(b"include-tag\n"));
+  let (start, held, unheld) = made_pushing([git("generations")], |[(id, root)]| async move {
+    on_state(|_| crate::vcs_store::KEEP_LANDED.with(|keep| keep.set(true)));
+    let files = [(b"README".to_vec(), b"one\n".to_vec())];
+    let (objects, first) = commit_of(&files, &[], FIRST_DATE);
+    let first_tree = tree_of(&objects);
+    let version = push_through_awaited((id, root), &objects, (None, first, first_tree)).await;
+    tagged((id, root, version), first, "v1").await;
+    let mut wants = fetch(&[first], &[]);
+    // `include-tag` beside the request's other arguments, before its flush.
+    let flush_at = wants.len() - FLUSH.len();
+    wants.splice(flush_at..flush_at, packet(b"include-tag\n"));
+    let (began, start, turns) = on_state(|state| {
       let began = super::hold_in(state, id, &owner()).expect("held");
       let start = answered(state, (id, &owner()), Asked::Request(&wants)).0;
-      let in_turns = |state: &mut ShardState,
-                      hold: super::GitGeneration,
-                      held: bool,
-                      land: &mut dyn FnMut(&mut ShardState)| {
-        let mut admission = Admission::new(ROOM);
-        let mut answer = super::lend_held_in(state, &hold, |served, packs| {
-          upload::serve_in_turns(
-            served,
-            Version::V2,
-            Asked::Request(&wants),
-            packs,
-            &mut admission,
-          )
-        })
-        .expect("the request's step lent");
-        let mut out = Vec::new();
-        let mut judge = Judge::new("an answer in turns", answer_seen(&answer, &out));
-        loop {
-          let write = |served: &upload::Served<'_>, packs: &mut super::ShardPacks| {
-            answer.write_within(
-              served,
-              packs,
-              &mut admission,
-              &mut out,
-              MAX_LEN,
-              &mut || true,
-            )
-          };
-          let written = if held {
-            super::lend_held_in(state, &hold, write)
-          } else {
-            lend_on(state, (id, None), write)
-          }
-          .expect("the answer's step lent");
-          if judge.steps == 0 {
-            land(state);
-          }
-          if written == Written::End {
-            return out;
-          }
-          if let Err(stalled) = judge.stepped(answer_seen(&answer, &out)) {
-            panic!("{stalled}: (bytes written, its pack's counters)")
-          }
-        }
-      };
-      let mut landed = false;
-      let held = in_turns(state, began, true, &mut |state| {
-        let files = [(b"README".to_vec(), b"two\n".to_vec())];
-        let (objects, second) = commit_of(&files, &[first], FIRST_DATE + 1);
-        let version = push_through(
-          state,
-          (id, root),
-          &objects,
-          (Some(first_tree), second, tree_of(&objects)),
-        );
-        tagged(state, (id, root, version), first, "v2");
-        landed = true;
-      });
-      assert!(landed, "the push landed mid-answer");
-      let hold = super::hold_in(state, id, &owner()).expect("held");
-      let unheld = in_turns(state, hold, false, &mut |_| {});
-      (start, held, unheld)
+      let mut turns = InTurns::begun(state, &began, &wants);
+      turns.step(state, (id, &began, true));
+      (began, start, turns)
     });
+    // After the answer's first step, a second commit pushed to `main` and the first tagged `v2`, each landing awaited.
+    let files = [(b"README".to_vec(), b"two\n".to_vec())];
+    let (objects, second) = commit_of(&files, &[first], FIRST_DATE + 1);
+    let version = push_through_awaited(
+      (id, root),
+      &objects,
+      (Some(first_tree), second, tree_of(&objects)),
+    )
+    .await;
+    tagged((id, root, version), first, "v2").await;
+    on_state(move |state| {
+      let held = turns.stepped_to_end(state, (id, &began, true));
+      let hold = super::hold_in(state, id, &owner()).expect("held");
+      let unheld = InTurns::begun(state, &hold, &wants).stepped_to_end(state, (id, &hold, false));
+      (start, held, unheld)
+    })
+  });
   // Byte for byte: the encoder's level and window are one function of the bytes and the machine's measured rates
   // (`learn::Rates`), never the shard's clock, so two streams of one generation write one answer.
   assert_eq!(held, start, "held to the generation it began on");
@@ -828,14 +906,16 @@ fn a745_a_fetch_answers_from_the_generation_it_began_on_whatever_lands_meanwhile
 /// counts are not all zero).
 #[test]
 fn t_a859_a_fetchs_stream_counts_each_path_its_objects_took_on_its_shard() {
-  let (stream, counted) = crate::test_store::audit_on_stored_shard("vcs_store-upload", |state| {
-    let (id, _, head) = pushed_repository(state, "counted", &[]);
-    let (_, stream) = fetched_with_counters(state, (id, &owner()), &fetch(&[head], &[]));
-    let counted: Vec<u64> = super::STREAM_COUNTED
-      .iter()
-      .map(|(name, _)| state.refusals.get(*name).copied().unwrap_or(0))
-      .collect();
-    (stream, counted)
+  let (stream, counted) = made_pushing([git("counted")], |[made]| async move {
+    let (id, _, head) = pushed_repository(made, &[]).await;
+    on_state(move |state| {
+      let (_, stream) = fetched_with_counters(state, (id, &owner()), &fetch(&[head], &[]));
+      let counted: Vec<u64> = super::STREAM_COUNTED
+        .iter()
+        .map(|(name, _)| state.refusals.get(*name).copied().unwrap_or(0))
+        .collect();
+      (stream, counted)
+    })
   });
   let expected: Vec<u64> = super::STREAM_COUNTED
     .iter()
@@ -859,35 +939,37 @@ fn t_a868_a_shards_deflate_states_are_counted_one_made_and_let_go_idle() {
       u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
   }
-  crate::test_store::audit_on_stored_shard("vcs_store-deflaters", |state| {
-    let (id, _, head) = pushed_repository(state, "deflated", &[]);
-    slates_git::store::deflaters::let_go();
-    super::count_deflaters(state);
-    let names = [
-      DEFLATE_STATES_MADE,
-      DEFLATE_STATES_REUSED,
-      DEFLATE_STATES_DROPPED,
-    ];
-    let counted =
-      |state: &ShardState| names.map(|name| state.refusals.get(name).copied().unwrap_or(0));
-    let before = counted(state);
-    slates_git::store::learn::Rates::measure(&mut Elapsed(std::time::Instant::now()));
-    fetched_with_counters(state, (id, &owner()), &fetch(&[head], &[]));
-    let fetched = counted(state);
-    crate::vcs_store::git_encode::give_back_idle(state, id);
-    let idle = counted(state);
-    let [made, reused, _] = [0, 1, 2].map(|at| fetched[at] - before[at]);
-    let dropped = idle[2] - fetched[2];
-    eprintln!("A-868: states made {made}, reused {reused}; dropped idle {dropped}");
-    assert!(
-      made + reused >= 10,
-      "each level's deflate took a state: made {made}, reused {reused}"
-    );
-    assert!(made <= 1, "one state made: made {made}, reused {reused}");
-    assert!(
-      dropped >= 1,
-      "the kept state let go idle: dropped {dropped}"
-    );
+  made_pushing([git("deflated")], |[made]| async move {
+    let (id, _, head) = pushed_repository(made, &[]).await;
+    on_state(move |state| {
+      slates_git::store::deflaters::let_go();
+      super::count_deflaters(state);
+      let names = [
+        DEFLATE_STATES_MADE,
+        DEFLATE_STATES_REUSED,
+        DEFLATE_STATES_DROPPED,
+      ];
+      let counted =
+        |state: &ShardState| names.map(|name| state.refusals.get(name).copied().unwrap_or(0));
+      let before = counted(state);
+      slates_git::store::learn::Rates::measure(&mut Elapsed(std::time::Instant::now()));
+      fetched_with_counters(state, (id, &owner()), &fetch(&[head], &[]));
+      let fetched = counted(state);
+      crate::vcs_store::git_encode::give_back_idle(state, id);
+      let idle = counted(state);
+      let [made, reused, _] = [0, 1, 2].map(|at| fetched[at] - before[at]);
+      let dropped = idle[2] - fetched[2];
+      eprintln!("A-868: states made {made}, reused {reused}; dropped idle {dropped}");
+      assert!(
+        made + reused >= 10,
+        "each level's deflate took a state: made {made}, reused {reused}"
+      );
+      assert!(made <= 1, "one state made: made {made}, reused {reused}");
+      assert!(
+        dropped >= 1,
+        "the kept state let go idle: dropped {dropped}"
+      );
+    })
   });
 }
 
@@ -902,7 +984,7 @@ fn t_a868_a_shards_deflate_states_are_counted_one_made_and_let_go_idle() {
 fn t_a859_a_shard_prices_a_fetched_byte_cold_until_its_link_is_learned() {
   use super::{LINK_LEARNED, Pacing, Sent, exchange, learn_link};
   use slates_git::store::learn::Exchange;
-  crate::test_store::audit_on_stored_shard("vcs_store-link", |state| {
+  made([], |state, []| {
     let rates = state.config.git_rates;
     let cold = exchange(state);
     let memcpy_priced = u128::from(cold.ns) * u128::from(state.config.memcpy_bytes_per_second)
@@ -971,20 +1053,13 @@ fn t_a859_an_answer_slow_for_its_own_making_teaches_its_link_price_nothing() {
   assert_eq!(learned.ns * (1 << 20) / learned.bytes, 1_000_000);
 }
 
-/// Goal 93 item 2a (main 01a20182's ruling of 2026-11-22 05:45; w-git's driver hook: a fetch's and an encoding's packs
-/// made resident before they read). Do: on a store-backed daemon, put a pack of three windows and a part in the shard's
-/// content store, land its bytes on the node's store as a changeset's `Payload`, mark every window landed and let it
-/// go; list what [`super::away_in`] finds of it, bring that back ([`super::brought_back_all`]), list again, and read the
-/// pack whole. Expect: its four windows found let go, all brought back (their bytes the pack's), none found after, and
-/// the pack read whole as it was put. Failing first: nothing made a repository's packs resident, so a clone's read of a
-/// let-go window refused `Unread`.
-#[test]
-fn t_goal93_a_repositorys_let_go_pack_is_made_resident_before_it_is_read() {
-  use slates_vcs::ContentId;
-  let (_store, daemon) = crate::test_store::audit_daemon_stored();
-  let (sent, got) = std::sync::mpsc::channel();
-  crate::daemon::observe_first(&daemon, move |state| {
-    let _ = crate::git_push::tests::git_repository(state, "resident");
+/// Makes git repository `name` on `daemon`'s first shard, puts a pack of three windows and a part in the shard's content
+/// store and lands its bytes on the node's store as a changeset's `Payload`, the creation and the landing each waited
+/// for on this thread, so the shard is never held through the store's commit: the window, the pack's bytes, its length
+/// and its root.
+fn landed_pack(daemon: &crate::Daemon, name: &str) -> (usize, Vec<u8>, u64, slates_vcs::ContentId) {
+  crate::git_push::tests::git_repository_on(daemon, name);
+  let (disk, header, parts, landed) = crate::daemon::observe_first(daemon, |state| {
     let window = state
       .vcs_stores
       .content()
@@ -1007,11 +1082,31 @@ fn t_goal93_a_repositorys_let_go_pack_is_made_resident_before_it_is_read() {
       sections: 0,
     };
     let parts = vec![(slates_store::log::SectionKind::Payload, bytes.clone())];
-    assert!(crate::test_store::land_blocking(
+    (
       state.vcs_disk.clone().unwrap(),
       header,
-      parts
-    ));
+      parts,
+      (window, bytes, len, root),
+    )
+  });
+  assert!(crate::test_store::land_blocking(disk, header, parts));
+  landed
+}
+
+/// Goal 93 item 2a (main 01a20182's ruling of 2026-11-22 05:45; w-git's driver hook: a fetch's and an encoding's packs
+/// made resident before they read). Do: on a store-backed daemon, put a pack of three windows and a part in the shard's
+/// content store, land its bytes on the node's store as a changeset's `Payload`, mark every window landed and let it
+/// go; list what [`super::away_in`] finds of it, bring that back ([`super::brought_back_all`]), list again, and read the
+/// pack whole. Expect: its four windows found let go, all brought back (their bytes the pack's), none found after, and
+/// the pack read whole as it was put. Failing first: nothing made a repository's packs resident, so a clone's read of a
+/// let-go window refused `Unread`.
+#[test]
+fn t_goal93_a_repositorys_let_go_pack_is_made_resident_before_it_is_read() {
+  use slates_vcs::ContentId;
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let (sent, got) = std::sync::mpsc::channel();
+  let (window, bytes, len, root) = landed_pack(&daemon, "resident");
+  crate::daemon::observe_first(&daemon, move |state| {
     crate::vcs_store::within_budget(state, 0, |stores| {
       let content = stores.content_mut().unwrap();
       let ids: Vec<ContentId> = bytes.chunks(window).map(ContentId::of).collect();
@@ -1063,35 +1158,8 @@ fn t_a864_a_fetchs_look_ahead_brings_back_a_turns_windows_never_its_pack() {
   use slates_vcs::ContentId;
   let (_store, daemon) = crate::test_store::audit_daemon_stored();
   let (sent, got) = std::sync::mpsc::channel();
+  let (window, bytes, len, root) = landed_pack(&daemon, "look-ahead");
   crate::daemon::observe_first(&daemon, move |state| {
-    let _ = crate::git_push::tests::git_repository(state, "look-ahead");
-    let window = state
-      .vcs_stores
-      .content()
-      .map_or(1 << 18, slates_vcs::ContentStore::window);
-    let bytes: Vec<u8> = (0..3 * window + 100)
-      .map(|at| u8::try_from(at % 251).unwrap())
-      .collect();
-    let len = u64::try_from(bytes.len()).unwrap();
-    let root = crate::vcs_store::within_budget(state, len, |stores| {
-      stores.content_mut().unwrap().put_object(&bytes).unwrap()
-    });
-    let header = slates_store::log::Header {
-      tool: slates_store::log::Tool::Git,
-      repository: 1,
-      sequence: 0,
-      judged_over: 0,
-      grant: 0,
-      work: 0,
-      time_ns: slates_rt::futures::now_ns(),
-      sections: 0,
-    };
-    let parts = vec![(slates_store::log::SectionKind::Payload, bytes.clone())];
-    assert!(crate::test_store::land_blocking(
-      state.vcs_disk.clone().unwrap(),
-      header,
-      parts
-    ));
     crate::vcs_store::within_budget(state, 0, |stores| {
       let content = stores.content_mut().unwrap();
       for id in bytes.chunks(window).map(ContentId::of) {
@@ -1155,41 +1223,68 @@ fn t_a864_a_fetchs_look_ahead_brings_back_a_turns_windows_never_its_pack() {
 /// `vcs_store::let_go_read` and let go again, counted (no home pins a window its shard does not hold for the region:
 /// main 01a20182's ruling of 2026-11-22 21:15), the resident set empty; the most held at once
 /// (`git_resident.peak_windows`) two.
+/// A-864 piece 3's bound held across turns (main 01a20182, 2026-11-25: TSan diag 8 held four windows at once, "(4, 4, 4)
+/// of 49", against a turn's look-ahead and the window it stopped at, three). Do: on a store-backed daemon, let a
+/// four-window pack go as the look-ahead test does; look ahead for a turn reading from the first byte (windows 0 and 1
+/// brought back); then look ahead for the next turn, which read through both and stopped at window 2. Expect: the most
+/// windows held at once (`git_resident.peak_windows`) no more than three, the two the cursor passed let go before the
+/// next turn's are brought back; and windows 2 and 3 held after. Red before: the look-ahead brought 2 and 3 while 0 and
+/// 1 were still held, four at once, and let 0 and 1 go only after.
+#[test]
+fn a864_a_turns_look_ahead_lets_go_what_its_cursor_passed_before_it_brings_back_more() {
+  use slates_git::store::packed::Waited;
+  use slates_vcs::ContentId;
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let (sent, got) = std::sync::mpsc::channel();
+  let (window, bytes, len, root) = landed_pack(&daemon, "behind-first");
+  crate::daemon::observe_first(&daemon, move |state| {
+    crate::vcs_store::within_budget(state, 0, |stores| {
+      let content = stores.content_mut().unwrap();
+      for id in bytes.chunks(window).map(ContentId::of) {
+        assert!(content.mark_landed(&id) && content.let_go(&id).is_ok());
+      }
+    });
+    let step = u64::try_from(window).unwrap();
+    let task = slates_rt::futures::spawn(async move {
+      let at = |offset| Waited {
+        pack: root,
+        len,
+        offset,
+      };
+      let mut resident = Vec::new();
+      let first = crate::vcs_http::git::upload::PackReads {
+        next: Some(at(0)),
+        stopped: None,
+      };
+      super::read_ahead(first, &mut resident).await;
+      let second = crate::vcs_http::git::upload::PackReads {
+        next: Some(at(2 * step)),
+        stopped: Some(at(2 * step)),
+      };
+      super::read_ahead(second, &mut resident).await;
+      let peak = crate::state::with_state(|state| state.refusals.get(super::PEAK_WINDOWS).copied());
+      let _ = sent.send((peak.flatten(), resident.len()));
+    })
+    .unwrap();
+    slates_rt::futures::detach(task).unwrap();
+  });
+  let (peak, held) = got.recv().expect("looked ahead twice");
+  daemon.stop();
+  assert!(
+    peak.is_some_and(|peak| peak <= 3),
+    "at most a turn's windows held at once: {peak:?}"
+  );
+  assert_eq!(held, 2, "windows 2 and 3 held after");
+}
+
 #[test]
 fn t_a864_a_fetch_lets_go_again_the_windows_its_cursor_has_passed() {
   use slates_git::store::packed::Waited;
   use slates_vcs::ContentId;
   let (_store, daemon) = crate::test_store::audit_daemon_stored();
   let (sent, got) = std::sync::mpsc::channel();
+  let (window, bytes, len, root) = landed_pack(&daemon, "behind");
   crate::daemon::observe_first(&daemon, move |state| {
-    let _ = crate::git_push::tests::git_repository(state, "behind");
-    let window = state
-      .vcs_stores
-      .content()
-      .map_or(1 << 18, slates_vcs::ContentStore::window);
-    let bytes: Vec<u8> = (0..3 * window + 100)
-      .map(|at| u8::try_from(at % 251).unwrap())
-      .collect();
-    let len = u64::try_from(bytes.len()).unwrap();
-    let root = crate::vcs_store::within_budget(state, len, |stores| {
-      stores.content_mut().unwrap().put_object(&bytes).unwrap()
-    });
-    let header = slates_store::log::Header {
-      tool: slates_store::log::Tool::Git,
-      repository: 1,
-      sequence: 0,
-      judged_over: 0,
-      grant: 0,
-      work: 0,
-      time_ns: slates_rt::futures::now_ns(),
-      sections: 0,
-    };
-    let parts = vec![(slates_store::log::SectionKind::Payload, bytes.clone())];
-    assert!(crate::test_store::land_blocking(
-      state.vcs_disk.clone().unwrap(),
-      header,
-      parts
-    ));
     crate::vcs_store::within_budget(state, 0, |stores| {
       let content = stores.content_mut().unwrap();
       for id in bytes.chunks(window).map(ContentId::of) {
@@ -1240,4 +1335,282 @@ fn t_a864_a_fetch_lets_go_again_the_windows_its_cursor_has_passed() {
     Some((vec![true, true, true, true], Some(2), Some(2)))
   );
   assert_eq!(left, 0);
+}
+
+/// Shape: the commits of [`a911_the_walk_resolves_each_id_met_again_once_not_in_every_trees_version`]'s line: enough
+/// that its trees' entries over all versions far outnumber its objects.
+const LINE_COMMITS: usize = 40;
+
+/// Shape: the files of that line's root tree, one changed a commit: a tree whose versions repeat most of its entries.
+const LINE_FILES: usize = 60;
+
+/// A git repository `name` whose `main` is a line of [`LINE_COMMITS`] commits, each a root tree of [`LINE_FILES`] files
+/// with one file changed from the commit before, pushed from a task of the shard: the repository, its head, and its
+/// distinct objects.
+async fn pushed_line((id, root): (RepositoryId, DbVolumeId)) -> (RepositoryId, ObjectId, usize) {
+  let mut files: Vec<(Vec<u8>, Vec<u8>)> = (0..LINE_FILES)
+    .map(|at| {
+      (
+        format!("file-{at:03}").into_bytes(),
+        format!("{at} at 0\n").into_bytes(),
+      )
+    })
+    .collect();
+  let mut distinct = std::collections::BTreeSet::new();
+  let (mut parent, mut base): (Option<ObjectId>, Option<ObjectId>) = (None, None);
+  for commit in 0..LINE_COMMITS {
+    let changed = commit % LINE_FILES;
+    files[changed].1 = format!("{changed} at {commit}\n").into_bytes();
+    let parents: Vec<ObjectId> = parent.into_iter().collect();
+    let date = FIRST_DATE + u64::try_from(commit).unwrap();
+    let (objects, head) = commit_of(&files, &parents, date);
+    distinct.extend(objects.iter().map(|(_, id, _)| *id));
+    let tree = tree_of(&objects);
+    push_through_awaited((id, root), &objects, (base, head, tree)).await;
+    (parent, base) = (Some(head), Some(tree));
+  }
+  (id, parent.expect("a head"), distinct.len())
+}
+
+/// Shape: a `tree:<depth>` filter's depth past every object of [`pushed_line`]'s line (its blobs are at depth 1), so the
+/// filter sends everything yet is no per-object filter: no run of versions answers its want, and the walk chooses each
+/// object (`slates_git::negotiation::Filter::is_per_object`; the bench's clones meet the same walk through wants no run
+/// answers).
+const PAST_THE_LINE: u64 = 5;
+
+/// A `fetch` request for `want` under `filter tree:<depth>`, with no progress.
+fn fetch_under_depth(want: ObjectId, depth: u64) -> Vec<u8> {
+  let arguments = [
+    format!("want {want}"),
+    format!("filter tree:{depth}"),
+    "no-progress".to_owned(),
+    "done".to_owned(),
+  ];
+  request("fetch", &arguments)
+}
+
+/// A fetch's counts of its walk's ids: resolved through the index, answered by its cache, and of the first those whose
+/// slot held another id.
+type PositionCounted = (u64, u64, u64);
+
+/// The shard's [`PositionCounted`] now.
+fn position_counts(state: &ShardState) -> PositionCounted {
+  let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+  (
+    count(super::POSITION_LOOKUPS),
+    count(super::POSITION_CACHE_HITS),
+    count(super::POSITION_CACHE_CONFLICTS),
+  )
+}
+
+/// [`pushed_line`]'s line, as repository `name` on an audit shard, fetched whole under a depth filter past it: its
+/// distinct objects, what the fetch counted ([`PositionCounted`]), and the objects its pack sent.
+fn line_fetched(name: &'static str) -> (usize, PositionCounted, usize) {
+  made_pushing([git(name)], move |[made]| async move {
+    on_state(|_| crate::vcs_store::KEEP_LANDED.with(|keep| keep.set(true)));
+    let (id, head, distinct) = pushed_line(made).await;
+    on_state(move |state| {
+      let before = position_counts(state);
+      let asked = fetch_under_depth(head, PAST_THE_LINE);
+      let (answer, _) = fetched_with_counters(state, (id, &owner()), &asked);
+      let after = position_counts(state);
+      let sent = ids_in(&pack_of(&answer)).len();
+      let counted = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+      (distinct, counted, sent)
+    })
+  })
+}
+
+/// A-911 (main 01a20182, 2026-11-24: a partial clone's walk before its pack spent 22,771 of 23,095 samples resolving
+/// tree entries to positions through the index, again in every version of a tree). Do: push a line of [`LINE_COMMITS`]
+/// commits whose root tree of [`LINE_FILES`] files changes one file a commit, then fetch its head whole under a depth
+/// filter past the line (so the walk, not a run of versions, chooses its objects), the shard's counts read around it. Expect: the walk met every entry of every version (lookups and the cache's hits together at
+/// least commits × files, so it is the walk this measures); but resolved through the index only about once an object
+/// met (at most three times the line's distinct objects), not once an entry of every version; and the pack whole.
+#[test]
+fn a911_the_walk_resolves_each_id_met_again_once_not_in_every_trees_version() {
+  let (distinct, (lookups, hits, _), sent) = line_fetched("a911-line");
+  let met = u64::try_from(LINE_COMMITS * LINE_FILES).unwrap();
+  let distinct_objects = u64::try_from(distinct).unwrap();
+  eprintln!(
+    "a911: {lookups} lookups, {hits} hits, {distinct} distinct objects, {sent} sent, {met} entries met"
+  );
+  assert_eq!(sent, distinct, "the pack whole");
+  assert!(
+    lookups + hits >= met,
+    "the walk met every entry: {lookups} + {hits} of {met}"
+  );
+  assert!(
+    lookups <= 3 * distinct_objects,
+    "resolved about once an object, not an entry a version: {lookups} lookups for {distinct} objects"
+  );
+}
+
+/// A-911's miss counter (main 01a20182's order of 2026-11-25), on the set-associative arm. Do: fetch [`pushed_line`]'s
+/// line whole under a depth filter past it, as the A-911 test does. Expect: conflicts counted no more than the lookups.
+/// A conflict is counted where a miss finds its set full, which an id met the first time also does once the cache is
+/// warm: an upper bound on the ids put out for another, not their count (this line: 157 lookups, 59 counted; the
+/// direct-mapped table's 383, 292).
+#[test]
+fn a911_a_miss_into_a_slot_another_id_holds_is_counted_a_conflict() {
+  let (_, (lookups, _, conflicts), _) = line_fetched("a911-conflicts");
+  eprintln!("a911: {lookups} lookups, {conflicts} of them conflicts");
+  assert!(
+    conflicts <= lookups,
+    "a conflict is a lookup: {conflicts} of {lookups}"
+  );
+}
+
+/// [`pushed_line`]'s line, as repository `name` on a fresh audit shard, fetched whole under a depth filter past it: the
+/// most entries one unit of its walk took, and the longest tree one unit parsed, as the shard counted them most.
+fn line_walk_most(name: &'static str) -> (u64, u64) {
+  made_pushing([git(name)], move |[made]| async move {
+    on_state(|_| crate::vcs_store::KEEP_LANDED.with(|keep| keep.set(true)));
+    let (id, head, _) = pushed_line(made).await;
+    on_state(move |state| {
+      let asked = fetch_under_depth(head, PAST_THE_LINE);
+      let _ = fetched_with_counters(state, (id, &owner()), &asked);
+      let most = |counter: &str| state.refusals.get(counter).copied().unwrap_or(0);
+      (
+        most(super::UNIT_ENTRIES_MOST),
+        most(super::TREE_PARSE_BYTES_MOST),
+      )
+    })
+  })
+}
+
+/// The bounded-work rule in a fetch's walk (main 01a20182's order of 2026-11-25: 280,392 polls past the step quantum in
+/// one clone of git/git, the walk opening a tree whole in one unit). Do: fetch [`pushed_line`]'s line, its root tree
+/// [`LINE_FILES`] entries, whole under a depth filter past it. Expect: no unit of the walk took more than one entry
+/// before asking whether its step was spent (a tree's entries taken one a unit, as the `sparse:oid` walk takes them),
+/// and the trees it parsed counted (so it is the walk this measures). Red before: one unit took the root's 60.
+#[test]
+fn a_fetchs_walk_takes_one_entry_a_unit_never_a_tree_whole() {
+  let (entries_most, tree_bytes_most) = line_walk_most("one-entry-a-unit");
+  eprintln!(
+    "walk: {entries_most} entries a unit at most, the longest tree {tree_bytes_most} bytes"
+  );
+  assert!(tree_bytes_most > 0, "trees parsed: {tree_bytes_most} bytes");
+  assert_eq!(entries_most, 1, "one entry a unit, never a tree whole");
+}
+
+/// The paced choose's quantum in these tests, nanoseconds.
+/// Derived: a round quantum, three [`PACED_UNIT`]s and a third.
+const PACED_QUANTUM: u64 = 100;
+/// A target error that takes every sample as it comes: the whole of a million parts.
+/// Derived: one million parts per million.
+const PACED_PPM: u64 = 1_000_000;
+/// The samples the costs take before the step: more than one, so the estimate is a mean.
+/// Derived: three.
+const PACED_SAMPLES: usize = 3;
+/// How far past the quantum the tests let a step ask before they call it unpaced, in quanta.
+/// Derived: ten, past any ceiling here.
+const PACED_GIVE_UP: u64 = 10;
+/// One choosing unit's cost in these tests, nanoseconds.
+/// Derived: a tenth of [`PACED_QUANTUM`] times three, so a quantum's last unit (at 90) would cross it.
+const PACED_UNIT: u64 = 30;
+
+/// Someone waits on the shard.
+fn waits() -> bool {
+  true
+}
+
+/// No one waits on the shard.
+fn alone() -> bool {
+  false
+}
+
+/// A clock that stands still: each ask passes its own time.
+fn still() -> u64 {
+  0
+}
+
+/// A pace of [`PACED_QUANTUM`] whose waiting is `waiting`, its ceiling `quanta` quanta, and costs that know a commit
+/// unit takes [`PACED_UNIT`].
+fn paced(
+  waiting: fn() -> bool,
+  quanta: u64,
+) -> (
+  super::ChoosePace,
+  slates_pace::Costs<{ slates_git::negotiation::KINDS }>,
+) {
+  let commits = super::kind_at(slates_git::negotiation::UnitKind::Commits);
+  let mut costs = slates_pace::Costs::ZERO;
+  for _ in 0..PACED_SAMPLES {
+    costs.units[commits].add(PACED_UNIT, PACED_PPM);
+  }
+  let env = slates_pace::Env {
+    clock: still,
+    waiting,
+    quantum_ns: PACED_QUANTUM,
+    ceiling_ns: PACED_QUANTUM.saturating_mul(quanta),
+    target_ppm: PACED_PPM,
+  };
+  (super::ChoosePace::begin(env, 0), costs)
+}
+
+/// Asks `pace` at each multiple of [`PACED_UNIT`] for another commit unit, until it is spent: when, and what it decided.
+fn asked_until_spent(
+  pace: &mut super::ChoosePace,
+  costs: &mut slates_pace::Costs<{ slates_git::negotiation::KINDS }>,
+) -> (u64, super::Asked) {
+  let commits = super::kind_at(slates_git::negotiation::UnitKind::Commits);
+  let mut now: u64 = 0;
+  loop {
+    now = now.saturating_add(PACED_UNIT);
+    let asked = pace.ask(now, (commits, commits), costs, PACED_QUANTUM);
+    if asked.spent || now > PACED_QUANTUM.saturating_mul(PACED_GIVE_UP) {
+      return (now, asked);
+    }
+  }
+}
+
+/// A-783's pace for a fetch's choosing (main's order of 2026-11-25). Do: a choosing step whose shard has someone waiting,
+/// its commit units known to take [`PACED_UNIT`] of a [`PACED_QUANTUM`] quantum, asked after each. Expect: spent at 90,
+/// before the unit that would end at 120, past the quantum; no overrun. Red before: the next unit granted while the
+/// quantum had any time left, spent at 120, 20 past the span the pace allowed, an overrun.
+#[test]
+fn a_choosing_step_with_someone_waiting_ends_within_its_quantum() {
+  let (mut pace, mut costs) = paced(waits, 1);
+  let (spent_at, asked) = asked_until_spent(&mut pace, &mut costs);
+  assert_eq!(
+    spent_at, 90,
+    "spent before the unit that would cross the quantum"
+  );
+  assert!(!asked.overran, "no overrun: {asked:?}");
+}
+
+/// A-783 (main's order of 2026-11-25). Do: a choosing step whose shard has no one else waiting, ceiling three quanta.
+/// Expect: it takes more quanta and is spent at 300, its ceiling, the unit that would end at 330 refused; within the span
+/// the pace allowed, no overrun.
+#[test]
+fn a_lone_choosing_step_takes_more_quanta_to_its_ceiling() {
+  let (mut pace, mut costs) = paced(alone, 3);
+  let (spent_at, asked) = asked_until_spent(&mut pace, &mut costs);
+  assert_eq!(
+    spent_at, 300,
+    "more quanta while no one waits, to the ceiling"
+  );
+  assert!(!asked.overran, "no overrun: {asked:?}");
+}
+
+/// A-783 (main's order of 2026-11-25). Do: a choosing step whose first unit alone ran past the quantum (130 of 100).
+/// Expect: spent, the step not counted as an overrun (the unit is counted by kind, `long_units`).
+#[test]
+fn a_unit_alone_past_the_quantum_is_no_overrun_of_its_step() {
+  let commits = super::kind_at(slates_git::negotiation::UnitKind::Commits);
+  let (mut pace, mut costs) = paced(waits, 1);
+  let asked = pace.ask(
+    PACED_QUANTUM.saturating_add(PACED_UNIT),
+    (commits, commits),
+    &mut costs,
+    PACED_QUANTUM,
+  );
+  assert_eq!(
+    asked,
+    super::Asked {
+      spent: true,
+      overran: false
+    }
+  );
 }

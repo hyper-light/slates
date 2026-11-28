@@ -20,6 +20,14 @@
 //! present) and the base's identity (32) when present; the place's payload identity (32), offset and length (`u64`
 //! each). Decoding refuses, typed ([`TextsRefused`]), never a panic: every count and length checked against the bytes
 //! that remain before anything is allocated, a mark of no kind, and bytes after the last entry.
+//!
+//! **A place's form** (goal 93, main's ruling (b) of 2026-11-25: content kept once, on arrival, in the form a stream
+//! sends it). Marks 2 and 3 are 0 and 1 for a place holding a Mercurial revlog chunk ([`Form::Chunk`]) rather than the
+//! bytes as they are; no store before wrote them, so every row and section written before reads as it was. The form is
+//! named by the mark, never by the place's first byte, which for a raw text may be any byte a chunk's type is (`u`, `x`,
+//! `(`, NUL). A chunk is read through the process's chunk decoder, which the store cannot build and its daemon installs
+//! ([`install_chunk_decoder`], Mercurial's own reader), within its text's length ([`StoreError::Undecodable`] past it);
+//! with none installed it is refused [`StoreError::NoChunkDecoder`], never read as raw.
 
 use std::fmt;
 
@@ -30,10 +38,15 @@ use crate::store::{Store, StoreError};
 const LONG: usize = 8;
 /// Format: the bytes of an identity.
 const IDENTITY: usize = 32;
-/// Format: the mark of an absent base.
+/// Format: the mark of an absent base, the place holding its bytes as they are.
 const ABSENT: u8 = 0;
-/// Format: the mark of a present base.
+/// Format: the mark of a present base, the place holding its bytes as they are.
 const PRESENT: u8 = 1;
+/// Format: the mark of an absent base, the place holding a revlog chunk ([`Form::Chunk`]; goal 93, main's ruling (b) of
+/// 2026-11-25). A mark no store before it wrote, so a row or a section written before reads as it was.
+const ABSENT_CHUNK: u8 = 2;
+/// Format: the mark of a present base, the place holding a revlog chunk ([`ABSENT_CHUNK`]'s).
+const PRESENT_CHUNK: u8 = 3;
 /// Shape: the most a coalesced read of places reads, as a multiple of the bytes its places ask ([`Store::places_bytes`]):
 /// the gaps between them (in a changegroup, each chunk's header before its delta) at most as many bytes as the places,
 /// so one read stands for many and never reads more than double what was asked.
@@ -55,6 +68,54 @@ pub struct Place {
   pub len: u64,
 }
 
+/// How a place holds a text's whole or its edit (goal 93, main's ruling (b) of 2026-11-25: content kept once, on arrival,
+/// in the form a stream sends it). Named by the mark its entry and its row carry ([`ABSENT_CHUNK`]), never guessed from
+/// its bytes: a raw text may begin with any byte a chunk's type is (`u`, `x`, `(`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Form {
+  /// The bytes as they are: every place before the ruling, and Subversion's and git's.
+  #[default]
+  Raw,
+  /// A Mercurial revlog chunk, its type its first byte (`u` stored as it is, a NUL the bytes as they are, `x` zlib, `(`
+  /// zstd), read through the process's chunk decoder ([`install_chunk_decoder`]).
+  Chunk,
+}
+
+/// The mark of a base and a form.
+fn mark_of(base: bool, form: Form) -> u8 {
+  match (base, form) {
+    (false, Form::Raw) => ABSENT,
+    (true, Form::Raw) => PRESENT,
+    (false, Form::Chunk) => ABSENT_CHUNK,
+    (true, Form::Chunk) => PRESENT_CHUNK,
+  }
+}
+
+/// The base's presence and the form a mark names; none for a mark of no kind.
+fn of_mark(mark: u8) -> Option<(bool, Form)> {
+  match mark {
+    ABSENT => Some((false, Form::Raw)),
+    PRESENT => Some((true, Form::Raw)),
+    ABSENT_CHUNK => Some((false, Form::Chunk)),
+    PRESENT_CHUNK => Some((true, Form::Chunk)),
+    _ => None,
+  }
+}
+
+/// A revlog chunk's decoder: `stored`, a chunk as a revlog keeps it, made into the bytes it holds, at most `most` of
+/// them; none where it does not decode or makes more. The store cannot build one (its tool's codec lives in the tool's
+/// crate), so its caller installs one ([`install_chunk_decoder`]), the pattern of `slates-ipc`'s seal.
+pub type ChunkDecoder = fn(stored: &[u8], most: u64) -> Option<Vec<u8>>;
+
+/// The process's chunk decoder, once installed.
+static CHUNK_DECODER: std::sync::OnceLock<ChunkDecoder> = std::sync::OnceLock::new();
+
+/// Installs the process's chunk decoder (once; a later install is refused, false). With none installed, a place held as a
+/// chunk is refused [`StoreError::NoChunkDecoder`], never read as raw.
+pub fn install_chunk_decoder(decoder: ChunkDecoder) -> bool {
+  CHUNK_DECODER.set(decoder).is_ok()
+}
+
 /// One version a changeset kept of one path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextEntry {
@@ -70,6 +131,8 @@ pub struct TextEntry {
   pub base: Option<Identity>,
   /// Where the edit or the whole lies.
   pub place: Place,
+  /// How the place holds it.
+  pub form: Form,
 }
 
 /// Why a `Texts` section, or an edit, was refused.
@@ -104,34 +167,58 @@ impl fmt::Display for TextsRefused {
 
 impl std::error::Error for TextsRefused {}
 
-/// The section's bytes of `entries`, in order.
+/// The section's bytes of `entries`, in order: [`COUNT_BYTES`] of their count ([`put_count`]), then each entry
+/// ([`put_entry`]), reserved once at the section's length.
 pub fn encode(entries: &[TextEntry]) -> Vec<u8> {
-  let len = entries.iter().fold(LONG, |sum, entry| {
-    sum
-      .saturating_add(ENTRY_FEWEST)
-      .saturating_add(entry.path.len())
-      .saturating_add(entry.tool_id.len())
-      .saturating_add(if entry.base.is_some() { IDENTITY } else { 0 })
+  let len = entries.iter().fold(COUNT_BYTES, |sum, entry| {
+    sum.saturating_add(entry_len(entry))
   });
   let mut out = Vec::with_capacity(len);
-  put_long(&mut out, to_u64(entries.len()));
+  put_count(&mut out, entries.len());
   for entry in entries {
-    put_bytes(&mut out, &entry.path);
-    put_bytes(&mut out, &entry.tool_id);
-    out.extend_from_slice(&entry.text);
-    put_long(&mut out, entry.len);
-    match &entry.base {
-      Some(base) => {
-        out.push(PRESENT);
-        out.extend_from_slice(base);
-      }
-      None => out.push(ABSENT),
-    }
-    out.extend_from_slice(&entry.place.payload);
-    put_long(&mut out, entry.place.offset);
-    put_long(&mut out, entry.place.len);
+    put_entry(&mut out, entry);
   }
   out
+}
+
+/// Format: the bytes of a section's count of entries, its first.
+pub const COUNT_BYTES: usize = LONG;
+
+/// Appends a section's count of entries ([`encode`]'s first bytes): what a writer that encodes a section an entry at a
+/// time ([`put_entry`]) begins with.
+pub fn put_count(out: &mut Vec<u8>, count: usize) {
+  put_long(out, to_u64(count));
+}
+
+/// The bytes [`put_entry`] writes for `entry`, exactly.
+pub fn entry_len(entry: &TextEntry) -> usize {
+  entry_bytes(entry.path.len(), entry.tool_id.len(), entry.base.is_some())
+}
+
+/// The bytes [`put_entry`] writes for an entry of a path of `path` bytes and a tool id of `tool_id`, with a base where
+/// `based`: [`entry_len`] for a writer that measures a section before it makes its entries.
+pub fn entry_bytes(path: usize, tool_id: usize, based: bool) -> usize {
+  ENTRY_FEWEST
+    .saturating_add(path)
+    .saturating_add(tool_id)
+    .saturating_add(if based { IDENTITY } else { 0 })
+}
+
+/// Appends `entry`'s bytes, as [`encode`] writes each entry: a writer that encodes a section an entry at a time (A-920:
+/// a Subversion landing's 9,000 entries, 998 KB, encoded whole in one step, 1.9 ms debug) writes the section's bytes
+/// [`encode`] would.
+pub fn put_entry(out: &mut Vec<u8>, entry: &TextEntry) {
+  put_bytes(out, &entry.path);
+  put_bytes(out, &entry.tool_id);
+  out.extend_from_slice(&entry.text);
+  put_long(out, entry.len);
+  out.push(mark_of(entry.base.is_some(), entry.form));
+  if let Some(base) = &entry.base {
+    out.extend_from_slice(base);
+  }
+  out.extend_from_slice(&entry.place.payload);
+  put_long(out, entry.place.offset);
+  put_long(out, entry.place.len);
 }
 
 /// The entries `bytes` hold.
@@ -153,10 +240,12 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<TextEntry>, TextsRefused> {
     let tool_id = reader.bytes()?.to_vec();
     let text = reader.identity()?;
     let len = reader.long()?;
-    let base = match reader.byte()? {
-      ABSENT => None,
-      PRESENT => Some(reader.identity()?),
-      byte => return Err(TextsRefused::Mark(byte)),
+    let mark = reader.byte()?;
+    let (present, form) = of_mark(mark).ok_or(TextsRefused::Mark(mark))?;
+    let base = if present {
+      Some(reader.identity()?)
+    } else {
+      None
     };
     let place = Place {
       payload: reader.identity()?,
@@ -170,6 +259,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<TextEntry>, TextsRefused> {
       len,
       base,
       place,
+      form,
     });
   }
   if !reader.rest.is_empty() {
@@ -365,6 +455,77 @@ pub struct TextRow {
   pub base: Option<Identity>,
   /// Where the edit or the whole lies.
   pub place: Place,
+  /// How the place holds it.
+  pub form: Form,
+}
+
+/// The ids a [`Store::texts_by_tools`] ask names, with their places among them in key order.
+struct Asked<'a> {
+  /// The ids, as asked.
+  tool_ids: &'a [Vec<u8>],
+  /// Their places, in the ids' key order.
+  order: &'a [usize],
+}
+
+impl Asked<'_> {
+  /// The `at`th id in key order.
+  fn id(&self, at: usize) -> Option<&[u8]> {
+    let place = *self.order.get(at)?;
+    self.tool_ids.get(place).map(Vec::as_slice)
+  }
+}
+
+/// One asked tool id's answer: the version a page held for it, or `None` while no page has.
+type AskedVersion = Option<(Identity, TextRow)>;
+
+/// Writes each version a page's `rows` (keys under `start`, in key order) holds for an asked id into `found` at the
+/// id's place, the asks from `at` on matched as the rows pass them; the last id the page read in `last`. Whether the
+/// page read any row of the path.
+fn found_in_page(
+  rows: &mantle_engine::rows::Rows,
+  start: &[u8],
+  (asked, at): (&Asked<'_>, &mut usize),
+  (found, last): (&mut [AskedVersion], &mut Vec<u8>),
+) -> Result<bool, StoreError> {
+  let mut any = false;
+  for (key, value) in rows.iter() {
+    let Some(tool_id) = key.strip_prefix(start) else {
+      continue;
+    };
+    while asked.id(*at).is_some_and(|id| id < tool_id) {
+      *at = at.saturating_add(1);
+    }
+    if asked.id(*at) == Some(tool_id) {
+      let version = decode_tool_value(value)?;
+      while asked.id(*at) == Some(tool_id) {
+        if let Some(slot) = asked.order.get(*at).and_then(|place| found.get_mut(*place)) {
+          *slot = Some(version);
+        }
+        *at = at.saturating_add(1);
+      }
+    }
+    last.clear();
+    last.extend_from_slice(tool_id);
+    any = true;
+  }
+  Ok(any)
+}
+
+/// What a [`TextCache`] holds, as a memory status reports it (goal 93, main's ruling of 2026-11-25: after hg's 57k push
+/// the cache's chunks held 32 MB live, and nothing reported why): the bytes its chunks reserve, its bound, and the
+/// walks in flight that hold the bound up, with their texts' bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextCacheFigures {
+  /// The bytes the chunks hold reserved.
+  pub reserved: u64,
+  /// The most bytes the chunks may hold now.
+  pub bound: u64,
+  /// The walks in flight: texts a read began and has not read to their end.
+  pub walks: u64,
+  /// Their texts' bytes.
+  pub walk_bytes: u64,
+  /// The bytes its index holds reserved: the texts map's and the order queue's capacity, an entry's bytes each.
+  pub index: u64,
 }
 
 /// Whole texts made from their chains, by identity, the least lately read out first, bounded in bytes; and what the
@@ -390,6 +551,14 @@ pub struct TextRow {
 /// gives its pages back to the OS; a text a chunk long or longer is a chunk of its own. A chain is made through two
 /// buffers the cache keeps and reuses (`base`, `next`), so a chunk given back while the chain is made loses nothing the
 /// next edit needs; held by `tests/text_cache_heap.rs`.
+///
+/// **The index is in the bound** (goal 93, main's 57k rerun at c207c9f81: the chunks at their 1 MiB bound while
+/// 35,951,082 bytes stayed live under the keep and 10,827,585 in the texts map). A text laid costs its chunk an index
+/// entry's bytes beside its own ([`INDEX_ENTRY_BYTES`]), so a chunk of tiny texts, or of texts read again from older
+/// chunks, fills and goes with its entries; and the index is shrunk once it stands [`INDEX_SLACK`] times past what it
+/// holds, so a bound that fell gives back what the higher one grew
+/// (`a_cache_of_tiny_texts_holds_its_index_within_its_bound`: 12,304,632 bytes grown for 100,000 texts of 8 B against a
+/// 1 MiB bound; now 131,872).
 #[derive(Debug)]
 pub struct TextCache {
   /// Where each text held lies: its chunk's number and its range there. A hash table, which once grown to the texts a
@@ -433,8 +602,16 @@ pub struct TextCache {
   pub edits: u64,
   /// Places read from the log or the staging.
   pub places: u64,
+  /// The places read that held a revlog chunk and were decoded ([`Form::Chunk`]).
+  pub decoded: u64,
+  /// The most bytes one decode made: a read's decompression, bounded by its text's length (goal 93, main's ruling (b),
+  /// its condition (1): counted most a read).
+  pub decoded_most: u64,
   /// The changesets those places lie in, each recorded as a chain's place is read from it ([`Store::make_chain`]).
   pub changesets: std::collections::BTreeSet<u64>,
+  /// The chunks laid on fresh memory (a fresh mapping of the allocator's floor each, its pages faulted in): goal 93,
+  /// main's churn ruling of 2026-11-25 (hg's 57k push mapped 4.5 GB of them, 80.9% of its mapped churn).
+  pub chunks_mapped: u64,
 }
 
 /// One chunk of [`TextCache`]'s: its texts' bytes, laid end to end within the room it was reserved with.
@@ -444,7 +621,22 @@ struct Chunk {
   bytes: Vec<u8>,
   /// Whether it holds one text taken whole, which nothing else is laid after.
   whole: bool,
+  /// What its texts cost against its room: their bytes, and an index entry's ([`INDEX_ENTRY_BYTES`]) for each text laid
+  /// in it, so a chunk of tiny texts fills by its index too and goes, and its entries with it.
+  charged: usize,
 }
+
+/// Derived: the bytes a text laid in a [`TextCache`] costs its index beside its own bytes: its entry in the texts map
+/// (its identity and where it lies, and hashbrown's control byte) and in the order queue (its identity and its chunk's
+/// number). Counted against the chunk it is laid in, so the bound holds the index as well as the texts (goal 93, main's
+/// 57k rerun at c207c9f81: the cache's texts held its 1 MiB bound while about 46.8 MB of its index stayed live).
+const INDEX_ENTRY_BYTES: usize =
+  size_of::<(Identity, Lent)>() + size_of::<u8>() + size_of::<(Identity, u64)>();
+
+/// Derived: how far past what it holds the cache's index may stand before it is shrunk: two doublings, the index's
+/// capacity growing by doubling, so one doubling of headroom stays after a shrink and a cache that fills and empties by
+/// less than half never reallocates its index.
+const INDEX_SLACK: usize = 4;
 
 /// Where a held text's bytes lie: its chunk's number, and its range there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,7 +672,10 @@ impl TextCache {
       let_go: 0,
       edits: 0,
       places: 0,
+      decoded: 0,
+      decoded_most: 0,
       changesets: std::collections::BTreeSet::new(),
+      chunks_mapped: 0,
     }
   }
 
@@ -511,6 +706,28 @@ impl TextCache {
     self.bound
   }
 
+  /// What the cache holds now, as a memory status reports it ([`TextCacheFigures`]).
+  pub fn figures(&self) -> TextCacheFigures {
+    TextCacheFigures {
+      reserved: self.reserved,
+      bound: self.bound,
+      walks: to_u64(self.walks.len()),
+      walk_bytes: self.walk_bytes,
+      index: to_u64(
+        self
+          .texts
+          .capacity()
+          .saturating_mul(size_of::<(Identity, Lent)>().saturating_add(size_of::<u8>()))
+          .saturating_add(
+            self
+              .order
+              .capacity()
+              .saturating_mul(size_of::<(Identity, u64)>()),
+          ),
+      ),
+    }
+  }
+
   /// The text held under `identity`, if it is.
   pub fn get(&self, identity: &Identity) -> Option<&[u8]> {
     let lent = self.texts.get(identity)?;
@@ -530,13 +747,13 @@ impl TextCache {
       .or_else(|| (self.last_made == Some(*identity)).then_some(self.base.as_slice()))
   }
 
-  /// Records a read lending `identity` (`len` bytes) from `offset`, as the owner serves it a piece
-  /// ([`crate::store::PIECE_BYTES`]) at a time: its walk in flight until a piece reaches the end, the bound derived again,
-  /// the text moved to the newest chunk where it lies in an older one (so the least lately read go first), and the chunks
-  /// past the bound given back.
-  fn read(&mut self, identity: Identity, len: u64, offset: u64) {
+  /// Records a read lending `identity` (`len` bytes) from `offset` as far as `reach` bytes, as the owner serves it a
+  /// piece ([`crate::store::PIECE_BYTES`]) or a slice ([`Store::text_slice`]) at a time, or whole: its walk in flight
+  /// until a read reaches the end, the bound derived again, the text moved to the newest chunk where it lies in an older
+  /// one (so the least lately read go first), and the chunks past the bound given back.
+  fn read(&mut self, identity: Identity, len: u64, (offset, reach): (u64, u64)) {
     if self.reads > 0 {
-      let finished = offset.saturating_add(to_u64(crate::store::PIECE_BYTES)) >= len;
+      let finished = offset.saturating_add(reach) >= len;
       if finished {
         if let Some(walked) = self.walks.remove(&identity) {
           self.walk_bytes = self.walk_bytes.saturating_sub(walked);
@@ -562,7 +779,7 @@ impl TextCache {
       self.bound = walked.saturating_add(len.max(chunk));
     }
     self.refresh(identity);
-    self.make_room(0);
+    self.make_room(0, false);
   }
 
   /// Moves `identity`'s text to the newest chunk where it lies in an older one and is shorter than a chunk.
@@ -602,8 +819,9 @@ impl TextCache {
     if to_u64(text.len()) > self.bound || self.texts.contains_key(&identity) {
       return;
     }
+    let cost = text.len().saturating_add(INDEX_ENTRY_BYTES);
     if text.len() >= self.chunk_len() {
-      self.make_room(text.len());
+      self.make_room(text.len(), false);
       let mut whole = Vec::new();
       if whole.try_reserve_exact(text.len()).is_err() {
         return;
@@ -616,15 +834,26 @@ impl TextCache {
         .back()
         .filter(|chunk| !chunk.whole)
         .map_or(0, |chunk| {
-          chunk.bytes.capacity().saturating_sub(chunk.bytes.len())
+          chunk.bytes.capacity().saturating_sub(chunk.charged)
         });
-      if room < text.len() {
+      if room < cost {
         let len = self.chunk_len();
-        self.make_room(len);
-        let mut fresh = Vec::new();
-        if fresh.try_reserve_exact(len).is_err() {
-          return;
-        }
+        // The chunk the room was made from, when it was an ordinary one of this length, laid again: no fresh mapping
+        // faulted in and none unmapped (goal 93, main's churn ruling of 2026-11-25).
+        let fresh = match self.make_room(len, true) {
+          Some(mut kept) => {
+            kept.clear();
+            kept
+          }
+          None => {
+            let mut fresh = Vec::new();
+            if fresh.try_reserve_exact(len).is_err() {
+              return;
+            }
+            self.chunks_mapped = self.chunks_mapped.saturating_add(1);
+            fresh
+          }
+        };
         self.push_chunk(fresh, false);
       }
     }
@@ -637,6 +866,7 @@ impl TextCache {
     };
     let at = chunk.bytes.len();
     chunk.bytes.extend_from_slice(text);
+    chunk.charged = chunk.charged.saturating_add(cost);
     self.order.push_back((identity, number));
     self.bytes = self.bytes.saturating_add(to_u64(text.len()));
     self.texts.insert(
@@ -652,20 +882,27 @@ impl TextCache {
   /// Adds `bytes` as the newest chunk.
   fn push_chunk(&mut self, bytes: Vec<u8>, whole: bool) {
     self.reserved = self.reserved.saturating_add(to_u64(bytes.capacity()));
-    self.chunks.push_back(Chunk { bytes, whole });
+    self.chunks.push_back(Chunk {
+      bytes,
+      whole,
+      charged: 0,
+    });
   }
 
   /// Gives back the oldest chunks, whole, until `len` bytes more fit the bound, forgetting the texts laid in them; a text
   /// whose walk is in flight is laid again in the newest chunk first, so the walk finds it at its next piece (the bound
-  /// counts it).
-  fn make_room(&mut self, len: usize) {
+  /// counts it). Where `reusing` (the room is for a fresh chunk of `len` bytes, laid at once), the first ordinary chunk
+  /// of that length given back is answered rather than unmapped, for the caller to lay again: kept for no longer than
+  /// that call, so the bound holds whatever the cache does next.
+  fn make_room(&mut self, len: usize, reusing: bool) -> Option<Vec<u8>> {
+    let mut kept: Option<Vec<u8>> = None;
     // At most every chunk held now is given back: a walked text laid again lies in a chunk laid after them, so a bound
     // that cannot hold the walks ends here, never in a loop.
     let mut passes = self.chunks.len();
     while self.reserved.saturating_add(to_u64(len)) > self.bound && passes > 0 {
       passes = passes.saturating_sub(1);
       let Some(oldest) = self.chunks.pop_front() else {
-        return;
+        return kept;
       };
       let number = self.first;
       self.first = self.first.saturating_add(1);
@@ -703,6 +940,24 @@ impl TextCache {
         }
         self.relaying = false;
       }
+      if reusing && kept.is_none() && !oldest.whole && oldest.bytes.capacity() == len {
+        kept = Some(oldest.bytes);
+      }
+    }
+    self.shrink_index();
+    kept
+  }
+
+  /// Shrinks the index, the texts map and the order queue, where either stands [`INDEX_SLACK`] times past what it
+  /// holds, to one doubling past it: a cache whose bound fell (its walks ended) gives back the index its higher bound
+  /// grew.
+  fn shrink_index(&mut self) {
+    let past = |capacity: usize, len: usize| capacity > len.max(1).saturating_mul(INDEX_SLACK);
+    if past(self.texts.capacity(), self.texts.len()) {
+      self.texts.shrink_to(self.texts.len().saturating_mul(2));
+    }
+    if past(self.order.capacity(), self.order.len()) {
+      self.order.shrink_to(self.order.len().saturating_mul(2));
     }
   }
 
@@ -779,16 +1034,8 @@ pub(crate) fn put_rows<F: hyper_block::block::BlockFile>(
 fn put_row_value(value: &mut Vec<u8>, sequence: u64, entry: &TextEntry) {
   value.extend_from_slice(&sequence.to_le_bytes());
   value.extend_from_slice(&entry.len.to_le_bytes());
-  match entry.base {
-    Some(base) => {
-      value.push(PRESENT);
-      value.extend_from_slice(&base);
-    }
-    None => {
-      value.push(ABSENT);
-      value.extend_from_slice(&[0; IDENTITY]);
-    }
-  }
+  value.push(mark_of(entry.base.is_some(), entry.form));
+  value.extend_from_slice(&entry.base.unwrap_or([0; IDENTITY]));
   value.extend_from_slice(&entry.place.payload);
   value.extend_from_slice(&entry.place.offset.to_le_bytes());
   value.extend_from_slice(&entry.place.len.to_le_bytes());
@@ -1021,17 +1268,45 @@ fn decode_row(value: &[u8]) -> Option<TextRow> {
     offset: reader.long().ok()?,
     len: reader.long().ok()?,
   };
-  let base = match mark {
-    ABSENT => None,
-    PRESENT => Some(base),
-    _ => return None,
-  };
+  let (present, form) = of_mark(mark)?;
+  let base = present.then_some(base);
   reader.rest.is_empty().then_some(TextRow {
     sequence,
     len,
     base,
     place,
+    form,
   })
+}
+
+/// The bytes `stored`, read at `row`'s place, as its text's whole or edit: as they are for a raw place; a revlog chunk
+/// decoded through the process's chunk decoder, at most what `row` can make of a base `base_len` bytes long (a whole its
+/// length; an edit its text's length and a hunk's head for each of the base's bytes and one more, the most hunks an edit
+/// of it holds), counted.
+///
+/// # Errors
+/// [`StoreError::NoChunkDecoder`] where none is installed; [`StoreError::Undecodable`] where the chunk does not decode
+/// within that bound.
+fn plain_of(
+  stored: Vec<u8>,
+  row: &TextRow,
+  base_len: u64,
+  cache: &mut TextCache,
+) -> Result<Vec<u8>, StoreError> {
+  if row.form == Form::Raw {
+    return Ok(stored);
+  }
+  let decoder = CHUNK_DECODER.get().ok_or(StoreError::NoChunkDecoder)?;
+  let most = match row.base {
+    None => row.len,
+    Some(_) => row
+      .len
+      .saturating_add(to_u64(HUNK_HEAD).saturating_mul(base_len.saturating_add(1))),
+  };
+  let plain = decoder(&stored, most).ok_or(StoreError::Undecodable)?;
+  cache.decoded = cache.decoded.saturating_add(1);
+  cache.decoded_most = cache.decoded_most.max(to_u64(plain.len()));
+  Ok(plain)
 }
 
 impl Store {
@@ -1077,13 +1352,83 @@ impl Store {
       .lent(text)
       .map(<[u8]>::len)
       .ok_or(StoreError::BadRow)?;
-    cache.read(*text, to_u64(len), offset);
+    cache.read(
+      *text,
+      to_u64(len),
+      (offset, to_u64(crate::store::PIECE_BYTES)),
+    );
     // Held, or in the buffer the chain was made into where the bound could not hold it.
     let Some(whole) = cache.lent(text) else {
       return Err(StoreError::BadRow);
     };
     let start = usize::try_from(offset).map_err(|_| StoreError::BadRow)?;
     Ok(whole.get(start..))
+  }
+
+  /// The text `text` of repository `repository` whole, as [`Store::text_at`] makes and lends it, for a caller that takes
+  /// it whole in one read (the owner's batch of a fetch's texts, `owner::StoreHandle::texts`). None for a text no landed
+  /// changeset kept.
+  ///
+  /// The read is its walk's end, so the cache keeps no walk of it in flight (goal 93, main's round at 15b4f1061: read
+  /// at its start through [`Store::text_at`] and taken whole, a text longer than a piece stayed a walk no later piece
+  /// ended, and the cache's bound grew by each, to 4,792 chunks still live after hg's 57k clone).
+  ///
+  /// # Errors
+  /// As [`Store::text_at`].
+  pub fn text_whole<'c>(
+    &mut self,
+    staging: &Staging,
+    repository: u128,
+    text: &Identity,
+    cache: &'c mut TextCache,
+  ) -> Result<Option<&'c [u8]>, StoreError> {
+    if cache.get(text).is_none() && !self.make(staging, repository, text, cache)? {
+      return Ok(None);
+    }
+    let len = to_u64(
+      cache
+        .lent(text)
+        .map(<[u8]>::len)
+        .ok_or(StoreError::BadRow)?,
+    );
+    // Read whole, its reach its length: the walk, if any piece began one, ends here, and none begins.
+    cache.read(*text, len, (0, len));
+    cache.lent(text).map(Some).ok_or(StoreError::BadRow)
+  }
+
+  /// At most `most` bytes of the text `text` of repository `repository` from `offset`, as [`Store::text_at`] makes and
+  /// lends it, for a caller that copies a text in slices of a step's bytes (goal 93, main's ruling of 2026-11-25: a
+  /// fetch's texts copied by the owner at most a step's copy budget a request, a text past it in slices across
+  /// requests). The read reaches `most` bytes, so its walk ends at the slice that reaches the text's end, whatever the
+  /// slice's length against a piece. Empty at the text's end; none past it, or for a text no landed changeset kept.
+  ///
+  /// # Errors
+  /// As [`Store::text_at`].
+  pub fn text_slice<'c>(
+    &mut self,
+    staging: &Staging,
+    repository: u128,
+    (text, offset, most): (&Identity, u64, u64),
+    cache: &'c mut TextCache,
+  ) -> Result<Option<&'c [u8]>, StoreError> {
+    if cache.get(text).is_none() && !self.make(staging, repository, text, cache)? {
+      return Ok(None);
+    }
+    let len = to_u64(
+      cache
+        .lent(text)
+        .map(<[u8]>::len)
+        .ok_or(StoreError::BadRow)?,
+    );
+    cache.read(*text, len, (offset, most));
+    let Some(whole) = cache.lent(text) else {
+      return Err(StoreError::BadRow);
+    };
+    let start = usize::try_from(offset).map_err(|_| StoreError::BadRow)?;
+    let end = start
+      .saturating_add(usize::try_from(most).unwrap_or(usize::MAX))
+      .min(whole.len());
+    Ok(whole.get(start..end.max(start)))
   }
 
   /// A path's history in repository `repository`: each changeset that kept a version of `path` from sequence `from` on,
@@ -1101,25 +1446,23 @@ impl Store {
     let hash = *blake3::hash(path).as_bytes();
     let start = history_key(repository, &hash, (from, 0));
     let end = history_key(repository, &hash, (u64::MAX, u32::MAX));
-    let mut out = mantle_engine::rows::Rows::default();
-    let mut next = Vec::new();
-    self
-      .rows_mut()
-      .scan(&start, Some(&end), limit, &mut out, &mut next)?;
-    let mut found = Vec::with_capacity(limit.min(out.len()));
-    for (key, value) in out.iter() {
-      let sequence = key
-        .get(
-          HISTORY_KEY_BYTES.saturating_sub(LONG + ORDINAL)
-            ..HISTORY_KEY_BYTES.saturating_sub(ORDINAL),
-        )
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(u64::from_be_bytes)
-        .ok_or(StoreError::BadRow)?;
-      let identity: Identity = value.try_into().map_err(|_| StoreError::BadRow)?;
-      found.push((sequence, identity));
-    }
-    Ok(found)
+    let (found, _) = self.scan_rows((&start, Some(&end), limit), |out, _| {
+      let mut found = Vec::with_capacity(limit.min(out.len()));
+      for (key, value) in out.iter() {
+        let sequence = key
+          .get(
+            HISTORY_KEY_BYTES.saturating_sub(LONG + ORDINAL)
+              ..HISTORY_KEY_BYTES.saturating_sub(ORDINAL),
+          )
+          .and_then(|bytes| bytes.try_into().ok())
+          .map(u64::from_be_bytes)
+          .ok_or(StoreError::BadRow)?;
+        let identity: Identity = value.try_into().map_err(|_| StoreError::BadRow)?;
+        found.push((sequence, identity));
+      }
+      Ok::<_, StoreError>(found)
+    })?;
+    found
   }
 
   /// Point-reads one tool id row of `path` in `repository`, counting one engine read.
@@ -1141,125 +1484,70 @@ impl Store {
     decode_tool_value(value).map(Some)
   }
 
-  /// Applies a scanned page of `I` rows under `prefix` into `results`, returning `(hits, first_hit)`.
-  fn apply_tool_page(
-    out: &mantle_engine::rows::Rows,
-    prefix: &[u8],
-    index_by_id: &std::collections::HashMap<&[u8], usize>,
-    first_id: &[u8],
-    results: &mut [Option<(Identity, TextRow)>],
-  ) -> Result<(usize, bool), StoreError> {
-    let mut hits = 0usize;
-    let mut first_hit = false;
-    for (key, value) in out.iter() {
-      let Some(tool_id) = key.strip_prefix(prefix) else {
-        continue;
-      };
-      if let Some(&slot) = index_by_id.get(tool_id)
-        && let Some(entry) = results.get_mut(slot)
-        && entry.is_none()
-      {
-        *entry = Some(decode_tool_value(value)?);
-        hits = hits.saturating_add(1);
-        if tool_id == first_id {
-          first_hit = true;
-        }
-      }
-    }
-    Ok((hits, first_hit))
-  }
-
-  /// Point-reads every remaining unmatched tool id in `sorted` at or after `from_id`.
-  fn point_read_remaining_tools(
+  /// Point-reads `tool_id` once and writes the version into every remaining slot in `slots`.
+  fn point_fill_tail(
     &mut self,
     repository: u128,
     hash: &Identity,
-    sorted: &[(&[u8], usize)],
-    from_id: &[u8],
-    results: &mut [Option<(Identity, TextRow)>],
+    tool_id: &[u8],
+    slots: &[usize],
+    found: &mut [AskedVersion],
   ) -> Result<(), StoreError> {
-    let mut value = Vec::with_capacity(IDENTITY + TEXT_VALUE_BYTES);
-    let start_idx = sorted.partition_point(|&(id, _)| id < from_id);
-    for &(tool_id, slot) in sorted.get(start_idx..).unwrap_or_default() {
-      if results.get(slot).is_some_and(Option::is_none)
-        && let Some(found) = self.tool_get(repository, hash, tool_id, &mut value)?
-        && let Some(entry) = results.get_mut(slot)
-      {
-        *entry = Some(found);
+    let mut value = Vec::with_capacity(IDENTITY.saturating_add(TEXT_VALUE_BYTES));
+    if let Some(version) = self.tool_get(repository, hash, tool_id, &mut value)? {
+      for &place in slots {
+        if let Some(slot) = found.get_mut(place) {
+          *slot = Some(version);
+        }
       }
     }
     Ok(())
   }
 
-  /// Scans `[min_id, max_id]` starting with one probe page of `unique` rows; dense asks finish in
-  /// sequential scans, while sparse asks switch to O(remaining) point lookups immediately after an
-  /// empty hit probe.
-  fn scan_or_point_tools(
+  /// Reads multiple `tool_ids` under `hash` in key order: each scan begins at the next asked id not yet passed, uses
+  /// the store's kept scan buffers, and writes found versions straight into the answer without an ask map or copied
+  /// ids; a lone remaining unique id finishes with a point lookup.
+  fn scan_tools_by_order(
     &mut self,
     repository: u128,
     hash: &Identity,
-    index_by_id: &std::collections::HashMap<&[u8], usize>,
-    results: &mut [Option<(Identity, TextRow)>],
-  ) -> Result<(), StoreError> {
-    let unique = index_by_id.len();
-    let mut sorted: Vec<(&[u8], usize)> =
-      index_by_id.iter().map(|(&id, &slot)| (id, slot)).collect();
-    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let prefix = tool_key(repository, hash, &[]);
-    let first_id = sorted.first().map_or(&[][..], |&(id, _)| id);
-    let last_id = sorted.last().map_or(&[][..], |&(id, _)| id);
-    let end = prefix_end(&tool_key(repository, hash, last_id));
-    let mut from = tool_key(repository, hash, first_id);
-    let mut next = Vec::new();
-    let mut out = mantle_engine::rows::Rows::default();
-    let mut matched = 0usize;
-    let mut page_limit = unique;
-    let mut first_page = true;
-    loop {
-      out.clear();
-      self.tool_read();
-      let more = self
-        .rows_mut()
-        .scan(&from, end.as_deref(), page_limit, &mut out, &mut next)?;
-      let (hits, first_hit) = Self::apply_tool_page(&out, &prefix, index_by_id, first_id, results)?;
-      matched = matched.saturating_add(hits);
-      if !more || matched == unique {
-        return Ok(());
-      }
-      let remaining = unique.saturating_sub(matched);
-      let drop_first = usize::from(first_page && first_hit);
-      first_page = false;
-      let effective_hits = hits.saturating_sub(drop_first);
-      let effective_scanned = out.len().saturating_sub(drop_first);
-      if remaining == 1 || effective_hits == 0 {
-        let next_id = next.strip_prefix(prefix.as_slice()).unwrap_or(&[]);
-        return self.point_read_remaining_tools(repository, hash, &sorted, next_id, results);
-      }
-      page_limit = remaining
-        .saturating_mul(effective_scanned)
-        .checked_div(effective_hits)
-        .unwrap_or(remaining)
-        .max(remaining);
-      core::mem::swap(&mut from, &mut next);
-    }
-  }
-
-  /// Copies matched entries into duplicate request slots when `tool_ids` contained repeats.
-  fn fill_duplicate_tools(
     tool_ids: &[Vec<u8>],
-    index_by_id: &std::collections::HashMap<&[u8], usize>,
-    results: &mut [Option<(Identity, TextRow)>],
-  ) {
-    for idx in 0..tool_ids.len() {
-      if results.get(idx).is_some_and(Option::is_none)
-        && let Some(tool_id) = tool_ids.get(idx)
-        && let Some(&first) = index_by_id.get(tool_id.as_slice())
-        && let Some(found) = results.get(first).copied().flatten()
-        && let Some(slot) = results.get_mut(idx)
-      {
-        *slot = Some(found);
+  ) -> Result<Vec<AskedVersion>, StoreError> {
+    let start = tool_key(repository, hash, &[]);
+    let end = prefix_end(&start);
+    let mut order: Vec<usize> = (0..tool_ids.len()).collect();
+    order.sort_by(|a, b| tool_ids.get(*a).cmp(&tool_ids.get(*b)));
+    let mut found: Vec<AskedVersion> = vec![None; tool_ids.len()];
+    let asked = Asked {
+      tool_ids,
+      order: &order,
+    };
+    let mut last: Vec<u8> = Vec::new();
+    let tail_id = asked.id(order.len().saturating_sub(1));
+    // The asks before `at` (in key order) are passed: found, or held by no row; the next scan begins at the one at it.
+    let mut at = 0usize;
+    while let Some(first) = asked.id(at) {
+      if tail_id == Some(first) {
+        let slots = order.get(at..).unwrap_or_default();
+        self.point_fill_tail(repository, hash, first, slots, &mut found)?;
+        break;
+      }
+      let from = tool_key(repository, hash, first);
+      let page = order.len().saturating_sub(at).max(1);
+      self.tool_read();
+      let (read, more) = self.scan_rows((&from, end.as_deref(), page), |rows, _| {
+        found_in_page(rows, &start, (&asked, &mut at), (&mut found, &mut last))
+      })?;
+      // A row that did not decode refuses the ask, whether rows are left or not.
+      let any = read?;
+      if !more || !any {
+        break;
+      }
+      while asked.id(at).is_some_and(|id| id <= last.as_slice()) {
+        at = at.saturating_add(1);
       }
     }
+    Ok(found)
   }
 
   /// The versions of `path` in repository `repository` its tool names in `tool_ids` (Mercurial's nodes), in order, as
@@ -1278,26 +1566,11 @@ impl Store {
       return Ok(Vec::new());
     }
     let hash = *blake3::hash(path).as_bytes();
-    let mut index_by_id: std::collections::HashMap<&[u8], usize> =
-      std::collections::HashMap::with_capacity(tool_ids.len());
-    for (idx, tool_id) in tool_ids.iter().enumerate() {
-      index_by_id.entry(tool_id.as_slice()).or_insert(idx);
+    if let [only] = tool_ids {
+      let mut value = Vec::with_capacity(IDENTITY.saturating_add(TEXT_VALUE_BYTES));
+      return Ok(vec![self.tool_get(repository, &hash, only, &mut value)?]);
     }
-    let unique = index_by_id.len();
-    let mut results: Vec<Option<(Identity, TextRow)>> = vec![None; tool_ids.len()];
-    if unique == 1 {
-      if let Some(only) = tool_ids.first() {
-        let mut value = Vec::with_capacity(IDENTITY + TEXT_VALUE_BYTES);
-        let found = self.tool_get(repository, &hash, only, &mut value)?;
-        results.fill(found);
-      }
-      return Ok(results);
-    }
-    self.scan_or_point_tools(repository, &hash, &index_by_id, &mut results)?;
-    if unique < tool_ids.len() {
-      Self::fill_duplicate_tools(tool_ids, &index_by_id, &mut results);
-    }
-    Ok(results)
+    self.scan_tools_by_order(repository, &hash, tool_ids)
   }
 
   /// The bytes at `place` in the log (an edit or a whole as its `T` row names it), read whole: what a stream sends as a
@@ -1453,6 +1726,7 @@ impl Store {
     }
     while let Some((identity, row)) = chain.pop() {
       let bytes = self.read_place(staging, &row.place, cache)?;
+      let bytes = plain_of(bytes, &row, to_u64(base.len()), cache)?;
       cache.changesets.insert(row.sequence);
       match row.base {
         None => {

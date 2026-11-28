@@ -29,6 +29,9 @@ use proptest::prelude::*;
 
 /// The window the tests' stores are made with: room for a few rows a table, and longer than every fixture's text.
 const WINDOW: usize = 1 << 12;
+/// Shape: a fetch's texts asked a want with no step bound but the room's, past every fixture's texts
+/// ([`Store::text_bytes_a_step`]); the step's own test sets one.
+const UNSTEPPED: u64 = u64::MAX;
 
 /// A store with room for every history the tests make, many times over.
 fn store() -> ContentStore {
@@ -218,7 +221,13 @@ fn check_answers(name: &str, view: &Indexed<'_>) {
 fn the_states_repositories_are_served_as_7_2_serves_them() {
   for name in ["states", "states-store"] {
     let (imported, store) = imported(name);
-    let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room()).unwrap();
+    let view = Indexed::new(
+      &imported.index,
+      &store,
+      state_of(&imported),
+      (UNSTEPPED, &mut room()),
+    )
+    .unwrap();
     check_served(name, &view, &imported, &store);
     check_left_out(name, &view, &imported, &store);
     check_answers(name, &view);
@@ -251,7 +260,13 @@ fn bookmark_lines<'a>(marks: impl Iterator<Item = (&'a [u8], Node)>) -> Vec<Stri
 fn a_divergent_bookmark_is_served_as_7_2_serves_it() {
   let name = "divergent";
   let (imported, store) = imported(name);
-  let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room()).unwrap();
+  let view = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap();
   assert_eq!(
     bookmark_lines(view.bookmarks()),
     listed("divergent-bookmarks.txt")
@@ -282,7 +297,13 @@ fn a_divergent_bookmark_is_served_as_7_2_serves_it() {
 fn a_hidden_draft_root_is_listed_as_7_2_lists_it() {
   let name = "amended-root";
   let (imported, store) = imported(name);
-  let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room()).unwrap();
+  let view = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap();
   check_served(name, &view, &imported, &store);
   check_left_out(name, &view, &imported, &store);
   check_answers(name, &view);
@@ -322,14 +343,20 @@ fn texts_of(
 #[test]
 fn a_clone_over_the_view_carries_its_changesets_each_text_lent_in_place() {
   let (imported, store) = imported("states");
-  let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room())
-    .unwrap()
-    .answering_from_its_texts();
+  let view = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap()
+  .answering_from_its_texts();
   assert_eq!(
     view.lends(),
     Lends {
       in_place: 2,
-      copied: 0
+      copied: 0,
+      rebuilt: 0,
     }
   );
   let outgoing = pull::outgoing(&view, b"", b"", &mut room()).unwrap();
@@ -365,11 +392,14 @@ fn a_clone_over_the_view_carries_its_changesets_each_text_lent_in_place() {
   // Each changeset's text lent once and each manifest's twice: once as the changeset naming it is sent, its files
   // planned, and once as it is sent in its log's order, a step each (main 01a20182's order of 2026-11-22 10:40: a
   // lent text is the step's, never kept past it).
+  // The two copied are manifests rebuilt from their chains (`Lends::rebuilt`), each sent whole where its delta rests on
+  // another than the one sent before.
   assert_eq!(
     view.lends(),
     Lends {
       in_place: 12,
-      copied: 2
+      copied: 2,
+      rebuilt: 2,
     }
   );
 }
@@ -459,7 +489,7 @@ fn texts_longer_than_a_window_are_copied_within_the_room() {
     publishing: true,
     markers: &[],
   };
-  let view = Indexed::new(&index, &store, no_state, &mut room()).unwrap();
+  let view = Indexed::new(&index, &store, no_state, (UNSTEPPED, &mut room())).unwrap();
   let short = view.changeset_text(0, &mut Admission::new(9_999));
   assert_eq!(
     short,
@@ -475,7 +505,8 @@ fn texts_longer_than_a_window_are_copied_within_the_room() {
     view.lends(),
     Lends {
       in_place: 0,
-      copied: 2
+      copied: 2,
+      rebuilt: 0,
     }
   );
   assert_eq!(view.file_entry(b"g", &f_node), None);
@@ -774,7 +805,7 @@ fn view_of(built: &Built, publishing: bool) -> Indexed<'_> {
     publishing,
     markers: &[],
   };
-  Indexed::new(&built.index, &built.store, state, &mut room()).unwrap()
+  Indexed::new(&built.index, &built.store, state, (UNSTEPPED, &mut room())).unwrap()
 }
 
 /// A history from per-revision choices: a first parent among the three before it (or none), a second now and then, a
@@ -1006,7 +1037,7 @@ fn a_root_the_changelog_lacks_is_dropped_and_counted() {
     roots: &roots,
     ..state_of(&imported)
   };
-  let view = Indexed::new(&imported.index, &store, state, &mut room()).unwrap();
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
   check_served("states", &view, &imported, &store);
   assert_eq!(view.census().dropped_roots, 1);
 }
@@ -1055,7 +1086,7 @@ fn a_marker_the_store_cannot_read_refuses_the_view() {
     publishing: false,
     markers: &[],
   };
-  let refused = Indexed::new(&built.index, &built.store, state, &mut room()).err();
+  let refused = Indexed::new(&built.index, &built.store, state, (UNSTEPPED, &mut room())).err();
   assert_eq!(
     refused,
     Some(Refusal::Store {
@@ -1074,7 +1105,7 @@ fn a_view_past_its_room_is_refused() {
       &imported.index,
       &store,
       state_of(&imported),
-      &mut Admission::new(room),
+      (UNSTEPPED, &mut Admission::new(room)),
     )
     .map(|_| ())
   };
@@ -1169,7 +1200,7 @@ impl WholeTexts<'_> {
       let rev = self.index.rev(self.store, log, node)?;
       let kept = crate::import::record::kept(self.index, self.store, log, rev)?;
       let mut text = Vec::new();
-      crate::import::record::write_text(&mut text, self.store, &kept);
+      crate::import::record::write_text(&mut text, self.store, &kept)?;
       let identity = *blake3::hash(&text).as_bytes();
       let len = u64::try_from(text.len()).ok()?;
       self.texts.insert(identity, text);
@@ -1180,6 +1211,7 @@ impl WholeTexts<'_> {
           payload: identity,
           offset: 0,
           len,
+          chunk: false,
         },
       }));
     }
@@ -1208,7 +1240,13 @@ fn whole_texts<'s>(
 fn stream_out_sends_the_rendered_revlogs_unless_a_changeset_is_secret() {
   use super::super::stream::stream_out;
   let (imported, store) = imported("states");
-  let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room()).unwrap();
+  let view = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap();
   let mut answer = Vec::new();
   stream_out(
     &view,
@@ -1229,7 +1267,7 @@ fn stream_out_sends_the_rendered_revlogs_unless_a_changeset_is_secret() {
     roots: &public,
     ..state_of(&imported)
   };
-  let view = Indexed::new(&imported.index, &store, state, &mut room()).unwrap();
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
   let mut answer = Vec::new();
   stream_out(
     &view,
@@ -1299,6 +1337,7 @@ fn drive_stream2_answering(
 ) -> Vec<u8> {
   use super::super::getbundle::{Answering, Given};
   let mut answering = Answering::begin(view, asked, &mut room()).unwrap();
+  assert!(answering.is_stream2());
   let mut bytes = Vec::new();
   loop {
     while let Some(want) = answering.wants().cloned() {
@@ -1341,7 +1380,6 @@ fn first_bundle2_part_payload(decoded: &crate::bundle2::Bundle2<'_>) -> Vec<u8> 
 fn getbundle_stream2_sends_bundle2_stream2_part_with_unencoded_revlogs() {
   use super::super::getbundle::Asked;
   use crate::bundle2::Bundle2;
-  use crate::render::STREAM2_REQUIREMENTS;
   let (imported, store) = imported("states");
   let public: Vec<PhaseHead> = imported
     .phase_roots
@@ -1353,7 +1391,7 @@ fn getbundle_stream2_sends_bundle2_stream2_part_with_unencoded_revlogs() {
     roots: &public,
     ..state_of(&imported)
   };
-  let view = Indexed::new(&imported.index, &store, state, &mut room()).unwrap();
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
   // Advertised capabilities include `stream=v2` in `bundle2`.
   let (mut caps_out, mut caps_err) = (Vec::new(), Vec::new());
   super::super::session::serve(
@@ -1387,7 +1425,13 @@ fn getbundle_stream2_sends_bundle2_stream2_part_with_unencoded_revlogs() {
   assert_eq!(part.kind, b"STREAM2");
   assert_eq!(part.mandatory_params, 3);
   let param = |k: &[u8]| part.params.iter().find(|p| p.key == k).unwrap().value;
-  assert_eq!(param(b"requirements"), STREAM2_REQUIREMENTS);
+  let mut expected_reqs = Vec::new();
+  crate::quote::quote(
+    crate::render::STREAM_REQUIREMENTS,
+    crate::quote::PATH_SAFE,
+    &mut expected_reqs,
+  );
+  assert_eq!(param(b"requirements"), expected_reqs.as_slice());
   let filecount: usize = std::str::from_utf8(param(b"filecount"))
     .unwrap()
     .parse()
@@ -1409,6 +1453,234 @@ fn getbundle_stream2_sends_bundle2_stream2_part_with_unencoded_revlogs() {
       .iter()
       .any(|file| file.name == b"phaseroots" && !file.data.is_empty())
   );
+}
+
+/// A changeset store whose changelog revisions after the first are kept as deltas, each against the revision `against`
+/// names (a bdiff delta replacing its base's whole text), over [`WholeTexts`].
+struct ChangelogDeltas<'s> {
+  inner: WholeTexts<'s>,
+  against: fn(usize) -> usize,
+}
+
+impl crate::render::StoredSource for ChangelogDeltas<'_> {
+  fn rows(
+    &mut self,
+    logs: &[(Vec<u8>, Vec<Node>)],
+  ) -> Option<Vec<Vec<Option<crate::render::StoredRevision>>>> {
+    let mut answered = self.inner.rows(logs)?;
+    for ((log, _), rows) in logs.iter().zip(&mut answered) {
+      if log == b"\0changelog" {
+        self.as_deltas(rows)?;
+      }
+    }
+    Some(answered)
+  }
+
+  fn chunks(&mut self, places: &[crate::render::StoredPlace]) -> Option<Vec<Vec<u8>>> {
+    self.inner.chunks(places)
+  }
+}
+
+impl ChangelogDeltas<'_> {
+  /// The changelog's rows after the first made deltas against `against`'s revision.
+  fn as_deltas(&mut self, rows: &mut [Option<crate::render::StoredRevision>]) -> Option<()> {
+    let whole: Vec<crate::render::StoredRevision> = rows.iter().copied().collect::<Option<_>>()?;
+    for (rev, row) in rows.iter_mut().enumerate().skip(1) {
+      let base = whole.get((self.against)(rev))?;
+      let base_len = u32::try_from(base.place.len).ok()?;
+      let text = self.inner.texts.get(&whole.get(rev)?.text)?.clone();
+      let mut delta = [0_u32, base_len, u32::try_from(text.len()).ok()?]
+        .iter()
+        .flat_map(|field| field.to_be_bytes())
+        .collect::<Vec<u8>>();
+      delta.extend_from_slice(&text);
+      let payload = *blake3::hash(&delta).as_bytes();
+      let len = u64::try_from(delta.len()).ok()?;
+      self.inner.texts.insert(payload, delta);
+      let stored = row.as_mut()?;
+      stored.base = Some(base.text);
+      stored.place = crate::render::StoredPlace {
+        payload,
+        offset: 0,
+        len,
+        chunk: false,
+      };
+    }
+    Some(())
+  }
+}
+
+/// The `states` repository with its secret root dropped, so it streams: its import, its store and its public roots.
+fn streaming_states() -> (Imported, ContentStore, Vec<PhaseHead>) {
+  let (imported, store) = imported("states");
+  let public = imported
+    .phase_roots
+    .iter()
+    .filter(|root| root.phase != Phase::Secret)
+    .copied()
+    .collect();
+  (imported, store, public)
+}
+
+/// The changelog's files a stream of `states` from `source` sent: its status, and the `.i` and `.d` (empty if none).
+fn streamed_changelog(
+  source: &mut ChangelogDeltas<'_>,
+  view: &Indexed<'_>,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+  let mut answer = Vec::new();
+  super::super::stream::stream_out(view, source, &mut room(), &mut answer).unwrap();
+  if answer == b"1\n" {
+    return (b"1".to_vec(), Vec::new(), Vec::new());
+  }
+  let (status, sent) = streamed(&answer);
+  let file = |name: &[u8]| {
+    sent
+      .iter()
+      .find(|(sent_name, _)| sent_name == name)
+      .map(|(_, bytes)| bytes.clone())
+      .unwrap_or_default()
+  };
+  (status, file(b"00changelog.i"), file(b"00changelog.d"))
+}
+
+/// Goal 93 perf, the changelog's header (main's order of 2026-11-25: 7.2 writes a new changelog without generaldelta,
+/// `changelog.py`). Do: stream the `states` repository from a changeset store whose changelog revisions after the
+/// first are deltas against the revision before; then from one whose third revision is a delta against the first.
+/// Expect the first stream served, its changelog's header `0x00000001` (version 1, no flag), each entry's base its
+/// delta chain's start (0), and each revision's text read back by the revlog reader (no generaldelta: each delta
+/// against the one before) hashing to its node; the second served no stream (`1\n`, the client clones), since a
+/// changelog without generaldelta cannot hold that delta.
+#[test]
+fn a_streamed_changelog_has_no_generaldelta_and_its_deltas_name_their_chains_start() {
+  let (imported, store, public) = streaming_states();
+  let state = State {
+    roots: &public,
+    ..state_of(&imported)
+  };
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+  let mut before = ChangelogDeltas {
+    inner: whole_texts(&imported.index, &store),
+    against: |rev| rev - 1,
+  };
+  let (status, index, data) = streamed_changelog(&mut before, &view);
+  assert_eq!(status, b"0");
+  assert_eq!(index[..4], [0, 0, 0, 1], "the changelog's header");
+  let log = crate::revlog::Revlog::open(&index, &data, &mut room()).unwrap();
+  assert!(log.len() > 2, "a changelog of {} revisions", log.len());
+  for rev in 0..log.len() {
+    assert_eq!(
+      log.entry(rev).unwrap().base,
+      0,
+      "revision {rev}'s chain start"
+    );
+    log.text(rev, &mut room()).unwrap();
+  }
+  let mut skipping = ChangelogDeltas {
+    inner: whole_texts(&imported.index, &store),
+    against: |rev| if rev == 2 { 0 } else { rev - 1 },
+  };
+  assert_eq!(streamed_changelog(&mut skipping, &view).0, b"1");
+}
+
+/// A changeset store that keeps every revision as stock's revlog chunk of its whole (`Form::Chunk`, main's ruling (b)),
+/// over [`WholeTexts`]: and the chunk places' bytes it was asked for, summed.
+struct KeptAsChunks<'s> {
+  /// The store the rows come from, whole.
+  inner: WholeTexts<'s>,
+  /// The bytes of chunk places asked for.
+  chunk_bytes_asked: u64,
+}
+
+impl crate::render::StoredSource for KeptAsChunks<'_> {
+  fn rows(
+    &mut self,
+    logs: &[(Vec<u8>, Vec<Node>)],
+  ) -> Option<Vec<Vec<Option<crate::render::StoredRevision>>>> {
+    let mut answered = self.inner.rows(logs)?;
+    for row in answered.iter_mut().flatten().flatten() {
+      let whole = self.inner.texts.get(&row.place.payload)?.clone();
+      let mut chunk = Vec::new();
+      crate::revlog_chunk::chunk(&whole, crate::revlog_chunk::Pass::Send, &mut chunk).ok()?;
+      let payload = *blake3::hash(&chunk).as_bytes();
+      row.place = crate::render::StoredPlace {
+        payload,
+        offset: 0,
+        len: u64::try_from(chunk.len()).ok()?,
+        chunk: true,
+      };
+      self.inner.texts.insert(payload, chunk);
+    }
+    Some(answered)
+  }
+
+  fn chunks(&mut self, places: &[crate::render::StoredPlace]) -> Option<Vec<Vec<u8>>> {
+    for place in places.iter().filter(|place| place.chunk) {
+      self.chunk_bytes_asked = self.chunk_bytes_asked.saturating_add(place.len);
+    }
+    self.inner.chunks(places)
+  }
+}
+
+/// Goal 93, main's ruling (b), its owed half (2026-11-25). Do: stream the `states` repository from a changeset store
+/// keeping each revision as its stock chunk, then from one keeping each whole. Expect: the two streams byte for byte the
+/// same (a chunk sent as it lies is the chunk the stream made of the whole); the chunk places' bytes asked for once
+/// each, by the send pass, the count pass sizing each by its place's length (non-vacuity: some asked). Red before: the
+/// count pass read every chunk place's bytes too, twice the store's reads.
+#[test]
+fn a_streams_count_pass_sizes_a_chunk_place_by_its_length_never_reading_it() {
+  use super::super::stream::stream_out;
+  let (imported, store, public) = streaming_states();
+  let state = State {
+    roots: &public,
+    ..state_of(&imported)
+  };
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+  let mut chunked = KeptAsChunks {
+    inner: whole_texts(&imported.index, &store),
+    chunk_bytes_asked: 0,
+  };
+  let mut from_chunks = Vec::new();
+  stream_out(&view, &mut chunked, &mut room(), &mut from_chunks).unwrap();
+  let mut from_wholes = Vec::new();
+  stream_out(
+    &view,
+    &mut whole_texts(&imported.index, &store),
+    &mut room(),
+    &mut from_wholes,
+  )
+  .unwrap();
+  assert!(from_chunks.starts_with(b"0\n"), "the stream served");
+  assert_eq!(from_chunks, from_wholes, "the same stream either way");
+  let sent = sent_chunk_bytes(&from_chunks);
+  assert!(sent > 0, "chunks streamed");
+  assert_eq!(
+    chunked.chunk_bytes_asked, sent,
+    "each chunk place read once, by the send pass"
+  );
+}
+
+/// The bytes of the revlog chunks a version 1 stream carried: each `.d` file whole, and each inline `.i` file less its
+/// entries (one [`ENTRY_BYTES`](crate::render) each).
+fn sent_chunk_bytes(answer: &[u8]) -> u64 {
+  let (_, sent) = streamed(answer);
+  sent
+    .iter()
+    .map(|(name, bytes)| {
+      if name.ends_with(b".d") {
+        return u64::try_from(bytes.len()).unwrap();
+      }
+      if !name.ends_with(b".i") {
+        return 0;
+      }
+      let log = crate::revlog::Revlog::open(bytes, &[], &mut room()).unwrap();
+      let entries = u64::from(log.len()) * 64;
+      if log.outline().inline() {
+        u64::try_from(bytes.len()).unwrap() - entries
+      } else {
+        0
+      }
+    })
+    .sum()
 }
 
 /// Each manifest and file revision a changegroup carries, with its link, as a set: what a fetch brings, whatever the
@@ -1440,9 +1712,14 @@ fn a_full_clone_walked_by_its_links_carries_what_the_namers_name() {
   let mut walked = 0;
   for name in ["amended-root", "divergent", "states"] {
     let (imported, store) = imported(name);
-    let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room())
-      .unwrap()
-      .answering_from_its_texts();
+    let view = Indexed::new(
+      &imported.index,
+      &store,
+      state_of(&imported),
+      (UNSTEPPED, &mut room()),
+    )
+    .unwrap()
+    .answering_from_its_texts();
     if !view.serves_every_changeset() {
       continue;
     }
@@ -1477,7 +1754,7 @@ fn a_stream_clone_is_sent_a_row_at_a_time_each_within_its_own_room() {
       roots: &public,
       ..state_of(&imported)
     };
-    let view = Indexed::new(&imported.index, &store, state, &mut room()).unwrap();
+    let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
     let mut whole = Vec::new();
     stream_out(
       &view,
@@ -1542,9 +1819,14 @@ fn a_clone_sends_a_manifest_kept_as_a_delta_as_that_delta() {
   let mut deltas = 0usize;
   for name in ["amended-root", "divergent", "states"] {
     let (imported, store) = imported(name);
-    let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room())
-      .unwrap()
-      .answering_from_its_texts();
+    let view = Indexed::new(
+      &imported.index,
+      &store,
+      state_of(&imported),
+      (UNSTEPPED, &mut room()),
+    )
+    .unwrap()
+    .answering_from_its_texts();
     if !view.serves_every_changeset() {
       continue;
     }
@@ -1646,6 +1928,7 @@ impl Deltas<'_> {
               payload: place,
               offset: 0,
               len,
+              chunk: false,
             },
           }
         }
@@ -1679,7 +1962,7 @@ fn a_stream_sends_each_revision_as_the_store_keeps_it_within_its_delta_bytes() {
     roots: &public,
     ..state_of(&imported)
   };
-  let view = Indexed::new(&imported.index, &store, state, &mut room()).unwrap();
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
   let mut whole = Vec::new();
   stream_out(
     &view,
@@ -1767,9 +2050,9 @@ const MANY_LOGS: u64 = 64;
 /// the serving shard idle half the stream, waiting on one store ask a log, both passes, about 12,000 of them, each a turn
 /// with its view made afresh). Do: build a repository of one changeset and [`MANY_LOGS`] file logs of one revision
 /// each; stream it whole, in a room that holds it, from a store that counts its asks. Expect the store asked for rows
-/// once total (retained from the count pass into the index pass when every log fits the room) and for chunks once,
-/// whatever the logs; and the same bytes as the stream made a step at a time in a room that holds one log's rows or
-/// one chunk (which asks more).
+/// once total (retained from the count pass into the index pass when every log fits the room) and for chunks once a
+/// pass (the count pass sizes each raw chunk compressed, main's ruling of 2026-11-25), whatever the logs; and the same
+/// bytes as the stream made a step at a time in a room that holds one log's rows or one chunk (which asks more).
 #[test]
 fn a_stream_asks_the_store_by_the_room_not_by_the_log() {
   use super::super::stream::stream_out;
@@ -1848,8 +2131,9 @@ fn a_stream_asks_the_store_by_the_room_not_by_the_log() {
       counted.chunks
     ),
     // The file logs and the changelog: `build`'s changesets name no manifest, so no manifest log is written.
-    // Every log's rows fit the room in one batch and are retained from counting into index writing (1 row ask).
-    (usize::try_from(MANY_LOGS).unwrap() + 1, 1, 1),
+    // Every log's rows fit the room in one batch and are retained from counting into index writing (1 row ask); raw
+    // places are read once to size compressed and once to send (2 chunk asks).
+    (usize::try_from(MANY_LOGS).unwrap() + 1, 1, 2),
     "(index files, row asks, chunk asks)"
   );
 }
@@ -1867,9 +2151,14 @@ fn a_tag_only_a_hidden_head_carries_is_unknown_and_the_tags_are_read_in_one_roun
   use super::super::lookup::{TagsRead, lookup};
   use crate::render::Want;
   let (imported, store) = imported("hidden-tag");
-  let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room())
-    .unwrap()
-    .answering_from_its_texts();
+  let view = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap()
+  .answering_from_its_texts();
   let mut tags = TagsRead::begin(&view, &mut room()).unwrap();
   let mut asks = Vec::new();
   while let Some(want) = tags.wants().cloned() {
@@ -1904,7 +2193,13 @@ fn a_tag_only_a_hidden_head_carries_is_unknown_and_the_tags_are_read_in_one_roun
 fn a_repository_without_hgtags_asks_the_store_nothing_for_a_lookup() {
   use super::super::lookup::{TagsRead, lookup};
   let (imported, store) = imported("states");
-  let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room()).unwrap();
+  let view = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap();
   let tags = TagsRead::begin(&view, &mut room()).unwrap();
   assert_eq!(tags.wants(), None);
   let mut out = Vec::new();
@@ -1923,10 +2218,21 @@ fn a_batch_of_lookups_reads_the_tags_once() {
   use super::super::session::{Batch, BatchStep, Transport};
   use crate::render::StoreWants;
   let (imported, store) = imported("hidden-tag");
-  let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room()).unwrap();
-  let answering = Indexed::new(&imported.index, &store, state_of(&imported), &mut room())
-    .unwrap()
-    .answering_from_its_texts();
+  let view = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap();
+  let answering = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap()
+  .answering_from_its_texts();
   let mut batch = Batch::begin(b"lookup key=seen;lookup key=nope", &mut room()).unwrap();
   let mut waits = 0;
   let mut asks = 0;
@@ -2014,9 +2320,14 @@ fn a_streams_ask_for_a_long_logs_rows_is_gathered_a_window_a_step() {
 #[test]
 fn a_pull_walked_by_its_changesets_lends_no_text_in_its_begin_and_two_at_most_a_step() {
   let (imported, store) = imported("states");
-  let view = Indexed::new(&imported.index, &store, state_of(&imported), &mut room())
-    .unwrap()
-    .answering_from_its_texts();
+  let view = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap()
+  .answering_from_its_texts();
   let lent = |view: &Indexed<'_>| {
     let lends = view.lends();
     lends.in_place + lends.copied
@@ -2305,4 +2616,879 @@ fn a_node_prefixs_lookup_reads_its_matches_not_the_history() {
     walked_reads >= u64::from(view.count()),
     "the walk read every revision: {walked_reads}"
   );
+}
+
+/// What a fetch of `outgoing` over a view sent, each group's texts in order: the changesets', the manifests', and each
+/// file group's name and texts.
+type Sent = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<Vec<u8>>)>);
+
+/// The texts a changegroup of `outgoing` in 7.2's third version carries over `view`.
+fn sent_over(view: &Indexed<'_>, outgoing: &pull::Outgoing) -> Sent {
+  let packed = changegroup(view, outgoing, Version::V03, &mut room()).unwrap();
+  let packed = Changegroup::decode(&packed, Version::V03, &mut room()).unwrap();
+  let texts = |revisions| {
+    texts_of(&packed, revisions)
+      .into_iter()
+      .map(|(_, text)| text)
+      .collect::<Vec<_>>()
+  };
+  let files = packed
+    .files
+    .iter()
+    .map(|group| (group.name.to_vec(), texts(&group.revisions)))
+    .collect();
+  (texts(&packed.changelog), texts(&packed.manifests), files)
+}
+
+/// What a clone and a pull of every changeset past the first sent over `imported`'s view, its changeset store answering
+/// the changelog's and the manifests' texts from `saved`, and how many of those it answered.
+fn clone_and_pull(
+  imported: &Imported,
+  store: &ContentStore,
+  saved: BTreeMap<(Vec<u8>, Node), Vec<u8>>,
+) -> (Sent, Sent, u64) {
+  let view = Indexed::new(
+    &imported.index,
+    store,
+    state_of(imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap()
+  .answering_log_texts(saved);
+  let clone = pull::outgoing(&view, b"", b"", &mut room()).unwrap();
+  let common = hex(&view.node(0).unwrap());
+  let pulled = pull::outgoing(&view, b"", common.as_bytes(), &mut room()).unwrap();
+  (
+    sent_over(&view, &clone),
+    sent_over(&view, &pulled),
+    view.log_texts_answered(),
+  )
+}
+
+/// Every changeset's and manifest's text `index` holds, by (log path, node), and the objects their rows name.
+fn log_texts_and_objects(
+  index: &HgIndex,
+  store: &ContentStore,
+) -> (super::LogTexts, Vec<ContentId>) {
+  let (mut texts, mut objects) = (BTreeMap::new(), Vec::new());
+  for rev in 0..index.len(store, Log::Changelog) {
+    let row = index.changeset(store, rev).unwrap();
+    let text = store.object_bytes(&row.text, row.len).unwrap();
+    texts.insert(
+      (crate::push::intake::CHANGELOG_PATH.to_vec(), row.node),
+      text,
+    );
+    objects.push(row.text);
+  }
+  for rev in 0..index.len(store, Log::Manifest) {
+    let row = index.revision(store, Log::Manifest, rev).unwrap();
+    let text = index.revision_text(store, Log::Manifest, rev).unwrap();
+    texts.insert(
+      (crate::push::intake::MANIFEST_PATH.to_vec(), row.node),
+      text,
+    );
+    objects.push(row.bytes);
+  }
+  (texts, objects)
+}
+
+/// Goal 93, C1 (1) P2 (main's ruling of 2026-11-23 20:53: the changelog's and the manifests' texts off the content
+/// store, a fetch reading one not at hand from the changeset store as it reads a file revision). Do: clone `states`
+/// and pull every changeset past its first over its served view; save every changeset's and manifest's text; let go
+/// every object those rows name; clone and pull again, the tests' changeset store answering those logs' texts from what
+/// was saved. Expect: objects let go; each fetch sending the same texts as before (a manifest whose stored delta was let
+/// go sent whole, the same text); texts answered by the store (the non-vacuity count). Red before: refused, no
+/// changeset text.
+#[test]
+fn a_fetch_reads_a_changelog_or_manifest_text_let_go_from_the_changeset_store() {
+  let (imported, mut store) = imported("states");
+  let (before_clone, before_pull, _) = clone_and_pull(&imported, &store, BTreeMap::new());
+  let (saved, objects) = log_texts_and_objects(&imported.index, &store);
+  let let_go: u64 = objects
+    .iter()
+    .map(|object| store.let_go_object(object))
+    .sum();
+  assert!(let_go > 0, "objects let go");
+  let (clone, pulled, answered) = clone_and_pull(&imported, &store, saved);
+  assert_eq!(clone, before_clone, "the clone sends the same texts");
+  assert_eq!(pulled, before_pull, "the pull sends the same texts");
+  assert!(answered > 0, "texts answered by the changeset store");
+}
+
+/// Goal 93 (main's ruling of 2026-11-25: a fetch's batch of let-go changelog and manifest texts sized by what one step
+/// copies, not by the fetch's room; at hg's 57k clone a room's batch held gigabytes of texts at once, the system
+/// allocator keeping 5.25 GB of them after). Do: over `divergent` (every changeset served, so a clone is walked by its
+/// links as a clone of hg's own history is), save every changeset's and manifest's text and let go every object those
+/// rows name; clone through a view whose fetch asks at most `step` bytes of texts a want, `step` twice the longest such
+/// text, walked a step at a time, the tests' store answering from what was saved; and clone again with no step but the
+/// room's. Expect: the same changegroup both times; with the step, every want of texts holding at most `step` bytes, or
+/// one text alone, and more than one want made. Red before: one want of a whole log's texts, as many as the room held.
+#[test]
+fn a_fetchs_wants_of_let_go_texts_hold_a_steps_bytes() {
+  let (imported, mut store) = imported("divergent");
+  let (saved, objects) = log_texts_and_objects(&imported.index, &store);
+  let longest = saved.values().map(Vec::len).max().unwrap() as u64;
+  let step = 2 * longest;
+  let freed: u64 = objects
+    .iter()
+    .map(|object| store.let_go_object(object))
+    .sum();
+  assert!(freed > 0, "the log texts let go");
+  let clone_within = |step: u64| {
+    let view = Indexed::new(
+      &imported.index,
+      &store,
+      state_of(&imported),
+      (step, &mut room()),
+    )
+    .unwrap()
+    .answering_log_texts(saved.clone());
+    let clone = pull::outgoing(&view, b"", b"", &mut room()).unwrap();
+    let mut walk =
+      super::super::getbundle::Walk::begin(&view, &clone, Version::V03, &mut room()).unwrap();
+    let mut out = Vec::new();
+    while walk.step(&view, &mut room(), &mut out).unwrap() {}
+    (out, view.texts_asked())
+  };
+  let (unstepped, whole) = clone_within(UNSTEPPED);
+  let (stepped, asked) = clone_within(step);
+  assert_eq!(stepped, unstepped, "the same changegroup within the step");
+  let total: u64 = saved.values().map(|text| text.len() as u64).sum();
+  println!(
+    "indexed: {} log texts, {total} B, longest {longest} B, step {step} B: wants {asked:?} (the room's {whole:?})",
+    saved.len()
+  );
+  assert!(asked.len() > 1, "more than one want of texts: {asked:?}");
+  assert!(
+    asked
+      .iter()
+      .all(|(texts, bytes)| *bytes <= step || *texts == 1),
+    "every want of texts within {step} B or one text alone: {asked:?}"
+  );
+}
+
+/// Goal 93, C1 (1) P2 (lookup's half). Do: over `hidden-tag` (a visible head whose `.hgtags` tags the root `seen`), save
+/// every changeset's and manifest's text; let go every object those rows name; read the heads' `.hgtags` through a view
+/// whose changeset store answers those logs' texts from what was saved, and look up `seen`. Expect: objects let go; the
+/// first want the rows of every served head's manifest under the manifest log's path, then their texts, then the one
+/// `.hgtags` revision's row and text (one head's manifest names none); `seen` the root, as stock 7.2 resolves it. Red before: refused `tags`, the head's manifest
+/// read from the content store at the read's begin.
+#[test]
+fn a_lookup_reads_a_heads_manifest_let_go_from_the_changeset_store() {
+  use super::super::lookup::{TagsRead, lookup};
+  use crate::render::Want;
+  let (imported, mut store) = imported("hidden-tag");
+  let (saved, objects) = log_texts_and_objects(&imported.index, &store);
+  let let_go: u64 = objects
+    .iter()
+    .map(|object| store.let_go_object(object))
+    .sum();
+  assert!(let_go > 0, "objects let go");
+  let view = Indexed::new(
+    &imported.index,
+    &store,
+    state_of(&imported),
+    (UNSTEPPED, &mut room()),
+  )
+  .unwrap()
+  .answering_log_texts(saved);
+  let mut tags = TagsRead::begin(&view, &mut room()).unwrap();
+  let mut asks = Vec::new();
+  while let Some(want) = tags.wants().cloned() {
+    tags.give(view.stored_now(&want).unwrap());
+    asks.push(want);
+  }
+  let rows_of = |want: &Want| match want {
+    Want::Rows { logs } => logs
+      .iter()
+      .map(|(path, nodes)| (path.clone(), nodes.len()))
+      .collect(),
+    _ => Vec::new(),
+  };
+  assert_eq!(
+    asks.len(),
+    4,
+    "manifest rows, manifest text, .hgtags rows, .hgtags text: {asks:?}"
+  );
+  let heads = super::super::discovery::head_revs(&view, &mut room())
+    .unwrap()
+    .len();
+  assert_eq!(
+    rows_of(&asks[0]),
+    [(crate::push::intake::MANIFEST_PATH.to_vec(), heads)],
+    "every served head's manifest, its text not at hand"
+  );
+  assert_eq!(rows_of(&asks[2]), [(b".hgtags".to_vec(), 1)]);
+  let mut out = Vec::new();
+  lookup(&view, Some(&tags), b"seen", &mut room(), &mut out).unwrap();
+  assert_eq!(
+    String::from_utf8(out).unwrap(),
+    "1 c3daaa7ea5f5d20902f12c53611fefce7e15cefa\n"
+  );
+}
+
+/// A `stream2` part's payload read back (7.2's `consumev2`): each file's source, name and bytes.
+fn stream2_files(mut payload: &[u8]) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
+  let uvarint = |rest: &mut &[u8]| {
+    let (mut value, mut shift) = (0_u64, 0_u32);
+    loop {
+      let (byte, tail) = rest.split_first().unwrap();
+      *rest = tail;
+      value |= u64::from(byte & 0x7f) << shift;
+      if byte & 0x80 == 0 {
+        return usize::try_from(value).unwrap();
+      }
+      shift += 7;
+    }
+  };
+  let mut files = Vec::new();
+  while let Some((source, tail)) = payload.split_first() {
+    payload = tail;
+    let (name_len, size) = (uvarint(&mut payload), uvarint(&mut payload));
+    let (name, tail) = payload.split_at(name_len);
+    let (bytes, tail) = tail.split_at(size);
+    files.push((*source, name.to_vec(), bytes.to_vec()));
+    payload = tail;
+  }
+  files
+}
+
+/// `getbundle`'s answer to `asked`, its store wants answered by `source` between steps, as an edge answers them.
+fn answered_getbundle(
+  view: &Indexed<'_>,
+  asked: &super::super::getbundle::Asked<'_>,
+  source: &mut impl crate::render::StoredSource,
+) -> Result<Vec<u8>, Refusal> {
+  use super::super::getbundle::{Answering, Given};
+  let mut answering = Answering::begin(view, asked, &mut room())?;
+  let mut out = Vec::new();
+  loop {
+    match answering.wants().cloned() {
+      Some(crate::render::Want::Rows { logs }) => {
+        answering.give(Given::Rows(source.rows(&logs).unwrap()));
+      }
+      Some(crate::render::Want::Chunks { places }) => {
+        answering.give(Given::Chunks(source.chunks(&places).unwrap()));
+      }
+      // A stream and a clone of stored deltas read no text whole: a want of one is this stand-in's refusal.
+      Some(crate::render::Want::Texts { .. }) => {
+        return Err(Refusal::Store {
+          what: "a text whole, which this stand-in does not make",
+        });
+      }
+      None => {}
+    }
+    if !answering.step(view, &mut room(), &mut out)? {
+      return Ok(out);
+    }
+  }
+}
+
+/// The `states` repository imported, its secret roots dropped as `keep_secret` says, served as a view.
+fn states_view(keep_secret: bool) -> (Imported, ContentStore, Vec<PhaseHead>) {
+  let (imported, store) = imported("states");
+  let roots: Vec<PhaseHead> = imported
+    .phase_roots
+    .iter()
+    .filter(|root| keep_secret || root.phase != Phase::Secret)
+    .copied()
+    .collect();
+  (imported, store, roots)
+}
+
+/// A client's `getbundle` asking a stream clone (7.2's `_pullbundle2` streaming: `cg=0`, `stream=1`), its bundle2
+/// capabilities `blob`.
+fn stream_asked(bundlecaps: &[u8]) -> super::super::getbundle::Asked<'_> {
+  super::super::getbundle::Asked {
+    bundlecaps,
+    cg: Some(b"0"),
+    stream: Some(b"1"),
+    ..super::super::getbundle::Asked::default()
+  }
+}
+
+/// A `getbundle` capability list: `HG20`, then the bundle2 capability blob `blob`, quoted.
+fn stream_caps(blob: &[u8]) -> Vec<u8> {
+  let mut caps = b"HG20,bundle2=".to_vec();
+  crate::quote::quote(blob, b"", &mut caps);
+  caps
+}
+
+/// Stream clones part 3 (main 01a20182's order of 2026-11-25: w-interop's comparison found 7.2's client falling back to
+/// `stream_out` against slates, where stock serves a `stream2` part). Do: ask `capabilities` over SSH of the `states`
+/// repository with its secret changeset and without it. Expect `bundle2`'s blob to list `stream=v2` only while a stream
+/// is served, beside `streamreqs`.
+#[test]
+fn bundle2_lists_stream_v2_only_while_a_stream_is_served() {
+  for keep_secret in [true, false] {
+    let (imported, store, roots) = states_view(keep_secret);
+    let state = State {
+      roots: &roots,
+      ..state_of(&imported)
+    };
+    let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let _ = super::super::session::serve(
+      &view,
+      b"capabilities\n",
+      &mut room(),
+      &mut stdout,
+      &mut stderr,
+    );
+    let line = stdout.splitn(2, |byte| *byte == b'\n').nth(1).unwrap();
+    let listed = crate::capabilities::decode(line);
+    let quoted = listed.get(b"bundle2").flatten().unwrap();
+    let mut blob = Vec::new();
+    crate::quote::unquote(quoted, &mut blob);
+    let lists_v2 = blob
+      .split(|byte| *byte == b'\n')
+      .any(|cap| cap == b"stream=v2");
+    assert_eq!(lists_v2, !keep_secret, "secret kept: {keep_secret}");
+    assert_eq!(listed.get(b"streamreqs").is_some(), !keep_secret);
+  }
+}
+
+/// Stream clones part 3 (7.2's `addpartbundlestream2`, version `v2`). Do: ask a `getbundle` stream clone of the
+/// `states` repository, its secret root dropped, from a client listing `stream=v2`, the repository publishing and not.
+/// Expect one `STREAM2` part, its mandatory `bytecount`, `filecount` and quoted `requirements` naming what its payload
+/// carries; the payload every non-empty revlog of `render::revlogs` in its order, each from the store (`s`), named by
+/// its store path before encoding, its bytes byte for byte; then, not publishing, `phaseroots` with each draft root
+/// sorted (7.2's `_writeroots`), which its client takes for its phases; no changegroup beside it.
+#[test]
+fn a_stream_clone_over_bundle2_sends_the_rendered_revlogs_as_a_stream2_part() {
+  for publishing in [true, false] {
+    stream2_of_states(publishing);
+  }
+}
+
+/// [`a_stream_clone_over_bundle2_sends_the_rendered_revlogs_as_a_stream2_part`] of a repository `publishing` or not.
+fn stream2_of_states(publishing: bool) {
+  let (imported, store, roots) = states_view(false);
+  let state = State {
+    roots: &roots,
+    publishing,
+    ..state_of(&imported)
+  };
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+  let caps = stream_caps(b"HG20\nbookmarks\nchangegroup=01,02,03\nstream=v2");
+  let answer = answered_getbundle(
+    &view,
+    &stream_asked(&caps),
+    &mut whole_texts(&imported.index, &store),
+  )
+  .unwrap();
+  let bundle = crate::bundle2::Bundle2::decode(&answer, &mut room()).unwrap();
+  let parts: Vec<_> = bundle.top_level().collect();
+  assert_eq!(parts.len(), 1, "the stream alone");
+  let (index, part) = parts[0];
+  assert_eq!(part.kind, b"STREAM2");
+  assert_eq!(part.mandatory_params, 3);
+  let payload = bundle.payload_bytes(index, &mut room()).unwrap();
+  let files = stream2_files(&payload);
+  let mut expected: Vec<(u8, Vec<u8>, Vec<u8>)> =
+    crate::render::revlogs(&imported.index, &store, &mut room())
+      .unwrap()
+      .into_iter()
+      .filter(|(_, bytes)| !bytes.is_empty())
+      .map(|(name, bytes)| (b's', name, bytes))
+      .collect();
+  if !publishing {
+    let mut drafts: Vec<Node> = view.draft_roots().collect();
+    assert!(!drafts.is_empty(), "a draft root to send (non-vacuity)");
+    drafts.sort_unstable();
+    let mut lines = Vec::new();
+    for root in &drafts {
+      lines.extend_from_slice(b"1 ");
+      crate::pushkey::encode_hex(root, &mut lines);
+      lines.push(b'\n');
+    }
+    expected.push((b's', b"phaseroots".to_vec(), lines));
+  }
+  assert_eq!(files, expected, "publishing: {publishing}");
+  assert!(
+    files.iter().any(|(_, name, _)| name == b"00changelog.i"),
+    "the changelog sent (non-vacuity)"
+  );
+  stream2_params_name(part, &files);
+}
+
+/// `part`'s parameters name `files`: their count, their bytes, and the rendered store's requirements, quoted.
+fn stream2_params_name(part: &crate::bundle2::Part<'_>, files: &[(u8, Vec<u8>, Vec<u8>)]) {
+  let bytes: usize = files.iter().map(|(_, _, bytes)| bytes.len()).sum();
+  assert_eq!(
+    part.param(b"filecount"),
+    Some(files.len().to_string().as_bytes())
+  );
+  assert_eq!(part.param(b"bytecount"), Some(bytes.to_string().as_bytes()));
+  assert_eq!(
+    part.param(b"requirements"),
+    Some(&b"generaldelta%2Crevlog-compression-zstd%2Crevlogv1%2Csparserevlog"[..])
+  );
+}
+
+/// Stream clones part 3, hostile asks (7.2's `addpartbundlestream2` aborts). Do: ask a stream clone from a client that
+/// lists no stream version, and one of the `states` repository with its secret changeset. Expect each refused before
+/// anything is written: no common stream version; no stream served.
+#[test]
+fn a_stream_clone_over_bundle2_is_refused_without_a_common_version_or_a_served_stream() {
+  let (imported, store, roots) = states_view(false);
+  let state = State {
+    roots: &roots,
+    ..state_of(&imported)
+  };
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+  let old = stream_caps(b"HG20\nchangegroup=01,02,03");
+  let refused = answered_getbundle(
+    &view,
+    &stream_asked(&old),
+    &mut whole_texts(&imported.index, &store),
+  );
+  assert!(matches!(refused, Err(Refusal::NoCommonExchange { .. })));
+  let (imported, store, roots) = states_view(true);
+  let state = State {
+    roots: &roots,
+    ..state_of(&imported)
+  };
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+  let caps = stream_caps(b"HG20\nchangegroup=01,02,03\nstream=v2");
+  let refused = answered_getbundle(
+    &view,
+    &stream_asked(&caps),
+    &mut whole_texts(&imported.index, &store),
+  );
+  assert!(matches!(refused, Err(Refusal::Store { .. })));
+}
+
+/// A repository of the stock bundle and `count` changesets made over it in a line, each pushed through the intake as a
+/// client's push of one (its manifest kept as the push keeps one: a diff on the manifest before it, A-729): the index.
+fn a_pushed_line(store: &mut ContentStore, count: usize) -> HgIndex {
+  a_pushed_lines(store, (count, 1))
+}
+
+/// A repository of the stock bundle and `lines` lines of `count` changesets each, every line made over the stock tip
+/// (so each line after the first is a branch whose first manifest's parent is not the manifest before it), each changeset
+/// pushed through the intake as a client's push of one: the index.
+fn a_pushed_lines(store: &mut ContentStore, (count, lines): (usize, usize)) -> HgIndex {
+  use crate::push::made::{CHANGEGROUP_VERSION, changegroup};
+  let bundle = crate::bundle2::Bundle2::decode(crate::fixtures::CG03, &mut room()).unwrap();
+  let stock = crate::push::read(&bundle, &mut room())
+    .unwrap()
+    .changegroup()
+    .unwrap()
+    .1
+    .clone();
+  let mut index = taken_whole_into(&mut HgIndex::new(), store, (stock.version, &stock.payload));
+  let stock_tip = index
+    .changeset(store, index.len(store, Log::Changelog) - 1)
+    .unwrap()
+    .node;
+  for line in 0..lines {
+    let mut tip = stock_tip;
+    for at in 0..count {
+      let verified = made_one(&index, store, tip, (line, at));
+      tip = verified.changesets[0].node;
+      let payload = changegroup(&verified, &mut room()).unwrap();
+      index = taken_whole_into(&mut index, store, (CHANGEGROUP_VERSION, &payload));
+    }
+  }
+  index
+}
+
+/// `payload` taken whole into a fork of `index` through the push's intake, its store's asks answered from the fork.
+fn taken_whole_into(
+  index: &mut HgIndex,
+  store: &mut ContentStore,
+  (version, payload): (crate::changegroup::Version, &[u8]),
+) -> HgIndex {
+  use crate::push::intake::{Intake, Stepped};
+  let mut intake = Intake::begin((version, payload), index, store, &mut room()).unwrap();
+  loop {
+    match intake.step(payload, store, &mut room()).unwrap() {
+      Stepped::Store => intake.answer_from_fork(store),
+      Stepped::More => {}
+      _ => break,
+    }
+  }
+  intake.finish().ok().unwrap().0
+}
+
+/// Changeset `at` of line `line`, made over `tip`: one new file of its own.
+fn made_one(
+  index: &HgIndex,
+  store: &ContentStore,
+  tip: Node,
+  (line, at): (usize, usize),
+) -> crate::push::verify::Verified {
+  let path = format!("line{line}/{at:04}.txt");
+  let text = format!("revision {at} of line {line}\n");
+  let authored = crate::push::made::Authored {
+    user: b"Client <c@example.com>",
+    seconds: 1,
+    branch: b"default",
+    message: b"a line",
+  };
+  crate::push::made::made(
+    &crate::push::held::IndexHeld::new(index, store),
+    tip,
+    &[crate::push::made::Change {
+      path: path.as_bytes(),
+      after: Some((text.as_bytes(), crate::manifest::Flag::Regular)),
+      copied_from: None,
+    }],
+    &authored,
+    &mut room(),
+  )
+  .unwrap()
+}
+
+/// Main's churn at fed0b8164 (2026-11-25: a 57k clone's system churn 40.89 GB, 30.7% of it manifests rebuilt whole from
+/// their chains, `object_text` under `revision_text`). Do: push a line of changesets over the stock bundle's repository,
+/// each manifest kept as a diff on the one before; clone it whole (`getbundle`, nothing common). Expect: every manifest
+/// sent as the delta its row keeps on the one sent before it, none rebuilt from its chain (`Lends::rebuilt`), the
+/// changegroup carrying every manifest (non-vacuity: the line's manifests are deltas).
+#[test]
+fn a_clone_sends_each_manifest_kept_as_a_delta_as_that_delta_never_rebuilt() {
+  let mut store = store();
+  let index = a_pushed_line(&mut store, 12);
+  let deltas = (0..index.len(&store, Log::Manifest))
+    .filter(|rev| index.revision(&store, Log::Manifest, *rev).unwrap().base != crate::index::NONE)
+    .count();
+  assert!(
+    deltas >= 12,
+    "the line's manifests kept as deltas: {deltas}"
+  );
+  let state = State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = Indexed::new(&index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+  let caps = stream_caps(b"HG20\nchangegroup=01,02,03");
+  let asked = super::super::getbundle::Asked {
+    bundlecaps: &caps,
+    ..super::super::getbundle::Asked::default()
+  };
+  let answer = answered_getbundle(&view, &asked, &mut whole_texts(&index, &store)).unwrap();
+  assert!(!answer.is_empty());
+  assert_eq!(
+    view.lends().rebuilt,
+    0,
+    "no manifest rebuilt whole: {:?}",
+    view.lends()
+  );
+}
+
+/// A changeset store as it keeps a pushed repository's manifests (stand-in): each manifest's row its text's identity, its
+/// delta's base (the text of the row before it, as the push keeps a manifest, A-729) or none for a whole, and its place,
+/// the stored delta or whole as the index holds it; nothing else.
+struct StoredManifests<'s> {
+  rows: BTreeMap<Node, crate::render::StoredRevision>,
+  places: BTreeMap<[u8; 32], Vec<u8>>,
+  /// Every other log's revisions, whole ([`WholeTexts`]).
+  files: WholeTexts<'s>,
+}
+
+/// A [`StoredManifests`]' manifests: each row by node and each place's bytes.
+type StoredRows = (
+  BTreeMap<Node, crate::render::StoredRevision>,
+  BTreeMap<[u8; 32], Vec<u8>>,
+);
+
+impl StoredManifests<'_> {
+  /// The manifests of `index`, read before their objects are let go.
+  fn rows_of(index: &HgIndex, store: &ContentStore) -> StoredRows {
+    let mut rows = BTreeMap::new();
+    let mut places = BTreeMap::new();
+    for rev in 0..index.len(store, Log::Manifest) {
+      let row = index.revision(store, Log::Manifest, rev).unwrap();
+      let text = index.revision_text(store, Log::Manifest, rev).unwrap();
+      let (base, bytes) = if row.base == crate::index::NONE {
+        (None, text.clone())
+      } else {
+        let base = index.revision_text(store, Log::Manifest, row.base).unwrap();
+        (
+          Some(*blake3::hash(&base).as_bytes()),
+          store.object_bytes(&row.bytes, row.stored).unwrap(),
+        )
+      };
+      let payload = *blake3::hash(&bytes).as_bytes();
+      let len = bytes.len() as u64;
+      places.insert(payload, bytes);
+      rows.insert(
+        row.node,
+        crate::render::StoredRevision {
+          text: *blake3::hash(&text).as_bytes(),
+          base,
+          place: crate::render::StoredPlace {
+            payload,
+            offset: 0,
+            len,
+            chunk: false,
+          },
+        },
+      );
+    }
+    (rows, places)
+  }
+}
+
+impl crate::render::StoredSource for StoredManifests<'_> {
+  fn rows(
+    &mut self,
+    logs: &[(Vec<u8>, Vec<Node>)],
+  ) -> Option<Vec<Vec<Option<crate::render::StoredRevision>>>> {
+    let mut rows = Vec::new();
+    for (path, nodes) in logs {
+      if path.as_slice() == crate::push::intake::MANIFEST_PATH {
+        rows.push(
+          nodes
+            .iter()
+            .map(|node| self.rows.get(node).copied())
+            .collect(),
+        );
+      } else {
+        rows.extend(self.files.rows(&[(path.clone(), nodes.clone())])?);
+      }
+    }
+    Some(rows)
+  }
+
+  fn chunks(&mut self, places: &[crate::render::StoredPlace]) -> Option<Vec<Vec<u8>>> {
+    places
+      .iter()
+      .map(|place| match self.places.get(&place.payload) {
+        Some(bytes) => Some(bytes.clone()),
+        None => self.files.chunks(core::slice::from_ref(place))?.pop(),
+      })
+      .collect()
+  }
+}
+
+/// A [`StoredManifests`]' manifests as a client's generaldelta push keeps them (stock 7.2's packer: each manifest's
+/// delta on its first parent), each made with the server's own manifest diff: what the changeset store keeps of a
+/// pushed branch or merge, whose first parent is not the manifest before it.
+fn rows_on_p1(index: &HgIndex, store: &ContentStore) -> StoredRows {
+  let mut rows = BTreeMap::new();
+  let mut places = BTreeMap::new();
+  for rev in 0..index.len(store, Log::Manifest) {
+    let row = index.revision(store, Log::Manifest, rev).unwrap();
+    let text = index.revision_text(store, Log::Manifest, rev).unwrap();
+    let (base, bytes) = if row.p1 == crate::index::NONE {
+      (None, text.clone())
+    } else {
+      let parent = index.revision_text(store, Log::Manifest, row.p1).unwrap();
+      let diff = crate::push::manifest_row::diff_of(&parent, &text, store.window()).unwrap();
+      (Some(*blake3::hash(&parent).as_bytes()), diff)
+    };
+    let payload = *blake3::hash(&bytes).as_bytes();
+    let len = bytes.len() as u64;
+    places.insert(payload, bytes);
+    rows.insert(
+      row.node,
+      crate::render::StoredRevision {
+        text: *blake3::hash(&text).as_bytes(),
+        base,
+        place: crate::render::StoredPlace {
+          payload,
+          offset: 0,
+          len,
+          chunk: false,
+        },
+      },
+    );
+  }
+  (rows, places)
+}
+
+/// Main's ruling of 2026-11-25 (the rule's exact form: a let-go manifest's stored delta sent where the client holds its
+/// base, sent earlier in the changegroup). Do: push two lines over the stock tip, the second a branch whose first
+/// manifest's first parent is the stock tip's, not the manifest before it; let every manifest go; clone it whole, the
+/// store keeping each manifest as a client's generaldelta push does, a delta on its first parent. Expect: the branch's
+/// first manifest sent as its stored delta on its first parent (`stored_parent_delta`), the rest on the one before,
+/// none made whole (no want of a text); and every manifest the changegroup carries, applied on the base it names, the
+/// repository's text. Red before: the branch's first manifest asked whole of the store.
+#[test]
+fn a_clone_sends_a_let_go_manifest_on_its_first_parent_sent_earlier() {
+  let mut store = store();
+  let index = a_pushed_lines(&mut store, (4, 2));
+  let (answer, saved, paths) = cloned_let_go_on_p1(&index, &mut store);
+  assert!(
+    paths.stored_parent_delta >= 1,
+    "the branch's first manifest on its first parent: {paths:?}"
+  );
+  assert_eq!(paths.stored_fallback, 0, "none made whole: {paths:?}");
+  assert_manifests_carried(&answer, &saved);
+}
+
+/// Do: clone a repository of one changeset pushed by a client, its manifest let go, so the walk's first batch read ahead
+/// is the root alone, whose parents are null. Expect: the clone answered, its manifest sent as the whole the store keeps
+/// and the repository's text. Red before: the root's batch asked an empty log of parents beside its own, the read ahead
+/// took the answer's two logs for one asked as a store that lost a row, and the clone was refused "a manifest revision"
+/// (so were the daemon's edge and ssh clones of more than a request's room, whose first batch held the root alone).
+#[test]
+fn a_clone_whose_first_manifest_batch_is_the_root_alone_sends_it() {
+  let mut store = store();
+  let verified = made_one(&HgIndex::new(), &store, NULL_NODE, (0, 0));
+  let payload = crate::push::made::changegroup(&verified, &mut room()).unwrap();
+  let index = taken_whole_into(
+    &mut HgIndex::new(),
+    &mut store,
+    (crate::push::made::CHANGEGROUP_VERSION, &payload),
+  );
+  assert_eq!(index.len(&store, Log::Manifest), 1, "one manifest");
+  let (answer, saved, paths) = cloned_let_go_on_p1(&index, &mut store);
+  assert_eq!(
+    paths.stored_whole, 1,
+    "the root as its stored whole: {paths:?}"
+  );
+  assert_manifests_carried(&answer, &saved);
+}
+
+/// `index`'s manifests kept as deltas on their first parents ([`rows_on_p1`]) and let go from `store`, then cloned
+/// through the changeset store's stand-in ([`StoredManifests`]): the answer, each manifest's text by node as it was
+/// before, and the ways the manifests went.
+fn cloned_let_go_on_p1(
+  index: &HgIndex,
+  store: &mut ContentStore,
+) -> (
+  Vec<u8>,
+  BTreeMap<Node, Vec<u8>>,
+  super::super::getbundle::ManifestPaths,
+) {
+  let saved: BTreeMap<Node, Vec<u8>> = (0..index.len(store, Log::Manifest))
+    .map(|rev| {
+      let node = index.revision(store, Log::Manifest, rev).unwrap().node;
+      (
+        node,
+        index.revision_text(store, Log::Manifest, rev).unwrap(),
+      )
+    })
+    .collect();
+  let (rows, places) = rows_on_p1(index, store);
+  let objects: Vec<ContentId> = (0..index.len(store, Log::Manifest))
+    .map(|rev| index.revision(store, Log::Manifest, rev).unwrap().bytes)
+    .collect();
+  let freed: u64 = objects
+    .iter()
+    .map(|object| store.let_go_object(object))
+    .sum();
+  assert!(freed > 0, "the manifests let go");
+  let state = State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = Indexed::new(index, store, state, (UNSTEPPED, &mut room())).unwrap();
+  let mut source = StoredManifests {
+    rows,
+    places,
+    files: whole_texts(index, store),
+  };
+  let caps = stream_caps(b"HG20\nchangegroup=01,02,03");
+  let asked = super::super::getbundle::Asked {
+    bundlecaps: &caps,
+    ..super::super::getbundle::Asked::default()
+  };
+  let _ = super::super::getbundle::take_manifest_paths();
+  let answer = answered_getbundle(&view, &asked, &mut source).unwrap();
+  (
+    answer,
+    saved,
+    super::super::getbundle::take_manifest_paths(),
+  )
+}
+
+/// Each revision of `revisions` in `changegroup` made whole, its delta applied to the text of the base it names (one
+/// sent before it, or none), its node checked against its text: by node.
+fn texts_by_base(
+  changegroup: &Changegroup<'_>,
+  revisions: &core::ops::Range<usize>,
+) -> BTreeMap<Node, Vec<u8>> {
+  let mut texts: BTreeMap<Node, Vec<u8>> = BTreeMap::new();
+  for revision in changegroup.group(revisions) {
+    let base = texts.get(&revision.base).cloned().unwrap_or_default();
+    let text = delta::apply(&base, revision.data, &mut room()).unwrap();
+    assert_eq!(
+      node::compute(&revision.p1, &revision.p2, &text),
+      Ok(revision.node)
+    );
+    texts.insert(revision.node, text);
+  }
+  texts
+}
+
+/// Main's ruling of 2026-11-25 (the read-path cut: a clone's let-go manifests sent as the changeset store keeps them,
+/// never made whole; its conditions 1 and 2). Do: push a line of changesets over the stock bundle's repository, each
+/// manifest kept as a diff on the one before; let go every manifest's object; clone it whole (`getbundle`, nothing
+/// common), the store's asks answered as a changeset store keeps the manifests (`StoredManifests`), which makes no text
+/// whole. Expect: all but the first let-go manifest sent as its stored delta on the manifest sent before it, none whole
+/// from a text the store made (no want of a text at all); and every manifest the changegroup carries, each applied on the
+/// base it names, the repository's own text, its node holding. Red before: each let-go manifest asked whole of the store.
+#[test]
+fn a_clone_sends_each_let_go_manifest_as_its_stored_delta_on_the_one_before() {
+  let mut store = store();
+  let index = a_pushed_line(&mut store, 12);
+  let saved: BTreeMap<Node, Vec<u8>> = (0..index.len(&store, Log::Manifest))
+    .map(|rev| {
+      let node = index.revision(&store, Log::Manifest, rev).unwrap().node;
+      (
+        node,
+        index.revision_text(&store, Log::Manifest, rev).unwrap(),
+      )
+    })
+    .collect();
+  let (rows, places) = StoredManifests::rows_of(&index, &store);
+  let objects: Vec<ContentId> = (0..index.len(&store, Log::Manifest))
+    .map(|rev| index.revision(&store, Log::Manifest, rev).unwrap().bytes)
+    .collect();
+  let freed: u64 = objects
+    .iter()
+    .map(|object| store.let_go_object(object))
+    .sum();
+  assert!(freed > 0, "the manifests let go");
+  let state = State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = Indexed::new(&index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+  let mut source = StoredManifests {
+    rows,
+    places,
+    files: whole_texts(&index, &store),
+  };
+  let caps = stream_caps(b"HG20\nchangegroup=01,02,03");
+  let asked = super::super::getbundle::Asked {
+    bundlecaps: &caps,
+    ..super::super::getbundle::Asked::default()
+  };
+  let _ = super::super::getbundle::take_manifest_paths();
+  let answer = answered_getbundle(&view, &asked, &mut source).unwrap();
+  let paths = super::super::getbundle::take_manifest_paths();
+  assert!(
+    paths.stored_delta >= 12,
+    "the line's manifests sent as stored deltas: {paths:?}"
+  );
+  assert_eq!(paths.stored_fallback, 0, "none made whole: {paths:?}");
+  assert_manifests_carried(&answer, &saved);
+}
+
+/// The changegroup in `answer` carries every manifest of `saved`, each made from the base it names its text there.
+fn assert_manifests_carried(answer: &[u8], saved: &BTreeMap<Node, Vec<u8>>) {
+  let bundle = crate::bundle2::Bundle2::decode(answer, &mut room()).unwrap();
+  let (index, part) = bundle
+    .top_level()
+    .find(|(_, part)| part.is(b"changegroup"))
+    .unwrap();
+  let version = Version::from_part_param(part.param(b"version")).unwrap();
+  let payload = bundle.payload_bytes(index, &mut room()).unwrap();
+  let packed = Changegroup::decode(&payload, version, &mut room()).unwrap();
+  let carried = texts_by_base(&packed, &packed.manifests);
+  assert_eq!(carried.len(), saved.len(), "every manifest carried");
+  for (node, text) in saved {
+    assert_eq!(carried.get(node), Some(text), "manifest {node:?}'s text");
+  }
 }

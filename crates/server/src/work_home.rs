@@ -147,11 +147,11 @@ pub(crate) struct SealedWork {
   pub(crate) held: Option<slates_merge::chain_entry::Inputs>,
   /// A merge check's or resolution's ask (A-796), when the rebase is one: what the green's half does beyond a rebase.
   pub(crate) merge: Option<MergeAsk>,
-  /// Whether the work's shard composes the work's increments itself ([`composed`]: a work off its green's shard), so a
-  /// rebase's answer carries the base entries its next composition needs (A-808), even when this one was not composed
-  /// there: a journal that would not compose on the work's shard ([`crate::verbs::lay_ops`]'s `BaseGone`, A-840) is
-  /// composed by the owner this time, and without the entries every later submit asked the owner for the files (3.9 a
-  /// client at 10 hot files in the 1,000-client stand-in).
+  /// Whether the work's shard composes the work's increments itself ([`composed_with`], [`compose_live`]: a work off
+  /// its green's shard), so a rebase's answer carries the base entries its next composition needs (A-808), even when
+  /// this one was not composed there: a journal that would not compose on the work's shard
+  /// ([`crate::verbs::lay_ops`]'s `BaseGone`, A-840) is composed by the owner this time, and without the entries every
+  /// later submit asked the owner for the files (3.9 a client at 10 hot files in the 1,000-client stand-in).
   pub(crate) composes_here: bool,
 }
 
@@ -404,7 +404,11 @@ fn remote_work(state: &ShardState, body: &RequestBody) -> Option<(DbVolumeId, Db
 /// served through it here as any of this node's own greens' are.
 pub(crate) fn green_elsewhere(state: &ShardState, green: DbVolumeId) -> bool {
   let object = slates_db::register::ObjectId(green.bytes);
-  (state.merge.replicas.contains_key(&object) || state.work_home.holding.contains_key(&object))
+  (state
+    .merge
+    .replicas
+    .contains_key(&crate::merge_service::replica_key(object))
+    || state.work_home.holding.contains_key(&object))
     && owned_elsewhere(state, green)
 }
 
@@ -756,6 +760,7 @@ fn compose_live(
   };
   let files_base = Base {
     green: None,
+    green_id: None,
     fetched: state.work_home.fetched.as_ref(),
     version: w.base_version,
     entries: Some(&w.entries),
@@ -1074,6 +1079,7 @@ fn base_missing_for(
     .filter(|(path, base_len)| {
       let known = crate::work_files::Base {
         green: None,
+        green_id: None,
         fetched: None,
         version: base_version,
         entries: Some(&w.entries),
@@ -1142,6 +1148,7 @@ fn composed_with(
   };
   let files_base = Base {
     green: None,
+    green_id: None,
     fetched: state.work_home.fetched.as_ref(),
     version: sealed.base_version,
     entries: state.works.get(&sealed.work).map(|w| &w.entries),
@@ -1207,6 +1214,7 @@ fn sealed_with_edit(
   };
   let base = Base {
     green: None,
+    green_id: None,
     fetched: state.work_home.fetched.as_ref(),
     version: sealed.base_version,
     entries: state.works.get(&sealed.work).map(|w| &w.entries),
@@ -2280,13 +2288,16 @@ fn computed_request(
   let Some(replica) = state
     .merge
     .replicas
-    .get(&slates_db::register::ObjectId(green.bytes))
+    .lend(&crate::merge_service::replica_key(
+      slates_db::register::ObjectId(green.bytes),
+    ))
   else {
     state.count(REPLICA_BEHIND, 1);
     return Err(Box::new(behind));
   };
   let compute_start = slates_machine::clock::monotonic_ns();
   let computed = replica.compute(&inc);
+  drop(replica);
   let compute_ns = slates_machine::clock::monotonic_ns().saturating_sub(compute_start);
   crate::merge_service::count_phase(state, SUBMIT_COMPUTE, compute_ns);
   let computed = match computed {
@@ -2318,7 +2329,9 @@ fn computed_request(
   let next = state
     .merge
     .replicas
-    .get(&slates_db::register::ObjectId(green.bytes))
+    .lend(&crate::merge_service::replica_key(
+      slates_db::register::ObjectId(green.bytes),
+    ))
     .map_or(0, |replica| replica.head().saturating_add(1));
   let identity = crate::merge_service::hold_composed_inputs(state, green, &increment, next)
     .map_err(|refusal| Box::new(crate::verbs::refused(refusal)))?;
@@ -2383,7 +2396,7 @@ fn hold_until_replica(
   if state
     .merge
     .replicas
-    .get(&object)
+    .lend(&crate::merge_service::replica_key(object))
     .is_some_and(|replica| replica.head() >= *version)
   {
     return false;
@@ -2420,8 +2433,8 @@ pub(crate) fn replica_reached(state: &mut ShardState, object: slates_db::registe
   let Some(head) = state
     .merge
     .replicas
-    .get(&object)
-    .map(slates_merge::engine::Green::head)
+    .lend(&crate::merge_service::replica_key(object))
+    .map(|replica| replica.head())
   else {
     return;
   };
@@ -2478,7 +2491,10 @@ pub(crate) fn holder_replay(
   shard: u16,
 ) -> HolderReplay {
   let object = slates_db::register::ObjectId(green.bytes);
-  if !state.merge.replicas.contains_key(&object)
+  if !state
+    .merge
+    .replicas
+    .contains_key(&crate::merge_service::replica_key(object))
     && !matches!(
       crate::merge_origin::rebuild_replica(state, object),
       crate::merge_origin::Rebuild::Installed(_)
@@ -2495,7 +2511,16 @@ pub(crate) fn holder_replay(
   }
   state.count(REPLAYED_ON_REPLICA, 1);
   HolderReplay::Replayed(
-    crate::work_log::replay(state.merge.replicas.get(&object), created_at, entries).ok(),
+    crate::work_log::replay(
+      state
+        .merge
+        .replicas
+        .lend(&crate::merge_service::replica_key(object))
+        .as_deref(),
+      created_at,
+      entries,
+    )
+    .ok(),
   )
 }
 
@@ -2877,7 +2902,9 @@ fn answer_ask(state: &mut ShardState, item: AskItem) -> Outcome {
     let holds = state
       .merge
       .replicas
-      .get(&slates_db::register::ObjectId(green.bytes))
+      .lend(&crate::merge_service::replica_key(
+        slates_db::register::ObjectId(green.bytes),
+      ))
       .is_some_and(|replica| replica.head() >= version);
     if !holds {
       state.count(REPLICA_BEHIND, 1);

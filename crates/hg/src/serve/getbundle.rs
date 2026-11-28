@@ -2,7 +2,10 @@
 //! `exchange.getbundlechunks` writes for a client's arguments, assembled through this crate's codecs over a [`Store`],
 //! the served view with the revisions it names.
 //!
-//! **The parts**, in 7.2's order (`getbundle2partsorder`), each only where asked: `CHANGEGROUP` (the highest version
+//! **The parts**, in 7.2's order (`getbundle2partsorder`), each only where asked: `STREAM2` (a stream clone, `stream=1`:
+//! the repository's revlogs as their files, [`crate::render::Streaming`] framed as 7.2's `generatev2` frames them, its
+//! counts and requirements its mandatory parameters, then a non-publishing repository's `phaseroots`; no changegroup
+//! beside it, as 7.2's client asks `cg=0` with it), `CHANGEGROUP` (the highest version
 //! the client's bundle2 capabilities list among `02` and `03`, its `version` mandatory and `nbchanges` advisory; none
 //! when nothing is missing, or when the client named no bundle2 capability at all), `BOOKMARKS` (`listbinbookmarks`;
 //! none when there are none), a `LISTKEYS` part for each namespace asked, `OBSMARKERS` (the markers relevant to the
@@ -40,6 +43,14 @@
 //! a one-changeset pull of Mercurial's history took 4.2 s here that way (goal 93 perf), so slates takes the slow path,
 //! which may resend a manifest the client holds (an empty changeset's, reused), which its `addgroup` drops.
 //!
+//! **Manifests let go** (main's ruling of 2026-11-25: a 57k clone made every let-go manifest whole on the store's
+//! owner, 79% of its store wait at hg-src's r4000, then gathered, encoded and copied it whole). A manifest the content
+//! store no longer holds is read as the changeset store keeps it, a batch of rows and of stored deltas or wholes ahead
+//! of its steps, as a file revision is: sent as its stored delta where that rests on the manifest sent just before it in
+//! this changegroup (versions 02 and 03 name each delta's base, and the client holds what was sent before; 01 is never
+//! served), its stored whole against the null base, and whole from a text the store makes only where its delta rests on
+//! another (a merge's, the client's own base). Counted a manifest at a time ([`ManifestPaths`]).
+//!
 //! **Texts lent** (A-680). The store lends each text in place where it holds it in one piece and copies it otherwise,
 //! the copy charged to the request's admission before it is made ([`Store`]). Each missing changeset's text is lent
 //! once and kept in its entry, whose list of paths the files are read from; each manifest is lent once, checked whole,
@@ -62,8 +73,8 @@ use crate::obsmarkers::{self, Format};
 use crate::out::{Measure, Out};
 use crate::read::to_u64;
 use crate::{
-  Admission, NULL_NODE, Node, PastAdmission, bookmarks, changeset, delta, manifest, phases,
-  pushkey, quote,
+  Admission, NODE_LEN, NULL_NODE, Node, PastAdmission, bookmarks, changeset, delta, manifest,
+  phases, pushkey, quote,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,6 +88,13 @@ pub trait Store: Repository {
   /// step, so no step decides or holds more however long the history (goal 93: a clone's file section asked the whole
   /// history's rows in one batch and decided them in one 2 s step, CI 45117277400).
   fn rows_a_step(&self) -> u64;
+
+  /// Derived: the most bytes of texts one want of a fetch asks the changeset store to make and copy at once, one text at
+  /// least: the step's copy budget (the daemon's `copy_slice_bytes`, the machine's measured memcpy rate over the copy
+  /// share of its step quantum), so the store's owner copies no more for one request, a text past it in slices, and the
+  /// walk holds no more texts a batch however long the history (goal 93, main's ruling of 2026-11-25: a batch sized by
+  /// the fetch's room held gigabytes of hg's 57k clone's texts at once).
+  fn text_bytes_a_step(&self) -> u64;
 
   /// A changeset's text; `None` past the view, or where the store does not hold it whole.
   fn changeset_text(
@@ -96,12 +114,6 @@ pub trait Store: Repository {
   /// A-767 C1: a fetch sends each file revision as the changeset store keeps it, so the served view reads no file's
   /// whole text); none where the log lacks it.
   fn file_entry(&self, path: &[u8], node: &Node) -> Option<FileEntry>;
-
-  /// The manifest revision whose node is `node` as its log's row holds it, with no text read
-  /// (goal 93 C1 (1): manifest texts let go to the changeset store); `None` by default.
-  fn manifest_entry(&self, _node: &Node) -> Option<FileEntry> {
-    None
-  }
 
   /// What a whole answer, which cannot wait between its steps, reads of the changeset store where its walk asks it
   /// ([`crate::render::Want`]), at once; none where the store answers only between steps, as the daemon's does (its
@@ -133,6 +145,21 @@ pub trait Store: Repository {
 
   /// Whether the manifest log holds `node` (A-745: a changeset sent is held to name a manifest the log holds).
   fn holds_manifest(&self, node: &Node) -> bool;
+
+  /// The length of the text of `log`'s revision `node` where the log holds its row, its text at hand or not (goal 93,
+  /// C1 (1): the changelog's and the manifests' texts let go once landed): what a fetch asks the changeset store for
+  /// ([`LogTexts`]) where [`Store::changeset_text`] or [`Store::manifest`] finds no text. None where the log holds no
+  /// such row, and by default.
+  fn log_text_len(&self, _log: WholeLog, _node: &Node) -> Option<u64> {
+    None
+  }
+
+  /// The manifest revision of `node` as its log's row holds it, with no text read ([`FileEntry`]: its position, its
+  /// parents, its link and its flags): what a manifest whose text the changeset store gave back is sent with. None where
+  /// the log lacks it, and by default.
+  fn manifest_entry(&self, _node: &Node) -> Option<FileEntry> {
+    None
+  }
 
   /// Whether the view serves every changeset its changelog holds (A-745): then every link names a served changeset,
   /// and a fetch that leaves none neither sent nor held is walked by its links.
@@ -179,6 +206,231 @@ pub enum Given {
   TextsPast,
 }
 
+/// The changelog or the manifest log, whose texts a fetch reads whole ([`Store::log_text_len`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeLog {
+  /// The changelog.
+  Changelog,
+  /// The manifest log.
+  Manifest,
+}
+
+impl WholeLog {
+  /// The path the changeset store keeps this log's texts under ([`crate::push::intake::CHANGELOG_PATH`],
+  /// [`crate::push::intake::MANIFEST_PATH`]).
+  fn path(self) -> &'static [u8] {
+    match self {
+      WholeLog::Changelog => crate::push::intake::CHANGELOG_PATH,
+      WholeLog::Manifest => crate::push::intake::MANIFEST_PATH,
+    }
+  }
+
+  /// The refusal of a fetch whose store holds no row of this log's revision.
+  fn missing(self) -> Refusal {
+    match self {
+      WholeLog::Changelog => no_changeset_text(),
+      WholeLog::Manifest => no_manifest(),
+    }
+  }
+}
+
+/// The changelog's and the manifests' texts a fetch's steps found not at hand (goal 93, C1 (1): those logs' texts off
+/// the content store once landed, main's ruling of 2026-11-23 20:53), read from the changeset store as a file revision
+/// is: the unit asks the text's row under its log's path, then the text, and is taken again once given, the text it was
+/// given read in place of the store's. What it holds is the texts given since the last unit taken whole, two at most (a
+/// pull's changeset and its manifest), each charged to the step that reads it; a revision the store keeps no row of is
+/// refused at the step after.
+#[derive(Debug, Default)]
+struct LogTexts {
+  /// What the next step asks of the store.
+  want: Option<crate::render::Want>,
+  /// The revision asked and its text's length.
+  asked: Option<(Node, u64)>,
+  /// The texts given since the last unit taken whole, each with its node.
+  given: Vec<(Node, Vec<u8>)>,
+  /// A revision the store keeps no row or text of: refused at the next step.
+  unkept: bool,
+  /// The texts asked, for the walk's life: the non-vacuity counter.
+  asked_count: u64,
+  /// A batch asked ([`LogTexts::ask_batch`]): each revision asked with its text's length, the first the one its unit
+  /// waits for; the texts it asks, once its rows are given, in its revisions' order.
+  batch_asked: Vec<(Node, u64)>,
+  /// The texts a batch was given, each taken by its node as its unit is written ([`LogTexts::take`]): at most the room
+  /// the walk had when it asked them, and let go when the next batch is asked.
+  batch: Vec<(Node, Vec<u8>)>,
+}
+
+impl LogTexts {
+  /// The text given for `node`, if any.
+  fn given(&self, node: &Node) -> Option<&[u8]> {
+    self
+      .given
+      .iter()
+      .find(|(given, _)| given == node)
+      .map(|(_, text)| text.as_slice())
+  }
+
+  /// Asks the changeset store for the text of `log`'s revision `node`: its row under the log's path first. Refused
+  /// where the store gave nothing for the last one asked, or the log holds no row of this one.
+  fn ask(&mut self, store: &impl Store, log: WholeLog, node: Node) -> Result<(), Refusal> {
+    if core::mem::take(&mut self.unkept) {
+      return Err(Refusal::Store {
+        what: "a changelog or manifest text the changeset store keeps no row of",
+      });
+    }
+    let len = store
+      .log_text_len(log, &node)
+      .ok_or_else(|| log.missing())?;
+    self.asked = Some((node, len));
+    self.want = Some(crate::render::Want::Rows {
+      logs: vec![(log.path().to_vec(), vec![node])],
+    });
+    self.asked_count = self.asked_count.saturating_add(1);
+    Ok(())
+  }
+
+  /// Asks the changeset store for the texts of `nodes` of `log` in one want of rows and one of texts (goal 93: a clone
+  /// after P5 asked a row and a text a revision, two store asks a changeset and two a manifest, each a scan of the log's
+  /// rows; main's interop bench: hg's 57k clone past 13.5 minutes). The first is the one its unit waits for; the rest
+  /// are the units' after it, as many as `most` bytes hold beside it: the least of the walk's room and a step's bytes
+  /// ([`Store::text_bytes_a_step`]), so a batch is what one step copies, never the room's gigabytes (goal 93, main's
+  /// ruling of 2026-11-25). What the last batch was given and its units did not
+  /// take is let go. Refused where the store gave nothing for the last one asked, or the log holds no row of the first.
+  fn ask_batch(
+    &mut self,
+    store: &impl Store,
+    log: WholeLog,
+    (nodes, most): (&mut dyn Iterator<Item = Node>, u64),
+  ) -> Result<(), Refusal> {
+    if core::mem::take(&mut self.unkept) {
+      return Err(Refusal::Store {
+        what: "a changelog or manifest text the changeset store keeps no row of",
+      });
+    }
+    self.batch.clear();
+    self.batch_asked.clear();
+    let mut held = 0u64;
+    for node in nodes {
+      let Some(len) = store.log_text_len(log, &node) else {
+        if self.batch_asked.is_empty() {
+          return Err(log.missing());
+        }
+        continue;
+      };
+      if !self.batch_asked.is_empty() && held.saturating_add(len) > most {
+        break;
+      }
+      held = held.saturating_add(len);
+      self.batch_asked.push((node, len));
+    }
+    let Some(first) = self.batch_asked.first().copied() else {
+      return Err(log.missing());
+    };
+    self.asked = Some((first.0, held));
+    self.want = Some(crate::render::Want::Rows {
+      logs: vec![(
+        log.path().to_vec(),
+        self.batch_asked.iter().map(|(node, _)| *node).collect(),
+      )],
+    });
+    self.asked_count = self
+      .asked_count
+      .saturating_add(to_u64(self.batch_asked.len()));
+    Ok(())
+  }
+
+  /// The text of `node` a batch was given, taken; else one given for its unit.
+  fn take(&mut self, node: &Node) -> Option<Vec<u8>> {
+    if let Some(at) = self.batch.iter().position(|(given, _)| given == node) {
+      return Some(self.batch.swap_remove(at).1);
+    }
+    let at = self.given.iter().position(|(given, _)| given == node)?;
+    Some(self.given.swap_remove(at).1)
+  }
+
+  /// The changeset store's answer to a batch ([`LogTexts::ask_batch`]): its rows ask their texts, those of revisions
+  /// the store keeps no row of left out (the first's absence marks it unkept); its texts are kept for their units.
+  fn give_batch(&mut self, given: Given) {
+    self.want = None;
+    match given {
+      Given::Rows(rows) => {
+        let rows: Vec<Option<crate::render::StoredRevision>> =
+          rows.into_iter().next().unwrap_or_default();
+        let mut kept = Vec::new();
+        let mut texts = Vec::new();
+        for (row, asked) in rows.into_iter().zip(self.batch_asked.iter()) {
+          if let Some(row) = row {
+            texts.push(row.text);
+            kept.push(*asked);
+          }
+        }
+        if kept.first().map(|(node, _)| *node) != self.asked.map(|(node, _)| node) {
+          self.unkept = true;
+          self.batch_asked.clear();
+          return;
+        }
+        let most = kept
+          .iter()
+          .fold(0u64, |most, (_, len)| most.saturating_add(*len));
+        self.batch_asked = kept;
+        self.want = Some(crate::render::Want::Texts { texts, most });
+      }
+      Given::Texts(texts) => {
+        self.asked = None;
+        if texts.len() != self.batch_asked.len() {
+          self.unkept = true;
+        } else {
+          self
+            .batch
+            .extend(self.batch_asked.drain(..).map(|(node, _)| node).zip(texts));
+        }
+        self.batch_asked.clear();
+      }
+      Given::Chunks(_) | Given::TextsPast => {
+        self.unkept = true;
+        self.batch_asked.clear();
+      }
+    }
+  }
+
+  /// The changeset store's answer: a row asks its text, within the length its log's row names; a text is kept for the
+  /// unit taken again; anything else marks the revision unkept.
+  fn give(&mut self, given: Given) {
+    if !self.batch_asked.is_empty() {
+      return self.give_batch(given);
+    }
+    self.want = None;
+    match given {
+      Given::Rows(rows) => {
+        let row = rows
+          .into_iter()
+          .next()
+          .and_then(|log| log.into_iter().next())
+          .flatten();
+        match (row, self.asked) {
+          (Some(row), Some((_, len))) => {
+            self.want = Some(crate::render::Want::Texts {
+              texts: vec![row.text],
+              most: len,
+            });
+          }
+          _ => self.unkept = true,
+        }
+      }
+      Given::Texts(texts) => match (texts.into_iter().next(), self.asked.take()) {
+        (Some(text), Some((node, _))) => self.given.push((node, text)),
+        _ => self.unkept = true,
+      },
+      Given::Chunks(_) | Given::TextsPast => self.unkept = true,
+    }
+  }
+
+  /// The unit is taken whole: the texts given for it go.
+  fn done(&mut self) {
+    self.given.clear();
+  }
+}
+
 /// A manifest revision as the store keeps it, a delta ([`Store::manifest_delta`]): its base's position in the log, its
 /// parents' nodes, its flags and the delta's bytes.
 pub type StoredDelta<'s> = (u64, [Node; 2], u16, Cow<'s, [u8]>);
@@ -221,8 +473,6 @@ pub struct Asked<'a> {
   pub bundlecaps: &'a [u8],
   /// Whether to send the changegroup (sent unless `0`).
   pub cg: Option<&'a [u8]>,
-  /// Whether to send a `STREAM2` streaming-clone part (`stream=1`, Mercurial 7.2 `getbundle`).
-  pub stream: Option<&'a [u8]>,
   /// Whether to send the phase heads.
   pub phases: Option<&'a [u8]>,
   /// Whether to send the bookmarks.
@@ -231,6 +481,8 @@ pub struct Asked<'a> {
   pub obsmarkers: Option<&'a [u8]>,
   /// The pushkey namespaces to list, every comma-separated item one, an empty one too (7.2's `csv`).
   pub listkeys: Option<&'a [u8]>,
+  /// Whether to send the repository's files as a stream clone (a `stream2` part; not unless true).
+  pub stream: Option<&'a [u8]>,
 }
 
 /// Format: the bundle capability that carries the bundle2 ones (`bundle2=<quoted blob>`).
@@ -238,6 +490,21 @@ const BUNDLE2_CAPABILITY: &[u8] = b"bundle2=";
 
 /// Format: what a bundle capability starts with when the client asks for a bundle2 answer (`bundle2requested`).
 const BUNDLE2_REQUESTED: &[u8] = b"HG2";
+
+/// Format: the bundle2 capability naming the stream clone versions a side reads (7.2's `stream`).
+pub(crate) const STREAM: &[u8] = b"stream";
+
+/// Format: the stream clone version served (7.2's `v2`, a `stream2` part).
+pub(crate) const STREAM_VERSION: &[u8] = b"v2";
+
+/// Format: a stream clone's part type, as mandatory parts are written: upper-case.
+const STREAM2: &[u8] = b"STREAM2";
+
+/// Format: the store file of a non-publishing repository's phase roots, as a stream names it.
+const PHASEROOTS: &[u8] = b"phaseroots";
+
+/// Format: a draft root's line before its node (`phases.draft`'s number and a space).
+const DRAFT_ROOT: &[u8] = b"1 ";
 
 /// Format: the changegroup versions served, oldest first (§4.17.3 "Changegroup versions").
 const SERVED_VERSIONS: [&[u8]; 2] = [b"02", b"03"];
@@ -288,36 +555,34 @@ pub fn getbundle(
   Ok(())
 }
 
-/// A `getbundle`'s answer made a slice at a time (A-745; §4.17.1 "A fetch's answer"): what [`getbundle`] writes whole,
-/// cut into steps its owner advances, each lent the served view anew and charged to the room it is given. A step writes
-/// the stream's head and the changegroup part's header, or one unit of the changegroup (a revision, a group's end) as
-/// one payload chunk, or the parts after it and the stream's end. What the answer holds across steps is the parts after
-/// the changegroup (made when it begins: bookmarks, `listkeys`, markers, phase heads), the missing changesets as ranges
-/// ([`pull::Ranges`]) and its place in the changegroup ([`Walk`]); never a revision's text past its step.
-/// A `STREAM2` bundle2 part being streamed inside [`Answering`]: counts files and bytes across
-/// turns via [`crate::render::Streaming`], writes the `HG20` stream head and `STREAM2` part header
-/// once counts are known, then emits payload chunks until done.
+/// A `stream2` bundle2 clone's streaming state inside [`Answering`]: the revlog streamer, optional
+/// `phaseroots` payload for non-publishing repositories, and a reusable staging buffer so payload
+/// steps emit window-sized bundle2 chunks instead of one chunk per revlog revision.
 #[derive(Debug)]
-struct Stream2State {
-  /// The revlog + extra store files streamer in `WireFormat::V2`.
-  streaming: Box<crate::render::Streaming>,
-  /// Whether the `HG20` stream head and `STREAM2` part header have been emitted.
-  head_written: bool,
-  /// Reusable chunk staging buffer so `step_stream2` batches up to one content window per bundle2
-  /// payload chunk instead of allocating a `Vec` and 4-byte chunk header per revlog revision.
+struct Streamed {
+  /// A stream clone's files ([`crate::render::Streaming`] framed as a `stream2` part's payload), while they are sent.
+  streaming: crate::render::Streaming,
+  /// A stream clone's `phaseroots`, sent after its revlogs where the repository is not publishing.
+  phaseroots: Option<Vec<u8>>,
+  /// Reusable chunk staging buffer so [`streamed_payload`] batches up to one content window per
+  /// bundle2 payload chunk instead of allocating a `Vec` and 4-byte chunk header per revlog revision.
   scratch: Vec<u8>,
 }
 
 /// A `getbundle`'s answer made a slice at a time (A-745; §4.17.1 "A fetch's answer"): what [`getbundle`] writes whole,
 /// cut into steps its owner advances, each lent the served view anew and charged to the room it is given. A step writes
-/// the stream's head and the changegroup or `STREAM2` part's header, or one unit of the stream as one payload chunk, or
-/// the parts after it and the stream's end.
+/// the stream's head and the changegroup or `stream2` part's header, or one unit of the changegroup (a revision, a
+/// group's end) or a window-batched slice of a `stream2` payload as one payload chunk, or the parts after it and the
+/// stream's end. What the answer holds across steps is the parts after the changegroup (made when it begins: bookmarks,
+/// `listkeys`, markers, phase heads), the missing changesets as ranges ([`pull::Ranges`]) and its place in the
+/// changegroup ([`Walk`]); never a revision's text past its step.
 #[derive(Debug)]
 pub struct Answering {
-  /// The stream's head and the changegroup part's header, until the first step writes them.
+  /// The stream's head and the changegroup part's header, until the first step writes them; a stream clone's
+  /// `stream2` part's header follows its head once its files are counted.
   head: Option<Vec<u8>>,
-  /// A `STREAM2` part streamed first when `stream=1` was asked.
-  stream2: Option<Stream2State>,
+  /// A stream clone (`stream=1`, `stream2` part), while it is counted and sent.
+  stream: Option<Box<Streamed>>,
   /// The changegroup, while one is sent.
   walk: Option<Walk>,
   /// The parts after the changegroup and the stream's end, until the last step writes them.
@@ -325,26 +590,33 @@ pub struct Answering {
 }
 
 impl Answering {
-  /// Whether this answer is streaming a `STREAM2` bundle2 clone (`stream=1`).
+  /// Whether this answer is streaming a `stream2` bundle2 clone (`stream=1`): HTTP sends `stream2`
+  /// payloads uncompressed so pre-compressed zstd revlog chunks are never double-compressed.
   pub fn is_stream2(&self) -> bool {
-    self.stream2.is_some()
+    self.stream.is_some()
   }
 
-  /// What the answer's next step asks of the changeset store, if anything (a `STREAM2` part or
+  /// What the answer's next step asks of the changeset store, if anything (a `stream2` part or
   /// a changegroup's file section, [`Walk`]).
   pub fn wants(&self) -> Option<&crate::render::Want> {
-    if let Some(stream2) = &self.stream2 {
-      return stream2.streaming.wants();
+    if let Some(stream) = &self.stream {
+      return stream.streaming.wants();
     }
     self.walk.as_ref()?.wants()
   }
 
+  /// Whether [`Answering::wants`] reads a changeset's or a manifest's text whole ([`Walk::reads_logs`]).
+  pub fn reads_logs(&self) -> bool {
+    self.walk.as_ref().is_some_and(Walk::reads_logs)
+  }
+
   /// The changeset store's answer to [`Answering::wants`].
   pub fn give(&mut self, given: Given) {
-    if let Some(stream2) = &mut self.stream2 {
+    if let Some(stream) = &mut self.stream {
       match given {
-        Given::Rows(rows) => stream2.streaming.give_rows(rows),
-        Given::Chunks(chunks) => stream2.streaming.give_chunks(chunks),
+        Given::Rows(rows) => stream.streaming.give_rows(rows),
+        Given::Chunks(chunks) => stream.streaming.give_chunks(chunks),
+        // A stream reads no changeset's or manifest's text whole.
         Given::Texts(_) | Given::TextsPast => {}
       }
       return;
@@ -363,9 +635,20 @@ impl Answering {
   ) -> Result<Answering, Refusal> {
     let mut unquoted = Vec::new();
     let caps = bundle2_capabilities(asked.bundlecaps, admission, &mut unquoted)?;
-    let stream2 = stream2_state(store, asked.stream, &caps, admission)?;
     let outgoing = pull::outgoing(store, asked.heads, asked.common, admission)?;
-    let changegroup = changegroup_part(&outgoing, asked.cg, &caps)?;
+    let stream = match stream_asked(store, asked.stream, &caps)? {
+      Some(streaming) => Some(Box::new(Streamed {
+        streaming,
+        phaseroots: stream_phaseroots(store, admission)?,
+        scratch: Vec::new(),
+      })),
+      None => None,
+    };
+    // A stream clone carries every changeset; 7.2's client asks it with `cg=0`, and none is sent beside it.
+    let changegroup = match stream {
+      Some(_) => None,
+      None => changegroup_part(&outgoing, asked.cg, &caps)?,
+    };
     let mut parts = Vec::new();
     if flag(asked.bookmarks, false) {
       parts.extend(bookmarks_part(store, &caps, admission)?);
@@ -377,18 +660,17 @@ impl Answering {
     if flag(asked.phases, false) {
       parts.push(phases_part(store, &outgoing.heads, &caps, admission)?);
     }
-    let cg_id = u32::from(stream2.is_some());
     let mut head = Vec::new();
-    if stream2.is_none() {
-      crate::bundle2::put_stream_head(&mut head);
-    }
+    crate::bundle2::put_stream_head(&mut head);
     let first = match &changegroup {
       Some(built) => {
-        let header = built_part(built, cg_id);
+        let header = built_part(built, 0);
         crate::bundle2::put_part_header(&header, &mut head).map_err(|_| unencodable("a part"))?;
-        cg_id.saturating_add(1)
+        1
       }
-      None => cg_id,
+      // The `stream2` part's header, written once its files are counted (its parameters name them).
+      None if stream.is_some() => 1,
+      None => 0,
     };
     let tail = frame_after(&parts, first, admission)?;
     admission.charge(to_u64(head.len()))?;
@@ -402,8 +684,8 @@ impl Answering {
       None => None,
     };
     Ok(Answering {
-      head: (!head.is_empty()).then_some(head),
-      stream2,
+      head: Some(head),
+      stream,
       walk,
       tail: Some(tail),
     })
@@ -417,8 +699,13 @@ impl Answering {
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
-    if self.stream2.is_some() {
-      return self.step_stream2(store, room, out);
+    if let Some(stream) = &mut self.stream {
+      return streamed_step(stream, &mut self.head, store, room, out).map(|more| {
+        if !more {
+          self.stream = None;
+        }
+        true
+      });
     }
     if let Some(head) = self.head.take() {
       out.extend_from_slice(&head);
@@ -441,168 +728,302 @@ impl Answering {
     }
     Ok(false)
   }
+}
 
-  /// Advances a `STREAM2` part one step: counts files and bytes, writes the `HG20` head and
-  /// `STREAM2` part header once counted, then streams payload chunks until the part closes.
-  fn step_stream2(
-    &mut self,
-    store: &impl Store,
-    room: &mut Admission,
-    out: &mut Vec<u8>,
-  ) -> Result<bool, Refusal> {
-    let Some(stream2) = &mut self.stream2 else {
-      return Ok(true);
-    };
-    let (index, content) = store.revlogs().ok_or(Refusal::Store { what: "a revlog" })?;
-    if !stream2.head_written {
-      let mut budget = crate::render::rows_a_step(content);
-      while !stream2.streaming.at_head() {
-        stream2
-          .streaming
-          .step(index, content, room, out)
-          .map_err(super::stream::revlog_refused)?;
-        if stream2.streaming.wants().is_some() {
-          return Ok(true);
-        }
-        budget = budget.saturating_sub(1);
-        if budget == 0 {
-          return Ok(true);
-        }
-      }
-      if stream2.streaming.is_not_served() {
-        return Err(Refusal::Store { what: "a revlog" });
-      }
-      let (filecount, bytecount) = stream2.streaming.counts();
-      write_stream2_head(filecount, bytecount, room, out)?;
-      stream2.head_written = true;
-      stream2.scratch.clear();
-      let more = stream2
-        .streaming
-        .step(index, content, room, &mut stream2.scratch)
-        .map_err(super::stream::revlog_refused)?;
-      if !more {
-        crate::bundle2::put_payload_chunk(out, &[]).map_err(|_| unencodable("a chunk"))?;
-        self.stream2 = None;
-        return Ok(true);
-      }
-      if stream2.streaming.wants().is_some() {
-        return Ok(true);
-      }
+/// A stream clone's step (7.2's `addpartbundlestream2`, version `v2`): while its files are counted, advances up to a
+/// window's worth of rows a step without writing; then writes the stream's head and `stream2` part header; then batches
+/// up to a content window of file entries into one payload chunk a step; then writes `phaseroots` and the part's end.
+/// Whether it has more to write. A store that keeps no row of a revision the stream must send is refused before
+/// anything is written (7.2 serves no stream of a store it cannot read; `stream_out` answers `1`).
+fn streamed_step(
+  stream: &mut Streamed,
+  head: &mut Option<Vec<u8>>,
+  store: &impl Store,
+  room: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<bool, Refusal> {
+  let logs = store.revlogs().ok_or(Refusal::Store { what: "a revlog" })?;
+  if let Some(written) = head.as_mut() {
+    if streamed_head(stream, written, logs, room, out)? {
+      *head = None;
     }
-    stream2.scratch.clear();
-    let target = content.window().max(1);
-    let mut more = true;
-    while stream2.scratch.len() < target {
-      match stream2
-        .streaming
-        .step(index, content, room, &mut stream2.scratch)
-      {
-        Ok(next) => {
-          more = next;
-          if !more || stream2.streaming.wants().is_some() {
-            break;
-          }
-        }
-        Err(crate::render::Refused::Past(_)) if !stream2.scratch.is_empty() => {
-          break;
-        }
-        Err(refused) => return Err(super::stream::revlog_refused(refused)),
-      }
+    return Ok(true);
+  }
+  streamed_payload(stream, logs, room, out)
+}
+
+/// Advances counting up to [`crate::render::rows_a_step`] steps per turn, and once counted writes `HG20` and the
+/// `stream2` part header (returning `Ok(true)` when the header has been written).
+fn streamed_head(
+  stream: &mut Streamed,
+  written: &mut Vec<u8>,
+  (index, content): (&crate::index::HgIndex, &slates_vcs::ContentStore),
+  room: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<bool, Refusal> {
+  let mut budget = crate::render::rows_a_step(content);
+  while matches!(stream.streaming.counted(), crate::render::Counted::Counting) {
+    let mut nothing = Vec::new();
+    stream
+      .streaming
+      .step(index, content, room, &mut nothing)
+      .map_err(super::stream::revlog_refused)?;
+    if stream.streaming.wants().is_some() {
+      return Ok(false);
     }
-    if !stream2.scratch.is_empty() {
-      crate::bundle2::put_payload_chunk(out, &stream2.scratch)
-        .map_err(|_| unencodable("a chunk"))?;
+    budget = budget.saturating_sub(1);
+    if budget == 0 {
+      return Ok(false);
     }
-    if !more {
-      crate::bundle2::put_payload_chunk(out, &[]).map_err(|_| unencodable("a chunk"))?;
-      self.stream2 = None;
+  }
+  match stream.streaming.counted() {
+    crate::render::Counted::Counting => Ok(false),
+    crate::render::Counted::Unserved => Err(Refusal::Store { what: "a revlog" }),
+    crate::render::Counted::Served { files, bytes } => {
+      let (files, bytes) = match stream.phaseroots.as_ref() {
+        Some(roots) => (
+          files.saturating_add(1),
+          bytes.saturating_add(to_u64(roots.len())),
+        ),
+        None => (files, bytes),
+      };
+      let built = stream_part(files, bytes);
+      crate::bundle2::put_part_header(&built_part(&built, 0), written)
+        .map_err(|_| unencodable("a part"))?;
+      room.charge(to_u64(written.len()))?;
+      out.append(written);
+      Ok(true)
     }
-    Ok(true)
   }
 }
 
-/// Validates and starts `STREAM2` streaming state when `stream=1` was asked.
-fn stream2_state(
+/// Batches up to one content window of `stream2` payload bytes into `stream.scratch`, appends `phaseroots` once
+/// revlogs finish, and emits one bundle2 payload chunk (plus the closing zero-length chunk when done).
+fn streamed_payload(
+  stream: &mut Streamed,
+  (index, content): (&crate::index::HgIndex, &slates_vcs::ContentStore),
+  room: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<bool, Refusal> {
+  stream.scratch.clear();
+  let target = content.window().max(1);
+  let mut more = true;
+  while stream.scratch.len() < target {
+    let before = stream.scratch.len();
+    match stream
+      .streaming
+      .step(index, content, room, &mut stream.scratch)
+    {
+      Ok(next) => {
+        more = next;
+        if !more || stream.streaming.wants().is_some() {
+          break;
+        }
+      }
+      Err(crate::render::Refused::Past(_)) if before > 0 => {
+        stream.scratch.truncate(before);
+        break;
+      }
+      Err(refused) => return Err(super::stream::revlog_refused(refused)),
+    }
+  }
+  if !more {
+    more = finish_streamed_phaseroots(stream, room)?;
+  }
+  if !stream.scratch.is_empty() {
+    crate::bundle2::put_payload_chunk(out, &stream.scratch).map_err(|_| unencodable("a chunk"))?;
+  }
+  if !more {
+    crate::bundle2::put_payload_chunk(out, &[]).map_err(|_| unencodable("a chunk"))?;
+  }
+  Ok(more)
+}
+
+/// Appends `phaseroots` to `stream.scratch` after the revlogs finish, deferring to the next turn if
+/// `room` is already partially spent so a turn boundary never refuses a valid stream.
+fn finish_streamed_phaseroots(
+  stream: &mut Streamed,
+  room: &mut Admission,
+) -> Result<bool, Refusal> {
+  let Some(roots) = stream.phaseroots.take() else {
+    return Ok(false);
+  };
+  let before = stream.scratch.len();
+  match crate::render::file_entry(PHASEROOTS, to_u64(roots.len()), room, &mut stream.scratch) {
+    Ok(()) => {
+      stream.scratch.extend_from_slice(&roots);
+      Ok(false)
+    }
+    Err(crate::render::Refused::Past(_)) if before > 0 => {
+      stream.scratch.truncate(before);
+      stream.phaseroots = Some(roots);
+      Ok(true)
+    }
+    Err(refused) => Err(super::stream::revlog_refused(refused)),
+  }
+}
+
+/// A stream clone's `phaseroots` where the repository is not publishing (7.2's `_walkstreamfullstorefiles`, after the
+/// revlogs; its client takes the stream's phases for its own and asks none): each draft root, sorted, as 7.2's
+/// `_writeroots` writes it (`1 <hex node>`); none for a publishing repository, whose every changeset is public, nor
+/// where no changeset is draft. A
+/// secret changeset serves no stream ([`stream_asked`]). Its bytes charged to `admission`.
+fn stream_phaseroots(
+  store: &impl Store,
+  admission: &mut Admission,
+) -> Result<Option<Vec<u8>>, Refusal> {
+  if store.publishing() {
+    return Ok(None);
+  }
+  let mut roots: Vec<Node> = store.draft_roots().collect();
+  if roots.is_empty() {
+    return Ok(None);
+  }
+  roots.sort_unstable();
+  roots.dedup();
+  // Format: the phase's digit, a space, the node's hex and a line end.
+  let line = to_u64(NODE_LEN.saturating_mul(2).saturating_add(3));
+  admission.charge(to_u64(roots.len()).saturating_mul(line))?;
+  let mut bytes = Vec::new();
+  for root in &roots {
+    bytes.extend_from_slice(DRAFT_ROOT);
+    crate::pushkey::encode_hex(root, &mut bytes);
+    bytes.push(NEWLINE);
+  }
+  Ok(Some(bytes))
+}
+
+/// The `stream2` part of a stream sending `files` files of `bytes` bytes, its payload sent apart: its counts and the
+/// requirements its client must hold (7.2's `_formatrequirementsspec`: sorted, joined by commas, quoted), all
+/// mandatory.
+fn stream_part(files: u64, bytes: u64) -> Built {
+  let mut requirements = Vec::new();
+  quote::quote(
+    crate::render::STREAM_REQUIREMENTS,
+    quote::PATH_SAFE,
+    &mut requirements,
+  );
+  Built {
+    kind: STREAM2,
+    mandatory: vec![
+      (&b"bytecount"[..], bytes.to_string().into_bytes()),
+      (&b"filecount"[..], files.to_string().into_bytes()),
+      (&b"requirements"[..], requirements),
+    ],
+    advisory: Vec::new(),
+    payload: Vec::new(),
+  }
+}
+
+/// A stream clone where `stream` asks one (7.2's `addpartbundlestream2`): refused where the store serves none (a secret
+/// changeset; 7.2's "stream data requested but server does not allow this feature") or the client's bundle2
+/// capabilities list no stream version served here (7.2's "no common supported version").
+fn stream_asked(
   store: &impl Store,
   stream: Option<&[u8]>,
   caps: &Bundle2Capabilities<'_>,
-  admission: &mut Admission,
-) -> Result<Option<Stream2State>, Refusal> {
+) -> Result<Option<crate::render::Streaming>, Refusal> {
   if !flag(stream, false) {
     return Ok(None);
   }
-  if !store.streams() || store.revlogs().is_none() || !offers(caps, b"stream", Some(b"v2")) {
-    return Err(Refusal::NoCommonExchange { what: "stream" });
+  if !store.streams() || store.revlogs().is_none() {
+    return Err(Refusal::Store { what: "a stream" });
   }
-  let mut extra = Vec::new();
-  if !store.publishing() {
-    let mut roots: Vec<Node> = store.draft_roots().collect();
-    roots.sort_unstable();
-    roots.dedup();
-    if !roots.is_empty() {
-      // Format: `<phase> <40-hex-node>\n` per draft root (`phases.py` `phaseroots`).
-      let line_bytes = 2_u64
-        .saturating_add(to_u64(crate::NODE_LEN).saturating_mul(2))
-        .saturating_add(1);
-      admission.charge(to_u64(roots.len()).saturating_mul(line_bytes))?;
-      let mut bytes = Vec::with_capacity(
-        roots
-          .len()
-          .saturating_mul(usize::try_from(line_bytes).unwrap_or(0)),
-      );
-      for node in roots {
-        bytes.extend_from_slice(b"1 ");
-        pushkey::encode_hex(&node, &mut bytes);
-        bytes.push(b'\n');
-      }
-      extra.push((b"phaseroots".to_vec(), bytes));
-    }
+  if !offers(caps, STREAM, Some(STREAM_VERSION)) {
+    return Err(Refusal::NoCommonExchange {
+      what: "stream clone versions",
+    });
   }
-  Ok(Some(Stream2State {
-    streaming: Box::new(crate::render::Streaming::v2(extra)),
-    head_written: false,
-    scratch: Vec::new(),
-  }))
+  Ok(Some(crate::render::Streaming::v2()))
 }
 
-/// Writes the `HG20` bundle2 stream head and mandatory `STREAM2` part header (`part_id = 0`) with
-/// Mercurial 7.2's `bytecount`, `filecount`, and URL-quoted `requirements` parameters.
-fn write_stream2_head(
-  filecount: u64,
-  bytecount: u64,
-  room: &mut Admission,
-  out: &mut Vec<u8>,
-) -> Result<(), Refusal> {
-  let bytecount = crate::decimal::Decimal::unsigned(bytecount);
-  let filecount = crate::decimal::Decimal::unsigned(filecount);
-  let params = vec![
-    Param {
-      key: b"bytecount",
-      value: bytecount.as_bytes(),
-    },
-    Param {
-      key: b"filecount",
-      value: filecount.as_bytes(),
-    },
-    Param {
-      key: b"requirements",
-      value: crate::render::STREAM2_REQUIREMENTS,
-    },
-  ];
-  let mandatory_params = params.len();
-  let part = Part {
-    kind: b"STREAM2",
-    id: 0,
-    params,
-    mandatory_params,
-    depth: 0,
+/// The bytes `stored` read at `place`, as the delta or whole it holds: as they are, or, where the place holds a revlog
+/// chunk (goal 93, main's ruling (b): content kept once, as stock's chunks), decoded on this shard within `most`, the
+/// step's room, which the caller charges them to; one chunk a step, counted (`revlog_chunk::decode_counted`).
+fn plain_of(
+  place: &crate::render::StoredPlace,
+  stored: Vec<u8>,
+  most: u64,
+) -> Result<Vec<u8>, Refusal> {
+  if !place.chunk {
+    return Ok(stored);
+  }
+  crate::revlog_chunk::decode_counted(&stored, most).ok_or(Refusal::Store {
+    what: "a file revision's stored chunk",
+  })
+}
+
+/// How a fetch's walk sent a manifest (main's churn at fed0b8164: a 57k clone's manifests made whole; main's ruling of
+/// 2026-11-25: send the delta the store keeps): a thread's counts drained by its server a turn at a time
+/// ([`take_manifest_paths`]).
+#[derive(Clone, Copy, Debug)]
+enum ManifestPath {
+  /// At hand: as the delta its row keeps on the manifest sent before it.
+  AtHandDelta,
+  /// At hand: whole (the first sent, a whole row, or a delta on another), lent or rebuilt.
+  AtHandWhole,
+  /// Let go: as the delta the changeset store keeps on the manifest sent before it.
+  StoredDelta,
+  /// Let go: as the delta the changeset store keeps on a parent sent earlier in this changegroup (a merge's p1, the
+  /// client's own base).
+  StoredParentDelta,
+  /// Let go: as the whole the changeset store keeps.
+  StoredWhole,
+  /// Let go: whole, its text made by the store, its stored delta resting on another manifest.
+  StoredFallback,
+}
+
+/// How a fetch's walk sent each manifest, on this thread since the last [`take_manifest_paths`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManifestPaths {
+  /// At hand, as its delta.
+  pub at_hand_delta: u64,
+  /// At hand, whole.
+  pub at_hand_whole: u64,
+  /// Let go, as the delta the store keeps.
+  pub stored_delta: u64,
+  /// Let go, as the delta the store keeps on a parent sent earlier.
+  pub stored_parent_delta: u64,
+  /// Let go, as the whole the store keeps.
+  pub stored_whole: u64,
+  /// Let go, whole from a text the store made.
+  pub stored_fallback: u64,
+}
+
+std::thread_local! {
+  /// This thread's [`ManifestPaths`].
+  static MANIFEST_PATHS: core::cell::Cell<ManifestPaths> = const {
+    core::cell::Cell::new(ManifestPaths {
+      at_hand_delta: 0,
+      at_hand_whole: 0,
+      stored_delta: 0,
+      stored_parent_delta: 0,
+      stored_whole: 0,
+      stored_fallback: 0,
+    })
   };
-  let mut head = Vec::new();
-  crate::bundle2::put_stream_head(&mut head);
-  crate::bundle2::put_part_header(&part, &mut head).map_err(|_| unencodable("a part"))?;
-  room.charge(to_u64(head.len()))?;
-  out.extend_from_slice(&head);
-  Ok(())
+}
+
+/// Counts one manifest's path.
+fn count_manifest_path(path: ManifestPath) {
+  MANIFEST_PATHS.with(|paths| {
+    let mut now = paths.get();
+    let at = match path {
+      ManifestPath::AtHandDelta => &mut now.at_hand_delta,
+      ManifestPath::AtHandWhole => &mut now.at_hand_whole,
+      ManifestPath::StoredDelta => &mut now.stored_delta,
+      ManifestPath::StoredParentDelta => &mut now.stored_parent_delta,
+      ManifestPath::StoredWhole => &mut now.stored_whole,
+      ManifestPath::StoredFallback => &mut now.stored_fallback,
+    };
+    *at = at.saturating_add(1);
+    paths.set(now);
+  });
+}
+
+/// This thread's manifest paths since the last call, begun again at zero.
+pub fn take_manifest_paths() -> ManifestPaths {
+  MANIFEST_PATHS.with(|paths| paths.replace(ManifestPaths::default()))
 }
 
 /// A boolean argument as 7.2 reads one: `default` where absent, false for `0` or nothing, true otherwise.
@@ -951,18 +1372,28 @@ pub struct Walk {
   version: Version,
   /// Where the walk stands; none once the changegroup's end is written.
   at: Option<At>,
-  /// Whether changeset texts may still be resident in memory (`false` after the first away miss, avoiding redundant
-  /// `HgIndex::revision_text` walks).
-  changeset_resident: bool,
-  /// Whether manifest texts may still be resident in memory (`false` after the first away miss).
-  manifest_resident: bool,
   /// A fetch the links cannot walk, walked by the changesets that name each revision ([`Named`]), until its file
   /// section ([`Walk::pull`]).
   named: Option<Named>,
+  /// The manifests read from the changeset store ahead of their steps where they are not at hand, each sent as its
+  /// stored delta on the manifest sent before it ([`Walk::manifest`]; main's ruling of 2026-11-25).
+  manifests: Files,
+  /// The manifest this answer sent last, by its text's identity and node, where the store's row named it: what a
+  /// stored delta must rest on to be sent as it is.
+  manifest_last: Option<([u8; 32], Node)>,
+  /// The manifest whose stored delta rests on another than the one sent before: sent whole, its text asked.
+  manifest_whole: Option<u64>,
+  /// The parents of the manifests read ahead, asked in the same want of rows: each node's text's identity, what a
+  /// stored delta resting on a parent names (one batch's, let go with it).
+  manifest_parent_texts: BTreeMap<Node, [u8; 32]>,
+  /// Those parents' nodes, in the order asked, while their rows are awaited.
+  manifest_parents_asked: Vec<Node>,
   /// The file revisions read from the changeset store ahead of their steps ([`Ahead`]).
   files: Files,
   /// A pull's file section, once its changelog and manifests are written ([`Pull`]).
   pull: Option<Pull>,
+  /// The changelog's and the manifests' texts read from the changeset store ([`LogTexts`]).
+  logs: LogTexts,
 }
 
 /// The revisions whose rows are asked: each log's path, and its revisions' positions and nodes, in the walk's order.
@@ -996,6 +1427,50 @@ struct Files {
 }
 
 impl Files {
+  /// The changeset store's answer to its [`Files::want`]: rows ask the chunks of as many of their revisions as the room
+  /// the asking step was given holds, at once; chunks are kept for their revisions.
+  fn give(&mut self, given: Given) {
+    let files = self;
+    let room = files.room;
+    files.want = None;
+    match given {
+      Given::Rows(rows) => {
+        let asked = core::mem::take(&mut files.asked);
+        if rows.len() != asked.len() {
+          files.unkept = true;
+        }
+        for ((path, revisions), rows) in asked.into_iter().zip(rows) {
+          if rows.len() != revisions.len() {
+            files.unkept = true;
+          }
+          for ((position, node), row) in revisions.into_iter().zip(rows) {
+            match row {
+              Some(row) => files.ahead.push_back(Ahead {
+                path: path.clone(),
+                position,
+                node,
+                row,
+                chunk: None,
+              }),
+              None => files.unkept = true,
+            }
+          }
+        }
+        if !files.unkept {
+          files.ask_chunks(room);
+        }
+      }
+      Given::Chunks(chunks) => {
+        let asked = core::mem::take(&mut files.chunks_asked);
+        for (ahead, chunk) in files.ahead.iter_mut().take(asked).zip(chunks) {
+          ahead.chunk = Some(chunk);
+        }
+      }
+      // A clone walked by its links sends every base before its delta: it asks no whole text.
+      Given::Texts(_) | Given::TextsPast => files.unkept = true,
+    }
+  }
+
   /// Asks the store for the chunks of the revisions read ahead that lack theirs, as many as `room`'s bytes hold (one
   /// at least).
   fn ask_chunks(&mut self, room: u64) {
@@ -1068,11 +1543,15 @@ impl Walk {
       missing: outgoing.missing.clone(),
       version,
       at: Some(At::Changelog(0)),
-      changeset_resident: true,
-      manifest_resident: true,
       named: None,
+      manifests: Files::default(),
+      manifest_last: None,
+      manifest_whole: None,
+      manifest_parent_texts: BTreeMap::new(),
+      manifest_parents_asked: Vec::new(),
       files: Files::default(),
       pull: None,
+      logs: LogTexts::default(),
     };
     if !linked {
       walk.named = Some(Named {
@@ -1082,10 +1561,6 @@ impl Walk {
         seen_manifests: BTreeSet::new(),
         files: BTreeMap::new(),
         seen_files: BTreeSet::new(),
-        last_sent: None,
-        changeset_resident: true,
-        manifest_resident: true,
-        store: NamedStore::default(),
       });
       walk.at = None;
     }
@@ -1099,24 +1574,33 @@ impl Walk {
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
+    // A text a unit asked (`LogTexts`): given here where the store answers at once, else asked between steps.
+    if !self.logs_answered_now(store) {
+      return Ok(true);
+    }
     if let Some(mut named) = self.named.take() {
       loop {
-        while let Some(want) = named.wants().cloned() {
-          let Some(given) = store.stored_now(&want) else {
-            self.named = Some(named);
-            return Ok(true);
-          };
-          named.give(given);
-        }
-        let done = named.step(store, (&self.missing, self.version), room, out)?;
-        if done {
-          self.pull = Some(named.pull());
-          return Ok(true);
-        }
-        if named.wants().is_none() {
+        let written = named.step(
+          store,
+          (&self.missing, self.version),
+          &mut self.logs,
+          room,
+          out,
+        )?;
+        if self.logs.want.is_some() {
+          if self.logs_answered_now(store) {
+            continue;
+          }
           self.named = Some(named);
           return Ok(true);
         }
+        self.logs.done();
+        if written {
+          self.pull = Some(named.pull());
+        } else {
+          self.named = Some(named);
+        }
+        return Ok(true);
       }
     }
     if let Some(pull) = &mut self.pull {
@@ -1159,73 +1643,83 @@ impl Walk {
           open,
         } => self.file(store, (path, position), open, room, out)?,
       };
+      if self.logs.want.is_some() {
+        if self.logs_answered_now(store) {
+          continue;
+        }
+        return Ok(true);
+      }
+      self.logs.done();
       if self.files.want.is_none() {
         return Ok(self.at.is_some());
       }
     }
   }
 
-  /// What the next step asks of the changeset store, if anything ([`Named`], [`Files`], [`Pull`]): given back by
+  /// What the next step asks of the changeset store, if anything ([`LogTexts`], [`Files`], [`Pull`]): given back by
   /// [`Walk::give`] before it.
   pub fn wants(&self) -> Option<&crate::render::Want> {
-    if let Some(named) = &self.named {
-      return named.wants();
+    if let Some(want) = &self.logs.want {
+      return Some(want);
     }
     match &self.pull {
       Some(pull) => pull.want.as_ref(),
-      None => self.files.want.as_ref(),
+      None => self.manifests.want.as_ref().or(self.files.want.as_ref()),
     }
+  }
+
+  /// Whether [`Walk::wants`] is a changeset's or a manifest's text asked whole ([`LogTexts`], goal 93 C1 (1) P5): a text
+  /// the walk reads to send a changeset or diff a manifest, never a file revision it sends whole.
+  pub fn reads_logs(&self) -> bool {
+    self.logs.want.is_some()
+  }
+
+  /// Whether every text a unit asked (`LogTexts`) and every manifest's row and chunk read ahead is answered now, by a
+  /// store that answers at once (a whole answer's, [`Store::stored_now`]); false where it answers only between steps
+  /// (the daemon's), its edge asking before the next.
+  fn logs_answered_now(&mut self, store: &impl Store) -> bool {
+    loop {
+      // A log's text first, then the manifests' rows and chunks read ahead ([`Walk::stored_manifest`]).
+      let want = self
+        .logs
+        .want
+        .clone()
+        .or_else(|| self.manifests.want.clone());
+      let Some(want) = want else {
+        return true;
+      };
+      let Some(given) = store.stored_now(&want) else {
+        return false;
+      };
+      if self.logs.want.is_some() {
+        self.logs.give(given);
+      } else {
+        self.give_manifests(given);
+      }
+    }
+  }
+
+  /// The changelog's and the manifests' texts this walk asked of the changeset store, their windows let go ([`LogTexts`]).
+  pub fn log_texts_asked(&self) -> u64 {
+    self.logs.asked_count
   }
 
   /// The changeset store's answer to [`Walk::wants`]: rows ask the chunks of as many of their revisions as the room the
   /// asking step was given holds, at once.
   pub fn give(&mut self, given: Given) {
-    if let Some(named) = &mut self.named {
-      named.give(given);
+    if self.logs.want.is_some() {
+      self.logs.give(given);
       return;
     }
     if let Some(pull) = &mut self.pull {
       pull.give(given);
       return;
     }
-    let files = &mut self.files;
-    let room = files.room;
-    files.want = None;
-    match given {
-      Given::Rows(rows) => {
-        let asked = core::mem::take(&mut files.asked);
-        if rows.len() != asked.len() {
-          files.unkept = true;
-        }
-        for ((path, revisions), rows) in asked.into_iter().zip(rows) {
-          if rows.len() != revisions.len() {
-            files.unkept = true;
-          }
-          for ((position, node), row) in revisions.into_iter().zip(rows) {
-            match row {
-              Some(row) => files.ahead.push_back(Ahead {
-                path: path.clone(),
-                position,
-                node,
-                row,
-                chunk: None,
-              }),
-              None => files.unkept = true,
-            }
-          }
-        }
-        if !files.unkept {
-          files.ask_chunks(room);
-        }
-      }
-      Given::Chunks(chunks) => {
-        let asked = core::mem::take(&mut files.chunks_asked);
-        for (ahead, chunk) in files.ahead.iter_mut().take(asked).zip(chunks) {
-          ahead.chunk = Some(chunk);
-        }
-      }
-      // A clone walked by its links sends every base before its delta: it asks no whole text.
-      Given::Texts(_) | Given::TextsPast => files.unkept = true,
+    // The manifest log's reads first: the walk is in its manifests until its file section begins.
+    if self.manifests.want.is_some() {
+      self.give_manifests(given);
+    } else {
+      self.files.give(given);
     }
   }
 
@@ -1243,9 +1737,8 @@ impl Walk {
       .saturating_add(self.pull.as_ref().map_or(0, |pull| pull.stored))
   }
 
-  /// The missing changeset at or after `from`, or the changelog group's end. If the changeset's
-  /// text was let go to the changeset store (goal 93 C1 (1)), reads batched rows and chunks from
-  /// `CHANGELOG_PATH` through [`Files`] and emits stored deltas verbatim.
+  /// The missing changeset at or after `from`, or the changelog group's end; where its text is not at hand, asked of
+  /// the changeset store ([`LogTexts`]) and the same place taken again once given.
   fn changeset(
     &mut self,
     store: &impl Store,
@@ -1254,87 +1747,48 @@ impl Walk {
     out: &mut Vec<u8>,
   ) -> Result<Option<At>, Refusal> {
     let Some(rev) = self.missing.next_from(from) else {
-      self.files.ahead.clear();
-      self.files.chunks_asked = 0;
-      self.files.sent.clear();
       changegroup::put_end(out);
       return Ok(Some(At::Manifests(0, None)));
     };
-    if self.files.unkept {
-      return Err(no_changeset_text());
-    }
     let node = node_of(store, rev)?;
     let [first, second] = parents_of(store, rev)?;
     let parent =
       |parent: Option<Rev>| parent.map_or(Ok(NULL_NODE), |parent| node_of(store, parent));
     let parents = [parent(first)?, parent(second)?];
-    let ready = matches!(
-      self.files.ahead.front(),
-      Some(ahead)
-        if ahead.path == crate::push::intake::CHANGELOG_PATH
-          && ahead.position == u64::from(rev)
-    );
-    if self.changeset_resident && !ready && self.files.ahead.is_empty() {
-      if let Some(text) = store.changeset_text(rev, room)? {
-        let (manifest, _) = read_changeset(&text)?;
-        if manifest != NULL_NODE && !store.holds_manifest(&manifest) {
-          return Err(no_manifest());
+    let text = match store.changeset_text(rev, room)? {
+      Some(text) => text,
+      None => match self.logs.take(&node) {
+        Some(text) => {
+          room.charge(to_u64(text.len()))?;
+          Cow::Owned(text)
         }
-        self.put((node, parents, node, 0), &text, room, out)?;
-        return Ok(Some(At::Changelog(rev.saturating_add(1))));
-      }
-      self.changeset_resident = false;
-    }
-    if !ready {
-      self.files.ahead.clear();
-      self.files.chunks_asked = 0;
-      self.ask_changelog_rows(store, rev, room.left());
-      return Ok(Some(At::Changelog(rev)));
-    }
-    if self
-      .files
-      .ahead
-      .front()
-      .is_some_and(|ahead| ahead.chunk.is_none())
-    {
-      self.files.ask_chunks(room.left());
-      return Ok(Some(At::Changelog(rev)));
-    }
-    let Some(Ahead {
-      node: stored_node,
-      row,
-      chunk,
-      ..
-    }) = self.files.ahead.pop_front()
-    else {
-      return Ok(Some(At::Changelog(rev)));
+        None => {
+          // This changeset's text and the next missing ones', as a step's bytes and the room hold them, in one batch.
+          let missing = &self.missing;
+          let mut ahead =
+            core::iter::successors(Some(rev), |at| missing.next_from(at.saturating_add(1)))
+              .map_while(|at| store.node(at));
+          let most = room.left().min(store.text_bytes_a_step());
+          self
+            .logs
+            .ask_batch(store, WholeLog::Changelog, (&mut ahead, most))?;
+          return Ok(Some(At::Changelog(from)));
+        }
+      },
     };
-    let chunk = chunk.unwrap_or_default();
-    if let Some(manifest) = store.manifest_node(rev)
-      && manifest != NULL_NODE
-      && !store.holds_manifest(&manifest)
-    {
+    let (manifest, _) = read_changeset(&text)?;
+    if manifest != NULL_NODE && !store.holds_manifest(&manifest) {
       return Err(no_manifest());
     }
-    match row.base {
-      None => self.put((stored_node, parents, stored_node, 0), &chunk, room, out)?,
-      Some(base) => {
-        let base = *self.files.sent.get(&base).ok_or_else(no_changeset_text)?;
-        self.put_delta(
-          (stored_node, parents, stored_node, 0),
-          (base, &chunk),
-          room,
-          out,
-        )?;
-      }
-    }
-    self.files.sent.insert(row.text, stored_node);
+    self.put((node, parents, node, 0), &text, room, out)?;
     Ok(Some(At::Changelog(rev.saturating_add(1))))
   }
 
-  /// The manifest at `position` where a missing changeset links it, or the manifest group's end:
-  /// sent as the stored delta from the changeset store when let go (goal 93 C1 (1)), else from the
-  /// resident index (`manifest_delta` / `manifest`).
+  /// The manifest at `position` where a missing changeset links it, or the manifest group's end. At hand: sent as the
+  /// delta the index keeps where its base is `sent`, the manifest this answer sent last ([`Store::manifest_delta`]), else
+  /// whole. Let go once landed: sent as the changeset store keeps it ([`Walk::stored_manifest`]), read ahead a batch at a
+  /// time, no text made; whole through the store's text ([`LogTexts`]) only where its stored delta rests on another
+  /// manifest than the one sent before it. Each way counted ([`ManifestPaths`]).
   fn manifest(
     &mut self,
     store: &impl Store,
@@ -1343,9 +1797,6 @@ impl Walk {
     out: &mut Vec<u8>,
   ) -> Result<Option<At>, Refusal> {
     let Some(linked) = store.manifest_linked(position) else {
-      self.files.ahead.clear();
-      self.files.chunks_asked = 0;
-      self.files.sent.clear();
       changegroup::put_end(out);
       if self.version.has_tree_list() {
         changegroup::put_end(out);
@@ -1360,115 +1811,203 @@ impl Walk {
     let Some(link) = linked.link.filter(|link| self.missing.contains(*link)) else {
       return Ok(Some(At::Manifests(following, sent)));
     };
-    if self.files.unkept {
-      return Err(no_manifest());
-    }
     let link = node_of(store, link)?;
-    let ready = matches!(
-      self.files.ahead.front(),
-      Some(ahead)
-        if ahead.path == crate::push::intake::MANIFEST_PATH && ahead.position == position
-    );
-    if self.manifest_resident && !ready && self.files.ahead.is_empty() {
-      let stored = match sent {
-        Some((sent_position, sent_node)) => store
-          .manifest_delta(position, room)?
-          .filter(|(base, ..)| *base == sent_position)
-          .map(|(_, parents, flags, delta)| (sent_node, parents, flags, delta)),
-        None => None,
-      };
-      if let Some((base, parents, flags, delta)) = stored {
-        self.put_delta(
-          (linked.node, parents, link, flags),
-          (base, &delta),
-          room,
-          out,
-        )?;
-        return Ok(Some(At::Manifests(
-          following,
-          Some((position, linked.node)),
-        )));
-      }
-      if let Some(logged) = store.manifest(&linked.node, room)? {
-        self.put(
-          (linked.node, logged.parents, link, logged.flags),
-          &logged.text,
-          room,
-          out,
-        )?;
-        return Ok(Some(At::Manifests(
-          following,
-          Some((position, linked.node)),
-        )));
-      }
-      self.manifest_resident = false;
-    }
-    if !ready {
-      self.files.ahead.clear();
-      self.files.chunks_asked = 0;
-      self.ask_manifest_rows(store, position, room.left());
+    let stored = match sent {
+      Some((sent_position, sent_node)) => store
+        .manifest_delta(position, room)?
+        .filter(|(base, ..)| *base == sent_position)
+        .map(|(_, parents, flags, delta)| (sent_node, parents, flags, delta)),
+      None => None,
+    };
+    if let Some((base, parents, flags, delta)) = stored {
+      count_manifest_path(ManifestPath::AtHandDelta);
+      self.manifest_last = self.read_ahead_text(position, linked.node);
+      self.put_delta(
+        (linked.node, parents, link, flags),
+        (base, &delta),
+        room,
+        out,
+      )?;
+    } else if let Some(logged) = store.manifest(&linked.node, room)? {
+      count_manifest_path(ManifestPath::AtHandWhole);
+      self.manifest_last = self.read_ahead_text(position, linked.node);
+      self.put(
+        (linked.node, logged.parents, link, logged.flags),
+        &logged.text,
+        room,
+        out,
+      )?;
+    } else if !self.stored_manifest(store, (position, linked.node, link), room, out)? {
       return Ok(Some(At::Manifests(position, sent)));
     }
-    if self
-      .files
+    Ok(Some(At::Manifests(
+      following,
+      Some((position, linked.node)),
+    )))
+  }
+
+  /// The manifest at `position` (`node`, linked to `link`) the content store no longer holds, sent as the changeset store
+  /// keeps it: its row and its stored delta or whole read ahead a batch at a time ([`Files`], as a file revision is), the
+  /// delta sent against the manifest sent just before it where it rests on that one's text, a whole against the null
+  /// base, a chunk decoded on the shard ([`plain_of`]). A delta resting on another manifest goes whole, its text made by
+  /// the store ([`LogTexts`]). Whether it was sent; false where this step asked the store and the same place is taken
+  /// again.
+  ///
+  /// The base rule (main's ruling of 2026-11-25, its condition 1): versions 02 and 03 name each delta's base by node,
+  /// and the client holds every manifest sent before in this changegroup, so the one sent just before is a base it
+  /// holds; version 01, whose base is always the revision before, is never served (A-619 part 2).
+  fn stored_manifest(
+    &mut self,
+    store: &impl Store,
+    (position, node, link): (u64, Node, Node),
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    if self.manifest_whole != Some(position) {
+      if core::mem::take(&mut self.manifests.unkept) {
+        return Err(no_manifest());
+      }
+      if self
+        .manifests
+        .ahead
+        .front()
+        .is_none_or(|ahead| ahead.position != position)
+      {
+        self.manifests.ahead.clear();
+        self.manifests.chunks_asked = 0;
+        self.ask_manifest_rows(store, position, room.left());
+        return Ok(false);
+      }
+      if self
+        .manifests
+        .ahead
+        .front()
+        .is_some_and(|ahead| ahead.chunk.is_none())
+      {
+        self.manifests.ask_chunks(room.left());
+        return Ok(false);
+      }
+      let Some(Ahead { row, chunk, .. }) = self.manifests.ahead.pop_front() else {
+        return Ok(false);
+      };
+      let last = self
+        .manifest_last
+        .filter(|(text, _)| Some(*text) == row.base)
+        .map(|(_, sent)| (sent, ManifestPath::StoredDelta))
+        .or_else(|| {
+          let base = row.base?;
+          self
+            .parent_held(store, (position, node), base)
+            .map(|parent| (parent, ManifestPath::StoredParentDelta))
+        });
+      if row.base.is_none() || last.is_some() {
+        let plain = plain_of(&row.place, chunk.unwrap_or_default(), room.left())?;
+        let entry = store.manifest_entry(&node).ok_or_else(no_manifest)?;
+        match last {
+          Some((base, path)) => {
+            count_manifest_path(path);
+            self.put_delta(
+              (node, entry.parents, link, entry.flags),
+              (base, &plain),
+              room,
+              out,
+            )?;
+          }
+          None => {
+            count_manifest_path(ManifestPath::StoredWhole);
+            self.put((node, entry.parents, link, entry.flags), &plain, room, out)?;
+          }
+        }
+        self.manifest_last = Some((row.text, node));
+        return Ok(true);
+      }
+      // Resting on another manifest than the one sent before: whole, its text made by the store.
+      self.manifest_whole = Some(position);
+      self.manifest_last = Some((row.text, node));
+    }
+    let Some(text) = self.logs.take(&node) else {
+      let one = core::iter::once(node);
+      self.logs.ask_batch(
+        store,
+        WholeLog::Manifest,
+        (
+          &mut one.into_iter(),
+          room.left().min(store.text_bytes_a_step()),
+        ),
+      )?;
+      return Ok(false);
+    };
+    self.manifest_whole = None;
+    count_manifest_path(ManifestPath::StoredFallback);
+    let entry = store.manifest_entry(&node).ok_or_else(no_manifest)?;
+    room.charge(to_u64(text.len()))?;
+    self.put((node, entry.parents, link, entry.flags), &text, room, out)?;
+    Ok(true)
+  }
+
+  /// The changeset store's answer to the manifests' want: a want of rows carries the parents' rows after the batch's
+  /// ([`Walk::ask_manifest_rows`]), kept by node for the batch; the rest is the read ahead's ([`Files::give`]).
+  fn give_manifests(&mut self, given: Given) {
+    let asked = core::mem::take(&mut self.manifest_parents_asked);
+    let given = match given {
+      Given::Rows(mut rows) if !asked.is_empty() => {
+        let parents = rows.pop().unwrap_or_default();
+        self.manifest_parent_texts.clear();
+        for (node, row) in asked.into_iter().zip(parents) {
+          if let Some(row) = row {
+            self.manifest_parent_texts.insert(node, row.text);
+          }
+        }
+        Given::Rows(rows)
+      }
+      other => other,
+    };
+    self.manifests.give(given);
+  }
+
+  /// The node of a parent of manifest `node` (at `position`) whose text is `base` and which the client holds when it
+  /// applies this one: sent earlier in this changegroup, a manifest before it a missing changeset links (main's ruling
+  /// of 2026-11-25: the rule's exact form; a fetch the links walk is a clone, so nothing is held another way). None where
+  /// no parent is that text, or the one that is was not sent here.
+  fn parent_held(
+    &self,
+    store: &impl Store,
+    (position, node): (u64, Node),
+    base: [u8; 32],
+  ) -> Option<Node> {
+    let entry = store.manifest_entry(&node)?;
+    entry.parents.into_iter().find(|parent| {
+      *parent != NULL_NODE
+        && self.manifest_parent_texts.get(parent) == Some(&base)
+        && store.manifest_entry(parent).is_some_and(|held| {
+          held.position < position
+            && store
+              .manifest_linked(held.position)
+              .and_then(|linked| linked.link)
+              .is_some_and(|link| self.missing.contains(link))
+        })
+    })
+  }
+
+  /// The text identity and node of the manifest at `position` sent at hand, where its stored row was read ahead (one at
+  /// hand among let-go ones: an empty diff's window is never let go): taken, so a let-go manifest after it may rest on
+  /// it; none where its row was not read.
+  fn read_ahead_text(&mut self, position: u64, node: Node) -> Option<([u8; 32], Node)> {
+    let ahead = self
+      .manifests
       .ahead
       .front()
-      .is_some_and(|ahead| ahead.chunk.is_none())
-    {
-      self.files.ask_chunks(room.left());
-      return Ok(Some(At::Manifests(position, sent)));
+      .filter(|ahead| ahead.position == position)?;
+    let text = ahead.row.text;
+    if ahead.chunk.is_none() {
+      self.manifests.chunks_asked = self.manifests.chunks_asked.saturating_sub(1);
     }
-    let Some(Ahead {
-      node, row, chunk, ..
-    }) = self.files.ahead.pop_front()
-    else {
-      return Ok(Some(At::Manifests(position, sent)));
-    };
-    let chunk = chunk.unwrap_or_default();
-    let FileEntry { parents, flags, .. } = store.manifest_entry(&node).ok_or_else(no_manifest)?;
-    match row.base {
-      None => self.put((node, parents, link, flags), &chunk, room, out)?,
-      Some(base) => {
-        let base = *self.files.sent.get(&base).ok_or_else(no_manifest)?;
-        self.put_delta((node, parents, link, flags), (base, &chunk), room, out)?;
-      }
-    }
-    self.files.sent.insert(row.text, node);
-    Ok(Some(At::Manifests(following, Some((position, node)))))
+    self.manifests.ahead.pop_front();
+    Some((text, node))
   }
 
-  /// Batches up to `rows_a_step` missing changesets from `from` on into `CHANGELOG_PATH` row asks.
-  fn ask_changelog_rows(&mut self, store: &impl Store, from: Rev, room: u64) {
-    let most = usize::try_from(
-      room
-        .checked_div(to_u64(core::mem::size_of::<Ahead>()).max(1))
-        .unwrap_or(room),
-    )
-    .unwrap_or(usize::MAX)
-    .max(1);
-    let rows = store.rows_a_step().max(1);
-    let mut revisions = Vec::new();
-    let mut at = from;
-    while revisions.len() < most && to_u64(revisions.len()) < rows {
-      let Some(rev) = self.missing.next_from(at) else {
-        break;
-      };
-      let Some(node) = store.node(rev) else {
-        break;
-      };
-      revisions.push((u64::from(rev), node));
-      at = rev.saturating_add(1);
-    }
-    let nodes = revisions.iter().map(|(_, node)| *node).collect();
-    let path = crate::push::intake::CHANGELOG_PATH.to_vec();
-    self.files.asked = vec![(path.clone(), revisions)];
-    self.files.room = room;
-    self.files.want = Some(crate::render::Want::Rows {
-      logs: vec![(path, nodes)],
-    });
-  }
-
-  /// Batches up to `rows_a_step` missing manifests from `position` on into `MANIFEST_PATH` row asks.
+  /// Asks the store for the rows of the manifests from `position` on that a missing changeset links, as many as `room`
+  /// holds (one at least), scanning a step's rows at most ([`Store::rows_a_step`]).
   fn ask_manifest_rows(&mut self, store: &impl Store, position: u64, room: u64) {
     let most = usize::try_from(
       room
@@ -1479,8 +2018,7 @@ impl Walk {
     .max(1);
     let rows = store.rows_a_step().max(1);
     let mut revisions = Vec::new();
-    let mut scanned = 0_u64;
-    let mut at = position;
+    let (mut at, mut scanned) = (position, 0_u64);
     while revisions.len() < most && scanned < rows {
       let Some(linked) = store.manifest_linked(at) else {
         break;
@@ -1491,13 +2029,27 @@ impl Walk {
       }
       at = at.saturating_add(1);
     }
-    let nodes = revisions.iter().map(|(_, node)| *node).collect();
     let path = crate::push::intake::MANIFEST_PATH.to_vec();
-    self.files.asked = vec![(path.clone(), revisions)];
-    self.files.room = room;
-    self.files.want = Some(crate::render::Want::Rows {
-      logs: vec![(path, nodes)],
-    });
+    let nodes: Vec<Node> = revisions.iter().map(|(_, node)| *node).collect();
+    // Each one's parents too, in the same want: a stored delta names its base by its text, which a parent's row gives.
+    let mut parents: Vec<Node> = nodes
+      .iter()
+      .filter_map(|node| store.manifest_entry(node))
+      .flat_map(|entry| entry.parents)
+      .filter(|parent| *parent != NULL_NODE)
+      .collect();
+    parents.sort_unstable();
+    parents.dedup();
+    self.manifests.asked = vec![(path.clone(), revisions)];
+    self.manifests.room = room;
+    // Asked only where there are parents: an empty log asked would come back as a second log the read ahead never asked
+    // (a batch of the root alone, whose parents are null), and [`Walk::give_manifests`] passes it on only when it asked.
+    let mut logs = vec![(path.clone(), nodes)];
+    if !parents.is_empty() {
+      logs.push((path, parents.clone()));
+    }
+    self.manifests.want = Some(crate::render::Want::Rows { logs });
+    self.manifest_parents_asked = parents;
   }
 
   /// The file revision at or after `from` where a missing changeset links it (its group's name first where it opens
@@ -1562,7 +2114,7 @@ impl Walk {
     else {
       return Ok(Some(here));
     };
-    let chunk = chunk.unwrap_or_default();
+    let chunk = plain_of(&row.place, chunk.unwrap_or_default(), room.left())?;
     let FileEntry { parents, flags, .. } =
       store.file_entry(&found, &node).ok_or(Refusal::Store {
         what: "a file revision",
@@ -1865,13 +2417,19 @@ impl Pull {
         what: "a file revision",
       });
     };
-    let text = self
+    let row = self
       .rows
       .get(&(path.clone(), planned.node))
-      .map(|row| row.text)
+      .copied()
       .ok_or(Refusal::Store {
         what: "a file revision the changeset store keeps no row of",
       })?;
+    let text = row.text;
+    // A stored delta as its place holds it (a chunk decoded); a text made whole came back made.
+    let data = match send {
+      Sending::Stored { .. } => plain_of(&row.place, data, room.left())?,
+      Sending::Whole { .. } => data,
+    };
     if !self.open {
       changegroup::put_name(&path, out).map_err(|_| unencodable("a path"))?;
       self.open = true;
@@ -2111,237 +2669,6 @@ struct Named {
   files: BTreeMap<Vec<u8>, Vec<(u64, PlannedRevision)>>,
   /// The file revisions looked up.
   seen_files: BTreeSet<(Vec<u8>, Node)>,
-  /// The last manifest sent in `NamedStage::Manifests` (position, node) when serving resident
-  /// manifest deltas.
-  last_sent: Option<(u64, Node)>,
-  /// Whether changeset texts may still be resident in memory (`false` after the first away miss).
-  changeset_resident: bool,
-  /// Whether manifest texts may still be resident in memory (`false` after the first away miss, avoiding 500-rev
-  /// dead `HgIndex::revision_text` walks on every changeset).
-  manifest_resident: bool,
-  /// Changeset-store state for reading let-go changelogs and manifests in batches and emitting
-  /// stored manifest deltas verbatim (goal 93 C1 (1)).
-  store: NamedStore,
-}
-
-/// Which changeset-store request [`NamedStore`] currently has in flight.
-#[derive(Debug, Default)]
-enum NamedAsk {
-  #[default]
-  Idle,
-  /// Rows of missing changesets (`CHANGELOG_PATH`).
-  ChangesetRows(Vec<Rev>),
-  /// Full texts of missing changesets (`CHANGELOG_PATH`).
-  ChangesetTexts(Vec<Rev>),
-  /// Rows of manifests needed during `NamedStage::Changelog` (`MANIFEST_PATH`).
-  PlanManifestRows(Vec<Node>),
-  /// Stored chunks of consecutive chainable manifests during `NamedStage::Changelog`.
-  PlanManifestChunks(Vec<Node>),
-  /// One full manifest text during `NamedStage::Changelog` (first manifest or chain jump).
-  PlanManifestText([u8; 32]),
-  /// Rows of manifests being sent during `NamedStage::Manifests` (`MANIFEST_PATH`).
-  SendManifestRows(Vec<(usize, Node)>),
-  /// Stored chunks of manifests being sent during `NamedStage::Manifests`.
-  SendManifestChunks(usize),
-  /// Full texts of manifests being sent during `NamedStage::Manifests`.
-  SendManifestTexts(usize),
-}
-
-/// One manifest revision queued for sending in `NamedStage::Manifests`.
-#[derive(Debug)]
-struct SendManifest {
-  /// Index in `Named::manifests`.
-  at: usize,
-  /// Its node.
-  node: Node,
-  /// Its stored row from `MANIFEST_PATH`.
-  row: crate::render::StoredRevision,
-  /// How it will be sent: `Some(NULL_NODE)` whole via chunk, `Some(base)` delta via chunk,
-  /// `None` whole via `Want::Texts`.
-  send_base: Option<Node>,
-  /// Whether `send_base` has been decided yet.
-  decided: bool,
-  /// The bytes fetched (chunk or whole text), once given.
-  data: Option<Vec<u8>>,
-}
-
-/// Changeset-store batching state for [`Named`].
-#[derive(Debug, Default)]
-struct NamedStore {
-  /// Pending request for the changeset store.
-  want: Option<crate::render::Want>,
-  /// What `want` asked for.
-  ask: NamedAsk,
-  /// Pre-fetched changeset texts, in ascending rev order.
-  changesets: std::collections::VecDeque<(Rev, Vec<u8>)>,
-  /// Pre-fetched manifest `StoredRevision`s for `NamedStage::Changelog`.
-  manifest_rows: BTreeMap<Node, crate::render::StoredRevision>,
-  /// Pre-fetched consecutive chainable manifest chunks for `NamedStage::Changelog`.
-  manifest_chunks: std::collections::VecDeque<(Node, Vec<u8>)>,
-  /// Rolling decoded manifest `(text_identity, full_text)` so consecutive manifest deltas apply in
-  /// O(delta_len) instead of rebuilding from delta chains.
-  last_manifest: Option<([u8; 32], Vec<u8>)>,
-  /// Manifests already sent in `NamedStage::Manifests`, keyed by `row.text` -> sent `Node`.
-  sent_manifests: BTreeMap<[u8; 32], Node>,
-  /// Batch of manifests queued to send in `NamedStage::Manifests`.
-  send_batch: std::collections::VecDeque<SendManifest>,
-  /// Whether the store lacked a requested row or text.
-  unkept: bool,
-  /// Whether a `Want::Texts` exceeded the room bound.
-  texts_past: bool,
-  /// Room hint from the asking step.
-  room: u64,
-}
-
-impl NamedStore {
-  /// Handles `given` from the changeset store.
-  fn give(&mut self, given: Given) {
-    self.want = None;
-    let ask = core::mem::take(&mut self.ask);
-    match (ask, given) {
-      (NamedAsk::ChangesetRows(revs), Given::Rows(rows)) => self.give_changeset_rows(revs, rows),
-      (NamedAsk::ChangesetTexts(revs), Given::Texts(texts)) => {
-        self.give_changeset_texts(revs, texts);
-      }
-      (NamedAsk::PlanManifestRows(nodes), Given::Rows(rows)) => {
-        self.give_plan_manifest_rows(nodes, rows);
-      }
-      (NamedAsk::PlanManifestChunks(nodes), Given::Chunks(chunks)) => {
-        self.give_plan_manifest_chunks(nodes, chunks);
-      }
-      (NamedAsk::PlanManifestText(identity), Given::Texts(mut texts)) => match texts.pop() {
-        Some(text) => self.last_manifest = Some((identity, text)),
-        None => self.unkept = true,
-      },
-      (NamedAsk::SendManifestRows(entries), Given::Rows(rows)) => {
-        self.give_send_manifest_rows(entries, rows);
-      }
-      (NamedAsk::SendManifestChunks(count), Given::Chunks(chunks)) => {
-        self.give_send_manifest_data(count, chunks);
-      }
-      (NamedAsk::SendManifestTexts(count), Given::Texts(texts)) => {
-        self.give_send_manifest_data(count, texts);
-      }
-      (_, Given::TextsPast) => self.texts_past = true,
-      _ => self.unkept = true,
-    }
-  }
-
-  /// Stores fetched changeset rows and requests their full texts.
-  fn give_changeset_rows(
-    &mut self,
-    revs: Vec<Rev>,
-    rows: Vec<Vec<Option<crate::render::StoredRevision>>>,
-  ) {
-    let log = rows.into_iter().next().unwrap_or_default();
-    let Some(texts): Option<Vec<[u8; 32]>> = (log.len() == revs.len())
-      .then(|| log.into_iter().map(|row| row.map(|row| row.text)).collect())
-      .flatten()
-    else {
-      self.unkept = true;
-      return;
-    };
-    self.ask = NamedAsk::ChangesetTexts(revs);
-    self.want = Some(crate::render::Want::Texts {
-      texts,
-      most: self.room,
-    });
-  }
-
-  /// Enqueues fetched changeset texts in revision order.
-  fn give_changeset_texts(&mut self, revs: Vec<Rev>, texts: Vec<Vec<u8>>) {
-    if texts.len() != revs.len() {
-      self.unkept = true;
-      return;
-    }
-    self.changesets.extend(revs.into_iter().zip(texts));
-  }
-
-  /// Records fetched manifest index rows for planning.
-  fn give_plan_manifest_rows(
-    &mut self,
-    nodes: Vec<Node>,
-    rows: Vec<Vec<Option<crate::render::StoredRevision>>>,
-  ) {
-    let log = rows.into_iter().next().unwrap_or_default();
-    if log.len() != nodes.len() {
-      self.unkept = true;
-      return;
-    }
-    for (node, row) in nodes.into_iter().zip(log) {
-      match row {
-        Some(row) => {
-          self.manifest_rows.insert(node, row);
-        }
-        None => {
-          self.unkept = true;
-          return;
-        }
-      }
-    }
-  }
-
-  /// Replaces the manifest planning chunk queue with fetched chunks for rolling delta planning.
-  fn give_plan_manifest_chunks(&mut self, nodes: Vec<Node>, chunks: Vec<Vec<u8>>) {
-    self.manifest_chunks.clear();
-    if chunks.len() != nodes.len() {
-      self.unkept = true;
-      return;
-    }
-    self.manifest_chunks.extend(nodes.into_iter().zip(chunks));
-  }
-
-  /// Enqueues fetched manifest rows for the send stage.
-  fn give_send_manifest_rows(
-    &mut self,
-    entries: Vec<(usize, Node)>,
-    rows: Vec<Vec<Option<crate::render::StoredRevision>>>,
-  ) {
-    let log = rows.into_iter().next().unwrap_or_default();
-    if log.len() != entries.len() {
-      self.unkept = true;
-      return;
-    }
-    for ((at, node), row) in entries.into_iter().zip(log) {
-      let Some(row) = row else {
-        self.unkept = true;
-        return;
-      };
-      self.send_batch.push_back(SendManifest {
-        at,
-        node,
-        row,
-        send_base: None,
-        decided: false,
-        data: None,
-      });
-    }
-  }
-
-  /// Attaches fetched chunks or whole texts to the next `count` pending send-batch items.
-  fn give_send_manifest_data(&mut self, count: usize, payloads: Vec<Vec<u8>>) {
-    if payloads.len() != count {
-      self.unkept = true;
-      return;
-    }
-    for (item, payload) in self
-      .send_batch
-      .iter_mut()
-      .filter(|item| item.data.is_none())
-      .take(count)
-      .zip(payloads)
-    {
-      item.data = Some(payload);
-    }
-  }
-}
-
-/// A resolved manifest position (and optional resident text) for [`Named::changeset`].
-struct PlannedManifest {
-  /// Its position in the manifest log.
-  position: u64,
-  /// Its resident text, when read in memory rather than staged in `NamedStore::last_manifest`.
-  resident: Option<Vec<u8>>,
 }
 
 /// Where a [`Named`] walk stands.
@@ -2354,342 +2681,134 @@ enum NamedStage {
 }
 
 impl Named {
-  /// Pending changeset-store request, if any.
-  fn wants(&self) -> Option<&crate::render::Want> {
-    self.store.want.as_ref()
-  }
-
-  /// Feeds the changeset store's reply into [`NamedStore`].
-  fn give(&mut self, given: Given) {
-    self.store.give(given);
-  }
-
   /// The walk's next unit (the type's docs), what it lends and keeps charged to `room`: whether the manifests' group is
   /// written, the file section next ([`Named::pull`]).
   fn step(
     &mut self,
     store: &impl Store,
     (missing, version): (&pull::Ranges, Version),
+    logs: &mut LogTexts,
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
-    if self.store.texts_past {
-      return Err(Refusal::PastAdmission(crate::PastAdmission {
-        asked: self.store.room.saturating_add(1),
-        left: self.store.room,
-      }));
-    }
     match self.stage {
       NamedStage::Changelog(from) => {
-        if self.store.unkept {
-          return Err(no_changeset_text());
-        }
         let Some(rev) = missing.next_from(from) else {
           changegroup::put_end(out);
           self
             .manifests
             .sort_unstable_by_key(|(position, _, _)| *position);
-          // Drop planning scratch before streaming manifests.
-          self.store.changesets.clear();
-          self.store.manifest_rows.clear();
-          self.store.manifest_chunks.clear();
-          self.store.last_manifest = None;
           self.stage = NamedStage::Manifests(0);
           return Ok(false);
         };
-        if self.changeset(store, (missing, rev, version), room, out)? {
+        if self.changeset(store, (rev, version), logs, room, out)? {
           self.stage = NamedStage::Changelog(rev.saturating_add(1));
         }
         Ok(false)
       }
       NamedStage::Manifests(at) => {
-        if self.store.unkept {
-          return Err(no_manifest());
-        }
-        let Some((position, node, link)) = self.manifests.get(at).copied() else {
+        let Some((_, node, link)) = self.manifests.get(at).copied() else {
           changegroup::put_end(out);
           if version.has_tree_list() {
             changegroup::put_end(out);
           }
           return Ok(true);
         };
-        if self.send_manifest(store, (at, position, node, link), version, room, out)? {
-          self.stage = NamedStage::Manifests(at.saturating_add(1));
+        if let Some(logged) = store.manifest(&node, room)? {
+          put_whole(
+            (node, logged.parents, link, logged.flags),
+            version,
+            &logged.text,
+            room,
+            out,
+          )?;
+        } else {
+          let Some(text) = logs.given(&node) else {
+            logs.ask(store, WholeLog::Manifest, node)?;
+            return Ok(false);
+          };
+          let entry = store.manifest_entry(&node).ok_or_else(no_manifest)?;
+          room.charge(to_u64(text.len()))?;
+          put_whole(
+            (node, entry.parents, link, entry.flags),
+            version,
+            text,
+            room,
+            out,
+          )?;
         }
+        self.stage = NamedStage::Manifests(at.saturating_add(1));
         Ok(false)
       }
     }
   }
 
-  /// Requests a bounded batch of missing changeset rows starting from `rev`.
-  fn ask_changeset_batch(
+  /// Missing changeset `rev` written whole, linked to itself, and what its manifest names at the paths it lists planned:
+  /// whether it was taken. Its text and its manifest's are both in hand before anything is written: one not at hand is
+  /// asked of the changeset store ([`LogTexts`]) and the unit taken again once given (false), so a unit taken again
+  /// writes nothing twice.
+  fn changeset(
     &mut self,
     store: &impl Store,
-    missing: &pull::Ranges,
-    rev: Rev,
-    room: u64,
-  ) {
-    self.store.changesets.clear();
-    let rows_cap = store.rows_a_step().max(1);
-    let mut revs = Vec::new();
-    let mut nodes = Vec::new();
-    let mut cursor = rev;
-    while to_u64(revs.len()) < rows_cap {
-      let Some(next_rev) = missing.next_from(cursor) else {
-        break;
-      };
-      let Some(next_node) = store.node(next_rev) else {
-        break;
-      };
-      revs.push(next_rev);
-      nodes.push(next_node);
-      cursor = next_rev.saturating_add(1);
-    }
-    self.store.room = room;
-    self.store.ask = NamedAsk::ChangesetRows(revs);
-    self.store.want = Some(crate::render::Want::Rows {
-      logs: vec![(crate::push::intake::CHANGELOG_PATH.to_vec(), nodes)],
-    });
-  }
-
-  /// Requests a bounded batch of upcoming distinct manifest rows for planning.
-  fn ask_plan_manifest_rows(
-    &mut self,
-    store: &impl Store,
-    missing: &pull::Ranges,
-    (rev, manifest): (Rev, Node),
-    room: u64,
-  ) {
-    let rows_cap = store.rows_a_step().max(1);
-    let mut nodes = vec![manifest];
-    let mut seen = BTreeSet::from([manifest]);
-    let mut cursor = rev.saturating_add(1);
-    while to_u64(nodes.len()) < rows_cap {
-      let Some(next_rev) = missing.next_from(cursor) else {
-        break;
-      };
-      if let Some(next_mf) = store.manifest_node(next_rev)
-        && next_mf != NULL_NODE
-        && !self.store.manifest_rows.contains_key(&next_mf)
-        && seen.insert(next_mf)
-      {
-        nodes.push(next_mf);
-      }
-      cursor = next_rev.saturating_add(1);
-    }
-    self.store.room = room;
-    self.store.ask = NamedAsk::PlanManifestRows(nodes.clone());
-    self.store.want = Some(crate::render::Want::Rows {
-      logs: vec![(crate::push::intake::MANIFEST_PATH.to_vec(), nodes)],
-    });
-  }
-
-  /// Requests consecutive chainable manifest chunks starting from `(rev, manifest, row)`.
-  fn ask_plan_manifest_chunks(
-    &mut self,
-    store: &impl Store,
-    missing: &pull::Ranges,
-    (rev, manifest, row): (Rev, Node, crate::render::StoredRevision),
-    budget: u64,
-  ) {
-    self.store.manifest_chunks.clear();
-    let mut chunk_nodes = vec![manifest];
-    let mut places = vec![row.place];
-    let mut bytes = row.place.len;
-    let mut prev_id = row.text;
-    let mut cursor = rev.saturating_add(1);
-    while let Some(next_rev) = missing.next_from(cursor) {
-      cursor = next_rev.saturating_add(1);
-      let Some(next_mf) = store.manifest_node(next_rev) else {
-        break;
-      };
-      if next_mf == NULL_NODE || next_mf == manifest || chunk_nodes.last() == Some(&next_mf) {
-        continue;
-      }
-      let Some(next_row) = self.store.manifest_rows.get(&next_mf).copied() else {
-        break;
-      };
-      let chains = next_row.base.is_none() || next_row.base == Some(prev_id);
-      if !chains || bytes.saturating_add(next_row.place.len) > budget {
-        break;
-      }
-      bytes = bytes.saturating_add(next_row.place.len);
-      places.push(next_row.place);
-      chunk_nodes.push(next_mf);
-      prev_id = next_row.text;
-    }
-    self.store.room = budget;
-    self.store.ask = NamedAsk::PlanManifestChunks(chunk_nodes);
-    self.store.want = Some(crate::render::Want::Chunks { places });
-  }
-
-  /// Applies one queued `(queued_node, chunk)` onto `self.store.last_manifest` when its stored
-  /// row is known and chains cleanly onto `last_manifest` (or is a whole text). Returns `false` if
-  /// the queued entry cannot chain onto `last_manifest`.
-  fn apply_queued_manifest(
-    &mut self,
-    queued_node: Node,
-    chunk: Vec<u8>,
+    (rev, version): (Rev, Version),
+    logs: &mut LogTexts,
     room: &mut Admission,
+    out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
-    let Some(queued_row) = self.store.manifest_rows.get(&queued_node).copied() else {
+    let node = node_of(store, rev)?;
+    let parent =
+      |parent: Option<Rev>| parent.map_or(Ok(NULL_NODE), |parent| node_of(store, parent));
+    let [first, second] = parents_of(store, rev)?;
+    let parents = [parent(first)?, parent(second)?];
+    let lent = store.changeset_text(rev, room)?;
+    if lent.is_none() && logs.given(&node).is_none() {
+      logs.ask(store, WholeLog::Changelog, node)?;
       return Ok(false);
+    }
+    let manifest = {
+      let text = lent
+        .as_deref()
+        .or_else(|| logs.given(&node))
+        .ok_or_else(no_changeset_text)?;
+      read_changeset(text)?.0
     };
-    let full = match queued_row.base {
-      None => chunk,
-      Some(base_id) => {
-        let Some((prev_id, prev_text)) = self.store.last_manifest.as_ref() else {
-          return Ok(false);
-        };
-        if *prev_id != base_id {
-          return Ok(false);
-        }
-        delta::apply(prev_text, &chunk, room).map_err(|_| no_manifest())?
+    let logged = store.manifest(&manifest, room)?;
+    if logged.is_none() && logs.given(&manifest).is_none() {
+      logs.ask(store, WholeLog::Manifest, manifest)?;
+      return Ok(false);
+    }
+    let text = match lent.as_deref() {
+      Some(text) => text,
+      None => {
+        let text = logs.given(&node).ok_or_else(no_changeset_text)?;
+        room.charge(to_u64(text.len()))?;
+        text
       }
     };
-    self.store.last_manifest = Some((queued_row.text, full));
-    Ok(true)
-  }
-
-  /// Ensures `self.store.last_manifest` holds `manifest`'s full text for planning, asking the
-  /// changeset store (returning `Ok(false)`) when rows, chunks, or a full text must be fetched.
-  fn load_plan_manifest(
-    &mut self,
-    store: &impl Store,
-    (missing, rev, manifest): (&pull::Ranges, Rev, Node),
-    room: &mut Admission,
-  ) -> Result<bool, Refusal> {
-    let Some(row) = self.store.manifest_rows.get(&manifest).copied() else {
-      self.ask_plan_manifest_rows(store, missing, (rev, manifest), room.left());
-      return Ok(false);
-    };
-    if self
-      .store
-      .last_manifest
-      .as_ref()
-      .is_some_and(|(id, _)| *id == row.text)
-    {
-      return Ok(true);
-    }
-    // Advance through any queued chunks up to `manifest` (commits with no touched files skip
-    // `load_plan_manifest`, leaving their intermediate delta in `manifest_chunks` ahead of the
-    // next manifest that chains onto it). If `manifest` is not queued or the chain diverges, drop
-    // the stale queue so we never loop re-fetching behind an unconsumed front entry.
-    if self
-      .store
-      .manifest_chunks
-      .iter()
-      .any(|(queued, _)| *queued == manifest)
-    {
-      while let Some((queued, chunk)) = self.store.manifest_chunks.pop_front() {
-        if !self.apply_queued_manifest(queued, chunk, room)? {
-          self.store.manifest_chunks.clear();
-          break;
-        }
-        if queued == manifest {
-          return Ok(true);
-        }
+    let (position, manifest_text) = match &logged {
+      Some(logged) => (logged.position, logged.text.as_ref()),
+      None => {
+        let text = logs.given(&manifest).ok_or_else(no_manifest)?;
+        let entry = store.manifest_entry(&manifest).ok_or_else(no_manifest)?;
+        room.charge(to_u64(text.len()))?;
+        (entry.position, text)
       }
-    } else {
-      self.store.manifest_chunks.clear();
+    };
+    put_whole((node, parents, node, 0), version, text, room, out)?;
+    let (_, touched) = read_changeset(text)?;
+    manifest::decode(manifest_text).map_err(|_| no_manifest())?;
+    if self.seen_manifests.insert(manifest) {
+      room.charge_items::<(u64, Node, Node)>(1)?;
+      self.manifests.push((position, manifest, node));
     }
-    let chainable = row.base.is_none()
-      || self
-        .store
-        .last_manifest
-        .as_ref()
-        .is_some_and(|(id, _)| Some(*id) == row.base);
-    if chainable {
-      self.ask_plan_manifest_chunks(store, missing, (rev, manifest, row), room.left());
-    } else {
-      self.store.room = room.left();
-      self.store.ask = NamedAsk::PlanManifestText(row.text);
-      self.store.want = Some(crate::render::Want::Texts {
-        texts: vec![row.text],
-        most: room.left(),
-      });
-    }
-    Ok(false)
-  }
-
-  /// Parses a changeset's manifest node and touched paths.
-  fn parse_changeset_touched(bytes: &[u8]) -> Result<(Node, Vec<Vec<u8>>), Refusal> {
-    let (manifest, touched_raw) = read_changeset(bytes)?;
-    let touched = touched_raw
+    for path in touched
       .split(|byte| *byte == NEWLINE)
       .filter(|path| !path.is_empty())
-      .map(<[u8]>::to_vec)
-      .collect();
-    Ok((manifest, touched))
-  }
-
-  /// Resolves `manifest`'s log position and ensures its text is available (either returned or in
-  /// `self.store.last_manifest`) when `need_text` is true; returns `Ok(None)` when paused on the
-  /// changeset store.
-  fn resolve_plan_manifest(
-    &mut self,
-    store: &impl Store,
-    (missing, rev, manifest, need_text): (&pull::Ranges, Rev, Node, bool),
-    room: &mut Admission,
-  ) -> Result<Option<PlannedManifest>, Refusal> {
-    if !need_text {
-      if let Some(entry) = store.manifest_entry(&manifest) {
-        return Ok(Some(PlannedManifest {
-          position: entry.position,
-          resident: None,
-        }));
-      }
-      let logged = store.manifest(&manifest, room)?.ok_or_else(no_manifest)?;
-      manifest::decode(&logged.text).map_err(|_| no_manifest())?;
-      return Ok(Some(PlannedManifest {
-        position: logged.position,
-        resident: None,
-      }));
-    }
-    if self.manifest_resident {
-      if let Some(logged) = store.manifest(&manifest, room)? {
-        manifest::decode(&logged.text).map_err(|_| no_manifest())?;
-        return Ok(Some(PlannedManifest {
-          position: logged.position,
-          resident: Some(logged.text.into_owned()),
-        }));
-      }
-      self.manifest_resident = false;
-    }
-    let entry = store.manifest_entry(&manifest).ok_or_else(no_manifest)?;
-    if !self.load_plan_manifest(store, (missing, rev, manifest), room)? {
-      return Ok(None);
-    }
-    Ok(Some(PlannedManifest {
-      position: entry.position,
-      resident: None,
-    }))
-  }
-
-  /// Plans any unseen file revisions named by `touched` in either `resident` or
-  /// `self.store.last_manifest` (zero copy via disjoint field borrows).
-  fn plan_touched_files(
-    &mut self,
-    store: &impl Store,
-    touched: &[Vec<u8>],
-    node: Node,
-    resident: Option<&[u8]>,
-    room: &mut Admission,
-  ) -> Result<(), Refusal> {
-    let manifest_text = resident
-      .or_else(|| {
-        self
-          .store
-          .last_manifest
-          .as_ref()
-          .map(|(_, text)| text.as_slice())
-      })
-      .unwrap_or(&[]);
-    for path in touched {
+    {
       let Some(found) = manifest::find(manifest_text, path) else {
         continue;
       };
-      if !self.seen_files.insert((path.clone(), found.node)) {
+      if !self.seen_files.insert((path.to_vec(), found.node)) {
         continue;
       }
       let entry = store.file_entry(path, &found.node).ok_or(Refusal::Store {
@@ -2701,7 +2820,7 @@ impl Named {
         .rev(&entry.link)
         .is_some_and(|rev| self.held.contains(rev))
       {
-        self.files.entry(path.clone()).or_default().push((
+        self.files.entry(path.to_vec()).or_default().push((
           entry.position,
           PlannedRevision {
             node: found.node,
@@ -2711,232 +2830,6 @@ impl Named {
         ));
       }
     }
-    Ok(())
-  }
-
-  /// Missing changeset `rev` written whole, linked to itself, and what its manifest names at the
-  /// paths it lists planned. Returns `false` when paused on a changeset-store request.
-  fn changeset(
-    &mut self,
-    store: &impl Store,
-    (missing, rev, version): (&pull::Ranges, Rev, Version),
-    room: &mut Admission,
-    out: &mut Vec<u8>,
-  ) -> Result<bool, Refusal> {
-    let node = node_of(store, rev)?;
-    let parent =
-      |parent: Option<Rev>| parent.map_or(Ok(NULL_NODE), |parent| node_of(store, parent));
-    let [first, second] = parents_of(store, rev)?;
-    let parents = [parent(first)?, parent(second)?];
-    let from_store = self
-      .store
-      .changesets
-      .front()
-      .is_some_and(|(queued, _)| *queued == rev);
-    let (text_owned, manifest, touched) = if from_store {
-      let bytes = self
-        .store
-        .changesets
-        .front()
-        .map_or(&[][..], |(_, bytes)| bytes.as_slice());
-      let (manifest, touched) = Self::parse_changeset_touched(bytes)?;
-      (None, manifest, touched)
-    } else if self.changeset_resident
-      && let Some(text) = store.changeset_text(rev, room)?
-    {
-      let owned = text.into_owned();
-      let (manifest, touched) = Self::parse_changeset_touched(&owned)?;
-      (Some(owned), manifest, touched)
-    } else {
-      self.changeset_resident = false;
-      self.ask_changeset_batch(store, missing, rev, room.left());
-      return Ok(false);
-    };
-    let Some(PlannedManifest {
-      position: manifest_pos,
-      resident: resident_manifest,
-    }) = self.resolve_plan_manifest(store, (missing, rev, manifest, !touched.is_empty()), room)?
-    else {
-      return Ok(false);
-    };
-    let popped = if from_store {
-      self.store.changesets.pop_front().map(|(_, bytes)| bytes)
-    } else {
-      text_owned
-    };
-    put_whole(
-      (node, parents, node, 0),
-      version,
-      popped.as_deref().unwrap_or(&[]),
-      room,
-      out,
-    )?;
-    if self.seen_manifests.insert(manifest) {
-      room.charge_items::<(u64, Node, Node)>(1)?;
-      self.manifests.push((manifest_pos, manifest, node));
-    }
-    if !touched.is_empty() {
-      self.plan_touched_files(store, &touched, node, resident_manifest.as_deref(), room)?;
-    }
-    Ok(true)
-  }
-
-  /// Requests a bounded batch of manifest rows starting at `at` for the send stage.
-  fn ask_send_manifest_rows(&mut self, store: &impl Store, at: usize, budget: u64) {
-    self.store.send_batch.clear();
-    let most = usize::try_from(
-      budget
-        .checked_div(to_u64(core::mem::size_of::<SendManifest>()).max(1))
-        .unwrap_or(budget),
-    )
-    .unwrap_or(usize::MAX)
-    .max(1);
-    let rows_cap = usize::try_from(store.rows_a_step().max(1)).unwrap_or(usize::MAX);
-    let take = most
-      .min(rows_cap)
-      .min(self.manifests.len().saturating_sub(at))
-      .max(1);
-    let mut entries = Vec::with_capacity(take);
-    let mut nodes = Vec::with_capacity(take);
-    for offset in 0..take {
-      let idx = at.saturating_add(offset);
-      if let Some(&(_, mf_node, _)) = self.manifests.get(idx) {
-        entries.push((idx, mf_node));
-        nodes.push(mf_node);
-      }
-    }
-    self.store.room = budget;
-    self.store.ask = NamedAsk::SendManifestRows(entries);
-    self.store.want = Some(crate::render::Want::Rows {
-      logs: vec![(crate::push::intake::MANIFEST_PATH.to_vec(), nodes)],
-    });
-  }
-
-  /// Marks each undecided item in `send_batch` as either a stored delta (against a base already
-  /// sent or earlier in this batch) or a whole-text fetch.
-  fn decide_send_batch(&mut self) {
-    if !self.store.send_batch.iter().any(|item| !item.decided) {
-      return;
-    }
-    let mut planned: BTreeMap<[u8; 32], Node> = BTreeMap::new();
-    for item in &mut self.store.send_batch {
-      if !item.decided {
-        item.send_base = match item.row.base {
-          None => Some(NULL_NODE),
-          Some(base_id) => self
-            .store
-            .sent_manifests
-            .get(&base_id)
-            .or_else(|| planned.get(&base_id))
-            .copied(),
-        };
-        item.decided = true;
-      }
-      planned.insert(item.row.text, item.node);
-    }
-  }
-
-  /// Requests chunks (for stored deltas/wholes) or a full text for the front of `send_batch`.
-  fn ask_send_batch_data(&mut self, budget: u64) {
-    let front_chunk = self
-      .store
-      .send_batch
-      .front()
-      .is_some_and(|item| item.send_base.is_some());
-    self.store.room = budget;
-    if front_chunk {
-      let mut places = Vec::new();
-      let mut bytes = 0_u64;
-      for item in self.store.send_batch.iter().filter(|i| i.data.is_none()) {
-        if item.send_base.is_none()
-          || (!places.is_empty() && bytes.saturating_add(item.row.place.len) > budget)
-        {
-          break;
-        }
-        bytes = bytes.saturating_add(item.row.place.len);
-        places.push(item.row.place);
-      }
-      self.store.ask = NamedAsk::SendManifestChunks(places.len());
-      self.store.want = Some(crate::render::Want::Chunks { places });
-    } else if let Some(item) = self.store.send_batch.iter().find(|i| i.data.is_none()) {
-      self.store.ask = NamedAsk::SendManifestTexts(1);
-      self.store.want = Some(crate::render::Want::Texts {
-        texts: vec![item.row.text],
-        most: budget,
-      });
-    }
-  }
-
-  /// Sends manifest `at` (`position`, `node`, `link`) in `NamedStage::Manifests`: emits stored
-  /// deltas verbatim when the base was already sent in this answer (cutting partial-clone manifest
-  /// bandwidth and CPU by orders of magnitude), falling back to `Want::Texts` only at chain starts.
-  /// Returns `false` when paused on a changeset-store request.
-  fn send_manifest(
-    &mut self,
-    store: &impl Store,
-    (at, position, node, link): (usize, u64, Node, Node),
-    version: Version,
-    room: &mut Admission,
-    out: &mut Vec<u8>,
-  ) -> Result<bool, Refusal> {
-    let ready_front = self
-      .store
-      .send_batch
-      .front()
-      .is_some_and(|item| item.at == at);
-    if self.manifest_resident && !ready_front && self.store.send_batch.is_empty() {
-      if let Some(logged) = store.manifest(&node, room)? {
-        put_whole(
-          (node, logged.parents, link, logged.flags),
-          version,
-          &logged.text,
-          room,
-          out,
-        )?;
-        self.last_sent = Some((position, node));
-        return Ok(true);
-      }
-      self.manifest_resident = false;
-    }
-    if !ready_front {
-      self.ask_send_manifest_rows(store, at, room.left());
-      return Ok(false);
-    }
-    self.decide_send_batch();
-    if self
-      .store
-      .send_batch
-      .front()
-      .is_some_and(|item| item.data.is_none())
-    {
-      self.ask_send_batch_data(room.left());
-      return Ok(false);
-    }
-    let Some(SendManifest {
-      node: sent_node,
-      row,
-      send_base,
-      data: Some(data),
-      ..
-    }) = self.store.send_batch.pop_front()
-    else {
-      return Err(no_manifest());
-    };
-    let FileEntry { parents, flags, .. } =
-      store.manifest_entry(&sent_node).ok_or_else(no_manifest)?;
-    match send_base {
-      Some(base) if base != NULL_NODE => {
-        put_delta_version(
-          (sent_node, parents, link, flags),
-          (base, &data),
-          version,
-          room,
-          out,
-        )?;
-      }
-      _ => put_whole((sent_node, parents, link, flags), version, &data, room, out)?,
-    }
-    self.store.sent_manifests.insert(row.text, sent_node);
     Ok(true)
   }
 
@@ -2955,30 +2848,6 @@ impl Named {
       .collect();
     Pull::new(files, self.held)
   }
-}
-
-/// A revision written as a stored delta against `base` in `version`, charged to `room`.
-fn put_delta_version(
-  (node, parents, link, flags): (Node, [Node; 2], Node, u16),
-  (base, data): (Node, &[u8]),
-  version: Version,
-  room: &mut Admission,
-  out: &mut Vec<u8>,
-) -> Result<(), Refusal> {
-  room.charge(to_u64(data.len()))?;
-  let revision = Revision {
-    node,
-    p1: parents[0],
-    p2: parents[1],
-    base,
-    link,
-    flags: if version == Version::V02 { 0 } else { flags },
-    info: None,
-    protocol_flags: 0,
-    data,
-    sidedata: None,
-  };
-  changegroup::put_revision(&revision, version, out).map_err(|_| unencodable("a revision"))
 }
 
 /// A revision written whole against the null base in `version`, its delta charged to `room`.

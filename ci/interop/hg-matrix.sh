@@ -3,7 +3,9 @@
 # for git: starts `slates anchor` with its HTTP and SSH edges on loopback, makes a Mercurial repository, pushes a real
 # repository into it over HTTP (the token as Basic's password), then runs clone, verify, log, annotate, diff,
 # bookmarks, tags, named branches, merge, pull, rebase, incoming/outgoing, a stream clone and SSH clone/pull/push
-# against it, printing PASS or FAIL and the seconds for each.
+# against it, then changeset evolution (`experimental.evolution = all`) on a non-publishing repository of its own: an
+# amend and a rebase pushed with their markers, a clone holding the markers and none of the obsolete drafts and
+# verifying clean, and a marker made on the clone's side pulled back. Prints PASS or FAIL and the seconds for each.
 #
 # Usage: ci/interop/hg-matrix.sh SLATES_BINARY SOURCE_REPOSITORY WORK_DIRECTORY
 #   SOURCE_REPOSITORY: a local Mercurial repository (a clone of hg's own, say); PUSH_REV (default every head) names
@@ -29,9 +31,15 @@ ROWS=()
 daemon_rss() {
   ps -axo rss=,command= 2>/dev/null | grep -F -- "--instance $INSTANCE daemon" | grep -v grep | awk '{s+=$1} END {print s+0}'
 }
+# RSS_MEASURED: 1 where ps lists resident sizes (it lists this script's own), else 0. Git Bash's ps on Windows lists
+# none, and every row there read 0 MiB (CI run 45644433352), so there each figure is printed `unmeasured`, never 0.
+RSS_MEASURED=0
+ps -axo pid=,rss= 2>/dev/null | awk -v me="$$" '$1 == me && $2 > 0 {found = 1} END {exit !found}' && RSS_MEASURED=1
+# rss_shown KIB: KIB as whole MiB, or `unmeasured` where ps lists no resident sizes.
+rss_shown() { if [ "$RSS_MEASURED" = 1 ]; then echo "$(($1 / 1024))MiB"; else echo unmeasured; fi; }
 # RSS_PERIOD: seconds between a row's samples of the daemon's resident memory (default 1). Each row's peak is printed
 # with it (rss=), and the whole run's after the summary, so a matrix records the memory each phase takes; where ps
-# cannot list the daemon (Git Bash on Windows) every figure reads 0.
+# cannot list the daemon (Git Bash on Windows) every figure reads `unmeasured` and no sampler runs.
 RSS_PERIOD=${RSS_PERIOD:-1}
 RUN_PEAK_KIB=0
 row() {
@@ -40,17 +48,20 @@ row() {
   mkdir -p "$WORK/logs"
   start=$(date +%s)
   daemon_rss >"$peak"
-  ( top=0; while :; do now=$(daemon_rss); [ "$now" -gt "$top" ] && { top=$now; echo "$top" >"$peak"; }
-    sleep "$RSS_PERIOD"; done ) &
-  sampler=$!
+  sampler=""
+  if [ "$RSS_MEASURED" = 1 ]; then
+    ( top=0; while :; do now=$(daemon_rss); [ "$now" -gt "$top" ] && { top=$now; echo "$top" >"$peak"; }
+      sleep "$RSS_PERIOD"; done ) &
+    sampler=$!
+  fi
   perl -e 'alarm shift; exec @ARGV or exit 127' "$STEP_LIMIT" "$@" >"$log" 2>&1
   code=$?
   end=$(date +%s)
-  kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
+  [ -n "$sampler" ] && { kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null; }
   kib=$(cat "$peak" 2>/dev/null || echo 0)
   [ "$kib" -gt "$RUN_PEAK_KIB" ] && RUN_PEAK_KIB=$kib
-  if [ "$code" -eq 0 ]; then ROWS+=("PASS $name $((end - start))s rss=$((kib / 1024))MiB"); else
-    ROWS+=("FAIL $name $((end - start))s rss=$((kib / 1024))MiB exit=$code: $(tail -3 "$log" | tr '\n' ' ' | cut -c1-300)")
+  if [ "$code" -eq 0 ]; then ROWS+=("PASS $name $((end - start))s rss=$(rss_shown "$kib")"); else
+    ROWS+=("FAIL $name $((end - start))s rss=$(rss_shown "$kib") exit=$code: $(tail -3 "$log" | tr '\n' ' ' | cut -c1-300)")
     FAILED=1
   fi
   echo "${ROWS[${#ROWS[@]}-1]}"
@@ -135,7 +146,35 @@ row ssh-pull "${HG[@]}" -R a pull -q "$SSHURL"
 row ssh-push bash -c "${HG[*]} clone -q a f && cd f && echo ssh >ssh.txt && ${HG[*]} commit -qAm ssh \
   && ${HG[*]} push -r . $SSHURL"
 
+# Changeset evolution (GAPS "Changeset evolution served"; §4.17.3 decisions 3 and 4): a repository of its own, not
+# publishing, so pushed changesets stay draft and may be rewritten; every command with `experimental.evolution = all`.
+EVURL="http://127.0.0.1:$HTTP/evolve"
+EVO="${HG[*]} --config experimental.evolution=all"
+# The binary's path reaches the row's shell as an environment variable, expanded there quoted: pasted into the command's
+# text, a Windows path's backslashes were taken by that shell (CI run 45612515778, windows-latest: "D:aslatesslates...").
+export SLATES INSTANCE
+row evo-repository bash -c '"$SLATES" --instance "$INSTANCE" repository create evolve --tool hg >/dev/null \
+  && "$SLATES" --instance "$INSTANCE" repository policy evolve --hg-publish false >/dev/null'
+# Drafts `a` and `b` pushed, `b` amended and pushed again: the server tells its one new marker in 7.2's words.
+row evo-amend-push bash -c "$EVO init ev && cd ev && echo a >a && $EVO commit -qAm a && echo b >b \
+  && $EVO commit -qAm b && $EVO push -q $EVURL && echo b2 >b && $EVO commit -q --amend -m 'b amended' \
+  && $EVO push $EVURL >amend.out 2>&1; cat amend.out; grep -q '1 new obsolescence markers' amend.out"
+# `c` made on `a` (rev 0) and rebased onto the amended `b` (rev 2; `b`, rev 1, is hidden), then pushed with its marker.
+row evo-rebase-push bash -c "cd ev && $EVO update -q -r 0 && echo c >c && $EVO commit -qAm c \
+  && $EVO rebase -q -s 3 -d 2 && $EVO push -q $EVURL"
+# A clone takes both markers and the successors, none of the drafts they obsolete (7.2's served view), all draft.
+row evo-clone bash -c "$EVO clone -q $EVURL ev2 && [ \"\$($EVO -R ev2 debugobsolete | wc -l | tr -d ' ')\" = 2 ] \
+  && [ \"\$($EVO -R ev2 log --hidden -T '{desc}\\n' | sort | tr '\\n' ,)\" = 'a,b amended,c,' ] \
+  && [ -z \"\$($EVO -R ev2 log --hidden -r 'not draft()' -T x)\" ]"
+row evo-verify $EVO -R ev2 verify -q
+# A marker made on the clone's side (its tip, the rebased `c`, amended there) pushed, then pulled back by the first
+# client: its third marker, and its own `b`, `c` and rebased `c` the three obsolete.
+row evo-markers-back bash -c "cd ev2 && $EVO update -q -r tip && echo c2 >c && $EVO commit -q --amend -m 'c amended' \
+  && $EVO push -q $EVURL && cd ../ev && $EVO pull -q $EVURL \
+  && [ \"\$($EVO debugobsolete | wc -l | tr -d ' ')\" = 3 ] \
+  && [ \"\$($EVO log --hidden -r 'obsolete()' -T x)\" = xxx ]"
+
 echo "---- summary ($(printf '%s\n' "${ROWS[@]}" | grep -c '^PASS') of ${#ROWS[@]} passed)"
-echo "daemon peak RSS over every row: $((RUN_PEAK_KIB / 1024)) MiB"
+echo "daemon peak RSS over every row: $(rss_shown "$RUN_PEAK_KIB")"
 printf '%s\n' "${ROWS[@]}"
 exit $FAILED

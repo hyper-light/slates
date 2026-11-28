@@ -253,13 +253,19 @@ pub(crate) const AHEAD_BROUGHT: &str = "vcs_store.git_resident.ahead_brought";
 pub(crate) const STOPPED_BROUGHT: &str = "vcs_store.git_resident.stopped_brought";
 
 /// A fetch's look-ahead (A-864 piece 2; main 01a20182's ruling of 2026-11-22): before its next turn, off the turn, the
-/// let-go window its last turn stopped at, and those of the [`LOOK_AHEAD_WINDOWS`] its next turn reads first, brought
-/// back from the node's store; the turn then reads on without meeting one, and one reading past them stops cleanly at a
+/// windows its cursor has passed let go ([`let_go_behind`]), then the let-go window its last turn stopped at, and those
+/// of the [`LOOK_AHEAD_WINDOWS`] its next turn reads first, brought back from the node's store; the turn then reads on without meeting one, and one reading past them stops cleanly at a
 /// unit's boundary, nothing of it written (`slates_git::store::Upload::waiting`).
 pub(crate) async fn read_ahead(
   reads: crate::vcs_http::git::upload::PackReads,
   resident: &mut crate::vcs_http::git::upload::Resident,
 ) {
+  // What the cursor has passed is let go first, so the windows brought back for this turn never sit beside those of the
+  // last (main 01a20182, 2026-11-25: TSan diag 8 held four, the last turn's two and this one's two, against a turn's
+  // look-ahead and the window it stopped at).
+  if reads.next.is_some() {
+    let _ = crate::state::with_state_counted(|state| let_go_behind(state, resident, reads.next));
+  }
   // The window a read stopped at is pinned to the object under way (`Brought::pinned`): its read may need it wherever
   // it lies.
   if let Some(stopped) = reads.stopped
@@ -447,9 +453,18 @@ pub(crate) const BRING_BACK_PAST_PATIENCE: &str = "vcs_store.git_resident.bring_
 pub(crate) async fn bring_back_within(
   waited: slates_git::store::packed::Waited,
 ) -> Result<u64, super::read_through::ReadThroughRefused> {
+  bring_back_window_within(waited)
+    .await
+    .map(|brought| brought.map_or(0, |(_, len)| len))
+}
+
+/// [`bring_back_within`], naming the window it brought back and its bytes ([`super::read_through::bring_back_window`]).
+pub(crate) async fn bring_back_window_within(
+  waited: slates_git::store::packed::Waited,
+) -> Result<Option<(slates_vcs::ContentId, u64)>, super::read_through::ReadThroughRefused> {
   match slates_rt::futures::within(
     crate::vcs_share::wait::PATIENCE_NS,
-    super::read_through::bring_back(waited),
+    super::read_through::bring_back_window(waited),
   )
   .await
   {
@@ -459,6 +474,17 @@ pub(crate) async fn bring_back_within(
       Err(super::read_through::ReadThroughRefused::NoStore)
     }
   }
+}
+
+/// Brings back `waited`, the let-go window a reader with a slot of its own met (a push's,
+/// `git_push::ReceivePack::bring_back_waited`), pinning it in `resident` so concurrent fetches
+/// cannot evict it before the caller's next turn.
+pub(crate) async fn brought_back_own_into(
+  waited: slates_git::store::packed::Waited,
+  resident: &mut crate::vcs_http::git::upload::Resident,
+) -> bool {
+  let _ = brought_one(waited, resident, None).await;
+  true
 }
 
 /// Brings back the let-go window a read of git repository `id` met and noted (`Repository::waiting`), pinning it in
@@ -496,6 +522,13 @@ pub(crate) async fn brought_back_waited(id: RepositoryId) -> bool {
     })
   })
   .flatten();
+  brought_back_own(waited).await
+}
+
+/// Brings back `waited`, the let-go window a reader with a slot of its own met (a push's,
+/// `git_push::ReceivePack::take_waited`), within its patience; whether there was one. A bring-back refused is counted
+/// [`RESIDENT_REFUSED`], and the read that met it refuses typed next turn (`slates_git::away`).
+pub(crate) async fn brought_back_own(waited: Option<slates_git::store::packed::Waited>) -> bool {
   let Some(waited) = waited else {
     return false;
   };
@@ -680,7 +713,347 @@ pub(crate) fn hold_in(
   })
 }
 
-/// Runs `step` over the generation `hold` holds, counted as [`lend_on`] counts a step; none when its fork is gone.
+/// Counters: a fetch's steps past the shard's step quantum on its clock, each counted under the phase of the step that
+/// took longest (main 01a20182's order of 2026-11-25: 78 to 87 % of a clone's polls past the quantum once the walk took a
+/// tree's entries one a unit, the encoding's units past their budget only 187 to 1,105 of them): the served refs and the
+/// pack source made (refs), the stores lent (lend), the answer's own step (work), the lend settled (settle), and the
+/// step's writes and usage counted after (count). Format: counter names.
+pub(crate) const LONG_STEPS_BY_PHASE: [&str; 5] = [
+  "vcs_store.git_upload.long_steps.refs",
+  "vcs_store.git_upload.long_steps.lend",
+  "vcs_store.git_upload.long_steps.work",
+  "vcs_store.git_upload.long_steps.settle",
+  "vcs_store.git_upload.long_steps.count",
+];
+
+/// Counter: a fetch's steps over its generation's fork, each one ([`lend_held_in`]): what [`LONG_STEPS_BY_PHASE`]'s counts
+/// are a share of. Format: a counter name.
+pub(crate) const STEPS: &str = "vcs_store.git_upload.steps";
+
+/// Counted most: the longest each phase of a fetch's step took, in nanoseconds, in [`LONG_STEPS_BY_PHASE`]'s order.
+/// Format: counter names.
+pub(crate) const PHASE_NS_MOST: [&str; 5] = [
+  "vcs_store.git_upload.phase_ns_most.refs",
+  "vcs_store.git_upload.phase_ns_most.lend",
+  "vcs_store.git_upload.phase_ns_most.work",
+  "vcs_store.git_upload.phase_ns_most.settle",
+  "vcs_store.git_upload.phase_ns_most.count",
+];
+
+/// Counts the phases of one fetch step from their bounds on the shard's clock, `bounds` the step's start then each
+/// phase's end: each phase's longest kept, and the step, where it ran past `quantum_ns`, counted long under its longest
+/// phase ([`LONG_STEPS_BY_PHASE`]).
+/// Counters: a fetch step past the quantum by its answer's own work ([`LONG_STEPS_BY_PHASE`]'s work), counted again under
+/// the stage of that work that took longest (main 01a20182's order of 2026-11-25: bench7's clone, 256,298 of its 262,675
+/// steps long by their work, up to 15-17 ms against a 49.8 µs quantum, the fixed overhead never): choosing the pack's
+/// objects (choose: the negotiation and its walk, all of the work but the pack source's), the pack's plan begun (begin:
+/// `PackSource::begin`), and its bytes streamed (write: `PackSource::write`). Format: counter names.
+pub(crate) const LONG_WORK_BY_STAGE: [&str; 3] = [
+  "vcs_store.git_upload.long_work.choose",
+  "vcs_store.git_upload.long_work.begin",
+  "vcs_store.git_upload.long_work.write",
+];
+
+/// Counted most: the longest each stage of a fetch step's work took, in nanoseconds, in [`LONG_WORK_BY_STAGE`]'s order.
+/// Format: counter names.
+pub(crate) const WORK_NS_MOST: [&str; 3] = [
+  "vcs_store.git_upload.work_ns_most.choose",
+  "vcs_store.git_upload.work_ns_most.begin",
+  "vcs_store.git_upload.work_ns_most.write",
+];
+
+/// Counters: a fetch's choosing units past the step quantum on the shard's clock, by the negotiation's kind of unit
+/// (`slates_git::negotiation::UnitKind`, in its `ALL` order; main 01a20182's order of 2026-11-25: choosing was 82 % of a
+/// clone's long steps, the slowest 9.6 ms), each unit timed between the `spent` asks around it. Format: counter names.
+pub(crate) const LONG_UNITS: [&str; slates_git::negotiation::KINDS] = [
+  "vcs_store.git_upload.long_units.ready",
+  "vcs_store.git_upload.long_units.cut",
+  "vcs_store.git_upload.long_units.tips",
+  "vcs_store.git_upload.long_units.mark",
+  "vcs_store.git_upload.long_units.open_tree",
+  "vcs_store.git_upload.long_units.take_entry",
+  "vcs_store.git_upload.long_units.frame",
+  "vcs_store.git_upload.long_units.commits",
+  "vcs_store.git_upload.long_units.edges",
+  "vcs_store.git_upload.long_units.haves",
+  "vcs_store.git_upload.long_units.choose",
+  "vcs_store.git_upload.long_units.wants",
+  "vcs_store.git_upload.long_units.carried",
+  "vcs_store.git_upload.long_units.tags",
+  "vcs_store.git_upload.long_units.done",
+];
+
+/// Counters: a fetch's choosing units of each kind, all of them, in [`LONG_UNITS`]'s order: what each kind's long units
+/// and the read cache's hits are a share of (main 01a20182's A/B of 2026-11-25: the long ones alone move with the
+/// shard's live quantum, so a total read from them was an inference). Format: counter names.
+pub(crate) const UNITS_BY_KIND: [&str; slates_git::negotiation::KINDS] = [
+  "vcs_store.git_upload.units.ready",
+  "vcs_store.git_upload.units.cut",
+  "vcs_store.git_upload.units.tips",
+  "vcs_store.git_upload.units.mark",
+  "vcs_store.git_upload.units.open_tree",
+  "vcs_store.git_upload.units.take_entry",
+  "vcs_store.git_upload.units.frame",
+  "vcs_store.git_upload.units.commits",
+  "vcs_store.git_upload.units.edges",
+  "vcs_store.git_upload.units.haves",
+  "vcs_store.git_upload.units.choose",
+  "vcs_store.git_upload.units.wants",
+  "vcs_store.git_upload.units.carried",
+  "vcs_store.git_upload.units.tags",
+  "vcs_store.git_upload.units.done",
+];
+
+/// Counted most: the longest unit of each kind, in nanoseconds, in [`LONG_UNITS`]'s order. Format: counter names.
+pub(crate) const UNIT_NS_MOST: [&str; slates_git::negotiation::KINDS] = [
+  "vcs_store.git_upload.unit_ns_most.ready",
+  "vcs_store.git_upload.unit_ns_most.cut",
+  "vcs_store.git_upload.unit_ns_most.tips",
+  "vcs_store.git_upload.unit_ns_most.mark",
+  "vcs_store.git_upload.unit_ns_most.open_tree",
+  "vcs_store.git_upload.unit_ns_most.take_entry",
+  "vcs_store.git_upload.unit_ns_most.frame",
+  "vcs_store.git_upload.unit_ns_most.commits",
+  "vcs_store.git_upload.unit_ns_most.edges",
+  "vcs_store.git_upload.unit_ns_most.haves",
+  "vcs_store.git_upload.unit_ns_most.choose",
+  "vcs_store.git_upload.unit_ns_most.wants",
+  "vcs_store.git_upload.unit_ns_most.carried",
+  "vcs_store.git_upload.unit_ns_most.tags",
+  "vcs_store.git_upload.unit_ns_most.done",
+];
+
+/// Counter: a fetch's choosing step that ran past the span its pace allowed (`slates_pace::Report::allowed_ns`: its
+/// quantum, or the quanta it took while nobody else waited, A-783) by more than its last unit ran past that kind's
+/// estimate, none of its units alone past the quantum: a unit granted though its estimate crossed the span (main's order
+/// of 2026-11-25). Zero where the choose
+/// is paced by fit. `rt.long_steps` counts every poll past one quantum, A-783's allowed spans among them, so it is no
+/// count of overruns; this and [`LONG_UNITS`] are. Format: a counter name.
+pub(crate) const CHOOSE_OVERRAN: &str = "vcs_store.git_upload.choose_overran";
+
+thread_local! {
+  /// This shard thread's choosing units since its last count ([`count_units`]): by kind, all of them, those past the
+  /// quantum and the longest, filled by the `spent` asks of [`ShardPacks`]'s turns.
+  static UNITS: core::cell::RefCell<[(u64, u64, u64); slates_git::negotiation::KINDS]> =
+    const { core::cell::RefCell::new([(0, 0, 0); slates_git::negotiation::KINDS]) };
+  /// What each kind of choosing unit costs on this shard thread, learned across steps (`slates_pace::Costs`, A-783).
+  static CHOOSE_COSTS: core::cell::RefCell<slates_pace::Costs<{ slates_git::negotiation::KINDS }>> =
+    const { core::cell::RefCell::new(slates_pace::Costs::ZERO) };
+  /// This shard thread's choosing steps the pace let overrun since its last count ([`CHOOSE_OVERRAN`]).
+  static OVERRAN: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// The index of `kind` in `slates_git::negotiation::UnitKind::ALL`.
+fn kind_at(kind: slates_git::negotiation::UnitKind) -> usize {
+  slates_git::negotiation::UnitKind::ALL
+    .iter()
+    .position(|each| *each == kind)
+    .unwrap_or(0)
+}
+
+/// A choosing step's pace (A-783's `slates_pace::Step::more_at`, as every paced loop on a shard steps): asked before
+/// each unit but the first, the unit just run measured by its kind, whether the next fits the step's quantum by its
+/// own kind's estimate, another quantum taken while nobody waits; and, where it stops, judged against the span it
+/// allowed ([`CHOOSE_OVERRAN`]).
+struct ChoosePace {
+  /// The step.
+  step: slates_pace::Step,
+  /// When it began.
+  began: u64,
+  /// The last ask.
+  last: u64,
+  /// Whether it has granted its first unit.
+  granted: bool,
+  /// How far its last unit ran past its kind's estimate.
+  past_estimate: u64,
+  /// The longest unit of it.
+  longest: u64,
+}
+
+/// What one ask of a [`ChoosePace`] decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+  /// Whether the step is spent: its next unit not granted.
+  spent: bool,
+  /// Whether, spent, it ran past the span its pace allowed ([`CHOOSE_OVERRAN`]).
+  overran: bool,
+}
+
+impl ChoosePace {
+  /// A step beginning at `began` on `env`'s clock.
+  fn begin(env: slates_pace::Env, began: u64) -> ChoosePace {
+    ChoosePace {
+      step: slates_pace::Step::begin(env, began),
+      began,
+      last: began,
+      granted: false,
+      past_estimate: 0,
+      longest: 0,
+    }
+  }
+
+  /// Whether the step is spent before its next unit (`slates_git::negotiation::next_unit`), `now` on the shard's clock:
+  /// the unit just run noted by its kind ([`note_unit`]), an overrun counted.
+  fn spent(
+    &mut self,
+    now: u64,
+    costs: &mut slates_pace::Costs<{ slates_git::negotiation::KINDS }>,
+    quantum_ns: u64,
+  ) -> bool {
+    use slates_git::negotiation::{last_unit, next_unit};
+    note_unit(now.saturating_sub(self.last), quantum_ns);
+    let kinds = (kind_at(last_unit()), kind_at(next_unit()));
+    let asked = self.ask(now, kinds, costs, quantum_ns);
+    if asked.overran {
+      OVERRAN.with(|overran| overran.set(overran.get().saturating_add(1)));
+    }
+    asked.spent
+  }
+
+  /// [`ChoosePace::spent`]'s decision at `now`, the unit of kind `finished` just run and one of kind `next` asked for
+  /// (indices into `slates_git::negotiation::UnitKind::ALL`).
+  fn ask(
+    &mut self,
+    now: u64,
+    (finished, next): (usize, usize),
+    costs: &mut slates_pace::Costs<{ slates_git::negotiation::KINDS }>,
+    quantum_ns: u64,
+  ) -> Asked {
+    let took = now.saturating_sub(self.last);
+    self.last = now;
+    let estimate = costs
+      .units
+      .get(finished)
+      .map_or(0, slates_pace::UnitCost::estimate_ns);
+    self.past_estimate = took.saturating_sub(estimate);
+    self.longest = self.longest.max(took);
+    if !self.granted {
+      self.granted = true;
+      let _ = self.step.more_at(self.began, finished, costs);
+    }
+    if self.step.more_at(now, next, costs) {
+      return Asked {
+        spent: false,
+        overran: false,
+      };
+    }
+    let span = now.saturating_sub(self.began);
+    let allowed = self.step.report().allowed_ns;
+    Asked {
+      spent: true,
+      overran: self.longest <= quantum_ns && span > allowed.saturating_add(self.past_estimate),
+    }
+  }
+}
+
+/// Notes a choosing unit of the kind the negotiation began last, `took` nanoseconds, against `quantum_ns`.
+fn note_unit(took: u64, quantum_ns: u64) {
+  let kind = slates_git::negotiation::last_unit();
+  let Some(at) = slates_git::negotiation::UnitKind::ALL
+    .iter()
+    .position(|each| *each == kind)
+  else {
+    return;
+  };
+  UNITS.with(|units| {
+    if let Ok(mut units) = units.try_borrow_mut()
+      && let Some((all, long, most)) = units.get_mut(at)
+    {
+      *all = all.saturating_add(1);
+      if took > quantum_ns {
+        *long = long.saturating_add(1);
+      }
+      *most = (*most).max(took);
+    }
+  });
+}
+
+/// Counts on `state` this thread's choosing units noted since the last count ([`LONG_UNITS`], [`UNIT_NS_MOST`]).
+fn count_units(state: &mut ShardState) {
+  let noted = UNITS.with(|units| {
+    units
+      .try_borrow_mut()
+      .map(|mut units| core::mem::take(&mut *units))
+      .ok()
+  });
+  let Some(noted) = noted else {
+    return;
+  };
+  let overran = OVERRAN.with(|overran| overran.replace(0));
+  if overran > 0 {
+    state.count(CHOOSE_OVERRAN, overran);
+  }
+  for ((all, long, most), ((all_name, long_name), most_name)) in noted.into_iter().zip(
+    UNITS_BY_KIND
+      .iter()
+      .zip(LONG_UNITS.iter())
+      .zip(UNIT_NS_MOST.iter()),
+  ) {
+    if all > 0 {
+      state.count(all_name, all);
+    }
+    if long > 0 {
+      state.count(long_name, long);
+    }
+    state.count_max(most_name, most);
+  }
+}
+
+/// Counts the stages of a fetch step's `work` nanoseconds, `staged` the pack source's begin and write within it: each
+/// stage's longest kept, and the step, where `long` (past the quantum by its work), counted under its longest stage.
+fn count_work_stages(state: &mut ShardState, (work, staged): (u64, [u64; 2]), long: bool) {
+  let [begin, write] = staged;
+  let stages = [
+    work.saturating_sub(begin).saturating_sub(write),
+    begin,
+    write,
+  ];
+  for (name, took) in WORK_NS_MOST.iter().zip(stages) {
+    state.count_max(name, took);
+  }
+  if !long {
+    return;
+  }
+  let longest = (0..stages.len()).max_by_key(|at| stages.get(*at).copied().unwrap_or(0));
+  if let Some(name) = longest.and_then(|at| LONG_WORK_BY_STAGE.get(at)) {
+    state.count(name, 1);
+  }
+}
+
+/// Shape: the phase bounds a fetch step counts.
+const PHASE_BOUNDS: usize = 6;
+
+fn count_phases(
+  state: &mut ShardState,
+  (bounds, staged): ([u64; PHASE_BOUNDS], [u64; 2]),
+  quantum_ns: u64,
+) {
+  let mut phases = [0_u64; 5];
+  for (at, phase) in phases.iter_mut().enumerate() {
+    let (Some(start), Some(end)) = (bounds.get(at), bounds.get(at.saturating_add(1))) else {
+      continue;
+    };
+    *phase = end.saturating_sub(*start);
+  }
+  state.count(STEPS, 1);
+  for (name, took) in PHASE_NS_MOST.iter().zip(phases) {
+    state.count_max(name, took);
+  }
+  let (Some(first), Some(last)) = (bounds.first(), bounds.last()) else {
+    return;
+  };
+  let long = last.saturating_sub(*first) > quantum_ns;
+  let longest = (0..phases.len()).max_by_key(|at| phases.get(*at).copied().unwrap_or(0));
+  if long && let Some(name) = longest.and_then(|at| LONG_STEPS_BY_PHASE.get(at)) {
+    state.count(name, 1);
+  }
+  // The work's own stages, the step counted long by its work only where the work was its longest phase.
+  let work = phases.get(2).copied().unwrap_or(0);
+  count_work_stages(state, (work, staged), long && longest == Some(2));
+}
+
+/// Runs `step` over the generation `hold` holds, counted as [`lend_on`] counts a step; none when its fork is gone. Its
+/// phases timed and a step past the quantum counted by its longest ([`count_phases`]).
 fn lend_held_in<R>(
   state: &mut ShardState,
   hold: &GitGeneration,
@@ -691,13 +1064,15 @@ fn lend_held_in<R>(
 
 /// Runs `step` over the generation `hold` holds, counted as [`lend_on`] counts a step; none when its fork is gone.
 /// When `with_refs` is false (pack-streaming turns), lends empty refs and head without allocating a `Vec<NamedRef>`.
+/// Its phases timed and a step past the quantum counted by its longest ([`count_phases`]).
 fn lend_held_with_refs<R>(
   state: &mut ShardState,
   hold: &GitGeneration,
   with_refs: bool,
   step: impl FnOnce(&Served<'_>, &mut ShardPacks) -> R,
 ) -> Option<R> {
-  let began = slates_rt::futures::now_ns();
+  let now = slates_rt::futures::now_ns;
+  let began = now();
   let refs: Vec<NamedRef<'_>> = if with_refs {
     hold
       .refs
@@ -713,8 +1088,11 @@ fn lend_held_with_refs<R>(
   let head: &[u8] = if with_refs { &hold.head } else { &[] };
   let mut packs = ShardPacks::of(state);
   let admittable = state.store.admittable();
+  let made = now();
+  let (mut lent_at, mut worked) = (made, made);
   let lent = super::observed_in_room(state, hold.id, (admittable, began), |state| {
     super::within_known_room(state, admittable, |stores| {
+      lent_at = now();
       let answer = {
         let fork = stores
           .git_forks
@@ -729,6 +1107,7 @@ fn lend_held_with_refs<R>(
         };
         step(&served, &mut packs)
       };
+      worked = now();
       if let Some(content) = stores.content.as_mut()
         && let Some(fork) = stores
           .git_forks
@@ -740,13 +1119,25 @@ fn lend_held_with_refs<R>(
       Some(answer)
     })
   });
+  let settled = now().max(worked);
   packs.count_on(state);
   if lent.is_some() {
-    let now = slates_rt::futures::now_ns();
+    let now = now();
     state
       .vcs_usage
       .stepped(&hold.id, Work::Fetch, (now.saturating_sub(began), 0), now);
   }
+  let counted = now();
+  let quantum_ns = state.config.step_quantum_ns();
+  let bounds = [
+    began,
+    made,
+    lent_at.max(made),
+    worked.max(lent_at),
+    settled,
+    counted,
+  ];
+  count_phases(state, (bounds, packs.staged_ns), quantum_ns);
   lent
 }
 
@@ -920,6 +1311,54 @@ pub(crate) fn learn_link(state: &mut ShardState, taught: (u64, u64)) {
   state.count(LINK_LEARNED, taught.1);
 }
 
+/// Counter: the ids a fetch's choice of its pack's objects resolved to positions through the index, a lookup each
+/// (A-911, `slates_git::store::PositionCounts::lookups`): near the objects it met, not their entries in every tree's
+/// version. Format: a counter name.
+pub(crate) const POSITION_LOOKUPS: &str = "vcs_store.git_upload.position_lookups";
+/// Counter: the ids the fetch's cache of positions answered itself (A-911). Format: a counter name.
+pub(crate) const POSITION_CACHE_HITS: &str = "vcs_store.git_upload.position_cache_hits";
+/// Counter: of [`POSITION_LOOKUPS`], those whose slot in the fetch's cache held another id: an upper bound on the ids
+/// lost to another's slot, since an id met the first time finds a taken slot too once the cache is warm
+/// (`slates_git::store::PositionCounts::conflicts`). Format: a counter name.
+pub(crate) const POSITION_CACHE_CONFLICTS: &str = "vcs_store.git_upload.position_cache_conflicts";
+/// Counted most: the most entries one unit of a fetch's walk took before asking whether its step was spent (main
+/// 01a20182's order of 2026-11-25: 280,392 polls past the step quantum in one clone of git/git, a tree opened whole a
+/// unit). Format: a counter name.
+pub(crate) const UNIT_ENTRIES_MOST: &str = "vcs_store.git_upload.unit_entries_most";
+/// Counted most: the longest tree, in bytes, one unit of a fetch's walk read and parsed whole (main 01a20182's order of
+/// 2026-11-25: against the step quantum's bytes on a whole clone). Format: a counter name.
+pub(crate) const TREE_PARSE_BYTES_MOST: &str = "vcs_store.git_upload.tree_parse_bytes_most";
+/// Counted most: the most deltas one of a fetch's tree reads applied going back up the tree's chain in the store
+/// (`slates_git::store::PositionCounts::tree_deltas_most`; main 01a20182's order of 2026-11-25: what a 0.45 to 0.59 ms
+/// `open_tree` unit spends, its parse or the store's read under it). Format: a counter name.
+pub(crate) const TREE_DELTAS_MOST: &str = "vcs_store.git_upload.tree_deltas_most";
+/// Counter: the deltas a fetch's tree reads applied, summed: against the walk's trees opened, a tree's mean chain read.
+/// Format: a counter name.
+pub(crate) const TREE_DELTAS: &str = "vcs_store.git_upload.tree_deltas";
+/// Counter: of [`TREE_DELTAS`], each tree read's past its first, summed (`slates_git::store::PositionCounts::
+/// tree_deltas_past_one`): the most a read cache keeping every chain could spare, a read of a delta applying its own.
+/// Format: a counter name.
+pub(crate) const TREE_DELTAS_PAST_ONE: &str = "vcs_store.git_upload.tree_deltas_past_one";
+/// Counter: a fetch's tree reads that found the tree, or an entry of its chain, kept by its fork's read cache
+/// (`slates_git::store::PositionCounts::read_cache_hits`; main 01a20182's reading of 2026-11-25: on git/git the cache cut
+/// chain rebuilds by 2.1 % where a one-directory fixture cut 85 %). Format: a counter name.
+pub(crate) const READ_CACHE_HITS: &str = "vcs_store.git_upload.read_cache_hits";
+/// Counter: a fetch's tree reads that inflated their chain's root, an entry whole in its pack: the roots inflated,
+/// beside [`TREE_DELTAS`], the steps rebuilt over them (`slates_git::store::PositionCounts::tree_bases_inflated`; main's
+/// order of 2026-11-26). The read cache keeps the root and every step's result, so its saving is roots and steps both.
+/// Derived: reuse = this ÷ distinct, headroom = this − distinct, distinct the roots the pushed pack's trees' chains end
+/// at, read offline by `git verify-pack -v` and never counted here. Format: a counter name.
+pub(crate) const TREE_BASES_INFLATED: &str = "vcs_store.git_upload.tree_bases_inflated";
+/// Counter: the times a fetch's walk widened its read cache before a tree's read. Format: a counter name.
+pub(crate) const READ_CACHE_WIDENED: &str = "vcs_store.git_upload.read_cache_widened";
+/// Counter: the times a fetch's admission refused its read cache the room a tree's read asked. Format: a counter name.
+pub(crate) const READ_CACHE_REFUSED: &str = "vcs_store.git_upload.read_cache_refused";
+/// Counted most: the most bytes a fetch's read cache was allowed to keep. Format: a counter name.
+pub(crate) const READ_CACHE_BUDGET_MOST: &str = "vcs_store.git_upload.read_cache_budget_most";
+/// Counter: fetches whose cache of positions was refused the room its walk's work asked, each then as slow as with no
+/// cache (A-911: a cache costs time, never an answer). Format: a counter name.
+pub(crate) const POSITION_CACHE_UNROOMED: &str = "vcs_store.git_upload.position_cache_unroomed";
+
 /// A counter of a fetch's stream's paths ([`STREAM_COUNTED`]): its name and the stream's count it adds.
 pub(crate) type StreamCount = (&'static str, fn(&UploadCounters) -> u64);
 
@@ -984,9 +1423,15 @@ pub(crate) struct ShardPacks {
   exchange: Exchange,
   /// The nanoseconds a turn may spend.
   quantum_ns: u64,
+  /// The shard's pacing environment (A-783, `git_push::shard_pace_env`), which the choosing steps are paced by.
+  env: slates_pace::Env,
   /// The stream's counters before this step's first write and after its last, for the shard to count what the step's
   /// writes added once it ends ([`STREAM_COUNTED`]); none where the step wrote none.
   counted: Option<(UploadCounters, UploadCounters)>,
+  /// What this step's choice of the pack's objects did resolving their ids (A-911).
+  chose: slates_git::store::PositionCounts,
+  /// The nanoseconds this step's pack's plan begun and its bytes written took ([`LONG_WORK_BY_STAGE`]).
+  staged_ns: [u64; 2],
 }
 
 impl ShardPacks {
@@ -995,7 +1440,10 @@ impl ShardPacks {
     ShardPacks {
       exchange: exchange(state),
       quantum_ns: state.config.step_quantum_ns(),
+      env: crate::git_push::shard_pace_env(state),
       counted: None,
+      chose: slates_git::store::PositionCounts::default(),
+      staged_ns: [0, 0],
     }
   }
 
@@ -1003,6 +1451,44 @@ impl ShardPacks {
   /// shard thread made and took again ([`count_deflaters`]).
   fn count_on(&self, state: &mut ShardState) {
     count_deflaters(state);
+    count_units(state);
+    // Each field named, so one added to `PositionCounts` fails to build until it is told here (as in `chose`).
+    let slates_git::store::PositionCounts {
+      lookups,
+      hits,
+      conflicts,
+      unroomed,
+      entries_most,
+      tree_bytes_most,
+      tree_deltas_most,
+      tree_deltas,
+      tree_deltas_past_one,
+      tree_bases_inflated,
+      read_cache_hits,
+      read_cache_widened,
+      read_cache_refused,
+      read_cache_budget_most,
+    } = self.chose;
+    state.count_max(UNIT_ENTRIES_MOST, entries_most);
+    state.count_max(TREE_PARSE_BYTES_MOST, tree_bytes_most);
+    state.count_max(TREE_DELTAS_MOST, tree_deltas_most);
+    state.count_max(READ_CACHE_BUDGET_MOST, read_cache_budget_most);
+    for (name, by) in [
+      (POSITION_LOOKUPS, lookups),
+      (POSITION_CACHE_HITS, hits),
+      (POSITION_CACHE_CONFLICTS, conflicts),
+      (POSITION_CACHE_UNROOMED, unroomed),
+      (TREE_DELTAS, tree_deltas),
+      (TREE_DELTAS_PAST_ONE, tree_deltas_past_one),
+      (TREE_BASES_INFLATED, tree_bases_inflated),
+      (READ_CACHE_HITS, read_cache_hits),
+      (READ_CACHE_WIDENED, read_cache_widened),
+      (READ_CACHE_REFUSED, read_cache_refused),
+    ] {
+      if by > 0 {
+        state.count(name, by);
+      }
+    }
     let Some((before, after)) = self.counted else {
       return;
     };
@@ -1027,42 +1513,21 @@ impl ShardPacks {
 impl PackSource for ShardPacks {
   type Pack = Streamed;
 
-  /// The shard's step quantum, begun now, on the shard's clock (§4.3; A-745): a fetch's choice of its pack's objects
-  /// stops between units once it is spent. Uses a data-derived adaptive check stride (geometric
-  /// halving of the estimated remaining units from the latest interval's rate in 64-bit integer
-  /// arithmetic) so fast sub-microsecond selection units avoid calling `clock_gettime` on every
-  /// unit while slow units and `quantum == 0` check after unit 1.
+  /// The shard's choosing pace, begun now, on the shard's clock (§4.3; A-745, A-783): each choosing unit is timed by
+  /// its kind ([`note_unit`]) and the next granted only where its kind's estimate fits the step's quantum (or more
+  /// quanta while no one waits on the shard).
   fn turn(&self) -> impl FnMut() -> bool + 'static {
     let began = slates_rt::futures::now_ns();
-    let quantum = self.quantum_ns;
-    let mut last_check = began;
-    let mut since_check = 0_u64;
-    let mut stride = 1_u64;
+    let quantum = self.env.quantum_ns;
+    let mut pace = ChoosePace::begin(self.env, began);
+    // Asked before each unit but the first: the unit just run timed by its kind ([`note_unit`]), and the next granted only
+    // where it fits by its own kind's estimate (A-783).
     move || {
-      since_check = since_check.saturating_add(1);
-      if since_check < stride {
-        return false;
-      }
       let now = slates_rt::futures::now_ns();
-      let elapsed = now.saturating_sub(began);
-      if elapsed >= quantum {
-        return true;
-      }
-      let delta = now.saturating_sub(last_check);
-      let checked = since_check;
-      last_check = now;
-      since_check = 0;
-      let remaining = quantum.saturating_sub(elapsed);
-      let ns_per_unit = delta.checked_div(checked).unwrap_or(0);
-      stride = if ns_per_unit == 0 {
-        stride.saturating_mul(2).max(1)
-      } else {
-        remaining
-          .checked_div(ns_per_unit.saturating_mul(2).max(1))
-          .unwrap_or(1)
-          .max(1)
-      };
-      false
+      CHOOSE_COSTS.with(|costs| match costs.try_borrow_mut() {
+        Ok(mut costs) => pace.spent(now, &mut costs, quantum),
+        Err(_) => now.saturating_sub(began) >= quantum,
+      })
     }
   }
 
@@ -1072,9 +1537,13 @@ impl PackSource for ShardPacks {
     plan: &PackPlan<'_>,
     admission: &mut Admission,
   ) -> Result<Streamed, PackRefused> {
-    self
+    let began = slates_rt::futures::now_ns();
+    let begun = self
       .fragments(&mut ShardClock)
-      .begin(served, plan, admission)
+      .begin(served, plan, admission);
+    let took = slates_rt::futures::now_ns().saturating_sub(began);
+    self.staged_ns[0] = self.staged_ns[0].saturating_add(took);
+    begun
   }
 
   fn write(
@@ -1088,11 +1557,58 @@ impl PackSource for ShardPacks {
     let before = self
       .counted
       .map_or_else(|| pack.counters(), |(before, _)| before);
+    let began = slates_rt::futures::now_ns();
     let written = self
       .fragments(&mut ShardClock)
       .write(served, pack, admission, out, room);
+    let took = slates_rt::futures::now_ns().saturating_sub(began);
+    self.staged_ns[1] = self.staged_ns[1].saturating_add(took);
     self.counted = Some((before, pack.counters()));
     written
+  }
+
+  /// Adds a walk's `counts` to the step's: each field named, so a field added to `PositionCounts` fails to build until
+  /// it is summed here (`tree_deltas_past_one` was left out once, and the fetch counted 0 whatever the store counted).
+  fn chose(&mut self, counts: slates_git::store::PositionCounts) {
+    let slates_git::store::PositionCounts {
+      lookups,
+      hits,
+      conflicts,
+      unroomed,
+      entries_most,
+      tree_bytes_most,
+      tree_deltas_most,
+      tree_deltas,
+      tree_deltas_past_one,
+      tree_bases_inflated,
+      read_cache_hits,
+      read_cache_widened,
+      read_cache_refused,
+      read_cache_budget_most,
+    } = counts;
+    let chose = &mut self.chose;
+    for (sum, by) in [
+      (&mut chose.lookups, lookups),
+      (&mut chose.hits, hits),
+      (&mut chose.conflicts, conflicts),
+      (&mut chose.unroomed, unroomed),
+      (&mut chose.tree_deltas, tree_deltas),
+      (&mut chose.tree_deltas_past_one, tree_deltas_past_one),
+      (&mut chose.tree_bases_inflated, tree_bases_inflated),
+      (&mut chose.read_cache_hits, read_cache_hits),
+      (&mut chose.read_cache_widened, read_cache_widened),
+      (&mut chose.read_cache_refused, read_cache_refused),
+    ] {
+      *sum = sum.saturating_add(by);
+    }
+    for (most, of) in [
+      (&mut chose.entries_most, entries_most),
+      (&mut chose.tree_bytes_most, tree_bytes_most),
+      (&mut chose.tree_deltas_most, tree_deltas_most),
+      (&mut chose.read_cache_budget_most, read_cache_budget_most),
+    ] {
+      *most = (*most).max(of);
+    }
   }
 }
 

@@ -174,7 +174,7 @@ fn paths() -> Vec<Vec<u8>> {
 fn whole(store: &ContentStore, root: &ContentId) -> Vec<u8> {
   store
     .windows(root)
-    .flat_map(|window| window.into_owned())
+    .flat_map(|window| window.unwrap().into_owned())
     .collect()
 }
 
@@ -1111,6 +1111,95 @@ fn t_a687_the_states_record_holds_its_markers_and_history() {
   );
 }
 
+/// Every changeset's, manifest's and file revision's whole text `index` holds, by its log's path as the node's changeset
+/// store keeps it (`\0changelog`, `\0manifest`, a file's tracked path) and its node.
+fn whole_texts(index: &HgIndex, store: &ContentStore) -> BTreeMap<(Vec<u8>, crate::Node), Vec<u8>> {
+  use crate::push::intake::{CHANGELOG_PATH, MANIFEST_PATH};
+  let mut texts = BTreeMap::new();
+  for rev in 0..index.len(store, Log::Changelog) {
+    let row = index.changeset(store, rev).unwrap();
+    let text = store.object_bytes(&row.text, row.len).unwrap();
+    texts.insert((CHANGELOG_PATH.to_vec(), row.node), text);
+  }
+  let paths: BTreeSet<Vec<u8>> = index.file_logs(store).map(<[u8]>::to_vec).collect();
+  let logs = std::iter::once((MANIFEST_PATH.to_vec(), Log::Manifest))
+    .chain(paths.iter().map(|path| (path.clone(), Log::File(path))));
+  for (path, log) in logs {
+    for rev in 0..index.len(store, log) {
+      let node = index.revision(store, log, rev).unwrap().node;
+      let text = index.revision_text(store, log, rev).unwrap();
+      texts.insert((path.clone(), node), text);
+    }
+  }
+  texts
+}
+
+/// A-636 part 2c-2 (main 01a20182's ruling of 2026-11-24 12:25; w-hg's review of the same hour): a takeover's successor
+/// makes a Mercurial store again from its records over a content store that never held their texts. Do: write the
+/// `states` repository's record; save every changeset's, manifest's and file revision's whole text by its log's path,
+/// as the node's changeset store keeps them; replay the record a step at a time into a new store's empty index, each ask
+/// answered from what was saved. Expect: every revision replayed, each log's whole texts the import's by node; texts
+/// and rows asked for identities the store never knew (`Replayed::unknown_asked`), none counted as let go
+/// (`texts_asked`); the changelog's texts asked in one ask, the record's room holding them all. A whole replay, which
+/// asks nothing, is still refused `Unheld` (`t_a687_the_states_record_holds_its_markers_and_history`). Failing first:
+/// refused `Unheld` naming the changelog's revision 0, nothing asked.
+#[test]
+fn a_record_replayed_where_its_content_was_never_kept_asks_the_changeset_store() {
+  use crate::push::intake::CHANGELOG_PATH;
+  let (imported, source, bytes) = recorded("states");
+  let saved = whole_texts(&imported.index, &source);
+  let mut store = store();
+  let mut index = HgIndex::new();
+  let mut replay = record::Replay::begin(&bytes, &mut index, &mut store).unwrap();
+  let mut asks: Vec<(Vec<u8>, usize)> = Vec::new();
+  loop {
+    match replay.step(&bytes, &mut store) {
+      Ok(true) => {}
+      Ok(false) => break,
+      Err(refused) => panic!("refused {refused:?} after asks {asks:?}"),
+    }
+    if let Some((path, nodes)) = replay.asked_texts()
+      && replay.asking()
+    {
+      let texts = nodes
+        .iter()
+        .map(|node| saved.get(&(path.clone(), *node)).cloned())
+        .collect();
+      asks.push((path, nodes.len()));
+      replay.answer_texts(texts);
+    }
+  }
+  let brought_back = replay.take_brought_back();
+  let replayed = replay.finish(&mut index, &mut store).unwrap();
+  assert_eq!(whole_texts(&index, &store), saved, "every revision's text");
+  assert_eq!(
+    (
+      replayed.changesets,
+      replayed.manifests,
+      replayed.file_revisions,
+      replayed.markers
+    ),
+    kept_counts(&imported)
+  );
+  assert!(replayed.unknown_asked > 0, "asked for unknown identities");
+  assert_eq!(replayed.texts_asked, 0, "none let go");
+  assert_eq!(
+    u64::try_from(brought_back.len()).unwrap(),
+    replayed.unknown_asked,
+    "every revision brought back named for its let-go"
+  );
+  let changesets = usize::try_from(index.len(&store, Log::Changelog)).unwrap();
+  assert_eq!(
+    asks
+      .iter()
+      .filter(|(path, _)| path == CHANGELOG_PATH)
+      .map(|(_, asked)| *asked)
+      .collect::<Vec<_>>(),
+    vec![changesets],
+    "the changelog's texts in one ask: {asks:?}"
+  );
+}
+
 /// A record by hand: no revision, then `markers`, each as one marker entry.
 fn markers_only(markers: &[&[u8]]) -> Vec<u8> {
   let mut bytes = Vec::new();
@@ -1388,6 +1477,138 @@ fn a_rendered_repository_imports_back_to_the_same_index() {
   }
 }
 
+/// Shape: stock 7.2's `_maxinline`, the data a revlog may hold before `_enforceinlinesize` splits it (`revlog.py`).
+const STOCK_MAX_INLINE: u64 = 131_072;
+/// Shape: the shortest text 7.2's zstd revlog compressor tries (`zstdrevlogcompressor.compress`, `insize < 50`).
+const STOCK_SHORTEST_COMPRESSED: usize = 50;
+/// Shape: 7.2's zstd level for revlogs (`storage.revlog.zstd.level`'s default).
+const STOCK_ZSTD_LEVEL: i32 = 3;
+
+/// A chunk as stock 7.2 stores `plain` (`revlog.compress` over `zstdrevlogcompressor`): none for an empty text; one zstd
+/// frame when the text is 50 bytes or more and the frame is shorter; the text itself when it begins with a NUL; else `u`
+/// and the text. libzstd's own one-shot call, so the oracle is not the code under test.
+fn stock_chunk(plain: &[u8]) -> Vec<u8> {
+  if plain.is_empty() {
+    return Vec::new();
+  }
+  if plain.len() >= STOCK_SHORTEST_COMPRESSED {
+    let framed = zstd::bulk::compress(plain, STOCK_ZSTD_LEVEL).unwrap();
+    if framed.len() < plain.len() {
+      return framed;
+    }
+  }
+  if plain.first() == Some(&0) {
+    plain.to_vec()
+  } else {
+    [b"u", plain].concat()
+  }
+}
+
+/// Revision `rev`'s chunk as `log`'s files store it: in the data file at its offset, or in an inline index after each
+/// entry before it and its own.
+fn stored_chunk(
+  index: &[u8],
+  data: Option<&Vec<u8>>,
+  log: &revlog::Revlog<'_>,
+  rev: u32,
+) -> Vec<u8> {
+  let entry = log.entry(rev).unwrap();
+  let offset = usize::try_from(entry.offset).unwrap();
+  let length = usize::try_from(entry.compressed).unwrap();
+  let start = match data {
+    Some(_) => offset,
+    None => offset + (usize::try_from(rev).unwrap() + 1) * 64,
+  };
+  data.map_or(index, Vec::as_slice)[start..start + length].to_vec()
+}
+
+/// Holds one rendered revlog, its index file `index` at `path` among `files`, to stock 7.2's storage
+/// ([`a_rendered_revlog_stores_its_chunks_and_inlines_as_7_2_does`]): each chunk stock's, inline exactly where 7.2 keeps
+/// it, a data file exactly where split. Its zstd chunks and whether it is inline.
+fn rendered_log_as_7_2_stores_it(
+  files: &BTreeMap<Vec<u8>, Vec<u8>>,
+  path: &[u8],
+  index: &[u8],
+) -> (usize, bool) {
+  let shown = String::from_utf8_lossy(path);
+  let data = files.get(&[&path[..path.len() - 1], b"d"].concat());
+  let log = revlog::Revlog::open(index, data.map_or(&[][..], Vec::as_slice), &mut room()).unwrap();
+  let inline = log.outline().inline();
+  let (mut held, mut zstd_chunks) = (0_u64, 0);
+  for rev in 0..log.len() {
+    let stored = stored_chunk(index, data, &log, rev);
+    let plain = log.chunk(rev, &mut room()).unwrap();
+    assert_eq!(stored, stock_chunk(&plain), "{shown} revision {rev}");
+    held += u64::try_from(stored.len()).unwrap();
+    zstd_chunks += usize::from(stored.first() == Some(&b'('));
+  }
+  let changelog = path.ends_with(b"00changelog.i");
+  let may_inline = !changelog;
+  // 7.2's header: version 1, generaldelta on every log but a changelog (`changelog.py` clears it on a new one), inline
+  // where inline.
+  let header = u32::from_be_bytes(index[..4].try_into().unwrap());
+  let expected = 1 | (u32::from(!changelog) << 17) | (u32::from(inline) << 16);
+  assert_eq!(header, expected, "{shown}: its header {header:#010x}");
+  assert_eq!(
+    inline,
+    may_inline && held < STOCK_MAX_INLINE,
+    "{shown}: {held} bytes"
+  );
+  assert_eq!(
+    data.is_none(),
+    inline,
+    "{shown}: a data file exactly where split"
+  );
+  (zstd_chunks, inline)
+}
+
+/// Goal 93 perf, the stream's size (main's order of 2026-11-25; the r400 comparison streamed 1.94x stock's bytes and
+/// 1.97x its files, every chunk `u`, every log split): a rendered store is stored as stock 7.2 stores it. Do: render the
+/// `dot` repository; open every revlog it holds; read each revision's stored chunk and its plain chunk. Expect:
+/// `.hg/requires` names `revlog-compression-zstd`; each stored chunk the one stock's `revlog.compress` makes of the plain
+/// one (zstd at level 3 where shorter, raw where it begins with a NUL, else `u`); each log inline, its `.i` alone and its
+/// fncache line alone, exactly where it may be inline (any but the changelog, `may_inline=False` in 7.2's
+/// `changelog.py`) and its chunks hold under 131,072 bytes; each header 7.2's, generaldelta on every log but the
+/// changelog (`changelog.py` clears it on a new changelog); and, so the test is not vacuous, a zstd chunk and an inline
+/// log met.
+#[test]
+fn a_rendered_revlog_stores_its_chunks_and_inlines_as_7_2_does() {
+  let mut store = store();
+  let imported = import(&mut repository("dot"), &mut store, room()).unwrap();
+  let files: BTreeMap<Vec<u8>, Vec<u8>> = crate::render::render(
+    &imported.index,
+    &store,
+    (&[], &imported.phase_roots),
+    &mut room(),
+  )
+  .unwrap()
+  .into_iter()
+  .collect();
+  let requires = &files[&b".hg/requires".to_vec()];
+  assert!(
+    lines(requires).any(|line| line == b"revlog-compression-zstd"),
+    "{}",
+    String::from_utf8_lossy(requires)
+  );
+  let fncache = &files[&b".hg/store/fncache".to_vec()];
+  let (mut zstd_chunks, mut inline_logs, mut split_file_logs) = (0, 0, 0);
+  for (path, index) in files.iter().filter(|(path, _)| path.ends_with(b".i")) {
+    let (zstd, inline) = rendered_log_as_7_2_stores_it(&files, path, index);
+    zstd_chunks += zstd;
+    split_file_logs += usize::from(!inline && path.starts_with(b".hg/store/data/"));
+    inline_logs += usize::from(inline);
+  }
+  let listed_data = lines(fncache).filter(|line| line.ends_with(b".d")).count();
+  assert_eq!(
+    listed_data, split_file_logs,
+    "the fncache lists a data file for each split file log alone"
+  );
+  assert!(
+    zstd_chunks > 0 && inline_logs > 0,
+    "zstd chunks {zstd_chunks}, inline logs {inline_logs}"
+  );
+}
+
 /// Goal 93 perf (main's order of 2026-11-21 00:22: a one-changeset pull that scales with the history). An index built
 /// whole (an import, a replay) ends with its runs merged, so a lookup reads one run, not every seal's. Do: import a
 /// repository into a store whose small window seals many runs; count the runs a lookup of each changeset visits; then
@@ -1542,60 +1763,136 @@ fn an_import_writes_the_changegroup_a_push_of_its_history_brings() {
   }
 }
 
-/// Main 01a20182's rulings of 2026-11-22 07:32 and 12:00 (a push lands its segments apart from its repository's landing
-/// turn, at sequences other landings may lie between; its entry names them as ranges, record v11). Do: write a push's
-/// runs reference of segments 4 to 6 and 9 to 11 in a room of 1 MiB; read it back; cut it at every length, add a byte;
-/// write ranges overlapping, out of order, and none; read an import's v9 run. Expect the golden bytes (the magic,
-/// version 11, the push's source byte 1, the room, the count 2, then each range's first and last, each little-endian);
-/// the run read back whole, its sequences 4, 5, 6, 9, 10, 11; every damaged one read as no run; no reference for
-/// ranges not ascending and apart, nor for none; and the import's v9 run one range.
+/// Ruling R (main 01a20182's of 2026-11-26 with its corrections: a push's record names one homed segment list, O(1), and
+/// replaces version 11 outright; version 13 names its attempt too). Do: write a push's homed run reference naming a list
+/// of 88 bytes landed as changeset 12 by attempt (5, 6, 7), in a room of 1 MiB; read it back; cut it at every length, add
+/// a byte; read a version-11 runs reference (as one was written before), a version-12 one (without the attempt) and an
+/// import's v9 run through both readers. Expect the golden bytes (the magic, version 13, the push's source byte 1, the
+/// room, the list's identity, its length, its sequence and its attempt's node, process and number, each little-endian);
+/// the run read back whole; every damaged one read as none; the version-11 and version-12 references read as no run;
+/// and the import's v9 run one range, no homed run.
 #[test]
-fn a_pushs_runs_reference_is_the_golden_bytes_and_reads_back_as_its_ranges() {
-  use crate::import::record::{
-    Run, Source, run_of, write_push_runs_reference, write_run_reference,
-  };
-  let written = write_push_runs_reference(1 << 20, &[(4, 6), (9, 11)]).unwrap();
+fn a_pushs_homed_run_reference_is_the_golden_bytes_and_v11_and_v12_are_no_longer_read() {
+  use crate::import::record::{HomedRun, homed_run_of, run_of, write_homed_run_reference};
+  let list = [7u8; 32];
+  let written = write_homed_run_reference(1 << 20, (list, 88), (12, (5, 6, 7)));
   let golden: Vec<u8> = [
+    &b"SHGR"[..],
+    &13u32.to_le_bytes(),
+    &[1],
+    &(1u64 << 20).to_le_bytes(),
+    &list,
+    &88u64.to_le_bytes(),
+    &12u64.to_le_bytes(),
+    &5u64.to_le_bytes(),
+    &6u64.to_le_bytes(),
+    &7u64.to_le_bytes(),
+  ]
+  .concat();
+  assert_eq!(written, golden);
+  assert_eq!(
+    homed_run_of(&written),
+    Some(HomedRun {
+      room: 1 << 20,
+      list,
+      len: 88,
+      sequence: 12,
+      attempt: (5, 6, 7),
+    })
+  );
+  assert_eq!(run_of(&written), None, "a homed run is no v9 run");
+  for cut in 0..written.len() {
+    assert_eq!(homed_run_of(&written[..cut]), None, "cut at {cut}");
+  }
+  let mut trailing = written.clone();
+  trailing.push(0);
+  assert_eq!(homed_run_of(&trailing), None);
+  older_runs_read_as_no_homed_run(&written);
+}
+
+/// The older run references beside a homed run of `written`'s: a version-11 reference and `written` rewritten as
+/// version 12 read as no run, and the import's v9 run reads as its one range and no homed run.
+fn older_runs_read_as_no_homed_run(written: &[u8]) {
+  use crate::import::record::{homed_run_of, run_of, write_run_reference};
+  let v11: Vec<u8> = [
     &b"SHGR"[..],
     &11u32.to_le_bytes(),
     &[1],
     &(1u64 << 20).to_le_bytes(),
-    &2u64.to_le_bytes(),
+    &1u64.to_le_bytes(),
     &4u64.to_le_bytes(),
     &6u64.to_le_bytes(),
-    &9u64.to_le_bytes(),
-    &11u64.to_le_bytes(),
   ]
   .concat();
+  assert_eq!(
+    (run_of(&v11), homed_run_of(&v11)),
+    (None, None),
+    "v11 no longer read"
+  );
+  let mut v12 = written.to_vec();
+  v12[4..8].copy_from_slice(&12u32.to_le_bytes());
+  v12.truncate(v12.len() - 24);
+  assert_eq!(homed_run_of(&v12), None, "v12 no longer read");
+  let imported = write_run_reference(1 << 20, (4, 11));
+  assert_eq!(run_of(&imported).map(|run| run.ranges), Some(vec![(4, 11)]));
+  assert_eq!(homed_run_of(&imported), None);
+}
+
+/// Ruling R: a push's segment list, the one homed object its record names (`record::write_segment_list`). Do: write a
+/// list of two segments, read it back; cut it at every length, add a byte, claim a count past its bytes (`u64::MAX` and
+/// one more than it holds), flip its magic and its version; write lists empty, out of order and repeating a sequence.
+/// Expect the golden bytes ("SHGL", version 2, the count, then each segment's sequence and its record's, payload's and
+/// texts' identity and length, each little-endian); the entries read back; every damaged one read as none, nothing
+/// allocated for a count its bytes cannot hold; and no list written for none, nor for sequences not ascending.
+#[test]
+fn a_segment_list_is_the_golden_bytes_and_reads_back_whole_or_not_at_all() {
+  use crate::import::record::{SegmentEntry, segment_list_of, write_segment_list};
+  let entry = |sequence: u64, seed: u8| SegmentEntry {
+    sequence,
+    record: ([seed; 32], u64::from(seed)),
+    payload: ([seed.wrapping_add(1); 32], u64::from(seed) * 1000),
+    texts: ([seed.wrapping_add(2); 32], u64::from(seed) * 7),
+  };
+  let entries = [entry(3, 1), entry(5, 9)];
+  let written = write_segment_list(&entries).unwrap();
+  let mut golden: Vec<u8> = [&b"SHGL"[..], &2u32.to_le_bytes(), &2u64.to_le_bytes()].concat();
+  for one in &entries {
+    golden.extend_from_slice(&one.sequence.to_le_bytes());
+    golden.extend_from_slice(&one.record.0);
+    golden.extend_from_slice(&one.record.1.to_le_bytes());
+    golden.extend_from_slice(&one.payload.0);
+    golden.extend_from_slice(&one.payload.1.to_le_bytes());
+    golden.extend_from_slice(&one.texts.0);
+    golden.extend_from_slice(&one.texts.1.to_le_bytes());
+  }
   assert_eq!(written, golden);
-  let run = run_of(&written).unwrap();
-  assert_eq!(
-    run,
-    Run {
-      source: Source::Push,
-      room: 1 << 20,
-      ranges: vec![(4, 6), (9, 11)]
-    }
-  );
-  assert_eq!(run.sequences().collect::<Vec<_>>(), [4, 5, 6, 9, 10, 11]);
+  assert_eq!(segment_list_of(&written).as_deref(), Some(&entries[..]));
+  damaged_segment_lists_read_as_none(&written);
+  assert_eq!(write_segment_list(&[]), None);
+  assert_eq!(write_segment_list(&[entry(5, 1), entry(3, 2)]), None);
+  assert_eq!(write_segment_list(&[entry(5, 1), entry(5, 2)]), None);
+}
+
+/// Every damage to the segment list `written` reads as none: cut at every length, a byte added, a count past its bytes
+/// (`u64::MAX`, and one more than the two it holds), its magic or its version flipped.
+fn damaged_segment_lists_read_as_none(written: &[u8]) {
+  use crate::import::record::segment_list_of;
   for cut in 0..written.len() {
-    assert_eq!(run_of(&written[..cut]), None, "cut at {cut}");
+    assert_eq!(segment_list_of(&written[..cut]), None, "cut at {cut}");
   }
-  let mut trailing = written.clone();
+  let mut trailing = written.to_vec();
   trailing.push(0);
-  assert_eq!(run_of(&trailing), None);
-  for ranges in [&[(4, 9), (9, 11)][..], &[(9, 11), (4, 6)], &[(6, 4)], &[]] {
-    assert_eq!(
-      write_push_runs_reference(1 << 20, ranges),
-      None,
-      "{ranges:?}"
-    );
+  assert_eq!(segment_list_of(&trailing), None);
+  for count in [u64::MAX, 3] {
+    let mut lying = written.to_vec();
+    lying[8..16].copy_from_slice(&count.to_le_bytes());
+    assert_eq!(segment_list_of(&lying), None, "count {count}");
   }
-  let imported = run_of(&write_run_reference(1 << 20, (4, 11))).unwrap();
-  assert_eq!(
-    (imported.source, imported.ranges),
-    (Source::Import, vec![(4, 11)])
-  );
+  for at in [0, 4] {
+    let mut flipped = written.to_vec();
+    flipped[at] ^= 1;
+    assert_eq!(segment_list_of(&flipped), None, "flipped at {at}");
+  }
 }
 
 /// A-767 C1 step 3 (an import's run in the register, `record::write_run_reference`). Do: write a run's reference, read

@@ -118,10 +118,29 @@ pub(crate) struct AdoptedGreen {
   /// its records are written at it (`merge_service::record_epoch`), and the adoption keeps it in the green's record
   /// (`VolumeRecord::taken_over`), so a restart of this node, which forgets `placed_heads`, writes them there still.
   pub(crate) epoch: u64,
-  /// The engine at `head`: this node's replica.
-  pub(crate) engine: Green,
+  /// The engine at `head`: this node's replica, standing alone, or its lineage's (A-908).
+  pub(crate) engine: AdoptedEngine,
   /// The submit completions the ledger's records carried, each with its version.
   pub(crate) completions: Vec<(u64, SubmitCompletion)>,
+}
+
+/// The engine an adoption hands the green's owner shard (A-908): this node's replica as it stands, or a repository's
+/// lineage whole, which a successor adopts as one, or nothing for a member that went with its lineage already.
+#[allow(
+  clippy::large_enum_variant,
+  reason = "a replica moves from the replicas to its owner shard once per adoption, as the engine field did before A-908: \
+            boxing it would allocate per adoption to shrink a value that is moved and consumed, never stored"
+)]
+pub(crate) enum AdoptedEngine {
+  /// A replica standing alone (a green of no repository, or one rebuilt standing alone).
+  Alone(Green),
+  /// The replica's lineage, every member of it at its adopted version, its members' engines with it.
+  Lineage(Box<crate::greens::TakenLineage>),
+  /// A member whose lineage another member's adoption took ([`MergeShardState::moved_with_lineage`]): its engine is on
+  /// its owner shard already, or arrives there with that adoption.
+  ///
+  /// [`MergeShardState::moved_with_lineage`]: crate::merge_service::MergeShardState::moved_with_lineage
+  InLineage,
 }
 
 /// A green recovered on its owner shard that its takeover adopted from this node's holder ledger (A-333;
@@ -175,11 +194,23 @@ pub(crate) fn engine_for_adoption(
   if state.merge.seeding.contains(&object) {
     return Engine::Building;
   }
-  match state.merge.replicas.get(&object).map(Green::reached) {
+  // Gone with its lineage, at its adopted version, by another member's adoption (A-908).
+  if state.merge.moved_with_lineage.contains(&object) {
+    return Engine::Ready;
+  }
+  match state
+    .merge
+    .replicas
+    .lend(&crate::merge_service::replica_key(object))
+    .map(|replica| replica.reached())
+  {
     Some(head) if head == through => at_adopted(state, object, identity),
     Some(head) if head < through => advance(state, object, (head, through), identity),
     Some(_) => {
-      state.merge.replicas.remove(&object);
+      state
+        .merge
+        .replicas
+        .drop_any(&crate::merge_service::replica_key(object));
       state.count(REPLICA_PAST_ADOPTION, 1);
       rebuild(state, object, through, identity)
     }
@@ -206,20 +237,28 @@ fn advance(
   }
 }
 
-/// Rebuilds the replica from this node's ledger through `through`. The adopted version's inputs are checked first: a
-/// successor one version behind the quorum holds the adopted record (its adoption committed it here) but not always its
-/// inputs, which a fetch can bring (`fleet::fetch_green_inputs`); every earlier version this node accepted holding its
-/// inputs (A-244), retained while its record names them.
+/// Rebuilds the replica from this node's ledger through `through`. Each version the rebuild reads is checked first: its
+/// record, which the records' adoption brings where it is missing (`Engine::RecordsShort`), then its inputs, which a
+/// fetch brings (`Engine::Unheld`, `fleet::fetch_green_inputs`). A successor one version behind the quorum holds the
+/// adopted record (its adoption committed it here) but not always its inputs; one whose records were refused before the
+/// owner died (its join not yet held, A-918) holds the adopted record alone, and every version before it is adopted.
 fn rebuild(state: &mut ShardState, object: ObjectId, through: u64, identity: [u8; 32]) -> Engine {
-  match crate::merge_origin::ledger_unheld(state, object, (through, through)) {
+  // Every version the rebuild reads (`merge_origin::rebuild_needs`): a shortfall anywhere below the adopted record is
+  // `RecordsShort`, so the records are adopted position by position (`fleet::adopt_missing_records`, A-364). Checked at
+  // the adopted version alone, a successor holding the adopted record and none before it began the rebuild, which found
+  // version 0 unrecorded (`merge.replica.records_short`) and ended `Later`, the attempt waiting "on its adoption" until
+  // the green was given up (A-933).
+  match crate::merge_origin::rebuild_needs(state, object, through) {
     Err(version) => return Engine::RecordsShort(version),
     Ok(unheld) if !unheld.is_empty() => return Engine::Unheld(unheld),
     Ok(_) => {}
   }
-  match crate::merge_origin::rebuild_replica_through(state, object, through) {
-    Rebuild::Installed(at) if at == through => at_adopted(state, object, identity),
-    Rebuild::Nothing => Engine::RecordsShort(0),
-    Rebuild::Installed(_) | Rebuild::Later => Engine::Started,
+  match crate::merge_origin::rebuild_adopted_through(state, object, through) {
+    Ok(Rebuild::Installed(at)) if at == through => at_adopted(state, object, identity),
+    Ok(Rebuild::Nothing) => Engine::RecordsShort(0),
+    Ok(Rebuild::Installed(_) | Rebuild::Later) => Engine::Started,
+    // Never acknowledged as its repository's member (A-915): refused, so the attempts count and give it up typed.
+    Err(crate::merge_origin::Unjoined) => Engine::Refused,
   }
 }
 
@@ -229,13 +268,16 @@ fn at_adopted(state: &mut ShardState, object: ObjectId, identity: [u8; 32]) -> E
   let reached = state
     .merge
     .replicas
-    .get_mut(&object)
-    .map(|replica| (replica.reached(), replica.head_identity()));
+    .lend_mut(&crate::merge_service::replica_key(object))
+    .map(|mut replica| (replica.reached(), replica.head_identity()));
   match reached {
     Some((_, at)) if at == identity => Engine::Ready,
     Some((head, _)) => {
       state.merge.refused.insert(object);
-      state.merge.replicas.remove(&object);
+      state
+        .merge
+        .replicas
+        .drop_any(&crate::merge_service::replica_key(object));
       state.count(ADOPTION_MISMATCH, 1);
       slates_machine::log_line!(
         "slates-server: taken-over green {}: this node's replica at version {head} is not the adopted record's \
@@ -248,14 +290,112 @@ fn at_adopted(state: &mut ShardState, object: ObjectId, identity: [u8; 32]) -> E
   }
 }
 
-/// Takes the green's engine, `object`'s replica, out of this node's replicas, for its owner shard.
-pub(crate) fn take_engine(state: &mut ShardState, object: ObjectId) -> Option<Green> {
-  state.merge.replicas.remove(&object)
+/// Takes the green's engine, `object`'s replica, out of this node's replicas, for its owner shard. A replica standing
+/// alone goes as it is. A lineage's member takes its lineage whole (A-908: a successor adopts a repository's family as
+/// one), once every other member of its family still pending adoption here is in the lineage at its adopted version;
+/// until then `None`, and the adoption waits as one whose replica is building does. The members that went with it are
+/// noted, so their own adoptions hand [`AdoptedEngine::InLineage`].
+///
+/// The wait is bounded by the awaited members' own adoptions (A-927 part 2): each is pending, so its attempts count
+/// toward the takeover's bound, it is given up past it and no longer awaited, or it waits on a finite build; a member
+/// whose replica is at its adopted version waits on no other at it. Before, the wait named the lineage's members
+/// instead. A root at its version with its branch not yet in the lineage took the lineage alone; the branch's own
+/// adoption then rebuilt a root of its own, never pending, so never "at its adopted version", and waited for it without
+/// end, no attempt spent (A-927's read test, 2 of 5 runs: 3,977 waits).
+pub(crate) fn take_engine(state: &mut ShardState, object: ObjectId) -> Option<AdoptedEngine> {
+  if state.merge.moved_with_lineage.remove(&object) {
+    return Some(AdoptedEngine::InLineage);
+  }
+  let key = crate::merge_service::replica_key(object);
+  let Some(repository) = state.merge.replicas.lineage_of(&key) else {
+    return state.merge.replicas.remove(&key).map(AdoptedEngine::Alone);
+  };
+  let others: Vec<ObjectId> = state
+    .merge
+    .replicas
+    .lineage_members(repository)
+    .into_iter()
+    .map(|member| ObjectId(member.bytes))
+    .filter(|member| *member != object)
+    .collect();
+  let family = object.line_key();
+  let awaited: Vec<ObjectId> = state
+    .pending_green_materializations
+    .keys()
+    .copied()
+    .filter(|member| *member != object && member.line_key() == family)
+    .collect();
+  if !awaited
+    .iter()
+    .all(|member| in_lineage_at_adopted_version(state, repository, *member))
+  {
+    state.count(LINEAGE_WAITS_FOR_MEMBERS, 1);
+    return None;
+  }
+  let taken = state.merge.replicas.take_lineage(repository)?;
+  state.merge.moved_with_lineage.extend(others);
+  state.count(LINEAGE_ADOPTED, 1);
+  Some(AdoptedEngine::Lineage(Box::new(taken)))
 }
+
+/// Whether this node's replica of `member`, pending adoption, is a member of `repository`'s lineage at the version and
+/// identity its pending adoption names (A-908, A-927 part 2): a lineage moves to its successor only once every member of
+/// its family pending here is.
+fn in_lineage_at_adopted_version(
+  state: &mut ShardState,
+  repository: slates_db::catalog::RepositoryId,
+  member: ObjectId,
+) -> bool {
+  let key = crate::merge_service::replica_key(member);
+  if state.merge.replicas.lineage_of(&key) != Some(repository) {
+    return false;
+  }
+  let Some(adopted) = state
+    .pending_green_materializations
+    .get(&member)
+    .map(|pending| (pending.merge.version, pending.merge.identity))
+  else {
+    return false;
+  };
+  state
+    .merge
+    .replicas
+    .lend_mut(&crate::merge_service::replica_key(member))
+    .is_some_and(|mut replica| (replica.reached(), replica.head_identity()) == adopted)
+}
+
+/// Counter: a lineage's member whose adoption waited for another member's replica to reach its adopted version (A-908).
+/// Format: a counter name in the daemon's status report.
+pub(crate) const LINEAGE_WAITS_FOR_MEMBERS: &str = "merge.takeover.lineage_waits_for_members";
+/// Counter: a repository's lineage handed whole to its successor's owner shard (A-908).
+/// Format: a counter name in the daemon's status report.
+pub(crate) const LINEAGE_ADOPTED: &str = "merge.takeover.lineage_adopted";
 
 /// Gives a refused or unanswered adoption's engine back to this node's replicas, where it waits for the next attempt.
 pub(crate) fn give_back(state: &mut ShardState, object: ObjectId, adopted: AdoptedGreen) {
-  state.merge.replicas.entry(object).or_insert(adopted.engine);
+  let key = crate::merge_service::replica_key(object);
+  match adopted.engine {
+    AdoptedEngine::Alone(engine) => {
+      if !state.merge.replicas.contains_key(&key) {
+        state.merge.replicas.insert(key, engine);
+      }
+    }
+    // The lineage back whole (A-908), its other members' adoptions handing it again from here.
+    AdoptedEngine::Lineage(taken) => {
+      let members = taken.member_ids();
+      if state.merge.replicas.put_lineage(*taken).is_ok() {
+        for member in members {
+          state
+            .merge
+            .moved_with_lineage
+            .remove(&ObjectId(member.bytes));
+        }
+      }
+    }
+    AdoptedEngine::InLineage => {
+      state.merge.moved_with_lineage.insert(object);
+    }
+  }
   state.merge.adoption_completions.insert(
     object,
     Completions::Gathered {
@@ -474,6 +614,24 @@ pub(crate) async fn readopt_at_boot(control: u16, shards: &[ShardId]) {
     .await
     .unwrap_or_default();
     for (id, through) in awaiting {
+      // A branch begun over a source re-adopted before it is stepped by that source's re-adoption, not rebuilt here.
+      let begun = crate::xshard::call_in_shard_time(
+        control,
+        shard.0,
+        move |s| {
+          s.merge
+            .awaiting_adoption
+            .get(&id)
+            .is_some_and(|awaiting| awaiting.replay.is_some())
+            || !s.merge.awaiting_adoption.contains_key(&id)
+        },
+        crate::daemon::LIVENESS_BUDGET_NS,
+      )
+      .await
+      .unwrap_or(false);
+      if begun {
+        continue;
+      }
       let readopted = readopt_one(control, shard.0, id, through).await;
       if !readopted {
         let _ = crate::xshard::call_in_shard_time(
@@ -486,6 +644,14 @@ pub(crate) async fn readopt_at_boot(control: u16, shards: &[ShardId]) {
         let _ = crate::state::with_state_counted(|s| s.count(READOPTION_FENCED, 1));
       }
     }
+    // A branch still waiting for a source the boot did not re-adopt is fenced: none waits past the boot.
+    let _ = crate::xshard::call_in_shard_time(
+      control,
+      shard.0,
+      crate::verbs::fence_stranded_branches,
+      crate::daemon::LIVENESS_BUDGET_NS,
+    )
+    .await;
   }
 }
 
@@ -512,9 +678,11 @@ async fn readopt_one(control: u16, owner: u16, id: DbVolumeId, through: u64) -> 
 /// First, as a task of the owner shard, the named texts the green's own checkpoint and chain name that the content
 /// store does not hold whole are brought back from the node's changeset store, as a recovery's pre-pass brings them
 /// (`svn_texts::bring_back_named_live`; A-869), so the replay reads every name through the plane; their holds are given
-/// back once the green is installed or fenced. End to end this stays unreachable for a Subversion green until A-727
-/// (d): the engine handed is the holder's replica, which reads no named content, so an svn takeover fails today at
-/// the replica's build, whose recomputed versions' named runs it does not read.
+/// back once the green is installed or fenced. A Mercurial green's named bases its replay reads come back the same way,
+/// by the plan a recovery runs (`hg_named::bring_back_named_live`, A-887), and are let go again after. End to end this
+/// stays unreachable for a Subversion green until A-727 (d): the engine handed is the holder's replica, which reads no
+/// named content, so an svn takeover fails today at the replica's build, whose recomputed versions' named runs it does
+/// not read.
 pub(crate) async fn readopt_with(
   control: u16,
   owner: u16,
@@ -523,6 +691,12 @@ pub(crate) async fn readopt_with(
 ) -> Option<bool> {
   let brought = crate::xshard::task_to_its_end(control, owner, move || {
     crate::vcs_store::svn_texts::bring_back_named_live(id)
+  })
+  .await
+  .unwrap_or_default();
+  // A Mercurial green's named bases its replay reads, by the plan a recovery runs (A-887).
+  let brought_hg = crate::xshard::task_to_its_end(control, owner, move || {
+    crate::vcs_store::hg_named::bring_back_named_live(id)
   })
   .await
   .unwrap_or_default();
@@ -538,6 +712,37 @@ pub(crate) async fn readopt_with(
     Some(false) => Some(false),
     None => None,
   };
+  after_readoption(control, owner, id, readopted).await;
+  give_back_readoption_texts(control, owner, (brought, brought_hg)).await;
+  readopted
+}
+
+/// The branches that waited for green `id`, rebuilt over it on `owner` now it stands (`readopted` true), and theirs over
+/// them in turn; fenced with it where it did not stand (main's item (2) of 2026-11-24 08:52); nothing where the owner did
+/// not answer.
+async fn after_readoption(control: u16, owner: u16, id: DbVolumeId, readopted: Option<bool>) {
+  match readopted {
+    Some(true) => rebuild_waiting_branches(control, owner, id).await,
+    Some(false) => {
+      let _ = crate::xshard::call_in_shard_time(
+        control,
+        owner,
+        move |s| crate::verbs::fence_waiting_branches(s, id),
+        crate::daemon::LIVENESS_BUDGET_NS,
+      )
+      .await;
+    }
+    None => {}
+  }
+}
+
+/// Gives back on `owner` what a re-adoption brought back for its replay: the Subversion texts' holds (`brought`), and
+/// the Mercurial bases (`brought_hg`) let go again, since a landed text's bytes are the node's store's.
+async fn give_back_readoption_texts(
+  control: u16,
+  owner: u16,
+  (brought, brought_hg): (Vec<[u8; 32]>, Vec<[u8; 32]>),
+) {
   if !brought.is_empty() {
     let _ = crate::xshard::call_in_shard_time(
       control,
@@ -547,7 +752,47 @@ pub(crate) async fn readopt_with(
     )
     .await;
   }
-  readopted
+  // A landed text's bytes are the node's store's: let go again once the green is installed or fenced.
+  if !brought_hg.is_empty() {
+    let _ = crate::xshard::call_in_shard_time(
+      control,
+      owner,
+      move |s| crate::vcs_store::name_holds::let_go_landed_texts(s, &brought_hg),
+      crate::daemon::LIVENESS_BUDGET_NS,
+    )
+    .await;
+  }
+}
+
+/// Rebuilds over `source`, re-adopted on `owner`, each branch member that waited for it, then those that waited on each in
+/// turn: each begun over its source ([`crate::verbs::begin_waiting_branches`]) and stepped as a re-adoption is
+/// ([`stepped_through`]); a branch whose replay is fenced takes those waiting on it with it. Bounded by the branches
+/// waiting, each begun once.
+async fn rebuild_waiting_branches(control: u16, owner: u16, source: DbVolumeId) {
+  let mut sources = vec![source];
+  while let Some(source) = sources.pop() {
+    let begun = crate::xshard::call_in_shard_time(
+      control,
+      owner,
+      move |s| crate::verbs::begin_waiting_branches(s, source),
+      crate::daemon::LIVENESS_BUDGET_NS,
+    )
+    .await
+    .unwrap_or_default();
+    for branch in begun {
+      if stepped_through(control, owner, branch).await {
+        sources.push(branch);
+      } else {
+        let _ = crate::xshard::call_in_shard_time(
+          control,
+          owner,
+          move |s| crate::verbs::fence_waiting_branches(s, branch),
+          crate::daemon::LIVENESS_BUDGET_NS,
+        )
+        .await;
+      }
+    }
+  }
 }
 
 /// The engine of `object` rebuilt from this node's ledger through `through`, a slice at a time on this shard: version 0
@@ -555,7 +800,9 @@ pub(crate) async fn readopt_with(
 /// record's identity (`merge_origin::rebuild_replica_through`). `None` when the ledger cannot build it (counted why).
 async fn rebuilt_engine(object: ObjectId, through: u64) -> Option<Green> {
   let begun = crate::state::with_state(|s| {
-    s.merge.replicas.remove(&object);
+    s.merge
+      .replicas
+      .drop_any(&crate::merge_service::replica_key(object));
     crate::merge_origin::rebuild_replica_through(s, object, through)
   })?;
   if matches!(begun, Rebuild::Nothing) {
@@ -566,9 +813,18 @@ async fn rebuilt_engine(object: ObjectId, through: u64) -> Option<Green> {
     slates_rt::futures::yield_now().await;
   }
   crate::state::with_state(|s| {
-    let at = s.merge.replicas.get(&object).map(Green::reached);
+    let at = s
+      .merge
+      .replicas
+      .lend(&crate::merge_service::replica_key(object))
+      .map(|replica| replica.reached());
+    // A rebuild makes a replica standing alone (A-908 part 4 makes a lineage's member's), taken as it stands.
     (at == Some(through))
-      .then(|| take_engine(s, object))
+      .then(|| {
+        s.merge
+          .replicas
+          .remove(&crate::merge_service::replica_key(object))
+      })
       .flatten()
   })
   .flatten()
@@ -657,15 +913,28 @@ mod tests {
       let (good, bad) = (ObjectId([41; 16]), ObjectId([42; 16]));
       let mut replica = Green::new();
       let identity = replica.head_identity();
-      state.merge.replicas.insert(good, replica);
-      state.merge.replicas.insert(bad, Green::new());
+      state
+        .merge
+        .replicas
+        .insert(crate::merge_service::replica_key(good), replica);
+      state
+        .merge
+        .replicas
+        .insert(crate::merge_service::replica_key(bad), Green::new());
       let ready = engine_for_adoption(state, good, (0, identity));
       let refused = engine_for_adoption(state, bad, (0, [9; 32]));
       (
         ready,
         refused,
-        state.merge.replicas.contains_key(&good),
-        !state.merge.replicas.contains_key(&bad) && state.merge.refused.contains(&bad),
+        state
+          .merge
+          .replicas
+          .contains_key(&crate::merge_service::replica_key(good)),
+        !state
+          .merge
+          .replicas
+          .contains_key(&crate::merge_service::replica_key(bad))
+          && state.merge.refused.contains(&bad),
         state.refusals.get(ADOPTION_MISMATCH).copied(),
       )
     });

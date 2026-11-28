@@ -25,6 +25,9 @@ slates-mem = { workspace = true }
 
 [dev-dependencies]
 slates-server = { workspace = true }
+# `edit_merge_bench` reads its client thread's own CPU clock (`registry::calling_thread_cpu`), so the CPU a form costs is
+# slates' alone, with the loaded form's spinners out of it (A-897).
+slates-rt = { workspace = true }
 # The edit-and-submit oracle's generated histories (A-225), persisted through the reviewed-seed wrapper.
 proptest = { workspace = true }
 slates-test-seeds = { workspace = true }
@@ -57,6 +60,12 @@ windows-sys = { workspace = true }
 # the example itself, so `cargo test -p slates-client` runs them.
 [[example]]
 name = "load_bench"
+test = true
+
+# The edit-and-merge bench's goal verdict (goal 84a: p99 and p999 under the required bound) is unit-tested in the
+# example itself.
+[[example]]
+name = "edit_merge_bench"
 test = true
 
 [lints]

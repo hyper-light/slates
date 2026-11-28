@@ -162,18 +162,20 @@ pub(super) async fn rebase_sliced(
       crate::state::with_state(|state| vcs_store::lent_state(state, |state| rebasing.slice(state)));
     match sliced.flatten()? {
       Ok(Stepped::More) => slates_rt::futures::yield_now().await,
-      Ok(Stepped::Store) => {
-        let rebase = rebasing.rebase.as_mut()?;
-        if !vcs_store::hg_view::answer_store_wants(rebase, repository).await {
-          return None;
-        }
-      }
       Ok(Stepped::Done) => {
         return crate::state::with_state(|state| rebasing.finish_in(state))
           .flatten()
           .map(Ok);
       }
-      // A re-base reads the fork's rows and let-go manifests from the store, never the changegroup.
+      // A manifest's text not at hand, let go once landed (goal 93, C1 (1)): read from the node's changeset store between
+      // slices, as the intake reads one, and the slice taken again.
+      Ok(Stepped::Store) => {
+        let rebase = rebasing.rebase.as_mut()?;
+        if !vcs_store::hg_view::answer_store_wants(rebase, repository).await {
+          return Some(Err(PushOutcome::refused(&abort(REBASE_UNREAD.to_vec()))));
+        }
+      }
+      // A re-base reads the fork's rows, never the changegroup's bytes.
       Ok(Stepped::Wanted(_)) => {
         return Some(Err(PushOutcome::refused(&abort(REBASE_WANTED.to_vec()))));
       }
@@ -181,42 +183,10 @@ pub(super) async fn rebase_sliced(
     }
   }
 }
+
+/// Format: slates' words for a re-base whose manifest text, let go once landed, the node's changeset store did not give.
+const REBASE_UNREAD: &[u8] =
+  b"push refused: its re-base could not read a manifest from the changeset store";
 
 /// Format: slates' words for a re-base that asked for a changegroup's bytes, which none reads.
 const REBASE_WANTED: &[u8] = b"push refused: its re-base asked for bytes of its changegroup";
-
-/// `stale` re-based every row at once: [`rebase_sliced`]'s steps for a caller that holds the shard's state, the tests'
-/// driver, which lands pushes side by side with no runtime. None where the store went away.
-#[cfg(test)]
-pub(super) fn rebase_whole(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  stale: Forked,
-) -> Option<Result<Forked, PushOutcome>> {
-  let mut rebasing = match begin_rebase(state, repository, stale)? {
-    Ok(rebasing) => rebasing,
-    Err(outcome) => return Some(Err(outcome)),
-  };
-  loop {
-    let stepped = vcs_store::lent_state(state, |state| rebasing.slice(state))?;
-    match stepped {
-      Ok(Stepped::More) => {}
-      Ok(Stepped::Store) => {
-        let disk = state.vcs_disk.clone()?;
-        let rebase = rebasing.rebase.as_mut()?;
-        if !crate::test_store::answer_wants_blocking(
-          &disk,
-          u128::from_be_bytes(repository.bytes),
-          rebase,
-        ) {
-          return Some(Err(PushOutcome::refused(&abort(REBASE_WANTED.to_vec()))));
-        }
-      }
-      Ok(Stepped::Done) => return rebasing.finish_in(state).map(Ok),
-      Ok(Stepped::Wanted(_)) => {
-        return Some(Err(PushOutcome::refused(&abort(REBASE_WANTED.to_vec()))));
-      }
-      Err(refused) => return Some(Err(PushOutcome::refused(&abort(unindexed_words(&refused))))),
-    }
-  }
-}

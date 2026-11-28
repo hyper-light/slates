@@ -3414,12 +3414,14 @@ fn port_blocks() -> Vec<HeldBlock> {
   blocks
 }
 
-/// A duplicate of `socket`'s descriptor that a spawned child inherits (close-on-exec cleared); the
-/// test's own socket keeps the port, and the duplicate is closed here once the child has it.
-fn inheritable(socket: &std::net::UdpSocket) -> std::os::fd::OwnedFd {
-  let duplicate: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
-  rustix::io::fcntl_setfd(&duplicate, rustix::io::FdFlags::empty()).unwrap();
-  duplicate
+#[path = "support/hand_on.rs"]
+mod hand_on;
+use hand_on::HandOn as _;
+
+/// A close-on-exec duplicate of `socket` for the one slates process a spawn hands it to (`.handing_on`,
+/// `support/hand_on.rs`): the test's own socket keeps the port, and the duplicate is closed here once the child has it.
+fn held_duplicate(socket: &std::net::UdpSocket) -> std::os::fd::OwnedFd {
+  socket.try_clone().unwrap().into()
 }
 
 /// Starts `slates daemon --fleet MANIFEST --node NODE` alone (no anchor) at `instance`, handing it the
@@ -3434,7 +3436,7 @@ fn start_fleet_daemon(
   let [probe, record] = held.sockets.as_slice() else {
     panic!("a node's block is its probe and record ports");
   };
-  let (probe, record) = (inheritable(probe), inheritable(record));
+  let (probe, record) = (held_duplicate(probe), held_duplicate(record));
   let child = slates()
     .args([
       "--instance",
@@ -3454,6 +3456,7 @@ fn start_fleet_daemon(
     )
     .stdout(Stdio::null())
     .stderr(Stdio::inherit())
+    .handing_on(&[probe.as_raw_fd(), record.as_raw_fd()])
     .spawn()
     .unwrap();
   FleetProcess { child }
@@ -3532,7 +3535,7 @@ fn start_anchored_fleet_node(dir: &str, instance: &str) -> (AnchorProcess, [u16;
   let [probe, record] = blocks[0].sockets.as_slice() else {
     panic!("a node's block is its probe and record ports");
   };
-  let (probe, record) = (inheritable(probe), inheritable(record));
+  let (probe, record) = (held_duplicate(probe), held_duplicate(record));
   let child = slates()
     .args([
       "--instance",
@@ -3552,6 +3555,7 @@ fn start_anchored_fleet_node(dir: &str, instance: &str) -> (AnchorProcess, [u16;
     )
     .stdout(Stdio::null())
     .stderr(Stdio::inherit())
+    .handing_on(&[probe.as_raw_fd(), record.as_raw_fd()])
     .spawn()
     .unwrap();
   (
@@ -3738,8 +3742,7 @@ impl EnrolledFleet {
     let port = self.blocks[0].base;
     let export = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let export_fd: std::os::fd::OwnedFd = export.try_clone().unwrap().into();
-    rustix::io::fcntl_setfd(&export_fd, rustix::io::FdFlags::empty()).unwrap();
-    let (probe, record) = (inheritable(probe), inheritable(record));
+    let (probe, record) = (held_duplicate(probe), held_duplicate(record));
     let child = slates()
       .args([
         "--instance",
@@ -3764,6 +3767,7 @@ impl EnrolledFleet {
       )
       .stdout(Stdio::null())
       .stderr(Stdio::inherit())
+      .handing_on(&[probe.as_raw_fd(), record.as_raw_fd(), export_fd.as_raw_fd()])
       .spawn()
       .unwrap();
     (AnchorProcess { child, drain: None }, port)
@@ -3936,7 +3940,7 @@ fn a_daemon_refuses_inherited_serve_sockets_bound_elsewhere_or_malformed() {
   let blocks = port_blocks();
   let bases: Vec<u16> = blocks.iter().map(|held| held.base).collect();
   let manifest = write_manifest(&scratch.path, &bases);
-  let refused = |value: String| {
+  let refused = |value: String, handed: &[std::os::fd::RawFd]| {
     slates()
       .args([
         "--instance",
@@ -3951,6 +3955,7 @@ fn a_daemon_refuses_inherited_serve_sockets_bound_elsewhere_or_malformed() {
         FLEET_NODES[0],
       ])
       .env(slates_anchor::ENV_FLEET_SERVE, value)
+      .handing_on(handed)
       .output()
       .unwrap()
   };
@@ -3958,8 +3963,14 @@ fn a_daemon_refuses_inherited_serve_sockets_bound_elsewhere_or_malformed() {
   let [elsewhere_probe, elsewhere_record] = blocks[1].sockets.as_slice() else {
     panic!("a node's block is its probe and record ports");
   };
-  let (probe, record) = (inheritable(elsewhere_probe), inheritable(elsewhere_record));
-  let output = refused(format!("{},{}", probe.as_raw_fd(), record.as_raw_fd()));
+  let (probe, record) = (
+    held_duplicate(elsewhere_probe),
+    held_duplicate(elsewhere_record),
+  );
+  let output = refused(
+    format!("{},{}", probe.as_raw_fd(), record.as_raw_fd()),
+    &[probe.as_raw_fd(), record.as_raw_fd()],
+  );
   drop((probe, record));
   let stderr = String::from_utf8_lossy(&output.stderr);
   assert!(
@@ -3971,7 +3982,7 @@ fn a_daemon_refuses_inherited_serve_sockets_bound_elsewhere_or_malformed() {
       && stderr.contains(&format!("not at the planned 127.0.0.1:{}", bases[0])),
     "the refusal names where the socket is and where it should be: {stderr}"
   );
-  let output = refused("not-descriptors".to_owned());
+  let output = refused("not-descriptors".to_owned(), &[]);
   let stderr = String::from_utf8_lossy(&output.stderr);
   assert!(
     !output.status.success(),
@@ -7280,20 +7291,30 @@ impl HeldMount {
 /// Lane (A) by reference, condition 1 (main's ruling of 2026-11-21 00:52 PST; chain entry format 6): a version's
 /// increment is held in its owner shard's content store, in the anchor-held segment beside the partition's log, and the
 /// version's chain entry names it there by its inputs identity. Do: on an anchored daemon, keep a second work at the
-/// green's version 0 (so its chain cannot fold), land a 64 KiB file as version 1, then `kill -9` the daemon and let the
-/// anchor restart it. Expect: the submit held the increment in the content store
-/// (`merge.inputs.held_by_owner`), the restarted daemon's recovery replayed version 1 with its increment read from that
-/// store (`merge.chain.inputs_resolved`), and the head reads the file's bytes. Failing first: the entry carried the
-/// increment's bytes, and neither count existed.
+/// green's version 0 (so its chain cannot fold), land a file past the largest increment a chain entry carries
+/// (`slates_server::verbs::CARRIED_INCREMENT_MAX`, format 7, A-854: a smaller one rides its entry instead) as version 1,
+/// edited in [`BYREF_EDIT_BYTES`] pieces, a command line's room each; then `kill -9` the daemon and let the anchor
+/// restart it. Expect: the submit held the increment in the content store (`merge.inputs.held_by_owner`), the restarted
+/// daemon's recovery replayed version 1 with its increment read from that store (`merge.chain.inputs_resolved`), and the
+/// head reads the file's bytes. Failing first: the entry carried the increment's bytes, and neither count existed; then
+/// (A-854, CI's macOS runner, run 45347644597) a 64 KiB file the test landed was under the carry bound the machine
+/// derives (the least of 1 MiB and a 64th of the partition's chain cap), so the entry carried it.
 #[cfg(unix)]
 #[test]
 fn an_owners_unfolded_version_is_read_from_its_content_store_after_a_kill() {
   let instance = format!("cli-byref-{}", std::process::id());
   let _anchor = start_anchor(&instance);
   let (green, work) = byref_green_and_work(&instance);
-  let body = "by-reference-".repeat(64 * 1024 / 13);
-  let (code, _, err) = run(&instance, &["edit", &work, "/f.txt", "0", "0", &body]);
-  assert_eq!(code, 0, "{err}");
+  let mut body = String::new();
+  let mut piece = 0usize;
+  while body.len() <= slates_server::verbs::CARRIED_INCREMENT_MAX {
+    let text = format!("by-reference-{piece:08}-").repeat(BYREF_EDIT_BYTES / 22);
+    let at = body.len().to_string();
+    let (code, _, err) = run(&instance, &["edit", &work, "/f.txt", &at, "0", &text]);
+    assert_eq!(code, 0, "{err}");
+    body.push_str(&text);
+    piece += 1;
+  }
   let (code, out, err) = run(&instance, &["submit", &work, "--json"]);
   assert_eq!(code, 0, "{err}");
   assert!(out.contains("\"accepted\":true"), "accepted: {out}");
@@ -7318,6 +7339,11 @@ fn an_owners_unfolded_version_is_read_from_its_content_store_after_a_kill() {
     read.len()
   );
 }
+
+/// Shape: the bytes one `edit` of the by-reference test lands: well inside a command line's room (macOS's `ARG_MAX`, 1
+/// MiB for every argument and the environment), so the file past the carry bound is landed in pieces.
+#[cfg(unix)]
+const BYREF_EDIT_BYTES: usize = 64 * 1024;
 
 /// A green, a work kept at its version 0 so its chain cannot fold, and the work to land on it: the green and that work.
 #[cfg(unix)]
@@ -13073,6 +13099,11 @@ fn a_real_anchors_hold_refusals_show_in_slates_status() {
     slates_ipc::rendezvous::ENV_RENDEZVOUS,
     rendezvous.adoption().env_value().to_owned(),
   );
+  // Close-on-exec here, handed on to the daemon's child alone, as the anchor role hands it (A-931).
+  #[cfg(unix)]
+  if let Some(number) = rendezvous.handed_descriptor() {
+    anchor.0.hand_on_descriptor(number);
+  }
   anchor
     .0
     .hold_environment(GARBLING_DAEMON_INSTANCE, instance.clone());
@@ -15036,3 +15067,8 @@ fn an_anchors_vcs_ssh_edge_names_its_host_key_and_a_restart_keeps_port_and_key()
     "the restarted daemon serves the edge on the port its anchor holds, with the key it holds"
   );
 }
+
+// This test binary's spawner role (A-924): a daemon it starts in process starts its spawner as this binary, which runs
+// this test alone and serves.
+#[cfg(unix)]
+slates_ipc::spawner_role!();

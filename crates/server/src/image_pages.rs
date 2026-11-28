@@ -15,7 +15,7 @@
 //!
 //! **The directory.** Which pages a family's coordinates lie in ([`Directory`]): rebuilt from the page pieces a
 //! recovered image carries, a coordinate in no page found the largest aligned page its neighbours leave it
-//! ([`Directory::page_of`]). A delta re-encodes only the pages its changes lie in ([`Directory::plan_dirty`]); a
+//! ([`Directory::page_of`]). A delta re-encodes only the pages its changes lie in ([`Encoder::dirty_marks`]); a
 //! checkpoint plans every page afresh ([`plan`]).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +55,11 @@ impl Family {
     Family::RegionHolds,
     Family::Landed,
   ];
+
+  /// Its place in [`Family::ALL`], which a count by family ([`Turned::encoded_by_family`]) is in.
+  pub(crate) fn index(self) -> usize {
+    usize::from(self.byte().saturating_sub(1))
+  }
 
   /// Its byte in a page piece's key: its discriminant.
   pub(crate) fn byte(self) -> u8 {
@@ -134,11 +139,80 @@ pub(crate) type FamilyPage = (Family, Page);
 pub(crate) type Entry = (
   u64,
   [u8; slates_vfs::recover::HELD_PIECE_KEY_BYTES],
-  Vec<u8>,
+  EntryBytes,
 );
 
+/// Format: the most bytes an entry keeps inline ([`EntryBytes::Inline`]): two content identities, a name's (an object's
+/// and its root's), past a window let go's (an identity and its length) and a lone region hold's.
+pub(crate) const INLINE_ENTRY_BYTES: usize = 2 * 32;
+
+/// An entry's bytes (goal 93, main's ruling of 2026-11-25 on the image's publication churn: a page's entries were read
+/// a heap buffer each, 7.7% of a 2,000-changeset push's allocations for the windows let go alone): inline where they fit
+/// [`INLINE_ENTRY_BYTES`], so the numerous small entries allocate nothing; else the buffer they were read into (a
+/// window's piece, a list's bytes, a hold's owners), moved, never copied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EntryBytes {
+  /// Bytes that fit inline: their length, and the bytes.
+  Inline {
+    /// How many of `bytes` are the entry's.
+    len: u8,
+    /// The bytes, the first `len` the entry's.
+    bytes: [u8; INLINE_ENTRY_BYTES],
+  },
+  /// Bytes in a buffer of their own.
+  Owned(Vec<u8>),
+}
+
+impl EntryBytes {
+  /// The bytes of `parts` one after another: inline where they fit, else gathered into a buffer.
+  pub(crate) fn of(parts: &[&[u8]]) -> EntryBytes {
+    let len = parts
+      .iter()
+      .fold(0usize, |len, part| len.saturating_add(part.len()));
+    if let Ok(short) = u8::try_from(len)
+      && len <= INLINE_ENTRY_BYTES
+    {
+      let mut bytes = [0u8; INLINE_ENTRY_BYTES];
+      let mut at = 0usize;
+      for part in parts {
+        if let Some(into) = bytes.get_mut(at..at.saturating_add(part.len())) {
+          into.copy_from_slice(part);
+        }
+        at = at.saturating_add(part.len());
+      }
+      return EntryBytes::Inline { len: short, bytes };
+    }
+    EntryBytes::Owned(parts.concat())
+  }
+
+  /// The bytes of `buffer`, moved in: its allocation was made, so it is kept and counted (w-shared's review: copied
+  /// inline and dropped, it was made and went uncounted).
+  pub(crate) fn owned(buffer: Vec<u8>) -> EntryBytes {
+    EntryBytes::Owned(buffer)
+  }
+
+  /// The heap bytes it holds of its own: none inline.
+  fn heap_bytes(&self) -> usize {
+    match self {
+      EntryBytes::Inline { .. } => 0,
+      EntryBytes::Owned(buffer) => buffer.capacity(),
+    }
+  }
+}
+
+impl core::ops::Deref for EntryBytes {
+  type Target = [u8];
+
+  fn deref(&self) -> &[u8] {
+    match self {
+      EntryBytes::Inline { len, bytes } => bytes.get(..usize::from(*len)).unwrap_or(&[]),
+      EntryBytes::Owned(buffer) => buffer,
+    }
+  }
+}
+
 /// Format: the bytes a page piece spends on an entry beyond its bytes: its key and its length.
-const ENTRY_HEAD: usize = slates_vfs::recover::HELD_PIECE_KEY_BYTES + size_of::<u32>();
+pub(crate) const ENTRY_HEAD: usize = slates_vfs::recover::HELD_PIECE_KEY_BYTES + size_of::<u32>();
 
 /// The bytes `entries` take in a page piece.
 fn bytes_of(entries: &[Entry]) -> usize {
@@ -182,6 +256,13 @@ fn plan_into(
   plan_into(high, (second, at.saturating_add(split)), limit, out);
 }
 
+/// Adds `len` encoded bytes to `family`'s tally ([`Turned::encoded_by_family`]).
+fn tally(by_family: &mut [u64; Family::ALL.len()], family: Family, len: usize) {
+  if let Some(tally) = by_family.get_mut(family.index()) {
+    *tally = tally.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+  }
+}
+
 /// Format: the version of a page piece's bytes.
 const PAGE_VERSION: u8 = 1;
 
@@ -197,31 +278,281 @@ pub(crate) fn encoded_bytes() -> u64 {
   ENCODED.with(core::cell::Cell::get)
 }
 
+/// Format: a page piece's head: its version byte and its entries' count.
+const PAGE_HEAD: usize = 1 + size_of::<u32>();
+
+/// Adds `len` bytes to this shard's thread's encoded bytes ([`ENCODED`]).
+fn count_encoded(len: usize) {
+  ENCODED.with(|encoded| {
+    encoded.set(
+      encoded
+        .get()
+        .saturating_add(u64::try_from(len).unwrap_or(u64::MAX)),
+    );
+  });
+}
+
+/// Each of `entries` as a page piece carries it, onto `out`: its key, length and bytes.
+fn put_entries(out: &mut Vec<u8>, entries: &[Entry]) {
+  for (_, key, bytes) in entries {
+    out.extend_from_slice(key);
+    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(bytes);
+  }
+}
+
+/// The page piece of `committed`'s entries then `appended`'s (goal 93, the Aways append rule): `committed` copied, its
+/// count raised, and only `appended` encoded, so the bytes are [`encode_page`]'s of the two together. The bytes encoded
+/// are `appended`'s alone. None where `committed` is no page piece's head.
+fn append_page(committed: &[u8], appended: &[Entry]) -> Option<Vec<u8>> {
+  let (&version, rest) = committed.split_first()?;
+  if version != PAGE_VERSION {
+    return None;
+  }
+  let count = u32::from_le_bytes(rest.get(..size_of::<u32>())?.try_into().ok()?);
+  let count = count.checked_add(u32::try_from(appended.len()).ok()?)?;
+  let mut out = Vec::with_capacity(committed.len().saturating_add(bytes_of(appended)));
+  out.push(PAGE_VERSION);
+  out.extend_from_slice(&count.to_le_bytes());
+  out.extend_from_slice(committed.get(PAGE_HEAD..)?);
+  put_entries(&mut out, appended);
+  count_encoded(bytes_of(appended));
+  Some(out)
+}
+
+/// Where each entry of a page piece's `bytes` ends, in order; none for bytes no page wrote.
+fn entry_ends(bytes: &[u8]) -> Option<Vec<usize>> {
+  let (&version, rest) = bytes.split_first()?;
+  if version != PAGE_VERSION {
+    return None;
+  }
+  let count = usize::try_from(u32::from_le_bytes(
+    rest.get(..size_of::<u32>())?.try_into().ok()?,
+  ))
+  .ok()?;
+  if count > bytes.len().checked_div(ENTRY_HEAD)? {
+    return None;
+  }
+  let mut ends = Vec::with_capacity(count);
+  let mut at = PAGE_HEAD;
+  for _ in 0..count {
+    let len_at = at.checked_add(slates_vfs::recover::HELD_PIECE_KEY_BYTES)?;
+    let len = bytes.get(len_at..len_at.checked_add(size_of::<u32>())?)?;
+    let len = usize::try_from(u32::from_le_bytes(len.try_into().ok()?)).ok()?;
+    at = len_at.checked_add(size_of::<u32>())?.checked_add(len)?;
+    ends.push(at);
+  }
+  (at == bytes.len()).then_some(ends)
+}
+
+/// A committed page piece and where its entries end ([`entry_ends`]): what a split of a page changed only past its last
+/// coordinate copies its unchanged entries from.
+struct CommittedPiece<'a> {
+  /// The piece's bytes.
+  bytes: &'a [u8],
+  /// Where each of its entries ends.
+  ends: Vec<usize>,
+}
+
+impl CommittedPiece<'_> {
+  /// Where its entry `at` begins.
+  fn start(&self, at: usize) -> usize {
+    match at.checked_sub(1) {
+      Some(before) => self.ends.get(before).copied().unwrap_or(self.bytes.len()),
+      None => PAGE_HEAD,
+    }
+  }
+
+  /// Whether `held`'s first entries are its entries, key for key, and the rest past them: what lets a page's split take
+  /// them from it.
+  fn leads(&self, held: &[Entry]) -> bool {
+    let key = slates_vfs::recover::HELD_PIECE_KEY_BYTES;
+    held.len() >= self.ends.len()
+      && held
+        .iter()
+        .enumerate()
+        .take(self.ends.len())
+        .all(|(at, (_, held_key, _))| {
+          let start = self.start(at);
+          self.bytes.get(start..start.saturating_add(key)) == Some(held_key.as_slice())
+        })
+  }
+
+  /// The page piece of `held[range]`, `held` led by its entries ([`CommittedPiece::leads`]): those of them in the range
+  /// copied from its bytes, the rest encoded. The bytes, and the bytes encoded (the head and the rest).
+  fn piece_of(&self, held: &[Entry], range: core::ops::Range<usize>) -> Option<(Vec<u8>, usize)> {
+    let copied_to = range.end.min(self.ends.len()).max(range.start);
+    let rest = held.get(copied_to..range.end)?;
+    let copied = self
+      .bytes
+      .get(self.start(range.start)..self.start(copied_to))?;
+    let count = u32::try_from(range.len()).ok()?;
+    let mut out = Vec::with_capacity(
+      PAGE_HEAD
+        .saturating_add(copied.len())
+        .saturating_add(bytes_of(rest)),
+    );
+    out.push(PAGE_VERSION);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(copied);
+    put_entries(&mut out, rest);
+    let encoded = PAGE_HEAD.saturating_add(bytes_of(rest));
+    count_encoded(encoded);
+    Some((out, encoded))
+  }
+}
+
+impl CommittedPiece<'_> {
+  /// Its entry `at`'s key and bytes.
+  fn entry(&self, at: usize) -> Option<(&[u8; slates_vfs::recover::HELD_PIECE_KEY_BYTES], &[u8])> {
+    let start = self.start(at);
+    let key_end = start.checked_add(slates_vfs::recover::HELD_PIECE_KEY_BYTES)?;
+    let key = self.bytes.get(start..key_end)?.try_into().ok()?;
+    let bytes = self
+      .bytes
+      .get(key_end.checked_add(size_of::<u32>())?..*self.ends.get(at)?)?;
+    Some((key, bytes))
+  }
+
+  /// Each of its entries' coordinates (`coordinate_of`), none unless every one names one inside `page`, in order.
+  fn coordinates(
+    &self,
+    (family, page): (Family, Page),
+    coordinate_of: EntryCoordinate<'_>,
+  ) -> Option<Vec<u64>> {
+    let mut coordinates: Vec<u64> = Vec::with_capacity(self.ends.len());
+    for at in 0..self.ends.len() {
+      let (key, bytes) = self.entry(at)?;
+      let coordinate = coordinate_of(family, key, bytes)?;
+      let in_order = coordinates
+        .last()
+        .is_none_or(|before| *before <= coordinate);
+      if !page.contains(coordinate) || !in_order {
+        return None;
+      }
+      coordinates.push(coordinate);
+    }
+    Some(coordinates)
+  }
+}
+
+/// A page's changes since the committed cut against its committed piece ([`Encoder::changed_since`]).
+#[derive(Debug)]
+struct Changed {
+  /// The committed piece's last coordinate.
+  last: u64,
+  /// The changes' coordinates at or before it, in order: the piece's entries there are replaced by the cut's.
+  within: Vec<u64>,
+  /// The committed piece's entries' bytes.
+  committed_bytes: usize,
+}
+
+/// A committed piece being cut into a page's new piece ([`Encoder::cut_committed`]): the piece's entries kept are copied
+/// a run at a time, the cut's encoded between them.
+struct PieceCut<'a> {
+  /// The piece cut.
+  piece: &'a CommittedPiece<'a>,
+  /// The new piece's bytes, its count written last.
+  out: Vec<u8>,
+  /// The piece's entries kept and not yet copied: from the first to the one past the last.
+  run: Option<(usize, usize)>,
+  /// The new piece's entries.
+  count: u32,
+  /// The new piece's last coordinate.
+  last: Option<u64>,
+  /// Whether a count overflowed.
+  overflowed: bool,
+}
+
+impl<'a> PieceCut<'a> {
+  /// A cut of `piece`, nothing in it yet.
+  fn new(piece: &'a CommittedPiece<'a>) -> PieceCut<'a> {
+    let mut out = Vec::with_capacity(piece.bytes.len());
+    out.push(PAGE_VERSION);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    PieceCut {
+      piece,
+      out,
+      run: None,
+      count: 0,
+      last: None,
+      overflowed: false,
+    }
+  }
+
+  /// Copies the run of the piece's entries kept so far.
+  fn flush(&mut self) {
+    if let Some((from, to)) = self.run.take()
+      && let Some(run) = self
+        .piece
+        .bytes
+        .get(self.piece.start(from)..self.piece.start(to))
+    {
+      self.out.extend_from_slice(run);
+    }
+  }
+
+  /// Counts one more entry, at `coordinate`.
+  fn counted(&mut self, coordinate: u64) {
+    match self.count.checked_add(1) {
+      Some(count) => self.count = count,
+      None => self.overflowed = true,
+    }
+    self.last = Some(coordinate);
+  }
+
+  /// Keeps the piece's entry `at`, at `coordinate`.
+  fn keep(&mut self, at: usize, coordinate: u64) {
+    let next = at.saturating_add(1);
+    self.run = match self.run {
+      Some((from, to)) if to == at => Some((from, next)),
+      _ => {
+        self.flush();
+        Some((at, next))
+      }
+    };
+    self.counted(coordinate);
+  }
+
+  /// Leaves the piece's next entry out.
+  fn skip(&mut self) {
+    self.flush();
+  }
+
+  /// Puts `entries`, encoded, after what is in.
+  fn put(&mut self, entries: &[Entry]) {
+    self.flush();
+    put_entries(&mut self.out, entries);
+    for (coordinate, _, _) in entries {
+      self.counted(*coordinate);
+    }
+  }
+
+  /// The new piece's bytes, its count of entries and its last coordinate; none where a count overflowed.
+  fn finish(mut self) -> Option<(Vec<u8>, u32, Option<u64>)> {
+    self.flush();
+    if self.overflowed {
+      return None;
+    }
+    self
+      .out
+      .get_mut(1..PAGE_HEAD)?
+      .copy_from_slice(&self.count.to_le_bytes());
+    Some((self.out, self.count, self.last))
+  }
+}
+
 /// A page piece's bytes: its version, its entries' count, then each entry's key, length and bytes.
 pub(crate) fn encode_page(entries: &[Entry]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(
-    1usize
-      .saturating_add(size_of::<u32>())
-      .saturating_add(bytes_of(entries)),
-  );
+  let mut out = Vec::with_capacity(PAGE_HEAD.saturating_add(bytes_of(entries)));
   out.push(PAGE_VERSION);
   out.extend_from_slice(
     &u32::try_from(entries.len())
       .unwrap_or(u32::MAX)
       .to_le_bytes(),
   );
-  for (_, key, bytes) in entries {
-    out.extend_from_slice(key);
-    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
-    out.extend_from_slice(bytes);
-  }
-  ENCODED.with(|encoded| {
-    encoded.set(
-      encoded
-        .get()
-        .saturating_add(u64::try_from(out.len()).unwrap_or(u64::MAX)),
-    );
-  });
+  put_entries(&mut out, entries);
+  count_encoded(out.len());
   out
 }
 
@@ -253,10 +584,30 @@ pub(crate) fn decode_page(
 }
 
 /// A family's pages ([`Page`]), each by its first coordinate: a cover of the coordinates, every page apart.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Directory {
   /// Each page's depth, by its first coordinate.
   pages: BTreeMap<u64, u8>,
+}
+
+impl Clone for Directory {
+  /// A copy of every page: work a family's size, which the encoder's turns and drains never pay (A-870 F2), counted
+  /// under a test (`DIRECTORY_PAGES_COPIED`).
+  fn clone(&self) -> Directory {
+    #[cfg(test)]
+    DIRECTORY_PAGES_COPIED.with(|copied| {
+      copied.set(copied.get().saturating_add(self.pages.len()));
+    });
+    Directory {
+      pages: self.pages.clone(),
+    }
+  }
+}
+
+#[cfg(test)]
+thread_local! {
+  /// Test support (F2): the directory pages this thread's copies of a [`Directory`] copied.
+  static DIRECTORY_PAGES_COPIED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 impl Directory {
@@ -313,14 +664,6 @@ impl Directory {
       self.pages.insert(page.start, page.depth);
     }
   }
-
-  /// The pages `coordinates` lie in, each once ([`Directory::page_of`]): what a delta re-encodes.
-  pub(crate) fn plan_dirty(&self, coordinates: impl IntoIterator<Item = u64>) -> BTreeSet<Page> {
-    coordinates
-      .into_iter()
-      .map(|coordinate| self.page_of(coordinate))
-      .collect()
-  }
 }
 
 /// Every family's [`Directory`], the shard image's paged families as published.
@@ -330,30 +673,52 @@ pub(crate) struct Directories {
   pub(crate) families: BTreeMap<Family, Directory>,
 }
 
-impl Directories {
-  /// `family`'s directory: one page of every coordinate where none was published.
-  pub(crate) fn of(&self, family: Family) -> Directory {
-    self.families.get(&family).cloned().unwrap_or_default()
-  }
+/// What a page's changes since the committed cut are, for its cut ([`Encoder::dirty_marks`]): the coordinates they lie
+/// at, or the page whole (a split's pages, which no committed piece holds).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Marked {
+  /// Re-encoded whole.
+  Whole,
+  /// The coordinates its changes lie at. Bound: the changes the stores keep since the committed publication.
+  At(BTreeSet<u64>),
 }
+
+/// The coordinate of a committed entry of `family`, its key and bytes, as the family's reader gives it
+/// ([`Encoder::turn`]'s `coordinate_of`; `content_holder::entry_coordinate`): what a cut of a committed piece reads its
+/// entries' places by (goal 93, A-930's other half). None where the entry does not name one.
+pub(crate) type EntryCoordinate<'a> =
+  &'a dyn Fn(Family, &[u8; slates_vfs::recover::HELD_PIECE_KEY_BYTES], &[u8]) -> Option<u64>;
 
 /// What a shard's image encoder holds (A-870 piece 2; main 01a20182's ruling of 2026-11-23: the encoding moves off the
 /// publication's step, the image a cut of one moment). The pages of the last committed cut, as their bytes, so a
-/// checkpoint copies them; the pages re-encoded since, a slice a turn ([`Encoder::turn`]), and the directories they
-/// make; the pages a change since lies in and no turn has re-encoded yet. A publication carries the re-encoded pages
-/// only where none is dirty ([`Encoder::cut`]): then they and the committed ones are the shard's entries at that
-/// moment exactly. Otherwise it carries the committed cut again, and the arena keeps every block that cut names.
+/// checkpoint copies them; the cut in flight ([`Encoder::begin`]: the pages dirty at its moment, each frozen in its
+/// store so it reads as at the cut whatever changes after, `slates_vcs::preimage`), its pages re-encoded a slice a turn
+/// ([`Encoder::turn`]) and the directories they make; the pages a change since lies in, the next cut's. A publication
+/// carries the re-encoded pages once every page of the cut is ([`Encoder::cut`]): then they and the committed ones are
+/// the shard's entries at the cut's moment exactly (F2, copy-on-write by entry; main 01a20182's rulings of 2026-11-23).
+/// Otherwise it carries the committed cut again, and the arena keeps every block that cut names.
 #[derive(Debug, Default)]
 pub(crate) struct Encoder {
   /// Each page's bytes in the last committed cut.
   committed: BTreeMap<(Family, Page), Vec<u8>>,
+  /// The last coordinate of each committed page's entries, where this encoder encoded it (a recovered image's pages
+  /// have none until re-encoded once): past it, a change appends (goal 93, the Aways append rule).
+  committed_last: BTreeMap<(Family, Page), u64>,
+  /// The last coordinate of each page re-encoded since the last committed cut, as [`Encoder::committed_last`] is of the
+  /// committed ones.
+  pending_last: BTreeMap<(Family, Page), u64>,
+  /// Of the pages dirty, where their changes since lie ([`Marked`]): a page changed only past its committed piece's last
+  /// coordinate appends; one changed at its committed entries is a cut of the piece (A-930).
+  dirty_marks: BTreeMap<(Family, Page), Marked>,
   /// The directories as the pages re-encoded since leave them.
   working: Directories,
   /// The pages re-encoded since the last committed cut: each one's bytes, none for a page now of no entry (its piece
   /// removed).
   pending: BTreeMap<(Family, Page), Option<Vec<u8>>>,
-  /// The pages a change since lies in, not yet re-encoded.
+  /// The pages a change since lies in, not yet in a cut: the next cut's.
   dirty: BTreeSet<(Family, Page)>,
+  /// The cut in flight: begun, its publication not yet committed.
+  cut: Option<Cut>,
   /// Owed since a publication found the pages dirty: the turn it began at and how many turns it may take
   /// ([`Encoder::skipped`]).
   owed: Option<(u64, u64)>,
@@ -368,20 +733,70 @@ pub(crate) struct Encoder {
   /// The pages first dirtied while paused, not yet re-encoded: the never-paused changes' own (puts, bring-backs), whose
   /// encoding a turn counts apart ([`Turned::imposed`]). Bound: the dirty pages.
   dirtied_paused: BTreeSet<(Family, Page)>,
+  /// The buffer a turn's reads fill, lent to each and kept between turns: grown to the most a capped read holds, about
+  /// twice a page's bytes in entries ([`Encoder::read_cap`]); a page of one coordinate read whole may grow it past that
+  /// for its turn, which shrinks it back before it is kept.
+  scratch: Vec<Entry>,
 }
 
-/// What a turn of the encoder did: the bytes it encoded, and whether no page is dirty after it.
+/// An image cut in flight (F2): the pages dirty at its moment not yet re-encoded, and its
+/// generation in homes' tickets (`crate::vcs_store::homes::cut_begun`), published when it is carried.
+#[derive(Debug)]
+struct Cut {
+  /// Its pages not yet re-encoded, each frozen in its store until it is.
+  remaining: BTreeSet<(Family, Page)>,
+  /// Of its pages, where their changes since the committed cut lie ([`Encoder::dirty_marks`] at its begin).
+  marked: BTreeMap<(Family, Page), Marked>,
+  /// Its generation in homes' tickets.
+  generation: u64,
+  /// Test support (F2's oracle): its pages at its moment, which bound its pre-images.
+  #[cfg(test)]
+  frozen: Vec<(Family, Page)>,
+}
+
+/// What a turn of the encoder did: the bytes it encoded, and whether the cut in flight is wholly encoded after it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Turned {
-  /// The bytes encoded.
+  /// The bytes spent: encoded, read by a split ([`Encoder::split_at_stop`]), and copied from committed pieces
+  /// ([`Turned::copied`]).
   pub(crate) bytes: u64,
-  /// Whether every change is encoded.
+  /// Of the bytes spent, those copied from committed pieces into the pages appended to, cut or split from them, encoding
+  /// none of them (A-930): what a publication's page costs past what it encodes.
+  pub(crate) copied: u64,
+  /// Whether the cut in flight is wholly encoded, or none is and nothing is dirty: a publication carries it.
   pub(crate) caught_up: bool,
   /// Whether the turn ran while paused.
   pub(crate) paused: bool,
   /// Of the bytes encoded, those of pages first dirtied while paused: the never-paused changes' cost to the encoder,
   /// which the progress rule assumes it outpaces (main 01a20182, 2026-11-23).
   pub(crate) imposed: u64,
+  /// The pages split where a read stopped at its cap ([`Encoder::split_at_stop`]).
+  pub(crate) split: u64,
+  /// The bytes those reads read and did not keep, read again later.
+  pub(crate) discarded: u64,
+  /// The heap bytes its reads allocated: their buffer's growth and the entries' own buffers (goal 93, main's ruling of
+  /// 2026-11-25: against `bytes`, what re-encoding a page costs beyond the page).
+  pub(crate) allocated: u64,
+  /// The bytes encoded, by family in [`Family::ALL`]'s order (goal 93, A-923: which family's pages a publication
+  /// re-encodes).
+  pub(crate) encoded_by_family: [u64; Family::ALL.len()],
+}
+
+/// A family's entries over a range of coordinates at the cut, read until their bytes pass a cap into the buffer it is
+/// lent (cleared; the encoder's, kept across reads, so a read allocates nothing once it has grown), and where the read
+/// stopped short of the range ([`Encoder::turn`]'s `entries`).
+pub(crate) type FamilyReader<'a> =
+  &'a dyn Fn(Family, (u64, u64), usize, &mut Vec<Entry>) -> Option<u64>;
+
+/// The heap bytes a read into `held` allocated, its buffer's capacity `capacity` before and `grown_to` after: a buffer
+/// grown is allocated whole at its new capacity; and each entry's own buffer ([`EntryBytes::Owned`]).
+fn read_allocated(held: &[Entry], capacity: usize, grown_to: usize) -> usize {
+  let grown = if grown_to == capacity { 0 } else { grown_to };
+  grown.saturating_mul(size_of::<Entry>()).saturating_add(
+    held.iter().fold(0usize, |sum, (_, _, bytes)| {
+      sum.saturating_add(bytes.heap_bytes())
+    }),
+  )
 }
 
 impl Encoder {
@@ -406,71 +821,551 @@ impl Encoder {
 
   /// Notes the coordinates of `family`'s entries changed since: the pages they lie in are dirty.
   pub(crate) fn mark(&mut self, family: Family, coordinates: impl IntoIterator<Item = u64>) {
-    let directory = self.working.of(family);
+    // Read in place: a copy of the directory would be a family's size of work a drain.
+    let empty = Directory::default();
+    let directory = self.working.families.get(&family).unwrap_or(&empty);
+    let mut pages: BTreeMap<Page, Vec<u64>> = BTreeMap::new();
+    for coordinate in coordinates {
+      pages
+        .entry(directory.page_of(coordinate))
+        .or_default()
+        .push(coordinate);
+    }
     let paused = self.paused();
-    for page in directory.plan_dirty(coordinates) {
+    for (page, at) in pages {
+      let marked = self
+        .dirty_marks
+        .entry((family, page))
+        .or_insert_with(|| Marked::At(BTreeSet::new()));
+      if let Marked::At(marks) = marked {
+        marks.extend(at);
+      }
       if self.dirty.insert((family, page)) && paused {
         self.dirtied_paused.insert((family, page));
       }
     }
   }
 
-  /// Whether a change is not yet encoded.
-  pub(crate) fn is_dirty(&self) -> bool {
-    !self.dirty.is_empty()
+  /// Whether a publication now carries a cut: the one in flight wholly encoded, or none in flight and nothing dirty.
+  pub(crate) fn complete(&self) -> bool {
+    match &self.cut {
+      Some(cut) => cut.remaining.is_empty(),
+      None => self.dirty.is_empty(),
+    }
   }
 
-  /// Re-encodes dirty pages until `limit` bytes are spent (at least one page), each from what the shard holds now
-  /// (`entries` of a family over a range of coordinates), one past twice `page` bytes split into the pages it now fills.
+  /// Whether a cut may begin: none in flight, and a page dirty.
+  pub(crate) fn can_begin(&self) -> bool {
+    self.cut.is_none() && !self.dirty.is_empty()
+  }
+
+  /// Begins a cut of the pages dirty now, of `generation` in homes' tickets, where one may ([`Encoder::can_begin`]): the
+  /// pages, which the caller freezes in their stores before anything changes. None where none may begin.
+  pub(crate) fn begin(&mut self, generation: u64) -> Option<Vec<(Family, Page)>> {
+    if !self.can_begin() {
+      return None;
+    }
+    let remaining = core::mem::take(&mut self.dirty);
+    let pages: Vec<(Family, Page)> = remaining.iter().copied().collect();
+    self.cut = Some(Cut {
+      remaining,
+      marked: core::mem::take(&mut self.dirty_marks),
+      generation,
+      #[cfg(test)]
+      frozen: pages.clone(),
+    });
+    Some(pages)
+  }
+
+  /// Whether a cut is in flight: begun, its publication not yet committed.
+  pub(crate) fn cut_is_in_flight(&self) -> bool {
+    self.cut.is_some()
+  }
+
+  /// Test support (F2's oracle): the cut in flight's generation and its pages at its moment.
+  #[cfg(test)]
+  pub(crate) fn cut_in_flight(&self) -> Option<(u64, Vec<(Family, Page)>)> {
+    self
+      .cut
+      .as_ref()
+      .map(|cut| (cut.generation, cut.frozen.clone()))
+  }
+
+  /// Re-encodes the cut's pages until `limit` bytes are spent (at least one page), each from what the shard held at the
+  /// cut (`entries` of a family over a range of coordinates, read through its pre-images, until their bytes pass a cap,
+  /// [`Encoder::read_cap`]), one past twice `page` bytes split into the pages it now fills; each page re-encoded noted
+  /// in `encoded`, for its store to thaw. A page whose read stopped at the cap ([`Encoder::split_at_stop`]) is split.
   pub(crate) fn turn(
     &mut self,
     (limit, page_bytes): (usize, usize),
-    entries: &dyn Fn(Family, (u64, u64)) -> Vec<Entry>,
+    (entries, coordinate_of): (FamilyReader<'_>, EntryCoordinate<'_>),
+    encoded: &mut Vec<(Family, Page)>,
   ) -> Turned {
     let paused = self.paused();
     self.turns = self.turns.saturating_add(1);
     let mut spent = 0usize;
+    let mut by_family = [0u64; Family::ALL.len()];
     let mut imposed = 0usize;
+    let mut split_at_stop = (0u64, 0usize);
+    let cap = Self::read_cap(page_bytes);
+    // Taken here and put back below, unconditionally: the loop between leaves only by `break` and `continue`.
+    let mut held = core::mem::take(&mut self.scratch);
+    let mut capped_most = held.capacity();
+    let mut allocated = 0usize;
+    let mut copied = 0usize;
+    let mut read = |held: &mut Vec<Entry>, family: Family, range: (u64, u64), cap: usize| {
+      held.clear();
+      let capacity = held.capacity();
+      let stopped = entries(family, range, cap, held);
+      allocated = allocated.saturating_add(read_allocated(held, capacity, held.capacity()));
+      stopped
+    };
     while spent < limit {
-      let Some((family, page)) = self.dirty.pop_first() else {
+      let Some((family, page)) = self.cut.as_mut().and_then(|cut| cut.remaining.pop_first()) else {
         break;
       };
-      let spent_before = spent;
-      let held = entries(family, (page.start, page.last()));
-      let planned = if bytes_of(&held) > page_bytes.saturating_mul(2) {
-        // Its own piece removed, its halves put.
-        self.pending.insert((family, page), None);
-        plan(&held, page, page_bytes)
-      } else {
-        vec![(page, 0..held.len())]
-      };
-      for (into, range) in &planned {
-        let bytes = held
-          .get(range.clone())
-          .filter(|held| !held.is_empty())
-          .map(encode_page);
-        spent = spent.saturating_add(bytes.as_ref().map_or(0, Vec::len));
-        self.pending.insert((family, *into), bytes);
+      // Changed only where its committed piece says (A-930): appended to, or cut from, the piece; else re-encoded whole,
+      // as any other.
+      if let Some(changed) = self.changed_since((family, page))
+        && let Some((len, appended)) = self.changed_turn(
+          (family, page),
+          changed,
+          (cap, page_bytes),
+          (&mut held, &mut read, coordinate_of),
+          encoded,
+        )
+      {
+        spent = spent.saturating_add(len);
+        copied = copied.saturating_add(len.saturating_sub(appended));
+        tally(&mut by_family, family, appended);
+        if self.dirtied_paused.remove(&(family, page)) {
+          imposed = imposed.saturating_add(appended);
+        }
+        continue;
       }
-      let mut directory = self.working.of(family);
-      directory.replace(page, planned.into_iter().map(|(page, _)| page));
-      self.working.families.insert(family, directory);
+      let stopped = read(&mut held, family, (page.start, page.last()), cap);
+      capped_most = capped_most.max(held.capacity());
+      if let Some(stop) = stopped.filter(|_| page.halves().is_some()) {
+        let (read, kept, encoded_len) =
+          self.turn_split((family, page), (&held, stop), (cap, page_bytes), encoded);
+        spent = spent.saturating_add(read);
+        tally(&mut by_family, family, encoded_len);
+        if self.dirtied_paused.remove(&(family, page)) {
+          imposed = imposed.saturating_add(kept);
+        }
+        split_at_stop = (
+          split_at_stop.0.saturating_add(1),
+          split_at_stop.1.saturating_add(read.saturating_sub(kept)),
+        );
+        continue;
+      }
+      // A page of one coordinate is read whole: its entries share their first eight bytes, so it cannot split.
+      if stopped.is_some() {
+        read(&mut held, family, (page.start, page.last()), usize::MAX);
+      }
+      let len = self.reencode((family, page), &held, page_bytes, encoded);
+      spent = spent.saturating_add(len);
+      tally(&mut by_family, family, len);
       if self.dirtied_paused.remove(&(family, page)) {
-        imposed = imposed.saturating_add(spent.saturating_sub(spent_before));
+        imposed = imposed.saturating_add(len);
       }
     }
+    // A whole read of a page of one coordinate may have grown the buffer past a capped read's: shrunk back, so what
+    // is kept is a capped read's at most.
+    held.clear();
+    held.shrink_to(capped_most);
+    self.scratch = held;
     Turned {
       bytes: u64::try_from(spent).unwrap_or(u64::MAX),
-      caught_up: self.dirty.is_empty(),
+      copied: u64::try_from(copied).unwrap_or(u64::MAX),
+      caught_up: self.complete(),
       paused,
       imposed: u64::try_from(imposed).unwrap_or(u64::MAX),
+      split: split_at_stop.0,
+      discarded: u64::try_from(split_at_stop.1).unwrap_or(u64::MAX),
+      allocated: u64::try_from(allocated).unwrap_or(u64::MAX),
+      encoded_by_family: by_family,
     }
   }
 
-  /// The pages a publication carries, where no change is left to encode: each page re-encoded since the last committed
-  /// cut, its bytes or none to remove its piece. None while a page is dirty: the publication carries no page then.
+  /// Where `page` of `family` changed since the committed cut, measured against its committed piece (A-930): the
+  /// piece's last coordinate, the changes' coordinates at or before it (the piece's entries a cut replaces), and the
+  /// committed entries' bytes. None where the page is new, recovered, or dirtied whole.
+  fn changed_since(&self, key: (Family, Page)) -> Option<Changed> {
+    let Marked::At(marks) = self.cut.as_ref()?.marked.get(&key)? else {
+      return None;
+    };
+    let last = *self.committed_last.get(&key)?;
+    let committed = self.committed.get(&key)?;
+    Some(Changed {
+      last,
+      within: marks.range(..=last).copied().collect(),
+      committed_bytes: committed.len().saturating_sub(PAGE_HEAD),
+    })
+  }
+
+  /// Re-encodes `page` of `family` from its committed piece where it [`Changed`] (A-930): the entries past the piece's
+  /// last coordinate read at the cut, and the piece's entries at the changes' coordinates read afresh there. With none
+  /// of those, the read entries appended ([`append_page`]), or past twice the page size the page split with the piece's
+  /// entries copied ([`Encoder::split_appended`]); with some, a cut of the piece ([`Encoder::cut_committed`]). The bytes
+  /// spent and encoded; none where a read stopped at its cap, or the piece cannot be cut, which the caller then
+  /// re-encodes whole.
+  fn changed_turn(
+    &mut self,
+    key: (Family, Page),
+    changed: Changed,
+    (cap, page_bytes): (usize, usize),
+    (held, read, coordinate_of): (
+      &mut Vec<Entry>,
+      &mut impl FnMut(&mut Vec<Entry>, Family, (u64, u64), usize) -> Option<u64>,
+      EntryCoordinate<'_>,
+    ),
+    encoded: &mut Vec<(Family, Page)>,
+  ) -> Option<(usize, usize)> {
+    let (family, page) = key;
+    held.clear();
+    // Past the piece's last coordinate, where the page reaches that far: its last coordinate read again would double it.
+    if changed.last < page.last()
+      && read(
+        held,
+        family,
+        (changed.last.saturating_add(1), page.last()),
+        cap,
+      )
+      .is_some()
+    {
+      return None;
+    }
+    if changed.within.is_empty() {
+      if changed.committed_bytes.saturating_add(bytes_of(held)) <= page_bytes.saturating_mul(2) {
+        return self.append(key, (changed.last, held), encoded);
+      }
+      // Past twice the page size it splits: read whole (its committed bytes and what was just read, so bounded),
+      // planned, and each page's unchanged entries copied from the committed piece.
+      read(held, family, (page.start, page.last()), usize::MAX);
+      return self.split_appended(key, held, page_bytes, encoded);
+    }
+    let mut at_changes = Vec::new();
+    let mut one = Vec::new();
+    for coordinate in &changed.within {
+      if read(&mut one, family, (*coordinate, *coordinate), cap).is_some() {
+        return None;
+      }
+      at_changes.append(&mut one);
+    }
+    self.cut_committed(
+      key,
+      (&changed, &at_changes, held),
+      (page_bytes, coordinate_of),
+      encoded,
+    )
+  }
+
+  /// Cuts `page` of `family`'s committed piece (A-930's other half: a window let go is a cut of its piece): its entries
+  /// at the changes' coordinates (`changed.within`) taken out and the cut's entries there (`at_changes`) put in their
+  /// place, the entries past its last coordinate (`appended`) after; the unchanged runs copied from the piece, only
+  /// what was read encoded. So the bytes are a whole encoding's of the page at the cut. None where an entry of the piece
+  /// names no coordinate in the page, in order, ending at its last ([`EntryCoordinate`]), or the page would pass twice
+  /// the page size (it splits, re-encoded whole).
+  fn cut_committed(
+    &mut self,
+    key: (Family, Page),
+    (changed, at_changes, appended): (&Changed, &[Entry], &[Entry]),
+    (page_bytes, coordinate_of): (usize, EntryCoordinate<'_>),
+    encoded: &mut Vec<(Family, Page)>,
+  ) -> Option<(usize, usize)> {
+    let (family, page) = key;
+    let bytes = self.committed.get(&key)?;
+    let piece = CommittedPiece {
+      bytes,
+      ends: entry_ends(bytes)?,
+    };
+    let coordinates = piece.coordinates((family, page), coordinate_of)?;
+    if coordinates.last() != Some(&changed.last) {
+      return None;
+    }
+    let mut cut = PieceCut::new(&piece);
+    let mut fresh = at_changes.iter().peekable();
+    for (at, coordinate) in coordinates.iter().enumerate() {
+      while let Some(entry) = fresh.next_if(|(fresh_at, _, _)| fresh_at < coordinate) {
+        cut.put(core::slice::from_ref(entry));
+      }
+      if changed.within.binary_search(coordinate).is_ok() {
+        cut.skip();
+      } else {
+        cut.keep(at, *coordinate);
+      }
+    }
+    for entry in fresh {
+      cut.put(core::slice::from_ref(entry));
+    }
+    cut.put(appended);
+    let (bytes, count, last) = cut.finish()?;
+    if bytes.len().saturating_sub(PAGE_HEAD) > page_bytes.saturating_mul(2) {
+      return None;
+    }
+    let encoded_len = bytes_of(at_changes).saturating_add(bytes_of(appended));
+    count_encoded(encoded_len);
+    let spent = bytes.len();
+    encoded.push(key);
+    if count == 0 {
+      self.pending.insert(key, None);
+      self.pending_last.remove(&key);
+    } else {
+      self.pending.insert(key, Some(bytes));
+      match last {
+        Some(last) => self.pending_last.insert(key, last),
+        None => self.pending_last.remove(&key),
+      };
+    }
+    Some((spent, encoded_len))
+  }
+
+  /// Appends `held`, the entries of `page` of `family` past its committed piece's last coordinate `last`, to that piece
+  /// ([`append_page`]): the page re-encoded, noted in `encoded`. The bytes it spent (the piece copied and the entries
+  /// encoded) and the bytes it encoded; none where the committed piece is none.
+  fn append(
+    &mut self,
+    key: (Family, Page),
+    (last, held): (u64, &[Entry]),
+    encoded: &mut Vec<(Family, Page)>,
+  ) -> Option<(usize, usize)> {
+    let bytes = append_page(self.committed.get(&key)?, held)?;
+    let len = bytes.len();
+    self.pending.insert(key, Some(bytes));
+    self.pending_last.insert(
+      key,
+      held.last().map_or(last, |(coordinate, _, _)| *coordinate),
+    );
+    encoded.push(key);
+    Some((len, bytes_of(held)))
+  }
+
+  /// Notes `held`'s entries encoded as the piece of `page` of `family` since the last committed cut: its last
+  /// coordinate, or none for a page of no entry.
+  fn note_last(&mut self, key: (Family, Page), held: Option<&[Entry]>) {
+    match held.and_then(|held| held.last()) {
+      Some((coordinate, _, _)) => {
+        self.pending_last.insert(key, *coordinate);
+      }
+      None => {
+        self.pending_last.remove(&key);
+      }
+    }
+  }
+
+  /// Splits `page` of `family`, changed only past its committed piece's last coordinate and now past twice `page_bytes`,
+  /// from `held`, its entries read whole: planned as [`Encoder::reencode`] plans it, each planned page's entries of the
+  /// committed piece copied from it and only the rest encoded ([`CommittedPiece::piece_of`]), so a push that fills the
+  /// tail page splits it without encoding its committed entries again. The bytes it spent and those it encoded; none
+  /// where `held` is not led by the committed piece's entries, which the caller then re-encodes whole.
+  fn split_appended(
+    &mut self,
+    key: (Family, Page),
+    held: &[Entry],
+    page_bytes: usize,
+    encoded: &mut Vec<(Family, Page)>,
+  ) -> Option<(usize, usize)> {
+    let (family, page) = key;
+    let bytes = self.committed.get(&key)?;
+    let committed = CommittedPiece {
+      bytes,
+      ends: entry_ends(bytes)?,
+    };
+    if !committed.leads(held) {
+      return None;
+    }
+    let planned = plan(held, page, page_bytes);
+    let mut pieces = Vec::with_capacity(planned.len());
+    for (into, range) in &planned {
+      let piece = match range.is_empty() {
+        true => None,
+        false => Some(committed.piece_of(held, range.clone())?),
+      };
+      pieces.push((
+        *into,
+        piece,
+        held.get(range.clone()).filter(|held| !held.is_empty()),
+      ));
+    }
+    encoded.push(key);
+    self.pending.insert(key, None);
+    self.pending_last.remove(&key);
+    let (mut spent, mut encoded_len) = (0usize, 0usize);
+    for (into, piece, entries) in pieces {
+      let bytes = piece.map(|(bytes, encoded)| {
+        spent = spent.saturating_add(bytes.len());
+        encoded_len = encoded_len.saturating_add(encoded);
+        bytes
+      });
+      self.pending.insert((family, into), bytes);
+      self.note_last((family, into), entries);
+    }
+    let pages: Vec<Page> = planned.iter().map(|(into, _)| *into).collect();
+    self
+      .working
+      .families
+      .entry(family)
+      .or_default()
+      .replace(page, pages.iter().copied());
+    // A change since the cut marked the page for the next cut; split, its pages are marked whole in its place.
+    if pages != [page] && self.dirty.remove(&key) {
+      self.dirty_marks.remove(&key);
+      self.dirty_whole(family, &pages);
+    }
+    Some((spent, encoded_len))
+  }
+
+  /// A turn's split of `page` of `family`, whose read (`held`) stopped at `stop` past its cap ([`Encoder::split_at_stop`]):
+  /// the bytes the read spent (a cap's at least, kept or passed over), those it kept, and the bytes it encoded.
+  fn turn_split(
+    &mut self,
+    (family, page): (Family, Page),
+    (held, stop): (&[Entry], u64),
+    (cap, page_bytes): (usize, usize),
+    encoded: &mut Vec<(Family, Page)>,
+  ) -> (usize, usize, usize) {
+    let read = bytes_of(held).max(cap);
+    let (kept, encoded_len) = self.split_at_stop((family, page), (held, stop), page_bytes, encoded);
+    (read, kept, encoded_len)
+  }
+
+  /// Re-encodes `page` of `family` from its entries `held`, read whole: one past twice `page_bytes` split into the pages
+  /// it now fills, its own piece removed and theirs put, a change since the cut marked on its halves in its place; the
+  /// page noted in `encoded`. The bytes encoded.
+  fn reencode(
+    &mut self,
+    (family, page): (Family, Page),
+    held: &[Entry],
+    page_bytes: usize,
+    encoded: &mut Vec<(Family, Page)>,
+  ) -> usize {
+    encoded.push((family, page));
+    let planned = if bytes_of(held) > page_bytes.saturating_mul(2) {
+      // Its own piece removed, its halves put.
+      self.pending.insert((family, page), None);
+      self.pending_last.remove(&(family, page));
+      plan(held, page, page_bytes)
+    } else {
+      vec![(page, 0..held.len())]
+    };
+    let mut spent = 0usize;
+    for (into, range) in &planned {
+      let entries = held.get(range.clone()).filter(|held| !held.is_empty());
+      let bytes = entries.map(encode_page);
+      spent = spent.saturating_add(bytes.as_ref().map_or(0, Vec::len));
+      self.pending.insert((family, *into), bytes);
+      self.note_last((family, *into), entries);
+    }
+    let split: Vec<Page> = planned
+      .iter()
+      .map(|(page, _)| *page)
+      .filter(|into| *into != page)
+      .collect();
+    self
+      .working
+      .families
+      .entry(family)
+      .or_default()
+      .replace(page, planned.into_iter().map(|(page, _)| page));
+    // A change since the cut marked the page for the next cut; split, its halves are marked whole in its place.
+    if !split.is_empty() && self.dirty.remove(&(family, page)) {
+      self.dirty_marks.remove(&(family, page));
+      self.dirty_whole(family, &split);
+    }
+    spent
+  }
+
+  /// Marks `pages` of `family` dirty whole: each re-encoded whole in the next cut, never appended.
+  fn dirty_whole(&mut self, family: Family, pages: &[Page]) {
+    for page in pages {
+      self.dirty.insert((family, *page));
+      self.dirty_marks.insert((family, *page), Marked::Whole);
+    }
+  }
+
+  /// The capacity, in entries, of the buffer the encoder keeps for its reads ([`Encoder::scratch`]).
+  #[cfg(test)]
+  fn scratch_capacity(&self) -> usize {
+    self.scratch.capacity()
+  }
+
+  /// The most bytes a turn reads of one page: twice the page size, the most a page holds before it splits
+  /// ([`Encoder::turn`]). Derived: a page a gap left (a family's first, its directory empty) covers every coordinate the
+  /// gap holds, so it can hold the family's every entry; read whole, one turn's work would be the family's.
+  fn read_cap(page_bytes: usize) -> usize {
+    page_bytes.saturating_mul(2)
+  }
+
+  /// Splits `page` of `family`, whose read (`held`, its entries in coordinate order up to the cap) stopped short of its
+  /// end at coordinate `stop` (A-870 F2; main 01a20182's ruling of 2026-11-23 15:47): the read is planned over the page
+  /// as a whole page's would be ([`plan`]); each planned page that ends before `stop` holds all its entries, so it is
+  /// encoded now and noted in `encoded`; the rest go back to the cut, frozen still, read afresh in a later turn. Where
+  /// the plan is the page whole (the read kept little: what it visited the cut lacks), its halves are planned instead,
+  /// so the page shrinks toward `stop` until a half ends before it. Pages
+  /// stay aligned halves, never cut at the read's stop: a page piece's key names its depth and start (the image's format)
+  /// and a recovered directory is rebuilt from those keys, so an unaligned page would need a new format; and piece 1's
+  /// bound on a family's pages (at most twice its bytes over the page size) rests on halving by bytes. The bytes read
+  /// and kept, and the bytes of the pages it encoded: what was visited and not kept is read again, at most the read's cap and an entry (a turn splits once at
+  /// most, its read spending the turn's slice): the planned page holding `stop` where the plan split, the whole visit
+  /// where it halved.
+  fn split_at_stop(
+    &mut self,
+    (family, page): (Family, Page),
+    (held, stop): (&[Entry], u64),
+    page_bytes: usize,
+    encoded: &mut Vec<(Family, Page)>,
+  ) -> (usize, usize) {
+    let mut planned = plan(held, page, page_bytes);
+    if let (true, Some((first, second))) = (planned.len() < 2, page.halves()) {
+      let split = held.partition_point(|(coordinate, _, _)| *coordinate < second.start);
+      planned = vec![(first, 0..split), (second, split..held.len())];
+    }
+    // Its own piece removed, the pages it now is put as they are encoded.
+    self.pending.insert((family, page), None);
+    self.pending_last.remove(&(family, page));
+    let mut kept = 0usize;
+    let mut encoded_len = 0usize;
+    let mut back = 0u64;
+    for (into, range) in &planned {
+      if into.last() < stop {
+        let entries = held.get(range.clone()).filter(|held| !held.is_empty());
+        kept = kept.saturating_add(entries.map_or(0, bytes_of));
+        let bytes = entries.map(encode_page);
+        encoded_len = encoded_len.saturating_add(bytes.as_ref().map_or(0, Vec::len));
+        self.pending.insert((family, *into), bytes);
+        self.note_last((family, *into), entries);
+        encoded.push((family, *into));
+      } else if let Some(cut) = self.cut.as_mut() {
+        cut.remaining.insert((family, *into));
+        back = back.saturating_add(1);
+      }
+    }
+    let pages: Vec<Page> = planned.iter().map(|(into, _)| *into).collect();
+    self
+      .working
+      .families
+      .entry(family)
+      .or_default()
+      .replace(page, pages.iter().copied());
+    // A change since the cut marked the page for the next cut, or first dirtied it in a pause: its pages take its place,
+    // whole.
+    if self.dirty.remove(&(family, page)) {
+      self.dirty_marks.remove(&(family, page));
+      self.dirty_whole(family, &pages);
+    }
+    // Each page put back is one more to encode, at most two turns' (the owed bound's rate, `Encoder::skipped`).
+    if let Some((_, bound)) = self.owed.as_mut() {
+      *bound = bound.saturating_add(back.saturating_mul(2));
+    }
+    (kept, encoded_len)
+  }
+
+  /// The pages a publication carries, where the cut is wholly encoded ([`Encoder::complete`]): each page re-encoded
+  /// since the last committed cut, its bytes or none to remove its piece. None while a page of the cut is not: the
+  /// publication carries no page then.
   pub(crate) fn cut(&self) -> Option<impl Iterator<Item = (FamilyPage, Option<&[u8]>)> + '_> {
-    (!self.is_dirty()).then(|| {
+    self.complete().then(|| {
       self
         .pending
         .iter()
@@ -478,10 +1373,10 @@ impl Encoder {
     })
   }
 
-  /// Every page a checkpoint carries with its bytes: the shard's now, where no change is left to encode (the committed
-  /// cut with the re-encoded pages over it), else the committed cut alone; and whether it is the shard's now.
+  /// Every page a checkpoint carries with its bytes: the cut's, where it is wholly encoded (the committed cut with the
+  /// re-encoded pages over it), else the committed cut alone; and whether it carries the cut.
   pub(crate) fn whole(&self) -> (Vec<(FamilyPage, &[u8])>, bool) {
-    if self.is_dirty() {
+    if !self.complete() {
       let pages = self
         .committed
         .iter()
@@ -508,11 +1403,14 @@ impl Encoder {
   }
 
   /// A publication committed: where it carried the encoder's cut (`carried`), the re-encoded pages are the committed
-  /// cut now and nothing is owed; else nothing changes.
-  pub(crate) fn committed(&mut self, carried: bool) {
+  /// cut now and nothing is owed; else nothing changes. The carried cut's generation in homes' tickets, none where none
+  /// was in flight (nothing dirty: the image is the shard's now).
+  pub(crate) fn committed(&mut self, carried: bool) -> Option<u64> {
     if !carried {
-      return;
+      return None;
     }
+    let generation = self.cut.take().map(|cut| cut.generation);
+    let mut lasts = core::mem::take(&mut self.pending_last);
     for (page, bytes) in core::mem::take(&mut self.pending) {
       match bytes {
         Some(bytes) => {
@@ -522,19 +1420,33 @@ impl Encoder {
           self.committed.remove(&page);
         }
       }
+      match lasts.remove(&page) {
+        Some(last) => {
+          self.committed_last.insert(page, last);
+        }
+        None => {
+          self.committed_last.remove(&page);
+        }
+      }
     }
     self.owed = None;
     self.dirtied_paused.clear();
     for waker in core::mem::take(&mut self.waiting) {
       waker.wake();
     }
+    generation
   }
 
-  /// A publication found the pages dirty and carried none: owed from this turn, within a bound of turns derived from
-  /// what is dirty (each dirty page is at most twice the page size and a turn encodes at least the page size, so twice
-  /// the dirty pages and one more). The turns it has been owed, none where it was not.
+  /// A publication carried no cut, or one with a cut begun after it: owed from this turn, within a bound of turns
+  /// derived from the cut's pages left (each is at most twice the page size and a turn encodes at least the page size,
+  /// so twice the pages and one more; F2: a turn encodes at least one, so the cut ends within them). The turns it has
+  /// been owed, none where it was not.
   pub(crate) fn skipped(&mut self) -> u64 {
-    let dirty = u64::try_from(self.dirty.len()).unwrap_or(u64::MAX);
+    let left = self
+      .cut
+      .as_ref()
+      .map_or(self.dirty.len(), |cut| cut.remaining.len());
+    let dirty = u64::try_from(left).unwrap_or(u64::MAX);
     let turns = self.turns;
     let (since, _) = *self
       .owed
@@ -561,10 +1473,12 @@ impl Encoder {
     self.owed.is_some()
   }
 
-  /// Test support (A-870 piece 2's oracle): the turns run, the pages dirty, and the owed publication's start and bound.
+  /// Test support (A-870 piece 2's oracle): the turns run, the pages left to encode (the cut's and the next's), and the
+  /// owed publication's start and bound.
   #[cfg(test)]
   pub(crate) fn progress(&self) -> (u64, usize, Option<(u64, u64)>) {
-    (self.turns, self.dirty.len(), self.owed)
+    let cut = self.cut.as_ref().map_or(0, |cut| cut.remaining.len());
+    (self.turns, self.dirty.len().saturating_add(cut), self.owed)
   }
 
   /// Notes a task encoding on, where none is: whether this one is to start it.
@@ -588,11 +1502,20 @@ impl Encoder {
 mod tests {
   use super::*;
 
+  /// The coordinate of an entry [`entry`] made: its key's bytes 1 to 8.
+  fn entry_coordinate(
+    _: Family,
+    key: &[u8; slates_vfs::recover::HELD_PIECE_KEY_BYTES],
+    _: &[u8],
+  ) -> Option<u64> {
+    key.get(1..9)?.try_into().ok().map(u64::from_be_bytes)
+  }
+
   /// An entry at `coordinate` of `len` bytes.
   fn entry(coordinate: u64, len: usize) -> Entry {
     let mut key = [0u8; slates_vfs::recover::HELD_PIECE_KEY_BYTES];
     key[1..9].copy_from_slice(&coordinate.to_be_bytes());
-    (coordinate, key, vec![7u8; len])
+    (coordinate, key, EntryBytes::owned(vec![7u8; len]))
   }
 
   /// The plan's own half of `pages_cover_their_coordinates_and_hold_at_most_the_page_size`, in round `round`: the
@@ -695,7 +1618,7 @@ mod tests {
       back,
       entries
         .iter()
-        .map(|(_, key, bytes)| (*key, bytes.clone()))
+        .map(|(_, key, bytes)| (*key, bytes.to_vec()))
         .collect::<Vec<_>>()
     );
     for cut in 0..bytes.len() {
@@ -707,6 +1630,140 @@ mod tests {
     let mut versioned = bytes;
     versioned[0] = PAGE_VERSION.wrapping_add(1);
     assert!(decode_page(&versioned).is_none());
+  }
+
+  /// Puts `count` distinct one-window objects in the shard's content store, landed and kept: the windows a push leaves
+  /// before its let-goes.
+  fn put_landed(
+    state: &mut crate::state::ShardState,
+    (from, count): (usize, usize),
+  ) -> Vec<slates_vcs::ContentId> {
+    let window = state.store.content.chunk_bytes();
+    state.vcs_stores.content_made(window).unwrap();
+    let texts: Vec<Vec<u8>> = (from..from + count)
+      .map(|at| format!("a text kept until its push lets it go, number {at}\n").into_bytes())
+      .collect();
+    let need: u64 = texts.iter().map(|text| text.len() as u64).sum();
+    crate::vcs_store::within_budget(state, need, |stores| {
+      let content = stores.content_mut().unwrap();
+      texts
+        .iter()
+        .map(|text| {
+          let id = content.put_object(text).unwrap();
+          assert!(content.mark_landed(&id));
+          id
+        })
+        .collect()
+    })
+  }
+
+  /// Goal 93, A-930's other half (main's ruling of 2026-11-25 on the 57k churn: the windows family was 21,192,055 of a
+  /// push's 74,340,245 image bytes): a window let go is a cut of its committed piece. Do: on a shard whose pages are
+  /// small ([`crate::content_holder::TEST_PAGE_BYTES`]), keep [`KEPT`] landed windows and publish a checkpoint; let
+  /// [`LET_GO`] of them go one at a time, each followed by a publication; read the windows family's encoded bytes
+  /// ([`crate::content_holder::IMAGE_FAMILY_ENCODED_BYTES`]) and its bytes in the image. Expect the windows family's
+  /// bytes encoded at most a page over all the publications (its pages cut, its kept entries copied), its bytes in the
+  /// image fallen (the let-goes took entries out), and the oracle: the image the shard's entries, each piece a whole
+  /// encoding's bytes. Red before: each let-go's publication re-encoded the page it lay in.
+  #[test]
+  fn a_windows_let_go_cuts_its_committed_piece_not_re_encodes_its_page() {
+    const PAGE: usize = 4096;
+    /// Shape: the windows kept, enough for several pages.
+    const KEPT: usize = 300;
+    /// Shape: the windows let go one publication each, spread over the kept ones.
+    const LET_GO: usize = 60;
+    let (encoded, (before, after)) = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
+      let counted = |state: &crate::state::ShardState| {
+        let name = crate::content_holder::IMAGE_FAMILY_ENCODED_BYTES[Family::Windows.index()];
+        state.refusals.get(name).copied().unwrap_or(0)
+      };
+      let ids = put_landed(state, (0, KEPT));
+      crate::content_holder::image_drain(state);
+      while !crate::content_holder::image_turn(state).caught_up {}
+      let (image, carried) = crate::content_holder::held_image_paged(state);
+      crate::content_holder::held_committed(state, crate::content_holder::whole_of(&image), true);
+      crate::content_holder::image_committed(state, carried);
+      let encoded_before = counted(state);
+      let work = image_work(state);
+      let before = family_bytes(&crate::content_holder::held_image(state), Family::Windows);
+      for id in ids.iter().step_by(KEPT / LET_GO) {
+        crate::vcs_store::within_budget(state, 0, |stores| {
+          stores
+            .content_mut()
+            .unwrap()
+            .let_go_landed(id, None)
+            .unwrap();
+        });
+        publish_up(state);
+      }
+      let image = crate::content_holder::held_image(state);
+      assert_eq!(
+        crate::content_holder::paged_entries_of(&image),
+        crate::content_holder::paged_entries_now(state),
+        "the image holds the shard's entries"
+      );
+      for piece in image
+        .iter()
+        .filter(|piece| crate::content_holder::page_family(&piece.key).is_some())
+      {
+        let entries: Vec<Entry> = decode_page(&piece.bytes)
+          .unwrap()
+          .into_iter()
+          .map(|(key, bytes)| (0, key, EntryBytes::owned(bytes)))
+          .collect();
+        assert_eq!(
+          encode_page(&entries),
+          piece.bytes,
+          "a page piece as a whole encoding makes it"
+        );
+      }
+      let after = family_bytes(&image, Family::Windows);
+      print_image_work("windows", state, work);
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      (
+        counted(state).saturating_sub(encoded_before),
+        (before, after),
+      )
+    });
+    println!(
+      "windows: {encoded} bytes encoded over {LET_GO} let-goes and publications, the family {before} bytes then {after}, \
+       a page of {PAGE}"
+    );
+    assert!(
+      before > 0 && after < before,
+      "windows kept, then let go: {before} then {after}"
+    );
+    assert!(
+      encoded <= u64::try_from(PAGE).unwrap(),
+      "{LET_GO} let-goes encoded {encoded} windows bytes, past a page"
+    );
+  }
+
+  /// Goal 93, the Aways append rule's encoding. Do: append generated entries to a page piece of generated entries, and
+  /// to bytes no page wrote. Expect the appended piece byte for byte the whole encoding of both, only the appended
+  /// entries' bytes counted encoded ([`encoded_bytes`]), and the foreign bytes refused.
+  #[test]
+  fn an_appended_page_piece_is_the_whole_encoding_of_its_entries() {
+    let entries: Vec<Entry> = (0..40)
+      .map(|at| entry(at, usize::try_from(at % 9).unwrap()))
+      .collect();
+    for split in [0, 1, 17, 40] {
+      let (committed, appended) = entries.split_at(split);
+      let piece = encode_page(committed);
+      let before = encoded_bytes();
+      let bytes = append_page(&piece, appended).unwrap();
+      assert_eq!(
+        encoded_bytes() - before,
+        u64::try_from(bytes_of(appended)).unwrap(),
+        "only the appended entries encoded"
+      );
+      assert_eq!(bytes, encode_page(&entries), "split at {split}");
+    }
+    let mut foreign = encode_page(&entries);
+    foreign[0] = PAGE_VERSION.wrapping_add(1);
+    assert!(append_page(&foreign, &entries).is_none());
+    assert!(append_page(&[], &entries).is_none());
   }
 
   /// Shape: how many objects the paged-image tests let go and note: enough that one piece an entry is thousands.
@@ -865,7 +1922,7 @@ mod tests {
           let _ = let_go_and_note(state, (ENTRIES + 1, ENTRIES));
         }
         encode_up(state);
-        let changes = crate::content_holder::held_changes(state);
+        let changes = crate::content_holder::held_changes_carried(state);
         assert!(
           changes.image_carried,
           "{step}: the delta carries the encoder's cut"
@@ -918,42 +1975,208 @@ mod tests {
     );
   }
 
+  /// The page pieces of `family` in `image`.
+  fn family_pages(image: &[slates_vfs::recover::HeldPiece], family: Family) -> usize {
+    image
+      .iter()
+      .filter(|piece| crate::content_holder::page_family(&piece.key) == Some(family))
+      .count()
+  }
+
+  /// The bytes of `family`'s page pieces in `image`: what its entries take in the image.
+  fn family_bytes(image: &[slates_vfs::recover::HeldPiece], family: Family) -> u64 {
+    image
+      .iter()
+      .filter(|piece| crate::content_holder::page_family(&piece.key) == Some(family))
+      .map(|piece| u64::try_from(piece.bytes.len()).unwrap())
+      .sum()
+  }
+
+  /// Publishes the shard's image as a delta after encoding its cut to the end, and commits it, as the shard's
+  /// publication does once its catch-up ends.
+  fn publish_up(state: &mut crate::state::ShardState) {
+    publish_up_counted(state);
+  }
+
+  /// The encoder's work as the shard counts it: bytes encoded (with splits' reads), copied from committed pieces, its
+  /// cuts and its turns.
+  fn image_work(state: &crate::state::ShardState) -> [u64; 4] {
+    [
+      crate::content_holder::IMAGE_ENCODED_BYTES,
+      crate::content_holder::IMAGE_COPIED_BYTES,
+      crate::content_holder::IMAGE_CUTS,
+      crate::content_holder::IMAGE_TURNS,
+    ]
+    .map(|name| state.refusals.get(name).copied().unwrap_or(0))
+  }
+
+  /// Prints the encoder's work since `before` ([`image_work`]), as `test` ran it.
+  fn print_image_work(test: &str, state: &crate::state::ShardState, before: [u64; 4]) {
+    let now = image_work(state);
+    let [encoded, copied, cuts, turns] = [0, 1, 2, 3].map(|at| now[at].saturating_sub(before[at]));
+    println!(
+      "{test}: the encoder encoded {encoded} bytes in all and copied {copied} from committed pieces, over {cuts} cuts \
+       and {turns} turns"
+    );
+  }
+
+  /// [`publish_up`]'s body.
+  fn publish_up_counted(state: &mut crate::state::ShardState) {
+    crate::content_holder::image_drain(state);
+    while !crate::content_holder::image_turn(state).caught_up {}
+    let changes = crate::content_holder::held_changes_carried(state);
+    assert!(changes.image_carried, "the delta carries the encoder's cut");
+    crate::content_holder::held_committed(state, changes.whole, false);
+    crate::content_holder::image_committed(state, changes.image_carried);
+  }
+
+  /// Goal 93, the Aways append rule (main's ruling of 2026-11-25 on the 57k churn: 43,141,224 of a push's 74,340,245
+  /// image bytes were the Aways family, a few thousand short entries). Do: on a shard whose pages are small
+  /// ([`crate::content_holder::TEST_PAGE_BYTES`]), let objects go and publish a checkpoint; then let one more go and
+  /// publish, [`APPENDS`] times, as a push's let-goes and its publications interleave; read the Aways family's encoded
+  /// bytes ([`crate::content_holder::IMAGE_FAMILY_ENCODED_BYTES`], the counter the churn run reads) and the family's
+  /// bytes in the image before and after. Expect the bytes encoded for the Aways family at most what the appended
+  /// entries take in the image plus one page: a let-go's number is past every number before it, so a publication encodes
+  /// the entries past the committed piece's last and nothing of the piece again. Red before: every publication
+  /// re-encoded the tail page whole.
+  #[test]
+  fn a_push_of_let_goes_encodes_its_aways_appended_not_the_tail_again_each_publication() {
+    const PAGE: usize = 4096;
+    /// Shape: the let-goes published one at a time, enough that the tail page fills and splits.
+    const APPENDS: usize = 600;
+    let (encoded, appended, pages) = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
+      let counted = |state: &crate::state::ShardState| {
+        let name = crate::content_holder::IMAGE_FAMILY_ENCODED_BYTES[Family::Aways.index()];
+        state.refusals.get(name).copied().unwrap_or(0)
+      };
+      let _ = let_go_and_note(state, (0, ENTRIES / 10));
+      crate::content_holder::image_drain(state);
+      while !crate::content_holder::image_turn(state).caught_up {}
+      let (image, carried) = crate::content_holder::held_image_paged(state);
+      crate::content_holder::held_committed(state, crate::content_holder::whole_of(&image), true);
+      crate::content_holder::image_committed(state, carried);
+      let held = crate::content_holder::held_image(state);
+      let work = image_work(state);
+      let before = (
+        counted(state),
+        family_bytes(&held, Family::Aways),
+        family_pages(&held, Family::Aways),
+      );
+      for at in 0..APPENDS {
+        let _ = let_go_and_note(state, (ENTRIES / 10 + at, 1));
+        publish_up(state);
+      }
+      let image = crate::content_holder::held_image(state);
+      let after = family_bytes(&image, Family::Aways);
+      // The oracle: the image holds the shard's entries now, each page piece the bytes a whole encoding of its entries
+      // makes, so an appended piece is one no re-encoding would tell apart.
+      assert_eq!(
+        crate::content_holder::paged_entries_of(&image),
+        crate::content_holder::paged_entries_now(state),
+        "the image holds the shard's entries"
+      );
+      for piece in image
+        .iter()
+        .filter(|piece| crate::content_holder::page_family(&piece.key).is_some())
+      {
+        let entries: Vec<Entry> = decode_page(&piece.bytes)
+          .unwrap()
+          .into_iter()
+          .map(|(key, bytes)| (0, key, EntryBytes::owned(bytes)))
+          .collect();
+        assert_eq!(
+          encode_page(&entries),
+          piece.bytes,
+          "a page piece as a whole encoding makes it"
+        );
+      }
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      let pages = (before.2, family_pages(&image, Family::Aways));
+      print_image_work("aways", state, work);
+      (
+        counted(state).saturating_sub(before.0),
+        after.saturating_sub(before.1),
+        pages,
+      )
+    });
+    let publications = APPENDS;
+    println!(
+      "aways: {encoded} bytes encoded over {publications} publications, {appended} bytes appended, a page of {PAGE}, \
+       its pages {} then {}",
+      pages.0, pages.1
+    );
+    assert!(
+      encoded <= appended + u64::try_from(PAGE).unwrap(),
+      "{publications} publications encoded {encoded} aways bytes for {appended} appended, past a page more"
+    );
+  }
+
   /// A-870 piece 2 (main 01a20182's ruling of 2026-11-23: the encoding moves off the publication's step, the image a cut
-  /// of one moment). Do: on a shard whose pages are small ([`crate::content_holder::TEST_PAGE_BYTES`]), let many objects
-  /// go and note them, publish (`verbs::publish_shard`), then let as many more go and publish again and again, reading
-  /// the bytes each publication encodes in its own step ([`encoded_bytes`]); then read the shard's committed image back
-  /// as a restart would. Expect: no publication's step encodes past three page sizes (a turn's slice and the one page
-  /// that crosses it), and within a bounded number of publications the committed image equals the shard's own, entry by
-  /// entry. Failing first: the publication after the mass let-go encoded every dirty page in its one step.
+  /// of one moment; F2's of 15:47: a page a gap left read a cap at a time). Do: on a shard whose pages are small
+  /// ([`crate::content_holder::TEST_PAGE_BYTES`]), let many objects go and note them, publish (`verbs::publish_shard`:
+  /// every family's first page, its directory empty, is a page of every coordinate), then let as many more go, publish
+  /// once and run the catch-up's steps as its task does (`content_holder::image_catch_up_step`: a turn, and once the cut
+  /// is encoded its publication), reading the bytes each step encodes ([`encoded_bytes`]) and the bytes its splits read
+  /// and did not keep, and after each publication the shard's committed image back as a restart would. Expect: no
+  /// step encodes past three page sizes (a turn's slice and the one page that crosses it); none discards
+  /// past the read's cap and an entry (twice a page: what a split visited and did not keep); pages split (the capped read
+  /// ran); and within a bounded number of publications the committed image equals the shard's entries now, entry by
+  /// entry. Failing first: the publication after the mass let-go encoded every dirty page in its one step; then (F2) a
+  /// family's first page, its every entry, in one turn (327,620 bytes at a 4,096-byte page), unseen before because the
+  /// check compared the journal with the encoder's committed cut, which it always equals while a cut is in flight.
   #[test]
   fn a_publication_encodes_at_most_a_slice_in_its_step_and_its_cuts_catch_up() {
     const PAGE: usize = 4096;
-    let (longest, caught_up) = crate::daemon::audit_on_shard(|state| {
+    /// Shape: the most bytes an entry here takes in a page (a landed record's piece: its key, length and bytes).
+    const ENTRY: usize = 256;
+    let (longest, discarded, split, caught_up) = crate::daemon::audit_on_shard(|state| {
       crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
+      let counted = |state: &crate::state::ShardState, name: &str| {
+        state.refusals.get(name).copied().unwrap_or(0)
+      };
       let _ = let_go_and_note(state, (0, ENTRIES));
       let _ = crate::verbs::publish_shard(state);
       let _ = let_go_and_note(state, (ENTRIES, ENTRIES));
+      let _ = crate::verbs::publish_shard(state);
       let mut longest = 0u64;
+      let mut discarded = 0u64;
       let mut caught_up = None;
       for at in 0..(4 * ENTRIES) {
         let before = encoded_bytes();
-        let _ = crate::verbs::publish_shard(state);
+        let dropped = counted(state, crate::content_holder::IMAGE_SPLIT_DISCARDED_BYTES);
+        let (ended, _) = crate::content_holder::image_catch_up_step(state);
         longest = longest.max(encoded_bytes().saturating_sub(before));
-        if crate::verbs::committed_held_agrees(state) {
+        discarded = discarded.max(
+          counted(state, crate::content_holder::IMAGE_SPLIT_DISCARDED_BYTES)
+            .saturating_sub(dropped),
+        );
+        if !ended {
+          continue;
+        }
+        let committed = crate::verbs::committed_held(state)
+          .map(|held| crate::content_holder::paged_entries_of(&held));
+        if committed == Some(crate::content_holder::paged_entries_now(state)) {
           caught_up = Some(at);
           break;
         }
       }
+      let split = counted(state, crate::content_holder::IMAGE_PAGES_SPLIT);
       crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
-      (longest, caught_up)
+      (longest, discarded, split, caught_up)
     });
     assert!(
       longest <= u64::try_from(3 * PAGE).unwrap(),
-      "a publication's step encoded {longest} bytes at a {PAGE}-byte page"
+      "a step encoded {longest} bytes at a {PAGE}-byte page"
     );
     assert!(
+      discarded <= u64::try_from(2 * PAGE + ENTRY).unwrap(),
+      "a step's splits read and dropped {discarded} bytes, past the read's cap and an entry"
+    );
+    assert!(split > 0, "no page split: the capped read never ran");
+    assert!(
       caught_up.is_some(),
-      "the committed image caught up with the shard"
+      "the committed image caught up with the shard's entries"
     );
   }
 
@@ -996,6 +2219,467 @@ mod tests {
     assert!(!encoder.paused() && encoder.waiting.is_empty());
   }
 
+  /// Puts `count` distinct one-window objects in the shard's content store, numbered from `from`: their identities, in
+  /// the order put (each window's handle the next).
+  fn put_objects(
+    state: &mut crate::state::ShardState,
+    (from, count): (usize, usize),
+  ) -> Vec<slates_vcs::ContentId> {
+    let window = state.store.content.chunk_bytes();
+    state.vcs_stores.content_made(window).unwrap();
+    let texts: Vec<Vec<u8>> = (from..from + count)
+      .map(|at| format!("a text kept in the shard's store, number {at}\n").into_bytes())
+      .collect();
+    let need: u64 = texts.iter().map(|text| text.len() as u64).sum();
+    crate::vcs_store::within_budget(state, need, |stores| {
+      let content = stores.content_mut().unwrap();
+      texts
+        .iter()
+        .map(|text| content.put_object(text).unwrap())
+        .collect()
+    })
+  }
+
+  /// Lets the objects `ids` go landed, their windows given back.
+  fn let_go(state: &mut crate::state::ShardState, ids: &[slates_vcs::ContentId]) {
+    crate::vcs_store::within_budget(state, 0, |stores| {
+      let content = stores.content_mut().unwrap();
+      for id in ids {
+        assert!(content.mark_landed(id));
+        content.let_go_landed(id, None).unwrap();
+      }
+    });
+  }
+
+  /// A-870 piece 2, F2 (main 01a20182's ruling of 2026-11-23: the red on the property that matters). Do: on a shard whose
+  /// pages are small, put [`ENTRIES`] objects and carry them; let go every hundredth and the third-last, so a cut's
+  /// windows pages run from the first to the last, dozens of them; begin the cut with one turn, which encodes its first
+  /// page in the encoder's order (by depth, then start: the widest, the last objects') and few more; note the shard's
+  /// entries then; let go an object of the page the hundredth-but-one lies in (the 2,900th's), which the cut has not yet
+  /// encoded; turn until the cut is
+  /// encoded and publish. Expect: the committed image equal, entry for entry, to the shard's entries at the cut; the
+  /// window let go after it placed in the windows page and not in the aways page, as at the cut (the two pages agree);
+  /// an old value kept (the pre-image path ran). Its slab stays held by the windows still in it, so no chunk is freed
+  /// here: the oracle holds the frees a cut holds.
+  /// Failing first (each store's hook turned off): its page encoded after the let-go names the window nowhere,
+  /// placed nor let go, an image of two moments.
+  #[test]
+  fn a_window_let_go_while_its_cut_is_encoded_leaves_the_carried_image_one_moment() {
+    const PAGE: usize = 4096;
+    let outcome = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
+      let ids = put_objects(state, (0, ENTRIES));
+      crate::content_holder::image_drain(state);
+      while !crate::content_holder::image_turn(state).caught_up {}
+      crate::verbs::publish_shard(state).unwrap();
+      let counted = |state: &crate::state::ShardState, name: &str| {
+        state.refusals.get(name).copied().unwrap_or(0)
+      };
+      /// Shape: an object in the page of the last hundredth let go, among the narrow pages the cut encodes after its
+      /// first.
+      const GONE: usize = 2_905;
+      let gone = ids[GONE];
+      let mut spread: Vec<slates_vcs::ContentId> = ids.iter().step_by(100).copied().collect();
+      spread.push(ids[ENTRIES - 3]);
+      let_go(state, &spread);
+      let turned = crate::content_holder::image_turn(state);
+      let in_flight = state.image_encoder.cut_in_flight().is_some();
+      let windows_pages = state.image_encoder.cut_in_flight().map_or(0, |(_, pages)| {
+        pages
+          .iter()
+          .filter(|(family, _)| *family == Family::Windows)
+          .count()
+      });
+      let left = state.image_encoder.progress().1;
+      let at_cut = crate::content_holder::paged_entries_now(state);
+      let old = counted(state, crate::content_holder::IMAGE_CUT_PREIMAGES_OLD);
+      let_go(state, &[gone]);
+      while !crate::content_holder::image_turn(state).caught_up {}
+      crate::verbs::publish_shard(state).unwrap();
+      let restored =
+        crate::content_holder::paged_entries_of(&crate::verbs::committed_held(state).unwrap());
+      let placed = crate::content_holder::window_blocks(&restored)
+        .iter()
+        .any(|(identity, ..)| *identity == gone);
+      let away = crate::content_holder::aways_among(&restored).contains(&gone);
+      let kept_old = counted(state, crate::content_holder::IMAGE_CUT_PREIMAGES_OLD) - old;
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      (
+        (turned.caught_up, in_flight),
+        restored == at_cut,
+        (placed, away),
+        (kept_old, windows_pages, left),
+      )
+    });
+    let ((caught_up, in_flight), one_moment, (placed, away), (kept_old, windows_pages, left)) =
+      outcome;
+    assert!(
+      !caught_up && in_flight,
+      "the cut's first turn left a page to encode"
+    );
+    assert!(one_moment, "the committed image is the shard's at the cut");
+    assert!(
+      placed && !away,
+      "the window let go after the cut is placed and not let go, as at the cut (placed {placed}, away {away})"
+    );
+    assert!(
+      kept_old > 0,
+      "an old value kept (the cut's windows pages {windows_pages}, pages left after its first turn {left})"
+    );
+  }
+
+  /// Shape: the pages of the directory the copy test's encoder holds: a family's pages after a large push (about 20,000
+  /// at a 4,096-byte page for 65,536 objects' windows).
+  const DIRECTORY_PAGES: u64 = 10_000;
+
+  /// A-870 F2, a turn's and a drain's work against a family's size (CI's macOS debug runs, 2026-11-23: a third of the
+  /// catch-up's time measured in its begin and drain). Do: hold a directory of [`DIRECTORY_PAGES`] pages in an encoder,
+  /// mark one coordinate dirty, begin a cut and run a turn. Expect: no page of the directory copied. Failing first: the
+  /// mark and the turn each copied the family's directory whole (`Directories::of`), a family's size of work a turn.
+  #[test]
+  fn a_turn_and_a_drain_copy_no_directory_however_many_pages_it_holds() {
+    const DEPTH: u8 = 14;
+    let pages: Vec<((Family, Page), Vec<u8>)> = (0..DIRECTORY_PAGES)
+      .map(|at| {
+        let page = Page {
+          depth: DEPTH,
+          start: at << (64 - u32::from(DEPTH)),
+        };
+        ((Family::Windows, page), Vec::new())
+      })
+      .collect();
+    let mut encoder = Encoder::restored(pages);
+    let coordinate = 5u64 << (64 - u32::from(DEPTH));
+    DIRECTORY_PAGES_COPIED.with(|copied| copied.set(0));
+    encoder.mark(Family::Windows, [coordinate]);
+    assert!(encoder.begin(1).is_some(), "a cut of the dirty page begun");
+    let mut encoded = Vec::new();
+    let turned = encoder.turn(
+      (4096, 4096),
+      (
+        &|_, _, _, out| {
+          out.push(entry(coordinate, 10));
+          None
+        },
+        &entry_coordinate,
+      ),
+      &mut encoded,
+    );
+    assert!(turned.caught_up, "the cut's one page encoded");
+    let copied = DIRECTORY_PAGES_COPIED.with(core::cell::Cell::get);
+    assert_eq!(
+      copied, 0,
+      "the mark and the turn copied {copied} directory pages"
+    );
+  }
+
+  /// Goal 93 (main's ruling of 2026-11-25 on the image's publication churn: at 2,000 changesets about 65% of a push's
+  /// allocations were its publications, a re-encoded page read a buffer of entries and a heap buffer an entry). Do: on a
+  /// shard whose pages are small, put [`ENTRIES`] objects, carry them, and publish; let every tenth go landed (its
+  /// windows' pages and its aways' dirtied); encode the cut whole. Expect the heap bytes its reads allocated
+  /// (`vcs_store.image.read_allocated_bytes`) at most the bytes it encoded (`vcs_store.image.encoded_bytes`): the windows'
+  /// pieces each a buffer of their own, read out of the arena, and nothing beside them, the entries inline and their
+  /// buffer the encoder's, grown once. Red before: a buffer an entry and a buffer a read, past the bytes encoded.
+  #[test]
+  fn a_re_encoded_page_allocates_no_more_than_it_encodes() {
+    const PAGE: usize = 4096;
+    let (allocated, encoded) = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
+      let ids = put_objects(state, (0, ENTRIES));
+      crate::content_holder::image_drain(state);
+      while !crate::content_holder::image_turn(state).caught_up {}
+      crate::verbs::publish_shard(state).unwrap();
+      let counted = |state: &crate::state::ShardState, name: &str| {
+        state.refusals.get(name).copied().unwrap_or(0)
+      };
+      let spread: Vec<slates_vcs::ContentId> = ids.iter().step_by(10).copied().collect();
+      let_go(state, &spread);
+      let allocated = counted(state, crate::content_holder::IMAGE_READ_ALLOCATED_BYTES);
+      let encoded = counted(state, crate::content_holder::IMAGE_ENCODED_BYTES);
+      crate::content_holder::image_drain(state);
+      while !crate::content_holder::image_turn(state).caught_up {}
+      let allocated = counted(state, crate::content_holder::IMAGE_READ_ALLOCATED_BYTES) - allocated;
+      let encoded = counted(state, crate::content_holder::IMAGE_ENCODED_BYTES) - encoded;
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      (allocated, encoded)
+    });
+    println!(
+      "image_pages: a cut of let-goes encoded {encoded} B, its reads allocated {allocated} B"
+    );
+    assert!(encoded > 0, "pages re-encoded");
+    assert!(
+      allocated <= encoded,
+      "the reads allocated {allocated} B for {encoded} B encoded"
+    );
+  }
+
+  /// Shape: the objects a push lets go in the let-go-order test, against the [`ENTRIES`] halved the store holds let go:
+  /// far fewer than the aways' pages.
+  const PUSH_LET_GOES: usize = 20;
+
+  /// The bytes the image's turns have encoded of `family`'s pages ([`crate::content_holder::IMAGE_FAMILY_ENCODED_BYTES`]).
+  fn encoded_of(state: &crate::state::ShardState, family: Family) -> u64 {
+    crate::content_holder::IMAGE_FAMILY_ENCODED_BYTES
+      .get(family.index())
+      .and_then(|name| state.refusals.get(*name).copied())
+      .unwrap_or(0)
+  }
+
+  /// Goal 93, A-923 (main's churn ruling (b) of 2026-11-25: at 57k the Aways family's cut reads and page encodes were
+  /// about 4.3 GB of a push's 26.55 GB of system allocations). Do: on a shard whose pages are small, put [`ENTRIES`]
+  /// objects, carry them and publish; let every second go landed (half the objects away, over many pages of the Aways
+  /// family) and publish; then, as a push would, let [`PUSH_LET_GOES`] more go, spread through the objects, and encode
+  /// the cut. Expect the Aways family's bytes re-encoded for the push within two pages and the push's own entries: its
+  /// let-gos lie together at the family's tail, whatever the aways held before. Red before: each let-go's identity in
+  /// another page, every one of them re-encoded whole.
+  #[test]
+  fn a_pushs_let_goes_re_encode_the_aways_pages_they_fill_not_every_page_of_the_aways_held() {
+    const PAGE: usize = 4096;
+    let (held, pushed) = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
+      let ids = put_objects(state, (0, ENTRIES));
+      crate::content_holder::image_drain(state);
+      while !crate::content_holder::image_turn(state).caught_up {}
+      crate::verbs::publish_shard(state).unwrap();
+      let halved: Vec<slates_vcs::ContentId> = ids.iter().step_by(2).copied().collect();
+      let_go(state, &halved);
+      let before = encoded_of(state, Family::Aways);
+      crate::content_holder::image_drain(state);
+      while !crate::content_holder::image_turn(state).caught_up {}
+      crate::verbs::publish_shard(state).unwrap();
+      let held = encoded_of(state, Family::Aways) - before;
+      let spread = ENTRIES / PUSH_LET_GOES;
+      let pushed: Vec<slates_vcs::ContentId> =
+        ids.iter().skip(1).step_by(spread).copied().collect();
+      let_go(state, &pushed);
+      let before = encoded_of(state, Family::Aways);
+      crate::content_holder::image_drain(state);
+      while !crate::content_holder::image_turn(state).caught_up {}
+      let pushed = encoded_of(state, Family::Aways) - before;
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      (held, pushed)
+    });
+    // An away's entry: its head and its bytes (an identity, a length and its let-go number).
+    let entry = (ENTRY_HEAD + slates_vcs::content::IDENTITY_BYTES + 2 * size_of::<u64>()) as u64;
+    let bound = 2 * PAGE as u64 + PUSH_LET_GOES as u64 * entry;
+    println!(
+      "image_pages: the aways held encoded {held} B; a push of {PUSH_LET_GOES} let-goes re-encoded {pushed} B of them (bound {bound} B)"
+    );
+    assert!(
+      held > bound,
+      "the aways held span more than the bound: {held} B"
+    );
+    assert!(
+      pushed <= bound,
+      "a push of {PUSH_LET_GOES} let-goes re-encoded {pushed} B of the aways, past two pages and its own entries, {bound} B"
+    );
+  }
+
+  /// Shape: the entries a page of one coordinate holds in the scratch-bound test: far past what a capped read takes.
+  const ONE_COORDINATE_ENTRIES: usize = 4_096;
+
+  /// Goal 93 (w-shared's review of the encoder's lent buffer, main's ruling of 2026-11-25: its bound must hold). Do: on
+  /// an encoder whose one page is a page of one coordinate, its family's [`ONE_COORDINATE_ENTRIES`] entries all there,
+  /// dirty that coordinate and turn once at a small page: the capped read stops at its cap, so the page is read whole,
+  /// past the cap. Expect the page encoded whole, and the buffer the encoder keeps after the turn no larger than a capped
+  /// read's (a cap's bytes in entries and the one crossing it, the vector's own doubling aside). Red before: it kept
+  /// the whole read's room, every entry of the coordinate's.
+  #[test]
+  fn a_whole_read_of_a_page_of_one_coordinate_leaves_the_encoders_buffer_a_capped_reads() {
+    const PAGE: usize = 1024;
+    const ENTRY: usize = 40;
+    let coordinate = 77u64;
+    let page = Page {
+      depth: DEEPEST,
+      start: coordinate,
+    };
+    let mut encoder = Encoder::restored(vec![((Family::Aways, page), Vec::new())]);
+    encoder.mark(Family::Aways, [coordinate]);
+    assert!(encoder.begin(1).is_some(), "a cut of the page begun");
+    let mut encoded = Vec::new();
+    let turned = encoder.turn(
+      (usize::MAX, PAGE),
+      (
+        &|_, _, cap, out| {
+          let mut read = 0usize;
+          for _ in 0..ONE_COORDINATE_ENTRIES {
+            if read > cap {
+              return Some(coordinate);
+            }
+            out.push(entry(coordinate, ENTRY));
+            read += ENTRY_HEAD + ENTRY;
+          }
+          None
+        },
+        &entry_coordinate,
+      ),
+      &mut encoded,
+    );
+    let capped = Encoder::read_cap(PAGE) / (ENTRY_HEAD + ENTRY) + 1;
+    let kept = encoder.scratch_capacity();
+    println!(
+      "image_pages: a page of one coordinate, {ONE_COORDINATE_ENTRIES} entries, read whole: the buffer kept {kept} entries' room (a capped read {capped})"
+    );
+    assert!(turned.caught_up, "the page encoded whole");
+    assert!(
+      kept <= 2 * capped,
+      "the buffer kept {kept} entries' room, past a capped read's {capped}"
+    );
+  }
+
+  /// Shape: the objects a fresh shard keeps before its first cut in the chase test: a windows gap page of many entries.
+  const CHASE_BACKLOG: usize = 2_000;
+  /// Shape: the objects put between two of the chase test's turns, each a window at the end of the handle space: more
+  /// than one capped read of its small page visits.
+  const CHASE_PUTS_A_TURN: usize = 64;
+
+  /// A-870 F2 against a dirtier at the frozen range's end (main 01a20182, 2026-11-23 22:09: CI's macOS debug runs red
+  /// 4 of 10, about 1,021 pages split each, the cut never carried). Do: on a fresh shard whose pages are small, keep
+  /// [`CHASE_BACKLOG`] objects (the windows family's first page a gap page, every coordinate on), begin a cut; then, a
+  /// turn at a time, put [`CHASE_PUTS_A_TURN`] fresh objects (windows whose handles land at the end of that frozen page)
+  /// and run a turn. Expect: the cut wholly encoded within its bound (twice its bytes over the page size, plus a page a
+  /// depth for its splits), whatever is put meanwhile. A guard, not a red: written for the suspicion that the capped
+  /// read, visiting every handle put after the cut, would chase the frozen page's tail forever; it passed before any
+  /// change (21.9 s, debug), since handles are dense integers and a page of width w holds at most w of them, so a read
+  /// finishes each page in bounded visits. CI's macOS debug reds were the catch-up's throughput instead
+  /// ([`a_turn_and_a_drain_copy_no_directory_however_many_pages_it_holds`]).
+  #[test]
+  fn a_cut_is_encoded_while_every_turn_puts_windows_at_its_frozen_pages_end() {
+    const PAGE: usize = 512;
+    let (done, turns, bound) = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
+      let _ = put_objects(state, (0, CHASE_BACKLOG));
+      let bytes: usize = crate::content_holder::paged_entries_placed(state)
+        .iter()
+        .map(|(_, _, key, value)| key.len() + value.len())
+        .sum();
+      let bound = 2 * bytes / PAGE + 64 * 6;
+      let mut turns = 0;
+      let mut done = crate::content_holder::image_turn(state).caught_up;
+      let mut fresh = CHASE_BACKLOG;
+      while !done && turns < bound {
+        let _ = put_objects(state, (fresh, CHASE_PUTS_A_TURN));
+        fresh += CHASE_PUTS_A_TURN;
+        done = crate::content_holder::image_turn(state).caught_up;
+        turns += 1;
+      }
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      (done, turns, bound)
+    });
+    assert!(
+      done,
+      "the cut wholly encoded within {bound} turns while windows were put at its end: not done after {turns}"
+    );
+  }
+
+  /// A-870 F2, the catch-up's pacing (main 01a20182's ruling (a) of 2026-11-23 19:16). Do: on a shard whose pages are
+  /// small (a page far below its copy slice, `DaemonConfig::copy_slice_bytes`), put [`ENTRIES`] objects and carry them,
+  /// let every other one go and publish, so a cut of many pages is owed; run one wake of the catch-up
+  /// (`content_holder::image_catch_up_slice`). Expect: the wake ran turns until the cut ended or a copy slice's bytes
+  /// were spent, more than one turn. Failing first (a turn a wake): one turn, a page's bytes, the cut still owed.
+  #[test]
+  fn a_catch_up_wake_spends_a_copy_slice_not_one_turn() {
+    /// Shape: a page far below the copy slice, which follows the shard's live step quantum (5,718 bytes measured on a
+    /// loaded Mac, 41,509 on the next run), so a turn's three pages stay under it.
+    const PAGE: usize = 512;
+    let (slice, turns, spent, ended) = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
+      let counted = |state: &crate::state::ShardState, name: &str| {
+        state.refusals.get(name).copied().unwrap_or(0)
+      };
+      // A turn spends what it encodes and what it copies from committed pieces (A-930), counted apart.
+      let spent_by = |state: &crate::state::ShardState| {
+        counted(state, crate::content_holder::IMAGE_ENCODED_BYTES)
+          + counted(state, crate::content_holder::IMAGE_COPIED_BYTES)
+      };
+      let ids = put_objects(state, (0, ENTRIES));
+      while !crate::content_holder::image_turn(state).caught_up {}
+      crate::verbs::publish_shard(state).unwrap();
+      let every_other: Vec<slates_vcs::ContentId> = ids.iter().step_by(2).copied().collect();
+      let_go(state, &every_other);
+      crate::verbs::publish_shard(state).unwrap();
+      let slice = state.config.copy_slice_bytes();
+      let turns = counted(state, crate::content_holder::IMAGE_TURNS);
+      let spent = spent_by(state);
+      let ended = crate::content_holder::image_catch_up_slice(state);
+      let outcome = (
+        slice,
+        counted(state, crate::content_holder::IMAGE_TURNS) - turns,
+        spent_by(state) - spent,
+        ended,
+      );
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      outcome
+    });
+    assert!(
+      slice > u64::try_from(3 * PAGE).unwrap(),
+      "the copy slice ({slice} bytes) is past a turn's three pages, or the test asks nothing"
+    );
+    assert!(
+      ended || spent >= slice,
+      "the wake ended the cut or spent its slice: {spent} of {slice} bytes in {turns} turns"
+    );
+    assert!(turns > 1, "the wake ran {turns} turns");
+  }
+
+  /// A-870 piece 2, the pause under refused publications (main 01a20182's ruling of 2026-11-23: with F2 a cut ends within
+  /// its pages, so only a refused publication keeps one owed past its bound). Do: on a shard whose pages are small, put
+  /// [`ENTRIES`] objects and carry them, then let every other one go and publish, so a cut of many pages is owed; refuse the catch-up's publications past the owed bound's turns, the bound read once the cut's pages are encoded (its splits raise it)
+  /// ([`crate::content_holder::CATCH_UP_REFUSALS`]), running the catch-up's steps as its task does, the shard's sweep
+  /// beginning it again after each; ask the elective let-go's question while paused; then let the refusals clear.
+  /// Expect: paused, the pause and its turns counted, while refused; the pause released, nothing owed, once a
+  /// publication goes through.
+  #[test]
+  fn a_cut_owed_past_its_bound_while_its_publications_are_refused_pauses_let_gos_until_one_commits()
+  {
+    const PAGE: usize = 4096;
+    let outcome = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
+      let ids = put_objects(state, (0, ENTRIES));
+      while !crate::content_holder::image_turn(state).caught_up {}
+      crate::verbs::publish_shard(state).unwrap();
+      let every_other: Vec<slates_vcs::ContentId> = ids.iter().step_by(2).copied().collect();
+      let_go(state, &every_other);
+      crate::verbs::publish_shard(state).unwrap();
+      let (_, _, owed) = state.image_encoder.progress();
+      assert!(owed.is_some(), "a cut owed");
+      // The cut's own encoding refused its publication first; its splits put pages back, each raising the bound by
+      // two turns (`Encoder::split_at_stop`), so the refusals that keep it owed past its bound are counted from the
+      // bound and the turns once its pages are encoded.
+      crate::content_holder::CATCH_UP_REFUSALS.with(|left| left.set(1));
+      while !crate::content_holder::image_catch_up_step(state).0 {}
+      let (turns, _, owed) = state.image_encoder.progress();
+      let (since, bound) = owed.expect("a cut owed still");
+      let refusals = u32::try_from(bound.saturating_sub(turns - since)).unwrap() + 2;
+      crate::content_holder::CATCH_UP_REFUSALS.with(|left| left.set(refusals));
+      let refusals = refusals + 1;
+      let mut paused_seen = false;
+      for _ in 0..refusals {
+        while !crate::content_holder::image_catch_up_step(state).0 {}
+        paused_seen |= crate::content_holder::image_paused(state);
+      }
+      let counted = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+      let counts = (
+        counted(crate::content_holder::IMAGE_CATCH_UP_PUBLISH_REFUSED),
+        counted(crate::content_holder::IMAGE_PAUSES),
+        counted(crate::content_holder::IMAGE_PAUSED_TURNS),
+      );
+      let released = !state.image_encoder.paused() && !state.image_encoder.owed();
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      (refusals, paused_seen, counts, released)
+    });
+    let (refusals, paused_seen, (refused, pauses, paused_turns), released) = outcome;
+    assert_eq!(refused, u64::from(refusals), "each refusal counted");
+    assert!(
+      paused_seen && pauses > 0 && paused_turns > 0,
+      "paused past the bound, counted ({pauses} pauses, {paused_turns} turns)"
+    );
+    assert!(
+      released,
+      "the pause released once a publication went through"
+    );
+  }
+
   /// Shape: the oracle's generated histories (the first continuous) and the steps of each: enough that publications
   /// skip, owe, pause and catch up many times in each.
   const HISTORIES: u64 = 6;
@@ -1029,8 +2713,33 @@ mod tests {
     paused: Option<(u64, u64)>,
     /// The most windows a restored image named (the reuse check is never vacuous).
     named: usize,
+    /// The cut in flight as the oracle saw it begin (F2): its generation, the shard's entries at its moment, the entries
+    /// in its pages then (E), its page count, and the pre-image counters then.
+    begun: Option<Begun>,
+    /// The keys the changes since the last turn inserted into any paged family, and the windows they freed.
+    since_turn: (u64, u64),
+    /// The most keys, and windows freed, the changes between two turns made: I's and the held frees' factor a turn.
+    most_a_turn: (u64, u64),
+    /// The most chunks the windows held for one cut.
+    held_most: usize,
     /// What the checks found.
     found: Vec<String>,
+  }
+
+  /// A cut as the oracle saw it begin (F2).
+  struct Begun {
+    /// Its generation in homes' tickets.
+    generation: u64,
+    /// The shard's paged entries at its moment, as (key, bytes) in key order.
+    entries: Vec<([u8; slates_vfs::recover::HELD_PIECE_KEY_BYTES], Vec<u8>)>,
+    /// The entries in its pages at its moment: E.
+    in_pages: u64,
+    /// Its pages at its moment.
+    pages: u64,
+    /// The encoder's turns as the oracle saw it begin (the turn that began it among them).
+    turned: u64,
+    /// The old values' and absent markers' counters at its moment.
+    counted: (u64, u64),
   }
 
   impl Oracle {
@@ -1038,6 +2747,118 @@ mod tests {
     fn text(&mut self) -> Vec<u8> {
       self.fresh += 1;
       format!("an oracle's text, number {}\n", self.fresh).into_bytes()
+    }
+
+    /// A counter of the shard's.
+    fn counted(state: &crate::state::ShardState, name: &str) -> u64 {
+      state.refusals.get(name).copied().unwrap_or(0)
+    }
+
+    /// Before a turn (the catch-up's, or a publication's): the changes since the last one closed as an interval.
+    fn turning(&mut self) {
+      self.most_a_turn = (
+        self.most_a_turn.0.max(self.since_turn.0),
+        self.most_a_turn.1.max(self.since_turn.1),
+      );
+      self.since_turn = (0, 0);
+    }
+
+    /// After a turn or a publication: a cut begun since noted with the shard's entries at its moment (nothing changes
+    /// the stores between a cut's begin and the turn or publication returning).
+    fn note_cut(&mut self, state: &crate::state::ShardState) {
+      let Some((generation, pages)) = state.image_encoder.cut_in_flight() else {
+        return;
+      };
+      if self
+        .begun
+        .as_ref()
+        .is_some_and(|begun| begun.generation == generation)
+      {
+        return;
+      }
+      let placed = crate::content_holder::paged_entries_placed(state);
+      let in_pages = placed
+        .iter()
+        .filter(|(family, coordinate, ..)| {
+          pages
+            .iter()
+            .any(|(at, page)| at == family && page.contains(*coordinate))
+        })
+        .count() as u64;
+      let mut entries: Vec<_> = placed
+        .into_iter()
+        .map(|(_, _, key, bytes)| (key, bytes))
+        .collect();
+      entries.sort();
+      self.begun = Some(Begun {
+        generation,
+        entries,
+        in_pages,
+        pages: pages.len() as u64,
+        turned: state.image_encoder.progress().0,
+        counted: (
+          Self::counted(state, crate::content_holder::IMAGE_CUT_PREIMAGES_OLD),
+          Self::counted(state, crate::content_holder::IMAGE_CUT_PREIMAGES_ABSENT),
+        ),
+      });
+    }
+
+    /// The turns the cut in flight has lasted, the next among them: at most its pages and the pages its splits put back
+    /// (each turn encodes or splits one at least), which the owed lag check bounds.
+    fn turns_lasted(&self, state: &crate::state::ShardState) -> u64 {
+      self.begun.as_ref().map_or(0, |begun| {
+        state
+          .image_encoder
+          .progress()
+          .0
+          .saturating_sub(begun.turned)
+          + 2
+      })
+    }
+
+    /// The held frees' bound (main 01a20182, 2026-11-23): the chunks the windows hold for the cut in flight at most the
+    /// windows a turn's changes free, times the turns it lasts.
+    fn check_held(&mut self, state: &crate::state::ShardState, step: usize) {
+      let held = crate::vcs_store::chunk_windows(&state.vcs_stores).map_or(
+        0,
+        crate::vcs_store::arena_windows::ChunkWindows::held_for_cut,
+      );
+      self.held_most = self.held_most.max(held);
+      let turns = self.turns_lasted(state);
+      let bound = self.most_a_turn.1.max(self.since_turn.1) * turns;
+      if held as u64 > bound {
+        self.found.push(format!(
+          "step {step}: {held} chunks held for the cut, past {bound} (a turn's frees times its {turns} turns)"
+        ));
+      }
+    }
+
+    /// A cut carried (F2): its pre-images within E + I, old values at most the entries in its pages at its moment and
+    /// absent markers at most a turn's inserts times its pages.
+    fn check_carried(&mut self, state: &crate::state::ShardState, begun: &Begun, step: usize) {
+      let old =
+        Self::counted(state, crate::content_holder::IMAGE_CUT_PREIMAGES_OLD) - begun.counted.0;
+      let absent =
+        Self::counted(state, crate::content_holder::IMAGE_CUT_PREIMAGES_ABSENT) - begun.counted.1;
+      if old > begun.in_pages {
+        self.found.push(format!(
+          "step {step}: {old} old values kept, past the {} entries in the cut's pages (E)",
+          begun.in_pages
+        ));
+      }
+      let turns = state
+        .image_encoder
+        .progress()
+        .0
+        .saturating_sub(begun.turned)
+        + 1;
+      let inserts = self.most_a_turn.0.max(self.since_turn.0) * turns;
+      if absent > inserts {
+        self.found.push(format!(
+          "step {step}: {absent} absent markers kept, past {inserts} (I: a turn's inserts times {turns} turns, of {} pages)",
+          begun.pages
+        ));
+      }
     }
 
     /// The checks at `step` (module test docs): the image a restart reads is the last carried cut, entry for entry; no
@@ -1094,35 +2915,44 @@ mod tests {
       }
     }
 
-    /// A publication (`verbs::publish_shard`), noting the cut where it carried the encoder's, then the checks.
+    /// A publication (`verbs::publish_shard`), noting the cut where it carried the encoder's (F2: the shard's entries at
+    /// the cut's moment, or now where it began and was carried in this one publication), then the checks.
     fn publish(&mut self, state: &mut crate::state::ShardState, step: usize) {
-      let skipped = state
-        .refusals
-        .get(crate::content_holder::IMAGE_SKIPPED)
-        .copied()
-        .unwrap_or(0);
+      let skipped = Self::counted(state, crate::content_holder::IMAGE_SKIPPED);
+      let in_flight = state
+        .image_encoder
+        .cut_in_flight()
+        .map(|(generation, _)| generation);
+      self.turning();
+      let now_before = crate::content_holder::paged_entries_now(state);
       if crate::verbs::publish_shard(state).is_err() {
         self
           .found
           .push(format!("step {step}: the publication refused"));
         return;
       }
-      let now_skipped = state
-        .refusals
-        .get(crate::content_holder::IMAGE_SKIPPED)
-        .copied()
-        .unwrap_or(0);
-      if now_skipped == skipped {
-        self.cut = crate::content_holder::paged_entries_now(state);
+      if Self::counted(state, crate::content_holder::IMAGE_SKIPPED) == skipped {
+        let begun = self.begun.take();
+        match begun {
+          Some(begun) if Some(begun.generation) == in_flight => {
+            self.check_carried(state, &begun, step);
+            self.cut = begun.entries;
+          }
+          // Begun and carried in this one publication, or none in flight: the shard's entries as it began.
+          _ => self.cut = now_before,
+        }
       }
+      self.note_cut(state);
+      self.check_held(state, step);
       self.check(state, step);
     }
 
     /// `count` turns of the encoder as the catch-up task runs them, publishing once caught up where one is owed.
     fn turns(&mut self, state: &mut crate::state::ShardState, (step, count): (usize, u64)) {
       for _ in 0..count {
-        crate::content_holder::image_drain(state);
+        self.turning();
         let turned = crate::content_holder::image_turn(state);
+        self.note_cut(state);
         if turned.caught_up && state.image_encoder.owed() {
           self.publish(state, step);
         }
@@ -1153,6 +2983,29 @@ mod tests {
       if elective && crate::content_holder::image_paused(state) {
         return;
       }
+      let counters = |state: &crate::state::ShardState| {
+        state
+          .vcs_stores
+          .content()
+          .map(slates_vcs::ContentStore::counters)
+          .unwrap_or_default()
+      };
+      let before = counters(state);
+      self.make(state, (kind, count));
+      let after = counters(state);
+      // Each put inserts a window or list and at most a name; a let-go a window let go; a bring-back a window; a
+      // let-go-and-note a landed record a window. A window freed or let go frees at most its chunk.
+      let landed = if kind == 1 { count as u64 } else { 0 };
+      self.since_turn.0 += 2 * (after.stored - before.stored)
+        + (after.let_go - before.let_go)
+        + (after.brought_back - before.brought_back)
+        + landed;
+      self.since_turn.1 += (after.freed - before.freed) + (after.let_go - before.let_go);
+      self.check_held(state, 0);
+    }
+
+    /// The change itself ([`Oracle::change`]).
+    fn make(&mut self, state: &mut crate::state::ShardState, (kind, count): (u64, usize)) {
       match kind {
         0 => self.unpaused(state, |oracle, state| {
           let texts: Vec<Vec<u8>> = (0..count).map(|_| oracle.text()).collect();
@@ -1210,9 +3063,20 @@ mod tests {
     }
   }
 
-  /// One oracle history on a shard (the oracle's test docs): `seed` 0 the continuous one. What it found, the pauses it
-  /// met, and the most windows a restored image named.
-  fn history(state: &mut crate::state::ShardState, seed: u64) -> (Vec<String>, u64, usize) {
+  /// What one oracle history found, and its non-vacuity counts.
+  struct Found {
+    /// What its checks found.
+    found: Vec<String>,
+    /// The most windows a restored image named.
+    named: usize,
+    /// The old values and absent markers the cuts kept.
+    preimages: (u64, u64),
+    /// The most chunks the windows held for one cut.
+    held_most: usize,
+  }
+
+  /// One oracle history on a shard (the oracle's test docs): `seed` 0 the continuous one.
+  fn history(state: &mut crate::state::ShardState, seed: u64) -> Found {
     let window = state.store.content.chunk_bytes();
     state.vcs_stores.content_made(window).unwrap();
     let mut oracle = Oracle {
@@ -1241,9 +3105,10 @@ mod tests {
     }
     // Changes stopped: the encoder catches up within the pages left dirty, and its publication carries the shard's now.
     // The last steps' changes taken first, so the pages left are all of them: a turn encodes one at least.
+    // F2: the cut in flight first, then the next of the pages left, each at most doubled by a split.
     crate::content_holder::image_drain(state);
     let left = state.image_encoder.progress().1 as u64;
-    oracle.turns(state, (STEPS + 1, left + 2));
+    oracle.turns(state, (STEPS + 1, 2 * left + 2));
     oracle.publish(state, STEPS + 1);
     let now = crate::content_holder::paged_entries_now(state);
     if oracle.cut != now {
@@ -1265,6 +3130,16 @@ mod tests {
       ));
     }
     let counted = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+    for bug in [
+      crate::vcs_store::homes::HOME_TICKET_STRANDED,
+      crate::content_holder::IMAGE_CUT_LEFT,
+    ] {
+      if counted(bug) > 0 {
+        oracle
+          .found
+          .push(format!("{bug} moved: {}, a bug signal", counted(bug)));
+      }
+    }
     let pauses = counted(crate::content_holder::IMAGE_PAUSES);
     // The progress rule's assumption measured: turns while paused counted, the never-paused changes' bytes within the
     // bytes the encoder encoded then.
@@ -1283,36 +3158,51 @@ mod tests {
         "the never-paused changes' {imposed} bytes past the {encoded} encoded while paused"
       ));
     }
-    (oracle.found, pauses, oracle.named)
+    Found {
+      found: oracle.found,
+      named: oracle.named,
+      preimages: (
+        counted(crate::content_holder::IMAGE_CUT_PREIMAGES_OLD),
+        counted(crate::content_holder::IMAGE_CUT_PREIMAGES_ABSENT),
+      ),
+      held_most: oracle.held_most,
+    }
   }
 
-  /// A-870 piece 2's oracle (main 01a20182's ruling of 2026-11-23). Do: on shards whose pages are small
+  /// A-870 piece 2's oracle (main 01a20182's rulings of 2026-11-23, F2 among them). Do: on shards whose pages are small
   /// ([`crate::content_holder::TEST_PAGE_BYTES`]), run [`HISTORIES`] generated histories of puts, let-gos, bring-backs,
   /// encoder turns (as the catch-up task runs them), publications and crashes (a restart's read of the committed
   /// journal), the first continuous (a change, a turn and a publication every step); the history makes no let-go while
   /// the encoder pauses them, as the shard's let-go sites hold theirs. Expect, at every publication and crash: the image a
-  /// restart reads equal, entry for entry, to the shard's entries at the last publication that carried the encoder's cut
-  /// (one committed cut, never a mix of two); no window that image names with its chunk's block held now by another
-  /// window (the arena reused none); the owed publication's lag within its bound (the bound it was owed with, then a turn
-  /// a page dirty when the pause began and a page the history's other changes dirtied since, and the publication's
-  /// own); and, the changes stopped, the cut caught up with the shard. Some history paused, and the images named windows.
+  /// restart reads equal, entry for entry, to the shard's entries at the moment the last carried cut began (one moment,
+  /// never a mix of two, whatever changed while it was encoded); no window that image names with its chunk's block held
+  /// now by another window (the arena reused none); the owed publication's lag within its bound; each carried cut's old
+  /// values at most the entries in its pages at its moment (E) and its absent markers at most a turn's inserts times its
+  /// pages (I); the chunks held for a cut at most a turn's frees times its pages; no ticket stranded and no pre-image left
+  /// at a cut's end; and, the changes stopped, the cut caught up with the shard. Non-vacuous: the cuts kept old values
+  /// and absent markers, the windows held a chunk for a cut, and the images named windows.
   #[test]
   fn generated_histories_restore_one_committed_cut_reuse_no_named_block_and_keep_their_lag_bound() {
     const PAGE: usize = 4096;
-    let mut paused = 0;
-    let mut named = 0;
+    let (mut old, mut absent, mut held, mut named) = (0, 0, 0, 0);
     for seed in 0..HISTORIES {
-      let (found, pauses, windows) = crate::daemon::audit_on_shard(move |state| {
+      let found = crate::daemon::audit_on_shard(move |state| {
         crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(PAGE));
         let outcome = history(state, seed);
         crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
         outcome
       });
-      assert!(found.is_empty(), "history {seed}: {found:#?}");
-      paused += pauses;
-      named = named.max(windows);
+      assert!(found.found.is_empty(), "history {seed}: {:#?}", found.found);
+      old += found.preimages.0;
+      absent += found.preimages.1;
+      held = held.max(found.held_most);
+      named = named.max(found.named);
     }
-    assert!(paused > 0, "no history paused its let-gos");
+    assert!(
+      old > 0 && absent > 0,
+      "the cuts kept {old} old values and {absent} absent markers"
+    );
+    assert!(held > 0, "no chunk was held for a cut");
     assert!(named > 0, "no restored image named a window");
   }
 }

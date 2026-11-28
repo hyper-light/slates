@@ -62,7 +62,7 @@
 //! **Owed**: the svn:// connection task's call of the step (A-656 part 2); the lock verbs' entries recorded as the
 //! commits' are; the records' texts read from the green's content rather than held beside it and in the record.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use slates_db::catalog::{Principal, RepositoryId, VcsTool, VolumeId as DbVolumeId};
 use slates_merge::engine::{Green, Increment};
@@ -108,6 +108,11 @@ const REVISION_AUTHOR: &[u8] = b"svn:author";
 /// Counter: the history bytes a Subversion green folded after a landing, to its reachable floor (P7's finding (1),
 /// [`fold_to_readers`]): the versions it no longer keeps. Format: a counter name in the status report.
 pub(crate) const FOLDED_BYTES: &str = "repository.svn_commit.folded_bytes";
+
+/// Counter: a step of a green's fold to its reachable floor after an import's landing ([`fold_to_readers_some`], A-920
+/// 11a): many a wide landing shows its fold was taken a unit at a time, never whole in its tail's one step. Format: a
+/// counter name in the status report.
+pub(crate) const FOLD_STEPS: &str = "repository.svn_commit.fold_steps";
 
 /// Counter: a Subversion repository whose green was not at its records' youngest revision, or answered a version other
 /// than the revision's: zero in every correct use, since only the step moves the green. Format: a counter name.
@@ -160,6 +165,14 @@ pub(crate) enum Uncommitted {
   /// The node's changeset store refused the record's changeset, or the daemon holds none (C2, A-767 C6): nothing of it
   /// is in the register.
   Unstored,
+  /// An imported revision whose history and change index alone would reserve more of its green's retention than the
+  /// green may hold (its cap less what it holds once folded; `ImportBatch::room`): nothing of it staged.
+  PastRetention {
+    /// What it would reserve.
+    reserved: u64,
+    /// The room.
+    room: u64,
+  },
 }
 
 /// Format: `SVN_ERR_FS_GENERAL`, the filesystem category's start (160,000): the error a refusal of the step's own that
@@ -190,6 +203,9 @@ impl Uncommitted {
   /// its own words; the others, which no FSFS commit meets, in slates' words under Subversion's nearest error.
   pub(crate) fn answered(&self) -> slates_svn::serve::Uncommitted {
     use slates_svn::serve::Uncommitted as Answered;
+    // Named in the daemon's log, since a client sees one word of it (main's finding of 2026-11-24: the Linux matrix's
+    // bare "Corrupt" left no line).
+    slates_machine::log_line!("slates-server: a Subversion commit answered refused: {self:?}");
     let (code, message) = match self {
       Uncommitted::Step(refusal) => return Answered::Step(refusal.clone()),
       Uncommitted::NotHeld => (
@@ -215,6 +231,10 @@ impl Uncommitted {
       Uncommitted::Unstored => (
         SVN_ERR_FS_GENERAL,
         "The repository's store did not take the commit".to_owned(),
+      ),
+      Uncommitted::PastRetention { reserved, room } => (
+        SVN_ERR_FS_GENERAL,
+        format!("The revision's history would hold {reserved} bytes of its green's {room}"),
       ),
     };
     Answered::Refused { code, message }
@@ -278,22 +298,10 @@ async fn landed_work(
   work: Work,
   texts: &dyn slates_svn::commit::drive::TextSink,
 ) -> Option<Result<Committed, Uncommitted>> {
-  let begun = crate::state::with_state(|state| begin_storing(state, repository, &work))?;
-  let mut storing = match begun {
+  let storing = match work_stored(repository, &work, texts).await? {
     Ok(storing) => storing,
     Err(refused) => return Some(Err(refused)),
   };
-  loop {
-    let stepped = crate::state::with_state(|state| store_step(state, &mut storing, texts))?;
-    match stepped {
-      Ok(true) => break,
-      Ok(false) => slates_rt::futures::yield_now().await,
-      Err(refused) => {
-        let _ = crate::state::with_state(|state| release_stored(state, storing));
-        return Some(Err(refused));
-      }
-    }
-  }
   // A stored text a row names that the content store let go is brought back whole for the green's increment.
   let brought = match bring_stored(repository, &work.record.changes).await? {
     Ok(brought) => brought,
@@ -305,7 +313,7 @@ async fn landed_work(
   // The texts this commit put land in its changeset (C2 stage B): the store holds every text its history names, so no
   // entry names a text that is durable only in the shard's image, and every reader reads one RAM does not hold back
   // from there (C2 stage B part 2). The texts the records already held landed with the changeset that put them.
-  let carried = texts_carried(&work.record.changes, &storing.put);
+  let carried = texts_carried(&work.record.changes, &storing.put).await?;
   // The revision made of the work at the owner's instant, judged again with the commit's locks then, checked, landed on
   // the store and committed in the register (`landing`); every text the landing put given back once it ends.
   let (turn, plans, restoring) = match planned(repository, &work.record.changes).await? {
@@ -313,7 +321,7 @@ async fn landed_work(
     Err(refused) => {
       let _ = crate::state::with_state(|state| {
         release_stored(state, storing);
-        release_texts(state, None, &brought);
+        crate::vcs_store::name_holds::give_back_brought(state, &brought);
       });
       return Some(Err(refused));
     }
@@ -360,6 +368,32 @@ async fn landed_work(
     crate::vcs_store::name_holds::let_go_landed_texts(state, &restoring);
   });
   landed
+}
+
+/// The texts `work` brings put through repository `repository`'s content store a copy slice a step, read from `texts`:
+/// what was put, held until the landing ends ([`release_stored`]). None where the shard's state is gone; refused with
+/// what was put given back.
+async fn work_stored(
+  repository: RepositoryId,
+  work: &Work,
+  texts: &dyn slates_svn::commit::drive::TextSink,
+) -> Option<Result<Storing, Uncommitted>> {
+  let begun = crate::state::with_state(|state| begin_storing(state, repository, work))?;
+  let mut storing = match begun {
+    Ok(storing) => storing,
+    Err(refused) => return Some(Err(refused)),
+  };
+  loop {
+    let stepped = crate::state::with_state(|state| store_step(state, &mut storing, texts))?;
+    match stepped {
+      Ok(true) => return Some(Ok(storing)),
+      Ok(false) => slates_rt::futures::yield_now().await,
+      Err(refused) => {
+        let _ = crate::state::with_state(|state| release_stored(state, storing));
+        return Some(Err(refused));
+      }
+    }
+  }
 }
 
 /// Repository `repository`'s landing turn, taken for a revision whose rows are `changes`, with the restores of its
@@ -426,7 +460,11 @@ async fn bring_texts(
   let mut brought = Vec::with_capacity(wanted.len());
   for (identity, len) in wanted {
     if !crate::vcs_store::svn_texts::bring_whole(repository, identity, len).await {
-      let _ = crate::state::with_state(|state| release_texts(state, None, &brought));
+      // Given back and let go again, as a whole commit's give-back lets them go: each is a landed text (w-hg's sweep,
+      // site 2: a bring-back refused part way left what it brought resident).
+      let _ = crate::state::with_state(|state| {
+        crate::vcs_store::name_holds::give_back_brought(state, &brought);
+      });
       return Some(Err(Uncommitted::Unstored));
     }
     brought.push(identity);
@@ -434,23 +472,88 @@ async fn bring_texts(
   Some(Ok(brought))
 }
 
+/// Counter: a step of a landing's walk of the texts its changeset carries ([`texts_carried`], A-920 11c): many a wide
+/// revision shows the walk was taken a text and a row a unit, never whole in one step. Format: a counter name in the
+/// status report.
+pub(crate) const CARRIED_STEPS: &str = "repository.svn_commit.carried_steps";
+
 /// The texts of `work` that `put` names (those its landing put whole into the content store), each once, at the first
-/// path a row sets it at, with its length: what its changeset carries (C2 stage B).
-fn texts_carried(changes: &[ChangedPath], put: &[ContentIdentity]) -> Vec<landing::LandedText> {
-  let mut carried: Vec<landing::LandedText> = Vec::with_capacity(put.len());
-  for change in changes {
-    let Some(text) = change.text else {
-      continue;
+/// path a row sets it at, with its length: what its changeset carries (C2 stage B). Each text looked up, not searched
+/// for among every one put and carried (goal 93: 327 ms of one step for a revision of 9,000 texts, debug). Taken a unit
+/// at a time ([`Carrying`]), a slice of the shard's budget a step, each step counted ([`CARRIED_STEPS`]; A-920 11c:
+/// whole, 12.3 ms of one step at 9,000 texts and rows, debug, the release leader of a wide add's staging). None where
+/// the shard's state is gone.
+async fn texts_carried(
+  changes: &[ChangedPath],
+  put: &[ContentIdentity],
+) -> Option<Vec<landing::LandedText>> {
+  let mut carrying = Carrying::new(put.len());
+  loop {
+    crate::state::with_state(|state| state.count(CARRIED_STEPS, 1))?;
+    let deadline = slates_rt::futures::now_ns()
+      .saturating_add(slates_rt::futures::step_budget_ns().unwrap_or(0));
+    loop {
+      if carrying.unit(changes, put) {
+        return Some(carrying.carried);
+      }
+      if slates_rt::futures::now_ns() >= deadline {
+        break;
+      }
+    }
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// A walk of the texts a changeset carries being taken a unit at a time ([`texts_carried`]).
+struct Carrying {
+  /// The texts put, as noted so far.
+  put: BTreeSet<ContentIdentity>,
+  /// The next text put to note.
+  put_at: usize,
+  /// The texts a row has carried already.
+  seen: BTreeSet<ContentIdentity>,
+  /// The next row.
+  row_at: usize,
+  /// What is carried so far, in row order.
+  carried: Vec<landing::LandedText>,
+}
+
+impl Carrying {
+  /// A walk of a changeset carrying at most `texts` texts, begun.
+  fn new(texts: usize) -> Carrying {
+    Carrying {
+      put: BTreeSet::new(),
+      put_at: 0,
+      seen: BTreeSet::new(),
+      row_at: 0,
+      carried: Vec::with_capacity(texts),
+    }
+  }
+
+  /// One unit: a text of `put` noted, or once every one is, one row of `changes` read, its text carried where it was
+  /// put and no row before carried it. Whether every row is read.
+  fn unit(&mut self, changes: &[ChangedPath], put: &[ContentIdentity]) -> bool {
+    if let Some(identity) = put.get(self.put_at) {
+      self.put.insert(*identity);
+      self.put_at = self.put_at.saturating_add(1);
+      return false;
+    }
+    let Some(change) = changes.get(self.row_at) else {
+      return true;
     };
-    if put.contains(&text.identity) && !carried.iter().any(|kept| kept.identity == text.identity) {
-      carried.push(landing::LandedText {
+    self.row_at = self.row_at.saturating_add(1);
+    if let Some(text) = change.text
+      && self.put.contains(&text.identity)
+      && self.seen.insert(text.identity)
+    {
+      self.carried.push(landing::LandedText {
         path: change.path.as_bytes().to_vec(),
         identity: text.identity,
         len: text.size,
       });
     }
+    false
   }
-  carried
 }
 
 /// Lands one changeset of repository `repository` (module docs of [`landing`]) holding its landing turn `turn`, taken by
@@ -517,7 +620,9 @@ pub(crate) async fn land_revision(
   let (storing, carried) = match stage_texts(repository, &mut revision, Vec::new()).await? {
     Ok(staged) => staged,
     Err(refused) => {
-      let _ = crate::state::with_state(|state| release_texts(state, None, &brought));
+      let _ = crate::state::with_state(|state| {
+        crate::vcs_store::name_holds::give_back_brought(state, &brought);
+      });
       return Some(Err(refused));
     }
   };
@@ -534,7 +639,7 @@ pub(crate) async fn land_revision(
     Err(refused) => {
       let _ = crate::state::with_state(|state| {
         give_back(state);
-        release_texts(state, None, &brought);
+        crate::vcs_store::name_holds::give_back_brought(state, &brought);
       });
       return Some(Err(refused));
     }
@@ -566,35 +671,131 @@ pub(crate) async fn land_revision(
   landed
 }
 
+/// Counter: a yield between two of a landing's sections ([`section_yield`], A-920 7c), so the second begins a step of
+/// its own, never the first's tail in one poll. Format: a counter name in the daemon's status report.
+pub(crate) const LANDING_SECTION_YIELDS: &str = "repository.svn_commit.landing_section_yields";
+
+/// A yield between two of a landing's sections, counted (A-920 7c: the storing's begin and the carried texts, 15.4 and
+/// 14.3 ms in debug, ran in one poll of 31 ms at 9,000 files; and each paced loop's last slice ran on into the next
+/// section). None where the shard's state is gone.
+pub(crate) async fn section_yield() -> Option<()> {
+  crate::state::with_state(|state| state.count(LANDING_SECTION_YIELDS, 1))?;
+  slates_rt::futures::yield_now().await;
+  Some(())
+}
+
 /// Stages the texts `revision` brings for its landing (C2 stage B part 2 (b)): each taken out of its contents and named
 /// stored ([`take_texts`]), put through repository `repository`'s content store a copy slice a step, as a client's
 /// commit's are, so its changeset carries them as Payload with Texts rows and the records keep none in RAM; and the
 /// texts an import's sink put already, `imported`, each holding one count of the store (`vcs_store::svn_import::texts`),
-/// taken as put ([`hand_over`]). What was put, held until the landing ends ([`release_stored`]), and what the changeset
+/// taken as put (`hand_over`). What was put, held until the landing ends ([`release_stored`]), and what the changeset
 /// carries. None where the shard's state is gone; refused with what was put given back, `imported` too.
 async fn stage_texts(
   repository: RepositoryId,
   revision: &mut Revision,
   imported: Vec<ContentIdentity>,
 ) -> Option<Result<(Storing, Vec<landing::LandedText>), Uncommitted>> {
+  let storing = match texts_stored(repository, revision, imported).await? {
+    Ok(storing) => storing,
+    Err(refused) => return Some(Err(refused)),
+  };
+  section_yield().await?;
+  let carried = texts_carried(&revision.record.changes, &storing.put).await?;
+  // What the staging does next begins a step of its own (A-920 11c: the walk's end and the brought texts' first part
+  // shared one poll).
+  section_yield().await?;
+  Some(Ok((storing, carried)))
+}
+
+/// [`stage_texts`]'s texts put: the revision's taken out of its contents and their storing begun ([`staging_begun`]),
+/// the import's handed over ([`handed_over`]), then the revision's put through the content store a copy slice a step
+/// ([`taken_stored`]). None where the shard's state is gone; refused with what was put given back, `imported` too.
+async fn texts_stored(
+  repository: RepositoryId,
+  revision: &mut Revision,
+  imported: Vec<ContentIdentity>,
+) -> Option<Result<Storing, Uncommitted>> {
+  let (texts, mut storing) = match staging_begun(repository, revision, &imported).await? {
+    Ok(begun) => begun,
+    Err(refused) => return Some(Err(refused)),
+  };
+  handed_over(repository, revision, &mut storing, imported).await?;
+  let storing = match taken_stored(storing, &texts).await? {
+    Ok(storing) => storing,
+    Err(refused) => return Some(Err(refused)),
+  };
+  // The bytes are the content store's now, until the landing ends.
+  #[cfg(test)]
+  crate::vcs_store::svn_import::phase::tag("storing.carried");
+  drop(texts);
+  Some(Ok(storing))
+}
+
+/// The texts `revision` brings taken out of its contents ([`take_texts`]) and their storing begun in repository
+/// `repository`'s content store ([`storing_of`]), each a step of its own (goal 93). None where the shard's state is
+/// gone; refused with `imported` unpinned and given back.
+async fn staging_begun(
+  repository: RepositoryId,
+  revision: &mut Revision,
+  imported: &[ContentIdentity],
+) -> Option<Result<(BTreeMap<ContentIdentity, Vec<u8>>, Storing), Uncommitted>> {
+  #[cfg(test)]
+  crate::vcs_store::svn_import::phase::tag("storing");
   let texts = crate::state::with_state(|state| take_texts(state, repository, revision))?;
+  // Taking the texts and beginning their put are steps of their own (goal 93).
+  slates_rt::futures::yield_now().await;
   let begun = crate::state::with_state(|state| {
     match storing_of(state, repository, (&revision.record.changes, texts.keys())) {
-      Ok(mut storing) => {
-        hand_over(state, repository, revision, imported, &mut storing);
-        Ok(storing)
-      }
+      Ok(storing) => Ok(storing),
       Err(refused) => {
-        release_texts(state, None, &imported);
+        crate::vcs_store::name_holds::unpin_texts(state, imported);
+        release_texts(state, None, imported);
         Err(refused)
       }
     }
   })?;
-  let mut storing = match begun {
+  let storing = match begun {
     Ok(storing) => storing,
     Err(refused) => return Some(Err(refused)),
   };
-  // Each piece lent from the text the landing holds, never copied out (P7's finding (2)).
+  section_yield().await?;
+  Some(Ok((texts, storing)))
+}
+
+/// The import's texts `imported` handed over to `storing` a text a unit, a slice of the shard's budget a step (A-920
+/// 13a: 9,000 in one step, 10.5 ms, debug, with the storing's begin the release leader of every wide import). None
+/// where the shard's state is gone.
+async fn handed_over(
+  repository: RepositoryId,
+  revision: &Revision,
+  storing: &mut Storing,
+  imported: Vec<ContentIdentity>,
+) -> Option<()> {
+  #[cfg(test)]
+  crate::vcs_store::svn_import::phase::tag("storing.hand_over");
+  let mut handing = HandingOver::new(storing, imported);
+  loop {
+    let deadline = slates_rt::futures::now_ns()
+      .saturating_add(slates_rt::futures::step_budget_ns().unwrap_or(0));
+    let done = crate::state::with_state(|state| {
+      state.count(HAND_OVER_STEPS, 1);
+      handing.some(state, (repository, revision), storing, deadline)
+    })?;
+    if done {
+      break;
+    }
+    slates_rt::futures::yield_now().await;
+  }
+  section_yield().await
+}
+
+/// The revision's taken `texts` put through the content store `storing` began a copy slice a step, each piece lent from
+/// the text the landing holds, never copied out (P7's finding (2)). None where the shard's state is gone; refused with
+/// what was put given back.
+async fn taken_stored(
+  mut storing: Storing,
+  texts: &BTreeMap<ContentIdentity, Vec<u8>>,
+) -> Option<Result<Storing, Uncommitted>> {
   let piece = |identity: &ContentIdentity, offset: u64, len: usize| {
     let bytes = texts.get(identity)?;
     let start = usize::try_from(offset).ok()?;
@@ -605,7 +806,7 @@ async fn stage_texts(
   loop {
     let stepped = crate::state::with_state(|state| store_step_from(state, &mut storing, &piece))?;
     match stepped {
-      Ok(true) => break,
+      Ok(true) => return Some(Ok(storing)),
       Ok(false) => slates_rt::futures::yield_now().await,
       Err(refused) => {
         let _ = crate::state::with_state(|state| release_stored(state, storing));
@@ -613,34 +814,76 @@ async fn stage_texts(
       }
     }
   }
-  // The bytes are the content store's now, until the landing ends.
-  drop(texts);
-  let carried = texts_carried(&revision.record.changes, &storing.put);
-  Some(Ok((storing, carried)))
 }
 
-/// Takes the holds an import's sink took on the texts `revision` names stored, `imported`, as texts `storing` put, one
-/// each; gives back every other: one the records hold already, one sealed twice, one the revision does not name.
-fn hand_over(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  revision: &Revision,
+/// Counter: a step of an import's texts handed over to its landing ([`HandingOver`], A-920 13a): many a wide revision
+/// shows its texts were handed over a text a unit, never all in one step. Format: a counter name in the status report.
+pub(crate) const HAND_OVER_STEPS: &str = "repository.svn_commit.hand_over_steps";
+
+/// The holds an import's sink took on the texts `revision` names stored, `imported`, being taken as texts `storing`
+/// put, one each, a text a unit; every other given back a text a unit after: one the records hold already, one sealed
+/// twice, one the revision does not name (A-920 13a: whole, 10.5 ms of one step at 9,000 texts, debug).
+struct HandingOver {
+  /// The texts the sink put.
   imported: Vec<ContentIdentity>,
-  storing: &mut Storing,
-) {
-  let mut spare = Vec::new();
-  for identity in imported {
-    let held = state
-      .vcs_stores
-      .subversion_records(repository)
-      .is_none_or(|records| records.holds(&identity));
-    if revision.stored.contains_key(&identity) && !held && !storing.put.contains(&identity) {
-      storing.put.push(identity);
-    } else {
-      spare.push(identity);
+  /// The next of them.
+  at: usize,
+  /// What `storing` put, by identity: a lookup a text, not a search of every one put (goal 93: 166 ms of one step for
+  /// a revision of 9,000 texts, debug).
+  put: BTreeSet<ContentIdentity>,
+  /// The texts to give back.
+  spare: Vec<ContentIdentity>,
+  /// The next of them.
+  spare_at: usize,
+}
+
+impl HandingOver {
+  /// The hand-over of `imported` to `storing`, begun.
+  fn new(storing: &Storing, imported: Vec<ContentIdentity>) -> HandingOver {
+    HandingOver {
+      put: storing.put.iter().copied().collect(),
+      imported,
+      at: 0,
+      spare: Vec::new(),
+      spare_at: 0,
     }
   }
-  release_texts(state, None, &spare);
+
+  /// Units until the shard's clock passes `deadline_ns`, a unit at least: a text taken or kept spare, then a spare
+  /// text unpinned and given back. Whether every text is.
+  fn some(
+    &mut self,
+    state: &mut ShardState,
+    (repository, revision): (RepositoryId, &Revision),
+    storing: &mut Storing,
+    deadline_ns: u64,
+  ) -> bool {
+    loop {
+      if let Some(identity) = self.imported.get(self.at).copied() {
+        self.at = self.at.saturating_add(1);
+        let held = state
+          .vcs_stores
+          .subversion_records(repository)
+          .is_none_or(|records| records.holds(&identity));
+        if revision.stored.contains_key(&identity) && !held && self.put.insert(identity) {
+          storing.put.push(identity);
+          storing.pinned.push(identity);
+        } else {
+          self.spare.push(identity);
+        }
+      } else if let Some(identity) = self.spare.get(self.spare_at).copied() {
+        self.spare_at = self.spare_at.saturating_add(1);
+        let one = core::slice::from_ref(&identity);
+        crate::vcs_store::name_holds::unpin_texts(state, one);
+        release_texts(state, None, one);
+      } else {
+        return true;
+      }
+      if slates_rt::futures::now_ns() >= deadline_ns {
+        return false;
+      }
+    }
+  }
 }
 
 /// The texts of `revision` repository `repository`'s records do not hold, taken out and named stored
@@ -739,8 +982,14 @@ fn commit_prepared(
   landed
 }
 
-/// The refusal of records that do not hold together.
+/// The refusal of records that do not hold together, its site named in the daemon's log: the client's answer is the
+/// one word.
+#[track_caller]
 fn corrupt() -> Uncommitted {
+  slates_machine::log_line!(
+    "slates-server: a Subversion commit refused Corrupt at {}",
+    std::panic::Location::caller()
+  );
   Uncommitted::Step(StepRefusal::Corrupt)
 }
 
@@ -758,6 +1007,8 @@ pub(crate) struct Storing {
   current: Option<(ContentIdentity, u64, slates_vcs::Writing, u64)>,
   /// The texts put whole, each holding one count of the store.
   put: Vec<ContentIdentity>,
+  /// Those of `put` an import's sink put and pinned unlanded (`svn_import::texts`), unpinned before their holds go.
+  pub(crate) pinned: Vec<ContentIdentity>,
 }
 
 /// What `work` brings that the repository's records do not hold: its texts to put ([`store_step`]).
@@ -783,6 +1034,12 @@ fn storing_of<'t>(
     .vcs_stores
     .subversion_records(repository)
     .ok_or(Uncommitted::NotHeld)?;
+  // An import's texts are its sink's, none taken here: nothing to put, so its rows are not walked (A-920 13a: their
+  // lengths gathered for none, 5.4 ms of one step at 9,000 rows, debug).
+  let mut texts = texts.into_iter().peekable();
+  if texts.peek().is_none() {
+    return Ok(Storing::default());
+  }
   let lengths: BTreeMap<ContentIdentity, u64> = changes
     .iter()
     .filter_map(|change| change.text.map(|text| (text.identity, text.size)))
@@ -905,6 +1162,34 @@ pub(crate) fn read_named(state: &mut ShardState, work: &mut Increment) -> Result
   Ok(())
 }
 
+/// [`read_named`] a copy slice of the shard's a step (goal 93: an import's revision of thousands of texts read them in one
+/// step): whether every run is read. Counted once every one is ([`NAMED_READ_BYTES`]).
+pub(crate) fn read_named_slice(
+  state: &mut ShardState,
+  work: &mut Increment,
+) -> Result<bool, Uncommitted> {
+  let slice = state.config.copy_slice_bytes().max(1);
+  let done = {
+    let store = state.vcs_stores.content().ok_or(Uncommitted::NotHeld)?;
+    let objects = crate::vcs_store::named_objects::PlaneObjects {
+      store,
+      kept_in: &state.store.content,
+    };
+    work
+      .read_step(&objects, slice)
+      .map_err(|_| Uncommitted::Unstored)?
+  };
+  if done {
+    let total = work
+      .named
+      .runs
+      .iter()
+      .fold(0u64, |total, run| total.saturating_add(run.len));
+    state.count(NAMED_READ_BYTES, total);
+  }
+  Ok(done)
+}
+
 /// Counter: the bytes of the texts a Subversion increment names (A-760) read from the content store into its runs'
 /// buffers before it is judged ([`read_named`]): once a byte of each text a landing builds. Format: a counter name in
 /// the status report.
@@ -921,7 +1206,13 @@ fn store_refused(refused: &slates_vcs::ContentRefused) -> Uncommitted {
 
 /// Gives back every text `storing` put whole and the one it was putting: a landing that ended, committed or refused.
 pub(crate) fn release_stored(state: &mut ShardState, storing: Storing) {
-  let Storing { current, put, .. } = storing;
+  let Storing {
+    current,
+    put,
+    pinned,
+    ..
+  } = storing;
+  crate::vcs_store::name_holds::unpin_texts(state, &pinned);
   release_texts(state, current.map(|(_, _, writing, _)| writing), &put);
 }
 
@@ -1099,9 +1390,9 @@ fn append_record(
 /// A revision the server made of a version a work submitted to `repository`'s green (A-664's Subversion objects,
 /// `crate::vcs_store::svn_made`), made while the repository's landing turn `turn` is held: its texts staged as an
 /// import's are ([`stage_texts`], the records keeping none in RAM), checked as an import's is, landed on the node's
-/// store, then committed by `commit` ([`MadeEntry::commit`]: an entry of the register naming it alone, then applied;
-/// [`landed_with`]): in the step that commits the version too (`crate::made_commit`), or alone after a version committed
-/// already (a bare dispatch's). What `commit` answered.
+/// store, then committed by `commit` ([`MadeEntry::guard`], then [`GuardedMade::commit`]: an entry of the register
+/// naming it alone, then applied; [`landed_with`]) in the step that commits the version too
+/// (`crate::made_commit::commit_guarded`). What `commit` answered.
 pub(crate) async fn land_made<T>(
   turn: landing::Turn,
   repository: RepositoryId,
@@ -1170,74 +1461,118 @@ pub(crate) struct MadeEntry {
 }
 
 impl MadeEntry {
-  /// Commits the entry naming the landed changeset ([`commit_made`]): the revision's number.
-  pub(crate) fn commit(self, state: &mut ShardState) -> Result<u64, Uncommitted> {
-    commit_made(state, self.repository, self.reference, self.prepared)
-  }
-}
-
-/// [`land_made`]'s commit: where the records are as its check found them, the reference admitted and the revision's
-/// growth charged, the entry appended as its repository's owner, then the records applied; an apply refused once the
-/// entry recorded it is counted and the records are made again from the store.
-fn commit_made(
-  state: &mut ShardState,
-  repository: RepositoryId,
-  reference: Vec<u8>,
-  prepared: Prepared,
-) -> Result<u64, Uncommitted> {
-  if stamp(state, repository) != prepared.stamp {
-    state.count(DIVERGED, 1);
-    return Err(Uncommitted::Diverged);
-  }
-  let owner = state
-    .db
-    .partition()
-    .repositories()
-    .repository(repository)
-    .map(|record| record.owner.clone())
-    .ok_or(Uncommitted::NotHeld)?;
-  if !crate::vcs_store::lend_svn(state, repository, prepared.brought) {
-    return Err(Uncommitted::NotHeld);
-  }
-  let made = append_made(state, (&owner, repository), (prepared.checked, reference));
-  crate::vcs_store::settle_svn(state, repository);
-  made
-}
-
-/// [`commit_made`]'s entry and apply.
-fn append_made(
-  state: &mut ShardState,
-  (owner, repository): (&Principal, RepositoryId),
-  (checked, reference): (Checked, Vec<u8>),
-) -> Result<u64, Uncommitted> {
-  crate::vcs_store::admit_objects(state, reference.len())
-    .map_err(|available| Uncommitted::Budget { available })?;
-  let growth = grown(&checked);
-  crate::vcs_store::reserve_svn(state, repository, growth)
-    .map_err(|available| Uncommitted::Budget { available })?;
-  let parts = EntryParts {
-    objects: reference,
-    ..EntryParts::default()
-  };
-  match RepositoryLogs::append(state, owner, repository, Vec::new(), parts) {
-    Ok(appended) if appended.recorded => {}
-    Ok(_) => {
-      crate::vcs_store::unreserve_svn(state, repository, growth);
+  /// The guard of the entry's commit (main's ruling of 2026-11-23 20:51, guard-then-apply; `crate::made_commit`'s
+  /// [`commit_guarded`](crate::made_commit::commit_guarded)): everything the entry's commit can refuse, judged before
+  /// anything of the accept applies: the records as the check found them and held here, the reference within what the
+  /// store admits, the register's entry judged as its append judges it, and the records' growth reserved last, so a
+  /// refusal holds nothing. What [`GuardedMade::commit`] appends then cannot be refused.
+  pub(crate) fn guard(self, state: &mut ShardState) -> Result<GuardedMade, Uncommitted> {
+    #[cfg(test)]
+    if REFUSE_MADE_ENTRY.with(|refuse| refuse.replace(false)) {
+      return Err(Uncommitted::Budget { available: 0 });
+    }
+    let MadeEntry {
+      repository,
+      reference,
+      prepared,
+    } = self;
+    if stamp(state, repository) != prepared.stamp {
       state.count(DIVERGED, 1);
       return Err(Uncommitted::Diverged);
     }
-    Err(refused) => {
-      crate::vcs_store::unreserve_svn(state, repository, growth);
-      return Err(Uncommitted::Append(refused));
+    let owner = state
+      .db
+      .partition()
+      .repositories()
+      .repository(repository)
+      .map(|record| record.owner.clone())
+      .ok_or(Uncommitted::NotHeld)?;
+    if state.vcs_stores.subversion_records(repository).is_none() {
+      return Err(Uncommitted::NotHeld);
     }
+    crate::vcs_store::admit_objects(state, reference.len())
+      .map_err(|available| Uncommitted::Budget { available })?;
+    let parts = EntryParts {
+      objects: reference,
+      ..EntryParts::default()
+    };
+    super::push::check_entry(state, repository, &parts).map_err(Uncommitted::Append)?;
+    let growth = grown(&prepared.checked);
+    crate::vcs_store::reserve_svn(state, repository, growth)
+      .map_err(|available| Uncommitted::Budget { available })?;
+    Ok(GuardedMade {
+      repository,
+      owner,
+      parts,
+      prepared,
+      growth,
+    })
   }
-  let revision = checked.revision();
-  let applied = apply_holding(state, repository, checked);
-  if applied != Some(Ok(revision)) {
-    state.count(APPLY_REFUSED, 1);
-    crate::vcs_store::rebuild(state, repository);
+}
+
+#[cfg(test)]
+thread_local! {
+  /// A test's budget that refuses the next made revision's records growth: [`MadeEntry::guard`] answers `Budget`, as a
+  /// full shard does.
+  pub(crate) static REFUSE_MADE_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A made revision's register entry its guard passed ([`MadeEntry::guard`]): the records' growth reserved, the entry
+/// judged. Committed ([`GuardedMade::commit`]) or given back ([`GuardedMade::give_back`]) in the step that guarded it.
+pub(crate) struct GuardedMade {
+  /// The repository.
+  repository: RepositoryId,
+  /// Its owner, whose entry it is.
+  owner: Principal,
+  /// The entry's parts: the reference naming the landed changeset's sequence.
+  parts: EntryParts,
+  /// The revision, checked.
+  prepared: Prepared,
+  /// The records' growth, reserved.
+  growth: u64,
+}
+
+/// Counter: a made revision's entry its guard passed and its append refused all the same, in the same step: zero in
+/// every correct use, as the guard judged it as the append does (`push::check_entry`). The records are made again from
+/// the store. Format: a counter name in the status report.
+pub(crate) const MADE_ENTRY_REFUSED: &str = "vcs.svn.made_entry_refused";
+
+impl GuardedMade {
+  /// Appends the entry as its repository's owner and applies the records, lent what the revision brings: the
+  /// revision's number. Its guard judged everything the append can refuse, in this step; an append refused all the same
+  /// is counted [`MADE_ENTRY_REFUSED`], its reservation given back and the records made again from the store.
+  pub(crate) fn commit(self, state: &mut ShardState) -> u64 {
+    let GuardedMade {
+      repository,
+      owner,
+      parts,
+      prepared,
+      growth,
+    } = self;
+    let revision = prepared.checked.revision();
+    let _ = crate::vcs_store::lend_svn(state, repository, prepared.brought);
+    match RepositoryLogs::append(state, &owner, repository, Vec::new(), parts) {
+      Ok(appended) if appended.recorded => {
+        let applied = apply_holding(state, repository, prepared.checked);
+        if applied != Some(Ok(revision)) {
+          state.count(APPLY_REFUSED, 1);
+          crate::vcs_store::rebuild(state, repository);
+        }
+      }
+      Ok(_) | Err(_) => {
+        crate::vcs_store::unreserve_svn(state, repository, growth);
+        state.count(MADE_ENTRY_REFUSED, 1);
+        crate::vcs_store::rebuild(state, repository);
+      }
+    }
+    crate::vcs_store::settle_svn(state, repository);
+    revision
   }
-  Ok(revision)
+
+  /// Gives back what the guard reserved, its accept refused after it (`made_commit::commit_guarded`).
+  pub(crate) fn give_back(self, state: &mut ShardState) {
+    crate::vcs_store::unreserve_svn(state, self.repository, self.growth);
+  }
 }
 
 /// Applies `checked` to repository `repository`'s records and follows it in the green's held table (S4 c1,
@@ -1395,16 +1730,43 @@ fn land(
 /// records), and svn's reads are the records', so only a live reader's version (a work's base, a pinned attachment, a
 /// mount) is kept. Before, it folded only past its retention budget, so git-2000's import kept 440 MB of versions.
 pub(crate) fn fold_to_readers(state: &mut ShardState, green: DbVolumeId) {
+  fold_to_readers_begin(state, green);
+  fold_to_readers_some(state, green, u64::MAX);
+}
+
+/// [`fold_to_readers`] begun (A-920 11a): the green's fold to the oldest version a live reader can name begun
+/// (`slates_merge::engine::Green::fold_begin`), to be taken a unit at a time ([`fold_to_readers_some`]).
+pub(crate) fn fold_to_readers_begin(state: &mut ShardState, green: DbVolumeId) {
   let floor = crate::merge_service::reachable_floor(state, green);
-  let folded = state
+  if let Some(mut engine) = state.greens.get_mut(&green) {
+    engine.fold_begin(floor);
+  }
+}
+
+/// One step of the fold [`fold_to_readers_begin`] began, counted ([`FOLD_STEPS`]), its units taken until the shard's
+/// clock passes `deadline_ns`, a unit at least (A-920 11a: whole, 7.5-23.4 ms of a landing's tail step at 9,001
+/// paths, debug). Once it ends, the bytes it released are counted and the green's retention settled. Whether it ended.
+pub(crate) fn fold_to_readers_some(
+  state: &mut ShardState,
+  green: DbVolumeId,
+  deadline_ns: u64,
+) -> bool {
+  state.count(FOLD_STEPS, 1);
+  let stepped = state
     .greens
     .get_mut(&green)
-    .map_or(0, |mut engine| engine.fold_history_before(floor));
+    .map(|mut engine| engine.fold_some(&mut || slates_rt::futures::now_ns() >= deadline_ns));
+  let folded = match stepped {
+    Some(None) => return false,
+    Some(Some(folded)) => folded,
+    None => 0,
+  };
   if folded > 0 {
     state.count(FOLDED_BYTES, u64::try_from(folded).unwrap_or(u64::MAX));
   }
   // A charge the budget cannot take leaves the fold, which only releases, and is charged again at the next settle.
   let _ = crate::merge_service::settle_green_retention(state, green);
+  true
 }
 
 /// The records once the entry recorded the revision: applied, as the check made certain; the answer `commit-info`
@@ -1520,6 +1882,23 @@ pub(crate) struct Stood {
   props: bool,
 }
 
+/// A deleted directory's tree being noted gone a path a unit ([`Building::remove_begin`], A-920 9b).
+#[derive(Debug, Default)]
+struct Removing {
+  /// The walk of the nodes beneath the place the directory stood, as the green holds them, a node a unit (A-920: listed
+  /// and sorted whole in the row's unit, 2.2 ms for 9,000, debug; [`slates_merge::engine::Green::beneath_cursor`]).
+  beneath: slates_merge::engine::BeneathCursor,
+  /// The green path of the place it stood.
+  from: String,
+  /// The green path of the directory.
+  to: String,
+}
+
+/// Gauge: the most gone paths one unit of an increment's build noted or made ops of (A-920 9b), the shard's largest
+/// so far: one where a deleted tree is noted and removed a path a unit, its every path where a row or the build's end
+/// took them in one. Format: a counter name in the daemon's status report, its largest value.
+pub(crate) const BUILD_MOST_GONE_A_UNIT: &str = "repository.svn_commit.build_most_gone_a_unit";
+
 /// The increment under construction (module docs), as the deriver lays one out: paths interned, bytes in the post-state
 /// by offset, every operation node-exclusive.
 struct Building<'b> {
@@ -1527,10 +1906,10 @@ struct Building<'b> {
   records: &'b Repository,
   /// The repository's green, at the same head.
   engine: &'b Green,
-  /// The revision, checked.
+  /// The revision, checked: its rows sorted by path ([`before`] searches them).
   checked: &'b Checked,
-  /// Its rows, by path.
-  rows: BTreeMap<&'b str, &'b ChangedPath>,
+  /// The next row to build.
+  at: usize,
   /// The document.
   doc: OpsDoc,
   /// The post-state's inline bytes: the property lists' identities, and a text the revision or the records hold
@@ -1551,25 +1930,121 @@ struct Building<'b> {
   plans: restore::CopyPlans,
   /// The green paths a copy from an older revision sets back, merged with the rows that change them, made at the end.
   restores: BTreeMap<String, restore::Restore>,
+  /// A deleted directory's tree being noted gone a path a unit (A-920 9b), where a step ended part-way through it.
+  removing: Option<Removing>,
+  /// The most gone paths one unit of the build noted or made ops of ([`BUILD_MOST_GONE_A_UNIT`]).
+  most_gone: u64,
+  /// The most nodes one unit of the build listed whole beneath a removed directory ([`BUILD_MOST_LISTED_A_UNIT`]).
+  most_listed: u64,
 }
 
+/// A build's own state between its steps ([`Building::detach`]), without the records, the engine or the checked
+/// revision it borrows, which each step lends it again ([`Building::attach`]).
+#[derive(Default)]
+pub(super) struct BuildState {
+  /// The next row to build.
+  at: usize,
+  /// The document.
+  doc: OpsDoc,
+  /// The post-state's inline bytes.
+  post: Vec<u8>,
+  /// The texts the increment names rather than carries.
+  runs: Vec<slates_merge::named::NamedRun>,
+  /// The named runs' bytes so far.
+  runs_len: u64,
+  /// The ops whose sources lie in the named runs.
+  run_ops: Vec<usize>,
+  /// The green paths the revision removes, unless a later row makes them again.
+  gone: BTreeMap<String, Stood>,
+  /// The restores of the revision's copies, by their rows' paths.
+  plans: restore::CopyPlans,
+  /// The green paths a copy from an older revision sets back.
+  restores: BTreeMap<String, restore::Restore>,
+  /// A deleted directory's tree being noted gone.
+  removing: Option<Removing>,
+  /// The most gone paths one unit noted or made ops of.
+  most_gone: u64,
+  /// The most nodes one unit listed whole beneath a removed directory.
+  most_listed: u64,
+}
+
+impl BuildState {
+  /// The most gone paths one unit of the build noted or made ops of so far ([`BUILD_MOST_GONE_A_UNIT`]).
+  pub(super) fn most_gone(&self) -> u64 {
+    self.most_gone
+  }
+
+  /// The most nodes one unit of the build listed whole beneath a removed directory so far
+  /// ([`BUILD_MOST_LISTED_A_UNIT`]).
+  pub(super) fn most_listed(&self) -> u64 {
+    self.most_listed
+  }
+}
+
+/// Gauge: the most nodes one unit of an increment's build listed whole beneath a directory the revision removes (A-920):
+/// none where a deleted tree is walked a node a unit ([`Removing`]), its every node where a unit listed them (2.2 ms for
+/// 9,000, debug); a replacement's tree is listed whole still ([`Building::remove`]). Format: a counter name in the
+/// daemon's status report, its largest value.
+pub(crate) const BUILD_MOST_LISTED_A_UNIT: &str = "repository.svn_commit.build_most_listed_a_unit";
+
+/// [`Building::listed_beneath`]'s listing: the green paths of the place a path stood before the revision and of the
+/// path itself, and every node the green holds beneath the first, with whether it is a directory.
+type Listing = (String, String, Vec<(String, bool)>);
+
 impl<'b> Building<'b> {
+  /// The build so far, its borrows let go, to be taken up again by [`Building::attach`].
+  fn detach(self) -> BuildState {
+    BuildState {
+      at: self.at,
+      doc: self.doc,
+      post: self.post,
+      runs: self.runs,
+      runs_len: self.runs_len,
+      run_ops: self.run_ops,
+      gone: self.gone,
+      plans: self.plans,
+      restores: self.restores,
+      removing: self.removing,
+      most_gone: self.most_gone,
+      most_listed: self.most_listed,
+    }
+  }
+
+  /// The build [`Building::detach`] let go, over the records, the engine and the checked revision it began on.
+  fn attach(
+    (records, engine, checked): (&'b Repository, &'b Green, &'b Checked),
+    state: BuildState,
+  ) -> Self {
+    Self {
+      records,
+      engine,
+      checked,
+      at: state.at,
+      doc: state.doc,
+      post: state.post,
+      runs: state.runs,
+      runs_len: state.runs_len,
+      run_ops: state.run_ops,
+      gone: state.gone,
+      plans: state.plans,
+      restores: state.restores,
+      removing: state.removing,
+      most_gone: state.most_gone,
+      most_listed: state.most_listed,
+    }
+  }
+
   /// An empty increment for `checked` over `records` and `engine`.
   fn new(
     records: &'b Repository,
     engine: &'b Green,
     (checked, plans): (&'b Checked, restore::CopyPlans),
   ) -> Self {
-    let rows = checked
-      .changes()
-      .iter()
-      .map(|row| (row.path.as_str(), row))
-      .collect();
     Self {
       records,
       engine,
       checked,
-      rows,
+      at: 0,
       doc: OpsDoc::default(),
       post: Vec::new(),
       runs: Vec::new(),
@@ -1578,16 +2053,71 @@ impl<'b> Building<'b> {
       gone: BTreeMap::new(),
       plans,
       restores: BTreeMap::new(),
+      removing: None,
+      most_gone: 0,
+      most_listed: 0,
     }
   }
 
-  /// The increment, based at `head` and identified by `id`: every row in path order, then what the revision removes.
-  fn build(mut self, head: u64, id: [u8; 32]) -> Result<Increment, Uncommitted> {
-    let checked = self.checked;
-    // The post-state holds each text the rows set that is not named (`Building::insert`): sized once at their length,
-    // so no append grows it (P7 finding (2): grown a text at a time it doubled). A copy's restored texts may still grow
-    // it past them.
-    let texts = checked
+  /// The increment, based at `head` and identified by `id`: every row in path order, then what the revision removes;
+  /// its document in canonical order.
+  fn build(self, head: u64, id: [u8; 32]) -> Result<Increment, Uncommitted> {
+    let mut increment = self.build_unordered(head, id)?;
+    increment.doc.canonicalize();
+    Ok(increment)
+  }
+
+  /// [`Building::build`] but for its document's canonical order, which its caller gives it, a slice at a time where
+  /// it is an import's (A-920 piece 4a, `staging::canonical_in`): nothing of the increment but its document's order
+  /// depends on it.
+  pub(super) fn build_unordered(
+    mut self,
+    head: u64,
+    id: [u8; 32],
+  ) -> Result<Increment, Uncommitted> {
+    self.sized()?;
+    self.rows_some(&mut || false)?;
+    self.finish(head, id)
+  }
+
+  /// Begins building `checked`'s increment a slice at a time (A-920 piece 4c, [`Building::step`]): the post-state
+  /// sized, no row built yet.
+  pub(super) fn begin(
+    records: &'b Repository,
+    engine: &'b Green,
+    (checked, plans): (&'b Checked, restore::CopyPlans),
+  ) -> Result<BuildState, Uncommitted> {
+    let mut building = Building::new(records, engine, (checked, plans));
+    building.sized()?;
+    Ok(building.detach())
+  }
+
+  /// One step of the build `state` holds ([`Building::begin`]), over the records, the engine and the checked revision
+  /// it began on, unchanged since: its rows built a row a unit until `spent`, a row at least; once every row is, what
+  /// the revision removes and restores, and the increment based at `head`, identified by `id`.
+  pub(super) fn step(
+    (records, engine, checked): (&'b Repository, &'b Green, &'b Checked),
+    state: &mut BuildState,
+    spent: &mut dyn FnMut() -> bool,
+    (head, id): (u64, [u8; 32]),
+  ) -> Result<Option<Increment>, Uncommitted> {
+    // The state stays where its owner keeps it between steps, taken up for this one and put back where rows remain.
+    let mut building = Building::attach((records, engine, checked), core::mem::take(state));
+    if !building.rows_some(spent)? || !building.ends_some(spent)? {
+      *state = building.detach();
+      return Ok(None);
+    }
+    state.most_gone = building.most_gone;
+    state.most_listed = building.most_listed;
+    building.finish(head, id).map(Some)
+  }
+
+  /// The post-state sized once at the length of every text the rows set that is not named (`Building::insert`), so no
+  /// append grows it (P7 finding (2): grown a text at a time it doubled). A copy's restored texts may still grow it
+  /// past them.
+  fn sized(&mut self) -> Result<(), Uncommitted> {
+    let texts = self
+      .checked
       .changes()
       .iter()
       .filter_map(|row| row.text)
@@ -1601,21 +2131,84 @@ impl<'b> Building<'b> {
     self
       .post
       .try_reserve_exact(texts)
-      .map_err(|_| Uncommitted::Budget { available: 0 })?;
-    for row in checked.changes() {
-      self.row(row)?;
+      .map_err(|_| Uncommitted::Budget { available: 0 })
+  }
+
+  /// The rows from the next built in path order, a row a unit until `spent`, a row at least: whether every one is. A
+  /// deleted directory's row notes its tree gone a path a unit after it (A-920 9b), and ends once the last is.
+  fn rows_some(&mut self, spent: &mut dyn FnMut() -> bool) -> Result<bool, Uncommitted> {
+    let checked = self.checked;
+    loop {
+      let gone = self.gone.len();
+      if self.removing.is_some() {
+        self.gone_beneath_one()?;
+      } else {
+        let Some(row) = checked.changes().get(self.at) else {
+          return Ok(true);
+        };
+        self.row(row)?;
+      }
+      self.noted(gone);
+      if self.removing.is_none() {
+        self.at = self.at.saturating_add(1);
+      }
+      if (self.at < checked.changes().len() || self.removing.is_some()) && spent() {
+        return Ok(false);
+      }
     }
-    for (path, restore) in core::mem::take(&mut self.restores) {
+  }
+
+  /// The paths a copy from an older revision sets back made (`restore`), then each path the revision removes made an
+  /// op, each a unit until `spent` (A-920 9b: every one in one unit, 6.6 ms for a deleted tree of 9,001 paths, debug):
+  /// whether every one is.
+  fn ends_some(&mut self, spent: &mut dyn FnMut() -> bool) -> Result<bool, Uncommitted> {
+    while let Some((path, restore)) = self.restores.pop_first() {
+      let gone = self.gone.len();
       self.restored(&path, restore)?;
+      self.noted(gone);
+      if spent() {
+        return Ok(false);
+      }
     }
-    for (path, stood) in core::mem::take(&mut self.gone) {
+    while let Some((path, stood)) = self.gone.pop_first() {
       let kind = if stood.directory {
         OpKind::Rmdir
       } else {
         OpKind::Unlink
       };
       self.op(kind, &path);
+      self.most_gone = self.most_gone.max(1);
+      if spent() {
+        return Ok(false);
+      }
     }
+    Ok(true)
+  }
+
+  /// The gone paths a unit noted, from `before` of them: the most a unit has, kept ([`BUILD_MOST_GONE_A_UNIT`]).
+  fn noted(&mut self, before: usize) {
+    let moved = u64::try_from(self.gone.len().abs_diff(before)).unwrap_or(u64::MAX);
+    self.most_gone = self.most_gone.max(moved);
+  }
+
+  /// One path of the deleted tree [`Building::removing`] holds noted gone; the tree done once its last is.
+  fn gone_beneath_one(&mut self) -> Result<(), Uncommitted> {
+    let Some(mut removing) = self.removing.take() else {
+      return Ok(());
+    };
+    if let Some((found, directory)) = self.engine.beneath_next(&mut removing.beneath) {
+      let (place, stood) =
+        self.stood_beneath((&found, directory), (&removing.from, &removing.to))?;
+      self.gone.insert(place, stood);
+      self.removing = Some(removing);
+    }
+    Ok(())
+  }
+
+  /// The build's end once every row is built: what the revision restores and removes, each op sourced from a named run
+  /// moved past the inline bytes, and the increment based at `head`, identified by `id`.
+  fn finish(mut self, head: u64, id: [u8; 32]) -> Result<Increment, Uncommitted> {
+    self.ends_some(&mut || false)?;
     // A named run's bytes follow the inline ones in the post-state's one address space (`slates_merge::named`), so each
     // op sourced from a run is moved past them now that their length is known.
     let inline = u64::try_from(self.post.len()).map_err(|_| corrupt())?;
@@ -1624,7 +2217,6 @@ impl<'b> Building<'b> {
       let op = doc.ops.get_mut(*at).ok_or_else(corrupt)?;
       op.src = op.src.checked_add(inline).ok_or_else(corrupt)?;
     }
-    doc.canonicalize();
     let mut increment = Increment {
       id,
       base: head,
@@ -1651,7 +2243,7 @@ impl<'b> Building<'b> {
       return self.over_restore(row, restore);
     }
     match (row.action, &row.copy_from) {
-      (Action::Delete, _) => self.remove(row, true),
+      (Action::Delete, _) => self.remove_begin(row),
       (Action::Add | Action::Replace, Some(source)) => self.copy(row, source),
       (Action::Replace, None) => self.replace(row),
       (Action::Add, None) => self.add(row),
@@ -1676,7 +2268,7 @@ impl<'b> Building<'b> {
   /// Where the node at `path` stood before the revision changed it (`slates_svn::migration::before`): its path and
   /// revision, none where nothing stood.
   fn place_before(&self, path: &str) -> Option<(String, u64)> {
-    match before(&self.rows, path) {
+    match before(self.checked.changes(), path) {
       Before::Head => Some((path.to_owned(), self.records.youngest())),
       Before::Copied { path, revision } => Some((path, revision)),
       Before::Absent => None,
@@ -1703,10 +2295,47 @@ impl<'b> Building<'b> {
     Ok(())
   }
 
+  /// A node a deletion removes, noted gone (A-920 9b): what stands beneath a directory listed now and noted gone a path
+  /// a unit after it ([`Building::gone_beneath_one`]), never the tree in the row's one unit (13.7 ms for 9,001 paths,
+  /// debug). [`Building::remove`] for a replacement, which remakes the node in the same row, notes the tree whole.
+  fn remove_begin(&mut self, row: &ChangedPath) -> Result<(), Uncommitted> {
+    let stood = self.node_before(&row.path)?;
+    self.gone.insert(green_path(&row.path).to_owned(), stood);
+    if stood.directory {
+      let (from, to) = self.places_beneath(&row.path)?;
+      self.removing = Some(Removing {
+        beneath: self.engine.beneath_cursor(&from),
+        from,
+        to,
+      });
+    }
+    Ok(())
+  }
+
   /// Every node beneath the directory at `path` as the green holds it before the revision, at its green path: beneath
   /// the path at the head, or beneath a copy's source when the copy is of the head; a copy of an older revision is not
   /// listed (module docs, "Not declared yet").
-  fn tree_beneath(&self, path: &str) -> Result<Vec<(String, Stood)>, Uncommitted> {
+  fn tree_beneath(&mut self, path: &str) -> Result<Vec<(String, Stood)>, Uncommitted> {
+    let (from, to, beneath) = self.listed_beneath(path)?;
+    beneath
+      .iter()
+      .map(|(found, directory)| self.stood_beneath((found, *directory), (&from, &to)))
+      .collect()
+  }
+
+  /// [`Building::tree_beneath`]'s listing: the green paths of the place `path` stood before the revision (`from`) and of
+  /// `path` itself (`to`), and every node the green holds beneath `from`, with whether it is a directory.
+  fn listed_beneath(&mut self, path: &str) -> Result<Listing, Uncommitted> {
+    let (from, to) = self.places_beneath(path)?;
+    let beneath = self.engine.beneath(&from);
+    let listed = u64::try_from(beneath.len()).unwrap_or(u64::MAX);
+    self.most_listed = self.most_listed.max(listed);
+    Ok((from, to, beneath))
+  }
+
+  /// The green paths of the place `path` stood before the revision (`from`) and of `path` itself (`to`), for a walk of
+  /// what stood beneath it; `Unsupported` where it stood at another revision than the head.
+  fn places_beneath(&self, path: &str) -> Result<(String, String), Uncommitted> {
     let (source, revision) = self.place_before(path).ok_or_else(corrupt)?;
     // The head in the records' numbering: the green's head, or an import batch's whose scratch member counts its own
     // versions from 0 (C2 stage C).
@@ -1715,23 +2344,24 @@ impl<'b> Building<'b> {
         path: path.to_owned(),
       });
     }
-    let (from, to) = (green_path(&source), green_path(path));
-    self
-      .engine
-      .beneath(from)
-      .into_iter()
-      .map(|(found, directory)| {
-        let len = self.engine.content(&found).map_or(0, |bytes| bytes.len());
-        let stood = Stood {
-          directory,
-          len,
-          props: self.engine.xattr(&found, PROPS).is_some(),
-        };
-        moved(&found, from, to)
-          .map(|place| (place, stood))
-          .ok_or_else(corrupt)
-      })
-      .collect()
+    Ok((green_path(&source).to_owned(), green_path(path).to_owned()))
+  }
+
+  /// The node `found` beneath `from`, a directory or not, as it stood, at its place beneath `to`.
+  fn stood_beneath(
+    &self,
+    (found, directory): (&str, bool),
+    (from, to): (&str, &str),
+  ) -> Result<(String, Stood), Uncommitted> {
+    let len = self.engine.content(found).map_or(0, |bytes| bytes.len());
+    let stood = Stood {
+      directory,
+      len,
+      props: self.engine.xattr(found, PROPS).is_some(),
+    };
+    moved(found, from, to)
+      .map(|place| (place, stood))
+      .ok_or_else(corrupt)
   }
 
   /// An addition or a replacement by copy: the source's tree at its revision copied by reference, with `REPLACE` where

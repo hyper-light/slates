@@ -242,7 +242,11 @@ pub(crate) fn start(prefix: &[String], options: &ProcessOptions) -> Result<Start
   let store = options
     .vcs_store
     .as_deref()
-    .map(|dir| start_store(std::path::Path::new(dir), &config))
+    .map(|dir| {
+      // The owner spins at most a wake's measured cost before it parks (goal 93, main's ruling of 2026-11-25).
+      let spin_cap_ns = profile.derived().spin_before_park_ns.get();
+      start_store(std::path::Path::new(dir), &config, spin_cap_ns)
+    })
     .transpose()?;
   config.vcs_view_root = store.as_ref().map(|(_, views)| *views);
   let store = store.map(|(owner, _)| owner);
@@ -252,13 +256,8 @@ pub(crate) fn start(prefix: &[String], options: &ProcessOptions) -> Result<Start
   }
   let daemon = Daemon::start_with_fleet(&profile, config, source, transport)
     .map_err(|e| failed("start", e))?;
-  // The start, recovery included, is done: an exit from here on is a daemon that recovered, which the anchor's restart
-  // bound does not count (`slates_anchor::layout::SUP_SERVING`).
-  if let Ok(supervision) = daemon.segment().supervision() {
-    supervision.mark_serving(slates_vfs::clock::Clock::monotonic_ns(
-      &mut slates_vfs::clock::HostClock::new(),
-    ));
-  }
+  // The daemon marks itself serving once every shard's start has ended (`slates_server`'s control loop, A-311), not
+  // here: `Daemon::start` returns while the shards' starts, their recoveries included, still run.
   // Where the edge serves, before the line that says the daemon serves, so whoever reads the one has read the other (a
   // port 0 asked for is the system's pick). An edge asked for that did not start was logged with its reason by the
   // daemon, which serves everything else.
@@ -310,10 +309,12 @@ pub(crate) fn start(prefix: &[String], options: &ProcessOptions) -> Result<Start
 }
 
 /// Opens the node's version-control store in `dir` under the standing grant the operator gave by naming it (`--vcs-store
-/// DIR`; A-767 item 7, R10's CLI surface), sized from this daemon's own derivations, and starts its owner thread.
+/// DIR`; A-767 item 7, R10's CLI surface), sized from this daemon's own derivations, and starts its owner thread, which
+/// spins at most `spin_cap_ns` waiting for work before it parks.
 fn start_store(
   dir: &std::path::Path,
   config: &DaemonConfig,
+  spin_cap_ns: u64,
 ) -> Result<
   (
     slates_store::owner::StoreOwner,
@@ -353,8 +354,13 @@ fn start_store(
     .vcs_connections_per_shard()
     .get()
     .saturating_mul(shards);
-  let owner = slates_store::owner::StoreOwner::start_with_waiters(root, sizing, waiting, waiters)
-    .map_err(|e| failed("vcs store", e))?;
+  let owner = slates_store::owner::StoreOwner::start_with_waiters(
+    root,
+    sizing,
+    (waiting, spin_cap_ns),
+    waiters,
+  )
+  .map_err(|e| failed("vcs store", e))?;
   Ok((owner, views))
 }
 
@@ -413,7 +419,7 @@ mod store_sizing_tests {
       profile.facts.memory.limit = None;
       let config = super::DaemonConfig::derive(&profile, "sizing", Some(2));
       let dir = store_directory(name);
-      let (owner, _views) = super::start_store(&dir, &config).unwrap();
+      let (owner, _views) = super::start_store(&dir, &config, 0).unwrap();
       let handle = owner.handle();
       let runtime = slates_rt::runtime::LocalRuntime::new(&config.runtime).unwrap();
       let landed = runtime

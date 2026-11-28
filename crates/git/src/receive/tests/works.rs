@@ -177,6 +177,8 @@ struct Logs {
   /// Each create's owed push built as its green's materialization builds it (P2: the same builder over the same objects
   /// the eager create read), in the order appended.
   materialized: Vec<Increment>,
+  /// The works the verdicts built in one call, with no prepared build to take (`Works::one_call_builds`).
+  one_call: u64,
 }
 
 impl Logs {
@@ -264,7 +266,9 @@ fn pushed(served: &mut Served, bytes: &[u8], logs: &mut Logs) -> Received {
   let mut works = Works::new(&read, &indexed, &objects, logs, NAME, ROOM);
   let mut answer = Vec::new();
   let received = session.answer(&mut works, &mut answer, &mut unbounded());
+  let one_call = works.one_call_builds();
   drop(works);
+  logs.one_call += one_call;
   // A create's green owes its push (P2): built here as its first reader's materialization builds it, over the same
   // objects, against the green it is made at or an empty one.
   let empty = Green::new();
@@ -375,6 +379,9 @@ fn an_update_is_its_branchs_next_work_appended_at_the_position_read() {
     "{verdict:?}"
   );
   assert_holds(&served.green, b"two\n", next);
+  // B6's counter is no vacuous 0: `Works` over memory prepares nothing, so its update was built in one call (the
+  // server's push tests hold it at 0, every verdict taking the build its `ready` prepared).
+  assert_eq!(logs.one_call, 1, "the update built in one call");
 }
 
 /// A-620 part 2 (§4.17.1 item 1: "A value that no version of the green ever held ... is answered as
@@ -666,11 +673,12 @@ fn deleting_a_tag_of_a_let_go_tag_waits_for_its_window_and_reaches_its_green() {
       self.last_away.get()
     }
   }
-  struct TrackingGreens {
+  struct TrackingGreens<'a> {
     green: Green,
+    repo: &'a AwayRepo,
     read_hits: Cell<usize>,
   }
-  impl Greens for TrackingGreens {
+  impl Greens for TrackingGreens<'_> {
     fn read<T>(&self, name: &[u8], with: impl FnOnce(GreenRead<'_>) -> T) -> Option<T> {
       self.read_hits.set(self.read_hits.get() + 1);
       (name == b"refs/tags/outer").then(|| {
@@ -681,8 +689,26 @@ fn deleting_a_tag_of_a_let_go_tag_waits_for_its_window_and_reaches_its_green() {
         })
       })
     }
-    fn version_of(&self, _green: u64, _head: &ObjectId) -> Option<Version> {
-      None
+    fn version_of(&self, _green: u64, head: &ObjectId) -> Option<Version> {
+      let mut target = *head;
+      loop {
+        let (kind, bytes) = self.repo.object(&target)?;
+        if kind != Kind::Tag {
+          return Some(Version {
+            number: 0,
+            tree: target,
+          });
+        }
+        let tag = crate::objects::tag::Tag::parse(bytes, &mut unbounded()).ok()?;
+        target = tag.object(head.format())?;
+        if target == self.repo.inner_tag.0 {
+          continue;
+        }
+        return Some(Version {
+          number: 0,
+          tree: target,
+        });
+      }
     }
     fn base_of_create<T>(
       &self,
@@ -730,6 +756,7 @@ fn deleting_a_tag_of_a_let_go_tag_waits_for_its_window_and_reaches_its_green() {
   };
   let greens = TrackingGreens {
     green: Green::new(),
+    repo: &repo,
     read_hits: Cell::new(0),
   };
   let command = Command {

@@ -12,6 +12,15 @@
 //! `Missing` otherwise. An object that cannot be read is `Missing`, since what it names cannot be
 //! known.
 //!
+//! **A let-go window** (goal 93 item 2b; w-git's read sweep, precondition B1 of the landed let-go's lift, main's order
+//! of 2026-11-26). A pushed object's bytes may be read through a base in a window of a landed pack that is let go (a
+//! thin pack's REF_DELTA against the repository's object), and the read answers none with the window named
+//! ([`crate::unpack::Contents::content_away`]). The walk then stops its turn at that object, in either pass, so the
+//! push's driver brings the window back, and reads it again next turn; met again with nothing read between, the object
+//! is `Missing`, as one that cannot be read is ([`crate::away`]'s one rule). Before, such an object was `Missing` at
+//! once in the first pass, and in the second its edges were taken as none, which could leave a tip `Complete` over an
+//! object nothing holds.
+//!
 //! **Bounds** (A-719: a push's working set is the slice in flight, never its history). The first pass reads every
 //! pushed object once and judges its own edges out of the pack. When no object is incomplete, no tip can reach one, so
 //! every pushed tip is complete and the walk ends there, its one table a state an object: the common case, every push
@@ -27,6 +36,7 @@
 
 use super::{Pushed, Refusal, Repository, Request, reserve};
 use crate::Admission;
+use crate::away::WaitOnce;
 use crate::object_name::{Kind, ObjectFormat, ObjectId};
 use crate::objects::{self, ObjectRefused, commit::Commit, tag::Tag};
 use crate::store::hook_view::Quantum;
@@ -161,9 +171,8 @@ pub(crate) struct Walk {
   stack: Vec<Frame>,
   /// Where each object's propagation stands; empty unless the propagation runs.
   marks: Vec<Mark>,
-  /// Where the walk last stopped for a let-go window `(pass, node, offset)` so a failed bring-back
-  /// never spins indefinitely.
-  stopped: Option<(Pass, usize, u64)>,
+  /// The let-go window the walk last stopped at, kept across its turns ([`crate::away`]'s one rule).
+  wait: WaitOnce<u64>,
 }
 
 impl Walk {
@@ -189,7 +198,7 @@ impl Walk {
       at: 0,
       stack: Vec::new(),
       marks: Vec::new(),
-      stopped: None,
+      wait: WaitOnce::default(),
     })
   }
 
@@ -204,6 +213,7 @@ impl Walk {
     let Quantum { clock, ns } = quantum;
     let begun = clock.now_ns();
     while self.pass != Pass::Done {
+      // A unit that met a let-go window ends the turn, for the window to be brought back (the module docs).
       if self.unit((request, pushed, repository), admission)? == WalkStep::Away {
         return Ok(WalkStep::Away);
       }
@@ -218,7 +228,8 @@ impl Walk {
     })
   }
 
-  /// One unit of the walk: one object of the first pass, its end, or a frame of the propagation.
+  /// One unit of the walk: one object of the first pass, its end, or a frame of the propagation; `WalkStep::Away`
+  /// when stopped at an object whose read met a let-go window (the module docs).
   fn unit<R: Repository + ?Sized>(
     &mut self,
     (request, pushed, repository): (&Request, &Pushed<'_>, &R),
@@ -237,7 +248,8 @@ impl Walk {
     }
   }
 
-  /// The first pass's object: its own edges out of the pack judged.
+  /// The first pass's object: its own edges out of the pack judged; or, its read stopped at a let-go window to wait
+  /// for, nothing judged and `WalkStep::Away` (the module docs).
   fn judge<R: Repository + ?Sized>(
     &mut self,
     object: &Placed,
@@ -246,11 +258,11 @@ impl Walk {
     // Blobs name no edges, and an object whose collision-checked identity already lives in
     // `repository` is already complete (matching `connected()` and out-of-pack edge checks).
     if object.kind == Kind::Blob || repository.holds(&object.id) {
-      self.stopped = None;
+      self.wait.answered();
       self.at = self.at.saturating_add(1);
       return Ok(WalkStep::More);
     }
-    let (read, state) = if object.kind == Kind::Tree {
+    let judged = if object.kind == Kind::Tree {
       judge_tree(self.at, (request.format, pushed, repository))
     } else {
       let shallow = self.is_shallow(object);
@@ -259,15 +271,14 @@ impl Walk {
         (request.format, pushed, repository),
       )?
     };
-    if !read
-      && let Some(away) = pushed.away().or_else(|| repository.away())
-      && self.stopped != Some((Pass::States, self.at, away))
-    {
-      self.stopped = Some((Pass::States, self.at, away));
-      return Ok(WalkStep::Away);
-    }
-    self.stopped = None;
-    let state = if read { state } else { Connected::Missing };
+    let state = match judged {
+      Judge::State(state) => {
+        self.wait.answered();
+        state
+      }
+      Judge::Away(away) if self.wait.waits(Some(away)) => return Ok(WalkStep::Away),
+      Judge::Missing | Judge::Away(_) => Connected::Missing,
+    };
     self.incomplete |= state != Connected::Complete;
     if let Some(slot) = self.states.get_mut(self.at) {
       *slot = state;
@@ -302,7 +313,8 @@ impl Walk {
   }
 
   /// One unit of the propagation: the top frame handled; with none, the next command's pushed tip entered; with no
-  /// command left, the propagation done and its tables given back.
+  /// command left, the propagation done and its tables given back. `WalkStep::Away` when stopped at an object whose
+  /// read met a let-go window ([`Walk::enter`]).
   fn propagation_unit(
     &mut self,
     (request, pushed): (&Request, &Pushed<'_>),
@@ -356,7 +368,9 @@ impl Walk {
   }
 
   /// `node`, reached from the exit frame at `parent`: folded into it when already done; else opened, its exit frame
-  /// pushed and each child not yet done entered after it, a done child folded at once.
+  /// pushed and each child not yet done entered after it, a done child folded at once. An object whose read met a
+  /// let-go window to wait for is left as it was, its frame put back to be entered again, and `WalkStep::Away`
+  /// answered (the module docs); one that cannot be read otherwise is `Missing`.
   fn enter(
     &mut self,
     node: usize,
@@ -420,19 +434,19 @@ impl Walk {
         _ => {}
       }
     })?;
-    if !read
-      && let Some(away) = pushed.away()
-      && self.stopped != Some((Pass::Propagate, node, away))
-    {
+    if read {
+      self.wait.answered();
+    } else if self.wait.waits(pushed.away()) {
+      // Nothing was entered under it: its exit frame goes, and its own frame takes the place again.
       self.stack.truncate(exit);
       if let Some(mark) = self.marks.get_mut(node) {
         *mark = Mark::New;
       }
       self.push(Frame::Enter { node, parent }, admission)?;
-      self.stopped = Some((Pass::Propagate, node, away));
       return Ok(WalkStep::Away);
+    } else {
+      worst = Connected::Missing;
     }
-    self.stopped = None;
     if let Some(Frame::Exit { worst: folded, .. }) = self.stack.get_mut(exit) {
       *folded = (*folded).max(worst);
     }
@@ -489,48 +503,67 @@ fn grown(stack: &mut Vec<Frame>, admission: &mut Admission) -> Result<(), Refusa
   reserve(stack, more)
 }
 
+/// Outcome of judging one pushed object's direct edges in [`Walk::judge`].
+#[derive(Clone, Copy)]
+enum Judge {
+  /// Object and all its edges were judged.
+  State(Connected),
+  /// Object could not be read or parsed (not caused by a let-go window).
+  Missing,
+  /// Object or an edge lookup met a let-go pack window identified by its away token.
+  Away(u64),
+}
+
 /// Judges a pushed commit or tag at `at` by checking every outgoing edge's presence and expected
 /// [`Kind`] against `pushed` then `repository`.
 fn judge_object<R: Repository + ?Sized>(
   (at, object, shallow_commit): (usize, &Placed, bool),
   (format, pushed, repository): (ObjectFormat, &Pushed<'_>, &R),
-) -> Result<(bool, Connected), Refusal> {
+) -> Result<Judge, Refusal> {
   let mut state = Connected::Complete;
-  let mut repo_away = false;
+  let mut repo_away = None;
   let read = edges_of((at, object), (format, pushed), &mut |target, expected| {
-    if repo_away {
+    if repo_away.is_some() {
       return;
     }
     match judge_edge(target, expected, shallow_commit, pushed, repository) {
-      Some(edge_state) => state = state.max(edge_state),
-      None => repo_away = true,
+      Ok(edge_state) => state = state.max(edge_state),
+      Err(away) => repo_away = Some(away),
     }
   })?;
-  Ok((read && !repo_away, state))
+  if let Some(away) = repo_away {
+    return Ok(Judge::Away(away));
+  }
+  if !read {
+    return Ok(pushed.away().map_or(Judge::Missing, Judge::Away));
+  }
+  Ok(Judge::State(state))
 }
 
 /// Checks one outgoing edge `(target, expected)` against `pushed` then `repository`.
-/// Returns `None` when the lookup met a let-go pack window in `repository`.
+/// Returns `Err(away)` when the lookup met a let-go pack window in `repository`.
 fn judge_edge<R: Repository + ?Sized>(
   target: ObjectId,
   expected: Kind,
   shallow_commit: bool,
   pushed: &Pushed<'_>,
   repository: &R,
-) -> Option<Connected> {
+) -> Result<Connected, u64> {
   if let Some(pos) = pushed.position(&target) {
-    return Some(if pushed.kind_at(pos) == Some(expected) {
+    return Ok(if pushed.kind_at(pos) == Some(expected) {
       Connected::Complete
     } else {
       Connected::Missing
     });
   }
   match repository.kind(&target) {
-    Some(actual) if actual == expected => Some(Connected::Complete),
-    Some(_) => Some(Connected::Missing),
-    None if repository.away().is_some() => None,
-    None if expected == Kind::Commit && shallow_commit => Some(Connected::Shallow),
-    None => Some(Connected::Missing),
+    Some(actual) if actual == expected => Ok(Connected::Complete),
+    Some(_) => Ok(Connected::Missing),
+    None => match repository.away() {
+      Some(away) => Err(away),
+      None if expected == Kind::Commit && shallow_commit => Ok(Connected::Shallow),
+      None => Ok(Connected::Missing),
+    },
   }
 }
 
@@ -540,48 +573,51 @@ fn judge_edge<R: Repository + ?Sized>(
 fn judge_tree<R: Repository + ?Sized>(
   at: usize,
   (format, pushed, repository): (ObjectFormat, &Pushed<'_>, &R),
-) -> (bool, Connected) {
+) -> Judge {
   let Some(content) = pushed.content(at) else {
-    return (false, Connected::Missing);
+    return pushed.away().map_or(Judge::Missing, Judge::Away);
   };
   let mut state = Connected::Complete;
   for entry in crate::objects::tree::entries(&content, format) {
     let Ok(entry) = entry else {
-      return (false, Connected::Missing);
+      return Judge::Missing;
     };
     match judge_tree_entry(entry, format, pushed, repository) {
-      Some(entry_state) => state = state.max(entry_state),
-      None => return (false, Connected::Missing),
+      Ok(entry_state) => state = state.max(entry_state),
+      Err(away) => return away.map_or(Judge::Missing, Judge::Away),
     }
   }
-  (true, state)
+  Judge::State(state)
 }
 
 /// Checks one raw tree entry against `pushed` then `repository`, skipping gitlinks
-/// (`Kind::Commit`). Returns `None` on a malformed digest or a let-go window in `repository`.
+/// (`Kind::Commit`). Returns `Err(None)` on a malformed digest or `Err(Some(away))` on a let-go
+/// window in `repository`.
 fn judge_tree_entry<R: Repository + ?Sized>(
   entry: crate::objects::tree::Entry<'_>,
   format: ObjectFormat,
   pushed: &Pushed<'_>,
   repository: &R,
-) -> Option<Connected> {
+) -> Result<Connected, Option<u64>> {
   let expected = entry.kind();
   if expected == Kind::Commit {
-    return Some(Connected::Complete);
+    return Ok(Connected::Complete);
   }
   if let Some(pos) = pushed.position_raw(entry.id) {
-    return Some(if pushed.kind_at(pos) == Some(expected) {
+    return Ok(if pushed.kind_at(pos) == Some(expected) {
       Connected::Complete
     } else {
       Connected::Missing
     });
   }
-  let id = entry.object_id(format)?;
+  let id = entry.object_id(format).ok_or(None)?;
   match repository.kind(&id) {
-    Some(actual) if actual == expected => Some(Connected::Complete),
-    Some(_) => Some(Connected::Missing),
-    None if repository.away().is_some() => None,
-    None => Some(Connected::Missing),
+    Some(actual) if actual == expected => Ok(Connected::Complete),
+    Some(_) => Ok(Connected::Missing),
+    None => match repository.away() {
+      Some(away) => Err(Some(away)),
+      None => Ok(Connected::Missing),
+    },
   }
 }
 

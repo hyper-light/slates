@@ -1430,38 +1430,43 @@ impl HgIndex {
   /// revision's bytes. `None` where the index or the store does not hold it whole. The text handed out is its one
   /// allocation: a whole is read at its length, and a chain is rebuilt through the index's own buffers ([`TextBuffers`]).
   pub fn revision_text(&self, store: &ContentStore, log: Log<'_>, rev: u32) -> Option<Vec<u8>> {
+    self.revision_text_over(store, log, rev, &[])
+  }
+
+  /// [`HgIndex::revision_text`] where the texts of some revisions of `log` are `given` by node, each read in place of
+  /// its row's object (goal 93, C1 (1): a manifest's chain resting on one whose text was let go once landed, read back
+  /// from the node's changeset store): the chain is rebuilt from the nearest given text, its deltas above it applied.
+  pub fn revision_text_over(
+    &self,
+    store: &ContentStore,
+    log: Log<'_>,
+    rev: u32,
+    given: &[(Node, Vec<u8>)],
+  ) -> Option<Vec<u8>> {
+    let given_text = |node: &Node| {
+      given
+        .iter()
+        .find(|(given, _)| given == node)
+        .map(|(_, text)| text.as_slice())
+    };
     let row = self.revision(store, log, rev)?;
+    if let Some(text) = given_text(&row.node) {
+      return Some(text.to_vec());
+    }
+    // Its own object's first window first: a revision let go once landed (held, its windows away) has no text here, so
+    // none is begun and no chain gathered (main's churn at e51d998bf: hg's 57k clone allocated 5.51 GB of texts and 0.79
+    // GB of chains reading manifests the store had let go, about a manifest a changeset, none of them made). An object
+    // the store holds no entry for (the empty one) is read as before.
+    if store.contains(&row.bytes) && !matches!(store.windows(&row.bytes).next(), Some(Ok(_))) {
+      return None;
+    }
     if let Some(block) = row.block {
       return framed_text(store, (&block, &row.bytes), row.len);
     }
     if row.base == NONE {
       return object_text(store, &row.bytes, row.len);
     }
-    if row.stored > 0 && store.windows(&row.bytes).next().is_none() {
-      return None;
-    }
-    let mut chain = vec![row];
-    let mut at = row.base;
-    // Each base is before its revision, so the walk takes at most `rev` steps.
-    while let Some(link) = self.revision(store, log, at) {
-      let need_bytes = if link.base == NONE {
-        link.len > 0
-      } else {
-        link.stored > 0
-      };
-      if need_bytes && store.windows(&link.bytes).next().is_none() {
-        return None;
-      }
-      chain.push(link);
-      if link.base == NONE {
-        break;
-      }
-      if link.base >= at {
-        return None;
-      }
-      at = link.base;
-    }
-    let whole = chain.pop()?;
+    let (mut chain, over) = self.chain_below(store, log, row, given_text)?;
     // Each delta is applied into the other of two text buffers and read into one reused delta buffer from the store's
     // windows (main's order of 2026-11-20, Ada's no-allocation rule): a chain costs the two longest texts and its
     // longest delta, never a text and a delta a link. A chain is up to its text's length of deltas, so a text a link
@@ -1471,7 +1476,13 @@ impl HgIndex {
     let mut held = self.buffers.try_borrow_mut().ok();
     let mut own = TextBuffers::default();
     let buffers = held.as_deref_mut().unwrap_or(&mut own);
-    let mut text = object_text(store, &whole.bytes, whole.len)?;
+    let mut text = match over {
+      Some(text) => text.to_vec(),
+      None => {
+        let whole = chain.pop()?;
+        object_text(store, &whole.bytes, whole.len)?
+      }
+    };
     let mut next = core::mem::take(&mut buffers.next);
     let mut room = crate::Admission::new(u64::MAX);
     let rebuilt = chain.iter().rev().try_for_each(|step| {
@@ -1480,7 +1491,8 @@ impl HgIndex {
       }
       buffers.delta.clear();
       for window in store.windows(&step.bytes) {
-        buffers.delta.extend_from_slice(&window);
+        // A delta window let go: the text is none here, never rebuilt over a short delta.
+        buffers.delta.extend_from_slice(&window.ok()?);
       }
       if crate::read::to_u64(buffers.delta.len()) != step.stored {
         return None;
@@ -1492,6 +1504,35 @@ impl HgIndex {
     buffers.next = next;
     rebuilt?;
     (crate::read::to_u64(text.len()) == row.len).then_some(text)
+  }
+
+  /// The delta chain of `log` below `row`, `row` first: each base's row down to the nearest whole revision, or to the
+  /// nearest one whose text is `given` by node, which ends the chain as its text instead ([`HgIndex::revision_text_over`]).
+  /// `None` where a base does not come before its revision. Each base is before its revision, so the walk takes at most
+  /// as many steps as `row`'s revision number.
+  fn chain_below<'g>(
+    &self,
+    store: &ContentStore,
+    log: Log<'_>,
+    row: RevisionRow,
+    given_text: impl Fn(&Node) -> Option<&'g [u8]>,
+  ) -> Option<(Vec<RevisionRow>, Option<&'g [u8]>)> {
+    let mut chain = vec![row];
+    let mut at = row.base;
+    while let Some(link) = self.revision(store, log, at) {
+      if let Some(text) = given_text(&link.node) {
+        return Some((chain, Some(text)));
+      }
+      chain.push(link);
+      if link.base == NONE {
+        break;
+      }
+      if link.base >= at {
+        return None;
+      }
+      at = link.base;
+    }
+    Some((chain, None))
   }
 
   /// Writes a group's planned rows, sorted by key, as one batch.
@@ -1830,10 +1871,12 @@ fn framed_text(
   (block, bytes): (&ContentId, &ContentId),
   len: u64,
 ) -> Option<Vec<u8>> {
-  let block: Vec<u8> = store
-    .windows(block)
-    .flat_map(|window| window.into_owned())
-    .collect();
+  // A block window let go is a text not here, never a block framed short (the 57k push's hang's shape).
+  let mut block_bytes: Vec<u8> = Vec::new();
+  for window in store.windows(block) {
+    block_bytes.extend_from_slice(&window.ok()?);
+  }
+  let block = block_bytes;
   let markers = crate::read::to_u64(crate::filerev::MARKER.len()).checked_mul(2)?;
   let framing = crate::read::to_u64(block.len()).checked_add(markers)?;
   let bytes = object_text(store, bytes, len.checked_sub(framing)?)?;
@@ -1846,14 +1889,19 @@ fn framed_text(
 }
 
 /// The object `root` names, `len` bytes, read from its windows into a text of that length (no copy grown from empty);
-/// `None` where the store holds another length.
+/// `None` where the store holds another length, or none of it (nothing allocated then).
 fn object_text(store: &ContentStore, root: &ContentId, len: u64) -> Option<Vec<u8>> {
-  if len == 0 {
-    return Some(Vec::new());
-  }
+  // The text is made only once its first window is read: an object let go allocates nothing.
+  let mut windows = store.windows(root);
+  let Some(first) = windows.next() else {
+    return (len == 0).then(Vec::new);
+  };
+  // A window let go, or not held: none here, nothing allocated where it is the first.
+  let first = first.ok()?;
   let mut text = Vec::with_capacity(usize::try_from(len).ok()?);
-  for window in store.windows(root) {
-    text.extend_from_slice(&window);
+  text.extend_from_slice(&first);
+  for window in windows {
+    text.extend_from_slice(&window.ok()?);
   }
   (crate::read::to_u64(text.len()) == len).then_some(text)
 }

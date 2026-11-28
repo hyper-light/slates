@@ -51,6 +51,8 @@ pub(crate) struct Served {
   hgrc: String,
   /// The daemon's instance name, which a client connects by.
   instance: String,
+  /// The token the hgrc authenticates with, and the hgrc's other lines: written again for a restarted edge's port.
+  auth: (String, String),
 }
 
 impl Served {
@@ -78,12 +80,55 @@ impl Served {
     client.set_repository_policy("project", &policy).unwrap();
   }
 
+  /// A client of the daemon serving, as the test's principal.
+  pub(crate) fn client(&self) -> slates_client::Client {
+    connect(&self.instance)
+  }
+
   /// The daemon serving.
   pub(crate) fn daemon(&self) -> &Daemon {
     self
       .daemon
       .as_ref()
       .expect("the daemon serves until stopped")
+  }
+
+  /// Restarts the daemon and the store's owner over the same anchor and store directory, as a crash's successor does: the
+  /// daemon recovers from its segment and the store, and its edge listens again, on a port of its own, which the URL and
+  /// the hgrc name from then on. A test that needs a restart's recovery (A-887's) runs through it.
+  pub(crate) fn restart(&mut self) {
+    if let Some(daemon) = self.daemon.take() {
+      daemon.stop();
+    }
+    if let Some(owner) = self.owner.take() {
+      owner.stop().unwrap();
+    }
+    let profile = super::machine_profile();
+    let owner = start_owner(self.base(), &profile);
+    let config = daemon_config(&profile, &self.instance, &owner);
+    let anchor = self
+      .anchor
+      .as_ref()
+      .expect("the anchor holds until stopped");
+    let daemon = Daemon::start(&profile, config, source_of(anchor)).unwrap();
+    let port = daemon.vcs_http_port().expect("the edge listens");
+    self.url = format!("http://127.0.0.1:{port}/project");
+    self.scratch.seed("hgrc", hgrc(port, &self.auth).as_bytes());
+    self.daemon = Some(daemon);
+    self.owner = Some(owner);
+  }
+
+  /// Stops the daemon, its anchor and the store's owner, as [`Served::stop`] does, then hands `measure` the test's
+  /// directory while it still stands: the store's files as the stopped owner left them.
+  pub(crate) fn stop_measuring<T>(mut self, measure: impl FnOnce(&str) -> T) -> T {
+    if let Some(daemon) = self.daemon.take() {
+      daemon.stop();
+    }
+    drop(self.anchor.take());
+    if let Some(owner) = self.owner.take() {
+      owner.stop().unwrap();
+    }
+    measure(self.base())
   }
 
   /// Stops the daemon, then its anchor, then the store's owner.
@@ -98,10 +143,20 @@ impl Served {
   }
 }
 
-/// Starts a daemon named after `name` serving `project` (module docs), its hgrc the token's `[auth]` and `extra`.
-pub(crate) fn serve(name: &str, extra: &str) -> Served {
-  let scratch = target_dir();
-  let base = scratch.path.clone();
+/// The store's owner over the store directory under `base`, made the first time, spinning as `profile`'s daemon's does.
+fn start_owner(base: &str, profile: &slates_machine::MachineProfile) -> StoreOwner {
+  start_owner_sized(base, SIZING, profile)
+}
+
+/// [`start_owner`] with the store sized `sizing`. Its owner spins for work at most the machine's measured wake before it
+/// parks, as a daemon's does (`start_store` in `crates/api/src/role/daemon.rs`). Until 2026-11-25 it never spun (a cap
+/// of 0), so the store-wait measurement over this fixture counted every wait parked (main's 57k split at b4aa00ef8:
+/// 461,484 parks, no spin), a daemon unlike the one it measures.
+fn start_owner_sized(
+  base: &str,
+  sizing: Sizing,
+  profile: &slates_machine::MachineProfile,
+) -> StoreOwner {
   let store_dir = format!("{base}/store");
   // The store's directory inside the fixture's own, in the build output (`common::target`).
   #[allow(clippy::disallowed_methods)]
@@ -112,20 +167,49 @@ pub(crate) fn serve(name: &str, extra: &str) -> Served {
     target: StoreRoot::identify(&store_dir).unwrap(),
     issued_ns: 0,
   };
-  let owner = StoreOwner::start(
+  StoreOwner::start(
     StoreRoot::open(&store_dir, &grant).unwrap(),
-    SIZING,
-    WAITING,
+    sizing,
+    (WAITING, profile.derived().spin_before_park_ns.get()),
   )
-  .unwrap();
-  let profile = super::machine_profile();
-  let instance = format!("{name}-{}", std::process::id());
-  let mut config = DaemonConfig::derive(&profile, &instance, Some(SHARDS));
+  .unwrap()
+}
+
+/// The daemon's configuration: [`SHARDS`] shards, its edge on loopback, `owner`'s store its disk.
+fn daemon_config(
+  profile: &slates_machine::MachineProfile,
+  instance: &str,
+  owner: &StoreOwner,
+) -> DaemonConfig {
+  let mut config = DaemonConfig::derive(profile, instance, Some(SHARDS));
   config.vcs_http = Some(VcsHttpConfig {
     address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
     identity: None,
   });
   config.vcs_disk = Some(owner.handle());
+  config
+}
+
+/// The hgrc for the edge at `port`: the token's `[auth]`, then the other lines.
+fn hgrc(port: u16, (token, extra): &(String, String)) -> String {
+  format!(
+    "[auth]\nslates.prefix = http://127.0.0.1:{port}/\nslates.username = slates\nslates.password = {token}\n{extra}"
+  )
+}
+
+/// Starts a daemon named after `name` serving `project` (module docs), its hgrc the token's `[auth]` and `extra`.
+pub(crate) fn serve(name: &str, extra: &str) -> Served {
+  serve_sized(name, extra, SIZING)
+}
+
+/// [`serve`] over a store sized `sizing`: a measurement's, whose history is past the tests' store.
+pub(crate) fn serve_sized(name: &str, extra: &str, sizing: Sizing) -> Served {
+  let scratch = target_dir();
+  let base = scratch.path.clone();
+  let profile = super::machine_profile();
+  let owner = start_owner_sized(&base, sizing, &profile);
+  let instance = format!("{name}-{}", std::process::id());
+  let config = daemon_config(&profile, &instance, &owner);
   let anchor = held_anchor(&instance, &profile, &config);
   let daemon = Daemon::start(&profile, config, source_of(&anchor)).unwrap();
   daemon.bootstrap(true).unwrap();
@@ -157,21 +241,17 @@ pub(crate) fn serve(name: &str, extra: &str) -> Served {
   client
     .enroll_credential(principal, material, None, proof)
     .unwrap();
-  let hgrc = format!("{base}/hgrc");
-  scratch.seed(
-    "hgrc",
-    format!(
-      "[auth]\nslates.prefix = http://127.0.0.1:{port}/\nslates.username = slates\nslates.password = {token}\n{extra}"
-    )
-    .as_bytes(),
-  );
+  let hgrc_path = format!("{base}/hgrc");
+  let auth = (token, extra.to_owned());
+  scratch.seed("hgrc", hgrc(port, &auth).as_bytes());
   Served {
     daemon: Some(daemon),
     anchor: Some(anchor),
     owner: Some(owner),
     scratch,
     url: format!("http://127.0.0.1:{port}/project"),
-    hgrc,
+    hgrc: hgrc_path,
     instance,
+    auth,
   }
 }

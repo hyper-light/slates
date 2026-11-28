@@ -664,7 +664,8 @@ fn a_first_push_creates_every_path_and_sets_the_head() {
     Reads {
       trees: 3,
       blobs: 5,
-      skipped: 0
+      skipped: 0,
+      named: 0
     }
   );
   holds_exactly(&green, &files, &head(1));
@@ -698,7 +699,8 @@ fn a_push_reads_only_the_subtrees_whose_ids_changed() {
     Reads {
       trees: 4,
       blobs: 1,
-      skipped: 2
+      skipped: 2,
+      named: 0
     }
   );
   assert_eq!(
@@ -1296,7 +1298,8 @@ fn a_push_of_more_paths_than_a_u16_table_held_lands_as_one_work() {
     Reads {
       trees: 1,
       blobs: 0,
-      skipped: 0
+      skipped: 0,
+      named: 0
     }
   );
   assert_eq!(
@@ -2037,10 +2040,11 @@ fn assert_named_file(green: &Green, path: &str, len: u64) {
   );
 }
 
-/// A-760 / Wave 5C: do build a push through a `PushObjects` whose `blob_named` returns a named
+/// A-760 / A-887: do build a push through a `PushObjects` whose `blob_named` returns a named
 /// identity for regular files (like Mercurial/Git file blobs in `ContentStore`) while leaving
-/// symlinks inline. Expect `Posting` to omit regular-file bytes from `post_state`, deduplicate
-/// identical blobs into one `NamedRun`, and `submit_named` to store every regular file as
+/// symlinks inline. Expect the unified A-887 path to extract all three regular-file runs out of
+/// `post_state` into named runs (leaving only `tip.len()` inline), record all three in
+/// `reads.named` and `built.named`, and `submit_named` to store every regular file as
 /// `Content::Named` with zero inline file bytes.
 #[test]
 fn a_push_over_blob_named_names_whole_files_and_keeps_green_content_bytes_zero() {
@@ -2061,11 +2065,11 @@ fn a_push_over_blob_named_names_whole_files_and_keeps_green_content_bytes_zero()
   assert_eq!(
     (
       built.increment.post_state.len(),
-      built.increment.named.runs.len(),
-      built.reads.blobs,
+      built.reads.named,
+      built.named.len(),
     ),
-    (tip.len(), 2, 1),
-    "only head xattr stays inline, identical blobs deduplicate, only symlink read"
+    (tip.len(), 3, 3),
+    "only head xattr stays inline and all three regular files are named"
   );
   assert!(built.increment.encode().len() < 2_048);
   while !built

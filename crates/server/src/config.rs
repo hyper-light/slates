@@ -150,6 +150,44 @@ const _: () = assert!(
     && IDLE_SPIN_CEILING_NS + crate::daemon::HEARTBEAT_NS <= crate::daemon::LIVENESS_BUDGET_NS
 );
 
+/// 84a's loaded bar, nanoseconds (GAPS 84a; Ada, 2026-11-23, judged on bare metal): a loaded edit and merge's p99 and
+/// p999 under 1 ms. A step holds every request behind it on its shard, so goal 93 holds each step under the same bar.
+pub const LOADED_LATENCY_BAR: Derived<u64> = derived!(
+  1_000_000,
+  "84a: a loaded edit and merge's p99 and p999 under 1 ms",
+  ["84a", "goal 93"]
+);
+/// The longest a shard's step quantum may be, whatever its wake estimate (A-928): half the loaded bar. A step runs to
+/// the first check at or past its quantum, so it is at most one quantum and the unit begun before that check. Premise:
+/// a unit is sized within a quantum, so a step is at most two quanta, and two quanta within the bar is one within half
+/// of it. The premise fails at a small quantum: in release probe 6 (99 runs, quanta of 2-500 µs) 802 steps ran past
+/// twice theirs, a unit's own cost over a quantum of 2-77 µs. The bar still holds while every unit stays under the bar
+/// less the quantum. What holds a unit there is each slicing's own size: a copy-bound or hashed slice is half the live
+/// quantum at the machine's measured rate ([`copy_slice_bytes`], [`archive_slice_bytes`]); a paced walk's unit is one
+/// key, path, effect or window; a verdict's units allocate nothing of their own, so no unit's free returns the
+/// allocator's region to the kernel (A-920 3l: one cost a gathering's step 1.2 ms); and an import judge's first unit
+/// walks its content paths' fit a path a step (A-920 3j). A check's plan takes its sort and its finish a unit a step
+/// (A-920 2c, 2d). The quantum is the shard's online wake estimate (§4.3), and load grows it: a quiet wake is 1.7-10 µs
+/// (A-223), while probe 5 read the learned quantum at about 1.05 ms at load 38-56, every step it filled over the bar.
+/// So the ceiling binds only under load.
+pub const STEP_QUANTUM_CEILING: Derived<u64> = derived!(
+  LOADED_LATENCY_BAR.get() / 2,
+  "loaded bar / 2: a step is at most its quantum and the unit begun before its check, a unit within a quantum",
+  ["LOADED_LATENCY_BAR", "A-920"]
+);
+/// The step quantum's ceiling in nanoseconds ([`STEP_QUANTUM_CEILING`]).
+pub const STEP_QUANTUM_CEILING_NS: u64 = STEP_QUANTUM_CEILING.get();
+
+/// Holds a runtime's step quantum within [`STEP_QUANTUM_CEILING`] (A-928): its fixed budget, the boot probe's mean
+/// wake, by which a runtime tracking no estimate steps and the boot's slices are sized; and its tracked estimate's
+/// ceiling, so a wake learned under load never lengthens a step past it.
+fn hold_quantum_to_bar(runtime: &mut RuntimeConfig) {
+  runtime.step_budget_ns = runtime.step_budget_ns.min(STEP_QUANTUM_CEILING_NS);
+  if let Some(tracking) = runtime.wake_tracking.as_mut() {
+    tracking.quantum_ceiling_ns = STEP_QUANTUM_CEILING_NS;
+  }
+}
+
 /// Format: R9 holds a create's p99 (AC-2.1), so one request in this many may fall in the tail: the share of a closed
 /// loop's requests a held window may leave to find their shard parked ([`loop_revisit_cycles`]).
 pub const PROVISION_TAIL: u64 = 100;
@@ -559,6 +597,11 @@ impl EdgeIdentity {
     EdgeIdentity { chain, key }
   }
 
+  /// The chain's leaf, DER: the certificate a client checks the edge's name against (A-925).
+  pub(crate) fn leaf(&self) -> Option<&[u8]> {
+    self.chain.first().map(Vec::as_slice)
+  }
+
   /// The edge's serving identity, refused when the key is no key rustls reads or the chain and key make no server
   /// configuration.
   pub(crate) fn serving(
@@ -652,6 +695,15 @@ pub struct ShardContentLayout {
   pub arena: (usize, usize),
 }
 
+/// `bytes` rounded down to whole `page`s, one page at least: what a region of a shard's content slice is laid in, so
+/// the next begins on a page and a give-back's whole pages are the region's own.
+fn whole_pages(bytes: usize, page: usize) -> usize {
+  let page = page.max(1);
+  bytes
+    .saturating_sub(bytes.checked_rem(page).unwrap_or(0))
+    .max(page)
+}
+
 /// Format: one slot of a shard's DAX range table (A-365): the attachment, the inode, the range's index and its flags, a
 /// little-endian `u64` each.
 pub(crate) const DAX_RANGE_SLOT_BYTES: usize = 4 * size_of::<u64>();
@@ -730,7 +782,24 @@ impl DaemonConfig {
   pub fn write_log_bytes(&self) -> usize {
     /// Shape: the share of the reserve the log takes (see the method).
     const RESERVE_SHARE: usize = 4;
-    usize::try_from(self.reserve_per_shard).unwrap_or(usize::MAX) / RESERVE_SHARE
+    // Whole pages, one at least, so every region laid after it begins on a page (main's Windows CI red of 2026-11-27:
+    // a reserve no multiple of four pages put the slots and the delta log 1,024 bytes past one).
+    whole_pages(
+      self
+        .content_reserve()
+        .checked_div(RESERVE_SHARE)
+        .unwrap_or(0),
+      self.page,
+    )
+  }
+
+  /// Derived: the reserve as the content slice lays it out ([`DaemonConfig::shard_content_layout`]):
+  /// `reserve_per_shard` in whole pages, one at least, so each checkpoint slot and the delta log is whole pages.
+  fn content_reserve(&self) -> usize {
+    whole_pages(
+      usize::try_from(self.reserve_per_shard).unwrap_or(usize::MAX),
+      self.page,
+    )
   }
 
   /// Derived: where each part of one shard's slice of the anchor's content object lies, relative to the slice's
@@ -748,9 +817,7 @@ impl DaemonConfig {
       .unwrap_or(self.page)
       .max(self.page)
       .max(1);
-    let reserve = usize::try_from(self.reserve_per_shard)
-      .unwrap_or(usize::MAX)
-      .max(self.page);
+    let reserve = self.content_reserve();
     let log = self.write_log_bytes();
     let images_end = reserve.saturating_mul(PUBLISH_SLOTS).saturating_add(log);
     // Derived (A-68): the delta log holds one reserve, a checkpoint slot's size: the journal checkpoints once the
@@ -861,6 +928,9 @@ impl DaemonConfig {
     derivations.push(note("requests_in_flight_per_shard", &admission));
     let mut runtime =
       RuntimeConfig::from_profile(profile, admission.get(), admission.get(), LATENCY_BUDGET_NS);
+    derivations.push(note("loaded_latency_bar_ns", &LOADED_LATENCY_BAR));
+    derivations.push(note("step_quantum_ceiling_ns", &STEP_QUANTUM_CEILING));
+    hold_quantum_to_bar(&mut runtime);
     if let Some(shards) = shards {
       runtime.shards = shards.max(1);
       runtime.pin = false;
@@ -962,6 +1032,21 @@ impl DaemonConfig {
       ["table_bytes"]
     );
     derivations.push(note("snapshot_bytes_per_partition", &snapshot_bytes));
+    // The quantum the slices below are sized by at boot, and the time one slice may take (R3: every derived value logged
+    // with its inputs; a slice's bytes are judged against its time, main's export measurement of 2026-11-25). A shard's
+    // live quantum follows its online wake estimate from there (`DaemonConfig::step_quantum_ns`).
+    let step_quantum_ns: Derived<u64> = derived!(
+      runtime.step_budget_ns,
+      "the runtime's step budget, the quantum a shard starts with (its live one follows its online wake estimate)",
+      ["rt.step_budget_ns"]
+    );
+    derivations.push(note("step_quantum_ns", &step_quantum_ns));
+    let copy_slice_ns: Derived<u64> = derived!(
+      runtime.step_budget_ns.saturating_mul(COPY_SLICE_PERMILLE) / PERMILLE,
+      "step_quantum_ns × COPY_SLICE_PERMILLE / 1000: the time one slice of copied or digested bytes may take",
+      ["rt.step_budget_ns"]
+    );
+    derivations.push(note("copy_slice_ns", &copy_slice_ns));
     // The boot value, for the record: a shard sizes each slice by its live quantum, which follows its
     // online wake estimate (`DaemonConfig::archive_slice_bytes`).
     let archive_slice_bytes: Derived<u64> = derived!(
@@ -1500,6 +1585,9 @@ pub enum BootFaultKind {
   Busy,
   /// The start sleeps for the whole time, using no CPU, as a stuck shard does.
   Stuck,
+  /// The start runs on the CPU for the whole time in one poll, never yielding, as a recovery step past its window does
+  /// (r865, 2026-11-24): the watchdog finds the shard spinning and withholds the beat.
+  Spinning,
 }
 
 /// The NFSv4 listener's table bounds (§4.6 A-35): what its sessions, clients and opens may hold.
@@ -2100,6 +2188,54 @@ mod tests {
     );
   }
 
+  /// A runtime configuration as a boot probe that measured `wake_ns` makes it, tracking its wake from there.
+  fn booted_at(wake_ns: u64) -> RuntimeConfig {
+    RuntimeConfig {
+      shards: 1,
+      tasks_per_shard: 64,
+      timers_per_shard: 64,
+      ring_entries: 64,
+      step_budget_ns: wake_ns,
+      timer_tick_ns: 100_000,
+      batch: 64,
+      pin: false,
+      cores: Vec::new(),
+      page_bytes: 4096,
+      spin_ns: wake_ns,
+      wake_tracking: Some(slates_rt::runtime::WakeTracking {
+        prior_ns: wake_ns,
+        shift: 4,
+        idle_ratio: 1,
+        idle_floor_ns: slates_rt::runtime::NO_IDLE_FLOOR_NS,
+        idle_ceiling_ns: slates_rt::runtime::NO_IDLE_CEILING_NS,
+        quantum_ceiling_ns: slates_rt::runtime::NO_QUANTUM_CEILING_NS,
+      }),
+    }
+  }
+
+  /// A-928. Do: hold to the bar a runtime from a loaded boot, whose probe's mean wake (2 ms) passed 84a's 1 ms, and one
+  /// from a quiet boot (10 µs, the top of a quiet wake, A-223). Expect the loaded one's fixed budget at the ceiling, the
+  /// quiet one's its own, and both tracked estimates held to the ceiling, which is half the bar: a step of a quantum and
+  /// the unit begun before its check, each within a quantum, ends within the bar.
+  #[test]
+  fn a_quantum_learned_past_the_loaded_bar_is_held_to_half_of_it() {
+    let quiet_wake_ns = 10_000;
+    assert_eq!(
+      STEP_QUANTUM_CEILING_NS.saturating_mul(2),
+      LOADED_LATENCY_BAR.get()
+    );
+    let mut loaded = booted_at(2_000_000);
+    hold_quantum_to_bar(&mut loaded);
+    assert_eq!(loaded.step_budget_ns, STEP_QUANTUM_CEILING_NS);
+    let mut quiet = booted_at(quiet_wake_ns);
+    hold_quantum_to_bar(&mut quiet);
+    assert_eq!(quiet.step_budget_ns, quiet_wake_ns);
+    for held in [loaded, quiet] {
+      let tracking = held.wake_tracking.unwrap();
+      assert_eq!(tracking.quantum_ceiling_ns, STEP_QUANTUM_CEILING_NS);
+    }
+  }
+
   /// A-326, §4.7. Do: derive the closed-loop hold for every shard count from one to [`MOST_SHARDS_TESTED`]. Expect: the
   /// hold is whole cycles of 2F (R9's floor for a request and for the think time before the next); its cycles cover a
   /// loop's return to one shard at R9's percentile, more of them passing without a return with probability
@@ -2311,6 +2447,58 @@ mod tests {
   /// on the derived caps accepts its class and offers a positive records ledger. Non-vacuous: with
   /// the directory-block bound tied to the directory count over the node's size alone, the blocks
   /// alone were several times the class and the class was refused.
+  /// Shape: a Windows CI runner's measured reserve per shard (main's diag CI 2, run 45986066740: its effective capacity
+  /// of 17,174,360,064 bytes over one shard and its memory classes), no multiple of four pages.
+  const WINDOWS_RESERVE: u64 = 5_724_786_688;
+
+  /// Main's Windows CI red of 2026-11-27 (run 45986066740): the write log is a quarter of the reserve, so with Windows'
+  /// reserve the checkpoint slots and the delta log began 1,024 bytes past a page, and a give-back could take no page
+  /// they share with the region before. Do: lay a shard's slice of the content object out for [`WINDOWS_RESERVE`] at a
+  /// 4 KiB page. Expect every region's start and end (the write log, both slots, the delta log, the DAX range table's
+  /// start) on a page. Red before: the slots and the delta log 1,024 bytes past one.
+  #[test]
+  fn every_region_of_a_shards_content_slice_begins_and_ends_on_a_page() {
+    let profile = crate::daemon::test_profile();
+    let mut config = DaemonConfig::derive(&profile, "content-pages", Some(1));
+    config.page = 4096;
+    config.geometry.page = 4096;
+    config.reserve_per_shard = WINDOWS_RESERVE;
+    let layout = config.shard_content_layout();
+    let page = config.page;
+    for (name, (start, end)) in [
+      ("the write log", layout.write_log),
+      ("the slots", layout.images),
+      ("the delta log", layout.delta_log),
+    ] {
+      assert_eq!(
+        start % page,
+        0,
+        "{name} begins {} bytes past a page",
+        start % page
+      );
+      assert_eq!(
+        end % page,
+        0,
+        "{name} ends {} bytes past a page",
+        end % page
+      );
+    }
+    assert_eq!(
+      layout.dax_ranges.0 % page,
+      0,
+      "the DAX range table begins on a page"
+    );
+    let (first, second) = slates_vfs::recover::slots_of_memory(layout.images.1 - layout.images.0);
+    for (name, (offset, len)) in [("the first slot", first), ("the second slot", second)] {
+      assert_eq!(
+        (layout.images.0 + offset) % page,
+        0,
+        "{name} begins on a page"
+      );
+      assert_eq!(len % page, 0, "{name} is whole pages");
+    }
+  }
+
   #[test]
   fn the_derived_slab_bounds_lay_the_metadata_class_out_with_room_for_records() {
     use slates_mem::arena::ChunkArena;

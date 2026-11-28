@@ -27,6 +27,11 @@ fn scratch(name: &str) -> PathBuf {
 /// Shape: a test's store as the daemon sizes it (`slates_api`'s `store_sizing`): a memtable of one trunk node, eight
 /// 64 KiB extents (512 KiB), 1 GiB of disk.
 fn start(dir: &Path) -> StoreOwner {
+  start_spinning(dir, 0)
+}
+
+/// [`start`], its owner spinning at most `spin_cap_ns` for work before it parks.
+fn start_spinning(dir: &Path, spin_cap_ns: u64) -> StoreOwner {
   let grant = StoreGrant {
     repository: 1,
     target: StoreRoot::identify(dir).unwrap(),
@@ -38,11 +43,23 @@ fn start(dir: &Path) -> StoreOwner {
     extent_bytes: 64 << 10,
     fanout: 8,
   };
-  StoreOwner::start(StoreRoot::open(dir, &grant).unwrap(), sizing, 16).unwrap()
+  StoreOwner::start(
+    StoreRoot::open(dir, &grant).unwrap(),
+    sizing,
+    (16, spin_cap_ns),
+  )
+  .unwrap()
 }
 
 /// Shape: one shard, a few tasks.
 fn runtime() -> LocalRuntime {
+  runtime_spinning(0)
+}
+
+/// [`runtime`], its shard spinning `spin_ns` for work before it parks, as a daemon's shard does while a client is active:
+/// an asker that parks on every answer takes a wake of its own between its asks, as long as the owner's, so its asks
+/// are never back to back.
+fn runtime_spinning(spin_ns: u64) -> LocalRuntime {
   LocalRuntime::new(&RuntimeConfig {
     shards: 1,
     tasks_per_shard: 8,
@@ -54,7 +71,7 @@ fn runtime() -> LocalRuntime {
     pin: false,
     cores: Vec::new(),
     page_bytes: 4096,
-    spin_ns: 0,
+    spin_ns,
     wake_tracking: None,
   })
   .unwrap()
@@ -208,6 +225,7 @@ fn a_shard_reads_an_old_file_revision_through_the_owner_across_a_restart() {
         offset: 0,
         len: payload.len() as u64,
       },
+      form: slates_store::texts::Form::Raw,
     };
     changesets.push((payload, texts::encode(&[entry])));
   }
@@ -476,7 +494,7 @@ fn an_owner_whose_store_cannot_open_answers_every_request_why() {
     extent_bytes: 64 << 10,
     fanout: 8,
   };
-  let owner = StoreOwner::start(StoreRoot::open(&dir, &grant).unwrap(), refused, 16).unwrap();
+  let owner = StoreOwner::start(StoreRoot::open(&dir, &grant).unwrap(), refused, (16, 0)).unwrap();
   let handle = owner.handle();
   let runtime = runtime();
   let (landed, listed) = runtime
@@ -640,7 +658,8 @@ fn concurrent_reads_past_channel_capacity_wait_instead_of_failing_busy() {
   };
   // Capacity 1 in the channel, 8 async waiters: 6 concurrent reads exceed capacity 1 and must wait.
   let owner =
-    StoreOwner::start_with_waiters(StoreRoot::open(&dir, &grant).unwrap(), sizing, 1, 8).unwrap();
+    StoreOwner::start_with_waiters(StoreRoot::open(&dir, &grant).unwrap(), sizing, (1, 0), 8)
+      .unwrap();
   let handle = owner.handle();
   let runtime = runtime();
   let counts = runtime
@@ -679,4 +698,143 @@ fn concurrent_reads_past_channel_capacity_wait_instead_of_failing_busy() {
   }
   owner.stop().unwrap();
   let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Goal 93 (main's order of 2026-11-25: hg's 57k clone waited 121.35 s on 6,232 store asks, the bulk of the clone, its
+/// parts unknown). Do: from a shard's task, land a changeset, then read its payload back by places, a batch an ask, as a
+/// stream does; take the thread's read waits twice. Expect: every read ask counted, the landing not; each part (queued
+/// behind other work, the owner's wake, its service, its disk reads, the hop back) summing to the whole wait, nanosecond
+/// for nanosecond; the disk's share moved by the reads (non-vacuity); none left after the take.
+#[test]
+fn a_reads_wait_on_the_owner_is_split_into_parts_that_sum_to_it() {
+  let dir = scratch("waits");
+  let payload: Vec<u8> = (0..200_000u32).map(|at| (at % 251) as u8).collect();
+  let identity = *blake3::hash(&payload).as_bytes();
+  let owner = start(&dir);
+  let handle = owner.handle();
+  let runtime = runtime();
+  let (read, waits, left) = runtime
+    .block_on(async move {
+      handle
+        .land(header(1), vec![(SectionKind::Payload, payload)])
+        .await
+        .unwrap();
+      let mut read = Vec::new();
+      for offset in (0..200_000u64).step_by(50_000) {
+        let place = slates_store::texts::Place {
+          payload: identity,
+          offset,
+          len: 50_000,
+        };
+        read.extend(handle.places(vec![place]).await.unwrap().concat());
+      }
+      (
+        read,
+        slates_store::owner::take_read_waits(),
+        slates_store::owner::take_read_waits(),
+      )
+    })
+    .unwrap();
+  owner.stop().unwrap();
+  assert_eq!(read.len(), 200_000, "the payload read back");
+  assert_eq!(waits.asks, 4, "every read counted, the landing not");
+  let parts = waits.behind_ns + waits.wake_ns + waits.serve_ns + waits.disk_ns + waits.back_ns;
+  assert_eq!(
+    parts, waits.total_ns,
+    "the parts sum to the whole: {waits:?}"
+  );
+  assert!(waits.disk_ns > 0, "the reads' disk time counted: {waits:?}");
+  assert!(waits.most_ns > 0 && waits.most_ns <= waits.total_ns);
+  assert_eq!(left.asks, 0, "none left after the take");
+}
+
+/// Shape: the wake the spin tests seed their owners with, 2 ms: past every wake this machine measures, so back to back
+/// every gap is within it, and an owner that spun to its seed apart would spin on every wait there.
+const SPIN_CAP_NS: u64 = 2_000_000;
+
+/// Shape: the reads of [`back_to_back_reads_are_met_and_their_waits_sum`], each one place of a landed payload.
+const BACK_TO_BACK: u64 = 64;
+
+/// [`BACK_TO_BACK`]-sized reads of a landed payload, one place each, asked `apart` after the last answer, through an
+/// owner whose wake is seeded at `wake_seed_ns`: what they waited on.
+fn reads_apart(
+  name: &str,
+  wake_seed_ns: u64,
+  (count, apart): (u64, std::time::Duration),
+) -> slates_store::owner::AskWaits {
+  let dir = scratch(name);
+  let payload: Vec<u8> = (0..65_536u32).map(|at| (at % 251) as u8).collect();
+  let identity = *blake3::hash(&payload).as_bytes();
+  let owner = start_spinning(&dir, wake_seed_ns);
+  let handle = owner.handle();
+  let waits = runtime_spinning(SPIN_CAP_NS)
+    .block_on(async move {
+      handle
+        .land(header(1), vec![(SectionKind::Payload, payload)])
+        .await
+        .unwrap();
+      // One read first, apart as the rest, so the owner has learned their gap (not its start's, before the landing)
+      // when the counted reads begin.
+      for at in 0..=count {
+        if at == 1 {
+          let _ = slates_store::owner::take_read_waits();
+        }
+        if !apart.is_zero() {
+          // The asker idle between its asks, as a fetch whose shard serves others between turns.
+          #[allow(clippy::disallowed_methods, reason = "a test spacing its asks")]
+          std::thread::sleep(apart);
+        }
+        let place = slates_store::texts::Place {
+          payload: identity,
+          offset: (at % 64) * 1_024,
+          len: 1_024,
+        };
+        handle.places(vec![place]).await.unwrap();
+      }
+      slates_store::owner::take_read_waits()
+    })
+    .unwrap();
+  owner.stop().unwrap();
+  let _ = std::fs::remove_dir_all(&dir);
+  waits
+}
+
+/// Goal 93, main's order of 2026-11-25 (the 57k clone's store wait split into its parts). Do: read a landed payload by
+/// [`BACK_TO_BACK`] places asked one after another, through an owner whose wake is seeded at [`SPIN_CAP_NS`], its asker
+/// spinning as a shard does. Expect: every read answered and counted, the parts summing to the whole. Whether a read is met spinning follows the machine (a descheduled asker is a long gap,
+/// which parks by the rule), so the decision itself is held over fixed histories in `owner/tests.rs`; here it spun 64
+/// of 64 on the MacBook at load 30 in five runs of eight, and parked the rest.
+#[test]
+fn back_to_back_reads_are_met_and_their_waits_sum() {
+  let met = reads_apart(
+    "spin-back-to-back",
+    SPIN_CAP_NS,
+    (BACK_TO_BACK, std::time::Duration::ZERO),
+  );
+  assert_eq!(met.asks, BACK_TO_BACK);
+  let parts = met.behind_ns + met.wake_ns + met.serve_ns + met.disk_ns + met.back_ns;
+  assert_eq!(parts, met.total_ns);
+  println!("owner spin, back to back: {met:?}");
+}
+
+/// Shape: the reads of [`reads_further_apart_than_a_wake_park_at_once`] and the time between them: 20 ms, past any wake
+/// this machine has measured (1.36 ms under load 24 on the Studio), yet ten times [`SPIN_CAP_NS`], the seed.
+const APART: (u64, std::time::Duration) = (16, std::time::Duration::from_millis(20));
+
+/// Main's ruling of 2026-11-25 on the 57k split at 7a9cb385e (asks 12.7 ms apart, a wake 1.36 ms: a spin to a cap misses
+/// nearly every time and burns the owner's CPU). Do: read [`APART`]'s count of places, each asked its time after the
+/// last answer, through an owner seeded with a wake of [`SPIN_CAP_NS`]. Expect: every read met parked, none spinning, no
+/// time spun: the gap predicted past a wake parks at once. Red before: the spin was the predicted gap capped at the seed,
+/// 2 ms a wait spun for nothing.
+#[test]
+fn reads_further_apart_than_a_wake_park_at_once() {
+  let parked = reads_apart("spin-apart", SPIN_CAP_NS, APART);
+  assert_eq!(parked.asks, APART.0);
+  assert_eq!(
+    (parked.spin_hits, parked.spin_ns),
+    (0, 0),
+    "no read met spinning, no time spun: {parked:?}"
+  );
+  assert_eq!(parked.parks, APART.0, "every read met parked: {parked:?}");
+  println!("owner spin, apart: {parked:?}");
 }

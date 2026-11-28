@@ -51,6 +51,7 @@ use std::borrow::Cow;
 
 use flate2::{Decompress, FlushDecompress, Status};
 
+use crate::away::WaitOnce;
 use crate::delta;
 use crate::entry::{self, PACK_HEADER_LEN, Representation};
 use crate::object_name::{CollisionAttack, Hasher, Kind, ObjectFormat, ObjectId, name_of};
@@ -85,9 +86,10 @@ pub trait Outside {
   /// The object named `id`, its type and content, if it is held outside the pack.
   fn object(&self, id: &ObjectId) -> Option<(Kind, &[u8])>;
 
-  /// Where in its pack the last object asked was not read because it lies in a window let go, to be brought back before
-  /// it is asked again (A-864's push readers; main 01a20182's ruling of 2026-11-22): the resolution stops there and is
-  /// taken again on its next turn. None by default, for an outside that lets nothing go.
+  /// The let-go, by the content store's number for it (`ContentStore::away_number`), of the window the last object
+  /// asked was not read from, to be brought back before it is asked again (A-864's push readers; main 01a20182's ruling
+  /// of 2026-11-22; [`crate::away`]): the resolution stops there and is taken again on its next turn. None by default,
+  /// for an outside that lets nothing go.
   fn away(&self) -> Option<u64> {
     None
   }
@@ -166,9 +168,10 @@ pub trait Contents {
   /// The content of the object kept at position `at` in pack order, named `id`; `None` when none is kept there.
   fn content(&self, at: usize, id: &ObjectId) -> Option<Cow<'_, [u8]>>;
 
-  /// Where in its pack the last read met a window let go, to be brought back before it is asked again
-  /// (A-864's push readers). None by default, for a store that lets nothing go.
-  fn away(&self) -> Option<u64> {
+  /// The let-go, by the content store's number for it (`ContentStore::away_number`), of the window the last
+  /// [`Contents::content`] to answer none met (goal 93 item 2b, held on the node's store, its owner to bring it back:
+  /// [`crate::away`]); none where it met none, as keepers in memory never do.
+  fn content_away(&self) -> Option<u64> {
     None
   }
 }
@@ -248,10 +251,6 @@ impl<O: Outside + ?Sized> Outside for Beside<'_, O> {
 impl<O: Outside + ?Sized> Contents for Beside<'_, O> {
   fn content(&self, at: usize, id: &ObjectId) -> Option<Cow<'_, [u8]>> {
     self.held.content(at, id)
-  }
-
-  fn away(&self) -> Option<u64> {
-    self.outside.away()
   }
 }
 
@@ -723,20 +722,31 @@ impl crate::store::learn::Clock for Unhurried {
   }
 }
 
+/// What a delta's application to an entry of the pack came to ([`Reader::applied`]).
+enum Applied<M = Made> {
+  /// Applied: what it made.
+  Made(M),
+  /// Its base is itself a delta still waiting.
+  BaseWaiting,
+  /// Its base's read back met a let-go window, by its let-go's number ([`Contents::content_away`]).
+  BaseAway(u64),
+}
+
+/// Where a resolution turn last stopped at a let-go window ([`crate::away`]'s one rule): a row of the outside bases'
+/// table, or a waiting delta whose in-pack base's read back met it (B1b), each with that let-go's number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+  /// The row of the waiting table whose outside base was let go.
+  Outside(usize, u64),
+  /// The delta whose base, an entry of the pack, was read back through a let-go window.
+  Base(usize, u64),
+}
+
 /// The waiting deltas' resolution between its turns (A-724's starvation fix): their table by base, the deltas found
 /// waiting on a resolved base and still to apply, the next entry whose waiting children are looked for, and the next
 /// row of the table looked at for a base outside the pack. A unit of a turn applies one delta, or lists one entry's
 /// waiting children, so a pack whose deltas all wait for one late base resolves them a turn at a time, never in one poll
 /// (a base with 64 waiting children took one unit before: `tests::deltas_waiting_for_a_late_base_resolve_a_turn_at_a_time`).
-/// Which table a resolving turn last stopped in for a let-go window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StoppedIn {
-  /// A pending child delta whose base's content lay in a let-go window.
-  Pending,
-  /// A thin-pack delta whose outside base lay in a let-go window.
-  Outside,
-}
-
 #[derive(Debug, Default)]
 struct Resolving {
   /// The waiting deltas, by their base's key, sorted.
@@ -747,11 +757,11 @@ struct Resolving {
   next: usize,
   /// The next row of `waiting` looked at for a base outside the pack; its length once all are.
   outside: usize,
-  /// The unit whose base lay in a let-go window when the turn last stopped there, and where in its
-  /// pack, until a unit resolves after it (A-864's push readers): met so again at the same place
-  /// with nothing resolved between, it is refused as one not held, so a stop always makes progress
-  /// or ends (an object across several let-go windows stops at each in turn).
-  stopped: Option<(StoppedIn, usize, u64)>,
+  /// The row of `waiting` whose base, outside the pack, lay in a let-go window when the turn last stopped there, and
+  /// that let-go's number, until a unit resolves after it (A-864's push readers): met so again at the same place with
+  /// nothing resolved between, it is refused as one not held, so a stop always makes progress or ends (an object across
+  /// several let-go windows stops at each in turn; [`crate::away`]'s one rule).
+  stopped: WaitOnce<Stop>,
 }
 
 impl<'index, L: Locate + ?Sized> Reader<'index, L> {
@@ -1146,7 +1156,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
           source.chain.map_or(0, |chain| chain.depth),
           bytes,
         )),
-        None if keep.away().is_some() => None,
+        None if keep.content_away().is_some() => None,
         None => {
           return Err(Refusal::DeltaBaseMissing {
             at: *offset,
@@ -1430,7 +1440,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     (admission, keep): (&mut Admission, &mut K),
   ) -> Result<(State, Option<Made>), Refusal> {
     if let Base::Entry(entry) = base
-      && let Some(made) = self.applied(entry, &delta, expected, at, (admission, &*keep))?
+      && let Applied::Made(made) = self.applied(entry, &delta, expected, at, (admission, &*keep))?
     {
       keep.release(hold, admission);
       return Ok((State::Resolved(made.named), Some(made)));
@@ -1444,8 +1454,10 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     Ok((State::Waiting(waiting), None))
   }
 
-  /// `delta` applied to the entry at `base`, its bytes read back from `keep`, or `None` when that entry is itself a
-  /// delta still waiting. The object found must have the name an index placed it by.
+  /// `delta` applied to the entry at `base`, its bytes read back from `keep`: the object it made; or not yet, where
+  /// that entry is itself a delta still waiting, or where its read back met a let-go window `keep` names (B1b, goal 93
+  /// item 2b: a push's quarantine reads an in-pack base back through its own base's window; [`crate::away`]). The
+  /// object found must have the name an index placed it by.
   fn applied<K: Keep + ?Sized>(
     &self,
     base: usize,
@@ -1453,14 +1465,14 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     expected: Option<ObjectId>,
     at: u64,
     (admission, keep): (&mut Admission, &K),
-  ) -> Result<Option<Made>, Refusal> {
+  ) -> Result<Applied, Refusal> {
     let Some(Record {
       state: State::Resolved(source),
       offset,
       ..
     }) = self.entries.get(base)
     else {
-      return Ok(None);
+      return Ok(Applied::BaseWaiting);
     };
     if let Some(name) = expected
       && name != source.id
@@ -1471,17 +1483,14 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         found: source.id,
       });
     }
-    let content = match keep.content(base, &source.id) {
-      Some(content) => content,
-      // Base lies in a let-go window: leave this delta waiting so cooperative resolution brings the
-      // window back on the next turn instead of refusing during streaming pack intake.
-      None if keep.away().is_some() => return Ok(None),
-      None => {
-        return Err(Refusal::DeltaBaseMissing {
+    let Some(content) = keep.content(base, &source.id) else {
+      return match keep.content_away() {
+        Some(away) => Ok(Applied::BaseAway(away)),
+        None => Err(Refusal::DeltaBaseMissing {
           at: *offset,
           base: source.id,
-        });
-      }
+        }),
+      };
     };
     let depth = source.chain.map_or(0, |chain| chain.depth);
     let source = Source {
@@ -1490,7 +1499,9 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       content: &content,
       depth,
     };
-    self.apply_to_source(source, delta, at, admission).map(Some)
+    self
+      .apply_to_source(source, delta, at, admission)
+      .map(Applied::Made)
   }
 
   /// `delta`, the entry at `at`'s, applied to `source`: the object it makes, of the source's type, one delta deeper,
@@ -1576,7 +1587,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       pending,
       next: 0,
       outside: 0,
-      stopped: None,
+      stopped: WaitOnce::default(),
     }))
   }
 
@@ -1597,45 +1608,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let Some(mut resolving) = self.init_resolving(admission)? else {
       return Ok(true);
     };
-    let began = quantum.clock.now_ns();
-    let mut units = 0u64;
-    let done = loop {
-      if units > 0 && quantum.clock.now_ns().saturating_sub(began) >= quantum.ns {
-        break false;
-      }
-      units = units.saturating_add(1);
-      if let Some((parent, child)) = resolving.pending.pop() {
-        if self.resolve_pending_unit((parent, child), &mut resolving, (admission, &mut *keep))? {
-          self.resolving = Some(resolving);
-          return Ok(false);
-        }
-        continue;
-      }
-      if resolving.next < self.entries.len() {
-        let entry = resolving.next;
-        resolving.next = resolving.next.saturating_add(1);
-        self.list_children(entry, &resolving.waiting, &mut resolving.pending)?;
-        continue;
-      }
-      if let Some((key, child)) = resolving.waiting.get(resolving.outside).copied() {
-        let row = resolving.outside;
-        resolving.outside = resolving.outside.saturating_add(1);
-        if self.resolve_outside(key, child, (admission, &mut *keep))? {
-          resolving.stopped = None;
-          self.list_children(child, &resolving.waiting, &mut resolving.pending)?;
-        } else if let Some(at) = Outside::away(&*keep).or_else(|| Contents::away(&*keep))
-          && resolving.stopped != Some((StoppedIn::Outside, row, at))
-        {
-          // Its base lies in a let-go window: the turn stops here, the base to be brought back, the row taken again.
-          resolving.outside = row;
-          resolving.stopped = Some((StoppedIn::Outside, row, at));
-          self.resolving = Some(resolving);
-          return Ok(false);
-        }
-        continue;
-      }
-      break true;
-    };
+    let done = self.resolve_turn_loop(&mut resolving, (admission, keep), quantum)?;
     self.resolving = Some(resolving);
     if !done {
       return Ok(false);
@@ -1648,6 +1621,68 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       Some(first) => Err(self.unresolved(first)),
       None => Ok(true),
     }
+  }
+
+  /// Inner bounded loop for [`Reader::resolve_turn`].
+  fn resolve_turn_loop<K: Keep + Outside + ?Sized>(
+    &mut self,
+    resolving: &mut Resolving,
+    (admission, keep): (&mut Admission, &mut K),
+    quantum: crate::store::hook_view::Quantum<'_>,
+  ) -> Result<bool, Refusal> {
+    let began = quantum.clock.now_ns();
+    let mut units = 0u64;
+    loop {
+      if units > 0 && quantum.clock.now_ns().saturating_sub(began) >= quantum.ns {
+        return Ok(false);
+      }
+      units = units.saturating_add(1);
+      if let Some((parent, child)) = resolving.pending.pop() {
+        if self.resolve_pending_unit((parent, child), resolving, (admission, &mut *keep))? {
+          return Ok(false);
+        }
+        continue;
+      }
+      if resolving.next < self.entries.len() {
+        let entry = resolving.next;
+        resolving.next = resolving.next.saturating_add(1);
+        self.list_children(entry, &resolving.waiting, &mut resolving.pending)?;
+        continue;
+      }
+      if let Some((key, child)) = resolving.waiting.get(resolving.outside).copied() {
+        if self.resolve_outside_unit((key, child), resolving, (admission, &mut *keep))? {
+          return Ok(false);
+        }
+        continue;
+      }
+      return Ok(true);
+    }
+  }
+
+  /// One outside-base unit for [`Reader::resolve_turn_loop`]: returns `Ok(true)` if paused on
+  /// a let-go pack window.
+  fn resolve_outside_unit<K: Keep + Outside + ?Sized>(
+    &mut self,
+    (key, child): (Key, usize),
+    resolving: &mut Resolving,
+    (admission, keep): (&mut Admission, &mut K),
+  ) -> Result<bool, Refusal> {
+    let row = resolving.outside;
+    resolving.outside = resolving.outside.saturating_add(1);
+    if self.resolve_outside(key, child, (admission, &mut *keep))? {
+      resolving.stopped.answered();
+      self.list_children(child, &resolving.waiting, &mut resolving.pending)?;
+      return Ok(false);
+    }
+    if resolving
+      .stopped
+      .waits(keep.away().map(|at| Stop::Outside(row, at)))
+    {
+      // Its base lies in a let-go window: the turn stops here, the base to be brought back, the row taken again.
+      resolving.outside = row;
+      return Ok(true);
+    }
+    Ok(false)
   }
 
   /// [`Reader::resolve_turn`] in deferred-naming mode: applies ready waiting deltas via
@@ -1752,7 +1787,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let row = resolving.outside;
     resolving.outside = resolving.outside.saturating_add(1);
     if self.resolve_outside_deferred(key, child, (admission, &mut *keep, batch))? {
-      resolving.stopped = None;
+      resolving.stopped.answered();
       list_children_for_key(
         &self.entries,
         child,
@@ -1762,11 +1797,11 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       )?;
       return Ok(false);
     }
-    if let Some(at) = Outside::away(&*keep).or_else(|| Contents::away(&*keep))
-      && resolving.stopped != Some((StoppedIn::Outside, row, at))
+    if resolving
+      .stopped
+      .waits(keep.away().map(|at| Stop::Outside(row, at)))
     {
       resolving.outside = row;
-      resolving.stopped = Some((StoppedIn::Outside, row, at));
       return Ok(true);
     }
     Ok(false)
@@ -1781,7 +1816,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
   ) -> Result<DeferredUnit, Refusal> {
     match self.resolve_child_deferred(parent, child, (admission, &mut *keep, batch))? {
       ChildDeferred::Applied => {
-        resolving.stopped = None;
+        resolving.stopped.answered();
         list_children_for_key(
           &self.entries,
           child,
@@ -1796,28 +1831,11 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         resolving.pending.push((parent, child));
         Ok(DeferredUnit::NeedSettle)
       }
-      ChildDeferred::Away => {
-        let Some(at) = Contents::away(&*keep).or_else(|| Outside::away(&*keep)) else {
-          return Ok(DeferredUnit::Continue);
-        };
-        if resolving.stopped != Some((StoppedIn::Pending, child, at)) {
-          resolving.pending.push((parent, child));
-          resolving.stopped = Some((StoppedIn::Pending, child, at));
-          return Ok(DeferredUnit::Away);
-        }
-        if let Some(Record {
-          offset,
-          state: State::Resolved(source),
-          ..
-        }) = self.entries.get(parent)
-        {
-          return Err(Refusal::DeltaBaseMissing {
-            at: *offset,
-            base: source.id,
-          });
-        }
-        Ok(DeferredUnit::Continue)
+      ChildDeferred::Away(away) if resolving.stopped.waits(Some(Stop::Base(child, away))) => {
+        resolving.pending.push((parent, child));
+        Ok(DeferredUnit::Away)
       }
+      ChildDeferred::Away(_) => Err(self.unresolved(child)),
     }
   }
 
@@ -1919,18 +1937,14 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
             source.chain.map_or(0, |chain| chain.depth),
             bytes,
           ),
-          None
-            if Contents::away(keep)
-              .or_else(|| Outside::away(keep))
-              .is_some() =>
-          {
-            return Ok(AppliedParent::Away);
-          }
           None => {
-            return Err(Refusal::DeltaBaseMissing {
-              at: *offset,
-              base: source.id,
-            });
+            return match keep.content_away() {
+              Some(away) => Ok(AppliedParent::Away(away)),
+              None => Err(Refusal::DeltaBaseMissing {
+                at: *offset,
+                base: source.id,
+              }),
+            };
           }
         }
       }
@@ -2006,38 +2020,29 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
   }
 
   /// One pending child delta unit: resolves `child` against `parent`, or pauses the turn (`Ok(true)`)
-  /// when `parent`'s content lies in a let-go window, refusing `DeltaBaseMissing` if the same stop repeats.
+  /// when `parent`'s content lies in a let-go window, refusing as unresolved if the same stop repeats.
   fn resolve_pending_unit<K: Keep + Outside + ?Sized>(
     &mut self,
     (parent, child): (usize, usize),
     resolving: &mut Resolving,
     (admission, keep): (&mut Admission, &mut K),
   ) -> Result<bool, Refusal> {
-    if self.resolve_child(parent, child, (admission, &mut *keep))? {
-      resolving.stopped = None;
-      self.list_children(child, &resolving.waiting, &mut resolving.pending)?;
-      return Ok(false);
+    match self.resolve_child(parent, child, (admission, &mut *keep))? {
+      Applied::Made(()) => {
+        resolving.stopped.answered();
+        self.list_children(child, &resolving.waiting, &mut resolving.pending)?;
+        Ok(false)
+      }
+      Applied::BaseWaiting => Ok(false),
+      // Its base read back through a let-go window (B1b): the turn stops here, the pair taken again once the
+      // window is brought back; the same let-go met again with nothing resolved between is refused as a base held
+      // nowhere.
+      Applied::BaseAway(away) if resolving.stopped.waits(Some(Stop::Base(child, away))) => {
+        resolving.pending.push((parent, child));
+        Ok(true)
+      }
+      Applied::BaseAway(_) => Err(self.unresolved(child)),
     }
-    let Some(at) = Contents::away(&*keep).or_else(|| Outside::away(&*keep)) else {
-      return Ok(false);
-    };
-    if resolving.stopped != Some((StoppedIn::Pending, child, at)) {
-      resolving.pending.push((parent, child));
-      resolving.stopped = Some((StoppedIn::Pending, child, at));
-      return Ok(true);
-    }
-    if let Some(Record {
-      offset,
-      state: State::Resolved(source),
-      ..
-    }) = self.entries.get(parent)
-    {
-      return Err(Refusal::DeltaBaseMissing {
-        at: *offset,
-        base: source.id,
-      });
-    }
-    Ok(false)
   }
 
   /// The waiting deltas, `count` of them, each by its base's key, sorted: an index's offset becomes the entry there.
@@ -2153,20 +2158,20 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
   }
 
   /// Applies the delta at `child`, if still waiting, to the object at `parent`, and hands what it makes to `keep`:
-  /// whether it did.
+  /// whether it did ([`Applied::Made`]), or why not: the base still waiting, or its read back met a let-go window.
   fn resolve_child<K: Keep + ?Sized>(
     &mut self,
     parent: usize,
     child: usize,
     (admission, keep): (&mut Admission, &mut K),
-  ) -> Result<bool, Refusal> {
+  ) -> Result<Applied<()>, Refusal> {
     let Some(Record {
       offset,
       state: State::Waiting(waiting),
       ..
     }) = self.entries.get(child)
     else {
-      return Ok(false);
+      return Ok(Applied::BaseWaiting);
     };
     let applied = self.applied(
       parent,
@@ -2175,11 +2180,13 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       *offset,
       (admission, &*keep),
     )?;
-    let Some(made) = applied else {
-      return Ok(false);
+    let made = match applied {
+      Applied::Made(made) => made,
+      Applied::BaseWaiting => return Ok(Applied::BaseWaiting),
+      Applied::BaseAway(away) => return Ok(Applied::BaseAway(away)),
     };
     self.settle(child, made, (admission, keep))?;
-    Ok(true)
+    Ok(Applied::Made(()))
   }
 
   /// The waiting delta at `child` resolved as `made`: its record named, its delta's bytes given back to `keep`, and the
@@ -2244,8 +2251,8 @@ enum ChildDeferred {
   Skipped,
   /// `parent` is `PendingName` and an index `expected` id check needs it settled first.
   NeedSettle,
-  /// `parent` is `Resolved` but its content lies in a let-go pack window.
-  Away,
+  /// `parent` is `Resolved` but its content lies in a let-go pack window, keyed by its let-go number.
+  Away(u64),
 }
 
 /// Result of looking up a parent base and applying a delta in deferred mode.
@@ -2261,8 +2268,8 @@ enum AppliedParent {
   Skipped,
   /// `parent` must settle before applying.
   NeedSettle,
-  /// `parent` content lies in a let-go pack window.
-  Away,
+  /// `parent` content lies in a let-go pack window, keyed by its let-go number.
+  Away(u64),
 }
 
 impl AppliedParent {
@@ -2272,7 +2279,7 @@ impl AppliedParent {
       Self::Ready { .. } => ChildDeferred::Applied,
       Self::Skipped => ChildDeferred::Skipped,
       Self::NeedSettle => ChildDeferred::NeedSettle,
-      Self::Away => ChildDeferred::Away,
+      Self::Away(away) => ChildDeferred::Away(away),
     }
   }
 }

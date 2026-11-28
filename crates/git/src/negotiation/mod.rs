@@ -74,6 +74,23 @@ pub trait Graph {
 
   /// The object `id` names, when the store holds it.
   fn node(&self, id: &ObjectId) -> Option<Self::Node>;
+  /// The ids `tree`'s entries name, in the tree's order (main 01a20182's order of 2026-11-25: a walk takes a tree's
+  /// entries one a unit, so it reads their ids once and resolves each in its own unit, [`Graph::entry_node`]). By
+  /// default, [`Graph::entries`] named again.
+  fn entry_ids(&self, tree: Self::Node) -> Vec<ObjectId> {
+    self.entries(tree).map(|entry| self.id(entry)).collect()
+  }
+  /// Before `tree`'s ids are read ([`Graph::entry_ids`]): room a store's reads may keep for the walk's next trees,
+  /// charged to `admission` (main 01a20182's ruling of 2026-11-25: a fetch's tree reads rebuilt every chain from its
+  /// base). By default, nothing.
+  fn opening_tree(&self, tree: Self::Node, admission: &mut Admission) {
+    let _ = (tree, admission);
+  }
+  /// The object a tree's entry `id` names, as [`Graph::entries`] resolves it (a store keeps the first it cannot find as
+  /// a fault). By default, [`Graph::node`].
+  fn entry_node(&self, id: &ObjectId) -> Option<Self::Node> {
+    self.node(id)
+  }
   /// The name of `node`.
   fn id(&self, node: Self::Node) -> ObjectId;
   /// What kind of object `node` is.
@@ -96,6 +113,20 @@ pub trait Graph {
   ) -> Vec<(Self::Node, Option<Self::Node>)> {
     self.entries(tree).map(|entry| (entry, None)).collect()
   }
+  /// Unresolved entry ids of `tree` that differ from an already-visited `against` tree, each paired
+  /// with its matching-name counterpart subtree id in `against` when both are subtrees, so the walk
+  /// can resolve each entry in its own unit through [`Graph::entry_node`].
+  fn diff_entry_ids(
+    &self,
+    tree: Self::Node,
+    against: Self::Node,
+  ) -> Vec<(ObjectId, Option<ObjectId>)> {
+    self
+      .diff_entries(tree, against)
+      .into_iter()
+      .map(|(entry, base)| (self.id(entry), base.map(|base| self.id(base))))
+      .collect()
+  }
   /// The same entries, in the tree's order, each with its name: what a sparse filter asks its patterns of (A-640
   /// part 4).
   fn named_entries(&self, tree: Self::Node) -> impl Iterator<Item = (Self::Node, Vec<u8>)>;
@@ -103,6 +134,10 @@ pub trait Graph {
   fn size(&self, blob: Self::Node) -> u64;
   /// What an annotated tag names, when the store holds it.
   fn target(&self, tag: Self::Node) -> Option<Self::Node>;
+  /// A sent commit's trees begin to be walked: a graph that learns from the walk's work measures it here, what it holds
+  /// for that charged to `admission` (A-911: the ids one commit's trees resolve size its cache of positions). Nothing
+  /// by default.
+  fn commit_begun(&self, _admission: &mut Admission) {}
   /// What every ref names (`deepen-relative` measures from the client's shallow commits these reach).
   fn tips(&self) -> impl Iterator<Item = Self::Node>;
   /// The annotated tags the refs under `refs/tags/` name (`include-tag` sends those whose object the pack carries).
@@ -279,6 +314,103 @@ pub struct Counters {
   pub searched: u64,
   /// Trees the object enumeration opened.
   pub trees: u64,
+  /// The most entries one unit of the object enumeration took, resolved, judged and chosen before the walk asked
+  /// whether its step was spent (main 01a20182's order of 2026-11-25: a unit past the step quantum is the bounded-work
+  /// rule's bug signal, and a tree opened whole in one unit was one).
+  pub entries_most: u64,
+}
+
+/// The kind of a negotiation's unit (main 01a20182's order of 2026-11-25: 82 % of a clone's steps past the quantum were its
+/// choosing, the slowest 9.6 ms; which unit runs past it). Marked as each unit begins ([`last_unit`]), so an owner timing
+/// the units between its `spent` asks can tell them apart without the negotiation keeping a clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitKind {
+  /// A unit of `ready`'s search, and the cut begun after it.
+  Ready,
+  /// A unit of the cut's walk, and the selection begun after it (its sides set out; its tips painted a unit each,
+  /// [`UnitKind::Tips`]).
+  Cut,
+  /// A wanted or had tip painted, the selection's start (main's order of 2026-11-25: a clone's tips painted in the cut's
+  /// one unit ran 7.9 to 10.3 ms).
+  Tips,
+  /// A tree marked held.
+  Mark,
+  /// A tree opened: its ids read.
+  OpenTree,
+  /// A tree's entry taken.
+  TakeEntry,
+  /// A `sparse:oid` walk's entry.
+  Frame,
+  /// The commit walk's step.
+  Commits,
+  /// An edge's tree marked held.
+  Edges,
+  /// The haves' trees and blobs marked held.
+  Haves,
+  /// A sent commit's root tree begun.
+  Choose,
+  /// A want no run answers.
+  Wants,
+  /// A run's version joined to what the runs carry (`include-tag`).
+  Carried,
+  /// A tag ref looked at (`include-tag`).
+  Tags,
+  /// Nothing left: the selection's end.
+  Done,
+}
+
+/// How many kinds of unit there are ([`UnitKind::ALL`]).
+/// Shape: one a variant of [`UnitKind`].
+pub const KINDS: usize = 15;
+
+impl UnitKind {
+  /// Every kind, in order.
+  pub const ALL: [UnitKind; KINDS] = [
+    UnitKind::Ready,
+    UnitKind::Cut,
+    UnitKind::Tips,
+    UnitKind::Mark,
+    UnitKind::OpenTree,
+    UnitKind::TakeEntry,
+    UnitKind::Frame,
+    UnitKind::Commits,
+    UnitKind::Edges,
+    UnitKind::Haves,
+    UnitKind::Choose,
+    UnitKind::Wants,
+    UnitKind::Carried,
+    UnitKind::Tags,
+    UnitKind::Done,
+  ];
+}
+
+thread_local! {
+  /// The kind of the unit this thread's negotiation began last ([`last_unit`]).
+  static LAST_UNIT: core::cell::Cell<UnitKind> = const { core::cell::Cell::new(UnitKind::Done) };
+  /// The kind of the unit it would do next, marked as it asks whether its step is spent ([`next_unit`]).
+  static NEXT_UNIT: core::cell::Cell<UnitKind> = const { core::cell::Cell::new(UnitKind::Done) };
+}
+
+/// The kind of the unit this thread's negotiation would do next, as it asks its owner whether its step is spent: what a
+/// pace that asks whether the next unit fits (`slates_pace::Step::more_at`, A-783) weighs it by.
+pub fn next_unit() -> UnitKind {
+  NEXT_UNIT.with(core::cell::Cell::get)
+}
+
+/// Marks a unit of `kind` as the next the negotiation would do, before it asks whether its step is spent.
+pub(super) fn ask_next(kind: UnitKind) {
+  NEXT_UNIT.with(|next| next.set(kind));
+}
+
+/// The kind of the unit this thread's negotiation began last: an owner timing its units between `spent` asks reads it
+/// at each ask.
+pub fn last_unit() -> UnitKind {
+  LAST_UNIT.with(core::cell::Cell::get)
+}
+
+/// Marks a unit of `kind` begun on this thread.
+pub(super) fn begin_unit(kind: UnitKind) {
+  LAST_UNIT.with(|last| last.set(kind));
 }
 
 /// What a negotiation answered, and how.
@@ -565,7 +697,7 @@ pub fn negotiate<S: Graph>(
   admission: &mut Admission,
 ) -> Result<Outcome<S::Green, S::Node>, Refusal> {
   match begin(graph, request, admission)? {
-    Begun::Answered(outcome) => Ok(outcome),
+    Begun::Answered(outcome) => Ok(*outcome),
     Begun::Selecting(mut negotiating) => loop {
       if let Some(outcome) = negotiating.step(graph, admission, &mut || false)? {
         return Ok(outcome);
@@ -585,8 +717,8 @@ pub fn negotiate<S: Graph>(
 /// A negotiation begun (A-745): answered already (nothing, or the acknowledgments alone where no search could make it
 /// ready), or under way a unit at a time: `ready`'s search, the cut, and the choice of the pack's objects.
 pub enum Begun<G, N> {
-  /// Answered.
-  Answered(Outcome<G, N>),
+  /// Answered; boxed to match [`Begun::Selecting`]'s pointer size.
+  Answered(Box<Outcome<G, N>>),
   /// Under way ([`Negotiating::step`]); boxed, the walk being most of its size.
   Selecting(Box<Negotiating<G, N>>),
 }
@@ -665,10 +797,21 @@ impl<G: Copy, N: Copy + Ord + Into<u64> + TryFrom<u64>> Negotiating<G, N> {
     spent: &mut dyn FnMut() -> bool,
   ) -> Result<Option<Outcome<G, N>>, Refusal> {
     loop {
+      // The choice asks its own pace between its units and stops where it is spent.
+      let choosing = matches!(self.phase, Phase::Selecting(_));
       if let Some(outcome) = self.unit(graph, admission, spent)? {
         return Ok(Some(outcome));
       }
-      if graph.is_waiting() || spent() {
+      if graph.is_waiting() || choosing {
+        return Ok(None);
+      }
+      ask_next(match &self.phase {
+        Phase::Ready(..) => UnitKind::Ready,
+        Phase::Cut(..) => UnitKind::Cut,
+        Phase::Selecting(selecting) => selecting.unit_kind(),
+        Phase::Done => UnitKind::Done,
+      });
+      if spent() {
         return Ok(None);
       }
     }
@@ -681,6 +824,11 @@ impl<G: Copy, N: Copy + Ord + Into<u64> + TryFrom<u64>> Negotiating<G, N> {
     admission: &mut Admission,
     spent: &mut dyn FnMut() -> bool,
   ) -> Result<Option<Outcome<G, N>>, Refusal> {
+    match &self.phase {
+      Phase::Ready(..) => begin_unit(UnitKind::Ready),
+      Phase::Cut(..) => begin_unit(UnitKind::Cut),
+      _ => {}
+    }
     match core::mem::replace(&mut self.phase, Phase::Done) {
       Phase::Ready(mut readying, decided) => {
         let found = readying.unit(
@@ -723,7 +871,7 @@ impl<G: Copy, N: Copy + Ord + Into<u64> + TryFrom<u64>> Negotiating<G, N> {
             self.phase = Phase::Cut(cutting, decided);
             Ok(None)
           }
-          Some(cut) => self.select(graph, cut, *decided, admission).map(|()| None),
+          Some(cut) => self.select(cut, *decided, admission).map(|()| None),
         }
       }
       Phase::Selecting(mut selecting) => {
@@ -767,9 +915,8 @@ impl<G: Copy, N: Copy + Ord + Into<u64> + TryFrom<u64>> Negotiating<G, N> {
   }
 
   /// Begins the choice of the objects, the cut made.
-  fn select<S: Graph<Node = N, Green = G>>(
+  fn select(
     &mut self,
-    graph: &S,
     cut: shallow::Cut<N>,
     decided: Decided<N>,
     admission: &mut Admission,
@@ -779,7 +926,6 @@ impl<G: Copy, N: Copy + Ord + Into<u64> + TryFrom<u64>> Negotiating<G, N> {
       .charge_items::<Run<G>>(self.runs.len())
       .map_err(Refusal::PastAdmission)?;
     let selecting = objects::Selecting::begin(
-      graph,
       decided.asked,
       objects::Sides {
         wants: decided.wants,
@@ -788,8 +934,7 @@ impl<G: Copy, N: Copy + Ord + Into<u64> + TryFrom<u64>> Negotiating<G, N> {
         cut,
       },
       self.runs.clone(),
-      admission,
-    )?;
+    );
     self.phase = Phase::Selecting(Box::new(selecting));
     Ok(())
   }
@@ -807,10 +952,10 @@ pub fn begin<S: Graph>(
   let mut counters = Counters::default();
   let wants = ready::wants(graph, request.wants, admission)?;
   if wants.is_empty() && !request.wait_for_done {
-    return Ok(Begun::Answered(Outcome {
+    return Ok(Begun::Answered(Box::new(Outcome {
       answer: Answer::Nothing,
       counters,
-    }));
+    })));
   }
   let common = ready::common(graph, request.haves, admission)?;
   let client_shallow = shallow::client(graph, request.shallow, admission)?;
@@ -825,10 +970,10 @@ pub fn begin<S: Graph>(
       common: common.iter().map(|node| graph.id(*node)).collect(),
       ready: false,
     };
-    return Ok(Begun::Answered(Outcome {
+    return Ok(Begun::Answered(Box::new(Outcome {
       answer: Answer::Acknowledgments(acknowledgments),
       counters,
-    }));
+    })));
   }
   let deepening = shallow::Deepening::of(graph, request, admission)?;
   let asked = objects::Asked::of(request, admission)?;

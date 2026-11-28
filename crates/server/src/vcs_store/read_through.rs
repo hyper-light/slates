@@ -47,6 +47,8 @@ pub(crate) enum ReadThroughRefused {
     /// The offset in the pack the read asked from.
     at: u64,
   },
+  /// A Mercurial green's named file was not brought back by the revision its changeset names (A-887).
+  Mercurial(super::hg_named::HgNamedRefused),
 }
 
 /// How long a bring-back waits for each read of the node's store before it is refused `Unanswered` (module docs,
@@ -115,6 +117,59 @@ pub(crate) const BROUGHT_BACK_BYTES: &str = "vcs_store.read_through.brought_back
 
 /// Brings back the let-go window `waited` names (module docs): the bytes put back; 0 where it is back already.
 pub(crate) async fn bring_back(waited: Waited) -> Result<u64, ReadThroughRefused> {
+  bring_back_window(waited)
+    .await
+    .map(|brought| brought.map_or(0, |(_, len)| len))
+}
+
+/// Counter: the windows a write path brought back ([`BroughtBack`]: a green's build, a replica's build, a derivation)
+/// and let go again at its end (main 01a20182's ruling of 2026-11-24: a write-path bring-back lets go at its owner's end
+/// on every path; their bytes counted as a landed let-go's, `vcs_store::LANDED_LET_GO_BYTES`). Format: a counter name.
+pub(crate) const WRITE_PATH_LET_GO: &str = "vcs_store.read_through.write_path_let_go";
+
+/// The windows a write path brought back ([`bring_back_window`]), each let go again once the path ends, whichever way it
+/// ends ([`BroughtBack::let_go`]): a build or derivation reads a window it brought back as long as it runs, then gives it
+/// back, never leaving it held (main 01a20182's ruling of 2026-11-24, w-hg's sweep of the bring-back sites).
+#[derive(Debug, Default)]
+pub(crate) struct BroughtBack(Vec<slates_vcs::ContentId>);
+
+impl BroughtBack {
+  /// Keeps the window `brought` names, if one was brought back: the bytes it brought, 0 for none or a refusal.
+  pub(crate) fn keep(
+    &mut self,
+    brought: &Result<Option<(slates_vcs::ContentId, u64)>, ReadThroughRefused>,
+  ) -> u64 {
+    match brought {
+      Ok(Some((window, len))) => {
+        self.0.push(*window);
+        *len
+      }
+      _ => 0,
+    }
+  }
+
+  /// Lets go again each window kept ([`crate::vcs_store::let_go_read`]: a home holding it here keeps it, `Pinned`),
+  /// counted [`WRITE_PATH_LET_GO`]; none where the shard's state is not lent.
+  pub(crate) fn let_go(self) {
+    if self.0.is_empty() {
+      return;
+    }
+    let _ = with_state(|state| {
+      for window in &self.0 {
+        if crate::vcs_store::let_go_read(state, window).is_ok() {
+          state.count(WRITE_PATH_LET_GO, 1);
+        }
+      }
+    });
+  }
+}
+
+/// [`bring_back`], naming the window it brought back and its bytes; none where it is back already. A window brought back
+/// is cached by the repository whose git store holds its pack, within its grant (`vcs_share::read_backs`).
+pub(crate) async fn bring_back_window(
+  waited: Waited,
+) -> Result<Option<(slates_vcs::ContentId, u64)>, ReadThroughRefused> {
+  let pack = waited.pack;
   let found = with_state(|state| {
     let disk = state.vcs_disk.clone().ok_or(ReadThroughRefused::NoDisk)?;
     let content = state
@@ -126,7 +181,7 @@ pub(crate) async fn bring_back(waited: Waited) -> Result<u64, ReadThroughRefused
   })
   .ok_or(ReadThroughRefused::NoStore)??;
   let Some((disk, identity, (window, start, len))) = found else {
-    return Ok(0);
+    return Ok(None);
   };
   let end = start.saturating_add(len);
   let mut bytes = Vec::new();
@@ -157,8 +212,16 @@ pub(crate) async fn bring_back(waited: Waited) -> Result<u64, ReadThroughRefused
     {
       state.count(BROUGHT_BACK, 1);
       state.count(BROUGHT_BACK_BYTES, brought);
+      crate::vcs_share::read_backs::brought_back(
+        state,
+        window,
+        brought,
+        crate::vcs_share::read_backs::Holder::Pack(pack),
+      );
+      #[cfg(test)]
+      crate::vcs_share::read_backs::let_go_after_bring_back_where_forced(state, &window);
     }
-    put
+    put.map(|brought| (brought > 0).then_some((window, brought)))
   })
   .ok_or(ReadThroughRefused::NoStore)?
 }
@@ -167,6 +230,31 @@ pub(crate) async fn bring_back(waited: Waited) -> Result<u64, ReadThroughRefused
 mod tests {
   use slates_git::store::packed::Waited;
   use slates_vcs::ContentId;
+
+  /// A git changeset of repository number `repository` carrying `bytes` as its one `Payload` section, sequence 0, for a
+  /// test to land on the node's store.
+  fn payload_changeset(
+    repository: u128,
+    bytes: Vec<u8>,
+  ) -> (
+    slates_store::log::Header,
+    Vec<(slates_store::log::SectionKind, Vec<u8>)>,
+  ) {
+    let header = slates_store::log::Header {
+      tool: slates_store::log::Tool::Git,
+      repository,
+      sequence: 0,
+      judged_over: 0,
+      grant: 0,
+      work: 0,
+      time_ns: slates_rt::futures::now_ns(),
+      sections: 0,
+    };
+    (
+      header,
+      vec![(slates_store::log::SectionKind::Payload, bytes)],
+    )
+  }
 
   /// Goal 93 item 2a (main 01a20182's ruling of 2026-11-22 05:45: a home's RAM copy may go once its node's store holds
   /// the pack, brought back by identity on a read). Do: on a store-backed daemon, put a pack of three windows and a part
@@ -178,37 +266,33 @@ mod tests {
   #[test]
   fn a_let_go_window_is_brought_back_from_the_nodes_store_and_read_whole() {
     let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    // A repository makes the shard's content store.
+    crate::git_push::tests::git_repository_on(&daemon, "read-through");
     let (sent, got) = std::sync::mpsc::channel();
-    crate::daemon::observe_first(&daemon, move |state| {
-      // A repository makes the shard's content store.
-      let _ = crate::git_push::tests::git_repository(state, "read-through");
-      let window = state
-        .vcs_stores
-        .content()
-        .map_or(1 << 18, slates_vcs::ContentStore::window);
-      let bytes: Vec<u8> = (0..3 * window + 100)
-        .map(|at| u8::try_from(at % 251).unwrap())
-        .collect();
-      let len = u64::try_from(bytes.len()).unwrap();
-      let root = crate::vcs_store::within_budget(state, len, |stores| {
-        stores.content_mut().unwrap().put_object(&bytes).unwrap()
+    let (disk, header, parts, (window, bytes, len, root)) =
+      crate::daemon::observe_first(&daemon, |state| {
+        let window = state
+          .vcs_stores
+          .content()
+          .map_or(1 << 18, slates_vcs::ContentStore::window);
+        let bytes: Vec<u8> = (0..3 * window + 100)
+          .map(|at| u8::try_from(at % 251).unwrap())
+          .collect();
+        let len = u64::try_from(bytes.len()).unwrap();
+        let root = crate::vcs_store::within_budget(state, len, |stores| {
+          stores.content_mut().unwrap().put_object(&bytes).unwrap()
+        });
+        let (header, parts) = payload_changeset(1, bytes.clone());
+        (
+          state.vcs_disk.clone().unwrap(),
+          header,
+          parts,
+          (window, bytes, len, root),
+        )
       });
-      let header = slates_store::log::Header {
-        tool: slates_store::log::Tool::Git,
-        repository: 1,
-        sequence: 0,
-        judged_over: 0,
-        grant: 0,
-        work: 0,
-        time_ns: slates_rt::futures::now_ns(),
-        sections: 0,
-      };
-      let parts = vec![(slates_store::log::SectionKind::Payload, bytes.clone())];
-      assert!(crate::test_store::land_blocking(
-        state.vcs_disk.clone().unwrap(),
-        header,
-        parts
-      ));
+    // Landed from this thread, which waits, so the shard is never held through the store's commit.
+    assert!(crate::test_store::land_blocking(disk, header, parts));
+    crate::daemon::observe_first(&daemon, move |state| {
       let let_go = crate::vcs_store::within_budget(state, 0, |stores| {
         let content = stores.content_mut().unwrap();
         let ids: Vec<ContentId> = bytes.chunks(window).map(ContentId::of).collect();
@@ -280,43 +364,39 @@ mod tests {
   #[test]
   fn a_landed_packs_windows_go_but_those_a_home_holds_here() {
     let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    crate::git_push::tests::git_repository_on(&daemon, "landed-pins");
     let (sent, got) = std::sync::mpsc::channel();
-    crate::daemon::observe_first(&daemon, move |state| {
-      let _ = crate::git_push::tests::git_repository(state, "landed-pins");
-      let window = state
-        .vcs_stores
-        .content()
-        .map_or(1 << 18, slates_vcs::ContentStore::window);
-      let bytes: Vec<u8> = (0..6 * window + 100)
-        .map(|at| u8::try_from(at % 253).unwrap())
-        .collect();
-      let len = u64::try_from(bytes.len()).unwrap();
-      let ids: Vec<ContentId> = bytes.chunks(window).map(ContentId::of).collect();
-      let root = crate::vcs_store::within_budget(state, len, |stores| {
-        let content = stores.content_mut().unwrap();
-        let root = content.put_object(&bytes).unwrap();
-        for id in &ids {
-          content.hold(id).unwrap();
-          content.hold(id).unwrap();
-        }
-        root
+    let (disk, header, parts, (window, bytes, len, ids, root)) =
+      crate::daemon::observe_first(&daemon, |state| {
+        let window = state
+          .vcs_stores
+          .content()
+          .map_or(1 << 18, slates_vcs::ContentStore::window);
+        let bytes: Vec<u8> = (0..6 * window + 100)
+          .map(|at| u8::try_from(at % 253).unwrap())
+          .collect();
+        let len = u64::try_from(bytes.len()).unwrap();
+        let ids: Vec<ContentId> = bytes.chunks(window).map(ContentId::of).collect();
+        let root = crate::vcs_store::within_budget(state, len, |stores| {
+          let content = stores.content_mut().unwrap();
+          let root = content.put_object(&bytes).unwrap();
+          for id in &ids {
+            content.hold(id).unwrap();
+            content.hold(id).unwrap();
+          }
+          root
+        });
+        let (header, parts) = payload_changeset(2, bytes.clone());
+        (
+          state.vcs_disk.clone().unwrap(),
+          header,
+          parts,
+          (window, bytes, len, ids, root),
+        )
       });
-      let header = slates_store::log::Header {
-        tool: slates_store::log::Tool::Git,
-        repository: 2,
-        sequence: 0,
-        judged_over: 0,
-        grant: 0,
-        work: 0,
-        time_ns: slates_rt::futures::now_ns(),
-        sections: 0,
-      };
-      let parts = vec![(slates_store::log::SectionKind::Payload, bytes.clone())];
-      assert!(crate::test_store::land_blocking(
-        state.vcs_disk.clone().unwrap(),
-        header,
-        parts
-      ));
+    // Landed from this thread, which waits, so the shard is never held through the store's commit.
+    assert!(crate::test_store::land_blocking(disk, header, parts));
+    crate::daemon::observe_first(&daemon, move |state| {
       let here = state.shard;
       // An object the region holds here, sharing the pack's first window: that window is the one a home pins.
       let mut region_object = bytes.get(..window).unwrap().to_vec();
@@ -400,8 +480,8 @@ mod tests {
   #[test]
   fn a_window_brought_back_is_let_go_again_once_read() {
     let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    crate::git_push::tests::git_repository_on(&daemon, "read-again");
     let answered = crate::daemon::observe_first(&daemon, |state| {
-      let _ = crate::git_push::tests::git_repository(state, "read-again");
       let bytes = b"one window, read and let go again".to_vec();
       let id = ContentId::of(&bytes);
       crate::vcs_store::within_budget(state, 64, |stores| {
@@ -451,7 +531,7 @@ mod tests {
     let (cold, warm, expected) = crate::test_store::run_on_first(
       &daemon,
       || async {
-        let (here, object, expected, budget) = crate::state::with_state(|state| {
+        let (window, object, expected, disk) = crate::state::with_state(|state| {
           let window = state.store.content.chunk_bytes();
           state.vcs_stores.content_made(window).unwrap();
           let bytes = vec![b'x'; window * 2];
@@ -461,21 +541,13 @@ mod tests {
             &[crate::vcs_store::homes::TEST_OWNER],
           )
           .unwrap();
-          let header = slates_store::log::Header {
-            tool: slates_store::log::Tool::Git,
-            repository: 3,
-            sequence: 0,
-            judged_over: 0,
-            grant: 0,
-            work: 0,
-            time_ns: slates_rt::futures::now_ns(),
-            sections: 0,
-          };
-          assert!(crate::test_store::land_blocking(
-            state.vcs_disk.clone().unwrap(),
-            header,
-            vec![(slates_store::log::SectionKind::Payload, bytes.clone())],
-          ));
+          (window, object, bytes, state.vcs_disk.clone().unwrap())
+        })
+        .unwrap();
+        // Awaited in this task, so the shard serves on while the store commits.
+        let (header, parts) = payload_changeset(3, expected.clone());
+        assert!(disk.land(header, parts).await.is_ok());
+        let (here, budget) = crate::state::with_state(|state| {
           let here = state.shard;
           crate::vcs_store::let_go_landed_pack_among(state, &object, &[here]);
           let content = state.vcs_stores.content().unwrap();
@@ -487,12 +559,7 @@ mod tests {
               .copied(),
             Some(window as u64)
           );
-          (
-            here,
-            object,
-            bytes,
-            crate::fleet::live_budget().max_deadline_ns(),
-          )
+          (here, crate::fleet::live_budget().max_deadline_ns())
         })
         .unwrap();
         let cold = crate::vcs_store::homes::read(here, &[here], object, budget).await;
@@ -506,10 +573,10 @@ mod tests {
       std::time::Duration::from_secs(60),
     );
     daemon.stop();
-    assert_eq!(warm, Some((expected, true)), "the retry read every byte");
+    assert_eq!(warm, Ok((expected, true)), "the retry read every byte");
     assert_eq!(
       cold,
-      Some((expected, true)),
+      Ok((expected, true)),
       "the original cold read must also succeed"
     );
   }
@@ -525,39 +592,35 @@ mod tests {
   fn a_landed_pack_its_home_holds_is_let_go_and_read_back_through_its_record() {
     let (_store, daemon) = crate::test_store::audit_daemon_stored();
     let (sent, got) = std::sync::mpsc::channel();
+    let (disk, header, parts, (window, bytes, len, pack)) =
+      crate::daemon::observe_first(&daemon, |state| {
+        let window = state.store.content.chunk_bytes();
+        state.vcs_stores.content_made(window).unwrap();
+        let window = state
+          .vcs_stores
+          .content()
+          .map_or(1 << 18, slates_vcs::ContentStore::window);
+        let bytes: Vec<u8> = (0..3 * window + 77)
+          .map(|at| u8::try_from(at % 251).unwrap())
+          .collect();
+        let len = u64::try_from(bytes.len()).unwrap();
+        let (pack, _) = crate::vcs_store::homes::keep_for_region(
+          state,
+          &bytes,
+          &[crate::vcs_store::homes::TEST_OWNER],
+        )
+        .unwrap();
+        let (header, parts) = payload_changeset(3, bytes.clone());
+        (
+          state.vcs_disk.clone().unwrap(),
+          header,
+          parts,
+          (window, bytes, len, pack),
+        )
+      });
+    // Landed from this thread, which waits, so the shard is never held through the store's commit.
+    assert!(crate::test_store::land_blocking(disk, header, parts));
     crate::daemon::observe_first(&daemon, move |state| {
-      let window = state.store.content.chunk_bytes();
-      state.vcs_stores.content_made(window).unwrap();
-      let window = state
-        .vcs_stores
-        .content()
-        .map_or(1 << 18, slates_vcs::ContentStore::window);
-      let bytes: Vec<u8> = (0..3 * window + 77)
-        .map(|at| u8::try_from(at % 251).unwrap())
-        .collect();
-      let len = u64::try_from(bytes.len()).unwrap();
-      let (pack, _) = crate::vcs_store::homes::keep_for_region(
-        state,
-        &bytes,
-        &[crate::vcs_store::homes::TEST_OWNER],
-      )
-      .unwrap();
-      let header = slates_store::log::Header {
-        tool: slates_store::log::Tool::Git,
-        repository: 3,
-        sequence: 0,
-        judged_over: 0,
-        grant: 0,
-        work: 0,
-        time_ns: slates_rt::futures::now_ns(),
-        sections: 0,
-      };
-      let parts = vec![(slates_store::log::SectionKind::Payload, bytes.clone())];
-      assert!(crate::test_store::land_blocking(
-        state.vcs_disk.clone().unwrap(),
-        header,
-        parts
-      ));
       let here = state.shard;
       crate::vcs_store::let_go_landed_pack_among(state, &pack, &[here]);
       let ids: Vec<ContentId> = bytes.chunks(window).map(ContentId::of).collect();
@@ -585,7 +648,7 @@ mod tests {
           (offsets, window),
           (gone, windows),
           (let_go_bytes, len, pinned),
-          (read == Some(bytes), brought),
+          (read == Ok(bytes), brought),
         ));
       })
       .unwrap();
@@ -623,8 +686,8 @@ mod tests {
   #[test]
   fn a_landed_pack_owed_its_let_go_stays_whole_while_a_push_of_it_is_under_way() {
     let (_store, daemon) = crate::test_store::audit_daemon_stored();
-    let answered = crate::daemon::observe_first(&daemon, |state| {
-      let id = crate::git_push::tests::git_repository(state, "owed-under-push");
+    let id = crate::git_push::tests::git_repository_on(&daemon, "owed-under-push");
+    let answered = crate::daemon::observe_first(&daemon, move |state| {
       let window = state
         .vcs_stores
         .content()

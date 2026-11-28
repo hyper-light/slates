@@ -69,6 +69,34 @@ use crate::ops_doc::{NodeOrigin, Op, OpKind, OpsDoc};
 use crate::range::Range;
 use crate::verdict::MergeConflictClass;
 
+/// An increment's encoding under way ([`Increment::encode_step`]): its bytes so far and where it stands.
+#[derive(Debug, Default)]
+pub struct IncrementEncoding {
+  out: Vec<u8>,
+  stage: EncodeStage,
+  /// Where the header left the document's length to fill in.
+  at: usize,
+}
+
+/// Where an [`IncrementEncoding`] is.
+#[derive(Debug, Default)]
+enum EncodeStage {
+  /// Its id, base and the document length's place.
+  #[default]
+  Header,
+  /// Its ops document, from this piece.
+  Doc(usize),
+  /// Its inline bytes, from this offset.
+  Inline(usize),
+  /// Its evidence references, from this one.
+  Evidence(usize),
+  /// Its named runs, from this one.
+  Runs(usize),
+}
+
+/// Format: the bytes of an increment's encoded document length (a `u64`, [`Increment::encode`]).
+const DOC_LEN_BYTES: usize = 8;
+
 /// An increment submitted against a base version: the deriver's ops document and the sealed
 /// post-state its content operations' `src` offsets index into, and the evidence references the
 /// submitter attached (§4.16 `Increment.evidence`: "opaque to slates" — a green with
@@ -134,10 +162,94 @@ impl Increment {
     let doc_len = self.doc.encoded_len();
     let total = self.encoded_len_with(doc_len);
     IncrementEncoder {
-      out: Vec::with_capacity(total),
-      doc_len,
-      stage: EncodeStage::Header,
+      inner: IncrementEncoding {
+        out: Vec::with_capacity(total),
+        stage: EncodeStage::Header,
+        at: 0,
+      },
+      done: false,
     }
+  }
+
+  /// [`Increment::encode`] taken a slice at a time (A-920 6b: an import's revision of 9,000 files encoded whole in its
+  /// landing's entry step), from `encoding` ([`IncrementEncoding::default`]), a unit at least, until `spent`: its header,
+  /// its ops document a piece a unit ([`crate::ops_doc::OpsDoc::encode_piece`], its length filled in once every piece
+  /// is written), its inline bytes `chunk` a unit, then each evidence reference and named run a unit. Once it ends,
+  /// [`Increment::encode`]'s bytes.
+  pub fn encode_step(
+    &self,
+    encoding: &mut IncrementEncoding,
+    chunk: usize,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Option<Vec<u8>> {
+    loop {
+      if !self.encode_unit(encoding, chunk.max(1)) {
+        return Some(core::mem::take(&mut encoding.out));
+      }
+      if spent() {
+        return None;
+      }
+    }
+  }
+
+  /// One unit of [`Increment::encode_step`]: whether any is left.
+  fn encode_unit(&self, encoding: &mut IncrementEncoding, chunk: usize) -> bool {
+    let IncrementEncoding { out, stage, at } = encoding;
+    match stage {
+      EncodeStage::Header => {
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&self.base.to_le_bytes());
+        *at = out.len();
+        out.extend_from_slice(&0u64.to_le_bytes());
+        *stage = EncodeStage::Doc(0);
+      }
+      EncodeStage::Doc(piece) => {
+        if self.doc.encode_piece(*piece, out) {
+          *piece = piece.saturating_add(1);
+        } else {
+          // The document's length, now that its pieces are written, where the header left its place.
+          let doc = out.len().saturating_sub(at.saturating_add(DOC_LEN_BYTES));
+          if let Some(place) = out.get_mut(*at..at.saturating_add(DOC_LEN_BYTES)) {
+            place.copy_from_slice(&(doc as u64).to_le_bytes());
+          }
+          let inline = self.inline_post_state();
+          out.extend_from_slice(&(inline.len() as u64).to_le_bytes());
+          *stage = EncodeStage::Inline(0);
+        }
+      }
+      EncodeStage::Inline(from) => {
+        let inline = self.inline_post_state();
+        let to = from.saturating_add(chunk).min(inline.len());
+        out.extend_from_slice(inline.get(*from..to).unwrap_or_default());
+        *from = to;
+        if to >= inline.len() {
+          out.extend_from_slice(&(self.evidence.len() as u64).to_le_bytes());
+          *stage = EncodeStage::Evidence(0);
+        }
+      }
+      EncodeStage::Evidence(next) => match self.evidence.get(*next) {
+        Some(reference) => {
+          out.extend_from_slice(reference);
+          *next = next.saturating_add(1);
+        }
+        None if self.named.is_empty() => return false,
+        None => {
+          out.extend_from_slice(&(self.named.runs.len() as u64).to_le_bytes());
+          *stage = EncodeStage::Runs(0);
+        }
+      },
+      EncodeStage::Runs(next) => {
+        let Some(run) = self.named.runs.get(*next) else {
+          return false;
+        };
+        out.extend_from_slice(&run.identity.hash);
+        out.extend_from_slice(&run.identity.len.to_le_bytes());
+        out.extend_from_slice(&run.offset.to_le_bytes());
+        out.extend_from_slice(&run.len.to_le_bytes());
+        *next = next.saturating_add(1);
+      }
+    }
+    true
   }
 
   /// The post-state's inline bytes: the post-state itself, since a named run's bytes are read into a buffer of their
@@ -148,12 +260,12 @@ impl Increment {
 
   /// The post-state as the engine reads it: the inline bytes, then each named run's as read (A-760).
   pub fn post(&self) -> crate::named::Post<'_> {
-    crate::named::Post::of(&self.post_state, &self.named.read.0)
+    crate::named::Post::of(&self.post_state, &self.named.read, &self.named.runs)
   }
 
   /// The bytes of the `at`th named run read so far (A-760): what a turn's reader measures its progress by.
   pub fn read_run(&self, at: usize) -> Option<&[u8]> {
-    self.named.read.0.get(at).map(Vec::as_slice)
+    self.named.read.run_known(at)
   }
 
   /// Names `run` as the post-state's next bytes (A-760): the offset an op's `src` gives them.
@@ -166,10 +278,92 @@ impl Increment {
 
   /// The first named run whose bytes are not all read yet (A-760): none once the post-state is whole.
   pub fn unread(&self) -> Option<&crate::named::NamedRun> {
-    self.named.runs.iter().enumerate().find_map(|(at, run)| {
-      let read = self.named.read.0.get(at).map_or(0, Vec::len);
-      (u64::try_from(read).unwrap_or(u64::MAX) < run.len).then_some(run)
+    self.unread_among(&[])
+  }
+
+  /// Which of its named runs a replay of its chain entry reads (A-887; main 01a20182's ruling of 2026-11-24 02:17, one
+  /// rule for A-760's replay): every run but one the entry's apply names whole, by its place, true where it is read. A
+  /// run is named whole where a file the entry creates or splices is made of it alone whatever the file's length before
+  /// (one operation adds bytes, from the run's first byte to its last, and the file's length after is that run's for
+  /// any base), the run its object whole; and no other change of the entry, nor a payload of its document (an
+  /// attribute's value, a node's, a link's), reads a byte of it. The apply keeps no byte of such a file
+  /// (`Green::set_file`'s `insert_named`), so a replay that read the run would bring its text back only to drop it. A
+  /// file whose length after depends on its base is read, as the apply may make it.
+  pub fn replay_reads(&self, applied: &[crate::chain_entry::Applied]) -> Vec<bool> {
+    // One choice, the stepped one's ([`ReplayReads`]), taken to its end here.
+    let mut choosing = ReplayReads::default();
+    while !choosing.step(self, applied) {}
+    choosing.into_reads()
+  }
+
+  /// The files its chain entry's apply names whole ([`Increment::replay_reads`]'s rule), each with the object it is the
+  /// whole of: what a recovery's plan holds named after the entry (A-887).
+  pub fn named_whole_files(
+    &self,
+    applied: &[crate::chain_entry::Applied],
+  ) -> Vec<(String, crate::named::Identity)> {
+    let changed = changed_files(applied);
+    self
+      .named_wholes(&changed)
+      .into_iter()
+      .filter_map(|(change, run)| {
+        let (path, _, _) = changed.get(change)?;
+        let run = self.named.runs.get(run)?;
+        Some(((*path).to_owned(), run.identity))
+      })
+      .collect()
+  }
+
+  /// Each run's place in the post-state's address space, from its first byte to past its last.
+  fn run_spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let mut start = u64::try_from(self.post_state.len()).unwrap_or(u64::MAX);
+    self.named.runs.iter().map(move |run| {
+      let span = (start, start.saturating_add(run.len));
+      start = span.1;
+      span
     })
+  }
+
+  /// Each change of `changed` that makes its file of one run alone whatever its base, the run its object whole: the
+  /// change's place and the run's.
+  fn named_wholes(&self, changed: &[(&str, &[Op], bool)]) -> Vec<(usize, usize)> {
+    let spans: Vec<(u64, u64)> = self.run_spans().collect();
+    let mut wholes = Vec::new();
+    for (change, (_, ops, created)) in changed.iter().enumerate() {
+      let Some(op) = whole_adding_op(ops, *created) else {
+        continue;
+      };
+      // The run beginning where the operation reads, found by halving the ascending spans.
+      let Ok(run) = spans.binary_search_by_key(&op.src, |span| span.0) else {
+        continue;
+      };
+      let whole = self.named.runs.get(run).is_some_and(|named| {
+        op.len == named.len && named.offset == 0 && named.len == named.identity.len
+      });
+      if whole {
+        wholes.push((change, run));
+      }
+    }
+    wholes
+  }
+
+  /// [`Increment::unread`] among the runs `wanted` marks by place (a replay's, `Green::replay_reads`); every run where
+  /// `wanted` does not reach it.
+  pub fn unread_among(&self, wanted: &[bool]) -> Option<&crate::named::NamedRun> {
+    // From the first run not read whole: the runs before it are, so where every run is it answers with no walk (A-920:
+    // a landing's every apply scanned its 9,000 runs, all read).
+    let whole = self.named.read.whole_runs();
+    self
+      .named
+      .runs
+      .iter()
+      .enumerate()
+      .skip(whole)
+      .find_map(|(at, run)| {
+        let read = self.named.read.read_len(at);
+        let wants = wanted.get(at).copied().unwrap_or(true);
+        (wants && u64::try_from(read).unwrap_or(u64::MAX) < run.len).then_some(run)
+      })
   }
 
   /// Reads the next at most `slice` bytes of the named runs from `objects` (A-760; a step of the owner's, its copy
@@ -180,39 +374,77 @@ impl Increment {
     objects: &impl crate::named::Objects,
     slice: u64,
   ) -> Result<bool, crate::named::ObjectMissing> {
-    let Some(at) = self.named.runs.iter().enumerate().position(|(at, run)| {
-      let read = self.named.read.0.get(at).map_or(0, Vec::len);
-      u64::try_from(read).unwrap_or(u64::MAX) < run.len
-    }) else {
-      return Ok(true);
-    };
-    let Some(run) = self.named.runs.get(at).copied() else {
-      return Ok(true);
-    };
+    self.read_step_among(objects, slice, &[])
+  }
+
+  /// [`Increment::read_step`] over the runs `wanted` marks by place (a replay's, `Green::replay_reads`): whether every
+  /// one of them is read. A run `wanted` does not reach is read.
+  ///
+  /// One call reads on from the first run unread into the next, run after run, until its `slice` is spent, so reading
+  /// R runs whole takes calls in proportion to their bytes over the slice, never one a run; and a call walks the runs
+  /// once. Read a run a call, each call searching every run twice, a revision of 6,000 named files read in 713 ms on a
+  /// debug build against 168 ms for 3,000 (quadratic), one step of an import's staging.
+  pub fn read_step_among(
+    &mut self,
+    objects: &impl crate::named::Objects,
+    slice: u64,
+    wanted: &[bool],
+  ) -> Result<bool, crate::named::ObjectMissing> {
+    let mut budget = slice.max(1);
+    // From the first run not read whole: every run before it is (A-920: from the first run each call, a revision of 9,000
+    // runs read over many slices walked the runs read before at every one).
+    let mut at = self.named.read.whole_runs();
+    while let Some(run) = self.named.runs.get(at).copied() {
+      self.named.read.visit();
+      let read = self.named.read.read_len(at);
+      let read = u64::try_from(read).unwrap_or(u64::MAX);
+      if !wanted.get(at).copied().unwrap_or(true) || read >= run.len {
+        at = at.saturating_add(1);
+        continue;
+      }
+      // A run still owed, and nothing of the slice left for it.
+      if budget == 0 {
+        return Ok(false);
+      }
+      let took = self.read_into_run(objects, (at, run), budget)?;
+      budget = budget.saturating_sub(took);
+    }
+    Ok(true)
+  }
+
+  /// Reads the next at most `budget` bytes of run `at` (`run`) from `objects` into its buffer, reserved once at the
+  /// run's length: the bytes read. A refused read appends nothing.
+  fn read_into_run(
+    &mut self,
+    objects: &impl crate::named::Objects,
+    (at, run): (usize, crate::named::NamedRun),
+    budget: u64,
+  ) -> Result<u64, crate::named::ObjectMissing> {
     let missing = crate::named::ObjectMissing {
       identity: run.identity,
     };
-    while self.named.read.0.len() <= at {
-      self.named.read.0.push(Vec::new());
-    }
-    let buffer = self.named.read.0.get_mut(at).ok_or(missing)?;
-    if buffer.capacity() == 0 {
-      let whole = usize::try_from(run.len).map_err(|_| missing)?;
-      buffer.try_reserve_exact(whole).map_err(|_| missing)?;
-    }
-    let done = u64::try_from(buffer.len()).map_err(|_| missing)?;
-    let take = run.len.saturating_sub(done).min(slice.max(1));
-    let from = buffer.len();
-    let to = from
-      .checked_add(usize::try_from(take).map_err(|_| missing)?)
+    let done = self.named.read.read_len(at);
+    let take = run
+      .len
+      .saturating_sub(u64::try_from(done).map_err(|_| missing)?)
+      .min(budget);
+    let room = usize::try_from(take).map_err(|_| missing)?;
+    let total = usize::try_from(self.named.runs.total()).map_err(|_| missing)?;
+    let into = self
+      .named
+      .read
+      .next_room((at, total), room)
       .ok_or(missing)?;
-    buffer.resize(to, 0);
-    let into = buffer.get_mut(from..to).ok_or(missing)?;
-    if let Err(refused) = objects.read(&run.identity, run.offset.saturating_add(done), into) {
-      buffer.truncate(from);
+    let from = run
+      .offset
+      .saturating_add(u64::try_from(done).map_err(|_| missing)?);
+    let refused = objects.read(&run.identity, from, into).err();
+    self.named.read.settle(at, (room, refused.is_none()));
+    self.named.read.advance_whole(&self.named.runs);
+    if let Some(refused) = refused {
       return Err(refused);
     }
-    Ok(self.unread().is_none())
+    Ok(take)
   }
 
   /// The length of [`Increment::encode`]'s bytes, without making them: what a caller sizing an entry by it needs (A-728
@@ -265,7 +497,7 @@ impl Increment {
     let post_len = usize::try_from(reader.u64()?).map_err(|_| DocDecodeError::Truncated)?;
     let post_state = reader.bytes(post_len)?.to_vec();
     for op in doc.ops.iter().filter(|op| op.kind == OpKind::Mknod) {
-      special_payload(&doc, crate::named::Post::of(&post_state, &[]), op)?;
+      special_payload(&doc, crate::named::Post::inline(&post_state), op)?;
     }
     let evidence_count = usize::try_from(reader.u64()?).map_err(|_| DocDecodeError::Truncated)?;
     if evidence_count > reader.remaining() / EVIDENCE_BYTES {
@@ -311,7 +543,7 @@ fn decode_named(
   if count == 0 || count > reader.remaining() / RUN_BYTES {
     return Err(DocDecodeError::Truncated);
   }
-  let mut runs = Vec::with_capacity(count);
+  let mut runs = crate::named::RunTable::default();
   for _ in 0..count {
     let mut hash = [0u8; 32];
     let hash_len = hash.len();
@@ -422,12 +654,15 @@ pub struct Judged {
   /// The increment's post-state, from which the commit makes each mapped file ([`Effect::SetContent`]): its added bytes
   /// only, never a file.
   post_state: Vec<u8>,
-  /// Its named runs' bytes, taken from the work ([`Green::judge_named`], A-760): a whole text's buffer becomes the file.
-  read: Vec<Vec<u8>>,
+  /// Its named runs' bytes, taken from the work ([`Green::judge_named`], A-760), one buffer for them all.
+  read: crate::named::Read,
   /// Its named runs, which name the objects a file made whole of one is named for (A-760 (b), [`Green::name_of`]).
-  runs: Vec<crate::named::NamedRun>,
+  runs: crate::named::RunTable,
   /// Its files made so far, a slice a step before the commit ([`Green::make_step`], A-760).
   making: Making,
+  /// Whether its judge checked the reads its commit makes ([`Green::commit_reads`]); else its commit checks them a
+  /// slice at a time ([`Green::judge_named_reads_later`], A-920 piece 3a).
+  reads_checked: bool,
 }
 
 pub use crate::dims::NameHold;
@@ -577,97 +812,34 @@ pub struct Made {
   pub copied: u64,
 }
 
-/// Stage of cooperative sliced increment encoding ([`IncrementEncoder`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EncodeStage {
-  /// Writes `id`, `base`, and `doc_len`.
-  Header,
-  /// Writes `OpsDoc` pieces via [`crate::ops_doc::OpsDoc::encode_piece`].
-  Doc { piece: usize },
-  /// Writes `inline_post_state` in `slice_bytes` slices.
-  Post { off: usize },
-  /// Writes `evidence` and optional `named.runs` trailer.
-  Trailer,
-  /// Finished.
-  Done,
-}
-
 /// Cooperative sliced encoder producing bytes identical to [`Increment::encode`] without copying
-/// a multi-megabyte or 1 GiB post-state in a single shard turn.
+/// a multi-megabyte or 1 GiB post-state in a single shard turn, backed by [`IncrementEncoding`].
 pub struct IncrementEncoder {
-  out: Vec<u8>,
-  doc_len: usize,
-  stage: EncodeStage,
+  inner: IncrementEncoding,
+  done: bool,
 }
 
 impl IncrementEncoder {
   /// Advances encoding of `inc` by at most `slice_bytes` (at least one unit), returning `true`
   /// once the encoding is complete and ready for [`IncrementEncoder::finish`].
   pub fn step(&mut self, inc: &Increment, slice_bytes: u64) -> bool {
-    let budget = usize::try_from(slice_bytes.max(1)).unwrap_or(usize::MAX);
-    match self.stage {
-      EncodeStage::Header => {
-        self.out.extend_from_slice(&inc.id);
-        self.out.extend_from_slice(&inc.base.to_le_bytes());
-        self
-          .out
-          .extend_from_slice(&(u64::try_from(self.doc_len).unwrap_or(u64::MAX)).to_le_bytes());
-        self.stage = EncodeStage::Doc { piece: 0 };
-        false
-      }
-      EncodeStage::Doc { mut piece } => {
-        let start = self.out.len();
-        while self.out.len().saturating_sub(start) < budget {
-          if !inc.doc.encode_piece(piece, &mut self.out) {
-            let inline_len = u64::try_from(inc.inline_post_state().len()).unwrap_or(u64::MAX);
-            self.out.extend_from_slice(&inline_len.to_le_bytes());
-            self.stage = EncodeStage::Post { off: 0 };
-            return false;
-          }
-          piece = piece.saturating_add(1);
-        }
-        self.stage = EncodeStage::Doc { piece };
-        false
-      }
-      EncodeStage::Post { off } => {
-        let inline = inc.inline_post_state();
-        let end = off.saturating_add(budget).min(inline.len());
-        if let Some(slice) = inline.get(off..end) {
-          self.out.extend_from_slice(slice);
-        }
-        self.stage = if end >= inline.len() {
-          EncodeStage::Trailer
-        } else {
-          EncodeStage::Post { off: end }
-        };
-        false
-      }
-      EncodeStage::Trailer => {
-        let ev_len = u64::try_from(inc.evidence.len()).unwrap_or(u64::MAX);
-        self.out.extend_from_slice(&ev_len.to_le_bytes());
-        for reference in &inc.evidence {
-          self.out.extend_from_slice(reference);
-        }
-        if !inc.named.is_empty() {
-          let run_len = u64::try_from(inc.named.runs.len()).unwrap_or(u64::MAX);
-          self.out.extend_from_slice(&run_len.to_le_bytes());
-          for run in &inc.named.runs {
-            self.out.extend_from_slice(&run.identity.hash);
-            self.out.extend_from_slice(&run.identity.len.to_le_bytes());
-            self.out.extend_from_slice(&run.offset.to_le_bytes());
-            self.out.extend_from_slice(&run.len.to_le_bytes());
-          }
-        }
-        self.stage = EncodeStage::Done;
-        true
-      }
-      EncodeStage::Done => true,
+    if self.done {
+      return true;
     }
+    let budget = usize::try_from(slice_bytes.max(1)).unwrap_or(usize::MAX);
+    let start = self.inner.out.len();
+    while inc.encode_unit(&mut self.inner, budget) {
+      if self.inner.out.len().saturating_sub(start) >= budget {
+        return false;
+      }
+    }
+    self.done = true;
+    true
   }
 
   /// Returns the completed encoded bytes once [`IncrementEncoder::step`] returned `true`.
   pub fn finish(self) -> Vec<u8> {
-    self.out
+    self.inner.out
   }
 }
 
@@ -748,6 +920,11 @@ impl CheckpointEncoder {
 }
 
 impl Judged {
+  /// Its post-state as the engine reads it: the inline bytes and each named run's (A-760).
+  fn post(&self) -> crate::named::Post<'_> {
+    crate::named::Post::of(&self.post_state, &self.read, &self.runs)
+  }
+
   /// The increment it judged.
   pub fn id(&self) -> [u8; 32] {
     self.id
@@ -765,7 +942,7 @@ impl Judged {
 
   /// Recovers the moved `post_state` buffer (and named-run buffers) into `inc` if a pre-made
   /// verdict is discarded because the green's head moved before commit, avoiding any 1 GiB clone.
-  pub fn into_buffers(self) -> (Vec<u8>, Vec<Vec<u8>>) {
+  pub fn into_buffers(self) -> (Vec<u8>, crate::named::Read) {
     (self.post_state, self.read)
   }
 
@@ -773,13 +950,13 @@ impl Judged {
   /// file buffers in `effects` intact for [`Green::commit_judged_for`].
   pub fn restore_buffers_into(&mut self, inc: &mut Increment) {
     inc.post_state = core::mem::take(&mut self.post_state);
-    inc.named.read.0 = core::mem::take(&mut self.read);
+    inc.named.read = core::mem::take(&mut self.read);
   }
 
   /// Consumes a discarded pre-made verdict and restores its moved buffers back onto `inc`.
   pub fn restore_into(self, inc: &mut Increment) {
     inc.post_state = self.post_state;
-    inc.named.read.0 = self.read;
+    inc.named.read = self.read;
   }
 }
 
@@ -794,6 +971,10 @@ impl core::fmt::Debug for Judged {
 }
 
 /// A verdict held (A-635): what [`Green::judge`] reached, nothing of it applied.
+#[allow(
+  clippy::large_enum_variant,
+  reason = "an accepted verdict is the common outcome: boxing it would allocate per judgment, to shrink the rare refusals"
+)]
 #[derive(Debug)]
 pub enum Judgment {
   /// Accepted, and held until [`Green::commit_judged`].
@@ -882,6 +1063,25 @@ pub struct Computed {
   reached: Reached,
 }
 
+/// What [`Green::hold_begin`] begins: the hold of a verdict, or the judgment the cache or the checkpoint answers at once
+/// (an outcome, not a failure, so no `Result` carries it).
+pub(crate) enum HoldBegun {
+  /// Its verdict to hold ([`Green::hold_end`]).
+  Holding(Holding),
+  /// Answered at once.
+  Judged(Judgment),
+}
+
+/// A verdict being held ([`Green::hold_begin`], [`Green::hold_end`]): its units brought to the head, their effects
+/// and windows the verdict's flat lists (A-920 3l: gathered a unit at a time before, a list of each unit's moved and
+/// freed, and the free that emptied the allocator's region cost one step 1.2 ms).
+pub(crate) struct Holding {
+  verdict: position::Verdict,
+  /// What the chain records of the effects, where it was reached at the head with nothing since.
+  reached: Option<Vec<crate::chain_entry::Applied>>,
+  check_reads: bool,
+}
+
 /// What a computed verdict reached ([`Computed`]).
 enum Reached {
   /// The green that computed it had accepted the same increment before, as this version.
@@ -890,7 +1090,7 @@ enum Reached {
   /// conflicts.
   Verdict {
     /// The units, in order.
-    units: Vec<position::Unit>,
+    units: position::Verdict,
     /// What the chain records of every effect, when no unit holds a window.
     applied: Vec<crate::chain_entry::Applied>,
     /// Every unit's windows, in order.
@@ -899,17 +1099,11 @@ enum Reached {
 }
 
 impl Reached {
-  /// The verdict of `units`.
-  fn of(units: Vec<position::Unit>) -> Reached {
-    let windows: Vec<ConflictWindow> = units
-      .iter()
-      .flat_map(|unit| unit.windows.iter().cloned())
-      .collect();
+  /// The verdict of `units`: its windows, and what the chain records of its effects while it holds none.
+  fn of(units: position::Verdict) -> Reached {
+    let windows = units.windows.clone();
     let applied = if windows.is_empty() {
-      units
-        .iter()
-        .flat_map(|unit| unit.effects.iter().map(Effect::applied))
-        .collect()
+      units.effects.iter().map(Effect::applied).collect()
     } else {
       Vec::new()
     };
@@ -1217,6 +1411,42 @@ impl PathVersions {
 /// A per-path content history: for each path, the versions at which its bytes changed and the bytes
 /// then (`None` when removed), so any base version's content can be reconstructed for the identity
 /// check. The design's chain shares these copy-on-write; here they are full copies (owed).
+/// A green's checkpoint being built a unit at a time ([`Green::checkpoint_begin`], [`Green::checkpoint_unit`]; A-920 8a:
+/// built whole in one step, 52.5 ms of a wide import's checkpoint turn, debug, 48.3 of it its two copied trees' 18,002
+/// keys).
+#[derive(Debug)]
+pub struct CheckpointBuild {
+  /// The version it is the green's state at.
+  at: u64,
+  /// The copied trees' destinations whose keys it reads.
+  trees: Vec<String>,
+  /// The trees whose keys are gathered.
+  gathered: usize,
+  /// The gathered keys not yet read.
+  keys: BTreeSet<IdentityKey>,
+  /// The copied keys listed so far.
+  copied: crate::checkpoint::Tables,
+  /// The keys listed in [`CheckpointBuild::copied`].
+  listed: BTreeSet<IdentityKey>,
+}
+
+impl CheckpointBuild {
+  /// Whether its next unit is a whole part (a copied tree's keys gathered, or the checkpoint's rest made), which a
+  /// paced caller begins a step with, never ends one past its quantum (A-920 piece 2c's rule); else a key's read.
+  pub fn next_is_part(&self) -> bool {
+    self.gathered < self.trees.len() || self.keys.is_empty()
+  }
+}
+
+/// What a unit of [`Green::checkpoint_unit`] left.
+#[derive(Debug)]
+pub enum CheckpointStep {
+  /// Units are left.
+  More,
+  /// The checkpoint, built.
+  Built(Box<crate::checkpoint::Checkpoint>),
+}
+
 type ContentHistory = BTreeMap<String, Vec<(u64, Option<crate::history::Value>)>>;
 
 /// A per-path value history for a namespace dimension: the value at each version the path changed,
@@ -1813,9 +2043,43 @@ pub struct Green {
   /// is no longer reconstructible. The service keeps the floor at the oldest version any live reader
   /// — a work's base, a pinned attachment — can still name.
   folded_below: u64,
+  /// A fold of the histories below [`Green::folded_below`] still being taken a unit at a time ([`Green::fold_begin`],
+  /// A-920 11a); every fold begun after finishes it first.
+  folding: Option<Box<Folding>>,
   /// The paths merged through the content fast path (the non-vacuity counter). A cell, so the verdict stays a function
   /// of an immutable green (A-658), as `deltas_visited` is.
   fast_path_hits: std::cell::Cell<u64>,
+  /// The effect lists a verdict's units allocated of their own (A-920 3l: none, since a unit writes into its verdict's
+  /// flat lists; one each had been freed a unit at a time, and the free that emptied the allocator's region cost a
+  /// gathering's step 1.2 ms). A cell, as `fast_path_hits` is.
+  unit_effect_lists: std::cell::Cell<u64>,
+  /// The children directory removals counted, and the units that counted them (A-920: a child a unit, never the
+  /// directory's whole tree in its removal's one unit, 4.96 ms debug at 9,000 files). Cells, as `fast_path_hits` is.
+  rmdir_children: std::cell::Cell<(u64, u64)>,
+  /// The entries resolutions' ends took and the units that took them (A-920: an entry a unit in a judge's steps, never
+  /// the end whole in one, 5.86 ms debug at 9,000 paths). A cell, as `fast_path_hits` is.
+  resolution_ends: std::cell::Cell<(u64, u64)>,
+  /// The changed paths a commit put in a tree set of its own (A-920 3m: none, since its paths are ordered a unit at a
+  /// time with no tree; 9,000 String clones and their nodes had been 0.73-0.78 ms of one step, debug).
+  commit_tree_paths: u64,
+  /// The changed paths' Strings a commit made, each the one its change entry keeps (A-920 3m's non-vacuity count: one a
+  /// distinct path the effects change, made once).
+  commit_paths_made: u64,
+  /// The effects commits walked for their node moves ([`Green::node_moves`]; A-920: none where no node has a link and
+  /// the version makes none, since then no link survives a home; a move of 9,000 files had walked its 18,000 effects in
+  /// one unit, 7.99 ms debug, finding no move).
+  node_moves_walked: u64,
+  /// The units of commits' node moves that walked an effect (A-920, main's ruling of 2026-11-27 02:03): as many as the
+  /// effects walked where each unit walks one; one for a move of 9,000 files, whole, which walked 18,000 in it.
+  node_moves_units: u64,
+  /// The plans of a replay's reads applies began ([`Increment::replay_reads`]; A-920: none where every named run is
+  /// read already, as a landing reads them all before its apply begins; the plan, a pass over every effect and run, had
+  /// been 4.46 ms of one step at 9,000 files, debug, answering that none was unread).
+  replay_plans: u64,
+  /// The byte buffers commits let go for files named for their run's object (A-920 3n's non-vacuity count: none, since
+  /// such a file is given no bytes; each had been a run's own buffer, freed a commit unit at a time, and the free that
+  /// emptied the allocator's region cost one unit about 1 ms of the kernel's time).
+  named_buffers_freed: u64,
   /// The units of computed verdicts judged again because the green moved since they were computed
   /// ([`Green::judged_again`], A-658).
   judged_again: u64,
@@ -1943,6 +2207,90 @@ fn changed_at<K: Clone, V: Clone>(
 /// bytes and its piece list.
 fn current_bytes(value: &crate::history::Value) -> usize {
   value.own_len().saturating_add(value.list_bytes())
+}
+
+#[cfg(test)]
+thread_local! {
+  /// The paths this thread's folds visited ([`Green::fold_history_before`]): the changes since each fold's last floor,
+  /// never the green, which `fold_tests` counts.
+  pub(crate) static FOLD_PATHS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A fold of a green's histories below a floor being taken a unit at a time ([`Green::fold_begin`], A-920 11a).
+#[derive(Debug, Default)]
+struct Folding {
+  /// The floor it folds to.
+  floor: u64,
+  /// The floor it folds from.
+  previous: u64,
+  /// The history and change-index bytes when it began, what it released counted from.
+  before: usize,
+  /// Where it stands.
+  phase: FoldPhase,
+  /// The versions whose change-index entries the phase walks: from the last floor to this one while gathering, the
+  /// floor passed while moving them below it.
+  versions: Vec<u64>,
+  /// The version of [`Folding::versions`] being walked.
+  version_at: usize,
+  /// The entry of that version next.
+  entry_at: usize,
+  /// The paths of the version being moved below the floor, read once at its first unit.
+  version_paths: Option<Vec<String>>,
+  /// The paths gathered so far.
+  touched: BTreeSet<String>,
+  /// The paths to fold, in order, once gathered.
+  paths: Vec<String>,
+  /// The next of the phase's paths, values or alone paths.
+  at: usize,
+  /// The content values the content folds dropped, each let go a unit (taken as it is).
+  dropped: Vec<Option<crate::history::Value>>,
+  /// The paths the content folds left their latest value alone.
+  alone: Vec<String>,
+  /// The special nodes the folds dropped.
+  specials: usize,
+}
+
+/// Where a [`Folding`] stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FoldPhase {
+  /// Gathering the paths the change index names from the last floor to this one.
+  #[default]
+  Touching,
+  /// Letting the copies' kept fixes go.
+  Fixes,
+  /// Moving the versions the floor passed below the change index's floor.
+  Changes,
+  /// Folding each path's content history.
+  Content,
+  /// Letting go each content value dropped.
+  Release,
+  /// Naming whole each path left its latest value alone.
+  Alone,
+  /// Folding each path's other histories.
+  Rest,
+  /// Ended.
+  Ended,
+}
+
+/// Folds `path`'s history in `histories` below `floor`, where it holds one ([`fold_entries`]).
+fn fold_one<T>(histories: &mut BTreeMap<String, Vec<(u64, T)>>, path: &str, floor: u64) {
+  if let Some(history) = histories.get_mut(path) {
+    fold_entries(history, floor);
+  }
+}
+
+/// Folds the history of each of `paths` that `histories` holds below `floor` ([`fold_entries`]).
+#[cfg(test)]
+fn fold_paths<T>(
+  histories: &mut BTreeMap<String, Vec<(u64, T)>>,
+  paths: &BTreeSet<String>,
+  floor: u64,
+) {
+  for path in paths {
+    if let Some(history) = histories.get_mut(path) {
+      fold_entries(history, floor);
+    }
+  }
 }
 
 /// Folds one `(version, value)` history below `floor`: drops every entry recorded before `floor`
@@ -2326,6 +2674,71 @@ fn made_len(base_len: u64, ops: &[Op], post_len: u64) -> u64 {
   out.saturating_add(base_len.saturating_sub(pos))
 }
 
+/// The files a chain entry's changes make from the post-state: each one's path, its operations, and whether it is made
+/// from nothing (a copy's destination is read from its source, so it counts as made over a base).
+fn changed_files(applied: &[crate::chain_entry::Applied]) -> Vec<(&str, &[Op], bool)> {
+  use crate::chain_entry::Applied;
+  applied
+    .iter()
+    .filter_map(|change| match change {
+      Applied::Spliced(path, ops) => Some((path.as_str(), ops.as_slice(), false)),
+      Applied::Created(path, ops) => Some((path.as_str(), ops.as_slice(), true)),
+      Applied::Copied { dst, ops, .. } => Some((dst.as_str(), ops.as_slice(), false)),
+      _ => None,
+    })
+    .collect()
+}
+
+/// The one operation that makes a file under `ops` whole from the post-state whatever the file's length before (made
+/// from nothing where `created`): it alone adds bytes, and the file's length after is its length from no base and
+/// from any. None where a byte of the base may survive.
+fn whole_adding_op(ops: &[Op], created: bool) -> Option<&Op> {
+  let mut adding = ops.iter().filter(|op| adds_content(op.kind));
+  let (Some(op), None) = (adding.next(), adding.next()) else {
+    return None;
+  };
+  let bases: &[u64] = if created { &[0] } else { &[0, ANY_BASE_LEN] };
+  bases
+    .iter()
+    .all(|base| applied_len(*base, ops) == op.len)
+    .then_some(op)
+}
+
+/// Whether a splice of `ops` over a file reads its base: unless one operation makes the file whole whatever its length
+/// before (A-887: a recovery brings back a named base only for a change that reads it).
+pub fn splice_reads_base(ops: &[Op]) -> bool {
+  whole_adding_op(ops, false).is_none()
+}
+
+/// Marks read every run of `spans` (ascending, each from its first byte to past its last) that `op` takes a byte of, but
+/// `except`, the run its change makes whole ([`Increment::replay_reads`]): the first found by halving, the rest in turn.
+fn mark_runs_read(spans: &[(u64, u64)], op: &Op, except: Option<usize>, read: &mut [bool]) {
+  if op.src == u64::MAX {
+    return;
+  }
+  let end = op.src.saturating_add(op.len);
+  let first = spans.partition_point(|span| span.1 <= op.src);
+  for (at, span) in spans.iter().enumerate().skip(first) {
+    if span.0 >= end {
+      break;
+    }
+    if Some(at) != except
+      && let Some(marked) = read.get_mut(at)
+    {
+      *marked = true;
+    }
+  }
+}
+
+/// Whether an operation of `kind` adds bytes to a file from the post-state.
+fn adds_content(kind: OpKind) -> bool {
+  matches!(kind, OpKind::Overwrite | OpKind::Insert | OpKind::Extend)
+}
+
+/// Format: a file's length before a splice standing for any length but none ([`Increment::replay_reads`]): a splice
+/// whose length after is the same from no base and from this one is the same from every base its operations reach.
+const ANY_BASE_LEN: u64 = u64::MAX >> 1;
+
 /// The length [`apply`] makes of a base of `base_len` bytes under `ops`, without making it (A-760).
 fn applied_len(base_len: u64, ops: &[Op]) -> u64 {
   let mut out = 0u64;
@@ -2390,7 +2803,7 @@ pub(crate) fn segments(base_len: u64, ops: &[Op]) -> Vec<Segment> {
 
 /// The named run `ops` make a base of `base_len` bytes into, whole and alone, by its place in `post`: one op adds
 /// exactly that run's bytes and the file is no longer than it, so nothing else of the base or the post-state is in it.
-fn sole_run(base_len: u64, ops: &[Op], post: &crate::named::Post<'_>) -> Option<usize> {
+fn sole_run(base_len: u64, ops: &[Op], places: &BTreeMap<(u64, u64), usize>) -> Option<usize> {
   let mut adding = ops
     .iter()
     .filter(|op| matches!(op.kind, OpKind::Overwrite | OpKind::Insert | OpKind::Extend));
@@ -2398,29 +2811,57 @@ fn sole_run(base_len: u64, ops: &[Op], post: &crate::named::Post<'_>) -> Option<
   if adding.next().is_some() || applied_len(base_len, ops) != op.len {
     return None;
   }
-  post.whole_run(op.src, op.len)
+  places.get(&(op.src, op.len)).copied()
 }
 
-/// Moves each of `wholes`' runs' buffers into its file (A-760, [`alone`]): last, once every other file is
-/// made, since a moved buffer shortens the post-state's address space under every later run.
-fn move_whole_runs(effects: &mut [Effect], read: &mut [Vec<u8>], wholes: &[(usize, usize)]) {
+/// Each whole file's place with its run, and each file named for its run's object with that object's identity.
+type WholesAndNames<'lists> = (
+  &'lists [(usize, usize)],
+  &'lists [(usize, crate::named::Identity)],
+);
+
+/// Gives each of `wholes`' files its run's bytes (A-760, [`alone`]): last, once every other file is made. A file named
+/// for its run's object (`names`, [`named_files`]) holds it by its name alone and takes no bytes, so nothing is made for
+/// it, nor let go at its commit (A-920 3n); any other takes a copy of its run's bytes, which it keeps.
+fn move_whole_runs(
+  effects: &mut [Effect],
+  read: &crate::named::Read,
+  (wholes, names): WholesAndNames<'_>,
+) {
   for &(place, run) in wholes {
-    if let (Some(Effect::SetContent(_, bytes @ None, ..)), Some(buffer)) =
-      (effects.get_mut(place), read.get_mut(run))
-    {
-      *bytes = Some(core::mem::take(buffer));
+    if let Some(Effect::SetContent(_, bytes @ None, ..)) = effects.get_mut(place) {
+      *bytes = Some(if holds_place(names, place) {
+        Vec::new()
+      } else {
+        read.run(run).to_vec()
+      });
     }
   }
 }
 
 /// The files of `sole` ([`Green::sole_runs`]) whose run no other file of the version is made of: the ones that take its
 /// buffer ([`move_whole_runs`]), since a buffer moves into one file.
+///
+/// Each run's files counted once, so the choice is the files' count times its logarithm: counted file by file against
+/// every other, a revision of 4,500 files spent 121 ms here on a debug build against 54 ms for 3,000 (goal 93).
 fn alone(sole: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+  let mut files_of: BTreeMap<usize, usize> = BTreeMap::new();
+  for (_, run) in &sole {
+    let count = files_of.entry(*run).or_insert(0);
+    *count = count.saturating_add(1);
+  }
   sole
-    .iter()
-    .copied()
-    .filter(|(_, run)| sole.iter().filter(|(_, other)| other == run).count() == 1)
+    .into_iter()
+    .filter(|(_, run)| files_of.get(run) == Some(&1))
     .collect()
+}
+
+/// Whether `place` is one of `places`' (each an effect's place first, ascending, as [`Green::sole_runs`] gives them
+/// and [`alone`] and [`named_files`] keep them): a halving search, not a walk of every one.
+fn holds_place<T>(places: &[(usize, T)], place: usize) -> bool {
+  places
+    .binary_search_by_key(&place, |(held, _)| *held)
+    .is_ok()
 }
 
 /// The files of `sole` ([`Green::sole_runs`]) named for an object (A-760 (b), [`Green::name_of`]): each whose run of
@@ -2432,17 +2873,42 @@ fn named_files(
 ) -> Vec<(usize, crate::named::Identity)> {
   sole
     .iter()
-    .filter_map(|(place, run)| {
-      let run = runs.get(*run)?;
-      (run.offset == 0 && run.len == run.identity.len).then_some((*place, run.identity))
-    })
+    .filter_map(|(place, run)| Some((*place, whole_object(runs, *run)?)))
     .collect()
+}
+
+/// What the preparation keeps of its sole runs as it finds them ([`note_sole`]): each file's place and run, each run's
+/// count of files, and each whole object's file and name.
+type SoleNotes<'n> = (
+  &'n mut Vec<(usize, usize)>,
+  &'n mut BTreeMap<usize, usize>,
+  &'n mut Vec<(usize, crate::named::Identity)>,
+);
+
+/// The file at `place`, made of run `found` alone, kept as the preparation finds it ([`Prep::Sole`]): its run, its
+/// run's count of files ([`alone`]'s), and its name where the run is its object whole ([`named_files`]'s).
+fn note_sole(
+  (sole, files_of, names): SoleNotes<'_>,
+  (place, found): (usize, usize),
+  runs: &[crate::named::NamedRun],
+) {
+  sole.push((place, found));
+  let count = files_of.entry(found).or_insert(0);
+  *count = count.saturating_add(1);
+  names.extend(whole_object(runs, found).map(|identity| (place, identity)));
+}
+
+/// The object run `run` of `runs` is whole, from its first byte, its length the object's: what a file made of it alone
+/// is named for ([`named_files`]); none for a run that is part of its object.
+fn whole_object(runs: &[crate::named::NamedRun], run: usize) -> Option<crate::named::Identity> {
+  let run = runs.get(run)?;
+  (run.offset == 0 && run.len == run.identity.len).then_some(run.identity)
 }
 
 /// [`apply`], for the history's oracle (`crate::history`'s tests).
 #[cfg(test)]
 pub(crate) fn apply_for_tests(base: &[u8], ops: &[Op], post_state: &[u8]) -> Vec<u8> {
-  apply(base, ops, crate::named::Post::of(post_state, &[]))
+  apply(base, ops, crate::named::Post::inline(post_state))
 }
 
 /// Appends `len` bytes at `src` of `from` to `out`, clamped to `from`'s bounds.
@@ -2497,6 +2963,48 @@ struct Resolved {
 }
 
 impl Resolved {
+  /// One entry of the resolution let go, from the first of its collections that holds any, its copies' resolution
+  /// last: whether one was (A-920 piece 3h: let go whole, a revision of 9,000 files' resolution and decision took 1.5 ms
+  /// of one step on a debug build and 1.1 ms on a release one, the judge's).
+  pub(super) fn release_one(&mut self) -> bool {
+    self.content.pop_first().is_some()
+      || self.creates.pop_first().is_some()
+      || self.specials.pop_first().is_some()
+      || self.invalid.pop_first().is_some()
+      || self.across_copies.pop_first().is_some()
+      || self.unlinks.pop_first().is_some()
+      || self.mkdirs.pop_first().is_some()
+      || self.rmdirs.pop_first().is_some()
+      || self.modes.pop_first().is_some()
+      || self.symlinks.pop_first().is_some()
+      || self.hardlinks.pop_first().is_some()
+      || self.renames.pop_first().is_some()
+      || self.xattr_sets.pop().is_some()
+      || self.xattr_removes.pop().is_some()
+      || self.copies.pop_first().is_some()
+      || self.resolution_establishes.pop_first().is_some()
+      || self.release_copied_one()
+  }
+
+  /// One entry of the copies' resolution let go, and it with its last: whether one was.
+  fn release_copied_one(&mut self) -> bool {
+    let Some(copied) = self.copied.as_mut() else {
+      return false;
+    };
+    if !copied.release_one() {
+      self.copied = None;
+    }
+    true
+  }
+
+  /// The resolution's end once every op is resolved ([`Green::resolve_some`]): each IPC node made at a path the work
+  /// also does anything else at is invalid, and the copies split from what lands in their trees.
+  fn finish_resolving(&mut self) {
+    // One end, the stepped one's: taken to its end here ([`finishing::Finishing`], an entry a unit in a judge's steps).
+    let mut finishing = finishing::Finishing::default();
+    while !finishing.step(self) {}
+  }
+
   /// The paths this increment removes (unlinks, rmdirs and rename sources) — a directory removal's
   /// emptiness check consults this so a directory emptied within the same increment is removable.
   fn cleared(&self) -> BTreeSet<String> {
@@ -2566,9 +3074,408 @@ impl Resolved {
   }
 }
 
-/// What a commit applies once every other effect has landed ([`Green::commit`]): the files it removes, then the files it
+/// What a commit applies once every other effect has landed ([`Green::commit_step`]): the files it removes, then the files it
 /// sets. Removals come first, so a rename's source removal never deletes a file the same increment recreates or renames
 /// into at that path.
+/// A held verdict being committed a slice at a time ([`Green::begin_committing`]): the run that commits it, its
+/// increment's post-state and named runs, and what its verdict resolved it to.
+pub struct Committing {
+  run: Applying,
+  post_state: Vec<u8>,
+  runs: crate::named::RunTable,
+  applied: Vec<crate::chain_entry::Applied>,
+}
+
+impl core::fmt::Debug for Committing {
+  fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    formatter
+      .debug_struct("Committing")
+      .field("run", &self.run)
+      .finish()
+  }
+}
+
+/// What [`Green::begin_applying`] makes of a recorded version: a run to take on a slice at a time, or the version its
+/// entry is answered with at once, nothing begun.
+pub enum Begun {
+  /// Begun: taken on by [`Green::apply_step`] until it ends.
+  Applying(Box<Applying>),
+  /// Answered at once: the version the green owing a push stands for, an accepted increment's, or the head.
+  Answered(u64),
+}
+
+/// What one [`Green::apply_step`] came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyStep {
+  /// More of the run is left.
+  More,
+  /// The run ended: the version it committed.
+  Done(u64),
+  /// The run ended committing nothing: the head (an apply with no owner to lend it texts, [`Green::apply_recorded`]).
+  Answered(u64),
+  /// The run waits for these texts, held by name alone with no bytes lent (A-760 (b) 4d), and has undone the slice that
+  /// met them: its owner lends them (`Green::lend`) and takes it on again, which makes that slice again. What the owner
+  /// learned by walking every effect first (`Green::recorded_unlent`), met a slice at a time instead.
+  Lend(BTreeSet<crate::named::Identity>),
+}
+
+/// What a step of [`Green::committing_step`] left.
+#[derive(Debug)]
+pub enum CommitStep {
+  /// More of the commit is left.
+  More,
+  /// The commit waits for these texts, held by name alone with no bytes lent, met by its check of its reads, and has
+  /// undone the slice that met them: its owner lends them (`Green::lend`) and takes it on again (as [`ApplyStep::Lend`]).
+  Lend(BTreeSet<crate::named::Identity>),
+  /// Committed: its version, and what the chain records of it.
+  Committed(u64, Vec<crate::chain_entry::Applied>),
+}
+
+/// A recorded version being applied a slice at a time ([`Green::begin_applying`]; its contract is there): the places of
+/// its entry's copies, the effects made so far and the next to make, then its commit under way.
+pub struct Applying {
+  id: [u8; 32],
+  copies: Vec<usize>,
+  effects: Vec<Effect>,
+  at: usize,
+  /// The commit's preparation, once every effect is made: a phase at a time, each a slice of the effects at a time.
+  prep: Prep,
+  /// The named runs' bytes, read for this apply (A-760), taken from the increment as the preparation begins.
+  read: crate::named::Read,
+  /// Whether the preparation checks each effect's read of a text held by name alone: a recorded version's apply does; a
+  /// judged verdict's commit does not, its judge having checked them ([`Green::commit_reads`]).
+  check_reads: bool,
+  commit: Option<CommitRun>,
+}
+
+impl Prep {
+  /// The preparation's first phase over `post`: its runs' places, found a run at a time ([`Prep::Places`]; none where
+  /// it names no run).
+  fn sole(post: crate::named::Post<'_>) -> Prep {
+    if post.runs.is_empty() && post.declared.is_empty() {
+      return Prep::Sole {
+        places: BTreeMap::new(),
+        sole: Vec::new(),
+        files_of: BTreeMap::new(),
+        names: Vec::new(),
+        at: 0,
+      };
+    }
+    Prep::Places {
+      places: BTreeMap::new(),
+      at: 0,
+    }
+  }
+}
+
+/// Where an [`Applying`] run's commit preparation is: each phase an effect at a time ([`Green::apply_step`]).
+enum Prep {
+  /// The entry's effects still being made.
+  Effects,
+  /// The runs' places found, a run a unit, from the next ([`crate::named::Post::run_place`]; A-920 piece 3d: 4.1 ms
+  /// whole at 9,000 runs, debug, the import judge's last step).
+  Places {
+    places: BTreeMap<(u64, u64), usize>,
+    at: usize,
+  },
+  /// Each effect's sole run ([`Green::sole_run_of`]) found, by the runs' places.
+  Sole {
+    places: BTreeMap<(u64, u64), usize>,
+    sole: Vec<(usize, usize)>,
+    /// How many of the files found so far each run makes ([`alone`]'s count, kept as they are found).
+    files_of: BTreeMap<usize, usize>,
+    /// The files found so far named for their run's object ([`named_files`], kept as they are found).
+    names: Vec<(usize, crate::named::Identity)>,
+    at: usize,
+  },
+  /// The files whose run makes no other file kept ([`alone`]), a file a unit (A-920 piece 3e).
+  Alone {
+    names: Vec<(usize, crate::named::Identity)>,
+    sole: Vec<(usize, usize)>,
+    files_of: BTreeMap<usize, usize>,
+    wholes: Vec<(usize, usize)>,
+    at: usize,
+  },
+  /// Each effect's read of a text held by name alone checked ([`Green::note_unlent_read`]).
+  Reads {
+    names: Vec<(usize, crate::named::Identity)>,
+    wholes: Vec<(usize, usize)>,
+    at: usize,
+  },
+  /// Each mapped file made ([`Green::make_mapped_one`]), recording places eligible for in-place layered overwrite.
+  Mapped {
+    names: Vec<(usize, crate::named::Identity)>,
+    wholes: Vec<(usize, usize)>,
+    inplace: Vec<usize>,
+    at: usize,
+  },
+  /// The whole runs' buffers moved into their files, a run a unit ([`move_whole_runs`]), once every other file is made.
+  Moving {
+    names: Vec<(usize, crate::named::Identity)>,
+    wholes: Vec<(usize, usize)>,
+    inplace: Vec<usize>,
+    at: usize,
+  },
+  /// The commit begun over the effects, a part a step ([`Beginning`]).
+  Beginning(Box<Beginning>),
+}
+
+/// A commit being begun over its effects, a part a step (A-920 3m): whole, its beginning had been the commit's longest
+/// step, 1.2 ms at 9,000 effects (debug), and its changed-path set of String clones 0.73-0.78 ms of it. Each mapped file
+/// made from the head the verdict judged, a file a unit; the node moves, the copied trees' links and the copies each a
+/// whole part, beginning a step of its own; then the effects' paths put in order a unit at a time ([`PathOrder`]).
+struct Beginning {
+  names: Vec<(usize, crate::named::Identity)>,
+  inplace: Vec<usize>,
+  stage: BeginStage,
+  /// The version's own link effects, counted as [`BeginStage::Remapping`] visits each: with none, and no link in the
+  /// head, the node moves are none and walk nothing ([`BeginStage::Moves`], A-920).
+  links: usize,
+  /// The node moves being found, an effect a unit ([`BeginStage::Moves`]).
+  moves: Option<Box<node_moves::NodeMoves>>,
+  /// The paths the copies changed, in path order, once they are committed.
+  copied: Vec<String>,
+  order: PathOrder,
+}
+
+/// Where a [`Beginning`] is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeginStage {
+  /// Each mapped file made, from this effect.
+  Remapping(usize),
+  /// The node moves the version's effects add.
+  Moves,
+  /// The links a copied tree's hard links add.
+  Links,
+  /// The copies committed.
+  Copies,
+  /// The effects' paths' sorted runs found, from this effect.
+  Runs(usize),
+  /// The runs merged in path order, a path a unit.
+  Merging,
+}
+
+/// The effects' paths put in path order, each once, a unit at a time and with no tree (A-920 3m): the paths' sorted runs
+/// found an effect a unit (the verdict pushes each dimension's in path order), then merged by a heap of the runs, least
+/// path first, a path a unit, each distinct path ranked. A rank is where its String goes once its effect is applied
+/// ([`ChangedPaths`]), so each is made once, the one its change entry keeps.
+#[derive(Default)]
+struct PathOrder {
+  /// Each run's next place and its end.
+  runs: Vec<(usize, usize)>,
+  /// The runs' indices not yet merged out, a heap by each one's next path, least at the top.
+  heap: Vec<usize>,
+  /// Each effect's rank among the distinct paths, by place; `u32::MAX` where an effect earlier in the order has its path.
+  slot_of: Vec<u32>,
+  /// The distinct paths ranked.
+  ranked: u32,
+  /// The place of the last path ranked.
+  last: Option<usize>,
+  /// Where the run being found begins.
+  run_start: usize,
+}
+
+/// Format: no rank, for an effect whose path an earlier one in the order has ([`PathOrder::slot_of`]).
+const NO_RANK: u32 = u32::MAX;
+
+impl PathOrder {
+  /// The path of the next place of run `run`.
+  fn key<'e>(&self, effects: &'e [Effect], run: usize) -> Option<&'e str> {
+    let (next, _) = *self.runs.get(run)?;
+    effects.get(next).map(Effect::path)
+  }
+
+  /// Whether the heap's entry at `a` goes before the one at `b`.
+  fn before(&self, effects: &[Effect], (a, b): (usize, usize)) -> bool {
+    let (Some(&a), Some(&b)) = (self.heap.get(a), self.heap.get(b)) else {
+      return false;
+    };
+    self.key(effects, a) < self.key(effects, b)
+  }
+
+  /// Run `run` added to the heap.
+  fn push(&mut self, effects: &[Effect], run: usize) {
+    self.heap.push(run);
+    let mut at = self.heap.len().saturating_sub(1);
+    while at > 0 {
+      let parent = at.saturating_sub(1) / 2;
+      if !self.before(effects, (at, parent)) {
+        break;
+      }
+      self.heap.swap(at, parent);
+      at = parent;
+    }
+  }
+
+  /// The heap's top moved down to its place.
+  fn sift_down(&mut self, effects: &[Effect]) {
+    let mut at = 0usize;
+    loop {
+      let left = at.saturating_mul(2).saturating_add(1);
+      let right = left.saturating_add(1);
+      let mut least = at;
+      if left < self.heap.len() && self.before(effects, (left, least)) {
+        least = left;
+      }
+      if right < self.heap.len() && self.before(effects, (right, least)) {
+        least = right;
+      }
+      if least == at {
+        return;
+      }
+      self.heap.swap(at, least);
+      at = least;
+    }
+  }
+
+  /// The effect at `at` met in the runs' walk: a run ends before it where its path goes before the one before it.
+  /// Whether it was the last.
+  fn find_run(&mut self, effects: &[Effect], at: usize) -> bool {
+    if self.slot_of.len() != effects.len() {
+      self.slot_of = vec![NO_RANK; effects.len()];
+    }
+    let earlier = at.checked_sub(1).and_then(|before| effects.get(before));
+    if let (Some(earlier), Some(effect)) = (earlier, effects.get(at))
+      && effect.path() < earlier.path()
+    {
+      self.close_run(effects, at);
+    }
+    let last = at.saturating_add(1) >= effects.len();
+    if last {
+      self.close_run(effects, effects.len());
+    }
+    last
+  }
+
+  /// The run being found ends before `end`, a run of the heap where it holds any path.
+  fn close_run(&mut self, effects: &[Effect], end: usize) {
+    if end > self.run_start {
+      let run = self.runs.len();
+      self.runs.push((self.run_start, end));
+      self.push(effects, run);
+    }
+    self.run_start = end;
+  }
+
+  /// The least path left ranked, unless it is the last one's: whether any was left.
+  fn merge_one(&mut self, effects: &[Effect]) -> bool {
+    let Some(&top) = self.heap.first() else {
+      return false;
+    };
+    let Some(&(next, end)) = self.runs.get(top) else {
+      return false;
+    };
+    let path = effects.get(next).map(Effect::path);
+    let last = self
+      .last
+      .and_then(|last| effects.get(last))
+      .map(Effect::path);
+    if last != path
+      && let Some(slot) = self.slot_of.get_mut(next)
+    {
+      *slot = self.ranked;
+      self.ranked = self.ranked.saturating_add(1);
+      self.last = Some(next);
+    }
+    let after = next.saturating_add(1);
+    if let Some(run) = self.runs.get_mut(top) {
+      run.0 = after;
+    }
+    if after >= end {
+      self.heap.swap_remove(0);
+    }
+    self.sift_down(effects);
+    true
+  }
+}
+
+/// A commit's changed paths, each once, walked in path order with no tree (A-920 3m): the effects' distinct paths in the
+/// order [`PathOrder`] ranked them, each String made as its effect is applied, the one its change entry keeps; the
+/// paths the copies changed; and the hard links naming a changed special, once found.
+#[derive(Default)]
+struct ChangedPaths {
+  paths: Vec<String>,
+  /// Each effect's rank in `paths`, by place ([`PathOrder::slot_of`]).
+  slot_of: Vec<u32>,
+  copied: Vec<String>,
+  links: Vec<String>,
+  /// The walk's next of `paths`, `copied` and `links`.
+  at: [usize; 3],
+}
+
+impl ChangedPaths {
+  /// Its next path in path order, taken from whichever list holds it ([`Green::change_one`]): none once every one is.
+  fn take_next(&mut self) -> Option<String> {
+    let [paths, copied, links] = self.at;
+    let candidates = [
+      self.paths.get(paths),
+      self.copied.get(copied),
+      self.links.get(links),
+    ];
+    let (least, _) = candidates
+      .iter()
+      .enumerate()
+      .filter_map(|(list, path)| path.map(|path| (list, path)))
+      .min_by(|(_, a), (_, b)| a.cmp(b))?;
+    let (list, at) = match least {
+      0 => (&mut self.paths, &mut self.at[0]),
+      1 => (&mut self.copied, &mut self.at[1]),
+      _ => (&mut self.links, &mut self.at[2]),
+    };
+    let path = list.get_mut(*at).map(core::mem::take);
+    *at = at.saturating_add(1);
+    path
+  }
+}
+
+impl core::fmt::Debug for Applying {
+  fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    formatter
+      .debug_struct("Applying")
+      .field("made", &self.effects.len())
+      .field("at", &self.at)
+      .field("committing", &self.commit.is_some())
+      .finish()
+  }
+}
+
+/// A commit under way ([`Green::beginning_some`], [`Green::commit_step`]): its version, the effects left to apply and the
+/// place of the next, the names of the files named whole, the places eligible for in-place layered overwrite, what it
+/// staged and the paths it changed.
+struct CommitRun {
+  version: u64,
+  effects: std::vec::IntoIter<Effect>,
+  place: usize,
+  names: Vec<(usize, crate::named::Identity)>,
+  inplace: Vec<usize>,
+  staged: Staged,
+  /// The paths it changed, in path order with no tree (A-920 3m); the hard links naming one that was a special join them
+  /// once found (A-920 piece 1b).
+  changed: ChangedPaths,
+  /// The version's change entries recorded so far, in path order.
+  entries: Vec<ChangeEntry>,
+  phase: CommitPhase,
+}
+
+/// Where a [`CommitRun`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitPhase {
+  /// Applying its effects in order.
+  Effects,
+  /// Removing the files staged removed.
+  Removed,
+  /// Setting the files staged with new bytes.
+  Set,
+  /// Dropping the metadata of each path emptied where nothing stands there now.
+  Emptied,
+  /// Finding the hard links naming each changed path that was a special.
+  Links,
+  /// Recording each changed path in the change index.
+  Changes,
+  /// Ended.
+  Ended,
+}
+
 #[derive(Default)]
 struct Staged {
   removed: Vec<String>,
@@ -2941,11 +3848,51 @@ impl Green {
   /// values are no longer reconstructible). With the origin it restores ([`Green::restore`]) a green that answers as
   /// this one does for every version from `at` on.
   pub fn checkpoint(&self, at: u64) -> Option<crate::checkpoint::Checkpoint> {
-    // A green that owes a push has no content to fold into one (P2): nothing.
-    if self.owed.is_some() || at > self.head() || at < self.folded_below || at < self.deltas_from {
+    let mut build = self.checkpoint_begin(at)?;
+    loop {
+      if let CheckpointStep::Built(checkpoint) = self.checkpoint_unit(&mut build)? {
+        return Some(*checkpoint);
+      }
+    }
+  }
+
+  /// [`Green::checkpoint`] at `at` begun, to be built a unit at a time ([`Green::checkpoint_unit`], A-920 8a): none
+  /// where it would be none.
+  pub fn checkpoint_begin(&self, at: u64) -> Option<CheckpointBuild> {
+    if !self.checkpoint_available(at) {
       return None;
     }
-    let (copied, listed) = self.copied_at(at);
+    Some(CheckpointBuild {
+      at,
+      trees: self.copied_trees_at(at),
+      gathered: 0,
+      keys: BTreeSet::new(),
+      copied: crate::checkpoint::Tables::default(),
+      listed: BTreeSet::new(),
+    })
+  }
+
+  /// One unit of `build` ([`Green::checkpoint_begin`]): a copied tree's keys gathered, one of its keys read
+  /// (`copied_key`), or the rest made whole and the checkpoint built: every changed key's value and the increments, the
+  /// copies' records and the sum, the copied keys left out of the changed ones, canonical. Between units the green may
+  /// take versions past `at`, which change nothing a checkpoint at `at` reads; none where the checkpoint is no longer
+  /// available there (a fold past `at`, a push owed).
+  pub fn checkpoint_unit(&self, build: &mut CheckpointBuild) -> Option<CheckpointStep> {
+    let at = build.at;
+    if !self.checkpoint_available(at) {
+      return None;
+    }
+    if let Some(tree) = build.trees.get(build.gathered) {
+      build.keys.extend(self.every_key(tree));
+      build.gathered = build.gathered.saturating_add(1);
+      return Some(CheckpointStep::More);
+    }
+    if let Some(key) = build.keys.pop_first() {
+      self.copied_key(key, at, (&mut build.copied, &mut build.listed));
+      return Some(CheckpointStep::More);
+    }
+    let copied = std::mem::take(&mut build.copied);
+    let listed = std::mem::take(&mut build.listed);
     let copies = self.copy_records_at(at);
     // The sum stands for what the copies' entries hold beyond the restored state's own, so it travels beside a copy's
     // record alone: without one, a restore's own entries are the identity (A-626 part 3, continued (1)).
@@ -2990,7 +3937,13 @@ impl Green {
     };
     Green::leave_out_copied(&mut checkpoint, &listed);
     checkpoint.canonicalize();
-    Some(checkpoint)
+    Some(CheckpointStep::Built(Box::new(checkpoint)))
+  }
+
+  /// Whether a checkpoint at `at` is available: none where the green owes a push (P2: it has no content to fold into
+  /// one), or `at` is past the head or below the folded floor (its values are no longer reconstructible).
+  fn checkpoint_available(&self, at: u64) -> bool {
+    self.owed.is_none() && at <= self.head() && at >= self.folded_below && at >= self.deltas_from
   }
 
   /// Begins cooperatively encoding this green's checkpoint at `at` (with optional `head_check`)
@@ -3005,7 +3958,7 @@ impl Green {
     if self.owed.is_some() || at > self.head() || at < self.folded_below || at < self.deltas_from {
       return None;
     }
-    let (copied, listed) = self.copied_at(at);
+    let (copied, listed) = self.collect_copied_at(at);
     let copies = self.copy_records_at(at);
     let sum = (!copies.is_empty()).then(|| self.sum_at(at));
     let (mut planned_files, named) = self.planned_content_at(at, &listed);
@@ -3058,6 +4011,21 @@ impl Green {
       header_written: false,
       out,
     })
+  }
+
+  /// Collects copied-tree tables and listed keys at `at` via [`Green::copied_trees_at`] and
+  /// [`Green::copied_key`], matching [`Green::checkpoint_begin`]/[`Green::checkpoint_unit`].
+  fn collect_copied_at(&self, at: u64) -> (crate::checkpoint::Tables, BTreeSet<IdentityKey>) {
+    let mut keys = BTreeSet::new();
+    for tree in self.copied_trees_at(at) {
+      keys.extend(self.every_key(&tree));
+    }
+    let mut copied = crate::checkpoint::Tables::default();
+    let mut listed = BTreeSet::new();
+    for key in keys {
+      self.copied_key(key, at, (&mut copied, &mut listed));
+    }
+    (copied, listed)
   }
 
   /// Metadata-only counterpart to [`Green::changed_content_at`] for [`CheckpointEncoder`]: returns
@@ -3545,8 +4513,9 @@ impl Green {
     )
   }
 
-  /// An attribute's value at `version` ([`Green::read_at`], by the path it is on).
-  fn xattr_at(&self, path: &str, name: &str, version: u64) -> Option<Vec<u8>> {
+  /// An attribute's value at `version`, read from its history as every dimension's is: a Mercurial green's changeset at
+  /// the version its reader read, by the head attribute (A-887).
+  pub fn xattr_at(&self, path: &str, name: &str, version: u64) -> Option<Vec<u8>> {
     self.read_at(
       path,
       self.xattr_history.get(&(path.to_owned(), name.to_owned())),
@@ -3988,7 +4957,7 @@ impl Green {
       {
         let units = self.at_head(inc, (computed.at, computed.floor), units);
         if let Ok(effects) = position::verdict(units) {
-          self.commit_reads(&effects, (&inc.post_state, &inc.named.read.0));
+          self.commit_reads(&effects, inc.post());
         }
       }
     });
@@ -4065,6 +5034,46 @@ impl Green {
       .collect();
     found.sort_by(|left, right| right.0.cmp(&left.0));
     found
+  }
+
+  /// A walk of the nodes [`Green::beneath`] lists beneath `path`, a node a [`Green::beneath_next`] and in no order of
+  /// its own (its files, then its directories), borrowing nothing between them: what a walk taken over steps keeps
+  /// (A-920: a deleted directory's 9,000 nodes listed and sorted in one unit of a build, 2.2 ms debug). The green must
+  /// not change between its nodes.
+  pub fn beneath_cursor(&self, path: &str) -> BeneathCursor {
+    let prefix = if path.is_empty() {
+      String::new()
+    } else {
+      format!("{path}/")
+    };
+    BeneathCursor {
+      files: self.content.prefix_cursor(&prefix),
+      dirs: self.dirs.prefix_cursor(&prefix),
+      in_dirs: false,
+    }
+  }
+
+  /// `cursor`'s next node beneath its path, with whether it is a directory: none once its walk has ended.
+  pub fn beneath_next(&self, cursor: &mut BeneathCursor) -> Option<(String, bool)> {
+    loop {
+      let found = if cursor.in_dirs {
+        self
+          .dirs
+          .cursor_next(&mut cursor.dirs)
+          .map(|(directory, _)| (directory, true))?
+      } else {
+        match self.content.cursor_next(&mut cursor.files) {
+          Some((file, _)) => (file, false),
+          None => {
+            cursor.in_dirs = true;
+            continue;
+          }
+        }
+      };
+      if !found.0.is_empty() {
+        return Some(found);
+      }
+    }
   }
 
   /// IPC aliases share the primary inode's metadata; no independent value is stored at an alias.
@@ -4166,6 +5175,81 @@ impl Green {
           last: entry.last,
         })
     })
+  }
+
+  /// The changed paths commits put in a tree set of their own ([`Green::commit_tree_paths`]'s field, A-920 3m).
+  pub fn commit_tree_paths(&self) -> u64 {
+    self.commit_tree_paths
+  }
+
+  /// The byte buffers commits let go for files named for their run's object ([`Green::named_buffers_freed`]'s field,
+  /// A-920 3n).
+  pub fn named_buffers_freed(&self) -> u64 {
+    self.named_buffers_freed
+  }
+
+  /// The changed paths' Strings commits made ([`Green::commit_paths_made`]'s field, A-920 3m).
+  pub fn commit_paths_made(&self) -> u64 {
+    self.commit_paths_made
+  }
+
+  /// The children directory removals counted, and the units that counted them ([`Green::rmdir_children`]'s field,
+  /// A-920).
+  pub fn rmdir_children(&self) -> (u64, u64) {
+    self.rmdir_children.get()
+  }
+
+  /// One unit of a directory removal's children counted, `counted` of them ([`Green::rmdir_children`]).
+  fn rmdir_children_noted(&self, counted: u64) {
+    if counted > 0 {
+      let (children, units) = self.rmdir_children.get();
+      self
+        .rmdir_children
+        .set((children.saturating_add(counted), units.saturating_add(1)));
+    }
+  }
+
+  /// The entries resolutions' ends took and the units that took them ([`Green::resolution_ends`]'s field, A-920).
+  pub fn resolution_ends(&self) -> (u64, u64) {
+    self.resolution_ends.get()
+  }
+
+  /// One unit of a resolution's end that took `taken` entries ([`Green::resolution_ends`]).
+  fn resolution_end_noted(&self, taken: u64) {
+    let (entries, units) = self.resolution_ends.get();
+    self
+      .resolution_ends
+      .set((entries.saturating_add(taken), units.saturating_add(1)));
+  }
+
+  /// The effects commits walked for their node moves ([`Green::node_moves_walked`]'s field, A-920).
+  pub fn node_moves_walked(&self) -> u64 {
+    self.node_moves_walked
+  }
+
+  /// The units of commits' node moves that walked an effect ([`Green::node_moves_units`]'s field, A-920).
+  pub fn node_moves_units(&self) -> u64 {
+    self.node_moves_units
+  }
+
+  /// The plans of a replay's reads applies began ([`Green::replay_plans`]'s field, A-920).
+  pub fn replay_plans(&self) -> u64 {
+    self.replay_plans
+  }
+
+  /// The effect lists a verdict's units allocated of their own ([`Green::unit_effect_lists`]'s field, A-920 3l).
+  pub fn unit_effect_lists(&self) -> u64 {
+    self.unit_effect_lists.get()
+  }
+
+  /// Counts what `units` allocated of their own as they were judged.
+  fn note_unit_lists(&self, units: &position::Units) {
+    self.unit_effect_lists.set(
+      self
+        .unit_effect_lists
+        .get()
+        .saturating_add(units.effect_lists()),
+    );
   }
 
   /// The number of paths merged through the content fast path (the non-vacuity counter).
@@ -5153,9 +6237,34 @@ impl Green {
   /// Resolves an increment's ops document into per-dimension groups by path.
   fn resolve(inc: &Increment) -> Resolved {
     let mut r = Resolved::default();
+    let mut at = 0;
+    while !Green::resolve_some(inc, (&mut r, &mut at), &mut || false) {}
+    r.finish_resolving();
+    r
+  }
+
+  /// [`Green::resolve`]'s walk of the ops from `at`, an op at least, until `spent`: whether every op is resolved into
+  /// `r`, which [`Resolved::finish_resolving`] then finishes (A-920 piece 3c).
+  fn resolve_some(
+    inc: &Increment,
+    (r, at): (&mut Resolved, &mut usize),
+    spent: &mut dyn FnMut() -> bool,
+  ) -> bool {
+    while let Some(op) = inc.doc.ops.get(*at) {
+      Green::resolve_op(inc, r, op);
+      *at = at.saturating_add(1);
+      if *at < inc.doc.ops.len() && spent() {
+        return false;
+      }
+    }
+    true
+  }
+
+  /// One op of [`Green::resolve`]'s walk, resolved into `r` by its dimension and path.
+  fn resolve_op(inc: &Increment, r: &mut Resolved, op: &Op) {
     // Resolve a path-table reference (a 64-bit index, A-621) to its name; an index the table does not hold names nothing.
     let name = |index: u64| inc.doc.paths.path(index).unwrap_or_default().to_owned();
-    for op in &inc.doc.ops {
+    {
       let path = name(op.path);
       match op.kind {
         _ if is_content(op.kind) => r.content.entry(path).or_default().push(*op),
@@ -5214,32 +6323,6 @@ impl Green {
         }
       }
     }
-    for path in r.specials.keys() {
-      if r.creates.contains(path)
-        || r.content.contains_key(path)
-        || r.mkdirs.contains(path)
-        || r.symlinks.contains_key(path)
-        || r.hardlinks.contains_key(path)
-        || r.renames.contains_key(path)
-        || r.unlinks.contains(path)
-        || r.rmdirs.contains(path)
-      {
-        r.invalid.insert(path.clone());
-      }
-    }
-    r.split_copies();
-    r
-  }
-
-  /// Whether any file, directory, symlink or hard link under `prefix` survives `cleared`: each map's keys under the
-  /// prefix, one descent each (A-534; a scan of every key of every map before).
-  fn has_live_child(&self, prefix: &str, cleared: &BTreeSet<String>) -> bool {
-    let live = |path: &String| !cleared.contains(path);
-    self.content.prefix(prefix).any(|(path, _)| live(&path))
-      || self.dirs.prefix(prefix).any(|(path, _)| live(&path))
-      || self.symlinks.prefix(prefix).any(|(path, _)| live(&path))
-      || self.hardlinks.prefix(prefix).any(|(path, _)| live(&path))
-      || self.specials.prefix(prefix).any(|(path, _)| live(&path))
   }
 
   /// Whether an intervening change occupied `path` with any non-file kind.
@@ -5503,10 +6586,12 @@ impl Green {
     &self,
     inc: &Increment,
     path: &str,
-    (ops, placed): (&[Op], Option<(u64, Vec<position::Placed>)>),
-  ) -> position::Unit {
+    (ops, placed): (&[Op], Option<(u64, &[position::Placed])>),
+    sink: &mut position::UnitSink<'_>,
+  ) {
     if let Some(class) = self.content_refused(inc, path) {
-      return position::Unit::of(Err(Green::window(path, class)));
+      sink.of(Err(Green::window(path, class)));
+      return;
     }
     let base_changed = self.changed_last(self.last_changed_of(path), path);
     let unchanged = base_changed <= inc.base;
@@ -5515,38 +6600,43 @@ impl Green {
         .fast_path_hits
         .set(self.fast_path_hits.get().saturating_add(1));
     }
-    let placed: Vec<position::Placed> = match placed {
+    // Written into the verdict's placements, never a list of the unit's own (A-920 3l).
+    let start = sink.placed.len();
+    match placed {
       Some((at, placed)) if placed.len() == ops.len() => {
         if unchanged {
-          placed
+          sink.placed.extend_from_slice(placed);
         } else {
-          self.advance_placed_ops(path, at, placed)
+          self.advance_placed_ops_into(path, at, placed, sink.placed);
         }
       }
       _ => {
         if unchanged {
-          ops
-            .iter()
-            .map(|op| {
-              position::Placed::from_parts(
-                crate::map::Mapped::Shifted(touched_range(op)),
-                crate::map::Mapped::Shifted(Range::new(op.at, 0)),
-              )
-            })
-            .collect()
+          sink.placed.extend(ops.iter().map(|op| {
+            position::Placed::from_parts(
+              crate::map::Mapped::Shifted(touched_range(op)),
+              crate::map::Mapped::Shifted(Range::new(op.at, 0)),
+            )
+          }));
         } else {
-          self.place_ops_from_base(path, inc.base, ops)
+          self.place_ops_from_base_into(path, inc.base, ops, sink.placed);
         }
       }
-    };
-    let mut unit = position::Unit::content(self.content_at_head(inc, path, (ops, &placed)));
-    unit.placed = placed;
-    unit
+    }
+    let placed = sink.placed.get(start..).unwrap_or(&[]);
+    let answer = self.content_at_head(inc, path, (ops, placed));
+    sink.content(answer);
   }
 
-  /// Maps `ops` on `path` from `base` to head: uses the O(log intervals) pure-overwrite index when no
+  /// Maps `ops` on `path` from `base` to head into `out`: uses the O(log intervals) pure-overwrite index when no
   /// length-changing delta occurred after `base`, else walks `path`'s intervening deltas.
-  fn place_ops_from_base(&self, path: &str, base: u64, ops: &[Op]) -> Vec<position::Placed> {
+  fn place_ops_from_base_into(
+    &self,
+    path: &str,
+    base: u64,
+    ops: &[Op],
+    out: &mut Vec<position::Placed>,
+  ) {
     if let Some(pd) = self.path_deltas.get(path)
       && base >= pd.last_shift
     {
@@ -5564,26 +6654,26 @@ impl Green {
           crate::map::Mapped::Shifted(range)
         }
       };
-      return ops
-        .iter()
-        .map(|op| position::Placed::from_parts(map(touched_range(op)), map(Range::new(op.at, 0))))
-        .collect();
+      out.extend(
+        ops.iter().map(|op| {
+          position::Placed::from_parts(map(touched_range(op)), map(Range::new(op.at, 0)))
+        }),
+      );
+      return;
     }
     let intervening = self.intervening(path, base);
-    ops
-      .iter()
-      .map(|op| position::Placed::of(op, &intervening))
-      .collect()
+    out.extend(ops.iter().map(|op| position::Placed::of(op, &intervening)));
   }
 
-  /// Advances previously placed ops on `path` from `at` to head, taking the O(log intervals) pure-overwrite index
-  /// when no length-changing delta occurred after `at`.
-  fn advance_placed_ops(
+  /// Advances previously placed ops on `path` from `at` to head into `out`, taking the O(log intervals) pure-overwrite
+  /// index when no length-changing delta occurred after `at`.
+  fn advance_placed_ops_into(
     &self,
     path: &str,
     at: u64,
-    placed: Vec<position::Placed>,
-  ) -> Vec<position::Placed> {
+    placed: &[position::Placed],
+    out: &mut Vec<position::Placed>,
+  ) {
     if let Some(pd) = self.path_deltas.get(path)
       && at >= pd.last_shift
     {
@@ -5600,19 +6690,14 @@ impl Green {
         }
         other => other,
       };
-      return placed
-        .into_iter()
-        .map(|place| {
-          let (range, point) = place.parts();
-          position::Placed::from_parts(advance(range), advance(point))
-        })
-        .collect();
+      out.extend(placed.iter().map(|place| {
+        let (range, point) = place.parts();
+        position::Placed::from_parts(advance(range), advance(point))
+      }));
+      return;
     }
     let since = self.intervening(path, at);
-    placed
-      .into_iter()
-      .map(|place| place.advanced(&since))
-      .collect()
+    out.extend(placed.iter().map(|place| place.advanced(&since)));
   }
 
   /// Why an edit of `path` is refused before its ops are placed, if it is: no file at the path (a type change, or delete
@@ -5755,35 +6840,53 @@ impl Green {
     Ok(Some(Effect::MakeDir(path.to_owned())))
   }
 
-  /// Merges a directory removal against the increment's own removals, and against its base: a
-  /// directory changed after the base in any dimension is delete against modify (A-643).
-  fn merge_rmdir(
+  /// A directory's removal at `path`, decided before its children (A-920): a node of another kind there refuses it
+  /// (type changed), none there makes it nothing to do, and a directory changed after `base` in any dimension is not the
+  /// one the work removes (delete against modify; A-643: the removal had no base, and removed a directory made again
+  /// since). None where its children decide it ([`Green::held_under`], [`Green::held_at`]: a child the work does not
+  /// remove itself is delete against modify, else the directory goes).
+  fn rmdir_before_children(
     &self,
     path: &str,
     base: u64,
-    cleared: &BTreeSet<String>,
-  ) -> Result<Option<Effect>, ConflictWindow> {
+  ) -> Option<Result<Option<Effect>, ConflictWindow>> {
     if self.content.contains_key(path)
       || self.symlinks.contains_key(path)
       || self.hardlinks.contains_key(path)
       || self.specials.contains_key(path)
     {
-      return Err(Green::window(path, MergeConflictClass::TypeChanged));
+      return Some(Err(Green::window(path, MergeConflictClass::TypeChanged)));
     }
     if !self.dirs.contains_key(path) {
-      return Ok(None);
+      return Some(Ok(None));
     }
-    // A directory changed after the base in any dimension (removed and made again, its mode or an
-    // attribute changed) is not the one the work removes: delete against modify (A-643; the
-    // removal had no base, and removed a directory made again since).
     if self.changed_after(path, base) {
-      return Err(Green::window(path, MergeConflictClass::DeleteModify));
+      return Some(Err(Green::window(path, MergeConflictClass::DeleteModify)));
     }
-    let prefix = format!("{path}/");
-    if self.has_live_child(&prefix, cleared) {
-      return Err(Green::window(path, MergeConflictClass::DeleteModify));
-    }
-    Ok(Some(Effect::RemoveDir(path.to_owned())))
+    None
+  }
+
+  /// The head's keys under `prefix` in each of its node maps (files, directories, symbolic links, hard links and IPC
+  /// nodes, in that order), counted with no walk: a descent each.
+  fn held_under(&self, prefix: &str) -> [usize; 5] {
+    [
+      self.content.prefix_len(prefix),
+      self.dirs.prefix_len(prefix),
+      self.symlinks.prefix_len(prefix),
+      self.hardlinks.prefix_len(prefix),
+      self.specials.prefix_len(prefix),
+    ]
+  }
+
+  /// Which of the head's node maps hold `path`, in [`Green::held_under`]'s order.
+  fn held_at(&self, path: &str) -> [bool; 5] {
+    [
+      self.content.contains_key(path),
+      self.dirs.contains_key(path),
+      self.symlinks.contains_key(path),
+      self.hardlinks.contains_key(path),
+      self.specials.contains_key(path),
+    ]
   }
 
   /// Metadata on a former IPC inode cannot silently apply to another kind that now owns its
@@ -6032,125 +7135,53 @@ impl Green {
     Ok(Some(Effect::Special(path.to_owned(), node)))
   }
 
-  /// The paths whose content ops do not fit the content they edit at the increment's base ([`fits_base`]): a
-  /// created path edits nothing, a renamed-into path edits its source, and a link a node passes to with the work's
-  /// writes edits the node's home ([`Green::handed_home`], A-669).
-  fn unfit_content(&self, inc: &Increment, r: &Resolved) -> Vec<String> {
-    let post_len = inc.post().len();
-    let cleared = r.cleared();
-    r.content
-      .iter()
-      .filter(|(path, ops)| {
-        let edited = r
-          .renames
-          .get(*path)
-          .map(String::as_str)
-          .or_else(|| self.handed_home(r, path, &cleared))
-          .unwrap_or(path.as_str());
-        let base_len = if r.creates.contains(*path) {
-          0
-        } else {
-          self
-            .content_len_at(edited, inc.base)
-            .map_or(0, |len| u64::try_from(len).unwrap_or(u64::MAX))
-        };
-        !fits_base(ops, base_len, post_len)
-      })
-      .map(|(path, _)| path.clone())
-      .collect()
+  /// Whether `path`'s content ops fit the content they edit at the increment's base ([`fits_base`]): a created path
+  /// edits nothing, a renamed-into path edits its source, and a link a node passes to with the work's writes edits the
+  /// node's home ([`Green::handed_home`], A-669). `cleared` is the paths the work removes itself ([`Resolved::cleared`]).
+  fn content_fits(
+    &self,
+    inc: &Increment,
+    r: &Resolved,
+    cleared: &BTreeSet<String>,
+    (path, ops): (&str, &[Op]),
+  ) -> bool {
+    let edited = r
+      .renames
+      .get(path)
+      .map(String::as_str)
+      .or_else(|| self.handed_home(r, path, cleared))
+      .unwrap_or(path);
+    let base_len = if r.creates.contains(path) {
+      0
+    } else {
+      self
+        .content_len_at(edited, inc.base)
+        .map_or(0, |len| u64::try_from(len).unwrap_or(u64::MAX))
+    };
+    fits_base(ops, base_len, inc.post().len())
   }
 
   /// Decides every dimension of an increment, collecting the accepted effects or the conflicts.
   fn decide(&self, inc: &Increment, r: &Resolved) -> Result<Vec<Effect>, Vec<ConflictWindow>> {
     let mut units = position::Units::first();
     self.decide_units(inc, r, &mut units);
+    self.note_unit_lists(&units);
     position::verdict(units.into_units().0)
-  }
-
-  /// Decides every dimension of an increment unit by unit into `units` (A-658, `position`): each unit one verdict
-  /// function over its own paths, in the order the whole verdict pushes its effects and windows, so the verdict reached
-  /// at one head is reached at a later one by judging again only the units the versions since changed.
-  fn decide_units(&self, inc: &Increment, r: &Resolved, units: &mut position::Units) {
-    // What the work and its base decide: an operation no verdict applies, an edit that does not fit what it edits. The
-    // head decides one thing of it, the file an edit declared at a link edits when the work hands that file's node on to
-    // the link (A-669), which turns only with the links naming the files the work removes or replaces.
-    let leaving: Vec<&str> = r
-      .unlinks
-      .iter()
-      .chain(r.renames.keys())
-      .map(String::as_str)
-      .collect();
-    units.unit(position::Footprint::links_naming(&leaving), |_| {
-      position::Unit::windows(
-        r.invalid
-          .iter()
-          .chain(self.unfit_content(inc, r).iter())
-          .map(|path| Green::window(path, MergeConflictClass::TypeChanged))
-          .collect(),
-      )
-    });
-    // Copies first, and what lands on their trees after them (A-586): their effects lead, as commit applies them.
-    if !r.copies.is_empty() {
-      units.copies(|| self.decide_copy_unit(inc, r));
-    }
-    for (path, node) in &r.specials {
-      units.unit(position::Footprint::path(path), |_| {
-        position::Unit::of(self.merge_special(path, inc.base, *node))
-      });
-    }
-    // The paths the increment removes itself: a rename over a file and a directory's removal read
-    // them.
-    let cleared = r.cleared();
-    self.decide_content(inc, (r, &cleared), units);
-    self.decide_directories((inc.base, r, &cleared), units);
-    self.decide_metadata(inc, r, units);
-    self.decide_node_exclusive(inc, units);
   }
 
   /// A work's copies and what it does in their trees, one unit (A-586, A-626; `position`): the copied ops that do not
   /// fit what a copy brings, then each copy's verdict, then the copied ops'.
-  fn decide_copy_unit(&self, inc: &Increment, r: &Resolved) -> position::Unit {
+  fn decide_copy_unit(&self, inc: &Increment, r: &Resolved, sink: &mut position::UnitSink<'_>) {
     // Each copy's fix once (A-626 part 2): its copied tree is judged against it, and its effect carries it.
     let fixes = self.copy_fixes(r);
-    let mut unit = position::Unit::windows(
+    sink.windows(
       self
         .unfit_copied(inc, (r, &fixes))
         .iter()
-        .map(|path| Green::window(path, MergeConflictClass::TypeChanged))
-        .collect(),
+        .map(|path| Green::window(path, MergeConflictClass::TypeChanged)),
     );
-    self.decide_copies(inc, (r, &fixes), &mut unit.effects, &mut unit.windows);
-    self.decide_copied(inc, (r, &fixes), &mut unit.effects, &mut unit.windows);
-    unit
-  }
-
-  /// The node-exclusive rule (§4.17.4 item 3, rules 1 and 2; A-542): a path an operation marked node-exclusive changes,
-  /// a move's source among them, that changed in any dimension after the increment's base is a conflict, however
-  /// disjoint the bytes and however identical the change, as FSFS's commit-time merge judges a node (`tree.c`
-  /// `merge()`: a file changed on both sides fails, "even an identical replacement", and two additions are "not
-  /// auto-mergeable"). The dimension verdicts have run and added their own windows; this pass refuses only what they
-  /// would accept. Each path is one lookup of its last change in the change index (`latest_change`), and is judged once,
-  /// a unit of its own.
-  fn decide_node_exclusive(&self, inc: &Increment, units: &mut position::Units) {
-    let mut judged: BTreeSet<&str> = BTreeSet::new();
-    for op in inc.doc.ops.iter().filter(|op| op.is_node_exclusive()) {
-      for (index, class) in node_exclusive_paths(op) {
-        let Some(path) = inc.doc.paths.path(index) else {
-          continue;
-        };
-        if judged.insert(path) {
-          units.unit(position::Footprint::path(path), |_| {
-            let changed = self.changed_after(path, inc.base);
-            position::Unit::windows(
-              changed
-                .then(|| Green::window(path, class))
-                .into_iter()
-                .collect(),
-            )
-          });
-        }
-      }
-    }
+    self.decide_copies(inc, (r, &fixes), sink.effects, sink.windows);
+    self.decide_copied(inc, (r, &fixes), sink.effects, sink.windows);
   }
 
   /// Whether `path` changed in any dimension after version `base`: its last change in the change index, or the latest
@@ -6159,126 +7190,6 @@ impl Green {
     #[cfg(test)]
     scan_tests::count_examined();
     self.changed_last(self.latest_change.get(path), path) > base
-  }
-
-  /// The content dimension, a unit each: the writes a node takes to the link it passes to ([`Green::decide_handed`],
-  /// A-669); then renames, creates and unlinks ([`Green::decide_moves`]), so a rename refilling the node's old home is
-  /// restated after the writes handed on; then edits.
-  fn decide_content(
-    &self,
-    inc: &Increment,
-    (r, cleared): (&Resolved, &BTreeSet<String>),
-    units: &mut position::Units,
-  ) {
-    let homes = self.decide_handed(inc, (r, cleared), units);
-    self.decide_moves(inc, (r, cleared, &homes), units);
-    for (path, ops) in &r.content {
-      if r.creates.contains(path) || r.renames.contains_key(path) {
-        continue; // content of a created or renamed-into file is handled with that effect
-      }
-      units.unit(position::Footprint::path(path), |placed| {
-        // A link's writes go with the node handed on to it (`decide_handed`); only a change at the link turns that.
-        if self.handed_home(r, path, cleared).is_some() {
-          return position::Unit::default();
-        }
-        self.merge_content(inc, path, (ops, placed))
-      });
-    }
-  }
-
-  /// The writes a node takes to the link it passes to (A-669), a unit each: each link the increment declares writes at
-  /// whose node's home it removes or replaces ([`Green::handed_home`]), judged and handed on ([`Green::merge_handed`]).
-  /// Answers the homes handed on, which the removals read ([`Green::decide_moves`]); the content's unit for each such
-  /// link is empty. Whether a link stands at a path the work writes is the head's, while which units there are is the
-  /// work's alone (A-658, `position`), so a work that removes or replaces a file has a unit for every path it writes and
-  /// declares nothing else of, empty where no node passes: its footprint is the path, and the home its node passes from
-  /// when one does.
-  fn decide_handed(
-    &self,
-    inc: &Increment,
-    (r, cleared): (&Resolved, &BTreeSet<String>),
-    units: &mut position::Units,
-  ) -> BTreeSet<&str> {
-    let mut homes = BTreeSet::new();
-    if r.unlinks.is_empty() && r.renames.is_empty() {
-      return homes; // nothing removed or replaced: no node passes on
-    }
-    for (heir, ops) in &r.content {
-      if r.declares_more_than_writes(heir, cleared) {
-        continue;
-      }
-      let home = self.handed_home(r, heir, cleared);
-      homes.extend(home);
-      let footprint = home.map_or(position::Footprint::path(heir), |home| {
-        position::Footprint::pair(heir, home)
-      });
-      units.unit(footprint, |_| {
-        let Some(home) = home else {
-          return position::Unit::default();
-        };
-        let unlinked = r.unlinks.contains(home);
-        match self.merge_handed((heir, ops), (home, unlinked), (inc.base, inc.post())) {
-          Ok(effects) => position::Unit {
-            effects,
-            ..position::Unit::default()
-          },
-          Err(window) => position::Unit::windows(vec![window]),
-        }
-      });
-    }
-    homes
-  }
-
-  /// The content dimension's namespace, a unit each: renames, creates and unlinks. A removal, or a replacement by a
-  /// rename, of a file whose node a link the work's base never had now names is refused before it is merged, unless the
-  /// increment hands the node on itself (`homes`, [`Green::decide_handed`]): delete against modify, or rename against
-  /// rename for a replaced destination, as a change the work did not see is ([`Green::leaves_to_an_unseen_link`],
-  /// A-670). Such a unit reads the links naming its file, whose changes are recorded at the links' own names, never at
-  /// the file's, so its footprint names them (A-658, `position`).
-  fn decide_moves(
-    &self,
-    inc: &Increment,
-    (r, cleared, homes): (&Resolved, &BTreeSet<String>, &BTreeSet<&str>),
-    units: &mut position::Units,
-  ) {
-    let base = inc.base;
-    for (dst, from) in &r.renames {
-      let ops = r.content.get(dst).map(Vec::as_slice).unwrap_or(&[]);
-      let replaced = [dst.as_str()];
-      let footprint = position::Footprint::pair(dst, from).and_links_naming(&replaced);
-      units.unit(footprint, |_| {
-        let mut unit = position::Unit::default();
-        let unseen = !cleared.contains(dst) && self.leaves_to_an_unseen_link(dst, base, (r, homes));
-        let merged = if unseen {
-          Err(Green::window(dst, MergeConflictClass::RenameRename))
-        } else {
-          let source = (from.as_str(), cleared);
-          let moved = (base, inc.post());
-          self.merge_rename((dst, ops), moved, source, &mut unit.effects)
-        };
-        if let Err(window) = merged {
-          unit.windows.push(window);
-        }
-        unit
-      });
-    }
-    for path in &r.creates {
-      units.unit(position::Footprint::path(path), |_| {
-        let content = r.content.get(path).map(Vec::as_slice).unwrap_or(&[]);
-        position::Unit::of(self.merge_create(path, (content, inc.post())))
-      });
-    }
-    for path in &r.unlinks {
-      let removed = [path.as_str()];
-      let footprint = position::Footprint::path(path).and_links_naming(&removed);
-      units.unit(footprint, |_| {
-        position::Unit::of(if self.leaves_to_an_unseen_link(path, base, (r, homes)) {
-          Err(Green::window(path, MergeConflictClass::DeleteModify))
-        } else {
-          self.merge_unlink(path, base)
-        })
-      });
-    }
   }
 
   /// Whether removing or replacing the file at `path` would leave its node to a link the work never saw, without writes
@@ -6292,7 +7203,7 @@ impl Green {
     &self,
     path: &str,
     base: u64,
-    (r, homes): (&Resolved, &BTreeSet<&str>),
+    (r, homes): (&Resolved, &BTreeSet<String>),
   ) -> bool {
     self.content.contains_key(path) && !homes.contains(path) && self.links_unseen(path, base, r)
   }
@@ -6371,63 +7282,6 @@ impl Green {
       handed.push(Effect::RemoveContent(home.to_owned()));
     }
     Ok(handed)
-  }
-
-  /// The directory dimension: creation and removal (removal against the increment's own removals), a unit each.
-  fn decide_directories(
-    &self,
-    (base, r, cleared): (u64, &Resolved, &BTreeSet<String>),
-    units: &mut position::Units,
-  ) {
-    for path in &r.mkdirs {
-      units.unit(position::Footprint::path(path), |_| {
-        position::Unit::of(self.merge_mkdir(path))
-      });
-    }
-    for path in &r.rmdirs {
-      units.unit(position::Footprint::directory(path), |_| {
-        position::Unit::of(self.merge_rmdir(path, base, cleared))
-      });
-    }
-  }
-
-  /// The metadata dimensions: mode, symlink, hard link and xattrs, a unit each; a hard link's reads the node it names.
-  fn decide_metadata(&self, inc: &Increment, r: &Resolved, units: &mut position::Units) {
-    let base = inc.base;
-    for (path, mode) in &r.modes {
-      units.unit(position::Footprint::path(path), |_| {
-        position::Unit::of(self.merge_setmode(path, base, *mode, r.establishes(path)))
-      });
-    }
-    for (path, target) in &r.symlinks {
-      units.unit(position::Footprint::path(path), |_| {
-        position::Unit::of(self.merge_symlink(path, base, target))
-      });
-    }
-    for (path, target) in &r.hardlinks {
-      // The node the link names (A-646): a path at the base or one the work makes; none when the document names a
-      // node the work does not make, or links that never reach one.
-      let node = r.link_node(target);
-      let footprint = node.map_or(position::Footprint::path(path), |(home, _)| {
-        position::Footprint::pair(path, home)
-      });
-      units.unit(footprint, |_| {
-        position::Unit::of(match node {
-          Some(node) => self.merge_hardlink(path, base, node),
-          None => Err(Green::window(path, MergeConflictClass::TypeChanged)),
-        })
-      });
-    }
-    for (path, name, value) in &r.xattr_sets {
-      units.unit(position::Footprint::path(path), |_| {
-        position::Unit::of(self.merge_set_xattr(path, name, base, value, r.establishes(path)))
-      });
-    }
-    for (path, name) in &r.xattr_removes {
-      units.unit(position::Footprint::path(path), |_| {
-        position::Unit::of(self.merge_remove_xattr(path, name, base, r.establishes(path)))
-      });
-    }
   }
 
   /// Keep the superseded IPC value for pinned readers before setting the new value.
@@ -6543,17 +7397,22 @@ impl Green {
   /// Notes every unlent named file a commit of `effects` reads (`crate::unlent`, A-760 (b) 4d), with no byte read: each
   /// file [`Green::make_mapped`] makes over the head's bytes, all but those a named run makes whole. What a verdict's
   /// judge checks before it is held, so a commit never makes a file over a text the green did not hold.
-  fn commit_reads(&self, effects: &[Effect], (inline, read): (&[u8], &[Vec<u8>])) {
-    let wholes = alone(self.sole_runs(effects, inline, read));
+  fn commit_reads(&self, effects: &[Effect], post: crate::named::Post<'_>) {
+    let wholes = alone(self.sole_runs(effects, post));
     for (place, effect) in effects.iter().enumerate() {
-      if let Effect::SetContent(path, None, ops, ContentSource::Mapped | ContentSource::Copied(..)) =
-        effect
-        && !wholes.iter().any(|(whole, _)| *whole == place)
-        && let Some(Content::Named(identity)) = self.content.get(path)
-        && keeps_base(identity.len, ops)
-      {
-        crate::unlent::note(identity);
-      }
+      self.note_unlent_read((place, effect), &wholes);
+    }
+  }
+
+  /// [`Green::commit_reads`]'s each effect: notes the unlent named file its making reads, unless a run makes it whole.
+  fn note_unlent_read(&self, (place, effect): (usize, &Effect), wholes: &[(usize, usize)]) {
+    if let Effect::SetContent(path, None, ops, ContentSource::Mapped | ContentSource::Copied(..)) =
+      effect
+      && !holds_place(wholes, place)
+      && let Some(Content::Named(identity)) = self.content.get(path)
+      && keeps_base(identity.len, ops)
+    {
+      crate::unlent::note(identity);
     }
   }
 
@@ -6567,33 +7426,156 @@ impl Green {
     &self,
     effects: &mut [Effect],
     post_state: crate::named::Post<'_>,
-    skip: &[usize],
+    wholes: &[(usize, usize)],
   ) {
     for (place, effect) in effects.iter_mut().enumerate() {
-      if skip.contains(&place) {
-        continue;
-      }
-      if let Effect::SetContent(path, bytes @ None, ops, source) = effect {
-        let made = match source {
-          // A created file is its declared ops over nothing (made lazily, `Green::merge_create`).
-          ContentSource::Created(declared) => apply(&[], declared, post_state),
-          // A named base the ops replace whole is made over with its length alone; any other unlent one reads as none,
-          // noted: the verdict is refused (`crate::unlent`).
-          ContentSource::Mapped | ContentSource::Copied(..) => {
-            match self.content.get(path.as_str()) {
-              Some(Content::Named(identity)) if !keeps_base(identity.len, ops) => {
-                apply_over((&[], identity.len), ops, post_state)
-              }
-              _ => apply(self.head_bytes(path).unwrap_or_default(), ops, post_state),
+      self.make_mapped_one((place, effect), post_state, wholes);
+    }
+  }
+
+  /// [`Green::make_mapped`]'s each effect: its file made, unless a run makes it whole or it is made already.
+  fn make_mapped_one(
+    &self,
+    (place, effect): (usize, &mut Effect),
+    post_state: crate::named::Post<'_>,
+    wholes: &[(usize, usize)],
+  ) {
+    if holds_place(wholes, place) {
+      return;
+    }
+    if let Effect::SetContent(path, bytes @ None, ops, source) = effect {
+      let made = match source {
+        // A created file is its declared ops over nothing (made lazily, `Green::merge_create`).
+        ContentSource::Created(declared) => apply(&[], declared, post_state),
+        // A named base the ops replace whole is made over with its length alone; any other unlent one reads as none,
+        // noted: the verdict is refused (`crate::unlent`).
+        ContentSource::Mapped | ContentSource::Copied(..) => {
+          match self.content.get(path.as_str()) {
+            Some(Content::Named(identity)) if !keeps_base(identity.len, ops) => {
+              apply_over((&[], identity.len), ops, post_state)
             }
+            _ => apply(self.head_bytes(path).unwrap_or_default(), ops, post_state),
           }
-        };
-        *bytes = Some(made);
-        self
-          .mapped_files_made
-          .set(self.mapped_files_made.get().saturating_add(1));
+        }
+      };
+      *bytes = Some(made);
+      self
+        .mapped_files_made
+        .set(self.mapped_files_made.get().saturating_add(1));
+    }
+  }
+
+  /// Takes `run` on an effect, a staged removal or a staged file at a time, at least one, until `spent` says its caller's
+  /// slice is spent: whether it has ended (its head version updated and its changes recorded). No count of units: a file
+  /// set costs many times a removal, so the caller's clock, not a number, ends the slice.
+  fn commit_step(
+    &mut self,
+    run: &mut CommitRun,
+    post: crate::named::Post<'_>,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> bool {
+    loop {
+      match run.phase {
+        // The effects' places are where the verdict put them: the node moves and links are added after every one.
+        CommitPhase::Effects => match run.effects.next() {
+          Some(effect) => {
+            let place = run.place;
+            run.place = place.saturating_add(1);
+            let name = run
+              .names
+              .binary_search_by_key(&place, |(named, _)| *named)
+              .ok()
+              .and_then(|at| run.names.get(at))
+              .map(|(_, identity)| *identity);
+            let inplace = run.inplace.binary_search(&place).is_ok();
+            if let Some(slot) = run.changed.slot_of.get(place).copied()
+              && let Some(path) = run
+                .changed
+                .paths
+                .get_mut(usize::try_from(slot).unwrap_or(usize::MAX))
+            {
+              *path = effect.path().to_owned();
+              self.commit_paths_made = self.commit_paths_made.saturating_add(1);
+            }
+            self.apply_effect(effect, run.version, &mut run.staged, name, inplace);
+          }
+          None => {
+            // The files removed in the order they were staged.
+            run.staged.removed.reverse();
+            run.phase = CommitPhase::Removed;
+          }
+        },
+        CommitPhase::Removed => match run.staged.removed.pop() {
+          Some(path) => self.remove_file_now(&path, run.version),
+          None => {
+            // The files are set in the order they were staged.
+            run.staged.set.reverse();
+            run.phase = CommitPhase::Set;
+          }
+        },
+        CommitPhase::Set => match run.staged.set.pop() {
+          Some(file) => self.set_file(file, run.version, post),
+          None => {
+            // The paths emptied in the order they were staged.
+            run.staged.emptied.reverse();
+            run.phase = CommitPhase::Emptied;
+          }
+        },
+        CommitPhase::Emptied => self.emptied_one(run),
+        CommitPhase::Links => self.links_one(run),
+        CommitPhase::Changes => {
+          if self.change_one(run) {
+            return true;
+          }
+        }
+        CommitPhase::Ended => return true,
+      }
+      if spent() {
+        return false;
       }
     }
+  }
+
+  /// Returns true when another effect in `effects` copies, removes, or also writes `path`,
+  /// disqualifying an in-place layered overwrite of `effects[place]`.
+  fn has_inplace_conflict(place: usize, path: &str, effects: &[Effect]) -> bool {
+    if effects.len() <= 1 {
+      return false;
+    }
+    effects
+      .iter()
+      .enumerate()
+      .any(|(other_place, other)| match other {
+        Effect::CopyTree { .. } => true,
+        Effect::RemoveContent(p) => p == path,
+        Effect::SetContent(_, _, _, ContentSource::Copied(from, _)) => from == path,
+        Effect::SetContent(p, ..) => other_place != place && p == path,
+        _ => false,
+      })
+  }
+
+  /// Returns the resident bytes of `path` if its block is unnamed, non-empty, uniquely held along
+  /// its ptrie path, and owned exclusively by `self.content` (plus its current history anchor).
+  fn unique_inplace_bytes(&self, path: &str) -> Option<&[u8]> {
+    if !self.content.is_unique_path(path) {
+      return None;
+    }
+    let old = self.content.block_of(path)?;
+    if self.content.blocks().name(old).is_some() {
+      return None;
+    }
+    let before = self.content.blocks().bytes(old)?;
+    if before.is_empty() {
+      return None;
+    }
+    let expected_holders = match self.content_history.get(path) {
+      None => 1u64,
+      Some(history) => match history.last() {
+        Some((_, Some(latest))) if latest.is_current_anchor(&self.chunks, old) => 2u64,
+        _ => return None,
+      },
+    };
+    (self.content.blocks().holders(old) == expected_holders).then_some(before)
   }
 
   /// Checks whether `effects[place]` qualifies for uniquely-owned in-place layered overwrite (Wave 8C): saves
@@ -6613,110 +7595,120 @@ impl Green {
     else {
       return false;
     };
-    if names.iter().any(|(named, _)| *named == place) {
+    if names
+      .binary_search_by_key(&place, |(named, _)| *named)
+      .is_ok()
+      || self.links_to.contains_key(path.as_str())
+    {
       return false;
     }
-    // Never mutate in place if another effect in this commit copies, removes, or also sets `path`.
-    for (other_place, other) in effects.iter().enumerate() {
-      match other {
-        Effect::CopyTree { .. } => return false,
-        Effect::RemoveContent(p) if p == path => return false,
-        Effect::SetContent(_, _, _, ContentSource::Copied(from, _)) if from == path => {
-          return false;
-        }
-        Effect::SetContent(p, ..) if other_place != place && p == path => return false,
-        _ => {}
-      }
-    }
-    if !self.content.is_unique_path(path.as_str()) {
-      return false;
-    }
-    let Some(old) = self.content.block_of(path.as_str()) else {
+    let Some(before) = self.unique_inplace_bytes(path) else {
       return false;
     };
-    if self.content.blocks().name(old).is_some() {
-      return false;
-    }
-    let Some(before) = self.content.blocks().bytes(old) else {
+    let Some(ranges) = crate::history::overwritten(ops, before.len()) else {
       return false;
     };
-    let len = before.len();
-    if len == 0 {
-      return false;
-    }
-    let Some(ranges) = crate::history::overwritten(ops, len) else {
-      return false;
-    };
-    if ranges.first() == Some(&(0, len)) {
-      return false;
-    }
-    // Check block holder ownership: either unseeded (only `self.content` holds `old`, holders == 1) or seeded and
-    // current anchor in `content_history[path]` (only `self.content` + anchor hold `old`, holders == 2).
-    let expected_holders = match self.content_history.get(path.as_str()) {
-      None => 1u64,
-      Some(history) => match history.last() {
-        Some((_, Some(latest))) if latest.is_current_anchor(&self.chunks, old) => 2u64,
-        _ => return false,
-      },
-    };
-    if self.content.blocks().holders(old) != expected_holders {
+    if ranges.first() == Some(&(0, before.len()))
+      || Self::has_inplace_conflict(place, path, effects)
+    {
       return false;
     }
     crate::history::overwritten_differs(before, ops, post_state) == Some(true)
   }
 
-  ///
-  /// `names` are the effects' places whose files are named for the object they are the whole of
-  /// ([`named_files`]).
-  fn commit(
-    &mut self,
-    mut effects: Vec<Effect>,
-    version: u64,
-    post_state: crate::named::Post<'_>,
-    names: &[(usize, crate::named::Identity)],
-  ) {
-    // Identify uniquely-owned length-preserving overwrites that can patch in place via `overlay_inplace`
-    // without allocating/copying the entire file in `make_mapped` (Wave 8C).
-    let skip_inplace: Vec<usize> = (0..effects.len())
-      .filter(|&place| self.can_overlay_inplace(place, &effects, post_state, names))
-      .collect();
-    // First, before a copy or a node move changes the head: each mapped file from the head the verdict judged.
-    self.make_mapped(&mut effects, post_state, &skip_inplace);
-    let moves = self.node_moves(&effects);
-    effects.extend(moves);
-    // A copied tree's hard links name the copy's nodes, or nodes of their own (`Green::copy_link_effects`), read from the
-    // head before the copies land and applied after them.
-    let linked = self.copy_link_effects(&effects);
-    effects.extend(linked);
-    let mut changed: BTreeSet<String> = effects.iter().map(|e| e.path().to_owned()).collect();
-    changed.extend(self.commit_copies(&effects, version));
-    let mut staged = Staged::default();
-    // The effects' places are where the verdict put them: the node moves and links are added after every one.
-    for (place, effect) in effects.into_iter().enumerate() {
-      let name = names
-        .iter()
-        .find(|(named, _)| *named == place)
-        .map(|(_, identity)| *identity);
-      let inplace = skip_inplace.contains(&place);
-      self.apply_effect(effect, version, &mut staged, name, inplace);
-    }
-    for path in staged.removed {
-      self.remove_file_now(&path, version);
-    }
-    for file in staged.set {
-      self.set_file(file, version, post_state);
-    }
-    // A file, a directory or a link this version removed takes its mode and attributes with it once nothing stands at
-    // its path (a rename or a file made again in the same version keeps them), as a special's do: they are the inode's,
-    // so a path made again later starts without them (A-618; a file a client deleted and pushed again kept the deleted
-    // one's mode 0755).
-    for path in staged.emptied {
-      if !self.holds(&path) {
-        self.drop_metadata(&path, version);
+  /// A commit's end, a unit a step (A-920 piece 1b: 6.6 ms whole at 9,000 files, debug): a path emptied takes its mode
+  /// and attributes with it once nothing stands there. A file, a directory or a link this version removed takes them
+  /// once nothing stands at its path (a rename or a file made again in the same version keeps them), as a special's do:
+  /// they are the inode's, so a path made again later starts without them (A-618; a file a client deleted and pushed
+  /// again kept the deleted one's mode 0755). Once every one is, the head version advances and its changes are recorded.
+  fn emptied_one(&mut self, run: &mut CommitRun) {
+    match run.staged.emptied.pop() {
+      Some(path) => {
+        if !self.holds(&path) {
+          self.drop_metadata(&path, run.version);
+        }
+      }
+      None => {
+        self.head_version = run.version;
+        run.phase = CommitPhase::Links;
       }
     }
-    self.head_version = version;
-    self.record_changes(version, changed);
+  }
+
+  /// The hard links naming the next changed path where it was a special, a path a unit: changed with it. Once every
+  /// changed path is looked at, they join the changed paths, and their recording begins.
+  fn links_one(&mut self, run: &mut CommitRun) {
+    let changed = &mut run.changed;
+    let [paths, copied, _] = &mut changed.at;
+    let path = match changed.paths.get(*paths) {
+      Some(path) => {
+        *paths = paths.saturating_add(1);
+        path
+      }
+      None => match changed.copied.get(*copied) {
+        Some(path) => {
+          *copied = copied.saturating_add(1);
+          path
+        }
+        None => {
+          // Every changed path looked at: the links found join them, in path order, each once.
+          changed.links.sort_unstable();
+          changed.links.dedup();
+          changed.at = [0; 3];
+          run.phase = CommitPhase::Changes;
+          return;
+        }
+      },
+    };
+    if self.was_special(path) {
+      changed
+        .links
+        .extend(self.links_to.get(path).into_iter().flatten().cloned());
+    }
+  }
+
+  /// The next changed path recorded as changed at the commit's version, a path a unit: the path's last change, its
+  /// earlier version's entry no longer the last, its bytes charged. Once every one is, the version's list kept (none
+  /// for a version that changed nothing): whether the commit ended.
+  fn change_one(&mut self, run: &mut CommitRun) -> bool {
+    let version = run.version;
+    // The next changed path not the last one recorded: a path both an effect and a copy, or a link, change is one entry.
+    let next = loop {
+      match run.changed.take_next() {
+        Some(path) if run.entries.last().is_some_and(|entry| entry.path == path) => {}
+        next => break next,
+      }
+    };
+    let Some(path) = next else {
+      if !run.entries.is_empty() {
+        self
+          .changes
+          .insert(version, core::mem::take(&mut run.entries));
+      }
+      run.phase = CommitPhase::Ended;
+      return true;
+    };
+    let bytes = change_bytes(&path);
+    match self.latest_change.insert(path.clone(), version) {
+      None => self.changes_bytes = self.changes_bytes.saturating_add(bytes),
+      // The earlier version's entry is no longer the path's last: a seek in that version's sorted list.
+      Some(earlier) => {
+        if let Some(entries) = self.changes.get_mut(&earlier)
+          && let Ok(at) = entries.binary_search_by(|entry| entry.path.as_str().cmp(&path))
+          && let Some(entry) = entries.get_mut(at)
+        {
+          entry.last = false;
+        }
+      }
+    }
+    self.changes_bytes = self.changes_bytes.saturating_add(bytes);
+    let index = u32::try_from(run.entries.len()).unwrap_or(u32::MAX);
+    run.entries.push(ChangeEntry {
+      index,
+      path,
+      last: true,
+    });
+    false
   }
 
   /// The effects a version's node moves add to it (A-646: a hard link names its node, never a
@@ -6729,45 +7721,10 @@ impl Green {
   /// operation, and a rebase's journal restates only the work's (`Green::rebased_from`), while its
   /// changes show the files the moves leave ([`Green::heirs_of`], A-677).
   fn node_moves(&self, effects: &[Effect]) -> Vec<Effect> {
-    let mut links: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    let mut removed: BTreeSet<&str> = BTreeSet::new();
-    let mut copied: Vec<(&str, &str)> = Vec::new();
-    for effect in effects {
-      match effect {
-        Effect::Hardlink(path, target) => {
-          links.insert(path, Some(target.as_str()));
-        }
-        Effect::RemoveHardlink(path) => {
-          links.insert(path, None);
-        }
-        Effect::RemoveContent(path) | Effect::RemoveSpecial(path) => {
-          removed.insert(path);
-        }
-        Effect::SetContent(path, _, _, ContentSource::Copied(from, _)) if from != path => {
-          copied.push((from.as_str(), path.as_str()));
-        }
-        _ => {}
-      }
-    }
-    let mut moves = Vec::new();
-    let mut renamed: BTreeSet<&str> = BTreeSet::new();
-    for (from, to) in &copied {
-      if removed.contains(from) {
-        renamed.insert(*from);
-        for link in self.surviving_links(from, &links) {
-          moves.push(Effect::Hardlink(link.to_owned(), (*to).to_owned()));
-        }
-      }
-    }
-    let replaced = copied
-      .iter()
-      .map(|(_, to)| *to)
-      .filter(|to| self.content.contains_key(to));
-    let left: BTreeSet<&str> = removed.iter().copied().chain(replaced).collect();
-    for home in left.difference(&renamed) {
-      self.hand_over(home, self.surviving_links(home, &links), &mut moves);
-    }
-    moves
+    // One walk, the commit's: run to its end here ([`node_moves::NodeMoves`], a unit a step in a commit's beginning).
+    let mut finding = node_moves::NodeMoves::default();
+    while !finding.step(self, effects) {}
+    finding.into_moves()
   }
 
   /// The files a version's node moves leave at the links its removed or replaced homes hand their
@@ -6784,28 +7741,6 @@ impl Green {
         _ => None,
       })
       .collect()
-  }
-
-  /// The links naming the node at `home` once the version's link effects (`links`: each link's last
-  /// target, `None` for a removal) apply: the head's links to it the version keeps, and the links
-  /// it makes to it.
-  fn surviving_links<'a>(
-    &'a self,
-    home: &str,
-    links: &BTreeMap<&'a str, Option<&'a str>>,
-  ) -> BTreeSet<&'a str> {
-    let kept = self
-      .links_to
-      .get(home)
-      .into_iter()
-      .flatten()
-      .map(String::as_str)
-      .filter(|link| !links.contains_key(link));
-    let made = links
-      .iter()
-      .filter(|(_, target)| **target == Some(home))
-      .map(|(link, _)| *link);
-    kept.chain(made).collect()
   }
 
   /// Hands the node at `home`, which the version removes or replaces, to the least of the links
@@ -7086,7 +8021,12 @@ impl Green {
     // is re-anchored on that block (A-793).
     // A file made whole of one named object holds it by its name alone (A-760 (b) 4d): its bytes, the run's, let go.
     match name {
-      Some(name) => self.content.insert_named(&path, name),
+      Some(name) => {
+        if bytes.capacity() > 0 {
+          self.named_buffers_freed = self.named_buffers_freed.saturating_add(1);
+        }
+        self.content.insert_named(&path, name);
+      }
       None => self.content.insert(&path, bytes),
     }
     self.supersede_latest(&path);
@@ -7107,40 +8047,6 @@ impl Green {
       || self.specials.contains_key(path)
       || self.symlinks.contains_key(path)
       || self.hardlinks.contains_key(path)
-  }
-
-  /// Records what version `version` changed in the change index (`changes`): every path an effect changed, and every
-  /// hard link naming one of them that is or was a special, as [`Green::changed_between`] counts a link changed with
-  /// the special it names. The cost of the version's own changes and their links.
-  fn record_changes(&mut self, version: u64, mut changed: BTreeSet<String>) {
-    let links: Vec<String> = changed
-      .iter()
-      .filter(|path| self.was_special(path))
-      .filter_map(|path| self.links_to.get(path))
-      .flatten()
-      .cloned()
-      .collect();
-    changed.extend(links);
-    if changed.is_empty() {
-      return;
-    }
-    for path in &changed {
-      let bytes = change_bytes(path);
-      match self.latest_change.insert(path.clone(), version) {
-        None => self.changes_bytes = self.changes_bytes.saturating_add(bytes),
-        // The earlier version's entry is no longer the path's last: a seek in that version's sorted list.
-        Some(earlier) => {
-          if let Some(entries) = self.changes.get_mut(&earlier)
-            && let Ok(at) = entries.binary_search_by(|entry| entry.path.as_str().cmp(path))
-            && let Some(entry) = entries.get_mut(at)
-          {
-            entry.last = false;
-          }
-        }
-      }
-      self.changes_bytes = self.changes_bytes.saturating_add(bytes);
-    }
-    self.changes.insert(version, numbered(changed));
   }
 
   /// Each path's last change after the origin in any dimension, read off the histories' last entries.
@@ -7204,6 +8110,7 @@ impl Green {
   /// that starts below the floor and ends at or above it is answered as the folded histories answer it. A version
   /// emptied goes too; an entry keeps its place in its version, so a walk's cursor holds. The cost of the entries the
   /// floor passes.
+  #[cfg(test)]
   fn fold_changes_before(&mut self, previous: u64, floor: u64) {
     let passed: Vec<u64> = self
       .changes
@@ -7388,8 +8295,9 @@ impl Green {
   }
 
   /// A judgment committed at once where it accepted, as a submit's outcome, with what the chain records of a new
-  /// version (`None` beside every other outcome).
-  fn commit_judgment(
+  /// version (`None` beside every other outcome): [`Green::submit_named`]'s second half, for a caller that sizes the
+  /// accepted verdict's entry between the two (an import's batch, held to its chains' room; A-895).
+  pub fn commit_judgment(
     &mut self,
     judgment: Judgment,
   ) -> (Outcome, Option<Vec<crate::chain_entry::Applied>>) {
@@ -7424,52 +8332,12 @@ impl Green {
   /// A verdict that reads a file held by its object's name alone with no bytes lent it (A-760 (b) 4d, `crate::unlent`)
   /// is refused [`ComputeRefused::ContentUnread`] naming one such object; [`Green::unlent_reads`] names them all.
   pub fn compute(&self, inc: &Increment) -> Result<Computed, ComputeRefused> {
-    let (computed, unlent) = crate::unlent::scope(|| self.compute_read(inc));
-    match unlent.first() {
-      Some(identity) => Err(ComputeRefused::ContentUnread {
-        identity: *identity,
-      }),
-      None => computed,
+    let mut computing = self.begin_computing(inc);
+    loop {
+      if let Some(computed) = self.computing_step(inc, &mut computing, &mut || false) {
+        return computed;
+      }
     }
-  }
-
-  /// [`Green::compute`], its reads of unlent named blocks noted rather than refused (`crate::unlent`).
-  fn compute_read(&self, inc: &Increment) -> Result<Computed, ComputeRefused> {
-    let (at, floor) = (self.head(), self.floor());
-    let computed = |reached| Computed {
-      id: inc.id,
-      base: inc.base,
-      at,
-      floor,
-      reached,
-    };
-    if let Some(version) = self.accepted.get(&inc.id) {
-      return Ok(computed(Reached::Before(*version)));
-    }
-    if inc.base < self.deltas_from {
-      return Err(ComputeRefused::BaseUnavailable {
-        base: inc.base,
-        floor: self.deltas_from,
-      });
-    }
-    if inc.base > at {
-      return Err(ComputeRefused::BaseAhead {
-        base: inc.base,
-        head: at,
-      });
-    }
-    if let Some(run) = inc.unread() {
-      return Err(ComputeRefused::ContentUnread {
-        identity: run.identity,
-      });
-    }
-    let resolved = Green::resolve(inc);
-    if let Some((path, case)) = self.copy_refusal(&resolved) {
-      return Err(ComputeRefused::CopyRefused { path, case });
-    }
-    let mut units = position::Units::first();
-    self.decide_units(inc, &resolved, &mut units);
-    Ok(computed(Reached::of(units.into_units().0)))
   }
 
   /// The owner's take of a verdict computed anywhere (A-658; A-645 "committed by position"; A-635's rule): answered as a
@@ -7500,9 +8368,9 @@ impl Green {
     {
       return Err(PositionRefused::NotRecorded { version });
     }
-    let mut judgment = self.hold_unlent(inc, computed);
+    let mut judgment = self.hold_unlent(inc, computed, true);
     if let Judgment::Accepted(held) = &mut judgment {
-      held.read = inc.named.read.0.clone();
+      held.read = inc.named.read.copied();
     }
     Ok(judgment)
   }
@@ -7537,59 +8405,44 @@ impl Green {
         Judgment::Conflict { .. } => {
           self.rejected.remove(&inc.id);
         }
-        Judgment::Accepted(held) => {
-          let (post, read) = held.into_buffers();
-          inc.post_state = post;
-          inc.named.read.0 = read;
-        }
+        Judgment::Accepted(held) => held.restore_into(inc),
         _ => {}
       }
       return Ok(Judgment::ContentUnread { identity });
     }
     if let Judgment::Accepted(held) = &mut judgment {
-      held.read = core::mem::take(&mut inc.named.read.0);
+      held.read = core::mem::take(&mut inc.named.read);
     }
     Ok(judgment)
   }
 
   /// [`Green::hold_computed`] moving `inc.post_state` into `Judged` instead of cloning it.
   fn hold_computed_taking(&mut self, inc: &mut Increment, computed: Computed) -> Judgment {
-    if let Some(version) = self.accepted.get(&inc.id) {
-      return Judgment::AcceptedBefore { version: *version };
-    }
-    if let Some(windows) = self.rejected.get(&inc.id) {
-      return Judgment::Conflict {
-        windows: windows.clone(),
-      };
-    }
-    if inc.base < self.deltas_from {
-      return Judgment::BaseUnavailable {
-        base: inc.base,
-        floor: self.deltas_from,
-      };
-    }
-    let units = match computed.reached {
-      Reached::Before(version) => return Judgment::AcceptedBefore { version },
-      Reached::Verdict { units, .. } => self.at_head(inc, (computed.at, computed.floor), units),
-    };
-    match position::verdict(units) {
-      Ok(effects) => {
-        self.commit_reads(&effects, (&inc.post_state, &inc.named.read.0));
-        let applied = effects.iter().map(Effect::applied).collect();
+    match self.hold_begin(inc, computed, true) {
+      HoldBegun::Judged(answer) => answer,
+      HoldBegun::Holding(mut holding) => {
+        let windows = core::mem::take(&mut holding.verdict.windows);
+        if !windows.is_empty() {
+          self.retain_rejected(inc.id, &windows);
+          return Judgment::Conflict { windows };
+        }
+        let effects = core::mem::take(&mut holding.verdict.effects);
+        self.commit_reads(&effects, inc.post());
+        let applied = holding
+          .reached
+          .take()
+          .unwrap_or_else(|| effects.iter().map(Effect::applied).collect());
         Judgment::Accepted(Judged {
           id: inc.id,
           at: self.head(),
           effects,
           applied,
           post_state: core::mem::take(&mut inc.post_state),
-          read: Vec::new(),
+          read: crate::named::Read::default(),
           runs: inc.named.runs.clone(),
           making: Making::default(),
+          reads_checked: true,
         })
-      }
-      Err(windows) => {
-        self.retain_rejected(inc.id, &windows);
-        Judgment::Conflict { windows }
       }
     }
   }
@@ -7606,9 +8459,9 @@ impl Green {
   /// green never made), unavailable; anything else is the verdict this green computes at its head ([`Green::compute`],
   /// A-658), held in a [`Judged`] for [`Green::commit_judged`]. The owner judging is the owner computing: one verdict.
   pub fn judge(&mut self, inc: &Increment) -> Judgment {
-    let mut judgment = self.judge_held(inc);
+    let mut judgment = self.judge_held(inc, true);
     if let Judgment::Accepted(held) = &mut judgment {
-      held.read = inc.named.read.0.clone();
+      held.read = inc.named.read.copied();
     }
     judgment
   }
@@ -7616,15 +8469,28 @@ impl Green {
   /// [`Green::judge`] taking the work's named runs' bytes into the verdict held (A-760), so the commit makes a whole
   /// text's file of its buffer with no copy; [`Green::judge`] copies them, leaving the work as it was.
   pub fn judge_named(&mut self, inc: &mut Increment) -> Judgment {
-    let mut judgment = self.judge_held(inc);
+    let mut judgment = self.judge_held(inc, true);
     if let Judgment::Accepted(held) = &mut judgment {
-      held.read = core::mem::take(&mut inc.named.read.0);
+      held.read = core::mem::take(&mut inc.named.read);
     }
     judgment
   }
 
-  /// [`Green::judge`]'s verdict, held without the named runs' bytes, which its callers give it.
-  fn judge_held(&mut self, inc: &Increment) -> Judgment {
+  /// [`Green::judge_named`] leaving the check of the reads its commit makes ([`Green::commit_reads`]) to that commit,
+  /// which makes it a slice at a time and asks its owner to lend what it meets unlent ([`Green::committing_step`],
+  /// [`CommitStep::Lend`]; A-920 piece 3a: 15 ms of a judge of 9,000 files, debug). The verdict is
+  /// [`Green::judge_named`]'s; only where its check is made differs.
+  pub fn judge_named_reads_later(&mut self, inc: &mut Increment) -> Judgment {
+    let mut judgment = self.judge_held(inc, false);
+    if let Judgment::Accepted(held) = &mut judgment {
+      held.read = core::mem::take(&mut inc.named.read);
+    }
+    judgment
+  }
+
+  /// [`Green::judge`]'s verdict, held without the named runs' bytes, which its callers give it; its commit's reads
+  /// checked where `check_reads`.
+  fn judge_held(&mut self, inc: &Increment, check_reads: bool) -> Judgment {
     // The cache answers a conflict it holds before anything is judged, unless the same increment was accepted since,
     // which the computation answers first (a submit's order since A-635).
     if !self.accepted.contains_key(&inc.id)
@@ -7635,26 +8501,44 @@ impl Green {
       };
     }
     match self.compute(inc) {
-      Ok(computed) => self.hold_unlent(inc, computed),
-      Err(ComputeRefused::BaseUnavailable { base, floor }) => {
-        Judgment::BaseUnavailable { base, floor }
-      }
+      Ok(computed) => self.hold_unlent(inc, computed, check_reads),
+      Err(refused) => self.refused_judgment(refused),
+    }
+  }
+
+  /// The judgment of a verdict this green refused to compute ([`Green::compute`]).
+  fn refused_judgment(&self, refused: ComputeRefused) -> Judgment {
+    match refused {
+      ComputeRefused::BaseUnavailable { base, floor } => Judgment::BaseUnavailable { base, floor },
       // A base past the head names a version this green never made: unknown to it, as one below its checkpoint is,
       // never judged as if the work were based at the head (A-658; it was until 2026-11-19).
-      Err(ComputeRefused::BaseAhead { base, .. }) => Judgment::BaseUnavailable {
+      ComputeRefused::BaseAhead { base, .. } => Judgment::BaseUnavailable {
         base,
         floor: self.deltas_from,
       },
-      Err(ComputeRefused::CopyRefused { path, case }) => Judgment::CopyRefused { path, case },
-      Err(ComputeRefused::ContentUnread { identity }) => Judgment::ContentUnread { identity },
+      ComputeRefused::CopyRefused { path, case } => Judgment::CopyRefused { path, case },
+      ComputeRefused::ContentUnread { identity } => Judgment::ContentUnread { identity },
     }
   }
 
   /// [`Green::hold_computed`], refused [`Judgment::ContentUnread`] where bringing the verdict to the head or committing
   /// it reads a file held by name alone with no bytes lent it (A-760 (b) 4d, `crate::unlent`): nothing is held or
   /// cached of it, so the owner lends the objects ([`Green::unlent_reads`]) and judges again.
-  fn hold_unlent(&mut self, inc: &Increment, computed: Computed) -> Judgment {
-    let (judgment, unlent) = crate::unlent::scope(|| self.hold_computed(inc, computed));
+  fn hold_unlent(&mut self, inc: &Increment, computed: Computed, check_reads: bool) -> Judgment {
+    let (judgment, unlent) =
+      crate::unlent::scope(|| self.hold_computed(inc, computed, check_reads));
+    self.unlent_rule(inc, judgment, &unlent)
+  }
+
+  /// `judgment`, held over reads of the unlent named blocks `unlent` ([`Green::hold_unlent`]): as it is where none was
+  /// read; else [`Judgment::ContentUnread`] naming the least, and a conflict judged so no verdict, its cached windows
+  /// let go.
+  pub(super) fn unlent_rule(
+    &mut self,
+    inc: &Increment,
+    judgment: Judgment,
+    unlent: &BTreeSet<crate::named::Identity>,
+  ) -> Judgment {
     match (unlent.first(), judgment) {
       (None, judgment) => judgment,
       (Some(identity), judgment) => {
@@ -7672,46 +8556,80 @@ impl Green {
   /// A verdict computed at or before this green's head, held by its owner (A-635, A-658): answered as a submit answers it
   /// (an increment accepted before its version, a conflict the cache holds its windows, a base below the checkpoint
   /// unknown), else brought to the head ([`Green::at_head`]) and held there, a conflict kept in the rejected-result
-  /// cache as a submit keeps one.
-  fn hold_computed(&mut self, inc: &Increment, computed: Computed) -> Judgment {
+  /// cache as a submit keeps one. Its commit's reads checked where `check_reads` ([`Green::commit_reads`]).
+  fn hold_computed(&mut self, inc: &Increment, computed: Computed, check_reads: bool) -> Judgment {
+    match self.hold_begin(inc, computed, check_reads) {
+      HoldBegun::Holding(mut holding) => self.hold_end(inc, &mut holding),
+      HoldBegun::Judged(answer) => answer,
+    }
+  }
+
+  /// [`Green::hold_computed`] begun: answered at once where the cache or the green's checkpoint answers it, else the
+  /// units brought to the head ([`Green::at_head`]), to be held in a step of their own ([`Green::hold_end`]; A-920 piece
+  /// 3g: `position::verdict` 2.26 ms whole at 9,000 files, debug, the judge's last step, before 3l made it the lists).
+  pub(super) fn hold_begin(
+    &mut self,
+    inc: &Increment,
+    computed: Computed,
+    check_reads: bool,
+  ) -> HoldBegun {
     if let Some(version) = self.accepted.get(&inc.id) {
-      return Judgment::AcceptedBefore { version: *version };
+      return HoldBegun::Judged(Judgment::AcceptedBefore { version: *version });
     }
     if let Some(windows) = self.rejected.get(&inc.id) {
-      return Judgment::Conflict {
+      return HoldBegun::Judged(Judgment::Conflict {
         windows: windows.clone(),
-      };
+      });
     }
     if inc.base < self.deltas_from {
-      return Judgment::BaseUnavailable {
+      return HoldBegun::Judged(Judgment::BaseUnavailable {
         base: inc.base,
         floor: self.deltas_from,
-      };
+      });
     }
-    let units = match computed.reached {
-      Reached::Before(version) => return Judgment::AcceptedBefore { version },
-      Reached::Verdict { units, .. } => self.at_head(inc, (computed.at, computed.floor), units),
+    let (units, reached) = match computed.reached {
+      Reached::Before(version) => return HoldBegun::Judged(Judgment::AcceptedBefore { version }),
+      Reached::Verdict { units, applied, .. } => {
+        // Reached at the head, nothing since: its effects are the ones reached, and so what the chain records of them.
+        let unchanged = self.since(computed.at, computed.floor).is_nothing();
+        let units = self.at_head(inc, (computed.at, computed.floor), units);
+        (units, unchanged.then_some(applied))
+      }
     };
-    match position::verdict(units) {
-      Ok(effects) => {
-        self.commit_reads(&effects, (&inc.post_state, &inc.named.read.0));
-        let applied = effects.iter().map(Effect::applied).collect();
-        Judgment::Accepted(Judged {
-          id: inc.id,
-          at: self.head(),
-          effects,
-          applied,
-          post_state: inc.post_state.clone(),
-          read: Vec::new(),
-          runs: inc.named.runs.clone(),
-          making: Making::default(),
-        })
-      }
-      Err(windows) => {
-        self.retain_rejected(inc.id, &windows);
-        Judgment::Conflict { windows }
-      }
+    HoldBegun::Holding(Holding {
+      verdict: units,
+      reached,
+      check_reads,
+    })
+  }
+
+  /// `holding`'s verdict, its flat lists taken whole (A-920 3l): accepted and held where no unit holds a window (its
+  /// commit's reads checked where its judge checks them), else a conflict kept in the rejected-result cache.
+  pub(super) fn hold_end(&mut self, inc: &Increment, holding: &mut Holding) -> Judgment {
+    let windows = core::mem::take(&mut holding.verdict.windows);
+    if !windows.is_empty() {
+      self.retain_rejected(inc.id, &windows);
+      return Judgment::Conflict { windows };
     }
+    let effects = core::mem::take(&mut holding.verdict.effects);
+    if holding.check_reads {
+      self.commit_reads(&effects, inc.post());
+    }
+    let applied = holding
+      .reached
+      .take()
+      .unwrap_or_else(|| effects.iter().map(Effect::applied).collect());
+    Judgment::Accepted(Judged {
+      id: inc.id,
+      at: self.head(),
+      effects,
+      applied,
+      post_state: inc.post_state.clone(),
+      read: crate::named::Read::default(),
+      runs: inc.named.runs.clone(),
+      making: Making::default(),
+      reads_checked: holding.check_reads,
+    })
   }
 
   /// The units of `inc`'s verdict reached at `at` over the fold floor `floor`, brought to the head (A-658, `position`):
@@ -7720,8 +8638,8 @@ impl Green {
     &mut self,
     inc: &Increment,
     (at, floor): (u64, u64),
-    units: Vec<position::Unit>,
-  ) -> Vec<position::Unit> {
+    units: position::Verdict,
+  ) -> position::Verdict {
     let since = self.since(at, floor);
     if since.is_nothing() {
       return units;
@@ -7729,6 +8647,7 @@ impl Green {
     let resolved = Green::resolve(inc);
     let mut again = position::Units::again(units, since);
     self.decide_units(inc, &resolved, &mut again);
+    self.note_unit_lists(&again);
     let (units, judged) = again.into_units();
     self.judged_again = self.judged_again.saturating_add(judged);
     units
@@ -7812,15 +8731,14 @@ impl Green {
         identity: *identity,
       });
     }
-    Ok(self.commit_held_with(judged, (&inc.post_state, &inc.named.read.0)))
+    Ok(self.commit_held_with(judged, (&inc.post_state, &inc.named.read)))
   }
 
   /// Every object a held verdict's commit (or the rest of its making) reads that no block holds the bytes of now
   /// (A-760 (b) 4d): what its owner lends ([`Green::lend`]) before [`Green::commit_judged`] or [`Green::make_step`],
   /// which refuse while any is unlent. Empty for a verdict whose files are made, or that reads no named text.
   pub fn commit_unlent(&self, judged: &Judged) -> BTreeSet<crate::named::Identity> {
-    crate::unlent::scope(|| self.commit_reads(&judged.effects, (&judged.post_state, &judged.read)))
-      .1
+    crate::unlent::scope(|| self.commit_reads(&judged.effects, judged.post())).1
   }
 
   /// Like [`Green::commit_unlent`], falling back to `inc`'s buffers when `judged`'s buffers were
@@ -7830,17 +8748,18 @@ impl Green {
     judged: &Judged,
     inc: &Increment,
   ) -> BTreeSet<crate::named::Identity> {
-    let post = if judged.post_state.is_empty() && !inc.post_state.is_empty() {
+    let post_state = if judged.post_state.is_empty() && !inc.post_state.is_empty() {
       &inc.post_state
     } else {
       &judged.post_state
     };
-    let read = if judged.read.is_empty() && !inc.named.read.0.is_empty() {
-      &inc.named.read.0
+    let read = if judged.read.is_empty() && !inc.named.read.is_empty() {
+      &inc.named.read
     } else {
       &judged.read
     };
-    crate::unlent::scope(|| self.commit_reads(&judged.effects, (post, read))).1
+    let post = crate::named::Post::of(post_state, read, &judged.runs);
+    crate::unlent::scope(|| self.commit_reads(&judged.effects, post)).1
   }
 
   /// Makes `judged`'s files a copy slice of `slice_bytes` a step (A-760; at least a byte), so its commit copies none:
@@ -7865,7 +8784,7 @@ impl Green {
     let budget = slice_bytes.max(1);
     let mut copied = 0u64;
     if judged.making.wholes.is_none() {
-      let sole = self.sole_runs(&judged.effects, &judged.post_state, &judged.read);
+      let sole = self.sole_runs(&judged.effects, judged.post());
       judged.making.names = Some(named_files(&sole, &judged.runs));
       judged.making.wholes = Some(alone(sole));
     }
@@ -7875,7 +8794,8 @@ impl Green {
       }
       let Some(mut file) = judged.making.current.take() else {
         let wholes = judged.making.wholes.clone().unwrap_or_default();
-        move_whole_runs(&mut judged.effects, &mut judged.read, &wholes);
+        let names = judged.making.names.clone().unwrap_or_default();
+        move_whole_runs(&mut judged.effects, &judged.read, (&wholes, &names));
         return Ok(Made { done: true, copied });
       };
       copied =
@@ -7899,18 +8819,11 @@ impl Green {
 
   /// The next file of `judged` still to make, with its pieces: none once every one is made or is a whole run's.
   fn next_to_make(&self, judged: &mut Judged) -> Option<FileMaking> {
-    let skip: Vec<usize> = judged
-      .making
-      .wholes
-      .as_deref()
-      .unwrap_or_default()
-      .iter()
-      .map(|(place, _)| *place)
-      .collect();
+    let wholes = judged.making.wholes.as_deref().unwrap_or_default();
     while let Some(effect) = judged.effects.get(judged.making.next) {
       let place = judged.making.next;
       judged.making.next = place.saturating_add(1);
-      if skip.contains(&place) {
+      if holds_place(wholes, place) {
         continue;
       }
       let Effect::SetContent(path, None, ops, source) = effect else {
@@ -7941,7 +8854,7 @@ impl Green {
       // An unlent named base reads as none, noted: the verdict is refused (`crate::unlent`).
       Some(effect) => self.head_bytes(effect.path()).unwrap_or_default(),
     };
-    let post = crate::named::Post::of(&judged.post_state, &judged.read);
+    let post = judged.post();
     let mut copied = 0u64;
     while copied < budget {
       let Some(segment) = file.segments.get(file.segment).copied() else {
@@ -7978,18 +8891,54 @@ impl Green {
 
   /// Commits a verdict judged at the head: the version after it, and what the chain records of it.
   fn commit_held(&mut self, judged: Judged) -> (u64, Vec<crate::chain_entry::Applied>) {
-    self.commit_held_with(judged, (&[], &[]))
+    let mut committing = self.begin_committing(judged);
+    loop {
+      // Its reads checked by its judge ([`Green::judge`]), its commit meets nothing unlent.
+      if let CommitStep::Committed(version, applied) =
+        self.committing_step(&mut committing, &mut || false)
+      {
+        return (version, applied);
+      }
+    }
   }
 
-  /// [`Green::commit_held`], borrowing `(inline_post, read_runs)` when a pre-made verdict's
+  /// [`Green::commit_held`], borrowing `fallback` (`inline_post`, `read_runs`) when a pre-made verdict's
   /// buffers were restored back onto its increment after [`Green::make_step`].
   fn commit_held_with(
     &mut self,
     judged: Judged,
-    (inline_post, read_runs): (&[u8], &[Vec<u8>]),
+    fallback: (&[u8], &crate::named::Read),
   ) -> (u64, Vec<crate::chain_entry::Applied>) {
-    // A u64 version: 2^64 merges into one green cannot happen; saturating keeps the arithmetic total.
-    let version = judged.at.saturating_add(1);
+    let mut committing = self.begin_committing_with(judged, Some(fallback));
+    loop {
+      if let CommitStep::Committed(version, applied) =
+        self.committing_step_with(&mut committing, Some(fallback), &mut || false)
+      {
+        return (version, applied);
+      }
+    }
+  }
+
+  /// Begins committing `judged`, a verdict held at this green's head, a slice at a time ([`Green::committing_step`]):
+  /// what [`Green::commit_held`] is, run to its end (A-920 piece 1; A-917's run). Its files a run makes whole found first
+  /// where [`Green::make_step`] has not found them, then each mapped file made, then the commit's effects, removals and
+  /// files a unit each. Its reads are checked between, a slice at a time, where its judge did not check them
+  /// ([`Green::judge_named_reads_later`]).
+  ///
+  /// **Contract.** As [`Green::begin_applying`]'s: between its begin and its end nothing reads the green or changes it.
+  /// An import batch's scratch member keeps it (read by nothing until the batch lands, its landing turn held); a run
+  /// dropped midway leaves the member part committed, and the batch, abandoned, discards it.
+  pub fn begin_committing(&self, judged: Judged) -> Committing {
+    self.begin_committing_with(judged, None)
+  }
+
+  /// [`Green::begin_committing`], optionally falling back to restored buffers when `judged`'s own were moved back
+  /// onto its increment.
+  fn begin_committing_with(
+    &self,
+    judged: Judged,
+    fallback: Option<(&[u8], &crate::named::Read)>,
+  ) -> Committing {
     let Judged {
       id,
       effects,
@@ -7998,84 +8947,136 @@ impl Green {
       read,
       runs,
       making,
+      reads_checked,
       ..
     } = judged;
-    let mut effects = effects;
-    let mut read = read;
-    let effective_post: &[u8] = if post_state.is_empty() && !inline_post.is_empty() {
-      inline_post
-    } else {
-      &post_state
+    let effective_post: &[u8] = match fallback {
+      Some((inline, _)) if post_state.is_empty() && !inline.is_empty() => inline,
+      _ => &post_state,
     };
-    let effective_read: &[Vec<u8>] = if read.is_empty() && !read_runs.is_empty() {
-      read_runs
-    } else {
-      &read
+    let effective_read: &crate::named::Read = match fallback {
+      Some((_, fallback_read)) if read.is_empty() && !fallback_read.is_empty() => fallback_read,
+      _ => &read,
     };
-    // Every file but those a run makes whole is made first, while every run's buffer is in place: a run moved into its
-    // file leaves the post-state's later bytes where their ops address them only once nothing reads them any more. The
-    // files `make_step` made already are passed over.
-    let (wholes, names) = match (making.wholes, making.names) {
-      (Some(wholes), Some(names)) => (wholes, names),
-      _ => {
-        let sole = self.sole_runs(&effects, effective_post, effective_read);
-        (alone(sole.clone()), named_files(&sole, &runs))
-      }
+    // Its files' runs found already ([`Green::make_step`]): its reads checked from there where its judge did not.
+    let prep = match (making.wholes, making.names) {
+      (Some(wholes), Some(names)) if reads_checked => Prep::Mapped {
+        names,
+        wholes,
+        inplace: Vec::new(),
+        at: 0,
+      },
+      (Some(wholes), Some(names)) => Prep::Reads {
+        names,
+        wholes,
+        at: 0,
+      },
+      _ => Prep::sole(crate::named::Post::of(
+        effective_post,
+        effective_read,
+        &runs,
+      )),
     };
-    let post = crate::named::Post::of(effective_post, effective_read);
-    let mut skip: Vec<usize> = wholes.iter().map(|(place, _)| *place).collect();
-    for place in 0..effects.len() {
-      if !skip.contains(&place) && self.can_overlay_inplace(place, &effects, post, &names) {
-        skip.push(place);
-      }
+    Committing {
+      run: Applying {
+        id,
+        copies: Vec::new(),
+        at: effects.len(),
+        effects,
+        prep,
+        read,
+        check_reads: !reads_checked,
+        commit: None,
+      },
+      post_state,
+      runs,
+      applied,
     }
-    self.make_mapped(&mut effects, post, &skip);
-    move_whole_runs(&mut effects, &mut read, &wholes);
-    let final_read: &[Vec<u8>] = if read.is_empty() && !read_runs.is_empty() {
-      read_runs
-    } else {
-      &read
+  }
+
+  /// Takes `committing` on a unit at a time, at least one, until `spent`: whether it goes on, waits for texts to be
+  /// lent (its reads checked here, [`Green::judge_named_reads_later`]), or ended, its version and what it applied.
+  pub fn committing_step(
+    &mut self,
+    committing: &mut Committing,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> CommitStep {
+    self.committing_step_with(committing, None, spent)
+  }
+
+  /// [`Green::committing_step`], borrowing `fallback` when a pre-made verdict's buffers were restored back onto its
+  /// increment after [`Green::make_step`].
+  fn committing_step_with(
+    &mut self,
+    committing: &mut Committing,
+    fallback: Option<(&[u8], &crate::named::Read)>,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> CommitStep {
+    let Committing {
+      run,
+      post_state,
+      runs,
+      applied,
+    } = committing;
+    let effective_post: &[u8] = match fallback {
+      Some((inline, _)) if post_state.is_empty() && !inline.is_empty() => inline,
+      _ => post_state.as_slice(),
     };
-    self.commit(
-      effects,
-      version,
-      crate::named::Post::of(effective_post, final_read),
-      &names,
-    );
-    self.accepted.insert(id, version);
-    (version, applied)
+    let fallback_read = fallback.map(|(_, read)| read);
+    let Some(commit) = run.commit.as_mut() else {
+      return match self.prepare_step(run, (effective_post, fallback_read, runs), spent) {
+        ApplyStep::Lend(unlent) => CommitStep::Lend(unlent),
+        _ => CommitStep::More,
+      };
+    };
+    let effective_read = fallback_read
+      .filter(|read| run.read.is_empty() && !read.is_empty())
+      .unwrap_or(&run.read);
+    let post = crate::named::Post::of(effective_post, effective_read, runs);
+    if !self.commit_step(commit, post, spent) {
+      return CommitStep::More;
+    }
+    let version = commit.version;
+    self.accepted.insert(run.id, version);
+    CommitStep::Committed(version, core::mem::take(applied))
   }
 
   /// The files whose bytes are exactly one named run's, each with that run (A-760). Those whose run makes no other file
   /// ([`alone`]) take its buffer, moved, no copy ([`move_whole_runs`]), so a landing holds the text once; every other
   /// file is made by [`Green::make_mapped`], before any buffer moves. Each whose run is its object whole is named for it
   /// ([`named_files`]).
-  fn sole_runs(&self, effects: &[Effect], inline: &[u8], read: &[Vec<u8>]) -> Vec<(usize, usize)> {
-    if read.is_empty() {
+  fn sole_runs(&self, effects: &[Effect], post: crate::named::Post<'_>) -> Vec<(usize, usize)> {
+    if post.runs.is_empty() && post.declared.is_empty() {
       return Vec::new();
     }
-    let post = crate::named::Post::of(inline, read);
+    // Every run by its place and length, found once: a lookup a file, not a walk of every run (goal 93).
+    let places = post.run_places();
     let mut wanted: Vec<(usize, usize)> = Vec::new();
     for (place, effect) in effects.iter().enumerate() {
-      let Effect::SetContent(path, None, ops, source) = effect else {
-        continue;
-      };
-      let (base_len, ops) = match source {
-        ContentSource::Created(declared) => (0, declared.as_slice()),
-        ContentSource::Mapped => (self.content.len_of(path).unwrap_or(0), ops.as_slice()),
-        ContentSource::Copied(..) => continue,
-      };
-      if let Some(run) = sole_run(base_len, ops, &post) {
+      if let Some(run) = self.sole_run_of(effect, &places) {
         wanted.push((place, run));
       }
     }
     wanted
   }
 
+  /// The one run `effect` takes whole, where its file is made of that run alone ([`Green::sole_runs`]'s each effect).
+  fn sole_run_of(&self, effect: &Effect, places: &BTreeMap<(u64, u64), usize>) -> Option<usize> {
+    let Effect::SetContent(path, None, ops, source) = effect else {
+      return None;
+    };
+    let (base_len, ops) = match source {
+      ContentSource::Created(declared) => (0, declared.as_slice()),
+      ContentSource::Mapped => (self.content.len_of(path).unwrap_or(0), ops.as_slice()),
+      ContentSource::Copied(..) => return None,
+    };
+    sole_run(base_len, ops, places)
+  }
+
   /// Commits an accepted version as its chain entry recorded it, the next version after the head (§4.16, §4.8 recovery;
   /// `crate::chain_entry`): nothing is judged, so what a checkpoint restored of the green below its version does not
-  /// matter. The state after it is a function of the entry and the state before: the same effects reach
-  /// [`Green::commit`] as reached it live, so the deltas, the histories and every last-changed index come out the same,
+  /// matter. The state after it is a function of the entry and the state before: the same effects reach the commit's run
+  /// ([`Green::commit_step`]) as reached it live, so the deltas, the histories and every last-changed index come out the same,
   /// and the increment's identity is remembered, so a retry of it is answered its version. Returns the version; an
   /// increment already accepted commits nothing and returns the version it was accepted as.
   pub fn apply_recorded(
@@ -8083,54 +9084,644 @@ impl Green {
     inc: &mut Increment,
     applied: &[crate::chain_entry::Applied],
   ) -> u64 {
+    match self.begin_applying(inc, applied) {
+      Begun::Answered(version) => version,
+      Begun::Applying(mut run) => loop {
+        match self.apply_step(&mut run, inc, applied, &mut || false) {
+          ApplyStep::More => {}
+          ApplyStep::Done(version) | ApplyStep::Answered(version) => return version,
+          // No owner here to lend them: nothing commits, the head answered (its owner applies again once it has).
+          ApplyStep::Lend(_) => return self.head(),
+        }
+      },
+    }
+  }
+
+  /// Begins applying `applied` for `inc` as its chain entry records it, a slice at a time ([`Green::apply_step`]); what
+  /// [`Green::apply_recorded`] is, run to its end. Answered at once, nothing begun, for a green that owes a push (the
+  /// entry kept in order, its version answered), an increment accepted already (its version), or one naming a run not
+  /// read yet (the head, nothing committed).
+  ///
+  /// **Contract.** Between its begin and its end ([`ApplyStep::Done`]) no reader may read the green and nothing else may
+  /// change it: its histories hold the version's values before its head names the version. An import's batch (no
+  /// session served while it imports) and a recovery's replay (not served until rebuilt) keep it. A run dropped before
+  /// its end leaves the green part applied: its owner makes it again from its chain, which holds the version.
+  pub fn begin_applying(
+    &mut self,
+    inc: &mut Increment,
+    applied: &[crate::chain_entry::Applied],
+  ) -> Begun {
+    // With every run read (a landing reads them all before its apply begins) none is unread whatever the plan says, so
+    // the plan, a pass over every effect and run (A-920: 4.46 ms of one step at 9,000 files, debug), is made only where
+    // one is unread: a replay that did not make it a unit a step first ([`Green::begin_applying_planned`]).
+    let reads = if inc.unread().is_some() {
+      self.replay_plans = self.replay_plans.saturating_add(1);
+      inc.replay_reads(applied)
+    } else {
+      Vec::new()
+    };
+    self.begin_applying_planned(inc, applied, &reads)
+  }
+
+  /// [`Green::begin_applying`] with the replay's choice of runs made already, `reads` by each run's place
+  /// ([`ReplayReads`], a unit a step; a run it does not reach is read): what a recovery's replay begins with, its choice
+  /// made once a unit a step and never again here.
+  pub fn begin_applying_planned(
+    &mut self,
+    inc: &mut Increment,
+    applied: &[crate::chain_entry::Applied],
+    reads: &[bool],
+  ) -> Begun {
     // A green that owes a push takes a later recorded version in order, to apply once it is materialized (P2): the
     // version it stands for is answered, so a replay goes on.
     if let Some(owed) = &self.owed {
       let at = u64::try_from(self.owed_tail.len()).unwrap_or(u64::MAX);
       let version = owed.version().saturating_add(at).saturating_add(1);
       self.owed_tail.push((inc.clone(), applied.to_vec()));
-      return version;
+      return Begun::Answered(version);
     }
     // An increment already accepted is answered its version and commits nothing, as a submit would: a chain holding one
     // increment twice is corrupt, and its caller sees the version differ from the one the entry was recorded as.
     if let Some(version) = self.accepted.get(&inc.id) {
-      return *version;
+      return Begun::Answered(*version);
     }
     // A named run not read yet (A-760) is never applied as zeros: nothing commits, and the head answered differs from
-    // the version the entry was recorded as, which its caller refuses as it refuses any chain that disagrees.
-    if inc.unread().is_some() {
-      return self.head();
+    // the version the entry was recorded as, which its caller refuses as it refuses any chain that disagrees. A run the
+    // apply names whole, which no op reads, is never read for it (A-887, [`Increment::replay_reads`]).
+    if inc.unread_among(reads).is_some() {
+      return Begun::Answered(self.head());
     }
-    // Nor over a text held by name alone with no bytes lent it (A-760 (b) 4d): nothing commits, and its owner lends the
-    // objects [`Green::recorded_unlent`] names and applies the entry again.
-    let (mut effects, unlent) = crate::unlent::scope(|| self.recorded_effects(inc, applied));
-    if !unlent.is_empty() {
-      return self.head();
+    let copies = applied
+      .iter()
+      .enumerate()
+      .filter(|(_, effect)| matches!(effect, crate::chain_entry::Applied::CopyTree { .. }))
+      .map(|(place, _)| place)
+      .collect();
+    Begun::Applying(Box::new(Applying {
+      id: inc.id,
+      copies,
+      effects: Vec::with_capacity(applied.len()),
+      at: 0,
+      prep: Prep::Effects,
+      read: crate::named::Read::default(),
+      check_reads: true,
+      commit: None,
+    }))
+  }
+
+  /// Takes `run` on a unit of its work at a time, at least one, until `spent` says the caller's slice is spent: an effect
+  /// of the entry made, or one of its commit's ([`Green::commit_step`]); its version once it ends, or the head where a text it reads is held by name alone with no bytes lent
+  /// it (A-760 (b) 4d: nothing committed, its owner lends the objects [`Green::recorded_unlent`] names and applies the
+  /// entry again). `inc` and `applied` are the ones it began with.
+  pub fn apply_step(
+    &mut self,
+    run: &mut Applying,
+    inc: &mut Increment,
+    applied: &[crate::chain_entry::Applied],
+    spent: &mut dyn FnMut() -> bool,
+  ) -> ApplyStep {
+    let Some(commit) = run.commit.as_mut() else {
+      return self.apply_effects_step(run, inc, applied, spent);
+    };
+    let post = crate::named::Post::of(&inc.post_state, &run.read, &inc.named.runs);
+    if self.commit_step(commit, post, spent) {
+      let version = commit.version;
+      self.accepted.insert(run.id, version);
+      ApplyStep::Done(version)
+    } else {
+      ApplyStep::More
     }
-    // A file a named run makes whole takes the run's buffer, read for this apply (A-760), with no copy, as a judged
-    // verdict's commit does (`Green::commit_held`); every other file is made first, while every buffer is in place.
-    let mut read = core::mem::take(&mut inc.named.read.0);
-    let sole = self.sole_runs(&effects, &inc.post_state, &read);
-    let names = named_files(&sole, &inc.named.runs);
-    let wholes = alone(sole);
-    let post = crate::named::Post::of(&inc.post_state, &read);
-    let mut skip: Vec<usize> = wholes.iter().map(|(place, _)| *place).collect();
-    for place in 0..effects.len() {
-      if !skip.contains(&place) && self.can_overlay_inplace(place, &effects, post, &names) {
-        skip.push(place);
+  }
+
+  /// [`Green::apply_step`] before its commit: the entry's effects made one at a time, at least one, until `spent`, each
+  /// read the head checked for a text held by name alone with no bytes lent (`crate::unlent`); once every one is made,
+  /// its commit begun.
+  fn apply_effects_step(
+    &mut self,
+    run: &mut Applying,
+    inc: &mut Increment,
+    applied: &[crate::chain_entry::Applied],
+    spent: &mut dyn FnMut() -> bool,
+  ) -> ApplyStep {
+    if run.at < applied.len() {
+      let copies = copy::EntryCopies::at(applied, &run.copies);
+      let (from, made) = (run.at, run.effects.len());
+      let ((), unlent) = crate::unlent::scope(|| {
+        while let Some(effect) = applied.get(run.at) {
+          run
+            .effects
+            .push(self.effect_of(effect, (inc.post(), &copies)));
+          run.at = run.at.saturating_add(1);
+          if spent() {
+            break;
+          }
+        }
+      });
+      if !unlent.is_empty() {
+        // The slice undone, to be made again once its texts are lent.
+        run.effects.truncate(made);
+        run.at = from;
+        return ApplyStep::Lend(unlent);
+      }
+      return ApplyStep::More;
+    }
+    if let Prep::Effects = run.prep {
+      // A file a named run makes whole takes the run's buffer, read for this apply (A-760), with no copy, as a judged
+      // verdict's commit does (`Green::commit_held`); every other file is made first, while every buffer is in place.
+      run.read = core::mem::take(&mut inc.named.read);
+      run.prep = Prep::sole(crate::named::Post::of(
+        &inc.post_state,
+        &run.read,
+        &inc.named.runs,
+      ));
+    }
+    self.prepare_step(run, (&inc.post_state, None, &inc.named.runs), spent)
+  }
+
+  /// [`Green::apply_step`] once every effect is made: the commit's preparation a phase at a time, each an effect at a
+  /// time until `spent` (A-917's owed phases, cut 3: it was one call of 30 ms at 9,000 files, debug): each effect's sole
+  /// run, then each one's read of a text held by name alone checked (a slice that meets one undone, and the texts asked
+  /// for, [`ApplyStep::Lend`]), then each mapped file made; then the commit begun ([`Green::beginning_some`]).
+  fn prepare_step(
+    &mut self,
+    run: &mut Applying,
+    post: (&[u8], Option<&crate::named::Read>, &crate::named::RunTable),
+    spent: &mut dyn FnMut() -> bool,
+  ) -> ApplyStep {
+    // Whether no unit has run in this step yet: a whole part runs only as a step's first (A-920 3m).
+    let mut fresh = true;
+    loop {
+      let stepped = match run.prep {
+        // Begun by its owner ([`Prep::sole`]); never met here.
+        Prep::Effects => Some(ApplyStep::More),
+        Prep::Places { .. } => Green::places_some(run, post, spent),
+        Prep::Sole { .. } => self.sole_some(run, post.2, spent),
+        Prep::Alone { .. } => Green::alone_some(run, spent),
+        Prep::Reads { .. } => self.reads_some(run, spent),
+        Prep::Mapped { .. } => Some(self.mapped_some(run, post, spent)),
+        Prep::Moving { .. } => Green::moving_some(run, post.1, spent),
+        Prep::Beginning(_) => self.beginning_some(run, post, (fresh, spent)),
+      };
+      if let Some(stepped) = stepped {
+        return stepped;
+      }
+      fresh = false;
+    }
+  }
+
+  /// [`Prep::Places`]: the runs' places found, a run a unit, until `spent`: the step where it is spent, none where the
+  /// phase ended ([`Green::prepare_step`]).
+  fn places_some(
+    run: &mut Applying,
+    (post_state, fallback_read, runs): (
+      &[u8],
+      Option<&crate::named::Read>,
+      &crate::named::RunTable,
+    ),
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Option<ApplyStep> {
+    let Prep::Places { places, at } = &mut run.prep else {
+      return Some(ApplyStep::More);
+    };
+    let read = fallback_read
+      .filter(|read| run.read.is_empty() && !read.is_empty())
+      .unwrap_or(&run.read);
+    let post = crate::named::Post::of(post_state, read, runs);
+    while let Some(place) = post.run_place(*at) {
+      places.entry(place).or_insert(*at);
+      *at = at.saturating_add(1);
+      if post.run_place(*at).is_some() && spent() {
+        return Some(ApplyStep::More);
       }
     }
-    self.make_mapped(&mut effects, post, &skip);
-    move_whole_runs(&mut effects, &mut read, &wholes);
-    let version = self.head().saturating_add(1);
-    self.commit(
-      effects,
-      version,
-      crate::named::Post::of(&inc.post_state, &read),
-      &names,
+    run.prep = Prep::Sole {
+      places: core::mem::take(places),
+      sole: Vec::new(),
+      files_of: BTreeMap::new(),
+      names: Vec::new(),
+      at: 0,
+    };
+    None
+  }
+
+  /// [`Prep::Sole`]: each effect's sole run found, a file a unit, each file's name and its run's count of files kept as
+  /// found, until `spent`: the step where it is spent, none where the phase ended.
+  fn sole_some(
+    &self,
+    run: &mut Applying,
+    runs: &crate::named::RunTable,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Option<ApplyStep> {
+    let Prep::Sole {
+      places,
+      sole,
+      files_of,
+      names,
+      at,
+    } = &mut run.prep
+    else {
+      return Some(ApplyStep::More);
+    };
+    while !places.is_empty()
+      && let Some(effect) = run.effects.get(*at)
+    {
+      if let Some(found) = self.sole_run_of(effect, places) {
+        note_sole((sole, files_of, names), (*at, found), runs);
+      }
+      *at = at.saturating_add(1);
+      if run.effects.get(*at).is_some() && spent() {
+        return Some(ApplyStep::More);
+      }
+    }
+    run.prep = Prep::Alone {
+      names: core::mem::take(names),
+      sole: core::mem::take(sole),
+      files_of: core::mem::take(files_of),
+      wholes: Vec::new(),
+      at: 0,
+    };
+    None
+  }
+
+  /// [`Prep::Alone`]: the files whose run makes no other kept, a file a unit, until `spent`: the step where it is spent,
+  /// none where the phase ended (to its reads' check, or to the mapped files where its judge checked them).
+  fn alone_some(run: &mut Applying, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
+    let Prep::Alone {
+      names,
+      sole,
+      files_of,
+      wholes,
+      at,
+    } = &mut run.prep
+    else {
+      return Some(ApplyStep::More);
+    };
+    while let Some(&(place, found)) = sole.get(*at) {
+      if files_of.get(&found) == Some(&1) {
+        wholes.push((place, found));
+      }
+      *at = at.saturating_add(1);
+      if sole.get(*at).is_some() && spent() {
+        return Some(ApplyStep::More);
+      }
+    }
+    let (names, wholes) = (core::mem::take(names), core::mem::take(wholes));
+    run.prep = if run.check_reads {
+      Prep::Reads {
+        names,
+        wholes,
+        at: 0,
+      }
+    } else {
+      Prep::Mapped {
+        names,
+        wholes,
+        inplace: Vec::new(),
+        at: 0,
+      }
+    };
+    None
+  }
+
+  /// [`Prep::Reads`]: each effect's read of a text held by name alone checked, until `spent`: the step where it is spent,
+  /// the texts to lend where its slice met one unlent (the slice undone), none where the phase ended.
+  fn reads_some(&self, run: &mut Applying, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
+    let Prep::Reads { names, wholes, at } = &mut run.prep else {
+      return Some(ApplyStep::More);
+    };
+    let from = *at;
+    let ((), unlent) =
+      crate::unlent::scope(|| self.note_reads_from((&run.effects, at), wholes, spent));
+    if !unlent.is_empty() {
+      // The slice undone, to be checked again once its texts are lent.
+      *at = from;
+      return Some(ApplyStep::Lend(unlent));
+    }
+    if run.effects.get(*at).is_some() {
+      return Some(ApplyStep::More);
+    }
+    run.prep = Prep::Mapped {
+      names: core::mem::take(names),
+      wholes: core::mem::take(wholes),
+      inplace: Vec::new(),
+      at: 0,
+    };
+    None
+  }
+
+  /// Each effect's read from `at` of a text held by name alone noted ([`Green::note_unlent_read`]), an effect a unit,
+  /// until `spent`.
+  fn note_reads_from(
+    &self,
+    (effects, at): (&[Effect], &mut usize),
+    wholes: &[(usize, usize)],
+    spent: &mut dyn FnMut() -> bool,
+  ) {
+    while let Some(effect) = effects.get(*at) {
+      self.note_unlent_read((*at, effect), wholes);
+      *at = at.saturating_add(1);
+      if spent() {
+        break;
+      }
+    }
+  }
+
+  /// [`Prep::Mapped`]: each mapped file made (or marked for in-place layered overwrite), a file a unit, until `spent`;
+  /// once every one is, the whole runs' buffers moved into their files and the commit begun ([`Green::beginning_some`]).
+  fn mapped_some(
+    &mut self,
+    run: &mut Applying,
+    (post_state, fallback_read, runs): (
+      &[u8],
+      Option<&crate::named::Read>,
+      &crate::named::RunTable,
+    ),
+    spent: &mut dyn FnMut() -> bool,
+  ) -> ApplyStep {
+    let Prep::Mapped {
+      names,
+      wholes,
+      inplace,
+      at,
+    } = &mut run.prep
+    else {
+      return ApplyStep::More;
+    };
+    let read = fallback_read
+      .filter(|read| run.read.is_empty() && !read.is_empty())
+      .unwrap_or(&run.read);
+    let post = crate::named::Post::of(post_state, read, runs);
+    while *at < run.effects.len() {
+      let place = *at;
+      self.map_or_mark_inplace(place, &mut run.effects, post, (wholes, names), inplace);
+      *at = place.saturating_add(1);
+      if *at < run.effects.len() && spent() {
+        return ApplyStep::More;
+      }
+    }
+    let (names, wholes, inplace) = (
+      core::mem::take(names),
+      core::mem::take(wholes),
+      core::mem::take(inplace),
     );
-    self.accepted.insert(inc.id, version);
-    version
+    run.prep = Prep::Moving {
+      names,
+      wholes,
+      inplace,
+      at: 0,
+    };
+    ApplyStep::More
+  }
+
+  /// Marks `effects[place]` for in-place layered overwrite when eligible; otherwise materializes its mapped bytes.
+  fn map_or_mark_inplace(
+    &self,
+    place: usize,
+    effects: &mut [Effect],
+    post: crate::named::Post<'_>,
+    (wholes, names): WholesAndNames<'_>,
+    inplace: &mut Vec<usize>,
+  ) {
+    if holds_place(wholes, place) {
+      return;
+    }
+    if self.can_overlay_inplace(place, effects, post, names) {
+      inplace.push(place);
+    } else if let Some(effect) = effects.get_mut(place) {
+      self.make_mapped_one((place, effect), post, wholes);
+    }
+  }
+
+  /// [`Prep::Moving`]: the whole runs' buffers moved into their files, a run a unit, until `spent`; once every one is,
+  /// the commit's beginning begun ([`Green::beginning_some`]).
+  fn moving_some(
+    run: &mut Applying,
+    fallback_read: Option<&crate::named::Read>,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Option<ApplyStep> {
+    let Prep::Moving {
+      names,
+      wholes,
+      inplace,
+      at,
+    } = &mut run.prep
+    else {
+      return Some(ApplyStep::More);
+    };
+    let read = fallback_read
+      .filter(|read| run.read.is_empty() && !read.is_empty())
+      .unwrap_or(&run.read);
+    while let Some(whole) = wholes.get(*at) {
+      move_whole_runs(
+        &mut run.effects,
+        read,
+        (core::slice::from_ref(whole), names),
+      );
+      *at = at.saturating_add(1);
+      if wholes.get(*at).is_some() && spent() {
+        return Some(ApplyStep::More);
+      }
+    }
+    run.prep = Prep::Beginning(Box::new(Beginning {
+      names: core::mem::take(names),
+      inplace: core::mem::take(inplace),
+      stage: BeginStage::Remapping(0),
+      links: 0,
+      moves: None,
+      copied: Vec::new(),
+      order: PathOrder::default(),
+    }));
+    None
+  }
+
+  /// [`Self::beginning_some`]'s node moves. A node moves only to a link that survives its home: where the head names no
+  /// link (the map's count, read with no walk) and the version makes none, there is none, and no effect is walked
+  /// (A-920: every import's case; a move of 9,000 files walked its 18,000 effects in one unit, 7.99 ms debug, finding
+  /// none). Otherwise they are found an effect a unit until `spent` ([`node_moves::NodeMoves`]; main's ruling of
+  /// 2026-11-27: a green holding one link anywhere walked every effect in one unit). True once the moves are found and
+  /// added to `effects`; false where `spent` ended the step first.
+  fn begin_moves(
+    &mut self,
+    beginning: &mut Beginning,
+    effects: &mut Vec<Effect>,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> bool {
+    if beginning.links == 0 && self.links_to.len() == 0 {
+      return true;
+    }
+    let finding = beginning.moves.get_or_insert_with(Box::default);
+    let (found, walked) = self.walk_moves(finding, effects, spent);
+    self.node_moves_walked = self.node_moves_walked.saturating_add(walked);
+    if walked > 0 {
+      self.node_moves_units = self.node_moves_units.saturating_add(1);
+    }
+    if !found {
+      return false;
+    }
+    if let Some(finding) = beginning.moves.take() {
+      effects.extend(finding.into_moves());
+    }
+    true
+  }
+
+  /// [`Self::begin_moves`]'s walk, an effect a unit until the moves are found or `spent` ends the step: whether they
+  /// were found, and the effects walked.
+  fn walk_moves(
+    &self,
+    finding: &mut node_moves::NodeMoves,
+    effects: &[Effect],
+    spent: &mut dyn FnMut() -> bool,
+  ) -> (bool, u64) {
+    let mut walked = 0u64;
+    loop {
+      if finding.walking() {
+        walked = walked.saturating_add(1);
+      }
+      if finding.step(self, effects) {
+        return (true, walked);
+      }
+      if spent() {
+        return (false, walked);
+      }
+    }
+  }
+
+  /// [`BeginStage::Remapping`]: counts link effects and materializes any remaining mapped file not
+  /// marked for in-place layered overwrite, one effect a unit until `spent`. Returns true when done.
+  fn remap_some(
+    &self,
+    beginning: &mut Beginning,
+    effects: &mut [Effect],
+    post: crate::named::Post<'_>,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> bool {
+    let BeginStage::Remapping(mut at) = beginning.stage else {
+      return true;
+    };
+    while let Some(effect) = effects.get_mut(at) {
+      if matches!(effect, Effect::Hardlink(..) | Effect::RemoveHardlink(_)) {
+        beginning.links = beginning.links.saturating_add(1);
+      }
+      if beginning.inplace.binary_search(&at).is_err() {
+        self.make_mapped_one((at, effect), post, &[]);
+      }
+      at = at.saturating_add(1);
+      if effects.get(at).is_some() && spent() {
+        beginning.stage = BeginStage::Remapping(at);
+        return false;
+      }
+    }
+    true
+  }
+
+  /// [`Prep::Beginning`]: the commit begun over the effects, a part a step ([`Beginning`]), until `spent`; a whole part
+  /// (the node moves, the copied trees' links, the copies) runs only as a step's first unit (`fresh`). Once the paths are
+  /// in order, the commit run made.
+  fn beginning_some(
+    &mut self,
+    run: &mut Applying,
+    (post_state, fallback_read, runs): (
+      &[u8],
+      Option<&crate::named::Read>,
+      &crate::named::RunTable,
+    ),
+    (fresh, spent): (bool, &mut dyn FnMut() -> bool),
+  ) -> Option<ApplyStep> {
+    let Prep::Beginning(beginning) = &mut run.prep else {
+      return Some(ApplyStep::More);
+    };
+    let version = self.head().saturating_add(1);
+    let whole = matches!(beginning.stage, BeginStage::Links | BeginStage::Copies);
+    if whole && !fresh {
+      return Some(ApplyStep::More);
+    }
+    match beginning.stage {
+      BeginStage::Remapping(_) => {
+        // Each mapped file from the head the verdict judged, before a copy or a node move changes it.
+        let read = fallback_read
+          .filter(|read| run.read.is_empty() && !read.is_empty())
+          .unwrap_or(&run.read);
+        let post = crate::named::Post::of(post_state, read, runs);
+        if !self.remap_some(beginning, &mut run.effects, post, spent) {
+          return Some(ApplyStep::More);
+        }
+        beginning.stage = BeginStage::Moves;
+      }
+      BeginStage::Moves => {
+        if !self.begin_moves(beginning, &mut run.effects, &mut *spent) {
+          return Some(ApplyStep::More);
+        }
+        beginning.stage = BeginStage::Links;
+      }
+      BeginStage::Links => {
+        // A copied tree's hard links name the copy's nodes, or nodes of their own (`Green::copy_link_effects`), read from
+        // the head before the copies land and applied after them.
+        let linked = self.copy_link_effects(&run.effects);
+        run.effects.extend(linked);
+        beginning.stage = BeginStage::Copies;
+      }
+      BeginStage::Copies => {
+        // The copies' changed paths come as their own set; counted as a tree's (A-920 3m).
+        beginning.copied = self
+          .commit_copies(&run.effects, version)
+          .into_iter()
+          .collect();
+        let copied = u64::try_from(beginning.copied.len()).unwrap_or(u64::MAX);
+        self.commit_tree_paths = self.commit_tree_paths.saturating_add(copied);
+        beginning.stage = BeginStage::Runs(0);
+      }
+      BeginStage::Runs(at) => {
+        let mut at = at;
+        loop {
+          if run.effects.is_empty() || beginning.order.find_run(&run.effects, at) {
+            beginning.stage = BeginStage::Merging;
+            break;
+          }
+          at = at.saturating_add(1);
+          if spent() {
+            beginning.stage = BeginStage::Runs(at);
+            return Some(ApplyStep::More);
+          }
+        }
+      }
+      BeginStage::Merging => {
+        while beginning.order.merge_one(&run.effects) {
+          if spent() {
+            return Some(ApplyStep::More);
+          }
+        }
+        let Prep::Beginning(begun) = core::mem::replace(&mut run.prep, Prep::Effects) else {
+          return Some(ApplyStep::More);
+        };
+        let Beginning {
+          names,
+          inplace,
+          copied,
+          order,
+          ..
+        } = *begun;
+        let ranked = usize::try_from(order.ranked).unwrap_or(0);
+        run.commit = Some(CommitRun {
+          version,
+          effects: core::mem::take(&mut run.effects).into_iter(),
+          place: 0,
+          names,
+          inplace,
+          staged: Staged::default(),
+          changed: ChangedPaths {
+            paths: std::iter::repeat_with(String::new).take(ranked).collect(),
+            slot_of: order.slot_of,
+            copied,
+            links: Vec::new(),
+            at: [0; 3],
+          },
+          entries: Vec::new(),
+          phase: CommitPhase::Effects,
+        });
+        return Some(ApplyStep::More);
+      }
+    }
+    None
   }
 
   /// The effects a chain entry records for `inc`, with every read its commit makes of the head checked
@@ -8145,7 +9736,7 @@ impl Green {
       .iter()
       .map(|effect| self.effect_of(effect, (inc.post(), &copies)))
       .collect();
-    self.commit_reads(&effects, (&inc.post_state, &inc.named.read.0));
+    self.commit_reads(&effects, inc.post());
     effects
   }
 
@@ -8157,7 +9748,10 @@ impl Green {
     inc: &Increment,
     applied: &[crate::chain_entry::Applied],
   ) -> BTreeSet<crate::named::Identity> {
-    if self.owed.is_some() || self.accepted.contains_key(&inc.id) || inc.unread().is_some() {
+    if self.owed.is_some()
+      || self.accepted.contains_key(&inc.id)
+      || inc.unread_among(&inc.replay_reads(applied)).is_some()
+    {
       return BTreeSet::new();
     }
     crate::unlent::scope(|| self.recorded_effects(inc, applied)).1
@@ -8571,11 +10165,266 @@ impl Green {
   /// nothing reachable is lost, and a file rewritten many times by small edits no longer keeps a
   /// full copy per edit past what any reader needs. Returns the content and IPC metadata bytes released. Idempotent;
   /// a floor below the current one is a no-op.
+  ///
+  /// Only the paths the change index names at a version from the last floor to the new one, both included, are folded:
+  /// every other path's history holds at most the one entry below the last floor that fold left it, and none from it
+  /// to the new floor, so it folds to itself. The last floor's own version is folded again: a history may hold more
+  /// than one entry at it (one work setting an attribute twice), which that fold kept as the value at its floor. The cost is the changes since the last fold, never the green: a fold of
+  /// every path's history in one step held an import's shard 494 ms a landing at 9,000 files (debug), folding nothing.
   pub fn fold_history_before(&mut self, floor: u64) -> usize {
-    // A green that owes a push has no history of the owed version to fold (P2): nothing.
+    let mut whole = || false;
+    let mut released = self.fold_some(&mut whole).unwrap_or(0);
+    if self.fold_begin(floor) {
+      released = released.saturating_add(self.fold_some(&mut whole).unwrap_or(0));
+    }
+    released
+  }
+
+  /// [`Green::fold_history_before`] begun at `floor`, to be taken a unit at a time ([`Green::fold_some`], A-920 11a:
+  /// whole, 7.5-23.4 ms of one step for a landing of 9,001 paths, debug): a fold still under way finished first, then
+  /// the floor raised at once, which every read at or above it answers alike folded or not. Whether a fold began: none
+  /// for a floor at or below the folded one, or a green that owes a push (P2), which has no history of the owed version.
+  pub fn fold_begin(&mut self, floor: u64) -> bool {
+    let _ = self.fold_some(&mut || false);
+    if floor <= self.folded_below || self.owed.is_some() {
+      return false;
+    }
+    // The identity reads its keys' values at the version it was last brought to, so it is brought to the head
+    // before the history below the floor goes (A-202).
+    if self.identity_version < floor {
+      self.fold_identity();
+    }
+    let previous = self.folded_below;
+    self.folded_below = floor;
+    self.folding = Some(Box::new(Folding {
+      floor,
+      previous,
+      before: self.history_bytes().saturating_add(self.changes_bytes),
+      versions: self
+        .changes
+        .range(previous..=floor)
+        .map(|(version, _)| *version)
+        .collect(),
+      ..Folding::default()
+    }));
+    true
+  }
+
+  /// One step of the fold under way ([`Green::fold_begin`]), a unit at least, until `spent`: the paths the change index
+  /// names from the last floor to this one gathered an entry a unit; the copies' kept fixes let go; each version passed
+  /// moved below the change index's floor an entry a unit; each path's content history folded a path a unit, what it
+  /// dropped let go a value a unit, and each path it left its latest value alone named whole a path a unit; then every
+  /// other dimension's history of each path folded a path a unit. None while units are left; once it ends, the bytes it
+  /// released (none where no fold is under way).
+  pub fn fold_some(&mut self, spent: &mut dyn FnMut() -> bool) -> Option<usize> {
+    let Some(mut folding) = self.folding.take() else {
+      return Some(0);
+    };
+    loop {
+      if self.fold_unit(&mut folding) {
+        break;
+      }
+      if spent() {
+        self.folding = Some(folding);
+        return None;
+      }
+    }
+    self.special_history_bytes = self
+      .special_history_bytes
+      .saturating_sub(folding.specials.saturating_mul(SPECIAL_NODE_BYTES));
+    Some(
+      folding
+        .before
+        .saturating_sub(self.history_bytes().saturating_add(self.changes_bytes)),
+    )
+  }
+
+  /// One unit of `folding` ([`Green::fold_some`]): whether the fold has ended.
+  fn fold_unit(&mut self, folding: &mut Folding) -> bool {
+    match folding.phase {
+      FoldPhase::Touching => self.touch_one(folding),
+      FoldPhase::Fixes => {
+        self.release_kept_fixes(folding.floor);
+        folding.versions = self
+          .changes
+          .range(folding.previous..folding.floor)
+          .map(|(version, _)| *version)
+          .collect();
+        folding.version_at = 0;
+        folding.version_paths = None;
+        folding.phase = FoldPhase::Changes;
+      }
+      FoldPhase::Changes => self.pass_one(folding),
+      FoldPhase::Content => self.fold_content_one(folding),
+      FoldPhase::Release => match folding.dropped.get_mut(folding.at).map(Option::take) {
+        Some(value) => {
+          self.release_content(value);
+          folding.at = folding.at.saturating_add(1);
+        }
+        None => {
+          folding.dropped = Vec::new();
+          folding.at = 0;
+          folding.phase = FoldPhase::Alone;
+        }
+      },
+      FoldPhase::Alone => match folding.alone.get(folding.at).cloned() {
+        Some(path) => {
+          self.rename_alone(&path);
+          folding.at = folding.at.saturating_add(1);
+        }
+        None => {
+          folding.alone = Vec::new();
+          folding.at = 0;
+          folding.phase = FoldPhase::Rest;
+        }
+      },
+      FoldPhase::Rest => self.fold_rest_one(folding),
+      FoldPhase::Ended => return true,
+    }
+    false
+  }
+
+  /// One entry of the change index from the last floor to the new one, its path gathered; the paths in order once
+  /// every one is.
+  fn touch_one(&mut self, folding: &mut Folding) {
+    let entry = folding
+      .versions
+      .get(folding.version_at)
+      .and_then(|version| self.changes.get(version))
+      .map(|entries| {
+        entries
+          .get(folding.entry_at)
+          .map(|entry| entry.path.clone())
+      });
+    match entry {
+      Some(Some(path)) => {
+        folding.touched.insert(path);
+        folding.entry_at = folding.entry_at.saturating_add(1);
+      }
+      Some(None) => {
+        folding.version_at = folding.version_at.saturating_add(1);
+        folding.entry_at = 0;
+      }
+      None => {
+        folding.paths = core::mem::take(&mut folding.touched).into_iter().collect();
+        #[cfg(test)]
+        FOLD_PATHS_VISITED.with(|visited| visited.set(visited.get() + folding.paths.len()));
+        folding.phase = FoldPhase::Fixes;
+      }
+    }
+  }
+
+  /// One entry of a version the floor passed moved below the change index's floor (`Green::fold_changes_before`'s
+  /// unit): its path's last change below the floor kept, the one before it dropped. A version's paths are read once,
+  /// as a unit, before its entries.
+  fn pass_one(&mut self, folding: &mut Folding) {
+    let Some(version) = folding.versions.get(folding.version_at).copied() else {
+      folding.at = 0;
+      folding.phase = FoldPhase::Content;
+      return;
+    };
+    let Some(paths) = folding.version_paths.as_mut() else {
+      folding.version_paths = Some(
+        self
+          .changes
+          .get(&version)
+          .map(|entries| entries.iter().map(|entry| entry.path.clone()).collect())
+          .unwrap_or_default(),
+      );
+      folding.entry_at = 0;
+      return;
+    };
+    match paths.get_mut(folding.entry_at).map(core::mem::take) {
+      Some(path) => {
+        folding.entry_at = folding.entry_at.saturating_add(1);
+        match self.below_floor_last.insert(path.clone(), version) {
+          None => self.changes_bytes = self.changes_bytes.saturating_add(change_bytes(&path)),
+          Some(earlier) => self.drop_change_entry(earlier, &path),
+        }
+      }
+      None => {
+        folding.version_paths = None;
+        folding.version_at = folding.version_at.saturating_add(1);
+      }
+    }
+  }
+
+  /// One path's content history folded (`Green::fold_content_before`'s unit): what it dropped kept to let go, and
+  /// the path kept where the fold left it its latest value alone.
+  fn fold_content_one(&mut self, folding: &mut Folding) {
+    let Some(path) = folding.paths.get(folding.at) else {
+      folding.at = 0;
+      folding.phase = FoldPhase::Release;
+      return;
+    };
+    if let Some(history) = self.content_history.get_mut(path) {
+      let folded = fold_entries(history, folding.floor);
+      if !folded.is_empty() && history.len() == 1 {
+        folding.alone.push(path.clone());
+      }
+      folding
+        .dropped
+        .extend(folded.into_iter().map(|(_, value)| value));
+    }
+    folding.at = folding.at.saturating_add(1);
+  }
+
+  /// One path's every other history folded: its special nodes', modes', symbolic links', hard links', directories' and
+  /// attributes'. The fold ends after its last path.
+  fn fold_rest_one(&mut self, folding: &mut Folding) {
+    let floor = folding.floor;
+    let Some(path) = folding.paths.get(folding.at) else {
+      folding.phase = FoldPhase::Ended;
+      return;
+    };
+    if let Some(history) = self.special_history.get_mut(path) {
+      let specials = fold_entries(history, floor)
+        .iter()
+        .filter(|(_, node)| node.is_some())
+        .count();
+      folding.specials = folding.specials.saturating_add(specials);
+    }
+    fold_one(&mut self.mode_history, path, floor);
+    fold_one(&mut self.symlink_history, path, floor);
+    fold_one(&mut self.hardlink_history, path, floor);
+    fold_one(&mut self.dir_history, path, floor);
+    for (_, history) in self
+      .xattr_history
+      .range_mut((path.clone(), String::new())..)
+      .take_while(|((at, _), _)| at == path)
+    {
+      fold_entries(history, floor);
+    }
+    folding.at = folding.at.saturating_add(1);
+  }
+
+  /// [`Green::fold_history_before`] over every path any history holds: the fold as a walk of the whole green, the
+  /// oracle the change index's paths are held to (`fold_tests`).
+  #[cfg(test)]
+  pub(crate) fn fold_history_before_every_path(&mut self, floor: u64) -> usize {
     if floor <= self.folded_below || self.owed.is_some() {
       return 0;
     }
+    let every: BTreeSet<String> = self
+      .content_history
+      .keys()
+      .chain(self.special_history.keys())
+      .chain(self.mode_history.keys())
+      .chain(self.symlink_history.keys())
+      .chain(self.hardlink_history.keys())
+      .chain(self.dir_history.keys())
+      .chain(self.xattr_history.keys().map(|(path, _)| path))
+      .cloned()
+      .collect();
+    self.fold_paths_before(floor, &every)
+  }
+
+  /// Folds the histories of `paths` below `floor` whole, in one call: what [`Green::fold_history_before`] did before
+  /// A-920 11a, kept as the oracle a fold taken a unit at a time is held to (`fold_tests`).
+  #[cfg(test)]
+  fn fold_paths_before(&mut self, floor: u64, paths: &BTreeSet<String>) -> usize {
+    #[cfg(test)]
+    FOLD_PATHS_VISITED.with(|visited| visited.set(visited.get() + paths.len()));
     // The identity reads its keys' values at the version it was last brought to, so it is brought to the head
     // before the history below the floor goes (A-202).
     if self.identity_version < floor {
@@ -8586,32 +10435,34 @@ impl Green {
     let before = self.history_bytes().saturating_add(self.changes_bytes);
     self.release_kept_fixes(floor);
     self.fold_changes_before(previous, floor);
-    self.fold_content_before(floor);
-    self.fold_specials_before(floor);
-    for history in self.mode_history.values_mut() {
-      fold_entries(history, floor);
-    }
-    for history in self.symlink_history.values_mut() {
-      fold_entries(history, floor);
-    }
-    for history in self.hardlink_history.values_mut() {
-      fold_entries(history, floor);
-    }
-    for history in self.xattr_history.values_mut() {
-      fold_entries(history, floor);
-    }
-    for history in self.dir_history.values_mut() {
-      fold_entries(history, floor);
+    self.fold_content_before(floor, paths);
+    self.fold_specials_before(floor, paths);
+    fold_paths(&mut self.mode_history, paths, floor);
+    fold_paths(&mut self.symlink_history, paths, floor);
+    fold_paths(&mut self.hardlink_history, paths, floor);
+    fold_paths(&mut self.dir_history, paths, floor);
+    for path in paths {
+      for (_, history) in self
+        .xattr_history
+        .range_mut((path.clone(), String::new())..)
+        .take_while(|((at, _), _)| at == path)
+      {
+        fold_entries(history, floor);
+      }
     }
     before.saturating_sub(self.history_bytes().saturating_add(self.changes_bytes))
   }
 
   /// Folds the content history below `floor`: the latest value is never folded, so the current values stand, and each
   /// dropped value releases its chunks.
-  fn fold_content_before(&mut self, floor: u64) {
+  #[cfg(test)]
+  fn fold_content_before(&mut self, floor: u64, paths: &BTreeSet<String>) {
     let mut dropped = Vec::new();
     let mut alone = Vec::new();
-    for (path, history) in &mut self.content_history {
+    for path in paths {
+      let Some(history) = self.content_history.get_mut(path) else {
+        continue;
+      };
       let folded = fold_entries(history, floor);
       if !folded.is_empty() && history.len() == 1 {
         alone.push(path.clone());
@@ -8668,9 +10519,13 @@ impl Green {
   }
 
   /// Folds the IPC history below `floor`, its earlier nodes leaving the running total.
-  fn fold_specials_before(&mut self, floor: u64) {
+  #[cfg(test)]
+  fn fold_specials_before(&mut self, floor: u64, paths: &BTreeSet<String>) {
     let mut specials = 0usize;
-    for history in self.special_history.values_mut() {
+    for path in paths {
+      let Some(history) = self.special_history.get_mut(path) else {
+        continue;
+      };
       specials = specials.saturating_add(
         fold_entries(history, floor)
           .iter()
@@ -8772,14 +10627,14 @@ impl Green {
     to: u64,
     post_state: crate::named::Post<'_>,
   ) -> RebasedParts {
-    let skip_parts: Vec<usize> = effects
+    let skip_parts: Vec<(usize, usize)> = effects
       .iter()
       .enumerate()
       .filter_map(|(place, effect)| {
         let Effect::SetContent(path, None, _, ContentSource::Mapped) = effect else {
           return None;
         };
-        matches!(self.content.get(path.as_str()), Some(Content::Bytes(_))).then_some(place)
+        matches!(self.content.get(path.as_str()), Some(Content::Bytes(_))).then_some((place, 0))
       })
       .collect();
     self.make_mapped(&mut effects, post_state, &skip_parts);
@@ -9423,11 +11278,34 @@ fn special_payload(
   SpecialNode::decode(&post.span(op.src, op.len))
 }
 
+/// A walk of the nodes beneath a path ([`Green::beneath_cursor`]), kept between steps.
+#[derive(Debug, Default)]
+pub struct BeneathCursor {
+  /// The files' walk.
+  files: crate::ptrie::Cursor,
+  /// The directories' walk, once the files' has ended.
+  dirs: crate::ptrie::Cursor,
+  /// Whether the files' walk has ended.
+  in_dirs: bool,
+}
+
 mod branch;
+mod finishing;
+mod node_moves;
+mod replay_reads;
 pub use branch::{Lent, Lineage, LineageGreen, LineageRefused, Release};
+pub use replay_reads::ReplayReads;
 
 mod copy;
 pub use copy::CopyRefusal;
+
+mod reserving;
+pub use reserving::Reserving;
+
+mod deciding;
+
+mod computing;
+pub use computing::{Computing, Judging};
 
 mod copy_checkpoint;
 
@@ -9469,6 +11347,10 @@ mod node_exclusive_tests;
 #[cfg(test)]
 mod unseen_bytes_tests;
 
+#[cfg(test)]
+mod applying_tests;
+#[cfg(test)]
+mod fold_tests;
 #[cfg(test)]
 mod replaced_node_tests;
 
@@ -9771,7 +11653,7 @@ mod tests {
     ];
 
     for (name, ops, post) in cases {
-      let post_view = crate::named::Post::of(post, &[]);
+      let post_view = crate::named::Post::inline(post);
       let expected = apply_over((&head, head_len), ops, post_view);
       let built = parts_from_ops("f.bin", head_len, ops, post_view);
       let RebasedFile::Parts {

@@ -20,15 +20,15 @@
 //!    retired in the submit's step (`Lineage::preview`, `Greens::preview`). The submit's step takes the request's route,
 //!    marks it deferred, and hands the version's durable parts (`verbs::AcceptedParts`) to the made task ([`defer`]).
 //! 3. **One step after the landing.** The task lands the revision's changeset on the store at the register's next
-//!    sequence, then, in one step ([`commit`]): the verdict applied to the green as its chain entry records it
+//!    sequence, then, in one step ([`commit_guarded`]): the verdict applied to the green as its chain entry records it
 //!    (`verbs::apply_accepted`, the replay a recovery runs), the version's chain entry and what goes with it
 //!    (`verbs::commit_accepted`), the register's entry naming the sequence (the tool's commit), the local work's settle
 //!    (`verbs::settle_submit`) and the request's completion, in one transaction. Then the answer goes on the request's
 //!    route.
 //! 4. **A failed landing.** A store that refused the changeset leaves nothing applied or durable, so no reader saw
 //!    anything of it: the secured retention is credited back and the request is answered `Overloaded`, unrecorded, so
-//!    its retry runs ([`abandon`]). A revision the check refused (a version not made, counted `UNMADE`) commits the
-//!    version alone, as before.
+//!    its retry runs ([`abandon`]). A commit the check refused (counted `UNMADE`) is given up the same way: the version
+//!    is never committed alone (main 01a20182's ruling of 2026-11-23 22:08, A-888).
 //!
 //! **A crash.** Before the step's commit nothing of the version is durable and the register names no new sequence, so
 //! recovery comes back to the state before the submit (recovery applies only what the register names); the changeset
@@ -64,6 +64,10 @@ const UNDELIVERED: &str = "vcs.made.undelivered";
 /// Counter: a made commit abandoned before its step (its landing refused, or its green made again meanwhile): nothing
 /// durable, answered `Overloaded` unrecorded. Format: a counter name in the daemon's status report.
 pub(crate) const ABANDONED: &str = "vcs.made.abandoned";
+/// Counter: a made commit refused typed before anything of it applied (no commit can be made of its version, or the
+/// tool's guard refused it), its refusal recorded as its completion. Format: a counter name in the daemon's status
+/// report.
+pub(crate) const REFUSED: &str = "vcs.made.refused";
 
 /// The shard's made commits: the turn the running submit holds, the submits parked for a turn, and the turns a waiting
 /// task took for them.
@@ -81,6 +85,9 @@ pub(crate) struct MadeCommits {
   waiting: BTreeSet<RepositoryId>,
   /// Whether a made commit's one step runs ([`committing`]).
   committing: bool,
+  /// The repositories a submit was refused for while they await their rebuild here ([`Taken::Unbuilt`]), each logged
+  /// once: bounded by the repositories a takeover left pending, pruned as each is rebuilt.
+  unbuilt_logged: BTreeSet<RepositoryId>,
 }
 
 /// A landing turn the running submit holds.
@@ -128,7 +135,14 @@ pub(crate) enum Taken {
   Held,
   /// Held by another landing: the submit parks.
   Busy(RepositoryId),
-  /// A Subversion repository's green, with no recorded request running (a bare dispatch, which no answer can wait on):
+  /// The green of a repository this node took over and has not yet rebuilt (A-636 part 2c-1, `pending_repositories`):
+  /// its membership not joined here yet, so no made commit could be made of it; the submit is refused `Overloaded`,
+  /// unrecorded, retryable once the rebuild has made the repository and its store (main 01a20182's ruling of 2026-11-24
+  /// 09:46). Before, it was taken for no repository's green and committed with no commit, revision or changeset made of
+  /// it. Counted [`MADE_UNBUILT`].
+  Unbuilt,
+  /// A Subversion, git or Mercurial repository's green, with no recorded request running (a bare dispatch, which no
+  /// answer can wait on):
   /// its version, its revision on the node's store and the register's entry are one step whose answer waits for the
   /// store, so the submit is refused `RecordedSubmitRequired`, nothing judged (main's rulings of 2026-11-23: the store
   /// is the truth, with no second path).
@@ -145,14 +159,20 @@ pub(crate) fn take_turn(
   recorded: bool,
 ) -> Taken {
   let Some((repository, tool)) = made_repository_of(state, green) else {
-    return Taken::Unhooked;
+    return match pending_rebuild_of(state, green) {
+      Some((repository, tool)) => unbuilt(state, repository, tool),
+      None => Taken::Unhooked,
+    };
   };
   if !recorded {
     return match tool {
       Tool::Subversion => Taken::Unrecorded(VcsTool::Subversion),
-      // GAPS (main's sweep of 2026-11-23): git's and Mercurial's made commits outside a recorded request, their
-      // owners'.
-      Tool::Mercurial | Tool::Git => Taken::Unhooked,
+      // git's too (main 01a20182's ruling of 2026-11-24 01:36, A-888's git half): its commit is made only through the
+      // held verdict, never after a version committed alone.
+      Tool::Git => Taken::Unrecorded(VcsTool::Git),
+      // Mercurial's too (main 01a20182's ruling of 2026-11-24 04:59, A-888's Mercurial half): its changeset is made
+      // only through the held verdict, never after a version committed alone.
+      Tool::Mercurial => Taken::Unrecorded(VcsTool::Mercurial),
     };
   }
   let turn = match state.made_commits.ready.remove(&repository) {
@@ -171,6 +191,53 @@ pub(crate) fn take_turn(
     }
     None => Taken::Busy(repository),
   }
+}
+
+/// Counted: a submit refused because its green's repository awaits its rebuild here ([`Taken::Unbuilt`]). Format: a
+/// counter name in the status report.
+pub(crate) const MADE_UNBUILT: &str = "merge.made.unbuilt";
+
+/// The repository `green`'s family names that this node took over and has not yet rebuilt, with its tool
+/// (`ShardState::pending_repositories`, matched by the family's line key).
+fn pending_rebuild_of(state: &ShardState, green: DbVolumeId) -> Option<(RepositoryId, VcsTool)> {
+  let family = slates_db::register::ObjectId(green.bytes).line_key();
+  state
+    .pending_repositories
+    .iter()
+    .find(|(object, _)| object.line_key() == family)
+    .map(|(_, (_, record))| (record.id, protocol_tool(record.tool)))
+}
+
+/// The protocol's name of a catalog's tool.
+fn protocol_tool(tool: slates_db::catalog::VcsTool) -> VcsTool {
+  match tool {
+    slates_db::catalog::VcsTool::Git => VcsTool::Git,
+    slates_db::catalog::VcsTool::Mercurial => VcsTool::Mercurial,
+    slates_db::catalog::VcsTool::Subversion => VcsTool::Subversion,
+  }
+}
+
+/// [`Taken::Unbuilt`] for `repository`, counted, and logged once a repository while it waits.
+fn unbuilt(state: &mut ShardState, repository: RepositoryId, tool: VcsTool) -> Taken {
+  state.count(MADE_UNBUILT, 1);
+  let pending: BTreeSet<RepositoryId> = state
+    .pending_repositories
+    .values()
+    .map(|(_, record)| record.id)
+    .collect();
+  state
+    .made_commits
+    .unbuilt_logged
+    .retain(|logged| pending.contains(logged));
+  if state.made_commits.unbuilt_logged.insert(repository) {
+    slates_machine::log_line!(
+      "slates-server: partition {}: a submit over a green of {tool:?} repository {} was refused Overloaded: the repository \
+       was taken over and awaits its rebuild here, so no commit could be made of it (retryable)",
+      state.partition,
+      crate::verbs::hex_of(&repository.bytes)
+    );
+  }
+  Taken::Unbuilt
 }
 
 /// Gives back the turn the running submit took where its verdict did not use it (a refusal, a conflict).
@@ -233,7 +300,7 @@ pub(crate) struct Pending {
   /// The version's durable parts.
   parts: AcceptedParts,
   /// The held verdict's preview, where the tool keeps one across turns ([`hold_preview`]): what its made commit is built
-  /// against while the verdict is held, retired in the one step ([`commit`]) or when the accept is given up.
+  /// against while the verdict is held, retired in the one step ([`commit_guarded`]) or when the accept is given up.
   preview: HeldPreview,
 }
 
@@ -333,7 +400,7 @@ pub(crate) fn with_held_preview_and_stores<R>(
   Some(lent)
 }
 
-/// Whether the running step is a made commit's one step ([`commit`]): the tool's own commit runs in it, so the version's
+/// Whether the running step is a made commit's one step ([`commit_guarded`]): the tool's own commit runs in it, so the version's
 /// commit is not made again by the accept's after-steps (`vcs_store::commits::after_submit`).
 pub(crate) fn committing(state: &ShardState) -> bool {
   state.made_commits.committing
@@ -425,32 +492,97 @@ impl Pending {
   }
 }
 
-/// Commits `pending` in one transaction with the tool's register commit `tool` (module docs, 3), then answers it on its
-/// route: the version's parts first, then `tool` (refused, the version stands alone, as a version no commit was made
-/// of does), then the local work's settle and the completion. `tool`'s answer; none where the version's parts were
-/// refused or the green was made again meanwhile (then nothing of the tool's ran).
-pub(crate) fn commit<T, E>(
+/// Commits `pending` guard-then-apply (main's ruling of 2026-11-23 20:51; `crates/db/src/partition.rs`'s `check` before
+/// `apply`): `guard` judges, before anything of the accept applies, everything the tool's register commit can refuse,
+/// taking what it must hold (reservations) into its answer; refused, the submit is refused typed and recorded, nothing
+/// applied ([`refuse`]). Then the verdict applies, the version's parts commit and `apply` makes the tool's commit from
+/// what the guard took, which cannot be refused; where the verdict or the version's parts are refused after all (a
+/// green made again meanwhile, the step's own record refused), `give_back` returns what the guard took. `apply`'s
+/// answer; none where the guard or the version's parts refused, or the green was made again meanwhile. The one failure
+/// left after the guard is the step's own commit, a transaction whose in-memory effects are made again from the chain,
+/// as every verb's are.
+pub(crate) fn commit_guarded<G, T>(
   state: &mut ShardState,
   mut pending: Pending,
-  tool: impl FnOnce(&mut ShardState) -> Result<T, E>,
-) -> Option<Result<T, E>> {
+  guard: impl FnOnce(&mut ShardState) -> Result<G, Refusal>,
+  (apply, give_back): (
+    impl FnOnce(&mut ShardState, G) -> T,
+    impl FnOnce(&mut ShardState, G),
+  ),
+) -> Option<T> {
   // The held preview, if any, lives until this step and is retired in it, whatever the step does.
   let mut preview = std::mem::take(&mut pending.preview);
-  let made = commit_held(state, pending, tool);
+  let made = match guard(state) {
+    Ok(guarded) => commit_held(state, pending, guarded, (apply, give_back)),
+    Err(refusal) => {
+      refuse_held(state, pending, refusal);
+      None
+    }
+  };
   preview.retire(state);
   made
 }
 
-/// [`commit`]'s step, its preview held by the caller.
-fn commit_held<T, E>(
+/// Refuses `pending` typed with `refusal` in a step of its own, nothing of its verdict applied (main's ruling of
+/// 2026-11-23 20:51): its increment released, the bytes its verdict secured credited back, and the refusal recorded as
+/// its completion, so a retry under its id is answered the same; then answered on its route. A made commit no commit
+/// can be made of (a special file, a revision the store's check refused) is refused so, never committed alone.
+pub(crate) fn refuse(state: &mut ShardState, mut pending: Pending, refusal: Refusal) {
+  let mut preview = std::mem::take(&mut pending.preview);
+  refuse_held(state, pending, refusal);
+  preview.retire(state);
+}
+
+/// [`refuse`]'s step, its preview held by the caller.
+fn refuse_held(state: &mut ShardState, pending: Pending, refusal: Refusal) {
+  let Pending {
+    origin,
+    id,
+    route,
+    local,
+    parts,
+    ..
+  } = pending;
+  let green = parts.green;
+  crate::verbs::release_refused_parts(state, parts);
+  let _ = crate::merge_service::settle_green_retention(state, green);
+  state.count(REFUSED, 1);
+  state.db.begin();
+  state.current_request = Some((origin, id));
+  state.reply_route = route;
+  let reply = crate::verbs::refused(refusal);
+  let reply = match local {
+    Some(work) => crate::verbs::settle_submit(state, work, green, reply),
+    None => reply,
+  };
+  state.current_request = None;
+  let route = state.reply_route.take();
+  let reply = crate::verbs::recorded_unless_deferred(state, (origin, id), false, reply);
+  let reply = match crate::verbs::commit_settled(state) {
+    Ok(_) => reply,
+    Err(error) => {
+      crate::verbs::reconcile_unpublished_effects(state);
+      crate::verbs::refused(crate::error::refusal_of_db(&error))
+    }
+  };
+  answer(state, route, (origin, id), reply);
+}
+
+/// [`commit_guarded`]'s step after its guard, its preview held by the caller.
+fn commit_held<G, T>(
   state: &mut ShardState,
   mut pending: Pending,
-  tool: impl FnOnce(&mut ShardState) -> Result<T, E>,
-) -> Option<Result<T, E>> {
+  guarded: G,
+  (apply, give_back): (
+    impl FnOnce(&mut ShardState, G) -> T,
+    impl FnOnce(&mut ShardState, G),
+  ),
+) -> Option<T> {
   let (green, version) = pending.version();
   // The verdict was held, not applied (module docs, 2): it applies now, at the head it was judged at, as its chain
   // entry records it (`Green::apply_recorded`, what a recovery replays). A green that moved meanwhile commits nothing.
   if !crate::verbs::apply_accepted(state, &mut pending.parts) {
+    give_back(state, guarded);
     abandon(state, (pending.request(), green));
     return None;
   }
@@ -469,9 +601,12 @@ fn commit_held<T, E>(
   let accepted = crate::verbs::commit_accepted(state, parts);
   state.made_commits.committing = false;
   let (reply, made) = match accepted {
-    Err(refusal) => (crate::verbs::refused(refusal), None),
+    Err(refusal) => {
+      give_back(state, guarded);
+      (crate::verbs::refused(refusal), None)
+    }
     Ok(()) => {
-      let made = tool(state);
+      let made = apply(state, guarded);
       let object = slates_db::register::ObjectId(green.bytes);
       if crate::merge_service::placed_version(state, object).is_none_or(|placed| placed < version) {
         crate::merge_service::defer_acceptance(state, green, version);

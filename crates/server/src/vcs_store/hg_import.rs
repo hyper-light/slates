@@ -94,7 +94,7 @@ pub(crate) struct Importing {
   /// done, refused or abandoned.
   reserved: u64,
   /// The segments of its changegroup cut and not yet landed on the changeset store (A-767 C1 step 3), oldest first: a
-  /// turn's, landed before the next turn ([`segment_changeset`], [`segment_landed`]).
+  /// turn's, landed before the next turn ([`next_segment`], [`segment_landed`]).
   segments: std::collections::VecDeque<slates_hg::import::emit::Segment>,
   /// Each segment handed to the store to land and not yet landed, oldest first: its file revisions' contents, let go of
   /// the content store once it is durable (A-767 C1 step 2b, [`segment_landed`]).
@@ -375,6 +375,30 @@ pub(crate) fn segment_bytes(state: &ShardState) -> usize {
 pub(crate) const SEGMENTS_LANDED: &str = "vcs_store.hg_import.segments_landed";
 /// Counter: a segment the store refused to land, its import given back. Format: a counter name.
 pub(crate) const SEGMENTS_UNLANDED: &str = "vcs_store.hg_import.segments_unlanded";
+/// Counter: a segment of an import's changegroup cut because the whole file texts it kept in the content store reached
+/// the segment's bound before its changegroup's bytes did (goal 93 hg, R; main 01a20182's ruling of 2026-11-24): its
+/// texts let go a segment at a time, never a history's at once. Format: a counter name in the status report.
+pub(crate) const SEGMENTS_CUT_BY_TEXTS: &str = "vcs_store.hg_import.segments_cut_by_texts";
+/// Counter: a segment cut by its changegroup's bytes, or at the stream's end. Format: a counter name.
+pub(crate) const SEGMENTS_CUT_BY_BYTES: &str = "vcs_store.hg_import.segments_cut_by_bytes";
+/// Counter: the nanoseconds the import's task was held, summed, waiting for the store to land a segment it could not
+/// overlap with its work: the one in flight when the next was cut, or the last (main 01a20182's order of 2026-11-24:
+/// the landings' own share of an import's time). Format: a counter name in the status report.
+pub(crate) const SEGMENT_LAND_WAIT_NS: &str = "vcs_store.hg_import.segment_land_wait_ns";
+/// Counter: the longest of those waits, nanoseconds. Format: a counter name.
+pub(crate) const SEGMENT_LAND_WAIT_MAX_NS: &str = "vcs_store.hg_import.segment_land_wait_max_ns";
+/// Counter: the nanoseconds each segment's landing took, summed, from its asking to the store's answer, the import
+/// waiting or not: what [`SEGMENT_LAND_WAIT_NS`] is held against. Format: a counter name.
+pub(crate) const SEGMENT_LAND_NS: &str = "vcs_store.hg_import.segment_land_ns";
+/// Counter: a segment's landing the store answered while the import went on with its turns, its wait overlapped with
+/// the import's work (`run`'s pipelined landing): its answer seen at a yield beside the import's turns, or sent by the
+/// store's owner before the import began to wait for it, by the owner's own stamp (`slates_store::owner::Landed`).
+/// Until 2026-11-27 only the first counted: where every turn cut a segment, the hand-over came right after the turn in
+/// which the landing ended, no yield between, so a landing sent 0.8 ms into a 49 ms turn read as awaited (diag CI 9's
+/// Windows lanes, 0 of 67). A landing begun and awaited at once is sent after its wait began, and is not counted.
+/// Format: a counter name.
+pub(crate) const SEGMENTS_LANDED_OVERLAPPED: &str =
+  "vcs_store.hg_import.segments_landed_overlapped";
 
 /// A segment changeset to land: the store, its header, its sections, and its payload's identity.
 pub(crate) type SegmentLanding = (
@@ -384,38 +408,47 @@ pub(crate) type SegmentLanding = (
   [u8; 32],
 );
 
-/// The next segment of repository `id`'s import to land on the changeset store as a changeset (A-767 C1 step 3): its
-/// sequence the repository's next, its sections its `Record` (the index rows of its revisions, by identity), its
-/// `Payload` (its slice of the import's changegroup, moved in, never copied) and its `Texts` (each revision's text,
-/// its delta parent's and the delta's place); none when no segment waits, or no store is held.
-pub(crate) fn segment_changeset(
+/// The next segment of repository `id`'s import to land on the changeset store (A-767 C1 step 3), taken from the queue,
+/// its file revisions moved to the landings awaited ([`segment_landed`] lets them go); none when no segment waits, or
+/// no store is held. Its payload is then made into chunks ([`segment_parts`]).
+fn next_segment(
   state: &mut ShardState,
   id: RepositoryId,
-) -> Option<SegmentLanding> {
+) -> Option<(
+  slates_store::owner::StoreHandle,
+  slates_hg::import::emit::Segment,
+)> {
   let disk = state.vcs_disk.clone()?;
   let importing = state.vcs_stores.imports.get_mut(&id)?;
   let mut segment = importing.segments.pop_front()?;
   importing
     .landing
     .push_back(core::mem::take(&mut segment.contents));
+  Some((disk, segment))
+}
+
+/// `segment` of repository `id`'s import as a changeset at the repository's next sequence: its `Record` (the index rows
+/// of its revisions, by identity, which never read the payload), its `Payload` its revisions' deltas as stock's revlog
+/// chunks (`chunks`, made a turn's steps at a time as a push's segment's are; goal 93, main's ruling (b)) and its
+/// `Texts` each revision's text, its delta parent's and its chunk's place, held as a chunk there. Until 2026-11-25 the
+/// payload was the changegroup's slice, raw, so a stream compressed an imported repository at stream time. None where
+/// the chunks are not one a revision.
+fn segment_parts(
+  state: &mut ShardState,
+  id: RepositoryId,
+  (disk, segment): (
+    slates_store::owner::StoreHandle,
+    slates_hg::import::emit::Segment,
+  ),
+  (chunks, places): crate::repository::hg_run::Chunks,
+) -> Option<SegmentLanding> {
+  if places.len() != segment.texts.len() {
+    return None;
+  }
   let sequence = state.vcs_stores.next_changeset(id)?;
-  let payload_identity = *blake3::hash(&segment.payload).as_bytes();
-  let texts: Vec<slates_store::texts::TextEntry> = segment
-    .texts
-    .iter()
-    .map(|kept| slates_store::texts::TextEntry {
-      path: kept.path.clone(),
-      tool_id: kept.node.to_vec(),
-      text: kept.identity,
-      len: kept.len,
-      base: kept.base,
-      place: slates_store::texts::Place {
-        payload: payload_identity,
-        offset: kept.place.start,
-        len: kept.place.end.saturating_sub(kept.place.start),
-      },
-    })
-    .collect();
+  let payload_identity = *blake3::hash(&chunks).as_bytes();
+  let texts =
+    crate::repository::hg_run::texts_section(&segment.texts, (payload_identity, Some(&places)));
   let header = slates_store::log::Header {
     tool: slates_store::log::Tool::Mercurial,
     repository: u128::from_be_bytes(id.bytes),
@@ -429,13 +462,23 @@ pub(crate) fn segment_changeset(
   };
   let parts = vec![
     (slates_store::log::SectionKind::Record, segment.record),
-    (slates_store::log::SectionKind::Payload, segment.payload),
-    (
-      slates_store::log::SectionKind::Texts,
-      slates_store::texts::encode(&texts),
-    ),
+    (slates_store::log::SectionKind::Payload, chunks),
+    (slates_store::log::SectionKind::Texts, texts),
   ];
   Some((disk, header, parts, payload_identity))
+}
+
+/// The next segment of repository `id`'s import made into its changeset whole, on a shard a test holds: its payload
+/// chunked in one go ([`crate::repository::hg_push::chunked_whole_counted`]), else as [`landing_begun`] makes it.
+#[cfg(test)]
+pub(crate) fn segment_changeset(
+  state: &mut ShardState,
+  id: RepositoryId,
+) -> Option<SegmentLanding> {
+  let (disk, segment) = next_segment(state, id)?;
+  let chunks =
+    crate::repository::hg_push::chunked_whole_counted(state, (&segment.texts, &segment.payload))?;
+  segment_parts(state, id, (disk, segment), chunks)
 }
 
 /// Repository `id`'s segment changeset `sequence` landed (`landed`) or refused (A-767 C1 step 3): landed, the run grows
@@ -486,19 +529,42 @@ pub(crate) const FILE_TEXT_BYTES_LET_GO: &str = "vcs_store.hg_import.file_text_b
 /// counter name.
 pub(crate) const FILE_TEXTS_PINNED: &str = "vcs_store.hg_import.file_texts_pinned";
 
-/// [`land`] for a test that holds the shard's state: the segments its import cut landed first
-/// ([`land_segments_blocking`]), as [`run`] lands them between turns.
+/// [`land`] from a test's task on the shard, once its import is done: the segments the import cut landed on the node's
+/// store a segment at a time, each awaited (`StoreHandle::land`) and counted ([`segment_landed`]), as [`run`] lands
+/// them between turns; its bookmark works built a unit a turn ([`built_works`]); then landed, its revisions let go at
+/// once. The shard is never held through a commit or a read of the store.
 #[cfg(test)]
-pub(crate) fn land_imported(state: &mut ShardState, id: RepositoryId) -> Result<(), ImportFailed> {
-  land_segments_blocking(state, id)?;
-  built_works_whole(state, id)?;
-  // A test holds the shard's state through its landing: its revisions let go at once.
-  let contents = land(state, id)?;
-  let (freed, pinned) = crate::repository::hg_run::let_go_windows(state, Some(id), &contents);
-  state.count(FILE_TEXT_BYTES_LET_GO, freed);
-  state.count(FILE_TEXTS_PINNED, pinned);
-  Ok(())
+pub(crate) async fn land_imported_awaited(id: RepositoryId) -> Result<(), ImportFailed> {
+  let gone = || ImportFailed::Landing(Refusal::ContentUnavailable);
+  while let Some((disk, header, parts, identity)) =
+    crate::state::with_state(|state| segment_changeset(state, id)).ok_or_else(gone)?
+  {
+    let sequence = header.sequence;
+    let sections = crate::repository::hg_run::section_bytes(&parts);
+    let landed = disk.land(header, parts).await.is_ok();
+    crate::state::with_state(|state| {
+      if landed {
+        crate::repository::hg_run::count_landed(state, sections);
+      }
+      segment_landed(state, id, (sequence, identity), landed)
+    })
+    .ok_or_else(gone)??;
+  }
+  built_works(id).await.ok_or_else(gone)??;
+  crate::state::with_state(|state| {
+    let contents = land(state, id)?;
+    let (freed, pinned) = crate::repository::hg_run::let_go_windows(state, Some(id), &contents);
+    state.count(FILE_TEXT_BYTES_LET_GO, freed);
+    state.count(FILE_TEXTS_PINNED, pinned);
+    Ok(())
+  })
+  .ok_or_else(gone)?
 }
+
+/// Shape: how long [`land_imported_on`] waits for its landing's task: far past a debug build's landing of a test's
+/// fixture (milliseconds), so only one that never ends reaches it.
+#[cfg(test)]
+const LAND_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Notes a landed import's file revisions `contents` for a home and lets them go, a turn at a time, once its landing is
 /// durable (`repository::import`'s answer): its counters.
@@ -514,19 +580,20 @@ pub(crate) async fn let_go_landed_import(
   .await;
 }
 
-/// Every segment repository `id`'s import has cut, landed on the changeset store, waiting on a thread of its own for
-/// each (`crate::test_store::land_blocking`): [`run`]'s landing for a test that holds the shard's state.
+/// [`land_imported_awaited`] run as a task on `daemon`'s shard of partition `partition`, for a test on its own thread:
+/// that thread waits, never the shard (docs/bugs/2026-11-24-a-test-creation-held-its-shard-through-the-stores-commit.md).
 #[cfg(test)]
-pub(crate) fn land_segments_blocking(
-  state: &mut ShardState,
+pub(crate) fn land_imported_on(
+  daemon: &crate::Daemon,
+  partition: usize,
   id: RepositoryId,
 ) -> Result<(), ImportFailed> {
-  while let Some((disk, header, parts, identity)) = segment_changeset(state, id) {
-    let sequence = header.sequence;
-    let landed = crate::test_store::land_blocking(disk, header, parts);
-    segment_landed(state, id, (sequence, identity), landed)?;
-  }
-  Ok(())
+  crate::test_store::run_at(
+    daemon,
+    partition,
+    move || async move { land_imported_awaited(id).await },
+    LAND_PATIENCE,
+  )
 }
 
 /// One turn of repository `id`'s import over the map, lent every byte the shard could admit now, then the arena grown
@@ -566,6 +633,7 @@ fn advance(
     }
     _ => None,
   };
+  let (mut by_texts, mut by_bytes) = (0_u64, 0_u64);
   if let Some(Importing {
     stage: Stage::Running { import, .. },
     segments,
@@ -573,10 +641,17 @@ fn advance(
   }) = stores.imports.get_mut(&id)
   {
     while let Some(segment) = import.take_segment() {
+      if segment.by_texts {
+        by_texts = by_texts.saturating_add(1);
+      } else {
+        by_bytes = by_bytes.saturating_add(1);
+      }
       segments.push_back(segment);
     }
   }
   drop(lent);
+  state.count(SEGMENTS_CUT_BY_TEXTS, by_texts);
+  state.count(SEGMENTS_CUT_BY_BYTES, by_bytes);
   grown_and_settled(state);
   true_up_holding(state, id);
   advanced
@@ -1137,10 +1212,8 @@ async fn build_one_mark_work(
         if !super::hg_view::answer_store_wants(&mut building, id).await {
           return None;
         }
-        let brought = crate::state::with_state(|state| {
-          super::lent_state(state, |state| brought_back(state, id, &mut building))
-        })
-        .flatten();
+        let brought =
+          crate::state::with_state(|state| brought_back(state, id, &mut building)).flatten();
         if brought.is_none() {
           return Some(Err(ImportFailed::Landing(Refusal::ContentUnavailable)));
         }
@@ -1194,6 +1267,8 @@ fn done_held<T>(
 
 /// The text `building` was given for the file revision it waited for, brought back into the content store by the
 /// identities repository `id`'s done import's index names; none where nothing was given or the store refused it.
+/// Called outside any `lent_state`, since its `within_budget` grows the arena before it lends the chunks (refused
+/// `OutOfReach` inside one).
 fn brought_back(
   state: &mut ShardState,
   id: RepositoryId,
@@ -1233,108 +1308,6 @@ fn keep_work(
   {
     works.insert(mark, work);
   }
-}
-
-/// Repository `id`'s done import's bookmark works built whole, for a test that holds the shard's state and lands it in
-/// one call ([`land_imported`]): [`built_works`]' units at once, a text not at hand read from the node's changeset store
-/// on a thread of its own (`test_store::answer_wants_blocking`) and brought back.
-#[cfg(test)]
-fn built_works_whole(state: &mut ShardState, id: RepositoryId) -> Result<(), ImportFailed> {
-  let unavailable = || ImportFailed::Landing(Refusal::ContentUnavailable);
-  let Some(wanted) = wanted_works(state, id) else {
-    return Ok(());
-  };
-  let verified = Verified::default();
-  let mut admission = Admission::new(wanted.room);
-  for (mark, node) in &wanted.marks {
-    let moved = Move {
-      name: wanted.name,
-      base_version: wanted.version,
-      base: wanted.head.as_ref(),
-      head: node,
-    };
-    let endpoints = [wanted.head, Some(*node)];
-    let missing = super::lent_state(state, |state| {
-      let Some(Importing {
-        stage: Stage::Done { imported, .. },
-        ..
-      }) = state.vcs_stores.imports.get(&id)
-      else {
-        return None;
-      };
-      let content = state.vcs_stores.content.as_ref()?;
-      Some(crate::repository::hg_push::missing_endpoint_logs(
-        &imported.index,
-        content,
-        &endpoints,
-      ))
-    })
-    .ok_or_else(unavailable)?;
-    let overlay_data =
-      crate::repository::hg_push::fetch_work_endpoints_blocking(state, id, missing)
-        .map_err(|()| unavailable())?;
-    let begun = super::lent_state(state, |state| {
-      let pace = slates_merge::pace::Pace::new(slates_rt::futures::now_ns);
-      done_held(state, id, |held| {
-        let overlay = slates_hg::push::held::OverlayHeld::new(
-          held,
-          overlay_data.changesets,
-          overlay_data.manifests,
-        );
-        tree::begin_work(
-          &moved,
-          (&verified, &overlay),
-          (admission.left(), pace),
-          &mut admission,
-        )
-      })
-    })
-    .ok_or_else(unavailable)?;
-    let mut building =
-      begun.map_err(|refused| ImportFailed::Landing(work_refused(&refused, wanted.room)))?;
-    loop {
-      // Whole: every unit at once, a text not at hand read from the store on a thread of its own and brought back.
-      building.pace().turn(u64::MAX);
-      let advanced = super::lent_state(state, |state| {
-        let engine = state.greens.get(&wanted.root)?;
-        done_held(state, id, |held| {
-          building.advance(&engine, (&verified, held))
-        })
-      })
-      .ok_or_else(unavailable)?;
-      match advanced {
-        None if building.ask_waited(admission.left()) => {
-          let disk = state.vcs_disk.clone().ok_or_else(unavailable)?;
-          if !crate::test_store::answer_wants_blocking(
-            &disk,
-            u128::from_be_bytes(id.bytes),
-            &mut building,
-          ) {
-            return Err(unavailable());
-          }
-          super::lent_state(state, |state| brought_back(state, id, &mut building))
-            .ok_or_else(unavailable)?;
-        }
-        None => {}
-        Some(Ok(mut built)) => {
-          admission
-            .charge(u64::try_from(built.increment.post_state.len()).unwrap_or(u64::MAX))
-            .map_err(|_| ImportFailed::Landing(past_room(wanted.room)))?;
-          if super::named_objects::read_named_work_blocking(state, id, &mut built.increment)
-            .is_err()
-          {
-            return Err(unavailable());
-          }
-          keep_work(state, id, mark.clone(), built.increment);
-          break;
-        }
-        Some(Err(refused)) => {
-          return Err(ImportFailed::Landing(work_refused(&refused, wanted.room)));
-        }
-      }
-    }
-  }
-  Ok(())
 }
 
 /// `ImportRefused { PastRoom }` naming the import's room.
@@ -1377,47 +1350,221 @@ fn landing_refusal(refused: AppendRefused) -> Refusal {
   }
 }
 
-/// Runs repository `id`'s import to its end on its owner shard, a turn at a time (the module doc): a yield, then one turn
-/// within the shard's quantum on its clock, so the shard serves its inbox and pulse between turns. What the import found
-/// once done, why it ended otherwise, or `None` when no import of `id` is under way or the shard's state is gone.
-/// Lands every segment repository `id`'s import has cut and not yet landed, oldest first, each awaited on the changeset
-/// store; none when the shard's state is gone.
-async fn land_segments(id: RepositoryId) -> Option<Result<(), ImportFailed>> {
-  loop {
-    let Some((disk, header, parts, identity)) =
-      crate::state::with_state(|state| segment_changeset(state, id))?
-    else {
-      return Some(Ok(()));
-    };
-    let sequence = header.sequence;
-    let landed = disk.land(header, parts).await.is_ok();
-    let counted =
-      crate::state::with_state(|state| segment_landed(state, id, (sequence, identity), landed))?;
-    if let Err(failed) = counted {
-      return Some(Err(failed));
+/// A segment's landing on the changeset store under way while the import goes on (main 01a20182's ruling of 2026-11-24:
+/// the 57k import at 1227afcb1 waited 20.3 s, about 18 % of it, for 2,087 landings awaited one by one, each its one
+/// durable flush): the store's answer to come, the segment's sequence and payload identity, and when it was asked.
+pub(crate) struct SegmentInFlight {
+  /// When the store's owner sent its answer, on `slates_machine::clock::monotonic_ns`, where it landed it; none where it
+  /// refused it.
+  answer: core::pin::Pin<Box<dyn core::future::Future<Output = Option<u64>>>>,
+  /// Its changeset's sequence.
+  sequence: u64,
+  /// Its payload's identity.
+  identity: [u8; 32],
+  /// When it was asked, on the shard's clock.
+  began: u64,
+  /// Its bytes by section, counted once it lands.
+  sections: crate::repository::hg_run::SectionBytes,
+}
+
+/// Repository `id`'s next segment cut and not yet handed to the store, its payload made into chunks a turn's steps at a
+/// time ([`crate::repository::hg_push::chunked_paced`]) and its landing begun; none where it has none; refused, as a
+/// landing the store refused is ([`segment_landed`]), where its chunks could not be made. `None` when the shard's state
+/// is gone.
+async fn landing_begun(id: RepositoryId) -> Option<Result<Option<SegmentInFlight>, ImportFailed>> {
+  let Some((disk, segment)) = crate::state::with_state(|state| next_segment(state, id))? else {
+    return Some(Ok(None));
+  };
+  let mut costs = super::TurnCosts::ZERO;
+  let chunks =
+    crate::repository::hg_push::chunked_paced((&segment.texts, &segment.payload), &mut costs)
+      .await?;
+  let landing = crate::state::with_state(|state| match chunks {
+    Some(chunks) => segment_parts(state, id, (disk, segment), chunks).ok_or(()),
+    None => Err(()),
+  })?;
+  let Ok((disk, header, parts, identity)) = landing else {
+    return crate::state::with_state(|state| {
+      segment_landed(state, id, (0, [0; 32]), false).map(|()| None)
+    });
+  };
+  Some(Ok(Some(SegmentInFlight {
+    sequence: header.sequence,
+    identity,
+    began: slates_rt::futures::now_ns(),
+    sections: crate::repository::hg_run::section_bytes(&parts),
+    answer: Box::pin(async move {
+      disk
+        .land_stamped(header, parts)
+        .await
+        .ok()
+        .map(|landed| landed.sent_ns)
+    }),
+  })))
+}
+
+/// How a landing's answer met the import: seen at a yield beside its turns, or waited for at its hand-over.
+#[derive(Clone, Copy)]
+enum Met {
+  /// Seen at a yield: the import never waited for it.
+  Beside,
+  /// Waited for at the hand-over.
+  HandedOver {
+    /// When the wait began, on `slates_machine::clock::monotonic_ns` (the store owner's stamp's clock).
+    began: u64,
+    /// How long the import was held, on the shard's clock.
+    waited: u64,
+  },
+}
+
+/// `landing` answered `sent` (when its owner sent a landed answer; none for a refusal, `segment_landed`): its time
+/// counted, the time the import was held waiting for it where it was, and counted overlapped with the import's work
+/// where it was seen at a yield or sent before its hand-over began ([`SEGMENTS_LANDED_OVERLAPPED`]).
+fn landing_settled(
+  id: RepositoryId,
+  landing: &SegmentInFlight,
+  (sent, met): (Option<u64>, Met),
+) -> Option<Result<(), ImportFailed>> {
+  let took = slates_rt::futures::now_ns().saturating_sub(landing.began);
+  let landed = sent.is_some();
+  let overlapped = match met {
+    Met::Beside => true,
+    Met::HandedOver { began, .. } => sent.is_some_and(|sent| sent < began),
+  };
+  crate::state::with_state(|state| {
+    state.count(SEGMENT_LAND_NS, took);
+    if let Met::HandedOver { waited, .. } = met {
+      state.count(SEGMENT_LAND_WAIT_NS, waited);
+      state.count_max(SEGMENT_LAND_WAIT_MAX_NS, waited);
+    }
+    if overlapped {
+      state.count(SEGMENTS_LANDED_OVERLAPPED, 1);
+    }
+    if landed {
+      crate::repository::hg_run::count_landed(state, landing.sections);
+    }
+    segment_landed(state, id, (landing.sequence, landing.identity), landed)
+  })
+}
+
+/// Waits for the landing in `flight`, if any, to answer, the import held meanwhile, and settles it.
+pub(crate) async fn landed_in_flight(
+  id: RepositoryId,
+  flight: &mut Option<SegmentInFlight>,
+) -> Option<Result<(), ImportFailed>> {
+  let Some(mut landing) = flight.take() else {
+    return Some(Ok(()));
+  };
+  let began = slates_machine::clock::monotonic_ns();
+  let held = slates_rt::futures::now_ns();
+  let sent = landing.answer.as_mut().await;
+  let waited = slates_rt::futures::now_ns().saturating_sub(held);
+  landing_settled(id, &landing, (sent, Met::HandedOver { began, waited }))
+}
+
+/// Yields the shard, the landing in `flight` answering meanwhile if it can: settled then, overlapped with the import's
+/// work, and `flight` left empty.
+async fn yielded_beside(
+  id: RepositoryId,
+  flight: &mut Option<SegmentInFlight>,
+) -> Option<Result<(), ImportFailed>> {
+  let Some(landing) = flight.as_mut() else {
+    slates_rt::futures::yield_now().await;
+    return Some(Ok(()));
+  };
+  let raced =
+    slates_rt::futures::race2(landing.answer.as_mut(), slates_rt::futures::yield_now()).await;
+  match (raced, flight.take()) {
+    (slates_rt::futures::Either::First(sent), Some(landing)) => {
+      landing_settled(id, &landing, (sent, Met::Beside))
+    }
+    (_, taken) => {
+      *flight = taken;
+      Some(Ok(()))
     }
   }
 }
 
-pub(crate) async fn run(id: RepositoryId) -> Option<Result<Box<Finished>, ImportFailed>> {
+/// Hands the store the segments repository `id`'s import has cut, oldest first, one in flight at a time (A-767 C1 step 3,
+/// pipelined): before the next is handed over, the one in flight is waited for, so the segments land in their order and
+/// their texts go a segment at a time, on each one's own durable answer; the last one cut is left in `flight` while the
+/// next turns run. Derived: the import then holds at most two segments' file texts, the one in flight and the one being
+/// written, each under its bound and the text that crosses it.
+async fn segments_handed(
+  id: RepositoryId,
+  flight: &mut Option<SegmentInFlight>,
+) -> Option<Result<(), ImportFailed>> {
   loop {
-    slates_rt::futures::yield_now().await;
-    let turned = crate::state::with_state(|state| {
-      let quantum_ns = quantum_of(state);
-      turn(state, id, (&mut ShardClock, quantum_ns))
-    })??;
-    if turned.is_ok() {
-      // The segments the turn cut land on the changeset store before the next turn (A-767 C1 step 3), each awaited.
-      if let Err(failed) = land_segments(id).await? {
-        return Some(Err(failed));
-      }
+    let cut = crate::state::with_state(|state| {
+      state
+        .vcs_stores
+        .imports
+        .get(&id)
+        .is_some_and(|importing| !importing.segments.is_empty())
+    })?;
+    if !cut {
+      return Some(Ok(()));
     }
-    match turned {
-      Ok(Turned::More) => {}
-      Ok(Turned::Done(finished)) => return finished_import(id, finished).await,
+    if let Err(failed) = landed_in_flight(id, flight).await? {
+      return Some(Err(failed));
+    }
+    match landing_begun(id).await? {
+      Ok(Some(landing)) => *flight = Some(landing),
+      Ok(None) => return Some(Ok(())),
       Err(failed) => return Some(Err(failed)),
     }
   }
+}
+
+/// One step of repository `id`'s import ([`run`]): a yield, the landing in `flight` answering meanwhile if it can; one
+/// turn on `clock` within `quantum_ns`; then the segments it cut handed to the store, the last left in flight. What the
+/// turn answered, or `None` when no import of `id` is under way or the shard's state is gone.
+pub(crate) async fn step(
+  id: RepositoryId,
+  flight: &mut Option<SegmentInFlight>,
+  (clock, quantum_ns): (&mut dyn Clock, u64),
+) -> Option<Result<Turned, ImportFailed>> {
+  if let Err(failed) = yielded_beside(id, flight).await? {
+    return Some(Err(failed));
+  }
+  let turned = crate::state::with_state(|state| turn(state, id, (clock, quantum_ns)))??;
+  if turned.is_ok()
+    && let Err(failed) = segments_handed(id, flight).await?
+  {
+    return Some(Err(failed));
+  }
+  Some(turned)
+}
+
+/// Runs repository `id`'s import to its end on its owner shard, a turn at a time (the module doc): each [`step`] yields,
+/// then runs one turn within the shard's quantum on its clock, so the shard serves its inbox and pulse between turns,
+/// and a segment's landing runs beside the turns after it. What the import found once done (its last landing answered
+/// first), why it ended otherwise, or `None` when no import of `id` is under way or the shard's state is gone.
+pub(crate) async fn run(id: RepositoryId) -> Option<Result<Box<Finished>, ImportFailed>> {
+  let mut flight = None;
+  loop {
+    let quantum_ns = crate::state::with_state(|state| quantum_of(state))?;
+    let turned = step(id, &mut flight, (&mut ShardClock, quantum_ns)).await?;
+    let landed = landed_in_flight_unless_more(id, &mut flight, &turned).await?;
+    match (turned, landed) {
+      (_, Err(failed)) | (Err(failed), _) => return Some(Err(failed)),
+      (Ok(Turned::More), Ok(())) => {}
+      (Ok(Turned::Done(finished)), Ok(())) => return finished_import(id, finished).await,
+    }
+  }
+}
+
+/// Waits for the landing in `flight` once `turned` ends the import, done or refused, so none is left unanswered behind
+/// it; nothing while it goes on.
+async fn landed_in_flight_unless_more(
+  id: RepositoryId,
+  flight: &mut Option<SegmentInFlight>,
+  turned: &Result<Turned, ImportFailed>,
+) -> Option<Result<(), ImportFailed>> {
+  if matches!(turned, Ok(Turned::More)) {
+    return Some(Ok(()));
+  }
+  landed_in_flight(id, flight).await
 }
 
 /// A finished import's last steps. Its bookmarks' works first, a unit a turn (2b, main's ruling of 2026-11-22 02:52):

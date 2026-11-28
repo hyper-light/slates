@@ -38,7 +38,9 @@ fn part(repository: RepositoryId, log: StateLog, (from, to): (u64, u64)) -> Stat
     log,
     from,
     to,
-    identity: [u8::try_from(to).unwrap_or(u8::MAX); 32],
+    identity: slates_db::catalog::OperationIdentity {
+      digest: [u8::try_from(to).unwrap_or(u8::MAX); 32],
+    },
     spans: Vec::new(),
     changes,
   };
@@ -245,5 +247,131 @@ fn a_push_is_held_until_every_green_it_moved_is_placed_through_its_version() {
   assert!(
     logs.greens_placed(repository(2), placed(0, 0)),
     "nothing noted"
+  );
+}
+
+/// A-921's second mode (main 01a20182's ruling of 2026-11-26): an owner's parts ride its shard's recovery image and are
+/// owed again after a warm restart. Do: hold two names-log parts and a phases part, one names part acknowledged by one
+/// candidate; take each part as a checkpoint carries it; restore them into an owner that holds none. Expect: every
+/// part owed again at its position with its bytes, no acknowledgement known (so each ships to every candidate again),
+/// the bytes counted, and none owed to the next publication; the changes a delta carries are those held and let go.
+#[test]
+fn an_owners_parts_restored_from_its_image_are_owed_again_to_every_candidate() {
+  let repo = repository(7);
+  let (one, two, phases) = (
+    part(repo, StateLog::Names, (0, 2)),
+    part(repo, StateLog::Names, (2, 3)),
+    part(repo, StateLog::Phases, (0, 1)),
+  );
+  let mut logs = StateLogs::default();
+  for held in [&one, &two, &phases] {
+    logs.hold(held);
+  }
+  let names = one.log_name().register();
+  logs.acknowledged(names, 2, &[HostId(2)]);
+  assert!(
+    logs.holds_unpublished(),
+    "held parts owed to the next publication"
+  );
+  let carried: Vec<(ObjectId, u64, Vec<u8>)> = logs
+    .parts()
+    .map(|(register, position, value)| (register, position, value.to_vec()))
+    .collect();
+  let mut restored = StateLogs::default();
+  for (register, position, value) in carried.clone() {
+    restored.restore(register, position, value);
+  }
+  let again: Vec<(ObjectId, u64, Vec<u8>)> = restored
+    .parts()
+    .map(|(register, position, value)| (register, position, value.to_vec()))
+    .collect();
+  assert_eq!(again, carried, "every part owed again, at its position");
+  assert!(
+    restored.owed().all(|(_, _, acked)| acked.is_empty()),
+    "no acknowledgement known"
+  );
+  assert_eq!(restored.bytes(), logs.bytes());
+  assert!(!restored.holds_unpublished(), "the image carries them");
+}
+
+/// A-921's second mode: an image's owed parts are held to the bound `admit` keeps them under, which they pass by at most
+/// the last admitted operation's own parts. Do: judge parts of two operations against bounds at and just past their
+/// bytes less the larger operation's share, and no parts at a bound of zero. Expect: within at exactly the bytes less
+/// that share plus one; refused, naming those bytes and the bound, at exactly them; no parts always within.
+#[test]
+fn an_images_owed_parts_past_one_operations_share_of_the_bound_are_refused() {
+  let repo = repository(6);
+  let (older, newer) = (
+    part(repo, StateLog::Names, (0, 1)),
+    part(repo, StateLog::Names, (1, 4)),
+  );
+  let parts: Vec<(ObjectId, u64, Vec<u8>)> = [&older, &newer]
+    .iter()
+    .map(|record| (record.log_name().register(), record.to, value_of(record)))
+    .collect();
+  let (small, large) = (value_of(&older).len(), value_of(&newer).len());
+  let past = small.min(large);
+  assert_eq!(super::restorable(&parts, past + 1), Ok(()));
+  assert_eq!(super::restorable(&parts, past), Err((past, past)));
+  assert_eq!(super::restorable(&[], 0), Ok(()));
+}
+
+/// A-921's second mode (main 01a20182's ruling of 2026-11-26: a held-back part never stalls in silence). Do: hold a
+/// shard's parts back pass after pass, each refused; then carry them. Expect: no refusal below the bound, the refusal at
+/// it, and none again once a publication carries them.
+#[test]
+fn parts_held_back_past_the_bound_surface_the_publications_refusal() {
+  let mut logs = StateLogs::default();
+  let refusal = slates_ipc::protocol::Refusal::NoSpace;
+  let bound = 3;
+  for _ in 1..bound {
+    logs.held_back(refusal.clone());
+  }
+  assert_eq!(logs.held_back_past(bound), None, "below the bound");
+  logs.held_back(refusal.clone());
+  assert_eq!(logs.held_back_past(bound), Some(&refusal), "at the bound");
+  logs.carried();
+  assert_eq!(logs.held_back_past(bound), None, "carried again");
+}
+
+/// Main 01a20182's ruling of 2026-11-27 (A-921 part 3's footprint at f = 0, found looking at the 57k hg push's hang):
+/// a part held and let go before any publication carried it leaves nothing for a delta. Do: at f = 0 (no remote
+/// candidate) hold and let go parts of a names log, as each take does; then hold a part, commit a publication, and let it
+/// go; then restore a part from an image and let it go. Expect: nothing changed after the first (every one held and let go
+/// between two publications); the published part's and the restored part's let-go each changed, so the next delta
+/// removes their pieces. Before: every hold and let-go kept a key until a publication committed, so each delta carried a
+/// removal per part made since the last.
+#[test]
+fn a_part_let_go_before_any_publication_carried_it_leaves_no_change() {
+  let repo = repository(5);
+  let mut logs = StateLogs::default();
+  for position in 0..4u64 {
+    let held = part(repo, StateLog::Names, (position, position + 1));
+    logs.hold(&held);
+    logs.let_go_held(held.log_name().register(), &[]);
+  }
+  assert_eq!(
+    logs.changed().count(),
+    0,
+    "held and let go between publications: nothing changed"
+  );
+  let published = part(repo, StateLog::Names, (4, 5));
+  let register = published.log_name().register();
+  logs.hold(&published);
+  logs.clear_changed();
+  logs.let_go_held(register, &[]);
+  assert_eq!(
+    logs.changed().collect::<Vec<_>>(),
+    vec![(register, 5)],
+    "the published part's piece removed"
+  );
+  logs.clear_changed();
+  let restored = part(repo, StateLog::Names, (5, 6));
+  logs.restore(register, 6, value_of(&restored));
+  logs.let_go_held(register, &[]);
+  assert_eq!(
+    logs.changed().collect::<Vec<_>>(),
+    vec![(register, 6)],
+    "the restored part's piece removed"
   );
 }

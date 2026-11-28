@@ -349,6 +349,10 @@ impl crate::render::StoreWants for Producing {
   fn reads_tags(&self) -> bool {
     matches!(self, Producing::Lookup(_))
   }
+
+  fn reads_logs(&self) -> bool {
+    matches!(self, Producing::Bundle(answering) if answering.reads_logs())
+  }
 }
 
 /// A `lookup` of `key` over `transport` whose name reaches the tags: its answer begun reading the heads' `.hgtags`
@@ -632,7 +636,8 @@ fn string_answer<'a>(
 }
 
 /// Writes the capabilities line of what is served over `transport`: over SSH [`SERVED`]; over HTTP [`SERVED_HTTP`],
-/// `httpheader`'s value the transport's; over either, `bundle2`'s value the quoted blob of [`BUNDLE2_SERVED`].
+/// `httpheader`'s value the transport's; over either, `bundle2`'s value the quoted blob of [`BUNDLE2_SERVED`], with
+/// `stream=v2` while a stream is served (a stream clone over bundle2, a `stream2` part of `getbundle`'s answer).
 fn advertised(
   (transport, streams): (Transport, bool),
   admission: &mut Admission,
@@ -647,12 +652,16 @@ fn advertised(
     names.push(STREAMREQS);
     names.sort_unstable();
   }
-  let mut blob = Vec::new();
-  let mut b2: Vec<(&[u8], &[&[u8]])> = BUNDLE2_SERVED.to_vec();
+  let mut bundle2 = BUNDLE2_SERVED.to_vec();
   if streams {
-    b2.push((b"stream", &[b"v2"]));
+    // 7.2's `getrepocaps` lists the stream clone versions it serves while it serves a stream (`stream=v2`), last by name.
+    bundle2.push((
+      super::getbundle::STREAM,
+      &[super::getbundle::STREAM_VERSION],
+    ));
   }
-  capabilities::encode_bundle2(&b2, &mut blob);
+  let mut blob = Vec::new();
+  capabilities::encode_bundle2(&bundle2, &mut blob);
   let mut quoted = Vec::new();
   capabilities::encode_bundle2_value(&blob, &mut quoted);
   let header_line = Decimal::unsigned(header_line);
@@ -969,11 +978,11 @@ pub(crate) fn getbundle_asked<'a>(arguments: &Arguments<'a>) -> Asked<'a> {
     common: arguments.entry(b"common").unwrap_or_default(),
     bundlecaps: arguments.entry(b"bundlecaps").unwrap_or_default(),
     cg: arguments.entry(b"cg"),
-    stream: arguments.entry(b"stream"),
     phases: arguments.entry(b"phases"),
     bookmarks: arguments.entry(b"bookmarks"),
     obsmarkers: arguments.entry(b"obsmarkers"),
     listkeys: arguments.entry(b"listkeys"),
+    stream: arguments.entry(b"stream"),
   }
 }
 

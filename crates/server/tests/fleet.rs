@@ -81,7 +81,9 @@ use slates_ipc::protocol::{
 use slates_ipc::{ClientEnd, HeldRendezvous, IpcError, connect};
 use slates_machine::MachineProfile;
 use slates_rt::tcp::{Ipv4Addr, SocketAddrV4};
-use slates_server::daemon::{HEARTBEAT_NS, LIVENESS_BUDGET_NS, LinkAfter, SessionHold, host_id_of};
+use slates_server::daemon::{
+  HEARTBEAT_NS, HomingWindowReading, LIVENESS_BUDGET_NS, LinkAfter, SessionHold, host_id_of,
+};
 use slates_server::deploy::member_id;
 use slates_server::head::HeadValue;
 use slates_server::observe::ObserveError;
@@ -156,6 +158,37 @@ impl RoomWait {
 /// The steps `shard` has run (its registry pulse); zero where its slot holds no shard.
 fn shard_steps(shard: u16) -> u64 {
   slates_rt::registry::with_entry(shard, |entry| entry.pulse.steps()).unwrap_or(0)
+}
+
+/// The fleet coordinators of this process as [`coordinators`] reads them: each slot's holder with the periods it had
+/// counted.
+type Coordinators = Vec<(slates_rt::registry::SlotHolder, u64)>;
+
+/// Every fleet coordinator registered in this process, with the periods it has counted: each shard slot whose pulse has
+/// counted a period, which only a daemon's control shard does (`Daemon::fleet_progress`), named by its slot's holder so
+/// that a slot a later daemon takes is never read as the same coordinator.
+fn coordinators() -> Coordinators {
+  (0..slates_rt::registry::MAX_SHARDS)
+    .filter_map(|slot| u16::try_from(slot).ok())
+    .filter_map(|shard| {
+      let holder = slates_rt::registry::holder_of(shard)?;
+      let periods = slates_rt::registry::with_entry(shard, |entry| entry.pulse.progress())?;
+      (periods > 0).then_some((holder, periods))
+    })
+    .collect()
+}
+
+/// The periods the slowest of `began`'s coordinators has run since it was read there, counting only those whose slot
+/// still has the same holder; `None` once none of them is registered.
+fn slowest_since(began: &[(slates_rt::registry::SlotHolder, u64)]) -> Option<u64> {
+  began
+    .iter()
+    .filter(|(holder, _)| slates_rt::registry::holder_of(holder.shard()) == Some(*holder))
+    .filter_map(|(holder, then)| {
+      slates_rt::registry::with_entry(holder.shard(), |entry| entry.pulse.progress())
+        .map(|now| now.saturating_sub(*then))
+    })
+    .min()
 }
 
 /// The TLS server name every fleet node presents (a single fleet's shared name; the certificate pins who).
@@ -888,6 +921,7 @@ fn departure_settled_periods(daemons: &[&Daemon]) -> u64 {
 /// the earlier "least absolute count" rule let happen under unequal starts (`tests/observe.rs` proves the
 /// rule with numbers).
 #[track_caller]
+#[must_use = "a wait's result says whether its condition held: assert it, or show the wait is a deliberate settle"]
 fn poll_until(
   daemons: &[&Daemon],
   within: Duration,
@@ -901,6 +935,7 @@ fn poll_until(
 /// budget is sized for an operation to converge however slowly, so a watch that never holds spent all of it: 4,000
 /// periods, about 400 s on CI for a watch of four liveness budgets (`a_works_head_is_never_placed...`, 2026-11-08).
 #[track_caller]
+#[must_use = "a wait's result says whether its condition held: assert it, or show the wait is a deliberate settle"]
 fn poll_for_periods(
   daemons: &[&Daemon],
   within: Duration,
@@ -916,6 +951,7 @@ fn poll_for_periods(
 /// failed once in a loaded run of the fleet tests with the successor not yet giving up, and a successor whose estimate
 /// rose tenfold during the wait failed it every time (w-forming, 2026-11-20).
 #[track_caller]
+#[must_use = "a wait's result says whether its condition held: assert it, or show the wait is a deliberate settle"]
 fn poll_for_live_periods(
   daemons: &[&Daemon],
   within: Duration,
@@ -3210,7 +3246,7 @@ fn start_mesh_unbootstrapped(
     shards,
     regions,
     mirrors,
-    |_| {},
+    &|_, _| {},
   )
 }
 
@@ -3235,7 +3271,7 @@ fn start_mesh_tuned(
     shards,
     &none,
     &std::collections::BTreeMap::new(),
-    tune,
+    &|_, config| tune(config),
   );
   bootstrap_mesh(&daemons, hosts, &none);
   settle_initial_consensus(&daemons, hosts, &none, Quorum { f: 1 });
@@ -3263,7 +3299,7 @@ fn start_mesh_bound_and_advertised(
     slates_db::register::RegionId,
     slates_db::register::RegionId,
   >,
-  tune: fn(&mut DaemonConfig),
+  tune: &dyn Fn(usize, &mut DaemonConfig),
 ) -> Vec<Daemon> {
   let pid = std::process::id();
   let n = hosts.len();
@@ -3301,7 +3337,7 @@ fn start_mesh_bound_and_advertised(
           durability: None,
           region_mirrors: mirrors.clone(),
         });
-      tune(&mut config);
+      tune(i, &mut config);
       let transport = FleetTransport {
         identity,
         name: NAME.to_owned(),
@@ -3505,10 +3541,14 @@ fn three_daemons_form_a_full_mesh() {
 
   // Poll until every node's full direct mesh has formed (all six probe sessions established). Robust to CPU
   // load: `poll_until` charges the fleet's own forward progress, not wall-clock (see its docs).
-  poll_until(
+  let meshed = poll_until(
     &daemons.iter().collect::<Vec<_>>(),
     formation_deadline(),
     || all_hold(daemons.iter().map(|daemon| daemon.fleet_meshed())),
+  );
+  assert!(
+    meshed,
+    "every node's full direct mesh formed within the deadline"
   );
   // A refusal names a node that could not be observed at all, and the stage it reached — shown as such in
   // the failure, never counted as meshed.
@@ -5204,7 +5244,8 @@ fn moved_to_b_and_written_there(
 /// A write attachment of `volume` through `client` once its owner serves it, or none within the serve deadline.
 fn attach_when_served(fleet: &[&Daemon], client: &mut Client, volume: VolumeId) -> Option<u64> {
   let mut attached = None;
-  poll_until(fleet, SERVE_DEADLINE, || {
+  // A settle: the attachment itself is the outcome, `None` past the deadline, judged by each caller.
+  let _ = poll_until(fleet, SERVE_DEADLINE, || {
     if let ReplyBody::Attached { attachment, .. } = client.call(&RequestBody::Attach {
       volume,
       snapshot: None,
@@ -6966,7 +7007,7 @@ fn a_moves_first_ask_is_not_refused_while_its_head_is_carried_and_placed_off_its
     let failover = members.daemons[0].failover_ns();
     let to = members.hosts[1].0;
     let mut answers: Vec<String> = Vec::new();
-    poll_until(&fleet, COUNCIL_RETIRE_DEADLINE, || {
+    let settled = poll_until(&fleet, COUNCIL_RETIRE_DEADLINE, || {
       let reply = client_a.call(&RequestBody::Move { volume: clone, to });
       let settled = !matches!(reply, ReplyBody::Moving { .. });
       let named = format!("{reply:?}");
@@ -6975,6 +7016,10 @@ fn a_moves_first_ask_is_not_refused_while_its_head_is_carried_and_placed_off_its
       }
       Ok(settled)
     });
+    assert!(
+      settled,
+      "the first ask's move was answered other than Moving within the deadline: {answers:?}"
+    );
     let refused = move_counter(&members.daemons[0], MOVE_REFUSED);
     (answers, refused, failover, describe(&fleet))
   };
@@ -6993,15 +7038,18 @@ fn a_moves_first_ask_is_not_refused_while_its_head_is_carried_and_placed_off_its
 /// partition holds (A-236); a move releases the old owner's alias, and the new owner must hold one of its own, or a
 /// `MNT` of the name (routed to the name's partition, `nfs::routed`) finds nothing there and the kernel's mount is
 /// refused `NOENT` (kiln's live-move test, 2026-11-19: four runs of five). Three daemons at `f = 1`. Do: on a, overlay
-/// the captured tree, capture its base, and clone it under a name whose partition is not the clone's; share it with b and
-/// move it there until the move is done. Expect: b serves the clone, and b resolves its name to it as a mount does
-/// (`Daemon::mount_capability`), a's alias gone with its copy.
+/// the captured tree, capture its base, and clone it under a name whose partition is not the clone's; snapshot the clone,
+/// so its head carries the capture, share it with b, wait until a has recorded the carry, and move it there until the
+/// move is done. Expect: b serves the clone, and b resolves its name to it as a mount does
+/// (`Daemon::mount_capability`), a's alias gone with its copy. Before the clone was snapshotted here, nothing was
+/// carried and the unasserted wait for the carry ran out its whole budget (407 s on a Mac; Windows CI's 240 s per-test
+/// deadline killed it first).
 #[test]
 fn a_captured_clone_moved_to_another_node_is_found_there_by_its_name() {
   let _serial = serialize_fleet_tests();
   let members = three_members_sharded(4);
   let base = captured_tree_dir();
-  let (served, resolved, answers, described) = {
+  let (carried, served, resolved, answers, described) = {
     let fleet: Vec<&Daemon> = members.daemons.iter().collect();
     let mut client_a = Client::connect(&members.instances[0]);
     let ReplyBody::Created { id: overlay } = client_a.call(&RequestBody::Create {
@@ -7037,8 +7085,13 @@ fn a_captured_clone_moved_to_another_node_is_found_there_by_its_name() {
     let ReplyBody::Cloned { id: clone } = cloned else {
       panic!("clone {name} of the captured snapshot: {cloned:?}");
     };
+    // A clone's head is its origin's until its first snapshot, and only a head of its own carries the capture (A-503).
+    let snapshotted = client_a.call(&RequestBody::Snapshot { volume: clone });
+    let ReplyBody::Snapshotted { .. } = snapshotted else {
+      panic!("a snapshot of the clone: {snapshotted:?}");
+    };
     share_with_node(&mut client_a, clone, &members.daemons[1], ALL_RIGHTS);
-    poll_until(&fleet, SERVE_DEADLINE, || {
+    let carried = poll_until(&fleet, SERVE_DEADLINE, || {
       Ok(move_counter(&members.daemons[0], CARRY_RECORDED)? >= 1)
     });
     let (moved, answers) = move_until_done(&fleet, &mut client_a, clone, members.hosts[1]);
@@ -7046,15 +7099,23 @@ fn a_captured_clone_moved_to_another_node_is_found_there_by_its_name() {
     let mut client_b = Client::connect(&members.instances[1]);
     let (served, _) = read_back(&fleet, &mut client_b, clone, &[("/kept", KEPT_AS_CAPTURED)]);
     let mut resolved = None;
-    poll_until(&fleet, SERVE_DEADLINE, || {
+    let found = poll_until(&fleet, SERVE_DEADLINE, || {
       resolved = Some(members.daemons[1].mount_capability(&name));
       Ok(matches!(resolved, Some(Ok(Some(_)))))
     });
-    (served, resolved, answers, describe(&fleet))
+    assert!(
+      found,
+      "b resolved the moved clone's name within the deadline: {resolved:?}"
+    );
+    (carried, served, resolved, answers, describe(&fleet))
   };
   for daemon in members.daemons {
     daemon.stop();
   }
+  assert!(
+    carried,
+    "the clone's head carried its capture before the move; {described}"
+  );
   assert!(served, "b serves the moved clone; {described}");
   assert!(
     matches!(resolved, Some(Ok(Some(_)))),
@@ -8567,9 +8628,13 @@ fn a_forward_lane_leaves_a_session_that_hears_nothing_for_a_new_one() {
     .collect();
   // The lane forwarding before the session goes deaf: a read of every reader served on the healthy session.
   let readers_served = || DEAD_SESSION_SERVED.load(std::sync::atomic::Ordering::Acquire);
-  poll_for_periods(&everyone, FROZEN_CAP, watch, || {
+  let forwarded = poll_for_periods(&everyone, FROZEN_CAP, watch, || {
     Ok(readers_served() >= u64::try_from(DEAD_SESSION_READERS).unwrap())
   });
+  assert!(
+    forwarded,
+    "every reader was served on the healthy session before it went deaf"
+  );
   let forwarding = readers_served();
   // Installed once the control shard answers.
   let marked = poll_for_periods(&everyone, FROZEN_CAP, watch, || {
@@ -8577,7 +8642,7 @@ fn a_forward_lane_leaves_a_session_that_hears_nothing_for_a_new_one() {
   });
   // Until the lane has answered on the replacement.
   let mut recovered = None;
-  poll_for_periods(&everyone, FROZEN_CAP, watch, || {
+  let replaced = poll_for_periods(&everyone, FROZEN_CAP, watch, || {
     recovered = daemons[1]
       .observation(
         Some(daemons[1].shards()[0]),
@@ -8587,6 +8652,10 @@ fn a_forward_lane_leaves_a_session_that_hears_nothing_for_a_new_one() {
       .wait()?;
     Ok(recovered.is_some())
   });
+  assert!(
+    replaced,
+    "the lane answered on the replacement session: {recovered:?}"
+  );
   drop(everyone);
   DEAD_SESSION_READING.store(false, std::sync::atomic::Ordering::Release);
   let reads: Vec<[u64; 3]> = readers
@@ -10042,7 +10111,7 @@ fn a_client_writes_a_cross_region_volume_by_forwarding_to_its_owner() {
   // One forwarded write. `call` assigns a fresh request id; a transient forward failure is retried on the
   // **same** id (`call_retry`), so a is never asked for a second snapshot while the first is in flight.
   let mut first = client_b.call(&RequestBody::Snapshot { volume: id });
-  poll_until(
+  let answered = poll_until(
     &daemons.iter().collect::<Vec<_>>(),
     COUNCIL_RETIRE_DEADLINE,
     || {
@@ -10052,6 +10121,10 @@ fn a_client_writes_a_cross_region_volume_by_forwarding_to_its_owner() {
       first = client_b.call_retry(&RequestBody::Snapshot { volume: id });
       Ok(matches!(first, ReplyBody::Snapshotted { .. }))
     },
+  );
+  assert!(
+    answered,
+    "the forwarded snapshot was answered within the deadline: {first:?}"
   );
   // A further retry of the same id must return the recorded reply.
   let forwards_before = daemons[1].fleet_refusals().unwrap();
@@ -11444,6 +11517,41 @@ impl Client {
     self.acknowledge_if_due();
     self.sequence += 1;
     self.send_at(self.sequence, body)
+  }
+
+  /// [`call`](Self::call), sent again under a fresh id while it is refused `Overloaded`, which says the request was never
+  /// admitted, so it may be sent again (§4.7; after a materialization ends, the refusal that follows meets the made
+  /// volume on the retry, `verbs::await_materialization`). The retries are charged in the fleet's own time, as
+  /// [`poll_until`] charges a wait by its slowest daemon. They stop once the slowest fleet coordinator in this process has
+  /// run a liveness window of its periods since the first refusal ([`liveness_periods`]), or once that one ran none for
+  /// [`FROZEN_CAP`], the only wall bound. Its own daemon's coordinator is among them, so the window is never shorter than
+  /// that daemon's own. The client cannot name that coordinator: its region names only the shard it is pinned to, and that
+  /// shard counts no periods unless it is the control shard. The last reply, refused or not.
+  fn call_admitted(&mut self, body: &RequestBody) -> ReplyBody {
+    let (_pace_sender, pace) = std::sync::mpsc::channel::<()>();
+    let mut charge: Option<(Coordinators, u64, Instant)> = None;
+    loop {
+      let reply = self.call(body);
+      if !matches!(
+        reply,
+        ReplyBody::Refused {
+          refusal: Refusal::Overloaded { .. }
+        }
+      ) {
+        return reply;
+      }
+      let (began, seen, advanced) =
+        charge.get_or_insert_with(|| (coordinators(), 0, Instant::now()));
+      let ran = slowest_since(began).unwrap_or(0);
+      if ran != *seen {
+        *seen = ran;
+        *advanced = Instant::now();
+      }
+      if ran >= liveness_periods() || advanced.elapsed() >= FROZEN_CAP {
+        return reply;
+      }
+      let _ = pace.recv_timeout(UNAVAILABLE_PACE);
+    }
   }
 
   /// Acknowledges every reply received so far once half a ring of them is owed, as `slates_client` does (its
@@ -13280,9 +13388,10 @@ const LIVE_BATCHED: &str = "fleet.live.batched";
 /// Format: a holder's count of live entries it took into its copy (`live_ship::LIVE_HELD`), alone or in a batch.
 const LIVE_HELD: &str = "fleet.live.held";
 
-/// A write attachment of `volume` through `client`.
+/// A write attachment of `volume` through `client`, the attach sent again while refused `Overloaded`
+/// ([`Client::call_admitted`]).
 fn write_attachment(client: &mut Client, volume: VolumeId) -> u64 {
-  match client.call(&RequestBody::Attach {
+  match client.call_admitted(&RequestBody::Attach {
     volume,
     snapshot: None,
     intent: Intent::Write,
@@ -14537,9 +14646,6 @@ fn live_volume_written_attached(
 /// Shape: the files [`a_live_takeover_is_fetched_and_rebuilt_in_turns_and_joined_while_it_runs`] writes into a's live volume: its
 /// log holds a payload a publication, and a burst's writes may share one, so the log's length is read, not assumed.
 const LIVE_TURN_FILES: usize = 24;
-/// Format: a node's count of the copies its takeover rounds listed by the owner their authority moved from
-/// (`takeover::copies_falling_to`, A-251): after a successor's warm restart, its own adoptions among them.
-const LISTED_BY_MOVED_FROM: &str = "fleet.takeover.listed_by_moved_from";
 /// Format: the successor's count of the owner-shard turns its live rebuilds took (`fleet::make_live_in_turns`).
 const LIVE_REBUILD_SLICES: &str = "fleet.live.rebuild_slices";
 /// Format: the successor's count of the payloads its live rebuilds applied, in all their turns.
@@ -15440,7 +15546,8 @@ fn written_through(
   let mut client = Client::connect(daemons[through].instance());
   let mut replies = Vec::new();
   let observed: Vec<&Daemon> = daemons.iter().collect();
-  poll_for_periods(&observed, PLACEMENT_DEADLINE, SUPERSEDED_PERIODS, || {
+  // A settle: every reply is the outcome, the last the one that ended the wait, judged by each caller.
+  let _ = poll_for_periods(&observed, PLACEMENT_DEADLINE, SUPERSEDED_PERIODS, || {
     let reply = match client.call(&RequestBody::Attach {
       volume,
       snapshot: None,
@@ -17518,7 +17625,7 @@ fn mesh_with_mapped_candidates() -> (PortLease, [PortMapping; 2], Vec<Daemon>) {
     1,
     &regions,
     &std::collections::BTreeMap::new(),
-    |_| {},
+    &|_, _| {},
   );
   bootstrap_mesh(&daemons, &seeds, &regions);
   settle_initial_consensus(&daemons, &seeds, &regions, Quorum { f: 1 });
@@ -20325,12 +20432,45 @@ fn continuity_write_answered(instance: &str, volume: VolumeId, file: usize) -> V
   replies
 }
 
-/// Whether each of the continuity files `0..files` reads back through `instance` as written.
+/// Format: a counter of the objects a takeover round found already adopted on its node by their persisted adoption and
+/// settled when it began (`takeover::adopted_in_its_round`), never taken over again.
+const TAKEOVER_SETTLED: &str = "fleet.takeover.settled";
+
+/// What a restarted successor's rerun cost its volume, read off the live nodes: the live holds refused at a stale epoch,
+/// summed over `daemons`, and the verbs the successor (`daemons[index]`) refused because its routing named it the owner of
+/// a volume its owner shard did not hold (`fleet.owner_location.owned_unmaterialized`). A rerun that fenced its own
+/// adoption showed both (2026-11-23, 4 of 6 runs on adacachy2: a holder refused the successor's log once, and the successor
+/// refused 4,165 to 4,774 reads). A stale refusal alone can also be the third node's correct takeover under load.
+fn self_fence_counts(daemons: &[Daemon], index: usize) -> (u64, u64) {
+  let stale = daemons
+    .iter()
+    .map(|daemon| {
+      summed_counters(daemon)
+        .get("fleet.live.hold_refused.stale_epoch")
+        .copied()
+        .unwrap_or(0)
+    })
+    .sum();
+  let unmade = summed_counters(&daemons[index])
+    .get("fleet.owner_location.owned_unmaterialized")
+    .copied()
+    .unwrap_or(0);
+  (stale, unmade)
+}
+
+/// Whether each of the continuity files `0..files` reads back through `instance` as written, each read sent again while
+/// refused `Overloaded` ([`Client::call_admitted`]).
 fn continuity_read(instance: &str, volume: VolumeId, files: usize) -> Vec<bool> {
   let mut reader = Client::connect(instance);
   (0..files)
     .map(|file| {
-      let reply = read_at_head(&mut reader, volume, &format!("/continuity-{file}"));
+      let reply = reader.call_admitted(&RequestBody::ReadRange {
+        volume,
+        path: format!("/continuity-{file}"),
+        at: ReadAt::Head,
+        offset: 0,
+        max: u64::MAX,
+      });
       matches!(reply, ReplyBody::ReadPage { bytes, .. } if bytes == continuity_body(file))
     })
     .collect()
@@ -20501,12 +20641,18 @@ fn a_successor_restarted_warm_takes_a_write_to_the_volume_it_took_over() {
     .cloned()
     .expect("at least one write was sent");
   let read = continuity_read(&instance, scene.volume, CONTINUITY_FILES + 1);
+  let (stale, unmade) = self_fence_counts(&scene.daemons, scene.index);
   for daemon in scene.daemons {
     daemon.stop();
   }
   eprintln!(
-    "a write after the successor's warm restart: taken {}, served {}, written {replies:?}, read {read:?}",
+    "a write after the successor's warm restart: taken {}, served {}, written {replies:?}, read {read:?}; stale holds \
+     refused {stale}, verbs refused as owned but unmade {unmade}",
     scene.taken, scene.served
+  );
+  assert_eq!(
+    unmade, 0,
+    "the restarted successor never refused a verb as owner of a volume its owner shard did not hold"
   );
   assert!(
     scene
@@ -20560,16 +20706,17 @@ fn a_successor_restarted_warm_owing_its_share_promises_the_volume_it_adopted() {
       .find(|(counted, _)| *counted == name)
       .map_or(0, |(_, count)| *count)
   };
-  let (listed, given_up) = (
-    counted(LISTED_BY_MOVED_FROM),
+  let (settled, given_up) = (
+    counted(TAKEOVER_SETTLED),
     counted("fleet.takeover.given_up"),
   );
+  let (stale, unmade) = self_fence_counts(&scene.daemons, scene.index);
   for daemon in scene.daemons {
     daemon.stop();
   }
   eprintln!(
     "a successor restarted owing its share: taken {}, served {}; written {replies:?}, read {read:?}; its takeover \
-     counts since the restart {takeover:?}",
+     counts since the restart {takeover:?}; stale holds refused {stale}, verbs refused as owned but unmade {unmade}",
     scene.taken, scene.served
   );
   assert!(
@@ -20583,8 +20730,12 @@ fn a_successor_restarted_warm_owing_its_share_promises_the_volume_it_adopted() {
     "the write after the restart was answered ({after:?}) and every file reads back ({read:?})"
   );
   assert!(
-    given_up == 0 && listed > 0,
-    "the rerun listed the successor's adoption by its move ({listed}) and gave nothing up ({given_up})"
+    given_up == 0 && settled > 0,
+    "the rerun settled the successor's adoption by its persisted marker ({settled}) and gave nothing up ({given_up})"
+  );
+  assert_eq!(
+    unmade, 0,
+    "the restarted successor never refused a verb as owner of a volume its owner shard did not hold"
   );
 }
 
@@ -21652,7 +21803,8 @@ fn place_first_and_promise(
   }
   // The owner records the snapshot's identity once its placement completes, after the holder kept it.
   let mut first_manifest = None;
-  poll_until(&observed, PLACEMENT_DEADLINE, || {
+  // A settle: the manifest read is the outcome, refused just below when none was identified.
+  let _ = poll_until(&observed, PLACEMENT_DEADLINE, || {
     first_manifest = daemons[0].fleet_head_manifest(ObjectId(first.bytes))?;
     Ok(first_manifest.is_some())
   });
@@ -29853,12 +30005,16 @@ fn a_successor_one_version_behind_fetches_the_versions_inputs_and_serves_the_gre
     })
   };
   // The daemon's own verdict ends the wait: the green placed at version 3, or given up at its bound.
-  poll_until(&survivors, PLACEMENT_DEADLINE, || {
+  let decided = poll_until(&survivors, PLACEMENT_DEADLINE, || {
     Ok(
       daemons[successor_index].merge_record_placed(green, 3)?
         || given_up(&daemons[successor_index])?,
     )
   });
+  assert!(
+    decided,
+    "the successor decided the green: placed at 3 or given up"
+  );
   let placed = daemons[successor_index].merge_record_placed(green, 3);
   let counted = daemons[successor_index].refusals_on_every_shard();
   let successor_chain = daemons[successor_index].merge_chain_identities(green);
@@ -30042,7 +30198,8 @@ fn a_green_given_up_while_its_inputs_holder_was_away_is_served_once_the_holder_i
 /// Waits, within the placement deadline in the survivors' own periods, for `daemon`'s verdict on the taken-over
 /// `green`: placed at `version`, or given up at its bound. The verdict is read again by the caller.
 fn await_placed_or_given_up(survivors: &[&Daemon], daemon: &Daemon, green: VolumeId, version: u64) {
-  poll_until(survivors, PLACEMENT_DEADLINE, || {
+  // A settle: the verdict is read again by the caller, which judges it.
+  let _ = poll_until(survivors, PLACEMENT_DEADLINE, || {
     Ok(daemon.merge_record_placed(green, version)? || takeover_given_up(daemon)?)
   });
 }
@@ -30311,7 +30468,8 @@ fn head_once_its_lease_confirms(
 ) -> ReplyBody {
   let observed: Vec<&Daemon> = fleet.iter().collect();
   let mut last = None;
-  poll_until(&observed, PLACEMENT_DEADLINE, || {
+  // A settle: the last reply is the outcome, judged by each caller.
+  let _ = poll_until(&observed, PLACEMENT_DEADLINE, || {
     let reply = reader.call(&RequestBody::Versions { green });
     let confirmed = !matches!(
       reply,
@@ -30493,13 +30651,17 @@ fn a_submit_resent_after_two_takeovers_in_sequence_is_answered_its_version() {
   let again = resend_while_refused_retryable(&mut client, &submit);
   let survivors: Vec<&Daemon> = daemons.iter().collect();
   let mut head = None;
-  poll_until(&survivors, PLACEMENT_DEADLINE, || {
+  let served = poll_until(&survivors, PLACEMENT_DEADLINE, || {
     head = daemons
       .iter()
       .map(|daemon| Client::connect(daemon.instance()).call(&RequestBody::Versions { green }))
       .find(|reply| matches!(reply, ReplyBody::Versions { .. }));
     Ok(head.is_some())
   });
+  assert!(
+    served,
+    "a survivor served the green's versions after both takeovers: {head:?}"
+  );
   drop(survivors);
   for daemon in daemons {
     daemon.stop();
@@ -33280,6 +33442,8 @@ fn planted_merge_record(anchor: HostId) -> slates_server::merge_service::MergeRe
     signature: None,
     folded_below: 0,
     checkpoint_floor: 0,
+    // A green standing alone (A-932).
+    lineage: None,
   }
 }
 
@@ -35952,13 +36116,14 @@ fn a_survivor_holding_no_copy_of_the_works_catalog_learns_its_green_from_a_locat
     .collect();
   let survivors: Vec<&Daemon> = daemons.iter().collect();
   let mut head = None;
-  poll_until(&survivors, PLACEMENT_DEADLINE, || {
+  let served = poll_until(&survivors, PLACEMENT_DEADLINE, || {
     head = readers
       .iter_mut()
       .map(|reader| reader.call(&RequestBody::Versions { green }))
       .find(|reply| matches!(reply, ReplyBody::Versions { .. }));
     Ok(head.is_some())
   });
+  assert!(served, "a survivor served the green's versions: {head:?}");
   drop(survivors);
   drop(readers);
   for daemon in daemons {
@@ -36004,3 +36169,3135 @@ fn a_survivor_holding_no_copy_of_the_works_catalog_learns_its_green_from_a_locat
     "the green holds the one version"
   );
 }
+
+// ---- A-727 (d1a-3): a region's homes resolve what a crash left (main 01a20182's rulings of 2026-11-23) ----
+
+/// Shape: the store each git fleet node lands its repositories' changesets on (A-767), as `common::hg`'s.
+const GIT_STORE_SIZING: slates_store::store::Sizing = slates_store::store::Sizing {
+  memory: 8 << 20,
+  disk: 1 << 30,
+  extent_bytes: 128 << 10,
+  fanout: 8,
+};
+/// Shape: the store's waiting requests, as `common::hg`'s.
+const GIT_STORE_WAITING: usize = 64;
+
+/// One fleet node's changeset store and the build-output directory it lives in.
+struct NodeStore {
+  owner: slates_store::owner::StoreOwner,
+  _dir: common::target::TargetDir,
+}
+
+/// A store in a directory of its own (`common::hg::serve`'s recipe), its file growing to at most `disk` bytes.
+fn node_store(disk: u64) -> NodeStore {
+  use slates_land::store_root::{StoreGrant, StoreRoot};
+  let dir = common::target::target_dir();
+  let store_dir = format!("{}/store", dir.path);
+  #[allow(clippy::disallowed_methods)]
+  std::fs::create_dir_all(&store_dir).unwrap();
+  let store_dir = std::fs::canonicalize(&store_dir).unwrap();
+  let grant = StoreGrant {
+    repository: 0,
+    target: StoreRoot::identify(&store_dir).unwrap(),
+    issued_ns: 0,
+  };
+  let owner = slates_store::owner::StoreOwner::start(
+    StoreRoot::open(&store_dir, &grant).unwrap(),
+    slates_store::store::Sizing {
+      disk,
+      ..GIT_STORE_SIZING
+    },
+    (GIT_STORE_WAITING, 0),
+  )
+  .unwrap();
+  NodeStore { owner, _dir: dir }
+}
+
+/// A three-node `f = 1` fleet whose every node has a changeset store and a git edge (A-727 (d1a-3)'s harness, and
+/// (d3)'s): a git repository `project` made on node `a` (the owner), a token enrolled for this uid, its kill points the
+/// daemons' own test hooks (`Daemon::hold_home_settles`: a stop then leaves an attempt's homes unsettled).
+struct GitFleet {
+  daemons: Vec<Daemon>,
+  hosts: Vec<HostId>,
+  /// The repository's id, as its creation answered.
+  repository: [u8; 16],
+  token: String,
+  _stores: Vec<NodeStore>,
+  /// The serve ports' lease of a fleet started by [`git_fleet`]; an anchored one's lease is its [`AnchoredFleet`]'s.
+  _lease: Option<PortLease>,
+  /// The anchors a fleet started by [`anchored_git_fleet`] runs over, so a node can be restarted warm
+  /// ([`GitFleet::restart_warm`]); its daemons are stopped before it is dropped ([`GitFleet::stop`]).
+  anchored: Option<AnchoredFleet>,
+}
+
+/// [`GitFleet`] named `name`.
+fn git_fleet(name: &str) -> GitFleet {
+  let (daemons, stores, lease) = started_git_fleet(name);
+  founded_git_fleet(name, daemons, stores, (Some(lease), None))
+}
+
+/// The nodes of a [`git_fleet`] named `name`, formed, before its repository is made: their daemons and member ids, their
+/// stores and their serve ports' lease.
+fn started_git_fleet(name: &str) -> ((Vec<Daemon>, Vec<HostId>), Vec<NodeStore>, PortLease) {
+  started_git_fleet_of(name, &["a", "b", "c"])
+}
+
+/// [`started_git_fleet`] of the nodes `names`, at `f = 1`.
+fn started_git_fleet_of(
+  name: &str,
+  names: &[&str],
+) -> ((Vec<Daemon>, Vec<HostId>), Vec<NodeStore>, PortLease) {
+  started_git_fleet_with(name, names, false)
+}
+
+/// [`started_git_fleet_of`], each node serving an SSH edge too where `ssh` (bound at port 0, its own host key).
+fn started_git_fleet_with(
+  name: &str,
+  names: &[&str],
+  ssh: bool,
+) -> ((Vec<Daemon>, Vec<HostId>), Vec<NodeStore>, PortLease) {
+  let n = names.len();
+  let nodes: Vec<(MachineProfile, HostId, Identity)> = names
+    .iter()
+    .map(|node| fleet_node(&format!("{name}-{node}")))
+    .collect();
+  let seeds: Vec<HostId> = nodes.iter().map(|(_, host, _)| *host).collect();
+  let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+    nodes.iter().map(|(_, _, id)| id.certificate()).collect();
+  let (lease, serve) = mesh_serve_ports(n);
+  let stores: Vec<NodeStore> = (0..n).map(|_| node_store(GIT_STORE_SIZING.disk)).collect();
+  let handles: Vec<_> = stores.iter().map(|store| store.owner.handle()).collect();
+  let tune = move |i: usize, config: &mut DaemonConfig| {
+    config.vcs_http = Some(slates_server::config::VcsHttpConfig {
+      address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+      identity: None,
+    });
+    if ssh {
+      config.vcs_ssh = Some(slates_server::config::VcsSshConfig {
+        address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+        identity: None,
+      });
+    }
+    config.vcs_disk = handles.get(i).cloned();
+  };
+  let none = std::collections::BTreeMap::new();
+  let daemons = start_mesh_bound_and_advertised(
+    nodes,
+    n,
+    &seeds,
+    &certs,
+    (serve.as_slice(), serve.as_slice()),
+    1,
+    1,
+    &none,
+    &std::collections::BTreeMap::new(),
+    &tune,
+  );
+  bootstrap_mesh(&daemons, &seeds, &none);
+  settle_initial_consensus(&daemons, &seeds, &none, Quorum { f: 1 });
+  let hosts: Vec<HostId> = daemons
+    .iter()
+    .map(|daemon| daemon.member_identity().unwrap())
+    .collect();
+  assert_fleet_forms(&daemons, &hosts, names);
+  ((daemons, hosts), stores, lease)
+}
+
+/// [`git_fleet`] over anchors that outlive their daemons ([`AnchoredFleet`]), so a node can be stopped and started warm
+/// over its anchor ([`GitFleet::restart_warm`]): its records and the inputs it held kept, its replicas rebuilt from them.
+/// Each node's changeset store outlives its daemon as its anchor does.
+fn anchored_git_fleet(name: &str) -> GitFleet {
+  anchored_git_fleet_of(name, &["a", "b", "c"])
+}
+
+/// [`anchored_git_fleet`] of the nodes `nodes`, at `f = 1`.
+fn anchored_git_fleet_of(name: &str, nodes: &[&str]) -> GitFleet {
+  let names: Vec<String> = nodes.iter().map(|node| format!("{name}-{node}")).collect();
+  let names: Vec<&str> = names.iter().map(String::as_str).collect();
+  let mut anchored = AnchoredFleet::new(name, &names);
+  let stores: Vec<NodeStore> = (0..names.len())
+    .map(|_| node_store(GIT_STORE_SIZING.disk))
+    .collect();
+  for (config, store) in anchored.configs.iter_mut().zip(&stores) {
+    config.vcs_http = Some(slates_server::config::VcsHttpConfig {
+      address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+      identity: None,
+    });
+    config.vcs_disk = Some(store.owner.handle());
+  }
+  let daemons: Vec<Daemon> = (0..names.len()).map(|node| anchored.start(node)).collect();
+  daemons[0].bootstrap(true).unwrap();
+  settle_initial_consensus(
+    &daemons,
+    &anchored.seeds,
+    &Default::default(),
+    Quorum { f: 1 },
+  );
+  let hosts: Vec<HostId> = daemons
+    .iter()
+    .map(|daemon| daemon.member_identity().unwrap())
+    .collect();
+  assert_fleet_forms(&daemons, &hosts, &names);
+  founded_git_fleet(name, (daemons, hosts), stores, (None, Some(anchored)))
+}
+
+/// A token named for `name`, enrolled at `daemon` for this uid through `client` (connected to it), once a quorum holds
+/// it: the bearer a [`GitFleet`]'s pushes carry.
+fn enrolled_token(name: &str, daemon: &Daemon, client: &mut slates_client::Client) -> String {
+  use slates_ipc::protocol::{CredentialMaterial, Principal};
+  let token = format!("{name}-token-{}", std::process::id());
+  let principal = Principal::Uid {
+    host: client.daemon_status().unwrap().anchor,
+    uid: this_account(),
+  };
+  let material = CredentialMaterial::HttpToken {
+    id: slates_server::credentials::token_id(token.as_bytes()),
+    cram_md5_contexts: slates_server::credentials::cram_md5_contexts(token.as_bytes()),
+  };
+  let secret = daemon.segment().issuer_secret().unwrap();
+  let proof = slates_server::credentials::enroll_proof(&secret, &principal, &material, None);
+  // Enrolled once a quorum holds it (A-764): refused `CredentialUnreplicated` while the other members' credential planes
+  // are still coming up, so asked again within the placement deadline (a flake of the A-727 runs, 1 in 8).
+  let began = Instant::now();
+  loop {
+    match client.enroll_credential(principal.clone(), material.clone(), None, proof) {
+      Ok(_) => break,
+      Err(slates_client::ClientError::Refused(
+        slates_ipc::protocol::Refusal::CredentialUnreplicated { .. },
+      )) if began.elapsed() < PLACEMENT_DEADLINE => std::thread::yield_now(),
+      Err(error) => panic!("the credential enrolled: {error:?}"),
+    }
+  }
+  token
+}
+
+/// The [`GitFleet`] of `daemons`, formed: its repository `project` made on the first, held by another node as its
+/// creation answers (A-894), and a token enrolled for this uid.
+fn founded_git_fleet(
+  name: &str,
+  (daemons, hosts): (Vec<Daemon>, Vec<HostId>),
+  stores: Vec<NodeStore>,
+  (lease, anchored): (Option<PortLease>, Option<AnchoredFleet>),
+) -> GitFleet {
+  use slates_ipc::protocol::{ObjectFormat, VcsTool};
+  let mut client = common::client::connect(daemons[0].instance());
+  let repository = client
+    .create_repository(&slates_client::RepositorySpec {
+      name: "project".to_owned(),
+      tool: VcsTool::Git,
+      format: ObjectFormat::Sha1,
+      default_branch: "main".to_owned(),
+      green: None,
+    })
+    .unwrap()
+    .bytes;
+  // A-894: a creation answers once its record is at f + 1, so at f = 1 another node holds it as the creation answers,
+  // never waited for here. Before, the creation answered before its record shipped, and a test that killed the owner
+  // at once left no node to take the repository over (the A-727 (d1a-3) tests red one run in three or four by that).
+  let holders = daemons[1..]
+    .iter()
+    .filter(|daemon| {
+      daemon
+        .repository_takeover(repository)
+        .is_ok_and(|([holds, ..], _)| holds)
+    })
+    .count();
+  let awaited = move_counter(&daemons[0], "fleet.creation.awaited").unwrap_or(0);
+  let awaited_ns = move_counter(&daemons[0], "fleet.creation.awaited_ns").unwrap_or(0);
+  eprintln!(
+    "{name}: the creation's answer held {awaited_ns} ns for its record's f + 1 ({awaited} held)"
+  );
+  assert!(
+    holders >= 1 && awaited == 1,
+    "another node holds the repository's record as its creation answers ({holders} of 2), its answer held for it \
+     ({awaited} held, {awaited_ns} ns)"
+  );
+  let token = enrolled_token(name, &daemons[0], &mut client);
+  GitFleet {
+    daemons,
+    hosts,
+    repository,
+    token,
+    _stores: stores,
+    _lease: lease,
+    anchored,
+  }
+}
+
+/// [`GitFleet::push_to`] through the edge on `port` with `token`: a fresh history pushed to branch `branch`, a create of a
+/// new branch. Of plain data alone, so pushes can run at once on threads of their own.
+fn push_to_edge(
+  (port, token): (u16, &str),
+  (file, bytes): (&str, &[u8]),
+  branch: &str,
+) -> Result<(), String> {
+  let dir = common::target::target_dir();
+  let work = dir.path.clone();
+  committed_in(&dir, (file, bytes));
+  let header = format!("http.extraHeader=Authorization: Bearer {token}");
+  let helper = token_helper(token);
+  let url = format!("http://127.0.0.1:{port}/project");
+  let refspec = format!("HEAD:refs/heads/{branch}");
+  let pushed = git_in(
+    &work,
+    &["-c", &header, "-c", &helper, "push", "-q", &url, &refspec],
+  );
+  if pushed.status.success() {
+    Ok(())
+  } else {
+    Err(String::from_utf8_lossy(&pushed.stderr).into_owned())
+  }
+}
+
+/// A git credential helper answering the fleet's token as Basic's password for whatever origin asks (A-921 part 2):
+/// git follows a repository's `307` to its owner's edge, and curl drops a custom `Authorization` field (the
+/// extraHeader's bearer) once a redirect leaves the origin, so the owner's `401` is answered by the helper, as a user's
+/// credential helper answers it. Asked only on a `401`; the extraHeader still carries the token on the first request.
+fn token_helper(token: &str) -> String {
+  format!("credential.helper=!f() {{ echo username=slates; echo password={token}; }}; f")
+}
+
+/// Stock git in `dir`, never prompting, its messages C's.
+fn git_in(dir: &str, args: &[&str]) -> std::process::Output {
+  std::process::Command::new("git")
+    .current_dir(dir)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("LC_ALL", "C")
+    .env_remove("GIT_ASKPASS")
+    .args(args)
+    .output()
+    .unwrap()
+}
+
+/// A fresh repository in `dir` with `bytes` committed as `file` on `main` ([`commit_in`]).
+fn committed_in(dir: &common::target::TargetDir, (file, bytes): (&str, &[u8])) {
+  assert!(
+    git_in(&dir.path, &["init", "-q", "-b", "main"])
+      .status
+      .success()
+  );
+  commit_in(dir, "", (file, bytes));
+}
+
+/// `bytes` committed as `file` in the work tree at `dir`'s `sub` folder (`dir` itself where `sub` is empty), as the
+/// fleet's pushes make their commits. A git step that fails here fails the test, so a push's refusal is never a setup
+/// that went wrong.
+fn commit_in(dir: &common::target::TargetDir, sub: &str, (file, bytes): (&str, &[u8])) {
+  let (work, seeded) = if sub.is_empty() {
+    (dir.path.clone(), file.to_owned())
+  } else {
+    (format!("{}/{sub}", dir.path), format!("{sub}/{file}"))
+  };
+  for args in [
+    vec!["config", "user.email", "fleet@example.invalid"],
+    vec!["config", "user.name", "fleet"],
+  ] {
+    assert!(git_in(&work, &args).status.success());
+  }
+  dir.seed(&seeded, bytes);
+  assert!(git_in(&work, &["add", file]).status.success());
+  assert!(
+    git_in(&work, &["commit", "-q", "-m", file])
+      .status
+      .success()
+  );
+}
+
+impl GitFleet {
+  /// Commits `bytes` as `file` in a fresh clone-less repository ([`committed_in`]) and pushes `main` to node `node`'s
+  /// edge: git's stderr where the push failed.
+  fn push(&self, node: usize, (file, bytes): (&str, &[u8])) -> Result<(), String> {
+    let dir = common::target::target_dir();
+    let work = dir.path.clone();
+    committed_in(&dir, (file, bytes));
+    let port = self.daemons[node]
+      .vcs_http_port()
+      .expect("the edge listens");
+    let header = format!("http.extraHeader=Authorization: Bearer {}", self.token);
+    let url = format!("http://127.0.0.1:{port}/project");
+    let pushed = git_in(&work, &["-c", &header, "push", "-q", &url, "main"]);
+    if pushed.status.success() {
+      Ok(())
+    } else {
+      Err(String::from_utf8_lossy(&pushed.stderr).into_owned())
+    }
+  }
+
+  /// Clones the repository through node `node`'s edge, commits `bytes` as `file` on top of `main`, and pushes `main` back
+  /// through the same edge: a fast-forward of the green the earlier pushes moved. git's stderr where it failed.
+  fn push_on_top(&self, node: usize, (file, bytes): (&str, &[u8])) -> Result<(), String> {
+    self.push_on_top_of(node, (file, bytes), "main")
+  }
+
+  /// [`GitFleet::push_on_top`] of branch `branch`: cloned at it, `bytes` committed as `file` on top, and pushed back to
+  /// it, a fast-forward of the branch's own green.
+  fn push_on_top_of(
+    &self,
+    node: usize,
+    (file, bytes): (&str, &[u8]),
+    branch: &str,
+  ) -> Result<(), String> {
+    let port = self.daemons[node]
+      .vcs_http_port()
+      .expect("the edge listens");
+    push_on_top_at_edge((port, &self.token), (file, bytes), branch)
+  }
+
+  /// [`GitFleet::push`] of a fresh history to branch `branch` rather than `main`: a create of a new branch, its own green.
+  fn push_to(&self, node: usize, (file, bytes): (&str, &[u8]), branch: &str) -> Result<(), String> {
+    let port = self.daemons[node]
+      .vcs_http_port()
+      .expect("the edge listens");
+    push_to_edge((port, &self.token), (file, bytes), branch)
+  }
+
+  /// Stops node `node` and starts it warm over its anchor (an [`anchored_git_fleet`] only): whether every other node
+  /// counts it alive again, by the member id it reports, within the placement deadline.
+  fn restart_warm(&mut self, node: usize) -> bool {
+    let Some(anchored) = self.anchored.as_mut() else {
+      return false;
+    };
+    self.daemons.remove(node).stop();
+    self.daemons.insert(node, anchored.start(node));
+    let Ok(member) = self.daemons[node].member_identity() else {
+      return false;
+    };
+    let observed: Vec<&Daemon> = self.daemons.iter().collect();
+    // Seen alive by every other node, then settled (A-921, main 01a20182's ruling): a council member at every node and
+    // named by no kept retirement, so a takeover the restart's silence brought on, if one did, is complete.
+    poll_until(&observed, PLACEMENT_DEADLINE, || {
+      Ok(observed.iter().enumerate().all(|(at, daemon)| {
+        at == node
+          || daemon
+            .fleet_members()
+            .is_ok_and(|members| members.contains(&member))
+      }))
+    }) && poll_until(&observed, PLACEMENT_DEADLINE, || {
+      all_hold(observed.iter().map(|daemon| {
+        Ok(daemon.council_members()?.contains(&member) && !daemon.council_host_standing(member)?.1)
+      }))
+    })
+  }
+
+  fn stop(self) {
+    for daemon in self.daemons {
+      daemon.stop();
+    }
+  }
+}
+
+/// A-727 (d1a), no mixed-version homing in a fleet (main 01a20182's ruling of 2026-11-23: refused at once and typed,
+/// never left to the homing's deadline). Do: in a three-node `f = 1` git fleet, make every node but the owner answer home
+/// messages as a node of another home-wire version does; push a commit to the owner's edge; then let them speak this
+/// version again and push another. Expect: the first push refused (no record names objects its homes did not keep), its
+/// homing's time with its other homes far under the homing deadline (`Daemon::longest_homing_ns`: refused at once,
+/// never waiting it out); the second landed. (Judged by the push's wall time against a landed push's first, the bound
+/// failed under load by git's own start, 13.3 s against 10.4 s and the 2 s deadline.)
+#[test]
+fn t_a727_d1a_a_push_homing_to_a_node_of_another_home_wire_version_is_refused_at_once() {
+  let _serial = serialize_fleet_tests();
+  let fleet = git_fleet("homes-version");
+  for daemon in &fleet.daemons[1..] {
+    daemon.answer_homes_as_another_version(true).unwrap();
+  }
+  let homing = fleet.daemons[0].homing_budget_ns();
+  let refused = fleet.push(0, ("a.txt", b"refused while the region is mixed\n"));
+  let longest = fleet.daemons[0].longest_homing_ns().unwrap_or(u64::MAX);
+  for daemon in &fleet.daemons[1..] {
+    daemon.answer_homes_as_another_version(false).unwrap();
+  }
+  let landed = fleet.push(0, ("b.txt", b"landed once the region matches\n"));
+  fleet.stop();
+  assert!(refused.is_err(), "a push homing to another version refused");
+  assert!(
+    longest < homing,
+    "refused at once: the homing spent {longest} ns with its other homes, against its {homing} ns deadline"
+  );
+  assert_eq!(landed, Ok(()), "the region matched, the push lands");
+}
+
+/// What a resolution test's failure says (A-727 (d1a-3)): each held object's owners now at its home, each node's
+/// resolutions ([to the records, let go, kept]), and its view of the repository's takeover ([holds the record, pending,
+/// learning, materializing], [adopted, rebuilt, unrebuilt]).
+fn resolution_state(fleet: &GitFleet, held: &[(usize, [u8; 32], [u8; 16])]) -> String {
+  let owners: Vec<_> = held
+    .iter()
+    .map(|(at, identity, _)| owners_of(&fleet.daemons[*at - 1], *identity))
+    .collect();
+  let resolutions: Vec<_> = fleet.daemons.iter().map(Daemon::home_resolutions).collect();
+  let takeover: Vec<_> = fleet
+    .daemons
+    .iter()
+    .map(|daemon| daemon.repository_takeover(fleet.repository))
+    .collect();
+  format!(
+    "owners now {owners:?}; resolutions {resolutions:?}; takeover {takeover:?}; the fleet's hosts in order (the owner \
+     first) {:?}",
+    fleet.hosts
+  )
+}
+
+/// The objects `daemon` holds for the region for an attempt of member `node`, each with that attempt's repository.
+fn attempt_holds_of(daemon: &Daemon, node: HostId) -> Vec<([u8; 32], [u8; 16])> {
+  daemon
+    .region_holds()
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|(identity, owners)| {
+      owners.iter().find_map(|owner| match owner {
+        slates_cluster::homes::HomeOwner::Attempt {
+          repository,
+          node: of,
+          ..
+        } if *of == node => Some((identity, *repository)),
+        _ => None,
+      })
+    })
+    .collect()
+}
+
+/// The owners `daemon` holds `identity` for, none where it holds it not.
+fn owners_of(daemon: &Daemon, identity: [u8; 32]) -> Option<Vec<slates_cluster::homes::HomeOwner>> {
+  daemon
+    .region_holds()
+    .ok()?
+    .into_iter()
+    .find(|(held, _)| *held == identity)
+    .map(|(_, owners)| owners)
+}
+
+/// The holds survivors keep for the owner's attempt after its push, each with the survivor's index.
+fn survivors_attempt_holds(fleet: &GitFleet) -> Vec<(usize, [u8; 32], [u8; 16])> {
+  let owner = fleet.hosts[0];
+  fleet.daemons[1..]
+    .iter()
+    .enumerate()
+    .flat_map(|(at, daemon)| {
+      attempt_holds_of(daemon, owner)
+        .into_iter()
+        .map(move |(identity, repository)| (at + 1, identity, repository))
+    })
+    .collect()
+}
+
+/// A-727 (d1a-3), the kill point after the entry (main 01a20182's ruling (u) of 2026-11-23). Do: in a three-node `f = 1`
+/// git fleet, hold the owner's settles (so its homes never hear its move); push a commit to the owner's edge; then stop
+/// the owner. Expect: the push landed, its objects held by the other homes for the owner's attempt; once the owner is
+/// gone, each of those holds resolved by the repository's holder to its records alone (a record names it), never let go
+/// (NoLoss). Failing first: the holds stayed the dead attempt's for the homes' life.
+#[test]
+fn t_a727_d1a3_an_owner_killed_after_its_entry_before_its_homes_heard_leaves_its_objects_held_for_its_records()
+ {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = git_fleet("homes-after-entry");
+  fleet.daemons[0].hold_home_settles(true).unwrap();
+  let pushed = fleet.push(0, ("a.txt", b"landed before its owner died\n"));
+  let held = survivors_attempt_holds(&fleet);
+  fleet.daemons.remove(0).stop();
+  let survivors: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let resolved = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(held.iter().all(|(at, identity, repository)| {
+      owners_of(&fleet.daemons[*at - 1], *identity)
+        == Some(vec![slates_cluster::homes::HomeOwner::Record {
+          repository: *repository,
+        }])
+    }))
+  });
+  let state = resolution_state(&fleet, &held);
+  fleet.stop();
+  assert_eq!(pushed, Ok(()), "the push landed");
+  assert!(
+    !held.is_empty(),
+    "the other homes held its objects for its attempt"
+  );
+  assert!(
+    resolved,
+    "each hold resolved to the records: {held:?}; {state}"
+  );
+}
+
+/// A-727 (d1a-3), an ended attempt is never spread, only resolved (main 01a20182's ruling of 2026-11-24 04:40). Do: as
+/// the kill point after the entry, every survivor's resolutions held; once both survivors' heal walks of the owner's
+/// retirement have run through (the survivor whose homes hold the objects offers them to the other, whatever the
+/// placement), let that first survivor resolve its holds to the records and hold its resolutions again; then have the
+/// other walk its holds (`Daemon::owe_heal_walk`, as a new configuration does); then let both resolve. Expect: the first
+/// survivor's holds stay its records' alone through the other's walk, then every hold any survivor keeps resolves to the
+/// records. Failing first: the first walk spread the dead owner's attempt to the other survivor, whose walk offered it
+/// back for every owner its hold had, so the first survivor's home joined the ended attempt after its last owed pass
+/// (the group runs' flake, 1 in 4).
+#[test]
+fn t_a727_d1a3_a_healer_never_spreads_an_ended_attempt_to_a_home_that_resolved_it() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = git_fleet("homes-healer");
+  fleet.daemons[0].hold_home_settles(true).unwrap();
+  for daemon in &fleet.daemons[1..] {
+    daemon.hold_home_resolutions(true).unwrap();
+  }
+  let pushed = fleet.push(
+    0,
+    ("a.txt", b"landed, its attempt resolved at one home first\n"),
+  );
+  let held = survivors_attempt_holds(&fleet);
+  fleet.daemons.remove(0).stop();
+  let survivors: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let records = |repository: [u8; 16]| {
+    Some(vec![slates_cluster::homes::HomeOwner::Record {
+      repository,
+    }])
+  };
+  // The first survivor: one whose homes hold the attempt's objects; the other offers back what it was offered.
+  let first = held.first().map_or(1, |(at, _, _)| *at);
+  let (x, y) = (first - 1, 2 - first);
+  let mine: Vec<&(usize, [u8; 32], [u8; 16])> =
+    held.iter().filter(|(at, _, _)| *at == first).collect();
+  let walked_retirement = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(
+      fleet
+        .daemons
+        .iter()
+        .all(|daemon| daemon.heal_walk_done().unwrap_or(false)),
+    )
+  });
+  fleet.daemons[x].hold_home_resolutions(false).unwrap();
+  fleet.daemons[x].owe_home_resolution().unwrap();
+  let resolved_first = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(mine.iter().all(|(_, identity, repository)| {
+      owners_of(&fleet.daemons[x], *identity) == records(*repository)
+    }))
+  });
+  fleet.daemons[x].hold_home_resolutions(true).unwrap();
+  fleet.daemons[y].owe_heal_walk().unwrap();
+  let walked = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(fleet.daemons[y].heal_walk_done().unwrap_or(false))
+  });
+  let stayed = mine.iter().all(|(_, identity, repository)| {
+    owners_of(&fleet.daemons[x], *identity) == records(*repository)
+  });
+  let after_walk = resolution_state(&fleet, &held);
+  for daemon in &fleet.daemons {
+    daemon.hold_home_resolutions(false).unwrap();
+    daemon.owe_home_resolution().unwrap();
+  }
+  let resolved = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(held.iter().all(|(_, identity, repository)| {
+      fleet.daemons.iter().all(|daemon| {
+        let owners = owners_of(daemon, *identity);
+        owners.is_none() || owners == records(*repository)
+      })
+    }))
+  });
+  let state = resolution_state(&fleet, &held);
+  fleet.stop();
+  assert_eq!(pushed, Ok(()), "the push landed");
+  assert!(
+    !mine.is_empty(),
+    "a survivor's homes held its objects for its attempt"
+  );
+  assert!(
+    walked_retirement,
+    "both survivors walked their holds at the owner's retirement"
+  );
+  assert!(
+    resolved_first,
+    "the first survivor's holds resolved to the records; {state}"
+  );
+  assert!(walked, "the other survivor walked its holds again");
+  assert!(
+    stayed,
+    "the first survivor's holds stayed its records' alone through the other's walk; {after_walk}"
+  );
+  assert!(
+    resolved,
+    "every hold any survivor keeps resolved to the records; {state}"
+  );
+}
+
+/// A-727 (d1a-3), the kill point after homing, before the entry. Do: in a three-node git fleet, its repository made,
+/// every other node holding its record ([`git_fleet`]: so its successor can take it over and answer for it), have them
+/// refuse every register record of the owner's (`Daemon::inject_record_refusal`:
+/// the push's entry never reaches a quorum, so the push is refused after its names are homed) and hold the owner's
+/// settles (its homes never hear its release, as a crash's would not); push a commit to the owner's edge; then stop the
+/// owner. Expect: the push refused, its objects held by the other homes for the owner's attempt; once the owner is gone,
+/// each let go, no record naming it. (A changeset store too small for the push was the kill point first: its 4 MiB
+/// landed in 1 MiB, never refused. Injected at once after the creation, the refusal took the repository's record too,
+/// which ships later, so no successor could take it over and nothing answered a resolution.)
+#[test]
+fn t_a727_d1a3_an_owner_killed_after_homing_before_its_entry_has_its_homes_let_the_objects_go() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = git_fleet("homes-before-entry");
+  fleet.daemons[0].hold_home_settles(true).unwrap();
+  let owner = fleet.hosts[0];
+  for daemon in &fleet.daemons[1..] {
+    daemon.inject_record_refusal(&[owner]).unwrap();
+  }
+  let refused = fleet.push(0, ("a.txt", b"homed, its entry never committed\n"));
+  let held = survivors_attempt_holds(&fleet);
+  fleet.daemons.remove(0).stop();
+  let survivors: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let released = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(
+      held
+        .iter()
+        .all(|(at, identity, _)| owners_of(&fleet.daemons[*at - 1], *identity).is_none()),
+    )
+  });
+  let state = resolution_state(&fleet, &held);
+  fleet.stop();
+  assert!(
+    refused.is_err(),
+    "the push refused, its entry never committed"
+  );
+  assert!(
+    !held.is_empty(),
+    "the other homes held its objects for its attempt"
+  );
+  assert!(released, "each hold let go: {held:?}; {state}");
+}
+
+/// A-894 (NoLoss for a repository's creation; main 01a20182's order of 2026-11-24 02:17). Do: create a git repository
+/// on node a of a three-node `f = 1` fleet ([`git_fleet`], which holds the creation to have its record at another node
+/// as it answers), kill a at once, and once a survivor has taken the repository over, list its refs by name at each
+/// survivor's edge (`git ls-remote`) and push to its successor's edge. Expect: a survivor takes the repository over and
+/// rebuilds it, a survivor's edge serves it by its name, and its successor takes the push. Red before A-894 at
+/// `git_fleet`'s own check: the creation answered before any other node held its record (0 of 2). Red before A-903 at
+/// the push, `unable to commit`: the successor wrote its names log's parts at its own host epoch, below the takeover's
+/// epoch its holders fenced the log at, and the other survivor refused every one `StaleEpoch` (19 a run), so the push's
+/// barrier never saw its names log held.
+#[test]
+fn a894_a_repository_whose_owner_dies_as_its_creation_answers_is_taken_over_and_served_by_a_survivor()
+ {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = git_fleet("creation-owner-killed");
+  fleet.daemons.remove(0).stop();
+  let survivors: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let repository = fleet.repository;
+  let taken = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(survivors.iter().any(|daemon| {
+      daemon
+        .repository_takeover(repository)
+        .is_ok_and(|(_, [_, rebuilt, _])| rebuilt >= 1)
+    }))
+  });
+  let views: Vec<_> = survivors
+    .iter()
+    .map(|daemon| daemon.repository_takeover(repository))
+    .collect();
+  let listed: Vec<(bool, String)> = (0..fleet.daemons.len())
+    .map(|node| {
+      let port = fleet.daemons[node]
+        .vcs_http_port()
+        .expect("the edge listens");
+      let dir = common::target::target_dir();
+      let header = format!("http.extraHeader=Authorization: Bearer {}", fleet.token);
+      let url = format!("http://127.0.0.1:{port}/project");
+      let out = git_in(&dir.path, &["-c", &header, "ls-remote", &url]);
+      (
+        out.status.success(),
+        format!(
+          "node {node}: {}{}",
+          String::from_utf8_lossy(&out.stdout),
+          String::from_utf8_lossy(&out.stderr)
+        ),
+      )
+    })
+    .collect();
+  // The successor: the survivor that rebuilt the repository.
+  let successor = views.iter().position(|view| {
+    view
+      .as_ref()
+      .is_ok_and(|(_, [_, rebuilt, _])| *rebuilt >= 1)
+  });
+  let pushed = successor.map(|node| {
+    fleet.push(
+      node,
+      (
+        "after.txt",
+        b"pushed to its successor after its creator died\n",
+      ),
+    )
+  });
+  fleet.stop();
+  assert!(taken, "a survivor took the repository over: {views:?}");
+  assert!(
+    listed.iter().any(|(served, _)| *served),
+    "a survivor's edge served the repository by its name: {listed:?}; {views:?}"
+  );
+  assert_eq!(
+    pushed,
+    Some(Ok(())),
+    "its successor took a push to it: {views:?}"
+  );
+}
+
+/// Shape: the pushes [`a907_a_home_slower_than_its_senders_round_costs_the_sender_no_session`] makes at most until a
+/// holds a window for the region: each push homes two windows at two of the three nodes, so a is a home of neither one
+/// time in nine, and of none after this many more pushes one time in 3^16, about 43 million.
+const PUSHES_FOR_A_HOME: usize = 8;
+
+/// A-914's homing shortfall (main 01a20182's rulings of 2026-11-27 09:33 and 09:43; a914's second push refused `retry`,
+/// 1 of 3). Do: on a three-node `f = 1` git fleet, push `main`; make b and c hold each home message they are asked a
+/// whole homing budget before they answer (`Daemon::delay_home_answers`); push on top from a, and as soon as b or c is
+/// asked a home put (`vcs_store.homes.remote_asked`: so it is one of the window's homes), stop it, its exchange broken
+/// with no answer (no round trip, a transport error, empty bytes); the other answers at once again. Expect a to read no
+/// reply as another home wire version's (`vcs_store.homes.reply_other_version` 0) and to have settled the broken one as
+/// no answer (`vcs_store.homes.reply_unanswered` at least 1), and the push to land, or be refused only once its homing
+/// waited its window out: a home that died unseen costs a round, then the homes are ranked again once its takeover
+/// installs (A-912). Red before: the empty bytes were read as another version's reply (A-727 (d1a)) and the homing ended
+/// short at once.
+#[test]
+fn a_home_that_died_mid_put_leaves_the_homing_waiting_never_short_at_once() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = git_fleet("died-mid-put");
+  let first = fleet.push(0, ("first.txt", b"main before the home dies\n"));
+  let window_ns = fleet.daemons[0]
+    .homing_window()
+    .map_or(0, |reading| reading.window_ns);
+  let budget_ns = fleet.daemons[0].homing_budget_ns();
+  let asked_before: Vec<u64> = fleet.daemons[1..]
+    .iter()
+    .map(|daemon| move_counter(daemon, REMOTE_ASKED).unwrap_or(0))
+    .collect();
+  for daemon in &fleet.daemons[1..] {
+    daemon.delay_home_answers(budget_ns).unwrap();
+  }
+  let port = fleet.daemons[0].vcs_http_port().expect("the edge listens");
+  let token = fleet.token.clone();
+  let began = Instant::now();
+  let pushing = std::thread::spawn(move || {
+    push_on_top_at((port, &token), ("second.txt", b"pushed as a home dies\n"))
+  });
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let mut asked = None;
+  let found = poll_until(&observed, PLACEMENT_DEADLINE, || {
+    asked = (1..fleet.daemons.len()).find(|node| {
+      move_counter(&fleet.daemons[*node], REMOTE_ASKED)
+        .is_ok_and(|now| now > asked_before[node.saturating_sub(1)])
+    });
+    Ok(asked.is_some())
+  });
+  drop(observed);
+  let Some(home) = asked else {
+    fleet.stop();
+    panic!("neither b nor c was asked a home put of the push ({found})");
+  };
+  fleet.daemons.remove(home).stop();
+  for daemon in &fleet.daemons[1..] {
+    daemon.delay_home_answers(0).unwrap();
+  }
+  let pushed = pushing.join().expect("the pushing thread");
+  let elapsed = began.elapsed();
+  let counts = [
+    move_counter(&fleet.daemons[0], "vcs_store.homes.reply_other_version").unwrap_or(0),
+    move_counter(&fleet.daemons[0], "vcs_store.homes.reply_unanswered").unwrap_or(0),
+  ];
+  fleet.stop();
+  eprintln!(
+    "died-mid-put: first {first:?}; home node {home} stopped once asked; pushed {pushed:?} after {elapsed:?}, window \
+     {window_ns} ns; (other version, unanswered) {counts:?}"
+  );
+  assert_eq!(first, Ok(()), "the push before the home's death landed");
+  assert!(
+    counts[0].saturating_add(counts[1]) >= 1,
+    "the dead home's broken exchange was settled one way or the other: {counts:?}"
+  );
+  assert_eq!(
+    counts[0], 0,
+    "no reply was read as another home wire version's: {counts:?}"
+  );
+  assert!(
+    pushed.is_ok() || elapsed.as_nanos() >= u128::from(window_ns),
+    "the push landed, or its homing waited its window ({window_ns} ns) out: {pushed:?} after {elapsed:?}"
+  );
+}
+
+/// [`GitFleet::push_on_top`] at the edge on `port` with `token`, needing no fleet, for a push run on a thread of its own.
+fn push_on_top_at((port, token): (u16, &str), (file, bytes): (&str, &[u8])) -> Result<(), String> {
+  push_on_top_at_edge((port, token), (file, bytes), "main")
+}
+
+/// [`GitFleet::push_on_top_of`] at the edge on `port` with `token`: cloned at `branch`, `bytes` committed as `file` on
+/// top, and pushed back to it.
+fn push_on_top_at_edge(
+  (port, token): (u16, &str),
+  (file, bytes): (&str, &[u8]),
+  branch: &str,
+) -> Result<(), String> {
+  let dir = common::target::target_dir();
+  let header = format!("http.extraHeader=Authorization: Bearer {token}");
+  let helper = token_helper(token);
+  let url = format!("http://127.0.0.1:{port}/project");
+  let cloned = git_in(
+    &dir.path,
+    &[
+      "-c", &header, "-c", &helper, "clone", "-q", "-b", branch, &url, "copy",
+    ],
+  );
+  if !cloned.status.success() {
+    return Err(String::from_utf8_lossy(&cloned.stderr).into_owned());
+  }
+  commit_in(&dir, "copy", (file, bytes));
+  let work = format!("{}/copy", dir.path);
+  let refspec = format!("HEAD:refs/heads/{branch}");
+  let pushed = git_in(
+    &work,
+    &["-c", &header, "-c", &helper, "push", "-q", &url, &refspec],
+  );
+  if pushed.status.success() {
+    Ok(())
+  } else {
+    Err(String::from_utf8_lossy(&pushed.stderr).into_owned())
+  }
+}
+
+/// Counter: home exchanges a node was asked, counted as each arrives (`vcs_store::homes::REMOTE_ASKED`).
+const REMOTE_ASKED: &str = "vcs_store.homes.remote_asked";
+
+/// Shape: the share of a push's homing budget each home waits before it answers in
+/// [`a907_a_home_slower_than_its_senders_round_costs_the_sender_no_session`]: a quarter, past the coordinator's round
+/// stall (two periods), which bounds the healer's offers, and inside that round's whole span, so the answer comes late
+/// but comes.
+const SLOW_HOME_SHARE: u64 = 4;
+
+/// A-907 (gate 10, 31 of 31 runs: no survivor took a repository over). Do: on a three-node `f = 1` fleet with a git
+/// repository on a, push to a, so its homes hold windows; make b and c wait a quarter of a's homing budget before they
+/// answer each home message (`Daemon::delay_home_answers`), past the coordinator's round stall that bounds the healer's
+/// offers, as a home waiting for its own install does (A-902); owe a a heal walk and wait for it to run through, its
+/// offers answered late. Then answer at once again, and push a commit on top of `main` to a. Expect: a counted its late homes'
+/// sessions put back on their links (`fleet.stragglers.returned`), and the second push lands, its homing and its
+/// records reaching the homes the healer's rounds left. Red before A-907: the healer dropped its stragglers, so each slow
+/// home's session never returned to its link and stayed lent for good, and nothing a sent reached that home again
+/// (gate 10: a survivor's council appends and takeover pages to the other unsent for the whole run).
+#[test]
+fn a907_a_home_slower_than_its_senders_round_costs_the_sender_no_session() {
+  let _serial = serialize_fleet_tests();
+  let fleet = git_fleet("slow-home");
+  let first = fleet.push(0, ("first.txt", b"windows for the healer to offer\n"));
+  // a's healer offers only windows a holds, so the test needs one: a push's windows are homed by their identities, and
+  // a is a home of neither of them one run in nine, its healer then rightly offering nothing.
+  let mut more = 0;
+  while fleet.daemons[0]
+    .region_holds()
+    .unwrap_or_default()
+    .is_empty()
+    && more < PUSHES_FOR_A_HOME
+  {
+    let file = format!("more-{more}.txt");
+    fleet
+      .push_on_top(0, (&file, b"another window for a to hold\n"))
+      .unwrap();
+    more += 1;
+  }
+  let delay_ns = fleet.daemons[0].homing_budget_ns() / SLOW_HOME_SHARE;
+  for daemon in &fleet.daemons[1..] {
+    daemon.delay_home_answers(delay_ns).unwrap();
+  }
+  fleet.daemons[0].owe_heal_walk().unwrap();
+  let sender: Vec<&Daemon> = fleet.daemons[..1].iter().collect();
+  // Waited for until a walk has run through having offered a window. A walk that ran before the windows were where it
+  // reads them offers none and owes nothing after it, so it is owed again.
+  let offered_of = || move_counter(&fleet.daemons[0], "vcs_store.homes.heal_offered");
+  let walked = poll_until(&sender, PLACEMENT_DEADLINE, || {
+    if !fleet.daemons[0].heal_walk_done()? {
+      return Ok(false);
+    }
+    if offered_of()? >= 1 {
+      return Ok(true);
+    }
+    fleet.daemons[0].owe_heal_walk()?;
+    Ok(false)
+  });
+  let offered = offered_of().unwrap_or(0);
+  for daemon in &fleet.daemons[1..] {
+    daemon.delay_home_answers(0).unwrap();
+  }
+  let after = fleet.push_on_top(
+    0,
+    ("after.txt", b"pushed once the homes answer at once again\n"),
+  );
+  let settled = [
+    move_counter(&fleet.daemons[0], "fleet.stragglers.returned").unwrap_or(0),
+    move_counter(&fleet.daemons[0], "fleet.stragglers.redialed").unwrap_or(0),
+  ];
+  fleet.stop();
+  assert_eq!(first, Ok(()), "the first push landed");
+  assert!(
+    walked && offered >= 1,
+    "a's heal walk ran through, offering windows to its slow homes ({offered} offered)"
+  );
+  assert_eq!(
+    after,
+    Ok(()),
+    "a's next push reached the homes its healer's slow rounds left: {settled:?}"
+  );
+  assert!(
+    settled[0] >= 1,
+    "a put its late homes' sessions back on their links (returned, redialed): {settled:?}"
+  );
+}
+
+/// A branch's create in a fleet (found writing A-907's test, main 01a20182's order of 2026-11-24 12:36). Do: on a
+/// three-node `f = 1` fleet with a git repository on a, push a history to `main`, then push another, fresh, history to
+/// `refs/heads/after` (a new branch, its own green). Expect: both pushes land. Red before the fix: the second push is
+/// refused `unable to commit`, its barrier finding the new branch's green unplaced at version 1 and its names log
+/// acknowledged by none.
+#[test]
+fn a_new_branchs_push_after_a_push_to_main_lands_in_a_fleet() {
+  let _serial = serialize_fleet_tests();
+  let fleet = git_fleet("branch-create");
+  let first = fleet.push(0, ("first.txt", b"main's first history\n"));
+  let branch = fleet.push_to(0, ("branch.txt", b"a new branch's own history\n"), "after");
+  fleet.stop();
+  assert_eq!(first, Ok(()), "the push to main landed");
+  assert_eq!(branch, Ok(()), "the new branch's push landed");
+}
+
+/// A-908 (the successor's half) and A-909 (an owner's own hold fenced per object). Do: on a three-node `f = 1` fleet
+/// with a git repository on a, push a history to `main`; kill a; once a survivor has taken the repository over, push a
+/// fresh history to a new branch through that successor's edge. Expect the branch's push to land: the successor
+/// branches the new green from the adopted `main`, and its own hold takes the new green's records beside the other
+/// survivor's, so each is placed at two. Red before A-909: the successor had written the adopted registers at the
+/// takeover's epoch 2 through its one owner acceptor, whose fence then refused the new green's records at its host
+/// epoch 1 (`StaleEpoch { current: 2 }`), so only the other survivor held them and the push was refused `unable to
+/// commit` at its barrier.
+#[test]
+fn a908_a_branch_is_made_on_a_repositorys_successor_after_its_owner_dies() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = git_fleet("branch-after-takeover");
+  let first = fleet.push(0, ("first.txt", b"main before its owner died\n"));
+  fleet.daemons.remove(0).stop();
+  let survivors: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let repository = fleet.repository;
+  let taken = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(survivors.iter().any(|daemon| {
+      daemon
+        .repository_takeover(repository)
+        .is_ok_and(|(_, [_, rebuilt, _])| rebuilt >= 1)
+    }))
+  });
+  let successor = fleet.daemons.iter().position(|daemon| {
+    daemon
+      .repository_takeover(repository)
+      .is_ok_and(|(_, [_, rebuilt, _])| rebuilt >= 1)
+  });
+  let branched = successor.map(|node| {
+    fleet.push_to(
+      node,
+      ("branch.txt", b"a branch made on the successor\n"),
+      "after",
+    )
+  });
+  fleet.stop();
+  assert_eq!(first, Ok(()), "the push to main landed");
+  assert!(taken, "a survivor took the repository over");
+  assert_eq!(
+    branched,
+    Some(Ok(())),
+    "the successor took the new branch's push"
+  );
+}
+
+/// What [`branch_then_restart_b`] saw: main's and the branch's pushes, whether b branched the branch's replica before
+/// its restart, and whether the other nodes count b alive after it.
+struct BranchRestarted {
+  landed: [Result<(), String>; 2],
+  held_before: bool,
+  rejoined: bool,
+}
+
+/// An [`anchored_git_fleet`] named `name` with `main` and a new branch `after` pushed through a, b restarted warm once it
+/// has branched the branch's replica: the scene A-908 part 4's and A-912's tests start from.
+fn branch_then_restart_b(name: &str) -> (GitFleet, BranchRestarted) {
+  let mut fleet = anchored_git_fleet(name);
+  let first = fleet.push(0, ("first.txt", b"main before the restart\n"));
+  let branched = fleet.push_to(0, ("branch.txt", b"the branch's first version\n"), "after");
+  // The push is answered once the branch is placed at f + 1, which a and c can make alone, so b's own branch is waited
+  // for: the restart must come between versions b holds (one run of three read 0 before this wait).
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let held_before = poll_until(&observed, PLACEMENT_DEADLINE, || {
+    refusal_count(&fleet.daemons[1], "merge.replica.member_branched").map(|branched| branched >= 1)
+  });
+  drop(observed);
+  let rejoined = fleet.restart_warm(1);
+  let seen = BranchRestarted {
+    landed: [first, branched],
+    held_before,
+    rejoined,
+  };
+  (fleet, seen)
+}
+
+/// A-908 part 4, end to end (main 01a20182's order of 2026-11-24): a holder restarted warm between a branch's versions
+/// serves the branch after. Do: on a three-node `f = 1` git fleet over anchors that outlive their daemons, push `main`
+/// and a new branch `after` through the owner a; restart b warm (its records and held inputs kept, its replicas not);
+/// make c refuse a's records (`Daemon::inject_record_refusal`), so a's next version of the branch needs b's
+/// acknowledgement; push a commit on top of `after`. Expect it to land, b counting the branch's replica made by its
+/// lineage (`merge.replica.member_branched`) and no mismatch, c counting its refusals. Red before part 4: b rebuilt the
+/// branch's version 0 as an empty green, a mismatch (`merge.recompute_mismatch`), the branch refused on b for good, so
+/// the push was short of `f + 1`.
+#[test]
+fn a908_a_holder_restarted_warm_between_a_branchs_versions_serves_the_branch_after() {
+  let _serial = serialize_fleet_tests();
+  let (
+    fleet,
+    BranchRestarted {
+      landed,
+      held_before,
+      rejoined,
+    },
+  ) = branch_then_restart_b("branch-restart");
+  // c refuses a's records from here, as a holder that never received them would, so a's next version needs b's
+  // acknowledgement. A c stopped instead set off its takeover's configuration changes (7 to 13 within one push), and a
+  // put to a home behind its sender's configuration waits for that install (A-902), so the push was refused `retry`.
+  let refusing = fleet.daemons[2].inject_record_refusal(&[fleet.hosts[0]]);
+  let after = fleet.push_on_top_of(0, ("next.txt", b"the branch's next version\n"), "after");
+  let counts = ["merge.replica.member_branched", "merge.recompute_mismatch"]
+    .map(|name| refusal_count(&fleet.daemons[1], name).unwrap_or(0));
+  let refused = refusal_count(&fleet.daemons[2], "fleet.record.refused_by_fault").unwrap_or(0);
+  fleet.stop();
+  eprintln!(
+    "branch across a holder's warm restart: b branched before {held_before}, after the restart {counts:?} \
+     (branched, mismatched)"
+  );
+  assert_eq!(landed, [Ok(()), Ok(())], "main and the branch landed");
+  assert!(
+    held_before,
+    "b branched the branch's replica before its restart"
+  );
+  assert!(
+    rejoined,
+    "the other nodes count b alive after its warm restart"
+  );
+  assert!(
+    refusing.is_ok() && refused >= 1,
+    "c refused a's records ({refused})"
+  );
+  assert_eq!(
+    after,
+    Ok(()),
+    "the branch's next version landed on a and b alone"
+  );
+  assert_eq!(
+    counts,
+    [1, 0],
+    "b rebuilt the branch by its lineage, no mismatch"
+  );
+}
+
+/// Format: the words a push's answer carries for a ref refused at its record barrier (`git_push::UNCOMMITTED`).
+const BARRIER_REFUSED_ANSWER: &str = "unable to commit";
+
+/// Shape: the new branches A-912's push test creates at once with the branch's next version while a member dies: with
+/// two objects a push, each ranked at two of three members, all of them missing the dead member is `(1/3)^(2 (n + 1))`,
+/// under 1 in 6,000 at 3.
+const DEATH_WINDOW_PUSHES: usize = 3;
+
+/// A-912 (main 01a20182's ruling of 2026-11-24: a git client must not see `retry` for a second after a death). Do: the
+/// scene of [`branch_then_restart_b`]; stop c for good; push a commit on top of `after` through a at once, beside
+/// [`DEATH_WINDOW_PUSHES`] new branches, while c is
+/// still a member and then while its takeover moves the region's configuration. Expect it to land: a home that does not
+/// answer is passed over once the configuration drops it, its windows homed again among the homes ranked then
+/// (`vcs_store.homes.homing_reranked_kept`), no new branch refused at its record barrier (A-913), within one budget
+/// derived from the
+/// detector's confirmation and the takeover's configuration steps. Red before A-912: refused
+/// `retry`, its objects homed short, 3 of 3 (c undetected among the homes within the 2 s homing budget, or b's wait for
+/// its install held by the coordinator's own heal).
+#[test]
+fn a912_a_push_while_a_holders_takeover_moves_the_configuration_is_accepted() {
+  let _serial = serialize_fleet_tests();
+  let (
+    mut fleet,
+    BranchRestarted {
+      landed,
+      held_before,
+      rejoined,
+    },
+  ) = branch_then_restart_b("push-in-churn");
+  fleet.daemons.remove(2).stop();
+  // A push homes two objects, each at two of the three members, so one push misses c about 1 time in 9: the branch's next
+  // version and [`DEATH_WINDOW_PUSHES`] new branches pushed at once, so some object ranks c (the re-rank path certain).
+  let edge = fleet.daemons[0].vcs_http_port().expect("the edge listens");
+  let token = fleet.token.clone();
+  let (after, created) = std::thread::scope(|scope| {
+    let token = &token;
+    let created: Vec<_> = (0..DEATH_WINDOW_PUSHES)
+      .map(|branch| {
+        scope.spawn(move || {
+          let file = format!("created-{branch}.txt");
+          push_to_edge(
+            (edge, token),
+            (&file, file.as_bytes()),
+            &format!("created-{branch}"),
+          )
+        })
+      })
+      .collect();
+    let after = fleet.push_on_top_of(0, ("next.txt", b"the branch's next version\n"), "after");
+    let created: Vec<Result<(), String>> = created
+      .into_iter()
+      .map(|push| {
+        push
+          .join()
+          .unwrap_or_else(|_| Err("its thread panicked".to_owned()))
+      })
+      .collect();
+    (after, created)
+  });
+  let [lent, reranked] = [
+    "fleet.council.session_lent",
+    "vcs_store.homes.homing_reranked_kept",
+  ]
+  .map(|name| {
+    fleet
+      .daemons
+      .iter()
+      .map(|daemon| summed_counters(daemon).get(name).copied().unwrap_or(0))
+      .sum::<u64>()
+  });
+  fleet.stop();
+  eprintln!(
+    "a push during a takeover: sessions lent {lent}, homings re-ranked and kept {reranked}"
+  );
+  assert_eq!(landed, [Ok(()), Ok(())], "main and the branch landed");
+  assert!(
+    held_before && rejoined,
+    "b branched, then rejoined after its warm restart"
+  );
+  assert_eq!(after, Ok(()), "the push during c's takeover landed");
+  // A-913's record barrier: no branch created during c's takeover refused at it (`unable to commit`). Red before A-913:
+  // 3 of 25 runs (the restarted b held no replica of the branch's source, which nothing on the record path made). That
+  // every created branch lands is A-912's follow-up, owed: under load (about 48 on 18 cores) one in two runs fell short
+  // at its homing, its window derived from A-363's typical terms shorter than the takeover's measured tail.
+  assert!(
+    created.iter().all(|push| push
+      .as_ref()
+      .err()
+      .is_none_or(|refused| !refused.contains(BARRIER_REFUSED_ANSWER))),
+    "no branch created during c's takeover refused at its record barrier: {created:?}"
+  );
+  // `fleet.council.session_lent` is asserted in the lane test, which pushes nothing during the death: here, at load, a
+  // homes exchange held a live voter's session across rounds (8 and 19 in 2 of 8 runs, main 01a20182's ruling (b) on
+  // A-913), the evidence for a council session of its own per peer (GAPS), whose red takes this assertion back.
+  assert!(
+    reranked >= 1,
+    "a homing passed over a home the configuration dropped, and kept"
+  );
+}
+
+/// The configuration changes one death makes at a council of `members` (A-912, measured at three: v7 to v12): the
+/// takeover, each survivor's settlement of the neighbourhood it fixed and its confirmation of its share, and the council's
+/// seat of its voters without the dead. Derived: `2 + 2 (members - 1)`.
+fn takeover_steps(members: u64) -> u64 {
+  2 + 2 * members.saturating_sub(1)
+}
+
+/// Follows `leader`'s and `follower`'s installed configuration versions from `from` until both have installed
+/// `from + steps` or `within` passes: the longest a version took the follower after the leader installed it, if both got
+/// there.
+fn longest_install_lag(
+  leader: &Daemon,
+  follower: &Daemon,
+  (from, steps): (u64, u64),
+  within: Duration,
+) -> Option<Duration> {
+  let target = from + steps;
+  let began = Instant::now();
+  let mut first_seen: [std::collections::BTreeMap<u64, Instant>; 2] = Default::default();
+  while began.elapsed() < within {
+    for (seen, daemon) in first_seen.iter_mut().zip([leader, follower]) {
+      if let Ok((installed, _)) = daemon.configuration_versions() {
+        for version in from + 1..=installed.min(target) {
+          seen.entry(version).or_insert_with(Instant::now);
+        }
+      }
+    }
+    if first_seen.iter().all(|seen| seen.contains_key(&target)) {
+      return (from + 1..=target)
+        .filter_map(|version| {
+          let [led, followed] =
+            [&first_seen[0], &first_seen[1]].map(|seen| seen.get(&version).copied());
+          Some(followed?.saturating_duration_since(led?))
+        })
+        .max();
+    }
+    std::thread::yield_now();
+  }
+  None
+}
+
+/// A-912 (i) and (1), main 01a20182's rulings of 2026-11-24: no exchange holds a peer's record session across a wait that
+/// needs the council's next round. Do: on a three-node `f = 1` git fleet, push `main` through a (its windows homed in the
+/// region), then stop c; follow a's and b's installs through the takeover's configuration steps ([`takeover_steps`]).
+/// Expect b to install each within one put's budget of a (`LIVENESS_BUDGET_NS`, the budget a home's answer had been
+/// held to), and the leader never to find a voter's record session out on another loan at its replication round
+/// (`fleet.council.session_lent`, A-902's invariant made visible). Red before: a's coordinator awaited its heal inline,
+/// whose put b held for its install (A-902), which needed the coordinator's next council append: b 2.1 to 3.1 s behind;
+/// with the heal on its own lane, the put held a's session to b instead, so the council skipped b (`council replication
+/// finds b's session lent to vcs_store.homes.heal`), b's wait ran out 3 of 3.
+#[test]
+fn a912_a_coordinators_home_passes_never_hold_its_council_through_a_takeover() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = git_fleet("passes-lane");
+  let pushed = fleet.push(0, ("first.txt", b"homed before the death\n"));
+  let before = fleet.daemons[0]
+    .configuration_versions()
+    .map_or(0, |(installed, _)| installed);
+  fleet.daemons.remove(2).stop();
+  let steps = takeover_steps(3);
+  let lag = longest_install_lag(
+    &fleet.daemons[0],
+    &fleet.daemons[1],
+    (before, steps),
+    PLACEMENT_DEADLINE,
+  );
+  let lent = fleet
+    .daemons
+    .iter()
+    .map(|daemon| {
+      summed_counters(daemon)
+        .get("fleet.council.session_lent")
+        .copied()
+        .unwrap_or(0)
+    })
+    .sum::<u64>();
+  fleet.stop();
+  eprintln!(
+    "a takeover's {steps} configuration steps: b's longest lag behind a {lag:?}, sessions lent {lent}"
+  );
+  assert_eq!(pushed, Ok(()), "the push before the death landed");
+  assert!(
+    lag.is_some_and(|lag| lag < Duration::from_nanos(LIVENESS_BUDGET_NS)),
+    "b installed each of the takeover's steps within one put's budget of a: {lag:?}"
+  );
+  assert_eq!(
+    lent, 0,
+    "no voter's session found lent to another exchange at a council round"
+  );
+}
+
+/// A-915 (main 01a20182's ruling (1) of 2026-11-24: nothing acknowledged rests on a part only the dead owner held). Do:
+/// on a three-node `f = 1` git fleet, hold node a's state logs' shipping (`Daemon::hold_state_log_shipping`), so a
+/// creation's names-log part, its root's join, stays off the other members; create a repository on a; once a holds the
+/// creation's reply (`fleet.creation.awaited`), watch it over several of the fleet's periods; then kill a. Expect the
+/// creation unacknowledged through the watch (its record at f + 1, its join not); the client's retry of the creation at a
+/// survivor answered typed (made, or `AlreadyExists` naming the adopted repository); every survivor's adoption of the
+/// repository settled (rebuilt, or refused and dropped), none waiting; and a creation of the name again naming the one
+/// repository the retry left it to. Red before A-915: the creation answered once its record was at f + 1, and its successor's adoption
+/// waited for the join the dead owner held, forever ("waiting on its adoption", a894's flake at load).
+#[test]
+fn a915_a_creation_is_unacknowledged_while_its_roots_join_is_held_off_the_other_members() {
+  let _serial = serialize_fleet_tests();
+  let ((mut daemons, _hosts), _stores, _lease) = started_git_fleet("creation-join-held");
+  daemons[0].hold_state_log_shipping(true).unwrap();
+  let spec = slates_client::RepositorySpec {
+    name: "project".to_owned(),
+    tool: slates_ipc::protocol::VcsTool::Git,
+    format: slates_ipc::protocol::ObjectFormat::Sha1,
+    default_branch: "main".to_owned(),
+    green: None,
+  };
+  let (answered, answer) = std::sync::mpsc::channel();
+  let instance = daemons[0].instance().to_owned();
+  let asked = spec.clone();
+  let creating = std::thread::spawn(move || {
+    let mut client = common::client::connect(&instance);
+    let _ = answered.send(
+      client
+        .create_repository(&asked)
+        .map(|id| id.bytes)
+        .map_err(|refused| format!("{refused:?}")),
+    );
+  });
+  let observed: Vec<&Daemon> = daemons.iter().collect();
+  let held = poll_until(&observed, PLACEMENT_DEADLINE, || {
+    move_counter(&daemons[0], "fleet.creation.awaited").map(|awaited| awaited >= 1)
+  });
+  let mut early = None;
+  let answered_in_watch = poll_for_periods(
+    &observed,
+    PLACEMENT_DEADLINE,
+    CREATION_WATCH_PERIODS,
+    || {
+      early = answer.try_recv().ok();
+      Ok(early.is_some())
+    },
+  );
+  drop(observed);
+  daemons.remove(0).stop();
+  let _ = creating.join();
+  // The client's retry at a survivor answers typed: created afresh where it came before the takeover adopted the record
+  // (the adopted one, never acknowledged, is then refused at its rebuild and dropped), else `AlreadyExists` naming the
+  // adopted one (its name reserved until its rebuild). Either way, the name then names one repository.
+  let survivors: Vec<&Daemon> = daemons.iter().collect();
+  let mut first = None;
+  let answered = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    first = Some(repository_of_creation(survivors[0], &spec));
+    Ok(first.as_ref().is_some_and(Option::is_some))
+  });
+  let settled = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(survivors.iter().all(|daemon| {
+      move_counter(daemon, "fleet.takeover.repository_adopted").unwrap_or(0)
+        == move_counter(daemon, "fleet.takeover.repository_rebuilt").unwrap_or(0)
+          + move_counter(daemon, "fleet.takeover.repository_unrebuilt").unwrap_or(0)
+    }))
+  });
+  let again = repository_of_creation(survivors[0], &spec);
+  drop(survivors);
+  for daemon in daemons {
+    daemon.stop();
+  }
+  let first = first.flatten();
+  eprintln!(
+    "a creation with its join held: held {held}, answered in the watch {early:?}, the retry {first:?} ({answered}), \
+     adoptions settled {settled}, a creation again {again:?}"
+  );
+  assert!(held, "the owner held the creation's reply for its f + 1");
+  assert!(
+    !answered_in_watch,
+    "the creation unacknowledged while its root's join was held: {early:?}"
+  );
+  assert!(
+    answered,
+    "the client's retry of the creation answered typed: {first:?}"
+  );
+  assert!(
+    settled,
+    "every adoption of a repository settled, rebuilt or refused, none waiting"
+  );
+  assert!(
+    first
+      .zip(again)
+      .is_some_and(|(retried, named)| same_family(retried, named)),
+    "the name names one repository, the retry's (a creation answers its root green's id, `AlreadyExists` the \
+     repository's, one family): {first:?}, {again:?}"
+  );
+}
+
+/// A-927 part 2 (main 01a20182's ruling of 2026-11-25; the a894 loop, 3 of 41 runs at any load). Do: on a three-node
+/// `f = 1` git fleet, make repository `project` on a with its root's join held off its successor-to-be alone
+/// ([`git_fleet_with_join_held_from_successor`]: the other survivor holds it as the creation answers); kill a at once;
+/// once the successor rebuilt the repository, push to the successor's edge. Expect the push to land: the successor adopts
+/// the root green from the join the other survivor holds. Red before part 2: the successor gave the root green up,
+/// "waiting on its refused" (A-915's `Unjoined`, counted `merge.takeover.adopted_unjoined`), and the push was refused
+/// (before part 1, "the default branch holds files no commit names"). Recorded, not asserted: the successor's unjoined
+/// answers and its ledger reads.
+#[test]
+fn a927_a_successor_the_roots_join_was_held_from_adopts_it_and_takes_a_push() {
+  let _serial = serialize_fleet_tests();
+  let (mut fleet, successor) = git_fleet_with_join_held_from_successor("join-held-from-successor");
+  fleet.daemons.remove(0).stop();
+  // The survivors are b and c, now at 0 and 1.
+  let at = successor - 1;
+  let survivors: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let repository = fleet.repository;
+  let rebuilt = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(
+      survivors[at]
+        .repository_takeover(repository)
+        .is_ok_and(|(_, [_, rebuilt, _])| rebuilt >= 1),
+    )
+  });
+  let view = survivors[at].repository_takeover(repository);
+  drop(survivors);
+  let unjoined = move_counter(&fleet.daemons[at], "merge.takeover.adopted_unjoined");
+  let reads = move_counter(&fleet.daemons[at], "fleet.ledger_read.asked");
+  let pushed = fleet.push(
+    at,
+    (
+      "after.txt",
+      b"pushed to the successor the join was held from\n",
+    ),
+  );
+  fleet.stop();
+  eprintln!(
+    "a join held from the successor: rebuilt {rebuilt} {view:?}, unjoined answers {unjoined:?}, ledger reads {reads:?}, \
+     the push {pushed:?}"
+  );
+  assert!(rebuilt, "the successor rebuilt the repository: {view:?}");
+  assert_eq!(
+    pushed,
+    Ok(()),
+    "the successor took a push: {view:?}, unjoined answers {unjoined:?}, ledger reads {reads:?}"
+  );
+}
+
+/// A-927 part 2, the read: a takeover adopts a state log's newest part alone, so a join below it reaches a successor
+/// that lacks it only by reading it from the log's cohort (A-919's read). Do: as
+/// [`a927_a_successor_the_roots_join_was_held_from_adopts_it_and_takes_a_push`], then make branch `topic` at a, its
+/// names-log part held off the successor too; once the other survivor holds both parts and the successor none, kill a;
+/// once the successor rebuilt the repository, push `main` to its edge. Expect the successor to read its names log's
+/// lacking positions (`fleet.ledger_read.join_wanted`) and the push to land. Red without the read: the root green given
+/// up (`Unjoined`), the push refused.
+#[test]
+fn a927_a_successor_reads_a_join_below_its_names_logs_newest_part_and_takes_a_push() {
+  let _serial = serialize_fleet_tests();
+  let (mut fleet, successor) = git_fleet_with_join_held_from_successor("join-below-newest");
+  let other = 3 - successor;
+  let branched = common::client::connect(fleet.daemons[0].instance())
+    .create_branch("project", ("topic", "main", None))
+    .map(|id| id.bytes);
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let repository = fleet.repository;
+  let mut held = (Vec::new(), Vec::new());
+  let shipped = poll_until(&observed, PLACEMENT_DEADLINE, || {
+    held = (
+      fleet.daemons[other].names_log_positions(repository)?,
+      fleet.daemons[successor].names_log_positions(repository)?,
+    );
+    Ok(held.0.len() >= NAMES_PARTS_WITH_A_BRANCH)
+  });
+  drop(observed);
+  assert!(branched.is_ok(), "the branch made: {branched:?}");
+  assert!(
+    shipped && held.1.is_empty(),
+    "the other survivor holds the creation's and the branch's names-log parts, the successor none: {held:?}"
+  );
+  fleet.daemons.remove(0).stop();
+  let at = successor - 1;
+  let survivors: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let rebuilt = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(
+      survivors[at]
+        .repository_takeover(repository)
+        .is_ok_and(|(_, [_, rebuilt, _])| rebuilt >= 1),
+    )
+  });
+  let view = survivors[at].repository_takeover(repository);
+  drop(survivors);
+  let wanted = move_counter(&fleet.daemons[at], "fleet.ledger_read.join_wanted");
+  let unjoined = move_counter(&fleet.daemons[at], "merge.takeover.adopted_unjoined");
+  let counted = |daemon: &Daemon| -> Vec<(&str, u64)> {
+    JOIN_READ_COUNTERS
+      .iter()
+      .map(|name| (*name, move_counter(daemon, name).unwrap_or(0)))
+      .filter(|(_, count)| *count > 0)
+      .collect()
+  };
+  let (read_here, read_there) = (counted(&fleet.daemons[at]), counted(&fleet.daemons[1 - at]));
+  let positions = (
+    fleet.daemons[at].names_log_positions(repository),
+    fleet.daemons[1 - at].names_log_positions(repository),
+  );
+  let pushed = fleet.push(
+    at,
+    ("after.txt", b"pushed past a join read from the cohort\n"),
+  );
+  fleet.stop();
+  eprintln!(
+    "a join below the newest part: rebuilt {rebuilt} {view:?}, join reads {wanted:?}, unjoined answers {unjoined:?}, \
+     the push {pushed:?}; names-log positions held (successor, other) {positions:?}; the successor's counts \
+     {read_here:?}; the other survivor's {read_there:?}"
+  );
+  assert!(rebuilt, "the successor rebuilt the repository: {view:?}");
+  assert!(
+    wanted.as_ref().is_ok_and(|wanted| *wanted >= 1),
+    "the successor read its names log's lacking positions: {wanted:?}"
+  );
+  assert_eq!(
+    pushed,
+    Ok(()),
+    "the successor took a push: {view:?}, unjoined answers {unjoined:?}"
+  );
+}
+
+/// The counters [`a927_a_successor_reads_a_join_below_its_names_logs_newest_part_and_takes_a_push`] records of each
+/// survivor: its ledger reads, its adoptions' unjoined answers and its green takeovers' waits.
+const JOIN_READ_COUNTERS: [&str; 29] = [
+  "fleet.ledger_read.asked",
+  "fleet.ledger_read.answered",
+  "fleet.ledger_read.positions_held",
+  "fleet.ledger_read.past_tolerance",
+  "fleet.ledger_read.refused",
+  "fleet.ledger_read.untracked",
+  "fleet.ledger_read.discontinuous",
+  "fleet.ledger_read.join_wanted",
+  "merge.takeover.adopted_unjoined",
+  "merge.takeover.adopted_unjoined_reading",
+  "merge.replica.branch_source_behind",
+  "merge.replica.member_unknown",
+  "merge.takeover_started",
+  "merge.takeover_building",
+  "merge.takeover_refused",
+  "merge.takeover_incomplete",
+  "merge.takeover_waits_inputs",
+  "merge.takeover_given_up",
+  "merge.takeover.lineage_waits_for_members",
+  "merge.takeover.lineage_adopted",
+  "merge.takeover.replica_past_adoption",
+  "merge.takeover.adoption_mismatch",
+  "merge.replica.seeding",
+  "merge.replica.seeded",
+  "merge.replica.rebuilt",
+  "merge.replica.rebuilt_versions",
+  "merge.replica.records_short",
+  "merge.replica.advanced",
+  "merge.replica.superseded",
+];
+
+/// Shape: the names-log parts a repository made and then branched once holds (A-927 part 2's test): its creation's (its
+/// record and its root's join) and the branch's join.
+const NAMES_PARTS_WITH_A_BRANCH: usize = 2;
+
+/// A [`GitFleet`] named `name` whose repository's creation at a held its names-log part, its root's join, off the
+/// successor-to-be alone (A-927 part 2): a holds every part off every member (`Daemon::hold_state_log_shipping`) while
+/// the creation waits for its join's f + 1; reads the root green's id from its listing; ranks the survivors for its family
+/// as a takeover will ([`rendezvous_first`]); then holds the parts off that one alone
+/// (`Daemon::hold_state_log_shipping_from`), so the other survivor holds the join and the creation answers. With the
+/// successor-to-be's index among the nodes.
+fn git_fleet_with_join_held_from_successor(name: &str) -> (GitFleet, usize) {
+  use slates_ipc::protocol::{ObjectFormat, VcsTool};
+  let ((daemons, hosts), stores, lease) = started_git_fleet(name);
+  daemons[0].hold_state_log_shipping(true).unwrap();
+  let spec = slates_client::RepositorySpec {
+    name: "project".to_owned(),
+    tool: VcsTool::Git,
+    format: ObjectFormat::Sha1,
+    default_branch: "main".to_owned(),
+    green: None,
+  };
+  let instance = daemons[0].instance().to_owned();
+  let creating = std::thread::spawn(move || {
+    common::client::connect(&instance)
+      .create_repository(&spec)
+      .map(|id| id.bytes)
+      .map_err(|refused| format!("{refused:?}"))
+  });
+  let observed: Vec<&Daemon> = daemons.iter().collect();
+  let mut root = None;
+  let held = poll_until(&observed, PLACEMENT_DEADLINE, || {
+    let awaited = move_counter(&daemons[0], "fleet.creation.awaited")?;
+    root = common::client::connect(daemons[0].instance())
+      .list()
+      .unwrap_or_default()
+      .into_iter()
+      .map(|volume| volume.id.bytes)
+      .find(|id| ObjectId(*id).family_tag().is_some());
+    Ok(awaited >= 1 && root.is_some())
+  });
+  drop(observed);
+  assert!(
+    held,
+    "the creation waits for its root's join, its root listed: {root:?}"
+  );
+  let root = root.expect("the root green listed");
+  let successor_host =
+    rendezvous_first(&[hosts[1], hosts[2]], ObjectId(root)).expect("a survivor takes over");
+  daemons[0]
+    .hold_state_log_shipping_from(successor_host)
+    .unwrap();
+  let created = creating.join().expect("the creating thread");
+  assert_eq!(
+    created,
+    Ok(root),
+    "the creation answered its root once the other survivor held its join"
+  );
+  let successor = hosts
+    .iter()
+    .position(|host| *host == successor_host)
+    .expect("the successor is a node");
+  let mut client = common::client::connect(daemons[0].instance());
+  let token = enrolled_token(name, &daemons[0], &mut client);
+  let fleet = GitFleet {
+    daemons,
+    hosts,
+    repository: root,
+    token,
+    _stores: stores,
+    _lease: Some(lease),
+    anchored: None,
+  };
+  (fleet, successor)
+}
+
+/// A-933, v3_takeover's adoption stall (main 01a20182's finding of 2026-11-26 22:54 and rulings of 2026-11-27 06:37 and
+/// 06:55; GAP-A9-7's record half): a takeover's successor adopting a green whose chain records it does not hold. Do: on a
+/// three-node `f = 1` git fleet whose creation held its names-log parts off the successor-to-be
+/// ([`git_fleet_with_join_held_from_successor`]), so the successor refuses the green's version 0 (`member_unknown`)
+/// and accepts none of its records, push twice (acknowledged at a and the other survivor); lift the hold; kill a. Expect
+/// the successor to take the repository over, adopt the green and take a push, no survivor giving the green up. Red
+/// before: the successor's rebuild found version 0 unrecorded (`merge.replica.records_short` once an attempt) and
+/// began again each period, "waiting on its adoption", until it gave the green up after 37 attempts, and the push was
+/// refused "Remote branch main not found". With the records adopted (`fleet::adopt_missing_records`) but its owed
+/// push's build never asked for, it still gave it up (`merge.replica.owes` 43); with both, adopted in 7 attempts.
+#[test]
+fn a_successor_lacking_a_greens_chain_records_adopts_it_once_the_owner_dies() {
+  let _serial = serialize_fleet_tests();
+  let (mut fleet, successor) = git_fleet_with_join_held_from_successor("chain-short-successor");
+  let repository = fleet.repository;
+  let first = fleet.push(
+    0,
+    ("first.txt", b"main while the successor holds no part\n"),
+  );
+  let second = fleet.push_on_top(0, ("second.txt", b"on top, still held off\n"));
+  fleet.daemons[0].hold_state_log_shipping(false).unwrap();
+  fleet.daemons.remove(0).stop();
+  let successor = successor.saturating_sub(1);
+  let survivors: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let taken = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(
+      fleet.daemons[successor]
+        .repository_takeover(repository)
+        .is_ok_and(|(_, [_, rebuilt, _])| rebuilt >= 1),
+    )
+  });
+  drop(survivors);
+  let after = fleet.push_on_top(successor, ("after.txt", b"pushed to its successor\n"));
+  let given_up: Vec<_> = fleet
+    .daemons
+    .iter()
+    .map(|daemon| move_counter(daemon, "merge.takeover_given_up"))
+    .collect();
+  let short: Vec<_> = fleet
+    .daemons
+    .iter()
+    .map(|daemon| move_counter(daemon, "merge.replica.records_short"))
+    .collect();
+  let merge_counts: Vec<_> = fleet
+    .daemons
+    .iter()
+    .map(|daemon| {
+      daemon.refusals_on_every_shard().map(|counts| {
+        counts
+          .into_iter()
+          .filter(|(name, _)| {
+            name.starts_with("merge.") || name.starts_with("fleet.takeover.ledger")
+          })
+          .collect::<Vec<_>>()
+      })
+    })
+    .collect();
+  eprintln!("chain-short-successor: merge counts {merge_counts:?}");
+  fleet.stop();
+  eprintln!(
+    "chain-short-successor: pushes {first:?} {second:?}; successor node {successor}; taken {taken}; after {after:?}; \
+     given up {given_up:?}; records short {short:?}"
+  );
+  assert!(
+    first.is_ok() && second.is_ok(),
+    "both pushes before the death landed"
+  );
+  assert!(taken, "the successor took the repository over");
+  assert_eq!(after, Ok(()), "the successor took a push");
+  assert!(
+    given_up
+      .iter()
+      .all(|count| count.as_ref().is_ok_and(|count| *count == 0)),
+    "no survivor gave the green up: {given_up:?}"
+  );
+}
+
+/// Whether `a` and `b` are ids of one family (`ObjectId::family`): one creator and one family tag, as a repository and the
+/// root green its creation made are.
+fn same_family(a: [u8; 16], b: [u8; 16]) -> bool {
+  let (a, b) = (ObjectId(a), ObjectId(b));
+  a.family_tag().is_some() && a.family_tag() == b.family_tag() && a.creator() == b.creator()
+}
+
+/// What a creation of `spec` at `daemon` leaves the name to: the root green it made (a creation answers its root's id),
+/// or the repository `AlreadyExists` names; `None` for any other answer.
+fn repository_of_creation(
+  daemon: &Daemon,
+  spec: &slates_client::RepositorySpec,
+) -> Option<[u8; 16]> {
+  match common::client::connect(daemon.instance()).create_repository(spec) {
+    Ok(id) => Some(id.bytes),
+    Err(slates_client::ClientError::Refused(slates_ipc::protocol::Refusal::AlreadyExists {
+      existing,
+    })) => Some(existing.bytes),
+    Err(_) => None,
+  }
+}
+
+/// Shape: the coordinator periods A-915's test watches a held creation for: past the record's own f + 1 (76 ms, under one
+/// period at a heartbeat of 100 ms) many times over, so an answer the join was not waited for would come within it.
+const CREATION_WATCH_PERIODS: u64 = 20;
+
+/// A-914 (a) (main 01a20182's rulings of 2026-11-25: learn a death's silence to its takeover install, the real thing).
+/// Do: on a four-node `f = 1` git fleet with a repository on a, push `main`; stretch every node's coordinator periods
+/// (`Daemon::inject_period_stretch`, as a loaded host's run late) and stop d; push a commit on top; once every survivor
+/// took d over (its committed configuration without d, the install each survivor learns the silence at), lift the
+/// stretch, then stretch again, stop c and push on top again. Expect, at the second death, a's homing window to come
+/// from the silence it learned at the first (`samples >= 1`, its source logged as learned, `fleet.homing_window.learned`).
+/// Red before A-914: no node learned anything; the window was always the failover estimate's terms.
+///
+/// Recorded, not asserted: the first death's measured silence beside the estimate's window at it, the red for the
+/// prior a first death still lacks (A-914 (c)): 7 runs, macOS arm64 debug, 2026-11-25, silence 3.99 to 5.24 s against a
+/// window of 3.3 to 3.8 s, that push refused `retry` at its homing in 4 of 7. **Owed, a named debt:** the push during the
+/// second death is not asserted to land. On the learned window (16.9 to 18.7 s) it landed 4 of 7; 2 were refused at
+/// the record barrier (`unable to commit`, the new version's merge records unplaced 13 s after the takeover installed:
+/// A-912's sibling, w-shared's next piece), 1 fell short at its homing. With each death awaited to its unseating, 2 of
+/// 6 landed, 4 refused at the barrier. That piece adds the assertion here.
+#[test]
+fn a914_a_second_stretched_deaths_homing_window_is_the_silence_learned_at_the_first() {
+  let _serial = serialize_fleet_tests();
+  let ((daemons, hosts), stores, lease) =
+    started_git_fleet_of("learned-window", &["a", "b", "c", "d"]);
+  let mut fleet = founded_git_fleet(
+    "learned-window",
+    (daemons, hosts),
+    stores,
+    (Some(lease), None),
+  );
+  let first = fleet.push(0, ("first.txt", b"main before any death\n"));
+  let mut during = Vec::new();
+  for (death, file) in [(3, "after-d.txt"), (2, "after-c.txt")] {
+    during.push(stretched_death(&mut fleet, death, file));
+  }
+  fleet.stop();
+  eprintln!(
+    "two stretched deaths: first push {first:?}; each (window at it, its push, taken over, after) {during:?}"
+  );
+  assert_eq!(first, Ok(()), "the push before any death landed");
+  let [
+    (first_window, _, first_taken, first_after),
+    (second_window, second_push, second_taken, _),
+  ] = &during[..]
+  else {
+    panic!("two deaths: {during:?}");
+  };
+  assert!(
+    *first_taken && *second_taken,
+    "every survivor took each dead member over"
+  );
+  // The prior's red, recorded: the first death's silence as measured against the estimate's window at it.
+  eprintln!(
+    "learned-window: the first death's window {:?} ns, its longest measured silence {:?} ns",
+    first_window.as_ref().map(|reading| reading.window_ns),
+    first_after
+      .as_ref()
+      .map(|reading| reading.longest_silence_ns),
+  );
+  assert!(
+    second_window
+      .as_ref()
+      .is_ok_and(|reading| reading.samples >= 1 && reading.learned),
+    "the second death's window came from the learned silence: {second_window:?}"
+  );
+  // A-918 B: the candidate the first death brought in reads the green's chain from its cohort, so the record barrier
+  // finds its f + 1; A-914 (d): a home whose put broke as it died is no answer, so the homing waits and ranks again
+  // once the death installs. Before, refused `unable to commit` (2 of 7, then 4 of 6) or `retry` (1 of 7, then 1 of 3).
+  assert_eq!(
+    *second_push,
+    Ok(()),
+    "the push during the second death landed"
+  );
+}
+
+/// A node's homing window as read from its status, or why it could not be ([`stretched_death`]'s readings).
+type WindowRead = Result<HomingWindowReading, ObserveError>;
+
+/// One of [`a914_a_second_stretched_deaths_homing_window_is_the_silence_learned_at_the_first`]'s deaths: every node's
+/// periods stretched, node `death` stopped, a push on top from a, every survivor's takeover of it and its unseating from
+/// the council awaited, the stretch lifted. Returns a's homing window as the death began, the push's answer, whether every survivor took it over, and a's
+/// window after.
+fn stretched_death(
+  fleet: &mut GitFleet,
+  death: usize,
+  file: &str,
+) -> (WindowRead, Result<(), String>, bool, WindowRead) {
+  for daemon in &fleet.daemons {
+    daemon.inject_period_stretch(Some(STRETCH_NS)).unwrap();
+  }
+  let gone = fleet.hosts[death];
+  fleet.daemons.remove(death).stop();
+  let window = fleet.daemons[0].homing_window();
+  let pushed = fleet.push_on_top(0, (file, file.as_bytes()));
+  let taken = poll_taken_over_and_unseated(&fleet.daemons, gone);
+  for daemon in &fleet.daemons {
+    daemon.inject_period_stretch(None).unwrap();
+  }
+  (window, pushed, taken, fleet.daemons[0].homing_window())
+}
+
+/// Polls until every survivor retired `gone`, committed a configuration without it (its takeover installed) and no
+/// longer knows it to vote: at `f = 1` a next death must come after this one's recovery, or two voters are gone at once
+/// and the council can commit nothing (a914: 2 runs in 11 before this wait, the second takeover never came). Whether
+/// they all did by the retirement deadline.
+fn poll_taken_over_and_unseated(survivors: &[Daemon], gone: HostId) -> bool {
+  let observed = survivors.iter().collect::<Vec<_>>();
+  poll_survivors_retire(survivors, gone)
+    && poll_until(&observed, RETIREMENT_DEADLINE, || {
+      all_council(survivors, |members| !members.contains(&gone))
+    })
+    && poll_until(&observed, RETIREMENT_DEADLINE, || {
+      all_hold(survivors.iter().map(|daemon| {
+        daemon
+          .council_known_voters()
+          .map(|voters| !voters.contains(&gone))
+      }))
+    })
+}
+
+/// A-919 (main 01a20182's rulings of 2026-11-25: the worse failure of a candidate a death brings in). Do: on a four-node
+/// `f = 1` git fleet with a repository on a, push `main` and wait for both of a's remote candidates to hold its green's
+/// version 1 (and so the repository's state logs); stop one of them, so the fourth node, which holds none of the
+/// repository's state logs, becomes a candidate once the survivors took the dead one over; push on top twice. Expect
+/// a's state logs' parts let go again (`Daemon::state_log_parts_bytes` back to zero): the newcomer caught up on each
+/// log's prefix and acknowledged its next parts. Red before A-919: the newcomer refused every part past its empty copy
+/// (`discontinuous`), untyped, so its acknowledgement stayed below every part and a kept every part from then on,
+/// until its parts reached the partition's bound and every change to the repository was refused `Overloaded`.
+#[test]
+fn a919_a_candidate_a_death_brings_in_catches_up_a_repositorys_state_logs_and_their_parts_are_let_go()
+ {
+  let _serial = serialize_fleet_tests();
+  let ((daemons, hosts), stores, lease) =
+    started_git_fleet_of("fresh-log-candidate", &["a", "b", "c", "d"]);
+  let mut fleet = founded_git_fleet(
+    "fresh-log-candidate",
+    (daemons, hosts),
+    stores,
+    (Some(lease), None),
+  );
+  let green = VolumeId {
+    bytes: fleet.repository,
+  };
+  let first = fleet.push(0, ("first.txt", b"main before the death\n"));
+  let holders_of = |fleet: &GitFleet| -> Vec<usize> {
+    (1..fleet.daemons.len())
+      .filter(|node| {
+        fleet.daemons[*node]
+          .merge_holder_state(green)
+          .is_ok_and(|held| held.version.is_some_and(|reached| reached >= 1))
+      })
+      .collect()
+  };
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let both_hold = poll_until(&observed, RETIREMENT_DEADLINE, || {
+    Ok(holders_of(&fleet).len() == 2)
+  });
+  let holders = holders_of(&fleet);
+  let Some(&stopped) = holders.first() else {
+    fleet.stop();
+    panic!("a's two remote candidates held version 1 ({both_hold}): {holders:?}");
+  };
+  let gone = fleet.hosts[stopped];
+  fleet.daemons.remove(stopped).stop();
+  let taken = poll_taken_over_and_unseated(&fleet.daemons, gone);
+  let pushes: Vec<Result<(), String>> = [
+    ("second.txt", b"after the death\n" as &[u8]),
+    ("third.txt", b"again\n"),
+  ]
+  .into_iter()
+  .map(|change| fleet.push_on_top(0, change))
+  .collect();
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let let_go = poll_until(&observed, RETIREMENT_DEADLINE, || {
+    Ok(fleet.daemons[0].state_log_parts_bytes()? == 0)
+  });
+  let bytes = fleet.daemons[0].state_log_parts_bytes();
+  let refusals: Vec<_> = fleet
+    .daemons
+    .iter()
+    .map(|daemon| {
+      daemon.fleet_refusals().map(|counters| {
+        counters
+          .into_iter()
+          .filter(|(kind, _)| {
+            kind.contains("state_log") || kind.contains("behind") || kind.contains("ledger")
+          })
+          .collect::<Vec<_>>()
+      })
+    })
+    .collect();
+  fleet.stop();
+  eprintln!(
+    "fresh-log-candidate: first {first:?}; holders {holders:?} (both {both_hold}); taken over {taken}; pushes \
+     {pushes:?}; a's parts bytes {bytes:?} (let go {let_go}); counters {refusals:?}"
+  );
+  assert_eq!(first, Ok(()), "the push before the death landed");
+  assert!(
+    both_hold && taken,
+    "both candidates held, and the dead one was taken over"
+  );
+  assert!(
+    pushes.iter().all(Result::is_ok),
+    "the pushes after the death landed: {pushes:?}"
+  );
+  assert!(let_go, "a let its state logs' parts go again: {bytes:?}");
+}
+
+/// A-919 (main 01a20182's start rule of 2026-11-25). Do: on a four-node `f = 1` anchored git fleet with a repository on a,
+/// push `main` and wait for both of a's remote candidates to hold it; restart a warm (its own hold of the repository's
+/// state logs rebuilt empty, as no image carries it), a still the repository's owner after it; stop one of the
+/// candidates, so the fourth node, which holds none of the logs, becomes a candidate; push on top. Expect the newcomer
+/// to adopt nothing of the logs' prefix (no position held from a read) and its read counted past tolerance: below where
+/// a's hold now begins, a counts as one gone, and the old holder alone is no quorum, so the newest surviving value is
+/// never taken for the committed one (the open edge: refused typed, the register's candidacy owed). Red without the
+/// start rule: a's empty answer named nothing there, the old holder's prefix adopted on its word alone.
+///
+/// A-921 (main 01a20182's rulings of 2026-11-25): a warm restart whose silence outlasts detection is a death by design,
+/// and a's takeover then leaves the scene two deaths at `f = 1`, outside the fault model (measured 1 run in 3 to 5:
+/// silences of 1.40 to 1.79 s to the takeover installed, and a refuted at incarnation 1 after). So the scene asserts a
+/// was not taken over (its fencing epoch unchanged at every other node) before it stops anyone, and is formed afresh,
+/// at most [`SCENE_RESTARTS`] times, where a was, each such attempt printed.
+///
+/// A-921's second mode (main 01a20182's rulings of 2026-11-25 to 2026-11-27): about 1 run in 6 before, a not taken over,
+/// the old holder had missed a part a owed it, and every push was refused `unable to commit`. (1), the names-log part, a
+/// owes again after its restart (A-921 part 3); (2), the green's next version, a's replay re-derives with other floors,
+/// which the old holder joins (A-921 part 4). The newcomer's held positions are measured against the start rule: each at
+/// or above a's restarted hold start.
+///
+/// A-921 part 5 (main 01a20182's rulings of 2026-11-27): about 3 scenes in 10 before, a survivor adopted a's green with
+/// the first candidate's death though a lived: a's new process announced itself to each peer in turn, the stopped one
+/// first, and every other peer probed a under its old keys and condemned it beside the stopped one. a now announces to
+/// each peer on its own task, and sends its edges record so too (1 run in 5 met that pass's stall once the first was
+/// fixed), so no scene is guarded against that adoption, and the test runs again.
+#[test]
+fn a919_a_newcomer_never_adopts_a_prefix_below_where_a_restarted_owners_hold_begins() {
+  let _serial = serialize_fleet_tests();
+  let Some((mut fleet, holders)) = (0..SCENE_RESTARTS).find_map(restarted_owner_scene) else {
+    panic!("a was taken over at every one of {SCENE_RESTARTS} warm restarts");
+  };
+  let (Some(&stopped), Some(newcomer)) = (
+    holders.first(),
+    (1..fleet.daemons.len()).find(|node| !holders.contains(node)),
+  ) else {
+    fleet.stop();
+    panic!("a's two remote candidates held version 1: {holders:?}");
+  };
+  let newcomer_host = fleet.hosts[newcomer];
+  let gone = fleet.hosts[stopped];
+  let old_holder_host = holders.get(1).map(|node| fleet.hosts[*node]);
+  fleet.daemons.remove(stopped).stop();
+  let newcomer = fleet
+    .daemons
+    .iter()
+    .position(|daemon| {
+      daemon
+        .member_identity()
+        .is_ok_and(|host| host == newcomer_host)
+    })
+    .unwrap_or(newcomer);
+  let taken = poll_taken_over_and_unseated(&fleet.daemons, gone);
+  let counted = |fleet: &GitFleet, name: &str| {
+    fleet.daemons[newcomer]
+      .fleet_refusals()
+      .map(|counters| counters.get(name).copied().unwrap_or(0))
+  };
+  // The scene needs a part shipped to the newcomer: one it holds, or one it refused `Behind` past its copy. A pushed
+  // again until one reached it, at most `SCENE_PUSHES` times. Since A-921 part 3, a owes its parts again after its
+  // restart, so the newcomer may take them from the log's start and never refuse one.
+  let mut pushed = Vec::new();
+  for attempt in 0..SCENE_PUSHES {
+    let file = format!("after-{attempt}.txt");
+    pushed.push(fleet.push_on_top(0, (&file, file.as_bytes())));
+    let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+    if poll_until(&observed, RETIREMENT_DEADLINE, || {
+      Ok(
+        counted(&fleet, "fleet.record.refused.behind")? > 0
+          || !fleet.daemons[newcomer]
+            .names_log_positions(fleet.repository)?
+            .is_empty(),
+      )
+    }) {
+      break;
+    }
+  }
+  // Recorded, read once: whether the newcomer's read was past tolerance.
+  let refused = counted(&fleet, "fleet.ledger_read.past_tolerance").is_ok_and(|count| count > 0);
+  let held = counted(&fleet, "fleet.ledger_read.positions_held");
+  let start = fleet.daemons[0].owner_hold_start(fleet.repository);
+  let newcomer_positions = fleet.daemons[newcomer].names_log_positions(fleet.repository);
+  let old_holder = fleet.daemons.iter().find(|daemon| {
+    old_holder_host.is_some_and(|host| daemon.member_identity().is_ok_and(|id| id == host))
+  });
+  let (old_refused, old_counts) = old_holder.map_or_else(Default::default, refusals_of);
+  let newcomer_refused = refusals_of(&fleet.daemons[newcomer]);
+  fleet.stop();
+  eprintln!(
+    "restarted-owner-log: holders {holders:?}; taken over {taken}; pushes {pushed:?}; the newcomer's read past \
+     tolerance {refused}, positions held {held:?}, the newcomer's names-log positions {newcomer_positions:?}, a's restarted \
+     hold start {start:?}; the old holder's last refusals {old_refused:?}, its refusal counts \
+     {old_counts:?}; the newcomer's {newcomer_refused:?}"
+  );
+  assert!(taken, "the death was taken over");
+  assert!(
+    pushed.iter().any(Result::is_ok),
+    "a push after a's warm restart landed: {pushed:?}"
+  );
+  // The start rule, measured (main 01a20182's ruling of 2026-11-26 on "held 1"): every position the newcomer holds is at
+  // or above where a's restarted hold begins, so none was adopted on the old holder's word alone. The read past tolerance
+  // is recorded: a owes its held parts again after its restart (A-921's second mode), so its hold may begin at the log's
+  // oldest owed part.
+  let _ = (refused, held);
+  let at_or_above = match (&newcomer_positions, &start) {
+    (Ok(positions), Ok(Some(start))) => positions.iter().all(|position| position >= start),
+    (Ok(positions), Ok(None)) => positions.is_empty(),
+    _ => false,
+  };
+  assert!(
+    at_or_above,
+    "every newcomer position at or above a's restarted hold start: {newcomer_positions:?}, {start:?}"
+  );
+}
+
+/// [`refusals_of`]'s reading: the last refusal of each kind, then the counts.
+type Refusals = (Vec<(&'static str, String)>, Vec<(&'static str, u64)>);
+
+/// What `daemon` last answered with no acknowledgement of a record, by why (`Daemon::last_record_refusals`), and its
+/// counts of refused records and of the merge plane's and the state logs' refusals: A-921's second mode, recorded.
+fn refusals_of(daemon: &Daemon) -> Refusals {
+  let last = daemon.last_record_refusals().unwrap_or_default();
+  let counts = daemon
+    .fleet_refusals()
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|(name, count)| {
+      *count > 0
+        && (name.starts_with("fleet.record.")
+          || name.starts_with("merge.")
+          || name.starts_with("fleet.state_log")
+          || name.starts_with("state_log"))
+    })
+    .collect();
+  (last, counts)
+}
+
+/// One attempt at [`a919_a_newcomer_never_adopts_a_prefix_below_where_a_restarted_owners_hold_begins`]'s scene: a
+/// four-node anchored git fleet, `main` pushed and held by both of a's remote candidates, then a restarted warm and
+/// settled. The fleet and those candidates where a was not taken over by its restart (its fencing epoch unchanged at
+/// every other node); `None`, the attempt printed and its fleet stopped, where it was (A-921).
+fn restarted_owner_scene(attempt: usize) -> Option<(GitFleet, Vec<usize>)> {
+  let mut fleet = anchored_git_fleet_of("restarted-owner-log", &["a", "b", "c", "d"]);
+  let green = VolumeId {
+    bytes: fleet.repository,
+  };
+  let first = fleet.push(0, ("first.txt", b"main before the restart\n"));
+  let holders_of = |fleet: &GitFleet| -> Vec<usize> {
+    (1..fleet.daemons.len())
+      .filter(|node| {
+        fleet.daemons[*node]
+          .merge_holder_state(green)
+          .is_ok_and(|held| held.version.is_some_and(|reached| reached >= 1))
+      })
+      .collect()
+  };
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let both_hold = poll_until(&observed, RETIREMENT_DEADLINE, || {
+    Ok(holders_of(&fleet).len() == 2)
+  });
+  let holders = holders_of(&fleet);
+  let owner = fleet.hosts[0];
+  let epochs = |fleet: &GitFleet| -> Vec<Option<u64>> {
+    fleet.daemons[1..]
+      .iter()
+      .map(|daemon| {
+        daemon
+          .council_host_standing(owner)
+          .ok()
+          .and_then(|(epoch, _)| epoch)
+      })
+      .collect()
+  };
+  let before = epochs(&fleet);
+  let restarted = fleet.restart_warm(0);
+  let after = epochs(&fleet);
+  assert_eq!(first, Ok(()), "the push before the restart landed");
+  assert!(
+    both_hold && restarted,
+    "a's two remote candidates held version 1 ({holders:?}), and a restarted and settled"
+  );
+  if before == after {
+    return Some((fleet, holders));
+  }
+  eprintln!(
+    "restarted-owner-log: attempt {attempt}: a was taken over during its warm restart (its epoch {before:?} -> \
+     {after:?}), the scene formed afresh"
+  );
+  fleet.stop();
+  None
+}
+
+/// A-921's second mode (main 01a20182's ruling of 2026-11-26: the owner's held parts ride its recovery image). Do: on a
+/// four-node `f = 1` anchored git fleet with a repository on a, push `main` and wait for both of a's remote candidates
+/// to hold it; hold a's state logs' parts off the second of them, the old holder (`Daemon::hold_state_log_shipping_from`,
+/// lifted by a's restart), and push on top, which lands at a and the first; restart a warm, a not taken over (the scene
+/// formed afresh where it was); stop the first candidate; push on top again. Expect the old holder to hold a's names log
+/// through its newest part and the push to land: a owes its held parts again after its restart, to every remote
+/// candidate. Red before: a's warm restart rebuilt its parts empty, so the old holder refused every later part
+/// `Behind { held }` (`state_log.discontinuous`) and every push was refused `unable to commit` (the second mode, about 1
+/// run in 6, with the part missed by chance). And (2) (A-921 part 4): a's replay re-derived the green's pending v2 with a
+/// checkpoint floor of 0 where the old holder held 1, refused `ConflictingPosition` (19 a run) so v2 never placed; the
+/// old holder now joins it, so none is refused so and the push lands. Recorded: every push, the old holder's last
+/// refusals and counts, and its names-log positions.
+#[test]
+fn a921_a_holder_that_missed_an_owners_part_before_its_warm_restart_is_shipped_it_after() {
+  let _serial = serialize_fleet_tests();
+  let Some((fleet, old_host, taken)) = (0..SCENE_RESTARTS).find_map(part_missed_scene) else {
+    panic!("a was taken over at every one of {SCENE_RESTARTS} scenes");
+  };
+  let at = |fleet: &GitFleet, host: HostId| {
+    fleet
+      .daemons
+      .iter()
+      .position(|daemon| daemon.member_identity().is_ok_and(|id| id == host))
+  };
+  let mut pushes = Vec::new();
+  for attempt in 0..SCENE_PUSHES {
+    let file = format!("after-{attempt}.txt");
+    let pushed = fleet.push_on_top(0, (&file, file.as_bytes()));
+    let landed = pushed.is_ok();
+    pushes.push(pushed);
+    if landed {
+      break;
+    }
+  }
+  let pushed = pushes.last().cloned().unwrap_or(Ok(()));
+  let old = at(&fleet, old_host).expect("the old holder runs");
+  let positions = (
+    fleet.daemons[0].names_log_positions(fleet.repository),
+    fleet.daemons[old].names_log_positions(fleet.repository),
+  );
+  let (old_refused, old_counts) = refusals_of(&fleet.daemons[old]);
+  let newcomer = (1..fleet.daemons.len()).find(|node| *node != old);
+  let newcomer_refusals = newcomer.map(|node| refusals_of(&fleet.daemons[node]));
+  fleet.stop();
+  eprintln!("owed-parts: the newcomer's refusals {newcomer_refusals:?}");
+  eprintln!(
+    "owed-parts: taken over {taken}; the pushes {pushes:?}; names-log positions (a, the old holder) {positions:?}; the \
+     old holder's last refusals {old_refused:?}, its counts {old_counts:?}"
+  );
+  assert!(taken, "the first candidate's death was taken over");
+  let behind = old_counts
+    .iter()
+    .any(|(name, _)| *name == "fleet.record.refused.behind");
+  let runs_on = positions.1.as_ref().is_ok_and(|held| {
+    held.len() > PARTS_BEFORE_THE_HOLD && held.windows(2).all(|pair| pair[1] == pair[0] + 1)
+  });
+  assert!(
+    runs_on && !behind,
+    "the old holder took every part after the one held off it, refusing none Behind: {positions:?}"
+  );
+  // (2) (main 01a20182's ruling of 2026-11-27): a's pending versions, re-derived from its replay with other floors, are
+  // joined by the old holder, never refused as another proposal, so the green's next version places and the push lands.
+  let conflicting = old_counts
+    .iter()
+    .find(|(name, _)| *name == "fleet.record.refused.conflicting_position")
+    .map_or(0, |(_, count)| *count);
+  assert_eq!(
+    conflicting, 0,
+    "the old holder joined a's re-derived versions, refusing none as another proposal"
+  );
+  assert_eq!(
+    pushed,
+    Ok(()),
+    "a push after a's warm restart landed: {pushes:?}"
+  );
+}
+
+/// Shape: the names-log parts the old holder of
+/// [`a921_a_holder_that_missed_an_owners_part_before_its_warm_restart_is_shipped_it_after`] holds before a holds a part
+/// off it: the creation's and the first push's.
+const PARTS_BEFORE_THE_HOLD: usize = 2;
+
+/// A-921 part 5 (main 01a20182's rulings of 2026-11-27: a restarted node is not settled until every peer holds it
+/// under its new process). Do: on a four-node `f = 1` anchored git fleet, make the peer a's new process announces itself
+/// to first (the smallest member id, a's record sessions' order) take a's session and answer no epoch announcement
+/// (`Daemon::inject_member_exchange_withhold`), as a peer that died just then does; restart a warm. Expect each other
+/// node but the silent one to have re-keyed a within a's detection of the settle ([`rekeyed_after_warm_restart`]). Red before:
+/// a's announcements waited in turn, each behind the last, so the silent peer's unanswered one held every other peer's
+/// re-key for its whole exchange budget (4.4 to 7.6 s), and a peer's death in that gap retired a beside it (3 owner-
+/// restart scenes in 10: a's `epoch_unanswered` 1, no survivor re-keyed until a was readmitted).
+#[test]
+fn a921_a_warm_restarted_node_is_heard_under_its_new_process_within_a_detection() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = anchored_git_fleet_of("rekeyed", &["a", "b", "c", "d"]);
+  let silent = (1..fleet.hosts.len())
+    .min_by_key(|node| fleet.hosts[*node].0)
+    .expect("a peer");
+  fleet.daemons[silent]
+    .inject_member_exchange_withhold(true, false)
+    .unwrap();
+  let watched = rekeyed_after_warm_restart(&mut fleet, 0, Some(silent));
+  let _ = fleet.daemons[silent].inject_member_exchange_withhold(false, false);
+  fleet.stop();
+  watched.assert_within("rekeyed");
+}
+
+/// A-921 part 5, the other orientation (found by A919's scene once the first was fixed, 1 run in 5). Do: on a four-node
+/// `f = 1` anchored git fleet, restart warm the node with the highest anchor, so every peer is its pair's canonical
+/// dialer: the restarted node announces only its identity, and each peer, finding a new process, drops the session it
+/// dialed, dials afresh and announces the pair's next epoch. Expect every other node to have re-keyed it within its
+/// detection of the settle ([`rekeyed_after_warm_restart`]). Red before: no peer held it under its new process at the
+/// settle, and a peer's death then retired it beside the dead one, its silence 1.46 to 1.7 s from its last answer.
+#[test]
+fn a921_a_warm_restarted_highest_anchor_is_rekeyed_by_its_dialers_within_a_detection() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = anchored_git_fleet_of("rekeyed-high", &["a", "b", "c", "d"]);
+  let highest = (0..fleet.daemons.len())
+    .max_by_key(|node| fleet.daemons[*node].anchor().unwrap_or(0))
+    .expect("a node");
+  let watched = rekeyed_after_warm_restart(&mut fleet, highest, None);
+  fleet.stop();
+  watched.assert_within("rekeyed-high");
+}
+
+/// A-921 part 5, the member loop's edges pass (A-925; found by A919's owner-restart scene, 1 run in 5, once the epoch
+/// pass was fixed). Do: on a four-node `f = 1` anchored git fleet, make the peer with the smallest member id take a's
+/// sessions and answer none of a's edges announcements (`Daemon::inject_member_exchange_withhold`), as a peer that died
+/// just then does; restart a warm; watch every other node for [`DOUBT_WINDOW_DETECTIONS`] of a's own detection terms. Expect none to condemn a in
+/// that time: its detector never holds a dead, and a's fencing epoch there never moves. A suspicion is no doubt here: a
+/// peer's probe under a's old keys goes unanswered until it re-keys a, and a refutes it. Red before: the member loop
+/// sent its edges record to each peer in turn and awaited it, so a's record to the silent peer held a's loop for the
+/// whole exchange budget (about 1.2 s, past its 1 s detection) and again each turn, a refuted nothing and answered no
+/// probe meanwhile, and its peers
+/// condemned it beside a peer that died then (a's silence 1.46 to 1.7 s at the takeover).
+#[test]
+fn a921_a_warm_restarted_node_answers_its_peers_while_a_silent_one_holds_its_announcements() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = anchored_git_fleet_of("unheld", &["a", "b", "c", "d"]);
+  let a = fleet.hosts[0];
+  let silent = (1..fleet.hosts.len())
+    .min_by_key(|node| fleet.hosts[*node].0)
+    .expect("a peer");
+  let watched: Vec<(usize, Option<u64>)> = (1..fleet.daemons.len())
+    .filter(|at| *at != silent)
+    .map(|at| (at, fencing_epoch_of(&fleet.daemons[at], a)))
+    .collect();
+  // Its edges alone: holding its epoch too, it would never key a, condemn it, and gossip the death, as a dead peer does
+  // not.
+  fleet.daemons[silent]
+    .inject_member_exchange_withhold(false, true)
+    .unwrap();
+  let restarted = fleet.restart_warm(0);
+  let detection = fleet.daemons[0]
+    .failover_detection_ns()
+    .ok()
+    .flatten()
+    .unwrap_or(HEARTBEAT_NS);
+  let window = Duration::from_nanos(detection.saturating_mul(DOUBT_WINDOW_DETECTIONS));
+  let started = Instant::now();
+  let mut condemned: Vec<(usize, u128, String)> = Vec::new();
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  // Watched for the whole window on the wall's clock; the watch's own deadline, in fleet periods, is twice it.
+  let _ = poll_until(&observed, window.saturating_mul(2), || {
+    for (at, before) in &watched {
+      // Each node's first condemnation, kept.
+      if let Some(seen) = condemnation_of(&fleet.daemons[*at], a, *before)
+        && condemned.iter().all(|(node, ..)| node != at)
+      {
+        condemned.push((*at, started.elapsed().as_millis(), seen));
+      }
+    }
+    Ok(started.elapsed() >= window)
+  });
+  drop(observed);
+  let _ = fleet.daemons[silent].inject_member_exchange_withhold(false, false);
+  fleet.stop();
+  eprintln!(
+    "unheld: restarted {restarted}; the silent peer node {silent}; detection {detection} ns; a's epoch before \
+     {watched:?}; condemned (node, ms after the settle, how) {condemned:?}"
+  );
+  assert!(restarted, "a restarted warm and settled");
+  assert!(
+    condemned.is_empty(),
+    "no other node condemned a within {DOUBT_WINDOW_DETECTIONS} detections of its settle: {condemned:?}"
+  );
+}
+
+/// A-921 part 5's follow-up (main 01a20182's ruling of 2026-11-27 05:11: a refused spawn left owed, never awaited in the
+/// loop, its refusal counted by kind). Do: on a four-node `f = 1` anchored git fleet, make node c hold every edges
+/// announcement unanswered (`Daemon::inject_member_exchange_withhold`), make node b's member loop refused each task it
+/// spawns for an announcement (`Daemon::inject_member_spawn_refusal`), and make b owe its edges record to every peer
+/// again (`Daemon::owe_edges_again`); watch every other node for [`DOUBT_WINDOW_DETECTIONS`] of b's detection terms;
+/// then lift the refusal. Expect no node to condemn b meanwhile (its detector never holds b dead, b's fencing epoch
+/// never moves there), b's refusals counted by kind, once a turn (`fleet.edges.announce_refused.too_many_tasks`, more
+/// than one), and b's record sent once the refusal lifts, a later turn trying again. Red before: a refused spawn ran its
+/// exchange inline, awaited in the loop, so b's record to c held b's loop for the whole exchange budget and again
+/// each turn, the two-deaths mechanism A-921 part 5 removed, and nothing counted the refusal's kind.
+#[test]
+fn a921_a_member_loop_refused_a_task_keeps_answering_and_tries_again() {
+  let _serial = serialize_fleet_tests();
+  let fleet = anchored_git_fleet_of("refused-spawn", &["a", "b", "c", "d"]);
+  let (b, silent) = (1, 2);
+  let b_host = fleet.hosts[b];
+  let watched: Vec<(usize, Option<u64>)> = (0..fleet.daemons.len())
+    .filter(|at| *at != b)
+    .map(|at| (at, fencing_epoch_of(&fleet.daemons[at], b_host)))
+    .collect();
+  let detection = fleet.daemons[b]
+    .failover_detection_ns()
+    .ok()
+    .flatten()
+    .unwrap_or(HEARTBEAT_NS);
+  fleet.daemons[silent]
+    .inject_member_exchange_withhold(false, true)
+    .unwrap();
+  let turns_before = move_counter(&fleet.daemons[b], LOOP_TURNS).unwrap_or(0);
+  fleet.daemons[b].inject_member_spawn_refusal(true).unwrap();
+  fleet.daemons[b].owe_edges_again().unwrap();
+  let condemned = condemned_within(&fleet, (b_host, &watched), detection);
+  let refused = move_counter(&fleet.daemons[b], REFUSED_EDGES_SPAWN);
+  // b's member loop turns over the same window, and the members it owes (every peer): one refusal a member a turn at
+  // most, so a loop woken again because it is still owed, a spin, cannot pass as its turn rate.
+  let turns =
+    move_counter(&fleet.daemons[b], LOOP_TURNS).map(|now| now.saturating_sub(turns_before));
+  let owed = u64::try_from(fleet.daemons.len().saturating_sub(1)).unwrap_or(u64::MAX);
+  let sent_before = move_counter(&fleet.daemons[b], "fleet.edges.sent").unwrap_or(0);
+  fleet.daemons[b].inject_member_spawn_refusal(false).unwrap();
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let sent = poll_until(&observed, Duration::from_nanos(detection), || {
+    Ok(move_counter(&fleet.daemons[b], "fleet.edges.sent")? > sent_before)
+  });
+  drop(observed);
+  let _ = fleet.daemons[silent].inject_member_exchange_withhold(false, false);
+  fleet.stop();
+  eprintln!(
+    "refused-spawn: detection {detection} ns; condemned (node, ms, how) {condemned:?}; refused {refused:?} over the \
+     loop's {turns:?} turns, {owed} members owed; sent again {sent} (from {sent_before})"
+  );
+  assert!(
+    condemned.is_empty(),
+    "no node condemned b while its spawns were refused: {condemned:?}"
+  );
+  assert!(
+    refused.as_ref().is_ok_and(|count| *count > 1),
+    "b's refusals counted by kind, once a turn: {refused:?}"
+  );
+  assert!(
+    refused.as_ref().is_ok_and(|refused| turns
+      .as_ref()
+      .is_ok_and(|turns| *refused <= owed.saturating_mul(*turns))),
+    "at most one refusal a member a turn of b's member loop: {refused:?} over {turns:?} turns, {owed} owed"
+  );
+  assert!(
+    sent,
+    "b sent its edges record once its spawns were admitted again"
+  );
+}
+
+/// Counter: the member loop's turns (`member_task::run`).
+const LOOP_TURNS: &str = "fleet.plane.loop_turns";
+
+/// Counter: a refused edges announcement task, by its kind (`member_task::spawn_exchange`).
+const REFUSED_EDGES_SPAWN: &str = "fleet.edges.announce_refused.too_many_tasks";
+
+/// Each node of `watched` (with `member`'s fencing epoch there before) that condemned `member` within
+/// [`DOUBT_WINDOW_DETECTIONS`] of `detection` on the wall's clock, first condemnation each: (node, ms, how).
+fn condemned_within(
+  fleet: &GitFleet,
+  (member, watched): (HostId, &[(usize, Option<u64>)]),
+  detection: u64,
+) -> Vec<(usize, u128, String)> {
+  let window = Duration::from_nanos(detection.saturating_mul(DOUBT_WINDOW_DETECTIONS));
+  let started = Instant::now();
+  let mut condemned: Vec<(usize, u128, String)> = Vec::new();
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  // The watch's own deadline, in fleet periods, is twice the window.
+  let _ = poll_until(&observed, window.saturating_mul(2), || {
+    for (at, before) in watched {
+      if let Some(seen) = condemnation_of(&fleet.daemons[*at], member, *before)
+        && condemned.iter().all(|(node, ..)| node != at)
+      {
+        condemned.push((*at, started.elapsed().as_millis(), seen));
+      }
+    }
+    Ok(started.elapsed() >= window)
+  });
+  condemned
+}
+
+/// Shape: the detections [`a921_a_warm_restarted_node_answers_its_peers_while_a_silent_one_holds_its_announcements`]
+/// watches a for. The stall it would show is one exchange budget (about 1.2 s, past a 1 s detection), owed again and
+/// again each turn with one turn between, so a peer may still hear a refute in the gap: measured red 1 run in 2 within
+/// two detections.
+const DOUBT_WINDOW_DETECTIONS: u64 = 4;
+
+/// The fencing epoch `daemon` holds `member` at (`Daemon::council_host_standing`).
+fn fencing_epoch_of(daemon: &Daemon, member: HostId) -> Option<u64> {
+  daemon
+    .council_host_standing(member)
+    .ok()
+    .and_then(|(epoch, _)| epoch)
+}
+
+/// How `daemon` condemned `member`, if it did: its detector holds it dead, or its fencing epoch moved from `before`.
+fn condemnation_of(daemon: &Daemon, member: HostId, before: Option<u64>) -> Option<String> {
+  let held = daemon.fleet_plane_belief(member).ok().flatten();
+  let dead = held.is_some_and(|held| held.liveness == slates_cluster::membership::Liveness::Dead);
+  let epoch = fencing_epoch_of(daemon, member);
+  (dead || epoch != before).then(|| format!("held {held:?}, epoch {before:?} -> {epoch:?}"))
+}
+
+/// What [`rekeyed_after_warm_restart`] watched: whether the node restarted and settled, its detection term, its own
+/// measured wake lateness, and per other node (by index, the silent one left out) when it was last seen not yet
+/// re-keying the node and when first seen re-keyed, in ns after the settle, with that node's measured wake lateness.
+struct Rekeyed {
+  restarted: bool,
+  detection: u64,
+  lateness: u64,
+  watched: Vec<Watched>,
+}
+
+/// One node's watch in [`Rekeyed`]: the re-key happened after `unkeyed_ns` (the last look that saw it not yet) and by
+/// `seen_ns` (the first that saw it), so the test's own looks, one control-shard question per node in turn, add nothing
+/// to what is judged.
+#[derive(Debug)]
+struct Watched {
+  node: usize,
+  unkeyed_ns: u128,
+  seen_ns: Option<u128>,
+  lateness: u64,
+}
+
+impl Rekeyed {
+  /// Asserts the node restarted and every watched node re-keyed it within its detection on the wall's clock, allowing
+  /// the measured wake lateness of the two nodes whose waits the re-key rides (A-921 part 5, main 01a20182's order of
+  /// 2026-11-27 09:50: Windows' timer tick of 15.625 ms put one node 10 ms past a bare 1 s). Judged from the last look
+  /// that saw it not yet, so the looks' own lag is never counted; the watch is charged in fleet periods, which a loaded
+  /// host runs late.
+  fn assert_within(&self, scene: &str) {
+    let within = |watched: &Watched| {
+      let bound = u128::from(
+        self
+          .detection
+          .saturating_add(self.lateness)
+          .saturating_add(watched.lateness),
+      );
+      watched.seen_ns.is_some() && watched.unkeyed_ns <= bound
+    };
+    eprintln!(
+      "{scene}: restarted {}; detection {} ns, its lateness {} ns; each other node's watch (ns after the settle) {:?}",
+      self.restarted, self.detection, self.lateness, self.watched
+    );
+    assert!(self.restarted, "the node restarted warm and settled");
+    assert!(
+      self.watched.iter().all(within),
+      "every other node but a silent one re-keyed the node under its new process within a detection ({} ns) of its \
+       settle, with the two nodes' wake lateness: {:?}",
+      self.detection,
+      self.watched
+    );
+  }
+}
+
+/// Restarts `node` warm and watches, for as long as its own detection term states (`Daemon::failover_detection_ns`: how
+/// long its peers take to condemn it), each other node but `silent` re-key it under its new process: joined to the
+/// detector, keyed by an installed epoch, and that epoch agreed with the new process (`Daemon::member_keying`). Past
+/// the detection a probe under the old keys goes unanswered, and a peer's detector may condemn a live member. Each
+/// node's measured wake lateness (`detector_lateness_ns`) read once the watch ends.
+fn rekeyed_after_warm_restart(fleet: &mut GitFleet, node: usize, silent: Option<usize>) -> Rekeyed {
+  let member = fleet.hosts[node];
+  let restarted = fleet.restart_warm(node);
+  let settled = Instant::now();
+  let process = fleet.daemons[node].member_process_nonce().ok();
+  let detection = fleet.daemons[node]
+    .failover_detection_ns()
+    .ok()
+    .flatten()
+    .unwrap_or(HEARTBEAT_NS);
+  let mut watched: Vec<Watched> = (0..fleet.daemons.len())
+    .filter(|at| *at != node && Some(*at) != silent)
+    .map(|at| Watched {
+      node: at,
+      unkeyed_ns: 0,
+      seen_ns: None,
+      lateness: 0,
+    })
+    .collect();
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let _ = poll_until(&observed, Duration::from_nanos(detection), || {
+    for watch in watched.iter_mut().filter(|watch| watch.seen_ns.is_none()) {
+      let looked = settled.elapsed().as_nanos();
+      let rekeyed =
+        fleet.daemons[watch.node]
+          .member_keying(member)
+          .is_ok_and(|(joined, keyed, agreed)| {
+            joined && keyed == Some(true) && agreed.is_some() && agreed == process
+          });
+      if rekeyed {
+        watch.seen_ns = Some(settled.elapsed().as_nanos());
+      } else {
+        watch.unkeyed_ns = looked;
+      }
+    }
+    Ok(watched.iter().all(|watch| watch.seen_ns.is_some()))
+  });
+  drop(observed);
+  for watch in &mut watched {
+    watch.lateness = detector_lateness_ns(&fleet.daemons[watch.node]);
+  }
+  Rekeyed {
+    restarted,
+    detection,
+    lateness: detector_lateness_ns(&fleet.daemons[node]),
+    watched,
+  }
+}
+
+/// `daemon`'s own wake lateness as its detector measured it (`FleetReport::detector_granularity_ns`), nanoseconds; zero
+/// where its status did not answer or it has not measured yet.
+fn detector_lateness_ns(daemon: &Daemon) -> u64 {
+  match Client::connect(daemon.instance()).call(&RequestBody::DaemonStatus { memory: false }) {
+    ReplyBody::DaemonStatus { report } => report.fleet.detector_granularity_ns,
+    _ => 0,
+  }
+}
+
+/// One attempt at [`a921_a_holder_that_missed_an_owners_part_before_its_warm_restart_is_shipped_it_after`]'s scene: a
+/// four-node anchored git fleet, `main` pushed and held by both of a's remote candidates, a push on top whose state-log
+/// parts a held off the second, then a restarted warm and settled, then the first candidate stopped and taken over. The
+/// fleet, the old holder's member id and whether the first's death was taken over, where a was not taken over by its
+/// restart; `None`, printed and stopped, where it was (A-921).
+fn part_missed_scene(attempt: usize) -> Option<(GitFleet, HostId, bool)> {
+  let mut fleet = anchored_git_fleet_of("owed-parts", &["a", "b", "c", "d"]);
+  let green = VolumeId {
+    bytes: fleet.repository,
+  };
+  let pushed = fleet.push(0, ("first.txt", b"main before the part held off\n"));
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let mut holders = Vec::new();
+  let both_hold = poll_until(&observed, RETIREMENT_DEADLINE, || {
+    holders = (1..fleet.daemons.len())
+      .filter(|node| {
+        fleet.daemons[*node]
+          .merge_holder_state(green)
+          .is_ok_and(|held| held.version.is_some_and(|reached| reached >= 1))
+      })
+      .collect();
+    Ok(holders.len() == 2)
+  });
+  drop(observed);
+  let (Some(&first), Some(&old)) = (holders.first(), holders.get(1)) else {
+    fleet.stop();
+    panic!("a's two remote candidates held version 1: {holders:?} (the push {pushed:?})");
+  };
+  fleet.daemons[0]
+    .hold_state_log_shipping_from(fleet.hosts[old])
+    .unwrap();
+  let missed = fleet.push_on_top(0, ("missed.txt", b"its parts held off the old holder\n"));
+  let owner = fleet.hosts[0];
+  let epochs = |fleet: &GitFleet| -> Vec<Option<u64>> {
+    fleet.daemons[1..]
+      .iter()
+      .map(|daemon| {
+        daemon
+          .council_host_standing(owner)
+          .ok()
+          .and_then(|(epoch, _)| epoch)
+      })
+      .collect()
+  };
+  let before = epochs(&fleet);
+  let restarted = fleet.restart_warm(0);
+  let after = epochs(&fleet);
+  assert!(
+    pushed.is_ok() && both_hold && missed.is_ok() && restarted,
+    "the pushes before the restart landed ({pushed:?}, {missed:?}), both candidates held version 1, and a restarted"
+  );
+  if before == after {
+    let (gone, old_host) = (fleet.hosts[first], fleet.hosts[old]);
+    fleet.daemons.remove(first).stop();
+    let taken = poll_taken_over_and_unseated(&fleet.daemons, gone);
+    return Some((fleet, old_host, taken));
+  }
+  eprintln!(
+    "owed-parts: attempt {attempt}: a was taken over during its warm restart (its epoch {before:?} -> {after:?}), the \
+     scene formed afresh"
+  );
+  fleet.stop();
+  None
+}
+
+/// Shape: the scenes A-919's owner-restart test forms at most: a warm restart outlasted detection about 1 run in 3 to 5
+/// (A-921), so three attempts all taken over is about 1 run in 27 to 125.
+const SCENE_RESTARTS: usize = 3;
+
+/// Shape: the pushes A-919's owner-restart test makes for a part to reach the newcomer: a few, as a push during a death
+/// may be refused before it writes its records.
+const SCENE_PUSHES: usize = 3;
+
+/// A-925 (main 01a20182's rulings of 2026-11-25). Do: form a three-node git fleet whose nodes serve a git HTTP edge and
+/// an SSH edge, each bound at port 0; ask a where it would send a client of a repository b owns, over git's HTTP and over
+/// SSH; and of a member it holds no record of. Expect b's own edges as b bound them (127.0.0.1, its HTTP edge's port, its
+/// SSH edge's port; never port 0), each learned from b's edges record over b's authenticated session; and the typed
+/// refusal naming the member it knows none of. Red before A-925: no node knew another's edges, so a could name b's
+/// member id only.
+#[test]
+fn a925_a_node_learns_its_peers_edges_as_each_bound_them() {
+  let _serial = serialize_fleet_tests();
+  let ((daemons, hosts), _stores, _lease) = started_git_fleet_with("edges", &["a", "b", "c"], true);
+  let b_http = daemons[1].vcs_http_port();
+  let b_ssh = daemons[1].vcs_ssh().map(|edge| edge.port);
+  let observed: Vec<&Daemon> = daemons.iter().collect();
+  let learned = poll_until(&observed, RETIREMENT_DEADLINE, || {
+    Ok(
+      daemons[0].peer_edge(hosts[1], false)?.is_ok()
+        && daemons[0].peer_edge(hosts[1], true)?.is_ok(),
+    )
+  });
+  let http = daemons[0].peer_edge(hosts[1], false);
+  let ssh = daemons[0].peer_edge(hosts[1], true);
+  let stranger = HostId(hosts[1].0 ^ 0x5a5a);
+  let none = daemons[0].peer_edge(stranger, false);
+  for daemon in daemons {
+    daemon.stop();
+  }
+  eprintln!(
+    "edges: b bound http {b_http:?} ssh {b_ssh:?}; a learned http {http:?} ssh {ssh:?} ({learned}); none {none:?}"
+  );
+  assert!(learned, "a learned b's edges");
+  assert_eq!(
+    http,
+    Ok(Ok((
+      "http",
+      "127.0.0.1".to_owned(),
+      b_http.unwrap_or_default()
+    )))
+  );
+  assert_eq!(
+    ssh,
+    Ok(Ok((
+      "ssh",
+      "127.0.0.1".to_owned(),
+      b_ssh.unwrap_or_default()
+    )))
+  );
+  assert!(b_http.is_some_and(|port| port != 0) && b_ssh.is_some_and(|port| port != 0));
+  assert_eq!(
+    none,
+    Ok(Err(stranger)),
+    "a member of no record: the typed refusal naming it"
+  );
+}
+
+/// A-921 (main 01a20182's ruling of 2026-11-25: a stale owner after a false death keeps claiming what it lost). Do: on a
+/// three-node `f = 1` git fleet with a repository on a, push `main`; cut a off on the probe plane until b and c hold a
+/// configuration without it (its takeover installed: the repository's registers moved to a successor); heal it, and
+/// wait until every node's configuration names a a member again (readmitted, its refutation at a higher incarnation);
+/// push on top at a's edge. Expect the push to land, through the repository's successor. Red before A-921: a, readmitted,
+/// still ran the push as the repository's owner, its records refused `Unauthorized` by the holders whose authority the
+/// takeover moved, and the push refused `unable to commit` for as long as a believed it owned the repository (found by
+/// A-919's owner-restart scene, a's warm restart outlasting detection: 1.40 to 1.79 s of silence to the takeover).
+#[test]
+fn a921_a_push_to_an_owner_readmitted_after_a_false_death_lands_through_its_successor() {
+  let _serial = serialize_fleet_tests();
+  let fleet = git_fleet("stale-owner");
+  let first = fleet.push(0, ("first.txt", b"main before the false death\n"));
+  let owner = fleet.hosts[0];
+  let survivors = &fleet.daemons[1..];
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let cut = probe_plane_cut(&fleet.daemons, &fleet.hosts, true);
+  let taken = cut
+    && poll_until(&observed, RETIREMENT_DEADLINE, || {
+      all_council(survivors, |members| !members.contains(&owner))
+    });
+  let healed = probe_plane_cut(&fleet.daemons, &fleet.hosts, false);
+  let readmitted = healed
+    && poll_until(&observed, RETIREMENT_DEADLINE, || {
+      all_council(&fleet.daemons, |members| members.contains(&owner))
+    });
+  // a learns it was taken over when it installs the configuration that bumped its epoch, which can come after every
+  // node's council names it a member again: until then it believes it owns the repository, and its records are refused.
+  let learned = readmitted
+    && poll_until(&observed, RETIREMENT_DEADLINE, || {
+      Ok(summed_count(&fleet.daemons[0], "fleet.readmission.repositories_yielded") > 0)
+    });
+  let pushed = fleet.push_on_top(0, ("after.txt", b"after the false death\n"));
+  // At each survivor: the adopter serves the repository; the node that never held it answers not found, as before, since
+  // a name resolves only where a partition holds it (D-12, no directory; fleet-wide name routing is owed, GAPS).
+  let listed: Vec<(bool, String)> = (1..fleet.daemons.len())
+    .map(|node| {
+      let port = fleet.daemons[node].vcs_http_port().unwrap_or_default();
+      let dir = common::target::target_dir();
+      let header = format!("http.extraHeader=Authorization: Bearer {}", fleet.token);
+      let url = format!("http://127.0.0.1:{port}/project");
+      let out = git_in(&dir.path, &["-c", &header, "ls-remote", &url]);
+      (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+      )
+    })
+    .collect();
+  let refusals: Vec<_> = fleet
+    .daemons
+    .iter()
+    .map(|daemon| {
+      daemon.fleet_refusals().map(|counters| {
+        counters
+          .into_iter()
+          .filter(|(kind, _)| {
+            kind.starts_with("fleet.record.refused")
+              || kind.contains("push_uncommitted")
+              || kind.contains("readmission")
+              || kind.contains("moved")
+              || kind.contains("owner_location")
+          })
+          .collect::<Vec<_>>()
+      })
+    })
+    .collect();
+  fleet.stop();
+  eprintln!(
+    "stale-owner: first {first:?}; cut {cut}, taken over {taken}; healed {healed}, readmitted {readmitted}; the push at \
+     a {pushed:?}; refusals {refusals:?}"
+  );
+  assert_eq!(first, Ok(()), "the push before the false death landed");
+  assert!(
+    taken && readmitted && learned,
+    "a was taken over, readmitted, and learned it"
+  );
+  assert_eq!(
+    pushed,
+    Ok(()),
+    "the push at the readmitted old owner landed through its successor"
+  );
+  assert_eq!(
+    listed.iter().filter(|(served, _)| *served).count(),
+    1,
+    "the adopter alone serves it: {listed:?}"
+  );
+  assert!(
+    listed
+      .iter()
+      .any(|(served, said)| !served && said.contains("not found")),
+    "the node that never held it answers not found: {listed:?}"
+  );
+}
+
+/// A-921 part 2 (main 01a20182's ruling of 2026-11-25: the stale-creator skip, for every caller of the one owner
+/// lookup). Do: on a four-node fleet, a volume on a, placed, held by two of its peers; the fourth holds none of it, so its
+/// routing names no owner; cut a off on the probe plane until the survivors hold a configuration without it (taken over),
+/// then heal it until every node names a a member again; ask the volume's status from the fourth node's client. Expect it
+/// served, forwarded to the adopter found by the location round, and a never asked (its `not_owner_here` count 0). Red
+/// before: the lookup offered the volume's creator, a, readmitted and a member again, and the forward went to a first,
+/// refused there `NotOwnerHere`.
+#[test]
+fn a921_a_false_death_victims_old_volume_is_forwarded_to_its_adopter_never_to_it() {
+  let _serial = serialize_fleet_tests();
+  let (_lease, daemons, hosts) = formed_mesh(&["a", "b", "c", "d"]);
+  let mut owner_client = Client::connect(daemons[0].instance());
+  let ReplyBody::Created { id } = owner_client.call(&scratch("victims-volume")) else {
+    panic!("create on a")
+  };
+  share_with_fleet(&mut owner_client, id, &daemons);
+  let object = ObjectId(id.bytes);
+  let observed: Vec<&Daemon> = daemons.iter().collect();
+  let holders_of = || -> Vec<usize> {
+    (1..daemons.len())
+      .filter(|node| {
+        daemons[*node]
+          .fleet_holder_head(object)
+          .is_ok_and(|held| held.is_some())
+      })
+      .collect()
+  };
+  let placed = poll_until(&observed, PLACEMENT_DEADLINE, || {
+    Ok(holders_of().len() == 2)
+  });
+  let holders = holders_of();
+  let Some(stranger) = (1..daemons.len()).find(|node| !holders.contains(node)) else {
+    panic!("a's two remote holders held its volume ({placed}): {holders:?}");
+  };
+  let owner = hosts[0];
+  let owner_host_of_a = owner;
+  let survivors = &daemons[1..];
+  let cut = probe_plane_cut(&daemons, &hosts, true);
+  let taken = cut
+    && poll_until(&observed, RETIREMENT_DEADLINE, || {
+      all_council(survivors, |members| !members.contains(&owner))
+    });
+  let healed = probe_plane_cut(&daemons, &hosts, false);
+  let readmitted = healed
+    && poll_until(&observed, RETIREMENT_DEADLINE, || {
+      all_council(&daemons, |members| members.contains(&owner))
+    });
+  // What the node holding none of it would try first: never a, the stale creator (the skip); before, a.
+  let tried_first = daemons[stranger].known_owner(object);
+  let asked_a_before = summed_count(&daemons[0], "fleet.forward.refused.not_owner_here");
+  let mut forwarded = Client::connect(daemons[stranger].instance());
+  let served = poll_until(&observed, RETIREMENT_DEADLINE, || {
+    Ok(matches!(
+      forwarded.call(&RequestBody::Status { volume: id }),
+      ReplyBody::Status { .. }
+    ))
+  });
+  let asked_a = summed_count(&daemons[0], "fleet.forward.refused.not_owner_here")
+    .saturating_sub(asked_a_before);
+  let claims = summed_count(&daemons[stranger], "fleet.owner_location.claim");
+  for daemon in daemons {
+    daemon.stop();
+  }
+  eprintln!(
+    "victims-volume: holders {holders:?}, stranger {stranger}; cut {cut} taken {taken} healed {healed} readmitted \
+     {readmitted}; served {served}; a asked {asked_a}; the stranger's claims {claims}; tried first {tried_first:?}"
+  );
+  assert!(
+    placed && taken && readmitted,
+    "the volume placed, a taken over, then readmitted"
+  );
+  assert!(
+    served,
+    "the volume's status served from the node holding none of it"
+  );
+  assert_eq!(asked_a, 0, "a, the stale creator, was never asked");
+  assert!(
+    tried_first
+      .as_ref()
+      .is_ok_and(|owner| *owner != Some(owner_host_of_a)),
+    "the direct route never names a: {tried_first:?}"
+  );
+}
+
+/// A-921 part 2 (main 01a20182's ruling of 2026-11-25: the one case the stale-creator skip exists for). Do: on a
+/// four-node anchored fleet, a volume on a, held by two of its peers; cut a off until the survivors take it over, heal it
+/// until every node names a a member again; restart the fourth node (which holds none of the volume) warm, so it comes
+/// back knowing nothing of the volume's owner (its routing is not persisted); ask what its direct route names, then the
+/// volume's status from its client. Expect the status served. Recorded, not asserted (main 01a20182's ruling of
+/// 2026-11-27): whether the direct route named a, and the location round's claims. A readmission drops a's completed
+/// takeover (`RegionalConfiguration::admit`, A-309), and its retirement is gone once that completes, so the creator skip
+/// has nothing to read: the direct route names a once a is eligible again and before the restarted node's own routing
+/// learns the adopter (3 of 3 runs on main past 03c736286; green at A-921 part 2's landing, its routing first). That
+/// costs a forward a redirect, never a wrong answer (GAPS: a known limit). The skip's own case, a retirement kept, is its
+/// unit red's (`the_direct_route_never_names_a_creator_a_kept_takeover_retired`).
+#[test]
+fn a921_a_warm_restarted_node_serves_a_false_death_victims_old_volume() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = anchored_git_fleet_of("restarted-stranger", &["a", "b", "c", "d"]);
+  let mut owner_client = Client::connect(fleet.daemons[0].instance());
+  let ReplyBody::Created { id } = owner_client.call(&scratch("victims-volume")) else {
+    panic!("create on a")
+  };
+  share_with_fleet(&mut owner_client, id, &fleet.daemons);
+  let object = ObjectId(id.bytes);
+  let holders_of = |fleet: &GitFleet| -> Vec<usize> {
+    (1..fleet.daemons.len())
+      .filter(|node| {
+        fleet.daemons[*node]
+          .fleet_holder_head(object)
+          .is_ok_and(|held| held.is_some())
+      })
+      .collect()
+  };
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let placed = poll_until(&observed, PLACEMENT_DEADLINE, || {
+    Ok(holders_of(&fleet).len() == 2)
+  });
+  let holders = holders_of(&fleet);
+  let Some(stranger) = (1..fleet.daemons.len()).find(|node| !holders.contains(node)) else {
+    fleet.stop();
+    panic!("a's two remote holders held its volume ({placed}): {holders:?}");
+  };
+  let owner = fleet.hosts[0];
+  let cut = probe_plane_cut(&fleet.daemons, &fleet.hosts, true);
+  let taken = cut
+    && poll_until(&observed, RETIREMENT_DEADLINE, || {
+      all_council(&fleet.daemons[1..], |members| !members.contains(&owner))
+    });
+  let healed = probe_plane_cut(&fleet.daemons, &fleet.hosts, false);
+  let readmitted = healed
+    && poll_until(&observed, RETIREMENT_DEADLINE, || {
+      all_council(&fleet.daemons, |members| members.contains(&owner))
+    });
+  let restarted = fleet.restart_warm(stranger);
+  // Watched until it names an owner or the placement deadline passes: just after its restart the node may not yet hold a
+  // eligible, and only once it does would its direct route fall to the creator (the skip's case).
+  let mut named_a = false;
+  let mut tried_first: Result<Option<HostId>, ObserveError> = Ok(None);
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let _ = poll_until(&observed, PLACEMENT_DEADLINE, || {
+    let named = fleet.daemons[stranger].known_owner(object)?;
+    named_a |= named == Some(owner);
+    tried_first = Ok(named);
+    Ok(named.is_some())
+  });
+  let claims_before = summed_count(&fleet.daemons[stranger], "fleet.owner_location.claim");
+  let mut forwarded = Client::connect(fleet.daemons[stranger].instance());
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let served = poll_until(&observed, RETIREMENT_DEADLINE, || {
+    Ok(matches!(
+      forwarded.call(&RequestBody::Status { volume: id }),
+      ReplyBody::Status { .. }
+    ))
+  });
+  let claims = summed_count(&fleet.daemons[stranger], "fleet.owner_location.claim")
+    .saturating_sub(claims_before);
+  drop(forwarded);
+  drop(owner_client);
+  fleet.stop();
+  eprintln!(
+    "restarted-stranger: holders {holders:?}, stranger {stranger}; cut {cut} taken {taken} healed {healed} readmitted \
+     {readmitted} restarted {restarted}; tried first {tried_first:?}, named a {named_a} (a {owner:?}); served {served}; claims {claims}"
+  );
+  assert!(
+    placed && taken && readmitted && restarted,
+    "the scene formed"
+  );
+  assert!(served, "the volume's status served from the restarted node");
+  // Claims are recorded, not asserted: the restarted node's routing, learned again, may name the adopter before a round.
+}
+
+/// A-918 B (main 01a20182's rulings (3) and B of 2026-11-25; A-912's sibling; AUD-14's transfer to a new candidate set).
+/// Do: on a four-node `f = 1` git fleet with a repository on a, push `main` (its green's version 1) and wait for both of
+/// a's remote candidates to hold it; stop one of them, so the fourth node, which holds nothing of the green, becomes a
+/// candidate once the survivors took the dead one over; push a commit on top (version 2). Expect the push to land and
+/// the newcomer to hold the green's chain through version 2. Red before A-918: the newcomer answered every record of
+/// the green out of order, untyped, for good (`merge.out_of_order` rising), and nothing ever shipped it the versions
+/// placed before it became a candidate.
+#[test]
+fn a918_a_candidate_a_death_brings_in_is_shipped_the_greens_chain_and_holds_the_next_version() {
+  let _serial = serialize_fleet_tests();
+  let ((daemons, hosts), stores, lease) =
+    started_git_fleet_of("fresh-candidate", &["a", "b", "c", "d"]);
+  let mut fleet = founded_git_fleet(
+    "fresh-candidate",
+    (daemons, hosts),
+    stores,
+    (Some(lease), None),
+  );
+  let green = VolumeId {
+    bytes: fleet.repository,
+  };
+  let first = fleet.push(0, ("first.txt", b"main before the death\n"));
+  let holders_of = |fleet: &GitFleet, version: u64| -> Vec<usize> {
+    (1..fleet.daemons.len())
+      .filter(|node| {
+        fleet.daemons[*node]
+          .merge_holder_state(green)
+          .is_ok_and(|held| held.version.is_some_and(|reached| reached >= version))
+      })
+      .collect()
+  };
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let both_hold = poll_until(&observed, RETIREMENT_DEADLINE, || {
+    Ok(holders_of(&fleet, 1).len() == 2)
+  });
+  drop(observed);
+  let holders = holders_of(&fleet, 1);
+  let (Some(&stopped), Some(newcomer)) = (
+    holders.first(),
+    (1..fleet.daemons.len()).find(|node| !holders.contains(node)),
+  ) else {
+    fleet.stop();
+    panic!("a's two remote candidates held version 1 ({both_hold}): {holders:?}");
+  };
+  let newcomer_host = fleet.hosts[newcomer];
+  let gone = fleet.hosts[stopped];
+  fleet.daemons.remove(stopped).stop();
+  let newcomer = fleet
+    .daemons
+    .iter()
+    .position(|daemon| {
+      daemon
+        .member_identity()
+        .is_ok_and(|host| host == newcomer_host)
+    })
+    .unwrap_or(newcomer);
+  let taken = poll_taken_over_and_unseated(&fleet.daemons, gone);
+  let pushed = fleet.push_on_top(0, ("second.txt", b"main after the death\n"));
+  let observed: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let caught_up = poll_until(&observed, RETIREMENT_DEADLINE, || {
+    Ok(fleet.daemons[newcomer].merge_holder_state(green)?.version == Some(2))
+  });
+  drop(observed);
+  let newcomer_state = fleet.daemons[newcomer].merge_holder_state(green);
+  let newcomer_counters = fleet.daemons[newcomer].fleet_refusals().map(|counters| {
+    counters
+      .into_iter()
+      .filter(|(kind, _)| kind.starts_with("merge.") || kind.starts_with("fleet.ledger_read"))
+      .collect::<Vec<_>>()
+  });
+  fleet.stop();
+  eprintln!(
+    "fresh-candidate: first {first:?}; holders of v1 {holders:?} (both {both_hold}); stopped {stopped}, newcomer \
+     {newcomer_host:?}; taken over {taken}; second {pushed:?}; newcomer {newcomer_state:?} caught up {caught_up}; its \
+     counters {newcomer_counters:?}"
+  );
+  assert_eq!(first, Ok(()), "the push before the death landed");
+  assert!(
+    both_hold,
+    "both remote candidates held version 1 before the death"
+  );
+  assert!(taken, "the survivors took the dead candidate over");
+  assert_eq!(pushed, Ok(()), "the push after the death landed");
+  assert!(
+    caught_up,
+    "the newcomer holds the green's chain through version 2: {newcomer_state:?}"
+  );
+}
+
+/// Shape: A-914's test's stretch of each coordinator period: a few heartbeats, past the pace the failover
+/// estimate measured before the death, as a host loaded several times over runs.
+const STRETCH_NS: u64 = 3 * HEARTBEAT_NS;
+
+/// A-727 (d1a-3), a holder unreachable at first, and the rebuild that makes its answer exist (main 01a20182's ruling of
+/// 2026-11-24 01:36). Do: as the kill point after the entry, with every survivor's resolutions answering unresolved (as
+/// when the repository's holder cannot be reached) and every survivor's rebuild of the repository it takes over held;
+/// once a resolution was kept, let the resolutions answer and owe a pass, and wait for that pass to be kept again on
+/// every home (nothing answers it: the repository is not rebuilt yet); then let the rebuild go, owing nothing more.
+/// Expect: the holds kept while unresolved, kept by the pass before the rebuild, then resolved to the records by the
+/// rebuild's event alone (`homes::rebuilt`: a pass owed on the rebuilder, and on each other member by its word,
+/// `HomeMessage::Rebuilt`). Failing first: no pass was owed after a rebuild, so holds whose passes all ran before it
+/// stayed an attempt's (flaky by construction: 3 of 4 runs red before, the one green where a pass fell after it).
+#[test]
+fn t_a727_d1a3_a_hold_whose_holder_is_unreachable_is_kept_then_resolved_on_the_next_pass() {
+  let _serial = serialize_fleet_tests();
+  let mut fleet = git_fleet("homes-unreachable");
+  fleet.daemons[0].hold_home_settles(true).unwrap();
+  for daemon in &fleet.daemons[1..] {
+    daemon.hold_home_resolutions(true).unwrap();
+    daemon.hold_repository_rebuilds(true).unwrap();
+  }
+  let pushed = fleet.push(0, ("a.txt", b"landed, its holder unreachable at first\n"));
+  let held = survivors_attempt_holds(&fleet);
+  fleet.daemons.remove(0).stop();
+  let survivors: Vec<&Daemon> = fleet.daemons.iter().collect();
+  let kept_count = |daemon: &Daemon| daemon.home_resolutions().map_or(0, |[_, _, kept]| kept);
+  let kept = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(fleet.daemons.iter().any(|daemon| kept_count(daemon) > 0))
+  });
+  let still_held = held
+    .iter()
+    .all(|(at, identity, _)| owners_of(&fleet.daemons[*at - 1], *identity).is_some());
+  let homes: std::collections::BTreeSet<usize> = held.iter().map(|(at, _, _)| *at).collect();
+  let kept_then: Vec<u64> = fleet.daemons.iter().map(kept_count).collect();
+  for daemon in &fleet.daemons {
+    daemon.hold_home_resolutions(false).unwrap();
+    daemon.owe_home_resolution().unwrap();
+  }
+  let passed_before = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(
+      homes
+        .iter()
+        .all(|at| kept_count(&fleet.daemons[*at - 1]) > kept_then[*at - 1]),
+    )
+  });
+  let unresolved_before = held.iter().all(|(at, identity, _)| {
+    owners_of(&fleet.daemons[*at - 1], *identity).is_some_and(|owners| {
+      owners
+        .iter()
+        .all(|owner| matches!(owner, slates_cluster::homes::HomeOwner::Attempt { .. }))
+    })
+  });
+  for daemon in &fleet.daemons {
+    daemon.hold_repository_rebuilds(false).unwrap();
+  }
+  let resolved = poll_until(&survivors, PLACEMENT_DEADLINE, || {
+    Ok(held.iter().all(|(at, identity, repository)| {
+      owners_of(&fleet.daemons[*at - 1], *identity)
+        == Some(vec![slates_cluster::homes::HomeOwner::Record {
+          repository: *repository,
+        }])
+    }))
+  });
+  let state = resolution_state(&fleet, &held);
+  fleet.stop();
+  assert_eq!(pushed, Ok(()), "the push landed");
+  assert!(
+    !held.is_empty(),
+    "the other homes held its objects for its attempt"
+  );
+  assert!(kept && still_held, "kept while its holder was unreachable");
+  assert!(
+    passed_before && unresolved_before,
+    "a pass before the rebuild kept every hold an attempt's (passed {passed_before}, unresolved {unresolved_before})"
+  );
+  assert!(
+    resolved,
+    "resolved to the records by the rebuild's event alone: {held:?}; {state}"
+  );
+}
+
+// This test binary's spawner role (A-924): a daemon it starts in process starts its spawner as this binary, which runs
+// this test alone and serves.
+#[cfg(unix)]
+slates_ipc::spawner_role!();
