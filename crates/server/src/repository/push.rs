@@ -607,7 +607,7 @@ impl RecordedBatch {
               false
             }
             Err(_) => {
-              self.version_ended(state, (step, version), None);
+              self.version_ended(state, (step, version, None), None);
               true
             }
           }
@@ -674,7 +674,7 @@ impl RecordedBatch {
           self.applying = Some(InVersion::Running(step, version, run));
           false
         } else {
-          self.version_ended(state, (step, version), None);
+          self.version_ended(state, (step, version, Some(run)), None);
           true
         }
       }
@@ -682,11 +682,11 @@ impl RecordedBatch {
         slates_merge::engine::ApplyStep::Done(answered)
         | slates_merge::engine::ApplyStep::Answered(answered),
       ) => {
-        self.version_ended(state, (step, version), Some(answered));
+        self.version_ended(state, (step, version, Some(run)), Some(answered));
         true
       }
       None => {
-        self.version_ended(state, (step, version), None);
+        self.version_ended(state, (step, version, Some(run)), None);
         true
       }
     }
@@ -710,11 +710,11 @@ impl RecordedBatch {
         false
       }
       Some(slates_merge::engine::Begun::Answered(answered)) => {
-        self.version_ended(state, (step, version), Some(answered));
+        self.version_ended(state, (step, version, None), Some(answered));
         true
       }
       None => {
-        self.version_ended(state, (step, version), None);
+        self.version_ended(state, (step, version, None), None);
         true
       }
     }
@@ -722,11 +722,15 @@ impl RecordedBatch {
 
   /// Ends `step`'s apply as `version`, its run answered `answered` (none where it never began): the bytes lent it given
   /// back, a version not applied as judged counted and the green made again from its chain, which holds every version,
-  /// and its merge record enqueued.
+  /// its merge record enqueued, and the step and its `run` let go ([`let_go_version`]).
   fn version_ended(
     &mut self,
     state: &mut ShardState,
-    (step, version): (crate::import_batch::Staged, u64),
+    (step, version, run): (
+      crate::import_batch::Staged,
+      u64,
+      Option<Box<slates_merge::engine::Applying>>,
+    ),
     answered: Option<u64>,
   ) {
     if let Some(mut engine) = state.greens.get_mut(&self.green) {
@@ -737,18 +741,68 @@ impl RecordedBatch {
       state.count(BATCH_APPLY_REFUSED, 1);
       crate::verbs::reconcile_unpublished_effects(state);
     }
+    let crate::import_batch::Staged {
+      mut increment,
+      applied,
+      ..
+    } = step;
+    let evidence = core::mem::take(&mut increment.evidence);
     crate::merge_service::enqueue_record(
       state,
       self.green,
       version,
-      step.increment.id,
-      step.increment.base,
-      step.increment.evidence,
+      increment.id,
+      increment.base,
+      evidence,
       (None, None),
     );
     self.made.push(version);
+    let_go_version(state, run, (increment, applied));
   }
 }
+
+/// A recorded version's run and step, its apply ended, handed to the daemon's reaper whole, never dropped on the shard
+/// (A-920, main's ruling of 2026-11-28 08:09): the run holds the named texts read for this apply (`Applying`'s read,
+/// 9,216,000 bytes for a 9,000-file revision) and its effects' lists, the step the increment's document and the applied
+/// list, 11 blocks of 64 KiB or more in all, debug, each dropped at its version's end in one of the landing's apply
+/// steps. Counted as [`VERSION_REAPED`]. At the reaper's bound, or on a thread with no reaper, `crate::reaper::reap`'s
+/// rule for a retired member's remains holds (it never waits and nothing queues past the bound), so they are dropped in
+/// place, counted as [`VERSION_DROPPED_INLINE`] so a run sees each time it happens.
+fn let_go_version(
+  state: &mut ShardState,
+  run: Option<Box<slates_merge::engine::Applying>>,
+  step: (
+    slates_merge::engine::Increment,
+    Vec<slates_merge::chain_entry::Applied>,
+  ),
+) {
+  #[cfg(test)]
+  let large = crate::counting::large_frees();
+  let mut reaped = slates_merge::reaped::Reaped::default();
+  if let Some(run) = run {
+    reaped.whole(run);
+  }
+  reaped.whole(Box::new(step));
+  let counter = if crate::reaper::reap(reaped) {
+    VERSION_REAPED
+  } else {
+    VERSION_DROPPED_INLINE
+  };
+  state.count(counter, 1);
+  // The test's count of large frees letting the version go: none here unless the reaper was at its bound.
+  #[cfg(test)]
+  crate::repository::svn_commit::staging::returned::let_go(
+    crate::counting::large_frees().saturating_sub(large),
+  );
+}
+
+/// Counter: a recorded version's run and step handed to the daemon's reaper whole as its apply ended
+/// ([`let_go_version`]). Format: a counter name in the daemon's status report.
+pub(crate) const VERSION_REAPED: &str = "repository.import_batch.version_reaped";
+
+/// Counter: a recorded version's run and step dropped on the shard as its apply ended, the reaper's queue at its bound
+/// or the thread without one ([`let_go_version`]). Format: a counter name in the daemon's status report.
+pub(crate) const VERSION_DROPPED_INLINE: &str = "repository.import_batch.version_dropped_inline";
 
 /// Counter: a call of a recorded batch's version's run ([`RecordedBatch::apply_slice`], units until the slice's budget
 /// is spent): more than one a version shows its apply went on across slices. Format: a counter name in the daemon's
