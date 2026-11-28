@@ -543,6 +543,8 @@ async fn materialize_bringing_back(
 ) {
   let mut past: Option<(u64, u64)> = None;
   let mut held = None;
+  // The window the last bring-back put back, pinned until the next turn has read it (`read_through::Reading`).
+  let mut reading = crate::vcs_store::read_through::Reading::default();
   loop {
     let step = crate::state::with_state(|state| {
       if let Some(refused) = past {
@@ -559,6 +561,7 @@ async fn materialize_bringing_back(
         }
       }
     });
+    reading.read();
     match step {
       Some(Step::Yield) => {
         if held.is_none() {
@@ -573,10 +576,9 @@ async fn materialize_bringing_back(
       // The window the build stopped at brought back (bounded by its patience, `read_through::PATIENCE_NS`), then the
       // unit taken again; refused, the build is: a window that cannot come back is never read again in a loop.
       Some(Step::BringBack(waited)) => {
-        let back = crate::vcs_store::read_through::bring_back_window(waited).await;
-        brought.keep(&back);
-        match back {
-          Ok(_) => {
+        match brought.keep(crate::vcs_store::read_through::bring_back_window(waited).await) {
+          Ok(held) => {
+            reading.hold(held);
             let _ = crate::state::with_state(|state| state.count(MATERIALIZE_BROUGHT_BACK, 1));
           }
           Err(refused) => {

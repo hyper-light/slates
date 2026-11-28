@@ -2448,7 +2448,7 @@ async fn judged_over_a_let_go(
   let began = std::time::Instant::now();
   while !judging.ready() {
     assert!(began.elapsed() < HISTORY_PATIENCE, "the judge never ready");
-    crate::vcs_store::upload::brought_back_own(judging.waits.take()).await;
+    let _ = crate::vcs_store::upload::brought_back_own(judging.waits.take()).await;
     slates_rt::futures::yield_now().await;
   }
   // The derivation behind the create let the pack go: its home told it landed once, then every window brought back,
@@ -2485,7 +2485,7 @@ async fn judged_over_a_let_go(
   let again_ready = judging.ready();
   let refused = judging.verdict();
   let _ = judging.waits.take();
-  crate::vcs_store::upload::brought_back_own(noted).await;
+  let _ = crate::vcs_store::upload::brought_back_own(noted).await;
   let brought_ready = judging.ready();
   let verdict = judging.verdict();
   on_state(|state| judging.sealed.take().map(|sealed| sealed.abandon(state)));
@@ -3205,7 +3205,7 @@ fn noted_wait(
 /// The push's driver's bring-back after a step, as the edges do it: the window the step met brought back at once from
 /// the push's own slot, before anything else on the shard runs.
 async fn driven_bring_back(push: &mut ReceivePack, _repository: RepositoryId) {
-  crate::vcs_store::upload::brought_back_own(push.take_waited()).await;
+  push.bring_back_waited().await;
 }
 
 /// [`driven_bring_back`], each stop printed (libtest shows it for a failing test alone: what main's runs under load
@@ -3278,7 +3278,11 @@ async fn brought_back_asking_again(
       Err(crate::vcs_store::read_through::ReadThroughRefused::Unanswered { .. })
     );
     if !unanswered || asks >= most {
-      return (brought, asks);
+      // The other reader's pin drops here: it has read the window when it lets it go again.
+      return (
+        brought.map(|brought| brought.map(|brought| (brought.window, brought.len))),
+        asks,
+      );
     }
   }
 }
@@ -3341,6 +3345,189 @@ fn a_derivation_lets_go_the_windows_it_brought_back_once_it_ends() {
   assert_eq!(
     held_after, 0,
     "the windows it brought back let go again once it ended"
+  );
+}
+
+/// Shape: the longest the clone-thrash red waits for its derivation, in seconds: a thrash never ends, so the red fails
+/// at this wait rather than hanging the suite; a derivation that ends takes well under a second.
+const THRASH_WAIT_SECONDS: u64 = 120;
+
+/// Shape: the commits of [`spread_line_pushed_on`]'s line, each half a window from the next: a pack of eight windows,
+/// enough that a grant of half of it binds.
+const SPREAD_COMMITS: usize = 16;
+
+/// A line of [`SPREAD_COMMITS`] commits pushed as one create to `repository`, each commit's one file half a content
+/// window of noise stored as it is, so the commits a derivation reads lie across the pack's windows: the pack it
+/// landed.
+fn spread_line_pushed_on(daemon: &crate::Daemon, repository: RepositoryId) -> Vec<u8> {
+  use slates_git::object_name::{Kind, name_of};
+  let window = crate::daemon::observe_first(daemon, |state| {
+    state
+      .vcs_stores
+      .content()
+      .map_or(1 << 18, slates_vcs::ContentStore::window)
+  });
+  let noise = crate::test_store::noise(window / 2);
+  let mut objects = Vec::new();
+  let mut parent: Option<ObjectId> = None;
+  for at in 0..SPREAD_COMMITS {
+    let mut blob = format!("spread {at}\n").into_bytes();
+    blob.extend_from_slice(&noise);
+    let blob_id = name_of(ObjectFormat::Sha1, Kind::Blob, &blob).unwrap();
+    let mut tree = b"100644 noise\0".to_vec();
+    tree.extend_from_slice(blob_id.as_bytes());
+    let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).unwrap();
+    let parent_line = parent
+      .map(|parent| format!("parent {parent}\n"))
+      .unwrap_or_default();
+    let commit = format!(
+      "tree {tree_id}\n{parent_line}author A <a@example.com> 1700000000 +0000\n\
+       committer A <a@example.com> 1700000000 +0000\n\nspread {at}\n"
+    )
+    .into_bytes();
+    parent = Some(name_of(ObjectFormat::Sha1, Kind::Commit, &commit).unwrap());
+    objects.extend([
+      (Kind::Commit, commit),
+      (Kind::Tree, tree),
+      (Kind::Blob, blob),
+    ]);
+  }
+  let head = parent.unwrap().to_string();
+  let created = [("", head.as_str(), b"refs/heads/main".as_slice())];
+  let pack = pack_of_objects(&objects);
+  let received = pushed_on(daemon, repository, &request(&created, CAPABILITIES, &pack));
+  assert_eq!(reasons(&received), [b"ok".to_vec()]);
+  pack
+}
+
+/// Another reader of a pack, as a clone's upload reads it while the derivation runs: every turn of the shard until the
+/// derivation counted past `derived_before` ends (or [`THRASH_WAIT_SECONDS`] pass), it reads each of `windows` resident
+/// (`ContentStore::bytes_of` notes the read whether or not the window storage lends its bytes), so the windows a
+/// derivation holds are read again while its bring-back waits on the node's store.
+async fn reading_alongside(windows: Vec<slates_vcs::ContentId>, derived_before: u64) {
+  let began = std::time::Instant::now();
+  let limit = std::time::Duration::from_secs(THRASH_WAIT_SECONDS);
+  loop {
+    let ended = crate::state::with_state(|state| {
+      if let Some(content) = state.vcs_stores.content() {
+        for window in &windows {
+          if !content.is_away(window) {
+            let _ = content.bytes_of(window);
+          }
+        }
+      }
+      derive_counts(state).1 > derived_before
+    })
+    .unwrap_or(true);
+    if ended || began.elapsed() > limit {
+      return;
+    }
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// What [`derived_past_grant`] saw: whether the derivation ended, the versions it derived, the bytes it brought back,
+/// the pack's bytes, and the pinned windows the read-backs' let-go passed over (`read_backs::PINNED_KEPT`).
+type PastGrant = (bool, u64, u64, u64, u64);
+
+/// A line of [`SPREAD_COMMITS`] commits pushed to a repository named `name` ([`spread_line_pushed_on`]), its windows
+/// let go by hand, the repository granted `grant` of (its pack's bytes, a window's bytes) and no spare
+/// (`grants::granted_by_hand`), then derived as a fetch's request does, another reader reading the pack's resident
+/// windows every turn where `alongside` ([`reading_alongside`]); waited for at most [`THRASH_WAIT_SECONDS`].
+fn derived_past_grant(name: &str, grant: fn(u64, u64) -> u64, alongside: bool) -> PastGrant {
+  use crate::vcs_share::read_backs::PINNED_KEPT;
+  use crate::vcs_store::read_through::BROUGHT_BACK_BYTES;
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let repository = git_repository_on(&daemon, name);
+  let pack = spread_line_pushed_on(&daemon, repository);
+  let pack_bytes = u64::try_from(pack.len()).unwrap();
+  let count = |state: &ShardState, name: &str| state.refusals.get(name).copied().unwrap_or(0);
+  let (windows, before) = crate::daemon::observe_first(&daemon, move |state| {
+    let windows = let_go_by_hand(state, &pack);
+    let window = u64::try_from(state.vcs_stores.content().unwrap().window()).unwrap();
+    crate::vcs_share::grants::granted_by_hand(state, repository, grant(pack_bytes, window));
+    let counted = (count(state, BROUGHT_BACK_BYTES), count(state, PINNED_KEPT));
+    (windows, (counted, derive_counts(state).1))
+  });
+  assert!(
+    windows.len() >= 4,
+    "a pack of {} windows: too few for a grant of half of it to bind",
+    windows.len()
+  );
+  let (done, finished) = std::sync::mpsc::channel();
+  crate::daemon::observe_first(&daemon, move |_| {
+    if alongside {
+      let reader = slates_rt::futures::spawn(reading_alongside(windows, before.1)).unwrap();
+      slates_rt::futures::detach(reader).unwrap();
+    }
+    let task = slates_rt::futures::spawn(async move {
+      crate::vcs_store::git_derive::derive_for_read(repository).await;
+      let _ = done.send(());
+    })
+    .unwrap();
+    slates_rt::futures::detach(task).unwrap();
+  });
+  let ended = finished
+    .recv_timeout(std::time::Duration::from_secs(THRASH_WAIT_SECONDS))
+    .is_ok();
+  let (brought, kept, derived) = crate::daemon::observe_first(&daemon, move |state| {
+    (
+      count(state, BROUGHT_BACK_BYTES) - before.0.0,
+      count(state, PINNED_KEPT) - before.0.1,
+      derive_counts(state).1 - before.1,
+    )
+  });
+  if ended {
+    daemon.stop();
+  }
+  (ended, derived, brought, pack_bytes, kept)
+}
+
+/// Asserts the derivation [`derived_past_grant`] saw ended and derived its one version, having brought back no more
+/// than its pack's bytes (each window at most once).
+fn assert_derived_bringing_each_window_back_at_most_once(
+  (ended, derived, brought, pack_bytes, _): PastGrant,
+) {
+  assert!(
+    ended && derived == 1,
+    "the derivation ended ({ended}) and derived ({derived}), {brought} bytes brought back of a {pack_bytes}-byte pack"
+  );
+  assert!(brought > 0, "the derivation brought windows back");
+  assert!(
+    brought <= pack_bytes,
+    "{brought} bytes brought back of a {pack_bytes}-byte pack: a window brought back twice"
+  );
+}
+
+/// git/git v2.0.0's clone thrash (main 01a20182's note of 2026-11-28 04:41; w-perf's reading of
+/// `read_backs::let_go_past`). Do: as [`derived_past_grant`], the repository granted half its pack, another reader
+/// reading the pack's resident windows every turn (as a clone's upload does). Expect: it derives, having brought back
+/// no more bytes than the pack's (each window at most once). Red before, both guards removed: a window brought back
+/// kept the read count of the derivation's miss, before its wait on the node's store, and the other reader's reads
+/// meanwhile made every other window warmer; so once the read-backs passed the grant each one was let go as it came
+/// back, before the derivation read it, and was brought back again. Each guard alone holds it: the window's pin
+/// (`read_through::Reading`) keeps it from the let-go, and its fresh tick (`ContentStore::bring_back`) makes it the
+/// warmest.
+#[test]
+fn a_derivation_over_a_pack_past_its_grant_brings_each_window_back_at_most_once() {
+  let seen = derived_past_grant("derive-past-grant", |pack, _| pack / 2, true);
+  assert_derived_bringing_each_window_back_at_most_once(seen);
+}
+
+/// Main 01a20182's ruling of 2026-11-28 07:38 (w-git's sibling: a grant under one window): a git reader holds what it
+/// brought back until it has read it. Do: as [`derived_past_grant`], the repository granted half a window, so every
+/// bring-back takes it past its bound and the read-backs' let-go runs at once. Expect: it derives, each window brought
+/// back at most once; the let-go passed over the window pinned for its read (`read_backs::PINNED_KEPT` moved). Red
+/// before, the pin removed: the let-go took the window just brought back at once, the fresh tick no help with nothing
+/// else to let go, and the derivation brought it back again without end.
+#[test]
+fn a_derivation_granted_under_one_window_reads_each_window_it_brings_back() {
+  let seen = derived_past_grant("derive-under-window", |_, window| window / 2, false);
+  let kept = seen.4;
+  assert_derived_bringing_each_window_back_at_most_once(seen);
+  assert!(
+    kept > 0,
+    "the let-go passed over the window pinned for its read"
   );
 }
 
@@ -3826,7 +4013,7 @@ async fn driven(
       Answering::Turned => {
         // As the HTTP edge does: a let-go window the turn met brought back from the push's own slot (B9 of the landed
         // let-go's lift, a hook's view sealed over a let-go pack), then the homing carried.
-        crate::vcs_store::upload::brought_back_own(push.take_waited()).await;
+        push.bring_back_waited().await;
         slates_rt::futures::yield_now().await;
         carry_awaited(&mut push).await?;
       }
@@ -4556,7 +4743,7 @@ pub(crate) async fn homed_drive(
       Answering::Turned => {
         // As the edges do (goal 93 item 2b(b), push reader (b)): the window a step met let go, brought back from the
         // push's own slot at once, then the turn yielded.
-        crate::vcs_store::upload::brought_back_own(push.take_waited()).await;
+        push.bring_back_waited().await;
         slates_rt::futures::yield_now().await;
         if let Some(asked) = push.take_homing() {
           let (origin, shards) =
@@ -5354,7 +5541,7 @@ async fn stepped_drive(repository: RepositoryId, request: &[u8]) -> Result<Vec<V
     match step {
       Answering::Answered(received) => return Ok(reasons(&received)),
       Answering::Turned => {
-        crate::vcs_store::upload::brought_back_own(push.take_waited()).await;
+        push.bring_back_waited().await;
         carry_awaited(&mut push).await?;
       }
       #[cfg(unix)]
@@ -6710,17 +6897,18 @@ fn a_push_of_new_refs_counts_the_creates_its_landing_step_made_and_the_steps_tim
   assert_eq!((creates, took > 0), (all, true), "all in one step, timed");
 }
 
-/// Main 01a20182's ruling of 2026-11-25 (b), from the readers' code: a git reader that holds no pin reads again after a
-/// let-go between its bring-back and its read, and brings the window back again, so a read-back's let-go there costs a
-/// second fetch, never the answer. Do: push the same line of [`PACED_HISTORY`] commits to two repositories (one pack,
-/// the same windows) and let its windows go by hand; derive the first as a fetch's request does
-/// (`git_derive::derive_for_read`), its windows let go again as it ends; then derive the second with the window its
-/// first bring-back puts back let go once more before the derivation's next turn reads it
-/// (`vcs_share::read_backs::FORCE_LET_GO_AFTER_BRING_BACK`). Expect: each derivation derives its one version; the
-/// second brought one window back once more than the first (the re-bring); and once both end, none of the pack's
-/// windows held.
+/// Main 01a20182's ruling of 2026-11-28 07:38, replacing (b) of 2026-11-25 (a git reader held no pin, so a let-go
+/// between its bring-back and its read cost it a second fetch, which git/git v2.0.0's clone met without end): a git
+/// reader holds what it brought back until it has read it (`read_through::Reading`). Do: push the same line of
+/// [`PACED_HISTORY`] commits to two repositories (one pack, the same windows) and let its windows go by hand; derive
+/// the first as a fetch's request does (`git_derive::derive_for_read`), its windows let go again as it ends; then
+/// derive the second with the window its first bring-back puts back let go once more before the derivation's next turn
+/// reads it (`vcs_share::read_backs::FORCE_LET_GO_AFTER_BRING_BACK`). Expect: each derivation derives its one version;
+/// the forced let-go passed over the window pinned for its read, so the second brought back as many windows as the
+/// first; and once both end, none of the pack's windows held. Red before, the pin removed: the second brought one
+/// window back once more than the first.
 #[test]
-fn a_derivation_brings_a_window_let_go_under_it_back_again_and_derives_the_same() {
+fn a_derivation_keeps_a_window_it_brought_back_from_a_let_go_until_its_read() {
   let (_store, daemon) = crate::test_store::audit_daemon_stored();
   let (plain, forced) = (
     git_repository_on(&daemon, "derive-plain"),
@@ -6759,9 +6947,8 @@ fn a_derivation_brings_a_window_let_go_under_it_back_again_and_derives_the_same(
     "the plain derivation brought windows back"
   );
   assert_eq!(
-    forced_brought,
-    plain_brought + 1,
-    "the forced one brought the window let go under it back again"
+    forced_brought, plain_brought,
+    "the forced let-go passed over the window pinned for its read"
   );
   assert_eq!(
     (held_between, held_after),
