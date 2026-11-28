@@ -893,3 +893,7 @@ NOW (not idle): exit 4 in code. cut_shipments rebuilds the version's inputs and 
 - 39b23e6ca (merged 25111aa68 with main's 6dbe6075a box fix): git judges each update ahead in a ready turn of its own (ServerJudge::ahead_turn, PreparedCreates::judge_update_ahead / updates_only / judged_ahead; JudgedAhead on DecidingPush, given back on every exit); push_sealed takes (changes, Option<&mut PreparedCreates>).
 - Red (1,0,0) -> green (0,2,0). git receive 52 ok; server git_push/repository/vcs_store::tests 272/273: t_goal93_a_large_landed_packs_let_go (timing, 15 us quantum, no push in it) red alone at load ~75. Asked main whether to land.
 - Main's rulings 10:14: order B1, B3, B2+B4; abandon at engine chokepoints, engine writer kinds only; reader identity fold must not give a stage up (named B3 test); count landing re-judges, update_misses, stages given up.
+
+## 2026-11-28 12:53 PST: A-752 3c Unit B, B1 landed
+- 2def39a3f on main (39b23e6ca): git judges each update ahead of its landing (red (1,0,0) -> (0,2,0)). Final tree focused 36 ok; git_push+repository 243 ok. Known red on main before B1: t_goal93_a_large_landed_packs_let_go (w-git's, 7f7793c58).
+- Next: B3 (engine standing stage, one abandon fn at chokepoints, engine writer kinds, reader identity fold not a writer (named test), counter scalars publish as deltas (mapped_files_made moved by readers between turns)).
