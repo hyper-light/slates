@@ -22,11 +22,19 @@
 //! window let go, or gone, leaves it at the next let-go here. One table a shard, on the shard's thread, as the read pins
 //! are (`named_objects::read_pinned`).
 //!
-//! **Under a read** (main 01a20182's ruling of 2026-11-25, from the readers' code). A reader that reads once holds what
-//! it brought back until it has read it: a named read (`named_objects::ReadPin`), a home's read (one task, its object's
-//! windows pinned, `homes::read`). A git reader (a fetch, a derivation, a green's or a replica's build) reads again
-//! after a let-go and brings the window back again: a let-go here between its bring-back and its read costs it a second
-//! fetch, never its answer.
+//! **Under a read** (main 01a20182's rulings of 2026-11-25 and 2026-11-28 07:38, from the readers' code). A reader
+//! holds what it brought back until it has read it: a named read (`named_objects::ReadPin`), a home's read (one task,
+//! its object's windows pinned, `homes::read`), and a git reader (a fetch and its encoding, a derivation, a push, a
+//! green's or a replica's build). Its window is pinned at its bring-back, before it is noted here, and held through the
+//! reader's next turn (`read_through::Reading`); a fetch's look-ahead holds its windows until its cursor passes them
+//! (`vcs_http::git::upload::Resident`). So no let-go here takes a window between its bring-back and its read, however
+//! small the grant. In return, a repository's read-backs may stand past its bound by what its readers pin: a git
+//! reader's one window, until its next turn (`read_through::Reading`); a fetch's look-ahead, a turn's windows and those
+//! the object under way stopped at, until its cursor passes them (`vcs_http::git::upload::Resident`); a named or a
+//! home's read's object's windows, until the read ends. Before, a git reader held nothing, on the reading that a let-go
+//! there cost it at most a second fetch; git/git v2.0.0's clone paid that second fetch without end. A window brought
+//! back is also stamped the store's newest read (`ContentStore::bring_back`), so once its pin drops, the coldest-first
+//! order still takes the windows read before it first.
 //!
 //! **When it lets go.** At the division (`grants::current_at` when it divides: the learning cadence, no timer of its
 //! own; a read asks it too, [`brought_back`], so a shard that only reads divides at its cadence): every repository's
@@ -258,8 +266,8 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
   /// A test's let-go forced once of the window a git read just brought back, before the reader reads it
-  /// (`read_through::bring_back_window`): what a division landing between a bring-back and its read does to a reader
-  /// that holds no pin; it clears itself as it fires.
+  /// (`read_through::bring_back_window`): a division landing between a bring-back and its read, which the reader's pin
+  /// passes over; it clears itself as it fires.
   pub(crate) static FORCE_LET_GO_AFTER_BRING_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

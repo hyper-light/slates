@@ -5298,8 +5298,20 @@
 > grant at each division (`grants::current_at`), coldest first, never a pinned window; one no store claims let go at
 > the division. A home's read is one task holding its object's windows from their bring-back to its read
 > (`homes::read_brought_back`, `named_objects::pin_windows`; red `a_homes_read_holds_its_windows_from_their_bring_back_
-> to_its_read`: `NotHeld` with the cold trigger forced between them, unpinned); a git reader brings a let-go window
-> back again. Counted `vcs_share.read_backs_attributed_{text,pack,hg}`, `_unattributed`,
+> to_its_read`: `NotHeld` with the cold trigger forced between them, unpinned). A git reader holds what it brought back
+> until its next turn has read it (FIXED 2026-11-28, w-git; main's ruling of 07:38, git/git v2.0.0's clone thrash):
+> `read_through::bring_back_window` pins the window before it is noted and hands its reader the pin
+> (`read_through::Reading`: a derivation's, an encoding's, a fetch's answer made again, a push's, a green's and a
+> replica's build; a fetch's look-ahead in `Resident` until its cursor passes); and `ContentStore::bring_back` stamps
+> the window the store's newest read. Each guard shown on a copy with it removed (2026-11-28; logs
+> `~/.local/state/w-git-logs/guard-*.log`). No tick: `a_window_brought_back_is_the_warmest_never_let_go_before_its_read`
+> red (a named read's window, its pin dropped unread, let go by the next division as the coldest) and
+> `a_window_brought_back_is_stamped_the_newest_read` red (brought back at tick 1, the other read at 2). No pin:
+> `a_derivation_granted_under_one_window_reads_each_window_it_brings_back` red (never ended in 120 s, 1,890,320,384 B
+> brought back of a 2,101,676 B pack) and `a_derivation_keeps_a_window_it_brought_back_from_a_let_go_until_its_read`
+> red (it replaces ruling (b)'s re-bring test). Neither: `a_derivation_over_a_pack_past_its_grant_brings_each_window_
+> back_at_most_once` red (another reader alongside: 1,760,034,816 B brought back, ending only as that reader stopped),
+> green with either guard alone. Counted `vcs_share.read_backs_attributed_{text,pack,hg}`, `_unattributed`,
 > `_let_go`, `_unattributed_let_go`, `_pinned_kept`, `_past_bound`. Held by
 > `what_a_read_brings_back_is_let_go_past_its_repositorys_grant` (red: 1,048,576 B of sixteen read-back texts resident
 > against a 196,608 B grant; the hot text kept, the cold let go), `a_pinned_read_back_is_never_let_go_however_cold`,
