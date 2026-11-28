@@ -970,3 +970,10 @@ Brief: ~/.local/state/slates-fanout/briefs/w-perf.md. Supervisor: SendMessage to
     = claimable less debt; absorb_debt at hand-back). Reds: put kept / grown 262,144 past the debt, both scenes.
     Focused 107 + admission-named 95.
   - agents/w-perf-held-bytes stays at 27691e4d2 for main's queued 57k.
+- 2026-11-28 12:09 PST (written then):
+  - LANDED on main 353b0e46a: the held-bytes stack (cadence steps 1-2, readings, gauge fix, split, catch-up reading,
+    (A) borrow_closed, the print fix). Main's 57k: held peak at most 1.11 GB against 4.70 GB, resident 853-873 MB.
+  - LANDED on main 6e38c7e09: a_stretched_cut a borrow a step, sized by the configured slice x16, each step's CPU
+    under a quarter of the watchdog window. Red 3,504 ms against 3,493 (exit 4); green 62.6 ms.
+  - Admission (agents/w-perf-admission) merged onto 6e38c7e09, focused rerun running; then main's 57k.
+  - read_backs "Under a read" doc: w-git's text approved with the pins' bound; landed in 0249bd601.
