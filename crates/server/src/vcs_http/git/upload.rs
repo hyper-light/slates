@@ -134,10 +134,14 @@ pub(crate) trait StoreLender {
   ) {
   }
 
-  /// Brings back the let-go window `waited` names (A-864's readers): whether it is back. False by default, for a lender
-  /// whose store lets nothing go.
-  async fn bring_back(&mut self, _waited: slates_git::store::packed::Waited) -> bool {
-    false
+  /// Brings back the let-go window `waited` names (A-864's readers): what its reader holds for its next read
+  /// (`vcs_store::read_through::Reading`), none where it is not back. None by default, for a lender whose store lets
+  /// nothing go.
+  async fn bring_back(
+    &mut self,
+    _waited: slates_git::store::packed::Waited,
+  ) -> Option<crate::vcs_store::read_through::Reading> {
+    None
   }
 
   /// Makes repository `id`'s store ready for a fetch's answer before it is made (A-718): the shard's lender encodes every
@@ -178,10 +182,13 @@ pub(crate) struct Brought {
 /// object under way stopped at (`Brought::pinned`), the cursor passing each; and those it let go behind it. The pinned
 /// windows are at most those one object's read lies in: its delta chain's entries, at most the deepest chain a push
 /// carried, each at most the largest object and so its bytes' windows and one more.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Resident {
   /// The windows held now.
   held: Vec<Brought>,
+  /// Each held window's pin, which keeps it from every let-go but the answer's own behind its cursor
+  /// (`vcs_store::read_through`, "Held until read"): dropped as the window leaves [`Resident::held`].
+  pins: std::collections::BTreeMap<slates_vcs::ContentId, crate::vcs_store::named_objects::ReadPin>,
   /// The windows let go behind the cursor so far, each once: what tells a window brought back a second time (an
   /// entry's check that crossed let-go windows, then its copy; `vcs_store::upload::BROUGHT_AGAIN`). Bounded by the
   /// windows of the packs one answer reads.
@@ -199,24 +206,40 @@ impl Resident {
     self.held.len()
   }
 
-  /// Keeps `brought` held; whether this answer let its window go behind its cursor before (brought back a second
-  /// time).
-  pub(crate) fn push(&mut self, brought: Brought) -> bool {
+  /// Keeps `brought` held, pinned by `pin` until it leaves; whether this answer let its window go behind its cursor
+  /// before (brought back a second time).
+  pub(crate) fn push(
+    &mut self,
+    brought: Brought,
+    pin: crate::vcs_store::named_objects::ReadPin,
+  ) -> bool {
     let again = self.passed.contains(&brought.window);
+    self.pins.insert(brought.window, pin);
     self.held.push(brought);
     again
   }
 
-  /// Keeps the windows `keep` keeps, each it lets go noted passed.
-  pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Brought) -> bool) {
-    let passed = &mut self.passed;
+  /// Keeps the windows `keep` keeps; each other one noted passed and its pin dropped: the windows to let go, in the
+  /// order they were held.
+  pub(crate) fn retain(
+    &mut self,
+    mut keep: impl FnMut(&Brought) -> bool,
+  ) -> Vec<slates_vcs::ContentId> {
+    let mut leaving = Vec::new();
     self.held.retain(|brought| {
       let kept = keep(brought);
       if !kept {
-        passed.insert(brought.window);
+        leaving.push(brought.window);
       }
       kept
     });
+    for window in &leaving {
+      self.passed.insert(*window);
+      if !self.held.iter().any(|brought| brought.window == *window) {
+        self.pins.remove(window);
+      }
+    }
+    leaving
   }
 }
 
@@ -381,6 +404,8 @@ impl<L: StoreLender> Exchange for Upload<L> {
     // A-864's readers: an answer refused where a read of it met a let-go window is made again once the window is back,
     // nothing of it written yet; the same window met twice with none brought back between ends the retries.
     let mut last = None;
+    // The window the last bring-back put back, pinned until the answer made again has read it.
+    let mut reading = crate::vcs_store::read_through::Reading::default();
     let made = if *advertise {
       loop {
         let (made, away) = lender
@@ -390,12 +415,15 @@ impl<L: StoreLender> Exchange for Upload<L> {
             (made, away)
           })
           .ok_or(unavailable)?;
-        match away {
-          Some(waited) if last != Some(waited) && lender.bring_back(waited).await => {
-            last = Some(waited)
-          }
-          _ => break made,
-        }
+        reading.read();
+        let Some(waited) = away.filter(|waited| last != Some(*waited)) else {
+          break made;
+        };
+        let Some(held) = lender.bring_back(waited).await else {
+          break made;
+        };
+        reading.hold(held);
+        last = Some(waited);
       }
     } else {
       // A-718: the store's versions derived and encoded before a fetch is answered; a protocol v2 command other than
@@ -420,12 +448,15 @@ impl<L: StoreLender> Exchange for Upload<L> {
             (made, away)
           })
           .ok_or(unavailable)?;
-        match away {
-          Some(waited) if last != Some(waited) && lender.bring_back(waited).await => {
-            last = Some(waited)
-          }
-          _ => break made,
-        }
+        reading.read();
+        let Some(waited) = away.filter(|waited| last != Some(*waited)) else {
+          break made;
+        };
+        let Some(held) = lender.bring_back(waited).await else {
+          break made;
+        };
+        reading.hold(held);
+        last = Some(waited);
       };
       *generation = Some(held);
       made
@@ -545,10 +576,16 @@ impl<L: StoreLender> Upload<L> {
       made.give_up();
       return Ok(());
     };
-    if *last_away == Some(waited) || !lender.bring_back(waited).await {
+    // The window brought back, pinned until the answer made again below has read it.
+    let brought = if *last_away == Some(waited) {
+      None
+    } else {
+      lender.bring_back(waited).await
+    };
+    let Some(_reading) = brought else {
       made.give_up();
       return Ok(());
-    }
+    };
     *last_away = Some(waited);
     let skip = made.written();
     let mut again_room = Admission::new(*admitted);

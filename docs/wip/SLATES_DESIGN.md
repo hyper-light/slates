@@ -16934,8 +16934,13 @@ identity when read.
 > reader pins and one a home holds here stay; a window no store here claims goes at the next division. A reader that
 > reads once holds what it brought back until it has read it: a named read's pin, and a home's read as one task over
 > its object's windows pinned (main's ruling of 2026-11-25: a let-go between a home's bring-back and its read refused
-> it); a git reader reads again after a let-go and brings the window back again. Write paths let go what they brought
-> back at their own ends (w-git's `read_through::BroughtBack`), not through this cache.
+> it). Since 2026-11-28 (main's ruling of 07:38, git/git v2.0.0's clone thrash) a git reader does too: its bring-back
+> pins the window before it is counted here and the reader holds the pin through its next turn
+> (`read_through::Reading`; a fetch's look-ahead until its cursor passes, `Resident`); before, it held nothing, and a
+> let-go between its bring-back and its read sent it back for the window without end (a grant and spare under one
+> window, or another reader warming every other window meanwhile). A window brought back is stamped the store's newest
+> read (`ContentStore::bring_back`), so the coldest-first order takes it last once its pin drops. Write paths let go
+> what they brought back at their own ends (w-git's `read_through::BroughtBack`), not through this cache.
 
 **Giant repositories** (pieces 5, 6). Load never moves ownership (§4.10). The owner keeps the repository's register (its
 refs and the ordered landing, §4.17.1 intake rule 4), its indexes' tails and fences and its hot set; everything else

@@ -127,6 +127,21 @@ fn divide(state: &mut ShardState, now_ns: u64) -> Grants {
   }
 }
 
+/// A test's grants given by hand: repository `id` granted `bytes`, no spare, divided among the repositories the shard
+/// serves now and with no cadence learned, so a read's division (`current_at`) keeps them until the served set changes.
+#[cfg(test)]
+pub(crate) fn granted_by_hand(state: &mut ShardState, id: RepositoryId, bytes: u64) {
+  state.vcs_grants = Grants {
+    generation: state.vcs_grants.generation.saturating_add(1),
+    at_ns: slates_rt::futures::now_ns(),
+    room: bytes,
+    served: state.vcs_usage.rows().map(|(id, _)| *id).collect(),
+    cadence_ns: None,
+    given: [(id, bytes)].into_iter().collect(),
+    spare: 0,
+  };
+}
+
 /// Counter: windows let go to the node's store past their repository's grant (A-724 piece 4). Format: a counter name.
 pub(crate) const LET_GO_WINDOWS: &str = "vcs_share.let_go_windows";
 /// Counter: the bytes those windows freed. Format: a counter name.
@@ -602,6 +617,42 @@ mod tests {
       "the hot text kept, the cold let go"
     );
     assert!(let_go > 0, "counted `vcs_share.read_backs_let_go`");
+  }
+
+  /// git/git v2.0.0's clone thrash (main 01a20182's note of 2026-11-28 04:41; w-perf's reading): a window brought back
+  /// is for a read in progress, so it is the warmest, never the coldest. Do: as
+  /// [`what_a_read_brings_back_is_let_go_past_its_repositorys_grant`], then bring text 2 back (cold, let go by the
+  /// division) through a named read and drop its pin before reading it, as a git reader holds no pin; divide the room
+  /// again, twice. Expect: text 2, just brought back, still resident; the texts read before it let go first. Red
+  /// before: a brought-back window kept the read count of its last read before its let-go, the oldest, and the division
+  /// let it go first, before its reader read it (every byte brought back let go again, nothing derived).
+  #[test]
+  fn a_window_brought_back_is_the_warmest_never_let_go_before_its_read() {
+    use crate::repository::svn_commit::tests::{on, stored};
+    let (away, resident) = stored(|| async move {
+      let (svn, _, _) = read_back("read-warm", None).await;
+      on(|state| {
+        let _ = divided_for(state, svn);
+        divided_again(state);
+      });
+      let away = on(|state| !read_text_resident(state, 2));
+      let identity = read_identity(2);
+      let pin = crate::vcs_store::named_objects::bring_back_range(identity, (0, identity.len))
+        .await
+        .expect("brought back");
+      drop(pin);
+      let resident = on(|state| {
+        divided_again(state);
+        divided_again(state);
+        read_text_resident(state, 2)
+      });
+      (away, resident)
+    });
+    assert!(away, "text 2 let go by the first division, cold");
+    assert!(
+      resident,
+      "the window just brought back, the warmest, kept for its read"
+    );
   }
 
   /// Main 01a20182's ruling (b), condition 2: a pinned window is never let go, however cold. Do: as
