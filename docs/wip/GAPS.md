@@ -5490,8 +5490,24 @@
 > `t_goal93_an_owed_lines_let_go_texts_are_asked_a_batch_an_ask`: 201 texts in 1 ask and 6 store asks (2 of them the
 > layout's changeset and manifest), from 201 asks and 406 store asks. Owed: main's next hg round reads whether
 > `materialize_wait_ns_most` is still the largest. Not taken (main's ruling of 03:47): beginning the owed build at the
-> landing, which A-647 leaves to the first reach. A sibling, not taken: a holder's replica build asks the same texts one
-> at a time (`replica_build`, `Layout::waited`).
+> landing, which A-647 leaves to the first reach. Its sibling, taken in the same item (main's ruling of 04:44): a
+> holder's replica build asked the same texts one at a time; it now asks through the same batch (`replica_build`,
+> counted `merge.replica_build.text_asks`), and the one-text `Layout::waited` is gone. Held by
+> `t_goal93_a_holders_replica_asks_its_let_go_texts_a_batch_an_ask`: 201 texts in 1 ask, from 201 asks and 406 store
+> asks. Named, not taken (main's to rule): a push's own work build (`WorkBuild::ask_waited`) and the intake's delta
+> bases still ask a text an ask; a work may read only part of its line, so a batch of every let-go revision could bring
+> back texts it never reads. Round 2 (main's, 2026-11-28 07:21): the batch did not take in the real push, 2,347
+> `materialize_text_asks` for 2,398 texts. Two faults in `waited_batch`, fixed (main's ruling of 07:57): the waited
+> revision's own length was not counted against the bound, and it stayed in the let-go queue, so a later batch asked it
+> again. Each batch is now counted where it stops: `vcs.hg.text_batch_drained`, `_step`, `_room` (the room, the lesser
+> bound), `_bound_bytes` (summed) and `_left_most`; and two expected none, read from the asked revisions' index rows,
+> not the batch's own tally: `_past_bound` and `_held_asked`. Held by
+> `t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice` (files a quarter of the shard's step): 201 texts
+> in 51 asks, none past its bound, none asked twice; red with the waited length uncounted: 50 of 51 batches past it; red with the
+> waited revision left queued: 57 of 258 texts asked again. At 8 KB files a debug shard on a loaded Mac derived a step
+> of about 9 KB (1,814,427 bound bytes over 201 batches, 200 stopped by the step), so it asked one text an ask by the
+> rule: the step held it, not the batch. Owed: main's round 3 reads which bound holds the real push's batches; holding
+> a batch to the step stays as it is unless `_step` is what binds there (main's ruling of 07:57).
 > OPEN, on the index's run merge: an index of many unmerged runs makes every restart costly. On the tests' 4 KiB layout
 > (55 runs, each one table holding a slice of every log) at a 94,797-byte step, 999 index steps and 31,888 reads for
 > 1,200 revisions: a restart opens about 32 tables, about 4.2 KB each, more than a step, so a step moves one row. The
