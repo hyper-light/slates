@@ -126,7 +126,8 @@ use slates_vcs::Work;
 
 use crate::git_protect::{StoreBrings, declined, right_of};
 use crate::repository::push::{
-  AppendRefused, BranchChange, ChangeRefusal, ChangeRefused, EntryParts, StoreMove, push_sealed,
+  AppendRefused, BranchChange, ChangeRefusal, ChangeRefused, EntryParts, PreparedCreates,
+  StoreMove, push_sealed,
 };
 use crate::state::ShardState;
 use crate::vcs_policy::{Asked, Brings, Compiled, Name, PushRefusal, Right, admit, admit_right};
@@ -398,6 +399,8 @@ struct DecidingPush {
   making_room: Option<Vec<DbVolumeId>>,
   /// The green owing its push that the command under way waits at the door for (P2, [`ServerJudge::door`]).
   door: Option<DbVolumeId>,
+  /// Its updates judged ahead of their landings ([`JudgedAhead`]).
+  ahead: JudgedAhead,
   /// The push's names homed in the region before its record names them (A-724 piece 8c, [`Homing`]).
   homing: Homing,
   /// The push's hooks, `post-receive` due once it is decided; none where no hook runs.
@@ -1032,6 +1035,7 @@ impl<P> ReceivePack<P> {
       policy_away: None,
       making_room: None,
       door: None,
+      ahead: JudgedAhead::new(),
       homing: Homing::Due,
       #[cfg(unix)]
       then: None,
@@ -1065,6 +1069,7 @@ impl<P> ReceivePack<P> {
         policy_away,
         making_room,
         door,
+        ahead,
         ..
       } = &mut decision;
       let mut judge = ServerJudge {
@@ -1081,16 +1086,24 @@ impl<P> ReceivePack<P> {
         policy_away,
         making_room,
         door,
+        ahead,
         waits: &self.waits,
       };
-      deciding
-        .step(None, &mut judge, &mut self.admission)
-        .map_err(PushFailed::Exchange)?
+      deciding.step(None, &mut judge, &mut self.admission)
+    };
+    let done = match done {
+      Ok(done) => done,
+      Err(refused) => {
+        // What it judged ahead holds retention on its greens: given back with the decision.
+        decision.ahead.give_back(state);
+        return Err(PushFailed::Exchange(refused));
+      }
     };
     if !done {
       self.answer = AnswerState::Deciding(Box::new(decision));
       return Ok(None);
     }
+    decision.ahead.give_back(state);
     decision.sealed.abandon(state);
     #[cfg(unix)]
     let then = decision.then;
@@ -1529,6 +1542,7 @@ impl<P> Drop for ReceivePack<P> {
         Some(Held::Sealed(Box::new((
           decision.sealed,
           decision.restaging,
+          decision.ahead,
         ))))
       }
       #[cfg(unix)]
@@ -1543,10 +1557,11 @@ impl<P> Drop for ReceivePack<P> {
       let given = crate::state::with_state(|state| match held {
         Held::Sealing(sealing) => sealing.abandon(state),
         Held::Sealed(held) => {
-          let (sealed, restaging) = *held;
+          let (sealed, restaging, ahead) = *held;
           if let Some(staging) = restaging {
             SealedPush::abandon_staging(state, staging);
           }
+          ahead.give_back(state);
           sealed.abandon(state);
         }
       });
@@ -1574,8 +1589,37 @@ impl<P> Drop for ReceivePack<P> {
 enum Held {
   /// Its seal under way (boxed, as each of them: the two differ by hundreds of bytes).
   Sealing(Box<SealingPush>),
-  /// Its sealed push, its commands being decided, and its stage being made again (A-722 part 4e).
-  Sealed(Box<(SealedPush, Option<slates_git::store::Staging>)>),
+  /// Its sealed push, its commands being decided, its stage being made again (A-722 part 4e), and its updates judged
+  /// ahead (A-752 part 3c Unit B).
+  Sealed(Box<(SealedPush, Option<slates_git::store::Staging>, JudgedAhead)>),
+}
+
+/// A git push's updates judged ahead of their landings (A-752 part 3c Unit B, B1; main's ruling of 2026-11-28 05:15,
+/// W1): in a ready turn of its own once its work is built, each update's verdict is judged at its green's head through
+/// the prepared-updates seam Mercurial's landing uses ([`PreparedCreates::judge_update_ahead`]), so the landing's step
+/// takes it rather than judging the work itself, and judges again only one whose green moved since
+/// (`repository.push.update_misses`). Held until its landing takes it, or given back with the decision.
+struct JudgedAhead {
+  /// The updates judged and not yet taken.
+  updates: PreparedCreates,
+  /// The update last judged ahead, its green and work: judged once, whatever its verdict, so a refused one goes on to
+  /// its verdict rather than being judged every turn.
+  tried: Option<(DbVolumeId, [u8; 32])>,
+}
+
+impl JudgedAhead {
+  /// None judged.
+  fn new() -> JudgedAhead {
+    JudgedAhead {
+      updates: PreparedCreates::updates_only(),
+      tried: None,
+    }
+  }
+
+  /// Gives back every update judged and not taken (its retention trued up).
+  fn give_back(self, state: &mut ShardState) {
+    self.updates.give_back(state);
+  }
 }
 
 /// `repository`'s record on this shard's partition.
@@ -2168,6 +2212,8 @@ struct ServerJudge<'j> {
   making_room: &'j mut Option<Vec<DbVolumeId>>,
   /// The green owing its push that the command under way waits at the door for (P2).
   door: &'j mut Option<DbVolumeId>,
+  /// The push's updates judged ahead of their landings ([`JudgedAhead`]).
+  ahead: &'j mut JudgedAhead,
   /// The push's own slot for the let-go window its readers meet ([`ReceivePack::take_waited`]).
   waits: &'j slates_git::away::Waits,
 }
@@ -2260,6 +2306,7 @@ impl Judge for ServerJudge<'_> {
     ) && self.build_turn(command, pushed, began)
       && self.room_turn()
       && self.policy_ready(command)
+      && self.ahead_turn(command)
   }
 
   fn ready_to_append(&mut self) -> bool {
@@ -2346,6 +2393,33 @@ impl ServerJudge<'_> {
       crate::merge_service::Doubling::Now,
     );
     false
+  }
+
+  /// A turn judging `command`'s update ahead of its landing ([`JudgedAhead`]), once its work is built and every other
+  /// turn before its verdict is ready: whether the command is ready for its verdict. The turn that judges it hands the
+  /// step back, so the verdict and the landing take the next step whole; a command with no built work, or whose update
+  /// was judged already, is ready at once.
+  fn ahead_turn(&mut self, command: &Command) -> bool {
+    let Some(green) = bound(self.state, self.record.id, &command.name) else {
+      return true;
+    };
+    let Some(work) = self
+      .preparing
+      .as_mut()
+      .and_then(|prepared| prepared.built_mut(command))
+    else {
+      return true;
+    };
+    let tried = Some((green, work.id));
+    if self.ahead.tried == tried || self.ahead.updates.judged_ahead(green, &work.id) {
+      return true;
+    }
+    self.ahead.tried = tried;
+    let repository = self.record.id;
+    !self
+      .ahead
+      .updates
+      .judge_update_ahead(self.state, repository, (green, work))
   }
 
   /// The policy's verdict on `command` (module docs, "Answering", item 3): A-644's store answers how the change moves
@@ -2620,7 +2694,7 @@ impl ServerJudge<'_> {
     push_sealed(
       &mut *self.state,
       who,
-      changes,
+      (changes, Some(&mut self.ahead.updates)),
       EntryParts::default(),
       (&mut *self.push, &moves),
     )

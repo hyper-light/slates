@@ -3260,7 +3260,9 @@ pub(crate) fn let_go_turn(state: &mut ShardState) -> bool {
   LET_GO_TRACE.with(|trace| {
     trace.borrow_mut().push(SliceTrace {
       quantum_ns,
+      budget: 0,
       windows: Vec::new(),
+      freed: Vec::new(),
       past: false,
     });
   });
@@ -3290,8 +3292,12 @@ pub(crate) fn let_go_turn(state: &mut ShardState) -> bool {
 pub(crate) struct SliceTrace {
   /// The step quantum the slice read.
   pub(crate) quantum_ns: u64,
+  /// The bytes it may free (`DaemonConfig::copy_slice_bytes`), past which it ends as it ends at its quantum.
+  pub(crate) budget: u64,
   /// Each window it let go: when it began and ended, from the slice's start.
   pub(crate) windows: Vec<(u64, u64)>,
+  /// The bytes it had freed once each window was let go, in the same order.
+  pub(crate) freed: Vec<u64>,
   /// Whether it judged itself past the quantum (counted [`LET_GO_PAST_QUANTUM`]).
   pub(crate) past: bool,
 }
@@ -3326,6 +3332,12 @@ fn let_go_slice(state: &mut ShardState, (started_ns, quantum_ns): (u64, u64)) ->
   // measured memcpy rate in half its quantum (`DaemonConfig::copy_slice_bytes`). A window's let-go costs the same
   // whatever its length, so a quantum alone let one slice free hundreds of MB (main's 57k of 2026-11-27 19:00).
   let budget = state.config.copy_slice_bytes();
+  #[cfg(test)]
+  LET_GO_TRACE.with(|trace| {
+    if let Some(slice) = trace.borrow_mut().last_mut() {
+      slice.budget = budget;
+    }
+  });
   let mut freed = 0u64;
   while let Some((window, offset)) = layout.get(letting.next).copied() {
     let before_ns = slates_rt::futures::now_ns();
@@ -3340,6 +3352,7 @@ fn let_go_slice(state: &mut ShardState, (started_ns, quantum_ns): (u64, u64)) ->
           before_ns.saturating_sub(started_ns),
           now_ns.saturating_sub(started_ns),
         ));
+        slice.freed.push(freed);
       }
     });
     // The next window taken only where it ends within the quantum, at the slice's longest so far, and the slice has

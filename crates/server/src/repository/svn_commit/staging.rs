@@ -339,6 +339,9 @@ pub(crate) mod returned {
     /// The frees of `crate::counting::LARGE_BYTES` or more a landing's apply made on the thread letting a version's run
     /// and step go (A-920: none, since they go to the reaper whole).
     pub(crate) apply_large_frees: u64,
+    /// The most resident free bytes the arena held right after a publication's release was given back
+    /// (`give_back_released`), whichever publication made it.
+    pub(crate) most_after_release: u64,
   }
 
   std::thread_local! {
@@ -351,8 +354,30 @@ pub(crate) mod returned {
         prepare_large_frees: 0,
         measure_large_frees: 0,
         apply_large_frees: 0,
+        most_after_release: 0,
       })
     };
+  }
+
+  /// A publication's release given back, leaving `resident_free` bytes resident and free in the arena.
+  pub(super) fn released(resident_free: usize) {
+    RETURNED.with(|kept| {
+      let mut now = kept.get();
+      now.most_after_release = now
+        .most_after_release
+        .max(u64::try_from(resident_free).unwrap_or(u64::MAX));
+      kept.set(now);
+    });
+  }
+
+  /// The most resident free bytes after a release so far, cleared: what a test reads from the point it begins to look.
+  pub(crate) fn take_most_after_release() -> u64 {
+    RETURNED.with(|kept| {
+      let mut now = kept.get();
+      let most = core::mem::take(&mut now.most_after_release);
+      kept.set(now);
+      most
+    })
   }
 
   /// A landing's apply that made `large` frees of `crate::counting::LARGE_BYTES` or more letting a version's run and step
@@ -828,21 +853,32 @@ fn give_back_past(state: &mut ShardState, keep: usize) -> bool {
 /// and the publication that releases them came after the tail: round 1's settled reading held 103.7 MB resident and
 /// free over a bound of 91.9 until the next tail or an idle pass. Run in the same step as the release, slices of an idle
 /// purge's walk ([`give_back_past`]), as many as the released bytes span and one more, so the work is bounded by what
-/// the release itself scrubbed. Nothing with no keep held.
+/// the release itself scrubbed. Nothing given back with no keep held; every release counted either way
+/// ([`DEFERRED_RELEASES`]).
 pub(crate) fn give_back_released(state: &mut ShardState, released: usize) {
-  let Some(keep) = state.give_back_keep else {
-    return;
-  };
-  let slice_bytes = crate::daemon::purge_slice_blocks(state)
-    .saturating_mul(state.config.discard_from_bytes)
-    .max(1);
-  let slices = released.div_ceil(slice_bytes).saturating_add(1);
-  for _ in 0..slices {
-    if !give_back_past(state, keep) {
-      break;
+  if let Some(keep) = state.give_back_keep {
+    let slice_bytes = crate::daemon::purge_slice_blocks(state)
+      .saturating_mul(state.config.discard_from_bytes)
+      .max(1);
+    let slices = released.div_ceil(slice_bytes).saturating_add(1);
+    for _ in 0..slices {
+      if !give_back_past(state, keep) {
+        break;
+      }
     }
   }
+  if released > 0 {
+    state.count(DEFERRED_RELEASES, 1);
+    #[cfg(test)]
+    returned::released(state.store.content.arena().resident_free_bytes());
+  }
 }
+
+/// Counter: a publication that released deferred frees ([`give_back_released`]), given back past the arena's keep where
+/// one is held, whichever publication it was (a turn's, the daemon's idle sweep's): what a test of the keep after a
+/// release waits on by count, never by which pass it expects to release (goal 93 P7; main's ruling of 2026-11-28
+/// 09:36). Format: a counter name in the daemon's status report.
+pub(crate) const DEFERRED_RELEASES: &str = "repository.svn_import.deferred_releases";
 
 /// A stage of a batch's landing ([`Staging::land`]) a test may kill it at ([`KILL_AT_STAGE`]).
 #[cfg(test)]

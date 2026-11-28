@@ -728,6 +728,9 @@ pub(crate) struct Encoder {
   catching_up: bool,
   /// When the encoder last turned, on the host's monotonic clock ([`Encoder::note_turned`]): the catch-up's reading.
   turned_ns: u64,
+  /// Whether the elective changes pause for the held frees ([`Encoder::pause_for_held`]) until the cut in flight
+  /// commits.
+  held_paused: bool,
   /// The held frees each doubling line last logged ([`HeldLine`], [`Encoder::held_log_due`]).
   held_logged: HeldLogged,
   /// The tasks whose elective changes wait while paused ([`Encoder::paused`]), each once (`Waker::will_wake`), woken by
@@ -1619,6 +1622,7 @@ impl Encoder {
       }
     }
     self.owed = None;
+    self.held_paused = false;
     self.dirtied_paused.clear();
     for waker in core::mem::take(&mut self.waiting) {
       waker.wake();
@@ -1643,11 +1647,20 @@ impl Encoder {
     turns.saturating_sub(since)
   }
 
-  /// Whether the elective changes pause (main's progress rule): a publication owed past its bound of turns.
+  /// Whether the elective changes pause (main's progress rule): a publication owed past its bound of turns, or the frees
+  /// held for the cut in flight past what a borrow's slice could end it at ([`Encoder::pause_for_held`]). The turns'
+  /// lag alone never paused a cut no turn ran (main's 57k of 2026-11-28, run 1).
   pub(crate) fn paused(&self) -> bool {
-    self
-      .owed
-      .is_some_and(|(since, bound)| self.turns.saturating_sub(since) > bound)
+    self.held_paused
+      || self
+        .owed
+        .is_some_and(|(since, bound)| self.turns.saturating_sub(since) > bound)
+  }
+
+  /// Pauses the elective changes until the cut in flight commits ([`Encoder::committed`] releases it and wakes the
+  /// tasks waiting): a borrow's slice encoded it and its publication was refused (`content_holder::borrow_closed`).
+  pub(crate) fn pause_for_held(&mut self) {
+    self.held_paused = true;
   }
 
   /// Notes a task to wake once the pause ends ([`Encoder::waiting`]).
@@ -3141,6 +3154,44 @@ mod tests {
       read(state),
       (crate::content_holder::held_now(state), bound),
     )
+  }
+
+  /// Item 2's typed answer (main's ruling of 2026-11-28 01:13: where the slice a borrow pays cannot end the cut, the
+  /// let-go waits rather than freeing past the bound). Do: on a shard whose pages are small, a cut of many pages in
+  /// flight; its catch-up publications refused (`content_holder::CATCH_UP_REFUSALS`); [`LENT_STEP_OBJECTS`] granule
+  /// objects let go, past twice what the cut has left, and the borrow closed (`content_holder::borrow_closed`), whose
+  /// slice encodes the cut and is refused its publication; then the refusals cleared and a borrow closed again. Expect:
+  /// the elective let-gos paused once the publication is refused, the cut still in flight; the pause released once a
+  /// borrow's slice publishes it. Failing first: never paused, the pause's lag counted in turns alone.
+  #[test]
+  fn a_paid_slice_refused_its_publication_pauses_the_let_gos_until_the_cut_commits() {
+    let (refused, released) = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(STARVED_PAGE));
+      let begun = starved_cut(state);
+      let objects = granule_objects(state, (ENTRIES, LENT_STEP_OBJECTS));
+      crate::content_holder::CATCH_UP_REFUSALS.with(|refusals| refusals.set(u32::MAX));
+      let_go(state, &objects);
+      crate::content_holder::borrow_closed(state);
+      let in_flight = |state: &crate::state::ShardState| {
+        state
+          .image_encoder
+          .cut_in_flight()
+          .map(|(generation, _)| generation)
+          == begun
+      };
+      let refused = (crate::content_holder::image_paused(state), in_flight(state));
+      crate::content_holder::CATCH_UP_REFUSALS.with(|refusals| refusals.set(0));
+      crate::content_holder::borrow_closed(state);
+      let released = (crate::content_holder::image_paused(state), in_flight(state));
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      (refused, released)
+    });
+    assert_eq!(
+      refused,
+      (true, true),
+      "paused, the cut still in flight, while its publication is refused"
+    );
+    assert_eq!(released, (false, false), "released once the cut committed");
   }
 
   /// [`a_cut_starved_of_its_catch_up_holds_its_frees_within_its_cost`]'s cut in flight: objects put and carried, every

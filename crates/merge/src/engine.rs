@@ -1605,6 +1605,13 @@ pub struct Green {
   /// While a verdict is staged ([`Green::begin_staging`]), where each history it appends in place stood before its
   /// first touch, so a refusal takes the stage's entries back (A-752 part 3c U1). None otherwise.
   stage_marks: Option<Box<staging::Marks>>,
+  /// The stage standing on the green between its owner's turns (A-752 part 3c Unit B, B3; [`Green::begin_standing`]),
+  /// none otherwise.
+  standing: Option<Box<staging::Standing>>,
+  /// The last ticket a standing stage was given ([`Green::begin_standing`]).
+  stage_tickets: u64,
+  /// The standing stages given up, by writer ([`Green::give_up_standing`]).
+  stages_given_up: staging::GivenUp,
   history_current: usize,
   /// The bytes the IPC (special node) history retains beyond the current values, a running total: with the content
   /// history's chunks and lists less its current values, [`Green::history_bytes`].
@@ -7361,6 +7368,8 @@ impl Green {
     if self.owed.is_some() || push.push().base_version != self.head() {
       return None;
     }
+    // It claims the version after the head: a stage standing for it is given up (A-752 part 3c Unit B, B3).
+    self.give_up_standing(StageWriter::Defer);
     let version = push.version();
     self.owed = Some(push);
     Some(version)
@@ -9069,6 +9078,8 @@ impl Green {
     if floor <= self.folded_below || self.owed.is_some() {
       return false;
     }
+    // A fold rewrites the histories a stage forked: a stage standing on the green is given up (A-752 part 3c Unit B, B3).
+    self.give_up_standing(StageWriter::Fold);
     // The identity reads its keys' values at the version it was last brought to, so it is brought to the head
     // before the history below the floor goes (A-202).
     if self.identity_version < floor {
@@ -9100,6 +9111,8 @@ impl Green {
     let Some(mut folding) = self.folding.take() else {
       return Some(0);
     };
+    // A stage stood since the fold began is given up too (A-752 part 3c Unit B, B3).
+    self.give_up_standing(StageWriter::Fold);
     loop {
       if self.fold_unit(&mut folding) {
         break;
@@ -9289,6 +9302,7 @@ impl Green {
     if floor <= self.folded_below || self.owed.is_some() {
       return 0;
     }
+    self.give_up_standing(StageWriter::Fold);
     let every: BTreeSet<String> = self
       .special_history
       .keys()
@@ -9948,10 +9962,12 @@ mod last_changes;
 pub use staging::Staging as Committing;
 /// A recorded version's apply, a stage ([`Green::begin_applying`]).
 pub use staging::Staging as Applying;
-pub use staging::{Staging, StagingStep};
+pub use staging::{GivenUp, StageTicket, StageWriter, Staging, StagingStep};
 
 #[cfg(test)]
 mod head_bound_tests;
+#[cfg(test)]
+mod standing_tests;
 
 #[cfg(test)]
 mod publish_tests;

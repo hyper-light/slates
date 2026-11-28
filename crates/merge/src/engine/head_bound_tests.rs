@@ -14,7 +14,7 @@ use super::{ChangeEntry, Green, Increment};
 /// What every reader of `green` reads at each version up to its head: each path's bytes and every dimension, the
 /// changed paths between each version and the head, the change index's walk, and a probe work's verdict at the head
 /// and the version before it.
-fn read_to_head(green: &mut Green) -> String {
+pub(super) fn read_to_head(green: &mut Green) -> String {
   let head = green.head();
   let mut read = format!("head {head}\n");
   for version in 0..=head {
