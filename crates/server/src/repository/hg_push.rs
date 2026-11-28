@@ -3425,14 +3425,7 @@ async fn segment_landed(
   let Some(chunks) = chunked_paced((&segment.texts, slice), &mut costs).await? else {
     return unlanded();
   };
-  // Each kept revision's chunk length as the segment made it, for the fork's sizing at the push's landing (goal 93,
-  // cut 2): never compressed again to size.
-  match slates_hg::push::sized::chunked(&segment.texts, &chunks.1) {
-    Ok(lengths) => sized.extend(lengths),
-    Err(_) => {
-      crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
-    }
-  }
+  sized_noted(sized, segment, &chunks.1)?;
   let held = crate::state::with_state(|state| {
     super::hg_run::segment_held(state, repository, segment, (written, chunks))
   })?;
@@ -3443,17 +3436,45 @@ async fn segment_landed(
     return Some(Err(refused));
   }
   let ok = held.landed().await.is_ok();
-  let kept = crate::state::with_state(|state| {
-    held.given_back(state, ok);
-    if ok {
-      super::hg_run::count_landed(state, held.section_bytes());
-    }
-    landed_segment(state, (run, segment), (held.entry(), ok), Some(counted))
-  })?;
+  let kept =
+    crate::state::with_state(|state| landed_noted(state, (&held, ok), (run, segment), counted))?;
   match kept {
     Ok(kept) => segment_let_go(run, segment, kept).await.map(Ok),
     Err(outcome) => Some(Err(outcome)),
   }
+}
+
+/// Each kept revision's chunk length as `segment` made it (`places`, each revision's range in its chunks), noted in
+/// `sized` for the fork's sizing at the push's landing (goal 93, cut 2): never compressed again to size. Lengths that
+/// cannot be read are counted ([`vcs_store::hg_sized::SIZED_REFUSED`]) and note none; none where the shard's state went
+/// away.
+fn sized_noted(
+  sized: &mut Vec<slates_hg::push::sized::Landed>,
+  segment: &PushSegment,
+  places: &[core::ops::Range<u64>],
+) -> Option<()> {
+  match slates_hg::push::sized::chunked(&segment.texts, places) {
+    Ok(lengths) => sized.extend(lengths),
+    Err(_) => {
+      crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
+    }
+  }
+  Some(())
+}
+
+/// `held` given back after its landing (`ok`, whether it landed), its sections' bytes counted where it landed, and the
+/// segment noted in `run` ([`landed_segment`]): the bytes the segment kept, or the push's refusal.
+fn landed_noted(
+  state: &mut ShardState,
+  (held, ok): (&super::hg_run::HeldSegment, bool),
+  (run, segment): (&mut super::hg_run::Run, &PushSegment),
+  counted: &mut slates_hg::push::pins::Counted,
+) -> Result<u64, PushOutcome> {
+  held.given_back(state, ok);
+  if ok {
+    super::hg_run::count_landed(state, held.section_bytes());
+  }
+  landed_segment(state, (run, segment), (held.entry(), ok), Some(counted))
 }
 
 /// `writer`'s record of a segment written a turn's steps at a time, a yield between turns (the slice rule: a whole
