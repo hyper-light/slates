@@ -4348,3 +4348,142 @@ fn t_goal93_an_owed_lines_let_go_texts_are_asked_a_batch_an_ask() {
     2 * (batches + layout_texts)
   );
 }
+
+/// Shape: the files of [`t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice`] to a step's copy budget:
+/// four a step, so a batch the rule holds to its bound takes several, on any machine's step (a debug shard on a loaded
+/// Mac derived one of about 9 KB, an 8 KB file's, and batched one text an ask by the rule).
+const SIZED_FILES_A_STEP: u64 = 4;
+
+/// [`wide_history`] at sizes of its own: `tree` changesets on `default`, each adding a file of about `file_bytes` (its
+/// name and number, repeated, once at least), then `heads` new lines on the last, each adding a file of its own.
+fn sized_wide_history(tree: usize, heads: usize, file_bytes: usize) -> (Vec<Made>, Vec<usize>) {
+  let names: &'static [String] = Box::leak(
+    (0..tree)
+      .map(|at| format!("file-{at}"))
+      .chain((0..heads).map(|at| format!("head-{at}")))
+      .collect::<Vec<_>>()
+      .into_boxed_slice(),
+  );
+  let bodies: &'static [Vec<u8>] = Box::leak(
+    names
+      .iter()
+      .enumerate()
+      .map(|(at, name)| {
+        let line = format!("{name} line {at}\n");
+        line
+          .repeat(file_bytes.checked_div(line.len()).unwrap_or(1).max(1))
+          .into_bytes()
+      })
+      .collect::<Vec<_>>()
+      .into_boxed_slice(),
+  );
+  let commits: Vec<Commit> = names
+    .iter()
+    .zip(bodies)
+    .enumerate()
+    .map(|(at, (name, body))| {
+      let parent = match at {
+        0 => None,
+        at if at < tree => Some(at - 1),
+        _ => Some(tree - 1),
+      };
+      (
+        name.as_str(),
+        name.as_str(),
+        body.as_slice(),
+        parent,
+        "default",
+      )
+    })
+    .collect();
+  let made = history_of(&commits);
+  let all = (0..made.len()).collect();
+  (made, all)
+}
+
+/// The shard's counts of a line's owed build's file texts read back and its asks of them, and the batches' bound and
+/// re-ask counts (`hg_push::TEXT_BATCH_PAST_BOUND`, `TEXT_BATCH_HELD_ASKED`).
+fn batch_counted(state: &ShardState) -> [u64; 4] {
+  let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+  [
+    count(crate::green_ready::MATERIALIZE_TEXTS_ASKED),
+    count(crate::green_ready::MATERIALIZE_TEXT_ASKS),
+    count(crate::repository::hg_push::TEXT_BATCH_PAST_BOUND),
+    count(crate::repository::hg_push::TEXT_BATCH_HELD_ASKED),
+  ]
+}
+
+/// The shard's counts of the batches' stops (drained, the step's bytes, the room), the bytes they were held to (summed)
+/// and the most let-go revisions one left unasked: printed with [`t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice`]'s
+/// figures, so a run names the bound that held its batches.
+fn batch_stops_counted(state: &ShardState) -> [u64; 5] {
+  let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+  [
+    count(crate::repository::hg_push::TEXT_BATCH_DRAINED),
+    count(crate::repository::hg_push::TEXT_BATCH_STEP),
+    count(crate::repository::hg_push::TEXT_BATCH_ROOM),
+    count(crate::repository::hg_push::TEXT_BATCH_BOUND_BYTES),
+    count(crate::repository::hg_push::TEXT_BATCH_LEFT_MOST),
+  ]
+}
+
+/// Goal 93, the batch's two faults (main 01a20182's ruling of 2026-11-28 07:57: a bug fix's red first). Do: push a
+/// history of [`WIDE_TREE`] changesets, each adding a file of a [`SIZED_FILES_A_STEP`]th of the shard's step
+/// (`hg_view::text_bytes_a_step`), and a new line on it, owing its push;
+/// let every file revision's text go; read the line through the door. Expect: the line made; its texts read back, many,
+/// more than one an ask (non-vacuity: a real-sized line batches); no batch of more than one text whose bytes, the
+/// waited revision's counted, pass its bound (`vcs.hg.text_batch_past_bound` 0); and no revision asked whose bytes were
+/// at hand already (`vcs.hg.text_batch_held_asked` 0). Red before: the waited revision's length was not counted, and it
+/// stayed in the queue, so a later batch asked it again.
+#[test]
+fn t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice() {
+  let seen = crate::test_store::run_on_stored_shard(move || async move {
+    use crate::repository::svn_commit::tests::on;
+    let step = on(|state| crate::vcs_store::hg_view::text_bytes_a_step(state));
+    let file_bytes = step.checked_div(SIZED_FILES_A_STEP).unwrap_or(1);
+    eprintln!("batch faults: the shard's step {step} bytes, files of {file_bytes}");
+    let (made, all) = sized_wide_history(WIDE_TREE, 2, usize::try_from(file_bytes).unwrap_or(1));
+    let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
+    let hg = Hg::made("batch-faults").await;
+    let pushed = pushed_bytes_to(hg.repository, &bundle).await;
+    let (owing, before) = on(|state| {
+      let texts = file_texts_of(state, hg.repository);
+      let identities: Vec<[u8; 32]> = texts.iter().map(|(identity, _)| *identity).collect();
+      crate::vcs_store::name_holds::let_go_landed_texts(state, &identities);
+      (owing_lines(state, hg.repository), batch_counted(state))
+    });
+    let mut pinned = crate::green_ready::Pinned::default();
+    let made = match owing.first() {
+      Some(green) => crate::green_ready::made_for(*green, &mut pinned).await,
+      None => None,
+    };
+    let after = on(|state| batch_counted(state));
+    let stops = on(|state| batch_stops_counted(state));
+    drop(pinned);
+    (pushed, made, before, after, stops)
+  });
+  let (pushed, made, before, after, stops) = seen;
+  let [drained, step, room, bound_bytes, left_most] = stops;
+  eprintln!(
+    "batch stops: drained {drained}, step {step}, room {room}; bound bytes {bound_bytes} summed; left most {left_most}"
+  );
+  let [read, asks, past, held] = [0, 1, 2, 3].map(|at| after[at] - before[at]);
+  eprintln!(
+    "batch faults: {read} texts read back in {asks} asks; {past} past their bound, {held} asked again"
+  );
+  assert!(matches!(pushed, Outcome::Accepted(_)), "{pushed:?}");
+  assert_eq!(made, Some(true), "the line read was made");
+  assert!(
+    read >= u64::try_from(WIDE_TREE).unwrap(),
+    "the line's texts read back: {read}"
+  );
+  assert!(
+    read > asks,
+    "a real-sized line batches more than one text an ask: {read} in {asks}"
+  );
+  assert_eq!(
+    (past, held),
+    (0, 0),
+    "no batch past its bound, no text asked twice"
+  );
+}

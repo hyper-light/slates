@@ -726,7 +726,10 @@ fn turn(state: &mut ShardState, green: DbVolumeId) -> Turned {
         .and_then(|(content, store)| {
           layout.waited_batch(&building, (&store.index, content), (batch, most))
         })
-        .map(|ask| Turned::Asked(ask, repository))
+        .map(|(ask, batched)| {
+          crate::repository::hg_push::batch_noted(state, batched);
+          Turned::Asked(ask, repository)
+        })
     }
     _ => None,
   };

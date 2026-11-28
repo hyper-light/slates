@@ -558,7 +558,7 @@ impl Layout {
     building: &push::Building,
     (index, store): (&crate::index::HgIndex, &slates_vcs::ContentStore),
     (batch, most): (u64, u64),
-  ) -> Option<super::held::FilesAsk> {
+  ) -> Option<(super::held::FilesAsk, Batched)> {
     let node = building
       .waiting()
       .and_then(|id| Node::try_from(id.as_bytes()).ok())?;
@@ -567,22 +567,107 @@ impl Layout {
     let let_go = self
       .let_go
       .get_or_insert_with(|| let_go_of(paths, (index, store)));
+    // The waited revision first, its length counted, and out of the queue so no later batch asks it again.
+    let waited_len = let_go
+      .iter()
+      .position(|(queued, _)| *queued == node)
+      .and_then(|at| let_go.remove(at))
+      .map_or(0, |(_, len)| len);
+    let bound = batch.min(most);
     let mut asked = vec![(path, node)];
-    let mut bytes = 0_u64;
-    while let Some((next, len)) = let_go.front().copied() {
-      if next != node && bytes.saturating_add(len) > batch.min(most) {
-        break;
+    let mut tally = waited_len;
+    let stop = loop {
+      let Some((next, len)) = let_go.front().copied() else {
+        break BatchStop::Drained;
+      };
+      if tally.saturating_add(len) > bound {
+        break if batch <= most {
+          BatchStop::Step
+        } else {
+          BatchStop::Room
+        };
       }
       let_go.pop_front();
-      bytes = bytes.saturating_add(len);
-      if next != node
-        && let Some(path) = paths.get(&next)
-      {
+      tally = tally.saturating_add(len);
+      if let Some(path) = paths.get(&next) {
         asked.push((path.clone(), next));
       }
-    }
-    Some(super::held::FilesAsk::new(asked, most))
+    };
+    let (bytes, held) = asked_counted(&asked, (index, store));
+    let batched = Batched {
+      stop,
+      bound,
+      left: to_u64(let_go.len()),
+      asked: to_u64(asked.len()),
+      bytes,
+      held,
+    };
+    Some((super::held::FilesAsk::new(asked, most), batched))
   }
+}
+
+/// Why a batch of let-go texts ([`Layout::waited_batch`]) stopped where it did: what its owner counts, so a round reads
+/// which bound held a batch to its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchStop {
+  /// Every let-go revision the trees name was asked.
+  Drained,
+  /// The next would take its texts past the step's bytes.
+  Step,
+  /// The next would take its texts past the room, the lesser bound.
+  Room,
+}
+
+/// What [`Layout::waited_batch`] asked: why its batch stopped, the bytes it was held to, and the let-go revisions left
+/// unasked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Batched {
+  /// Why it stopped.
+  pub stop: BatchStop,
+  /// The bytes it was held to: the lesser of the step's and the room.
+  pub bound: u64,
+  /// The let-go revisions left unasked.
+  pub left: u64,
+  /// The revisions asked.
+  pub asked: u64,
+  /// Their texts' bytes, the waited revision's counted, by their rows.
+  pub bytes: u64,
+  /// The revisions asked whose bytes were at hand already or that it named twice, by their rows (none where nothing is
+  /// asked twice).
+  pub held: u64,
+}
+
+/// File revision `node` of `path`'s text's length by `index`'s row, and whether its bytes object has a window let go in
+/// `store`; none where `index` has no such row.
+fn row_of(
+  node: Node,
+  path: &[u8],
+  (index, store): (&crate::index::HgIndex, &slates_vcs::ContentStore),
+) -> Option<(u64, bool)> {
+  let log = crate::index::Log::File(path);
+  index
+    .rev(store, log, &node)
+    .and_then(|rev| index.revision(store, log, rev))
+    .filter(|row| row.node == node)
+    .map(|row| (row.len, !store.aways_of(&row.bytes).is_empty()))
+}
+
+/// The bytes `asked`'s texts take and how many of them it need not have asked (their bytes at hand already, or named
+/// earlier in it), each read from the texts' rows alone, never from the batch's own running count, so a batch that
+/// passed its bound or asked a text twice shows in [`Batched`] whatever the count it was made by.
+fn asked_counted(
+  asked: &[(Vec<u8>, Node)],
+  (index, store): (&crate::index::HgIndex, &slates_vcs::ContentStore),
+) -> (u64, u64) {
+  let mut named = std::collections::BTreeSet::new();
+  asked.iter().fold((0, 0), |(bytes, held), (path, node)| {
+    let (len, away) = row_of(*node, path, (index, store)).unwrap_or((0, false));
+    let again = !named.insert(*node);
+    (
+      bytes.saturating_add(len),
+      held.saturating_add(u64::from(again || !away)),
+    )
+  })
 }
 
 /// The file revisions `paths` names whose bytes object `store` holds with a window let go, each with its text's length
