@@ -11,7 +11,7 @@
 //! on; not, it gives up typed, naming how long it waited and the steps it saw.
 //!
 //! **Which shards.** Those its caller names: a daemon's (`Daemon::shards`), or those serving a port a harness
-//! registered before handing its client the address ([`serving_at`], [`serving_here`]). The table is a fixed set of
+//! registered before handing its client the address ([`serving_at`]). The table is a fixed set of
 //! slots of atomics (R2: no lock, even in a test harness), each a port and up to [`SHARDS_A_PORT`] shard ids, claimed
 //! once and never freed: [`SERVING_SLOTS`] bound the ports one test process registers.
 //!
@@ -95,15 +95,6 @@ pub(crate) fn serving_at(port: u16, shards: &[u16]) {
     }
   }
   panic!("every one of {SERVING_SLOTS} serving slots is taken: port {port} not registered");
-}
-
-/// Registers `port` as served by the shard this runs on ([`serving_at`]): a harness that binds its listener on a shard.
-///
-/// # Panics
-/// Off a shard's thread, or as [`serving_at`].
-pub(crate) fn serving_here(port: u16) {
-  let shard = slates_rt::registry::current_shard().expect("a shard's thread");
-  serving_at(port, &[shard]);
 }
 
 /// The shards registered as serving `port` ([`serving_at`]); none where it is not registered.

@@ -119,7 +119,6 @@ fn serving_within(
   let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), bounds.backlog())
     .expect("a loopback listener");
   let address = listener.local_addr().expect("the listener's address");
-  crate::test_patience::serving_here(address.port());
   let edge =
     slates_rt::registry::with_current(|context| context.keep(EdgeState::new(bounds, HOST_SEED)))
       .expect("the shard's thread")

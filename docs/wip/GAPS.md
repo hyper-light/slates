@@ -16211,15 +16211,20 @@ whose own bound is what it asks; "taken at once" held by count (`vcs.hg.push_nee
 `vcs.hg.push_intake_room_waits` 0), red with the begin admitting nothing ((0, 0) and (0, 1)). The sweep after it
 (main's order of 13:23, w-git): every wait of a test on a daemon goes through `test_patience` (`crate::test_patience`),
 one rule throughout, waiting while the daemon's shards step and giving up typed when a look and a beat pass with no
-step: `PatientSocket` (moved there; its port-to-shards table a static of atomics, R2, filled by each edge harness:
-`daemon_configured`, the SSH serve harness, `ssh_edge`, `serving_within`) for the SSH clients' reads (`host_key_at`,
-`Peer`), `recv_while_stepping` for `vcs_ssh/tests/hg.rs`'s four session waits (`PATIENCE` gone), `wait_while_stepping`
+step: `PatientSocket` (moved there; its port-to-shards table a static of atomics, R2, filled by
+`daemon_configured`) for the SSH host-key client (`host_key_at`), `recv_while_stepping` for
+`vcs_ssh/tests/hg.rs`'s four session waits (`PATIENCE` gone), `wait_while_stepping`
 for the counter polls (`daemon_edge.rs`'s let-go waits and its turn-wait poll, `receive.rs`'s two). `LISTING_PATIENCE`
 (a 2 s bound on a listing's time) is gone: the listing's rule is held by count, its time printed for main's rounds.
 Reds in `test_patience`: a deadline of one look gives up where the patient poll and receive are met three looks later
 while the daemon steps; each gives up typed when it makes none. Kept, each with its reason in its doc: the parked long
 push's `long_push_patience` (the test parks it on a waker, so the daemon makes no step of its own while it waits) and
-stock hg's `http.timeout` in `hg_run` (another process's setting; the daemon bounds no Mercurial answer's silence).
+stock hg's `http.timeout` in `hg_run` (another process's setting; the daemon bounds no Mercurial answer's silence);
+and the SSH serve harness's `Peer` (its edge waits on its own bounds by design, a seat's overdue connection or a
+phase, its shard parked with nothing to step, so steps cannot tell waiting from stuck: read patiently,
+`a_passphrase_pause_is_reaped_when_a_new_connection_needs_its_seat` gave up on such a wait at load 84 to 90). Owed
+for those, main's call: a liveness reading that counts a shard parked on an armed timer as alive (the registry's
+entry carries steps and parking, not its wheel's next deadline).
 Open, the same shape, not yet swept: `vcs_ssh/tests/serve.rs`'s `recv_timeout(PATIENCE_NS)` (two), `site.rs`'s and
 `svn.rs`'s session waits, `daemon_edge.rs`'s 60 s waits (a fetch's answer, `homes::read` runs) and
 `test_store::run_at`'s patience.

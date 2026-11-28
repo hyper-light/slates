@@ -366,7 +366,6 @@ where
     })
     .expect("the listener's task");
   let shard = runtime.shard_id().0;
-  crate::test_patience::serving_at(address.port(), &[shard]);
   let client = std::thread::spawn(move || {
     let _stops = StopsShard(shard);
     client(address)
@@ -382,9 +381,12 @@ where
 
 /// One SSH client over a loopback socket: slates-ssh's client written from the RFCs, its messages read in order.
 struct Peer {
-  /// The socket, read while the daemon serving it steps (`test_patience`; main 01a20182's sweep of 2026-11-28 13:23: a
-  /// fixed patience of four liveness windows gave up on a working edge under load).
-  stream: crate::test_patience::PatientSocket<crate::test_patience::Steps>,
+  /// The socket, read at a fixed patience of [`PATIENCE_NS`]. Not a patient read (`test_patience`, main 01a20182's
+  /// sweep of 2026-11-28 13:23): this harness's edge waits on its own bounds by design (a seat's connection overdue
+  /// before a new one takes its seat, a phase's wait), its shard parked with nothing to step meanwhile, so the daemon's
+  /// steps cannot tell it waiting from stuck (`a_passphrase_pause_is_reaped_when_a_new_connection_needs_its_seat` gave up
+  /// on such a wait at load 84 to 90 read patiently). Its bound is the test's.
+  stream: ClientStream,
   /// The client.
   client: Client,
   /// The client's messages already read.
@@ -398,12 +400,14 @@ struct Peer {
 }
 
 impl Peer {
-  /// A client connected to `address`, a port its harness registered as served (`test_patience::serving_at`), that has
-  /// finished its first key exchange; none if it could not.
+  /// A client connected to `address` that has finished its first key exchange; none if it could not.
   fn connect(address: SocketAddrV4) -> Option<Peer> {
     let stream = ClientStream::connect(address).ok()?;
+    stream
+      .set_read_timeout(Some(Duration::from_nanos(PATIENCE_NS)))
+      .ok()?;
     let mut peer = Peer {
-      stream: crate::test_patience::PatientSocket::serving(stream, address.port()),
+      stream,
       client: Client::new(ClientOptions::openssh_like(
         "chacha20-poly1305@openssh.com",
         true,
@@ -501,7 +505,7 @@ impl Peer {
 /// client's patience (four liveness windows), a whole session whose close the loaded server sent past it read as not
 /// ended (main 01a20182's 8a loop at 228d0dc97, round 4: the three seat tests, each `order [94, 98, 96, 97]`, status 0,
 /// `ended: false`).
-fn read_until_closed(stream: &mut impl Read, mut feed: impl FnMut(&[u8])) -> bool {
+fn read_until_closed(stream: &mut ClientStream, mut feed: impl FnMut(&[u8])) -> bool {
   let mut chunk = [0u8; 4096];
   loop {
     match stream.read(&mut chunk) {
@@ -1263,7 +1267,6 @@ fn ssh_edge(daemon: &Daemon) -> SocketAddrV4 {
       TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), bounds.backlog()).ok()?;
     let address = listener.local_addr().ok()?;
     let state = keep_here(EdgeState::new(bounds, HOST_SEED)).ok()?;
-    crate::test_patience::serving_here(address.port());
     let task = slates_rt::futures::spawn(async move {
       let _ = serve(listener, state, production_site).await;
     })
