@@ -493,7 +493,7 @@ impl Green {
   pub fn publish(&mut self, staging: Staging) -> Option<(u64, Vec<crate::chain_entry::Applied>)> {
     let mut staging = staging;
     if !staging.staged {
-      self.abandon_in_place(&mut staging);
+      self.give_up_staging(&mut staging);
       return None;
     }
     self.publish_in_place(&mut staging)
@@ -536,11 +536,12 @@ impl Green {
   /// appended in place taken back to where it stood (module docs: owed for the maps later units stage).
   pub fn abandon_staging(&mut self, staging: Staging) {
     let mut staging = staging;
-    self.abandon_in_place(&mut staging);
+    self.give_up_staging(&mut staging);
   }
 
-  /// [`Green::abandon_staging`] of a stage held in place: once, its forks and marks taken, a later call doing nothing.
-  fn abandon_in_place(&mut self, staging: &mut Staging) {
+  /// [`Green::abandon_staging`] of a stage its caller keeps (to let its buffers go off the shard): once, its forks and
+  /// marks taken, a later call doing nothing.
+  pub fn give_up_staging(&mut self, staging: &mut Staging) {
     // A run that ended recorded its version's change entries, above the head (A-752 part 3c U3): taken out. The earlier
     // entries it would have marked no longer last are marked only at a publish.
     // The forks given back against the stage's scalars, which are then dropped: the published ones never moved (A-752

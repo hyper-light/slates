@@ -36,7 +36,7 @@
 //! commit, never for its segments.
 //!
 //! **Let go.** Once a segment is durable on the node's changeset store, which serves its texts from then on, its file
-//! revisions' windows leave the shard's content store ([`let_go_landed`]), their entries kept, so the push's fork and
+//! revisions' windows leave the shard's content store ([`let_go_landed_slice`]), their entries kept, so the push's fork and
 //! the index it becomes still name them by identity, and a read that meets one brings it back from the store (the
 //! intake's base reads, the works' read-through, the served view's). Until its entry commits, a window a home holds stays,
 //! as a landed git pack's does (`vcs_store::landed_pin`): a home reads by identity alone, and the revision is not yet in
@@ -416,7 +416,7 @@ pub(crate) fn contents_bytes(state: &mut ShardState, contents: &[FileContents]) 
 /// its revision on this shard (`homes::note_landed`, `Landed::Hg`), so no home pins it and a home's read brings it back
 /// by its path and node (`hg_push::bring_back`; goal 93 item 2b(b)); a window noted already (a landed pack's, another
 /// revision's of the same bytes) keeps its note, which brings back the same bytes. The bytes freed and the windows kept
-/// pinned: a push's ([`let_go_landed`]) and an import's (`hg_import::segment_landed`) one path. A synchronous test
+/// pinned: a push's ([`let_go_landed_slice`]) and an import's (`hg_import::segment_landed`) one path. A synchronous test
 /// history, which can bring nothing back, keeps them, as it keeps a Subversion landing's texts and a git push's pack
 /// (`vcs_store::KEEP_LANDED`): a green holds a pushed file by its object's name alone (A-887).
 pub(crate) fn let_go_windows(
@@ -430,7 +430,7 @@ pub(crate) fn let_go_windows(
 
 /// One slice of a landed segment's file texts let go (`hg_push::segment_let_go`): `contents` a revision at a time
 /// until a copy slice of bytes is let go (`DaemonConfig::copy_slice_bytes`) or half the step quantum is spent, a
-/// revision at least, counted as [`let_go_landed`] counts. The bytes freed and the revisions taken.
+/// revision at least, counted in [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the revisions taken.
 pub(crate) fn let_go_landed_slice(
   state: &mut ShardState,
   contents: &[FileContents],
