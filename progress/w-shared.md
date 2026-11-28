@@ -897,3 +897,9 @@ NOW (not idle): exit 4 in code. cut_shipments rebuilds the version's inputs and 
 ## 2026-11-28 12:53 PST: A-752 3c Unit B, B1 landed
 - 2def39a3f on main (39b23e6ca): git judges each update ahead of its landing (red (1,0,0) -> (0,2,0)). Final tree focused 36 ok; git_push+repository 243 ok. Known red on main before B1: t_goal93_a_large_landed_packs_let_go (w-git's, 7f7793c58).
 - Next: B3 (engine standing stage, one abandon fn at chokepoints, engine writer kinds, reader identity fold not a writer (named test), counter scalars publish as deltas (mapped_files_made moved by readers between turns)).
+
+## 2026-11-28 13:35 PST: A-752 3c Unit B, B3 landed
+- 2c0f0a846 on main (fe81e2d78): Green::begin_standing/standing_step/take_standing (StageTicket), give_up_standing(StageWriter) the one abandon fn, GivenUp by writer (Lineage::stages_given_up_at_retire). Writers: begin_stage (Commit/Apply), defer, folds that write, Lineage::retire. Counts publish as deltas (staging::Counts); totals swap.
+- Reds (one guard-removed run each, rc=101): begin_stage, folds, defer, retire, counts-swap, reader-fold-gives-up. Green: 6 tests; merge --lib 359, --test engine 50. Server not built (main's hold during hg3 + 57k).
+- Note: reader that moves mapped_files_made is Green::rebase (not make_step, which moves files_made_in_steps, outside the stage's scalars). node_moves_units counts a stage's steps, so differs from a whole commit by design.
+- Next: B2 + B4 (git stages over ready turns, landing drives/publishes, lend+check reads each turn, integration red). Server builds wait for main's go.
