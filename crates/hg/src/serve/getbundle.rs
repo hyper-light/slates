@@ -3058,15 +3058,17 @@ mod stream_slice_tests {
   use slates_vcs::{ContentId, ContentStore};
   use std::collections::BTreeMap;
 
+  struct SizedFixture {
+    store: ContentStore,
+    index: HgIndex,
+    rows: BTreeMap<Node, StoredRevision>,
+    chunks: BTreeMap<[u8; 32], Vec<u8>>,
+    lengths: Vec<u32>,
+    tip: Node,
+  }
+
   /// Builds a 32-revision sized changelog fixture for `stream2` slicing tests.
-  fn sized_fixture() -> (
-    ContentStore,
-    HgIndex,
-    BTreeMap<Node, StoredRevision>,
-    BTreeMap<[u8; 32], Vec<u8>>,
-    Vec<u32>,
-    Node,
-  ) {
+  fn sized_fixture() -> SizedFixture {
     let mut store = ContentStore::new(8 * 1024 * 1024, 16 * 1024).unwrap();
     let mut index = HgIndex::new();
     let mut rows = BTreeMap::new();
@@ -3129,7 +3131,14 @@ mod stream_slice_tests {
         },
       )
       .unwrap();
-    (store, index, rows, chunks, lengths, parent)
+    SizedFixture {
+      store,
+      index,
+      rows,
+      chunks,
+      lengths,
+      tip: parent,
+    }
   }
 
   /// Feeds any store want on `answer` from `rows` / `chunks`.
@@ -3159,7 +3168,7 @@ mod stream_slice_tests {
   /// revision's chunk length, and multiple turns emit the stream.
   #[test]
   fn stream2_payload_respects_step_copy_budget_per_turn() {
-    let (store, index, rows, chunks, lengths, _) = sized_fixture();
+    let fixture = sized_fixture();
     let budget = 256u64;
     let state = State {
       roots: &[],
@@ -3169,8 +3178,8 @@ mod stream_slice_tests {
     };
     let room = || Admission::new(8 * 1024 * 1024);
     let view = Indexed::new(
-      &index,
-      &store,
+      &fixture.index,
+      &fixture.store,
       state,
       (StepCopy::unlearned(budget, 64), &mut room()),
     )
@@ -3186,7 +3195,7 @@ mod stream_slice_tests {
     let mut per_turn = Vec::new();
     let mut render_steps = Vec::new();
     for _ in 0..2000 {
-      feed_want(&mut answer, &rows, &chunks);
+      feed_want(&mut answer, &fixture.rows, &fixture.chunks);
       let _ = revlog_chunk::take_counts();
       let more = answer.step(&view, &mut room(), &mut wire).unwrap();
       let moved = revlog_chunk::take_counts().kept.stored_bytes;
@@ -3204,7 +3213,7 @@ mod stream_slice_tests {
         render_steps.push(data_steps);
       }
       if !more {
-        let total: u64 = lengths.iter().copied().map(u64::from).sum();
+        let total: u64 = fixture.lengths.iter().copied().map(u64::from).sum();
         assert_eq!(per_turn.iter().sum::<u64>(), total);
         assert!(per_turn.len() > 1, "expected multi-turn slicing");
         assert!(wire.starts_with(b"HG20"));
@@ -3220,10 +3229,10 @@ mod stream_slice_tests {
   /// without refusal and carries the `phaseroots` entry.
   #[test]
   fn stream2_defers_phaseroots_when_turn_room_is_exhausted() {
-    let (store, index, rows, chunks, _, tip) = sized_fixture();
+    let fixture = sized_fixture();
     let roots = [crate::phases::PhaseHead {
       phase: crate::phases::Phase::Draft,
-      node: tip,
+      node: fixture.tip,
     }];
     let state = State {
       roots: &roots,
@@ -3233,8 +3242,8 @@ mod stream_slice_tests {
     };
     let mut init_room = Admission::new(8 * 1024 * 1024);
     let view = Indexed::new(
-      &index,
-      &store,
+      &fixture.index,
+      &fixture.store,
       state,
       (StepCopy::unlearned(256, 64), &mut init_room),
     )
@@ -3249,7 +3258,7 @@ mod stream_slice_tests {
     let mut wire = Vec::new();
     let mut finished = false;
     for _ in 0..2000 {
-      feed_want(&mut answer, &rows, &chunks);
+      feed_want(&mut answer, &fixture.rows, &fixture.chunks);
       // Enough for one step's header/chunk OR `phaseroots` alone, tight enough to trigger deferral
       // when the final chunk shares a turn with `phaseroots`.
       let mut tight = Admission::new(1024);

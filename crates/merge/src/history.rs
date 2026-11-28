@@ -4025,15 +4025,9 @@ mod tests {
     release_all(&mut chunks, &mut files, values);
   }
 
-  /// CLAUDE.md §3 (generational handles). Do: allocate a `TreeVersionHandle`, release it so its
-  /// slot enters `free_tree_versions` with a bumped generation, then allocate a new version that
-  /// reuses the same slot. Expect: the stale handle returns `None` from `tree_version` and
-  /// `rebuild_tree_version`, `Value::concrete`/`materialize` return `None` rather than silent empty
-  /// bytes, and stale `retain_tree_version`/`release_tree_version` leave the live occupant intact.
-  #[test]
-  fn stale_tree_version_handle_returns_none_and_never_aliases_reused_slot() {
-    let mut chunks = Chunks::default();
-    let files = Files::default();
+  /// Allocates a `TreeVersionHandle`, releases it, and allocates a fresh version that reuses the
+  /// same slot with an advanced generation, returning `(stale, fresh)`.
+  fn alloc_reused_tree_version_pair(chunks: &mut Chunks) -> (TreeVersionHandle, TreeVersionHandle) {
     let v1 = chunks
       .piece_trees
       .of_runs(&[Run {
@@ -4060,14 +4054,15 @@ mod tests {
       fresh.generation, stale.generation,
       "generation must advance on slot reuse"
     );
-    assert!(chunks.tree_version(stale).is_none());
-    assert!(chunks.rebuild_tree_version(stale, &[]).is_none());
-    assert!(chunks.tree_version(fresh).is_some());
-    let live_before = chunks.piece_trees.live();
-    chunks.retain_tree_version(stale);
-    chunks.release_tree_version(stale);
-    assert_eq!(chunks.piece_trees.live(), live_before);
-    assert!(chunks.tree_version(fresh).is_some());
+    (stale, fresh)
+  }
+
+  /// Builds a `Repr::Tree` value pointing at `stale` and verifies `concrete`/`materialize` refuse it.
+  fn assert_stale_tree_value_returns_none(
+    chunks: &mut Chunks,
+    files: &Files,
+    stale: TreeVersionHandle,
+  ) {
     let (places, _) = BytePlaces::first(16);
     let anchor = chunks.add(vec![0u8; 16]);
     chunks.retain(anchor);
@@ -4088,8 +4083,29 @@ mod tests {
       len: 8,
       own: None,
     };
-    assert!(stale_value.concrete(&chunks).is_none());
-    assert!(stale_value.materialize(&chunks, files.blocks()).is_none());
+    assert!(stale_value.concrete(chunks).is_none());
+    assert!(stale_value.materialize(chunks, files.blocks()).is_none());
+  }
+
+  /// CLAUDE.md §3 (generational handles). Do: allocate a `TreeVersionHandle`, release it so its
+  /// slot enters `free_tree_versions` with a bumped generation, then allocate a new version that
+  /// reuses the same slot. Expect: the stale handle returns `None` from `tree_version` and
+  /// `rebuild_tree_version`, `Value::concrete`/`materialize` return `None` rather than silent empty
+  /// bytes, and stale `retain_tree_version`/`release_tree_version` leave the live occupant intact.
+  #[test]
+  fn stale_tree_version_handle_returns_none_and_never_aliases_reused_slot() {
+    let mut chunks = Chunks::default();
+    let files = Files::default();
+    let (stale, fresh) = alloc_reused_tree_version_pair(&mut chunks);
+    assert!(chunks.tree_version(stale).is_none());
+    assert!(chunks.rebuild_tree_version(stale, &[]).is_none());
+    assert!(chunks.tree_version(fresh).is_some());
+    let live_before = chunks.piece_trees.live();
+    chunks.retain_tree_version(stale);
+    chunks.release_tree_version(stale);
+    assert_eq!(chunks.piece_trees.live(), live_before);
+    assert!(chunks.tree_version(fresh).is_some());
+    assert_stale_tree_value_returns_none(&mut chunks, &files, stale);
     chunks.release_tree_version(fresh);
     assert_eq!(chunks.piece_trees.live(), 0);
   }

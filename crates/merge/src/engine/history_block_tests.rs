@@ -645,17 +645,17 @@ fn note_edit(head: u64, kind: OpKind, pos: usize, payload: &[u8], width: usize) 
   }
 }
 
-/// Runs one staged attempt (`abandon` or publish) on `green`, asserting published charge invariance.
-fn run_staged(green: &mut Green, inc: &Increment, expected: &[Vec<u8>], abandon: bool) {
-  use super::{Judgment, StagingStep};
-  let before = green.retention_charge();
-  let Judgment::Accepted(held) = green.judge(inc) else {
-    panic!("expected accepted verdict");
-  };
-  let mut progress = green.begin_staging(held);
+/// Steps `progress` until staged, checking published charge and readback invariance after every step.
+fn step_until_staged(
+  green: &mut Green,
+  progress: &mut super::Staging,
+  before: usize,
+  expected: &[Vec<u8>],
+) {
+  use super::StagingStep;
   let mut finished = false;
   for _ in 0..500 {
-    let status = green.staging_step(&mut progress, &mut || true);
+    let status = green.staging_step(progress, &mut || true);
     assert_eq!(green.retention_charge(), before);
     assert_note_versions(green, expected);
     if matches!(status, StagingStep::Staged) {
@@ -665,6 +665,17 @@ fn run_staged(green: &mut Green, inc: &Increment, expected: &[Vec<u8>], abandon:
     assert!(matches!(status, StagingStep::More));
   }
   assert!(finished, "staging did not finish");
+}
+
+/// Runs one staged attempt (`abandon` or publish) on `green`, asserting published charge invariance.
+fn run_staged(green: &mut Green, inc: &Increment, expected: &[Vec<u8>], abandon: bool) {
+  use super::Judgment;
+  let before = green.retention_charge();
+  let Judgment::Accepted(held) = green.judge(inc) else {
+    panic!("expected accepted verdict");
+  };
+  let mut progress = green.begin_staging(held);
+  step_until_staged(green, &mut progress, before, expected);
   if abandon {
     green.abandon_staging(progress);
     assert_eq!(green.retention_charge(), before);
@@ -698,7 +709,12 @@ fn short_history_insert_stays_within_reservation_and_matches_staged() {
     serial_growth <= reserved,
     "serial growth {serial_growth} exceeded reservation {reserved}"
   );
-  run_staged(&mut staged, &edit, &[initial_bytes.clone()], false);
+  run_staged(
+    &mut staged,
+    &edit,
+    std::slice::from_ref(&initial_bytes),
+    false,
+  );
   let staged_growth = staged.retention_charge().saturating_sub(before);
   assert_eq!(
     staged_growth, serial_growth,
@@ -768,7 +784,7 @@ fn apply_note_model(
       next.drain(pos..pos + width);
     }
     OpKind::Overwrite => next[pos..pos + width].copy_from_slice(payload),
-    _ => unreachable!(),
+    other => panic!("unexpected op kind in mixed schedule: {other:?}"),
   }
   next
 }
