@@ -58469,6 +58469,20 @@ Applied in the same change to: part e's entry (its "Owed" closed), GAPS (A-247's
     every two steps and after a refusal at any step, and made again from the whole chain reads as the serial green; on
     the tree before Unit A, red: "a reader saw the replay's apply". Its cost, the one path's forks and copies driven in
     one call, is main's to measure on the release push rounds.
+  - **Unit B, B1: git judges its updates ahead of its landing** (main's rulings of 05:15, W1, and 10:14). Git takes the
+    prepared-updates seam Mercurial's landing already uses (`repository::push::PreparedCreates`), one path for both: a
+    push's decision keeps its updates judged ahead (`git_push::JudgedAhead`), and once a command's work is built and
+    every other turn before its verdict is ready (its admission, the chains' room, the policy's reads), a ready turn of
+    its own judges the update at its green's head (`ServerJudge::ahead_turn`, `PreparedCreates::judge_update_ahead`:
+    the retention secured and the work judged, as `judge_updates_some` judges each of a Mercurial push's) and hands the
+    step back. The verdict and the landing take the next step; `push_sealed` hands the landing the judged updates, which
+    takes each while its green is still at the head it was judged at and judges again only one whose green moved
+    (`repository.push.update_misses`, the stale prepared update's rule). An update is judged ahead once, whatever its
+    verdict; what no landing took is given back with the decision, at its end, a refused step or a drop. Red first
+    (`git_push::tests::a752_b1_a_git_update_is_judged_ahead_of_its_landing_step`, an update without `atomic` and one
+    with it over a flat 64-file head): no landing step judging a work itself (`landing_step_works_most` 0), two slices
+    judged ahead, no miss; red before: (1, 0, 0). Next (B3, then B2 with B4): the judged update staged over the ready
+    turns, a standing stage owned by its green and given up to any other writer through one abandon function.
 - **Owed, named.** Units still one object's size: a blob read and laid whole, a tree's bytes copied once, the green's
   hard links, a copy's tree; the change build's end (the map's and trees' apply, O(the change)). Part 3: the entry apply in turns: the verdict
   (`Green::compute`, pure, A-658) made resumable and run in the ready turns, taken at the append by `judge_computed`;

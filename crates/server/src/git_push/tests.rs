@@ -2488,7 +2488,10 @@ async fn judged_over_a_let_go(
   crate::vcs_store::upload::brought_back_own(noted).await;
   let brought_ready = judging.ready();
   let verdict = judging.verdict();
-  on_state(|state| judging.sealed.take().map(|sealed| sealed.abandon(state)));
+  on_state(|state| {
+    core::mem::replace(&mut judging.ahead, super::JudgedAhead::new()).give_back(state);
+    judging.sealed.take().map(|sealed| sealed.abandon(state))
+  });
   (
     not_ready,
     (was_noted, shared),
@@ -2537,6 +2540,7 @@ struct Judging {
   policy_away: Option<u64>,
   making_room: Option<Vec<slates_db::catalog::VolumeId>>,
   door: Option<slates_db::catalog::VolumeId>,
+  ahead: super::JudgedAhead,
   waits: slates_git::away::Waits,
 }
 
@@ -2565,6 +2569,7 @@ impl Judging {
       policy_away: None,
       making_room: None,
       door: None,
+      ahead: super::JudgedAhead::new(),
       waits: slates_git::away::Waits::default(),
     }
   }
@@ -2614,6 +2619,7 @@ impl Judging {
         policy_away: &mut self.policy_away,
         making_room: &mut self.making_room,
         door: &mut self.door,
+        ahead: &mut self.ahead,
         waits: &self.waits,
       };
       act(&mut judge, &self.command, &pushed)
@@ -5673,6 +5679,71 @@ fn a752_steps_within_their_ceiling(drive: Drive, turns: &super::PushTurns) {
     drive.longest_ns <= bound,
     "a step of {} ns past its {ceiling} ns ceiling by more than a unit and its opening",
     drive.longest_ns
+  );
+}
+
+/// Shape: the files of the flat head [`a752_b1_a_git_update_is_judged_ahead_of_its_landing_step`] pushes over: a few
+/// units of build, enough for a work with a verdict to judge.
+const AHEAD_FILES: usize = 64;
+
+/// The update counters of a push's landing on `daemon`'s first shard (`repository::push`): the most works one landing
+/// step judged itself, the slices of updates judged ahead of a landing step, and the updates judged ahead that a step
+/// could not take.
+fn landing_counters(daemon: &crate::Daemon) -> (u64, u64, u64) {
+  use crate::repository::push::{LANDING_STEP_WORKS, UPDATE_MISSES, UPDATE_SLICES};
+  crate::daemon::observe_first(daemon, |state| {
+    let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+    (
+      count(LANDING_STEP_WORKS),
+      count(UPDATE_SLICES),
+      count(UPDATE_MISSES),
+    )
+  })
+}
+
+/// A-752 part 3c Unit B, B1 (main's rulings of 2026-11-28 05:15, W1, and 10:14: git judges its updates ahead through the
+/// prepared-updates seam Mercurial's landing already uses, one path for both). Do: create `main` at a flat tree of
+/// [`AHEAD_FILES`] files, then push a commit changing every file, answering a step at a time, without `atomic` and then
+/// with it (a second ref). Expect: every push `ok`; no landing step judging an update's work itself
+/// (`repository.push.landing_step_works_most` 0); each update judged ahead of its step (`repository.push.update_slices`
+/// moved by one an update) and taken by it (`repository.push.update_misses` 0). Red before: git's landing step judged
+/// the work itself (works 1, slices 0).
+#[test]
+fn a752_b1_a_git_update_is_judged_ahead_of_its_landing_step() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let repository = git_repository_on(&daemon, "ahead");
+  let mut outcomes = Vec::new();
+  for (branch, capabilities) in [
+    (&b"refs/heads/main"[..], CAPABILITIES),
+    (&b"refs/heads/atomic"[..], ATOMIC),
+  ] {
+    let word = String::from_utf8_lossy(branch).replace('/', "-");
+    let (first, first_objects) = flat_commit(AHEAD_FILES, &format!("{word} first"), None);
+    let create = request(
+      &[("", &first.to_string(), branch)],
+      capabilities,
+      &pack_of_objects(&first_objects),
+    );
+    outcomes.push(pushed_in_steps(&daemon, repository, &create));
+    let (second, objects) = flat_commit(AHEAD_FILES, &format!("{word} second"), Some(first));
+    let update = request(
+      &[(&first.to_string(), &second.to_string(), branch)],
+      capabilities,
+      &pack_of_objects(&objects),
+    );
+    outcomes.push(pushed_in_steps(&daemon, repository, &update));
+  }
+  let (in_step, slices, misses) = landing_counters(&daemon);
+  daemon.stop();
+  for outcome in outcomes {
+    let (received, _) = outcome.unwrap();
+    assert_eq!(reasons(&received), [b"ok"]);
+  }
+  assert_eq!(
+    (in_step, slices, misses),
+    (0, 2, 0),
+    "(the most works a landing step judged itself, the slices judged ahead, the updates a step could not take)"
   );
 }
 
