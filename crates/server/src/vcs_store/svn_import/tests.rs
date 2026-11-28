@@ -2107,25 +2107,31 @@ fn an_imports_arena_keeps_no_more_resident_free_than_its_bound() {
 /// storage test's settled reading does once the import's deferred bytes are zero. Expect publications that released
 /// deferred bytes, and after each the resident free bytes within the bound and one give-back slice: the purge has its
 /// turn past the keep when a publication releases frees. Red before: the released texts resident and free past the keep
-/// until a later batch's tail or an idle pass.
+/// until a later batch's tail or an idle pass. Since 2026-11-28 (main's ruling of 09:36) every publication's release is
+/// read where it is given back (`staging::DEFERRED_RELEASES`, the most resident free after each), the daemon's own
+/// sweep's too: a release the sweep made between two turns' publications left the turns' count short.
 #[test]
 fn an_imports_arena_holds_its_keep_once_a_publication_releases_its_deferred_texts() {
+  use crate::repository::svn_commit::staging::{DEFERRED_RELEASES, returned};
   let (youngest, (releases, most), keep, _) = stored(|| async move {
-    let mut releases = 0u64;
-    let mut most = 0u64;
+    on(|_| returned::take_most_after_release());
     let (youngest, (), keep, purged) = imported_giving_back(
       |state| {
-        let deferred = state.store.content.arena().deferred_bytes();
         let _ = crate::verbs::publish_shard(state);
-        if state.store.content.arena().deferred_bytes() < deferred {
-          releases += 1;
-          most = most.max(state.store.content.arena().resident_free_bytes() as u64);
-        }
       },
       |_| (),
     )
     .await;
-    (youngest, (releases, most), keep, purged)
+    // Every publication's release counted where it is given back, the turns' and the daemon's own sweep's alike, so
+    // what the test reads does not hang on which publication finds the deferred texts first (main's ruling of
+    // 2026-11-28 09:36).
+    let read = on(|state| {
+      (
+        count(state, DEFERRED_RELEASES),
+        returned::take_most_after_release(),
+      )
+    });
+    (youngest, read, keep, purged)
   });
   let expected = u64::try_from(BOUNDED_REWRITES).unwrap_or(u64::MAX);
   assert_eq!(youngest, Ok(expected), "the import whole");
@@ -2151,9 +2157,22 @@ fn an_imports_arena_holds_its_keep_once_a_publication_releases_its_deferred_text
 /// released deferred bytes, and the resident free bytes within the bound and one give-back slice. Red before
 /// `give_back_released` (6e002e057's tree with its call taken out): the sweep released 1,048,576 B and left 4,939,776
 /// resident and free against a keep of 4,202,496, the flake's size; now 786,432.
+///
+/// Settled since 2026-11-28 (main's rulings of 09:36 and 12:32): the daemon's own sweep, on its timer, often published
+/// first and released the deferred texts before the test's pass, which then released none (`released 0 B`: 2 of 2 alone
+/// at e1501bb1b, w-shared's logs; 3 of 3 alone here), and at load 186 it once read 4,325,376 B against 4,210,688. The
+/// keep holds where the product promises it: a release is given back past a held keep (the sibling,
+/// [`an_imports_arena_holds_its_keep_once_a_publication_releases_its_deferred_texts`]), and with none held (an idle purge
+/// cleared it) the release is given back at idle, never in the release's own step, which would be a large free inside
+/// a step; so after a tail the bound holds once the sweep settles, not at the tail (5,898,240 and 6,422,528 B resident
+/// free right after a release with no keep held, 0 to 786,432 B once settled). The test now forces the daemon-first
+/// publication, runs sweep passes until one ends `PassEnd::Settled` (a count of passes, not a time), and holds the
+/// resident free bytes to the keep there; its non-vacuity is the releases counted over the import
+/// (`staging::DEFERRED_RELEASES`). Red: the earlier form with that publication forced, `released 0 B`, 2 of 2.
 #[test]
 fn an_imports_arena_holds_its_keep_when_the_sweep_publishes_after_its_last_tail() {
-  let (youngest, (released, resident_free), keep) = stored(|| async move {
+  use crate::repository::svn_commit::staging::DEFERRED_RELEASES;
+  let (youngest, (releases, settled, resident_free, left), keep) = stored(|| async move {
     let mut deferring = false;
     let (youngest, (), keep, _) = imported_giving_back(
       |state| {
@@ -2165,28 +2184,45 @@ fn an_imports_arena_holds_its_keep_when_the_sweep_publishes_after_its_last_tail(
       |_| (),
     )
     .await;
-    let deferred = on(|state| state.store.content.arena().deferred_bytes() as u64);
-    let _ = crate::daemon::seal_idle_content().await;
-    let after = on(|state| {
+    // The daemon's own idle sweep publishing first, as a loaded run's does (forced, so the case is in every run).
+    on(|state| {
+      let _ = crate::verbs::publish_shard(state);
+    });
+    // Sweep passes until one settles the arena: a count of passes, never a time (main's ruling of 2026-11-28 12:32).
+    let mut settled = false;
+    for _ in 0..TURN_LIMIT {
+      if crate::daemon::seal_idle_content().await == crate::daemon::PassEnd::Settled {
+        settled = true;
+        break;
+      }
+    }
+    let read = on(|state| {
       (
-        deferred.saturating_sub(state.store.content.arena().deferred_bytes() as u64),
+        count(state, DEFERRED_RELEASES),
         state.store.content.arena().resident_free_bytes() as u64,
+        (
+          state.store.content.arena().deferred_bytes() as u64,
+          count(state, "arena.deferred_kept_for_left_out"),
+        ),
       )
     });
-    (youngest, after, keep)
+    (youngest, (read.0, settled, read.1, read.2), keep)
   });
   let expected = u64::try_from(BOUNDED_REWRITES).unwrap_or(u64::MAX);
   assert_eq!(youngest, Ok(expected), "the import whole");
   println!(
-    "svn_import: the sweep's publication released {released} B; the arena resident free {resident_free} B (keep {keep} B)"
+    "svn_import: {releases} publications released deferred texts over the import; the arena resident free \
+     {resident_free} B once the sweep settled (keep {keep} B); deferred left {} B, kept for left-out records {} times",
+    left.0, left.1
   );
   assert!(
-    released > 0,
-    "the sweep's publication released the import's deferred texts"
+    releases > 0,
+    "a publication released the import's deferred texts"
   );
+  assert!(settled, "the sweep settled within {TURN_LIMIT} passes");
   assert!(
     resident_free <= keep,
-    "{resident_free} B resident and free once the sweep released {released} B, past the keep {keep} B"
+    "{resident_free} B resident and free once the sweep settled, past the keep {keep} B"
   );
 }
 
