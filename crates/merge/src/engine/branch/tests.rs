@@ -1455,3 +1455,53 @@ fn a_lend_moves_no_engine_and_drops_none() {
     "one lend, made in place"
   );
 }
+
+/// A-752 part 3c Unit B, B3 (main's ruling of 2026-11-28 05:15, W3): a retirement gives a standing stage up, its forks'
+/// holds given back in the lineage's arenas. Do: in a lineage of one green holding two files, stand the stage of a verdict
+/// making two more and step it once, then retire the green and give every hold back. Expect: one stage given up at a
+/// retirement, and no node or block left live in the lineage. Red with the retirement's give-up removed: the stage's
+/// forks keep their nodes.
+#[test]
+fn a_retirement_gives_a_standing_stage_up_and_every_hold_back() {
+  let mut origin = Origin::default();
+  for (name, bytes) in [("a", b"one"), ("b", b"two")] {
+    origin.files.push((name.to_owned(), bytes.to_vec()));
+  }
+  let (mut lineage, root) = Lineage::new(Green::with_origin(origin));
+  let stood = lineage
+    .with(root, |green| {
+      let mut work = Work::default();
+      for (path, bytes) in [("c", b"three".as_slice()), ("d", b"four")] {
+        work.op(OpKind::Create, path, 0, 0, u64::MAX);
+        let src = work.stash(bytes);
+        work.op(OpKind::Insert, path, 0, bytes.len() as u64, src);
+      }
+      let inc = Increment {
+        id: [9; 32],
+        base: green.head(),
+        doc: work.doc,
+        post_state: work.post,
+        evidence: Vec::new(),
+        named: Default::default(),
+      };
+      let super::super::Judgment::Accepted(held) = green.judge(&inc) else {
+        return false;
+      };
+      let ticket = green.begin_standing(held);
+      green.standing_step(ticket, &mut || true).is_some()
+    })
+    .unwrap();
+  assert!(stood, "the stage stood a step");
+  retire_whole(&mut lineage, root);
+  assert_eq!(lineage.stages_given_up_at_retire(), 1);
+  assert_eq!(
+    lineage.live_nodes(),
+    0,
+    "a lineage with its green retired holds nodes"
+  );
+  assert_eq!(
+    lineage.arenas.blocks.live(),
+    0,
+    "a lineage with its green retired holds blocks"
+  );
+}

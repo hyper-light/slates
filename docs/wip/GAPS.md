@@ -4417,8 +4417,9 @@
 > re-anchor stage-safe, every writer and every recorded version's apply driven in one call where it runs in one, the
 > in-place path deleted, a stage dropped before its end given up first; its cost main's to measure on the release push
 > rounds. Unit B, B1 BUILT: git judges each update ahead of its landing in a ready turn of its own through the
-> prepared-updates seam (main's rulings of 05:15 and 10:14). Owed: Unit B's B3 (a standing stage owned by its green,
-> one abandon function, counted by engine writer kind; a reader's identity fold leaves it standing) and B2 with B4,
+> prepared-updates seam (main's rulings of 05:15 and 10:14). B3 BUILT: a standing stage owned by its green, one
+> abandon function, counted by engine writer kind, a reader's identity fold leaving it standing, its counts published
+> over what readers counted (main's rulings of 10:14 and 12:53). Owed: B2 with B4,
 > git's stage spread over its ready turns, a standing stage given
 > up to any other writer (counted, bounded by the stale prepared update's rule), with its own integration red on
 > `repository::push`'s landing; the landing step's time is main's to measure. Found by reading (2026-11-28, not worked): `file_removed` keeps only a

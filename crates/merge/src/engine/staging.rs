@@ -25,8 +25,22 @@
 //! [`Green::apply_recorded`]), each driven within one call where its caller runs in one, a unit at a time where its
 //! caller steps it, and published at its end. A caller that drops one before its end gives it up first
 //! ([`Green::abandon_staging`]): its forks hold nodes in the green's (or its lineage's) arenas, and its marks and
-//! in-place appends are the green's until then. **Owed:** Unit B, git's stage spread over its push's ready turns
-//! (main 01a20182's rulings of 2026-11-28 05:15), with its own integration red on `repository::push`'s landing.
+//! in-place appends are the green's until then. A caller that steps one over turns of its own holds it where no other
+//! writer reaches (a scratch member, a green taken out of its lineage), or stands it on its green.
+//!
+//! **A standing stage (Unit B, B3; main 01a20182's rulings of 2026-11-28 05:15, W3, 10:14 and 12:53).** A stage stepped
+//! over its owner's turns on a green other writers reach stands on the green ([`Green::begin_standing`], begun and
+//! stood in one call), its owner holding a ticket ([`StageTicket`]) to step it ([`Green::standing_step`]) and to take
+//! it to drive and publish within one call ([`Green::take_standing`]). One stage a green: every writer gives a standing
+//! stage up before it writes, through one abandon function ([`Green::give_up_standing`]), counted by the writer
+//! ([`StageWriter`], [`GivenUp`]): a stage begun (a commit or an apply), a deferral, a fold, a retirement. No writer
+//! waits on a stage (that would be a lock on the write path, §2 item 1). A reader is no writer and never gives one up:
+//! an identity fold folds published dirt into state the stage does not fork. The owner whose stage was given up finds
+//! its ticket answering none and judges again (`repository::push`'s stale prepared update's rule). A stage's counts
+//! publish as what it counted since it began over what is published then ([`Counts`]), since a reader moves one
+//! between its turns; its totals of what the green holds swap in whole, since only writers move them. **Owed:** Unit B's
+//! B2 and B4, git's stage spread over its push's ready turns, with its own integration red on `repository::push`'s
+//! landing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -131,7 +145,163 @@ struct Scalars {
   identities_taken_at_change: u64,
 }
 
+/// The commit's counters among its scalars (A-752 part 3c Unit B, B3; main's rulings of 2026-11-28 12:53): each only
+/// counts, so a stage publishes what it counted since it began over what is published then ([`Counts::over`]), never
+/// its copy whole, which would drop what a reader counted between its steps. A reader moves one: `mapped_files_made`
+/// (a `Cell`, moved through `&self` as a rebase makes a work's files over the published maps, `Green::rebase`).
+/// `identities_taken_at_change` (a `Cell` too) only a commit moves. The rest move through `&mut self`. A future
+/// counter goes here; a future total of what the green holds (bytes retained, live entries) goes among the swapped
+/// totals of [`Scalars`], which only writers move, and writers give a standing stage up first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+  history_named: (u64, u64),
+  history_reanchored: (u64, u64, u64),
+  history_reanchored_values: u64,
+  commit_paths_made: u64,
+  staged_layered: u64,
+  named_buffers_freed: u64,
+  commit_tree_paths: u64,
+  node_moves_walked: u64,
+  node_moves_units: u64,
+  copies_grafted: u64,
+  copies_refused: u64,
+  mapped_files_made: u64,
+  identities_taken_at_change: u64,
+}
+
+impl Counts {
+  /// These counts, a stage's, over `published`: what the stage counted since `begun` added to what is published now.
+  /// Each at least `published`'s, whatever the stage counted.
+  fn over(&self, begun: &Counts, published: &Counts) -> Counts {
+    let moved = |stage: u64, begun: u64, published: u64| {
+      published.saturating_add(stage.saturating_sub(begun))
+    };
+    Counts {
+      history_named: (
+        moved(
+          self.history_named.0,
+          begun.history_named.0,
+          published.history_named.0,
+        ),
+        moved(
+          self.history_named.1,
+          begun.history_named.1,
+          published.history_named.1,
+        ),
+      ),
+      history_reanchored: (
+        moved(
+          self.history_reanchored.0,
+          begun.history_reanchored.0,
+          published.history_reanchored.0,
+        ),
+        moved(
+          self.history_reanchored.1,
+          begun.history_reanchored.1,
+          published.history_reanchored.1,
+        ),
+        moved(
+          self.history_reanchored.2,
+          begun.history_reanchored.2,
+          published.history_reanchored.2,
+        ),
+      ),
+      history_reanchored_values: moved(
+        self.history_reanchored_values,
+        begun.history_reanchored_values,
+        published.history_reanchored_values,
+      ),
+      commit_paths_made: moved(
+        self.commit_paths_made,
+        begun.commit_paths_made,
+        published.commit_paths_made,
+      ),
+      staged_layered: moved(
+        self.staged_layered,
+        begun.staged_layered,
+        published.staged_layered,
+      ),
+      named_buffers_freed: moved(
+        self.named_buffers_freed,
+        begun.named_buffers_freed,
+        published.named_buffers_freed,
+      ),
+      commit_tree_paths: moved(
+        self.commit_tree_paths,
+        begun.commit_tree_paths,
+        published.commit_tree_paths,
+      ),
+      node_moves_walked: moved(
+        self.node_moves_walked,
+        begun.node_moves_walked,
+        published.node_moves_walked,
+      ),
+      node_moves_units: moved(
+        self.node_moves_units,
+        begun.node_moves_units,
+        published.node_moves_units,
+      ),
+      copies_grafted: moved(
+        self.copies_grafted,
+        begun.copies_grafted,
+        published.copies_grafted,
+      ),
+      copies_refused: moved(
+        self.copies_refused,
+        begun.copies_refused,
+        published.copies_refused,
+      ),
+      mapped_files_made: moved(
+        self.mapped_files_made,
+        begun.mapped_files_made,
+        published.mapped_files_made,
+      ),
+      identities_taken_at_change: moved(
+        self.identities_taken_at_change,
+        begun.identities_taken_at_change,
+        published.identities_taken_at_change,
+      ),
+    }
+  }
+}
+
 impl Scalars {
+  /// Its counts ([`Counts`]).
+  fn counts(&self) -> Counts {
+    Counts {
+      history_named: self.history_named,
+      history_reanchored: self.history_reanchored,
+      history_reanchored_values: self.history_reanchored_values,
+      commit_paths_made: self.commit_paths_made,
+      staged_layered: self.staged_layered,
+      named_buffers_freed: self.named_buffers_freed,
+      commit_tree_paths: self.commit_tree_paths,
+      node_moves_walked: self.node_moves_walked,
+      node_moves_units: self.node_moves_units,
+      copies_grafted: self.copies_grafted,
+      copies_refused: self.copies_refused,
+      mapped_files_made: self.mapped_files_made,
+      identities_taken_at_change: self.identities_taken_at_change,
+    }
+  }
+
+  /// Sets its counts to `counts`.
+  fn set_counts(&mut self, counts: Counts) {
+    self.history_named = counts.history_named;
+    self.history_reanchored = counts.history_reanchored;
+    self.history_reanchored_values = counts.history_reanchored_values;
+    self.commit_paths_made = counts.commit_paths_made;
+    self.staged_layered = counts.staged_layered;
+    self.named_buffers_freed = counts.named_buffers_freed;
+    self.commit_tree_paths = counts.commit_tree_paths;
+    self.node_moves_walked = counts.node_moves_walked;
+    self.node_moves_units = counts.node_moves_units;
+    self.copies_grafted = counts.copies_grafted;
+    self.copies_refused = counts.copies_refused;
+    self.mapped_files_made = counts.mapped_files_made;
+    self.identities_taken_at_change = counts.identities_taken_at_change;
+  }
+
   /// The retention these scalars charge ([`Green::retention_charge`]'s rule, over them).
   fn retention(&self) -> usize {
     self
@@ -181,6 +351,8 @@ pub struct Staging {
   scalars: Scalars,
   /// The stage's forks of the current maps; `None` once given back.
   forks: Option<Forks>,
+  /// The green's counts when the stage began ([`Counts`]): what its publish adds the stage's own counting to.
+  begun: Counts,
   staged: bool,
   units: u64,
 }
@@ -211,6 +383,74 @@ impl Staging {
   pub fn units(&self) -> u64 {
     self.units
   }
+}
+
+/// The writers that give a standing stage up (A-752 part 3c Unit B, B3; main's rulings of 2026-11-28 05:15, W3, and
+/// 10:14), each named by its entry point: every mutator of what a stage forks (the current maps, the content history),
+/// of its scalars, or of what it leaves on its green between its owner's turns (its marks, its in-place appends above
+/// the head, its last changes and identity marks aside, its version). Each gives the standing stage up through
+/// [`Green::give_up_standing`], the one abandon function, before it writes. A reader is none of them, its `&mut` uses
+/// too: an identity fold folds published dirt into published-only state (`identity_dirty`, `identity_out`, the set
+/// hash, `identity_folded`), a judge fills the rejected cache, a rebase or a verdict's `make_step` makes files over the
+/// published maps, a
+/// branch forks the published maps (a count each), a lend lends a block's bytes, a held text holds a block, a signature
+/// is recorded for a published version; so a reader between a stage's turns never gives it up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageWriter {
+  /// A judged verdict's commit, every stage begun ([`Green::begin_staging`], [`Green::begin_standing`], under
+  /// `commit_judged`, a submit, `commit_judgment`, `materialize`, `land_stack` and a preview's branch).
+  Commit,
+  /// A recorded version's apply ([`Green::begin_applying`], [`Green::apply_recorded`], `begin_applying_planned`).
+  Apply,
+  /// A push deferred ([`Green::defer`]): it claims the version after the head, the stage's.
+  Defer,
+  /// A history fold (`fold_history_to_budget`, `fold_history_before`, `fold_begin`, `fold_some`): it rewrites the
+  /// histories the stage forked and the totals it carries.
+  Fold,
+  /// The green retired from its lineage (`Lineage::retire`): the stage's forks hold nodes in the lineage's arenas.
+  Retire,
+}
+
+/// The standing stages a green gave up, by the writer that gave each up ([`Green::stages_given_up`]; condition 1 of
+/// main's W3 ruling).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GivenUp {
+  /// By a commit.
+  pub commit: u64,
+  /// By an apply.
+  pub apply: u64,
+  /// By a deferral.
+  pub defer: u64,
+  /// By a fold.
+  pub fold: u64,
+  /// By a retirement.
+  pub retire: u64,
+}
+
+impl GivenUp {
+  /// One more given up by `by`.
+  fn count(&mut self, by: StageWriter) {
+    let counted = match by {
+      StageWriter::Commit => &mut self.commit,
+      StageWriter::Apply => &mut self.apply,
+      StageWriter::Defer => &mut self.defer,
+      StageWriter::Fold => &mut self.fold,
+      StageWriter::Retire => &mut self.retire,
+    };
+    *counted = counted.saturating_add(1);
+  }
+}
+
+/// What a stage standing on its green is named by ([`Green::begin_standing`]): its owner steps it, takes it, or finds it
+/// given up by it. A ticket names one stage only: a stage given up and another stood since is not its.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageTicket(u64);
+
+/// A stage standing on its green between its owner's turns, and its ticket's number.
+#[derive(Debug)]
+pub(super) struct Standing {
+  staging: Staging,
+  ticket: u64,
 }
 
 impl Green {
@@ -298,18 +538,90 @@ impl Green {
     self.begin_stage(work)
   }
 
-  /// Begins the stage of `work`: its marks, its forks of the current maps and its scalars, one stage a green at a time.
+  /// Begins the stage of `work`: its marks, its forks of the current maps and its scalars, one stage a green at a time,
+  /// a stage standing on the green given up first (A-752 part 3c Unit B, B3), by a commit or an apply.
   pub(crate) fn begin_stage(&mut self, work: Work) -> Staging {
+    let by = match &work {
+      Work::Commit(_) => StageWriter::Commit,
+      Work::Apply(_) => StageWriter::Apply,
+    };
+    self.give_up_standing(by);
     self.stage_marks = Some(Box::default());
     let forks = self.fork_maps();
     let scalars = self.scalars_now();
+    let begun = scalars.counts();
     Staging {
       work,
       scalars,
       forks: Some(forks),
+      begun,
       staged: false,
       units: 0,
     }
+  }
+
+  /// Begins staging `judged`, a verdict held at this green's head, and stands the stage on the green between its
+  /// owner's turns (A-752 part 3c Unit B, B3; main's ruling of 2026-11-28 05:15, W3): the ticket its owner steps it by
+  /// ([`Green::standing_step`]) and takes it by ([`Green::take_standing`]). Begun and stood in one call, so no other
+  /// stage begins between. Any other writer gives it up ([`StageWriter`]), as a stage begun after it does.
+  pub fn begin_standing(&mut self, judged: Judged) -> StageTicket {
+    let staging = self.begin_staging(judged);
+    self.stage_tickets = self.stage_tickets.saturating_add(1);
+    let ticket = self.stage_tickets;
+    self.standing = Some(Box::new(Standing { staging, ticket }));
+    StageTicket(ticket)
+  }
+
+  /// A step of the stage standing under `ticket`, as [`Green::staging_step`] takes one: none where it was given up.
+  pub fn standing_step(
+    &mut self,
+    ticket: StageTicket,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Option<StagingStep> {
+    let mut standing = self.standing.take()?;
+    if standing.ticket != ticket.0 {
+      self.standing = Some(standing);
+      return None;
+    }
+    let stepped = self.staging_step(&mut standing.staging, spent);
+    self.standing = Some(standing);
+    Some(stepped)
+  }
+
+  /// The stage standing under `ticket`, taken off the green for its owner to drive to its end and publish within one
+  /// call ([`Green::publish`]); none where it was given up.
+  pub fn take_standing(&mut self, ticket: StageTicket) -> Option<Staging> {
+    let standing = self.standing.take()?;
+    if standing.ticket != ticket.0 {
+      self.standing = Some(standing);
+      return None;
+    }
+    Some(standing.staging)
+  }
+
+  /// Gives up the stage standing on this green, if any, counted for `by` ([`Green::stages_given_up`]): the one abandon
+  /// function every writer goes through before it writes (A-752 part 3c Unit B, B3; condition 3 of main's W3 ruling).
+  /// Whether one was given up.
+  pub fn give_up_standing(&mut self, by: StageWriter) -> bool {
+    let Some(standing) = self.standing.take() else {
+      return false;
+    };
+    self.abandon_staging(standing.staging);
+    self.stages_given_up.count(by);
+    true
+  }
+
+  /// The standing stages this green gave up, by writer.
+  pub fn stages_given_up(&self) -> GivenUp {
+    self.stages_given_up
+  }
+
+  /// The bytes the stage standing on this green holds now ([`Green::staging_bytes`]); none without one.
+  pub fn standing_bytes(&self) -> u64 {
+    self
+      .standing
+      .as_ref()
+      .map_or(0, |standing| self.staging_bytes(&standing.staging))
   }
 
   /// Begins committing `judged`, a verdict held at this green's head, a slice at a time ([`Green::committing_step`]): a
@@ -509,6 +821,12 @@ impl Green {
       return None;
     }
     staging.staged = false;
+    // The stage's counts over what readers counted between its steps (A-752 part 3c Unit B, B3: [`Counts`]).
+    let counted = staging
+      .scalars
+      .counts()
+      .over(&staging.begun, &self.scalars_now().counts());
+    staging.scalars.set_counts(counted);
     // The stage's scalars become the green's, then its forks the green's maps, the published roots they replace given
     // back against the stage's scalars (A-752 part 3c U6, U9): what those roots alone held leaves the new totals.
     self.swap_scalars(&mut staging.scalars);

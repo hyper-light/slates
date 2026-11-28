@@ -58488,6 +58488,30 @@ Applied in the same change to: part e's entry (its "Owed" closed), GAPS (A-247's
     with it over a flat 64-file head): no landing step judging a work itself (`landing_step_works_most` 0), two slices
     judged ahead, no miss; red before: (1, 0, 0). Next (B3, then B2 with B4): the judged update staged over the ready
     turns, a standing stage owned by its green and given up to any other writer through one abandon function.
+  - **Unit B, B3: a standing stage, owned by its green** (main's rulings of 05:15, W3, 10:14 and 12:53). A stage
+    stepped over its owner's turns on a green other writers reach stands on the green (`Green::begin_standing`, begun
+    and stood in one call; `standing_step`, `take_standing` by its `StageTicket`). Every writer gives it up before it
+    writes, through one abandon function (`Green::give_up_standing`), counted by writer (`StageWriter`, `GivenUp`;
+    `Lineage::stages_given_up_at_retire` for a retirement, whose green's count goes with it). The writers, classed by
+    what each touches (the forked maps, the stage's scalars, what it leaves on the green: its marks, its appends above
+    the head, its last changes and identity marks aside, its version): every stage begun (`begin_stage`: a commit or an
+    apply, so `commit_judged`, the submits, `commit_judgment`, `materialize`, `land_stack`, `apply_recorded`,
+    `begin_applying`), `defer` (it claims the version after the head), the folds that write (`fold_begin`,
+    `fold_some` under way, `fold_history_before_every_path`), and `Lineage::retire` (the forks hold the lineage's
+    nodes). Readers, which never give one up: the identity fold (published dirt into the published-only identity
+    state), the judges, `make_step`, a rebase and a restatement, a branch (a count on each published map), a lend, the held texts,
+    a signature recorded, the rejected cache. A stage's counts publish as what it counted since it began over what is
+    published then (`staging::Counts`): `mapped_files_made`, a `Cell` a reader's rebase (`Green::rebase`) moves
+    through `&self`, would otherwise lose what readers counted between its turns; `identities_taken_at_change`, the
+    other `Cell`, only a commit moves; every counter is so, and the totals of what the green holds (history and change
+    index bytes, the chunk counters) swap in whole, since only writers move them. Red first (`engine::standing_tests`;
+    `push::tests::a_deferral_gives_a_standing_stage_up`;
+    `branch::tests::a_retirement_gives_a_standing_stage_up_and_every_hold_back`): a commit, an apply or a fold between
+    a stage's turns gives it up, counted once, no bytes standing, every read and the retention charge as its serial
+    twin's; a deferral and a retirement likewise, the lineage holding no node after; a reader's identity fold before
+    every turn leaves it standing, its publish as the twin's; a reader's rebase before every turn has its files counted
+    after the publish as the twin counts them, a stage that counts nothing too (`node_moves_units`, the units a
+    commit's node moves were taken in, counts a stage's steps, so a stepped stage and a whole commit differ by design). Each shown red with its guard removed.
 - **Owed, named.** Units still one object's size: a blob read and laid whole, a tree's bytes copied once, the green's
   hard links, a copy's tree; the change build's end (the map's and trees' apply, O(the change)). Part 3: the entry apply in turns: the verdict
   (`Green::compute`, pure, A-658) made resumable and run in the ready turns, taken at the append by `judge_computed`;
