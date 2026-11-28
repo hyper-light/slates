@@ -515,6 +515,8 @@ fn admitted<P>(
     policy_away: &mut None,
     making_room: &mut None,
     door: &mut None,
+    // The policy's check alone judges nothing ahead.
+    ahead: &mut super::JudgedAhead::new(),
     waits: &push.waits,
   };
   judge.admitted(command).is_ok()

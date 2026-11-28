@@ -181,7 +181,7 @@ fn manifest_entries(text: &[u8]) -> Vec<(Vec<u8>, Node)> {
       let digits = std::str::from_utf8(&line[split + 1..]).expect("its node in hex");
       let mut node = [0u8; 20];
       for (at, byte) in node.iter_mut().enumerate() {
-        let pair = digits.get(2 * at..2 * at + 2).expect("40 hex digits");
+        let pair = digits.get(2 * at..2 * at + 2).expect("two hex digits");
         *byte = u8::from_str_radix(pair, 16).expect("a hex digit pair");
       }
       (line[..split].to_vec(), node)
@@ -4631,41 +4631,7 @@ fn a_holders_replica_of_an_owed_line_is_made_and_reads_as_the_owners_line() {
       .copied()
       .expect("an owed line");
     let key = crate::merge_service::replica_key(slates_db::register::ObjectId(line.bytes));
-    let owes = on(|state| {
-      let Some(slates_db::catalog::MemberOrigin::Branch { from, version }) = state
-        .db
-        .partition()
-        .repositories()
-        .member(line)
-        .map(|member| member.origin)
-      else {
-        return Err("no branch origin".to_owned());
-      };
-      // A push into the empty repository makes its new lines from `default` at version 0, its empty root: the line's
-      // version 0 is that root, so its replica there is a new green, as git's replica test makes one.
-      if version != 0 {
-        return Err(format!(
-          "the line made at {from:?}'s version {version}, not its root"
-        ));
-      }
-      state
-        .merge
-        .replicas
-        .put_back_any(&key, slates_merge::engine::Green::new());
-      let Some((inputs, _)) = crate::merge_service::shipped_for_test(state, line, 1) else {
-        return Err("no shipped record".to_owned());
-      };
-      let Some(mut replica) = state.merge.replicas.take_any(&key) else {
-        return Err("no replica".to_owned());
-      };
-      let applied = crate::merge_service::apply_inputs(&mut replica, &inputs, 1);
-      let owes = !replica.is_materialized();
-      state.merge.replicas.put_back_any(&key, replica);
-      match (applied, owes) {
-        (Ok(()), true) => Ok(()),
-        other => Err(format!("applied, owing: {other:?}")),
-      }
-    });
+    let owes = on(|state| replica_owing(state, line));
     if let Err(why) = &owes {
       return (
         pushed,
@@ -4675,27 +4641,7 @@ fn a_holders_replica_of_an_owed_line_is_made_and_reads_as_the_owners_line() {
         (None, (Vec::new(), [0; 32])),
       );
     }
-    on(|state| {
-      crate::replica_build::begin(
-        state,
-        slates_db::register::ObjectId(line.bytes),
-        hg.repository,
-      )
-    });
-    let deadline = std::time::Instant::now() + NAMED_PATIENCE;
-    let counted = loop {
-      let counted = on(|state| {
-        let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
-        (
-          count(crate::replica_build::MADE),
-          count(crate::replica_build::REFUSED),
-        )
-      });
-      if counted != (0, 0) || std::time::Instant::now() > deadline {
-        break counted;
-      }
-      slates_rt::futures::yield_now().await;
-    };
+    let counted = replica_built(line, hg.repository).await;
     let mut pinned = crate::green_ready::Pinned::default();
     let owner_made = crate::green_ready::made_for(line, &mut pinned).await;
     let reads = on(|state| {
@@ -4726,6 +4672,144 @@ fn a_holders_replica_of_an_owed_line_is_made_and_reads_as_the_owners_line() {
     replica.0
   );
   assert_eq!(replica, owner, "the replica's tree is the owner's");
+}
+
+/// A holder's replica of `line` made as a holder's records make it (A-929; its source's replica at the version it was
+/// made from, an empty green for a push into an empty repository, and the owner's shipped version 1, the line's owed
+/// push, applied, `merge_service::apply_inputs`), so the replica owes the push; why not, where it cannot be.
+fn replica_owing(state: &mut ShardState, line: DbVolumeId) -> Result<(), String> {
+  let key = crate::merge_service::replica_key(slates_db::register::ObjectId(line.bytes));
+  let Some(slates_db::catalog::MemberOrigin::Branch { from, version }) = state
+    .db
+    .partition()
+    .repositories()
+    .member(line)
+    .map(|member| member.origin)
+  else {
+    return Err("no branch origin".to_owned());
+  };
+  // A push into the empty repository makes its new lines from `default` at version 0, its empty root: the line's
+  // version 0 is that root, so its replica there is a new green, as git's replica test makes one.
+  if version != 0 {
+    return Err(format!(
+      "the line made at {from:?}'s version {version}, not its root"
+    ));
+  }
+  state
+    .merge
+    .replicas
+    .put_back_any(&key, slates_merge::engine::Green::new());
+  let Some((inputs, _)) = crate::merge_service::shipped_for_test(state, line, 1) else {
+    return Err("no shipped record".to_owned());
+  };
+  let Some(mut replica) = state.merge.replicas.take_any(&key) else {
+    return Err("no replica".to_owned());
+  };
+  let applied = crate::merge_service::apply_inputs(&mut replica, &inputs, 1);
+  let owes = !replica.is_materialized();
+  state.merge.replicas.put_back_any(&key, replica);
+  match (applied, owes) {
+    (Ok(()), true) => Ok(()),
+    other => Err(format!("applied, owing: {other:?}")),
+  }
+}
+
+/// `line`'s replica build begun as a holder begins one (`replica_build::begin`) and waited for, within
+/// [`NAMED_PATIENCE`]: the builds made and refused.
+async fn replica_built(line: DbVolumeId, repository: RepositoryId) -> (u64, u64) {
+  use crate::repository::svn_commit::tests::on;
+  on(|state| {
+    crate::replica_build::begin(state, slates_db::register::ObjectId(line.bytes), repository)
+  });
+  let deadline = std::time::Instant::now() + NAMED_PATIENCE;
+  loop {
+    let counted = on(|state| {
+      let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+      (
+        count(crate::replica_build::MADE),
+        count(crate::replica_build::REFUSED),
+      )
+    });
+    if counted != (0, 0) || std::time::Instant::now() > deadline {
+      return counted;
+    }
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// Goal 93, the owed build's sibling (main 01a20182's ruling of 2026-11-28 04:44: a holder's replica build asked its
+/// line's let-go texts one at a time too, `replica_build`'s `Layout::waited`). Do: push a history of [`WIDE_TREE`]
+/// changesets, each adding a file, and one new line on it, owing its push; let every file revision's text go; make a
+/// holder's replica of the line owing its push ([`replica_owing`]) and build it as a holder does ([`replica_built`]).
+/// Expect: the replica made, none refused; its texts read back, many (non-vacuity: at least the tree's files); its asks
+/// of them (`merge.replica_build.text_asks`) at most the batches the step's bytes allow over the texts' bytes, one more
+/// for the first; and the changeset store asked at most two asks for each, and two for each changeset or manifest text
+/// its layout read. Red before: two asks a text.
+#[test]
+fn t_goal93_a_holders_replica_asks_its_let_go_texts_a_batch_an_ask() {
+  let (made, all) = wide_history(WIDE_TREE, 2);
+  let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
+  let seen = crate::test_store::run_on_stored_shard(move || async move {
+    use crate::repository::svn_commit::tests::on;
+    let hg = Hg::made("replica-batched").await;
+    let pushed = pushed_bytes_to(hg.repository, &bundle).await;
+    let line = on(|state| owing_lines(state, hg.repository))
+      .first()
+      .copied()
+      .expect("an owed line");
+    let (texts, owes) = on(|state| {
+      let texts = file_texts_of(state, hg.repository);
+      let identities: Vec<[u8; 32]> = texts.iter().map(|(identity, _)| *identity).collect();
+      crate::vcs_store::name_holds::let_go_landed_texts(state, &identities);
+      (texts, replica_owing(state, line))
+    });
+    let before = on(replica_asks_counted);
+    let built = replica_built(line, hg.repository).await;
+    let (after, batch) = on(|state| {
+      (
+        replica_asks_counted(state),
+        crate::vcs_store::hg_view::text_bytes_a_step(state),
+      )
+    });
+    (pushed, owes, built, texts, (before, after), batch)
+  });
+  let (pushed, owes, built, texts, (before, after), batch) = seen;
+  let [read, asks, store_asks, layout_texts] = [0, 1, 2, 3].map(|at| after[at] - before[at]);
+  let bytes: u64 = texts.iter().map(|(_, len)| len).sum();
+  let batches = bytes.div_ceil(batch.max(1)) + 1;
+  eprintln!(
+    "replica batched texts: {} file revisions ({bytes} B), {read} read back in {asks} asks, {store_asks} store asks \
+     ({layout_texts} layout texts); a batch {batch} B, {batches} batches at most",
+    texts.len()
+  );
+  assert!(matches!(pushed, Outcome::Accepted(_)), "{pushed:?}");
+  assert_eq!(owes, Ok(()), "the holder's replica owes the line's push");
+  assert_eq!(built, (1, 0), "the replica made, none refused");
+  assert!(
+    read >= u64::try_from(WIDE_TREE).unwrap(),
+    "the line's texts read back: {read}"
+  );
+  assert!(
+    asks <= batches,
+    "{asks} asks of {read} texts, at most {batches} batches"
+  );
+  assert!(
+    store_asks <= 2 * (batches + layout_texts),
+    "{store_asks} store asks for {read} texts and {layout_texts} layout texts, at most {} for {batches} batches",
+    2 * (batches + layout_texts)
+  );
+}
+
+/// The shard's counts of a replica build's file texts read back, its asks of them, the stream store's asks, and the
+/// changeset and manifest texts its layout read (`hg_push::OWED_LOG_TEXTS_READ`, two wants each).
+fn replica_asks_counted(state: &mut ShardState) -> [u64; 4] {
+  let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+  [
+    count(crate::replica_build::TEXTS_READ),
+    count(crate::replica_build::TEXT_ASKS),
+    count(crate::vcs_store::hg_view::STORE_ASKS),
+    count(crate::repository::hg_push::OWED_LOG_TEXTS_READ),
+  ]
 }
 
 /// Every file revision repository `id` holds: its bytes' identity (what a landing lets go, A-767 C1) and its text's
@@ -4824,5 +4908,144 @@ fn t_goal93_an_owed_lines_let_go_texts_are_asked_a_batch_an_ask() {
     store_asks <= 2 * (batches + layout_texts),
     "{store_asks} store asks for {read} texts and {layout_texts} layout texts, at most {} for {batches} batches",
     2 * (batches + layout_texts)
+  );
+}
+
+/// Shape: the files of [`t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice`] to a step's copy budget:
+/// four a step, so a batch the rule holds to its bound takes several, on any machine's step (a debug shard on a loaded
+/// Mac derived one of about 9 KB, an 8 KB file's, and batched one text an ask by the rule).
+const SIZED_FILES_A_STEP: u64 = 4;
+
+/// [`wide_history`] at sizes of its own: `tree` changesets on `default`, each adding a file of about `file_bytes` (its
+/// name and number, repeated, once at least), then `heads` new lines on the last, each adding a file of its own.
+fn sized_wide_history(tree: usize, heads: usize, file_bytes: usize) -> (Vec<Made>, Vec<usize>) {
+  let names: &'static [String] = Box::leak(
+    (0..tree)
+      .map(|at| format!("file-{at}"))
+      .chain((0..heads).map(|at| format!("head-{at}")))
+      .collect::<Vec<_>>()
+      .into_boxed_slice(),
+  );
+  let bodies: &'static [Vec<u8>] = Box::leak(
+    names
+      .iter()
+      .enumerate()
+      .map(|(at, name)| {
+        let line = format!("{name} line {at}\n");
+        line
+          .repeat(file_bytes.checked_div(line.len()).unwrap_or(1).max(1))
+          .into_bytes()
+      })
+      .collect::<Vec<_>>()
+      .into_boxed_slice(),
+  );
+  let commits: Vec<Commit> = names
+    .iter()
+    .zip(bodies)
+    .enumerate()
+    .map(|(at, (name, body))| {
+      let parent = match at {
+        0 => None,
+        at if at < tree => Some(at - 1),
+        _ => Some(tree - 1),
+      };
+      (
+        name.as_str(),
+        name.as_str(),
+        body.as_slice(),
+        parent,
+        "default",
+      )
+    })
+    .collect();
+  let made = history_of(&commits);
+  let all = (0..made.len()).collect();
+  (made, all)
+}
+
+/// The shard's counts of a line's owed build's file texts read back and its asks of them, and the batches' bound and
+/// re-ask counts (`hg_push::TEXT_BATCH_PAST_BOUND`, `TEXT_BATCH_HELD_ASKED`).
+fn batch_counted(state: &ShardState) -> [u64; 4] {
+  let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+  [
+    count(crate::green_ready::MATERIALIZE_TEXTS_ASKED),
+    count(crate::green_ready::MATERIALIZE_TEXT_ASKS),
+    count(crate::repository::hg_push::TEXT_BATCH_PAST_BOUND),
+    count(crate::repository::hg_push::TEXT_BATCH_HELD_ASKED),
+  ]
+}
+
+/// The shard's counts of the batches' stops (drained, the step's bytes, the room), the bytes they were held to (summed)
+/// and the most let-go revisions one left unasked: printed with [`t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice`]'s
+/// figures, so a run names the bound that held its batches.
+fn batch_stops_counted(state: &ShardState) -> [u64; 5] {
+  let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+  [
+    count(crate::repository::hg_push::TEXT_BATCH_DRAINED),
+    count(crate::repository::hg_push::TEXT_BATCH_STEP),
+    count(crate::repository::hg_push::TEXT_BATCH_ROOM),
+    count(crate::repository::hg_push::TEXT_BATCH_BOUND_BYTES),
+    count(crate::repository::hg_push::TEXT_BATCH_LEFT_MOST),
+  ]
+}
+
+/// Goal 93, the batch's two faults (main 01a20182's ruling of 2026-11-28 07:57: a bug fix's red first). Do: push a
+/// history of [`WIDE_TREE`] changesets, each adding a file of a [`SIZED_FILES_A_STEP`]th of the shard's step
+/// (`hg_view::text_bytes_a_step`), and a new line on it, owing its push;
+/// let every file revision's text go; read the line through the door. Expect: the line made; its texts read back, many,
+/// more than one an ask (non-vacuity: a real-sized line batches); no batch of more than one text whose bytes, the
+/// waited revision's counted, pass its bound (`vcs.hg.text_batch_past_bound` 0); and no revision asked whose bytes were
+/// at hand already (`vcs.hg.text_batch_held_asked` 0). Red before: the waited revision's length was not counted, and it
+/// stayed in the queue, so a later batch asked it again.
+#[test]
+fn t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice() {
+  let seen = crate::test_store::run_on_stored_shard(move || async move {
+    use crate::repository::svn_commit::tests::on;
+    let step = on(|state| crate::vcs_store::hg_view::text_bytes_a_step(state));
+    let file_bytes = step.checked_div(SIZED_FILES_A_STEP).unwrap_or(1);
+    eprintln!("batch faults: the shard's step {step} bytes, files of {file_bytes}");
+    let (made, all) = sized_wide_history(WIDE_TREE, 2, usize::try_from(file_bytes).unwrap_or(1));
+    let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
+    let hg = Hg::made("batch-faults").await;
+    let pushed = pushed_bytes_to(hg.repository, &bundle).await;
+    let (owing, before) = on(|state| {
+      let texts = file_texts_of(state, hg.repository);
+      let identities: Vec<[u8; 32]> = texts.iter().map(|(identity, _)| *identity).collect();
+      crate::vcs_store::name_holds::let_go_landed_texts(state, &identities);
+      (owing_lines(state, hg.repository), batch_counted(state))
+    });
+    let mut pinned = crate::green_ready::Pinned::default();
+    let made = match owing.first() {
+      Some(green) => crate::green_ready::made_for(*green, &mut pinned).await,
+      None => None,
+    };
+    let after = on(|state| batch_counted(state));
+    let stops = on(|state| batch_stops_counted(state));
+    drop(pinned);
+    (pushed, made, before, after, stops)
+  });
+  let (pushed, made, before, after, stops) = seen;
+  let [drained, step, room, bound_bytes, left_most] = stops;
+  eprintln!(
+    "batch stops: drained {drained}, step {step}, room {room}; bound bytes {bound_bytes} summed; left most {left_most}"
+  );
+  let [read, asks, past, held] = [0, 1, 2, 3].map(|at| after[at] - before[at]);
+  eprintln!(
+    "batch faults: {read} texts read back in {asks} asks; {past} past their bound, {held} asked again"
+  );
+  assert!(matches!(pushed, Outcome::Accepted(_)), "{pushed:?}");
+  assert_eq!(made, Some(true), "the line read was made");
+  assert!(
+    read >= u64::try_from(WIDE_TREE).unwrap(),
+    "the line's texts read back: {read}"
+  );
+  assert!(
+    read > asks,
+    "a real-sized line batches more than one text an ask: {read} in {asks}"
+  );
+  assert_eq!(
+    (past, held),
+    (0, 0),
+    "no batch past its bound, no text asked twice"
   );
 }

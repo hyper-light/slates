@@ -181,54 +181,24 @@ thread_local! {
     const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
-/// Whether a reader keeps `window` until its read's last step ([`ReadPin`], [`WindowPin`]).
+/// Whether a reader keeps `window` until its read's last step ([`ReadPin`]).
 pub(crate) fn read_pinned(window: &ContentId) -> bool {
   READ_PINS.with(|pins| pins.borrow().contains_key(window))
-}
-
-/// One content window pinned against landed let-go on the shard's thread until dropped: zero
-/// heap allocation, used by git upload/push/derive readers so concurrent `let_go_behind` or idle
-/// give-backs never evict a window another active reader is still reading.
-#[derive(Debug)]
-#[must_use = "the window is kept only while the pin lives"]
-pub(crate) struct WindowPin(ContentId);
-
-impl WindowPin {
-  /// Pins `window` on the current shard thread until this guard drops.
-  pub(crate) fn of(window: ContentId) -> WindowPin {
-    READ_PINS.with(|pins| {
-      let mut pins = pins.borrow_mut();
-      let count = pins.entry(window).or_insert(0);
-      *count = count.saturating_add(1);
-    });
-    WindowPin(window)
-  }
-}
-
-impl Drop for WindowPin {
-  fn drop(&mut self) {
-    let _ = READ_PINS.try_with(|pins| {
-      let mut pins = pins.borrow_mut();
-      if let Some(count) = pins.get_mut(&self.0) {
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-          pins.remove(&self.0);
-        }
-      }
-    });
-  }
 }
 
 /// The windows of a range of an object a reader brought back ([`bring_back_range`]), kept from a landed let-go until it
 /// is dropped: at the read's last step, answered or cancelled, so a reader that goes away keeps nothing.
 #[must_use = "the windows are kept only while the pin lives"]
+#[derive(Debug)]
 pub(crate) struct ReadPin {
   windows: Vec<ContentId>,
 }
 
 /// Pins `windows` as a reader's own ([`ReadPin`]): a home's read that brings an object's let-go windows back holds them
 /// until it has read them, so no let-go lands between a window's bring-back and its read (`homes::read`; main 01a20182's
-/// ruling of 2026-11-25). Bounded by the object's own windows: one pin a window it lies in, dropped as the read ends.
+/// ruling of 2026-11-25). Bounded by the object's own windows: one pin a window it lies in, dropped as the read ends. A
+/// git read's bring-back pins its one window the same way until its reader's next turn has read it
+/// (`read_through::bring_back_window`, main's ruling of 2026-11-28 07:38).
 pub(crate) fn pin_windows(windows: Vec<ContentId>) -> ReadPin {
   ReadPin::of(windows)
 }

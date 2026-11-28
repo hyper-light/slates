@@ -93,11 +93,6 @@ impl<V: Clone> Dim<V> {
     self.root.contains_key(&self.nodes, key.as_ref())
   }
 
-  /// Whether `key` exists and every node on its path from the root has `holders == 1` (unshared with any fork/graft).
-  pub(crate) fn is_unique_path(&self, key: impl AsRef<[u8]>) -> bool {
-    self.root.is_unique_path(&self.nodes, key.as_ref())
-  }
-
   /// Sets `key` to `value`; the value it replaced.
   pub(crate) fn insert(&mut self, key: impl AsRef<[u8]>, value: V) -> Option<V> {
     self
@@ -507,18 +502,6 @@ impl Blocks {
     Some((slot.len, digest))
   }
 
-  /// Mutable slice of an unnamed block's bytes for an in-place length-preserving overwrite once the caller has
-  /// verified unique ownership (both map path uniqueness and block holder count) and archived overwritten ranges
-  /// into the history layer. Clears the deferred digest so any subsequent `digest()` hashes the updated bytes.
-  pub(crate) fn bytes_mut_unique(&mut self, block: Block) -> Option<&mut [u8]> {
-    let slot = self.slots.get_mut(block.0).and_then(Option::as_mut)?;
-    if slot.name.is_some() {
-      return None;
-    }
-    slot.digest.set(None);
-    slot.bytes.as_deref_mut()
-  }
-
   /// The bytes the blocks named for a content-plane object hold (A-760 (b) 4d): none between steps, since such a block
   /// holds its object by name alone. The non-vacuity counter of the bytes held once.
   pub(crate) fn named_bytes_held(&self) -> u64 {
@@ -703,11 +686,6 @@ impl Files {
   /// Whether `path` is a file.
   pub(crate) fn contains_key(&self, path: impl AsRef<[u8]>) -> bool {
     self.map.contains_key(path)
-  }
-
-  /// Whether `path` exists in this map with no shared ancestor node in any fork or grafted subtree.
-  pub(crate) fn is_unique_path(&self, path: impl AsRef<[u8]>) -> bool {
-    self.map.is_unique_path(path)
   }
 
   /// Sets `path`'s bytes; the bytes it replaced are let go.

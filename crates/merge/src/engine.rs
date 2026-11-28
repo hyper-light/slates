@@ -2175,6 +2175,13 @@ pub struct Green {
   /// While a verdict is staged ([`Green::begin_staging`]), where each history it appends in place stood before its
   /// first touch, so a refusal takes the stage's entries back (A-752 part 3c U1). None otherwise.
   stage_marks: Option<Box<staging::Marks>>,
+  /// The stage standing on the green between its owner's turns (A-752 part 3c Unit B, B3; [`Green::begin_standing`]),
+  /// none otherwise.
+  standing: Option<Box<staging::Standing>>,
+  /// The last ticket a standing stage was given ([`Green::begin_standing`]).
+  stage_tickets: u64,
+  /// The standing stages given up, by writer ([`Green::give_up_standing`]).
+  stages_given_up: staging::GivenUp,
   history_current: usize,
   /// The bytes the IPC (special node) history retains beyond the current values, a running total: with the content
   /// history's chunks and lists less its current values, [`Green::history_bytes`].
@@ -3231,17 +3238,17 @@ impl Resolved {
 /// into at that path.
 /// A held verdict being committed a slice at a time ([`Green::begin_committing`]): the run that commits it, its
 /// increment's post-state and named runs, and what its verdict resolved it to.
-pub struct Committing {
-  run: Applying,
+pub(crate) struct CommitWork {
+  run: Run,
   post_state: Vec<u8>,
   runs: crate::named::RunTable,
   applied: Vec<crate::chain_entry::Applied>,
 }
 
-impl core::fmt::Debug for Committing {
+impl core::fmt::Debug for CommitWork {
   fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     formatter
-      .debug_struct("Committing")
+      .debug_struct("CommitWork")
       .field("run", &self.run)
       .finish()
   }
@@ -3251,7 +3258,7 @@ impl core::fmt::Debug for Committing {
 /// entry is answered with at once, nothing begun.
 pub enum Begun {
   /// Begun: taken on by [`Green::apply_step`] until it ends.
-  Applying(Box<Applying>),
+  Applying(Box<Staging>),
   /// Answered at once: the version the green owing a push stands for, an accepted increment's, or the head.
   Answered(u64),
 }
@@ -3285,7 +3292,7 @@ pub enum CommitStep {
 
 /// A recorded version being applied a slice at a time ([`Green::begin_applying`]; its contract is there): the places of
 /// its entry's copies, the effects made so far and the next to make, then its commit under way.
-pub struct Applying {
+pub(crate) struct Run {
   id: [u8; 32],
   copies: Vec<usize>,
   effects: Vec<Effect>,
@@ -3354,18 +3361,16 @@ enum Prep {
     wholes: Vec<(usize, usize)>,
     at: usize,
   },
-  /// Each mapped file made ([`Green::make_mapped_one`]), recording places eligible for in-place layered overwrite.
+  /// Each mapped file made ([`Green::make_mapped_one`]).
   Mapped {
     names: Vec<(usize, crate::named::Identity)>,
     wholes: Vec<(usize, usize)>,
-    inplace: Vec<usize>,
     at: usize,
   },
   /// The whole runs' buffers moved into their files, a run a unit ([`move_whole_runs`]), once every other file is made.
   Moving {
     names: Vec<(usize, crate::named::Identity)>,
     wholes: Vec<(usize, usize)>,
-    inplace: Vec<usize>,
     at: usize,
   },
   /// The commit begun over the effects, a part a step ([`Beginning`]).
@@ -3378,7 +3383,6 @@ enum Prep {
 /// whole part, beginning a step of its own; then the effects' paths put in order a unit at a time ([`PathOrder`]).
 struct Beginning {
   names: Vec<(usize, crate::named::Identity)>,
-  inplace: Vec<usize>,
   stage: BeginStage,
   /// The version's own link effects, counted as [`BeginStage::Remapping`] visits each: with none, and no link in the
   /// head, the node moves are none and walk nothing ([`BeginStage::Moves`], A-920).
@@ -3580,10 +3584,10 @@ impl ChangedPaths {
   }
 }
 
-impl core::fmt::Debug for Applying {
+impl core::fmt::Debug for Run {
   fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     formatter
-      .debug_struct("Applying")
+      .debug_struct("Run")
       .field("made", &self.effects.len())
       .field("at", &self.at)
       .field("committing", &self.commit.is_some())
@@ -3592,14 +3596,12 @@ impl core::fmt::Debug for Applying {
 }
 
 /// A commit under way ([`Green::beginning_some`], [`Green::commit_step`]): its version, the effects left to apply and the
-/// place of the next, the names of the files named whole, the places eligible for in-place layered overwrite, what it
-/// staged and the paths it changed.
+/// place of the next, the names of the files named whole, what it staged and the paths it changed.
 struct CommitRun {
   version: u64,
   effects: std::vec::IntoIter<Effect>,
   place: usize,
   names: Vec<(usize, crate::named::Identity)>,
-  inplace: Vec<usize>,
   staged: Staged,
   /// The paths it changed, in path order with no tree (A-920 3m); the hard links naming one that was a special join them
   /// once found (A-920 piece 1b).
@@ -3653,9 +3655,6 @@ struct StagedFile {
   renamed: bool,
   /// The object its bytes are the whole of, when a named run made it so (A-760 (b), [`Green::name_of`]).
   name: Option<crate::named::Identity>,
-  /// True when `commit` verified this effect qualifies for uniquely-owned in-place layered overwrite (Wave 8C),
-  /// skipping `make_mapped`'s full-file allocation and copy.
-  inplace: bool,
 }
 
 /// One accepted per-path effect to apply at commit.
@@ -6042,7 +6041,11 @@ impl Green {
       stage_marks,
       ..
     } = self;
-    let mut repoints = stage_marks.as_mut().map(|marks| &mut marks.repoints);
+    // Every commit is a stage (A-752 part 3c Unit A): outside one, the file's value is named whole, nothing re-anchored.
+    let Some(marks) = stage_marks.as_mut() else {
+      return self.named_value(path);
+    };
+    let repoints = &mut marks.repoints;
     let block = content.block_of(path);
     let mut holders = crate::history::HistoryHolders {
       chunks,
@@ -6059,7 +6062,7 @@ impl Green {
             holders.chunks,
             holders.blocks,
             (block, ops),
-            repoints.as_deref_mut(),
+            repoints,
           )
         {
           return Some(overlaid);
@@ -7733,19 +7736,8 @@ impl Green {
   }
 
   /// Takes `run` on an effect, a staged removal or a staged file at a time, at least one, until `spent` says its caller's
-  /// slice is spent: whether it has ended (its head version waiting for [`Green::publish_run`]). Staged commits never
-  /// mark in-place overwrites (`can_overlay_inplace`), so no post-state borrow is read during `CommitPhase::Set`.
+  /// slice is spent: whether it has ended (its head version waiting for [`Green::publish_run`]).
   fn commit_step(&mut self, run: &mut CommitRun, spent: &mut dyn FnMut() -> bool) -> bool {
-    self.commit_step_with(run, crate::named::Post::inline(&[]), spent)
-  }
-
-  /// [`Green::commit_step`] with the increment's `post` view for uniquely-owned in-place layered overwrites.
-  fn commit_step_with(
-    &mut self,
-    run: &mut CommitRun,
-    post: crate::named::Post<'_>,
-    spent: &mut dyn FnMut() -> bool,
-  ) -> bool {
     loop {
       match run.phase {
         // The effects' places are where the verdict put them: the node moves and links are added after every one.
@@ -7759,7 +7751,6 @@ impl Green {
               .ok()
               .and_then(|at| run.names.get(at))
               .map(|(_, identity)| *identity);
-            let inplace = run.inplace.binary_search(&place).is_ok();
             if let Some(slot) = run.changed.slot_of.get(place).copied()
               && let Some(path) = run
                 .changed
@@ -7769,7 +7760,7 @@ impl Green {
               *path = effect.path().to_owned();
               self.commit_paths_made = self.commit_paths_made.saturating_add(1);
             }
-            self.apply_effect(effect, run.version, &mut run.staged, name, inplace);
+            self.apply_effect(effect, run.version, &mut run.staged, name);
           }
           None => {
             // The files removed in the order they were staged.
@@ -7786,7 +7777,7 @@ impl Green {
           }
         },
         CommitPhase::Set => match run.staged.set.pop() {
-          Some(file) => self.set_file(file, run.version, post, &mut run.staged_deltas),
+          Some(file) => self.set_file(file, run.version, &mut run.staged_deltas),
           None => {
             // The paths emptied in the order they were staged.
             run.staged.emptied.reverse();
@@ -7806,86 +7797,6 @@ impl Green {
         return false;
       }
     }
-  }
-
-  /// Returns true when another effect in `effects` copies, removes, or also writes `path`,
-  /// disqualifying an in-place layered overwrite of `effects[place]`.
-  fn has_inplace_conflict(place: usize, path: &str, effects: &[Effect]) -> bool {
-    if effects.len() <= 1 {
-      return false;
-    }
-    effects
-      .iter()
-      .enumerate()
-      .any(|(other_place, other)| match other {
-        Effect::CopyTree { .. } => true,
-        Effect::RemoveContent(p) => p == path,
-        Effect::SetContent(_, _, _, ContentSource::Copied(from, _)) => from == path,
-        Effect::SetContent(p, ..) => other_place != place && p == path,
-        _ => false,
-      })
-  }
-
-  /// Returns the resident bytes of `path` if its block is unnamed, non-empty, uniquely held along
-  /// its ptrie path, and owned exclusively by `self.content` (plus its current history anchor).
-  fn unique_inplace_bytes(&self, path: &str) -> Option<&[u8]> {
-    if !self.content.is_unique_path(path) {
-      return None;
-    }
-    let old = self.content.block_of(path)?;
-    if self.content.blocks().name(old).is_some() {
-      return None;
-    }
-    let before = self.content.blocks().bytes(old)?;
-    if before.is_empty() {
-      return None;
-    }
-    let expected_holders = match self.content_history.get(path) {
-      None => 1u64,
-      Some(history) => match history.last() {
-        Some((_, Some(latest))) if latest.is_current_anchor(&self.chunks, old) => 2u64,
-        _ => return None,
-      },
-    };
-    (self.content.blocks().holders(old) == expected_holders).then_some(before)
-  }
-
-  /// Checks whether `effects[place]` qualifies for uniquely-owned in-place layered overwrite (Wave 8C): saves
-  /// O(file_size) allocation, memcpy, BLAKE3, and memcmp when an unnamed, unshared block receives pure
-  /// length-preserving overwrites.
-  fn can_overlay_inplace(
-    &self,
-    place: usize,
-    effects: &[Effect],
-    post_state: crate::named::Post<'_>,
-    names: &[(usize, crate::named::Identity)],
-  ) -> bool {
-    if self.stage_marks.is_some() || !crate::history::layered_allowed() {
-      return false;
-    }
-    let Some(Effect::SetContent(path, None, ops, ContentSource::Mapped)) = effects.get(place)
-    else {
-      return false;
-    };
-    if names
-      .binary_search_by_key(&place, |(named, _)| *named)
-      .is_ok()
-      || self.links_to.contains_key(path.as_str())
-    {
-      return false;
-    }
-    let Some(before) = self.unique_inplace_bytes(path) else {
-      return false;
-    };
-    let Some(ranges) = crate::history::overwritten(ops, before.len()) else {
-      return false;
-    };
-    if ranges.first() == Some(&(0, before.len()))
-      || Self::has_inplace_conflict(place, path, effects)
-    {
-      return false;
-    }
-    crate::history::overwritten_differs(before, ops, post_state) == Some(true)
   }
 
   /// A commit's end, a unit a step (A-920 piece 1b: 6.6 ms whole at 9,000 files, debug): a path emptied takes its mode
@@ -8051,21 +7962,19 @@ impl Green {
     version: u64,
     staged: &mut Staged,
     name: Option<crate::named::Identity>,
-    inplace: bool,
   ) {
     // Every key an effect touches is marked once; the identity is brought up to date only when it is read (A-202).
     self.mark_dirty(effect.identity_key());
     match effect {
       Effect::Special(path, node) => self.commit_special(path, node, version),
       Effect::RemoveSpecial(path) => self.remove_special(path, version),
-      // Every non-inplace file's bytes are made by now (`Green::make_mapped`, the commit's first step).
+      // Every file's bytes are made by now (`Green::make_mapped`, the commit's first step).
       Effect::SetContent(path, bytes, ops, source) => staged.set.push(StagedFile {
         path,
         bytes: bytes.unwrap_or_default(),
         ops,
         renamed: matches!(source, ContentSource::Copied(..)),
         name,
-        inplace,
       }),
       Effect::RemoveContent(path) => {
         staged.emptied.push(path.clone());
@@ -8220,7 +8129,6 @@ impl Green {
     &mut self,
     file: StagedFile,
     version: u64,
-    post_state: crate::named::Post<'_>,
     staged_deltas: &mut Vec<(String, Vec<Op>)>,
   ) {
     let StagedFile {
@@ -8229,7 +8137,6 @@ impl Green {
       ops,
       renamed,
       name,
-      inplace,
     } = file;
     // A rename onto a file removes it (A-612); onto a path this commit emptied, the removal is recorded already. A file
     // this version's own copy brought and its increment edited (A-586) was no other file: nothing was removed.
@@ -8240,54 +8147,6 @@ impl Green {
     // gains is the bytes the new value added, its piece list, and whatever the old one held that the new one does not,
     // the retention charged to the running totals.
     self.seed_content(&path, version);
-    if inplace {
-      let anchored = self
-        .content
-        .block_of(&path)
-        .filter(|&block| self.content.blocks().holders(block) == 2)
-        .and_then(|block| {
-          let Green {
-            content_history,
-            chunks,
-            content,
-            ..
-          } = self;
-          let mut holders = crate::history::HistoryHolders {
-            chunks,
-            blocks: content.blocks_mut(),
-          };
-          let latest = content_history
-            .get_mut_held(&path, &mut holders)
-            .and_then(|history| history.last_mut())
-            .and_then(|(_, value)| value.as_mut())?;
-          crate::history::overlay_inplace(
-            latest,
-            holders.chunks,
-            holders.blocks,
-            (block, &ops, post_state),
-          )
-        });
-      if let Some(anchored) = anchored {
-        self
-          .mapped_files_made
-          .set(self.mapped_files_made.get().saturating_add(1));
-        self.supersede_latest(&path);
-        let value = self.record_reanchored(anchored);
-        self.set_last_changed(&path, version);
-        self.push_content(path.clone(), version, Some(value));
-        staged_deltas.push((path, ops));
-        return;
-      }
-      // Unreachable given `can_overlay_inplace`, but safe fallback: materialize from untouched head bytes.
-      let made = apply(self.head_bytes(&path).unwrap_or_default(), &ops, post_state);
-      self.content.insert(&path, made);
-      self.supersede_latest(&path);
-      let value = self.content_value(&path, &ops);
-      self.set_last_changed(&path, version);
-      self.push_content(path.clone(), version, Some(value));
-      staged_deltas.push((path, ops));
-      return;
-    }
     // The file first, so the value names its block (A-728); the value it supersedes marked so before the path's history
     // is re-anchored on that block (A-793).
     // A file made whole of one named object holds it by its name alone (A-760 (b) 4d): its bytes, the run's, let go.
@@ -8450,6 +8309,8 @@ impl Green {
     if self.owed.is_some() || push.push().base_version != self.head() {
       return None;
     }
+    // It claims the version after the head: a stage standing for it is given up (A-752 part 3c Unit B, B3).
+    self.give_up_standing(StageWriter::Defer);
     let version = push.version();
     self.owed = Some(push);
     Some(version)
@@ -9156,56 +9017,21 @@ impl Green {
     copied
   }
 
-  /// Commits a verdict judged at the head: the version after it, and what the chain records of it.
-  fn commit_held(&mut self, judged: Judged) -> (u64, Vec<crate::chain_entry::Applied>) {
-    let mut committing = self.begin_committing(judged);
-    loop {
-      // Its reads checked by its judge ([`Green::judge`]), its commit meets nothing unlent.
-      if let CommitStep::Committed(version, applied) =
-        self.committing_step(&mut committing, &mut || false)
-      {
-        return (version, applied);
-      }
-    }
+  /// The work of committing `judged`, a verdict held at this green's head, as a stage takes it on
+  /// ([`Green::begin_committing`]): its files a run makes whole found first where [`Green::make_step`] has not found
+  /// them, then each mapped file made, then the commit's effects, removals and files a unit each. Its reads are checked
+  /// between, a slice at a time, where its judge did not check them ([`Green::judge_named_reads_later`]).
+  pub(crate) fn commit_work(&self, judged: Judged) -> CommitWork {
+    self.commit_work_with(judged, None)
   }
 
-  /// [`Green::commit_held`], borrowing `fallback` (`inline_post`, `read_runs`) when a pre-made verdict's
-  /// buffers were restored back onto its increment after [`Green::make_step`].
-  fn commit_held_with(
-    &mut self,
-    judged: Judged,
-    fallback: (&[u8], &crate::named::Read),
-  ) -> (u64, Vec<crate::chain_entry::Applied>) {
-    let mut committing = self.begin_committing_with(judged, Some(fallback));
-    loop {
-      if let CommitStep::Committed(version, applied) =
-        self.committing_step_with(&mut committing, Some(fallback), &mut || false)
-      {
-        return (version, applied);
-      }
-    }
-  }
-
-  /// Begins committing `judged`, a verdict held at this green's head, a slice at a time ([`Green::committing_step`]):
-  /// what [`Green::commit_held`] is, run to its end (A-920 piece 1; A-917's run). Its files a run makes whole found first
-  /// where [`Green::make_step`] has not found them, then each mapped file made, then the commit's effects, removals and
-  /// files a unit each. Its reads are checked between, a slice at a time, where its judge did not check them
-  /// ([`Green::judge_named_reads_later`]).
-  ///
-  /// **Contract.** As [`Green::begin_applying`]'s: between its begin and its end nothing reads the green or changes it.
-  /// An import batch's scratch member keeps it (read by nothing until the batch lands, its landing turn held); a run
-  /// dropped midway leaves the member part committed, and the batch, abandoned, discards it.
-  pub fn begin_committing(&self, judged: Judged) -> Committing {
-    self.begin_committing_with(judged, None)
-  }
-
-  /// [`Green::begin_committing`], optionally falling back to restored buffers when `judged`'s own were moved back
-  /// onto its increment.
-  fn begin_committing_with(
+  /// [`Green::commit_work`], optionally falling back to restored buffers when `judged`'s own were moved back
+  /// onto its increment via [`Judged::restore_buffers_into`].
+  pub(crate) fn commit_work_with(
     &self,
     judged: Judged,
     fallback: Option<(&[u8], &crate::named::Read)>,
-  ) -> Committing {
+  ) -> CommitWork {
     let Judged {
       id,
       effects,
@@ -9230,7 +9056,6 @@ impl Green {
       (Some(wholes), Some(names)) if reads_checked => Prep::Mapped {
         names,
         wholes,
-        inplace: Vec::new(),
         at: 0,
       },
       (Some(wholes), Some(names)) => Prep::Reads {
@@ -9244,8 +9069,8 @@ impl Green {
         &runs,
       )),
     };
-    Committing {
-      run: Applying {
+    CommitWork {
+      run: Run {
         id,
         copies: Vec::new(),
         at: effects.len(),
@@ -9259,52 +9084,6 @@ impl Green {
       runs,
       applied,
     }
-  }
-
-  /// Takes `committing` on a unit at a time, at least one, until `spent`: whether it goes on, waits for texts to be
-  /// lent (its reads checked here, [`Green::judge_named_reads_later`]), or ended, its version and what it applied.
-  pub fn committing_step(
-    &mut self,
-    committing: &mut Committing,
-    spent: &mut dyn FnMut() -> bool,
-  ) -> CommitStep {
-    self.committing_step_with(committing, None, spent)
-  }
-
-  /// [`Green::committing_step`], borrowing `fallback` when a pre-made verdict's buffers were restored back onto its
-  /// increment after [`Green::make_step`].
-  fn committing_step_with(
-    &mut self,
-    committing: &mut Committing,
-    fallback: Option<(&[u8], &crate::named::Read)>,
-    spent: &mut dyn FnMut() -> bool,
-  ) -> CommitStep {
-    let Committing {
-      run,
-      post_state,
-      runs,
-      applied,
-    } = committing;
-    let effective_post: &[u8] = match fallback {
-      Some((inline, _)) if post_state.is_empty() && !inline.is_empty() => inline,
-      _ => post_state.as_slice(),
-    };
-    let fallback_read = fallback.map(|(_, read)| read);
-    let Some(commit) = run.commit.as_mut() else {
-      return match self.prepare_step_with(run, (effective_post, fallback_read, runs), spent) {
-        ApplyStep::Lend(unlent) => CommitStep::Lend(unlent),
-        _ => CommitStep::More,
-      };
-    };
-    let effective_read = fallback_read
-      .filter(|read| run.read.is_empty() && !read.is_empty())
-      .unwrap_or(&run.read);
-    let post = crate::named::Post::of(effective_post, effective_read, runs);
-    if !self.commit_step_with(commit, post, spent) {
-      return CommitStep::More;
-    }
-    let version = self.publish_run(commit, run.id);
-    CommitStep::Committed(version, core::mem::take(applied))
   }
 
   /// The files whose bytes are exactly one named run's, each with that run (A-760). Those whose run makes no other file
@@ -9356,8 +9135,12 @@ impl Green {
         match self.apply_step(&mut run, inc, applied, &mut || false) {
           ApplyStep::More => {}
           ApplyStep::Done(version) | ApplyStep::Answered(version) => return version,
-          // No owner here to lend them: nothing commits, the head answered (its owner applies again once it has).
-          ApplyStep::Lend(_) => return self.head(),
+          // No owner here to lend them: nothing commits, its stage given up, the head answered (its owner applies again
+          // once it has).
+          ApplyStep::Lend(_) => {
+            self.abandon_staging(*run);
+            return self.head();
+          }
         }
       },
     }
@@ -9368,10 +9151,9 @@ impl Green {
   /// entry kept in order, its version answered), an increment accepted already (its version), or one naming a run not
   /// read yet (the head, nothing committed).
   ///
-  /// **Contract.** Between its begin and its end ([`ApplyStep::Done`]) no reader may read the green and nothing else may
-  /// change it: its histories hold the version's values before its head names the version. An import's batch (no
-  /// session served while it imports) and a recovery's replay (not served until rebuilt) keep it. A run dropped before
-  /// its end leaves the green part applied: its owner makes it again from its chain, which holds the version.
+  /// **Contract.** The run is a stage (A-752 part 3c Unit A): a reader between its steps reads the green as published,
+  /// and nothing else may change the green until its end ([`ApplyStep::Done`]), its publish. A run its caller drops
+  /// before its end is given up first ([`Green::abandon_staging`]), the green as it was.
   pub fn begin_applying(
     &mut self,
     inc: &mut Increment,
@@ -9423,7 +9205,7 @@ impl Green {
       .filter(|(_, effect)| matches!(effect, crate::chain_entry::Applied::CopyTree { .. }))
       .map(|(place, _)| place)
       .collect();
-    Begun::Applying(Box::new(Applying {
+    let run = Run {
       id: inc.id,
       copies,
       effects: Vec::with_capacity(applied.len()),
@@ -9432,16 +9214,18 @@ impl Green {
       read: crate::named::Read::default(),
       check_reads: true,
       commit: None,
-    }))
+    };
+    Begun::Applying(Box::new(
+      self.begin_stage(staging::Work::Apply(Box::new(run))),
+    ))
   }
 
-  /// Takes `run` on a unit of its work at a time, at least one, until `spent` says the caller's slice is spent: an effect
-  /// of the entry made, or one of its commit's ([`Green::commit_step`]); its version once it ends, or the head where a text it reads is held by name alone with no bytes lent
-  /// it (A-760 (b) 4d: nothing committed, its owner lends the objects [`Green::recorded_unlent`] names and applies the
-  /// entry again). `inc` and `applied` are the ones it began with.
-  pub fn apply_step(
+  /// A unit of a recorded version's apply, at least one, until `spent`: an effect of the entry made, or one of its
+  /// commit's ([`Green::commit_step`]); [`ApplyStep::Done`] once its commit ended, its publish left to the stage
+  /// ([`Green::apply_step`]).
+  pub(crate) fn apply_unit(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     inc: &mut Increment,
     applied: &[crate::chain_entry::Applied],
     spent: &mut dyn FnMut() -> bool,
@@ -9449,10 +9233,8 @@ impl Green {
     let Some(commit) = run.commit.as_mut() else {
       return self.apply_effects_step(run, inc, applied, spent);
     };
-    let post = crate::named::Post::of(&inc.post_state, &run.read, &inc.named.runs);
-    if self.commit_step_with(commit, post, spent) {
-      let version = self.publish_run(commit, run.id);
-      ApplyStep::Done(version)
+    if self.commit_step(commit, spent) {
+      ApplyStep::Done(commit.version)
     } else {
       ApplyStep::More
     }
@@ -9463,7 +9245,7 @@ impl Green {
   /// its commit begun.
   fn apply_effects_step(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     inc: &mut Increment,
     applied: &[crate::chain_entry::Applied],
     spent: &mut dyn FnMut() -> bool,
@@ -9507,20 +9289,9 @@ impl Green {
   /// time until `spent` (A-917's owed phases, cut 3: it was one call of 30 ms at 9,000 files, debug): each effect's sole
   /// run, then each one's read of a text held by name alone checked (a slice that meets one undone, and the texts asked
   /// for, [`ApplyStep::Lend`]), then each mapped file made; then the commit begun ([`Green::beginning_some`]).
-  fn prepare_step(
-    &mut self,
-    run: &mut Applying,
-    (post_state, runs): (&[u8], &crate::named::RunTable),
-    spent: &mut dyn FnMut() -> bool,
-  ) -> ApplyStep {
-    self.prepare_step_with(run, (post_state, None, runs), spent)
-  }
-
-  /// [`Green::prepare_step`], borrowing an optional fallback `Read` when a pre-made verdict's buffers were restored
-  /// back onto its increment after [`Green::make_step`].
   fn prepare_step_with(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     post: (&[u8], Option<&crate::named::Read>, &crate::named::RunTable),
     spent: &mut dyn FnMut() -> bool,
   ) -> ApplyStep {
@@ -9546,9 +9317,9 @@ impl Green {
   }
 
   /// [`Prep::Places`]: the runs' places found, a run a unit, until `spent`: the step where it is spent, none where the
-  /// phase ended ([`Green::prepare_step`]).
+  /// phase ended ([`Green::prepare_step_with`]).
   fn places_some(
-    run: &mut Applying,
+    run: &mut Run,
     (post_state, fallback_read, runs): (
       &[u8],
       Option<&crate::named::Read>,
@@ -9584,7 +9355,7 @@ impl Green {
   /// found, until `spent`: the step where it is spent, none where the phase ended.
   fn sole_some(
     &self,
-    run: &mut Applying,
+    run: &mut Run,
     runs: &crate::named::RunTable,
     spent: &mut dyn FnMut() -> bool,
   ) -> Option<ApplyStep> {
@@ -9621,7 +9392,7 @@ impl Green {
 
   /// [`Prep::Alone`]: the files whose run makes no other kept, a file a unit, until `spent`: the step where it is spent,
   /// none where the phase ended (to its reads' check, or to the mapped files where its judge checked them).
-  fn alone_some(run: &mut Applying, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
+  fn alone_some(run: &mut Run, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
     let Prep::Alone {
       names,
       sole,
@@ -9652,7 +9423,6 @@ impl Green {
       Prep::Mapped {
         names,
         wholes,
-        inplace: Vec::new(),
         at: 0,
       }
     };
@@ -9661,7 +9431,7 @@ impl Green {
 
   /// [`Prep::Reads`]: each effect's read of a text held by name alone checked, until `spent`: the step where it is spent,
   /// the texts to lend where its slice met one unlent (the slice undone), none where the phase ended.
-  fn reads_some(&self, run: &mut Applying, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
+  fn reads_some(&self, run: &mut Run, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
     let Prep::Reads { names, wholes, at } = &mut run.prep else {
       return Some(ApplyStep::More);
     };
@@ -9679,7 +9449,6 @@ impl Green {
     run.prep = Prep::Mapped {
       names: core::mem::take(names),
       wholes: core::mem::take(wholes),
-      inplace: Vec::new(),
       at: 0,
     };
     None
@@ -9702,11 +9471,11 @@ impl Green {
     }
   }
 
-  /// [`Prep::Mapped`]: each mapped file made (or marked for in-place layered overwrite), a file a unit, until `spent`;
-  /// once every one is, the whole runs' buffers moved into their files and the commit begun ([`Green::beginning_some`]).
+  /// [`Prep::Mapped`]: each mapped file made, a file a unit, until `spent`; once every one is,
+  /// the whole runs' buffers moved into their files and the commit begun ([`Green::beginning_some`]).
   fn mapped_some(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     (post_state, fallback_read, runs): (
       &[u8],
       Option<&crate::named::Read>,
@@ -9714,74 +9483,37 @@ impl Green {
     ),
     spent: &mut dyn FnMut() -> bool,
   ) -> ApplyStep {
-    let Prep::Mapped {
-      names,
-      wholes,
-      inplace,
-      at,
-    } = &mut run.prep
-    else {
+    let Prep::Mapped { names, wholes, at } = &mut run.prep else {
       return ApplyStep::More;
     };
     let read = fallback_read
       .filter(|read| run.read.is_empty() && !read.is_empty())
       .unwrap_or(&run.read);
     let post = crate::named::Post::of(post_state, read, runs);
-    while *at < run.effects.len() {
-      let place = *at;
-      self.map_or_mark_inplace(place, &mut run.effects, post, (wholes, names), inplace);
-      *at = place.saturating_add(1);
-      if *at < run.effects.len() && spent() {
+    while let Some(effect) = run.effects.get_mut(*at) {
+      self.make_mapped_one((*at, effect), post, wholes);
+      *at = at.saturating_add(1);
+      if run.effects.get(*at).is_some() && spent() {
         return ApplyStep::More;
       }
     }
-    let (names, wholes, inplace) = (
-      core::mem::take(names),
-      core::mem::take(wholes),
-      core::mem::take(inplace),
-    );
+    let (names, wholes) = (core::mem::take(names), core::mem::take(wholes));
     run.prep = Prep::Moving {
       names,
       wholes,
-      inplace,
       at: 0,
     };
     ApplyStep::More
   }
 
-  /// Marks `effects[place]` for in-place layered overwrite when eligible; otherwise materializes its mapped bytes.
-  fn map_or_mark_inplace(
-    &self,
-    place: usize,
-    effects: &mut [Effect],
-    post: crate::named::Post<'_>,
-    (wholes, names): WholesAndNames<'_>,
-    inplace: &mut Vec<usize>,
-  ) {
-    if holds_place(wholes, place) {
-      return;
-    }
-    if self.can_overlay_inplace(place, effects, post, names) {
-      inplace.push(place);
-    } else if let Some(effect) = effects.get_mut(place) {
-      self.make_mapped_one((place, effect), post, wholes);
-    }
-  }
-
   /// [`Prep::Moving`]: the whole runs' buffers moved into their files, a run a unit, until `spent`; once every one is,
   /// the commit's beginning begun ([`Green::beginning_some`]).
   fn moving_some(
-    run: &mut Applying,
+    run: &mut Run,
     fallback_read: Option<&crate::named::Read>,
     spent: &mut dyn FnMut() -> bool,
   ) -> Option<ApplyStep> {
-    let Prep::Moving {
-      names,
-      wholes,
-      inplace,
-      at,
-    } = &mut run.prep
-    else {
+    let Prep::Moving { names, wholes, at } = &mut run.prep else {
       return Some(ApplyStep::More);
     };
     let read = fallback_read
@@ -9800,7 +9532,6 @@ impl Green {
     }
     run.prep = Prep::Beginning(Box::new(Beginning {
       names: core::mem::take(names),
-      inplace: core::mem::take(inplace),
       stage: BeginStage::Remapping(0),
       links: 0,
       moves: None,
@@ -9862,8 +9593,8 @@ impl Green {
     }
   }
 
-  /// [`BeginStage::Remapping`]: counts link effects and materializes any remaining mapped file not
-  /// marked for in-place layered overwrite, one effect a unit until `spent`. Returns true when done.
+  /// [`BeginStage::Remapping`]: counts link effects and materializes any remaining mapped file,
+  /// one effect a unit until `spent`. Returns true when done.
   fn remap_some(
     &self,
     beginning: &mut Beginning,
@@ -9878,9 +9609,7 @@ impl Green {
       if matches!(effect, Effect::Hardlink(..) | Effect::RemoveHardlink(_)) {
         beginning.links = beginning.links.saturating_add(1);
       }
-      if beginning.inplace.binary_search(&at).is_err() {
-        self.make_mapped_one((at, effect), post, &[]);
-      }
+      self.make_mapped_one((at, effect), post, &[]);
       at = at.saturating_add(1);
       if effects.get(at).is_some() && spent() {
         beginning.stage = BeginStage::Remapping(at);
@@ -9895,7 +9624,7 @@ impl Green {
   /// in order, the commit run made.
   fn beginning_some(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     (post_state, fallback_read, runs): (
       &[u8],
       Option<&crate::named::Read>,
@@ -9971,7 +9700,6 @@ impl Green {
         };
         let Beginning {
           names,
-          inplace,
           copied,
           order,
           ..
@@ -9982,7 +9710,6 @@ impl Green {
           effects: core::mem::take(&mut run.effects).into_iter(),
           place: 0,
           names,
-          inplace,
           staged: Staged::default(),
           changed: ChangedPaths {
             paths: std::iter::repeat_with(String::new).take(ranked).collect(),
@@ -10467,6 +10194,8 @@ impl Green {
     if floor <= self.folded_below || self.owed.is_some() {
       return false;
     }
+    // A fold rewrites the histories a stage forked: a stage standing on the green is given up (A-752 part 3c Unit B, B3).
+    self.give_up_standing(StageWriter::Fold);
     // The identity reads its keys' values at the version it was last brought to, so it is brought to the head
     // before the history below the floor goes (A-202).
     if self.identity_version < floor {
@@ -10498,6 +10227,8 @@ impl Green {
     let Some(mut folding) = self.folding.take() else {
       return Some(0);
     };
+    // A stage stood since the fold began is given up too (A-752 part 3c Unit B, B3).
+    self.give_up_standing(StageWriter::Fold);
     loop {
       if self.fold_unit(&mut folding) {
         break;
@@ -10687,6 +10418,7 @@ impl Green {
     if floor <= self.folded_below || self.owed.is_some() {
       return 0;
     }
+    self.give_up_standing(StageWriter::Fold);
     let every: BTreeSet<String> = self
       .special_history
       .keys()
@@ -11664,13 +11396,19 @@ mod copy_restate_tests;
 mod head_under_tests;
 
 // A held verdict staged a unit a step and published whole (A-752 part 3c).
-mod staging;
+pub(crate) mod staging;
 // Each key's last change, written by a commit aside and moved in at its publish (A-752 part 3c U4).
 mod last_changes;
-pub use staging::{Staging, StagingStep};
+/// A judged verdict's commit, a stage ([`Green::begin_committing`]).
+pub use staging::Staging as Committing;
+/// A recorded version's apply, a stage ([`Green::begin_applying`]).
+pub use staging::Staging as Applying;
+pub use staging::{GivenUp, StageTicket, StageWriter, Staging, StagingStep};
 
 #[cfg(test)]
 mod head_bound_tests;
+#[cfg(test)]
+mod standing_tests;
 
 #[cfg(test)]
 mod publish_tests;
@@ -12003,9 +11741,9 @@ mod tests {
     }
   }
 
-  /// Wave 8C oracle: in-place overwrite on a uniquely-owned large file preserves historical reads and lazy BLAKE3
-  /// digests, and `Ptrie::is_unique_path` prevents mutating a shared leaf after `branch_at` so parent and branch
-  /// diverge cleanly across all versions.
+  /// Staging-safe layered overwrite oracle: layered overwrites on a large file preserve historical
+  /// reads and lazy BLAKE3 digests, and parent and branch diverge cleanly across all versions after
+  /// `branch_at`.
   #[test]
   fn inplace_overwrite_preserves_fork_history_and_digests() {
     let initial: Vec<u8> = (0u8..=255).cycle().take(65_536).collect();
@@ -12013,7 +11751,7 @@ mod tests {
     let v1 = Steps::default().create("big.bin", &initial).at(1, 0);
     assert_eq!(parent.submit(&v1), Outcome::Accepted { version: 1 });
 
-    // First overwrite on uniquely-owned block (triggers overlay_inplace).
+    // First layered overwrite on the initial 64 KiB file.
     let patch_a = b"PATCH_A_16_BYTES";
     let v2 = Steps::default()
       .overwrite("big.bin", 1024, patch_a)

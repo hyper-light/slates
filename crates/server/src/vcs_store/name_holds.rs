@@ -381,7 +381,13 @@ pub(crate) fn apply_recorded_lent(
       slates_merge::engine::ApplyStep::Done(version)
       | slates_merge::engine::ApplyStep::Answered(version) => break version,
       slates_merge::engine::ApplyStep::Lend(unlent) => {
-        lend_named(state, green, (inc, applied), &unlent)?
+        if lend_named(state, green, (inc, applied), &unlent).is_none() {
+          // Its stage given up, nothing of it left on the green (A-752 part 3c Unit A).
+          if let Some(mut engine) = state.greens.get_mut(&green) {
+            engine.abandon_staging(*run);
+          }
+          return None;
+        }
       }
     }
   };

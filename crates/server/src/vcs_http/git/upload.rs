@@ -161,20 +161,14 @@ pub(crate) trait StoreLender {
     self.let_go_behind(resident, None);
   }
 
-  /// Brings back the let-go window `waited` names (A-864's readers): whether it is back. False by default, for a lender
-  /// whose store lets nothing go.
-  async fn bring_back(&mut self, _waited: slates_git::store::packed::Waited) -> bool {
-    false
-  }
-
-  /// Brings back the let-go window `waited` names and records it in `resident` so it is let go
-  /// again once the fetch ends (or is dropped): defaults to [`Self::bring_back`].
-  async fn bring_back_tracked(
+  /// Brings back the let-go window `waited` names (A-864's readers): what its reader holds for its next read
+  /// (`vcs_store::read_through::Reading`), none where it is not back. None by default, for a lender whose store lets
+  /// nothing go.
+  async fn bring_back(
     &mut self,
-    waited: slates_git::store::packed::Waited,
-    _resident: &mut Resident,
-  ) -> bool {
-    self.bring_back(waited).await
+    _waited: slates_git::store::packed::Waited,
+  ) -> Option<crate::vcs_store::read_through::Reading> {
+    None
   }
 
   /// Makes repository `id`'s store ready for a fetch's answer before it is made (A-718): the shard's lender encodes every
@@ -193,11 +187,10 @@ pub(crate) fn fetches(version: Version, request: &[u8]) -> bool {
       .is_none_or(|command| command == slates_git::v2::request::Command::Fetch)
 }
 
-/// A window an answer's read-through brought back or pinned (A-864 piece 3): its pack, where it ends there, its
-/// identity, and its shard-local read pin (`WindowPin`), let go again once the answer's cursor has passed it (or once
-/// the cursor moves off the object a stopped read was for, `pinned`), and only if no other concurrent reader still pins
-/// the same window.
-#[derive(Debug)]
+/// A window an answer's read-through brought back or pinned (A-864 piece 3): its pack, where it ends there, and its
+/// identity, let go again once the answer's cursor has passed it (or once the cursor moves off the object a stopped
+/// read was for, `pinned`), and only if no other concurrent reader still pins the same window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Brought {
   /// The pack.
   pub(crate) pack: slates_vcs::ContentId,
@@ -210,9 +203,6 @@ pub(crate) struct Brought {
   /// there (goal 93, r130's shallow clone: a base brought back and let go behind the cursor in one turn was met again
   /// and the answer refused `Unreadable`).
   pub(crate) pinned: Option<slates_git::store::packed::Waited>,
-  /// Shard-local read pin keeping `window` resident against concurrent `let_go_behind` and idle give-backs until this
-  /// entry is removed or dropped.
-  pub(crate) _pin: crate::vcs_store::named_objects::WindowPin,
 }
 
 /// The windows an answer brought back and has not let go (A-864 piece 3): a turn's look-ahead, and the windows the
@@ -223,6 +213,9 @@ pub(crate) struct Brought {
 pub(crate) struct Resident {
   /// The windows held now.
   held: Vec<Brought>,
+  /// Each held window's pin, which keeps it from every let-go but the answer's own behind its cursor
+  /// (`vcs_store::read_through`, "Held until read"): dropped as the window leaves [`Resident::held`].
+  pins: std::collections::BTreeMap<slates_vcs::ContentId, crate::vcs_store::named_objects::ReadPin>,
   /// The windows let go behind the cursor so far, each once: what tells a window brought back a second time (an
   /// entry's check that crossed let-go windows, then its copy; `vcs_store::upload::BROUGHT_AGAIN`). Bounded by the
   /// windows of the packs one answer reads.
@@ -245,10 +238,11 @@ impl Resident {
     self.held.is_empty()
   }
 
-  /// Drops every currently held window (releasing its [`WindowPin`](crate::vcs_store::named_objects::WindowPin))
+  /// Drops every currently held window and its [`ReadPin`](crate::vcs_store::named_objects::ReadPin)
   /// without marking them passed or letting them go from the store.
   pub(crate) fn clear(&mut self) {
     self.held.clear();
+    self.pins.clear();
   }
 
   /// Iterates over the currently held windows.
@@ -261,24 +255,40 @@ impl Resident {
     self.held.iter_mut()
   }
 
-  /// Keeps `brought` held; whether this answer let its window go behind its cursor before (brought back a second
-  /// time).
-  pub(crate) fn push(&mut self, brought: Brought) -> bool {
+  /// Keeps `brought` held, pinned by `pin` until it leaves; whether this answer let its window go behind its cursor
+  /// before (brought back a second time).
+  pub(crate) fn push(
+    &mut self,
+    brought: Brought,
+    pin: crate::vcs_store::named_objects::ReadPin,
+  ) -> bool {
     let again = self.passed.contains(&brought.window);
+    self.pins.insert(brought.window, pin);
     self.held.push(brought);
     again
   }
 
-  /// Keeps the windows `keep` keeps, each it lets go noted passed.
-  pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Brought) -> bool) {
-    let passed = &mut self.passed;
+  /// Keeps the windows `keep` keeps; each other one noted passed and its pin dropped: the windows to let go, in the
+  /// order they were held.
+  pub(crate) fn retain(
+    &mut self,
+    mut keep: impl FnMut(&Brought) -> bool,
+  ) -> Vec<slates_vcs::ContentId> {
+    let mut leaving = Vec::new();
     self.held.retain(|brought| {
       let kept = keep(brought);
       if !kept {
-        passed.insert(brought.window);
+        leaving.push(brought.window);
       }
       kept
     });
+    for window in &leaving {
+      self.passed.insert(*window);
+      if !self.held.iter().any(|brought| brought.window == *window) {
+        self.pins.remove(window);
+      }
+    }
+    leaving
   }
 }
 
@@ -355,6 +365,7 @@ impl<L: StoreLender + Clone> GitServices for UploadServices<L> {
       room_patience_ns: self.room_patience_ns,
       pacing: crate::vcs_store::upload::Pacing::default(),
       resident: Resident::new(),
+      reading: crate::vcs_store::read_through::Reading::default(),
       last_away: None,
       fetch_turn: None,
     })
@@ -402,6 +413,9 @@ pub(crate) struct Upload<L: StoreLender> {
   pacing: crate::vcs_store::upload::Pacing,
   /// The windows its answer brought back and has not let go (A-864 piece 3).
   resident: Resident,
+  /// The window a paused negotiation brought back in `read_through_held`, pinned until the next
+  /// `reply` turn reads it (`vcs_store::read_through::Reading`).
+  reading: crate::vcs_store::read_through::Reading,
   /// The let-go window its answer was last held for, until it writes again (A-864's readers' progress).
   last_away: Option<slates_git::store::packed::Waited>,
   /// Per-repository FIFO pack-generation turn acquired for `command=fetch` requests so concurrent
@@ -457,6 +471,7 @@ impl<L: StoreLender> Exchange for Upload<L> {
       keepalive_ns,
       last_written_ns,
       resident,
+      reading,
       last_away,
       fetch_turn,
       ..
@@ -482,6 +497,7 @@ impl<L: StoreLender> Exchange for Upload<L> {
       None => lender.lend_objects(*repository, step),
     }
     .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
+    reading.read();
     let now = slates_rt::futures::now_ns();
     if let Some(held) = generation.as_ref() {
       lender.wrote(
@@ -575,6 +591,7 @@ async fn read_ahead_of<L: StoreLender>(
 
 impl<L: StoreLender> Drop for Upload<L> {
   fn drop(&mut self) {
+    self.reading.read();
     if !self.resident.is_empty() {
       self.lender.let_go_finished(
         self.repository,
@@ -587,7 +604,7 @@ impl<L: StoreLender> Drop for Upload<L> {
 
 impl<L: StoreLender> Upload<L> {
   /// Builds the ref advertisement answer, bringing back any let-go window encountered during the
-  /// initial read (A-864).
+  /// initial read (A-864), pinned until the retry has read it.
   async fn advertise_answer(&mut self) -> Result<Answer<<L::Packs as PackSource>::Pack>, Failed> {
     let Self {
       lender,
@@ -595,11 +612,11 @@ impl<L: StoreLender> Upload<L> {
       reader,
       version,
       admission,
-      resident,
       ..
     } = self;
     let unavailable = Failed(Status::SERVICE_UNAVAILABLE);
     let mut last = None;
+    let mut reading = crate::vcs_store::read_through::Reading::default();
     loop {
       let (made, away) = lender
         .lend((*repository, reader), |served, packs| {
@@ -608,14 +625,15 @@ impl<L: StoreLender> Upload<L> {
           (made, away)
         })
         .ok_or(unavailable)?;
-      match away {
-        Some(waited)
-          if last != Some(waited) && lender.bring_back_tracked(waited, resident).await =>
-        {
-          last = Some(waited);
-        }
-        _ => return Ok(made),
-      }
+      reading.read();
+      let Some(waited) = away.filter(|waited| last != Some(*waited)) else {
+        return Ok(made);
+      };
+      let Some(held) = lender.bring_back(waited).await else {
+        return Ok(made);
+      };
+      reading.hold(held);
+      last = Some(waited);
     }
   }
 
@@ -630,7 +648,6 @@ impl<L: StoreLender> Upload<L> {
       admission,
       request,
       generation,
-      resident,
       fetch_turn,
       ..
     } = self;
@@ -647,6 +664,7 @@ impl<L: StoreLender> Upload<L> {
     }
     let held = lender.hold(*repository, reader).ok_or(unavailable)?;
     let mut last = None;
+    let mut reading = crate::vcs_store::read_through::Reading::default();
     // A-855: a negotiation run past its room is held, not answered, until the room grows (`Upload::wait_for_room`).
     let made = loop {
       let (made, away) = lender
@@ -663,21 +681,22 @@ impl<L: StoreLender> Upload<L> {
           (made, away)
         })
         .ok_or(unavailable)?;
-      match away {
-        Some(waited)
-          if last != Some(waited) && lender.bring_back_tracked(waited, resident).await =>
-        {
-          last = Some(waited);
-        }
-        _ => break made,
-      }
+      reading.read();
+      let Some(waited) = away.filter(|waited| last != Some(*waited)) else {
+        break made;
+      };
+      let Some(brought) = lender.bring_back(waited).await else {
+        break made;
+      };
+      reading.hold(brought);
+      last = Some(waited);
     };
     *generation = Some(held);
     Ok(made)
   }
 
   /// A turn of an answer held for a let-go window its read met before its pack (A-864's readers; main 01a20182's r52):
-  /// the window brought back and tracked in `self.resident` so it is released when the fetch ends;
+  /// the window brought back and pinned until the next turn reads it;
   /// when the negotiation paused in place, resumes it without restarting; otherwise rebuilds the
   /// answer over the same generation passing over what it wrote ([`Answer::skip_written`]), counted
   /// [`READ_THROUGH_AGAIN`].
@@ -693,7 +712,7 @@ impl<L: StoreLender> Upload<L> {
       generation,
       admitted,
       admission,
-      resident,
+      reading,
       last_away,
       ..
     } = self;
@@ -704,12 +723,19 @@ impl<L: StoreLender> Upload<L> {
       made.give_up();
       return Ok(());
     };
-    if *last_away == Some(waited) || !lender.bring_back_tracked(waited, resident).await {
+    // The window brought back, pinned until the answer made again below (or next turn on resume) has read it.
+    let brought = if *last_away == Some(waited) {
+      None
+    } else {
+      lender.bring_back(waited).await
+    };
+    let Some(held_reading) = brought else {
       made.give_up();
       return Ok(());
-    }
+    };
     *last_away = Some(waited);
     if made.resume_away() {
+      reading.hold(held_reading);
       return Ok(());
     }
     let skip = made.written();

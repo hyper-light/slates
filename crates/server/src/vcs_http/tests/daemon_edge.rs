@@ -735,28 +735,29 @@ fn exchange(port: u16, certificate: &CertificateDer<'static>, request: &[u8]) ->
 }
 
 /// The status, `Content-Type` (empty where none is named) and body of the answer to `request`, sent whole on a new TLS
-/// connection to the edge on `port`.
+/// connection to the edge on `port`, its reads waiting as long as the daemon steps ([`tls_client`], main 01a20182's
+/// ruling (a) of 2026-11-25: a stock client waits as long as its server works).
 fn typed_exchange(
   port: u16,
   certificate: &CertificateDer<'static>,
   request: &[u8],
 ) -> (u16, String, Vec<u8>) {
-  typed_exchange_within(
-    port,
-    certificate,
-    request,
-    Duration::from_nanos(patience_ns()),
-  )
+  typed_exchange_over(tls_client(port, certificate), request)
 }
 
-/// [`typed_exchange`], waiting at most `patience` for each read of its answer.
+/// [`typed_exchange`], waiting at most `patience` for each read of its answer, however the daemon steps: for a test
+/// whose own bound is what it asks.
 fn typed_exchange_within(
   port: u16,
   certificate: &CertificateDer<'static>,
   request: &[u8],
   patience: Duration,
 ) -> (u16, String, Vec<u8>) {
-  let mut stream = tls_client_within(port, certificate, patience);
+  typed_exchange_over(tls_client_within(port, certificate, patience), request)
+}
+
+/// The status, `Content-Type` and body of the answer to `request`, sent whole over `stream`.
+fn typed_exchange_over(mut stream: impl Read + Write, request: &[u8]) -> (u16, String, Vec<u8>) {
   stream.write_all(request).expect("the request is sent");
   let mut head = Vec::new();
   while !head.ends_with(b"\r\n\r\n") {
@@ -2303,19 +2304,7 @@ fn a_mercurial_push_is_admitted_its_known_need_and_never_waits_for_its_own_keepi
   });
   let pushed = hg_unbundle((port, &certificate), &name, &bundle);
   let heads = hg_command((port, &certificate), &name, "heads");
-  let counted = |counter: &'static str| {
-    (0..daemon.shards().len())
-      .map(|partition| {
-        crate::daemon::observe_at(&daemon, partition, move |state| {
-          state.refusals.get(counter).copied().unwrap_or(0)
-        })
-      })
-      .sum::<u64>()
-  };
-  let (admitted, waited) = (
-    counted(crate::repository::hg_push::PUSH_NEED_ADMITTED),
-    counted(crate::repository::hg_push::INTAKE_ROOM_WAITS),
-  );
+  let (admitted, waited) = admitted_and_waited(&daemon);
   daemon.stop();
   assert_eq!(
     (pushed.0, pushed.1.as_str()),
@@ -2341,7 +2330,10 @@ const FRESH_CHANGESETS: usize = 500;
 /// a two-shard daemon over loopback TLS; create a Mercurial repository and, with no gap, push a line of
 /// [`FRESH_CHANGESETS`] changesets as stock hg posts it; then ask `heads`. Expect the push `200` in
 /// `application/mercurial-0.1` and `heads` the line's last changeset: a first push is taken whole, never told to push
-/// again.
+/// again; and taken at once, by count, not by a client's clock: its known need admitted at its begin
+/// (`vcs.hg.push_need_admitted` 1) and no step waiting for room (`vcs.hg.push_intake_room_waits` 0). Its client waits
+/// as long as the daemon steps (main 01a20182's ruling of 2026-11-28 10:49: at a fixed patience of its own, its read
+/// gave up at load 75 to 110, `WouldBlock`). Red with the begin admitting nothing: 0 admitted.
 #[test]
 fn a_fresh_repositorys_first_push_of_hundreds_of_changesets_is_taken_at_once() {
   let (identity, certificate) = identity();
@@ -2353,6 +2345,7 @@ fn a_fresh_repositorys_first_push_of_hundreds_of_changesets_is_taken_at_once() {
   create_empty_hg(&daemon, &name);
   let pushed = hg_unbundle((port, &certificate), &name, &bundle);
   let heads = hg_command((port, &certificate), &name, "heads");
+  let (admitted, waited) = admitted_and_waited(&daemon);
   daemon.stop();
   assert_eq!(
     (pushed.0, pushed.1.as_str()),
@@ -2367,6 +2360,29 @@ fn a_fresh_repositorys_first_push_of_hundreds_of_changesets_is_taken_at_once() {
     "{}",
     String::from_utf8_lossy(&pushed.2)
   );
+  assert_eq!(
+    (admitted, waited),
+    (1, 0),
+    "taken at once: its need admitted at its begin, no step waiting for room"
+  );
+}
+
+/// A Mercurial push's admission on every shard of `daemon`: the pushes admitted their known need at their begin
+/// (`hg_push::PUSH_NEED_ADMITTED`), and the steps that waited for room (`hg_push::INTAKE_ROOM_WAITS`).
+fn admitted_and_waited(daemon: &Daemon) -> (u64, u64) {
+  let counted = |counter: &'static str| {
+    (0..daemon.shards().len())
+      .map(|partition| {
+        crate::daemon::observe_at(daemon, partition, move |state| {
+          state.refusals.get(counter).copied().unwrap_or(0)
+        })
+      })
+      .sum::<u64>()
+  };
+  (
+    counted(crate::repository::hg_push::PUSH_NEED_ADMITTED),
+    counted(crate::repository::hg_push::INTAKE_ROOM_WAITS),
+  )
 }
 
 /// A-711 (found by use, 2026-11-20: stock hg 7.2's push of Mercurial's own repository, 57,036 changesets in an 84 MiB
@@ -2785,7 +2801,8 @@ fn hg_unbundle(
   name: &str,
   bundle: &[u8],
 ) -> (u16, String, Vec<u8>) {
-  hg_unbundle_within(edge, name, bundle, Duration::from_nanos(patience_ns()))
+  let (port, certificate) = edge;
+  typed_exchange(port, certificate, &unbundle_request(name, bundle))
 }
 
 /// [`hg_unbundle`], its client waiting at most `patience` for each read of the answer.
@@ -2796,6 +2813,11 @@ fn hg_unbundle_within(
   patience: Duration,
 ) -> (u16, String, Vec<u8>) {
   let (port, certificate) = edge;
+  typed_exchange_within(port, certificate, &unbundle_request(name, bundle), patience)
+}
+
+/// Stock hg's `unbundle` of `bundle` to `name`, as it posts it.
+fn unbundle_request(name: &str, bundle: &[u8]) -> Vec<u8> {
   let mut sent = format!(
     "POST /{name}?cmd=unbundle HTTP/1.1\r\nHost: localhost\r\n{}\r\n{HG_PUSH_FIELDS}\
      Content-Length: {}\r\n\r\n",
@@ -2804,7 +2826,7 @@ fn hg_unbundle_within(
   )
   .into_bytes();
   sent.extend_from_slice(bundle);
-  typed_exchange_within(port, certificate, &sent, patience)
+  sent
 }
 
 /// A bundle2 part's parameters: each its name and value.
@@ -4292,6 +4314,7 @@ fn room_needed(daemon: &Daemon, name: &str, fetch: &[u8]) -> (u64, u64) {
     let mut lender = crate::vcs_store::upload::ShardStores;
     let unbounded = u64::MAX >> 1;
     let mut admission = slates_git::Admission::new(unbounded);
+    let mut reading = crate::vcs_store::read_through::Reading::default();
     let mut answer = loop {
       let made = crate::state::with_state(|state| {
         crate::vcs_store::upload::lend_on(state, (id, Some(&owner())), |served, packs| {
@@ -4307,8 +4330,11 @@ fn room_needed(daemon: &Daemon, name: &str, fetch: &[u8]) -> (u64, u64) {
         .expect("lent")
       })
       .expect("on shard");
+      reading.read();
       if let Some(waited) = made.held_away() {
-        assert!(lender.bring_back(waited).await, "bring back let-go window");
+        let held = lender.bring_back(waited).await;
+        assert!(held.is_some(), "bring back let-go window");
+        reading.hold(held.unwrap_or_default());
         admission = slates_git::Admission::new(unbounded);
         continue;
       }
@@ -4332,8 +4358,11 @@ fn room_needed(daemon: &Daemon, name: &str, fetch: &[u8]) -> (u64, u64) {
         .expect("lent")
       })
       .expect("on shard");
+      reading.read();
       if let Some(waited) = answer.held_away() {
-        assert!(lender.bring_back(waited).await, "bring back let-go window");
+        let held = lender.bring_back(waited).await;
+        assert!(held.is_some(), "bring back let-go window");
+        reading.hold(held.unwrap_or_default());
         if !answer.resume_away() {
           let skip = answer.written();
           admission = slates_git::Admission::new(unbounded);

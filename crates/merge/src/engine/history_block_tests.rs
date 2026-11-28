@@ -697,6 +697,7 @@ fn run_staged(green: &mut Green, inc: &Increment, expected: &[Vec<u8>], abandon:
   if abandon {
     green.abandon_staging(progress);
     assert_eq!(green.retention_charge(), before);
+    balanced(green);
   } else {
     assert_eq!(green.publish(progress).map(|v| v.0), Some(inc.base + 1));
   }

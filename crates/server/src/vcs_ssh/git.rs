@@ -120,6 +120,9 @@ pub(crate) struct UploadCommand<L: StoreLender> {
   last_written_ns: u64,
   /// The windows its answer brought back and has not let go (A-864 piece 3).
   resident: crate::vcs_http::git::upload::Resident,
+  /// The window a paused negotiation brought back in `read_through_held`, pinned until the next
+  /// `write_answer` turn reads it (`vcs_store::read_through::Reading`).
+  reading: crate::vcs_store::read_through::Reading,
   /// The request its answer answers, kept to make it again (A-864's readers).
   request: Vec<u8>,
   /// The room its answer was made within.
@@ -159,6 +162,7 @@ impl<L: StoreLender> UploadCommand<L> {
       keepalive_ns,
       last_written_ns: slates_rt::futures::now_ns(),
       resident: crate::vcs_http::git::upload::Resident::new(),
+      reading: crate::vcs_store::read_through::Reading::default(),
       request: Vec::new(),
       admitted: 0,
       last_away: None,
@@ -175,28 +179,27 @@ impl<L: StoreLender> UploadCommand<L> {
   /// none brought back between ends the retries, the refusal answered.
   async fn serve(&mut self, asked: Option<&[u8]>) -> Result<(), Refused> {
     let mut last = None;
+    // The window the last bring-back put back, pinned until the answer made again has read it.
+    let mut reading = crate::vcs_store::read_through::Reading::default();
     loop {
       let away = match asked {
         None => self.serve_once(Asked::Advertise)?,
         Some(request) => self.serve_once(Asked::Request(request))?,
       };
-      match away {
-        Some(waited)
-          if last != Some(waited)
-            && self
-              .lender
-              .bring_back_tracked(waited, &mut self.resident)
-              .await =>
-        {
-          last = Some(waited)
-        }
-        _ => return Ok(()),
-      }
+      reading.read();
+      let Some(waited) = away.filter(|waited| last != Some(*waited)) else {
+        return Ok(());
+      };
+      let Some(held) = self.lender.bring_back(waited).await else {
+        return Ok(());
+      };
+      reading.hold(held);
+      last = Some(waited);
     }
   }
 
   /// A turn of an answer held for a let-go window its read met before its pack (A-864's readers): the window brought back
-  /// and tracked in `self.resident` so it is released when the fetch ends; resumed in place when paused in `choosing`,
+  /// and pinned until the next turn reads it; resumed in place when paused in `choosing`,
   /// otherwise rebuilt over the same generation passing over what it wrote (A-855's rule).
   async fn read_through_held(
     &mut self,
@@ -205,18 +208,19 @@ impl<L: StoreLender> UploadCommand<L> {
     let Some(made) = self.answer.as_mut() else {
       return Ok(());
     };
-    if self.last_away == Some(waited)
-      || self.generation.is_none()
-      || !self
-        .lender
-        .bring_back_tracked(waited, &mut self.resident)
-        .await
-    {
+    // The window brought back, pinned until the answer made again below (or next turn on resume) has read it.
+    let brought = if self.last_away == Some(waited) || self.generation.is_none() {
+      None
+    } else {
+      self.lender.bring_back(waited).await
+    };
+    let Some(held_reading) = brought else {
       made.give_up();
       return Ok(());
-    }
+    };
     self.last_away = Some(waited);
     if made.resume_away() {
+      self.reading.hold(held_reading);
       return Ok(());
     }
     let skip = made.written();
@@ -395,6 +399,7 @@ impl<L: StoreLender> UploadCommand<L> {
       last_written_ns,
       last_away,
       resident,
+      reading,
       ..
     } = self;
     let Some(made) = answer.as_mut() else {
@@ -410,6 +415,7 @@ impl<L: StoreLender> UploadCommand<L> {
       None => lender.lend_objects(*repository, step),
     }
     .ok_or_else(unheld)?;
+    reading.read();
     if let Some(held) = generation.as_ref() {
       lender.wrote(
         held,
@@ -510,6 +516,7 @@ impl<L: StoreLender> UploadCommand<L> {
 
 impl<L: StoreLender> Drop for UploadCommand<L> {
   fn drop(&mut self) {
+    self.reading.read();
     if !self.resident.is_empty() {
       self.lender.let_go_finished(
         self.repository,

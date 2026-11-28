@@ -2709,6 +2709,62 @@ pub(crate) fn text_brought_back(
   Some(())
 }
 
+/// Counter: a batch of a line's let-go texts that asked every let-go revision its trees name
+/// (`slates_hg::push::tree::BatchStop::Drained`; goal 93, main 01a20182's order of 2026-11-28 07:21: which bound held
+/// the real push's batches to one text). Format: a counter name in the status report.
+pub(crate) const TEXT_BATCH_DRAINED: &str = "vcs.hg.text_batch_drained";
+/// Counter: a batch the step's bytes stopped (`BatchStop::Step`). Format: a counter name.
+pub(crate) const TEXT_BATCH_STEP: &str = "vcs.hg.text_batch_step";
+/// Counter: a batch the room stopped, the lesser bound (`BatchStop::Room`). Format: a counter name.
+pub(crate) const TEXT_BATCH_ROOM: &str = "vcs.hg.text_batch_room";
+/// Counter: the bytes each batch was held to, summed (over the batches, its mean). Format: a counter name.
+pub(crate) const TEXT_BATCH_BOUND_BYTES: &str = "vcs.hg.text_batch_bound_bytes";
+/// Counted most: the let-go revisions a batch left unasked. Format: a counter name.
+pub(crate) const TEXT_BATCH_LEFT_MOST: &str = "vcs.hg.text_batch_left_most";
+/// Counter: a batch of more than one text whose texts' bytes, the waited revision's counted, passed its bound: expected
+/// none. Format: a counter name.
+pub(crate) const TEXT_BATCH_PAST_BOUND: &str = "vcs.hg.text_batch_past_bound";
+/// Counter: a revision a batch asked whose bytes were at hand already, asked again: expected none. Format: a counter
+/// name.
+pub(crate) const TEXT_BATCH_HELD_ASKED: &str = "vcs.hg.text_batch_held_asked";
+
+/// Counts a batch of a line's let-go texts as `batched` tells it ([`TEXT_BATCH_DRAINED`] and its kin): an owner's owed
+/// build's and a holder's replica build's alike.
+pub(crate) fn batch_noted(state: &mut ShardState, batched: slates_hg::push::tree::Batched) {
+  let stop = match batched.stop {
+    slates_hg::push::tree::BatchStop::Drained => TEXT_BATCH_DRAINED,
+    slates_hg::push::tree::BatchStop::Step => TEXT_BATCH_STEP,
+    slates_hg::push::tree::BatchStop::Room => TEXT_BATCH_ROOM,
+  };
+  state.count(stop, 1);
+  state.count(TEXT_BATCH_BOUND_BYTES, batched.bound);
+  state.count_max(TEXT_BATCH_LEFT_MOST, batched.left);
+  if batched.asked > 1 && batched.bytes > batched.bound {
+    state.count(TEXT_BATCH_PAST_BOUND, 1);
+  }
+  state.count(TEXT_BATCH_HELD_ASKED, batched.held);
+}
+
+/// `ask`'s texts, `answered` by the node's changeset store, brought back into repository `repository`'s content store
+/// ([`text_brought_back`]): how many; none where the store answered no text, or one would not come back. The one
+/// bring-back of a batch of a line's let-go texts (`slates_hg::push::held::FilesAsk`; goal 93, main 01a20182's rulings
+/// of 2026-11-28 03:47 and 04:44), an owner's owed build's and a holder's replica build's alike.
+pub(crate) fn files_brought_back(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  (ask, answered): (slates_hg::push::held::FilesAsk, bool),
+) -> Option<u64> {
+  let given = answered
+    .then(|| ask.taken())
+    .filter(|given| !given.is_empty())?;
+  let mut brought = 0_u64;
+  for text in given {
+    text_brought_back(state, (repository, None), text)?;
+    brought = brought.saturating_add(1);
+  }
+  Some(brought)
+}
+
 /// Counter: a file revision's text brought back whole from the node's changeset store by its (path, node), its windows
 /// let go once its segment landed (goal 93 item 2b(b): a home reading a landed revision). Format: a counter name in the
 /// status report.
@@ -3992,35 +4048,13 @@ async fn record_segment_bytes(
   let Ok(mut writer) = intake.record_writer(segment, room) else {
     return unlanded();
   };
-  loop {
-    match crate::state::with_state(|state| record_turn(state, intake, &mut writer, costs))?? {
-      Ok(true) => slates_rt::futures::yield_now().await,
-      Ok(false) => break,
-      Err(_) => return unlanded(),
-    }
+  if !record_paced(intake, &mut writer, costs).await? {
+    return unlanded();
   }
   match writer.finish() {
     Some(written) => Some(Ok(written)),
     None => unlanded(),
   }
-}
-
-/// Homes every section of `held` in the region at `f + 1` for `run`, releasing `held` on refusal.
-async fn home_held_segment(
-  run: &mut super::hg_run::Run,
-  held: &super::hg_run::HeldSegment,
-) -> Option<Result<(), PushOutcome>> {
-  for (_, (identity, len)) in held.sections() {
-    let source = crate::vcs_store::homes::HomeSource::Held(identity, len);
-    let (homed, _) = super::hg_run::homed_for(run, source).await?;
-    if let Err(refused) = homed {
-      crate::state::with_state(|state| held.given_back(state, false))?;
-      return Some(Err(PushOutcome::refused(&abort(
-        unhomed_words(&refused).to_vec(),
-      ))));
-    }
-  }
-  Some(Ok(()))
 }
 
 /// Chunks `segment`'s payload into stock revlog chunks, records its revision chunk lengths into
@@ -4040,14 +4074,7 @@ async fn chunk_and_hold_segment(
   let Some(chunks) = chunked_paced((&segment.texts, slice), costs).await? else {
     return unlanded();
   };
-  // Each kept revision's chunk length as the segment made it, for the fork's sizing at the push's landing (goal 93,
-  // cut 2): never compressed again to size.
-  match slates_hg::push::sized::chunked(&segment.texts, &chunks.1) {
-    Ok(lengths) => sized.extend(lengths),
-    Err(_) => {
-      crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
-    }
-  }
+  sized_noted(sized, segment, &chunks.1)?;
   let held = crate::state::with_state(|state| {
     super::hg_run::segment_held(state, repository, segment, (written, chunks))
   })?;
@@ -4088,21 +4115,86 @@ async fn home_and_land_segment(
   held: super::hg_run::HeldSegment,
   counted: &mut slates_hg::push::pins::Counted,
 ) -> Option<Result<(), PushOutcome>> {
-  if let Err(outcome) = home_held_segment(run, &held).await? {
-    return Some(Err(outcome));
+  if let Err(refused) = sections_homed(run, &held).await? {
+    return Some(Err(refused));
   }
   let ok = held.landed().await.is_ok();
-  let kept = crate::state::with_state(|state| {
-    held.given_back(state, ok);
-    if ok {
-      super::hg_run::count_landed(state, held.section_bytes());
-    }
-    landed_segment(state, (run, segment), (held.entry(), ok), Some(counted))
-  })?;
+  let kept =
+    crate::state::with_state(|state| landed_noted(state, (&held, ok), (run, segment), counted))?;
   match kept {
     Ok(kept) => segment_let_go(run, segment, kept).await.map(Ok),
     Err(outcome) => Some(Err(outcome)),
   }
+}
+
+/// Each kept revision's chunk length as `segment` made it (`places`, each revision's range in its chunks), noted in
+/// `sized` for the fork's sizing at the push's landing (goal 93, cut 2): never compressed again to size. Lengths that
+/// cannot be read are counted ([`vcs_store::hg_sized::SIZED_REFUSED`]) and note none; none where the shard's state went
+/// away.
+fn sized_noted(
+  sized: &mut Vec<slates_hg::push::sized::Landed>,
+  segment: &PushSegment,
+  places: &[core::ops::Range<u64>],
+) -> Option<()> {
+  match slates_hg::push::sized::chunked(&segment.texts, places) {
+    Ok(lengths) => sized.extend(lengths),
+    Err(_) => {
+      crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
+    }
+  }
+  Some(())
+}
+
+/// `held` given back after its landing (`ok`, whether it landed), its sections' bytes counted where it landed, and the
+/// segment noted in `run` ([`landed_segment`]): the bytes the segment kept, or the push's refusal.
+fn landed_noted(
+  state: &mut ShardState,
+  (held, ok): (&super::hg_run::HeldSegment, bool),
+  (run, segment): (&mut super::hg_run::Run, &PushSegment),
+  counted: &mut slates_hg::push::pins::Counted,
+) -> Result<u64, PushOutcome> {
+  held.given_back(state, ok);
+  if ok {
+    super::hg_run::count_landed(state, held.section_bytes());
+  }
+  landed_segment(state, (run, segment), (held.entry(), ok), Some(counted))
+}
+
+/// `writer`'s record of a segment written a turn's steps at a time, a yield between turns (the slice rule: a whole
+/// segment's record in one step ran 316 ms on the big Studio, r499). False where a step was refused; none where the
+/// shard's state went away.
+async fn record_paced(
+  intake: &slates_hg::push::intake::Intake,
+  writer: &mut slates_hg::import::record::Writer,
+  costs: &mut vcs_store::TurnCosts,
+) -> Option<bool> {
+  loop {
+    match crate::state::with_state(|state| record_turn(state, intake, writer, costs))?? {
+      Ok(true) => slates_rt::futures::yield_now().await,
+      Ok(false) => return Some(true),
+      Err(_) => return Some(false),
+    }
+  }
+}
+
+/// Each of `held`'s sections homed in the region at `f + 1` for the push's attempt
+/// ([`hg_run::homed_for`](super::hg_run::homed_for)), in turn. Where one falls short, `held` is given back and the push
+/// refused with the homing's words; none where the shard's state went away.
+async fn sections_homed(
+  run: &mut super::hg_run::Run,
+  held: &super::hg_run::HeldSegment,
+) -> Option<Result<(), PushOutcome>> {
+  for (_, (identity, len)) in held.sections() {
+    let source = crate::vcs_store::homes::HomeSource::Held(identity, len);
+    let (homed, _) = super::hg_run::homed_for(run, source).await?;
+    if let Err(refused) = homed {
+      crate::state::with_state(|state| held.given_back(state, false))?;
+      return Some(Err(PushOutcome::refused(&abort(
+        unhomed_words(&refused).to_vec(),
+      ))));
+    }
+  }
+  Some(Ok(()))
 }
 
 /// `segment` of `taking` landed on the node's store as a changeset at its repository's next sequence, noted in `run`

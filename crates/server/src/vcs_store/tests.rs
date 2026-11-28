@@ -1567,7 +1567,7 @@ pub(crate) async fn appended_awaited(
     let appended = crate::repository::push::push_sealed(
       state,
       (&owner(), repository),
-      changes,
+      (changes, None),
       EntryParts::default(),
       (&mut *sealed, moves),
     );
@@ -1627,7 +1627,7 @@ pub(crate) async fn push_unsettled_awaited(
     crate::repository::push::push_sealed(
       state,
       (&owner(), repository),
-      changes,
+      (changes, None),
       EntryParts::default(),
       (&mut sealed, &moves),
     )
@@ -2720,6 +2720,37 @@ fn t_goal93_a_small_landed_packs_let_go_holds_the_same_rules_whatever_its_slices
   assert_let_go_sliced(&let_go_of_a_pack_of(3));
 }
 
+/// Main 01a20182's flake of 2026-11-28 10:49 (its whole server suite at load 75 to 110, and w-git's focused run at 30
+/// to 53: "a slice ended before its quantum with windows left", five windows of about 10 µs ending at about 68 µs
+/// against a 500 µs quantum). The slicer ends a slice at its quantum or once it has freed its byte budget (half the
+/// quantum at the measured memcpy rate, main's 57k of 2026-11-27 19:00); the tests judged the quantum alone, and a
+/// loaded machine measures a slower rate, so the budget ended its slices first: the tests' premise, not the slicer. Do:
+/// let go a landed pack of [`BUDGET_PACK_WINDOWS`] windows as the 131-window test does, each slice's budget brought
+/// down to at most one window's bytes (`let_go_of_a_pack_within`). Expect: the let-go's rules held, each slice judged
+/// by both its ends; and the slices before the last each ended with its budget spent. Red with the quantum-alone
+/// assertion: "a slice ended before its quantum with windows left".
+#[test]
+fn t_goal93_a_let_go_slice_ends_at_its_byte_budget_as_at_its_quantum() {
+  let seen = let_go_of_a_pack_within(BUDGET_PACK_WINDOWS, true);
+  assert_let_go_sliced(&seen);
+  let trace = &seen.1;
+  let spent = |slice: &&super::SliceTrace| {
+    slice
+      .freed
+      .last()
+      .is_some_and(|freed| *freed >= slice.budget)
+  };
+  let before_the_last = &trace[1..trace.len() - 1];
+  assert!(
+    !before_the_last.is_empty() && before_the_last.iter().all(|slice| spent(&slice)),
+    "each slice before the last ended with its budget spent: {trace:?}"
+  );
+}
+
+/// Shape: the windows of [`t_goal93_a_let_go_slice_ends_at_its_byte_budget_as_at_its_quantum`]'s pack: a window a
+/// slice, several slices.
+const BUDGET_PACK_WINDOWS: usize = 12;
+
 /// The landed let-go's flip, t_c1's rule under a pin (main 01a20182's ruling of 2026-11-27 17:55: a pin delays a
 /// replay's let-go again at the image's number, never renumbers it). Do: put a landed window in a git repository's
 /// content store and let it go as a landed pack's is, at a number; bring it back, as a warm restart's replay reads it
@@ -2804,6 +2835,14 @@ type LetGoSeen = (
 /// then the repository gone idle (`git_encode::give_back_idle`, as a push's end runs it) and the shard's let-go queue
 /// turned a slice at a time (`let_go_turn`) to its end, each slice's own record kept (`SliceTrace`).
 fn let_go_of_a_pack_of(windows: usize) -> LetGoSeen {
+  let_go_of_a_pack_within(windows, false)
+}
+
+/// [`let_go_of_a_pack_of`], each slice's byte budget (`DaemonConfig::copy_slice_bytes`) brought down, where
+/// `budget_below_a_window` asks, to at most one window's bytes and more than half of them, so a slice's budget is spent
+/// by its first window whatever its quantum: the shard's measured memcpy rate taken from one byte a second and doubled
+/// past a window's budget, then halved once, as a loaded machine measures a slower rate.
+fn let_go_of_a_pack_within(windows: usize, budget_below_a_window: bool) -> LetGoSeen {
   use super::{
     LANDED_LET_GO_BYTES, LANDED_PINNED, LET_GO_PAST_QUANTUM, LET_GO_SLICES, LET_GO_TRACE,
   };
@@ -2812,6 +2851,14 @@ fn let_go_of_a_pack_of(windows: usize) -> LetGoSeen {
       .vcs_stores
       .content()
       .map_or(1 << 18, ContentStore::window);
+    if budget_below_a_window {
+      let window_bytes = u64::try_from(window).unwrap();
+      state.config.memcpy_bytes_per_second = 1;
+      while state.config.copy_slice_bytes() <= window_bytes {
+        state.config.memcpy_bytes_per_second *= 2;
+      }
+      state.config.memcpy_bytes_per_second /= 2;
+    }
     let bytes: Vec<u8> = (0..windows * window)
       .map(|at| u8::try_from((at / 7) % 251).unwrap())
       .collect();
@@ -2856,12 +2903,13 @@ fn let_go_of_a_pack_of(windows: usize) -> LetGoSeen {
   })
 }
 
-/// The let-go's rules (goal 93 item 2b; module docs of `vcs_store`'s let-go), judged by each slice's own record, never a
-/// count of slices this machine's speed decides: nothing let go in the step that owed it; the listing a slice of its own
-/// (no window) and at least one slice after it; every slice recorded and each judged past the quantum counted; within a
-/// slice, each window after the first taken only where the slice's elapsed and its longest window so far still fit its
-/// quantum; every slice but the last ended only because its next window would not have fit; the slices' windows the
-/// pack's, each once; and the whole pack let go.
+/// The let-go's rules (goal 93 item 2b; module docs of `vcs_store`'s let-go), judged by each slice's own record, never
+/// a count of slices this machine's speed decides: nothing let go in the step that owed it; the listing a slice of its
+/// own (no window) and at least one slice after it; every slice recorded and each judged past the quantum counted;
+/// within a slice, each window after the first taken only where the slice's elapsed and its longest window so far still
+/// fit its quantum and what it freed was still under its byte budget; every slice but the last ended only because its
+/// next window would not have fit, or its budget was spent; the slices' windows the pack's, each once; and the whole
+/// pack let go.
 fn assert_let_go_sliced(seen: &LetGoSeen) {
   let (in_the_step, trace, (counted, past), (freed, pinned, len), whole_after, windows) = seen;
   let taken: usize = trace.iter().map(|slice| slice.windows.len()).sum();
@@ -2901,17 +2949,17 @@ fn assert_slices_fit_their_quantum(trace: &[super::SliceTrace]) {
     let mut longest = 0;
     for (index, (begun, ended)) in slice.windows.iter().enumerate() {
       longest = longest.max(ended - begun);
-      let fits = ended + longest <= slice.quantum_ns;
+      let fits = ended + longest <= slice.quantum_ns && slice.freed[index] < slice.budget;
       let last_of_slice = index + 1 == slice.windows.len();
       if !last_of_slice {
         assert!(
           fits,
-          "a window taken past the quantum by the slice's own measure: {slice:?}"
+          "a window taken past the quantum or the bytes by the slice's own measure: {slice:?}"
         );
       } else if at + 1 < letting.len() {
         assert!(
           !fits,
-          "a slice ended before its quantum with windows left: {slice:?}"
+          "a slice ended before its quantum and its bytes with windows left: {slice:?}"
         );
       }
     }

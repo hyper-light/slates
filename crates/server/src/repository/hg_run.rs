@@ -451,7 +451,7 @@ pub(crate) fn let_go_windows(
 
 /// One slice of a landed segment's file texts let go (`hg_push::segment_let_go`): `contents` a revision at a time
 /// until a copy slice of bytes is let go (`DaemonConfig::copy_slice_bytes`) or half the step quantum is spent, a
-/// revision at least, counted by [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the revisions taken.
+/// revision at least, counted in [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the revisions taken.
 pub(crate) fn let_go_landed_slice(
   state: &mut ShardState,
   contents: &[FileContents],

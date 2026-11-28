@@ -16934,8 +16934,13 @@ identity when read.
 > reader pins and one a home holds here stay; a window no store here claims goes at the next division. A reader that
 > reads once holds what it brought back until it has read it: a named read's pin, and a home's read as one task over
 > its object's windows pinned (main's ruling of 2026-11-25: a let-go between a home's bring-back and its read refused
-> it); a git reader reads again after a let-go and brings the window back again. Write paths let go what they brought
-> back at their own ends (w-git's `read_through::BroughtBack`), not through this cache.
+> it). Since 2026-11-28 (main's ruling of 07:38, git/git v2.0.0's clone thrash) a git reader does too: its bring-back
+> pins the window before it is counted here and the reader holds the pin through its next turn
+> (`read_through::Reading`; a fetch's look-ahead until its cursor passes, `Resident`); before, it held nothing, and a
+> let-go between its bring-back and its read sent it back for the window without end (a grant and spare under one
+> window, or another reader warming every other window meanwhile). A window brought back is stamped the store's newest
+> read (`ContentStore::bring_back`), so the coldest-first order takes it last once its pin drops. Write paths let go
+> what they brought back at their own ends (w-git's `read_through::BroughtBack`), not through this cache.
 
 **Giant repositories** (pieces 5, 6). Load never moves ownership (§4.10). The owner keeps the repository's register (its
 refs and the ordered landing, §4.17.1 intake rule 4), its indexes' tails and fences and its hot set; everything else
@@ -58454,6 +58459,59 @@ Applied in the same change to: part e's entry (its "Owed" closed), GAPS (A-247's
     staged overwrites hold every chunk's holds, as a multiset, to the serial twin's (slots are allocated in each one's
     order). With the published chunk repointed at once, each red: "a layered stage given up left the history or a
     chunk's holds changed" (one call); "a reader saw the stage's content history at unit 9" (over turns).
+  - **Unit A, staging the only commit path** (main's rulings of 05:15, 05:16 and 07:41). Every commit and every
+    recorded version's apply runs a stage, driven within one call where its caller runs in one: the engine's public
+    calls keep their shapes (`commit_judged`, a submit, a preview, `begin_committing` and `committing_step`,
+    `apply_recorded`, `begin_applying` and `apply_step`), each running a stage inside (`engine::staging::Work`: a
+    judged verdict's commit or a recorded version's apply; `Committing` and `Applying` name the stage). The in-place
+    commit and apply step bodies are deleted, with the layered re-anchor's immediate repoint: a layered re-anchor's
+    repoint is always the stage's, applied at its publish. A caller that drops a stage before its end gives it up first
+    (`Green::abandon_staging`): an apply refused for want of a lent text (`apply_recorded`, the server's
+    `apply_recorded_lent`, a replay's `replay_chain_entry`, an import's landing slice), and an import batch retired or
+    dropped with a commit under way in its scratch member, whose stage's forks would otherwise hold nodes in the
+    lineage's arenas past the member. Red first (`engine::applying_tests`, the recovery comparison): a replica replaying
+    a serial green's recorded versions, the last's apply a unit a step, reads as before the apply to a reader between
+    every two steps and after a refusal at any step, and made again from the whole chain reads as the serial green; on
+    the tree before Unit A, red: "a reader saw the replay's apply". Its cost, the one path's forks and copies driven in
+    one call, is main's to measure on the release push rounds.
+  - **Unit B, B1: git judges its updates ahead of its landing** (main's rulings of 05:15, W1, and 10:14). Git takes the
+    prepared-updates seam Mercurial's landing already uses (`repository::push::PreparedCreates`), one path for both: a
+    push's decision keeps its updates judged ahead (`git_push::JudgedAhead`), and once a command's work is built and
+    every other turn before its verdict is ready (its admission, the chains' room, the policy's reads), a ready turn of
+    its own judges the update at its green's head (`ServerJudge::ahead_turn`, `PreparedCreates::judge_update_ahead`:
+    the retention secured and the work judged, as `judge_updates_some` judges each of a Mercurial push's) and hands the
+    step back. The verdict and the landing take the next step; `push_sealed` hands the landing the judged updates, which
+    takes each while its green is still at the head it was judged at and judges again only one whose green moved
+    (`repository.push.update_misses`, the stale prepared update's rule). An update is judged ahead once, whatever its
+    verdict; what no landing took is given back with the decision, at its end, a refused step or a drop. Red first
+    (`git_push::tests::a752_b1_a_git_update_is_judged_ahead_of_its_landing_step`, an update without `atomic` and one
+    with it over a flat 64-file head): no landing step judging a work itself (`landing_step_works_most` 0), two slices
+    judged ahead, no miss; red before: (1, 0, 0). Next (B3, then B2 with B4): the judged update staged over the ready
+    turns, a standing stage owned by its green and given up to any other writer through one abandon function.
+  - **Unit B, B3: a standing stage, owned by its green** (main's rulings of 05:15, W3, 10:14 and 12:53). A stage
+    stepped over its owner's turns on a green other writers reach stands on the green (`Green::begin_standing`, begun
+    and stood in one call; `standing_step`, `take_standing` by its `StageTicket`). Every writer gives it up before it
+    writes, through one abandon function (`Green::give_up_standing`), counted by writer (`StageWriter`, `GivenUp`;
+    `Lineage::stages_given_up_at_retire` for a retirement, whose green's count goes with it). The writers, classed by
+    what each touches (the forked maps, the stage's scalars, what it leaves on the green: its marks, its appends above
+    the head, its last changes and identity marks aside, its version): every stage begun (`begin_stage`: a commit or an
+    apply, so `commit_judged`, the submits, `commit_judgment`, `materialize`, `land_stack`, `apply_recorded`,
+    `begin_applying`), `defer` (it claims the version after the head), the folds that write (`fold_begin`,
+    `fold_some` under way, `fold_history_before_every_path`), and `Lineage::retire` (the forks hold the lineage's
+    nodes). Readers, which never give one up: the identity fold (published dirt into the published-only identity
+    state), the judges, `make_step`, a rebase and a restatement, a branch (a count on each published map), a lend, the held texts,
+    a signature recorded, the rejected cache. A stage's counts publish as what it counted since it began over what is
+    published then (`staging::Counts`): `mapped_files_made`, a `Cell` a reader's rebase (`Green::rebase`) moves
+    through `&self`, would otherwise lose what readers counted between its turns; `identities_taken_at_change`, the
+    other `Cell`, only a commit moves; every counter is so, and the totals of what the green holds (history and change
+    index bytes, the chunk counters) swap in whole, since only writers move them. Red first (`engine::standing_tests`;
+    `push::tests::a_deferral_gives_a_standing_stage_up`;
+    `branch::tests::a_retirement_gives_a_standing_stage_up_and_every_hold_back`): a commit, an apply or a fold between
+    a stage's turns gives it up, counted once, no bytes standing, every read and the retention charge as its serial
+    twin's; a deferral and a retirement likewise, the lineage holding no node after; a reader's identity fold before
+    every turn leaves it standing, its publish as the twin's; a reader's rebase before every turn has its files counted
+    after the publish as the twin counts them, a stage that counts nothing too (`node_moves_units`, the units a
+    commit's node moves were taken in, counts a stage's steps, so a stepped stage and a whole commit differ by design). Each shown red with its guard removed.
 - **Owed, named.** Units still one object's size: a blob read and laid whole, a tree's bytes copied once, the green's
   hard links, a copy's tree; the change build's end (the map's and trees' apply, O(the change)). Part 3: the entry apply in turns: the verdict
   (`Green::compute`, pure, A-658) made resumable and run in the ready turns, taken at the append by `judge_computed`;

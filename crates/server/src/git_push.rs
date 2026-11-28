@@ -126,7 +126,8 @@ use slates_vcs::Work;
 
 use crate::git_protect::{StoreBrings, declined, right_of};
 use crate::repository::push::{
-  AppendRefused, BranchChange, ChangeRefusal, ChangeRefused, EntryParts, StoreMove, push_sealed,
+  AppendRefused, BranchChange, ChangeRefusal, ChangeRefused, EntryParts, PreparedCreates,
+  StoreMove, push_sealed,
 };
 use crate::state::ShardState;
 use crate::vcs_policy::{Asked, Brings, Compiled, Name, PushRefusal, Right, admit, admit_right};
@@ -334,9 +335,6 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   /// ([`ReceivePack::refused_report`]), since the request itself moves on through the answer. None under side-band,
   /// whose refusal is band 3's words alone.
   refusal_names: Option<Vec<Vec<u8>>>,
-  /// Let-go pack windows brought back for this push's reads, pinned until the push ends so
-  /// concurrent fetches cannot evict them mid-push.
-  resident: crate::vcs_http::git::upload::Resident,
   /// Unpacked-but-unnamed objects buffered on the owner shard until the batch reaches the derived
   /// scatter target or the pack ends.
   pending_batch: slates_git::unpack::DeferredBatch,
@@ -349,6 +347,9 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   /// ([`ReceivePack::take_waited`]; B1's second cause under load, main's lines of agents/w-git-b1-debug: on the
   /// repository's one slot, a derivation's turn cleared the note before the push's driver looked).
   waits: slates_git::away::Waits,
+  /// The window its driver brought back for its next step ([`ReceivePack::bring_back_waited`]), pinned until that step
+  /// has read it (`vcs_store::read_through::Reading`): let go as the step after it is taken.
+  reading: core::cell::Cell<crate::vcs_store::read_through::Reading>,
   /// The buffer its intake's queue copies a call's objects into, kept from call to call so no object makes a buffer of
   /// its own (`slates_git::unpack::Queued`; main 01a20182's ruling of 2026-11-28 01:23): at most one call's objects'
   /// room, which their holds charge while queued.
@@ -454,6 +455,8 @@ struct DecidingPush {
   making_room: Option<Vec<DbVolumeId>>,
   /// The green owing its push that the command under way waits at the door for (P2, [`ServerJudge::door`]).
   door: Option<DbVolumeId>,
+  /// Its updates judged ahead of their landings ([`JudgedAhead`]).
+  ahead: JudgedAhead,
   /// The push's names homed in the region before its record names them (A-724 piece 8c, [`Homing`]).
   homing: Homing,
   /// The push's hooks, `post-receive` due once it is decided; none where no hook runs.
@@ -648,37 +651,19 @@ impl<P> ReceivePack<P> {
   }
 
   /// The let-go window the push's last step met, taken: what its driver brings back before the next step
-  /// (`vcs_store::upload::brought_back_own`). None where the step met none.
+  /// (`vcs_store::upload::brought_back_own`). None where the step met none. The window held for that step's read, if
+  /// any, is let go: the step has run.
   pub(crate) fn take_waited(&self) -> Option<slates_git::store::packed::Waited> {
+    drop(self.reading.take());
     self.waits.take()
   }
 
-  /// Brings back and pins the let-go window the push's last turn met (from its own [`Self::waits`]
-  /// slot first, then any repository-level wait), so concurrent fetches cannot evict it before the
-  /// push's next turn.
-  pub(crate) async fn bring_back_waited(&mut self) {
-    if let Some(waited) = self.waits.take() {
-      let _ = crate::vcs_store::upload::brought_back_own_into(waited, &mut self.resident).await;
-      return;
-    }
-    if !crate::vcs_store::upload::brought_back_waited_into(self.repository, &mut self.resident)
-      .await
-    {
-      return;
-    }
-    // `brought_back_waited_into` drains a stopped background encoding before `Repository::waiting`;
-    // if an encoding consumed the first call while this push's own let-go window is still noted on
-    // the repository, drain it now so the next turn finds its window resident and pinned.
-    if let Some(Some(_waited)) = crate::state::with_state(|state| {
-      state
-        .vcs_stores
-        .git_ref(self.repository)
-        .and_then(|(_, store)| store.repository.peek_waiting())
-    }) {
-      let _brought_back =
-        crate::vcs_store::upload::brought_back_waited_into(self.repository, &mut self.resident)
-          .await;
-    }
+  /// Brings back the let-go window the push's last step met ([`ReceivePack::take_waited`]), held for its next step's
+  /// read (`vcs_store::read_through::Reading`), as its driver does between steps.
+  pub(crate) async fn bring_back_waited(&self) {
+    let waited = self.take_waited();
+    let held = crate::vcs_store::upload::brought_back_own(waited).await;
+    self.reading.set(held.unwrap_or_default());
   }
 
   /// Whether the client asked its answer multiplexed (`side-band-64k`), once its request is read: kept after the session
@@ -752,11 +737,11 @@ impl<P> ReceivePack<P> {
       quarantine: GitPush::begin(&state.vcs_stores, repository),
       unadmitted: None,
       refusal_names: None,
-      resident: crate::vcs_http::git::upload::Resident::new(),
       pending_batch: slates_git::unpack::DeferredBatch::default(),
       in_flight: None,
       deferred_error: None,
       waits: slates_git::away::Waits::default(),
+      reading: core::cell::Cell::default(),
       queue_bytes: Vec::new(),
       #[cfg(unix)]
       presenter,
@@ -1584,6 +1569,7 @@ impl<P> ReceivePack<P> {
       policy_away: None,
       making_room: None,
       door: None,
+      ahead: JudgedAhead::new(),
       homing: Homing::Due,
       #[cfg(unix)]
       then: None,
@@ -1617,6 +1603,7 @@ impl<P> ReceivePack<P> {
         policy_away,
         making_room,
         door,
+        ahead,
         ..
       } = &mut decision;
       let mut judge = ServerJudge {
@@ -1634,16 +1621,24 @@ impl<P> ReceivePack<P> {
         policy_away,
         making_room,
         door,
+        ahead,
         waits: &self.waits,
       };
-      deciding
-        .step(None, &mut judge, &mut self.admission)
-        .map_err(PushFailed::Exchange)?
+      deciding.step(None, &mut judge, &mut self.admission)
+    };
+    let done = match done {
+      Ok(done) => done,
+      Err(refused) => {
+        // What it judged ahead holds retention on its greens: given back with the decision.
+        decision.ahead.give_back(state);
+        return Err(PushFailed::Exchange(refused));
+      }
     };
     if !done {
       self.answer = AnswerState::Deciding(Box::new(decision));
       return Ok(None);
     }
+    decision.ahead.give_back(state);
     decision.sealed.abandon(state);
     #[cfg(unix)]
     let then = decision.then;
@@ -1731,7 +1726,7 @@ impl<P> ReceivePack<P> {
 
   /// Whether the edge must step out after `answer_step` to bring back a let-go window or run a
   /// homing/landing carry task off the shard.
-  fn needs_edge_io(&self, state: &ShardState) -> bool {
+  fn needs_edge_io(&self) -> bool {
     let homing_asked = matches!(
       &self.answer,
       AnswerState::Deciding(decision)
@@ -1740,12 +1735,7 @@ impl<P> ReceivePack<P> {
           Homing::Asked(..) | Homing::PackAsked(..) | Homing::LandAsked(..)
         )
     );
-    homing_asked
-      || self.waits.peek().is_some()
-      || state
-        .vcs_stores
-        .git_ref(self.repository)
-        .is_some_and(|(_, store)| store.repository.peek_waiting().is_some())
+    homing_asked || self.waits.peek().is_some()
   }
 
   /// What a decision asks the edge to carry off the shard's step ([`Homing`], [`Carry`]), once: the edge awaits
@@ -1942,7 +1932,7 @@ impl<P: crate::git_hooks::PresentView> ReceivePack<P> {
       }
       let now = slates_rt::futures::now_ns();
       if out.len() > before_out
-        || self.needs_edge_io(state)
+        || self.needs_edge_io()
         || silent_until.is_some_and(|until| now >= until)
         || now.saturating_sub(began) >= ceiling
       {
@@ -2081,7 +2071,7 @@ impl<P> ReceivePack<P> {
       }
       let now = slates_rt::futures::now_ns();
       if out.len() > before_out
-        || self.needs_edge_io(state)
+        || self.needs_edge_io()
         || silent_until.is_some_and(|until| now >= until)
         || now.saturating_sub(began) >= ceiling
       {
@@ -2175,6 +2165,7 @@ impl<P> Drop for ReceivePack<P> {
         Some(Held::Sealed(Box::new((
           decision.sealed,
           decision.restaging,
+          decision.ahead,
         ))))
       }
       #[cfg(unix)]
@@ -2189,10 +2180,11 @@ impl<P> Drop for ReceivePack<P> {
       let given = crate::state::with_state(|state| match held {
         Held::Sealing(sealing) => sealing.abandon(state),
         Held::Sealed(held) => {
-          let (sealed, restaging) = *held;
+          let (sealed, restaging, ahead) = *held;
           if let Some(staging) = restaging {
             SealedPush::abandon_staging(state, staging);
           }
+          ahead.give_back(state);
           sealed.abandon(state);
         }
       });
@@ -2203,20 +2195,11 @@ impl<P> Drop for ReceivePack<P> {
         );
       }
     }
-    // Goal 93 item 2b: unpin any let-go pack windows this push brought back before letting go
-    // the repository's owed/resident packs. While sibling pushes, fetches, or encoding are active
-    // on the same repository, only drop our read pins so concurrent peers do not immediately
-    // re-read and re-hash the same windows from disk; the last active work lets them all go.
+    // Goal 93 item 2b: drop any read pin held across steps before letting go the repository's
+    // owed/resident packs when the push ends.
+    drop(self.reading.take());
     let repository = self.repository;
-    let resident = &mut self.resident;
     let _ = crate::state::with_state(|state| {
-      if !resident.is_empty() {
-        if crate::vcs_store::other_works_live(state, repository, 1, 0) {
-          resident.clear();
-        } else {
-          crate::vcs_store::upload::let_go_behind(state, resident, None);
-        }
-      }
       crate::vcs_store::let_go_owed_as_push_ends(state, repository);
       // The versions it left unknown derived behind it, so the first fetch after it finds them known (main 01a20182,
       // 2026-11-25).
@@ -2229,8 +2212,37 @@ impl<P> Drop for ReceivePack<P> {
 enum Held {
   /// Its seal under way (boxed, as each of them: the two differ by hundreds of bytes).
   Sealing(Box<SealingPush>),
-  /// Its sealed push, its commands being decided, and its stage being made again (A-722 part 4e).
-  Sealed(Box<(SealedPush, Option<slates_git::store::Staging>)>),
+  /// Its sealed push, its commands being decided, its stage being made again (A-722 part 4e), and its updates judged
+  /// ahead (A-752 part 3c Unit B).
+  Sealed(Box<(SealedPush, Option<slates_git::store::Staging>, JudgedAhead)>),
+}
+
+/// A git push's updates judged ahead of their landings (A-752 part 3c Unit B, B1; main's ruling of 2026-11-28 05:15,
+/// W1): in a ready turn of its own once its work is built, each update's verdict is judged at its green's head through
+/// the prepared-updates seam Mercurial's landing uses ([`PreparedCreates::judge_update_ahead`]), so the landing's step
+/// takes it rather than judging the work itself, and judges again only one whose green moved since
+/// (`repository.push.update_misses`). Held until its landing takes it, or given back with the decision.
+struct JudgedAhead {
+  /// The updates judged and not yet taken.
+  updates: PreparedCreates,
+  /// The update last judged ahead, its green and work: judged once, whatever its verdict, so a refused one goes on to
+  /// its verdict rather than being judged every turn.
+  tried: Option<(DbVolumeId, [u8; 32])>,
+}
+
+impl JudgedAhead {
+  /// None judged.
+  fn new() -> JudgedAhead {
+    JudgedAhead {
+      updates: PreparedCreates::updates_only(),
+      tried: None,
+    }
+  }
+
+  /// Gives back every update judged and not taken (its retention trued up).
+  fn give_back(self, state: &mut ShardState) {
+    self.updates.give_back(state);
+  }
 }
 
 /// `repository`'s record on this shard's partition.
@@ -2947,6 +2959,8 @@ struct ServerJudge<'j> {
   making_room: &'j mut Option<Vec<DbVolumeId>>,
   /// The green owing its push that the command under way waits at the door for (P2).
   door: &'j mut Option<DbVolumeId>,
+  /// The push's updates judged ahead of their landings ([`JudgedAhead`]).
+  ahead: &'j mut JudgedAhead,
   /// The push's own slot for the let-go window its readers meet ([`ReceivePack::take_waited`]).
   waits: &'j slates_git::away::Waits,
 }
@@ -3039,6 +3053,7 @@ impl Judge for ServerJudge<'_> {
     ) && self.build_turn(command, pushed, began)
       && self.room_turn()
       && self.policy_ready(command)
+      && self.ahead_turn(command)
   }
 
   fn ready_to_append(&mut self) -> bool {
@@ -3184,6 +3199,33 @@ impl ServerJudge<'_> {
       crate::merge_service::Doubling::Now,
     );
     false
+  }
+
+  /// A turn judging `command`'s update ahead of its landing ([`JudgedAhead`]), once its work is built and every other
+  /// turn before its verdict is ready: whether the command is ready for its verdict. The turn that judges it hands the
+  /// step back, so the verdict and the landing take the next step whole; a command with no built work, or whose update
+  /// was judged already, is ready at once.
+  fn ahead_turn(&mut self, command: &Command) -> bool {
+    let Some(green) = bound(self.state, self.record.id, &command.name) else {
+      return true;
+    };
+    let Some(work) = self
+      .preparing
+      .as_mut()
+      .and_then(|prepared| prepared.built_mut(command))
+    else {
+      return true;
+    };
+    let tried = Some((green, work.id));
+    if self.ahead.tried == tried || self.ahead.updates.judged_ahead(green, &work.id) {
+      return true;
+    }
+    self.ahead.tried = tried;
+    let repository = self.record.id;
+    !self
+      .ahead
+      .updates
+      .judge_update_ahead(self.state, repository, (green, work))
   }
 
   /// The policy's verdict on `command` (module docs, "Answering", item 3): A-644's store answers how the change moves
@@ -3458,7 +3500,7 @@ impl ServerJudge<'_> {
     push_sealed(
       &mut *self.state,
       who,
-      changes,
+      (changes, Some(&mut self.ahead.updates)),
       EntryParts::default(),
       (&mut *self.push, &moves),
     )

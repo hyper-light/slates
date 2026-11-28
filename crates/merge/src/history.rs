@@ -170,7 +170,7 @@ fn rebuild_nodes_bound(runs: usize, ops: usize) -> usize {
 }
 
 /// Derived: upper bound on metadata bytes (`BytePlaces` + `PieceTrees`) added by one `tree_step`
-/// or `overlay_inplace_tree` of `ops` content ops on a `Repr::Tree` value with at most `runs` runs.
+/// of `ops` content ops on a `Repr::Tree` value with at most `runs` runs.
 fn tree_step_metadata_bound(runs: usize, ops: usize) -> usize {
   if ops == 0 {
     return 0;
@@ -434,6 +434,9 @@ pub(crate) struct Chunks {
   free_trees: Vec<usize>,
   /// Running byte charge of all live `PathTree::places` indexes.
   tree_places_bytes: usize,
+  /// Running byte charge of all live `PieceTrees` nodes (`TREE_NODE_BYTES` per live node), swapped
+  /// in [`ChunkCounters`] so published readers between staging steps never see staged node allocations.
+  tree_nodes_bytes: usize,
 }
 
 impl Chunks {
@@ -456,9 +459,7 @@ impl Chunks {
 
   /// Bytes charged for all live piece-tree nodes and `BytePlaces` indexes.
   fn tree_bytes(&self) -> usize {
-    self
-      .tree_places_bytes
-      .saturating_add(self.piece_trees.live().saturating_mul(TREE_NODE_BYTES))
+    self.tree_places_bytes.saturating_add(self.tree_nodes_bytes)
   }
 
   /// The bytes the live chunks hold, owned or named, plus layer entries and piece-tree indexes.
@@ -471,16 +472,12 @@ impl Chunks {
 
   /// Exchanges this table's byte counters with `counters` (A-752 part 3c U9): a stage's in place for its step, the
   /// published back after it. Twice is none.
-  ///
-  /// `piece_trees.live()` is intentionally not swapped: staged commits (`repoints.is_some()`) never
-  /// invoke `promote_and_step` or `tree_step` (`try_layered_reanchor` / `overlay_latest`), so
-  /// `self.piece_trees.live()` — and thus `counters.tree_nodes_bytes` — is invariant across every
-  /// staging step and publication.
   pub(crate) fn swap_counters(&mut self, counters: &mut ChunkCounters) {
     std::mem::swap(&mut self.bytes, &mut counters.bytes);
     std::mem::swap(&mut self.named, &mut counters.named);
     std::mem::swap(&mut self.entries, &mut counters.entries);
     std::mem::swap(&mut self.tree_places_bytes, &mut counters.tree_places_bytes);
+    std::mem::swap(&mut self.tree_nodes_bytes, &mut counters.tree_nodes_bytes);
   }
 
   /// This table's byte counters, copied: where a stage's begin.
@@ -490,7 +487,7 @@ impl Chunks {
       named: self.named,
       entries: self.entries,
       tree_places_bytes: self.tree_places_bytes,
-      tree_nodes_bytes: self.piece_trees.live().saturating_mul(TREE_NODE_BYTES),
+      tree_nodes_bytes: self.tree_nodes_bytes,
     }
   }
 
@@ -531,6 +528,7 @@ impl Chunks {
     }
     self.released_tree_lists(reaped);
     self.tree_places_bytes = 0;
+    self.tree_nodes_bytes = 0;
     self.entries = 0;
     self.bytes = 0;
     self.named = 0;
@@ -708,13 +706,16 @@ impl Chunks {
     }
   }
 
-  /// Upper bound when `latest` is already `Repr::Tree`: covers `tree_step`, `overlay_inplace_tree`,
-  /// and whole-replace fallback (e.g. staged commits).
+  /// Upper bound when `latest` is already `Repr::Tree`: covers `tree_step` and whole-replace fallback.
   fn tree_superseded_bytes(&self, tree: PathTreeHandle, latest_len: usize, ops: usize) -> usize {
+    let live_nodes = self
+      .tree_nodes_bytes
+      .checked_div(TREE_NODE_BYTES)
+      .unwrap_or(0);
     let runs = self
       .path_tree(tree)
       .map_or(0, |path_tree| path_tree.latest_runs)
-      .min(self.piece_trees.live());
+      .min(live_nodes);
     latest_len.saturating_add(tree_step_metadata_bound(runs, ops))
   }
 
@@ -836,6 +837,37 @@ impl Chunks {
       .saturating_add(tree_step_metadata_bound(1, ops))
   }
 
+  /// Adjusts [`Chunks::tree_nodes_bytes`] by the exact delta in `piece_trees.live()`.
+  fn adjust_tree_nodes_bytes(&mut self, live_before: usize, live_after: usize) {
+    if live_after >= live_before {
+      let added = live_after
+        .saturating_sub(live_before)
+        .saturating_mul(TREE_NODE_BYTES);
+      self.tree_nodes_bytes = self.tree_nodes_bytes.saturating_add(added);
+    } else {
+      let freed = live_before
+        .saturating_sub(live_after)
+        .saturating_mul(TREE_NODE_BYTES);
+      self.tree_nodes_bytes = self.tree_nodes_bytes.saturating_sub(freed);
+    }
+  }
+
+  /// Allocates a refcounted generational handle holding an empty placeholder [`Version`] (0 nodes),
+  /// populated at publish via [`Chunks::fill_tree_version`].
+  fn alloc_empty_tree_version(&mut self) -> TreeVersionHandle {
+    self.alloc_tree_version(PieceTrees::empty())
+  }
+
+  /// Builds a [`Version`] from `runs`, charges its node delta into [`Chunks::tree_nodes_bytes`],
+  /// and returns a refcounted generational handle.
+  fn alloc_tree_version_of_runs(&mut self, runs: &[Run]) -> Option<TreeVersionHandle> {
+    let live_before = self.piece_trees.live();
+    let made = self.piece_trees.of_runs(runs).ok()?;
+    let live_after = self.piece_trees.live();
+    self.adjust_tree_nodes_bytes(live_before, live_after);
+    Some(self.alloc_tree_version(made))
+  }
+
   /// Allocates a refcounted generational handle for `version` (starting with 1 holder).
   fn alloc_tree_version(&mut self, version: Version) -> TreeVersionHandle {
     if let Some(id) = self.free_tree_versions.pop()
@@ -899,25 +931,43 @@ impl Chunks {
         slot.generation = next_gen;
         self.free_tree_versions.push(handle.slot);
       }
+      let live_before = self.piece_trees.live();
       self.piece_trees.release(version);
+      let live_after = self.piece_trees.live();
+      self.adjust_tree_nodes_bytes(live_before, live_after);
     }
   }
 
-  /// Rebuilds a new [`Version`] from `tree_versions[handle]` via `parts` and returns its new handle.
-  fn rebuild_tree_version(
+  /// Rebuilds a [`Version`] from `prev` via `parts` and installs it in place inside `target`'s
+  /// reserved slot, updating [`Chunks::tree_nodes_bytes`] by the exact node delta.
+  fn fill_tree_version(
     &mut self,
-    handle: TreeVersionHandle,
+    prev: TreeVersionHandle,
+    target: TreeVersionHandle,
     parts: &[Part],
-  ) -> Option<TreeVersionHandle> {
+  ) -> Option<()> {
+    let live_before = self.piece_trees.live();
     let made = {
-      let slot = self.tree_versions.get(handle.slot)?;
-      if slot.generation != handle.generation {
+      let prev_slot = self.tree_versions.get(prev.slot)?;
+      if prev_slot.generation != prev.generation {
         return None;
       }
-      let (prev, _) = slot.live.as_ref()?;
-      self.piece_trees.rebuild(prev, parts).ok()?
+      let (prev_ver, _) = prev_slot.live.as_ref()?;
+      self.piece_trees.rebuild(prev_ver, parts).ok()?
     };
-    Some(self.alloc_tree_version(made))
+    let target_slot = self.tree_versions.get_mut(target.slot);
+    let installed = target_slot
+      .filter(|slot| slot.generation == target.generation)
+      .and_then(|slot| slot.live.as_mut());
+    let Some((existing, _)) = installed else {
+      self.piece_trees.release(made);
+      return None;
+    };
+    let previous = std::mem::replace(existing, made);
+    self.piece_trees.release(previous);
+    let live_after = self.piece_trees.live();
+    self.adjust_tree_nodes_bytes(live_before, live_after);
+    Some(())
   }
 
   /// Resolves a byte range `[from, from + len)` of a `Repr::Tree` version into concrete `Piece`s.
@@ -1581,50 +1631,6 @@ impl Value {
     }
   }
 
-  /// Whether this value is a current anchor naming `block` ready for [`overlay_inplace`] (both `Repr::Pieces`
-  /// and `Repr::Tree`).
-  pub(crate) fn is_current_anchor(&self, chunks: &Chunks, block: Block) -> bool {
-    match &self.repr {
-      Repr::Pieces(pieces) => {
-        let [piece] = pieces.as_slice() else {
-          return false;
-        };
-        if piece.epoch != CURRENT || piece.at != 0 || piece.len != self.len {
-          return false;
-        }
-        let matches_block = matches!(
-          chunks.slots.get(piece.chunk),
-          Some(Some((Source::Block { block: named, len }, _)))
-            if *named == block && *len == self.len
-        );
-        if !matches_block {
-          return false;
-        }
-        let next = chunks
-          .layers
-          .get(&piece.chunk)
-          .map_or(0, |layers| layers.next);
-        next < CURRENT.saturating_sub(1)
-      }
-      Repr::Tree { tree, .. } => {
-        let Some((own_anchor, own_len)) = self.own else {
-          return false;
-        };
-        let Some(path_tree) = chunks.path_tree(*tree) else {
-          return false;
-        };
-        if path_tree.anchor != own_anchor || own_len != self.len {
-          return false;
-        }
-        matches!(
-          chunks.slots.get(path_tree.anchor),
-          Some(Some((Source::Block { block: named, len }, _)))
-            if *named == block && *len == self.len
-        )
-      }
-    }
-  }
-
   /// `bytes` as one new chunk the history owns, taken without a copy (none for no bytes): a value whose pieces outweigh
   /// its bytes, stored whole ([`reanchor`]).
   fn owned(chunks: &mut Chunks, bytes: Vec<u8>) -> Value {
@@ -2216,83 +2222,179 @@ impl Value {
   }
 }
 
-/// A layered re-anchor's repoint held to its stage's publish (A-752 part 3c Unit A, main 01a20182's ruling L2 of
-/// 2026-11-28 05:16): the anchor chunk, its new block and length, the layer the re-anchor made on it and that layer's
-/// start offsets. Until the publish the anchor names its old block, so every published value naming it reads as before
-/// (the new layer gives the bytes the old block holds); [`apply_repoint`] names the new block at the publish, and
-/// [`drop_repoint`] takes the layer back at a refusal.
+/// A layered or piece-tree re-anchor's repoint held to its stage's publish (A-752 part 3c Unit A,
+/// main 01a20182's ruling L2 of 2026-11-28 05:16; A-818 piece 2b).
+///
+/// Until publish, every published value keeps reading its old anchor block and unmodified
+/// `PathTree`; [`apply_repoint`] commits the mutation at publish, and [`drop_repoint`] rolls it
+/// back on refusal.
 #[derive(Debug)]
-pub(crate) struct Repoint {
-  anchor: usize,
-  block: Block,
-  len: usize,
-  number: u32,
-  starts: Vec<usize>,
+pub(crate) struct Repoint(RepointKind);
+
+/// Internal state of a deferred [`Repoint`].
+#[derive(Debug)]
+enum RepointKind {
+  /// A layered overwrite (`overlay`): swaps `anchor` to `block` at publish, or removes layer
+  /// `number` at `starts` and releases `block` on refusal.
+  Layer {
+    anchor: usize,
+    block: Block,
+    len: usize,
+    number: u32,
+    starts: Vec<usize>,
+  },
+  /// A piece-tree step (`tree_step` or `promote_and_step`): applies `parts` to `tree.places` using
+  /// `old_block`, fills `new_version` from `prev_version`, optionally swaps `tree.anchor` to
+  /// `swap_anchor`, and releases temporary block holds.
+  TreeStep {
+    tree: PathTreeHandle,
+    prev_version: TreeVersionHandle,
+    new_version: TreeVersionHandle,
+    swap_anchor: Option<(Block, usize)>,
+    old_block: Block,
+    seq: u64,
+    parts: Vec<Part>,
+  },
 }
 
-/// Names `repoint`'s new block on its anchor and lets the old one go: a staged layered re-anchor published.
-pub(crate) fn apply_repoint(chunks: &mut Chunks, blocks: &mut Blocks, repoint: Repoint) {
-  if let Some(Some((source, _))) = chunks.slots.get_mut(repoint.anchor) {
-    let previous = std::mem::replace(
-      source,
-      Source::Block {
-        block: repoint.block,
-        len: repoint.len,
-      },
-    );
-    previous.let_go(blocks);
+/// Swaps `tree`'s anchor chunk to `Source::Block { block: new_block, len: new_len }`, updating
+/// `chunks.bytes`/`chunks.named` and letting go the replaced block (or releasing `new_block` if
+/// the tree or slot is gone).
+fn swap_tree_anchor(
+  chunks: &mut Chunks,
+  blocks: &mut Blocks,
+  tree: PathTreeHandle,
+  (new_block, new_len): (Block, usize),
+) {
+  let Some(anchor) = chunks.path_tree(tree).map(|path_tree| path_tree.anchor) else {
+    blocks.release(new_block);
+    return;
+  };
+  let Some(Some((source, _))) = chunks.slots.get_mut(anchor) else {
+    blocks.release(new_block);
+    return;
+  };
+  let old_len = source.len();
+  let previous = std::mem::replace(
+    source,
+    Source::Block {
+      block: new_block,
+      len: new_len,
+    },
+  );
+  chunks.bytes = chunks.bytes.saturating_sub(old_len).saturating_add(new_len);
+  chunks.named = chunks.named.saturating_sub(old_len).saturating_add(new_len);
+  previous.let_go(blocks);
+}
+
+/// Commits a deferred `RepointKind::TreeStep` at stage publish.
+fn apply_tree_repoint(
+  chunks: &mut Chunks,
+  blocks: &mut Blocks,
+  (tree, prev_version, new_version): (PathTreeHandle, TreeVersionHandle, TreeVersionHandle),
+  (swap_anchor, old_block, seq, parts): (Option<(Block, usize)>, Block, u64, Vec<Part>),
+) {
+  if let Some(before) = blocks.bytes(old_block)
+    && let Some(made_parts) = apply_places_change_staged(chunks, tree, seq, before, &parts)
+  {
+    let _ = chunks.fill_tree_version(prev_version, new_version, &made_parts);
   }
+  if let Some(swap) = swap_anchor {
+    swap_tree_anchor(chunks, blocks, tree, swap);
+  }
+  blocks.release(old_block);
 }
 
-/// Takes `repoint`'s layer off its anchor and lets its new block go: a staged layered re-anchor refused. The anchor
-/// names its old block still; the layer's chunk is released once a range, as each range retained it.
-pub(crate) fn drop_repoint(chunks: &mut Chunks, blocks: &mut Blocks, repoint: Repoint) {
-  let mut gone = Vec::new();
-  if let Some(layers) = chunks.layers.get_mut(&repoint.anchor) {
-    layers.by_number.remove(&repoint.number);
-    for start in &repoint.starts {
-      if let Some(layer) = layers.by_start.remove(&(*start, repoint.number)) {
-        gone.push(layer.chunk);
+/// Commits `repoint` at stage publish: swaps a layered anchor's block or applies a deferred
+/// piece-tree step and releases temporary block holds.
+pub(crate) fn apply_repoint(chunks: &mut Chunks, blocks: &mut Blocks, repoint: Repoint) {
+  match repoint.0 {
+    RepointKind::Layer {
+      anchor, block, len, ..
+    } => {
+      if let Some(Some((source, _))) = chunks.slots.get_mut(anchor) {
+        let previous = std::mem::replace(source, Source::Block { block, len });
+        previous.let_go(blocks);
+      } else {
+        blocks.release(block);
       }
     }
+    RepointKind::TreeStep {
+      tree,
+      prev_version,
+      new_version,
+      swap_anchor,
+      old_block,
+      seq,
+      parts,
+    } => apply_tree_repoint(
+      chunks,
+      blocks,
+      (tree, prev_version, new_version),
+      (swap_anchor, old_block, seq, parts),
+    ),
   }
-  for chunk in gone {
-    chunks.entries = chunks.entries.saturating_sub(LAYER_BYTES);
-    chunks.release(chunk, blocks);
-  }
-  blocks.release(repoint.block);
 }
 
-/// Tries the layered / piece-tree fast paths before falling back to a full piece-list re-anchor.
-///
-/// Under a staged commit (`repoints.is_some()`), only layered [`overlay`] runs (holding its anchor
-/// repoint to the publish, A-752 part 3c Unit A, ruling L2); `PathTree`/`PieceTrees` mutations are
-/// skipped so published trees remain untouched until publish and roll back cleanly on refusal.
+/// Rolls back `repoint` on stage refusal: removes a layered repoint's layer entries and releases
+/// its block, or releases a deferred piece-tree step's temporary block holds (its forked
+/// `Repr::Tree` values have already been dropped by `release_forks`).
+pub(crate) fn drop_repoint(chunks: &mut Chunks, blocks: &mut Blocks, repoint: Repoint) {
+  match repoint.0 {
+    RepointKind::Layer {
+      anchor,
+      block,
+      number,
+      starts,
+      ..
+    } => {
+      let mut gone = Vec::new();
+      if let Some(layers) = chunks.layers.get_mut(&anchor) {
+        layers.by_number.remove(&number);
+        for start in &starts {
+          if let Some(layer) = layers.by_start.remove(&(*start, number)) {
+            gone.push(layer.chunk);
+          }
+        }
+      }
+      for chunk in gone {
+        chunks.entries = chunks.entries.saturating_sub(LAYER_BYTES);
+        chunks.release(chunk, blocks);
+      }
+      blocks.release(block);
+    }
+    RepointKind::TreeStep {
+      swap_anchor,
+      old_block,
+      ..
+    } => {
+      if let Some((new_block, _)) = swap_anchor {
+        blocks.release(new_block);
+      }
+      blocks.release(old_block);
+    }
+  }
+}
+
+/// Tries the staging-safe layered / piece-tree fast paths before falling back to a full
+/// piece-list re-anchor (A-752 part 3c Unit A, ruling L2; A-818 piece 2b).
 fn try_layered_reanchor(
   values: &mut [&mut Value],
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
-  repoints: Option<&mut Vec<Repoint>>,
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
   if !layered_allowed() {
     return None;
   }
-  let staged = repoints.is_some();
   if matches!(values.last().map(|v| &v.repr), Some(Repr::Tree { .. })) {
-    if staged {
-      return None;
-    }
     return values
       .last_mut()
-      .and_then(|latest| tree_step(latest, chunks, blocks, (block, ops)));
+      .and_then(|latest| tree_step(latest, chunks, blocks, (block, ops), repoints));
   }
-  overlay(values, chunks, blocks, (block, ops), repoints).or_else(|| {
-    if staged {
-      return None;
-    }
-    promote_and_step(values, chunks, blocks, (block, ops))
-  })
+  overlay(values, chunks, blocks, (block, ops), repoints)
+    .or_else(|| promote_and_step(values, chunks, blocks, (block, ops), repoints))
 }
 
 /// Re-anchors a path's history on its new block as a change lands (A-793; module docs, "Anchored on the newest
@@ -2308,10 +2410,10 @@ pub(crate) fn reanchor(
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
-  repoints: Option<&mut Vec<Repoint>>,
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
-  // `repoints`: where a stage holds a layered re-anchor's repoint to its publish, so the published values naming the
-  // anchor read as before until then (A-752 part 3c Unit A, ruling L2); none, the anchor is repointed now.
+  // `repoints`: where the stage holds layered and piece-tree repoints to its publish, so every
+  // published value reads as before until then (A-752 part 3c Unit A, ruling L2; A-818 piece 2b).
   if let Some(fast) = try_layered_reanchor(&mut values, chunks, blocks, (block, ops), repoints) {
     return Some(fast);
   }
@@ -2382,140 +2484,14 @@ thread_local! {
   pub(crate) static FULL_REANCHOR_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether a change may take the layered path ([`overlay`] / [`overlay_inplace`]): always, but in a test that asks
-/// for the full re-anchor.
+/// Whether a change may take the layered / piece-tree fast path ([`overlay`] / [`tree_step`] /
+/// [`promote_and_step`]): always, except in a test that asks for the full re-anchor.
 pub(crate) fn layered_allowed() -> bool {
   #[cfg(test)]
   if FULL_REANCHOR_ONLY.with(std::cell::Cell::get) {
     return false;
   }
   true
-}
-
-/// Whether `ops` (which must be strictly non-overlapping, ascending, length-preserving overwrites
-/// within `before.len()`, matching `apply_over` byte for byte) have every added byte present in
-/// `post_state` and actually change at least one byte of `before`: O(edit_size), never scanning the
-/// untouched body of the file.
-pub(crate) fn overwritten_differs(
-  before: &[u8],
-  ops: &[Op],
-  post_state: crate::named::Post<'_>,
-) -> Option<bool> {
-  let len = before.len();
-  let mut ops_iter = ops.iter().peekable();
-  let mut differs = false;
-  let mut prev_end = 0usize;
-  let mut has_any = false;
-  while let Some(op) = ops_iter.next() {
-    let write_op = if replaced_here(op, ops_iter.peek().copied()) {
-      ops_iter.next()?
-    } else if op.kind == OpKind::Overwrite {
-      op
-    } else {
-      return None;
-    };
-    let start = usize::try_from(write_op.at).ok()?;
-    let op_len = usize::try_from(write_op.len).ok()?;
-    let end = start.checked_add(op_len)?;
-    if end > len {
-      return None;
-    }
-    if has_any && start < prev_end {
-      return None;
-    }
-    prev_end = end;
-    has_any = true;
-    if op_len == 0 {
-      continue;
-    }
-    let span = post_state.span(write_op.src, write_op.len);
-    if span.len() != op_len {
-      return None;
-    }
-    if before.get(start..end)? != &*span {
-      differs = true;
-    }
-  }
-  has_any.then_some(differs)
-}
-
-/// Copies the pre-edit bytes covered by `ranges` out of `before` into one packed buffer plus each range's start offset.
-fn copy_overwritten_ranges(
-  before: &[u8],
-  ranges: &[(usize, usize)],
-) -> Option<(Vec<u8>, Vec<usize>)> {
-  let copied_cap: usize = ranges
-    .iter()
-    .map(|(start, end)| end.saturating_sub(*start))
-    .sum();
-  let mut owned = Vec::with_capacity(copied_cap);
-  let mut places = Vec::with_capacity(ranges.len());
-  for (start, end) in ranges {
-    places.push(owned.len());
-    owned.extend_from_slice(before.get(*start..*end)?);
-  }
-  Some((owned, places))
-}
-
-/// Applies validated pure length-preserving overwrite ops from `post_state` directly into `buf`.
-fn patch_block_in_place(
-  buf: &mut [u8],
-  ops: &[Op],
-  post_state: crate::named::Post<'_>,
-) -> Option<()> {
-  let mut ops_iter = ops.iter().peekable();
-  while let Some(op) = ops_iter.next() {
-    let write_op = if replaced_here(op, ops_iter.peek().copied()) {
-      ops_iter.next()?
-    } else if op.kind == OpKind::Overwrite {
-      op
-    } else {
-      return None;
-    };
-    let start = usize::try_from(write_op.at).ok()?;
-    let op_len = usize::try_from(write_op.len).ok()?;
-    if op_len == 0 {
-      continue;
-    }
-    let end = start.checked_add(op_len)?;
-    let span = post_state.span(write_op.src, write_op.len);
-    if span.len() != op_len {
-      return None;
-    }
-    buf.get_mut(start..end)?.copy_from_slice(&span);
-  }
-  Some(())
-}
-
-/// Registers the owned pre-edit slice chunk `held` as layer `number` on `anchor` for `ranges`.
-fn record_inplace_layers(
-  chunks: &mut Chunks,
-  (anchor, held, number): (usize, usize, u32),
-  ranges: &[(usize, usize)],
-  places: Vec<usize>,
-) {
-  for ((start, end), place) in ranges.iter().zip(places) {
-    chunks.retain(held);
-    chunks.entries = chunks.entries.saturating_add(LAYER_BYTES);
-    let layers = chunks.layers.entry(anchor).or_default();
-    let layer_len = end.saturating_sub(*start);
-    layers.by_start.insert(
-      (*start, number),
-      Layer {
-        len: layer_len,
-        chunk: held,
-        at: place,
-      },
-    );
-    layers.by_number.entry(number).or_default().push(*start);
-    layers.longest = layers.longest.max(layer_len);
-    let at_start = layers.start_longest.entry(*start).or_default();
-    *at_start = (*at_start).max(layer_len);
-  }
-  let layers = chunks.layers.entry(anchor).or_default();
-  layers.next = number.saturating_add(1);
-  let count = layers.epochs.entry(number).or_default();
-  *count = count.saturating_add(1);
 }
 
 /// Builds `PieceTrees` / `BytePlaces` parts from `ops` over `before` -> `after`, checking
@@ -2610,51 +2586,32 @@ fn append_added_part(parts: &mut Vec<Part>, len: u64, out: &mut usize) -> Option
   Some(())
 }
 
-/// Builds `Part`s covering `0..len` for disjoint sorted pure-overwrite `ranges`.
-fn overwrite_ranges_to_parts(ranges: &[(usize, usize)], len: usize) -> Option<Vec<Part>> {
-  let mut parts = Vec::with_capacity(ranges.len().saturating_mul(2).saturating_add(1));
-  let mut cursor = 0usize;
-  for &(start, end) in ranges {
-    if start > cursor {
-      parts.push(Part::Kept {
-        from: u64::try_from(cursor).ok()?,
-        len: u64::try_from(start.saturating_sub(cursor)).ok()?,
-      });
-    }
-    let width = end.saturating_sub(start);
-    if width > 0 {
-      parts.push(Part::Added(Run {
-        source: IDENTITIES,
-        at: u64::try_from(start).ok()?,
-        len: u64::try_from(width).ok()?,
-      }));
-    }
-    cursor = end;
-  }
-  if cursor < len {
-    parts.push(Part::Kept {
-      from: u64::try_from(cursor).ok()?,
-      len: u64::try_from(len.saturating_sub(cursor)).ok()?,
-    });
-  }
-  Some(parts)
+/// Bytes of `before` (length `before_len`) not kept by `parts`.
+fn removed_bytes(before_len: usize, parts: &[Part]) -> usize {
+  let kept: usize = parts
+    .iter()
+    .filter_map(|part| match part {
+      Part::Kept { len, .. } => usize::try_from(*len).ok(),
+      Part::Added(_) => None,
+    })
+    .fold(0usize, usize::saturating_add);
+  before_len.saturating_sub(kept)
 }
 
-/// Runs `BytePlaces::change` on `path_tree`, packing all removed slices of `before` into a single
-/// owned chunk in `chunks` (with exact retain counts matching `stored.chunks`), and updates
-/// `chunks.tree_places_bytes`.
-fn apply_places_change(
+/// Runs `BytePlaces::change` at `seq` on `path_tree` during stage publish, packing all removed
+/// slices of `before` into one owned chunk and updating `chunks.tree_places_bytes`, `next_seq`,
+/// and `latest_runs` (`live_seqs[seq]` was already registered when the stage queued the step).
+fn apply_places_change_staged(
   chunks: &mut Chunks,
   tree: PathTreeHandle,
+  seq: u64,
   before: &[u8],
   parts: &[Part],
-) -> Option<(u64, Vec<Part>, usize)> {
+) -> Option<Vec<Part>> {
   let mut path_tree = chunks.take_path_tree(tree)?;
-  let seq = path_tree.next_seq;
   let places_before = path_tree.places.bytes();
   let mut owned = Vec::new();
   let mut held_chunk: Option<usize> = None;
-  let mut failed = false;
   let made = path_tree.places.change(seq, parts, &mut |from, len| {
     let start = usize::try_from(from).map_err(|_| crate::piece_tree::Refusal::OutOfRange)?;
     let width = usize::try_from(len).map_err(|_| crate::piece_tree::Refusal::OutOfRange)?;
@@ -2692,62 +2649,73 @@ fn apply_places_change(
   if let Ok(ref made_parts) = made {
     path_tree.next_seq = seq.saturating_add(1);
     path_tree.latest_runs = path_tree.latest_runs.saturating_add(made_parts.len());
-    let count = path_tree.live_seqs.entry(seq).or_default();
-    *count = count.saturating_add(1);
-  } else {
-    failed = true;
   }
   chunks.put_path_tree(tree, path_tree);
-  if failed {
-    return None;
-  }
-  Some((seq, made.ok()?, copied))
+  made.ok()
 }
 
-/// Applies ANY change (overwrite, replace, insert, delete, truncate, extend) to a `Repr::Tree`
-/// latest value in O(parts × log n), walking `values == 1` regardless of history length (A-818 piece 2b).
+/// Stages ANY change (overwrite, replace, insert, delete, truncate, extend) on a `Repr::Tree`
+/// latest value in O(parts) without mutating published `PathTree::places` or `anchor`; the
+/// deferred [`Repoint::TreeStep`] applies in O(parts × log n) at publish and rolls back cleanly on
+/// refusal, walking `values == 1` regardless of history length (A-818 piece 2b; A-752 part 3c).
 fn tree_step(
   latest: &mut Value,
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
-  let Repr::Tree { tree, .. } = &latest.repr else {
+  let Repr::Tree {
+    tree,
+    version: prev_version,
+    ..
+  } = &latest.repr
+  else {
     return None;
   };
-  let tree = *tree;
-  let anchor = chunks.path_tree(tree)?.anchor;
-  let (old, old_len) = match chunks.slots.get(anchor) {
+  let (tree, prev_version) = (*tree, *prev_version);
+  if repoints
+    .iter()
+    .any(|r| matches!(r.0, RepointKind::TreeStep { tree: t, .. } if t == tree))
+  {
+    return None;
+  }
+  let (anchor, seq, places_len) = {
+    let path_tree = chunks.path_tree(tree)?;
+    (
+      path_tree.anchor,
+      path_tree.next_seq,
+      path_tree.places.len().ok()?,
+    )
+  };
+  let (old_block, old_len) = match chunks.slots.get(anchor) {
     Some(Some((Source::Block { block: old, len }, _))) => (*old, *len),
     _ => return None,
   };
-  if old_len != latest.len || old == block {
+  if old_len != latest.len || old_block == block || places_len != u64::try_from(old_len).ok()? {
     return None;
   }
-  let before = blocks.bytes(old)?;
+  let before = blocks.bytes(old_block)?;
   let after = blocks.bytes(block)?;
   let new_len = after.len();
   let parts = ops_to_parts(ops, before, after)?;
-  let (seq, made_parts, copied) = apply_places_change(chunks, tree, before, &parts)?;
-  let prev_version = match &latest.repr {
-    Repr::Tree { version, .. } => *version,
-    Repr::Pieces(_) => return None,
-  };
-  let new_version = chunks.rebuild_tree_version(prev_version, &made_parts)?;
-  // Swap `anchor` to the new block and update `chunks.bytes`/`chunks.named` atomically.
-  blocks.hold(block);
-  if let Some(Some((source, _))) = chunks.slots.get_mut(anchor) {
-    let previous = std::mem::replace(
-      source,
-      Source::Block {
-        block,
-        len: new_len,
-      },
-    );
-    chunks.bytes = chunks.bytes.saturating_sub(old_len).saturating_add(new_len);
-    chunks.named = chunks.named.saturating_sub(old_len).saturating_add(new_len);
-    previous.let_go(blocks);
+  let bytes_cut = removed_bytes(old_len, &parts);
+  let new_version = chunks.alloc_empty_tree_version();
+  if let Some(path_tree) = chunks.path_tree_mut(tree) {
+    let count = path_tree.live_seqs.entry(seq).or_default();
+    *count = count.saturating_add(1);
   }
+  blocks.hold(old_block);
+  blocks.hold(block);
+  repoints.push(Repoint(RepointKind::TreeStep {
+    tree,
+    prev_version,
+    new_version,
+    swap_anchor: Some((block, new_len)),
+    old_block,
+    seq,
+    parts,
+  }));
   Some(Reanchored {
     value: Value {
       repr: Repr::Tree {
@@ -2762,39 +2730,20 @@ fn tree_step(
     lists: (0, 0),
     latest_list: (0, 0),
     blocks_cut: 1,
-    bytes_cut: copied,
+    bytes_cut,
     values: 1,
     layered: false,
   })
 }
 
-/// Whether `values` holds every reference to `old_anchor` and has reached [`PROMOTE_MIN_VALUES`]
-/// values sharing that anchor (derived break-even where `PathTree` pays for itself over
-/// `Repr::Pieces`, keeping short histories on `Repr::Pieces` identically to staged commits).
-fn anchor_ready_for_promotion(
-  values: &[&mut Value],
-  old_anchor: usize,
-  anchor_refs: usize,
-) -> bool {
-  let refs_in_values: usize = values
-    .iter()
-    .flat_map(|v| v.pieces_slice().iter())
-    .filter(|p| p.chunk == old_anchor)
-    .count();
-  let touching_values = values
-    .iter()
-    .filter(|v| v.pieces_slice().iter().any(|p| p.chunk == old_anchor))
-    .count();
-  refs_in_values == anchor_refs && touching_values >= PROMOTE_MIN_VALUES
-}
-
-/// Validates that `values` holds all references to its latest anchor and can transition to a `PathTree`.
+/// Validates that `values` has reached [`PROMOTE_MIN_VALUES`] values sharing `latest`'s anchor and
+/// that `(block, ops)` is an offset-shifting edit eligible for promotion to a fresh [`PathTree`].
 fn promotion_anchor(
   values: &[&mut Value],
   chunks: &Chunks,
   blocks: &Blocks,
   (block, ops): (Block, &[Op]),
-) -> Option<(usize, usize)> {
+) -> Option<(usize, Block, usize, Vec<Part>)> {
   let latest = values.last()?;
   let [piece] = latest.pieces_slice() else {
     return None;
@@ -2803,8 +2752,8 @@ fn promotion_anchor(
     return None;
   }
   let old_anchor = piece.chunk;
-  let (old_block, old_len, anchor_refs) = match chunks.slots.get(old_anchor) {
-    Some(Some((Source::Block { block: old, len }, refs))) => (*old, *len, *refs),
+  let (old_block, old_len) = match chunks.slots.get(old_anchor) {
+    Some(Some((Source::Block { block: old, len }, _))) => (*old, *len),
     _ => return None,
   };
   if old_len != latest.len || old_block == block {
@@ -2812,13 +2761,20 @@ fn promotion_anchor(
   }
   let before = blocks.bytes(old_block)?;
   let after = blocks.bytes(block)?;
-  // Pure `Overwrite` ops are handled by `overlay` (when disjoint and non-noop) or full `reanchor`
-  // (matching staged commits identically); only offset-shifting edits promote to a `PathTree`.
+  // Pure `Overwrite` ops are handled by `overlay` (when disjoint and non-noop) or full `reanchor`;
+  // only offset-shifting edits promote to a `PathTree`.
   if before == after || !ops.iter().any(|op| op.kind != OpKind::Overwrite) {
     return None;
   }
-  let _ = ops_to_parts(ops, before, after)?;
-  anchor_ready_for_promotion(values, old_anchor, anchor_refs).then_some((old_anchor, old_len))
+  let touching_values = values
+    .iter()
+    .filter(|v| v.pieces_slice().iter().any(|p| p.chunk == old_anchor))
+    .count();
+  if touching_values < PROMOTE_MIN_VALUES {
+    return None;
+  }
+  let parts = ops_to_parts(ops, before, after)?;
+  Some((old_anchor, old_block, old_len, parts))
 }
 
 /// Compacts an earlier value to one owned chunk when its `PieceTrees` representation would cost
@@ -2870,13 +2826,12 @@ fn convert_value_to_tree(
       });
     }
   }
-  let Ok(made) = chunks.piece_trees.of_runs(&runs) else {
+  let Some(version) = chunks.alloc_tree_version_of_runs(&runs) else {
     for chunk in extra_chunks {
       chunks.release(chunk, blocks);
     }
     return false;
   };
-  let version = chunks.alloc_tree_version(made);
   let val_len = value.len;
   let own = value.own;
   let old = std::mem::replace(
@@ -2918,28 +2873,46 @@ fn promote_one_value(
   convert_value_to_tree(value, chunks, blocks, (tree, old_anchor))
 }
 
-/// One-time transition of a path from `Repr::Pieces` (initial block + any prior layered overwrites)
-/// to a [`PathTree`], followed immediately by [`tree_step`] on the offset-shifting change. Zero bytes
-/// of the file are copied during promotion: anchor runs become `IDENTITIES` and prior layer chunks
-/// stay directly referenced via `chunk + CHUNK_SOURCE_OFFSET`. Values layered on unrelated prior
-/// anchors are left untouched.
+/// Stages a one-time transition of a path from `Repr::Pieces` (initial block + any prior layered
+/// overwrites) to a fresh [`PathTree`] with its own fresh anchor chunk holding `block`, deferring
+/// the step's `BytePlaces::change` and `PieceTrees::rebuild` to [`Repoint::TreeStep`] at publish.
+///
+/// Published state (`old_anchor`, its layers, and published `content_history`) is never mutated
+/// during staging; abandoning the stage releases the fresh `PathTree`, its fresh anchor, and all
+/// staged `TreeVersionHandle`s automatically, while publishing releases `old_anchor` via
+/// `release_forks`. Values layered on unrelated prior anchors are left untouched.
 fn promote_and_step(
   values: &mut [&mut Value],
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
-  let (old_anchor, old_len) = promotion_anchor(values, chunks, blocks, (block, ops))?;
+  let (old_anchor, old_block, old_len, parts) =
+    promotion_anchor(values, chunks, blocks, (block, ops))?;
+  let old_len_u64 = u64::try_from(old_len).ok()?;
+  let new_len = blocks.bytes(block)?.len();
+  let bytes_cut = removed_bytes(old_len, &parts);
   let latest_before = values.last().map_or(0, |v| v.list_bytes());
   let lists_before = values
     .iter()
     .map(|v| v.list_bytes())
     .fold(0usize, usize::saturating_add);
+  // Hold `old_block` before converting values off `old_anchor`, so un-forked callers that drop
+  // `old_anchor`'s last ref during promotion keep `old_block` alive until `apply_repoint`.
+  blocks.hold(old_block);
   let touched = flatten_touching(values, chunks, blocks, &[old_anchor]);
-  let (places, _) = BytePlaces::first(u64::try_from(old_len).ok()?);
-  chunks.retain(old_anchor);
+  let (places, _) = BytePlaces::first(old_len_u64);
+  // Allocate a fresh anchor chunk for the new `PathTree` so `old_anchor` stays untouched for
+  // published readers until publish releases the old `content_history` fork.
+  blocks.hold(block);
+  let new_anchor = chunks.add_source(Source::Block {
+    block,
+    len: new_len,
+  });
+  chunks.retain(new_anchor);
   let tree = chunks.alloc_path_tree(PathTree {
-    anchor: old_anchor,
+    anchor: new_anchor,
     places,
     next_seq: 1,
     live_seqs: std::collections::BTreeMap::new(),
@@ -2955,169 +2928,67 @@ fn promote_and_step(
       promoted_count = promoted_count.saturating_add(1);
     }
   }
+  let prev_version = match values.last().map(|v| &v.repr) {
+    Some(Repr::Tree { version, .. }) => *version,
+    _ => {
+      blocks.release(old_block);
+      return None;
+    }
+  };
+  let new_version = chunks.alloc_empty_tree_version();
   if let Some(path_tree) = chunks.path_tree_mut(tree) {
     path_tree.live_seqs.insert(0, promoted_count);
+    path_tree.live_seqs.insert(1, 1);
   }
-  let mut stepped = values
-    .last_mut()
-    .and_then(|latest| tree_step(latest, chunks, blocks, (block, ops)))?;
+  repoints.push(Repoint(RepointKind::TreeStep {
+    tree,
+    prev_version,
+    new_version,
+    swap_anchor: None,
+    old_block,
+    seq: 1,
+    parts,
+  }));
   let lists_after = values
     .iter()
     .map(|v| v.list_bytes())
     .fold(0usize, usize::saturating_add);
   let latest_after = values.last().map_or(0, |v| v.list_bytes());
-  stepped.lists = (lists_before, lists_after);
-  stepped.latest_list = (latest_before, latest_after);
-  stepped.values = promoted_count.max(1);
-  Some(stepped)
-}
-
-/// In-place overwrite on a `Repr::Tree` latest value: copies overwritten slices into one stored
-/// chunk via `BytePlaces::change`, patches `block` in place, and rebuilds the piece tree in O(parts × log n).
-fn overlay_inplace_tree(
-  latest: &mut Value,
-  chunks: &mut Chunks,
-  blocks: &mut Blocks,
-  (block, ops, post_state): (Block, &[Op], crate::named::Post<'_>),
-) -> Option<Reanchored> {
-  let Repr::Tree { tree, .. } = &latest.repr else {
-    return None;
-  };
-  let tree = *tree;
-  let anchor = chunks.path_tree(tree)?.anchor;
-  let (old, len) = match chunks.slots.get(anchor) {
-    Some(Some((Source::Block { block: old, len }, _))) => (*old, *len),
-    _ => return None,
-  };
-  if old != block || len != latest.len || latest.own != Some((anchor, len)) {
-    return None;
-  }
-  let ranges = overwritten(ops, len)?;
-  if ranges.first() == Some(&(0, len)) {
-    return None;
-  }
-  let parts = overwrite_ranges_to_parts(&ranges, len)?;
-  let before = blocks.bytes(block).filter(|b| b.len() == len)?;
-  let (seq, made_parts, copied) = apply_places_change(chunks, tree, before, &parts)?;
-  let buf = blocks.bytes_mut_unique(block)?;
-  patch_block_in_place(buf, ops, post_state)?;
-  let prev_version = match &latest.repr {
-    Repr::Tree { version, .. } => *version,
-    Repr::Pieces(_) => return None,
-  };
-  let new_version = chunks.rebuild_tree_version(prev_version, &made_parts)?;
   Some(Reanchored {
     value: Value {
       repr: Repr::Tree {
         tree,
-        seq,
+        seq: 1,
         version: new_version,
         extra_chunks: Vec::new(),
       },
-      len,
-      own: Some((anchor, len)),
+      len: new_len,
+      own: Some((new_anchor, new_len)),
     },
-    lists: (0, 0),
-    latest_list: (0, 0),
+    lists: (lists_before, lists_after),
+    latest_list: (latest_before, latest_after),
     blocks_cut: 1,
-    bytes_cut: copied,
-    values: 1,
+    bytes_cut,
+    values: promoted_count.max(1),
     layered: false,
   })
 }
 
-/// In-place layered overwrite for a uniquely-owned block (Wave 8C): saves the overwritten slices of `block` into
-/// a new history layer at `number`, patches `block`'s bytes in place from `(ops, post_state)`, and returns the
-/// new latest `Value` sharing the same `anchor` chunk (`CURRENT`) while the superseded latest reads at `number`.
-/// Cost: O(log layers + edit_size) — zero full-file allocation, zero full-file copy, zero full-file memcmp, zero
-/// BLAKE3. Caller must have already verified `Files::is_unique_path`, `blocks.holders(block) == 2` (content +
-/// this anchor only), `blocks.name(block).is_none()`, and `overwritten_differs == Some(true)`.
-pub(crate) fn overlay_inplace(
-  latest: &mut Value,
-  chunks: &mut Chunks,
-  blocks: &mut Blocks,
-  (block, ops, post_state): (Block, &[Op], crate::named::Post<'_>),
-) -> Option<Reanchored> {
-  if matches!(latest.repr, Repr::Tree { .. }) {
-    return overlay_inplace_tree(latest, chunks, blocks, (block, ops, post_state));
-  }
-  let latest_list = latest.list_bytes();
-  let [piece] = latest.pieces_slice() else {
-    return None;
-  };
-  let anchor = piece.chunk;
-  let (old, len) = match chunks.slots.get(anchor) {
-    Some(Some((Source::Block { block: old, len }, _))) => (*old, *len),
-    _ => return None,
-  };
-  if piece.epoch != CURRENT
-    || piece.at != 0
-    || piece.len != latest.len
-    || len != latest.len
-    || old != block
-  {
-    return None;
-  }
-  let ranges = overwritten(ops, len)?;
-  let number = chunks.layers.get(&anchor).map_or(0, |layers| layers.next);
-  if ranges.first() == Some(&(0, len)) || number >= CURRENT.saturating_sub(1) {
-    return None;
-  }
-  let before = blocks.bytes(block).filter(|b| b.len() == len)?;
-  let (owned, places) = copy_overwritten_ranges(before, &ranges)?;
-  let buf = blocks.bytes_mut_unique(block)?;
-  patch_block_in_place(buf, ops, post_state)?;
-  let copied = owned.len();
-  let held = chunks.add(owned);
-  record_inplace_layers(chunks, (anchor, held, number), &ranges, places);
-  if let Repr::Pieces(pieces) = &mut latest.repr
-    && let Some(piece) = pieces.first_mut()
-  {
-    piece.epoch = number;
-  }
-  let mut value = Value {
-    repr: Repr::Pieces(Vec::new()),
-    len: 0,
-    own: Some((anchor, len)),
-  };
-  value.push(
-    chunks,
-    Piece {
-      chunk: anchor,
-      at: 0,
-      len,
-      epoch: CURRENT,
-    },
-  );
-  Some(Reanchored {
-    value,
-    lists: (0, 0),
-    latest_list: (latest_list, latest_list),
-    blocks_cut: 1,
-    bytes_cut: copied,
-    values: 1,
-    layered: true,
-  })
-}
-
-/// Fast O(1) / O(parts × log n) re-anchor on the path's `latest` value alone (without allocating a
-/// `Vec<&mut Value>` over the entire history): serves both pure layered overwrites and every edit
-/// on a tree-backed path (`Repr::Tree`, when not staged).
+/// Fast O(1) / O(parts × log n) staging-safe re-anchor on the path's `latest` value alone (without
+/// allocating a `Vec<&mut Value>` over the entire history): serves both pure layered overwrites and
+/// every edit on a tree-backed path (`Repr::Tree`).
 pub(crate) fn overlay_latest(
   latest: &mut Value,
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
-  repoints: Option<&mut Vec<Repoint>>,
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
   if !layered_allowed() {
     return None;
   }
   if matches!(latest.repr, Repr::Tree { .. }) {
-    if repoints.is_some() {
-      return None;
-    }
-    return tree_step(latest, chunks, blocks, (block, ops));
+    return tree_step(latest, chunks, blocks, (block, ops), repoints);
   }
   let mut one = [latest];
   overlay(&mut one, chunks, blocks, (block, ops), repoints)
@@ -3148,7 +3019,7 @@ fn overlay(
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
-  repoints: Option<&mut Vec<Repoint>>,
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
   let latest = values.last()?;
   let latest_list = latest.list_bytes();
@@ -3227,20 +3098,17 @@ fn overlay(
   {
     piece.epoch = number;
   }
-  // The anchor names the new block; the old one is let go (its overwritten bytes are the layer's): now, or at the
-  // stage's publish (A-752 part 3c Unit A), the published values naming the anchor reading it as before until then.
+  // The anchor names the new block and the old one is let go (its overwritten bytes are the layer's) at the stage's
+  // publish (A-752 part 3c Unit A), the published values naming the anchor reading it as before until then.
   blocks.hold(block);
-  let repoint = Repoint {
+  let repoint = Repoint(RepointKind::Layer {
     anchor,
     block,
     len,
     number,
     starts: ranges.iter().map(|(start, _)| *start).collect(),
-  };
-  match repoints {
-    Some(held) => held.push(repoint),
-    None => apply_repoint(chunks, blocks, repoint),
-  }
+  });
+  repoints.push(repoint);
   let mut value = Value {
     repr: Repr::Pieces(Vec::new()),
     len: 0,
@@ -3637,13 +3505,18 @@ mod tests {
       latest.supersede();
     }
     let block = files.block_of("f").unwrap();
+    // Published at once: no reader stands between this test's re-anchor and its repoint.
+    let mut repoints = Vec::new();
     let anchored = reanchor(
       values.iter_mut().collect(),
       chunks,
       files.blocks_mut(),
       (block, ops),
-      None,
+      &mut repoints,
     );
+    for repoint in repoints {
+      apply_repoint(chunks, files.blocks_mut(), repoint);
+    }
     let (value, anchored) = match anchored {
       Some(done) => (done.value, true),
       None => {
@@ -4151,27 +4024,23 @@ mod tests {
   /// Allocates a `TreeVersionHandle`, releases it, and allocates a fresh version that reuses the
   /// same slot with an advanced generation, returning `(stale, fresh)`.
   fn alloc_reused_tree_version_pair(chunks: &mut Chunks) -> (TreeVersionHandle, TreeVersionHandle) {
-    let v1 = chunks
-      .piece_trees
-      .of_runs(&[Run {
+    let stale = chunks
+      .alloc_tree_version_of_runs(&[Run {
         source: IDENTITIES,
         at: 0,
         len: 8,
       }])
       .unwrap();
-    let stale = chunks.alloc_tree_version(v1);
     assert!(chunks.tree_version(stale).is_some());
     chunks.release_tree_version(stale);
     assert!(chunks.tree_version(stale).is_none());
-    let v2 = chunks
-      .piece_trees
-      .of_runs(&[Run {
+    let fresh = chunks
+      .alloc_tree_version_of_runs(&[Run {
         source: IDENTITIES,
         at: 0,
         len: 16,
       }])
       .unwrap();
-    let fresh = chunks.alloc_tree_version(v2);
     assert_eq!(fresh.slot, stale.slot, "slot must be reused");
     assert_ne!(
       fresh.generation, stale.generation,
@@ -4213,24 +4082,28 @@ mod tests {
   /// CLAUDE.md §3 (generational handles). Do: allocate a `TreeVersionHandle`, release it so its
   /// slot enters `free_tree_versions` with a bumped generation, then allocate a new version that
   /// reuses the same slot. Expect: the stale handle returns `None` from `tree_version` and
-  /// `rebuild_tree_version`, `Value::concrete`/`materialize` return `None` rather than silent empty
-  /// bytes, and stale `retain_tree_version`/`release_tree_version` leave the live occupant intact.
+  /// `fill_tree_version` (both as source and as target), `Value::concrete`/`materialize` return
+  /// `None` rather than silent empty bytes, and stale `retain_tree_version`/`release_tree_version`
+  /// leave the live occupant intact.
   #[test]
   fn stale_tree_version_handle_returns_none_and_never_aliases_reused_slot() {
     let mut chunks = Chunks::default();
     let files = Files::default();
     let (stale, fresh) = alloc_reused_tree_version_pair(&mut chunks);
     assert!(chunks.tree_version(stale).is_none());
-    assert!(chunks.rebuild_tree_version(stale, &[]).is_none());
+    assert!(chunks.fill_tree_version(stale, fresh, &[]).is_none());
+    assert!(chunks.fill_tree_version(fresh, stale, &[]).is_none());
     assert!(chunks.tree_version(fresh).is_some());
     let live_before = chunks.piece_trees.live();
     chunks.retain_tree_version(stale);
     chunks.release_tree_version(stale);
     assert_eq!(chunks.piece_trees.live(), live_before);
+    assert_eq!(chunks.tree_nodes_bytes, live_before * TREE_NODE_BYTES);
     assert!(chunks.tree_version(fresh).is_some());
     assert_stale_tree_value_returns_none(&mut chunks, &files, stale);
     chunks.release_tree_version(fresh);
     assert_eq!(chunks.piece_trees.live(), 0);
+    assert_eq!(chunks.tree_nodes_bytes, 0);
   }
 
   /// A-818 piece 2b / R3. Do: verify compile-time `FIRST_PLACE_BYTES` against a live
@@ -4284,15 +4157,13 @@ mod tests {
     files: &mut Files,
     (stale, fresh): (PathTreeHandle, PathTreeHandle),
   ) {
-    let v = chunks
-      .piece_trees
-      .of_runs(&[Run {
+    let version = chunks
+      .alloc_tree_version_of_runs(&[Run {
         source: IDENTITIES,
         at: 0,
         len: 16,
       }])
       .unwrap();
-    let version = chunks.alloc_tree_version(v);
     let stale_value = Value {
       repr: Repr::Tree {
         tree: stale,

@@ -1209,7 +1209,12 @@
 > (`t_goal93_a_large_landed_packs_let_go_is_sliced_within_the_step_quantum_never_one_walk`: 131 windows in 132 slices,
 > none within the owing step, each slice past the quantum one window, counted; before, all 34 MB in the step). On a
 > debug audit shard one window's let-go (about 25 µs) outlasts the 8 µs quantum, so every slice there is one window
-> past it.
+> past it. A slice also ends once it has freed its byte budget (`copy_slice_bytes`, main's 57k of 2026-11-27 19:00);
+> the tests judged the quantum alone, so a loaded machine's slower measured memcpy rate failed them ("a slice ended
+> before its quantum with windows left", main's suite at load 75 to 110, 2026-11-28). Each slice's trace now records its
+> budget and what it freed, and its end is judged by both rules (w-git, 2026-11-28):
+> `t_goal93_a_let_go_slice_ends_at_its_byte_budget_as_at_its_quantum` (the budget held under one window), red with the
+> quantum-alone rule (a one-window slice ended at 6.9 µs of a 22.3 µs quantum, its 191,400 B budget spent).
 > **LIFTED (w-git, 2026-11-22, on main 01a20182's word; put back above):** `vcs_store::commit` lets a landed push's pack go again, or
 > owes it to the push's end or the repository's idle give-back, with each gate on main: w-git's fetch-side readers
 > (A-864) and a push's readers, (b) its thin bases through `IndexedObjects::away` and (c) its policy and signature reads;
@@ -1405,6 +1410,43 @@
 > probe-patched runs of it had every time; so page-return figures carry their patches and free memory, and the gates
 > are counts. Next by main's order: the tasks behind "between polls", by task and size (probe first); then
 > landing.apply and stage.recording, small blocks.
+
+> **A-920 the large frees by task and phase, and a landing's version to the reaper BUILT (w-svn, 2026-11-28; main's
+> rulings of 05:01, 07:34 and 08:09).** By task (probe 167, 88 % free): the import's history made 216-278 frees of 64 KiB
+> or more (94-114 MB); the green's checkpoint task (`checkpoint_in_turns`, w-shared's) 9-25 (4.6-10.7 MB); the image
+> encoder's catch-up (w-perf's) 15-16; the serve loop up to 12. The history's by phase (probe 168, 89 % free): about 200
+> (copy) to 300 (move) in all, of two kinds: (a) power-of-two capacities, lists growing by doubling, most of the staging
+> phases' (stage.committing 33-44, stage.canonical 26-34, stage.build 16-21, stage.check 12, stage.judging 8-19 and much
+> of stage.recording's 22-25); (b) exact multiples of the 9,000 paths, lists dropped whole at a phase's end. landing.apply
+> led by bytes (34-52, 22-29 MB). A site probe (169, backtraces, its own step times not claimed) named its 34: a
+> finished version's `Applying` dropped at `RecordedBatch::run_slice`'s end (its read texts' 9,216,000 bytes, 2 MiB,
+> 1 MB of effects and more), its `Staged` at `version_ended`'s end, and 23 growth frees inside merge's apply (kind (a)).
+> The texts are read again from the content plane for the apply (moved into `Applying`, not copied); carrying staging's
+> read instead would hold about 9 MB a staged version for a batch's life against A-760, so the second read stays (main's
+> ruling (i)). Now `push::let_go_version` hands the run and the step to the reaper whole
+> (`repository.import_batch.version_reaped`; at the reaper's bound `reaper::reap`'s rule, dropped in place and counted,
+> `repository.import_batch.version_dropped_inline`). Red by count, deterministic: the apply's frees of 64 KiB or more
+> letting a version go (`staging::returned`'s `apply_large_frees`) 11 (copy) and 18 (move), the explicit in-place
+> let-go before the change (86 % free, patch 170), to 0. Next by main's order: stage.recording the same way; then kind
+> (a) as one rule (reserve once at a length the work knows before the phase fills, its source on a doc line, a kept room
+> only where no length is known; the rule in the design's staging section; red: the staging phases' growth frees of
+> 64 KiB or more to 0, sites named; kind (b) to the reaper unless moved on); then the checkpoint task's (tell w-shared
+> first) and the image catch-up's (tell w-perf first).
+
+> **A-920 the arena-keep test after a tail CLOSED as a flake (w-svn, 2026-11-28; main's rulings of 09:36 and 12:32).**
+> `an_imports_arena_holds_its_keep_when_the_sweep_publishes_after_its_last_tail` waited on its own sweep pass to release
+> the import's deferred texts, but the daemon's own sweep, on its timer, often published first: `released 0 B` 2 of 2
+> alone at e1501bb1b (w-shared's logs) and 3 of 3 here, and 4,325,376 B against 4,210,688 once at load 186. The keep
+> holds where the product promises it: a release is given back past a held keep (`give_back_released`), and with no keep
+> held, after an idle purge cleared it, it is given back at idle, never in the release's own step (that would be a
+> large free inside a step: 5,898,240 and 6,422,528 B resident free right after such a release, 0 to 786,432 B once
+> the sweep settled). The test now forces the daemon-first publication, runs sweep passes until one ends
+> `PassEnd::Settled` (a count, not a time) and holds the keep there; its sibling reads every release where its
+> publication makes it. `repository.svn_import.deferred_releases` counts each publication's release, a keep held or not,
+> the rule's non-vacuity count in production too. Red: the earlier form with the daemon-first publication forced,
+> `released 0 B`, 2 of 2. Green: 5 of 5 alone for both tests, the deferred bytes 0 and no left-out keep at the settle. A
+> reading of deferred bytes "0 with no release counted" in an intermediate form was that form's loop ending without
+> checking them, not a release path; no refused publication's abandon was seen in any run.
 
 > **Open (A-920, w-svn, 2026-11-26; goal 93): a wide import's steps under 1 ms.** The staging's steps, the commit and
 > the landing's entry are sliced (A-920 pieces 1-6b, 7a, 7b), and the checkpoint's identity fold takes at most the step ceiling a
@@ -4393,9 +4435,14 @@
 > identity's marks aside; U6 BUILT, the seven chunk-free current maps forked into the stage; U7 BUILT, the content map
 > forked and U5's drain-first rule deleted; U8 BUILT, the content history forked with chunk-holding copies and a
 > stage's re-anchor in full, closing U7's gap; U9 BUILT, the commit's scalars the stage's own and the stage charged
-> (design's part 3c). Owed (main's rulings of 05:15 and 05:16): Unit A, staging the only commit path (its layered
-> re-anchor made stage-safe first, BUILT), every writer driven in one call where it runs in one, the in-place path
-> deleted; Unit B, git's stage spread over its ready turns through the prepared-updates seam, a standing stage given
+> (design's part 3c). Unit A BUILT (main's rulings of 05:15 to 07:41): staging the only commit path, its layered
+> re-anchor stage-safe, every writer and every recorded version's apply driven in one call where it runs in one, the
+> in-place path deleted, a stage dropped before its end given up first; its cost main's to measure on the release push
+> rounds. Unit B, B1 BUILT: git judges each update ahead of its landing in a ready turn of its own through the
+> prepared-updates seam (main's rulings of 05:15 and 10:14). B3 BUILT: a standing stage owned by its green, one
+> abandon function, counted by engine writer kind, a reader's identity fold leaving it standing, its counts published
+> over what readers counted (main's rulings of 10:14 and 12:53). Owed: B2 with B4,
+> git's stage spread over its ready turns, a standing stage given
 > up to any other writer (counted, bounded by the stale prepared update's rule), with its own integration red on
 > `repository::push`'s landing; the landing step's time is main's to measure. Found by reading (2026-11-28, not worked): `file_removed` keeps only a
 > path's latest removal, so `stack::levels`'s `== version` read (`levels.rs`:293) and its span read (:326) miss an
@@ -5277,8 +5324,20 @@
 > grant at each division (`grants::current_at`), coldest first, never a pinned window; one no store claims let go at
 > the division. A home's read is one task holding its object's windows from their bring-back to its read
 > (`homes::read_brought_back`, `named_objects::pin_windows`; red `a_homes_read_holds_its_windows_from_their_bring_back_
-> to_its_read`: `NotHeld` with the cold trigger forced between them, unpinned); a git reader brings a let-go window
-> back again. Counted `vcs_share.read_backs_attributed_{text,pack,hg}`, `_unattributed`,
+> to_its_read`: `NotHeld` with the cold trigger forced between them, unpinned). A git reader holds what it brought back
+> until its next turn has read it (FIXED 2026-11-28, w-git; main's ruling of 07:38, git/git v2.0.0's clone thrash):
+> `read_through::bring_back_window` pins the window before it is noted and hands its reader the pin
+> (`read_through::Reading`: a derivation's, an encoding's, a fetch's answer made again, a push's, a green's and a
+> replica's build; a fetch's look-ahead in `Resident` until its cursor passes); and `ContentStore::bring_back` stamps
+> the window the store's newest read. Each guard shown on a copy with it removed (2026-11-28; logs
+> `~/.local/state/w-git-logs/guard-*.log`). No tick: `a_window_brought_back_is_the_warmest_never_let_go_before_its_read`
+> red (a named read's window, its pin dropped unread, let go by the next division as the coldest) and
+> `a_window_brought_back_is_stamped_the_newest_read` red (brought back at tick 1, the other read at 2). No pin:
+> `a_derivation_granted_under_one_window_reads_each_window_it_brings_back` red (never ended in 120 s, 1,890,320,384 B
+> brought back of a 2,101,676 B pack) and `a_derivation_keeps_a_window_it_brought_back_from_a_let_go_until_its_read`
+> red (it replaces ruling (b)'s re-bring test). Neither: `a_derivation_over_a_pack_past_its_grant_brings_each_window_
+> back_at_most_once` red (another reader alongside: 1,760,034,816 B brought back, ending only as that reader stopped),
+> green with either guard alone. Counted `vcs_share.read_backs_attributed_{text,pack,hg}`, `_unattributed`,
 > `_let_go`, `_unattributed_let_go`, `_pinned_kept`, `_past_bound`. Held by
 > `what_a_read_brings_back_is_let_go_past_its_repositorys_grant` (red: 1,048,576 B of sixteen read-back texts resident
 > against a 196,608 B grant; the hot text kept, the cold let go), `a_pinned_read_back_is_never_let_go_however_cold`,
@@ -5454,8 +5513,24 @@
 > `t_goal93_an_owed_lines_let_go_texts_are_asked_a_batch_an_ask`: 201 texts in 1 ask and 6 store asks (2 of them the
 > layout's changeset and manifest), from 201 asks and 406 store asks. Owed: main's next hg round reads whether
 > `materialize_wait_ns_most` is still the largest. Not taken (main's ruling of 03:47): beginning the owed build at the
-> landing, which A-647 leaves to the first reach. A sibling, not taken: a holder's replica build asks the same texts one
-> at a time (`replica_build`, `Layout::waited`).
+> landing, which A-647 leaves to the first reach. Its sibling, taken in the same item (main's ruling of 04:44): a
+> holder's replica build asked the same texts one at a time; it now asks through the same batch (`replica_build`,
+> counted `merge.replica_build.text_asks`), and the one-text `Layout::waited` is gone. Held by
+> `t_goal93_a_holders_replica_asks_its_let_go_texts_a_batch_an_ask`: 201 texts in 1 ask, from 201 asks and 406 store
+> asks. Named, not taken (main's to rule): a push's own work build (`WorkBuild::ask_waited`) and the intake's delta
+> bases still ask a text an ask; a work may read only part of its line, so a batch of every let-go revision could bring
+> back texts it never reads. Round 2 (main's, 2026-11-28 07:21): the batch did not take in the real push, 2,347
+> `materialize_text_asks` for 2,398 texts. Two faults in `waited_batch`, fixed (main's ruling of 07:57): the waited
+> revision's own length was not counted against the bound, and it stayed in the let-go queue, so a later batch asked it
+> again. Each batch is now counted where it stops: `vcs.hg.text_batch_drained`, `_step`, `_room` (the room, the lesser
+> bound), `_bound_bytes` (summed) and `_left_most`; and two expected none, read from the asked revisions' index rows,
+> not the batch's own tally: `_past_bound` and `_held_asked`. Held by
+> `t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice` (files a quarter of the shard's step): 201 texts
+> in 51 asks, none past its bound, none asked twice; red with the waited length uncounted: 50 of 51 batches past it; red with the
+> waited revision left queued: 57 of 258 texts asked again. At 8 KB files a debug shard on a loaded Mac derived a step
+> of about 9 KB (1,814,427 bound bytes over 201 batches, 200 stopped by the step), so it asked one text an ask by the
+> rule: the step held it, not the batch. Owed: main's round 3 reads which bound holds the real push's batches; holding
+> a batch to the step stays as it is unless `_step` is what binds there (main's ruling of 07:57).
 > OPEN, on the index's run merge: an index of many unmerged runs makes every restart costly. On the tests' 4 KiB layout
 > (55 runs, each one table holding a slice of every log) at a 94,797-byte step, 999 index steps and 31,888 reads for
 > 1,200 revisions: a restart opens about 32 tables, about 4.2 KB each, more than a step, so a step moves one row. The
@@ -16131,6 +16206,16 @@ four liveness windows. Now `Peer::ended` reads until the close itself (`read_unt
 A-745's patient reads do: the SSH edge's phase waits close a stuck session, so a stuck server still ends it, and the seat
 tests count their reaps beside. Red: `a_connection_closed_past_the_clients_patience_is_seen_ended`, a fixed patience
 judging a connection closed three timeouts later not ended, the end itself seen.
+The hg helpers (`hg_unbundle`, `hg_command`) still read at a fixed patience through `typed_exchange`, and two pushes
+failed there at load 75 to 110 (main's suite on 00afe14bc, 2026-11-28: `a_fresh_repositorys_first_push_…`,
+`a_mercurial_push_is_admitted_its_known_need_…`, `WouldBlock` at `daemon_edge.rs:676`). Main's ruling of 10:49
+(w-git, w-hg being blocked): `typed_exchange` reads through `PatientSocket`, `typed_exchange_within` kept for a test
+whose own bound is what it asks; "taken at once" held by count (`vcs.hg.push_need_admitted` 1,
+`vcs.hg.push_intake_room_waits` 0), red with the begin admitting nothing ((0, 0) and (0, 1)). Open, the same shape
+(swept 2026-11-28, reported to main): a fixed read patience in `vcs_ssh/tests/daemon_edge.rs` `host_key_at`,
+`vcs_ssh/tests/serve.rs` `Peer::connect`, `vcs_ssh/tests/hg.rs` `PATIENCE` (four liveness windows on a session's
+outcome), stock hg's `http.timeout` in `hg_run`, `hg_unbundle_within`'s long-push patience; and counter polls with wall
+deadlines (`daemon_edge.rs` 3 s and 10 s let-go waits, `LISTING_PATIENCE` 2 s, `vcs_ssh/tests/receive.rs` 10 s).
 
 ### 8a-rustdoc. Nothing ever ran rustdoc; 95 references named things that do not exist (2026-10-20, closed)
 

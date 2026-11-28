@@ -473,7 +473,6 @@ impl BytePlaces {
   }
 
   /// The latest version's length.
-  #[cfg(test)]
   pub(crate) fn len(&self) -> Result<u64, Refusal> {
     self.order.len()
   }
