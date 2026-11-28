@@ -888,3 +888,8 @@ NOW (not idle): exit 4 in code. cut_shipments rebuilds the version's inputs and 
 - 00afe14bc (314222514 + merge with b0a1a8585): every commit and recorded-version apply is a stage (Work::Commit/Apply; Committing/Applying = Staging); in-place path deleted; drop sites give up stages (give_up_staging/abandon_staging). Red: applying_tests replay recovery comparison, red on e1501bb1b.
 - svn_import arena tests (two) flaky/pre-existing on e1501bb1b too — reported to main.
 - Next: Unit B (git stage over ready turns via PreparedCreates seam; give-up to other writers counted+bounded; integration red on repository::push landing).
+
+## 2026-11-28 11:42 PST: A-752 3c Unit B, B1 built (not yet pushed)
+- 39b23e6ca (merged 25111aa68 with main's 6dbe6075a box fix): git judges each update ahead in a ready turn of its own (ServerJudge::ahead_turn, PreparedCreates::judge_update_ahead / updates_only / judged_ahead; JudgedAhead on DecidingPush, given back on every exit); push_sealed takes (changes, Option<&mut PreparedCreates>).
+- Red (1,0,0) -> green (0,2,0). git receive 52 ok; server git_push/repository/vcs_store::tests 272/273: t_goal93_a_large_landed_packs_let_go (timing, 15 us quantum, no push in it) red alone at load ~75. Asked main whether to land.
+- Main's rulings 10:14: order B1, B3, B2+B4; abandon at engine chokepoints, engine writer kinds only; reader identity fold must not give a stage up (named B3 test); count landing re-judges, update_misses, stages given up.
