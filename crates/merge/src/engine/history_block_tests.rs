@@ -876,8 +876,11 @@ enum WholeReplace {
   TruncateInsert,
 }
 
-/// Builds an increment on `path` with explicit `(kind, at, len, src)` ops and a version-keyed id.
-fn keyed_ops_inc(base: u64, path: &str, ops: &[(OpKind, u64, u64, u64)], post: &[u8]) -> Increment {
+/// One explicit `(kind, at, len, src)` operation tuple used to build and model test increments.
+type RawOp = (OpKind, u64, u64, u64);
+
+/// Builds an increment on `path` with explicit `RawOp` tuples and a version-keyed id.
+fn keyed_ops_inc(base: u64, path: &str, ops: &[RawOp], post: &[u8]) -> Increment {
   let mut doc = OpsDoc::default();
   let interned = doc.paths.intern(path);
   for &(kind, at, len, src) in ops {
@@ -1225,7 +1228,7 @@ fn promote_compacts_earlier_value_fully_covered_by_layers() {
 /// Applies one sorted base-coordinate op to `out`, advancing `pos`.
 fn apply_one_sorted_op(
   (previous, post): (&[u8], &[u8]),
-  (kind, at, len, src): (OpKind, u64, u64, u64),
+  (kind, at, len, src): RawOp,
   pos: &mut usize,
   out: &mut Vec<u8>,
 ) {
@@ -1255,11 +1258,7 @@ fn apply_one_sorted_op(
 
 /// Independent reference applier for sorted base-coordinate ops (`Insert`, `Overwrite`, `Delete`,
 /// `Truncate`), used as the oracle for multi-op `Repr::Tree` reservation tests.
-fn apply_sorted_ops_model(
-  previous: &[u8],
-  ops: &[(OpKind, u64, u64, u64)],
-  post: &[u8],
-) -> Vec<u8> {
+fn apply_sorted_ops_model(previous: &[u8], ops: &[RawOp], post: &[u8]) -> Vec<u8> {
   let mut out = Vec::new();
   let mut pos = 0usize;
   for &op in ops {
@@ -1272,7 +1271,7 @@ fn apply_sorted_ops_model(
 }
 
 /// Deterministic 2–5 op increment mixing `Insert`, `Overwrite`, `Delete`, and `Truncate` on `"note"`.
-fn multi_op_note_step(step: usize, previous: &[u8]) -> (Vec<(OpKind, u64, u64, u64)>, Vec<u8>) {
+fn multi_op_note_step(step: usize, previous: &[u8]) -> (Vec<RawOp>, Vec<u8>) {
   if step == 0 {
     let initial: Vec<u8> = (0..512usize)
       .map(|i| u8::try_from((i * 13 + 7) % 251).unwrap())
