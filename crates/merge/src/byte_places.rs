@@ -432,6 +432,8 @@ const ENTRY_BYTES: usize = size_of::<(u64, Entry)>();
 const NODE_BYTES: usize = size_of::<Option<OrderNode>>();
 /// Format: the bytes a logged identity is charged.
 const LOGGED_BYTES: usize = size_of::<u64>();
+/// Derived: bytes [`BytePlaces::first`] charges for one non-empty path's initial index entry and order node.
+pub(crate) const FIRST_PLACE_BYTES: usize = ENTRY_BYTES + NODE_BYTES;
 
 impl BytePlaces {
   /// A path's first value of `len` bytes: its places, and the run of identities its version's tree holds.

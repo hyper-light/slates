@@ -230,7 +230,8 @@ pub trait Judge {
   /// Derived maximum number of cooperative `RecheckingDf` passes an atomic push may run
   /// when concurrent commits advance `namespace_revision` before failing closed with
   /// [`ATOMIC_TRANSACTION_FAILED`]. Defaults to `1` for stateless test judges; the server
-  /// derives it from the shard's concurrent VCS connection ceiling (`vcs_connections_per_shard`).
+  /// derives it from the shard's concurrent in-flight request ceiling
+  /// (`requests_in_flight_per_shard`).
   fn df_recheck_budget(&self) -> usize {
     1
   }

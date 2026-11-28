@@ -645,19 +645,35 @@ fn note_edit(head: u64, kind: OpKind, pos: usize, payload: &[u8], width: usize) 
   }
 }
 
-/// Steps `progress` until staged, checking published charge and readback invariance after every step.
+/// Checks published charge invariance, per-step `staging_bound`, and readback invariance.
+fn assert_staging_invariants(
+  green: &Green,
+  progress: &super::Staging,
+  (before, reserved): (usize, u64),
+  expected: &[Vec<u8>],
+) {
+  let staged_now = green.staging_bytes(progress);
+  assert!(
+    staged_now <= reserved,
+    "staging_bytes {staged_now} exceeded staging_bound {reserved}"
+  );
+  assert_eq!(green.retention_charge(), before);
+  assert_note_versions(green, expected);
+}
+
+/// Steps `progress` until staged, checking published charge, per-step `staging_bound`, and
+/// readback invariance after every step.
 fn step_until_staged(
   green: &mut Green,
   progress: &mut super::Staging,
-  before: usize,
+  (before, reserved): (usize, u64),
   expected: &[Vec<u8>],
 ) {
   use super::StagingStep;
   let mut finished = false;
   for _ in 0..500 {
     let status = green.staging_step(progress, &mut || true);
-    assert_eq!(green.retention_charge(), before);
-    assert_note_versions(green, expected);
+    assert_staging_invariants(green, progress, (before, reserved), expected);
     if matches!(status, StagingStep::Staged) {
       finished = true;
       break;
@@ -667,15 +683,17 @@ fn step_until_staged(
   assert!(finished, "staging did not finish");
 }
 
-/// Runs one staged attempt (`abandon` or publish) on `green`, asserting published charge invariance.
+/// Runs one staged attempt (`abandon` or publish) on `green`, asserting published charge invariance
+/// and per-step `staging_bytes <= staging_bound`.
 fn run_staged(green: &mut Green, inc: &Increment, expected: &[Vec<u8>], abandon: bool) {
   use super::Judgment;
   let before = green.retention_charge();
+  let reserved = green.staging_bound(inc);
   let Judgment::Accepted(held) = green.judge(inc) else {
     panic!("expected accepted verdict");
   };
   let mut progress = green.begin_staging(held);
-  step_until_staged(green, &mut progress, before, expected);
+  step_until_staged(green, &mut progress, (before, reserved), expected);
   if abandon {
     green.abandon_staging(progress);
     assert_eq!(green.retention_charge(), before);
@@ -837,9 +855,9 @@ fn run_mixed_schedule(schedule: &str) {
 /// A-818 piece 2b reservation upper bound across mixed serial/staged schedules. Do: run all 10
 /// serial/staged interleaving schedules (`spsp`, `sssppp`, `sspp`, `sspsp`, `ssppp`, `sps`, `sssp`,
 /// `pssp`, `ps`, `p`) across 32 steps mixing inserts, overwrites, and deletes (crossing
-/// `promote_min_values()` into `Repr::Tree` and back through staged commits). Expect: every step
-/// stays within `staging_bound`, stays balanced against `history_bytes_recounted`, and reads every
-/// historical version byte-exact.
+/// `PROMOTE_MIN_VALUES` into `Repr::Tree` and back through staged commits). Expect: every step
+/// stays within `staging_bound` (including per-step `staging_bytes`), stays balanced against
+/// `history_bytes_recounted`, and reads every historical version byte-exact.
 #[test]
 fn mixed_serial_and_staged_schedules_stay_within_staging_bound() {
   const SCHEDULES: [&str; 10] = [
@@ -847,5 +865,525 @@ fn mixed_serial_and_staged_schedules_stay_within_staging_bound() {
   ];
   for schedule in SCHEDULES {
     run_mixed_schedule(schedule);
+  }
+}
+
+/// Whole-file replacement mechanisms that leave a prior layered anchor (`A1`) behind a new anchor (`A2`).
+#[derive(Clone, Copy, Debug)]
+enum WholeReplace {
+  OverwriteAll,
+  UnlinkCreate,
+  TruncateInsert,
+}
+
+/// Builds an increment on `path` with explicit `(kind, at, len, src)` ops and a version-keyed id.
+fn keyed_ops_inc(base: u64, path: &str, ops: &[(OpKind, u64, u64, u64)], post: &[u8]) -> Increment {
+  let mut doc = OpsDoc::default();
+  let interned = doc.paths.intern(path);
+  for &(kind, at, len, src) in ops {
+    doc.ops.push(Op {
+      kind,
+      flags: 0,
+      path: interned,
+      at,
+      len,
+      src,
+    });
+  }
+  let mut id = [0u8; 32];
+  id[..8].copy_from_slice(&(base + 1).to_le_bytes());
+  id[8..16].copy_from_slice(&u64::try_from(post.len()).unwrap().to_le_bytes());
+  Increment {
+    base,
+    id,
+    doc,
+    post_state: post.to_vec(),
+    evidence: Vec::new(),
+    named: Default::default(),
+  }
+}
+
+/// Verifies every version `1..=expected.len()` of `"f"` matches `expected[v - 1]` (present or absent).
+fn assert_optional_f_versions(green: &Green, expected: &[Option<Vec<u8>>]) {
+  for (idx, want) in expected.iter().enumerate() {
+    let version = u64::try_from(idx + 1).unwrap();
+    let actual = green
+      .content_ref_at_bytes("f", version)
+      .map(|bytes| bytes.into_owned());
+    assert_eq!(actual.as_ref(), want.as_ref(), "f at version {version}");
+  }
+}
+
+/// Creates `"f"` with `file_len` bytes and applies `num_layers` single-byte layered overwrites on `A1`.
+fn setup_layered_anchor_a1(
+  green: &mut Green,
+  file_len: usize,
+  num_layers: usize,
+) -> Vec<Option<Vec<u8>>> {
+  let mut cur: Vec<u8> = (0..file_len)
+    .map(|i| u8::try_from(i % 251).unwrap())
+    .collect();
+  let len_u64 = u64::try_from(file_len).unwrap();
+  let init = keyed_ops_inc(
+    0,
+    "f",
+    &[
+      (OpKind::Create, 0, 0, u64::MAX),
+      (OpKind::Insert, 0, len_u64, 0),
+    ],
+    &cur,
+  );
+  assert!(matches!(green.submit(&init), Outcome::Accepted { .. }));
+  let mut expected = vec![Some(cur.clone())];
+  for i in 0..num_layers {
+    let pos = (i * 4) % (file_len - 2);
+    let patch = cur[pos].wrapping_add(1);
+    cur[pos] = patch;
+    let inc = keyed_ops_inc(
+      green.head(),
+      "f",
+      &[(OpKind::Overwrite, u64::try_from(pos).unwrap(), 1, 0)],
+      &[patch],
+    );
+    assert!(matches!(green.submit(&inc), Outcome::Accepted { .. }));
+    expected.push(Some(cur.clone()));
+  }
+  expected
+}
+
+/// Submits `inc` and asserts it is accepted.
+fn submit_accepted(green: &mut Green, inc: &Increment) {
+  assert!(
+    matches!(green.submit(inc), Outcome::Accepted { .. }),
+    "expected Accepted verdict"
+  );
+}
+
+/// Replaces `"f"` whole via `kind`, introducing an unrelated new anchor `A2`.
+fn apply_whole_replace_a2(
+  green: &mut Green,
+  expected: &mut Vec<Option<Vec<u8>>>,
+  kind: WholeReplace,
+  replacement: Vec<u8>,
+) {
+  let len_u64 = u64::try_from(replacement.len()).unwrap();
+  match kind {
+    WholeReplace::OverwriteAll => {
+      let inc = keyed_ops_inc(
+        green.head(),
+        "f",
+        &[(OpKind::Overwrite, 0, len_u64, 0)],
+        &replacement,
+      );
+      submit_accepted(green, &inc);
+    }
+    WholeReplace::UnlinkCreate => {
+      let unlink = keyed_ops_inc(green.head(), "f", &[(OpKind::Unlink, 0, 0, u64::MAX)], &[]);
+      submit_accepted(green, &unlink);
+      expected.push(None);
+      let recreate = keyed_ops_inc(
+        green.head(),
+        "f",
+        &[
+          (OpKind::Create, 0, 0, u64::MAX),
+          (OpKind::Insert, 0, len_u64, 0),
+        ],
+        &replacement,
+      );
+      submit_accepted(green, &recreate);
+    }
+    WholeReplace::TruncateInsert => {
+      let prev_len =
+        u64::try_from(expected.last().and_then(Option::as_ref).unwrap().len()).unwrap();
+      let inc = keyed_ops_inc(
+        green.head(),
+        "f",
+        &[
+          (OpKind::Truncate, 0, prev_len, u64::MAX),
+          (OpKind::Insert, 0, len_u64, 0),
+        ],
+        &replacement,
+      );
+      submit_accepted(green, &inc);
+    }
+  }
+  expected.push(Some(replacement));
+}
+
+/// Applies `count` single-byte layered overwrites on the current anchor `A2`.
+fn apply_layered_overwrites_on_current(
+  green: &mut Green,
+  expected: &mut Vec<Option<Vec<u8>>>,
+  count: usize,
+) {
+  let mut cur = expected.last().and_then(Option::as_ref).unwrap().clone();
+  let file_len = cur.len();
+  for i in 0..count {
+    let pos = (i * 8) % (file_len - 2);
+    let patch = cur[pos].wrapping_add(1);
+    cur[pos] = patch;
+    let inc = keyed_ops_inc(
+      green.head(),
+      "f",
+      &[(OpKind::Overwrite, u64::try_from(pos).unwrap(), 1, 0)],
+      &[patch],
+    );
+    assert!(matches!(green.submit(&inc), Outcome::Accepted { .. }));
+    expected.push(Some(cur.clone()));
+  }
+}
+
+/// Checks multi-anchor `promote_and_step` after 40 `A1` layers, `kind` replace, and 12 `A2` layers.
+fn check_multi_anchor_promote(kind: WholeReplace) {
+  const FILE_LEN: usize = 1000;
+  const A1_LAYERS: usize = 40;
+  const A2_LAYERS: usize = 12;
+  let mut green = Green::new();
+  let mut expected = setup_layered_anchor_a1(&mut green, FILE_LEN, A1_LAYERS);
+  let rep: Vec<u8> = (0..FILE_LEN)
+    .map(|i| u8::try_from((i * 11 + 5) % 251).unwrap())
+    .collect();
+  apply_whole_replace_a2(&mut green, &mut expected, kind, rep);
+  apply_layered_overwrites_on_current(&mut green, &mut expected, A2_LAYERS);
+  let inc = keyed_ops_inc(green.head(), "f", &[(OpKind::Insert, 50, 1, 0)], &[0xCD]);
+  let before = green.retention_charge();
+  let reserved = green
+    .history_reservation(&inc)
+    .saturating_add(green.changes_reservation(&inc));
+  assert!(matches!(green.submit(&inc), Outcome::Accepted { .. }));
+  let growth = green.retention_charge().saturating_sub(before);
+  assert!(
+    growth <= reserved,
+    "{kind:?} promote growth {growth} > reserved {reserved}"
+  );
+  let whole_copies_cap = (A1_LAYERS + A2_LAYERS + 1) * FILE_LEN;
+  assert!(
+    green.retained_bytes().history <= whole_copies_cap,
+    "{kind:?} history {} > cap {whole_copies_cap}",
+    green.retained_bytes().history
+  );
+  let mut next = expected.last().and_then(Option::as_ref).unwrap().clone();
+  next.insert(50, 0xCD);
+  expected.push(Some(next));
+  balanced(&green);
+  assert_optional_f_versions(&green, &expected);
+}
+
+/// Checks multi-anchor serial `reanchor` on `A2` (with `a2_layers` layers below promotion threshold).
+fn check_multi_anchor_serial_reanchor(kind: WholeReplace, a2_layers: usize) {
+  const FILE_LEN: usize = 1000;
+  const A1_LAYERS: usize = 40;
+  let mut green = Green::new();
+  let mut expected = setup_layered_anchor_a1(&mut green, FILE_LEN, A1_LAYERS);
+  let rep: Vec<u8> = (0..FILE_LEN)
+    .map(|i| u8::try_from((i * 7 + 3) % 251).unwrap())
+    .collect();
+  apply_whole_replace_a2(&mut green, &mut expected, kind, rep);
+  apply_layered_overwrites_on_current(&mut green, &mut expected, a2_layers);
+  let inc = keyed_ops_inc(green.head(), "f", &[(OpKind::Insert, 10, 1, 0)], &[0xAB]);
+  let before = green.retention_charge();
+  let reserved = green
+    .history_reservation(&inc)
+    .saturating_add(green.changes_reservation(&inc));
+  assert!(matches!(green.submit(&inc), Outcome::Accepted { .. }));
+  let growth = green.retention_charge().saturating_sub(before);
+  assert!(
+    growth <= reserved,
+    "{kind:?} serial reanchor (a2_layers={a2_layers}) growth {growth} > reserved {reserved}"
+  );
+  let mut next = expected.last().and_then(Option::as_ref).unwrap().clone();
+  next.insert(10, 0xAB);
+  expected.push(Some(next));
+  balanced(&green);
+  assert_optional_f_versions(&green, &expected);
+}
+
+/// Steps staged `inc` on `"f"` to publication, asserting `staging_bytes <= staging_bound` each step.
+fn stage_and_publish_f(green: &mut Green, inc: &Increment) -> (u64, u64, u64) {
+  use super::{Judgment, StagingStep};
+  let before = green.retention_charge();
+  let bound = green.staging_bound(inc);
+  let Judgment::Accepted(held) = green.judge(inc) else {
+    panic!("expected Accepted verdict");
+  };
+  let mut progress = green.begin_staging(held);
+  let mut peak = 0u64;
+  loop {
+    let step = green.staging_step(&mut progress, &mut || true);
+    let now = green.staging_bytes(&progress);
+    assert!(now <= bound, "staging_bytes {now} > staging_bound {bound}");
+    peak = peak.max(now);
+    if matches!(step, StagingStep::Staged) {
+      break;
+    }
+  }
+  assert!(green.publish(progress).is_some());
+  let growth = u64::try_from(green.retention_charge().saturating_sub(before)).unwrap();
+  (growth, peak, bound)
+}
+
+/// Checks multi-anchor staged `reanchor` on `A2` (with `a2_layers` layers on `A2`).
+fn check_multi_anchor_staged_reanchor(kind: WholeReplace, a2_layers: usize) {
+  const FILE_LEN: usize = 1000;
+  const A1_LAYERS: usize = 40;
+  let mut green = Green::new();
+  let mut expected = setup_layered_anchor_a1(&mut green, FILE_LEN, A1_LAYERS);
+  let rep: Vec<u8> = (0..FILE_LEN)
+    .map(|i| u8::try_from((i * 7 + 3) % 251).unwrap())
+    .collect();
+  apply_whole_replace_a2(&mut green, &mut expected, kind, rep);
+  apply_layered_overwrites_on_current(&mut green, &mut expected, a2_layers);
+  let inc = keyed_ops_inc(green.head(), "f", &[(OpKind::Insert, 10, 1, 0)], &[0xAB]);
+  let (growth, peak, bound) = stage_and_publish_f(&mut green, &inc);
+  assert!(
+    growth <= bound && peak <= bound,
+    "{kind:?} staged reanchor (a2_layers={a2_layers}) growth={growth} peak={peak} bound={bound}"
+  );
+  let mut next = expected.last().and_then(Option::as_ref).unwrap().clone();
+  next.insert(10, 0xAB);
+  expected.push(Some(next));
+  balanced(&green);
+  assert_optional_f_versions(&green, &expected);
+}
+
+/// Multi-anchor layered history regression (Round-2 blocker). Do: build 40 layered overwrites on
+/// `A1`, replace `"f"` whole via each of `Overwrite(0..len)`, `Unlink`+`Create`, and
+/// `Truncate(0)`+`Insert` to form `A2`, then drive (a) `promote_and_step` (12 `A2` overwrites +
+/// `Insert`), (b) serial `reanchor` on `A2` (0 and 3 `A2` layers), and (c) staged `reanchor` on
+/// `A2` (0 and 12 `A2` layers). Expect: unrelated `A1` values stay unflattened, every case obeys
+/// `growth <= reserved`, `peak_staging <= staging_bound`, `total_history <= whole_copies_cap`,
+/// balanced accounting, and byte-exact readback of all versions.
+#[test]
+fn multi_anchor_promote_and_reanchor_stay_within_bounds() {
+  const KINDS: [WholeReplace; 3] = [
+    WholeReplace::OverwriteAll,
+    WholeReplace::UnlinkCreate,
+    WholeReplace::TruncateInsert,
+  ];
+  for kind in KINDS {
+    check_multi_anchor_promote(kind);
+    check_multi_anchor_serial_reanchor(kind, 0);
+    check_multi_anchor_serial_reanchor(kind, 3);
+    check_multi_anchor_staged_reanchor(kind, 0);
+    check_multi_anchor_staged_reanchor(kind, 12);
+  }
+}
+
+/// Promotion edge case: earlier value whose bytes are 100% covered by `old_anchor` layers. Do: on
+/// a 48-byte file, overwrite all 12 disjoint 4-byte slices (so version 1 retains zero bytes of
+/// `old_anchor` once flattened), then trigger `promote_and_step` with an `Insert`. Expect:
+/// version 1 compacts cleanly instead of leaking an oversized piece list, `growth <= reserved`,
+/// balanced accounting, and byte-exact readback of every version.
+#[test]
+fn promote_compacts_earlier_value_fully_covered_by_layers() {
+  const FILE_LEN: usize = 48;
+  let mut green = Green::new();
+  let mut cur: Vec<u8> = (0..FILE_LEN)
+    .map(|i| u8::try_from(i + 1).unwrap())
+    .collect();
+  let init = keyed_ops_inc(
+    0,
+    "f",
+    &[
+      (OpKind::Create, 0, 0, u64::MAX),
+      (OpKind::Insert, 0, u64::try_from(FILE_LEN).unwrap(), 0),
+    ],
+    &cur,
+  );
+  assert!(matches!(green.submit(&init), Outcome::Accepted { .. }));
+  let mut expected = vec![Some(cur.clone())];
+  for slice in 0..12usize {
+    let at = slice * 4;
+    let patch = [u8::try_from(100 + slice).unwrap(); 4];
+    cur[at..at + 4].copy_from_slice(&patch);
+    let inc = keyed_ops_inc(
+      green.head(),
+      "f",
+      &[(OpKind::Overwrite, u64::try_from(at).unwrap(), 4, 0)],
+      &patch,
+    );
+    assert!(matches!(green.submit(&inc), Outcome::Accepted { .. }));
+    expected.push(Some(cur.clone()));
+  }
+  let inc = keyed_ops_inc(green.head(), "f", &[(OpKind::Insert, 5, 1, 0)], &[0xEE]);
+  let before = green.retention_charge();
+  let reserved = green
+    .history_reservation(&inc)
+    .saturating_add(green.changes_reservation(&inc));
+  assert!(matches!(green.submit(&inc), Outcome::Accepted { .. }));
+  let growth = green.retention_charge().saturating_sub(before);
+  assert!(
+    growth <= reserved,
+    "growth {growth} exceeded reserved {reserved}"
+  );
+  cur.insert(5, 0xEE);
+  expected.push(Some(cur));
+  balanced(&green);
+  assert_optional_f_versions(&green, &expected);
+}
+
+/// Applies one sorted base-coordinate op to `out`, advancing `pos`.
+fn apply_one_sorted_op(
+  (previous, post): (&[u8], &[u8]),
+  (kind, at, len, src): (OpKind, u64, u64, u64),
+  pos: &mut usize,
+  out: &mut Vec<u8>,
+) {
+  let at_u = usize::try_from(at).unwrap();
+  let len_u = usize::try_from(len).unwrap();
+  if at_u > *pos {
+    let end = at_u.min(previous.len());
+    out.extend_from_slice(previous.get(*pos..end).unwrap_or_default());
+    *pos = at_u;
+  }
+  match kind {
+    OpKind::Delete => *pos = pos.saturating_add(len_u),
+    OpKind::Truncate => *pos = previous.len(),
+    OpKind::Overwrite => {
+      let s = usize::try_from(src).unwrap();
+      out.extend_from_slice(&post[s..s + len_u]);
+      *pos = pos.saturating_add(len_u);
+    }
+    OpKind::Insert => {
+      let s = usize::try_from(src).unwrap();
+      out.extend_from_slice(&post[s..s + len_u]);
+    }
+    OpKind::Create => {}
+    other => panic!("unexpected op kind in multi-op model: {other:?}"),
+  }
+}
+
+/// Independent reference applier for sorted base-coordinate ops (`Insert`, `Overwrite`, `Delete`,
+/// `Truncate`), used as the oracle for multi-op `Repr::Tree` reservation tests.
+fn apply_sorted_ops_model(
+  previous: &[u8],
+  ops: &[(OpKind, u64, u64, u64)],
+  post: &[u8],
+) -> Vec<u8> {
+  let mut out = Vec::new();
+  let mut pos = 0usize;
+  for &op in ops {
+    apply_one_sorted_op((previous, post), op, &mut pos, &mut out);
+  }
+  if pos < previous.len() {
+    out.extend_from_slice(&previous[pos..]);
+  }
+  out
+}
+
+/// Deterministic 2–5 op increment mixing `Insert`, `Overwrite`, `Delete`, and `Truncate` on `"note"`.
+fn multi_op_note_step(step: usize, previous: &[u8]) -> (Vec<(OpKind, u64, u64, u64)>, Vec<u8>) {
+  if step == 0 {
+    let initial: Vec<u8> = (0..512usize)
+      .map(|i| u8::try_from((i * 13 + 7) % 251).unwrap())
+      .collect();
+    return (
+      vec![
+        (OpKind::Create, 0, 0, u64::MAX),
+        (OpKind::Insert, 0, 512, 0),
+      ],
+      initial,
+    );
+  }
+  let fill = u8::try_from((step * 17 + 33) % 251).unwrap();
+  let len_u64 = u64::try_from(previous.len()).unwrap();
+  if step == 19 {
+    let rep: Vec<u8> = (0..320usize)
+      .map(|i| u8::try_from((i * 19 + step) % 251).unwrap())
+      .collect();
+    return (
+      vec![
+        (OpKind::Truncate, 0, len_u64, u64::MAX),
+        (OpKind::Insert, 0, 320, 0),
+      ],
+      rep,
+    );
+  }
+  match step % 4 {
+    0 => (
+      vec![(OpKind::Overwrite, 10, 4, 0), (OpKind::Insert, 40, 8, 4)],
+      vec![fill; 12],
+    ),
+    1 => (
+      vec![
+        (OpKind::Insert, 8, 6, 0),
+        (OpKind::Overwrite, 30, 5, 6),
+        (OpKind::Delete, 60, 4, u64::MAX),
+      ],
+      vec![fill; 11],
+    ),
+    2 => (
+      vec![
+        (OpKind::Overwrite, 4, 3, 0),
+        (OpKind::Insert, 20, 12, 3),
+        (OpKind::Delete, 48, 4, u64::MAX),
+        (OpKind::Truncate, len_u64 - 8, 8, u64::MAX),
+      ],
+      vec![fill; 15],
+    ),
+    _ => (
+      vec![
+        (OpKind::Insert, 0, 6, 0),
+        (OpKind::Delete, 16, 4, u64::MAX),
+        (OpKind::Overwrite, 32, 6, 6),
+        (OpKind::Insert, 52, 8, 12),
+        (OpKind::Truncate, len_u64 - 6, 6, u64::MAX),
+      ],
+      vec![fill; 20],
+    ),
+  }
+}
+
+/// Submits or stages+publishes (after testing abandon) one multi-op step on `"note"`.
+fn submit_or_stage_note_step(
+  green: &mut Green,
+  inc: &Increment,
+  expected: &[Vec<u8>],
+  staged: bool,
+  version: u64,
+) {
+  if staged {
+    run_staged(green, inc, expected, true);
+    run_staged(green, inc, expected, false);
+  } else {
+    assert_eq!(green.submit(inc), Outcome::Accepted { version });
+  }
+}
+
+/// Runs a 28-step multi-op + `Truncate` schedule checking reservations, staging bounds, and readback.
+fn run_multi_op_tree_schedule(schedule: &str) {
+  let mut expected: Vec<Vec<u8>> = Vec::new();
+  let mut green = Green::new();
+  for step in 0..28usize {
+    let previous = expected.last().map_or(&[][..], Vec::as_slice);
+    let (ops, post) = multi_op_note_step(step, previous);
+    let inc = keyed_ops_inc(green.head(), "note", &ops, &post);
+    let before = green.retention_charge();
+    let reserved = green.staging_bound(&inc);
+    let staged = schedule.as_bytes()[step % schedule.len()] == b'p';
+    let version = u64::try_from(step + 1).unwrap();
+    submit_or_stage_note_step(&mut green, &inc, &expected, staged, version);
+    let next = apply_sorted_ops_model(previous, &ops, &post);
+    expected.push(next);
+    balanced(&green);
+    let growth = u64::try_from(green.retention_charge().saturating_sub(before)).unwrap();
+    assert!(
+      growth <= reserved,
+      "multi-op schedule {schedule} step {step}: growth {growth} > reserved {reserved}"
+    );
+    assert_note_versions(&green, &expected);
+  }
+}
+
+/// A-818 piece 2b multi-op + `Truncate` reservation bound on `Repr::Tree`. Do: drive 28 multi-op
+/// increments (2–5 ops per increment mixing `Insert`, `Overwrite`, `Delete`, partial `Truncate`,
+/// and whole `Truncate(0)`+`Insert`) across promotion into `Repr::Tree` under serial and mixed
+/// serial/staged schedules (`s`, `spsp`, `sssppp`). Expect: every step obeys `growth <= reserved`
+/// and per-step `staging_bytes <= staging_bound`, stays balanced, and reads every historical
+/// version byte-exact.
+#[test]
+fn multi_op_and_truncate_tree_schedules_stay_within_reservation_bound() {
+  for schedule in ["s", "spsp", "sssppp"] {
+    run_multi_op_tree_schedule(schedule);
   }
 }

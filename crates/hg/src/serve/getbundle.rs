@@ -3067,8 +3067,30 @@ mod stream_slice_tests {
     tip: Node,
   }
 
+  /// Generates `len` deterministic pseudo-random printable ASCII bytes (SplitMix64) so revlog
+  /// compression cannot shrink the chunk below its nominal size.
+  fn incompressible_body(seed: u64, len: usize) -> String {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+      state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+      let mut z = state;
+      z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+      let byte = u8::try_from((z ^ (z >> 31)) % 94).unwrap() + 0x21;
+      out.push(char::from(byte));
+    }
+    out
+  }
+
   /// Builds a 32-revision sized changelog fixture for `stream2` slicing tests.
   fn sized_fixture() -> SizedFixture {
+    sized_fixture_with_body(0)
+  }
+
+  /// Builds a 32-revision sized changelog fixture with `body_len` incompressible ASCII bytes
+  /// appended to each revision description.
+  fn sized_fixture_with_body(body_len: usize) -> SizedFixture {
     let mut store = ContentStore::new(8 * 1024 * 1024, 16 * 1024).unwrap();
     let mut index = HgIndex::new();
     let mut rows = BTreeMap::new();
@@ -3076,8 +3098,9 @@ mod stream_slice_tests {
     let mut lengths = Vec::new();
     let mut parent = NULL_NODE;
     for revision in 0..32u32 {
+      let body = incompressible_body(u64::from(revision), body_len);
       let text = format!(
-        "{}\nreviewer\n{revision} 0\n\nreview revision {revision}\n",
+        "{}\nreviewer\n{revision} 0\n\nreview revision {revision}{body}\n",
         "0".repeat(40)
       )
       .into_bytes();
@@ -3223,13 +3246,89 @@ mod stream_slice_tests {
     panic!("stream did not complete");
   }
 
+  struct DeferralTrace {
+    finished: bool,
+    revlog_bytes: u64,
+    deferred_turns: usize,
+    phaseroots_own_turns: usize,
+  }
+
+  fn contains_phaseroots(bytes: &[u8]) -> bool {
+    bytes
+      .windows(b"phaseroots".len())
+      .any(|w| w == b"phaseroots")
+  }
+
+  fn record_turn_deferral(
+    trace: &mut DeferralTrace,
+    (moved, total_revlog): (u64, u64),
+    (more, has_phaseroots): (bool, bool),
+  ) {
+    trace.revlog_bytes += moved;
+    trace.finished |= !more;
+    if trace.revlog_bytes != total_revlog {
+      return;
+    }
+    if moved > 0 && more && !has_phaseroots {
+      trace.deferred_turns += 1;
+    } else if moved == 0 && has_phaseroots {
+      trace.phaseroots_own_turns += 1;
+    }
+  }
+
+  /// Drives `answer` with per-turn `Admission::new(turn_room)` and records whether the final
+  /// revlog chunk turn deferred `phaseroots` onto its own dedicated turn.
+  fn drive_deferred_phaseroots(
+    answer: &mut Answering,
+    view: &Indexed<'_>,
+    fixture: &SizedFixture,
+    turn_room: u64,
+  ) -> (Vec<u8>, DeferralTrace) {
+    let total_revlog: u64 = fixture.lengths.iter().copied().map(u64::from).sum();
+    let mut wire = Vec::new();
+    let mut trace = DeferralTrace {
+      finished: false,
+      revlog_bytes: 0,
+      deferred_turns: 0,
+      phaseroots_own_turns: 0,
+    };
+    for _ in 0..2000 {
+      feed_want(answer, &fixture.rows, &fixture.chunks);
+      let _ = revlog_chunk::take_counts();
+      let wire_before = wire.len();
+      let mut tight = Admission::new(turn_room);
+      let more = answer.step(view, &mut tight, &mut wire).unwrap();
+      let moved = revlog_chunk::take_counts().kept.stored_bytes;
+      let has_phaseroots = contains_phaseroots(&wire[wire_before..]);
+      record_turn_deferral(&mut trace, (moved, total_revlog), (more, has_phaseroots));
+      if !more {
+        break;
+      }
+    }
+    (wire, trace)
+  }
+
   /// Room deferral of `phaseroots` at the end of a `stream2` turn. Do: stream a non-publishing
-  /// repository with a draft root using a per-turn `Admission` just large enough for one chunk
-  /// slice (or `phaseroots` alone), not both together. Expect: the stream completes across turns
-  /// without refusal and carries the `phaseroots` entry.
+  /// repository with incompressible revlog chunks (`L >= 200`) and a draft root using a per-turn
+  /// `Admission` in `[max_chunk, last_chunk + 31)`, leaving strictly less than the 31-byte
+  /// `phaseroots` header charge after the final revlog chunk. Expect: the final revlog chunk turn
+  /// returns `more == true` without `phaseroots` (`deferred_turns == 1`), a subsequent turn emits
+  /// `phaseroots` alone with zero revlog bytes (`phaseroots_own_turns == 1`), the stream completes
+  /// cleanly (`more == false`), and the wire stream starts with `HG20`.
   #[test]
   fn stream2_defers_phaseroots_when_turn_room_is_exhausted() {
-    let fixture = sized_fixture();
+    let fixture = sized_fixture_with_body(320);
+    let max_chunk = u64::from(fixture.lengths.iter().copied().max().unwrap());
+    let last_chunk = u64::from(*fixture.lengths.last().unwrap());
+    assert!(
+      last_chunk >= 200,
+      "incompressible chunk too small: {last_chunk}"
+    );
+    let turn_room = max_chunk + 10;
+    assert!(
+      turn_room < last_chunk + 31,
+      "turn_room {turn_room} must leave < 31 B after final chunk {last_chunk}"
+    );
     let roots = [crate::phases::PhaseHead {
       phase: crate::phases::Phase::Draft,
       node: fixture.tip,
@@ -3245,7 +3344,7 @@ mod stream_slice_tests {
       &fixture.index,
       &fixture.store,
       state,
-      (StepCopy::unlearned(256, 64), &mut init_room),
+      (StepCopy::unlearned(max_chunk, 64), &mut init_room),
     )
     .unwrap();
     let asked = Asked {
@@ -3255,24 +3354,19 @@ mod stream_slice_tests {
       ..Default::default()
     };
     let mut answer = Answering::begin(&view, &asked, &mut init_room).unwrap();
-    let mut wire = Vec::new();
-    let mut finished = false;
-    for _ in 0..2000 {
-      feed_want(&mut answer, &fixture.rows, &fixture.chunks);
-      // Enough for one step's header/chunk OR `phaseroots` alone, tight enough to trigger deferral
-      // when the final chunk shares a turn with `phaseroots`.
-      let mut tight = Admission::new(1024);
-      if !answer.step(&view, &mut tight, &mut wire).unwrap() {
-        finished = true;
-        break;
-      }
-    }
-    assert!(finished, "stream did not finish");
+    let (wire, trace) = drive_deferred_phaseroots(&mut answer, &view, &fixture, turn_room);
+    assert!(trace.finished, "stream did not finish");
+    assert_eq!(
+      trace.deferred_turns, 1,
+      "expected final revlog chunk turn to defer phaseroots"
+    );
+    assert_eq!(
+      trace.phaseroots_own_turns, 1,
+      "expected phaseroots alone on its own turn after revlogs"
+    );
     assert!(wire.starts_with(b"HG20"));
     assert!(
-      wire
-        .windows(b"phaseroots".len())
-        .any(|w| w == b"phaseroots"),
+      contains_phaseroots(&wire),
       "deferred phaseroots entry missing from stream2 payload"
     );
   }
