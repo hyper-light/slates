@@ -4391,8 +4391,11 @@
 > identity's marks aside; U6 BUILT, the seven chunk-free current maps forked into the stage; U7 BUILT, the content map
 > forked and U5's drain-first rule deleted; U8 BUILT, the content history forked with chunk-holding copies and a
 > stage's re-anchor in full, closing U7's gap; U9 BUILT, the commit's scalars the stage's own and the stage charged
-> (design's part 3c). Owed, in main's order of 03:10: the staged commit wired into `repository::push`'s landing, its
-> own integration red on that path (t_a752's 14 ms the bar). Found by reading (2026-11-28, not worked): `file_removed` keeps only a
+> (design's part 3c). Owed (main's rulings of 05:15 and 05:16): Unit A, staging the only commit path (its layered
+> re-anchor made stage-safe first, BUILT), every writer driven in one call where it runs in one, the in-place path
+> deleted; Unit B, git's stage spread over its ready turns through the prepared-updates seam, a standing stage given
+> up to any other writer (counted, bounded by the stale prepared update's rule), with its own integration red on
+> `repository::push`'s landing; the landing step's time is main's to measure. Found by reading (2026-11-28, not worked): `file_removed` keeps only a
 > path's latest removal, so `stack::levels`'s `== version` read (`levels.rs`:293) and its span read (:326) miss an
 > earlier removal that a later one overwrote.
 >
