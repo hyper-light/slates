@@ -1401,10 +1401,10 @@ pub(crate) fn reanchor(
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
-  repoints: Option<&mut Vec<Repoint>>,
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
-  // `repoints`: where a stage holds a layered re-anchor's repoint to its publish, so the published values naming the
-  // anchor read as before until then (A-752 part 3c Unit A, ruling L2); none, the anchor is repointed now.
+  // `repoints`: where the stage holds a layered re-anchor's repoint to its publish, so the published values naming the
+  // anchor read as before until then (A-752 part 3c Unit A, ruling L2).
   if layered_allowed()
     && let Some(overlaid) = overlay(&mut values, chunks, blocks, (block, ops), repoints)
   {
@@ -1519,7 +1519,7 @@ fn overlay(
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   (block, ops): (Block, &[Op]),
-  repoints: Option<&mut Vec<Repoint>>,
+  repoints: &mut Vec<Repoint>,
 ) -> Option<Reanchored> {
   let latest = values.last()?;
   let latest_list = latest.list_bytes();
@@ -1597,8 +1597,8 @@ fn overlay(
   {
     piece.epoch = number;
   }
-  // The anchor names the new block; the old one is let go (its overwritten bytes are the layer's): now, or at the
-  // stage's publish (A-752 part 3c Unit A), the published values naming the anchor reading it as before until then.
+  // The anchor names the new block and the old one is let go (its overwritten bytes are the layer's) at the stage's
+  // publish (A-752 part 3c Unit A), the published values naming the anchor reading it as before until then.
   blocks.hold(block);
   let repoint = Repoint {
     anchor,
@@ -1607,10 +1607,7 @@ fn overlay(
     number,
     starts: ranges.iter().map(|(start, _)| *start).collect(),
   };
-  match repoints {
-    Some(held) => held.push(repoint),
-    None => apply_repoint(chunks, blocks, repoint),
-  }
+  repoints.push(repoint);
   let mut value = Value {
     pieces: Vec::new(),
     len: 0,
@@ -1939,13 +1936,18 @@ mod tests {
       latest.supersede();
     }
     let block = files.block_of("f").unwrap();
+    // Published at once: no reader stands between this test's re-anchor and its repoint.
+    let mut repoints = Vec::new();
     let anchored = reanchor(
       values.iter_mut().collect(),
       chunks,
       files.blocks_mut(),
       (block, ops),
-      None,
+      &mut repoints,
     );
+    for repoint in repoints {
+      apply_repoint(chunks, files.blocks_mut(), repoint);
+    }
     let (value, anchored) = match anchored {
       Some(done) => (done.value, true),
       None => {
