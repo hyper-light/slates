@@ -12,8 +12,9 @@
 //! the commit's steps read and write the forks, every reader between steps the published ones ([`Forks`], U6 to U8):
 //! a reader's fold of the identity reads only what is published, and a node of the content history the stage copies
 //! holds its values' chunks (`history::HistoryHolders`), so the stage's copies and the published values release each
-//! chunk once. A staged commit re-anchors a changed file's history in full, never by the layered route, which repoints
-//! the path's shared anchor chunk (U8). The commit's scalars (the history's and the change index's running totals,
+//! chunk once. A layered re-anchor (A-803) under a stage holds its repoint of the path's shared anchor chunk to the
+//! publish, its layer taken back at a refusal (`history::Repoint`, Unit A): until the publish the anchor names its old
+//! block, so every published value naming it reads as before. The commit's scalars (the history's and the change index's running totals,
 //! the chunk table's byte counters, the commit's counters) are the stage's own while it runs ([`Scalars`], U9): a
 //! reader's retention charge between steps is the published one, the stage's bytes are what its scalars charge past
 //! it ([`Green::staging_bytes`]), at most the increment's reservation ([`Green::staging_bound`]). **Owed:** the
@@ -63,6 +64,9 @@ pub(super) struct Marks {
   pub(super) hardlinks: BTreeMap<String, Option<usize>>,
   /// The extended attributes' history's, by path and name.
   pub(super) xattrs: BTreeMap<(String, String), Option<usize>>,
+  /// The layered re-anchors' repoints held to the publish (A-752 part 3c Unit A, ruling L2): applied there, taken back
+  /// at a refusal.
+  pub(super) repoints: Vec<crate::history::Repoint>,
 }
 
 /// Marks where `key`'s history in `histories` stands, unless the stage marked it already: its entries, or none.
@@ -109,6 +113,7 @@ struct Scalars {
   changes_bytes: usize,
   chunks: crate::history::ChunkCounters,
   commit_paths_made: u64,
+  staged_layered: u64,
   named_buffers_freed: u64,
   commit_tree_paths: u64,
   node_moves_walked: u64,
@@ -201,6 +206,7 @@ impl Green {
       changes_bytes: self.changes_bytes,
       chunks: self.chunks.counters(),
       commit_paths_made: self.commit_paths_made,
+      staged_layered: self.staged_layered,
       named_buffers_freed: self.named_buffers_freed,
       commit_tree_paths: self.commit_tree_paths,
       node_moves_walked: self.node_moves_walked,
@@ -233,6 +239,7 @@ impl Green {
     std::mem::swap(&mut self.changes_bytes, &mut scalars.changes_bytes);
     self.chunks.swap_counters(&mut scalars.chunks);
     std::mem::swap(&mut self.commit_paths_made, &mut scalars.commit_paths_made);
+    std::mem::swap(&mut self.staged_layered, &mut scalars.staged_layered);
     std::mem::swap(
       &mut self.named_buffers_freed,
       &mut scalars.named_buffers_freed,
@@ -376,7 +383,12 @@ impl Green {
     }
     let Committing { run, applied, .. } = &mut staging.committing;
     let commit = run.commit.as_mut()?;
-    self.stage_marks = None;
+    // The layered re-anchors' anchors name their new blocks now, with the green's (A-752 part 3c Unit A).
+    if let Some(marks) = self.stage_marks.take() {
+      for repoint in marks.repoints {
+        crate::history::apply_repoint(&mut self.chunks, self.content.blocks_mut(), repoint);
+      }
+    }
     let version = self.publish_run(commit, run.id);
     Some((version, core::mem::take(applied)))
   }
@@ -392,6 +404,15 @@ impl Green {
     if let Some(forks) = staging.forks.take() {
       self.swap_scalars(&mut staging.scalars);
       self.release_forks(forks);
+      // The layered re-anchors' layers taken back, the anchors naming their old blocks still (A-752 part 3c Unit A).
+      let repoints = self
+        .stage_marks
+        .as_mut()
+        .map(|marks| std::mem::take(&mut marks.repoints))
+        .unwrap_or_default();
+      for repoint in repoints {
+        crate::history::drop_repoint(&mut self.chunks, self.content.blocks_mut(), repoint);
+      }
       self.swap_scalars(&mut staging.scalars);
     }
     let ended = staging
@@ -417,6 +438,7 @@ impl Green {
       symlinks,
       hardlinks,
       xattrs,
+      repoints: _,
     } = *marks;
     take_back(modes, &mut self.mode_history);
     take_back(specials, &mut self.special_history);
