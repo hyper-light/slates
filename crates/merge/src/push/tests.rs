@@ -1962,3 +1962,52 @@ fn a_build_waits_for_each_blob_not_at_hand_and_takes_its_unit_again() {
   assert_eq!(built.unwrap(), whole, "the same work as the one-call build");
   assert_eq!(waits, FILES, "one wait for each file the push changed");
 }
+
+/// A-752 part 3c Unit B, B3 (main's ruling of 2026-11-28 05:15, W3): a deferral claims the version after the head, a
+/// standing stage's own. Do: on a green at its first push's version, stand the stage of a second push's verdict and step
+/// it once, then defer a third push based at the head. Expect: deferred as the version after the head; the stage given
+/// up (its ticket finds none), counted once for the deferral, no bytes standing. Red with the deferral's give-up
+/// removed: the stage stands on under the version the deferral claimed.
+#[test]
+fn a_deferral_gives_a_standing_stage_up() {
+  let mut store = Store::default();
+  let mut green = Green::new();
+  let tree1 = put(&mut store, &files_of(&[("a", file(b"one\n"))]));
+  let built1 = build(&push(0, None, tree1, &head(1)), &green, &store, u64::MAX).unwrap();
+  assert_eq!(
+    green.submit(&built1.increment),
+    Outcome::Accepted { version: 1 }
+  );
+  let tree2 = put(&mut store, &files_of(&[("a", file(b"two\n"))]));
+  let built2 = build(
+    &push(1, Some(tree1), tree2, &head(2)),
+    &green,
+    &store,
+    u64::MAX,
+  )
+  .unwrap();
+  let crate::engine::Judgment::Accepted(held) = green.judge(&built2.increment) else {
+    panic!("the second push's verdict accepted");
+  };
+  let ticket = green.begin_standing(held);
+  assert!(
+    green.standing_step(ticket, &mut || true).is_some(),
+    "the stage stood a step"
+  );
+  let tree3 = put(&mut store, &files_of(&[("a", file(b"three\n"))]));
+  let head3 = head(3);
+  let third = push(1, Some(tree1), tree3, &head3);
+  assert_eq!(green.defer(DeferredPush::of(&third)), Some(2));
+  assert!(
+    green.take_standing(ticket).is_none(),
+    "the stage stood on past the deferral"
+  );
+  assert_eq!(
+    green.stages_given_up(),
+    crate::engine::GivenUp {
+      defer: 1,
+      ..crate::engine::GivenUp::default()
+    }
+  );
+  assert_eq!(green.standing_bytes(), 0);
+}

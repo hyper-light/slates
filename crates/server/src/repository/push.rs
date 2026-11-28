@@ -825,12 +825,14 @@ pub(crate) type StoreMove = (
 /// [`push`] of a git push whose objects `sealed` holds (A-662): the entry holds their record, and the repository's store
 /// commits them with `moves` between the register's guard and the entry's apply, each move resolved once the new
 /// branches are made: its green's key, and the version the entry leaves the green at. Appended, the store holds the
-/// objects; refused, `sealed` is as it was, for the push's next ref or to be given back.
+/// objects; refused, `sealed` is as it was, for the push's next ref or to be given back. Its updates are taken from
+/// `prepared` where its driver judged them ahead of the landing's step ([`PreparedCreates::judge_update_ahead`]; A-752
+/// part 3c Unit B, B1), as [`push_hg`]'s are.
 #[cfg_attr(not(test), allow(dead_code))] // Its caller outside tests is git's push path (A-654).
 pub(crate) fn push_sealed(
   state: &mut ShardState,
   (principal, repository): (&Principal, RepositoryId),
-  changes: Vec<BranchChange>,
+  (changes, prepared): (Vec<BranchChange>, Option<&mut PreparedCreates>),
   parts: EntryParts,
   (sealed, moves): (&mut crate::vcs_store::SealedPush, &[StoreMove]),
 ) -> Result<Appended, AppendRefused> {
@@ -840,7 +842,7 @@ pub(crate) fn push_sealed(
   push_holding(
     state,
     (principal, repository),
-    (changes, &[], None),
+    (changes, &[], prepared),
     parts,
     Some(Stored::Git((sealed, moves))),
   )
@@ -1714,24 +1716,10 @@ impl PreparedCreates {
       let BranchChange::Update { green, work } = change else {
         continue;
       };
-      let green = *green;
-      let twice = self.updates.iter().any(|update| update.green == green);
-      if twice || !update_admissible(state, repository, green) {
+      if !self.judge_update(state, repository, (*green, work)) {
         continue;
       }
-      let mut held = Held::default();
-      let verdict = secure_one(state, (green, work), &mut held)
-        .and_then(|()| judge_one(state, (green, work), &mut held));
       judged = true;
-      match verdict {
-        Ok(verdict) => self.updates.push(PreparedUpdate {
-          green,
-          work: work.id,
-          held,
-          verdict,
-        }),
-        Err(_) => held.give_back(state),
-      }
       if slates_rt::futures::now_ns() >= deadline {
         break;
       }
@@ -1740,6 +1728,71 @@ impl PreparedCreates {
       state.count(UPDATE_SLICES, 1);
     }
     self.next_update >= changes.len()
+  }
+
+  /// None planned and none judged: a git push's (A-752 part 3c Unit B, B1; main's ruling of 2026-11-28 05:15, W1), whose
+  /// driver judges each update ahead of its landing a command at a time ([`PreparedCreates::judge_update_ahead`]), its
+  /// creates owing their pushes (P2), so none is made ahead.
+  pub(crate) fn updates_only() -> PreparedCreates {
+    PreparedCreates {
+      planned: std::collections::VecDeque::new(),
+      made: Vec::new(),
+      updates: Vec::new(),
+      next_update: 0,
+    }
+  }
+
+  /// `work`, an update of `green` in `repository`, judged ahead of its landing's step as a slice of one, counted
+  /// ([`UPDATE_SLICES`]) where it was judged: [`PreparedCreates::judge_updates_some`]'s judging of each update. Whether
+  /// it was judged.
+  pub(crate) fn judge_update_ahead(
+    &mut self,
+    state: &mut ShardState,
+    repository: RepositoryId,
+    (green, work): (DbVolumeId, &mut Increment),
+  ) -> bool {
+    let judged = self.judge_update(state, repository, (green, work));
+    if judged {
+      state.count(UPDATE_SLICES, 1);
+    }
+    judged
+  }
+
+  /// Whether an update of `green` by the work `work` was judged ahead and is not yet taken.
+  pub(crate) fn judged_ahead(&self, green: DbVolumeId, work: &[u8; 32]) -> bool {
+    self
+      .updates
+      .iter()
+      .any(|update| update.green == green && &update.work == work)
+  }
+
+  /// One update judged ahead: its retention secured ([`secure_one`]) and its work judged in place ([`judge_one`]) at its
+  /// green's head, kept for the step to take. An update the step's plan would refuse (another repository's green, one
+  /// changed twice, a fenced or absent engine) is not judged; one whose judging refused is left for the step, which
+  /// refuses it as it would have, what it held given back. Whether it was judged.
+  fn judge_update(
+    &mut self,
+    state: &mut ShardState,
+    repository: RepositoryId,
+    (green, work): (DbVolumeId, &mut Increment),
+  ) -> bool {
+    let twice = self.updates.iter().any(|update| update.green == green);
+    if twice || !update_admissible(state, repository, green) {
+      return false;
+    }
+    let mut held = Held::default();
+    let verdict = secure_one(state, (green, work), &mut held)
+      .and_then(|()| judge_one(state, (green, work), &mut held));
+    match verdict {
+      Ok(verdict) => self.updates.push(PreparedUpdate {
+        green,
+        work: work.id,
+        held,
+        verdict,
+      }),
+      Err(_) => held.give_back(state),
+    }
+    true
   }
 
   /// The update judged ahead for `work` on `green`, taken, with what it holds, while its verdict still stands: accepted
