@@ -1171,7 +1171,7 @@ type ImportedWholeAndStepped = (
   u64,
   u64,
   (u64, u64, u64, u64),
-  (u64, u64, u64, (u64, u64)),
+  (u64, u64, u64, (u64, u64, u64, u64)),
 );
 
 /// `dump` imported on a store-backed shard: its youngest revision, the shard's longest step and its window, and the
@@ -1218,20 +1218,26 @@ fn imported_whole_and_stepped(name: &'static str, dump: Vec<u8>) -> ImportedWhol
         eprintln!(
           "OFFCPU {name} landing_off_cpu_most_ns={most} returned_steps={} returned_off_ns={} returned_bytes={} \
            slowest_fell_bytes={} slowest_off_ns={} prepare_large_frees={} kept_rooms_reused={reused} \
-           measure_large_frees={} committing_reaped={reaped}",
+           measure_large_frees={} committing_reaped={reaped} apply_large_frees={}",
           back.steps,
           back.off_ns,
           back.bytes,
           back.slowest.0,
           back.slowest.1,
           back.prepare_large_frees,
-          back.measure_large_frees
+          back.measure_large_frees,
+          back.apply_large_frees,
         );
         (
           most,
           back.prepare_large_frees,
           reused,
-          (back.measure_large_frees, reaped),
+          (
+            back.measure_large_frees,
+            reaped,
+            back.apply_large_frees,
+            count(state, crate::repository::push::VERSION_REAPED),
+          ),
         )
       });
       (
@@ -1667,7 +1673,15 @@ fn phases_line(name: &str, (wall_ns, cpu_ns): (u64, u64), spans: &[super::phase:
 /// reaper whole (`(measure_large_frees, committing_reaped)`; A-920, main's order of 2026-11-28 04:24: a 9,000-file
 /// revision's commit state, its 9,216,000-byte post-state among 8 large blocks, 15,250,904 bytes, was dropped on the
 /// shard at its measure's end, debug).
-fn measure_freed_nothing_large((large, reaped): (u64, u64)) {
+fn measure_freed_nothing_large((large, reaped, applied, versions): (u64, u64, u64, u64)) {
+  // A landing's apply let each version's run and step go to the reaper whole (A-920, main's ruling of 2026-11-28 08:09:
+  // a version's Applying, its read texts' 9,216,000 bytes among them, and its Staged were dropped on the shard, 11
+  // blocks of 64 KiB or more for a 9,000-file revision, debug).
+  assert_eq!(
+    applied, 0,
+    "the landings' apply freed {applied} blocks of 64 KiB or more letting versions go"
+  );
+  assert!(versions > 0, "no version's run was handed to the reaper");
   assert_eq!(
     large, 0,
     "the batch measures freed {large} blocks of 64 KiB or more"
