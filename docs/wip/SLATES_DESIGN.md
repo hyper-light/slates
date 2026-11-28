@@ -58419,9 +58419,9 @@ Applied in the same change to: part e's entry (its "Owed" closed), GAPS (A-247's
     through `history::HistoryHolders` (`Dim::{get_mut_held, insert_held, remove_held, release_fork_held}`): a node a
     fork copies holds every chunk its values name (`Value::hold`, a piece's first reference each), and the last node
     holding entries freed gives their chunks back, so a stage's copies and the published values release each chunk
-    once. A staged commit re-anchors a changed file's history in full (`history::reanchor`'s `layered` false while a
-    stage runs): the layered route repoints the path's shared anchor chunk to the new block and layers it, which every
-    published value naming it would read. That closes U7's gap. Red first: a stage given up after any turn leaves the
+    once. A staged commit re-anchored a changed file's history in full here (`history::reanchor`'s `layered` false while
+    a stage ran): the layered route repoints the path's shared anchor chunk, which the published values name (made
+    stage-safe in Unit A, below). That closes U7's gap. Red first: a stage given up after any turn leaves the
     content history, every value's bytes read through the chunks, the content map's live blocks and nodes and the
     chunk guard as they were (red: a reader saw the stage's content history at unit 8, and a stage given up after 8
     turns left it changed; U7's blocks, 6 against 5, back to the twin's); guards removed, each red: copies holding no
@@ -58430,6 +58430,35 @@ Applied in the same change to: part e's entry (its "Owed" closed), GAPS (A-247's
     unit 9, the anchor repointed). The chunk recount holds of a history with no layered anchor; a layer holds its
     overwritten bytes' chunk outside any value, so the overwrite tests hold every chunk's holds to what they were.
     Removed: `Dim::get_mut` (unit 1's), its one caller now `get_mut_held`.
+  - **U9, the commit's scalars the stage's own, and its stage charged** (main's rulings of 03:10 and 04:44). The
+    commit wrote its running totals in place as it went (the history's current, list, named and re-anchored figures,
+    the IPC history's bytes, the change index's bytes, the commit's counters) and so did the chunk table's byte
+    counters, all of which the retention charge and the status read. They are the stage's own now
+    (`staging::Scalars`, `history::ChunkCounters`): copied at its begin, swapped in for each step with its forks and
+    back after, written in at its publish, dropped at a refusal. The forks are given back against the stage's scalars,
+    at a refusal and at a publish alike, so what they alone held leaves the stage's totals, never the published ones.
+    The stage is charged: `Green::staging_bytes` is the retention its scalars charge past the published ones,
+    `Green::staging_bound` the increment's reservation (`history_reservation` and `changes_reservation`, A-16), stated
+    before the stage begins. The six-guard red written before U1 is retired (main's ruling of 04:44): its reader,
+    refusal and fork guards are U0 to U8's, its bytes and bound these. Red first (`engine::publish_tests`): the scalars
+    unchanged between every two steps and after a refusal at any turn (red: a reader saw the stage's scalars at unit
+    8; a stage given up after 8 turns left them changed; the same with the swap a no-op); after each publish the
+    serial twin's scalars and the history's running total its recount; the stage's bytes within the bound and, at its
+    last step, exactly the serial twin's retention growth by the same work (red with the bytes held at 0).
+  - **Unit A's first piece: the layered re-anchor stage-safe** (main's ruling L2 of 05:16). U8 kept a stage off the
+    layered route (A-803), which repoints the path's anchor chunk to the new block, so the published latest value,
+    reading the anchor whole, would read the stage's bytes. The route's other changes are harmless before the
+    repoint: the overwritten bytes' owned chunk is a new slot, and the new layer, made while the anchor still names
+    the old block, gives a published value at an older epoch the bytes the old block holds. So a stage holds only the
+    repoint to its publish (`history::Repoint`, in `staging::Marks`): `history::apply_repoint` names the new block at
+    the publish, `history::drop_repoint` takes the layer back at a refusal and lets the new block go. No copy and no
+    walk: the layered route's O(log + the bytes overwritten) stands under a stage. Counted: `staged_layered`. Red first
+    (`engine::copy_tests`, both drives): a staged one-byte overwrite driven in one call and spread over turns, a
+    reader between steps in the second, takes the layered route (counted above 0), reads as the serial twin's after
+    the publish, and given up leaves the history's values' bytes and every chunk's holds as before; the generated
+    staged overwrites hold every chunk's holds, as a multiset, to the serial twin's (slots are allocated in each one's
+    order). With the published chunk repointed at once, each red: "a layered stage given up left the history or a
+    chunk's holds changed" (one call); "a reader saw the stage's content history at unit 9" (over turns).
 - **Owed, named.** Units still one object's size: a blob read and laid whole, a tree's bytes copied once, the green's
   hard links, a copy's tree; the change build's end (the map's and trees' apply, O(the change)). Part 3: the entry apply in turns: the verdict
   (`Green::compute`, pure, A-658) made resumable and run in the ready turns, taken at the append by `judge_computed`;
@@ -66471,6 +66500,46 @@ Applied in the same change to:
   carries a page's piece whole; the copy only replaced the encoding. OWED: the 57k's cut count from the rerun with
   these counters, and main's ruling on carrying a piece in parts (the committed bytes by reference), which would take
   the copy out.
+- **Part 3, the cadence, under plan (a)** (2026-11-27, w-perf; main's rulings (ii), of 07:19 on the held term, and of
+  08:54 on plan (a), after 7acfd685c was reverted for losing a Subversion named text across a restart). A cut moves its
+  dirty pages' committed bytes whole however few entries changed, and at 894a1e111 a 57k push began 3,291 cuts copying
+  697,376,174 bytes: nearly all were the catch-up's chain, each cut's commit beginning the next at once, since the push
+  publishes almost nothing itself. The encoder keeps the bytes changed since the last cut began (`Encoder::changed`)
+  and the frees the content arena holds for the committed cut (`Encoder::hold`), and a cut is due (`Encoder::due`)
+  when asked, or when the two come to its cost, the dirty pages' committed bytes (`Encoder::cut_cost`).
+  - **Every publication asks** (`verbs::publish_shard`): every caller is a barrier something waits behind (a FUSE
+    close, an NFS reply, a landing, a relief, a homes ticket, a test's `publish_every_shard`), so a change made before
+    the call is in the image once its catch-up ends, as before the cadence. 7acfd685c had let a publication defer its
+    cut, and the barriers other than a ticket's wait lost what they persisted.
+  - **Only the chain is gated**: the catch-up's own publication asks for nothing (`verbs::publish_shard_unasked`), so a
+    cut's commit begins the next only once it is due, and otherwise the chain stops (counted
+    `vcs_store.image.chain_stopped`) and its changes wait for the next publication or the sweep.
+  - **The sweep takes the changes first** (`content_holder::image_retry_owed`): it drains what no publication drained,
+    begins the cut where it is due by bytes (counted `vcs_store.image.sweep_cuts`), and asks for it where the shard
+    has settled idle, nothing allocated since the last pass's give-back (`vcs_store.image.idle_cuts`). At 81950e77c it
+    looked before draining, saw nothing waiting, and a push that published nothing held a peak of 161,943,552 bytes of
+    frees until its ticket. `vcs_store.image.held_deferred_peak_bytes` is the most held at a drain since start.
+  - **Reds**: `a_publication_carries_every_change_made_before_it_once_its_cut_is_caught_up` (red at 7acfd685c: the
+    publication deferred its cut) with w-svn's two Subversion restart tests; `a_cut_nobody_waits_on_begins_once_its_
+    changes_come_to_its_cost` (the chain: let-goes while cuts are encoded, a cut at each commit asked against the
+    cadence: 132 cuts and 1,884,475 bytes copied and encoded against 2 and 171,629);
+    `a_deferred_cut_holds_no_more_freed_bytes_than_it_would_cost` (a busy shard's sweep bounds the held frees: 5 cuts
+    before idle, at most a cut's cost and one let-go's frees held; red without the held term);
+    `a_settled_sweep_pass_cuts_the_changes_no_publication_drained` (red at 81950e77c: no cut). The oracle's catch-up
+    publishes unasked, as the task does, and asserts some commit stopped the chain.
+  - **The sweep looks early when frees pile up** (main's 57k of 2026-11-27 16:55 on 8974631df: 3 of 3 good, 104 to
+    124 s, but a held peak of 357,847,040 bytes in run 3, against 81950e77c's 148 to 162 MB). The sweep looked once an
+    interval (the liveness budget, seconds), so the cut's cost was measured only that often and a push that freed
+    faster held an interval's frees before each look. Now each drain sets a look (`Encoder::hold`): the waiting cut's
+    cost, or twice the frees held then, whichever is more; and every borrow's close compares the arena's deferred
+    bytes with it, one gauge against one threshold, bringing the pass forward to now (`idle_sweep::arm_now`) where no
+    cut is in flight and the frees have passed it (`Encoder::held_past_look`). Past the cost that is at most one look
+    a doubling, log2(held / cost) and one. Each doubling of the held peak is logged with the cadence's state. Reds:
+    `frees_held_past_the_waiting_cuts_cost_bring_the_sweep_forward` (163,840 bytes held against a cut costing 26,885:
+    the pass armed for now; an interval on without the look) and its twin
+    `frees_no_cut_gives_back_ask_one_look_a_doubling` (nothing dirty, frees rising a byte at a time to 65,536: 17
+    looks).
+  - OWED: main's 57k round with samplers on this tip (cuts, copied bytes, held peak well under 149 MB, wall time).
 - **Applied in the same change to:** `crates/server/src/image_pages.rs` (the encoder's lasts and least changes,
   `append_page`, `entry_ends`, `CommittedPiece`, `Encoder::appends`, `append`, `split_appended`, `dirty_whole`); the
   goal 93 line in GAPS (A-923's entry). Part 2: `image_pages.rs` (`Marked`, `EntryCoordinate`, `Changed`, `PieceCut`,

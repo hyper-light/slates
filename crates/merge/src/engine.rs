@@ -1636,6 +1636,8 @@ pub struct Green {
   /// The changed paths' Strings a commit made, each the one its change entry keeps (A-920 3m's non-vacuity count: one a
   /// distinct path the effects change, made once).
   commit_paths_made: u64,
+  /// The layered re-anchors taken under a stage, their repoint held to its publish (A-752 part 3c Unit A).
+  staged_layered: u64,
   /// The effects commits walked for their node moves ([`Green::node_moves`]; A-920: none where no node has a link and
   /// the version makes none, since then no link survives a home; a move of 9,000 files had walked its 18,000 effects in
   /// one unit, 7.99 ms debug, finding no move).
@@ -5303,15 +5305,16 @@ impl Green {
   /// go and the history keeps only what the change overwrote or removed. The file's block named whole (A-728) with
   /// nothing re-anchored for a path with no latest value, or one the ops keep nothing of.
   fn content_value(&mut self, path: &str, ops: &[Op]) -> crate::history::Value {
-    // A staged commit re-anchors in full: the layered route repoints the path's shared anchor chunk, which the
-    // published values name too (A-752 part 3c U8).
-    let layered = self.stage_marks.is_none();
+    // A staged commit holds a layered re-anchor's repoint of the path's shared anchor chunk to its publish, so the
+    // published values naming it read as before until then (A-752 part 3c Unit A, ruling L2).
     let Green {
       content_history,
       chunks,
       content,
+      stage_marks,
       ..
     } = self;
+    let repoints = stage_marks.as_mut().map(|marks| &mut marks.repoints);
     let block = content.block_of(path);
     let mut holders = crate::history::HistoryHolders {
       chunks,
@@ -5331,7 +5334,7 @@ impl Green {
           holders.chunks,
           holders.blocks,
           (block, ops),
-          layered,
+          repoints,
         )
       });
     let Some(anchored) = anchored else {
@@ -5344,7 +5347,12 @@ impl Green {
       blocks_cut,
       bytes_cut,
       values,
+      layered,
     } = anchored;
+    // A layered re-anchor under a stage, counted (A-752 part 3c Unit A's non-vacuity).
+    if layered && self.stage_marks.is_some() {
+      self.staged_layered = self.staged_layered.saturating_add(1);
+    }
     self.history_reanchored_values = self
       .history_reanchored_values
       .saturating_add(u64::try_from(values).unwrap_or(u64::MAX));

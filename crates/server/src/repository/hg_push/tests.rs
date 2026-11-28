@@ -84,6 +84,9 @@ pub(crate) struct Made {
   pub(crate) text: Vec<u8>,
   pub(crate) manifest: (Node, Node, Vec<u8>),
   pub(crate) file: (Vec<u8>, Node, Vec<u8>),
+  /// The file's revision it changes and that revision's text, where it changes a file its parent holds ([`edited`]):
+  /// what a changegroup sends its file revision as a delta over. None for a file it adds.
+  pub(crate) file_base: Option<(Node, Vec<u8>)>,
 }
 
 /// The fixtures' repository rebuilt from its texts as 7.2's `commit` writes them (§4.17.3 decision 7's fields).
@@ -123,10 +126,67 @@ pub(crate) fn history_of(commits: &[Commit]) -> Vec<Made> {
       text: changeset,
       manifest: (manifest, parent_manifest, text),
       file: (path.as_bytes().to_vec(), file, bytes.to_vec()),
+      file_base: None,
     });
     manifests.push(entries);
   }
   made
+}
+
+/// A changeset on `made[parent]` that changes `path`, a file the parent's manifest holds, to `bytes`, described
+/// `description`, on `default`: its file revision's first parent the parent's revision of `path`, so a changegroup
+/// sends it as a delta over that revision's text, `base` ([`changegroup`]), as most real pushes carry their files:
+/// what a push's intake meets as a delta on a base that may have landed and been let go (A-767 C1).
+pub(crate) fn edited(
+  made: &[Made],
+  parent: usize,
+  (path, bytes, base): (&str, &[u8], &[u8]),
+  description: &str,
+) -> Made {
+  let at = &made[parent];
+  let mut entries = manifest_entries(&at.manifest.2);
+  let held = entries
+    .iter()
+    .position(|(name, _)| name.as_slice() == path.as_bytes())
+    .expect("the parent's manifest holds the path");
+  let base_node = entries[held].1;
+  let file = node::compute(&base_node, &NULL_NODE, bytes).unwrap();
+  entries[held].1 = file;
+  let text: Vec<u8> = entries
+    .iter()
+    .flat_map(|(path, node)| [path.as_slice(), b"\0", hex(node).as_bytes(), b"\n"].concat())
+    .collect();
+  let manifest = node::compute(&at.manifest.0, &NULL_NODE, &text).unwrap();
+  let changeset = format!("{}\ntest\n0 0\n{path}\n\n{description}", hex(&manifest)).into_bytes();
+  Made {
+    node: node::compute(&at.node, &NULL_NODE, &changeset).unwrap(),
+    p1: at.node,
+    text: changeset,
+    manifest: (manifest, at.manifest.0, text),
+    file: (path.as_bytes().to_vec(), file, bytes.to_vec()),
+    file_base: Some((base_node, base.to_vec())),
+  }
+}
+
+/// A manifest's text as its entries, each a path and its file node, in its order.
+fn manifest_entries(text: &[u8]) -> Vec<(Vec<u8>, Node)> {
+  text
+    .split(|byte| *byte == b'\n')
+    .filter(|line| !line.is_empty())
+    .map(|line| {
+      let split = line
+        .iter()
+        .position(|byte| *byte == 0)
+        .expect("a manifest line names its path");
+      let digits = std::str::from_utf8(&line[split + 1..]).expect("its node in hex");
+      let mut node = [0u8; 20];
+      for (at, byte) in node.iter_mut().enumerate() {
+        let pair = digits.get(2 * at..2 * at + 2).expect("two hex digits");
+        *byte = u8::from_str_radix(pair, 16).expect("a hex digit pair");
+      }
+      (line[..split].to_vec(), node)
+    })
+    .collect()
 }
 
 /// A revision sent as its full text against the null node, its second parent none.
@@ -145,13 +205,20 @@ fn full_text(node: Node, p1: Node, link: Node, data: &[u8]) -> Revision<'_> {
   }
 }
 
-/// A changegroup 03 of the changesets `which`, every revision a full text against the null node.
+/// A changegroup 03 of the changesets `which`, every revision a full text against the null node but a file revision
+/// that changes a file its parent holds ([`Made::file_base`]), sent as a delta over that base.
 pub(crate) fn changegroup(made: &[Made], which: &[usize]) -> ChangegroupPart {
   let mut deltas: Vec<Vec<u8>> = Vec::new();
   for at in which {
-    for text in [&made[*at].text, &made[*at].manifest.2, &made[*at].file.2] {
+    for (kind, text) in [&made[*at].text, &made[*at].manifest.2, &made[*at].file.2]
+      .into_iter()
+      .enumerate()
+    {
       let mut encoded = Vec::new();
-      delta::encode_full_text(text, &mut encoded).unwrap();
+      match (&made[*at].file_base, kind) {
+        (Some((_, base)), 2) => delta::encode_lines(base, text, &mut encoded).unwrap(),
+        _ => delta::encode_full_text(text, &mut encoded).unwrap(),
+      }
       deltas.push(encoded);
     }
   }
@@ -173,12 +240,12 @@ pub(crate) fn changegroup(made: &[Made], which: &[usize]) -> ChangegroupPart {
   for (index, at) in which.iter().enumerate() {
     let made = &made[*at];
     let start = revisions.len();
-    revisions.push(full_text(
-      made.file.1,
-      NULL_NODE,
-      made.node,
-      &deltas[3 * index + 2],
-    ));
+    let mut revision = full_text(made.file.1, NULL_NODE, made.node, &deltas[3 * index + 2]);
+    if let Some((base, _)) = &made.file_base {
+      revision.p1 = *base;
+      revision.base = *base;
+    }
+    revisions.push(revision);
     files.push(Group {
       name: made.file.0.as_slice(),
       revisions: start..start + 1,
@@ -957,6 +1024,83 @@ fn a_pushs_landed_segments_are_counted_by_section() {
       "each section counted: {counted:?}"
     );
   });
+}
+
+/// Shape: the files [`a_push_of_deltas_over_bases_a_push_before_let_go_brings_each_base_back`] pushes and then changes.
+const DELTA_FILES: usize = 8;
+
+/// A-767 C1, the delta fixture's use ([`edited`]): most real pushes carry a file changed as a delta over the revision a
+/// push before landed. Do: push [`DELTA_FILES`] files of a window each (their texts let go once their segments are
+/// durable), then a push changing each by a line, sent as deltas over those revisions. Expect both pushes accepted and
+/// every base brought back from the node's store (`vcs.hg.push_base_store_reads`).
+#[test]
+fn a_push_of_deltas_over_bases_a_push_before_let_go_brings_each_base_back() {
+  let (added, changed, brought) = crate::test_store::run_on_stored_shard(|| async move {
+    let hg = Hg::made("deltas").await;
+    let window =
+      crate::repository::svn_commit::tests::on(|state| state.store.content.chunk_bytes());
+    let text = |file: usize, changed: bool| -> Vec<u8> {
+      let mut text = Vec::new();
+      let mut line = 0usize;
+      while text.len() < window {
+        let edit = if changed && line == 0 { " changed" } else { "" };
+        text.extend_from_slice(format!("file {file} line {line}{edit}\n").as_bytes());
+        line += 1;
+      }
+      text
+    };
+    let commits: Vec<Commit> = (0..DELTA_FILES)
+      .map(|at| -> Commit {
+        let path: &'static str = Box::leak(format!("file-{at}").into_boxed_str());
+        let bytes: &'static [u8] = Box::leak(text(at, false).into_boxed_slice());
+        ("add", path, bytes, at.checked_sub(1), "default")
+      })
+      .collect();
+    let mut made = history_of(&commits);
+    let first: Vec<usize> = (0..DELTA_FILES).collect();
+    let added = pushed_bytes_to(
+      hg.repository,
+      &crate::vcs_http::daemon_edge_tests::history_bundle(&made, &first),
+    )
+    .await;
+    for at in 0..DELTA_FILES {
+      let parent = made.len() - 1;
+      let next = edited(
+        &made,
+        parent,
+        (&format!("file-{at}"), &text(at, true), &text(at, false)),
+        "change",
+      );
+      made.push(next);
+    }
+    let second: Vec<usize> = (DELTA_FILES..2 * DELTA_FILES).collect();
+    let changed = pushed_bytes_to(
+      hg.repository,
+      &crate::vcs_http::daemon_edge_tests::history_bundle(&made, &second),
+    )
+    .await;
+    let brought = crate::repository::svn_commit::tests::on(|state| {
+      state
+        .refusals
+        .get(super::BASE_STORE_READS)
+        .copied()
+        .unwrap_or(0)
+    });
+    (added, changed, brought)
+  });
+  assert!(
+    matches!(added, Outcome::Accepted(_)),
+    "the first push: {added:?}"
+  );
+  assert!(
+    matches!(changed, Outcome::Accepted(_)),
+    "the second push: {changed:?}"
+  );
+  assert_eq!(
+    brought,
+    u64::try_from(DELTA_FILES).unwrap(),
+    "every base brought back from the node's store"
+  );
 }
 
 /// Bookmark `mark` pushed to repository `id` at `node` alone (a `bookmarks` part, as `hg push -B` sends one for a
@@ -4021,4 +4165,103 @@ fn a_holders_replica_of_an_owed_line_is_made_and_reads_as_the_owners_line() {
     replica.0
   );
   assert_eq!(replica, owner, "the replica's tree is the owner's");
+}
+
+/// Every file revision repository `id` holds: its bytes' identity (what a landing lets go, A-767 C1) and its text's
+/// length.
+fn file_texts_of(state: &ShardState, id: RepositoryId) -> Vec<([u8; 32], u64)> {
+  let (content, store) = state.vcs_stores.mercurial_ref(id).expect("the store");
+  let index = &store.index;
+  let paths: Vec<Vec<u8>> = index.file_logs(content).map(<[u8]>::to_vec).collect();
+  paths
+    .iter()
+    .flat_map(|path| {
+      let log = Log::File(path);
+      (0..index.len(content, log))
+        .filter_map(move |rev| index.revision(content, log, rev))
+        .map(|row| (row.bytes.0, row.len))
+    })
+    .collect()
+}
+
+/// The shard's counts of a line's owed build's file texts read back, its asks of them, the stream store's asks, and the
+/// changeset and manifest texts its layout read (`hg_push::OWED_LOG_TEXTS_READ`, two wants each).
+fn text_asks_counted(state: &ShardState) -> [u64; 4] {
+  let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+  [
+    count(crate::green_ready::MATERIALIZE_TEXTS_ASKED),
+    count(crate::green_ready::MATERIALIZE_TEXT_ASKS),
+    count(crate::vcs_store::hg_view::STORE_ASKS),
+    count(crate::repository::hg_push::OWED_LOG_TEXTS_READ),
+  ]
+}
+
+/// Goal 93, the incremental push's 12.2x (main 01a20182's rulings of 2026-11-28 03:44 and 03:47: a line's owed build
+/// read 2,384 let-go texts back an ask each, a row's want and a text's, 4,780 store asks at about 1.25 ms of waiting
+/// each). Do: push a history of [`WIDE_TREE`] changesets, each adding a file, and one new line on it, owing its push;
+/// let every file revision's text go (`name_holds::let_go_landed_texts`; the landing lets them go already, so it frees
+/// what is left, none here); read the line through the door. Expect: the
+/// line made; its texts read back, many (non-vacuity: at least the tree's files); its asks of them at most the batches
+/// the step's bytes allow (`hg_view::text_bytes_a_step`) over the texts' bytes, one more for the first, whatever its
+/// length; and the changeset store asked at most two asks (a rows' want and a texts') for each, and two for each
+/// changeset or manifest text its layout read. Red before: two asks a text, 406 store asks for 201 texts.
+#[test]
+fn t_goal93_an_owed_lines_let_go_texts_are_asked_a_batch_an_ask() {
+  let (made, all) = wide_history(WIDE_TREE, 2);
+  let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
+  let seen = crate::test_store::run_on_stored_shard(move || async move {
+    let hg = Hg::made("batched-texts").await;
+    let pushed = pushed_bytes_to(hg.repository, &bundle).await;
+    let (owing, texts, freed, before) = crate::repository::svn_commit::tests::on(|state| {
+      let owing = owing_lines(state, hg.repository);
+      let texts = file_texts_of(state, hg.repository);
+      let identities: Vec<[u8; 32]> = texts.iter().map(|(identity, _)| *identity).collect();
+      let freed = crate::vcs_store::name_holds::let_go_landed_texts(state, &identities);
+      (owing, texts, freed, text_asks_counted(state))
+    });
+    let mut pinned = crate::green_ready::Pinned::default();
+    let made = match owing.first() {
+      Some(green) => crate::green_ready::made_for(*green, &mut pinned).await,
+      None => None,
+    };
+    let (after, batch) = crate::repository::svn_commit::tests::on(|state| {
+      (
+        text_asks_counted(state),
+        crate::vcs_store::hg_view::text_bytes_a_step(state),
+      )
+    });
+    drop(pinned);
+    (
+      pushed,
+      owing.len(),
+      (texts, freed),
+      made,
+      (before, after),
+      batch,
+    )
+  });
+  let (pushed, owing, (texts, freed), made, (before, after), batch) = seen;
+  let [read, asks, store_asks, layout_texts] = [0, 1, 2, 3].map(|at| after[at] - before[at]);
+  let bytes: u64 = texts.iter().map(|(_, len)| len).sum();
+  let batches = bytes.div_ceil(batch.max(1)) + 1;
+  eprintln!(
+    "batched texts: {owing} owing, {} file revisions ({bytes} B, {freed} B let go), {read} read back in {asks} asks, \
+     {store_asks} store asks ({layout_texts} layout texts); a batch {batch} B, {batches} batches at most",
+    texts.len()
+  );
+  assert!(matches!(pushed, Outcome::Accepted(_)), "{pushed:?}");
+  assert_eq!(made, Some(true), "the line read was made");
+  assert!(
+    read >= u64::try_from(WIDE_TREE).unwrap(),
+    "the line's texts read back: {read}"
+  );
+  assert!(
+    asks <= batches,
+    "{asks} asks of {read} texts, at most {batches} batches"
+  );
+  assert!(
+    store_asks <= 2 * (batches + layout_texts),
+    "{store_asks} store asks for {read} texts and {layout_texts} layout texts, at most {} for {batches} batches",
+    2 * (batches + layout_texts)
+  );
 }

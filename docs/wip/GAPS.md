@@ -782,6 +782,20 @@
 > diff reversed both pass, 2 of 2. Its 57k effect, measured before the revert (main's a930-57k run 1 at 81950e77c, load
 > 62-66): cuts 3,291 to 5, bytes copied 697,376,174 to 7,084,213, held-deferred peak 148,221,952 bytes, resident after
 > the push 845,504 KiB (834,960 at 894a1e111). Re-lands with the restart's red first (w-perf).
+> **Part 3 RE-LAND BUILT, not landed (w-perf, 2026-11-27; main's plan (a) of 08:54):** every publication asks for its
+> cut, so no barrier defers one; the byte rule gates only the catch-up's chain (`verbs::publish_shard_unasked`); the
+> sweep drains before it looks, begins a due cut while busy and asks for one once idle. Reds: the restart rule
+> (image-level and w-svn's two tests), the chain, the held bound under a busy sweep, the sweep's look. HELD for main's
+> 57k round with samplers (it reverted once on persistence). Its first round (8974631df): 3 of 3 good at 104 to 124 s,
+> but a held peak of 357,847,040 bytes, the sweep looking an interval apart; the pass now comes forward once the frees
+> pass the waiting cut's cost (at most a look a doubling). Then (2026-11-27 evening): the peaks "inside one borrow"
+> were window chunks held for an in-flight cut (`arena_windows::ChunkWindows::held_for_cut`), owed at its commit and
+> freed at the next lend, which no gauge counted; one gauge counts them now (`content_holder::held_now`, 864cb01c4),
+> and a catch-up wake spends the held frees past what its cut has left (676907166's successor): red, a wake held to a
+> copy slice, 2,887,680 bytes held over 15 wakes for a cut spending 797,914; now 389,120 over 5 for 750,734. A cut's
+> cost read at its begin undercounts (a fresh page is split as it is encoded); `due()` and the early look read the
+> same committed bytes, so both begin cuts and looks sooner, never later. OWED: main's 57k on the true gauge, then on
+> the per-wake spend.
 > **HELD (main 01a20182, 2026-11-22 15:40):** no landed pack is let go or owed from a push's commit (`vcs_store::commit`),
 > since r52 (the big Studio, main 6f6e87d82) found readers that do not bring a let-go window back: once git/git's push
 > ended and its pack was let go, every fetch was refused `Store(Unreadable)` (the advertisement's tag peel through
@@ -1375,6 +1389,44 @@
 > `repository.svn_commit.entry_index_reused`, `_made`, `_let_go`, charged and bounded as the buffer is), taken by a
 > landing's entry and an import batch's measure in turn; the wide move's test holds both rooms reused. The whole
 > (unstepped) encoder, `encoded_len`, the decoder and the computed verdict's wire read the same index, built fresh.
+
+> **A-920 the pile by phase, and an import batch's commit state to the reaper BUILT (w-svn, 2026-11-28; main's rulings
+> of 04:18 and 04:24).** A test-only probe of the shard thread's frees by import phase (one debug run of each wide test
+> at c29c18c7c, patch 162 alone) ranked them: between the history's polls (other tasks) 53-91 MB; landing.apply 26-37
+> MB; stage.recording 24-30 MB (not the 374 MB of 2026-11-27's table, before the holds and arena fixes);
+> landing.identity 4-28 MB; stage.measuring 15-18 MB in 12-17 frees; the rest under 18 MB each. stage.measuring's
+> were large blocks, the stall's shape: `ImportBatch::measure_pending` dropped the version's `Committing` on the shard
+> (8 blocks of 64 KiB or more, 15,250,904 bytes for 9,000 files, its post-state 9,216,000). It now goes to the reaper
+> whole (`let_go_committing`, `repository.import.committing_reaped`); at the reaper's bound `reaper::reap`'s rule
+> holds, dropped in place and counted (`repository.import.committing_dropped_inline`). Red by count: the measures'
+> frees of 64 KiB or more on the shard (`staging::returned`'s `measure_large_frees`) 8 (copy) and 12 (move) to 0, both
+> wide tests (88 % of memory free, patch 164's count hooks alone for the red). Main's three-arm run (2026-11-28 04:21)
+> found the page return a run's condition, not a commit's: 1b7ea3a12 returned pages in 1 of 6 runs there, where w-svn's
+> probe-patched runs of it had every time; so page-return figures carry their patches and free memory, and the gates
+> are counts. Next by main's order: the tasks behind "between polls", by task and size (probe first); then
+> landing.apply and stage.recording, small blocks.
+
+> **A-920 the large frees by task and phase, and a landing's version to the reaper BUILT (w-svn, 2026-11-28; main's
+> rulings of 05:01, 07:34 and 08:09).** By task (probe 167, 88 % free): the import's history made 216-278 frees of 64 KiB
+> or more (94-114 MB); the green's checkpoint task (`checkpoint_in_turns`, w-shared's) 9-25 (4.6-10.7 MB); the image
+> encoder's catch-up (w-perf's) 15-16; the serve loop up to 12. The history's by phase (probe 168, 89 % free): about 200
+> (copy) to 300 (move) in all, of two kinds: (a) power-of-two capacities, lists growing by doubling, most of the staging
+> phases' (stage.committing 33-44, stage.canonical 26-34, stage.build 16-21, stage.check 12, stage.judging 8-19 and much
+> of stage.recording's 22-25); (b) exact multiples of the 9,000 paths, lists dropped whole at a phase's end. landing.apply
+> led by bytes (34-52, 22-29 MB). A site probe (169, backtraces, its own step times not claimed) named its 34: a
+> finished version's `Applying` dropped at `RecordedBatch::run_slice`'s end (its read texts' 9,216,000 bytes, 2 MiB,
+> 1 MB of effects and more), its `Staged` at `version_ended`'s end, and 23 growth frees inside merge's apply (kind (a)).
+> The texts are read again from the content plane for the apply (moved into `Applying`, not copied); carrying staging's
+> read instead would hold about 9 MB a staged version for a batch's life against A-760, so the second read stays (main's
+> ruling (i)). Now `push::let_go_version` hands the run and the step to the reaper whole
+> (`repository.import_batch.version_reaped`; at the reaper's bound `reaper::reap`'s rule, dropped in place and counted,
+> `repository.import_batch.version_dropped_inline`). Red by count, deterministic: the apply's frees of 64 KiB or more
+> letting a version go (`staging::returned`'s `apply_large_frees`) 11 (copy) and 18 (move), the explicit in-place
+> let-go before the change (86 % free, patch 170), to 0. Next by main's order: stage.recording the same way; then kind
+> (a) as one rule (reserve once at a length the work knows before the phase fills, its source on a doc line, a kept room
+> only where no length is known; the rule in the design's staging section; red: the staging phases' growth frees of
+> 64 KiB or more to 0, sites named; kind (b) to the reaper unless moved on); then the checkpoint task's (tell w-shared
+> first) and the image catch-up's (tell w-perf first).
 
 > **Open (A-920, w-svn, 2026-11-26; goal 93): a wide import's steps under 1 ms.** The staging's steps, the commit and
 > the landing's entry are sliced (A-920 pieces 1-6b, 7a, 7b), and the checkpoint's identity fold takes at most the step ceiling a
@@ -4360,9 +4412,12 @@
 > alike; U3 BUILT, the change index; U4 BUILT, `file_removed` and the `*_changed` maps written aside; U5 BUILT, the
 > identity's marks aside; U6 BUILT, the seven chunk-free current maps forked into the stage; U7 BUILT, the content map
 > forked and U5's drain-first rule deleted; U8 BUILT, the content history forked with chunk-holding copies and a
-> stage's re-anchor in full, closing U7's gap (design's part 3c). Owed, in main's order of 03:10: the commit's scalars
-> written back at the publish, then the staged commit wired into `repository::push`'s landing (t_a752's 14 ms the
-> bar). Found by reading (2026-11-28, not worked): `file_removed` keeps only a
+> stage's re-anchor in full, closing U7's gap; U9 BUILT, the commit's scalars the stage's own and the stage charged
+> (design's part 3c). Owed (main's rulings of 05:15 and 05:16): Unit A, staging the only commit path (its layered
+> re-anchor made stage-safe first, BUILT), every writer driven in one call where it runs in one, the in-place path
+> deleted; Unit B, git's stage spread over its ready turns through the prepared-updates seam, a standing stage given
+> up to any other writer (counted, bounded by the stale prepared update's rule), with its own integration red on
+> `repository::push`'s landing; the landing step's time is main's to measure. Found by reading (2026-11-28, not worked): `file_removed` keeps only a
 > path's latest removal, so `stack::levels`'s `== version` read (`levels.rs`:293) and its span read (:326) miss an
 > earlier removal that a later one overwrote.
 >
@@ -5405,10 +5460,11 @@
 > each at what the one before measured, and keeps the last round's (a walk of the whole history in one go missed the
 > walks' restart a step pays). Held by `a_shards_first_gathering_steps_are_held_to_their_slice_at_the_probes_first_cost`
 > (hg), `t_first_cost_a_fresh_daemons_first_stream_is_held_to_its_slice` (a fresh daemon's first stream, its median
-> gathering step) and `the_boot_profile_measures_a_gathered_rows_cost_with_its_inputs`. OPEN: one release run before
-> main's 01:19 ruling (the measurement is main's) read the probe at 739 ns a row against about 84 learned online, so a
-> shard's first stream is held to its slices but about a row a step until it learns; main's release run is requested
-> (run-requests.md) to read the probe against the learned cost.
+> gathering step) and `the_boot_profile_measures_a_gathered_rows_cost_with_its_inputs`. Main's release runs at
+> 86a8f9885 (2026-11-28 03:46, load 24 to 38): the test passed 3 of 3, its first cost 428, 280 and 308 ns a row,
+> against about 84 learned online, so 3.3 to 5.1 times high, the safe side: a shard's first stream is held to its
+> slices (p50 1,750, 2,209 and 2,125 ns against slices of 2,198, 2,147 and 2,460) and takes smaller steps than it needs
+> until the online cost takes over. OPEN, the probe's excess (main's guess, inferred: its small history's tables).
 > OPEN (main's hg round 3 at 47e37df66, 2026-11-28 01:47; the read charge in, the row cost not; record
 > `~/.local/state/main-01a20182/rounds/hg-stream-3/`): the stream clone 4.717 s best against stock's 1.482 (3.18x;
 > stock's own fell 3.046, 2.274, 1.482 s run to run), clone even, push 1.98x, incremental push 12.2x. The count stage is
@@ -5417,6 +5473,21 @@
 > after a push drives the stage (the run merge's timing, below); and the server's own span (0.94 to 1.99 s, store waits
 > 0.49 to 0.63 s) is well under the client's 4.7 to 6.4 s, hg reporting 13 to 18 MB/s from slates against 37 to 77 from
 > stock: the stream's write path (the socket, the write slices, the chunks' sizes sent) is where the wall's time is.
+> The incremental push's 11.3x, a first cut BUILT (2026-11-28, w-interop; main's rulings of 03:44 and 03:47). Main's
+> run at 86a8f9885 (03:05 to 03:38, hg_scale's counters around the push, 1360fd527): slates 9.527 s against stock's
+> 0.841, its largest counters waits: `merge.green.materialize_wait_ns_most` 6.46 s and `vcs_store.hg_stream_store_wait_ns`
+> 5.96 s over 4,780 store asks. The whole-history push left its line owing its tree (A-647, built when first reached),
+> and the one-changeset push was the first to reach it: its build read the line's 2,384 let-go file texts back
+> (`merge.green.materialize_texts_asked`), each a `TextAsk` of two wants (its row, then its text), about 1.25 ms of
+> waiting an ask: per ask, not per byte. Now the build asks its let-go texts a batch at a time
+> (`slates_hg::push::held::FilesAsk`, `push::tree::Layout::waited_batch`): the revision it waits for and the line's
+> other let-go revisions as many as the step's bytes hold (`hg_view::text_bytes_a_step`), every row in one want and
+> every text in one, counted `merge.green.materialize_text_asks`. Held by
+> `t_goal93_an_owed_lines_let_go_texts_are_asked_a_batch_an_ask`: 201 texts in 1 ask and 6 store asks (2 of them the
+> layout's changeset and manifest), from 201 asks and 406 store asks. Owed: main's next hg round reads whether
+> `materialize_wait_ns_most` is still the largest. Not taken (main's ruling of 03:47): beginning the owed build at the
+> landing, which A-647 leaves to the first reach. A sibling, not taken: a holder's replica build asks the same texts one
+> at a time (`replica_build`, `Layout::waited`).
 > OPEN, on the index's run merge: an index of many unmerged runs makes every restart costly. On the tests' 4 KiB layout
 > (55 runs, each one table holding a slice of every log) at a 94,797-byte step, 999 index steps and 31,888 reads for
 > 1,200 revisions: a restart opens about 32 tables, about 4.2 KB each, more than a step, so a step moves one row. The
