@@ -882,3 +882,9 @@ NOW (not idle): exit 4 in code. cut_shipments rebuilds the version's inputs and 
 ## 2026-11-28 05:13 PST: A-752 3c U9 landed
 - e418c7a47 (bdf539768): commit scalars + chunk counters are the stage's own (staging::Scalars); staging_bytes / staging_bound(inc); six-guard red retired. Merge 350, server 170 on final merged tree.
 - Left of 3c: wiring the staged commit into repository::push's landing, own integration red, t_a752 14 ms bar. Asked main to go on.
+
+## 2026-11-28 10:08 PST: A-752 3c Unit A landed (L2 + staging the only commit path)
+- e1501bb1b: L2, layered re-anchor stage-safe (repoint deferred to publish, history::Repoint).
+- 00afe14bc (314222514 + merge with b0a1a8585): every commit and recorded-version apply is a stage (Work::Commit/Apply; Committing/Applying = Staging); in-place path deleted; drop sites give up stages (give_up_staging/abandon_staging). Red: applying_tests replay recovery comparison, red on e1501bb1b.
+- svn_import arena tests (two) flaky/pre-existing on e1501bb1b too — reported to main.
+- Next: Unit B (git stage over ready turns via PreparedCreates seam; give-up to other writers counted+bounded; integration red on repository::push landing).
