@@ -181,7 +181,8 @@ fn manifest_entries(text: &[u8]) -> Vec<(Vec<u8>, Node)> {
       let digits = std::str::from_utf8(&line[split + 1..]).expect("its node in hex");
       let mut node = [0u8; 20];
       for (at, byte) in node.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&digits[2 * at..2 * at + 2], 16).expect("a hex digit pair");
+        let pair = digits.get(2 * at..2 * at + 2).expect("two hex digits");
+        *byte = u8::from_str_radix(pair, 16).expect("a hex digit pair");
       }
       (line[..split].to_vec(), node)
     })
