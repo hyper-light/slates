@@ -674,6 +674,10 @@ impl RecordedBatch {
           self.applying = Some(InVersion::Running(step, version, run));
           false
         } else {
+          // Its stage given up, nothing of it left on the green (A-752 part 3c Unit A).
+          if let Some(mut engine) = state.greens.get_mut(&self.green) {
+            engine.abandon_staging(*run);
+          }
           self.version_ended(state, (step, version), None);
           true
         }

@@ -654,14 +654,17 @@ impl ImportBatch {
     mut pending: Pending,
     unlent: std::collections::BTreeSet<slates_merge::named::Identity>,
   ) -> Option<Result<u64, StageRefused>> {
-    if !unlent.is_disjoint(&pending.asked) {
-      state.count(crate::vcs_store::name_holds::NAME_LEND_MISSED, 1);
-      return Some(Err(StageRefused::Unavailable));
-    }
+    // Refused, the commit under way is given up in the scratch member (A-752 part 3c Unit A).
     let Some(preview) = self.preview.as_ref() else {
       return Some(Err(StageRefused::Unavailable));
     };
+    if !unlent.is_disjoint(&pending.asked) {
+      state.count(crate::vcs_store::name_holds::NAME_LEND_MISSED, 1);
+      give_up_pending(state, preview, Some(pending));
+      return Some(Err(StageRefused::Unavailable));
+    }
     let Ok(lent) = crate::vcs_store::name_holds::read_from_plane(state, &unlent, None) else {
+      give_up_pending(state, preview, Some(pending));
       return Some(Err(StageRefused::Unavailable));
     };
     let given = state.greens.with_preview_mut(preview, |engine| {
@@ -863,9 +866,11 @@ impl ImportBatch {
     state.greens.retire_preview_begun(preview)
   }
 
-  /// Retires the scratch member, once.
+  /// Retires the scratch member, once, a commit still under way in it given up first: its stage's forks hold nodes in
+  /// the lineage's arenas, which outlive the member (A-752 part 3c Unit A).
   fn retire(&mut self, state: &mut ShardState) {
     if let Some(preview) = self.preview.take() {
+      give_up_pending(state, &preview, self.pending.take());
       state.greens.retire_preview(preview);
     }
   }
@@ -892,9 +897,28 @@ impl Drop for ImportBatch {
   /// state is not borrowed then; counted otherwise.
   fn drop(&mut self) {
     if let Some(preview) = self.preview.take() {
-      let _ = crate::state::with_state_counted(|state| state.greens.retire_preview(preview));
+      let pending = self.pending.take();
+      let _ = crate::state::with_state_counted(|state| {
+        give_up_pending(state, &preview, pending);
+        state.greens.retire_preview(preview);
+      });
     }
   }
+}
+
+/// Gives up `pending`'s commit in the scratch member `preview`, where one is under way: its stage (A-752 part 3c Unit A)
+/// given back before the member is retired. A commit that ended is published, its stage holding nothing.
+fn give_up_pending(
+  state: &mut ShardState,
+  preview: &crate::greens::Preview,
+  pending: Option<Pending>,
+) {
+  let Some(pending) = pending else {
+    return;
+  };
+  let _ = state
+    .greens
+    .with_preview_mut(preview, |engine| engine.abandon_staging(pending.committing));
 }
 
 /// What a staged work's verdict in the scratch member gives: its outcome, what its entry records, the member's head
