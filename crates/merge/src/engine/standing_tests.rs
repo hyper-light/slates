@@ -3,6 +3,9 @@
 //! leaving the green as if it had never stood; left standing by a reader (an identity fold, another verdict's files
 //! made); and publishing its counts over what readers counted between its turns.
 
+// proptest's strategy types carry `Arc` (D-8's harness exception).
+#![allow(clippy::disallowed_types)]
+
 use proptest::prelude::*;
 
 use super::fold_tests::{PATHS, change};

@@ -728,6 +728,9 @@ pub(crate) struct Encoder {
   catching_up: bool,
   /// When the encoder last turned, on the host's monotonic clock ([`Encoder::note_turned`]): the catch-up's reading.
   turned_ns: u64,
+  /// Whether the elective changes pause for the held frees ([`Encoder::pause_for_held`]) until the cut in flight
+  /// commits.
+  held_paused: bool,
   /// The held frees each doubling line last logged ([`HeldLine`], [`Encoder::held_log_due`]).
   held_logged: HeldLogged,
   /// The tasks whose elective changes wait while paused ([`Encoder::paused`]), each once (`Waker::will_wake`), woken by
@@ -1619,6 +1622,7 @@ impl Encoder {
       }
     }
     self.owed = None;
+    self.held_paused = false;
     self.dirtied_paused.clear();
     for waker in core::mem::take(&mut self.waiting) {
       waker.wake();
@@ -1643,11 +1647,20 @@ impl Encoder {
     turns.saturating_sub(since)
   }
 
-  /// Whether the elective changes pause (main's progress rule): a publication owed past its bound of turns.
+  /// Whether the elective changes pause (main's progress rule): a publication owed past its bound of turns, or the frees
+  /// held for the cut in flight past what a borrow's slice could end it at ([`Encoder::pause_for_held`]). The turns'
+  /// lag alone never paused a cut no turn ran (main's 57k of 2026-11-28, run 1).
   pub(crate) fn paused(&self) -> bool {
-    self
-      .owed
-      .is_some_and(|(since, bound)| self.turns.saturating_sub(since) > bound)
+    self.held_paused
+      || self
+        .owed
+        .is_some_and(|(since, bound)| self.turns.saturating_sub(since) > bound)
+  }
+
+  /// Pauses the elective changes until the cut in flight commits ([`Encoder::committed`] releases it and wakes the
+  /// tasks waiting): a borrow's slice encoded it and its publication was refused (`content_holder::borrow_closed`).
+  pub(crate) fn pause_for_held(&mut self) {
+    self.held_paused = true;
   }
 
   /// Notes a task to wake once the pause ends ([`Encoder::waiting`]).
@@ -2917,6 +2930,160 @@ mod tests {
     );
   }
 
+  /// A shard whose arena's free bytes are filled with granule objects, published so the committed image names their
+  /// blocks, then let go so their frees are held, its charge trued up at a borrow's end. The objects' count.
+  fn arena_full_of_held_frees(state: &mut crate::state::ShardState) -> usize {
+    let mut put = granule_objects(state, (0, 1));
+    let granule = state.store.content.arena().granule();
+    let room = state.store.content.arena().free_bytes() / granule;
+    // Within a lend that asks no room, so no admission grows the arena first: the puts take its free blocks.
+    put.extend(crate::vcs_store::within_budget(state, 0, |stores| {
+      let content = stores.content_mut().unwrap();
+      (1..=room)
+        .map(|at| {
+          let mut text = format!("a chunk's text filling the arena, number {at}\n").into_bytes();
+          text.resize(granule, b'f');
+          content.put_object(&text).unwrap()
+        })
+        .collect::<Vec<_>>()
+    }));
+    state.image_encoder.ask();
+    while !crate::content_holder::image_turn(state).caught_up {}
+    crate::verbs::publish_shard(state).unwrap();
+    let_go(state, &put);
+    crate::content_holder::borrow_closed(state);
+    put.len()
+  }
+
+  /// One granule object put within its room (`vcs_store::within_budget`): the content store's answer.
+  fn put_one_granule(
+    state: &mut crate::state::ShardState,
+    number: usize,
+  ) -> Result<slates_vcs::ContentId, slates_vcs::ContentRefused> {
+    let granule = state.store.content.arena().granule();
+    let need = u64::try_from(granule).unwrap();
+    crate::vcs_store::within_budget(state, need, |stores| {
+      let mut text =
+        format!("a chunk's text put past the held frees, number {number}\n").into_bytes();
+      text.resize(granule, b'p');
+      stores.content_mut().unwrap().put_object(&text)
+    })
+  }
+
+  /// §4.2 atomic admission (`physical_used` includes all resident copies: the frees held for an image are resident, the
+  /// arena's blocks still allocated). Do: on a shard, fill the arena's free bytes with granule objects, publish them and
+  /// let them go, so their frees are held; set the pressure debt to all its pool could give, so any growth must take it
+  /// on; put one granule object. Expect: the frees held, and the put refused by the content store's budget
+  /// (`ContentRefused::OverBudget`), the arena not grown. Failing first: the held frees were credited back, so
+  /// admission saw room the arena lacked, and the seal grew the arena from its pool past the debt.
+  #[test]
+  fn held_frees_count_against_admission_and_a_put_past_them_is_refused_not_grown() {
+    let (held, answer, grown) = crate::daemon::audit_on_shard(|state| {
+      let _objects = arena_full_of_held_frees(state);
+      let held = crate::content_holder::held_now(state);
+      let claimable = u64::try_from(state.store.content.arena().claimable()).unwrap();
+      let _ = state.store.budget.mark_room();
+      state.store.budget.set_pressure(0, claimable);
+      let before = state.store.content.arena().capacity();
+      println!(
+        "before the put: capacity {before}, free {}, deferred {}, claimable {claimable}, admittable {}",
+        state.store.content.arena().free_bytes(),
+        state.store.content.arena().deferred_bytes(),
+        state.store.admittable()
+      );
+      let answer = put_one_granule(state, 0);
+      let grown = state.store.content.arena().capacity() - before;
+      (held, answer, grown)
+    });
+    println!("held {held}; the put answered {answer:?}; the arena grew {grown}");
+    assert!(held > 0, "the let-go's frees held");
+    assert!(
+      matches!(answer, Err(slates_vcs::ContentRefused::OverBudget { .. })),
+      "the put past the held frees refused by the budget: {answer:?}"
+    );
+    assert_eq!(grown, 0, "the arena grew past the pressure debt");
+  }
+
+  /// Shape: what the split arena is grown by before it is filled: its half, let go, far past the operation headroom.
+  const SPLIT_ARENA_BYTES: u64 = 64 << 20;
+
+  /// A shard whose arena's free bytes are filled with granule objects and every other one let go before any
+  /// publication names them, so its free bytes lie in single granules, no block of two among them.
+  fn arena_in_single_granules(state: &mut crate::state::ShardState) {
+    let mut put = granule_objects(state, (0, 1));
+    // Grown by admission first, so the half let go is room past the operation headroom.
+    crate::vcs_store::within_budget(state, SPLIT_ARENA_BYTES, |_| ());
+    let granule = state.store.content.arena().granule();
+    let room = state.store.content.arena().free_bytes() / granule;
+    put.extend(crate::vcs_store::within_budget(state, 0, |stores| {
+      let content = stores.content_mut().unwrap();
+      (1..=room)
+        .map(|at| {
+          let mut text = format!("a chunk's text splitting the arena, number {at}\n").into_bytes();
+          text.resize(granule, b'g');
+          content.put_object(&text).unwrap()
+        })
+        .collect::<Vec<_>>()
+    }));
+    let every_other: Vec<slates_vcs::ContentId> = put.iter().step_by(2).copied().collect();
+    let_go(state, &every_other);
+    crate::content_holder::borrow_closed(state);
+  }
+
+  /// [`a_put_the_arena_has_no_block_for_grows_it_only_as_admission_would`]'s arm: on a shard whose free bytes lie in
+  /// single granules, the pressure debt set to all its pool could give where `owed`, a put of two granules. The put's
+  /// answer, the arena's growth, and its free bytes before the put.
+  fn put_two_granules(owed: bool) -> (bool, usize, usize) {
+    crate::daemon::audit_on_shard(move |state| {
+      arena_in_single_granules(state);
+      let granule = state.store.content.arena().granule();
+      let free = state.store.content.arena().free_bytes();
+      let _ = state.store.budget.mark_room();
+      let debt = u64::try_from(state.store.content.arena().claimable()).unwrap();
+      state
+        .store
+        .budget
+        .set_pressure(0, if owed { debt } else { 0 });
+      let before = state.store.content.arena().capacity();
+      let need = u64::try_from(2 * granule).unwrap();
+      let answer = crate::vcs_store::within_budget(state, need, |stores| {
+        let mut text = b"a chunk's text two granules long\n".to_vec();
+        text.resize(2 * granule, b't');
+        stores.content_mut().unwrap().put_object(&text)
+      });
+      println!(
+        "owed {owed}: free {free} before, capacity {before}, headroom {}; the put {answer:?}",
+        state.store.budget.headroom()
+      );
+      (
+        answer.is_ok(),
+        state.store.content.arena().capacity() - before,
+        free,
+      )
+    })
+  }
+
+  /// §4.2 atomic admission, the seal's growth (`ChunkWindows::seal`: a put the arena has no block for grew it from its
+  /// pool, no deficit checked, no pressure hold or debt taken on: a second path around admission). Do: on a shard whose
+  /// free bytes lie in single granules (budget room, no block of two), put an object of two granules, once with the
+  /// pressure debt set to all the pool could give and once with none. Expect: with the debt, the put refused and the
+  /// arena not grown, since any growth must take the debt on and the pool cannot; with none, the put kept, the arena
+  /// grown from its pool as admission's rule allows. Failing first: grown past the debt as well, the put kept.
+  #[test]
+  fn a_put_the_arena_has_no_block_for_grows_it_only_as_admission_would() {
+    let (kept, grown, free) = put_two_granules(true);
+    assert!(free > 0, "the arena's free bytes lie in single granules");
+    assert!(
+      !kept && grown == 0,
+      "past the debt: kept {kept}, grown {grown}"
+    );
+    let (kept, grown, _) = put_two_granules(false);
+    assert!(
+      kept && grown > 0,
+      "with no debt: kept {kept}, grown {grown}"
+    );
+  }
+
   /// Shape: the granule objects the lent step lets go: past twice what the starved cut has left, so one slice ends it.
   const LENT_STEP_OBJECTS: usize = 256;
 
@@ -2987,6 +3154,44 @@ mod tests {
       read(state),
       (crate::content_holder::held_now(state), bound),
     )
+  }
+
+  /// Item 2's typed answer (main's ruling of 2026-11-28 01:13: where the slice a borrow pays cannot end the cut, the
+  /// let-go waits rather than freeing past the bound). Do: on a shard whose pages are small, a cut of many pages in
+  /// flight; its catch-up publications refused (`content_holder::CATCH_UP_REFUSALS`); [`LENT_STEP_OBJECTS`] granule
+  /// objects let go, past twice what the cut has left, and the borrow closed (`content_holder::borrow_closed`), whose
+  /// slice encodes the cut and is refused its publication; then the refusals cleared and a borrow closed again. Expect:
+  /// the elective let-gos paused once the publication is refused, the cut still in flight; the pause released once a
+  /// borrow's slice publishes it. Failing first: never paused, the pause's lag counted in turns alone.
+  #[test]
+  fn a_paid_slice_refused_its_publication_pauses_the_let_gos_until_the_cut_commits() {
+    let (refused, released) = crate::daemon::audit_on_shard(|state| {
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(STARVED_PAGE));
+      let begun = starved_cut(state);
+      let objects = granule_objects(state, (ENTRIES, LENT_STEP_OBJECTS));
+      crate::content_holder::CATCH_UP_REFUSALS.with(|refusals| refusals.set(u32::MAX));
+      let_go(state, &objects);
+      crate::content_holder::borrow_closed(state);
+      let in_flight = |state: &crate::state::ShardState| {
+        state
+          .image_encoder
+          .cut_in_flight()
+          .map(|(generation, _)| generation)
+          == begun
+      };
+      let refused = (crate::content_holder::image_paused(state), in_flight(state));
+      crate::content_holder::CATCH_UP_REFUSALS.with(|refusals| refusals.set(0));
+      crate::content_holder::borrow_closed(state);
+      let released = (crate::content_holder::image_paused(state), in_flight(state));
+      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+      (refused, released)
+    });
+    assert_eq!(
+      refused,
+      (true, true),
+      "paused, the cut still in flight, while its publication is refused"
+    );
+    assert_eq!(released, (false, false), "released once the cut committed");
   }
 
   /// [`a_cut_starved_of_its_catch_up_holds_its_frees_within_its_cost`]'s cut in flight: objects put and carried, every
