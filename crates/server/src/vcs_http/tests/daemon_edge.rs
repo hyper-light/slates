@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use crate::test_patience::{PatientSocket, Steps, serving_at, wait_on_daemon};
+
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use slates_db::HostId;
@@ -63,114 +65,8 @@ fn patience_ns() -> u64 {
   PATIENCE_NS.saturating_mul(crate::test_lane::slowdown())
 }
 
-/// Derived: how long a client's read waits for a byte before it asks whether the daemon serving it still steps (main
-/// 01a20182's ruling of 2026-11-25 on `daemon_edge.rs:418`: a push's answer has no deadline of its own, and stock git
-/// waits as long as its server works): one liveness window, the watchdog's own judgement of a shard stuck.
-const STALL_LOOK: Duration = Duration::from_nanos(crate::daemon::LIVENESS_BUDGET_NS);
-/// Derived: how long a stalled read waits between two looks at the daemon's steps: the heartbeat, the cadence the
-/// watchdog itself looks at its shards in (`daemon::HEARTBEAT_NS`).
-const STALL_BEAT: Duration = Duration::from_nanos(crate::daemon::HEARTBEAT_NS);
-
-/// The shards serving each edge port's daemon in this test process: registered as [`daemon_configured`] starts one,
-/// read by a client's stalled read ([`edge_steps`]).
-#[allow(clippy::disallowed_types)] // D-8's test-harness exception: two owners, the test thread that starts a daemon and any client thread that reads its edge.
-static EDGE_SHARDS: std::sync::Mutex<std::collections::BTreeMap<u16, Vec<u16>>> =
-  std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// The steps the shards of the daemon serving `port` have run, summed (`slates_rt::registry`'s pulse, read on any
-/// thread): none for a port no daemon of this process registered.
-fn edge_steps(port: u16) -> Option<u64> {
-  let shards = EDGE_SHARDS.lock().ok()?.get(&port).cloned()?;
-  Some(
-    shards
-      .iter()
-      .filter_map(|shard| slates_rt::registry::with_entry(*shard, |entry| entry.pulse.steps()))
-      .sum(),
-  )
-}
-
-/// A client's socket that waits for its answer as long as the daemon serving it works (main 01a20182's ruling of
-/// 2026-11-25, CLAUDE.md's liveness pattern: a liveness question asked on a cold path only). Each read waits
-/// [`STALL_LOOK`] for a byte; only when one passes with none does it look at the daemon's steps (`steps`), wait a beat
-/// ([`STALL_BEAT`]) and look again: stepped, it reads on; not, it gives up, typed `TimedOut`, naming how long it waited
-/// and the steps it saw. A fixed patience gave up on a working daemon under load (main's join A/B, load 52 to 99: "the
-/// answer ended inside a line (WouldBlock)" in both arms).
-struct PatientSocket<P> {
-  /// The connection.
-  socket: ClientStream,
-  /// The daemon's steps now; none where it cannot be asked.
-  steps: P,
-  /// How long a look and a beat last.
-  look: (Duration, Duration),
-  /// How far past their length its waits woke, summed (each look's read and each beat's park, timed on the reading
-  /// thread as it waited): what a loaded host's scheduler added, which a bound on the give-up allows for.
-  overrun: Duration,
-}
-
-impl<P: FnMut() -> Option<u64>> PatientSocket<P> {
-  /// `socket` read patiently, the daemon's steps asked of `steps`, each read waiting `look` before it asks and `beat`
-  /// between its two looks.
-  fn new(socket: ClientStream, steps: P, (look, beat): (Duration, Duration)) -> Self {
-    socket.set_read_timeout(Some(look)).expect("a read timeout");
-    PatientSocket {
-      socket,
-      steps,
-      look: (look, beat),
-      overrun: Duration::ZERO,
-    }
-  }
-}
-
-impl<P: FnMut() -> Option<u64>> Read for PatientSocket<P> {
-  fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-    let began = std::time::Instant::now();
-    loop {
-      let asked = std::time::Instant::now();
-      match self.socket.read(buf) {
-        Err(error)
-          if matches!(
-            error.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-          ) =>
-        {
-          let late = asked.elapsed().saturating_sub(self.look.0);
-          self.overrun = self.overrun.saturating_add(late);
-          let before = (self.steps)();
-          let parked = std::time::Instant::now();
-          std::thread::park_timeout(self.look.1);
-          let late = parked.elapsed().saturating_sub(self.look.1);
-          self.overrun = self.overrun.saturating_add(late);
-          let after = (self.steps)();
-          if before.is_some() && after != before {
-            continue;
-          }
-          return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!(
-              "no byte for {:?} and the daemon made no step over a beat ({:?}): its shards at {after:?} steps",
-              began.elapsed(),
-              self.look.1
-            ),
-          ));
-        }
-        other => return other,
-      }
-    }
-  }
-}
-
-impl<P> Write for PatientSocket<P> {
-  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-    self.socket.write(buf)
-  }
-
-  fn flush(&mut self) -> std::io::Result<()> {
-    self.socket.flush()
-  }
-}
-
-/// Shape: the look and the beat [`PatientSocket`]'s own tests use: a tenth of [`STALL_LOOK`] and of [`STALL_BEAT`], so
-/// they run in a second; what they pin is the order of events, not the lengths.
+/// Shape: the look and the beat [`PatientSocket`]'s own tests use: a tenth of `test_patience::STALL_LOOK` and of
+/// `STALL_BEAT`, so they run in a second; what they pin is the order of events, not the lengths.
 const TEST_LOOK: (Duration, Duration) = (
   Duration::from_nanos(crate::daemon::LIVENESS_BUDGET_NS / 10),
   Duration::from_nanos(crate::daemon::HEARTBEAT_NS / 10),
@@ -296,15 +192,11 @@ fn gave_up_within(waited: Duration, overrun: Duration) {
 }
 
 /// A client's socket to the edge on `port`, read patiently ([`PatientSocket`]).
-type EdgeSocket = PatientSocket<Box<dyn FnMut() -> Option<u64> + Send>>;
+type EdgeSocket = PatientSocket<Steps>;
 
 /// [`PatientSocket`] over `socket`, a connection to the edge on `port` of a daemon [`daemon_configured`] started.
 fn patient(socket: ClientStream, port: u16) -> EdgeSocket {
-  PatientSocket::new(
-    socket,
-    Box::new(move || edge_steps(port)),
-    (STALL_LOOK, STALL_BEAT),
-  )
+  PatientSocket::serving(socket, port)
 }
 
 /// The repository's owner, the principal of the human's channel that created it.
@@ -361,8 +253,9 @@ fn daemon_configured(
   daemon
     .bootstrap(true)
     .expect("the daemon creates its initial group");
-  if let (Some(port), Ok(mut ports)) = (daemon.vcs_http_port(), EDGE_SHARDS.lock()) {
-    ports.insert(port, daemon.shards().iter().map(|shard| shard.0).collect());
+  if let Some(port) = daemon.vcs_http_port() {
+    let shards: Vec<u16> = daemon.shards().iter().map(|shard| shard.0).collect();
+    serving_at(port, &shards);
   }
   (daemon, instance)
 }
@@ -1428,15 +1321,12 @@ fn a_push_of_annotated_tags_is_listed_and_fetched_whole_once_its_pack_is_landed(
   let edge = (port, &certificate);
   let (request, commit, tags) = tagged_create();
   let created = pushed(edge, &name, &request);
-  // The push's end runs its landed let-go (its `ReceivePack` dropped) as the edge finishes its answer.
-  let waited = std::time::Instant::now();
-  while counted_on(&daemon, REPOSITORY, crate::vcs_store::LANDED_LET_GO_BYTES) == 0
-    && waited.elapsed() < Duration::from_secs(3)
-  {
-    // The harness paces its looks; the daemon under test waits on its wheel.
-    #[allow(clippy::disallowed_methods)]
-    std::thread::sleep(Duration::from_millis(20));
-  }
+  // The push's end runs its landed let-go (its `ReceivePack` dropped) as the edge finishes its answer: waited for while
+  // the daemon steps (`test_patience`), never by a deadline of the test's own.
+  wait_on_daemon(&daemon, || {
+    counted_on(&daemon, REPOSITORY, crate::vcs_store::LANDED_LET_GO_BYTES) > 0
+  })
+  .expect("the push's landed let-go ran while the daemon stepped");
   // Then the repository goes idle, as it does once no fetch of it is answered: what its reads keep of the objects read
   // lately (`packed::Recent`, which the push's decision filled with the tags) given back, so the listing reads them from
   // their windows, as git/git's tags, far past that cache, were read.
@@ -3012,7 +2902,11 @@ fn stock_hg() -> Option<Vec<String>> {
 
 /// Runs stock hg (its command's `words`) with `args`, outside any user's configuration (`HGRCPATH` empty), in its plain
 /// words (`HGPLAIN`), with no terminal to prompt on and each of its socket's waits bounded by [`patience_ns`]
-/// (`http.timeout`): its exit code and both outputs.
+/// (`http.timeout`): its exit code and both outputs. That bound is a client's setting, as a user's hg would carry one,
+/// not a test's patience: stock hg is another process, which cannot read the daemon's steps (`test_patience`), and the
+/// daemon bounds no silence of a Mercurial answer of its own (its edge writes git's keepalives alone,
+/// `DaemonConfig::git_keepalive_ns`), so there is no bound of the daemon's to derive it from (main 01a20182's sweep of
+/// 2026-11-28 13:23).
 fn hg_run(words: &[String], args: &[&str]) -> (Option<i32>, String, String) {
   let (program, leading) = words.split_first().expect("a command");
   let timeout = format!(
@@ -4528,12 +4422,10 @@ fn a_mercurial_push_parks_for_its_repositorys_landing_turn_and_no_other_waits() 
   };
   // Seen parked, then held [`TURN_HELD`] more: the push's wait runs from before it was seen to past the release, whatever
   // its intake took on a busy machine before it parked.
-  let deadline = std::time::Instant::now() + Duration::from_nanos(patience_ns());
-  while counted(crate::repository::hg_run::TURN_WAITS) == 0 && std::time::Instant::now() < deadline
-  {
-    #[allow(clippy::disallowed_methods)]
-    std::thread::sleep(Duration::from_millis(5));
-  }
+  wait_on_daemon(&daemon, || {
+    counted(crate::repository::hg_run::TURN_WAITS) > 0
+  })
+  .expect("the push parked for the turn while the daemon stepped");
   let seen_parked = std::time::Instant::now();
   // The test holds the landing turn while the parked push waits for it; the daemon under test waits on its drivers.
   #[allow(clippy::disallowed_methods)]
@@ -4637,7 +4529,10 @@ fn a_long_push_parked(
 /// ([`patience_ns`]) and one of the daemon's liveness budgets for each segment the push lands at
 /// [`LONG_SEGMENT_BYTES`], each a durable write of the store's that a busy machine draws out, and one more for its
 /// entry's commit (main 01a20182's order of 2026-11-22 16:30: a busy machine is the norm, so a bound from the push's
-/// own size, never a constant).
+/// own size, never a constant). The one fixed patience left among the edge's clients (main's sweep of 2026-11-28
+/// 13:23): the test parks this push on a waker until it releases it (`hg_run::parked_for_a_crash`), so the daemon makes
+/// no step of its own while it is parked, and a patient read ([`PatientSocket`]) would take the test's own hold for a
+/// stalled daemon. Its bound is the test's.
 fn long_push_patience(bundle: &[u8]) -> Duration {
   let segments = u64::try_from(bundle.len())
     .unwrap_or(u64::MAX)
@@ -5396,12 +5291,9 @@ fn a_pushed_pack_is_let_go_by_its_commit_in_slices_and_a_clone_after_is_whole() 
         crate::vcs_store::homes::LANDED_HOME_LET_GO_BYTES,
       )
   };
-  let waited = std::time::Instant::now();
-  while let_go_bytes() == 0 && waited.elapsed() < Duration::from_secs(10) {
-    // The harness paces its looks; the daemon under test waits on its wheel.
-    #[allow(clippy::disallowed_methods)]
-    std::thread::sleep(Duration::from_millis(20));
-  }
+  // Waited for while the daemon steps (`test_patience`), never by a deadline of the test's own.
+  wait_on_daemon(&daemon, || let_go_bytes() > 0)
+    .expect("the pack's let-go ran while the daemon stepped");
   let let_go = let_go_bytes();
   let slices = counted_on(&daemon, REPOSITORY, crate::vcs_store::LET_GO_SLICES);
   let fetched = uploaded(edge, &name, &fetch_of(commit));
@@ -7523,11 +7415,6 @@ fn tagged_line_create() -> Vec<u8> {
   request
 }
 
-/// Shape: how long a listing of a repository's refs may take on a developer's debug build while a derivation runs behind
-/// a push of it, scaled by the lane's slowdown (`crate::test_lane`: a bet on the daemon's speed, not the rule; the rule is
-/// the reader's turns unmoved).
-const LISTING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// The derive turns a request drove and the encoding's, on the repository's shard.
 fn read_driven_turns(daemon: &Daemon) -> u64 {
   counted_on(daemon, REPOSITORY, crate::vcs_store::git_derive::READ_TURNS)
@@ -7539,8 +7426,10 @@ fn read_driven_turns(daemon: &Daemon) -> u64 {
 /// daemon with its edge; push [`tagged_line_create`] (a derivation of 151 versions begins behind it as it ends); list its
 /// refs over v2 `ls-refs` at once, the derivation still under way. Expect: the listing `200`, naming `main`; no derive or
 /// encoding turn a request drove moved by it (`vcs_store.git_derive.read_turns`, `git_encode.turns`), however far the task
-/// behind got meanwhile; and its answer within [`LISTING_PATIENCE`] times the lane's slowdown, the task behind yielding the
-/// shard each quantum. Red with one count of every derive turn: the task behind's turns moved it.
+/// behind got meanwhile. How long the listing took is printed, never asserted: its client reads while the daemon steps
+/// (`test_patience`), and a listing's time is main's measured rounds' question (main 01a20182's sweep of 2026-11-28
+/// 13:23; it had been a 2 s bound, a bet on the daemon's speed). Red with one count of every derive turn: the task
+/// behind's turns moved it.
 #[test]
 fn a_ref_listing_during_a_derivation_behind_a_push_drives_none_of_it() {
   let (identity, certificate) = identity();
@@ -7575,12 +7464,6 @@ fn a_ref_listing_during_a_derivation_behind_a_push_drives_none_of_it() {
   assert_eq!(
     after, before,
     "no derive or encoding turn the listing drove"
-  );
-  let patience = LISTING_PATIENCE
-    .saturating_mul(u32::try_from(crate::test_lane::slowdown()).unwrap_or(u32::MAX));
-  assert!(
-    took <= patience,
-    "the listing answered within {patience:?}: {took:?}"
   );
 }
 

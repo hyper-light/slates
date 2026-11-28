@@ -1102,8 +1102,6 @@ const PUSH_CAPABILITIES: [&[u8]; 6] = [
   b"phases",
   b"pushkey",
 ];
-/// Shape: how long a daemon test waits for its session: four liveness budgets.
-const PATIENCE: Duration = Duration::from_nanos(4 * crate::daemon::LIVENESS_BUDGET_NS);
 
 /// The owner the daemon tests make their repository as, and push as.
 fn owner() -> Principal {
@@ -1259,7 +1257,10 @@ fn stock_7_2s_push_over_ssh_lands_through_the_daemons_lenders_as_7_2_answered_it
     .expect("the session's task");
     slates_rt::futures::detach(task).expect("detached");
   });
-  let channel = outcome.recv_timeout(PATIENCE).expect("the session ended");
+  // Waited for while the daemon steps (`test_patience`; main 01a20182's sweep of 2026-11-28 13:23: a fixed four
+  // liveness windows gave up on a working daemon under load).
+  let channel =
+    crate::test_patience::recv_from_daemon(&outcome, &daemon).expect("the session ended");
   let line = crate::daemon::observe_first(&daemon, move |state| {
     let green = state
       .db
@@ -1328,7 +1329,8 @@ fn one_file_history(
     .expect("the push's task");
     slates_rt::futures::detach(task).expect("detached");
   });
-  let pushed = outcome.recv_timeout(PATIENCE).expect("the push answered");
+  // Waited for while the daemon steps (`test_patience`).
+  let pushed = crate::test_patience::recv_from_daemon(&outcome, daemon).expect("the push answered");
   assert!(
     matches!(pushed, Some(slates_hg::push::Outcome::Accepted(_))),
     "{pushed:?}"
@@ -1502,9 +1504,9 @@ fn session_over_ssh(
     .expect("the session's task");
     slates_rt::futures::detach(task).expect("detached");
   });
-  outcome
-    .recv_timeout(PATIENCE)
-    .map_err(|waited| format!("the session never ended within {PATIENCE:?}: {waited:?}"))?
+  // Waited for while the daemon steps (`test_patience`).
+  crate::test_patience::recv_from_daemon(&outcome, daemon)
+    .map_err(|gave_up| format!("the session never ended while the daemon stepped: {gave_up:?}"))?
 }
 
 /// `channel`'s standard output a bundle2 whose changegroup carries `large` whole.
@@ -2100,7 +2102,10 @@ fn a_mercurial_push_is_counted_and_learned_on_its_repositorys_usage_row() {
     .expect("the session's task");
     slates_rt::futures::detach(task).expect("detached");
   });
-  let channel = outcome.recv_timeout(PATIENCE).expect("the session ended");
+  // Waited for while the daemon steps (`test_patience`; main 01a20182's sweep of 2026-11-28 13:23: a fixed four
+  // liveness windows gave up on a working daemon under load).
+  let channel =
+    crate::test_patience::recv_from_daemon(&outcome, &daemon).expect("the session ended");
   let row = crate::daemon::observe_first(&daemon, move |state| {
     state.vcs_usage.usage(&id).map(|row| {
       (

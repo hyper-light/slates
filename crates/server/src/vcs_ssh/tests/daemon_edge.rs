@@ -5,7 +5,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream as ClientStream;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use slates_anchor::AnchorSegment;
@@ -21,8 +20,6 @@ use crate::daemon::{Daemon, SegmentSource, VcsSshEdge};
 
 /// Shape: one shard: the edge's listener and its connections live on the control shard.
 const SHARDS: u16 = 1;
-/// Shape: how long the client waits for each of the edge's answers: the daemon's liveness budget, four times.
-const PATIENCE_NS: u64 = 4 * crate::daemon::LIVENESS_BUDGET_NS;
 /// Shape: the seed the tests' anchor publishes, RFC 8032 §7.1 test 1's.
 const ANCHORS_SEED: [u8; 32] = [
   0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
@@ -157,13 +154,15 @@ fn alone(edge: VcsSshConfig) -> Daemon {
     .expect("the daemon starts")
 }
 
-/// The host key blob the SSH edge at loopback `port` signed its first exchange with, as the client written from the
-/// RFCs reads it, having checked the signature over the exchange hash it computed itself.
-fn host_key_at(port: u16) -> Vec<u8> {
-  let mut stream = ClientStream::connect(("127.0.0.1", port)).expect("a connection to the edge");
-  stream
-    .set_read_timeout(Some(Duration::from_nanos(PATIENCE_NS)))
-    .expect("the client's patience");
+/// The host key blob the SSH edge of `daemon` at loopback `port` signed its first exchange with, as the client written
+/// from the RFCs reads it, having checked the signature over the exchange hash it computed itself; its reads wait while
+/// the daemon steps (`test_patience`, main 01a20182's sweep of 2026-11-28 13:23: a fixed patience of its own gave up on
+/// a working daemon under load).
+fn host_key_at(daemon: &Daemon, port: u16) -> Vec<u8> {
+  let mut stream = crate::test_patience::PatientSocket::of_daemon(
+    ClientStream::connect(("127.0.0.1", port)).expect("a connection to the edge"),
+    daemon,
+  );
   let mut client = Client::new(ClientOptions::openssh_like(
     "chacha20-poly1305@openssh.com",
     true,
@@ -184,7 +183,7 @@ fn host_key_at(port: u16) -> Vec<u8> {
 /// The edge `daemon` started, its fingerprint checked against the key it presents to a client.
 fn served(daemon: &Daemon) -> (VcsSshEdge, Vec<u8>) {
   let edge = daemon.vcs_ssh().cloned().expect("the daemon's SSH edge");
-  let key = host_key_at(edge.port);
+  let key = host_key_at(daemon, edge.port);
   assert_eq!(
     edge.fingerprint,
     slates_ssh::userauth::fingerprint(&key),
@@ -232,7 +231,7 @@ fn a_daemon_alone_serves_a_host_key_of_its_own() {
   let daemon = alone(edge(None));
   let (edge, first) = served(&daemon);
   assert_eq!(
-    host_key_at(edge.port),
+    host_key_at(&daemon, edge.port),
     first,
     "one key for the daemon's life"
   );

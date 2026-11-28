@@ -119,6 +119,7 @@ fn serving_within(
   let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), bounds.backlog())
     .expect("a loopback listener");
   let address = listener.local_addr().expect("the listener's address");
+  crate::test_patience::serving_here(address.port());
   let edge =
     slates_rt::registry::with_current(|context| context.keep(EdgeState::new(bounds, HOST_SEED)))
       .expect("the shard's thread")
@@ -468,12 +469,10 @@ fn a_pushed_pack_let_go_by_its_commit_is_cloned_whole_and_shallow_over_ssh() {
         + count(crate::vcs_store::homes::LANDED_HOME_LET_GO_BYTES)
     })
   };
-  let waited = std::time::Instant::now();
-  while let_go_bytes() == 0 && waited.elapsed() < std::time::Duration::from_secs(10) {
-    // The harness paces its looks; the daemon under test waits on its wheel.
-    #[allow(clippy::disallowed_methods)]
-    std::thread::sleep(std::time::Duration::from_millis(20));
-  }
+  // Waited for while the daemon steps (`test_patience`; main 01a20182's sweep of 2026-11-28 13:23), never by a deadline
+  // of the test's own.
+  crate::test_patience::wait_on_daemon(&daemon, || let_go_bytes() > 0)
+    .expect("the pack's let-go ran while the daemon stepped");
   let let_go = let_go_bytes();
   let cloned = fetched_adjusting(address, &fetch_of(commit));
   let shallow = fetched_adjusting(address, &shallow_fetch_of(commit));
@@ -539,13 +538,10 @@ fn a_shallow_clone_of_a_later_push_let_go_is_answered_whole_over_ssh() {
         + count(crate::vcs_store::homes::LANDED_HOME_LET_GO_BYTES)
     })
   };
+  // Waited for while the daemon steps (`test_patience`), never by a deadline of the test's own.
   let let_go_past = |past: u64| {
-    let waited = std::time::Instant::now();
-    while let_go_bytes() <= past && waited.elapsed() < std::time::Duration::from_secs(10) {
-      // The harness paces its looks; the daemon under test waits on its wheel.
-      #[allow(clippy::disallowed_methods)]
-      std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    crate::test_patience::wait_on_daemon(&daemon, || let_go_bytes() > past)
+      .expect("the let-go ran while the daemon stepped");
     let_go_bytes()
   };
   let (base, base_commit) = large_create(1 << 18);
