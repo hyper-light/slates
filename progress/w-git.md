@@ -997,3 +997,12 @@
   (0, 1). Inbox note left for w-hg. Sweep of the same shape recorded in GAPS for main. Focused: vcs_http 140/140;
   vcs_store::tests and the two hg tests on the merge 35/35. Disk: freed my target/tmp (484 MB) for the reaper; target
   cleaned after landing.
+- 11-28 15:45 PST: LANDED main's sweep of 13:23, on main as 72d3bdde4 (pieces c19ff4b56, 72d3bdde4). New
+  crate::test_patience holds one rule for every test's wait on a daemon: wait while its shards step, give up typed
+  when none. Its forms: PatientSocket, moved there with a static-atomics port table (no Mutex); wait_while_stepping;
+  recv_while_stepping. Moved onto it: host_key_at, hg.rs's four session waits, daemon_edge's let-go and turn-wait
+  polls, receive.rs's two polls; LISTING_PATIENCE dropped. Kept, with reasons: the parked long push (parked on a waker),
+  hg_run's http.timeout (a client setting), and the SSH serve harness's Peer. Peer read patiently failed
+  a_passphrase_pause_is_reaped… at load 84 to 90: the edge waits on its own bound, parked, and steps cannot tell
+  waiting from stuck. Owed, main's call: a liveness reading for a shard parked on an armed timer. Focused 221/221 on the
+  merge. Inbox note left for w-hg.
