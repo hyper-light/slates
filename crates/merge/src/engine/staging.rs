@@ -147,8 +147,9 @@ impl Scalars {
 /// What a stage commits (A-752 part 3c Unit A): a judged verdict's commit, or a recorded version's apply (a replay's,
 /// an import's), each through the one stage.
 pub(crate) enum Work {
-  /// A judged verdict ([`Green::begin_committing`]).
-  Commit(CommitWork),
+  /// A judged verdict ([`Green::begin_committing`]), boxed as the apply's run is: the enum is held a stage at a time,
+  /// and the commit's 712 bytes inline would make every stage's `Work` that size.
+  Commit(Box<CommitWork>),
   /// A recorded version ([`Green::begin_applying`]).
   Apply(Box<Run>),
 }
@@ -293,7 +294,7 @@ impl Green {
 
   /// Begins staging `judged`, a verdict held at this green's head ([`Green::staging_step`]): one stage at a time.
   pub fn begin_staging(&mut self, judged: Judged) -> Staging {
-    let work = Work::Commit(self.commit_work(judged));
+    let work = Work::Commit(Box::new(self.commit_work(judged)));
     self.begin_stage(work)
   }
 
