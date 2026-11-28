@@ -988,3 +988,12 @@
   green_ready replica_build) 530 passed, 4 failed under load (two goal-93 let-go slice-timing tests, two svn_import
   arena-keep tests), all 4 green alone (rc 0, load 30-53). WAITING: main's v2.0.0 round at 0249bd601, then the
   resident test.
+- 11-28 13:45 PST: LANDED the two always-run load reds, on main as 1da83ed7a (piece 304926672; main's orders of
+  10:49 and 10:50). The goal-93 let-go slicing (my 7f7793c58) is judged by both of its stop rules, the quantum and the
+  byte budget (`copy_slice_bytes`): the tests' premise had judged the quantum alone. Red:
+  `t_goal93_a_let_go_slice_ends_at_its_byte_budget_as_at_its_quantum`, red with the quantum-alone rule (a one-window
+  slice ended at 6.9 us of a 22.3 us quantum, its budget spent). The hg helpers (`typed_exchange`) read through
+  PatientSocket, and w-hg's fresh-push test holds "at once" by count; red with the begin admitting nothing, (0, 0) and
+  (0, 1). Inbox note left for w-hg. Sweep of the same shape recorded in GAPS for main. Focused: vcs_http 140/140;
+  vcs_store::tests and the two hg tests on the merge 35/35. Disk: freed my target/tmp (484 MB) for the reaper; target
+  cleaned after landing.
