@@ -1251,8 +1251,28 @@ pub(crate) fn borrow_closed(state: &mut ShardState) {
     return;
   }
   state.count(IMAGE_CUT_PAID_SLICES, 1);
+  let refused = |state: &ShardState| {
+    state
+      .refusals
+      .get(IMAGE_CATCH_UP_PUBLISH_REFUSED)
+      .copied()
+      .unwrap_or(0)
+  };
+  let before = refused(state);
   let _ended = image_catch_up_slice(state);
+  // The slice encoded the cut and its publication was refused: the elective let-gos wait for its commit rather than
+  // free past the bound (main's ruling of 2026-11-28 01:13, the typed answer at item 2's bound). A cut its slice left in
+  // flight for any other reason (no publication owed yet, pages a split put back) pauses nothing: the next borrow pays
+  // again.
+  if refused(state) > before {
+    state.image_encoder.pause_for_held();
+    state.count(IMAGE_HELD_PAUSES, 1);
+  }
 }
+
+/// Format: the status counter of borrows whose catch-up slice encoded the cut and was refused its publication, pausing
+/// the elective let-gos until the cut commits ([`borrow_closed`]).
+pub(crate) const IMAGE_HELD_PAUSES: &str = "vcs_store.image.held_pauses";
 
 /// One wake of the catch-up ([`image_catch_up`]): its steps until it ends or a copy slice's bytes are spent
 /// (`DaemonConfig::copy_slice_bytes`: the measured memcpy rate times half the step quantum, the share copy-bound work

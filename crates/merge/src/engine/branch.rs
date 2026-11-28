@@ -516,6 +516,9 @@ pub struct Lineage {
   out: Option<LineageGreen>,
   /// Keys every branch set back.
   reverted: u64,
+  /// Standing stages its retirements gave up (A-752 part 3c Unit B, B3): counted here, since a retired green's own count
+  /// goes with it.
+  stages_given_up_at_retire: u64,
   /// An empty engine, made once with the lineage and never moved: what a [`Lent`] whose seat is gone (none, in a
   /// correct use) reads, so its guard answers without a panic.
   vacant: Green,
@@ -807,6 +810,14 @@ impl Lineage {
       return Err(LineageRefused::Busy);
     }
     let mut green = self.unseat(handle)?;
+    // A stage standing on it is given up with the arenas lent to it, its forks' holds given back there, and counted
+    // here, since the green's own count goes with it (A-752 part 3c Unit B, B3).
+    green.swap_arenas(&mut self.arenas);
+    let gave_up = green.give_up_standing(super::StageWriter::Retire);
+    green.swap_arenas(&mut self.arenas);
+    if gave_up {
+      self.stages_given_up_at_retire = self.stages_given_up_at_retire.saturating_add(1);
+    }
     let maps = green.releasing();
     let history = std::mem::take(&mut green.chunks);
     if let Some(place) = self.seats.get_mut(handle.seat) {
@@ -878,6 +889,11 @@ impl Lineage {
   /// Keys every branch set back: what a branch at an older version cost beyond its counts.
   pub fn reverted(&self) -> u64 {
     self.reverted
+  }
+
+  /// Standing stages its retirements gave up ([`super::StageWriter::Retire`]).
+  pub fn stages_given_up_at_retire(&self) -> u64 {
+    self.stages_given_up_at_retire
   }
 
   /// Nodes any walk of the lineage's maps visited: a branch moves it by nothing (module docs).

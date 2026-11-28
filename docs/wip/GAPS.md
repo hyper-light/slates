@@ -1433,6 +1433,21 @@
 > 64 KiB or more to 0, sites named; kind (b) to the reaper unless moved on); then the checkpoint task's (tell w-shared
 > first) and the image catch-up's (tell w-perf first).
 
+> **A-920 the arena-keep test after a tail CLOSED as a flake (w-svn, 2026-11-28; main's rulings of 09:36 and 12:32).**
+> `an_imports_arena_holds_its_keep_when_the_sweep_publishes_after_its_last_tail` waited on its own sweep pass to release
+> the import's deferred texts, but the daemon's own sweep, on its timer, often published first: `released 0 B` 2 of 2
+> alone at e1501bb1b (w-shared's logs) and 3 of 3 here, and 4,325,376 B against 4,210,688 once at load 186. The keep
+> holds where the product promises it: a release is given back past a held keep (`give_back_released`), and with no keep
+> held, after an idle purge cleared it, it is given back at idle, never in the release's own step (that would be a
+> large free inside a step: 5,898,240 and 6,422,528 B resident free right after such a release, 0 to 786,432 B once
+> the sweep settled). The test now forces the daemon-first publication, runs sweep passes until one ends
+> `PassEnd::Settled` (a count, not a time) and holds the keep there; its sibling reads every release where its
+> publication makes it. `repository.svn_import.deferred_releases` counts each publication's release, a keep held or not,
+> the rule's non-vacuity count in production too. Red: the earlier form with the daemon-first publication forced,
+> `released 0 B`, 2 of 2. Green: 5 of 5 alone for both tests, the deferred bytes 0 and no left-out keep at the settle. A
+> reading of deferred bytes "0 with no release counted" in an intermediate form was that form's loop ending without
+> checking them, not a release path; no refused publication's abandon was seen in any run.
+
 > **Open (A-920, w-svn, 2026-11-26; goal 93): a wide import's steps under 1 ms.** The staging's steps, the commit and
 > the landing's entry are sliced (A-920 pieces 1-6b, 7a, 7b), and the checkpoint's identity fold takes at most the step ceiling a
 > turn (A-579's bounded share past its deadline: it had taken 406 ms in one step, debug). Left, on the import's history
@@ -4422,8 +4437,9 @@
 > re-anchor stage-safe, every writer and every recorded version's apply driven in one call where it runs in one, the
 > in-place path deleted, a stage dropped before its end given up first; its cost main's to measure on the release push
 > rounds. Unit B, B1 BUILT: git judges each update ahead of its landing in a ready turn of its own through the
-> prepared-updates seam (main's rulings of 05:15 and 10:14). Owed: Unit B's B3 (a standing stage owned by its green,
-> one abandon function, counted by engine writer kind; a reader's identity fold leaves it standing) and B2 with B4,
+> prepared-updates seam (main's rulings of 05:15 and 10:14). B3 BUILT: a standing stage owned by its green, one
+> abandon function, counted by engine writer kind, a reader's identity fold leaving it standing, its counts published
+> over what readers counted (main's rulings of 10:14 and 12:53). Owed: B2 with B4,
 > git's stage spread over its ready turns, a standing stage given
 > up to any other writer (counted, bounded by the stale prepared update's rule), with its own integration red on
 > `repository::push`'s landing; the landing step's time is main's to measure. Found by reading (2026-11-28, not worked): `file_removed` keeps only a
