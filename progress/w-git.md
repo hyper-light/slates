@@ -975,3 +975,16 @@
   bringing back 0 (red 1). Green alone (43.1/44.2 ms) and inside git_push:: beside its neighbours, twice (47.2/36.7,
   60.9/52.9 ms, brought 0). w-shared's 3.65x failure on 24edc3158 was the bring-back (brought 1, 125.7 ms), not the
   hand-over's cost. WAITING: main's v2.0.0 matrix run and the resident figure.
+- 11-28 10:09 PST: LANDED the clone-thrash fix, on main as 0249bd601 (piece 43c7794a6; main's rulings of 04:41 and
+  07:38). git readers pin what they bring back until their next turn has read it: read_through::bring_back_window
+  pins before read_backs notes it, and the readers hold it as a Reading (derivation, encodings, HTTP and SSH answers
+  made again, a push via ReceivePack::bring_back_waited, green and replica builds). A fetch's look-ahead pins in
+  Resident until its cursor passes. ContentStore::bring_back stamps the store's newest read. read_backs' "Under a read"
+  is w-perf's approved text with its bound. Guard copies, logs guard-*.log:
+  - no pin: the sub-window-grant red never ended (1.89 GB of a 2.1 MB pack); the forced let-go brought 2 for 1;
+  - no tick: the named-read order red and the vcs order test (tick 1 against 2);
+  - neither: the derivation with a reader alongside brought back 1.76 GB, green with either guard alone.
+  Focused set on the merge: vcs content:: 35/35; server lib (git_push vcs_store vcs_share vcs_http vcs_ssh
+  green_ready replica_build) 530 passed, 4 failed under load (two goal-93 let-go slice-timing tests, two svn_import
+  arena-keep tests), all 4 green alone (rc 0, load 30-53). WAITING: main's v2.0.0 round at 0249bd601, then the
+  resident test.
