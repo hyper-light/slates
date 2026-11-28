@@ -27,11 +27,20 @@ use crate::phases::{Phase, PhaseHead};
 use crate::{Admission, NULL_NODE, Node, PastAdmission, delta, node};
 use proptest::prelude::*;
 
+#[cfg(test)]
+#[path = "rendered_tests.rs"]
+mod rendered;
+
 /// The window the tests' stores are made with: room for a few rows a table, and longer than every fixture's text.
 const WINDOW: usize = 1 << 12;
 /// Shape: a fetch's texts asked a want with no step bound but the room's, past every fixture's texts
 /// ([`Store::text_bytes_a_step`]); the step's own test sets one.
-const UNSTEPPED: u64 = u64::MAX;
+const UNSTEPPED: crate::render::StepCopy = crate::render::StepCopy {
+  bytes: u64::MAX,
+  line: super::super::tests::TEST_LINE,
+  row: 0,
+  clock: None,
+};
 
 /// A store with room for every history the tests make, many times over.
 fn store() -> ContentStore {
@@ -1231,6 +1240,73 @@ fn whole_texts<'s>(
   }
 }
 
+/// The stream `stream_out` answers of `imported` with its secret roots dropped, from its whole texts.
+fn public_stream(imported: &Imported, store: &ContentStore) -> Vec<u8> {
+  let public: Vec<PhaseHead> = imported
+    .phase_roots
+    .iter()
+    .filter(|root| root.phase != Phase::Secret)
+    .copied()
+    .collect();
+  let state = State {
+    roots: &public,
+    ..state_of(imported)
+  };
+  let view = Indexed::new(&imported.index, store, state, (UNSTEPPED, &mut room())).unwrap();
+  let mut answer = Vec::new();
+  super::super::stream::stream_out(
+    &view,
+    &mut whole_texts(&imported.index, store),
+    &mut room(),
+    &mut answer,
+  )
+  .unwrap();
+  answer
+}
+
+/// What makes a test's changeset store over an index ([`sized_by`]).
+type MakeSource<'m> =
+  &'m dyn for<'a> Fn(&'a HgIndex, &'a ContentStore) -> Box<dyn crate::render::StoredSource + 'a>;
+
+/// `index` sized from the changeset store `make` makes over it (goal 93, cut 2): what a landing keeps of each revision's
+/// chunk ([`HgIndex::keep_sized`]), counted here by a [`crate::render::Recount`] over that store, its asks answered at
+/// once, and kept once it ends. An import in a test names no place (the test's store does), so a test sizes the index it
+/// streams first, by the store it streams from. The recount's own steps and reads.
+fn sized_by(
+  index: &mut HgIndex,
+  store: &mut ContentStore,
+  make: MakeSource<'_>,
+) -> crate::render::StageTally {
+  let mut recount = crate::render::Recount::new();
+  {
+    // One store for the whole count: a test's store keeps the texts it named a place by for its chunks' asks.
+    let mut source = make(index, store);
+    loop {
+      crate::render::answer_want(&mut recount, &mut *source).unwrap();
+      if !recount.step(index, store, &mut room()).unwrap() {
+        break;
+      }
+    }
+  }
+  let tally = recount.take_tally();
+  recount.keep_counted(index, store).unwrap();
+  tally
+}
+
+/// `index` sized from its whole texts ([`sized_by`] over [`WholeTexts`]).
+fn sized_whole(index: &mut HgIndex, store: &mut ContentStore) {
+  sized_by(index, store, &|index, store| {
+    Box::new(whole_texts(index, store))
+  });
+}
+
+/// [`imported`], sized from its whole texts ([`sized_whole`]): what most stream tests stream.
+fn imported_sized(name: &str) -> (Imported, ContentStore) {
+  let (mut imported, mut store) = imported(name);
+  sized_whole(&mut imported.index, &mut store);
+  (imported, store)
+}
+
 /// Stream clones part 2 (A-712; 7.2's `generatev1wireproto`): do ask `stream_out` of the `states` repository, which
 /// holds a secret changeset, and of the same repository with its secret root dropped. Expect the first answered `1\n`
 /// and listing no `streamreqs`; the second `0\n`, then every non-empty revlog of `render::revlogs` in its order, each
@@ -1239,7 +1315,7 @@ fn whole_texts<'s>(
 #[test]
 fn stream_out_sends_the_rendered_revlogs_unless_a_changeset_is_secret() {
   use super::super::stream::stream_out;
-  let (imported, store) = imported("states");
+  let (imported, store) = imported_sized("states");
   let view = Indexed::new(
     &imported.index,
     &store,
@@ -1380,7 +1456,7 @@ fn first_bundle2_part_payload(decoded: &crate::bundle2::Bundle2<'_>) -> Vec<u8> 
 fn getbundle_stream2_sends_bundle2_stream2_part_with_unencoded_revlogs() {
   use super::super::getbundle::Asked;
   use crate::bundle2::Bundle2;
-  let (imported, store) = imported("states");
+  let (imported, store) = imported_sized("states");
   let public: Vec<PhaseHead> = imported
     .phase_roots
     .iter()
@@ -1512,7 +1588,7 @@ impl ChangelogDeltas<'_> {
 
 /// The `states` repository with its secret root dropped, so it streams: its import, its store and its public roots.
 fn streaming_states() -> (Imported, ContentStore, Vec<PhaseHead>) {
-  let (imported, store) = imported("states");
+  let (imported, store) = imported_sized("states");
   let public = imported
     .phase_roots
     .iter()
@@ -1522,13 +1598,34 @@ fn streaming_states() -> (Imported, ContentStore, Vec<PhaseHead>) {
   (imported, store, public)
 }
 
-/// The changelog's files a stream of `states` from `source` sent: its status, and the `.i` and `.d` (empty if none).
-fn streamed_changelog(
-  source: &mut ChangelogDeltas<'_>,
-  view: &Indexed<'_>,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+/// The changelog's files a stream of `states` sent from a store whose changelog revisions are deltas each against the
+/// revision `against` names ([`ChangelogDeltas`]), its index sized by that store ([`sized_by`]): its status, and the
+/// `.i` and `.d` (empty if none).
+fn streamed_changelog(against: fn(usize) -> usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+  let (mut imported, mut store) = imported("states");
+  sized_by(&mut imported.index, &mut store, &|index, store| {
+    Box::new(ChangelogDeltas {
+      inner: whole_texts(index, store),
+      against,
+    })
+  });
+  let public: Vec<PhaseHead> = imported
+    .phase_roots
+    .iter()
+    .filter(|root| root.phase != Phase::Secret)
+    .copied()
+    .collect();
+  let state = State {
+    roots: &public,
+    ..state_of(&imported)
+  };
+  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+  let mut source = ChangelogDeltas {
+    inner: whole_texts(&imported.index, &store),
+    against,
+  };
   let mut answer = Vec::new();
-  super::super::stream::stream_out(view, source, &mut room(), &mut answer).unwrap();
+  super::super::stream::stream_out(&view, &mut source, &mut room(), &mut answer).unwrap();
   if answer == b"1\n" {
     return (b"1".to_vec(), Vec::new(), Vec::new());
   }
@@ -1552,17 +1649,7 @@ fn streamed_changelog(
 /// changelog without generaldelta cannot hold that delta.
 #[test]
 fn a_streamed_changelog_has_no_generaldelta_and_its_deltas_name_their_chains_start() {
-  let (imported, store, public) = streaming_states();
-  let state = State {
-    roots: &public,
-    ..state_of(&imported)
-  };
-  let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
-  let mut before = ChangelogDeltas {
-    inner: whole_texts(&imported.index, &store),
-    against: |rev| rev - 1,
-  };
-  let (status, index, data) = streamed_changelog(&mut before, &view);
+  let (status, index, data) = streamed_changelog(|rev| rev - 1);
   assert_eq!(status, b"0");
   assert_eq!(index[..4], [0, 0, 0, 1], "the changelog's header");
   let log = crate::revlog::Revlog::open(&index, &data, &mut room()).unwrap();
@@ -1575,11 +1662,10 @@ fn a_streamed_changelog_has_no_generaldelta_and_its_deltas_name_their_chains_sta
     );
     log.text(rev, &mut room()).unwrap();
   }
-  let mut skipping = ChangelogDeltas {
-    inner: whole_texts(&imported.index, &store),
-    against: |rev| if rev == 2 { 0 } else { rev - 1 },
-  };
-  assert_eq!(streamed_changelog(&mut skipping, &view).0, b"1");
+  assert_eq!(
+    streamed_changelog(|rev| if rev == 2 { 0 } else { rev - 1 }).0,
+    b"1"
+  );
 }
 
 /// A changeset store that keeps every revision as stock's revlog chunk of its whole (`Form::Chunk`, main's ruling (b)),
@@ -1735,6 +1821,543 @@ fn a_full_clone_walked_by_its_links_carries_what_the_namers_name() {
   assert!(walked > 0, "no view was walked by its links");
 }
 
+/// Shape: the changesets of [`a_streams_index_rows_are_written_a_run_a_step`]'s history, each changing two of
+/// [`LONG_FILES`] files: every log long enough that a row a step and a search a row show against a run a step.
+const LONG_CHANGESETS: usize = 300;
+/// Shape: the files those changesets change.
+const LONG_FILES: usize = 8;
+/// Shape: the bytes a step's gathering may touch, as a daemon derives its copy budget (`copy_slice_bytes`: half the step
+/// quantum at the measured memcpy rate): 1 MiB, half of a 500 µs quantum at about 4 GB/s, the order of a laptop's.
+const STEP_BYTES: u64 = 1 << 20;
+
+/// A history stock `hg` makes in a scratch directory beside the test binary, named with the process: [`LONG_CHANGESETS`]
+/// changesets, each appending a line to two of [`LONG_FILES`] files. Its `.hg` read as an import takes it ([`Dot`]:
+/// `requires` and the store's revlogs, `fncache`, `phaseroots` and `requires`), the directory removed. None where
+/// stock `hg` does not run here.
+#[allow(clippy::disallowed_methods)] // test code: its own scratch directory and stock `hg`
+fn stock_history(name: &str) -> Option<Dot> {
+  let dir = std::env::current_exe()
+    .ok()?
+    .parent()?
+    .join(format!("scratch-{name}-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).ok()?;
+  let hg = |args: &[&str]| {
+    std::process::Command::new("hg")
+      .args(args)
+      .current_dir(&dir)
+      .env("HGPLAIN", "1")
+      .env("HGUSER", "slates-test")
+      .env("HGRCPATH", "")
+      .output()
+      .ok()
+      .filter(|out| out.status.success())
+  };
+  hg(&["init"])?;
+  for changeset in 0..LONG_CHANGESETS {
+    append_changeset_lines(&dir, changeset)?;
+    let message = format!("changeset {changeset}");
+    hg(&[
+      "commit",
+      "-q",
+      "-A",
+      "-d",
+      "2026-11-27 00:00 +0000",
+      "-m",
+      &message,
+    ])?;
+  }
+  let files = dot_files(&dir)?;
+  let _ = std::fs::remove_dir_all(&dir);
+  Some(Dot(files))
+}
+
+/// Appends changeset `changeset`'s line to the two of [`LONG_FILES`] files it changes, in [`stock_history`]'s directory.
+#[allow(clippy::disallowed_methods)] // test code: its own scratch directory
+fn append_changeset_lines(dir: &std::path::Path, changeset: usize) -> Option<()> {
+  for touched in [changeset % LONG_FILES, (changeset * 3 + 1) % LONG_FILES] {
+    let path = dir.join(format!("f{touched}.txt"));
+    let mut text = std::fs::read(&path).unwrap_or_default();
+    text.extend_from_slice(format!("changeset {changeset}\n").as_bytes());
+    std::fs::write(&path, text).ok()?;
+  }
+  Some(())
+}
+
+/// The files of `dir`'s `.hg` an import takes ([`Dot`]): `requires`, and the store's revlogs, `fncache`, `phaseroots`
+/// and `requires`.
+#[allow(clippy::disallowed_methods)] // test code: reads its own scratch directory
+fn dot_files(dir: &std::path::Path) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
+  let mut files = BTreeMap::new();
+  files.insert(
+    b"requires".to_vec(),
+    std::fs::read(dir.join(".hg/requires")).ok()?,
+  );
+  let store = dir.join(".hg/store");
+  let mut walk = vec![store.clone()];
+  while let Some(at) = walk.pop() {
+    for entry in std::fs::read_dir(&at).ok()? {
+      let path = entry.ok()?.path();
+      if path.is_dir() {
+        walk.push(path);
+        continue;
+      }
+      let relative = path.strip_prefix(&store).ok()?.to_str()?.to_owned();
+      let kept = relative.ends_with(".i")
+        || relative.ends_with(".d")
+        || ["fncache", "phaseroots", "requires"].contains(&relative.as_str());
+      if kept {
+        files.insert(
+          format!("store/{relative}").into_bytes(),
+          std::fs::read(&path).ok()?,
+        );
+      }
+    }
+  }
+  Some(files)
+}
+
+/// Goal 93, hg's whole-history gap, the cut after the stage counts (main 01a20182's ruling of 2026-11-27 16:23, its
+/// order's second): a stream's index rows written a run a step, one search of the index a run, not a step and two
+/// searches a row. Do: import a history stock `hg` makes ([`stock_history`]: 300 changesets over 8 files), seal its index
+/// into runs (so its rows are read from the content store, as a landed repository's are), and stream it a step at a
+/// time to its end in one room, each step's gathering held to a copy budget's bytes ([`STEP_BYTES`]). Expect the index
+/// rows' steps under half the revisions, and their content store reads at most one a revision, on the import's own
+/// layout of 48 runs of one table each. Red before: a row a step (the index steps the revisions) and two searches a row (`numbers`, then
+/// `entry_of`'s own); on a 600-changeset history through the server, 4.2 reads a revision. Skips, saying so, where stock
+/// `hg` does not run.
+#[test]
+fn a_streams_index_rows_are_written_a_run_a_step() {
+  let Some(streamed) = stock_streamed("index-runs") else {
+    eprintln!("SKIPPED a_streams_index_rows_are_written_a_run_a_step: no `hg` here");
+    return;
+  };
+  let (revisions, tally) = (streamed.revisions, streamed.tally);
+  assert!(revisions > 600, "a long history: {revisions} revisions");
+  assert!(streamed.out.starts_with(b"0\n"), "the stream served");
+  assert_eq!(
+    tally.count,
+    crate::render::Tally::default(),
+    "no count walk: the head named from what the index kept (goal 93, cut 2)"
+  );
+  assert!(
+    tally.index.steps * 2 < revisions,
+    "index rows a run a step: {} steps for {revisions} revisions",
+    tally.index.steps
+  );
+  assert!(
+    tally.index.reads <= revisions,
+    "at most a read a revision: {} reads for {revisions} revisions",
+    tally.index.reads
+  );
+}
+
+/// Goal 93, hg's whole-history gap, the cut after the kept rendered length (main 01a20182's reading of 2026-11-27 19:39
+/// and its order of 20:30: hg-src's data stage moved 529 bytes a step, 139,403 steps for 73.8 MB, about 30 µs a step).
+/// Do: stream a history stock `hg` makes ([`stock_streamed`]) a step at a time to its end in one room, each step held to
+/// a copy budget's bytes ([`STEP_BYTES`]). Expect the data files' chunks written a run a step: the data stage's steps
+/// under half the chunks the data files carry (each split log's revisions), and the answer read back whole. Red before:
+/// a chunk a step (the data stage stepped each chunk). Skips, saying so, where stock `hg` does not run.
+#[test]
+fn a_streams_data_chunks_are_written_a_run_a_step() {
+  let Some(stock) = stock_streamed("data-runs") else {
+    eprintln!("SKIPPED a_streams_data_chunks_are_written_a_run_a_step: no `hg` here");
+    return;
+  };
+  let (_, sent) = streamed(&stock.out);
+  let chunks: u64 = sent
+    .iter()
+    .filter(|(name, _)| name.ends_with(b".d"))
+    .map(|(name, data)| {
+      let index_name = [&name[..name.len() - 2], b".i"].concat();
+      let (_, index) = sent
+        .iter()
+        .find(|(sent_name, _)| *sent_name == index_name)
+        .unwrap();
+      u64::from(
+        crate::revlog::Revlog::open(index, data, &mut room())
+          .unwrap()
+          .len(),
+      )
+    })
+    .sum();
+  let tally = stock.tally;
+  assert!(chunks > 200, "split logs' chunks: {chunks}");
+  assert!(
+    tally.data.steps * 2 < chunks,
+    "data chunks a run a step: {} steps for {chunks} chunks",
+    tally.data.steps
+  );
+}
+
+/// What [`stock_streamed`] streamed: the history's revisions, the stream's answer, its tally by stage and each
+/// gathering step's trace.
+struct StockStreamed {
+  revisions: u64,
+  out: Vec<u8>,
+  tally: crate::render::StageTally,
+  gathered: Vec<crate::render::GatherTraced>,
+}
+
+/// Shape: the layout the server streams over (main 01a20182's ruling of 2026-11-27 22:13): its content window (16 KiB
+/// pages times 16, `slates_vfs::content::chunk_bytes` on an Apple M-series Mac) and main's bench's copy budget
+/// (`copy_slice_bytes`, 94,797 B), at the Mac's 128-byte line.
+const SERVER_LAYOUT: (usize, crate::render::StepCopy) = (
+  1 << 18,
+  crate::render::StepCopy {
+    bytes: 94_797,
+    line: super::super::tests::TEST_LINE,
+    row: 0,
+    clock: None,
+  },
+);
+
+/// The red's layout: the tests' [`WINDOW`] (a few rows a table, so a sealed history is 48 runs and more) and
+/// [`STEP_BYTES`].
+const TEST_LAYOUT: (usize, crate::render::StepCopy) = (
+  WINDOW,
+  crate::render::StepCopy {
+    bytes: STEP_BYTES,
+    line: super::super::tests::TEST_LINE,
+    row: 0,
+    clock: None,
+  },
+);
+
+/// A history stock `hg` makes ([`stock_history`]: 300 changesets over 8 files) imported, sized from its whole texts
+/// ([`sized_by`]), its index sealed into runs (so its rows are read from the content store, as a landed repository's
+/// are: 48 runs of one table each), and streamed a step at a time to its end in one room, each step held to
+/// [`STEP_BYTES`]. None where `hg` does not run.
+fn stock_streamed(name: &str) -> Option<StockStreamed> {
+  let mut dot = stock_history(name)?;
+  Some(stock_streamed_at(&mut dot, TEST_LAYOUT))
+}
+
+/// [`stock_streamed`] of `dot` over a store of `window`'s windows, each step held to `copy`.
+fn stock_streamed_at(
+  dot: &mut Dot,
+  (window, copy): (usize, crate::render::StepCopy),
+) -> StockStreamed {
+  let mut store = ContentStore::new(1 << 26, window).unwrap();
+  let mut imported = import(dot, &mut store, Admission::new(1 << 26)).unwrap();
+  let recount = sized_by(&mut imported.index, &mut store, &|index, store| {
+    Box::new(whole_texts(index, store))
+  });
+  eprintln!("window {window}: sized once, {recount:?}");
+  imported.index.rows().seal_all(&mut store).unwrap();
+  let revisions: u64 = [Log::Changelog, Log::Manifest]
+    .iter()
+    .map(|log| imported.index.len(&store, *log))
+    .chain(
+      imported
+        .index
+        .file_logs(&store)
+        .map(|path| imported.index.len(&store, Log::File(path))),
+    )
+    .map(u64::from)
+    .sum();
+  let mut streaming = crate::render::Streaming::default();
+  streaming.set_step_copy(copy);
+  let mut source = whole_texts(&imported.index, &store);
+  let mut out = Vec::new();
+  loop {
+    crate::render::answer_want(&mut streaming, &mut source).unwrap();
+    if !streaming
+      .step(&imported.index, &store, &mut room(), &mut out)
+      .unwrap()
+    {
+      break;
+    }
+  }
+  let tally = streaming.take_tally();
+  let gathered = streaming.take_gather_trace();
+  check_gathered((&store, copy), &gathered);
+  eprintln!(
+    "window {window}, {copy:?}: {revisions} revisions over {} runs; {tally:?}; {} gathering steps",
+    imported.index.rows().run_tables().len(),
+    gathered.len()
+  );
+  StockStreamed {
+    revisions,
+    out,
+    tally,
+    gathered,
+  }
+}
+
+/// The gathering's rule (main 01a20182's ruling of 2026-11-27 22:13), held of every step in `gathered` over `store` and
+/// `copy`: a step its budget ended spent at least the budget less one row's or one read's charge (`render::row_charge`,
+/// `render::read_charge`: no step ends early); and every step read at most one table its walks met.
+fn check_gathered(
+  (store, copy): (&ContentStore, crate::render::StepCopy),
+  gathered: &[crate::render::GatherTraced],
+) {
+  let (row, read) = (
+    copy.row.max(crate::render::row_charge()),
+    crate::render::read_charge(store, copy.line),
+  );
+  for (at, step) in gathered.iter().enumerate() {
+    if step.ended == crate::render::GatherEnd::Budget {
+      let spent = step.rows * row + step.reads * read;
+      assert!(
+        spent >= copy.bytes.saturating_sub(row.max(read)),
+        "step {at} ended early: {spent} B of {} ({step:?}, a row {row} B, a read {read} B)",
+        copy.bytes
+      );
+    }
+    assert!(
+      step.reads <= step.tables,
+      "step {at} read a table twice: {step:?}"
+    );
+  }
+}
+
+/// Measured: a stream's gathering in release on the MacBook at 1eed2782a (main 01a20182's ask of 2026-11-27 22:13; the
+/// scratch probe's log `~/.local/state/w-interop-logs/probe-step-time2.log`): the 25 gathering steps its budget ended
+/// over five streams of [`stock_history`] at the server's layout, 5,205 rows in 439,955 ns (84.5 ns a row, reads among
+/// them), the copy rate 57.1 GB/s (the best of eight copies of 64 MiB).
+const MEASURED_GATHERING: (u64, u64, u64) = (5_205, 439_955, 57_090_000_000);
+
+/// Goal 93, hg's whole-history gap, the row's learned cost (main 01a20182's ruling of 2026-11-27 23:39: a measured gap
+/// fixed now; its red, a gathering step past its slice by more than one row's learned cost). Do: learn a row's cost from
+/// the measured gathering ([`MEASURED_GATHERING`], `render::RowCost`) and stream a history stock `hg` makes at the
+/// server's layout, each row charged that cost. Expect every gathering step its budget ended to take, at the measured
+/// cost a row and a read's charge at the measured copy rate, its slice (94,797 B at that rate) and one row's or one
+/// read's cost at most (a step judges each row before it, so only a table its last row's walk opens passes the budget);
+/// and the gathering's rule held ([`check_gathered`]). Red before: a row charged its held form's 180 bytes, so a
+/// step gathered about 158 rows, about 13 µs against a 1.66 µs slice. Skips, saying so, where stock `hg` does not run.
+#[test]
+fn a_streams_gathering_steps_are_held_to_their_slice_at_the_learned_row_cost() {
+  let Some(mut dot) = stock_history("learned-rows") else {
+    eprintln!(
+      "SKIPPED a_streams_gathering_steps_are_held_to_their_slice_at_the_learned_row_cost: no `hg` here"
+    );
+    return;
+  };
+  let (rows, ns, rate) = MEASURED_GATHERING;
+  let mut cost = crate::render::RowCost::default();
+  cost.observe((rows, ns));
+  let (window, unlearned) = SERVER_LAYOUT;
+  let line = unlearned.line;
+  let copy = crate::render::StepCopy {
+    row: cost.row_bytes(0, (rate, unlearned.bytes)),
+    ..unlearned
+  };
+  let streamed = stock_streamed_at(&mut dot, (window, copy));
+  let store = ContentStore::new(1 << 26, window).unwrap();
+  let read_ns = crate::render::read_charge(&store, line) * 1_000_000_000 / rate;
+  let (row_ns, slice_ns) = (ns / rows, copy.bytes * 1_000_000_000 / rate);
+  eprintln!(
+    "learned: a row {} B ({row_ns} ns), a read {read_ns} ns, the slice {slice_ns} ns",
+    copy.row
+  );
+  let budgeted: Vec<_> = streamed
+    .gathered
+    .iter()
+    .filter(|step| step.ended == crate::render::GatherEnd::Budget)
+    .collect();
+  assert!(!budgeted.is_empty(), "some step its budget ended");
+  for step in budgeted {
+    let took = step.rows * row_ns + step.reads * read_ns;
+    assert!(
+      took <= slice_ns + row_ns.max(read_ns),
+      "a gathering step past its slice: {took} ns at the measured costs against {slice_ns} ns ({step:?})"
+    );
+  }
+}
+
+/// The tests' clock in nanoseconds, from its first reading: what a timed stream's steps are timed by
+/// (`render::StepCopy::clock`).
+fn test_now_ns() -> u64 {
+  static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+  let elapsed = BEGAN.get_or_init(std::time::Instant::now).elapsed();
+  u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// This machine's memcpy rate, bytes a second: the best of eight copies of 64 MiB, as the boot profile measures one.
+fn memcpy_rate() -> u64 {
+  let (source, mut target) = (vec![7_u8; 64 << 20], vec![0_u8; 64 << 20]);
+  let best = (0..8)
+    .map(|_| {
+      let began = std::time::Instant::now();
+      target.copy_from_slice(&source);
+      std::hint::black_box(&target);
+      began.elapsed().as_nanos()
+    })
+    .min()
+    .unwrap();
+  u64::try_from((64_u128 << 20) * 1_000_000_000 / best.max(1)).unwrap()
+}
+
+/// The boot probe's first cost a row, nanoseconds, measured as the daemon measures it (`config::hg_gather_row_ns`):
+/// the probe history in `window`'s windows gathered in steps of `copy` at the copy rate `rate`
+/// ([`crate::gather_probe::GatherProbe::learn`]), timed by the tests' clock.
+fn probe_row_ns(window: usize, copy: crate::render::StepCopy, rate: u64) -> u64 {
+  let probe = crate::gather_probe::GatherProbe::new(window).unwrap();
+  let timed = crate::render::StepCopy {
+    clock: Some(test_now_ns),
+    ..copy
+  };
+  probe.learn(timed, rate).unwrap().ns_a_row().unwrap()
+}
+
+/// Goal 93, the row cost's first value (main 01a20182's ruling of 2026-11-28 00:46: a measured gap fixed now; its red, a
+/// fresh daemon's first gathering step held to its slice plus one row's cost). Do: measure the boot probe's cost a row
+/// ([`probe_row_ns`], `gather_probe`) and this machine's copy rate; stream a history stock `hg` makes at the server's
+/// layout, a fresh shard's first stream (no step of its own measured), each row charged the probe's cost, every step
+/// timed. Expect the gathering steps its budget ended to take, at their median, their slice (94,797 B at the copy rate)
+/// and one row's probed cost at most. Red before: the first value derived from a row's cache lines (640 B), about ten
+/// times low, the first stream's p50 11,792 ns against a 2,428 ns slice (release, the MacBook). Skips, saying so, where
+/// stock `hg` does not run.
+#[test]
+fn a_shards_first_gathering_steps_are_held_to_their_slice_at_the_probes_first_cost() {
+  let Some(mut dot) = stock_history("first-cost") else {
+    eprintln!(
+      "SKIPPED a_shards_first_gathering_steps_are_held_to_their_slice_at_the_probes_first_cost: no `hg` here"
+    );
+    return;
+  };
+  let (window, base) = SERVER_LAYOUT;
+  let rate = memcpy_rate();
+  let first_ns = probe_row_ns(window, base, rate);
+  let copy = crate::render::StepCopy {
+    row: crate::render::RowCost::default().row_bytes(first_ns, (rate, base.bytes)),
+    clock: Some(test_now_ns),
+    ..base
+  };
+  let mut store = ContentStore::new(1 << 26, window).unwrap();
+  let mut imported = import(&mut dot, &mut store, Admission::new(1 << 26)).unwrap();
+  sized_by(&mut imported.index, &mut store, &|index, store| {
+    Box::new(whole_texts(index, store))
+  });
+  imported.index.rows().seal_all(&mut store).unwrap();
+  let mut streaming = crate::render::Streaming::default();
+  streaming.set_step_copy(copy);
+  let mut source = whole_texts(&imported.index, &store);
+  let (mut out, mut timed) = (Vec::new(), Vec::new());
+  loop {
+    crate::render::answer_want(&mut streaming, &mut source).unwrap();
+    let began = test_now_ns();
+    let more = streaming
+      .step(&imported.index, &store, &mut room(), &mut out)
+      .unwrap();
+    let took = test_now_ns() - began;
+    let budgeted = streaming
+      .take_gather_trace()
+      .iter()
+      .any(|step| step.ended == crate::render::GatherEnd::Budget);
+    if budgeted {
+      timed.push(took);
+    }
+    if !more {
+      break;
+    }
+  }
+  timed.sort_unstable();
+  let slice_ns = base.bytes * 1_000_000_000 / rate;
+  let p50 = timed[timed.len() / 2];
+  eprintln!(
+    "first cost: {first_ns} ns a row ({} B at {rate} B/s); {} budget-ended gathering steps, p50 {p50} ns, most {:?}; \
+     the slice {slice_ns} ns",
+    copy.row,
+    timed.len(),
+    timed.last()
+  );
+  assert!(
+    p50 <= slice_ns + first_ns,
+    "a fresh shard's gathering steps past their slice: p50 {p50} ns against {slice_ns} ns and a row's {first_ns}"
+  );
+}
+
+/// Goal 93, hg's whole-history gap (main 01a20182's ruling of 2026-11-27 22:13: hg-src's index stage took a step a row,
+/// 238,557 steps and 524,131 reads, its gathering charged a whole window a read). Do: stream a history stock `hg`
+/// makes, sized and sealed, at the server's layout ([`SERVER_LAYOUT`]: a 256 KiB window, a 94,797-byte step) and at the
+/// tests' window (48 runs and more) at that step. Expect at each: every gathering step its budget ended to have spent the
+/// budget less one charge at least, and every step to read a table its walks met once at most ([`check_gathered`]); at
+/// the server's layout, the index stage's steps under half the revisions and its reads at most one a revision. Red
+/// before: a read charged the window, so at the server's layout a step gathered one row (1,221 index steps, 3,755
+/// reads for 1,200 revisions), and on the tests' layout each log's end searched every run for the next log (971
+/// reads). Skips, saying so, where stock `hg` does not run.
+#[test]
+fn a_streams_gathering_spends_each_step_and_reads_a_table_once() {
+  let Some(mut dot) = stock_history("gathering") else {
+    eprintln!("SKIPPED a_streams_gathering_spends_each_step_and_reads_a_table_once: no `hg` here");
+    return;
+  };
+  let server = stock_streamed_at(&mut dot, SERVER_LAYOUT);
+  // The tests' window at the server's budget: 55 runs and steps its budget ends (at [`STEP_BYTES`] one step gathers it
+  // all).
+  let test = stock_streamed_at(&mut dot, (WINDOW, SERVER_LAYOUT.1));
+  for streamed in [&server, &test] {
+    assert!(streamed.out.starts_with(b"0\n"), "the stream served");
+    assert!(
+      streamed
+        .gathered
+        .iter()
+        .any(|step| step.ended == crate::render::GatherEnd::Budget),
+      "some step ended by its budget: the rule held of some"
+    );
+  }
+  let (revisions, index) = (server.revisions, server.tally.index);
+  assert!(
+    index.steps * 2 < revisions && index.reads <= revisions,
+    "at the server's layout, {index:?} for {revisions} revisions"
+  );
+}
+
+/// Goal 93, hg's whole-history gap (main 01a20182's ruling of 2026-11-27 16:23): a stream's steps and the content
+/// store's reads, counted by stage (`render::StageTally`). Do: with each of `fixtures/state`'s repositories imported and
+/// its secret roots dropped, stream it a step at a time to its end in one room, then take the tally. Expect every step
+/// counted once in some stage; the count walk a step a revision, and the index rows no more steps (a run a step since
+/// the cut after these counts); and every content store read made inside a step counted in its stage (`ContentStore::reads`, which
+/// counts contents and windows, not an index's rows; here the chunks come from the test's texts, so none). What the
+/// tally is for: the per-revision cost of each walk, which the cuts after it bound.
+#[test]
+fn a_streams_steps_and_reads_are_counted_by_stage() {
+  for name in ["amended-root", "divergent", "states"] {
+    let (imported, store) = imported_sized(name);
+    let mut streaming = crate::render::Streaming::default();
+    let mut source = whole_texts(&imported.index, &store);
+    let mut out = Vec::new();
+    let (mut steps, mut read) = (0u64, 0u64);
+    loop {
+      crate::render::answer_want(&mut streaming, &mut source).unwrap();
+      steps += 1;
+      let before = store.reads();
+      let more = streaming
+        .step(&imported.index, &store, &mut room(), &mut out)
+        .unwrap();
+      read += store.reads() - before;
+      if !more {
+        break;
+      }
+    }
+    let tally = streaming.take_tally();
+    let counted = tally.count.steps + tally.index.steps + tally.data.steps + tally.other.steps;
+    eprintln!("{name}: {steps} steps; {tally:?}");
+    assert_eq!(counted, steps, "{name}: every step counted once");
+    assert_eq!(
+      tally.count,
+      crate::render::Tally::default(),
+      "{name}: no count walk, the head named from what the index kept (goal 93, cut 2)"
+    );
+    assert!(
+      tally.index.steps > 0,
+      "{name}: the index rows counted: {tally:?}"
+    );
+    assert_eq!(
+      tally.count.reads + tally.index.reads + tally.data.reads + tally.other.reads,
+      read,
+      "{name}: every read inside a step counted in its stage"
+    );
+    assert_eq!(
+      streaming.take_tally(),
+      crate::render::StageTally::default(),
+      "{name}: taken whole"
+    );
+  }
+}
+
 /// A-745 (stream clones in slices). Do: with each of `fixtures/state`'s repositories imported and its secret roots
 /// dropped, ask `stream_out` whole within one room and a step at a time (`render::Streaming`), each step given a room of
 /// its own; find the least room each way. Expect each step to need less room than the whole answer, and the steps'
@@ -1743,7 +2366,7 @@ fn a_full_clone_walked_by_its_links_carries_what_the_namers_name() {
 fn a_stream_clone_is_sent_a_row_at_a_time_each_within_its_own_room() {
   use super::super::stream::stream_out;
   for name in ["amended-root", "divergent", "states"] {
-    let (imported, store) = imported(name);
+    let (imported, store) = imported_sized(name);
     let public: Vec<PhaseHead> = imported
       .phase_roots
       .iter()
@@ -1951,7 +2574,16 @@ impl Deltas<'_> {
 #[test]
 fn a_stream_sends_each_revision_as_the_store_keeps_it_within_its_delta_bytes() {
   use super::super::stream::stream_out;
-  let (imported, store) = imported("states");
+  let (whole_imported, whole_store) = imported_sized("states");
+  let whole = public_stream(&whole_imported, &whole_store);
+  let (mut imported, mut store) = imported("states");
+  sized_by(&mut imported.index, &mut store, &|index, store| {
+    Box::new(Deltas {
+      whole: whole_texts(index, store),
+      edits: BTreeMap::new(),
+      delta_bytes: 0,
+    })
+  });
   let public: Vec<PhaseHead> = imported
     .phase_roots
     .iter()
@@ -1963,14 +2595,6 @@ fn a_stream_sends_each_revision_as_the_store_keeps_it_within_its_delta_bytes() {
     ..state_of(&imported)
   };
   let view = Indexed::new(&imported.index, &store, state, (UNSTEPPED, &mut room())).unwrap();
-  let mut whole = Vec::new();
-  stream_out(
-    &view,
-    &mut whole_texts(&imported.index, &store),
-    &mut room(),
-    &mut whole,
-  )
-  .unwrap();
   let mut deltas = Deltas {
     whole: whole_texts(&imported.index, &store),
     edits: BTreeMap::new(),
@@ -1991,8 +2615,7 @@ fn a_stream_sends_each_revision_as_the_store_keeps_it_within_its_delta_bytes() {
     .map(|(_, bytes)| bytes.len())
     .sum();
   let revisions = entries / 64;
-  // Every revision's stored chunk bytes were tallied once when its log's rows were read (when all logs fit the room,
-  // `Stage::Counting` retains its batch for `Stage::Index`, so `rows` is asked once).
+  // Read once, by the writing: the count walk is the sizing's, before (goal 93, cut 2).
   let delta_bytes = usize::try_from(deltas.delta_bytes).unwrap();
   assert!(
     chunks <= delta_bytes + revisions,
@@ -2049,10 +2672,10 @@ const MANY_LOGS: u64 = 64;
 /// Goal 93 perf (main's order of 2026-11-21 05:06: the stream clone ~37x slower than stock; r20 on 94c1696bb, hg-src:
 /// the serving shard idle half the stream, waiting on one store ask a log, both passes, about 12,000 of them, each a turn
 /// with its view made afresh). Do: build a repository of one changeset and [`MANY_LOGS`] file logs of one revision
-/// each; stream it whole, in a room that holds it, from a store that counts its asks. Expect the store asked for rows
-/// once total (retained from the count pass into the index pass when every log fits the room) and for chunks once a
-/// pass (the count pass sizes each raw chunk compressed, main's ruling of 2026-11-25), whatever the logs; and the same
-/// bytes as the stream made a step at a time in a room that holds one log's rows or one chunk (which asks more).
+/// each, sized as a landing sizes it ([`sized_whole`]); stream it whole, in a room that holds it, from a store that
+/// counts its asks. Expect the store asked for rows once and for chunks once, by the writing (the count walk, a second
+/// pass of each, is gone from the stream: goal 93, cut 2), whatever the logs; and the same bytes as the stream
+/// made a step at a time in a room that holds one log's rows or one chunk (which asks more).
 #[test]
 fn a_stream_asks_the_store_by_the_room_not_by_the_log() {
   use super::super::stream::stream_out;
@@ -2083,6 +2706,7 @@ fn a_stream_asks_the_store_by_the_room_not_by_the_log() {
       .append_revisions(&mut built.store, Log::File(&path), &[revision])
       .unwrap();
   }
+  sized_whole(&mut built.index, &mut built.store);
   let view = view_of(&built, true);
   let mut counted = Counted {
     inner: whole_texts(&built.index, &built.store),
@@ -2130,10 +2754,9 @@ fn a_stream_asks_the_store_by_the_room_not_by_the_log() {
       counted.rows,
       counted.chunks
     ),
-    // The file logs and the changelog: `build`'s changesets name no manifest, so no manifest log is written.
-    // Every log's rows fit the room in one batch and are retained from counting into index writing (1 row ask); raw
-    // places are read once to size compressed and once to send (2 chunk asks).
-    (usize::try_from(MANY_LOGS).unwrap() + 1, 1, 2),
+    // The file logs and the changelog: `build`'s changesets name no manifest, so no manifest log is written. One ask
+    // of each kind: the send's alone, the count walk gone from the stream (goal 93, cut 2; two of each before).
+    (usize::try_from(MANY_LOGS).unwrap() + 1, 1, 1),
     "(index files, row asks, chunk asks)"
   );
 }
@@ -2278,7 +2901,8 @@ fn a_streams_ask_for_a_long_logs_rows_is_gathered_a_window_a_step() {
       bookmark: false,
     })
     .collect();
-  let built = build(&line, false);
+  let mut built = build(&line, false);
+  sized_whole(&mut built.index, &mut built.store);
   let view = view_of(&built, true);
   let mut whole = Vec::new();
   stream_out(
@@ -2739,7 +3363,13 @@ fn a_fetchs_wants_of_let_go_texts_hold_a_steps_bytes() {
       &imported.index,
       &store,
       state_of(&imported),
-      (step, &mut room()),
+      (
+        crate::render::StepCopy {
+          bytes: step,
+          ..UNSTEPPED
+        },
+        &mut room(),
+      ),
     )
     .unwrap()
     .answering_log_texts(saved.clone());
@@ -2750,7 +3380,7 @@ fn a_fetchs_wants_of_let_go_texts_hold_a_steps_bytes() {
     while walk.step(&view, &mut room(), &mut out).unwrap() {}
     (out, view.texts_asked())
   };
-  let (unstepped, whole) = clone_within(UNSTEPPED);
+  let (unstepped, whole) = clone_within(UNSTEPPED.bytes);
   let (stepped, asked) = clone_within(step);
   assert_eq!(stepped, unstepped, "the same changegroup within the step");
   let total: u64 = saved.values().map(|text| text.len() as u64).sum();
@@ -2886,7 +3516,7 @@ fn answered_getbundle(
 
 /// The `states` repository imported, its secret roots dropped as `keep_secret` says, served as a view.
 fn states_view(keep_secret: bool) -> (Imported, ContentStore, Vec<PhaseHead>) {
-  let (imported, store) = imported("states");
+  let (imported, store) = imported_sized("states");
   let roots: Vec<PhaseHead> = imported
     .phase_roots
     .iter()

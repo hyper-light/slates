@@ -422,11 +422,11 @@ impl crate::unpack::Keep for DeferredSite<'_> {
   fn keep(
     &mut self,
     _at: usize,
-    object: crate::unpack::Object,
+    object: crate::unpack::ObjectRef<'_>,
     hold: crate::Hold,
     admission: &mut crate::Admission,
   ) -> Result<(), crate::unpack::Refusal> {
-    self.kept.insert(object.id, object.content);
+    self.kept.insert(object.id, object.content.to_vec());
     admission.release(hold);
     Ok(())
   }

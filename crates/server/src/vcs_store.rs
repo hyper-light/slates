@@ -113,6 +113,7 @@ pub(crate) mod git_replay;
 pub(crate) mod hg_import;
 pub(crate) mod hg_made;
 pub(crate) mod hg_named;
+pub(crate) mod hg_sized;
 pub(crate) mod hg_tags;
 pub(crate) mod hg_view;
 pub(crate) mod homes;
@@ -273,6 +274,11 @@ pub(crate) struct VcsStores {
   /// lent to nothing ([`VcsStores::git`], [`VcsStores::subversion`] and their kin answer none) until the last record is
   /// replayed; bounded by the partition's repositories.
   rebuild_turns: BTreeMap<RepositoryId, (u64, usize)>,
+  /// The names each repository's rebuild fetched from the region so far (A-936's replay half, main 01a20182's ruling of
+  /// 2026-11-27 20:11): with the records it replayed, its progress ([`VcsStores::rebuild_steps`]), which a replica build
+  /// waiting on it reports so a push's barrier sees it move. Reset at each rebuild's start; bounded by the partition's
+  /// repositories.
+  rebuild_fetched: BTreeMap<RepositoryId, u64>,
   /// The last rebuild's generation: a rebuild started again ends the turns of the one before.
   rebuild_generations: u64,
   /// The git records whose replay is under way a turn at a time (A-722 part 4, [`git_replay`]): at most one a
@@ -347,9 +353,25 @@ pub(crate) struct VcsStores {
   /// its encoding was under way, let go once it goes idle ([`let_go_owed`]); bounded by the repository's landed pushes
   /// since then.
   landed_owed: BTreeMap<RepositoryId, Vec<slates_vcs::ContentId>>,
+  /// The windows of those packs a recovery's or a rebuild's replay found let go before it read the pack back from the
+  /// node's store ([`put_changeset`]), at their let-go numbers: let go again at the same numbers when the owed let-go
+  /// runs ([`let_go_owed`]), so a warm restart's image keeps its aways as it published them (main 01a20182's rulings of
+  /// 2026-11-27 11:09 and 17:22; t_c1). Bounded: one entry a window of each pack a replay of the repository read back
+  /// whole from the node's store, at most the windows of the packs `landed_owed` names for it; taken whole by the owed
+  /// let-go, and forgotten with the repository ([`free`]).
+  replay_aways: BTreeMap<RepositoryId, Vec<slates_vcs::AwayAt>>,
   /// Landed packs being let go a slice of windows a turn ([`LettingGo`]), and whether the task that turns them runs:
   /// bounded by the packs owed a let-go.
   letting_go: (std::collections::VecDeque<LettingGo>, bool),
+  /// The git repositories whose landings of several moves a task maps by position now ([`settle_landings_sliced`]):
+  /// bounded by the partition's repositories.
+  settling_landings: std::collections::BTreeSet<RepositoryId>,
+  /// Landed pushes' maps by object being freed a slice a turn ([`shed_sliced`]), and whether the task that frees them
+  /// runs: bounded by the pushes landed since it last ran.
+  shedding: (
+    std::collections::VecDeque<slates_git::store::Shedding>,
+    bool,
+  ),
   /// Each git repository's version being encoded as its fragments, between its turns ([`git_encode`], A-718): one a
   /// repository, so bounded by the partition's repositories.
   encodings: git_encode::Encodings,
@@ -362,6 +384,13 @@ pub(crate) struct VcsStores {
   /// Each repository's index merge under way between its slices ([`index_upkeep`]): one a repository, so bounded by the
   /// partition's repositories.
   index_upkeep: index_upkeep::Upkeep,
+  /// Each Mercurial repository's recount of its kept rendered length under way after a rebuild ([`hg_sized`]): one a
+  /// repository, so bounded by the partition's repositories.
+  pub(crate) hg_recounts: hg_sized::Recounts,
+  /// The shard's learned cost of a gathered Mercurial row (`slates_hg::render::RowCost`; main 01a20182's ruling of
+  /// 2026-11-27 23:39): what each stream's and recount's gathering steps took, which every step's row charge is learned
+  /// from ([`hg_view::step_copy`]).
+  pub(crate) hg_row_cost: slates_hg::render::RowCost,
   /// Each HTTP commit under way (A-681 part C: a transaction a POST made, between its requests), by repository and
   /// transaction name, with the key of the principal that made it and the monotonic instant of its last step: at most
   /// one a repository and principal, a new POST replacing the older ([`VcsStores::begin_dav_commit`]), so bounded by the
@@ -768,6 +797,10 @@ impl VcsStores {
         ("mem.gauge.vcs_content.objects", census.objects),
         ("mem.gauge.vcs_content.used_bytes", census.used),
         ("mem.gauge.vcs_content.charged_bytes", census.charged),
+        (
+          "mem.gauge.vcs_content.pinned_unlanded",
+          census.pinned_unlanded,
+        ),
       ]);
     }
     // The chunks the windows lie in and the windows let go from slabs still held (goal 93; `arena_windows`, "Slabs").
@@ -827,6 +860,14 @@ impl VcsStores {
   /// What the stores hold of the shard's budget.
   pub(crate) fn charged(&self) -> u64 {
     self.charged
+  }
+
+  /// Repository `id`'s rebuild's progress while it runs: the records it replayed and the names it fetched from the
+  /// region, rising as it moves; `None` with no rebuild under way.
+  pub(crate) fn rebuild_steps(&self, id: RepositoryId) -> Option<u64> {
+    let (_, replayed) = self.rebuild_turns.get(&id)?;
+    let replayed = u64::try_from(*replayed).unwrap_or(u64::MAX);
+    Some(replayed.saturating_add(self.rebuild_fetched.get(&id).copied().unwrap_or(0)))
   }
 
   /// Whether repository `id`'s store is being made again from its records, lent to nothing until it is whole.
@@ -1135,7 +1176,7 @@ impl VcsStores {
 }
 
 /// The git format a repository's record names: SHA-1 or SHA-256; none for the revisions Subversion numbers.
-fn git_format(format: DbFormat) -> Option<ObjectFormat> {
+pub(crate) fn git_format(format: DbFormat) -> Option<ObjectFormat> {
   match format {
     DbFormat::Sha1 => Some(ObjectFormat::Sha1),
     DbFormat::Sha256 => Some(ObjectFormat::Sha256),
@@ -1276,6 +1317,7 @@ pub(crate) fn free(state: &mut ShardState, id: RepositoryId) {
   }
   state.vcs_stores.unrecovered.remove(&id);
   state.vcs_stores.replica_begun.remove(&id);
+  state.vcs_stores.replay_aways.remove(&id);
   state.vcs_usage.forget(&id);
   keep_held_svn(&mut state.vcs_stores, id);
   if !release_charged(state, id) {
@@ -1745,6 +1787,11 @@ impl VcsStores {
     Ok(())
   }
 
+  /// Whether the shard's chunk store is lent to the content store now ([`Lent`]): inside a step's lend.
+  pub(crate) fn chunks_lent(&self) -> bool {
+    self.chunks_lent
+  }
+
   /// Lends `chunks` to the content store's windows, or to the storage a content store not made yet will keep them in,
   /// so a store made inside the step finds it lent (`Lent`): whether it took them.
   fn lend_in(&mut self, chunks: &mut slates_vfs::content::ChunkStore) -> bool {
@@ -2067,9 +2114,15 @@ impl SealedPush {
   }
 
   /// Keeps `sequence`, the changeset the node's store landed the homed names and pack as (A-767 C5): the version 5 record
-  /// names it.
-  pub(crate) fn landed_as(&mut self, sequence: u64) {
+  /// names it. Its pack's windows, pinned against a let-go while no store held them, are unpinned now the node's store
+  /// does (`slates_git::store::Push::landed`; B10 of the landed let-go's lift).
+  pub(crate) fn landed_as(&mut self, state: &mut ShardState, sequence: u64) {
     self.landed = sequence;
+    within_budget(state, 0, |stores| {
+      if let Some(content) = stores.content_mut() {
+        self.push.landed(content);
+      }
+    });
   }
 
   /// Gives back the hold the store took of `identity` for a record that will never name it (its homing fell short), and
@@ -2452,21 +2505,37 @@ impl GitPush {
     })
   }
 
-  /// Admits `objects`, a pack's as its reader resolved them, each held where its entry lies in the push's pack
-  /// ([`GitPush::keep_pack_to`]): its bytes named and checked, then kept only as read lately (`Push::keep_read`, taken
-  /// whole). Refused at the first object refused; the push keeps what it admitted before, for its caller to abandon.
+  /// Admits `objects`, a pack's as its reader resolved them, queued with their bytes in `bytes`, each held where its
+  /// entry lies in the push's pack ([`GitPush::keep_pack_to`]): its bytes named and checked, then kept only as read
+  /// lately (`Push::keep_read_lent`, copied where they are kept). Refused at the first object refused; the push keeps
+  /// what it admitted before, for its caller to abandon.
   pub(crate) fn admit_placed_all(
     &mut self,
     state: &mut ShardState,
-    objects: Vec<slates_git::unpack::Object>,
+    (objects, bytes): (
+      &[(slates_git::unpack::QueuedObject, slates_git::Hold)],
+      &[u8],
+    ),
   ) -> Result<(), GitRefused> {
     within_budget(state, 0, |stores| {
       let (content, store) = stores.git(self.repository).ok_or(GitRefused::NoStore)?;
-      for object in objects {
-        admit_unpacked_object(content, store, (&mut self.push, &mut self.record), &object)?;
+      for (queued, _) in objects {
+        let object = queued.object(bytes);
+        let incoming = Incoming {
+          kind: object.kind,
+          claimed: Some(object.id),
+          content: object.content,
+          depth: object.chain.as_ref().map_or(0, |chain| chain.depth),
+        };
+        admit_object(
+          content,
+          store,
+          (&mut self.push, &mut self.record),
+          (incoming, Some(object.offset), Named::ByReader),
+        )?;
         self
           .push
-          .keep_read(object.offset, object.kind, object.content);
+          .keep_read_lent(object.offset, object.kind, object.content);
       }
       // What it keeps read lately is charged on the store's room (A-861).
       self.push.true_up_recent(content);
@@ -2676,16 +2745,8 @@ enum Named {
   Here,
 }
 
-/// Admits one object into `push`: named by git's rule and checked against the id its source claims (A-614), or, named
-/// by the pack's reader from these bytes ([`Named::ByReader`]), taken under that name. An object
-/// arriving under a claimed id the repository indexes already is passed over, since the store reads an indexed object
-/// from its index before any push (A-638's order). Every object new to the push is noted for the record by the root its
-/// quarantine holds it under, whether or not the repository holds it now: which of them the record holds is decided
-/// when an append commits ([`SealedPush::names_now`]), by the predicate that commit gives positions by, since another push can
-/// commit an object this one holds between its admission and its append, and a store made again from the log can lose
-/// one. So the record names exactly the objects its commit positions.
-/// Admits an object already unpacked and named with collision-detecting SHA-1/SHA-256 by
-/// `slates_git::unpack::Reader` without re-hashing its content a second time.
+/// Admits an object already pre-verified and hashed on worker shards
+/// (`slates_git::receive::verify_unpacked`) without re-hashing or re-parsing on the owner shard.
 fn admit_precomputed_object(
   content: &ContentStore,
   store: &GitStore,
@@ -2714,33 +2775,14 @@ fn admit_precomputed_object(
   Ok(())
 }
 
-fn admit_unpacked_object(
-  content: &mut ContentStore,
-  store: &GitStore,
-  (push, record): (&mut Push, &mut RecordWriter),
-  object: &slates_git::unpack::Object,
-) -> Result<(), GitRefused> {
-  if store.repository.object(content, &object.id).is_some() {
-    push.entry_at(object.offset, object.id);
-    return Ok(());
-  }
-  let (id, admitted) = push
-    .admit_unpacked::<Infallible>(content, object)
-    .map_err(GitRefused::Object)?;
-  if admitted == Admitted::New {
-    let held = push
-      .object(&id)
-      .ok_or(GitRefused::Store(StoreRefused::Unreadable { id }))?;
-    record.object(Noted {
-      kind: object.kind,
-      id,
-      identity: held.identity,
-      len: held.len,
-    });
-  }
-  Ok(())
-}
-
+/// Admits one object into `push`: named by git's rule and checked against the id its source claims (A-614), or, named
+/// by the pack's reader from these bytes ([`Named::ByReader`]), taken under that name. An object
+/// arriving under a claimed id the repository indexes already is passed over, since the store reads an indexed object
+/// from its index before any push (A-638's order). Every object new to the push is noted for the record by the root its
+/// quarantine holds it under, whether or not the repository holds it now: which of them the record holds is decided
+/// when an append commits ([`SealedPush::names_now`]), by the predicate that commit gives positions by, since another push can
+/// commit an object this one holds between its admission and its append, and a store made again from the log can lose
+/// one. So the record names exactly the objects its commit positions.
 fn admit_object(
   content: &mut ContentStore,
   store: &GitStore,
@@ -2864,6 +2906,9 @@ pub(crate) fn commit(state: &mut ShardState, sealed: &mut SealedPush) -> Result<
   })?;
   sealed.objects = RecordWriter::default();
   sealed.homed_committed();
+  settle_landings_sliced(state, repository);
+  let shedding = sealed.push.take_shedding();
+  shed_sliced(state, shedding);
   // A synchronous audit shard's history can bring nothing back (a bring-back awaits the node's store), so its landed
   // packs stay resident ([`KEEP_LANDED`]); a daemon's edges and tasks, and every let-go test, let them go.
   #[cfg(test)]
@@ -2888,6 +2933,147 @@ pub(crate) fn commit(state: &mut ShardState, sealed: &mut SealedPush) -> Result<
   }
   Ok(())
 }
+
+/// Starts the task that maps repository `id`'s landings of several moves by position a slice a turn
+/// ([`slates_git::store::Repository::settle_landings_turn`], P2 piece 2), where it has any and no task maps them yet:
+/// never in the landing's step, whose commit records each move's brought set and maps no position. Unspawned, counted
+/// [`LANDINGS_UNSETTLED_UNSPAWNED`], they wait for the repository's next commit to start one; meanwhile a look-up reads
+/// the moves' sets.
+fn settle_landings_sliced(state: &mut ShardState, id: RepositoryId) {
+  let unsettled = state
+    .vcs_stores
+    .git_ref(id)
+    .is_some_and(|(_, store)| store.repository.landings_unsettled());
+  if !unsettled || !state.vcs_stores.settling_landings.insert(id) {
+    return;
+  }
+  let turns = async move {
+    loop {
+      // Each slice waits while a publication of the shard's image is owed past its bound (A-870 piece 2), as the
+      // landed let-go's do.
+      crate::content_holder::image_resumed().await;
+      if crate::state::with_state_counted(|state| settle_landings_turn(state, id)) != Some(false) {
+        break;
+      }
+      slates_rt::futures::yield_now().await;
+    }
+    let _ =
+      crate::state::with_state_counted(|state| state.vcs_stores.settling_landings.remove(&id));
+  };
+  let spawned = slates_rt::futures::spawn(turns).and_then(slates_rt::futures::detach);
+  if spawned.is_err() {
+    state.vcs_stores.settling_landings.remove(&id);
+    state.count(LANDINGS_UNSETTLED_UNSPAWNED, 1);
+  }
+}
+
+impl VcsStores {
+  /// Whether a task maps repository `id`'s landings of several moves now ([`settle_landings_sliced`]).
+  #[cfg(test)]
+  pub(crate) fn settles(&self, id: RepositoryId) -> bool {
+    self.settling_landings.contains(&id)
+  }
+
+  /// The landed pushes' maps by object still queued to be freed ([`shed_sliced`]), and whether its task runs.
+  #[cfg(test)]
+  pub(crate) fn sheds(&self) -> (usize, bool) {
+    (self.shedding.0.len(), self.shedding.1)
+  }
+}
+
+/// One turn of repository `id`'s landings mapped by position, for the shard's step quantum, a unit at least: whether
+/// they are all mapped, or its store gone. A refusal of the store's room for a landing's runs ends the task, counted
+/// [`LANDINGS_SETTLE_REFUSED`]: the landing stays answered by its moves' sets, for the next commit's task.
+fn settle_landings_turn(state: &mut ShardState, id: RepositoryId) -> bool {
+  let ns = state.config.step_quantum_ns();
+  let room = state
+    .vcs_stores
+    .git_ref(id)
+    .map_or(0, |(_, store)| store.repository.settle_room());
+  let settled = within_budget(state, room, |stores| {
+    let (content, store) = stores.git(id)?;
+    let mut clock = crate::git_push::ShardClock;
+    let quantum = slates_git::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns,
+    };
+    Some(store.repository.settle_landings_turn(content, quantum))
+  });
+  match settled {
+    Some(Ok(done)) => done,
+    None => true,
+    Some(Err(_)) => {
+      state.count(LANDINGS_SETTLE_REFUSED, 1);
+      true
+    }
+  }
+}
+
+/// Queues what a landed push gave up of its maps by object (`slates_git::store::Shedding`, P2 piece 3) to be freed a
+/// slice a turn, never in the landing's step, and starts the task that frees the queue where none runs. Unspawned,
+/// counted [`SHED_UNSPAWNED`], the queue waits for the next landing to start one.
+fn shed_sliced(state: &mut ShardState, shedding: slates_git::store::Shedding) {
+  if shedding.is_empty() {
+    return;
+  }
+  state.vcs_stores.shedding.0.push_back(shedding);
+  if state.vcs_stores.shedding.1 {
+    return;
+  }
+  state.vcs_stores.shedding.1 = true;
+  let turns = async {
+    loop {
+      // Each slice waits while a publication of the shard's image is owed past its bound (A-870 piece 2), as the
+      // landed let-go's do.
+      crate::content_holder::image_resumed().await;
+      if crate::state::with_state_counted(shed_turn) != Some(false) {
+        break;
+      }
+      slates_rt::futures::yield_now().await;
+    }
+    let _ = crate::state::with_state_counted(|state| state.vcs_stores.shedding.1 = false);
+  };
+  let spawned = slates_rt::futures::spawn(turns).and_then(slates_rt::futures::detach);
+  if spawned.is_err() {
+    state.vcs_stores.shedding.1 = false;
+    state.count(SHED_UNSPAWNED, 1);
+  }
+}
+
+/// One turn of the queue [`shed_sliced`] keeps: the oldest landed push's maps freed an entry a unit for the shard's
+/// step quantum, a unit at least, counted [`SHED_ENTRIES`]. Whether the queue is empty.
+fn shed_turn(state: &mut ShardState) -> bool {
+  let ns = state.config.step_quantum_ns();
+  let mut clock = crate::git_push::ShardClock;
+  let queue = &mut state.vcs_stores.shedding.0;
+  let Some(oldest) = queue.front_mut() else {
+    return true;
+  };
+  let (done, freed) = oldest.turn(slates_git::store::hook_view::Quantum {
+    clock: &mut clock,
+    ns,
+  });
+  if done {
+    queue.pop_front();
+  }
+  let empty = queue.is_empty();
+  state.count(SHED_ENTRIES, freed);
+  empty
+}
+
+/// Format: the status counter of the entries of landed pushes' maps by object freed after their landings' steps
+/// (`shed_turn`).
+pub(crate) const SHED_ENTRIES: &str = "vcs_store.landed.shed_entries";
+
+/// Format: the status counter of the tasks to free landed pushes' maps that could not be spawned (`shed_sliced`).
+pub(crate) const SHED_UNSPAWNED: &str = "vcs_store.landed.shed_unspawned";
+
+/// Format: the status counter of the tasks to map a repository's landings of several moves that could not be spawned
+/// (`settle_landings_sliced`): the landings wait for the repository's next commit.
+pub(crate) const LANDINGS_UNSETTLED_UNSPAWNED: &str = "vcs_store.landings.unsettled_unspawned";
+
+/// Format: the status counter of the turns refused the store's room for a landing's runs (`settle_landings_turn`).
+pub(crate) const LANDINGS_SETTLE_REFUSED: &str = "vcs_store.landings.settle_refused";
 
 // The tests' switch, kept on the shard that serves the history, so a test's daemon alone meets it.
 #[cfg(test)]
@@ -3004,11 +3190,86 @@ pub(crate) fn let_go_resident_packs(state: &mut ShardState, id: RepositoryId, ow
 /// [`let_go_owed`]'s let-go, its conditions met: each pack queued to be let go a slice a turn ([`let_go_sliced`]), never
 /// walked whole within the step that owes it (a push's drop, a repository's idle give-back).
 fn let_go_owed_now(state: &mut ShardState, id: RepositoryId) {
+  // The windows a replay found let go, at their numbers, first: let go again at the same numbers as the image
+  // published them ([`VcsStores::replay_aways`]); the owed packs' let-go then lets go what is still held.
+  let aways = state
+    .vcs_stores
+    .replay_aways
+    .remove(&id)
+    .unwrap_or_default();
+  let mut waiting = Vec::new();
+  for at in aways {
+    // A landed pack's window, let go whatever its holders by the landed let-go's own rule (`landed_pin`: a home
+    // holding it here without its record pins it); the home's record of where it lies came back with the image
+    // (`homes::restore_landed`), so the home needs nothing more.
+    let pin = landed_pin(&at.identity);
+    let again = within_budget(state, 0, |stores| match stores.content_mut() {
+      Some(content) => content.let_go_landed_again(at, pin),
+      None => Err(slates_vcs::LetGoRefused::NotHeld),
+    });
+    match again {
+      Ok(freed) => {
+        state.count(REPLAY_LET_GO_AGAIN, 1);
+        state.count(LANDED_LET_GO_BYTES, freed);
+      }
+      // Away already (the replay read it where it lay) is as it was published.
+      Err(slates_vcs::LetGoRefused::Away) => {}
+      // A pin delays it, never renumbers it (main 01a20182's ruling of 2026-11-27 17:55): an unlanded push of the same
+      // bytes (`ContentStore::pin_unlanded`), or a home holding the window here without its record, holds it now; it
+      // stays owed at its image number, which is still free (numbers are never reused, and the store's next starts
+      // past the image's), and the repository's next owed let-go lets it go there. The sliced let-go leaves it alone
+      // meanwhile ([`owed_at_its_number`]).
+      Err(slates_vcs::LetGoRefused::Unlanded | slates_vcs::LetGoRefused::Pinned { .. }) => {
+        state.count(REPLAY_LET_GO_WAITED, 1);
+        waiting.push(at);
+      }
+      // Any other refusal is a bug signal, not a case: numbers are never reused and restore keeps the image's, so the
+      // window is left to its pack's owed let-go, which renumbers it, and that is counted and logged for the oracle to
+      // fail on (t_c1 holds `REPLAY_KEPT_AGAIN` to 0; main 01a20182's ruling of 2026-11-27 17:54, CLAUDE.md §2 item 7).
+      Err(refused) => {
+        state.count(REPLAY_KEPT_AGAIN, 1);
+        slates_machine::log_line!(
+          "slates-server: partition {}: a window a replay brought back was not let go again at its number \
+           ({refused:?}): let go by its pack's owed let-go instead",
+          state.partition
+        );
+      }
+    }
+  }
+  if !waiting.is_empty() {
+    state.vcs_stores.replay_aways.insert(id, waiting);
+  }
   let owed = state.vcs_stores.landed_owed.remove(&id).unwrap_or_default();
   for pack in owed {
     let_go_sliced(state, pack);
   }
 }
+
+/// Whether `window` waits to be let go at the number a warm restart's image had it at ([`VcsStores::replay_aways`]):
+/// the sliced let-go leaves it alone, which would give it a new one.
+fn owed_at_its_number(state: &ShardState, window: &slates_vcs::ContentId) -> bool {
+  state
+    .vcs_stores
+    .replay_aways
+    .values()
+    .any(|aways| aways.iter().any(|at| at.identity == *window))
+}
+
+/// Counter: a window a replay brought back whose let-go again at its image number waited for a pin to go (an unlanded
+/// push of the same bytes, or a home holding it here without its record): a legitimate event, the window let go at the
+/// same number by the repository's next owed let-go ([`let_go_owed_now`]). Format: a counter name in the daemon's
+/// status report.
+pub(crate) const REPLAY_LET_GO_WAITED: &str = "vcs_store.replay_let_go_waited";
+
+/// Counter: a window a replay brought back let go again at the let-go number the image had it at ([`let_go_owed_now`],
+/// `ContentStore::let_go_landed_again`): the rule's non-vacuity count (t_c1). Format: a counter name in the daemon's
+/// status report.
+pub(crate) const REPLAY_LET_GO_AGAIN: &str = "vcs_store.replay_let_go_again";
+
+/// Counter: a window a replay brought back that was not let go again at its let-go number ([`let_go_owed_now`]),
+/// left to its pack's owed let-go, which gives it a new one: zero in every correct use, each logged. Format: a counter
+/// name in the daemon's status report.
+pub(crate) const REPLAY_KEPT_AGAIN: &str = "vcs_store.replay_kept_again";
 
 /// A landed pack's let-go under way on this shard (goal 93 item 2b; main 01a20182's order of 2026-11-23: one walk over
 /// a 600 MB pack inside a push's step is a bounded-work breach): its windows listed on its first slice, then let go a
@@ -3028,6 +3289,9 @@ pub(crate) struct LettingGo {
   layout: Option<(Vec<(slates_vcs::ContentId, u64)>, u64)>,
   /// The next window to let go.
   next: usize,
+  /// Whether the pack's names are released once its every window is let go: a landed Mercurial push segment's
+  /// sections, which its push held until they landed (`hg_run::give_back_sections`).
+  release: bool,
 }
 
 /// Counter: slices of landed packs' let-go run ([`let_go_turn`]): its non-vacuity, a large pack taking many. Format: a
@@ -3041,6 +3305,18 @@ pub(crate) const LET_GO_PAST_QUANTUM: &str = "vcs_store.landed.let_go_past_quant
 /// the home here queued with it, another shard's told to queue its own. The task that turns them is started where none
 /// runs.
 fn let_go_sliced(state: &mut ShardState, pack: slates_vcs::ContentId) {
+  let_go_sliced_releasing(state, pack, false);
+}
+
+/// Queues `pack`'s let-go a slice a turn as [`let_go_sliced`] does, its names released once every window is let go: a
+/// landed Mercurial push segment's section, which its push gives back (`hg_run::give_back_sections`; main's 57k of
+/// 2026-11-27 19:00: given back whole in one borrow, 264.5 MB into the frees held for the committed image).
+pub(crate) fn let_go_sliced_then_release(state: &mut ShardState, pack: slates_vcs::ContentId) {
+  let_go_sliced_releasing(state, pack, true);
+}
+
+/// [`let_go_sliced`], the owner's share releasing the pack's names at its end where `release`.
+fn let_go_sliced_releasing(state: &mut ShardState, pack: slates_vcs::ContentId, release: bool) {
   let shard = state.shard;
   let home = homes::home_of(&state.shards, &pack);
   if let Some(other) = home.filter(|home| *home != shard) {
@@ -3049,7 +3325,7 @@ fn let_go_sliced(state: &mut ShardState, pack: slates_vcs::ContentId) {
       let _ = crate::xshard::call_in_shard_time(
         shard,
         other,
-        move |state| queue_let_go(state, pack, (true, false)),
+        move |state| queue_let_go(state, pack, (true, false, false)),
         budget_ns,
       )
       .await;
@@ -3059,12 +3335,16 @@ fn let_go_sliced(state: &mut ShardState, pack: slates_vcs::ContentId) {
       state.count(LANDED_HOME_UNTOLD, 1);
     }
   }
-  queue_let_go(state, pack, (home == Some(shard), true));
+  queue_let_go(state, pack, (home == Some(shard), true, release));
 }
 
 /// Queues `pack`'s let-go here, as its home and as its owner where each is true, and starts the task that turns the
 /// queue where none runs. A home's share is queued only where the region holds the pack here.
-fn queue_let_go(state: &mut ShardState, pack: slates_vcs::ContentId, (home, owner): (bool, bool)) {
+fn queue_let_go(
+  state: &mut ShardState,
+  pack: slates_vcs::ContentId,
+  (home, owner, release): (bool, bool, bool),
+) {
   let home = home && homes::region_holds_here(&pack) > 0;
   if !home && !owner {
     return;
@@ -3075,6 +3355,7 @@ fn queue_let_go(state: &mut ShardState, pack: slates_vcs::ContentId, (home, owne
     owner,
     layout: None,
     next: 0,
+    release: release && owner,
   });
   if state.vcs_stores.letting_go.1 {
     return;
@@ -3186,9 +3467,14 @@ fn let_go_slice(state: &mut ShardState, (started_ns, quantum_ns): (u64, u64)) ->
     return Some(true);
   };
   let mut longest_ns = 0;
+  // The bytes a slice may free into the frees held for the committed image: a copy slice, what a step moves at the
+  // measured memcpy rate in half its quantum (`DaemonConfig::copy_slice_bytes`). A window's let-go costs the same
+  // whatever its length, so a quantum alone let one slice free hundreds of MB (main's 57k of 2026-11-27 19:00).
+  let budget = state.config.copy_slice_bytes();
+  let mut freed = 0u64;
   while let Some((window, offset)) = layout.get(letting.next).copied() {
     let before_ns = slates_rt::futures::now_ns();
-    let_go_window(state, &letting, (window, offset, len));
+    freed = freed.saturating_add(let_go_window(state, &letting, (window, offset, len)));
     letting.next = letting.next.saturating_add(1);
     let now_ns = slates_rt::futures::now_ns();
     longest_ns = longest_ns.max(now_ns.saturating_sub(before_ns));
@@ -3201,14 +3487,18 @@ fn let_go_slice(state: &mut ShardState, (started_ns, quantum_ns): (u64, u64)) ->
         ));
       }
     });
-    // The next window taken only where it ends within the quantum, at the slice's longest so far.
-    if now_ns.saturating_sub(started_ns).saturating_add(longest_ns) > quantum_ns {
+    // The next window taken only where it ends within the quantum, at the slice's longest so far, and the slice has
+    // not freed its bytes.
+    if now_ns.saturating_sub(started_ns).saturating_add(longest_ns) > quantum_ns || freed >= budget
+    {
       break;
     }
   }
   if letting.next < layout.len() {
     letting.layout = Some((layout, len));
     state.vcs_stores.letting_go.0.push_front(letting);
+  } else if letting.release {
+    release_names(state, &letting.pack);
   }
   Some(!state.vcs_stores.letting_go.0.is_empty())
 }
@@ -3219,7 +3509,11 @@ fn let_go_window(
   state: &mut ShardState,
   letting: &LettingGo,
   (window, offset, len): (slates_vcs::ContentId, u64, u64),
-) {
+) -> u64 {
+  // A window owed at its image number is the owed let-go's to let go there ([`owed_at_its_number`]).
+  if owed_at_its_number(state, &window) {
+    return 0;
+  }
   if letting.home {
     let at = homes::LandedAt {
       pack: letting.pack,
@@ -3229,7 +3523,7 @@ fn let_go_window(
     homes::record_landed_here(state, &[(window, at)]);
   }
   if !letting.owner {
-    return;
+    return 0;
   }
   let pin = landed_pin(&window);
   let freed = within_budget(state, 0, |stores| {
@@ -3242,9 +3536,15 @@ fn let_go_window(
     content.let_go_landed(&window, pin)
   });
   match freed {
-    Ok(bytes) if bytes > 0 => state.count(LANDED_LET_GO_BYTES, bytes),
-    Err(slates_vcs::LetGoRefused::Pinned { .. }) => state.count(LANDED_PINNED, 1),
-    _ => {}
+    Ok(bytes) if bytes > 0 => {
+      state.count(LANDED_LET_GO_BYTES, bytes);
+      bytes
+    }
+    Err(slates_vcs::LetGoRefused::Pinned { .. }) => {
+      state.count(LANDED_PINNED, 1);
+      0
+    }
+    _ => 0,
   }
 }
 
@@ -4255,10 +4555,16 @@ async fn filled(mut pack: ReplayPack) -> (ReplayPack, Result<(), ReplayRefused>)
   (pack, fill.map_err(|_| ReplayRefused::Unlanded))
 }
 
-/// Whether a landed push's pack may be let go once landed (goal 93 item 2b): enabled so landed packs leave RAM on both
-/// the owner shard and the region home shard, brought back on demand from `--vcs-store` via `read_through`. One switch
-/// for every path that lets a landed pack go: a commit's ([`commit`]) and a recovery's or a rebuild's of the pack it
-/// read whole ([`put_changeset`]).
+/// Whether a landed push's pack may be let go once landed (goal 93 item 2b): lifted (main 01a20182's order of
+/// 2026-11-26, w-git). Held from 2026-11-23 after r18, when with it on a push of a tag of a let-go tag was declined by
+/// its peel's read, a shallow fetch over HTTP refused `Pack(Store(Unreadable))`, and git/git's HTTP mirror clone
+/// stalled; lifted once every reader that meets a let-go window stops and has it brought back, each precondition
+/// landed alone, red first through the store's own let-go (GAPS, the landed let-go's lift): (a) the tag-of-a-tag peel,
+/// (b) the shallow fetch, B1 to B8 of the read sweep (each reader keyed by the let-go's number,
+/// `slates_git::away::WaitOnce`, its waits in its owner's own slot), and (d) found unreachable on holders. The let-go
+/// still waits while a fetch, an encoding or another intake of the repository is under way ([`landed_let_go_may`]).
+/// One switch for every path that lets a landed pack go: a commit's ([`commit`]) and a recovery's or a rebuild's of the
+/// pack it read whole ([`put_changeset`]).
 pub(crate) const LANDED_LET_GO: bool = true;
 
 /// Puts what [`read_changeset`] read into the shard's content store, each checked against the record's identity and
@@ -4296,6 +4602,17 @@ fn put_changeset(
   #[cfg(test)]
   let pack_read = pack_read && !KEEP_LANDED.with(core::cell::Cell::get);
   if pack_read && LANDED_LET_GO {
+    let aways = state
+      .vcs_stores
+      .content()
+      .map(|content| content.aways_of(&wanted.packed.0))
+      .unwrap_or_default();
+    state
+      .vcs_stores
+      .replay_aways
+      .entry(id)
+      .or_default()
+      .extend(aways);
     state
       .vcs_stores
       .landed_owed
@@ -4665,13 +4982,16 @@ fn svn_texts_inline(revision: &slates_svn::commit::revision::Revision) -> bool {
     })
 }
 
-/// Replay's end for repository `id`: its index, built whole, merged a slice at a time ([`index_upkeep::built`]); a
+/// Replay's end for repository `id`: its index, built whole, merged a slice at a time ([`index_upkeep::built`]), and a
+/// Mercurial one's kept rendered length recounted ([`hg_sized::rebuilt`]); a
 /// Mercurial store's revisions its replays kept from texts the node's changeset store gave noted for a home and let go,
 /// a turn at a time, as a landed push's are ([`let_go_brought_back`]). A Subversion repository's stored texts are not
 /// held again: they are its changesets' on the node's store, read through it (C2 stage B part 2 (b)). A git store's
 /// rebuild holds what its records name, as its live store does: nothing brought back to let go.
 fn replay_ended(state: &mut ShardState, id: RepositoryId) {
   index_upkeep::built(state, id);
+  // A replay names no chunk length: a Mercurial index rebuilt serves no stream until its recount ends.
+  hg_sized::rebuilt(state, id);
   let brought_back = match state.vcs_stores.entries.get_mut(&id) {
     Some(RepositoryStore::Mercurial(store)) => core::mem::take(&mut store.brought_back),
     _ => return,
@@ -5465,6 +5785,7 @@ fn rebuild_sliced_from(state: &mut ShardState, record: &RepositoryRecord) {
   let generation = state.vcs_stores.rebuild_generations.wrapping_add(1);
   state.vcs_stores.rebuild_generations = generation;
   state.vcs_stores.rebuild_turns.insert(id, (generation, 0));
+  state.vcs_stores.rebuild_fetched.insert(id, 0);
   state.vcs_stores.rebuilding.insert(id);
   let task =
     slates_rt::futures::spawn(rebuild_turns(id, generation)).and_then(slates_rt::futures::detach);
@@ -5540,10 +5861,22 @@ async fn names_fetched_for_rebuild(id: RepositoryId, generation: u64) {
     let put = crate::state::with_state(|state| match fetched {
       Some(bytes) if put_names_whole(state, &bytes) == Some(identity) => {
         state.count(NAMES_FETCHED, 1);
+        if let Some(fetched) = state.vcs_stores.rebuild_fetched.get_mut(&id) {
+          *fetched = fetched.saturating_add(1);
+        }
         true
       }
       _ => {
         state.count(NAMES_UNFETCHED, 1);
+        // Logged, the replica build's stall's evidence (main 01a20182's order of 2026-11-27 18:08): the names a rebuild
+        // could not fetch, which leave its replay refused.
+        slates_machine::log_line!(
+          "slates-server: partition {}: repository {:?}'s rebuild could not fetch the names {identity:?} from the region \
+           at {} ns",
+          state.partition,
+          id,
+          slates_rt::futures::now_ns()
+        );
         false
       }
     });

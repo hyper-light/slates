@@ -31,6 +31,7 @@ use crate::object_name::{Kind, ObjectFormat, ObjectId};
 use crate::objects::Ident;
 use crate::objects::commit::Commit;
 
+use super::hook_view::Quantum;
 use super::naming::NameRefused;
 use super::packed::{self, Base, Bases, InPack, PackSource, PackedRefused, Scratch};
 
@@ -243,6 +244,67 @@ struct Placed {
   identity: ContentId,
 }
 
+/// A landed push's maps by object, given up by its landing ([`Push::release_holds`]) and freed after the landing's
+/// step, a slice a turn (P2 piece 3, CLAUDE.md §3: a step's work is bounded): its commits, its objects' places in its
+/// pack, its pack's entries by offset, and the positions its stage gave. They hold nothing of the content store, so
+/// when they are freed changes nothing a reader sees; dropped whole, they freed one entry an object in the landing's
+/// step.
+#[derive(Debug, Default)]
+pub struct Shedding {
+  commits: BTreeMap<ObjectId, Arrived>,
+  tags: BTreeMap<ObjectId, ObjectId>,
+  placed: BTreeMap<ObjectId, Placed>,
+  entries: BTreeMap<u64, ObjectId>,
+  passed_over: BTreeMap<ObjectId, u64>,
+  positions: BTreeMap<ObjectId, u64>,
+}
+
+impl Shedding {
+  /// The entries left to free.
+  pub fn len(&self) -> u64 {
+    [
+      self.commits.len(),
+      self.tags.len(),
+      self.placed.len(),
+      self.entries.len(),
+      self.passed_over.len(),
+      self.positions.len(),
+    ]
+    .into_iter()
+    .fold(0_u64, |total, len| total.saturating_add(crate::to_u64(len)))
+  }
+
+  /// Whether none is left to free.
+  pub fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
+  /// Frees its entries an entry a unit until the quantum is spent, a unit at least: whether none is left, and the
+  /// entries freed.
+  pub fn turn(&mut self, quantum: Quantum<'_>) -> (bool, u64) {
+    let deadline = quantum.clock.now_ns().saturating_add(quantum.ns);
+    let mut freed = 0_u64;
+    loop {
+      let one = self
+        .commits
+        .pop_first()
+        .map(drop)
+        .or_else(|| self.tags.pop_first().map(drop))
+        .or_else(|| self.placed.pop_first().map(drop))
+        .or_else(|| self.entries.pop_first().map(drop))
+        .or_else(|| self.passed_over.pop_first().map(drop))
+        .or_else(|| self.positions.pop_first().map(drop));
+      if one.is_none() {
+        return (true, freed);
+      }
+      freed = freed.saturating_add(1);
+      if quantum.clock.now_ns() >= deadline {
+        return (self.is_empty(), freed);
+      }
+    }
+  }
+}
+
 /// A push's objects (module docs).
 #[derive(Debug)]
 pub struct Push {
@@ -284,12 +346,19 @@ pub struct Push {
   /// name their objects by where they lie in it, never a second copy inflated): its identity and length, held by the
   /// push until its rows hold it.
   stored_pack: Option<(ContentId, u64)>,
+  /// The windows of its pack it pinned against a let-go while no store holds its changeset
+  /// (`ContentStore::pin_unlanded`, B10 of the landed let-go's lift): each window pinned as its put keeps it, every one
+  /// unpinned once its changeset lands ([`Push::landed`]) or however the push ends ([`Push::release_holds`],
+  /// [`Push::abandon`]). Bounded by its pack's windows.
+  unlanded: Vec<ContentId>,
   /// The longest object of its own pack: what a read of its objects, and once it lands its repository's, is held to.
   largest: u64,
   /// The buffers an object is read from the pack with, and the objects read lately (`packed::Scratch`): reused read
   /// after read; what it keeps lately is held to the budget its admission granted ([`Push::widen_reading`]). In a cell
   /// because a read is a look, not a change.
   reading: RefCell<Scratch>,
+  /// What its landing gave up, to be freed after the landing's step ([`Shedding`]); empty until it lands.
+  shedding: Shedding,
 }
 
 impl Push {
@@ -311,8 +380,10 @@ impl Push {
       entries: BTreeMap::new(),
       passed_over: BTreeMap::new(),
       stored_pack: None,
+      unlanded: Vec::new(),
       largest: 0,
       reading: RefCell::new(Scratch::default()),
+      shedding: Shedding::default(),
     }
   }
 
@@ -446,25 +517,6 @@ impl Push {
     Ok((object.id, Admitted::New))
   }
 
-  /// Admits an object already unpacked and named with collision-detecting SHA-1/SHA-256 by
-  /// [`crate::unpack::Reader`] without hashing its content a second time.
-  pub fn admit_unpacked<R>(
-    &mut self,
-    store: &ContentStore,
-    object: &crate::unpack::Object,
-  ) -> Result<(ObjectId, Admitted), PushRefused<R>> {
-    if object.id.format() != self.format {
-      return Err(PushRefused::IdMismatch { id: object.id });
-    }
-    let incoming = Incoming {
-      kind: object.kind,
-      claimed: Some(object.id),
-      content: &object.content,
-      depth: object.chain.as_ref().map_or(0, |chain| chain.depth),
-    };
-    self.admit_placed_named(store, (incoming, object.offset), object.id)
-  }
-
   /// [`Push::admit_placed`] of an object `id` names already: named by git's rule from these very bytes, in this
   /// repository's format, by the pack's reader (`crate::unpack::Reader`, `name_of` as this store's naming runs it), so
   /// named again it is the same id. A pushed object was hashed twice, once to be named as its delta resolved and once
@@ -476,6 +528,9 @@ impl Push {
     (incoming, offset): (Incoming<'_>, u64),
     id: ObjectId,
   ) -> Result<(ObjectId, Admitted), PushRefused<R>> {
+    if id.format() != self.format {
+      return Err(PushRefused::IdMismatch { id });
+    }
     let number = incoming.kind.pack_number();
     let identity = store.object_id(incoming.content);
     let again = match (self.placed.get(&id), self.quarantine.object(id.as_bytes())) {
@@ -537,7 +592,32 @@ impl Push {
     });
     store.put_window(writing, bytes)?;
     self.pack_len = self.pack_len.saturating_add(crate::to_u64(bytes.len()));
+    let kept = writing
+      .kept_windows()
+      .get(self.unlanded.len()..)
+      .unwrap_or_default()
+      .to_vec();
+    self.pin(store, &kept)
+  }
+
+  /// Pins each of `windows`, its pack's windows kept since the last pin, against a let-go while the push is unlanded
+  /// (B10 of the landed let-go's lift: a landed let-go of the same bytes in another repository took a window this push
+  /// held, and its landing then read its pack as none). Refused (a window's count past its width), what it pinned stays
+  /// noted, unpinned with the rest.
+  fn pin(&mut self, store: &mut ContentStore, windows: &[ContentId]) -> Result<(), ContentRefused> {
+    for window in windows {
+      store.pin_unlanded(window)?;
+      self.unlanded.push(*window);
+    }
     Ok(())
+  }
+
+  /// Its changeset landed on the node's store: every window it pinned unpinned, so a let-go may take them, read back
+  /// from there (B10 of the landed let-go's lift).
+  pub fn landed(&mut self, store: &mut ContentStore) {
+    for window in self.unlanded.drain(..) {
+      store.unpin_unlanded(&window);
+    }
   }
 
   /// Makes its pack's put bring back each window the store holds let go from the bytes it is handed
@@ -576,9 +656,17 @@ impl Push {
     match store.finish_object(&mut writing) {
       Ok(identity) => {
         self.stored_pack = Some((identity, self.pack_len));
-        Ok(())
+        // Its windows past those pinned as they were put, the last kept by the finish, by the pack's own layout.
+        let rest: Vec<ContentId> = store
+          .object_layout(&identity)
+          .into_iter()
+          .map(|(window, _)| window)
+          .skip(self.unlanded.len())
+          .collect();
+        self.pin(store, &rest)
       }
       Err(refused) => {
+        self.landed(store);
         store.abandon_object(writing);
         Err(refused)
       }
@@ -617,6 +705,17 @@ impl Push {
   pub fn keep_read(&mut self, offset: u64, kind: Kind, bytes: Vec<u8>) {
     let place = self.own(offset);
     self.reading.get_mut().recent().keep(place, kind, bytes);
+  }
+
+  /// [`Push::keep_read`] of an object lent by its reader, whose buffer the reader reuses (main 01a20182's ruling of
+  /// 2026-11-28 01:23): its bytes copied where they are kept.
+  pub fn keep_read_lent(&mut self, offset: u64, kind: Kind, bytes: &[u8]) {
+    let place = self.own(offset);
+    self
+      .reading
+      .get_mut()
+      .recent()
+      .keep_lent(place, kind, bytes);
   }
 
   /// The bytes the push's reading keeps lately ([`super::packed::Recent`]).
@@ -959,9 +1058,14 @@ impl Push {
   }
 
   /// Gives back the push's holds once its objects' rows hold them, leaving the push empty: the stored pack's one hold,
-  /// whatever its objects' count, and each object held whole.
+  /// whatever its objects' count, and each object held whole. Its maps by object (its commits, its objects' places,
+  /// its pack's entries) are given up whole, not freed, to be freed after the landing's step ([`Shedding`]).
   pub(crate) fn release_holds(&mut self, store: &mut ContentStore) -> Result<(), ContentRefused> {
-    self.commits.clear();
+    self.shedding.commits = core::mem::take(&mut self.commits);
+    self.shedding.tags = core::mem::take(&mut self.tags);
+    self.shedding.placed = core::mem::take(&mut self.placed);
+    self.shedding.entries = core::mem::take(&mut self.entries);
+    self.shedding.passed_over = core::mem::take(&mut self.passed_over);
     self.parents_held = 0;
     let placed = self.release_placed(store);
     self.quarantine.abandon(store).and(placed)
@@ -969,6 +1073,8 @@ impl Push {
 
   /// Gives back the stored pack's hold and lets go of the pack, its objects, their order and its reading.
   fn release_placed(&mut self, store: &mut ContentStore) -> Result<(), ContentRefused> {
+    // Unpinned before its holds go: an unpin after a window's last release would find no count, or a later pinner's.
+    self.landed(store);
     let given = match self.stored_pack.take() {
       Some((identity, _)) => store.release(&identity).map(drop),
       None => Ok(()),
@@ -985,6 +1091,31 @@ impl Push {
     self.release_recent(store);
     *self.reading.get_mut() = Scratch::default();
     given
+  }
+
+  /// The entries its maps by object hold now: its commits, its tags, its objects' places, its pack's entries, and its passed-over objects.
+  #[cfg(test)]
+  pub(crate) fn held_entries(&self) -> u64 {
+    crate::to_u64(
+      self
+        .commits
+        .len()
+        .saturating_add(self.tags.len())
+        .saturating_add(self.placed.len())
+        .saturating_add(self.entries.len())
+        .saturating_add(self.passed_over.len()),
+    )
+  }
+
+  /// Takes what its landing gave up to be freed after the landing's step ([`Shedding`]), for its owner to free a slice
+  /// a turn; dropped with the push otherwise.
+  pub fn take_shedding(&mut self) -> Shedding {
+    core::mem::take(&mut self.shedding)
+  }
+
+  /// Keeps the positions its stage gave, which its landing took, to be freed with the rest it gave up ([`Shedding`]).
+  pub(crate) fn shed_positions(&mut self, positions: BTreeMap<ObjectId, u64>) {
+    self.shedding.positions = positions;
   }
 
   /// The rows staged, if the push was staged.
@@ -1022,6 +1153,7 @@ impl Push {
   pub fn trim_for_sealing(&mut self, store: &mut ContentStore) {
     self.release_recent(store);
     if self.placed.is_empty() && self.quarantine.is_empty() {
+      self.landed(store);
       if let Some(writing) = self.pack.take() {
         store.abandon_object(writing);
       }

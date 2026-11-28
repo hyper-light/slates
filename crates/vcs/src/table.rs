@@ -54,10 +54,25 @@ pub const TABLE_FRAME_BYTES: usize = HEADER_BYTES + WORD_BYTES;
 /// The bytes a row of `key` and `body` takes in a table: its offset, its key's length, its key and its body; `None` past
 /// the integers. A table of rows is [`TABLE_FRAME_BYTES`] plus each row's.
 pub fn row_bytes(key: &[u8], body: &[u8]) -> Option<usize> {
+  row_len(key.len(), body.len())
+}
+
+/// The bytes a row of a `key_len`-byte key and a `body_len`-byte body takes in a table ([`row_bytes`] by lengths
+/// alone); `None` past the integers.
+pub fn row_len(key_len: usize, body_len: usize) -> Option<usize> {
   WORD_BYTES
     .checked_add(KEY_LENGTH_BYTES)?
-    .checked_add(key.len())?
-    .checked_add(body.len())
+    .checked_add(key_len)?
+    .checked_add(body_len)
+}
+
+/// The bytes of the body of a row naming `contents` contents with a `payload_len`-byte payload ([`encode_body`]'s
+/// length): the contents' count, each content's identity, the payload; `None` past the integers.
+pub fn body_len(contents: usize, payload_len: usize) -> Option<usize> {
+  contents
+    .checked_mul(IDENTITY_BYTES)?
+    .checked_add(COUNT_BYTES)?
+    .checked_add(payload_len)
 }
 
 /// Why bytes are not a table, or why a row cannot be written into one.
@@ -139,12 +154,7 @@ impl<'a> RowRef<'a> {
 /// The body of a row naming `contents` with `payload`.
 pub fn encode_body(contents: &[ContentId], payload: &[u8]) -> Result<Vec<u8>, TableRefused> {
   let count = u8::try_from(contents.len()).map_err(|_| TableRefused::TooManyContents)?;
-  let len = contents
-    .len()
-    .checked_mul(IDENTITY_BYTES)
-    .and_then(|bytes| bytes.checked_add(COUNT_BYTES))
-    .and_then(|bytes| bytes.checked_add(payload.len()))
-    .ok_or(TableRefused::TooLarge)?;
+  let len = body_len(contents.len(), payload.len()).ok_or(TableRefused::TooLarge)?;
   let mut body = Vec::with_capacity(len);
   body.push(count);
   for content in contents {
@@ -170,9 +180,6 @@ pub struct TableView<'a> {
   entries: &'a [u8],
   rows: usize,
 }
-
-/// Format: bytes in a 32-bit big-endian tail word compared inline in [`compare_keys`].
-const HALF_WORD_BYTES: usize = core::mem::size_of::<u32>();
 
 /// Derived: consecutive non-halving interpolation probes before [`TableView::get_hinted`] forces a
 /// binary midpoint step (Interpolation-Binary Search, Santoro & Sidney 1985 \[A\]), preserving
@@ -223,43 +230,19 @@ fn common_key_prefix(left: &[u8], right: &[u8]) -> usize {
   left.iter().zip(right).take_while(|(a, b)| a == b).count()
 }
 
-/// Lexicographical key comparison, reading eight-byte and four-byte big-endian words and any
-/// remaining 1–3 bytes inline so short hash-prefixed keys (9-byte position and 21-byte object keys)
-/// never bounce through `memcmp`.
+/// Lexicographical key comparison: compares the first eight big-endian bytes inline so short
+/// hash-prefixed keys (9-byte position and 21-byte object keys) resolve without bouncing through
+/// `memcmp`, falling back to `<[u8]>::cmp` on shared prefixes or shorter keys.
 #[inline]
 pub(crate) fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
-  let mut left = a;
-  let mut right = b;
-  while let (Some((la, lr)), Some((ra, rr))) = (
-    left.split_first_chunk::<WORD_BYTES>(),
-    right.split_first_chunk::<WORD_BYTES>(),
-  ) {
+  if let (Some(la), Some(ra)) = (a.first_chunk::<WORD_BYTES>(), b.first_chunk::<WORD_BYTES>()) {
     let lw = u64::from_be_bytes(*la);
     let rw = u64::from_be_bytes(*ra);
     if lw != rw {
       return lw.cmp(&rw);
     }
-    left = lr;
-    right = rr;
   }
-  if let (Some((la, lr)), Some((ra, rr))) = (
-    left.split_first_chunk::<HALF_WORD_BYTES>(),
-    right.split_first_chunk::<HALF_WORD_BYTES>(),
-  ) {
-    let lw = u32::from_be_bytes(*la);
-    let rw = u32::from_be_bytes(*ra);
-    if lw != rw {
-      return lw.cmp(&rw);
-    }
-    left = lr;
-    right = rr;
-  }
-  for (lb, rb) in left.iter().zip(right) {
-    if lb != rb {
-      return lb.cmp(rb);
-    }
-  }
-  left.len().cmp(&right.len())
+  a.cmp(b)
 }
 
 impl<'a> TableView<'a> {
@@ -380,7 +363,11 @@ impl<'a> TableView<'a> {
 
   /// The row whose key is `key`, by binary search.
   pub fn get(&self, key: &[u8]) -> Option<RowRef<'a>> {
-    let (mut low, mut high) = (0, self.rows);
+    self.get_in(key, 0, self.rows)
+  }
+
+  /// Binary search for `key` within row range `[low, high)`.
+  fn get_in(&self, key: &[u8], mut low: usize, mut high: usize) -> Option<RowRef<'a>> {
     while low < high {
       let middle = low.midpoint(high);
       let row_key = self.key_at(middle)?;
@@ -397,31 +384,43 @@ impl<'a> TableView<'a> {
   /// \[A\]; Santoro & Sidney 1985 \[A\]) bounded by the table's known first key `lo_key` and
   /// optional exclusive upper-bound key `hi_key` (the next table's fence in the same run).
   /// Sequential integer keys hit on probe 1 and uniform hash keys hit in O(log log N) probes while
-  /// skewed distributions fall back to binary midpoints for guaranteed O(log N) worst-case probes.
+  /// multi-namespace tables and skewed distributions use binary search for guaranteed O(log N)
+  /// worst-case probes.
   pub fn get_hinted(&self, key: &[u8], lo_key: &[u8], hi_key: Option<&[u8]>) -> Option<RowRef<'a>> {
     if self.rows <= WORD_BYTES {
       return self.get(key);
     }
-    let (mut low, mut high) = (0_usize, self.rows);
     // Use the next table's fence only when it stays in the same key-tag namespace as `lo_key`;
-    // otherwise read this table's own last key so sequential tables at a namespace boundary (such
-    // as the last `P` position table before `R`/`T`) keep a tight interpolation coordinate range.
+    // otherwise read this table's own last key so sequential tables at a namespace boundary keep a
+    // tight coordinate range, and tables spanning distinct namespaces go straight to binary search.
     let same_namespace = hi_key.is_some_and(|hi| hi.first() == lo_key.first());
-    let (hi_slice, exact_end) = match hi_key.filter(|_| same_namespace) {
-      Some(hi) => (hi, false),
+    let (hi_slice, high) = match hi_key.filter(|_| same_namespace) {
+      Some(hi) => (hi, self.rows),
       None => {
         let last_idx = self.rows.checked_sub(1)?;
         let last = self.key_at(last_idx)?;
         match compare_keys(last, key) {
           Ordering::Equal => return self.row(last_idx),
           Ordering::Less => return None,
-          Ordering::Greater => (last, true),
+          Ordering::Greater => (last, last_idx),
         }
       }
     };
-    if exact_end {
-      high = self.rows.saturating_sub(1);
+    if hi_slice.first() != lo_key.first() {
+      return self.get_in(key, 0, high);
     }
+    self.get_interpolated(key, (lo_key, hi_slice), high)
+  }
+
+  /// Guarded Interpolation-Binary Search within `[0, high)` when `lo_key` and `hi_slice` share a
+  /// key-tag namespace.
+  fn get_interpolated(
+    &self,
+    key: &[u8],
+    (lo_key, hi_slice): (&[u8], &[u8]),
+    mut high: usize,
+  ) -> Option<RowRef<'a>> {
+    let mut low = 0_usize;
     let common = common_key_prefix(lo_key, hi_slice);
     let mut lo_val = key_prefix_at(lo_key, common);
     let mut hi_val = key_prefix_at(hi_slice, common);
@@ -465,19 +464,19 @@ impl<'a> TableView<'a> {
   }
 
   /// Every row, in key order.
-  pub fn iter(&self) -> impl Iterator<Item = RowRef<'a>> + use<'a> {
+  pub fn iter(&self) -> TableIter<'a> {
     self.iter_after(0)
   }
 
   /// Every row whose key is not before `start`, in key order: from the first such row, found by binary search. A row
   /// whose bytes are not a row reads as a key past every other, as [`TableView::get`] stops at it, so the rows read
   /// end there.
-  pub fn iter_from(&self, start: &[u8]) -> impl Iterator<Item = RowRef<'a>> + use<'a> {
+  pub fn iter_from(&self, start: &[u8]) -> TableIter<'a> {
     let (mut low, mut high) = (0, self.rows);
     while low < high {
       let middle = low.midpoint(high);
       match self.key_at(middle) {
-        Some(row_key) if compare_keys(row_key, start) == Ordering::Less => {
+        Some(row_key) if row_key < start => {
           low = middle.saturating_add(1);
         }
         _ => high = middle,
@@ -487,9 +486,57 @@ impl<'a> TableView<'a> {
   }
 
   /// Every row from row `first` on, in key order, to the first whose bytes are not a row.
-  fn iter_after(&self, first: usize) -> impl Iterator<Item = RowRef<'a>> + use<'a> {
-    let view = *self;
-    (first..self.rows).map_while(move |at| view.row(at))
+  fn iter_after(&self, first: usize) -> TableIter<'a> {
+    TableIter {
+      view: *self,
+      at: first,
+      peeked: None,
+    }
+  }
+}
+
+/// Ordered row iterator over a [`TableView`], stopping at the first malformed row.
+#[derive(Clone, Copy, Debug)]
+pub struct TableIter<'a> {
+  view: TableView<'a>,
+  at: usize,
+  peeked: Option<RowRef<'a>>,
+}
+
+impl<'a> TableIter<'a> {
+  /// Peeks the next valid row without consuming it.
+  #[inline]
+  pub(crate) fn peek(&mut self) -> Option<RowRef<'a>> {
+    if self.peeked.is_none() {
+      self.peeked = self.next_uncached();
+    }
+    self.peeked
+  }
+
+  /// Reads and advances past the next valid row without checking `peeked`.
+  #[inline]
+  fn next_uncached(&mut self) -> Option<RowRef<'a>> {
+    if self.at >= self.view.rows {
+      return None;
+    }
+    let Some(row) = self.view.row(self.at) else {
+      self.at = self.view.rows;
+      return None;
+    };
+    self.at = self.at.saturating_add(1);
+    Some(row)
+  }
+}
+
+impl<'a> Iterator for TableIter<'a> {
+  type Item = RowRef<'a>;
+
+  #[inline]
+  fn next(&mut self) -> Option<RowRef<'a>> {
+    if let Some(row) = self.peeked.take() {
+      return Some(row);
+    }
+    self.next_uncached()
   }
 }
 

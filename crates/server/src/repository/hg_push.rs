@@ -806,6 +806,13 @@ fn index_refused_words(refused: &slates_hg::index::Refused) -> String {
     slates_hg::index::Refused::NotANode { len } => {
       format!("object id length {len} is not a 20-byte node")
     }
+    slates_hg::index::Refused::SizedOutOfOrder { rev } => {
+      format!("chunk sizing out of order at revision {rev}")
+    }
+    slates_hg::index::Refused::Unsizable { rev } => {
+      format!("could not size revision {rev} chunk")
+    }
+    slates_hg::index::Refused::RenderedOverflow => "rendered stream length overflow".to_owned(),
   }
 }
 
@@ -1568,6 +1575,11 @@ pub(crate) fn land(
       released,
     };
   }
+  let mut forked = forked;
+  // Its revisions sized in the fork that takes the index's place, after any re-base (goal 93, cut 2).
+  if let Some(forked) = forked.as_mut() {
+    vcs_store::hg_sized::size_fork(state, forked);
+  }
   let Some(Forked {
     fork,
     intaken,
@@ -1685,6 +1697,9 @@ pub(crate) struct Forked {
   /// ([`hg_run`](super::hg_run)): a test's driver's, landed at its landing (`store_blocking`, the tests'); the daemon's
   /// driver lands each as it is cut.
   pub(crate) segments: Vec<RecordedSegment>,
+  /// Each kept revision of its segments landed so far, its chunk's length as the segment made it: what its fork is
+  /// sized by at its landing ([`vcs_store::hg_sized::size_fork`]; goal 93, cut 2).
+  pub(crate) sized: Vec<slates_hg::push::sized::Landed>,
 }
 
 /// A segment cut and its `Record`, written from the fork it was cut from as it was cut (record v10, its rows by node,
@@ -2251,6 +2266,31 @@ async fn bring_back_named(
 /// its windows let go once its segment was durable (A-887). Format: a counter name in the status report.
 pub(crate) const PUSHED_TEXTS_BROUGHT_BACK: &str = "vcs.hg.pushed_texts_brought_back";
 
+/// The shard's content arena and repository content store as a push's planning reads them ([`built_works`]): the
+/// arena's held frees, capacity, mapped, allocated bytes and allocations, then the content store's used bytes, objects
+/// and windows kept, for a log line.
+fn planning_reading(state: &ShardState) -> String {
+  // Inside a lend the shard's chunk store is the windows' (`vcs_store::lent_state`), the shard's a placeholder.
+  let arena = vcs_store::chunk_windows(&state.vcs_stores)
+    .map(vcs_store::arena_windows::ChunkWindows::lent_chunks)
+    .filter(|chunks| chunks.arena().capacity() > 0)
+    .unwrap_or(&state.store.content)
+    .arena();
+  let census = state
+    .vcs_stores
+    .content()
+    .map(slates_vcs::ContentStore::census);
+  format!(
+    "(arena held {} capacity {} mapped {} allocated {} allocations {}; content {:?})",
+    arena.deferred_bytes(),
+    arena.capacity(),
+    arena.mapped_bytes(),
+    arena.allocated_bytes(),
+    arena.allocations(),
+    census.map(|census| (census.used, census.objects, census.stored)),
+  )
+}
+
 /// The works `forked`'s push makes, built before its landing a unit a turn (A-767 C1, the push spin; main's ruling (1)
 /// of 2026-11-21 13:26): its moves planned as the landing will judge them ([`Works::Planning`], within a copy of
 /// `room`), each one's trees laid out in a turn of its own (`tree::begin_work`), then its builder advanced a turn at a
@@ -2269,16 +2309,30 @@ async fn built_works(
   let mut plan = Vec::new();
   let mut planning_room = *room;
   let planned = crate::state::with_state(|state| {
-    vcs_store::lent_state(state, |state| {
-      judged_over(
+    // What the planning holds and frees, read at its four points (main's 57k of 2026-11-27 19:57: one planning borrow
+    // freed 4,708,360,192 bytes into the frees held for the committed image, the arena's capacity and allocations
+    // unchanged across it): a line a push.
+    let before = planning_reading(state);
+    let (planned, (lent, judged)) = vcs_store::lent_state(state, |state| {
+      let lent = planning_reading(state);
+      let planned = judged_over(
         state,
         repository,
         (principal, name),
         unbundle,
         forked,
         (&mut Works::Planning(&mut plan), &mut planning_room),
-      )
-    })
+      );
+      (planned, (lent, planning_reading(state)))
+    });
+    slates_machine::log_line!(
+      "slates-server: partition {}: a push's planning ({} moves planned): before the lend {before}; lent {lent}; \
+       judged {judged}; handed back {}",
+      state.partition,
+      plan.len(),
+      planning_reading(state)
+    );
+    planned
   })
   .flatten()?;
   if let Err(outcome) = planned {
@@ -3312,7 +3366,7 @@ fn landed_segment(
   (run, segment): (&mut super::hg_run::Run, &PushSegment),
   (entry, ok): (slates_hg::import::record::SegmentEntry, bool),
   counted: Option<&mut slates_hg::push::pins::Counted>,
-) -> Result<(), PushOutcome> {
+) -> Result<u64, PushOutcome> {
   if !ok {
     state.count(super::hg_run::SEGMENTS_UNLANDED, 1);
     return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
@@ -3332,17 +3386,8 @@ fn landed_segment(
         .map(|content| counted.count_out(content, &segment.contents))
     });
   }
-  // An elective change: none while a publication of the shard's image is owed past its bound (A-870 piece 2, main's
-  // progress rule); the texts then stay until the run commits, whose let-go waits for the pause to end.
-  let freed = if crate::content_holder::image_paused(state) {
-    0
-  } else {
-    super::hg_run::let_go_landed(state, None, &segment.contents)
-  };
-  let (held, texts) = run.texts_landed((kept, freed));
-  state.count_max(PUSH_HELD_HIGH_BYTES, held);
-  state.count_max(PUSH_TEXTS_HIGH_BYTES, texts);
-  Ok(())
+  // Its texts let go a slice a borrow by its caller (`segment_let_go`), which notes the high-water after.
+  Ok(kept)
 }
 
 /// Counter: the most a push held at once, bytes (goal 93, the 410 MiB bar; main's ruling of 2026-11-23): its admission
@@ -3399,6 +3444,57 @@ pub(crate) struct Taking {
   /// What its kept-but-unlanded revisions pin unlanded in its shard's content store (`ContentStore::pin_unlanded`),
   /// pinned after each slice, a segment's unpinned just before its let-go, the rest given back however the push ends.
   counted: slates_hg::push::pins::Counted,
+  /// Each kept revision of its segments landed so far, its chunk's length ([`Forked::sized`]).
+  sized: Vec<slates_hg::push::sized::Landed>,
+}
+
+/// The intake's stages by name, as `slates_hg::push::intake::Intake::stage_kind` names them: the slots of a slice's
+/// reading of what it freed ([`note_slice_held`]).
+const INTAKE_STAGES: [&str; 6] = [
+  "changelog",
+  "manifests",
+  "files",
+  "manifests present",
+  "files present",
+  "done",
+];
+
+/// Counter: the most bytes one intake slice freed into the frees held for the committed image (`Taking::slice`;
+/// main's 57k of 2026-11-27: 42.0 MB in one slice). Format: a counter name in the status report.
+pub(crate) const INTAKE_SLICE_HELD_MOST: &str = "vcs.hg.intake_slice_held_most";
+
+/// Notes what one intake slice freed into the frees held for the committed image, `freed` by stage
+/// ([`INTAKE_STAGES`]), `fresh` of it bytes of slabs sealed since the latest cut began (no image names them; (ii)'s
+/// reading of an uncapture's reach): the most any slice freed counted ([`INTAKE_SLICE_HELD_MOST`]), and at each
+/// doubling of it past a copy slice a line naming each stage's share, so the kind of a slice that frees without bound
+/// is named.
+fn note_slice_held(state: &mut ShardState, (freed, fresh): (&[u64; INTAKE_STAGES.len()], u64)) {
+  let total = freed
+    .iter()
+    .fold(0u64, |total, bytes| total.saturating_add(*bytes));
+  if total == 0 {
+    return;
+  }
+  let most = state
+    .refusals
+    .get(INTAKE_SLICE_HELD_MOST)
+    .copied()
+    .unwrap_or(0);
+  if total > most.saturating_mul(2) && total > state.config.copy_slice_bytes() {
+    let shares: Vec<(&str, u64)> = INTAKE_STAGES
+      .iter()
+      .copied()
+      .zip(freed.iter().copied())
+      .filter(|(_, bytes)| *bytes > 0)
+      .collect();
+    slates_machine::log_line!(
+      "slates-server: partition {}: one intake slice freed {total} bytes into the frees held for the committed image \
+       (the most one slice freed before, {most}), by stage {shares:?}; {fresh} bytes held of slabs sealed since the \
+       latest cut began",
+      state.partition
+    );
+  }
+  state.count_max(INTAKE_SLICE_HELD_MOST, total);
 }
 
 impl Taking {
@@ -3478,13 +3574,28 @@ impl Taking {
     let costs = &mut self.costs;
     let counted = &mut self.counted;
     let mut most = slates_hg::push::pins::PinLook::default();
+    // What the slice's steps freed into the frees held for the committed image, by the stage each took (main's 57k of
+    // 2026-11-27 19:00: one slice freed 42.0 MB, its kind unknown): a reading, no bound.
+    let mut freed = [0u64; INTAKE_STAGES.len()];
+    let mut fresh = 0u64;
     let sliced = vcs_store::within_budget(state, lend, |stores| {
       let content = stores.content_mut()?;
+      let fresh_before = crate::content_holder::fresh_held_lent(content);
       let stepped = loop {
         if !paced.more(vcs_store::ANSWER_STEP, costs) {
           break Ok(Stepped::More);
         }
+        let kind = intake.stage_kind();
+        let held_before = crate::content_holder::held_lent(content);
         let step = intake.step(payload.as_slice(), content, room);
+        let grown = crate::content_holder::held_lent(content).saturating_sub(held_before);
+        if let Some(slot) = INTAKE_STAGES
+          .iter()
+          .position(|stage| *stage == kind)
+          .and_then(|at| freed.get_mut(at))
+        {
+          *slot = slot.saturating_add(grown);
+        }
         // What the step kept pins the windows it names until its own segment lands (goal 93, main's ruling of
         // 2026-11-24): a pin past the bound refused typed, never grown. Pinned within the step, so the pace measures it
         // as the step's own (main's A/B at 608930048: one slice's pins, after its steps, took 3,646 revisions at once).
@@ -3507,9 +3618,11 @@ impl Taking {
           other => break other,
         }
       };
+      fresh = crate::content_holder::fresh_held_lent(content).saturating_sub(fresh_before);
       Some(stepped)
     });
     paced.close(slates_rt::futures::now_ns(), costs);
+    note_slice_held(state, (&freed, fresh));
     state.count(INTAKE_SLICES, 1);
     state.count_max(PIN_REVISIONS_STEP_MOST, most.revisions);
     state.count_max(PIN_WINDOWS_STEP_MOST, most.windows);
@@ -3528,6 +3641,7 @@ impl Taking {
         changegroup: self.changegroup.take()?,
         room: self.room,
         segments: Vec::new(),
+        sized: core::mem::take(&mut self.sized),
       }),
       Err(intake) => {
         self.intake = Some(*intake);
@@ -3625,6 +3739,7 @@ fn begin_intake(
           generation,
           costs: vcs_store::TurnCosts::ZERO,
           counted: slates_hg::push::pins::Counted::default(),
+          sized: Vec::new(),
         }),
         Err(refused) => Err(refused),
       },
@@ -3866,6 +3981,130 @@ async fn segments_landed(
   Some(Ok(()))
 }
 
+/// Encodes `segment`'s record bytes a paced turn at a time using `intake`.
+async fn record_segment_bytes(
+  intake: &Intake,
+  segment: &PushSegment,
+  room: u64,
+  costs: &mut vcs_store::TurnCosts,
+) -> Option<Result<Vec<u8>, PushOutcome>> {
+  let unlanded = || Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
+  let Ok(mut writer) = intake.record_writer(segment, room) else {
+    return unlanded();
+  };
+  loop {
+    match crate::state::with_state(|state| record_turn(state, intake, &mut writer, costs))?? {
+      Ok(true) => slates_rt::futures::yield_now().await,
+      Ok(false) => break,
+      Err(_) => return unlanded(),
+    }
+  }
+  match writer.finish() {
+    Some(written) => Some(Ok(written)),
+    None => unlanded(),
+  }
+}
+
+/// Homes every section of `held` in the region at `f + 1` for `run`, releasing `held` on refusal.
+async fn home_held_segment(
+  run: &mut super::hg_run::Run,
+  held: &super::hg_run::HeldSegment,
+) -> Option<Result<(), PushOutcome>> {
+  for (_, (identity, len)) in held.sections() {
+    let source = crate::vcs_store::homes::HomeSource::Held(identity, len);
+    let (homed, _) = super::hg_run::homed_for(run, source).await?;
+    if let Err(refused) = homed {
+      crate::state::with_state(|state| held.given_back(state, false))?;
+      return Some(Err(PushOutcome::refused(&abort(
+        unhomed_words(&refused).to_vec(),
+      ))));
+    }
+  }
+  Some(Ok(()))
+}
+
+/// Chunks `segment`'s payload into stock revlog chunks, records its revision chunk lengths into
+/// `sized`, and holds the record and chunks in the content store (`hg_run::segment_held`).
+async fn chunk_and_hold_segment(
+  repository: RepositoryId,
+  segment: &PushSegment,
+  payload: &[u8],
+  written: Vec<u8>,
+  sized: &mut Vec<slates_hg::push::sized::Landed>,
+  costs: &mut vcs_store::TurnCosts,
+) -> Option<Result<super::hg_run::HeldSegment, PushOutcome>> {
+  let unlanded = || Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
+  let Some(slice) = segment_slice(segment, payload) else {
+    return unlanded();
+  };
+  let Some(chunks) = chunked_paced((&segment.texts, slice), costs).await? else {
+    return unlanded();
+  };
+  // Each kept revision's chunk length as the segment made it, for the fork's sizing at the push's landing (goal 93,
+  // cut 2): never compressed again to size.
+  match slates_hg::push::sized::chunked(&segment.texts, &chunks.1) {
+    Ok(lengths) => sized.extend(lengths),
+    Err(_) => {
+      crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
+    }
+  }
+  let held = crate::state::with_state(|state| {
+    super::hg_run::segment_held(state, repository, segment, (written, chunks))
+  })?;
+  match held {
+    Some(Ok(held)) => Some(Ok(held)),
+    _ => unlanded(),
+  }
+}
+
+/// Builds `segment`'s record bytes, chunks its payload, records chunk lengths, and holds its
+/// sections in the content store (`hg_run::segment_held`).
+async fn prepare_held_segment(
+  repository: RepositoryId,
+  taking: &mut Taking,
+  segment: &PushSegment,
+) -> Option<Result<super::hg_run::HeldSegment, PushOutcome>> {
+  let Taking {
+    intake,
+    changegroup,
+    room,
+    sized,
+    ..
+  } = taking;
+  let (intake, (_, payload)) = (intake.as_ref()?, changegroup.as_ref()?);
+  let mut costs = vcs_store::TurnCosts::ZERO;
+  let written = match record_segment_bytes(intake, segment, *room, &mut costs).await? {
+    Ok(written) => written,
+    Err(outcome) => return Some(Err(outcome)),
+  };
+  chunk_and_hold_segment(repository, segment, payload, written, sized, &mut costs).await
+}
+
+/// Homes `held` at `f + 1`, lands it onto the node store, records the landed segment, and lets go
+/// of its file texts in slices.
+async fn home_and_land_segment(
+  run: &mut super::hg_run::Run,
+  segment: &PushSegment,
+  held: super::hg_run::HeldSegment,
+  counted: &mut slates_hg::push::pins::Counted,
+) -> Option<Result<(), PushOutcome>> {
+  if let Err(outcome) = home_held_segment(run, &held).await? {
+    return Some(Err(outcome));
+  }
+  let ok = held.landed().await.is_ok();
+  let kept = crate::state::with_state(|state| {
+    held.given_back(state, ok);
+    if ok {
+      super::hg_run::count_landed(state, held.section_bytes());
+    }
+    landed_segment(state, (run, segment), (held.entry(), ok), Some(counted))
+  })?;
+  match kept {
+    Ok(kept) => segment_let_go(run, segment, kept).await.map(Ok),
+    Err(outcome) => Some(Err(outcome)),
+  }
+}
+
 /// `segment` of `taking` landed on the node's store as a changeset at its repository's next sequence, noted in `run`
 /// ([`landed_segment`]): its `Record` and `Payload` put whole in the content store
 /// ([`hg_run::segment_held`](super::hg_run::segment_held)), each homed in the region at `f + 1` for the push's attempt
@@ -3879,60 +4118,44 @@ async fn segment_landed(
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
   let _doing = slates_rt::futures::doing("hg_push::segment");
-  let Taking {
-    intake,
-    changegroup,
-    room,
-    counted,
-    ..
-  } = taking;
-  let (intake, (_, payload)) = (intake.as_ref()?, changegroup.as_ref()?);
-  let unlanded = || Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
-  let Ok(mut writer) = intake.record_writer(segment, *room) else {
-    return unlanded();
+  let held = match prepare_held_segment(repository, taking, segment).await? {
+    Ok(held) => held,
+    Err(outcome) => return Some(Err(outcome)),
   };
-  let mut costs = vcs_store::TurnCosts::ZERO;
-  loop {
-    match crate::state::with_state(|state| record_turn(state, intake, &mut writer, &mut costs))?? {
-      Ok(true) => slates_rt::futures::yield_now().await,
-      Ok(false) => break,
-      Err(_) => return unlanded(),
-    }
+  home_and_land_segment(run, segment, held, &mut taking.counted).await
+}
+
+/// Lets go of a landed segment's file texts a slice a borrow, yielding between (`hg_run::let_go_landed_slice`: a copy
+/// slice of bytes, a revision at least, within half the step quantum), then notes the push's high-water with what they
+/// held, `kept` bytes, and what was let go. Before (main's 57k of 2026-11-27 19:57) they were let go whole inside the
+/// landing's borrow: 357.6 MB into the frees held for the committed image in one borrow. None where the shard's state
+/// went away. A publication owed past its bound stops it: the rest stays until the run commits, whose let-go waits for
+/// the pause to end (A-870 piece 2, main's progress rule).
+async fn segment_let_go(
+  run: &mut super::hg_run::Run,
+  segment: &PushSegment,
+  kept: u64,
+) -> Option<()> {
+  let mut freed = 0u64;
+  let mut at = 0usize;
+  while let Some(rest) = segment.contents.get(at..).filter(|rest| !rest.is_empty()) {
+    let step = crate::state::with_state(|state| {
+      if crate::content_holder::image_paused(state) {
+        return None;
+      }
+      Some(super::hg_run::let_go_landed_slice(state, rest))
+    })?;
+    let Some((more, taken)) = step else {
+      break;
+    };
+    freed = freed.saturating_add(more);
+    at = at.saturating_add(taken.max(1));
+    slates_rt::futures::yield_now().await;
   }
-  let Some(written) = writer.finish() else {
-    return unlanded();
-  };
-  // Its payload as stock's revlog chunks, made once as it lands, a turn's steps at a time (goal 93, main's ruling (b)).
-  let Some(slice) = segment_slice(segment, payload) else {
-    return unlanded();
-  };
-  let Some(chunks) = chunked_paced((&segment.texts, slice), &mut costs).await? else {
-    return unlanded();
-  };
-  let held = crate::state::with_state(|state| {
-    super::hg_run::segment_held(state, repository, segment, (written, chunks))
-  })?;
-  let Some(Ok(held)) = held else {
-    return unlanded();
-  };
-  for (_, (identity, len)) in held.sections() {
-    let source = crate::vcs_store::homes::HomeSource::Held(identity, len);
-    let (homed, _) = super::hg_run::homed_for(run, source).await?;
-    if let Err(refused) = homed {
-      crate::state::with_state(|state| held.given_back(state, (false, &[])))?;
-      return Some(Err(PushOutcome::refused(&abort(
-        unhomed_words(&refused).to_vec(),
-      ))));
-    }
-  }
-  let ok = held.landed().await.is_ok();
   crate::state::with_state(|state| {
-    let shards = state.shards.clone();
-    held.given_back(state, (ok, &shards));
-    if ok {
-      super::hg_run::count_landed(state, held.section_bytes());
-    }
-    landed_segment(state, (run, segment), (held.entry(), ok), Some(counted))
+    let (held, texts) = run.texts_landed((kept, freed));
+    state.count_max(PUSH_HELD_HIGH_BYTES, held);
+    state.count_max(PUSH_TEXTS_HIGH_BYTES, texts);
   })
 }
 

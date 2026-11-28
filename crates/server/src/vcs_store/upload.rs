@@ -244,7 +244,13 @@ pub(crate) async fn brought_back_all(away: Vec<slates_git::store::packed::Waited
 
 /// Format: the windows a fetch's look-ahead brings back ahead of its next turn (A-864 piece 2): the one it begins to read
 /// in and the next, so a turn reading on into the next window finds it held; one reading past them stops cleanly there.
-const LOOK_AHEAD_WINDOWS: u64 = 2;
+/// With the window a turn stopped at, what an answer holds at once, whatever its objects' sizes (A-864 piece 3).
+pub(crate) const LOOK_AHEAD_WINDOWS: u64 = 2;
+
+/// Counter: windows a fetch brought back a second time, having let them go behind its cursor (A-864 piece 3): a pushed
+/// entry's check that crossed let-go windows reads them, then its copy reads them again, as git's `check_pack_crc`
+/// reads an entry before it writes it. Format: a counter name.
+pub(crate) const BROUGHT_AGAIN: &str = "vcs_store.git_resident.brought_again";
 
 /// Counter: windows a fetch's look-ahead brought back ahead of its turn (A-864 piece 2). Format: a counter name.
 pub(crate) const AHEAD_BROUGHT: &str = "vcs_store.git_resident.ahead_brought";
@@ -322,6 +328,30 @@ pub(crate) const PINNED_HELD: &str = "vcs_store.git_resident.pinned_held";
 /// name.
 pub(crate) const LET_GO_BEHIND: &str = "vcs_store.git_resident.let_go_behind";
 
+/// Brings back `waited` within patience and confirms `window` is resident after the await;
+/// returns `Some(bytes)` on success or `None` if refused or still away (counting [`RESIDENT_REFUSED`] on error).
+async fn bring_back_verified(
+  waited: slates_git::store::packed::Waited,
+  window: slates_vcs::ContentId,
+) -> Option<u64> {
+  match bring_back_within(waited).await {
+    Ok(bytes) => {
+      let now_resident = crate::state::with_state(|state| {
+        state
+          .vcs_stores
+          .content()
+          .is_some_and(|content| !content.is_away(&window))
+      })
+      .unwrap_or(false);
+      now_resident.then_some(bytes)
+    }
+    Err(_) => {
+      let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
+      None
+    }
+  }
+}
+
 /// Brings back and pins `waited`'s window in `resident` so concurrent fetches/pushes cannot evict it while this reader
 /// needs it: returns `Some(bytes_fetched)` when the window is now resident and pinned (`0` if it was already resident
 /// or another concurrent reader brought it back first), or `None` if bring-back failed and the window remains away.
@@ -342,58 +372,29 @@ async fn brought_one(
     if pinned.is_some() {
       existing.pinned = pinned;
     }
-    if !away {
-      return Some(0);
-    }
-    return match bring_back_within(waited).await {
-      Ok(bytes) => {
-        let now_resident = crate::state::with_state(|state| {
-          state
-            .vcs_stores
-            .content()
-            .is_some_and(|content| !content.is_away(&window))
-        })
-        .unwrap_or(false);
-        now_resident.then_some(bytes)
-      }
-      Err(_) => {
-        let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
-        None
-      }
+    return if away {
+      bring_back_verified(waited, window).await
+    } else {
+      Some(0)
     };
   }
   // Pin before any await so no concurrent `let_go_behind` or idle give-back can evict `window` mid-read-through.
   let pin = super::named_objects::WindowPin::of(window);
   let bytes = if away {
-    match bring_back_within(waited).await {
-      Ok(bytes) => {
-        let now_resident = crate::state::with_state(|state| {
-          state
-            .vcs_stores
-            .content()
-            .is_some_and(|content| !content.is_away(&window))
-        })
-        .unwrap_or(false);
-        if !now_resident {
-          return None;
-        }
-        bytes
-      }
-      Err(_) => {
-        let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
-        return None;
-      }
-    }
+    bring_back_verified(waited, window).await?
   } else {
     0
   };
-  resident.push(crate::vcs_http::git::upload::Brought {
+  let again = resident.push(crate::vcs_http::git::upload::Brought {
     pack: waited.pack,
     end: start.saturating_add(len),
     window,
     pinned,
     _pin: pin,
   });
+  if bytes > 0 && again {
+    let _ = crate::state::with_state_counted(|state| state.count(BROUGHT_AGAIN, 1));
+  }
   Some(bytes)
 }
 
@@ -403,38 +404,64 @@ fn note_peak(resident: &crate::vcs_http::git::upload::Resident) {
   let _ = crate::state::with_state_counted(|state| state.count_max(PEAK_WINDOWS, held));
 }
 
-/// Lets go again the windows of `resident` an answer's cursor has passed (A-864 piece 3): those of the pack `next` reads
-/// that end at or before where it reads, and every one of another pack (a pack is read front to back, each in turn);
-/// every one with no `next`. Each removed entry's `WindowPin` is dropped first so only other live readers or homes keep
-/// the window pinned (`vcs_store::let_go_read`'s `Pinned`).
+/// Whether `brought` is behind `next` or past the look-ahead's `reach` from it.
+fn window_behind(
+  brought: &crate::vcs_http::git::upload::Brought,
+  next: Option<slates_git::store::packed::Waited>,
+  (window, reach): (u64, Option<u64>),
+) -> bool {
+  let start = brought
+    .end
+    .saturating_sub(1)
+    .checked_div(window)
+    .unwrap_or(0)
+    .saturating_mul(window);
+  let past_reach = reach.is_some_and(|reach| start >= reach);
+  next.is_none_or(|next| next.pack != brought.pack || brought.end <= next.offset || past_reach)
+}
+
+/// Lets go again the windows of `resident` an answer's cursor has passed (A-864 piece 3): those of the pack `next`
+/// reads that end at or before where it reads, and every one of another pack (a pack is read front to back, each in
+/// turn); every one with no `next`. And those past the look-ahead's reach from it ([`LOOK_AHEAD_WINDOWS`]), which a
+/// cursor gone back leaves: a pushed entry's copy begins at its start once its check, which read on to its end, matched
+/// (the clone's window peak of 2026-11-27: the check's last windows held beside the copy's first, four). Each removed
+/// entry's `WindowPin` is dropped by `Resident::retain` before `vcs_store::let_go_read` runs, so only other live
+/// readers or homes keep the window pinned (`vcs_store::let_go_read`'s `Pinned`); one met again later is brought back
+/// again, its stop and look-ahead as before ([`BROUGHT_AGAIN`]).
 pub(crate) fn let_go_behind(
   state: &mut ShardState,
   resident: &mut crate::vcs_http::git::upload::Resident,
   next: Option<slates_git::store::packed::Waited>,
 ) {
-  let mut released = 0_u64;
-  let mut at = 0_usize;
-  while at < resident.len() {
-    let Some(brought) = resident.get(at) else {
-      break;
-    };
+  let window = state
+    .vcs_stores
+    .content()
+    .map_or(1, |content| to_u64(content.window()).max(1));
+  // Where the look-ahead's windows end: the window `next` reads in and the next.
+  let reach = next.map(|next| {
+    (next.offset.checked_div(window).unwrap_or(0))
+      .saturating_add(LOOK_AHEAD_WINDOWS)
+      .saturating_mul(window)
+  });
+  let mut dropped = Vec::new();
+  resident.retain(|brought| {
     // A window a read stopped at stays while the stream still reads the object it stopped for.
     let pinned = next.is_some() && brought.pinned == next;
-    let behind =
-      !pinned && next.is_none_or(|next| next.pack != brought.pack || brought.end <= next.offset);
     if pinned {
       state.count(PINNED_HELD, 1);
+      return true;
     }
+    let behind = window_behind(brought, next, (window, reach));
     if behind {
-      let removed = resident.swap_remove(at);
-      let window = removed.window;
-      drop(removed);
-      if super::let_go_read(state, &window).is_ok() {
-        state.count(LET_GO_BEHIND, 1);
-        released = released.saturating_add(1);
-      }
-    } else {
-      at = at.saturating_add(1);
+      dropped.push(brought.window);
+    }
+    !behind
+  });
+  let mut released = 0_u64;
+  for window in dropped {
+    if super::let_go_read(state, &window).is_ok() {
+      state.count(LET_GO_BEHIND, 1);
+      released = released.saturating_add(1);
     }
   }
   if next.is_none() && released > 0 {

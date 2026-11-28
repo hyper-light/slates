@@ -69,20 +69,55 @@ use crate::ops_doc::{NodeOrigin, Op, OpKind, OpsDoc};
 use crate::range::Range;
 use crate::verdict::MergeConflictClass;
 
-/// An increment's encoding under way ([`Increment::encode_step`]): its bytes so far and where it stands.
+/// An increment's encoding under way ([`Increment::encode_step`]): its bytes so far and where it stands, and the buffer
+/// it writes into.
+///
+/// **Its buffer never grows** (A-920, main's ruling of 2026-11-28 01:38). The encoding is measured first, a piece of
+/// its ops document a unit, and its buffer reserved once at that exact length: written as it went, the buffer doubled
+/// through 64 KiB to 2 MiB for an import's 1,250,037-byte increment, and each doubling freed the last on the shard, one
+/// of them inside a landing step whose footprint fell 29.8 MB (1.19 ms off its CPU, debug). A buffer handed in
+/// ([`IncrementEncoding::with_buffer`]) is written into when it holds the measured length, and otherwise set aside for
+/// the caller to free where it chooses ([`IncrementEncoding::take_outgrown`]).
 #[derive(Debug, Default)]
 pub struct IncrementEncoding {
   out: Vec<u8>,
   stage: EncodeStage,
   /// Where the header left the document's length to fill in.
   at: usize,
+  /// The encoding's exact length, once measured.
+  measured: Option<usize>,
+  /// The handed-in buffer, when it was too small for the measured length.
+  outgrown: Option<Vec<u8>>,
+}
+
+impl IncrementEncoding {
+  /// An encoding that writes into `buffer`, emptied, when its room holds the encoding's exact length.
+  pub fn with_buffer(mut buffer: Vec<u8>) -> IncrementEncoding {
+    buffer.clear();
+    IncrementEncoding {
+      out: buffer,
+      ..IncrementEncoding::default()
+    }
+  }
+
+  /// The encoding's exact length, once its measure has ended: the room its buffer was reserved at.
+  pub fn measured(&self) -> Option<usize> {
+    self.measured
+  }
+
+  /// The handed-in buffer, when it was too small for the measured length and a buffer of that length was made in its
+  /// place: the caller's to free where it chooses.
+  pub fn take_outgrown(&mut self) -> Option<Vec<u8>> {
+    self.outgrown.take()
+  }
 }
 
 /// Where an [`IncrementEncoding`] is.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 enum EncodeStage {
+  /// Its ops document's length summed from this piece, and the sum so far: the measure the buffer is reserved by.
+  Measure { piece: usize, doc: usize },
   /// Its id, base and the document length's place.
-  #[default]
   Header,
   /// Its ops document, from this piece.
   Doc(usize),
@@ -92,6 +127,12 @@ enum EncodeStage {
   Evidence(usize),
   /// Its named runs, from this one.
   Runs(usize),
+}
+
+impl Default for EncodeStage {
+  fn default() -> Self {
+    EncodeStage::Measure { piece: 0, doc: 0 }
+  }
 }
 
 /// Format: the bytes of an increment's encoded document length (a `u64`, [`Increment::encode`]).
@@ -166,13 +207,17 @@ impl Increment {
         out: Vec::with_capacity(total),
         stage: EncodeStage::Header,
         at: 0,
+        measured: Some(total),
+        outgrown: None,
       },
       done: false,
     }
   }
 
   /// [`Increment::encode`] taken a slice at a time (A-920 6b: an import's revision of 9,000 files encoded whole in its
-  /// landing's entry step), from `encoding` ([`IncrementEncoding::default`]), a unit at least, until `spent`: its header,
+  /// landing's entry step), from `encoding` ([`IncrementEncoding::default`] or [`IncrementEncoding::with_buffer`]), a unit
+  /// at least, until `spent`: its ops document measured a piece a unit and its buffer reserved at the exact length
+  /// (A-920, [`IncrementEncoding`]'s "Its buffer never grows"), then its header,
   /// its ops document a piece a unit ([`crate::ops_doc::OpsDoc::encode_piece`], its length filled in once every piece
   /// is written), its inline bytes `chunk` a unit, then each evidence reference and named run a unit. Once it ends,
   /// [`Increment::encode`]'s bytes.
@@ -192,10 +237,37 @@ impl Increment {
     }
   }
 
+  /// One unit of [`Increment::encode_step`]'s measure, at the ops document's `piece` with `doc` bytes summed before it:
+  /// the piece's length added, or past the last piece, the buffer reserved at the encoding's exact length (the handed-in
+  /// one set aside when it is too small) and the header next.
+  fn measure_unit(&self, encoding: &mut IncrementEncoding, (piece, doc): (usize, usize)) {
+    encoding.stage = match self.doc.piece_len(piece) {
+      Some(len) => EncodeStage::Measure {
+        piece: piece.saturating_add(1),
+        doc: doc.saturating_add(len),
+      },
+      None => {
+        let exact = self.encoded_len_with(doc);
+        if encoding.out.capacity() < exact {
+          let small = core::mem::replace(&mut encoding.out, Vec::with_capacity(exact));
+          encoding.outgrown = (small.capacity() > 0).then_some(small);
+        }
+        encoding.measured = Some(exact);
+        EncodeStage::Header
+      }
+    };
+  }
+
   /// One unit of [`Increment::encode_step`]: whether any is left.
   fn encode_unit(&self, encoding: &mut IncrementEncoding, chunk: usize) -> bool {
-    let IncrementEncoding { out, stage, at } = encoding;
+    if let EncodeStage::Measure { piece, doc } = encoding.stage {
+      self.measure_unit(encoding, (piece, doc));
+      return true;
+    }
+    let IncrementEncoding { out, stage, at, .. } = encoding;
     match stage {
+      // Measured above: this unit is the measure's.
+      EncodeStage::Measure { .. } => {}
       EncodeStage::Header => {
         out.extend_from_slice(&self.id);
         out.extend_from_slice(&self.base.to_le_bytes());
@@ -1360,8 +1432,8 @@ const PV_HARDLINK: u8 = 1 << 4;
 const PV_SPECIAL: u8 = 1 << 5;
 
 /// Unified per-path version watermarks replacing six separate `BTreeMap<String, u64>` maps.
-#[derive(Clone, Copy, Debug, Default)]
-struct PathVersions {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PathVersions {
   present: u8,
   last_changed: u64,
   file_removed: u64,
@@ -1375,6 +1447,65 @@ impl PathVersions {
   #[inline]
   fn get<'a>(&self, bit: u8, value: &'a u64) -> Option<&'a u64> {
     (self.present & bit != 0).then_some(value)
+  }
+
+  #[inline]
+  pub(super) fn set_last_changed(&mut self, version: u64) {
+    self.present |= PV_CONTENT;
+    self.last_changed = version;
+  }
+
+  #[inline]
+  pub(super) fn set_file_removed(&mut self, version: u64) {
+    self.present |= PV_REMOVED;
+    self.file_removed = version;
+  }
+
+  #[inline]
+  pub(super) fn set_mode_changed(&mut self, version: u64) {
+    self.present |= PV_MODE;
+    self.mode_changed = version;
+  }
+
+  #[inline]
+  pub(super) fn set_symlink_changed(&mut self, version: u64) {
+    self.present |= PV_SYMLINK;
+    self.symlink_changed = version;
+  }
+
+  #[inline]
+  pub(super) fn set_hardlink_changed(&mut self, version: u64) {
+    self.present |= PV_HARDLINK;
+    self.hardlink_changed = version;
+  }
+
+  #[inline]
+  pub(super) fn set_special_changed(&mut self, version: u64) {
+    self.present |= PV_SPECIAL;
+    self.special_changed = version;
+  }
+
+  /// Merges every watermark present in `other` over `self` (A-752 part 3c U4 publish).
+  #[inline]
+  pub(super) fn merge_from(&mut self, other: PathVersions) {
+    if other.present & PV_CONTENT != 0 {
+      self.set_last_changed(other.last_changed);
+    }
+    if other.present & PV_REMOVED != 0 {
+      self.set_file_removed(other.file_removed);
+    }
+    if other.present & PV_MODE != 0 {
+      self.set_mode_changed(other.mode_changed);
+    }
+    if other.present & PV_SYMLINK != 0 {
+      self.set_symlink_changed(other.symlink_changed);
+    }
+    if other.present & PV_HARDLINK != 0 {
+      self.set_hardlink_changed(other.hardlink_changed);
+    }
+    if other.present & PV_SPECIAL != 0 {
+      self.set_special_changed(other.special_changed);
+    }
   }
 
   #[inline]
@@ -1408,9 +1539,6 @@ impl PathVersions {
   }
 }
 
-/// A per-path content history: for each path, the versions at which its bytes changed and the bytes
-/// then (`None` when removed), so any base version's content can be reconstructed for the identity
-/// check. The design's chain shares these copy-on-write; here they are full copies (owed).
 /// A green's checkpoint being built a unit at a time ([`Green::checkpoint_begin`], [`Green::checkpoint_unit`]; A-920 8a:
 /// built whole in one step, 52.5 ms of a wide import's checkpoint turn, debug, 48.3 of it its two copied trees' 18,002
 /// keys).
@@ -1447,7 +1575,10 @@ pub enum CheckpointStep {
   Built(Box<crate::checkpoint::Checkpoint>),
 }
 
-type ContentHistory = BTreeMap<String, Vec<(u64, Option<crate::history::Value>)>>;
+/// The content history: each path's [`crate::history::Entries`], a persistent map whose nodes live in the lineage's
+/// arena (A-920 unit 1, [`crate::dims::Arenas`]), so a retired member's history frees no key or tree node to the heap.
+/// A green's history is never shared with another green (a branch's starts empty), so its nodes are never copied.
+type ContentHistory = crate::dims::Dim<crate::history::Entries>;
 
 /// A per-path value history for a namespace dimension: the value at each version the path changed,
 /// `None` marking a removal (mode, symlink target, hard-link target). Reconstructs a base version.
@@ -2005,9 +2136,16 @@ pub struct Green {
   /// `file_removed`, `mode_changed`, `symlink_changed`, `hardlink_changed`, `special_changed`):
   /// stores each path string once and updates existing entries without cloning (Wave 8.2B).
   /// Unlike the content history, `file_removed` is never folded, so a base below the fold floor
-  /// still meets it (A-612, A-631).
+  /// still meets it (A-612, A-631). Written by commits only through [`Green::aside`] at publish
+  /// (A-752 part 3c U4) and by checkpoint restore.
   path_versions: BTreeMap<String, PathVersions>,
-  xattr_changed: BTreeMap<(String, String), u64>,
+  xattr_changed: last_changes::Published<(String, String)>,
+  /// The last changes the commit under way wrote, moved into `path_versions` and `xattr_changed` at its publish
+  /// (A-752 part 3c U4, [`last_changes`]): written, never read.
+  aside: last_changes::Aside,
+  /// The identity marks of the commit under way, moved in at its publish (A-752 part 3c U5,
+  /// [`last_changes::IdentityAside`]): written, never read.
+  identity_aside: last_changes::IdentityAside,
   /// Every accepted increment's identity and the version it committed: the idempotency record a
   /// retry of an accepted submit is answered from. Bounded by the chain (one entry per committed
   /// version), which the partition caps in bytes; recovery rebuilds it by replaying the chain.
@@ -2034,6 +2172,9 @@ pub struct Green {
   /// Rejected results evicted or never retained for want of budget — the non-vacuity counter the
   /// bound's regression asserts.
   rejected_evicted: u64,
+  /// While a verdict is staged ([`Green::begin_staging`]), where each history it appends in place stood before its
+  /// first touch, so a refusal takes the stage's entries back (A-752 part 3c U1). None otherwise.
+  stage_marks: Option<Box<staging::Marks>>,
   history_current: usize,
   /// The bytes the IPC (special node) history retains beyond the current values, a running total: with the content
   /// history's chunks and lists less its current values, [`Green::history_bytes`].
@@ -2065,6 +2206,8 @@ pub struct Green {
   /// The changed paths' Strings a commit made, each the one its change entry keeps (A-920 3m's non-vacuity count: one a
   /// distinct path the effects change, made once).
   commit_paths_made: u64,
+  /// The layered re-anchors taken under a stage, their repoint held to its publish (A-752 part 3c Unit A).
+  staged_layered: u64,
   /// The effects commits walked for their node moves ([`Green::node_moves`]; A-920: none where no node has a link and
   /// the version makes none, since then no link survives a home; a move of 9,000 files had walked its 18,000 effects in
   /// one unit, 7.99 ms debug, finding no move).
@@ -2376,11 +2519,21 @@ impl Recorded for bool {
   }
 }
 
-/// A history's last entry: its version, and whether it records the key's removal. `None` for a key with no history.
-fn last_entry<T: Recorded>(history: Option<&Vec<(u64, T)>>) -> Option<(u64, bool)> {
+/// A history's latest entry at or below `at`: its version, and whether it records the key's removal. `None` for a key
+/// with none there. A reader names its version, the head (A-752 part 3c U0): an entry a commit appends before it
+/// publishes is above the head, and no reader at the head takes it for the head's; the commit's own reads name its
+/// version.
+fn last_entry<T: Recorded>(history: Option<&Vec<(u64, T)>>, at: u64) -> Option<(u64, bool)> {
   history
-    .and_then(|history| history.last())
+    .and_then(|history| entries_to(history, at).last())
     .map(|(version, value)| (*version, value.removed()))
+}
+
+/// A history's entries at or below `at`: the prefix a reader at version `at` reads (A-752 part 3c U0).
+fn entries_to<T>(history: &[(u64, T)], at: u64) -> &[(u64, T)] {
+  history
+    .get(..history.partition_point(|(recorded, _)| *recorded <= at))
+    .unwrap_or_default()
 }
 
 /// Where a file's bytes at a version are read from ([`Green::content_read`]).
@@ -2517,15 +2670,14 @@ pub struct ChangeAt<'a> {
 
 /// The paths of a per-path history that changed at a version in `(from, to]` (the model's, `test-model`).
 #[cfg(feature = "test-model")]
-fn paths_changed_in<T>(
-  histories: &BTreeMap<String, Vec<(u64, T)>>,
+fn paths_changed_in<'a, T: 'a, K: Into<String>>(
+  histories: impl Iterator<Item = (K, &'a Vec<(u64, T)>)> + 'a,
   from: u64,
   to: u64,
-) -> impl Iterator<Item = String> + '_ {
+) -> impl Iterator<Item = String> + 'a {
   histories
-    .iter()
     .filter(move |(_, history)| history_touches(history, from, to))
-    .map(|(path, _)| path.clone())
+    .map(|(path, _)| path.into())
 }
 
 /// Whether a `(version, present)` history has the entity present at `version`: the last entry at or
@@ -3454,6 +3606,13 @@ struct CommitRun {
   changed: ChangedPaths,
   /// The version's change entries recorded so far, in path order.
   entries: Vec<ChangeEntry>,
+  /// The earlier entries its paths' change makes no longer their paths' last, each its version and path: marked at its
+  /// publish, so no reader at the head sees the walk change before the head does (A-752 part 3c U3). Bounded by the
+  /// paths it changed.
+  unmarked: Vec<(u64, String)>,
+  /// Content deltas staged during `CommitPhase::Set` and recorded into `Green::path_deltas` only at publish
+  /// (`Green::publish_run`), so a staged commit abandoned mid-flight leaves `path_deltas` untouched.
+  staged_deltas: Vec<(String, Vec<Op>)>,
   phase: CommitPhase,
 }
 
@@ -4041,7 +4200,7 @@ impl Green {
   ) {
     let mut planned = Vec::new();
     let mut named = Vec::new();
-    for (path, entries) in &self.content_history {
+    for (path, entries) in self.content_history.iter() {
       let Some((version, value)) = entries.iter().rev().find(|(v, _)| *v <= at) else {
         continue;
       };
@@ -4057,12 +4216,12 @@ impl Green {
       });
       match name {
         Some(identity) => named.push(crate::checkpoint::NamedFile {
-          key: path.clone(),
+          key: path,
           at: *version,
           identity,
         }),
         None => planned.push(crate::checkpoint::PlannedFile {
-          key: path.clone(),
+          key: path,
           at: *version,
           len: value.as_ref().map(|v| v.len()),
         }),
@@ -4151,7 +4310,7 @@ impl Green {
   /// recorded as [`Green::restore_file`] records a carried one.
   fn restore_named_file(&mut self, file: &crate::checkpoint::NamedFile) {
     self.place_named_file(&file.key, file.identity);
-    self.set_last_changed(&file.key, file.at);
+    self.restore_last_changed(&file.key, file.at);
     self.clear_content_history(&file.key);
     let value = self.named_value(&file.key);
     self.push_content(file.key.clone(), file.at, Some(value));
@@ -4159,7 +4318,7 @@ impl Green {
 
   fn restore_file(&mut self, changed: &crate::checkpoint::Changed<String, Vec<u8>>) {
     self.place_file(&changed.key, changed.value.as_deref());
-    self.set_last_changed(&changed.key, changed.at);
+    self.restore_last_changed(&changed.key, changed.at);
     self.clear_content_history(&changed.key);
     // The file just placed: its block named, not copied (A-728).
     let value = changed
@@ -4179,7 +4338,7 @@ impl Green {
 
   fn restore_mode(&mut self, changed: &crate::checkpoint::Changed<String, u32>) {
     self.place_mode(&changed.key, changed.value);
-    self.set_mode_changed(&changed.key, changed.at);
+    self.restore_mode_changed(&changed.key, changed.at);
     self
       .mode_history
       .insert(changed.key.clone(), vec![(changed.at, changed.value)]);
@@ -4188,10 +4347,10 @@ impl Green {
   fn restore_link(&mut self, tag: &[u8], changed: &crate::checkpoint::Changed<String, String>) {
     self.place_link(tag, &changed.key, changed.value.as_deref());
     let history = if tag == IDENTITY_TAG_SYMLINK {
-      self.set_symlink_changed(&changed.key, changed.at);
+      self.restore_symlink_changed(&changed.key, changed.at);
       &mut self.symlink_history
     } else {
-      self.set_hardlink_changed(&changed.key, changed.at);
+      self.restore_hardlink_changed(&changed.key, changed.at);
       &mut self.hardlink_history
     };
     history.insert(
@@ -4202,7 +4361,7 @@ impl Green {
 
   fn restore_special(&mut self, changed: &crate::checkpoint::Changed<String, SpecialNode>) {
     self.place_special(&changed.key, changed.value);
-    self.set_special_changed(&changed.key, changed.at);
+    self.restore_special_changed(&changed.key, changed.at);
     self
       .special_history
       .insert(changed.key.clone(), vec![(changed.at, changed.value)]);
@@ -4211,7 +4370,7 @@ impl Green {
   fn restore_xattr(&mut self, changed: &crate::checkpoint::Changed<(String, String), Vec<u8>>) {
     let (path, name) = &changed.key;
     self.place_xattr(path, name, changed.value.as_deref());
-    self.xattr_changed.insert(changed.key.clone(), changed.at);
+    self.xattr_changed.restore(changed.key.clone(), changed.at);
     self.xattr_history.insert(
       changed.key.clone(),
       vec![(changed.at, changed.value.clone())],
@@ -4316,22 +4475,28 @@ impl Green {
   /// a copy's entry may stand for, A-586) its entry is taken out of the sum now, from its current bytes, so the fold
   /// adds its entry at the head and reads no history for it: one hash a changed file, not two and a reconstruction.
   /// Every other key is only marked, its move made whole by the fold.
+  ///
+  /// Written aside until the commit's publish (A-752 part 3c U5, [`last_changes::IdentityAside`]). A key a published
+  /// commit left dirty, unfolded, is marked too, its entry left as it is: a reader's fold between a staged commit's turns
+  /// may fold it at the head from the published maps, which the stage's forks leave as they were (U7), and the stage's
+  /// mark makes the fold after the publish move it again, from there; with no fold between, the publish's mark is the
+  /// key's own. Only a key first changed since the identity was read has its entry taken out here.
   fn mark_dirty(&mut self, key: IdentityKey) {
-    if self.identity_dirty.contains(&key) {
+    if !self.identity_aside.dirty(key.clone()) || self.identity_dirty.contains(&key) {
       return;
     }
     if let IdentityKey::File(path) = &key
       && self.copies.is_empty()
     {
       if let Some(digest) = self.content.digest_of(path) {
-        self.identity.remove(&file_entry(path, digest));
+        self
+          .identity_aside
+          .taken(key.clone(), file_entry(path, digest));
       }
-      self.identity_out.insert(key.clone());
       self
         .identities_taken_at_change
         .set(self.identities_taken_at_change.get().saturating_add(1));
     }
-    self.identity_dirty.insert(key);
   }
 
   /// `key`'s own entries at the head (none where it is absent; a copy's are its records', none here).
@@ -4453,7 +4618,8 @@ impl Green {
     current: Option<&T>,
     version: u64,
   ) -> Option<T> {
-    match self.covered_since(path, last_entry(history)) {
+    let head = self.head();
+    match self.covered_since(path, last_entry(history, head), head) {
       Some(since) if version >= since => current.cloned(),
       Some(_) => history.and_then(|history| history_at(history, version)),
       None => value_at(history, current, version),
@@ -4473,7 +4639,7 @@ impl Green {
   /// Whether a directory stood at `path` at `version`, by the module's one history rule and its copies (A-534, A-586).
   fn dir_at(&self, path: &str, version: u64) -> bool {
     let history = self.dir_history.get(path);
-    match self.covered_since(path, last_entry(history)) {
+    match self.covered_since(path, last_entry(history, self.head()), self.head()) {
       Some(since) if version >= since => self.dirs.contains_key(path),
       Some(_) => history.is_some_and(|history| present_at(history, version)),
       None => match history {
@@ -4633,12 +4799,12 @@ impl Green {
   #[cfg(feature = "test-model")]
   pub fn changed_between_by_histories(&self, from: u64, to: u64) -> Vec<String> {
     let mut changed: BTreeSet<String> = BTreeSet::new();
-    changed.extend(paths_changed_in(&self.content_history, from, to));
-    changed.extend(paths_changed_in(&self.special_history, from, to));
-    changed.extend(paths_changed_in(&self.dir_history, from, to));
-    changed.extend(paths_changed_in(&self.mode_history, from, to));
-    changed.extend(paths_changed_in(&self.symlink_history, from, to));
-    changed.extend(paths_changed_in(&self.hardlink_history, from, to));
+    changed.extend(paths_changed_in(self.content_history.iter(), from, to));
+    changed.extend(paths_changed_in(self.special_history.iter(), from, to));
+    changed.extend(paths_changed_in(self.dir_history.iter(), from, to));
+    changed.extend(paths_changed_in(self.mode_history.iter(), from, to));
+    changed.extend(paths_changed_in(self.symlink_history.iter(), from, to));
+    changed.extend(paths_changed_in(self.hardlink_history.iter(), from, to));
     changed.extend(
       self
         .xattr_history
@@ -4725,6 +4891,19 @@ impl Green {
       Some(history) => history.iter().any(|(at, _)| *at <= version),
       None => self.specials.contains_key(path),
     }
+  }
+
+  /// The keys under `dir/` its head's node maps count (files, directories, symbolic links, hard links and IPC nodes, in
+  /// that order): what a directory's removal holds against the paths the work removes there ([`Green::held_under`]),
+  /// read beside [`Green::head_under`]'s walk where a removal is refused (the git-2000 import's r593, 2026-11-27).
+  pub fn counted_under(&self, dir: &str) -> [usize; 5] {
+    self.held_under(&format!("{dir}/"))
+  }
+
+  /// The version `path` last changed at for the verdict (its own last change, or a copy's above it): what a removal's
+  /// "changed after the work's base" reads ([`Green::changed_after`]), logged where a removal is refused.
+  pub fn last_changed(&self, path: &str) -> u64 {
+    self.changed_last(self.latest_change.get(path), path)
   }
 
   /// What the green holds at its head under `dir` (A-792): every file, directory, symlink and special node whose
@@ -5158,23 +5337,30 @@ impl Green {
       Some((at, passed)) if at > version => (at, passed),
       _ => (version.saturating_add(1), 0),
     };
-    self.changes.range(start..).flat_map(move |(at, entries)| {
-      let from = if *at == start {
-        entries.partition_point(|entry| usize::try_from(entry.index).unwrap_or(usize::MAX) < skip)
-      } else {
-        0
-      };
-      entries
-        .get(from..)
-        .unwrap_or_default()
-        .iter()
-        .map(move |entry| ChangeAt {
-          version: *at,
-          index: usize::try_from(entry.index).unwrap_or(usize::MAX),
-          path: &entry.path,
-          last: entry.last,
-        })
-    })
+    // At or below the head (A-752 part 3c U0): a version a commit records before it publishes is above it.
+    let head = self.head();
+    let below = move |(at, _): &(&u64, &Vec<ChangeEntry>)| **at <= head;
+    self
+      .changes
+      .range(start..)
+      .take_while(below)
+      .flat_map(move |(at, entries)| {
+        let from = if *at == start {
+          entries.partition_point(|entry| usize::try_from(entry.index).unwrap_or(usize::MAX) < skip)
+        } else {
+          0
+        };
+        entries
+          .get(from..)
+          .unwrap_or_default()
+          .iter()
+          .map(move |entry| ChangeAt {
+            version: *at,
+            index: usize::try_from(entry.index).unwrap_or(usize::MAX),
+            path: &entry.path,
+            last: entry.last,
+          })
+      })
   }
 
   /// The changed paths commits put in a tree set of their own ([`Green::commit_tree_paths`]'s field, A-920 3m).
@@ -5318,7 +5504,7 @@ impl Green {
     // symlinks, hard links and xattrs from a value history (a removal is a `None` entry). A key with
     // no history has held its current value since version 0, so each dimension's keys are its current
     // keys and its history's together (the one history rule, A-534).
-    let files = union_keys(self.content.keys(), self.content_history.keys().cloned())
+    let files = union_keys(self.content.keys(), self.content_history.keys())
       .filter_map(|path| {
         let len = self.content_len_at(&path, version)?;
         Some((path, len as u64))
@@ -5552,7 +5738,7 @@ impl Green {
         .map(|(path, bytes)| (path, Cow::Borrowed(bytes)))
         .collect();
     }
-    union_keys(self.content.keys(), self.content_history.keys().cloned())
+    union_keys(self.content.keys(), self.content_history.keys())
       .filter_map(|path| {
         let bytes = self.content_ref_at_bytes(&path, version)?;
         Some((path, bytes))
@@ -5592,7 +5778,8 @@ impl Green {
   /// the copy's version on), else the history's value in effect, else nowhere.
   fn content_read(&self, path: &str, version: u64) -> ContentRead<'_> {
     let history = self.content_history.get(path);
-    let covered = self.covered_since(path, last_entry(history));
+    let head = self.head();
+    let covered = self.covered_since(path, last_entry(history, head), head);
     if covered.is_some_and(|since| version >= since) {
       return ContentRead::Head;
     }
@@ -5609,7 +5796,8 @@ impl Green {
     else {
       return ContentRead::Absent;
     };
-    let latest = covered.is_none() && index.saturating_add(1) == history.len();
+    // The head's value is the latest at or below the head, never an entry above it (A-752 part 3c U0).
+    let latest = covered.is_none() && index.saturating_add(1) == entries_to(history, head).len();
     match history.get(index) {
       Some((_, Some(_))) if latest => ContentRead::Head,
       Some((_, Some(value))) => ContentRead::Value(value),
@@ -5686,7 +5874,7 @@ impl Green {
         .map(|(path, content)| (path, usize::try_from(content.len()).unwrap_or(usize::MAX)))
         .collect();
     }
-    union_keys(self.content.keys(), self.content_history.keys().cloned())
+    union_keys(self.content.keys(), self.content_history.keys())
       .filter_map(|path| {
         let len = self.content_len_at(&path, version)?;
         Some((path, len))
@@ -5718,7 +5906,7 @@ impl Green {
   ) {
     let mut carried = Vec::new();
     let mut named = Vec::new();
-    for (path, entries) in &self.content_history {
+    for (path, entries) in self.content_history.iter() {
       let Some((version, value)) = entries.iter().rev().find(|(v, _)| *v <= at) else {
         continue;
       };
@@ -5770,11 +5958,19 @@ impl Green {
       self.history_lists = self.history_lists.saturating_add(value.list_bytes());
       self.history_current = self.history_current.saturating_add(current_bytes(value));
     }
-    self
-      .content_history
-      .entry(path)
-      .or_default()
-      .push((version, value));
+    // Its map's copied nodes hold their values' chunks (A-752 part 3c U8, a stage's fork).
+    let mut holders = crate::history::HistoryHolders {
+      chunks: &mut self.chunks,
+      blocks: self.content.blocks_mut(),
+    };
+    match self.content_history.get_mut_held(&path, &mut holders) {
+      Some(history) => history.push((version, value)),
+      None => {
+        self
+          .content_history
+          .insert_held(path, vec![(version, value)], &mut holders);
+      }
+    }
   }
 
   /// Before `path`'s first recorded content change since it held bytes it did not record (a change at `version`),
@@ -5782,9 +5978,9 @@ impl Green {
   /// version of the copy that gave them (A-586), so the change's value shares its runs as every later one does. A path
   /// whose history holds them, or with no bytes, records nothing, and neither does a change in its copy's own version.
   fn seed_content(&mut self, path: &str, version: u64) {
-    let own_last = last_entry(self.content_history.get(path));
+    let own_last = last_entry(self.content_history.get(path), version);
     let Some(since) = self
-      .seed_since(path, own_last)
+      .seed_since(path, own_last, version)
       .filter(|since| *since != version)
     else {
       return;
@@ -5837,20 +6033,34 @@ impl Green {
   /// go and the history keeps only what the change overwrote or removed. The file's block named whole (A-728) with
   /// nothing re-anchored for a path with no latest value, or one the ops keep nothing of.
   fn content_value(&mut self, path: &str, ops: &[Op]) -> crate::history::Value {
+    // A staged commit holds a layered re-anchor's repoint of the path's shared anchor chunk to its publish, so the
+    // published values naming it read as before until then (A-752 part 3c Unit A, ruling L2).
     let Green {
       content_history,
       chunks,
       content,
+      stage_marks,
       ..
     } = self;
-    let anchored = content
-      .block_of(path)
-      .zip(content_history.get_mut(path))
+    let mut repoints = stage_marks.as_mut().map(|marks| &mut marks.repoints);
+    let block = content.block_of(path);
+    let mut holders = crate::history::HistoryHolders {
+      chunks,
+      blocks: content.blocks_mut(),
+    };
+    let history = content_history.get_mut_held(path, &mut holders);
+    let anchored = block
+      .zip(history)
       .filter(|(_, history)| history.last().is_some_and(|(_, latest)| latest.is_some()))
       .and_then(|(block, history)| {
         if let Some((_, Some(latest))) = history.last_mut()
-          && let Some(overlaid) =
-            crate::history::overlay_latest(latest, chunks, content.blocks_mut(), (block, ops))
+          && let Some(overlaid) = crate::history::overlay_latest(
+            latest,
+            holders.chunks,
+            holders.blocks,
+            (block, ops),
+            repoints.as_deref_mut(),
+          )
         {
           return Some(overlaid);
         }
@@ -5858,7 +6068,13 @@ impl Green {
           .iter_mut()
           .filter_map(|(_, value)| value.as_mut())
           .collect();
-        crate::history::reanchor(values, chunks, content.blocks_mut(), (block, ops))
+        crate::history::reanchor(
+          values,
+          holders.chunks,
+          holders.blocks,
+          (block, ops),
+          repoints,
+        )
       });
     let Some(anchored) = anchored else {
       return self.named_value(path);
@@ -5875,7 +6091,12 @@ impl Green {
       blocks_cut,
       bytes_cut,
       values,
+      layered,
     } = anchored;
+    // A layered re-anchor under a stage, counted (A-752 part 3c Unit A's non-vacuity).
+    if layered && self.stage_marks.is_some() {
+      self.staged_layered = self.staged_layered.saturating_add(1);
+    }
     self.history_reanchored_values = self
       .history_reanchored_values
       .saturating_add(u64::try_from(values).unwrap_or(u64::MAX));
@@ -5917,9 +6138,13 @@ impl Green {
   /// (`crate::history::Value::supersede`): its own block is history from here, whole or, once the change re-anchors the
   /// path's history, cut to what the change removed (A-728 part 4, A-793).
   fn supersede_latest(&mut self, path: &str) {
+    let mut holders = crate::history::HistoryHolders {
+      chunks: &mut self.chunks,
+      blocks: self.content.blocks_mut(),
+    };
     let Some(latest) = self
       .content_history
-      .get_mut(path)
+      .get_mut_held(path, &mut holders)
       .and_then(|history| history.last_mut())
       .and_then(|(_, value)| value.as_mut())
     else {
@@ -6020,7 +6245,14 @@ impl Green {
       return digest == head;
     }
     let history = self.content_history.get(path);
-    let Some(history) = history.filter(|_| self.covered_since(path, last_entry(history)).is_none())
+    let at = self.head();
+    let Some(history) = history
+      .filter(|_| {
+        self
+          .covered_since(path, last_entry(history, at), at)
+          .is_none()
+      })
+      .map(|history| entries_to(history, at))
     else {
       // No history, or a copy's value (A-586), whose history's last value is no head's: the bytes at the base against
       // the head's (at the base they are the head's, unless a copy since replaced them).
@@ -6046,7 +6278,11 @@ impl Green {
 
   /// Drops `path`'s content history, its chunks released and the running totals with it.
   fn clear_content_history(&mut self, path: &str) {
-    let Some(history) = self.content_history.remove(path) else {
+    let mut holders = crate::history::HistoryHolders {
+      chunks: &mut self.chunks,
+      blocks: self.content.blocks_mut(),
+    };
+    let Some(history) = self.content_history.remove_held(path, &mut holders) else {
       return;
     };
     if let Some((_, Some(latest))) = history.last() {
@@ -6090,66 +6326,53 @@ impl Green {
     }
   }
 
+  /// Sets `path`'s content last-change watermark directly from a checkpoint restore (no commit write).
+  #[inline]
+  fn restore_last_changed(&mut self, path: &str, version: u64) {
+    self.update_path_versions(path, |pv| pv.set_last_changed(version));
+  }
+
+  /// Records `path`'s content last change aside for the commit under way (A-752 part 3c U4).
   #[inline]
   pub(super) fn set_last_changed(&mut self, path: &str, version: u64) {
-    self.update_path_versions(path, |pv| {
-      pv.present |= PV_CONTENT;
-      pv.last_changed = version;
-    });
+    self.aside.content(path.to_owned(), version);
   }
 
   #[inline]
   pub(super) fn bump_last_changed(&mut self, path: &str, version: u64) {
     self.update_path_versions(path, |pv| {
       if pv.present & PV_CONTENT == 0 || version > pv.last_changed {
-        pv.present |= PV_CONTENT;
-        pv.last_changed = version;
+        pv.set_last_changed(version);
       }
     });
   }
 
+  /// Sets `path`'s mode last-change watermark directly from a checkpoint restore.
   #[inline]
-  fn set_file_removed(&mut self, path: &str, version: u64) {
-    self.update_path_versions(path, |pv| {
-      pv.present |= PV_REMOVED;
-      pv.file_removed = version;
-    });
+  fn restore_mode_changed(&mut self, path: &str, version: u64) {
+    self.update_path_versions(path, |pv| pv.set_mode_changed(version));
+  }
+
+  /// Sets `path`'s symlink last-change watermark directly from a checkpoint restore.
+  #[inline]
+  fn restore_symlink_changed(&mut self, path: &str, version: u64) {
+    self.update_path_versions(path, |pv| pv.set_symlink_changed(version));
+  }
+
+  /// Sets `path`'s hardlink last-change watermark directly from a checkpoint restore.
+  #[inline]
+  fn restore_hardlink_changed(&mut self, path: &str, version: u64) {
+    self.update_path_versions(path, |pv| pv.set_hardlink_changed(version));
+  }
+
+  /// Sets `path`'s special-node last-change watermark directly from a checkpoint restore.
+  #[inline]
+  fn restore_special_changed(&mut self, path: &str, version: u64) {
+    self.update_path_versions(path, |pv| pv.set_special_changed(version));
   }
 
   #[inline]
-  fn set_mode_changed(&mut self, path: &str, version: u64) {
-    self.update_path_versions(path, |pv| {
-      pv.present |= PV_MODE;
-      pv.mode_changed = version;
-    });
-  }
-
-  #[inline]
-  fn set_symlink_changed(&mut self, path: &str, version: u64) {
-    self.update_path_versions(path, |pv| {
-      pv.present |= PV_SYMLINK;
-      pv.symlink_changed = version;
-    });
-  }
-
-  #[inline]
-  fn set_hardlink_changed(&mut self, path: &str, version: u64) {
-    self.update_path_versions(path, |pv| {
-      pv.present |= PV_HARDLINK;
-      pv.hardlink_changed = version;
-    });
-  }
-
-  #[inline]
-  fn set_special_changed(&mut self, path: &str, version: u64) {
-    self.update_path_versions(path, |pv| {
-      pv.present |= PV_SPECIAL;
-      pv.special_changed = version;
-    });
-  }
-
-  #[inline]
-  fn last_changed_of(&self, path: &str) -> Option<&u64> {
+  pub(super) fn last_changed_of(&self, path: &str) -> Option<&u64> {
     self
       .path_versions
       .get(path)
@@ -6165,7 +6388,7 @@ impl Green {
   }
 
   #[inline]
-  fn mode_changed_of(&self, path: &str) -> Option<&u64> {
+  pub(super) fn mode_changed_of(&self, path: &str) -> Option<&u64> {
     self
       .path_versions
       .get(path)
@@ -6173,7 +6396,7 @@ impl Green {
   }
 
   #[inline]
-  fn symlink_changed_of(&self, path: &str) -> Option<&u64> {
+  pub(super) fn symlink_changed_of(&self, path: &str) -> Option<&u64> {
     self
       .path_versions
       .get(path)
@@ -6189,7 +6412,7 @@ impl Green {
   }
 
   #[inline]
-  fn special_changed_of(&self, path: &str) -> Option<&u64> {
+  pub(super) fn special_changed_of(&self, path: &str) -> Option<&u64> {
     self
       .path_versions
       .get(path)
@@ -7286,6 +7509,7 @@ impl Green {
 
   /// Keep the superseded IPC value for pinned readers before setting the new value.
   fn commit_special(&mut self, path: String, node: SpecialNode, version: u64) {
+    self.mark_special(&path);
     let at = self.seed_of(&self.special_history, &path, &path, version);
     seed(
       &mut self.special_history,
@@ -7298,7 +7522,7 @@ impl Green {
         .special_history_bytes
         .saturating_add(SPECIAL_NODE_BYTES);
     }
-    self.set_special_changed(&path, version);
+    self.aside.special(path.clone(), version);
     self
       .special_history
       .entry(path)
@@ -7308,8 +7532,9 @@ impl Green {
 
   /// Remove the live inode and its metadata while retaining their historical values.
   fn remove_special(&mut self, path: String, version: u64) {
-    self.set_file_removed(&path, version);
+    self.aside.removed(path.clone(), version);
     // The inode's own key is marked by its effect; its mode and attributes go with it and are marked here.
+    self.mark_special(&path);
     let at = self.seed_of(&self.special_history, &path, &path, version);
     seed(
       &mut self.special_history,
@@ -7322,7 +7547,7 @@ impl Green {
         .special_history_bytes
         .saturating_add(SPECIAL_NODE_BYTES);
     }
-    self.set_special_changed(&path, version);
+    self.aside.special(path.clone(), version);
     self.drop_metadata(&path, version);
     self
       .special_history
@@ -7336,6 +7561,7 @@ impl Green {
   /// directory's and link's once nothing stands at the path, and a replaced tree's (A-626).
   fn drop_metadata(&mut self, path: &str, version: u64) {
     let owned = path.to_owned();
+    self.mark_mode(path);
     let at = self.seed_of(&self.mode_history, &owned, path, version);
     seed(
       &mut self.mode_history,
@@ -7345,9 +7571,9 @@ impl Green {
     );
     if self.modes.remove(path).is_some() {
       self
-        .identity_dirty
-        .insert(IdentityKey::Mode(path.to_owned()));
-      self.set_mode_changed(path, version);
+        .identity_aside
+        .dirty(IdentityKey::Mode(path.to_owned()));
+      self.aside.mode(path.to_owned(), version);
       self
         .mode_history
         .entry(path.to_owned())
@@ -7362,12 +7588,13 @@ impl Green {
     for (name, value) in attributes {
       self.xattrs.remove(path, &name);
       let key = (path.to_owned(), name);
+      self.mark_xattr(&key);
       let at = self.seed_of(&self.xattr_history, &key, path, version);
       seed(&mut self.xattr_history, &key, Some(Some(value)), at);
       self
-        .identity_dirty
-        .insert(IdentityKey::Xattr(key.0.clone(), key.1.clone()));
-      self.xattr_changed.insert(key.clone(), version);
+        .identity_aside
+        .dirty(IdentityKey::Xattr(key.0.clone(), key.1.clone()));
+      self.aside.xattr(key.clone(), version);
       self
         .xattr_history
         .entry(key)
@@ -7386,7 +7613,7 @@ impl Green {
     version: u64,
   ) -> Seed {
     Seed {
-      since: self.seed_since(path, last_entry(history.get(key))),
+      since: self.seed_since(path, last_entry(history.get(key), version), version),
       version,
     }
   }
@@ -7465,10 +7692,55 @@ impl Green {
     }
   }
 
+  /// Publishes an ended commit run of increment `id` (A-752 part 3c U1): its identity marks, last changes and staged
+  /// content deltas moved in, then its head moved to its version and the increment accepted as it, both last, so no
+  /// reader at the head saw any of it before. Its version.
+  fn publish_run(&mut self, run: &mut CommitRun, id: [u8; 32]) -> u64 {
+    // Each earlier entry its paths' change made no longer their last: a seek in that version's sorted list (A-752 part
+    // 3c U3).
+    for (earlier, path) in core::mem::take(&mut run.unmarked) {
+      if let Some(entries) = self.changes.get_mut(&earlier)
+        && let Ok(at) = entries.binary_search_by(|entry| entry.path.as_str().cmp(&path))
+        && let Some(entry) = entries.get_mut(at)
+      {
+        entry.last = false;
+      }
+    }
+    core::mem::take(&mut self.identity_aside).publish_into((
+      &mut self.identity_dirty,
+      &mut self.identity_out,
+      &mut self.identity,
+    ));
+    core::mem::take(&mut self.aside).publish_into(&mut self.path_versions, &mut self.xattr_changed);
+    for (path, ops) in core::mem::take(&mut run.staged_deltas) {
+      self
+        .path_deltas
+        .entry(path)
+        .or_default()
+        .record(run.version, ops);
+    }
+    self.head_version = run.version;
+    self.accepted.insert(id, run.version);
+    run.version
+  }
+
+  /// Notes, while a verdict is staged, where `path`'s mode history stood before the stage first touched it (A-752 part
+  /// 3c U1): what a refusal truncates it back to.
+  fn mark_mode(&mut self, path: &str) {
+    if let Some(marks) = self.stage_marks.as_mut() {
+      staging::note(&mut marks.modes, &self.mode_history, path.to_owned());
+    }
+  }
+
   /// Takes `run` on an effect, a staged removal or a staged file at a time, at least one, until `spent` says its caller's
-  /// slice is spent: whether it has ended (its head version updated and its changes recorded). No count of units: a file
-  /// set costs many times a removal, so the caller's clock, not a number, ends the slice.
-  fn commit_step(
+  /// slice is spent: whether it has ended (its head version waiting for [`Green::publish_run`]). Staged commits never
+  /// mark in-place overwrites (`can_overlay_inplace`), so no post-state borrow is read during `CommitPhase::Set`.
+  fn commit_step(&mut self, run: &mut CommitRun, spent: &mut dyn FnMut() -> bool) -> bool {
+    self.commit_step_with(run, crate::named::Post::inline(&[]), spent)
+  }
+
+  /// [`Green::commit_step`] with the increment's `post` view for uniquely-owned in-place layered overwrites.
+  fn commit_step_with(
     &mut self,
     run: &mut CommitRun,
     post: crate::named::Post<'_>,
@@ -7514,7 +7786,7 @@ impl Green {
           }
         },
         CommitPhase::Set => match run.staged.set.pop() {
-          Some(file) => self.set_file(file, run.version, post),
+          Some(file) => self.set_file(file, run.version, post, &mut run.staged_deltas),
           None => {
             // The paths emptied in the order they were staged.
             run.staged.emptied.reverse();
@@ -7588,7 +7860,7 @@ impl Green {
     post_state: crate::named::Post<'_>,
     names: &[(usize, crate::named::Identity)],
   ) -> bool {
-    if !crate::history::layered_allowed() {
+    if self.stage_marks.is_some() || !crate::history::layered_allowed() {
       return false;
     }
     let Some(Effect::SetContent(path, None, ops, ContentSource::Mapped)) = effects.get(place)
@@ -7628,10 +7900,8 @@ impl Green {
           self.drop_metadata(&path, run.version);
         }
       }
-      None => {
-        self.head_version = run.version;
-        run.phase = CommitPhase::Links;
-      }
+      // The version's deltas and head wait for the commit's publish, which moves the head last ([`Green::publish_run`]).
+      None => run.phase = CommitPhase::Links,
     }
   }
 
@@ -7691,15 +7961,8 @@ impl Green {
     let bytes = change_bytes(&path);
     match self.latest_change.insert(path.clone(), version) {
       None => self.changes_bytes = self.changes_bytes.saturating_add(bytes),
-      // The earlier version's entry is no longer the path's last: a seek in that version's sorted list.
-      Some(earlier) => {
-        if let Some(entries) = self.changes.get_mut(&earlier)
-          && let Ok(at) = entries.binary_search_by(|entry| entry.path.as_str().cmp(&path))
-          && let Some(entry) = entries.get_mut(at)
-        {
-          entry.last = false;
-        }
-      }
+      // The earlier version's entry is no longer the path's last, marked so at the publish ([`Green::publish_run`]).
+      Some(earlier) => run.unmarked.push((earlier, path.clone())),
     }
     self.changes_bytes = self.changes_bytes.saturating_add(bytes);
     let index = u32::try_from(run.entries.len()).unwrap_or(u32::MAX);
@@ -7812,6 +8075,7 @@ impl Green {
       // 0 by the one history rule, A-534; since a copy, A-586), then its change.
       Effect::MakeDir(path) => {
         let stood = self.dirs.contains_key(&path).then_some(true);
+        self.mark_dir(&path);
         let at = self.seed_of(&self.dir_history, &path, &path, version);
         seed(&mut self.dir_history, &path, stood, at);
         self.dirs.insert(&path, ());
@@ -7822,9 +8086,10 @@ impl Green {
           .push((version, true));
       }
       Effect::RemoveDir(path) => {
-        self.set_file_removed(&path, version);
+        self.aside.removed(path.clone(), version);
         staged.emptied.push(path.clone());
         let stood = self.dirs.contains_key(&path).then_some(true);
+        self.mark_dir(&path);
         let at = self.seed_of(&self.dir_history, &path, &path, version);
         seed(&mut self.dir_history, &path, stood, at);
         self.dirs.remove(&path);
@@ -7835,6 +8100,7 @@ impl Green {
           .push((version, false));
       }
       Effect::Mode(path, mode) => {
+        self.mark_mode(&path);
         let at = self.seed_of(&self.mode_history, &path, &path, version);
         seed(
           &mut self.mode_history,
@@ -7843,7 +8109,7 @@ impl Green {
           at,
         );
         self.modes.insert(&path, mode);
-        self.set_mode_changed(&path, version);
+        self.aside.mode(path.clone(), version);
         self
           .mode_history
           .entry(path)
@@ -7852,13 +8118,13 @@ impl Green {
       }
       Effect::Symlink(path, target) => self.set_symlink(path, Some(target), version),
       Effect::RemoveSymlink(path) => {
-        self.set_file_removed(&path, version);
+        self.aside.removed(path.clone(), version);
         staged.emptied.push(path.clone());
         self.set_symlink(path, None, version);
       }
       Effect::Hardlink(path, target) => self.set_hardlink(path, Some(target), version),
       Effect::RemoveHardlink(path) => {
-        self.set_file_removed(&path, version);
+        self.aside.removed(path.clone(), version);
         staged.emptied.push(path.clone());
         self.set_hardlink(path, None, version);
       }
@@ -7871,6 +8137,7 @@ impl Green {
 
   /// Sets or removes (`None`) a symbolic link at `version`, its history recording the change.
   fn set_symlink(&mut self, path: String, target: Option<String>, version: u64) {
+    self.mark_symlink(&path);
     let at = self.seed_of(&self.symlink_history, &path, &path, version);
     seed(
       &mut self.symlink_history,
@@ -7886,7 +8153,7 @@ impl Green {
         self.symlinks.remove(&path);
       }
     }
-    self.set_symlink_changed(&path, version);
+    self.aside.symlink(path.clone(), version);
     self
       .symlink_history
       .entry(path)
@@ -7897,6 +8164,7 @@ impl Green {
   /// Sets or removes (`None`) a hard link at `version`, the reverse map of links with it and its history recording the
   /// change.
   fn set_hardlink(&mut self, path: String, target: Option<String>, version: u64) {
+    self.mark_hardlink(&path);
     let at = self.seed_of(&self.hardlink_history, &path, &path, version);
     seed(
       &mut self.hardlink_history,
@@ -7909,7 +8177,7 @@ impl Green {
       None => self.hardlinks.remove(&path),
     };
     relink(&mut self.links_to, &path, old.as_deref(), target.as_deref());
-    self.set_hardlink_changed(&path, version);
+    self.aside.hardlink(path.clone(), version);
     self
       .hardlink_history
       .entry(path)
@@ -7924,9 +8192,10 @@ impl Green {
       None => self.xattrs.remove(&key.0, &key.1),
     }
     .map(Some);
+    self.mark_xattr(&key);
     let at = self.seed_of(&self.xattr_history, &key, &key.0, version);
     seed(&mut self.xattr_history, &key, before, at);
-    self.xattr_changed.insert(key.clone(), version);
+    self.aside.xattr(key.clone(), version);
     self
       .xattr_history
       .entry(key)
@@ -7942,12 +8211,18 @@ impl Green {
     self.content.remove(path);
     self.supersede_latest(path);
     self.set_last_changed(path, version);
-    self.set_file_removed(path, version);
+    self.aside.removed(path.to_owned(), version);
     self.push_content(path.to_owned(), version, None);
   }
 
-  /// Sets a staged file to its new bytes at `version`, recording its delta into `path_deltas`.
-  fn set_file(&mut self, file: StagedFile, version: u64, post_state: crate::named::Post<'_>) {
+  /// Sets a staged file to its new bytes at `version`, staging its delta into `staged_deltas` for [`Green::publish_run`].
+  fn set_file(
+    &mut self,
+    file: StagedFile,
+    version: u64,
+    post_state: crate::named::Post<'_>,
+    staged_deltas: &mut Vec<(String, Vec<Op>)>,
+  ) {
     let StagedFile {
       path,
       bytes,
@@ -7959,7 +8234,7 @@ impl Green {
     // A rename onto a file removes it (A-612); onto a path this commit emptied, the removal is recorded already. A file
     // this version's own copy brought and its increment edited (A-586) was no other file: nothing was removed.
     if renamed && self.content.contains_key(&path) && !self.copied_in(&path, version) {
-      self.set_file_removed(&path, version);
+      self.aside.removed(path.clone(), version);
     }
     // The value this one supersedes stays in the history, sharing every run the new one kept (W2): what the history
     // gains is the bytes the new value added, its piece list, and whatever the old one held that the new one does not,
@@ -7977,14 +8252,18 @@ impl Green {
             content,
             ..
           } = self;
+          let mut holders = crate::history::HistoryHolders {
+            chunks,
+            blocks: content.blocks_mut(),
+          };
           let latest = content_history
-            .get_mut(&path)
+            .get_mut_held(&path, &mut holders)
             .and_then(|history| history.last_mut())
             .and_then(|(_, value)| value.as_mut())?;
           crate::history::overlay_inplace(
             latest,
-            chunks,
-            content.blocks_mut(),
+            holders.chunks,
+            holders.blocks,
             (block, &ops, post_state),
           )
         });
@@ -7996,11 +8275,7 @@ impl Green {
         let value = self.record_reanchored(anchored);
         self.set_last_changed(&path, version);
         self.push_content(path.clone(), version, Some(value));
-        self
-          .path_deltas
-          .entry(path)
-          .or_default()
-          .record(version, ops);
+        staged_deltas.push((path, ops));
         return;
       }
       // Unreachable given `can_overlay_inplace`, but safe fallback: materialize from untouched head bytes.
@@ -8010,11 +8285,7 @@ impl Green {
       let value = self.content_value(&path, &ops);
       self.set_last_changed(&path, version);
       self.push_content(path.clone(), version, Some(value));
-      self
-        .path_deltas
-        .entry(path)
-        .or_default()
-        .record(version, ops);
+      staged_deltas.push((path, ops));
       return;
     }
     // The file first, so the value names its block (A-728); the value it supersedes marked so before the path's history
@@ -8033,11 +8304,7 @@ impl Green {
     let value = self.content_value(&path, &ops);
     self.set_last_changed(&path, version);
     self.push_content(path.clone(), version, Some(value));
-    self
-      .path_deltas
-      .entry(path)
-      .or_default()
-      .record(version, ops);
+    staged_deltas.push((path, ops));
   }
 
   /// Whether anything stands at `path`: a file, a directory, a special node, a symbolic link or a hard link.
@@ -8052,8 +8319,8 @@ impl Green {
   /// Each path's last change after the origin in any dimension, read off the histories' last entries.
   fn last_changes_after_origin(&self) -> BTreeMap<String, u64> {
     let mut last: BTreeMap<String, u64> = BTreeMap::new();
-    for (path, history) in &self.content_history {
-      note_last(&mut last, path, history.last().map(|(v, _)| *v));
+    for (path, history) in self.content_history.iter() {
+      note_last(&mut last, &path, history.last().map(|(v, _)| *v));
     }
     for (path, history) in &self.special_history {
       note_last(&mut last, path, history.last().map(|(v, _)| *v));
@@ -9024,7 +9291,7 @@ impl Green {
     };
     let fallback_read = fallback.map(|(_, read)| read);
     let Some(commit) = run.commit.as_mut() else {
-      return match self.prepare_step(run, (effective_post, fallback_read, runs), spent) {
+      return match self.prepare_step_with(run, (effective_post, fallback_read, runs), spent) {
         ApplyStep::Lend(unlent) => CommitStep::Lend(unlent),
         _ => CommitStep::More,
       };
@@ -9033,11 +9300,10 @@ impl Green {
       .filter(|read| run.read.is_empty() && !read.is_empty())
       .unwrap_or(&run.read);
     let post = crate::named::Post::of(effective_post, effective_read, runs);
-    if !self.commit_step(commit, post, spent) {
+    if !self.commit_step_with(commit, post, spent) {
       return CommitStep::More;
     }
-    let version = commit.version;
-    self.accepted.insert(run.id, version);
+    let version = self.publish_run(commit, run.id);
     CommitStep::Committed(version, core::mem::take(applied))
   }
 
@@ -9184,9 +9450,8 @@ impl Green {
       return self.apply_effects_step(run, inc, applied, spent);
     };
     let post = crate::named::Post::of(&inc.post_state, &run.read, &inc.named.runs);
-    if self.commit_step(commit, post, spent) {
-      let version = commit.version;
-      self.accepted.insert(run.id, version);
+    if self.commit_step_with(commit, post, spent) {
+      let version = self.publish_run(commit, run.id);
       ApplyStep::Done(version)
     } else {
       ApplyStep::More
@@ -9235,7 +9500,7 @@ impl Green {
         &inc.named.runs,
       ));
     }
-    self.prepare_step(run, (&inc.post_state, None, &inc.named.runs), spent)
+    self.prepare_step_with(run, (&inc.post_state, None, &inc.named.runs), spent)
   }
 
   /// [`Green::apply_step`] once every effect is made: the commit's preparation a phase at a time, each an effect at a
@@ -9243,6 +9508,17 @@ impl Green {
   /// run, then each one's read of a text held by name alone checked (a slice that meets one undone, and the texts asked
   /// for, [`ApplyStep::Lend`]), then each mapped file made; then the commit begun ([`Green::beginning_some`]).
   fn prepare_step(
+    &mut self,
+    run: &mut Applying,
+    (post_state, runs): (&[u8], &crate::named::RunTable),
+    spent: &mut dyn FnMut() -> bool,
+  ) -> ApplyStep {
+    self.prepare_step_with(run, (post_state, None, runs), spent)
+  }
+
+  /// [`Green::prepare_step`], borrowing an optional fallback `Read` when a pre-made verdict's buffers were restored
+  /// back onto its increment after [`Green::make_step`].
+  fn prepare_step_with(
     &mut self,
     run: &mut Applying,
     post: (&[u8], Option<&crate::named::Read>, &crate::named::RunTable),
@@ -9716,6 +9992,8 @@ impl Green {
             at: [0; 3],
           },
           entries: Vec::new(),
+          unmarked: Vec::new(),
+          staged_deltas: Vec::new(),
           phase: CommitPhase::Effects,
         });
         return Some(ApplyStep::More);
@@ -10042,9 +10320,15 @@ impl Green {
         .saturating_mul(2)
         .saturating_mul(crate::history::PIECE_BYTES)
     };
+    let head = self.head();
     let history = self.content_history.get(path);
-    let covered = self.covered_since(path, last_entry(history)).is_some();
-    let Some(history) = history.filter(|_| !covered) else {
+    let covered = self
+      .covered_since(path, last_entry(history, head), head)
+      .is_some();
+    let Some(history) = history
+      .filter(|_| !covered)
+      .map(|history| entries_to(history, head))
+    else {
       // A file held by its object's name alone retains no bytes here.
       return self
         .content
@@ -10093,7 +10377,8 @@ impl Green {
 
   /// The content and IPC histories' retained bytes **recounted** from the histories themselves — the oracle
   /// the running totals are checked against (balanced accounting): the distinct chunks the content values name and
-  /// their piece lists, less the current values, and every earlier IPC node.
+  /// their piece lists, less the current values, and every earlier IPC node. Every entry held, bounded by no version (A-752
+  /// part 3c U0): it audits the running totals, which charge an entry a commit appends as it appends it.
   pub fn history_bytes_recounted(&self) -> usize {
     let values = || {
       self
@@ -10116,7 +10401,8 @@ impl Green {
       .saturating_add(self.special_history_recounted())
   }
 
-  /// The IPC history's earlier nodes, recounted: every node but each path's latest.
+  /// The IPC history's earlier nodes, recounted: every node but each path's latest. Every entry held, bounded by no
+  /// version (A-752 part 3c U0): it audits the running totals, which charge an appended entry as it is appended.
   fn special_history_recounted(&self) -> usize {
     self
       .special_history
@@ -10357,7 +10643,11 @@ impl Green {
       folding.phase = FoldPhase::Release;
       return;
     };
-    if let Some(history) = self.content_history.get_mut(path) {
+    let mut holders = crate::history::HistoryHolders {
+      chunks: &mut self.chunks,
+      blocks: self.content.blocks_mut(),
+    };
+    if let Some(history) = self.content_history.get_mut_held(path, &mut holders) {
       let folded = fold_entries(history, folding.floor);
       if !folded.is_empty() && history.len() == 1 {
         folding.alone.push(path.clone());
@@ -10406,15 +10696,15 @@ impl Green {
       return 0;
     }
     let every: BTreeSet<String> = self
-      .content_history
+      .special_history
       .keys()
-      .chain(self.special_history.keys())
       .chain(self.mode_history.keys())
       .chain(self.symlink_history.keys())
       .chain(self.hardlink_history.keys())
       .chain(self.dir_history.keys())
       .chain(self.xattr_history.keys().map(|(path, _)| path))
       .cloned()
+      .chain(self.content_history.keys())
       .collect();
     self.fold_paths_before(floor, &every)
   }
@@ -10460,7 +10750,11 @@ impl Green {
     let mut dropped = Vec::new();
     let mut alone = Vec::new();
     for path in paths {
-      let Some(history) = self.content_history.get_mut(path) else {
+      let mut holders = crate::history::HistoryHolders {
+        chunks: &mut self.chunks,
+        blocks: self.content.blocks_mut(),
+      };
+      let Some(history) = self.content_history.get_mut_held(path, &mut holders) else {
         continue;
       };
       let folded = fold_entries(history, floor);
@@ -10482,15 +10776,19 @@ impl Green {
   /// the head's, and the verdict's head value is the file's bytes either way. A path whose value is a copy's (A-586), or
   /// whose latest value is a removal or names the block already, is left as it is.
   fn rename_alone(&mut self, path: &str) {
+    let head = self.head();
     let history = self.content_history.get(path);
-    if self.covered_since(path, last_entry(history)).is_some() {
+    if self
+      .covered_since(path, last_entry(history, head), head)
+      .is_some()
+    {
       return;
     }
     let Some(block) = self.content.block_of(path) else {
       return;
     };
     let Some(latest) = history
-      .and_then(|history| history.last())
+      .and_then(|history| entries_to(history, head).last())
       .and_then(|(_, value)| value.as_ref())
     else {
       return;
@@ -10499,9 +10797,13 @@ impl Green {
       return;
     }
     let named = self.named_value(path);
+    let mut holders = crate::history::HistoryHolders {
+      chunks: &mut self.chunks,
+      blocks: self.content.blocks_mut(),
+    };
     let Some((_, slot)) = self
       .content_history
-      .get_mut(path)
+      .get_mut_held(path, &mut holders)
       .and_then(|history| history.last_mut())
     else {
       return;
@@ -11368,6 +11670,18 @@ mod copy_restate_tests;
 
 #[cfg(test)]
 mod head_under_tests;
+
+// A held verdict staged a unit a step and published whole (A-752 part 3c).
+mod staging;
+// Each key's last change, written by a commit aside and moved in at its publish (A-752 part 3c U4).
+mod last_changes;
+pub use staging::{Staging, StagingStep};
+
+#[cfg(test)]
+mod head_bound_tests;
+
+#[cfg(test)]
+mod publish_tests;
 
 #[cfg(test)]
 mod tests {

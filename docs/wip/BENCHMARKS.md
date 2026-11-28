@@ -19596,6 +19596,44 @@ What it says:
   24× to 2.1×, and the dump stays about 3×: both w-svn's.
 - **svnsync's row overlapped another round on the box,** so its times are not comparable with the rest of the table.
 
+## The svn writing session with git-2000: slates ahead of stock svnserve, HTTP 1.49× and svn:// 1.21× faster (goal 93; main 01a20182's round, 2026-11-27, b5ea7ecee)
+
+- **What.** The use test's writing session, measured a phase at a time by `an_svn_writing_session_measured`
+  (`crates/cli/tests/svn_interop.rs`, w-svn's be16a2521). Each leg imports git-2000.dump, then runs stock `svn` 1.15:
+  a checkout `--depth immediates`, a commit adding a file, a copy of the root, a merge (update, add, commit, update,
+  `merge -c HEAD`, status, `revert -R`) and a revision-property set. Stock svnserve (`svnserve -t` over the dump loaded
+  by `svnadmin`) runs the same session in the same run. The use test's `merge -c HEAD` and its hookless revprop change
+  fail on all three servers alike, so their seconds are each server's refusal.
+- **Machine, date, load, build.** This Mac (M-series, 18 cores, 128 GB), 2026-11-27 21:17:57-21:23:51 PST, load
+  45.10 / 37.29 / 35.13 at its start, release at b5ea7ecee (exe aa7e16be2150), stock Subversion 1.15. One run, so no
+  best. Its git-2000 fixture is the rebuilt `git_to_svn_dump.py src.git f7de81456940dd6f3274e461149bba12965de609 2000`,
+  sha256 e005db1c373feb5bd8d6a42052c27f8ba582181619ec9dfc6c7d82ccee8aa8c3, checked against this file's figures.
+- **Command.** `SLATES_SVN_WRITES_DUMP=<git-2000.dump> cargo test --release -p slates-cli --test svn_interop --
+  --ignored an_svn_writing_session_measured --nocapture`. Log: main 01a20182's
+  `~/.local/state/main-01a20182/rounds/svn-rel/an_svn_writing_session_measured.log`.
+
+Seconds per phase:
+
+| phase | stock svnserve | slates HTTP | slates svn:// |
+|---|---|---|---|
+| checkout | 0.98 | 0.37 | 0.76 |
+| commit | 1.07 | 0.37 | 0.99 |
+| copy | 0.53 | 0.04 | 0.12 |
+| merge | 4.07 | 3.89 | 3.71 |
+| propset | 0.36 | 0.02 | 0.22 |
+| **session** | **7.01** | **4.69 (1.49× faster)** | **5.80 (1.21× faster)** |
+
+What it says:
+- **The 11-24 row is closed, with slates ahead.** That round had the writing session at 14.2 s against stock's 6.8 s,
+  2.1× slower (the section above). Since then the import's slicing (A-920) and its r593 fix (912d891c9, which let
+  git-2000 import at all on this binary) are in.
+- **Most of the session is the `svn` client's own work.** The merge phase is about 3.7-4.1 s on every server; it is
+  mostly the client's local verbs (update, status, `revert -R`).
+- **The import against `svnadmin load`:** slates imported the dump in 8-10 s a leg against stock's 309.5 s load in the
+  same run.
+- **Debug, the day before the fix, for comparison (w-svn):** on the local 300-revision history the session was HTTP
+  5.75 s, svn:// 5.51 s, stock 7.50 s; on git-2000 in debug, HTTP 5.42 s, svn:// 5.82 s, stock 5.82 s.
+
 ## A Subversion repository's bytes on the changeset store against FSFS's: git-2000, 9.2 times (goal 93 perf; main 01a20182's order, 2026-11-24)
 
 - **What, and why.** Item 4 of main's note of 11-21 21:50: the storage half of "an order of magnitude faster", taken as a
@@ -20090,6 +20128,74 @@ it is real capacity on git/git: fewer roots inflated and steps rebuilt, more hit
 - **What is left:** git/git's working set is 2,511 MiB of trees inflated against this 12 MB budget (the GAPS entry "The
   fetch's read cache on git/git"); this piece takes the budget's own idle share back, not the working set.
 
+## The hg leg at 343703bd7, three runs: the stream clone 1.60× stock at best, its count stage 55 % of its steps (goal 93 perf; main 01a20182's hg_scale round, 2026-11-27 19:18 to 20:29 PST; recorded with cut 2, A-937)
+
+The round main ran once piece 2 of the stream's cuts (the index rows a run a step, c5862b6a0) was in, before cut 2 (the
+kept rendered length, A-937) landed: what cut 2 is measured against.
+
+- **Build.** `cargo build --release --locked -p slates-cli --bin slates` at 343703bd7, binary sha1 157a34b36a5a.
+- **Command**, from the worktree root: `SERVERS="stock slates" SLATES=<that binary>
+  KEEP_LOGS=~/.local/state/main-01a20182/rounds/hg-stream/logs bash crates/cli/bench/hg_scale.sh hg
+  ~/.local/state/main-01a20182/data/hg-src ~/.local/state/main-01a20182/rounds/hg-stream/work 3 3600`: three runs,
+  stock then slates each run, over hg-src (Mercurial's own history: 57,036 changesets, 4,283 files, 73.8 MB), stock
+  Mercurial 7.2.4 (Homebrew) as `hg` and its `hg serve`. Run by `~/slates-work/main-ship/hg-stream-round.sh`.
+- **Machine and load.** adas-macbook-pro-2, 2026-11-27 19:18 to 20:29:07 PST, shared: load 12 to 49 with main's other
+  rounds beside it; run 1 overlapped a release build at nice 15. Loaded points: the counts are the stable signal, the
+  times moved two to three times with load.
+- **The record.** `~/.local/state/main-01a20182/rounds/hg-stream/run.log` (every step's line) and `summary.txt` (each
+  stream's counters moved, from the status files in `logs/`).
+
+**Seconds a step** (each run, and the best of three against stock's):
+
+| step | stock (best) | slates runs 1, 2, 3 | slates best | slates against stock |
+|---|---|---|---|---|
+| stream clone | 3.07 | 15.41, 4.92, 6.25 | 4.92 | 1.60× slower |
+| push (whole history) | 34.3 | | 67.9 | 1.98× slower |
+| clone | 13.9 | | 22.2 | 1.60× slower |
+| incremental push (one changeset after the big push) | 0.375 | 5.03, 4.77, 3.16 | 3.16 | 8.4× slower |
+| incremental pull | 0.303 | | 0.515 | 1.70× slower |
+| 18 concurrent clones | 184 | | 140 | 1.31× faster |
+| 18 concurrent pulls | 1.32 | | 1.48 | 1.12× slower |
+
+**The stream's counters** (`vcs_store.hg_stream_steps.*` and `hg_stream_reads.*`), identical in all three runs: 842,218
+steps, of them count 464,254 (55 %), index 238,557 and data 139,403; the content store's reads, count 541,331 and index
+524,131. Run 1's two clocks (hg's own transfer line, 11.6 s at 6.34 MB/s, against a 15.4 s wall) put about 3.8 s before
+the first byte, the count stage and the head.
+
+- **What it decided** (main's reading of 20:30): cut 2 (A-937) removes the count stage, so a stream's head is named
+  from what the index kept and its first byte comes with no walk; then the data stage a run a step (73.8 MB over 139,403
+  steps, 529 bytes a step, about 30 µs a step: bound by the per-step cost, not by bytes); and the index stage's 524,131
+  reads on this layout, against 0.37 a revision on piece 2's red, are owed an explanation first. After those, the
+  one-changeset push right after the big push (8.4×), logs first: the big push's background let-go or publication,
+  or a fixed cost a push.
+
+## A radix tree's labels and child lists as runs in its arena: insert, fork and remove 19-41 % faster, get no slower (A-920 arena unit 0; main 01a20182's A/B, 2026-11-28 01:46 to 01:58 PST)
+
+- **What.** `ptrie_bench` (`crates/merge/examples/ptrie_bench.rs`, warmed: `WARM_UP_MS` 50, `ROUNDS` 50, every round
+  printed) and `verdict_bench`, A = main 13330837e (no arena), B = agents/w-svn-arena-unit0 3becc31b7 (unit 0: every
+  node's label and child list a run of its arena's stores, a label of up to 15 bytes kept in its node; GAPS, "A-920
+  arena unit 0 BUILT"). Same bench file in both arms (checked by `cmp`).
+- **Machine, date, load, build.** This Mac (M-series, 18 cores, 128 GB), 2026-11-28 01:46:50-01:58 PST, load 23.26 /
+  25.50 / 27.51 at the runs' start (the fleet's agents running). Each arm release in a worktree and a target of its own:
+  A's ptrie_bench 8fbfbf5e0ea2, B's 983b770aee85.
+- **Command.** main 01a20182's `~/slates-work/main-ship/ptrie-ab2.sh` (`RUNS=6`): ptrie_bench ABAB × 6, verdict_bench
+  ABAB × 3. Record: `~/.local/state/main-01a20182/rounds/ptrie-ab-2/` (`summary.txt`, every run's output beside it).
+
+Medians, ns a key, A / B (B/A):
+
+| n | get | insert | fork + insert | remove |
+|---|---|---|---|---|
+| 9,000 | 51.9 / 49.1 (0.95) | 124.3 / 94.5 (0.76) | 156.6 / 96.8 (0.62) | 228.9 / 136.0 (0.59) |
+| 100,000 | 160.1 / 154.4 (0.96) | 173.9 / 141.2 (0.81) | 291.8 / 234.0 (0.80) | 373.1 / 245.6 (0.66) |
+
+What it says:
+- **Get no longer regresses.** With every label a run, get at 9,000 keys had been about 1.16 times A's (w-svn's
+  warmed table: 52.9 against 45.6 ns); the inline labels bring it to 0.95.
+- **Insert, fork and remove are 19-41 % faster**: a node's label and child list come from the arena's free lists, never
+  the allocator.
+- **verdict_bench is even within its spread:** the median of the shapes' B/A medians is 1.05 (0.61-1.74), each arm
+  spreading up to 2× on its own.
+
 ## Tip-to-Toe Meta-Scale Optimization & "Wreck It" Suite (Waves 7–10, FD Fix; 2026-11-24 to 2026-11-25)
 
 **Machine & toolchain:** `Mac17,6` (Apple M5 Max, 18 cores, 5 daemon shards, 128 GiB RAM, macOS 26.4.1), `rustc 1.98.1`,
@@ -20227,7 +20333,7 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
 
 ---
 
-## Multi-Shard Full Git/Hg Push & 1 GiB Single-Changeset Submit/Landing Slicing (A-936; 2026-11-25)
+## Multi-Shard Full Git/Hg Push & 1 GiB Single-Changeset Submit/Landing Slicing (A-940; 2026-11-25)
 
 **Hardware & environment:** Apple M5 Max, 18 cores, 128 GiB RAM, macOS arm64, Rust 1.98.1 (`--release`), stock `git 2.56.1`,
 `hg 7.2.4`, `svn 1.15.0`. Host `vm.loadavg` during measurements: `25–53` (interleaved head-to-head against baseline
@@ -20240,7 +20346,7 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
   - **Stock `git push` (local):** `11.014s`, `10.195s`, **`9.839s`** (best-of-3: **`9.839s`**).
   - **Baseline (`8dc22f950`, single-shard):** **`41.962s`** (568.5 MiB), `42.698s` (568.6 MiB), `42.982s` (828.7 MiB)
     (best-of-3: **`41.962s`**, `4.26×` stock).
-  - **Multi-shard (`A-936`):** **`17.487s`** (1,418.7 MiB, `scatter=276`), `18.273s` (1,382.1 MiB, `scatter=276`),
+  - **Multi-shard (`A-940`):** **`17.487s`** (1,418.7 MiB, `scatter=276`), `18.273s` (1,382.1 MiB, `scatter=276`),
     `18.191s` (1,479.7 MiB, `scatter=268`) — best-of-3: **`17.487s`** (**`2.40×` faster** than baseline, `-58.3%`;
     `1.78×` local stock over HTTP).
 - **Hg full push** (`hg-src`, 57,036 changesets, `--force --new-branch`; stock = local `hg init`, slates = loopback HTTP
@@ -20248,7 +20354,7 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
   - **Stock `hg push` (local):** **`10.251s`**, `13.882s`, `14.545s` (best-of-3: **`10.251s`**).
   - **Baseline (`8dc22f950`, single-shard):** **`48.600s`** (413.1 MiB), `50.878s` (387.9 MiB), `50.141s` (409.6 MiB)
     (best-of-3: **`48.600s`**, `4.74×` stock).
-  - **Multi-shard (`A-936`):** `19.808s` (444.2 MiB, `scatter=5,874`), **`18.051s`** (506.5 MiB, `scatter=5,957`),
+  - **Multi-shard (`A-940`):** `19.808s` (444.2 MiB, `scatter=5,874`), **`18.051s`** (506.5 MiB, `scatter=5,957`),
     `18.360s` (519.5 MiB, `scatter=5,850`) — best-of-3: **`18.051s`** (**`2.69×` faster** than baseline, `-62.9%`;
     `1.76×` local stock over HTTP).
 
@@ -20272,7 +20378,7 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
   - 1 GiB (`16,384 × 64 KiB`): **0 watchdog kills** (`23.88s`), `presenting +18.25 MiB` (~1.1 KiB/file inode + plan
     entry overhead; down **105×** from `+2,006 MiB` prior to cooperative `CheckpointEncoder`), `landing +0 B`.
 
-### 3. Compliance Matrices & Static Gates (`A-936`, 2026-11-25)
+### 3. Compliance Matrices & Static Gates (`A-940`, 2026-11-25)
 
 - **VCS Interop Compliance Matrices (`slates-multishard`):** **117 / 117 PASS** (`git-matrix.sh` 27/27 peak RSS 125 MiB;
   `hg-matrix.sh PUSH_REV=1.5` 24/24 peak RSS 205 MiB; `svn-matrix.sh ROUTE=svn` 33/33 peak RSS 1,202 MiB;

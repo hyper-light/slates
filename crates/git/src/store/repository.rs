@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::mem::size_of;
 
 use slates_vcs::{ContentId, ContentRefused, ContentStore, Index, IndexRefused};
@@ -230,6 +230,13 @@ pub struct StoreCounters {
   /// Pushes a commit staged again whole, their stage overtaken by a landing since (A-722 part 4e: a push's judge
   /// stages it again a turn at a time before its append, [`Repository::needs_stage`], so a commit meets none).
   pub restaged: u64,
+  /// Chain records and head-map entries the commits read to make and charge their versions (P2, CLAUDE.md §3 bounded
+  /// work): each commit's own moves' worth, whatever the repository's other greens and their histories hold.
+  pub commit_walked: u64,
+  /// Positions mapped to the move that brought them (the landing map's runs, [`Repository::bringer_of`]): by a commit's
+  /// step only for one move's landing, whose one run maps them all at once; a landing of several moves is mapped a
+  /// position a unit by [`Repository::settle_landings_turn`]'s turns, never in its step (P2 piece 2).
+  pub landing_mapped: u64,
 }
 
 /// The entry a path names in a version's tree.
@@ -327,17 +334,6 @@ struct Chain {
 }
 
 impl Chain {
-  /// How many of its versions hold no value of their own ([`Repository::unvalued`]).
-  fn unvalued(&self) -> u64 {
-    to_u64(
-      self
-        .versions
-        .iter()
-        .filter(|version| version.value.is_none())
-        .count(),
-    )
-  }
-
   fn head(&self) -> Option<u64> {
     self.versions.last().and_then(|version| version.head)
   }
@@ -376,6 +372,76 @@ impl Chain {
       .chain(self.base.as_ref().map(|base| &base.parts))
       .flat_map(|fragments| [&fragments.objects, &fragments.blobs])
   }
+}
+
+/// A point after a commit's plan where it may be refused ([`Repository::commit`]): its versions' values put, its
+/// records charged, its landing map charged, its stage adopted (refused as stale, `Repository::adopted`). Named so the
+/// store's oracle refuses a commit at each and holds the store to what it was (P2, main 01a20182's condition of
+/// 2026-11-27 19:22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CommitPoint {
+  /// The versions' values put ([`put_values`]).
+  Values,
+  /// The records' difference charged: the versions, the head map's entries and the maps' bound.
+  Records,
+  /// The landing map's runs charged.
+  Landings,
+  /// The stage's fork adopted into the index: refused only by the test's hook, since a current fork's adoption charges
+  /// nothing a budget could refuse ([`Repository::adopted`]).
+  #[cfg(test)]
+  Adopt,
+}
+
+impl CommitPoint {
+  /// Every point, in the commit's order.
+  #[cfg(test)]
+  pub(crate) const ALL: [CommitPoint; 4] = [
+    CommitPoint::Values,
+    CommitPoint::Records,
+    CommitPoint::Landings,
+    CommitPoint::Adopt,
+  ];
+}
+
+// The tests' switch, kept on the thread that runs the commit.
+#[cfg(test)]
+thread_local! {
+  /// The point a test asks the next commits to be refused at ([`at_point`]); none: no commit is.
+  pub(crate) static REFUSE_COMMIT_AT: Cell<Option<CommitPoint>> = const { Cell::new(None) };
+  /// The points a commit was refused at since the test last took them, so a test that asks knows each refusal happened.
+  pub(crate) static COMMIT_REFUSED_AT: RefCell<BTreeSet<CommitPoint>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// A commit's `step` at `point`, as it is; in a test that asks to refuse there ([`REFUSE_COMMIT_AT`]), with the
+/// store's budget held to what it holds for the step, so whatever the step charges is refused as a full store refuses
+/// it.
+#[cfg(test)]
+fn at_point<T, E>(
+  store: &mut ContentStore,
+  point: CommitPoint,
+  step: impl FnOnce(&mut ContentStore) -> Result<T, E>,
+) -> Result<T, E> {
+  if REFUSE_COMMIT_AT.with(Cell::get) != Some(point) {
+    return step(store);
+  }
+  let budget = store.budget();
+  store.set_budget(store.used());
+  let answer = step(store);
+  store.set_budget(budget);
+  if answer.is_err() {
+    COMMIT_REFUSED_AT.with(|refused| refused.borrow_mut().insert(point));
+  }
+  answer
+}
+
+/// A commit's `step` at `point`, as it is (the tests' twin refuses there on asking).
+#[cfg(not(test))]
+fn at_point<T, E>(
+  store: &mut ContentStore,
+  _point: CommitPoint,
+  step: impl FnOnce(&mut ContentStore) -> Result<T, E>,
+) -> Result<T, E> {
+  step(store)
 }
 
 /// `count` records of `each` bytes.
@@ -558,6 +624,29 @@ pub struct RepositoryHeld {
   pub charged: u64,
 }
 
+/// A repository's records a commit changes, and the bytes its store holds ([`Repository::commit_state`]).
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct CommitState {
+  next_position: u64,
+  chains: BTreeMap<u64, Chain>,
+  unvalued: u64,
+  heads: HeadMap,
+  peeled: BTreeMap<u64, (u64, usize)>,
+  holders: BTreeMap<u64, BTreeMap<u64, usize>>,
+  holder_entries: usize,
+  charged: u64,
+  chains_charged: u64,
+  head_entries: usize,
+  largest_pack: u64,
+  landings: BTreeMap<u64, Landed>,
+  landings_charged: u64,
+  unsettled: VecDeque<u64>,
+  kinds: BTreeMap<u64, (u64, Kind)>,
+  packs: BTreeMap<ContentId, u64>,
+  used: u64,
+}
+
 /// A git repository's store (module docs).
 #[derive(Debug)]
 pub struct Repository {
@@ -584,6 +673,11 @@ pub struct Repository {
   holder_entries: usize,
   /// What the chains, the head map, the peeled map and the holders' map charge the store.
   charged: u64,
+  /// The chains' footprints summed ([`Chain::footprint`]), kept as each changes, so a commit or a recharge charges by
+  /// the changed chain's difference and never sums every chain again (P2).
+  chains_charged: u64,
+  /// The entries the head map holds, green by green, kept as each head moves.
+  head_entries: usize,
   /// The version that brought each position, as runs: each run's first position to its end (exclusive), the green and
   /// that green's version (A-722: kept beside the rows, which no longer carry it, so a push can write its rows before it
   /// lands).
@@ -607,6 +701,9 @@ pub struct Repository {
   /// While a reader with a slot of its own reads ([`Repository::reading_quietly`]): the first let-go its reads met,
   /// kept here and never on [`Repository::waiting`]'s shared slot. None outside such a read.
   quiet: Cell<Option<Option<packed::Waited>>>,
+  /// The longest of its packs (`packs`' greatest length), kept as each lands: what its read-lately budget follows, read
+  /// with no walk over the packs, one a landing (P2).
+  largest_pack: u64,
   /// The longest object its packs hold: what a read from them is held to (§4.9: every size a stored entry's header
   /// names, and its chain's, checked against it before a buffer grows to it; a read allocates nothing in the store, so
   /// the store's lent room is no bound for it).
@@ -615,9 +712,14 @@ pub struct Repository {
   /// objects positions by type, then id, so each type's are one run). A position's type is read here, with no row read
   /// (`kind_at`; A-722 part 3's partial clone read two rows an object for it). A run a type each landing brought.
   kinds: BTreeMap<u64, (u64, Kind)>,
-  landings: BTreeMap<u64, (u64, u64, u64)>,
+  landings: BTreeMap<u64, Landed>,
   /// What the landing map charges the store.
   landings_charged: u64,
+  /// The first positions of the landings of several moves still to be mapped by position, oldest first
+  /// ([`Repository::settle_landings_turn`]).
+  unsettled: VecDeque<u64>,
+  /// The oldest of them's mapping, under way.
+  settling: Option<Settling>,
   counters: Cell<StoreCounters>,
   window: Window,
   levels: RefCell<Levels>,
@@ -660,6 +762,9 @@ impl Repository {
       holders: BTreeMap::new(),
       holder_entries: 0,
       charged: 0,
+      chains_charged: 0,
+      head_entries: 0,
+      largest_pack: 0,
       landings: BTreeMap::new(),
       kinds: BTreeMap::new(),
       packs: BTreeMap::new(),
@@ -671,6 +776,8 @@ impl Repository {
       quiet: Cell::new(None),
       largest: 0,
       landings_charged: 0,
+      unsettled: VecDeque::new(),
+      settling: None,
       counters: Cell::new(StoreCounters::default()),
       window: Window::default(),
       levels: RefCell::new(Levels::default()),
@@ -689,8 +796,8 @@ impl Repository {
   /// The green and that green's version that brought the object at `position` (A-722: the landing map's, the rows no
   /// longer carry it); `None` for a position no landing gave.
   pub fn bringer_of(&self, position: u64) -> Option<(u64, u64)> {
-    let (_, (end, green, version)) = self.landings.range(..=position).next_back()?;
-    (position < *end).then_some((*green, *version))
+    let (base, landed) = self.landings.range(..=position).next_back()?;
+    landed.bringer((*base, position))
   }
 
   /// git's naming in the repository's format.
@@ -987,6 +1094,47 @@ impl Repository {
           .then_some(Cow::Owned(out))
           .ok_or(None)
       }
+    }
+  }
+
+  /// Holds what the repository charged its store to the whole recomputation over every chain, the head map, the peeled
+  /// map and the holders' map (P2's oracle: a commit charges by difference).
+  #[cfg(test)]
+  pub(crate) fn assert_charged_whole(&self) {
+    let (chains, entries) = charged_whole(&self.chains, &self.heads);
+    assert_eq!(
+      (self.chains_charged, self.head_entries),
+      (chains, entries),
+      "the chains' charge and the head map's entries kept against the whole recomputation"
+    );
+    let whole = charge_of(chains, (entries, self.peeled.len(), self.holder_entries));
+    assert_eq!(
+      self.charged, whole,
+      "the charge kept against the whole recomputation"
+    );
+  }
+
+  /// What a refused commit leaves as it was (P2's oracle): every record a commit changes, and what the store holds.
+  #[cfg(test)]
+  pub(crate) fn commit_state(&self, store: &ContentStore) -> CommitState {
+    CommitState {
+      next_position: self.next_position,
+      chains: self.chains.clone(),
+      unvalued: self.unvalued,
+      heads: self.heads.clone(),
+      peeled: self.peeled.clone(),
+      holders: self.holders.clone(),
+      holder_entries: self.holder_entries,
+      charged: self.charged,
+      chains_charged: self.chains_charged,
+      head_entries: self.head_entries,
+      largest_pack: self.largest_pack,
+      landings: self.landings.clone(),
+      landings_charged: self.landings_charged,
+      unsettled: self.unsettled.clone(),
+      kinds: self.kinds.clone(),
+      packs: self.packs.clone(),
+      used: store.used(),
     }
   }
 
@@ -1875,102 +2023,201 @@ impl Repository {
     } else {
       base.saturating_add(given)
     };
-    let landed = self.landed_runs(moves, first, (base, &positions));
-    let (planned, heads) = self.plan(store, moves, (base, &positions))?;
-    let before = store.used();
-    let values = put_values(store, &planned)?;
-    let put: Vec<ContentId> = values.iter().flatten().copied().collect();
-    let added = store.used().saturating_sub(before);
-    let chains = self.chains_with(planned, &values);
-    // Each move notes at most one commit more in the peeled map and one green more in the holders' map: charged at
-    // that bound, the next charge exact.
-    let peeled = self.peeled.len().saturating_add(moves.len());
-    let holders = self.holder_entries.saturating_add(moves.len());
-    let total = footprint(&self.chains, &chains, (&heads, peeled, holders));
-    let more = total.saturating_sub(self.charged);
-    if let Err(refused) = store.charge(more) {
-      give_back(store, &put)?;
-      return Err(refused.into());
-    }
-    let landing_cost = bytes(landed.len().saturating_add(kinds.len()), LANDING_BYTES);
-    if let Err(refused) = store.charge(landing_cost) {
-      store.discharge(more)?;
-      give_back(store, &put)?;
-      return Err(refused.into());
-    }
+    // Refused before its adoption, the stage's fork is given back with whatever else the commit took, so a refused
+    // commit leaves the store as it was (P2's oracle: it was dropped holding its tables, 598 bytes a refusal).
+    let prepared = match self.prepared(store, moves, (base, &positions, kinds.len())) {
+      Ok(prepared) => prepared,
+      Err(refused) => {
+        let _ = fork.release(store);
+        return Err(refused);
+      }
+    };
+    let Prepared {
+      landed,
+      planned,
+      values,
+      entries,
+      charge,
+    } = prepared;
     // A stage that gives no position writes no row: its fork is given back, never adopted.
     let inserted = if positions.is_empty() {
       fork.release(store).map_err(StoreRefused::from)
     } else {
-      self
-        .index
-        .adopt(store, fork)
-        .map_err(|refused| match refused {
-          slates_vcs::AdoptRefused::Refused(refused, fork) => {
-            let _ = fork.release(store);
-            StoreRefused::from(refused)
-          }
-          slates_vcs::AdoptRefused::Stale(fork) | slates_vcs::AdoptRefused::NotAFork(fork) => {
-            let _ = fork.release(store);
-            StoreRefused::Moved { green: first.green }
-          }
-        })
+      self.adopted(store, fork).map_err(|refused| match refused {
+        slates_vcs::AdoptRefused::Refused(refused, fork) => {
+          let _ = fork.release(store);
+          StoreRefused::from(refused)
+        }
+        slates_vcs::AdoptRefused::Stale(fork) | slates_vcs::AdoptRefused::NotAFork(fork) => {
+          let _ = fork.release(store);
+          StoreRefused::Moved { green: first.green }
+        }
+      })
     };
     if let Err(refused) = inserted {
-      store.discharge(more.saturating_add(landing_cost))?;
-      give_back(store, &put)?;
+      store.discharge(charge.records.saturating_add(charge.landings))?;
+      give_back(store, &values.iter().flatten().copied().collect::<Vec<_>>())?;
       return Err(refused);
     }
-    self.landings.extend(landed);
+    // Nothing of the repository changed before this point; nothing refuses after it but a discharge or a release past
+    // what was held, which no commit's own charge and holds can be.
+    if let Some(landed) = landed {
+      if matches!(landed, Landed::Moves(_)) {
+        self.unsettled.push_back(base);
+      }
+      self.landings.insert(base, landed);
+    }
     self.record_push_packs(push, positions.len());
     self.kinds.extend(
       kinds
         .into_iter()
         .map(|(start, end, kind)| (start, (end, kind))),
     );
-    self.landings_charged = self.landings_charged.saturating_add(landing_cost);
-    store.discharge(self.charged.saturating_sub(total))?;
-    self.charged = total;
-    self.count(|counters| counters.value_bytes = counters.value_bytes.saturating_add(added));
-    let versions = self.install_versions(store, moves, chains, (heads, next));
+    self.landings_charged = self.landings_charged.saturating_add(charge.landings);
+    self
+      .count(|counters| counters.value_bytes = counters.value_bytes.saturating_add(charge.values));
+    let versions = self.install_versions(store, moves, (planned, &values), (entries, next));
+    // Charged at the peeled and holders' maps' bound, now trued up to what they hold, so the charge is always the whole
+    // recomputation's.
+    let exact = self.charge_now();
+    store.discharge(
+      self
+        .charged
+        .saturating_add(charge.records)
+        .saturating_sub(exact),
+    )?;
+    self.charged = exact;
     self.count(|counters| counters.positions = counters.positions.saturating_add(given));
     self.depth.seen(push.deepest());
+    // The positions the stage gave, one entry an object, are given up with the push's maps, freed after the step (P2
+    // piece 3, `Shedding`).
+    push.shed_positions(positions);
     push.release_holds(store)?;
     // The push's objects read lately go with it, their charge given back (A-861).
     push.release_recent(store);
     Ok(versions)
   }
 
-  /// The versions `commit` makes, put in place once everything is charged and the stage adopted: `chains` (each moved
-  /// green's chain with its new version) installed, the versions with no value counted (`unvalued`), the head map and
-  /// the next position taken, each version's commit noted for a later create's search back (A-850) and its holders, and
-  /// each version committed with its value noted known. The versions made, one for each move, in order.
+  /// Adopts the stage's `fork` into the index ([`Index::adopt`]). In a test that asks to refuse a commit at its
+  /// adoption (the test-only `REFUSE_COMMIT_AT`) it is refused as a stale fork is, since a current fork's adoption
+  /// seals no tail and charges nothing a budget could refuse, and the commit's give-back after it must still be
+  /// exercised.
+  fn adopted(
+    &mut self,
+    store: &mut ContentStore,
+    fork: Index,
+  ) -> Result<(), slates_vcs::AdoptRefused> {
+    #[cfg(test)]
+    if REFUSE_COMMIT_AT.with(Cell::get) == Some(CommitPoint::Adopt) {
+      COMMIT_REFUSED_AT.with(|refused| refused.borrow_mut().insert(CommitPoint::Adopt));
+      return Err(slates_vcs::AdoptRefused::Stale(Box::new(fork)));
+    }
+    self.index.adopt(store, fork)
+  }
+
+  /// What `commit` makes before its stage is adopted, changing nothing of the repository: each move's planned version
+  /// ([`Repository::plan`]), their values put, the landing map's entry for the stage's `positions` from `base`
+  /// ([`Repository::landed`]), the head map's entries once moved, and the records' and the landing
+  /// map's charges taken. Each move adds one version record to its chain (a new version keeps no fragment) and notes at
+  /// most one commit more in the peeled map and one green more in the holders' map, so the records are charged by that
+  /// difference at that bound, never by summing every chain again (P2: 22,021 chain records and head entries read for
+  /// one move over 1,000 greens of 20 versions each); the commit trues the bound up once they are noted. Refused at any
+  /// step, everything it took is given back.
+  fn prepared(
+    &self,
+    store: &mut ContentStore,
+    moves: &[Move],
+    (base, positions, kinds): (u64, &BTreeMap<ObjectId, u64>, usize),
+  ) -> Result<Prepared, StoreRefused> {
+    let (mut planned, entries) = self.plan(store, moves, (base, positions))?;
+    let before = store.used();
+    let values = at_point(store, CommitPoint::Values, |store| {
+      put_values(store, &planned)
+    })?;
+    let landed = match self.landed(store, moves, &mut planned, (base, positions)) {
+      Ok(landed) => landed,
+      Err(refused) => {
+        give_back(store, &values.iter().flatten().copied().collect::<Vec<_>>())?;
+        return Err(refused);
+      }
+    };
+    let put: Vec<ContentId> = values.iter().flatten().copied().collect();
+    let added = store.used().saturating_sub(before);
+    let chains = self
+      .chains_charged
+      .saturating_add(bytes(moves.len(), VERSION_BYTES));
+    let peeled = self.peeled.len().saturating_add(moves.len());
+    let holders = self.holder_entries.saturating_add(moves.len());
+    let total = charge_of(chains, (entries, peeled, holders));
+    let records = total.saturating_sub(self.charged);
+    if let Err(refused) = at_point(store, CommitPoint::Records, |store| store.charge(records)) {
+      give_back(store, &put)?;
+      return Err(refused.into());
+    }
+    let landings = landed
+      .as_ref()
+      .map_or(0, Landed::cost)
+      .saturating_add(bytes(kinds, LANDING_BYTES));
+    if let Err(refused) = at_point(store, CommitPoint::Landings, |store| store.charge(landings)) {
+      store.discharge(records)?;
+      give_back(store, &put)?;
+      return Err(refused.into());
+    }
+    Ok(Prepared {
+      landed,
+      planned,
+      values,
+      entries,
+      charge: Charge {
+        records,
+        landings,
+        values: added,
+      },
+    })
+  }
+
+  /// What the chains, the head map, the peeled map and the holders' map charge as they stand: the chains' kept sum
+  /// (`chains_charged`) and the maps' entries.
+  fn charge_now(&self) -> u64 {
+    charge_of(
+      self.chains_charged,
+      (self.head_entries, self.peeled.len(), self.holder_entries),
+    )
+  }
+
+  /// The versions `commit` makes, put in place once everything is charged and the stage adopted: each move's planned
+  /// version pushed onto its green's chain in place with its value (`values`, in order), the versions with no value
+  /// counted (`unvalued`), each green's head moved in the head map in place, the chains' charge and the map's
+  /// `entries` (`plan`'s count) taken, the next position taken, each version's commit noted for a later create's search
+  /// back (A-850) and its holders, and each version committed with its value noted known. The versions made, one for
+  /// each move, in order. It reads each moved green's chain and head entries alone (P2: it cloned each moved chain and
+  /// took a copy of the whole head map before).
   fn install_versions(
     &mut self,
     store: &ContentStore,
     moves: &[Move],
-    chains: BTreeMap<u64, Chain>,
-    (heads, next): (HeadMap, u64),
+    (planned, values): (Vec<Planned>, &[Option<ContentId>]),
+    (entries, next): (usize, u64),
   ) -> Vec<u64> {
-    let versions: Vec<u64> = moves
-      .iter()
-      .map(|movement| {
-        chains.get(&movement.green).map_or(0, |chain| {
-          u64::try_from(chain.versions.len())
-            .unwrap_or(u64::MAX)
-            .saturating_sub(1)
-        })
-      })
-      .collect();
-    for (green, chain) in &chains {
-      let was = self.chains.get(green).map_or(0, Chain::unvalued);
-      self.unvalued = self
-        .unvalued
-        .saturating_sub(was)
-        .saturating_add(chain.unvalued());
+    let mut versions = Vec::with_capacity(planned.len());
+    for (planned, value) in planned.into_iter().zip(values) {
+      let chain = self.chains.entry(planned.green).or_default();
+      chain.versions.push(Version {
+        head: planned.head,
+        value: *value,
+        fragments: None,
+        followed: planned.followed,
+      });
+      versions.push(to_u64(chain.versions.len()).saturating_sub(1));
+      if value.is_none() {
+        self.unvalued = self.unvalued.saturating_add(1);
+      }
+      move_head(&mut self.heads, planned.green, planned.from, planned.head);
     }
-    self.chains.extend(chains);
-    self.heads = heads;
+    self.chains_charged = self
+      .chains_charged
+      .saturating_add(bytes(versions.len(), VERSION_BYTES));
+    self.head_entries = entries;
     self.next_position = next;
     // A-850: each version's commit, the first version noted under it, for a later create's search back.
     for (movement, version) in moves.iter().zip(&versions) {
@@ -2004,8 +2251,7 @@ impl Repository {
 
   /// Derived: the repository's delta-base scratch budget (largest stored pack length, R3).
   fn largest_pack_budget(&self) -> usize {
-    let largest = self.packs.values().copied().max().unwrap_or(0);
-    usize::try_from(largest).unwrap_or(usize::MAX)
+    usize::try_from(self.largest_pack).unwrap_or(usize::MAX)
   }
 
   /// Records the pack a committed push brought (adjusting the recent delta-base budget) and notes
@@ -2017,6 +2263,7 @@ impl Repository {
     if let Some((pack, len)) = push.stored_pack() {
       self.packs.insert(pack, len);
       self.largest = self.largest.max(push.largest());
+      self.largest_pack = self.largest_pack.max(len);
       let budget = self.largest_pack_budget();
       self.reading.get_mut().recent().set_budget(budget);
     } else {
@@ -2143,70 +2390,160 @@ impl Repository {
     Ok(None)
   }
 
-  /// The landing map's runs for a commit's fresh objects (`Repository::landings`): each object's position, given from
-  /// `base` on, with the green and version that brought it (the first move whose walk met it, else `first`'s),
-  /// consecutive positions of one pair joined into one run. The positions a stage gives run from its base with no gap,
-  /// so each object's pair is kept by position: one slot an object, no map and no sort.
-  fn landed_runs(
+  /// The landing map's entry for a commit's fresh objects, the stage's `positions` from `base` ([`Landed`]): none where
+  /// the stage gives none; for one move, one run of them all; for several, each move's brought set taken from its plan
+  /// (its value put, nothing reads the set after) in the moves' order, a position none of them holds going to the
+  /// first move, as A-722's map gives it, to be mapped by position later, a slice a turn
+  /// ([`Repository::settle_landings_turn`]). The step walks no position: it walked every position the stage gave,
+  /// and each move's brought set (P2 piece 2: 599 for a push of 599 commits moving two greens). A move with no sets
+  /// planned (a create, a rewrite, one whose sets are unknown) has its walk's members taken as positions.
+  fn landed(
     &self,
+    store: &ContentStore,
     moves: &[Move],
-    first: &Move,
+    planned: &mut [Planned],
     (base, positions): (u64, &BTreeMap<ObjectId, u64>),
-  ) -> Vec<(u64, (u64, u64, u64))> {
-    let version_of = |green: u64| {
-      self.chains.get(&green).map_or(0, |chain| {
-        u64::try_from(chain.versions.len()).unwrap_or(u64::MAX)
-      })
+  ) -> Result<Option<Landed>, StoreRefused> {
+    let given = to_u64(positions.len());
+    let Some(first) = moves.first().filter(|_| given > 0) else {
+      return Ok(None);
     };
-    let otherwise = (first.green, version_of(first.green));
-    // One move brings every fresh object or leaves it to the first move, itself: one run.
+    let end = base.saturating_add(given);
+    let pair = |green: u64| {
+      let version = self
+        .chains
+        .get(&green)
+        .map_or(0, |chain| to_u64(chain.versions.len()));
+      (green, version)
+    };
     if moves.len() == 1 {
-      let given = u64::try_from(positions.len()).unwrap_or(u64::MAX);
-      return (given > 0)
-        .then(|| (base, (base.saturating_add(given), otherwise.0, otherwise.1)))
-        .into_iter()
-        .collect();
+      let (green, version) = pair(first.green);
+      return Ok(Some(Landed::Runs(vec![(base, end, green, version)])));
     }
-    let mut by: Vec<Option<(u64, u64)>> = vec![None; positions.len()];
-    let mut give = |position: u64, pair: (u64, u64)| {
-      let slot = usize::try_from(position.saturating_sub(base))
-        .ok()
-        .filter(|_| position >= base)
-        .and_then(|at| by.get_mut(at));
-      if let Some(slot @ None) = slot {
-        *slot = Some(pair);
+    let mut brought = Vec::with_capacity(moves.len());
+    for (movement, plan) in moves.iter().zip(planned.iter_mut()) {
+      let set = match plan.sets.take() {
+        Some(sets) => sets.brought,
+        None => self.members_positions(store, &movement.brought, (base, positions))?,
+      };
+      brought.push((pair(movement.green), set));
+    }
+    Ok(Some(Landed::Moves(Box::new(LandedMoves {
+      end,
+      brought,
+      otherwise: pair(first.green),
+    }))))
+  }
+
+  /// Whether a landing of several moves still awaits its map by position ([`Repository::settle_landings_turn`]).
+  pub fn landings_unsettled(&self) -> bool {
+    !self.unsettled.is_empty()
+  }
+
+  /// Derived: the most the oldest unsettled landing's runs could charge the store once mapped
+  /// ([`Repository::settle_landings_turn`]): a run's record a position it gave, at most. None with none unsettled.
+  pub fn settle_room(&self) -> u64 {
+    self
+      .unsettled
+      .front()
+      .and_then(|base| match self.landings.get(base) {
+        Some(Landed::Moves(moves)) => {
+          let given = usize::try_from(moves.end.saturating_sub(*base)).unwrap_or(usize::MAX);
+          Some(bytes(given, LANDING_BYTES))
+        }
+        _ => None,
+      })
+      .unwrap_or(0)
+  }
+
+  /// One turn of mapping the landings of several moves by position, oldest first (P2 piece 2): a position a unit, its
+  /// bringer the first of its landing's moves whose brought set holds it, joined into runs, until the quantum is spent,
+  /// a unit at least; a landing mapped whole has its runs put in place of its moves' sets and the store's charge moved
+  /// by the difference. Whether none is left. Refused only by the store's charge for a landing's runs, which leaves it
+  /// unsettled, answered by its moves' sets meanwhile, for a later turn.
+  pub fn settle_landings_turn(
+    &mut self,
+    store: &mut ContentStore,
+    quantum: Quantum<'_>,
+  ) -> Result<bool, StoreRefused> {
+    let deadline = quantum.clock.now_ns().saturating_add(quantum.ns);
+    let mut mapped = 0_u64;
+    let settled = loop {
+      match self.settle_unit(store) {
+        Ok(SettleUnit::Done) => break Ok(true),
+        Ok(SettleUnit::Mapped) => mapped = mapped.saturating_add(1),
+        Ok(SettleUnit::Settled) => {}
+        Err(refused) => break Err(refused),
+      }
+      // A quantum spent on the last unit answers done where none is left, so its task ends this turn, never one later.
+      if quantum.clock.now_ns() >= deadline {
+        break Ok(self.unsettled.is_empty());
       }
     };
-    for movement in moves {
-      let pair = (movement.green, version_of(movement.green));
-      match &movement.brought.staged {
-        Some(staged) if staged.stage == (base, positions.len()) => {
-          staged
-            .positions
-            .iter()
-            .for_each(|position| give(position, pair));
-        }
-        _ => movement
-          .brought
-          .new
-          .iter()
-          .filter_map(|id| positions.get(id))
-          .for_each(|position| give(*position, pair)),
-      }
+    self.count(|counters| counters.landing_mapped = counters.landing_mapped.saturating_add(mapped));
+    settled
+  }
+
+  /// One unit of [`Repository::settle_landings_turn`]: the oldest unsettled landing's next position mapped, or, mapped
+  /// whole, its runs put in its moves' place ([`Repository::settled_runs`]).
+  fn settle_unit(&mut self, store: &mut ContentStore) -> Result<SettleUnit, StoreRefused> {
+    let Some(base) = self.unsettled.front().copied() else {
+      return Ok(SettleUnit::Done);
+    };
+    let Some(Landed::Moves(moves)) = self.landings.get(&base) else {
+      self.unsettled.pop_front();
+      self.settling = None;
+      return Ok(SettleUnit::Settled);
+    };
+    let settling = match &mut self.settling {
+      Some(settling) if settling.base == base => settling,
+      other => other.insert(Settling {
+        base,
+        next: base,
+        runs: Vec::new(),
+      }),
+    };
+    if settling.next < moves.end {
+      let position = settling.next;
+      settling.map(position, moves.bringer(position));
+      return Ok(SettleUnit::Mapped);
     }
-    let mut runs: Vec<(u64, (u64, u64, u64))> = Vec::new();
-    for (position, pair) in (base..).zip(by) {
-      let (green, version) = pair.unwrap_or(otherwise);
-      match runs.last_mut() {
-        Some((_, (end, run_green, run_version)))
-          if *end == position && (*run_green, *run_version) == (green, version) =>
-        {
-          *end = position.saturating_add(1);
-        }
-        _ => runs.push((position, (position.saturating_add(1), green, version))),
+    self.settled_runs(store, base)?;
+    Ok(SettleUnit::Settled)
+  }
+
+  /// Puts the runs mapped for the landing at `base` in place of its moves' sets, the store's charge moved from the
+  /// sets' bytes to the runs'. Refused that charge, the runs are kept for a later turn and nothing changed.
+  fn settled_runs(&mut self, store: &mut ContentStore, base: u64) -> Result<(), StoreRefused> {
+    let was = match self.landings.get(&base) {
+      Some(Landed::Moves(moves)) => moves.cost(),
+      _ => 0,
+    };
+    let runs = self
+      .settling
+      .as_mut()
+      .map(|settling| core::mem::take(&mut settling.runs))
+      .unwrap_or_default();
+    let now = bytes(runs.len(), LANDING_BYTES);
+    let moved = if now > was {
+      store.charge(now.saturating_sub(was))
+    } else {
+      store.discharge(was.saturating_sub(now))
+    };
+    if let Err(refused) = moved {
+      if let Some(settling) = self.settling.as_mut() {
+        settling.runs = runs;
       }
+      return Err(refused.into());
     }
-    runs
+    self.landings_charged = self
+      .landings_charged
+      .saturating_sub(was)
+      .saturating_add(now);
+    self.landings.insert(base, Landed::Runs(runs));
+    self.unsettled.pop_front();
+    self.settling = None;
+    Ok(())
   }
 
   /// The position of `id`: given now, or its row's.
@@ -2254,15 +2591,19 @@ impl Repository {
     }))
   }
 
-  /// The versions the moves make, their sets computed and their values not yet put, and the head map after them.
+  /// Each move's version as `commit` will make it, read from the repository as it stands and changing nothing: its
+  /// reached set grown by what it brought where its green's sets are known (A-647 part 3), and its head's position;
+  /// and the head map's entries once every move is made ([`Repository::entries_moved`]). It reads each moved green's
+  /// newest version and its two head entries (counted in `commit_walked`), never the whole map: it took a copy of the
+  /// map before (P2).
   fn plan(
     &self,
     store: &ContentStore,
     moves: &[Move],
     (base, positions): (u64, &BTreeMap<ObjectId, u64>),
-  ) -> Result<(Vec<Planned>, HeadMap), StoreRefused> {
+  ) -> Result<(Vec<Planned>, usize), StoreRefused> {
     let mut planned = Vec::with_capacity(moves.len());
-    let mut heads = self.heads.clone();
+    let mut entries = self.head_entries;
     for movement in moves {
       // A fast-forward over sets known when it was admitted grows them now; one whose green's sets went unknown since (a
       // memo let go) is left for its first reader, as one admitted so; a create, a rewrite and a fast-forward over sets
@@ -2284,36 +2625,44 @@ impl Repository {
         .to
         .map(|to| self.position_of(store, positions, &to))
         .transpose()?;
-      move_head(&mut heads, movement.green, movement.from, head);
+      entries = self.entries_moved(entries, movement.green, (movement.from, head));
       planned.push(Planned {
         green: movement.green,
+        from: movement.from,
         head,
         followed: followed(&movement.reach),
         sets,
       });
     }
-    Ok((planned, heads))
+    self.count(|counters| {
+      counters.commit_walked = counters
+        .commit_walked
+        .saturating_add(to_u64(moves.len().saturating_mul(RECORDS_A_MOVE)));
+    });
+    Ok((planned, entries))
   }
 
-  /// The chains the planned versions make, on copies: each version with its value, `values`' in order (none for one left
-  /// for its first reader).
-  fn chains_with(
+  /// The head map's entries once `green` moves from the head at `from` to the one at `to` ([`move_head`]), from
+  /// `entries`: its entry under its old head taken out, and one under its new head put in unless the map holds it
+  /// there after the move out. A commit moves each green once (`check_moves`), so each move's change is its own.
+  fn entries_moved(
     &self,
-    planned: Vec<Planned>,
-    values: &[Option<ContentId>],
-  ) -> BTreeMap<u64, Chain> {
-    let mut chains: BTreeMap<u64, Chain> = BTreeMap::new();
-    for (planned, value) in planned.into_iter().zip(values) {
-      let mut chain = self.chains.get(&planned.green).cloned().unwrap_or_default();
-      chain.versions.push(Version {
-        head: planned.head,
-        value: *value,
-        fragments: None,
-        followed: planned.followed,
-      });
-      chains.insert(planned.green, chain);
-    }
-    chains
+    entries: usize,
+    green: u64,
+    (from, to): (Option<u64>, Option<u64>),
+  ) -> usize {
+    let held = |head: u64| {
+      self
+        .heads
+        .get(&head)
+        .is_some_and(|greens| greens.contains(&green))
+    };
+    let out = from.is_some_and(held);
+    let kept = to.is_some_and(|to| held(to) && !(out && from == Some(to)));
+    let put = to.is_some() && !kept;
+    entries
+      .saturating_sub(usize::from(out))
+      .saturating_add(usize::from(put))
   }
 
   /// A walk's members as positions, the new ones by the positions given them now: as the walk found them staged where
@@ -2568,6 +2917,9 @@ impl Repository {
       holders: self.holders.clone(),
       holder_entries: self.holder_entries,
       charged: self.charged,
+      chains_charged: self.chains_charged,
+      head_entries: self.head_entries,
+      largest_pack: self.largest_pack,
       landings: self.landings.clone(),
       kinds: self.kinds.clone(),
       packs: self.packs.clone(),
@@ -2579,6 +2931,9 @@ impl Repository {
       quiet: Cell::new(None),
       largest: self.largest,
       landings_charged: self.landings_charged,
+      // The fork reads its landings as they stand; the repository maps the unsettled ones, never the fork.
+      unsettled: VecDeque::new(),
+      settling: None,
       counters: Cell::new(StoreCounters::default()),
       window: self.window.clone(),
       levels: RefCell::new(self.levels.borrow().clone()),
@@ -2634,10 +2989,136 @@ impl Repository {
   }
 }
 
+/// One landing's entry in the landing map (A-722: the version that brought each position, kept beside the rows, which
+/// no longer carry it), keyed by its first position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Landed {
+  /// Mapped by position: runs `[start, end)`, ascending and apart, each with the green and the version that brought it.
+  Runs(Vec<LandedRun>),
+  /// As a commit of several moves leaves it, before its turns map it ([`Repository::settle_landings_turn`]).
+  Moves(Box<LandedMoves>),
+}
+
+/// A landing's run: its first position, its end (exclusive), and the green and version that brought it.
+type LandedRun = (u64, u64, u64, u64);
+
+/// A landing of several moves as its commit leaves it ([`Landed::Moves`]): its end (exclusive), each move's green and
+/// version with the set its walk brought, in the commit's order, and the first move's pair, for a position none holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LandedMoves {
+  end: u64,
+  brought: Vec<((u64, u64), Positions)>,
+  otherwise: (u64, u64),
+}
+
+impl LandedMoves {
+  /// The green and version that brought `position`, within the landing: the first move whose set holds it, else the
+  /// first move's (A-722's rule, as the runs map it).
+  fn bringer(&self, position: u64) -> (u64, u64) {
+    self
+      .brought
+      .iter()
+      .find(|(_, set)| set.contains(position))
+      .map_or(self.otherwise, |(pair, _)| *pair)
+  }
+
+  /// What it charges the store: each move's set by its form's bytes and its pair a run's record.
+  fn cost(&self) -> u64 {
+    self.brought.iter().fold(
+      bytes(self.brought.len(), LANDING_BYTES),
+      |total, (_, set)| total.saturating_add(set.bytes()),
+    )
+  }
+}
+
+impl Landed {
+  /// The green and version that brought `position`, if this landing gave it.
+  fn bringer(&self, (base, position): (u64, u64)) -> Option<(u64, u64)> {
+    match self {
+      Landed::Runs(runs) => {
+        let after = runs.partition_point(|run| run.0 <= position);
+        let (_, end, green, version) = runs.get(after.checked_sub(1)?)?;
+        (position < *end).then_some((*green, *version))
+      }
+      Landed::Moves(moves) => {
+        (base <= position && position < moves.end).then(|| moves.bringer(position))
+      }
+    }
+  }
+
+  /// What it charges the store: a run's record a run, or its moves' sets ([`LandedMoves::cost`]).
+  fn cost(&self) -> u64 {
+    match self {
+      Landed::Runs(runs) => bytes(runs.len(), LANDING_BYTES),
+      Landed::Moves(moves) => moves.cost(),
+    }
+  }
+}
+
+/// A landing's mapping under way ([`Repository::settle_landings_turn`]): its first position, the next to map, and the
+/// runs mapped so far.
+#[derive(Debug)]
+struct Settling {
+  base: u64,
+  next: u64,
+  runs: Vec<LandedRun>,
+}
+
+impl Settling {
+  /// Maps `position`, the next, to the green and `version` that brought it: the last run grown where it ends there with
+  /// the same pair, else a run of its own.
+  fn map(&mut self, position: u64, (green, version): (u64, u64)) {
+    let after = position.saturating_add(1);
+    match self.runs.last_mut() {
+      Some((_, end, run_green, run_version))
+        if *end == position && (*run_green, *run_version) == (green, version) =>
+      {
+        *end = after;
+      }
+      _ => self.runs.push((position, after, green, version)),
+    }
+    self.next = after;
+  }
+}
+
+/// What one unit of a landing's mapping did ([`Repository::settle_landings_turn`]).
+enum SettleUnit {
+  /// None is left to map.
+  Done,
+  /// A position mapped.
+  Mapped,
+  /// A landing's runs put in place, or an entry no longer of moves passed over.
+  Settled,
+}
+
+/// What a commit makes before its stage is adopted ([`Repository::prepared`]): the landing map's entry, each move's
+/// planned version and its value, the head map's entries once moved, and what was charged.
+struct Prepared {
+  landed: Option<Landed>,
+  planned: Vec<Planned>,
+  values: Vec<Option<ContentId>>,
+  entries: usize,
+  charge: Charge,
+}
+
+/// What a commit charged the store before its stage was adopted: its records' difference at the bound, its landing
+/// map's runs, and the bytes its values added.
+struct Charge {
+  records: u64,
+  landings: u64,
+  values: u64,
+}
+
+/// Shape: what a commit reads of the repository's records for each move it plans: its green's newest version, and the
+/// head entries it moves out and in.
+const RECORDS_A_MOVE: usize = 3;
+
 /// A move's version as its commit plans it: its green, its head's position, how its reached set followed, and its sets,
 /// which become its value once the commit puts them; none for a version left for its first reader (A-614 amended).
 struct Planned {
   green: u64,
+  /// Its green's head before the move ([`Move::from_head`]).
+  from: Option<u64>,
   head: Option<u64>,
   followed: Followed,
   sets: Option<Sets>,
@@ -2718,27 +3199,26 @@ fn move_head(
   }
 }
 
-/// What the chains, the head map, the peeled map and the holders' map charge once the planned chains replace theirs.
-fn footprint(
-  current: &BTreeMap<u64, Chain>,
-  planned: &BTreeMap<u64, Chain>,
-  (heads, peeled, holders): (&BTreeMap<u64, BTreeSet<u64>>, usize, usize),
-) -> u64 {
-  let chains = current
-    .iter()
-    .filter(|(green, _)| !planned.contains_key(green))
-    .map(|(_, chain)| chain)
-    .chain(planned.values())
-    .fold(0_u64, |total, chain| {
-      total.saturating_add(chain.footprint())
-    });
+/// What `chains` (the chains' footprints summed) and the head map's, the peeled map's and the holders' map's entries
+/// charge the store.
+fn charge_of(chains: u64, (heads, peeled, holders): (usize, usize, usize)) -> u64 {
+  chains
+    .saturating_add(bytes(heads, HEAD_BYTES))
+    .saturating_add(bytes(peeled, PEELED_BYTES))
+    .saturating_add(bytes(holders, HOLDER_BYTES))
+}
+
+/// The chains' footprints summed and the head map's entries, recomputed whole: the oracle of the commit's and the
+/// recharge's kept sums (P2).
+#[cfg(test)]
+fn charged_whole(chains: &BTreeMap<u64, Chain>, heads: &HeadMap) -> (u64, usize) {
+  let footprints = chains.values().fold(0_u64, |total, chain| {
+    total.saturating_add(chain.footprint())
+  });
   let entries = heads
     .values()
     .fold(0_usize, |total, greens| total.saturating_add(greens.len()));
-  chains
-    .saturating_add(bytes(entries, HEAD_BYTES))
-    .saturating_add(bytes(peeled, PEELED_BYTES))
-    .saturating_add(bytes(holders, HOLDER_BYTES))
+  (footprints, entries)
 }
 
 /// Derived: what one green of the holders' map charges the store: its key and its version, two words, the commit's
@@ -2752,7 +3232,9 @@ const PEELED_BYTES: usize = size_of::<(u64, (u64, usize))>();
 /// Derived: what one run of the landing map charges the store: its key and its value, four words.
 const LANDING_BYTES: usize = size_of::<(u64, (u64, u64, u64))>();
 
-/// For each commit some green's head names, by its position, those greens.
+/// For each commit some green's head names, by its position, those greens: the shape the store's oracle compares
+/// ([`CommitState`]).
+#[cfg(test)]
 type HeadMap = BTreeMap<u64, BTreeSet<u64>>;
 
 /// A tree's entries that are objects of this repository: name, whether a subtree, id.
@@ -2787,73 +3269,156 @@ fn fragments_slot(
     .map(|record| &mut record.fragments)
 }
 
-/// A fragment whose bytes are kept as `content` already (A-718: put a window at a time), and what
-/// its entries hold read once (`Kept`); the caller's hold on `content` becomes the fragment's.
-fn keep(((bytes, placed), content): (fragment::Encoded, ContentId)) -> Result<Kept, StoreRefused> {
-  let order = position_order(&placed)?;
-  let positions = Positions::of(placed.iter().map(|entry| entry.position).collect());
-  let references = Positions::of(
-    placed
-      .iter()
-      .filter(|entry| entry.stored == Stored::Reference)
-      .filter_map(|entry| entry.base)
-      .collect(),
-  );
-  let offsets = placed
-    .iter()
-    .filter(|entry| entry.stored == Stored::Offset)
-    .count();
-  let runs = positions.runs().saturating_add(references.runs());
-  Ok(Kept {
-    content,
-    len: to_u64(bytes.len()),
-    placed,
-    positions,
-    references,
-    offsets: to_u64(offsets),
-    order,
-    runs,
-    held: 0,
-  })
+/// A part's record (`Kept`) made from its placed entries a unit at a time (the encode keep's slice, CLAUDE.md §3; main
+/// 01a20182's ruling of 2026-11-28 00:33): each entry taken in a unit (its position into the position order, a
+/// reference delta's base into the references, its kind counted), then the order read out a position a unit, ascending,
+/// into the part's order and its position set. It took every entry in one unit (`keep`, `position_order` and
+/// `count_entries` at the install: 152 of a 300-file version's entries in one unit, 454 of a base pack's).
+#[derive(Debug)]
+pub(super) struct Keeping {
+  /// The part's length; its bytes are in the content store under `content`, so they are let go here.
+  len: u64,
+  placed: Vec<Placed>,
+  content: ContentId,
+  /// The next placed entry to take in.
+  next: usize,
+  /// Each entry taken in, by its object's position: its index in `placed`.
+  by_position: BTreeMap<u64, u32>,
+  /// The reference deltas' bases taken in.
+  bases: BTreeSet<u64>,
+  /// The order read out so far: the entries' indexes by their objects' positions.
+  order: Vec<u32>,
+  positions: super::positions::Ascending,
+  references: super::positions::Ascending,
+  offsets: u64,
+  counted: EntryCounts,
 }
 
-/// The indexes of `placed` in their objects' position order; refused for a part of more entries
-/// than a pack's header counts.
-fn position_order(placed: &[Placed]) -> Result<Vec<u32>, StoreRefused> {
-  let mut order = (0..placed.len())
-    .map(|index| u32::try_from(index).map_err(|_| StoreRefused::PackTooLarge))
-    .collect::<Result<Vec<u32>, StoreRefused>>()?;
-  order.sort_by_key(|index| {
-    usize::try_from(*index)
-      .ok()
-      .and_then(|index| placed.get(index))
-      .map_or(u64::MAX, |entry| entry.position)
-  });
-  Ok(order)
+/// Derived: what a record being made holds for each placed entry beside it: its position and index in the order's map
+/// (a key and a value), or its index in the order and its position in the set once read out.
+const KEEPING_ENTRY_BYTES: usize = size_of::<(u64, u32)>();
+
+/// A part's entries by how each holds its object, counted as they are taken in and added to the store's counters once
+/// the part is installed ([`Repository::count_entries`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct EntryCounts {
+  whole: u64,
+  offsets: u64,
+  references: u64,
 }
 
-/// A version's two fragments, or a base pack's two parts, each kept as content already (its root
-/// held once by the caller), recorded; refused, both roots are given back.
-fn keep_both(
-  store: &mut ContentStore,
-  objects: (fragment::Encoded, ContentId),
-  blobs: (fragment::Encoded, ContentId),
-) -> Result<Fragments, StoreRefused> {
-  let roots = [objects.1, blobs.1];
-  match (keep(objects), keep(blobs)) {
-    (Ok(mut objects), Ok(mut blobs)) => {
-      for kept in [&mut objects, &mut blobs] {
-        kept.held = store.tree_bytes(&kept.content);
-      }
-      Ok(Fragments { objects, blobs })
-    }
-    (Err(refused), _) | (_, Err(refused)) => {
-      for root in roots {
-        store.release(&root)?;
-      }
-      Err(refused)
+impl EntryCounts {
+  /// These and `other`'s, together.
+  pub(super) fn and(self, other: EntryCounts) -> EntryCounts {
+    EntryCounts {
+      whole: self.whole.saturating_add(other.whole),
+      offsets: self.offsets.saturating_add(other.offsets),
+      references: self.references.saturating_add(other.references),
     }
   }
+}
+
+impl Keeping {
+  /// The record of the part `encoded`, its bytes kept as `content` already (A-718: put a window at a time); the
+  /// caller's hold on `content` becomes the part's once it is installed.
+  pub(super) fn new(((bytes, placed), content): (fragment::Encoded, ContentId)) -> Keeping {
+    Keeping {
+      len: to_u64(bytes.len()),
+      placed,
+      content,
+      next: 0,
+      by_position: BTreeMap::new(),
+      bases: BTreeSet::new(),
+      order: Vec::new(),
+      positions: super::positions::Ascending::default(),
+      references: super::positions::Ascending::default(),
+      offsets: 0,
+      counted: EntryCounts::default(),
+    }
+  }
+
+  /// The part's content, held by the caller until it is installed.
+  pub(super) fn content(&self) -> ContentId {
+    self.content
+  }
+
+  /// The bytes its record holds while it is made: its placed entries, and each one's place in the order or the map
+  /// being read out (A-856: what an encoding holds is charged).
+  pub(super) fn held_bytes(&self) -> u64 {
+    let entries = self.placed.len();
+    bytes(
+      entries,
+      size_of::<Placed>().saturating_add(KEEPING_ENTRY_BYTES),
+    )
+  }
+
+  /// One unit of the record: an entry taken in, else a position of the order read out, else a base of the
+  /// references; whether it is made. Refused for a part of more entries than a pack's header counts.
+  pub(super) fn step(&mut self) -> Result<bool, StoreRefused> {
+    if let Some(entry) = self.placed.get(self.next).copied() {
+      let index = u32::try_from(self.next).map_err(|_| StoreRefused::PackTooLarge)?;
+      self.by_position.insert(entry.position, index);
+      match entry.stored {
+        Stored::Whole => self.counted.whole = self.counted.whole.saturating_add(1),
+        Stored::Offset => {
+          self.counted.offsets = self.counted.offsets.saturating_add(1);
+          self.offsets = self.offsets.saturating_add(1);
+        }
+        Stored::Reference => {
+          self.counted.references = self.counted.references.saturating_add(1);
+          if let Some(base) = entry.base {
+            self.bases.insert(base);
+          }
+        }
+      }
+      self.next = self.next.saturating_add(1);
+      return Ok(false);
+    }
+    if let Some((position, index)) = self.by_position.pop_first() {
+      self.order.push(index);
+      self.positions.push(position);
+      return Ok(false);
+    }
+    if let Some(base) = self.bases.pop_first() {
+      self.references.push(base);
+      return Ok(false);
+    }
+    Ok(true)
+  }
+
+  /// The record made ([`Keeping::step`] answered made), held at `held` bytes of the store, and its entries' counts.
+  fn finish(self, held: u64) -> (Kept, EntryCounts) {
+    let runs = self.positions.runs().saturating_add(self.references.runs());
+    let kept = Kept {
+      content: self.content,
+      len: self.len,
+      placed: self.placed,
+      positions: self.positions.finish(),
+      references: self.references.finish(),
+      offsets: self.offsets,
+      order: self.order,
+      runs,
+      held,
+    };
+    (kept, self.counted)
+  }
+}
+
+/// A version's two fragments, or a base pack's two parts, their records made ([`Keeping`]), each kept as content
+/// already (its root held once by the caller): their records, and their entries' counts.
+pub(super) fn kept_both(
+  store: &ContentStore,
+  (objects, blobs): (Keeping, Keeping),
+) -> (Fragments, EntryCounts) {
+  let (objects, by_objects) = {
+    let held = store.tree_bytes(&objects.content);
+    objects.finish(held)
+  };
+  let (blobs, by_blobs) = {
+    let held = store.tree_bytes(&blobs.content);
+    blobs.finish(held)
+  };
+  (Fragments { objects, blobs }, by_objects.and(by_blobs))
 }
 
 /// The fragments' part (A-614 part 2; module docs and `fragment`'s).
@@ -2908,25 +3473,35 @@ impl Repository {
     Ok(entries)
   }
 
-  /// Counts a kept fragment's entries by how each holds its object.
-  fn count_entries(&self, placed: &[Placed]) {
-    for entry in placed {
-      self.count(|counters| match entry.stored {
-        Stored::Whole => counters.whole = counters.whole.saturating_add(1),
-        Stored::Offset => counters.offset_deltas = counters.offset_deltas.saturating_add(1),
-        Stored::Reference => {
-          counters.reference_deltas = counters.reference_deltas.saturating_add(1);
-        }
-      });
-    }
+  /// Counts a kept part's entries by how each holds its object, as its record took them in ([`Keeping`]).
+  fn count_entries(&self, counted: EntryCounts) {
+    self.count(|counters| {
+      counters.whole = counters.whole.saturating_add(counted.whole);
+      counters.offset_deltas = counters.offset_deltas.saturating_add(counted.offsets);
+      counters.reference_deltas = counters.reference_deltas.saturating_add(counted.references);
+    });
   }
 
-  /// Charges what the chains and the head map take now against what was charged.
-  fn recharge(&mut self, store: &mut ContentStore) -> Result<(), StoreRefused> {
-    let total = footprint(
-      &self.chains,
-      &BTreeMap::new(),
-      (&self.heads, self.peeled.len(), self.holder_entries),
+  /// What `green`'s chain charges the store now ([`Chain::footprint`]); none for a green with no chain.
+  fn chain_footprint(&self, green: u64) -> u64 {
+    self.chains.get(&green).map_or(0, Chain::footprint)
+  }
+
+  /// Charges what the chains and the maps take now against what was charged, `green`'s chain changed alone since it
+  /// charged `before`: the chains' kept sum moved by that chain's difference, never every chain summed again (P2).
+  /// Refused, nothing of the charge changed.
+  fn recharge(
+    &mut self,
+    store: &mut ContentStore,
+    (green, before): (u64, u64),
+  ) -> Result<(), StoreRefused> {
+    let chains = self
+      .chains_charged
+      .saturating_sub(before)
+      .saturating_add(self.chain_footprint(green));
+    let total = charge_of(
+      chains,
+      (self.head_entries, self.peeled.len(), self.holder_entries),
     );
     if total > self.charged {
       store.charge(total.saturating_sub(self.charged))?;
@@ -2934,6 +3509,7 @@ impl Repository {
       store.discharge(self.charged.saturating_sub(total))?;
     }
     self.charged = total;
+    self.chains_charged = chains;
     Ok(())
   }
 
@@ -3032,6 +3608,7 @@ impl Repository {
     store: &mut ContentStore,
     (green, version): (u64, usize),
   ) -> Result<bool, StoreRefused> {
+    let before = self.chain_footprint(green);
     let Some(fragments) = fragments_slot(&mut self.chains, green, version).and_then(Option::take)
     else {
       return Ok(false);
@@ -3040,36 +3617,54 @@ impl Repository {
     self.kept_fragment_bytes = self.kept_fragment_bytes.saturating_sub(dropped);
     store.release(&fragments.objects.content)?;
     store.release(&fragments.blobs.content)?;
-    self.recharge(store)?;
+    self.recharge(store, (green, before))?;
     Ok(true)
   }
 
-  /// What `green`'s version `version` brought, still to encode as its fragments; `None` once they
-  /// are kept (A-653 continued (2)).
-  pub(super) fn unencoded(
+  /// The reading of `green`'s version `version`'s D(k) from its value, a node a unit (the encoding's start,
+  /// [`reach::SetReading`]); `None` once its fragments are kept. Refused while its sets are not derived.
+  pub(super) fn unencoded_reading(
     &self,
     store: &ContentStore,
     green: u64,
     version: usize,
-  ) -> Result<Option<Positions>, StoreRefused> {
-    let record = self.version_record(green, version)?;
-    if record.fragments.is_some() {
+  ) -> Result<Option<reach::SetReading>, StoreRefused> {
+    if self.version_record(green, version)?.fragments.is_some() {
       return Ok(None);
     }
-    Ok(Some(self.sets(store, green, version)?.brought))
+    self.set_reading(store, (green, version), false).map(Some)
   }
 
-  /// `green`'s head version and every object it reaches, read from the version's value (A-647 part 3): what its base
-  /// pack is made from.
-  pub(super) fn head_reach(
+  /// `green`'s head version and the reading of every object it reaches from the version's value, a node a unit (a base
+  /// pack's start, [`reach::SetReading`]).
+  pub(super) fn head_reach_reading(
     &self,
     store: &ContentStore,
     green: u64,
-  ) -> Result<(usize, Positions), StoreRefused> {
+  ) -> Result<(usize, reach::SetReading), StoreRefused> {
     let none = StoreRefused::NoVersion { green, version: 0 };
     let chain = self.chains.get(&green).ok_or(none)?;
     let version = chain.versions.len().checked_sub(1).ok_or(none)?;
-    Ok((version, self.sets(store, green, version)?.reached))
+    Ok((version, self.set_reading(store, (green, version), true)?))
+  }
+
+  /// The reading of `green`'s version `version`'s reached set, else its D(k), from its value or the memo's.
+  fn set_reading(
+    &self,
+    store: &ContentStore,
+    (green, version): (u64, usize),
+    reached: bool,
+  ) -> Result<reach::SetReading, StoreRefused> {
+    let value = self
+      .value_of(green, version)?
+      .ok_or(StoreRefused::Deferred {
+        green,
+        version: to_u64(version),
+      })?;
+    reach::SetReading::of(store, &value, reached).ok_or(StoreRefused::SetsUnreadable {
+      green,
+      version: to_u64(version),
+    })
   }
 
   /// The encoder's learned rules, this repository's own, with the owner's exchange (its measured rates among it).
@@ -3089,18 +3684,16 @@ impl Repository {
     &mut self,
     store: &mut ContentStore,
     (green, version): (u64, usize),
-    (objects, blobs): (
-      (fragment::Encoded, ContentId),
-      (fragment::Encoded, ContentId),
-    ),
+    (fragments, counted): (Fragments, EntryCounts),
   ) -> Result<(), StoreRefused> {
     if self.version_record(green, version)?.fragments.is_some() {
-      store.release(&objects.1)?;
-      store.release(&blobs.1)?;
+      store.release(&fragments.objects.content)?;
+      store.release(&fragments.blobs.content)?;
       return Ok(());
     }
-    let fragments = keep_both(store, objects, blobs)?;
-    self.install(store, (green, version), fragments)
+    self.install(store, (green, version), fragments)?;
+    self.count_entries(counted);
+    Ok(())
   }
 
   /// Records a base pack's two encoded parts, each kept as content already under its root, in place
@@ -3110,14 +3703,12 @@ impl Repository {
     &mut self,
     store: &mut ContentStore,
     (green, version): (u64, usize),
-    (objects, blobs): (
-      (fragment::Encoded, ContentId),
-      (fragment::Encoded, ContentId),
-    ),
+    (parts, counted): (Fragments, EntryCounts),
     ns: u64,
   ) -> Result<(), StoreRefused> {
-    let parts = keep_both(store, objects, blobs)?;
-    self.install_base(store, green, BasePack { version, parts }, ns)
+    self.install_base(store, green, BasePack { version, parts }, ns)?;
+    self.count_entries(counted);
+    Ok(())
   }
 
   /// Records a version's fragments and charges their entries; refused, the fragments' content is
@@ -3130,12 +3721,11 @@ impl Repository {
   ) -> Result<(), StoreRefused> {
     let contents = [fragments.objects.content, fragments.blobs.content];
     let added = fragments_footprint(&fragments);
-    self.count_entries(&fragments.objects.placed);
-    self.count_entries(&fragments.blobs.placed);
+    let before = self.chain_footprint(green);
     if let Some(kept) = fragments_slot(&mut self.chains, green, version) {
       *kept = Some(fragments);
     }
-    if let Err(refused) = self.recharge(store) {
+    if let Err(refused) = self.recharge(store, (green, before)) {
       if let Some(kept) = fragments_slot(&mut self.chains, green, version) {
         *kept = None;
       }
@@ -3174,15 +3764,12 @@ impl Repository {
     ns: u64,
   ) -> Result<(), StoreRefused> {
     let contents = [base.parts.objects.content, base.parts.blobs.content];
-    let placed: Vec<Placed> = [&base.parts.objects, &base.parts.blobs]
-      .into_iter()
-      .flat_map(|kept| kept.placed.iter().copied())
-      .collect();
+    let before = self.chain_footprint(green);
     let old = self
       .chains
       .get_mut(&green)
       .and_then(|chain| chain.base.replace(base));
-    if let Err(refused) = self.recharge(store) {
+    if let Err(refused) = self.recharge(store, (green, before)) {
       if let Some(chain) = self.chains.get_mut(&green) {
         chain.base = old;
       }
@@ -3198,7 +3785,6 @@ impl Repository {
     if let Some(chain) = self.chains.get_mut(&green) {
       chain.rebuild.rebuilt(ns);
     }
-    self.count_entries(&placed);
     self.count(|counters| counters.rebuilds = counters.rebuilds.saturating_add(1));
     Ok(())
   }

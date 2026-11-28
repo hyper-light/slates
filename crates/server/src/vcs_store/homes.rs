@@ -303,6 +303,8 @@ impl core::future::Future for PublishedHere {
     let generation = self.generation;
     if !self.asked && !published_here(generation) {
       self.asked = true;
+      // The publication asks for the cut its window waits for whatever its cost (`verbs::publish_shard`, A-930's
+      // cadence): persistence before reply.
       if crate::state::with_state(|state| crate::verbs::publish_shard(state).is_ok()) == Some(true)
       {
         crate::state::with_state(|state| state.count(HOME_PUBLISHED, 1));
@@ -3284,7 +3286,7 @@ async fn homed_in_region(
   deferred: Option<&mut Barrier>,
 ) -> Homed {
   let identity = source.identity();
-  let budget_ns = budget.max_deadline_ns();
+  let start_ns = budget.max_deadline_ns();
   let began = slates_rt::futures::now_ns();
   let held = matches!(source, HomeSource::Held(..));
   let mut homing = Homing {
@@ -3321,9 +3323,15 @@ async fn homed_in_region(
       if homing.reranked {
         let _ = crate::state::with_state(|state| state.count(HOMING_RERANKED_KEPT, 1));
       }
-      crate::state::with_state(|state| state.count(HOMED_IN_REGION, 1));
+      let waited = slates_rt::futures::now_ns().saturating_sub(began);
+      crate::state::with_state(|state| {
+        state.count(HOMED_IN_REGION, 1);
+        state.count_max(HOMING_WAITED_MOST, waited);
+        state.count_max(HOMING_DEADLINE_MOST, live_deadline_ns(start_ns));
+      });
       return homing.ended(Ok(identity));
     }
+    let budget_ns = live_deadline_ns(start_ns);
     let left_ns = budget_ns.saturating_sub(slates_rt::futures::now_ns().saturating_sub(began));
     // No home ranked (no members known) is never homed, and never a loop.
     if left_ns == 0 || homes.is_empty() {
@@ -3349,13 +3357,49 @@ async fn homed_in_region(
       return homing.short(identity, (&homes, budget_ns));
     }
     // A home did not keep it: ranked again once this node installs a configuration (a death dropped, A-912), never on a
-    // timer, within what is left.
-    let left_ns = budget_ns.saturating_sub(slates_rt::futures::now_ns().saturating_sub(began));
-    if left_ns == 0 || !install_after(installs, left_ns).await {
-      return homing.short(identity, (&homes, budget_ns));
+    // timer, within what is left of the live deadline.
+    if !install_within_live_deadline(installs, began, start_ns).await {
+      return homing.short(identity, (&homes, live_deadline_ns(start_ns)));
     }
   }
 }
+
+/// A homing's deadline from its start (A-914 (c), main 01a20182's ruling of 2026-11-27 17:57): the window it began with,
+/// `start_ns`, or this shard's homing window now where that is longer (`fleet::homing_window`, re-derived each period and
+/// fanned to every shard). A death's confirmation runs in periods a load stretches, so a window fixed from periods
+/// measured before it refused the push `retry` before the install it waited for (a914: 3.7 s against silences of 4.2 to
+/// 5.3 s, the estimate's confirmation reaching 6 to 9 s as the stretched periods were measured). Bounded: the window is
+/// held to its formula at the watchdog's window ceiling (`fleet::homing_window_ceiling`), so a window that keeps growing
+/// still ends.
+fn live_deadline_ns(start_ns: u64) -> u64 {
+  crate::state::with_state(|state| state.homing_window_ns)
+    .unwrap_or(0)
+    .max(start_ns)
+}
+
+/// Whether this node installs a configuration after `installs` within what is left of a homing's live deadline, begun at
+/// `began` with the window `start_ns` ([`live_deadline_ns`]): a wait that ends at what was left is waited again while the
+/// window grew meanwhile, and ends once nothing is left (A-914 (c)).
+async fn install_within_live_deadline(installs: u64, began: u64, start_ns: u64) -> bool {
+  loop {
+    let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
+    let left_ns = live_deadline_ns(start_ns).saturating_sub(elapsed);
+    if left_ns == 0 {
+      return false;
+    }
+    if install_after(installs, left_ns).await {
+      return true;
+    }
+  }
+}
+
+/// Counter: the longest a homing waited before it homed, nanoseconds (A-914 (c)): a push that waited past the window it
+/// began with and still homed shows it here. Format: a counter name in the daemon's status report.
+pub(crate) const HOMING_WAITED_MOST: &str = "vcs_store.homes.homing_waited_ns_most";
+
+/// Counter: the largest deadline a homing ran under as it homed, nanoseconds (A-914 (c), [`live_deadline_ns`]). Format:
+/// a counter name in the daemon's status report.
+pub(crate) const HOMING_DEADLINE_MOST: &str = "vcs_store.homes.homing_deadline_ns_most";
 
 /// One homing in the region as it goes ([`home_in_region`], A-912): the homes that kept the window so far, its bytes, the
 /// homes it was last ranked at, and whether a configuration installed meanwhile ranked them differently.
@@ -3669,7 +3713,9 @@ pub(crate) fn held_bytes(
 /// The object `identity` read from the region (A-724 piece 8c: a version-3 record's names, read where its replay runs):
 /// from this node's own home shard when it holds it, else from each of its region homes in turn, the first answer whose
 /// bytes hash to `identity` taken (a home answering other bytes is passed over). None when no home answered it within
-/// `budget`. Asked from shard `origin`.
+/// `budget`. Asked from shard `origin`. The homes are asked live first, by this node's own view of each
+/// ([`live_first`]), each within its share of what is left of the budget ([`read_remote`]): a dead first home cost the
+/// whole budget before the next was asked (a914's record barrier, main 01a20182's ruling of 2026-11-27 12:37).
 pub(crate) async fn read_in_region(
   origin: u16,
   shards: &[u16],
@@ -3681,18 +3727,23 @@ pub(crate) async fn read_in_region(
   if let Some(bytes) = read_else_counted(origin, shards, identity, budget_ns).await {
     return Some(bytes);
   }
-  let (local, members, f) = crate::state::with_state(|state| {
-    (
-      state.fleet.host(),
-      state.fleet.members().to_vec(),
-      usize::try_from(state.fleet.configuration().quorum.f).unwrap_or(usize::MAX),
-    )
+  let others = crate::state::with_state(|state| {
+    let local = state.fleet.host();
+    let members = state.fleet.members().to_vec();
+    let f = usize::try_from(state.fleet.configuration().quorum.f).unwrap_or(usize::MAX);
+    let homes: Vec<slates_db::HostId> = slates_db::identity_homes::homes(&identity.0, &members, f)
+      .into_iter()
+      .filter(|home| *home != local)
+      .collect();
+    live_first(state, homes)
   })?;
-  let others: Vec<slates_db::HostId> = slates_db::identity_homes::homes(&identity.0, &members, f)
-    .into_iter()
-    .filter(|home| *home != local)
-    .collect();
   if others.is_empty() {
+    // Logged, the replica build's stall's evidence (main 01a20182's order of 2026-11-27 18:08): an object no home besides
+    // this node is ranked for, and this node not holding it.
+    slates_machine::log_line!(
+      "slates-server: a region read of {identity:?} found no home besides this node at {} ns",
+      slates_rt::futures::now_ns()
+    );
     return None;
   }
   // From the control shard, which holds the record sessions, a part at a time from each home in turn (A-724 piece 8c).
@@ -4003,12 +4054,109 @@ async fn read_remote(
   identity: ContentId,
   budget: slates_cluster::CommitBudget,
 ) -> Option<Vec<u8>> {
-  for home in &homes {
-    if let Some(bytes) = read_in_parts(*home, identity, budget).await {
+  let began = slates_rt::futures::now_ns();
+  let whole = budget.max_deadline_ns();
+  let asks = hedged_asks(&homes);
+  let count = asks.len();
+  for (asked, (home, hedge_ns)) in asks.iter().enumerate() {
+    let left = whole.saturating_sub(slates_rt::futures::now_ns().saturating_sub(began));
+    let share = share_of(left, count.saturating_sub(asked))?;
+    let within = hedge_ns.map_or(share, |hedge| hedge.min(share));
+    let asked_at = slates_rt::futures::now_ns();
+    if let Some(bytes) = read_in_parts(*home, identity, (within, budget.poll_interval_ns)).await {
       return Some(bytes);
     }
+    if hedge_ns.is_some() {
+      let _ = crate::state::with_state(|state| state.count(READS_HEDGED, 1));
+    }
+    // Logged, the replica build's stall's evidence (main 01a20182's order of 2026-11-27 18:08): each home that gave no
+    // bytes, its share and how long it was waited, so a read that waited out a dead home shows which.
+    slates_machine::log_line!(
+      "slates-server: a region read of {identity:?} got nothing from {home:?} (ask {} of {count}) in {} ns of its \
+       {within} ns share, at {} ns",
+      asked.saturating_add(1),
+      slates_rt::futures::now_ns().saturating_sub(asked_at),
+      slates_rt::futures::now_ns()
+    );
   }
+  slates_machine::log_line!(
+    "slates-server: a region read of {identity:?} ended with no home's bytes after {} ns of {whole} ns, homes {homes:?}",
+    slates_rt::futures::now_ns().saturating_sub(began)
+  );
   None
+}
+
+/// The asks a region read of `homes` makes, in order, each with its hedge delay where it has one (A-936's hedged read,
+/// main 01a20182's ruling of 2026-11-27 20:11; Dean and Barroso, "The Tail at Scale", CACM 2013, hedged requests): with
+/// two homes or more, the first is asked only until its hedge delay ([`hedge_delay_ns`]), then the next ones in turn,
+/// each its share of what is left, and the first again with the rest. A home dead and not yet suspected, or slower
+/// than its path, costs the read its hedge delay, not a whole share (a914 at 69fbc8de0 run 2: two names, each a whole
+/// share, 1 s, on a home just dead, so a replica build's replay took 2 s). One home, or a first home with no measured
+/// path, is asked as before. Fan-out stays within the identity's homes; the first home's late answer, past its hedge, is
+/// dropped as its exchange's straggler, its session given back ([`exchange`]), and counted [`READS_HEDGED`].
+fn hedged_asks(homes: &[slates_db::HostId]) -> Vec<(slates_db::HostId, Option<u64>)> {
+  let hedge = homes
+    .first()
+    .filter(|_| homes.len() > 1)
+    .and_then(|first| hedge_delay_ns(*first));
+  let Some(hedge) = hedge else {
+    return homes.iter().map(|home| (*home, None)).collect();
+  };
+  let mut asks: Vec<(slates_db::HostId, Option<u64>)> =
+    Vec::with_capacity(homes.len().saturating_add(1));
+  for (index, home) in homes.iter().enumerate() {
+    asks.push((*home, (index == 0).then_some(hedge)));
+  }
+  if let Some(first) = homes.first() {
+    asks.push((*first, None));
+  }
+  asks
+}
+
+/// Derived: how long a region read asks its first home before it asks the next ([`hedged_asks`]): that home's measured
+/// path tail (`slates_cluster::timing::PathRtt::tail_ns`, `smoothed + max(4 · rttvar, granularity)`, RFC 9002's probe
+/// timeout), the bound a live home's answer comes within, since a home answers a read of a part it holds within its
+/// step. `None` with no round trip to it measured yet: then it is asked its whole share, as before.
+fn hedge_delay_ns(home: slates_db::HostId) -> Option<u64> {
+  crate::state::with_state(|state| {
+    state
+      .peer_paths
+      .get(&home)
+      .and_then(slates_cluster::timing::PathRtt::tail_ns)
+  })
+  .flatten()
+}
+
+/// Counter: a region read whose first home gave nothing within its hedge delay, so the next home was asked
+/// ([`hedged_asks`]). Format: a counter name in the daemon's status report.
+const READS_HEDGED: &str = "vcs_store.homes.reads_hedged";
+
+/// Derived: one home's share of `left` nanoseconds of a read's budget with `homes` still to ask (its own turn among
+/// them): `left` divided over them, so the last home asked gets all that is left and the shares never sum past the
+/// budget. None where no time or no home is left.
+fn share_of(left: u64, homes: usize) -> Option<u64> {
+  let homes = u64::try_from(homes).ok().filter(|homes| *homes > 0)?;
+  left.checked_div(homes).filter(|share| *share > 0)
+}
+
+/// `homes` ordered live first by this node's own view of each (`fleet.membership()`): alive, then suspect, then dead,
+/// the given order (rendezvous) kept within each, so one view orders them one way. Read once per read, not per home: a
+/// home judged dead mid-read keeps its place. A member with no belief held is taken as alive.
+fn live_first(state: &ShardState, mut homes: Vec<slates_db::HostId>) -> Vec<slates_db::HostId> {
+  use slates_cluster::membership::Liveness;
+  homes.sort_by_key(|home| {
+    match state
+      .fleet
+      .membership()
+      .state(*home)
+      .map(|belief| belief.liveness)
+    {
+      Some(Liveness::Dead) => 2u8,
+      Some(Liveness::Suspect) => 1,
+      _ => 0,
+    }
+  });
+  homes
 }
 
 /// Sends the object `bytes` named `identity` to each of `homes` a part at a time, in order (A-724 piece 8c: an object past
@@ -4065,11 +4213,19 @@ async fn put_in_parts(
 async fn read_in_parts(
   home: slates_db::HostId,
   identity: ContentId,
-  budget: slates_cluster::CommitBudget,
+  (within_ns, poll_ns): (u64, u64),
 ) -> Option<Vec<u8>> {
   use slates_cluster::homes::{HomeMessage, HomeOutcome};
+  let began = slates_rt::futures::now_ns();
   let mut bytes: Vec<u8> = Vec::new();
   loop {
+    // Every part within the home's one share: a part's exchange is given what the share has left, and ends there, its
+    // session given back (`exchange`), so a home slow past its share is passed over for the next.
+    let left = within_ns.saturating_sub(slates_rt::futures::now_ns().saturating_sub(began));
+    if left == 0 {
+      return None;
+    }
+    let budget = slates_cluster::CommitBudget::hard(left, poll_ns);
     let offset = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let request = HomeMessage::ReadPart {
       identity: identity.0,

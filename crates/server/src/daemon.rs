@@ -264,6 +264,34 @@ pub struct RecordDialReport {
 /// held for.
 pub type RegionHold = ([u8; 32], Vec<slates_cluster::homes::HomeOwner>);
 
+/// What a green's owner counts held of it (A-914's repair-window precondition, `Daemon::repair_window_holders`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepairWindowHolders {
+  /// The newest placed version of the green's merge chain beside the holders that acknowledged it
+  /// (`MergeShardState::placed_holders`); `None` before a version placed.
+  pub green: Option<(u64, Vec<slates_db::HostId>)>,
+  /// The position of the names log of the repository the green is a member of; `None` where this node holds no such
+  /// repository.
+  pub names_head: Option<u64>,
+}
+
+/// What a node's routing of an object reads when it holds no copy of it (`Daemon::route_view`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteView {
+  /// The regional configuration's version.
+  pub version: u64,
+  /// The object's first owner: its moved owner, else its creator.
+  pub first: slates_db::HostId,
+  /// Whether the configuration keeps the first owner's retirement.
+  pub retired: bool,
+  /// Whether the configuration keeps the first owner's completed takeover.
+  pub completed: bool,
+  /// Whether the configuration keeps the first owner superseded: admitted again after a completed takeover of it.
+  pub superseded: bool,
+  /// The owner this node's own routing names, from the records it accepted.
+  pub routed: Option<slates_db::HostId>,
+}
+
 /// A node's homing window as its control shard last derived it, with its terms (A-914, `Daemon::homing_window`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomingWindowReading {
@@ -1879,6 +1907,48 @@ impl Daemon {
     })
   }
 
+  /// Test support (A-914's repair-window precondition, main 01a20182's ruling of 2026-11-27 15:51): what this node, as
+  /// `green`'s owner, counts held of it ([`RepairWindowHolders`]): its merge chain's newest placed version with the holders
+  /// that acknowledged it, and its names log's position (its repository's register, `Repositories::log_position`). An
+  /// owner keeps no placed head of a state log and forgets a log's acknowledgements once it let every part go, so a test
+  /// reads who holds the names log's head from the holders (`Daemon::names_log_positions`). Across the shards; the typed
+  /// refusal when one could not be observed.
+  pub fn repair_window_holders(
+    &self,
+    green: [u8; 16],
+  ) -> Result<RepairWindowHolders, ObserveError> {
+    let object = slates_db::register::ObjectId(green);
+    let mut held = RepairWindowHolders::default();
+    for shard in self.shards.clone() {
+      let (placed, names) = self.observe(Some(shard), move |s| {
+        let placed = s.merge.placed_holders.get(&object).cloned();
+        let repositories = s.db.partition().repositories();
+        let names = repositories
+          .member(slates_db::catalog::VolumeId { bytes: green })
+          .and_then(|member| {
+            repositories.log_position(member.repository, slates_db::catalog::StateLog::Names)
+          });
+        (placed, names)
+      })?;
+      held.green = held.green.or(placed);
+      held.names_head = held.names_head.max(names);
+    }
+    Ok(held)
+  }
+
+  /// Test support (A-934): the state logs' parts this node's shards hold as an owner that are not their log's newest
+  /// (`state_log::StateLogs::parts_past_newest`): each log keeps its newest part once every candidate holds it, so this
+  /// falls back to zero, where `state_log_parts_bytes` keeps one part a log, once each candidate has caught up. Summed
+  /// over the shards; the typed refusal when one could not be observed.
+  pub fn state_log_parts_past_newest(&self) -> Result<usize, ObserveError> {
+    let mut parts = 0usize;
+    for shard in self.shards.clone() {
+      parts =
+        parts.saturating_add(self.observe(Some(shard), |s| s.state_logs.parts_past_newest())?);
+    }
+    Ok(parts)
+  }
+
   /// Test support (A-919): the bytes of the state logs' parts this node's shards still hold as an owner, owed to some
   /// candidate (`state_log::StateLogs::bytes`): a part is let go once every candidate holds it, so this falls back to
   /// zero once each has caught up. Summed over the shards; the typed refusal when one could not be observed.
@@ -1917,6 +1987,30 @@ impl Daemon {
       crate::state::StateLogShipHold::Shipped
     };
     self.set_state_log_ship_hold(hold)
+  }
+
+  /// Test support (main 01a20182's ruling of 2026-11-27 21:11, the creation check): whether this node holds the record of
+  /// the repository `member` (a green's id of its family) belongs to: a register of the family other than `member`'s
+  /// own whose held value is a repository's record, as a holder finds its repository (`replica_build`). What a creation
+  /// answers only once it is at `f + 1` (A-894). Across the shards.
+  pub fn holds_repository_record_of(&self, member: [u8; 16]) -> Result<bool, ObserveError> {
+    let member = slates_db::register::ObjectId(member);
+    let family = member.line_key();
+    for shard in self.shards.clone() {
+      let held = self.observe(Some(shard), move |s| {
+        s.holder_records.iter().any(|(register, acceptor)| {
+          register.line_key() == family
+            && *register != member
+            && acceptor
+              .values(*register)
+              .any(|value| crate::catalog::repository_of(value).is_some())
+        })
+      })?;
+      if held {
+        return Ok(true);
+      }
+    }
+    Ok(false)
   }
 
   /// Test support (A-927 part 2): the positions of the names log of `member`'s family (a repository's id, or a green's of
@@ -2016,6 +2110,133 @@ impl Daemon {
       })?;
     }
     Ok(())
+  }
+
+  /// Test support (a914's record barrier, main 01a20182's ruling of 2026-11-27 12:37): homes `bytes` in the region from
+  /// this node's control shard as a record's names are homed (`vcs_store::homes::home_in_region`), kept for a
+  /// repository's records, the repository all zeros, within the live budget (`fleet::live_budget`). Its identity once
+  /// `f + 1` homes kept it; none otherwise.
+  pub fn home_bytes_in_region(&self, bytes: Vec<u8>) -> Result<Option<[u8; 32]>, ObserveError> {
+    self.run_on_control(move || async move {
+      let (origin, shards) = crate::state::with_state(|state| (state.shard, state.shards.clone()))?;
+      let owner = slates_cluster::homes::HomeOwner::Record {
+        repository: [0; 16],
+      };
+      crate::vcs_store::homes::home_in_region(
+        origin,
+        &shards,
+        (crate::vcs_store::homes::HomeSource::Bytes(bytes), owner),
+        crate::fleet::live_budget(),
+      )
+      .await
+      .outcome
+      .ok()
+      .map(|homed| homed.0)
+    })
+  }
+
+  /// Test support (a914): the object `identity` read from the region from this node's control shard
+  /// (`vcs_store::homes::read_in_region`) within the live budget, and how long the read took, in nanoseconds.
+  pub fn read_from_region(
+    &self,
+    identity: [u8; 32],
+  ) -> Result<(Option<Vec<u8>>, u64), ObserveError> {
+    self
+      .run_on_control(move || async move {
+        let (origin, shards) =
+          crate::state::with_state(|state| (state.shard, state.shards.clone()))?;
+        let began = futures::now_ns();
+        let read = crate::vcs_store::homes::read_in_region(
+          origin,
+          &shards,
+          slates_vcs::ContentId(identity),
+          crate::fleet::live_budget(),
+        )
+        .await;
+        Some((read, futures::now_ns().saturating_sub(began)))
+      })?
+      .ok_or(ObserveError::NoTarget)
+  }
+
+  /// Test support (a914): `identity`'s region homes in their rank order over this node's members, as a read asks them
+  /// before its liveness order (`slates_db::identity_homes::homes`), and the live budget a read of it is given, in
+  /// nanoseconds (`fleet::live_budget`).
+  pub fn homes_of_identity(
+    &self,
+    identity: [u8; 32],
+  ) -> Result<(Vec<slates_db::HostId>, u64), ObserveError> {
+    self.observe(self.shards.first().copied(), move |state| {
+      let members = state.fleet.members().to_vec();
+      let f = usize::try_from(state.fleet.configuration().quorum.f).unwrap_or(usize::MAX);
+      (
+        slates_db::identity_homes::homes(&identity, &members, f),
+        crate::fleet::live_budget().max_deadline_ns(),
+      )
+    })
+  }
+
+  /// Runs the step `make` makes as a task of this node's control shard, made there since a step that holds the shard's
+  /// state is no thread's to move, and waits for its answer within the observe budget plus the live budget (a step that
+  /// waits on the fleet, a region read or homing, runs up to the live budget): the typed refusal where it could not be
+  /// admitted, was refused its task, or did not answer in time.
+  fn run_on_control<T: Send + 'static, F: core::future::Future<Output = T> + 'static>(
+    &self,
+    make: impl FnOnce() -> F + Send + 'static,
+  ) -> Result<T, ObserveError> {
+    let shard = self.shards.first().copied().ok_or(ObserveError::NoTarget)?;
+    let runtime = self.runtime.as_ref().ok_or(ObserveError::NoRuntime)?;
+    let (answer, answered) = std::sync::mpsc::sync_channel::<T>(1);
+    let receipt = runtime
+      .spawn_on_with_receipt(shard, async move {
+        let step = make();
+        // A task refused its slot drops `answer`, which ends the wait below as unanswered.
+        if let Ok(task) = futures::spawn(async move {
+          let _ = answer.send(step.await);
+        }) {
+          let _ = futures::detach(task);
+        }
+      })
+      .map_err(|refusal| ObserveError::Submission {
+        refusal,
+        attempts: 1,
+        waited_ns: 0,
+      })?;
+    let budget_ns = OBSERVE_BUDGET_NS.saturating_add(crate::fleet::live_budget().max_deadline_ns());
+    let budget = std::time::Duration::from_nanos(budget_ns);
+    match receipt.wait(budget) {
+      Some(slates_rt::Admission::Admitted(_)) => {}
+      Some(slates_rt::Admission::Refused(refusal)) => {
+        return Err(ObserveError::Admission {
+          refusal,
+          attempts: 1,
+          waited_ns: 0,
+        });
+      }
+      Some(slates_rt::Admission::Terminated) => {
+        return Err(ObserveError::Terminated {
+          stage: ObserveStage::Admission,
+          attempts: 1,
+        });
+      }
+      None => {
+        return Err(ObserveError::Deadline {
+          stage: ObserveStage::Admission,
+          budget_ns,
+          attempts: 1,
+          waited_ns: budget_ns,
+          last_refusal: None,
+        });
+      }
+    }
+    answered
+      .recv_timeout(budget)
+      .map_err(|_| ObserveError::Deadline {
+        stage: ObserveStage::Execution,
+        budget_ns,
+        attempts: 1,
+        waited_ns: budget_ns,
+        last_refusal: None,
+      })
   }
 
   /// Test support: the version at which the council's configuration fixed `member`'s settled neighbourhood
@@ -2832,6 +3053,31 @@ impl Daemon {
   ) -> Result<Option<slates_db::HostId>, ObserveError> {
     self.observe(self.shards.first().copied(), move |s| {
       crate::owner_location::home_query(s, object).known_owner(s, None)
+    })
+  }
+
+  /// Test support (main 01a20182's order of 2026-11-27 20:35, diag 12's a921 red): what this node's routing of `object`
+  /// reads when it holds no copy of it (`owner_location`'s `known_owner`): its configuration's version, the object's first
+  /// owner (moved, else its creator), whether the configuration keeps that owner's retirement, its completed takeover
+  /// and its being superseded, and the owner this node's own routing names. A one-shot control-shard question.
+  pub fn route_view(
+    &self,
+    object: slates_db::register::ObjectId,
+  ) -> Result<RouteView, ObserveError> {
+    self.observe(self.shards.first().copied(), move |s| {
+      let configuration = s.council.configuration();
+      let first = configuration
+        .moved
+        .get(&object.placement_key())
+        .map_or_else(|| object.creator(), |moved| moved.owner);
+      RouteView {
+        version: configuration.version,
+        first,
+        retired: configuration.retired.contains_key(&first),
+        completed: configuration.completed.contains_key(&first),
+        superseded: configuration.superseded.contains_key(&first),
+        routed: s.fleet.object_owner(object),
+      }
     })
   }
 
@@ -4351,6 +4597,31 @@ impl Daemon {
     })
   }
 
+  /// Test support: while `deaf`, this node answers no member's credential message (A-764's stream), as a member whose
+  /// credential plane is not yet up does, so an enrolling node counts it as not holding the credential; `false`
+  /// restores its answers. Set on every shard, since a message is served on whichever shard its session lands.
+  /// `Ok` once installed, else the typed refusal.
+  pub fn inject_credential_deafness(&self, deaf: bool) -> Result<(), ObserveError> {
+    for shard in &self.shards {
+      self.observe(Some(*shard), move |s| {
+        s.injected_credential_deafness = deaf;
+      })?;
+    }
+    Ok(())
+  }
+
+  /// Test support: whether any of this node's partitions holds the credential `id` (A-764: on the partition its id
+  /// routes to), read on every shard; the typed refusal where a shard does not answer.
+  pub fn credential_held(&self, id: [u8; 32]) -> Result<bool, ObserveError> {
+    let mut held = false;
+    for shard in &self.shards {
+      held |= self.observe(Some(*shard), move |s| {
+        s.db.partition().credentials().get(&id).is_some()
+      })?;
+    }
+    Ok(held)
+  }
+
   /// Test support: while `Some(ns)`, this node publishes `ns` as its failover delay in place of its estimate, on every
   /// shard at once (A-363, A-414): the bound of every wait that bounds a failover (a forward, the location round, a held
   /// reply, a takeover's attempts) and the term of the leases that read it (the write lease, a landing's target lease,
@@ -5845,6 +6116,7 @@ async fn init_shard(
     injected_serve_delay_ns: None,
     injected_forward_answer_delay_ns: None,
     injected_content_ack_delay_ns: None,
+    injected_credential_deafness: false,
     injected_forward_silence: None,
     injected_takeover_silence: std::collections::BTreeSet::new(),
     injected_holder_silence: std::collections::BTreeSet::new(),
@@ -5955,6 +6227,7 @@ async fn init_shard(
     pending_green_materializations: std::collections::BTreeMap::new(),
     pending_repositories: std::collections::BTreeMap::new(),
     adopted_names: std::collections::BTreeMap::new(),
+    increment_buffer: Default::default(),
   };
   slices
     .piece_done("the secrets, failover and the shard's state")
@@ -6253,6 +6526,10 @@ fn purge_write_log_timed(
     _ => crate::write_log::Purged::default(),
   };
   learn_give_back_rate(s, purged.walked, spent_since(started, cpu()));
+  s.count(
+    WRITE_LOG_PURGED,
+    u64::try_from(purged.bytes).unwrap_or(u64::MAX),
+  );
   (purged.bytes, purged.more)
 }
 
@@ -6588,6 +6865,10 @@ async fn purge_if_idle() -> GiveBack {
     let step = state::with_state(|s| {
       let allocations = s.store.content.arena().allocations();
       let idle = allocations == s.purge_seen_allocations;
+      s.count(
+        CONTENT_ALLOCATIONS_SEEN,
+        allocations.saturating_sub(s.purge_seen_allocations),
+      );
       s.purge_seen_allocations = allocations;
       if !idle {
         s.count(TICKS_BUSY, 1);
@@ -6605,6 +6886,10 @@ async fn purge_if_idle() -> GiveBack {
       };
       let bytes = purged.bytes.saturating_add(log);
       s.count(CONTENT_PURGED, u64::try_from(bytes).unwrap_or(u64::MAX));
+      s.count(
+        CONTENT_PURGED_ARENA,
+        u64::try_from(purged.bytes).unwrap_or(u64::MAX),
+      );
       s.count(
         CONTENT_PURGE_KEPT_SHORT,
         u64::try_from(purged.kept_short).unwrap_or(u64::MAX),
@@ -6665,6 +6950,16 @@ pub const TICKS_DEFERRED: &str = "content.ticks.deferred";
 pub const TICKS_BUSY: &str = "content.ticks.busy";
 /// Counter: purge steps that found the shard idle, so the purge ran (A-105).
 pub const TICKS_IDLE: &str = "content.ticks.idle";
+/// Counter: of [`CONTENT_PURGED`], the content arena's free pages an idle step purged (A-105), apart from the dead
+/// recovery memory ([`RECOVERY_RETURNED`]) and the emptied write log ([`WRITE_LOG_PURGED`]) it counts too (goal 93 P7:
+/// svnsync's 34.2 GB of `content.purged_bytes` named by kind). Format: a counter name in the status report.
+pub const CONTENT_PURGED_ARENA: &str = "content.purged_arena_bytes";
+/// Counter: of [`CONTENT_PURGED`], the emptied write log's pages an idle step gave back
+/// (`crate::write_log::WriteLog::purge`). Format: a counter name in the status report.
+pub const WRITE_LOG_PURGED: &str = "write_log.purged_bytes";
+/// Counter: the content arena's allocations the idle sweep saw made since its look before, each of its steps busy or
+/// idle: what a purge of free pages may be refilled by (goal 93 P7). Format: a counter name in the status report.
+pub const CONTENT_ALLOCATIONS_SEEN: &str = "content.allocations_seen";
 
 /// The pressure hold across a daemon's shards (§4.2, admission.md §5.5), from the host's free memory at the daemon's
 /// first sample (`baseline`) and now (`available`), the daemon's own resident growth since then (`own_growth`), and its
@@ -10046,13 +10341,29 @@ mod tests {
     }
   }
 
+  /// The git root tree id of `green`'s map head on this shard (`vcs_store::paths::Head::trees`), as its made commit
+  /// names it; none where the store keeps no map for it.
+  fn green_tree_id(
+    state: &crate::state::ShardState,
+    green: slates_client::VolumeId,
+  ) -> Option<slates_git::object_name::ObjectId> {
+    let green = slates_db::catalog::VolumeId { bytes: green.bytes };
+    let repository = crate::vcs_store::paths::git_repository_of(state, green)?;
+    let (content, git) = state.vcs_stores.git_ref(repository)?;
+    let head = git.heads.get(&crate::vcs_store::green_key(green))?;
+    git.trees.as_ref()?.id(content, head.trees).ok()
+  }
+
   /// A-767 C1 step 2b (main's ruling (a) of 2026-11-22 02:52: the image records the windows let go, and restore keeps
   /// them; the recovery oracle's shape, `crates/db/tests/model.rs`). Do: on a daemon over a retained anchor segment and
   /// content object, write `main`'s one file of 1 MiB in a work and submit it; then three times let go a seeded choice of
   /// its still-held windows, publish, stop and start a successor; at the end bring the object back by its bytes. Expect:
   /// each successor's content store whole as its predecessor published it (the same windows let go with the same
-  /// lengths, lists and names), none of the image's pieces refused, at least one window let go in all, and the object
-  /// brought back whole by its identity, the same bytes.
+  /// lengths, lists and names), none of the image's pieces refused, its green's map made again with no step refused and
+  /// its git root tree the predecessor's by id, at least one window let go in all, and the object brought back whole by
+  /// its identity, the same bytes. Red at 11168fab3 (main's bisect of 2026-11-27 11:01): the recovery's remake met the
+  /// file's window let go and was refused (`vcs_paths.refused` 1, no map), and `release_unheld` freed the file's list,
+  /// name and let-go window; before it, the remake hashed the short file and named another tree without a word.
   #[test]
   fn t_c1_windows_let_go_survive_warm_restarts_whole_and_come_back_by_their_bytes() {
     use slates_anchor::AnchorSegment;
@@ -10114,7 +10425,7 @@ mod tests {
           Some(work)
         });
         let Some(work) = work else {
-          return Vec::new();
+          return (Vec::new(), green);
         };
         // A git green's submit is a client's recorded request (A-896), awaited from a task of the shard: its
         // refinement, made commit and whole build run as the shard's own tasks run them.
@@ -10130,7 +10441,7 @@ mod tests {
           ),
           "{submitted:?}"
         );
-        on_state(|state| {
+        let windows = on_state(|state| {
           let window = state
             .vcs_stores
             .content()
@@ -10139,14 +10450,21 @@ mod tests {
             .chunks(window)
             .map(slates_vcs::ContentId::of)
             .collect::<Vec<_>>()
-        })
+        });
+        (windows, green)
       },
       crate::test_store::HISTORY_PATIENCE,
     );
+    let (windows, green) = windows;
     assert!(windows.len() > 1, "the file past one window");
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut daemon = first;
+    // The landed pack's windows the replays let go again at their numbers, all rounds told: the rule's non-vacuity.
+    let mut packs_let_go_again = 0u64;
     for _round in 0..3 {
+      // The file's own windows, which the remake brings back; any other let go is a landed pack's (the flip's).
+      let file: std::collections::BTreeSet<slates_vcs::ContentId> =
+        windows.iter().copied().collect();
       let windows = windows.clone();
       let mut picked = seed;
       let published = daemon
@@ -10161,7 +10479,7 @@ mod tests {
           // item 2b): turned to its end here, so the store published is the one observed.
           while crate::vcs_store::let_go_turn(state) {}
           let_go_picked(state, &windows, &mut pick);
-          store_whole(state)
+          (store_whole(state), green_tree_id(state, green))
         })
         .unwrap();
       seed = seed.wrapping_add(1);
@@ -10170,7 +10488,7 @@ mod tests {
       daemon = super::Daemon::start(&profile, config.clone(), source()).unwrap();
       let shard = daemon.shards.first().copied();
       let seen = daemon
-        .observe(shard, |state| {
+        .observe(shard, move |state| {
           // The recovery's replay read the landed pack whole and owes its let-go again (`vcs_store::put_changeset`),
           // queued a slice a turn: turned to its end before the store is compared.
           while crate::vcs_store::let_go_turn(state) {}
@@ -10178,15 +10496,52 @@ mod tests {
           (
             store_whole(state),
             count(crate::vcs_store::NODES_UNRESTORED),
+            count(crate::vcs_store::paths::REFUSED),
+            green_tree_id(state, green),
+            (
+              count(crate::vcs_store::paths::REMAKE_BROUGHT_BACK),
+              count(crate::vcs_store::paths::REMAKE_KEPT),
+            ),
+            (
+              count(crate::vcs_store::REPLAY_LET_GO_AGAIN),
+              count(crate::vcs_store::REPLAY_KEPT_AGAIN),
+            ),
           )
         })
         .unwrap();
+      assert!(published.1.is_some(), "the predecessor's green has a map");
+      // The file's windows let go the remake brought back to hash the file and let go again; the landed pack's,
+      // which the flip let go, the replay read back and let go again at the numbers the image had them at
+      // (`vcs_store::let_go_owed_now`, main 01a20182's ruling of 2026-11-27 17:22), none renumbered.
+      let (file_away, pack_away) = published.0.as_ref().map_or((0, 0), |(aways, _, _)| {
+        let file_away = aways
+          .iter()
+          .filter(|(at, _)| file.contains(&at.identity))
+          .count();
+        let pack_away = aways.len() - file_away;
+        (
+          u64::try_from(file_away).unwrap(),
+          u64::try_from(pack_away).unwrap(),
+        )
+      });
       assert_eq!(
         seen,
-        (published, 0),
-        "the store whole as published, none refused"
+        (
+          published.0,
+          0,
+          0,
+          published.1,
+          (file_away, 0),
+          (pack_away, 0)
+        ),
+        "the store whole as published, none refused, the green's map made again to the same tree"
       );
+      packs_let_go_again += pack_away;
     }
+    assert!(
+      packs_let_go_again > 0,
+      "a landed pack's window let go again at its number by a replay"
+    );
     let blob_back = blob.clone();
     let after = daemon
       .observe(daemon.shards.first().copied(), move |state| {
@@ -11622,13 +11977,20 @@ mod tests {
   fn owe_next_part(state: &mut crate::state::ShardState, which: u8, at: usize) {
     let name = oracle_names_log(which);
     let register = name.register();
-    let from = state
+    // The log's next position, as its repository's own positions rise: past every part owed and past its committed
+    // floor (A-919 (C), main 01a20182's ruling of 2026-11-27 13:42), so a position let go is never made again.
+    let held_end = state
       .state_logs
       .parts()
       .filter(|(owed, ..)| *owed == register)
       .map(|(_, position, _)| position)
       .max()
       .unwrap_or(0);
+    let floor = state
+      .state_logs
+      .floor(register)
+      .map_or(0, |floor| floor.position);
+    let from = held_end.max(floor);
     let slates_db::catalog::LogName::State { repository, log } = name else {
       return;
     };
@@ -11734,12 +12096,16 @@ mod tests {
         _ if which == 0 => HeldStep::Checkpoint,
         _ => HeldStep::Delta,
       });
-      let mut runner = proptest::test_runner::TestRunner::new(slates_test_seeds::unseeded(
-        proptest::test_runner::Config {
-          cases: slates_test_seeds::cases(64),
-          ..proptest::test_runner::Config::default()
-        },
-      ));
+      let mut runner = proptest::test_runner::TestRunner::new(
+        slates_test_seeds::seeded(
+          proptest::test_runner::Config {
+            cases: slates_test_seeds::cases(64),
+            ..proptest::test_runner::Config::default()
+          },
+          include_str!("daemon.proptest-regressions"),
+        )
+        .unwrap(),
+      );
       // The runner's case is an `Fn`, so each case borrows the one shard's state through a cell.
       let cell = std::cell::RefCell::new(state);
       let outcome = runner.run(&proptest::collection::vec(step, 1..60), |steps| {

@@ -2021,7 +2021,7 @@ impl Oracle {
 
   /// A one-byte file at `path` and its attribute: an overwrite where a file stands, refused where a directory does.
   fn put(&mut self, path: &str, byte: u8, census: &mut Census) -> Result<(), TestCaseError> {
-    census.changed_beneath += usize::from(self.green.copy_above(path).is_some());
+    census.changed_beneath += usize::from(self.green.copy_above(path, self.green.head()).is_some());
     let mut next = self.model.current();
     let stands = next.files.contains_key(path) || !next.dirs.contains(path);
     let mut work = Work::default();
@@ -2054,7 +2054,7 @@ impl Oracle {
     if !next.files.contains_key(path) {
       return Ok(());
     }
-    census.changed_beneath += usize::from(self.green.copy_above(path).is_some());
+    census.changed_beneath += usize::from(self.green.copy_above(path, self.green.head()).is_some());
     let mut work = Work::default();
     work.unlink(path);
     if next
@@ -2704,7 +2704,7 @@ fn every_key_by_a_whole_walk(green: &Green, root: &str) -> Vec<super::IdentityKe
   use super::{IdentityKey, union_keys};
   let inside = |path: &String| in_tree(path, root);
   let mut keys = Vec::new();
-  let files = union_keys(green.content.keys(), green.content_history.keys().cloned());
+  let files = union_keys(green.content.keys(), green.content_history.keys());
   keys.extend(files.filter(inside).map(IdentityKey::File));
   let specials = union_keys(green.specials.keys(), green.special_history.keys().cloned());
   keys.extend(specials.filter(inside).map(IdentityKey::Special));
@@ -2908,4 +2908,312 @@ fn a_resolutions_end_with_a_copy_is_taken_an_entry_a_unit() {
     entries > 2 * SPLIT_FILES as u64 && units == entries,
     "{entries} entries in {units} units"
   );
+}
+
+/// The identity a reader reads of `green` at its head, folding what is owed, with the fold's bookkeeping after it.
+fn identity_read(green: &mut Green) -> String {
+  let identity = green.head_identity();
+  format!("{} {identity:?} {:?}", green.head(), green.identity_folded)
+}
+
+/// A-752 part 3c U7 (the fold's copy reads bounded by the head; main 01a20182's ruling of 2026-11-28 03:33). Do: on a
+/// serial twin and a staged green, make `src/a` and `dst/a` (left unfolded on the staged one); at version 2 replace
+/// `dst` with `src`, staged one unit a step, a reader folding the identity between every two steps from the first, the
+/// second and so on (fresh twins each time); then published, the serial twin given it whole. Expect every read between
+/// the steps the serial twin's at version 1, and after the publish its at version 2. Red with the head bound taken off:
+/// the fold of `dst/a`, which the copy brings `src/a`'s value, read the stage's copy record above the head
+/// (`copies_above_after`, `copy_entries_after`).
+#[test]
+fn a_readers_fold_between_a_staged_copys_turns_reads_no_copy_above_the_head() {
+  for from in 0u64.. {
+    let (mut serial, mut staged) = (Green::new(), Green::new());
+    let mut made = Work::default();
+    made.create("src/a", b"source").create("dst/a", b"replaced");
+    for green in [&mut serial, &mut staged] {
+      accept(green, &made, 1);
+    }
+    let at_head = identity_read(&mut serial);
+    let mut replace = Work::exclusive();
+    replace.replace("src", "dst", 1);
+    let inc = replace.at(2, staged.head());
+    let Judgment::Accepted(held) = staged.judge(&inc) else {
+      panic!("the replace was not accepted");
+    };
+    let mut staging = staged.begin_staging(held);
+    let mut read = false;
+    loop {
+      let stepped = staged.staging_step(&mut staging, &mut || true);
+      if staging.units() > from {
+        read = true;
+        assert_eq!(
+          identity_read(&mut staged),
+          at_head,
+          "a reader's fold saw the stage at unit {}",
+          staging.units()
+        );
+      }
+      if let super::StagingStep::Staged = stepped {
+        break;
+      }
+    }
+    assert!(staged.publish(staging).is_some(), "published");
+    accept(&mut serial, &replace, 2);
+    assert_eq!(identity_read(&mut staged), identity_read(&mut serial));
+    if !read {
+      break;
+    }
+  }
+}
+
+/// Every path of the staged-commit tests ([`super::fold_tests::PATHS`]) made as an eight-byte file.
+fn made_eight() -> Work {
+  let mut work = Work::default();
+  for path in super::fold_tests::PATHS {
+    work.create(path, b"made0123");
+  }
+  work
+}
+
+/// One byte of each named file overwritten in place (`changes`: the path's place, the byte's offset, the byte): the
+/// change the history's layered re-anchor takes (A-803).
+fn overwrites(changes: &[(usize, u8, u8)]) -> Work {
+  let mut work = Work::default();
+  for (index, at, byte) in changes {
+    let path = super::fold_tests::PATHS[*index % super::fold_tests::PATHS.len()];
+    work.overwrite(path, u64::from(*at % 8), &[*byte]);
+  }
+  work
+}
+
+/// The overwrite works [`proptest`] generates: one to six, each of one to three bytes.
+fn overwrite_works() -> impl Strategy<Value = Vec<Vec<(usize, u8, u8)>>> {
+  prop::collection::vec(
+    prop::collection::vec((0usize..5, any::<u8>(), any::<u8>()), 1..4),
+    1..7,
+  )
+}
+
+/// A green given every path ([`made_eight`]) and then `works` whole.
+fn overwritten(works: &[Vec<(usize, u8, u8)>]) -> Green {
+  let mut green = Green::new();
+  accept(&mut green, &made_eight(), 1);
+  for (id, changes) in (2u64..).zip(works) {
+    accept(&mut green, &overwrites(changes), id);
+  }
+  green
+}
+
+/// Gives up the stage of `works`' last work after `turns` steps on a green given the others: whether it finished within
+/// its turns, refused where the content history, the content map's live blocks and nodes or any chunk's holds were left
+/// otherwise than before.
+fn overwrite_given_up_after(works: &[Vec<(usize, u8, u8)>], turns: u64) -> Result<bool, String> {
+  let Some((last, before)) = works.split_last() else {
+    return Ok(true);
+  };
+  let mut green = overwritten(before);
+  let inc = overwrites(last).at(u64::MAX, green.head());
+  let Judgment::Accepted(held) = green.judge(&inc) else {
+    return Ok(true);
+  };
+  let history = super::publish_tests::content_history_held(&green);
+  let (live, holds) = (green.content.live(), green.chunks.holds());
+  let mut staging = green.begin_staging(held);
+  for _ in 0..turns {
+    if let super::StagingStep::Staged = green.staging_step(&mut staging, &mut || true) {
+      return Ok(true);
+    }
+  }
+  green.abandon_staging(staging);
+  if super::publish_tests::content_history_held(&green) != history {
+    return Err(format!(
+      "a stage given up after {turns} turns left the content history changed"
+    ));
+  }
+  let left = green.content.live();
+  if left != live {
+    return Err(format!(
+      "a stage given up after {turns} turns left (blocks, nodes) {left:?}, from {live:?}"
+    ));
+  }
+  // Every chunk's holds as before: a recount from the values' pieces leaves out a layered anchor's layers, which hold
+  // the overwritten bytes of the history the serial commits made (A-803).
+  let left = green.chunks.holds();
+  if left != holds {
+    return Err(format!(
+      "a stage given up after {turns} turns left chunk holds {left:?}, from {holds:?}"
+    ));
+  }
+  Ok(false)
+}
+
+proptest! {
+  #![proptest_config(slates_test_seeds::unseeded(ProptestConfig::default()))]
+
+  /// A-752 part 3c U8 (a staged overwrite re-anchors its own copies in full; main 01a20182's rulings of 2026-11-28 01:29
+  /// and 04:01). Do: on a serial twin and a staged green, every path made; then generated works overwriting a byte of a
+  /// standing file in place, the change the history's layered re-anchor takes; each staged one unit a step on the
+  /// staged green, the published content history and every value's bytes read through the chunks between every two
+  /// steps, then published, and given whole to the serial twin. Expect the published history held as before between
+  /// the steps, every version's bytes the twin's after each publish, and the chunk guard. Red with a stage allowed the
+  /// layered route: it repoints the path's shared anchor chunk, which the published values name.
+  #[test]
+  fn a_staged_overwrite_re_anchors_its_own_copies_and_leaves_the_published_anchor(steps in overwrite_works()) {
+    let (mut serial, mut staged) = (overwritten(&[]), overwritten(&[]));
+    for (id, changes) in (2u64..).zip(&steps) {
+      let inc = overwrites(changes).at(id, staged.head());
+      let version = super::publish_tests::content_history_unseen(&mut staged, &inc).map_err(TestCaseError::fail)?;
+      let expected = accept(&mut serial, &overwrites(changes), id);
+      prop_assert_eq!(version, Some(expected));
+      prop_assert_eq!(
+        super::publish_tests::content_bytes_read(&staged),
+        super::publish_tests::content_bytes_read(&serial)
+      );
+      // Every chunk's holds the serial twin's, as a multiset (the two allocate slots in their own orders): a layered
+      // anchor's layers hold their chunks outside any value, so the recount from the values' pieces is not this
+      // history's guard.
+      let counts = |green: &Green| {
+        let mut counts: Vec<usize> = green.chunks.holds().into_values().collect();
+        counts.sort_unstable();
+        counts
+      };
+      prop_assert_eq!(counts(&staged), counts(&serial));
+    }
+  }
+
+  /// A-752 part 3c U8 (a staged overwrite given up at every turn). Expect the content history, the content map's live
+  /// blocks and nodes, and every chunk's holds as before.
+  #[test]
+  fn a_staged_overwrite_given_up_at_any_turn_leaves_the_content_history_as_it_was(steps in overwrite_works()) {
+    for end in 1..=steps.len() {
+      let prefix = steps.get(..end).unwrap_or_default();
+      for turns in 0u64.. {
+        if overwrite_given_up_after(prefix, turns).map_err(TestCaseError::fail)? {
+          break;
+        }
+      }
+    }
+  }
+}
+
+/// A-752 part 3c Unit A's layered re-anchor under a stage (main 01a20182's ruling L2 of 2026-11-28 05:16), one scene
+/// driven both ways: every path made, `a`'s latest value its anchor whole, then a byte of `a` overwritten in place, staged. `readers`: a reader looking between every two steps (the stage spread over turns),
+/// or none (driven in one call). `publish`: published, or given up at its end. Expect the layered route taken under the
+/// stage (non-vacuous), the published content history's values' bytes read through the chunks as before until the
+/// publish, and after it the serial twin's bytes; given up, the history and every chunk's holds as before.
+fn layered_under_a_stage(readers: bool, publish: bool) -> Result<(), String> {
+  let (mut serial, mut staged) = (overwritten(&[]), overwritten(&[]));
+  let before = super::publish_tests::content_history_held(&staged);
+  let holds = staged.chunks.holds();
+  let edit = || overwrites(&[(0, 3, b'X')]);
+  let inc = edit().at(2, staged.head());
+  let Judgment::Accepted(held) = staged.judge(&inc) else {
+    return Err("the overwrite was not accepted".to_owned());
+  };
+  let layered_before = staged.staged_layered;
+  let mut staging = staged.begin_staging(held);
+  loop {
+    let stepped = staged.staging_step(&mut staging, &mut || true);
+    if readers && super::publish_tests::content_history_held(&staged) != before {
+      return Err(format!(
+        "a reader saw the stage's content history at unit {}",
+        staging.units()
+      ));
+    }
+    if let super::StagingStep::Staged = stepped {
+      break;
+    }
+  }
+  if !publish {
+    staged.abandon_staging(staging);
+    if super::publish_tests::content_history_held(&staged) != before
+      || staged.chunks.holds() != holds
+    {
+      return Err(
+        "a layered stage given up left the history or a chunk's holds changed".to_owned(),
+      );
+    }
+    return Ok(());
+  }
+  staged.publish(staging).ok_or("not published")?;
+  if staged.staged_layered <= layered_before {
+    return Err("no layered re-anchor was taken under the stage".to_owned());
+  }
+  accept(&mut serial, &edit(), 2);
+  let (staged_read, serial_read) = (
+    super::publish_tests::content_bytes_read(&staged),
+    super::publish_tests::content_bytes_read(&serial),
+  );
+  if staged_read != serial_read {
+    return Err(format!(
+      "published {staged_read} against the serial twin's {serial_read}"
+    ));
+  }
+  Ok(())
+}
+
+#[test]
+fn a_layered_re_anchor_under_a_stage_driven_in_one_call_reads_as_the_serial_twins() {
+  layered_under_a_stage(false, true).unwrap();
+  layered_under_a_stage(false, false).unwrap();
+}
+
+#[test]
+fn a_layered_re_anchor_under_a_stage_spread_over_turns_is_unseen_and_given_up_whole() {
+  layered_under_a_stage(true, true).unwrap();
+  layered_under_a_stage(true, false).unwrap();
+}
+
+/// A-752 part 3c U8 regression: a no-op overwrite (`before == after`, e.g. writing `'0'` at byte 4
+/// of `b"made0123"`) followed by a real overwrite must produce identical bytes and chunk hold counts
+/// between serial and staged greens without promoting the serial path into a `PathTree`.
+#[test]
+fn a_noop_overwrite_then_real_overwrite_keeps_serial_and_staged_chunk_holds_identical() {
+  let steps = [vec![(0usize, 28u8, 48u8)], vec![(0usize, 0u8, 0u8)]];
+  let (mut serial, mut staged) = (overwritten(&[]), overwritten(&[]));
+  for (id, changes) in (2u64..).zip(&steps) {
+    let inc = overwrites(changes).at(id, staged.head());
+    let version = super::publish_tests::content_history_unseen(&mut staged, &inc).unwrap();
+    let expected = accept(&mut serial, &overwrites(changes), id);
+    assert_eq!(version, Some(expected));
+    assert_eq!(
+      super::publish_tests::content_bytes_read(&staged),
+      super::publish_tests::content_bytes_read(&serial)
+    );
+    let counts = |green: &Green| {
+      let mut counts: Vec<usize> = green.chunks.holds().into_values().collect();
+      counts.sort_unstable();
+      counts
+    };
+    assert_eq!(counts(&staged), counts(&serial));
+  }
+}
+
+/// A-752 part 3c U8 + Wave 8C regression: overlapping `Overwrite` ops at the same offset (e.g.
+/// `[(3, 25, 0), (3, 169, 0)]`, both targeting offset 1) must not take `overlay_inplace` (which
+/// requires strictly disjoint overwrites to match `apply_over`), nor promote `serial` to a
+/// `PathTree`; both serial and staged greens must agree on bytes and chunk hold counts across
+/// subsequent overwrites.
+#[test]
+fn overlapping_overwrites_match_apply_over_and_keep_serial_and_staged_identical() {
+  let steps = [
+    vec![(3usize, 25u8, 0u8), (3usize, 169u8, 0u8)],
+    vec![(3usize, 0u8, 0u8)],
+  ];
+  let (mut serial, mut staged) = (overwritten(&[]), overwritten(&[]));
+  for (id, changes) in (2u64..).zip(&steps) {
+    let inc = overwrites(changes).at(id, staged.head());
+    let version = super::publish_tests::content_history_unseen(&mut staged, &inc).unwrap();
+    let expected = accept(&mut serial, &overwrites(changes), id);
+    assert_eq!(version, Some(expected));
+    assert_eq!(
+      super::publish_tests::content_bytes_read(&staged),
+      super::publish_tests::content_bytes_read(&serial)
+    );
+    let counts = |green: &Green| {
+      let mut counts: Vec<usize> = green.chunks.holds().into_values().collect();
+      counts.sort_unstable();
+      counts
+    };
+    assert_eq!(counts(&staged), counts(&serial));
+  }
 }

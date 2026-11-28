@@ -231,7 +231,7 @@ fn assert_parked_until_its_job(driven: &Driven) {
   );
 }
 
-/// A-787 part 2 (the job's task; main's ruling of 2026-11-24 02:17) + A-892 (`clear_work` on accept). Do: make a work
+/// A-787 part 2 (the job's task; main's ruling of 2026-11-24 02:17) + A-940 (`clear_work` on accept). Do: make a work
 /// on a green re-indenting the green's 2,000-function file whole, and submit it as a client's recorded request, the
 /// shard's own refinement task running its job, awaited. Expect: the submit parked on its refinement and was answered
 /// once the job ended, accepted; the job refined and prepared the submit (`[1, 0, 1, 1, 0]`, consumed by the submit via
@@ -260,7 +260,7 @@ fn t_a787_a_recorded_submit_parks_until_its_refinements_task_ends_in_turns() {
   );
   assert!(
     task.kept.is_none(),
-    "accepting the submit clears the stale refinement entry (A-892)"
+    "accepting the submit clears the stale refinement entry (A-940)"
   );
   assert!(turns > 1, "the job took turns: {turns}");
 }
@@ -365,6 +365,6 @@ fn a_refinement_whose_base_was_let_go_brings_it_back_and_refines() {
   );
   assert!(
     driven.kept.is_none(),
-    "accepting the submit clears the stale refinement entry (A-892)"
+    "accepting the submit clears the stale refinement entry (A-940)"
   );
 }

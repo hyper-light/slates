@@ -35,9 +35,13 @@ use crate::object_name::{Kind, MAX_RAW_LEN, ObjectFormat, ObjectId};
 
 use super::naming::kind_of;
 
+/// Format: the common fixed bytes of an in-pack object row's payload before any commit or tag part:
+/// its type, its length and position, and its in-pack entry (four words).
+const OBJECT_BASE_BYTES: usize = 1 + 6 * WORD_BYTES;
+
 /// Format: the most bytes of an object row's payload but a commit's part: its type, its length and position, an
 /// in-pack row's entry (four words), and an annotated tag's target position (one word).
-pub const OBJECT_PAYLOAD_BYTES: usize = 1 + 7 * WORD_BYTES;
+pub const OBJECT_PAYLOAD_BYTES: usize = OBJECT_BASE_BYTES + WORD_BYTES;
 
 /// Format: the bytes of a commit's part but its parents: three words and the parents' count.
 pub const COMMIT_PART_BYTES: usize = 3 * WORD_BYTES + COUNT_BYTES;
@@ -153,6 +157,32 @@ impl Ord for RowKey {
   fn cmp(&self, other: &Self) -> Ordering {
     self.as_slice().cmp(other.as_slice())
   }
+}
+
+/// Format: the parents an object row's commit part is bounded for in [`held_bytes_per_object`]: a merge's two, so the
+/// bound holds for every commit but an octopus merge, which adds a word a further parent.
+const PARENTS_BOUNDED: usize = 2;
+
+/// Derived: the most bytes one object's rows hold in its repository's index once sealed, by the index's own layout
+/// (`slates_vcs::index::held_bytes_per_row`): its object row (key [`OBJECT_KEY`] and the id; one content named, the
+/// pack it lies in or its own; a payload of `OBJECT_BASE_BYTES` and a commit's part, [`COMMIT_PART_BYTES`] and
+/// `PARENTS_BOUNDED` parents' words, which bounds a blob's, a tree's and an annotated tag's from above since a row
+/// never carries both a commit part and a tag target) and its position row (key [`POSITION_KEY`] and a word; no content;
+/// the id as payload). For SHA-1: 161 and 44 bytes, two filter bytes each included, 205 in all; SHA-256: 229 (held to a
+/// real index: 20,000 objects' rows hold 171 bytes an object). The `R` of C5's held bound (`2N + O × R + W`, main's
+/// ruling B of 2026-11-26), with the names row the server keeps an object beside it. Saturating where the integers
+/// cannot hold it.
+pub fn held_bytes_per_object(format: ObjectFormat) -> u64 {
+  let id = format.raw_len();
+  let object_payload = OBJECT_BASE_BYTES
+    .saturating_add(COMMIT_PART_BYTES)
+    .saturating_add(PARENTS_BOUNDED.saturating_mul(WORD_BYTES));
+  let object = slates_vcs::index::held_bytes_per_row(id.saturating_add(1), 1, object_payload);
+  let position = slates_vcs::index::held_bytes_per_row(WORD_BYTES.saturating_add(1), 0, id);
+  object
+    .zip(position)
+    .and_then(|(object, position)| object.checked_add(position))
+    .unwrap_or(u64::MAX)
 }
 
 /// The key of `id`'s object row.

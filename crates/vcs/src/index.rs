@@ -56,11 +56,11 @@ use std::mem::{size_of, take};
 use std::ops::Bound;
 
 use crate::content::{ContentId, ContentRefused, ContentStore, Stored};
-use crate::filter::{KeyFilter, KeyHash};
+use crate::filter::{KeyFilter, KeyHash, bytes_per_key_most};
 use crate::rule::Compaction;
 use crate::table::{
-  RowRef, TABLE_FRAME_BYTES, TableBuilder, TableRefused, TableView, compare_keys, encode_body,
-  key_prefix_at, row_bytes,
+  RowRef, TABLE_FRAME_BYTES, TableBuilder, TableIter, TableRefused, TableView, body_len,
+  compare_keys, encode_body, key_prefix_at, row_bytes, row_len,
 };
 
 /// Shape: what one tail row costs the budget beyond its key's and its body's bytes: its boxed key and boxed body, the
@@ -78,9 +78,22 @@ pub const TIER_RATIO: u64 = 2;
 /// Derived: the base of the size-tiered bound's logarithm, [`TIER_RATIO`] + 1 (three).
 pub const TIER_BASE: u64 = TIER_RATIO.saturating_add(1);
 
-/// Shape: what one table of a run costs the budget beside the store beyond its first key's bytes:
-/// its fence record plus its 8-byte L1-resident search prefix. Derived from the types.
+/// Shape: what one table of a run costs the budget beside the store beyond its first and last keys'
+/// bytes: its fence record plus its 8-byte L1-resident search prefix. Derived from the types.
 pub const FENCE_SLOT_BYTES: usize = size_of::<Fence>() + size_of::<u64>();
+
+/// Derived: the most bytes one sealed row holds in the store, its key `key_len` bytes and its body naming `contents`
+/// contents with a `payload_len`-byte payload: its bytes in a table ([`crate::table::row_len`] of its key and of
+/// [`crate::table::body_len`]) and its key's bits in its run's filter at the most a key takes
+/// (`crate::filter::bytes_per_key_most`). A run's fences and its filter's rounding to words are a table's and a run's,
+/// not a row's, and a tail row's slot ([`TAIL_SLOT_BYTES`]) is the tail's, a window's rows at most: neither grows with
+/// the rows, so neither is here. `None` past the integers. What a repository's held cost a row is read from (C5's `R`,
+/// `slates_git::store::rows::held_bytes_per_object`).
+pub fn held_bytes_per_row(key_len: usize, contents: usize, payload_len: usize) -> Option<u64> {
+  let body = body_len(contents, payload_len)?;
+  let row = u64::try_from(row_len(key_len, body)?).ok()?;
+  row.checked_add(bytes_per_key_most())
+}
 
 /// Why the index refused a request. Each leaves the index and the store as they were, unless it says otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,20 +182,42 @@ pub struct IndexCounters {
   pub filter_rejections: u64,
 }
 
-/// One table of a run: its identity, the byte range of its first key inside its [`Run`]'s
+/// One table of a run: its identity, the byte ranges of its first and last keys inside its [`Run`]'s
 /// contiguous `fence_keys` buffer (zero per-table heap allocations), and its row count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fence {
   table: ContentId,
   first_start: u32,
   first_len: u32,
+  /// The table's last key: with `first`, the keys it can hold, so a range walk reads a table only
+  /// where its range meets the walk's ([`Index::iter_range`]).
+  last_start: u32,
+  last_len: u32,
   rows: u64,
 }
 
+impl Fence {
+  /// First key slice inside the owning run's `fence_keys` buffer.
+  #[inline]
+  fn first<'a>(&self, keys: &'a [u8]) -> &'a [u8] {
+    let start = usize::try_from(self.first_start).unwrap_or(0);
+    let end = start.saturating_add(usize::try_from(self.first_len).unwrap_or(0));
+    keys.get(start..end).unwrap_or_default()
+  }
+
+  /// Last key slice inside the owning run's `fence_keys` buffer.
+  #[inline]
+  fn last<'a>(&self, keys: &'a [u8]) -> &'a [u8] {
+    let start = usize::try_from(self.last_start).unwrap_or(0);
+    let end = start.saturating_add(usize::try_from(self.last_len).unwrap_or(0));
+    keys.get(start..end).unwrap_or_default()
+  }
+}
+
 /// A run (module docs): its tables in key order, their L1-compact big-endian 8-byte key prefixes
-/// (`prefixes`), their contiguous first-key bytes (`fence_keys`), their rows and their bytes (what
-/// the size-tiered rule weighs, [`Index::tiered_due`]), what their fences and its key filter
-/// charged the store, whether another index may hold its tables too (set at a fork or when a
+/// (`prefixes`), their contiguous first- and last-key bytes (`fence_keys`), their rows and their
+/// bytes (what the size-tiered rule weighs, [`Index::tiered_due`]), what their fences and its key
+/// filter charged the store, whether another index may hold its tables too (set at a fork or when a
 /// table's bytes were stored already; read again from the store's counts before each merge), and
 /// its key filter ([`crate::filter`]; none in a fork's copy).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,17 +239,22 @@ impl Run {
     prefixes: &mut Vec<u64>,
     fence_keys: &mut Vec<u8>,
     table: ContentId,
-    first: &[u8],
+    (first, last): (&[u8], &[u8]),
     rows: u64,
   ) {
-    let start = u32::try_from(fence_keys.len()).unwrap_or(u32::MAX);
-    let len = u32::try_from(first.len()).unwrap_or(u32::MAX);
+    let first_start = u32::try_from(fence_keys.len()).unwrap_or(u32::MAX);
+    let first_len = u32::try_from(first.len()).unwrap_or(u32::MAX);
     fence_keys.extend_from_slice(first);
+    let last_start = u32::try_from(fence_keys.len()).unwrap_or(u32::MAX);
+    let last_len = u32::try_from(last.len()).unwrap_or(u32::MAX);
+    fence_keys.extend_from_slice(last);
     prefixes.push(key_prefix_at(first, 0));
     fences.push(Fence {
       table,
-      first_start: start,
-      first_len: len,
+      first_start,
+      first_len,
+      last_start,
+      last_len,
       rows,
     });
   }
@@ -226,6 +266,19 @@ impl Run {
     let start = usize::try_from(fence.first_start).ok()?;
     let end = start.checked_add(usize::try_from(fence.first_len).ok()?)?;
     self.fence_keys.get(start..end)
+  }
+
+  /// The fences of the tables whose keys can meet `[start, end)`: from the first whose last key is not before `start`
+  /// to the last whose first key is before `end` ([`Run::rows_range`]'s tables).
+  fn fences_meeting(&self, (start, end): (&[u8], &[u8])) -> &[Fence] {
+    let from = self
+      .fences
+      .partition_point(|fence| fence.last(&self.fence_keys) < start);
+    let to = self
+      .fences
+      .partition_point(|fence| fence.first(&self.fence_keys) < end)
+      .max(from);
+    self.fences.get(from..to).unwrap_or_default()
   }
 
   /// A fork's copy of this run: its fences, charged for them alone, and no key filter (module docs, "A fork").
@@ -247,12 +300,22 @@ impl Run {
   /// dereferences.
   #[inline]
   fn fence_index(&self, key: &[u8]) -> Option<usize> {
+    if self.fences.len() == 1 {
+      return self
+        .fence_key(0)
+        .is_some_and(|first| first <= key)
+        .then_some(0);
+    }
     let key_prefix = key_prefix_at(key, 0);
     let after = self.prefixes.partition_point(|&prefix| prefix < key_prefix);
     if self.prefixes.get(after) != Some(&key_prefix) {
       return after.checked_sub(1);
     }
-    // At least one fence shares the same 8-byte prefix: narrow only across the equal-prefix span.
+    self.fence_index_tie(after, key_prefix, key)
+  }
+
+  /// Resolves [`Run::fence_index`] when at least one fence at `after` shares `key_prefix`.
+  fn fence_index_tie(&self, after: usize, key_prefix: u64, key: &[u8]) -> Option<usize> {
     let eq_end = if self.prefixes.get(after.saturating_add(1)) == Some(&key_prefix) {
       let eq_len = self.prefixes.get(after..).map_or(0, |tail| {
         tail.partition_point(|&prefix| prefix == key_prefix)
@@ -262,10 +325,7 @@ impl Run {
         .get(after..after.saturating_add(eq_len))
         .map_or(0, |slice| {
           slice.partition_point(|fence| {
-            let start = usize::try_from(fence.first_start).unwrap_or(0);
-            let end = start.saturating_add(usize::try_from(fence.first_len).unwrap_or(0));
-            let first = self.fence_keys.get(start..end).unwrap_or_default();
-            compare_keys(first, key) != std::cmp::Ordering::Greater
+            compare_keys(fence.first(&self.fence_keys), key) != std::cmp::Ordering::Greater
           })
         });
       after.saturating_add(extra)
@@ -313,6 +373,22 @@ impl Run {
       .flat_map(|table| table.iter());
     first_rows.chain(later)
   }
+
+  /// This run's rows whose keys are in `[start, end)` from `start`, in key order, as a [`LazyRun`]: only the tables whose
+  /// keys can meet the range ([`Run::fences_meeting`]), each opened once the walk's keys reach its first key.
+  fn rows_range<'s>(
+    &'s self,
+    store: &'s ContentStore,
+    (start, end): (&[u8], &[u8]),
+  ) -> LazyRun<'s> {
+    LazyRun {
+      store,
+      tables: self.fences_meeting((start, end)),
+      fence_keys: &self.fence_keys,
+      start: Box::from(start),
+      open: None,
+    }
+  }
 }
 
 /// What one lookup visited: the tail and the runs, and of those runs the ones only this index holds.
@@ -343,11 +419,12 @@ struct FirstTable {
   kept_from: Option<Box<[u8]>>,
 }
 
-/// Rows cut into one table: its bytes, its first key and its rows.
+/// Rows cut into one table: its bytes, its first and last keys and its rows.
 #[derive(Debug)]
 struct Cut {
   bytes: Vec<u8>,
   first: Box<[u8]>,
+  last: Box<[u8]>,
   rows: u64,
 }
 
@@ -372,13 +449,14 @@ impl Merge {
   }
 
   /// Derived: the most one step puts into the content store ([`Index::merge_step`]), so the room a step is lent: one
-  /// table of at most the window and its fence's charge (its first key, a row's at most a window, and the fence's slot),
-  /// and the merged run's key filter, charged with its first table.
+  /// table of at most the window and its fence's charge (its first and last keys, each a row's at most a window, and the
+  /// fence's slot), and the merged run's key filter, charged with its first table.
   pub fn step_room(&self) -> u64 {
     let table = u64::try_from(self.window).unwrap_or(u64::MAX);
     let slot = u64::try_from(FENCE_SLOT_BYTES).unwrap_or(u64::MAX);
+    // Derived: one table window plus its fence's first and last keys (each at most a window).
     table
-      .saturating_mul(2)
+      .saturating_mul(3)
       .saturating_add(slot)
       .saturating_add(self.filter_bytes)
   }
@@ -397,7 +475,7 @@ struct MergeWork {
   fences: Vec<Fence>,
   /// Their L1-compact big-endian 8-byte key prefixes.
   prefixes: Vec<u64>,
-  /// Their contiguous first-key bytes.
+  /// Their contiguous first- and last-key bytes.
   fence_keys: Vec<u8>,
   /// Their rows.
   rows: u64,
@@ -583,24 +661,29 @@ fn cut<'a>(
   let mut cuts = Vec::new();
   let mut builder = TableBuilder::new();
   let mut first: Option<Box<[u8]>> = None;
+  let mut last: Option<Box<[u8]>> = None;
   for row in rows {
     let bytes = row_bytes(row.key(), row.body()).ok_or(TableRefused::TooLarge)?;
     if !builder.is_empty() && builder.len().saturating_add(bytes) > window {
-      cuts.push(finish(take(&mut builder), first.take())?);
+      cuts.push(finish(take(&mut builder), (first.take(), last.take()))?);
     }
     if builder.is_empty() {
       first = Some(Box::from(row.key()));
     }
     builder.push(row.key(), row.body())?;
+    last = Some(Box::from(row.key()));
   }
   if !builder.is_empty() {
-    cuts.push(finish(builder, first)?);
+    cuts.push(finish(builder, (first, last))?);
   }
   Ok(cuts)
 }
 
 /// A table cut from rows: its cut, and its first key (none: no row was left).
 type OneTable = (Option<Cut>, Option<Box<[u8]>>);
+
+/// A table's first and last keys as its rows were pushed (none: no row pushed yet).
+type KeySpan = (Option<Box<[u8]>>, Option<Box<[u8]>>);
 
 /// The first table of `rows` (in key order) cut as [`cut`] cuts each, at most `window` bytes, and its last key; none when
 /// no row is left.
@@ -625,30 +708,38 @@ fn one_table<'a>(
   if builder.is_empty() {
     return Ok((None, None));
   }
-  Ok((Some(finish(builder, first)?), last))
+  Ok((Some(finish(builder, (first, last.clone()))?), last))
 }
 
-/// A finished table's cut.
-fn finish(builder: TableBuilder, first: Option<Box<[u8]>>) -> Result<Cut, IndexRefused> {
+/// A finished table's cut, its first and last keys.
+fn finish(builder: TableBuilder, (first, last): KeySpan) -> Result<Cut, IndexRefused> {
   let rows = builder.rows();
   Ok(Cut {
     bytes: builder.finish()?,
     first: first.unwrap_or_default(),
+    last: last.unwrap_or_default(),
     rows,
   })
 }
 
-/// What the fences of `cuts` charge: each first key and its slot.
+/// What one fence charges: its first and last keys and its slot.
+fn fence_charge(cut: &Cut) -> Result<u64, IndexRefused> {
+  cut
+    .first
+    .len()
+    .checked_add(cut.last.len())
+    .and_then(|bytes| bytes.checked_add(FENCE_SLOT_BYTES))
+    .and_then(|bytes| u64::try_from(bytes).ok())
+    .ok_or(TableRefused::TooLarge.into())
+}
+
+/// What the fences of `cuts` charge: each one's keys and its slot ([`fence_charge`]).
 fn fences_charge(cuts: &[Cut]) -> Result<u64, IndexRefused> {
   let mut charge: u64 = 0;
   for cut in cuts {
-    let bytes = cut
-      .first
-      .len()
-      .checked_add(FENCE_SLOT_BYTES)
-      .and_then(|bytes| u64::try_from(bytes).ok())
+    charge = charge
+      .checked_add(fence_charge(cut)?)
       .ok_or(TableRefused::TooLarge)?;
-    charge = charge.checked_add(bytes).ok_or(TableRefused::TooLarge)?;
   }
   Ok(charge)
 }
@@ -667,7 +758,10 @@ fn run_of(cuts: Vec<Cut>, stored: &[Stored], charged: u64, filter: KeyFilter) ->
     bytes.saturating_add(u64::try_from(cut.bytes.len()).unwrap_or(u64::MAX))
   });
   let shared = stored.iter().any(|put| !put.fresh);
-  let key_bytes: usize = cuts.iter().map(|cut| cut.first.len()).sum();
+  let key_bytes: usize = cuts
+    .iter()
+    .map(|cut| cut.first.len().saturating_add(cut.last.len()))
+    .sum();
   let mut fences = Vec::with_capacity(cuts.len());
   let mut prefixes = Vec::with_capacity(cuts.len());
   let mut fence_keys = Vec::with_capacity(key_bytes);
@@ -677,7 +771,7 @@ fn run_of(cuts: Vec<Cut>, stored: &[Stored], charged: u64, filter: KeyFilter) ->
       &mut prefixes,
       &mut fence_keys,
       put.identity,
-      &cut.first,
+      (&cut.first, &cut.last),
       cut.rows,
     );
   }
@@ -717,6 +811,104 @@ type Planned = Option<(Vec<u8>, u64)>;
 
 /// One source of rows in key order, boxed so that tails and runs merge alike.
 type Source<'a> = Peekable<Box<dyn Iterator<Item = RowRef<'a>> + 'a>>;
+
+/// A run's rows in a range, its tables opened only as the walk reaches them ([`Run::rows_range`]): a table not yet
+/// opened stands for its rows by its first key, which its fence keeps in memory, so a walk that starts again on an index
+/// of many runs reads only the tables its next rows are in, not the first of every run (goal 93, main 01a20182's ruling
+/// of 2026-11-27 22:13: a restart on 55 runs read 43 tables, more than a step may spend). LevelDB's merging iterator
+/// over its version's tables seeks each level's table only by its file's smallest and largest keys the same way.
+struct LazyRun<'s> {
+  /// The store the tables are read from.
+  store: &'s ContentStore,
+  /// The fences of the tables not yet opened, in key order.
+  tables: &'s [Fence],
+  /// The owning run's contiguous fence-key buffer backing `tables`.
+  fence_keys: &'s [u8],
+  /// Where the walk begins: each table's rows are read from it.
+  start: Box<[u8]>,
+  /// The rows of the table open, from the walk's start (inline, zero heap allocation).
+  open: Option<TableIter<'s>>,
+}
+
+/// The least key a source may yield next: a row's key, or, for a table not yet opened, its first key (a bound: its rows
+/// begin there or later).
+enum Head<'s> {
+  /// A row, its key exact.
+  Row(&'s [u8]),
+  /// A table not yet opened, its first key.
+  Unopened(&'s [u8]),
+}
+
+impl<'s> LazyRun<'s> {
+  /// Its head ([`Head`]); none once its tables are read.
+  fn head(&mut self) -> Option<Head<'s>> {
+    if let Some(open) = self.open.as_mut() {
+      if let Some(row) = open.peek() {
+        return Some(Head::Row(row.key()));
+      }
+      self.open = None;
+    }
+    self
+      .tables
+      .first()
+      .map(|fence| Head::Unopened(fence.first(self.fence_keys)))
+  }
+
+  /// Opens its next table, its rows read from the walk's start (a table that does not open is passed over).
+  fn open_next(&mut self) {
+    let Some((fence, rest)) = self.tables.split_first() else {
+      return;
+    };
+    self.tables = rest;
+    self.open = view(self.store, &fence.table).map(|table| table.iter_from(&self.start));
+  }
+
+  /// Its next row.
+  fn next_row(&mut self) -> Option<RowRef<'s>> {
+    self.open.as_mut()?.next()
+  }
+}
+
+/// Rows of the tail and of several runs in key order, each run's tables opened only once the walk reaches them
+/// ([`LazyRun`]): each step takes the least key the heads hold, opening a run's next table first where its first key is
+/// not past that key (it may hold a lesser one, or the same, which the tail and newer runs give first, as [`Merged`]).
+struct RangeMerged<'s> {
+  tail: Option<Source<'s>>,
+  runs: Vec<LazyRun<'s>>,
+}
+
+impl<'s> Iterator for RangeMerged<'s> {
+  type Item = RowRef<'s>;
+
+  fn next(&mut self) -> Option<RowRef<'s>> {
+    loop {
+      // The least head: the tail's row first, then each run's in order, a table unopened before a row of the same key.
+      let mut least: Option<(Option<usize>, &'s [u8], bool)> = self
+        .tail
+        .as_mut()
+        .and_then(|tail| tail.peek())
+        .map(|row| (None, row.key(), false));
+      for (at, run) in self.runs.iter_mut().enumerate() {
+        let (key, unopened) = match run.head() {
+          Some(Head::Row(key)) => (key, false),
+          Some(Head::Unopened(key)) => (key, true),
+          None => continue,
+        };
+        let less = least.is_none_or(|(_, least_key, least_unopened)| {
+          key < least_key || (key == least_key && unopened && !least_unopened)
+        });
+        if less {
+          least = Some((Some(at), key, unopened));
+        }
+      }
+      match least? {
+        (None, _, _) => return self.tail.as_mut()?.next(),
+        (Some(at), _, true) => self.runs.get_mut(at)?.open_next(),
+        (Some(at), _, false) => return self.runs.get_mut(at)?.next_row(),
+      }
+    }
+  }
+}
 
 /// Rows of several sources in key order: each step takes the least key the sources' heads hold.
 struct Merged<'a> {
@@ -966,13 +1158,7 @@ impl Index {
       self.sealed_whole();
       return Ok(true);
     };
-    let fence = table
-      .cut
-      .first
-      .len()
-      .checked_add(FENCE_SLOT_BYTES)
-      .and_then(|bytes| u64::try_from(bytes).ok())
-      .ok_or(TableRefused::TooLarge)?;
+    let fence = fence_charge(&table.cut)?;
     // The run's key filter, sized for the whole tail's rows, is charged with its first table (rows the tail takes in
     // meanwhile only raise its rate of a wrong yes, never make it say no to a key the run holds).
     let mut filter = match self.sealing {
@@ -1022,7 +1208,7 @@ impl Index {
         &mut run.prefixes,
         &mut run.fence_keys,
         put.identity,
-        &table.cut.first,
+        (&table.cut.first, &table.cut.last),
         rows,
       );
       run.rows = run.rows.saturating_add(rows);
@@ -1048,7 +1234,7 @@ impl Index {
   /// in tables, and the first key past them; none for an empty tail.
   fn first_table(&self, window: usize) -> Result<Option<FirstTable>, IndexRefused> {
     let mut builder = TableBuilder::new();
-    let mut first: Option<Box<[u8]>> = None;
+    let (mut first, mut last): KeySpan = (None, None);
     let (mut discharged, mut bytes) = (0_u64, 0_usize);
     let mut kept_from = None;
     for row in tail_rows(&self.tail) {
@@ -1061,6 +1247,7 @@ impl Index {
         first = Some(Box::from(row.key()));
       }
       builder.push(row.key(), row.body())?;
+      last = Some(Box::from(row.key()));
       discharged = discharged.saturating_add(tail_cost(row.key(), row.body())?);
       bytes = bytes.saturating_add(row_len);
     }
@@ -1068,7 +1255,7 @@ impl Index {
       return Ok(None);
     }
     Ok(Some(FirstTable {
-      cut: finish(builder, first)?,
+      cut: finish(builder, (first, last))?,
       discharged,
       bytes,
       kept_from,
@@ -1408,7 +1595,7 @@ impl Index {
       &mut work.prefixes,
       &mut work.fence_keys,
       put.identity,
-      &cut.first,
+      (&cut.first, &cut.last),
       cut.rows,
     );
     work.rows = work.rows.saturating_add(cut.rows);
@@ -1561,17 +1748,18 @@ impl Index {
   }
 
   /// Derived: the most a fork of this index could charge the store as it is made ([`Index::fork`]): its tail sealed into
-  /// tables (the rows' bytes, a frame and a fence a table, held beside the tail they replace until it is given back) and
-  /// every run's fences copied.
+  /// tables (the rows' bytes, a frame and a fence a table, the fences' first and last keys at most the rows' bytes once
+  /// more, held beside the tail they replace until it is given back) and every run's fences copied.
   pub fn fork_room(&self) -> u64 {
     let fences = self.runs.iter().fold(0_u64, |charged, run| {
       charged.saturating_add(run.charged.saturating_sub(run.filter.bytes()))
     });
-    let tail = self
-      .tail_bytes
-      .saturating_add(TABLE_FRAME_BYTES)
-      .saturating_add(FENCE_SLOT_BYTES)
-      .saturating_mul(2);
+    // Derived: sealed tables + fences' first and last keys + live tail held until replaced.
+    let tail = self.tail_bytes.saturating_mul(3).saturating_add(
+      TABLE_FRAME_BYTES
+        .saturating_add(FENCE_SLOT_BYTES)
+        .saturating_mul(2),
+    );
     fences.saturating_add(u64::try_from(tail).unwrap_or(u64::MAX))
   }
 
@@ -1664,6 +1852,49 @@ impl Index {
       sources.push(rows.peekable());
     }
     Merged { sources }
+  }
+
+  /// How many sealed tables a walk of `[start, end)` ([`Index::iter_range`]) may open, from the fences alone, none
+  /// opened: the most reads of the content store it can make. What a caller's step is held to (goal 93, main 01a20182's
+  /// ruling of 2026-11-27 22:13: a step's reads at most one a table its walks meet).
+  pub fn tables_meeting(&self, (start, end): (&[u8], &[u8])) -> u64 {
+    if start >= end {
+      return 0;
+    }
+    self
+      .runs
+      .iter()
+      .map(|run| u64::try_from(run.fences_meeting((start, end)).len()).unwrap_or(u64::MAX))
+      .fold(0, u64::saturating_add)
+  }
+
+  /// Every row whose key is in `[start, end)`, in key order: [`Index::iter_from`] bounded at `end`, which reads a run's
+  /// table only where its keys can meet the range (each fence's first and last keys), so a run that holds no key in it
+  /// is never opened. LevelDB's version set keeps each table's smallest and largest key for the same end: a seek opens
+  /// only the tables that overlap it (goal 93, hg's whole-history gap: a stream's walk of one log opened the first table
+  /// of every run, about 23 a walk on a sealed history of 1,200 revisions).
+  pub fn iter_range<'s>(
+    &'s self,
+    store: &'s ContentStore,
+    (start, end): (&[u8], &[u8]),
+  ) -> impl Iterator<Item = RowRef<'s>> + use<'s> {
+    // An empty range reads nothing; `BTreeMap::range` would refuse one whose start passes its end.
+    let tail: Option<Source<'s>> = (!self.tail.is_empty() && start < end).then(|| {
+      let iter: Box<dyn Iterator<Item = RowRef<'s>> + 's> = Box::new(
+        self
+          .tail
+          .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+          .filter_map(|(key, body)| RowRef::new(key, body)),
+      );
+      iter.peekable()
+    });
+    let runs = self
+      .runs
+      .iter()
+      .map(|run| run.rows_range(store, (start, end)))
+      .collect();
+    let end: Box<[u8]> = Box::from(end);
+    RangeMerged { tail, runs }.take_while(move |row| row.key() < end.as_ref())
   }
 
   /// The rows the index holds.

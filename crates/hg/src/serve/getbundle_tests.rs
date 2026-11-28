@@ -217,6 +217,10 @@ impl Store for Served {
     u64::MAX
   }
 
+  fn step_copy(&self) -> crate::render::StepCopy {
+    crate::render::StepCopy::unlearned(u64::MAX, super::super::tests::TEST_LINE)
+  }
+
   /// The test's changeset store answered at once (A-767 C1): each revision kept as its whole or delta,
   /// its identity the plain BLAKE3 of its text, its place named by that identity; none where lost.
   fn stored_now(&self, want: &crate::render::Want) -> Option<super::Given> {

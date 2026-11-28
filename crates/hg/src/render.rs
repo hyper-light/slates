@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, VecDeque};
 use slates_vcs::ContentStore;
 
 use crate::import::record::{kept, write_text};
-use crate::index::{HgIndex, Log, NONE};
+use crate::index::{EntryNumbers, HgIndex, Log, NONE};
 use crate::node::CollisionAttack;
 use crate::phases::PhaseHead;
 use crate::read::to_u64;
@@ -104,6 +104,15 @@ pub enum Refused {
   Past(PastAdmission),
   /// A chunk could not be compressed ([`crate::revlog_chunk`]).
   Chunk(ChunkRefused),
+  /// A revision's chunk length the index kept is not its chunk's, or is not kept (goal 93, cut 2): its log's path (as
+  /// [`Refused::Unreadable`] names it) and its number. A stream refuses it rather than send bytes past what its head
+  /// named; its head written, the stream is cut short there.
+  StaleLength {
+    /// The log.
+    log: Vec<u8>,
+    /// The revision's number.
+    rev: u32,
+  },
 }
 
 impl From<PastAdmission> for Refused {
@@ -222,6 +231,30 @@ fn may_inline(log: Log<'_>) -> bool {
   log != Log::Changelog
 }
 
+/// The files a stream sends of `log` holding `revisions` whose chunks hold `data` bytes, and their bytes: an inline log
+/// one file of its entries and chunks, a split one its index file and (where it holds any chunk) its data file. What
+/// the count walk sizes each log as, and what the index keeps as revisions land ([`HgIndex::keep_sized`]).
+pub(crate) fn rendered_files(
+  log: Log<'_>,
+  (revisions, data): (u32, u64),
+) -> crate::index::Rendered {
+  let entries = u64::from(revisions).saturating_mul(to_u64(ENTRY_BYTES));
+  let files = if revlog_chunk::inline(may_inline(log), data) {
+    [entries.saturating_add(data), 0]
+  } else {
+    [entries, data]
+  };
+  files
+    .iter()
+    .filter(|bytes| **bytes > 0)
+    .fold(crate::index::Rendered::default(), |kept, bytes| {
+      crate::index::Rendered {
+        files: kept.files.saturating_add(1),
+        bytes: kept.bytes.saturating_add(*bytes),
+      }
+    })
+}
+
 /// One log rendered as a revlog (module docs): its index file, and its data file where it is split.
 fn revlog(
   index: &HgIndex,
@@ -291,6 +324,15 @@ enum Walked {
 }
 
 impl Walked {
+  /// The walk's name of `log`.
+  fn of(log: Log<'_>) -> Walked {
+    match log {
+      Log::File(path) => Walked::File(path.to_vec()),
+      Log::Manifest => Walked::Manifest,
+      Log::Changelog => Walked::Changelog,
+    }
+  }
+
   /// The index's name of the log.
   fn log(&self) -> Log<'_> {
     match self {
@@ -309,7 +351,7 @@ impl Walked {
     }
   }
 
-  /// Its store path's radix before encoding (`data/<path>`, `00manifest`, `00changelog`).
+  /// Its store path with `suffix` before encoding (`data/<path><suffix>`, `00manifest<suffix>`, `00changelog<suffix>`).
   fn store_path(&self, suffix: &[u8]) -> Vec<u8> {
     match self {
       Walked::File(path) => {
@@ -335,10 +377,12 @@ impl Walked {
 /// clones a file path `Vec<u8>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
-  /// Not begun: the first log the walk writes is found.
+  /// Not begun, a stream's: the head's counts read from what the index kept as revisions landed (goal 93, cut 2;
+  /// [`HgIndex::rendered`]), none kept serving no stream.
+  Kept,
+  /// Not begun, a recount's ([`Recount`]): the first log the count walks is found.
   Start,
-  /// Counting the files and their bytes, which the answer's head names first: the log in `current` and its next
-  /// revision.
+  /// Counting a log's chunk lengths for [`Recount`]: the log in [`Streaming::current`] and its next revision.
   Counting(u32),
   /// The head: `0`, then the files' count and bytes; or `1`, no stream served (or `stream2`'s transition to sending).
   Head,
@@ -348,6 +392,92 @@ enum Stage {
   Data(u32),
   /// Ended.
   Done,
+}
+
+/// The steps a stream took in one kind of stage, and the content store's reads during them ([`StageTally`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+  /// The steps.
+  pub steps: u64,
+  /// The content store's reads during them (`ContentStore::reads`).
+  pub reads: u64,
+}
+
+/// A stream's steps and reads by the kind of stage they were taken in (goal 93, hg's whole-history gap; main
+/// 01a20182's ruling of 2026-11-27 16:23): the count walk, a row a step, which sizes the answer's head; the index rows a
+/// step; the data chunks; and the rest (the start, the head). A stream of R revisions took about R count steps and R
+/// index steps (2.3 steps and 4.9 to 6.4 reads a revision on a local history of 300 to 600 changesets).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageTally {
+  /// The count walk's (`Stage::Counting`).
+  pub count: Tally,
+  /// The index rows' (`Stage::Index`).
+  pub index: Tally,
+  /// The data chunks' (`Stage::Data`).
+  pub data: Tally,
+  /// The start's and the head's.
+  pub other: Tally,
+  /// The gathering steps' rows and their time on the step's clock ([`StepCopy::clock`]): what the shard's
+  /// [`RowCost`] learns from. Zero time where no clock was given.
+  pub gathered: (u64, u64),
+}
+
+impl StageTally {
+  /// Both tallies' steps and reads summed, stage by stage: an ended stream's kept beside a live one's.
+  #[must_use]
+  pub fn plus(self, other: StageTally) -> StageTally {
+    let sum = |a: Tally, b: Tally| Tally {
+      steps: a.steps.saturating_add(b.steps),
+      reads: a.reads.saturating_add(b.reads),
+    };
+    StageTally {
+      count: sum(self.count, other.count),
+      index: sum(self.index, other.index),
+      data: sum(self.data, other.data),
+      other: sum(self.other, other.other),
+      gathered: (
+        self.gathered.0.saturating_add(other.gathered.0),
+        self.gathered.1.saturating_add(other.gathered.1),
+      ),
+    }
+  }
+
+  /// One step of kind `kind` that read the content store `reads` times.
+  fn add(&mut self, kind: StageKind, reads: u64) {
+    let tally = match kind {
+      StageKind::Count => &mut self.count,
+      StageKind::Index => &mut self.index,
+      StageKind::Data => &mut self.data,
+      StageKind::Other => &mut self.other,
+    };
+    tally.steps = tally.steps.saturating_add(1);
+    tally.reads = tally.reads.saturating_add(reads);
+  }
+}
+
+/// The kind of a [`Stage`], as [`StageTally`] counts it.
+#[derive(Clone, Copy)]
+enum StageKind {
+  /// `Stage::Counting`.
+  Count,
+  /// `Stage::Index`.
+  Index,
+  /// `Stage::Data`.
+  Data,
+  /// The rest.
+  Other,
+}
+
+impl StageKind {
+  /// `stage`'s kind.
+  fn of(stage: Stage) -> StageKind {
+    match stage {
+      Stage::Counting(_) => StageKind::Count,
+      Stage::Index(_, _) => StageKind::Index,
+      Stage::Data(_) => StageKind::Data,
+      Stage::Kept | Stage::Start | Stage::Head | Stage::Done => StageKind::Other,
+    }
+  }
 }
 
 /// Which places a stream's batch of stored bytes asks for ([`Streaming`]'s `chunk_at`).
@@ -492,8 +622,8 @@ impl StoredSource for NotKept {
 
 /// Answers `streaming`'s want from `source`, at once; whether it had one. A source that cannot answer is refused.
 pub fn answer_want(
-  streaming: &mut Streaming,
-  source: &mut impl StoredSource,
+  streaming: &mut impl StoreWants,
+  source: &mut (impl StoredSource + ?Sized),
 ) -> Result<bool, Refused> {
   let Some(want) = streaming.wants().cloned() else {
     return Ok(false);
@@ -511,23 +641,6 @@ pub fn answer_want(
     Want::Texts { .. } => return Err(Refused::TooLong),
   }
   Ok(true)
-}
-
-/// Compact revlog index metadata captured while gathering revision nodes for a `Want::Rows` batch
-/// so [`Streaming::index_entry`] emits 64-byte revlog entries in O(1) without a second `HgIndex`
-/// lookup per revision.
-#[derive(Clone, Copy, Debug)]
-struct IndexMeta {
-  /// Parent revision numbers (`NONE` for null).
-  parents: [u32; 2],
-  /// Linkrev (changeset number; self for changelog).
-  link: u32,
-  /// Revlog 7.2 index flags.
-  flags: u16,
-  /// Full text byte length.
-  len: u64,
-  /// Revision node.
-  node: Node,
 }
 
 /// First-revision map for delta base resolution: allocated only for logs that contain at least
@@ -552,35 +665,41 @@ impl FirstBase {
 }
 
 /// The store's rows of a log the walk holds: its number among the logs given (which tags its chunks), each revision's
-/// stored form, its index metadata captured during gathering, and the first revision of each text (built lazily only
-/// when at least one revision carries a delta base).
+/// stored form, the first revision of each text (built lazily only when at least one revision carries a delta base),
+/// its index entries, its kept chunk lengths, and the log after it.
 #[derive(Debug)]
 struct StoredLog {
   seq: u64,
   log: Walked,
   revisions: Vec<StoredRevision>,
-  meta: Vec<IndexMeta>,
   first: FirstBase,
+  /// Each revision's index entry as the gathering read it, one range walk of the log ([`HgIndex::numbers_from`]): what
+  /// its index row is written from, with no search of the index a row.
+  numbers: Vec<EntryNumbers>,
+  /// Each revision's chunk length as the index kept it where the revision landed ([`HgIndex::spans_from`], read beside
+  /// its numbers): what its entry names and its chunk is held to. Fewer than its revisions where the index kept fewer.
+  spans: Vec<u32>,
+  /// Their sum: the data file's size, or the chunks' share of an inline index file.
+  data: u64,
+  /// The log the walk writes after it, found as the gathering walked: none after the last.
+  next: Option<Walked>,
 }
 
 /// `stream_out`'s answer made a step at a time (A-745; §4.17.1 "A fetch's answer"), each revision sent as the changeset
 /// store keeps it (goal 93 perf; main's ruling of 2026-11-21 00:30): its stored edit against its stored base, read in
 /// place, or its whole where the store keeps one, never a text made whole (a stream of Mercurial's history was 4.3 GiB of
 /// whole texts where `hg serve` copies an 84 MB store), each chunk stored as 7.2 stores it ([`crate::revlog_chunk`]). The
-/// answer names its files' count and bytes first, so a first walk, the count pass, reads each log's chunks a batch at a
-/// time and sizes each one compressed (an entry 64 bytes, a chunk its stored length), which decides whether the log is
-/// inline ([`revlog_chunk::inline`]); then each log in [`revlogs`]' order is written, the send pass, its index file's
-/// entries a row a step (each entry's base the revision of the log that first holds its base's text), each followed by
-/// its chunk where the log is inline, then a split log's data file's chunks, a batch a step, each compressed again and
-/// held to the length the count gave it (one compressor, the same bytes: a chunk that differs is refused as unreadable
-/// rather than sent past what the head named). A log whose revision the store does not keep (an imported repository's,
-/// before its import lands as changesets) serves no stream: the answer is `1\n`, 7.2's "operation forbidden by
-/// server", and the client clones. What the walk holds: its place, two counts, each log's chunk lengths from the count
-/// to the send (4 bytes a revision, less than the index's own row of it), a batch of logs' rows and a batch of
-/// chunks, each as much as the room the last step was given holds (one log, one chunk at least); a chunk batch runs on
-/// into the logs held after the one being written, so the store is asked by the stream's bytes, never once a log.
-/// The store's rows and chunks are asked for by [`Streaming::wants`] and given back before the next step
-/// ([`Streaming::give_rows`], [`Streaming::give_chunks`]).
+/// answer names its files' count and bytes first, read from what the index kept as revisions landed (goal 93, cut 2;
+/// [`HgIndex::rendered`]), with no count walk before the head; then each log in [`revlogs`]' order is written, its
+/// index file's entries a run a step (each entry's base the revision of the log that first holds its base's text), each
+/// followed by its chunk where the log is inline, then a split log's data file's chunks, a run a step, each compressed
+/// where raw and held to the length the index kept (refused [`Refused::StaleLength`] if a chunk differs rather than
+/// sending bytes past what the head named). A repository not yet sized, or a log whose revision the store does not keep,
+/// serves no stream: the answer is `1\n`, 7.2's "operation forbidden by server", and the client clones. What the walk
+/// holds: its place, two counts, a batch of logs' rows and a batch of chunks, each as much as the room the last step
+/// was given holds (one log, one chunk at least); a chunk batch runs on into the logs held after the one being written,
+/// so the store is asked by the stream's bytes, never once a log. The store's rows and chunks are asked for by
+/// [`Streaming::wants`] and given back before the next step ([`Streaming::give_rows`], [`Streaming::give_chunks`]).
 #[derive(Debug)]
 pub struct Streaming {
   /// Where it stands.
@@ -593,15 +712,12 @@ pub struct Streaming {
   want: Option<Want>,
   /// The logs the asked rows are for, in order.
   wanted_logs: Vec<Walked>,
-  /// Index metadata parallel to `wanted_logs`, carried into `StoredLog` on `give_rows`.
-  wanted_meta: Vec<Vec<IndexMeta>>,
-  /// The rows of the logs held, the one being walked first (or at `held_at` while counting).
+  /// The index entries of each of those logs, as the gathering read them, in order.
+  wanted_numbers: Vec<Vec<EntryNumbers>>,
+  /// The kept chunk lengths of each of those logs, and the log after each, in order.
+  wanted_spans: Vec<(Vec<u32>, Option<Walked>)>,
+  /// The rows of the logs held, the one being walked first.
   held: VecDeque<StoredLog>,
-  /// Cursor into `held` during `Stage::Counting` so logs that fit `room_hint` are retained into
-  /// `Stage::Index` without a second `Want::Rows` pass.
-  held_at: usize,
-  /// Byte cost of `StoredRevision` + `IndexMeta` rows currently retained in `held`.
-  held_bytes: u64,
   /// The number the next log given takes.
   next_seq: u64,
   /// The log number and revision each asked chunk is for, in order.
@@ -612,30 +728,34 @@ pub struct Streaming {
   not_served: bool,
   /// The room the last step was given, which sizes the next batch of chunks.
   room_hint: u64,
-  /// The rows' ask being gathered, a window of nodes a step ([`Streaming::rows_held`]).
+  /// The rows' ask being gathered, a step's copy budget a step ([`Streaming::rows_held`]).
   gathering: Option<Gathering>,
   /// How each file it sends is framed: `stream_out`'s, or a `stream2` part's.
   framing: Framing,
-  /// The logs the count sized and the send has not ended, in the walk's order.
+  /// The logs the count sized and [`Recount::keep_counted`] has not kept yet, in the walk's order.
   sized: VecDeque<SizedLog>,
   /// The chunk lengths of the log the count is sizing, so far.
   sizing: Vec<u32>,
+  /// The steps taken in each stage since the last [`Streaming::take_tally`], and the content store's reads during them.
+  tally: StageTally,
+  /// What one step may move ([`Streaming::set_step_copy`]); none for a stream its caller does not size, which gathers
+  /// [`rows_a_step`] rows a step as before.
+  step_copy: Option<StepCopy>,
+  /// Each gathering step's rows, reads, the tables its walks met and how it ended, for the tests' rule
+  /// (`a_streams_gathering_spends_each_step_and_reads_a_table_once`).
+  #[cfg(test)]
+  gather_trace: Vec<GatherTraced>,
   /// The base the last entry written names: for the changelog, its delta chain's start ([`CHANGELOG_HEADER`]).
   chain_base: u32,
 }
 
-/// A log the count pass sized, for the send pass: each revision's stored chunk length, their sum, and whether the log is
-/// inline.
+/// A log the count walk sized, for the index to keep ([`Recount::keep_counted`]): each revision's chunk length.
 #[derive(Debug)]
 struct SizedLog {
   /// The log.
   log: Walked,
-  /// Each revision's stored chunk length, in order.
+  /// Each revision's chunk length, in order.
   chunks: Vec<u32>,
-  /// Their sum: the data file's size, or the chunks' share of an inline index file.
-  data: u64,
-  /// Whether its chunks follow its entries in its index file.
-  inline: bool,
 }
 
 /// How a stream frames the files it sends.
@@ -669,33 +789,177 @@ pub enum Counted {
 
 /// A [`Want::Rows`] being gathered (main 01a20182's order of 2026-11-22 10:40: a stream of a 57,054-changeset history
 /// spun its shard past a second gathering the changelog's nodes in one step): the logs gathered whole, their walk,
-/// their index metadata, the bytes their rows will take, and the log being gathered.
+/// their index entries, their kept chunk lengths, the bytes their rows will take, and the log being gathered.
 #[derive(Debug)]
 struct Gathering {
   /// Each log gathered: its name and its revisions' nodes, in order.
   logs: Vec<(Vec<u8>, Vec<Node>)>,
   /// Those logs as the walk names them.
   wanted: Vec<Walked>,
-  /// Each gathered log's index metadata, in order.
-  metas: Vec<Vec<IndexMeta>>,
+  /// Each of those logs' index entries, in order.
+  numbers: Vec<Vec<EntryNumbers>>,
+  /// Each of those logs' kept chunk lengths and the log after it, in order.
+  spans: Vec<(Vec<u32>, Option<Walked>)>,
   /// What their rows will take.
   bytes: u64,
-  /// The log being gathered, its next revision, its nodes so far, and its metadata so far.
-  at: (Walked, u32, Vec<Node>, Vec<IndexMeta>),
+  /// The log being gathered, its next revision, and its nodes so far.
+  at: (Walked, u32, Vec<Node>),
+  /// The index entries of the log being gathered, so far.
+  at_numbers: Vec<EntryNumbers>,
+  /// The kept chunk lengths of the log being gathered, so far.
+  at_spans: Vec<u32>,
+  /// Cached immutable log number (`NUMBER_ROW`) of `at.0` once resolved, avoiding repeated
+  /// `Index::get` lookups when a long log's gathering resumes across steps.
+  at_log_number: Option<u32>,
+  /// What the log being gathered's rows take so far, of [`Gathering::bytes`]: given back where it is left for the next
+  /// ask (the room full).
+  at_bytes: u64,
+}
+
+impl Gathering {
+  /// A gathering from `log`'s first revision.
+  fn at(log: Walked) -> Gathering {
+    Gathering {
+      logs: Vec::new(),
+      wanted: Vec::new(),
+      numbers: Vec::new(),
+      spans: Vec::new(),
+      bytes: 0,
+      at: (log, 0, Vec::new()),
+      at_numbers: Vec::new(),
+      at_spans: Vec::new(),
+      at_log_number: None,
+      at_bytes: 0,
+    }
+  }
+
+  /// The log being gathered, gathered whole: `next` the log after it, which is gathered next where there is one.
+  fn log_ended(&mut self, next: Option<Walked>) {
+    let (log, _, nodes) = core::mem::replace(&mut self.at, (Walked::Changelog, 0, Vec::new()));
+    self.logs.push((log.stored_name(), nodes));
+    self.wanted.push(log);
+    self.numbers.push(core::mem::take(&mut self.at_numbers));
+    self
+      .spans
+      .push((core::mem::take(&mut self.at_spans), next.clone()));
+    self.at_log_number = None;
+    self.at_bytes = 0;
+    if let Some(next) = next {
+      self.at = (next, 0, Vec::new());
+    }
+  }
+
+  /// Whether one more row of `row_bytes` would take the gathering past `room` with a log gathered before the one being
+  /// gathered (the first is gathered whole whatever its size, as one log's rows at least make an ask).
+  fn past_room(&self, (room, row_bytes): (u64, u64)) -> bool {
+    !self.logs.is_empty() && self.bytes.saturating_add(row_bytes) > room
+  }
+
+  /// The log being gathered left for the next ask, its rows given back.
+  fn left_for_next(&mut self) {
+    self.bytes = self.bytes.saturating_sub(self.at_bytes);
+    self.at_bytes = 0;
+    self.at.1 = 0;
+    self.at.2.clear();
+    self.at_numbers.clear();
+    self.at_spans.clear();
+  }
+
+  /// One row of the log being gathered taken: its numbers, its kept chunk length where one is, `row_bytes` its cost.
+  fn take(&mut self, (numbers, span): (EntryNumbers, Option<u32>), row_bytes: u64) {
+    self.at.2.push(numbers.node);
+    self.at_numbers.push(numbers);
+    self.at_spans.extend(span);
+    self.at.1 = self.at.1.saturating_add(1);
+    self.bytes = self.bytes.saturating_add(row_bytes);
+    self.at_bytes = self.at_bytes.saturating_add(row_bytes);
+  }
+}
+
+/// How a gathering's step ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GatherEnd {
+  /// Its budget spent: the gathering goes on at the next step.
+  Budget,
+  /// The room full: the logs gathered are asked for, the one being gathered left for the next ask.
+  Room,
+  /// Every log gathered: they are asked for.
+  Logs,
+}
+
+/// One gathering step as the tests' rule reads it: its rows and reads, the most reads its walks could make (one a
+/// table they met, `Index::tables_meeting`), how it ended, and what it was held to.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GatherTraced {
+  /// The rows walked.
+  pub(crate) rows: u64,
+  /// The content store's reads.
+  pub(crate) reads: u64,
+  /// The tables its walks met.
+  pub(crate) tables: u64,
+  /// How it ended.
+  pub(crate) ended: GatherEnd,
+}
+
+/// What a gathering's step has walked and what it is held to ([`Streaming::rows_held`]).
+struct GatherStep {
+  /// What it may move; none for a stream its caller does not size ([`rows_a_step`] rows).
+  copy: Option<StepCopy>,
+  /// The rows it may walk with no copy budget.
+  rows_most: u64,
+  /// The content store's reads when it began.
+  reads_at: u64,
+  /// The rows walked.
+  rows: u64,
+  /// What a row costs ([`row_charge`]).
+  row_bytes: u64,
+  /// The tables its walks met, for the tests' rule.
+  #[cfg(test)]
+  tables: u64,
+}
+
+impl GatherStep {
+  /// A step beginning now over `store`.
+  fn begin(store: &ContentStore, copy: Option<StepCopy>) -> GatherStep {
+    GatherStep {
+      copy,
+      rows_most: rows_a_step(store),
+      reads_at: store.reads(),
+      rows: 0,
+      row_bytes: row_charge(),
+      #[cfg(test)]
+      tables: 0,
+    }
+  }
+
+  /// Whether it has spent what it may: whether one more row would take it past its budget (a row at least, so a budget
+  /// below a row's cost still moves). Judged before the row, so a step passes its budget only by a table the row's walk
+  /// opens, a read it cannot see coming (main 01a20182's ruling of 2026-11-27 23:39: no step past its slice by more than
+  /// a row's or a read's cost).
+  fn spent(&self, store: &ContentStore) -> bool {
+    self.rows > 0
+      && match self.copy {
+        Some(copy) => {
+          let reads = store.reads().saturating_sub(self.reads_at);
+          gather_spent(store, copy, (self.rows.saturating_add(1), reads)) > copy.bytes
+        }
+        None => self.rows >= self.rows_most,
+      }
+  }
 }
 
 impl Default for Streaming {
   fn default() -> Self {
     Streaming {
-      stage: Stage::Start,
+      stage: Stage::Kept,
       current: None,
       counted: (0, 0),
       want: None,
       wanted_logs: Vec::new(),
-      wanted_meta: Vec::new(),
+      wanted_numbers: Vec::new(),
+      wanted_spans: Vec::new(),
       held: VecDeque::new(),
-      held_at: 0,
-      held_bytes: 0,
       next_seq: 0,
       wanted_chunks: Vec::new(),
       chunks: VecDeque::new(),
@@ -706,6 +970,10 @@ impl Default for Streaming {
       sized: VecDeque::new(),
       sizing: Vec::new(),
       chain_base: 0,
+      tally: StageTally::default(),
+      step_copy: None,
+      #[cfg(test)]
+      gather_trace: Vec::new(),
     }
   }
 }
@@ -723,7 +991,7 @@ impl Streaming {
   /// Where its count stands: counting until every log is counted; then the files and bytes it sends, or unserved.
   pub fn counted(&self) -> Counted {
     match self.stage {
-      Stage::Start | Stage::Counting(_) => Counted::Counting,
+      Stage::Kept | Stage::Start | Stage::Counting(_) => Counted::Counting,
       _ if self.not_served => Counted::Unserved,
       _ => Counted::Served {
         files: self.counted.0,
@@ -738,18 +1006,28 @@ impl Streaming {
     self.want.as_ref()
   }
 
+  /// Whether the stream paused before writing: waiting on a store want or yielding at its gathering slice budget.
+  pub(crate) fn paused(&self) -> bool {
+    self.want.is_some() || self.gathering.is_some()
+  }
+
   /// The rows a [`Want::Rows`] asked for, a log's in turn, each in order: a revision the store does not keep ends the
   /// stream unserved, and so does a log the answer leaves out.
   pub fn give_rows(&mut self, rows: Vec<Vec<Option<StoredRevision>>>) {
     self.want = None;
     let wanted = core::mem::take(&mut self.wanted_logs);
-    let mut wanted_meta = core::mem::take(&mut self.wanted_meta).into_iter();
+    let mut numbers = core::mem::take(&mut self.wanted_numbers).into_iter();
+    let mut spans = core::mem::take(&mut self.wanted_spans).into_iter();
     if rows.len() != wanted.len() {
       self.not_served = true;
     }
-    let row_bytes = held_row_bytes();
     for (log, rows) in wanted.into_iter().zip(rows) {
-      let meta = wanted_meta.next().unwrap_or_default();
+      let numbers = numbers.next().unwrap_or_default();
+      let (spans, next) = spans.next().unwrap_or_default();
+      let data = spans
+        .iter()
+        .map(|length| u64::from(*length))
+        .fold(0_u64, u64::saturating_add);
       let mut revisions = Vec::with_capacity(rows.len());
       let mut any_based = false;
       for row in rows {
@@ -762,15 +1040,15 @@ impl Streaming {
         }
       }
       let first = build_first_base(&revisions, any_based);
-      self.held_bytes = self
-        .held_bytes
-        .saturating_add(to_u64(revisions.len()).saturating_mul(row_bytes));
       self.held.push_back(StoredLog {
         seq: self.next_seq,
         log,
         revisions,
-        meta,
         first,
+        numbers,
+        spans,
+        data,
+        next,
       });
       self.next_seq = self.next_seq.saturating_add(1);
     }
@@ -801,8 +1079,30 @@ impl Streaming {
     if self.want.is_some() {
       return Ok(true);
     }
+    if self.stage == Stage::Done {
+      return Ok(false);
+    }
     self.room_hint = admission.left();
-    self.stage = match self.stage {
+    let stage = self.stage;
+    let kind = StageKind::of(stage);
+    let reads = store.reads();
+    let advanced = self.advance(stage, index, store, admission, out);
+    self.tally.add(kind, store.reads().saturating_sub(reads));
+    self.stage = advanced?;
+    Ok(self.stage != Stage::Done)
+  }
+
+  /// The stage after `stage`, its step's bytes appended to `out` ([`Streaming::step`]).
+  fn advance(
+    &mut self,
+    stage: Stage,
+    index: &HgIndex,
+    store: &ContentStore,
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<Stage, Refused> {
+    Ok(match stage {
+      Stage::Kept => self.head_from_kept(index),
       Stage::Start => {
         self.current = first_log(index, store);
         if self.current.is_some() {
@@ -814,112 +1114,98 @@ impl Streaming {
       Stage::Counting(rev) => self.count(index, store, rev)?,
       Stage::Head => self.head(index, store, admission, out)?,
       Stage::Index(rev, offset) => self.index_entry(index, store, (rev, offset), admission, out)?,
-      Stage::Data(rev) => self.data_chunk(index, store, rev, admission, out)?,
-      Stage::Done => return Ok(false),
-    };
-    Ok(self.stage != Stage::Done)
+      Stage::Data(rev) => self.data_chunk(rev, admission, out)?,
+      Stage::Done => Stage::Done,
+    })
   }
 
-  /// Checks whether `log` is already in `self.held`, evicting consumed logs if needed, and starts
-  /// a new [`Gathering`] batch if not. When `keep_prior` is true (`Stage::Counting`), a single
-  /// batch that covers the whole repository is retained into `Stage::Index` without a second
-  /// `Want::Rows` pass; if a second batch is needed, the counted prefix cannot be reused at
-  /// `Stage::Index` and is evicted immediately so the next batch gets the full `room_hint`.
-  fn prepare_held(&mut self, log: &Walked, keep_prior: bool, row_bytes: u64) -> bool {
-    if keep_prior {
-      if self.held.get(self.held_at).is_some_and(|h| h.log == *log) {
-        return true;
-      }
-      self.held.clear();
-      self.held_bytes = 0;
-      self.held_at = 0;
-    } else {
-      while let Some(front) = self.held.front() {
-        if front.log == *log {
-          return true;
-        }
-        if let Some(dropped) = self.held.pop_front() {
-          self.held_bytes = self
-            .held_bytes
-            .saturating_sub(to_u64(dropped.revisions.len()).saturating_mul(row_bytes));
-        }
-      }
+  /// The head's counts from what the index kept as revisions landed (goal 93, cut 2; [`HgIndex::rendered`]), so no walk
+  /// comes before the head; none kept (a revision not sized, or one no stream can send as it is kept) serves none.
+  fn head_from_kept(&mut self, index: &HgIndex) -> Stage {
+    match index.rendered() {
+      Some(rendered) => self.counted = (rendered.files, rendered.bytes),
+      None => self.not_served = true,
     }
-    self.gathering = Some(Gathering {
-      logs: Vec::new(),
-      wanted: Vec::new(),
-      metas: Vec::new(),
-      bytes: self.held_bytes,
-      at: (log.clone(), 0, Vec::new(), Vec::new()),
-    });
-    false
+    Stage::Head
   }
 
-  /// Next log in walk order, taken directly from `self.held` when already buffered to avoid
-  /// redundant `HgIndex::file_revision_from` LSM searches.
-  fn next_after(
-    &self,
-    held_slot: usize,
-    log: &Walked,
-    index: &HgIndex,
-    store: &ContentStore,
-  ) -> Option<Walked> {
-    self
-      .held
-      .get(held_slot)
-      .map(|stored| stored.log.clone())
-      .or_else(|| next_log(log, index, store))
+  /// Sizes each step by what it may move, `copy` (a caller's copy budget: the daemon's `copy_slice_bytes`, the machine's
+  /// measured memcpy rate over the copy share of its step quantum, as `getbundle::Store::text_bytes_a_step` names it,
+  /// and the machine's cache line): a step's walk of the index stops once its reads and its rows reach it, or the room
+  /// does, whichever first ([`gather_spent`]); a split log's data a run of chunks within it.
+  pub fn set_step_copy(&mut self, copy: StepCopy) {
+    self.step_copy = Some(copy);
   }
 
-  /// Whether the rows of `log` are held, retaining counted logs within `room_hint` when `keep_prior`
-  /// is set; asks for them when not, with the logs after it, as many as the room the last step was
-  /// given holds (one at least). The ask's nodes are gathered at most a content window's worth of
-  /// rows a step ([`rows_a_step`]), so no step reads a whole log's rows, however long.
+  /// Each gathering step since the last take ([`GatherTraced`]), for the tests' rule.
+  #[cfg(test)]
+  pub(crate) fn take_gather_trace(&mut self) -> Vec<GatherTraced> {
+    core::mem::take(&mut self.gather_trace)
+  }
+
+  /// The steps taken in each stage since the last take, and the content store's reads during them, given back and
+  /// zeroed: what a server counts a turn at a time (the stream's counters by stage).
+  pub fn take_tally(&mut self) -> StageTally {
+    core::mem::take(&mut self.tally)
+  }
+
+  /// Whether the rows of `log` are held; asks for them when not, with the logs after it, as many as the room the last
+  /// step was given holds (one at least). The ask's nodes, index entries and kept chunk lengths are gathered within
+  /// [`Streaming::set_step_copy`] (or [`rows_a_step`] rows a step where none is set), so no step reads a whole log's
+  /// rows, however long.
   fn rows_held(
     &mut self,
     index: &HgIndex,
     store: &ContentStore,
     log: &Walked,
-    keep_prior: bool,
   ) -> Result<bool, Refused> {
-    let row_bytes = held_row_bytes();
-    if self.gathering.is_none() && self.prepare_held(log, keep_prior, row_bytes) {
-      return Ok(true);
-    }
-    let mut budget = rows_a_step(store);
-    let Some(gathering) = self.gathering.as_mut() else {
-      return Ok(false);
-    };
-    loop {
-      match gather_log_nodes(
-        gathering,
-        (index, store),
-        (self.room_hint, row_bytes, &mut budget),
-      )? {
-        GatherStep::Yield => return Ok(false),
-        GatherStep::Full => break,
-        GatherStep::LogDone(next) => {
-          finish_gathered_log(gathering);
-          match next {
-            Some(next) => gathering.at = (next, 0, Vec::new(), Vec::new()),
-            None => break,
-          }
+    if self.gathering.is_none() {
+      while let Some(front) = self.held.front() {
+        if front.log == *log {
+          return Ok(true);
         }
+        self.held.pop_front();
       }
+      self.gathering = Some(Gathering::at(log.clone()));
     }
-    if let Some(gathering) = self.gathering.take() {
+    let mut step = GatherStep::begin(store, self.step_copy);
+    let room = self.room_hint;
+    let clock = self.step_copy.and_then(|copy| copy.clock);
+    let began = clock.map(|now| now());
+    let ended = match self.gathering.as_mut() {
+      Some(gathering) => gather(gathering, (index, store), (&mut step, room))?,
+      None => GatherEnd::Logs,
+    };
+    let took = clock
+      .zip(began)
+      .map_or(0, |(now, began)| now().saturating_sub(began));
+    self.tally.gathered = (
+      self.tally.gathered.0.saturating_add(step.rows),
+      self.tally.gathered.1.saturating_add(took),
+    );
+    #[cfg(test)]
+    self.gather_trace.push(GatherTraced {
+      rows: step.rows,
+      reads: store.reads().saturating_sub(step.reads_at),
+      tables: step.tables,
+      ended,
+    });
+    if ended != GatherEnd::Budget
+      && let Some(gathering) = self.gathering.take()
+    {
       self.want = Some(Want::Rows {
         logs: gathering.logs,
       });
       self.wanted_logs = gathering.wanted;
-      self.wanted_meta = gathering.metas;
+      self.wanted_numbers = gathering.numbers;
+      self.wanted_spans = gathering.spans;
     }
     Ok(false)
   }
 
-  /// One step of the count, once the log's rows are held: its next revision's chunk sized compressed (its stored bytes
-  /// asked for a batch at a time); past its last, the log counted, inline as one file of its entries and chunks or split
-  /// as its index file and (where it holds any) its data file, then the next log, or the head.
+  /// One step of the count ([`Recount`]), once the log's rows are held: its next revision's chunk sized compressed (its
+  /// stored bytes asked for a batch at a time); past its last, the log's lengths held for the index to keep, then the
+  /// next log, or the end (the head stage, which a recount never takes).
   fn count(&mut self, index: &HgIndex, store: &ContentStore, rev: u32) -> Result<Stage, Refused> {
     let log = self.current.take().ok_or(Refused::TooLong)?;
     match self.count_log(index, store, &log, rev) {
@@ -927,19 +1213,10 @@ impl Streaming {
         self.current = Some(log);
         Ok(Stage::Counting(next_rev))
       }
-      Ok(CountOutcome::Finish {
-        chunks,
-        data,
-        inline,
-      }) => {
-        self.held_at = self.held_at.saturating_add(1);
-        let next = self.next_after(self.held_at, &log, index, store);
-        self.sized.push_back(SizedLog {
-          log,
-          chunks,
-          data,
-          inline,
-        });
+      Ok(CountOutcome::Finish(chunks)) => {
+        // The next log as the gathering's walk found it, with no search.
+        let next = self.held.front().and_then(|held| held.next.clone());
+        self.sized.push_back(SizedLog { log, chunks });
         self.current = next;
         Ok(if self.current.is_some() {
           Stage::Counting(0)
@@ -963,43 +1240,21 @@ impl Streaming {
     log: &Walked,
     rev: u32,
   ) -> Result<CountOutcome, Refused> {
-    if !self.rows_held(index, store, log, true)? {
+    if !self.rows_held(index, store, log)? {
       return Ok(CountOutcome::Stay(rev));
     }
     if self.not_served {
       return Ok(CountOutcome::Head);
     }
-    let (seq, count) = self.held_log(self.held_at)?;
+    let (seq, count) = self.front_log()?;
     if rev < count {
       return self.size_revision(seq, rev);
     }
-    if *log == Walked::Changelog && !self.held.get(self.held_at).is_some_and(changelog_servable) {
+    if *log == Walked::Changelog && !self.held.front().is_some_and(changelog_servable) {
       self.not_served = true;
       return Ok(CountOutcome::Head);
     }
-    let chunks = core::mem::take(&mut self.sizing);
-    let data = chunks
-      .iter()
-      .map(|length| u64::from(*length))
-      .fold(0_u64, u64::saturating_add);
-    let inline = revlog_chunk::inline(may_inline(log.log()), data);
-    let entries = u64::from(count).saturating_mul(to_u64(ENTRY_BYTES));
-    let files = if inline {
-      [entries.saturating_add(data), 0]
-    } else {
-      [entries, data]
-    };
-    for bytes in files {
-      if bytes > 0 {
-        self.counted.0 = self.counted.0.saturating_add(1);
-        self.counted.1 = self.counted.1.saturating_add(bytes);
-      }
-    }
-    Ok(CountOutcome::Finish {
-      chunks,
-      data,
-      inline,
-    })
+    Ok(CountOutcome::Finish(core::mem::take(&mut self.sizing)))
   }
 
   /// Sizes revision `rev` of held log `seq`: chunk places by length directly, raw places by compressing their bytes.
@@ -1036,7 +1291,6 @@ impl Streaming {
       .held
       .front()
       .filter(|held| held.seq == seq)
-      .or_else(|| self.held.get(self.held_at).filter(|held| held.seq == seq))
       .or_else(|| self.held.iter().find(|held| held.seq == seq))?;
     stored
       .revisions
@@ -1062,29 +1316,17 @@ impl Streaming {
     Ok(revlog_chunk::chunk(plain, Pass::Send, out)?)
   }
 
-  /// The number and revision count of the log held at slot `at`.
-  fn held_log(&self, at: usize) -> Result<(u64, u32), Refused> {
-    let stored = self.held.get(at).ok_or(Refused::TooLong)?;
+  /// The number and revision count of the log whose rows are held first.
+  fn front_log(&self) -> Result<(u64, u32), Refused> {
+    let stored = self.held.front().ok_or(Refused::TooLong)?;
     let count = u32::try_from(stored.revisions.len()).map_err(|_| Refused::TooLong)?;
     Ok((stored.seq, count))
   }
 
-  /// The number and revision count of the log whose rows are held first.
-  fn front_log(&self) -> Result<(u64, u32), Refused> {
-    self.held_log(0)
-  }
-
-  /// Slot in `self.held` of the first log at or after `seq`, O(1) on both send (`front`) and count (`held_at`).
+  /// Slot in `self.held` of the first log at or after `seq`, O(1) when `seq` is the front log.
   fn held_start(&self, seq: u64) -> usize {
     if self.held.front().is_some_and(|held| held.seq == seq) {
       return 0;
-    }
-    if self
-      .held
-      .get(self.held_at)
-      .is_some_and(|held| held.seq == seq)
-    {
-      return self.held_at;
     }
     self
       .held
@@ -1143,7 +1385,6 @@ impl Streaming {
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Stage, Refused> {
-    self.held_at = 0;
     self.chunks.clear();
     if self.framing == Framing::V2 {
       // A `stream2` part's counts are its parameters, written by its caller once [`Streaming::counted`] answers.
@@ -1178,8 +1419,14 @@ impl Streaming {
     })
   }
 
-  /// The index file's next entry (its line first, at its first), followed by its chunk where the log is inline; or the
-  /// index file's end ([`Streaming::index_end`]).
+  /// The index file's next entries, a run a step (its line first, at its first), each followed by its chunk where the
+  /// log is inline; or the index file's end ([`Streaming::index_end`]). A run is the log's rows in order, written from the
+  /// entries its gathering read in one range walk ([`StoredLog::numbers`]), at most a content window's worth of them
+  /// ([`rows_a_step`]), and ends early
+  /// at the log's last row, at an inline chunk the store must be asked for, or at a row the step's room does not hold
+  /// after the first (whose refusal is the step's, as before). Before (goal 93, hg's whole-history gap; main 01a20182's
+  /// ruling of 2026-11-27 16:23), a row a step and two searches of the index a row: 1,249 steps and 5,369 reads for
+  /// 1,200 revisions.
   fn index_entry(
     &mut self,
     index: &HgIndex,
@@ -1209,7 +1456,7 @@ impl Streaming {
     }
   }
 
-  /// Emits one step of `log`'s index file, leaving `self.current` restoration to [`Streaming::index_entry`].
+  /// Emits a run of entries for `log`'s index file, leaving `self.current` restoration to [`Streaming::index_entry`].
   fn index_entry_log(
     &mut self,
     index: &HgIndex,
@@ -1219,19 +1466,58 @@ impl Streaming {
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<IndexOutcome, Refused> {
-    if !self.rows_held(index, store, log, false)? {
+    if !self.rows_held(index, store, log)? {
       return Ok(IndexOutcome::Stay(Stage::Index(rev, offset)));
     }
-    // The log's length is its held rows' count: asked of the index, each entry took a search of the log's keys.
-    let (seq, count) = self.front_log()?;
-    let (inline, data, length) = self.sized_at(log, rev)?;
+    let (_, count) = self.front_log()?;
     if rev >= count {
-      return self.index_end(index, store, (log, inline, data), admission, out);
+      let (inline, data, _) = self.sized_at(log, rev)?;
+      return self.index_end((log, inline, data), admission, out);
     }
+    let (mut rev, mut offset) = (rev, offset);
+    for written in 0..rows_a_step(store) {
+      if rev >= count {
+        break;
+      }
+      let numbers = self
+        .held
+        .front()
+        .and_then(|held| held.numbers.get(usize::try_from(rev).ok()?).copied())
+        .ok_or_else(|| Refused::Unreadable {
+          log: unreadable_name(log),
+          rev,
+        })?;
+      match self.index_row((log, rev, offset), numbers, written == 0, admission, out)? {
+        Some(length) => {
+          rev = rev.saturating_add(1);
+          offset = offset.saturating_add(length);
+        }
+        None => break,
+      }
+    }
+    Ok(IndexOutcome::Stay(Stage::Index(rev, offset)))
+  }
+
+  /// Revision `rev`'s entry of `log` from its `numbers`, written to `out` with its chunk where the log is inline: its
+  /// chunk's length; or none, nothing written, where its inline chunk must be asked of the store or, not the run's
+  /// `first`, the room does not hold it.
+  fn index_row(
+    &mut self,
+    (log, rev, offset): (&Walked, u32, u64),
+    numbers: EntryNumbers,
+    first: bool,
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<Option<u64>, Refused> {
     let unreadable = || Refused::Unreadable {
       log: unreadable_name(log),
       rev,
     };
+    if numbers.rev != rev {
+      return Err(unreadable());
+    }
+    let (seq, count) = self.front_log()?;
+    let (inline, data, length) = self.sized_at(log, rev)?;
     let length = u64::from(length.ok_or_else(unreadable)?);
     // An inline log's chunk is had before anything is written, so a step that must ask the store writes nothing.
     let plain = if inline {
@@ -1240,41 +1526,25 @@ impl Streaming {
       None
     };
     if inline && plain.is_none() {
-      return Ok(IndexOutcome::Stay(Stage::Index(rev, offset)));
+      return Ok(None);
     }
-    if rev == 0 {
+    let head = if rev == 0 {
       let name = log.store_path(b".i");
       let entries = u64::from(count).saturating_mul(to_u64(ENTRY_BYTES));
       let chunks = plain.as_ref().map_or(0, |_| data);
-      file_head(
-        self.framing,
-        (&name, entries.saturating_add(chunks)),
-        admission,
-        out,
-      )?;
+      Some((name, entries.saturating_add(chunks)))
+    } else {
+      None
+    };
+    let charge = to_u64(ENTRY_BYTES).saturating_add(plain.as_ref().map_or(0, |_| length));
+    if !first && head.is_none() && admission.left() < charge {
+      return Ok(None);
     }
-    self.write_index_entry(
-      (seq, log, rev, offset),
-      (inline, length, plain.as_deref()),
-      admission,
-      out,
-    )?;
-    Ok(IndexOutcome::Stay(Stage::Index(
-      rev.saturating_add(1),
-      offset.saturating_add(length),
-    )))
-  }
-
-  /// Charges and writes one index entry (and its inline chunk, if any) to `out`.
-  fn write_index_entry(
-    &mut self,
-    (seq, log, rev, offset): (u64, &Walked, u32, u64),
-    (inline, length, plain): (bool, u64, Option<&[u8]>),
-    admission: &mut Admission,
-    out: &mut Vec<u8>,
-  ) -> Result<(), Refused> {
-    admission.charge(to_u64(ENTRY_BYTES).saturating_add(plain.map_or(0, |_| length)))?;
-    let entry = self.entry_of((log, rev, offset), length)?;
+    if let Some((name, bytes)) = &head {
+      file_head(self.framing, (name, *bytes), admission, out)?;
+    }
+    admission.charge(charge)?;
+    let entry = self.entry_of((log, rev, offset), length, numbers)?;
     let at = out.len();
     entry.write(out)?;
     if rev == 0 {
@@ -1282,44 +1552,54 @@ impl Streaming {
     }
     self.chain_base = entry.base;
     if let Some(plain) = plain
-      && self.stored_into((seq, rev), plain, out)? != length
+      && self.stored_into((seq, rev), &plain, out)? != length
     {
-      return Err(Refused::Unreadable {
+      return Err(Refused::StaleLength {
         log: unreadable_name(log),
         rev,
       });
     }
-    Ok(())
+    Ok(Some(length))
   }
 
-  /// What the count gave `log`: whether it is inline, its chunks' bytes, and revision `rev`'s chunk length (none past
-  /// its last); refused unreadable where the count sized another log.
+  /// The send's next log after the one held first, as its gathering found it; none after the last.
+  fn next_sized(&self) -> Option<Walked> {
+    self.held.front().and_then(|held| held.next.clone())
+  }
+
+  /// What the index kept of `log`, held first (goal 93, cut 2): whether it is inline, its chunks' bytes, and revision
+  /// `rev`'s chunk length (none past its last); refused [`Refused::StaleLength`] where it kept fewer lengths than the
+  /// log has revisions, and unreadable where another log is held first.
   fn sized_at(&self, log: &Walked, rev: u32) -> Result<(bool, u64, Option<u32>), Refused> {
-    let sized = self
-      .sized
+    let held = self
+      .held
       .front()
-      .filter(|sized| sized.log == *log)
+      .filter(|held| held.log == *log)
       .ok_or_else(|| Refused::Unreadable {
         log: unreadable_name(log),
         rev,
       })?;
+    if held.spans.len() != held.revisions.len() {
+      return Err(Refused::StaleLength {
+        log: unreadable_name(log),
+        rev: u32::try_from(held.spans.len()).unwrap_or(NONE),
+      });
+    }
     let at = usize::try_from(rev).map_err(|_| Refused::TooLong)?;
-    Ok((sized.inline, sized.data, sized.chunks.get(at).copied()))
+    let inline = revlog_chunk::inline(may_inline(log.log()), held.data);
+    Ok((inline, held.data, held.spans.get(at).copied()))
   }
 
   /// The index file's end: an inline log (or one with no chunk to send) ends there and the next log begins; a split log's
   /// data file is next, its line first.
   fn index_end(
     &mut self,
-    index: &HgIndex,
-    store: &ContentStore,
     (log, inline, data): (&Walked, bool, u64),
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<IndexOutcome, Refused> {
     if inline || data == 0 {
-      self.sized.pop_front();
-      return Ok(IndexOutcome::NextLog(self.next_after(1, log, index, store)));
+      return Ok(IndexOutcome::NextLog(self.next_sized()));
     }
     let name = log.store_path(b".d");
     file_head(self.framing, (&name, data), admission, out)?;
@@ -1327,12 +1607,14 @@ impl Streaming {
   }
 
   /// Revision `rev`'s entry in `log`, its chunk `length` bytes at `offset` among the chunks: its row's base as the
-  /// revision of the log that first holds its base's text, its parents, link, node and flags from the gathered metadata.
-  /// A revision against the null base is refused unreadable unless its place holds its text whole (or a stored chunk).
+  /// revision of the log that first holds its base's text, its parents, link, node and flags from its `numbers` (the
+  /// run's read of the index, [`HgIndex::numbers_from`]). A revision against the null base is refused unreadable
+  /// unless its place holds its text whole (or a stored chunk).
   fn entry_of(
     &self,
     (log, rev, offset): (&Walked, u32, u64),
     length: u64,
+    numbers: EntryNumbers,
   ) -> Result<Entry, Refused> {
     let unreadable = || Refused::Unreadable {
       log: unreadable_name(log),
@@ -1341,7 +1623,6 @@ impl Streaming {
     let stored = self.held.front().ok_or_else(unreadable)?;
     let rev_index = usize::try_from(rev).map_err(|_| Refused::TooLong)?;
     let row = stored.revisions.get(rev_index).ok_or_else(unreadable)?;
-    let meta = stored.meta.get(rev_index).ok_or_else(unreadable)?;
     let based = row.base.is_some();
     let base = match row.base {
       None => rev,
@@ -1359,35 +1640,45 @@ impl Streaming {
         }
       }
     };
+    let EntryNumbers {
+      parents,
+      link,
+      node,
+      flags,
+      len: text,
+      ..
+    } = numbers;
     // A revision against the null base is sent as its text alone, which a raw place holds whole (A-767 C1); a chunk's
     // place holds its stored chunk, whatever its length (ruling (b)).
-    if !based && !row.place.chunk && row.place.len != meta.len {
+    if !based && !row.place.chunk && row.place.len != text {
       return Err(unreadable());
     }
     Ok(Entry {
       offset,
-      flags: meta.flags,
+      flags,
       chunk: usize::try_from(length).map_err(|_| Refused::TooLong)?,
-      text: usize::try_from(meta.len).map_err(|_| Refused::TooLong)?,
+      text: usize::try_from(text).map_err(|_| Refused::TooLong)?,
       base,
-      link: meta.link,
-      parents: meta.parents,
-      node: meta.node,
+      link,
+      parents,
+      node,
     })
   }
 
-  /// A split log's data file's next chunk, its stored bytes (asked for a batch at a time) compressed to the length the
-  /// count gave it, or the log's end and the next log's index file.
+  /// A split log's data file's next chunks, a run a step (goal 93; main 01a20182's reading of 2026-11-27 19:39 and its
+  /// order of 20:30): each its stored bytes (asked for a batch at a time) as a stream sends them, held to the length the
+  /// index kept; the run ends at the log's last chunk (the next log's index file next), at a chunk the store must be
+  /// asked for, or before a chunk that would take its bytes past the step's copy budget ([`Streaming::set_step_copy`],
+  /// the one a push's chunking and the gathering are held to) or the room, its first chunk written whatever. Before: a
+  /// chunk a step (hg-src at 343703bd7: 139,403 steps for 73.8 MB, 529 bytes and about 30 µs a step).
   fn data_chunk(
     &mut self,
-    index: &HgIndex,
-    store: &ContentStore,
     rev: u32,
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Stage, Refused> {
     let log = self.current.take().ok_or(Refused::TooLong)?;
-    match self.data_chunk_log(index, store, &log, rev, admission, out) {
+    match self.data_chunk_log(&log, rev, admission, out) {
       Ok(IndexOutcome::Stay(stage)) => {
         self.current = Some(log);
         Ok(stage)
@@ -1407,40 +1698,188 @@ impl Streaming {
     }
   }
 
-  /// Writes one split-log chunk for `log` at `rev`, leaving `self.current` management to [`Streaming::data_chunk`].
+  /// Writes a run of split-log chunks for `log` from `rev`, leaving `self.current` management to [`Streaming::data_chunk`].
   fn data_chunk_log(
     &mut self,
-    index: &HgIndex,
-    store: &ContentStore,
     log: &Walked,
     rev: u32,
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<IndexOutcome, Refused> {
-    let unreadable = || Refused::Unreadable {
-      log: unreadable_name(log),
-      rev,
-    };
     let (seq, count) = self.front_log()?;
-    if rev >= count {
-      // The next log's rows let go of this one's ([`Streaming::rows_held`]); chunks asked for after it are kept.
-      self.sized.pop_front();
-      return Ok(IndexOutcome::NextLog(self.next_after(1, log, index, store)));
+    let budget = self.step_copy.map_or(u64::MAX, |copy| copy.bytes);
+    let (mut rev, mut written) = (rev, 0_u64);
+    while rev < count {
+      match self.data_one((log, seq, rev), (written, budget), admission, out)? {
+        Some(length) => {
+          written = written.saturating_add(length);
+          rev = rev.saturating_add(1);
+        }
+        None => return Ok(IndexOutcome::Stay(Stage::Data(rev))),
+      }
     }
+    // The next log's rows let go of this one's ([`Streaming::rows_held`]); chunks asked for after it are kept.
+    Ok(IndexOutcome::NextLog(self.next_sized()))
+  }
+
+  /// Revision `rev`'s chunk of `log` (numbered `seq`) written to `out`, its stored bytes as a stream sends them: its
+  /// length. None, nothing written, where its run has written `written` bytes already and the chunk would take them past
+  /// `budget` or past the room, or where the store must be asked for it ([`Streaming::wants`]). Refused stale where the
+  /// chunk is not the length the index kept.
+  fn data_one(
+    &mut self,
+    (log, seq, rev): (&Walked, u64, u32),
+    (written, budget): (u64, u64),
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<Option<u64>, Refused> {
     let length = self
-      .sized
-      .front()
-      .filter(|sized| sized.log == *log)
-      .and_then(|sized| sized.chunks.get(usize::try_from(rev).ok()?).copied())
-      .ok_or_else(unreadable)?;
-    let Some(plain) = self.chunk_at(seq, rev, Places::All)? else {
-      return Ok(IndexOutcome::Stay(Stage::Data(rev)));
-    };
-    admission.charge(u64::from(length))?;
-    if self.stored_into((seq, rev), &plain, out)? != u64::from(length) {
-      return Err(unreadable());
+      .sized_at(log, rev)?
+      .2
+      .map(u64::from)
+      .ok_or_else(|| Refused::Unreadable {
+        log: unreadable_name(log),
+        rev,
+      })?;
+    if written > 0 && (written.saturating_add(length) > budget || admission.left() < length) {
+      return Ok(None);
     }
-    Ok(IndexOutcome::Stay(Stage::Data(rev.saturating_add(1))))
+    let Some(plain) = self.chunk_at(seq, rev, Places::All)? else {
+      return Ok(None);
+    };
+    admission.charge(length)?;
+    if self.stored_into((seq, rev), &plain, out)? != length {
+      return Err(Refused::StaleLength {
+        log: unreadable_name(log),
+        rev,
+      });
+    }
+    Ok(Some(length))
+  }
+}
+
+/// The kept rendered length counted again from the changeset store (goal 93, cut 2; main 01a20182's ruling (C) of
+/// 2026-11-27 18:56): what a replay that sized nothing leaves to do (an import's record names no chunk length), a log
+/// at a time. It is the count walk a stream once made before its head, made once here instead: each log's rows asked of
+/// the store a batch at a time, a raw place read and sized as the stream compresses it, a chunk place by its length.
+/// Each log counted is kept in the index ([`Recount::keep_counted`], [`HgIndex::keep_sized`]) before the next step, so
+/// what it holds is one log's lengths at most. A revision the store does not keep, or a changelog no stream can send as
+/// it is kept, ends it with what it kept so far, and the index serves no stream ([`HgIndex::rendered`]).
+#[derive(Debug)]
+pub struct Recount {
+  /// The count walk.
+  walk: Streaming,
+}
+
+impl Default for Recount {
+  fn default() -> Self {
+    Recount {
+      walk: Streaming {
+        stage: Stage::Start,
+        ..Streaming::default()
+      },
+    }
+  }
+}
+
+impl Recount {
+  /// A recount from the first log.
+  pub fn new() -> Recount {
+    Recount::default()
+  }
+
+  /// Sizes each step by what it may move ([`Streaming::set_step_copy`]).
+  pub fn set_step_copy(&mut self, copy: StepCopy) {
+    self.walk.set_step_copy(copy);
+  }
+
+  /// One step of the count over `index`, what it holds charged to `admission`: whether more follow. A step that needs
+  /// the store's rows or chunks says so ([`Recount::wants`]).
+  ///
+  /// # Errors
+  /// As [`Streaming::step`].
+  pub fn step(
+    &mut self,
+    index: &HgIndex,
+    store: &ContentStore,
+    admission: &mut Admission,
+  ) -> Result<bool, Refused> {
+    if self.walk.want.is_some() {
+      return Ok(true);
+    }
+    if matches!(self.walk.stage, Stage::Head | Stage::Done) {
+      return Ok(false);
+    }
+    // The count writes nothing; a step's bytes go nowhere.
+    let mut nothing = Vec::new();
+    self.walk.step(index, store, admission, &mut nothing)?;
+    Ok(!matches!(self.walk.stage, Stage::Head | Stage::Done) || self.walk.want.is_some())
+  }
+
+  /// Keeps each log counted since the last call in `index` ([`HgIndex::keep_sized`], from its first revision, a
+  /// revision sized already kept as it is): the revisions newly sized.
+  ///
+  /// # Errors
+  /// The index's refusal ([`crate::index::Refused`]).
+  pub fn keep_counted(
+    &mut self,
+    index: &mut HgIndex,
+    store: &mut ContentStore,
+  ) -> Result<u64, crate::index::Refused> {
+    let mut sized = 0_u64;
+    while let Some(counted) = self.walk.sized.pop_front() {
+      let sizes = crate::index::ToSize {
+        from: 0,
+        lengths: &counted.chunks,
+        streamable: true,
+      };
+      if let crate::index::KeptSized::Sized { new } =
+        index.keep_sized(store, counted.log.log(), sizes)?
+      {
+        sized = sized.saturating_add(new);
+      }
+    }
+    Ok(sized)
+  }
+
+  /// What keeping the logs counted since the last [`Recount::keep_counted`] charges the store at most
+  /// ([`HgIndex::sized_charge`]): the room its caller lends that call.
+  pub fn counted_charge(&self) -> u64 {
+    let (revisions, logs, path_bytes) = self.walk.sized.iter().fold(
+      (0_u64, 0_u64, 0_u64),
+      |(revisions, logs, path_bytes), counted| {
+        (
+          revisions.saturating_add(to_u64(counted.chunks.len())),
+          logs.saturating_add(1),
+          path_bytes.saturating_add(to_u64(counted.log.stored_name().len())),
+        )
+      },
+    );
+    HgIndex::sized_charge(revisions, (logs, path_bytes))
+  }
+
+  /// Whether it ended short of every log: a revision the store does not keep, or a changelog no stream can send.
+  pub fn ended_short(&self) -> bool {
+    self.walk.not_served
+  }
+
+  /// The steps taken since the last take, and the content store's reads during them ([`Streaming::take_tally`]).
+  pub fn take_tally(&mut self) -> StageTally {
+    self.walk.take_tally()
+  }
+}
+
+impl StoreWants for Recount {
+  fn wants(&self) -> Option<&Want> {
+    self.walk.wants()
+  }
+
+  fn give_rows(&mut self, rows: Vec<Vec<Option<StoredRevision>>>) {
+    self.walk.give_rows(rows);
+  }
+
+  fn give_chunks(&mut self, chunks: Vec<Vec<u8>>) {
+    self.walk.give_chunks(chunks);
   }
 }
 
@@ -1448,15 +1887,8 @@ impl Streaming {
 enum CountOutcome {
   /// Stay on the current log at this next revision.
   Stay(u32),
-  /// Finished sizing every revision of the current log.
-  Finish {
-    /// Each revision's stored chunk length, in order.
-    chunks: Vec<u32>,
-    /// Total chunk bytes of this log.
-    data: u64,
-    /// Whether the log is inline.
-    inline: bool,
-  },
+  /// Finished sizing every revision of the current log: each revision's chunk length, in order.
+  Finish(Vec<u32>),
   /// Transition straight to `Stage::Head` (`not_served`).
   Head,
 }
@@ -1467,11 +1899,6 @@ enum IndexOutcome {
   Stay(Stage),
   /// Finished this log; advance to the next log (or `Stage::Done` if none).
   NextLog(Option<Walked>),
-}
-
-/// Derived: byte cost of one held revision row (`StoredRevision` + `IndexMeta`) in `Streaming::held`.
-fn held_row_bytes() -> u64 {
-  to_u64(core::mem::size_of::<StoredRevision>().saturating_add(core::mem::size_of::<IndexMeta>()))
 }
 
 /// The header 7.2 writes for `log`: the changelog's without generaldelta, an inline log's, or a split one's.
@@ -1515,17 +1942,6 @@ fn build_first_base(revisions: &[StoredRevision], any_based: bool) -> FirstBase 
   FirstBase::Map(map)
 }
 
-/// Moves the completed `gathering.at` log into `gathering`'s completed batch vectors.
-fn finish_gathered_log(gathering: &mut Gathering) {
-  let done_nodes = core::mem::take(&mut gathering.at.2);
-  let done_metas = core::mem::take(&mut gathering.at.3);
-  gathering
-    .logs
-    .push((gathering.at.0.stored_name(), done_nodes));
-  gathering.wanted.push(gathering.at.0.clone());
-  gathering.metas.push(done_metas);
-}
-
 /// The first log the walk writes: the first file log, else the manifest log, else the changelog; none for an empty
 /// repository.
 fn first_log(index: &HgIndex, store: &ContentStore) -> Option<Walked> {
@@ -1533,6 +1949,309 @@ fn first_log(index: &HgIndex, store: &ContentStore) -> Option<Walked> {
     Some((path, _, _)) => Some(Walked::File(path)),
     None => next_non_file_log(Walked::Manifest, index, store),
   }
+}
+
+/// The rows of `gathering`'s logs walked from where it stands, the log rows walked on past each log's last into the
+/// next one's ([`HgIndex::numbers_onward`]: no search for the next log, main 01a20182's ruling of 2026-11-27 22:13),
+/// until `step` is spent, the room `room` is full, or every log is gathered; the changelog, walked alone, after the rest.
+fn gather(
+  gathering: &mut Gathering,
+  (index, store): (&HgIndex, &ContentStore),
+  (step, room): (&mut GatherStep, u64),
+) -> Result<GatherEnd, Refused> {
+  loop {
+    let (log, rev) = (gathering.at.0.clone(), gathering.at.1);
+    #[cfg(test)]
+    {
+      step.tables = step
+        .tables
+        .saturating_add(index.numbers_onward_tables(log.log(), rev));
+    }
+    let mut walk = index.numbers_onward(store, log.log(), rev);
+    if let Some(ended) = gather_walk(gathering, (index, store), (&mut walk, step, room))? {
+      return Ok(ended);
+    }
+    // The walk's logs gathered and the changelog next: a walk of its own.
+  }
+}
+
+/// One walk of [`gather`]'s: what ended the step, or none where the walk's logs are gathered and the changelog is next.
+fn gather_walk<'s>(
+  gathering: &mut Gathering,
+  (index, store): (&'s HgIndex, &'s ContentStore),
+  (walk, step, room): (
+    &mut impl Iterator<Item = Option<(Log<'s>, EntryNumbers)>>,
+    &mut GatherStep,
+    u64,
+  ),
+) -> Result<Option<GatherEnd>, Refused> {
+  let mut spans = spans_walk(
+    index,
+    store,
+    (&gathering.at.0, gathering.at.1),
+    (&mut gathering.at_log_number, step),
+  );
+  loop {
+    if step.spent(store) {
+      return Ok(Some(GatherEnd::Budget));
+    }
+    let Some(row) = walk.next() else {
+      // Past the walk's last log: the changelog after the file logs and the manifest log, nothing after it.
+      let next = (gathering.at.0 != Walked::Changelog).then_some(Walked::Changelog);
+      let last = next.is_none();
+      gathering.log_ended(next);
+      return Ok(last.then_some(GatherEnd::Logs));
+    };
+    let (row_log, numbers) = row.ok_or_else(|| unreadable_at(gathering))?;
+    if row_log != gathering.at.0.log() {
+      if numbers.rev != 0 {
+        return Err(unreadable_at(gathering));
+      }
+      let next = Walked::of(row_log);
+      gathering.log_ended(Some(next.clone()));
+      spans = spans_walk(
+        index,
+        store,
+        (&next, 0),
+        (&mut gathering.at_log_number, step),
+      );
+    } else if numbers.rev != gathering.at.1 {
+      return Err(unreadable_at(gathering));
+    }
+    if gathering.past_room((room, step.row_bytes)) {
+      gathering.left_for_next();
+      return Ok(Some(GatherEnd::Room));
+    }
+    let span = spans
+      .as_mut()
+      .and_then(|spans| spans.next().flatten())
+      .map(|span| span.len);
+    gathering.take((numbers, span), step.row_bytes);
+    step.rows = step.rows.saturating_add(1);
+  }
+}
+
+/// Every log of `index` gathered a step at a time within `copy` (no room's bound), the steps a stream's gathering
+/// takes, each timed by `copy`'s clock: the rows walked and their time. What the boot probe of a row's cost learns from
+/// ([`crate::gather_probe`]); none where a row does not decode or no clock is given.
+pub(crate) fn gathered_stepped(
+  index: &HgIndex,
+  store: &ContentStore,
+  copy: StepCopy,
+) -> Option<(u64, u64)> {
+  let clock = copy.clock?;
+  let mut gathering = Gathering::at(first_log(index, store)?);
+  let (mut rows, mut ns) = (0_u64, 0_u64);
+  loop {
+    let mut step = GatherStep::begin(store, Some(copy));
+    let began = clock();
+    let ended = gather(&mut gathering, (index, store), (&mut step, u64::MAX)).ok()?;
+    ns = ns.saturating_add(clock().saturating_sub(began));
+    rows = rows.saturating_add(step.rows);
+    if ended != GatherEnd::Budget {
+      return Some((rows, ns));
+    }
+  }
+}
+
+/// `log`'s kept chunk lengths from `rev` on, one range walk of its sized rows (goal 93, cut 2; none for a log never
+/// sized, which the send refuses stale and a recount sizes), reusing the cached immutable log number across steps of
+/// the same log and noting the tables the walk may open in `step` for the tests' rule.
+fn spans_walk<'s>(
+  index: &'s HgIndex,
+  store: &'s ContentStore,
+  (log, rev): (&Walked, u32),
+  (cached_number, step): (&mut Option<u32>, &mut GatherStep),
+) -> Option<impl Iterator<Item = Option<crate::index::ChunkSpan>> + use<'s>> {
+  let number = match *cached_number {
+    Some(number) => number,
+    None => {
+      #[cfg(test)]
+      {
+        step.tables = step
+          .tables
+          .saturating_add(index.log_number_tables(log.log()));
+      }
+      let found = index.log_number(store, log.log())?;
+      *cached_number = Some(found);
+      found
+    }
+  };
+  #[cfg(test)]
+  {
+    step.tables = step
+      .tables
+      .saturating_add(index.spans_tables_of_number(number, rev));
+  }
+  #[cfg(not(test))]
+  let _ = step;
+  index.spans_from_number(store, number, rev)
+}
+
+/// The refusal of a row of the log `gathering` is gathering that does not decode, or is not its next.
+fn unreadable_at(gathering: &Gathering) -> Refused {
+  Refused::Unreadable {
+    log: unreadable_name(&gathering.at.0),
+    rev: gathering.at.1,
+  }
+}
+
+/// What one step may move (goal 93; main 01a20182's rulings of 2026-11-27 17:57, 22:13 and 23:39): its copy budget's
+/// bytes (the daemon's `copy_slice_bytes`), the machine's cache line a read of the content store is charged in
+/// ([`read_charge`]), what a gathered row is charged ([`RowCost`], the shard's learned cost), and the clock a stream
+/// times its gathering steps by for that cost (the shard's; none off a shard, where nothing is learned).
+#[derive(Clone, Copy, Debug)]
+pub struct StepCopy {
+  /// The bytes.
+  pub bytes: u64,
+  /// The machine's cache line, in bytes (`slates_machine`'s facts).
+  pub line: u64,
+  /// What a gathered row is charged, in bytes at the copy rate the budget is written in ([`RowCost::row_bytes`]).
+  pub row: u64,
+  /// The clock gathering steps are timed by, in nanoseconds ([`StageTally::gathered`]); none to time nothing.
+  pub clock: Option<fn() -> u64>,
+}
+
+impl StepCopy {
+  /// A step of `bytes` at a `line`-byte cache line whose rows are charged their held form alone ([`row_charge`]), timed
+  /// by no clock: what a caller with no shard's learned cost steps with (a test's store, which no budget holds).
+  pub fn unlearned(bytes: u64, line: u64) -> StepCopy {
+    StepCopy {
+      bytes,
+      line,
+      row: 0,
+      clock: None,
+    }
+  }
+}
+
+/// Format: the nanoseconds a second, which a copy rate in bytes a second is over.
+const NANOS_A_SECOND: u64 = 1_000_000_000;
+
+/// A shard's learned cost of a gathered row (goal 93; main 01a20182's ruling of 2026-11-27 23:39, under §4.17.1's
+/// rule for a learned tunable). Measured in release on the MacBook at 1eed2782a: 84.5 ns a row, while a row was charged
+/// its held form's 180 bytes, about 3 ns at 57.1 GB/s, so gathering steps ran about ten times past their 1,660 ns
+/// slice.
+/// - **Estimator:** the gathering steps' time over their rows, every step the shard's streams and recounts took
+///   (a cumulative mean), as bytes at the copy rate the step's budget is written in.
+/// - **Inputs:** each gathering step's rows and its time on the shard's clock ([`StageTally::gathered`]).
+/// - **Updates:** each turn a stream's tally is taken, and each recount's slice.
+/// - **Bounds:** at least a row's held form ([`row_charge`]); at most a whole step's bytes, since a row past its step's
+///   budget is gathered alone whatever.
+/// - **First value:** measured, the boot probe's cost a row ([`crate::gather_probe`], timed at the daemon's start beside
+///   its memcpy rate), until a step of the shard's own is measured. A first value derived from the cache lines a row
+///   moves was about ten times low (main 01a20182's ruling of 2026-11-28 00:46).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowCost {
+  /// The rows measured.
+  rows: u64,
+  /// Their time.
+  ns: u64,
+}
+
+impl RowCost {
+  /// The time a row it measured, nanoseconds; none before any.
+  pub fn ns_a_row(&self) -> Option<u64> {
+    self.ns.checked_div(self.rows)
+  }
+
+  /// One measured stretch of gathering: `rows` rows in `ns` nanoseconds.
+  pub fn observe(&mut self, (rows, ns): (u64, u64)) {
+    self.rows = self.rows.saturating_add(rows);
+    self.ns = self.ns.saturating_add(ns);
+  }
+
+  /// What a row is charged in a step of `step_bytes` at the copy rate `bytes_per_second`: its measured time a row at
+  /// that rate, the shard's own, or `first_ns` (the boot probe's) before any of its own is measured, held to its bounds.
+  pub fn row_bytes(&self, first_ns: u64, (bytes_per_second, step_bytes): (u64, u64)) -> u64 {
+    let ns = if self.rows == 0 {
+      u128::from(first_ns)
+    } else {
+      u128::from(self.ns)
+        .checked_div(u128::from(self.rows))
+        .unwrap_or(0)
+    };
+    let bytes = ns
+      .saturating_mul(u128::from(bytes_per_second))
+      .checked_div(u128::from(NANOS_A_SECOND))
+      .unwrap_or(0);
+    u64::try_from(bytes)
+      .unwrap_or(u64::MAX)
+      .clamp(row_charge(), step_bytes.max(row_charge()))
+  }
+}
+
+/// Format: the branching of std's B-tree (`alloc::collections::btree::node`'s `B`), whose nodes hold `2B - 1` keys: the
+/// content store's maps' (`ContentStore::get` looks a table up in two).
+const BTREE_B: u64 = 6;
+
+/// Format: the keys a node of std's B-tree holds at most (`2B - 1`, [`BTREE_B`]).
+const BTREE_CAPACITY: u64 = 2 * BTREE_B - 1;
+
+/// Derived (main 01a20182's ruling of 2026-11-27 22:13): what one read of the content store moves, in `line`-byte cache
+/// lines, as bytes. A read lends a table in place, its window never copied (`ContentStore::get`, then
+/// `TableView::open_known`, which checks the frame alone), so its cost is what it touches: the table's frame
+/// (`TABLE_FRAME_BYTES` over a line, rounded up); two lines a probe of a positioned walk's binary search over the
+/// offsets (the offset word's and its key's), ⌈log2 window⌉ probes bounding a table of a window's rows; and the store's
+/// own lookup of the table, two B-tree maps (`objects`, then `entries`) each its height over the contents held a level,
+/// a node's keys over a line and the node's own line a level. At a 256 KiB window and a 128-byte line, about 4.6 KB plus
+/// the lookup, against the window's 256 KiB it was charged before (hg-src's index stage a step a row: 238,557 steps).
+pub(crate) fn read_charge(store: &ContentStore, line: u64) -> u64 {
+  let line = line.max(1);
+  let frame = to_u64(slates_vcs::table::TABLE_FRAME_BYTES).div_ceil(line);
+  let probes = ceil_log2(to_u64(store.window())).saturating_mul(2);
+  let node = BTREE_CAPACITY
+    .saturating_mul(to_u64(core::mem::size_of::<slates_vcs::ContentId>()))
+    .div_ceil(line)
+    .saturating_add(1);
+  let lookup = btree_height(to_u64(store.len()))
+    .saturating_mul(node)
+    .saturating_mul(2);
+  frame
+    .saturating_add(probes)
+    .saturating_add(lookup)
+    .saturating_mul(line)
+}
+
+/// ⌈log2 `count`⌉, one at least: the probes a binary search over `count` items makes.
+fn ceil_log2(count: u64) -> u64 {
+  count
+    .max(2)
+    .checked_next_power_of_two()
+    .map_or(u64::from(u64::BITS), |power| {
+      u64::from(power.trailing_zeros())
+    })
+}
+
+/// The levels of a std B-tree holding `count` keys at most ([`BTREE_B`]-way at least below its root), one at least.
+fn btree_height(count: u64) -> u64 {
+  let (mut levels, mut reach) = (1_u64, BTREE_CAPACITY);
+  while reach < count && levels < u64::from(u64::BITS) {
+    reach = reach.saturating_mul(BTREE_B);
+    levels = levels.saturating_add(1);
+  }
+  levels
+}
+
+/// Derived: what a row a step's gathering holds costs: its stored form, its index entry and its kept chunk length, the
+/// bytes written to hold it.
+pub(crate) fn row_charge() -> u64 {
+  to_u64(
+    core::mem::size_of::<StoredRevision>()
+      .saturating_add(core::mem::size_of::<EntryNumbers>())
+      .saturating_add(core::mem::size_of::<u32>()),
+  )
+}
+
+/// Derived: what a step's gathering has moved, `rows` walked and `reads` of the content store made: a row its
+/// [`row_charge`], a read its [`read_charge`] in `copy`'s cache lines, the budget [`Streaming::set_step_copy`] holds it
+/// to. A walk's start costs a table of each run its range meets, so stopping by what is moved, not by rows, makes the
+/// restarts of a long log's walk as few as the budget allows whatever the index's layout (goal 93, hg's whole-history
+/// gap; main 01a20182's rulings of 2026-11-27 17:57 and 22:13).
+fn gather_spent(store: &ContentStore, copy: StepCopy, (rows, reads): (u64, u64)) -> u64 {
+  rows
+    .saturating_mul(copy.row.max(row_charge()))
+    .saturating_add(reads.saturating_mul(read_charge(store, copy.line)))
 }
 
 /// Derived: the rows a stream's step reads to gather an ask ([`Streaming::rows_held`]): a content window's worth of
@@ -1552,183 +2271,6 @@ fn next_non_file_log(start: Walked, index: &HgIndex, store: &ContentStore) -> Op
       Some(Walked::Changelog)
     }
     _ => None,
-  }
-}
-
-/// The log after `log` in the walk's order that holds a revision.
-fn next_log(log: &Walked, index: &HgIndex, store: &ContentStore) -> Option<Walked> {
-  match log {
-    Walked::File(path) => match index.file_revision_from(store, (path, u32::MAX)) {
-      Some((found, _, _)) if found != *path => Some(Walked::File(found)),
-      _ => next_non_file_log(Walked::Manifest, index, store),
-    },
-    Walked::Manifest => next_non_file_log(Walked::Changelog, index, store),
-    Walked::Changelog => None,
-  }
-}
-
-/// Outcome of gathering nodes for the current log in [`Streaming::rows_held`].
-enum GatherStep {
-  /// Step row budget exhausted; resume on the next turn.
-  Yield,
-  /// Room hint reached before starting this log; emit the batch gathered so far.
-  Full,
-  /// Every revision of the current log has been gathered; carries the next log in walk order.
-  LogDone(Option<Walked>),
-}
-
-/// Gathers up to `*budget` revision nodes and [`IndexMeta`] records for `gathering.at` using a
-/// single sequential LSM scan cursor (`HgIndex::scan_*_from`), eliminating point-lookup and
-/// `next_log` overhead across file, manifest, and changelog revisions.
-fn gather_log_nodes(
-  gathering: &mut Gathering,
-  (index, store): (&HgIndex, &ContentStore),
-  (room_hint, row_bytes, budget): (u64, u64, &mut u64),
-) -> Result<GatherStep, Refused> {
-  if matches!(gathering.at.0, Walked::File(_)) {
-    return Ok(gather_file_logs(
-      gathering,
-      (index, store),
-      (room_hint, row_bytes, budget),
-    ));
-  }
-  gather_root_log(gathering, (index, store), (room_hint, row_bytes, budget))
-}
-
-/// Sequentially scans file log revisions across consecutive file paths in one `iter_from` cursor.
-fn gather_file_logs(
-  gathering: &mut Gathering,
-  (index, store): (&HgIndex, &ContentStore),
-  (room_hint, row_bytes, budget): (u64, u64, &mut u64),
-) -> GatherStep {
-  if gathering.at.1 == 0 && !gathering.logs.is_empty() && gathering.bytes >= room_hint {
-    return GatherStep::Full;
-  }
-  let start_path = match &gathering.at.0 {
-    Walked::File(path) => path.clone(),
-    _ => return GatherStep::LogDone(None),
-  };
-  let start_rev = gathering.at.1;
-  let mut outcome: Option<GatherStep> = None;
-  index.scan_file_revisions_from(
-    store,
-    (&start_path, start_rev),
-    &mut |found_path, found_rev, row| {
-      let same_path =
-        matches!(&gathering.at.0, Walked::File(current) if current.as_slice() == found_path);
-      if !same_path {
-        finish_gathered_log(gathering);
-        gathering.at = (Walked::File(found_path.to_vec()), 0, Vec::new(), Vec::new());
-        if gathering.bytes >= room_hint {
-          outcome = Some(GatherStep::Full);
-          return false;
-        }
-      }
-      if found_rev != gathering.at.1 {
-        outcome = Some(GatherStep::LogDone(next_log(&gathering.at.0, index, store)));
-        return false;
-      }
-      if *budget == 0 {
-        outcome = Some(GatherStep::Yield);
-        return false;
-      }
-      gathering.at.2.push(row.node);
-      gathering.at.3.push(IndexMeta {
-        parents: [row.p1, row.p2],
-        link: row.link,
-        flags: row.flags,
-        len: row.len,
-        node: row.node,
-      });
-      gathering.at.1 = found_rev.saturating_add(1);
-      *budget = budget.saturating_sub(1);
-      gathering.bytes = gathering.bytes.saturating_add(row_bytes);
-      true
-    },
-  );
-  outcome.unwrap_or_else(|| GatherStep::LogDone(next_non_file_log(Walked::Manifest, index, store)))
-}
-
-/// Sequentially scans manifest or changelog revisions from `gathering.at.1` in one `iter_from` cursor.
-fn gather_root_log(
-  gathering: &mut Gathering,
-  (index, store): (&HgIndex, &ContentStore),
-  (room_hint, row_bytes, budget): (u64, u64, &mut u64),
-) -> Result<GatherStep, Refused> {
-  let (at, rev, nodes, metas) = &mut gathering.at;
-  let count = index.len(store, at.log());
-  if *rev == 0 {
-    let cost = u64::from(count).saturating_mul(row_bytes);
-    if !gathering.logs.is_empty() && gathering.bytes.saturating_add(cost) > room_hint {
-      return Ok(GatherStep::Full);
-    }
-    gathering.bytes = gathering.bytes.saturating_add(cost);
-    let cap = usize::try_from(count).map_err(|_| Refused::TooLong)?;
-    nodes.try_reserve_exact(cap).map_err(|_| Refused::TooLong)?;
-    metas.try_reserve_exact(cap).map_err(|_| Refused::TooLong)?;
-  }
-  if *rev < count {
-    scan_root_window((index, store), (at, rev, nodes, metas), (count, budget));
-  }
-  if *rev < count {
-    if *budget == 0 {
-      return Ok(GatherStep::Yield);
-    }
-    return Err(Refused::Unreadable {
-      log: unreadable_name(at),
-      rev: *rev,
-    });
-  }
-  let next = match at {
-    Walked::Manifest => next_non_file_log(Walked::Changelog, index, store),
-    _ => None,
-  };
-  Ok(GatherStep::LogDone(next))
-}
-
-/// Reads up to `*budget` consecutive manifest or changelog entries into `(nodes, metas)`.
-fn scan_root_window(
-  (index, store): (&HgIndex, &ContentStore),
-  (at, rev, nodes, metas): (&Walked, &mut u32, &mut Vec<Node>, &mut Vec<IndexMeta>),
-  (count, budget): (u32, &mut u64),
-) {
-  let start_rev = *rev;
-  let mut push = |found_rev: u32, meta: IndexMeta| -> bool {
-    if found_rev != *rev || *rev >= count || *budget == 0 {
-      return false;
-    }
-    nodes.push(meta.node);
-    metas.push(meta);
-    *rev = rev.saturating_add(1);
-    *budget = budget.saturating_sub(1);
-    *rev < count && *budget > 0
-  };
-  match at {
-    Walked::Changelog => index.scan_changelog_from(store, start_rev, &mut |found_rev, row| {
-      push(
-        found_rev,
-        IndexMeta {
-          parents: [row.p1, row.p2],
-          link: found_rev,
-          flags: row.flags,
-          len: row.len,
-          node: row.node,
-        },
-      )
-    }),
-    Walked::Manifest => index.scan_manifest_from(store, start_rev, &mut |found_rev, row| {
-      push(
-        found_rev,
-        IndexMeta {
-          parents: [row.p1, row.p2],
-          link: row.link,
-          flags: row.flags,
-          len: row.len,
-          node: row.node,
-        },
-      )
-    }),
-    Walked::File(_) => {}
   }
 }
 

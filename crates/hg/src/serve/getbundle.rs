@@ -96,6 +96,11 @@ pub trait Store: Repository {
   /// the fetch's room held gigabytes of hg's 57k clone's texts at once).
   fn text_bytes_a_step(&self) -> u64;
 
+  /// What a stream's step over the store may move (`render::StepCopy`; main 01a20182's rulings of 2026-11-27 22:13 and
+  /// 23:39): its bytes, the machine's cache line a read is charged in, the shard's learned cost of a gathered row, and
+  /// the shard's clock its gathering is timed by.
+  fn step_copy(&self) -> crate::render::StepCopy;
+
   /// A changeset's text; `None` past the view, or where the store does not hold it whole.
   fn changeset_text(
     &self,
@@ -583,6 +588,9 @@ pub struct Answering {
   head: Option<Vec<u8>>,
   /// A stream clone (`stream=1`, `stream2` part), while it is counted and sent.
   stream: Option<Box<Streamed>>,
+  /// The tally of a stream that ended, until its next take ([`Answering::take_stream_tally`]): the stream goes at its
+  /// end, and its last steps' counts with it otherwise.
+  ended_tally: crate::render::StageTally,
   /// The changegroup, while one is sent.
   walk: Option<Walk>,
   /// The parts after the changegroup and the stream's end, until the last step writes them.
@@ -594,6 +602,16 @@ impl Answering {
   /// payloads uncompressed so pre-compressed zstd revlog chunks are never double-compressed.
   pub fn is_stream2(&self) -> bool {
     self.stream.is_some()
+  }
+
+  /// A stream clone's steps and reads by stage since the last take ([`crate::render::Streaming::take_tally`]); none for
+  /// an answer that streams no files.
+  pub fn take_stream_tally(&mut self) -> Option<crate::render::StageTally> {
+    let ended = core::mem::take(&mut self.ended_tally);
+    match self.stream.as_mut() {
+      Some(stream) => Some(stream.streaming.take_tally().plus(ended)),
+      None => (ended != crate::render::StageTally::default()).then_some(ended),
+    }
   }
 
   /// What the answer's next step asks of the changeset store, if anything (a `stream2` part or
@@ -686,6 +704,7 @@ impl Answering {
     Ok(Answering {
       head: Some(head),
       stream,
+      ended_tally: crate::render::StageTally::default(),
       walk,
       tail: Some(tail),
     })
@@ -700,12 +719,11 @@ impl Answering {
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
     if let Some(stream) = &mut self.stream {
-      return streamed_step(stream, &mut self.head, store, room, out).map(|more| {
-        if !more {
-          self.stream = None;
-        }
-        true
-      });
+      let more = streamed_step(stream, &mut self.head, store, room, out)?;
+      if !more && let Some(mut ended) = self.stream.take() {
+        self.ended_tally = self.ended_tally.plus(ended.streaming.take_tally());
+      }
+      return Ok(true);
     }
     if let Some(head) = self.head.take() {
       out.extend_from_slice(&head);
@@ -743,6 +761,7 @@ fn streamed_step(
   out: &mut Vec<u8>,
 ) -> Result<bool, Refusal> {
   let logs = store.revlogs().ok_or(Refusal::Store { what: "a revlog" })?;
+  stream.streaming.set_step_copy(store.step_copy());
   if let Some(written) = head.as_mut() {
     if streamed_head(stream, written, logs, room, out)? {
       *head = None;
@@ -816,7 +835,7 @@ fn streamed_payload(
     {
       Ok(next) => {
         more = next;
-        if !more || stream.streaming.wants().is_some() {
+        if !more || stream.streaming.paused() {
           break;
         }
       }

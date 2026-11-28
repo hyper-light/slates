@@ -491,36 +491,15 @@ enum State {
   },
 }
 
-/// Builds a collision-detecting SHA-1 state configured as git configures it (`git_SHA1DCInit`).
-fn new_sha1_checked() -> sha1_checked::Sha1 {
-  sha1_checked::Sha1::builder()
-    .detect_collision(true)
-    .safe_hash(false)
-    .build()
-}
-
-/// Finalizes a collision-detecting SHA-1 state into an [`ObjectId`] or [`CollisionAttack`].
-fn finish_sha1_checked(hash: sha1_checked::Sha1) -> Result<ObjectId, CollisionAttack> {
-  let result = hash.try_finalize();
-  let name = ObjectId::from_bytes(ObjectFormat::Sha1, result.hash().as_slice());
-  let name = name.unwrap_or(ObjectId {
-    format: ObjectFormat::Sha1,
-    bytes: [0; MAX_RAW_LEN],
-  });
-  if result.has_collision() {
-    return Err(CollisionAttack { sha1: name });
-  }
-  Ok(name)
-}
-
 impl Hasher {
   /// A hasher of raw bytes in `format`, with no header: what git's `test-tool sha1` hashes.
   pub fn raw(format: ObjectFormat) -> Hasher {
     let state = match format {
-      ObjectFormat::Sha1 => State::Sha1(Box::new(new_sha1_checked())),
+      // git's own configuration of the detection: on, with the safe hash off (`git_SHA1DCInit`).
+      ObjectFormat::Sha1 => State::Sha1(Box::new(fresh_sha1())),
       ObjectFormat::Sha256 => State::Fast {
         format: ObjectFormat::Sha256,
-        context: aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256),
+        context: aws_lc_rs::digest::Context::new(fast_algorithm(ObjectFormat::Sha256)),
       },
     };
     Hasher { state }
@@ -531,14 +510,10 @@ impl Hasher {
   /// SHA-1 (`aws-lc-rs`) or SHA-256 without collision detection. Every object identity inside the
   /// pack still runs collision-detecting [`Hasher::object`] / [`name_of`].
   pub fn pack_checksum(format: ObjectFormat) -> Hasher {
-    let algorithm = match format {
-      ObjectFormat::Sha1 => &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
-      ObjectFormat::Sha256 => &aws_lc_rs::digest::SHA256,
-    };
     Hasher {
       state: State::Fast {
         format,
-        context: aws_lc_rs::digest::Context::new(algorithm),
+        context: aws_lc_rs::digest::Context::new(fast_algorithm(format)),
       },
     }
   }
@@ -559,21 +534,103 @@ impl Hasher {
     }
   }
 
-  /// The name of what was hashed, or the attack SHA-1's detection found in it.
-  pub fn finish(self) -> Result<ObjectId, CollisionAttack> {
-    match self.state {
-      State::Sha1(hash) => finish_sha1_checked(*hash),
+  /// The name of `content`, an object of `kind`, hashed by this hasher made fresh again in place, its state's room kept
+  /// (a pack's reader names every object with one, main 01a20182's ruling of 2026-11-28 01:23: SHA-1's detection state
+  /// boxed an object was 3.8 MB made and freed for 4,000 objects); what [`name_of`] answers.
+  pub fn name(&mut self, kind: Kind, content: &[u8]) -> Result<ObjectId, CollisionAttack> {
+    if matches!(
+      self.state,
+      State::Fast {
+        format: ObjectFormat::Sha1,
+        ..
+      }
+    ) {
+      self.state = State::Sha1(Box::new(fresh_sha1()));
+    } else {
+      self.restart();
+    }
+    write_header(
+      Header {
+        kind,
+        size: to_u64(content.len()),
+      },
+      self,
+    );
+    self.update(content);
+    self.take()
+  }
+
+  /// Makes the running hash fresh, in place: nothing hashed.
+  fn restart(&mut self) {
+    match &mut self.state {
+      State::Sha1(hash) => **hash = fresh_sha1(),
       State::Fast { format, context } => {
-        let digest = context.finish();
-        Ok(
-          ObjectId::from_bytes(format, digest.as_ref()).unwrap_or(ObjectId {
-            format,
-            bytes: [0; MAX_RAW_LEN],
-          }),
-        )
+        *context = aws_lc_rs::digest::Context::new(fast_algorithm(*format));
       }
     }
   }
+
+  /// [`Hasher::finish`] of what was hashed, the hasher made fresh in its place.
+  fn take(&mut self) -> Result<ObjectId, CollisionAttack> {
+    match &mut self.state {
+      State::Sha1(hash) => finished_sha1(core::mem::replace(hash.as_mut(), fresh_sha1())),
+      State::Fast { format, context } => {
+        let done = core::mem::replace(
+          context,
+          aws_lc_rs::digest::Context::new(fast_algorithm(*format)),
+        );
+        Ok(finished_fast(*format, done))
+      }
+    }
+  }
+
+  /// The name of what was hashed, or the attack SHA-1's detection found in it.
+  pub fn finish(self) -> Result<ObjectId, CollisionAttack> {
+    match self.state {
+      State::Sha1(hash) => finished_sha1(*hash),
+      State::Fast { format, context } => Ok(finished_fast(format, context)),
+    }
+  }
+}
+
+/// The `aws-lc-rs` digest algorithm for `format` (used for SHA-256 and pack/index transport
+/// checksums).
+fn fast_algorithm(format: ObjectFormat) -> &'static aws_lc_rs::digest::Algorithm {
+  match format {
+    ObjectFormat::Sha1 => &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+    ObjectFormat::Sha256 => &aws_lc_rs::digest::SHA256,
+  }
+}
+
+/// A SHA-1 hasher with git's collision detection, as [`Hasher::raw`] makes one (`git_SHA1DCInit`).
+fn fresh_sha1() -> sha1_checked::Sha1 {
+  sha1_checked::Sha1::builder()
+    .detect_collision(true)
+    .safe_hash(false)
+    .build()
+}
+
+/// The name a SHA-1 hash taken out of its [`Hasher`] finishes as, or the attack its collision detection found.
+fn finished_sha1(hash: sha1_checked::Sha1) -> Result<ObjectId, CollisionAttack> {
+  let result = hash.try_finalize();
+  let name = ObjectId::from_bytes(ObjectFormat::Sha1, result.hash().as_slice());
+  let name = name.unwrap_or(ObjectId {
+    format: ObjectFormat::Sha1,
+    bytes: [0; MAX_RAW_LEN],
+  });
+  if result.has_collision() {
+    return Err(CollisionAttack { sha1: name });
+  }
+  Ok(name)
+}
+
+/// The name a fast (`aws-lc-rs`) hash taken out of its [`Hasher`] finishes as.
+fn finished_fast(format: ObjectFormat, context: aws_lc_rs::digest::Context) -> ObjectId {
+  let digest = context.finish();
+  ObjectId::from_bytes(format, digest.as_ref()).unwrap_or(ObjectId {
+    format,
+    bytes: [0; MAX_RAW_LEN],
+  })
 }
 
 impl Out for Hasher {
@@ -610,10 +667,10 @@ pub fn name_of(
   };
   match format {
     ObjectFormat::Sha1 => {
-      let mut hasher = Sha1Stack(new_sha1_checked());
+      let mut hasher = Sha1Stack(fresh_sha1());
       write_header(header, &mut hasher);
       sha1_checked::Digest::update(&mut hasher.0, content);
-      finish_sha1_checked(hasher.0)
+      finished_sha1(hasher.0)
     }
     ObjectFormat::Sha256 => {
       let mut hasher = Hasher::object(format, header);

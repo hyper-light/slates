@@ -218,6 +218,47 @@ pub(crate) fn stream_spanned(ns: u64) {
 /// Counter: the steps a fetch's streamed answer took in its turns, summed (each an index entry, a data chunk, a count
 /// of a log, a file's head): against [`STREAM_TURN_NS`], a step's cost. Format: a counter name in the status report.
 pub(crate) const STREAM_STEPS: &str = "vcs_store.hg_stream_steps";
+/// Counters: a stream clone's steps by the stage they were taken in (`slates_hg::render::StageTally`; goal 93, hg's
+/// whole-history gap, main 01a20182's ruling of 2026-11-27 16:23): the count walk's (a row a step, sizing the head), the
+/// index rows', the data chunks', the rest's. Against the revisions streamed, the steps a revision costs by stage.
+/// Format: counter names in the status report.
+pub(crate) const STREAM_STEPS_BY_STAGE: [&str; 4] = [
+  "vcs_store.hg_stream_steps.count",
+  "vcs_store.hg_stream_steps.index",
+  "vcs_store.hg_stream_steps.data",
+  "vcs_store.hg_stream_steps.other",
+];
+/// Counters: the content store's reads during those steps, by the same stages (`ContentStore::reads`). Format: counter
+/// names in the status report.
+pub(crate) const STREAM_READS_BY_STAGE: [&str; 4] = [
+  "vcs_store.hg_stream_reads.count",
+  "vcs_store.hg_stream_reads.index",
+  "vcs_store.hg_stream_reads.data",
+  "vcs_store.hg_stream_reads.other",
+];
+
+/// Counts a stream clone's steps and reads by stage taken over a turn ([`STREAM_STEPS_BY_STAGE`],
+/// [`STREAM_READS_BY_STAGE`]); nothing off a shard, or for an answer that streams no files.
+pub(crate) fn stage_tallied(tally: Option<slates_hg::render::StageTally>) {
+  let Some(tally) = tally else {
+    return;
+  };
+  let _ = crate::state::with_state(|state| {
+    gathering_noted(state, tally.gathered);
+    for (at, stage) in [tally.count, tally.index, tally.data, tally.other]
+      .iter()
+      .enumerate()
+    {
+      if let (Some(steps), Some(reads)) =
+        (STREAM_STEPS_BY_STAGE.get(at), STREAM_READS_BY_STAGE.get(at))
+      {
+        state.count(steps, stage.steps);
+        state.count(reads, stage.reads);
+      }
+    }
+  });
+}
+
 /// Counter: the turns of a fetch's streamed answer that stopped at the pace's ceiling, no one waiting on the shard: a
 /// turn as long as the ceiling allows, its work, not a wait. Format: a counter name in the status report.
 pub(crate) const STREAM_TURNS_AT_CEILING: &str = "vcs_store.hg_stream_turns_at_ceiling";
@@ -688,6 +729,41 @@ pub(crate) fn text_bytes_a_step(state: &ShardState) -> u64 {
   state.config.copy_slice_bytes().max(1)
 }
 
+/// What one step of a fetch or a stream over the shard's view may move ([`slates_hg::render::StepCopy`]; main 01a20182's
+/// rulings of 2026-11-27 22:13 and 23:39): [`text_bytes_a_step`]; the machine's cache line a read of the content store
+/// is charged in (`slates_machine`'s facts, `DaemonConfig::cache_line`); a gathered row's cost the shard learned from its
+/// streams' own steps (`VcsStores::hg_row_cost`), the boot probe's before any (`DaemonConfig::hg_gather_row_ns`), at the
+/// measured copy rate the step's budget is derived from
+/// (`DaemonConfig::memcpy_bytes_per_second`); and the shard's clock, which those steps are timed by.
+pub(crate) fn step_copy(state: &ShardState) -> slates_hg::render::StepCopy {
+  let (bytes, line) = (
+    text_bytes_a_step(state),
+    u64::try_from(state.config.cache_line).unwrap_or(u64::MAX),
+  );
+  slates_hg::render::StepCopy {
+    bytes,
+    line,
+    row: state.vcs_stores.hg_row_cost.row_bytes(
+      state.config.hg_gather_row_ns,
+      (state.config.memcpy_bytes_per_second, bytes),
+    ),
+    clock: Some(slates_rt::futures::now_ns),
+  }
+}
+
+/// Counter: the rows a stream's or a recount's gathering steps walked, which the shard's row cost learns from
+/// (`VcsStores::hg_row_cost`). Format: a counter name in the status report.
+pub(crate) const GATHERED_ROWS: &str = "vcs_store.hg_gathered_rows";
+/// Counter: the nanoseconds those steps took on the shard's clock. Format: a counter name.
+pub(crate) const GATHERED_NS: &str = "vcs_store.hg_gathered_ns";
+
+/// Folds a gathering's `rows` and their time `ns` into the shard's learned row cost, counted (non-vacuity).
+pub(crate) fn gathering_noted(state: &mut ShardState, (rows, ns): (u64, u64)) {
+  state.vcs_stores.hg_row_cost.observe((rows, ns));
+  state.count(GATHERED_ROWS, rows);
+  state.count(GATHERED_NS, ns);
+}
+
 /// [`held`], for the tests.
 #[cfg(test)]
 pub(crate) fn held_here(state: &ShardState, id: RepositoryId) -> bool {
@@ -866,7 +942,7 @@ pub(crate) fn lend_held_in<R>(
       .iter()
       .find(|fork| fork.stamp == stamp)?;
     let read = generation.register.state();
-    let view = Indexed::new(&fork.index, content, read, (text_bytes_a_step(state), room)).ok()?;
+    let view = Indexed::new(&fork.index, content, read, (step_copy(state), room)).ok()?;
     let stepped = step(&view, room);
     Some((stepped, view.lends()))
   });
@@ -976,13 +1052,7 @@ pub(crate) fn with_view<R>(
   let (content, store) = shard.vcs_stores.mercurial_ref(id)?;
   let register = register_of(shard, id, room).ok()?;
   let read = register.state();
-  let view = Indexed::new(
-    &store.index,
-    content,
-    read,
-    (text_bytes_a_step(shard), room),
-  )
-  .ok()?;
+  let view = Indexed::new(&store.index, content, read, (step_copy(shard), room)).ok()?;
   Some(step(&view, IndexHeld::new(&store.index, content), room))
 }
 
@@ -999,13 +1069,7 @@ pub(crate) fn with_view_over<R>(
   let (content, store) = shard.vcs_stores.mercurial_ref(id)?;
   let register = register_of(shard, id, room).ok()?;
   let read = register.state();
-  let view = Indexed::new(
-    &store.index,
-    content,
-    read,
-    (text_bytes_a_step(shard), room),
-  )
-  .ok()?;
+  let view = Indexed::new(&store.index, content, read, (step_copy(shard), room)).ok()?;
   let held = IndexHeld::new(over.unwrap_or(&store.index), content);
   Some(step(&view, held, content, room))
 }

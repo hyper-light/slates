@@ -857,7 +857,7 @@ impl<S: Keep + Repository + ?Sized> Keep for Fscking<'_, S> {
   fn keep(
     &mut self,
     at: usize,
-    object: unpack::Object,
+    object: unpack::ObjectRef<'_>,
     hold: crate::Hold,
     admission: &mut Admission,
   ) -> Result<(), unpack::Refusal> {
@@ -865,7 +865,7 @@ impl<S: Keep + Repository + ?Sized> Keep for Fscking<'_, S> {
       && object.kind != crate::object_name::Kind::Blob
       && !self.site.holds(&object.id)
       && let Some(finding) =
-        super::fsck::check_object(object.kind, &object.content, self.format, self.special)
+        super::fsck::check_object(object.kind, object.content, self.format, self.special)
     {
       *self.refused = Some((object.id, finding));
     }

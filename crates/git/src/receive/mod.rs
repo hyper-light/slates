@@ -91,7 +91,7 @@ use crate::pack;
 use crate::pktline;
 use std::borrow::Cow;
 
-use crate::unpack::{self, Contents, Held, Keep, Kept, NoIndex, Object, Outside, Placed};
+use crate::unpack::{self, Contents, Held, Keep, Kept, NoIndex, ObjectRef, Outside, Placed};
 use crate::{Admission, PastAdmission, to_u64};
 
 /// What the repository a push is made to holds (A-614's object store implements it, A-638).
@@ -169,6 +169,14 @@ pub trait Judge {
     true
   }
 
+  /// A turn of what an atomic push's append needs once every command is judged, in a step of its own (P2 piece 4: a
+  /// landing between the last command's turn and the append overtook the push's stage, which the append's commit made
+  /// again whole): whether it is ready, so this step appends; not ready, the step ends and the next asks again. A judge
+  /// that needs nothing first is ready at once.
+  fn ready_to_append(&mut self) -> bool {
+    true
+  }
+
   /// Where `command` comes in a push without `atomic` (A-850): its commands are decided by rank, lowest first, ties in
   /// the order sent, and their outcomes reported in the order sent whatever their rank. A store whose moves are made at
   /// the versions below them ranks each by the generation number of the commit its new value peels to, so a push of a
@@ -208,14 +216,23 @@ pub trait Judge {
 
   /// Monotonic shard-local revision of the repository's live ref namespace, read in O(1).
   ///
-  /// Under `atomic`, [`Deciding`] snapshots this before its cooperative D/F check pass and
-  /// compares it right before [`Judge::append_atomic`]. When equal in the same synchronous shard
-  /// step, no ref changed since `CheckingDf` and `append_atomic` needs zero namespace lookups;
-  /// when changed, [`Deciding`] runs one cooperative single-command-per-step recheck pass before
-  /// appending (failing closed if the namespace moves a second time). Stateless test judges return
-  /// `0` by default.
+  /// Under `atomic`, [`Deciding`] snapshots this before its cooperative D/F check pass and, once
+  /// [`Judge::ready_to_append`] returns `true`, compares it right before [`Judge::append_atomic`].
+  /// When equal in the same synchronous shard step, no ref changed since the last D/F pass and
+  /// `append_atomic` needs zero namespace lookups; when changed, [`Deciding`] runs up to
+  /// [`Judge::df_recheck_budget`] cooperative single-command-per-step recheck passes before
+  /// failing closed with [`ATOMIC_TRANSACTION_FAILED`]. Stateless test judges return `0` by
+  /// default.
   fn namespace_revision(&self) -> u64 {
     0
+  }
+
+  /// Derived maximum number of cooperative `RecheckingDf` passes an atomic push may run
+  /// when concurrent commits advance `namespace_revision` before failing closed with
+  /// [`ATOMIC_TRANSACTION_FAILED`]. Defaults to `1` for stateless test judges; the server
+  /// derives it from the shard's concurrent VCS connection ceiling (`vcs_connections_per_shard`).
+  fn df_recheck_budget(&self) -> usize {
+    1
   }
 }
 
@@ -604,7 +621,7 @@ impl<R: Repository + ?Sized> Keep for InMemory<'_, R> {
   fn keep(
     &mut self,
     at: usize,
-    object: Object,
+    object: ObjectRef<'_>,
     hold: crate::Hold,
     admission: &mut Admission,
   ) -> Result<(), unpack::Refusal> {
@@ -644,7 +661,7 @@ impl<S: Keep + ?Sized> Keep for Thin<'_, S> {
   fn keep(
     &mut self,
     at: usize,
-    object: Object,
+    object: ObjectRef<'_>,
     hold: crate::Hold,
     admission: &mut Admission,
   ) -> Result<(), unpack::Refusal> {
@@ -900,16 +917,20 @@ enum AtomicPhase {
     at: usize,
   },
   /// Re-checking command `at` against live repository refs (one command per [`Deciding::step`])
-  /// after the repository namespace revision moved between `CheckingDf` and `Appending`.
+  /// after the repository namespace revision moved between the previous D/F pass and `Appending`.
   RecheckingDf {
     /// Index of the command rechecked on the next step.
     at: usize,
+    /// Number of [`AtomicPhase::RecheckingDf`] passes started so far, bounded by
+    /// [`Judge::df_recheck_budget`].
+    rechecks: usize,
   },
-  /// Appending all accepted commands in one atomic transaction once `df_revision` matches.
+  /// Appending all accepted commands in one atomic transaction once [`Judge::ready_to_append`]
+  /// reports ready and `df_revision` matches.
   Appending {
-    /// Whether this push already completed its single cooperative [`AtomicPhase::RecheckingDf`]
-    /// pass (a second concurrent namespace change fails closed to prevent livelock).
-    rechecked: bool,
+    /// Number of [`AtomicPhase::RecheckingDf`] passes completed so far (exceeding
+    /// [`Judge::df_recheck_budget`] fails closed to prevent livelock).
+    rechecks: usize,
   },
 }
 
@@ -1471,9 +1492,10 @@ fn finish_atomic_early(
 /// none judged; otherwise commands are D/F-checked one per step against existing repository refs
 /// and already-seen batch refs (a conflict gives every command [`ATOMIC_TRANSACTION_FAILED`] with
 /// its band-2 line once), then judged one per step until one is declined (leaving every other
-/// `atomic push failure`); before appending, if the repository's namespace revision moved since
-/// `CheckingDf`, one cooperative single-command-per-step `RecheckingDf` pass verifies no
-/// concurrent ref created a D/F conflict (failing closed if the namespace moves a second time);
+/// `atomic push failure`); before appending, [`Judge::ready_to_append`] finishes any pending
+/// restaging first, and if the repository's namespace revision moved since the last D/F pass, up
+/// to [`Judge::df_recheck_budget`] cooperative single-command-per-step `RecheckingDf` passes
+/// verify no concurrent ref created a D/F conflict (failing closed once the budget is exhausted);
 /// then one append moves every ref or none with zero namespace lookups in `append_atomic`.
 fn atomic_step<A, J: Judge<Accepted = A> + ?Sized>(
   commands: &[Command],
@@ -1490,9 +1512,11 @@ fn atomic_step<A, J: Judge<Accepted = A> + ?Sized>(
     }
     AtomicPhase::CheckingDf { at } => Ok(atomic_check_df_step(commands, atomic, at, judge)),
     AtomicPhase::Judging { at } => Ok(atomic_judge_step(commands, atomic, at, pushed, judge)),
-    AtomicPhase::RecheckingDf { at } => Ok(atomic_recheck_df_step(commands, atomic, at, judge)),
-    AtomicPhase::Appending { rechecked } => {
-      atomic_append_step(commands, atomic, rechecked, judge, admission)
+    AtomicPhase::RecheckingDf { at, rechecks } => Ok(atomic_recheck_df_step(
+      commands, atomic, at, rechecks, judge,
+    )),
+    AtomicPhase::Appending { rechecks } => {
+      atomic_append_step(commands, atomic, rechecks, judge, admission)
     }
   }
 }
@@ -1537,19 +1561,20 @@ fn atomic_check_df_step<A, J: Judge<Accepted = A> + ?Sized>(
 }
 
 /// Re-checks one command (`at`) of an atomic push against live repository refs after the
-/// repository's namespace revision changed between `CheckingDf` and `Appending` (strictly `<= 1`
+/// repository's namespace revision changed since the previous D/F pass (strictly `<= 1`
 /// `ref_conflict` lookup per cooperative step).
 fn atomic_recheck_df_step<A, J: Judge<Accepted = A> + ?Sized>(
   commands: &[Command],
   atomic: &mut AtomicState<A>,
   at: usize,
+  rechecks: usize,
   judge: &J,
 ) -> bool {
   if at == 0 {
     atomic.df_revision = judge.namespace_revision();
   }
   let Some(command) = commands.get(at) else {
-    atomic.phase = AtomicPhase::Appending { rechecked: true };
+    atomic.phase = AtomicPhase::Appending { rechecks };
     return false;
   };
   if !command.is_delete()
@@ -1562,27 +1587,34 @@ fn atomic_recheck_df_step<A, J: Judge<Accepted = A> + ?Sized>(
   }
   let next = at.saturating_add(1);
   atomic.phase = if next < commands.len() {
-    AtomicPhase::RecheckingDf { at: next }
+    AtomicPhase::RecheckingDf { at: next, rechecks }
   } else {
-    AtomicPhase::Appending { rechecked: true }
+    AtomicPhase::Appending { rechecks }
   };
   false
 }
 
-/// Verifies `judge.namespace_revision()` has not moved since the last D/F pass before calling
-/// [`finish_atomic`]. On the first detected revision change, yields into one cooperative
-/// [`AtomicPhase::RecheckingDf`] pass; on a second concurrent change, fails closed with
-/// [`ATOMIC_TRANSACTION_FAILED`] to avoid livelock without retry constants.
+/// Waits for [`Judge::ready_to_append`] first so cooperative restaging finishes without burning
+/// [`Judge::df_recheck_budget`], then verifies `judge.namespace_revision()` still matches the last
+/// D/F pass before calling [`finish_atomic`]. When the revision moved, yields into a cooperative
+/// [`AtomicPhase::RecheckingDf`] pass while `rechecks < judge.df_recheck_budget()`, and fails
+/// closed with [`ATOMIC_TRANSACTION_FAILED`] once the derived budget is exhausted.
 fn atomic_append_step<A, J: Judge<Accepted = A> + ?Sized>(
   commands: &[Command],
   atomic: &mut AtomicState<A>,
-  rechecked: bool,
+  rechecks: usize,
   judge: &mut J,
   admission: &mut Admission,
 ) -> Result<bool, Refusal> {
+  if !judge.ready_to_append() {
+    return Ok(false);
+  }
   if !atomic.seen_refs.is_empty() && judge.namespace_revision() != atomic.df_revision {
-    if !rechecked {
-      atomic.phase = AtomicPhase::RecheckingDf { at: 0 };
+    if rechecks < judge.df_recheck_budget() {
+      atomic.phase = AtomicPhase::RecheckingDf {
+        at: 0,
+        rechecks: rechecks.saturating_add(1),
+      };
       return Ok(false);
     }
     let declined = Declined {
@@ -1672,7 +1704,7 @@ fn atomic_judge_step<A, J: Judge<Accepted = A> + ?Sized>(
   judge: &mut J,
 ) -> bool {
   let Some(command) = commands.get(at) else {
-    atomic.phase = AtomicPhase::Appending { rechecked: false };
+    atomic.phase = AtomicPhase::Appending { rechecks: 0 };
     return false;
   };
   if !judge.ready(command, pushed) {
@@ -1685,7 +1717,7 @@ fn atomic_judge_step<A, J: Judge<Accepted = A> + ?Sized>(
       atomic.phase = if next < commands.len() {
         AtomicPhase::Judging { at: next }
       } else {
-        AtomicPhase::Appending { rechecked: false }
+        AtomicPhase::Appending { rechecks: 0 }
       };
       false
     }

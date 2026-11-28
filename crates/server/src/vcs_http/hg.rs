@@ -1100,6 +1100,7 @@ impl<S: HgStores> HgExchange<S> {
       });
     }
     crate::vcs_store::hg_view::turn_lasted(finished.saturating_sub(start), &report);
+    crate::vcs_store::hg_view::stage_tallied(streamed.take_stream_tally());
     // A-724 piece 3d: what the turn wrote, learned as the fetch's demand once its answer ends.
     self.stores.wrote(generation, out_delta);
     match turned {

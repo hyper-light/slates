@@ -36,7 +36,7 @@
 //! commit, never for its segments.
 //!
 //! **Let go.** Once a segment is durable on the node's changeset store, which serves its texts from then on, its file
-//! revisions' windows leave the shard's content store ([`let_go_landed`]), their entries kept, so the push's fork and
+//! revisions' windows leave the shard's content store ([`let_go_landed_slice`]), their entries kept, so the push's fork and
 //! the index it becomes still name them by identity, and a read that meets one brings it back from the store (the
 //! intake's base reads, the works' read-through, the served view's). Until its entry commits, a window a home holds stays,
 //! as a landed git pack's does (`vcs_store::landed_pin`): a home reads by identity alone, and the revision is not yet in
@@ -399,6 +399,10 @@ pub(crate) const TEXTS_PINNED: &str = "vcs.hg.push_texts_pinned";
 /// Lets go of `contents`, a landed segment's file revisions' windows (module docs, "Let go"), each noted for a home as
 /// [`let_go_windows`] notes it where `noting` names its committed repository; counted with its bytes, and the windows
 /// kept pinned.
+///
+/// The tests' one-shot form of the let-go: a landing lets its segment's texts go a slice a borrow
+/// (`hg_push::segment_let_go`, `let_go_landed_slice`), never whole in one borrow.
+#[cfg(test)]
 pub(crate) fn let_go_landed(
   state: &mut ShardState,
   noting: Option<RepositoryId>,
@@ -433,7 +437,7 @@ pub(crate) fn contents_bytes(state: &mut ShardState, contents: &[FileContents]) 
 /// its revision on this shard (`homes::note_landed`, `Landed::Hg`), so no home pins it and a home's read brings it back
 /// by its path and node (`hg_push::bring_back`; goal 93 item 2b(b)); a window noted already (a landed pack's, another
 /// revision's of the same bytes) keeps its note, which brings back the same bytes. The bytes freed and the windows kept
-/// pinned: a push's ([`let_go_landed`]) and an import's (`hg_import::segment_landed`) one path. A synchronous test
+/// pinned: a push's ([`let_go_landed_slice`]) and an import's (`hg_import::segment_landed`) one path. A synchronous test
 /// history, which can bring nothing back, keeps them, as it keeps a Subversion landing's texts and a git push's pack
 /// (`vcs_store::KEEP_LANDED`): a green holds a pushed file by its object's name alone (A-887).
 pub(crate) fn let_go_windows(
@@ -441,17 +445,39 @@ pub(crate) fn let_go_windows(
   noting: Option<RepositoryId>,
   contents: &[FileContents],
 ) -> (u64, u64) {
-  let (freed, pinned, _) = let_go_windows_until(state, noting, contents, u64::MAX);
+  let (freed, pinned, _) = let_go_windows_until(state, noting, contents, (u64::MAX, u64::MAX));
   (freed, pinned)
 }
 
-/// [`let_go_windows`] over `contents` a revision at a time until the clock passes `deadline_ns`, one revision at least:
-/// the bytes freed, the windows kept pinned, and how many revisions were taken.
+/// One slice of a landed segment's file texts let go (`hg_push::segment_let_go`): `contents` a revision at a time
+/// until a copy slice of bytes is let go (`DaemonConfig::copy_slice_bytes`) or half the step quantum is spent, a
+/// revision at least, counted by [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the revisions taken.
+pub(crate) fn let_go_landed_slice(
+  state: &mut ShardState,
+  contents: &[FileContents],
+) -> (u64, usize) {
+  let deadline = slates_rt::futures::now_ns()
+    .saturating_add(state.config.step_quantum_ns().checked_div(2).unwrap_or(0));
+  let budget = state.config.copy_slice_bytes();
+  let (freed, pinned, taken) = let_go_windows_until(state, None, contents, (deadline, budget));
+  if freed > 0 {
+    state.count(TEXT_BYTES_LET_GO, freed);
+  }
+  if pinned > 0 {
+    state.count(TEXTS_PINNED, pinned);
+  }
+  (freed, taken)
+}
+
+/// [`let_go_windows`] over `contents` a revision at a time until the clock passes `deadline_ns` or `budget` bytes are
+/// let go, one revision at least: the bytes freed, the windows kept pinned, and how many revisions were taken. The
+/// budget bounds what one borrow frees into the frees held for the committed image, which the clock alone did not (a
+/// window's let-go costs the same whatever its length).
 fn let_go_windows_until(
   state: &mut ShardState,
   noting: Option<RepositoryId>,
   contents: &[FileContents],
-  deadline_ns: u64,
+  (deadline_ns, budget): (u64, u64),
 ) -> (u64, u64, usize) {
   #[cfg(test)]
   if crate::vcs_store::KEEP_LANDED.with(core::cell::Cell::get) {
@@ -481,7 +507,7 @@ fn let_go_windows_until(
           pinned = pinned.saturating_add(kept);
         }
         taken = taken.saturating_add(1);
-        if slates_rt::futures::now_ns() >= deadline_ns {
+        if slates_rt::futures::now_ns() >= deadline_ns || freed >= budget {
           break;
         }
       }
@@ -514,7 +540,7 @@ fn let_go_turn_ns(state: &ShardState) -> u64 {
       return set;
     }
   }
-  (state.config.step_quantum_ns() / 2).max(1)
+  (state.config.step_quantum_ns().checked_div(2).unwrap_or(0)).max(1)
 }
 
 /// Notes `contents`, the file revisions of `repository` its index now holds (a push's entry committed, an import
@@ -535,7 +561,9 @@ pub(crate) async fn let_go_committed(
     let taken = crate::state::with_state(|state| {
       let began = slates_rt::futures::now_ns();
       let deadline = began.saturating_add(let_go_turn_ns(state));
-      let (freed, pinned, taken) = let_go_windows_until(state, Some(repository), rest, deadline);
+      let budget = state.config.copy_slice_bytes();
+      let (freed, pinned, taken) =
+        let_go_windows_until(state, Some(repository), rest, (deadline, budget));
       state.count(freed_pinned.0, freed);
       state.count(freed_pinned.1, pinned);
       state.count(LET_GO_TURNS, 1);
@@ -706,15 +734,33 @@ impl HeldSegment {
     open.commit().await
   }
 
-  /// Gives back the origin's holds of its sections (`vcs_store::put_names`'). Landed (`landed`), each is
-  /// let go first where it lies on the node's store ([`crate::vcs_store::let_go_landed_pack_among`]): its home among
-  /// `shards`, told, records where its windows lie and lets its copy go, brought back by `disk.piece` on a read, as a
-  /// landed git pack is; its region hold stays, the attempt's until the entry commits.
-  pub(crate) fn given_back(&self, state: &mut ShardState, (landed, shards): (bool, &[u16])) {
-    for (_, (identity, _)) in self.sections() {
-      if landed {
-        crate::vcs_store::let_go_landed_pack_among(state, &identity, shards);
-      }
+  /// Gives back the origin's holds of its sections (`vcs_store::put_names`'), a slice a turn where they `landed`
+  /// ([`give_back_sections`]): each let go where it lies on the node's store, its home told to record where its windows
+  /// lie and let its copy go, brought back by `disk.piece` on a read, as a landed git pack is; its region hold stays,
+  /// the attempt's until the entry commits.
+  pub(crate) fn given_back(&self, state: &mut ShardState, landed: bool) {
+    give_back_sections(
+      state,
+      self.sections().map(|(_, (identity, _))| identity),
+      landed,
+    );
+  }
+}
+
+/// Gives back a push segment's held `sections` (A-767 C1): where it `landed`, each is let go a slice a turn and its
+/// names released at its end (`vcs_store::let_go_sliced_then_release`), each slice freeing at most a copy slice into
+/// the frees held for the committed image; else each released now. Before (main's 57k of 2026-11-27 19:00) a landed
+/// segment's sections were let go whole in the borrow that gave them back: 264.5 MB into the held frees in one borrow,
+/// the run's whole held peak.
+pub(crate) fn give_back_sections(
+  state: &mut ShardState,
+  sections: impl IntoIterator<Item = slates_vcs::ContentId>,
+  landed: bool,
+) {
+  for identity in sections {
+    if landed {
+      crate::vcs_store::let_go_sliced_then_release(state, identity);
+    } else {
       crate::vcs_store::release_names(state, &identity);
     }
   }

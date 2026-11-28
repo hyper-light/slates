@@ -1308,9 +1308,10 @@ fn descendant_first_and_chain_df_wording_matches_stock_git_2_56() {
   assert_atomic_descendant_first_df_wording(&fixture);
 }
 
-/// Judge with a controllable monotonic `namespace_revision` and injectable concurrent ref changes
-/// to test `AtomicPhase::RecheckingDf` pacing, non-conflicting commit, conflicting refusal, and
-/// double-race fail-closed termination without livelock.
+/// Judge with a controllable monotonic `namespace_revision`, injectable concurrent ref changes,
+/// and cooperative `ready_to_append` restaging turns to test `AtomicPhase::RecheckingDf` pacing,
+/// restage deferral, non-conflicting commit, conflicting refusal, and fail-closed termination
+/// without livelock.
 #[derive(Default)]
 struct RevisionAtomicJudge {
   /// Pre-existing repository ref names checked by `ref_conflict`.
@@ -1319,14 +1320,27 @@ struct RevisionAtomicJudge {
   hidden: std::collections::BTreeSet<Vec<u8>>,
   /// Current O(1) namespace revision reported by `namespace_revision`.
   revision: u64,
+  /// Remaining `ready_to_append` turns that return `false` while restaging cooperatively.
+  restage_turns_left: usize,
   /// Total `ref_conflict` calls observed.
   ref_conflict_calls: std::cell::Cell<usize>,
+  /// Total `ready_to_append` calls observed.
+  ready_to_append_calls: usize,
   /// Total `append_atomic` calls observed.
   atomic_appends: usize,
 }
 
 impl Judge for RevisionAtomicJudge {
   type Accepted = ();
+
+  fn ready_to_append(&mut self) -> bool {
+    self.ready_to_append_calls += 1;
+    if self.restage_turns_left > 0 {
+      self.restage_turns_left -= 1;
+      return false;
+    }
+    true
+  }
 
   fn namespace_revision(&self) -> u64 {
     self.revision
@@ -1513,16 +1527,268 @@ fn assert_recheck_double_race_fails_closed(blob: ObjectId) {
   );
 }
 
-/// §4.3 & §4.17.2 (O(1) namespace-revision check + cooperative `RecheckingDf` pass):
+/// Wrapper over [`RevisionAtomicJudge`] that overrides [`Judge::df_recheck_budget`] to test
+/// multi-pass derived recheck budgets while keeping [`RevisionAtomicJudge`] on the trait default.
+struct BudgetedAtomicJudge {
+  /// Underlying revision-tracking judge.
+  inner: RevisionAtomicJudge,
+  /// Derived recheck budget returned by [`Judge::df_recheck_budget`].
+  budget: usize,
+}
+
+impl Judge for BudgetedAtomicJudge {
+  type Accepted = ();
+
+  fn ready_to_append(&mut self) -> bool {
+    self.inner.ready_to_append()
+  }
+
+  fn namespace_revision(&self) -> u64 {
+    self.inner.namespace_revision()
+  }
+
+  fn df_recheck_budget(&self) -> usize {
+    self.budget
+  }
+
+  fn ref_conflict(&self, name: &[u8], deleted: &[&[u8]]) -> Option<crate::receive::RefConflict> {
+    self.inner.ref_conflict(name, deleted)
+  }
+
+  fn judge(&mut self, command: &Command, pushed: &Pushed<'_>) -> Result<(), Declined> {
+    self.inner.judge(command, pushed)
+  }
+
+  fn append(&mut self, command: &Command, accepted: ()) -> Result<Vec<Reported>, Declined> {
+    self.inner.append(command, accepted)
+  }
+
+  fn append_atomic(
+    &mut self,
+    accepted: Vec<(&Command, ())>,
+  ) -> Result<Vec<Vec<Reported>>, Declined> {
+    self.inner.append_atomic(accepted)
+  }
+}
+
+/// Advances `deciding` by `steps` against `judge`, asserting it does not finish early and every
+/// step does `<= 1` `ref_conflict` lookup.
+fn step_budgeted(
+  deciding: &mut crate::receive::Deciding<()>,
+  judge: &mut BudgetedAtomicJudge,
+  admission: &mut crate::Admission,
+  steps: usize,
+) {
+  for _ in 0..steps {
+    let before = judge.inner.ref_conflict_calls.get();
+    let done = deciding.step(None, judge, admission).unwrap();
+    assert!(!done);
+    assert!(judge.inner.ref_conflict_calls.get() - before <= 1);
+  }
+}
+
+/// Finishes `deciding` one step at a time against `judge`, returning
+/// `(outcomes, max_df_per_step, final_step_df)`.
+fn finish_budgeted(
+  mut deciding: crate::receive::Deciding<()>,
+  judge: &mut BudgetedAtomicJudge,
+  admission: &mut crate::Admission,
+) -> (Vec<Outcome>, usize, usize) {
+  let mut max_step = 0usize;
+  loop {
+    let before = judge.inner.ref_conflict_calls.get();
+    let done = deciding.step(None, judge, admission).unwrap();
+    let delta = judge.inner.ref_conflict_calls.get() - before;
+    max_step = max_step.max(delta);
+    if done {
+      return (deciding.received().outcomes, max_step, delta);
+    }
+  }
+}
+
+/// Verifies `ready_to_append() == false` defers `RecheckingDf` without burning the default
+/// `df_recheck_budget` (`1`) even while multiple peer commits advance `namespace_revision` during
+/// cooperative restaging; once restaging finishes, one bounded recheck pass commits cleanly.
+fn assert_recheck_deferred_while_ready_to_append_restages(blob: ObjectId) {
+  let (mut deciding, mut admission) =
+    start_atomic_deciding(blob, &[b"refs/tags/a", b"refs/tags/b"]);
+  let mut judge = RevisionAtomicJudge {
+    revision: 1,
+    restage_turns_left: 3,
+    ..RevisionAtomicJudge::default()
+  };
+  step_n_bounded(&mut deciding, &mut judge, &mut admission, 4);
+  for peer_rev in 2..=4 {
+    judge.revision = peer_rev;
+    judge
+      .existing
+      .insert(format!("refs/tags/peer-{peer_rev}").into_bytes());
+    step_n_bounded(&mut deciding, &mut judge, &mut admission, 1);
+    assert_eq!(judge.ref_conflict_calls.get(), 2);
+  }
+  let (outcomes, max_step) = finish_bounded(deciding, &mut judge, &mut admission);
+  assert_eq!(
+    (
+      outcomes,
+      max_step <= 1,
+      judge.ref_conflict_calls.get(),
+      judge.ready_to_append_calls,
+      judge.atomic_appends,
+    ),
+    (vec![Outcome::Ok(Vec::new()); 2], true, 4, 5, 1)
+  );
+}
+
+/// Verifies a conflicting hidden peer commit landing while `ready_to_append() == false` defers
+/// `RecheckingDf` until restaging finishes and then refuses without leaking the hidden ref name.
+fn assert_recheck_deferred_conflict_refuses_after_restage(blob: ObjectId) {
+  let (mut deciding, mut admission) =
+    start_atomic_deciding(blob, &[b"refs/tags/keep", b"refs/tags/secret"]);
+  let mut judge = RevisionAtomicJudge {
+    revision: 10,
+    restage_turns_left: 2,
+    ..RevisionAtomicJudge::default()
+  };
+  step_n_bounded(&mut deciding, &mut judge, &mut admission, 4);
+  judge.revision = 11;
+  step_n_bounded(&mut deciding, &mut judge, &mut admission, 1);
+  assert_eq!(judge.ref_conflict_calls.get(), 2);
+  judge.revision = 12;
+  judge.existing.insert(b"refs/tags/secret/child".to_vec());
+  judge.hidden.insert(b"refs/tags/secret/child".to_vec());
+  step_n_bounded(&mut deciding, &mut judge, &mut admission, 1);
+  assert_eq!(judge.ref_conflict_calls.get(), 2);
+  let (outcomes, max_step) = finish_bounded(deciding, &mut judge, &mut admission);
+  assert_eq!((max_step <= 1, judge.atomic_appends), (true, 0));
+  assert_atomic_df_outcomes(
+    &outcomes,
+    2,
+    "error: cannot lock ref 'refs/tags/secret': refname conflict\n",
+  );
+}
+
+/// Verifies a judge with `df_recheck_budget() > 1` survives multiple interleaved non-conflicting
+/// peer commits (with restaging turns between commits), staying `<= 1` `ref_conflict` lookup per
+/// step and performing `0` lookups in the final `append_atomic` step.
+fn assert_recheck_budget_survives_multiple_peer_commits(blob: ObjectId) {
+  let (mut deciding, mut admission) =
+    start_atomic_deciding(blob, &[b"refs/tags/a", b"refs/tags/b"]);
+  let mut judge = BudgetedAtomicJudge {
+    inner: RevisionAtomicJudge {
+      revision: 1,
+      ..RevisionAtomicJudge::default()
+    },
+    budget: 4,
+  };
+  step_budgeted(&mut deciding, &mut judge, &mut admission, 4);
+  // Three consecutive peer commits: each arrives mid-RecheckingDf (after at=0) and forces a fresh
+  // recheck pass once restaging finishes.
+  judge.inner.existing.insert(b"refs/tags/peer1".to_vec());
+  judge.inner.revision = 2;
+  step_budgeted(&mut deciding, &mut judge, &mut admission, 2);
+  judge.inner.existing.insert(b"refs/tags/peer2".to_vec());
+  judge.inner.revision = 3;
+  judge.inner.restage_turns_left = 2;
+  step_budgeted(&mut deciding, &mut judge, &mut admission, 5);
+  judge.inner.existing.insert(b"refs/tags/peer3".to_vec());
+  judge.inner.revision = 4;
+  step_budgeted(&mut deciding, &mut judge, &mut admission, 3);
+  let (outcomes, max_step, final_step_df) = finish_budgeted(deciding, &mut judge, &mut admission);
+  assert_eq!(
+    (
+      outcomes,
+      max_step <= 1,
+      final_step_df,
+      judge.inner.ref_conflict_calls.get(),
+      judge.inner.atomic_appends,
+    ),
+    (vec![Outcome::Ok(Vec::new()); 2], true, 0, 8, 1)
+  );
+}
+
+/// Verifies exceeding `df_recheck_budget()` (for both `budget = 2` and the `budget = 0` boundary)
+/// still fails closed with `ATOMIC_TRANSACTION_FAILED` and `0` `append_atomic` calls (no livelock).
+fn assert_recheck_budget_exceeded_fails_closed(blob: ObjectId) {
+  let (mut deciding, mut admission) =
+    start_atomic_deciding(blob, &[b"refs/tags/a", b"refs/tags/b"]);
+  let mut judge = BudgetedAtomicJudge {
+    inner: RevisionAtomicJudge {
+      revision: 1,
+      ..RevisionAtomicJudge::default()
+    },
+    budget: 2,
+  };
+  step_budgeted(&mut deciding, &mut judge, &mut admission, 4);
+  judge.inner.revision = 2;
+  step_budgeted(&mut deciding, &mut judge, &mut admission, 2);
+  judge.inner.revision = 3;
+  step_budgeted(&mut deciding, &mut judge, &mut admission, 3);
+  judge.inner.revision = 4;
+  let (outcomes, max_step, final_step_df) = finish_budgeted(deciding, &mut judge, &mut admission);
+  assert_eq!(
+    (
+      outcomes,
+      max_step <= 1,
+      final_step_df,
+      judge.inner.ref_conflict_calls.get(),
+      judge.inner.atomic_appends,
+    ),
+    (
+      vec![refused(ATOMIC_TRANSACTION_FAILED, None); 2],
+      true,
+      0,
+      6,
+      0
+    )
+  );
+
+  let (mut zero_deciding, mut zero_admission) =
+    start_atomic_deciding(blob, &[b"refs/tags/a", b"refs/tags/b"]);
+  let mut zero_judge = BudgetedAtomicJudge {
+    inner: RevisionAtomicJudge {
+      revision: 1,
+      ..RevisionAtomicJudge::default()
+    },
+    budget: 0,
+  };
+  step_budgeted(&mut zero_deciding, &mut zero_judge, &mut zero_admission, 4);
+  zero_judge.inner.revision = 2;
+  let (zero_outcomes, zero_max_step, zero_final_df) =
+    finish_budgeted(zero_deciding, &mut zero_judge, &mut zero_admission);
+  assert_eq!(
+    (
+      zero_outcomes,
+      zero_max_step <= 1,
+      zero_final_df,
+      zero_judge.inner.ref_conflict_calls.get(),
+      zero_judge.inner.atomic_appends,
+    ),
+    (
+      vec![refused(ATOMIC_TRANSACTION_FAILED, None); 2],
+      true,
+      0,
+      2,
+      0
+    )
+  );
+}
+
+/// §4.3 & §4.17.2 (O(1) namespace-revision check + cooperative `RecheckingDf` passes):
 /// do drive atomic pushes through `Deciding::step` when `namespace_revision` moves between
-/// `CheckingDf` and `Appending` (non-conflicting, conflicting hidden ref, and double race during
-/// `RecheckingDf`). Expect: `<= 1` `ref_conflict` lookup per step in every case, non-conflicting
-/// commits cleanly, conflicting hidden ref refuses without disclosing its name, and a second
-/// concurrent move fails closed with `ATOMIC_TRANSACTION_FAILED` without livelock.
+/// `CheckingDf` and `Appending` (non-conflicting, conflicting hidden ref, double race under the
+/// default budget, restaging via `ready_to_append() == false`, multi-commit survival under a
+/// derived `df_recheck_budget() > 1`, and budget exhaustion). Expect: `<= 1` `ref_conflict` lookup
+/// per step and `0` lookups in `append_atomic`, restaging defers recheck without burning budget,
+/// non-conflicting commits cleanly within budget, conflicting hidden ref refuses without disclosing
+/// its name, and exceeding `df_recheck_budget()` fails closed with `ATOMIC_TRANSACTION_FAILED`.
 #[test]
 fn atomic_namespace_revision_recheck_handles_race_cleanly_and_bounds_work() {
   let blob = name_of(ObjectFormat::Sha1, Kind::Blob, b"fixture").unwrap();
   assert_recheck_non_conflicting_commits(blob);
   assert_recheck_conflicting_and_hidden_refuse(blob);
   assert_recheck_double_race_fails_closed(blob);
+  assert_recheck_deferred_while_ready_to_append_restages(blob);
+  assert_recheck_deferred_conflict_refuses_after_restage(blob);
+  assert_recheck_budget_survives_multiple_peer_commits(blob);
+  assert_recheck_budget_exceeded_fails_closed(blob);
 }

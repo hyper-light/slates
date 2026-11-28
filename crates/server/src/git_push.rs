@@ -101,6 +101,7 @@
 //! tag of a tag.
 
 use core::convert::Infallible;
+use slates_vfs::clock::Clock as _;
 use std::collections::BTreeMap;
 
 use slates_db::catalog::{
@@ -348,6 +349,10 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   /// ([`ReceivePack::take_waited`]; B1's second cause under load, main's lines of agents/w-git-b1-debug: on the
   /// repository's one slot, a derivation's turn cleared the note before the push's driver looked).
   waits: slates_git::away::Waits,
+  /// The buffer its intake's queue copies a call's objects into, kept from call to call so no object makes a buffer of
+  /// its own (`slates_git::unpack::Queued`; main 01a20182's ruling of 2026-11-28 01:23): at most one call's objects'
+  /// room, which their holds charge while queued.
+  queue_bytes: Vec<u8>,
 }
 
 /// Counter: a member green checkpointed in a push's turn before its append, making the chains room for the append's
@@ -752,6 +757,7 @@ impl<P> ReceivePack<P> {
       in_flight: None,
       deferred_error: None,
       waits: slates_git::away::Waits::default(),
+      queue_bytes: Vec::new(),
       #[cfg(unix)]
       presenter,
       #[cfg(not(unix))]
@@ -1037,7 +1043,7 @@ impl<P> ReceivePack<P> {
               content,
               (&git.repository, Some(waits)),
             ),
-            queue: BTreeMap::new(),
+            queue: slates_git::unpack::Queued::default(),
           };
           let mut clock = ShardClock;
           let quantum = Quantum {
@@ -1093,7 +1099,7 @@ impl<P> ReceivePack<P> {
           content,
           (&git.repository, Some(waits)),
         ),
-        queue: BTreeMap::new(),
+        queue: slates_git::unpack::Queued::default(),
       };
       session.finish_resolving_with_error(err, &mut site, admission);
     });
@@ -1115,8 +1121,10 @@ impl<P> ReceivePack<P> {
         quarantine,
         pending_batch,
         waits,
+        queue_bytes,
         ..
       } = self;
+      let reused = core::mem::take(queue_bytes);
       with_room(state, |state| {
         let (content, git) = state
           .vcs_stores
@@ -1129,7 +1137,7 @@ impl<P> ReceivePack<P> {
             content,
             (&git.repository, Some(waits)),
           ),
-          queue: BTreeMap::new(),
+          queue: slates_git::unpack::Queued::reusing(reused),
         };
         let called = session.input_deferred(bytes, &mut site, admission, pending_batch);
         Ok::<_, PushFailed>((called, site.queue))
@@ -1163,21 +1171,20 @@ impl<P> ReceivePack<P> {
     &mut self,
     state: &mut ShardState,
     bytes: &[u8],
-    queue: BTreeMap<usize, (slates_git::unpack::Object, slates_git::Hold)>,
+    queue: slates_git::unpack::Queued,
   ) {
     let (Some(quarantine), false) = (self.quarantine.as_mut(), self.unadmitted.is_some()) else {
-      for (_, hold) in queue.into_values() {
-        self.admission.release(hold);
-      }
+      self.queue_bytes = intake::released(queue, &mut self.admission);
       return;
     };
     let admitted = match quarantine.keep_pack_to(state, self.session.pack_len(), bytes) {
-      Ok(()) if queue.is_empty() => Ok(()),
-      Ok(()) => intake::admit_queued(state, quarantine, queue, &mut self.admission),
+      Ok(()) => {
+        let (admitted, bytes) = intake::admit_queued(state, quarantine, queue, &mut self.admission);
+        self.queue_bytes = bytes;
+        admitted
+      }
       Err(refused) => {
-        for (_, hold) in queue.into_values() {
-          self.admission.release(hold);
-        }
+        self.queue_bytes = intake::released(queue, &mut self.admission);
         Err(refused)
       }
     };
@@ -1364,8 +1371,10 @@ impl<P> ReceivePack<P> {
       admission,
       quarantine,
       waits,
+      queue_bytes,
       ..
     } = self;
+    let reused = core::mem::take(queue_bytes);
     let (called, queue) = with_room(state, |state| {
       let (content, git) = state
         .vcs_stores
@@ -1378,7 +1387,7 @@ impl<P> ReceivePack<P> {
           content,
           (&git.repository, Some(waits)),
         ),
-        queue: BTreeMap::new(),
+        queue: slates_git::unpack::Queued::reusing(reused),
       };
       let called = call(session, &mut site, admission);
       Ok::<_, PushFailed>((called, site.queue))
@@ -1386,11 +1395,13 @@ impl<P> ReceivePack<P> {
     match (quarantine.as_mut(), self.unadmitted.is_some()) {
       (Some(quarantine), false) => {
         let admitted = match quarantine.keep_pack_to(state, session.pack_len(), input) {
-          Ok(()) => intake::admit_queued(state, quarantine, queue, admission),
+          Ok(()) => {
+            let (admitted, bytes) = intake::admit_queued(state, quarantine, queue, admission);
+            *queue_bytes = bytes;
+            admitted
+          }
           Err(refused) => {
-            for (_, hold) in queue.into_values() {
-              admission.release(hold);
-            }
+            *queue_bytes = intake::released(queue, admission);
             Err(refused)
           }
         };
@@ -1398,11 +1409,7 @@ impl<P> ReceivePack<P> {
           self.unadmitted = Some(refused);
         }
       }
-      _ => {
-        for (_, hold) in queue.into_values() {
-          admission.release(hold);
-        }
-      }
+      _ => *queue_bytes = intake::released(queue, admission),
     }
     called.map_err(PushFailed::Exchange)
   }
@@ -1819,7 +1826,7 @@ impl<P> ReceivePack<P> {
           1,
         );
         match landed {
-          Ok(_) => decision.sealed.landed_as(sequence),
+          Ok(_) => decision.sealed.landed_as(state, sequence),
           Err(refused) => {
             slates_machine::log_line!(
               "slates-server: partition {}: a git push's changeset {sequence} was refused by the node's store: {refused:?}",
@@ -3034,6 +3041,13 @@ impl Judge for ServerJudge<'_> {
       && self.policy_ready(command)
   }
 
+  fn ready_to_append(&mut self) -> bool {
+    // A stage a landing overtook since the last command's turn is made again in turns before the atomic append, so the
+    // append's commit adopts it rather than staging the push again whole in its step (P2 piece 4).
+    let ns = self.state.config.step_quantum_ns();
+    self.push.restage_turn(self.state, (self.restaging, ns))
+  }
+
   fn judge(&mut self, command: &Command, pushed: &Pushed<'_>) -> Result<Entry, Declined> {
     if let Some(declined) = self.hooks.declined(&command.name) {
       return Err(declined);
@@ -3099,6 +3113,10 @@ impl Judge for ServerJudge<'_> {
     };
     let revision = names.wrapping_add(git.store_rev);
     if revision == 0 { 1 } else { revision }
+  }
+
+  fn df_recheck_budget(&self) -> usize {
+    self.state.config.vcs_connections_per_shard().get()
   }
 }
 
@@ -3239,6 +3257,7 @@ impl ServerJudge<'_> {
       waits,
       ..
     } = self;
+    let began = state.clock.monotonic_ns();
     let (entry, (examined, one_call)) = with_room(state, |state| {
       let Some(store) = state.vcs_stores.git_ref(record.id) else {
         return (
@@ -3265,6 +3284,9 @@ impl ServerJudge<'_> {
     });
     state.count(HOLDING_EXAMINED, examined);
     state.count(ONE_CALL_BUILDS, one_call);
+    let took = state.clock.monotonic_ns().saturating_sub(began);
+    state.count(JUDGE_NS, took);
+    state.count_max(JUDGE_NS_MOST, took);
     entry
   }
 
@@ -3284,10 +3306,32 @@ impl ServerJudge<'_> {
   }
 
   /// A turn of `command`'s work build (A-752), begun at `began` on the shard's clock: units until half the step quantum
-  /// is spent, the build kept for the next turn. Whether it is built (or needs none), so this step judges it. The turn
+  /// is spent, the build kept for the next turn. Whether it is built (or needs none) and this step ran none of its
+  /// units, so this step judges it: a turn that finishes the build hands the step back, and the verdict and the landing
+  /// begin the next (A-752 part 3: the last turn and the landing ran in one poll, 80.8 + 42.8 ms). A turn that ran units
   /// is counted ([`PushTurns`]): one that ran past its budget by more than its longest unit and the scheduler's own
   /// overrun is past budget.
   fn build_turn(&mut self, command: &Command, pushed: &Pushed<'_>, began: u64) -> bool {
+    // Of this command's build only: a push's earlier command leaves its own built.
+    let of = |preparing: Option<&slates_git::receive::works::Preparing>| {
+      preparing.map_or((false, false), |prepared| prepared.of(command))
+    };
+    let was_built = of(self.preparing.as_ref()).1;
+    let built = self.built_turn(command, pushed, began, was_built);
+    // A build that ran a turn here is judged in the next step, never in this one.
+    let ran = !was_built && of(self.preparing.as_ref()).0;
+    built && !ran
+  }
+
+  /// [`Self::build_turn`]'s turn: whether the work is built, the turn counted unless it was built before it began
+  /// (`was_built`: no unit ran).
+  fn built_turn(
+    &mut self,
+    command: &Command,
+    pushed: &Pushed<'_>,
+    began: u64,
+    was_built: bool,
+  ) -> bool {
     let Self {
       state,
       push,
@@ -3337,6 +3381,9 @@ impl ServerJudge<'_> {
       return self.door(green);
     }
     *self.door = None;
+    if was_built {
+      return built;
+    }
     let ended = slates_rt::futures::now_ns();
     // What the turn may pass its budget by: its opening (the admission's turn and the views set up before its first
     // unit, which always runs), one unit, and what it does after its last ask (the views given back). A turn is those
@@ -3685,6 +3732,17 @@ pub(crate) fn uncommitted_report(received: &Received) -> Vec<u8> {
 /// same base), so a build is never made whole in one step nor a let-go read under it declined as missing. Format: a
 /// counter name.
 pub(crate) const ONE_CALL_BUILDS: &str = "git_push.verdict.one_call_builds";
+
+/// Counter: the nanoseconds a push's commands spent judged on their owner's shard (`Verdicts::judge`, its search for the
+/// green holding each commit and each work's verdict), summed on the shard's clock (A-658 3c's measure first, main
+/// 01a20182's ruling of 2026-11-27 22:48): beside [`crate::repository::push::LANDING_STEP_NS`], the share judging takes of
+/// an owner's push work, which says whether judging on a holder (3c) is worth building. Format: a counter name in the
+/// daemon's status report.
+pub(crate) const JUDGE_NS: &str = "git_push.judge_ns";
+
+/// Counted most: the nanoseconds one command's judging took on its owner's shard ([`JUDGE_NS`]). Format: a counter name in
+/// the daemon's status report.
+pub(crate) const JUDGE_NS_MOST: &str = "git_push.judge_ns_most";
 
 /// Format: the status counter of the greens a push's search for the green holding a commit examined
 /// (`ShardGreens::holding`): each one lent or whose versions were read.

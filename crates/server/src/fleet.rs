@@ -1731,6 +1731,24 @@ fn dispatched_request(
       });
       PeerRequestServed::Spawned(stream_id, served)
     }
+    // A current candidate reads a register's ledger it lacks (A-919), on its own task: a state log's read carries its
+    // owner's committed floor, asked of the shard that keeps it (A-919 (C)).
+    crate::forward_lane::Next::Request {
+      stream_id,
+      kind,
+      request,
+    } if kind == crate::ledger_read::LEDGER_READ_STREAM && enrolled => {
+      let peer_host = state::with_state(|s| {
+        s.learned_members
+          .get(&peer_anchor)
+          .map_or(seed, |learned| learned.host)
+      })
+      .unwrap_or(seed);
+      let served = forwards.spawn(stream_id, async move {
+        crate::ledger_read::serve_ledger_read_witnessed((control, local), peer_host, request).await
+      });
+      PeerRequestServed::Spawned(stream_id, served)
+    }
     // A work route's question (A-288) is answered on the green's shard, so it too runs on its own task.
     crate::forward_lane::Next::Request {
       stream_id,
@@ -1852,7 +1870,8 @@ async fn serve_peer_records(
                   .learned_members
                   .get(&peer_anchor)
                   .map_or(seed, |learned| learned.host);
-                accept_held_record(s, local, peer_host, &record)
+                catching_up_answer(s, (local, peer_host), &record)
+                  .unwrap_or_else(|| accept_held_record(s, local, peer_host, &record))
               })
             })
             .unwrap_or_default(),
@@ -1932,15 +1951,6 @@ async fn serve_peer_records(
             state::with_state(|s| crate::edges::serve_edges(s, peer_anchor, &request))
               .unwrap_or_default()
           }
-          // A current candidate reads a register's ledger it lacks (A-919).
-          crate::ledger_read::LEDGER_READ_STREAM => state::with_state(|s| {
-            let peer_host = s
-              .learned_members
-              .get(&peer_anchor)
-              .map_or(seed, |learned| learned.host);
-            crate::ledger_read::serve_ledger_read(s, local, peer_host, &request)
-          })
-          .unwrap_or_default(),
           // A moved volume's new owner asks its cohort by name (A-291).
           crate::moves::MOVE_STREAM => state::with_state(|s| {
             let peer_host = s
@@ -2167,7 +2177,15 @@ const RECORD_REFUSED_UNTRACKED: &str = "fleet.record.refused.untracked";
 /// whose commit never places shows on the holder why: before these, a holder restarted warm refused a successor's
 /// adoption `ForeignGeneration` every period without a trace. Format: refusal names in the daemon's status report.
 pub(crate) fn count_record_refusal(state: &mut ShardState, record: &Record, error: &RegisterError) {
-  let kind = match error {
+  let kind = record_refusal_kind(error);
+  state.count(kind, 1);
+  note_unacknowledged(state, kind, record, Some(*error));
+}
+
+/// The counter a holder's register refusal `error` of a record is counted under ([`count_record_refusal`]). Format: a
+/// counter name in the daemon's status report.
+pub(crate) fn record_refusal_kind(error: &RegisterError) -> &'static str {
+  match error {
     RegisterError::StaleEpoch { .. } => "fleet.record.refused.stale_epoch",
     RegisterError::ConfigurationStale { .. } => "fleet.record.refused.configuration_stale",
     RegisterError::Unsupported { .. } => "fleet.record.refused.unsupported",
@@ -2176,9 +2194,7 @@ pub(crate) fn count_record_refusal(state: &mut ShardState, record: &Record, erro
     RegisterError::ForeignGeneration { .. } => "fleet.record.refused.foreign_generation",
     RegisterError::ConflictingPosition => "fleet.record.refused.conflicting_position",
     RegisterError::Behind { .. } => "fleet.record.refused.behind",
-  };
-  state.count(kind, 1);
-  note_unacknowledged(state, kind, record, Some(*error));
+  }
 }
 
 /// What a holder last answered with no acknowledgement of a record, by why (A-921's second mode; main 01a20182's order
@@ -2393,6 +2409,70 @@ fn serve_content_request(
   )
 }
 
+/// A holder's answer to `record`, which `peer` sent, before it is judged (A-936, main 01a20182's rulings of 2026-11-27
+/// 19:09 and 19:31): where `peer` is a council member and the record's owner and the record names a newer configuration
+/// than this node's council or its installed placement has, the holder is behind, not the record stale, and answers
+/// `ContentMessage::CatchingUp` at once (a learner's fetch asked for, `config_refresh_wanted`); its council and install
+/// catch up off the session, and the owner's next reship is judged. Its owner counts the answer as movement on the
+/// pending version (`merge_service::record_catching_up`). Before, it was refused `ForeignGeneration`, and every reship
+/// had to win a race against the next configuration step: a death makes several in a row (takeover, settles,
+/// confirmations, seat), and a holder one behind on each never acknowledged the version (the replica-build stall).
+/// Never a wait: the peer's session serves one request at a time, and the council's appends a wait would want ride it.
+/// Where only this copy's authority lags (the install's walk, A-398), the copy is installed now and the record judged
+/// ([`install_on_copy_ahead`]). An older record is judged, and refused as the fence intends. D-14 holds: a record names
+/// a newer configuration only after a membership or takeover change committed, never on a quiet write's path, where
+/// this answers nothing. Counted [`CATCHING_UP_ANSWERED`].
+fn catching_up_answer(
+  s: &mut ShardState,
+  (local, peer): (HostId, HostId),
+  record: &Record,
+) -> Option<Vec<u8>> {
+  if record.owner != peer || !s.council.configuration().members.contains(&peer) {
+    return None;
+  }
+  let generation = record.generation;
+  if generation > s.council.configuration().version || generation > s.fleet.configuration().version
+  {
+    s.config_refresh_wanted = true;
+    s.count(CATCHING_UP_ANSWERED, 1);
+    return Some(
+      slates_cluster::content::ContentMessage::CatchingUp {
+        object: record.object,
+        sequence: record.sequence,
+        generation,
+      }
+      .encode(),
+    );
+  }
+  install_on_copy_ahead(s, local, record.object);
+  None
+}
+
+/// Counter: a record answered `CatchingUp`, its configuration newer than this holder's ([`catching_up_answer`],
+/// A-936). Format: a counter name in the daemon's status report.
+const CATCHING_UP_ANSWERED: &str = "fleet.record.catching_up_answered";
+
+/// Installs this node's placement on its copy of `object` now where the install's walk has not reached it yet
+/// ([`install_on_copy`], the walk's own step for one copy, which it then finds done): a record of this node's installed
+/// configuration is judged against the authority that configuration names (A-936), not refused `ForeignGeneration` by a
+/// copy the walk has not reached. Counted [`COPY_INSTALLED_AHEAD`].
+fn install_on_copy_ahead(s: &mut ShardState, local: HostId, object: ObjectId) {
+  let installed = s.fleet.configuration().version;
+  if s
+    .holder_records
+    .get(&object)
+    .is_some_and(|acceptor| acceptor.authority().generation < installed)
+  {
+    let regional = s.council.configuration().clone();
+    install_on_copy(s, local, &regional, installed, object);
+    s.count(COPY_INSTALLED_AHEAD, 1);
+  }
+}
+
+/// Counter: a copy a caught-up record's judgement installed the placement on ahead of the install's walk
+/// ([`install_on_copy_ahead`], A-936). Format: a counter name in the daemon's status report.
+const COPY_INSTALLED_AHEAD: &str = "fleet.record.copy_installed_ahead";
+
 /// Serves a merge shipment (§4.16 "Commit" in one exchange a version): its content frames — the offer of the record's
 /// inputs, then their chunks — through the content plane's own path, then the record. The record is accepted only if
 /// its inputs are held by then (`merge_service::accept_merge_record`), so a refused or partial placement answers no
@@ -2418,6 +2498,9 @@ pub(crate) fn serve_merge_shipment(
   let Ok(record) = Record::decode(record) else {
     return Vec::new();
   };
+  if let Some(answer) = catching_up_answer(s, (local, peer_host), &record) {
+    return answer;
+  }
   crate::merge_service::hold_replacing_record(s, local, peer_host, &record);
   if !content.is_empty() {
     s.count(crate::merge_service::INPUTS_CARRIED, 1);
@@ -8990,6 +9073,33 @@ fn records_placed_on_current_neighbourhood(state: &ShardState) -> bool {
   heads && crate::merge_service::greens_placed_on_current_cohort(state)
 }
 
+/// Whether every state log this shard owns has its newest part held by `f + 1` of its cohort in the current
+/// neighbourhood (A-934, main 01a20182's ruling of 2026-11-27 16:20; [`crate::state_log::placed_on_current`]), as its
+/// heads and greens must ([`records_placed_on_current_neighbourhood`]). Before, no state log was asked, so an owner
+/// settled with a log's newest part on itself alone of the new cohort. A settle that waits counts
+/// [`SETTLE_WAITS_ON_STATE_LOG`] each period and logs the log it waits for as the wait begins.
+fn state_logs_placed_on_current_neighbourhood(state: &mut ShardState) -> bool {
+  let waited = crate::state_log::placed_on_current(state).err();
+  let begun = state.state_logs.note_settle_wait(waited);
+  let Some(register) = waited else {
+    return true;
+  };
+  state.count(SETTLE_WAITS_ON_STATE_LOG, 1);
+  if begun {
+    let (newest, acked) = state.state_logs.kept_reading(register);
+    slates_machine::log_line!(
+      "slates-server: partition {}: a neighbourhood change waits to settle for state log {register:?}: its newest part \
+       at {newest:?} acknowledged {acked:?}, short of f + 1 of the current cohort",
+      state.partition
+    );
+  }
+  false
+}
+
+/// Counter: a period whose neighbourhood settle waited for a state log's newest part on the current cohort (A-934,
+/// [`state_logs_placed_on_current_neighbourhood`]). Format: a counter name in the daemon's status report.
+const SETTLE_WAITS_ON_STATE_LOG: &str = "fleet.settle.waits_on_state_log";
+
 /// Whether every volume this shard owns is served from within this node's current neighbourhood (A-546): its head
 /// snapshot's placement names only this node and hosts of that neighbourhood, so the settle that names it certifies that
 /// no head this node serves names a holder outside its neighbourhoods, and such a holder lets its content go (A-508's
@@ -9048,6 +9158,7 @@ async fn report_settlement(
       move |s| {
         s.fleet.configuration().version == version
           && records_placed_on_current_neighbourhood(s)
+          && state_logs_placed_on_current_neighbourhood(s)
           && content_placed_on_current_neighbourhood(s)
       },
       HEARTBEAT_NS,
@@ -11062,9 +11173,11 @@ pub(crate) fn homing_window(state: &ShardState) -> slates_machine::Derived<u64> 
     .period_tail_ns()
     .unwrap_or(HEARTBEAT_NS)
     .max(HEARTBEAT_NS);
+  let window = window_within_ceiling(condemned, (members, period), &state.council_timing);
   slates_machine::derived!(
-    condemned.saturating_add(takeover_steps(members).saturating_mul(period)),
-    "(learned silence to a takeover install, else detection + confirmation) + (2 + 2 (members − 1)) × coordinator period",
+    window,
+    "min((learned silence to a takeover install, else detection + confirmation) + (2 + 2 (members − 1)) × coordinator \
+     period, the formula at the window ceiling)",
     [
       "a death's silence to its takeover install, learned (A-914)",
       "failover detection (A-363)",
@@ -11073,6 +11186,51 @@ pub(crate) fn homing_window(state: &ShardState) -> slates_machine::Derived<u64> 
       "coordinator period, measured (A-363)"
     ]
   )
+}
+
+/// [`homing_window`]'s arithmetic: `condemned` (the learned silence, else detection and confirmation) and the
+/// configuration changes of a council of `members` at the coordinator's `period`, held to [`homing_window_ceiling`].
+fn window_within_ceiling(
+  condemned: u64,
+  (members, period): (u64, u64),
+  timing: &slates_cluster::timing::ElectionTiming,
+) -> u64 {
+  condemned
+    .saturating_add(takeover_steps(members).saturating_mul(period))
+    .min(homing_window_ceiling(members, timing))
+}
+
+/// Derived: the most a period's running tail may reach once its samples are held to the watchdog's window ceiling
+/// (`watchdog::WINDOW_CEILING_NS`, the observation budget; `Failover::period_began`): its smoothed value and its deviation
+/// each at most the ceiling, and the tail `smoothed + 4 · deviation` (`slates_cluster::failover::RunningDuration`).
+const PERIOD_TAIL_CEILING_NS: u64 = crate::watchdog::WINDOW_CEILING_NS.saturating_mul(5);
+
+/// The most a push's homing window may be at a council of `members` timed by `timing` (A-914 (c), main 01a20182's
+/// ruling of 2026-11-27 17:57): its own formula ([`homing_window`]) with every period it counts, and the council's
+/// broadcast round trip, at [`PERIOD_TAIL_CEILING_NS`]. A period past the watchdog's window ceiling is a wedge the
+/// watchdog ends, not a slow period, so the coordinator's samples are held there; the detector's periods and a learned
+/// silence are held by this maximum. Its periods: detection's `4 (m − 1) − 1` (A-363), confirmation's
+/// `max(base, floor) + 1` with the council's base as it derives it from its measured round trips, and the configuration
+/// changes' [`takeover_steps`]; at four members and the floor's base, 30 periods and a round trip, 1,550 s. A live
+/// homing's deadline follows the window and so ends within this (`vcs_store::homes`). Changes nothing below it.
+pub(crate) fn homing_window_ceiling(
+  members: u64,
+  timing: &slates_cluster::timing::ElectionTiming,
+) -> u64 {
+  // Format: the members besides the one that died's watcher.
+  let besides = members.saturating_sub(1);
+  // Format: SWIM's periods to condemn a peer among `besides` others, `2 (2 b − 1) + 1 = 4 b − 1` (A-363).
+  let detection = besides.saturating_mul(4).saturating_sub(1);
+  let base = timing
+    .base_periods
+    .max(slates_cluster::timing::ElectionTiming::floor().base_periods);
+  // Format: the watch's periods and the install's one more.
+  let confirmation = u64::from(base).saturating_add(1);
+  detection
+    .saturating_add(confirmation)
+    .saturating_add(takeover_steps(members))
+    .saturating_mul(PERIOD_TAIL_CEILING_NS)
+    .saturating_add(PERIOD_TAIL_CEILING_NS)
 }
 
 /// The configuration changes one death makes at a council of `members` (A-912): the takeover, each survivor's settlement
@@ -11177,7 +11335,12 @@ async fn run_record_plane(local: HostId) {
       s.merge.coordinator_period = s.merge.coordinator_period.saturating_add(1);
       // The period's length is a sample of the coordinator's period, which the council's death watch counts in
       // (A-363): a starved coordinator's periods stretch, and its failover estimate with them.
-      s.failover.period_began(slates_rt::futures::now_ns());
+      // A period past the watchdog's window ceiling is a wedge it ends, not a slow period: it counts as the ceiling,
+      // so every window counted in periods has a maximum (A-914 (c), main 01a20182's ruling of 2026-11-27 17:57).
+      s.failover.period_began(
+        slates_rt::futures::now_ns(),
+        crate::watchdog::WINDOW_CEILING_NS,
+      );
     });
     in_flight.retain_mut(|dispatch| !dispatch.settle());
     // This period's round budget, derived from the slowest measured peer path — every dispatch below (a
@@ -14795,5 +14958,28 @@ mod state_log_tests {
         "fleet.ship.state_log.no_session"
       );
     }
+  }
+
+  /// A-914 (c), the ceiling (main 01a20182's ruling of 2026-11-27 17:57): a push's homing window is held to its formula at
+  /// the watchdog's window ceiling, and nothing below it changes. Do: derive the window at four members and the floor's
+  /// timing from a measured silence of 4.4 s at a 100 ms period, then from a period tail and a silence past every
+  /// ceiling. Expect the first as its formula gives it, and the second at the stated maximum: 30 periods and a round
+  /// trip at five times the observation budget, 1,550 s.
+  #[test]
+  fn a_homing_window_is_held_to_its_formula_at_the_window_ceiling() {
+    let timing = slates_cluster::timing::ElectionTiming::floor();
+    let (silence, period) = (4_400_000_000, 100_000_000);
+    assert_eq!(
+      super::window_within_ceiling(silence, (4, period), &timing),
+      silence + 8 * period,
+      "below the ceiling the formula alone"
+    );
+    let ceiling = super::homing_window_ceiling(4, &timing);
+    assert_eq!(ceiling, 31 * 5 * crate::watchdog::WINDOW_CEILING_NS);
+    assert_eq!(
+      super::window_within_ceiling(u64::MAX / 2, (4, u64::MAX / 16), &timing),
+      ceiling,
+      "past it the stated maximum"
+    );
   }
 }

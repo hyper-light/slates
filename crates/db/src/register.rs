@@ -1735,13 +1735,52 @@ pub struct LedgerPromise {
   /// The lowest position the holder's acceptor holds of the ledger, `None` for none (A-919, main 01a20182's start
   /// rule): its answer names nothing only from here; below it, it covers nothing.
   pub held_from: Option<u64>,
+  /// The owner's committed floor of a state log, where it answers as the log's owner and keeps one (A-919 (C)): every
+  /// position at or below it was let go once every candidate held it, so committed with one value, witnessed by the
+  /// chain's digest there ([`CommittedFloor`]). `None` from any other holder, and from an owner that does not hold the
+  /// chain from the log's first position.
+  pub committed_through: Option<CommittedFloor>,
+}
+
+/// An owner's committed floor of a state log (A-919 (C), main 01a20182's ruling of 2026-11-27 10:57): the highest
+/// position it let go, every position at or below it committed (let go only once every candidate held it), and the
+/// chain's digest through it ([`chain_digest`] from [`CHAIN_BASE`] over each position's value from the log's first).
+/// A read's fold adopts a single holder's report of a position at or below it only where its prefix's digest matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommittedFloor {
+  /// The highest position let go.
+  pub position: u64,
+  /// The chain's digest through it.
+  pub digest: [u8; DIGEST_BYTES],
+}
+
+/// Format: the bytes of a chain digest (blake3's output).
+pub const DIGEST_BYTES: usize = 32;
+
+/// Format: the chain digest before the log's first position: all zeros, so the first link is `H(0^32 || value)`.
+pub const CHAIN_BASE: [u8; DIGEST_BYTES] = [0; DIGEST_BYTES];
+
+/// The chain digest one position on from `previous`: blake3 of `previous` then `value` (A-919 (C)). The owner advances
+/// it over each part it lets go, in position order; a read's fold over each position it adopts.
+pub fn chain_digest(previous: &[u8; DIGEST_BYTES], value: &[u8]) -> [u8; DIGEST_BYTES] {
+  let mut hasher = blake3::Hasher::new();
+  hasher.update(previous);
+  hasher.update(value);
+  *hasher.finalize().as_bytes()
 }
 
 /// Format: the widest [`LedgerPromise`] header: holder, departed, epoch, generation (u64 LE each), the object, the next
-/// position's, the fence's and the held start's presence bytes and values (u64 LE each, A-919 the third), and the
-/// position count (u32 LE). A holder pages against it, so an answer with any of them absent stays within its frame too.
-pub const LEDGER_PROMISE_HEADER_BYTES: usize =
-  4 * size_of::<u64>() + OBJECT_BYTES + 3 * (1 + size_of::<u64>()) + size_of::<u32>();
+/// position's, the fence's and the held start's presence bytes and values (u64 LE each, A-919 the third), the position
+/// count (u32 LE), and the committed floor's presence byte, position (u64 LE) and digest (A-919 (C), after the
+/// positions). A holder pages against it, so an answer with any of them absent stays within its frame too.
+pub const LEDGER_PROMISE_HEADER_BYTES: usize = 4 * size_of::<u64>()
+  + OBJECT_BYTES
+  // Format: the three optional u64s (next position, fence, held start), each a presence byte then its value.
+  + 3 * (1 + size_of::<u64>())
+  + size_of::<u32>()
+  + 1
+  + size_of::<u64>()
+  + DIGEST_BYTES;
 
 /// Format: one [`LedgerPromise`] position's fixed bytes: its sequence and epoch (u64 LE each) and its value's length
 /// (u32 LE).
@@ -1783,12 +1822,21 @@ impl LedgerPromise {
       out.extend_from_slice(&value_len.to_le_bytes());
       out.extend_from_slice(&accepted.value);
     }
+    match self.committed_through {
+      None => out.push(FIELD_ABSENT),
+      Some(floor) => {
+        out.push(FIELD_PRESENT);
+        out.extend_from_slice(&floor.position.to_le_bytes());
+        out.extend_from_slice(&floor.digest);
+      }
+    }
     out
   }
 
   /// Reconstructs an answer from its bytes, checking every length against what remains before reading or allocating:
   /// a count beyond what the bytes could hold, a value length past the end, an unknown presence byte or trailing bytes
-  /// are [`RegisterError::MalformedRecord`], never a panic or an over-read.
+  /// are [`RegisterError::MalformedRecord`], never a panic or an over-read. An answer ending at its positions, a holder's
+  /// of the build before A-919 (C), carries no committed floor.
   pub fn decode(bytes: &[u8]) -> Result<LedgerPromise, RegisterError> {
     let mut reader = WireReader::new(bytes);
     let holder = HostId(reader.word()?);
@@ -1816,6 +1864,11 @@ impl LedgerPromise {
         value,
       });
     }
+    let committed_through = if reader.remaining() == 0 {
+      None
+    } else {
+      reader.optional_floor()?
+    };
     reader.finish()?;
     Ok(LedgerPromise {
       holder,
@@ -1827,6 +1880,7 @@ impl LedgerPromise {
       next,
       fenced,
       held_from,
+      committed_through,
     })
   }
 }
@@ -1936,6 +1990,22 @@ impl<'a> WireReader<'a> {
     match self.byte()? {
       FIELD_ABSENT => Ok(None),
       FIELD_PRESENT => Ok(Some(self.word()?)),
+      _ => Err(RegisterError::MalformedRecord),
+    }
+  }
+
+  /// An optional committed floor (A-919 (C)): a presence byte, then its position (u64 LE) and digest when present.
+  fn optional_floor(&mut self) -> Result<Option<CommittedFloor>, RegisterError> {
+    match self.byte()? {
+      FIELD_ABSENT => Ok(None),
+      FIELD_PRESENT => {
+        let position = self.word()?;
+        let digest = self
+          .take(DIGEST_BYTES)?
+          .try_into()
+          .map_err(|_| RegisterError::MalformedRecord)?;
+        Ok(Some(CommittedFloor { position, digest }))
+      }
       _ => Err(RegisterError::MalformedRecord),
     }
   }
@@ -3347,6 +3417,18 @@ pub struct RegionalConfiguration {
   /// those are more, the oldest let go first; a line reaching a host whose record was let go reads
   /// [`Lineage::Unresolved`], so a holder that lagged past it keeps a stale copy rather than reclaim one nobody adopted.
   pub completed: std::collections::BTreeMap<HostId, CompletedTakeover>,
+  /// Each member admitted again while a completed takeover of it was kept, with the version that admitted it (A-921
+  /// part 2's skip, main 01a20182's ruling of 2026-11-27 20:48): its objects from before went to its successors, which
+  /// readmission does not undo. Read by routing alone (`owner_location`'s skip of a stale creator): a stranger holding
+  /// none of such an object never offers the creator its direct route. [`admit`](RegionalConfiguration::admit) still
+  /// drops the completion record (A-309: kept, it would settle the lines of the member the id names now), and moves
+  /// this fact here instead. At most [`completed_bound`](RegionalConfiguration::completed_bound) are kept, the oldest
+  /// let go first ([`bound_completed`](RegionalConfiguration::bound_completed)): one let go leaves a stranger with no
+  /// route of its own to offer the creator once, which refuses the forward as not its owner
+  /// (`fleet.forward.refused.not_owner_here`), and the location round then finds the adopter, a wasted forward and
+  /// never a wrong owner. So the bound costs latency, never correctness, and needs no guarantee that no such stranger
+  /// remains.
+  pub superseded: std::collections::BTreeMap<HostId, u64>,
   /// The objects an explicit move took off their creator's line (§4.8 "Authority scope": "moving one volume changes
   /// that object's ownership generation, recorded in the configuration's moved-object exceptions, without fencing
   /// unrelated volumes"; §4.10 "operators keep an explicit move"), keyed by the object's placement key, so every register
@@ -3440,6 +3522,7 @@ impl RegionalConfiguration {
       retired: std::collections::BTreeMap::new(),
       adoptions: std::collections::BTreeMap::new(),
       completed: std::collections::BTreeMap::new(),
+      superseded: std::collections::BTreeMap::new(),
       moved: std::collections::BTreeMap::new(),
       voters: Vec::new(),
       settle_certified: std::collections::BTreeSet::new(),
@@ -3568,8 +3651,14 @@ impl RegionalConfiguration {
       self.domains.insert(member, domain);
     }
     // A record of an earlier takeover of this id says nothing of the member it names now (A-309): kept, a later
-    // takeover of it that never completed would read as completed, settling lines nobody adopted.
-    self.completed.remove(&member);
+    // takeover of it that never completed would read as completed, settling lines nobody adopted. What it says of the
+    // objects the id held before stays true, so routing keeps it (A-921 part 2's skip, [`superseded`]).
+    //
+    // [`superseded`]: RegionalConfiguration::superseded
+    if self.completed.remove(&member).is_some() {
+      self.superseded.insert(member, version);
+      self.bound_superseded();
+    }
     self.version = version;
     self.fix_neighbourhoods(scatter);
     // An admitted member owns nothing yet, so its first neighbourhood is settled at once. The members whose
@@ -4532,6 +4621,22 @@ impl RegionalConfiguration {
     evictable.sort_unstable_by_key(|(version, host)| (*version, host.0));
     for (_, host) in evictable.into_iter().take(excess) {
       self.completed.remove(&host);
+    }
+  }
+
+  /// Keeps at most [`completed_bound`](RegionalConfiguration::completed_bound) superseded members
+  /// ([`superseded`](RegionalConfiguration::superseded)), the one admitted again earliest let go first (the id breaking a
+  /// tie): its let-go costs a stranger one forward refused, never a wrong owner (the field's doc).
+  fn bound_superseded(&mut self) {
+    let mut kept: Vec<(u64, HostId)> = self
+      .superseded
+      .iter()
+      .map(|(host, version)| (*version, *host))
+      .collect();
+    let excess = kept.len().saturating_sub(self.completed_bound());
+    kept.sort_unstable_by_key(|(version, host)| (*version, host.0));
+    for (_, host) in kept.into_iter().take(excess) {
+      self.superseded.remove(&host);
     }
   }
 
@@ -7349,6 +7454,56 @@ mod tests {
     );
   }
 
+  /// A-921 part 2's skip (main 01a20182's ruling of 2026-11-27 20:48): a member admitted again after its takeover
+  /// completed is kept superseded, so routing still knows its objects from before went to successors, while the
+  /// completion record goes (A-309). Do: in a five-member `f = 1` region take a member over, have every survivor confirm,
+  /// then admit it again under its id. Expect no completion record of it and a superseded entry at the admitting version.
+  #[test]
+  fn a_member_admitted_again_after_its_completed_takeover_stays_superseded() {
+    let (mut regional, scatter) = wide_region();
+    let returning = HostId(1);
+    regional.take_over(returning, scatter);
+    for survivor in regional.survivors_of(returning) {
+      regional.confirm(returning, survivor);
+    }
+    assert!(
+      regional.completed.contains_key(&returning),
+      "the takeover completed"
+    );
+    assert!(regional.admit(returning, None, scatter), "admitted again");
+    assert!(
+      !regional.completed.contains_key(&returning),
+      "A-309: its record goes"
+    );
+    assert_eq!(
+      regional.superseded.get(&returning),
+      Some(&regional.version),
+      "superseded at the version that admitted it"
+    );
+  }
+
+  /// A-921 part 2's skip, its bound: at most `completed_bound` superseded members are kept, the earliest admitted let go
+  /// first. Do: keep one more than the bound, each at a later version. Expect the bound kept and the earliest gone.
+  #[test]
+  fn superseded_members_are_bounded_the_earliest_let_go_first() {
+    let (mut regional, _) = wide_region();
+    let bound = regional.completed_bound();
+    for (version, host) in (0..=bound).map(|index| {
+      (
+        u64::try_from(index).unwrap(),
+        HostId(100 + u64::try_from(index).unwrap()),
+      )
+    }) {
+      regional.superseded.insert(host, version);
+    }
+    regional.bound_superseded();
+    assert_eq!(regional.superseded.len(), bound);
+    assert!(
+      !regional.superseded.contains_key(&HostId(100)),
+      "the earliest let go"
+    );
+  }
+
   /// A-484, the rule's reason: a copy is judged by the first takeover since it was written, its writer's, never by a later
   /// one in its line. Do: in an eight-member `f = 1` region pick a member and an object of it, take over another host of
   /// the object's cohort (its takeover completes) and then the member, so the member's takeover is past tolerance for the
@@ -7972,6 +8127,10 @@ mod tests {
       next: Some(5),
       fenced: None,
       held_from: Some(3),
+      committed_through: Some(CommittedFloor {
+        position: 2,
+        digest: [7; DIGEST_BYTES],
+      }),
     }
   }
 
@@ -8037,18 +8196,20 @@ mod tests {
   fn a_hostile_ledger_question_or_answer_is_refused() {
     let question = sample_ledger_prepare().encode();
     let answer = sample_ledger_promise().encode();
-    for cut in 0..question.len() {
-      assert_eq!(
-        LedgerPrepare::decode(&question[..cut]),
-        Err(RegisterError::MalformedRecord)
-      );
-    }
-    for cut in 0..answer.len() {
-      assert_eq!(
-        LedgerPromise::decode(&answer[..cut]),
-        Err(RegisterError::MalformedRecord)
-      );
-    }
+    every_cut_of_a_question_is_refused(&question);
+    // An answer ending at its positions is a holder's of the build before A-919 (C): no committed floor. Any other cut,
+    // the floor's own bytes among them, is refused.
+    let floor_at = answer
+      .len()
+      .saturating_sub(1 + size_of::<u64>() + DIGEST_BYTES);
+    every_cut_of_an_answer_but_its_floorless_end_is_refused(&answer, floor_at);
+    // The floor's presence byte past its two values.
+    let mut floor_flag = answer.clone();
+    floor_flag[floor_at] = 2;
+    assert_eq!(
+      LedgerPromise::decode(&floor_flag),
+      Err(RegisterError::MalformedRecord)
+    );
     for bytes in [&question, &answer] {
       let mut trailing = bytes.clone();
       trailing.push(0);
@@ -8073,6 +8234,34 @@ mod tests {
       LedgerPromise::decode(&lying),
       Err(RegisterError::MalformedRecord)
     );
+  }
+
+  /// Hostile input (A-364): every cut of a ledger question short of its end is refused.
+  fn every_cut_of_a_question_is_refused(question: &[u8]) {
+    for cut in 0..question.len() {
+      assert_eq!(
+        LedgerPrepare::decode(&question[..cut]),
+        Err(RegisterError::MalformedRecord)
+      );
+    }
+  }
+
+  /// Hostile input (A-364, A-919 (C)): every cut of a ledger answer is refused but the one ending where its committed
+  /// floor begins, a holder's answer of the build before (C), which decodes with no floor.
+  fn every_cut_of_an_answer_but_its_floorless_end_is_refused(answer: &[u8], floor_at: usize) {
+    for cut in 0..answer.len() {
+      if cut == floor_at {
+        assert_eq!(
+          LedgerPromise::decode(&answer[..cut]).map(|decoded| decoded.committed_through),
+          Ok(None)
+        );
+        continue;
+      }
+      assert_eq!(
+        LedgerPromise::decode(&answer[..cut]),
+        Err(RegisterError::MalformedRecord)
+      );
+    }
   }
 
   /// A-364: an acceptor's answer for a ledger's positions is every position it accepted in the range, ascending, each

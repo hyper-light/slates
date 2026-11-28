@@ -650,7 +650,7 @@ struct HashingState {
 }
 
 /// Owner-shard cooperative preparation shared by local ([`RefineJob`]) and cross-shard ([`start_owner_prepare`])
-/// submits (A-892): slices `IncrementEncoder`, `AheadHold` content-store staging, verdict computation, and
+/// submits (A-940): slices `IncrementEncoder`, `AheadHold` content-store staging, verdict computation, and
 /// `Green::make_step` file assembly across bounded shard turns.
 struct OwnerPrep {
   green: DbVolumeId,
@@ -1186,7 +1186,7 @@ impl RefineJob {
     );
   }
 
-  /// One step of the parked submit's preparation over `(doc, plan)`, the refinement's result (A-787 part 3, A-892):
+  /// One step of the parked submit's preparation over `(doc, plan)`, the refinement's result (A-787 part 3, A-940):
   /// works on both the green's owner shard and an off-owner work shard.
   fn prepare_step(
     &mut self,

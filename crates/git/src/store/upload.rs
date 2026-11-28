@@ -482,6 +482,10 @@ pub struct Upload<A> {
   /// progress or ends (A-864 piece 2's progress); a window let go again behind the stream (piece 3) may be stopped at
   /// again once the stream has gone on.
   last_stop: Option<(ContentId, u64)>,
+  /// A pushed entry's CRC32 check under way where it stopped at a let-go window ([`packed::RawCrc`]): the entry, its
+  /// header as read, and what the check hashed, so the next turn goes on from there and the windows it passed may be
+  /// let go behind it ([`Upload::reading_next`]). None once the entry is judged.
+  checking: Option<PendingCrc>,
   /// Whether the stream has stopped at a let-go window at all: its look-ahead begins then ([`Upload::reading_next`]).
   stopped_any: bool,
   /// The loose stage's objects charged their placement and put back before they were placed, by a stop or their base
@@ -491,7 +495,6 @@ pub struct Upload<A> {
   last_read: Option<(ContentId, u64)>,
   by_entry: Option<ByEntry>,
   pending: Option<Pending>,
-  pending_crc: Option<PendingCrc>,
   counters: UploadCounters,
 }
 
@@ -503,8 +506,27 @@ struct PendingCrc {
   place: InPack,
   header: Header,
   data: u64,
-  hasher: crc32fast::Hasher,
-  checked: u64,
+  check: packed::RawCrc,
+}
+
+/// Outcome of loading or resuming an entry's header for CRC32 verification.
+enum ReuseHeader {
+  /// Ready to hash or continue hashing raw bytes.
+  Ready(PendingCrc),
+  /// Hit a let-go window while reading the entry header.
+  Stopped,
+  /// Entry header unreadable: fall back to rebuilding the object.
+  Unreadable,
+}
+
+/// Outcome of verifying a reused packed entry's raw CRC32 across let-go windows.
+enum CrcChecked {
+  /// Raw bytes matched the kept CRC32: header and compressed data start offset.
+  Matched(Header, u64),
+  /// Hit a let-go window; progress is saved in `Upload::checking` for the next turn.
+  Stopped,
+  /// Entry header unreadable or CRC32 mismatched: fall back to rebuilding and checking the object.
+  Missed,
 }
 
 impl<A: Answered> Upload<A> {
@@ -540,12 +562,12 @@ impl<A: Answered> Upload<A> {
       pack_lens: Vec::new(),
       waiting: core::cell::Cell::new(None),
       last_stop: None,
+      checking: None,
       stopped_any: false,
       prepaid: BTreeSet::new(),
       last_read: None,
       by_entry: None,
       pending: None,
-      pending_crc: None,
       counters: UploadCounters::default(),
     }
   }
@@ -1328,11 +1350,12 @@ impl<A: Answered> Upload<A> {
     if !self.stopped_any {
       return None;
     }
-    if let Some(crc) = &self.pending_crc {
+    // A pushed entry's check under way reads on from where it stopped.
+    if let Some(checking) = &self.checking {
       return Some(packed::Waited {
-        pack: crc.place.pack,
-        len: crc.place.len,
-        offset: crc.place.offset.saturating_add(crc.checked),
+        pack: checking.place.pack,
+        len: checking.place.len,
+        offset: checking.place.offset.saturating_add(checking.check.at()),
       });
     }
     if let Some(Pending::Copy {
@@ -1667,6 +1690,103 @@ impl<A: Answered> Upload<A> {
       && self.answer.held().is_some_and(|held| held.contains(base))
   }
 
+  /// Checks whether a packed delta's `base` is already available to the client before reading the
+  /// entry header or hashing its raw bytes: returns `Some(Reuse::BaseFirst(base))` or
+  /// `Some(Reuse::Encode)` when the delta cannot be reused immediately, or `None` when placed (or
+  /// whole).
+  fn reuse_base_gate(&self, cx: &Context<'_>, base: Option<u64>) -> Option<Reuse> {
+    let base = base?;
+    let placed =
+      self.sent.contains(base) || self.loose_at.contains_key(&base) || self.client_holds(base);
+    if placed {
+      return None;
+    }
+    if self.wanted.contains(base) && to_u64(self.ahead.len()) < cx.repository.learned_depth() {
+      return Some(Reuse::BaseFirst(base));
+    }
+    Some(Reuse::Encode)
+  }
+
+  /// Resumes a saved CRC32 check for `place` or reads the entry header fresh from `cx.store`.
+  fn take_checking_or_header(
+    &mut self,
+    cx: &Context<'_>,
+    row: &ObjectRow,
+    place: InPack,
+  ) -> ReuseHeader {
+    if let Some(pending) = self.checking.take()
+      && pending.place == place
+    {
+      return ReuseHeader::Ready(pending);
+    }
+    let room = cx.repository.largest_object().max(row.len);
+    match packed::entry_header(cx.store, (place, self.format), room) {
+      Ok((header, data)) => ReuseHeader::Ready(PendingCrc {
+        place,
+        header,
+        data,
+        check: packed::RawCrc::default(),
+      }),
+      Err(refused) if self.stopped_by(cx.store, &refused) => ReuseHeader::Stopped,
+      Err(_) => ReuseHeader::Unreadable,
+    }
+  }
+
+  /// Reads `place`'s header (or resumes an in-progress CRC32 check saved in `self.checking`) and
+  /// verifies its raw CRC32 against `packed.crc` across let-go windows ([`packed::RawCrc`]).
+  fn check_kept_crc(
+    &mut self,
+    cx: &Context<'_>,
+    (row, place, packed): (&ObjectRow, InPack, rows::PackedRow),
+  ) -> CrcChecked {
+    let mut pending = match self.take_checking_or_header(cx, row, place) {
+      ReuseHeader::Ready(pending) => pending,
+      ReuseHeader::Stopped => return CrcChecked::Stopped,
+      ReuseHeader::Unreadable => return CrcChecked::Missed,
+    };
+    match pending.check.hash(cx.store, place, packed.len) {
+      Ok(crc) if crc == packed.crc => CrcChecked::Matched(pending.header, pending.data),
+      Err(refused) if self.stopped_by(cx.store, &refused) => {
+        self.checking = Some(pending);
+        CrcChecked::Stopped
+      }
+      Ok(_) | Err(_) => {
+        self.counters.reuse_crc_missed = self.counters.reuse_crc_missed.saturating_add(1);
+        CrcChecked::Missed
+      }
+    }
+  }
+
+  /// Maps a verified reused entry's stored representation and kept base position to the outgoing
+  /// pack header's representation (`OFS_DELTA` when the base was placed locally and the client
+  /// accepts `ofs-delta`, else `REF_DELTA`).
+  fn reused_representation(
+    &self,
+    cx: &Context<'_>,
+    row_kind: Kind,
+    stored: Representation,
+    base: Option<u64>,
+  ) -> Result<Option<Representation>, StoreRefused> {
+    match (stored, base) {
+      (Representation::Whole(kind), None) if kind == row_kind => {
+        Ok(Some(Representation::Whole(kind)))
+      }
+      (Representation::OfsDelta { .. } | Representation::RefDelta { .. }, Some(base)) => {
+        let representation = match self.loose_at.get(&base) {
+          Some(base_at) if self.answer.ofs_delta() => Representation::OfsDelta { base: *base_at },
+          _ => Representation::RefDelta {
+            base: cx
+              .repository
+              .id_at(cx.store, base)
+              .ok_or(StoreRefused::NoPosition { position: base })?,
+          },
+        };
+        Ok(Some(representation))
+      }
+      _ => Ok(None),
+    }
+  }
+
   /// `row`'s pushed entry sent on as it lies by what its row keeps of it (A-864, `rows::PackedRow`; git's
   /// `write_reuse_object`): its header read, the CRC32 of its raw bytes checked against the kept one, a delta's base by
   /// the position its row names, placed first where it is still wanted (git's `write_one`); then its data copied, no
@@ -1678,73 +1798,18 @@ impl<A: Answered> Upload<A> {
     (row, place, packed): (&ObjectRow, InPack, rows::PackedRow),
     out: &mut impl Out,
   ) -> Result<Option<Reuse>, StoreRefused> {
-    // Check base placement before reading the entry header or hashing its raw bytes: a delta whose
-    // base is not yet placed (and not held by a thin-pack client) either defers for `BaseFirst` or
-    // encodes afresh without copying raw bytes.
-    if let Some(base) = packed.base {
-      let placed =
-        self.sent.contains(base) || self.loose_at.contains_key(&base) || self.client_holds(base);
-      if !placed {
-        if self.wanted.contains(base) && to_u64(self.ahead.len()) < cx.repository.learned_depth() {
-          return Ok(Some(Reuse::BaseFirst(base)));
-        }
-        return Ok(Some(Reuse::Encode));
-      }
+    if let Some(early) = self.reuse_base_gate(cx, packed.base) {
+      return Ok(Some(early));
     }
-    let (header, data, mut hasher, mut checked) = match self.pending_crc.take() {
-      Some(pending) if pending.place == place => (
-        pending.header,
-        pending.data,
-        pending.hasher,
-        pending.checked,
-      ),
-      _ => {
-        let room = cx.repository.largest_object().max(row.len);
-        let (header, data) = match packed::entry_header(cx.store, (place, self.format), room) {
-          Ok(found) => found,
-          Err(refused) => {
-            return Ok(
-              self
-                .stopped_by(cx.store, &refused)
-                .then_some(Reuse::Stopped),
-            );
-          }
-        };
-        (header, data, crc32fast::Hasher::new(), 0_u64)
-      }
+    let (header, data) = match self.check_kept_crc(cx, (row, place, packed)) {
+      CrcChecked::Matched(header, data) => (header, data),
+      CrcChecked::Stopped => return Ok(Some(Reuse::Stopped)),
+      CrcChecked::Missed => return Ok(None),
     };
-    let crc = match packed::raw_crc_resume(cx.store, place, packed.len, &mut hasher, &mut checked) {
-      Ok(crc) => Some(crc),
-      Err(refused) if self.stopped_by(cx.store, &refused) => {
-        self.pending_crc = Some(PendingCrc {
-          place,
-          header,
-          data,
-          hasher,
-          checked,
-        });
-        return Ok(Some(Reuse::Stopped));
-      }
-      Err(_) => None,
-    };
-    if crc != Some(packed.crc) {
-      self.counters.reuse_crc_missed = self.counters.reuse_crc_missed.saturating_add(1);
+    let Some(representation) =
+      self.reused_representation(cx, row.kind, header.representation, packed.base)?
+    else {
       return Ok(None);
-    }
-    let representation = match (header.representation, packed.base) {
-      (Representation::Whole(kind), None) if kind == row.kind => Representation::Whole(kind),
-      (Representation::OfsDelta { .. } | Representation::RefDelta { .. }, Some(base)) => {
-        match self.loose_at.get(&base) {
-          Some(base_at) if self.answer.ofs_delta() => Representation::OfsDelta { base: *base_at },
-          _ => Representation::RefDelta {
-            base: cx
-              .repository
-              .id_at(cx.store, base)
-              .ok_or(StoreRefused::NoPosition { position: base })?,
-          },
-        }
-      }
-      _ => return Ok(None),
     };
     let mut written = Vec::new();
     entry::write(
