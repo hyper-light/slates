@@ -1209,7 +1209,12 @@
 > (`t_goal93_a_large_landed_packs_let_go_is_sliced_within_the_step_quantum_never_one_walk`: 131 windows in 132 slices,
 > none within the owing step, each slice past the quantum one window, counted; before, all 34 MB in the step). On a
 > debug audit shard one window's let-go (about 25 µs) outlasts the 8 µs quantum, so every slice there is one window
-> past it.
+> past it. A slice also ends once it has freed its byte budget (`copy_slice_bytes`, main's 57k of 2026-11-27 19:00);
+> the tests judged the quantum alone, so a loaded machine's slower measured memcpy rate failed them ("a slice ended
+> before its quantum with windows left", main's suite at load 75 to 110, 2026-11-28). Each slice's trace now records its
+> budget and what it freed, and its end is judged by both rules (w-git, 2026-11-28):
+> `t_goal93_a_let_go_slice_ends_at_its_byte_budget_as_at_its_quantum` (the budget held under one window), red with the
+> quantum-alone rule (a one-window slice ended at 6.9 µs of a 22.3 µs quantum, its 191,400 B budget spent).
 > **LIFTED (w-git, 2026-11-22, on main 01a20182's word; put back above):** `vcs_store::commit` lets a landed push's pack go again, or
 > owes it to the push's end or the repository's idle give-back, with each gate on main: w-git's fetch-side readers
 > (A-864) and a push's readers, (b) its thin bases through `IndexedObjects::away` and (c) its policy and signature reads;
@@ -4431,7 +4436,10 @@
 > (design's part 3c). Unit A BUILT (main's rulings of 05:15 to 07:41): staging the only commit path, its layered
 > re-anchor stage-safe, every writer and every recorded version's apply driven in one call where it runs in one, the
 > in-place path deleted, a stage dropped before its end given up first; its cost main's to measure on the release push
-> rounds. Owed: Unit B, git's stage spread over its ready turns through the prepared-updates seam, a standing stage given
+> rounds. Unit B, B1 BUILT: git judges each update ahead of its landing in a ready turn of its own through the
+> prepared-updates seam (main's rulings of 05:15 and 10:14). Owed: Unit B's B3 (a standing stage owned by its green,
+> one abandon function, counted by engine writer kind; a reader's identity fold leaves it standing) and B2 with B4,
+> git's stage spread over its ready turns, a standing stage given
 > up to any other writer (counted, bounded by the stale prepared update's rule), with its own integration red on
 > `repository::push`'s landing; the landing step's time is main's to measure. Found by reading (2026-11-28, not worked): `file_removed` keeps only a
 > path's latest removal, so `stack::levels`'s `== version` read (`levels.rs`:293) and its span read (:326) miss an
@@ -5502,8 +5510,24 @@
 > `t_goal93_an_owed_lines_let_go_texts_are_asked_a_batch_an_ask`: 201 texts in 1 ask and 6 store asks (2 of them the
 > layout's changeset and manifest), from 201 asks and 406 store asks. Owed: main's next hg round reads whether
 > `materialize_wait_ns_most` is still the largest. Not taken (main's ruling of 03:47): beginning the owed build at the
-> landing, which A-647 leaves to the first reach. A sibling, not taken: a holder's replica build asks the same texts one
-> at a time (`replica_build`, `Layout::waited`).
+> landing, which A-647 leaves to the first reach. Its sibling, taken in the same item (main's ruling of 04:44): a
+> holder's replica build asked the same texts one at a time; it now asks through the same batch (`replica_build`,
+> counted `merge.replica_build.text_asks`), and the one-text `Layout::waited` is gone. Held by
+> `t_goal93_a_holders_replica_asks_its_let_go_texts_a_batch_an_ask`: 201 texts in 1 ask, from 201 asks and 406 store
+> asks. Named, not taken (main's to rule): a push's own work build (`WorkBuild::ask_waited`) and the intake's delta
+> bases still ask a text an ask; a work may read only part of its line, so a batch of every let-go revision could bring
+> back texts it never reads. Round 2 (main's, 2026-11-28 07:21): the batch did not take in the real push, 2,347
+> `materialize_text_asks` for 2,398 texts. Two faults in `waited_batch`, fixed (main's ruling of 07:57): the waited
+> revision's own length was not counted against the bound, and it stayed in the let-go queue, so a later batch asked it
+> again. Each batch is now counted where it stops: `vcs.hg.text_batch_drained`, `_step`, `_room` (the room, the lesser
+> bound), `_bound_bytes` (summed) and `_left_most`; and two expected none, read from the asked revisions' index rows,
+> not the batch's own tally: `_past_bound` and `_held_asked`. Held by
+> `t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice` (files a quarter of the shard's step): 201 texts
+> in 51 asks, none past its bound, none asked twice; red with the waited length uncounted: 50 of 51 batches past it; red with the
+> waited revision left queued: 57 of 258 texts asked again. At 8 KB files a debug shard on a loaded Mac derived a step
+> of about 9 KB (1,814,427 bound bytes over 201 batches, 200 stopped by the step), so it asked one text an ask by the
+> rule: the step held it, not the batch. Owed: main's round 3 reads which bound holds the real push's batches; holding
+> a batch to the step stays as it is unless `_step` is what binds there (main's ruling of 07:57).
 > OPEN, on the index's run merge: an index of many unmerged runs makes every restart costly. On the tests' 4 KiB layout
 > (55 runs, each one table holding a slice of every log) at a 94,797-byte step, 999 index steps and 31,888 reads for
 > 1,200 revisions: a restart opens about 32 tables, about 4.2 KB each, more than a step, so a step moves one row. The
@@ -16178,6 +16202,16 @@ four liveness windows. Now `Peer::ended` reads until the close itself (`read_unt
 A-745's patient reads do: the SSH edge's phase waits close a stuck session, so a stuck server still ends it, and the seat
 tests count their reaps beside. Red: `a_connection_closed_past_the_clients_patience_is_seen_ended`, a fixed patience
 judging a connection closed three timeouts later not ended, the end itself seen.
+The hg helpers (`hg_unbundle`, `hg_command`) still read at a fixed patience through `typed_exchange`, and two pushes
+failed there at load 75 to 110 (main's suite on 00afe14bc, 2026-11-28: `a_fresh_repositorys_first_push_…`,
+`a_mercurial_push_is_admitted_its_known_need_…`, `WouldBlock` at `daemon_edge.rs:676`). Main's ruling of 10:49
+(w-git, w-hg being blocked): `typed_exchange` reads through `PatientSocket`, `typed_exchange_within` kept for a test
+whose own bound is what it asks; "taken at once" held by count (`vcs.hg.push_need_admitted` 1,
+`vcs.hg.push_intake_room_waits` 0), red with the begin admitting nothing ((0, 0) and (0, 1)). Open, the same shape
+(swept 2026-11-28, reported to main): a fixed read patience in `vcs_ssh/tests/daemon_edge.rs` `host_key_at`,
+`vcs_ssh/tests/serve.rs` `Peer::connect`, `vcs_ssh/tests/hg.rs` `PATIENCE` (four liveness windows on a session's
+outcome), stock hg's `http.timeout` in `hg_run`, `hg_unbundle_within`'s long-push patience; and counter polls with wall
+deadlines (`daemon_edge.rs` 3 s and 10 s let-go waits, `LISTING_PATIENCE` 2 s, `vcs_ssh/tests/receive.rs` 10 s).
 
 ### 8a-rustdoc. Nothing ever ran rustdoc; 95 references named things that do not exist (2026-10-20, closed)
 

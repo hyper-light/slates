@@ -268,6 +268,19 @@ impl Preparing {
     (ours, ours && self.done.is_some())
   }
 
+  /// Its work, once built for `command` (A-752 part 3c Unit B, B1): what its judge judges ahead of the verdict, which
+  /// then takes this same work ([`Verdicts::prepared`]); none before it is built, where its build refused, or for
+  /// another command.
+  pub fn built_mut(&mut self, command: &Command) -> Option<&mut Increment> {
+    if !self.of(command).0 {
+      return None;
+    }
+    match &mut self.done {
+      Some(Ok(built)) => Some(&mut built.increment),
+      _ => None,
+    }
+  }
+
   /// Its build's longest unit so far, nanoseconds on its owner's clock (A-752).
   pub fn longest_unit_ns(&self) -> u64 {
     self.building.pace().longest_unit_ns()

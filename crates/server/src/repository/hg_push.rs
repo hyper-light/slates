@@ -2384,6 +2384,62 @@ pub(crate) fn text_brought_back(
   Some(())
 }
 
+/// Counter: a batch of a line's let-go texts that asked every let-go revision its trees name
+/// (`slates_hg::push::tree::BatchStop::Drained`; goal 93, main 01a20182's order of 2026-11-28 07:21: which bound held
+/// the real push's batches to one text). Format: a counter name in the status report.
+pub(crate) const TEXT_BATCH_DRAINED: &str = "vcs.hg.text_batch_drained";
+/// Counter: a batch the step's bytes stopped (`BatchStop::Step`). Format: a counter name.
+pub(crate) const TEXT_BATCH_STEP: &str = "vcs.hg.text_batch_step";
+/// Counter: a batch the room stopped, the lesser bound (`BatchStop::Room`). Format: a counter name.
+pub(crate) const TEXT_BATCH_ROOM: &str = "vcs.hg.text_batch_room";
+/// Counter: the bytes each batch was held to, summed (over the batches, its mean). Format: a counter name.
+pub(crate) const TEXT_BATCH_BOUND_BYTES: &str = "vcs.hg.text_batch_bound_bytes";
+/// Counted most: the let-go revisions a batch left unasked. Format: a counter name.
+pub(crate) const TEXT_BATCH_LEFT_MOST: &str = "vcs.hg.text_batch_left_most";
+/// Counter: a batch of more than one text whose texts' bytes, the waited revision's counted, passed its bound: expected
+/// none. Format: a counter name.
+pub(crate) const TEXT_BATCH_PAST_BOUND: &str = "vcs.hg.text_batch_past_bound";
+/// Counter: a revision a batch asked whose bytes were at hand already, asked again: expected none. Format: a counter
+/// name.
+pub(crate) const TEXT_BATCH_HELD_ASKED: &str = "vcs.hg.text_batch_held_asked";
+
+/// Counts a batch of a line's let-go texts as `batched` tells it ([`TEXT_BATCH_DRAINED`] and its kin): an owner's owed
+/// build's and a holder's replica build's alike.
+pub(crate) fn batch_noted(state: &mut ShardState, batched: slates_hg::push::tree::Batched) {
+  let stop = match batched.stop {
+    slates_hg::push::tree::BatchStop::Drained => TEXT_BATCH_DRAINED,
+    slates_hg::push::tree::BatchStop::Step => TEXT_BATCH_STEP,
+    slates_hg::push::tree::BatchStop::Room => TEXT_BATCH_ROOM,
+  };
+  state.count(stop, 1);
+  state.count(TEXT_BATCH_BOUND_BYTES, batched.bound);
+  state.count_max(TEXT_BATCH_LEFT_MOST, batched.left);
+  if batched.asked > 1 && batched.bytes > batched.bound {
+    state.count(TEXT_BATCH_PAST_BOUND, 1);
+  }
+  state.count(TEXT_BATCH_HELD_ASKED, batched.held);
+}
+
+/// `ask`'s texts, `answered` by the node's changeset store, brought back into repository `repository`'s content store
+/// ([`text_brought_back`]): how many; none where the store answered no text, or one would not come back. The one
+/// bring-back of a batch of a line's let-go texts (`slates_hg::push::held::FilesAsk`; goal 93, main 01a20182's rulings
+/// of 2026-11-28 03:47 and 04:44), an owner's owed build's and a holder's replica build's alike.
+pub(crate) fn files_brought_back(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  (ask, answered): (slates_hg::push::held::FilesAsk, bool),
+) -> Option<u64> {
+  let given = answered
+    .then(|| ask.taken())
+    .filter(|given| !given.is_empty())?;
+  let mut brought = 0_u64;
+  for text in given {
+    text_brought_back(state, (repository, None), text)?;
+    brought = brought.saturating_add(1);
+  }
+  Some(brought)
+}
+
 /// Counter: a file revision's text brought back whole from the node's changeset store by its (path, node), its windows
 /// let go once its segment landed (goal 93 item 2b(b): a home reading a landed revision). Format: a counter name in the
 /// status report.
