@@ -2688,50 +2688,125 @@ mod tests {
     );
   }
 
-  /// [`a_cut_in_flight_keeps_its_held_frees_within_twice_what_it_spends`]'s scene on a shard, its page pinned at
-  /// [`LOADED_PAGE`]: granule objects put and published, a cut begun over [`ENTRIES`] let-goes' pages, then a wake of
-  /// its catch-up after each batch of four copy slices' worth of the objects released, until that cut commits. The most
-  /// held after a wake, the bytes the cut spent (copied and encoded), one batch's bytes, and the wakes.
-  fn a_stretched_cut() -> (u64, u64, u64, u64) {
-    crate::daemon::audit_on_shard(move |state| {
-      let granule = state.store.content.arena().granule();
-      let slice = usize::try_from(state.config.copy_slice_bytes()).unwrap();
-      let batch = (4 * slice).div_ceil(granule).max(1);
-      let objects = batch * STRETCHED_BATCHES;
+  /// What [`a_stretched_cut`] read: the most held after a wake, the bytes the cut spent (copied and encoded), one
+  /// batch's bytes, the wakes; the most CPU one step of the scene ran, and the watchdog's spin window.
+  struct Stretched {
+    /// The most held after a wake.
+    most: u64,
+    /// The bytes the cut spent.
+    cut: u64,
+    /// One batch's bytes.
+    batch: u64,
+    /// The wakes.
+    wakes: u64,
+    /// The most CPU one step of the scene ran, ns.
+    step_cpu: u64,
+    /// The watchdog's spin window, ns (`Daemon::spin_window_ns`).
+    window: u64,
+  }
+
+  /// The calling thread's CPU spent, ns, none where the platform reads none.
+  fn thread_cpu_ns() -> u64 {
+    slates_rt::registry::calling_thread_cpu().map_or(0, |cpu| cpu.spent_ns)
+  }
+
+  /// The copy slice the stretched cut's scene is sized by: the configured step budget's
+  /// (`DaemonConfig::copy_slice_bytes_within`), not the live quantum a loaded shard's overruns raise, times
+  /// [`LOADED_SLICE_SCALE`]: a loaded run's size, the same however this run is loaded.
+  fn stretched_slice(state: &crate::state::ShardState) -> usize {
+    let slice = state
+      .config
+      .copy_slice_bytes_within(state.config.runtime.step_budget_ns);
+    usize::try_from(slice.saturating_mul(LOADED_SLICE_SCALE)).unwrap()
+  }
+
+  /// One step of the stretched cut's scene on `daemon`'s shard, its own borrow, the most CPU a step ran kept in `most`.
+  fn stretched_step<T: Send + 'static>(
+    daemon: &crate::daemon::Daemon,
+    most: &mut u64,
+    step: impl FnOnce(&mut crate::state::ShardState) -> T + Clone + Send + 'static,
+  ) -> T {
+    let (out, cpu) = crate::daemon::observe_first(daemon, move |state| {
+      let at = thread_cpu_ns();
+      let out = step(state);
+      (out, thread_cpu_ns().saturating_sub(at))
+    });
+    *most = (*most).max(cpu);
+    out
+  }
+
+  /// The stretched cut's objects: [`STRETCHED_BATCHES`] batches of granule objects of four copy slices each, put a
+  /// copy slice a step, then published and the cut that carries them caught up a slice a step. The objects, and a
+  /// batch's count.
+  fn stretched_objects(
+    daemon: &crate::daemon::Daemon,
+    most: &mut u64,
+  ) -> (Vec<slates_vcs::ContentId>, usize) {
+    let (granule, a_slice) = stretched_step(daemon, most, |state| {
       let window = state.store.content.chunk_bytes();
       state.vcs_stores.content_made(window).unwrap();
-      let need = u64::try_from(objects * granule).unwrap();
-      let ids: Vec<slates_vcs::ContentId> =
+      let granule = state.store.content.arena().granule();
+      (granule, stretched_slice(state).div_ceil(granule).max(1))
+    });
+    let mut ids = Vec::with_capacity(4 * a_slice * STRETCHED_BATCHES);
+    for at in 0..4 * STRETCHED_BATCHES {
+      ids.extend(stretched_step(daemon, most, move |state| {
+        let need = u64::try_from(a_slice * granule).unwrap();
         crate::vcs_store::within_budget(state, need, |stores| {
           let content = stores.content_mut().unwrap();
-          (0..objects)
-            .map(|at| {
+          (at * a_slice..(at + 1) * a_slice)
+            .map(|number| {
               let mut text =
-                format!("a chunk's text freed while its cut stretches, number {at}\n").into_bytes();
+                format!("a chunk's text freed while its cut stretches, number {number}\n")
+                  .into_bytes();
               text.resize(granule, b's');
               content.put_object(&text).unwrap()
             })
-            .collect()
-        });
-      crate::verbs::publish_shard(state).unwrap();
-      while state.image_encoder.owed() {
-        let _ = crate::content_holder::image_catch_up_step(state);
+            .collect::<Vec<_>>()
+        })
+      }));
+    }
+    stretched_step(daemon, most, |state| {
+      crate::verbs::publish_shard(state).unwrap()
+    });
+    while stretched_step(daemon, most, |state| {
+      if !state.image_encoder.owed() {
+        return false;
       }
+      let _ = crate::content_holder::image_catch_up_slice(state);
+      state.image_encoder.owed()
+    }) {}
+    (ids, 4 * a_slice)
+  }
+
+  /// [`a_cut_in_flight_keeps_its_held_frees_within_twice_what_it_spends`]'s scene on a shard, its page pinned at
+  /// [`LOADED_PAGE`]: granule objects put and published, a cut begun over [`ENTRIES`] let-goes' pages, then a wake of
+  /// its catch-up after each batch of four copy slices' worth of the objects released, until that cut commits. Each
+  /// part of it its own borrow of the shard's state, as a shard's tasks take theirs, so no one step runs the whole scene
+  /// (main 2026-11-28 05:04: the scene in one step ran past the watchdog's window at load 33).
+  fn a_stretched_cut() -> Stretched {
+    let daemon = crate::daemon::audit_daemon();
+    let window = daemon.spin_window_ns().unwrap_or(u64::MAX);
+    let mut step_cpu = 0u64;
+    let (ids, batch) = stretched_objects(&daemon, &mut step_cpu);
+    let (spent_before, begun, granule) = stretched_step(&daemon, &mut step_cpu, |state| {
       crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(LOADED_PAGE));
       let _ = let_go_and_note(state, (0, ENTRIES));
-      let spent = |state: &crate::state::ShardState| {
-        let of = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
-        of(crate::content_holder::IMAGE_COPIED_BYTES)
-          + of(crate::content_holder::IMAGE_ENCODED_BYTES)
-      };
-      let spent_before = spent(state);
+      let before = stretched_spent(state);
+      // The test's wakes alone drive this cut (and the borrows' own ends, `content_holder::borrow_closed`): a catch-up
+      // noted running, so its publication spawns no task to race them between the scene's borrows.
+      let _noted = state.image_encoder.start_catching_up();
       crate::verbs::publish_shard(state).unwrap();
       let begun = state
         .image_encoder
         .cut_in_flight()
         .map(|(generation, _)| generation);
-      let (mut most, mut wakes) = (0u64, 0u64);
-      for released in ids.chunks(batch) {
+      (before, begun, state.store.content.arena().granule())
+    });
+    let (mut most, mut wakes) = (0u64, 0u64);
+    for released in ids.chunks(batch) {
+      let released = released.to_vec();
+      let held = stretched_step(&daemon, &mut step_cpu, move |state| {
         // This cut's wakes alone: its commit begins the next, which is another's.
         if state
           .image_encoder
@@ -2739,22 +2814,45 @@ mod tests {
           .map(|(generation, _)| generation)
           != begun
         {
-          break;
+          return None;
         }
         crate::vcs_store::within_budget(state, 0, |stores| {
           let content = stores.content_mut().unwrap();
-          for id in released {
+          for id in &released {
             let _ = content.release(id);
           }
         });
-        most = most.max(crate::content_holder::held_now(state));
+        let held = crate::content_holder::held_now(state);
         let _ = crate::content_holder::image_catch_up_slice(state);
-        wakes += 1;
-      }
-      let cut = spent(state).saturating_sub(spent_before);
+        Some(held)
+      });
+      let Some(held) = held else {
+        break;
+      };
+      most = most.max(held);
+      wakes += 1;
+    }
+    let cut = stretched_step(&daemon, &mut step_cpu, move |state| {
       crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
-      (most, cut, u64::try_from(batch * granule).unwrap(), wakes)
-    })
+      state.image_encoder.stop_catching_up();
+      stretched_spent(state).saturating_sub(spent_before)
+    });
+    daemon.stop();
+    let batch = u64::try_from(batch * granule).unwrap();
+    Stretched {
+      most,
+      cut,
+      batch,
+      wakes,
+      step_cpu,
+      window,
+    }
+  }
+
+  /// The bytes the shard's image turns spent so far: copied and encoded.
+  fn stretched_spent(state: &crate::state::ShardState) -> u64 {
+    let of = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+    of(crate::content_holder::IMAGE_COPIED_BYTES) + of(crate::content_holder::IMAGE_ENCODED_BYTES)
   }
 
   /// Shape: the starved scene's borrows, each letting go one batch of granule objects and putting the next: far past
@@ -2935,6 +3033,17 @@ mod tests {
     (most, bound, begun.is_some() && now != begun)
   }
 
+  /// Derived: the times one step of a test's scene must fit in the watchdog's spin window. At load 33 the stretched
+  /// cut's single step ran 3,507 ms of CPU against a 3,499 ms window, the daemon's watchdog ending the process, where
+  /// alone it runs 1.4 s: contention stretched its CPU 2.5 times (main 2026-11-28 05:04). Four covers that stretch.
+  const STEP_CPU_MARGIN: u64 = 4;
+  /// Shape: the stretched cut's scene is sized at this many copy slices of the configured step budget a slice
+  /// ([`stretched_slice`]): the live slice follows the shard's live step quantum (`DaemonConfig::copy_slice_bytes`,
+  /// `slates_rt::futures::step_budget_ns`), which a loaded shard's overruns raise, so a loaded run's scene is this much
+  /// larger. At this size the scene run as one step ran past the watchdog's window: 3,504 ms of CPU against 3,493, the
+  /// daemon's process ended (2026-11-28, at load 76 to 120).
+  const LOADED_SLICE_SCALE: u64 = 16;
+
   /// Shape: the batches [`a_stretched_cut`] can release, past the wakes its cut lasts at a copy slice each.
   const STRETCHED_BATCHES: usize = 16;
 
@@ -2945,11 +3054,23 @@ mod tests {
   /// the cut spending 797,914, a batch 192,512; now 389,120 over 5 wakes, the cut spending 750,734, a batch 77,824.
   #[test]
   fn a_cut_in_flight_keeps_its_held_frees_within_twice_what_it_spends() {
-    let (most, cut, batch, wakes) = a_stretched_cut();
+    let Stretched {
+      most,
+      cut,
+      batch,
+      wakes,
+      step_cpu,
+      window,
+    } = a_stretched_cut();
     println!(
-      "{most} bytes held at most over {wakes} wakes, the cut spending {cut}; a batch {batch} bytes"
+      "{most} bytes held at most over {wakes} wakes, the cut spending {cut}; a batch {batch} bytes; the most CPU one \
+       step ran {step_cpu} ns against the watchdog's spin window {window} ns"
     );
-    assert!(cut > 0, "a cut was in flight and spent");
+    assert!(
+      step_cpu.saturating_mul(STEP_CPU_MARGIN) <= window,
+      "one step of the scene ran {step_cpu} ns of CPU, past a {STEP_CPU_MARGIN}th of the watchdog's window ({window} ns)"
+    );
+    assert!(cut > 0 && wakes > 0, "a cut was in flight, woken and spent");
     assert!(
       most <= 2 * cut + batch,
       "{most} bytes held while the cut was in flight, past twice what it spent ({cut}) and a batch ({batch})"
