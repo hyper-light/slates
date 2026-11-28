@@ -94,6 +94,118 @@ use crate::piece_tree::{NODE_BYTES as TREE_NODE_BYTES, Part, PieceTrees, Run, Ve
 /// (`IDENTITIES == 0`) inside a [`Version`] tree (A-818 piece 2b).
 const CHUNK_SOURCE_OFFSET: usize = 1;
 
+/// Format: `BytePlaces` node+entry pairs after initializing a path and splitting once for a
+/// single-op insert (kept prefix, inserted run, kept suffix).
+const PROMOTION_INITIAL_PLACES: usize = 3;
+
+/// Format: `PieceTrees` nodes after promoting `latest` (1 node) and rebuilding a single-op
+/// 3-part insert (3 nodes).
+const PROMOTION_INITIAL_TREE_NODES: usize = 4;
+
+/// Derived: upper bound on `BytePlaces` node+entry pair equivalents added per content op
+/// (`remove_range` adds <= 2 pairs since `NODE_BYTES >= LOGGED_BYTES`; `insert_added` adds <= 2 pairs).
+const PLACES_PAIRS_PER_OP: usize = 4;
+
+/// Derived: upper bound on newly live `PieceTrees` nodes per `slice` (`2` AVL splits, each
+/// walking at most `3 * height` spine/join/rotation nodes).
+const SLICE_NODES_PER_HEIGHT: usize = 6;
+
+/// Derived: constant term per `PieceTrees::slice` (`2` splits, at most `5` base/rotation nodes).
+const SLICE_NODES_BASE: usize = 5;
+
+/// Derived: upper bound on newly live `PieceTrees` nodes per `PieceTrees::concat` (`split_last`
+/// <= `2 * height` plus `join` <= `height`).
+const CONCAT_NODES_PER_HEIGHT: usize = 3;
+
+/// Derived: bytes `BytePlaces::first` charges for one order node plus one index entry, cached
+/// once from [`BytePlaces::first`].
+fn first_place_bytes() -> usize {
+  static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+  *BYTES.get_or_init(|| BytePlaces::first(1).0.bytes())
+}
+
+/// Derived: minimum values sharing a `Repr::Pieces` anchor before an offset-shifting edit promotes
+/// to a [`PathTree`]. Equals the fixed metadata overhead of initializing a [`PathTree`] plus its
+/// first single-op 3-part edit divided by one single-op `Repr::Pieces` split (`2 * PIECE_BYTES`
+/// per value), rounded up (R3: derived from struct sizes, zero magic constants).
+fn promote_min_values() -> usize {
+  let base_bytes = first_place_bytes()
+    .saturating_mul(PROMOTION_INITIAL_PLACES)
+    .saturating_add(TREE_NODE_BYTES.saturating_mul(PROMOTION_INITIAL_TREE_NODES));
+  let per_value = PIECE_BYTES.saturating_mul(2).max(1);
+  base_bytes.div_ceil(per_value)
+}
+
+/// Exact AVL height upper bound for a tree of `nodes` nodes: the largest height `h` whose
+/// minimum-size AVL (Fibonacci) tree `F_{h+2} - 1` fits within `nodes`
+/// (Adelson-Velsky & Landis 1962, tier A).
+fn avl_max_height(nodes: usize) -> usize {
+  let mut prev = 1usize;
+  let mut curr = 2usize;
+  let mut height = 0usize;
+  while curr.saturating_sub(1) <= nodes {
+    height = height.saturating_add(1);
+    let Some(next) = prev.checked_add(curr) else {
+      break;
+    };
+    prev = curr;
+    curr = next;
+  }
+  height
+}
+
+/// Derived: upper bound on newly live [`PieceTrees`] nodes added by one `PieceTrees::rebuild`
+/// from a tree of at most `runs` runs across `ops` content ops (`<= ops + 1` kept slices,
+/// `<= ops` added singletons, `<= 2 * ops` concats), taking the tighter of the rebuilt tree's
+/// total run count (`runs + 2 * ops`) and the AVL path-copying bound (`O(ops * log(runs))`).
+fn rebuild_nodes_bound(runs: usize, ops: usize) -> usize {
+  if ops == 0 {
+    return 0;
+  }
+  let after_runs = runs.saturating_add(ops.saturating_mul(2));
+  let h_before = avl_max_height(runs);
+  let h_after = avl_max_height(after_runs);
+  let per_slice = h_before
+    .saturating_mul(SLICE_NODES_PER_HEIGHT)
+    .saturating_add(SLICE_NODES_BASE);
+  let per_concat = h_after
+    .saturating_mul(CONCAT_NODES_PER_HEIGHT)
+    .saturating_add(2);
+  let kept_slices = ops.saturating_add(1).saturating_mul(per_slice);
+  let concats = ops.saturating_mul(2).saturating_mul(per_concat);
+  let path_copy_bound = kept_slices.saturating_add(ops).saturating_add(concats);
+  after_runs.min(path_copy_bound)
+}
+
+/// Derived: upper bound on metadata bytes (`BytePlaces` + `PieceTrees`) added by one `tree_step`
+/// or `overlay_inplace_tree` of `ops` content ops on a `Repr::Tree` value with at most `runs` runs.
+fn tree_step_metadata_bound(runs: usize, ops: usize) -> usize {
+  if ops == 0 {
+    return 0;
+  }
+  let places_growth = ops
+    .saturating_mul(PLACES_PAIRS_PER_OP)
+    .saturating_mul(first_place_bytes());
+  let nodes_growth = rebuild_nodes_bound(runs, ops).saturating_mul(TREE_NODE_BYTES);
+  places_growth.saturating_add(nodes_growth)
+}
+
+/// Generational handle into [`Chunks::tree_versions`] (CLAUDE.md §3: a stale handle is a typed
+/// miss, never an alias after slot reuse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TreeVersionHandle {
+  slot: usize,
+  generation: u64,
+}
+
+/// One slot in [`Chunks::tree_versions`]: a monotonic generation bumped on release so stale
+/// handles never alias reused slots, paired with the live `(Version, refs)`.
+#[derive(Debug)]
+struct TreeVersionSlot {
+  generation: u64,
+  live: Option<(Version, usize)>,
+}
+
 /// Per-path identity-to-location state backing `Repr::Tree` versions (A-818 piece 2b): one anchor
 /// chunk naming the path's newest file block, one [`BytePlaces`] index mapping byte identities to
 /// current offsets or stored chunks, and a refcount map of live version sequence numbers so
@@ -108,6 +220,9 @@ struct PathTree {
   next_seq: u64,
   /// Live `Repr::Tree` values per sequence number; the smallest key is the retirement floor.
   live_seqs: std::collections::BTreeMap<u64, usize>,
+  /// Upper bound on runs in the latest `Repr::Tree` version (starts at 1 on promotion, increases
+  /// by at most `made_parts.len()` per step; clamped by `piece_trees.live()` for AVL height).
+  latest_runs: usize,
 }
 
 /// A run of a value's bytes: `len` bytes at `at` within chunk `chunk`, read as of `epoch` (module docs, "A layered
@@ -298,9 +413,10 @@ pub(crate) struct Chunks {
   examined: std::cell::Cell<u64>,
   /// Persistent AVL piece trees shared across tree-backed history versions (A-818 piece 2b).
   piece_trees: PieceTrees,
-  /// Refcounted handles to [`Version`] roots so [`Value`] is `Clone` for `Dim<Entries>` path-copying
-  /// (A-752 part 3c U8) with [`HistoryHolders`] retaining and releasing each handle alongside chunk holds.
-  tree_versions: Vec<Option<(Version, usize)>>,
+  /// Refcounted generational handles to [`Version`] roots so [`Value`] is `Clone` for `Dim<Entries>`
+  /// path-copying (A-752 part 3c U8) with [`HistoryHolders`] retaining and releasing each handle
+  /// alongside chunk holds; stale handles miss safely after slot reuse (CLAUDE.md §3).
+  tree_versions: Vec<TreeVersionSlot>,
   /// Freed slots in `tree_versions`.
   free_tree_versions: Vec<usize>,
   /// Per-path byte-identity location indexes backing `Repr::Tree` values.
@@ -346,6 +462,11 @@ impl Chunks {
 
   /// Exchanges this table's byte counters with `counters` (A-752 part 3c U9): a stage's in place for its step, the
   /// published back after it. Twice is none.
+  ///
+  /// `piece_trees.live()` is intentionally not swapped: staged commits (`repoints.is_some()`) never
+  /// invoke `promote_and_step` or `tree_step` (`try_layered_reanchor` / `overlay_latest`), so
+  /// `self.piece_trees.live()` — and thus `counters.tree_nodes_bytes` — is invariant across every
+  /// staging step and publication.
   pub(crate) fn swap_counters(&mut self, counters: &mut ChunkCounters) {
     std::mem::swap(&mut self.bytes, &mut counters.bytes);
     std::mem::swap(&mut self.named, &mut counters.named);
@@ -500,56 +621,228 @@ impl Chunks {
     self.path_trees.len().saturating_sub(1)
   }
 
-  /// Allocates a refcounted handle for `version` (starting with 1 holder).
-  fn alloc_tree_version(&mut self, version: Version) -> usize {
+  /// Upper bound on retained history bytes added when a change of `ops` content ops supersedes a
+  /// path's latest value across all three representations (`Repr::Pieces`, `promote_and_step`, and
+  /// `Repr::Tree` / `tree_step`).
+  pub(crate) fn superseded_bytes(&self, history: &[(u64, Option<Value>)], ops: usize) -> usize {
+    let Some(latest) = history.last().and_then(|(_, value)| value.as_ref()) else {
+      return 0;
+    };
+    match &latest.repr {
+      Repr::Tree { tree, .. } => self.tree_superseded_bytes(*tree, latest.len, ops),
+      Repr::Pieces(_) => self.pieces_superseded_bytes(history, latest, ops),
+    }
+  }
+
+  /// Upper bound when `latest` is already `Repr::Tree`: covers `tree_step`, `overlay_inplace_tree`,
+  /// and whole-replace fallback (e.g. staged commits).
+  fn tree_superseded_bytes(&self, tree: usize, latest_len: usize, ops: usize) -> usize {
+    let runs = self
+      .path_trees
+      .get(tree)
+      .and_then(Option::as_ref)
+      .map_or(0, |path_tree| path_tree.latest_runs)
+      .min(self.piece_trees.live());
+    latest_len.saturating_add(tree_step_metadata_bound(runs, ops))
+  }
+
+  /// Upper bound when `latest` is `Repr::Pieces`: covers layered `overlay`, full `Repr::Pieces`
+  /// `reanchor` (including layer flattening), and `promote_and_step` once the anchor meets
+  /// [`promote_min_values`].
+  fn pieces_superseded_bytes(
+    &self,
+    history: &[(u64, Option<Value>)],
+    latest: &Value,
+    ops: usize,
+  ) -> usize {
+    let values = history.iter().filter(|(_, value)| value.is_some()).count();
+    let split = values
+      .saturating_mul(ops.saturating_add(1))
+      .saturating_mul(2)
+      .saturating_mul(PIECE_BYTES)
+      .max(ops.saturating_mul(LAYER_BYTES));
+    let mut bound = latest
+      .list_bytes()
+      .saturating_add(latest.len)
+      .saturating_add(split);
+    let [piece] = latest.pieces_slice() else {
+      return bound;
+    };
+    if piece.epoch != CURRENT || piece.at != 0 || piece.len != latest.len {
+      return bound;
+    }
+    let anchor = piece.chunk;
+    let layers = self
+      .layers
+      .get(&anchor)
+      .map_or(0, |held| held.by_start.len());
+    if layers > 0 {
+      bound = bound.saturating_add(self.anchor_flatten_bound(history, anchor, layers));
+    }
+    let touching = history
+      .iter()
+      .filter_map(|(_, value)| value.as_ref())
+      .filter(|value| value.pieces_slice().iter().any(|p| p.chunk == anchor))
+      .count();
+    if ops > 0 && touching >= promote_min_values() {
+      let promote = self.promote_reservation_bound(history, (anchor, layers), (latest.len, ops));
+      bound = bound.max(promote);
+    }
+    bound
+  }
+
+  /// Upper bound on net piece-list bytes `flatten` can add to earlier `Repr::Pieces` values
+  /// reading `anchor` through `layers` layers (compacted at `value.len`).
+  fn anchor_flatten_bound(
+    &self,
+    history: &[(u64, Option<Value>)],
+    anchor: usize,
+    layers: usize,
+  ) -> usize {
+    let mut extra = 0usize;
+    let earlier = history.len().saturating_sub(1);
+    for value in history
+      .get(..earlier)
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|(_, value)| value.as_ref())
+    {
+      let layered_pieces = value
+        .pieces_slice()
+        .iter()
+        .filter(|piece| piece.chunk == anchor && piece.epoch != CURRENT)
+        .count();
+      if layered_pieces > 0 {
+        let split_bytes = layered_pieces
+          .saturating_mul(layers)
+          .saturating_mul(2)
+          .saturating_mul(PIECE_BYTES);
+        extra = extra.saturating_add(split_bytes.min(value.len));
+      }
+    }
+    extra
+  }
+
+  /// Upper bound on retained history bytes added by `promote_and_step` for `anchor`: copied bytes
+  /// (`<= latest_len`), converting earlier touching values (each capped at `value.len + PIECE_BYTES`
+  /// via compaction), promoting `latest` (1 node), initializing `BytePlaces`, and stepping once.
+  fn promote_reservation_bound(
+    &self,
+    history: &[(u64, Option<Value>)],
+    (anchor, layers): (usize, usize),
+    (latest_len, ops): (usize, usize),
+  ) -> usize {
+    let mut convert_delta = 0usize;
+    let earlier = history.len().saturating_sub(1);
+    for value in history
+      .get(..earlier)
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|(_, value)| value.as_ref())
+    {
+      let pieces = value.pieces_slice();
+      if !pieces.iter().any(|piece| piece.chunk == anchor) {
+        continue;
+      }
+      let layered_pieces = pieces
+        .iter()
+        .filter(|piece| piece.chunk == anchor && piece.epoch != CURRENT)
+        .count();
+      let flat_pieces = pieces
+        .len()
+        .saturating_add(layered_pieces.saturating_mul(layers).saturating_mul(2));
+      let after = flat_pieces
+        .saturating_mul(TREE_NODE_BYTES)
+        .min(value.len.saturating_add(PIECE_BYTES));
+      let before = pieces.len().saturating_mul(PIECE_BYTES);
+      convert_delta = convert_delta.saturating_add(after.saturating_sub(before));
+    }
+    latest_len
+      .saturating_add(convert_delta)
+      .saturating_add(TREE_NODE_BYTES)
+      .saturating_add(first_place_bytes())
+      .saturating_add(tree_step_metadata_bound(1, ops))
+  }
+
+  /// Allocates a refcounted generational handle for `version` (starting with 1 holder).
+  fn alloc_tree_version(&mut self, version: Version) -> TreeVersionHandle {
     if let Some(id) = self.free_tree_versions.pop()
       && let Some(slot) = self.tree_versions.get_mut(id)
     {
-      *slot = Some((version, 1));
-      return id;
+      slot.live = Some((version, 1));
+      return TreeVersionHandle {
+        slot: id,
+        generation: slot.generation,
+      };
     }
-    self.tree_versions.push(Some((version, 1)));
-    self.tree_versions.len().saturating_sub(1)
+    let id = self.tree_versions.len();
+    self.tree_versions.push(TreeVersionSlot {
+      generation: 0,
+      live: Some((version, 1)),
+    });
+    TreeVersionHandle {
+      slot: id,
+      generation: 0,
+    }
   }
 
-  /// Borrows the [`Version`] stored under handle `handle`.
-  fn tree_version(&self, handle: usize) -> Option<&Version> {
-    self
-      .tree_versions
-      .get(handle)
-      .and_then(Option::as_ref)
-      .map(|(version, _)| version)
+  /// Borrows the [`Version`] stored under generational handle `handle`, returning `None` on
+  /// generation mismatch or freed slot.
+  fn tree_version(&self, handle: TreeVersionHandle) -> Option<&Version> {
+    let slot = self.tree_versions.get(handle.slot)?;
+    if slot.generation != handle.generation {
+      return None;
+    }
+    slot.live.as_ref().map(|(version, _)| version)
   }
 
-  /// Adds one holder to `tree_versions[handle]`.
-  fn retain_tree_version(&mut self, handle: usize) {
-    if let Some(Some((_, refs))) = self.tree_versions.get_mut(handle) {
+  /// Adds one holder to `tree_versions[handle]` when the handle's generation matches.
+  fn retain_tree_version(&mut self, handle: TreeVersionHandle) {
+    if let Some(slot) = self.tree_versions.get_mut(handle.slot)
+      && slot.generation == handle.generation
+      && let Some((_, refs)) = slot.live.as_mut()
+    {
       *refs = refs.saturating_add(1);
     }
   }
 
-  /// Releases one holder of `tree_versions[handle]`, freeing its [`Version`] when the last holder goes.
-  fn release_tree_version(&mut self, handle: usize) {
-    let Some(slot) = self.tree_versions.get_mut(handle) else {
+  /// Releases one holder of `tree_versions[handle]`, bumping generation and freeing its
+  /// [`Version`] when the last holder goes so stale handles never alias reused slots.
+  fn release_tree_version(&mut self, handle: TreeVersionHandle) {
+    let Some(slot) = self.tree_versions.get_mut(handle.slot) else {
       return;
     };
-    let last = match slot {
+    if slot.generation != handle.generation {
+      return;
+    }
+    let last = match slot.live.as_mut() {
       Some((_, refs)) => {
         *refs = refs.saturating_sub(1);
         *refs == 0
       }
       None => false,
     };
-    if last && let Some((version, _)) = slot.take() {
-      self.free_tree_versions.push(handle);
+    if last && let Some((version, _)) = slot.live.take() {
+      if let Some(next_gen) = slot.generation.checked_add(1) {
+        slot.generation = next_gen;
+        self.free_tree_versions.push(handle.slot);
+      }
       self.piece_trees.release(version);
     }
   }
 
   /// Rebuilds a new [`Version`] from `tree_versions[handle]` via `parts` and returns its new handle.
-  fn rebuild_tree_version(&mut self, handle: usize, parts: &[Part]) -> Option<usize> {
+  fn rebuild_tree_version(
+    &mut self,
+    handle: TreeVersionHandle,
+    parts: &[Part],
+  ) -> Option<TreeVersionHandle> {
     let made = {
-      let (prev, _) = self.tree_versions.get(handle)?.as_ref()?;
+      let slot = self.tree_versions.get(handle.slot)?;
+      if slot.generation != handle.generation {
+        return None;
+      }
+      let (prev, _) = slot.live.as_ref()?;
       self.piece_trees.rebuild(prev, parts).ok()?
     };
     Some(self.alloc_tree_version(made))
@@ -559,7 +852,7 @@ impl Chunks {
   fn resolve_tree_range(
     &self,
     tree: usize,
-    version: usize,
+    version: TreeVersionHandle,
     (from, len): (usize, usize),
     out: &mut Vec<Piece>,
   ) -> Option<()> {
@@ -900,8 +1193,8 @@ enum Repr {
   Tree {
     tree: usize,
     seq: u64,
-    /// Handle into `Chunks::tree_versions` (retained/released by `Value::{hold,release}`).
-    version: usize,
+    /// Generational handle into `Chunks::tree_versions` (retained/released by `Value::{hold,release}`).
+    version: TreeVersionHandle,
     /// Non-anchor owned chunks referenced directly via `Run::source = chunk + 1` (non-empty only for
     /// earlier layered values converted once when a path transitions to a `PathTree`).
     extra_chunks: Vec<usize>,
@@ -1118,24 +1411,25 @@ impl Value {
   }
 
   /// The value's pieces as concrete runs (module docs, "A layered anchor"): as they are where none reads an anchor
-  /// through its layers, else each such piece resolved ([`Chunks::resolve_into`]). What every reader of its bytes walks.
-  fn concrete<'v>(&'v self, chunks: &Chunks) -> std::borrow::Cow<'v, [Piece]> {
+  /// through its layers, else each such piece resolved ([`Chunks::resolve_into`]). Returns `None` if a `Repr::Tree`
+  /// handle or location entry cannot be resolved.
+  fn concrete<'v>(&'v self, chunks: &Chunks) -> Option<std::borrow::Cow<'v, [Piece]>> {
     match &self.repr {
       Repr::Pieces(pieces) => {
         let layered = pieces.iter().any(|piece| chunks.layered(piece));
         if !layered {
-          return std::borrow::Cow::Borrowed(pieces);
+          return Some(std::borrow::Cow::Borrowed(pieces));
         }
         let mut out = Vec::with_capacity(pieces.len());
         for piece in pieces {
           chunks.resolve_into(piece, &mut out);
         }
-        std::borrow::Cow::Owned(out)
+        Some(std::borrow::Cow::Owned(out))
       }
       Repr::Tree { tree, version, .. } => {
         let mut out = Vec::new();
-        let _ = chunks.resolve_tree_range(*tree, *version, (0, self.len), &mut out);
-        std::borrow::Cow::Owned(out)
+        chunks.resolve_tree_range(*tree, *version, (0, self.len), &mut out)?;
+        Some(std::borrow::Cow::Owned(out))
       }
     }
   }
@@ -1304,7 +1598,7 @@ impl Value {
   /// (A-760 (b) 4d), which its reader reads through its plane ([`Value::whole_block`] names it).
   pub(crate) fn materialize(&self, chunks: &Chunks, blocks: &Blocks) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(self.len);
-    for piece in self.concrete(chunks).iter() {
+    for piece in self.concrete(chunks)?.iter() {
       out.extend_from_slice(chunks.bytes_of(blocks, piece)?);
     }
     Some(out)
@@ -1336,7 +1630,7 @@ impl Value {
     }
     let mut out = Vec::with_capacity(to.saturating_sub(from));
     let mut logical = 0usize;
-    for piece in self.concrete(chunks).iter() {
+    for piece in self.concrete(chunks)?.iter() {
       let start = logical;
       let end = logical.saturating_add(piece.len);
       logical = end;
@@ -1376,7 +1670,7 @@ impl Value {
       return Some(out.len().saturating_sub(before));
     }
     let mut logical = 0usize;
-    for piece in self.concrete(chunks).iter() {
+    for piece in self.concrete(chunks)?.iter() {
       let start = logical;
       let end = logical.saturating_add(piece.len);
       logical = end;
@@ -1397,8 +1691,11 @@ impl Value {
     if self.len != bytes.len() {
       return false;
     }
+    let Some(pieces) = self.concrete(chunks) else {
+      return false;
+    };
     let mut at = 0usize;
-    for piece in self.concrete(chunks).iter() {
+    for piece in pieces.iter() {
       let Some(run) = chunks.bytes_of(blocks, piece) else {
         return false;
       };
@@ -1424,7 +1721,11 @@ impl Value {
     other: &Value,
   ) -> bool {
     let post_len = usize::try_from(post_state.len()).unwrap_or(usize::MAX);
-    let Some(runs) = Value::applied_runs(&self.concrete(chunks), self.len, ops, post_len) else {
+    let Some((self_pieces, other_pieces)) = self.concrete(chunks).zip(other.concrete(chunks))
+    else {
+      return false;
+    };
+    let Some(runs) = Value::applied_runs(&self_pieces, self.len, ops, post_len) else {
       return false;
     };
     let len = runs
@@ -1433,41 +1734,29 @@ impl Value {
     if len != other.len {
       return false;
     }
-    let other_pieces = other.concrete(chunks);
+    Self::runs_equal_pieces((chunks, blocks), (runs, post_state), &other_pieces)
+  }
+
+  /// Compares applied `runs` against `other_pieces` byte-for-byte, skipping shared identical runs.
+  fn runs_equal_pieces(
+    (chunks, blocks): (&Chunks, &Blocks),
+    (runs, post_state): (Vec<Applied>, crate::named::Post<'_>),
+    other_pieces: &[Piece],
+  ) -> bool {
     let mut theirs = other_pieces.iter().copied();
     let mut current: Option<Piece> = None;
     for run in runs {
       let mut run = run;
       while run.len() > 0 {
-        let piece = match current.take().filter(|piece| piece.len > 0) {
-          Some(piece) => piece,
-          None => match theirs.next() {
-            Some(piece) => piece,
-            None => return false,
-          },
+        let Some(piece) = current
+          .take()
+          .filter(|piece| piece.len > 0)
+          .or_else(|| theirs.next())
+        else {
+          return false;
         };
         let step = run.len().min(piece.len);
-        let same = match run {
-          Applied::Shared(mine) => {
-            (mine.chunk == piece.chunk && mine.at == piece.at)
-              || chunks
-                .bytes_of(blocks, &Piece { len: step, ..mine })
-                .is_some_and(|mine| {
-                  chunks.bytes_of(blocks, &Piece { len: step, ..piece }) == Some(mine)
-                })
-          }
-          Applied::Post { src, .. } => {
-            let added = post_state.span(
-              u64::try_from(src).unwrap_or(u64::MAX),
-              u64::try_from(step).unwrap_or(u64::MAX),
-            );
-            added.len() == step
-              && chunks
-                .bytes_of(blocks, &Piece { len: step, ..piece })
-                .is_some_and(|theirs| *added == *theirs)
-          }
-        };
-        if !same {
+        if !Self::applied_step_matches((chunks, blocks), (run, post_state), piece, step) {
           return false;
         }
         run = run.after(step);
@@ -1480,6 +1769,35 @@ impl Value {
       }
     }
     true
+  }
+
+  /// Whether the next `step` bytes of `run` equal the next `step` bytes of `piece`.
+  fn applied_step_matches(
+    (chunks, blocks): (&Chunks, &Blocks),
+    (run, post_state): (Applied, crate::named::Post<'_>),
+    piece: Piece,
+    step: usize,
+  ) -> bool {
+    match run {
+      Applied::Shared(mine) => {
+        (mine.chunk == piece.chunk && mine.at == piece.at)
+          || chunks
+            .bytes_of(blocks, &Piece { len: step, ..mine })
+            .is_some_and(|mine| {
+              chunks.bytes_of(blocks, &Piece { len: step, ..piece }) == Some(mine)
+            })
+      }
+      Applied::Post { src, .. } => {
+        let added = post_state.span(
+          u64::try_from(src).unwrap_or(u64::MAX),
+          u64::try_from(step).unwrap_or(u64::MAX),
+        );
+        added.len() == step
+          && chunks
+            .bytes_of(blocks, &Piece { len: step, ..piece })
+            .is_some_and(|theirs| *added == *theirs)
+      }
+    }
   }
 
   /// The runs the engine's `apply` writes when it applies `ops` to this value over a post-state of `post_len` bytes:
@@ -1569,7 +1887,7 @@ impl Value {
   fn release_tree(
     chunks: &mut Chunks,
     blocks: &mut Blocks,
-    (tree, seq, version): (usize, u64, usize),
+    (tree, seq, version): (usize, u64, TreeVersionHandle),
     extra_chunks: Vec<usize>,
   ) {
     chunks.release_tree_version(version);
@@ -1658,7 +1976,7 @@ impl Value {
     ops: &[Op],
     next: &[u8],
   ) -> Option<Vec<Kept>> {
-    let pending = Value::walk(&self.concrete(chunks), self.len, ops, next.len())?;
+    let pending = Value::walk(&self.concrete(chunks)?, self.len, ops, next.len())?;
     let mut out = 0usize;
     let mut kept = Vec::new();
     for run in pending {
@@ -2316,8 +2634,9 @@ fn apply_places_change(
     .tree_places_bytes
     .saturating_sub(places_before)
     .saturating_add(places_after);
-  if made.is_ok() {
+  if let Ok(ref made_parts) = made {
     path_tree.next_seq = seq.saturating_add(1);
+    path_tree.latest_runs = path_tree.latest_runs.saturating_add(made_parts.len());
     let count = path_tree.live_seqs.entry(seq).or_default();
     *count = count.saturating_add(1);
   } else {
@@ -2396,6 +2715,26 @@ fn tree_step(
   })
 }
 
+/// Whether `values` holds every reference to `old_anchor` and has reached [`promote_min_values`]
+/// values sharing that anchor (derived break-even where `PathTree` pays for itself over
+/// `Repr::Pieces`, keeping short histories on `Repr::Pieces` identically to staged commits).
+fn anchor_ready_for_promotion(
+  values: &[&mut Value],
+  old_anchor: usize,
+  anchor_refs: usize,
+) -> bool {
+  let refs_in_values: usize = values
+    .iter()
+    .flat_map(|v| v.pieces_slice().iter())
+    .filter(|p| p.chunk == old_anchor)
+    .count();
+  let touching_values = values
+    .iter()
+    .filter(|v| v.pieces_slice().iter().any(|p| p.chunk == old_anchor))
+    .count();
+  refs_in_values == anchor_refs && touching_values >= promote_min_values()
+}
+
 /// Validates that `values` holds all references to its latest anchor and can transition to a `PathTree`.
 fn promotion_anchor(
   values: &[&mut Value],
@@ -2426,12 +2765,27 @@ fn promotion_anchor(
     return None;
   }
   let _ = ops_to_parts(ops, before, after)?;
-  let refs_in_values: usize = values
-    .iter()
-    .flat_map(|v| v.pieces_slice().iter())
-    .filter(|p| p.chunk == old_anchor)
-    .count();
-  (refs_in_values == anchor_refs).then_some((old_anchor, old_len))
+  anchor_ready_for_promotion(values, old_anchor, anchor_refs).then_some((old_anchor, old_len))
+}
+
+/// Compacts an earlier value to one owned chunk when its `PieceTrees` representation would cost
+/// more than its whole bytes (matching `reanchor`'s compaction rule, bounding promotion cost).
+fn compact_earlier_for_promotion(
+  value: &mut Value,
+  chunks: &mut Chunks,
+  blocks: &mut Blocks,
+) -> bool {
+  let tree_cost = value.pieces_slice().len().saturating_mul(TREE_NODE_BYTES);
+  if tree_cost <= value.len {
+    return false;
+  }
+  let Some(bytes) = value.materialize(chunks, blocks) else {
+    return false;
+  };
+  let whole = Value::owned(chunks, bytes);
+  let old = std::mem::replace(value, whole);
+  old.release(chunks, blocks);
+  true
 }
 
 /// Converts one flattened `Repr::Pieces` value referencing `old_anchor` into a `Repr::Tree` at `seq = 0`.
@@ -2489,6 +2843,25 @@ fn convert_value_to_tree(
   true
 }
 
+/// Promotes one value during `promote_and_step`: skips values unrelated to `old_anchor`, compacts
+/// non-latest values whose tree nodes would outweigh their bytes, and converts the rest to `Repr::Tree`.
+fn promote_one_value(
+  value: &mut Value,
+  chunks: &mut Chunks,
+  blocks: &mut Blocks,
+  (tree, old_anchor): (usize, usize),
+  is_latest: bool,
+) -> bool {
+  let touches = is_latest || value.pieces_slice().iter().any(|p| p.chunk == old_anchor);
+  if !touches {
+    return false;
+  }
+  if !is_latest && compact_earlier_for_promotion(value, chunks, blocks) {
+    return false;
+  }
+  convert_value_to_tree(value, chunks, blocks, (tree, old_anchor))
+}
+
 /// One-time transition of a path from `Repr::Pieces` (initial block + any prior layered overwrites)
 /// to a [`PathTree`], followed immediately by [`tree_step`] on the offset-shifting change. Zero bytes
 /// of the file are copied during promotion: anchor runs become `IDENTITIES` and prior layer chunks
@@ -2513,12 +2886,12 @@ fn promote_and_step(
     places,
     next_seq: 1,
     live_seqs: std::collections::BTreeMap::new(),
+    latest_runs: 1,
   });
   let mut promoted_count = 0usize;
   let last_idx = values.len().saturating_sub(1);
   for (idx, value) in values.iter_mut().enumerate() {
-    let touches = idx == last_idx || value.pieces_slice().iter().any(|p| p.chunk == old_anchor);
-    if touches && convert_value_to_tree(value, chunks, blocks, (tree, old_anchor)) {
+    if promote_one_value(value, chunks, blocks, (tree, old_anchor), idx == last_idx) {
       promoted_count = promoted_count.saturating_add(1);
     }
   }
@@ -2878,9 +3251,8 @@ fn flatten(values: &mut [&mut Value], chunks: &mut Chunks, blocks: &mut Blocks) 
     if matches!(value.repr, Repr::Tree { .. }) {
       continue;
     }
-    let concrete = match value.concrete(chunks) {
-      std::borrow::Cow::Borrowed(_) => continue,
-      std::borrow::Cow::Owned(pieces) => pieces,
+    let Some(std::borrow::Cow::Owned(concrete)) = value.concrete(chunks) else {
+      continue;
     };
     let own = value.own;
     let mut rebuilt = Value::rebuilt(chunks, concrete);
@@ -3651,5 +4023,74 @@ mod tests {
       );
     }
     release_all(&mut chunks, &mut files, values);
+  }
+
+  /// CLAUDE.md §3 (generational handles). Do: allocate a `TreeVersionHandle`, release it so its
+  /// slot enters `free_tree_versions` with a bumped generation, then allocate a new version that
+  /// reuses the same slot. Expect: the stale handle returns `None` from `tree_version` and
+  /// `rebuild_tree_version`, `Value::concrete`/`materialize` return `None` rather than silent empty
+  /// bytes, and stale `retain_tree_version`/`release_tree_version` leave the live occupant intact.
+  #[test]
+  fn stale_tree_version_handle_returns_none_and_never_aliases_reused_slot() {
+    let mut chunks = Chunks::default();
+    let files = Files::default();
+    let v1 = chunks
+      .piece_trees
+      .of_runs(&[Run {
+        source: IDENTITIES,
+        at: 0,
+        len: 8,
+      }])
+      .unwrap();
+    let stale = chunks.alloc_tree_version(v1);
+    assert!(chunks.tree_version(stale).is_some());
+    chunks.release_tree_version(stale);
+    assert!(chunks.tree_version(stale).is_none());
+    let v2 = chunks
+      .piece_trees
+      .of_runs(&[Run {
+        source: IDENTITIES,
+        at: 0,
+        len: 16,
+      }])
+      .unwrap();
+    let fresh = chunks.alloc_tree_version(v2);
+    assert_eq!(fresh.slot, stale.slot, "slot must be reused");
+    assert_ne!(
+      fresh.generation, stale.generation,
+      "generation must advance on slot reuse"
+    );
+    assert!(chunks.tree_version(stale).is_none());
+    assert!(chunks.rebuild_tree_version(stale, &[]).is_none());
+    assert!(chunks.tree_version(fresh).is_some());
+    let live_before = chunks.piece_trees.live();
+    chunks.retain_tree_version(stale);
+    chunks.release_tree_version(stale);
+    assert_eq!(chunks.piece_trees.live(), live_before);
+    assert!(chunks.tree_version(fresh).is_some());
+    let (places, _) = BytePlaces::first(16);
+    let anchor = chunks.add(vec![0u8; 16]);
+    chunks.retain(anchor);
+    let tree = chunks.alloc_path_tree(PathTree {
+      anchor,
+      places,
+      next_seq: 1,
+      live_seqs: std::collections::BTreeMap::new(),
+      latest_runs: 1,
+    });
+    let stale_value = Value {
+      repr: Repr::Tree {
+        tree,
+        seq: 0,
+        version: stale,
+        extra_chunks: Vec::new(),
+      },
+      len: 8,
+      own: None,
+    };
+    assert!(stale_value.concrete(&chunks).is_none());
+    assert!(stale_value.materialize(&chunks, files.blocks()).is_none());
+    chunks.release_tree_version(fresh);
+    assert_eq!(chunks.piece_trees.live(), 0);
   }
 }

@@ -29606,6 +29606,15 @@ interleaved head-to-head stock results recorded in `BENCHMARKS.md`.
   - Single-host 10,000-socket simultaneous loopback blasts on macOS encounter host kernel `kern.ipc.somaxconn=128` SYN
     queue drops (`ETIMEDOUT`) and loopback mbuf exhaustion (`ENOBUFS`); slates survives with 0 crashes/restarts and
     bounded RSS (`246.6 MiB` peak on `git-http N=10,000`).
+- **Upstream `origin/main` (`e1501bb1bf`, through `A-937`) merge integration & review remediation (2026-11-28):**
+  - Closed all blind merge-review findings on `merge/origin-main`: restored single-step `A-937` `StepCopy` slicing in
+    `slates-hg` `getbundle::streamed_payload` (reusing `Streamed::scratch` and keeping `finish_streamed_phaseroots` room
+    deferral), derived the `A-818 piece 2b` `PathTree` promotion crossover from struct sizes (`promote_min_values()`) with
+    generational `TreeVersionHandle`, `Option`-propagating `Value::concrete`, and `Chunks::superseded_bytes` covering
+    `Repr::Pieces`/`promote_and_step`/`Repr::Tree` across all mixed serial/staged schedules, replaced `EntryMap`'s
+    slice-with-`?` lookups with a total fixed-size `Box<[HashMap; 256]>` (`ContentStore::identities` documented unordered),
+    refreshed `(pack, end)` on `Resident` window reuse in `vcs_store::upload::brought_one`, deleted dead
+    `packed::raw_crc_resume`, and tightened `ServerJudge::df_recheck_budget()` to `requests_in_flight_per_shard` (`A-942`).
 
 ### 2026-11-26: Git wire-protocol hardening (`object-info`, edge-kind validation, D/F parity, hidden-ref redaction, O(1) cooperative atomic pacing) — CLOSED (A-942)
 Live adversarial probing against stock Git 2.56.1 over HTTP and SSH closed pack edge-kind validation against existing

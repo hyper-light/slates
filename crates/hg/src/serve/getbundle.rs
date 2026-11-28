@@ -561,26 +561,26 @@ pub fn getbundle(
 }
 
 /// A `stream2` bundle2 clone's streaming state inside [`Answering`]: the revlog streamer, optional
-/// `phaseroots` payload for non-publishing repositories, and a reusable staging buffer so payload
-/// steps emit window-sized bundle2 chunks instead of one chunk per revlog revision.
+/// `phaseroots` payload for non-publishing repositories, and a reusable staging buffer so each
+/// turn emits one `StepCopy`-budgeted payload slice without per-turn `Vec` allocation.
 #[derive(Debug)]
 struct Streamed {
   /// A stream clone's files ([`crate::render::Streaming`] framed as a `stream2` part's payload), while they are sent.
   streaming: crate::render::Streaming,
   /// A stream clone's `phaseroots`, sent after its revlogs where the repository is not publishing.
   phaseroots: Option<Vec<u8>>,
-  /// Reusable chunk staging buffer so [`streamed_payload`] batches up to one content window per
-  /// bundle2 payload chunk instead of allocating a `Vec` and 4-byte chunk header per revlog revision.
+  /// Reusable chunk staging buffer so [`streamed_payload`] emits one `StepCopy`-budgeted slice per
+  /// turn as one bundle2 payload chunk without allocating a fresh `Vec` each turn.
   scratch: Vec<u8>,
 }
 
 /// A `getbundle`'s answer made a slice at a time (A-745; §4.17.1 "A fetch's answer"): what [`getbundle`] writes whole,
 /// cut into steps its owner advances, each lent the served view anew and charged to the room it is given. A step writes
 /// the stream's head and the changegroup or `stream2` part's header, or one unit of the changegroup (a revision, a
-/// group's end) or a window-batched slice of a `stream2` payload as one payload chunk, or the parts after it and the
-/// stream's end. What the answer holds across steps is the parts after the changegroup (made when it begins: bookmarks,
-/// `listkeys`, markers, phase heads), the missing changesets as ranges ([`pull::Ranges`]) and its place in the
-/// changegroup ([`Walk`]); never a revision's text past its step.
+/// group's end) or one `StepCopy`-budgeted slice of a `stream2` payload as one payload chunk, or the parts after it and
+/// the stream's end. What the answer holds across steps is the parts after the changegroup (made when it begins:
+/// bookmarks, `listkeys`, markers, phase heads), the missing changesets as ranges ([`pull::Ranges`]) and its place in
+/// the changegroup ([`Walk`]); never a revision's text past its step.
 #[derive(Debug)]
 pub struct Answering {
   /// The stream's head and the changegroup part's header, until the first step writes them; a stream clone's
@@ -749,9 +749,9 @@ impl Answering {
 }
 
 /// A stream clone's step (7.2's `addpartbundlestream2`, version `v2`): while its files are counted, advances up to a
-/// window's worth of rows a step without writing; then writes the stream's head and `stream2` part header; then batches
-/// up to a content window of file entries into one payload chunk a step; then writes `phaseroots` and the part's end.
-/// Whether it has more to write. A store that keeps no row of a revision the stream must send is refused before
+/// window's worth of rows a step without writing; then writes the stream's head and `stream2` part header; then emits
+/// one `StepCopy`-budgeted slice of file entries into one payload chunk a turn; then writes `phaseroots` and the part's
+/// end. Whether it has more to write. A store that keeps no row of a revision the stream must send is refused before
 /// anything is written (7.2 serves no stream of a store it cannot read; `stream_out` answers `1`).
 fn streamed_step(
   stream: &mut Streamed,
@@ -787,7 +787,7 @@ fn streamed_head(
       .streaming
       .step(index, content, room, &mut nothing)
       .map_err(super::stream::revlog_refused)?;
-    if stream.streaming.wants().is_some() {
+    if stream.streaming.paused() {
       return Ok(false);
     }
     budget = budget.saturating_sub(1);
@@ -816,8 +816,9 @@ fn streamed_head(
   }
 }
 
-/// Batches up to one content window of `stream2` payload bytes into `stream.scratch`, appends `phaseroots` once
-/// revlogs finish, and emits one bundle2 payload chunk (plus the closing zero-length chunk when done).
+/// Advances the `stream2` payload by one `StepCopy`-budgeted slice into `stream.scratch`, appends
+/// `phaseroots` once revlogs finish, and emits one bundle2 payload chunk (plus the closing
+/// zero-length chunk when done).
 fn streamed_payload(
   stream: &mut Streamed,
   (index, content): (&crate::index::HgIndex, &slates_vcs::ContentStore),
@@ -825,27 +826,10 @@ fn streamed_payload(
   out: &mut Vec<u8>,
 ) -> Result<bool, Refusal> {
   stream.scratch.clear();
-  let target = content.window().max(1);
-  let mut more = true;
-  while stream.scratch.len() < target {
-    let before = stream.scratch.len();
-    match stream
-      .streaming
-      .step(index, content, room, &mut stream.scratch)
-    {
-      Ok(next) => {
-        more = next;
-        if !more || stream.streaming.paused() {
-          break;
-        }
-      }
-      Err(crate::render::Refused::Past(_)) if before > 0 => {
-        stream.scratch.truncate(before);
-        break;
-      }
-      Err(refused) => return Err(super::stream::revlog_refused(refused)),
-    }
-  }
+  let mut more = stream
+    .streaming
+    .step(index, content, room, &mut stream.scratch)
+    .map_err(super::stream::revlog_refused)?;
   if !more {
     more = finish_streamed_phaseroots(stream, room)?;
   }
@@ -3062,3 +3046,225 @@ impl<'m> MarkerIndex<'m> {
 #[cfg(test)]
 #[path = "getbundle_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod stream_slice_tests {
+  use super::{Answering, Asked, Given};
+  use crate::index::{HgIndex, Log, NewChangeset, ToSize};
+  use crate::render::{StepCopy, StoredPlace, StoredRevision, Want};
+  use crate::revlog_chunk::{self, Pass};
+  use crate::serve::indexed::{Indexed, State};
+  use crate::{Admission, NULL_NODE, Node, node};
+  use slates_vcs::{ContentId, ContentStore};
+  use std::collections::BTreeMap;
+
+  /// Builds a 32-revision sized changelog fixture for `stream2` slicing tests.
+  fn sized_fixture() -> (
+    ContentStore,
+    HgIndex,
+    BTreeMap<Node, StoredRevision>,
+    BTreeMap<[u8; 32], Vec<u8>>,
+    Vec<u32>,
+    Node,
+  ) {
+    let mut store = ContentStore::new(8 * 1024 * 1024, 16 * 1024).unwrap();
+    let mut index = HgIndex::new();
+    let mut rows = BTreeMap::new();
+    let mut chunks = BTreeMap::new();
+    let mut lengths = Vec::new();
+    let mut parent = NULL_NODE;
+    for revision in 0..32u32 {
+      let text = format!(
+        "{}\nreviewer\n{revision} 0\n\nreview revision {revision}\n",
+        "0".repeat(40)
+      )
+      .into_bytes();
+      let id = store.put_object(&text).unwrap();
+      let hash = node::compute(&parent, &NULL_NODE, &text).unwrap();
+      index
+        .append_changesets(
+          &mut store,
+          &[NewChangeset {
+            node: hash,
+            p1: parent,
+            p2: NULL_NODE,
+            flags: 0,
+            len: super::to_u64(text.len()),
+            text: id,
+            manifest: NULL_NODE,
+            closed: false,
+            branch: b"default",
+          }],
+        )
+        .unwrap();
+      let mut chunk = Vec::new();
+      revlog_chunk::chunk(&text, Pass::Send, &mut chunk).unwrap();
+      let len = super::to_u64(chunk.len());
+      let payload = ContentId::of(&chunk).0;
+      rows.insert(
+        hash,
+        StoredRevision {
+          text: id.0,
+          base: None,
+          place: StoredPlace {
+            payload,
+            offset: 0,
+            len,
+            chunk: true,
+          },
+        },
+      );
+      chunks.insert(payload, chunk);
+      lengths.push(u32::try_from(len).unwrap());
+      parent = hash;
+    }
+    index
+      .keep_sized(
+        &mut store,
+        Log::Changelog,
+        ToSize {
+          from: 0,
+          lengths: &lengths,
+          streamable: true,
+        },
+      )
+      .unwrap();
+    (store, index, rows, chunks, lengths, parent)
+  }
+
+  /// Feeds any store want on `answer` from `rows` / `chunks`.
+  fn feed_want(
+    answer: &mut Answering,
+    rows: &BTreeMap<Node, StoredRevision>,
+    chunks: &BTreeMap<[u8; 32], Vec<u8>>,
+  ) {
+    match answer.wants().cloned() {
+      Some(Want::Rows { logs }) => answer.give(Given::Rows(
+        logs
+          .iter()
+          .map(|(_, nodes)| nodes.iter().map(|n| rows.get(n).copied()).collect())
+          .collect(),
+      )),
+      Some(Want::Chunks { places }) => answer.give(Given::Chunks(
+        places.iter().map(|p| chunks[&p.payload].clone()).collect(),
+      )),
+      Some(Want::Texts { .. }) => panic!("unexpected whole-text read"),
+      None => {}
+    }
+  }
+
+  /// A-937 (`StepCopy` per-turn slicing for `stream2`). Do: stream 32 sized revisions through
+  /// `Answering::step` with `StepCopy::unlearned(256, 64)`. Expect: every public turn moves at
+  /// most `256` stored chunk bytes and runs at most `1` data render step, total bytes match every
+  /// revision's chunk length, and multiple turns emit the stream.
+  #[test]
+  fn stream2_payload_respects_step_copy_budget_per_turn() {
+    let (store, index, rows, chunks, lengths, _) = sized_fixture();
+    let budget = 256u64;
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let room = || Admission::new(8 * 1024 * 1024);
+    let view = Indexed::new(
+      &index,
+      &store,
+      state,
+      (StepCopy::unlearned(budget, 64), &mut room()),
+    )
+    .unwrap();
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Abookmarks%0Astream%3Dv2%0A",
+      cg: Some(b"0"),
+      stream: Some(b"1"),
+      ..Default::default()
+    };
+    let mut answer = Answering::begin(&view, &asked, &mut room()).unwrap();
+    let mut wire = Vec::new();
+    let mut per_turn = Vec::new();
+    let mut render_steps = Vec::new();
+    for _ in 0..2000 {
+      feed_want(&mut answer, &rows, &chunks);
+      let _ = revlog_chunk::take_counts();
+      let more = answer.step(&view, &mut room(), &mut wire).unwrap();
+      let moved = revlog_chunk::take_counts().kept.stored_bytes;
+      let data_steps = answer.take_stream_tally().unwrap_or_default().data.steps;
+      if moved > 0 {
+        assert!(
+          moved <= budget,
+          "turn moved {moved} stored chunk bytes past StepCopy budget {budget}"
+        );
+        assert!(
+          data_steps <= 1,
+          "turn ran {data_steps} data render steps, expected <= 1"
+        );
+        per_turn.push(moved);
+        render_steps.push(data_steps);
+      }
+      if !more {
+        let total: u64 = lengths.iter().copied().map(u64::from).sum();
+        assert_eq!(per_turn.iter().sum::<u64>(), total);
+        assert!(per_turn.len() > 1, "expected multi-turn slicing");
+        assert!(wire.starts_with(b"HG20"));
+        return;
+      }
+    }
+    panic!("stream did not complete");
+  }
+
+  /// Room deferral of `phaseroots` at the end of a `stream2` turn. Do: stream a non-publishing
+  /// repository with a draft root using a per-turn `Admission` just large enough for one chunk
+  /// slice (or `phaseroots` alone), not both together. Expect: the stream completes across turns
+  /// without refusal and carries the `phaseroots` entry.
+  #[test]
+  fn stream2_defers_phaseroots_when_turn_room_is_exhausted() {
+    let (store, index, rows, chunks, _, tip) = sized_fixture();
+    let roots = [crate::phases::PhaseHead {
+      phase: crate::phases::Phase::Draft,
+      node: tip,
+    }];
+    let state = State {
+      roots: &roots,
+      bookmarks: &[],
+      publishing: false,
+      markers: &[],
+    };
+    let mut init_room = Admission::new(8 * 1024 * 1024);
+    let view = Indexed::new(
+      &index,
+      &store,
+      state,
+      (StepCopy::unlearned(256, 64), &mut init_room),
+    )
+    .unwrap();
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Abookmarks%0Astream%3Dv2%0A",
+      cg: Some(b"0"),
+      stream: Some(b"1"),
+      ..Default::default()
+    };
+    let mut answer = Answering::begin(&view, &asked, &mut init_room).unwrap();
+    let mut wire = Vec::new();
+    let mut finished = false;
+    for _ in 0..2000 {
+      feed_want(&mut answer, &rows, &chunks);
+      // Enough for one step's header/chunk OR `phaseroots` alone, tight enough to trigger deferral
+      // when the final chunk shares a turn with `phaseroots`.
+      let mut tight = Admission::new(1024);
+      if !answer.step(&view, &mut tight, &mut wire).unwrap() {
+        finished = true;
+        break;
+      }
+    }
+    assert!(finished, "stream did not finish");
+    assert!(wire.starts_with(b"HG20"));
+    assert!(
+      wire
+        .windows(b"phaseroots".len())
+        .any(|w| w == b"phaseroots"),
+      "deferred phaseroots entry missing from stream2 payload"
+    );
+  }
+}

@@ -103,19 +103,20 @@ impl BuildHasher for ContentIdBuildHasher {
 /// allocation spike.
 const ENTRY_SHARDS: usize = 1 << u8::BITS;
 
-/// Radix-sharded O(1) map from [`ContentId`] to [`Held`].
+/// Radix-sharded O(1) map from [`ContentId`] to [`Held`] across `1 << u8::BITS` shards.
+/// Fixed array length makes a missing shard unrepresentable.
 #[derive(Debug)]
 struct EntryMap {
-  shards: Box<[HashMap<ContentId, Held, ContentIdBuildHasher>]>,
+  shards: Box<[HashMap<ContentId, Held, ContentIdBuildHasher>; ENTRY_SHARDS]>,
   len: usize,
 }
 
 impl EntryMap {
   /// An empty map with [`ENTRY_SHARDS`] empty sub-tables.
   fn new() -> Self {
-    let shards: Box<[HashMap<ContentId, Held, ContentIdBuildHasher>]> = (0..ENTRY_SHARDS)
-      .map(|_| HashMap::with_hasher(ContentIdBuildHasher))
-      .collect();
+    let shards = Box::new(std::array::from_fn(|_| {
+      HashMap::with_hasher(ContentIdBuildHasher)
+    }));
     Self { shards, len: 0 }
   }
 
@@ -125,34 +126,52 @@ impl EntryMap {
     identity.0.last().copied().map_or(0, usize::from)
   }
 
+  /// Total shard borrow for any `u8` shard index (`0..ENTRY_SHARDS`) without indexing.
+  #[inline]
+  fn shard(&self, identity: &ContentId) -> &HashMap<ContentId, Held, ContentIdBuildHasher> {
+    let idx = Self::shard_index(identity);
+    let [first, rest @ ..] = &*self.shards;
+    idx
+      .checked_sub(1)
+      .and_then(|sub| rest.get(sub))
+      .unwrap_or(first)
+  }
+
+  /// Total mutable shard borrow for any `u8` shard index (`0..ENTRY_SHARDS`) without indexing.
+  #[inline]
+  fn shard_mut(
+    &mut self,
+    identity: &ContentId,
+  ) -> &mut HashMap<ContentId, Held, ContentIdBuildHasher> {
+    let idx = Self::shard_index(identity);
+    let [first, rest @ ..] = &mut *self.shards;
+    idx
+      .checked_sub(1)
+      .and_then(|sub| rest.get_mut(sub))
+      .unwrap_or(first)
+  }
+
   /// Whether `identity` is held.
   #[inline]
   fn contains_key(&self, identity: &ContentId) -> bool {
-    self
-      .shards
-      .get(Self::shard_index(identity))
-      .is_some_and(|shard| shard.contains_key(identity))
+    self.shard(identity).contains_key(identity)
   }
 
   /// Borrows the entry held under `identity`.
   #[inline]
   fn get(&self, identity: &ContentId) -> Option<&Held> {
-    self.shards.get(Self::shard_index(identity))?.get(identity)
+    self.shard(identity).get(identity)
   }
 
   /// Mutably borrows the entry held under `identity`.
   #[inline]
   fn get_mut(&mut self, identity: &ContentId) -> Option<&mut Held> {
-    self
-      .shards
-      .get_mut(Self::shard_index(identity))?
-      .get_mut(identity)
+    self.shard_mut(identity).get_mut(identity)
   }
 
   /// Inserts `held` under `identity`, returning any replaced entry.
   fn insert(&mut self, identity: ContentId, held: Held) -> Option<Held> {
-    let shard = self.shards.get_mut(Self::shard_index(&identity))?;
-    let previous = shard.insert(identity, held);
+    let previous = self.shard_mut(&identity).insert(identity, held);
     if previous.is_none() {
       self.len = self.len.saturating_add(1);
     }
@@ -161,8 +180,7 @@ impl EntryMap {
 
   /// Removes and returns the entry held under `identity`.
   fn remove(&mut self, identity: &ContentId) -> Option<Held> {
-    let shard = self.shards.get_mut(Self::shard_index(identity))?;
-    let removed = shard.remove(identity);
+    let removed = self.shard_mut(identity).remove(identity);
     if removed.is_some() {
       self.len = self.len.saturating_sub(1);
     }
@@ -2908,7 +2926,7 @@ impl ContentStore {
     self.entries.is_empty()
   }
 
-  /// Every content's identity, in order.
+  /// Every content's identity, in no set order.
   pub fn identities(&self) -> impl Iterator<Item = &ContentId> + '_ {
     self.entries.keys()
   }

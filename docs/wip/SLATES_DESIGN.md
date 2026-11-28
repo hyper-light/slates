@@ -67264,7 +67264,15 @@ Applied in the same change to:
   `Blocks::bytes_mut_unique`, lazy `Slot::digest`, `history::overlay_inplace`); `PathDeltas`/`OverwriteIndex`,
   `emitted_matches_head`, deferred `carried_increment`, Fast/Merge `Outbox` split; compact `Ptrie` (`u32 Slot`, 24B inline
   `CompactLabel`/`CompactChildren`), consolidated `Engine::path_versions`, and A-818 piece 2b `PieceTrees`+`BytePlaces`
-  wired into `history::Chunks`/`Value` alongside O(1) layered overwrites.
+  wired into `history::Chunks`/`Value` alongside O(1) layered overwrites. On the `origin/main` (`e1501bb1bf`, through
+  `A-937`) integration (2026-11-28), `A-818 piece 2b` was hardened with an R3-derived promotion crossover
+  (`promote_min_values()` from `BytePlaces` + `PieceTrees` overhead vs `2 * PIECE_BYTES`, keeping short histories on
+  `Repr::Pieces` identically to staged commits), generational `TreeVersionHandle` (`slot`, `generation`) on
+  `Chunks::tree_versions`, `Option`-propagating `Value::concrete`, and `Chunks::superseded_bytes` upper-bounding
+  `Repr::Pieces`, `promote_and_step`, and `Repr::Tree` (`BytePlaces` + AVL `PieceTrees` growth); Wave 8C's
+  overlapping-overwrite corruption in `history.rs` was closed; `slates-vcs` `ContentStore::entries` adopted a 256-way
+  radix-sharded `EntryMap` (`Box<[HashMap; 256]>` with total non-indexing shard accessors; `identities()` unordered),
+  dropping 1,600-file `push_heap` churn to `8,973 B/edit` (beating `origin/main`'s `10,284 B/edit`).
 - **VFS, IPC & large-submit slicing (Wave 9 `e03254380`):** persistent `LeafCursor` for monotonic inode installs, single-pass
   `trie::remove`, O(1) room checks, single-descent `DirNode::place`, zero-alloc `DirIter`, stack-buffered `path_of`,
   single-read/stream-hash/zero-copy-inline base copy-up; `DaemonEnd::has_pending` + reusable `ShardState::serve_scratch`;
@@ -67274,8 +67282,13 @@ Applied in the same change to:
   `IndexMeta` + lazy `FirstBase` + batched `Stage::Counting` in `slates-hg` stream, single-lookup `append_revisions_at` in
   `slates-hg` push; `slates-svn` 32-bit `NodeRevisionId(u32)`, inline-first `CompactEntries<T>`, and 88B `Row` with flat
   `texts`/`prop_lists`/`copy_sources` side tables (2.48× lower live index heap); zero-fill-free `decompress_vec` inflate in
-  `slates-git` while preserving exact `LongerThanSize`-before-`Inflate` refusal precedence.
-- **Applied in the same change to:** `crates/{rt,mem,anchor,store,merge,vfs,ipc,server,git,hg,svn,client}/`, BENCHMARKS, GAPS.
+  `slates-git` while preserving exact `LongerThanSize`-before-`Inflate` refusal precedence. On the `origin/main`
+  (`e1501bb1bf`) integration (2026-11-28): `slates-hg` added cached `Gathering::at_log_number`, inline `TableIter`, and
+  Round-0 warmup separation in `GatherProbe::learn` (`5,625 ns` vs `6,674 ns` bound), while preserving `A-937`
+  single-step `StepCopy` slicing per turn in `getbundle::streamed_payload` over reusable `Streamed::scratch` with
+  `finish_streamed_phaseroots` room deferral; `slates-server` `vcs_store::upload::brought_one` refreshes `(pack, end)` on
+  deduplicated `Resident` window reuse; orphaned `raw_crc_resume` was removed in `slates-git` in favor of `RawCrc::hash`.
+- **Applied in the same change to:** `crates/{rt,mem,anchor,store,merge,vfs,ipc,server,git,hg,svn,vcs,client}/`, BENCHMARKS, GAPS.
 
 ### A-940 — Multi-shard Git/Hg full push verification, runtime I/O harvest precision, and end-to-end 1 GiB single-changeset submit/checkpoint/landing slicing (2026-11-25; §4.3, §4.15, §4.16, §4.17)
 
@@ -67345,6 +67358,6 @@ Applied in the same change to:
 - **Decided.**
   1. Validate pack edge kinds (`commit->tree`, `commit->parent`, `tree` mode/kind, `tag` target type) against both incoming and existing repository objects, key `away()` progress tokens by `(pack, offset)`, and log typed pack refusals (`crates/git/src/receive/{checking,connect,works}.rs`, `crates/server/src/git_push/{mod,intake,words}.rs`).
   2. Advertise `object-info=size type` and answer `size`, `type`, and bare queries (emitting `<oid> ` for missing/unreachable OIDs and hiding objects reachable only from hidden refs) matching stock Git 2.56.1 byte-for-byte on SHA-1 and SHA-256 (`crates/git/src/{upload,v2/object_info}.rs`).
-  3. Enforce stock Git 2.56.1 atomic/non-atomic D/F semantics and porcelain reasons, redact hidden-ref names in D/F diagnostics, and pace atomic D/F checks cooperatively (`1` ref check per poll via `AtomicPhase` + `DfCreatePlan`), waiting on `Judge::ready_to_append()` before checking a monotonic O(1) `namespace_revision()` (`StateLog::Names` + `GitStore::store_rev`) with cooperative recheck passes bounded by `Judge::df_recheck_budget()` (derived from `vcs_connections_per_shard` in `ServerJudge`, default `1` for stateless test judges) (`crates/git/src/receive/mod.rs`, `crates/server/src/{git_push,vcs_store}.rs`).
+  3. Enforce stock Git 2.56.1 atomic/non-atomic D/F semantics and porcelain reasons, redact hidden-ref names in D/F diagnostics, and pace atomic D/F checks cooperatively (`1` ref check per poll via `AtomicPhase` + `DfCreatePlan`), waiting on `Judge::ready_to_append()` before checking a monotonic O(1) `namespace_revision()` (`StateLog::Names` + `GitStore::store_rev`) with cooperative recheck passes bounded by `Judge::df_recheck_budget()` (derived from `DaemonConfig::requests_in_flight_per_shard` in `ServerJudge`, default `1` for stateless test judges) (`crates/git/src/receive/mod.rs`, `crates/server/src/{config,git_push,vcs_store}.rs`).
 - **Evidence.** Verified across `slates-git --lib` (`639/639`), `slates-server --lib` Git suites, `cargo clippy --all-targets -- -D warnings`, `cargo xtask check`, LLDB single-step pacing (`max_per_step: 1, steps_above_one: 0`), and two independent blind live Git 2.56.1 post-fix reviews (`CLEAR`, 0 blocking findings across HTTP & SSH, SHA-1 & SHA-256, 144/144 racing atomic D/F pairs, and 8x100 concurrent `--atomic` bursts). A pre-existing intermittent concurrent-push race on shared `Repository::waiting` (`crates/server/src/git_push.rs`) surfaced during review and is tracked for dedicated follow-up remediation.
-- **Applied in the same change to:** `crates/git/src/{receive/{checking,connect,mod,session,works,tests/{append,checks,works}},store/{graph,views},tests/object_info_visibility,upload/{advertise,mod,tests/{advertise,fetch,refused}},v2/{object_info,tests/object_info}}.rs`, `crates/server/src/{git_push,git_push/{hooks,intake,tests,words},vcs_http/git/receive,vcs_store}.rs`, GAPS.
+- **Applied in the same change to:** `crates/git/src/{receive/{checking,connect,mod,session,works,tests/{append,checks,works}},store/{graph,views},tests/object_info_visibility,upload/{advertise,mod,tests/{advertise,fetch,refused}},v2/{object_info,tests/object_info}}.rs`, `crates/server/src/{config,git_push,git_push/{hooks,intake,tests,words},vcs_http/git/receive,vcs_store}.rs`, GAPS.

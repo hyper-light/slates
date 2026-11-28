@@ -369,6 +369,8 @@ async fn brought_one(
   .flatten();
   let (window, start, len, away) = held?;
   if let Some(existing) = resident.iter_mut().find(|held| held.window == window) {
+    existing.pack = waited.pack;
+    existing.end = start.saturating_add(len);
     if pinned.is_some() {
       existing.pinned = pinned;
     }

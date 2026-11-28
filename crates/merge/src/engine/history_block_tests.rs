@@ -546,7 +546,16 @@ fn apply_alternating_step(green: &mut Green, step: u64, prev: &[u8]) -> (u64, Ve
   let mut inc = increment(0, version - 1, "f", &[(kind, at, 64)], &payload);
   inc.id[..8].copy_from_slice(&version.to_le_bytes());
   let before_walked = green.history_reanchored_values();
+  let before_charge = green.retention_charge();
+  let reserved = green
+    .history_reservation(&inc)
+    .saturating_add(green.changes_reservation(&inc));
   assert_eq!(green.submit(&inc), Outcome::Accepted { version });
+  let growth = green.retention_charge().saturating_sub(before_charge);
+  assert!(
+    growth <= reserved,
+    "step {step} (version {version}, {kind:?}): growth {growth} > reserved {reserved}"
+  );
   let walked = green.history_reanchored_values() - before_walked;
   let mut next = prev.to_vec();
   let pos = usize::try_from(at).unwrap();
@@ -600,4 +609,227 @@ fn alternating_overwrites_and_inserts_walk_one_value_and_balance_through_folds()
   balanced(&green);
   assert_versions_match(&green, &versions, std::iter::once(head));
   assert_eq!(green.history_owned_bytes(), 0);
+}
+
+/// Builds a single-op increment on `"note"` with unique version-keyed identity.
+fn note_edit(head: u64, kind: OpKind, pos: usize, payload: &[u8], width: usize) -> Increment {
+  let mut doc = OpsDoc::default();
+  let path = doc.paths.intern("note");
+  if head == 0 {
+    doc.ops.push(Op {
+      kind: OpKind::Create,
+      flags: 0,
+      path,
+      at: 0,
+      len: 0,
+      src: u64::MAX,
+    });
+  }
+  doc.ops.push(Op {
+    kind,
+    flags: 0,
+    path,
+    at: u64::try_from(pos).unwrap(),
+    len: u64::try_from(width).unwrap(),
+    src: if kind == OpKind::Delete { u64::MAX } else { 0 },
+  });
+  let mut id = [0u8; 32];
+  id[..8].copy_from_slice(&(head + 1).to_le_bytes());
+  Increment {
+    base: head,
+    id,
+    doc,
+    post_state: payload.to_vec(),
+    evidence: Vec::new(),
+    named: Default::default(),
+  }
+}
+
+/// Runs one staged attempt (`abandon` or publish) on `green`, asserting published charge invariance.
+fn run_staged(green: &mut Green, inc: &Increment, expected: &[Vec<u8>], abandon: bool) {
+  use super::{Judgment, StagingStep};
+  let before = green.retention_charge();
+  let Judgment::Accepted(held) = green.judge(inc) else {
+    panic!("expected accepted verdict");
+  };
+  let mut progress = green.begin_staging(held);
+  let mut finished = false;
+  for _ in 0..500 {
+    let status = green.staging_step(&mut progress, &mut || true);
+    assert_eq!(green.retention_charge(), before);
+    assert_note_versions(green, expected);
+    if matches!(status, StagingStep::Staged) {
+      finished = true;
+      break;
+    }
+    assert!(matches!(status, StagingStep::More));
+  }
+  assert!(finished, "staging did not finish");
+  if abandon {
+    green.abandon_staging(progress);
+    assert_eq!(green.retention_charge(), before);
+  } else {
+    assert_eq!(green.publish(progress).map(|v| v.0), Some(inc.base + 1));
+  }
+}
+
+/// A-818 piece 2b / R3 promotion crossover. Do: on a 1-version 256-byte file, apply a 3-byte
+/// middle insert via both serial `submit` and staged `begin_staging`/`publish`. Expect: serial
+/// stays on `Repr::Pieces` (below the derived `PathTree` break-even), retention growth stays
+/// within `history_reservation + changes_reservation`, serial and staged growth match identically,
+/// and both versions read back byte-exact with balanced accounting.
+#[test]
+fn short_history_insert_stays_within_reservation_and_matches_staged() {
+  let initial_bytes: Vec<u8> = (0..=255u8).collect();
+  let initial = note_edit(0, OpKind::Insert, 0, &initial_bytes, initial_bytes.len());
+  let edit = note_edit(1, OpKind::Insert, 37, b"BBB", 3);
+  let mut serial = Green::new();
+  let mut staged = Green::new();
+  for green in [&mut serial, &mut staged] {
+    assert_eq!(green.submit(&initial), Outcome::Accepted { version: 1 });
+  }
+  let before = serial.retention_charge();
+  let reserved = serial
+    .history_reservation(&edit)
+    .saturating_add(serial.changes_reservation(&edit));
+  assert_eq!(serial.submit(&edit), Outcome::Accepted { version: 2 });
+  let serial_growth = serial.retention_charge().saturating_sub(before);
+  assert!(
+    serial_growth <= reserved,
+    "serial growth {serial_growth} exceeded reservation {reserved}"
+  );
+  run_staged(&mut staged, &edit, &[initial_bytes.clone()], false);
+  let staged_growth = staged.retention_charge().saturating_sub(before);
+  assert_eq!(
+    staged_growth, serial_growth,
+    "short history serial ({serial_growth}) and staged ({staged_growth}) growth must match"
+  );
+  balanced(&serial);
+  balanced(&staged);
+  let mut expected = initial_bytes.clone();
+  expected.splice(37..37, *b"BBB");
+  for (version, bytes) in [(1, &initial_bytes), (2, &expected)] {
+    assert_eq!(
+      &*serial
+        .content_at("note", version)
+        .unwrap()
+        .into_bytes()
+        .unwrap(),
+      bytes.as_slice()
+    );
+    assert_eq!(
+      &*staged
+        .content_at("note", version)
+        .unwrap()
+        .into_bytes()
+        .unwrap(),
+      bytes.as_slice()
+    );
+  }
+}
+
+/// Deterministic `(kind, pos, width, payload)` edit for step `step` over `previous`.
+fn mixed_step_spec(step: usize, previous: &[u8]) -> (OpKind, usize, usize, Vec<u8>) {
+  if step == 0 {
+    return (OpKind::Insert, 0, 256, (0..=255u8).collect());
+  }
+  let pos = (37 * step) % (previous.len() - 4);
+  match step % 3 {
+    1 => (
+      OpKind::Insert,
+      pos,
+      3,
+      vec![65 + u8::try_from(step).unwrap(); 3],
+    ),
+    2 => (
+      OpKind::Overwrite,
+      pos,
+      2,
+      vec![u8::try_from(step).unwrap(); 2],
+    ),
+    _ => (OpKind::Delete, pos, 1, Vec::new()),
+  }
+}
+
+/// Applies `(kind, pos, width, payload)` to `previous` to form the expected reference bytes.
+fn apply_note_model(
+  previous: &[u8],
+  kind: OpKind,
+  pos: usize,
+  width: usize,
+  payload: &[u8],
+) -> Vec<u8> {
+  let mut next = previous.to_vec();
+  match kind {
+    OpKind::Insert => {
+      next.splice(pos..pos, payload.iter().copied());
+    }
+    OpKind::Delete => {
+      next.drain(pos..pos + width);
+    }
+    OpKind::Overwrite => next[pos..pos + width].copy_from_slice(payload),
+    _ => unreachable!(),
+  }
+  next
+}
+
+/// Verifies every version `1..=expected.len()` of `"note"` matches `expected` byte-for-byte.
+fn assert_note_versions(green: &Green, expected: &[Vec<u8>]) {
+  for (idx, bytes) in expected.iter().enumerate() {
+    let actual = green
+      .content_at("note", u64::try_from(idx + 1).unwrap())
+      .unwrap()
+      .into_bytes()
+      .unwrap();
+    assert_eq!(&*actual, bytes.as_slice());
+  }
+}
+
+/// Runs one 32-step mixed serial/staged schedule and checks `staging_bound`, balance, and readback.
+fn run_mixed_schedule(schedule: &str) {
+  let mut expected: Vec<Vec<u8>> = Vec::new();
+  let mut green = Green::new();
+  for step in 0..32usize {
+    let previous = expected.last().map_or(&[][..], Vec::as_slice);
+    let (kind, pos, width, payload) = mixed_step_spec(step, previous);
+    let inc = note_edit(green.head(), kind, pos, &payload, width);
+    let before = green.retention_charge();
+    let reserved = green.staging_bound(&inc);
+    if schedule.as_bytes()[step % schedule.len()] == b'p' {
+      run_staged(&mut green, &inc, &expected, true);
+      run_staged(&mut green, &inc, &expected, false);
+    } else {
+      assert_eq!(
+        green.submit(&inc),
+        Outcome::Accepted {
+          version: u64::try_from(step + 1).unwrap(),
+        }
+      );
+    }
+    let next = apply_note_model(previous, kind, pos, width, &payload);
+    expected.push(next);
+    balanced(&green);
+    let growth = u64::try_from(green.retention_charge().saturating_sub(before)).unwrap();
+    assert!(
+      growth <= reserved,
+      "schedule {schedule} step {step} ({kind:?}): growth {growth} > staging_bound {reserved}"
+    );
+    assert_note_versions(&green, &expected);
+  }
+}
+
+/// A-818 piece 2b reservation upper bound across mixed serial/staged schedules. Do: run all 10
+/// serial/staged interleaving schedules (`spsp`, `sssppp`, `sspp`, `sspsp`, `ssppp`, `sps`, `sssp`,
+/// `pssp`, `ps`, `p`) across 32 steps mixing inserts, overwrites, and deletes (crossing
+/// `promote_min_values()` into `Repr::Tree` and back through staged commits). Expect: every step
+/// stays within `staging_bound`, stays balanced against `history_bytes_recounted`, and reads every
+/// historical version byte-exact.
+#[test]
+fn mixed_serial_and_staged_schedules_stay_within_staging_bound() {
+  const SCHEDULES: [&str; 10] = [
+    "spsp", "sssppp", "sspp", "sspsp", "ssppp", "sps", "sssp", "pssp", "ps", "p",
+  ];
+  for schedule in SCHEDULES {
+    run_mixed_schedule(schedule);
+  }
 }

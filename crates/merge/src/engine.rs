@@ -10306,13 +10306,12 @@ impl Green {
   }
 
   /// The most the history gains when a change of `ops` content ops supersedes `path`'s latest content value (A-728 part
-  /// 4, the honest charge; A-793, the re-anchor), whatever the ops: the value's piece list, no longer current; at most
-  /// its own block, the current file's, which the history keeps whole (a whole replace, or a holder beyond the map and
-  /// the history keeps it) or cut to what the change removed; and the pieces the re-anchor may add to every value the
-  /// path's history holds, two for each gap the ops leave in the kept runs (`ops` and a trailing truncate's), each value
-  /// a new one at most. A path with no history, or holding a copy's value (A-586), is recorded whole at its change
-  /// (`seed_content`): its file's block and one piece, all of it kept, and that value is re-anchored too. A path with no
-  /// file and no value gains nothing.
+  /// 4, the honest charge; A-793, the re-anchor; A-818 piece 2b, persistent piece trees), across all three paths
+  /// (`Repr::Pieces`, `promote_and_step`, and `Repr::Tree` / `tree_step`): the superseded value's list and at most its
+  /// own block (whole or cut), plus whichever of piece-list splits/flattening, `PathTree` promotion, or `BytePlaces` +
+  /// AVL `PieceTrees` growth applies ([`crate::history::Chunks::superseded_bytes`]). A path with no history, or holding
+  /// a copy's value (A-586), is recorded whole at its change (`seed_content`): its file's block and one piece, all of
+  /// it kept, and that value is re-anchored too. A path with no file and no value gains nothing.
   fn superseded_bytes(&self, path: &str, ops: usize) -> usize {
     let split = |values: usize| {
       values
@@ -10338,14 +10337,7 @@ impl Green {
           crate::history::Value::whole_cost(bytes.len()).saturating_add(split(1))
         });
     };
-    let Some(latest) = history.last().and_then(|(_, value)| value.as_ref()) else {
-      return 0;
-    };
-    let values = history.iter().filter(|(_, value)| value.is_some()).count();
-    latest
-      .list_bytes()
-      .saturating_add(latest.len())
-      .saturating_add(split(values))
+    self.chunks.superseded_bytes(history, ops)
   }
 
   /// What the green charges as retention (AUD-16): the content and IPC histories' bytes and the

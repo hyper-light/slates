@@ -415,6 +415,9 @@ pub struct DaemonConfig {
   /// Derived: clients per shard, the admission limit (AC-2.6): what the client share of the
   /// reserve holds in regions.
   pub clients_per_shard: usize,
+  /// Derived: requests in flight per shard (`admission_limit` from Little's law,
+  /// `rt.request_rate × rt.service_p99_ns`).
+  pub requests_in_flight_per_shard: usize,
   /// Derived: the direct maps' copies one shard may hold at once, handed or being filled (§4.6, A-171):
   /// [`direct_maps_per_shard`] over the process's descriptor and mapping limits. A client's share is this, and the
   /// shard's fill budget, over the clients the shard serves, those holding its copies, and the one asking (A-188).
@@ -1354,6 +1357,7 @@ impl DaemonConfig {
       region,
       lock_capacity_bytes: lock_capacity.get(),
       clients_per_shard: clients.get(),
+      requests_in_flight_per_shard: admission.get(),
       direct_maps_per_shard: direct_maps.get(),
       landings_awaiting_per_shard: landings_awaiting.get(),
       reserve_per_shard: reserve.get(),

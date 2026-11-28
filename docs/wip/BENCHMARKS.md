@@ -20388,3 +20388,26 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
   check` (all 6 gates; `unsafe-budget.toml` unchanged), `slates-rt` (86/86 + 5/5 pacing), `slates-git receive::` (52/52),
   `slates-hg --lib` (443/443), `slates-land --test oracle` (33/33), `slates-merge` sliced oracles (2/2), `slates-server`
   checkpoint tests (15/15).
+
+---
+
+## Upstream Merge Integration Measurements (`origin/main@e1501bb1bf`, A-939; 2026-11-28)
+
+**Hardware & environment:** Apple M5 Max (`Mac17,6`), 18 cores, 128 GiB RAM, macOS arm64, Rust 1.98.1, Homebrew `hg 7.2.4`.
+
+- **1,600-file Hg push heap churn (`ContentStore::entries` 256-way radix-sharded `EntryMap`):**
+  ```sh
+  cargo test --offline --locked -p slates-hg --test push_heap a_pushs_churn_per_changeset_is_its_file_alone -- --nocapture
+  ```
+  - **Before (`HashMap` single table, resize cliff at 1,792 entries):** `16,632 B/edit` (failed `< 16,384 B/edit` gate).
+  - **Measured-and-rejected (`later_bases` `BTreeMap` reuse):** `16,952 B/edit` (`+320 B/edit`, reverted).
+  - **Upstream `origin/main@e1501bb1bf`:** `10,284 B/edit`.
+  - **After (`EntryMap` 256-way radix shard on `identity.0[31]`):** **`8,973 B/edit`** (`-12.7%` vs `origin/main`, 6/6
+    `push_heap` green).
+- **Fresh-shard Hg stream gathering step latency (`Gathering::at_log_number` + inline `TableIter` + `GatherProbe::learn` Round-0 separation):**
+  ```sh
+  cargo test --offline --locked -p slates-hg --lib a_shards_first_gathering_steps_are_held_to_their_slice_at_the_probes_first_cost -- --nocapture
+  ```
+  - **Before:** 1-row gathering step p50 **`16,834 ns`** (exceeded slice + probed row bound).
+  - **After:** 1-row gathering step p50 **`5,625 ns`** (`<= 6,674 ns` slice + probed row bound, `2.99×` faster, `-1,050 ns`
+    probe warmup bias removed).

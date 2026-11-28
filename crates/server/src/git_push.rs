@@ -3116,7 +3116,7 @@ impl Judge for ServerJudge<'_> {
   }
 
   fn df_recheck_budget(&self) -> usize {
-    self.state.config.vcs_connections_per_shard().get()
+    self.state.config.requests_in_flight_per_shard.max(1)
   }
 }
 
