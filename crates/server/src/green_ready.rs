@@ -614,22 +614,17 @@ async fn materialize_bringing_back(
 }
 
 /// `ask`'s texts, `answered` by the node's changeset store, brought back into repository `repository`'s content store
-/// (`hg_push::text_brought_back`), each counted [`MATERIALIZE_TEXTS_ASKED`] and the ask [`MATERIALIZE_TEXT_ASKS`]; none
-/// where the store answered no text, or one would not come back.
+/// (`hg_push::files_brought_back`), each counted [`MATERIALIZE_TEXTS_ASKED`] and the ask [`MATERIALIZE_TEXT_ASKS`];
+/// none where the store answered no text, or one would not come back.
 fn texts_brought(
   state: &mut ShardState,
   repository: RepositoryId,
   ask: slates_hg::push::held::FilesAsk,
   answered: bool,
 ) -> Option<()> {
-  let given = answered
-    .then(|| ask.taken())
-    .filter(|given| !given.is_empty())?;
+  let brought = crate::repository::hg_push::files_brought_back(state, repository, (ask, answered))?;
   state.count(MATERIALIZE_TEXT_ASKS, 1);
-  for text in given {
-    crate::repository::hg_push::text_brought_back(state, (repository, None), text)?;
-    state.count(MATERIALIZE_TEXTS_ASKED, 1);
-  }
+  state.count(MATERIALIZE_TEXTS_ASKED, brought);
   Some(())
 }
 

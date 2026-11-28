@@ -47,6 +47,13 @@ pub(crate) const VERSIONS_WAITED: &str = "merge.replica_build.versions_waited";
 /// Counter: replica builds that could not run (no repository held here, its store refused past the shard's room, or
 /// the owed push's build refused). Format: a counter name.
 pub(crate) const REFUSED: &str = "merge.replica_build.refused";
+/// Counter: an ask of the node's changeset store a Mercurial line's replica build made, its texts a batch of the line's
+/// let-go file revisions (`slates_hg::push::held::FilesAsk`; goal 93, main 01a20182's ruling of 2026-11-28 04:44, the
+/// owner's owed build's sibling). Format: a counter name.
+pub(crate) const TEXT_ASKS: &str = "merge.replica_build.text_asks";
+/// Counter: a file revision's text a Mercurial line's replica build read back from the node's changeset store. Format:
+/// a counter name.
+pub(crate) const TEXTS_READ: &str = "merge.replica_build.texts_read";
 
 /// The shard's replica builds under way, by green (one field of `ShardState`).
 #[derive(Default)]
@@ -109,9 +116,10 @@ enum Turned {
   More,
   /// A read met a let-go window: brought back before the next turn.
   Waiting(slates_git::store::packed::Waited),
-  /// A Mercurial line's build met a file revision whose text was let go: asked of the node's changeset store and brought
-  /// back before the next turn, as its owner's build brings one back (A-929).
-  Asked(slates_hg::push::held::TextAsk, RepositoryId),
+  /// A Mercurial line's build met a file revision whose text was let go: it and the line's other let-go revisions a batch
+  /// holds asked of the node's changeset store and brought back before the next turn, as its owner's build brings them
+  /// back (A-929; `slates_hg::push::tree::Layout::waited_batch`).
+  Asked(slates_hg::push::held::FilesAsk, RepositoryId),
   /// Made, or refused: the build is over.
   Done,
 }
@@ -226,8 +234,11 @@ async fn drive(green: ObjectId) {
       Some(Turned::Asked(mut ask, repository)) => {
         let answered = crate::vcs_store::hg_view::answer_store_wants(&mut ask, repository).await;
         let brought_back = crate::state::with_state_counted(|state| {
-          let given = ask.taken().filter(|_| answered)?;
-          crate::repository::hg_push::text_brought_back(state, (repository, None), given)
+          let brought =
+            crate::repository::hg_push::files_brought_back(state, repository, (ask, answered))?;
+          state.count(TEXT_ASKS, 1);
+          state.count(TEXTS_READ, brought);
+          Some(())
         })
         .flatten();
         if brought_back.is_none() {
@@ -400,11 +411,16 @@ fn turn(state: &mut ShardState, green: ObjectId) -> Turned {
     );
     turned
   });
-  let asked = match (&advanced, &layout) {
+  let asked = match (&advanced, layout.as_mut()) {
     (Some(None), Some(layout)) => {
       let most = state.store.admittable();
-      layout
-        .waited(&building, most)
+      let batch = crate::vcs_store::hg_view::text_bytes_a_step(state);
+      state
+        .vcs_stores
+        .mercurial_ref(repository)
+        .and_then(|(content, store)| {
+          layout.waited_batch(&building, (&store.index, content), (batch, most))
+        })
         .map(|ask| Turned::Asked(ask, repository))
     }
     _ => None,

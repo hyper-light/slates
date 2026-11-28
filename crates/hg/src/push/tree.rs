@@ -547,17 +547,6 @@ impl Layout {
     self.roots = trees.roots;
   }
 
-  /// The ask of the node's changeset store for the file revision `building`'s last turn waited for
-  /// ([`push::Building::waiting`]), its text within `most` bytes, as [`WorkBuild::ask_waited`] asks a push's: none where
-  /// it waited for nothing these trees name.
-  pub fn waited(&self, building: &push::Building, most: u64) -> Option<super::held::TextAsk> {
-    let node = building
-      .waiting()
-      .and_then(|id| Node::try_from(id.as_bytes()).ok())?;
-    let path = self.paths.get(&node).cloned()?;
-    Some(super::held::TextAsk::new(path, node, most))
-  }
-
   /// The ask of the node's changeset store for the file revision `building`'s last turn waited for and the others these
   /// trees name whose bytes were let go, as many as `batch` bytes of texts hold (the first whatever its length), every
   /// row in one want and every text in one, the texts within `most` bytes together ([`super::held::FilesAsk`]; goal 93,

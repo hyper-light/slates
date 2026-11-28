@@ -5419,8 +5419,13 @@
 > `t_goal93_an_owed_lines_let_go_texts_are_asked_a_batch_an_ask`: 201 texts in 1 ask and 6 store asks (2 of them the
 > layout's changeset and manifest), from 201 asks and 406 store asks. Owed: main's next hg round reads whether
 > `materialize_wait_ns_most` is still the largest. Not taken (main's ruling of 03:47): beginning the owed build at the
-> landing, which A-647 leaves to the first reach. A sibling, not taken: a holder's replica build asks the same texts one
-> at a time (`replica_build`, `Layout::waited`).
+> landing, which A-647 leaves to the first reach. Its sibling, taken in the same item (main's ruling of 04:44): a
+> holder's replica build asked the same texts one at a time; it now asks through the same batch (`replica_build`,
+> counted `merge.replica_build.text_asks`), and the one-text `Layout::waited` is gone. Held by
+> `t_goal93_a_holders_replica_asks_its_let_go_texts_a_batch_an_ask`: 201 texts in 1 ask, from 201 asks and 406 store
+> asks. Named, not taken (main's to rule): a push's own work build (`WorkBuild::ask_waited`) and the intake's delta
+> bases still ask a text an ask; a work may read only part of its line, so a batch of every let-go revision could bring
+> back texts it never reads.
 > OPEN, on the index's run merge: an index of many unmerged runs makes every restart costly. On the tests' 4 KiB layout
 > (55 runs, each one table holding a slice of every log) at a 94,797-byte step, 999 index steps and 31,888 reads for
 > 1,200 revisions: a restart opens about 32 tables, about 4.2 KB each, more than a step, so a step moves one row. The

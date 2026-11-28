@@ -2345,6 +2345,26 @@ pub(crate) fn text_brought_back(
   Some(())
 }
 
+/// `ask`'s texts, `answered` by the node's changeset store, brought back into repository `repository`'s content store
+/// ([`text_brought_back`]): how many; none where the store answered no text, or one would not come back. The one
+/// bring-back of a batch of a line's let-go texts (`slates_hg::push::held::FilesAsk`; goal 93, main 01a20182's rulings
+/// of 2026-11-28 03:47 and 04:44), an owner's owed build's and a holder's replica build's alike.
+pub(crate) fn files_brought_back(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  (ask, answered): (slates_hg::push::held::FilesAsk, bool),
+) -> Option<u64> {
+  let given = answered
+    .then(|| ask.taken())
+    .filter(|given| !given.is_empty())?;
+  let mut brought = 0_u64;
+  for text in given {
+    text_brought_back(state, (repository, None), text)?;
+    brought = brought.saturating_add(1);
+  }
+  Some(brought)
+}
+
 /// Counter: a file revision's text brought back whole from the node's changeset store by its (path, node), its windows
 /// let go once its segment landed (goal 93 item 2b(b): a home reading a landed revision). Format: a counter name in the
 /// status report.
