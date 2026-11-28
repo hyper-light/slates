@@ -2662,17 +2662,17 @@ impl Resolved {
 /// into at that path.
 /// A held verdict being committed a slice at a time ([`Green::begin_committing`]): the run that commits it, its
 /// increment's post-state and named runs, and what its verdict resolved it to.
-pub struct Committing {
-  run: Applying,
+pub(crate) struct CommitWork {
+  run: Run,
   post_state: Vec<u8>,
   runs: crate::named::RunTable,
   applied: Vec<crate::chain_entry::Applied>,
 }
 
-impl core::fmt::Debug for Committing {
+impl core::fmt::Debug for CommitWork {
   fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     formatter
-      .debug_struct("Committing")
+      .debug_struct("CommitWork")
       .field("run", &self.run)
       .finish()
   }
@@ -2682,7 +2682,7 @@ impl core::fmt::Debug for Committing {
 /// entry is answered with at once, nothing begun.
 pub enum Begun {
   /// Begun: taken on by [`Green::apply_step`] until it ends.
-  Applying(Box<Applying>),
+  Applying(Box<Staging>),
   /// Answered at once: the version the green owing a push stands for, an accepted increment's, or the head.
   Answered(u64),
 }
@@ -2716,7 +2716,7 @@ pub enum CommitStep {
 
 /// A recorded version being applied a slice at a time ([`Green::begin_applying`]; its contract is there): the places of
 /// its entry's copies, the effects made so far and the next to make, then its commit under way.
-pub struct Applying {
+pub(crate) struct Run {
   id: [u8; 32],
   copies: Vec<usize>,
   effects: Vec<Effect>,
@@ -3008,10 +3008,10 @@ impl ChangedPaths {
   }
 }
 
-impl core::fmt::Debug for Applying {
+impl core::fmt::Debug for Run {
   fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     formatter
-      .debug_struct("Applying")
+      .debug_struct("Run")
       .field("made", &self.effects.len())
       .field("at", &self.at)
       .field("committing", &self.commit.is_some())
@@ -5314,7 +5314,11 @@ impl Green {
       stage_marks,
       ..
     } = self;
-    let repoints = stage_marks.as_mut().map(|marks| &mut marks.repoints);
+    // Every commit is a stage (A-752 part 3c Unit A): outside one, the file's value is named whole, nothing re-anchored.
+    let Some(marks) = stage_marks.as_mut() else {
+      return self.named_value(path);
+    };
+    let repoints = &mut marks.repoints;
     let block = content.block_of(path);
     let mut holders = crate::history::HistoryHolders {
       chunks,
@@ -7947,29 +7951,11 @@ impl Green {
     copied
   }
 
-  /// Commits a verdict judged at the head: the version after it, and what the chain records of it.
-  fn commit_held(&mut self, judged: Judged) -> (u64, Vec<crate::chain_entry::Applied>) {
-    let mut committing = self.begin_committing(judged);
-    loop {
-      // Its reads checked by its judge ([`Green::judge`]), its commit meets nothing unlent.
-      if let CommitStep::Committed(version, applied) =
-        self.committing_step(&mut committing, &mut || false)
-      {
-        return (version, applied);
-      }
-    }
-  }
-
-  /// Begins committing `judged`, a verdict held at this green's head, a slice at a time ([`Green::committing_step`]):
-  /// what [`Green::commit_held`] is, run to its end (A-920 piece 1; A-917's run). Its files a run makes whole found first
-  /// where [`Green::make_step`] has not found them, then each mapped file made, then the commit's effects, removals and
-  /// files a unit each. Its reads are checked between, a slice at a time, where its judge did not check them
-  /// ([`Green::judge_named_reads_later`]).
-  ///
-  /// **Contract.** As [`Green::begin_applying`]'s: between its begin and its end nothing reads the green or changes it.
-  /// An import batch's scratch member keeps it (read by nothing until the batch lands, its landing turn held); a run
-  /// dropped midway leaves the member part committed, and the batch, abandoned, discards it.
-  pub fn begin_committing(&self, judged: Judged) -> Committing {
+  /// The work of committing `judged`, a verdict held at this green's head, as a stage takes it on
+  /// ([`Green::begin_committing`]): its files a run makes whole found first where [`Green::make_step`] has not found
+  /// them, then each mapped file made, then the commit's effects, removals and files a unit each. Its reads are checked
+  /// between, a slice at a time, where its judge did not check them ([`Green::judge_named_reads_later`]).
+  pub(crate) fn commit_work(&self, judged: Judged) -> CommitWork {
     let Judged {
       id,
       effects,
@@ -7995,8 +7981,8 @@ impl Green {
       },
       _ => Prep::sole(crate::named::Post::of(&post_state, &read, &runs)),
     };
-    Committing {
-      run: Applying {
+    CommitWork {
+      run: Run {
         id,
         copies: Vec::new(),
         at: effects.len(),
@@ -8010,32 +7996,6 @@ impl Green {
       runs,
       applied,
     }
-  }
-
-  /// Takes `committing` on a unit at a time, at least one, until `spent`: whether it goes on, waits for texts to be
-  /// lent (its reads checked here, [`Green::judge_named_reads_later`]), or ended, its version and what it applied.
-  pub fn committing_step(
-    &mut self,
-    committing: &mut Committing,
-    spent: &mut dyn FnMut() -> bool,
-  ) -> CommitStep {
-    let Committing {
-      run,
-      post_state,
-      runs,
-      applied,
-    } = committing;
-    let Some(commit) = run.commit.as_mut() else {
-      return match self.prepare_step(run, (post_state, runs), spent) {
-        ApplyStep::Lend(unlent) => CommitStep::Lend(unlent),
-        _ => CommitStep::More,
-      };
-    };
-    if !self.commit_step(commit, spent) {
-      return CommitStep::More;
-    }
-    let version = self.publish_run(commit, run.id);
-    CommitStep::Committed(version, core::mem::take(applied))
   }
 
   /// The files whose bytes are exactly one named run's, each with that run (A-760). Those whose run makes no other file
@@ -8087,8 +8047,12 @@ impl Green {
         match self.apply_step(&mut run, inc, applied, &mut || false) {
           ApplyStep::More => {}
           ApplyStep::Done(version) | ApplyStep::Answered(version) => return version,
-          // No owner here to lend them: nothing commits, the head answered (its owner applies again once it has).
-          ApplyStep::Lend(_) => return self.head(),
+          // No owner here to lend them: nothing commits, its stage given up, the head answered (its owner applies again
+          // once it has).
+          ApplyStep::Lend(_) => {
+            self.abandon_staging(*run);
+            return self.head();
+          }
         }
       },
     }
@@ -8099,10 +8063,9 @@ impl Green {
   /// entry kept in order, its version answered), an increment accepted already (its version), or one naming a run not
   /// read yet (the head, nothing committed).
   ///
-  /// **Contract.** Between its begin and its end ([`ApplyStep::Done`]) no reader may read the green and nothing else may
-  /// change it: its histories hold the version's values before its head names the version. An import's batch (no
-  /// session served while it imports) and a recovery's replay (not served until rebuilt) keep it. A run dropped before
-  /// its end leaves the green part applied: its owner makes it again from its chain, which holds the version.
+  /// **Contract.** The run is a stage (A-752 part 3c Unit A): a reader between its steps reads the green as published,
+  /// and nothing else may change the green until its end ([`ApplyStep::Done`]), its publish. A run its caller drops
+  /// before its end is given up first ([`Green::abandon_staging`]), the green as it was.
   pub fn begin_applying(
     &mut self,
     inc: &mut Increment,
@@ -8154,7 +8117,7 @@ impl Green {
       .filter(|(_, effect)| matches!(effect, crate::chain_entry::Applied::CopyTree { .. }))
       .map(|(place, _)| place)
       .collect();
-    Begun::Applying(Box::new(Applying {
+    let run = Run {
       id: inc.id,
       copies,
       effects: Vec::with_capacity(applied.len()),
@@ -8163,16 +8126,18 @@ impl Green {
       read: crate::named::Read::default(),
       check_reads: true,
       commit: None,
-    }))
+    };
+    Begun::Applying(Box::new(
+      self.begin_stage(staging::Work::Apply(Box::new(run))),
+    ))
   }
 
-  /// Takes `run` on a unit of its work at a time, at least one, until `spent` says the caller's slice is spent: an effect
-  /// of the entry made, or one of its commit's ([`Green::commit_step`]); its version once it ends, or the head where a text it reads is held by name alone with no bytes lent
-  /// it (A-760 (b) 4d: nothing committed, its owner lends the objects [`Green::recorded_unlent`] names and applies the
-  /// entry again). `inc` and `applied` are the ones it began with.
-  pub fn apply_step(
+  /// A unit of a recorded version's apply, at least one, until `spent`: an effect of the entry made, or one of its
+  /// commit's ([`Green::commit_step`]); [`ApplyStep::Done`] once its commit ended, its publish left to the stage
+  /// ([`Green::apply_step`]).
+  pub(crate) fn apply_unit(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     inc: &mut Increment,
     applied: &[crate::chain_entry::Applied],
     spent: &mut dyn FnMut() -> bool,
@@ -8181,8 +8146,7 @@ impl Green {
       return self.apply_effects_step(run, inc, applied, spent);
     };
     if self.commit_step(commit, spent) {
-      let version = self.publish_run(commit, run.id);
-      ApplyStep::Done(version)
+      ApplyStep::Done(commit.version)
     } else {
       ApplyStep::More
     }
@@ -8193,7 +8157,7 @@ impl Green {
   /// its commit begun.
   fn apply_effects_step(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     inc: &mut Increment,
     applied: &[crate::chain_entry::Applied],
     spent: &mut dyn FnMut() -> bool,
@@ -8239,7 +8203,7 @@ impl Green {
   /// for, [`ApplyStep::Lend`]), then each mapped file made; then the commit begun ([`Green::beginning_some`]).
   fn prepare_step(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     (post_state, runs): (&[u8], &crate::named::RunTable),
     spent: &mut dyn FnMut() -> bool,
   ) -> ApplyStep {
@@ -8267,7 +8231,7 @@ impl Green {
   /// [`Prep::Places`]: the runs' places found, a run a unit, until `spent`: the step where it is spent, none where the
   /// phase ended ([`Green::prepare_step`]).
   fn places_some(
-    run: &mut Applying,
+    run: &mut Run,
     (post_state, runs): (&[u8], &crate::named::RunTable),
     spent: &mut dyn FnMut() -> bool,
   ) -> Option<ApplyStep> {
@@ -8296,7 +8260,7 @@ impl Green {
   /// found, until `spent`: the step where it is spent, none where the phase ended.
   fn sole_some(
     &self,
-    run: &mut Applying,
+    run: &mut Run,
     runs: &crate::named::RunTable,
     spent: &mut dyn FnMut() -> bool,
   ) -> Option<ApplyStep> {
@@ -8333,7 +8297,7 @@ impl Green {
 
   /// [`Prep::Alone`]: the files whose run makes no other kept, a file a unit, until `spent`: the step where it is spent,
   /// none where the phase ended (to its reads' check, or to the mapped files where its judge checked them).
-  fn alone_some(run: &mut Applying, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
+  fn alone_some(run: &mut Run, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
     let Prep::Alone {
       names,
       sole,
@@ -8372,7 +8336,7 @@ impl Green {
 
   /// [`Prep::Reads`]: each effect's read of a text held by name alone checked, until `spent`: the step where it is spent,
   /// the texts to lend where its slice met one unlent (the slice undone), none where the phase ended.
-  fn reads_some(&self, run: &mut Applying, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
+  fn reads_some(&self, run: &mut Run, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
     let Prep::Reads { names, wholes, at } = &mut run.prep else {
       return Some(ApplyStep::More);
     };
@@ -8416,7 +8380,7 @@ impl Green {
   /// moved into their files and the commit begun ([`Green::beginning_some`]).
   fn mapped_some(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     (post_state, runs): (&[u8], &crate::named::RunTable),
     spent: &mut dyn FnMut() -> bool,
   ) -> ApplyStep {
@@ -8442,7 +8406,7 @@ impl Green {
 
   /// [`Prep::Moving`]: the whole runs' buffers moved into their files, a run a unit, until `spent`; once every one is,
   /// the commit's beginning begun ([`Green::beginning_some`]).
-  fn moving_some(run: &mut Applying, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
+  fn moving_some(run: &mut Run, spent: &mut dyn FnMut() -> bool) -> Option<ApplyStep> {
     let Prep::Moving { names, wholes, at } = &mut run.prep else {
       return Some(ApplyStep::More);
     };
@@ -8525,7 +8489,7 @@ impl Green {
   /// in order, the commit run made.
   fn beginning_some(
     &mut self,
-    run: &mut Applying,
+    run: &mut Run,
     (post_state, runs): (&[u8], &crate::named::RunTable),
     (fresh, spent): (bool, &mut dyn FnMut() -> bool),
   ) -> Option<ApplyStep> {
@@ -9977,9 +9941,13 @@ mod copy_restate_tests;
 mod head_under_tests;
 
 // A held verdict staged a unit a step and published whole (A-752 part 3c).
-mod staging;
+pub(crate) mod staging;
 // Each key's last change, written by a commit aside and moved in at its publish (A-752 part 3c U4).
 mod last_changes;
+/// A judged verdict's commit, a stage ([`Green::begin_committing`]).
+pub use staging::Staging as Committing;
+/// A recorded version's apply, a stage ([`Green::begin_applying`]).
+pub use staging::Staging as Applying;
 pub use staging::{Staging, StagingStep};
 
 #[cfg(test)]

@@ -674,6 +674,12 @@ impl RecordedBatch {
           self.applying = Some(InVersion::Running(step, version, run));
           false
         } else {
+          // Its stage given up, nothing of it left on the green (A-752 part 3c Unit A); the run then to the reaper whole
+          // as every ended version's is.
+          let mut run = run;
+          if let Some(mut engine) = state.greens.get_mut(&self.green) {
+            engine.give_up_staging(&mut run);
+          }
           self.version_ended(state, (step, version, Some(run)), None);
           true
         }
