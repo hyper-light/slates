@@ -3412,14 +3412,8 @@ async fn segment_landed(
     return unlanded();
   };
   let mut costs = vcs_store::TurnCosts::ZERO;
-  // The record a turn's steps at a time, a yield between turns (the slice rule: a whole segment's record in one step
-  // ran 316 ms on the big Studio, r499).
-  loop {
-    match crate::state::with_state(|state| record_turn(state, intake, &mut writer, &mut costs))?? {
-      Ok(true) => slates_rt::futures::yield_now().await,
-      Ok(false) => break,
-      Err(_) => return unlanded(),
-    }
+  if !record_paced(intake, &mut writer, &mut costs).await? {
+    return unlanded();
   }
   let Some(written) = writer.finish() else {
     return unlanded();
@@ -3445,15 +3439,8 @@ async fn segment_landed(
   let Some(Ok(held)) = held else {
     return unlanded();
   };
-  for (_, (identity, len)) in held.sections() {
-    let source = crate::vcs_store::homes::HomeSource::Held(identity, len);
-    let (homed, _) = super::hg_run::homed_for(run, source).await?;
-    if let Err(refused) = homed {
-      crate::state::with_state(|state| held.given_back(state, false))?;
-      return Some(Err(PushOutcome::refused(&abort(
-        unhomed_words(&refused).to_vec(),
-      ))));
-    }
+  if let Err(refused) = sections_homed(run, &held).await? {
+    return Some(Err(refused));
   }
   let ok = held.landed().await.is_ok();
   let kept = crate::state::with_state(|state| {
@@ -3467,6 +3454,43 @@ async fn segment_landed(
     Ok(kept) => segment_let_go(run, segment, kept).await.map(Ok),
     Err(outcome) => Some(Err(outcome)),
   }
+}
+
+/// `writer`'s record of a segment written a turn's steps at a time, a yield between turns (the slice rule: a whole
+/// segment's record in one step ran 316 ms on the big Studio, r499). False where a step was refused; none where the
+/// shard's state went away.
+async fn record_paced(
+  intake: &slates_hg::push::intake::Intake,
+  writer: &mut slates_hg::import::record::Writer,
+  costs: &mut vcs_store::TurnCosts,
+) -> Option<bool> {
+  loop {
+    match crate::state::with_state(|state| record_turn(state, intake, writer, costs))?? {
+      Ok(true) => slates_rt::futures::yield_now().await,
+      Ok(false) => return Some(true),
+      Err(_) => return Some(false),
+    }
+  }
+}
+
+/// Each of `held`'s sections homed in the region at `f + 1` for the push's attempt
+/// ([`hg_run::homed_for`](super::hg_run::homed_for)), in turn. Where one falls short, `held` is given back and the push
+/// refused with the homing's words; none where the shard's state went away.
+async fn sections_homed(
+  run: &mut super::hg_run::Run,
+  held: &super::hg_run::HeldSegment,
+) -> Option<Result<(), PushOutcome>> {
+  for (_, (identity, len)) in held.sections() {
+    let source = crate::vcs_store::homes::HomeSource::Held(identity, len);
+    let (homed, _) = super::hg_run::homed_for(run, source).await?;
+    if let Err(refused) = homed {
+      crate::state::with_state(|state| held.given_back(state, false))?;
+      return Some(Err(PushOutcome::refused(&abort(
+        unhomed_words(&refused).to_vec(),
+      ))));
+    }
+  }
+  Some(Ok(()))
 }
 
 /// Lets go of a landed segment's file texts a slice a borrow, yielding between (`hg_run::let_go_landed_slice`: a copy
