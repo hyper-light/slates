@@ -1567,7 +1567,7 @@ pub(crate) async fn appended_awaited(
     let appended = crate::repository::push::push_sealed(
       state,
       (&owner(), repository),
-      changes,
+      (changes, None),
       EntryParts::default(),
       (&mut *sealed, moves),
     );
@@ -1627,7 +1627,7 @@ pub(crate) async fn push_unsettled_awaited(
     crate::repository::push::push_sealed(
       state,
       (&owner(), repository),
-      changes,
+      (changes, None),
       EntryParts::default(),
       (&mut sealed, &moves),
     )
