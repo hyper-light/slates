@@ -505,3 +505,113 @@ const R593_DIRS: [&str; 2] = ["trunk/contrib/emacs", "trunk/contrib/persistent-h
 const R593_FILES: [&str; 3] = ["README", "git-blame.el", "git.el"];
 /// Shape: the revision's other removals beside them (r593 removed 62 paths in all).
 const R593_OTHERS: usize = 54;
+
+/// What a reader reads of `green` at every version up to its head: each path's bytes and every dimension, the head and
+/// the head's identity (folded, as any reader's read folds it).
+fn read_to_head(green: &mut Green) -> String {
+  let head = green.head();
+  let mut read = format!("head {head} identity {:?}\n", green.head_identity());
+  for version in 0..=head {
+    for path in PATHS {
+      read.push_str(&format!(
+        "{version} {path}: {:?} {:?} {} {:?} {:?} {:?} {:?}\n",
+        green.content_ref_at_bytes(path, version),
+        green.special_at(path, version),
+        green.dir_at(path, version),
+        green.mode_at(path, version),
+        green.symlink_at(path, version),
+        green.hardlink_at(path, version),
+        green.xattr_at(path, "user.k", version),
+      ));
+    }
+  }
+  read
+}
+
+/// Replays `entries` on `replica` whole, every one but the last; then the last's apply begun as a stage
+/// (`Green::begin_applying`) and taken on a unit a step for at most `turns` steps, a reader looking between every two
+/// (its read held to before), then given up where it did not end within its turns, the replica read again: whether it
+/// ended within them.
+fn replayed_and_given_up(
+  replica: &mut Green,
+  entries: &mut [(super::Increment, Vec<crate::chain_entry::Applied>)],
+  turns: u64,
+) -> Result<bool, String> {
+  let Some(((last, applied), before)) = entries.split_last_mut() else {
+    return Ok(true);
+  };
+  for (inc, applied) in before.iter_mut() {
+    let _ = replica.apply_recorded(inc, applied);
+  }
+  let was = read_to_head(replica);
+  let Begun::Applying(mut run) = replica.begin_applying(last, applied) else {
+    return Ok(true);
+  };
+  for _ in 0..turns {
+    match replica.apply_step(&mut run, last, applied, &mut || true) {
+      ApplyStep::More => {}
+      ApplyStep::Done(_) | ApplyStep::Answered(_) => return Ok(true),
+      ApplyStep::Lend(unlent) => return Err(format!("no named text here, yet {unlent:?}")),
+    }
+    let read = read_to_head(replica);
+    if read != was {
+      return Err(format!(
+        "a reader saw the replay's apply after {} steps",
+        run.units()
+      ));
+    }
+  }
+  replica.abandon_staging(*run);
+  if read_to_head(replica) != was {
+    return Err(format!(
+      "a replay's apply given up after {turns} steps left the replica changed"
+    ));
+  }
+  Ok(false)
+}
+
+proptest! {
+  #![proptest_config(slates_test_seeds::unseeded(ProptestConfig::default()))]
+
+  /// A-752 part 3c Unit A (a recorded version's apply is a stage; main 01a20182's rulings of 2026-11-28 05:15 and 07:41,
+  /// recovery's comparison). Do: on a serial green, submit generated works, taking each committed version's recorded
+  /// effects; replay them on a replica, every one but the last whole and the last's apply a unit a step, a reader
+  /// looking between every two steps, then given up after no step, one, two and so on (a fresh replica each time) until
+  /// it ends within its turns; then replay every entry whole on a fresh replica. Expect the reader to read the replica
+  /// as before the apply between its steps and after a refusal, and the whole replay to read as the serial green
+  /// (recovery: a replica made again from its chain is the green its owner made). Red before: the apply wrote the
+  /// replica in place, its head moving at the delta's push mid-run, and a run dropped midway left it part applied.
+  #[test]
+  fn a_replays_apply_is_unseen_until_its_publish_and_recovers_to_the_owners_green(
+    steps in prop::collection::vec(
+      (prop::collection::vec((0usize..5, any::<u8>()), 1..5), any::<u8>()),
+      1..10,
+    ),
+  ) {
+    let mut serial = Green::new();
+    let mut entries = Vec::new();
+    for (id, (changes, mark)) in (0u64..).zip(&steps) {
+      let mut work = Work::default();
+      for (index, how) in changes {
+        work = change(work, PATHS[*index], *how, *mark);
+      }
+      let inc = work.at(serial.head(), id);
+      let (outcome, applied) = serial.submit_resolved(&inc);
+      // An identical work commits a version too, its entry recording no effect.
+      if let (Outcome::Accepted { .. } | Outcome::Identical { .. }, Some(applied)) = (outcome, applied) {
+        entries.push((inc, applied));
+      }
+    }
+    for turns in 0u64.. {
+      let mut replica = Green::new();
+      if replayed_and_given_up(&mut replica, &mut entries.clone(), turns).map_err(TestCaseError::fail)? {
+        break;
+      }
+    }
+    let mut replica = Green::new();
+    for (inc, applied) in &mut entries.clone() {
+      let _ = replica.apply_recorded(inc, applied);
+    }
+    prop_assert_eq!(read_to_head(&mut replica), read_to_head(&mut serial));
+  }
+}

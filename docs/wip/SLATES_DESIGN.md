@@ -16934,8 +16934,13 @@ identity when read.
 > reader pins and one a home holds here stay; a window no store here claims goes at the next division. A reader that
 > reads once holds what it brought back until it has read it: a named read's pin, and a home's read as one task over
 > its object's windows pinned (main's ruling of 2026-11-25: a let-go between a home's bring-back and its read refused
-> it); a git reader reads again after a let-go and brings the window back again. Write paths let go what they brought
-> back at their own ends (w-git's `read_through::BroughtBack`), not through this cache.
+> it). Since 2026-11-28 (main's ruling of 07:38, git/git v2.0.0's clone thrash) a git reader does too: its bring-back
+> pins the window before it is counted here and the reader holds the pin through its next turn
+> (`read_through::Reading`; a fetch's look-ahead until its cursor passes, `Resident`); before, it held nothing, and a
+> let-go between its bring-back and its read sent it back for the window without end (a grant and spare under one
+> window, or another reader warming every other window meanwhile). A window brought back is stamped the store's newest
+> read (`ContentStore::bring_back`), so the coldest-first order takes it last once its pin drops. Write paths let go
+> what they brought back at their own ends (w-git's `read_through::BroughtBack`), not through this cache.
 
 **Giant repositories** (pieces 5, 6). Load never moves ownership (§4.10). The owner keeps the repository's register (its
 refs and the ordered landing, §4.17.1 intake rule 4), its indexes' tails and fences and its hot set; everything else
@@ -58414,9 +58419,9 @@ Applied in the same change to: part e's entry (its "Owed" closed), GAPS (A-247's
     through `history::HistoryHolders` (`Dim::{get_mut_held, insert_held, remove_held, release_fork_held}`): a node a
     fork copies holds every chunk its values name (`Value::hold`, a piece's first reference each), and the last node
     holding entries freed gives their chunks back, so a stage's copies and the published values release each chunk
-    once. A staged commit re-anchors a changed file's history in full (`history::reanchor`'s `layered` false while a
-    stage runs): the layered route repoints the path's shared anchor chunk to the new block and layers it, which every
-    published value naming it would read. That closes U7's gap. Red first: a stage given up after any turn leaves the
+    once. A staged commit re-anchored a changed file's history in full here (`history::reanchor`'s `layered` false while
+    a stage ran): the layered route repoints the path's shared anchor chunk, which the published values name (made
+    stage-safe in Unit A, below). That closes U7's gap. Red first: a stage given up after any turn leaves the
     content history, every value's bytes read through the chunks, the content map's live blocks and nodes and the
     chunk guard as they were (red: a reader saw the stage's content history at unit 8, and a stage given up after 8
     turns left it changed; U7's blocks, 6 against 5, back to the twin's); guards removed, each red: copies holding no
@@ -58440,6 +58445,35 @@ Applied in the same change to: part e's entry (its "Owed" closed), GAPS (A-247's
     8; a stage given up after 8 turns left them changed; the same with the swap a no-op); after each publish the
     serial twin's scalars and the history's running total its recount; the stage's bytes within the bound and, at its
     last step, exactly the serial twin's retention growth by the same work (red with the bytes held at 0).
+  - **Unit A's first piece: the layered re-anchor stage-safe** (main's ruling L2 of 05:16). U8 kept a stage off the
+    layered route (A-803), which repoints the path's anchor chunk to the new block, so the published latest value,
+    reading the anchor whole, would read the stage's bytes. The route's other changes are harmless before the
+    repoint: the overwritten bytes' owned chunk is a new slot, and the new layer, made while the anchor still names
+    the old block, gives a published value at an older epoch the bytes the old block holds. So a stage holds only the
+    repoint to its publish (`history::Repoint`, in `staging::Marks`): `history::apply_repoint` names the new block at
+    the publish, `history::drop_repoint` takes the layer back at a refusal and lets the new block go. No copy and no
+    walk: the layered route's O(log + the bytes overwritten) stands under a stage. Counted: `staged_layered`. Red first
+    (`engine::copy_tests`, both drives): a staged one-byte overwrite driven in one call and spread over turns, a
+    reader between steps in the second, takes the layered route (counted above 0), reads as the serial twin's after
+    the publish, and given up leaves the history's values' bytes and every chunk's holds as before; the generated
+    staged overwrites hold every chunk's holds, as a multiset, to the serial twin's (slots are allocated in each one's
+    order). With the published chunk repointed at once, each red: "a layered stage given up left the history or a
+    chunk's holds changed" (one call); "a reader saw the stage's content history at unit 9" (over turns).
+  - **Unit A, staging the only commit path** (main's rulings of 05:15, 05:16 and 07:41). Every commit and every
+    recorded version's apply runs a stage, driven within one call where its caller runs in one: the engine's public
+    calls keep their shapes (`commit_judged`, a submit, a preview, `begin_committing` and `committing_step`,
+    `apply_recorded`, `begin_applying` and `apply_step`), each running a stage inside (`engine::staging::Work`: a
+    judged verdict's commit or a recorded version's apply; `Committing` and `Applying` name the stage). The in-place
+    commit and apply step bodies are deleted, with the layered re-anchor's immediate repoint: a layered re-anchor's
+    repoint is always the stage's, applied at its publish. A caller that drops a stage before its end gives it up first
+    (`Green::abandon_staging`): an apply refused for want of a lent text (`apply_recorded`, the server's
+    `apply_recorded_lent`, a replay's `replay_chain_entry`, an import's landing slice), and an import batch retired or
+    dropped with a commit under way in its scratch member, whose stage's forks would otherwise hold nodes in the
+    lineage's arenas past the member. Red first (`engine::applying_tests`, the recovery comparison): a replica replaying
+    a serial green's recorded versions, the last's apply a unit a step, reads as before the apply to a reader between
+    every two steps and after a refusal at any step, and made again from the whole chain reads as the serial green; on
+    the tree before Unit A, red: "a reader saw the replay's apply". Its cost, the one path's forks and copies driven in
+    one call, is main's to measure on the release push rounds.
 - **Owed, named.** Units still one object's size: a blob read and laid whole, a tree's bytes copied once, the green's
   hard links, a copy's tree; the change build's end (the map's and trees' apply, O(the change)). Part 3: the entry apply in turns: the verdict
   (`Green::compute`, pure, A-658) made resumable and run in the ready turns, taken at the append by `judge_computed`;

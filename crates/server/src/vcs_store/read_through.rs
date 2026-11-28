@@ -15,6 +15,15 @@
 //! (`ContentStore::bring_back`, which checks its identity), within the room its step is lent. The driver then takes the
 //! same unit again. A window already back is nothing to do.
 //!
+//! **Held until read** (main 01a20182's ruling of 2026-11-28, git/git v2.0.0's clone thrash). The window is pinned for
+//! its reader ([`BroughtWindow`]'s pin, `named_objects::ReadPin`) before it is counted against its repository's grant
+//! (`vcs_share::read_backs::brought_back`, which may let go at once past the bound), and the reader holds the pin
+//! ([`Reading`]) through its next turn, the one that reads it. Before, a git reader held nothing: a let-go there, at
+//! once past the bound or at a division, took the window before its read, and the reader brought it back again, without
+//! end where every bring-back passed the bound (a grant and spare under one window), or where other readers' reads made
+//! every other window warmer meanwhile. What is pinned is at most a window a reader at a time (a fetch's look-ahead its
+//! turn's windows, `vcs_http::git::upload::Resident`).
+//!
 //! **Bounded.** Each read of the node's store waits at most [`PATIENCE_NS`], past which the bring-back is refused
 //! [`ReadThroughRefused::Unanswered`] and counted [`UNANSWERED`], so a store or owner that never answers fails the read
 //! that waited on it, which its caller refuses as it refuses any other, never a wait without end (banned items 8 and 9;
@@ -115,11 +124,52 @@ pub(crate) const BROUGHT_BACK: &str = "vcs_store.read_through.brought_back";
 /// Format: the status counter of their bytes.
 pub(crate) const BROUGHT_BACK_BYTES: &str = "vcs_store.read_through.brought_back_bytes";
 
-/// Brings back the let-go window `waited` names (module docs): the bytes put back; 0 where it is back already.
+/// Brings back the let-go window `waited` names (module docs): the bytes put back; 0 where it is back already. Its pin
+/// drops here: for a reader that pinned the window itself before it waited (`named_objects::bring_back_range`).
 pub(crate) async fn bring_back(waited: Waited) -> Result<u64, ReadThroughRefused> {
   bring_back_window(waited)
     .await
-    .map(|brought| brought.map_or(0, |(_, len)| len))
+    .map(|brought| brought.map_or(0, |brought| brought.len))
+}
+
+/// A window a git read brought back ([`bring_back_window`]): its identity, its bytes, and the pin that keeps it from
+/// every let-go for its reader (module docs, "Held until read").
+#[must_use = "the window is kept for its reader only while its pin lives"]
+#[derive(Debug)]
+pub(crate) struct BroughtWindow {
+  /// The window.
+  pub(crate) window: slates_vcs::ContentId,
+  /// Its bytes.
+  pub(crate) len: u64,
+  /// Its reader's pin.
+  pub(crate) pin: crate::vcs_store::named_objects::ReadPin,
+}
+
+/// What a git reader holds of its last bring-back until its next turn has read it (module docs, "Held until read"): the
+/// window's pin, or nothing where it was back already. A turn that has read it lets it go ([`Reading::read`]).
+#[derive(Debug, Default)]
+pub(crate) struct Reading(Option<crate::vcs_store::named_objects::ReadPin>);
+
+impl Reading {
+  /// What `brought` brought back, held for its read.
+  pub(crate) fn of(brought: Option<BroughtWindow>) -> Reading {
+    Reading(brought.map(|brought| brought.pin))
+  }
+
+  /// Whether it holds a window: one was brought back.
+  pub(crate) fn holds(&self) -> bool {
+    self.0.is_some()
+  }
+
+  /// Holds `next` for the next turn's read, what was held before let go.
+  pub(crate) fn hold(&mut self, next: Reading) {
+    *self = next;
+  }
+
+  /// The turn that read it has run: the pin let go.
+  pub(crate) fn read(&mut self) {
+    self.0 = None;
+  }
 }
 
 /// Counter: the windows a write path brought back ([`BroughtBack`]: a green's build, a replica's build, a derivation)
@@ -134,18 +184,17 @@ pub(crate) const WRITE_PATH_LET_GO: &str = "vcs_store.read_through.write_path_le
 pub(crate) struct BroughtBack(Vec<slates_vcs::ContentId>);
 
 impl BroughtBack {
-  /// Keeps the window `brought` names, if one was brought back: the bytes it brought, 0 for none or a refusal.
+  /// Keeps the window `brought` names, if one was brought back, to be let go at the path's end: what its reader holds
+  /// for its next turn's read ([`Reading`]); the refusal as it came.
   pub(crate) fn keep(
     &mut self,
-    brought: &Result<Option<(slates_vcs::ContentId, u64)>, ReadThroughRefused>,
-  ) -> u64 {
-    match brought {
-      Ok(Some((window, len))) => {
-        self.0.push(*window);
-        *len
-      }
-      _ => 0,
+    brought: Result<Option<BroughtWindow>, ReadThroughRefused>,
+  ) -> Result<Reading, ReadThroughRefused> {
+    let brought = brought?;
+    if let Some(window) = &brought {
+      self.0.push(window.window);
     }
+    Ok(Reading::of(brought))
   }
 
   /// Lets go again each window kept ([`crate::vcs_store::let_go_read`]: a home holding it here keeps it, `Pinned`),
@@ -164,11 +213,13 @@ impl BroughtBack {
   }
 }
 
-/// [`bring_back`], naming the window it brought back and its bytes; none where it is back already. A window brought back
-/// is cached by the repository whose git store holds its pack, within its grant (`vcs_share::read_backs`).
+/// [`bring_back`], naming the window it brought back, its bytes and its reader's pin; none where it is back already. A
+/// window brought back is cached by the repository whose git store holds its pack, within its grant
+/// (`vcs_share::read_backs`), pinned first so no let-go there takes it before its reader reads it (module docs, "Held
+/// until read").
 pub(crate) async fn bring_back_window(
   waited: Waited,
-) -> Result<Option<(slates_vcs::ContentId, u64)>, ReadThroughRefused> {
+) -> Result<Option<BroughtWindow>, ReadThroughRefused> {
   let pack = waited.pack;
   let found = with_state(|state| {
     let disk = state.vcs_disk.clone().ok_or(ReadThroughRefused::NoDisk)?;
@@ -207,21 +258,27 @@ pub(crate) async fn bring_back_window(
         .map(|()| len)
         .map_err(ReadThroughRefused::Refused)
     });
-    if let Ok(brought) = put
-      && brought > 0
-    {
-      state.count(BROUGHT_BACK, 1);
-      state.count(BROUGHT_BACK_BYTES, brought);
-      crate::vcs_share::read_backs::brought_back(
-        state,
-        window,
-        brought,
-        crate::vcs_share::read_backs::Holder::Pack(pack),
-      );
-      #[cfg(test)]
-      crate::vcs_share::read_backs::let_go_after_bring_back_where_forced(state, &window);
+    let brought = put?;
+    if brought == 0 {
+      return Ok(None);
     }
-    put.map(|brought| (brought > 0).then_some((window, brought)))
+    // Pinned before it counts against its repository's grant, which may let go at once past the bound.
+    let pin = crate::vcs_store::named_objects::pin_windows(vec![window]);
+    state.count(BROUGHT_BACK, 1);
+    state.count(BROUGHT_BACK_BYTES, brought);
+    crate::vcs_share::read_backs::brought_back(
+      state,
+      window,
+      brought,
+      crate::vcs_share::read_backs::Holder::Pack(pack),
+    );
+    #[cfg(test)]
+    crate::vcs_share::read_backs::let_go_after_bring_back_where_forced(state, &window);
+    Ok(Some(BroughtWindow {
+      window,
+      len: brought,
+      pin,
+    }))
   })
   .ok_or(ReadThroughRefused::NoStore)?
 }

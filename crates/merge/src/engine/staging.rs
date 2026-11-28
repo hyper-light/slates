@@ -12,17 +12,25 @@
 //! the commit's steps read and write the forks, every reader between steps the published ones ([`Forks`], U6 to U8):
 //! a reader's fold of the identity reads only what is published, and a node of the content history the stage copies
 //! holds its values' chunks (`history::HistoryHolders`), so the stage's copies and the published values release each
-//! chunk once. A staged commit re-anchors a changed file's history in full, never by the layered route, which repoints
-//! the path's shared anchor chunk (U8). The commit's scalars (the history's and the change index's running totals,
+//! chunk once. A layered re-anchor (A-803) under a stage holds its repoint of the path's shared anchor chunk to the
+//! publish, its layer taken back at a refusal (`history::Repoint`, Unit A): until the publish the anchor names its old
+//! block, so every published value naming it reads as before. The commit's scalars (the history's and the change index's running totals,
 //! the chunk table's byte counters, the commit's counters) are the stage's own while it runs ([`Scalars`], U9): a
 //! reader's retention charge between steps is the published one, the stage's bytes are what its scalars charge past
-//! it ([`Green::staging_bytes`]), at most the increment's reservation ([`Green::staging_bound`]). **Owed:** the
-//! staged commit wired into a push's landing (main 01a20182's order of 2026-11-28 03:10), with its own integration
-//! red on that path.
+//! it ([`Green::staging_bytes`]), at most the increment's reservation ([`Green::staging_bound`]).
+//!
+//! **The one commit path (Unit A).** Every commit is a stage: a judged verdict's ([`Green::begin_committing`],
+//! [`Green::committing_step`], and `commit_held` under `commit_judged`, a submit and a preview) and a recorded
+//! version's apply, a replay's or an import's ([`Green::begin_applying`], [`Green::apply_step`],
+//! [`Green::apply_recorded`]), each driven within one call where its caller runs in one, a unit at a time where its
+//! caller steps it, and published at its end. A caller that drops one before its end gives it up first
+//! ([`Green::abandon_staging`]): its forks hold nodes in the green's (or its lineage's) arenas, and its marks and
+//! in-place appends are the green's until then. **Owed:** Unit B, git's stage spread over its push's ready turns
+//! (main 01a20182's rulings of 2026-11-28 05:15), with its own integration red on `repository::push`'s landing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{ApplyStep, Committing, Green, Judged};
+use super::{ApplyStep, CommitStep, CommitWork, Green, Increment, Judged, Run};
 use crate::dims::{Dim, Files, Xattrs};
 use crate::special::SpecialNode;
 
@@ -63,6 +71,9 @@ pub(super) struct Marks {
   pub(super) hardlinks: BTreeMap<String, Option<usize>>,
   /// The extended attributes' history's, by path and name.
   pub(super) xattrs: BTreeMap<(String, String), Option<usize>>,
+  /// The layered re-anchors' repoints held to the publish (A-752 part 3c Unit A, ruling L2): applied there, taken back
+  /// at a refusal.
+  pub(super) repoints: Vec<crate::history::Repoint>,
 }
 
 /// Marks where `key`'s history in `histories` stands, unless the stage marked it already: its entries, or none.
@@ -109,6 +120,7 @@ struct Scalars {
   changes_bytes: usize,
   chunks: crate::history::ChunkCounters,
   commit_paths_made: u64,
+  staged_layered: u64,
   named_buffers_freed: u64,
   commit_tree_paths: u64,
   node_moves_walked: u64,
@@ -132,9 +144,39 @@ impl Scalars {
   }
 }
 
-/// A held verdict being staged ([`Green::begin_staging`]): its commit under way, and whether it is staged whole.
+/// What a stage commits (A-752 part 3c Unit A): a judged verdict's commit, or a recorded version's apply (a replay's,
+/// an import's), each through the one stage.
+pub(crate) enum Work {
+  /// A judged verdict ([`Green::begin_committing`]), boxed as the apply's run is: the enum is held a stage at a time,
+  /// and the commit's 712 bytes inline would make every stage's `Work` that size.
+  Commit(Box<CommitWork>),
+  /// A recorded version ([`Green::begin_applying`]).
+  Apply(Box<Run>),
+}
+
+impl Work {
+  /// Its run.
+  fn run(&self) -> &Run {
+    match self {
+      Work::Commit(work) => &work.run,
+      Work::Apply(run) => run,
+    }
+  }
+
+  /// Its run, to change.
+  fn run_mut(&mut self) -> &mut Run {
+    match self {
+      Work::Commit(work) => &mut work.run,
+      Work::Apply(run) => run,
+    }
+  }
+}
+
+/// A commit being staged ([`Green::begin_staging`], [`Green::begin_committing`], [`Green::begin_applying`]): what it
+/// commits, its forks and scalars, and whether it is staged whole. Every commit is one: staged a unit at a time, or
+/// driven to its end within one call, then published.
 pub struct Staging {
-  committing: Committing,
+  work: Work,
   /// The stage's scalars ([`Scalars`]), out of place between its steps.
   scalars: Scalars,
   /// The stage's forks of the current maps; `None` once given back.
@@ -201,6 +243,7 @@ impl Green {
       changes_bytes: self.changes_bytes,
       chunks: self.chunks.counters(),
       commit_paths_made: self.commit_paths_made,
+      staged_layered: self.staged_layered,
       named_buffers_freed: self.named_buffers_freed,
       commit_tree_paths: self.commit_tree_paths,
       node_moves_walked: self.node_moves_walked,
@@ -233,6 +276,7 @@ impl Green {
     std::mem::swap(&mut self.changes_bytes, &mut scalars.changes_bytes);
     self.chunks.swap_counters(&mut scalars.chunks);
     std::mem::swap(&mut self.commit_paths_made, &mut scalars.commit_paths_made);
+    std::mem::swap(&mut self.staged_layered, &mut scalars.staged_layered);
     std::mem::swap(
       &mut self.named_buffers_freed,
       &mut scalars.named_buffers_freed,
@@ -250,16 +294,103 @@ impl Green {
 
   /// Begins staging `judged`, a verdict held at this green's head ([`Green::staging_step`]): one stage at a time.
   pub fn begin_staging(&mut self, judged: Judged) -> Staging {
+    let work = Work::Commit(Box::new(self.commit_work(judged)));
+    self.begin_stage(work)
+  }
+
+  /// Begins the stage of `work`: its marks, its forks of the current maps and its scalars, one stage a green at a time.
+  pub(crate) fn begin_stage(&mut self, work: Work) -> Staging {
     self.stage_marks = Some(Box::default());
     let forks = self.fork_maps();
     let scalars = self.scalars_now();
     Staging {
-      committing: self.begin_committing(judged),
+      work,
       scalars,
       forks: Some(forks),
       staged: false,
       units: 0,
     }
+  }
+
+  /// Begins committing `judged`, a verdict held at this green's head, a slice at a time ([`Green::committing_step`]): a
+  /// stage (A-752 part 3c Unit A), the commit's one path.
+  pub fn begin_committing(&mut self, judged: Judged) -> Staging {
+    self.begin_staging(judged)
+  }
+
+  /// Takes `committing` on a unit at a time, at least one, until `spent`: whether it goes on, waits for texts to be lent
+  /// (its reads checked here, [`Green::judge_named_reads_later`]), or ended and was published, its version and what it
+  /// applied.
+  pub fn committing_step(
+    &mut self,
+    committing: &mut Staging,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> CommitStep {
+    match self.staging_step(committing, spent) {
+      StagingStep::More => CommitStep::More,
+      StagingStep::Lend(unlent) => CommitStep::Lend(unlent),
+      StagingStep::Staged => match self.publish_in_place(committing) {
+        Some((version, applied)) => CommitStep::Committed(version, applied),
+        None => CommitStep::More,
+      },
+    }
+  }
+
+  /// Commits a verdict judged at the head, its stage driven to its end within this call: the version after it, and what
+  /// the chain records of it.
+  pub(crate) fn commit_held(&mut self, judged: Judged) -> (u64, Vec<crate::chain_entry::Applied>) {
+    let mut committing = self.begin_committing(judged);
+    loop {
+      // Its reads checked by its judge ([`Green::judge`]), its commit meets nothing unlent.
+      if let CommitStep::Committed(version, applied) =
+        self.committing_step(&mut committing, &mut || false)
+      {
+        return (version, applied);
+      }
+    }
+  }
+
+  /// Takes `run`, a recorded version's apply begun as a stage ([`Green::begin_applying`]), on a unit of its work at a
+  /// time, at least one, until `spent`: an effect of the entry made, or one of its commit's; its version once it ends and
+  /// is published, or the slice undone where a text it reads is held by name alone with none lent (A-760 (b) 4d). `inc`
+  /// and `applied` are the ones it began with.
+  pub fn apply_step(
+    &mut self,
+    run: &mut Staging,
+    inc: &mut Increment,
+    applied: &[crate::chain_entry::Applied],
+    spent: &mut dyn FnMut() -> bool,
+  ) -> ApplyStep {
+    run.units = run.units.saturating_add(1);
+    let stepped = self.in_stage(run, |green, work| match work {
+      Work::Apply(apply) => green.apply_unit(apply, inc, applied, spent),
+      // A judged verdict's stage is taken on by its own steps ([`Green::staging_step`]).
+      Work::Commit(_) => ApplyStep::More,
+    });
+    let Some(ApplyStep::Done(_)) = stepped else {
+      return stepped.unwrap_or(ApplyStep::More);
+    };
+    run.staged = true;
+    match self.publish_in_place(run) {
+      Some((version, _)) => ApplyStep::Done(version),
+      None => ApplyStep::More,
+    }
+  }
+
+  /// Runs `unit` on `staging`'s work with its forks and scalars in place, the published ones back after it (A-752 part
+  /// 3c U6, U9): none once its forks are given back.
+  fn in_stage<R>(
+    &mut self,
+    staging: &mut Staging,
+    unit: impl FnOnce(&mut Green, &mut Work) -> R,
+  ) -> Option<R> {
+    let forks = staging.forks.as_mut()?;
+    self.swap_forks(forks);
+    self.swap_scalars(&mut staging.scalars);
+    let done = unit(self, &mut staging.work);
+    self.swap_scalars(&mut staging.scalars);
+    self.swap_forks(forks);
+    Some(done)
   }
 
   /// Takes `staging` on a unit at a time, at least one, until `spent`: the head unmoved until [`Green::publish`].
@@ -269,15 +400,14 @@ impl Green {
     spent: &mut dyn FnMut() -> bool,
   ) -> StagingStep {
     staging.units = staging.units.saturating_add(1);
-    let Some(forks) = staging.forks.as_mut() else {
-      return StagingStep::Staged;
-    };
     // The commit reads and writes the stage's forks and scalars, never the published ones (A-752 part 3c U6, U9).
-    self.swap_forks(forks);
-    self.swap_scalars(&mut staging.scalars);
-    let stepped = self.commit_unit(&mut staging.committing, spent);
-    self.swap_scalars(&mut staging.scalars);
-    self.swap_forks(forks);
+    let stepped = self
+      .in_stage(staging, |green, work| match work {
+        Work::Commit(committing) => green.commit_unit(committing, spent),
+        // A recorded version's stage is taken on by its own steps ([`Green::apply_step`]).
+        Work::Apply(_) => StagingStep::More,
+      })
+      .unwrap_or(StagingStep::Staged);
     if let StagingStep::Staged = stepped {
       staging.staged = true;
     }
@@ -287,10 +417,10 @@ impl Green {
   /// One unit of `committing`'s prepare or commit steps, the publish left to [`Green::publish`].
   fn commit_unit(
     &mut self,
-    committing: &mut Committing,
+    committing: &mut CommitWork,
     spent: &mut dyn FnMut() -> bool,
   ) -> StagingStep {
-    let Committing {
+    let CommitWork {
       run,
       post_state,
       runs,
@@ -362,11 +492,23 @@ impl Green {
   /// Publishes a staged `staging`, moving the head to its version last: its version and what the chain records of it;
   /// `None` for one not staged whole, which is given up.
   pub fn publish(&mut self, staging: Staging) -> Option<(u64, Vec<crate::chain_entry::Applied>)> {
+    let mut staging = staging;
     if !staging.staged {
-      self.abandon_staging(staging);
+      self.give_up_staging(&mut staging);
       return None;
     }
-    let mut staging = staging;
+    self.publish_in_place(&mut staging)
+  }
+
+  /// [`Green::publish`] of a stage held in place: once, its forks and marks taken, a later call answering none.
+  fn publish_in_place(
+    &mut self,
+    staging: &mut Staging,
+  ) -> Option<(u64, Vec<crate::chain_entry::Applied>)> {
+    if !staging.staged || staging.forks.is_none() {
+      return None;
+    }
+    staging.staged = false;
     // The stage's scalars become the green's, then its forks the green's maps, the published roots they replace given
     // back against the stage's scalars (A-752 part 3c U6, U9): what those roots alone held leaves the new totals.
     self.swap_scalars(&mut staging.scalars);
@@ -374,36 +516,60 @@ impl Green {
       self.swap_forks(&mut forks);
       self.release_forks(forks);
     }
-    let Committing { run, applied, .. } = &mut staging.committing;
+    // The layered re-anchors' anchors name their new blocks now, with the green's (A-752 part 3c Unit A).
+    if let Some(marks) = self.stage_marks.take() {
+      for repoint in marks.repoints {
+        crate::history::apply_repoint(&mut self.chunks, self.content.blocks_mut(), repoint);
+      }
+    }
+    let applied = match &mut staging.work {
+      Work::Commit(committing) => core::mem::take(&mut committing.applied),
+      Work::Apply(_) => Vec::new(),
+    };
+    let run = staging.work.run_mut();
+    let id = run.id;
     let commit = run.commit.as_mut()?;
-    self.stage_marks = None;
-    let version = self.publish_run(commit, run.id);
-    Some((version, core::mem::take(applied)))
+    let version = self.publish_run(commit, id);
+    Some((version, applied))
   }
 
   /// Gives `staging` up before it is published: the head and the accepted increments unmoved, and each history it
   /// appended in place taken back to where it stood (module docs: owed for the maps later units stage).
   pub fn abandon_staging(&mut self, staging: Staging) {
+    let mut staging = staging;
+    self.give_up_staging(&mut staging);
+  }
+
+  /// [`Green::abandon_staging`] of a stage its caller keeps (to let its buffers go off the shard): once, its forks and
+  /// marks taken, a later call doing nothing.
+  pub fn give_up_staging(&mut self, staging: &mut Staging) {
     // A run that ended recorded its version's change entries, above the head (A-752 part 3c U3): taken out. The earlier
     // entries it would have marked no longer last are marked only at a publish.
-    let mut staging = staging;
     // The forks given back against the stage's scalars, which are then dropped: the published ones never moved (A-752
     // part 3c U9).
     if let Some(forks) = staging.forks.take() {
       self.swap_scalars(&mut staging.scalars);
       self.release_forks(forks);
+      // The layered re-anchors' layers taken back, the anchors naming their old blocks still (A-752 part 3c Unit A).
+      let repoints = self
+        .stage_marks
+        .as_mut()
+        .map(|marks| std::mem::take(&mut marks.repoints))
+        .unwrap_or_default();
+      for repoint in repoints {
+        crate::history::drop_repoint(&mut self.chunks, self.content.blocks_mut(), repoint);
+      }
       self.swap_scalars(&mut staging.scalars);
     }
     let ended = staging
-      .committing
-      .run
+      .work
+      .run()
       .commit
       .as_ref()
       .map(|commit| commit.version);
     if let Some(version) = ended.filter(|version| *version > self.head()) {
       self.changes.remove(&version);
     }
-    drop(staging);
     // The last changes and identity marks it wrote aside are dropped (A-752 part 3c U4, U5).
     self.aside = super::last_changes::Aside::default();
     self.identity_aside = super::last_changes::IdentityAside::default();
@@ -417,6 +583,7 @@ impl Green {
       symlinks,
       hardlinks,
       xattrs,
+      repoints: _,
     } = *marks;
     take_back(modes, &mut self.mode_history);
     take_back(specials, &mut self.special_history);

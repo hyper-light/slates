@@ -1756,6 +1756,8 @@ impl ContentStore {
 
   /// Brings back a window let go, from `bytes` its reader read from the node's store (A-724 piece 4; the tools'
   /// read-through, w-git's and w-hg's): they must be the window's own, by its identity and length, and fit the budget.
+  /// The window is stamped the store's newest read ([`ContentStore::last_read`]): brought back for a read in progress,
+  /// it is the warmest, so the coldest-first let-go takes it last.
   ///
   /// # Errors
   /// `NotHeld` for a window not let go here or for bytes that are not its own (by identity or length); the budget's
@@ -1774,8 +1776,15 @@ impl ContentStore {
     let window = self.storage.put(bytes)?;
     self.storage.named(window, &identity);
     self.before_away_change(AwayAt { number, identity });
+    // Brought back for a read in progress: the warmest of the store's content, never the coldest, so a let-go ordered
+    // by last read (`vcs_share::read_backs`) takes the windows read before it first, not this one before its reader
+    // reads it (git/git v2.0.0's clone thrash, 2026-11-28: the tick of the reader's miss, before its wait on the node's
+    // store, was older than every read another reader made meanwhile). No read is noted in the curve: the reader's read
+    // is.
+    let tick = self.next_read_tick();
     if let Some(held) = self.entries.get_mut(&identity) {
       held.kept = Kept::Stored { window, len };
+      held.last_read.set(tick);
     }
     self.aways_by_number.remove(&number);
     self.away_changed.insert(number);
@@ -1849,12 +1858,17 @@ impl ContentStore {
     self.entries.get(&identity).map(|held| held.last_read.get())
   }
 
+  /// The store's read count advanced by one: the tick the newest read, or bring-back, is stamped with.
+  fn next_read_tick(&self) -> u64 {
+    let tick = self.reads.get().saturating_add(1);
+    self.reads.set(tick);
+    tick
+  }
+
   /// One read of `held`, named `identity`, noted in the curve lent ([`ContentStore::observe`]): its key the identity's
   /// first eight bytes (uniform, BLAKE3's), its length the content's.
   fn note(&self, identity: &ContentId, held: &Held) {
-    let tick = self.reads.get().saturating_add(1);
-    self.reads.set(tick);
-    held.last_read.set(tick);
+    held.last_read.set(self.next_read_tick());
     if let Ok(mut slot) = self.observing.try_borrow_mut()
       && let Some(curve) = slot.as_mut()
       && let Some(key) = identity.0.first_chunk::<{ size_of::<u64>() }>()
@@ -3752,6 +3766,28 @@ mod tests {
     assert_eq!(store.bytes_of(id).as_deref(), Some(bytes));
     assert_eq!(store.counters.brought_back, 1);
     assert_eq!(store.content_bytes, before);
+  }
+
+  /// git/git v2.0.0's clone thrash (main 01a20182's note of 2026-11-28 04:41). Do: put two windows; read the first, let
+  /// it go (landed), read the second after it, then bring the first back. Expect: the first, just brought back, the
+  /// warmest by last read, so a coldest-first let-go takes the second first. Red before: it kept the read count of its
+  /// read before its let-go, older than the second's.
+  #[test]
+  fn a_window_brought_back_is_stamped_the_newest_read() {
+    let mut store = ContentStore::new(1 << 20, 4096).unwrap();
+    let (first_bytes, second_bytes) = (vec![7u8; 1000], vec![9u8; 1000]);
+    let first = store.put(&first_bytes).unwrap();
+    let second = store.put(&second_bytes).unwrap();
+    let _ = store.bytes_of(&first);
+    assert!(store.mark_landed(&first));
+    store.let_go(&first).unwrap();
+    let _ = store.bytes_of(&second);
+    store.bring_back(&first, &first_bytes).unwrap();
+    let (brought, read) = (store.last_read(&first), store.last_read(&second));
+    assert!(
+      brought > read,
+      "brought back at {brought:?}, the other read at {read:?}"
+    );
   }
 
   /// Goal 93 item 2b, the push readers' one rule (`slates_git::away`). Do: let a landed window go, read its let-go's

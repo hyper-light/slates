@@ -21357,8 +21357,12 @@ fn replay_chain_entry(
         }
         slates_merge::engine::ApplyStep::Done(version)
         | slates_merge::engine::ApplyStep::Answered(version) => version,
-        // Every text it reads was lent above: one met unlent commits nothing, the head answered, as before.
-        slates_merge::engine::ApplyStep::Lend(_) => green.head(),
+        // Every text it reads was lent above: one met unlent commits nothing, its stage given up (A-752 part 3c Unit A),
+        // the head answered, as before.
+        slates_merge::engine::ApplyStep::Lend(_) => {
+          green.abandon_staging(*run);
+          green.head()
+        }
       }
     }
   };

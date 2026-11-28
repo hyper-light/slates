@@ -134,8 +134,14 @@ impl StoreLender for ShardStores {
     read_ahead(reads, resident).await;
   }
 
-  async fn bring_back(&mut self, waited: slates_git::store::packed::Waited) -> bool {
-    bring_back_within(waited).await.is_ok()
+  async fn bring_back(
+    &mut self,
+    waited: slates_git::store::packed::Waited,
+  ) -> Option<super::read_through::Reading> {
+    bring_back_window_within(waited)
+      .await
+      .ok()
+      .map(super::read_through::Reading::of)
   }
 
   fn let_go_behind(
@@ -297,14 +303,17 @@ async fn brought_one(
   let Some((window, start, len)) = window else {
     return false;
   };
-  match bring_back_within(waited).await {
-    Ok(bytes) if bytes > 0 => {
-      let again = resident.push(crate::vcs_http::git::upload::Brought {
-        pack: waited.pack,
-        end: start.saturating_add(len),
-        window,
-        pinned,
-      });
+  match bring_back_window_within(waited).await {
+    Ok(Some(brought)) => {
+      let again = resident.push(
+        crate::vcs_http::git::upload::Brought {
+          pack: waited.pack,
+          end: start.saturating_add(len),
+          window,
+          pinned,
+        },
+        brought.pin,
+      );
       if again {
         let _ = crate::state::with_state_counted(|state| state.count(BROUGHT_AGAIN, 1));
       }
@@ -346,7 +355,8 @@ pub(crate) fn let_go_behind(
       .saturating_add(LOOK_AHEAD_WINDOWS)
       .saturating_mul(window)
   });
-  resident.retain(|brought| {
+  let mut pinned_held = 0_u64;
+  let behind = resident.retain(|brought| {
     // A window a read stopped at stays while the stream still reads the object it stopped for.
     let pinned = next.is_some() && brought.pinned == next;
     let start = brought
@@ -360,13 +370,19 @@ pub(crate) fn let_go_behind(
       && next
         .is_none_or(|next| next.pack != brought.pack || brought.end <= next.offset || past_reach);
     if pinned {
-      state.count(PINNED_HELD, 1);
-    }
-    if behind && super::let_go_read(state, &brought.window).is_ok() {
-      state.count(LET_GO_BEHIND, 1);
+      pinned_held = pinned_held.saturating_add(1);
     }
     !behind
   });
+  if pinned_held > 0 {
+    state.count(PINNED_HELD, pinned_held);
+  }
+  // Their pins dropped first (`Resident::retain`), so the let-go takes them.
+  for window in behind {
+    if super::let_go_read(state, &window).is_ok() {
+      state.count(LET_GO_BEHIND, 1);
+    }
+  }
 }
 
 /// Counter: a let-go window's bring-back that did not end within its patience, given up (A-864: main 01a20182's r29 and
@@ -376,19 +392,21 @@ pub(crate) const BRING_BACK_PAST_PATIENCE: &str = "vcs_store.git_resident.bring_
 
 /// `read_through::bring_back(waited)`, given up once it has run past the patience every wait for room keeps
 /// (`vcs_share::wait::PATIENCE_NS`), counted [`BRING_BACK_PAST_PATIENCE`]: a read that waits for it then refuses
-/// typed, never a fetch that waits forever.
+/// typed, never a fetch that waits forever. The bytes put back; the window's pin dropped here, for a caller whose read
+/// holds what it needs itself.
 pub(crate) async fn bring_back_within(
   waited: slates_git::store::packed::Waited,
 ) -> Result<u64, super::read_through::ReadThroughRefused> {
   bring_back_window_within(waited)
     .await
-    .map(|brought| brought.map_or(0, |(_, len)| len))
+    .map(|brought| brought.map_or(0, |brought| brought.len))
 }
 
-/// [`bring_back_within`], naming the window it brought back and its bytes ([`super::read_through::bring_back_window`]).
+/// [`bring_back_within`], naming the window it brought back, its bytes and its reader's pin
+/// ([`super::read_through::bring_back_window`]), which the reader holds until its next turn has read it.
 pub(crate) async fn bring_back_window_within(
   waited: slates_git::store::packed::Waited,
-) -> Result<Option<(slates_vcs::ContentId, u64)>, super::read_through::ReadThroughRefused> {
+) -> Result<Option<super::read_through::BroughtWindow>, super::read_through::ReadThroughRefused> {
   match slates_rt::futures::within(
     crate::vcs_share::wait::PATIENCE_NS,
     super::read_through::bring_back_window(waited),
@@ -403,9 +421,10 @@ pub(crate) async fn bring_back_window_within(
   }
 }
 
-/// Brings back the let-go window a read of git repository `id` met and noted (`Repository::waiting`), where one did;
-/// whether one did (goal 93 item 2a: what a driver checks after every turn, so the next turn reads it).
-pub(crate) async fn brought_back_waited(id: RepositoryId) -> bool {
+/// Brings back the let-go window a read of git repository `id` met and noted (`Repository::waiting`), where one did:
+/// what its driver holds for its next turn's read (`read_through::Reading`), none where none was met (goal 93 item 2a:
+/// what a driver checks after every turn, so the next turn reads it).
+pub(crate) async fn brought_back_waited(id: RepositoryId) -> Option<super::read_through::Reading> {
   // A-864 piece 2: the window an encoding unit stopped at, else one a read met and noted.
   let waited = crate::state::with_state(|state| {
     state.vcs_stores.stopped_encoding(id).or_else(|| {
@@ -420,16 +439,20 @@ pub(crate) async fn brought_back_waited(id: RepositoryId) -> bool {
 }
 
 /// Brings back `waited`, the let-go window a reader with a slot of its own met (a push's,
-/// `git_push::ReceivePack::take_waited`), within its patience; whether there was one. A bring-back refused is counted
-/// [`RESIDENT_REFUSED`], and the read that met it refuses typed next turn (`slates_git::away`).
-pub(crate) async fn brought_back_own(waited: Option<slates_git::store::packed::Waited>) -> bool {
-  let Some(waited) = waited else {
-    return false;
-  };
-  if bring_back_within(waited).await.is_err() {
-    let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
+/// `git_push::ReceivePack::bring_back_waited`), within its patience: what the reader holds for its next turn's read
+/// (`read_through::Reading`), none where there was no window. A bring-back refused is counted [`RESIDENT_REFUSED`], and
+/// the read that met it refuses typed next turn (`slates_git::away`).
+pub(crate) async fn brought_back_own(
+  waited: Option<slates_git::store::packed::Waited>,
+) -> Option<super::read_through::Reading> {
+  let waited = waited?;
+  match bring_back_window_within(waited).await {
+    Ok(brought) => Some(super::read_through::Reading::of(brought)),
+    Err(_) => {
+      let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
+      Some(super::read_through::Reading::default())
+    }
   }
-  true
 }
 
 /// `len` as a word.

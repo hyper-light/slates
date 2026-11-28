@@ -722,8 +722,7 @@ pub(super) fn chunks_held_once(green: &Green) -> Result<(), String> {
   ))
 }
 
-/// [`changes_unseen`] with the published content history read between the steps ([`content_history_held`]) and the
-/// chunk guard after each.
+/// [`changes_unseen`] with the published content history read between the steps ([`content_history_held`]).
 pub(super) fn content_history_unseen(
   green: &mut Green,
   inc: &Increment,
@@ -747,9 +746,7 @@ pub(super) fn content_history_unseen(
       StagingStep::Lend(unlent) => return Err(format!("no named text here, yet {unlent:?}")),
     }
   }
-  let version = green.publish(staging).map(|(version, _)| version);
-  chunks_held_once(green)?;
-  Ok(version)
+  Ok(green.publish(staging).map(|(version, _)| version))
 }
 
 /// [`changes_given_up_after`] with the content history, the content map's live blocks and the chunk guard the guard:
@@ -1150,6 +1147,7 @@ proptest! {
       let inc = work_in_every_dimension(&whole, changes, id);
       let (outcome, _) = whole.submit_resolved(&inc);
       let version = content_history_unseen(&mut staged, &inc).map_err(TestCaseError::fail)?;
+      chunks_held_once(&staged).map_err(TestCaseError::fail)?;
       let accepted = match outcome {
         super::Outcome::Accepted { version } | super::Outcome::Identical { version } => Some(version),
         _ => None,

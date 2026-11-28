@@ -228,8 +228,12 @@ async fn drive(green: ObjectId) {
     });
     return;
   }
+  // The window the last bring-back put back, pinned until the next turn has read it (`read_through::Reading`).
+  let mut reading = crate::vcs_store::read_through::Reading::default();
   loop {
-    match crate::state::with_state_counted(|state| turn(state, green)) {
+    let step = crate::state::with_state_counted(|state| turn(state, green));
+    reading.read();
+    match step {
       Some(Turned::More) => slates_rt::futures::yield_now().await,
       Some(Turned::Asked(mut ask, repository)) => {
         let answered = crate::vcs_store::hg_view::answer_store_wants(&mut ask, repository).await;
@@ -247,10 +251,9 @@ async fn drive(green: ObjectId) {
         }
       }
       Some(Turned::Waiting(waited)) => {
-        let back = crate::vcs_store::upload::bring_back_window_within(waited).await;
-        brought.keep(&back);
-        if back.is_err() {
-          slates_rt::futures::yield_now().await;
+        match brought.keep(crate::vcs_store::upload::bring_back_window_within(waited).await) {
+          Ok(held) => reading.hold(held),
+          Err(_) => slates_rt::futures::yield_now().await,
         }
       }
       Some(Turned::Done) | None => break,
@@ -266,6 +269,8 @@ async fn drive(green: ObjectId) {
       );
     }
   });
+  // Its pin first, or the let-go would pass over the window its last bring-back put back.
+  reading.read();
   brought.let_go();
 }
 
