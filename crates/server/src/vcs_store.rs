@@ -263,6 +263,9 @@ pub(crate) struct VcsStores {
   replica_begun: BTreeMap<RepositoryId, u64>,
   /// What the content store holds of the shard's budget, charged as retention.
   charged: u64,
+  /// The non-arena heap-charged share of [`VcsStores::charged`] (`ContentStore::charged()`):
+  /// index rows, recent-read metadata, and other charges that bypass `ChunkWindows::seal`.
+  meta_charged: u64,
   /// What the frees held for an image hold of the shard's budget, taken as a reservation is
   /// (`content_holder::charge_held`): at most the held frees, their blocks still allocated.
   pub(crate) held_charged: u64,
@@ -1237,16 +1240,44 @@ fn made(stores: &mut VcsStores, record: &RepositoryRecord, window: usize) -> Res
 /// A store not made ([`made`]).
 struct Unmade;
 
+mod room {
+  use crate::state::ShardState;
+
+  /// Bytes the shard's budget could admit after charging held image frees (§4.2).
+  /// Constructible only through [`admittable_room`], so callers sharing one pool scan across
+  /// [`super::observed_in_room`] and [`super::within_known_room`] cannot bypass
+  /// `content_holder::charge_held`.
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  pub(crate) struct AdmittableRoom(u64);
+
+  impl AdmittableRoom {
+    /// The admittable byte count measured after charging held image frees.
+    pub(crate) const fn bytes(self) -> u64 {
+      self.0
+    }
+  }
+
+  /// Charges held image frees to the shard's budget (§4.2) and reads the resulting admittable room
+  /// once so callers can share a single pool scan between [`super::observed_in_room`] and
+  /// [`super::within_known_room`] without bypassing `content_holder::charge_held`.
+  pub(crate) fn admittable_room(state: &mut ShardState) -> AdmittableRoom {
+    crate::content_holder::charge_held(state);
+    AdmittableRoom(state.store.admittable())
+  }
+}
+
+pub(crate) use room::{AdmittableRoom, admittable_room};
+
 /// Runs `step` with repository `id`'s miss-ratio curve lent to the shard's content store, so every content its step
 /// reads is noted in it (A-724 piece 2d; §4.17.5 "Learned demand"): taken from its usage row, bounded to the windows
 /// its floor holds ([`curve_keys_in_room`]), lent for the step and given back, the curve lent before restored, so a
-/// step inside a step is noted in its own repository's. Uses an already-computed `admittable` room budget and clock
-/// reading `now`, avoiding a second cross-shard pool scan and clock read when the caller also lends that room. With no
-/// content store made yet, `step` runs unobserved.
+/// step inside a step is noted in its own repository's. Uses an [`AdmittableRoom`] measured via [`admittable_room`]
+/// and clock reading `now`, avoiding a second cross-shard pool scan and clock read when the caller also lends that
+/// room. With no content store made yet, `step` runs unobserved.
 pub(crate) fn observed_in_room<R>(
   state: &mut ShardState,
   id: RepositoryId,
-  (admittable, now): (u64, u64),
+  (admittable, now): (AdmittableRoom, u64),
   step: impl FnOnce(&mut ShardState) -> R,
 ) -> R {
   let Some(granule) = state
@@ -1274,12 +1305,12 @@ pub(crate) fn observed_in_room<R>(
 }
 
 /// The sampled keys a repository's curve keeps (A-724 piece 2d): the content windows its floor of the shard's room
-/// holds, `room / (repositories served × window)`, at least one, computed from an already-measured `admittable` room
-/// byte count. A curve need resolve no more than its floor could cache: a working set that fits it is sampled whole, a
-/// larger one at that resolution, the curve costing about `56 / window` of the floor (0.09% at a 64 KiB window).
-/// Measured accuracy (`slates_vcs::mrc`): 8,000 keys, a floor of about 512 MiB, erred 0.008 to 0.049; a smaller floor's
-/// curve is coarser.
-fn curve_keys_in_room(state: &ShardState, admittable: u64) -> usize {
+/// holds, `room / (repositories served × window)`, at least one, computed from an [`AdmittableRoom`] measured via
+/// [`admittable_room`]. A curve need resolve no more than its floor could cache: a working set that fits it is sampled
+/// whole, a larger one at that resolution, the curve costing about `56 / window` of the floor (0.09% at a 64 KiB
+/// window). Measured accuracy (`slates_vcs::mrc`): 8,000 keys, a floor of about 512 MiB, erred 0.008 to 0.049; a
+/// smaller floor's curve is coarser.
+fn curve_keys_in_room(state: &ShardState, admittable: AdmittableRoom) -> usize {
   let served = u64::try_from(state.vcs_usage.rows().count())
     .unwrap_or(u64::MAX)
     .max(1);
@@ -1291,6 +1322,7 @@ fn curve_keys_in_room(state: &ShardState, admittable: u64) -> usize {
     })
     .max(1);
   let keys = admittable
+    .bytes()
     .checked_div(served)
     .and_then(|floor| floor.checked_div(window))
     .unwrap_or(0);
@@ -1543,23 +1575,31 @@ fn lend(store: &mut Store, stores: &mut VcsStores, bytes: u64) {
 /// Trues the shard's charge up to what the content store holds after a step, and sets the content store's budget back
 /// to what is charged (module docs). Whether the shard took every byte the step held ([`CHARGE_SHORT`] otherwise).
 fn settle_in(store: &mut Store, stores: &mut VcsStores) -> bool {
-  let used = stores.content.as_ref().map_or(0, ContentStore::used);
+  let (used, meta) = stores
+    .content
+    .as_ref()
+    .map_or((0, 0), |content| (content.used(), content.charged()));
   let mut whole = true;
   if used > stores.charged {
     let more = used.saturating_sub(stores.charged);
-    // `lend` exposed `store.admittable()` (which includes pool extents claimable beyond the
-    // currently mapped arena), so grow the arena from the pool to cover `more` before charging.
-    store.make_room(more);
+    // Arena-backed `content_bytes` grow within §4.2 `growth_room` inside `ChunkWindows::seal` and
+    // `hand_chunks_back`; only non-arena `ContentStore::charged()` growth bypasses `ChunkWindows`
+    // and needs `make_room` (which enforces `deficit + debt <= claimable` and `absorb_debt`).
+    if meta > stores.meta_charged {
+      store.make_room(more);
+    }
     if store.budget.charge_retention(more).is_ok() {
       stores.charged = used;
+      stores.meta_charged = meta;
     } else {
       whole = false;
     }
-  } else if used < stores.charged {
+  } else {
     store
       .budget
       .credit_retention(stores.charged.saturating_sub(used));
     stores.charged = used;
+    stores.meta_charged = meta;
   }
   let charged = stores.charged;
   if let Some(content) = stores.content.as_mut() {
@@ -1726,14 +1766,15 @@ pub(crate) fn within_budget<T>(
   answer
 }
 
-/// Like [`within_budget`] with `bytes = 0`, reusing an already-measured `admittable` room count so
-/// callers that also observe a miss-ratio curve scan the shared content pool once per step.
+/// Like [`within_budget`] with `bytes = 0`, reusing an [`AdmittableRoom`] measured via
+/// [`admittable_room`] (so held image frees are charged before room is read, §4.2) while sharing
+/// a single pool scan with [`observed_in_room`].
 pub(crate) fn within_known_room<T>(
   state: &mut ShardState,
-  admittable: u64,
+  admittable: AdmittableRoom,
   step: impl FnOnce(&mut VcsStores) -> T,
 ) -> T {
-  let budget = state.vcs_stores.charged.saturating_add(admittable);
+  let budget = state.vcs_stores.charged.saturating_add(admittable.bytes());
   if let Some(content) = state.vcs_stores.content.as_mut() {
     content.set_budget(budget);
   }

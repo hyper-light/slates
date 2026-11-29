@@ -2961,12 +2961,15 @@ mod tests {
     number: usize,
   ) -> Result<slates_vcs::ContentId, slates_vcs::ContentRefused> {
     let granule = state.store.content.arena().granule();
-    let need = u64::try_from(granule).unwrap();
+    let need = u64::try_from(granule).unwrap_or(u64::MAX);
     crate::vcs_store::within_budget(state, need, |stores| {
       let mut text =
         format!("a chunk's text put past the held frees, number {number}\n").into_bytes();
       text.resize(granule, b'p');
-      stores.content_mut().unwrap().put_object(&text)
+      stores
+        .content_mut()
+        .ok_or(slates_vcs::ContentRefused::NotHeld)?
+        .put_object(&text)
     })
   }
 

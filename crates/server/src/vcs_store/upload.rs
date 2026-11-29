@@ -574,7 +574,7 @@ pub(crate) fn lend_on<R>(
   step: impl FnOnce(&Served<'_>, &mut ShardPacks) -> R,
 ) -> Option<R> {
   let began = slates_rt::futures::now_ns();
-  let admittable = state.store.admittable();
+  let admittable = super::admittable_room(state);
   let lent = super::observed_in_room(state, id, (admittable, began), |state| {
     lend_uncounted(state, (id, reader, admittable), step)
   });
@@ -598,7 +598,7 @@ pub(crate) fn lend_on<R>(
 /// [`lend_on`]'s step, uncounted.
 fn lend_uncounted<R>(
   state: &mut ShardState,
-  (id, reader, admittable): (RepositoryId, Option<&Principal>, u64),
+  (id, reader, admittable): (RepositoryId, Option<&Principal>, super::AdmittableRoom),
   step: impl FnOnce(&Served<'_>, &mut ShardPacks) -> R,
 ) -> Option<R> {
   let (head, named) = match reader {
@@ -1108,7 +1108,7 @@ fn lend_held_with_refs<R>(
   };
   let head: &[u8] = if with_refs { &hold.head } else { &[] };
   let mut packs = ShardPacks::of(state);
-  let admittable = state.store.admittable();
+  let admittable = super::admittable_room(state);
   let made = now();
   let (mut lent_at, mut worked) = (made, made);
   let lent = super::observed_in_room(state, hold.id, (admittable, began), |state| {
