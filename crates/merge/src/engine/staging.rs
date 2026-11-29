@@ -849,6 +849,24 @@ impl Green {
     self.publish_in_place(&mut staging)
   }
 
+  /// Count of deferred stage repoints that could not be committed at publish (always 0 on healthy
+  /// histories).
+  pub fn history_repoint_refusals(&self) -> u64 {
+    self.chunks.repoint_refusals()
+  }
+
+  /// Applies every deferred re-anchor repoint collected during staging, recording any publish-time
+  /// refusal on `self.chunks` rather than swallowing it.
+  fn apply_stage_repoints(&mut self, repoints: Vec<crate::history::Repoint>) {
+    for repoint in repoints {
+      if crate::history::apply_repoint(&mut self.chunks, self.content.blocks_mut(), repoint)
+        .is_err()
+      {
+        self.chunks.record_repoint_refusal();
+      }
+    }
+  }
+
   /// [`Green::publish`] of a stage held in place: once, its forks and marks taken, a later call answering none.
   fn publish_in_place(
     &mut self,
@@ -873,9 +891,7 @@ impl Green {
     }
     // The layered re-anchors' anchors name their new blocks now, with the green's (A-752 part 3c Unit A).
     if let Some(marks) = self.stage_marks.take() {
-      for repoint in marks.repoints {
-        crate::history::apply_repoint(&mut self.chunks, self.content.blocks_mut(), repoint);
-      }
+      self.apply_stage_repoints(marks.repoints);
     }
     let applied = match &mut staging.work {
       Work::Commit(committing) => core::mem::take(&mut committing.applied),

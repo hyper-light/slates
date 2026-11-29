@@ -3341,11 +3341,22 @@ fn fill_remaining_granules(state: &mut ShardState) -> Vec<ContentId> {
   })
 }
 
-/// Fills `state`'s arena free bytes with one-granule objects (`put_object`, zero non-arena
-/// `charged_bytes`), growing nothing from the pool after establishing the initial arena extent.
-fn fill_arena_with_granules(state: &mut ShardState) -> Vec<ContentId> {
+/// Fills `state`'s mapped admittable budget room (`budget.admittable()`) with one-granule objects
+/// without crossing into operation headroom, so `settle_in` charges whole with zero pool growth.
+fn fill_admittable_granules(state: &mut ShardState) -> Vec<ContentId> {
   let mut put = vec![put_initial_granule(state)];
-  put.extend(fill_remaining_granules(state));
+  let granule = state.store.content.arena().granule();
+  let room = usize::try_from(state.store.budget.admittable()).unwrap_or(0) / granule;
+  put.extend(super::within_budget(state, 0, |stores| {
+    let content = stores.content_mut().unwrap();
+    (1..=room)
+      .map(|at| {
+        let mut text = format!("granule {at} filling budget room\n").into_bytes();
+        text.resize(granule, b'f');
+        content.put_object(&text).unwrap()
+      })
+      .collect::<Vec<_>>()
+  }));
   put
 }
 
@@ -3364,61 +3375,54 @@ fn let_go_granules(state: &mut ShardState, ids: &[ContentId]) {
 /// §4.2 atomic admission on the `within_known_room` / `observed_in_room` path (upload.rs):
 /// `admittable_room` must charge held image frees (`content_holder::charge_held`) before reading
 /// `store.admittable()`, so a put past held frees under full pressure debt is refused `OverBudget`
-/// with zero arena growth, matching `within_budget`.
+/// with zero arena growth and zero `CHARGE_SHORT`, matching `within_budget`.
 #[test]
 fn t_m3c_within_known_room_charges_held_frees_before_lending() {
-  let (
-    (held_before, held_charged_before, raw_before),
-    (held_charged_after, room, granule),
-    (answer, grown),
-  ) = crate::daemon::audit_on_shard(|state| {
-    let ids = fill_arena_with_granules(state);
-    state.image_encoder.ask();
-    while !crate::content_holder::image_turn(state).caught_up {}
-    crate::verbs::publish_shard(state).unwrap();
-    let_go_granules(state, &ids);
-    let held_before = crate::content_holder::held_now(state);
-    let held_charged_before = state.vcs_stores.held_charged;
-    let claimable = u64::try_from(state.store.content.arena().claimable()).unwrap();
-    let _ = state.store.budget.mark_room();
-    state.store.budget.set_pressure(0, claimable);
-    let raw_before = state.store.admittable();
-    let before_cap = state.store.content.arena().capacity();
-    let granule = state.store.content.arena().granule();
-    let room = super::admittable_room(state);
-    let held_charged_after = state.vcs_stores.held_charged;
-    let id = RepositoryId { bytes: [1; 16] };
-    let now = slates_rt::futures::now_ns();
-    let answer = super::observed_in_room(state, id, (room, now), |state| {
-      super::within_known_room(state, room, |stores| {
-        let mut text = b"granule past held frees via within_known_room\n".to_vec();
-        text.resize(granule, b'p');
-        stores.content_mut().unwrap().put_object(&text)
-      })
-    });
-    let grown = state.store.content.arena().capacity() - before_cap;
-    (
-      (held_before, held_charged_before, raw_before),
+  let ((held_before, raw_before), (room, granule), (answer, grown, charge_short, held_short)) =
+    crate::daemon::audit_on_shard(|state| {
+      let ids = fill_admittable_granules(state);
+      state.image_encoder.ask();
+      while !crate::content_holder::image_turn(state).caught_up {}
+      crate::verbs::publish_shard(state).unwrap();
+      let_go_granules(state, &ids);
+      let held_before = crate::content_holder::held_now(state);
+      let claimable = u64::try_from(state.store.content.arena().claimable()).unwrap();
+      let _ = state.store.budget.mark_room();
+      state.store.budget.set_pressure(0, claimable);
+      let raw_before = state.store.admittable();
+      let before_cap = state.store.content.arena().capacity();
+      let granule = state.store.content.arena().granule();
+      let room = super::admittable_room(state);
+      let id = RepositoryId { bytes: [1; 16] };
+      let now = slates_rt::futures::now_ns();
+      let answer = super::observed_in_room(state, id, (room, now), |state| {
+        super::within_known_room(state, room, |stores| {
+          let mut text = b"granule past held frees via within_known_room\n".to_vec();
+          text.resize(granule, b'p');
+          stores.content_mut().unwrap().put_object(&text)
+        })
+      });
+      let grown = state.store.content.arena().capacity() - before_cap;
+      let charge_short = state
+        .refusals
+        .get(super::CHARGE_SHORT)
+        .copied()
+        .unwrap_or(0);
+      let held_short = state
+        .refusals
+        .get(crate::content_holder::IMAGE_HELD_CHARGE_SHORT)
+        .copied()
+        .unwrap_or(0);
       (
-        held_charged_after,
-        room.bytes(),
-        u64::try_from(granule).unwrap(),
-      ),
-      (answer, grown),
-    )
-  });
+        (held_before, raw_before),
+        (room.bytes(), u64::try_from(granule).unwrap()),
+        (answer, grown, charge_short, held_short),
+      )
+    });
   assert!(held_before > 0, "frees held for the committed image");
-  assert_eq!(
-    held_charged_before, 0,
-    "non-vacuity: held frees were not charged before admittable_room"
-  );
   assert!(
     raw_before > 0,
     "non-vacuity: bypassing charge_held would have exposed false admittable room ({raw_before})"
-  );
-  assert!(
-    held_charged_after > 0,
-    "admittable_room must charge held frees before reading admittable"
   );
   assert_eq!(
     room, 0,
@@ -3433,62 +3437,400 @@ fn t_m3c_within_known_room_charges_held_frees_before_lending() {
     "put past held frees via within_known_room must refuse OverBudget"
   );
   assert_eq!(grown, 0, "arena must not grow past pressure debt");
+  assert_eq!(charge_short, 0, "settle_in charged every byte whole");
+  assert_eq!(held_short, 0, "charge_held reserved every held free");
 }
 
-/// §4.2 arena growth scoping in `settle_in`: pure arena-backed `put_object` puts that fit inside
-/// existing arena free blocks (even past `budget.admittable()` into headroom) must not cause
-/// `settle_in` to claim a new pool extent via `make_room`.
+/// §4.2 atomic admission in `settle_in`: pure `Form::Window` `put_object` puts filling existing
+/// arena free blocks past mapped `budget.admittable()` (within lent `store.admittable()`) must
+/// grow from the pool and charge retention whole with zero `CHARGE_SHORT`, both on the fill and on
+/// a subsequent pool-grown put.
 #[test]
-fn t_m3c_settle_in_does_not_grow_arena_for_pure_put_object_within_capacity() {
+fn t_m3e_settle_in_charges_pure_put_object_fill_past_ledger_room_whole() {
   let (
-    (cap_before, cap_after),
-    (free_before, budget_room_before, free_after),
-    (granule, count, meta),
+    (free_before, ledger_room_before),
+    (grown_fill, short_fill, charged_fill, used_fill),
+    (short_next, charged_next, used_next),
   ) = crate::daemon::audit_on_shard(|state| {
     let _first = put_initial_granule(state);
-    let granule = state.store.content.arena().granule();
     let cap_before = state.store.content.arena().capacity();
     let free_before = u64::try_from(state.store.content.arena().free_bytes()).unwrap();
-    let budget_room_before = state.store.budget.admittable();
-    let ids = fill_remaining_granules(state);
-    let cap_after = state.store.content.arena().capacity();
-    let free_after = state.store.content.arena().free_bytes();
-    let meta = (
-      state.vcs_stores.meta_charged,
-      state.vcs_stores.content().map_or(0, ContentStore::charged),
-    );
+    let ledger_room_before = state.store.budget.admittable();
+    let _ids = fill_remaining_granules(state);
+    let grown_fill = state.store.content.arena().capacity() - cap_before;
+    let short_fill = state
+      .refusals
+      .get(super::CHARGE_SHORT)
+      .copied()
+      .unwrap_or(0);
+    let charged_fill = state.vcs_stores.charged;
+    let used_fill = state.vcs_stores.content().map_or(0, ContentStore::used);
+    let granule = state.store.content.arena().granule();
+    let need = u64::try_from(granule).unwrap();
+    let _next = super::within_budget(state, need, |stores| {
+      let mut text = b"follow-up granule past full arena\n".to_vec();
+      text.resize(granule, b'n');
+      stores.content_mut().unwrap().put_object(&text).unwrap()
+    });
+    let short_next = state
+      .refusals
+      .get(super::CHARGE_SHORT)
+      .copied()
+      .unwrap_or(0);
+    let charged_next = state.vcs_stores.charged;
+    let used_next = state.vcs_stores.content().map_or(0, ContentStore::used);
     (
-      (cap_before, cap_after),
-      (free_before, budget_room_before, free_after),
-      (granule, ids.len(), meta),
+      (free_before, ledger_room_before),
+      (grown_fill, short_fill, charged_fill, used_fill),
+      (short_next, charged_next, used_next),
     )
   });
   assert!(
-    free_before > budget_room_before,
-    "non-vacuity: filling the arena crosses headroom ({free_before} > {budget_room_before})"
-  );
-  assert!(count > 0, "granule objects were put into the arena");
-  assert_eq!(
-    cap_after, cap_before,
-    "settle_in must not grow the arena for pure put_object puts fitting in existing capacity"
+    free_before > ledger_room_before,
+    "non-vacuity: filling the arena crosses mapped budget.admittable() ({free_before} <= {ledger_room_before})"
   );
   assert!(
-    free_after < granule,
-    "arena free bytes filled to under one granule ({free_after} >= {granule})"
+    grown_fill > 0,
+    "settle_in must grow from the pool to cover retention past headroom"
   );
-  assert_eq!(meta, (0, 0), "non-arena meta_charged stays zero");
+  assert_eq!(
+    (short_fill, charged_fill),
+    (0, used_fill),
+    "pure put_object fill past ledger room must settle whole with zero CHARGE_SHORT"
+  );
+  assert_eq!(
+    (short_next, charged_next),
+    (0, used_next),
+    "follow-up put must stay charged whole with zero CHARGE_SHORT"
+  );
+}
+
+/// Puts enough heap-backed `Form::Derived` nodes (never calling `ContentStore::charge`) inside
+/// `within_budget(0, ...)` to exceed mapped `budget.admittable()`, returning
+/// `(added_bytes, ledger_room_before, grown, charge_short, charged, used, non_arena_charged)`.
+fn put_derived_past_ledger_room(state: &mut ShardState) -> (u64, u64, usize, u64, u64, u64, u64) {
+  let window = state.store.content.chunk_bytes();
+  let ledger_room = state.store.budget.admittable();
+  let cap_before = state.store.content.arena().capacity();
+  let used_before = state.vcs_stores.content().map_or(0, ContentStore::used);
+  let count = usize::try_from(ledger_room / u64::try_from(window).unwrap()).unwrap() + 2;
+  // Format: `encode_derived(&[], payload)` prepends a 4-byte `u32` name count.
+  let payload_len = window.saturating_sub(4);
+  super::within_budget(state, 0, |stores| {
+    let content = stores.content_mut().unwrap();
+    for at in 0..count {
+      let mut payload = format!("derived node {at}\n").into_bytes();
+      payload.resize(payload_len, b'd');
+      content.put_derived(&[], &payload).unwrap();
+    }
+  });
+  let used_after = state.vcs_stores.content().map_or(0, ContentStore::used);
+  let non_arena = state.vcs_stores.content().map_or(0, ContentStore::charged);
+  (
+    used_after.saturating_sub(used_before),
+    ledger_room,
+    state.store.content.arena().capacity() - cap_before,
+    state
+      .refusals
+      .get(super::CHARGE_SHORT)
+      .copied()
+      .unwrap_or(0),
+    state.vcs_stores.charged,
+    used_after,
+    non_arena,
+  )
+}
+
+/// Puts enough heap-backed `Form::Table` entries (`put_tables(..., 0, 0)`, never calling
+/// `ContentStore::charge`) inside `within_budget(0, ...)` to exceed mapped `budget.admittable()`.
+fn put_tables_past_ledger_room(state: &mut ShardState) -> (u64, u64, usize, u64, u64, u64, u64) {
+  let window = state.store.content.chunk_bytes();
+  let ledger_room = state.store.budget.admittable();
+  let cap_before = state.store.content.arena().capacity();
+  let used_before = state.vcs_stores.content().map_or(0, ContentStore::used);
+  let count = usize::try_from(ledger_room / u64::try_from(window).unwrap()).unwrap() + 2;
+  super::within_budget(state, 0, |stores| {
+    let content = stores.content_mut().unwrap();
+    for at in 0..count {
+      let mut table = format!("table entry {at}\n").into_bytes();
+      table.resize(window, b't');
+      content.put_tables(&[table.as_slice()], 0, 0).unwrap();
+    }
+  });
+  let used_after = state.vcs_stores.content().map_or(0, ContentStore::used);
+  let non_arena = state.vcs_stores.content().map_or(0, ContentStore::charged);
+  (
+    used_after.saturating_sub(used_before),
+    ledger_room,
+    state.store.content.arena().capacity() - cap_before,
+    state
+      .refusals
+      .get(super::CHARGE_SHORT)
+      .copied()
+      .unwrap_or(0),
+    state.vcs_stores.charged,
+    used_after,
+    non_arena,
+  )
+}
+
+/// Asserts that a heap-backed content form (`Form::Derived` or `Form::Table`) exceeded mapped
+/// `budget.admittable()` without touching `ContentStore::charged()`, grew from the pool, and
+/// settled whole with zero `CHARGE_SHORT`.
+fn assert_heap_form_settled(
+  label: &str,
+  (added, room, grown, short, charged, used, non_arena): (u64, u64, usize, u64, u64, u64, u64),
+) {
+  assert!(
+    added > room,
+    "non-vacuity ({label}): added {added} must exceed mapped budget room {room}"
+  );
+  assert_eq!(
+    non_arena, 0,
+    "non-vacuity ({label}): form must not touch ContentStore::charged()"
+  );
+  assert!(grown > 0, "{label} past ledger room must grow from pool");
+  assert_eq!(
+    (short, charged),
+    (0, used),
+    "{label} past ledger room must settle whole with zero CHARGE_SHORT"
+  );
+}
+
+/// §4.2 atomic admission in `settle_in`: heap-backed `Form::Derived` (`put_derived`) and
+/// `Form::Table` (`put_tables`) increment `content_bytes` without calling `ChunkWindows::seal` or
+/// `ContentStore::charge`. When they exceed mapped `budget.admittable()` within lent pool room,
+/// `settle_in` must grow from the pool and charge retention whole with zero `CHARGE_SHORT`.
+#[test]
+fn t_m3e_settle_in_charges_heap_backed_derived_and_tables_past_ledger_room() {
+  let (derived, tables) = crate::daemon::audit_on_shard(|state| {
+    let window = state.store.content.chunk_bytes();
+    state.vcs_stores.content_made(window).unwrap();
+    let derived = put_derived_past_ledger_room(state);
+    let tables = put_tables_past_ledger_room(state);
+    (derived, tables)
+  });
+  assert_heap_form_settled("Form::Derived", derived);
+  assert_heap_form_settled("Form::Table", tables);
+}
+
+/// §4.2 atomic admission in `settle_in`: when a volume reservation consumes all mapped
+/// `budget.admittable()` while the arena still has free blocks and the pool has room, a
+/// `put_object` into those free blocks must grow from the pool at settle and charge retention
+/// whole with zero `CHARGE_SHORT`.
+#[test]
+fn t_m3e_settle_in_charges_put_object_behind_volume_reservation() {
+  let ((free_before, granule, room_after_reserve), (grown, short, charged, used)) =
+    crate::daemon::audit_on_shard(|state| {
+      let _first = put_initial_granule(state);
+      let granule = state.store.content.arena().granule();
+      let ledger_room = state.store.budget.admittable();
+      let reserved = state.store.reserve(ledger_room).unwrap();
+      let room_after_reserve = state.store.budget.admittable();
+      let free_before = state.store.content.arena().free_bytes();
+      let cap_before = state.store.content.arena().capacity();
+      super::within_budget(state, 0, |stores| {
+        let mut text = b"granule behind volume reservation\n".to_vec();
+        text.resize(granule, b'r');
+        stores.content_mut().unwrap().put_object(&text).unwrap();
+      });
+      let grown = state.store.content.arena().capacity() - cap_before;
+      let short = state
+        .refusals
+        .get(super::CHARGE_SHORT)
+        .copied()
+        .unwrap_or(0);
+      let charged = state.vcs_stores.charged;
+      let used = state.vcs_stores.content().map_or(0, ContentStore::used);
+      state.store.budget.release(reserved);
+      (
+        (free_before, granule, room_after_reserve),
+        (grown, short, charged, used),
+      )
+    });
+  assert!(
+    free_before >= granule,
+    "non-vacuity: arena has a free block before put ({free_before} < {granule})"
+  );
+  assert_eq!(
+    room_after_reserve, 0,
+    "non-vacuity: volume reservation consumed mapped budget.admittable()"
+  );
+  assert!(
+    grown > 0,
+    "settle_in must grow from pool when volume reservation occupies mapped budget room"
+  );
+  assert_eq!(
+    (short, charged),
+    (0, used),
+    "put_object behind volume reservation must settle whole with zero CHARGE_SHORT"
+  );
+}
+
+/// Runs `git_derive` and `git_encode` to completion while a volume reservation consumes mapped
+/// `budget.admittable()`, verifying both do real work and `settle` runs after `lent_state` hands
+/// back the real arena (zero `CHARGE_SHORT`, `charged == used`).
+fn assert_derive_and_encode_settle_after_lend(state: &mut ShardState, repository: RepositoryId) {
+  let due_before = state
+    .vcs_stores
+    .git_ref(repository)
+    .is_some_and(|(_, store)| store.repository.derivations_due());
+  let unencoded_before = state
+    .vcs_stores
+    .git_ref(repository)
+    .is_some_and(|(_, store)| store.repository.first_unencoded().is_some());
+  assert!(due_before, "non-vacuity: repository has derivations due");
+  assert!(
+    unencoded_before,
+    "non-vacuity: repository has unencoded version"
+  );
+  let derived_before = state
+    .refusals
+    .get(super::git_derive::DERIVED)
+    .copied()
+    .unwrap_or(0);
+  let encoded_before = state
+    .refusals
+    .get(super::git_encode::ENCODED)
+    .copied()
+    .unwrap_or(0);
+  let ledger_room = state.store.budget.admittable();
+  let reserved = state.store.reserve(ledger_room).unwrap();
+  assert_eq!(state.store.budget.admittable(), 0);
+  derive_settled(state, repository);
+  while super::git_encode::turn(state, repository) == super::git_encode::Turned::More {}
+  let derived_after = state
+    .refusals
+    .get(super::git_derive::DERIVED)
+    .copied()
+    .unwrap_or(0);
+  let encoded_after = state
+    .refusals
+    .get(super::git_encode::ENCODED)
+    .copied()
+    .unwrap_or(0);
+  let short = state
+    .refusals
+    .get(super::CHARGE_SHORT)
+    .copied()
+    .unwrap_or(0);
+  let charged = state.vcs_stores.charged;
+  let used = state.vcs_stores.content().map_or(0, ContentStore::used);
+  state.store.budget.release(reserved);
+  assert!(
+    derived_after > derived_before,
+    "non-vacuity: git_derive derived at least one version"
+  );
+  assert!(
+    encoded_after > encoded_before,
+    "non-vacuity: git_encode encoded at least one version"
+  );
+  assert_eq!(
+    (short, charged),
+    (0, used),
+    "git_derive/git_encode must settle after lent_state returns the real pool"
+  );
+}
+
+/// Leaves held image frees uncharged under full pressure debt and asserts `turn` invokes
+/// `charge_held` before lending room so `store.admittable()` drops below one granule.
+fn assert_turn_charges_held_frees(
+  state: &mut ShardState,
+  label: &str,
+  turn: impl FnOnce(&mut ShardState),
+) {
+  let ids = fill_admittable_granules(state);
+  let granule = u64::try_from(state.store.content.arena().granule()).unwrap();
+  state.image_encoder.ask();
+  while !crate::content_holder::image_turn(state).caught_up {}
+  crate::verbs::publish_shard(state).unwrap();
+  let_go_granules(state, &ids);
+  let held_before = crate::content_holder::held_now(state);
+  let claimable = u64::try_from(state.store.content.arena().claimable()).unwrap();
+  let _ = state.store.budget.mark_room();
+  state.store.budget.set_pressure(0, claimable);
+  let raw_before = state.store.admittable();
+  assert!(
+    held_before >= granule && raw_before >= held_before,
+    "non-vacuity ({label}): held frees ({held_before}) uncharged before turn (raw {raw_before})"
+  );
+  turn(state);
+  let room_after = state.store.admittable();
+  let held_short = state
+    .refusals
+    .get(crate::content_holder::IMAGE_HELD_CHARGE_SHORT)
+    .copied()
+    .unwrap_or(0);
+  state.store.budget.set_pressure(0, 0);
+  state.image_encoder.ask();
+  while !crate::content_holder::image_turn(state).caught_up {}
+  crate::verbs::publish_shard(state).unwrap();
+  crate::content_holder::borrow_closed(state);
+  assert!(
+    room_after <= raw_before.saturating_sub(held_before) && room_after < granule,
+    "{label} must charge held image frees before lending room (after {room_after}, before {raw_before}, held {held_before})"
+  );
+  assert_eq!(
+    held_short, 0,
+    "{label}: all held frees reserved without shortfall"
+  );
+}
+
+/// §4.2 admission ordering in `git_derive::turn` and `git_encode::turn`: `settle` must run after
+/// `lent_state` returns the real chunk arena (so `make_room` can claim pool room when mapped
+/// `budget.admittable()` is consumed by a volume reservation, with zero `CHARGE_SHORT`), and
+/// `charge_held` must run before `lend` so deferred image frees count against admission.
+#[test]
+fn t_m3e_git_derive_and_encode_charge_held_frees_and_settle_after_lend() {
+  crate::test_store::run_on_stored_shard(|| async {
+    let (repo_settle, root1) = crate::test_store::created(&owner(), git("derive-settle")).await;
+    let files1 = [(b"README".to_vec(), vec![b'x'; 8192])];
+    let (objects1, commit1) = commit_of(&files1, &[], FIRST_DATE);
+    let tree1 = tree_of(&objects1);
+    push_through_awaited((repo_settle, root1), &objects1, (None, commit1, tree1)).await;
+    on_state(|state| assert_derive_and_encode_settle_after_lend(state, repo_settle));
+
+    let (repo_held, root2) = crate::test_store::created(&owner(), git("derive-held")).await;
+    let files2 = [(b"README".to_vec(), vec![b'y'; 8192])];
+    let (objects2, commit2) = commit_of(&files2, &[], FIRST_DATE.saturating_add(1));
+    let tree2 = tree_of(&objects2);
+    push_through_awaited((repo_held, root2), &objects2, (None, commit2, tree2)).await;
+    on_state(|state| {
+      assert!(
+        state
+          .vcs_stores
+          .git_ref(repo_held)
+          .is_some_and(|(_, store)| store.repository.derivations_due()),
+        "non-vacuity: fresh repo has derivations due"
+      );
+      assert_turn_charges_held_frees(state, "git_derive::turn", |state| {
+        let _ = super::git_derive::turn(state, repo_held);
+      });
+      derive_settled(state, repo_held);
+      assert!(
+        state
+          .vcs_stores
+          .git_ref(repo_held)
+          .is_some_and(|(_, store)| store.repository.first_unencoded().is_some()),
+        "non-vacuity: derived repo has unencoded version"
+      );
+      assert_turn_charges_held_frees(state, "git_encode::turn", |state| {
+        let _ = super::git_encode::turn(state, repo_held);
+      });
+    });
+  });
 }
 
 /// §4.2 pressure-debt enforcement in `settle_in` for non-arena `ContentStore::charge`: when
 /// pressure debt equals the pool's claimable bytes, `settle_in` must not grow the arena past the
-/// debt (leaving `charged` and `meta_charged` unchanged and counting `CHARGE_SHORT`); once pressure
-/// clears, the next `settle` grows from the pool and trues up both `charged` and `meta_charged`.
+/// debt (leaving `charged` unchanged and counting `CHARGE_SHORT`); once pressure clears, the next
+/// `settle` grows from the pool and trues up `charged` to `ContentStore::used()`.
 #[test]
 fn t_m3c_settle_in_charge_respects_pressure_debt_and_recovers_when_cleared() {
   let (
-    (initial_charged, initial_meta, charge_bytes),
-    (grown_debt, short_debt, charged_debt, meta_debt),
-    (grown_clear, short_clear, charged_clear, meta_clear, used_clear, meta_after_discharge),
+    initial_charged,
+    (grown_debt, short_debt, charged_debt),
+    (grown_clear, short_clear, charged_clear, used_clear, charged_after, used_after),
   ) = crate::git_push::tests::on_stored_shard_with(["settle-debt"], |state, [_id]| {
     let current_cap = state.store.budget.capacity();
     let pool_room = state.store.admittable();
@@ -3499,7 +3841,6 @@ fn t_m3c_settle_in_charge_respects_pressure_debt_and_recovers_when_cleared() {
     let chunk = u64::try_from(state.store.content.chunk_bytes()).unwrap();
     let charge_bytes = current_cap.saturating_add(chunk).min(pool_room);
     let initial_charged = state.vcs_stores.charged;
-    let initial_meta = state.vcs_stores.meta_charged;
     let budget = initial_charged.saturating_add(pool_room);
     let content = state.vcs_stores.content_mut().expect("content store");
     content.set_budget(budget);
@@ -3516,7 +3857,6 @@ fn t_m3c_settle_in_charge_respects_pressure_debt_and_recovers_when_cleared() {
       .copied()
       .unwrap_or(0);
     let charged_debt = state.vcs_stores.charged;
-    let meta_debt = state.vcs_stores.meta_charged;
     state.store.budget.set_pressure(0, 0);
     super::settle(state);
     let grown_clear = state.store.content.arena().capacity() - cap_before;
@@ -3526,7 +3866,6 @@ fn t_m3c_settle_in_charge_respects_pressure_debt_and_recovers_when_cleared() {
       .copied()
       .unwrap_or(0);
     let charged_clear = state.vcs_stores.charged;
-    let meta_clear = state.vcs_stores.meta_charged;
     let used_clear = state.vcs_stores.content().map_or(0, ContentStore::used);
     super::within_budget(state, 0, |stores| {
       stores
@@ -3535,17 +3874,18 @@ fn t_m3c_settle_in_charge_respects_pressure_debt_and_recovers_when_cleared() {
         .discharge(charge_bytes)
         .expect("discharge test charge");
     });
-    let meta_after_discharge = state.vcs_stores.meta_charged;
+    let charged_after = state.vcs_stores.charged;
+    let used_after = state.vcs_stores.content().map_or(0, ContentStore::used);
     (
-      (initial_charged, initial_meta, charge_bytes),
-      (grown_debt, short_debt, charged_debt, meta_debt),
+      initial_charged,
+      (grown_debt, short_debt, charged_debt),
       (
         grown_clear,
         short_clear,
         charged_clear,
-        meta_clear,
         used_clear,
-        meta_after_discharge,
+        charged_after,
+        used_after,
       ),
     )
   });
@@ -3555,13 +3895,12 @@ fn t_m3c_settle_in_charge_respects_pressure_debt_and_recovers_when_cleared() {
     "refused settle under debt counts CHARGE_SHORT"
   );
   assert_eq!(
-    (charged_debt, meta_debt),
-    (initial_charged, initial_meta),
-    "failed charge_retention leaves charged and meta_charged unchanged"
+    charged_debt, initial_charged,
+    "failed charge_retention leaves charged unchanged"
   );
   assert!(
     grown_clear > 0,
-    "clearing pressure allows settle_in to grow from the pool for pending meta charge"
+    "clearing pressure allows settle_in to grow from the pool for pending charge"
   );
   assert_eq!(short_clear, 1, "no further CHARGE_SHORT after recovery");
   assert_eq!(
@@ -3569,12 +3908,8 @@ fn t_m3c_settle_in_charge_respects_pressure_debt_and_recovers_when_cleared() {
     "shard charge matches content store used bytes after recovery"
   );
   assert_eq!(
-    meta_clear,
-    initial_meta.saturating_add(charge_bytes),
-    "meta_charged tracks ContentStore::charged() after recovery"
-  );
-  assert_eq!(
-    meta_after_discharge, initial_meta,
-    "meta_charged resets cleanly on discharge"
+    (charged_after, used_after),
+    (initial_charged, initial_charged),
+    "shard charge credits cleanly on discharge"
   );
 }

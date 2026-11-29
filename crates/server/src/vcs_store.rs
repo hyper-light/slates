@@ -263,9 +263,6 @@ pub(crate) struct VcsStores {
   replica_begun: BTreeMap<RepositoryId, u64>,
   /// What the content store holds of the shard's budget, charged as retention.
   charged: u64,
-  /// The non-arena heap-charged share of [`VcsStores::charged`] (`ContentStore::charged()`):
-  /// index rows, recent-read metadata, and other charges that bypass `ChunkWindows::seal`.
-  meta_charged: u64,
   /// What the frees held for an image hold of the shard's budget, taken as a reservation is
   /// (`content_holder::charge_held`): at most the held frees, their blocks still allocated.
   pub(crate) held_charged: u64,
@@ -1575,22 +1572,13 @@ fn lend(store: &mut Store, stores: &mut VcsStores, bytes: u64) {
 /// Trues the shard's charge up to what the content store holds after a step, and sets the content store's budget back
 /// to what is charged (module docs). Whether the shard took every byte the step held ([`CHARGE_SHORT`] otherwise).
 fn settle_in(store: &mut Store, stores: &mut VcsStores) -> bool {
-  let (used, meta) = stores
-    .content
-    .as_ref()
-    .map_or((0, 0), |content| (content.used(), content.charged()));
+  let used = stores.content.as_ref().map_or(0, ContentStore::used);
   let mut whole = true;
   if used > stores.charged {
     let more = used.saturating_sub(stores.charged);
-    // Arena-backed `content_bytes` grow within §4.2 `growth_room` inside `ChunkWindows::seal` and
-    // `hand_chunks_back`; only non-arena `ContentStore::charged()` growth bypasses `ChunkWindows`
-    // and needs `make_room` (which enforces `deficit + debt <= claimable` and `absorb_debt`).
-    if meta > stores.meta_charged {
-      store.make_room(more);
-    }
+    store.make_room(more);
     if store.budget.charge_retention(more).is_ok() {
       stores.charged = used;
-      stores.meta_charged = meta;
     } else {
       whole = false;
     }
@@ -1599,7 +1587,6 @@ fn settle_in(store: &mut Store, stores: &mut VcsStores) -> bool {
       .budget
       .credit_retention(stores.charged.saturating_sub(used));
     stores.charged = used;
-    stores.meta_charged = meta;
   }
   let charged = stores.charged;
   if let Some(content) = stores.content.as_mut() {

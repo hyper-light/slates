@@ -437,6 +437,8 @@ pub(crate) struct Chunks {
   /// Running byte charge of all live `PieceTrees` nodes (`TREE_NODE_BYTES` per live node), swapped
   /// in [`ChunkCounters`] so published readers between staging steps never see staged node allocations.
   tree_nodes_bytes: usize,
+  /// Count of deferred stage repoints that could not be committed at publish ([`apply_repoint`]).
+  repoint_refusals: u64,
 }
 
 impl Chunks {
@@ -455,6 +457,16 @@ impl Chunks {
   /// The layers reads have examined, in all ([`Chunks::resolve_into`]).
   pub(crate) fn layers_examined(&self) -> u64 {
     self.examined.get()
+  }
+
+  /// Records a deferred stage repoint that could not be committed at publish ([`apply_repoint`]).
+  pub(crate) fn record_repoint_refusal(&mut self) {
+    self.repoint_refusals = self.repoint_refusals.saturating_add(1);
+  }
+
+  /// Count of deferred stage repoints refused at publish (always 0 on healthy histories).
+  pub(crate) fn repoint_refusals(&self) -> u64 {
+    self.repoint_refusals
   }
 
   /// Bytes charged for all live piece-tree nodes and `BytePlaces` indexes.
@@ -2257,22 +2269,68 @@ enum RepointKind {
   },
 }
 
+/// Why a deferred stage repoint could not be committed at publish ([`apply_repoint`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepointRefused {
+  /// A layered repoint's anchor chunk slot was missing or freed before publish.
+  MissingLayerAnchor,
+  /// A piece-tree step's held prior block was missing at publish.
+  MissingOldBlock,
+  /// A piece-tree step's `PathTree` or anchor chunk slot was missing at publish.
+  MissingTreeAnchor,
+  /// A piece-tree step's `BytePlaces::change` refused the deferred change at publish.
+  PlacesChange,
+  /// A piece-tree step's `PieceTrees::rebuild` or version slot fill failed at publish.
+  FillVersion,
+}
+
+/// Releases temporary block holds owned by a `RepointKind::TreeStep` on an early failure path.
+fn release_tree_repoint_holds(
+  blocks: &mut Blocks,
+  swap_anchor: Option<(Block, usize)>,
+  old_block: Block,
+) {
+  if let Some((new_block, _)) = swap_anchor {
+    blocks.release(new_block);
+  }
+  blocks.release(old_block);
+}
+
+/// Verifies that a deferred `RepointKind::TreeStep`'s tree, anchor slot (when swapping), and
+/// version handles are all live before mutating `PathTree::places` or `anchor`.
+fn check_tree_repoint(
+  chunks: &Chunks,
+  (tree, prev_version, new_version): (PathTreeHandle, TreeVersionHandle, TreeVersionHandle),
+  swaps_anchor: bool,
+) -> Result<(), RepointRefused> {
+  let path_tree = chunks
+    .path_tree(tree)
+    .ok_or(RepointRefused::MissingTreeAnchor)?;
+  if swaps_anchor && !matches!(chunks.slots.get(path_tree.anchor), Some(Some(_))) {
+    return Err(RepointRefused::MissingTreeAnchor);
+  }
+  if chunks.tree_version(prev_version).is_none() || chunks.tree_version(new_version).is_none() {
+    return Err(RepointRefused::FillVersion);
+  }
+  Ok(())
+}
+
 /// Swaps `tree`'s anchor chunk to `Source::Block { block: new_block, len: new_len }`, updating
-/// `chunks.bytes`/`chunks.named` and letting go the replaced block (or releasing `new_block` if
-/// the tree or slot is gone).
+/// `chunks.bytes`/`chunks.named` and letting go the replaced block (or releasing `new_block` and
+/// returning [`RepointRefused::MissingTreeAnchor`] if the tree or slot is gone).
 fn swap_tree_anchor(
   chunks: &mut Chunks,
   blocks: &mut Blocks,
   tree: PathTreeHandle,
   (new_block, new_len): (Block, usize),
-) {
+) -> Result<(), RepointRefused> {
   let Some(anchor) = chunks.path_tree(tree).map(|path_tree| path_tree.anchor) else {
     blocks.release(new_block);
-    return;
+    return Err(RepointRefused::MissingTreeAnchor);
   };
   let Some(Some((source, _))) = chunks.slots.get_mut(anchor) else {
     blocks.release(new_block);
-    return;
+    return Err(RepointRefused::MissingTreeAnchor);
   };
   let old_len = source.len();
   let previous = std::mem::replace(
@@ -2285,29 +2343,49 @@ fn swap_tree_anchor(
   chunks.bytes = chunks.bytes.saturating_sub(old_len).saturating_add(new_len);
   chunks.named = chunks.named.saturating_sub(old_len).saturating_add(new_len);
   previous.let_go(blocks);
+  Ok(())
 }
 
-/// Commits a deferred `RepointKind::TreeStep` at stage publish.
+/// Commits a deferred `RepointKind::TreeStep` at stage publish, returning a typed refusal on any
+/// missing handle/block or piece-tree failure without leaking temporary block holds.
 fn apply_tree_repoint(
   chunks: &mut Chunks,
   blocks: &mut Blocks,
-  (tree, prev_version, new_version): (PathTreeHandle, TreeVersionHandle, TreeVersionHandle),
+  handles: (PathTreeHandle, TreeVersionHandle, TreeVersionHandle),
   (swap_anchor, old_block, seq, parts): (Option<(Block, usize)>, Block, u64, Vec<Part>),
-) {
-  if let Some(before) = blocks.bytes(old_block)
-    && let Some(made_parts) = apply_places_change_staged(chunks, tree, seq, before, &parts)
-  {
-    let _ = chunks.fill_tree_version(prev_version, new_version, &made_parts);
+) -> Result<(), RepointRefused> {
+  let (tree, prev_version, new_version) = handles;
+  if let Err(err) = check_tree_repoint(chunks, handles, swap_anchor.is_some()) {
+    release_tree_repoint_holds(blocks, swap_anchor, old_block);
+    return Err(err);
   }
-  if let Some(swap) = swap_anchor {
-    swap_tree_anchor(chunks, blocks, tree, swap);
-  }
+  let Some(before) = blocks.bytes(old_block) else {
+    release_tree_repoint_holds(blocks, swap_anchor, old_block);
+    return Err(RepointRefused::MissingOldBlock);
+  };
+  let Some(made_parts) = apply_places_change_staged(chunks, tree, seq, before, &parts) else {
+    release_tree_repoint_holds(blocks, swap_anchor, old_block);
+    return Err(RepointRefused::PlacesChange);
+  };
+  let filled = chunks.fill_tree_version(prev_version, new_version, &made_parts);
+  let swapped = match swap_anchor {
+    Some(swap) => swap_tree_anchor(chunks, blocks, tree, swap),
+    None => Ok(()),
+  };
   blocks.release(old_block);
+  if filled.is_none() {
+    return Err(RepointRefused::FillVersion);
+  }
+  swapped
 }
 
 /// Commits `repoint` at stage publish: swaps a layered anchor's block or applies a deferred
 /// piece-tree step and releases temporary block holds.
-pub(crate) fn apply_repoint(chunks: &mut Chunks, blocks: &mut Blocks, repoint: Repoint) {
+pub(crate) fn apply_repoint(
+  chunks: &mut Chunks,
+  blocks: &mut Blocks,
+  repoint: Repoint,
+) -> Result<(), RepointRefused> {
   match repoint.0 {
     RepointKind::Layer {
       anchor, block, len, ..
@@ -2315,8 +2393,10 @@ pub(crate) fn apply_repoint(chunks: &mut Chunks, blocks: &mut Blocks, repoint: R
       if let Some(Some((source, _))) = chunks.slots.get_mut(anchor) {
         let previous = std::mem::replace(source, Source::Block { block, len });
         previous.let_go(blocks);
+        Ok(())
       } else {
         blocks.release(block);
+        Err(RepointRefused::MissingLayerAnchor)
       }
     }
     RepointKind::TreeStep {
@@ -3515,7 +3595,7 @@ mod tests {
       &mut repoints,
     );
     for repoint in repoints {
-      apply_repoint(chunks, files.blocks_mut(), repoint);
+      assert_eq!(apply_repoint(chunks, files.blocks_mut(), repoint), Ok(()));
     }
     let (value, anchored) = match anchored {
       Some(done) => (done.value, true),
@@ -4200,5 +4280,221 @@ mod tests {
     assert!(chunks.retire_path_tree(stale).is_none());
     assert_stale_path_tree_value_leaves_fresh_intact(&mut chunks, &mut files, (stale, fresh));
     assert!(chunks.path_tree(fresh).is_some());
+  }
+
+  /// Builds a live single-version `PathTree` backed by `files["old"]` for `apply_repoint` refusal
+  /// tests, returning `(tree, anchor_slot, prev_version, new_version, old_block)`.
+  fn setup_tree_repoint_fixture(
+    chunks: &mut Chunks,
+    files: &mut Files,
+    prev_len: u64,
+  ) -> (
+    PathTreeHandle,
+    usize,
+    TreeVersionHandle,
+    TreeVersionHandle,
+    Block,
+  ) {
+    files.insert("old", b"0123456789abcdef".to_vec());
+    let old_block = files.hold_block_of("old").unwrap();
+    let anchor = chunks.add_source(Source::Block {
+      block: old_block,
+      len: 16,
+    });
+    chunks.retain(anchor);
+    let (places, _) = BytePlaces::first(16);
+    let tree = chunks.alloc_path_tree(PathTree {
+      anchor,
+      places,
+      next_seq: 1,
+      live_seqs: std::collections::BTreeMap::from([(0, 1), (1, 1)]),
+      latest_runs: 1,
+    });
+    let prev = chunks
+      .alloc_tree_version_of_runs(&[Run {
+        source: IDENTITIES,
+        at: 0,
+        len: prev_len,
+      }])
+      .unwrap();
+    let next = chunks.alloc_empty_tree_version();
+    (tree, anchor, prev, next, old_block)
+  }
+
+  /// Asserts that `chunks.slots[anchor]` still holds `expected` as its `Source::Block`.
+  fn assert_anchor_block(chunks: &Chunks, anchor: usize, expected: Block) {
+    let found = match chunks.slots.get(anchor) {
+      Some(Some((Source::Block { block, .. }, _))) => Some(*block),
+      _ => None,
+    };
+    assert_eq!(
+      found,
+      Some(expected),
+      "anchor block changed on early refusal"
+    );
+  }
+
+  /// Exercises pre-places `apply_repoint` refusals (missing layer anchor, stale tree handle,
+  /// stale target version, unordered `BytePlaces::change`, missing old block), asserting each
+  /// returns its typed `RepointRefused` and leaves the anchor intact.
+  fn assert_repoint_precheck_refusals(
+    chunks: &mut Chunks,
+    files: &mut Files,
+    (tree, anchor, prev, next, old_block): (
+      PathTreeHandle,
+      usize,
+      TreeVersionHandle,
+      TreeVersionHandle,
+      Block,
+    ),
+  ) {
+    let layer_block = files.hold_block_of("swap").unwrap();
+    assert_eq!(
+      apply_repoint(
+        chunks,
+        files.blocks_mut(),
+        Repoint(RepointKind::Layer {
+          anchor: 99,
+          block: layer_block,
+          len: 16,
+          number: 1,
+          starts: Vec::new(),
+        }),
+      ),
+      Err(RepointRefused::MissingLayerAnchor)
+    );
+    let (stale_tree, _fresh_tree) = alloc_reused_path_tree_pair(chunks);
+    let swap = files.hold_block_of("swap").unwrap();
+    files.blocks_mut().hold(old_block);
+    assert_eq!(
+      apply_repoint(
+        chunks,
+        files.blocks_mut(),
+        Repoint(RepointKind::TreeStep {
+          tree: stale_tree,
+          prev_version: prev,
+          new_version: next,
+          swap_anchor: Some((swap, 16)),
+          old_block,
+          seq: 1,
+          parts: vec![Part::Kept { from: 0, len: 16 }],
+        }),
+      ),
+      Err(RepointRefused::MissingTreeAnchor)
+    );
+    let (stale_ver, _fresh_ver) = alloc_reused_tree_version_pair(chunks);
+    let swap = files.hold_block_of("swap").unwrap();
+    files.blocks_mut().hold(old_block);
+    assert_eq!(
+      apply_repoint(
+        chunks,
+        files.blocks_mut(),
+        Repoint(RepointKind::TreeStep {
+          tree,
+          prev_version: prev,
+          new_version: stale_ver,
+          swap_anchor: Some((swap, 16)),
+          old_block,
+          seq: 1,
+          parts: vec![Part::Kept { from: 0, len: 16 }],
+        }),
+      ),
+      Err(RepointRefused::FillVersion)
+    );
+    assert_anchor_block(chunks, anchor, old_block);
+  }
+
+  /// Exercises `PlacesChange`, `MissingOldBlock`, and post-places `PieceTrees::rebuild`
+  /// (`FillVersion`) refusals from `apply_repoint`.
+  fn assert_repoint_places_and_fill_refusals(
+    chunks: &mut Chunks,
+    files: &mut Files,
+    (tree, anchor, prev, next, old_block): (
+      PathTreeHandle,
+      usize,
+      TreeVersionHandle,
+      TreeVersionHandle,
+      Block,
+    ),
+  ) {
+    let swap = files.hold_block_of("swap").unwrap();
+    files.blocks_mut().hold(old_block);
+    assert_eq!(
+      apply_repoint(
+        chunks,
+        files.blocks_mut(),
+        Repoint(RepointKind::TreeStep {
+          tree,
+          prev_version: prev,
+          new_version: next,
+          swap_anchor: Some((swap, 16)),
+          old_block,
+          seq: 1,
+          parts: vec![
+            Part::Kept { from: 8, len: 8 },
+            Part::Kept { from: 0, len: 8 },
+          ],
+        }),
+      ),
+      Err(RepointRefused::PlacesChange)
+    );
+    assert_anchor_block(chunks, anchor, old_block);
+    files.insert("gone", b"ZZZZZZZZZZZZZZZZ".to_vec());
+    let gone_block = files.block_of("gone").unwrap();
+    files.remove("gone");
+    let swap = files.hold_block_of("swap").unwrap();
+    assert_eq!(
+      apply_repoint(
+        chunks,
+        files.blocks_mut(),
+        Repoint(RepointKind::TreeStep {
+          tree,
+          prev_version: prev,
+          new_version: next,
+          swap_anchor: Some((swap, 16)),
+          old_block: gone_block,
+          seq: 1,
+          parts: vec![Part::Kept { from: 0, len: 16 }],
+        }),
+      ),
+      Err(RepointRefused::MissingOldBlock)
+    );
+    assert_anchor_block(chunks, anchor, old_block);
+    let (short_tree, _, short_prev, short_next, short_old) =
+      setup_tree_repoint_fixture(chunks, files, 4);
+    let swap = files.hold_block_of("swap").unwrap();
+    files.blocks_mut().hold(short_old);
+    assert_eq!(
+      apply_repoint(
+        chunks,
+        files.blocks_mut(),
+        Repoint(RepointKind::TreeStep {
+          tree: short_tree,
+          prev_version: short_prev,
+          new_version: short_next,
+          swap_anchor: Some((swap, 16)),
+          old_block: short_old,
+          seq: 1,
+          parts: vec![Part::Kept { from: 0, len: 16 }],
+        }),
+      ),
+      Err(RepointRefused::FillVersion)
+    );
+  }
+
+  /// AGENTS.md §2 item 9 (no swallowed publish errors). Do: invoke `apply_repoint` with each
+  /// failure mode of `RepointKind::TreeStep` and `RepointKind::Layer` (missing layer anchor,
+  /// stale tree handle, stale version handle, unordered `BytePlaces::change`, missing old block,
+  /// and `PieceTrees::rebuild` out-of-range failure). Expect: each returns its typed
+  /// `RepointRefused` variant, pre-places refusals leave the anchor chunk intact, and no temporary
+  /// block hold leaks.
+  #[test]
+  fn apply_repoint_returns_typed_refusals_and_never_swallows_failures() {
+    let mut chunks = Chunks::default();
+    let mut files = Files::default();
+    files.insert("swap", b"XXXXXXXXXXXXXXXX".to_vec());
+    let fixture = setup_tree_repoint_fixture(&mut chunks, &mut files, 16);
+    assert_repoint_precheck_refusals(&mut chunks, &mut files, fixture);
+    assert_repoint_places_and_fill_refusals(&mut chunks, &mut files, fixture);
   }
 }

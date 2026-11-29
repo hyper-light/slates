@@ -203,10 +203,13 @@ fn turn_uncounted(state: &mut ShardState, id: RepositoryId) -> (Turned, u64) {
   let exchange = exchange(state);
   let mut clock = ShardClock;
   let clock: &mut dyn Clock = &mut clock;
+  crate::content_holder::charge_held(state);
   super::lend(&mut state.store, &mut state.vcs_stores, 0);
-  super::lent_state(state, |state| {
+  let outcome = super::lent_state(state, |state| {
     turn_lent(state, id, clock, quantum_ns, exchange)
-  })
+  });
+  super::settle(state);
+  outcome
 }
 
 /// [`turn_uncounted`]'s work inside its lend.
@@ -221,13 +224,11 @@ fn turn_lent(
   let (Some(content), Some(super::RepositoryStore::Git(store))) =
     (stores.content.as_mut(), stores.entries.get_mut(&id))
   else {
-    super::settle(state);
     return (Turned::Idle, 0);
   };
   let mut begun = false;
   if let std::collections::btree_map::Entry::Vacant(unencoded) = stores.encodings.0.entry(id) {
     let Some((green, version)) = store.repository.first_unencoded() else {
-      super::settle(state);
       return (Turned::Idle, 0);
     };
     match Encoding::fragments(&store.repository, content, green, version) {
@@ -236,7 +237,6 @@ fn turn_lent(
         begun = true;
       }
       Err(_) => {
-        super::settle(state);
         state.count(REFUSED, 1);
         return (Turned::Idle, 0);
       }
@@ -329,7 +329,6 @@ fn turn_lent(
     }
   }
   state.count(TURNS, 1);
-  super::settle(state);
   (turned, kept)
 }
 
@@ -402,6 +401,7 @@ pub(crate) fn relieve(
   if chosen.is_empty() {
     return 0;
   }
+  crate::content_holder::charge_held(state);
   super::lend(&mut state.store, &mut state.vcs_stores, 0);
   let mut given = 0u64;
   let mut dropped = 0u64;

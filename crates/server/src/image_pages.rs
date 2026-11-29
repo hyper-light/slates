@@ -2930,13 +2930,15 @@ mod tests {
     );
   }
 
-  /// A shard whose arena's free bytes are filled with granule objects, published so the committed image names their
-  /// blocks, then let go so their frees are held, its charge trued up at a borrow's end. The objects' count.
+  /// A shard whose admittable budget room is filled with granule objects (without crossing into
+  /// operation headroom), published so the committed image names their blocks, then let go so their
+  /// frees are held, its charge trued up at a borrow's end. The objects' count.
   fn arena_full_of_held_frees(state: &mut crate::state::ShardState) -> usize {
     let mut put = granule_objects(state, (0, 1));
     let granule = state.store.content.arena().granule();
-    let room = state.store.content.arena().free_bytes() / granule;
-    // Within a lend that asks no room, so no admission grows the arena first: the puts take its free blocks.
+    let room = usize::try_from(state.store.budget.admittable()).unwrap_or(0) / granule;
+    // Fill all mapped admittable budget room without crossing into operation headroom so
+    // `settle_in` charges whole with zero pool growth and zero `CHARGE_SHORT`.
     put.extend(crate::vcs_store::within_budget(state, 0, |stores| {
       let content = stores.content_mut().unwrap();
       (1..=room)
@@ -2981,23 +2983,35 @@ mod tests {
   /// admission saw room the arena lacked, and the seal grew the arena from its pool past the debt.
   #[test]
   fn held_frees_count_against_admission_and_a_put_past_them_is_refused_not_grown() {
-    let (held, answer, grown) = crate::daemon::audit_on_shard(|state| {
-      let _objects = arena_full_of_held_frees(state);
-      let held = crate::content_holder::held_now(state);
-      let claimable = u64::try_from(state.store.content.arena().claimable()).unwrap();
-      let _ = state.store.budget.mark_room();
-      state.store.budget.set_pressure(0, claimable);
-      let before = state.store.content.arena().capacity();
-      println!(
-        "before the put: capacity {before}, free {}, deferred {}, claimable {claimable}, admittable {}",
-        state.store.content.arena().free_bytes(),
-        state.store.content.arena().deferred_bytes(),
-        state.store.admittable()
-      );
-      let answer = put_one_granule(state, 0);
-      let grown = state.store.content.arena().capacity() - before;
-      (held, answer, grown)
-    });
+    let (held, answer, grown, (charge_short, held_short)) = crate::daemon::audit_on_shard(
+      |state| {
+        let _objects = arena_full_of_held_frees(state);
+        let held = crate::content_holder::held_now(state);
+        let claimable = u64::try_from(state.store.content.arena().claimable()).unwrap();
+        let _ = state.store.budget.mark_room();
+        state.store.budget.set_pressure(0, claimable);
+        let before = state.store.content.arena().capacity();
+        println!(
+          "before the put: capacity {before}, free {}, deferred {}, claimable {claimable}, admittable {}",
+          state.store.content.arena().free_bytes(),
+          state.store.content.arena().deferred_bytes(),
+          state.store.admittable()
+        );
+        let answer = put_one_granule(state, 0);
+        let grown = state.store.content.arena().capacity() - before;
+        let charge_short = state
+          .refusals
+          .get(crate::vcs_store::CHARGE_SHORT)
+          .copied()
+          .unwrap_or(0);
+        let held_short = state
+          .refusals
+          .get(crate::content_holder::IMAGE_HELD_CHARGE_SHORT)
+          .copied()
+          .unwrap_or(0);
+        (held, answer, grown, (charge_short, held_short))
+      },
+    );
     println!("held {held}; the put answered {answer:?}; the arena grew {grown}");
     assert!(held > 0, "the let-go's frees held");
     assert!(
@@ -3005,6 +3019,8 @@ mod tests {
       "the put past the held frees refused by the budget: {answer:?}"
     );
     assert_eq!(grown, 0, "the arena grew past the pressure debt");
+    assert_eq!(charge_short, 0, "settle_in charged every byte whole");
+    assert_eq!(held_short, 0, "charge_held reserved all held frees");
   }
 
   /// Shape: what the split arena is grown by before it is filled: its half, let go, far past the operation headroom.
@@ -3018,25 +3034,28 @@ mod tests {
     crate::vcs_store::within_budget(state, SPLIT_ARENA_BYTES, |_| ());
     let granule = state.store.content.arena().granule();
     let room = state.store.content.arena().free_bytes() / granule;
-    put.extend(crate::vcs_store::within_budget(state, 0, |stores| {
+    // Fill every free granule and release every other one inside the same lend so `settle_in` sees
+    // only the kept half (within mapped budget room, zero growth, zero `CHARGE_SHORT`) while the
+    // arena's free bytes remain isolated single granules.
+    crate::vcs_store::within_budget(state, 0, |stores| {
       let content = stores.content_mut().unwrap();
-      (1..=room)
-        .map(|at| {
-          let mut text = format!("a chunk's text splitting the arena, number {at}\n").into_bytes();
-          text.resize(granule, b'g');
-          content.put_object(&text).unwrap()
-        })
-        .collect::<Vec<_>>()
-    }));
-    let every_other: Vec<slates_vcs::ContentId> = put.iter().step_by(2).copied().collect();
-    let_go(state, &every_other);
+      put.extend((1..=room).map(|at| {
+        let mut text = format!("a chunk's text splitting the arena, number {at}\n").into_bytes();
+        text.resize(granule, b'g');
+        content.put_object(&text).unwrap()
+      }));
+      for id in put.iter().step_by(2) {
+        assert!(content.mark_landed(id));
+        content.let_go_landed(id, None).unwrap();
+      }
+    });
     crate::content_holder::borrow_closed(state);
   }
 
   /// [`a_put_the_arena_has_no_block_for_grows_it_only_as_admission_would`]'s arm: on a shard whose free bytes lie in
   /// single granules, the pressure debt set to all its pool could give where `owed`, a put of two granules. The put's
-  /// answer, the arena's growth, and its free bytes before the put.
-  fn put_two_granules(owed: bool) -> (bool, usize, usize) {
+  /// answer, the arena's growth, its free bytes before the put, and the `CHARGE_SHORT` count.
+  fn put_two_granules(owed: bool) -> (bool, usize, usize, u64) {
     crate::daemon::audit_on_shard(move |state| {
       arena_in_single_granules(state);
       let granule = state.store.content.arena().granule();
@@ -3058,10 +3077,16 @@ mod tests {
         "owed {owed}: free {free} before, capacity {before}, headroom {}; the put {answer:?}",
         state.store.budget.headroom()
       );
+      let charge_short = state
+        .refusals
+        .get(crate::vcs_store::CHARGE_SHORT)
+        .copied()
+        .unwrap_or(0);
       (
         answer.is_ok(),
         state.store.content.arena().capacity() - before,
         free,
+        charge_short,
       )
     })
   }
@@ -3074,17 +3099,19 @@ mod tests {
   /// grown from its pool as admission's rule allows. Failing first: grown past the debt as well, the put kept.
   #[test]
   fn a_put_the_arena_has_no_block_for_grows_it_only_as_admission_would() {
-    let (kept, grown, free) = put_two_granules(true);
+    let (kept, grown, free, charge_short) = put_two_granules(true);
     assert!(free > 0, "the arena's free bytes lie in single granules");
     assert!(
       !kept && grown == 0,
       "past the debt: kept {kept}, grown {grown}"
     );
-    let (kept, grown, _) = put_two_granules(false);
+    assert_eq!(charge_short, 0, "past the debt: settle_in had CHARGE_SHORT");
+    let (kept, grown, _, charge_short) = put_two_granules(false);
     assert!(
       kept && grown > 0,
       "with no debt: kept {kept}, grown {grown}"
     );
+    assert_eq!(charge_short, 0, "with no debt: settle_in had CHARGE_SHORT");
   }
 
   /// Shape: the granule objects the lent step lets go: past twice what the starved cut has left, so one slice ends it.

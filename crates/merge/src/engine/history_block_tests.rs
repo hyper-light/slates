@@ -850,6 +850,11 @@ fn run_mixed_schedule(schedule: &str) {
       "schedule {schedule} step {step} ({kind:?}): growth {growth} > staging_bound {reserved}"
     );
     assert_note_versions(&green, &expected);
+    assert_eq!(
+      green.history_repoint_refusals(),
+      0,
+      "schedule {schedule} step {step}: deferred repoints must never fail"
+    );
   }
 }
 
@@ -1372,6 +1377,11 @@ fn run_multi_op_tree_schedule(schedule: &str) {
       "multi-op schedule {schedule} step {step}: growth {growth} > reserved {reserved}"
     );
     assert_note_versions(&green, &expected);
+    assert_eq!(
+      green.history_repoint_refusals(),
+      0,
+      "multi-op schedule {schedule} step {step}: deferred repoints must never fail"
+    );
   }
 }
 

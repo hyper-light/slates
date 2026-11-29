@@ -131,10 +131,11 @@ fn turn_as(state: &mut ShardState, id: RepositoryId, driver: Driver) -> Turned {
   }
   let quantum_ns = state.config.step_quantum_ns();
   let began = slates_rt::futures::now_ns();
+  crate::content_holder::charge_held(state);
   super::lend(&mut state.store, &mut state.vcs_stores, 0);
-  let Some((turned, derived, refused)) =
-    super::lent_state(state, |state| turn_lent(state, id, (quantum_ns, driver)))
-  else {
+  let outcome = super::lent_state(state, |state| turn_lent(state, id, (quantum_ns, driver)));
+  super::settle(state);
+  let Some((turned, derived, refused)) = outcome else {
     // Nothing to derive: no turn of a derivation, and none counted (main 01a20182, 2026-11-25: every encoding turn asks
     // here first, so counting these read as a derivation spinning, 63,153 turns deriving nothing in one clone).
     return Turned::Idle;
@@ -183,17 +184,13 @@ fn turn_lent(
   let (Some(content), Some(super::RepositoryStore::Git(store))) =
     (stores.content.as_mut(), stores.entries.get_mut(&id))
   else {
-    super::settle(state);
     return None;
   };
   let repository = &store.repository;
   let deriving = match stores.derivings.0.remove(&id) {
     Some(deriving) => deriving,
     None if repository.derivations_due() => repository.deriving_due(content),
-    None => {
-      super::settle(state);
-      return None;
-    }
+    None => return None,
   };
   let mut deriving = deriving;
   // A miss an earlier step left noted is not this turn's: cleared, so only a read of this turn names what it waits for.
@@ -222,7 +219,6 @@ fn turn_lent(
       None => (Turned::Idle, derived, true),
     },
   };
-  super::settle(state);
   Some(answer)
 }
 
