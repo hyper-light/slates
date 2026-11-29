@@ -2656,7 +2656,7 @@ fn apply_places_change_staged(
 
 /// Stages ANY change (overwrite, replace, insert, delete, truncate, extend) on a `Repr::Tree`
 /// latest value in O(parts) without mutating published `PathTree::places` or `anchor`; the
-/// deferred [`Repoint::TreeStep`] applies in O(parts × log n) at publish and rolls back cleanly on
+/// deferred [`RepointKind::TreeStep`] applies in O(parts × log n) at publish and rolls back cleanly on
 /// refusal, walking `values == 1` regardless of history length (A-818 piece 2b; A-752 part 3c).
 fn tree_step(
   latest: &mut Value,
@@ -2875,7 +2875,7 @@ fn promote_one_value(
 
 /// Stages a one-time transition of a path from `Repr::Pieces` (initial block + any prior layered
 /// overwrites) to a fresh [`PathTree`] with its own fresh anchor chunk holding `block`, deferring
-/// the step's `BytePlaces::change` and `PieceTrees::rebuild` to [`Repoint::TreeStep`] at publish.
+/// the step's `BytePlaces::change` and `PieceTrees::rebuild` to [`RepointKind::TreeStep`] at publish.
 ///
 /// Published state (`old_anchor`, its layers, and published `content_history`) is never mutated
 /// during staging; abandoning the stage releases the fresh `PathTree`, its fresh anchor, and all
