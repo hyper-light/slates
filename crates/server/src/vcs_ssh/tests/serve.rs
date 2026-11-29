@@ -383,7 +383,11 @@ where
 
 /// One SSH client over a loopback socket: slates-ssh's client written from the RFCs, its messages read in order.
 struct Peer {
-  /// The socket.
+  /// The socket, read at a fixed patience of [`PATIENCE_NS`]. Not a patient read (`test_patience`, main 01a20182's
+  /// sweep of 2026-11-28 13:23): this harness's edge waits on its own bounds by design (a seat's connection overdue
+  /// before a new one takes its seat, a phase's wait), its shard parked with nothing to step meanwhile, so the daemon's
+  /// steps cannot tell it waiting from stuck (`a_passphrase_pause_is_reaped_when_a_new_connection_needs_its_seat` gave up
+  /// on such a wait at load 84 to 90 read patiently). Its bound is the test's.
   stream: ClientStream,
   /// The client.
   client: Client,
