@@ -525,27 +525,11 @@ pub(crate) async fn bring_back_window_within(
   }
 }
 
-/// Brings back the let-go window a read of git repository `id` met and noted (`Repository::waiting`), where one did:
-/// what its driver holds for its next turn's read (`read_through::Reading`), none where none was met (goal 93 item 2a:
-/// what a driver checks after every turn, so the next turn reads it).
-pub(crate) async fn brought_back_waited(id: RepositoryId) -> Option<super::read_through::Reading> {
-  // A-864 piece 2: the window an encoding unit stopped at, else one a read met and noted.
-  let waited = crate::state::with_state(|state| {
-    state.vcs_stores.stopped_encoding(id).or_else(|| {
-      state
-        .vcs_stores
-        .git(id)
-        .and_then(|(_, store)| store.repository.waiting())
-    })
-  })
-  .flatten();
-  brought_back_own(waited).await
-}
-
-/// Brings back `waited`, the let-go window a reader with a slot of its own met (a push's,
-/// `git_push::ReceivePack::bring_back_waited`), within its patience: what the reader holds for its next turn's read
-/// (`read_through::Reading`), none where there was no window. A bring-back refused is counted [`RESIDENT_REFUSED`], and
-/// the read that met it refuses typed next turn (`slates_git::away`).
+/// Brings back `waited`, the let-go window a reader with a slot of its own met (a push's
+/// `git_push::ReceivePack::bring_back_waited` or an encoding's `git_encode::await_waited`), within
+/// its patience: what the reader holds for its next turn's read (`read_through::Reading`), none
+/// where there was no window. A bring-back refused is counted [`RESIDENT_REFUSED`], and the read
+/// that met it refuses typed next turn (`slates_git::away`) or stops via its spin guard.
 pub(crate) async fn brought_back_own(
   waited: Option<slates_git::store::packed::Waited>,
 ) -> Option<super::read_through::Reading> {
@@ -679,9 +663,12 @@ impl Drop for GitGeneration {
       let now = slates_rt::futures::now_ns();
       state.vcs_usage.answered(&id, Work::Fetch, written, now);
       // A-856: the repository's last fetch ending (this one is still counted live until its guard drops after this),
-      // with no task making its encoding ahead (which gives back as it stops), its derived values past its learned
-      // grant are given back.
-      if crate::vcs_share::fetches_live(id) <= 1 && !super::git_encode::ahead_under_way(state, id) {
+      // with no task making its encoding ahead (which gives back as it stops) and no foreground fetch holding an
+      // in-flight encoding bring-back claim, its derived values past its learned grant are given back.
+      if crate::vcs_share::fetches_live(id) <= 1
+        && !super::git_encode::ahead_under_way(state, id)
+        && !super::git_encode::claim_under_way(state, id)
+      {
         super::git_encode::give_back_idle(state, id);
       }
     })

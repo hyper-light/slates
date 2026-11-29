@@ -1998,6 +1998,42 @@ pub(crate) fn lent_state<T>(state: &mut ShardState, step: impl FnOnce(&mut Shard
   answer
 }
 
+/// Scoped owner of a git [`Repository`]'s shared `waiting` cell for one synchronous shard turn:
+/// clears any stale wait on entry, captures the current turn's own
+/// [`slates_git::store::packed::Waited`] via [`Self::take`], and drains the cell on drop so early
+/// returns never leak a wait across concurrent tasks.
+#[must_use = "the scope guards Repository::waiting only while held"]
+pub(crate) struct WaitingScope<R: core::borrow::Borrow<Repository>> {
+  repository: R,
+}
+
+impl<R: core::borrow::Borrow<Repository>> WaitingScope<R> {
+  /// Clears any stale wait on `repository` and guards the remainder of the current shard turn.
+  pub(crate) fn enter(repository: R) -> Self {
+    let _ = repository.borrow().waiting();
+    Self { repository }
+  }
+
+  /// Synchronously drains and returns the let-go window noted during this turn, if any.
+  pub(crate) fn take(self) -> Option<slates_git::store::packed::Waited> {
+    self.repository.borrow().waiting()
+  }
+}
+
+impl WaitingScope<&mut Repository> {
+  /// Borrows the guarded repository mutably for operations that take `&mut Repository` (such as
+  /// `Repository::stage_turn` and `Encoding::advance`).
+  pub(crate) fn repository_mut(&mut self) -> &mut Repository {
+    self.repository
+  }
+}
+
+impl<R: core::borrow::Borrow<Repository>> Drop for WaitingScope<R> {
+  fn drop(&mut self) {
+    let _ = self.repository.borrow().waiting();
+  }
+}
+
 /// A lender of a shard's state its caller holds already (`crate::vcs_http::git::ShardLender`): a recovery's, which owns
 /// the state through its replays and has no thread-local state to lend from, so a step that the daemon runs over
 /// `ThisShard` runs over the same state there (an hg revision's bring-back, `hg_push::bring_back_on`).
@@ -2051,6 +2087,9 @@ pub(crate) struct SealedPush {
   /// The let-go, by its number, an admission's turn last stopped at ([`SealedPush::admission_turn`],
   /// `slates_git::away`'s one rule): met again with nothing read between, the turn answers its refusal's way.
   admission_seen: slates_git::away::WaitOnce<u64>,
+  /// The let-go, by its number, a restaging turn last stopped at ([`SealedPush::restage_turn`],
+  /// `slates_git::away`'s one rule): met again with nothing read between, the turn ends so the append refuses typed.
+  restage_seen: slates_git::away::WaitOnce<u64>,
   /// The names homed in the region at `f + 1` before the record (A-724 piece 8c): their content's identity and count, so
   /// the record is written as version 4 if they are still the names it would write and its pack is homed too; none for
   /// version 2.
@@ -2307,47 +2346,48 @@ impl SealedPush {
 
   /// One turn of the push's stage made again where a landing overtook it since its seal (A-722 part 4e), begun where
   /// `staging` holds none, for `ns` of the shard's clock and a unit at least: whether it is current, so its append's
-  /// commit adopts it rather than staging it again whole. A refusal ends it, the commit staging it and answering the
-  /// refusal there.
+  /// commit adopts it rather than staging it again whole. A let-go pack window met by the turn is noted in `waits`
+  /// (keyed by [`Self::restage_seen`]) and returns `false` so the push driver brings it back; any other refusal, or
+  /// the same let-go met twice with nothing read between, ends the stage so the commit surfaces the typed refusal.
   pub(crate) fn restage_turn(
     &mut self,
     state: &mut ShardState,
     (staging, ns): (&mut Option<slates_git::store::Staging>, u64),
+    waits: &slates_git::away::Waits,
   ) -> bool {
     let repository = self.repository;
     let push = &mut self.push;
     // Nothing to stage again, and none under way: current at once, no room reckoned (each decision step asks).
     let room = match state.vcs_stores.git_ref(repository) {
-      Some((_, store)) if staging.is_none() && !store.repository.needs_stage(push) => return true,
+      Some((_, store)) if staging.is_none() && !store.repository.needs_stage(push) => {
+        self.restage_seen.answered();
+        return true;
+      }
       Some((_, store)) => store.repository.stage_room(push),
       None => 0,
     };
-    let turned = within_budget(state, room, |stores| {
-      let (content, store) = stores.git(repository).ok_or(GitRefused::NoStore)?;
-      let mut begun = match staging.take() {
-        Some(begun) => begun,
-        None if !store.repository.needs_stage(push) => return Ok(true),
-        None => store
-          .repository
-          .staging(content, push)
-          .map_err(GitRefused::Store)?,
+    let (turned, met) = within_budget(state, room, |stores| {
+      let Some((content, store)) = stores.git(repository) else {
+        return (Err(GitRefused::NoStore), None);
       };
-      let mut clock = crate::git_push::ShardClock;
-      let quantum = slates_git::store::hook_view::Quantum {
-        clock: &mut clock,
-        ns,
-      };
-      let done = store
-        .repository
-        .stage_turn(content, push, &mut begun, quantum)
-        .map_err(GitRefused::Store)?;
-      if !done {
-        *staging = Some(begun);
-      }
-      // A stage that a landing overtook while it was made is made again from the next turn.
-      Ok::<bool, GitRefused>(done && !store.repository.needs_stage(push))
+      let mut waiting = WaitingScope::enter(&mut store.repository);
+      let turned = restage_unit_turn(content, waiting.repository_mut(), push, (staging, ns));
+      let met = waiting.take();
+      let number =
+        met.and_then(|waited| content.away_number(&waited.pack, waited.len, waited.offset));
+      (turned, met.map(|waited| (waited, number)))
     });
-    turned.unwrap_or(true)
+    match (turned, met) {
+      (Ok(done), _) => {
+        self.restage_seen.answered();
+        done
+      }
+      (Err(_), Some((waited, number))) if self.restage_seen.waits(number) => {
+        waits.note(waited);
+        false
+      }
+      (Err(_), _) => true,
+    }
   }
 
   /// Gives back what a stage under way ([`SealedPush::restage_turn`]) holds: a push dropped mid-decision.
@@ -2374,7 +2414,12 @@ impl SealedPush {
     lent_to_read((&mut state.store, &mut state.vcs_stores), |stores| {
       stores
         .git_ref(repository)
-        .and_then(|(content, store)| store.repository.peeled_generation(content, push, to))
+        .and_then(|(content, store)| {
+          store
+            .repository
+            .reading_quietly(|| store.repository.peeled_generation(content, push, to))
+            .0
+        })
         .unwrap_or(0)
     })
   }
@@ -2426,6 +2471,36 @@ impl SealedPush {
       (Err(_), _) => true,
     }
   }
+}
+
+/// One lent restage unit turn for [`SealedPush::restage_turn`]: starts or resumes `staging` for
+/// `ns` nanoseconds and returns whether the push's stage is current against `repository`.
+fn restage_unit_turn(
+  content: &mut ContentStore,
+  repository: &mut Repository,
+  push: &mut Push,
+  (staging, ns): (&mut Option<slates_git::store::Staging>, u64),
+) -> Result<bool, GitRefused> {
+  let mut begun = match staging.take() {
+    Some(begun) => begun,
+    None if !repository.needs_stage(push) => return Ok(true),
+    None => repository
+      .staging(content, push)
+      .map_err(GitRefused::Store)?,
+  };
+  let mut clock = crate::git_push::ShardClock;
+  let quantum = slates_git::store::hook_view::Quantum {
+    clock: &mut clock,
+    ns,
+  };
+  let done = repository
+    .stage_turn(content, push, &mut begun, quantum)
+    .map_err(GitRefused::Store)?;
+  if !done {
+    *staging = Some(begun);
+  }
+  // A stage that a landing overtook while it was made is made again from the next turn.
+  Ok(done && !repository.needs_stage(push))
 }
 
 /// One turn of the admission of the move of the green keyed `green` to `to` in `push`, begun where `admitting` holds
@@ -2745,6 +2820,7 @@ impl SealingPush {
         objects: self.push.record,
         prepared: Vec::new(),
         admission_seen: slates_git::away::WaitOnce::default(),
+        restage_seen: slates_git::away::WaitOnce::default(),
         named: None,
         packed: None,
         landed: 0,

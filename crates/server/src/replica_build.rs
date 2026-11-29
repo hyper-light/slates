@@ -358,6 +358,38 @@ fn log_replay_wait(green: ObjectId, since: Option<u64>) {
   }
 }
 
+/// Runs one lent advance turn of `building` over `green`'s replica, keeping any let-go git pack
+/// wait isolated from shared `Repository::waiting` via `Repository::reading_quietly`.
+fn advance_turn(
+  state: &mut ShardState,
+  green: ObjectId,
+  owed: (RepositoryId, Option<&mut slates_hg::push::tree::Layout>),
+  building: &mut slates_merge::push::Building,
+) -> (
+  Option<Option<Result<slates_merge::push::Built, slates_merge::push::PushRefused>>>,
+  Option<slates_git::store::packed::Waited>,
+) {
+  let repository = owed.0;
+  crate::vcs_store::with_room(state, |state| {
+    let run = move || {
+      let replica = state
+        .merge
+        .replicas
+        .lend(&crate::merge_service::replica_key(green))?;
+      let mut turned = None;
+      // A Mercurial line's trees laid out before the first turn ([`laid_out`]); git's objects need none.
+      crate::vcs_store::with_owed_push_objects(state, (Some(repository), owed.1), &mut |objects| {
+        turned = Some(building.advance(&replica, objects));
+      });
+      turned
+    };
+    match state.vcs_stores.git_ref(repository) {
+      Some((_, store)) => store.repository.reading_quietly(run),
+      None => (run(), None),
+    }
+  })
+}
+
 /// One turn of `green`'s build: the repository's store waited for while its replay runs; then the owed push's build
 /// begun and advanced; then the replica made with what it built.
 fn turn(state: &mut ShardState, green: ObjectId) -> Turned {
@@ -400,22 +432,7 @@ fn turn(state: &mut ShardState, green: ObjectId) -> Turned {
   building
     .pace()
     .turn(slates_rt::futures::now_ns().saturating_add(quantum.max(1)));
-  let advanced = crate::vcs_store::with_room(state, |state| {
-    let replica = state
-      .merge
-      .replicas
-      .lend(&crate::merge_service::replica_key(green))?;
-    let mut turned = None;
-    // A Mercurial line's trees laid out before the first turn ([`laid_out`]); git's objects need none.
-    crate::vcs_store::with_owed_push_objects(
-      state,
-      (Some(repository), layout.as_mut()),
-      &mut |objects| {
-        turned = Some(building.advance(&replica, objects));
-      },
-    );
-    turned
-  });
+  let (advanced, met) = advance_turn(state, green, (repository, layout.as_mut()), &mut building);
   let asked = match (&advanced, layout.as_mut()) {
     (Some(None), Some(layout)) => {
       let most = state.store.admittable();
@@ -443,10 +460,7 @@ fn turn(state: &mut ShardState, green: ObjectId) -> Turned {
       Turned::Done
     }
     Some(None) => {
-      let waited = building
-        .waiting()
-        .and(state.vcs_stores.git(repository))
-        .and_then(|(_, store)| store.repository.waiting());
+      let waited = met.filter(|_| building.waiting().is_some());
       if let Some(under) = state.replica_builds.building.get_mut(&green) {
         under.building = Some(building);
       }
@@ -514,5 +528,197 @@ mod tests {
       seen.push(held);
     }
     assert_eq!(seen, vec![0, 1, 3, 3, 3]);
+  }
+
+  /// Shape: synthetic stale wait length planted on shared `Repository::waiting` before
+  /// `replica_build::turn`.
+  const STALE_PACK_LEN: u64 = 96;
+  /// Shape: synthetic stale wait offset planted on shared `Repository::waiting`.
+  const STALE_WAIT_OFFSET: u64 = 12;
+  /// Shape: generous upper bound on cooperative turns to finish a 1-file replica build.
+  const MAX_BUILD_TURNS: usize = 4096;
+
+  /// Marks every pack window of `repository` landed and lets it go (`away`), returning the saved
+  /// pack bytes for restoration.
+  fn evict_repo_packs(
+    state: &mut crate::state::ShardState,
+    repository: slates_db::catalog::RepositoryId,
+  ) -> Vec<(slates_vcs::ContentId, Vec<u8>)> {
+    let packs: Vec<(slates_vcs::ContentId, u64)> = state
+      .vcs_stores
+      .git_ref(repository)
+      .map(|(_, store)| store.repository.packs().collect())
+      .unwrap_or_default();
+    crate::vcs_store::within_budget(state, 0, |stores| {
+      let (content, store) = stores.git(repository).expect("git store");
+      let window_len = content.window();
+      let mut saved = Vec::new();
+      for (pack_id, len) in packs {
+        let bytes = content.object_bytes(&pack_id, len).expect("pack bytes");
+        for window in bytes.chunks(window_len).map(slates_vcs::ContentId::of) {
+          assert!(content.mark_landed(&window));
+          content.let_go_landed(&window, None).unwrap();
+        }
+        saved.push((pack_id, bytes));
+      }
+      store.repository.let_go_recent(content);
+      saved
+    })
+  }
+
+  /// Restores `waited`'s away window from `saved` back into `state`'s content store.
+  fn restore_pack_window(
+    state: &mut crate::state::ShardState,
+    saved: &[(slates_vcs::ContentId, Vec<u8>)],
+    waited: slates_git::store::packed::Waited,
+  ) {
+    let (_, bytes) = saved
+      .iter()
+      .find(|(id, _)| *id == waited.pack)
+      .expect("saved pack");
+    crate::vcs_store::within_budget(state, 0, |stores| {
+      let content = stores.content_mut().expect("content store");
+      let (window, start, len) = content
+        .away_window(&waited.pack, waited.len, waited.offset)
+        .expect("away window");
+      let from = usize::try_from(start).unwrap();
+      let to = from + usize::try_from(len).unwrap();
+      content.bring_back(&window, &bytes[from..to]).unwrap();
+    });
+  }
+
+  /// Drives `super::turn` past any `Turned::More` steps until it hits `Turned::Waiting`.
+  fn drive_replica_until_waiting(
+    state: &mut crate::state::ShardState,
+    replica_id: slates_db::register::ObjectId,
+  ) -> slates_git::store::packed::Waited {
+    for _ in 0..64 {
+      match super::turn(state, replica_id) {
+        super::Turned::Waiting(waited) => return waited,
+        super::Turned::More => {}
+        super::Turned::Done | super::Turned::Asked(_, _) => {
+          panic!("expected Turned::Waiting on away pack");
+        }
+      }
+    }
+    panic!("replica_build::turn did not reach Turned::Waiting within 64 turns");
+  }
+
+  /// Drives `super::turn` on `replica_id` to `Turned::Done`, asserting no turn ever returns
+  /// `stale`.
+  fn finish_replica_build(
+    state: &mut crate::state::ShardState,
+    replica_id: slates_db::register::ObjectId,
+    saved: &[(slates_vcs::ContentId, Vec<u8>)],
+    stale: slates_git::store::packed::Waited,
+  ) -> bool {
+    for _ in 0..MAX_BUILD_TURNS {
+      match super::turn(state, replica_id) {
+        super::Turned::Done => return true,
+        super::Turned::More => {}
+        super::Turned::Waiting(other) => {
+          assert_ne!(other, stale, "must not inherit stale wait after restore");
+          restore_pack_window(state, saved, other);
+        }
+        super::Turned::Asked(_, _) => panic!("unexpected hg ask in git replica build"),
+      }
+    }
+    false
+  }
+
+  /// A-943 (`rt-git-waiting`, §4.17.2): proves `replica_build::turn` reads git objects through
+  /// `Repository::reading_quietly`, so a stale wait on shared `Repository::waiting` is never
+  /// inherited or clobbered and a let-go pack hit during replica materialization returns
+  /// `Turned::Waiting` without leaking onto shared `Repository::waiting`.
+  #[test]
+  fn t_rt_git_replica_build_turn_isolates_shared_repository_waiting() {
+    use slates_git::store::packed::Waited;
+
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    crate::test_store::keep_landed(&daemon);
+    let repository = crate::git_push::tests::git_repository_on(&daemon, "replica-build-wait");
+    let (create_req, _commit) =
+      crate::git_push::tests::create_of_file(b"replica-build isolation payload\n".to_vec());
+    let received = crate::git_push::tests::pushed_on(&daemon, repository, &create_req);
+    assert!(
+      received
+        .outcomes
+        .iter()
+        .all(|outcome| matches!(outcome, slates_git::receive::Outcome::Ok(_)))
+    );
+
+    crate::daemon::observe_first(&daemon, move |state| {
+      let owner_green = state
+        .db
+        .partition()
+        .repositories()
+        .branch(repository, "main")
+        .expect("main green");
+      let deferred = state
+        .greens
+        .lend(&owner_green)
+        .and_then(|green| green.deferred().cloned())
+        .expect("deferred push on newly created green");
+      let replica_id = slates_db::register::ObjectId([7_u8; 16]);
+      let key = crate::merge_service::replica_key(replica_id);
+      state.merge.replicas.insert(key, slates_merge::Green::new());
+      assert!(state.merge.replicas.defer(&key, deferred).is_some());
+      state.replica_builds.building.insert(
+        replica_id,
+        super::Under {
+          repository,
+          building: None,
+          slices_done: 0,
+          replayed: 0,
+          began_ns: 0,
+          layout: None,
+        },
+      );
+
+      let saved = evict_repo_packs(state, repository);
+      let stale = Waited {
+        pack: slates_vcs::ContentId::of(b"stale-replica-build-wait"),
+        len: STALE_PACK_LEN,
+        offset: STALE_WAIT_OFFSET,
+      };
+      state
+        .vcs_stores
+        .git_ref(repository)
+        .expect("git store")
+        .1
+        .repository
+        .wait_for(stale);
+
+      let waited = drive_replica_until_waiting(state, replica_id);
+      let after_wait = state
+        .vcs_stores
+        .git_ref(repository)
+        .expect("git store")
+        .1
+        .repository
+        .peek_waiting();
+      assert_ne!(waited, stale, "must not inherit stale Repository::waiting");
+      assert_eq!(after_wait, Some(stale));
+
+      restore_pack_window(state, &saved, waited);
+      let finished = finish_replica_build(state, replica_id, &saved, stale);
+      let materialized = state
+        .merge
+        .replicas
+        .lend(&key)
+        .is_some_and(|replica| replica.is_materialized());
+      let after_done = state
+        .vcs_stores
+        .git_ref(repository)
+        .expect("git store")
+        .1
+        .repository
+        .peek_waiting();
+      assert_eq!(
+        (finished, materialized, after_done),
+        (true, true, Some(stale))
+      );
+    });
+    daemon.stop();
   }
 }

@@ -685,6 +685,44 @@ fn give_up(state: &mut ShardState, green: DbVolumeId) {
   refuse_parked(state, green, Refusal::ContentUnavailable);
 }
 
+/// Runs one lent advance turn of `building` over `green`'s repository, keeping any let-go git pack
+/// wait isolated from shared `Repository::waiting` via `Repository::reading_quietly`.
+fn advance_turn(
+  state: &mut ShardState,
+  green: DbVolumeId,
+  owed: (
+    Option<RepositoryId>,
+    Option<&mut slates_hg::push::tree::Layout>,
+  ),
+  building: &mut Building,
+) -> (
+  Option<Result<slates_merge::push::Built, Failed>>,
+  Option<slates_git::store::packed::Waited>,
+) {
+  let repository = owed.0;
+  crate::vcs_store::with_room(state, |state| {
+    let run = move || match state.greens.lend(&green) {
+      Some(engine) => {
+        let mut turned = None;
+        let found = with_objects(state, owed, &mut |objects| {
+          turned = Some(building.advance(&engine, objects));
+        });
+        match turned {
+          Some(advanced) if found => advanced.map(|built| built.map_err(Failed::of)),
+          _ => Some(Err(Failed::Other(
+            "no objects for the green's repository".to_owned(),
+          ))),
+        }
+      }
+      None => Some(Err(Failed::Other("the green is not here".to_owned()))),
+    };
+    match repository.and_then(|id| state.vcs_stores.git_ref(id)) {
+      Some((_, store)) => store.repository.reading_quietly(run),
+      None => (run(), None),
+    }
+  })
+}
+
 /// One turn of `green`'s build, under half the shard's step quantum: what it came to ([`Turned`]).
 fn turn(state: &mut ShardState, green: DbVolumeId) -> Turned {
   let Some(mut building) = state.materializations.building.remove(&green) else {
@@ -700,22 +738,7 @@ fn turn(state: &mut ShardState, green: DbVolumeId) -> Turned {
   // The build's turn over the green and its tool's objects; why it cannot run, where it cannot. Read with the stores
   // lent room and the shard's chunk store, as a push's build reads them: a tool's objects lie in windows that chunk
   // store keeps, and a settled content store admits no parse.
-  let advanced: Option<Result<slates_merge::push::Built, Failed>> =
-    crate::vcs_store::with_room(state, |state| match state.greens.lend(&green) {
-      Some(engine) => {
-        let mut turned = None;
-        let found = with_objects(state, (repository, layout.as_mut()), &mut |objects| {
-          turned = Some(building.advance(&engine, objects));
-        });
-        match turned {
-          Some(advanced) if found => advanced.map(|built| built.map_err(Failed::of)),
-          _ => Some(Err(Failed::Other(
-            "no objects for the green's repository".to_owned(),
-          ))),
-        }
-      }
-      None => Some(Err(Failed::Other("the green is not here".to_owned()))),
-    });
+  let (advanced, met) = advance_turn(state, green, (repository, layout.as_mut()), &mut building);
   // The line's trees kept for the build's next turn, whatever this one came to: a build begun again past its room reads
   // them too, and the materialization's end drops them.
   let asked = match (&advanced, layout.as_mut(), repository) {
@@ -740,13 +763,9 @@ fn turn(state: &mut ShardState, green: DbVolumeId) -> Turned {
   }
   match advanced {
     None => {
-      // A unit that met a window let go: the window its read noted on the repository, brought back before the next turn;
-      // a Mercurial line's, its file revision asked of the node's changeset store.
-      let waited = building
-        .waiting()
-        .and(repository)
-        .and_then(|repository| state.vcs_stores.git(repository))
-        .and_then(|(_, store)| store.repository.waiting());
+      // A unit that met a window let go: captured quietly for this build alone without touching
+      // shared `Repository::waiting`; a Mercurial line's, its file revision asked of the node store.
+      let waited = met.filter(|_| building.waiting().is_some());
       state.materializations.building.insert(green, building);
       match (waited, asked) {
         (Some(waited), _) => Turned::Waiting(waited),
@@ -914,4 +933,182 @@ fn dematerialize(state: &mut ShardState, green: DbVolumeId) -> bool {
     return false;
   }
   state.greens.branch(&from, version, green).is_ok() && state.greens.defer(&green, push).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+  use slates_git::store::packed::Waited;
+
+  use super::*;
+
+  /// Shape: synthetic stale wait planted on shared `Repository::waiting` before `green_ready::turn`.
+  const STALE_PACK_LEN: u64 = 96;
+  /// Shape: synthetic byte offset for the stale wait planted on shared `Repository::waiting`.
+  const STALE_WAIT_OFFSET: u64 = 12;
+  /// Shape: generous upper bound on cooperative turns to finish a 1-file materialization build.
+  const MAX_BUILD_TURNS: usize = 4096;
+
+  /// Marks every window of `pack` landed and lets it go (`away`), returning the stored pack id.
+  fn evict_repo_packs(
+    state: &mut ShardState,
+    repository: RepositoryId,
+  ) -> Vec<(slates_vcs::ContentId, Vec<u8>)> {
+    let packs: Vec<(slates_vcs::ContentId, u64)> = state
+      .vcs_stores
+      .git_ref(repository)
+      .map(|(_, store)| store.repository.packs().collect())
+      .unwrap_or_default();
+    crate::vcs_store::within_budget(state, 0, |stores| {
+      let (content, store) = stores.git(repository).expect("git store");
+      let window_len = content.window();
+      let mut saved = Vec::new();
+      for (pack_id, len) in packs {
+        let bytes = content.object_bytes(&pack_id, len).expect("pack bytes");
+        for window in bytes.chunks(window_len).map(slates_vcs::ContentId::of) {
+          assert!(content.mark_landed(&window));
+          content.let_go_landed(&window, None).unwrap();
+        }
+        saved.push((pack_id, bytes));
+      }
+      store.repository.let_go_recent(content);
+      saved
+    })
+  }
+
+  /// Restores `waited`'s window from `saved` back into `state`'s content store.
+  fn restore_pack_window(
+    state: &mut ShardState,
+    saved: &[(slates_vcs::ContentId, Vec<u8>)],
+    waited: Waited,
+  ) {
+    let (_, bytes) = saved
+      .iter()
+      .find(|(id, _)| *id == waited.pack)
+      .expect("saved pack");
+    crate::vcs_store::within_budget(state, 0, |stores| {
+      let content = stores.content_mut().expect("content store");
+      let (window, start, len) = content
+        .away_window(&waited.pack, waited.len, waited.offset)
+        .expect("away window");
+      let from = usize::try_from(start).unwrap();
+      let to = from + usize::try_from(len).unwrap();
+      content.bring_back(&window, &bytes[from..to]).unwrap();
+    });
+  }
+
+  /// Drives `turn(state, green)` past any `Turned::More` steps until it hits `Turned::Waiting`,
+  /// returning the waited window.
+  fn drive_green_until_waiting(state: &mut ShardState, green: DbVolumeId) -> Waited {
+    for _ in 0..64 {
+      match turn(state, green) {
+        Turned::Waiting(waited) => return waited,
+        Turned::More => {}
+        Turned::Done | Turned::PastRoom { .. } | Turned::Asked(_, _) => {
+          panic!("expected Turned::Waiting on away pack");
+        }
+      }
+    }
+    panic!("green_ready::turn did not reach Turned::Waiting within 64 turns");
+  }
+
+  /// Drives `turn(state, green)` until `Turned::Done`, asserting no turn inherits `stale`.
+  fn finish_green_build(
+    state: &mut ShardState,
+    green: DbVolumeId,
+    saved: &[(slates_vcs::ContentId, Vec<u8>)],
+    stale: Waited,
+  ) -> bool {
+    for _ in 0..MAX_BUILD_TURNS {
+      match turn(state, green) {
+        Turned::Done => return true,
+        Turned::More => {}
+        Turned::Waiting(other) => {
+          assert_ne!(other, stale, "must not inherit stale wait after restore");
+          restore_pack_window(state, saved, other);
+        }
+        Turned::PastRoom { .. } | Turned::Asked(_, _) => {
+          panic!("unexpected outcome while finishing green_ready::turn");
+        }
+      }
+    }
+    false
+  }
+
+  /// A-943 (`rt-git-waiting`, §4.17.2): proves `green_ready::turn` reads git objects through
+  /// `Repository::reading_quietly`, so a stale wait on shared `Repository::waiting` is never
+  /// inherited or clobbered and a let-go pack hit during materialization returns `Turned::Waiting`
+  /// without leaking onto shared `Repository::waiting`.
+  #[test]
+  fn t_rt_git_green_ready_turn_isolates_shared_repository_waiting() {
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    crate::test_store::keep_landed(&daemon);
+    let repository = crate::git_push::tests::git_repository_on(&daemon, "green-ready-wait");
+    let (create_req, _commit) =
+      crate::git_push::tests::create_of_file(b"green-ready isolation payload\n".to_vec());
+    let received = crate::git_push::tests::pushed_on(&daemon, repository, &create_req);
+    assert!(
+      received
+        .outcomes
+        .iter()
+        .all(|outcome| matches!(outcome, slates_git::receive::Outcome::Ok(_)))
+    );
+
+    crate::daemon::observe_first(&daemon, move |state| {
+      let green = state
+        .db
+        .partition()
+        .repositories()
+        .branch(repository, "main")
+        .expect("main green");
+      assert!(
+        state.greens.is_owing(&green),
+        "non-vacuity: newly created green owes its push"
+      );
+      let saved = evict_repo_packs(state, repository);
+      let stale = Waited {
+        pack: slates_vcs::ContentId::of(b"stale-green-ready-wait"),
+        len: STALE_PACK_LEN,
+        offset: STALE_WAIT_OFFSET,
+      };
+      state
+        .vcs_stores
+        .git_ref(repository)
+        .expect("git store")
+        .1
+        .repository
+        .wait_for(stale);
+      let room = build_room(state, green);
+      assert!(begin_build(state, green, room));
+
+      let waited = drive_green_until_waiting(state, green);
+      let after_wait = state
+        .vcs_stores
+        .git_ref(repository)
+        .expect("git store")
+        .1
+        .repository
+        .peek_waiting();
+      assert_ne!(waited, stale, "must not inherit stale Repository::waiting");
+      assert_eq!(
+        after_wait,
+        Some(stale),
+        "reading_quietly leaves shared Repository::waiting untouched"
+      );
+
+      restore_pack_window(state, &saved, waited);
+      let finished = finish_green_build(state, green, &saved, stale);
+      let after_done = state
+        .vcs_stores
+        .git_ref(repository)
+        .expect("git store")
+        .1
+        .repository
+        .peek_waiting();
+      assert_eq!(
+        (finished, state.greens.is_owing(&green), after_done),
+        (true, false, Some(stale))
+      );
+    });
+    daemon.stop();
+  }
 }

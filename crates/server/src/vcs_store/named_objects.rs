@@ -197,8 +197,9 @@ pub(crate) struct ReadPin {
 /// Pins `windows` as a reader's own ([`ReadPin`]): a home's read that brings an object's let-go windows back holds them
 /// until it has read them, so no let-go lands between a window's bring-back and its read (`homes::read`; main 01a20182's
 /// ruling of 2026-11-25). Bounded by the object's own windows: one pin a window it lies in, dropped as the read ends. A
-/// git read's bring-back pins its one window the same way until its reader's next turn has read it
-/// (`read_through::bring_back_window`, main's ruling of 2026-11-28 07:38).
+/// git read's bring-back pins its window the same way until its reader's next turn has read it
+/// (`read_through::bring_back_window`, main's ruling of 2026-11-28 07:38; a multi-window `git_encode` unit keeps its
+/// bounded per-unit pins on the active encoding until `Encoding::progress_epoch` advances).
 pub(crate) fn pin_windows(windows: Vec<ContentId>) -> ReadPin {
   ReadPin::of(windows)
 }

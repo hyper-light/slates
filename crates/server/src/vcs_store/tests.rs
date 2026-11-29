@@ -3913,3 +3913,366 @@ fn t_m3c_settle_in_charge_respects_pressure_debt_and_recovers_when_cleared() {
     "shard charge credits cleanly on discharge"
   );
 }
+
+/// A-943 (`rt-git-waiting`, §4.17.2): proves [`super::WaitingScope`] clears any stale wait on
+/// entry, captures a turn's wait synchronously on `take()`, and drains any unconsumed wait on
+/// `Drop` for both `&Repository` (HTTP/SSH upload) and `&mut Repository` (`restage_turn`,
+/// `git_encode::advance_encoding`).
+#[test]
+fn t_rt_git_waiting_scope_clears_stale_and_drains_on_drop() {
+  use slates_git::object_name::ObjectFormat;
+  use slates_git::store::Repository;
+  use slates_git::store::packed::Waited;
+
+  let stale = Waited {
+    pack: slates_vcs::ContentId::of(b"stale-wait-scope"),
+    len: 64,
+    offset: 8,
+  };
+  let turn_wait = Waited {
+    pack: slates_vcs::ContentId::of(b"turn-wait-scope"),
+    len: 128,
+    offset: 16,
+  };
+  let dropped_wait = Waited {
+    pack: slates_vcs::ContentId::of(b"drop-wait-scope"),
+    len: 256,
+    offset: 32,
+  };
+  let mut repository = Repository::new(ObjectFormat::Sha1);
+
+  repository.wait_for(stale);
+  let scope = super::WaitingScope::enter(&repository);
+  let cleared_on_enter = repository.peek_waiting();
+  repository.wait_for(turn_wait);
+  let captured = scope.take();
+  let after_take = repository.peek_waiting();
+
+  repository.wait_for(stale);
+  {
+    let mut scope_mut = super::WaitingScope::enter(&mut repository);
+    scope_mut.repository_mut().wait_for(dropped_wait);
+  }
+  let after_drop = repository.peek_waiting();
+
+  assert_eq!(
+    (cleared_on_enter, captured, after_take, after_drop),
+    (None, Some(turn_wait), None, None)
+  );
+}
+
+/// Shape: deterministic xorshift64 seed for incompressible multi-window blob test payloads.
+const MULTI_WINDOW_SEED: u64 = 0x51a7_e5_2026_1129;
+
+/// Shape: incompressible blob size in content-store windows so a packed blob spans more than three
+/// windows even after zlib compression.
+const MULTI_WINDOW_BLOBS: usize = 5;
+
+/// Shape: non-empty garbage pack bytes with invalid entry header type/varint bits so `entry_of`
+/// refuses a resident non-away pack as malformed.
+const CORRUPT_PACK_BYTES: usize = 64;
+
+/// Shape: standard Git pack header length (magic + version + count) where the first entry starts.
+const PACK_FIRST_ENTRY_OFFSET: u64 = 12;
+
+/// Generates `len` deterministic pseudo-random bytes so zlib compression leaves the packed entry
+/// spanning multiple content-store windows.
+fn incompressible_blob(mut state: u64, len: usize) -> Vec<u8> {
+  let mut out = Vec::with_capacity(len);
+  while out.len() < len {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    out.extend_from_slice(&state.to_le_bytes());
+  }
+  out.truncate(len);
+  out
+}
+
+/// Builds a commit, single-file tree, and blob for `restage_turn` tests.
+fn commit_objects_for_restage(
+  name: &[u8],
+  body: &[u8],
+  date: u64,
+) -> (ObjectId, Vec<(Kind, Vec<u8>)>) {
+  let (blob_id, blob_bytes) = blob(body);
+  let (tree_id, tree_bytes) = tree(&[(name.to_vec(), blob_id)]);
+  let (commit_id, commit_bytes) = commit(tree_id, &[], date);
+  (
+    commit_id,
+    vec![
+      (Kind::Commit, commit_bytes),
+      (Kind::Tree, tree_bytes),
+      (Kind::Blob, blob_bytes),
+    ],
+  )
+}
+
+/// Admits, seals, stages, and unpins a push on `repository` into a [`super::SealedPush`],
+/// returning `(sealed, pack_id, pack_bytes)`.
+fn seal_pack_push_on_shard(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  objects: &[(Kind, Vec<u8>)],
+) -> (super::SealedPush, ContentId, Vec<u8>) {
+  let (pack, offsets) = crate::git_push::tests::whole_pack_with_offsets(objects);
+  let pack_len = u64::try_from(pack.len()).unwrap();
+  let (push, pack_id) = super::within_budget(state, pack_len.saturating_mul(2), |stores| {
+    let (content, store) = stores.git(repository).expect("git store");
+    let naming = slates_git::store::GitNaming { format: FORMAT };
+    let mut push = Push::new(FORMAT);
+    push.extend_pack(content, &pack).unwrap();
+    for ((kind, bytes), offset) in objects.iter().zip(offsets) {
+      let incoming = Incoming {
+        kind: *kind,
+        content: bytes.as_slice(),
+        claimed: None,
+        depth: 0,
+      };
+      push
+        .admit_placed::<_, core::convert::Infallible>(content, &naming, (incoming, offset))
+        .unwrap();
+    }
+    store.repository.seal(content, &mut push).unwrap();
+    store.repository.stage(content, &mut push).unwrap();
+    push.landed(content);
+    let pack_id = push.stored_pack().expect("stored pack").0;
+    (push, pack_id)
+  });
+  let sealed = super::SealedPush {
+    repository,
+    push,
+    moves: Vec::new(),
+    keyed: Vec::new(),
+    objects: RecordWriter::default(),
+    prepared: Vec::new(),
+    admission_seen: slates_git::away::WaitOnce::default(),
+    restage_seen: slates_git::away::WaitOnce::default(),
+    named: None,
+    packed: None,
+    landed: 0,
+    attempt: super::homes::AttemptHolds::default(),
+  };
+  (sealed, pack_id, pack)
+}
+
+/// Commits a small overtaking push on `repository` so an already-sealed push requires restaging.
+fn commit_overtaking_on_shard(state: &mut ShardState, repository: RepositoryId) {
+  let (head, objects) = commit_objects_for_restage(b"overtake.txt", b"overtake\n", FIRST_DATE);
+  let (pack, offsets) = crate::git_push::tests::whole_pack_with_offsets(&objects);
+  let pack_len = u64::try_from(pack.len()).unwrap();
+  super::within_budget(state, pack_len.saturating_mul(2), |stores| {
+    let (content, store) = stores.git(repository).expect("git store");
+    let naming = slates_git::store::GitNaming { format: FORMAT };
+    let mut push = Push::new(FORMAT);
+    push.extend_pack(content, &pack).unwrap();
+    for ((kind, bytes), offset) in objects.iter().zip(offsets) {
+      let incoming = Incoming {
+        kind: *kind,
+        content: bytes.as_slice(),
+        claimed: None,
+        depth: 0,
+      };
+      push
+        .admit_placed::<_, core::convert::Infallible>(content, &naming, (incoming, offset))
+        .unwrap();
+    }
+    store.repository.seal(content, &mut push).unwrap();
+    store.repository.stage(content, &mut push).unwrap();
+    let mv = store
+      .repository
+      .admit(content, &push, 0, Some(head))
+      .unwrap();
+    store.repository.commit(content, &mut push, &[mv]).unwrap();
+    push.abandon(content).unwrap();
+  });
+}
+
+/// Marks and lets go every window of `pack` after window 0 (leaving window 0 resident), returning
+/// `(evicted_count, chunks)`.
+fn evict_pack_body_windows(state: &mut ShardState, pack: &[u8]) -> (usize, Vec<Vec<u8>>) {
+  let window = state.vcs_stores.content().expect("content store").window();
+  let chunks: Vec<Vec<u8>> = pack.chunks(window).map(<[u8]>::to_vec).collect();
+  let evicted = super::within_budget(state, 0, |stores| {
+    let content = stores.content_mut().expect("content store");
+    let mut count = 0_usize;
+    for chunk in chunks.iter().skip(1) {
+      let id = ContentId::of(chunk);
+      assert!(content.mark_landed(&id));
+      content.let_go_landed(&id, None).unwrap();
+      count += 1;
+    }
+    assert!(
+      !content.is_away(&ContentId::of(&chunks[0])),
+      "non-vacuity: window 0 stays resident while body/tail windows are away"
+    );
+    count
+  });
+  (evicted, chunks)
+}
+
+/// Restores the single away window named by `waited` from `chunks` back into `state`'s store.
+fn restore_pack_chunk(
+  state: &mut ShardState,
+  chunks: &[Vec<u8>],
+  waited: slates_git::store::packed::Waited,
+) {
+  let window = u64::try_from(state.vcs_stores.content().expect("content").window()).unwrap();
+  let index = usize::try_from(waited.offset / window).unwrap();
+  let bytes = &chunks[index];
+  let id = ContentId::of(bytes);
+  super::within_budget(state, u64::try_from(bytes.len()).unwrap(), |stores| {
+    stores
+      .content_mut()
+      .expect("content store")
+      .bring_back(&id, bytes)
+      .unwrap();
+  });
+}
+
+/// Verifies `SealedPush::restage_turn` discovers and recovers every let-go middle/tail body window
+/// across a multi-window (> 3 windows) pushed blob when window 0 (entry header) stays resident.
+fn assert_multi_window_restage_recovers(state: &mut ShardState, repository: RepositoryId) {
+  let window = state.vcs_stores.content().expect("content store").window();
+  let body = incompressible_blob(MULTI_WINDOW_SEED, window * MULTI_WINDOW_BLOBS);
+  let (_, objects) = commit_objects_for_restage(b"large.bin", &body, FIRST_DATE + 1);
+  let (mut sealed, pack_id, pack) = seal_pack_push_on_shard(state, repository, &objects);
+  commit_overtaking_on_shard(state, repository);
+  assert!(
+    pack.len() > window * 3,
+    "non-vacuity: packed multi-window blob must span > 3 windows (len={}, window={window})",
+    pack.len()
+  );
+  let (evicted, chunks) = evict_pack_body_windows(state, &pack);
+  assert!(
+    evicted >= 3,
+    "non-vacuity: expected >= 3 evicted body/tail windows, got {evicted}"
+  );
+
+  let waits = slates_git::away::Waits::default();
+  let mut staging = None;
+  let mut recovered = 0_usize;
+  let window_u64 = u64::try_from(window).unwrap();
+  while !sealed.restage_turn(state, (&mut staging, u64::MAX), &waits) {
+    let waited = waits
+      .take()
+      .expect("restage_turn returning false must note the exact away body/tail window");
+    assert_eq!(waited.pack, pack_id);
+    assert!(
+      waited.offset >= window_u64,
+      "expected middle/tail body window offset >= {window_u64}, got {}",
+      waited.offset
+    );
+    let leaked = state
+      .vcs_stores
+      .git_ref(repository)
+      .and_then(|(_, store)| store.repository.peek_waiting());
+    assert_eq!(
+      leaked, None,
+      "restage_turn must not strand shared Repository::waiting"
+    );
+    restore_pack_chunk(state, &chunks, waited);
+    recovered += 1;
+  }
+  let needs_after = state
+    .vcs_stores
+    .git_ref(repository)
+    .is_some_and(|(_, store)| store.repository.needs_stage(sealed.quarantine()));
+  let final_wait = waits.take();
+  let final_leaked = state
+    .vcs_stores
+    .git_ref(repository)
+    .and_then(|(_, store)| store.repository.peek_waiting());
+  sealed.abandon(state);
+
+  assert_eq!(
+    (recovered, needs_after, final_wait, final_leaked),
+    (evicted, false, None, None),
+    "restage_turn must discover and recover every away middle/tail window until needs_stage == false"
+  );
+}
+
+/// Verifies a genuinely corrupt (non-away, resident) pack entry fails `SealedPush::restage_turn`
+/// cleanly with `needs_stage == true` and ZERO wait noted.
+fn assert_corrupt_non_away_pack_fails_without_wait(
+  state: &mut ShardState,
+  repository: RepositoryId,
+) {
+  let (_, objects) =
+    commit_objects_for_restage(b"corrupt.txt", b"resident corrupt\n", FIRST_DATE + 2);
+  let corrupt_pack = vec![0xff_u8; CORRUPT_PACK_BYTES];
+  let push = super::within_budget(
+    state,
+    u64::try_from(CORRUPT_PACK_BYTES * 2).unwrap(),
+    |stores| {
+      let (content, store) = stores.git(repository).expect("git store");
+      let naming = slates_git::store::GitNaming { format: FORMAT };
+      let mut push = Push::new(FORMAT);
+      push.extend_pack(content, &corrupt_pack).unwrap();
+      let (kind, bytes) = &objects[2];
+      let incoming = Incoming {
+        kind: *kind,
+        content: bytes.as_slice(),
+        claimed: None,
+        depth: 0,
+      };
+      push
+        .admit_placed::<_, core::convert::Infallible>(
+          content,
+          &naming,
+          (incoming, PACK_FIRST_ENTRY_OFFSET),
+        )
+        .unwrap();
+      store.repository.seal(content, &mut push).unwrap();
+      push
+    },
+  );
+  let mut sealed = super::SealedPush {
+    repository,
+    push,
+    moves: Vec::new(),
+    keyed: Vec::new(),
+    objects: RecordWriter::default(),
+    prepared: Vec::new(),
+    admission_seen: slates_git::away::WaitOnce::default(),
+    restage_seen: slates_git::away::WaitOnce::default(),
+    named: None,
+    packed: None,
+    landed: 0,
+    attempt: super::homes::AttemptHolds::default(),
+  };
+  let waits = slates_git::away::Waits::default();
+  let mut staging = None;
+  let done = sealed.restage_turn(state, (&mut staging, u64::MAX), &waits);
+  let noted = waits.take();
+  let leaked = state
+    .vcs_stores
+    .git_ref(repository)
+    .and_then(|(_, store)| store.repository.peek_waiting());
+  let needs_after = state
+    .vcs_stores
+    .git_ref(repository)
+    .is_some_and(|(_, store)| store.repository.needs_stage(sealed.quarantine()));
+  sealed.abandon(state);
+
+  assert_eq!(
+    (done, noted, leaked, needs_after),
+    (true, None, None, true),
+    "genuinely corrupt non-away pack must fail restage with zero wait noted"
+  );
+}
+
+/// A-943 (`rt-git-waiting`, §4.17.2): proves `SealedPush::restage_turn` propagates exact away
+/// windows from `Push::entry_of` across the full body `[offset, end)` of multi-window (> 3
+/// windows) blobs when window 0 stays resident, and still fails genuinely corrupt non-away packs
+/// with zero wait noted.
+#[test]
+fn t_rt_git_restage_turn_recovers_multi_window_body_and_rejects_corrupt_pack() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let repository = crate::git_push::tests::git_repository_on(&daemon, "restage-body-away");
+  crate::daemon::observe_first(&daemon, move |state| {
+    assert_multi_window_restage_recovers(state, repository);
+    assert_corrupt_non_away_pack_fails_without_wait(state, repository);
+  });
+  daemon.stop();
+}

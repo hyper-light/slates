@@ -29,7 +29,13 @@
 //! reader's next turn (`read_through::Reading`); a fetch's look-ahead holds its windows until its cursor passes them
 //! (`vcs_http::git::upload::Resident`). So no let-go here takes a window between its bring-back and its read, however
 //! small the grant. In return, a repository's read-backs may stand past its bound by what its readers pin: a git
-//! reader's one window, until its next turn (`read_through::Reading`); a fetch's look-ahead, a turn's windows and those
+//! reader's one window, until its next turn (`read_through::Reading`); a git encoding's active uncompleted unit or
+//! pre-encoding wait, its bounded per-unit pins (`git_encode::Encodings`: `PrePins` checked ahead of `ActiveEncoding`
+//! in `pin_target`, cleared on `Deriving::progress_epoch` / `DERIVED` for `PrePhase::Derive`, on `begin_encoding` for
+//! `PrePhase::Begin`, and on `Encoding::progress_epoch` for `ActiveEncoding`, bounded by `can_retain_unit_pin` with a
+//! one-window shard headroom floor and the derived `DEPTH_LIMIT + 2` (4,097-window) delta-chain ceiling applied
+//! uniformly across phases as a safety upper bound); a fetch's
+//! look-ahead, a turn's windows and those
 //! the object under way stopped at, until its cursor passes them (`vcs_http::git::upload::Resident`); a named or a
 //! home's read's object's windows, until the read ends. Before, a git reader held nothing, on the reading that a let-go
 //! there cost it at most a second fetch; git/git v2.0.0's clone paid that second fetch without end. A window brought

@@ -4,7 +4,8 @@
 //! A landed pack's windows may be let go: held on the node's store, not in RAM (`vcs_store::LANDED_LET_GO`). A read of
 //! an object in such a window answers none, and the reader's repository names the window it met
 //! ([`crate::receive::Repository::away`], [`crate::unpack::Contents::content_away`]). The reader is then not refused:
-//! it stops, so the push's driver brings the window back (the server's `upload::brought_back_waited`, after every turn)
+//! it stops, so the push's driver brings the window back (the server's `ReceivePack::bring_back_waited` via
+//! `upload::brought_back_own`, after every turn)
 //! and takes the read again. A window that cannot be brought back must not hold the push for ever, so the same window
 //! met again with no read answered between is not waited for: the reader goes on to its typed refusal, as it would for
 //! an object nothing holds. [`WaitOnce`] is that rule, kept once for every reader (CLAUDE.md §2 item 7: one path, not a

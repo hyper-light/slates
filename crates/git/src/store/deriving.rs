@@ -176,12 +176,20 @@ pub struct Deriving {
   push: Push,
   /// Reusable visited-position bitset cleared between walks.
   seen: SeenPositions,
+  /// Monotonic count of completed derivation units so callers holding per-unit read pins release
+  /// them on forward progress.
+  progress_epoch: u64,
 }
 
 impl Deriving {
   /// Whether nothing is left of it: every version it queued is known.
   pub fn is_done(&self) -> bool {
     self.now.is_none() && self.waiting.is_empty()
+  }
+
+  /// Monotonic count of completed derivation units so far.
+  pub fn progress_epoch(&self) -> u64 {
+    self.progress_epoch
   }
 }
 
@@ -270,6 +278,7 @@ impl Repository {
       now: None,
       push: Push::new(self.format),
       seen: SeenPositions::default(),
+      progress_epoch: 0,
     })
   }
 
@@ -301,6 +310,7 @@ impl Repository {
       now: None,
       push: Push::new(self.format),
       seen: SeenPositions::default(),
+      progress_epoch: 0,
     }
   }
 
@@ -335,7 +345,9 @@ impl Repository {
       if deriving.now.is_none() && deriving.waiting.is_empty() {
         return Ok(Derived::Done);
       }
-      if let Unit::Sets((green, version), sets) = self.derive_unit(store, deriving)? {
+      let unit = self.derive_unit(store, deriving)?;
+      deriving.progress_epoch = deriving.progress_epoch.wrapping_add(1);
+      if let Unit::Sets((green, version), sets) = unit {
         return Ok(Derived::Sets {
           green,
           version,

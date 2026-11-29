@@ -22,7 +22,12 @@
 //! once past the bound or at a division, took the window before its read, and the reader brought it back again, without
 //! end where every bring-back passed the bound (a grant and spare under one window), or where other readers' reads made
 //! every other window warmer meanwhile. What is pinned is at most a window a reader at a time (a fetch's look-ahead its
-//! turn's windows, `vcs_http::git::upload::Resident`).
+//! turn's windows, `vcs_http::git::upload::Resident`; a git encoding's active uncompleted unit or pre-encoding wait its
+//! bounded per-unit pins on `git_encode::Encodings` — `PrePins` checked ahead of `ActiveEncoding` in `pin_target`,
+//! cleared on `Deriving::progress_epoch` / `DERIVED` for `PrePhase::Derive`, on `begin_encoding` for `PrePhase::Begin`,
+//! and on `Encoding::progress_epoch` for `ActiveEncoding`, all bounded by `can_retain_unit_pin` with a one-window shard
+//! headroom floor and the derived `DEPTH_LIMIT + 2` (4,097-window) delta-chain ceiling applied uniformly across phases
+//! as a safety upper bound).
 //!
 //! **Bounded.** Each read of the node's store waits at most [`PATIENCE_NS`], past which the bring-back is refused
 //! [`ReadThroughRefused::Unanswered`] and counted [`UNANSWERED`], so a store or owner that never answers fails the read
@@ -154,6 +159,12 @@ impl Reading {
   /// What `brought` brought back, held for its read.
   pub(crate) fn of(brought: Option<BroughtWindow>) -> Reading {
     Reading(brought.map(|brought| brought.pin))
+  }
+
+  /// Holds a caller-acquired [`crate::vcs_store::named_objects::ReadPin`] until the next turn
+  /// reads the window.
+  pub(crate) fn pin(pin: crate::vcs_store::named_objects::ReadPin) -> Reading {
+    Reading(Some(pin))
   }
 
   /// Whether it holds a window: one was brought back.

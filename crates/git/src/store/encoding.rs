@@ -355,6 +355,10 @@ pub struct Encoding {
   /// The bytes of its parts it holds between units, charged to the content store's budget as they grow (A-856: what an
   /// encoding holds is charged, never held outside every budget), given back as they are kept or the encoding ends.
   charged: u64,
+  /// Monotonic forward-progress epoch incremented whenever [`Encoding::unit`] completes without
+  /// stopping at a let-go window (`!self.stopped()`), allowing drivers to release prior unit read
+  /// pins across consecutive `Waiting` turns once progress occurs.
+  progress_epoch: u64,
 }
 
 impl Encoding {
@@ -421,6 +425,7 @@ impl Encoding {
       spent_ns: 0,
       counters: EncodingCounters::default(),
       charged: 0,
+      progress_epoch: 0,
     }
   }
 
@@ -465,6 +470,13 @@ impl Encoding {
   /// What the encoding did.
   pub fn counters(&self) -> EncodingCounters {
     self.counters
+  }
+
+  /// Monotonic forward-progress epoch incremented each time a unit completes without stopping at a
+  /// let-go window (`!self.stopped()`). Consecutive stops at the same epoch belong to one
+  /// uncompleted unit.
+  pub fn progress_epoch(&self) -> u64 {
+    self.progress_epoch
   }
 
   /// One turn: units of work until the turn's quantum is spent, at least one (module docs). Refused, nothing is kept,
@@ -655,6 +667,12 @@ impl Encoding {
       Stage::Refused(refused) => return Err(refused),
     };
     self.counters.units = self.counters.units.saturating_add(1);
+    if !self.stopped() {
+      self.progress_epoch = self.progress_epoch.saturating_add(1);
+      // Forward progress completed this unit: clear per-unit stop dedup so a later unit may
+      // bring back a boundary window that `read_backs` evicted after this unit's pins dropped.
+      self.stopped_at.clear();
+    }
     Ok(if matches!(self.stage, Stage::Done) {
       Progress::Done
     } else {

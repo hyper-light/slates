@@ -86,8 +86,8 @@ pub(crate) enum Turned {
   /// Every version's sets are known (or the store is not a git store held here, or its derivation was refused).
   Idle,
   /// A read met a window let go (goal 93 item 2b): the caller brings it back ([`super::read_through::bring_back`]) and
-  /// turns again. The derivation under way is dropped and begun afresh from the versions still due: every version it
-  /// derived is kept, so only the version it was on is walked again.
+  /// turns again. The derivation under way is kept in place and resumed at the exact unit that met the away window
+  /// without restarting the version's walk from scratch.
   Waiting(slates_git::store::packed::Waited),
 }
 
@@ -173,6 +173,13 @@ fn turn_as(state: &mut ShardState, id: RepositoryId, driver: Driver) -> Turned {
   turned
 }
 
+/// Re-inserts `deriving` for `id` when unfinished so the next turn resumes in place.
+fn keep_if_unfinished(derivings: &mut Derivings, id: RepositoryId, deriving: Deriving) {
+  if !deriving.is_done() {
+    derivings.0.insert(id, deriving);
+  }
+}
+
 /// [`turn`]'s work inside its lend: what it came to, the versions it kept, and whether it was refused; none where there
 /// was no derivation to turn (no git store of `id` here, or every version's sets known).
 fn turn_lent(
@@ -193,27 +200,24 @@ fn turn_lent(
     None => return None,
   };
   let mut deriving = deriving;
-  // A miss an earlier step left noted is not this turn's: cleared, so only a read of this turn names what it waits for.
-  let _ = repository.waiting();
+  let scope = super::WaitingScope::enter(repository);
   let (outcome, derived) = paced(repository, content, &mut deriving, (quantum_ns, driver));
   let answer = match outcome {
     Ok(Turned::More) => {
-      // Kept for the next turn unless it is done.
-      if !deriving.is_done() {
-        stores.derivings.0.insert(id, deriving);
-      }
+      keep_if_unfinished(&mut stores.derivings, id, deriving);
       (Turned::More, derived, false)
     }
     Ok(Turned::Idle) => (Turned::Idle, derived, false),
-    Ok(Turned::Waiting(waited)) => (Turned::Waiting(waited), derived, false),
+    Ok(Turned::Waiting(waited)) => {
+      keep_if_unfinished(&mut stores.derivings, id, deriving);
+      (Turned::Waiting(waited), derived, false)
+    }
     // A read that met a window let go: waited for, never refused. `walk_unit` and `derive_unit`
     // leave `deriving` positioned at the exact object that met the away window, so keep `deriving`
     // in place and resume without restarting the version's walk from scratch.
-    Err(_) => match repository.waiting() {
+    Err(_) => match scope.take() {
       Some(waited) => {
-        if !deriving.is_done() {
-          stores.derivings.0.insert(id, deriving);
-        }
+        keep_if_unfinished(&mut stores.derivings, id, deriving);
         (Turned::Waiting(waited), derived, false)
       }
       None => (Turned::Idle, derived, true),
@@ -290,6 +294,16 @@ fn paced(
 pub(crate) fn behind_and_under_way(state: &ShardState, id: RepositoryId) -> (bool, bool) {
   let derivings = &state.vcs_stores.derivings;
   (derivings.1.contains(&id), derivings.0.contains_key(&id))
+}
+
+/// Monotonic count of completed derivation units for repository `id`'s derivation under way, if any.
+pub(crate) fn progress_epoch(state: &ShardState, id: RepositoryId) -> Option<u64> {
+  state
+    .vcs_stores
+    .derivings
+    .0
+    .get(&id)
+    .map(Deriving::progress_epoch)
 }
 
 /// Drops repository `id`'s derivation under way, if any: its repository is freed.

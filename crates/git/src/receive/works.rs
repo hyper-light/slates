@@ -437,7 +437,8 @@ where
     }
     // A-864's push readers (main 01a20182's r18: a push of a tag of a tag declined "an object it names cannot be read",
     // the tag it names read from a pack let go): a peel of the new value whose read met a let-go window is not ready,
-    // so the push's driver brings the window back (`brought_back_waited`) and the command is prepared again, never
+    // so the push's driver brings the window back (`ReceivePack::bring_back_waited` via `upload::brought_back_own`) and
+    // the command is prepared again, never
     // declined.
     if self.peel_away(command, pushed) {
       return false;

@@ -234,20 +234,24 @@ impl Repository {
 
   /// The content the row of the push's object `id` names and its entry there: its own content, held whole; or the push's
   /// pack its staging put in the store ([`Step::Packing`]) and the entry, its place, raw length, CRC32 and base read
-  /// where it lies there (A-864, `Push::entry_of`).
+  /// where it lies there (A-864, `Push::entry_of`). Any let-go window encountered across the entry's header or body is
+  /// noted via [`Repository::wait_for`] before returning `Malformed` so restaging brings it back.
   fn stored_for_row(
+    &self,
     store: &ContentStore,
     push: &Push,
     id: &ObjectId,
   ) -> Result<(ContentId, Option<InPackFresh>), StoreRefused> {
     match push.stored(id) {
       Some(StoredAt::Whole(content)) => Ok((content, None)),
-      Some(StoredAt::InPack(place)) => {
-        let (len, crc, base) = push
-          .entry_of(store, id)
-          .ok_or(StoreRefused::Malformed { id: *id })?;
-        Ok((place.pack, Some((place.offset, len, crc, base))))
-      }
+      Some(StoredAt::InPack(place)) => match push.entry_of(store, id) {
+        Ok(Some((len, crc, base))) => Ok((place.pack, Some((place.offset, len, crc, base)))),
+        Ok(None) => Err(StoreRefused::Malformed { id: *id }),
+        Err(waited) => {
+          self.wait_for(waited);
+          Err(StoreRefused::Malformed { id: *id })
+        }
+      },
       None => Err(StoreRefused::Unreadable { id: *id }),
     }
   }
@@ -271,7 +275,7 @@ impl Repository {
       };
       // An object of the push's pack is named by where it lies in the pack its staging put in the store (A-722's
       // record v4); one held whole, by its own content.
-      let (content, offset) = match Self::stored_for_row(store, push, &id) {
+      let (content, offset) = match self.stored_for_row(store, push, &id) {
         Ok(stored) => stored,
         Err(refused) => {
           fork.release(store)?;

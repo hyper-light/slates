@@ -4992,13 +4992,18 @@ fn t_goal93_a_greens_owed_push_is_built_from_its_packs_windows_let_go() {
 }
 
 /// A pack of `objects`, each whole, as stock git writes one.
-fn pack_of_objects(objects: &[(slates_git::object_name::Kind, Vec<u8>)]) -> Vec<u8> {
+/// Builds a pack holding `objects` whole (stored zlib), returning `(pack_bytes, offsets)`.
+pub(crate) fn whole_pack_with_offsets(
+  objects: &[(slates_git::object_name::Kind, Vec<u8>)],
+) -> (Vec<u8>, Vec<u64>) {
   use slates_git::entry::{self, Header, Representation};
   let mut pack = Vec::new();
   let count = u32::try_from(objects.len()).unwrap();
   let mut writer = slates_git::pack::Writer::new(ObjectFormat::Sha1, count, &mut pack);
   let mut at = entry::PACK_HEADER_LEN;
+  let mut offsets = Vec::with_capacity(objects.len());
   for (kind, content) in objects {
+    offsets.push(at);
     let header = Header {
       representation: Representation::Whole(*kind),
       size: u64::try_from(content.len()).unwrap(),
@@ -5009,7 +5014,11 @@ fn pack_of_objects(objects: &[(slates_git::object_name::Kind, Vec<u8>)]) -> Vec<
     at += entry::written_len(header, at).unwrap() + u64::try_from(zlib.len()).unwrap();
   }
   writer.finish().unwrap();
-  pack
+  (pack, offsets)
+}
+
+fn pack_of_objects(objects: &[(slates_git::object_name::Kind, Vec<u8>)]) -> Vec<u8> {
+  whole_pack_with_offsets(objects).0
 }
 
 /// A commit of a flat tree of `files` files, each saying `word` and its number, over `parent`: its id and its objects
@@ -9393,4 +9402,404 @@ fn t_a927_a_create_on_a_default_green_not_made_here_is_refused_to_retry() {
     hex_of(green)
   );
   assert_refused_naming(&received, &words);
+}
+
+/// Builds a two-commit chain `c0 -> c1` (`f00.txt` and `f01.txt`), returning `((c0, pack_0), (c1, pack_1))`.
+fn two_commit_packs() -> ((ObjectId, Vec<u8>), (ObjectId, Vec<u8>)) {
+  use slates_git::object_name::{Kind, name_of};
+  let blob_0 = b"pool room commit zero\n".to_vec();
+  let blob_0_id = name_of(ObjectFormat::Sha1, Kind::Blob, &blob_0).unwrap();
+  let mut tree_0 = b"100644 f00.txt\0".to_vec();
+  tree_0.extend_from_slice(blob_0_id.as_bytes());
+  let tree_0_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree_0).unwrap();
+  let commit_0 = format!(
+    "tree {tree_0_id}\nauthor A <a@example.com> 1700000000 +0000\n\
+     committer A <a@example.com> 1700000000 +0000\n\nc0\n"
+  )
+  .into_bytes();
+  let c0 = name_of(ObjectFormat::Sha1, Kind::Commit, &commit_0).unwrap();
+  let pack_0 = pack_of_objects(&[
+    (Kind::Commit, commit_0),
+    (Kind::Tree, tree_0),
+    (Kind::Blob, blob_0),
+  ]);
+
+  let blob_1 = b"pool room commit one\n".to_vec();
+  let blob_1_id = name_of(ObjectFormat::Sha1, Kind::Blob, &blob_1).unwrap();
+  let mut tree_1 = b"100644 f00.txt\0".to_vec();
+  tree_1.extend_from_slice(blob_0_id.as_bytes());
+  tree_1.extend_from_slice(b"100644 f01.txt\0");
+  tree_1.extend_from_slice(blob_1_id.as_bytes());
+  let tree_1_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree_1).unwrap();
+  let commit_1 = format!(
+    "tree {tree_1_id}\nparent {c0}\nauthor A <a@example.com> 1700000001 +0000\n\
+     committer A <a@example.com> 1700000001 +0000\n\nc1\n"
+  )
+  .into_bytes();
+  let c1 = name_of(ObjectFormat::Sha1, Kind::Commit, &commit_1).unwrap();
+  let pack_1 = pack_of_objects(&[
+    (Kind::Commit, commit_1),
+    (Kind::Tree, tree_1),
+    (Kind::Blob, blob_1),
+  ]);
+  ((c0, pack_0), (c1, pack_1))
+}
+
+/// A-943 (`rt-git-waiting`, §4.17.2): `ServerJudge::built_turn` and `ServerJudge::verdict` must
+/// compute `vcs_store::admittable_room(state)` OUTSIDE `with_room` so claimable shared-pool
+/// extents stay visible once the shard's local arena fills. Expect: with local arena budget
+/// charged to 0 (`with_room` sees 0 while `admittable_room` > 0), fast-forwarding materialized
+/// `main` from `c0` to `c1` succeeds `ok` instead of declining `push past its room`.
+#[test]
+fn t_rt_git_push_sees_pool_admittable_room_when_local_arena_full() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let repository = git_repository_on(&daemon, "pool-room");
+  let ((c0, pack_0), (c1, pack_1)) = two_commit_packs();
+  let rec_0 = pushed_on(
+    &daemon,
+    repository,
+    &request(
+      &[("", &c0.to_string(), b"refs/heads/main")],
+      CAPABILITIES,
+      &pack_0,
+    ),
+  );
+  let rec_1 = pushed_on(
+    &daemon,
+    repository,
+    &request(
+      &[("", &c1.to_string(), b"refs/heads/staging")],
+      CAPABILITIES,
+      &pack_1,
+    ),
+  );
+  assert_eq!(
+    (reasons(&rec_0), reasons(&rec_1)),
+    (vec![b"ok".to_vec()], vec![b"ok".to_vec()])
+  );
+
+  crate::daemon::observe_first(&daemon, move |state| {
+    let main_green = state
+      .db
+      .partition()
+      .repositories()
+      .branch(repository, "main")
+      .expect("main green");
+    crate::green_ready::made_now(state, main_green);
+    let (_, mut ff_push) = started(state, repository);
+    let ff_req = request(
+      &[(&c0.to_string(), &c1.to_string(), b"refs/heads/main")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    ff_push.input(state, &ff_req).unwrap();
+    ff_push.end(state).unwrap();
+    let mut decision = take_ready_deciding(state, &mut ff_push);
+
+    let local_room = state.store.budget.admittable();
+    state
+      .store
+      .budget
+      .charge_retention(local_room)
+      .expect("fill local arena extent");
+    let inside_with_room = super::with_room(state, |inner| inner.store.admittable());
+    let outside_with_room = crate::vcs_store::admittable_room(state).bytes();
+    while !step_direct_server_judge(state, &mut ff_push, &mut decision, false) {}
+    decision.sealed.abandon(state);
+    state.store.budget.credit_retention(local_room);
+    let received = decision.deciding.received();
+    assert_eq!(
+      (
+        inside_with_room,
+        outside_with_room > 0,
+        reasons(&received),
+        files(state, repository, "main").len(),
+      ),
+      (0, true, vec![b"ok".to_vec()], 2)
+    );
+  });
+  daemon.stop();
+}
+
+/// Evicts every window of `pack_id` (`len` bytes) in `state`'s content store, returning its raw
+/// bytes so a test can bring windows back cleanly in pure RAM.
+fn evict_stored_pack(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  pack_id: slates_vcs::ContentId,
+  len: u64,
+) -> Vec<u8> {
+  crate::vcs_store::within_budget(state, 0, |stores| {
+    let (content, store) = stores.git(repository).expect("git store");
+    let bytes = content.object_bytes(&pack_id, len).expect("pack bytes");
+    let window_len = content.window();
+    for window in bytes.chunks(window_len).map(slates_vcs::ContentId::of) {
+      assert!(content.mark_landed(&window));
+      content.let_go_landed(&window, None).unwrap();
+    }
+    store.repository.let_go_recent(content);
+    bytes
+  })
+}
+
+/// Restores `waited`'s window from `bytes` back into `state`'s content store.
+fn restore_stored_pack_window(
+  state: &mut ShardState,
+  bytes: &[u8],
+  waited: slates_git::store::packed::Waited,
+) {
+  crate::vcs_store::within_budget(state, 0, |stores| {
+    let content = stores.content_mut().expect("content store");
+    let (window, start, len) = content
+      .away_window(&waited.pack, waited.len, waited.offset)
+      .expect("away window");
+    let from = usize::try_from(start).unwrap();
+    let to = from + usize::try_from(len).unwrap();
+    content.bring_back(&window, &bytes[from..to]).unwrap();
+  });
+}
+
+/// A-943 (`rt-git-waiting`, §4.17.2): proves `ServerJudge::admitted` wraps `policy_check` in
+/// `Repository::reading_quietly`, so checking a policy against a commit in an away pack window
+/// never leaks a wait onto shared `Repository::waiting`.
+#[test]
+fn t_rt_git_push_admitted_does_not_leak_shared_waiting() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let repository = git_repository_on(&daemon, "admitted-quiet");
+  let ((c0, pack_0), _) = two_commit_packs();
+  let rec_seed = pushed_on(
+    &daemon,
+    repository,
+    &request(
+      &[("", &c0.to_string(), b"refs/heads/staging")],
+      CAPABILITIES,
+      &pack_0,
+    ),
+  );
+  assert_eq!(reasons(&rec_seed), vec![b"ok".to_vec()]);
+
+  crate::daemon::observe_first(&daemon, move |state| {
+    set_policy(
+      state,
+      "admitted-quiet",
+      0,
+      (
+        vec![deny(PolicyRight::UnsignedCommit, "refs/heads/main")],
+        Vec::new(),
+      ),
+    );
+    let (pack_id, pack_len) = state
+      .vcs_stores
+      .git_ref(repository)
+      .and_then(|(_, store)| store.repository.packs().next())
+      .expect("seeded pack");
+    let _saved = evict_stored_pack(state, repository, pack_id, pack_len);
+
+    let (_, mut push) = started(state, repository);
+    let req = request(
+      &[("", &c0.to_string(), b"refs/heads/main")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    push.input(state, &req).unwrap();
+    push.end(state).unwrap();
+    let mut decision = take_ready_deciding(state, &mut push);
+    let command = slates_git::receive::Command {
+      old: zero(),
+      new: c0,
+      name: b"refs/heads/main".to_vec(),
+    };
+    let result = {
+      let super::DecidingPush {
+        record,
+        sealed,
+        name,
+        verdicts,
+        admitting,
+        restaging,
+        preparing,
+        peel_away,
+        policy_away,
+        making_room,
+        door,
+        ahead,
+        ..
+      } = &mut *decision;
+      let mut judge = super::ServerJudge {
+        state,
+        push: sealed,
+        record,
+        principal: &push.principal,
+        hidden: push.session.hidden(),
+        name: *name,
+        hooks: verdicts,
+        admitting,
+        restaging,
+        preparing,
+        peel_away,
+        policy_away,
+        making_room,
+        door,
+        ahead,
+        waits: &push.waits,
+      };
+      judge.admitted(&command)
+    };
+    let leaked = state
+      .vcs_stores
+      .git_ref(repository)
+      .and_then(|(_, store)| store.repository.peek_waiting());
+    decision.sealed.abandon(state);
+    assert!(result.is_err(), "away commit fails policy check");
+    assert_eq!(
+      leaked, None,
+      "ServerJudge::admitted must never leak wait onto shared Repository::waiting"
+    );
+  });
+  daemon.stop();
+}
+
+/// Seals `req` into a `DecidingPush` without homing or deciding it yet, then marks its stored
+/// pack landed so its windows can be evicted to exercise `SealedPush::restage_turn`.
+fn seal_push_for_restage(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  req: &[u8],
+) -> (ReceivePack, Box<super::DecidingPush>) {
+  let (_, mut push) = started(state, repository);
+  push.input(state, req).unwrap();
+  push.end(state).unwrap();
+  while !push.check_turn(state).unwrap() {}
+  let mut sink = Vec::new();
+  let super::Begun::Sealing(mut sealing) = push.begin(state, false, &mut sink).unwrap() else {
+    panic!("expected Sealing from begin");
+  };
+  let mut decision = loop {
+    match push.seal_turn(state, *sealing).unwrap() {
+      super::Sealed::Turned => {
+        let super::AnswerState::Sealing(next) =
+          core::mem::replace(&mut push.answer, super::AnswerState::Done)
+        else {
+          panic!("expected Sealing after Turned");
+        };
+        sealing = next;
+      }
+      super::Sealed::Deciding(decision) => break decision,
+      other => panic!(
+        "unexpected seal outcome: {:?}",
+        core::mem::discriminant(&other)
+      ),
+    }
+  };
+  decision.sealed.landed_as(state, 1);
+  (push, decision)
+}
+
+/// A-943 (`rt-git-waiting`, §4.17.2): proves `SealedPush::restage_turn` (1) clears any stale
+/// shared `Repository::waiting`, (2) captures a let-go pack window hit into the push's own `waits`
+/// slot and returns `false` without stranding shared `Repository::waiting`, (3) stops cleanly
+/// (`true`, no wait noted) on a repeated identical let-go via `restage_seen` (`WaitOnce`), and
+/// (4) completes restaging once the window is brought back.
+#[test]
+fn t_rt_git_push_restage_turn_notes_letgo_wait_and_respects_wait_once() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let repository = git_repository_on(&daemon, "restage-wait");
+  let (req_0, _c0) = create_of_file(b"restage overtaking push\n".to_vec());
+  let (req_1, _c1) = create_of_file(b"restage overtaken push\n".to_vec());
+
+  crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let (push_1, mut decision) =
+        on_state(|state| seal_push_for_restage(state, repository, &req_1));
+      let rec_0 = pushed_awaited(repository, &req_0).await;
+      assert_eq!(reasons(&rec_0), vec![b"ok".to_vec()]);
+
+      on_state(|state| {
+        let (pack_id, pack_len) = decision
+          .sealed
+          .quarantine()
+          .stored_pack()
+          .expect("push_1 stored pack");
+        let needs_before = state
+          .vcs_stores
+          .git_ref(repository)
+          .is_some_and(|(_, store)| store.repository.needs_stage(decision.sealed.quarantine()));
+        assert!(
+          needs_before,
+          "non-vacuity: overtaking push makes push_1 need restaging"
+        );
+        let saved = evict_stored_pack(state, repository, pack_id, pack_len);
+        let stale = slates_git::store::packed::Waited {
+          pack: slates_vcs::ContentId::of(b"stale-restage-wait"),
+          len: 64,
+          offset: 8,
+        };
+        state
+          .vcs_stores
+          .git_ref(repository)
+          .expect("git store")
+          .1
+          .repository
+          .wait_for(stale);
+
+        let first =
+          decision
+            .sealed
+            .restage_turn(state, (&mut decision.restaging, u64::MAX), &push_1.waits);
+        let first_wait = push_1.waits.take();
+        let leaked_first = state
+          .vcs_stores
+          .git_ref(repository)
+          .and_then(|(_, store)| store.repository.peek_waiting());
+
+        let second =
+          decision
+            .sealed
+            .restage_turn(state, (&mut decision.restaging, u64::MAX), &push_1.waits);
+        let second_wait = push_1.waits.take();
+        let leaked_second = state
+          .vcs_stores
+          .git_ref(repository)
+          .and_then(|(_, store)| store.repository.peek_waiting());
+
+        let waited = first_wait.expect("first restage_turn notes away pack wait");
+        assert_eq!(waited.pack, pack_id);
+        restore_stored_pack_window(state, &saved, waited);
+        let recovered =
+          decision
+            .sealed
+            .restage_turn(state, (&mut decision.restaging, u64::MAX), &push_1.waits);
+        let needs_after = state
+          .vcs_stores
+          .git_ref(repository)
+          .is_some_and(|(_, store)| store.repository.needs_stage(decision.sealed.quarantine()));
+        let leaked_third = state
+          .vcs_stores
+          .git_ref(repository)
+          .and_then(|(_, store)| store.repository.peek_waiting());
+        decision.sealed.abandon(state);
+
+        assert_eq!(
+          (
+            first,
+            leaked_first,
+            second,
+            second_wait,
+            leaked_second,
+            recovered,
+            needs_after,
+            leaked_third,
+          ),
+          (false, None, true, None, None, true, false, None)
+        );
+      });
+      dropped_in_a_step(push_1);
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
 }

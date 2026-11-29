@@ -797,7 +797,18 @@ impl Push {
       &bases,
       (&mut *reading, self.largest.max(store.room())),
       &mut out,
-    )?;
+    )
+    .map_err(|refused| match refused {
+      PackedRefused::Away { pack, at, .. } if pack == OWN_PACK => match self.stored_pack {
+        Some((stored, len)) => PackedRefused::Away {
+          pack: stored,
+          len,
+          at,
+        },
+        None => PackedRefused::Unread { at },
+      },
+      other => other,
+    })?;
     Ok(out)
   }
 
@@ -1005,15 +1016,8 @@ impl Push {
     self.passed_over.entry(id).or_insert(offset);
   }
 
-  /// What a row keeps of placed object `id`'s entry in the push's pack (A-864, `rows::PackedRow`): its raw length, to the
-  /// next entry or the pack's trailer; the CRC32 of those raw bytes; and for a delta, the object it is a delta against
-  /// (an offset delta's by the entry it names, a reference delta's by its name). None for an object not placed, or an
-  /// entry whose header cannot be read, which a fetch then encodes.
-  pub(crate) fn entry_of(
-    &self,
-    store: &ContentStore,
-    id: &ObjectId,
-  ) -> Option<(u64, u32, Option<ObjectId>)> {
+  /// The starting offset and raw byte length of placed object `id`'s entry in the push's pack.
+  fn entry_span(&self, id: &ObjectId) -> Option<(u64, u64)> {
     let offset = self.placed.get(id)?.offset;
     let trailer = self
       .pack_len
@@ -1024,27 +1028,49 @@ impl Push {
       .next()
       .map_or(trailer, |(next, _)| *next);
     let raw_len = end.checked_sub(offset)?;
-    // Its header's bytes, read where it lies across the windows they span, at most the longest a header can be.
-    let source = PushSource { push: self, store };
-    let longest = crate::to_u64(crate::entry::longest_header(self.format)).min(raw_len);
-    let mut head = Vec::new();
-    while crate::to_u64(head.len()) < longest {
-      let at = offset.saturating_add(crate::to_u64(head.len()));
-      let piece = source.piece(&OWN_PACK, self.pack_len, at)?;
-      let want = usize::try_from(longest).ok()?.saturating_sub(head.len());
-      head.extend_from_slice(piece.get(..want).unwrap_or(&piece));
+    Some((offset, raw_len))
+  }
+
+  /// Resolves the base object id named by `representation` within the push's pack.
+  fn entry_base(&self, representation: crate::entry::Representation) -> Option<Option<ObjectId>> {
+    match representation {
+      crate::entry::Representation::Whole(_) => Some(None),
+      crate::entry::Representation::OfsDelta { base } => Some(Some(*self.entries.get(&base)?)),
+      crate::entry::Representation::RefDelta { base } => Some(Some(base)),
     }
-    let mut admission = Admission::new(u64::MAX);
-    let (header, _) = crate::entry::read(&head, offset, self.format, &mut admission).ok()??;
-    let base = match header.representation {
-      crate::entry::Representation::Whole(_) => None,
-      crate::entry::Representation::OfsDelta { base } => Some(*self.entries.get(&base)?),
-      crate::entry::Representation::RefDelta { base } => Some(base),
+  }
+
+  /// What a row keeps of placed object `id`'s entry in the push's pack (A-864, `rows::PackedRow`): its raw length, to the
+  /// next entry or the pack's trailer; the CRC32 of those raw bytes; and for a delta, the object it is a delta against
+  /// (an offset delta's by the entry it names, a reference delta's by its name). Returns `Err(waited)` when any window
+  /// spanning `[offset, end)` (header or body) is let go in the content store, and `Ok(None)` for an unplaced object or
+  /// genuinely missing/malformed pack bytes.
+  pub(crate) fn entry_of(
+    &self,
+    store: &ContentStore,
+    id: &ObjectId,
+  ) -> Result<Option<(u64, u32, Option<ObjectId>)>, packed::Waited> {
+    let Some((offset, raw_len)) = self.entry_span(id) else {
+      return Ok(None);
     };
-    let crc = packed::raw_crc(&source, self.own(offset), raw_len).ok()?;
+    let push_source = PushSource { push: self, store };
+    let (source, place): (&dyn PackSource, InPack) = match self.stored_pack {
+      Some((pack, len)) => (store, InPack { pack, len, offset }),
+      None => (&push_source, self.own(offset)),
+    };
+    let Some(header) = read_entry_header(source, place, raw_len, self.format)? else {
+      return Ok(None);
+    };
+    let Some(base) = self.entry_base(header.representation) else {
+      return Ok(None);
+    };
+    let crc = match packed::raw_crc(source, place, raw_len) {
+      Ok(crc) => crc,
+      Err(refused) => return refused.waited().map_or(Ok(None), Err),
+    };
     #[cfg(test)]
     let crc = crc ^ u32::from(MISKEEP_NEXT_CRC.with(|next| next.replace(false)));
-    Some((raw_len, crc, base))
+    Ok(Some((raw_len, crc, base)))
   }
 
   /// The longest object of the push's own pack.
@@ -1216,6 +1242,53 @@ struct PushSource<'a> {
   store: &'a ContentStore,
 }
 
+/// Reads a non-empty piece of `place` at `at` from `source`, returning `Err(Waited)` when that
+/// window is let go in the content store and `Ok(None)` when genuinely unread/missing.
+fn piece_or_away<'s>(
+  source: &'s dyn PackSource,
+  place: InPack,
+  at: u64,
+) -> Result<Option<Cow<'s, [u8]>>, packed::Waited> {
+  match source.piece(&place.pack, place.len, at) {
+    Some(piece) if !piece.is_empty() => Ok(Some(piece)),
+    _ if source.away(&place.pack, place.len, at) => Err(packed::Waited {
+      pack: place.pack,
+      len: place.len,
+      offset: at,
+    }),
+    _ => Ok(None),
+  }
+}
+
+/// Reads and parses the pack entry header spanning `[place.offset, place.offset + raw_len)`,
+/// propagating `Err(Waited)` if any window carrying the header bytes is let go.
+fn read_entry_header(
+  source: &dyn PackSource,
+  place: InPack,
+  raw_len: u64,
+  format: ObjectFormat,
+) -> Result<Option<crate::entry::Header>, packed::Waited> {
+  let longest = crate::to_u64(crate::entry::longest_header(format)).min(raw_len);
+  let mut head = Vec::new();
+  while crate::to_u64(head.len()) < longest {
+    let at = place.offset.saturating_add(crate::to_u64(head.len()));
+    let Some(piece) = piece_or_away(source, place, at)? else {
+      return Ok(None);
+    };
+    let want = usize::try_from(longest)
+      .unwrap_or(usize::MAX)
+      .saturating_sub(head.len());
+    head.extend_from_slice(piece.get(..want).unwrap_or(&piece));
+  }
+  let mut admission = Admission::new(u64::MAX);
+  Ok(
+    crate::entry::read(&head, place.offset, format, &mut admission)
+      .ok()
+      .flatten()
+      .map(|(header, _)| header),
+  )
+}
+
 impl PackSource for PushSource<'_> {
   fn piece(&self, pack: &ContentId, len: u64, offset: u64) -> Option<Cow<'_, [u8]>> {
     if *pack == OWN_PACK {
@@ -1225,7 +1298,13 @@ impl PackSource for PushSource<'_> {
   }
 
   fn away(&self, pack: &ContentId, len: u64, offset: u64) -> bool {
-    *pack != OWN_PACK && self.store.away(pack, len, offset)
+    if *pack == OWN_PACK {
+      return self
+        .push
+        .stored_pack
+        .is_some_and(|(stored, stored_len)| self.store.away(&stored, stored_len, offset));
+    }
+    self.store.away(pack, len, offset)
   }
 }
 

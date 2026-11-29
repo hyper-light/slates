@@ -3023,7 +3023,10 @@ impl Judge for ServerJudge<'_> {
     let ns = self.state.config.step_quantum_ns();
     // A stage another push's landing overtook is made again first, a turn at a time, so the append's commit adopts it
     // rather than staging the push again whole in its step (A-722 part 4e).
-    if !self.push.restage_turn(self.state, (self.restaging, ns)) {
+    if !self
+      .push
+      .restage_turn(self.state, (self.restaging, ns), self.waits)
+    {
       return false;
     }
     if command.is_delete() {
@@ -3060,7 +3063,9 @@ impl Judge for ServerJudge<'_> {
     // A stage a landing overtook since the last command's turn is made again in turns before the atomic append, so the
     // append's commit adopts it rather than staging the push again whole in its step (P2 piece 4).
     let ns = self.state.config.step_quantum_ns();
-    self.push.restage_turn(self.state, (self.restaging, ns))
+    self
+      .push
+      .restage_turn(self.state, (self.restaging, ns), self.waits)
   }
 
   fn judge(&mut self, command: &Command, pushed: &Pushed<'_>) -> Result<Entry, Declined> {
@@ -3240,8 +3245,14 @@ impl ServerJudge<'_> {
       principal,
       ..
     } = self;
-    with_room(state, |state| {
-      policy_check(state, (record, principal), push, command)
+    with_room(state, |state| match state.vcs_stores.git_ref(record.id) {
+      Some((_, git)) => {
+        git
+          .repository
+          .reading_quietly(|| policy_check(state, (record, principal), push, command))
+          .0
+      }
+      None => policy_check(state, (record, principal), push, command),
     })
   }
 
@@ -3300,6 +3311,7 @@ impl ServerJudge<'_> {
       ..
     } = self;
     let began = state.clock.monotonic_ns();
+    let room = crate::vcs_store::admittable_room(state).bytes();
     let (entry, (examined, one_call)) = with_room(state, |state| {
       let Some(store) = state.vcs_stores.git_ref(record.id) else {
         return (
@@ -3308,7 +3320,6 @@ impl ServerJudge<'_> {
         );
       };
       let (content, git) = store;
-      let room = state.store.admittable();
       let indexed = IndexedObjects::new(&git.repository, content, room).noting(waits);
       let objects = PushedObjects::new(&git.repository, content, push.quarantine()).noting(waits);
       let greens = ShardGreens {
@@ -3394,12 +3405,12 @@ impl ServerJudge<'_> {
       copy_bytes: state.config.copy_slice_bytes_within(quantum).max(1),
       hash_bytes: state.config.archive_slice_bytes_within(quantum).max(1),
     };
+    let room = crate::vcs_store::admittable_room(state).bytes();
     let (built, owing, examined) = with_room(state, |state| {
       let Some(store) = state.vcs_stores.git_ref(record.id) else {
         return Ok::<_, Declined>((true, None, 0));
       };
       let (content, git) = store;
-      let room = state.store.admittable();
       let indexed = IndexedObjects::new(&git.repository, content, room).noting(waits);
       let objects = PushedObjects::new(&git.repository, content, push.quarantine()).noting(waits);
       let greens = ShardGreens {
