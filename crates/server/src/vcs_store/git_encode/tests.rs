@@ -1072,19 +1072,18 @@ fn assert_wait_claim_blocks_concurrent_turn(
   );
 }
 
-/// Verifies sibling tasks awaiting `Turned::Claimed` park in `Encodings::claimed` (waker
-/// registered, zero spin), wake immediately on both normal claim release and `abandon`, and that
-/// dropping a stale pre-`abandon` guard does not release a newer claim (monotonic claim sequence).
-async fn assert_wait_for_claim_wakes_on_release_and_abandon(id: slates_db::catalog::RepositoryId) {
-  let claim_1 =
+/// Verifies a sibling task awaiting `Turned::Claimed` parks its waker in `Encodings::claimed`
+/// (zero spin) and wakes immediately on normal claim release.
+async fn assert_wait_for_claim_wakes_on_release(id: slates_db::catalog::RepositoryId) {
+  let claim =
     crate::state::with_state(|state| super::EncodeWaitGuard::claim(state, id, None)).flatten();
-  assert!(claim_1.is_some());
-  let waiter_1 = slates_rt::futures::spawn(async move {
+  assert!(claim.is_some());
+  let waiter = slates_rt::futures::spawn(async move {
     super::wait_for_claim(id).await;
   })
-  .expect("spawn waiter_1");
+  .expect("spawn waiter");
   slates_rt::futures::yield_now().await;
-  let parked_1 = crate::state::with_state(|state| {
+  let parked = crate::state::with_state(|state| {
     state
       .vcs_stores
       .encodings
@@ -1093,34 +1092,34 @@ async fn assert_wait_for_claim_wakes_on_release_and_abandon(id: slates_db::catal
       .map(|entry| entry.waiters.len())
   })
   .flatten();
+  assert_eq!(parked, Some(1), "sibling driver parks its waker in claimed");
+  drop(claim);
   assert_eq!(
-    parked_1,
-    Some(1),
-    "sibling driver parks its waker in claimed"
-  );
-  drop(claim_1);
-  assert_eq!(
-    slates_rt::futures::join(waiter_1).await,
+    slates_rt::futures::join(waiter).await,
     Ok(slates_rt::Outcome::Completed)
   );
+}
 
-  let claim_2 =
+/// Verifies a sibling task parked in `Encodings::claimed` wakes immediately on `abandon` and that
+/// dropping a stale pre-`abandon` guard does not release a newer claim (monotonic claim sequence).
+async fn assert_wait_for_claim_wakes_on_abandon(id: slates_db::catalog::RepositoryId) {
+  let stale_claim =
     crate::state::with_state(|state| super::EncodeWaitGuard::claim(state, id, None)).flatten();
-  assert!(claim_2.is_some());
-  let waiter_2 = slates_rt::futures::spawn(async move {
+  assert!(stale_claim.is_some());
+  let waiter = slates_rt::futures::spawn(async move {
     super::wait_for_claim(id).await;
   })
-  .expect("spawn waiter_2");
+  .expect("spawn waiter");
   slates_rt::futures::yield_now().await;
   let _ = crate::state::with_state(|state| super::abandon(state, id));
   assert_eq!(
-    slates_rt::futures::join(waiter_2).await,
+    slates_rt::futures::join(waiter).await,
     Ok(slates_rt::Outcome::Completed)
   );
-  let claim_3 =
+  let newer_claim =
     crate::state::with_state(|state| super::EncodeWaitGuard::claim(state, id, None)).flatten();
-  assert!(claim_3.is_some());
-  drop(claim_2);
+  assert!(newer_claim.is_some());
+  drop(stale_claim);
   let still_claimed =
     crate::state::with_state(|state| state.vcs_stores.encodings.claimed.contains_key(&id))
       .unwrap_or(false);
@@ -1128,7 +1127,7 @@ async fn assert_wait_for_claim_wakes_on_release_and_abandon(id: slates_db::catal
     still_claimed,
     "stale pre-abandon EncodeWaitGuard drop must not release a newer claim"
   );
-  drop(claim_3);
+  drop(newer_claim);
 }
 
 /// Verifies duplicate `encode_behind` registration (when `Encodings::behind` already holds `id`)
@@ -1172,7 +1171,8 @@ fn t_rt_git_encode_wait_claim_waker_and_non_destructive_encode_behind() {
   crate::test_store::run_on_first(
     &daemon,
     move || async move {
-      assert_wait_for_claim_wakes_on_release_and_abandon(id_claim).await;
+      assert_wait_for_claim_wakes_on_release(id_claim).await;
+      assert_wait_for_claim_wakes_on_abandon(id_claim).await;
 
       let (pack_id, pack_bytes, waited, claim) = crate::state::with_state(|state| {
         assert_duplicate_encode_behind_is_non_destructive(state, id_dup)
@@ -1428,7 +1428,7 @@ fn t_rt_git_encode_derived_pin_cap_refuses_cleanly() {
 const MULTI_BLOB_COUNT: usize = 8;
 
 /// Shape: deterministic xorshift64 seed for incompressible `git_encode` multi-window blob bodies.
-const ENCODE_BLOB_SEED: u64 = 0x51a7_e5_e4c0_de01;
+const ENCODE_BLOB_SEED: u64 = 0x0051_a7e5_e4c0_de01;
 
 /// Generates `len` deterministic pseudo-random bytes so zlib compression keeps each blob near one
 /// content-store window.
@@ -1569,7 +1569,7 @@ const CANCEL_PACK_1_SEQ: u64 = 101;
 /// Shape: bounded yield count waiting for `driver_a` to enter `await_waited` holding `claimed`.
 const MAX_CLAIM_WAIT_YIELDS: usize = 1024;
 /// Shape: deterministic xorshift64 seed for the concurrent-resident pin / idle give-back test blob.
-const CONCURRENT_PIN_SEED: u64 = 0x51a7_e5_e4c0_deab;
+const CONCURRENT_PIN_SEED: u64 = 0x0051_a7e5_e4c0_deab;
 /// Shape: changeset sequence number for the concurrent-resident pin / idle give-back test pack.
 const CONCURRENT_PIN_PACK_SEQ: u64 = 102;
 

@@ -3962,7 +3962,7 @@ fn t_rt_git_waiting_scope_clears_stale_and_drains_on_drop() {
 }
 
 /// Shape: deterministic xorshift64 seed for incompressible multi-window blob test payloads.
-const MULTI_WINDOW_SEED: u64 = 0x51a7_e5_2026_1129;
+const MULTI_WINDOW_SEED: u64 = 0x0051_a7e5_2026_1129;
 
 /// Shape: incompressible blob size in content-store windows so a packed blob spans more than three
 /// windows even after zlib compression.
