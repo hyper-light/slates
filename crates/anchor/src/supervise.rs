@@ -24,8 +24,10 @@
 //! it served was never backed off.
 //!
 //! The supervisor is driven by its owner (the `slates anchor` command loop): `step` polls the
-//! child once and never blocks, so the owner interleaves it with heartbeat observation and its
-//! control channel.
+//! child once and returns immediately while the daemon runs (on daemon exit, stopping the stderr
+//! relay is bounded by `STOP_DRAIN_BUDGET` = 500 ms on a slow-but-live consumer and
+//! `STOP_PROGRESS_WINDOW` = 100 ms on a stalled sink; never blocks indefinitely), so the owner
+//! interleaves it with heartbeat observation and its control channel.
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -92,6 +94,17 @@ pub const ENV_VCS_SVN: &str = "SLATES_ANCHOR_VCS_SVN";
 /// restarting it at once is the quickest recovery there is; a second in a row says the next start may fail the same way,
 /// so it waits.
 const CRASH_LOOP_FAILURES: u32 = 2;
+
+/// Derived: one anchor liveness budget (§4.14 `daemon.alive`, 1 s = 10 × 100 ms heartbeats,
+/// matching `slates_server::daemon::LIVENESS_BUDGET_NS` and A-552's liveness-window progress
+/// bound).
+const FALLBACK_LOG_DRAIN_WINDOW_NS: u64 = 1_000_000_000;
+
+/// Shape: maximum retired Windows stderr relays kept while an out-of-job descendant holds an old
+/// pipe write end past daemon exit (two consecutive failed generations before crash-loop backoff,
+/// bounding retired relay threads independently of `CRASH_LOOP_FAILURES`; A-944).
+#[cfg(windows)]
+const MAX_RETIRED_STDERR_RELAYS: usize = 2;
 
 /// The restart policy (A-119, A-311): how long a crash loop's backoff may grow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +307,20 @@ pub struct Supervisor {
   /// The hold refusals and refused log lines last written to the segment (`layout::SUP_HOLD_REFUSALS`,
   /// `SUP_LOG_REFUSALS`), so a step writes only a change.
   published_refusals: (u64, u64),
+  /// Owned thread relaying the supervised daemon's stderr pipe into the anchor's
+  /// [`slates_machine::log::LogWriter`] through a [`slates_machine::log::LogRoute`] so anchor and
+  /// daemon lines of any length never interleave and neither a stalled stderr sink nor lingering
+  /// grandchildren can block supervision (A-944).
+  stderr_relay: Option<slates_machine::log::StderrRelay>,
+  /// Bounded retired Windows relays whose pipe write end is still held by an out-of-job descendant
+  /// past daemon exit; reaped non-blockingly on subsequent steps and bounded-waited on teardown.
+  #[cfg(windows)]
+  retired_stderr_relays: std::collections::VecDeque<slates_machine::log::StderrRelay>,
+  /// Lazy fallback [`slates_machine::log::LogWriter`] created only when no
+  /// [`slates_machine::log::LogRoute`] is installed on the calling thread (direct `Supervisor`
+  /// callers outside `role::anchor::supervise`); drained with A-552's progress bound only on
+  /// `stop()` and `Drop`.
+  fallback_log_writer: Option<slates_machine::log::LogWriter>,
 }
 
 /// The device channel's two ends, what has been received over it, and the refusals counted.
@@ -401,6 +428,10 @@ impl Supervisor {
       #[cfg(windows)]
       shared_listeners: Vec::new(),
       published_refusals: (0, 0),
+      stderr_relay: None,
+      #[cfg(windows)]
+      retired_stderr_relays: std::collections::VecDeque::new(),
+      fallback_log_writer: None,
     })
   }
 
@@ -738,6 +769,7 @@ impl Supervisor {
     if self.child.is_some() {
       return Ok(());
     }
+    self.stop_stderr_relay();
     self.started_at_ns = now_ns;
     self.serving_seen_ns = None;
     let mut env = self.segment.handoff_env()?;
@@ -821,16 +853,162 @@ impl Supervisor {
         return Err(refusal);
       }
     };
-    self
-      .segment
-      .supervision()?
-      .record_pid(u64::from(child.id()));
+    let pid = u64::from(child.id());
     self.child = Some(child);
+    self.segment.supervision()?.record_pid(pid);
     Ok(())
+  }
+
+  /// Returns the anchor thread's installed [`slates_machine::log::LogRoute`] when present
+  /// (`role::anchor::supervise`), or lazily starts one fallback [`slates_machine::log::LogWriter`]
+  /// owned by this supervisor for direct callers so relayed daemon stderr never blocks on standard
+  /// error (A-944).
+  fn relay_route(&mut self) -> Option<slates_machine::log::LogRoute> {
+    if let Some(route) = slates_machine::log::LogRoute::current_route() {
+      return Some(route);
+    }
+    if self.fallback_log_writer.is_none() {
+      match slates_machine::log::LogWriter::start() {
+        Ok(writer) => self.fallback_log_writer = Some(writer),
+        Err(error) => {
+          slates_machine::log_line!(
+            "slates anchor: could not start fallback log writer ({error}); daemon stderr will not be relayed"
+          );
+          return None;
+        }
+      }
+    }
+    self
+      .fallback_log_writer
+      .as_ref()
+      .and_then(slates_machine::log::LogWriter::route)
+  }
+
+  /// Reaps any previously retired Windows relays whose out-of-job descendants have since closed
+  /// their pipe write ends; no-op on Unix, where `poll` + stop pipe always joins promptly.
+  #[cfg(unix)]
+  fn reap_retired_stderr_relays(&mut self) {}
+
+  #[cfg(windows)]
+  fn reap_retired_stderr_relays(&mut self) {
+    self
+      .retired_stderr_relays
+      .retain_mut(|relay| !relay.try_join());
+  }
+
+  /// Stops any prior child's stderr relay without blocking supervision indefinitely (A-944): on
+  /// Unix, signals the stop pipe so the relay drains at most `QUEUE_BYTES` and joins — bounded by
+  /// `STOP_DRAIN_BUDGET` = 500 ms on a slow-but-live consumer and `STOP_PROGRESS_WINDOW` = 100 ms
+  /// on a stalled sink, never blocking indefinitely; on Windows, signals stop and joins if
+  /// finished or retires into the bounded retired queue.
+  #[cfg(unix)]
+  fn stop_stderr_relay(&mut self) {
+    drop(self.stderr_relay.take());
+  }
+
+  #[cfg(windows)]
+  fn stop_stderr_relay(&mut self) {
+    self.reap_retired_stderr_relays();
+    let Some(mut relay) = self.stderr_relay.take() else {
+      return;
+    };
+    if relay.try_join() {
+      return;
+    }
+    while self.retired_stderr_relays.len() >= MAX_RETIRED_STDERR_RELAYS {
+      drop(self.retired_stderr_relays.pop_front());
+      slates_machine::log_line!(
+        "slates anchor: retired stderr relay limit ({MAX_RETIRED_STDERR_RELAYS}) reached; detaching oldest relay held open by an out-of-job descendant"
+      );
+    }
+    self.retired_stderr_relays.push_back(relay);
+  }
+
+  /// Finalizes all stderr relays during [`Supervisor::stop`] and [`Drop`]: on Unix, signals the
+  /// stop pipe and joins (bounded by `STOP_DRAIN_BUDGET` = 500 ms on a slow-but-live consumer and
+  /// `STOP_PROGRESS_WINDOW` = 100 ms on a stalled sink; never blocks indefinitely); on Windows
+  /// (after `self.lifetime.close()` killed all job descendants), waits at most
+  /// [`FALLBACK_LOG_DRAIN_WINDOW_NS`] across active and retired relays.
+  #[cfg(unix)]
+  fn finish_stderr_relays(&mut self) {
+    drop(self.stderr_relay.take());
+  }
+
+  #[cfg(windows)]
+  fn finish_stderr_relays(&mut self) {
+    let window = std::time::Duration::from_nanos(FALLBACK_LOG_DRAIN_WINDOW_NS);
+    let started = std::time::Instant::now();
+    if let Some(relay) = self.stderr_relay.as_mut() {
+      relay.signal_stop();
+    }
+    for relay in &mut self.retired_stderr_relays {
+      relay.signal_stop();
+    }
+    if let Some(mut relay) = self.stderr_relay.take() {
+      let remaining = window.saturating_sub(started.elapsed());
+      let _ = relay.join_timeout(remaining);
+    }
+    for mut relay in self.retired_stderr_relays.drain(..) {
+      let remaining = window.saturating_sub(started.elapsed());
+      let _ = relay.join_timeout(remaining);
+    }
+  }
+
+  /// Shared teardown for [`Supervisor::stop`] and [`Drop`]: kills and reaps any live child, closes
+  /// the Windows kill-on-close Job Object BEFORE stopping the stderr relay so job descendants drop
+  /// inherited pipe handles first, stops the relay, and drains any supervisor-owned fallback
+  /// [`slates_machine::log::LogWriter`] with A-552's progress bound.
+  fn teardown_child_and_relays(&mut self) {
+    if let Some(mut child) = self.child.take() {
+      let _ = child.kill();
+      let _ = child.wait();
+    }
+    self.lifetime.close();
+    self.finish_stderr_relays();
+    if let Some(mut writer) = self.fallback_log_writer.take() {
+      let _ = writer.stop(std::time::Duration::from_nanos(
+        FALLBACK_LOG_DRAIN_WINDOW_NS,
+      ));
+    }
+  }
+
+  /// Spawns an owned interruptible `slates-stderr` thread routing a child's piped stderr through
+  /// the anchor's [`slates_machine::log::LogRoute`] (A-944).
+  #[cfg(unix)]
+  fn attach_stderr_relay(&mut self, stderr: OwnedFd) {
+    let Some(route) = self.relay_route() else {
+      return;
+    };
+    match slates_machine::log::StderrRelay::spawn(stderr, route) {
+      Ok(relay) => self.stderr_relay = Some(relay),
+      Err(error) => {
+        slates_machine::log_line!(
+          "slates anchor: could not start stderr relay thread ({error}); daemon stderr will not be relayed"
+        );
+      }
+    }
+  }
+
+  /// Spawns an owned `slates-stderr` thread routing a child's piped stderr through the anchor's
+  /// [`slates_machine::log::LogRoute`] on Windows (A-944).
+  #[cfg(windows)]
+  fn attach_stderr_relay(&mut self, reader: impl std::io::Read + Send + 'static) {
+    let Some(route) = self.relay_route() else {
+      return;
+    };
+    match slates_machine::log::StderrRelay::spawn(reader, route) {
+      Ok(relay) => self.stderr_relay = Some(relay),
+      Err(error) => {
+        slates_machine::log_line!(
+          "slates anchor: could not start stderr relay thread ({error}); daemon stderr will not be relayed"
+        );
+      }
+    }
   }
 
   /// Unix retains its descriptor-based spawn and the existing executable-identity check (A-145). `handed` are the
   /// descriptors the daemon inherits beside the segment's, each close-on-exec here and cleared in its child alone.
+  /// The child's stderr is piped through the anchor's own stderr relay (A-944).
   #[cfg(unix)]
   fn spawn_child(
     &mut self,
@@ -838,17 +1016,24 @@ impl Supervisor {
     mut handed: Vec<i32>,
   ) -> Result<Child, AnchorError> {
     let mut command = own_image::command(&self.program, self.image)?;
-    command.args(&self.args).envs(env);
+    command
+      .args(&self.args)
+      .envs(env)
+      .stderr(std::process::Stdio::piped());
     handed.extend(self.segment.handed_descriptors()?);
     hand_on_in_child(&mut command, handed);
-    let child = command.spawn().map_err(|error| AnchorError::Spawn {
+    let mut child = command.spawn().map_err(|error| AnchorError::Spawn {
       code: error.raw_os_error(),
     })?;
     self.lifetime.tie(&child)?;
+    if let Some(stderr) = child.stderr.take() {
+      self.attach_stderr_relay(stderr.into());
+    }
     Ok(child)
   }
 
-  /// Windows replaces broad inheritance with one explicit handle list, including its job at creation (A-198).
+  /// Windows replaces broad inheritance with one explicit handle list, including its job at creation (A-198),
+  /// and pipes the child's stderr through the anchor's own stderr relay (A-944).
   #[cfg(windows)]
   fn spawn_child(&mut self, mut env: Vec<(String, String)>) -> Result<Child, AnchorError> {
     // Windows' own-image identity remains unchecked as A-145 records; this transport change adds no new check.
@@ -885,17 +1070,23 @@ impl Supervisor {
       ));
       Some((reader, writer, handed))
     };
+    let (stderr_reader, stderr_writer) = std::io::pipe().map_err(|error| AnchorError::Spawn {
+      code: error.raw_os_error(),
+    })?;
     let extra: Vec<windows_sys::Win32::Foundation::HANDLE> =
       pipe.iter().map(|(_, _, handed)| handed.raw()).collect();
     let child = windows::spawn(
-      &self.program,
-      &self.args,
+      (&self.program, &self.args),
       &env,
       handoff.as_ref(),
       job,
       &extra,
+      std::os::windows::io::AsHandle::as_handle(&stderr_writer),
     )
     .map_err(hold_error)?;
+    // Close the anchor's copy of the write end immediately so EOF arrives when the child exits.
+    drop(stderr_writer);
+    self.attach_stderr_relay(stderr_reader);
     if let Some((reader, writer, handed)) = pipe {
       // This process's copies of the reading end go first, so the daemon's read meets the pipe's end once the writer
       // closes, and a daemon that died meanwhile fails the write rather than leaving it waiting.
@@ -941,6 +1132,7 @@ impl Supervisor {
     self.drain_devices();
     #[cfg(windows)]
     self.drain_handles();
+    self.reap_retired_stderr_relays();
     self.publish_refusals();
     if let Some(retry_at_ns) = self.retry_at_ns {
       if now_ns < retry_at_ns {
@@ -974,6 +1166,7 @@ impl Supervisor {
       }
     };
     self.child = None;
+    self.stop_stderr_relay();
     let exit_code = status.code();
     // Only a daemon that exited before it served as long as its start took failed: one that served that long had
     // recovered, so restarting it is no busy loop, and one that died sooner spent more of its life starting than serving.
@@ -1094,15 +1287,20 @@ impl Supervisor {
     Ok(())
   }
 
-  /// One step of a graceful stop, never blocking. `Exited` once the daemon has exited — the stop is recorded,
-  /// so no later step restarts it. Otherwise the anchor **kills** the daemon, and reports it killed, when its
-  /// heartbeat is older than `bounds.lapse_ns` (a wedged daemon), or when it has beaten `bounds.window_ns` past the
-  /// request without acknowledging it or past its own declared deadline ([`stop_overdue`]); while none of these holds
-  /// it is `Draining`. Every bound is one the daemon declared or one the owner derives (A-461) — none is new.
+  /// One step of a graceful stop; returns immediately while `Draining`, and on exit stops the
+  /// daemon's stderr relay (bounded by `STOP_DRAIN_BUDGET` = 500 ms on a slow-but-live consumer
+  /// and `STOP_PROGRESS_WINDOW` = 100 ms on a stalled sink; never blocks indefinitely). `Exited`
+  /// once the daemon has exited — the stop is recorded, so no later step restarts it. Otherwise
+  /// the anchor **kills** the daemon, and reports it killed, when its heartbeat is older than
+  /// `bounds.lapse_ns` (a wedged daemon), or when it has beaten `bounds.window_ns` past the
+  /// request without acknowledging it or past its own declared deadline ([`stop_overdue`]); while
+  /// none of these holds it is `Draining`. Every bound is one the daemon declared or one the owner
+  /// derives (A-461) — none is new.
   pub fn stop_step(&mut self, now_ns: u64, bounds: StopBounds) -> Result<Stopping, AnchorError> {
     // A stop ends a crash loop's backoff too: nothing restarts the daemon after it.
     self.retry_at_ns = None;
     let Some(child) = self.child.as_mut() else {
+      self.stop_stderr_relay();
       self.segment.supervision()?.record_exit(false);
       return Ok(Stopping::Exited {
         exit_code: None,
@@ -1112,6 +1310,7 @@ impl Supervisor {
     match child.try_wait() {
       Ok(Some(status)) => {
         self.child = None;
+        self.stop_stderr_relay();
         self.segment.supervision()?.record_exit(false);
         return Ok(Stopping::Exited {
           exit_code: status.code(),
@@ -1147,6 +1346,7 @@ impl Supervisor {
       }
       None => None,
     };
+    self.stop_stderr_relay();
     self.segment.supervision()?.record_exit(false);
     Ok(Stopping::Exited {
       exit_code,
@@ -1159,10 +1359,7 @@ impl Supervisor {
   /// [`stop_step`](Supervisor::stop_step).
   pub fn stop(&mut self) -> Result<(), AnchorError> {
     self.retry_at_ns = None;
-    if let Some(mut child) = self.child.take() {
-      let _ = child.kill();
-      let _ = child.wait();
-    }
+    self.teardown_child_and_relays();
     self.segment.supervision()?.record_exit(false);
     Ok(())
   }
@@ -1181,6 +1378,12 @@ impl Supervisor {
   /// The policy.
   pub fn policy(&self) -> RestartPolicy {
     self.policy
+  }
+}
+
+impl Drop for Supervisor {
+  fn drop(&mut self) {
+    self.teardown_child_and_relays();
   }
 }
 
@@ -1212,6 +1415,12 @@ mod lifetime {
       self.job = Some(job);
       Ok(raw)
     }
+
+    /// Drops the kill-on-close Job Object handle so every process inside the job exits before
+    /// stderr relay teardown waits on pipe EOF; a subsequent `start()` recreates the job lazily.
+    pub(super) fn close(&mut self) {
+      self.job = None;
+    }
   }
 }
 
@@ -1235,6 +1444,8 @@ mod lifetime {
     pub(super) fn tie(&mut self, _child: &Child) -> Result<(), AnchorError> {
       Ok(())
     }
+
+    pub(super) fn close(&mut self) {}
   }
 }
 
@@ -1491,5 +1702,517 @@ mod stop_tests {
       ),
       "a window of its own beating past the deadline it declared is overdue"
     );
+  }
+}
+
+#[cfg(test)]
+mod relay_tests {
+  #[cfg(unix)]
+  use std::io::Read;
+  use std::io::Write;
+  use std::time::{Duration, Instant};
+
+  use super::*;
+  use crate::Geometry;
+  use slates_machine::facts::Identity;
+
+  /// Format: environment variable selecting the supervised child role for drop teardown tests.
+  const DROP_CHILD_ENV: &str = "SLATES_ANCHOR_UNIT_DROP_CHILD";
+  /// Format: environment variable selecting the grandchild-inheriting child mode (`exit` or `park`).
+  #[cfg(unix)]
+  const GRANDCHILD_MODE_ENV: &str = "SLATES_ANCHOR_UNIT_GRANDCHILD_MODE";
+  /// Format: environment variable selecting the stalled-stderr anchor role (`step`, `stop`, or `drop`).
+  #[cfg(unix)]
+  const STALLED_OP_ENV: &str = "SLATES_ANCHOR_UNIT_STALLED_OP";
+  /// Format: environment variable selecting the flooding child role (`exit` or `park`).
+  #[cfg(unix)]
+  const FLOOD_MODE_ENV: &str = "SLATES_ANCHOR_UNIT_FLOOD_MODE";
+  /// Shape: lease cap for the unit test restart policy (seconds).
+  const TEST_LEASE_NS: u64 = 10_000_000_000;
+  /// Shape: generous wait bound for a child to attach and beat, never asserting speed.
+  const CHILD_READY_WAIT: Duration = Duration::from_secs(10);
+  /// Shape: hang-guard bound for grandchild-stderr supervision operations (well below the 30 s
+  /// grandchild hold so a stalled join fails deterministically without asserting speed).
+  #[cfg(unix)]
+  const GRANDCHILD_OP_BOUND: Duration = Duration::from_secs(5);
+  /// Shape: pause while waiting for the child's heartbeat to appear in the segment.
+  const POLL_PAUSE: Duration = Duration::from_millis(1);
+  /// Shape: long park the child holds its stderr pipe open for unless reaped by `Supervisor::drop`.
+  const CHILD_HOLD_OPEN: Duration = Duration::from_secs(30);
+
+  fn test_identity() -> Identity {
+    Identity {
+      cpu: "test".into(),
+      os: "test".into(),
+      arch: "test".into(),
+      cores: 4,
+      memory: 1,
+      page: 4096,
+    }
+  }
+
+  fn test_geometry() -> Geometry {
+    Geometry {
+      partitions: 1,
+      page: 4096,
+      profile_bytes: 4096,
+      log_bytes: 8192,
+      snapshot_bytes: 4096,
+      landing_slots: 1,
+      landing_slot_bytes: 4096,
+    }
+  }
+
+  /// Reader wrapper used on Windows whose `Drop` sends on `done` when the relay finishes.
+  #[cfg(windows)]
+  struct SignalingReader {
+    inner: std::io::PipeReader,
+    done: Option<std::sync::mpsc::Sender<()>>,
+  }
+
+  #[cfg(windows)]
+  impl std::io::Read for SignalingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+      self.inner.read(buf)
+    }
+  }
+
+  #[cfg(windows)]
+  impl Drop for SignalingReader {
+    fn drop(&mut self) {
+      if let Some(tx) = self.done.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+
+  /// A-944 (CLAUDE.md §2 item 9). Do: install a scoped `LogWriter`, attach an owned
+  /// `slates-stderr` relay over a real pipe to a `Supervisor`, write a line, and drop the
+  /// `Supervisor` without calling `stop()` (on Unix, with the pipe write end still open to prove
+  /// stop-pipe interruption; on Windows, after closing the write end), then drop the thread's
+  /// `RouteGuard` and stop the `LogWriter`.
+  /// Expect: `LogWriter::stop` returns `true` immediately, proving `Supervisor::drop` stopped and
+  /// joined `slates-stderr` and released its cloned `LogRoute` before returning.
+  #[test]
+  fn dropping_a_supervisor_joins_its_stderr_relay_thread() {
+    let mut log_writer = slates_machine::log::LogWriter::start().unwrap();
+    let route_guard = log_writer.route().unwrap().install_scoped();
+    let segment = AnchorSegment::create(
+      &format!("slates-anchor-relay-drop-{}", std::process::id()),
+      &test_identity(),
+      test_geometry(),
+    )
+    .unwrap();
+    let policy = RestartPolicy::derive(TEST_LEASE_NS).get();
+    let mut supervisor = Supervisor::new(segment, &[], policy).unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    #[cfg(unix)]
+    {
+      supervisor.attach_stderr_relay(reader.into());
+      writer
+        .write_all(b"slates-anchor-test: relay line\n")
+        .unwrap();
+      // Keep `writer` open across `drop(supervisor)` to prove the Unix stop pipe interrupts the
+      // relay and releases its cloned `LogRoute` without waiting for EOF.
+      drop(supervisor);
+      drop(route_guard);
+      assert!(
+        log_writer.stop(CHILD_READY_WAIT),
+        "Supervisor::drop must stop and join its stderr relay thread, releasing its cloned LogRoute"
+      );
+      drop(writer);
+    }
+    #[cfg(windows)]
+    {
+      let (done_tx, done_rx) = std::sync::mpsc::channel();
+      supervisor.attach_stderr_relay(SignalingReader {
+        inner: reader,
+        done: Some(done_tx),
+      });
+      writer
+        .write_all(b"slates-anchor-test: relay line\n")
+        .unwrap();
+      drop(writer);
+      drop(supervisor);
+      drop(route_guard);
+      assert!(
+        done_rx.try_recv().is_ok(),
+        "Supervisor::drop must join its stderr relay thread before returning"
+      );
+      assert!(
+        log_writer.stop(CHILD_READY_WAIT),
+        "LogWriter must end once Supervisor::drop released its stderr relay route"
+      );
+    }
+  }
+
+  /// Child role for [`dropping_a_running_supervisor_reaps_its_child_and_joins_its_stderr_relay`]:
+  /// writes a line to stderr, beats into the anchor segment, and stays alive holding stderr open
+  /// until `Supervisor::drop` kills and reaps it.
+  #[test]
+  #[ignore = "supervised child role; run by dropping_a_running_supervisor_reaps_its_child_and_joins_its_stderr_relay"]
+  fn stderr_drop_child() {
+    if std::env::var_os(DROP_CHILD_ENV).is_none() {
+      return;
+    }
+    let segment = AnchorSegment::attach_from_env(&test_identity()).unwrap();
+    slates_machine::log_line!("slates-anchor-test: drop child alive");
+    segment.supervision().unwrap().beat(1);
+    std::thread::park_timeout(CHILD_HOLD_OPEN);
+  }
+
+  /// A-944 (CLAUDE.md §2 item 9). Do: start a real supervised child that writes to its piped
+  /// stderr, inherits a dedicated close-on-exit pipe (Unix), beats into the anchor segment, and
+  /// parks holding stderr open; drop the `Supervisor` without calling `stop()`.
+  /// Expect: `Drop` kills and reaps the child before joining the stderr relay thread, closing the
+  /// child's pipe end (`Ok(0)` EOF, flake-free against PID reuse) without hanging on the open pipe.
+  #[test]
+  fn dropping_a_running_supervisor_reaps_its_child_and_joins_its_stderr_relay() {
+    let segment = AnchorSegment::create(
+      &format!("slates-anchor-child-drop-{}", std::process::id()),
+      &test_identity(),
+      test_geometry(),
+    )
+    .unwrap();
+    let args = [
+      "--ignored",
+      "--exact",
+      "supervise::relay_tests::stderr_drop_child",
+      "--nocapture",
+    ]
+    .map(str::to_owned);
+    let policy = RestartPolicy::derive(TEST_LEASE_NS).get();
+    let mut supervisor = Supervisor::new(segment, &args, policy).unwrap();
+    supervisor.hold_environment(DROP_CHILD_ENV, "1".to_owned());
+    #[cfg(unix)]
+    let mut exit_watch = {
+      let (read_end, write_end) = std::io::pipe().unwrap();
+      supervisor.hand_on_descriptor(write_end.as_raw_fd());
+      (read_end, Some(write_end))
+    };
+    supervisor.start(0).unwrap();
+    #[cfg(unix)]
+    drop(exit_watch.1.take());
+    let started = Instant::now();
+    while supervisor.segment().supervision().unwrap().heartbeat_ns() == 0
+      && started.elapsed() < CHILD_READY_WAIT
+    {
+      std::thread::park_timeout(POLL_PAUSE);
+    }
+    assert!(
+      supervisor.segment().supervision().unwrap().heartbeat_ns() > 0,
+      "supervised child must attach and beat before drop"
+    );
+    assert!(supervisor.child_pid().is_some());
+    drop(supervisor);
+    #[cfg(unix)]
+    {
+      let mut byte = [0u8; 1];
+      let read = exit_watch
+        .0
+        .read(&mut byte)
+        .expect("reading inherited exit-watch pipe after drop must succeed");
+      assert_eq!(
+        read, 0,
+        "Supervisor::drop must kill and reap the live child, closing its inherited pipe (EOF)"
+      );
+    }
+  }
+
+  /// RAII cleanup guard reaping any grandchild PIDs recorded during Unix grandchild tests.
+  #[cfg(unix)]
+  struct ReapPids(Vec<u32>);
+
+  #[cfg(unix)]
+  impl Drop for ReapPids {
+    fn drop(&mut self) {
+      for &pid in &self.0 {
+        if let Ok(raw) = i32::try_from(pid)
+          && let Some(target) = rustix::process::Pid::from_raw(raw)
+        {
+          let _ = rustix::process::kill_process(target, rustix::process::Signal::KILL);
+        }
+      }
+    }
+  }
+
+  /// Child role for [`grandchild_inheriting_stderr_never_blocks_step_stop_step_stop_or_drop`]:
+  /// spawns a `/bin/sleep 30` grandchild inheriting stderr, records the grandchild's PID in the
+  /// segment heartbeat word, writes one stderr line, and either exits or waits on it.
+  #[cfg(unix)]
+  #[test]
+  #[ignore = "supervised child role; run by grandchild_inheriting_stderr_never_blocks_step_stop_step_stop_or_drop"]
+  fn stderr_grandchild_child() {
+    let Ok(mode) = std::env::var(GRANDCHILD_MODE_ENV) else {
+      return;
+    };
+    let segment = AnchorSegment::attach_from_env(&test_identity()).unwrap();
+    if segment.supervision().unwrap().restarts() > 0 {
+      std::thread::park_timeout(CHILD_HOLD_OPEN);
+      return;
+    }
+    let mut grandchild = std::process::Command::new("/bin/sleep")
+      .arg("30")
+      .stdin(std::process::Stdio::null())
+      .stdout(std::process::Stdio::null())
+      .spawn()
+      .unwrap();
+    slates_machine::log_line!("slates-anchor-test: spawned grandchild {}", grandchild.id());
+    segment
+      .supervision()
+      .unwrap()
+      .beat(u64::from(grandchild.id()));
+    if mode == "exit" {
+      std::process::exit(1);
+    }
+    let _ = grandchild.wait();
+  }
+
+  #[cfg(unix)]
+  fn wait_for_heartbeat(supervisor: &Supervisor) -> u64 {
+    let started = Instant::now();
+    while started.elapsed() < CHILD_READY_WAIT {
+      let beat = supervisor.segment().supervision().unwrap().heartbeat_ns();
+      if beat > 0 {
+        return beat;
+      }
+      std::thread::park_timeout(POLL_PAUSE);
+    }
+    panic!("supervised child did not beat within {CHILD_READY_WAIT:?}");
+  }
+
+  #[cfg(unix)]
+  fn run_grandchild_scenario(op: &str, pids: &mut ReapPids) {
+    let segment = AnchorSegment::create(
+      &format!("slates-anchor-gc-{op}-{}", std::process::id()),
+      &test_identity(),
+      test_geometry(),
+    )
+    .unwrap();
+    let args = [
+      "--ignored",
+      "--exact",
+      "supervise::relay_tests::stderr_grandchild_child",
+      "--nocapture",
+    ]
+    .map(str::to_owned);
+    let policy = RestartPolicy::derive(TEST_LEASE_NS).get();
+    let mut supervisor = Supervisor::new(segment, &args, policy).unwrap();
+    let mode = if op == "step" { "exit" } else { "park" };
+    supervisor.hold_environment(GRANDCHILD_MODE_ENV, mode.to_owned());
+    supervisor.start(1).unwrap();
+    let gc_pid = u32::try_from(wait_for_heartbeat(&supervisor)).unwrap();
+    pids.0.push(gc_pid);
+
+    let began = Instant::now();
+    match op {
+      "step" => {
+        let deadline = Instant::now() + CHILD_READY_WAIT;
+        loop {
+          match supervisor.step(2_000_000_000).unwrap() {
+            Step::Restarted { .. } | Step::CrashLoop { .. } => break,
+            Step::Running => {
+              assert!(Instant::now() < deadline, "exiting child was not reaped");
+              std::thread::park_timeout(POLL_PAUSE);
+            }
+            other => panic!("unexpected step outcome: {other:?}"),
+          }
+        }
+        // Reap the restarted child's grandchild too if it already spawned one.
+        let second = supervisor.segment().supervision().unwrap().heartbeat_ns();
+        if let Ok(second_pid) = u32::try_from(second)
+          && second_pid > 0
+          && second_pid != gc_pid
+        {
+          pids.0.push(second_pid);
+        }
+        supervisor.stop().unwrap();
+      }
+      "stop_step" => {
+        supervisor.request_stop(1).unwrap();
+        let outcome = supervisor
+          .stop_step(
+            5_000_000_000,
+            StopBounds {
+              lapse_ns: 1_000_000_000,
+              window_ns: 1_000_000_000,
+            },
+          )
+          .unwrap();
+        assert!(matches!(outcome, Stopping::Exited { killed: true, .. }));
+      }
+      "stop" => supervisor.stop().unwrap(),
+      "drop" => drop(supervisor),
+      _ => panic!("unknown grandchild scenario {op}"),
+    }
+    assert!(
+      began.elapsed() < GRANDCHILD_OP_BOUND,
+      "grandchild holding stderr must not stall Supervisor::{op} (took {:?})",
+      began.elapsed()
+    );
+  }
+
+  /// A-944. Do: spawn a supervised child that spawns a 30 s grandchild inheriting stderr, then
+  /// drive `Supervisor::step`, `Supervisor::stop_step`, `Supervisor::stop`, and `Drop`.
+  /// Expect: all four operations return promptly without blocking on the grandchild's open pipe.
+  #[cfg(unix)]
+  #[test]
+  fn grandchild_inheriting_stderr_never_blocks_step_stop_step_stop_or_drop() {
+    let mut pids = ReapPids(Vec::new());
+    for op in ["step", "stop_step", "stop", "drop"] {
+      run_grandchild_scenario(op, &mut pids);
+    }
+  }
+
+  /// Child role for [`stalled_anchor_stderr_never_deadlocks_supervisor`]: floods stderr from a
+  /// background thread so filling the kernel pipe never prevents exiting/parking, beats into the
+  /// segment, and either exits or parks.
+  #[cfg(unix)]
+  #[test]
+  #[ignore = "supervised child role; run by stalled_anchor_stderr_never_deadlocks_supervisor"]
+  fn stderr_flood_child() {
+    let Ok(mode) = std::env::var(FLOOD_MODE_ENV) else {
+      return;
+    };
+    let segment = AnchorSegment::attach_from_env(&test_identity()).unwrap();
+    let flooder = std::thread::spawn(|| {
+      let payload = "F".repeat(4_000);
+      for idx in 0..64 {
+        slates_machine::log_line!("FLOOD:{idx:02}:{payload}");
+      }
+    });
+    std::thread::park_timeout(Duration::from_millis(100));
+    segment.supervision().unwrap().beat(1);
+    if mode == "exit" {
+      std::process::exit(1);
+    }
+    let _ = flooder.join();
+    std::thread::park_timeout(CHILD_HOLD_OPEN);
+  }
+
+  /// Anchor role for [`stalled_anchor_stderr_never_deadlocks_supervisor`]: runs `Supervisor` with
+  /// a stalled (unread) stderr pipe and drives `step`, `stop`, or `drop`.
+  #[cfg(unix)]
+  #[test]
+  #[ignore = "anchor role; run by stalled_anchor_stderr_never_deadlocks_supervisor"]
+  fn stderr_stalled_anchor_role() {
+    let Ok(op) = std::env::var(STALLED_OP_ENV) else {
+      return;
+    };
+    let segment = AnchorSegment::create(
+      &format!("slates-anchor-stalled-{op}-{}", std::process::id()),
+      &test_identity(),
+      test_geometry(),
+    )
+    .unwrap();
+    let args = [
+      "--ignored",
+      "--exact",
+      "supervise::relay_tests::stderr_flood_child",
+      "--nocapture",
+    ]
+    .map(str::to_owned);
+    let policy = RestartPolicy::derive(TEST_LEASE_NS).get();
+    let mut supervisor = Supervisor::new(segment, &args, policy).unwrap();
+    let mode = if op == "step" { "exit" } else { "park" };
+    supervisor.hold_environment(FLOOD_MODE_ENV, mode.to_owned());
+    supervisor.start(1).unwrap();
+    let _ = wait_for_heartbeat(&supervisor);
+    std::thread::park_timeout(Duration::from_millis(100));
+    match op.as_str() {
+      "step" => {
+        let deadline = Instant::now() + CHILD_READY_WAIT;
+        loop {
+          match supervisor.step(2_000_000_000).unwrap() {
+            Step::Restarted { .. } | Step::CrashLoop { .. } => break,
+            Step::Running => {
+              assert!(Instant::now() < deadline, "child did not exit");
+              std::thread::park_timeout(POLL_PAUSE);
+            }
+            other => panic!("unexpected step {other:?}"),
+          }
+        }
+        println!("STALLED_OP_OK={op}");
+        let _ = std::io::stdout().flush();
+        // Exit after proving `step` restarted promptly without blocking on stalled stderr.
+        drop(supervisor);
+      }
+      "stop" => {
+        supervisor.stop().unwrap();
+        println!("STALLED_OP_OK={op}");
+      }
+      "drop" => {
+        drop(supervisor);
+        println!("STALLED_OP_OK={op}");
+      }
+      other => panic!("unknown stalled op {other}"),
+    }
+  }
+
+  /// Process-group guard ensuring re-invoked anchor role processes and their children are reaped.
+  #[cfg(unix)]
+  struct PgidGuard {
+    pgid: u32,
+    child: std::process::Child,
+  }
+
+  #[cfg(unix)]
+  impl Drop for PgidGuard {
+    fn drop(&mut self) {
+      if let Ok(raw) = i32::try_from(self.pgid)
+        && let Some(pgid) = rustix::process::Pid::from_raw(raw)
+      {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+      }
+      let _ = self.child.wait();
+    }
+  }
+
+  /// A-944. Do: run a real `Supervisor` in a child process whose stderr pipe is never read (full /
+  /// stalled) while its supervised daemon floods 256 KiB of stderr, and drive `step`, `stop`, and
+  /// `Drop`.
+  /// Expect: all three complete within the bounded A-552 teardown window instead of deadlocking.
+  #[cfg(unix)]
+  #[test]
+  fn stalled_anchor_stderr_never_deadlocks_supervisor() {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().unwrap();
+    for op in ["step", "stop", "drop"] {
+      let mut cmd = std::process::Command::new(&exe);
+      cmd
+        .args([
+          "--ignored",
+          "--exact",
+          "supervise::relay_tests::stderr_stalled_anchor_role",
+          "--nocapture",
+        ])
+        .env(STALLED_OP_ENV, op)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+      let mut child = cmd.spawn().unwrap();
+      let pgid = child.id();
+      let _held_stderr = child.stderr.take();
+      let mut stdout = child.stdout.take().unwrap();
+      let mut guard = PgidGuard { pgid, child };
+      let deadline = Instant::now() + CHILD_READY_WAIT;
+      let status = loop {
+        if let Some(status) = guard.child.try_wait().unwrap() {
+          break status;
+        }
+        assert!(
+          Instant::now() < deadline,
+          "Supervisor::{op} deadlocked on stalled anchor stderr"
+        );
+        std::thread::park_timeout(Duration::from_millis(10));
+      };
+      let mut out = String::new();
+      let _ = stdout.read_to_string(&mut out);
+      assert!(
+        status.success() && out.contains(&format!("STALLED_OP_OK={op}")),
+        "stalled anchor op={op} failed: status={status:?} stdout={out:?}"
+      );
+    }
   }
 }

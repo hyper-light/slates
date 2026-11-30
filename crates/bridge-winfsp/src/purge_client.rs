@@ -31,8 +31,8 @@ use std::sync::OnceLock;
 
 use slates_ipc::stream::{message_pair, read_waiting, write_waiting};
 use slates_ipc::win_spawn::{
-  ClosedOnDrop, Process, Spawn, StandardOutput, clear_inheritance, duplicate_inheritable,
-  environment_block, kill_on_close_job,
+  ClosedOnDrop, Process, Spawn, StandardError, StandardOutput, clear_inheritance,
+  duplicate_inheritable, environment_block, kill_on_close_job,
 };
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -200,6 +200,7 @@ fn start(program: &Program, marker: Marker) -> Result<Running, WinFspError> {
     environment: Some(&block),
     inherited: &[inheritable.raw()],
     output: StandardOutput::Inherited,
+    error: StandardError::Null,
     job: Some(job.raw()),
     process_security: None,
   })

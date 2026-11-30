@@ -4,8 +4,9 @@
 //! the kill are the product's, not a copy's. The daemon it supervises is this binary again, re-invoked as
 //! [`a_daemon_role`]: [`super::daemon::start`] over the anchor's segment from the environment (`SegmentSource::FromEnv`,
 //! a supervised daemon), then [`super::daemon::serve`], as `slates daemon` runs. The daemon inherits the anchor's
-//! standard streams, so the parent reads both processes' lines on one pipe and tells the first daemon, on standard
-//! input, which client's shard to hold.
+//! standard input and output while its standard error is piped and relayed line-by-line through the anchor's log
+//! writer (A-944), so the parent still reads both processes' stderr lines on one pipe and tells the first daemon, on
+//! standard input, which client's shard to hold.
 //!
 //! Two shapes are proved here; the third, a daemon nobody supervises, is `crates/client/tests/lone_daemon.rs`.
 //! - **Stuck, supervised.** The shard serving the parent's client is wedged at `t0` (one poll asleep for good), read
@@ -837,5 +838,181 @@ fn an_anchored_daemon_starved_beside_spinners_fails_no_call_and_is_never_killed(
   assert!(
     longest > reply || !starved.is_empty(),
     "the run starved nothing (longest call {longest:?}, no starved verdict), so it proves nothing"
+  );
+}
+
+/// Drains `err_read` non-blockingly until `stop_read` becomes readable/closed, returning `err_read`
+/// still open so the caller can deliberately stall the pipe without closing it (`EPIPE`).
+fn spawn_pausable_drainer(
+  err_read: std::os::fd::OwnedFd,
+) -> (
+  std::io::PipeWriter,
+  std::thread::JoinHandle<std::os::fd::OwnedFd>,
+) {
+  let flags = rustix::fs::fcntl_getfl(&err_read).unwrap();
+  rustix::fs::fcntl_setfl(&err_read, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+  let (stop_read, stop_write) = std::io::pipe().unwrap();
+  let handle = std::thread::spawn(move || {
+    let mut scratch = [0u8; 4096];
+    loop {
+      let mut fds = [
+        rustix::event::PollFd::new(&err_read, rustix::event::PollFlags::IN),
+        rustix::event::PollFd::new(&stop_read, rustix::event::PollFlags::IN),
+      ];
+      match rustix::event::poll(&mut fds, None) {
+        Ok(_) => {}
+        Err(rustix::io::Errno::INTR) => continue,
+        Err(_) => break,
+      }
+      if !fds[1].revents().is_empty() {
+        break;
+      }
+      if !fds[0].revents().is_empty() {
+        loop {
+          match rustix::io::read(&err_read, &mut scratch) {
+            Ok(0) => return err_read,
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(_) => return err_read,
+          }
+        }
+      }
+    }
+    err_read
+  });
+  (stop_write, handle)
+}
+
+/// Guard ensuring a stopped daemon PID is killed if the stalled-stderr test unwinds early.
+struct KillOnDrop(Option<u32>);
+
+impl Drop for KillOnDrop {
+  fn drop(&mut self) {
+    if let Some(pid) = self.0.take()
+      && let Ok(raw) = i32::try_from(pid)
+      && let Some(target) = rustix::process::Pid::from_raw(raw)
+    {
+      let _ = rustix::process::kill_process(target, rustix::process::Signal::KILL);
+    }
+  }
+}
+
+/// A-944 (B3). Do: start `an_anchor_role` + `a_daemon_role`, wait until the daemon serves steadily,
+/// stop draining the anchor's stderr pipe and fill it completely to kernel capacity so every direct
+/// `write(2)` on stderr would block, then freeze the daemon with `SIGSTOP` and submit a client call.
+/// Expect: `Lapse::Starved` does not block on `log_line!`, the anchor reaches `Lapse::Stuck`, kills
+/// the frozen daemon, stops its stderr relay without deadlocking on the full stderr pipe, restarts a
+/// replacement daemon, and the client reconnects and completes its call while stderr stays stalled.
+#[test]
+fn a_frozen_daemon_is_still_killed_and_restarted_while_anchor_stderr_is_stalled() {
+  let instance = format!("a944-stalled-frozen-{}", std::process::id());
+  let (err_read, err_write) = std::io::pipe().unwrap();
+  let filler = rustix::io::dup(&err_write).unwrap();
+  let mut child = Command::new(std::env::current_exe().unwrap())
+    .args([
+      "--ignored",
+      "--exact",
+      "role::liveness_tests::an_anchor_role",
+      "--nocapture",
+    ])
+    .env(ROLE, ANCHOR_ROLE)
+    .env(INSTANCE, &instance)
+    .env(HOLD, "none")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::from(err_write))
+    .spawn()
+    .unwrap();
+  let stdin = child.stdin.take();
+  let stdout = lines_of(child.stdout.take().unwrap());
+  let (_dummy_tx, dummy_stderr) = channel();
+  let anchor = AnchorRole {
+    child,
+    stdin,
+    stdout,
+    stderr: dummy_stderr,
+  };
+  let (stop_drain, drainer) = spawn_pausable_drainer(err_read.into());
+
+  let daemon_pid = u32::try_from(number_after(
+    &await_tag(&anchor.stdout, DAEMON_READY, START_WAIT),
+    PID_WORD,
+  ))
+  .unwrap();
+  let _kill_guard = KillOnDrop(Some(daemon_pid));
+  let mut client = connect(&instance);
+  client
+    .list()
+    .expect("the daemon answers before stderr stalls");
+  // Wait one window so the anchor has left its starting phase and steady-state `on_lapse` runs.
+  pause(WINDOW);
+
+  // Stop draining stderr and fill the OS pipe completely without closing `err_read` and WITHOUT
+  // setting `O_NONBLOCK` on `filler` (which shares the open file description with the anchor's
+  // stderr fd and would turn blocking writes into non-blocking `EAGAIN`).
+  drop(stop_drain);
+  let held_err_read = drainer.join().unwrap();
+  // Shape: POSIX `PIPE_BUF` minimum (512 B, exact divisor of macOS 16/64 KiB and Linux 64 KiB pipes),
+  // guaranteed not to block whenever `POLLOUT` is ready.
+  let block = [b'Z'; 512];
+  let zero = rustix::event::Timespec {
+    tv_sec: 0,
+    tv_nsec: 0,
+  };
+  let mut filled = 0usize;
+  loop {
+    let mut fds = [rustix::event::PollFd::new(
+      &filler,
+      rustix::event::PollFlags::OUT,
+    )];
+    match rustix::event::poll(&mut fds, Some(&zero)) {
+      Ok(0) => break,
+      Ok(_) if fds[0].revents().contains(rustix::event::PollFlags::OUT) => {
+        match rustix::io::write(&filler, &block) {
+          Ok(0) => break,
+          Ok(written) => filled += written,
+          Err(rustix::io::Errno::INTR) => {}
+          Err(error) => panic!("filling anchor stderr pipe failed: {error}"),
+        }
+      }
+      Ok(_) => break,
+      Err(rustix::io::Errno::INTR) => {}
+      Err(error) => panic!("polling anchor stderr pipe failed: {error}"),
+    }
+  }
+  assert!(
+    filled >= 16_384,
+    "anchor stderr pipe must be filled to kernel capacity before freezing daemon (filled={filled})"
+  );
+  drop(filler);
+
+  rustix::process::kill_process(
+    rustix::process::Pid::from_raw(i32::try_from(daemon_pid).unwrap()).unwrap(),
+    rustix::process::Signal::STOP,
+  )
+  .unwrap();
+
+  let mut driver = Driver::new(&client);
+  let ticket = driver
+    .submit(
+      &mut client,
+      Box::new(|client: &mut Client| client.list_begin()),
+    )
+    .unwrap();
+  let deadlines = deadlines();
+  let give_up =
+    GIVE_UP_WINDOWS * WINDOW + Duration::from_nanos(deadlines.reply_ns + deadlines.reconnect_ns);
+  let (call, _, _) = drive(&mut client, &mut driver, ticket, give_up);
+  // Keep `held_err_read` open and unread until after the client reconnected and succeeded!
+  drop(held_err_read);
+  drop(anchor);
+
+  assert!(
+    matches!(call, Some(Ok(()))),
+    "client call must succeed on restarted daemon while anchor stderr stayed stalled: {call:?}"
+  );
+  assert!(
+    client.reconnects() >= 1,
+    "client must have reconnected after the anchor killed and restarted the frozen daemon"
   );
 }

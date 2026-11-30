@@ -538,7 +538,9 @@ pub fn spawn_with_ends(
   (stream, placeholder): (OwnedHandle, &str),
   resync: Option<(OwnedHandle, &str)>,
 ) -> Result<HandedChild, IpcError> {
-  use crate::win_spawn::{Spawn, StandardOutput, duplicate_inheritable, kill_on_close_job, spawn};
+  use crate::win_spawn::{
+    Spawn, StandardError, StandardOutput, duplicate_inheritable, kill_on_close_job, spawn,
+  };
   let named = |placeholder: &str| args.iter().any(|argument| argument.contains(placeholder));
   if !named(placeholder) || resync.as_ref().is_some_and(|(_, at)| !named(at)) {
     return Err(IpcError::Layout {
@@ -580,6 +582,7 @@ pub fn spawn_with_ends(
     environment: None,
     inherited: &handles,
     output: StandardOutput::Inherited,
+    error: StandardError::Inherited,
     job: Some(job.0),
     process_security: None,
   });

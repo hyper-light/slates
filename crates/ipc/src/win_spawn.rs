@@ -20,6 +20,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
@@ -65,7 +66,6 @@ pub struct ClosedOnDrop(pub(crate) HANDLE);
 /// Clears inheritance on a handle a daemon adopted from its anchor (A-198). The one intended spawn already carried
 /// it; a later child of the daemon must inherit none of the held volume, drive link, ledger or hold channel.
 pub fn clear_inheritance(handle: &std::os::windows::io::OwnedHandle) -> Result<(), IpcError> {
-  use std::os::windows::io::AsRawHandle;
   // SAFETY: `handle` remains owned for the call. This changes a flag in its handle-table entry and touches no bytes.
   if unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
     return Err(refused("SetHandleInformation (clear inheritance)"));
@@ -197,7 +197,14 @@ struct AttributeList {
 impl AttributeList {
   fn new(handles: Vec<HANDLE>, job: Option<HANDLE>) -> Result<AttributeList, IpcError> {
     let jobs: Vec<HANDLE> = job.into_iter().collect();
-    let count = if jobs.is_empty() { 1 } else { 2 };
+    let count = u32::from(!handles.is_empty()).saturating_add(u32::from(!jobs.is_empty()));
+    if count == 0 {
+      return Ok(AttributeList {
+        storage: Vec::new(),
+        handles,
+        jobs,
+      });
+    }
     let mut size: usize = 0;
     // SAFETY: the documented size query — a null list fills `size` and fails with ERROR_INSUFFICIENT_BUFFER, which is
     // the expected answer here.
@@ -218,8 +225,10 @@ impl AttributeList {
       list.storage.clear();
       return Err(refused("InitializeProcThreadAttributeList"));
     }
-    let handles = (list.handles.as_ptr(), list.handles.len());
-    list.update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+    if !list.handles.is_empty() {
+      let handles = (list.handles.as_ptr(), list.handles.len());
+      list.update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+    }
     if !list.jobs.is_empty() {
       let jobs = (list.jobs.as_ptr(), list.jobs.len());
       list.update(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)?;
@@ -252,8 +261,20 @@ impl AttributeList {
     Ok(())
   }
 
+  fn has_attributes(&self) -> bool {
+    !self.storage.is_empty()
+  }
+
+  fn inherits_handles(&self) -> bool {
+    !self.handles.is_empty()
+  }
+
   fn pointer(&mut self) -> *mut core::ffi::c_void {
-    self.storage.as_mut_ptr().cast()
+    if self.storage.is_empty() {
+      null_mut()
+    } else {
+      self.storage.as_mut_ptr().cast()
+    }
   }
 }
 
@@ -354,6 +375,17 @@ pub enum StandardOutput<'a> {
   Into(&'a ClosedOnDrop),
 }
 
+/// What a child's standard error is: this process's, the write end of a pipe the caller reads, or
+/// none (leaving `hStdError` null and omitted from the inherited handle list).
+pub enum StandardError<'a> {
+  /// This process's standard error, when it has one.
+  Inherited,
+  /// The write end of a pipe this process reads back; the child inherits a duplicate of it.
+  Into(BorrowedHandle<'a>),
+  /// No standard error handle (`hStdError` stays null and is omitted from the handle list).
+  Null,
+}
+
 /// What a spawn hands its child.
 pub struct Spawn<'a> {
   /// The program, resolved as a shell would.
@@ -366,6 +398,8 @@ pub struct Spawn<'a> {
   pub inherited: &'a [HANDLE],
   /// Where its standard output goes.
   pub output: StandardOutput<'a>,
+  /// Where its standard error goes.
+  pub error: StandardError<'a>,
   /// The job the child is a member of from its creation, if any.
   pub job: Option<HANDLE>,
   /// The process object's descriptor at creation, or the creating token's default descriptor. A supervised holder
@@ -398,19 +432,31 @@ pub fn environment_block(added: &[(&OsStr, &OsStr)]) -> Vec<u16> {
   block
 }
 
-/// Starts the child `spawn` describes: it inherits `spawn.inherited` and inheritable duplicates of this process's
-/// standard handles, and nothing else of this process. The duplicates of the standard handles are closed before this
-/// returns, whether or not the child started; the caller's inherited handles are the caller's to close.
+fn resolve_stdout(output: &StandardOutput<'_>) -> Result<Option<ClosedOnDrop>, IpcError> {
+  match output {
+    StandardOutput::Into(write_end) => duplicate_inheritable(write_end.0).map(Some),
+    StandardOutput::Inherited => standard_handle_inheritable(STD_OUTPUT_HANDLE),
+  }
+}
+
+fn resolve_stderr(error: &StandardError<'_>) -> Result<Option<ClosedOnDrop>, IpcError> {
+  match error {
+    StandardError::Into(write_end) => duplicate_inheritable(write_end.as_raw_handle()).map(Some),
+    StandardError::Inherited => standard_handle_inheritable(STD_ERROR_HANDLE),
+    StandardError::Null => Ok(None),
+  }
+}
+
+/// Starts the child `spawn` describes: it inherits `spawn.inherited` and inheritable duplicates of
+/// its configured standard handles (`StandardOutput`, `StandardError`; A-944), and nothing else of
+/// this process. The duplicates of the standard handles are closed before this returns, whether or
+/// not the child started; the caller's inherited handles are the caller's to close.
 pub fn spawn(spawn: &Spawn<'_>) -> Result<Process, IpcError> {
   let stdin = standard_handle_inheritable(STD_INPUT_HANDLE)?;
-  let stdout = match spawn.output {
-    StandardOutput::Into(write_end) => Some(duplicate_inheritable(write_end.0)?),
-    StandardOutput::Inherited => standard_handle_inheritable(STD_OUTPUT_HANDLE)?,
-  };
-  let stderr = standard_handle_inheritable(STD_ERROR_HANDLE)?;
+  let stdout = resolve_stdout(&spawn.output)?;
+  let stderr = resolve_stderr(&spawn.error)?;
   // SAFETY: a plain-data record every zero of which is a valid field value.
   let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-  startup.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap_or(0);
   startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
   let mut handles: Vec<HANDLE> = spawn.inherited.to_vec();
   for (slot, duplicate) in [
@@ -424,7 +470,14 @@ pub fn spawn(spawn: &Spawn<'_>) -> Result<Process, IpcError> {
     }
   }
   let mut list = AttributeList::new(handles, spawn.job)?;
+  let (extended, startup_cb) = if list.has_attributes() {
+    (EXTENDED_STARTUPINFO_PRESENT, size_of::<STARTUPINFOEXW>())
+  } else {
+    (0, std::mem::size_of_val(&startup.StartupInfo))
+  };
+  startup.StartupInfo.cb = u32::try_from(startup_cb).unwrap_or(0);
   startup.lpAttributeList = list.pointer();
+  let inherit_handles = i32::from(list.inherits_handles());
   let mut command_line = command_line_of(spawn.program, spawn.args);
   let (environment, unicode) = match spawn.environment {
     Some(block) => (block.as_ptr().cast(), CREATE_UNICODE_ENVIRONMENT),
@@ -438,18 +491,19 @@ pub fn spawn(spawn: &Spawn<'_>) -> Result<Process, IpcError> {
   // SAFETY: a plain-data record the call fills.
   let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
   // SAFETY: the command line is a mutable null-terminated buffer (the call may edit it); the environment is null (this
-  // process's) or a well-formed double-null-terminated wide block, and the flag says which; the startup record is the
-  // extended form with its attribute list live, and the flag says so; inheritance is on, narrowed to the list by the
-  // attribute. The optional process attributes and their borrowed descriptor stay live through this synchronous
-  // create; their returned process handle is not inheritable.
+  // process's) or a well-formed double-null-terminated wide block, and the flag says which; `startup` is sized and
+  // flagged as `STARTUPINFOEXW` with a live attribute list when attributes are present, or plain `STARTUPINFOW` when
+  // empty; handle inheritance is enabled only when `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` names a non-empty list, and
+  // disabled (`0`) otherwise so no handles leak. The optional process attributes and their borrowed descriptor stay
+  // live through this synchronous create; their returned process handle is not inheritable.
   let ok = unsafe {
     CreateProcessW(
       null(),
       command_line.as_mut_ptr(),
       process_attributes,
       null(),
-      1,
-      EXTENDED_STARTUPINFO_PRESENT | unicode,
+      inherit_handles,
+      extended | unicode,
       environment,
       null(),
       &startup.StartupInfo,

@@ -33,7 +33,8 @@ use slates_anchor::held_windows::{
   Channel, Handoff, Held, channel, handle_from_value, handle_value, read_table,
 };
 use slates_ipc::win_spawn::{
-  Process, Spawn, StandardOutput, duplicate_from, duplicate_inheritable, environment_block,
+  Process, Spawn, StandardError, StandardOutput, duplicate_from, duplicate_inheritable,
+  environment_block,
 };
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
@@ -162,6 +163,7 @@ fn spawn_role(test: &str, added: &[(&OsStr, &OsStr)], inherited: &[HANDLE]) -> C
     environment: Some(&block),
     inherited,
     output: StandardOutput::Inherited,
+    error: StandardError::Inherited,
     job: None,
     process_security: None,
   })

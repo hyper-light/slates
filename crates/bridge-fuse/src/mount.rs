@@ -65,6 +65,38 @@ const ALLOW_OTHER_REFUSAL: &str = "user_allow_other";
 /// 4096 on Linux), which a one-line message fits whole.
 const HELPER_MESSAGE_BYTES: usize = 4096;
 
+/// Trims at most [`HELPER_MESSAGE_BYTES`] of a helper's captured standard error into a display
+/// message.
+fn trim_helper_message(bytes: &[u8]) -> String {
+  let bounded = bytes
+    .get(..bytes.len().min(HELPER_MESSAGE_BYTES))
+    .unwrap_or(bytes);
+  String::from_utf8_lossy(bounded).trim().to_owned()
+}
+
+/// Reads up to [`HELPER_MESSAGE_BYTES`] non-blockingly from an exited helper's piped standard error
+/// (looping until EOF, `EAGAIN`, or buffer full while retrying `EINTR`) and trims it into a display
+/// message.
+fn read_helper_message(stderr: &mut Option<std::process::ChildStderr>) -> String {
+  let Some(stderr) = stderr.take() else {
+    return String::new();
+  };
+  let mut message = [0u8; HELPER_MESSAGE_BYTES];
+  let mut filled = 0usize;
+  while let Some(tail) = message.get_mut(filled..).filter(|buf| !buf.is_empty()) {
+    match rustix::io::read(&stderr, tail) {
+      Ok(0) | Err(rustix::io::Errno::AGAIN) => break,
+      Ok(count) => filled = filled.saturating_add(count),
+      Err(rustix::io::Errno::INTR) => {}
+      Err(_) => break,
+    }
+  }
+  message
+    .get(..filled)
+    .map(trim_helper_message)
+    .unwrap_or_default()
+}
+
 /// Format: the fixed mount options slates always sets: the kernel checks permissions itself
 /// (`default_permissions`); the mount honours no set-user-id bit and opens no device node (`nosuid,nodev`, A-94), so a
 /// device node kept in a volume (A-294) is refused `EACCES` at its open (`may_open_dev`, `fs/namei.c`); and the subtype
@@ -237,22 +269,26 @@ impl Mount {
     (self.channel, self.mount_point)
   }
 
-  /// Unmounts, through `fusermount3 -u` (the same no-privilege path).
+  /// Unmounts, through `fusermount3 -u` (the same no-privilege path). Standard error is piped
+  /// rather than inherited so `fusermount3` never holds the daemon's stderr pipe open while its
+  /// failure diagnostics are preserved in [`MountError::Helper`] (A-944).
   pub fn unmount(self) -> Result<(), MountError> {
-    let status = Command::new(FUSERMOUNT)
+    let output = Command::new(FUSERMOUNT)
       .arg("-u")
       .arg("-z")
       .arg(&self.mount_point)
-      .status()
+      .stdin(Stdio::null())
+      .stderr(Stdio::piped())
+      .output()
       .map_err(|e| MountError::Spawn {
         code: e.raw_os_error(),
       })?;
-    if status.success() {
+    if output.status.success() {
       Ok(())
     } else {
       Err(MountError::Helper {
-        exit: HelperExit::of(status),
-        message: String::new(),
+        exit: HelperExit::of(output.status),
+        message: trim_helper_message(&output.stderr),
       })
     }
   }
@@ -301,42 +337,66 @@ pub fn begin_mount(
   begin_handshake(helper)
 }
 
-/// Begins unmounting `mount_point` without blocking (Linux): `fusermount3 -u -z` spawned, owned by the
-/// returned [`PendingExit`] until it is reaped.
-#[cfg(target_os = "linux")]
-pub fn begin_unmount(mount_point: &str) -> Result<PendingExit, MountError> {
-  let child = Command::new(FUSERMOUNT)
-    .arg("-u")
-    .arg("-z")
-    .arg(mount_point)
+/// Spawns a helper command with null stdin and piped non-blocking stderr so it never inherits the
+/// daemon's stderr pipe while failure diagnostics stay available in [`PendingExit::poll`] (A-944).
+#[cfg(any(target_os = "linux", test))]
+fn spawn_pending_exit(mut command: Command) -> Result<PendingExit, MountError> {
+  let mut child = command
     .stdin(Stdio::null())
+    .stderr(Stdio::piped())
     .spawn()
     .map_err(|e| MountError::Spawn {
       code: e.raw_os_error(),
     })?;
-  Ok(PendingExit(HelperGuard(Some(child))))
+  let stderr = child.stderr.take();
+  if let Some(stderr) = &stderr {
+    // Read only after the helper has exited, without blocking on a helper that wrote nothing.
+    let _ = rustix::io::ioctl_fionbio(stderr, true);
+  }
+  Ok(PendingExit {
+    guard: HelperGuard(Some(child)),
+    stderr,
+  })
+}
+
+/// Begins unmounting `mount_point` without blocking (Linux): `fusermount3 -u -z` spawned, owned by the
+/// returned [`PendingExit`] until it is reaped. Standard error is piped and non-blocking so the
+/// helper never inherits the daemon's stderr pipe while failure diagnostics remain available in
+/// [`MountError::Helper`] (A-944).
+#[cfg(target_os = "linux")]
+pub fn begin_unmount(mount_point: &str) -> Result<PendingExit, MountError> {
+  let mut command = Command::new(FUSERMOUNT);
+  command.arg("-u").arg("-z").arg(mount_point);
+  spawn_pending_exit(command)
 }
 
 /// A helper spawned and not yet reaped, for an owner that polls its exit on its own tick (an unmount).
 /// Dropping it kills and reaps the helper.
 #[derive(Debug)]
-pub struct PendingExit(HelperGuard);
+pub struct PendingExit {
+  guard: HelperGuard,
+  /// The helper's standard error, non-blocking: read once it has exited, for the reason it refused.
+  stderr: Option<std::process::ChildStderr>,
+}
 
 impl PendingExit {
   /// The helper's process id while it runs, for its owner to watch its exit (an exit watch, never a poll); `None` once
   /// it is reaped.
   pub fn helper_pid(&self) -> Option<u32> {
-    self.0.0.as_ref().map(std::process::Child::id)
+    self.guard.0.as_ref().map(std::process::Child::id)
   }
 
   /// The helper's outcome once it has exited and been reaped; `None` while it runs.
   pub fn poll(&mut self) -> Option<Result<(), MountError>> {
-    match self.0.try_finish() {
+    match self.guard.try_finish() {
       Ok(None) => None,
-      Ok(Some(status)) if status.success() => Some(Ok(())),
+      Ok(Some(status)) if status.success() => {
+        self.stderr = None;
+        Some(Ok(()))
+      }
       Ok(Some(status)) => Some(Err(MountError::Helper {
         exit: HelperExit::of(status),
-        message: String::new(),
+        message: read_helper_message(&mut self.stderr),
       })),
       Err(e) => Some(Err(e)),
     }
@@ -571,15 +631,7 @@ impl PendingHandshake {
   /// What the exited helper wrote on its standard error, trimmed: its refusal (fusermount3's `allow_other` one
   /// names `user_allow_other`). One pipe buffer is read, which holds the helper's one-line refusal whole.
   fn helper_message(&mut self) -> String {
-    let Some(stderr) = self.stderr.take() else {
-      return String::new();
-    };
-    let mut message = [0u8; HELPER_MESSAGE_BYTES];
-    let read = rustix::io::read(&stderr, &mut message).unwrap_or(0);
-    message
-      .get(..read)
-      .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
-      .unwrap_or_default()
+    read_helper_message(&mut self.stderr)
   }
 
   /// The helper's process id while it is unreaped, for an owner's diagnostics (and the tests' proof
@@ -763,4 +815,59 @@ fn receive_device(socket: &OwnedFd) -> Result<OwnedFd, Received> {
     }
   }
   Err(Received::Nothing)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Shape: generous wait bound for a trivial shell helper to exit during unit tests.
+  const HELPER_EXIT_WAIT: Duration = Duration::from_secs(5);
+  /// Shape: pause between `PendingExit::poll` checks while the test helper exits.
+  const POLL_PAUSE: Duration = Duration::from_millis(5);
+
+  fn poll_until_done(pending: &mut PendingExit) -> Option<Result<(), MountError>> {
+    let deadline = std::time::Instant::now() + HELPER_EXIT_WAIT;
+    loop {
+      if let Some(outcome) = pending.poll() {
+        return Some(outcome);
+      }
+      if std::time::Instant::now() >= deadline {
+        return None;
+      }
+      std::thread::park_timeout(POLL_PAUSE);
+    }
+  }
+
+  fn run_failing_helper(script: &str) -> (HelperExit, String) {
+    let mut command = Command::new("sh");
+    command.args(["-c", script]);
+    let mut pending = spawn_pending_exit(command).unwrap();
+    let Some(Err(MountError::Helper { exit, message })) = poll_until_done(&mut pending) else {
+      panic!(
+        "failing helper `{script}` must report MountError::Helper within {HELPER_EXIT_WAIT:?}"
+      );
+    };
+    (exit, message)
+  }
+
+  /// A-944 (R2 P4). Do: run a failing unmount helper through `spawn_pending_exit` that writes a
+  /// diagnostic to stderr, and another failing helper that writes nothing to stderr.
+  /// Expect: `PendingExit::poll` captures and trims the helper's stderr into `MountError::Helper`
+  /// without inheriting the parent's stderr, and returns an empty message without blocking when
+  /// stderr is empty; `trim_helper_message` caps output at `HELPER_MESSAGE_BYTES`.
+  #[test]
+  fn pending_exit_captures_helper_stderr_diagnostics_without_blocking() {
+    let (exit, message) =
+      run_failing_helper("printf 'fusermount3: ' >&2; printf 'mountpoint busy\\n' >&2; exit 1");
+    assert_eq!(exit.code, Some(1));
+    assert_eq!(message, "fusermount3: mountpoint busy");
+
+    let (exit, message) = run_failing_helper("exit 2");
+    assert_eq!(exit.code, Some(2));
+    assert!(message.is_empty());
+
+    let oversized = vec![b'x'; HELPER_MESSAGE_BYTES + 256];
+    assert_eq!(trim_helper_message(&oversized).len(), HELPER_MESSAGE_BYTES);
+  }
 }

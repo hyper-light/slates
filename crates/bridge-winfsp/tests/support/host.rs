@@ -26,7 +26,7 @@ use slates_anchor::held_windows::{
 use slates_bridge_core::{Attachments, Rights, View, VolumeBridge};
 use slates_db::catalog::{Principal, VolumeId};
 use slates_ipc::win_spawn::{
-  Process, Spawn, StandardOutput, duplicate_inheritable, environment_block,
+  Process, Spawn, StandardError, StandardOutput, duplicate_inheritable, environment_block,
 };
 use slates_mem::arena::ChunkArena;
 use slates_mem::region::Region;
@@ -165,6 +165,7 @@ fn spawn(
       environment: Some(&block),
       inherited: handles,
       output: StandardOutput::Inherited,
+      error: StandardError::Inherited,
       job: None,
       process_security: None,
     })

@@ -4,10 +4,11 @@
 //! anchor; each successor gets a fresh channel, so a predecessor's unread acknowledgement cannot reach it.
 
 use std::ffi::{OsStr, OsString};
+use std::os::windows::io::BorrowedHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 
-use slates_ipc::win_spawn::{Process, Spawn, StandardOutput, environment_block};
+use slates_ipc::win_spawn::{Process, Spawn, StandardError, StandardOutput, environment_block};
 use windows_sys::Win32::Foundation::HANDLE;
 
 use crate::handles::{HandleMessage, HandleRefusal, RefusalLog};
@@ -58,15 +59,15 @@ impl Child {
 }
 
 /// Starts the child with only the named handles (the handoff's and `extra`, each inheritable), plus copies of its
-/// standard three. `job` is assigned by
-/// `PROC_THREAD_ATTRIBUTE_JOB_LIST` at creation, before the child can run.
+/// standard streams (directing `hStdError` to an inheritable duplicate of `stderr`; A-944). `job` is
+/// assigned by `PROC_THREAD_ATTRIBUTE_JOB_LIST` at creation, before the child can run.
 pub(super) fn spawn(
-  program: &str,
-  args: &[String],
+  (program, args): (&str, &[String]),
   env: &[(String, String)],
   handoff: Option<&Handoff>,
   job: HANDLE,
   extra: &[HANDLE],
+  stderr: BorrowedHandle<'_>,
 ) -> Result<Child, slates_ipc::IpcError> {
   let args: Vec<OsString> = args.iter().map(OsString::from).collect();
   let env: Vec<(&OsStr, &OsStr)> = env
@@ -83,6 +84,7 @@ pub(super) fn spawn(
     environment: Some(&env),
     inherited: &handles,
     output: StandardOutput::Inherited,
+    error: StandardError::Into(stderr),
     job: Some(job),
     process_security: Some(&process_security),
   })?;

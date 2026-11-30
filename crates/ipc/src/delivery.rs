@@ -677,8 +677,8 @@ mod platform {
   };
   use crate::error::IpcError;
   use crate::win_spawn::{
-    ClosedOnDrop, Inheritance, Process, Spawn, StandardOutput, duplicate, duplicate_inheritable,
-    refused, spawn,
+    ClosedOnDrop, Inheritance, Process, Spawn, StandardError, StandardOutput, duplicate,
+    duplicate_inheritable, refused, spawn,
   };
 
   /// The child's environment block: this process's variables with `added` and the delivery variable set
@@ -890,6 +890,7 @@ mod platform {
           Some((_, write_end)) => StandardOutput::Into(write_end),
           None => StandardOutput::Inherited,
         },
+        error: StandardError::Inherited,
         job: None,
         process_security: None,
       });

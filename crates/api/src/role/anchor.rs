@@ -254,6 +254,57 @@ pub(crate) fn run(prefix: &[String], options: &ProcessOptions) -> Result<(), Fai
   supervise(options, &args)
 }
 
+/// Owns the anchor process's single bounded non-blocking [`slates_machine::log::LogWriter`] and
+/// the supervision thread's scoped [`slates_machine::log::RouteGuard`] (A-305, A-552, A-944).
+/// Declared before [`Supervisor`] in [`supervise`] so Rust drops `Supervisor` (and any
+/// `slates-stderr` relay holding a cloned route) first, then drops this guard (releasing the
+/// anchor thread's route) before draining the writer with A-552's progress bound over `window_ns`.
+struct AnchorLog {
+  guard: Option<slates_machine::log::RouteGuard>,
+  writer: Option<slates_machine::log::LogWriter>,
+  window_ns: u64,
+}
+
+impl AnchorLog {
+  fn start() -> Self {
+    match slates_machine::log::LogWriter::start() {
+      Ok(writer) => {
+        let guard = writer
+          .route()
+          .map(slates_machine::log::LogRoute::install_scoped);
+        Self {
+          guard,
+          writer: Some(writer),
+          window_ns: LIVENESS_BUDGET_NS,
+        }
+      }
+      Err(error) => {
+        slates_machine::log_line!(
+          "slates anchor: could not start log writer ({error}); falling back to direct stderr"
+        );
+        Self {
+          guard: None,
+          writer: None,
+          window_ns: LIVENESS_BUDGET_NS,
+        }
+      }
+    }
+  }
+
+  fn set_window_ns(&mut self, window_ns: u64) {
+    self.window_ns = window_ns;
+  }
+}
+
+impl Drop for AnchorLog {
+  fn drop(&mut self) {
+    drop(self.guard.take());
+    if let Some(mut writer) = self.writer.take() {
+      let _ = writer.stop(Duration::from_nanos(self.window_ns));
+    }
+  }
+}
+
 /// The anchor itself: measure, create the segment, publish the profile, and supervise this very executable started
 /// with `daemon_args` until a stop is requested. [`run`] passes the daemon role's arguments after the executable's
 /// prefix; a test of this crate passes its own binary's role arguments (`super::liveness_tests`), so the anchor that
@@ -265,6 +316,10 @@ pub(crate) fn supervise(options: &ProcessOptions, daemon_args: &[String]) -> Res
   // Before the segment holds a byte: no core dump may carry it (AUD-29-41).
   super::dumps::exclude_from_dumps()?;
   signal::install().map_err(Failure::Failed)?;
+  // Route the anchor's own `log_line!` calls and the supervisor's stderr relay through one
+  // bounded non-blocking `LogWriter` (A-305, A-552, A-944) so a stalled stderr consumer can never
+  // block supervision, lapse kills, or restarts. Declared before `supervisor` for LIFO drop order.
+  let mut anchor_log = AnchorLog::start();
   // The launcher's secret (A-299): what the starter handed on standard input, read first, so a starter that meant to
   // hand one and failed is refused by its fault before anything is measured, held or created — never left running an
   // instance it can never approve for.
@@ -404,7 +459,7 @@ pub(crate) fn supervise(options: &ProcessOptions, daemon_args: &[String]) -> Res
   );
   let issuer = IssuerSurface::open(&options.instance)?;
   announce_issuer_surface(&supervisor, &issuer);
-  observe(&mut supervisor, &mut clock, now, &issuer)
+  observe(&mut supervisor, &mut clock, now, &issuer, &mut anchor_log)
 }
 
 /// The issuer surface (§4.13 "Grants"; `slates grant`, `enroll`, `revoke`, `run`): a command that
@@ -712,6 +767,21 @@ struct LapseSeen {
   bound: u64,
 }
 
+/// Kills the daemon first and always emits `diagnostic` (appending the kill error when the kill
+/// itself fails) so a failed kill never drops the lapse context (A-944).
+fn kill_and_log(supervisor: &mut Supervisor, diagnostic: &str) -> Result<(), Failure> {
+  match supervisor.kill() {
+    Ok(()) => {
+      slates_machine::log_line!("{diagnostic}; killing it");
+      Ok(())
+    }
+    Err(error) => {
+      slates_machine::log_line!("{diagnostic}; kill failed ({error})");
+      Err(failed("kill", error))
+    }
+  }
+}
+
 /// Acts on a lapsed beat (A-232, [`judge_lapse`]): kills a daemon whose watchdog withheld the beat while looking, or
 /// whose process is stuck by the start's rule while its watchdog is silent, and spares one whose process is starved,
 /// saying so once an episode ([`Quiet`]). Whether a kill was sent.
@@ -737,28 +807,27 @@ fn on_lapse(
     )
   }) {
     Lapse::Withheld => {
-      slates_machine::log_line!(
+      let stuck_words = stuck_task_words(supervisor.stuck_task());
+      let diagnostic = format!(
         "slates anchor: the daemon's heartbeat lapsed ({} ms old, past {} ms: the {} ms window plus this anchor's \
-         lateness p99 of {} ms over {} waits, at most {} ms); {}; killing it",
+         lateness p99 of {} ms over {} waits, at most {} ms); {stuck_words}",
         beat_age / NS_PER_MS,
         seen.bound / NS_PER_MS,
         LIVENESS_BUDGET_NS / NS_PER_MS,
         lateness.p99_ns() / NS_PER_MS,
         lateness.len(),
-        slates_server::watchdog::WINDOW_CEILING_NS / NS_PER_MS,
-        stuck_task_words(supervisor.stuck_task())
+        slates_server::watchdog::WINDOW_CEILING_NS / NS_PER_MS
       );
-      supervisor.kill().map_err(|e| failed("kill", e))?;
+      kill_and_log(supervisor, &diagnostic)?;
       Ok(true)
     }
     Lapse::Stuck(said) => {
-      slates_machine::log_line!(
-        "slates anchor: the daemon's watchdog has not looked for {} ms, its heartbeat {} ms old; its process {said}; \
-         killing it",
+      let diagnostic = format!(
+        "slates anchor: the daemon's watchdog has not looked for {} ms, its heartbeat {} ms old; its process {said}",
         looked_age / NS_PER_MS,
         beat_age / NS_PER_MS
       );
-      supervisor.kill().map_err(|e| failed("kill", e))?;
+      kill_and_log(supervisor, &diagnostic)?;
       Ok(true)
     }
     Lapse::Starved => {
@@ -867,6 +936,7 @@ fn observe(
   clock: &mut HostClock,
   started: u64,
   issuer: &IssuerSurface,
+  anchor_log: &mut AnchorLog,
 ) -> Result<(), Failure> {
   let mut starting_since = Some(started);
   // The start under way, judged in the daemon's own CPU time and its beats until its watchdog takes the beat over
@@ -922,6 +992,7 @@ fn observe(
     publish_lapse_bound(supervisor, bound, &mut published_bound);
     // The window a start, and a silent watchdog's process, is judged by at this look (A-461).
     let window = anchor_window_ns(&lateness);
+    anchor_log.set_window_ns(window);
     match supervisor.step(now).map_err(|e| failed("step", e))? {
       slates_anchor::Step::Running => {
         let (heartbeat_ns, looked_ns, alive) = {
@@ -976,14 +1047,14 @@ fn observe(
               ),
               window,
             ) {
-              slates_machine::log_line!(
-                "slates anchor: the starting daemon (pid {}, spawned {} ms ago) {said}; killing it",
-                supervisor
-                  .child_pid()
-                  .map_or_else(|| "unknown".to_owned(), |pid| pid.to_string()),
+              let child_pid = supervisor
+                .child_pid()
+                .map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
+              let diagnostic = format!(
+                "slates anchor: the starting daemon (pid {child_pid}, spawned {} ms ago) {said}",
                 now.saturating_sub(since) / NS_PER_MS
               );
-              supervisor.kill().map_err(|e| failed("kill", e))?;
+              kill_and_log(supervisor, &diagnostic)?;
               kill_sent = true;
               starting_since = None;
             }
