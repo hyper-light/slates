@@ -309,6 +309,9 @@ fn with_cache(pairs: &[(&str, &str)]) -> Fields {
 fn refusal<E>(decided: &Decided<E>) -> (Status, Fields, bool) {
   match &decided.answer {
     Answer::Refuse { status, fields } => (*status, fields.clone(), decided.proven),
+    Answer::RefuseWithBody { status, .. } => {
+      panic!("refused with body {status:?} where a bodyless refusal was expected")
+    }
     Answer::Serve { .. } => panic!("served where a refusal was expected"),
     Answer::Move { shard } => panic!("moved to shard {shard} where a refusal was expected"),
   }
@@ -324,7 +327,9 @@ fn served<E>(decided: Decided<E>) -> (Fields, bool, E, bool) {
       exchange,
       ..
     } => (fields, head_only, exchange, decided.proven),
-    Answer::Refuse { status, .. } => panic!("refused {status:?} where a service was expected"),
+    Answer::Refuse { status, .. } | Answer::RefuseWithBody { status, .. } => {
+      panic!("refused {status:?} where a service was expected")
+    }
     Answer::Move { shard } => panic!("moved to shard {shard} where a service was expected"),
   }
 }
@@ -984,7 +989,9 @@ fn served_lfs<E>(decided: Decided<E>) -> (Fields, bool, StatusMode, E, bool) {
       status,
       exchange,
     } => (fields, head_only, status, exchange, decided.proven),
-    Answer::Refuse { status, .. } => panic!("refused {status:?} where a service was expected"),
+    Answer::Refuse { status, .. } | Answer::RefuseWithBody { status, .. } => {
+      panic!("refused {status:?} where a service was expected")
+    }
     Answer::Move { shard } => panic!("moved to shard {shard} where a service was expected"),
   }
 }
@@ -1194,4 +1201,379 @@ fn an_lfs_request_at_its_remotes_dot_git_endpoint_reaches_the_repository_named_w
     let said = String::from_utf8_lossy(&replies(&mut exchange).concat()).into_owned();
     assert!(said.contains(&format!("repo: {named}")), "{target}: {said}");
   }
+}
+
+/// Repositories stand-in whose `r.git` failed recovery with `reason`.
+struct UnrecoveredHeld {
+  inner: Held,
+  reason: &'static str,
+}
+
+impl Repositories for UnrecoveredHeld {
+  fn locate(&self, name: &str) -> Located {
+    self.inner.locate(name)
+  }
+
+  fn find(&self, name: &str) -> Option<RepositoryRecord> {
+    self.inner.find(name)
+  }
+
+  fn unrecovered(&self, id: RepositoryId) -> Option<&'static str> {
+    (id == RepositoryId { bytes: [0; 16] }).then_some(self.reason)
+  }
+}
+
+/// Asserts that `decided` is a proven `503 Service Unavailable` `Answer::RefuseWithBody` with
+/// `expected_fields` and exact body `"{expected_reason}\n"`.
+fn assert_unrecovered_answer<E>(
+  decided: Decided<E>,
+  expected_fields: &[(Vec<u8>, Vec<u8>)],
+  expected_reason: &str,
+) {
+  let Answer::RefuseWithBody {
+    status,
+    fields,
+    body,
+  } = decided.answer
+  else {
+    panic!("expected immediate Answer::RefuseWithBody for unrecovered repository");
+  };
+  let text = String::from_utf8(body).unwrap();
+  assert_eq!(
+    (status, fields.as_slice(), decided.proven),
+    (Status::SERVICE_UNAVAILABLE, expected_fields, true)
+  );
+  assert_eq!(text, format!("{expected_reason}\n"));
+}
+
+/// Reads the current shard's `Refused::Unavailable` counter (`0` off a shard thread).
+fn unavailable_count() -> u64 {
+  crate::state::with_state(|state| {
+    state
+      .refusals
+      .get(super::Refused::Unavailable.counter())
+      .copied()
+      .unwrap_or(0)
+  })
+  .unwrap_or(0)
+}
+
+/// Drives authorized `GET`, `HEAD`, and `POST` (`Expect: 100-continue`) requests against an
+/// unrecovered Git smart HTTP `site` on a live shard thread, asserting immediate `503` diagnostic
+/// bodies and per-request `Refused::Unavailable` counter increments.
+fn assert_git_unrecovered_503s(
+  site: &mut GitSite<Tokens, UnrecoveredHeld, Unserved>,
+  expected_fields: &[(Vec<u8>, Vec<u8>)],
+  reason: &str,
+) {
+  let get_refs = request("GET", UPLOAD_ADVERTISEMENT, &[OWNER_BEARER]);
+  let head_refs = request("HEAD", UPLOAD_ADVERTISEMENT, &[OWNER_BEARER]);
+  let post_receive = request(
+    "POST",
+    "/r.git/git-receive-pack",
+    &[
+      OWNER_BEARER,
+      "Content-Type: application/x-git-receive-pack-request",
+      "Content-Length: 4",
+      "Expect: 100-continue",
+    ],
+  );
+  let before = unavailable_count();
+  assert_unrecovered_answer(
+    ready(site.answer(&head(&get_refs), true)),
+    expected_fields,
+    reason,
+  );
+  let after_get = unavailable_count();
+  assert_unrecovered_answer(
+    ready(site.answer(&head(&head_refs), true)),
+    expected_fields,
+    reason,
+  );
+  let after_head = unavailable_count();
+  assert_unrecovered_answer(
+    ready(site.answer(&head(&post_receive), true)),
+    expected_fields,
+    reason,
+  );
+  let after_post = unavailable_count();
+  assert_eq!((before, after_get, after_head, after_post), (0, 1, 2, 3));
+}
+
+/// Asserts that `401`, `403`, and `415` refusals on an unrecovered Git smart HTTP `site` remain
+/// bodyless `Answer::Refuse` ahead of `503` without incrementing `Refused::Unavailable`.
+fn assert_git_unrecovered_precedence(
+  site: &mut GitSite<Tokens, UnrecoveredHeld, Unserved>,
+  expected_unavailable: u64,
+) {
+  let anon = request("GET", UPLOAD_ADVERTISEMENT, &[]);
+  let stranger = request("GET", UPLOAD_ADVERTISEMENT, &[STRANGER_BEARER]);
+  let bad_media = request(
+    "POST",
+    "/r.git/git-upload-pack",
+    &["Content-Type: text/plain"],
+  );
+  assert_eq!(
+    (
+      refusal(&ready(site.answer(&head(&anon), true))).0,
+      refusal(&ready(site.answer(&head(&stranger), true))).0,
+      refusal(&ready(site.answer(&head(&bad_media), true))).0,
+      unavailable_count(),
+    ),
+    (
+      Status::UNAUTHORIZED,
+      Status::FORBIDDEN,
+      Status::UNSUPPORTED_MEDIA_TYPE,
+      expected_unavailable,
+    )
+  );
+}
+
+/// A-945: Do: on a live shard thread, ask for `GET`, `HEAD`, and `POST` (with
+/// `Expect: 100-continue`) on an unrecovered Git repository whose store failed recovery with
+/// `ReplayRefused::Unlanded`, plus unauthenticated (`401`), unauthorized (`403`), and bad media
+/// type (`415`) requests.
+/// Expect: authorized requests return immediate `Answer::RefuseWithBody` (`503`,
+/// `Content-Type: text/plain; charset=utf-8`, cache fields, `"{reason}\n"` body; the edge derives
+/// `HEAD` wire-body omission from `Request.head_only`) in place of `100 Continue` and increment
+/// `Refused::Unavailable` on each `503`; `401`/`403`/`415` stay bodyless `Answer::Refuse` strictly
+/// ahead of `503` without incrementing `Refused::Unavailable`.
+#[test]
+fn an_unrecovered_git_repository_returns_503_with_typed_refusal_body() {
+  let daemon = crate::daemon::audit_daemon();
+  let reason = crate::vcs_store::ReplayRefused::Unlanded.diagnostic();
+  crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let mut site = GitSite::new(
+        REALM.to_owned(),
+        ROOM,
+        Tokens,
+        UnrecoveredHeld {
+          inner: Held {
+            rules: Vec::new(),
+            elsewhere: None,
+          },
+          reason,
+        },
+        Unserved,
+      );
+      let expected_fields = with_cache(&[("Content-Type", "text/plain; charset=utf-8")]);
+      assert_git_unrecovered_503s(&mut site, &expected_fields, reason);
+      assert_git_unrecovered_precedence(&mut site, 3);
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+}
+
+/// Drives authorized LFS batch and download requests against unserved (`NoLfs`) and active
+/// (`Carried`) sites for an unrecovered Git repository on a live shard thread, asserting immediate
+/// `503` diagnostic bodies and per-request `Refused::Unavailable` counter increments.
+fn assert_lfs_unrecovered_503s(
+  active_lfs: &mut GitSite<Tokens, UnrecoveredHeld, Unserved, Carried>,
+  unserved_lfs: &mut GitSite<Tokens, UnrecoveredHeld, Unserved>,
+  expected_fields: &[(Vec<u8>, Vec<u8>)],
+  reason: &str,
+) {
+  let batch = request(
+    "POST",
+    "/r.git/info/lfs/objects/batch",
+    &[
+      OWNER_BEARER,
+      LFS_BODY,
+      "Content-Length: 4",
+      "Expect: 100-continue",
+    ],
+  );
+  let download = request("GET", LFS_OBJECT, &[OWNER_BEARER]);
+  let before = unavailable_count();
+  assert_unrecovered_answer(
+    ready(unserved_lfs.answer(&head(&batch), true)),
+    expected_fields,
+    reason,
+  );
+  let after_unserved = unavailable_count();
+  assert_unrecovered_answer(
+    ready(active_lfs.answer(&head(&download), true)),
+    expected_fields,
+    reason,
+  );
+  let after_download = unavailable_count();
+  assert_unrecovered_answer(
+    ready(active_lfs.answer(&head(&batch), true)),
+    expected_fields,
+    reason,
+  );
+  let after_batch = unavailable_count();
+  assert_eq!(
+    (before, after_unserved, after_download, after_batch),
+    (0, 1, 2, 3)
+  );
+}
+
+/// Asserts that `401`, `403`, `405`, and `415` refusals on an unrecovered Git LFS site remain
+/// bodyless `Answer::Refuse` ahead of `503` without incrementing `Refused::Unavailable`.
+fn assert_lfs_unrecovered_precedence(
+  active_lfs: &mut GitSite<Tokens, UnrecoveredHeld, Unserved, Carried>,
+  expected_unavailable: u64,
+) {
+  let anon = request("POST", LFS_LOCKS, &[LFS_BODY]);
+  let stranger = request("POST", LFS_LOCKS, &[LFS_BODY, STRANGER_BEARER]);
+  let bad_method = request("DELETE", LFS_LOCKS, &[OWNER_BEARER]);
+  let bad_media = request(
+    "POST",
+    "/r.git/info/lfs/objects/batch",
+    &[OWNER_BEARER, "Content-Type: text/plain"],
+  );
+  assert_eq!(
+    (
+      refusal(&ready(active_lfs.answer(&head(&anon), true))).0,
+      refusal(&ready(active_lfs.answer(&head(&stranger), true))).0,
+      refusal(&ready(active_lfs.answer(&head(&bad_method), true))).0,
+      refusal(&ready(active_lfs.answer(&head(&bad_media), true))).0,
+      unavailable_count(),
+    ),
+    (
+      Status::UNAUTHORIZED,
+      Status::FORBIDDEN,
+      Status::METHOD_NOT_ALLOWED,
+      Status::UNSUPPORTED_MEDIA_TYPE,
+      expected_unavailable,
+    )
+  );
+}
+
+/// A-945: Do: on a live shard thread, ask Git LFS endpoints on an unrecovered Git repository with
+/// both an unserved LFS site (`NoLfs`) and an active LFS service (`Carried`, covering both an
+/// unserved download and a served `POST` batch with `Expect: 100-continue`), plus `401`, `403`,
+/// `405`, and `415` requests.
+/// Expect: authorized requests on the unrecovered repository return immediate
+/// `Answer::RefuseWithBody` (`503`, `Content-Type: text/plain; charset=utf-8`, cache fields,
+/// `"{reason}\n"`) and increment `Refused::Unavailable` on each `503`, while auth (`401`/`403`)
+/// and route (`405`/`415`) refusals remain bodyless `Answer::Refuse` strictly ahead of `503`
+/// without incrementing `Refused::Unavailable`.
+#[test]
+fn an_unrecovered_git_repository_lfs_returns_503_with_typed_refusal_body() {
+  let daemon = crate::daemon::audit_daemon();
+  let reason = crate::vcs_store::ReplayRefused::Unlanded.diagnostic();
+  crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let expected_fields = with_cache(&[("Content-Type", "text/plain; charset=utf-8")]);
+      let make_held = || UnrecoveredHeld {
+        inner: Held {
+          rules: Vec::new(),
+          elsewhere: None,
+        },
+        reason,
+      };
+      let mut unserved_lfs = GitSite::new(REALM.to_owned(), ROOM, Tokens, make_held(), Unserved);
+      let mut active_lfs =
+        GitSite::new(REALM.to_owned(), ROOM, Tokens, make_held(), Unserved).with_lfs(Carried);
+      assert_lfs_unrecovered_503s(&mut active_lfs, &mut unserved_lfs, &expected_fields, reason);
+      assert_lfs_unrecovered_precedence(&mut active_lfs, 3);
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+}
+
+/// Asserts that `variant`'s `diagnostic()` begins with `expected_label`, carries an actionable
+/// operator recovery hint, consists strictly of printable single-line ASCII, and leaks neither
+/// paths nor payload numbers.
+fn assert_replay_diagnostic(variant: &crate::vcs_store::ReplayRefused, expected_label: &str) {
+  let text = variant.diagnostic();
+  assert!(
+    text.starts_with(&format!("repository recovery failed: {expected_label} (")),
+    "unexpected diagnostic for {variant:?}: {text:?}"
+  );
+  assert!(
+    text.ends_with("); ask the server operator to run a reviewed recovery"),
+    "missing actionable operator recovery hint: {text:?}"
+  );
+  assert!(
+    text.bytes().all(|b| b.is_ascii_graphic() || b == b' '),
+    "non-printable or control byte in diagnostic: {text:?}"
+  );
+  assert!(!text.contains('/'), "path leaked in diagnostic: {text:?}");
+  assert!(
+    !text.contains("987654321") && !text.contains("42"),
+    "payload numbers leaked in diagnostic: {text:?}"
+  );
+}
+
+/// A-945: Do: evaluate `ReplayRefused::diagnostic()` across every variant of `ReplayRefused`
+/// (including `OwedCommit { .. }`), and call `vcs_store::unrecovered_reason` off a shard thread.
+/// Expect: every variant maps to a single-line ASCII diagnostic starting with
+/// `"repository recovery failed: "` and ending with an actionable operator recovery hint, no
+/// internal paths or embedded payload numbers leak, and `unrecovered_reason` returns `None` off a
+/// shard thread.
+#[test]
+fn replay_refused_diagnostic_covers_every_variant_without_leaks() {
+  use crate::vcs_store::{GitRefused, ReplayRefused, lfs_record, owed, record, record_names};
+  let variants = [
+    (ReplayRefused::Unlanded, "Unlanded"),
+    (
+      ReplayRefused::Record(record::RecordRefused::Truncated),
+      "Record",
+    ),
+    (ReplayRefused::Diverged, "Diverged"),
+    (ReplayRefused::Git(GitRefused::NoStore), "Git"),
+    (
+      ReplayRefused::Pack(slates_git::unpack::Refusal::Truncated { at: 0 }),
+      "Pack",
+    ),
+    (
+      ReplayRefused::Names(record_names::NamesRefused::Allocation { bytes: 1 }),
+      "Names",
+    ),
+    (ReplayRefused::Owed(owed::OwedRefused::Short), "Owed"),
+    (
+      ReplayRefused::OwedCommit {
+        key: 987_654_321,
+        version: 42,
+      },
+      "OwedCommit",
+    ),
+    (
+      ReplayRefused::LfsRecord(lfs_record::LfsRecordRefused::Truncated),
+      "Lfs",
+    ),
+    (
+      ReplayRefused::Lfs(slates_git::lfs::objects::ObjectRefused::Mismatch),
+      "Lfs",
+    ),
+    (ReplayRefused::Released, "Released"),
+    (
+      ReplayRefused::Mercurial(slates_hg::import::record::Refused::Truncated),
+      "Mercurial",
+    ),
+    (
+      ReplayRefused::SvnRecord(slates_svn::commit::record::RecordRefused::Truncated),
+      "Subversion",
+    ),
+    (
+      ReplayRefused::SvnCreated(slates_svn::migration::MigrationRefusal::RootChange),
+      "Subversion",
+    ),
+    (
+      ReplayRefused::SvnStep(slates_svn::commit::revision::StepRefusal::Corrupt),
+      "Subversion",
+    ),
+    (ReplayRefused::SvnOrder, "Subversion"),
+    (ReplayRefused::SvnTextsInline, "Subversion"),
+    (ReplayRefused::SvnReference, "Subversion"),
+  ];
+  for (variant, expected_label) in &variants {
+    assert_replay_diagnostic(variant, expected_label);
+  }
+  assert_eq!(
+    ReplayRefused::Unlanded.diagnostic(),
+    "repository recovery failed: Unlanded (changeset log unreadable, or changeset missing or damaged); ask the server operator to run a reviewed recovery"
+  );
+  assert_eq!(
+    crate::vcs_store::unrecovered_reason(RepositoryId { bytes: [0; 16] }),
+    None
+  );
 }

@@ -4276,3 +4276,55 @@ fn t_rt_git_restage_turn_recovers_multi_window_body_and_rejects_corrupt_pack() {
   });
   daemon.stop();
 }
+
+/// A-945: Do: create a repository on a stored daemon's owner shard, record a real replay refusal
+/// via `replayed(state, id, Err(ReplayRefused::Unlanded))`, query
+/// `ShardRepositories.unrecovered(id)` on the shard thread, then clear it via `free(state, id)`
+/// and query `ShardRepositories.unrecovered(id)` again.
+/// Expect: `None` before refusal, the exact `Unlanded` operator recovery diagnostic while
+/// unrecovered, and `None` once freed.
+#[test]
+fn t_a945_shard_repositories_unrecovered_tracks_replay_refusal_until_freed() {
+  use crate::vcs_http::ShardRepositories;
+  use crate::vcs_http::git::Repositories as _;
+
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let id = crate::test_store::create_on(&daemon, 0, &owner(), git("unrecovered-probe")).0;
+  let patience = std::time::Duration::from_secs(30);
+
+  let before = crate::test_store::run_on_first(
+    &daemon,
+    move || async move { ShardRepositories.unrecovered(id) },
+    patience,
+  );
+  assert_eq!(before, None);
+
+  crate::daemon::observe_first(&daemon, move |state| {
+    assert!(!super::replayed(state, id, Err(ReplayRefused::Unlanded)));
+    assert!(!state.vcs_stores.holds(id));
+  });
+
+  let while_unrecovered = crate::test_store::run_on_first(
+    &daemon,
+    move || async move { ShardRepositories.unrecovered(id) },
+    patience,
+  );
+  assert_eq!(
+    while_unrecovered,
+    Some(
+      "repository recovery failed: Unlanded (changeset log unreadable, or changeset missing or damaged); ask the server operator to run a reviewed recovery"
+    )
+  );
+
+  crate::daemon::observe_first(&daemon, move |state| {
+    super::free(state, id);
+  });
+
+  let after_free = crate::test_store::run_on_first(
+    &daemon,
+    move || async move { ShardRepositories.unrecovered(id) },
+    patience,
+  );
+  assert_eq!(after_free, None);
+  daemon.stop();
+}

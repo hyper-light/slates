@@ -11,6 +11,7 @@ use slates_db::catalog::{
 };
 use slates_http::Admission;
 use slates_http::head::{Head, HeadReader, Progress};
+use slates_http::reply::Status;
 use slates_http_edge::credential::Credential;
 use slates_http_edge::tls::ServingIdentity;
 use slates_rt::control::Control;
@@ -455,6 +456,7 @@ fn decided(
   let outcome = match decided.answer {
     Answer::Move { shard } => format!("moved {shard}"),
     Answer::Refuse { status, .. } => format!("refused {}", status.code),
+    Answer::RefuseWithBody { status, .. } => format!("refused with body {}", status.code),
     Answer::Serve { head_only, .. } => format!("served, head alone {head_only}"),
   };
   (outcome, decided.proven)
@@ -1219,4 +1221,105 @@ fn a_request_is_subversions_by_its_method_or_its_special_segment() {
     asked("GET", "/project/svn/trunk"),
   ];
   assert_eq!((svn, others), ([true; 6], [false; 5]));
+}
+
+/// Repositories stand-in whose unheld `bare` Subversion repository failed recovery with `reason`.
+struct UnrecoveredHeld {
+  reason: &'static str,
+}
+
+impl Repositories for UnrecoveredHeld {
+  fn locate(&self, name: &str) -> Located {
+    Held.locate(name)
+  }
+
+  fn find(&self, name: &str) -> Option<RepositoryRecord> {
+    Held.find(name)
+  }
+
+  fn unrecovered(&self, id: RepositoryId) -> Option<&'static str> {
+    (id == BARE).then_some(self.reason)
+  }
+}
+
+/// Asserts that `decided` is a proven `503 Service Unavailable` `Answer::RefuseWithBody` with
+/// `text/plain; charset=utf-8`, `Cache-Control: no-cache`, and `"{reason}\n"`.
+fn assert_svn_unrecovered<E>(decided: Decided<E>, expected_reason: &str) {
+  let expected_fields = vec![
+    (
+      b"Content-Type".to_vec(),
+      b"text/plain; charset=utf-8".to_vec(),
+    ),
+    (b"Cache-Control".to_vec(), b"no-cache".to_vec()),
+  ];
+  let Answer::RefuseWithBody {
+    status,
+    fields,
+    body,
+  } = decided.answer
+  else {
+    panic!("expected immediate Answer::RefuseWithBody for unrecovered Subversion repository");
+  };
+  assert_eq!(
+    (status, fields, decided.proven),
+    (Status::SERVICE_UNAVAILABLE, expected_fields, true)
+  );
+  assert_eq!(
+    String::from_utf8(body).unwrap(),
+    format!("{expected_reason}\n")
+  );
+}
+
+/// A-945: Do: ask an unrecovered Subversion repository (`bare`) for `OPTIONS`, `GET`, `HEAD`, and
+/// `POST` (with `Expect: 100-continue`), plus unauthenticated (`401`), unauthorized (`403`), and
+/// missing repository (`404`) requests.
+/// Expect: authorized requests return immediate `Answer::RefuseWithBody` (`503`,
+/// `Content-Type: text/plain; charset=utf-8`, `Cache-Control: no-cache`, `"{reason}\n"`; the edge
+/// derives `HEAD` wire-body omission from `Request.head_only`), while `401`/`403`/`404` stay
+/// bodyless `Answer::Refuse` strictly ahead of `503`.
+#[test]
+fn an_unrecovered_svn_repository_returns_503_with_typed_refusal_body() {
+  let reason = crate::vcs_store::ReplayRefused::SvnReference.diagnostic();
+  let repo: &'static Repo = Box::leak(Box::new(Repo::build()));
+  let mut site = SvnSite::new(
+    REALM.to_owned(),
+    ROOM,
+    Tokens,
+    UnrecoveredHeld { reason },
+    Stores { repo },
+  );
+  let owner = basic("alice", OWNER_TOKEN);
+  let stranger = basic("bob", STRANGER_TOKEN);
+
+  let options_repo = request("OPTIONS", "/bare/trunk", &[owner.as_str()]);
+  assert_svn_unrecovered(ready(site.answer(&head(&options_repo))), reason);
+
+  let get_file = request("GET", "/bare/trunk/a.txt", &[owner.as_str()]);
+  assert_svn_unrecovered(ready(site.answer(&head(&get_file))), reason);
+
+  let head_file = request("HEAD", "/bare/trunk/a.txt", &[owner.as_str()]);
+  assert_svn_unrecovered(ready(site.answer(&head(&head_file))), reason);
+
+  let post_me = request(
+    "POST",
+    "/bare/!svn/me",
+    &[owner.as_str(), "Content-Length: 4", "Expect: 100-continue"],
+  );
+  assert_svn_unrecovered(ready(site.answer(&head(&post_me))), reason);
+
+  let mut bare_status = |bytes: &[u8]| match ready(site.answer(&head(bytes))).answer {
+    Answer::Refuse { status, .. } => status,
+    _ => panic!("expected bodyless refusal, got unexpected answer variant"),
+  };
+  let anon = request("GET", "/bare/trunk/a.txt", &[]);
+  let forbidden = request("GET", "/bare/trunk/a.txt", &[stranger.as_str()]);
+  let missing = request("GET", "/missing/trunk/a.txt", &[owner.as_str()]);
+  assert_eq!(
+    (
+      bare_status(&anon),
+      bare_status(&forbidden),
+      bare_status(&missing),
+    ),
+    (Status::UNAUTHORIZED, Status::FORBIDDEN, Status::NOT_FOUND)
+  );
 }

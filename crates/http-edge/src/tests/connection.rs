@@ -999,3 +999,904 @@ fn an_at_head_route_writes_an_interim_run_while_its_body_is_read() {
   assert_eq!(whole.matches("HTTP/1.1 200 OK").count(), 1, "{whole:?}");
   assert!(whole.ends_with("5\r\n0005\u{1}\r\n0\r\n\r\n"), "{whole:?}");
 }
+
+/// A-945: Do: send a `POST` with `Expect: 100-continue` and `Content-Length: 4`, deciding it with
+/// `Decision::RefuseWithBody` (`503`, plain-text diagnostic body) before any body arrives.
+/// Expect: `503 Service Unavailable` with `Content-Length`, `Connection: close`, and the body sent
+/// immediately — zero `100 Continue`, zero body read, and a staged close.
+#[test]
+fn a_refusal_with_body_on_expect_continue_post_answers_before_100_continue() {
+  let body = b"repository recovery failed: Unlanded\n";
+  let request = post(&["Content-Length: 4", "Expect: 100-continue"], b"");
+  let refuse = |_: &Head<'_>| Decision::RefuseWithBody {
+    status: Status::SERVICE_UNAVAILABLE,
+    fields: fields(&[("Content-Type", "text/plain; charset=utf-8")]),
+    body: body.to_vec(),
+  };
+  let mut connection = Connection::clear(ROOM);
+  let seen = drive(
+    &mut connection,
+    &[&request],
+    &Script {
+      decision: &refuse,
+      reply: &[],
+    },
+  );
+  let expected = format!(
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    body.len(),
+    String::from_utf8_lossy(body),
+  );
+  assert_eq!(String::from_utf8(seen.written).unwrap(), expected);
+  assert_eq!(
+    (seen.staged, seen.drained, seen.bodies.len()),
+    (true, true, 0)
+  );
+  assert_eq!(
+    connection.ended(),
+    Some(Ended::Refused(Status::SERVICE_UNAVAILABLE))
+  );
+}
+
+/// A-945: Do: send pipelined `HEAD` followed by `GET` on one HTTP/1.1 connection, both decided with
+/// `Decision::RefuseWithBody` (which carries no `head_only` flag; wire-body omission is derived
+/// automatically from `Request.head_only`).
+/// Expect: `HEAD` answers `503` with `Content-Length: body.len()`, zero body bytes on wire, and
+/// keeps the connection alive so the pipelined `GET` receives `503` with the full body.
+#[test]
+fn a_refusal_with_body_on_head_omits_wire_body_and_keeps_connection() {
+  let body = b"repository recovery failed: Unlanded\n";
+  let head_req = b"HEAD /r.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: h\r\n\r\n";
+  let both = [&head_req[..], GET].concat();
+  let refuse = |_: &Head<'_>| Decision::RefuseWithBody {
+    status: Status::SERVICE_UNAVAILABLE,
+    fields: fields(&[("Content-Type", "text/plain; charset=utf-8")]),
+    body: body.to_vec(),
+  };
+  let mut connection = Connection::clear(ROOM);
+  let seen = drive(
+    &mut connection,
+    &[&both],
+    &Script {
+      decision: &refuse,
+      reply: &[],
+    },
+  );
+  let head_reply = format!(
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+    body.len(),
+  );
+  let expected = format!("{head_reply}{head_reply}{}", String::from_utf8_lossy(body));
+  assert_eq!(String::from_utf8(seen.written).unwrap(), expected);
+  assert_eq!((seen.decided, seen.staged, seen.closed), (2, false, true));
+  assert_eq!(connection.ended(), Some(Ended::Peer));
+}
+
+/// A-945: Do: send an HTTP/1.0 `GET` decided with `Decision::RefuseWithBody` (`503`, diagnostic body).
+/// Expect: `Content-Length`, `Connection: close`, and the full body written, followed by a clean
+/// staged close (`Ended::Refused(503)`).
+#[test]
+fn a_refusal_with_body_on_http_1_0_get_sends_body_and_closes() {
+  let body = b"repository recovery failed: Unlanded\n";
+  let request = b"GET /r.git/info/refs?service=git-upload-pack HTTP/1.0\r\nHost: h\r\n\r\n";
+  let refuse = |_: &Head<'_>| Decision::RefuseWithBody {
+    status: Status::SERVICE_UNAVAILABLE,
+    fields: fields(&[("Content-Type", "text/plain; charset=utf-8")]),
+    body: body.to_vec(),
+  };
+  let mut connection = Connection::clear(ROOM);
+  let seen = drive(
+    &mut connection,
+    &[request],
+    &Script {
+      decision: &refuse,
+      reply: &[],
+    },
+  );
+  let expected = format!(
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    body.len(),
+    String::from_utf8_lossy(body),
+  );
+  assert_eq!(String::from_utf8(seen.written).unwrap(), expected);
+  assert_eq!((seen.decided, seen.staged, seen.drained), (1, true, true));
+  assert_eq!(
+    connection.ended(),
+    Some(Ended::Refused(Status::SERVICE_UNAVAILABLE))
+  );
+}
+
+/// Shape: the exact wire response emitted when an invalid refusal falls back to `500` staged close.
+const STAGED_500: &str =
+  "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Asserts that a bodyless refusal with `status` writes `expected` and keeps the connection alive.
+fn assert_kept_bodyless_refusal(status: Status, expected: &str) {
+  let refuse = |_: &Head<'_>| Decision::RefuseWithBody {
+    status,
+    fields: Fields::new(),
+    body: Vec::new(),
+  };
+  let mut connection = Connection::clear(ROOM);
+  let seen = drive(
+    &mut connection,
+    &[GET],
+    &Script {
+      decision: &refuse,
+      reply: &[],
+    },
+  );
+  assert_eq!(
+    String::from_utf8(seen.written).unwrap(),
+    expected,
+    "status {status:?}"
+  );
+  assert_eq!(
+    (seen.staged, seen.closed, connection.ended()),
+    (false, true, Some(Ended::Peer)),
+    "status {status:?}"
+  );
+}
+
+/// Asserts that deciding `request` with `decision` on a connection with `room` falls back cleanly
+/// to `500 Internal Server Error` staged close without serving a second pipelined request.
+fn assert_refusal_500_staged(
+  request: &[u8],
+  room: u64,
+  decision: &dyn Fn(&Head<'_>) -> Decision,
+  label: &str,
+) {
+  let mut connection = Connection::clear(room);
+  let seen = drive(
+    &mut connection,
+    &[request],
+    &Script {
+      decision,
+      reply: &[b"SECOND_RESPONSE_BODY"],
+    },
+  );
+  assert_eq!(
+    String::from_utf8(seen.written).unwrap(),
+    STAGED_500,
+    "{label}"
+  );
+  assert_eq!(
+    (seen.decided, seen.staged, seen.drained, connection.ended()),
+    (
+      1,
+      true,
+      true,
+      Some(Ended::Refused(Status::INTERNAL_SERVER_ERROR)),
+    ),
+    "{label}"
+  );
+}
+
+/// Asserts that `1xx` (`Status::CONTINUE`) refusals (empty and non-empty) fall back to `500`
+/// staged close on both pipelined `GET+GET` (never serving the second request) and `POST` with
+/// `Expect: 100-continue`.
+fn assert_1xx_refusal_falls_back_to_500() {
+  let pipelined = b"GET /first HTTP/1.1\r\nHost: h\r\n\r\nGET /second HTTP/1.1\r\nHost: h\r\n\r\n";
+  let expect_post = post(&["Content-Length: 4", "Expect: 100-continue"], b"");
+  for body in [b"".as_slice(), b"refusal".as_slice()] {
+    let decide = |head: &Head<'_>| {
+      if matches!(
+        head.target,
+        slates_http::head::Target::Path {
+          path: b"/second",
+          ..
+        }
+      ) {
+        serve(head)
+      } else {
+        Decision::RefuseWithBody {
+          status: Status::CONTINUE,
+          fields: Fields::new(),
+          body: body.to_vec(),
+        }
+      }
+    };
+    assert_refusal_500_staged(
+      pipelined,
+      ROOM,
+      &decide,
+      &format!("1xx pipelined body_len={}", body.len()),
+    );
+    assert_refusal_500_staged(
+      &expect_post,
+      ROOM,
+      &decide,
+      &format!("1xx POST Expect body_len={}", body.len()),
+    );
+  }
+}
+
+/// Asserts that refusal bodies exceeding the connection's `room` fall back to `500` staged close
+/// while bodies equal to `room` succeed normally.
+fn assert_refusal_body_respects_room() {
+  let room = 512_u64;
+  let room_usize = usize::try_from(room).unwrap();
+  let too_large = |_: &Head<'_>| Decision::RefuseWithBody {
+    status: Status::SERVICE_UNAVAILABLE,
+    fields: Fields::new(),
+    body: vec![b'x'; room_usize + 1],
+  };
+  assert_refusal_500_staged(GET, room, &too_large, "body.len() > room");
+
+  let exact_fit = |_: &Head<'_>| Decision::RefuseWithBody {
+    status: Status::SERVICE_UNAVAILABLE,
+    fields: Fields::new(),
+    body: vec![b'x'; room_usize],
+  };
+  let mut connection = Connection::clear(room);
+  let seen = drive(
+    &mut connection,
+    &[GET],
+    &Script {
+      decision: &exact_fit,
+      reply: &[],
+    },
+  );
+  let expected_body = "x".repeat(room_usize);
+  assert_eq!(
+    String::from_utf8(seen.written).unwrap(),
+    format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {room}\r\n\r\n{expected_body}")
+  );
+  assert_eq!(
+    (seen.staged, seen.closed, connection.ended()),
+    (false, true, Some(Ended::Peer))
+  );
+}
+
+/// A-945 (RFC 9110 §6.4.1, §8.6, §15.3.6; RFC 9112 §4): Do: send valid bodyless `204`, `304`, and
+/// `205` refusals, then send invalid refusals (`100 Continue` empty and non-empty on pipelined
+/// `GET+GET` and `POST` `Expect: 100-continue`, non-empty `204`/`205`/`304`, out-of-range status
+/// codes `42`/`199`/`600`/`1000`, CRLF/control-byte reasons, and `body.len() > room`).
+/// Expect: bodyless `204` and `304` omit `Content-Length` and wire body and keep alive; bodyless
+/// `205` emits `Content-Length: 0` with no wire body and keeps alive; every invalid refusal falls
+/// back cleanly to `500 Internal Server Error` staged close without writing partial bytes or
+/// serving a pipelined second request.
+#[test]
+fn a_refusal_with_body_omits_forbidden_content_length_and_wire_body() {
+  let not_modified = Status {
+    code: 304,
+    reason: "Not Modified",
+  };
+  for (status, expected) in [
+    (Status::NO_CONTENT, "HTTP/1.1 204 No Content\r\n\r\n"),
+    (not_modified, "HTTP/1.1 304 Not Modified\r\n\r\n"),
+    (
+      RESET_CONTENT,
+      "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",
+    ),
+  ] {
+    assert_kept_bodyless_refusal(status, expected);
+  }
+  assert_1xx_refusal_falls_back_to_500();
+  let invalid_statuses = [
+    (Status::NO_CONTENT, b"non-empty".as_slice()),
+    (RESET_CONTENT, b"must not appear on wire".as_slice()),
+    (not_modified, b"bogus cl".as_slice()),
+    (
+      Status {
+        code: 42,
+        reason: "Weird",
+      },
+      b"x".as_slice(),
+    ),
+    (
+      Status {
+        code: 199,
+        reason: "Interim",
+      },
+      b"".as_slice(),
+    ),
+    (
+      Status {
+        code: 600,
+        reason: "Over",
+      },
+      b"x".as_slice(),
+    ),
+    (
+      Status {
+        code: 1000,
+        reason: "Huge",
+      },
+      b"x".as_slice(),
+    ),
+    (
+      Status {
+        code: 503,
+        reason: "Bad\r\nX-Split: 1",
+      },
+      b"x".as_slice(),
+    ),
+    (
+      Status {
+        code: 503,
+        reason: "Null\0Byte",
+      },
+      b"x".as_slice(),
+    ),
+    (
+      Status {
+        code: 503,
+        reason: "Del\x7fChar",
+      },
+      b"x".as_slice(),
+    ),
+  ];
+  for (status, body) in invalid_statuses {
+    let refuse = |_: &Head<'_>| Decision::RefuseWithBody {
+      status,
+      fields: Fields::new(),
+      body: body.to_vec(),
+    };
+    assert_refusal_500_staged(GET, ROOM, &refuse, &format!("invalid {status:?}"));
+  }
+  assert_refusal_body_respects_room();
+}
+
+/// A-945 (RFC 9110 §9.3.2; RFC 9112 §6.3 item 1): Do: pipeline `HEAD /first` and `GET /second` on
+/// one HTTP/1.1 connection where the site decides both with `Decision::RefuseWithBody` (`HEAD`
+/// carrying a 42-byte forged HTTP response as its body, `GET` carrying `"real-second\n"`), and
+/// also serve a `HEAD` with `Decision::Serve { head_only: false, .. }`.
+/// Expect: `Connection` derives `HEAD` omission strictly from `Request.head_only` — `HEAD /first`
+/// emits `Content-Length: 42` with zero wire body bytes and `GET /second` receives `404` +
+/// `"real-second\n"` cleanly on the kept connection, and the served `HEAD` omits its body and
+/// last chunk.
+#[test]
+fn a_head_refusal_omits_wire_body_even_when_caller_passes_head_only_false() {
+  let pipelined = b"HEAD /first HTTP/1.1\r\nHost: h\r\n\r\nGET /second HTTP/1.1\r\nHost: h\r\n\r\n";
+  let forged = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nPWN!";
+  let decide = |head: &Head<'_>| {
+    if head.method == b"HEAD" {
+      Decision::RefuseWithBody {
+        status: Status::SERVICE_UNAVAILABLE,
+        fields: fields(&[("Content-Type", "text/plain")]),
+        body: forged.to_vec(),
+      }
+    } else {
+      Decision::RefuseWithBody {
+        status: Status::NOT_FOUND,
+        fields: fields(&[("Content-Type", "text/plain")]),
+        body: b"real-second\n".to_vec(),
+      }
+    }
+  };
+  let mut connection = Connection::clear(ROOM);
+  let seen = drive(
+    &mut connection,
+    &[pipelined],
+    &Script {
+      decision: &decide,
+      reply: &[],
+    },
+  );
+  let expected = format!(
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n\
+     HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\nreal-second\n",
+    forged.len()
+  );
+  assert_eq!(String::from_utf8(seen.written).unwrap(), expected);
+  assert_eq!((seen.decided, seen.staged, seen.closed), (2, false, true));
+  assert_eq!(connection.ended(), Some(Ended::Peer));
+
+  let head_req = b"HEAD /r.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: h\r\n\r\n";
+  let serve_unchecked = |_: &Head<'_>| Decision::Serve {
+    fields: fields(&[(
+      "Content-Type",
+      "application/x-git-upload-pack-advertisement",
+    )]),
+    head_only: false,
+    status: StatusMode::Streamed,
+  };
+  let mut served_conn = Connection::clear(ROOM);
+  let served_seen = drive(
+    &mut served_conn,
+    &[head_req],
+    &Script {
+      decision: &serve_unchecked,
+      reply: &RUNS,
+    },
+  );
+  assert_eq!(
+    String::from_utf8(served_seen.written).unwrap(),
+    served_head("")
+  );
+}
+
+/// A-945 (RFC 9112 §6.1, §6.3, §9.6, §11.1): Do: decide HTTP/1.1 `GET` requests with
+/// `Decision::RefuseWithBody` carrying invalid field bytes/names or duplicate framing/connection
+/// headers (`Content-Length`, `Transfer-Encoding`, `Connection`) alongside a non-empty body.
+/// Expect: every case falls back cleanly to a `500 Internal Server Error` staged close without
+/// leaking any bytes of the refusal head or body.
+#[test]
+fn a_refusal_with_body_rejects_bad_or_framing_fields_with_500_without_leaking() {
+  let expected =
+    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  let bad_cases = [
+    ("Content-Type", "text/plain\r\nX-Split: 1"),
+    ("Bad Name", "value"),
+    ("Content-Length", "99"),
+    ("Transfer-Encoding", "chunked"),
+    ("Connection", "keep-alive"),
+  ];
+  for (name, value) in bad_cases {
+    let refuse = |_: &Head<'_>| Decision::RefuseWithBody {
+      status: Status::SERVICE_UNAVAILABLE,
+      fields: fields(&[(name, value)]),
+      body: b"should never leak\n".to_vec(),
+    };
+    let mut connection = Connection::clear(ROOM);
+    let seen = drive(
+      &mut connection,
+      &[GET],
+      &Script {
+        decision: &refuse,
+        reply: &[],
+      },
+    );
+    assert_eq!(
+      String::from_utf8(seen.written).unwrap(),
+      expected,
+      "field {name}: {value:?}"
+    );
+    assert_eq!(
+      (seen.staged, seen.drained, connection.ended()),
+      (
+        true,
+        true,
+        Some(Ended::Refused(Status::INTERNAL_SERVER_ERROR))
+      ),
+      "field {name}: {value:?}"
+    );
+  }
+}
+
+/// A-945 (RFC 9112 §6.3): Do: send pipelined `GET /first` + `GET /second` (and `POST` with
+/// `Expect: 100-continue`) where `/first` is decided with `Decision::Serve { head_only: true, .. }`
+/// across `StatusMode::Streamed` and `StatusMode::AtHead`.
+/// Expect: `Connection::serve` rejects `head_only && !request.head_only` with `500 Internal Server
+/// Error` staged close before writing any `100 Continue` or chunked head bytes and without
+/// deciding or serving `/second`.
+#[test]
+fn a_serve_with_head_only_true_on_non_head_request_falls_back_to_500_staged_close() {
+  let pipelined = b"GET /first HTTP/1.1\r\nHost: h\r\n\r\nGET /second HTTP/1.1\r\nHost: h\r\n\r\n";
+  let expect_post = post(&["Content-Length: 4", "Expect: 100-continue"], b"");
+  for mode in [StatusMode::Streamed, StatusMode::AtHead] {
+    let decide = |head: &Head<'_>| {
+      if matches!(
+        head.target,
+        slates_http::head::Target::Path {
+          path: b"/second",
+          ..
+        }
+      ) {
+        serve(head)
+      } else {
+        Decision::Serve {
+          fields: fields(&[("Content-Type", "text/plain")]),
+          head_only: true,
+          status: mode,
+        }
+      }
+    };
+    assert_refusal_500_staged(
+      pipelined,
+      ROOM,
+      &decide,
+      &format!("non-HEAD Serve(head_only: true) pipelined {mode:?}"),
+    );
+    assert_refusal_500_staged(
+      &expect_post,
+      ROOM,
+      &decide,
+      &format!("non-HEAD Serve(head_only: true) POST Expect {mode:?}"),
+    );
+  }
+}
+
+/// A-945 (RFC 9112 §6.1, §6.3, §9.6): Do: supply edge-owned framing/connection headers
+/// (`Content-Length`, `Transfer-Encoding`, `Connection`, mixed case) in both `Decision::Serve`
+/// (across `StatusMode::Streamed` and `StatusMode::AtHead`) and `Connection::reply_fields`.
+/// Expect: every case falls back cleanly to `500 Internal Server Error` staged close without
+/// emitting a `200 OK` head or duplicate framing headers.
+#[test]
+fn a_served_reply_rejects_edge_owned_framing_fields_with_500_staged_close() {
+  let pipelined = b"GET /first HTTP/1.1\r\nHost: h\r\n\r\nGET /second HTTP/1.1\r\nHost: h\r\n\r\n";
+  let owned_cases = [
+    ("Content-Length", "3"),
+    ("cOnTeNt-LeNgTh", "0"),
+    ("Transfer-Encoding", "chunked"),
+    ("tRaNsFeR-eNcOdInG", "gzip"),
+    ("Connection", "keep-alive"),
+    ("cOnNeCtIoN", "close"),
+  ];
+  for (name, value) in owned_cases {
+    for mode in [StatusMode::Streamed, StatusMode::AtHead] {
+      let decide = |_: &Head<'_>| Decision::Serve {
+        fields: fields(&[(name, value)]),
+        head_only: false,
+        status: mode,
+      };
+      assert_refusal_500_staged(
+        pipelined,
+        ROOM,
+        &decide,
+        &format!("Decision::Serve {mode:?} {name}: {value}"),
+      );
+    }
+    assert_eq!(
+      served_with_late_fields(fields(&[(name, value)]), false),
+      STAGED_500,
+      "Connection::reply_fields {name}: {value}"
+    );
+  }
+}
+
+/// Failure injection point for [`drive_at_head_failure`].
+#[derive(Clone, Copy)]
+enum AtHeadFail {
+  /// Rely on framing or gzip decoding failure without calling [`Connection::fail`].
+  None,
+  /// Call [`Connection::fail`] with this status right after taking a body run.
+  OnBody(Status),
+  /// Call [`Connection::fail`] with this status right after [`Next::BodyEnd`].
+  OnBodyEnd(Status),
+}
+
+/// Applies one non-terminal `StatusMode::AtHead` step, returning `true` when the loop should stop.
+fn step_at_head_failure(
+  connection: &mut Connection,
+  request: &mut Option<&[u8]>,
+  fail: AtHeadFail,
+  seen: &mut Seen,
+) -> bool {
+  match connection.next_step() {
+    Next::Write => seen.written.extend(taken(connection)),
+    Next::Read => match request.take() {
+      Some(bytes) => connection.receive(bytes),
+      None => connection.peer_closed(),
+    },
+    Next::Decide => connection.decide(Decision::Serve {
+      fields: fields(&[("Content-Type", "application/x-git-receive-pack-result")]),
+      head_only: false,
+      status: StatusMode::AtHead,
+    }),
+    Next::Body(_) => {
+      connection.body_taken();
+      if let AtHeadFail::OnBody(status) = fail {
+        connection.fail(status);
+      }
+    }
+    Next::BodyEnd => {
+      if let AtHeadFail::OnBodyEnd(status) = fail {
+        connection.fail(status);
+      }
+    }
+    Next::Reply => connection.reply_end(),
+    Next::CloseWrite => seen.staged = true,
+    Next::Drain => {
+      seen.drained = true;
+      return true;
+    }
+    Next::Close => {
+      seen.closed = true;
+      return true;
+    }
+  }
+  false
+}
+
+/// Drives a `StatusMode::AtHead` request with `fail` injection and returns the wire output, seen
+/// flags, and terminal reason.
+fn drive_at_head_failure(request: &[u8], fail: AtHeadFail) -> (String, Seen, Option<Ended>) {
+  let mut connection = Connection::clear(ROOM);
+  let mut pending = Some(request);
+  let mut seen = Seen::default();
+  while !step_at_head_failure(&mut connection, &mut pending, fail, &mut seen) {}
+  let wire = String::from_utf8_lossy(&seen.written).into_owned();
+  (wire, seen, connection.ended())
+}
+
+/// A-945 (RFC 9112 §6.1, §6.3; A-722): Do: fail a `StatusMode::AtHead` request after its `200 OK`
+/// response head has already been written across all mid-body failure paths (broken chunked body,
+/// HTTP/1.1 `Connection::fail(400)` in `State::Body`, HTTP/1.0 `Connection::fail(400)` in
+/// `State::Body`, corrupt gzip in `State::Body`, truncated gzip at `body_end`, valid gzip
+/// `Connection::fail(400)` in `State::Body`, and `Connection::fail(500)` at `Next::BodyEnd`).
+/// Expect: exact wire output equals the already-started `200 OK` head alone (no second HTTP
+/// response head injected into the body), `staged == false`, `closed == true`, and
+/// `ended == Some(Ended::Aborted)`.
+#[test]
+fn an_at_head_mid_body_failure_aborts_without_injecting_second_response_head() {
+  let h11_head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\nTransfer-Encoding: chunked\r\n\r\n";
+  let h10_head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\nConnection: close\r\n\r\n";
+  let valid_gz = gzipped(b"abcd");
+  let valid_gz_req = post(
+    &[
+      "Content-Encoding: gzip",
+      &format!("Content-Length: {}", valid_gz.len()),
+    ],
+    &valid_gz,
+  );
+  let cases: [(&str, &[u8], AtHeadFail, &str); 7] = [
+    (
+      "http11_broken_chunked_body",
+      b"POST /r.git/git-receive-pack HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\n",
+      AtHeadFail::None,
+      h11_head,
+    ),
+    (
+      "http11_service_fail_in_body",
+      b"POST /r.git/git-receive-pack HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcd",
+      AtHeadFail::OnBody(Status::BAD_REQUEST),
+      h11_head,
+    ),
+    (
+      "http10_service_fail_in_body",
+      b"POST /r.git/git-receive-pack HTTP/1.0\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcd",
+      AtHeadFail::OnBody(Status::BAD_REQUEST),
+      h10_head,
+    ),
+    (
+      "http11_corrupt_gzip_in_body",
+      b"POST /r.git/git-receive-pack HTTP/1.1\r\nHost: h\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nnotz",
+      AtHeadFail::None,
+      h11_head,
+    ),
+    (
+      "http11_truncated_gzip_at_body_end",
+      b"POST /r.git/git-receive-pack HTTP/1.1\r\nHost: h\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n\x1f\x8b",
+      AtHeadFail::None,
+      h11_head,
+    ),
+    (
+      "http11_gzip_service_fail_in_body",
+      &valid_gz_req,
+      AtHeadFail::OnBody(Status::BAD_REQUEST),
+      h11_head,
+    ),
+    (
+      "http11_service_fail_at_body_end",
+      b"POST /r.git/git-receive-pack HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcd",
+      AtHeadFail::OnBodyEnd(Status::INTERNAL_SERVER_ERROR),
+      h11_head,
+    ),
+  ];
+  for (label, request, fail, expected_head) in cases {
+    let (wire, seen, ended) = drive_at_head_failure(request, fail);
+    assert_eq!(wire, expected_head, "{label}");
+    assert_eq!(
+      (seen.staged, seen.drained, seen.closed, ended),
+      (false, false, true, Some(Ended::Aborted)),
+      "{label}"
+    );
+  }
+}
+
+/// A-945 (RFC 9110 §6.4.1, §8.6, §15.3.6; RFC 9112 §4): Do: call `Connection::fail` before a
+/// reply starts with invalid statuses (`100 Continue`, out-of-range `600`, CRLF in `reason`) and
+/// valid bodyless statuses (`204 No Content`, `304 Not Modified`, `205 Reset Content`).
+/// Expect: invalid statuses fall back cleanly to `500 Internal Server Error` staged close; `204`
+/// and `304` omit `Content-Length`; `205` emits `Content-Length: 0`.
+#[test]
+fn connection_fail_validates_status_and_bodyless_framing() {
+  let not_modified = Status {
+    code: 304,
+    reason: "Not Modified",
+  };
+  let cases = [
+    (Status::CONTINUE, STAGED_500, Status::INTERNAL_SERVER_ERROR),
+    (
+      Status {
+        code: 600,
+        reason: "Over",
+      },
+      STAGED_500,
+      Status::INTERNAL_SERVER_ERROR,
+    ),
+    (
+      Status {
+        code: 503,
+        reason: "Bad\r\nX-Injected: 1",
+      },
+      STAGED_500,
+      Status::INTERNAL_SERVER_ERROR,
+    ),
+    (
+      Status::NO_CONTENT,
+      "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+      Status::NO_CONTENT,
+    ),
+    (
+      not_modified,
+      "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+      not_modified,
+    ),
+    (
+      RESET_CONTENT,
+      "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+      RESET_CONTENT,
+    ),
+  ];
+  for (status, expected_wire, expected_ended) in cases {
+    let (written, ended) = fail_after(0, status);
+    assert_eq!(
+      String::from_utf8(written).unwrap(),
+      expected_wire,
+      "status {status:?}"
+    );
+    assert_eq!(
+      ended,
+      Some(Ended::Refused(expected_ended)),
+      "status {status:?}"
+    );
+  }
+}
+
+/// What a TLS refusal driver observed on both client and server ends.
+#[derive(Debug, Default)]
+struct TlsSeen {
+  /// Plaintext bytes decrypted by the rustls client.
+  plaintext: Vec<u8>,
+  /// Whether the client received a clean TLS `close_notify` from the server.
+  peer_closed: bool,
+  /// How many request heads the server decided.
+  decided: usize,
+  /// Whether the server entered staged close (`Next::CloseWrite`).
+  staged: bool,
+  /// Whether the server entered `Next::Drain`.
+  drained: bool,
+  /// Whether the server reached `Next::Close`.
+  closed: bool,
+}
+
+/// Feeds server ciphertext `bytes` into `client`, draining decrypted plaintext and recording TLS
+/// `close_notify`.
+fn feed_tls_to_client(client: &mut ClientConnection, bytes: &[u8], seen: &mut TlsSeen) {
+  let mut rest = bytes;
+  while !rest.is_empty() {
+    client.read_tls(&mut rest).unwrap();
+    let io_state = client.process_new_packets().unwrap();
+    if io_state.peer_has_closed() {
+      seen.peer_closed = true;
+    }
+    let mut chunk = [0u8; 4096];
+    while let Ok(count @ 1..) = client.reader().read(&mut chunk) {
+      seen.plaintext.extend_from_slice(&chunk[..count]);
+    }
+  }
+}
+
+/// Flushes client TLS records into `connection`, sending `close_notify` once idle when requested.
+fn flush_client_to_connection(
+  client: &mut ClientConnection,
+  connection: &mut Connection,
+  close_when_idle: bool,
+  sent_close: &mut bool,
+) {
+  if !client.is_handshaking() && !client.wants_write() && close_when_idle && !*sent_close {
+    client.send_close_notify();
+    *sent_close = true;
+  }
+  let mut bytes = Vec::new();
+  while client.wants_write() {
+    client.write_tls(&mut bytes).unwrap();
+  }
+  if bytes.is_empty() {
+    connection.peer_closed();
+  } else {
+    connection.receive(&bytes);
+  }
+}
+
+/// Drives a `Connection::tls` + `HttpsSession` exchange for `request` using `decide`.
+fn drive_tls_refusal(
+  request: &[u8],
+  decide: &dyn Fn(&Head<'_>) -> Decision,
+  close_when_idle: bool,
+) -> (TlsSeen, Option<Ended>) {
+  let (identity, mut client) = tls_pair();
+  let session = HttpsSession::new(identity.connection().unwrap());
+  let mut connection = Connection::tls(session, ROOM);
+  client.writer().write_all(request).unwrap();
+  let (mut seen, mut sent_close) = (TlsSeen::default(), false);
+  loop {
+    match connection.next_step() {
+      Next::Write => feed_tls_to_client(&mut client, &taken(&mut connection), &mut seen),
+      Next::Read => {
+        flush_client_to_connection(
+          &mut client,
+          &mut connection,
+          close_when_idle,
+          &mut sent_close,
+        );
+      }
+      Next::Decide => {
+        let decision = decide(&connection.head().unwrap());
+        seen.decided += 1;
+        connection.decide(decision);
+      }
+      Next::CloseWrite => seen.staged = true,
+      Next::Drain => {
+        seen.drained = true;
+        return (seen, connection.ended());
+      }
+      Next::Close => {
+        seen.closed = true;
+        return (seen, connection.ended());
+      }
+      other => panic!("unexpected TLS step: {other:?}"),
+    }
+  }
+}
+
+/// A-945: Do: drive `Connection::tls` + `HttpsSession` with `Decision::RefuseWithBody` on (1) a
+/// `POST` with `Expect: 100-continue` and `Content-Length: 4` without sending body bytes, and (2)
+/// pipelined `HEAD /first` + `GET /second` keep-alive over TLS.
+/// Expect: (1) the client decrypts `503` + body immediately (no `100 Continue`) followed by a
+/// clean TLS `close_notify` and staged close; (2) the client decrypts `HEAD` headers without wire
+/// body followed by `GET` headers + body on the kept TLS connection until client `close_notify`.
+#[test]
+fn a_refusal_with_body_works_over_tls_for_expect_continue_and_pipelined_head_get() {
+  let body = b"repository recovery failed: Unlanded\n";
+  let refuse = |_: &Head<'_>| Decision::RefuseWithBody {
+    status: Status::SERVICE_UNAVAILABLE,
+    fields: fields(&[("Content-Type", "text/plain; charset=utf-8")]),
+    body: body.to_vec(),
+  };
+
+  let expect_post = post(&["Content-Length: 4", "Expect: 100-continue"], b"");
+  let (post_seen, post_ended) = drive_tls_refusal(&expect_post, &refuse, false);
+  let expected_post = format!(
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\n\
+     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+    body.len(),
+    String::from_utf8_lossy(body),
+  );
+  assert_eq!(
+    String::from_utf8(post_seen.plaintext).unwrap(),
+    expected_post
+  );
+  assert_eq!(
+    (
+      post_seen.peer_closed,
+      post_seen.decided,
+      post_seen.staged,
+      post_seen.drained,
+      post_ended,
+    ),
+    (
+      true,
+      1,
+      true,
+      true,
+      Some(Ended::Refused(Status::SERVICE_UNAVAILABLE)),
+    )
+  );
+
+  let pipelined = b"HEAD /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  let (pipe_seen, pipe_ended) = drive_tls_refusal(pipelined, &refuse, true);
+  let head_reply = format!(
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\n\
+     Content-Length: {}\r\n\r\n",
+    body.len(),
+  );
+  let expected_pipe = format!("{head_reply}{head_reply}{}", String::from_utf8_lossy(body));
+  assert_eq!(
+    String::from_utf8(pipe_seen.plaintext).unwrap(),
+    expected_pipe
+  );
+  assert_eq!(
+    (
+      pipe_seen.peer_closed,
+      pipe_seen.decided,
+      pipe_seen.staged,
+      pipe_seen.closed,
+      pipe_ended,
+    ),
+    (false, 2, false, true, Some(Ended::Peer))
+  );
+}

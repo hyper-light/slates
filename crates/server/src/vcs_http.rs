@@ -116,6 +116,22 @@ const TLS_RECORD_PLAINTEXT: usize = 1 << 14;
 /// Format: the most a TLS record's protection adds (RFC 8446 §5.2).
 const TLS_CIPHERTEXT_EXPANSION: usize = 256;
 
+/// Format: `HEAD`, whose reply carries headers and length without body bytes on wire (RFC 9110 §9.3.2).
+pub(crate) const HEAD: &[u8] = b"HEAD";
+
+/// Format: the `Content-Type` header name (RFC 9110 §8.3).
+const CONTENT_TYPE: &[u8] = b"Content-Type";
+
+/// Format: plain UTF-8 media type for typed `503` diagnostic refusal bodies (RFC 9110 §8.3).
+const TEXT_PLAIN: &[u8] = b"text/plain; charset=utf-8";
+
+/// Format: the `Cache-Control` header name (RFC 9111 §5.2).
+const CACHE_CONTROL: &[u8] = b"Cache-Control";
+
+/// Format: `no-cache` directive preventing intermediaries from caching transient `503` recovery
+/// diagnostics (RFC 9111 §5.2.2.4).
+const NO_CACHE: &[u8] = b"no-cache";
+
 /// Format: the refusal counts the edge keeps in the daemon's status report beside its own [`Counts`] (banned item 9:
 /// every connection ended other than by its client is counted by its reason).
 const SPAWN_REFUSED: &str = "vcs_http.spawn";
@@ -335,6 +351,17 @@ pub(crate) enum Answer<E> {
     /// The fields.
     fields: Fields,
   },
+  /// Refuse it immediately at the request head with `status`, `fields`, and `body`; framing,
+  /// `HEAD` wire-body omission, and validation follow
+  /// [`slates_http_edge::connection::Decision::RefuseWithBody`].
+  RefuseWithBody {
+    /// The status.
+    status: Status,
+    /// The fields.
+    fields: Fields,
+    /// The fixed-length refusal body bytes.
+    body: Vec<u8>,
+  },
   /// Decide it on runtime shard `shard`, where its repository lives: the connection moves there whole, its head
   /// undecided (the module doc).
   Move {
@@ -379,12 +406,62 @@ impl<E> Decided<E> {
         exchange: wrap(exchange),
       },
       Answer::Refuse { status, fields } => Answer::Refuse { status, fields },
+      Answer::RefuseWithBody {
+        status,
+        fields,
+        body,
+      } => Answer::RefuseWithBody {
+        status,
+        fields,
+        body,
+      },
       Answer::Move { shard } => Answer::Move { shard },
     };
     Decided {
       answer,
       proven: self.proven,
     }
+  }
+}
+
+/// Returns `Cache-Control: no-cache` for sites without `http-backend`'s full cache header set.
+pub(crate) fn no_cache_field() -> Fields {
+  vec![(CACHE_CONTROL.to_vec(), NO_CACHE.to_vec())]
+}
+
+/// Builds a proven immediate `503 Service Unavailable` refusal carrying `reason` as a
+/// newline-terminated UTF-8 `text/plain; charset=utf-8` body (sent in place of `100 Continue` and
+/// without reading any request body), with `Content-Type` ahead of `cache_fields`.
+pub(crate) fn unavailable_body<E>(reason: &'static str, cache_fields: Fields) -> Decided<E> {
+  let mut fields = Vec::with_capacity(cache_fields.len().saturating_add(1));
+  fields.push((CONTENT_TYPE.to_vec(), TEXT_PLAIN.to_vec()));
+  fields.extend(cache_fields);
+  let mut body = Vec::with_capacity(reason.len().saturating_add(1));
+  body.extend_from_slice(reason.as_bytes());
+  body.push(b'\n');
+  Decided {
+    answer: Answer::RefuseWithBody {
+      status: Status::SERVICE_UNAVAILABLE,
+      fields,
+      body,
+    },
+    proven: true,
+  }
+}
+
+/// Builds the proven `503 Service Unavailable` refusal when a repository's store is absent on this
+/// shard: returns a typed `text/plain; charset=utf-8` diagnostic body with `Cache-Control: no-cache`
+/// when `unrecovered` names a recovery failure, or a bodyless `503` otherwise.
+pub(crate) fn store_unavailable<E>(unrecovered: Option<&'static str>) -> Decided<E> {
+  match unrecovered {
+    Some(reason) => unavailable_body(reason, no_cache_field()),
+    None => Decided {
+      answer: Answer::Refuse {
+        status: Status::SERVICE_UNAVAILABLE,
+        fields: Fields::new(),
+      },
+      proven: true,
+    },
   }
 }
 
@@ -1382,15 +1459,21 @@ impl<S: Site> Parts<S> {
     let now = now_ns();
     // The head is whole: its wait completed.
     let _ = self.learning(|tracker, waits| tracker.end(now, waits));
-    let decided = match connection.head() {
-      Some(head) => self.site.decide(&head, self.secure).await,
-      None => Decided {
-        answer: Answer::Refuse {
-          status: Status::INTERNAL_SERVER_ERROR,
-          fields: Fields::new(),
+    let (decided, is_head) = match connection.head() {
+      Some(head) => {
+        let is_head = head.method == HEAD;
+        (self.site.decide(&head, self.secure).await, is_head)
+      }
+      None => (
+        Decided {
+          answer: Answer::Refuse {
+            status: Status::INTERNAL_SERVER_ERROR,
+            fields: Fields::new(),
+          },
+          proven: false,
         },
-        proven: false,
-      },
+        false,
+      ),
     };
     if decided.proven {
       let _ = self.learning(|tracker, waits| tracker.prove(waits));
@@ -1405,7 +1488,7 @@ impl<S: Site> Parts<S> {
       } => {
         self.service = Some(Started {
           exchange,
-          head_only,
+          head_only: head_only || is_head,
           fields_given: false,
           body_runs: 0,
           streamed: false,
@@ -1415,10 +1498,25 @@ impl<S: Site> Parts<S> {
           head_only,
           status,
         });
+        if !matches!(connection.phase(), Phase::Body | Phase::Reply) {
+          self.service = None;
+        }
       }
       Answer::Refuse { status, fields } => {
         self.service = None;
         connection.decide(Decision::Refuse { status, fields });
+      }
+      Answer::RefuseWithBody {
+        status,
+        fields,
+        body,
+      } => {
+        self.service = None;
+        connection.decide(Decision::RefuseWithBody {
+          status,
+          fields,
+          body,
+        });
       }
     }
     Flow::Go
@@ -1499,6 +1597,10 @@ impl<S: Site> Parts<S> {
     match started.exchange.reply_fields().await {
       Ok(fields) => {
         connection.reply_fields(fields);
+        if connection.phase() != Phase::Reply {
+          self.service = None;
+          return false;
+        }
         true
       }
       Err(Failed(status)) => {

@@ -326,11 +326,11 @@ fn request(method: &str, target: &str, fields: &[&str]) -> Vec<u8> {
   text.into_bytes()
 }
 
-/// A refusal's status and fields, or `None` for a served or moved request.
+/// A bodyless refusal's status and fields, or `None` for any other answer.
 fn refusal<E>(decided: &Decided<E>) -> Option<(Status, Fields)> {
   match &decided.answer {
     Answer::Refuse { status, fields } => Some((*status, fields.clone())),
-    Answer::Serve { .. } | Answer::Move { .. } => None,
+    Answer::RefuseWithBody { .. } | Answer::Serve { .. } | Answer::Move { .. } => None,
   }
 }
 
@@ -577,7 +577,7 @@ fn a_request_for_a_repository_another_shard_holds_moves_there_once_proven() {
     let refused = refusal(&decided).map(|(status, _)| status);
     let moved = match &decided.answer {
       Answer::Move { shard } => Some(*shard),
-      Answer::Serve { .. } | Answer::Refuse { .. } => None,
+      Answer::Serve { .. } | Answer::Refuse { .. } | Answer::RefuseWithBody { .. } => None,
     };
     (moved, refused, decided.proven)
   };
@@ -636,7 +636,9 @@ fn served<S: HgStores + Clone>(
       assert!(fields.is_empty() && !head_only);
       exchange
     }
-    Answer::Refuse { status, .. } => panic!("{method} {target} refused {status:?}"),
+    Answer::Refuse { status, .. } | Answer::RefuseWithBody { status, .. } => {
+      panic!("{method} {target} refused {status:?}")
+    }
     Answer::Move { shard } => panic!("{method} {target} moved to shard {shard}"),
   }
 }
@@ -1308,4 +1310,107 @@ fn stock_hgweb_view_commands_stay_503_while_unknown_and_empty_cmd_return_400() {
     })
     .unzip();
   assert_eq!(judged, expected);
+}
+
+/// Repositories stand-in whose unheld `bare` Mercurial repository failed recovery with `reason`.
+struct UnrecoveredHeld {
+  inner: Held,
+  reason: &'static str,
+}
+
+impl Repositories for UnrecoveredHeld {
+  fn locate(&self, name: &str) -> Located {
+    self.inner.locate(name)
+  }
+
+  fn find(&self, name: &str) -> Option<RepositoryRecord> {
+    self.inner.find(name)
+  }
+
+  fn unrecovered(&self, id: RepositoryId) -> Option<&'static str> {
+    (id == BARE).then_some(self.reason)
+  }
+}
+
+/// Asserts that `decided` is a proven `503 Service Unavailable` `Answer::RefuseWithBody` with
+/// `text/plain; charset=utf-8`, `Cache-Control: no-cache`, and `"{reason}\n"`.
+fn assert_hg_unrecovered<E>(decided: Decided<E>, expected_reason: &str) {
+  let expected_fields = vec![
+    (
+      b"Content-Type".to_vec(),
+      b"text/plain; charset=utf-8".to_vec(),
+    ),
+    (b"Cache-Control".to_vec(), b"no-cache".to_vec()),
+  ];
+  let Answer::RefuseWithBody {
+    status,
+    fields,
+    body,
+  } = decided.answer
+  else {
+    panic!("expected immediate Answer::RefuseWithBody for unrecovered Mercurial repository");
+  };
+  assert_eq!(
+    (status, fields, decided.proven),
+    (Status::SERVICE_UNAVAILABLE, expected_fields, true)
+  );
+  assert_eq!(
+    String::from_utf8(body).unwrap(),
+    format!("{expected_reason}\n")
+  );
+}
+
+/// A-945: Do: ask an unrecovered Mercurial repository (`bare`) for `GET /bare?cmd=heads` and
+/// `POST /bare?cmd=unbundle` (with `Expect: 100-continue`), plus unauthenticated (`401`),
+/// unauthorized (`403`), and disallowed wire methods (`HEAD /bare?cmd=capabilities` and
+/// `DELETE /bare?cmd=heads`, per A-650's `WIRE_METHODS = "GET, POST"`).
+/// Expect: authorized `GET`/`POST` wire requests return immediate `Answer::RefuseWithBody` (`503`,
+/// `Content-Type: text/plain; charset=utf-8`, `Cache-Control: no-cache`, `"{reason}\n"`), while
+/// `401`/`403`/`405` (including `HEAD` with `Allow: GET, POST`) stay bodyless `Answer::Refuse`
+/// strictly ahead of `503`.
+#[test]
+fn an_unrecovered_hg_repository_returns_503_with_typed_refusal_body() {
+  let reason = crate::vcs_store::ReplayRefused::Unlanded.diagnostic();
+  let mut site = HgSite::new(
+    REALM.to_owned(),
+    ROOM,
+    Tokens,
+    UnrecoveredHeld {
+      inner: Held { rules: Vec::new() },
+      reason,
+    },
+    OneStore,
+  );
+
+  let get_heads = request("GET", "/bare?cmd=heads", &[OWNER_BEARER]);
+  assert_hg_unrecovered(ready(site.answer(&head(&get_heads))), reason);
+
+  let post_unbundle = request(
+    "POST",
+    "/bare?cmd=unbundle",
+    &[OWNER_BEARER, "Content-Length: 4", "Expect: 100-continue"],
+  );
+  assert_hg_unrecovered(ready(site.answer(&head(&post_unbundle))), reason);
+
+  let anon = request("GET", "/bare?cmd=heads", &[]);
+  let stranger = request("GET", "/bare?cmd=heads", &[STRANGER_BEARER]);
+  let head_caps = request("HEAD", "/bare?cmd=capabilities", &[OWNER_BEARER]);
+  let bad_method = request("DELETE", "/bare?cmd=heads", &[OWNER_BEARER]);
+  assert_eq!(
+    (
+      refusal(&ready(site.answer(&head(&anon)))).map(|(s, _)| s),
+      refusal(&ready(site.answer(&head(&stranger)))).map(|(s, _)| s),
+      refusal(&ready(site.answer(&head(&head_caps)))),
+      refusal(&ready(site.answer(&head(&bad_method)))).map(|(s, _)| s),
+    ),
+    (
+      Some(Status::UNAUTHORIZED),
+      Some(Status::FORBIDDEN),
+      Some((
+        Status::METHOD_NOT_ALLOWED,
+        vec![(b"Allow".to_vec(), b"GET, POST".to_vec())],
+      )),
+      Some(Status::METHOD_NOT_ALLOWED),
+    )
+  );
 }

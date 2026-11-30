@@ -615,6 +615,69 @@ pub(crate) enum ReplayRefused {
   SvnReference,
 }
 
+impl ReplayRefused {
+  /// Concise typed refusal diagnostic for HTTP `503 Service Unavailable` bodies when a repository
+  /// failed recovery; covers every [`ReplayRefused`] variant exhaustively with an operator recovery
+  /// hint and without exposing internal paths, credentials, or repository contents.
+  pub(crate) fn diagnostic(&self) -> &'static str {
+    match self {
+      Self::Unlanded => {
+        "repository recovery failed: Unlanded (changeset log unreadable, or changeset missing or damaged); ask the server operator to run a reviewed recovery"
+      }
+      Self::Record(_) => {
+        "repository recovery failed: Record (malformed push record); ask the server operator to run a reviewed recovery"
+      }
+      Self::Diverged => {
+        "repository recovery failed: Diverged (replayed objects differ); ask the server operator to run a reviewed recovery"
+      }
+      Self::Git(_) => {
+        "repository recovery failed: Git (store refused replayed commit); ask the server operator to run a reviewed recovery"
+      }
+      Self::Pack(_) => {
+        "repository recovery failed: Pack (pack unreadable or missing base); ask the server operator to run a reviewed recovery"
+      }
+      Self::Names(_) => {
+        "repository recovery failed: Names (object names unreadable); ask the server operator to run a reviewed recovery"
+      }
+      Self::Owed(_) => {
+        "repository recovery failed: Owed (malformed owed-commit record); ask the server operator to run a reviewed recovery"
+      }
+      Self::OwedCommit { .. } => {
+        "repository recovery failed: OwedCommit (legacy owed-commit record unsupported); ask the server operator to run a reviewed recovery"
+      }
+      Self::LfsRecord(_) | Self::Lfs(_) => {
+        "repository recovery failed: Lfs (LFS object record refused); ask the server operator to run a reviewed recovery"
+      }
+      Self::Released => {
+        "repository recovery failed: Released (index release mismatch); ask the server operator to run a reviewed recovery"
+      }
+      Self::Mercurial(_) => {
+        "repository recovery failed: Mercurial (Mercurial replay refused); ask the server operator to run a reviewed recovery"
+      }
+      Self::SvnRecord(_)
+      | Self::SvnCreated(_)
+      | Self::SvnStep(_)
+      | Self::SvnOrder
+      | Self::SvnTextsInline
+      | Self::SvnReference => {
+        "repository recovery failed: Subversion (Subversion replay refused); ask the server operator to run a reviewed recovery"
+      }
+    }
+  }
+}
+
+/// Concise typed recovery refusal for repository `id` on the current shard, if its store failed
+/// recovery.
+pub(crate) fn unrecovered_reason(id: RepositoryId) -> Option<&'static str> {
+  crate::state::with_state(|state| {
+    state
+      .vcs_stores
+      .unrecovered(id)
+      .map(ReplayRefused::diagnostic)
+  })
+  .flatten()
+}
+
 /// The repository's objects as the bases a replayed pack's reference deltas may name (A-723), read through the index view
 /// a live push reads them by.
 struct StoreBases<'a>(slates_git::store::views::IndexedObjects<'a>);

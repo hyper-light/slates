@@ -268,11 +268,18 @@ fn listener(bounds: Bounds) -> (TcpListener, SocketAddrV4) {
   (listener, address)
 }
 
-/// Serves an edge of `seats` presenting `identity` (cleartext on loopback without one) with [`Echoes`], runs `client`
-/// against it on a thread of its own, and stops the shard once the client returns: what the client returned, and what
-/// the edge then held.
-fn served<C, R>(seats: usize, identity: Option<ServingIdentity>, client: C) -> (R, Seen)
+/// Serves an edge of `seats` presenting `identity` (cleartext on loopback without one) with sites
+/// built by `make`, runs `client` against it on a thread of its own, and stops the shard once the
+/// client returns: what the client returned, and what the edge then held.
+fn served_with<S, M, C, R>(
+  seats: usize,
+  identity: Option<ServingIdentity>,
+  make: M,
+  client: C,
+) -> (R, Seen)
 where
+  S: Site + 'static,
+  M: Fn() -> S + Clone + Send + 'static,
   C: FnOnce(SocketAddrV4) -> R + Send + 'static,
   R: Send + 'static,
 {
@@ -287,7 +294,7 @@ where
   super::HERE.with(|here| here.set(Some(state)));
   runtime
     .spawn(async move {
-      let _ = serve(listener, state, || Echoes).await;
+      let _ = serve(listener, state, make).await;
     })
     .expect("the listener's task");
   let shard = runtime.shard_id().0;
@@ -302,6 +309,17 @@ where
     .expect("the edge's state");
   super::HERE.with(|here| here.set(None));
   (result, seen)
+}
+
+/// Serves an edge of `seats` presenting `identity` (cleartext on loopback without one) with [`Echoes`], runs `client`
+/// against it on a thread of its own, and stops the shard once the client returns: what the client returned, and what
+/// the edge then held.
+fn served<C, R>(seats: usize, identity: Option<ServingIdentity>, client: C) -> (R, Seen)
+where
+  C: FnOnce(SocketAddrV4) -> R + Send + 'static,
+  R: Send + 'static,
+{
+  served_with(seats, identity, || Echoes, client)
 }
 
 /// A client's connection to `address`, its reads giving up after [`PATIENCE_NS`].
@@ -898,4 +916,311 @@ fn a859_a_reply_to_a_client_that_reads_late_waits_for_it_and_the_edge_hears_each
     seen.writes_waiting, 0,
     "no write counted waiting once the reply ended"
   );
+}
+
+/// Shape: diagnostic body returned by [`RefusesWithBody`] through real `serve` / `Parts::decide`.
+const REFUSE_BODY: &[u8] =
+  b"repository recovery failed: Unlanded; ask the server operator to run a reviewed recovery\n";
+
+/// A site that immediately refuses every request via [`Answer::RefuseWithBody`] (`503`, plain text).
+struct RefusesWithBody;
+
+impl Site for RefusesWithBody {
+  type Exchange = Echo;
+
+  async fn decide(&mut self, _head: &Head<'_>, _secure: bool) -> Decided<Echo> {
+    Decided {
+      answer: Answer::RefuseWithBody {
+        status: Status::SERVICE_UNAVAILABLE,
+        fields: vec![(
+          b"Content-Type".to_vec(),
+          b"text/plain; charset=utf-8".to_vec(),
+        )],
+        body: REFUSE_BODY.to_vec(),
+      },
+      proven: true,
+    }
+  }
+}
+
+/// Sends a `POST` with `Content-Length: 4` and `Expect: 100-continue` (writing zero body bytes)
+/// and reads the immediate `503` staged-close response to EOF.
+fn run_expect_continue_refusal(address: SocketAddrV4) -> (Vec<u8>, bool) {
+  let mut stream = connect(address);
+  stream
+    .write_all(
+      b"POST /repo HTTP/1.1\r\nHost: edge\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",
+    )
+    .expect("the expect-continue request head");
+  read_to_end(&mut stream)
+}
+
+/// Sends pipelined `HEAD /first` + `GET /second` on one keep-alive connection and reads both
+/// responses before shutting down the client write side.
+fn run_pipelined_head_get_refusal(address: SocketAddrV4) -> (Vec<u8>, Vec<u8>, bool) {
+  let mut stream = connect(address);
+  stream
+    .write_all(
+      b"HEAD /first HTTP/1.1\r\nHost: edge\r\n\r\nGET /second HTTP/1.1\r\nHost: edge\r\n\r\n",
+    )
+    .expect("the pipelined HEAD+GET");
+  let both = read_until(&mut stream, REFUSE_BODY);
+  stream
+    .shutdown(std::net::Shutdown::Write)
+    .expect("client half-close");
+  let (tail, clean) = read_to_end(&mut stream);
+  (both, tail, clean)
+}
+
+/// A-945: Do: drive [`RefusesWithBody`] through real `serve` / `Parts::decide` + `Connection`
+/// over loopback TCP with (1) a `POST` carrying `Content-Length: 4` and `Expect: 100-continue`
+/// without sending any body bytes, and (2) pipelined `HEAD /first` + `GET /second` on one
+/// keep-alive connection.
+/// Expect: (1) client receives `503` + `Content-Type` + `Content-Length` + `Connection: close` +
+/// body immediately with zero `100 Continue`, zero body bytes sent/read, clean EOF,
+/// `seen.counts.refused == 1`, `seen.serving == 0`; (2) `HEAD` gets `503` with `Content-Length`
+/// and zero body bytes, and `GET` gets `503` with `Content-Length` and full body on the same
+/// keep-alive connection with zero trailing bytes.
+#[test]
+fn a_refuse_with_body_answers_expect_continue_and_pipelined_head_get_over_tcp() {
+  let (((post_wire, post_clean), (pipe_wire, pipe_tail, pipe_clean)), seen) = served_with(
+    TWO_SEATS,
+    None,
+    || RefusesWithBody,
+    |address| {
+      let post_res = run_expect_continue_refusal(address);
+      let pipe_res = run_pipelined_head_get_refusal(address);
+      (post_res, pipe_res)
+    },
+  );
+  let body_text = String::from_utf8_lossy(REFUSE_BODY);
+  let expected_post = format!(
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\n\
+     Content-Length: {}\r\nConnection: close\r\n\r\n{body_text}",
+    REFUSE_BODY.len(),
+  );
+  let head_reply = format!(
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\n\
+     Content-Length: {}\r\n\r\n",
+    REFUSE_BODY.len(),
+  );
+  let expected_pipe = format!("{head_reply}{head_reply}{body_text}");
+  assert_eq!(String::from_utf8(post_wire).unwrap(), expected_post);
+  assert!(post_clean, "POST refusal ended cleanly in stages");
+  assert_eq!(String::from_utf8(pipe_wire).unwrap(), expected_pipe);
+  assert!(
+    pipe_tail.is_empty(),
+    "unexpected trailing bytes: {pipe_tail:?}"
+  );
+  assert!(pipe_clean, "kept HEAD+GET connection closed cleanly");
+  assert_eq!((seen.counts.refused, seen.serving), (1, 0));
+}
+
+/// An exchange that fails with `500` if [`Exchange::reply`] is invoked (used to verify that
+/// `Parts::reply` never calls `exchange.reply()` on a `HEAD` request).
+enum HeadOrEcho {
+  /// Fails if `reply()` is called.
+  FailOnReply,
+  /// Delegates to [`Echo`].
+  Echo(Echo),
+}
+
+impl Exchange for HeadOrEcho {
+  async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
+    match self {
+      Self::FailOnReply => Ok(()),
+      Self::Echo(echo) => echo.body(run).await,
+    }
+  }
+
+  async fn body_end(&mut self, gone: ClientGone<'_>) -> Result<(), Failed> {
+    match self {
+      Self::FailOnReply => Ok(()),
+      Self::Echo(echo) => echo.body_end(gone).await,
+    }
+  }
+
+  async fn reply(&mut self, out: &mut Vec<u8>, gone: ClientGone<'_>) -> Result<bool, Failed> {
+    match self {
+      Self::FailOnReply => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+      Self::Echo(echo) => echo.reply(out, gone).await,
+    }
+  }
+}
+
+/// A site returning `Answer::Serve { head_only: false, .. }` even for `HEAD` requests, using
+/// [`HeadOrEcho::FailOnReply`] on `HEAD` and [`HeadOrEcho::Echo`] on `GET`.
+struct ServesHeadUnchecked;
+
+impl Site for ServesHeadUnchecked {
+  type Exchange = HeadOrEcho;
+
+  async fn decide(&mut self, head: &Head<'_>, _secure: bool) -> Decided<HeadOrEcho> {
+    let exchange = if head.method == super::HEAD {
+      HeadOrEcho::FailOnReply
+    } else {
+      HeadOrEcho::Echo(Echo::default())
+    };
+    Decided {
+      answer: Answer::Serve {
+        fields: vec![(b"Content-Type".to_vec(), b"text/plain".to_vec())],
+        head_only: false,
+        status: StatusMode::Streamed,
+        exchange,
+      },
+      proven: true,
+    }
+  }
+}
+
+/// A-945: Do: pipeline `HEAD /first` + `GET /second` over loopback TCP against
+/// [`ServesHeadUnchecked`], which returns `Answer::Serve { head_only: false, .. }` for both and
+/// fails with `500` if `Exchange::reply` runs on `HEAD`.
+/// Expect: `Parts::decide` ORs parsed `HEAD` into `Started.head_only` so `Exchange::reply` is
+/// never called for `HEAD /first`, `HEAD /first` receives `200 OK` headers with no wire body or
+/// last chunk, and `GET /second` receives `200 OK` + chunked `"echo:"` on the kept connection.
+#[test]
+fn a_head_request_never_invokes_exchange_reply_even_when_site_sets_head_only_false() {
+  let ((both, tail, clean), seen) = served_with(
+    TWO_SEATS,
+    None,
+    || ServesHeadUnchecked,
+    |address| {
+      let mut stream = connect(address);
+      stream
+        .write_all(
+          b"HEAD /first HTTP/1.1\r\nHost: edge\r\n\r\nGET /second HTTP/1.1\r\nHost: edge\r\n\r\n",
+        )
+        .expect("pipelined HEAD+GET");
+      let both = read_until(&mut stream, LAST_CHUNK);
+      stream
+        .shutdown(std::net::Shutdown::Write)
+        .expect("client half-close");
+      let (tail, clean) = read_to_end(&mut stream);
+      (both, tail, clean)
+    },
+  );
+  let head_part =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n";
+  let expected = format!("{head_part}{head_part}5\r\necho:\r\n0\r\n\r\n");
+  assert_eq!(String::from_utf8(both).unwrap(), expected);
+  assert!(tail.is_empty(), "unexpected trailing bytes: {tail:?}");
+  assert!(clean, "kept connection closed cleanly");
+  assert_eq!((seen.counts.refused, seen.serving), (0, 0));
+}
+
+/// Counts invocations of `Exchange::reply` on [`FramingRejectExchange`].
+static FRAMING_REJECT_REPLY_CALLS: AtomicU64 = AtomicU64::new(0);
+/// Counts invocations of `Exchange::sent` on [`FramingRejectExchange`].
+static FRAMING_REJECT_SENT_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// An exchange that either returns an edge-owned framing header (`Content-Length`) from
+/// `reply_fields` or serves a rejected `Answer::Serve`, counting any unexpected `reply` or `sent`
+/// callbacks after the engine rejects the head.
+struct FramingRejectExchange {
+  /// Whether `reply_fields` emits a forbidden `Content-Length` header.
+  bad_reply_fields: bool,
+}
+
+impl Exchange for FramingRejectExchange {
+  async fn body(&mut self, _run: &[u8]) -> Result<(), Failed> {
+    Ok(())
+  }
+
+  async fn body_end(&mut self, _gone: ClientGone<'_>) -> Result<(), Failed> {
+    Ok(())
+  }
+
+  async fn reply_fields(&mut self) -> Result<Fields, Failed> {
+    if self.bad_reply_fields {
+      Ok(vec![(b"Content-Length".to_vec(), b"5".to_vec())])
+    } else {
+      Ok(Fields::new())
+    }
+  }
+
+  async fn reply(&mut self, _out: &mut Vec<u8>, _gone: ClientGone<'_>) -> Result<bool, Failed> {
+    FRAMING_REJECT_REPLY_CALLS.fetch_add(1, Ordering::SeqCst);
+    Ok(false)
+  }
+
+  fn sent(&mut self, _sent: crate::vcs_store::upload::Sent) {
+    FRAMING_REJECT_SENT_CALLS.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+/// Site serving `/bad-reply-fields` (forbidden `Content-Length` returned from
+/// `Exchange::reply_fields`) and `/bad-serve-fields` (forbidden `Content-Length` returned from
+/// `Answer::Serve`).
+struct FramingRejectSite;
+
+impl Site for FramingRejectSite {
+  type Exchange = FramingRejectExchange;
+
+  async fn decide(&mut self, head: &Head<'_>, _secure: bool) -> Decided<FramingRejectExchange> {
+    let bad_serve = matches!(
+      head.target,
+      Target::Path {
+        path: b"/bad-serve-fields",
+        ..
+      }
+    );
+    let fields = if bad_serve {
+      vec![(b"Content-Length".to_vec(), b"5".to_vec())]
+    } else {
+      Fields::new()
+    };
+    Decided {
+      answer: Answer::Serve {
+        fields,
+        head_only: false,
+        status: StatusMode::Streamed,
+        exchange: FramingRejectExchange {
+          bad_reply_fields: !bad_serve,
+        },
+      },
+      proven: true,
+    }
+  }
+}
+
+/// Sends one `GET` to `path` and reads the `500` staged-close response to EOF.
+fn get_staged_close(address: SocketAddrV4, path: &str) -> (Vec<u8>, bool) {
+  let mut stream = connect(address);
+  stream
+    .write_all(format!("GET {path} HTTP/1.1\r\nHost: edge\r\n\r\n").as_bytes())
+    .expect("GET request");
+  read_to_end(&mut stream)
+}
+
+/// A-945: Do: drive [`FramingRejectSite`] over loopback TCP with (1) `GET /bad-reply-fields`
+/// where `Exchange::reply_fields` returns an edge-owned `Content-Length` header, and (2)
+/// `GET /bad-serve-fields` where `Answer::Serve` returns an edge-owned `Content-Length` header.
+/// Expect: both connections drop `Parts::service` immediately upon `500` staged close —
+/// `Exchange::reply` and `Exchange::sent` are NEVER called (`0` calls each), both clients receive
+/// the exact `500 Internal Server Error` staged close cleanly, `seen.counts.refused == 2`, and
+/// `seen.serving == 0`.
+#[test]
+fn rejected_framing_fields_drop_exchange_immediately_without_calling_reply_or_sent() {
+  FRAMING_REJECT_REPLY_CALLS.store(0, Ordering::SeqCst);
+  FRAMING_REJECT_SENT_CALLS.store(0, Ordering::SeqCst);
+  let (((reply_wire, reply_clean), (serve_wire, serve_clean)), seen) = served_with(
+    TWO_SEATS,
+    None,
+    || FramingRejectSite,
+    |address| {
+      let reply_rejected = get_staged_close(address, "/bad-reply-fields");
+      let serve_rejected = get_staged_close(address, "/bad-serve-fields");
+      (reply_rejected, serve_rejected)
+    },
+  );
+  let expected =
+    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  assert_eq!(String::from_utf8(reply_wire).unwrap(), expected);
+  assert!(reply_clean, "/bad-reply-fields ended cleanly in stages");
+  assert_eq!(String::from_utf8(serve_wire).unwrap(), expected);
+  assert!(serve_clean, "/bad-serve-fields ended cleanly in stages");
+  assert_eq!(FRAMING_REJECT_REPLY_CALLS.load(Ordering::SeqCst), 0);
+  assert_eq!(FRAMING_REJECT_SENT_CALLS.load(Ordering::SeqCst), 0);
+  assert_eq!((seen.counts.refused, seen.serving), (2, 0));
 }

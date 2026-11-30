@@ -28,7 +28,8 @@
 //!    on the daemon edge bare no-query repository URLs are routed by [`super::ToolSites`] rather than `HgSite`)
 //!    are `503` until §4.17.3 piece 12 lands, and so is a repository whose served view this shard does not lend
 //!    ([`HgStores`]: A-662 keeps each repository's store on its owner shard, and the daemon's lender makes the view
-//!    over it, A-680 part 2).
+//!    over it, A-680 part 2), carrying a typed `text/plain; charset=utf-8` recovery diagnostic immediately at the head
+//!    before `100 Continue` when the repository failed recovery (A-945, [`Answer::RefuseWithBody`]).
 //!
 //! A served request is `200`: its body is the command's answer and its media type the one the answer names
 //! (`application/mercurial-0.1`, `-0.2` or `application/hg-error`), given as the reply begins.
@@ -551,7 +552,7 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
       return refused;
     }
     if !self.stores.holds(repository.id) {
-      return refused_with(Status::SERVICE_UNAVAILABLE, Fields::new(), true);
+      return super::store_unavailable(self.repositories.unrecovered(repository.id));
     }
     let batcher = routed
       .batch

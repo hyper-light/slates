@@ -24,7 +24,9 @@
 //!    repository; which refs it then sees or changes is each ref's verdict, the service's (`vcs_policy::admit` for a
 //!    push).
 //! 5. The service. One whose server half has not landed, or whose repository's store is not held here, is `503` (RFC
-//!    9110 §15.6.4: "the server is currently unable to handle the request"). upload-pack is served from a repository's
+//!    9110 §15.6.4: "the server is currently unable to handle the request"); when the repository failed recovery, the
+//!    `503` carries a typed `text/plain; charset=utf-8` recovery diagnostic immediately at the head before `100 Continue`
+//!    (A-945, [`Answer::RefuseWithBody`]). upload-pack is served from a repository's
 //!    store by [`upload`] (A-640 part 2, A-625 part 3), the store lent from the owner shard's map a step at a time and
 //!    the refs lent those the principal may read (A-682); receive-pack by [`receive`] through the push driver on the
 //!    repository's owner shard (A-654 parts 2 and 3). [`Halves`] serves each from its own half. A service that cannot
@@ -49,15 +51,16 @@
 //! `400`, `414`, `415`, `406`), a request naming no authority `400`; its credentials, a `401` naming each challenge in
 //! `LFS-Authenticate` too, as `slates_git::lfs::serve` answers one (A-629 part 1); its repository, moved to its shard
 //! or `404`; the policy's gate for LFS's rights (a download or a listing reads, an upload or a lock submits, another's
-//! lock rewrites; [`LFS_RIGHTS`]), else `403`; and its service ([`LfsService`]), `503` for an endpoint the site's
-//! service does not serve (every one, on a site without a service). Each endpoint's own right on the ref it names is
+//! lock rewrites; [`LFS_RIGHTS`]), else `403`; an unrecovered repository refused immediately `503` with its typed
+//! recovery diagnostic before `100 Continue` (A-945, [`Answer::RefuseWithBody`]); and its service ([`LfsService`]),
+//! `503` for an endpoint the site's service does not serve (every one, on a site without a service). Each endpoint's own right on the ref it names is
 //! the answer's (`crate::lfs::LfsAccess`). A served LFS request decides its status after its body
 //! (`StatusMode::AfterBody`, main's ruling, 2026-11-19): its body is kept whole within the request's room, which the
 //! engine's admission already bounds, and answered once it ends, with the status, fields and body the service decided,
 //! its hrefs under the authority the request named, and its actions expiring with the bearer token that asked
 //! ([`Proven`]).
 
-use slates_db::catalog::{Principal, RepositoryRecord, VcsTool};
+use slates_db::catalog::{Principal, RepositoryId, RepositoryRecord, VcsTool};
 use slates_git::http::{self, Field, Reply, Route, Service, Version};
 use slates_git::lfs::Timestamp;
 use slates_git::lfs::serve::{self as lfs_serve, Endpoint, RouteRefused, Routed};
@@ -162,6 +165,11 @@ pub(crate) trait Repositories {
   /// edge's synchronous dispatch refuses it typed, never serving the stale copy.
   fn moved_here(&self, _repository: &RepositoryRecord) -> bool {
     false
+  }
+  /// Why repository `id`'s store failed recovery on this shard, if it did: defaults to querying the
+  /// current shard's `VcsStores::unrecovered` map (returning `None` off a shard thread).
+  fn unrecovered(&self, id: RepositoryId) -> Option<&'static str> {
+    crate::vcs_store::unrecovered_reason(id)
   }
 }
 
@@ -588,7 +596,7 @@ impl<E: Exchange, L: LfsService> Exchange for SiteExchange<E, L> {
 /// How an LFS request's repository stands with its principal (the module doc, steps 3 and 4).
 enum Gate {
   /// Here, and the policy lets the principal reach it for some LFS right.
-  Open,
+  Open(RepositoryId),
   /// On runtime shard `shard`, where the connection moves.
   Elsewhere(u16),
   /// Refused, by kind.
@@ -745,9 +753,10 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
   }
 
   /// The answer to an LFS request routed to `routed` (the module doc): a request naming no authority `400`; its
-  /// credentials, a `401` naming its challenges for git-lfs too; its repository and the policy's gate; an endpoint the
-  /// service does not serve `503`; then served, its status, fields and body its service's, decided once its body has
-  /// ended.
+  /// credentials, a `401` naming its challenges for git-lfs too; its repository and the policy's gate; an unrecovered
+  /// repository answered immediately `503` with its typed `text/plain; charset=utf-8` recovery diagnostic before
+  /// `100 Continue` (A-945); an endpoint the service does not serve `503`; then served, its status, fields and body
+  /// its service's, decided once its body has ended.
   async fn answer_lfs(
     &mut self,
     head: &Head<'_>,
@@ -762,8 +771,8 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
       Err(refused) => return lfs_challenged(self.refuse(refused, false)),
     };
     let routed = self.lfs_named(routed);
-    match self.lfs_gate(&routed.repo, &proven.principal) {
-      Gate::Open => {}
+    let repository_id = match self.lfs_gate(&routed.repo, &proven.principal) {
+      Gate::Open(id) => id,
       Gate::Elsewhere(shard) => {
         return Decided {
           answer: Answer::Move { shard },
@@ -771,6 +780,9 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
         };
       }
       Gate::Refused(refused) => return self.refuse(refused, true),
+    };
+    if let Some(reason) = self.repositories.unrecovered(repository_id) {
+      return self.unavailable_body(reason);
     }
     if !self.lfs.serves(&routed.endpoint) {
       return self.refuse(Refused::Unavailable, true);
@@ -827,7 +839,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
       return Gate::Refused(Refused::NoRepository);
     };
     match vcs_policy::reaches(&repository, principal, LFS_RIGHTS) {
-      Ok(true) => Gate::Open,
+      Ok(true) => Gate::Open(repository.id),
       Ok(false) => Gate::Refused(Refused::Forbidden),
       // As for git's services: a policy its tool cannot read is never judged without.
       Err(_) => Gate::Refused(Refused::Unreadable),
@@ -875,8 +887,26 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     refused_with(Status::UNAUTHORIZED, fields, false)
   }
 
+  /// `503 Service Unavailable` with `Content-Type: text/plain; charset=utf-8`, the cache fields,
+  /// and `reason` as its immediate refusal body for an unrecovered repository (sent in place of
+  /// `100 Continue` and without reading any request body), counted under [`Refused::Unavailable`].
+  fn unavailable_body(&self, reason: &'static str) -> Decided<SiteExchange<S::Exchange, L>> {
+    crate::fleet::count_refusal(Refused::Unavailable.counter());
+    super::unavailable_body(reason, cache_fields())
+  }
+
+  /// `503 Service Unavailable` when a repository's service is unavailable: returns a typed
+  /// diagnostic body if the repository failed recovery, or the bodyless `503` otherwise.
+  fn unavailable(&self, repository_id: RepositoryId) -> Decided<SiteExchange<S::Exchange, L>> {
+    match self.repositories.unrecovered(repository_id) {
+      Some(reason) => self.unavailable_body(reason),
+      None => self.refuse(Refused::Unavailable, true),
+    }
+  }
+
   /// Starts the service `asked` names for `principal` on `repository`: served with its reply's fields and its exchange,
-  /// or `503` while it has not landed or the repository's store is not here.
+  /// or `503` while it has not landed or the repository's store is not here (with a typed diagnostic body when the
+  /// store failed recovery).
   fn start(
     &mut self,
     asked: &Asked,
@@ -892,6 +922,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     };
     let service = match self.services.start(&start) {
       Ok(service) => service,
+      Err(ServiceRefused::Unavailable) => return self.unavailable(repository.id),
       Err(refused) => return self.refuse(refused.kind(), true),
     };
     let mut prelude = Vec::new();

@@ -18,7 +18,9 @@
 //! 4. The repository. None of that name, or one of another tool, is `404`.
 //! 5. The policy. A principal the policy lets read none of the repository is `403`, for every request.
 //! 6. The store. A repository whose store this shard does not hold is `503` (the daemon's lender:
-//!    `crate::vcs_store::svn_view::ServedRecords`, the records of the repositories this shard's map holds).
+//!    `crate::vcs_store::svn_view::ServedRecords`, the records of the repositories this shard's map holds), carrying a
+//!    typed `text/plain; charset=utf-8` recovery diagnostic immediately at the head before `100 Continue` when the
+//!    repository failed recovery (A-945, [`Answer::RefuseWithBody`]).
 //!
 //! A served request's body is read whole within the request's room (`413` past it), then answered at its end from the
 //! store as `slates_svn::dav::site` decides: its status, which the reply names as it begins (`207` for a PROPFIND; the
@@ -97,9 +99,6 @@ use crate::vcs_policy::{self, Right};
 /// Format: the bytes an escape may not name in a repository's path: a slash, which would move a segment's boundary,
 /// and NUL.
 const PATH_REFUSED: &[u8] = b"/\0";
-
-/// Format: `HEAD`, whose reply is the head alone.
-const HEAD: &[u8] = b"HEAD";
 
 /// Format: the `Depth` header's name (RFC 4918 §10.2).
 const DEPTH: &[u8] = b"depth";
@@ -369,7 +368,7 @@ impl<A: Authenticator, R: Repositories, S: SvnStores + Clone> SvnSite<A, R, S> {
       Err(_) => return refused_with(Status::INTERNAL_SERVER_ERROR, Fields::new(), true),
     }
     if !self.stores.holds(repository.id) {
-      return refused_with(Status::SERVICE_UNAVAILABLE, Fields::new(), true);
+      return super::store_unavailable(self.repositories.unrecovered(repository.id));
     }
     let asked = Asked {
       head,
@@ -380,7 +379,7 @@ impl<A: Authenticator, R: Repositories, S: SvnStores + Clone> SvnSite<A, R, S> {
       Some(exchange) => Decided {
         answer: Answer::Serve {
           fields: Fields::new(),
-          head_only: head.method == HEAD,
+          head_only: head.method == super::HEAD,
           status: StatusMode::AfterBody,
           exchange,
         },

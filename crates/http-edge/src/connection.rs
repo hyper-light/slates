@@ -15,15 +15,24 @@
 //! the route's to decide, at its head or after its body ([`StatusMode`]; main's ruling, 2026-11-19: per route): a
 //! streamed route's is `200`, fixed by the decision; a route whose head is all known at the decision
 //! ([`StatusMode::AtHead`], git's smart services; main's ruling of 2026-11-20) has its head written at once, before its
-//! body is read, as git's `http-backend` writes its own; one decided after the body
+//! body is read, as git's `http-backend` writes its own (any framing, gzip, or service failure after that head is
+//! written aborts the connection short of the reply's end without injecting a second HTTP response head); one decided
+//! after the body
 //! is the service's to name as its reply begins ([`Connection::reply_status`]), `200` when it names no other: Git LFS's
 //! `201`, `409`, `422`, `413` and `507` once it has read the request (A-629), a WebDAV `PROPFIND`'s `207` or a refusal
-//! its body explains (Subversion's site, A-681). A field a reply cannot carry, a status no reply's content may follow,
-//! or a status other than `200` named for a streamed route fails the request `500` before any of it is sent: the
-//! decision's at the decision, the service's as it names them. `100 Continue` is sent when a decision admits a request
-//! whose client waits for it: it sent
-//! `Expect: 100-continue` and none of its body has come (RFC 9110 §10.1.1: "A server MAY omit sending a 100 (Continue)
-//! response if it has already received some or all of the content").
+//! its body explains (Subversion's site, A-681). A field a reply cannot carry (including caller-supplied edge-owned
+//! framing or connection headers: `Content-Length`, `Transfer-Encoding`, `Connection`), `head_only: true` on a
+//! non-`HEAD` served request (RFC 9112 §6.3), a status no reply's content may follow, or a status other than `200`
+//! named for a streamed route fails the request `500` before any of it is sent: the decision's at the decision, the
+//! service's as it names them. `100 Continue` is sent when a decision admits a request whose client waits for it: it
+//! sent `Expect: 100-continue` and none of its body has come (RFC 9110 §10.1.1: "A server MAY omit sending a 100
+//! (Continue) response if it has already received some or all of the content"). A head-time refusal may also carry a
+//! fixed-length body ([`Decision::RefuseWithBody`]), sent immediately in place of `100 Continue` (no `100 Continue` is
+//! written) and without reading any request body: statuses outside `200..=599` or carrying a control byte other than
+//! HTAB in their reason phrase, bodies exceeding the connection's `room` or paired with bodyless statuses (`204`,
+//! `205`, `304`), and invalid or edge-owned framing/connection fields fall back to a `500` staged close before any
+//! byte is written, and `HEAD` requests always omit wire body bytes (RFC 9110 §9.3.2); [`Connection::fail`] before a
+//! reply starts validates its status and bodyless framing (`204`/`304`/`205`) symmetrically.
 //!
 //! **Keeping the connection.** After a reply to an HTTP/1.1 request that did not ask to close, the bytes after the
 //! request are the next request's, read at once. A refusal of a request whose body is fully read (none, or one already
@@ -92,12 +101,16 @@ pub enum StatusMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
   /// Serve it: the reply carries `fields`, its status `200` or, on a route that decides it after the body, the one its
-  /// service names as its reply begins ([`Connection::reply_status`]), as `status` says; `head_only` for a `HEAD`
-  /// request, whose reply has no body.
+  /// service names as its reply begins ([`Connection::reply_status`]), as `status` says. A parsed `HEAD` request
+  /// always sends the head alone with no wire body (RFC 9110 §9.3.2); passing `head_only: true` on a non-`HEAD`
+  /// request, invalid header fields, or caller-supplied edge-owned framing/connection headers (`Content-Length`,
+  /// `Transfer-Encoding`, `Connection`) falls back to a `500 Internal Server Error` staged close before any bytes are
+  /// written (RFC 9112 §6.1, §6.3).
   Serve {
     /// The reply's fields (its content type, cache fields and the like), in order.
     fields: Fields,
-    /// Whether the reply is the head alone.
+    /// Whether the reply is the head alone (valid only on `HEAD`; always enforced for `HEAD`, and
+    /// rejected with a `500` staged close when `true` on a non-`HEAD` request).
     head_only: bool,
     /// When the reply's status is decided.
     status: StatusMode,
@@ -108,6 +121,25 @@ pub enum Decision {
     status: Status,
     /// The fields.
     fields: Fields,
+  },
+  /// Refuse it immediately at the request head (in place of `100 Continue`, writing no
+  /// `100 Continue` and reading no request body) with `status`, `fields`, fixed-length framing,
+  /// and `body`. Valid statuses are `200..=599` with an RFC 9112 §4 reason phrase (no ASCII
+  /// control bytes other than HTAB) and `body.len() <= room`; non-empty bodies on bodyless
+  /// statuses (`204`, `205`, `304`), invalid statuses/reasons, bodies over `room`, edge-owned
+  /// framing/connection fields (`Content-Length`, `Transfer-Encoding`, `Connection`), and invalid
+  /// header fields fall back to a `500 Internal Server Error` staged close before writing any
+  /// bytes. Bodyless `204` and `304` emit `Body::Empty` (no `Content-Length`, RFC 9110 §8.6);
+  /// bodyless `205` emits `Content-Length: 0` (RFC 9110 §15.3.6); all other `200..=599` statuses
+  /// emit `Content-Length: body.len()`. Wire body bytes are omitted strictly when the parsed
+  /// request method is `HEAD` (RFC 9110 §9.3.2) or `body` is empty.
+  RefuseWithBody {
+    /// The status.
+    status: Status,
+    /// The fields.
+    fields: Fields,
+    /// The fixed-length refusal body bytes.
+    body: Vec<u8>,
   },
 }
 
@@ -160,6 +192,8 @@ struct Request {
   coding: Coding,
   /// Whether its client waits for `100 Continue`.
   expect_continue: bool,
+  /// Whether the parsed request method is `HEAD`, whose response never carries a wire body (RFC 9110 §9.3.2).
+  head_only: bool,
 }
 
 impl Request {
@@ -171,6 +205,7 @@ impl Request {
       framing: head.framing,
       coding: head.coding,
       expect_continue: head.expect_continue,
+      head_only: head.method == HEAD_METHOD,
     }
   }
 
@@ -441,9 +476,16 @@ impl Connection {
 
   /// A body: each run handed out as it comes, the framing and coding removed; refused when either breaks.
   fn body_step(&mut self) -> Flow {
-    let State::Body { reader, gunzip, .. } = &mut self.state else {
+    let State::Body {
+      reader,
+      gunzip,
+      reply,
+      ..
+    } = &mut self.state
+    else {
       return Flow::Again;
     };
+    let started = reply.started;
     match reader.step(&self.input, &mut self.admission) {
       Ok(Step::Data { data, consumed }) => match gunzip {
         None => {
@@ -457,7 +499,7 @@ impl Connection {
           let fed = gunzip.feed(data, &mut self.admission);
           self.inflated.extend(gunzip.take());
           self.consume(consumed);
-          self.inflated_flow(fed)
+          self.inflated_flow(fed, started)
         }
       },
       Ok(Step::More { consumed }) => {
@@ -469,16 +511,17 @@ impl Connection {
         self.body_end()
       }
       Err(refused) => {
-        self.refuse_body(refused.status());
+        self.refuse_body(refused.status(), started);
         Flow::Again
       }
     }
   }
 
-  /// After a gzip feed: the inflated bytes handed out, or the feed's refusal.
-  fn inflated_flow(&mut self, fed: Result<(), GzipRefused>) -> Flow {
+  /// After a gzip feed: the inflated bytes handed out, or the feed's refusal (aborting if the
+  /// reply's head was already sent).
+  fn inflated_flow(&mut self, fed: Result<(), GzipRefused>, started: bool) -> Flow {
     if let Err(refused) = fed {
-      self.refuse_body(refused.status());
+      self.refuse_body(refused.status(), started);
       return Flow::Again;
     }
     if !self.inflated.is_empty() {
@@ -502,7 +545,7 @@ impl Connection {
       let finished = gunzip.finish(&mut self.admission);
       self.inflated.extend(gunzip.take());
       if let Err(refused) = finished {
-        self.refuse_body(refused.status());
+        self.refuse_body(refused.status(), reply.started);
         return Flow::Again;
       }
       if !self.inflated.is_empty() {
@@ -607,19 +650,28 @@ impl Connection {
         status,
       } => self.serve(request, fields, (head_only, status)),
       Decision::Refuse { status, fields } => self.refuse(request, status, &fields),
+      Decision::RefuseWithBody {
+        status,
+        fields,
+        body,
+      } => self.refuse_with_body(request, status, &fields, &body),
     }
   }
 
-  /// Serves a request: its reply's fields judged now (a decision whose fields a reply cannot carry is refused 500),
-  /// `100 Continue` sent to a client waiting for it, and its body read, if it has one.
+  /// Serves a request: rejects `head_only: true` on non-`HEAD` requests (RFC 9112 §6.3) and
+  /// unrenderable or edge-owned framing/connection fields with a `500` staged close before any
+  /// bytes are written, sends `100 Continue` to a client waiting for it, and reads its body, if it
+  /// has one.
   fn serve(&mut self, request: Request, fields: Fields, (head_only, mode): (bool, StatusMode)) {
-    if rendered(request, Status::OK, &fields, &mut Vec::new()).is_err() {
+    if (head_only && !request.head_only)
+      || rendered(request, Status::OK, &fields, &mut Vec::new()).is_err()
+    {
       self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
       return;
     }
     let mut reply = Reply {
       fields,
-      head_only,
+      head_only: request.head_only,
       started: false,
       status: Status::OK,
       mode,
@@ -628,26 +680,8 @@ impl Connection {
       self.state = State::BodyEnded { request, reply };
       return;
     }
-    if request.expect_continue && self.input.is_empty() {
-      self.send(reply::CONTINUE);
-      if self.failed() {
-        return;
-      }
-    }
-    // A head all known at the decision is written now, after any `100 Continue` and before the body is read (the
-    // module doc): the reply then streams from it.
-    if mode == StatusMode::AtHead && !head_only {
-      let mut head = Vec::new();
-      if rendered(request, Status::OK, &reply.fields, &mut head).is_err() {
-        self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
-        return;
-      }
-      self.send(&head);
-      if self.failed() {
-        return;
-      }
-      reply.started = true;
-      reply.fields = Fields::new();
+    if !self.send_continue(request) || !self.send_at_head(request, &mut reply) {
+      return;
     }
     let gunzip = (request.coding == Coding::Gzip).then(|| Box::new(Gunzip::new()));
     self.state = State::Body {
@@ -658,16 +692,59 @@ impl Connection {
     };
   }
 
-  /// Refuses a request: the connection kept when the request leaves no body unread and asked to be kept, otherwise
-  /// ended in stages.
-  fn refuse(&mut self, request: Request, status: Status, fields: &Fields) {
-    let keep = request.kept() && !request.has_body();
+  /// Sends `100 Continue` when the client waits for it and no body bytes have arrived yet,
+  /// returning `false` if TLS fails.
+  fn send_continue(&mut self, request: Request) -> bool {
+    if request.expect_continue && self.input.is_empty() {
+      self.send(reply::CONTINUE);
+    }
+    !self.failed()
+  }
+
+  /// Writes a [`StatusMode::AtHead`] reply's head immediately after any `100 Continue` and before
+  /// the body is read (the module doc), returning `false` when rendering or TLS fails.
+  fn send_at_head(&mut self, request: Request, reply: &mut Reply) -> bool {
+    if reply.mode != StatusMode::AtHead || reply.head_only {
+      return true;
+    }
     let mut head = Vec::new();
-    if reply::head(status, &borrowed(fields), Body::Length(0), !keep, &mut head).is_err() {
+    if rendered(request, Status::OK, &reply.fields, &mut head).is_err() {
       self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
-      return;
+      return false;
     }
     self.send(&head);
+    if self.failed() {
+      return false;
+    }
+    reply.started = true;
+    reply.fields = Fields::new();
+    true
+  }
+
+  /// Refuses a request with an empty refusal body: keeps the connection when the request leaves no
+  /// body unread and asked to be kept, otherwise ends it in stages.
+  fn refuse(&mut self, request: Request, status: Status, fields: &Fields) {
+    self.refuse_with_body(request, status, fields, &[]);
+  }
+
+  /// Refuses a request immediately at its head (in place of `100 Continue`, writing no
+  /// `100 Continue` and reading no request body) with `status`, `fields`, fixed-length framing
+  /// (RFC 9110 §6.4.1, §8.6, §15.3.6), and `body` when permitted (not a `HEAD` request and
+  /// `carries_content(status)`). Rejects invalid statuses/reasons, bodies exceeding `self.room`,
+  /// non-empty bodies on bodyless statuses (`204`/`205`/`304`), and invalid or edge-owned
+  /// framing/connection headers with a `500` staged close before writing any bytes. Keeps the
+  /// connection when the request leaves no body unread and asked to be kept; otherwise closes in
+  /// stages (RFC 9112 §9.6).
+  fn refuse_with_body(&mut self, request: Request, status: Status, fields: &Fields, body: &[u8]) {
+    let keep = request.kept() && !request.has_body();
+    let Some(head) = render_refusal_head(status, fields, body.len(), self.room, !keep) else {
+      self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
+      return;
+    };
+    self.send(&head);
+    if refusal_sends_body(status, request.head_only, body) && !self.failed() {
+      self.send(body);
+    }
     if self.failed() {
       return;
     }
@@ -689,24 +766,48 @@ impl Connection {
     self.close_staged(Ended::Refused(refused.status()));
   }
 
-  /// Refuses a body whose framing or coding broke, in stages.
-  fn refuse_body(&mut self, status: Status) {
+  /// Aborts a request whose reply head has already been written, discarding any pending or buffered
+  /// input/inflated bytes without emitting a second HTTP response head.
+  fn abort_started(&mut self) {
     self.pending = Pending::None;
-    self.inflated.clear();
-    self.refuse_staged(status);
+    self.inflated = Vec::new();
+    self.input = Vec::new();
+    self.end(Ended::Aborted);
   }
 
-  /// Refuses with `status` and no fields, in stages.
+  /// Refuses a body whose framing or coding broke: aborts if the reply head has already been
+  /// written (`StatusMode::AtHead`), otherwise refuses in stages.
+  fn refuse_body(&mut self, status: Status, started: bool) {
+    if started {
+      self.abort_started();
+    } else {
+      self.pending = Pending::None;
+      self.inflated = Vec::new();
+      self.refuse_staged(status);
+    }
+  }
+
+  /// Refuses with `status` and no fields, in stages; validates `status` symmetrically with
+  /// head-time refusals, falling back to `500` on invalid status codes or reasons and emitting
+  /// `Body::Empty` on `204`/`304`.
   fn refuse_staged(&mut self, status: Status) {
+    let (status, framing) = refusal_framing(status, 0, 0).map_or(
+      (Status::INTERNAL_SERVER_ERROR, Body::Length(0)),
+      |framing| (status, framing),
+    );
     let mut head = Vec::new();
-    reply::bare(status, Body::Length(0), true, &mut head);
+    reply::bare(status, framing, true, &mut head);
     self.send(&head);
     self.close_staged(Ended::Refused(status));
   }
 
-  /// Ends the connection in stages: `close_notify` after what was sent, then the write side closed and the rest
-  /// drained.
+  /// Ends the connection in stages: releases unread input, seals `close_notify` after what was
+  /// sent, then closes the write side and drains the rest.
   fn close_staged(&mut self, ended: Ended) {
+    self.input = Vec::new();
+    if self.failed() {
+      return;
+    }
     self.notify_close();
     if self.failed() {
       return;
@@ -792,7 +893,8 @@ impl Connection {
   /// body ([`StatusMode::AfterBody`]) any status a reply's content may follow, on a streamed route `200` alone, its
   /// own, and `204` (A-681: a WebDAV `DELETE`'s and an updating `PUT`'s answer), whose head is written with no framing
   /// field and nothing after it, the service's runs dropped. Any other (`1xx`, `205`, `304`, a code outside RFC 9110
-  /// §15's classes, or a status other than `200` on a streamed route) fails the request `500`, in stages.
+  /// §15's classes, a reason phrase carrying a control byte other than HTAB, or a status other than `200` on a
+  /// streamed route) fails the request `500`, in stages.
   pub fn reply_status(&mut self, status: Status) {
     let State::Reply { reply, .. } = &mut self.state else {
       return;
@@ -801,7 +903,9 @@ impl Connection {
       return;
     }
     let taken = match reply.mode {
-      StatusMode::AfterBody => carries_content(status) || status.code == NO_CONTENT,
+      StatusMode::AfterBody => {
+        valid_reason(status.reason) && (carries_content(status) || status.code == NO_CONTENT)
+      }
       StatusMode::Streamed | StatusMode::AtHead => status == Status::OK,
     };
     if taken {
@@ -913,15 +1017,21 @@ impl Connection {
     }
   }
 
-  /// The service failed: refused with `status` in stages if its reply has not begun, aborted if it has (the reply stops
-  /// short of its end, which the client reads as a failure).
+  /// The service failed: refused with `status` in stages if its reply has not begun (validating
+  /// `status` and falling back to `500` on invalid codes/reasons, omitting `Content-Length` on
+  /// `204`/`304`), or aborted if its reply head has already been written (including
+  /// [`StatusMode::AtHead`] mid-body failures, stopping short of the reply's end without injecting
+  /// a second response head).
   pub fn fail(&mut self, status: Status) {
     match &self.state {
-      State::Reply { reply, .. } if reply.started => {
-        self.end(Ended::Aborted);
+      State::Body { reply, .. } | State::BodyEnded { reply, .. } | State::Reply { reply, .. }
+        if reply.started =>
+      {
+        self.abort_started();
       }
       State::Decide { .. } | State::Body { .. } | State::BodyEnded { .. } | State::Reply { .. } => {
         self.pending = Pending::None;
+        self.inflated = Vec::new();
         self.refuse_staged(status);
       }
       _ => {}
@@ -947,15 +1057,83 @@ impl Connection {
   }
 }
 
-/// Renders a served reply's head for `request` into `out`: `status`, `fields`, chunked to HTTP/1.1 and framed by the
-/// close to HTTP/1.0, `Connection: close` when the connection ends after it. Refused, writing nothing, where a field
-/// cannot be carried.
+/// Format: `HEAD`, whose response never carries a body on the wire (RFC 9110 §9.3.2).
+const HEAD_METHOD: &[u8] = b"HEAD";
+
+/// Format: framing and connection field names owned by the edge across both served and refused
+/// heads (RFC 9112 §6.1, §6.3, §9.6).
+const OWNED_FRAMING_FIELDS: [&[u8]; 3] = [b"content-length", b"transfer-encoding", b"connection"];
+
+/// Whether `fields` carries a framing or connection field that the edge itself emits on a head.
+fn has_owned_framing_field(fields: &Fields) -> bool {
+  fields.iter().any(|(name, _)| {
+    OWNED_FRAMING_FIELDS
+      .iter()
+      .any(|reserved| name.eq_ignore_ascii_case(reserved))
+  })
+}
+
+/// Whether `reason` carries only bytes RFC 9112 §4 allows in a `reason-phrase`
+/// (`HTAB / SP / VCHAR / obs-text`: no ASCII control bytes other than HTAB).
+fn valid_reason(reason: &str) -> bool {
+  reason
+    .bytes()
+    .all(|byte| byte == b'\t' || !byte.is_ascii_control())
+}
+
+/// Whether a refusal with `status` sends `body` bytes on the wire (RFC 9110 §6.4.1, §9.3.2, §15.3.6).
+fn refusal_sends_body(status: Status, head_only: bool, body: &[u8]) -> bool {
+  !head_only && carries_content(status) && !body.is_empty()
+}
+
+/// Validates `status` and `body_len` against RFC 9110 §6.4.1, §8.6, and §15.3.6 and the
+/// connection's `room` bound, returning the reply framing or `None` when the refusal must fall back
+/// to `500 Internal Server Error`.
+fn refusal_framing(status: Status, body_len: usize, room: u64) -> Option<Body> {
+  if !(Status::OK.code..=LAST_CODE).contains(&status.code) || !valid_reason(status.reason) {
+    return None;
+  }
+  let len = u64::try_from(body_len).ok().filter(|len| *len <= room)?;
+  match status.code {
+    NO_CONTENT | NOT_MODIFIED => (len == 0).then_some(Body::Empty),
+    RESET_CONTENT => (len == 0).then_some(Body::Length(0)),
+    _ => Some(Body::Length(len)),
+  }
+}
+
+/// Renders a refusal's head into a buffer; `None` if `status` is outside `200..=599`, its reason
+/// carries a control byte other than HTAB, `body_len` exceeds `room`, a bodyless status
+/// (`204`/`205`/`304`) carries a non-empty body, `fields` names a framing or connection header
+/// owned by the edge, or a field cannot be carried ([`BadField`]).
+fn render_refusal_head(
+  status: Status,
+  fields: &Fields,
+  body_len: usize,
+  room: u64,
+  close: bool,
+) -> Option<Vec<u8>> {
+  if has_owned_framing_field(fields) {
+    return None;
+  }
+  let framing = refusal_framing(status, body_len, room)?;
+  let mut head = Vec::new();
+  reply::head(status, &borrowed(fields), framing, close, &mut head).ok()?;
+  Some(head)
+}
+
+/// Renders a served reply's head for `request` into `out`: `status`, `fields`, chunked to HTTP/1.1
+/// and framed by the close to HTTP/1.0, `Connection: close` when the connection ends after it.
+/// Refused, writing nothing, when `fields` names an edge-owned framing/connection header
+/// (`Content-Length`, `Transfer-Encoding`, `Connection`) or a field cannot be carried.
 fn rendered(
   request: Request,
   status: Status,
   fields: &Fields,
   out: &mut Vec<u8>,
 ) -> Result<(), BadField> {
+  if has_owned_framing_field(fields) {
+    return Err(BadField);
+  }
   let body = match request.version {
     _ if status.code == NO_CONTENT => Body::Empty,
     Version::Http11 => Body::Chunked,
