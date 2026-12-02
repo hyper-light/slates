@@ -4250,12 +4250,14 @@ async fn fetch_svn(
   match read {
     Ok(records) => Some((index, records.into())),
     Err(why) => {
-      let _ = crate::state::with_state(|state| {
-        slates_machine::log_line!(
-          "slates-server: partition {}: a Subversion changeset {sequence} was not read back from the store: {why:?}",
-          state.partition
-        );
-      });
+      match crate::state::with_state(|state| state.partition) {
+        Some(partition) => slates_machine::log_line!(
+          "slates-server: partition {partition}: a Subversion changeset was not read back from the store: repository={id:?} sequence={sequence} why={why:?}"
+        ),
+        None => slates_machine::log_line!(
+          "slates-server: a Subversion changeset was not read back from the store: repository={id:?} sequence={sequence} why={why:?}"
+        ),
+      }
       None
     }
   }
@@ -4634,6 +4636,41 @@ struct ReplayPack {
   wanted: Option<(u64, u64)>,
 }
 
+/// Reads an entire [`slates_store::owner::SectionAt`] through
+/// [`slates_store::owner::StoreHandle::read_section`] (verifying accumulated CRC-32C for
+/// multi-piece sections), logging the repository, sequence, section offset, length, and refusal on
+/// error rather than silently collapsing corruption into `None` or `Unlanded`.
+async fn read_section_logged(
+  disk: &slates_store::owner::StoreHandle,
+  (repository, sequence): (u128, u64),
+  at: slates_store::owner::SectionAt,
+) -> Result<Vec<u8>, slates_store::owner::OwnerError> {
+  let (kind, offset, len) = (at.section.kind, at.section.offset, at.section.len);
+  disk.read_section(at).await.inspect_err(|error| {
+    slates_machine::log_line!(
+      "slates-server: failed reading {kind:?} section repository={repository} sequence={sequence} offset={offset} len={len}: {error}"
+    );
+  })
+}
+
+/// Extracts the first `Names` section and the first `Payload` section length from `sections`.
+fn take_names_and_payload_len(
+  sections: Vec<slates_store::owner::SectionAt>,
+) -> Option<(slates_store::owner::SectionAt, u64)> {
+  let mut names_at = None;
+  let mut payload_len = None;
+  for section in sections {
+    if section.section.kind == slates_store::log::SectionKind::Names && names_at.is_none() {
+      names_at = Some(section);
+    } else if section.section.kind == slates_store::log::SectionKind::Payload
+      && payload_len.is_none()
+    {
+      payload_len = Some(section.section.len);
+    }
+  }
+  Some((names_at?, payload_len?))
+}
+
 /// Reads `wanted`'s changeset from the node's store (A-767 C5): its row and sections, its `Names` section checked
 /// against the record's identity, its `Payload` found under the pack's identity and length (the store keys a payload by
 /// the plain BLAKE3 of its bytes, which the record's pack identity is); the names read only where the content store
@@ -4647,23 +4684,36 @@ async fn read_changeset(
   let row = disk
     .changesets(wanted.repository, wanted.sequence, 1)
     .await
+    .inspect_err(|error| {
+      slates_machine::log_line!(
+        "slates-server: failed reading changesets repository={} sequence={}: {error}",
+        wanted.repository,
+        wanted.sequence
+      );
+    })
     .map_err(|_| unlanded())?
     .into_iter()
     .find(|row| row.sequence == wanted.sequence)
     .ok_or_else(unlanded)?;
-  let sections = disk.sections(row).await.map_err(|_| unlanded())?;
-  let of = |kind| sections.iter().find(|section| section.section.kind == kind);
-  let names_at = of(slates_store::log::SectionKind::Names).ok_or_else(unlanded)?;
-  let payload_at = of(slates_store::log::SectionKind::Payload).ok_or_else(unlanded)?;
-  if payload_at.section.len != wanted.packed.1 {
+  let sections = disk
+    .sections(row)
+    .await
+    .inspect_err(|error| {
+      slates_machine::log_line!(
+        "slates-server: failed reading changeset sections repository={} sequence={} offset={}: {error}",
+        wanted.repository,
+        wanted.sequence,
+        row.offset
+      );
+    })
+    .map_err(|_| unlanded())?;
+  let (names_at, payload_len) = take_names_and_payload_len(sections).ok_or_else(unlanded)?;
+  if payload_len != wanted.packed.1 {
     return Err(unlanded());
   }
-  let names = match &names_at.inline {
-    Some(inline) => inline.clone(),
-    None => section_bytes(disk, &names_at.section)
-      .await
-      .ok_or_else(unlanded)?,
-  };
+  let names = read_section_logged(disk, (wanted.repository, wanted.sequence), names_at)
+    .await
+    .map_err(|_| unlanded())?;
   if slates_vcs::ContentId::of(&names) != wanted.named.0 {
     return Err(unlanded());
   }
@@ -4672,37 +4722,19 @@ async fn read_changeset(
   disk
     .piece(wanted.packed.0.0, wanted.packed.1, 0)
     .await
+    .inspect_err(|error| {
+      slates_machine::log_line!(
+        "slates-server: failed reading changeset payload piece repository={} sequence={}: {error}",
+        wanted.repository,
+        wanted.sequence
+      );
+    })
     .map_err(|_| unlanded())?
     .ok_or_else(unlanded)?;
   Ok(ChangesetRead {
     names: (!wanted.names_held).then_some(names),
     pack_held: wanted.pack_held,
   })
-}
-
-/// A section's bytes read by its place a piece at a time ([`slates_store::owner::StoreHandle::read`]).
-async fn section_bytes(
-  disk: &slates_store::owner::StoreHandle,
-  section: &slates_store::log::Section,
-) -> Option<Vec<u8>> {
-  let len = usize::try_from(section.len).ok()?;
-  let mut bytes = Vec::new();
-  bytes.try_reserve_exact(len).ok()?;
-  while bytes.len() < len {
-    let at = u64::try_from(bytes.len()).ok()?;
-    let piece = disk
-      .read(
-        section.offset.checked_add(at)?,
-        section.len.checked_sub(at)?,
-      )
-      .await
-      .ok()?;
-    if piece.is_empty() {
-      return None;
-    }
-    bytes.extend_from_slice(&piece);
-  }
-  (bytes.len() == len).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -5604,9 +5636,10 @@ pub(crate) async fn keyed_bytes(
   (blake3::hash(&bytes).as_bytes() == &identity).then_some(bytes)
 }
 
-/// The `Record` section of repository `repository`'s changeset `sequence`, read back from the node's changeset log: its
-/// bytes in place where they fit one piece, else read a piece at a time; none where the log holds no such changeset or
-/// section.
+/// The `Record` section of repository `repository`'s changeset `sequence`, read back from the node's changeset log
+/// through [`slates_store::owner::StoreHandle::read_section`] (verifying accumulated CRC-32C for multi-piece sections
+/// and logging any error with offset/length); none where the log holds no such changeset or section, or verification
+/// refuses it.
 async fn segment_record(
   disk: &slates_store::owner::StoreHandle,
   repository: u128,
@@ -5615,36 +5648,29 @@ async fn segment_record(
   let row = disk
     .changesets(repository, sequence, 1)
     .await
+    .inspect_err(|error| {
+      slates_machine::log_line!(
+        "slates-server: failed listing changeset repository={repository} sequence={sequence}: {error}"
+      );
+    })
     .ok()?
     .into_iter()
     .find(|row| row.sequence == sequence)?;
   let section = disk
     .sections(row)
     .await
+    .inspect_err(|error| {
+      slates_machine::log_line!(
+        "slates-server: failed reading sections repository={repository} sequence={sequence} offset={}: {error}",
+        row.offset
+      );
+    })
     .ok()?
     .into_iter()
     .find(|at| at.section.kind == slates_store::log::SectionKind::Record)?;
-  if let Some(bytes) = section.inline {
-    return Some(bytes);
-  }
-  let len = usize::try_from(section.section.len).ok()?;
-  let mut bytes = Vec::new();
-  bytes.try_reserve_exact(len).ok()?;
-  while bytes.len() < len {
-    let read = u64::try_from(bytes.len()).ok()?;
-    let piece = disk
-      .read(
-        section.section.offset.saturating_add(read),
-        section.section.len.saturating_sub(read),
-      )
-      .await
-      .ok()?;
-    if piece.is_empty() {
-      return None;
-    }
-    bytes.extend_from_slice(&piece);
-  }
-  Some(bytes)
+  read_section_logged(disk, (repository, sequence), section)
+    .await
+    .ok()
 }
 
 /// [`hg_record_step`] for an import's segment record read back from the changeset log (`bytes`), its length lent at
@@ -6881,5 +6907,211 @@ pub(crate) fn with_owed_push_objects(
   match layout {
     Some(layout) => crate::repository::hg_push::lend_owed(state, repository, layout, read),
     None => false,
+  }
+}
+
+#[cfg(test)]
+mod section_corruption_tests {
+  use slates_rt::runtime::{LocalRuntime, RuntimeConfig};
+  use slates_store::log::{Header, SectionKind, Tool};
+  use slates_store::store::{LOG_FILE, PIECE_BYTES};
+
+  use super::{ChangesetWanted, ReplayRefused, read_changeset, segment_record};
+
+  /// Shape: one shard for async store section-corruption tests.
+  fn runtime() -> LocalRuntime {
+    LocalRuntime::new(&RuntimeConfig {
+      shards: 1,
+      tasks_per_shard: 8,
+      timers_per_shard: 8,
+      ring_entries: 64,
+      step_budget_ns: 1_000_000,
+      timer_tick_ns: 100_000,
+      batch: 8,
+      pin: false,
+      cores: Vec::new(),
+      page_bytes: 4096,
+      spin_ns: 0,
+      wake_tracking: None,
+    })
+    .unwrap()
+  }
+
+  /// Flips one bit at `offset` in `LOG_FILE` under `dir` using `DeviceFile` (zero `std::fs`).
+  fn flip_log_byte(dir: &std::path::Path, offset: u64) {
+    let log_file = hyper_block::file::DeviceFile::adopt(
+      crate::test_store::root(dir).open_file(LOG_FILE).unwrap(),
+      &dir.join(LOG_FILE),
+      hyper_block::file::CachingRequest::Buffered,
+      hyper_block::buf::Alignment::BYTE,
+    )
+    .unwrap();
+    let mut byte = [0u8; 1];
+    log_file.read_exact_at(&mut byte, offset).unwrap();
+    byte[0] ^= 0x01;
+    log_file.write_all_at(&byte, offset).unwrap();
+    log_file.sync_data().unwrap();
+  }
+
+  /// Round-1 Item 4 (`[P3]`): Do: land a multi-piece (`> PIECE_BYTES`) Mercurial segment `Record`
+  /// section, read it back via `vcs_store::segment_record`, stop the owner (checkpointing `rows`),
+  /// flip 1 body byte past `PIECE_BYTES` in `changesets`, restart the owner, and call
+  /// `segment_record`.
+  /// Expect: exact bytes before the flip, and `None` after the flip (removing `crc.finish()` in
+  /// `StoreHandle::read_section` turns this test red).
+  #[test]
+  fn multi_piece_hg_segment_record_corruption_refused_by_segment_record() {
+    let mut store = crate::test_store::TestStore::start("hg-multi-record-crc");
+    let repository = 42u128;
+    let record_bytes: Vec<u8> = (0..(PIECE_BYTES + 1_024))
+      .map(|at| u8::try_from((at * 23 + 11) % 251).unwrap())
+      .collect();
+
+    let sec_offset = {
+      let handle = store.handle();
+      let landing = record_bytes.clone();
+      let expected = record_bytes.clone();
+      runtime()
+        .block_on(async move {
+          handle
+            .land(
+              Header {
+                tool: Tool::Mercurial,
+                repository,
+                sequence: 1,
+                judged_over: 0,
+                grant: handle.grant(),
+                work: 0,
+                time_ns: 1,
+                sections: 0,
+              },
+              vec![(SectionKind::Record, landing)],
+            )
+            .await
+            .unwrap();
+          let got = segment_record(&handle, repository, 1).await;
+          assert_eq!(got, Some(expected));
+          let rows = handle.changesets(repository, 1, 1).await.unwrap();
+          let sections = handle.sections(rows[0]).await.unwrap();
+          assert!(sections[0].inline.is_none());
+          sections[0].section.offset
+        })
+        .unwrap()
+    };
+
+    store.stop_owner();
+    flip_log_byte(
+      store.dir(),
+      sec_offset + u64::try_from(PIECE_BYTES + 41).unwrap(),
+    );
+    store.restart_owner();
+
+    let handle = store.handle();
+    let after = runtime()
+      .block_on(async move {
+        let rows = handle.changesets(repository, 1, 1).await.unwrap();
+        assert_eq!(
+          rows.len(),
+          1,
+          "changeset row must still be indexed after restart"
+        );
+        let sections = handle.sections(rows[0]).await.unwrap();
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].inline.is_none());
+        segment_record(&handle, repository, 1).await
+      })
+      .unwrap();
+    assert_eq!(after, None);
+  }
+
+  /// Round-1 Item 4 (`[P3]`): Do: land a Git changeset carrying a multi-piece (`> PIECE_BYTES`)
+  /// `Names` section and a `Payload` section, verify `vcs_store::read_changeset` succeeds before
+  /// fault injection, stop the owner (checkpointing `rows`), flip 1 body byte inside `Names` past
+  /// `PIECE_BYTES`, restart the owner, and call `read_changeset`.
+  /// Expect: `Ok` with exact `Names` bytes before the flip, and `Err(ReplayRefused::Unlanded)`
+  /// after the flip.
+  #[test]
+  fn multi_piece_git_names_section_corruption_refused_by_read_changeset() {
+    let mut store = crate::test_store::TestStore::start("git-multi-names-crc");
+    let repository = 99u128;
+    let names_bytes: Vec<u8> = (0..(PIECE_BYTES + 2_048))
+      .map(|at| u8::try_from((at * 31 + 7) % 251).unwrap())
+      .collect();
+    let pack_bytes = b"pack-payload-bytes".to_vec();
+    let wanted = ChangesetWanted {
+      repository,
+      sequence: 1,
+      named: (
+        slates_vcs::ContentId::of(&names_bytes),
+        u64::try_from(names_bytes.len()).unwrap(),
+      ),
+      packed: (
+        slates_vcs::ContentId::of(&pack_bytes),
+        u64::try_from(pack_bytes.len()).unwrap(),
+      ),
+      names_held: false,
+      pack_held: false,
+    };
+
+    let names_offset = {
+      let handle = store.handle();
+      let landing_names = names_bytes.clone();
+      let landing_pack = pack_bytes.clone();
+      let expected_names = names_bytes.clone();
+      let wanted_ok = wanted;
+      runtime()
+        .block_on(async move {
+          handle
+            .land(
+              Header {
+                tool: Tool::Git,
+                repository,
+                sequence: 1,
+                judged_over: 0,
+                grant: handle.grant(),
+                work: 0,
+                time_ns: 1,
+                sections: 0,
+              },
+              vec![
+                (SectionKind::Names, landing_names),
+                (SectionKind::Payload, landing_pack),
+              ],
+            )
+            .await
+            .unwrap();
+          let ok = read_changeset(&handle, &wanted_ok).await.unwrap();
+          assert_eq!(ok.names, Some(expected_names));
+          let rows = handle.changesets(repository, 1, 1).await.unwrap();
+          let sections = handle.sections(rows[0]).await.unwrap();
+          assert!(sections[0].inline.is_none());
+          sections[0].section.offset
+        })
+        .unwrap()
+    };
+
+    store.stop_owner();
+    flip_log_byte(
+      store.dir(),
+      names_offset + u64::try_from(PIECE_BYTES + 53).unwrap(),
+    );
+    store.restart_owner();
+
+    let handle = store.handle();
+    let after = runtime()
+      .block_on(async move {
+        let rows = handle.changesets(repository, 1, 1).await.unwrap();
+        assert_eq!(
+          rows.len(),
+          1,
+          "changeset row must still be indexed after restart"
+        );
+        let sections = handle.sections(rows[0]).await.unwrap();
+        assert_eq!(sections.len(), 2);
+        assert!(sections[0].inline.is_none());
+        read_changeset(&handle, &wanted).await
+      })
+      .unwrap();
+    assert!(matches!(after, Err(ReplayRefused::Unlanded)));
   }
 }
