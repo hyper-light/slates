@@ -1819,9 +1819,12 @@ impl Value {
     let Some(runs) = Value::applied_runs(&self_pieces, self.len, ops, post_len) else {
       return false;
     };
-    let len = runs
+    let Some(len) = runs
       .iter()
-      .fold(0usize, |sum, run| sum.saturating_add(run.len()));
+      .try_fold(0usize, |sum, run| sum.checked_add(run.len()))
+    else {
+      return false;
+    };
     if len != other.len {
       return false;
     }
@@ -1842,7 +1845,7 @@ impl Value {
         let Some(piece) = current
           .take()
           .filter(|piece| piece.len > 0)
-          .or_else(|| theirs.next())
+          .or_else(|| theirs.find(|piece| piece.len > 0))
         else {
           return false;
         };
@@ -1859,7 +1862,7 @@ impl Value {
         });
       }
     }
-    true
+    current.is_none_or(|piece| piece.len == 0) && !theirs.any(|piece| piece.len > 0)
   }
 
   /// Whether the next `step` bytes of `run` equal the next `step` bytes of `piece`.
@@ -3689,6 +3692,10 @@ mod tests {
     }
   }
 
+  /// Shape: maximum chain length in `applied_equals_is_the_bytes_compared`, deliberately exceeding
+  /// [`PROMOTE_MIN_VALUES`] (`11 + 4 = 15`) so proptest histories cross into `Repr::Tree` (A-948).
+  const TREE_CROSSING_CHAIN_MAX: usize = PROMOTE_MIN_VALUES + 4;
+
   proptest! {
     #![proptest_config(slates_test_seeds::unseeded(ProptestConfig::default()))]
     /// §4.16 "The verdict" (the whole-file identity check). Do: from a generated first value, build a head by a
@@ -3699,7 +3706,7 @@ mod tests {
     #[test]
     fn applied_equals_is_the_bytes_compared(
       first in prop::collection::vec(any::<u8>(), 0..256),
-      chain in prop::collection::vec(prop::collection::vec((any::<u8>(), any::<u16>(), any::<u16>(), any::<u16>()), 0..5), 1..8),
+      chain in prop::collection::vec(prop::collection::vec((any::<u8>(), any::<u16>(), any::<u16>(), any::<u16>()), 0..5), 1..=TREE_CROSSING_CHAIN_MAX),
       whole_at in any::<u8>(),
       pick in any::<u8>(),
       raw in prop::collection::vec((any::<u8>(), any::<u16>(), any::<u16>(), any::<u16>()), 0..5),
@@ -3741,6 +3748,196 @@ mod tests {
         values.last().unwrap(),
       ), expected);
     }
+  }
+
+  /// Shape: initial file length and truncate offset from shrunk proptest seed
+  /// `cc 121041b2caafef65e20a20553673ef7d57c3fdd29ff693c37a5fadb95bc87eac` (A-948).
+  const SEED_INITIAL_LEN: usize = 208;
+  /// Shape: truncate offset from the same shrunk proptest seed (A-948).
+  const SEED_TRUNCATE_AT: usize = 108;
+
+  /// Builds a history that crosses [`PROMOTE_MIN_VALUES`] via layered overwrites and promotes to
+  /// `Repr::Tree` on `Truncate` at [`SEED_TRUNCATE_AT`], then applies a `Value::whole` replacement
+  /// and a subsequent `reanchor` (A-948).
+  fn build_promoted_tree_then_whole_reanchor(
+    chunks: &mut Chunks,
+    files: &mut Files,
+  ) -> (Vec<Value>, Vec<Vec<u8>>, usize) {
+    let initial: Vec<u8> = (0..SEED_INITIAL_LEN)
+      .map(|byte| (byte % 251) as u8)
+      .collect();
+    let mut values = vec![first_value(chunks, files, &initial)];
+    let mut history_bytes = vec![initial];
+    for step in 0..PROMOTE_MIN_VALUES {
+      let mut next = history_bytes.last().unwrap().clone();
+      let offset = step % SEED_TRUNCATE_AT;
+      let patch = [next[offset].wrapping_add(1)];
+      let ops = vec![op_of(0, offset as u64, 1, 0)];
+      next = apply(&next, &ops, &patch);
+      version(chunks, files, &mut values, (&ops, &next));
+      history_bytes.push(next);
+    }
+    let truncate_ops = vec![op_of(4, SEED_TRUNCATE_AT as u64, 36, 0)];
+    let truncated = apply(history_bytes.last().unwrap(), &truncate_ops, &[]);
+    version(chunks, files, &mut values, (&truncate_ops, &truncated));
+    let promoted = values.len() - 1;
+    assert!(
+      matches!(values[promoted].repr, Repr::Tree { .. }),
+      "non-vacuity: truncate past PROMOTE_MIN_VALUES must promote to Repr::Tree"
+    );
+    history_bytes.push(truncated.clone());
+    // `whole_at` step (empty ops): replaces the file block and pushes a `Repr::Pieces` owned copy.
+    files.insert("f", truncated.clone());
+    values.last_mut().unwrap().supersede();
+    values.push(Value::whole(chunks, &truncated));
+    history_bytes.push(truncated.clone());
+    // Follow-up `reanchor` over `Repr::Pieces` head with earlier `Repr::Tree` values in the slice.
+    version(chunks, files, &mut values, (&[], &truncated));
+    history_bytes.push(truncated);
+    (values, history_bytes, promoted)
+  }
+
+  /// A-948 (pinned regression for seed
+  /// `cc 121041b2caafef65e20a20553673ef7d57c3fdd29ff693c37a5fadb95bc87eac`): Do build a history
+  /// that promotes to `Repr::Tree` on `Truncate` at offset 108 of a 208-byte file, follow it with
+  /// a `Value::whole` replacement and a subsequent `reanchor`, then compare earlier `Repr::Tree`
+  /// versions against the head via `applied_equals` (both matching and mismatching ops). Expect:
+  /// every earlier `Repr::Tree` version retains its bytes across `reanchor`, `applied_equals`
+  /// matches `apply` byte-for-byte on both matching and mismatching ops, and releasing every value
+  /// leaves zero live chunks or blocks.
+  #[test]
+  fn applied_equals_survives_whole_replace_and_reanchor_after_tree_promotion() {
+    let mut chunks = Chunks::default();
+    let mut files = Files::default();
+    let (values, history_bytes, promoted) =
+      build_promoted_tree_then_whole_reanchor(&mut chunks, &mut files);
+    let head = values.last().unwrap();
+    let head_bytes = history_bytes.last().unwrap();
+    for (value, expected) in values.iter().zip(&history_bytes) {
+      assert_eq!(
+        value.materialize(&chunks, files.blocks()).as_ref(),
+        Some(expected)
+      );
+    }
+    assert!(values[promoted].applied_equals(
+      (&chunks, files.blocks()),
+      (&[], crate::named::Post::inline(&[])),
+      head,
+    ));
+    let before_truncate = promoted - 1;
+    let truncate_ops = vec![op_of(4, SEED_TRUNCATE_AT as u64, 36, 0)];
+    assert!(values[before_truncate].applied_equals(
+      (&chunks, files.blocks()),
+      (&truncate_ops, crate::named::Post::inline(&[])),
+      head,
+    ));
+    let flip = [head_bytes[0].wrapping_add(1)];
+    let overwrite_zero = vec![op_of(0, 0, 1, 0)];
+    assert!(!values[promoted].applied_equals(
+      (&chunks, files.blocks()),
+      (&overwrite_zero, crate::named::Post::inline(&flip)),
+      head,
+    ));
+    let same = [head_bytes[0]];
+    assert!(values[promoted].applied_equals(
+      (&chunks, files.blocks()),
+      (&overwrite_zero, crate::named::Post::inline(&same)),
+      head,
+    ));
+    release_all(&mut chunks, &mut files, values);
+  }
+
+  /// A-948: Do call `Value::runs_equal_pieces` with explicit zero-length `Piece { len: 0, .. }`
+  /// entries in leading, interior, and trailing positions (including unbacked `chunk: usize::MAX`
+  /// zero-length entries that would fail `bytes_of` if `theirs.find(|p| p.len > 0)` were reverted
+  /// to `theirs.next()`), across both `Applied::Shared` and `Applied::Post` runs and mismatching
+  /// bytes. Expect: matching runs return `true` across all zero-length placements and mismatching
+  /// runs return `false`.
+  #[test]
+  fn runs_equal_pieces_skips_zero_length_pieces_in_all_positions() {
+    let mut chunks = Chunks::default();
+    let files = Files::default();
+    let left_chunk = chunks.add(b"abcd".to_vec());
+    let right_chunk = chunks.add(b"efgh".to_vec());
+    let left_piece = Piece {
+      chunk: left_chunk,
+      at: 0,
+      len: 4,
+      epoch: CURRENT,
+    };
+    let right_piece = Piece {
+      chunk: right_chunk,
+      at: 0,
+      len: 4,
+      epoch: CURRENT,
+    };
+    let zero_unbacked = Piece {
+      chunk: usize::MAX,
+      at: 0,
+      len: 0,
+      epoch: CURRENT,
+    };
+    let zero_backed = Piece {
+      chunk: left_chunk,
+      at: 0,
+      len: 0,
+      epoch: CURRENT,
+    };
+    let matching_runs = || {
+      vec![
+        Applied::Shared(left_piece),
+        Applied::Post { src: 0, len: 4 },
+      ]
+    };
+    let post = crate::named::Post::inline(b"efgh");
+
+    // Leading, interior, and trailing zero-length pieces individually and combined.
+    let leading = [zero_unbacked, left_piece, right_piece];
+    let interior = [left_piece, zero_backed, zero_unbacked, right_piece];
+    let all_positions = [
+      zero_unbacked,
+      left_piece,
+      zero_backed,
+      zero_unbacked,
+      right_piece,
+      zero_unbacked,
+    ];
+    for pieces in [&leading[..], &interior[..], &all_positions[..]] {
+      assert!(Value::runs_equal_pieces(
+        (&chunks, files.blocks()),
+        (matching_runs(), post),
+        pieces,
+      ));
+    }
+    let mismatch_post = crate::named::Post::inline(b"efgX");
+    assert!(!Value::runs_equal_pieces(
+      (&chunks, files.blocks()),
+      (matching_runs(), mismatch_post),
+      &all_positions,
+    ));
+    // Direct-call exhaustion checks: trailing unread bytes inside `current` or trailing non-zero
+    // pieces in `theirs` must return `false`, while empty runs against only zero-length pieces match.
+    let short_run = vec![Applied::Post { src: 0, len: 2 }];
+    assert!(!Value::runs_equal_pieces(
+      (&chunks, files.blocks()),
+      (short_run, crate::named::Post::inline(b"ab")),
+      &[left_piece],
+    ));
+    assert!(!Value::runs_equal_pieces(
+      (&chunks, files.blocks()),
+      (vec![Applied::Shared(left_piece)], post),
+      &[left_piece, zero_unbacked, right_piece],
+    ));
+    assert!(Value::runs_equal_pieces(
+      (&chunks, files.blocks()),
+      (Vec::new(), post),
+      &[zero_unbacked, zero_backed],
+    ));
+    assert!(!Value::runs_equal_pieces(
+      (&chunks, files.blocks()),
+      (Vec::new(), post),
+      &[zero_unbacked, left_piece],
+    ));
   }
 
   /// A version's bytes from the piece tree, each run read from its source.

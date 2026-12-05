@@ -1,9 +1,12 @@
 //! git's upload-pack behind the HTTP edge (A-625 part 3; §4.17.2 "A fetch" and "Transports" item 1; A-640 part 2's
 //! `slates_git::upload`): `GET <repo>/info/refs?service=git-upload-pack` answered with the advertisement, and a `POST
 //! <repo>/git-upload-pack` answered as `git upload-pack --stateless-rpc` answers one, its request held whole once its
-//! body has ended (upload-pack reads a command request whole, `Asked::Request`) and charged to the request's room: the
-//! edge's request room, or what the repository's shard could admit when the request began where that is less
-//! ([`StoreLender::room`], A-713). Its answer is admitted what the repository's shard admits it, never one region
+//! body has ended (upload-pack reads a command request whole, `Asked::Request`), bounded by what the repository's
+//! shard admits when the request begins ([`StoreLender::room`], A-713, A-948: a partial-clone promisor fetch's `want`
+//! list grows past one 256 KiB edge region at ~5,200 blobs, so both `request_room` and the HTTP edge's `gunzip`
+//! admission use the shard's derived ceiling while `GET` advertisements keep the edge's room), and charged live against
+//! the shard's `ShardBudget` across concurrent seats ([`StoreLender::charge_request`], [`StoreLender::release_request`]). Its answer is admitted
+//! what the repository's shard admits it, never one region
 //! (A-855: its walk's tables grow with the repository); one refused past that room before its pack begins is held and
 //! made again once the shard gives more (`Upload::wait_for_room`), never cut. A fetch fits it whatever the repository's
 //! size (A-745, §4.17.1 "A fetch's answer"): it
@@ -56,6 +59,20 @@ pub(crate) const ANSWERED_AGAIN: &str = "vcs_http.git.answered_again";
 /// main 01a20182's r52). Format: a counter name.
 pub(crate) const READ_THROUGH_AGAIN: &str = "vcs_http.git.read_through_again";
 
+/// Counter: an upload-pack request buffer growth over HTTP or SSH refused by the shard's live
+/// `ShardBudget` (A-948). Format: a counter name.
+pub(crate) const UPLOAD_REQUEST_BUDGET_REFUSED: &str = "vcs_http.git.upload_request_budget_refused";
+
+/// Why charging an in-flight upload-pack request buffer against the shard's live budget was
+/// refused (A-948).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestChargeRefused {
+  /// The shard's live [`slates_mem::budget::ShardBudget`] had no room for the buffer growth.
+  BudgetExceeded,
+  /// The shard's state was not lent on the calling thread.
+  StateUnlent,
+}
+
 /// How long a fetch held past its room waits for its repository's shard to give it more (A-855): the daemon's
 /// observation budget, the longest it waits on any party before judging it, git's keepalive written meanwhile; past it
 /// the refusal is answered as it was before.
@@ -68,9 +85,26 @@ pub(crate) trait StoreLender {
   /// Whether the store of repository `id` is held here.
   fn holds(&self, id: RepositoryId) -> bool;
 
-  /// What the shard the stores live on could admit now (A-713), as a push is admitted (A-704): a request is admitted the
-  /// edge's request room, or this where it is less (A-745). None when the shard's state is not lent.
+  /// What the shard the stores live on could admit now (A-713), as a push is admitted (A-704):
+  /// `GET` advertisements are admitted the edge's request room or this where it is less (A-745),
+  /// while authenticated `POST /git-upload-pack` requests and answers are admitted up to this
+  /// shard room and charged live via [`StoreLender::charge_request`] (A-855, A-948). None when
+  /// the shard's state is not lent.
   fn room(&mut self, repository: RepositoryId) -> Option<u64>;
+
+  /// Charges `bytes` of an in-flight upload-pack request buffer against the shard's live budget
+  /// (A-948) so concurrent HTTP and SSH seats share one live ceiling instead of each holding up
+  /// to the initial [`StoreLender::room`] snapshot.
+  fn charge_request(&mut self, bytes: u64) -> Result<(), RequestChargeRefused> {
+    let _ = bytes;
+    Ok(())
+  }
+
+  /// Releases `bytes` previously charged via [`StoreLender::charge_request`] back to the shard's
+  /// live budget when the request buffer is cleared or dropped (A-948).
+  fn release_request(&mut self, bytes: u64) {
+    let _ = bytes;
+  }
 
   /// Runs `step` over the store of the repository `asked` names as upload-pack answers a request of the principal it
   /// names, with the pack source: the refs that principal may read, in name order and each once, and the branch `HEAD`
@@ -309,8 +343,9 @@ pub(crate) struct PackReads {
 pub(crate) struct UploadServices<L> {
   /// Where the stores are lent.
   lender: L,
-  /// The room one request may hold: the edge's (A-745, §4.17.1 "A fetch's answer" rule 2: a request's room bounds a
-  /// slice, never a repository).
+  /// The edge's per-connection request room: bounds `GET` advertisement requests
+  /// (`self.room.min(shard)`), while authenticated `POST /git-upload-pack` requests are admitted
+  /// up to `shard` and charged live against `ShardBudget` (A-745, A-948).
   room: u64,
   /// How long an answer may write nothing before git's keepalive is written (`DaemonConfig::git_keepalive_ns`).
   keepalive_ns: u64,
@@ -319,9 +354,10 @@ pub(crate) struct UploadServices<L> {
 }
 
 impl<L> UploadServices<L> {
-  /// Upload-pack over `lender`'s stores, each request admitted `room`, the edge's request room, or what its stores'
-  /// shard could admit when it began where that is less; git's keepalive written after `keepalive_ns` of a silent
-  /// answer (the module doc).
+  /// Upload-pack over `lender`'s stores: `GET` advertisements admitted `room.min(shard)` and
+  /// authenticated `POST /git-upload-pack` requests admitted up to `shard` (`StoreLender::room`)
+  /// while charged live against `ShardBudget` (`StoreLender::charge_request`); git's keepalive
+  /// written after `keepalive_ns` of a silent answer (the module doc).
   pub(crate) fn new(lender: L, room: u64, keepalive_ns: u64) -> Self {
     Self {
       lender,
@@ -343,19 +379,25 @@ impl<L: StoreLender + Clone> GitServices for UploadServices<L> {
       .lender
       .room(start.repository.id)
       .ok_or(ServiceRefused::Unavailable)?;
-    // A-855: the request's own bytes are held to the edge's request room; its answer, whose walk keeps tables of a bit
-    // or a word an object and a few words a want (A-745 rule 1), to what its repository's shard admits it (A-724's
-    // share), never one region: git/git's clone of master and 1,019 tags needs more than a region's 256 KiB.
-    let room = self.room.min(shard);
+    // A-855 & A-948: a `POST /git-upload-pack` promisor fetch (`git clone --filter=blob:none`)
+    // sends ~50 B per `want`, exceeding a 256 KiB edge region past ~5,200 blobs. Admit POST
+    // request bytes (and the HTTP edge's `gunzip` inflation via `Exchange::body_room`) to `shard`,
+    // matching `admission` and keeping GET advertisements bounded by `self.room.min(shard)`.
+    let request_room = if start.advertise {
+      self.room.min(shard)
+    } else {
+      shard
+    };
     Ok(Upload {
       lender: self.lender.clone(),
       repository: start.repository.id,
       reader: start.principal.clone(),
       version: start.version,
       advertise: start.advertise,
-      request_room: Admission::new(room),
+      request_room: Admission::new(request_room),
       admission: Admission::new(shard),
       request: Vec::new(),
+      charged_request: 0,
       answer: None,
       generation: None,
       keepalive_ns: self.keepalive_ns,
@@ -388,12 +430,13 @@ pub(crate) struct Upload<L: StoreLender> {
   /// The request's room: its bytes as they arrive (A-745: a request's room bounds the request, and its answer is
   /// admitted on its own).
   request_room: Admission,
-  /// The answer's room: all upload-pack keeps answering the request, the room its repository's shard admitted it when it
-  /// began (A-855: the shard's, never the edge's request room), a request's own bytes never taken from it, as the SSH
-  /// edge admits each answer afresh (`vcs_ssh::git`'s `serve`).
+  /// The answer's room: all upload-pack keeps answering the request, aligned to the post-charge
+  /// shard room (`admitted - charged_request`, A-855, A-948) once the request body finishes.
   admission: Admission,
   /// The request, as its body arrived.
   request: Vec<u8>,
+  /// Live shard-budget bytes charged via [`StoreLender::charge_request`] for `self.request` (A-948).
+  charged_request: u64,
   /// The answer, once made.
   answer: Option<Answer<<L::Packs as PackSource>::Pack>>,
   /// The generation a request's answer began on, held until the answer is written (A-745 rule 4).
@@ -425,6 +468,13 @@ pub(crate) struct Upload<L: StoreLender> {
 }
 
 impl<L: StoreLender> Exchange for Upload<L> {
+  /// Bounds HTTP-edge `gunzip` inflation for `POST /git-upload-pack` by the shard's room (A-948)
+  /// so gzipped partial-clone promisor fetches past 256 KiB succeed up to `self.admitted` while
+  /// `GET` advertisements stay at the edge's default per-connection room.
+  fn body_room(&self) -> Option<u64> {
+    (!self.advertise).then_some(self.admitted)
+  }
+
   /// Releases the repository's fetch turn when the client stops draining past its learned write
   /// bound so a slow or stalled peer never head-of-line blocks sibling fetches.
   fn reply_overdue(&mut self) {
@@ -443,10 +493,41 @@ impl<L: StoreLender> Exchange for Upload<L> {
   }
 
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
-    self
-      .request_room
-      .charge(u64::try_from(run.len()).unwrap_or(u64::MAX))
-      .map_err(|_| Failed(Status::CONTENT_TOO_LARGE))?;
+    if run.is_empty() {
+      return Ok(());
+    }
+    let len = u64::try_from(run.len()).unwrap_or(u64::MAX);
+    if self.request_room.charge(len).is_err() {
+      release_request_buffer(
+        &mut self.lender,
+        &mut self.request,
+        &mut self.charged_request,
+      );
+      return Err(Failed(Status::CONTENT_TOO_LARGE));
+    }
+    let max_cap = self
+      .request
+      .len()
+      .saturating_add(run.len())
+      .saturating_add(usize::try_from(self.request_room.left()).unwrap_or(usize::MAX));
+    if let Err(refused) = reserve_request_bytes(
+      &mut self.lender,
+      &mut self.request,
+      &mut self.charged_request,
+      run.len(),
+      max_cap,
+    ) {
+      release_request_buffer(
+        &mut self.lender,
+        &mut self.request,
+        &mut self.charged_request,
+      );
+      let status = match refused {
+        RequestChargeRefused::BudgetExceeded => Status::CONTENT_TOO_LARGE,
+        RequestChargeRefused::StateUnlent => Status::SERVICE_UNAVAILABLE,
+      };
+      return Err(Failed(status));
+    }
     self.request.extend_from_slice(run);
     Ok(())
   }
@@ -466,6 +547,8 @@ impl<L: StoreLender> Exchange for Upload<L> {
       lender,
       repository,
       admission,
+      request,
+      charged_request,
       answer,
       generation,
       keepalive_ns,
@@ -522,9 +605,11 @@ impl<L: StoreLender> Exchange for Upload<L> {
       return Ok(true);
     }
     if written != Written::More {
-      // The answer is written: unpin (and let go if no sibling work is live on this repository)
-      // before giving back its generation so the last fetch's idle give-back sees zero pins left,
-      // and release the repository's fetch turn so the next queued fetch begins immediately.
+      // The answer is written: release the buffered request charge and unpin (and let go if no
+      // sibling work is live on this repository) before giving back its generation so the last
+      // fetch's idle give-back sees both zero pins and the freed request budget, and release the
+      // repository's fetch turn so the next queued fetch begins immediately.
+      release_request_buffer(lender, request, charged_request);
       lender.let_go_finished(*repository, resident, generation.is_some());
       *generation = None;
       *fetch_turn = None;
@@ -590,9 +675,126 @@ async fn read_ahead_of<L: StoreLender>(
   }
 }
 
+/// Reserves room in `buffer` for `more` incoming request bytes using O(N) geometric doubling
+/// clamped to `max_cap`, charging actual `Vec::capacity()` growth to `lender` against live
+/// `ShardBudget` (A-948). Maintains `charged == buffer.capacity()` on both success and failure and
+/// counts final budget refusals under [`UPLOAD_REQUEST_BUDGET_REFUSED`].
+pub(crate) fn reserve_request_bytes<L: StoreLender>(
+  lender: &mut L,
+  buffer: &mut Vec<u8>,
+  charged: &mut u64,
+  more: usize,
+  max_cap: usize,
+) -> Result<(), RequestChargeRefused> {
+  let Some(needed) = buffer.len().checked_add(more) else {
+    count_request_budget_refused();
+    return Err(RequestChargeRefused::BudgetExceeded);
+  };
+  if needed <= buffer.capacity() {
+    return Ok(());
+  }
+  let prior_len = buffer.len();
+  let target = buffer
+    .capacity()
+    .saturating_mul(2)
+    .max(needed)
+    .min(max_cap.max(needed));
+  let grown = try_grow_charged(lender, buffer, charged, target);
+  let settled = if matches!(grown, Err(RequestChargeRefused::BudgetExceeded))
+    && target > needed
+    && buffer.len() == prior_len
+  {
+    try_grow_charged(lender, buffer, charged, needed)
+  } else {
+    grown
+  };
+  if matches!(settled, Err(RequestChargeRefused::BudgetExceeded)) {
+    count_request_budget_refused();
+  }
+  settled
+}
+
+/// Charges the capacity delta to reach `target`, reserves `buffer` to `target`, and reconciles any
+/// extra capacity above `target`, rolling back cleanly on refusal or allocation failure.
+fn try_grow_charged<L: StoreLender>(
+  lender: &mut L,
+  buffer: &mut Vec<u8>,
+  charged: &mut u64,
+  target: usize,
+) -> Result<(), RequestChargeRefused> {
+  let target_u64 = u64::try_from(target).unwrap_or(u64::MAX);
+  let delta = target_u64.saturating_sub(*charged);
+  lender.charge_request(delta)?;
+  if buffer
+    .try_reserve_exact(target.saturating_sub(buffer.len()))
+    .is_err()
+  {
+    lender.release_request(delta);
+    return Err(RequestChargeRefused::BudgetExceeded);
+  }
+  let next_charged = charged.saturating_add(delta);
+  let actual_u64 = u64::try_from(buffer.capacity()).unwrap_or(u64::MAX);
+  if actual_u64 > next_charged {
+    let extra = actual_u64.saturating_sub(next_charged);
+    if let Err(refused) = lender.charge_request(extra) {
+      *buffer = Vec::new();
+      lender.release_request(next_charged);
+      *charged = 0;
+      return Err(refused);
+    }
+    *charged = actual_u64;
+  } else {
+    *charged = next_charged;
+  }
+  Ok(())
+}
+
+/// Counts a live `ShardBudget` refusal on an upload-pack request buffer.
+fn count_request_budget_refused() {
+  let _ = crate::state::with_state_counted(|state| state.count(UPLOAD_REQUEST_BUDGET_REFUSED, 1));
+}
+
+/// Trims unused geometric-doubling tail capacity once a request is complete and returns the freed
+/// bytes to `lender`, keeping `charged_request == request.capacity()` before answer admission
+/// begins (A-948).
+pub(crate) fn trim_request_buffer<L: StoreLender>(
+  lender: &mut L,
+  request: &mut Vec<u8>,
+  charged_request: &mut u64,
+) {
+  if request.capacity() <= request.len() {
+    return;
+  }
+  request.shrink_to_fit();
+  let new_cap = u64::try_from(request.capacity()).unwrap_or(u64::MAX);
+  if new_cap < *charged_request {
+    let freed = charged_request.saturating_sub(new_cap);
+    *charged_request = new_cap;
+    lender.release_request(freed);
+  }
+}
+
+/// Drops buffered request bytes and returns their live shard-budget charge to `lender` (A-948).
+pub(crate) fn release_request_buffer<L: StoreLender>(
+  lender: &mut L,
+  request: &mut Vec<u8>,
+  charged_request: &mut u64,
+) {
+  *request = Vec::new();
+  let charged = std::mem::take(charged_request);
+  if charged > 0 {
+    lender.release_request(charged);
+  }
+}
+
 impl<L: StoreLender> Drop for Upload<L> {
   fn drop(&mut self) {
     self.reading.read();
+    release_request_buffer(
+      &mut self.lender,
+      &mut self.request,
+      &mut self.charged_request,
+    );
     if !self.resident.is_empty() {
       self.lender.let_go_finished(
         self.repository,
@@ -649,11 +851,20 @@ impl<L: StoreLender> Upload<L> {
       version,
       admission,
       request,
+      charged_request,
       generation,
+      admitted,
       fetch_turn,
       ..
     } = self;
     let unavailable = Failed(Status::SERVICE_UNAVAILABLE);
+    // Trim excess doubling tail capacity before computing answer admission so `charged_request +
+    // answer_room <= shard` and `wait_for_room`'s `room > *admitted` wakes on any live shard room
+    // growth without starving answers behind unused vector slack (A-948).
+    trim_request_buffer(lender, request, charged_request);
+    let answer_room = admitted.saturating_sub(*charged_request);
+    *admission = Admission::new(answer_room);
+    *admitted = answer_room;
     // A-718: the store's versions derived and encoded before a fetch is answered; a protocol v2 command other than
     // `fetch` reads neither (goal 93, r405: `git ls-remote` after a whole push waited 29 to 54 s for them).
     if fetches(*version, request) {

@@ -18,11 +18,18 @@
 //!
 //! **Bounds, derived** ([`Bounds::of_shard`]). An HTTP connection is a client of its shard, as the MCP edge counts one
 //! (`slates_mcp::http`, AUD-29-23): the edge serves as many at once as the shard seats clients (AC-2.6's admission limit,
-//! `DaemonConfig::clients_per_shard`), and each request may hold what one client's region holds
-//! (`RegionGeometry::total_bytes`): its head, its decoded path and every inflated byte of its body are charged to that
-//! room (`slates-http`'s admission). Together the connections' requests hold at most the client share of the shard's
-//! reserve, the share the seats were derived from. Beside its room a connection holds one read's bytes ([`READ_BYTES`],
-//! a TLS record whole) and its TLS session's buffers.
+//! `DaemonConfig::clients_per_shard`), and by default each request may hold what one client's region holds
+//! (`RegionGeometry::total_bytes`, e.g. `256 KiB`): its head, its decoded path, chunked trailers, and every inflated byte
+//! of its body are charged to that room (`slates-http`'s admission). Together default-route requests hold at most the
+//! client share of the shard's reserve, the share the seats were derived from. Authenticated `POST /git-upload-pack`
+//! requests (A-948) keep heads and chunked trailers bounded by one client region while admitting body inflation and
+//! buffered request bytes up to the repository's live `vcs_share::room`: `slates-http`'s `Gunzip` streams compressed
+//! bodies in `STEP_BYTES = 32 KiB` slices (RFC 1951 §3.2.5 deflate sliding window) so each slice is handed straight to
+//! `Upload::body`, charging actual `Vec::capacity()` growth live against the shard's `ShardBudget` across concurrent
+//! seats (`StoreLender::charge_request` / `release_request`, refusing typed `RequestChargeRefused` and counting
+//! `UPLOAD_REQUEST_BUDGET_REFUSED`) before inflating the next slice, trimming excess doubling slack before aligning
+//! answer admission to post-charge shard room. Beside its room a connection holds one read's bytes ([`READ_BYTES`], a
+//! TLS record whole) and its TLS session's buffers.
 //!
 //! **A wait past its bound marks its connection overdue; the most overdue is reaped when a seat is needed** (main's
 //! ruling, 2026-11-19, the rule g294 found for SSH). A connection's every read and write runs against its phase's bound
@@ -288,6 +295,12 @@ pub(crate) const REPLY_YIELDS: &str = "vcs_http.reply_yields";
 /// A service's exchange for one request: it takes the request's body a run at a time and gives its reply a run at a time,
 /// each run handed on before the next is asked (the engine writes before it reads again).
 pub(crate) trait Exchange {
+  /// Optional inflated gzip request-body ceiling for this exchange (A-948). `None` keeps the HTTP
+  /// edge's per-connection room (`Bounds::room`); `Some(room)` bounds `gunzip` to `room` while
+  /// keeping request heads and chunked trailers bounded by `Bounds::room`.
+  fn body_room(&self) -> Option<u64> {
+    None
+  }
   /// Takes one run of the request's body, its framing and coding removed.
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed>;
   /// The request's body has ended; `gone` resolves if its client goes while the service answers it.
@@ -586,6 +599,14 @@ pub(crate) enum ToolExchange<G, H, S> {
 }
 
 impl<G: Exchange, H: Exchange, S: Exchange> Exchange for ToolExchange<G, H, S> {
+  fn body_room(&self) -> Option<u64> {
+    match self {
+      Self::Git(exchange) => exchange.body_room(),
+      Self::Hg(exchange) => exchange.body_room(),
+      Self::Svn(exchange) => exchange.body_room(),
+    }
+  }
+
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
     match self {
       Self::Git(exchange) => exchange.body(run).await,
@@ -2011,6 +2032,7 @@ impl<S: Site> Parts<S> {
         status,
         exchange,
       } => {
+        let body_room = exchange.body_room();
         self.site.set_route_stage(RouteStage::Initial);
         self.service = Some(Started {
           exchange,
@@ -2023,6 +2045,7 @@ impl<S: Site> Parts<S> {
           fields,
           head_only,
           status,
+          body_room,
         });
         if !matches!(connection.phase(), Phase::Body | Phase::Reply) {
           self.service = None;

@@ -633,6 +633,46 @@ impl PackSource for NoPacks {
   }
 }
 
+/// Simulated live shard budget shared across concurrent test exchanges (R2: `&'static AtomicU64`, zero locks).
+struct SharedBudget {
+  remaining: std::sync::atomic::AtomicU64,
+}
+
+impl SharedBudget {
+  fn new(bytes: u64) -> &'static Self {
+    Box::leak(Box::new(Self {
+      remaining: std::sync::atomic::AtomicU64::new(bytes),
+    }))
+  }
+
+  fn remaining(&self) -> u64 {
+    self.remaining.load(std::sync::atomic::Ordering::Relaxed)
+  }
+
+  fn charge(&self, bytes: u64) -> Result<(), super::upload::RequestChargeRefused> {
+    if bytes == 0 {
+      return Ok(());
+    }
+    self
+      .remaining
+      .fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |left| left.checked_sub(bytes),
+      )
+      .map(|_| ())
+      .map_err(|_| super::upload::RequestChargeRefused::BudgetExceeded)
+  }
+
+  fn release(&self, bytes: u64) {
+    if bytes > 0 {
+      self
+        .remaining
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+  }
+}
+
 /// Lends the git repository `r.git`'s store, an empty one, and no other.
 #[derive(Clone, Copy)]
 struct Lends {
@@ -640,11 +680,18 @@ struct Lends {
   held: &'static EmptyRepository,
   /// The pack source.
   packs: NoPacks,
+  /// Live simulated shard budget shared across cloned lenders for concurrent-seat tests (A-948).
+  budget: &'static SharedBudget,
 }
 
 impl Lends {
   /// A lender of a fresh empty repository's store.
   fn empty() -> Lends {
+    Self::with_room(ROOM)
+  }
+
+  /// A lender reporting and charging against a shared `shard_room` budget.
+  fn with_room(shard_room: u64) -> Lends {
     let held = Box::leak(Box::new(EmptyRepository {
       repository: GitStore::new(GitFormat::Sha1),
       store: ContentStore::new(STORE_BUDGET, STORE_WINDOW).unwrap(),
@@ -652,6 +699,7 @@ impl Lends {
     Lends {
       held,
       packs: NoPacks,
+      budget: SharedBudget::new(shard_room),
     }
   }
 }
@@ -678,7 +726,15 @@ impl StoreLender for Lends {
   }
 
   fn room(&mut self, _repository: RepositoryId) -> Option<u64> {
-    Some(ROOM)
+    Some(self.budget.remaining())
+  }
+
+  fn charge_request(&mut self, bytes: u64) -> Result<(), super::upload::RequestChargeRefused> {
+    self.budget.charge(bytes)
+  }
+
+  fn release_request(&mut self, bytes: u64) {
+    self.budget.release(bytes);
   }
 
   fn lend<R>(
@@ -1727,4 +1783,876 @@ fn nit1_lfs_route_refused_preserves_proven_flag() {
     let (status, _, was_proven) = refusal(&decided);
     assert_eq!((status, was_proven), (expected_status, true));
   }
+}
+
+/// Shape: per-connection HTTP edge room (`256 KiB`) below a 6,000-want partial-clone fetch (`~300 KiB`).
+const EDGE_ROOM: u64 = 256 << 10;
+/// Shape: number of `want` lines in a >300 KiB Git protocol-v2 promisor fetch (`6,000 * 50 B`).
+const LARGE_WANTS: usize = 6_000;
+/// Shape: body chunk size (`32 KiB`) used to stream large upload-pack requests.
+const UPLOAD_CHUNK: usize = 32 << 10;
+
+/// Builds a Git protocol-v2 `command=fetch` request carrying `wants` distinct SHA-1 `want` lines.
+fn v2_fetch_with_wants(wants: usize) -> Vec<u8> {
+  use slates_git::pktline::{self, Packet};
+  let mut body = Vec::with_capacity(wants.saturating_mul(52));
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut body).unwrap();
+  pktline::write(Packet::Delim, &mut body).unwrap();
+  for index in 0..wants {
+    let line = format!("want {index:040x}\n");
+    pktline::write(Packet::Data(line.as_bytes()), &mut body).unwrap();
+  }
+  pktline::write(Packet::Data(b"filter blob:none\n"), &mut body).unwrap();
+  pktline::write(Packet::Data(b"done\n"), &mut body).unwrap();
+  pktline::write(Packet::Flush, &mut body).unwrap();
+  body
+}
+
+/// A-948: Do POST a >300 KiB (`6,000`-want) Git protocol-v2 `command=fetch` body to
+/// `UploadServices` configured with `edge_room = 256 KiB` and `shard_room = 1 MiB`, then POST a
+/// body exceeding `shard_room`. Expect: the >300 KiB request is admitted past the 256 KiB edge
+/// room and reaches upload-pack cleanly (zero `413`), while a request exceeding `shard_room` is
+/// refused with `Status::CONTENT_TOO_LARGE`.
+#[test]
+fn a948_http_upload_pack_admits_promisor_fetch_past_edge_room_up_to_shard_room() {
+  let body = v2_fetch_with_wants(LARGE_WANTS);
+  assert!(
+    body.len() as u64 > EDGE_ROOM,
+    "non-vacuity: request {} B must exceed 256 KiB edge room",
+    body.len()
+  );
+  let mut site = site(
+    Vec::new(),
+    UploadServices::new(Lends::with_room(ROOM), EDGE_ROOM, u64::MAX),
+  );
+  let length = format!("Content-Length: {}", body.len());
+  let post = request(
+    "POST",
+    "/r.git/git-upload-pack",
+    &[
+      OWNER_BEARER,
+      "Git-Protocol: version=2",
+      "Content-Type: application/x-git-upload-pack-request",
+      &length,
+    ],
+  );
+  let (_, _, mut exchange, _) = served(ready(site.answer(&head(&post), true)));
+  for chunk in body.chunks(UPLOAD_CHUNK) {
+    ready(exchange.body(chunk)).expect("promisor fetch >256 KiB must fit within shard room");
+  }
+  ready(exchange.body_end(ClientGone::never())).expect("body_end succeeds");
+  let answer = replies(&mut exchange).concat();
+  assert!(!answer.is_empty(), "upload-pack produced a Git v2 reply");
+
+  let tight_shard = EDGE_ROOM / 2;
+  let mut tight_site = site_with_lender(Lends::with_room(tight_shard), EDGE_ROOM);
+  let (_, _, mut tight_exchange, _) = served(ready(tight_site.answer(&head(&post), true)));
+  let mut refused = None;
+  for chunk in body.chunks(UPLOAD_CHUNK) {
+    if let Err(failed) = ready(tight_exchange.body(chunk)) {
+      refused = Some(failed);
+      break;
+    }
+  }
+  assert_eq!(refused, Some(Failed(Status::CONTENT_TOO_LARGE)));
+}
+
+/// Shape: number of `want` lines (`~600 KiB`) such that one request fits inside `ROOM` (`1 MiB`)
+/// while two concurrent requests together exceed `ROOM` (`~1.2 MiB > 1 MiB`).
+const CONCURRENT_WANTS: usize = 12_000;
+
+/// A-948: Do start two concurrent `POST /git-upload-pack` exchanges sharing a single 1 MiB
+/// `SharedBudget` (both snapshotting `room == 1 MiB` on start) and stream a ~600 KiB fetch into
+/// each. Expect: the first fills its buffer cleanly, the second fails with `413 Content Too Large`
+/// before combined buffered bytes exceed 1 MiB, dropping both exchanges returns 100% of the shared
+/// budget, and a third request succeeds and releases its budget when `reply()` finishes (before drop).
+#[test]
+fn a948_http_upload_pack_charges_concurrent_requests_against_shared_shard_budget() {
+  let body = v2_fetch_with_wants(CONCURRENT_WANTS);
+  let body_len = u64::try_from(body.len()).expect("body fits u64");
+  assert!(body_len < ROOM && body_len * 2 > ROOM);
+  let lender = Lends::with_room(ROOM);
+  let mut site = site_with_lender(lender, EDGE_ROOM);
+  let length = format!("Content-Length: {}", body.len());
+  let post = request(
+    "POST",
+    "/r.git/git-upload-pack",
+    &[
+      OWNER_BEARER,
+      "Git-Protocol: version=2",
+      "Content-Type: application/x-git-upload-pack-request",
+      &length,
+    ],
+  );
+  let (_, _, mut first, _) = served(ready(site.answer(&head(&post), true)));
+  let (_, _, mut second, _) = served(ready(site.answer(&head(&post), true)));
+  assert_eq!(
+    (first.body_room(), second.body_room()),
+    (Some(ROOM), Some(ROOM))
+  );
+  stream_body(&mut first, &body).expect("first request fits in 1 MiB shared budget");
+  let after_first = lender.budget.remaining();
+  assert!(
+    after_first <= ROOM - body_len,
+    "capacity-accurate charge must cover at least body_len ({body_len}), left {after_first}"
+  );
+  assert_eq!(
+    stream_body(&mut second, &body),
+    Err(Failed(Status::CONTENT_TOO_LARGE))
+  );
+  assert_eq!(
+    lender.budget.remaining(),
+    after_first,
+    "refused second request must release its partial charge immediately"
+  );
+  drop(second);
+  assert_eq!(lender.budget.remaining(), after_first);
+  drop(first);
+  assert_eq!(lender.budget.remaining(), ROOM);
+  let reply_body = v2_fetch_with_wants(LARGE_WANTS);
+  let reply_len = format!("Content-Length: {}", reply_body.len());
+  let reply_post = request(
+    "POST",
+    "/r.git/git-upload-pack",
+    &[
+      OWNER_BEARER,
+      "Git-Protocol: version=2",
+      "Content-Type: application/x-git-upload-pack-request",
+      &reply_len,
+    ],
+  );
+  assert_http_upload_pack_releases_budget_on_reply(&mut site, &reply_post, &reply_body, lender);
+}
+
+/// Streams `body` into `exchange` in [`UPLOAD_CHUNK`] slices, stopping at the first refusal.
+fn stream_body<E: Exchange>(exchange: &mut E, body: &[u8]) -> Result<(), Failed> {
+  for chunk in body.chunks(UPLOAD_CHUNK) {
+    ready(exchange.body(chunk))?;
+  }
+  Ok(())
+}
+
+/// Streams `body` into a fresh `POST /git-upload-pack` exchange, asserts a non-empty reply, and
+/// checks `lender` releases all [`ROOM`] bytes as soon as `reply()` completes (before drop).
+fn assert_http_upload_pack_releases_budget_on_reply(
+  site: &mut GitSite<Tokens, Held, UploadServices<Lends>>,
+  post: &[u8],
+  body: &[u8],
+  lender: Lends,
+) {
+  let (_, _, mut third, _) = served(ready(site.answer(&head(post), true)));
+  stream_body(&mut third, body).expect("third request succeeds after budget released");
+  ready(third.body_end(ClientGone::never())).expect("body_end succeeds");
+  assert!(!replies(&mut third).concat().is_empty());
+  assert_eq!(
+    lender.budget.remaining(),
+    ROOM,
+    "completed reply must release request budget before Drop"
+  );
+  drop(third);
+  assert_eq!(lender.budget.remaining(), ROOM);
+}
+
+/// Builds a [`GitSite`] backed by `lender` and `edge_room`.
+fn site_with_lender(lender: Lends, edge_room: u64) -> GitSite<Tokens, Held, UploadServices<Lends>> {
+  GitSite::new(
+    REALM.to_owned(),
+    edge_room,
+    Tokens,
+    Held {
+      rules: Vec::new(),
+      elsewhere: None,
+    },
+    UploadServices::new(lender, edge_room, u64::MAX),
+  )
+}
+
+/// Shape: single-shard loopback daemon count for the live HTTP partial-clone E2E test.
+const LIVE_HTTP_SHARDS: u16 = 1;
+/// Shape: repository name served by the live HTTP partial-clone E2E daemon.
+const LIVE_HTTP_REPO: &str = "r.git";
+/// Shape: Basic password enrolled for the live HTTP partial-clone E2E daemon.
+const LIVE_HTTP_TOKEN: &str = "owner-token";
+/// Shape: small `http.postBuffer` (`64 KiB`) forcing stock `git` to stream an uncompressed chunked POST.
+const CHUNKED_POST_BUFFER: &str = "http.postBuffer=65536";
+/// Format: environment variable prefix stripped from child `git` processes for full test isolation.
+const GIT_ENV_PREFIX: &[u8] = b"GIT_";
+/// Format: core `GIT_*` variables always explicitly removed so `Command::get_envs()` and child
+/// processes never inherit caller repository or config overrides.
+const CORE_GIT_ENV_REMOVALS: &[&str] = &[
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_SYSTEM",
+];
+
+/// Scratch directory under `<target>/tmp`, scoped by process and sequence id, removed on drop.
+struct LiveGitScratch(std::path::PathBuf);
+
+impl LiveGitScratch {
+  /// Creates an empty scratch directory and empty global gitconfig under `<target>/tmp`.
+  #[allow(clippy::disallowed_methods)] // Test-only scratch directory under <target>/tmp (matching vcs_http/tests/svn.rs).
+  fn new() -> Self {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let executable = std::env::current_exe().expect("the test binary's path");
+    let target = executable
+      .ancestors()
+      .nth(3)
+      .expect("the build output above the test binary");
+    let path = target.join("tmp").join(format!(
+      "slates-a948-http-{}-{}",
+      std::process::id(),
+      NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).expect("the scratch directory");
+    std::fs::write(path.join("empty.gitconfig"), b"").expect("the empty global gitconfig");
+    Self(path)
+  }
+}
+
+impl Drop for LiveGitScratch {
+  #[allow(clippy::disallowed_methods)] // Test-only scratch directory cleanup (matching vcs_http/tests/svn.rs).
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+/// Stops a [`crate::test_store::StoredDaemon`] when dropped so assertions never leak a daemon.
+struct LiveHttpDaemon(Option<crate::test_store::StoredDaemon>);
+
+impl Drop for LiveHttpDaemon {
+  fn drop(&mut self) {
+    if let Some(daemon) = self.0.take() {
+      daemon.stop();
+    }
+  }
+}
+
+/// Starts a single-shard cleartext loopback HTTP daemon with `r.git` and [`LIVE_HTTP_TOKEN`] enrolled.
+fn start_live_http_daemon() -> (LiveHttpDaemon, u16) {
+  use slates_ipc::protocol::{
+    CredentialMaterial, ObjectFormat as WireFormat, Principal as WirePrincipal, ReplyBody,
+    RequestBody, VcsTool as WireTool,
+  };
+  use slates_rt::tcp::{Ipv4Addr, SocketAddrV4};
+  static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+  let profile = crate::daemon::test_profile();
+  let instance = format!(
+    "vcs-http-a948-{}-{}",
+    std::process::id(),
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+  );
+  let mut config = crate::DaemonConfig::derive(&profile, &instance, Some(LIVE_HTTP_SHARDS));
+  config.vcs_http = Some(crate::config::VcsHttpConfig {
+    address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    identity: None,
+  });
+  let daemon = crate::test_store::StoredDaemon::start(
+    "vcs-http-a948",
+    &profile,
+    config,
+    crate::daemon::SegmentSource::Create { name: instance },
+  )
+  .expect("the daemon starts");
+  daemon.bootstrap(true).expect("the daemon bootstraps");
+  let port = daemon.vcs_http_port().expect("the HTTP edge started");
+  let shards: Vec<u16> = daemon.shards().iter().map(|shard| shard.0).collect();
+  crate::test_patience::serving_at(port, &shards);
+  crate::test_store::create_on(
+    &daemon,
+    0,
+    &principal(OWNER),
+    (LIVE_HTTP_REPO, WireTool::Git, WireFormat::Sha1, "main"),
+  );
+  let id = crate::credentials::token_id(LIVE_HTTP_TOKEN.as_bytes());
+  let cram_md5_contexts = crate::credentials::cram_md5_contexts(LIVE_HTTP_TOKEN.as_bytes());
+  let reply = crate::daemon::observe_at(&daemon, 0, move |state| {
+    let proves = WirePrincipal::Uid {
+      host: 0,
+      uid: OWNER,
+    };
+    let material = CredentialMaterial::HttpToken {
+      id,
+      cram_md5_contexts,
+    };
+    let proof = crate::credentials::enroll_proof(&state.issuer_secret, &proves, &material, None);
+    crate::verbs::dispatch(
+      state,
+      1,
+      &principal(OWNER),
+      RequestBody::EnrollCredential {
+        principal: proves,
+        material,
+        expires_ns: None,
+        proof,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::CredentialEnrolled { id });
+  (LiveHttpDaemon(Some(daemon)), port)
+}
+
+/// Format: proxy environment variables removed from isolated loopback `git` test commands so
+/// ambient host proxies never intercept `127.0.0.1` traffic.
+const PROXY_ENV_REMOVALS: &[&str] = &[
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+];
+
+/// Builds a `git` command isolated from every inherited `GIT_*` variable in `inherited_keys`,
+/// host/user Git config, proxy variables, and terminal prompts.
+fn isolated_git_from(
+  home: &std::path::Path,
+  inherited_keys: impl IntoIterator<Item = std::ffi::OsString>,
+) -> std::process::Command {
+  let mut command = std::process::Command::new("git");
+  for key in CORE_GIT_ENV_REMOVALS {
+    command.env_remove(key);
+  }
+  for key in PROXY_ENV_REMOVALS {
+    command.env_remove(key);
+  }
+  for key in inherited_keys {
+    if key
+      .to_string_lossy()
+      .as_bytes()
+      .get(..GIT_ENV_PREFIX.len())
+      .is_some_and(|prefix| prefix.eq_ignore_ascii_case(GIT_ENV_PREFIX))
+    {
+      command.env_remove(&key);
+    }
+  }
+  command
+    .env("HOME", home)
+    .env("XDG_CONFIG_HOME", home)
+    .env("NO_PROXY", "127.0.0.1")
+    .env("no_proxy", "127.0.0.1")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_CONFIG_GLOBAL", home.join("empty.gitconfig"))
+    .env("GIT_TERMINAL_PROMPT", "0");
+  command
+}
+
+/// Builds a `git` command isolated from all inherited `GIT_*` env vars, host/user Git config, and terminal prompts.
+fn isolated_git(home: &std::path::Path) -> std::process::Command {
+  isolated_git_from(home, std::env::vars_os().map(|(key, _)| key))
+}
+
+/// Returns whether stock `git` is available on `PATH`.
+fn stock_git_available() -> bool {
+  std::process::Command::new("git")
+    .arg("--version")
+    .stdin(std::process::Stdio::null())
+    .output()
+    .is_ok_and(|out| out.status.success())
+}
+
+/// Runs `git` with `args` and `extra_envs`, asserting exit status 0 and returning `(stdout, stderr)`.
+fn run_git_with_env(
+  home: &std::path::Path,
+  args: &[&str],
+  extra_envs: &[(&str, &str)],
+) -> (String, String) {
+  let mut command = isolated_git(home);
+  for (key, value) in extra_envs {
+    command.env(key, value);
+  }
+  let out = command
+    .args(args)
+    .stdin(std::process::Stdio::null())
+    .output()
+    .expect("git runs");
+  assert!(
+    out.status.success(),
+    "git {args:?} failed ({:?}):\nstdout: {}\nstderr: {}",
+    out.status.code(),
+    String::from_utf8_lossy(&out.stdout),
+    String::from_utf8_lossy(&out.stderr)
+  );
+  (
+    String::from_utf8_lossy(&out.stdout).into_owned(),
+    String::from_utf8_lossy(&out.stderr).into_owned(),
+  )
+}
+
+/// Runs `git` with `args`, asserting exit status 0 and returning stdout.
+fn run_git_ok(home: &std::path::Path, args: &[&str]) -> String {
+  run_git_with_env(home, args, &[]).0
+}
+
+/// Returns whether `GIT_TRACE_CURL` stderr recorded a client-sent request header whose trimmed
+/// line after `=> Send header:` equals `expected` (case-insensitive), ignoring response headers
+/// and substring matches.
+fn has_curl_send_header(stderr: &str, expected: &str) -> bool {
+  let needle = expected.trim().to_ascii_lowercase();
+  stderr.lines().any(|line| {
+    let lower = line.to_ascii_lowercase();
+    lower
+      .split_once("=> send header:")
+      .is_some_and(|(_, header)| header.trim() == needle)
+  })
+}
+
+/// Imports [`LARGE_WANTS`] distinct blobs into a fresh local repo via `git fast-import` and pushes to `url`.
+fn seed_large_repo_via_git(scratch: &std::path::Path, url: &str) {
+  use std::io::Write;
+  let seed = scratch.join("seed");
+  let seed_str = seed.to_str().expect("utf8 path");
+  run_git_ok(scratch, &["init", "-q", "-b", "main", seed_str]);
+  let mut child = isolated_git(scratch)
+    .args(["-C", seed_str, "fast-import", "--quiet"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .expect("git fast-import spawns");
+  {
+    let mut stdin = child.stdin.take().expect("fast-import stdin");
+    writeln!(
+      stdin,
+      "commit refs/heads/main\ncommitter Test <test@example.com> 1700000000 +0000\ndata 5\nseed\n"
+    )
+    .expect("header");
+    for index in 0..LARGE_WANTS {
+      let body = format!("blob {index:04}\n");
+      writeln!(
+        stdin,
+        "M 100644 inline f{index:04}.txt\ndata {}",
+        body.len()
+      )
+      .expect("entry");
+      stdin.write_all(body.as_bytes()).expect("blob bytes");
+    }
+    writeln!(stdin, "done").expect("done");
+  }
+  let import = child.wait_with_output().expect("fast-import exits");
+  assert!(
+    import.status.success(),
+    "fast-import failed: {}",
+    String::from_utf8_lossy(&import.stderr)
+  );
+  run_git_ok(scratch, &["-C", seed_str, "push", "-q", url, "main"]);
+}
+
+/// Runs stock `git clone --filter=blob:none` with `extra_args`, asserts `GIT_TRACE_CURL`
+/// recorded `expected_send_header` on a client-sent request header, and verifies all [`LARGE_WANTS`] blobs.
+fn verify_stock_git_partial_clone(
+  scratch: &std::path::Path,
+  url: &str,
+  name: &str,
+  extra_args: &[&str],
+  expected_send_header: &str,
+) {
+  let dst = scratch.join(name);
+  let dst_str = dst.to_str().expect("utf8 path");
+  let mut args = extra_args.to_vec();
+  args.extend([
+    "-c",
+    "protocol.version=2",
+    "clone",
+    "--filter=blob:none",
+    url,
+    dst_str,
+  ]);
+  let (_, stderr) = run_git_with_env(
+    scratch,
+    &args,
+    &[("GIT_TRACE_CURL", "1"), ("GIT_TRACE_CURL_NO_DATA", "1")],
+  );
+  assert!(
+    has_curl_send_header(&stderr, expected_send_header),
+    "non-vacuity ({name}): expected client request header `{expected_send_header}` in GIT_TRACE_CURL stderr:\n{stderr}"
+  );
+  let filter = run_git_ok(
+    scratch,
+    &[
+      "-C",
+      dst_str,
+      "config",
+      "--get",
+      "remote.origin.partialclonefilter",
+    ],
+  );
+  assert_eq!(filter.trim(), "blob:none");
+  let listed = run_git_ok(scratch, &["-C", dst_str, "ls-files"]);
+  assert_eq!(listed.lines().count(), LARGE_WANTS);
+  for index in 0..LARGE_WANTS {
+    let file_name = format!("f{index:04}.txt");
+    let expected = format!("blob {index:04}\n");
+    assert_eq!(
+      std::fs::read(dst.join(&file_name)).expect("checked-out blob"),
+      expected.as_bytes(),
+      "blob mismatch at {file_name}"
+    );
+  }
+}
+
+/// A-948: Do inspect `Command::get_envs()` on `isolated_git` and `isolated_git_from` with simulated
+/// inherited `GIT_*` variables (without mutating process environment). Expect: `GIT_DIR`,
+/// `GIT_CONFIG_PARAMETERS`, and arbitrary `GIT_*` keys are explicitly removed (`None`), non-`GIT_`
+/// keys stay untouched, and `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL`,
+/// and `GIT_TERMINAL_PROMPT=0` are explicitly set.
+#[test]
+fn a948_isolated_git_strips_inherited_git_env_vars() {
+  use std::ffi::{OsStr, OsString};
+  let home = std::path::Path::new("isolated-home");
+  let direct_cmd = isolated_git(home);
+  let direct_envs: std::collections::BTreeMap<&OsStr, Option<&OsStr>> =
+    direct_cmd.get_envs().collect();
+  assert_eq!(direct_envs.get(OsStr::new("GIT_DIR")), Some(&None));
+  assert_eq!(
+    direct_envs.get(OsStr::new("GIT_CONFIG_PARAMETERS")),
+    Some(&None)
+  );
+  assert_isolated_git_config_and_proxy_envs(&direct_envs, home);
+
+  let inherited = [
+    OsString::from("GIT_DIR"),
+    OsString::from("GIT_CONFIG_PARAMETERS"),
+    OsString::from("GIT_CUSTOM_FUTURE_FLAG"),
+    OsString::from("git_lower_case_override"),
+    OsString::from("GIT_CONFIG_GLOBAL"),
+    OsString::from("PATH"),
+  ];
+  let from_cmd = isolated_git_from(home, inherited);
+  let from_envs: std::collections::BTreeMap<&OsStr, Option<&OsStr>> = from_cmd.get_envs().collect();
+  assert_eq!(
+    from_envs.get(OsStr::new("GIT_CUSTOM_FUTURE_FLAG")),
+    Some(&None)
+  );
+  assert_eq!(
+    from_envs.get(OsStr::new("git_lower_case_override")),
+    Some(&None)
+  );
+  assert_eq!(
+    from_envs.get(OsStr::new("GIT_CONFIG_GLOBAL")),
+    Some(&Some(home.join("empty.gitconfig").as_os_str()))
+  );
+  assert!(!from_envs.contains_key(OsStr::new("PATH")));
+}
+
+/// A-948: Do start a live loopback HTTP daemon, push a commit containing 6,000 distinct blobs
+/// (~300 KiB promisor fetch > 256/272 KiB edge room), and clone with real unmodified stock `git`
+/// using `git clone --filter=blob:none` in BOTH default gzipped-POST mode (`http.postBuffer=1MiB`)
+/// and uncompressed chunked-POST mode (`http.postBuffer=64KiB`). Expect: both clones exit 0,
+/// `GIT_TRACE_CURL` proves `Content-Encoding: gzip` on `clone-gzip` and `Transfer-Encoding: chunked`
+/// on `clone-chunked`, both keep `remote.origin.partialclonefilter=blob:none`, and both check out
+/// all 6,000 blobs intact.
+#[test]
+fn a948_live_stock_git_partial_clone_over_http_gzip_and_chunked() {
+  if !stock_git_available() {
+    eprintln!("skipping live stock git HTTP partial-clone test: git not found on PATH");
+    return;
+  }
+  let scratch = LiveGitScratch::new();
+  let (_daemon, port) = start_live_http_daemon();
+  let url = format!("http://git:{LIVE_HTTP_TOKEN}@127.0.0.1:{port}/{LIVE_HTTP_REPO}");
+  seed_large_repo_via_git(&scratch.0, &url);
+  verify_stock_git_partial_clone(
+    &scratch.0,
+    &url,
+    "clone-gzip",
+    &[],
+    "Content-Encoding: gzip",
+  );
+  verify_stock_git_partial_clone(
+    &scratch.0,
+    &url,
+    "clone-chunked",
+    &["-c", CHUNKED_POST_BUFFER],
+    "Transfer-Encoding: chunked",
+  );
+}
+
+/// Lender wrapper simulating an unlent shard thread (`RequestChargeRefused::StateUnlent`).
+#[derive(Clone, Copy)]
+struct UnlentChargeLender(Lends);
+
+impl StoreLender for UnlentChargeLender {
+  type Packs = NoPacks;
+  type Hold = (RepositoryId, Principal);
+
+  fn holds(&self, id: RepositoryId) -> bool {
+    self.0.holds(id)
+  }
+
+  fn room(&mut self, repository: RepositoryId) -> Option<u64> {
+    self.0.room(repository)
+  }
+
+  fn charge_request(&mut self, _bytes: u64) -> Result<(), super::upload::RequestChargeRefused> {
+    Err(super::upload::RequestChargeRefused::StateUnlent)
+  }
+
+  fn hold(&mut self, id: RepositoryId, reader: &Principal) -> Option<Self::Hold> {
+    self.0.hold(id, reader)
+  }
+
+  fn lend_held<R>(
+    &mut self,
+    hold: &Self::Hold,
+    step: impl FnOnce(&UploadServed<'_>, &mut NoPacks) -> R,
+  ) -> Option<R> {
+    self.0.lend_held(hold, step)
+  }
+
+  fn lend<R>(
+    &mut self,
+    asked: (RepositoryId, &Principal),
+    step: impl FnOnce(&UploadServed<'_>, &mut NoPacks) -> R,
+  ) -> Option<R> {
+    self.0.lend(asked, step)
+  }
+
+  fn lend_objects<R>(
+    &mut self,
+    id: RepositoryId,
+    step: impl FnOnce(&UploadServed<'_>, &mut NoPacks) -> R,
+  ) -> Option<R> {
+    self.0.lend_objects(id, step)
+  }
+}
+
+/// Builds a ~10 KiB `ls-refs` request whose answer needs <1 KiB of `Admission` so a small
+/// shard room growth (< `charged_request`) suffices to wake a held answer (A-948).
+fn large_ls_refs_request() -> Vec<u8> {
+  use slates_git::pktline::{self, Packet};
+  let mut body = Vec::new();
+  pktline::write(Packet::Data(b"command=ls-refs\n"), &mut body).unwrap();
+  pktline::write(Packet::Delim, &mut body).unwrap();
+  let prefix = format!("ref-prefix {}\n", "a".repeat(1000));
+  for _ in 0..10 {
+    pktline::write(Packet::Data(prefix.as_bytes()), &mut body).unwrap();
+  }
+  pktline::write(Packet::Flush, &mut body).unwrap();
+  body
+}
+
+/// A-948: Do (1) stream a ~10 KiB `ls-refs` HTTP upload-pack request whose initial shard room
+/// leaves only 16 B after request buffering so the answer is held for room, then release 4 KiB
+/// (< charged_request, so post-charge `room < initial_room`) and poll `reply()` non-blockingly;
+/// and (2) feed a request body against a lender returning `RequestChargeRefused::StateUnlent`.
+/// Expect: (1) `wait_for_room` wakes immediately on the small growth (proving `admitted` tracks
+/// post-charge `answer_room`) and returns the full budget on completion; (2) `StateUnlent` maps
+/// cleanly to `503 Service Unavailable`.
+#[test]
+fn a948_http_held_answer_wakes_on_small_room_growth_and_unlent_returns_503() {
+  let body = large_ls_refs_request();
+  let body_len = u64::try_from(body.len()).expect("body fits u64");
+  let initial_room = body_len + 16;
+  let small_growth = 4u64 << 10;
+  assert!(
+    small_growth < body_len && 16 + small_growth < initial_room,
+    "non-vacuity: growth {small_growth} must stay strictly below pre-charge room {initial_room}"
+  );
+  let lender = Lends::with_room(initial_room);
+  let mut http_site = site_with_lender(lender, EDGE_ROOM);
+  let length = format!("Content-Length: {}", body.len());
+  let post = request(
+    "POST",
+    "/r.git/git-upload-pack",
+    &[
+      OWNER_BEARER,
+      "Git-Protocol: version=2",
+      "Content-Type: application/x-git-upload-pack-request",
+      &length,
+    ],
+  );
+  let (_, _, mut exchange, _) = served(ready(http_site.answer(&head(&post), true)));
+  stream_body(&mut exchange, &body).expect("request fits in initial_room");
+  ready(exchange.body_end(ClientGone::never())).expect("body_end holds answer cleanly");
+  assert_eq!(lender.budget.remaining(), 16);
+
+  // Release strictly less than `charged_request`: post-charge room (16 + 4 KiB) stays below
+  // `initial_room`, yet must still wake `wait_for_room` on the very next poll (no sleep).
+  lender.budget.release(small_growth);
+  let answer = replies(&mut exchange).concat();
+  assert_eq!(answer, b"0000");
+  assert_eq!(lender.budget.remaining(), initial_room + small_growth);
+
+  // `RequestChargeRefused::StateUnlent` returns `503 Service Unavailable`.
+  let mut unlent_site = GitSite::new(
+    REALM.to_owned(),
+    EDGE_ROOM,
+    Tokens,
+    Held {
+      rules: Vec::new(),
+      elsewhere: None,
+    },
+    UploadServices::new(
+      UnlentChargeLender(Lends::with_room(ROOM)),
+      EDGE_ROOM,
+      u64::MAX,
+    ),
+  );
+  let (_, _, mut unlent_exchange, _) = served(ready(unlent_site.answer(&head(&post), true)));
+  assert_eq!(
+    ready(unlent_exchange.body(&body[..64])),
+    Err(Failed(Status::SERVICE_UNAVAILABLE))
+  );
+}
+
+/// Reads from `stream` until the HTTP response head (`\r\n\r\n`) has been received.
+fn read_http_head(stream: &mut std::net::TcpStream) -> Vec<u8> {
+  use std::io::Read;
+  let mut buf = Vec::new();
+  let mut chunk = [0u8; 256];
+  while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+    let read = stream.read(&mut chunk).expect("read HTTP head");
+    assert!(read > 0, "EOF before HTTP head");
+    buf.extend_from_slice(&chunk[..read]);
+  }
+  buf
+}
+
+/// Drains all `admittable` bytes on `daemon` shard 0 and returns `(drained, before_refused)`.
+fn drain_shard_admittable(daemon: &crate::daemon::Daemon, counter: &'static str) -> (u64, u64) {
+  crate::daemon::observe_at(daemon, 0, move |state| {
+    let before = state.refusals.get(counter).copied().unwrap_or(0);
+    let mut total = 0u64;
+    loop {
+      let avail = state.store.admittable();
+      if avail == 0 || state.store.grow(avail).is_err() {
+        break;
+      }
+      total = total.saturating_add(avail);
+    }
+    (total, before)
+  })
+}
+
+/// A-948: Do (1) call `ShardStores::charge_request` outside a shard thread, and (2) start a live
+/// `POST /r.git/git-upload-pack` request while shard room is wide (wait for `AtHead` `200 OK`),
+/// drain `ShardBudget` to `admittable == 0`, then send the request body bytes. Expect: (1) unlent
+/// thread returns `Err(RequestChargeRefused::StateUnlent)`, and (2) the live HTTP connection hits
+/// `ShardStores::charge_request` -> `BudgetExceeded`, aborts cleanly, and increments
+/// `UPLOAD_REQUEST_BUDGET_REFUSED` by 1.
+#[test]
+fn a948_shard_stores_request_charge_refused_is_typed_and_counted() {
+  use crate::vcs_http::git::upload::{RequestChargeRefused, UPLOAD_REQUEST_BUDGET_REFUSED};
+  use crate::vcs_store::upload::ShardStores;
+  use std::io::{Read, Write};
+
+  assert_eq!(
+    ShardStores.charge_request(64),
+    Err(RequestChargeRefused::StateUnlent)
+  );
+  let (daemon, port) = start_live_http_daemon();
+  let daemon_ref = daemon.0.as_ref().expect("running daemon");
+  let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect HTTP edge");
+  let body = v2_fetch_with_wants(16);
+  let head_wire = format!(
+    "POST /{LIVE_HTTP_REPO}/git-upload-pack HTTP/1.1\r\n\
+     Host: 127.0.0.1:{port}\r\n\
+     {OWNER_BASIC}\r\n\
+     Git-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\n\
+     Content-Length: {}\r\n\r\n",
+    body.len()
+  );
+  tcp.write_all(head_wire.as_bytes()).expect("write head");
+  let resp_head = read_http_head(&mut tcp);
+  assert!(resp_head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+  let (drained, before) = drain_shard_admittable(daemon_ref, UPLOAD_REQUEST_BUDGET_REFUSED);
+  let _ = tcp.write_all(&body);
+  let mut tail = Vec::new();
+  let _ = tcp.read_to_end(&mut tail);
+
+  let after = crate::daemon::observe_at(daemon_ref, 0, move |state| {
+    if drained > 0 {
+      state
+        .store
+        .budget
+        .release(slates_mem::budget::Reservation { bytes: drained });
+    }
+    state
+      .refusals
+      .get(UPLOAD_REQUEST_BUDGET_REFUSED)
+      .copied()
+      .unwrap_or(0)
+  });
+  assert_eq!(after.saturating_sub(before), 1);
+}
+
+/// Asserts that an isolated `git` command pins Git config, disables prompts, sets loopback
+/// `NO_PROXY`/`no_proxy`, and explicitly removes every ambient proxy variable. On Windows,
+/// Rust's `Command::get_envs()` case-folds ASCII keys (`EnvKey`), so lookups match ASCII
+/// case-insensitively there while POSIX checks both exact casings.
+fn assert_isolated_git_config_and_proxy_envs(
+  envs: &std::collections::BTreeMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>>,
+  home: &std::path::Path,
+) {
+  fn lookup<'a>(
+    envs: &std::collections::BTreeMap<&'a std::ffi::OsStr, Option<&'a std::ffi::OsStr>>,
+    key: &str,
+    fold_case: bool,
+  ) -> Option<Option<&'a std::ffi::OsStr>> {
+    if !fold_case {
+      return envs.get(std::ffi::OsStr::new(key)).copied();
+    }
+    envs
+      .iter()
+      .find(|(present, _)| present.to_string_lossy().eq_ignore_ascii_case(key))
+      .map(|(_, value)| *value)
+  }
+
+  let fold_case = cfg!(windows);
+  let global_cfg = home.join("empty.gitconfig");
+  let expected_set = [
+    ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
+    ("GIT_CONFIG_GLOBAL", global_cfg.as_os_str()),
+    ("GIT_TERMINAL_PROMPT", std::ffi::OsStr::new("0")),
+    ("NO_PROXY", std::ffi::OsStr::new("127.0.0.1")),
+    ("no_proxy", std::ffi::OsStr::new("127.0.0.1")),
+  ];
+  for (key, value) in expected_set {
+    assert_eq!(lookup(envs, key, fold_case), Some(Some(value)), "key={key}");
+  }
+  for proxy_key in PROXY_ENV_REMOVALS {
+    assert_eq!(
+      lookup(envs, proxy_key, fold_case),
+      Some(None),
+      "key={proxy_key}"
+    );
+  }
+}
+
+/// A-948: Do match `GIT_TRACE_CURL` lines with `has_curl_send_header`. Expect: exact
+/// `=> Send header: Content-Encoding: gzip` matches (with or without timestamp prefix), while
+/// `<= Recv header:` and prefix/suffix header variations are rejected.
+#[test]
+fn a948_has_curl_send_header_matches_exact_send_header_only() {
+  let expected = "Content-Encoding: gzip";
+  assert!(has_curl_send_header(
+    "=> Send header: Content-Encoding: gzip",
+    expected
+  ));
+  assert!(has_curl_send_header(
+    "12:34:56.789 http.c:838 => Send header: content-encoding: gzip\r\n",
+    expected
+  ));
+  assert!(!has_curl_send_header(
+    "<= Recv header: Content-Encoding: gzip",
+    expected
+  ));
+  assert!(!has_curl_send_header(
+    "=> Send header: X-Original-Content-Encoding: gzip",
+    expected
+  ));
+  assert!(!has_curl_send_header(
+    "=> Send header: Content-Encoding: gzip-other",
+    expected
+  ));
 }

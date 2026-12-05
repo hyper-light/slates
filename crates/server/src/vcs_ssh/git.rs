@@ -3,16 +3,19 @@
 //! store lent a step at a time by the HTTP edge's [`StoreLender`] (A-625 part 3), so both edges reach a store one way.
 //!
 //! **The session.** Over SSH, upload-pack speaks first: the advertisement (`Asked::Advertise`) is written as soon as the
-//! command starts. Then each request is read whole as the client's bytes arrive: `v2::request::whole_len` measures the
-//! first whole request the held input begins with (A-640 part 2: "or what `request::whole_len` measured of an SSH
-//! session's input"), which is consumed, served (`Asked::Request`) and answered. A flush alone ends the session
-//! (`Answer::ends_session`), and the command exits 0. A request upload-pack refuses is answered in git's words (`ERR`,
-//! or band 3 under `sideband-all`) and then ends the session with git's `die` status, 128, as git's own server dies on
-//! such a request (`serve.c` at `e1ec09b2`: "invalid command", "unknown capability") \[C\]; bytes that are no pkt-lines are
-//! handed to upload-pack whole, which answers them so. The end of the client's input before a request's first packet is
-//! whole ends the session, 0; its end inside a request is refused in git's words with `die`'s status, as git's reader is
-//! gentle on the end of its input only until it has peeked a request's first packet (`serve.c` `process_request` clears
-//! `PACKET_READ_GENTLE_ON_EOF` then, and `pkt-line.c` `get_packet_data` dies at a later short read) \[C\].
+//! command starts. Then each request is accumulated incrementally from complete pkt-lines as the client's bytes arrive
+//! (A-948: each complete pkt-line before the terminating flush is drained from the channel's input buffer into a
+//! shard-bounded accumulator and reported in [`Stepped::consumed`] so the SSH edge emits `SSH_MSG_CHANNEL_WINDOW_ADJUST`
+//! for partial-clone promisor fetches larger than the 256 KiB channel window, stopping strictly at the flush boundary so
+//! pipelined bytes of the next request stay untouched), then served (`Asked::Request`) and answered. A flush alone ends
+//! the session (`Answer::ends_session`), and the command exits 0. A request upload-pack refuses is answered in git's
+//! words (`ERR`, or band 3 under `sideband-all`) and then ends the session with git's `die` status, 128, as git's own
+//! server dies on such a request (`serve.c` at `e1ec09b2`: "invalid command", "unknown capability") \[C\]; bytes that are
+//! no pkt-lines are handed to upload-pack whole (within the shard's room), which answers them so. The end of the client's
+//! input before a request's first packet is whole ends the session, 0; its end inside a request is refused in git's words
+//! with `die`'s status, as git's reader is gentle on the end of its input only until it has peeked a request's first
+//! packet (`serve.c` `process_request` clears `PACKET_READ_GENTLE_ON_EOF` then, and `pkt-line.c` `get_packet_data` dies
+//! at a later short read) \[C\].
 //!
 //! **Protocols.** A session is served at protocol v2, which git's client speaks over SSH by default (slates-git's
 //! `upload` module doc: since git 2.26), asking for it through `GIT_PROTOCOL`, the session channel's one `env`. A
@@ -27,8 +30,11 @@
 //! one, and answered in turns as it does (A-745:
 //! a fetch's pack's objects chosen within the shard's step quantum as the answer is written). An answer is written
 //! one whole pkt-line's room a step (`pktline::MAX_LEN`, the format's own limit), and the edge steps the command again only
-//! once that step's bytes have gone to the channel, so the output held is a packet at most. The input held is at most the
-//! channel's window, which the session refuses to exceed; what a request consumed is given back to it.
+//! once that step's bytes have gone to the channel, so the output held is a packet at most. The unconsumed input held is
+//! at most the channel's window, while an in-progress request's accumulated pkt-lines are bounded by the repository's
+//! shard room ([`StoreLender::room`], A-948) and charged live against `ShardBudget` across concurrent seats
+//! ([`StoreLender::charge_request`], [`StoreLender::release_request`]), refusing with git's `die` status past it while
+//! still allowing a standalone session-ending `0000` flush to exit 0 under transient `shard < 4`.
 //!
 //! **git's keepalive** (A-722's on the fetch, as the HTTP edge's `vcs_http::git::upload`). An answer's step may write
 //! nothing: its pack's objects still being chosen after the `packfile` section's head is written, or its source framing
@@ -47,10 +53,12 @@ use slates_git::Admission;
 use slates_git::http::Version;
 use slates_git::pktline::{self, MAX_LEN};
 use slates_git::upload::{self, Answer, Asked, PackSource, Served, Written};
-use slates_git::v2::request::whole_len;
 
 use super::site::{ClientGone, Command, GIT_DIE_STATUS, Next, Refused, Stepped};
 use crate::vcs_http::git::StoreLender;
+use crate::vcs_http::git::upload::{
+  RequestChargeRefused, release_request_buffer, reserve_request_bytes, trim_request_buffer,
+};
 
 /// Format: git's error packet's prefix (gitprotocol-pack: an `ERR` pkt-line, whose reason the client shows).
 const ERR: &[u8] = b"ERR ";
@@ -86,6 +94,177 @@ fn hung_up() -> Refused {
   }
 }
 
+/// The words a session whose incoming request exceeds its shard's derived room ends with (A-948).
+fn past_room() -> Refused {
+  Refused {
+    stderr: b"fatal: upload-pack: the request needs more room than the server admits\n".to_vec(),
+    exit_status: GIT_DIE_STATUS,
+  }
+}
+
+/// What `UploadCommand::serve` is answering (A-948: avoids cloning `self.request` across retries).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServeKind {
+  /// The initial protocol-v2 capability advertisement.
+  Advertise,
+  /// The protocol-v2 command request currently stored in `UploadCommand::request`.
+  Request,
+}
+
+/// Outcome of draining complete pkt-lines from the channel input buffer into [`IncomingRequest`].
+enum Drain {
+  /// Reached `Packet::Flush` ending a non-empty request; the integer is the bytes drained from `input`.
+  Complete(usize),
+  /// Malformed pkt-line bytes were drained into the request for upload-pack to answer `ERR`.
+  Malformed(usize),
+  /// Zero or more complete prefix pkt-lines were drained; awaiting more bytes or EOF.
+  Partial(usize),
+}
+
+/// Outcome of scanning `UploadCommand::input` for the next protocol-v2 request (A-948).
+enum Scan {
+  /// A complete request ending at `Packet::Flush` (or malformed bytes to be refused by upload-pack),
+  /// carrying the shard room queried once when this request began and the live budget bytes charged.
+  Ready {
+    request: Vec<u8>,
+    consumed: usize,
+    room: u64,
+    charged: u64,
+  },
+  /// A standalone session-ending `0000` flush packet: exits 0 cleanly without encoding or forking.
+  EndSession { consumed: usize },
+  /// Only prefix packets were drained; awaiting more input or EOF.
+  Partial { consumed: usize },
+}
+
+/// Format: Git's 4-byte `0000` flush packet, allowed to end an SSH session cleanly even when
+/// transient shard room is below four bytes (A-948).
+const SESSION_FLUSH: &[u8] = b"0000";
+
+/// One Git protocol-v2 request being accumulated from the SSH channel within the repository
+/// shard's room (A-948): draining complete pkt-lines incrementally lets the edge emit
+/// `SSH_MSG_CHANNEL_WINDOW_ADJUST` past the 256 KiB channel window while charging the live shard
+/// budget across concurrent seats.
+struct IncomingRequest {
+  /// Complete pkt-lines accumulated for the current request, never crossing its terminating flush.
+  bytes: Vec<u8>,
+  /// Shard room snapshot queried once from [`StoreLender::room`] when this request began.
+  limit: u64,
+  /// Remaining shard-derived request admission (`Admission::new(shard)`).
+  room: Admission,
+  /// Live shard-budget bytes charged via [`StoreLender::charge_request`] for `self.bytes`.
+  charged: u64,
+}
+
+impl IncomingRequest {
+  /// Starts an empty request accumulator bounded by `shard` bytes.
+  fn new(shard: u64) -> Self {
+    Self {
+      bytes: Vec::new(),
+      limit: shard,
+      room: Admission::new(shard),
+      charged: 0,
+    }
+  }
+
+  /// Drops buffered bytes and returns any live shard-budget charge to `lender`.
+  fn release_charge<L: StoreLender>(&mut self, lender: &mut L) {
+    release_request_buffer(lender, &mut self.bytes, &mut self.charged);
+  }
+
+  /// Charges `count` bytes to `self.room` and actual `Vec::capacity()` growth to `lender`, and
+  /// moves `input[..count]` into `self.bytes`.
+  fn take_prefix<L: StoreLender>(
+    &mut self,
+    lender: &mut L,
+    input: &mut Vec<u8>,
+    count: usize,
+  ) -> Result<(), Refused> {
+    if count == 0 {
+      return Ok(());
+    }
+    let len = u64::try_from(count).unwrap_or(u64::MAX);
+    self.room.charge(len).map_err(|_| past_room())?;
+    let max_cap = usize::try_from(self.limit).unwrap_or(usize::MAX);
+    reserve_request_bytes(lender, &mut self.bytes, &mut self.charged, count, max_cap).map_err(
+      |refused| match refused {
+        RequestChargeRefused::BudgetExceeded => past_room(),
+        RequestChargeRefused::StateUnlent => unheld(),
+      },
+    )?;
+    self
+      .bytes
+      .extend_from_slice(input.get(..count).unwrap_or_default());
+    input.drain(..count);
+    Ok(())
+  }
+
+  /// Drains a terminating flush packet at the end of a non-empty request (standalone session-ending
+  /// `0000` flushes are fast-pathed in [`UploadCommand::scan_request`] before creating
+  /// [`IncomingRequest`] or querying [`StoreLender::room`], A-948).
+  fn drain_flush<L: StoreLender>(
+    &mut self,
+    lender: &mut L,
+    input: &mut Vec<u8>,
+    at: usize,
+    took: usize,
+  ) -> Result<Drain, Refused> {
+    let total = at.saturating_add(took);
+    self.take_prefix(lender, input, total)?;
+    Ok(Drain::Complete(total))
+  }
+
+  /// Whether `count` bytes would exceed the remaining shard admission.
+  fn exceeds_room(&self, count: usize) -> bool {
+    u64::try_from(count).unwrap_or(u64::MAX) > self.room.left()
+  }
+
+  /// Drains `at` complete prefix bytes and verifies any remaining partial packet fits in `self.room`.
+  fn finish_partial<L: StoreLender>(
+    &mut self,
+    lender: &mut L,
+    input: &mut Vec<u8>,
+    at: usize,
+  ) -> Result<Drain, Refused> {
+    self.take_prefix(lender, input, at)?;
+    if self.exceeds_room(input.len()) {
+      return Err(past_room());
+    }
+    Ok(Drain::Partial(at))
+  }
+
+  /// Drains complete pkt-lines of the current request from `input` without crossing `Packet::Flush`.
+  fn drain_from<L: StoreLender>(
+    &mut self,
+    lender: &mut L,
+    input: &mut Vec<u8>,
+  ) -> Result<Drain, Refused> {
+    let base_offset = u64::try_from(self.bytes.len()).unwrap_or(u64::MAX);
+    let mut at = 0usize;
+    loop {
+      let rest = input.get(at..).unwrap_or_default();
+      let offset = base_offset.saturating_add(u64::try_from(at).unwrap_or(u64::MAX));
+      match pktline::read(rest, offset) {
+        Ok(None) => return self.finish_partial(lender, input, at),
+        Ok(Some((pktline::Packet::Flush, took))) => {
+          return self.drain_flush(lender, input, at, took);
+        }
+        Ok(Some((_, took))) => {
+          at = at.saturating_add(took);
+          if self.exceeds_room(at) {
+            return Err(past_room());
+          }
+        }
+        Err(_) => {
+          let total = input.len();
+          self.take_prefix(lender, input, total)?;
+          return Ok(Drain::Malformed(total));
+        }
+      }
+    }
+  }
+}
+
 /// One upload-pack session over SSH (the module doc).
 pub(crate) struct UploadCommand<L: StoreLender> {
   /// Where the store is lent.
@@ -98,6 +277,8 @@ pub(crate) struct UploadCommand<L: StoreLender> {
   version: Version,
   /// The client's input held, not yet consumed.
   input: Vec<u8>,
+  /// In-progress protocol-v2 request accumulated from complete pkt-lines within the shard's room (A-948).
+  incoming: Option<IncomingRequest>,
   /// Whether the client's input has ended.
   input_ended: bool,
   /// What the command wrote that the channel has not taken.
@@ -125,6 +306,8 @@ pub(crate) struct UploadCommand<L: StoreLender> {
   reading: crate::vcs_store::read_through::Reading,
   /// The request its answer answers, kept to make it again (A-864's readers).
   request: Vec<u8>,
+  /// Live shard-budget bytes charged via [`StoreLender::charge_request`] for `self.request` (A-948).
+  charged_request: u64,
   /// The room its answer was made within.
   admitted: u64,
   /// The let-go window its answer was last held for, until it writes again (A-864's readers' progress).
@@ -151,6 +334,7 @@ impl<L: StoreLender> UploadCommand<L> {
       reader,
       version,
       input: Vec::new(),
+      incoming: None,
       input_ended: false,
       out: Vec::new(),
       advertised: false,
@@ -164,6 +348,7 @@ impl<L: StoreLender> UploadCommand<L> {
       resident: crate::vcs_http::git::upload::Resident::new(),
       reading: crate::vcs_store::read_through::Reading::default(),
       request: Vec::new(),
+      charged_request: 0,
       admitted: 0,
       last_away: None,
       pacing: crate::vcs_store::upload::Pacing::default(),
@@ -177,15 +362,13 @@ impl<L: StoreLender> UploadCommand<L> {
   /// Answers `asked` as [`UploadCommand::serve_once`] does, made again while a read of it met a let-go window, once the
   /// window is back (A-864's readers; main 01a20182's r52): nothing of it is written yet. The same window met twice with
   /// none brought back between ends the retries, the refusal answered.
-  async fn serve(&mut self, asked: Option<&[u8]>) -> Result<(), Refused> {
+  async fn serve(&mut self, kind: ServeKind, mut room: Option<u64>) -> Result<(), Refused> {
     let mut last = None;
     // The window the last bring-back put back, pinned until the answer made again has read it.
     let mut reading = crate::vcs_store::read_through::Reading::default();
     loop {
-      let away = match asked {
-        None => self.serve_once(Asked::Advertise)?,
-        Some(request) => self.serve_once(Asked::Request(request))?,
-      };
+      let pre_admitted = room.take();
+      let away = self.serve_once(kind, pre_admitted)?;
       reading.read();
       let Some(waited) = away.filter(|waited| last != Some(*waited)) else {
         return Ok(());
@@ -205,39 +388,48 @@ impl<L: StoreLender> UploadCommand<L> {
     &mut self,
     waited: slates_git::store::packed::Waited,
   ) -> Result<(), Refused> {
-    let Some(made) = self.answer.as_mut() else {
+    let Self {
+      lender,
+      version,
+      request,
+      answer,
+      generation,
+      admitted,
+      admission,
+      reading,
+      last_away,
+      ..
+    } = self;
+    let Some(made) = answer.as_mut() else {
       return Ok(());
     };
     // The window brought back, pinned until the answer made again below (or next turn on resume) has read it.
-    let brought = if self.last_away == Some(waited) || self.generation.is_none() {
+    let brought = if *last_away == Some(waited) || generation.is_none() {
       None
     } else {
-      self.lender.bring_back(waited).await
+      lender.bring_back(waited).await
     };
     let Some(held_reading) = brought else {
       made.give_up();
       return Ok(());
     };
-    self.last_away = Some(waited);
+    *last_away = Some(waited);
     if made.resume_away() {
-      self.reading.hold(held_reading);
+      reading.hold(held_reading);
       return Ok(());
     }
     let skip = made.written();
-    let mut again_room = Admission::new(self.admitted);
-    let request = self.request.clone();
-    let version = self.version;
-    let Some(held) = self.generation.as_ref() else {
+    let mut again_room = Admission::new(*admitted);
+    let Some(held) = generation.as_ref() else {
       return Ok(());
     };
-    let again = self
-      .lender
+    let again = lender
       .lend_held(held, |served, packs| {
         let _waiting = crate::vcs_store::WaitingScope::enter(served.repository);
         upload::serve_in_turns(
           served,
-          version,
-          Asked::Request(&request),
+          *version,
+          Asked::Request(request.as_slice()),
           packs,
           &mut again_room,
         )
@@ -245,8 +437,8 @@ impl<L: StoreLender> UploadCommand<L> {
         .skip_written(skip)
       })
       .ok_or_else(unheld)?;
-    self.answer = Some(again);
-    self.admission = again_room;
+    *made = again;
+    *admission = again_room;
     Ok(())
   }
 
@@ -315,11 +507,12 @@ impl<L: StoreLender> UploadCommand<L> {
     Ok(())
   }
 
-  /// Answers `asked` once over the lent store (the module doc): the let-go window a read of its refused answer met, if
-  /// one did.
+  /// Answers `kind` once over the lent store (the module doc): the let-go window a read of its refused answer met, if
+  /// one did. When `pre_admitted` is `Some(room)`, reuses the shard room already queried when the request began (A-948).
   fn serve_once(
     &mut self,
-    asked: Asked<'_>,
+    kind: ServeKind,
+    pre_admitted: Option<u64>,
   ) -> Result<Option<slates_git::store::packed::Waited>, Refused> {
     let Self {
       lender,
@@ -332,13 +525,26 @@ impl<L: StoreLender> UploadCommand<L> {
       after,
       admitted,
       request: kept,
+      charged_request,
       ..
     } = self;
-    // A-855: an answer is admitted what its repository's shard admits it (A-724's share), never one region: its walk's
-    // tables grow with the repository's objects and wants (A-745 rule 1), past a region's room at git/git's 1,019 tags.
-    let shard = lender.room(*repository).ok_or_else(unheld)?;
-    *admission = Admission::new(shard);
-    *admitted = shard;
+    // A-855 & A-948: an answer is admitted what its repository's shard admits it (A-724's share),
+    // never one region: its walk's tables grow with the repository's objects and wants (A-745 rule
+    // 1), past a region's room at git/git's 1,019 tags. When reusing the pre-charge shard snapshot
+    // queried before `IncomingRequest` charged `charged_request`, subtract `charged_request` so
+    // `charged_request + answer_room <= shard` and `wait_for_room`'s `room > *admitted` compares
+    // apples-to-apples against post-charge `lender.room()`.
+    let answer_room = match (kind, pre_admitted) {
+      (ServeKind::Request, Some(room)) => room.saturating_sub(*charged_request),
+      (_, Some(room)) => room,
+      (_, None) => lender.room(*repository).ok_or_else(unheld)?,
+    };
+    *admission = Admission::new(answer_room);
+    *admitted = answer_room;
+    let asked = match kind {
+      ServeKind::Advertise => Asked::Advertise,
+      ServeKind::Request => Asked::Request(kept.as_slice()),
+    };
     let answered = |served: &Served<'_>, packs: &mut L::Packs, admission: &mut Admission| {
       let waiting = crate::vcs_store::WaitingScope::enter(served.repository);
       let made = upload::serve_in_turns(served, *version, asked, packs, admission);
@@ -350,15 +556,14 @@ impl<L: StoreLender> UploadCommand<L> {
       let away = waiting.take().filter(|_| made.refusal().is_some());
       (made, away)
     };
-    let (made, away) = match asked {
-      Asked::Advertise => lender.lend((*repository, reader), |served, packs| {
+    let (made, away) = match kind {
+      ServeKind::Advertise => lender.lend((*repository, reader), |served, packs| {
         answered(served, packs, admission)
       }),
-      Asked::Request(request) => {
+      ServeKind::Request => {
         let held = lender.hold(*repository, reader).ok_or_else(unheld)?;
         let made = lender.lend_held(&held, |served, packs| answered(served, packs, admission));
         *generation = Some(held);
-        *kept = request.to_vec();
         made
       }
     }
@@ -403,6 +608,8 @@ impl<L: StoreLender> UploadCommand<L> {
       last_away,
       resident,
       reading,
+      request,
+      charged_request,
       ..
     } = self;
     let Some(made) = answer.as_mut() else {
@@ -448,6 +655,7 @@ impl<L: StoreLender> UploadCommand<L> {
       *after = After::Die;
     }
     *answer = None;
+    release_request_buffer(lender, request, charged_request);
     // The answer is written: unpin (and let go if no sibling work is live on this repository)
     // before giving back its generation so the last fetch's idle give-back sees zero pins left.
     lender.let_go_finished(*repository, resident, generation.is_some());
@@ -474,41 +682,145 @@ impl<L: StoreLender> UploadCommand<L> {
     })
   }
 
-  /// Serves the next whole request the input begins with: what it consumed, and what follows.
-  async fn next_request(&mut self) -> Result<Stepped, Refused> {
-    let length = match whole_len(&self.input) {
-      Ok(Some(length)) => length.min(self.input.len()),
-      Ok(None) if self.input_ended => return self.ended(),
-      Ok(None) => {
-        return Ok(Stepped {
-          consumed: 0,
-          next: Next::Input,
-        });
+  /// Fast-paths a standalone session-ending `0000` flush (whole or split prefix) before querying
+  /// [`StoreLender::room`] or allocating [`IncomingRequest`] (A-948).
+  fn scan_standalone_flush(&mut self) -> Option<Scan> {
+    if self.incoming.is_some() {
+      return None;
+    }
+    if self.input.starts_with(SESSION_FLUSH) {
+      self.input.drain(..SESSION_FLUSH.len());
+      return Some(Scan::EndSession {
+        consumed: SESSION_FLUSH.len(),
+      });
+    }
+    if self.input.len() < SESSION_FLUSH.len() && SESSION_FLUSH.starts_with(&self.input) {
+      return Some(Scan::Partial { consumed: 0 });
+    }
+    None
+  }
+
+  /// Scans complete pkt-lines from `self.input` into `self.incoming` within the shard's room (A-948).
+  fn scan_request(&mut self) -> Result<Scan, Refused> {
+    if self.input.is_empty() {
+      return Ok(Scan::Partial { consumed: 0 });
+    }
+    if let Some(scan) = self.scan_standalone_flush() {
+      return Ok(scan);
+    }
+    let mut incoming = match self.incoming.take() {
+      Some(incoming) => incoming,
+      None => {
+        let shard = self.lender.room(self.repository).ok_or_else(unheld)?;
+        IncomingRequest::new(shard)
       }
-      // No pkt-lines: upload-pack answers them as it refuses them, and the session ends.
-      Err(_) => self.input.len(),
     };
-    let request: Vec<u8> = self.input.drain(..length).collect();
+    match incoming.drain_from(&mut self.lender, &mut self.input) {
+      Ok(Drain::Complete(consumed) | Drain::Malformed(consumed)) => Ok(Scan::Ready {
+        request: incoming.bytes,
+        consumed,
+        room: incoming.limit,
+        charged: incoming.charged,
+      }),
+      Ok(Drain::Partial(consumed)) => {
+        self.incoming = Some(incoming);
+        Ok(Scan::Partial { consumed })
+      }
+      Err(refused) => {
+        incoming.release_charge(&mut self.lender);
+        self.input.clear();
+        Err(refused)
+      }
+    }
+  }
+
+  /// Installs a scanned request and its live shard-budget charge before any `.await` (cancellation-safe
+  /// by construction) and serves it without cloning `request` (A-948).
+  async fn serve_ready(
+    &mut self,
+    request: Vec<u8>,
+    room: u64,
+    charged: u64,
+  ) -> Result<(), Refused> {
+    release_request_buffer(
+      &mut self.lender,
+      &mut self.request,
+      &mut self.charged_request,
+    );
+    self.request = request;
+    self.charged_request = charged;
+    trim_request_buffer(
+      &mut self.lender,
+      &mut self.request,
+      &mut self.charged_request,
+    );
     // A-718: the store's versions derived and encoded once, before the session's first fetch is answered; a listing reads
     // neither (goal 93, r405: `git ls-remote` after a whole push waited 29 to 54 s for them).
-    if !self.readied && crate::vcs_http::git::upload::fetches(self.version, &request) {
+    if !self.readied && crate::vcs_http::git::upload::fetches(self.version, &self.request) {
       self.readied = true;
       self.lender.encode(self.repository).await;
     }
-    self.serve(Some(&request)).await?;
-    Ok(Stepped {
-      consumed: length,
-      next: Next::More,
-    })
+    if let Err(refused) = self.serve(ServeKind::Request, Some(room)).await {
+      release_request_buffer(
+        &mut self.lender,
+        &mut self.request,
+        &mut self.charged_request,
+      );
+      return Err(refused);
+    }
+    Ok(())
+  }
+
+  /// Serves the next whole request the input begins with, draining partial complete pkt-lines as
+  /// they arrive so the SSH channel window advances past 256 KiB (A-948).
+  async fn next_request(&mut self) -> Result<Stepped, Refused> {
+    match self.scan_request()? {
+      Scan::Ready {
+        request,
+        consumed,
+        room,
+        charged,
+      } => {
+        self.serve_ready(request, room, charged).await?;
+        Ok(Stepped {
+          consumed,
+          next: Next::More,
+        })
+      }
+      Scan::EndSession { consumed } => {
+        if !self.lender.holds(self.repository) {
+          return Err(unheld());
+        }
+        self.incoming = None;
+        release_request_buffer(
+          &mut self.lender,
+          &mut self.request,
+          &mut self.charged_request,
+        );
+        Ok(Stepped {
+          consumed,
+          next: Next::Exited(0),
+        })
+      }
+      Scan::Partial { .. } if self.input_ended => self.ended(),
+      Scan::Partial { consumed } => Ok(Stepped {
+        consumed,
+        next: Next::Input,
+      }),
+    }
   }
 
   /// The client's input ended before a whole request (the module doc): the session ended, 0, while the request's first
-  /// packet is short; refused with git's `die` status once it is whole, in its reader's words. (git judges each line as
-  /// it reads it, so where a line before the end is one it refuses, it dies in that refusal's words instead, as at a
-  /// delimiter before any command: "no command requested"; the status is the same.) `whole_len` has read the first
-  /// packet's length already, so it is whole or short here.
-  fn ended(&self) -> Result<Stepped, Refused> {
-    if matches!(pktline::read(&self.input, 0), Ok(Some(_))) {
+  /// packet is short; refused with git's `die` status once it is whole, in its reader's words.
+  fn ended(&mut self) -> Result<Stepped, Refused> {
+    let started = if let Some(mut incoming) = self.incoming.take() {
+      let non_empty = !incoming.bytes.is_empty();
+      incoming.release_charge(&mut self.lender);
+      non_empty
+    } else {
+      false
+    };
+    if started || matches!(pktline::read(&self.input, 0), Ok(Some(_))) {
       return Err(hung_up());
     }
     Ok(Stepped {
@@ -521,6 +833,14 @@ impl<L: StoreLender> UploadCommand<L> {
 impl<L: StoreLender> Drop for UploadCommand<L> {
   fn drop(&mut self) {
     self.reading.read();
+    if let Some(mut incoming) = self.incoming.take() {
+      incoming.release_charge(&mut self.lender);
+    }
+    release_request_buffer(
+      &mut self.lender,
+      &mut self.request,
+      &mut self.charged_request,
+    );
     if !self.resident.is_empty() {
       self.lender.let_go_finished(
         self.repository,
@@ -567,7 +887,7 @@ impl<L: StoreLender> Command for UploadCommand<L> {
       if !matches!(self.version, Version::V2) {
         return self.refuse_version();
       }
-      self.serve(None).await?;
+      self.serve(ServeKind::Advertise, None).await?;
       return Ok(Stepped {
         consumed: 0,
         next: Next::More,

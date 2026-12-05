@@ -105,6 +105,7 @@ fn serve(head: &Head<'_>) -> Decision {
     )]),
     head_only: head.method == b"HEAD",
     status: StatusMode::Streamed,
+    body_room: None,
   }
 }
 
@@ -636,6 +637,7 @@ fn served_with_late_fields(late: Fields, after_first: bool) -> String {
         fields: fields(&[("Cache-Control", "no-cache")]),
         head_only: false,
         status: StatusMode::Streamed,
+        body_room: None,
       }),
       Next::Body(_) => connection.body_taken(),
       Next::BodyEnd => {}
@@ -727,6 +729,7 @@ fn served_after_body((mode, named, after_first): Naming) -> String {
         fields: fields(&[("Content-Type", "application/vnd.git-lfs+json")]),
         head_only: false,
         status: mode,
+        body_room: None,
       }),
       Next::Body(_) => connection.body_taken(),
       Next::BodyEnd => {}
@@ -814,6 +817,7 @@ fn served_with_status(status: Status, after_first: bool) -> String {
         fields: Fields::new(),
         head_only: false,
         status: StatusMode::AfterBody,
+        body_room: None,
       }),
       Next::Body(_) => connection.body_taken(),
       Next::BodyEnd => {}
@@ -880,6 +884,7 @@ fn a_service_may_answer_no_content_with_no_framing_and_no_body() {
           fields: Fields::new(),
           head_only: false,
           status: StatusMode::AfterBody,
+          body_room: None,
         });
         named = false;
       }
@@ -918,6 +923,7 @@ fn an_at_head_routes_reply_head_is_written_before_its_body_is_read() {
         fields: fields(&[("Content-Type", "application/x-git-receive-pack-result")]),
         head_only: false,
         status: StatusMode::AtHead,
+        body_room: None,
       }),
       Next::Body(_) => connection.body_taken(),
       Next::Read => break,
@@ -970,6 +976,7 @@ fn an_at_head_route_writes_an_interim_run_while_its_body_is_read() {
         fields: fields(&[("Content-Type", "application/x-git-receive-pack-result")]),
         head_only: false,
         status: StatusMode::AtHead,
+        body_room: None,
       }),
       Next::Body(_) => {
         connection.body_taken();
@@ -1391,6 +1398,7 @@ fn a_head_refusal_omits_wire_body_even_when_caller_passes_head_only_false() {
     )]),
     head_only: false,
     status: StatusMode::Streamed,
+    body_room: None,
   };
   let mut served_conn = Connection::clear(ROOM);
   let served_seen = drive(
@@ -1480,6 +1488,7 @@ fn a_serve_with_head_only_true_on_non_head_request_falls_back_to_500_staged_clos
           fields: fields(&[("Content-Type", "text/plain")]),
           head_only: true,
           status: mode,
+          body_room: None,
         }
       }
     };
@@ -1520,6 +1529,7 @@ fn a_served_reply_rejects_edge_owned_framing_fields_with_500_staged_close() {
         fields: fields(&[(name, value)]),
         head_only: false,
         status: mode,
+        body_room: None,
       };
       assert_refusal_500_staged(
         pipelined,
@@ -1564,6 +1574,7 @@ fn step_at_head_failure(
       fields: fields(&[("Content-Type", "application/x-git-receive-pack-result")]),
       head_only: false,
       status: StatusMode::AtHead,
+      body_room: None,
     }),
     Next::Body(_) => {
       connection.body_taken();
@@ -1899,4 +1910,396 @@ fn a_refusal_with_body_works_over_tls_for_expect_continue_and_pipelined_head_get
     ),
     (false, 2, false, true, Some(Ended::Peer))
   );
+}
+
+/// Builds a gzipped `POST` request to `path` carrying `payload` with `Content-Length`.
+fn gzip_post(path: &str, payload: &[u8]) -> Vec<u8> {
+  let compressed = gzipped(payload);
+  let mut req = format!(
+    "POST {path} HTTP/1.1\r\nHost: h\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+    compressed.len()
+  )
+  .into_bytes();
+  req.extend_from_slice(&compressed);
+  req
+}
+
+/// Builds a chunked gzipped `POST` request with a trailing header block of `trailer_len` bytes.
+fn chunked_gzip_with_trailer(payload: &[u8], trailer_len: usize) -> Vec<u8> {
+  let compressed = gzipped(payload);
+  let mut body = format!("{:x}\r\n", compressed.len()).into_bytes();
+  body.extend_from_slice(&compressed);
+  body.extend_from_slice(b"\r\n0\r\n");
+  let value = "t".repeat(trailer_len);
+  body.extend_from_slice(format!("X-Trailer: {value}\r\n\r\n").as_bytes());
+  post(
+    &["Transfer-Encoding: chunked", "Content-Encoding: gzip"],
+    &body,
+  )
+}
+
+/// Drives a gzipped request through `Connection::clear(conn_room)` with `status` and `body_room`.
+fn run_gzip_with_body_room(
+  conn_room: u64,
+  body_room: Option<u64>,
+  status: StatusMode,
+  raw_request: &[u8],
+) -> (Seen, Option<Ended>) {
+  let mut connection = Connection::clear(conn_room);
+  let decide = |_: &Head<'_>| Decision::Serve {
+    fields: fields(&[("Content-Type", "application/x-git-upload-pack-result")]),
+    head_only: false,
+    status,
+    body_room,
+  };
+  let pieces: Vec<&[u8]> = raw_request.chunks(4096).collect();
+  let seen = drive(
+    &mut connection,
+    &pieces,
+    &Script {
+      decision: &decide,
+      reply: &RUNS,
+    },
+  );
+  (seen, connection.ended())
+}
+
+/// A-948: Do send a 300 KiB gzipped `POST` against a 256 KiB connection room with
+/// `body_room: Some(512 KiB)`, then exceed `body_room` under both `StatusMode::AfterBody` and
+/// `StatusMode::AtHead`, and verify a tighter `body_room: Some(64 KiB)` refuses a 100 KiB body.
+/// Expect: 300 KiB inflates and completes cleanly; exceeding `body_room` returns `413` staged
+/// close under `AfterBody` and `Ended::Aborted` with only the initial `200 OK` head under `AtHead`;
+/// tighter `body_room < self.room` enforces the tighter limit.
+#[test]
+fn a948_body_room_admits_wide_gzip_and_enforces_upper_and_tighter_bounds() {
+  let conn_room: u64 = 256 << 10;
+  let wide_room: u64 = 512 << 10;
+  let payload: Vec<u8> = (0usize..(300 << 10))
+    .map(|idx| u8::try_from(idx % 251).expect("mod 251 fits in u8"))
+    .collect();
+  let req = gzip_post("/r.git/git-upload-pack", &payload);
+
+  // Within `body_room: Some(512 KiB)` past `conn_room` (256 KiB): succeeds whole.
+  let (ok_seen, ok_ended) =
+    run_gzip_with_body_room(conn_room, Some(wide_room), StatusMode::AtHead, &req);
+  assert_eq!(ok_seen.bodies, vec![payload]);
+  assert_eq!(ok_ended, Some(Ended::Peer));
+  assert!(ok_seen.written.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+  // Exceeding `body_room: Some(512 KiB)` under `AfterBody`: staged `413 Content Too Large`.
+  let over_payload =
+    vec![b'a'; usize::try_from(wide_room).expect("wide_room fits in usize") + 1024];
+  let over_req = gzip_post("/r.git/git-upload-pack", &over_payload);
+  let (ab_seen, ab_ended) =
+    run_gzip_with_body_room(conn_room, Some(wide_room), StatusMode::AfterBody, &over_req);
+  assert!(
+    ab_seen
+      .written
+      .starts_with(b"HTTP/1.1 413 Content Too Large\r\n")
+  );
+  assert_eq!(
+    (ab_seen.staged, ab_seen.drained, ab_ended),
+    (true, true, Some(Ended::Refused(Status::CONTENT_TOO_LARGE)))
+  );
+
+  // Exceeding `body_room: Some(512 KiB)` under `AtHead`: `Ended::Aborted` with no second HTTP head.
+  let (ah_seen, ah_ended) =
+    run_gzip_with_body_room(conn_room, Some(wide_room), StatusMode::AtHead, &over_req);
+  let written = String::from_utf8_lossy(&ah_seen.written);
+  assert_eq!(written.matches("HTTP/1.1 ").count(), 1, "{written}");
+  assert_eq!(ah_ended, Some(Ended::Aborted));
+
+  // Tighter `body_room` (`64 KiB` < `conn_room` `256 KiB`) refuses a 100 KiB gzip body.
+  let tight_payload = vec![b'z'; 100 << 10];
+  let tight_req = gzip_post("/r.git/git-upload-pack", &tight_payload);
+  let (tight_seen, tight_ended) =
+    run_gzip_with_body_room(conn_room, Some(64 << 10), StatusMode::AfterBody, &tight_req);
+  assert!(
+    tight_seen
+      .written
+      .starts_with(b"HTTP/1.1 413 Content Too Large\r\n")
+  );
+  assert_eq!(tight_ended, Some(Ended::Refused(Status::CONTENT_TOO_LARGE)));
+}
+
+/// A-948: Do (1) send a chunked gzip request with `body_room: Some(512 KiB)` whose trailer
+/// exceeds `self.room` (`1 KiB`), and (2) send two keep-alive gzipped requests where the first
+/// has `body_room: Some(512 KiB)` (300 KiB body) and the second has `body_room: None` (300 KiB
+/// body against `conn_room = 256 KiB`). Expect: (1) chunked trailer is still refused at `self.room`
+/// (`431` `Status::FIELDS_TOO_LARGE`), and (2) the first request succeeds while the second keep-alive
+/// request is refused `413` at `self.room` (zero leakage of `body_room` across keep-alive requests).
+#[test]
+fn a948_body_room_keeps_trailers_and_next_keepalive_request_at_connection_room() {
+  let trailer_req = chunked_gzip_with_trailer(b"hello", 1500);
+  let (tr_seen, tr_ended) =
+    run_gzip_with_body_room(1024, Some(512 << 10), StatusMode::AfterBody, &trailer_req);
+  assert!(
+    tr_seen
+      .written
+      .starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+    "{}",
+    String::from_utf8_lossy(&tr_seen.written)
+  );
+  assert_eq!(tr_ended, Some(Ended::Refused(Status::FIELDS_TOO_LARGE)));
+
+  let conn_room: u64 = 256 << 10;
+  let wide_room: u64 = 512 << 10;
+  let payload: Vec<u8> = (0usize..(300 << 10))
+    .map(|idx| u8::try_from(idx % 239).expect("mod 239 fits in u8"))
+    .collect();
+  let mut wire = gzip_post("/wide", &payload);
+  wire.extend_from_slice(&gzip_post("/default", &payload));
+  let mut connection = Connection::clear(conn_room);
+  let decide = |head: &Head<'_>| {
+    let body_room = matches!(
+      head.target,
+      slates_http::head::Target::Path { path: b"/wide", .. }
+    )
+    .then_some(wide_room);
+    Decision::Serve {
+      fields: fields(&[("Content-Type", "application/octet-stream")]),
+      head_only: false,
+      status: StatusMode::AfterBody,
+      body_room,
+    }
+  };
+  let pieces: Vec<&[u8]> = wire.chunks(4096).collect();
+  let seen = drive(
+    &mut connection,
+    &pieces,
+    &Script {
+      decision: &decide,
+      reply: &RUNS,
+    },
+  );
+  assert_eq!(seen.decided, 2);
+  assert_eq!(seen.bodies, vec![payload]);
+  let written = String::from_utf8_lossy(&seen.written);
+  assert!(written.starts_with("HTTP/1.1 200 OK\r\n"), "{written}");
+  assert!(
+    written.contains("HTTP/1.1 413 Content Too Large\r\n"),
+    "{written}"
+  );
+  assert_eq!(
+    connection.ended(),
+    Some(Ended::Refused(Status::CONTENT_TOO_LARGE))
+  );
+}
+
+/// Drives a connection head to `Next::Read` for its body with `body_room` and `status`.
+fn decide_gzip_head(
+  connection: &mut Connection,
+  head_bytes: &[u8],
+  body_room: Option<u64>,
+  status: StatusMode,
+) {
+  connection.receive(head_bytes);
+  loop {
+    match connection.next_step() {
+      Next::Write => {
+        let _ = taken(connection);
+      }
+      Next::Decide => connection.decide(Decision::Serve {
+        fields: fields(&[("Content-Type", "application/x-git-upload-pack-result")]),
+        head_only: false,
+        status,
+        body_room,
+      }),
+      Next::Read => return,
+      other => panic!("unexpected step during head: {other:?}"),
+    }
+  }
+}
+
+/// Drives a decided gzip connection's body to `Next::BodyEnd`, charging each slice against
+/// `live_budget` when given and asserting every slice is `<= STEP_BYTES`. Returns `(total, max_slice, slices)`.
+fn drain_bounded_gzip_body(
+  connection: &mut Connection,
+  body_bytes: &[u8],
+  mut live_budget: Option<&mut u64>,
+) -> (usize, usize, usize) {
+  use slates_http::gzip::STEP_BYTES;
+  connection.receive(body_bytes);
+  let (mut total, mut max_slice, mut slices) = (0usize, 0usize, 0usize);
+  loop {
+    match connection.next_step() {
+      Next::Write => {
+        let _ = taken(connection);
+      }
+      Next::Body(run) => {
+        assert!(!run.is_empty());
+        assert!(run.len() <= STEP_BYTES);
+        if let Some(budget) = live_budget.as_deref_mut() {
+          *budget = budget
+            .checked_sub(u64::try_from(run.len()).unwrap())
+            .expect("slice fits in live budget");
+        }
+        max_slice = max_slice.max(run.len());
+        total += run.len();
+        slices += 1;
+        connection.body_taken();
+      }
+      Next::BodyEnd => return (total, max_slice, slices),
+      other => panic!("unexpected bounded gzip step: {other:?}"),
+    }
+  }
+}
+
+/// A-948: Do send (1) a 16 MiB gzip stream of zeros under `body_room = Some(64 MiB)` and (2) two
+/// concurrent seats sharing a 1 MiB live budget where Seat 1 fills 100% of the budget before Seat 2
+/// steps its 1 MiB gzipped body. Expect: (1) every `Next::Body` slice from `Connection::next_step`
+/// is `<= slates_http::gzip::STEP_BYTES` (32 KiB) while delivering all 16 MiB, and (2) Seat 2
+/// inflates at most `STEP_BYTES` (32 KiB) uncharged before `fail(413)` aborts it.
+#[test]
+fn a948_connection_gunzip_streams_in_step_bytes_slices_and_bounds_concurrent_seats() {
+  use slates_http::gzip::STEP_BYTES;
+
+  let conn_room: u64 = 256 << 10;
+  let bomb_total = 16usize << 20;
+  let bomb_req = gzip_post("/r.git/git-upload-pack", &vec![0u8; bomb_total]);
+  let head_end = bomb_req.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+  let mut conn = Connection::clear(conn_room);
+  decide_gzip_head(
+    &mut conn,
+    &bomb_req[..head_end],
+    Some(64 << 20),
+    StatusMode::AtHead,
+  );
+  let (total_seen, max_slice, slices) =
+    drain_bounded_gzip_body(&mut conn, &bomb_req[head_end..], None);
+  assert_eq!(total_seen, bomb_total);
+  assert!(max_slice <= STEP_BYTES);
+  assert!(slices >= bomb_total / STEP_BYTES);
+
+  // Two concurrent seats sharing a 1 MiB live budget: both snapshot `body_room = Some(1 MiB)`.
+  let shared_room: u64 = 1 << 20;
+  let one_mib_req = gzip_post("/r.git/git-upload-pack", &vec![0u8; 1 << 20]);
+  let one_head = one_mib_req
+    .windows(4)
+    .position(|w| w == b"\r\n\r\n")
+    .unwrap()
+    + 4;
+  let mut seat1 = Connection::clear(conn_room);
+  let mut seat2 = Connection::clear(conn_room);
+  decide_gzip_head(
+    &mut seat1,
+    &one_mib_req[..one_head],
+    Some(shared_room),
+    StatusMode::AtHead,
+  );
+  decide_gzip_head(
+    &mut seat2,
+    &one_mib_req[..one_head],
+    Some(shared_room),
+    StatusMode::AtHead,
+  );
+
+  let mut live_budget = shared_room;
+  let _ = drain_bounded_gzip_body(&mut seat1, &one_mib_req[one_head..], Some(&mut live_budget));
+  assert_eq!(live_budget, 0);
+
+  seat2.receive(&one_mib_req[one_head..]);
+  let seat2_uncharged = match seat2.next_step() {
+    Next::Body(run) => {
+      let len = run.len();
+      seat2.fail(Status::CONTENT_TOO_LARGE);
+      len
+    }
+    other => panic!("expected bounded first slice on seat2, got {other:?}"),
+  };
+  assert!(
+    seat2_uncharged <= STEP_BYTES,
+    "seat2 inflated {seat2_uncharged} B uncharged (> {STEP_BYTES} B)"
+  );
+  assert_eq!(seat2.next_step(), Next::Close);
+  assert_eq!(seat2.ended(), Some(Ended::Aborted));
+}
+
+/// Asserts a gzip request with `raw_gz` is refused with `expected_status` under `AfterBody` and
+/// `Ended::Aborted` (single `HTTP/1.1 ` head) under `AtHead`.
+fn assert_gzip_refused_in_both_modes(
+  conn_room: u64,
+  body_room: u64,
+  raw_gz: &[u8],
+  expected_status: Status,
+  expected_head: &[u8],
+) {
+  let req = post(
+    &[
+      &format!("Content-Length: {}", raw_gz.len()),
+      "Content-Encoding: gzip",
+    ],
+    raw_gz,
+  );
+  let (ab_seen, ab_end) =
+    run_gzip_with_body_room(conn_room, Some(body_room), StatusMode::AfterBody, &req);
+  assert!(ab_seen.written.starts_with(expected_head));
+  assert_eq!(ab_end, Some(Ended::Refused(expected_status)));
+  let (ah_seen, ah_end) =
+    run_gzip_with_body_room(conn_room, Some(body_room), StatusMode::AtHead, &req);
+  assert_eq!(
+    String::from_utf8_lossy(&ah_seen.written)
+      .matches("HTTP/1.1 ")
+      .count(),
+    1
+  );
+  assert_eq!(ah_end, Some(Ended::Aborted));
+}
+
+/// A-948: Do send (1) an exact-fit (`len == body_room`) multi-member gzip request, (2) a
+/// `len == body_room + 1` request, and (3) truncated and corrupt-CRC gzip requests at `body_eof`
+/// under both `StatusMode::AfterBody` and `StatusMode::AtHead`. Expect: exact-fit multi-member
+/// succeeds whole; `body_room + 1` returns `413` under `AfterBody` and `Ended::Aborted` under
+/// `AtHead`; truncated and corrupt-CRC return `400` under `AfterBody` and `Ended::Aborted` under
+/// `AtHead`.
+#[test]
+fn a948_connection_gunzip_exact_fit_multi_member_plus_one_and_eof_corruption() {
+  let conn_room: u64 = 256 << 10;
+  let body_room: u64 = 70 << 10;
+  let first_part = vec![b'a'; 40 << 10];
+  let second_part = vec![b'b'; 30 << 10];
+  let mut multi_gz = gzipped(&first_part);
+  multi_gz.extend_from_slice(&gzipped(&second_part));
+  multi_gz.extend_from_slice(&gzipped(b""));
+  let multi_req = post(
+    &[
+      &format!("Content-Length: {}", multi_gz.len()),
+      "Content-Encoding: gzip",
+    ],
+    &multi_gz,
+  );
+  let (ok_seen, ok_ended) = run_gzip_with_body_room(
+    conn_room,
+    Some(body_room),
+    StatusMode::AfterBody,
+    &multi_req,
+  );
+  let expected = [first_part.as_slice(), second_part.as_slice()].concat();
+  assert_eq!(ok_seen.bodies, vec![expected]);
+  assert_eq!(ok_ended, Some(Ended::Peer));
+
+  let mut over_gz = multi_gz.clone();
+  over_gz.extend_from_slice(&gzipped(b"X"));
+  assert_gzip_refused_in_both_modes(
+    conn_room,
+    body_room,
+    &over_gz,
+    Status::CONTENT_TOO_LARGE,
+    b"HTTP/1.1 413 Content Too Large\r\n",
+  );
+
+  let single_gz = gzipped(&vec![b'c'; usize::try_from(body_room).unwrap()]);
+  let mut corrupt_crc = single_gz.clone();
+  let crc_idx = corrupt_crc.len() - 8;
+  corrupt_crc[crc_idx] ^= 0xff;
+  let truncated = &single_gz[..single_gz.len() - 3];
+  for bad_gz in [corrupt_crc.as_slice(), truncated] {
+    assert_gzip_refused_in_both_modes(
+      conn_room,
+      body_room,
+      bad_gz,
+      Status::BAD_REQUEST,
+      b"HTTP/1.1 400 Bad Request\r\n",
+    );
+  }
 }

@@ -47,7 +47,7 @@
 
 use slates_http::Admission;
 use slates_http::body::{BodyReader, Step};
-use slates_http::gzip::{Gunzip, GzipRefused};
+use slates_http::gzip::{Gunzip, GunzipStep};
 use slates_http::head::{Coding, Framing, Head, HeadReader, HeadRefused, Progress, Version};
 use slates_http::reply::{self, BadField, Body, Status};
 
@@ -114,6 +114,11 @@ pub enum Decision {
     head_only: bool,
     /// When the reply's status is decided.
     status: StatusMode,
+    /// Optional inflated gzip request-body ceiling (A-948). `None` charges `gunzip` to the
+    /// connection's default `self.room`; `Some(limit)` bounds incremental `gunzip.inflate_step`
+    /// slices (`<= slates_http::gzip::STEP_BYTES`) by `Admission::new(limit)` while keeping
+    /// request heads and chunked trailers bounded by `self.room`.
+    body_room: Option<u64>,
   },
   /// Refuse it with `status` and `fields` (`WWW-Authenticate`, `Allow` and the like), no body.
   Refuse {
@@ -263,6 +268,11 @@ enum State {
     reader: BodyReader,
     /// Its gzip coding, being removed, when it has one: boxed, its inflate window being most of the state's size.
     gunzip: Option<Box<Gunzip>>,
+    /// Per-request inflated gzip admission when [`Decision::Serve`]'s `body_room` overrides `self.room` (A-948).
+    gunzip_admission: Option<Admission>,
+    /// Whether `reader` has reached [`Step::End`] and signalled EOF to `gunzip` while final
+    /// inflated slices drain (A-948).
+    body_eof: bool,
     /// The reply to come.
     reply: Reply,
   },
@@ -476,6 +486,60 @@ impl Connection {
 
   /// A body: each run handed out as it comes, the framing and coding removed; refused when either breaks.
   fn body_step(&mut self) -> Flow {
+    if let Some(flow) = self.step_gunzip() {
+      return flow;
+    }
+    self.step_body_reader()
+  }
+
+  /// Inflates at most one bounded [`slates_http::gzip::STEP_BYTES`] (`32 KiB`) slice when queued
+  /// compressed input or EOF is ready, yielding it directly to the service so live shard budgets
+  /// charge incrementally before inflating the next slice (A-948).
+  fn step_gunzip(&mut self) -> Option<Flow> {
+    let State::Body {
+      gunzip: Some(gunzip),
+      gunzip_admission,
+      body_eof,
+      reply,
+      ..
+    } = &mut self.state
+    else {
+      return None;
+    };
+    if gunzip.needs_input() {
+      if *body_eof {
+        let started = reply.started;
+        self.refuse_body(Status::BAD_REQUEST, started);
+        return Some(Flow::Again);
+      }
+      return None;
+    }
+    let started = reply.started;
+    let body_eof = *body_eof;
+    let admission = gunzip_admission.as_mut().unwrap_or(&mut self.admission);
+    match gunzip.inflate_step(admission) {
+      Ok(GunzipStep::Data) => {
+        let taken = gunzip.take();
+        self.push_inflated(taken);
+        self.pending = Pending::Inflated;
+        Some(Flow::Stop(Kind::Body))
+      }
+      Ok(GunzipStep::Done) => Some(self.finish_body()),
+      Ok(GunzipStep::NeedInput) if body_eof => {
+        self.refuse_body(Status::BAD_REQUEST, started);
+        Some(Flow::Again)
+      }
+      Ok(GunzipStep::NeedInput) => None,
+      Err(refused) => {
+        self.refuse_body(refused.status(), started);
+        Some(Flow::Again)
+      }
+    }
+  }
+
+  /// Advances framing removal (`BodyReader::step`): lends raw body slices directly, queues
+  /// compressed slices into `gunzip` for incremental stepping, or finishes the body at EOF.
+  fn step_body_reader(&mut self) -> Flow {
     let State::Body {
       reader,
       gunzip,
@@ -496,20 +560,19 @@ impl Connection {
           Flow::Stop(Kind::Body)
         }
         Some(gunzip) => {
-          let fed = gunzip.feed(data, &mut self.admission);
-          self.inflated.extend(gunzip.take());
+          let pushed = gunzip.push(data);
           self.consume(consumed);
-          self.inflated_flow(fed, started)
+          if let Err(refused) = pushed {
+            self.refuse_body(refused.status(), started);
+          }
+          Flow::Again
         }
       },
       Ok(Step::More { consumed }) => {
         self.consume(consumed);
         Flow::Stop(Kind::Read)
       }
-      Ok(Step::End { consumed }) => {
-        self.consume(consumed);
-        self.body_end()
-      }
+      Ok(Step::End { consumed }) => self.finish_body_reader(consumed),
       Err(refused) => {
         self.refuse_body(refused.status(), started);
         Flow::Again
@@ -517,41 +580,38 @@ impl Connection {
     }
   }
 
-  /// After a gzip feed: the inflated bytes handed out, or the feed's refusal (aborting if the
-  /// reply's head was already sent).
-  fn inflated_flow(&mut self, fed: Result<(), GzipRefused>, started: bool) -> Flow {
-    if let Err(refused) = fed {
-      self.refuse_body(refused.status(), started);
+  /// Completes body framing after [`Step::End`]: signals EOF to `gunzip` so final inflated slices
+  /// drain and trailers verify before [`State::BodyEnded`], or transitions immediately for raw bodies.
+  fn finish_body_reader(&mut self, consumed: usize) -> Flow {
+    self.consume(consumed);
+    if let State::Body {
+      gunzip: Some(gunzip),
+      body_eof,
+      ..
+    } = &mut self.state
+    {
+      gunzip.mark_eof();
+      *body_eof = true;
       return Flow::Again;
     }
-    if !self.inflated.is_empty() {
-      self.pending = Pending::Inflated;
-    }
-    Flow::Again
+    self.finish_body()
   }
 
-  /// The body's framing ended: gzip's end checked and its last bytes handed out, then the body's end owed.
-  fn body_end(&mut self) -> Flow {
-    let State::Body {
-      request,
-      gunzip,
-      reply,
-      ..
-    } = std::mem::replace(&mut self.state, State::Closed)
+  /// Stores `taken` inflated bytes without copying when `self.inflated` is empty (A-948).
+  fn push_inflated(&mut self, taken: Vec<u8>) {
+    if self.inflated.is_empty() {
+      self.inflated = taken;
+    } else {
+      self.inflated.extend(taken);
+    }
+  }
+
+  /// Moves a finished request body into [`State::BodyEnded`] so [`Next::BodyEnd`] is emitted once.
+  fn finish_body(&mut self) -> Flow {
+    let State::Body { request, reply, .. } = std::mem::replace(&mut self.state, State::Closed)
     else {
       return Flow::Again;
     };
-    if let Some(mut gunzip) = gunzip {
-      let finished = gunzip.finish(&mut self.admission);
-      self.inflated.extend(gunzip.take());
-      if let Err(refused) = finished {
-        self.refuse_body(refused.status(), reply.started);
-        return Flow::Again;
-      }
-      if !self.inflated.is_empty() {
-        self.pending = Pending::Inflated;
-      }
-    }
     self.state = State::BodyEnded { request, reply };
     Flow::Again
   }
@@ -648,7 +708,8 @@ impl Connection {
         fields,
         head_only,
         status,
-      } => self.serve(request, fields, (head_only, status)),
+        body_room,
+      } => self.serve(request, fields, (head_only, status, body_room)),
       Decision::Refuse { status, fields } => self.refuse(request, status, &fields),
       Decision::RefuseWithBody {
         status,
@@ -662,7 +723,12 @@ impl Connection {
   /// unrenderable or edge-owned framing/connection fields with a `500` staged close before any
   /// bytes are written, sends `100 Continue` to a client waiting for it, and reads its body, if it
   /// has one.
-  fn serve(&mut self, request: Request, fields: Fields, (head_only, mode): (bool, StatusMode)) {
+  fn serve(
+    &mut self,
+    request: Request,
+    fields: Fields,
+    (head_only, mode, body_room): (bool, StatusMode, Option<u64>),
+  ) {
     if (head_only && !request.head_only)
       || rendered(request, Status::OK, &fields, &mut Vec::new()).is_err()
     {
@@ -684,10 +750,13 @@ impl Connection {
       return;
     }
     let gunzip = (request.coding == Coding::Gzip).then(|| Box::new(Gunzip::new()));
+    let gunzip_admission = gunzip.as_ref().and_then(|_| body_room.map(Admission::new));
     self.state = State::Body {
       request,
       reader: BodyReader::new(request.framing),
       gunzip,
+      gunzip_admission,
+      body_eof: false,
       reply,
     };
   }
@@ -866,7 +935,7 @@ impl Connection {
   pub fn body_taken(&mut self) {
     match std::mem::replace(&mut self.pending, Pending::None) {
       Pending::Input { to, .. } => self.consume(to),
-      Pending::Inflated => self.inflated.clear(),
+      Pending::Inflated => self.inflated = Vec::new(),
       Pending::None => {}
     }
   }

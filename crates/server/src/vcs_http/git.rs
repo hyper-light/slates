@@ -309,6 +309,13 @@ pub(crate) enum HalfExchange<U, R> {
 }
 
 impl<U: Exchange, R: Exchange> Exchange for HalfExchange<U, R> {
+  fn body_room(&self) -> Option<u64> {
+    match self {
+      HalfExchange::Upload(upload) => upload.body_room(),
+      HalfExchange::Receive(receive) => receive.body_room(),
+    }
+  }
+
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
     match self {
       HalfExchange::Upload(upload) => upload.body(run).await,
@@ -385,6 +392,10 @@ pub(crate) struct GitExchange<E> {
 }
 
 impl<E: Exchange> Exchange for GitExchange<E> {
+  fn body_room(&self) -> Option<u64> {
+    self.service.body_room()
+  }
+
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
     self.service.body(run).await
   }
@@ -539,6 +550,13 @@ pub(crate) enum SiteExchange<E, L> {
 }
 
 impl<E: Exchange, L: LfsService> Exchange for SiteExchange<E, L> {
+  fn body_room(&self) -> Option<u64> {
+    match self {
+      SiteExchange::Git(git) => git.body_room(),
+      SiteExchange::Lfs(lfs) => lfs.body_room(),
+    }
+  }
+
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
     match self {
       SiteExchange::Git(git) => git.body(run).await,

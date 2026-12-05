@@ -59,6 +59,7 @@ fn serve(_: &Head<'_>) -> Decision {
     fields: Fields::new(),
     head_only: false,
     status: StatusMode::Streamed,
+    body_room: None,
   }
 }
 

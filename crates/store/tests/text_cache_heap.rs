@@ -14,6 +14,7 @@
 )]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use slates_land::store_root::{StoreGrant, StoreRoot};
 use slates_mem::large::{LargeMapped, heap};
@@ -24,6 +25,32 @@ use slates_store::texts::{self, Place, TextCache, TextEntry};
 
 #[global_allocator]
 static ALLOCATOR: LargeMapped = LargeMapped;
+
+/// Serializes every test in this binary so concurrent test threads never race on the process-wide
+/// `#[global_allocator]` (`heap()` / `live()`) counters (A-948; R2-compliant without `Mutex`).
+static HEAP_TEST_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Panic-safe RAII guard for [`HEAP_TEST_HELD`]. Declaring it first inside each test guarantees all
+/// local allocations (`Store`, `TextCache`, buffers) drop before the next test acquires the lock.
+struct HeapTestGuard;
+
+impl HeapTestGuard {
+  fn lock() -> Self {
+    while HEAP_TEST_HELD
+      .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+      .is_err()
+    {
+      std::thread::yield_now();
+    }
+    Self
+  }
+}
+
+impl Drop for HeapTestGuard {
+  fn drop(&mut self) {
+    HEAP_TEST_HELD.store(false, Ordering::Release);
+  }
+}
 
 /// Shape: a text's length, under every host's mapped floor (256 KiB on x86_64, 1 MiB on Apple silicon), as most of a
 /// history's files are.
@@ -137,6 +164,7 @@ fn land_chain(store: &mut Store) -> Vec<[u8; 32]> {
 /// 90,424 with 6,029,312 held (the index and the counters).
 #[test]
 fn the_store_keeps_the_texts_it_made_off_the_system_heap() {
+  let _guard = HeapTestGuard::lock();
   let dir = scratch("off-heap");
   let mut store = open(&dir);
   let identities = land_chain(&mut store);
@@ -190,6 +218,7 @@ const READS: usize = 4;
 /// bytes, 6.4 MB held after one read.
 #[test]
 fn the_store_holds_the_texts_its_last_reads_lent_and_no_more() {
+  let _guard = HeapTestGuard::lock();
   let dir = scratch("bound");
   let mut store = open(&dir);
   let identities = land_chain(&mut store);
@@ -249,6 +278,7 @@ const MEASURED_CHUNKS: u32 = 2_000;
 #[test]
 #[ignore = "a measurement: a fresh chunk's cost against a kept one's"]
 fn a_fresh_chunk_against_a_kept_one() {
+  let _guard = HeapTestGuard::lock();
   let floor = slates_mem::large::floor();
   let fill = |chunk: &mut Vec<u8>| {
     chunk.clear();
@@ -285,6 +315,7 @@ const MANY_READS: usize = 1_000;
 /// bytes as landed. Failing first: the bound grown with every distinct text read, the whole chain's 6.4 MB.
 #[test]
 fn the_store_holds_the_walks_in_flight_not_the_reads_that_could_be_waiting() {
+  let _guard = HeapTestGuard::lock();
   let dir = scratch("walks");
   let mut store = open(&dir);
   let identities = land_chain(&mut store);
@@ -364,6 +395,7 @@ fn land_big(store: &mut Store, sequence: u64) -> [u8; 32] {
 /// piece's bytes the text's; and once its last piece is read, the cache back within one chunk and a text.
 #[test]
 fn a_walk_in_flight_keeps_its_text_through_other_reads() {
+  let _guard = HeapTestGuard::lock();
   let dir = scratch("walk");
   let mut store = open(&dir);
   let identities = land_chain(&mut store);
@@ -478,6 +510,7 @@ fn land_whole_texts(store: &mut Store, sequence: u64) -> Vec<[u8; 32]> {
 /// text read whole leaves no walk in flight. Failing first: the bound grown by every text read whole, about 4.7 MB here.
 #[test]
 fn a_text_read_whole_leaves_no_walk_in_flight() {
+  let _guard = HeapTestGuard::lock();
   let dir = scratch("whole");
   let mut store = open(&dir);
   land_chain(&mut store);
@@ -520,6 +553,7 @@ fn a_text_read_whole_leaves_no_walk_in_flight() {
 /// grown by every text.
 #[test]
 fn a_text_read_in_slices_past_a_piece_leaves_no_walk_in_flight() {
+  let _guard = HeapTestGuard::lock();
   let dir = scratch("slices");
   let mut store = open(&dir);
   land_chain(&mut store);
@@ -571,6 +605,7 @@ fn a_text_read_in_slices_past_a_piece_leaves_no_walk_in_flight() {
 /// mapping for every chunk laid.
 #[test]
 fn a_cache_lays_its_next_chunk_in_the_one_it_gives_back() {
+  let _guard = HeapTestGuard::lock();
   let dir = scratch("chunk-reuse");
   let mut store = open(&dir);
   let identities = land_chain(&mut store);
@@ -676,6 +711,7 @@ fn live() -> u64 {
 /// a chunk took as many tiny texts as fit and the index grew with every text and every read of an older chunk's text.
 #[test]
 fn a_cache_of_tiny_texts_holds_its_index_within_its_bound() {
+  let _guard = HeapTestGuard::lock();
   let dir = scratch("tiny-index");
   let mut store = open(&dir);
   let texts = land_tiny_texts(&mut store, 1);

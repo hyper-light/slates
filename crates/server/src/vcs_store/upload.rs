@@ -84,6 +84,39 @@ impl StoreLender for ShardStores {
     crate::state::with_state_counted(|state| crate::vcs_share::room(state, id).bytes)
   }
 
+  fn charge_request(
+    &mut self,
+    bytes: u64,
+  ) -> Result<(), crate::vcs_http::git::upload::RequestChargeRefused> {
+    if bytes == 0 {
+      return Ok(());
+    }
+    match crate::state::with_state_counted(|state| state.store.grow(bytes)) {
+      Some(Ok(_)) => Ok(()),
+      Some(Err(_)) => Err(crate::vcs_http::git::upload::RequestChargeRefused::BudgetExceeded),
+      None => Err(crate::vcs_http::git::upload::RequestChargeRefused::StateUnlent),
+    }
+  }
+
+  fn release_request(&mut self, bytes: u64) {
+    if bytes == 0 {
+      return;
+    }
+    if crate::state::with_state_counted(|state| {
+      state
+        .store
+        .budget
+        .release(slates_mem::budget::Reservation { bytes });
+    })
+    .is_none()
+    {
+      slates_machine::log_line!(
+        "slates-server: ShardStores::release_request could not release {bytes} bytes: shard state \
+         is not lent on this thread"
+      );
+    }
+  }
+
   fn lend<R>(
     &mut self,
     (id, reader): (RepositoryId, &Principal),
