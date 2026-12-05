@@ -937,3 +937,97 @@ fn a_lock_owner_holding_a_line_break_is_never_written_into_a_header() {
     Err(DavRefusal::Unwritable { .. })
   ));
 }
+
+/// Round-4 Blocker 2 (`dav_svn__convert_err` authz status mapping): Do pass `SVN_ERR_RA_NOT_AUTHORIZED`
+/// (`170001`), `SVN_ERR_AUTHZ_ROOT_UNREADABLE` (`220000`), `SVN_ERR_AUTHZ_UNREADABLE` (`220001`),
+/// and `SVN_ERR_AUTHZ_UNWRITABLE` (`220004`) to `convert_status` with 500 and 400 defaults.
+/// Expect: every authorization error maps to HTTP `403 Forbidden`, while unmapped codes keep the
+/// caller's fallback status.
+#[test]
+fn convert_status_maps_authz_and_not_authorized_errors_to_forbidden() {
+  for code in [170_001, 220_000, 220_001, 220_004] {
+    assert_eq!(convert_status(code, 500), 403, "code {code} from 500");
+    assert_eq!(convert_status(code, 400), 403, "code {code} from 400");
+  }
+  assert_eq!(convert_status(160_005, 500), 500);
+  assert_eq!(convert_status(160_005, 400), 400);
+}
+
+/// Round-23 `R22-S4` (`convert_status` maps `SVN_ERR_BAD_PROPERTY_VALUE` `125005` to HTTP `400`):
+/// Do pass `125005` with both 500 and 400 fallbacks. Expect: HTTP `400 Bad Request` in both cases.
+#[test]
+fn round23_r22_s4_convert_status_maps_bad_property_value_to_bad_request() {
+  assert_eq!(convert_status(125_005, 500), 400);
+  assert_eq!(convert_status(125_005, 400), 400);
+}
+
+/// Round-24 `R23-S1` (`convert_status` maps `SVN_ERR_RA_SVN_REQUEST_SIZE` `210009` to HTTP `413`
+/// across all DAV commit and report endpoints): Do pass `210009` with both 500 and 400 fallbacks.
+/// Expect: HTTP `413 Content Too Large` in both cases.
+#[test]
+fn round24_r23_s1_convert_status_maps_request_size_to_content_too_large() {
+  assert_eq!(convert_status(210_009, 500), 413);
+  assert_eq!(convert_status(210_009, 400), 413);
+}
+
+/// Round-25 `R24-W1` (`convert_status` maps `SVN_ERR_FS_CONFLICT` `160024` and
+/// `SVN_ERR_FS_TXN_OUT_OF_DATE` `160028` to HTTP `409 Conflict`, matching `mod_dav_svn/util.c`):
+/// Do pass `160024` and `160028` with both 500 and 400 fallbacks. Expect: HTTP `409 Conflict`.
+#[test]
+fn round25_r24_w1_convert_status_maps_conflict_and_out_of_date_to_409() {
+  for code in [160_024, 160_028] {
+    assert_eq!(convert_status(code, 500), 409, "code {code} from 500");
+    assert_eq!(convert_status(code, 400), 409, "code {code} from 400");
+  }
+}
+
+/// Round-25 `R24-W2` (`LOCK` `X-SVN-Version-Name` recognizes exact `"-1"` `SVN_INVALID_REVNUM` as
+/// absent while rejecting `"-2"` and malformed strings with HTTP `400`): Do call `lock_request`
+/// with `version_name = Some("-1")` and `Some("-2")`. Expect: `"-1"` yields `current == None` and
+/// `"-2"` returns `MethodRefusal::VersionName` (`400`).
+#[test]
+fn round25_r24_w2_lock_version_name_accepts_minus_one_and_rejects_minus_two() {
+  let mut minus_one = lock_of("/trunk/f.txt", LOCK);
+  minus_one.version_name = Some("-1");
+  let plan = lock_request(&minus_one, &Head, NOW, &ROOMY).expect("-1 must mean absent");
+  assert_eq!(plan.request.targets["/trunk/f.txt"].current, None);
+
+  let mut minus_two = lock_of("/trunk/f.txt", LOCK);
+  minus_two.version_name = Some("-2");
+  let err = lock_request(&minus_two, &Head, NOW, &ROOMY).expect_err("-2 must be refused");
+  assert_eq!(err.http_status(), 400);
+  assert_eq!(
+    err,
+    MethodRefusal::VersionName {
+      value: "-2".to_owned(),
+    }
+  );
+}
+
+/// Round-26 `R25-W-N1` (`LOCK` `X-SVN-Version-Name` rejects leading `'+'` like `"+1"`/`"+4"` with
+/// `400` while accepting `"-1"` as absent and `"4"` as `Some(4)`): Do invoke `lock_request` with
+/// `"+1"`, `"+4"`, `"-1"`, and `"4"`.
+#[test]
+fn round26_r25_w_n1_lock_version_name_rejects_leading_plus() {
+  for bad in ["+1", "+4"] {
+    let mut req = lock_of("/trunk/f.txt", LOCK);
+    req.version_name = Some(bad);
+    let err = lock_request(&req, &Head, NOW, &ROOMY).expect_err("leading plus must be refused");
+    assert_eq!(err.http_status(), 400);
+    assert_eq!(
+      err,
+      MethodRefusal::VersionName {
+        value: bad.to_owned(),
+      }
+    );
+  }
+  let mut absent = lock_of("/trunk/f.txt", LOCK);
+  absent.version_name = Some("-1");
+  let plan_absent = lock_request(&absent, &Head, NOW, &ROOMY).expect("-1 must mean absent");
+  assert_eq!(plan_absent.request.targets["/trunk/f.txt"].current, None);
+
+  let mut valid = lock_of("/trunk/f.txt", LOCK);
+  valid.version_name = Some("4");
+  let plan_valid = lock_request(&valid, &Head, NOW, &ROOMY).expect("4 must be valid");
+  assert_eq!(plan_valid.request.targets["/trunk/f.txt"].current, Some(4));
+}

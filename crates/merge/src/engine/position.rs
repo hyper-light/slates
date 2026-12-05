@@ -285,15 +285,23 @@ impl Prior {
   }
 }
 
-/// The paths a unit's verdict reads (module docs): at most two paths, each read at itself; a directory whose children
-/// are read; and files whose naming hard links are read.
+/// The paths a unit's verdict reads (module docs): at most two paths, each read at itself; extra
+/// paths whose node or hardlink state affects whether a rename is a POSIX no-op; a directory whose
+/// children are read; and files whose naming hard links are read.
 #[derive(Clone, Copy)]
 pub(super) struct Footprint<'a> {
   paths: [Option<&'a str>; 2],
+  /// Additional paths read alongside [`Self::paths`] or [`Self::beneath`] — destinations or
+  /// sources of renames whose hardlink state governs [`super::Green::same_file`] (`A-947` Round 14
+  /// `R13-B1`).
+  also: &'a [&'a str],
   beneath: Option<&'a str>,
   /// The files whose naming hard links the unit reads (A-669, A-670): which links name each at the head, and when each
   /// last changed.
   linked: &'a [&'a str],
+  /// Whether a precomputed O(N) outgoing rename-chain invalidation already matched [`Since`]
+  /// (`A-947` Round-31 `R30-M3`).
+  dirty: bool,
 }
 
 impl<'a> Footprint<'a> {
@@ -301,8 +309,10 @@ impl<'a> Footprint<'a> {
   pub(super) fn path(path: &'a str) -> Footprint<'a> {
     Footprint {
       paths: [Some(path), None],
+      also: &[],
       beneath: None,
       linked: &[],
+      dirty: false,
     }
   }
 
@@ -310,8 +320,10 @@ impl<'a> Footprint<'a> {
   pub(super) fn pair(first: &'a str, second: &'a str) -> Footprint<'a> {
     Footprint {
       paths: [Some(first), Some(second)],
+      also: &[],
       beneath: None,
       linked: &[],
+      dirty: false,
     }
   }
 
@@ -319,8 +331,10 @@ impl<'a> Footprint<'a> {
   pub(super) fn directory(path: &'a str) -> Footprint<'a> {
     Footprint {
       paths: [Some(path), None],
+      also: &[],
       beneath: Some(path),
       linked: &[],
+      dirty: false,
     }
   }
 
@@ -329,8 +343,18 @@ impl<'a> Footprint<'a> {
   pub(super) fn links_naming(files: &'a [&'a str]) -> Footprint<'a> {
     Footprint {
       paths: [None, None],
+      also: &[],
       beneath: None,
       linked: files,
+      dirty: false,
+    }
+  }
+
+  /// This footprint plus additional paths whose state (including hardlink target) affects the unit.
+  pub(super) fn and_paths(self, extra: &'a [&'a str]) -> Footprint<'a> {
+    Footprint {
+      also: extra,
+      ..self
     }
   }
 
@@ -339,6 +363,15 @@ impl<'a> Footprint<'a> {
   pub(super) fn and_links_naming(self, files: &'a [&'a str]) -> Footprint<'a> {
     Footprint {
       linked: files,
+      ..self
+    }
+  }
+
+  /// Marks this footprint dirty when an O(N)-precomputed transitive outgoing rename chain reached
+  /// a path changed in [`Since`] (`A-947` Round-31 `R30-M3`).
+  pub(super) fn and_dirty(self, dirty: bool) -> Footprint<'a> {
+    Footprint {
+      dirty: self.dirty || dirty,
       ..self
     }
   }
@@ -382,13 +415,20 @@ impl Since {
     self.changed.is_empty() && !self.copies
   }
 
+  /// Whether `path` itself changed or sits under a copy made since.
+  pub(super) fn path_changed(&self, path: &str) -> bool {
+    self.changed.contains(path) || self.copied_above(path)
+  }
+
   /// Whether `footprint` meets anything changed since.
   fn meets(&self, footprint: &Footprint<'_>) -> bool {
-    footprint
-      .paths
-      .iter()
-      .flatten()
-      .any(|path| self.changed.contains(*path) || self.copied_above(path))
+    footprint.dirty
+      || footprint
+        .paths
+        .iter()
+        .flatten()
+        .chain(footprint.also.iter())
+        .any(|path| self.path_changed(path))
       || footprint
         .beneath
         .is_some_and(|dir| self.changed_beneath(dir) || self.copied_above(dir))
@@ -486,6 +526,12 @@ impl Units {
       }
     }
     done.end_unit();
+  }
+
+  /// What changed since the earlier head when re-judging a computed verdict, or `None` on a first
+  /// judgment (`A-947` Round-31 `R30-M3`).
+  pub(super) fn prior_since(&self) -> Option<&Since> {
+    self.prior.as_ref().map(|prior| &prior.since)
   }
 
   /// Whether the next unit, whose verdict reads `footprint`, is judged ([`Units::unit`]): on a first judgment, where no

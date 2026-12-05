@@ -530,6 +530,17 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
       Proof::Unauthorized => return self.unauthorized(),
       Proof::Refused(status) => return refused_with(status, Fields::new(), false),
     };
+    self.answer_with_principal(head, routed, principal).await
+  }
+
+  /// Resolves the repository, policy, and exchange for a routed Mercurial request whose
+  /// `principal` is already proved.
+  async fn answer_with_principal(
+    &mut self,
+    head: &Head<'_>,
+    routed: Routed,
+    principal: Principal,
+  ) -> Decided<HgExchange<S>> {
     if let Located::Elsewhere(shard) = self.repositories.locate(&routed.name) {
       return Decided {
         answer: Answer::Move { shard },
@@ -618,6 +629,27 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> Site for HgSite<A, 
   async fn decide(&mut self, head: &Head<'_>, _secure: bool) -> Decided<Self::Exchange> {
     self.answer(head).await
   }
+
+  async fn decide_proven(
+    &mut self,
+    head: &Head<'_>,
+    _secure: bool,
+    proven: &super::git::Proven,
+  ) -> Decided<Self::Exchange> {
+    let routed = match route(head, self.room) {
+      Ok(routed) => routed,
+      Err(status) => return refused_with(status, Fields::new(), true),
+    };
+    if matches!(routed.command, CommandKind::Wire(_))
+      && head.method != GET
+      && head.method != PUSH_METHOD
+    {
+      return refused_with(Status::METHOD_NOT_ALLOWED, allow(WIRE_METHODS), true);
+    }
+    self
+      .answer_with_principal(head, routed, proven.principal.clone())
+      .await
+  }
 }
 
 /// The policy's refusal for a push wire command (`unbundle`, `pushkey`): method must be `POST` (`405`), and the
@@ -698,6 +730,20 @@ fn command_kind(command: Option<&[u8]>) -> CommandKind {
       }
     }
   }
+}
+
+/// Returns the decoded repository name targeted by a Mercurial wire (`?cmd=`) request within
+/// `room`, regardless of HTTP method so disallowed methods on registered multi-segment Mercurial
+/// repositories reach `HgSite` (`405 Method Not Allowed`) instead of falling through to a parent
+/// repository, or `None` when `head` is not a Mercurial wire request.
+pub(crate) fn wire_repo_candidate(head: &Head<'_>, room: u64) -> Option<String> {
+  if !wire_request(head, room) {
+    return None;
+  }
+  route(head, room)
+    .ok()
+    .map(|routed| routed.name)
+    .filter(|name| !name.is_empty())
 }
 
 /// Routes `head` (the module doc's names): its repository's name and its command's permission, each read within

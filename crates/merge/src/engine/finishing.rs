@@ -7,8 +7,10 @@
 //! the rest of each container split between the copied tree and what stays. Whole, each container was taken out and
 //! partitioned in one call, and whether a path lay in a copy's tree was a test of it against every copy's destination.
 //!
-//! [`Finishing`] takes the same steps an entry a unit: the IPC nodes checked from the last one checked, then each
-//! container drained in the whole split's order, every entry routed back into the resolution or into the copied tree.
+//! [`Finishing`] takes the same steps an entry a unit: base hardlink targets splitting an unlinked
+//! IPC node indexed one link a unit (`A-947` Round-36 `R35-S1`), then the IPC nodes checked from
+//! the last one checked, then each container drained in the whole split's order, every entry routed
+//! back into the resolution or into the copied tree.
 //! A path lies in a copy's tree exactly where the root or one of the path's own ancestors (itself included) is a copy's
 //! destination: a lookup a level of the path ([`inside_copies`]), never a walk of the copies. The resolution is the
 //! whole end's: each map and set keyed alike, each list in its order.
@@ -24,8 +26,14 @@ use super::{LinkTarget, Op, Resolved, SpecialNode};
 pub(super) struct Finishing {
   /// The part being taken.
   stage: Stage,
-  /// The last IPC node checked.
+  /// Cursor over `r.hardlinks` during [`Stage::BaseLinkTargets`], reset to `None` before
+  /// iterating `r.specials` during [`Stage::Specials`].
   after: Option<String>,
+  /// Target paths named by `Base` (`!target.made`) hard links that split an unlinked special,
+  /// built one link a unit in [`Stage::BaseLinkTargets`] and removed one special a unit in
+  /// [`Stage::Specials`] so checking specials is `O((H + S) log(H + S))` instead of `O(S * H)`
+  /// with zero bulk drop (`A-947` Round-36 `R35-S1`).
+  base_link_targets: BTreeSet<String>,
   /// What the copies' trees take, made up an entry a unit.
   copied: Resolved,
   /// Each container being drained, taken out of the resolution as its part begins.
@@ -52,8 +60,11 @@ struct Drains {
 /// The parts of a resolution's end, in the whole end's order.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Stage {
-  /// Each IPC node the increment also makes or removes as another kind, marked invalid.
+  /// Target paths of `Base` (`!target.made`) hard links splitting an unlinked IPC node, indexed
+  /// one link a unit before [`Stage::Specials`] (`A-947` Round-36 `R35-S1`).
   #[default]
+  BaseLinkTargets,
+  /// Each IPC node the increment also makes or removes as another kind, marked invalid.
   Specials,
   Renames,
   Hardlinks,
@@ -74,6 +85,7 @@ impl Stage {
   /// The part after this one.
   fn next(self) -> Stage {
     match self {
+      Stage::BaseLinkTargets => Stage::Specials,
       Stage::Specials => Stage::Renames,
       Stage::Renames => Stage::Hardlinks,
       Stage::Hardlinks => Stage::Content,
@@ -118,6 +130,7 @@ impl Finishing {
     let (copies, d, c) = (&r.copies, &mut self.drains, &mut self.copied);
     let inside = |path: &str| inside_copies(copies, path);
     match self.stage {
+      Stage::BaseLinkTargets => self.base_link_target_indexed(r),
       Stage::Specials => self.special_checked(r),
       Stage::Renames => route_across(
         &mut d.renames,
@@ -153,6 +166,29 @@ impl Finishing {
     }
   }
 
+  /// [`Stage::BaseLinkTargets`]: records the next `Base` hardlink target that splits an unlinked
+  /// special into `base_link_targets`, one hardlink a unit, resetting `after` before
+  /// [`Stage::Specials`] begins (`A-947` Round-36 `R35-S1`).
+  fn base_link_target_indexed(&mut self, r: &Resolved) -> bool {
+    if r.specials.is_empty() || r.unlinks.is_empty() || r.hardlinks.is_empty() {
+      return false;
+    }
+    let from = self
+      .after
+      .as_deref()
+      .map_or(Bound::Unbounded, Bound::Excluded);
+    let Some((link_path, target)) = r.hardlinks.range::<str, _>((from, Bound::Unbounded)).next()
+    else {
+      self.after = None;
+      return false;
+    };
+    if !target.made && r.unlinks.contains(&target.path) && r.specials.contains_key(&target.path) {
+      self.base_link_targets.insert(target.path.clone());
+    }
+    self.after = Some(link_path.clone());
+    true
+  }
+
   /// [`Stage::Specials`]: the next IPC node after the last checked marked invalid where the increment also makes or
   /// removes another kind at its path: whether there was one.
   fn special_checked(&mut self, r: &mut Resolved) -> bool {
@@ -168,13 +204,19 @@ impl Finishing {
     else {
       return false;
     };
+    // Same-type special inode replacement (`Unlink + Mknod`) is permitted strictly when a `Base`
+    // hard link in this increment targets `path`'s prior inode (`A-947` Round-35 `R34-M1`),
+    // separating the surviving link from the newly created special inode; bare `Unlink + Mknod`
+    // without a separating `Base` link remains invalid (`R14-S3`), and `merge_special` still
+    // enforces same-type/non-special `TypeChanged`.
+    let split_base_special = self.base_link_targets.remove(&path);
     if r.creates.contains(&path)
       || r.content.contains_key(&path)
       || r.mkdirs.contains(&path)
       || r.symlinks.contains_key(&path)
       || r.hardlinks.contains_key(&path)
       || r.renames.contains_key(&path)
-      || r.unlinks.contains(&path)
+      || (r.unlinks.contains(&path) && !split_base_special)
       || r.rmdirs.contains(&path)
     {
       r.invalid.insert(path.clone());

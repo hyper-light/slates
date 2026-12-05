@@ -961,7 +961,7 @@ fn revision_patch(inner: &str) -> Vec<u8> {
 
 /// main 01a20182's red of 2026-11-21 23:24, the body's half (`deadprops.c` `db_store` and `decode_property_value`, as
 /// ra_serf's `write_prop_xml` writes it). Do: read PROPPATCH bodies of `!svn/rev/3`: a set of `svn:log` with no
-/// expectation; a custom property set in base64 expecting it absent; ra_serf's atomic delete (`V:old-value-absent` on
+/// expectation; a custom property set in base64 expecting it absent; ra_serf's atomic delete (`V:absent` on
 /// the value, the old value beside it); a `D:remove`; then a value marked absent with no expectation, an unknown
 /// encoding, and a property outside Subversion's namespaces. Expect: the four read in order, each its revision, value
 /// and expectation; the last three refused as malformed, as `mod_dav_svn` refuses each.
@@ -978,8 +978,8 @@ fn a_revision_proppatch_body_reads_each_change_as_mod_dav_svn_reads_it() {
     };
   let body = revision_patch(
     "<D:set><D:prop><S:log>an edit</S:log>\
-     <C:bin V:encoding=\"base64\"><V:old-value V:old-value-absent=\"1\"></V:old-value>/wA=</C:bin>\
-     <S:custom V:old-value-absent=\"1\"><V:old-value>was here</V:old-value></S:custom></D:prop></D:set>\
+     <C:bin V:encoding=\"base64\"><V:old-value V:absent=\"1\"></V:old-value>/wA=</C:bin>\
+     <S:custom V:absent=\"1\"><V:old-value>was here</V:old-value></S:custom></D:prop></D:set>\
      <D:remove><D:prop><C:gone/></D:prop></D:remove>",
   );
   assert_eq!(
@@ -992,7 +992,7 @@ fn a_revision_proppatch_body_reads_each_change_as_mod_dav_svn_reads_it() {
     ])
   );
   for refused in [
-    "<D:set><D:prop><S:log V:old-value-absent=\"1\"/></D:prop></D:set>",
+    "<D:set><D:prop><S:log V:absent=\"1\"/></D:prop></D:set>",
     "<D:set><D:prop><S:log V:encoding=\"rot13\">nb</S:log></D:prop></D:set>",
     "<D:set><D:prop><X:log xmlns:X=\"urn:other\">an edit</X:log></D:prop></D:set>",
   ] {
@@ -1004,4 +1004,63 @@ fn a_revision_proppatch_body_reads_each_change_as_mod_dav_svn_reads_it() {
       "{refused}"
     );
   }
+}
+
+/// Round-23 `R22-W1` (stock `ra_serf` 1.15.0 sends `V:absent="1"` per `SVN_DAV__OLD_VALUE__ABSENT`
+/// `"absent"`, never `"old-value-absent"`): Do parse real `ra_serf` `svn propdel --revprop` bodies
+/// for an ordinary property, a base64 binary property with trailing newline, `svn:date`, and an
+/// atomic set expecting `<V:old-value V:absent="1"/>`, plus malformed `V:absent="1"` without
+/// `<V:old-value>` and a bogus `V:old-value-absent="1"` attribute. Expect: the first four decode as
+/// exact deletions/atomic set, bare `V:absent="1"` is refused `Malformed`, and fake
+/// `V:old-value-absent="1"` is NOT treated as absent.
+#[test]
+fn round23_r22_w1_ra_serf_propdel_uses_v_absent_attribute() {
+  use super::revprops::revision_property_changes;
+  use crate::serve::RevisionPropertyChange;
+  let change =
+    |name: &[u8], value: Option<&[u8]>, expected: Option<Option<&[u8]>>| RevisionPropertyChange {
+      revision: 1,
+      name: name.to_vec(),
+      value: value.map(<[u8]>::to_vec),
+      expected: expected.map(|expected| expected.map(<[u8]>::to_vec)),
+    };
+  let body = revision_patch(
+    "<D:set><D:prop>\
+     <C:ordinary V:absent=\"1\"><V:old-value>val1</V:old-value></C:ordinary>\
+     <C:binaryprop V:absent=\"1\"><V:old-value V:encoding=\"base64\">AP8NCg==\n</V:old-value></C:binaryprop>\
+     <S:date V:absent=\"1\"><V:old-value>2026-12-04T10:29:54.049796Z</V:old-value></S:date>\
+     <C:atomic><V:old-value V:absent=\"1\"></V:old-value>created</C:atomic>\
+     <C:nonexistent V:absent=\"1\"><V:old-value V:absent=\"1\"/></C:nonexistent>\
+     </D:prop></D:set>",
+  );
+  assert_eq!(
+    revision_property_changes(1, &body, &ROOMY),
+    Ok(vec![
+      change(b"ordinary", None, Some(Some(b"val1"))),
+      change(b"binaryprop", None, Some(Some(&[0x00, 0xff, 0x0d, 0x0a]))),
+      change(
+        b"svn:date",
+        None,
+        Some(Some(b"2026-12-04T10:29:54.049796Z"))
+      ),
+      change(b"atomic", Some(b"created"), Some(None)),
+      change(b"nonexistent", None, Some(None)),
+    ])
+  );
+  assert!(matches!(
+    revision_property_changes(
+      1,
+      &revision_patch("<D:set><D:prop><S:log V:absent=\"1\"/></D:prop></D:set>"),
+      &ROOMY,
+    ),
+    Err(DavRefusal::Malformed { .. })
+  ));
+  let legacy_attr = revision_patch(
+    "<D:set><D:prop><C:legacy V:old-value-absent=\"1\"><V:old-value>v</V:old-value></C:legacy></D:prop></D:set>",
+  );
+  assert_eq!(
+    revision_property_changes(1, &legacy_attr, &ROOMY),
+    Ok(vec![change(b"legacy", Some(b""), Some(Some(b"v")))]),
+    "non-standard V:old-value-absent must not be accepted as a deletion alias"
+  );
 }

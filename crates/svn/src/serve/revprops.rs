@@ -10,8 +10,8 @@
 //! (with no trivial authentication request after one); any other session that may not write is refused "Authorization
 //! failed" (170001); one that may is sent the trivial authentication request. Then the revision must be readable
 //! whole, "Write denied:  not authorized to read all of revision N" (220001), a revision the index does not hold "No
-//! such revision N" (160006); then `svn_repos__validate_prop` (the commit drive's words); then, where no previous
-//! value was named, the revision must exist to read it from (160006).
+//! such revision N" (160006); then `svn_repos__validate_prop` (the commit drive's words); then the revision must exist
+//! (160006) and hold readable property storage (160004) before pre-revprop-change runs.
 //!
 //! **Then the hooks** (A-702 part 2), handed to the caller as the lock verbs hand theirs (A-730): the change's
 //! pre-revprop-change call ([`RevisionPropertyCall`]: the revision, the user, the name, the action and the new value,
@@ -45,6 +45,8 @@ const CHANGE_REV_PROP2: &str = "change-rev-prop2";
 const INCORRECT_PARAMS: u32 = 200_004;
 /// Format: `SVN_ERR_AUTHZ_UNREADABLE` (`svn_error_codes.h`: the authorization category's start, 220,000, plus 1).
 const AUTHZ_UNREADABLE: u32 = 220_001;
+/// Format: `SVN_ERR_FS_CORRUPT` (`svn_error_codes.h`: the filesystem category's start, 160,000, plus 4).
+const FS_CORRUPT: u32 = 160_004;
 /// Format: `SVN_ERR_FS_NO_SUCH_REVISION` (`svn_error_codes.h`: the filesystem category's start, 160,000, plus 6).
 const NO_SUCH_REVISION: u32 = 160_006;
 /// Format: `SVN_ERR_FS_PROP_BASEVALUE_MISMATCH` (`svn_error_codes.h`: the filesystem category's start, 160,000, plus
@@ -157,7 +159,13 @@ impl Connection {
       write_failure(&refusal, out)?;
       return Ok(Changed::Answered);
     }
-    let (old, call) = pre_revprop_change(sources.repository, &change, author);
+    let (old, call) = match pre_revprop_change(sources.index, sources.repository, &change, author) {
+      Ok(prepared) => prepared,
+      Err(chain) => {
+        write_failure(&chain, out)?;
+        return Ok(Changed::Answered);
+      }
+    };
     Ok(Changed::Hooking(Box::new(Pending {
       change,
       old,
@@ -182,7 +190,8 @@ impl Connection {
     out: &mut Vec<u8>,
   ) -> Result<Option<Record>, Refused> {
     let (established, mut pending) = self.revision_property_at(Stage::Hooking)?;
-    let judged = verdict.and_then(|()| changed_properties(sources.repository, &pending.change));
+    let judged =
+      verdict.and_then(|()| changed_properties(sources.index, sources.repository, &pending.change));
     match judged {
       Ok(properties) => {
         pending.stage = Stage::Landing;
@@ -331,30 +340,55 @@ impl Pending {
   }
 }
 
-/// `name`'s value in `revision`'s properties `repository` holds, none where it holds no such property or revision.
-fn held_value<R: reads::Repository + ?Sized>(
-  repository: &R,
+/// Borrowed `(name, value)` revision-property pairs read from a repository.
+type BorrowedProperties<'r> = Vec<(&'r [u8], &'r [u8])>;
+/// An ra_svn failure chain of `(subversion_code, message)` pairs, outermost first.
+type ErrorChain = Vec<(u32, String)>;
+/// The prior property value (if any) paired with its `pre-revprop-change` hook call.
+type PreRevpropOutcome = (Option<Vec<u8>>, RevisionPropertyCall);
+
+/// Returns `revision`'s stored property list from `repository`, distinguishing a missing revision
+/// past `index.youngest()` (`NO_SUCH_REVISION`, `160006`) from missing/corrupt storage for an
+/// existing revision `revision <= index.youngest()` (`FS_CORRUPT`, `160004`).
+fn stored_properties<'r, R: reads::Repository + ?Sized>(
+  index: &crate::index::Index,
+  repository: &'r R,
   revision: Revision,
-  name: &[u8],
-) -> Option<Vec<u8>> {
-  repository
-    .revision_properties(revision)?
-    .into_iter()
-    .find(|(held, _)| *held == name)
-    .map(|(_, value)| value.to_vec())
+) -> Result<BorrowedProperties<'r>, ErrorChain> {
+  match repository.revision_properties(revision) {
+    Some(held) => Ok(held),
+    None if revision <= index.youngest() => Err(vec![(
+      FS_CORRUPT,
+      format!("Revision {revision} properties missing from repository"),
+    )]),
+    None => Err(vec![(
+      NO_SUCH_REVISION,
+      format!("No such revision {revision}"),
+    )]),
+  }
 }
 
 /// The value `change`'s hooks are told the property held (the one the client expects, else the one `repository` holds
 /// now), and pre-revprop-change's call for `user`, the action read against that value (`svn_repos_fs_change_rev_prop4`:
 /// `D` with no new value, else `A` with no old one, else `M`).
+///
+/// # Errors
+/// Propagates `FS_CORRUPT` (`160004`) when `revision <= index.youngest()` has missing
+/// revision-property storage, or `NO_SUCH_REVISION` (`160006`) past `index.youngest()`,
+/// unconditionally (even when `change.expected` is `Some(...)`, `A-947` Round 13).
 pub fn pre_revprop_change<R: reads::Repository + ?Sized>(
+  index: &crate::index::Index,
   repository: &R,
   change: &RevisionPropertyChange,
   user: String,
-) -> (Option<Vec<u8>>, RevisionPropertyCall) {
+) -> Result<PreRevpropOutcome, ErrorChain> {
+  let held = stored_properties(index, repository, change.revision)?;
   let old = match &change.expected {
     Some(expected) => expected.clone(),
-    None => held_value(repository, change.revision, &change.name),
+    None => held
+      .into_iter()
+      .find(|(held, _)| *held == change.name.as_slice())
+      .map(|(_, value)| value.to_vec()),
   };
   let action = match (&change.value, &old) {
     (None, _) => RevisionPropertyAction::Deleted,
@@ -368,22 +402,22 @@ pub fn pre_revprop_change<R: reads::Repository + ?Sized>(
     action,
     value: change.value.clone().unwrap_or_default(),
   };
-  (old, call)
+  Ok((old, call))
 }
 
 /// `change`'s revision's properties once it is made (FSFS's `change_rev_prop`), or its refusal: a revision `repository`
-/// does not hold, or a held value other than the one expected.
+/// does not hold, missing property storage on an existing revision (`FS_CORRUPT`, `160004`), or a held value other than
+/// the one expected.
 ///
 /// # Errors
-/// The refusal's chain: "No such revision N" (160006), or the held value not the one expected (160049).
+/// The refusal's chain: "No such revision N" (`160006`), missing revprops on an existing revision
+/// (`160004`), or the held value not the one expected (`160049`).
 pub fn changed_properties<R: reads::Repository + ?Sized>(
+  index: &crate::index::Index,
   repository: &R,
   change: &RevisionPropertyChange,
 ) -> Result<Properties, Vec<(u32, String)>> {
-  let revision = change.revision;
-  let held = repository
-    .revision_properties(revision)
-    .ok_or_else(|| vec![(NO_SUCH_REVISION, format!("No such revision {revision}"))])?;
+  let held = stored_properties(index, repository, change.revision)?;
   let mut properties: Properties = held
     .into_iter()
     .map(|(name, value)| (name.to_vec(), value.to_vec()))
@@ -425,7 +459,7 @@ pub fn revision_property_refused(
   if let Some(errors) = revision_property_errors(&change.name, change.value.as_deref()) {
     return Some(errors);
   }
-  if change.expected.is_none() && revision > index.youngest() {
+  if revision > index.youngest() {
     return Some(vec![(
       NO_SUCH_REVISION,
       format!("No such revision {revision}"),

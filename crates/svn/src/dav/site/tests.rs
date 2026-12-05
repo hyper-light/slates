@@ -1299,9 +1299,563 @@ fn deltav_v1_an_unknown_vcc_or_a_future_baseline_is_refused() {
   assert_eq!((other.status, future.status), (500, 404));
 }
 
+/// Round-4 Blocker 2 (`update-report` on unreadable root): Do send a `REPORT /!svn/vcc/default`
+/// targeting `/trunk/secret` as anonymous (denied by authz rules). Expect: `ReportProgress::Refused`
+/// with HTTP `403 Forbidden`, `<m:human-readable errcode="220000">`, and zero leaked bytes.
+#[test]
+fn update_report_on_unreadable_root_returns_403_with_220000() {
+  let fixture = Fixture::new();
+  let rules = rules_of(None);
+  let body = format!(
+    "<S:update-report send-all=\"true\" xmlns:S=\"svn:\">\
+     <S:src-path>{ROOT}/trunk/secret</S:src-path>\
+     <S:target-revision>6</S:target-revision>\
+     <S:entry rev=\"0\" start-empty=\"true\"></S:entry>\
+     </S:update-report>"
+  );
+  let answer = fixture.ask(
+    Some(&rules),
+    "REPORT",
+    ("/!svn/vcc/default", None),
+    body.as_bytes(),
+  );
+  let (_, out, ended) = reported(&fixture, Some(&rules), answer, ROOM);
+  assert!(out.is_empty(), "must not stream bytes before refusal");
+  let ReportProgress::Refused(refused) = ended else {
+    panic!("expected refusal, got {ended:?}");
+  };
+  let text = text_of(&refused);
+  assert_eq!(refused.status, 403, "expected 403: {text}");
+  assert!(text.contains("errcode=\"220000\""), "{text}");
+}
+
+/// A timed budget whose 1 ns quantum is already spent by the first step boundary.
+fn timed_expired_budget() -> Budget {
+  Budget {
+    room: ROOM,
+    steps: 1,
+    quantum: Some(Quantum {
+      now_ns: tick,
+      ns: 1,
+    }),
+  }
+}
+
+/// Drives an `update-report` on `/trunk/secret` (denied to anonymous) with `budget`, proving slice 1 yields
+/// `ReportProgress::More` with zero bytes written and slice 2 returns `ReportProgress::Refused` (`403`, `220000`)
+/// instead of `ReportProgress::Broken`.
+fn assert_update_refused_after_empty_slice(fixture: &Fixture, budget: Budget) {
+  let rules = rules_of(None);
+  let body = format!(
+    "<S:update-report send-all=\"true\" xmlns:S=\"svn:\">\
+     <S:src-path>{ROOT}/trunk/secret</S:src-path>\
+     <S:target-revision>6</S:target-revision>\
+     <S:entry rev=\"0\" start-empty=\"true\"></S:entry>\
+     </S:update-report>"
+  );
+  let Answer::Report(mut report) = fixture.ask(
+    Some(&rules),
+    "REPORT",
+    ("/!svn/vcc/default", None),
+    body.as_bytes(),
+  ) else {
+    panic!("expected streaming update-report");
+  };
+  let mut out = Vec::new();
+  let first = report.resume(&fixture.served(Some(&rules)), &mut out, budget);
+  assert_eq!(
+    (first, out.is_empty()),
+    (ReportProgress::More, true),
+    "slice 1 must pause with zero bytes written"
+  );
+  let second = report.resume(&fixture.served(Some(&rules)), &mut out, budget);
+  let ReportProgress::Refused(refused) = second else {
+    panic!("expected refusal after empty-slice pause, got {second:?}");
+  };
+  let text = text_of(&refused);
+  assert_eq!(
+    (
+      out.is_empty(),
+      refused.status,
+      text.contains("errcode=\"220000\"")
+    ),
+    (true, 403, true),
+    "{text}"
+  );
+}
+
+/// Regression (`update.rs` `begun` flag on empty-slice pause): Do drive a `REPORT /!svn/vcc/default` on the unreadable
+/// `/trunk/secret` root with both an expired timed quantum and a 1-byte untimed budget so slice 1 pauses with
+/// `ReportProgress::More` and zero bytes written. Expect slice 2 to return `ReportProgress::Refused` (`403`, `220000`),
+/// never `ReportProgress::Broken`.
+#[test]
+fn update_report_on_unreadable_root_refuses_after_empty_slice_pause() {
+  let fixture = Fixture::new();
+  assert_update_refused_after_empty_slice(&fixture, timed_expired_budget());
+  assert_update_refused_after_empty_slice(&fixture, untimed(1));
+}
+
+/// Streams a REPORT under `budget` to its terminal state.
+fn reported_with_budget(
+  fixture: &Fixture,
+  rules: Option<&PrincipalRules>,
+  answer: Answer,
+  budget: Budget,
+) -> (Vec<u8>, ReportProgress) {
+  let Answer::Report(mut report) = answer else {
+    panic!("not a streaming report: {answer:?}");
+  };
+  let mut out = Vec::new();
+  loop {
+    match report.resume(&fixture.served(rules), &mut out, budget) {
+      ReportProgress::More => {}
+      ended => return (out, ended),
+    }
+  }
+}
+
+/// Verifies a streaming REPORT refuses cleanly (never `Broken`) with zero bytes written under `budget`.
+fn assert_report_refused_under(
+  fixture: &Fixture,
+  rules: Option<&PrincipalRules>,
+  (path, body): (&str, &[u8]),
+  budget: Budget,
+  (expected_status, expected_code): (u16, &str),
+) {
+  let answer = fixture.ask(rules, "REPORT", (path, None), body);
+  let (out, ended) = reported_with_budget(fixture, rules, answer, budget);
+  let ReportProgress::Refused(refused) = ended else {
+    panic!("{path}: expected Refused, got {ended:?}");
+  };
+  let text = text_of(&refused);
+  assert_eq!(
+    (out.is_empty(), refused.status, text.contains(expected_code)),
+    (true, expected_status, true),
+    "{path}: {text}"
+  );
+}
+
+/// Verifies a streaming REPORT refuses cleanly under both expired timed quantum and 1-byte untimed budgets.
+fn assert_streamed_report_refused(
+  fixture: &Fixture,
+  rules: Option<&PrincipalRules>,
+  target: (&str, &[u8]),
+  expected: (u16, &str),
+) {
+  assert_report_refused_under(fixture, rules, target, timed_expired_budget(), expected);
+  assert_report_refused_under(fixture, rules, target, untimed(1), expected);
+}
+
+/// Sibling sweep (`replay-report`, `list-report`, `log-report`, `file-revs-report`): Do drive each streaming DAV
+/// report on a refused target under both expired timed quantum and 1-byte untimed budgets. Expect every report to
+/// return `ReportProgress::Refused` with zero output bytes and its typed HTTP status and error code, never `Broken`.
+#[test]
+fn sibling_dav_reports_refuse_cleanly_under_tight_and_expired_budgets() {
+  let fixture = Fixture::new();
+  let anonymous = rules_of(None);
+  let rules = Some(&anonymous);
+  let replay_past = replay_old("<S:revision>99</S:revision>");
+  let list_denied = b"<S:list-report xmlns:S=\"svn:\"><S:path>secret</S:path>\
+    <S:depth>immediates</S:depth></S:list-report>";
+  let log_missing = b"<S:log-report xmlns:S=\"svn:\"><S:path>missing.txt</S:path></S:log-report>";
+  let file_revs_dir = include_bytes!("../fixtures/file-revs-report.xml");
+  assert_streamed_report_refused(
+    &fixture,
+    rules,
+    ("/", &replay_past),
+    (404, "errcode=\"160006\""),
+  );
+  assert_streamed_report_refused(
+    &fixture,
+    rules,
+    ("/trunk", list_denied),
+    (403, "errcode=\"220001\""),
+  );
+  assert_streamed_report_refused(
+    &fixture,
+    rules,
+    ("/trunk", log_missing),
+    (404, "errcode=\"160013\""),
+  );
+  assert_streamed_report_refused(
+    &fixture,
+    rules,
+    ("/!svn/rvr/5/trunk", file_revs_dir),
+    (500, "errcode=\"160017\""),
+  );
+}
+
 /// `bytes` in lowercase hexadecimal, as the digests are written.
 fn hex_of(bytes: &[u8]) -> String {
   let mut out = String::new();
   push_hex(&mut out, bytes);
   out
+}
+
+/// Owned `(name, value)` revision properties stored for one test revision.
+type OwnedRevprops = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Minimal in-memory repository for testing `PROPFIND` revprop filtering across `Full`, `Partial`,
+/// and `Nothing` revisions.
+struct RevpropRepo {
+  revisions: Vec<OwnedRevprops>,
+}
+
+impl crate::mergeinfo::Contents for RevpropRepo {
+  fn entries(&self, _directory: &str, _revision: Revision) -> Option<Vec<String>> {
+    None
+  }
+
+  fn mergeinfo_value(&self, _properties: &crate::index::ContentIdentity) -> Option<&[u8]> {
+    None
+  }
+}
+
+impl Repository for RevpropRepo {
+  fn revision_properties(&self, revision: Revision) -> Option<Vec<(&[u8], &[u8])>> {
+    let props = self.revisions.get(usize::try_from(revision).ok()?)?;
+    Some(
+      props
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect(),
+    )
+  }
+
+  fn properties(&self, _identity: &crate::index::ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {
+    None
+  }
+
+  fn text(
+    &self,
+    _identity: &crate::index::ContentIdentity,
+    _offset: u64,
+  ) -> Option<std::borrow::Cow<'_, [u8]>> {
+    None
+  }
+}
+
+fn revprop_test_repo() -> (Index, RevpropRepo, PrincipalRules) {
+  use crate::authz::{PolicySegment, ReadPathRule};
+  use crate::index::{Action, ChangedPath, NodeKind, RevisionRecord};
+  let mut index = Index::new();
+  let add = |path: &str, kind: NodeKind| ChangedPath {
+    path: path.to_owned(),
+    action: Action::Add,
+    kind,
+    copy_from: None,
+    text: None,
+    properties: None,
+    mergeinfo_modified: false,
+  };
+  let revisions_changes = [
+    vec![
+      add("/pub", NodeKind::Directory),
+      add("/pub/full.txt", NodeKind::File),
+    ],
+    vec![
+      add("/pub/part.txt", NodeKind::File),
+      add("/secret", NodeKind::Directory),
+      add("/secret/part.txt", NodeKind::File),
+    ],
+    vec![add("/secret/hidden.txt", NodeKind::File)],
+  ];
+  for (i, changes) in revisions_changes.into_iter().enumerate() {
+    let rec = RevisionRecord {
+      transaction: format!("0-{}", i + 1),
+      changes,
+    };
+    index.append(rec, 1 << 10).unwrap();
+  }
+  let props = |log: &str, custom: &str, author: &str, date: &str| {
+    vec![
+      (b"svn:log".to_vec(), log.as_bytes().to_vec()),
+      (b"note".to_vec(), custom.as_bytes().to_vec()),
+      (b"svn:author".to_vec(), author.as_bytes().to_vec()),
+      (b"svn:date".to_vec(), date.as_bytes().to_vec()),
+    ]
+  };
+  let repo = RevpropRepo {
+    revisions: vec![
+      Vec::new(),
+      props(
+        "full-log",
+        "full-secret",
+        "alice",
+        "2026-01-01T00:00:01.000000Z",
+      ),
+      props(
+        "partial-log",
+        "partial-secret",
+        "bob",
+        "2026-01-02T00:00:02.000000Z",
+      ),
+      props(
+        "hidden-log",
+        "hidden-secret",
+        "mallory",
+        "2026-01-03T00:00:03.000000Z",
+      ),
+    ],
+  };
+  let rules = PrincipalRules::from_read_rules(
+    false,
+    &[
+      ReadPathRule {
+        segments: vec![],
+        allow: true,
+      },
+      ReadPathRule {
+        segments: vec![PolicySegment::Literal(b"secret".as_slice().into())],
+        allow: false,
+      },
+    ],
+  );
+  (index, repo, rules)
+}
+
+fn propfind_revprop_body(
+  served: &Served<'_, RevpropRepo>,
+  path: &str,
+  label: Option<&str>,
+  body: &[u8],
+) -> String {
+  let req = Request {
+    method: "PROPFIND",
+    path,
+    depth: Some("0"),
+    label,
+    body,
+  };
+  let ans = whole(answer(served, &req, &BOUNDS, ROOM));
+  assert_eq!(ans.status, 207, "{path} (label={label:?})");
+  text_of(&ans)
+}
+
+/// Named-property PROPFIND body requesting `svn:log`, custom `note`, author, and date.
+const PROPFIND_NAMED_REVPROPS: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+<D:propfind xmlns:D=\"DAV:\" xmlns:S=\"http://subversion.tigris.org/xmlns/svn/\" \
+xmlns:C=\"http://subversion.tigris.org/xmlns/custom/\"><D:prop>\
+<S:log/><C:note/><D:creator-displayname/><D:creationdate/></D:prop></D:propfind>";
+
+fn assert_revprop_visibility(
+  served: &Served<'_, RevpropRepo>,
+  (path, label): (&str, Option<&str>),
+  visible: &[&str],
+  hidden: &[&str],
+) {
+  for req_body in [PROPFIND_ALL, PROPFIND_NAMED_REVPROPS] {
+    let body = propfind_revprop_body(served, path, label, req_body);
+    for needle in visible {
+      assert!(
+        body.contains(needle),
+        "{path} ({label:?}) missing {needle}: {body}"
+      );
+    }
+    for needle in hidden {
+      assert!(
+        !body.contains(needle),
+        "{path} ({label:?}) leaked {needle}: {body}"
+      );
+    }
+  }
+}
+
+/// Round-5 Blocker 1 (HTTP WebDAV `PROPFIND` revprop filtering on `!svn/rev/N`, `!svn/bln/N`, and
+/// `!svn/vcc/default`): Do PROPFIND `allprop` and named revprops across `Full` (r1), `Partial` (r2),
+/// and `Nothing` (r3, also youngest) revisions under rules denying `/secret`. Expect: r1 shows all
+/// revprops; r2 shows `svn:author`/`svn:date` (and live `creator-displayname`/`creationdate`) while
+/// stripping `svn:log` and custom revprops; r3 and unlabelled `!svn/vcc/default` leak none of
+/// `svn:log`, custom revprops, `creator-displayname`, or `creationdate`.
+#[test]
+fn round5_blocker1_private_propfind_filters_revprops_by_revision_access() {
+  let (index, repo, rules) = revprop_test_repo();
+  let locks = LockTable::new();
+  let unrestricted = Served {
+    index: &index,
+    repository: &repo,
+    root: ROOT,
+    uuid: UUID,
+    locks: &locks,
+    rules: None,
+    now: NOW,
+  };
+  let restricted = Served {
+    rules: Some(&rules),
+    ..unrestricted
+  };
+
+  // Non-vacuity: without authz restrictions, r3's revprops are visible.
+  assert_revprop_visibility(
+    &unrestricted,
+    ("/!svn/rev/3", None),
+    &["hidden-log", "hidden-secret", "mallory", "2026-01-03"],
+    &[],
+  );
+
+  for target in [
+    ("/!svn/rev/1", None),
+    ("/!svn/bln/1", None),
+    ("/!svn/vcc/default", Some("1")),
+  ] {
+    assert_revprop_visibility(
+      &restricted,
+      target,
+      &["full-log", "full-secret", "alice", "2026-01-01"],
+      &[],
+    );
+  }
+  for target in [
+    ("/!svn/rev/2", None),
+    ("/!svn/bln/2", None),
+    ("/!svn/vcc/default", Some("2")),
+  ] {
+    assert_revprop_visibility(
+      &restricted,
+      target,
+      &["bob", "2026-01-02"],
+      &["partial-log", "partial-secret"],
+    );
+  }
+  for target in [
+    ("/!svn/rev/3", None),
+    ("/!svn/bln/3", None),
+    ("/!svn/vcc/default", Some("3")),
+    ("/!svn/vcc/default", None),
+  ] {
+    assert_revprop_visibility(
+      &restricted,
+      target,
+      &[],
+      &["hidden-log", "hidden-secret", "mallory", "2026-01-03"],
+    );
+  }
+}
+
+fn assert_private_propfind_status(
+  served: &Served<'_, RevpropRepo>,
+  targets: &[(&str, Option<&str>)],
+  expected_status: u16,
+  expected_code: &str,
+) {
+  for &(path, label) in targets {
+    let req = Request {
+      method: "PROPFIND",
+      path,
+      depth: Some("0"),
+      label,
+      body: PROPFIND_ALL,
+    };
+    let ans = whole(answer(served, &req, &BOUNDS, ROOM));
+    let body = text_of(&ans);
+    assert_eq!(ans.status, expected_status, "{path} ({label:?}): {body}");
+    assert!(
+      body.contains(expected_code),
+      "{path} ({label:?}) missing {expected_code}: {body}"
+    );
+  }
+}
+
+/// Round-6 Nit (`filtered_revision_properties` storage error propagation): Do PROPFIND on
+/// `!svn/rev/1`, `!svn/bln/1`, and `!svn/vcc/default` (`Label: 1`) when `revision_properties(1)`
+/// returns `None` (missing/corrupt revprop storage for an existing revision), and also PROPFIND on
+/// nonexistent revision `999`. Expect: missing revprop storage propagates HTTP `500` with
+/// `SVN_ERR_FS_CORRUPT` (`160004`) instead of silently returning `207` with empty properties,
+/// while nonexistent revision `999` still returns HTTP `404` with `SVN_ERR_FS_NO_SUCH_REVISION`
+/// (`160006`).
+#[test]
+fn round6_nit_filtered_revision_properties_propagates_storage_error() {
+  let (index, mut repo, rules) = revprop_test_repo();
+  // Truncate revprop storage after r0 so existing r1 returns `None` (corrupt storage).
+  repo.revisions.truncate(1);
+  let locks = LockTable::new();
+  let served = Served {
+    index: &index,
+    repository: &repo,
+    root: ROOT,
+    uuid: UUID,
+    locks: &locks,
+    rules: Some(&rules),
+    now: NOW,
+  };
+  assert_private_propfind_status(
+    &served,
+    &[
+      ("/!svn/rev/1", None),
+      ("/!svn/bln/1", None),
+      ("/!svn/vcc/default", Some("1")),
+    ],
+    HTTP_INTERNAL_SERVER_ERROR,
+    "160004",
+  );
+  assert_private_propfind_status(
+    &served,
+    &[
+      ("/!svn/rev/999", None),
+      ("/!svn/bln/999", None),
+      ("/!svn/vcc/default", Some("999")),
+    ],
+    HTTP_NOT_FOUND,
+    "160006",
+  );
+}
+
+/// Round-8 Item 5 (`dav/site.rs::subject_for` missing revprops vs. valid empty revprops): Do
+/// PROPFIND on `/pub/full.txt` (created in r1) requesting `allprop` when `revision_properties(1)`
+/// returns `None` (missing/corrupt revprop storage), and again when `revision_properties(1)`
+/// returns `Some(vec![])` (valid emptied revprops). Expect: `None` propagates HTTP `500` with
+/// `SVN_ERR_FS_CORRUPT` (`160004`), while `Some(vec![])` (and fresh `r0`) answers HTTP `207`.
+#[test]
+fn round8_item5_subject_for_propagates_corrupt_revprops_and_serves_empty_revprops() {
+  let (index, mut repo, rules) = revprop_test_repo();
+  let locks = LockTable::new();
+  // Valid empty revprops on r1 (`Some(vec![])`) and r0 MUST succeed with 207.
+  repo.revisions[1].clear();
+  let empty_served = Served {
+    index: &index,
+    repository: &repo,
+    root: ROOT,
+    uuid: UUID,
+    locks: &locks,
+    rules: Some(&rules),
+    now: NOW,
+  };
+  for path in ["/pub/full.txt", "/!svn/rev/0", "/!svn/rev/1"] {
+    let req = Request {
+      method: "PROPFIND",
+      path,
+      depth: Some("0"),
+      label: None,
+      body: PROPFIND_ALL,
+    };
+    let ans = whole(answer(&empty_served, &req, &BOUNDS, ROOM));
+    assert_eq!(
+      ans.status,
+      207,
+      "valid empty revprops on {path}: {}",
+      text_of(&ans)
+    );
+  }
+  // Missing/corrupt revprop storage on existing r1 (`None`) MUST return 500 + SVN_ERR_FS_CORRUPT.
+  repo.revisions.truncate(1);
+  let corrupt_served = Served {
+    index: &index,
+    repository: &repo,
+    root: ROOT,
+    uuid: UUID,
+    locks: &locks,
+    rules: Some(&rules),
+    now: NOW,
+  };
+  let req = Request {
+    method: "PROPFIND",
+    path: "/pub/full.txt",
+    depth: Some("0"),
+    label: None,
+    body: PROPFIND_ALL,
+  };
+  let ans = whole(answer(&corrupt_served, &req, &BOUNDS, ROOM));
+  let body = text_of(&ans);
+  assert_eq!(ans.status, HTTP_INTERNAL_SERVER_ERROR, "corrupt r1: {body}");
+  assert!(body.contains("160004"), "missing 160004 in {body}");
 }

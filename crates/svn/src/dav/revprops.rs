@@ -6,10 +6,11 @@
 //! **The body** (`deadprops.c` `db_store` 504 and `decode_property_value` 461, as `commit.c` `write_prop_xml` 572
 //! writes it). A `D:propertyupdate` holds `D:set` and `D:remove`, each a `D:prop` naming properties in Subversion's
 //! namespaces (`S:` its own, `C:` the custom one). A set property's text is its new value, base64 where its
-//! `V:encoding` says so; one marked `V:old-value-absent` has none: a deletion that names what it expects. Its first
-//! child, when that is a `V:old-value`, is the value the client expects the property to hold, read the same way (marked
-//! absent: it expects none). A `D:remove` property is a deletion naming no expectation. `mod_dav_svn` refuses
-//! `old-value-absent` on a value with no `V:old-value` (`500`); so is it refused here, the body read as malformed.
+//! `V:encoding` says so; one marked `V:absent` (`SVN_DAV__OLD_VALUE__ABSENT`, `"absent"`) has none: a deletion that
+//! names what it expects. Its first child, when that is a `V:old-value`, is the value the client expects the property
+//! to hold, read the same way (marked `V:absent`: it expects none). A `D:remove` property is a deletion naming no
+//! expectation. `mod_dav_svn` refuses `V:absent` on a value with no `V:old-value` (`500`); so is it refused here, the
+//! body read as malformed.
 //!
 //! **The answer** a change that succeeds whole: `mod_dav`'s `207` with each property's `200` (`crate::dav::commit`'s,
 //! as a node's PROPPATCH is answered).
@@ -24,8 +25,9 @@ use crate::serve::RevisionPropertyChange;
 /// Format: the attribute naming a value's encoding (`V:encoding`, `SVN_DAV__ENCODING`); its namespace is not compared,
 /// as `mod_dav_svn` compares `attr->name` alone.
 const ENCODING: &str = "encoding";
-/// Format: the attribute marking a value absent (`V:old-value-absent`, `SVN_DAV__OLD_VALUE__ABSENT`).
-const OLD_VALUE_ABSENT: &str = "old-value-absent";
+/// Format: the attribute marking a value absent (`V:absent`, `private/svn_dav_protocol.h`
+/// `SVN_DAV__OLD_VALUE__ABSENT` `"absent"`).
+const OLD_VALUE_ABSENT: &str = "absent";
 /// Format: the element holding the value the client expects (`V:old-value`, `SVN_DAV__OLD_VALUE`); its namespace not
 /// compared, as `db_store` compares `first_child->name` alone.
 const OLD_VALUE: &str = "old-value";

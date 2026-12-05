@@ -322,11 +322,13 @@ impl KeyHolders for NoKeys {
 }
 
 /// The repositories the site finds: [`REPOSITORY`] and [`ELSEWHERE`], Subversion's, and [`GIT_REPOSITORY`], each
-/// `owner`'s with no rules.
+/// `owner`'s with `rules` and `hooks`.
 #[derive(Clone)]
 struct Held {
   /// Their owner.
   owner: Principal,
+  /// The per-path policy rules their policy enforces.
+  rules: Vec<slates_db::catalog::PolicyRule>,
   /// The hooks their policy configures (A-730).
   hooks: Vec<slates_db::catalog::HookConfig>,
 }
@@ -353,7 +355,7 @@ impl Repositories for Held {
       owner: self.owner.clone(),
       policy: RepositoryPolicy {
         version: 1,
-        rules: Vec::new(),
+        rules: self.rules.clone(),
         hooks: self.hooks.clone(),
         hooks_env: Vec::new(),
         signers: Vec::new(),
@@ -477,14 +479,15 @@ struct Lends {
 }
 
 impl Lends {
-  /// A lender of a repository just created.
-  fn created() -> Lends {
-    let uuid = Uuid::parse(UUID.as_bytes()).expect("the recordings' UUID");
-    let records = Records::new(uuid, CREATED, RECORDS_ROOM).expect("revision 0's records");
+  /// A lender of a repository holding `records` and their stored `texts`.
+  fn from_records(
+    records: Records,
+    texts: std::collections::BTreeMap<ContentIdentity, Vec<u8>>,
+  ) -> Lends {
     let created: &'static Created = Box::leak(Box::new(Created {
       current: Cell::new(Box::leak(Box::new(records))),
       commits: Cell::new(0),
-      stored: StoredTexts::default(),
+      stored: std::cell::RefCell::new(texts),
     }));
     let id = CREATED_REPOS.with(|list| {
       let mut list = list.borrow_mut();
@@ -493,6 +496,13 @@ impl Lends {
       id
     });
     Lends { id, full: false }
+  }
+
+  /// A lender of a repository just created.
+  fn created() -> Lends {
+    let uuid = Uuid::parse(UUID.as_bytes()).expect("the recordings' UUID");
+    let records = Records::new(uuid, CREATED, RECORDS_ROOM).expect("revision 0's records");
+    Self::from_records(records, std::collections::BTreeMap::new())
   }
 
   /// The repository on this thread.
@@ -649,6 +659,7 @@ type TunnelSite<K> = ToolSite<K, Held, SvnServices<NotYet, Held, Lends>>;
 fn site_over<K>(keys: K, owner: Principal, lends: Lends) -> TunnelSite<K> {
   let held = Held {
     owner,
+    rules: Vec::new(),
     hooks: Vec::new(),
   };
   let services = SvnServices::new(NotYet, held.clone(), lends, BOUNDS);
@@ -1287,24 +1298,15 @@ async fn drive_awaiting<C: Command>(command: &mut C, runs: &[&[u8]]) -> Ended {
   panic!("a tunnel that never exits: {answered:?}");
 }
 
-/// The recorded `mkdir` connection's client bytes run through a tunnel whose repository's policy runs `hooks`, on a
-/// runtime of its own (a hook is a process the run awaits): what the tunnel gave its client, and the youngest revision
-/// then.
+/// Shape: timeout multiplier over the daemon's liveness budget for local hook-runner tests.
 #[cfg(unix)]
-fn commit_under_hooks(hooks: Vec<slates_db::catalog::HookConfig>) -> (Answered, u64) {
+const HOOK_TIMEOUT_BUDGETS: u64 = 10;
+
+/// Single-shard local runtime sized for executing Subversion hook subprocesses in tests.
+#[cfg(unix)]
+fn hook_runtime() -> slates_rt::runtime::LocalRuntime {
   use slates_rt::runtime::{LocalRuntime, RuntimeConfig};
-  let lends = Lends::created();
-  let held = Held {
-    owner: principal(OWNER),
-    hooks,
-  };
-  let services = SvnServices::new(NotYet, held.clone(), lends, BOUNDS);
-  let mut site = ToolSite::new(NoKeys, held, services);
-  let Dispatched::Run(mut command) = site.dispatch(&principal(OWNER), &Asked::Subversion, None)
-  else {
-    panic!("the tunnel was refused");
-  };
-  let runtime = LocalRuntime::new(&RuntimeConfig {
+  LocalRuntime::new(&RuntimeConfig {
     shards: 1,
     tasks_per_shard: 8,
     timers_per_shard: 8,
@@ -1318,12 +1320,32 @@ fn commit_under_hooks(hooks: Vec<slates_db::catalog::HookConfig>) -> (Answered, 
     spin_ns: 0,
     wake_tracking: None,
   })
-  .expect("a local runtime");
+  .expect("a local runtime")
+}
+
+/// The recorded `mkdir` connection's client bytes run through a tunnel whose repository's policy runs `hooks`, on a
+/// runtime of its own (a hook is a process the run awaits): what the tunnel gave its client, and the youngest revision
+/// then.
+#[cfg(unix)]
+fn commit_under_hooks(hooks: Vec<slates_db::catalog::HookConfig>) -> (Answered, u64) {
+  let lends = Lends::created();
+  let held = Held {
+    owner: principal(OWNER),
+    rules: Vec::new(),
+    hooks,
+  };
+  let services = SvnServices::new(NotYet, held.clone(), lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, held, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(OWNER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let runtime = hook_runtime();
   let (sent, got) = std::sync::mpsc::channel();
   runtime
     .spawn(async move {
       let _spawner = crate::spawning::TestSpawner::installed();
-      let bound = 10 * crate::daemon::LIVENESS_BUDGET_NS;
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
       let ran =
         slates_rt::futures::within(bound, drive_awaiting(&mut command, &[MKDIR_CLIENT])).await;
       let _ = sent.send(ran.ok().flatten());
@@ -1420,6 +1442,341 @@ fn a_tunnel_runs_its_repositorys_commit_hooks_as_svnserve_t_runs_them() {
   let out = String::from_utf8_lossy(&answered.out).into_owned();
   assert!(out.contains("post said no"), "{out}");
   assert_eq!(youngest, 1);
+}
+
+/// Wire commands for an unauthorized direct write under `/tags/subnew` at base r1.
+#[cfg(unix)]
+const DIRECT_DENIED_COMMIT: &str = concat!(
+  "( commit ( 6:denied ( ) false ( ( 7:svn:log 6:denied ) ) ) ) ",
+  "( open-root ( ( 1 ) 2:d0 ) ) ",
+  "( open-dir ( 4:tags 2:d0 2:d1 ( 1 ) ) ) ",
+  "( add-dir ( 11:tags/subnew 2:d1 2:d2 ( ) ) ) ",
+  "( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ",
+  "( close-edit ( ) ) ",
+);
+/// Wire commands for an unauthorized subtree delete of `/pub` (holding denied `/pub/secret`).
+#[cfg(unix)]
+const SUBTREE_DENIED_COMMIT: &str = concat!(
+  "( commit ( 6:delpub ( ) false ( ( 7:svn:log 6:delpub ) ) ) ) ",
+  "( open-root ( ( 1 ) 2:d0 ) ) ",
+  "( delete-entry ( 3:pub ( 1 ) 2:d0 ) ) ",
+  "( close-dir ( 2:d0 ) ) ",
+  "( close-edit ( ) ) ",
+);
+/// Wire commands for an authorized control commit adding `/trunk/okdir` at base r1.
+#[cfg(unix)]
+const ALLOWED_CONTROL_COMMIT: &str = concat!(
+  "( commit ( 7:allowed ( ) false ( ( 7:svn:log 7:allowed ) ) ) ) ",
+  "( open-root ( ( 1 ) 2:d0 ) ) ",
+  "( open-dir ( 5:trunk 2:d0 2:d1 ( 1 ) ) ) ",
+  "( add-dir ( 11:trunk/okdir 2:d1 2:d2 ( ) ) ) ",
+  "( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ",
+  "( close-edit ( ) ) ",
+);
+/// Wire commands to abort a refused edit and verify HEAD on the same tunnel session.
+#[cfg(unix)]
+const ABORT_AND_LATEST: &[u8] = b"( abort-edit ( ) ) ( get-latest-rev ( ) ) ";
+/// Expected `E220004` (`SVN_ERR_AUTHZ_UNWRITABLE`, `Access denied`) wire frame for an
+/// unauthorized mid-edit commit command.
+#[cfg(unix)]
+const AUTHZ_UNWRITABLE_FRAME: &str = "( failure ( ( 220004 13:Access denied 0: 0 ) ) ) ";
+/// Expected wire answer to `get-latest-rev` while HEAD remains at r1.
+#[cfg(unix)]
+const LATEST_R1: &str = "( success ( ( ) 0: ) ) ( success ( 1 ) ) ";
+
+/// Builds a lender seeded at r1 with `/pub/ok.txt`, `/pub/secret/vault.txt`, `/trunk/ok.txt`, and
+/// `/tags/locked.txt`.
+#[cfg(unix)]
+fn seeded_policy_lends() -> Lends {
+  use slates_svn::index::{Action, ChangedPath, NodeKind, RevisionRecord, Text};
+  let uuid = Uuid::parse(UUID.as_bytes()).expect("the recordings' UUID");
+  let mut records = Records::new(uuid, CREATED, RECORDS_ROOM).expect("revision 0's records");
+  let add = |path: &str, kind: NodeKind, bytes: Option<&[u8]>| ChangedPath {
+    path: path.to_owned(),
+    action: Action::Add,
+    kind,
+    copy_from: None,
+    text: bytes.map(|b| Text {
+      identity: *blake3::hash(b).as_bytes(),
+      md5: [0; 16],
+      sha1: [0; 20],
+      size: u64::try_from(b.len()).expect("test slice length fits u64"),
+    }),
+    properties: None,
+    mergeinfo_modified: false,
+  };
+  let (pub_ok, secret_vault, trunk_ok, tags_locked) = (
+    b"pub-ok\n".as_slice(),
+    b"SECRET-VAULT\n".as_slice(),
+    b"trunk-ok\n".as_slice(),
+    b"tags-locked\n".as_slice(),
+  );
+  let mut seed = RevisionToCommit {
+    head: 0,
+    record: RevisionRecord {
+      transaction: "0-1".to_owned(),
+      changes: vec![
+        add("/pub", NodeKind::Directory, None),
+        add("/pub/ok.txt", NodeKind::File, Some(pub_ok)),
+        add("/pub/secret", NodeKind::Directory, None),
+        add("/pub/secret/vault.txt", NodeKind::File, Some(secret_vault)),
+        add("/trunk", NodeKind::Directory, None),
+        add("/trunk/ok.txt", NodeKind::File, Some(trunk_ok)),
+        add("/tags", NodeKind::Directory, None),
+        add("/tags/locked.txt", NodeKind::File, Some(tags_locked)),
+      ],
+    },
+    properties: std::collections::BTreeMap::from([
+      (b"svn:author".to_vec(), b"alice".to_vec()),
+      (
+        b"svn:date".to_vec(),
+        b"2026-11-19T05:05:01.000000Z".to_vec(),
+      ),
+      (b"svn:log".to_vec(), b"seed".to_vec()),
+    ]),
+    contents: [pub_ok, secret_vault, trunk_ok, tags_locked]
+      .into_iter()
+      .map(|b| (*blake3::hash(b).as_bytes(), b.to_vec()))
+      .collect(),
+    stored: std::collections::BTreeMap::new(),
+    lock_entries: Vec::new(),
+  };
+  let taken = records.take_texts(&mut seed);
+  records.commit(seed).expect("seed revision 1");
+  Lends::from_records(records, taken)
+}
+
+/// Per-path policy rules for the `svn+ssh://` pre-commit authorization regression test: `STRANGER`
+/// may read `/` except `/pub/secret`, may submit `/trunk` and `/pub`, and is denied `/tags`.
+#[cfg(unix)]
+fn pre_commit_authz_rules() -> Vec<slates_db::catalog::PolicyRule> {
+  use slates_db::catalog::{
+    PolicyEffect, PolicyEntry, PolicyNames, PolicyRight, PolicyRule, PolicyWho,
+  };
+  let only_stranger = PolicyWho::AnyOf {
+    entries: vec![PolicyEntry::Is {
+      principal: principal(STRANGER),
+    }],
+  };
+  let rule = |pattern: &str, right: PolicyRight, effect: PolicyEffect, who: PolicyWho| PolicyRule {
+    names: PolicyNames::Paths,
+    pattern: pattern.to_owned(),
+    right,
+    effect,
+    who,
+  };
+  vec![
+    rule(
+      "/",
+      PolicyRight::Read,
+      PolicyEffect::Allow,
+      PolicyWho::Anyone,
+    ),
+    rule(
+      "/pub/secret",
+      PolicyRight::Read,
+      PolicyEffect::Deny,
+      only_stranger.clone(),
+    ),
+    rule(
+      "/trunk",
+      PolicyRight::Submit,
+      PolicyEffect::Allow,
+      only_stranger.clone(),
+    ),
+    rule(
+      "/pub",
+      PolicyRight::Submit,
+      PolicyEffect::Allow,
+      only_stranger.clone(),
+    ),
+    rule(
+      "/tags",
+      PolicyRight::Submit,
+      PolicyEffect::Deny,
+      only_stranger,
+    ),
+  ]
+}
+
+/// Reads recorded `pre-commit` hook invocations from `path` (empty if never created).
+#[cfg(unix)]
+fn read_hook_marks(path: &std::path::Path) -> Vec<String> {
+  std::fs::read_to_string(path)
+    .unwrap_or_default()
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Feeds `input` to `command` and drives it asynchronously until it awaits further client input,
+/// returning all standard output written during this turn.
+#[cfg(unix)]
+async fn drive_turn_awaiting<C: Command>(command: &mut C, input: &[u8]) -> String {
+  command.input(input).expect("the tunnel holds its input");
+  let mut answered = Answered::default();
+  for _ in 0..MOST_STEPS {
+    let stepped = command
+      .step(ClientGone::never())
+      .await
+      .expect("a tunnel ends as svnserve ends, never failed");
+    take(command, &mut answered);
+    match stepped.next {
+      Next::Input => return String::from_utf8_lossy(&answered.out).into_owned(),
+      Next::More => {}
+      Next::Exited(status) => {
+        panic!(
+          "tunnel exited early with status {status}: out={:?}, err={:?}",
+          String::from_utf8_lossy(&answered.out),
+          String::from_utf8_lossy(&answered.err),
+        );
+      }
+      Next::Move(shard) => panic!("unexpected shard move to {shard}"),
+    }
+  }
+  panic!("tunnel never waited for input: {answered:?}");
+}
+
+/// Asserts that `wire_commit` fails mid-edit with `E220004` (`Access denied`) without invoking
+/// `HookPoint::SvnPreCommit`, recovers cleanly after `abort-edit`, and leaves HEAD at r1.
+#[cfg(unix)]
+async fn assert_denied_ssh_commit_skips_pre_commit<C: Command>(
+  command: &mut C,
+  wire_commit: &[u8],
+  mark: &std::path::Path,
+  lends: Lends,
+  label: &str,
+) {
+  let refused = drive_turn_awaiting(command, wire_commit).await;
+  assert!(
+    refused.contains(AUTHZ_UNWRITABLE_FRAME),
+    "{label}: expected E220004 Access denied, got {refused:?}"
+  );
+  assert!(
+    read_hook_marks(mark).is_empty(),
+    "{label}: pre-commit hook must NOT run on unauthorized commit"
+  );
+  let recovered = drive_turn_awaiting(command, ABORT_AND_LATEST).await;
+  assert_eq!(
+    recovered, LATEST_R1,
+    "{label}: session must recover cleanly after abort-edit with HEAD at r1"
+  );
+  assert_eq!(
+    (lends.youngest(), lends.repo().commits.get()),
+    (1, 0),
+    "{label}: denied commit must not land"
+  );
+}
+
+/// Asserts that the allowed control commit executes `HookPoint::SvnPreCommit` exactly once and
+/// lands revision 2.
+#[cfg(unix)]
+async fn assert_allowed_ssh_commit_runs_pre_commit<C: Command>(
+  command: &mut C,
+  mark: &std::path::Path,
+  lends: Lends,
+) {
+  let committed = drive_turn_awaiting(command, ALLOWED_CONTROL_COMMIT.as_bytes()).await;
+  assert!(
+    committed.contains("( 2 ") && !committed.contains("failure"),
+    "allowed commit must land as r2: {committed:?}"
+  );
+  assert_eq!(
+    read_hook_marks(mark).len(),
+    1,
+    "pre-commit hook must run exactly once for the authorized control commit"
+  );
+  assert_eq!(
+    (lends.youngest(), lends.repo().commits.get()),
+    (2, 1),
+    "allowed control commit must advance HEAD to r2"
+  );
+}
+
+/// Round-6 Blocker 1 (`svn+ssh://` authz BEFORE `HookPoint::SvnPreCommit`): Do configure a
+/// `pre-commit` hook that records invocations, then over one `svn+ssh://` tunnel session as
+/// `STRANGER` attempt (1) direct denied write under `/tags/subnew`, (2) denied subtree delete of
+/// `/pub` (containing denied `/pub/secret/vault.txt`), and (3) allowed control write under
+/// `/trunk/okdir`. Expect: (1) and (2) fail immediately mid-edit with `E220004` (`Access denied`),
+/// execute ZERO `pre-commit` hooks, and recover cleanly after `abort-edit` with HEAD at r1; (3)
+/// runs `pre-commit` exactly once, commits r2, and exits cleanly with status 0.
+#[cfg(unix)]
+#[test]
+fn round6_blocker1_ssh_tunnel_authorizes_before_pre_commit_hook() {
+  let dir = crate::git_hooks::tests::ScratchDir::new();
+  let mark = dir.path.join("pre.ran");
+  let pre_hook = hook_script(
+    &dir.path,
+    "pre-commit",
+    &format!(
+      "if [ \"$#\" -ge 2 ]; then echo \"$2\" >> \"{}\"; fi",
+      mark.display()
+    ),
+  );
+  let lends = seeded_policy_lends();
+  let held = Held {
+    owner: principal(OWNER),
+    rules: pre_commit_authz_rules(),
+    hooks: vec![hook_at(
+      slates_db::catalog::HookPointName::SvnPreCommit,
+      pre_hook,
+    )],
+  };
+  let services = SvnServices::new(NotYet, held.clone(), lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, held, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let handshake = [answer(ROOT_URL), external("")].concat();
+        let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+        assert!(
+          !opened.contains("failure"),
+          "handshake must succeed: {opened:?}"
+        );
+        assert_denied_ssh_commit_skips_pre_commit(
+          &mut command,
+          DIRECT_DENIED_COMMIT.as_bytes(),
+          &mark,
+          lends,
+          "direct write",
+        )
+        .await;
+        assert_denied_ssh_commit_skips_pre_commit(
+          &mut command,
+          SUBTREE_DENIED_COMMIT.as_bytes(),
+          &mark,
+          lends,
+          "subtree delete",
+        )
+        .await;
+        assert_allowed_ssh_commit_runs_pre_commit(&mut command, &mark, lends).await;
+        command.input_end();
+        drive_awaiting(&mut command, &[]).await.0
+      })
+      .await;
+      let _ = sent.send(ran.ok().flatten());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  let ended = got
+    .recv()
+    .ok()
+    .flatten()
+    .expect("the tunnel ended within the test's bound");
+  assert_eq!(
+    ended.status,
+    Some(0),
+    "clean tunnel exit expected: {ended:?}"
+  );
+  assert!(ended.err.is_empty(), "no stderr on clean exit: {ended:?}");
 }
 
 /// Measurement, not a gate (main's order of 2026-11-20: svnsync over the matrix took 0.54 s a revision of
@@ -1958,4 +2315,1734 @@ fn a_get_file_reads_a_text_ram_does_not_hold_through_the_store() {
     "{fetched} pieces fetched through the store for a text of {pieces}"
   );
   assert_eq!(left, 0, "a fetched piece was kept");
+}
+
+#[cfg(unix)]
+std::thread_local! {
+  /// Mutable live repository catalog for `round8_item3_ssh_tunnel_enforces_live_policy_and_repo_id_updates`.
+  static LIVE_REPOS: std::cell::RefCell<Vec<Option<RepositoryRecord>>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test `Repositories` implementation reading a mutable thread-local record so a persistent
+/// `svn+ssh://` tunnel observes mid-session policy edits and delete+recreate `RepositoryId` swaps.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct LiveRepo {
+  slot: usize,
+}
+
+#[cfg(unix)]
+impl LiveRepo {
+  fn new(record: RepositoryRecord) -> Self {
+    let slot = LIVE_REPOS.with(|list| {
+      let mut list = list.borrow_mut();
+      let slot = list.len();
+      list.push(Some(record));
+      slot
+    });
+    Self { slot }
+  }
+
+  fn set(self, record: Option<RepositoryRecord>) {
+    LIVE_REPOS.with(|list| {
+      if let Some(entry) = list.borrow_mut().get_mut(self.slot) {
+        *entry = record;
+      }
+    });
+  }
+}
+
+#[cfg(unix)]
+impl Repositories for LiveRepo {
+  fn locate(&self, _name: &str) -> Located {
+    Located::Here
+  }
+
+  fn find(&self, name: &str) -> Option<RepositoryRecord> {
+    LIVE_REPOS.with(|list| {
+      list
+        .borrow()
+        .get(self.slot)
+        .and_then(|entry| entry.as_ref())
+        .filter(|record| record.name == name)
+        .cloned()
+    })
+  }
+}
+
+#[cfg(unix)]
+fn live_svn_record(
+  id: RepositoryId,
+  hooks: Vec<slates_db::catalog::HookConfig>,
+) -> RepositoryRecord {
+  use slates_db::catalog::{PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho};
+  let allow = |right| PolicyRule {
+    names: PolicyNames::Paths,
+    pattern: "/".to_owned(),
+    right,
+    effect: PolicyEffect::Allow,
+    who: PolicyWho::Anyone,
+  };
+  RepositoryRecord {
+    index_bits: 0,
+    id,
+    name: REPOSITORY.to_owned(),
+    tool: VcsTool::Subversion,
+    format: ObjectFormat::Revisions,
+    default_branch: None,
+    owner: principal(OWNER),
+    policy: RepositoryPolicy {
+      version: 1,
+      rules: vec![allow(PolicyRight::Read), allow(PolicyRight::Submit)],
+      hooks,
+      hooks_env: Vec::new(),
+      signers: Vec::new(),
+      hg_publishing: true,
+    },
+  }
+}
+
+/// Asserts that `change-rev-prop`, `lock`, and `commit` (`start-commit`) on an already-open
+/// `svn+ssh://` tunnel obey live policy updates (cleared `pre-revprop-change`, denying `pre-lock`
+/// and `start-commit`) instead of cached tunnel-open hooks.
+#[cfg(unix)]
+async fn assert_live_hook_updates_enforced<C: Command>(command: &mut C, lends: Lends) {
+  let rp = drive_turn_awaiting(
+    command,
+    b"( change-rev-prop ( 1 7:svn:log 13:PWNED_REVPROP ) ) ",
+  )
+  .await;
+  assert!(
+    rp.contains("165006"),
+    "cleared pre-revprop-change must refuse with E165006: {rp:?}"
+  );
+  assert_ne!(
+    lends
+      .repo()
+      .current
+      .get()
+      .revision_properties(1)
+      .and_then(|props| props.get(b"svn:log".as_slice()))
+      .map(Vec::as_slice),
+    Some(b"PWNED_REVPROP".as_slice()),
+    "r1 svn:log must remain unchanged after pre-revprop-change is cleared"
+  );
+
+  let lk = drive_turn_awaiting(command, b"( lock ( 12:trunk/ok.txt ( ) false ( ) ) ) ").await;
+  assert!(
+    lk.contains("165001") && lk.contains("DENIED_LIVE") && !lk.contains("opaquelocktoken:"),
+    "live pre-lock deny hook must block lock on persistent ssh tunnel: {lk:?}"
+  );
+
+  let sc = drive_turn_awaiting(
+    command,
+    b"( commit ( 4:test ( ) false ( ( 7:svn:log 4:test ) ) ) ) \
+      ( open-root ( ( 1 ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+  )
+  .await;
+  assert!(
+    sc.contains("165001") && sc.contains("DENIED_LIVE") && !sc.contains("( 2 "),
+    "live start-commit deny hook must block commit on persistent ssh tunnel: {sc:?}"
+  );
+  assert_eq!(lends.youngest(), 1, "denied start-commit must not land r2");
+  let _ = drive_turn_awaiting(command, ABORT_AND_LATEST).await;
+}
+
+/// Asserts that replacing the live repository record with a different `RepositoryId` (simulating
+/// delete+recreate of the same name) refuses subsequent `change-rev-prop`, `lock`, and `commit`
+/// calls on an older persistent `svn+ssh://` tunnel instead of matching the new repo's policy.
+#[cfg(unix)]
+async fn assert_recreated_repo_id_refused<C: Command>(command: &mut C, lends: Lends) {
+  let rp = drive_turn_awaiting(
+    command,
+    b"( change-rev-prop ( 1 7:svn:log 13:STALE_ID_EDIT ) ) ",
+  )
+  .await;
+  assert!(
+    rp.contains("failure"),
+    "mismatched repo.id must refuse change-rev-prop: {rp:?}"
+  );
+  assert_ne!(
+    lends
+      .repo()
+      .current
+      .get()
+      .revision_properties(1)
+      .and_then(|props| props.get(b"svn:log".as_slice()))
+      .map(Vec::as_slice),
+    Some(b"STALE_ID_EDIT".as_slice()),
+    "r1 svn:log must not mutate after repo delete+recreate"
+  );
+
+  let lk = drive_turn_awaiting(command, b"( lock ( 12:trunk/ok.txt ( ) false ( ) ) ) ").await;
+  assert!(
+    lk.contains("170001") && !lk.contains("opaquelocktoken:"),
+    "mismatched repo.id must refuse lock with E170001: {lk:?}"
+  );
+
+  let sc = drive_turn_awaiting(
+    command,
+    b"( commit ( 4:test ( ) false ( ( 7:svn:log 4:test ) ) ) ) \
+      ( open-root ( ( 1 ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+  )
+  .await;
+  assert!(
+    sc.contains("170001") && !sc.contains("( 2 "),
+    "mismatched repo.id must refuse commit with E170001: {sc:?}"
+  );
+  assert_eq!(
+    lends.youngest(),
+    1,
+    "recreated repo.id commit must not land"
+  );
+  let _ = drive_turn_awaiting(command, ABORT_EDIT).await;
+}
+
+/// Round-8 Item 3 (repro `repro_ssh_stale_policy_hook_bypass.py`): Do open a persistent
+/// `svn+ssh://` tunnel while `pre-revprop-change`, `pre-lock`, and `start-commit` are permissive,
+/// then update live repository policy (clearing `pre-revprop-change` and switching `pre-lock` &
+/// `start-commit` to deny hooks), and finally simulate deleting and recreating the repository with
+/// a new `RepositoryId`. Expect: every subsequent command on the open tunnel enforces the live
+/// policy and refuses mismatched `RepositoryId` records immediately without falling back to stale
+/// open-time policy.
+#[cfg(unix)]
+#[test]
+fn round8_item3_ssh_tunnel_enforces_live_policy_and_repo_id_updates() {
+  use slates_db::catalog::HookPointName;
+  let dir = crate::git_hooks::tests::ScratchDir::new();
+  let allow_hook = hook_script(&dir.path, "allow", "exit 0");
+  let deny_hook = hook_script(&dir.path, "deny", "echo 'DENIED_LIVE' >&2\nexit 1");
+  let lends = seeded_policy_lends();
+  let initial_hooks = vec![
+    hook_at(HookPointName::SvnPreRevpropChange, allow_hook.clone()),
+    hook_at(HookPointName::SvnPreLock, allow_hook.clone()),
+    hook_at(HookPointName::SvnStartCommit, allow_hook.clone()),
+  ];
+  let live = LiveRepo::new(live_svn_record(HELD, initial_hooks.clone()));
+  let services = SvnServices::new(NotYet, live, lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, live, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let handshake = [answer(ROOT_URL), external("")].concat();
+        let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+        assert!(
+          !opened.contains("failure"),
+          "handshake must succeed: {opened:?}"
+        );
+        // Live update 1: clear pre-revprop-change, switch pre-lock & start-commit to deny.
+        live.set(Some(live_svn_record(
+          HELD,
+          vec![
+            hook_at(HookPointName::SvnPreLock, deny_hook.clone()),
+            hook_at(HookPointName::SvnStartCommit, deny_hook),
+          ],
+        )));
+        assert_live_hook_updates_enforced(&mut command, lends).await;
+        // Live update 2: repository deleted and recreated under a different RepositoryId.
+        live.set(Some(live_svn_record(UNHELD, initial_hooks)));
+        assert_recreated_repo_id_refused(&mut command, lends).await;
+        command.input_end();
+        drive_awaiting(&mut command, &[]).await.0
+      })
+      .await;
+      let _ = sent.send(ran.ok().flatten());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  let ended = got
+    .recv()
+    .ok()
+    .flatten()
+    .expect("the tunnel ended within the test's bound");
+  assert_eq!(
+    ended.status,
+    Some(0),
+    "clean tunnel exit expected: {ended:?}"
+  );
+}
+
+#[cfg(unix)]
+std::thread_local! {
+  /// Per-lookup scripted sequence of live records so a single `lock-many` / `unlock-many` call
+  /// deterministically observes mid-loop policy revocation or hook replacement on path #2.
+  static STEP_REPOS: std::cell::RefCell<Vec<std::collections::VecDeque<Option<RepositoryRecord>>>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct StepRepo {
+  slot: usize,
+}
+
+#[cfg(unix)]
+impl StepRepo {
+  fn new(initial: RepositoryRecord) -> Self {
+    let slot = STEP_REPOS.with(|list| {
+      let mut list = list.borrow_mut();
+      let slot = list.len();
+      list.push(std::collections::VecDeque::from([Some(initial)]));
+      slot
+    });
+    Self { slot }
+  }
+
+  fn set_sequence(self, records: Vec<Option<RepositoryRecord>>) {
+    STEP_REPOS.with(|list| {
+      if let Some(queue) = list.borrow_mut().get_mut(self.slot) {
+        *queue = records.into_iter().collect();
+      }
+    });
+  }
+}
+
+#[cfg(unix)]
+impl Repositories for StepRepo {
+  fn locate(&self, _name: &str) -> Located {
+    Located::Here
+  }
+
+  fn find(&self, name: &str) -> Option<RepositoryRecord> {
+    STEP_REPOS.with(|list| {
+      let mut list = list.borrow_mut();
+      let queue = list.get_mut(self.slot)?;
+      let entry = if queue.len() > 1 {
+        queue.pop_front()?
+      } else {
+        queue.front()?.clone()
+      };
+      entry.filter(|record| record.name == name)
+    })
+  }
+}
+
+#[cfg(unix)]
+fn svn_record_with_rules(
+  id: RepositoryId,
+  rules: Vec<slates_db::catalog::PolicyRule>,
+  hooks: Vec<slates_db::catalog::HookConfig>,
+) -> RepositoryRecord {
+  RepositoryRecord {
+    index_bits: 0,
+    id,
+    name: REPOSITORY.to_owned(),
+    tool: VcsTool::Subversion,
+    format: ObjectFormat::Revisions,
+    default_branch: None,
+    owner: principal(OWNER),
+    policy: RepositoryPolicy {
+      version: 1,
+      rules,
+      hooks,
+      hooks_env: Vec::new(),
+      signers: Vec::new(),
+      hg_publishing: true,
+    },
+  }
+}
+
+#[cfg(unix)]
+fn path_rule(
+  pattern: &str,
+  right: slates_db::catalog::PolicyRight,
+  effect: slates_db::catalog::PolicyEffect,
+) -> slates_db::catalog::PolicyRule {
+  slates_db::catalog::PolicyRule {
+    names: slates_db::catalog::PolicyNames::Paths,
+    pattern: pattern.to_owned(),
+    right,
+    effect,
+    who: slates_db::catalog::PolicyWho::Anyone,
+  }
+}
+
+/// Asserts that mid-`lock-many` policy revocation and mid-`lock-many` hook swap take effect on
+/// path #2 (`/pub/ok.txt`) without running stale hooks on revoked paths.
+#[cfg(unix)]
+async fn assert_lock_many_live_updates<C: Command>(
+  command: &mut C,
+  repos: StepRepo,
+  (allow_all, deny_pub): (
+    &[slates_db::catalog::PolicyRule],
+    &[slates_db::catalog::PolicyRule],
+  ),
+  (log_hook, deny_hook, mark_file): (&str, &str, &std::path::Path),
+) {
+  use slates_db::catalog::HookPointName;
+  // Subcase 1: revoke write on `/pub` between path #1 (`/trunk/ok.txt`) and path #2 (`/pub/ok.txt`).
+  let rec1 = svn_record_with_rules(
+    HELD,
+    allow_all.to_vec(),
+    vec![hook_at(HookPointName::SvnPreLock, log_hook.to_owned())],
+  );
+  let rec2 = svn_record_with_rules(
+    HELD,
+    deny_pub.to_vec(),
+    vec![hook_at(HookPointName::SvnPreLock, log_hook.to_owned())],
+  );
+  repos.set_sequence(vec![Some(rec1.clone()), Some(rec2)]);
+  let locked = drive_turn_awaiting(
+    command,
+    b"( lock-many ( ( ) false ( ( 12:trunk/ok.txt ( ) ) ( 10:pub/ok.txt ( ) ) ) ) ) ",
+  )
+  .await;
+  assert!(
+    locked.contains("opaquelocktoken:") && locked.contains("170001"),
+    "lock-many must lock path #1 and refuse revoked path #2 with E170001: {locked:?}"
+  );
+  #[allow(clippy::disallowed_methods)] // test verification of hook invocation log in ScratchDir
+  let marks = std::fs::read_to_string(mark_file).unwrap_or_default();
+  assert!(
+    marks.contains("/trunk/ok.txt") && !marks.contains("/pub/ok.txt"),
+    "pre-lock must run ONLY on allowed path #1, never revoked path #2: {marks:?}"
+  );
+
+  // Subcase 2: swap pre-lock hook to deny between path #1 and path #2 in a second lock-many.
+  let swapped = svn_record_with_rules(
+    HELD,
+    allow_all.to_vec(),
+    vec![hook_at(HookPointName::SvnPreLock, deny_hook.to_owned())],
+  );
+  repos.set_sequence(vec![Some(rec1), Some(swapped)]);
+  let swapped_out = drive_turn_awaiting(
+    command,
+    b"( lock-many ( ( ) true ( ( 12:trunk/ok.txt ( ) ) ( 10:pub/ok.txt ( ) ) ) ) ) ",
+  )
+  .await;
+  assert!(
+    swapped_out.contains("165001") && swapped_out.contains("SWAPPED_LIVE_HOOK"),
+    "lock-many path #2 must run the freshly swapped pre-lock hook: {swapped_out:?}"
+  );
+}
+
+/// Asserts that mid-`unlock-many` write revocation refuses path #2 with `E170001` without invoking
+/// `pre-unlock` on the revoked path.
+#[cfg(unix)]
+async fn assert_unlock_many_live_revocation<C: Command>(
+  command: &mut C,
+  repos: StepRepo,
+  (allow_all, deny_pub): (
+    &[slates_db::catalog::PolicyRule],
+    &[slates_db::catalog::PolicyRule],
+  ),
+  (log_hook, unlock_mark): (&str, &std::path::Path),
+) {
+  use slates_db::catalog::HookPointName;
+  // First lock `/pub/ok.txt` (with `/trunk/ok.txt` already locked) so both have active locks.
+  let open_rec = svn_record_with_rules(HELD, allow_all.to_vec(), Vec::new());
+  repos.set_sequence(vec![Some(open_rec)]);
+  let _ = drive_turn_awaiting(command, b"( lock ( 10:pub/ok.txt ( ) true ( ) ) ) ").await;
+
+  let u1 = svn_record_with_rules(
+    HELD,
+    allow_all.to_vec(),
+    vec![hook_at(HookPointName::SvnPreUnlock, log_hook.to_owned())],
+  );
+  let u2 = svn_record_with_rules(
+    HELD,
+    deny_pub.to_vec(),
+    vec![hook_at(HookPointName::SvnPreUnlock, log_hook.to_owned())],
+  );
+  repos.set_sequence(vec![Some(u1), Some(u2)]);
+  let unlocked = drive_turn_awaiting(
+    command,
+    b"( unlock-many ( true ( ( 12:trunk/ok.txt ( ) ) ( 10:pub/ok.txt ( ) ) ) ) ) ",
+  )
+  .await;
+  assert!(
+    unlocked.contains("170001") && unlocked.contains("Authorization failed"),
+    "unlock-many path #2 revoked mid-loop must refuse with E170001: {unlocked:?}"
+  );
+  #[allow(clippy::disallowed_methods)] // test verification of hook invocation log in ScratchDir
+  let marks = std::fs::read_to_string(unlock_mark).unwrap_or_default();
+  assert!(
+    marks.contains("/trunk/ok.txt") && !marks.contains("/pub/ok.txt"),
+    "pre-unlock must run ONLY on allowed path #1, never revoked path #2: {marks:?}"
+  );
+}
+
+/// Round-9 Item 6 (`lock-many` & `unlock-many` per-path live `RepositoryRecord` + live hook
+/// config re-fetch over `svn+ssh://`): Do run `lock-many` and `unlock-many` over two paths while
+/// mutating live policy/hooks between path #1 and path #2. Expect: revoked path #2 returns
+/// `E170001` without running `pre-lock`/`pre-unlock`, and a swapped `pre-lock` hook runs on path #2.
+#[cfg(unix)]
+#[test]
+fn round9_item6_ssh_lock_and_unlock_many_refetch_live_policy_and_hooks_per_path() {
+  use slates_db::catalog::{PolicyEffect, PolicyRight};
+  let dir = crate::git_hooks::tests::ScratchDir::new();
+  let lock_mark = dir.path.join("pre_lock.ran");
+  let unlock_mark = dir.path.join("pre_unlock.ran");
+  let log_lock = hook_script(
+    &dir.path,
+    "log-pre-lock",
+    &format!("echo \"$2\" >> {}\nexit 0", lock_mark.display()),
+  );
+  let log_unlock = hook_script(
+    &dir.path,
+    "log-pre-unlock",
+    &format!("echo \"$2\" >> {}\nexit 0", unlock_mark.display()),
+  );
+  let deny_hook = hook_script(
+    &dir.path,
+    "deny-swapped",
+    "echo 'SWAPPED_LIVE_HOOK' >&2\nexit 1",
+  );
+  let allow_all = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/", PolicyRight::Submit, PolicyEffect::Allow),
+  ];
+  let deny_pub = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/", PolicyRight::Submit, PolicyEffect::Allow),
+    path_rule("/pub", PolicyRight::Submit, PolicyEffect::Deny),
+  ];
+  let lends = seeded_policy_lends();
+  let repos = StepRepo::new(svn_record_with_rules(HELD, allow_all.clone(), Vec::new()));
+  let services = SvnServices::new(NotYet, repos, lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, repos, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let handshake = [answer(ROOT_URL), external("")].concat();
+        let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+        assert!(!opened.contains("failure"), "handshake failed: {opened:?}");
+        assert_lock_many_live_updates(
+          &mut command,
+          repos,
+          (&allow_all, &deny_pub),
+          (&log_lock, &deny_hook, &lock_mark),
+        )
+        .await;
+        assert_unlock_many_live_revocation(
+          &mut command,
+          repos,
+          (&allow_all, &deny_pub),
+          (&log_unlock, &unlock_mark),
+        )
+        .await;
+        command.input_end();
+        drive_awaiting(&mut command, &[]).await.0
+      })
+      .await;
+      let _ = sent.send(ran.ok().flatten());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  let ended = got
+    .recv()
+    .ok()
+    .flatten()
+    .expect("the tunnel ended within the test's bound");
+  assert_eq!(ended.status, Some(0), "clean exit expected: {ended:?}");
+}
+
+/// `SvnStores` wrapper simulating mid-hook authorization revocation at landing time
+/// (`Uncommitted::Forbidden` returned from both `land_record` and `commit`).
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct ForbiddenLanding(Lends);
+
+#[cfg(unix)]
+impl SvnStores for ForbiddenLanding {
+  type Green<'a> = View;
+  type Turn = ();
+
+  fn hook_views(&self) -> crate::vcs_store::svn_presenter::HookViews {
+    self.0.hook_views()
+  }
+
+  fn holds(&self, id: RepositoryId) -> bool {
+    self.0.holds(id)
+  }
+
+  fn opening<T>(&mut self, id: RepositoryId, step: impl FnOnce(&Opening<'_>) -> T) -> Option<T> {
+    self.0.opening(id, step)
+  }
+
+  fn lend<T>(
+    &mut self,
+    id: RepositoryId,
+    texts: &dyn slates_svn::commit::drive::TextSink,
+    step: impl FnOnce(&Sources<'_, Self::Green<'_>>) -> T,
+  ) -> Option<T> {
+    self.0.lend(id, texts, step)
+  }
+
+  fn lend_for<T>(
+    &mut self,
+    id: RepositoryId,
+    principal: &Principal,
+    texts: &dyn slates_svn::commit::drive::TextSink,
+    step: impl FnOnce(&Sources<'_, Self::Green<'_>>) -> T,
+  ) -> Option<T> {
+    self.0.lend_for(id, principal, texts, step)
+  }
+
+  async fn commit(
+    &mut self,
+    _id: RepositoryId,
+    _principal: &Principal,
+    _work: Work,
+    _texts: &dyn slates_svn::commit::drive::TextSink,
+  ) -> Option<Result<Committed, Unlanded>> {
+    Some(Err(Unlanded::Forbidden))
+  }
+
+  async fn turn(&mut self, id: RepositoryId) -> Option<Self::Turn> {
+    self.0.turn(id).await
+  }
+
+  async fn land_record(
+    &mut self,
+    _turn: Self::Turn,
+    _id: RepositoryId,
+    _principal: &Principal,
+    _record: slates_svn::commit::record::Record,
+  ) -> Option<Result<(), Unlanded>> {
+    Some(Err(Unlanded::Forbidden))
+  }
+}
+
+/// Round-9 Item 7 (`svn+ssh://` authorization denial mapping): Do simulate mid-hook landing
+/// authorization denial (`Uncommitted::Forbidden`) on `lock-many`, `change-rev-prop`, and
+/// `commit`. Expect: every operation returns `E170001` (`Authorization failed`) with zero
+/// `160000` general error and zero raw Rust `Debug` leak (`Repository(Forbidden ...)`).
+#[cfg(unix)]
+#[test]
+fn round9_item7_ssh_forbidden_landing_maps_to_e170001_across_lock_revprop_and_commit() {
+  use slates_db::catalog::HookPointName;
+  let dir = crate::git_hooks::tests::ScratchDir::new();
+  let allow_hook = hook_script(&dir.path, "allow-rp", "exit 0");
+  let lends = ForbiddenLanding(seeded_policy_lends());
+  let live = LiveRepo::new(live_svn_record(
+    HELD,
+    vec![hook_at(HookPointName::SvnPreRevpropChange, allow_hook)],
+  ));
+  let services = SvnServices::new(NotYet, live, lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, live, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let handshake = [answer(ROOT_URL), external("")].concat();
+        let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+        assert!(!opened.contains("failure"), "handshake failed: {opened:?}");
+
+        let lock_reply = drive_turn_awaiting(
+          &mut command,
+          b"( lock-many ( ( ) false ( ( 12:trunk/ok.txt ( ) ) ) ) ) ",
+        )
+        .await;
+        let rp_reply = drive_turn_awaiting(
+          &mut command,
+          b"( change-rev-prop ( 1 7:svn:log 6:denied ) ) ",
+        )
+        .await;
+        let commit_reply = drive_turn_awaiting(
+          &mut command,
+          b"( commit ( 4:test ( ) false ( ( 7:svn:log 4:test ) ) ) ) \
+            ( open-root ( ( 1 ) 2:d0 ) ) \
+            ( open-dir ( 5:trunk 2:d0 2:d1 ( 1 ) ) ) \
+            ( add-dir ( 9:trunk/new 2:d1 2:d2 ( ) ) ) \
+            ( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) \
+            ( close-edit ( ) ) ",
+        )
+        .await;
+        for (label, reply) in [
+          ("lock-many", lock_reply),
+          ("change-rev-prop", rp_reply),
+          ("commit", commit_reply),
+        ] {
+          assert!(
+            reply.contains("170001") && reply.contains("Authorization failed"),
+            "{label}: expected E170001 Authorization failed, got {reply:?}"
+          );
+          assert!(
+            !reply.contains("160000") && !reply.contains("Repository("),
+            "{label}: must not leak E160000 or Rust Debug formatting: {reply:?}"
+          );
+        }
+        drive_awaiting(&mut command, &[b"( abort-edit ( ) ) "]).await;
+        command.input_end();
+        drive_awaiting(&mut command, &[]).await.0
+      })
+      .await;
+      let _ = sent.send(ran.ok().flatten());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  let ended = got
+    .recv()
+    .ok()
+    .flatten()
+    .expect("the tunnel ended within the test's bound");
+  assert_eq!(ended.status, Some(0), "clean exit expected: {ended:?}");
+}
+
+/// Round-11 Item 3 (`R10-B3`, `svn+ssh://` mid-edit commit-drive authz): Do open an `svn+ssh://`
+/// tunnel as stranger with `Allow Read /`, `Deny Read /pub/secret`, and `Allow Submit /trunk`.
+/// Attempt (1) `open-file` + `apply-textdelta` on `/pub/secret/vault.txt`, (2) `add-dir` copying
+/// `/pub@1` (containing denied `/pub/secret`) into `/trunk/exfil`, and (3) a legitimate commit
+/// adding `/trunk/new`. Expect: (1) and (2) fail immediately with `E220001` and zero `actual:` MD5
+/// bytes leaked, while (3) commits cleanly as revision 2.
+#[cfg(unix)]
+#[test]
+fn round11_item3_ssh_commit_drive_refuses_denied_read_and_copy_while_allowing_trunk() {
+  use slates_db::catalog::{PolicyEffect, PolicyRight};
+  let lends = seeded_policy_lends();
+  let rules = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/pub/secret", PolicyRight::Read, PolicyEffect::Deny),
+    path_rule("/trunk", PolicyRight::Submit, PolicyEffect::Allow),
+  ];
+  let live = LiveRepo::new(svn_record_with_rules(HELD, rules, Vec::new()));
+  let services = SvnServices::new(NotYet, live, lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, live, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let handshake = [answer(ROOT_URL), external("")].concat();
+        let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+        assert!(!opened.contains("failure"), "handshake failed: {opened:?}");
+
+        let exfil_file = drive_turn_awaiting(
+          &mut command,
+          b"( commit ( 5:exfil ( ) false ( ( 7:svn:log 5:exfil ) ) ) ) \
+            ( open-root ( ( 1 ) 2:d0 ) ) \
+            ( open-file ( 20:pub/secret/vault.txt 2:d0 2:f1 ( 1 ) ) ) \
+            ( apply-textdelta ( 2:f1 ( ) ) ) \
+            ( textdelta-chunk ( 2:f1 11:SVN\x00\x00\x01\x01\x02\x00\x01\x00 ) ) \
+            ( textdelta-end ( 2:f1 ) ) \
+            ( close-file ( 2:f1 ( 32:11111111111111111111111111111111 ) ) ) \
+            ( abort-edit ( ) ) ",
+        )
+        .await;
+        assert!(
+          exfil_file.contains("220001") && !exfil_file.contains("actual:"),
+          "denied file open/delta must fail E220001 with zero MD5 leak: {exfil_file:?}"
+        );
+
+        let copy_source = format!("{ROOT_URL}/pub");
+        let copy_cmd = format!(
+          "( commit ( 4:copy ( ) false ( ( 7:svn:log 4:copy ) ) ) ) \
+           ( open-root ( ( 1 ) 2:d0 ) ) \
+           ( open-dir ( 5:trunk 2:d0 2:d1 ( 1 ) ) ) \
+           ( add-dir ( 11:trunk/exfil 2:d1 2:d2 ( {}:{copy_source} 1 ) ) ) \
+           ( abort-edit ( ) ) ",
+          copy_source.len(),
+        );
+        let exfil_copy = drive_turn_awaiting(&mut command, copy_cmd.as_bytes()).await;
+        assert!(
+          exfil_copy.contains("220001") && !exfil_copy.contains("actual:"),
+          "recursive copy of /pub containing denied /pub/secret must fail E220001: {exfil_copy:?}"
+        );
+
+        let ok_commit = drive_turn_awaiting(
+          &mut command,
+          b"( commit ( 2:ok ( ) false ( ( 7:svn:log 2:ok ) ) ) ) \
+            ( open-root ( ( 1 ) 2:d0 ) ) \
+            ( open-dir ( 5:trunk 2:d0 2:d1 ( 1 ) ) ) \
+            ( add-dir ( 9:trunk/new 2:d1 2:d2 ( ) ) ) \
+            ( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) \
+            ( close-edit ( ) ) ",
+        )
+        .await;
+        assert!(
+          !ok_commit.contains("failure") && lends.youngest() == 2,
+          "legitimate /trunk commit must still succeed: {ok_commit:?}"
+        );
+
+        command.input_end();
+        drive_awaiting(&mut command, &[]).await.0
+      })
+      .await;
+      let _ = sent.send(ran.ok().flatten());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  let ended = got
+    .recv()
+    .ok()
+    .flatten()
+    .expect("the tunnel ended within the test's bound");
+  assert_eq!(ended.status, Some(0), "clean exit expected: {ended:?}");
+}
+
+/// `SvnStores` wrapper counting every `turn()` call so Item 6 verifies refused `change-rev-prop`
+/// requests never wait on a landing turn.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct CountingTurnStores {
+  inner: Lends,
+  turn_calls: &'static std::cell::Cell<usize>,
+}
+
+#[cfg(unix)]
+impl SvnStores for CountingTurnStores {
+  type Green<'a> = View;
+  type Turn = ();
+
+  fn hook_views(&self) -> crate::vcs_store::svn_presenter::HookViews {
+    self.inner.hook_views()
+  }
+
+  fn holds(&self, id: RepositoryId) -> bool {
+    self.inner.holds(id)
+  }
+
+  fn opening<T>(&mut self, id: RepositoryId, step: impl FnOnce(&Opening<'_>) -> T) -> Option<T> {
+    self.inner.opening(id, step)
+  }
+
+  fn lend<T>(
+    &mut self,
+    id: RepositoryId,
+    texts: &dyn slates_svn::commit::drive::TextSink,
+    step: impl FnOnce(&Sources<'_, Self::Green<'_>>) -> T,
+  ) -> Option<T> {
+    self.inner.lend(id, texts, step)
+  }
+
+  fn lend_for<T>(
+    &mut self,
+    id: RepositoryId,
+    principal: &Principal,
+    texts: &dyn slates_svn::commit::drive::TextSink,
+    step: impl FnOnce(&Sources<'_, Self::Green<'_>>) -> T,
+  ) -> Option<T> {
+    self.inner.lend_for(id, principal, texts, step)
+  }
+
+  async fn commit(
+    &mut self,
+    id: RepositoryId,
+    principal: &Principal,
+    work: Work,
+    texts: &dyn slates_svn::commit::drive::TextSink,
+  ) -> Option<Result<Committed, Unlanded>> {
+    self.inner.commit(id, principal, work, texts).await
+  }
+
+  async fn turn(&mut self, id: RepositoryId) -> Option<Self::Turn> {
+    self.turn_calls.set(self.turn_calls.get().saturating_add(1));
+    self.inner.turn(id).await
+  }
+
+  async fn land_record(
+    &mut self,
+    turn: Self::Turn,
+    id: RepositoryId,
+    principal: &Principal,
+    record: slates_svn::commit::record::Record,
+  ) -> Option<Result<(), Unlanded>> {
+    self.inner.land_record(turn, id, principal, record).await
+  }
+}
+
+/// Round-11 Item 6 (`vcs_ssh::svn::SvnCommand::revision_property` skips `turn()` on Err verdict):
+/// Do send `change-rev-prop` when no `pre-revprop-change` hook is configured (returning `E165006`).
+/// Expect: failure is answered cleanly and `SvnStores::turn` is invoked zero times.
+#[cfg(unix)]
+#[test]
+fn round11_item6_ssh_revision_property_refusal_skips_landing_turn() {
+  let turn_calls: &'static std::cell::Cell<usize> = Box::leak(Box::new(std::cell::Cell::new(0)));
+  let stores = CountingTurnStores {
+    inner: seeded_policy_lends(),
+    turn_calls,
+  };
+  let live = LiveRepo::new(live_svn_record(HELD, Vec::new()));
+  let services = SvnServices::new(NotYet, live, stores, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, live, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let handshake = [answer(ROOT_URL), external("")].concat();
+        let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+        assert!(!opened.contains("failure"), "handshake failed: {opened:?}");
+
+        let rp = drive_turn_awaiting(
+          &mut command,
+          b"( change-rev-prop ( 1 7:svn:log 7:blocked ) ) ",
+        )
+        .await;
+        assert!(
+          rp.contains("165006"),
+          "missing pre-revprop-change hook must refuse with E165006: {rp:?}"
+        );
+        command.input_end();
+        drive_awaiting(&mut command, &[]).await.0
+      })
+      .await;
+      let _ = sent.send(ran.ok().flatten());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  let ended = got
+    .recv()
+    .ok()
+    .flatten()
+    .expect("the tunnel ended within the test's bound");
+  assert_eq!(ended.status, Some(0), "clean exit expected: {ended:?}");
+  assert_eq!(
+    turn_calls.get(),
+    0,
+    "refused revision_property must never acquire a landing turn"
+  );
+}
+
+/// Round-12 P4 (`vcs_ssh::svn::SvnCommand::lock_verb` skips `turn()` when every path verdict is
+/// `Err`): Do open an SSH tunnel while writable, revoke write access to read-only, then send
+/// `lock` and `lock-many`. Expect: every lock request returns `E170001` (`Authorization failed`)
+/// cleanly and `SvnStores::turn` is invoked zero times.
+#[cfg(unix)]
+#[test]
+fn round12_p4_ssh_refused_lock_skips_landing_turn() {
+  use slates_db::catalog::{PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho};
+  let turn_calls: &'static std::cell::Cell<usize> = Box::leak(Box::new(std::cell::Cell::new(0)));
+  let stores = CountingTurnStores {
+    inner: seeded_policy_lends(),
+    turn_calls,
+  };
+  let live = LiveRepo::new(live_svn_record(HELD, Vec::new()));
+  let services = SvnServices::new(NotYet, live, stores, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, live, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let handshake = [answer(ROOT_URL), external("")].concat();
+        let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+        assert!(!opened.contains("failure"), "handshake failed: {opened:?}");
+
+        // Revoke write access so live pre-lock authz refuses every path.
+        let mut revoked = live_svn_record(HELD, Vec::new());
+        revoked.policy.rules = vec![PolicyRule {
+          names: PolicyNames::Paths,
+          pattern: "/".to_owned(),
+          right: PolicyRight::Read,
+          effect: PolicyEffect::Allow,
+          who: PolicyWho::Anyone,
+        }];
+        live.set(Some(revoked));
+
+        let single =
+          drive_turn_awaiting(&mut command, b"( lock ( 10:pub/ok.txt ( ) false ( ) ) ) ").await;
+        assert!(
+          single.contains("170001"),
+          "revoked single lock must refuse with E170001: {single:?}"
+        );
+        let many = drive_turn_awaiting(
+          &mut command,
+          b"( lock-many ( ( ) false ( ( 10:pub/ok.txt ( ) ) ) ) ) ",
+        )
+        .await;
+        assert!(
+          many.contains("170001"),
+          "revoked lock-many must refuse with E170001: {many:?}"
+        );
+        command.input_end();
+        drive_awaiting(&mut command, &[]).await.0
+      })
+      .await;
+      let _ = sent.send(ran.ok().flatten());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  let ended = got
+    .recv()
+    .ok()
+    .flatten()
+    .expect("the tunnel ended within the test's bound");
+  assert_eq!(ended.status, Some(0), "clean exit expected: {ended:?}");
+  assert_eq!(
+    turn_calls.get(),
+    0,
+    "refused lock/lock-many must never acquire a landing turn"
+  );
+}
+
+/// Extracts `opaquelocktoken:...` from an `ra_svn` wire response string.
+#[cfg(unix)]
+fn extract_ssh_lock_token(wire: &str) -> String {
+  let start = wire.find("opaquelocktoken:").expect("lock token in wire");
+  let rest = wire.get(start..).expect("token slice");
+  let end = rest
+    .find(|ch: char| ch.is_ascii_whitespace() || ch == ')')
+    .unwrap_or(rest.len());
+  rest.get(..end).expect("token end").to_owned()
+}
+
+/// Helper: runs one `svn+ssh://` locked commit on `url` presenting `rel_path` and asserts it lands
+/// cleanly at `expected_rev` (never `E170001`).
+#[cfg(unix)]
+async fn assert_ssh_locked_commit_lands(
+  live: LiveRepo,
+  lends: Lends,
+  url: &str,
+  rel_path: &str,
+  expected_rev: u64,
+) {
+  let services = SvnServices::new(NotYet, live, lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, live, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let handshake = [answer(url), external("")].concat();
+  let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+  assert!(!opened.contains("failure"), "handshake failed: {opened:?}");
+  let lock_cmd = format!(
+    "( lock ( {}:{} ( ) false ( ) ) ) ",
+    rel_path.len(),
+    rel_path
+  );
+  let locked = drive_turn_awaiting(&mut command, lock_cmd.as_bytes()).await;
+  let token = extract_ssh_lock_token(&locked);
+  let commit_cmd = format!(
+    "( commit ( 4:lock ( ( {}:{} {}:{} ) ) false ( ( 7:svn:log 4:lock ) ) ) ) \
+     ( open-root ( ( ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+    rel_path.len(),
+    rel_path,
+    token.len(),
+    token
+  );
+  let committed = drive_turn_awaiting(&mut command, commit_cmd.as_bytes()).await;
+  assert!(
+    committed.contains(&format!("( {expected_rev} ")) && !committed.contains("failure"),
+    "{url} locked commit on {rel_path} must land as r{expected_rev}, got {committed:?}"
+  );
+  command.input_end();
+  let ended = drive_awaiting(&mut command, &[]).await.0;
+  assert_eq!(ended.status, Some(0), "clean exit expected: {ended:?}");
+}
+
+/// Helper: finishes a mid-commit SSH tunnel command cleanly with `abort-edit` and asserts exit 0.
+#[cfg(unix)]
+async fn finish_ssh_aborted_tunnel<C: Command>(command: &mut C) {
+  let _ = drive_turn_awaiting(command, ABORT_EDIT).await;
+  command.input_end();
+  let ended = drive_awaiting(command, &[]).await.0;
+  assert_eq!(ended.status, Some(0), "clean exit expected: {ended:?}");
+}
+
+/// Helper: runs a mid-commit `/pub/secret` lock-path revocation on an `svn+ssh://` subdirectory
+/// session and asserts `close-edit` refuses `E170001` without executing `pre-commit`.
+#[cfg(unix)]
+async fn assert_ssh_mid_commit_sub_lock_revoke_skips_pre_commit(
+  live: LiveRepo,
+  lends: Lends,
+  pre_hook: String,
+  mark_path: &std::path::Path,
+  marks_before: usize,
+) {
+  use slates_db::catalog::{HookPointName, PolicyEffect, PolicyRight};
+  live.set(Some(svn_record_with_rules(
+    HELD,
+    vec![
+      path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+      path_rule("/", PolicyRight::Submit, PolicyEffect::Allow),
+    ],
+    vec![hook_at(HookPointName::SvnPreCommit, pre_hook.clone())],
+  )));
+  let services = SvnServices::new(NotYet, live, lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, live, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let handshake = [answer(&format!("{ROOT_URL}/pub/secret")), external("")].concat();
+  let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+  assert!(!opened.contains("failure"), "handshake failed: {opened:?}");
+  let locked = drive_turn_awaiting(&mut command, b"( lock ( 9:vault.txt ( ) false ( ) ) ) ").await;
+  let token = extract_ssh_lock_token(&locked);
+  let begin_cmd = format!(
+    "( commit ( 4:race ( ( 9:vault.txt {}:{} ) ) false ( ( 7:svn:log 4:race ) ) ) ) \
+     ( open-root ( ( ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ",
+    token.len(),
+    token
+  );
+  let begun = drive_turn_awaiting(&mut command, begin_cmd.as_bytes()).await;
+  assert!(begun.contains("( success ( ) )"), "commit start: {begun:?}");
+
+  live.set(Some(svn_record_with_rules(
+    HELD,
+    vec![
+      path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+      path_rule("/", PolicyRight::Submit, PolicyEffect::Allow),
+      path_rule("/pub/secret", PolicyRight::Submit, PolicyEffect::Deny),
+      path_rule("/pub/secret", PolicyRight::Delete, PolicyEffect::Deny),
+    ],
+    vec![hook_at(HookPointName::SvnPreCommit, pre_hook)],
+  )));
+  let refused = drive_turn_awaiting(&mut command, b"( close-edit ( ) ) ").await;
+  assert!(
+    refused.contains("170001") && read_hook_marks(mark_path).len() == marks_before,
+    "revoked /pub/secret must refuse E170001 before pre-commit: {refused:?}"
+  );
+  finish_ssh_aborted_tunnel(&mut command).await;
+}
+
+/// Round-16 `R15-B1` (`vcs_ssh::svn::SvnCommand::pre_commit_answer` passes canonical
+/// `pending.presented.keys()` into `authorize_pending` instead of stripped
+/// `pending.lock_tokens()`): Do run over `svn+ssh://` with path-scoped `Allow Submit /pub`
+/// (1) a root-checkout locked commit on `pub/ok.txt`, (2) a subdirectory-checkout (`/pub`) locked
+/// commit on `ok.txt`, and (3) a subdirectory-checkout (`/pub/secret`) commit presenting
+/// `vault.txt` whose `/pub/secret` write/delete access is revoked mid-commit while keeping
+/// `Allow Submit /`. Expect: (1) and (2) commit cleanly running `pre-commit` once each; (3)
+/// refuses `E170001` BEFORE running `pre-commit`.
+#[cfg(unix)]
+#[test]
+fn round16_r15_b1_ssh_svn_pre_commit_authorizes_canonical_presented_lock_paths() {
+  use slates_db::catalog::{HookPointName, PolicyEffect, PolicyRight};
+  let dir = crate::git_hooks::tests::ScratchDir::new();
+  let mark = dir.path.join("ssh_r16_b1.ran");
+  let pre_hook = hook_script(
+    &dir.path,
+    "pre-commit",
+    &format!(
+      "if [ \"$#\" -ge 2 ]; then echo \"$2\" >> {}; fi\nexit 0",
+      mark.display()
+    ),
+  );
+  let lends = seeded_policy_lends();
+  let live = LiveRepo::new(svn_record_with_rules(
+    HELD,
+    vec![
+      path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+      path_rule("/pub", PolicyRight::Submit, PolicyEffect::Allow),
+    ],
+    vec![hook_at(HookPointName::SvnPreCommit, pre_hook.clone())],
+  ));
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  let mark_for_task = mark.clone();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        assert_ssh_locked_commit_lands(live, lends, ROOT_URL, "pub/ok.txt", 2).await;
+        let sub_url = format!("{ROOT_URL}/pub");
+        assert_ssh_locked_commit_lands(live, lends, &sub_url, "ok.txt", 3).await;
+        assert_eq!(read_hook_marks(&mark_for_task).len(), 2);
+        assert_ssh_mid_commit_sub_lock_revoke_skips_pre_commit(
+          live,
+          lends,
+          pre_hook,
+          &mark_for_task,
+          2,
+        )
+        .await;
+      })
+      .await;
+      let _ = sent.send(ran.is_ok());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  assert!(
+    got.recv().ok().unwrap_or(false),
+    "ssh R15-B1 test finished within bound"
+  );
+}
+
+/// Helper: opens an `svn+ssh://` tunnel for `STRANGER` at `url` and completes its handshake.
+#[cfg(unix)]
+async fn open_ssh_svn_tunnel<R: Repositories + Copy + 'static>(
+  repos: R,
+  lends: Lends,
+  url: &str,
+) -> impl Command {
+  let services = SvnServices::new(NotYet, repos, lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, repos, services);
+  let Dispatched::Run(mut command) = site.dispatch(&principal(STRANGER), &Asked::Subversion, None)
+  else {
+    panic!("the tunnel was refused");
+  };
+  let handshake = [answer(url), external("")].concat();
+  let opened = drive_turn_awaiting(&mut command, handshake.as_bytes()).await;
+  assert!(!opened.contains("failure"), "handshake failed: {opened:?}");
+  command
+}
+
+/// Helper: runs the `R16-S3` check verifying `SvnCommand::answer_hook` refreshes live
+/// `CommitRules` after `pre-commit` returns so `Drive::judge` refuses with `220004` (`Access
+/// denied`) when policy narrowed during the hook.
+#[cfg(unix)]
+async fn assert_ssh_post_precommit_refreshes_commit_rules(
+  lends: Lends,
+  token: &str,
+  allow_all: Vec<slates_db::catalog::PolicyRule>,
+  delete_only: Vec<slates_db::catalog::PolicyRule>,
+  pre_hook: String,
+) {
+  use slates_db::catalog::HookPointName;
+  let initial = svn_record_with_rules(
+    HELD,
+    allow_all,
+    vec![hook_at(HookPointName::SvnPreCommit, pre_hook.clone())],
+  );
+  let narrowed = svn_record_with_rules(
+    HELD,
+    delete_only,
+    vec![hook_at(HookPointName::SvnPreCommit, pre_hook)],
+  );
+  let repos = StepRepo::new(initial.clone());
+  let mut command = open_ssh_svn_tunnel(repos, lends, ROOT_URL).await;
+  let begin = format!(
+    "( commit ( 4:race ( ( 20:pub/secret/vault.txt {}:{} ) ) false ( ( 7:svn:log 4:race ) ) ) ) \
+     ( open-root ( ( ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ",
+    token.len(),
+    token
+  );
+  let begun = drive_turn_awaiting(&mut command, begin.as_bytes()).await;
+  assert!(begun.contains("( success ( ) )"), "begin failed: {begun:?}");
+  // Queue: (1) `receive` on close-edit, (2) `authorize_pending` before `pre-commit`,
+  // (3) `authorize_pending` after `pre-commit` (`R20-W2`), and (4) `answer_hook` right before
+  // `Drive::judge` (`R16-S3`).
+  repos.set_sequence(vec![
+    Some(initial.clone()),
+    Some(initial.clone()),
+    Some(initial),
+    Some(narrowed),
+  ]);
+  let refused = drive_turn_awaiting(&mut command, b"( close-edit ( ) ) ").await;
+  assert!(
+    refused.contains("220004"),
+    "post-pre-commit refreshed CommitRules must fail inside Drive::judge (220004), got {refused:?}"
+  );
+  finish_ssh_aborted_tunnel(&mut command).await;
+}
+
+/// Round-17 `R16-B2` + `R16-S3` (`vcs_ssh::svn` rejects untouched `Delete`-only lock release before
+/// `pre-commit`, permits `keep-locks = true`, and refreshes live `CommitRules` after `pre-commit`
+/// before `Drive::judge`): Do run an `svn+ssh://` commit by `STRANGER` holding `Delete`-only on
+/// `/pub/secret` + `Submit` on `/trunk`, presenting `/pub/secret/vault.txt` without deleting it
+/// (first with `keep-locks = false`, then with `keep-locks = true`), then run a commit whose
+/// policy narrows to `Delete`-only between `pre-commit` and `answer_hook`. Expect: (1)
+/// `keep-locks = false` refuses `E170001` before running `pre-commit`, (2) `keep-locks = true`
+/// runs `pre-commit` and commits cleanly, and (3) mid-`pre-commit` narrowing refreshes
+/// `CommitRules` and refuses `220004` inside `Drive::judge`.
+#[cfg(unix)]
+#[test]
+fn round17_r16_b2_s3_ssh_svn_delete_only_lock_and_post_precommit_rules() {
+  use slates_db::catalog::{HookPointName, PolicyEffect, PolicyRight};
+  let dir = crate::git_hooks::tests::ScratchDir::new();
+  let mark = dir.path.join("ssh_r17_b2.ran");
+  let pre_hook = hook_script(
+    &dir.path,
+    "pre-commit",
+    &format!(
+      "if [ \"$#\" -ge 2 ]; then echo \"$2\" >> {}; fi\nexit 0",
+      mark.display()
+    ),
+  );
+  let lends = seeded_policy_lends();
+  let allow_all = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/", PolicyRight::Submit, PolicyEffect::Allow),
+    path_rule("/pub/secret", PolicyRight::Delete, PolicyEffect::Allow),
+  ];
+  let delete_only_secret = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/trunk", PolicyRight::Submit, PolicyEffect::Allow),
+    path_rule("/pub/secret", PolicyRight::Delete, PolicyEffect::Allow),
+    path_rule("/pub/secret", PolicyRight::Submit, PolicyEffect::Deny),
+  ];
+  let live = LiveRepo::new(svn_record_with_rules(
+    HELD,
+    allow_all.clone(),
+    vec![hook_at(HookPointName::SvnPreCommit, pre_hook.clone())],
+  ));
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  let mark_for_task = mark.clone();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let mut command = open_ssh_svn_tunnel(live, lends, ROOT_URL).await;
+        let locked =
+          drive_turn_awaiting(&mut command, b"( lock ( 20:pub/secret/vault.txt ( ) false ( ) ) ) ")
+            .await;
+        let token = extract_ssh_lock_token(&locked).to_owned();
+        live.set(Some(svn_record_with_rules(
+          HELD,
+          delete_only_secret.clone(),
+          vec![hook_at(HookPointName::SvnPreCommit, pre_hook.clone())],
+        )));
+        let start_untouched = format!(
+          "( commit ( 6:bypass ( ( 20:pub/secret/vault.txt {}:{} ) ) false ( ( 7:svn:log 6:bypass ) ) ) ) \
+           ( open-root ( ( ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+          token.len(),
+          token
+        );
+        let refused = drive_turn_awaiting(&mut command, start_untouched.as_bytes()).await;
+        assert!(
+          refused.contains("170001") && read_hook_marks(&mark_for_task).is_empty(),
+          "untouched Delete-only lock release must refuse E170001 before pre-commit: {refused:?}"
+        );
+        finish_ssh_aborted_tunnel(&mut command).await;
+
+        let mut keep_cmd = open_ssh_svn_tunnel(live, lends, ROOT_URL).await;
+        let start_keep = format!(
+          "( commit ( 4:keep ( ( 20:pub/secret/vault.txt {}:{} ) ) true ( ( 7:svn:log 4:keep ) ) ) ) \
+           ( open-root ( ( ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+          token.len(),
+          token
+        );
+        let accepted = drive_turn_awaiting(&mut keep_cmd, start_keep.as_bytes()).await;
+        assert!(
+          accepted.contains("( 2 ") && read_hook_marks(&mark_for_task).len() == 1,
+          "keep-locks = true must run pre-commit and land r2: {accepted:?}"
+        );
+        keep_cmd.input_end();
+        let _ = drive_awaiting(&mut keep_cmd, &[]).await;
+
+        assert_ssh_post_precommit_refreshes_commit_rules(
+          lends,
+          &token,
+          allow_all,
+          delete_only_secret,
+          pre_hook,
+        )
+        .await;
+      })
+      .await;
+      let _ = sent.send(ran.is_ok());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  assert!(
+    got.recv().ok().unwrap_or(false),
+    "ssh R16-B2/S3 test finished within bound"
+  );
+}
+
+/// Helper: opens an `svn+ssh://` owner tunnel and locks `/pub/secret/vault.txt`.
+#[cfg(unix)]
+async fn seed_ssh_owner_lock(lends: Lends, allowed: slates_db::catalog::RepositoryRecord) {
+  let owner_repo = LiveRepo::new(allowed);
+  let services = SvnServices::new(NotYet, owner_repo, lends, BOUNDS);
+  let mut site = ToolSite::new(NoKeys, owner_repo, services);
+  let Dispatched::Run(mut owner_cmd) = site.dispatch(&principal(OWNER), &Asked::Subversion, None)
+  else {
+    panic!("owner tunnel refused");
+  };
+  let hs = [answer(ROOT_URL), external("")].concat();
+  let _ = drive_turn_awaiting(&mut owner_cmd, hs.as_bytes()).await;
+  let owner_lock = drive_turn_awaiting(
+    &mut owner_cmd,
+    b"( lock ( 20:pub/secret/vault.txt ( ) false ( ) ) ) ",
+  )
+  .await;
+  assert!(
+    !owner_lock.contains("failure"),
+    "owner lock failed: {owner_lock}"
+  );
+  owner_cmd.input_end();
+  let _ = drive_awaiting(&mut owner_cmd, &[]).await;
+}
+
+/// Helper: verifies `R19-W1` (`svn+ssh://` post-hook revocation on `LOCK`, `UNLOCK`, and partial
+/// `lock-many`) refuses revoked paths with `E170001` BEFORE consulting the lock table.
+#[cfg(unix)]
+async fn assert_ssh_r19_w1_post_hook_lock_revocation(
+  lends: Lends,
+  allow_hook: &str,
+  allow_all: &[slates_db::catalog::PolicyRule],
+  revoked_all: &[slates_db::catalog::PolicyRule],
+  revoke_secret_only: &[slates_db::catalog::PolicyRule],
+) {
+  use slates_db::catalog::HookPointName;
+  let hooks = vec![
+    hook_at(HookPointName::SvnPreLock, allow_hook.to_owned()),
+    hook_at(HookPointName::SvnPreUnlock, allow_hook.to_owned()),
+  ];
+  let allowed = svn_record_with_rules(HELD, allow_all.to_vec(), hooks.clone());
+  let denied = svn_record_with_rules(HELD, revoked_all.to_vec(), hooks.clone());
+  let partial = svn_record_with_rules(HELD, revoke_secret_only.to_vec(), hooks);
+  seed_ssh_owner_lock(lends, allowed.clone()).await;
+
+  let repos = StepRepo::new(allowed.clone());
+  let mut cmd = open_ssh_svn_tunnel(repos, lends, ROOT_URL).await;
+
+  // `LOCK` revoked mid-`pre-lock` on owner-locked path -> E170001 (never E160035).
+  repos.set_sequence(vec![
+    Some(allowed.clone()),
+    Some(allowed.clone()),
+    Some(denied.clone()),
+  ]);
+  let lock_reply = drive_turn_awaiting(
+    &mut cmd,
+    b"( lock ( 20:pub/secret/vault.txt ( ) false ( ) ) ) ",
+  )
+  .await;
+  assert!(
+    lock_reply.contains("170001") && !lock_reply.contains("160035"),
+    "post-hook revoked LOCK must return E170001 without E160035: {lock_reply:?}"
+  );
+
+  // `UNLOCK` revoked mid-`pre-unlock` on owner-locked path -> E170001 (never E160039).
+  repos.set_sequence(vec![
+    Some(allowed.clone()),
+    Some(allowed.clone()),
+    Some(denied),
+  ]);
+  let unlock_reply = drive_turn_awaiting(
+    &mut cmd,
+    b"( unlock ( 20:pub/secret/vault.txt ( ) false ) ) ",
+  )
+  .await;
+  assert!(
+    unlock_reply.contains("170001") && !unlock_reply.contains("160039"),
+    "post-hook revoked UNLOCK must return E170001 without E160039: {unlock_reply:?}"
+  );
+
+  // `lock-many` with `/trunk/ok.txt` allowed and `/pub/secret/vault.txt` revoked post-hook.
+  repos.set_sequence(vec![
+    Some(allowed.clone()),
+    Some(allowed.clone()),
+    Some(allowed),
+    Some(partial),
+  ]);
+  let many_reply = drive_turn_awaiting(
+    &mut cmd,
+    b"( lock-many ( ( ) false ( ( 12:trunk/ok.txt ( ) ) ( 20:pub/secret/vault.txt ( ) ) ) ) ) ",
+  )
+  .await;
+  assert!(
+    many_reply.contains("170001")
+      && !many_reply.contains("160035")
+      && many_reply.contains("opaquelocktoken:"),
+    "partial lock-many must lock /trunk/ok.txt and refuse /pub/secret/vault.txt with E170001: {many_reply:?}"
+  );
+  cmd.input_end();
+  let _ = drive_awaiting(&mut cmd, &[]).await;
+}
+
+/// Helper: verifies `R19-W2` (`svn+ssh://` post-hook revocation on `change-rev-prop2`) refuses
+/// before comparing `old_value_p` (`E170001` on write revocation, `E220001` on read revocation,
+/// never `E160049`).
+#[cfg(unix)]
+async fn assert_ssh_r19_w2_post_hook_revprop_revocation(
+  lends: Lends,
+  allow_hook: &str,
+  allow_all: &[slates_db::catalog::PolicyRule],
+  revoked_all: &[slates_db::catalog::PolicyRule],
+  deny_secret_read: &[slates_db::catalog::PolicyRule],
+) {
+  use slates_db::catalog::HookPointName;
+  let hooks = vec![hook_at(
+    HookPointName::SvnPreRevpropChange,
+    allow_hook.to_owned(),
+  )];
+  let allowed = svn_record_with_rules(HELD, allow_all.to_vec(), hooks.clone());
+  let denied = svn_record_with_rules(HELD, revoked_all.to_vec(), hooks.clone());
+  let unreadable = svn_record_with_rules(HELD, deny_secret_read.to_vec(), hooks);
+
+  let repos = StepRepo::new(allowed.clone());
+  let mut cmd = open_ssh_svn_tunnel(repos, lends, ROOT_URL).await;
+
+  repos.set_sequence(vec![
+    Some(allowed.clone()),
+    Some(allowed.clone()),
+    Some(denied),
+  ]);
+  let wrong_write = drive_turn_awaiting(
+    &mut cmd,
+    b"( change-rev-prop2 ( 1 7:svn:log ( 7:mutated ) ( false 11:WRONG_GUESS ) ) ) ",
+  )
+  .await;
+  assert!(
+    wrong_write.contains("170001") && !wrong_write.contains("160049"),
+    "post-hook write-revoked change-rev-prop2 must return E170001 (never E160049): {wrong_write:?}"
+  );
+
+  repos.set_sequence(vec![Some(allowed.clone()), Some(allowed), Some(unreadable)]);
+  let wrong_read = drive_turn_awaiting(
+    &mut cmd,
+    b"( change-rev-prop2 ( 1 7:svn:log ( 7:mutated ) ( false 11:WRONG_GUESS ) ) ) ",
+  )
+  .await;
+  assert!(
+    wrong_read.contains("220001") && !wrong_read.contains("160049"),
+    "post-hook read-revoked change-rev-prop2 must return E220001 (never E160049): {wrong_read:?}"
+  );
+  cmd.input_end();
+  let _ = drive_awaiting(&mut cmd, &[]).await;
+}
+
+/// Helper: verifies `R19-S2` (`svn+ssh://` post-`start-commit` live write revocation aborts
+/// immediately with `E170001` before accepting editor commands).
+#[cfg(unix)]
+async fn assert_ssh_r19_s2_post_start_commit_revocation(
+  lends: Lends,
+  allow_hook: &str,
+  allow_all: &[slates_db::catalog::PolicyRule],
+  revoked_all: &[slates_db::catalog::PolicyRule],
+) {
+  use slates_db::catalog::HookPointName;
+  let hooks = vec![hook_at(
+    HookPointName::SvnStartCommit,
+    allow_hook.to_owned(),
+  )];
+  let allowed = svn_record_with_rules(HELD, allow_all.to_vec(), hooks.clone());
+  let denied = svn_record_with_rules(HELD, revoked_all.to_vec(), hooks);
+
+  let repos = StepRepo::new(allowed.clone());
+  let mut cmd = open_ssh_svn_tunnel(repos, lends, ROOT_URL).await;
+  repos.set_sequence(vec![Some(allowed.clone()), Some(allowed), Some(denied)]);
+  let reply = drive_turn_awaiting(
+    &mut cmd,
+    b"( commit ( 4:race ( ) false ( ( 7:svn:log 4:race ) ) ) ) \
+      ( open-root ( ( 1 ) 2:d0 ) ) ",
+  )
+  .await;
+  assert!(
+    reply.contains("170001") && reply.contains("Authorization failed"),
+    "post-start-commit write revocation must abort immediately with E170001: {reply:?}"
+  );
+  finish_ssh_aborted_tunnel(&mut cmd).await;
+}
+
+/// Round-20 `R19-W1`, `R19-W2`, and `R19-S2` (`svn+ssh://` post-hook revocation parity across
+/// `LOCK`/`UNLOCK`/`lock-many`, `change-rev-prop2`, and `start-commit`): Do revoke permissions
+/// deterministically between each pre-hook and its post-hook judgment/resumption via `StepRepo`.
+/// Expect: `LOCK`/`UNLOCK`/`lock-many` return `E170001` (never `E160035`/`E160039`),
+/// `change-rev-prop2` returns `E170001`/`E220001` (never `E160049`), and `start-commit` aborts
+/// promptly with `E170001`.
+#[cfg(unix)]
+#[test]
+fn round20_r19_w1_w2_s2_ssh_svn_post_hook_revocation_lock_revprop_and_start_commit() {
+  use slates_db::catalog::{PolicyEffect, PolicyRight};
+  let dir = crate::git_hooks::tests::ScratchDir::new();
+  let allow_hook = hook_script(&dir.path, "allow-all", "exit 0");
+  let allow_all = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/", PolicyRight::Submit, PolicyEffect::Allow),
+  ];
+  let revoked_all = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Deny),
+    path_rule("/", PolicyRight::Submit, PolicyEffect::Deny),
+  ];
+  let revoke_secret_only = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/trunk", PolicyRight::Submit, PolicyEffect::Allow),
+    path_rule("/pub/secret", PolicyRight::Submit, PolicyEffect::Deny),
+  ];
+  let deny_secret_read = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/", PolicyRight::Submit, PolicyEffect::Allow),
+    path_rule("/pub/secret", PolicyRight::Read, PolicyEffect::Deny),
+  ];
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let lends = seeded_policy_lends();
+        assert_ssh_r19_w1_post_hook_lock_revocation(
+          lends,
+          &allow_hook,
+          &allow_all,
+          &revoked_all,
+          &revoke_secret_only,
+        )
+        .await;
+        assert_ssh_r19_w2_post_hook_revprop_revocation(
+          lends,
+          &allow_hook,
+          &allow_all,
+          &revoked_all,
+          &deny_secret_read,
+        )
+        .await;
+        assert_ssh_r19_s2_post_start_commit_revocation(
+          lends,
+          &allow_hook,
+          &allow_all,
+          &revoked_all,
+        )
+        .await;
+      })
+      .await;
+      let _ = sent.send(ran.is_ok());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  assert!(
+    got.recv().ok().unwrap_or(false),
+    "ssh R19-W1/W2/S2 test finished within bound"
+  );
+}
+
+/// Round-21 `R20-W2` (`svn+ssh://` post-`pre-commit` partial per-path revocation oracle): Do open
+/// an `svn+ssh://` commit modifying `/pub/secret/vault.txt` (which is locked by another user!)
+/// under `Allow Read/Submit /`, then switch `StepRepo` mid-`pre-commit` to allow `/trunk` while
+/// denying `/pub/secret` (so whole-repo `live_write_policy` stays `Some`). Expect: `close-edit`
+/// refuses with `E170001 Authorization failed`, NEVER disclosing `E160039`/`E160035` lock state!
+#[cfg(unix)]
+#[test]
+fn round21_r20_w2_ssh_post_pre_commit_partial_revocation_returns_e170001_before_lock_oracle() {
+  use slates_db::catalog::{HookPointName, PolicyEffect, PolicyRight};
+  use slates_svn::lock::{AprTime, LockRequest, LockTarget};
+  let dir = crate::git_hooks::tests::ScratchDir::new();
+  let allow_hook = hook_script(&dir.path, "allow-pc", "exit 0");
+  let allow_all = vec![
+    path_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/", PolicyRight::Submit, PolicyEffect::Allow),
+  ];
+  let revoke_secret_keep_trunk = vec![
+    path_rule("/trunk", PolicyRight::Read, PolicyEffect::Allow),
+    path_rule("/trunk", PolicyRight::Submit, PolicyEffect::Allow),
+    path_rule("/pub/secret", PolicyRight::Read, PolicyEffect::Deny),
+    path_rule("/pub/secret", PolicyRight::Submit, PolicyEffect::Deny),
+  ];
+  let hooks = vec![hook_at(HookPointName::SvnPreCommit, allow_hook)];
+  let allowed = svn_record_with_rules(HELD, allow_all, hooks.clone());
+  let partial = svn_record_with_rules(HELD, revoke_secret_keep_trunk, hooks);
+
+  let runtime = hook_runtime();
+  let (sent, got) = std::sync::mpsc::channel();
+  runtime
+    .spawn(async move {
+      let _spawner = crate::spawning::TestSpawner::installed();
+      let bound = HOOK_TIMEOUT_BUDGETS * crate::daemon::LIVENESS_BUDGET_NS;
+      let ran = slates_rt::futures::within(bound, async move {
+        let lends = seeded_policy_lends();
+        // Open commit and stage an edit to `/pub/secret/vault.txt` before locking it.
+        let repos = StepRepo::new(allowed.clone());
+        let mut cmd = open_ssh_svn_tunnel(repos, lends, ROOT_URL).await;
+        let open_edit = drive_turn_awaiting(
+          &mut cmd,
+          b"( commit ( 4:race ( ) false ( ( 7:svn:log 4:race ) ) ) ) \
+            ( open-root ( ( 1 ) 2:d0 ) ) \
+            ( open-dir ( 3:pub 2:d0 2:d1 ( 1 ) ) ) \
+            ( open-dir ( 10:pub/secret 2:d1 2:d2 ( 1 ) ) ) \
+            ( open-file ( 20:pub/secret/vault.txt 2:d2 2:f1 ( 1 ) ) ) \
+            ( change-file-prop ( 2:f1 3:foo ( 3:bar ) ) ) \
+            ( close-file ( 2:f1 ( ) ) ) ( close-dir ( 2:d2 ) ) \
+            ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ",
+        )
+        .await;
+        assert!(
+          !open_edit.contains("failure"),
+          "staging edit before pre-commit failed: {open_edit:?}"
+        );
+
+        // Lock `/pub/secret/vault.txt` as `alice` so `Drive::judge` would return `160039`/`160035`
+        // if authz did not run first!
+        struct HeadOf<'i>(&'i slates_svn::index::Index);
+        impl slates_svn::lock::HeadView for HeadOf<'_> {
+          fn youngest(&self) -> u64 {
+            self.0.youngest()
+          }
+          fn node(&self, path: &str) -> Option<(slates_svn::index::NodeKind, u64)> {
+            let node = self.0.node(path, self.0.youngest()).ok()??;
+            Some((node.kind(), node.created_revision()))
+          }
+        }
+        let req = LockRequest {
+          user: Some("alice".to_owned()),
+          comment: None,
+          steal: false,
+          targets: std::collections::BTreeMap::from([(
+            "/pub/secret/vault.txt".to_owned(),
+            LockTarget {
+              current: None,
+              token: None,
+            },
+          )]),
+          ..LockRequest::default()
+        };
+        let mut next = lends.repo().current.get().clone();
+        let decision = next
+          .locks()
+          .lock(
+            &req,
+            &HeadOf(next.index()),
+            AprTime(2_000_000),
+            1 << 16,
+            &mut || [7u8; 16],
+          )
+          .expect("owner locks /pub/secret/vault.txt");
+        next
+          .apply_lock_entries(&decision.entries)
+          .expect("apply lock entries");
+        lends.repo().current.set(Box::leak(Box::new(next)));
+
+        // Pre-hook `authorize_pending` sees `allowed`, post-hook `authorize_pending` sees `partial`
+        // (keeping `/trunk` writable so whole-repo write stays allowed while `/pub/secret` is denied).
+        repos.set_sequence(vec![Some(allowed), Some(partial.clone()), Some(partial)]);
+        let reply = drive_turn_awaiting(&mut cmd, b"( close-edit ( ) ) ").await;
+        assert!(
+          reply.contains("170001") && reply.contains("Authorization failed"),
+          "expected E170001 Authorization failed on partial revocation, got {reply:?}"
+        );
+        assert!(
+          !reply.contains("160039") && !reply.contains("160035") && !reply.contains("160024"),
+          "must not leak lock or out-of-date oracle: {reply:?}"
+        );
+        finish_ssh_aborted_tunnel(&mut cmd).await;
+      })
+      .await;
+      let _ = sent.send(ran.is_ok());
+    })
+    .expect("the tunnel's task");
+  runtime.run_until_idle();
+  assert!(
+    got.recv().ok().unwrap_or(false),
+    "ssh R20-W2 test finished within bound"
+  );
 }

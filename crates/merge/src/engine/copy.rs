@@ -309,6 +309,41 @@ impl<'a> SourceAt<'a> {
     self.place(path).is_some_and(|(_, grafted)| grafted) && self.green.hardlinks.contains_key(path)
   }
 
+  /// Whether `path` is the target of a hard link inside this copy's source tree that the copy
+  /// brings along (a fix never adds links).
+  fn is_copied_link_target(&self, path: &str) -> bool {
+    self.green.links_to.get(path).is_some_and(|links| {
+      links
+        .iter()
+        .any(|link| self.place(link).is_some_and(|(_, grafted)| grafted))
+    })
+  }
+
+  /// Whether a hard link stands anywhere in `root`'s tree as the copy brings it (a fix never adds
+  /// links).
+  fn holds_hardlink_tree(&self, root: &str) -> bool {
+    if !self.green.hardlinks.holds_tree(root) {
+      return false;
+    }
+    self.green.hardlinks.prefix(root).any(|(link, _)| {
+      in_tree(&link, root) && self.place(&link).is_some_and(|(_, grafted)| grafted)
+    })
+  }
+
+  /// Whether any path in `root`'s tree is the target of a hard link inside this copy's source tree
+  /// that the copy brings along (a fix never adds links).
+  fn holds_copied_link_target_tree(&self, root: &str) -> bool {
+    if !self.green.links_to.holds_tree(root) {
+      return false;
+    }
+    self.green.links_to.prefix(root).any(|(target, links)| {
+      in_tree(&target, root)
+        && links
+          .iter()
+          .any(|link| self.place(link).is_some_and(|(_, grafted)| grafted))
+    })
+  }
+
   /// The attribute `name`'s value at `path`.
   fn xattr(&self, path: &str, name: &str) -> Option<&'a [u8]> {
     let head = self.green.xattrs.get(path, name).map(Vec::as_slice);
@@ -332,9 +367,10 @@ impl<'a> SourceAt<'a> {
     self.node_stands(path) || self.symlink(path).is_some() || self.hardlink(path)
   }
 
-  /// Whether a file, directory, symbolic link, hard link or IPC node stands beneath `prefix` and is not in `gone`, as
-  /// `merge_rmdir`'s check reads the head: the head's names there and the fix's, each judged as the copy brings it.
-  fn has_live_child(&self, prefix: &str, gone: &BTreeSet<String>) -> bool {
+  /// Whether a file, directory, symbolic link, hard link or IPC node stands beneath `prefix` and
+  /// is neither in `gone` nor shadowed by a replacing inner copy (`replaced`), as `merge_rmdir`'s
+  /// check reads the head: the head's names there and the fix's, each judged as the copy brings it.
+  fn has_live_child(&self, prefix: &str, gone: &BTreeSet<String>, replaced: &[String]) -> bool {
     let green = self.green;
     let head = green
       .content
@@ -357,9 +393,11 @@ impl<'a> SourceAt<'a> {
       })
       .map(|rel| joined(self.source, rel))
       .filter(|path| path.starts_with(prefix));
-    head
-      .chain(fixed)
-      .any(|path| !gone.contains(&path) && self.holds_node(&path))
+    head.chain(fixed).any(|path| {
+      !gone.contains(&path)
+        && !replaced.iter().any(|root| in_tree(&path, root))
+        && self.holds_node(&path)
+    })
   }
 
   /// Whether a key of `root`'s tree (in the source's) stands as the copy brings it: the head's keys the graft brings
@@ -644,6 +682,59 @@ fn innermost<'a>(
     .map(|(dst, spec)| (dst.as_str(), spec))
 }
 
+/// Source paths of nodes strictly beneath `path` that `copied` removes within the same innermost
+/// copy as `path` (`R11-B3`), matching removal kind (`rmdirs` for directories, `unlinks` for
+/// non-directories).
+fn cleared_beneath<'a>(
+  copies: &BTreeMap<String, CopySpec>,
+  copied: &Resolved,
+  path: &str,
+  brought: &SourceAt<'a>,
+  from: &impl Fn(&str) -> (SourceAt<'a>, String),
+) -> BTreeSet<String> {
+  let owner = innermost(copies, path).map(|(dst, _)| dst);
+  let same_copy_child = |candidate: &str| {
+    relative(candidate, path).is_some_and(|rel| !rel.is_empty())
+      && innermost(copies, candidate).map(|(dst, _)| dst) == owner
+  };
+  let unlinked = copied
+    .unlinks
+    .iter()
+    .filter(|candidate| same_copy_child(candidate))
+    .map(|candidate| from(candidate).1)
+    .filter(|src| !brought.dir(src));
+  let removed_dirs = copied
+    .rmdirs
+    .iter()
+    .filter(|candidate| same_copy_child(candidate))
+    .map(|candidate| from(candidate).1)
+    .filter(|src| brought.dir(src));
+  unlinked.chain(removed_dirs).collect()
+}
+
+/// Source-space roots of inner `replace: true` copies strictly beneath `path` whose immediate
+/// outer copy is `owner`, so [`Green::copied_rmdir`] and [`Green::has_live_nested_copy`] know
+/// which outer-copy subtrees are overwritten by a nested replacing copy (`A-947` Round-32
+/// `R31-M3`).
+fn replaced_trees_beneath(
+  copies: &BTreeMap<String, CopySpec>,
+  path: &str,
+  owner: Option<(&str, &CopySpec)>,
+) -> Vec<String> {
+  let Some((owner_dst, owner_spec)) = owner else {
+    return Vec::new();
+  };
+  copies
+    .iter()
+    .filter(|(dst, spec)| {
+      spec.replace
+        && relative(dst, path).is_some_and(|rel| !rel.is_empty())
+        && outer_of(copies, dst).map(|(outer, _)| outer) == Some(owner_dst)
+    })
+    .filter_map(|(dst, _)| relative(dst, owner_dst).map(|rel| joined(&owner_spec.source, rel)))
+    .collect()
+}
+
 /// The innermost of this increment's other copies whose tree holds `dst`, a copy's destination: the copy it lands in.
 fn outer_of<'a>(
   copies: &'a BTreeMap<String, CopySpec>,
@@ -841,7 +932,8 @@ impl Green {
   /// Why `dst` takes no copy, if it takes none: against the head ([`Green::destination_refused`]), or, inside another
   /// copy of the increment (A-626, a second copy into a copied tree; Subversion's move within one is a copy and a
   /// removal), against what that copy brings there, which its verdict holds as its source's tree at its version: a tree
-  /// there takes the copy only as a replace.
+  /// there takes the copy only as a replace, and a replace is refused (`TypeChanged`) if the replaced copied subtree
+  /// holds a hard link or a copied hard link's target (matching [`Green::destination_refused`]).
   fn destination_refused_in(
     &self,
     base: u64,
@@ -856,7 +948,13 @@ impl Green {
     };
     let there = joined(&outer_spec.source, relative(dst, outer).unwrap_or_default());
     let brought = self.source_at(outer_spec, fixes.get(outer));
-    (brought.holds_tree(&there) && !spec.replace).then_some(MergeConflictClass::CreateCreate)
+    if !spec.replace {
+      return brought
+        .holds_tree(&there)
+        .then_some(MergeConflictClass::CreateCreate);
+    }
+    (brought.holds_hardlink_tree(&there) || brought.holds_copied_link_target_tree(&there))
+      .then_some(MergeConflictClass::TypeChanged)
   }
 
   /// Why the head's `dst` takes no copy, if it takes none: a tree there and no replace (`CreateCreate`, an add of a
@@ -963,12 +1061,14 @@ impl Green {
   /// The effects a version's copies of trees holding hard links add to it (main's ruling of 2026-11-20, A-586's hard
   /// link in a copied tree): a copy shares every node of its source's tree by reference, a hard link's name among them,
   /// so a copied link still names its node in the source. Names in the copied tree that share a node keep sharing one,
-  /// the copy's: each copied link names its node's copy ([`Effect::Hardlink`], which keeps the reverse map of links).
-  /// A link whose node lies outside the copied tree gets a node of its own in the copy, holding the node's bytes, mode or
-  /// IPC node, its bytes named by the content they hold, never by the outside node. Derived from the head before the
-  /// copies land and the version's own effects, as a node's moves are ([`Green::node_moves`]), so a replay derives the
-  /// same and the chain entry records none; a copy's verdict accepts no source whose outside nodes changed since its
-  /// version ([`Green::outside_link_moved`]), so the head holds what the version held. O(the links in the copied trees).
+  /// the copy's: each copied link names its node's copy ([`Effect::Hardlink`] with `made = true` so internal copied
+  /// links are never conflated with pre-existing base hardlinks, `A-947` Round 22 `R21-S4`, keeping the reverse map of
+  /// links). A link whose node lies outside the copied tree gets a node of its own in the copy, holding the node's
+  /// bytes, mode or IPC node, its bytes named by the content they hold, never by the outside node. Derived from the
+  /// head before the copies land and the version's own effects, as a node's moves are ([`Green::node_moves`]), so a
+  /// replay derives the same and the chain entry records none; a copy's verdict accepts no source whose outside nodes
+  /// changed since its version ([`Green::outside_link_moved`]), so the head holds what the version held. O(the links in
+  /// the copied trees).
   pub(super) fn copy_link_effects(&self, effects: &[Effect]) -> Vec<Effect> {
     let mut linked = Vec::new();
     for effect in effects {
@@ -981,7 +1081,7 @@ impl Green {
         };
         let copied = joined(dst, rel);
         match relative(target, from) {
-          Some(node) => linked.push(Effect::Hardlink(copied, joined(dst, node))),
+          Some(node) => linked.push(Effect::Hardlink(copied, joined(dst, node), true)),
           None => self.own_node(copied, target, &mut linked),
         }
       }
@@ -1070,14 +1170,15 @@ impl Green {
   }
 
   /// [`Green::copy_fix`] of the nodes at `path` (in `source`'s tree): its file, IPC node, directory, mode and symbolic
-  /// link at `version`, each recorded where it differs from what the head's graft brings; a hard link then refuses.
+  /// link at `version`, each recorded where it differs from what the head's graft brings; a hard link then or at HEAD
+  /// refuses.
   fn fix_nodes(
     &self,
     source: &str,
     (path, version): (&str, u64),
     fix: &mut CopyFix,
   ) -> Result<(), CopyRefusal> {
-    if self.hardlink_at(path, version).is_some() {
+    if self.hardlink_at(path, version).is_some() || self.hardlinks.contains_key(path) {
       return Err(CopyRefusal::ChangedSourceLink);
     }
     let rel = relative(path, source).unwrap_or_default().to_owned();
@@ -1146,7 +1247,7 @@ impl Green {
     };
     let from = |path: &str| self.copied_source((r, fixes), path);
     self.decide_copied_content(inc, copied, &from, effects, windows);
-    Green::decide_copied_names(copied, &from, effects, windows);
+    self.decide_copied_names((r, fixes), copied, &from, effects, windows);
     Green::decide_copied_metadata(copied, &from, effects, windows);
   }
 
@@ -1185,13 +1286,19 @@ impl Green {
     for path in &copied.creates {
       let ops = copied.content.get(path).map(Vec::as_slice).unwrap_or(&[]);
       let (brought, at) = from(path);
-      let verdict = Green::copied_create(path, (&brought, at.as_str()), ops, inc.post());
+      let verdict = Green::copied_create(path, (&brought, at.as_str()), ops, inc.post(), copied);
       record(effects, windows, verdict);
     }
     for (path, ops) in &copied.content {
       if !copied.creates.contains(path) {
         let (brought, at) = from(path);
-        let verdict = Green::copied_edit(path, (&brought, at.as_str()), ops, inc.post());
+        let verdict = Green::copied_edit(
+          path,
+          (&brought, at.as_str()),
+          ops,
+          inc.post(),
+          copied.unlinks.contains(path),
+        );
         record(effects, windows, verdict);
       }
     }
@@ -1206,8 +1313,12 @@ impl Green {
     }
   }
 
-  /// [`Green::decide_copied`] of removals and directories.
+  /// [`Green::decide_copied`] of removals and directories, scoping each directory removal's
+  /// cleared children strictly to its own innermost copy (A-947 Round 12 `R11-B3`) and refusing
+  /// live nested copies or newly created children beneath an un-recreated removed directory.
   fn decide_copied_names<'a>(
+    &'a self,
+    (r, fixes): (&'a Resolved, &'a CopyFixes),
     copied: &Resolved,
     from: &impl Fn(&str) -> (SourceAt<'a>, String),
     effects: &mut Vec<Effect>,
@@ -1218,7 +1329,35 @@ impl Green {
       record(
         effects,
         windows,
-        Ok(Green::copied_unlink(path, (&brought, at.as_str()))),
+        Green::copied_unlink(path, (&brought, at.as_str())),
+      );
+    }
+    for path in &copied.rmdirs {
+      let (brought, at) = from(path);
+      let cleared = cleared_beneath(&r.copies, copied, path, &brought, from);
+      // `Green::resolve_op` guarantees `copied.mkdirs` is disjoint from conflicting creation kinds
+      // at `path`, so a recreated directory permits nested copies and fresh children (`A-947`
+      // Round 13). Because `in_replay_order` schedules nested copies strictly after `Mkdir(path)`,
+      // nested replacing copies cannot shadow pre-`Rmdir` outer-copy children (`A-947` Round-33
+      // `R32-M1`).
+      let recreated = copied.mkdirs.contains(path);
+      let replaced = if recreated {
+        Vec::new()
+      } else {
+        replaced_trees_beneath(&r.copies, path, innermost(&r.copies, path))
+      };
+      let blocked = !recreated
+        && (self.has_live_nested_copy((r, fixes), copied, path)
+          || copied.adds_child_beneath(&beneath_prefix(path)));
+      record(
+        effects,
+        windows,
+        Green::copied_rmdir(
+          path,
+          (&brought, at.as_str()),
+          (&cleared, &replaced),
+          blocked,
+        ),
       );
     }
     for path in &copied.mkdirs {
@@ -1226,22 +1365,38 @@ impl Green {
       record(
         effects,
         windows,
-        Green::copied_mkdir(path, (&brought, at.as_str())),
+        Green::copied_mkdir(path, (&brought, at.as_str()), copied),
       );
     }
-    let cleared: BTreeSet<String> = copied
-      .cleared()
+  }
+
+  /// Whether any nested copy in `r.copies` strictly beneath `path` leaves a live node after
+  /// `copied`'s own removals inside that nested copy (`R11-B3` sibling).
+  fn has_live_nested_copy(
+    &self,
+    (r, fixes): (&Resolved, &CopyFixes),
+    copied: &Resolved,
+    path: &str,
+  ) -> bool {
+    let from = |candidate: &str| self.copied_source((r, fixes), candidate);
+    r.copies
       .iter()
-      .map(|path| from(path.as_str()).1)
-      .collect();
-    for path in &copied.rmdirs {
-      let (brought, at) = from(path);
-      record(
-        effects,
-        windows,
-        Green::copied_rmdir(path, (&brought, at.as_str()), &cleared),
-      );
-    }
+      .filter(|(dst, _)| relative(dst, path).is_some_and(|rel| !rel.is_empty()))
+      .any(|(dst, spec)| {
+        let brought = self.source_at(spec, fixes.get(dst));
+        let mut gone = cleared_beneath(&r.copies, copied, dst, &brought, &from);
+        let root_cleared = if brought.dir(&spec.source) {
+          copied.rmdirs.contains(dst)
+        } else {
+          copied.unlinks.contains(dst)
+        };
+        if brought.holds_node(&spec.source) && !root_cleared {
+          return true;
+        }
+        gone.insert(spec.source.clone());
+        let inner_replaced = replaced_trees_beneath(&r.copies, dst, Some((dst.as_str(), spec)));
+        brought.has_live_child(&beneath_prefix(&spec.source), &gone, &inner_replaced)
+      })
   }
 
   /// [`Green::decide_copied`] of modes, symbolic links and attributes.
@@ -1253,7 +1408,12 @@ impl Green {
   ) {
     let absent = |path: &String| {
       let (brought, at) = from(path);
-      !brought.node_stands(&at) && !copied.establishes(path)
+      let cleared = if brought.dir(&at) {
+        copied.rmdirs.contains(path)
+      } else {
+        copied.unlinks.contains(path)
+      };
+      (!brought.node_stands(&at) || cleared) && !copied.establishes(path)
     };
     for (path, mode) in &copied.modes {
       let effect = Effect::Mode(path.clone(), *mode);
@@ -1265,7 +1425,13 @@ impl Green {
     }
     for (path, target) in &copied.symlinks {
       let (brought, at) = from(path);
-      let refused = brought.holds_node(&at) && brought.symlink(&at).is_none();
+      let dir_clashes = brought.dir(&at) && !copied.rmdirs.contains(path);
+      let non_dir_clashes = (brought.content(&at).is_some() || brought.special(&at).is_some())
+        && !copied.unlinks.contains(path);
+      let refused = brought.hardlink(&at)
+        || brought.is_copied_link_target(&at)
+        || dir_clashes
+        || non_dir_clashes;
       let effect = Effect::Symlink(path.clone(), target.clone());
       record(effects, windows, Green::unless(refused, path, effect));
     }
@@ -1308,14 +1474,24 @@ impl Green {
   }
 
   /// A file created at `path` in a copied tree, where the copy brings nothing (`from`, its place in the source as the
-  /// copy brings it).
+  /// copy brings it) or the same increment removes what the copy brings there.
   fn copied_create(
     path: &str,
     (brought, from): (&SourceAt<'_>, &str),
     ops: &[Op],
     post_state: crate::named::Post<'_>,
+    copied: &Resolved,
   ) -> Result<Option<Effect>, ConflictWindow> {
-    if brought.holds_node(from) {
+    let dir_clashes = brought.dir(from) && !copied.rmdirs.contains(path);
+    let non_dir_clashes = (brought.content(from).is_some()
+      || brought.symlink(from).is_some()
+      || brought.special(from).is_some())
+      && !copied.unlinks.contains(path);
+    if brought.hardlink(from)
+      || brought.is_copied_link_target(from)
+      || dir_clashes
+      || non_dir_clashes
+    {
       return Err(Green::window(path, MergeConflictClass::TypeChanged));
     }
     let bytes = apply(&[], ops, post_state);
@@ -1330,13 +1506,18 @@ impl Green {
 
   /// A file the copy brings to `path` (from `from`), edited: the bytes the copy brings with the edits spliced in,
   /// recorded as a rename's edited destination is (A-547), so replay splices them into the same bytes as the verdict did
-  /// (a fixed copy's, A-626 part 2, read from its entry: `EntryCopies`).
+  /// (a fixed copy's, A-626 part 2, read from its entry: `EntryCopies`). Refuses `DeleteModify` when the same increment
+  /// unlinks `path` without recreating it (`A-947` Round-18 `R17-P2`).
   fn copied_edit(
     path: &str,
     (brought, from): (&SourceAt<'_>, &str),
     ops: &[Op],
     post_state: crate::named::Post<'_>,
+    unlinked: bool,
   ) -> Result<Option<Effect>, ConflictWindow> {
+    if unlinked {
+      return Err(Green::window(path, MergeConflictClass::DeleteModify));
+    }
     let Some(source) = brought.content(from) else {
       return Err(Green::window(path, MergeConflictClass::DeleteModify));
     };
@@ -1357,41 +1538,62 @@ impl Green {
     )))
   }
 
-  /// A name the copy brings to `path` removed: whatever its source (`from`) is, a file, a symbolic link or an IPC node;
-  /// nothing for a name the copy does not bring, as an unlink of an absent name is nothing (`merge_unlink`).
-  fn copied_unlink(path: &str, (brought, from): (&SourceAt<'_>, &str)) -> Option<Effect> {
-    if brought.content(from).is_some() {
-      Some(Effect::RemoveContent(path.to_owned()))
-    } else if brought.symlink(from).is_some() {
-      Some(Effect::RemoveSymlink(path.to_owned()))
-    } else if brought.special(from).is_some() {
-      Some(Effect::RemoveSpecial(path.to_owned()))
-    } else {
-      None
-    }
-  }
-
-  /// A directory made at `path` in a copied tree: nothing where the copy brings one, a type conflict where it brings
-  /// another kind.
-  fn copied_mkdir(
+  /// A name the copy brings to `path` removed: whatever its source (`from`) is, a file, a symbolic
+  /// link or an IPC node; refused with `TypeChanged` for a copied hard link or a copied hard
+  /// link's target (node hand-over runs before `BeginStage::Links`, so removing either would leave
+  /// a dangling or unremoved link); nothing for a name the copy does not bring, as `merge_unlink`.
+  fn copied_unlink(
     path: &str,
     (brought, from): (&SourceAt<'_>, &str),
   ) -> Result<Option<Effect>, ConflictWindow> {
-    if brought.dir(from) {
-      return Ok(None);
+    if brought.hardlink(from) || brought.is_copied_link_target(from) {
+      return Err(Green::window(path, MergeConflictClass::TypeChanged));
     }
-    if brought.holds_node(from) {
+    if brought.content(from).is_some() {
+      Ok(Some(Effect::RemoveContent(path.to_owned())))
+    } else if brought.symlink(from).is_some() {
+      Ok(Some(Effect::RemoveSymlink(path.to_owned())))
+    } else if brought.special(from).is_some() {
+      Ok(Some(Effect::RemoveSpecial(path.to_owned())))
+    } else {
+      Ok(None)
+    }
+  }
+
+  /// A directory made at `path` in a copied tree: nothing where the copy brings one (unless the
+  /// same increment also removes it, in which case `MakeDir` follows `RemoveDir`), allowed when
+  /// the same increment unlinks a removable non-directory standing there (never a hard link or a
+  /// copied hard link's target), else a type conflict.
+  fn copied_mkdir(
+    path: &str,
+    (brought, from): (&SourceAt<'_>, &str),
+    copied: &Resolved,
+  ) -> Result<Option<Effect>, ConflictWindow> {
+    if brought.dir(from) {
+      return Ok(
+        copied
+          .rmdirs
+          .contains(path)
+          .then(|| Effect::MakeDir(path.to_owned())),
+      );
+    }
+    if brought.hardlink(from)
+      || brought.is_copied_link_target(from)
+      || (brought.holds_node(from) && !copied.unlinks.contains(path))
+    {
       return Err(Green::window(path, MergeConflictClass::TypeChanged));
     }
     Ok(Some(Effect::MakeDir(path.to_owned())))
   }
 
-  /// A directory the copy brings to `path` removed, once the increment's own removals (`cleared`, in the source's
-  /// paths) empty it, as `merge_rmdir` judges one.
+  /// A directory the copy brings to `path` removed, once the increment's own removals (`cleared`,
+  /// in the source's paths, scoped to `path`'s own copy) empty it and no live nested copy or
+  /// un-recreated child creation (`blocked`) remains beneath it, as `merge_rmdir` judges one.
   fn copied_rmdir(
     path: &str,
     (brought, from): (&SourceAt<'_>, &str),
-    cleared: &BTreeSet<String>,
+    (cleared, replaced): (&BTreeSet<String>, &[String]),
+    blocked: bool,
   ) -> Result<Option<Effect>, ConflictWindow> {
     if !brought.dir(from) {
       if brought.holds_node(from) {
@@ -1402,7 +1604,7 @@ impl Green {
     // The directory's own key is no child of it (the root's tree holds the root's own key).
     let mut gone = cleared.clone();
     gone.insert(from.to_owned());
-    if brought.has_live_child(&beneath_prefix(from), &gone) {
+    if blocked || brought.has_live_child(&beneath_prefix(from), &gone, replaced) {
       return Err(Green::window(path, MergeConflictClass::DeleteModify));
     }
     Ok(Some(Effect::RemoveDir(path.to_owned())))
@@ -2047,7 +2249,8 @@ pub enum CopyRefusal {
   /// A hard link in the source's tree names a node outside it that changed after the version: its copy would read the
   /// node as it stands now (owed).
   OutsideNodeChanged,
-  /// The source changed after its version and a hard link stood in its tree then (owed).
+  /// The source changed after its version and a hard link stood in its tree then or changed in
+  /// its tree since (owed).
   ChangedSourceLink,
   /// A rename or a hard link the increment declares with an end in a copied tree (owed: Subversion has neither).
   LinkAcrossCopy,

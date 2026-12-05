@@ -81,8 +81,8 @@ use super::edit::{CommitRequest, CopiedFrom, EditCommand, EditRefusal, LockToken
 use super::{CommitRefusal, check_out_of_date, verdict};
 use crate::authz::{Access, Authz, Principal, PrincipalRules, RepositoryPath};
 use crate::index::{
-  Action, ChangedPath, ContentIdentity, CopySource, Index, IndexRefusal, NodeKind, PropertyList,
-  PropertyPairs, Revision, RevisionRecord, Text,
+  Action, ChangedPath, ContentIdentity, CopySource, Index, IndexRefusal, NodeKind, NodeRevisionId,
+  PropertyList, PropertyPairs, Revision, RevisionRecord, Text,
 };
 use crate::lock::{AprTime, CommitLocks, LockEntry, LockRefusal, LockTable};
 use crate::mergeinfo::{Mergeinfo, MergeinfoRefusal};
@@ -159,17 +159,30 @@ const SVN_ERR_FS_NO_SUCH_REVISION: u32 = 160_006;
 /// Format: the filesystem category's start plus 13 (`svn_error_codes.h` 633-634).
 const SVN_ERR_FS_NOT_FOUND: u32 = 160_013;
 
-/// `SVN_ERR_FS_NOT_DIRECTORY`: `open-dir` of an absent path.
+/// `SVN_ERR_FS_NOT_DIRECTORY`: `open-dir` of an absent or non-directory path, or `add-dir` copy from a file.
 /// Format: the filesystem category's start plus 16 (`svn_error_codes.h` 645-646).
 const SVN_ERR_FS_NOT_DIRECTORY: u32 = 160_016;
+
+/// `SVN_ERR_FS_NOT_FILE`: `open-file` of a directory or `add-file` copy from a directory.
+/// Format: the filesystem category's start plus 17 (`svn_error_codes.h` 649-650).
+const SVN_ERR_FS_NOT_FILE: u32 = 160_017;
+
+/// `SVN_ERR_FS_NOT_MUTABLE`: a mutation attempted after the transaction left `Phase::Driving`.
+/// Format: the filesystem category's start plus 19 (`svn_error_codes.h` 673-675).
+pub(crate) const SVN_ERR_FS_NOT_MUTABLE: u32 = 160_019;
 
 /// `SVN_ERR_FS_ALREADY_EXISTS`: an add without a copy of a path the transaction holds.
 /// Format: the filesystem category's start plus 20 (`svn_error_codes.h` 661-662).
 const SVN_ERR_FS_ALREADY_EXISTS: u32 = 160_020;
 
-/// `SVN_ERR_REPOS_BAD_ARGS`: `close-edit` before `open-root`.
+/// `SVN_ERR_FS_REP_BEING_WRITTEN`: `close-file`, `close-edit`, or duplicate `apply-textdelta`
+/// while a file still has an unclosed text delta (`A-947` Round 19 `R18-W1`).
+/// Format: the filesystem category's start plus 44 (`svn_error_codes.h`).
+const SVN_ERR_FS_REP_BEING_WRITTEN: u32 = 160_044;
+
+/// `SVN_ERR_REPOS_BAD_ARGS`: `close-edit` before `open-root` or forbidden `svn:wc:`/`svn:entry:` prop.
 /// Format: the repository category's start, 120,000 + 9 × 5,000 = 165,000, plus 2 (`svn_error_codes.h` 916-917).
-const SVN_ERR_REPOS_BAD_ARGS: u32 = 165_002;
+pub(crate) const SVN_ERR_REPOS_BAD_ARGS: u32 = 165_002;
 
 /// `SVN_ERR_BAD_CHECKSUM_PARSE`: a checksum that is not 32 hexadecimal digits.
 /// Format: the bad-argument category's start, 120,000 + 5,000 = 125,000, plus 12 (`svn_error_codes.h` 219-220).
@@ -320,12 +333,157 @@ pub trait Green {
   fn name_properties(&self, properties: &[(Vec<u8>, Vec<u8>)]) -> ContentIdentity;
 }
 
+/// Path authorization rules enforced during a commit drive ([`Setup::rules`]).
+///
+/// Subversion's `authz` file couples read and write in one [`PrincipalRules`] lattice
+/// (`Access::Write` implies read and write). Slates' `SvnPolicy` evaluates `Read`, `Submit`,
+/// `Rewrite`, and `Delete` independently: every read requires `Read`, every non-delete write
+/// requires `Read` and (`Submit` or `Rewrite`), and every delete requires `Read` and (`Delete`
+/// when ruled, else `Submit`).
+#[derive(Clone, Debug)]
+pub enum CommitRules {
+  /// Stock Subversion `authz` file rules where `Access::Write` implies read and write.
+  Unified(PrincipalRules),
+  /// Independent Slates `SvnPolicy` rule trees (owner default grants `Read` and `Submit`).
+  Policy {
+    /// Compiled `Read` rules (`Access::Read` = allowed, `Access::None` = denied).
+    read: PrincipalRules,
+    /// Compiled `Submit` rules (`Access::Read` = allowed, `Access::None` = denied).
+    submit: PrincipalRules,
+    /// Compiled `Rewrite` rules (`Access::Read` = allowed, `Access::None` = denied).
+    rewrite: PrincipalRules,
+    /// Compiled `Delete` rules (`Access::Write` = explicit allow, `Access::Read` = unruled
+    /// fallback to `submit`, `Access::None` = explicit deny).
+    delete: PrincipalRules,
+  },
+}
+
+impl CommitRules {
+  /// Fail-closed rules denying every read, write, and delete.
+  pub fn deny_all() -> Self {
+    Self::Unified(PrincipalRules::deny_all())
+  }
+
+  /// Read-guard rules built from compiled `read` rules alone (used when a caller configures
+  /// per-path read rules without explicit write rules, ensuring denied paths are never readable or
+  /// writable via delta/checksum oracles).
+  pub fn from_read_guard(read: PrincipalRules) -> Self {
+    Self::Policy {
+      read,
+      submit: PrincipalRules::from_read_rules(true, &[]),
+      rewrite: PrincipalRules::deny_all(),
+      delete: PrincipalRules::from_delete_rules(&[]),
+    }
+  }
+
+  /// Evaluates `rules` at `path` (recursively when `recursive`).
+  fn eval(rules: &PrincipalRules, path: RepositoryPath<'_>, recursive: bool) -> Access {
+    if recursive {
+      rules.access_beneath(path)
+    } else {
+      rules.access(path)
+    }
+  }
+
+  /// Whether the principal may read `path` (and everything beneath it when `recursive`).
+  pub fn may_read(&self, path: RepositoryPath<'_>, recursive: bool) -> bool {
+    match self {
+      Self::Unified(rules) => Self::eval(rules, path, recursive) >= Access::Read,
+      Self::Policy { read, .. } => Self::eval(read, path, recursive) >= Access::Read,
+    }
+  }
+
+  /// Whether the principal may read `path` itself or any descendant beneath `path` (`A-947`
+  /// Round-18 `R17-W1`).
+  pub fn may_read_any_beneath(&self, path: RepositoryPath<'_>) -> bool {
+    match self {
+      Self::Unified(rules) => rules.may_read_any_beneath(path),
+      Self::Policy { read, .. } => read.may_read_any_beneath(path),
+    }
+  }
+
+  /// Whether the principal may perform a non-delete write at `path` (recursively when
+  /// `recursive`). Under [`Self::Policy`], writing always requires `Read` as well so a
+  /// write-only-no-read principal cannot probe denied files via delta/checksum mismatch oracles.
+  /// Note that `recursive = true` under [`Self::Policy`] is a conservative O(depth) sufficient
+  /// fast-path (`(forall p Submit(p)) || (forall p Rewrite(p))`); [`Drive`] falls back to walking
+  /// the actual existing copied subtree via `Index::listing` whenever `recursive = false` holds
+  /// and `recursive = true` returns `false` (`A-947` Round 14 `R13-B2`).
+  pub fn may_write(&self, path: RepositoryPath<'_>, recursive: bool) -> bool {
+    match self {
+      Self::Unified(rules) => Self::eval(rules, path, recursive) == Access::Write,
+      Self::Policy {
+        read,
+        submit,
+        rewrite,
+        ..
+      } => {
+        Self::eval(read, path, recursive) >= Access::Read
+          && (Self::eval(submit, path, recursive) >= Access::Read
+            || Self::eval(rewrite, path, recursive) >= Access::Read)
+      }
+    }
+  }
+
+  /// Whether the principal may delete `path` (recursively when `recursive`). Under
+  /// [`Self::Policy`], `recursive = true` is a conservative O(depth) sufficient fast-path;
+  /// [`Drive`] falls back to walking the actual existing subtree via `Index::listing` whenever
+  /// `recursive = false` holds and `recursive = true` returns `false` (`A-947` Round 14 `R13-B2`).
+  pub fn may_delete(&self, path: RepositoryPath<'_>, recursive: bool) -> bool {
+    match self {
+      Self::Unified(rules) => Self::eval(rules, path, recursive) == Access::Write,
+      Self::Policy {
+        read,
+        submit,
+        delete,
+        ..
+      } => {
+        if Self::eval(read, path, recursive) < Access::Read {
+          return false;
+        }
+        match Self::eval(delete, path, recursive) {
+          Access::Write => true,
+          Access::None => false,
+          Access::Read => Self::eval(submit, path, recursive) >= Access::Read,
+        }
+      }
+    }
+  }
+
+  /// Whether `add` and `delete-entry` must also check write access on the parent directory
+  /// (`true` for stock Subversion `authz` files; `false` for Slates `SvnPolicy`, where path rules
+  /// govern target paths directly as in `admit_svn_changes`).
+  fn checks_parent(&self) -> bool {
+    matches!(self, Self::Unified(_))
+  }
+}
+
+impl From<PrincipalRules> for CommitRules {
+  fn from(rules: PrincipalRules) -> Self {
+    Self::Unified(rules)
+  }
+}
+
+/// What operation [`Drive::check_authz`] checks against [`Setup::rules`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckKind {
+  /// Read access (copy source, `open-file`).
+  Read,
+  /// Non-delete write access (`add-dir`, `add-file`, `change-dir-prop`, `apply-textdelta`,
+  /// `change-file-prop`, and stock `authz` parent-directory writes).
+  Write,
+  /// Delete access (`delete-entry` target).
+  Delete,
+}
+
 /// What a drive runs with: what `commit` brought and the session it came on (`serve.c` `commit` 1470-1556).
 #[derive(Clone, Debug)]
 pub struct Setup {
   /// The session's path in the repository, canonical (`svnserve`'s `fs_path`): every editor path is joined to it.
   pub base_path: String,
-  /// The repository's root URL, canonical and decoded: a copy's source must begin with it (`commit.c` 346-353).
+  /// The repository's root URL, canonical and unencoded (never pre-percent-encoded, so
+  /// `uri_encode` in `DavCommit::copy` never double-encodes): a copy's source must begin with it
+  /// (`commit.c` 346-353).
   pub repository_url: String,
   /// The green's name, which FSFS's "File already exists" message names where FSFS names its directory on disk.
   pub filesystem: String,
@@ -338,9 +496,10 @@ pub struct Setup {
   /// How many bytes the work's new texts and property lists may hold, with the deltas being read: the caller's room,
   /// derived from its admission.
   pub room: usize,
-  /// The authorization rules the principal meets in this repository (A-606), compiled; `None` when the repository
-  /// names no authz file, which `svnserve` takes as every path allowed (`serve.c` `authz_check_access`).
-  pub rules: Option<PrincipalRules>,
+  /// The authorization rules the principal meets in this repository (A-606 or live `SvnPolicy`),
+  /// compiled; `None` when the repository names no authz file and no policy rules, which `svnserve`
+  /// takes as every path allowed (`serve.c` `authz_check_access`).
+  pub rules: Option<CommitRules>,
   /// The revision properties the commit records but its date ([`revision_properties`]).
   pub revision_properties: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -377,6 +536,9 @@ pub struct Start {
   pub now: AprTime,
   /// The room the work's texts and property lists may hold ([`Setup::room`]).
   pub room: usize,
+  /// The room the work's metadata (non-`svn:author` revision properties and compact presented lock
+  /// tokens) may hold (`A-947` Round-25 `R24-W3`).
+  pub meta_room: usize,
   /// Whether the client has just authenticated for this commit ([`Begun::Authenticate`]): then no trivial
   /// authentication request is written (`serve.c` 832-849).
   pub authenticated_now: bool,
@@ -421,6 +583,18 @@ pub fn commit(
   start: Start,
   out: &mut Vec<u8>,
 ) -> Result<Begun, ItemError> {
+  commit_with_rules(params, session, start, None, out)
+}
+
+/// [`commit`] with optional caller-supplied [`CommitRules`] (live `SvnPolicy` rules), taking
+/// precedence over `session.authz` when present.
+pub(crate) fn commit_with_rules(
+  params: &[Value<'_>],
+  session: &Session<'_>,
+  start: Start,
+  policy_rules: Option<CommitRules>,
+  out: &mut Vec<u8>,
+) -> Result<Begun, ItemError> {
   let Ok(request) = CommitRequest::read(params) else {
     return Ok(Begun::Close);
   };
@@ -442,28 +616,51 @@ pub fn commit(
     write_failure_words(SVN_ERR_RA_NOT_AUTHORIZED, NOT_AUTHORIZED, out)?;
     return Ok(Begun::Answered);
   }
-  let Some(locks) = presented_locks(&request, session, out)? else {
+  let principal = Principal::named(session.user.map(str::as_bytes));
+  let rules = policy_rules.or_else(|| {
+    session
+      .authz
+      .map(|(authz, name)| CommitRules::Unified(authz.rules(name, principal)))
+  });
+  let revprops = revision_properties(&request, session.user);
+  let revprop_bytes = revprop_footprint(&revprops);
+  let Some(presented) = presented_locks(
+    &request,
+    session,
+    rules.as_ref(),
+    (revprop_bytes, start.meta_room),
+    out,
+  )?
+  else {
     return Ok(Begun::Answered);
   };
-  write(
-    &Value::List(vec![Value::Word(SUCCESS), Value::List(Vec::new())]),
-    out,
-  )?;
-  let principal = Principal::named(session.user.map(str::as_bytes));
   let setup = Setup {
     base_path: session.base_path.to_owned(),
     repository_url: session.repository_url.to_owned(),
     filesystem: session.filesystem.to_owned(),
     transaction: start.transaction,
-    locks,
+    locks: CommitLocks {
+      user: session.user.map(str::to_owned),
+      presented: BTreeMap::new(),
+      keep: request.keep_locks(),
+    },
     now: start.now,
     room: start.room,
-    rules: session
-      .authz
-      .map(|(authz, name)| authz.rules(name, principal)),
-    revision_properties: revision_properties(&request, session.user),
+    rules,
+    revision_properties: revprops,
   };
-  Ok(Begun::Driving(Box::new(Drive::new(setup))))
+  let drive = match Drive::try_new_with_presented(setup, presented, start.meta_room) {
+    Ok(drive) => drive,
+    Err(refusal) => {
+      write_failure(&refusal, out)?;
+      return Ok(Begun::Answered);
+    }
+  };
+  write(
+    &Value::List(vec![Value::Word(SUCCESS), Value::List(Vec::new())]),
+    out,
+  )?;
+  Ok(Begun::Driving(Box::new(drive)))
 }
 
 /// Why a command was refused, each written as `svnserve` writes it ([`DriveRefusal::subversion_code`],
@@ -604,11 +801,30 @@ pub enum DriveRefusal {
   Unwritable,
   /// A read the authorization rules deny (`commit.c` `check_authz`).
   Unreadable,
+  /// A file operation (`open-file`, `add-file` copy) targeting a non-file node (`SVN_ERR_FS_NOT_FILE`).
+  NotFile {
+    /// Its repository path.
+    path: String,
+  },
+  /// A directory operation (`open-dir`, `add-dir` copy) targeting a non-directory node (`SVN_ERR_FS_NOT_DIRECTORY`).
+  NotDirectory {
+    /// Its repository path.
+    path: String,
+  },
   /// A text delta's base the green answered no bytes of even once its owner was asked to bring it back ([`Due::Text`]),
   /// as FSFS answers a representation it cannot read (`SVN_ERR_FS_CORRUPT`).
   BaseUnavailable {
     /// The base's identity.
     identity: ContentIdentity,
+  },
+  /// A mutation attempted while the drive is paused in a hook/wait or already ended
+  /// (`SVN_ERR_FS_NOT_MUTABLE`).
+  NotMutable,
+  /// `close-file`, `close-edit`, or a duplicate `apply-textdelta` while a text delta on `path` is
+  /// still open without `textdelta-end` (`SVN_ERR_FS_REP_BEING_WRITTEN`, `A-947` Round 19 `R18-W1`).
+  OpenDelta {
+    /// Its repository path.
+    path: String,
   },
 }
 
@@ -618,7 +834,8 @@ impl DriveRefusal {
     match self {
       Self::Commit(refusal) => refusal.subversion_code(),
       Self::PastHead { .. } | Self::SourceRevision { .. } => SVN_ERR_FS_NO_SUCH_REVISION,
-      Self::NotPresent { .. } => SVN_ERR_FS_NOT_DIRECTORY,
+      Self::NotPresent { .. } | Self::NotDirectory { .. } => SVN_ERR_FS_NOT_DIRECTORY,
+      Self::NotFile { .. } => SVN_ERR_FS_NOT_FILE,
       Self::NotFound { .. } | Self::SourceNotFound { .. } => SVN_ERR_FS_NOT_FOUND,
       Self::AlreadyExists { .. } => SVN_ERR_FS_ALREADY_EXISTS,
       Self::ForeignSource { .. } => SVN_ERR_FS_GENERAL,
@@ -641,6 +858,8 @@ impl DriveRefusal {
       Self::Unwritable => SVN_ERR_AUTHZ_UNWRITABLE,
       Self::Unreadable => SVN_ERR_AUTHZ_UNREADABLE,
       Self::BaseUnavailable { .. } => SVN_ERR_FS_CORRUPT,
+      Self::NotMutable => SVN_ERR_FS_NOT_MUTABLE,
+      Self::OpenDelta { .. } => SVN_ERR_FS_REP_BEING_WRITTEN,
     }
   }
 }
@@ -796,6 +1015,36 @@ pub struct Pending<'drive> {
   pub base_path: &'drive str,
   /// The lock tokens the commit presented, by full path.
   pub presented: &'drive BTreeMap<String, String>,
+  /// Whether the commit keeps its presented locks (`keep-locks` / `X-SVN-Options: keep-locks`)
+  /// rather than releasing them on accept (`A-947` Round 17 `R16-B2`).
+  pub keep_locks: bool,
+}
+
+/// Whether `path` equals `ancestor` or lies strictly beneath `ancestor` as a directory child;
+/// requires canonical `/`-prefixed repository paths and performs zero allocations.
+fn path_at_or_beneath(path: &str, ancestor: &str) -> bool {
+  if !path.starts_with('/') || !ancestor.starts_with('/') {
+    return false;
+  }
+  if path == ancestor || ancestor == "/" {
+    return true;
+  }
+  path
+    .strip_prefix(ancestor)
+    .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether `path` (canonical `/`-prefixed repository path) is deleted or replaced by any entry in
+/// `changes` — either directly or beneath a deleted/replaced ancestor directory (`A-947` Round 17
+/// `R16-B2`).
+pub fn path_deleted_or_replaced<'a>(
+  path: &str,
+  changes: impl IntoIterator<Item = &'a ChangedPath>,
+) -> bool {
+  changes.into_iter().any(|change| {
+    matches!(change.action, Action::Delete | Action::Replace)
+      && path_at_or_beneath(path, &change.path)
+  })
 }
 
 impl Pending<'_> {
@@ -804,17 +1053,38 @@ impl Pending<'_> {
   /// sent), with its token, in path order.
   pub fn lock_tokens(&self) -> Vec<(String, String)> {
     let base = self.base_path.trim_end_matches('/');
+    let base_key = if base.is_empty() { ROOT } else { base };
     self
       .presented
       .iter()
-      .map(|(full, token)| {
-        let relative = full
-          .strip_prefix(base)
-          .unwrap_or(full)
-          .trim_start_matches('/');
+      .map(|(key, token)| {
+        let relative = if key.starts_with(SEPARATOR) {
+          compact_lock_key(base_key, key).trim_start_matches(SEPARATOR)
+        } else {
+          key.as_str()
+        };
         (relative.to_owned(), token.clone())
       })
       .collect()
+  }
+}
+
+/// Expands a compact presented-lock `key` against `base_path` into canonical `/`-prefixed
+/// repository path form inside `out` (reusing `out`'s buffer to avoid `base_path × N` cloning,
+/// `A-947` Round-25 `R24-W3`).
+pub fn full_lock_path_into(base_path: &str, key: &str, out: &mut String) {
+  out.clear();
+  if key.starts_with(SEPARATOR) {
+    out.push_str(key);
+  } else if key.is_empty() {
+    out.push_str(base_path);
+  } else if base_path == ROOT {
+    out.push(SEPARATOR);
+    out.push_str(key);
+  } else {
+    out.push_str(base_path);
+    out.push(SEPARATOR);
+    out.push_str(key);
   }
 }
 
@@ -1004,14 +1274,74 @@ fn md5_of(bytes: &[u8]) -> Result<[u8; 16], DriveRefusal> {
   Ok(digests.finish()?.0)
 }
 
-/// The lock tokens a commit presents, read as `add_lock_tokens` reads them (`serve.c` 1360-1409): each path joined to
-/// the session's, which the principal must be named and allowed to write. Returns the commit's locks, or `None` when
-/// they were refused, the failure written and the command over.
+/// Total byte footprint of all non-`svn:author` revision properties in `properties`.
+fn revprop_footprint(properties: &[(Vec<u8>, Vec<u8>)]) -> usize {
+  properties
+    .iter()
+    .filter(|(name, _)| name != REVISION_AUTHOR)
+    .fold(0_usize, |sum, (name, value)| {
+      sum.saturating_add(name.len()).saturating_add(value.len())
+    })
+}
+
+/// One-time `base_path` byte charge when `base_path` is non-root and at least one lock is held.
+fn base_path_lock_charge(base_path: &str, has_locks: bool) -> usize {
+  if has_locks && base_path != ROOT {
+    base_path.len()
+  } else {
+    0
+  }
+}
+
+/// Compact map key for canonical full repository `path` under `base_path`, never cloning
+/// `base_path` into keys beneath a non-root `base_path` (`A-947` Round-25 `R24-W3`).
+fn compact_lock_key<'a>(base_path: &str, full: &'a str) -> &'a str {
+  if base_path == ROOT {
+    return full;
+  }
+  if full == base_path {
+    return "";
+  }
+  full
+    .strip_prefix(base_path)
+    .and_then(|rest| rest.strip_prefix(SEPARATOR))
+    .unwrap_or(full)
+}
+
+/// Whether `path` is already a canonical `/`-prefixed repository path with no empty or `.` segments.
+fn is_canonical_lock_path(path: &str) -> bool {
+  if path == ROOT {
+    return true;
+  }
+  let Some(rest) = path.strip_prefix(SEPARATOR) else {
+    return false;
+  };
+  !rest.is_empty()
+    && rest
+      .split(SEPARATOR)
+      .all(|seg| !seg.is_empty() && seg != CURRENT)
+}
+
+/// Normalizes a DAV lock path into canonical `/`-prefixed form, borrowing when already canonical.
+fn canonical_lock_path(path: &str) -> std::borrow::Cow<'_, str> {
+  if is_canonical_lock_path(path) {
+    std::borrow::Cow::Borrowed(path)
+  } else {
+    std::borrow::Cow::Owned(joined(ROOT, &relative(path)))
+  }
+}
+
+/// The lock tokens a commit presents, read as `add_lock_tokens` reads them (`serve.c` 1360-1409):
+/// keys are stored compactly relative to `session.base_path` (avoiding `base_path × N` memory
+/// amplification), checked for write/delete authorization via one reused full-path buffer, and
+/// bounded incrementally against `meta_room` BEFORE inserting (`A-947` Round-25 `R24-W3`).
 fn presented_locks(
   request: &CommitRequest<'_, '_>,
   session: &Session<'_>,
+  rules: Option<&CommitRules>,
+  (initial_revprop_bytes, meta_room): (usize, usize),
   out: &mut Vec<u8>,
-) -> Result<Option<CommitLocks>, ItemError> {
+) -> Result<Option<BTreeMap<String, String>>, ItemError> {
   let tokens = match request.lock_tokens() {
     Ok(tokens) => tokens,
     Err(refusal) => {
@@ -1019,7 +1349,9 @@ fn presented_locks(
       return Ok(None);
     }
   };
-  let mut presented = BTreeMap::new();
+  let mut presented: BTreeMap<String, String> = BTreeMap::new();
+  let mut held = initial_revprop_bytes;
+  let mut full = String::new();
   for (path, token) in tokens {
     let (Ok(path), Ok(token)) = (std::str::from_utf8(path), std::str::from_utf8(token)) else {
       write_failure(
@@ -1028,18 +1360,65 @@ fn presented_locks(
       )?;
       return Ok(None);
     };
-    let full = joined(session.base_path, &relative(path));
-    if !may_write(session, Some(&full), true) {
+    let rel = relative(path);
+    let key = if session.base_path == ROOT {
+      joined(ROOT, &rel)
+    } else {
+      rel
+    };
+    full_lock_path_into(session.base_path, &key, &mut full);
+    if !lock_path_authorized(session, rules, &full) {
       write_failure_words(SVN_ERR_RA_NOT_AUTHORIZED, NOT_AUTHORIZED, out)?;
       return Ok(None);
     }
-    presented.insert(full, token.to_owned());
+    let Some(next) = next_presented_held(
+      held,
+      session.base_path,
+      &presented,
+      (&key, token),
+      meta_room,
+    ) else {
+      write_failure(&DriveRefusal::Room { room: meta_room }, out)?;
+      return Ok(None);
+    };
+    held = next;
+    presented.insert(key, token.to_owned());
   }
-  Ok(Some(CommitLocks {
-    user: session.user.map(str::to_owned),
-    presented,
-    keep: request.keep_locks(),
-  }))
+  Ok(Some(presented))
+}
+
+/// Whether `session` and `rules` authorize presenting a lock token at full repository path `full`.
+fn lock_path_authorized(session: &Session<'_>, rules: Option<&CommitRules>, full: &str) -> bool {
+  let policy_ok = rules.is_none_or(|rules| {
+    RepositoryPath::new(full.as_bytes())
+      .is_ok_and(|at| rules.may_write(at, false) || rules.may_delete(at, false))
+  });
+  may_write(session, Some(full), true) && policy_ok
+}
+
+/// Computes the updated metadata byte footprint after inserting `(key, token)` into `presented`,
+/// returning `None` if it would exceed `meta_room`.
+fn next_presented_held(
+  held: usize,
+  base_path: &str,
+  presented: &BTreeMap<String, String>,
+  (key, token): (&str, &str),
+  meta_room: usize,
+) -> Option<usize> {
+  let base_add = if presented.is_empty() {
+    base_path_lock_charge(base_path, true)
+  } else {
+    0
+  };
+  let prev = presented
+    .get(key)
+    .map_or(0, |old| key.len().saturating_add(old.len()));
+  let next_entry = key.len().saturating_add(token.len());
+  let candidate = held
+    .saturating_sub(prev)
+    .saturating_add(next_entry)
+    .saturating_add(base_add);
+  (candidate <= meta_room).then_some(candidate)
 }
 
 /// `lookup_access` for a write (`serve.c` 760-791): the session's level from `svnserve.conf`, then the rules, at
@@ -1153,16 +1532,44 @@ pub fn commit_words(refusal: &CommitRefusal, user: Option<&str>) -> String {
     CommitRefusal::RevisionPastBase { revision } => format!("No such revision {revision}"),
     CommitRefusal::Conflict { path, .. } => format!("{CONFLICT_AT} '{path}'"),
     CommitRefusal::Locked(refusal) => lock_words(refusal, user),
-    CommitRefusal::Index(refusal) => format!("{refusal:?}"),
+    CommitRefusal::Index(refusal) => index_refusal_message(refusal),
+  }
+}
+
+/// Exhaustive Subversion-style prose for an [`IndexRefusal`], shared across `ra_svn`, commit step,
+/// and DAV error formatting so no raw Rust `Debug` representation leaks onto the wire (`A-947`
+/// Round 15 `R14-B3`).
+pub(crate) fn index_refusal_message(refusal: &IndexRefusal) -> String {
+  match refusal {
+    IndexRefusal::PathSyntax { path } => format!("Invalid filesystem path syntax: '{path}'"),
+    IndexRefusal::NoSuchRevision { revision } => format!("No such revision {revision}"),
+    IndexRefusal::NotFound { path, revision } => {
+      format!("File not found: revision {revision}, path '{path}'")
+    }
+    IndexRefusal::UnknownNodeRevision => String::from("No such node-revision"),
+    IndexRefusal::AlreadyExists { path } => format!("File already exists: path '{path}'"),
+    IndexRefusal::NotDirectory { path } => format!("'{path}' is not a directory"),
+    IndexRefusal::DirectoryText { path } => format!("'{path}' is not a file"),
+    IndexRefusal::RootChange => String::from("Root directory cannot be modified"),
+    IndexRefusal::OutOfDate { planned, .. } => {
+      format!("Transaction out of date at revision {planned}")
+    }
+    IndexRefusal::Room { .. } => String::from("Repository index capacity exceeded"),
+    IndexRefusal::KindMismatch { path } => format!("Unexpected node kind at path '{path}'"),
+    IndexRefusal::Duplicate { .. }
+    | IndexRefusal::Malformed { .. }
+    | IndexRefusal::TransactionName { .. }
+    | IndexRefusal::Corrupt => String::from("Filesystem is corrupt"),
   }
 }
 
 /// FSFS's words for a lock in the way of a commit by `user` (`lock.c` `verify_lock` 605-630).
-fn lock_words(refusal: &LockRefusal, user: Option<&str>) -> String {
+pub(crate) fn lock_words(refusal: &LockRefusal, user: Option<&str>) -> String {
   match refusal {
     LockRefusal::NoUser { path: Some(path) } => {
       format!("Cannot verify lock on path '{path}'; no username available")
     }
+    LockRefusal::NoUser { path: None } => String::from("Cannot verify lock; no username available"),
     LockRefusal::OwnerMismatch { path, owner } => format!(
       "User '{}' does not own lock on path '{path}' (currently locked by '{owner}')",
       user.unwrap_or_default()
@@ -1170,11 +1577,21 @@ fn lock_words(refusal: &LockRefusal, user: Option<&str>) -> String {
     LockRefusal::TokenNotPresented { path } => {
       format!("Cannot verify lock on path '{path}'; no matching lock-token available")
     }
-    other => format!("{other:?}"),
+    other => crate::dav::locking::lock_error_message(other, "")
+      .unwrap_or_else(|| String::from("Lock verification failed")),
   }
 }
 
 /// The words of a refusal that needs nothing of the drive's (`serve.c` `add_lock_tokens` 1374-1395).
+/// Canonical parent directory of absolute repository path `path` (`"/"` for `"/"` and direct
+/// children of `"/"`, `A-947` Round 19 `R18-N1`).
+fn parent_of(path: &str) -> &str {
+  match path.rfind('/') {
+    Some(0) | None => "/",
+    Some(at) => path.get(..at).unwrap_or("/"),
+  }
+}
+
 fn default_message(refusal: &DriveRefusal) -> String {
   match refusal {
     DriveRefusal::LockTokens(LockTokensRefusal::NotListOfLists) => {
@@ -1184,6 +1601,7 @@ fn default_message(refusal: &DriveRefusal) -> String {
       "Lock token isn't a string".to_owned()
     }
     DriveRefusal::LockTokens(_) => "Lock path isn't a string".to_owned(),
+    DriveRefusal::Room { .. } => "The client request size exceeds the configured limit".to_owned(),
     other => format!("{other:?}"),
   }
 }
@@ -1357,8 +1775,18 @@ pub struct Drive {
   texts: std::collections::BTreeSet<ContentIdentity>,
   /// The property lists the work made.
   property_lists: BTreeMap<ContentIdentity, PropertyPairs>,
-  /// The bytes held: the work's property lists and its open deltas' unread svndiff; its texts are the sink's.
-  held: usize,
+  /// Pending svndiff bytes (`textdelta_chunk`) plus distinct uncommitted node property lists
+  /// (`change_file_prop`, `change_dir_prop`), bounded by `self.setup.room` (`A-947` Round-25 `R24-W3`).
+  text_held: usize,
+  /// Commit-wide metadata bytes: non-`svn:author` revision properties, un-amplified presented lock
+  /// tokens (with non-root `base_path` counted once), and DeltaV v1 `checked_out` paths, bounded
+  /// by `self.meta_room` (`A-947` Round-25 `R24-W3`).
+  meta_held: usize,
+  /// Upper bound on [`Self::meta_held`] (`>= self.setup.room`).
+  meta_room: usize,
+  /// Lock tokens presented by this commit, stored compactly relative to `setup.base_path` without
+  /// cloning `base_path` per entry (`A-947` Round-25 `R24-W3`).
+  presented_locks: BTreeMap<String, String>,
   /// The kinds of the nodes the drive deleted and then replaced, by path, for a deletion of the replacement.
   replaced: BTreeMap<String, NodeKind>,
   /// The `textdelta-chunk` waiting for its base to be brought back ([`Due::Text`]): the file's token and the chunk,
@@ -1370,23 +1798,172 @@ pub struct Drive {
 }
 
 impl Drive {
-  /// Sets each of `set` among the revision properties the commit records and removes each of `removed`, but
-  /// `svn:author`, which is the principal's (`serve.c` 1526-1541; `svn_repos_fs_change_txn_prop` on a transaction's
-  /// properties, DeltaV v1's working-baseline PROPPATCH).
-  pub fn change_revision_properties(&mut self, set: &[(Vec<u8>, Vec<u8>)], removed: &[Vec<u8>]) {
-    let author = |name: &[u8]| name == b"svn:author";
-    let properties = &mut self.setup.revision_properties;
-    properties.retain(|(name, _)| author(name) || !removed.iter().any(|gone| gone == name));
-    for (name, value) in set.iter().filter(|(name, _)| !author(name)) {
-      match properties.iter_mut().find(|(held, _)| held == name) {
-        Some((_, held)) => held.clone_from(value),
-        None => properties.push((name.clone(), value.clone())),
-      }
-    }
+  /// Whether the drive is actively accepting edit commands (`Phase::Driving`), neither paused in
+  /// a hook/text-base wait nor closed (`A-947` Round 16 `R15-B2`).
+  pub(crate) fn is_driving(&self) -> bool {
+    self.phase == Phase::Driving
   }
 
-  /// A drive about to read its first editor command.
-  pub fn new(setup: Setup) -> Self {
+  /// Whether the drive has permanently ended (`Phase::Dropping | Phase::Done`).
+  pub(crate) fn is_closed(&self) -> bool {
+    matches!(self.phase, Phase::Dropping | Phase::Done)
+  }
+
+  /// Charges or releases the net metadata byte delta `after - before` against `self.meta_room`
+  /// atomically, returning [`DriveRefusal::Room`] without changing `self.meta_held` when the
+  /// growth exceeds `meta_room` (`A-947` Round-23 `R22-S3`, Round-25 `R24-W3`).
+  pub(crate) fn adjust_meta_held(
+    &mut self,
+    before: usize,
+    after: usize,
+  ) -> Result<(), DriveRefusal> {
+    if let Some(growth) = after.checked_sub(before) {
+      let held = self.meta_held.saturating_add(growth);
+      if held > self.meta_room {
+        return Err(DriveRefusal::Room {
+          room: self.meta_room,
+        });
+      }
+      self.meta_held = held;
+    } else {
+      self.meta_held = self.meta_held.saturating_sub(before.saturating_sub(after));
+    }
+    Ok(())
+  }
+
+  /// Charges `bytes` of per-transaction metadata state against `self.meta_room` (`A-947` Round-23
+  /// `R22-S3`, Round-25 `R24-W3`).
+  pub(crate) fn charge_meta_held(&mut self, bytes: usize) -> Result<(), DriveRefusal> {
+    self.adjust_meta_held(0, bytes)
+  }
+
+  /// Raises this drive's commit-wide metadata room (`>= self.setup.room`, preserving `Drive::new`'s
+  /// `meta_held > meta_room` first-command refusal invariant, `A-947` Round-25 `R24-W3`, Round-26
+  /// `R25-W-N4`).
+  pub(crate) fn set_meta_room(&mut self, meta_room: usize) {
+    self.meta_room = meta_room.max(self.setup.room);
+  }
+
+  /// Net `(before, after)` byte footprint for all distinct non-`svn:author` keys touched by
+  /// `changes`.
+  fn revprop_delta(&self, changes: &[(Vec<u8>, Option<Vec<u8>>)]) -> (usize, usize) {
+    let mut final_sizes: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for (name, value) in changes.iter().filter(|(name, _)| name != b"svn:author") {
+      let size = value
+        .as_ref()
+        .map_or(0, |bytes| name.len().saturating_add(bytes.len()));
+      final_sizes.insert(name.as_slice(), size);
+    }
+    let before = self
+      .setup
+      .revision_properties
+      .iter()
+      .filter(|(name, _)| final_sizes.contains_key(name.as_slice()))
+      .fold(0_usize, |sum, (name, value)| {
+        sum.saturating_add(name.len()).saturating_add(value.len())
+      });
+    let after = final_sizes
+      .values()
+      .fold(0_usize, |sum, &size| sum.saturating_add(size));
+    (before, after)
+  }
+
+  /// Applies revision-property `changes` (`Some(value)` sets, `None` removes) in slice order on
+  /// the transaction, keeping `svn:author` as the principal's (`serve.c` 1526-1541;
+  /// `svn_repos_fs_change_txn_prop` on DeltaV v1's working-baseline PROPPATCH). Rejects calls
+  /// outside `Phase::Driving` (`DriveRefusal::NotMutable`), validates every property via
+  /// `validate_prop`, and charges net byte growth against `meta_room` atomically before mutating
+  /// (`A-947` Round 16 `R15-B2`, Round 17 `R16-S4`, Round 23 `R22-S3`, Round 26 `R25-W-N4`).
+  ///
+  /// # Errors
+  /// [`DriveRefusal::NotMutable`] when paused in a hook/wait or closed; [`DriveRefusal::Room`]
+  /// when net property growth exceeds `meta_room`; [`validate_prop`]'s typed property refusal
+  /// (`NotRegular`, `NotUtf8`, `NonLf`, `BadDate`) on invalid properties.
+  pub fn change_revision_properties(
+    &mut self,
+    changes: &[(Vec<u8>, Option<Vec<u8>>)],
+  ) -> Result<(), DriveRefusal> {
+    if !self.is_driving() {
+      return Err(DriveRefusal::NotMutable);
+    }
+    for (name, value) in changes {
+      validate_prop(name, value.as_deref())?;
+    }
+    let (before, after) = self.revprop_delta(changes);
+    self.adjust_meta_held(before, after)?;
+    let properties = &mut self.setup.revision_properties;
+    for (name, value) in changes.iter().filter(|(name, _)| name != b"svn:author") {
+      match value {
+        Some(value) => match properties.iter_mut().find(|(held, _)| held == name) {
+          Some((_, held)) => held.clone_from(value),
+          None => properties.push((name.clone(), value.clone())),
+        },
+        None => properties.retain(|(held, _)| held != name),
+      }
+    }
+    Ok(())
+  }
+
+  /// Initial metadata bytes held across non-`svn:author` revision properties and compact presented
+  /// lock tokens (charging a non-root `base_path` once, `A-947` Round-24 `R23-S2`, Round-25 `R24-W3`).
+  fn initial_meta_held(
+    base_path: &str,
+    revision_properties: &[(Vec<u8>, Vec<u8>)],
+    presented_locks: &BTreeMap<String, String>,
+  ) -> usize {
+    let base_bytes = revprop_footprint(revision_properties).saturating_add(base_path_lock_charge(
+      base_path,
+      !presented_locks.is_empty(),
+    ));
+    presented_locks
+      .iter()
+      .fold(base_bytes, |sum, (key, token)| {
+        sum.saturating_add(key.len()).saturating_add(token.len())
+      })
+  }
+
+  /// Compacts `setup.locks.presented` into relative-to-`base_path` keys without retaining full
+  /// `base_path` copies inside `setup.locks.presented`.
+  fn drain_compact_locks(setup: &mut Setup) -> BTreeMap<String, String> {
+    let raw = std::mem::take(&mut setup.locks.presented);
+    let mut compact = BTreeMap::new();
+    for (path, token) in raw {
+      let key = compact_lock_key(&setup.base_path, &path).to_owned();
+      compact.insert(key, token);
+    }
+    compact
+  }
+
+  /// Constructs a drive enforcing `initial_meta_held <= meta_room` immediately (`A-947` Round-25
+  /// `R24-W3`), taking pre-compacted `presented_locks`.
+  fn try_new_with_presented(
+    setup: Setup,
+    presented_locks: BTreeMap<String, String>,
+    meta_room: usize,
+  ) -> Result<Self, DriveRefusal> {
+    let meta_held = Self::initial_meta_held(
+      &setup.base_path,
+      &setup.revision_properties,
+      &presented_locks,
+    );
+    if meta_held > meta_room {
+      return Err(DriveRefusal::Room { room: meta_room });
+    }
+    Ok(Self::from_parts(
+      setup,
+      presented_locks,
+      meta_held,
+      meta_room,
+    ))
+  }
+
+  /// Builds a `Drive` from precomputed parts.
+  fn from_parts(
+    setup: Setup,
+    presented_locks: BTreeMap<String, String>,
+    meta_held: usize,
+    meta_room: usize,
+  ) -> Self {
     Self {
       setup,
       phase: Phase::Driving,
@@ -1397,11 +1974,49 @@ impl Drive {
       rows: BTreeMap::new(),
       texts: std::collections::BTreeSet::new(),
       property_lists: BTreeMap::new(),
-      held: 0,
+      text_held: 0,
+      meta_held,
+      meta_room,
+      presented_locks,
       replaced: BTreeMap::new(),
       paused_chunk: None,
       refused: None,
     }
+  }
+
+  /// Fallibly constructs a drive with `meta_room == setup.room`, refusing immediately with
+  /// [`DriveRefusal::Room`] if initial metadata exceeds `setup.room` (`A-947` Round-25 `R24-W3`).
+  ///
+  /// # Errors
+  /// [`DriveRefusal::Room`] when initial non-`svn:author` revision properties plus compact
+  /// presented locks exceed `setup.room`.
+  pub fn try_new(setup: Setup) -> Result<Self, DriveRefusal> {
+    let meta_room = setup.room;
+    Self::try_new_with_meta_room(setup, meta_room)
+  }
+
+  /// Fallibly constructs a drive with an explicit `meta_room` (`A-947` Round-25 `R24-W3`).
+  ///
+  /// # Errors
+  /// [`DriveRefusal::Room`] when initial non-`svn:author` revision properties plus compact
+  /// presented locks exceed `meta_room`.
+  pub fn try_new_with_meta_room(mut setup: Setup, meta_room: usize) -> Result<Self, DriveRefusal> {
+    let presented_locks = Self::drain_compact_locks(&mut setup);
+    Self::try_new_with_presented(setup, presented_locks, meta_room)
+  }
+
+  /// A drive about to read its first editor command (prefers [`Self::try_new`] on all fallible
+  /// entry points; any drive constructed here with `meta_held > meta_room` refuses on its first
+  /// command in [`Self::run`]).
+  pub fn new(mut setup: Setup) -> Self {
+    let meta_room = setup.room;
+    let presented_locks = Self::drain_compact_locks(&mut setup);
+    let meta_held = Self::initial_meta_held(
+      &setup.base_path,
+      &setup.revision_properties,
+      &presented_locks,
+    );
+    Self::from_parts(setup, presented_locks, meta_held, meta_room)
   }
 
   /// The last refusal the drive answered, described (its typed cause, or the errors a hook's or its owner's answer
@@ -1490,18 +2105,115 @@ impl Drive {
     self.answer(outcome, out)
   }
 
+  /// Net `(before, after)` metadata byte footprint for all distinct compact lock keys touched by
+  /// `entries`, charging a non-root `base_path` once when transitioning from empty to non-empty.
+  fn present_locks_delta(&self, entries: &[(&str, &str)]) -> (usize, usize) {
+    let mut final_tokens: BTreeMap<&str, &str> = BTreeMap::new();
+    for &(key, token) in entries {
+      final_tokens.insert(key, token);
+    }
+    let before_base =
+      base_path_lock_charge(&self.setup.base_path, !self.presented_locks.is_empty());
+    let after_base = base_path_lock_charge(
+      &self.setup.base_path,
+      !self.presented_locks.is_empty() || !final_tokens.is_empty(),
+    );
+    let before = final_tokens.keys().fold(before_base, |sum, key| {
+      let old = self
+        .presented_locks
+        .get(*key)
+        .map_or(0, |token| key.len().saturating_add(token.len()));
+      sum.saturating_add(old)
+    });
+    let after = final_tokens.iter().fold(after_base, |sum, (key, token)| {
+      sum.saturating_add(key.len()).saturating_add(token.len())
+    });
+    (before, after)
+  }
+
+  /// Atomically validates mutability, live [`Setup::rules`] write/delete authorization, and
+  /// `meta_room` byte budget for every `(path, token)` pair BEFORE inserting any token into
+  /// `presented_locks` (`A-947` Round-19 `R18-S1`, Round-23 `R22-S3`, Round-25 `R24-W3`).
+  ///
+  /// # Errors
+  /// [`DriveRefusal::NotMutable`] outside `Phase::Driving`, [`DriveRefusal::Room`] when net lock
+  /// growth exceeds `meta_room`, or the first path's authz/syntax refusal with zero tokens
+  /// recorded.
+  pub fn present_locks(&mut self, tokens: &[(String, String)]) -> Result<(), DriveRefusal> {
+    if !self.is_driving() {
+      return Err(DriveRefusal::NotMutable);
+    }
+    for (path, _) in tokens {
+      self.check_lock_path_authz(path, true)?;
+    }
+    let compact: Vec<(&str, &str)> = tokens
+      .iter()
+      .map(|(path, token)| {
+        (
+          compact_lock_key(&self.setup.base_path, path),
+          token.as_str(),
+        )
+      })
+      .collect();
+    let (before, after) = self.present_locks_delta(&compact);
+    self.adjust_meta_held(before, after)?;
+    for (key, token) in compact {
+      self
+        .presented_locks
+        .insert(key.to_owned(), token.to_owned());
+    }
+    Ok(())
+  }
+
+  /// Like [`Self::present_locks`], normalizing DAV paths inline via `Cow<str>` without a redundant
+  /// second `Vec<(String, String)>` clone (`A-947` Round-25 `S1`).
+  pub(crate) fn present_dav_locks(
+    &mut self,
+    tokens: &[(String, String)],
+  ) -> Result<(), DriveRefusal> {
+    if !self.is_driving() {
+      return Err(DriveRefusal::NotMutable);
+    }
+    let normalized: Vec<(std::borrow::Cow<'_, str>, &str)> = tokens
+      .iter()
+      .map(|(path, token)| (canonical_lock_path(path), token.as_str()))
+      .collect();
+    for (path, _) in &normalized {
+      self.check_lock_path_authz(path, true)?;
+    }
+    let compact: Vec<(&str, &str)> = normalized
+      .iter()
+      .map(|(path, token)| (compact_lock_key(&self.setup.base_path, path), *token))
+      .collect();
+    let (before, after) = self.present_locks_delta(&compact);
+    self.adjust_meta_held(before, after)?;
+    for (key, token) in compact {
+      self
+        .presented_locks
+        .insert(key.to_owned(), token.to_owned());
+    }
+    Ok(())
+  }
+
   /// Presents `token` for the repository path `path` while the drive runs (A-681: an HTTP client presents a lock's token
   /// with each request that changes the path, in its `If` header, and every token again in its MERGE's
-  /// `S:lock-token-list`), as ra_svn's `commit` presents its tokens at the start: a later call meeting the path's lock,
-  /// and the verdict, judge it with this token.
-  pub fn present_lock(&mut self, path: String, token: String) {
-    self.setup.locks.presented.insert(path, token);
+  /// `S:lock-token-list`), enforcing live [`Setup::rules`] write or delete authorization on `path` before recording
+  /// the token (`A-947` Round 15 `R14-B4`).
+  pub fn present_lock(&mut self, path: String, token: String) -> Result<(), DriveRefusal> {
+    self.present_locks(&[(path, token)])
   }
 
   /// Whether the commit keeps the locks it presented (`X-SVN-Options: keep-locks`, ra_svn's `keep-locks`), decided
   /// before `close-edit`.
-  pub fn keep_locks(&mut self, keep: bool) {
+  ///
+  /// # Errors
+  /// [`DriveRefusal::NotMutable`] when the drive has left `Phase::Driving`.
+  pub fn keep_locks(&mut self, keep: bool) -> Result<(), DriveRefusal> {
+    if !self.is_driving() {
+      return Err(DriveRefusal::NotMutable);
+    }
     self.setup.locks.keep = keep;
+    Ok(())
   }
 
   /// Takes one editor command a caller made itself (A-681: the HTTP site's commits, which arrive as requests, not as
@@ -1617,7 +2329,8 @@ impl Drive {
       texts: &self.texts,
       property_lists: &self.property_lists,
       base_path: &self.setup.base_path,
-      presented: &self.setup.locks.presented,
+      presented: &self.presented_locks,
+      keep_locks: self.setup.locks.keep,
     }
   }
 
@@ -1715,6 +2428,8 @@ impl Drive {
         format!("Commit rejected because mergeinfo on '{path}' is syntactically invalid")
       }
       DriveRefusal::Unwritable | DriveRefusal::Unreadable => "Access denied".to_owned(),
+      DriveRefusal::NotFile { path } => format!("'{path}' is not a file"),
+      DriveRefusal::NotDirectory { path } => format!("'{path}' is not a directory"),
       DriveRefusal::NoRoom { available } => {
         format!("No room for the commit: {available} bytes available")
       }
@@ -1725,6 +2440,12 @@ impl Drive {
       DriveRefusal::BaseUnavailable { identity } => {
         let named: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
         format!("The text {named} a delta is based on could not be read")
+      }
+      DriveRefusal::NotMutable => {
+        format!("Transaction '{}' is not mutable", self.setup.transaction)
+      }
+      DriveRefusal::OpenDelta { path } => {
+        format!("Cannot write to '{path}': representation is still being written")
       }
       other => default_message(other),
     }
@@ -1770,6 +2491,14 @@ impl Drive {
     world: &World<'_, G>,
     command: &EditCommand<'_>,
   ) -> Result<Outcome, Stop> {
+    if self.meta_held > self.meta_room && !matches!(*command, EditCommand::AbortEdit) {
+      return Err(
+        DriveRefusal::Room {
+          room: self.meta_room,
+        }
+        .into(),
+      );
+    }
     match *command {
       EditCommand::TargetRev { .. } => Ok(Outcome::Taken),
       EditCommand::OpenRoot { revision, root } => self.open_root(world.index, revision, root),
@@ -1900,12 +2629,12 @@ impl Drive {
     revision: Option<u64>,
     directory: &[u8],
   ) -> Result<Outcome, Stop> {
-    let parent = self.directory(directory)?.path.clone();
+    let _ = self.directory(directory)?;
     let full = self.full_path(path)?;
     let node = self.view(world.index, &full)?;
-    let recursive = node.is_some_and(|node| node.kind == NodeKind::Directory);
-    self.check_authz(&full, true, recursive)?;
-    self.check_authz(&parent, true, false)?;
+    let is_dir = node.is_some_and(|node| node.kind == NodeKind::Directory);
+    self.check_delete_authz(world.index, &full, is_dir)?;
+    self.check_parent_write(parent_of(&full))?;
     let Some(node) = node else {
       return Err(
         CommitRefusal::OutOfDate {
@@ -1929,8 +2658,7 @@ impl Drive {
     world: &World<'_, G>,
     added: Added<'_>,
   ) -> Result<Outcome, Stop> {
-    let parent = self.directory(added.parent)?;
-    let (copied, parent) = (parent.copied, parent.path.clone());
+    let copied = self.directory(added.parent)?.copied;
     if added.kind == NodeKind::File {
       self.tokens.insert(
         added.child.to_vec(),
@@ -1944,8 +2672,15 @@ impl Drive {
     validate_new_path(added.path)?;
     let full = self.full_path(added.path)?;
     let directory = added.kind == NodeKind::Directory;
-    self.check_authz(&full, true, directory && added.copied_from.is_some())?;
-    self.check_authz(&parent, true, false)?;
+    let recursive_write = directory
+      && added.copied_from.is_some()
+      && self
+        .setup
+        .rules
+        .as_ref()
+        .is_some_and(CommitRules::checks_parent);
+    self.check_authz(&full, CheckKind::Write, recursive_write)?;
+    self.check_parent_write(parent_of(&full))?;
     let present = self.view(world.index, &full)?;
     let copy_from = match added.copied_from {
       Some(source) => {
@@ -1987,16 +2722,17 @@ impl Drive {
     copied: bool,
     (source, kind): (CopiedFrom<'_>, NodeKind),
   ) -> Result<CopySource, Stop> {
-    if let Some(node) = present
-      && !copied
-    {
-      return Err(
-        CommitRefusal::OutOfDate {
-          path: full.to_owned(),
-          kind: Some(node.kind),
-        }
-        .into(),
-      );
+    if let Some(node) = present {
+      if !copied {
+        return Err(
+          CommitRefusal::OutOfDate {
+            path: full.to_owned(),
+            kind: Some(node.kind),
+          }
+          .into(),
+        );
+      }
+      self.check_delete_authz(world.index, full, node.kind == NodeKind::Directory)?;
     }
     let path = self.source_path(source.path)?;
     if source.revision > world.index.youngest() {
@@ -2007,8 +2743,11 @@ impl Drive {
         .into(),
       );
     }
-    self.check_authz(&path, false, kind == NodeKind::Directory)?;
-    if world.index.node(&path, source.revision)?.is_none() {
+    // Check non-recursive read before probing existence, then authorize directory subtrees using
+    // the indexed source kind before verifying kind parity so denied descendants always return
+    // uniform `220001 Access denied` without disclosing directory kind (`A-947` Round 15 `R14-B3`).
+    self.check_authz(&path, CheckKind::Read, false)?;
+    let Some(source_node) = world.index.node(&path, source.revision)? else {
       return Err(
         DriveRefusal::SourceNotFound {
           path,
@@ -2016,6 +2755,22 @@ impl Drive {
         }
         .into(),
       );
+    };
+    let source_kind = source_node.kind();
+    if source_kind == NodeKind::Directory {
+      self.check_copy_read_authz(world.index, &path, source.revision)?;
+    }
+    if source_kind != kind {
+      return Err(
+        match kind {
+          NodeKind::File => DriveRefusal::NotFile { path },
+          NodeKind::Directory => DriveRefusal::NotDirectory { path },
+        }
+        .into(),
+      );
+    }
+    if source_kind == NodeKind::Directory {
+      self.check_copy_write_authz(world.index, full, &path, source.revision)?;
     }
     self.check_lock(world.locks, full, true)?;
     Ok(CopySource {
@@ -2050,7 +2805,9 @@ impl Drive {
     Ok(joined(ROOT, &relative(inner)))
   }
 
-  /// `open-dir` (`commit.c` 532-560).
+  /// `open-dir` (`commit.c` 532-560): enforces [`CommitRules::may_read_any_beneath`] before
+  /// consulting the index so denied subtrees with no readable descendants never disclose
+  /// file-vs-directory kind or existence (`A-947` Round-18 `R17-W1`).
   fn open_dir<G: Green + ?Sized>(
     &mut self,
     world: &World<'_, G>,
@@ -2061,9 +2818,16 @@ impl Drive {
   ) -> Result<Outcome, Stop> {
     let copied = self.directory(parent)?.copied;
     let full = self.full_path(path)?;
-    if self.view(world.index, &full)?.is_none() {
-      let path = relative(&String::from_utf8_lossy(path));
-      return Err(DriveRefusal::NotPresent { path }.into());
+    self.check_read_any_beneath(&full)?;
+    match self.view(world.index, &full)? {
+      None => {
+        let path = relative(&String::from_utf8_lossy(path));
+        return Err(DriveRefusal::NotPresent { path }.into());
+      }
+      Some(node) if node.kind != NodeKind::Directory => {
+        return Err(DriveRefusal::NotDirectory { path: full }.into());
+      }
+      Some(_) => {}
     }
     let directory = Directory {
       path: full,
@@ -2077,6 +2841,72 @@ impl Drive {
     Ok(Outcome::Taken)
   }
 
+  /// Pre-mutation created revision of directory `path` in this transaction: reads through
+  /// `beneath_rows` even after child edits or prior `Modify` rows made `path` mutable, while
+  /// returning `Ok(None)` for a directory newly added/replaced in this transaction (`A-947`
+  /// Round-25 `R24-W1`).
+  fn directory_base_created(
+    &self,
+    index: &Index,
+    path: &str,
+  ) -> Result<Option<Revision>, DriveRefusal> {
+    match self.rows.get(path) {
+      Some(row) if row.action == Action::Delete => Err(DriveRefusal::NotFound {
+        path: path.to_owned(),
+      }),
+      Some(row) if matches!(row.action, Action::Add | Action::Replace) => {
+        if row.kind != NodeKind::Directory {
+          return Err(DriveRefusal::NotDirectory {
+            path: path.to_owned(),
+          });
+        }
+        Ok(None)
+      }
+      _ => {
+        let view = self
+          .beneath_rows(index, path)?
+          .ok_or_else(|| DriveRefusal::NotFound {
+            path: path.to_owned(),
+          })?;
+        if view.kind != NodeKind::Directory {
+          return Err(DriveRefusal::NotDirectory {
+            path: path.to_owned(),
+          });
+        }
+        Ok(view.created)
+      }
+    }
+  }
+
+  /// Validates `revision` against `index.youngest()` / `self.base` (`E160006`) and the directory's
+  /// pre-mutation created revision (`E160028`, `A-947` Round-25 `R24-W1`).
+  fn verify_directory_revision(
+    &self,
+    index: &Index,
+    full: &str,
+    revision: Revision,
+  ) -> Result<(), DriveRefusal> {
+    if revision > index.youngest() {
+      return Err(CommitRefusal::RevisionPastBase { revision }.into());
+    }
+    let created = self.directory_base_created(index, full)?;
+    check_out_of_date(full, NodeKind::Directory, revision, created, self.base)?;
+    Ok(())
+  }
+
+  /// Checks write authorization and base-revision freshness for a DAV directory property operation
+  /// at editor-relative `path` (`A-947` Round-25 `R24-W1`).
+  pub(crate) fn check_directory_base(
+    &self,
+    index: &Index,
+    path: &str,
+    revision: Revision,
+  ) -> Result<(), DriveRefusal> {
+    let full = self.full_path(path.as_bytes())?;
+    self.check_authz(&full, CheckKind::Write, false)?;
+    self.verify_directory_revision(index, &full, revision)
+  }
+
   /// `change-dir-prop` (`commit.c` 700-732; `tree.c` `fs_change_node_prop`): the out-of-date test at the first change,
   /// then the locks at or beneath.
   fn change_dir_prop<G: Green + ?Sized>(
@@ -2088,19 +2918,9 @@ impl Drive {
   ) -> Result<Outcome, Stop> {
     let directory = self.directory(token)?.clone();
     if !directory.checked {
-      self.check_authz(&directory.path, true, false)?;
+      self.check_authz(&directory.path, CheckKind::Write, false)?;
       if let Some(base) = directory.base {
-        let node = self.view(world.index, &directory.path)?;
-        let node = node.ok_or_else(|| DriveRefusal::NotFound {
-          path: directory.path.clone(),
-        })?;
-        check_out_of_date(
-          &directory.path,
-          NodeKind::Directory,
-          base,
-          node.created,
-          self.base,
-        )?;
+        self.verify_directory_revision(world.index, &directory.path, base)?;
       }
       if let Some(Baton::Directory(directory)) = self.tokens.get_mut(token) {
         directory.checked = true;
@@ -2135,10 +2955,13 @@ impl Drive {
       }),
     );
     let full = self.full_path(path)?;
-    self.check_authz(&full, false, false)?;
+    self.check_authz(&full, CheckKind::Read, false)?;
     let Some(node) = self.view(world.index, &full)? else {
       return Err(DriveRefusal::NotFound { path: full }.into());
     };
+    if node.kind != NodeKind::File {
+      return Err(DriveRefusal::NotFile { path: full }.into());
+    }
     if let Some(revision) = revision {
       check_out_of_date(&full, NodeKind::File, revision, node.created, self.base)?;
     }
@@ -2162,7 +2985,11 @@ impl Drive {
     base_checksum: Option<&[u8]>,
   ) -> Result<Outcome, Stop> {
     let path = match self.file(token)? {
-      File { delta: Some(_), .. } => return Err(Stop::Close),
+      File {
+        delta: Some(_),
+        path,
+        ..
+      } => return Err(DriveRefusal::OpenDelta { path: path.clone() }.into()),
       File { path, .. } => path.clone(),
     };
     self.check_written(token, &path)?;
@@ -2211,7 +3038,7 @@ impl Drive {
     chunk: &[u8],
     may_wait: bool,
   ) -> Result<Outcome, Stop> {
-    let held = self.held;
+    let held = self.text_held;
     let room = self.setup.room;
     if held.saturating_add(chunk.len()) > room {
       return Err(DriveRefusal::Room { room }.into());
@@ -2256,7 +3083,7 @@ impl Drive {
     if held > room {
       return Err(DriveRefusal::Room { room }.into());
     }
-    self.held = held;
+    self.text_held = held;
     Ok(Outcome::Taken)
   }
 
@@ -2286,20 +3113,30 @@ impl Drive {
       sha1,
       size: delta.size,
     };
-    self.held = self.held.saturating_sub(delta.pending.len());
+    self.text_held = self.text_held.saturating_sub(delta.pending.len());
     self.texts.insert(identity);
     self.record(&path, NodeKind::File, |row| row.text = Some(text));
     Ok(Outcome::Taken)
   }
 
-  /// `close-file` (`commit.c` 672-697): the resulting text's MD5 against the client's.
+  /// `close-file` (`commit.c` 672-697): refuses unclosed text deltas (`SVN_ERR_FS_REP_BEING_WRITTEN`,
+  /// `A-947` Round 19 `R18-W1`), then checks the resulting text's MD5 against the client's.
   fn close_file<G: Green + ?Sized>(
     &mut self,
     world: &World<'_, G>,
     token: &[u8],
     text_checksum: Option<&[u8]>,
   ) -> Result<Outcome, Stop> {
-    let path = self.file(token)?.path.clone();
+    let file = self.file(token)?;
+    if file.delta.is_some() {
+      return Err(
+        DriveRefusal::OpenDelta {
+          path: file.path.clone(),
+        }
+        .into(),
+      );
+    }
+    let path = file.path.clone();
     if let Some(checksum) = text_checksum {
       let node = self
         .view(world.index, &path)?
@@ -2325,12 +3162,33 @@ impl Drive {
     Ok(Outcome::Taken)
   }
 
-  /// `close-edit` (`commit.c` 798-882): with no transaction refused (811-813), else pre-commit first
-  /// ([`Due::PreCommit`]), as `svn_repos_fs_commit_txn` runs it before FSFS's merge; the verdict follows once the hook
-  /// passed ([`Drive::resume`]).
+  /// Least repository path of any open file baton that still has an unfinished text delta
+  /// (`apply-textdelta` without `textdelta-end`).
+  fn open_delta_path(&self) -> Option<String> {
+    self
+      .tokens
+      .values()
+      .filter_map(|baton| match baton {
+        Baton::File(file) if file.delta.is_some() => Some(file.path.as_str()),
+        _ => None,
+      })
+      .min()
+      .map(str::to_owned)
+  }
+
+  /// `close-edit` (`commit.c` 798-882): with no transaction refused (811-813), with any unclosed
+  /// text delta refused `SVN_ERR_FS_REP_BEING_WRITTEN` (`A-947` Round 19 `R18-W1`), else
+  /// pre-commit first ([`Due::PreCommit`]), as `svn_repos_fs_commit_txn` runs it before FSFS's
+  /// merge; the verdict follows once the hook passed ([`Drive::resume`]).
   fn close_edit(&mut self) -> Result<Outcome, Stop> {
     if !self.opened {
       return Err(DriveRefusal::NoTransaction.into());
+    }
+    if let Some(path) = self.open_delta_path() {
+      return Err(DriveRefusal::OpenDelta { path }.into());
+    }
+    for (name, value) in &self.setup.revision_properties {
+      validate_prop(name, Some(value.as_slice()))?;
     }
     Ok(Outcome::Hook(Due::PreCommit {
       transaction: self.setup.transaction.clone(),
@@ -2341,18 +3199,29 @@ impl Drive {
   /// the lock table's check), and the accepted work without the ephemeral `svn:txn-` properties, which
   /// `svn_repos_fs_commit_txn` drops after pre-commit and before it commits (`fs-wrap.c` 72-89).
   fn judge<G: Green + ?Sized>(&mut self, world: &World<'_, G>) -> Result<Outcome, Stop> {
+    for (name, value) in &self.setup.revision_properties {
+      validate_prop(name, Some(value.as_slice()))?;
+    }
+    let keep_locks = self.setup.locks.keep;
+    let mut full = String::new();
+    for key in self.presented_locks.keys() {
+      full_lock_path_into(&self.setup.base_path, key, &mut full);
+      let allow_delete = keep_locks || path_deleted_or_replaced(&full, self.rows.values());
+      self.check_lock_path_authz(&full, allow_delete)?;
+    }
+    self.check_pending_rows_authz(world.index)?;
     let record = RevisionRecord {
       transaction: self.setup.transaction.clone(),
       changes: self.rows.values().cloned().collect(),
     };
-    let commit = &self.setup.locks;
+    let commit = self.locks_for_table(world.locks);
     let now = self.setup.now;
     let lock_entries = verdict(world.index, self.base, &record, |changes| {
       world.locks.verdict(
         changes
           .iter()
           .map(|change| (change.path.as_str(), change.action)),
-        commit,
+        &commit,
         now,
       )
     })?;
@@ -2365,8 +3234,35 @@ impl Drive {
       revision_properties,
       texts: std::mem::take(&mut self.texts),
       property_lists: std::mem::take(&mut self.property_lists),
-      locks: self.setup.locks.clone(),
+      locks: commit,
     })))
+  }
+
+  /// Materializes a [`CommitLocks`] for `locks.verdict` and [`Work::locks`] containing only
+  /// presented entries relevant to locks currently held in `locks`, avoiding `base_path × N`
+  /// expansion for unlocked/bogus paths (`A-947` Round-25 `R24-W3`).
+  fn locks_for_table(&self, locks: &LockTable) -> CommitLocks {
+    let mut lock_paths = std::collections::BTreeSet::new();
+    let mut lock_tokens = std::collections::BTreeSet::new();
+    for lock in locks.locks() {
+      lock_paths.insert(lock.path.as_str());
+      lock_tokens.insert(lock.token.as_str());
+    }
+    let mut presented = BTreeMap::new();
+    if !lock_paths.is_empty() {
+      let mut full = String::new();
+      for (key, token) in &self.presented_locks {
+        full_lock_path_into(&self.setup.base_path, key, &mut full);
+        if lock_paths.contains(full.as_str()) || lock_tokens.contains(token.as_str()) {
+          presented.insert(full.clone(), token.clone());
+        }
+      }
+    }
+    CommitLocks {
+      user: self.setup.locks.user.clone(),
+      presented,
+      keep: self.setup.locks.keep,
+    }
   }
 
   /// A property set or deleted on the node at `path`, its locks met first (`tree.c` `fs_change_node_prop`).
@@ -2420,7 +3316,9 @@ impl Drive {
     Ok(list)
   }
 
-  /// A new property list named by the green and kept, within the room.
+  /// A new property list named by the green and kept within `self.setup.room`, charging
+  /// `self.text_held` only when `identity` is not already held in `self.property_lists` (`A-947`
+  /// Round-25 `R24-W3`).
   fn held_list<G: Green + ?Sized>(
     &mut self,
     green: &G,
@@ -2431,16 +3329,22 @@ impl Drive {
     }
     let identity = green.name_properties(&list);
     let has_mergeinfo = list.iter().any(|(name, _)| name.as_slice() == MERGEINFO);
+    if self.property_lists.contains_key(&identity) {
+      return Ok(PropertyList::Held {
+        identity,
+        has_mergeinfo,
+      });
+    }
     let bytes = list.iter().fold(0_usize, |sum, (name, value)| {
       sum.saturating_add(name.len()).saturating_add(value.len())
     });
-    let held = self.held.saturating_add(bytes);
+    let held = self.text_held.saturating_add(bytes);
     if held > self.setup.room {
       return Err(DriveRefusal::Room {
         room: self.setup.room,
       });
     }
-    self.held = held;
+    self.text_held = held;
     self.property_lists.insert(identity, list);
     Ok(PropertyList::Held {
       identity,
@@ -2517,23 +3421,376 @@ impl Drive {
     set(row);
   }
 
-  /// `check_authz` (`commit.c` 243-262) by A-606's rules: read, or write, at `path`, and beneath it when `recursive`.
-  fn check_authz(&self, path: &str, write: bool, recursive: bool) -> Result<(), DriveRefusal> {
+  /// Replaces the drive's compiled commit authorization rules with a fresh live snapshot.
+  pub fn set_rules(&mut self, rules: Option<CommitRules>) {
+    self.setup.rules = rules;
+  }
+
+  /// Checks read authorization at `path` (recursively when `recursive`) against [`Setup::rules`],
+  /// used by `DavCommit::copy` before inspecting a copy source node in the index.
+  pub(crate) fn check_read(&self, path: &str, recursive: bool) -> Result<(), DriveRefusal> {
+    self.check_authz(path, CheckKind::Read, recursive)
+  }
+
+  /// Checks write access on `parent` when [`CommitRules::checks_parent`] applies (stock `authz`).
+  fn check_parent_write(&self, parent: &str) -> Result<(), DriveRefusal> {
+    if self
+      .setup
+      .rules
+      .as_ref()
+      .is_some_and(CommitRules::checks_parent)
+    {
+      self.check_authz(parent, CheckKind::Write, false)?;
+    }
+    Ok(())
+  }
+
+  /// Checks delete authorization on `path` (and its existing subtree when `is_dir`). Under stock
+  /// `authz` ([`CommitRules::Unified`]), uses `may_delete(path, is_dir)`. Under
+  /// [`CommitRules::Policy`], checks `path` itself, takes the O(depth) `may_delete(path, true)`
+  /// fast-path when it allows, and otherwise iteratively walks the actual existing subtree under
+  /// `path` (backing revision/copied tree plus live non-delete transaction rows) (`A-947` Round 14
+  /// `R13-B2`).
+  fn check_delete_authz(
+    &self,
+    index: &Index,
+    path: &str,
+    is_dir: bool,
+  ) -> Result<(), DriveRefusal> {
+    let Some(rules) = self.setup.rules.as_ref() else {
+      return Ok(());
+    };
+    if !is_dir || matches!(rules, CommitRules::Unified(_)) {
+      return self.check_authz(path, CheckKind::Delete, is_dir);
+    }
+    self.check_authz(path, CheckKind::Delete, false)?;
+    if self.check_authz(path, CheckKind::Delete, true).is_ok() {
+      return Ok(());
+    }
+    if let Some((src_root, rev)) = self.backing_tree(path) {
+      self.check_subtree_authz(index, &src_root, rev, path, CheckKind::Delete, true)?;
+    }
+    self.check_live_rows_delete(index, path)
+  }
+
+  /// Checks authorization for a presented lock token at `path` against live [`Setup::rules`]:
+  /// `may_delete` is accepted only when `allow_delete` holds (at edit-start presentation before
+  /// deletions arrive, when `keep_locks` preserves locks, or when the commit deletes or replaces
+  /// `path`); otherwise releasing an untouched path's lock requires `may_write` (`A-947` Round 15
+  /// `R14-B4`, Round 17 `R16-B2`).
+  fn check_lock_path_authz(&self, path: &str, allow_delete: bool) -> Result<(), DriveRefusal> {
     let Some(rules) = self.setup.rules.as_ref() else {
       return Ok(());
     };
     let at = RepositoryPath::new(path.as_bytes()).map_err(|_| DriveRefusal::PathSyntax {
       path: path.to_owned(),
     })?;
-    let granted = if recursive {
-      rules.access_beneath(at)
+    if rules.may_write(at, false) || (allow_delete && rules.may_delete(at, false)) {
+      Ok(())
     } else {
-      rules.access(at)
+      Err(DriveRefusal::Unwritable)
+    }
+  }
+
+  /// Checks read authorization across a directory copy source `(src, rev)`: takes the O(depth)
+  /// `may_read(src, true)` fast-path when it allows, denies under stock `authz`
+  /// ([`CommitRules::Unified`]), and walks the actual existing source subtree via `Index::listing`
+  /// under [`CommitRules::Policy`] (`A-947` Round 15 `R14-B3`).
+  fn check_copy_read_authz(
+    &self,
+    index: &Index,
+    src: &str,
+    rev: Revision,
+  ) -> Result<(), DriveRefusal> {
+    let Some(rules) = self.setup.rules.as_ref() else {
+      return Ok(());
     };
-    match (write, granted) {
-      (true, Access::Write) | (false, Access::Read | Access::Write) => Ok(()),
-      (true, _) => Err(DriveRefusal::Unwritable),
-      (false, _) => Err(DriveRefusal::Unreadable),
+    if self.check_authz(src, CheckKind::Read, true).is_ok() {
+      return Ok(());
+    }
+    if matches!(rules, CommitRules::Unified(_)) {
+      return Err(DriveRefusal::Unreadable);
+    }
+    self.check_subtree_authz(index, src, rev, src, CheckKind::Read, false)
+  }
+
+  /// Checks destination write authorization for a directory copy from `(src, rev)` onto `dst`
+  /// under [`CommitRules::Policy`]: takes the O(depth) `may_write(dst, true)` fast-path when it
+  /// allows, and otherwise iteratively walks the actual existing source subtree mapped beneath
+  /// `dst` (`A-947` Round 14 `R13-B2`).
+  fn check_copy_write_authz(
+    &self,
+    index: &Index,
+    dst: &str,
+    src: &str,
+    rev: Revision,
+  ) -> Result<(), DriveRefusal> {
+    if !matches!(self.setup.rules, Some(CommitRules::Policy { .. })) {
+      return Ok(());
+    }
+    if self.check_authz(dst, CheckKind::Write, true).is_ok() {
+      return Ok(());
+    }
+    self.check_subtree_authz(index, src, rev, dst, CheckKind::Write, false)
+  }
+
+  /// Re-authorizes every pending row in `self.rows` (writes, deletes, replaces, copy-from sources,
+  /// and deleted/replaced directory subtrees) against live [`Setup::rules`] before `Drive::judge`
+  /// runs FSFS conflict or lock checks (`A-947` Round 21 `R20-W2`).
+  fn check_pending_rows_authz(&self, index: &Index) -> Result<(), DriveRefusal> {
+    let Some(rules) = self.setup.rules.as_ref() else {
+      return Ok(());
+    };
+    for (path, row) in &self.rows {
+      self.check_row_authz(index, path, row, rules)?;
+    }
+    Ok(())
+  }
+
+  /// Checks live commit authorization for one accumulated row in `self.rows` (`R20-W2`).
+  fn check_row_authz(
+    &self,
+    index: &Index,
+    path: &str,
+    row: &ChangedPath,
+    rules: &CommitRules,
+  ) -> Result<(), DriveRefusal> {
+    match row.action {
+      Action::Delete => {
+        self.check_row_delete_authz(index, path, row.kind == NodeKind::Directory, rules)?;
+        self.check_parent_write(parent_of(path))
+      }
+      Action::Modify => self.check_authz(path, CheckKind::Write, false),
+      Action::Add | Action::Replace => self.check_row_add_or_replace(index, path, row, rules),
+    }
+  }
+
+  /// Checks live delete/write/copy authorization for an `Add` or `Replace` row in `self.rows`.
+  fn check_row_add_or_replace(
+    &self,
+    index: &Index,
+    path: &str,
+    row: &ChangedPath,
+    rules: &CommitRules,
+  ) -> Result<(), DriveRefusal> {
+    if row.action == Action::Replace {
+      let old_is_dir = self.replaced_is_dir(index, path);
+      self.check_row_delete_authz(index, path, old_is_dir, rules)?;
+    }
+    let recursive_write =
+      row.kind == NodeKind::Directory && row.copy_from.is_some() && rules.checks_parent();
+    self.check_authz(path, CheckKind::Write, recursive_write)?;
+    self.check_parent_write(parent_of(path))?;
+    if let Some(source) = &row.copy_from {
+      self.check_authz(&source.path, CheckKind::Read, false)?;
+      if row.kind == NodeKind::Directory {
+        self.check_copy_read_authz(index, &source.path, source.revision)?;
+        self.check_copy_write_authz(index, path, &source.path, source.revision)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Whether the old node replaced at `path` was a directory.
+  fn replaced_is_dir(&self, index: &Index, path: &str) -> bool {
+    if let Some(kind) = self.replaced.get(path) {
+      return *kind == NodeKind::Directory;
+    }
+    self
+      .backing_tree_above(path)
+      .and_then(|(src, rev)| index.node(&src, rev).ok().flatten())
+      .is_some_and(|node| node.kind() == NodeKind::Directory)
+  }
+
+  /// Checks delete authorization for an already-recorded `Delete` or `Replace` row, walking the
+  /// replaced/deleted directory's pre-row backing tree (`backing_tree_above`) under
+  /// [`CommitRules::Policy`].
+  fn check_row_delete_authz(
+    &self,
+    index: &Index,
+    path: &str,
+    is_dir: bool,
+    rules: &CommitRules,
+  ) -> Result<(), DriveRefusal> {
+    if !is_dir || matches!(rules, CommitRules::Unified(_)) {
+      return self.check_authz(path, CheckKind::Delete, is_dir);
+    }
+    self.check_authz(path, CheckKind::Delete, false)?;
+    if self.check_authz(path, CheckKind::Delete, true).is_ok() {
+      return Ok(());
+    }
+    if let Some((src_root, rev)) = self.backing_tree_above(path) {
+      self.check_subtree_authz(index, &src_root, rev, path, CheckKind::Delete, false)?;
+    }
+    Ok(())
+  }
+
+  /// Resolves the index tree `(src_root, rev)` backing `path` before any row at `path` itself
+  /// (walking strict ancestors in `self.rows`, falling back to `self.base`).
+  fn backing_tree_above(&self, path: &str) -> Option<(String, Revision)> {
+    if path == ROOT {
+      return Some((ROOT.to_owned(), self.base));
+    }
+    self.backing_tree_from(path, parent_of(path))
+  }
+
+  /// Resolves the index tree `(src_root, rev)` backing `path` in the current transaction view
+  /// (checking `path` itself and each strict ancestor in `self.rows`, falling back to `self.base`).
+  /// Only descends into a strict ancestor's `copy_from` when that row is a directory (`A-947`
+  /// Round 15 `R14-B3`).
+  fn backing_tree(&self, path: &str) -> Option<(String, Revision)> {
+    self.backing_tree_from(path, path)
+  }
+
+  /// Walks `self.rows` upward from `start` to resolve the backing `(src_root, rev)` of `path`.
+  fn backing_tree_from(&self, path: &str, mut ancestor: &str) -> Option<(String, Revision)> {
+    loop {
+      if let Some(row) = self.rows.get(ancestor) {
+        match (row.action, &row.copy_from) {
+          (Action::Delete, _) | (Action::Add | Action::Replace, None) => return None,
+          (Action::Add | Action::Replace, Some(source)) => {
+            if ancestor != path && row.kind != NodeKind::Directory {
+              return None;
+            }
+            let rest = path.get(ancestor.len()..).unwrap_or_default();
+            let inside = joined(&source.path, rest.trim_start_matches(SEPARATOR));
+            return Some((inside, source.revision));
+          }
+          (Action::Modify, _) => {}
+        }
+      }
+      if ancestor == ROOT {
+        break;
+      }
+      ancestor = match ancestor.rfind(SEPARATOR) {
+        Some(0) | None => ROOT,
+        Some(end) => ancestor.get(..end).unwrap_or(ROOT),
+      };
+    }
+    Some((path.to_owned(), self.base))
+  }
+
+  /// Iteratively walks every existing descendant of `(src_root, rev)` mapped beneath `dst_root`
+  /// using an explicit stack, checking `kind` (non-recursive) on each existing descendant. When
+  /// `skip_txn_overrides` is true, descendants deleted or replaced in `self.rows` are skipped.
+  fn check_subtree_authz(
+    &self,
+    index: &Index,
+    src_root: &str,
+    rev: Revision,
+    dst_root: &str,
+    kind: CheckKind,
+    skip_txn_overrides: bool,
+  ) -> Result<(), DriveRefusal> {
+    let mut stack = vec![(src_root.to_owned(), dst_root.to_owned())];
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+      let Some(entries) = index.listing(&src_dir, rev)? else {
+        continue;
+      };
+      self.visit_subtree_entries(
+        index,
+        (&src_dir, &dst_dir),
+        entries,
+        (&mut stack, kind, skip_txn_overrides),
+      )?;
+    }
+    Ok(())
+  }
+
+  /// Checks one directory listing's immediate children for [`Self::check_subtree_authz`] and
+  /// pushes subdirectories onto `stack`.
+  fn visit_subtree_entries(
+    &self,
+    index: &Index,
+    (src_dir, dst_dir): (&str, &str),
+    entries: Vec<(String, NodeRevisionId)>,
+    (stack, kind, skip_txn_overrides): (&mut Vec<(String, String)>, CheckKind, bool),
+  ) -> Result<(), DriveRefusal> {
+    for (name, node_id) in entries {
+      let src_child = joined(src_dir, &name);
+      let dst_child = joined(dst_dir, &name);
+      if skip_txn_overrides
+        && self
+          .rows
+          .get(&dst_child)
+          .is_some_and(|row| matches!(row.action, Action::Delete | Action::Add | Action::Replace))
+      {
+        continue;
+      }
+      self.check_authz(&dst_child, kind, false)?;
+      if index.node_revision(node_id)?.kind() == NodeKind::Directory {
+        stack.push((src_child, dst_child));
+      }
+    }
+    Ok(())
+  }
+
+  /// Checks delete authorization on any live non-delete rows strictly beneath `path` in
+  /// `self.rows` (and on any directory copy sources those rows introduce).
+  fn check_live_rows_delete(&self, index: &Index, path: &str) -> Result<(), DriveRefusal> {
+    let prefix = if path == ROOT {
+      ROOT.to_owned()
+    } else {
+      format!("{path}{SEPARATOR}")
+    };
+    for (row_path, row) in self.rows.range(prefix.clone()..) {
+      if !row_path.starts_with(&prefix) {
+        break;
+      }
+      if row_path == path || row.action == Action::Delete {
+        continue;
+      }
+      self.check_authz(row_path, CheckKind::Delete, false)?;
+      if let Some(source) = &row.copy_from
+        && row.kind == NodeKind::Directory
+      {
+        self.check_subtree_authz(
+          index,
+          &source.path,
+          source.revision,
+          row_path,
+          CheckKind::Delete,
+          true,
+        )?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Checks whether the principal may read `path` or any descendant beneath it before `open-dir`
+  /// probes the index (`A-947` Round-18 `R17-W1`).
+  fn check_read_any_beneath(&self, path: &str) -> Result<(), DriveRefusal> {
+    let Some(rules) = self.setup.rules.as_ref() else {
+      return Ok(());
+    };
+    let at = RepositoryPath::new(path.as_bytes()).map_err(|_| DriveRefusal::PathSyntax {
+      path: path.to_owned(),
+    })?;
+    if rules.may_read_any_beneath(at) {
+      Ok(())
+    } else {
+      Err(DriveRefusal::Unreadable)
+    }
+  }
+
+  /// `check_authz` (`commit.c` 243-262) by A-606's rules or live Slates `SvnPolicy`: read, write,
+  /// or delete at `path`, and beneath it when `recursive`.
+  fn check_authz(&self, path: &str, kind: CheckKind, recursive: bool) -> Result<(), DriveRefusal> {
+    let Some(rules) = self.setup.rules.as_ref() else {
+      return Ok(());
+    };
+    let at = RepositoryPath::new(path.as_bytes()).map_err(|_| DriveRefusal::PathSyntax {
+      path: path.to_owned(),
+    })?;
+    let allowed = match kind {
+      CheckKind::Read => rules.may_read(at, recursive),
+      CheckKind::Write => rules.may_write(at, recursive),
+      CheckKind::Delete => rules.may_delete(at, recursive),
+    };
+    match (kind, allowed) {
+      (_, true) => Ok(()),
+      (CheckKind::Read, false) => Err(DriveRefusal::Unreadable),
+      (CheckKind::Write | CheckKind::Delete, false) => Err(DriveRefusal::Unwritable),
     }
   }
 
@@ -2545,26 +3802,72 @@ impl Drive {
     ) {
       return Ok(());
     }
-    self.check_authz(path, true, false)?;
+    self.check_authz(path, CheckKind::Write, false)?;
     if let Some(Baton::File(file)) = self.tokens.get_mut(token) {
       file.checked = true;
     }
     Ok(())
   }
 
-  /// A path's locks met as FSFS meets them at a call (`svn_fs_fs__allow_locked_operation`): at or beneath it when
-  /// `recursive`, its own otherwise.
+  /// Whether `token` was presented by this commit, probing the O(log N) compact key for `path`
+  /// first before checking cross-path presented tokens (`lock.c` `verify_lock`).
+  fn has_presented_token(&self, path: &str, token: &str) -> bool {
+    let key = compact_lock_key(&self.setup.base_path, path);
+    self
+      .presented_locks
+      .get(key)
+      .is_some_and(|held| held.as_str() == token)
+      || self
+        .presented_locks
+        .values()
+        .any(|held| held.as_str() == token)
+  }
+
+  /// A path's locks met as FSFS meets them at a call (`svn_fs_fs__allow_locked_operation`): at or
+  /// beneath it when `recursive`, its own otherwise, checked directly against `presented_locks`
+  /// without cloning `CommitLocks` per operation (`A-947` Round-25 `R24-W3`).
   fn check_lock(&self, locks: &LockTable, path: &str, recursive: bool) -> Result<(), DriveRefusal> {
-    let action = if recursive {
-      Action::Delete
+    let mut met: Vec<&crate::lock::Lock> = if recursive {
+      locks.get_locks(path, crate::lock::Depth::Infinity, self.setup.now)
     } else {
-      Action::Modify
+      locks.get_lock(path, self.setup.now).into_iter().collect()
     };
-    let commit = CommitLocks {
-      keep: true,
-      ..self.setup.locks.clone()
-    };
-    locks.verdict([(path, action)], &commit, self.setup.now)?;
+    if met.len() > 1 {
+      met.sort_by(|first, second| {
+        first
+          .path
+          .split(SEPARATOR)
+          .cmp(second.path.split(SEPARATOR))
+      });
+    }
+    let user = self.setup.locks.user.as_deref();
+    for lock in met {
+      let Some(user) = user else {
+        return Err(
+          CommitRefusal::Locked(LockRefusal::NoUser {
+            path: Some(lock.path.clone()),
+          })
+          .into(),
+        );
+      };
+      if user != lock.owner {
+        return Err(
+          CommitRefusal::Locked(LockRefusal::OwnerMismatch {
+            path: lock.path.clone(),
+            owner: lock.owner.clone(),
+          })
+          .into(),
+        );
+      }
+      if !self.has_presented_token(&lock.path, lock.token.as_str()) {
+        return Err(
+          CommitRefusal::Locked(LockRefusal::TokenNotPresented {
+            path: lock.path.clone(),
+          })
+          .into(),
+        );
+      }
+    }
     Ok(())
   }
 
@@ -2612,6 +3915,9 @@ impl Drive {
         match (row.action, &row.copy_from) {
           (Action::Delete, _) | (Action::Add | Action::Replace, None) => return Ok(None),
           (Action::Add | Action::Replace, Some(source)) => {
+            if row.kind != NodeKind::Directory {
+              return Ok(None);
+            }
             let rest = path.get(ancestor.len()..).unwrap_or_default();
             let inside = joined(&source.path, rest.trim_start_matches(SEPARATOR));
             return Ok(

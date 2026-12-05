@@ -208,6 +208,10 @@ fn read_commit(reader: &mut Reader<'_>) -> Result<ObjectKey, DocDecodeError> {
 pub(crate) struct Composition {
   pub(crate) paths: std::collections::BTreeSet<String>,
   pub(crate) survivors: std::collections::BTreeSet<String>,
+  /// Base special paths that were unlinked and later recreated via `Mknod`, with their final
+  /// `SpecialNode`, so inode-separating base hard links can emit `Unlink + Mknod` instead of
+  /// updating the old inode in place (`A-947` Round-35 `R34-M1`).
+  pub(crate) recreated: std::collections::BTreeMap<String, SpecialNode>,
   changes: std::collections::BTreeMap<String, Option<SpecialNode>>,
 }
 
@@ -218,7 +222,10 @@ fn replayed(
     &std::collections::BTreeSet<String>,
     &std::collections::BTreeSet<&str>,
   ),
-  present: &mut std::collections::BTreeMap<String, SpecialNode>,
+  (present, unlinked): (
+    &mut std::collections::BTreeMap<String, SpecialNode>,
+    &mut std::collections::BTreeSet<String>,
+  ),
 ) -> Result<(), crate::increment::DeriveError> {
   use crate::increment::{DeriveError, VolumeOp};
   match op {
@@ -236,10 +243,84 @@ fn replayed(
       if present.remove(path).is_none() {
         return Err(DeriveError::UnlinkMissing(path.clone()));
       }
+      unlinked.insert(path.clone());
     }
     _ => {}
   }
   Ok(())
+}
+
+/// Collects base special paths that were unlinked and later recreated via `Mknod`.
+async fn collect_recreated(
+  unlinked: std::collections::BTreeSet<String>,
+  initial: &std::collections::BTreeMap<String, SpecialNode>,
+  present: &std::collections::BTreeMap<String, SpecialNode>,
+  pace: &crate::pace::Ticks,
+) -> std::collections::BTreeMap<String, SpecialNode> {
+  let mut recreated = std::collections::BTreeMap::new();
+  for path in unlinked {
+    pace.tick().await;
+    if initial.contains_key(&path)
+      && let Some(&node) = present.get(&path)
+    {
+      recreated.insert(path, node);
+    }
+  }
+  recreated
+}
+
+/// First free byte offset in `doc`'s post-state after content and xattr ops.
+async fn post_state_end(doc: &crate::ops_doc::OpsDoc, pace: &crate::pace::Ticks) -> u64 {
+  use crate::ops_doc::OpKind;
+  let mut offset = 0u64;
+  for op in &doc.ops {
+    pace.tick().await;
+    if matches!(
+      op.kind,
+      OpKind::Overwrite | OpKind::Insert | OpKind::Extend | OpKind::SetXattr
+    ) {
+      offset = offset.max(op.src.saturating_add(op.len));
+    }
+  }
+  offset
+}
+
+/// Appends `Unlink` and/or `Mknod` ops for one composed special change, advancing `offset`.
+fn push_special_ops(
+  doc: &mut crate::ops_doc::OpsDoc,
+  path: &str,
+  node: Option<SpecialNode>,
+  split: bool,
+  offset: &mut u64,
+) {
+  use crate::ops_doc::{Op, OpKind};
+  let path_idx = doc.paths.intern(path);
+  if split {
+    doc.ops.push(Op {
+      kind: OpKind::Unlink,
+      flags: 0,
+      path: path_idx,
+      at: 0,
+      len: 0,
+      src: u64::MAX,
+    });
+  }
+  let (kind, len, src) = if let Some(node) = node {
+    let start = *offset;
+    let len = u64::try_from(node.encoded_len()).unwrap_or(u64::MAX);
+    *offset = offset.saturating_add(len);
+    (OpKind::Mknod, len, start)
+  } else {
+    (OpKind::Unlink, 0, u64::MAX)
+  };
+  doc.ops.push(Op {
+    kind,
+    flags: 0,
+    path: path_idx,
+    at: 0,
+    len,
+    src,
+  });
 }
 
 impl Composition {
@@ -253,18 +334,20 @@ impl Composition {
     ),
     pace: &crate::pace::Ticks,
   ) -> Result<Self, crate::increment::DeriveError> {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     let (initial, mut present, paths) = Self::named(base, journal, pace).await;
+    let mut unlinked = BTreeSet::new();
     for op in journal {
       pace.tick().await;
-      replayed(op, (&paths, link_targets), &mut present)?;
+      replayed(op, (&paths, link_targets), (&mut present, &mut unlinked))?;
     }
     let mut survivors = BTreeSet::new();
     for path in present.keys() {
       pace.tick().await;
       survivors.insert(path.clone());
     }
-    let mut changes = std::collections::BTreeMap::new();
+    let recreated = collect_recreated(unlinked, &initial, &present, pace).await;
+    let mut changes = BTreeMap::new();
     for path in &paths {
       pace.tick().await;
       let value = present.get(path).copied();
@@ -275,6 +358,7 @@ impl Composition {
     Ok(Self {
       paths,
       survivors,
+      recreated,
       changes,
     })
   }
@@ -315,37 +399,27 @@ impl Composition {
 
   /// Append metadata after file/xattr bytes. It is an explicitly typed payload, not a content
   /// operation. Canonicalization also remaps the existing link and xattr path references.
-  pub(crate) async fn emit(self, doc: &mut crate::ops_doc::OpsDoc, pace: &crate::pace::Ticks) {
-    use crate::ops_doc::{Op, OpKind};
-    let mut offset = 0u64;
-    for op in &doc.ops {
+  ///
+  /// Any recreated base special in `recreate_split` (whose old base inode has a surviving hard
+  /// link) emits both `OpKind::Unlink` and `OpKind::Mknod` so `Green::submit` hands the old inode
+  /// to its surviving link and creates a distinct inode at `path` (`A-947` Round-35 `R34-M1`).
+  pub(crate) async fn emit(
+    mut self,
+    doc: &mut crate::ops_doc::OpsDoc,
+    recreate_split: &std::collections::BTreeSet<String>,
+    pace: &crate::pace::Ticks,
+  ) {
+    let mut offset = post_state_end(doc, pace).await;
+    for (path, node) in self.recreated {
       pace.tick().await;
-      if matches!(
-        op.kind,
-        OpKind::Overwrite | OpKind::Insert | OpKind::Extend | OpKind::SetXattr
-      ) {
-        offset = offset.max(op.src.saturating_add(op.len));
+      if recreate_split.contains(&path) {
+        self.changes.entry(path).or_insert(Some(node));
       }
     }
     for (path, node) in self.changes {
       pace.tick().await;
-      let path = doc.paths.intern(&path);
-      let (kind, len, src) = if let Some(node) = node {
-        let start = offset;
-        let len = u64::try_from(node.encoded_len()).unwrap_or(u64::MAX);
-        offset = offset.saturating_add(len);
-        (OpKind::Mknod, len, start)
-      } else {
-        (OpKind::Unlink, 0, u64::MAX)
-      };
-      doc.ops.push(Op {
-        kind,
-        flags: 0,
-        path,
-        at: 0,
-        len,
-        src,
-      });
+      let split = node.is_some() && recreate_split.contains(&path);
+      push_special_ops(doc, &path, node, split, &mut offset);
     }
     doc.canonicalize_paced(pace).await;
   }

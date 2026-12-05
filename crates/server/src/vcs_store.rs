@@ -1141,9 +1141,9 @@ impl VcsStores {
       return;
     };
     let before = self.dav_commits.len();
-    self
-      .dav_commits
-      .retain(|_, held| now_ns.saturating_sub(held.last_ns) <= idle_ns);
+    self.dav_commits.retain(|_, held| {
+      !held.commit.is_idle_reapable() || now_ns.saturating_sub(held.last_ns) <= idle_ns
+    });
     for _ in self.dav_commits.len()..before {
       crate::fleet::count_refusal(DAV_COMMITS_RELEASED);
     }

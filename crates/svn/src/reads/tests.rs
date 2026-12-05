@@ -209,6 +209,10 @@ impl Fixture {
       )
       .unwrap();
     self.green.trees.push(tree);
+    let youngest = usize::try_from(self.index.youngest()).unwrap();
+    while self.green.revisions.len() <= youngest {
+      self.green.revisions.push(Vec::new());
+    }
   }
 
   /// One row: its changed-path record, applied to `tree`.
@@ -443,7 +447,14 @@ fn replay(name: &str, client: &[u8], server: &[u8], elsewhere: &[&str]) -> usize
     match drained(outcome, &fixture, &session, &mut out) {
       Outcome::Streaming(_) => panic!("{name}: a drained stream streams"),
       Outcome::Answered => {
-        at = same_answer(name, word, &items(&out), &answers, at);
+        at = same_answer(
+          name,
+          word,
+          (&fixture.index, authz),
+          &items(&out),
+          &answers,
+          at,
+        );
         answered += 1;
       }
       Outcome::Elsewhere => {
@@ -457,7 +468,14 @@ fn replay(name: &str, client: &[u8], server: &[u8], elsewhere: &[&str]) -> usize
         at += 2;
       }
       Outcome::Close => {
-        at = same_answer(name, word, &items(&out), &answers, at);
+        at = same_answer(
+          name,
+          word,
+          (&fixture.index, authz),
+          &items(&out),
+          &answers,
+          at,
+        );
         return closed(name, word, at, answers.len(), answered);
       }
       Outcome::Authenticate => panic!("{name}: {word} asked for an authentication"),
@@ -580,12 +598,56 @@ fn command_word<'a>(name: &str, command: &'a Value<'_>) -> &'a str {
   }
 }
 
+/// Filters a stock `svnserve` `get-file-revs` revision tuple's revprops by `revision_access` when
+/// `authz` is active: stock `svnserve` 1.15.0's `send_path_revision` calls
+/// `svn_fs_revision_proplist2` without `svn_repos_check_revision_access`, leaking `svn:log` on
+/// `Partial` revisions (`locked-file-revs` / `locked-svn-blame-g` r1), whereas slates filters
+/// revprops on `Partial` revisions (`R11-B1`, A-947 Round 12) while matching every other field.
+fn filter_stock_file_rev<'a>(
+  index: &Index,
+  authz: Option<&PrincipalRules>,
+  item: &Value<'a>,
+) -> Value<'a> {
+  let Some(rules) = authz else {
+    return item.clone();
+  };
+  let Value::List(parts) = item else {
+    return item.clone();
+  };
+  let [
+    path,
+    Value::Number(rev),
+    Value::List(revprops),
+    diffs,
+    merged,
+  ] = parts.as_slice()
+  else {
+    return item.clone();
+  };
+  let access = revision_access(index, Some(rules), *rev).unwrap();
+  let kept = revprops
+    .iter()
+    .filter(|entry| {
+      matches!(entry, Value::List(pair) if matches!(pair.first(), Some(Value::String(name)) if access.shows(name)))
+    })
+    .cloned()
+    .collect();
+  Value::List(vec![
+    path.clone(),
+    Value::Number(*rev),
+    Value::List(kept),
+    diffs.clone(),
+    merged.clone(),
+  ])
+}
+
 /// Holds one answer to `svnserve`'s items from `at`, property lists as sets for the commands that hold them; answers
 /// where the next answer starts, counted in items as written: a normalized answer may hold fewer entries than items
 /// (`get-file-revs` folds each delta's strings into one).
 fn same_answer(
   name: &str,
   word: &str,
+  (index, authz): (&Index, Option<&PrincipalRules>),
   mine: &[Value<'_>],
   answers: &[Value<'_>],
   at: usize,
@@ -593,7 +655,11 @@ fn same_answer(
   let next = at + mine.len();
   let theirs = &answers[at..next];
   let (mine, theirs): (Vec<String>, Vec<String>) = if word == "get-file-revs" {
-    (file_revs_normalized(mine), file_revs_normalized(theirs))
+    let expected: Vec<Value<'_>> = theirs
+      .iter()
+      .map(|item| filter_stock_file_rev(index, authz, item))
+      .collect();
+    (file_revs_normalized(mine), file_revs_normalized(&expected))
   } else if PROPERTY_LISTS.contains(&word) {
     (
       sorted(mine.iter().map(normalized).collect()),
@@ -1841,12 +1907,10 @@ fn a_copy_from_a_hidden_source_shows_no_source_and_the_author_and_date_alone() {
     ("svn:date", "2026-01-12T12:00:00.000000Z"),
     ("svn:log", "a copy of a hidden file"),
   ];
-  fixture.green.revisions.push(
-    properties
-      .iter()
-      .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
-      .collect(),
-  );
+  fixture.green.revisions[12] = properties
+    .iter()
+    .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
+    .collect();
   let rules_text = b"[/]\n* = r\n\n[/branches]\n* =\n";
   let rules = Authz::parse(rules_text, None, crate::authz::Bounds::of(rules_text, None))
     .unwrap()
@@ -2851,5 +2915,903 @@ fn a_large_texts_file_revisions_are_sent_with_no_step_past_its_budget() {
     (most <= WINDOW_STEP_UNITS, window_steps >= least_steps),
     (true, true),
     "DAV: most units {most}, window steps {window_steps}"
+  );
+}
+
+/// Test repository wrapper overriding one revision's `revision_properties` to `None` (missing /
+/// corrupt revprop storage) or `Some(vec![])` (valid existing revision with all revprops deleted),
+/// and optionally dropping node property storage (`missing_node_props`).
+struct RevpropFault<'green> {
+  green: &'green Green,
+  missing: Option<Revision>,
+  emptied: Option<Revision>,
+  missing_node_props: bool,
+}
+
+impl Contents for RevpropFault<'_> {
+  fn entries(&self, directory: &str, revision: Revision) -> Option<Vec<String>> {
+    self.green.entries(directory, revision)
+  }
+
+  fn mergeinfo_value(&self, properties: &ContentIdentity) -> Option<&[u8]> {
+    self.green.mergeinfo_value(properties)
+  }
+}
+
+impl Repository for RevpropFault<'_> {
+  fn revision_properties(&self, revision: Revision) -> Option<Vec<(&[u8], &[u8])>> {
+    if self.missing == Some(revision) {
+      return None;
+    }
+    if self.emptied == Some(revision) {
+      return Some(Vec::new());
+    }
+    self.green.revision_properties(revision)
+  }
+
+  fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {
+    if self.missing_node_props {
+      return None;
+    }
+    self.green.properties(identity)
+  }
+
+  fn text(&self, identity: &ContentIdentity, offset: u64) -> Option<std::borrow::Cow<'_, [u8]>> {
+    self.green.text(identity, offset)
+  }
+}
+
+/// Runs one `ra_svn` read command against `(fixture, repo, session)` and drains any streaming output.
+fn run_read_command<R: Repository>(
+  fixture: &Fixture,
+  repo: &R,
+  session: &Session<'_>,
+  command: &[u8],
+) -> String {
+  let value = items(command).remove(0);
+  let mut out = Vec::new();
+  let mut outcome = answer(&fixture.index, repo, session, &value, &mut out).unwrap();
+  if let Outcome::Streaming(mut stream) = outcome {
+    while stream
+      .resume(&fixture.index, repo, session, &mut out, untimed(usize::MAX))
+      .unwrap()
+      == Progress::More
+    {}
+    outcome = Outcome::Answered;
+  }
+  assert!(matches!(outcome, Outcome::Answered));
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Round-8 Item 4 (repro `repro_svn_empty_revprops.py`, stock svn 1.15 SIGSEGV on omitted `stat`
+/// date): Do run `stat` on fresh `r0` (whose revprops are empty `Some(vec![])`) and on `r1` root
+/// and `/trunk/a.txt` with `revision_properties(1) == Some(vec![])`. Expect: every `stat` dirent
+/// carries `( 27:1970-01-01T00:00:00.000000Z )` (epoch date), never an empty date tuple `( )`.
+#[test]
+fn round8_item4_stat_on_empty_revprops_emits_epoch_date() {
+  let fixture = Fixture::new();
+  let r0_empty = RevpropFault {
+    green: &fixture.green,
+    missing: None,
+    emptied: Some(0),
+    missing_node_props: false,
+  };
+  let r0_out = run_read_command(
+    &fixture,
+    &r0_empty,
+    &ROOT_SESSION,
+    b"( stat ( 0: ( 0 ) ) ) ",
+  );
+  assert!(
+    r0_out.contains("( 27:1970-01-01T00:00:00.000000Z )"),
+    "fresh r0 stat must emit epoch date: {r0_out}"
+  );
+  let r1_empty = RevpropFault {
+    green: &fixture.green,
+    missing: None,
+    emptied: Some(1),
+    missing_node_props: false,
+  };
+  for cmd in [
+    b"( stat ( 0: ( 1 ) ) ) ".as_slice(),
+    b"( stat ( 11:trunk/a.txt ( 1 ) ) ) ",
+  ] {
+    let out = run_read_command(&fixture, &r1_empty, &ROOT_SESSION, cmd);
+    assert!(
+      out.contains("( 27:1970-01-01T00:00:00.000000Z )"),
+      "emptied r1 stat ({}) must emit epoch date: {out}",
+      String::from_utf8_lossy(cmd)
+    );
+  }
+}
+
+/// Round-8 Item 5 (propagate `SVN_ERR_FS_CORRUPT` `160004` across all missing-revprop read paths
+/// while keeping valid empty `Some(vec![])` revprops and `RevisionAccess::Nothing` non-leaking):
+/// Do exercise `readable_revision_properties`, `rev-proplist`, `rev-prop`, `stat`, `get-dir`,
+/// `get-file-revs`, `log`, and `list` against both missing (`None`) and valid empty
+/// (`Some(vec![])`) revprop storage on revision 1, plus `Nothing` authz masking.
+#[test]
+fn round8_item5_missing_revprops_propagates_fs_corrupt_across_all_read_paths() {
+  let fixture = Fixture::new();
+  let corrupt = RevpropFault {
+    green: &fixture.green,
+    missing: Some(1),
+    emptied: None,
+    missing_node_props: false,
+  };
+  let empty = RevpropFault {
+    green: &fixture.green,
+    missing: None,
+    emptied: Some(1),
+    missing_node_props: false,
+  };
+  let deny_all = PrincipalRules::deny_all();
+  let hidden_session = Session {
+    authz: Some(&deny_all),
+    ..ROOT_SESSION
+  };
+
+  // 1. readable_revision_properties (reads.rs)
+  let err = readable_revision_properties(&fixture.index, &corrupt, None, 1).unwrap_err();
+  assert_eq!(
+    err.0, SVN_ERR_FS_CORRUPT,
+    "readable_revision_properties: {err:?}"
+  );
+  assert_eq!(
+    readable_revision_properties(&fixture.index, &corrupt, Some(&deny_all), 1).unwrap(),
+    Value::List(Vec::new())
+  );
+  assert_eq!(
+    readable_revision_properties(&fixture.index, &empty, None, 1).unwrap(),
+    Value::List(Vec::new())
+  );
+
+  // 2..7. Wire commands: rev-proplist, rev-prop, stat, get-dir, get-file-revs, log, list
+  let commands: &[(&str, &[u8])] = &[
+    ("rev-proplist", b"( rev-proplist ( 1 ) ) "),
+    ("rev-prop", b"( rev-prop ( 1 7:svn:log ) ) "),
+    ("stat", b"( stat ( 11:trunk/a.txt ( 1 ) ) ) "),
+    (
+      "get-dir",
+      b"( get-dir ( 5:trunk ( 1 ) false true ( created-rev time last-author ) ) ) ",
+    ),
+    (
+      "get-file-revs",
+      b"( get-file-revs ( 11:trunk/a.txt ( 1 ) ( 1 ) ) ) ",
+    ),
+    (
+      "log",
+      b"( log ( ( 0: ) ( 1 ) ( 1 ) false false 0 false all-revprops ( ) ) ) ",
+    ),
+    (
+      "list",
+      b"( list ( 5:trunk ( 1 ) immediates ( kind time ) ) ) ",
+    ),
+  ];
+  for &(label, cmd) in commands {
+    let bad = run_read_command(&fixture, &corrupt, &ROOT_SESSION, cmd);
+    assert!(
+      bad.contains("160004"),
+      "{label} must propagate SVN_ERR_FS_CORRUPT (160004) on None: {bad}"
+    );
+    let ok = run_read_command(&fixture, &empty, &ROOT_SESSION, cmd);
+    assert!(
+      !ok.contains("failure"),
+      "{label} must succeed on valid empty Some(vec![]): {ok}"
+    );
+  }
+
+  // Authz Nothing must never leak revprop storage corruption on rev-proplist / rev-prop / log.
+  for &(label, cmd) in &[
+    ("hidden rev-proplist", b"( rev-proplist ( 1 ) ) ".as_slice()),
+    ("hidden rev-prop", b"( rev-prop ( 1 7:svn:log ) ) "),
+    (
+      "hidden log",
+      b"( log ( ( 0: ) ( 1 ) ( 1 ) false false 0 false all-revprops ( ) ) ) ",
+    ),
+  ] {
+    let masked = run_read_command(&fixture, &corrupt, &hidden_session, cmd);
+    assert!(
+      !masked.contains("160004"),
+      "{label} must not leak storage state on RevisionAccess::Nothing: {masked}"
+    );
+  }
+}
+
+/// Round-9 Item 8A (`LogStream::send` framing on missing revprops with `changed_paths = true`): Do
+/// run BOTH `ra_svn` `log` and `DavLog` with `changed_paths = true` against a revision whose
+/// `revision_properties` storage returns `None`. Expect: `ra_svn` emits well-formed S-expressions
+/// ending in `done` + `failure` `160004` with zero stray `"( ( "` prefix, and `DavLog` returns
+/// `DavLogProgress::Refused { code: 160004, .. }` with `out.is_empty()` and `!log.begun()`.
+#[test]
+fn round9_item8a_log_changed_paths_missing_revprops_preserves_wire_and_dav_framing() {
+  let fixture = Fixture::new();
+  let corrupt = RevpropFault {
+    green: &fixture.green,
+    missing: Some(1),
+    emptied: None,
+    missing_node_props: false,
+  };
+
+  // 1. ra_svn `log` with `changed_paths = true`
+  let raw = run_read_command(
+    &fixture,
+    &corrupt,
+    &ROOT_SESSION,
+    b"( log ( ( 0: ) ( 1 ) ( 1 ) true false 0 false all-revprops ( ) ) ) ",
+  );
+  assert!(
+    !raw.contains("( ( ( "),
+    "ra_svn log must not emit changed-path list prefix before failing on missing revprops: {raw}"
+  );
+  let parsed = items(raw.as_bytes());
+  assert!(
+    parsed.contains(&Value::Word("done")),
+    "ra_svn log must remain cleanly framed with top-level done: {parsed:?}"
+  );
+  assert!(
+    raw.contains("160004"),
+    "ra_svn log must propagate SVN_ERR_FS_CORRUPT (160004): {raw}"
+  );
+
+  // 2. DavLog with `discover_changed_paths = true`
+  let report = crate::dav::request::LogReport {
+    start: Some(1),
+    end: Some(1),
+    limit: 0,
+    discover_changed_paths: true,
+    strict_node_history: false,
+    include_merged_revisions: false,
+    encode_binary_props: false,
+    revprops: crate::dav::request::Revprops::All,
+    paths: vec![String::new()],
+  };
+  let mut log = DavLog::new(&report, ROOT).unwrap();
+  let mut out = Vec::new();
+  let progress = loop {
+    match log.resume(&fixture.index, &corrupt, None, &mut out, SLICE_ROOM) {
+      DavLogProgress::More => {}
+      other => break other,
+    }
+  };
+  assert!(
+    matches!(progress, DavLogProgress::Refused { code, .. } if code == SVN_ERR_FS_CORRUPT),
+    "DavLog must refuse with SVN_ERR_FS_CORRUPT (160004), got {progress:?}"
+  );
+  assert!(
+    out.is_empty() && !log.begun(),
+    "DavLog must not emit <S:log-report>/<S:log-item> before revprop lookup fails: begun={}, out={:?}",
+    log.begun(),
+    String::from_utf8_lossy(&out)
+  );
+}
+
+/// Round-9 Item 8B (`Reads::has_properties` missing node-property storage): Do run `stat`,
+/// `get-dir`, `list`, and `DavList` on nodes carrying `PropertyList::Held` (`/trunk/a.txt` in r1)
+/// when `Repository::properties` returns `None`, plus a control `stat` on `/trunk/dir/b.txt`
+/// (`PropertyList::Empty`). Expect: every `Held` node propagates `SVN_ERR_FS_CORRUPT` (`160004`)
+/// cleanly (`DavList` before `begun()`), while `PropertyList::Empty` succeeds normally.
+#[test]
+fn round9_item8b_missing_node_properties_propagates_fs_corrupt_in_has_properties() {
+  let fixture = Fixture::new();
+  let corrupt = RevpropFault {
+    green: &fixture.green,
+    missing: None,
+    emptied: None,
+    missing_node_props: true,
+  };
+
+  let empty_ok = run_read_command(
+    &fixture,
+    &corrupt,
+    &ROOT_SESSION,
+    b"( stat ( 15:trunk/dir/b.txt ( 1 ) ) ) ",
+  );
+  assert!(
+    !empty_ok.contains("failure"),
+    "PropertyList::Empty must not falsely trigger FS_CORRUPT: {empty_ok}"
+  );
+
+  for &(label, cmd) in &[
+    ("stat", b"( stat ( 11:trunk/a.txt ( 1 ) ) ) ".as_slice()),
+    (
+      "get-dir",
+      b"( get-dir ( 5:trunk ( 1 ) false true ( kind has-props ) ) ) ",
+    ),
+    (
+      "list",
+      b"( list ( 5:trunk ( 1 ) immediates ( kind has-props ) ) ) ",
+    ),
+  ] {
+    let out = run_read_command(&fixture, &corrupt, &ROOT_SESSION, cmd);
+    assert!(
+      out.contains("160004"),
+      "{label} must propagate SVN_ERR_FS_CORRUPT (160004) when held properties are missing: {out}"
+    );
+  }
+
+  let report = crate::dav::listing::ListReport {
+    revision: Some(1),
+    depth: crate::dav::request::SvnDepth::Immediates,
+    path: String::from("trunk"),
+    fields: crate::dav::listing::DirentFields {
+      kind: true,
+      size: false,
+      has_props: true,
+      created_rev: false,
+      time: false,
+      last_author: false,
+    },
+    patterns: None,
+  };
+  let mut list = DavList::new(&report, ROOT);
+  let mut out = Vec::new();
+  let progress = loop {
+    match list.resume(
+      &fixture.index,
+      &corrupt,
+      None,
+      &mut out,
+      untimed(usize::MAX),
+    ) {
+      DavLogProgress::More => {}
+      other => break other,
+    }
+  };
+  assert!(
+    matches!(progress, DavLogProgress::Refused { code, .. } if code == SVN_ERR_FS_CORRUPT),
+    "DavList must propagate SVN_ERR_FS_CORRUPT (160004), got {progress:?}"
+  );
+  assert!(
+    out.is_empty() && !list.begun(),
+    "DavList must refuse cleanly before writing output: begun={}, out={:?}",
+    list.begun(),
+    String::from_utf8_lossy(&out)
+  );
+}
+
+/// Builds a 3-revision fixture for Round-12 `R11-B1`:
+/// - r1 (`Full`): adds `/pub/a.txt`
+/// - r2 (`Partial`, multi-path): edits `/pub/a.txt` and adds `/secret/vault.txt`
+/// - r3 (`Partial`, copy-from-hidden-source): copies `/secret/vault.txt@2` to `/pub/copied.txt`
+fn partial_revprop_fixture() -> Fixture {
+  let mut index = Index::new();
+  let mut green = Green::default();
+  let root = (NodeKind::Directory, PropertyList::Empty);
+  let mut tree = BTreeMap::from([("/".to_owned(), root)]);
+  green.trees.push(tree.clone());
+  green.revisions.push(Vec::new());
+
+  let mut add_text = |num: usize, body: &[u8]| {
+    let id = identity(num);
+    green.texts.insert(id, body.to_vec());
+    Text {
+      identity: id,
+      md5: [u8::try_from(num).unwrap(); 16],
+      sha1: [u8::try_from(num).unwrap(); 20],
+      size: u64::try_from(body.len()).unwrap(),
+    }
+  };
+  let revprops = |date: &[u8], log: &[u8], ticket: &[u8]| {
+    vec![
+      (b"svn:author".to_vec(), b"alice".to_vec()),
+      (b"svn:date".to_vec(), date.to_vec()),
+      (b"svn:log".to_vec(), log.to_vec()),
+      (b"secret:ticket".to_vec(), ticket.to_vec()),
+    ]
+  };
+  let dir_row = |path: &str| ChangedPath {
+    path: path.to_owned(),
+    action: Action::Add,
+    kind: NodeKind::Directory,
+    copy_from: None,
+    text: None,
+    properties: None,
+    mergeinfo_modified: false,
+  };
+
+  // r1: readable only -> RevisionAccess::Full.
+  let t1 = add_text(1, b"pub-v1\n");
+  tree.insert("/pub".to_owned(), root);
+  tree.insert(
+    "/pub/a.txt".to_owned(),
+    (NodeKind::File, PropertyList::Empty),
+  );
+  index
+    .append(
+      RevisionRecord {
+        transaction: TRANSACTION.to_owned(),
+        changes: vec![
+          dir_row("/pub"),
+          ChangedPath {
+            path: "/pub/a.txt".to_owned(),
+            action: Action::Add,
+            kind: NodeKind::File,
+            copy_from: None,
+            text: Some(t1),
+            properties: None,
+            mergeinfo_modified: false,
+          },
+        ],
+      },
+      usize::MAX,
+    )
+    .unwrap();
+  green.trees.push(tree.clone());
+  green.revisions.push(revprops(
+    b"2026-12-03T00:00:01.000000Z",
+    b"PUBLIC-R1-LOG",
+    b"PUB-1",
+  ));
+
+  // r2: multi-path touching readable /pub/a.txt + hidden /secret/vault.txt -> Partial.
+  let t2_pub = add_text(2, b"pub-v2\n");
+  let t2_sec = add_text(3, b"vault-data\n");
+  tree.insert("/secret".to_owned(), root);
+  tree.insert(
+    "/secret/vault.txt".to_owned(),
+    (NodeKind::File, PropertyList::Empty),
+  );
+  index
+    .append(
+      RevisionRecord {
+        transaction: TRANSACTION.to_owned(),
+        changes: vec![
+          ChangedPath {
+            path: "/pub/a.txt".to_owned(),
+            action: Action::Modify,
+            kind: NodeKind::File,
+            copy_from: None,
+            text: Some(t2_pub),
+            properties: None,
+            mergeinfo_modified: false,
+          },
+          dir_row("/secret"),
+          ChangedPath {
+            path: "/secret/vault.txt".to_owned(),
+            action: Action::Add,
+            kind: NodeKind::File,
+            copy_from: None,
+            text: Some(t2_sec),
+            properties: None,
+            mergeinfo_modified: false,
+          },
+        ],
+      },
+      usize::MAX,
+    )
+    .unwrap();
+  green.trees.push(tree.clone());
+  green.revisions.push(revprops(
+    b"2026-12-03T00:00:02.000000Z",
+    b"CONFIDENTIAL-R2-LOG",
+    b"SEC-2",
+  ));
+
+  // r3: copy from hidden /secret/vault.txt@2 into readable /pub/copied.txt -> Partial.
+  tree.insert(
+    "/pub/copied.txt".to_owned(),
+    (NodeKind::File, PropertyList::Empty),
+  );
+  index
+    .append(
+      RevisionRecord {
+        transaction: TRANSACTION.to_owned(),
+        changes: vec![ChangedPath {
+          path: "/pub/copied.txt".to_owned(),
+          action: Action::Add,
+          kind: NodeKind::File,
+          copy_from: Some(CopySource {
+            path: "/secret/vault.txt".to_owned(),
+            revision: 2,
+          }),
+          text: Some(t2_sec),
+          properties: None,
+          mergeinfo_modified: false,
+        }],
+      },
+      usize::MAX,
+    )
+    .unwrap();
+  green.trees.push(tree);
+  green.revisions.push(revprops(
+    b"2026-12-03T00:00:03.000000Z",
+    b"CONFIDENTIAL-R3-COPY-LOG",
+    b"SEC-3",
+  ));
+
+  Fixture { index, green }
+}
+
+/// Runs `DavFileRevs` to completion for `path` over `[start, end]` under `rules` and returns UTF-8 XML.
+fn run_dav_file_revs(
+  fixture: &Fixture,
+  rules: &PrincipalRules,
+  path: &str,
+  start: Revision,
+  end: Revision,
+) -> String {
+  let report = crate::dav::listing::FileRevsReport {
+    path: path.to_owned(),
+    start: Some(start),
+    end: Some(end),
+    include_merged_revisions: false,
+  };
+  let mut revisions = crate::reads::DavFileRevs::new(&report, ROOT);
+  let mut out = Vec::new();
+  loop {
+    match revisions.resume(
+      &fixture.index,
+      &fixture.green,
+      Some(rules),
+      &mut out,
+      untimed(usize::MAX),
+    ) {
+      DavLogProgress::More => {}
+      DavLogProgress::Done => break,
+      other => panic!("unexpected DavFileRevs progress for {path}: {other:?}"),
+    }
+  }
+  String::from_utf8(out).unwrap()
+}
+
+/// Round-12 `R11-B1` (`FileRevsStream::send` revprop filtering on `RevisionAccess::Partial`):
+/// Do run BOTH `ra_svn` `get-file-revs` AND `DavFileRevs` (`REPORT file-revs-report`) under
+/// `Allow Read /, Deny Read /secret` across (a) `Full` r1 (`/pub/a.txt`), (b) `Partial` multi-path
+/// r2 (`/pub/a.txt` + `/secret/vault.txt`), and (c) `Partial` copy-from-hidden-source r3
+/// (`/pub/copied.txt` copied from `/secret/vault.txt@2`). Expect: r1 preserves all revprops
+/// (`svn:author`, `svn:date`, `svn:log`, `secret:ticket`), while r2 and r3 keep ONLY `svn:author`
+/// and `svn:date` and strip `svn:log` and `secret:ticket` across both transports.
+#[test]
+fn round12_r11_b1_file_revs_filters_revprops_on_partial_revisions_for_ra_svn_and_dav() {
+  use crate::authz::{PolicySegment, ReadPathRule};
+  let fixture = partial_revprop_fixture();
+  let rules = PrincipalRules::from_read_rules(
+    false,
+    &[
+      ReadPathRule {
+        segments: Vec::new(),
+        allow: true,
+      },
+      ReadPathRule {
+        segments: vec![PolicySegment::Literal(
+          b"secret".to_vec().into_boxed_slice(),
+        )],
+        allow: false,
+      },
+    ],
+  );
+  let session = Session {
+    authz: Some(&rules),
+    ..ROOT_SESSION
+  };
+
+  let ra_multi = run_read_command(
+    &fixture,
+    &fixture.green,
+    &session,
+    b"( get-file-revs ( 9:pub/a.txt ( 1 ) ( 2 ) ) ) ",
+  );
+  let dav_multi = run_dav_file_revs(&fixture, &rules, "pub/a.txt", 1, 2);
+  for (label, out) in [
+    ("ra_svn multi-path", ra_multi),
+    ("DAV multi-path", dav_multi),
+  ] {
+    assert!(
+      out.contains("PUBLIC-R1-LOG"),
+      "{label} must keep Full r1 svn:log: {out}"
+    );
+    assert!(
+      out.contains("PUB-1"),
+      "{label} must keep Full r1 custom revprop: {out}"
+    );
+    assert!(
+      out.contains("2026-12-03T00:00:02.000000Z") && out.contains("alice"),
+      "{label} must keep Partial r2 svn:date/svn:author: {out}"
+    );
+    assert!(
+      !out.contains("CONFIDENTIAL-R2-LOG") && !out.contains("SEC-2"),
+      "{label} must strip Partial r2 svn:log and custom revprops: {out}"
+    );
+  }
+
+  let ra_copy = run_read_command(
+    &fixture,
+    &fixture.green,
+    &session,
+    b"( get-file-revs ( 14:pub/copied.txt ( 1 ) ( 3 ) ) ) ",
+  );
+  let dav_copy = run_dav_file_revs(&fixture, &rules, "pub/copied.txt", 1, 3);
+  for (label, out) in [
+    ("ra_svn hidden-copy", ra_copy),
+    ("DAV hidden-copy", dav_copy),
+  ] {
+    assert!(
+      out.contains("2026-12-03T00:00:03.000000Z") && out.contains("alice"),
+      "{label} must keep Partial r3 svn:date/svn:author: {out}"
+    );
+    assert!(
+      !out.contains("CONFIDENTIAL-R3-COPY-LOG")
+        && !out.contains("SEC-3")
+        && !out.contains("svn:log")
+        && !out.contains("secret:ticket"),
+      "{label} must strip Partial r3 svn:log and custom revprops: {out}"
+    );
+  }
+}
+
+/// Builds a repository exercising duplicate nested merges and a self-merge `svn:mergeinfo` entry
+/// for Round-15 `R14-S4` (`svn log -g -v` XML and `ra_svn` framing).
+fn duplicate_and_self_merge_fixture() -> Fixture {
+  let mut index = Index::new();
+  let mut green = Green::default();
+  let dir_empty = (NodeKind::Directory, PropertyList::Empty);
+  let file_empty = (NodeKind::File, PropertyList::Empty);
+  let mut tree = BTreeMap::from([(ROOT.to_owned(), dir_empty)]);
+  green.trees.push(tree.clone());
+  green.revisions.push(Vec::new());
+  let make_text = |green: &mut Green, num: usize, body: &[u8]| {
+    let id = identity(num);
+    green.texts.insert(id, body.to_vec());
+    Text {
+      identity: id,
+      md5: [u8::try_from(num).unwrap(); 16],
+      sha1: [u8::try_from(num).unwrap(); 20],
+      size: u64::try_from(body.len()).unwrap(),
+    }
+  };
+  let put_mergeinfo = |green: &mut Green, num: usize, val: &[u8]| {
+    let id = identity(num);
+    green
+      .lists
+      .insert(id, vec![(b"svn:mergeinfo".to_vec(), val.to_vec())]);
+    PropertyList::Held {
+      identity: id,
+      has_mergeinfo: true,
+    }
+  };
+  let dir =
+    |path: &str, action: Action, copy_from: Option<CopySource>, props: Option<PropertyList>| {
+      ChangedPath {
+        path: path.to_owned(),
+        action,
+        kind: NodeKind::Directory,
+        copy_from,
+        text: None,
+        properties: props,
+        mergeinfo_modified: props.is_some(),
+      }
+    };
+  let file = |path: &str, action: Action, text: Text| ChangedPath {
+    path: path.to_owned(),
+    action,
+    kind: NodeKind::File,
+    copy_from: None,
+    text: Some(text),
+    properties: None,
+    mergeinfo_modified: false,
+  };
+  let push_rev = |index: &mut Index,
+                  green: &mut Green,
+                  tree: &BTreeMap<String, (NodeKind, PropertyList)>,
+                  changes: Vec<ChangedPath>,
+                  log: &[u8]| {
+    index
+      .append(
+        RevisionRecord {
+          transaction: TRANSACTION.to_owned(),
+          changes,
+        },
+        usize::MAX,
+      )
+      .unwrap();
+    green.trees.push(tree.clone());
+    green.revisions.push(vec![
+      (b"svn:author".to_vec(), b"alice".to_vec()),
+      (
+        b"svn:date".to_vec(),
+        b"2026-12-03T00:00:00.000000Z".to_vec(),
+      ),
+      (b"svn:log".to_vec(), log.to_vec()),
+    ]);
+  };
+
+  // r1: /trunk/a.txt
+  let t1 = make_text(&mut green, 101, b"v1\n");
+  tree.insert("/trunk".to_owned(), dir_empty);
+  tree.insert("/trunk/a.txt".to_owned(), file_empty);
+  push_rev(
+    &mut index,
+    &mut green,
+    &tree,
+    vec![
+      dir("/trunk", Action::Add, None, None),
+      file("/trunk/a.txt", Action::Add, t1),
+    ],
+    b"init trunk",
+  );
+
+  // r2: /branch copied from /trunk@1
+  tree.insert("/branch".to_owned(), dir_empty);
+  tree.insert("/branch/a.txt".to_owned(), file_empty);
+  push_rev(
+    &mut index,
+    &mut green,
+    &tree,
+    vec![dir(
+      "/branch",
+      Action::Add,
+      Some(CopySource {
+        path: "/trunk".to_owned(),
+        revision: 1,
+      }),
+      None,
+    )],
+    b"create branch",
+  );
+
+  // r3: edit /branch/a.txt
+  let t3 = make_text(&mut green, 102, b"branch-edit\n");
+  push_rev(
+    &mut index,
+    &mut green,
+    &tree,
+    vec![file("/branch/a.txt", Action::Modify, t3)],
+    b"branch edit",
+  );
+
+  // r4: /branch2 copied from /branch@3 with mergeinfo referencing /branch:3
+  let mi4 = put_mergeinfo(&mut green, 103, b"/branch:3\n");
+  tree.insert("/branch2".to_owned(), (NodeKind::Directory, mi4));
+  tree.insert("/branch2/a.txt".to_owned(), file_empty);
+  push_rev(
+    &mut index,
+    &mut green,
+    &tree,
+    vec![dir(
+      "/branch2",
+      Action::Add,
+      Some(CopySource {
+        path: "/branch".to_owned(),
+        revision: 3,
+      }),
+      Some(mi4),
+    )],
+    b"create branch2",
+  );
+
+  // r5: merge overlapping /branch:3 + /branch2:4 plus self-merge /trunk:1 into /trunk
+  let mi5 = put_mergeinfo(&mut green, 104, b"/branch:3\n/branch2:4\n/trunk:1\n");
+  let t5 = make_text(&mut green, 105, b"merged\n");
+  tree.insert("/trunk".to_owned(), (NodeKind::Directory, mi5));
+  push_rev(
+    &mut index,
+    &mut green,
+    &tree,
+    vec![
+      dir("/trunk", Action::Modify, None, Some(mi5)),
+      file("/trunk/a.txt", Action::Modify, t5),
+    ],
+    b"duplicate and self merge",
+  );
+
+  Fixture { index, green }
+}
+
+/// Helper for `round15_r14_s4`: verifies raw DAV XML `<S:log-report>` / `<S:log-item>` balance.
+fn assert_dav_log_xml_balanced(fixture: &Fixture, case: &LogCase) {
+  let body = dav_log_body(case);
+  let asked = crate::dav::request::report(body.as_bytes(), &dav_bounds(body.len())).unwrap();
+  let crate::dav::request::Report::Log(report) = asked else {
+    panic!("not a log-report: {asked:?}");
+  };
+  let mut stream = DavLog::new(&report, ROOT).unwrap();
+  let mut xml_out = Vec::new();
+  loop {
+    match stream.resume(
+      &fixture.index,
+      &fixture.green,
+      None,
+      &mut xml_out,
+      SLICE_ROOM,
+    ) {
+      DavLogProgress::More => {}
+      DavLogProgress::Done => break,
+      other => panic!("unexpected DavLog progress: {other:?}"),
+    }
+  }
+  let xml_text = String::from_utf8(xml_out.clone()).unwrap();
+  assert!(
+    xml_text.contains("<S:log-report") && xml_text.ends_with("</S:log-report>\n"),
+    "DAV XML must open and close <S:log-report>: {xml_text}"
+  );
+  let open_items = xml_text.matches("<S:log-item>").count();
+  let close_items = xml_text.matches("</S:log-item>").count();
+  assert!(
+    open_items > 0 && open_items == close_items,
+    "unbalanced <S:log-item>: {xml_text}"
+  );
+  let _parsed = crate::dav::xml::parse(&xml_out, &dav_bounds(xml_out.len()))
+    .expect("DAV log -g -v XML must parse cleanly");
+}
+
+/// Helper for `round15_r14_s4`: verifies raw `ra_svn` wire framing ends with `done` + `( success ( ) )`.
+fn assert_ra_svn_log_framing_balanced(fixture: &Fixture, case: &LogCase) {
+  let cmd = items_log_command(case);
+  let value = items(cmd.as_bytes()).remove(0);
+  let mut ra_out = Vec::new();
+  let Outcome::Streaming(mut ra_stream) = answer(
+    &fixture.index,
+    &fixture.green,
+    &ROOT_SESSION,
+    &value,
+    &mut ra_out,
+  )
+  .unwrap() else {
+    panic!("expected streaming ra_svn log");
+  };
+  while ra_stream
+    .resume(
+      &fixture.index,
+      &fixture.green,
+      &ROOT_SESSION,
+      &mut ra_out,
+      untimed(SLICE_ROOM),
+    )
+    .unwrap()
+    == Progress::More
+  {}
+  let parsed_items = items(&ra_out);
+  assert_eq!(
+    parsed_items.get(parsed_items.len().saturating_sub(2)),
+    Some(&Value::Word("done"))
+  );
+  assert_eq!(
+    parsed_items.last(),
+    Some(&Value::List(vec![
+      Value::Word("success"),
+      Value::List(Vec::new())
+    ]))
+  );
+}
+
+/// Round-15 `R14-S4` (`svn log -g -v` duplicate nested merge + self-merge framing): Do run BOTH
+/// DAV `log-report` (`<S:include-merged-revisions/>` + `<S:discover-changed-paths/>`) and `ra_svn`
+/// `log` on a repository whose merge commit references both overlapping branches and a self-merge
+/// entry. Expect: DAV XML parses cleanly with strictly balanced `<S:log-report>` / `<S:log-item>`
+/// tags (every opened `<S:log-item>` closed, terminating cleanly on the `-1` sentinel matching
+/// stock `mod_dav_svn` `reports/log.c`), `ra_svn` ends with `done` + `( success ( ) )` with
+/// balanced tuple framing, and `dav_log` and `items_log` match identically.
+#[test]
+fn round15_r14_s4_log_g_v_duplicate_and_self_merge_balanced_xml_and_ra_svn() {
+  let fixture = duplicate_and_self_merge_fixture();
+  let case = LogCase {
+    paths: &["trunk"],
+    start: Some(5),
+    end: Some(1),
+    changed: true,
+    strict: false,
+    limit: 0,
+    merged: true,
+    revprops: None,
+  };
+  assert_dav_log_xml_balanced(&fixture, &case);
+  assert_ra_svn_log_framing_balanced(&fixture, &case);
+
+  let dav = dav_log(&fixture, &case, None);
+  let ra = items_log(&fixture, &case, None);
+  assert!(dav.1.is_none(), "DAV log -g -v must succeed: {:?}", dav.1);
+  assert_eq!(dav, ra, "DAV and ra_svn log -g -v must agree identically");
+  let opened = dav
+    .0
+    .iter()
+    .filter(|line| line.contains("children=true"))
+    .count();
+  let closed = dav.0.iter().filter(|line| line.starts_with("r-1 ")).count();
+  assert!(opened > 0, "expected merged children frames: {:?}", dav.0);
+  assert_eq!(
+    opened, closed,
+    "every has-children frame must have a matching r-1 sentinel: {:?}",
+    dav.0
   );
 }

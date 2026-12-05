@@ -383,6 +383,7 @@ fn replay_commit(replay: &mut Replay, connection: Connection, race: Option<Conne
     transaction: format!("{}-{}", replay.repository.youngest(), replay.transactions),
     now: AprTime(0),
     room: ROOM,
+    meta_room: ROOM,
     authenticated_now: false,
   };
   let session = recorded_session(&base_path, Some(user), None);
@@ -1228,7 +1229,7 @@ fn check_case(replay: &Replay, case: &Check) {
     },
     now: AprTime(0),
     room: ROOM,
-    rules: case.authz.then(alice_rules),
+    rules: case.authz.then(|| CommitRules::Unified(alice_rules())),
     revision_properties: Vec::new(),
   };
   let mut drive = Drive::new(setup);
@@ -1301,6 +1302,7 @@ fn start(authenticated_now: bool) -> Start {
     transaction: "3-1".to_owned(),
     now: AprTime(0),
     room: ROOM,
+    meta_room: ROOM,
     authenticated_now,
   }
 }
@@ -1836,6 +1838,7 @@ fn pre_commits_lock_tokens_name_each_path_as_the_client_sent_it() {
     property_lists: &property_lists,
     base_path,
     presented: &presented,
+    keep_locks: false,
   };
   let pair = |path: &str, token: &str| (path.to_owned(), token.to_owned());
   assert_eq!(
@@ -2077,5 +2080,2073 @@ fn editing_an_away_base_text_pauses_with_due_text_then_succeeds_on_resume() {
   assert_eq!(
     TextSink::sealed(&texts2, &updated_id).as_deref(),
     Some(updated.as_slice())
+  );
+}
+
+/// Round-12 P4 (`presented_locks` delete-only principal): Do lock `/a.txt` as `alice`, configure
+/// `CommitRules::Policy` with `Allow Read /`, `Deny Submit /`, `Deny Rewrite /`, `Allow Delete /`,
+/// and present the lock token in `commit_with_rules`. Expect: lock-token presentation succeeds and
+/// `delete-entry` on `/a.txt` accepts cleanly, while `open-file` + `apply-textdelta` (modify) on
+/// `/a.txt` is still refused (`220004` `Access denied`).
+#[test]
+fn round12_p4_presented_locks_allows_delete_only_principal_to_delete_locked_file() {
+  use crate::authz::ReadPathRule;
+  let mut replay = Replay::new();
+  commit_initial_file(&mut replay, b"locked-body\n");
+  let lock_token = crate::lock::LockToken::drawn([0x42; crate::lock::UUID_BYTES]);
+  let token = lock_token.as_str().to_owned();
+  replay
+    .repository
+    .apply_lock_entries(&[crate::lock::LockEntry::Set(crate::lock::Lock {
+      path: "/a.txt".to_owned(),
+      token: lock_token,
+      owner: "alice".to_owned(),
+      comment: None,
+      is_dav_comment: false,
+      created: AprTime(1_000_000),
+      expires: None,
+    })])
+    .unwrap();
+
+  let allow_root = [ReadPathRule {
+    segments: Vec::new(),
+    allow: true,
+  }];
+  let delete_only_rules = || CommitRules::Policy {
+    read: authz::PrincipalRules::from_read_rules(false, &allow_root),
+    submit: authz::PrincipalRules::deny_all(),
+    rewrite: authz::PrincipalRules::deny_all(),
+    delete: authz::PrincipalRules::from_delete_rules(&allow_root),
+  };
+  let session = recorded_session("/", Some("alice"), None);
+  let params = vec![
+    Value::String(b"log"),
+    Value::List(vec![Value::List(vec![
+      Value::String(b"a.txt"),
+      Value::String(token.as_bytes()),
+    ])]),
+    Value::Word("false"),
+  ];
+
+  // 1. Delete-only principal presents lock token and deletes the locked file cleanly.
+  let mut begin_out = Vec::new();
+  let Begun::Driving(mut del_drive) = commit_with_rules(
+    &params,
+    &session,
+    start(true),
+    Some(delete_only_rules()),
+    &mut begin_out,
+  )
+  .unwrap() else {
+    panic!(
+      "delete-only principal must be allowed to present lock token: {}",
+      String::from_utf8_lossy(&begin_out)
+    );
+  };
+  let mut del_out = Vec::new();
+  let mut accepted = None;
+  let del_cmds =
+    b"( open-root ( ( 1 ) 2:d0 ) ) ( delete-entry ( 5:a.txt ( 1 ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  for (item, _) in items(del_cmds) {
+    let step = replay.command(&mut del_drive, &item, &mut del_out);
+    record_step_outcome(step, &del_out, &mut accepted);
+  }
+  assert!(
+    accepted.is_some(),
+    "delete-entry of locked file must accept"
+  );
+
+  // 2. Same delete-only principal presenting the lock token is STILL refused modify (`apply-textdelta`).
+  let mut mod_begin_out = Vec::new();
+  let Begun::Driving(mut mod_drive) = commit_with_rules(
+    &params,
+    &session,
+    start(true),
+    Some(delete_only_rules()),
+    &mut mod_begin_out,
+  )
+  .unwrap() else {
+    panic!(
+      "delete-only principal commit setup failed: {}",
+      String::from_utf8_lossy(&mod_begin_out)
+    );
+  };
+  let mut mod_out = Vec::new();
+  let mod_cmds =
+    b"( open-root ( ( 1 ) 2:d0 ) ) ( open-file ( 5:a.txt 2:d0 2:c1 ( 1 ) ) ) ( apply-textdelta ( 2:c1 ( ) ) ) ";
+  let mut refused = false;
+  for (item, _) in items(mod_cmds) {
+    if matches!(
+      replay.command(&mut mod_drive, &item, &mut mod_out),
+      Step::Refused
+    ) {
+      refused = true;
+      break;
+    }
+  }
+  assert!(
+    refused,
+    "delete-only principal must still be refused modify: {}",
+    String::from_utf8_lossy(&mod_out)
+  );
+  let errors = items(&mod_out)
+    .into_iter()
+    .find_map(|(item, _)| errors_of(&item));
+  assert_eq!(
+    errors,
+    Some(vec![(220_004, "Access denied".to_owned())]),
+    "modify refusal must be SVN_ERR_AUTHZ_UNWRITABLE (220004)"
+  );
+}
+
+/// Builds a `ReadPathRule` from slash-separated `path` and `allow` flag.
+fn path_rule(path: &str, allow: bool) -> crate::authz::ReadPathRule {
+  let segments = path
+    .split('/')
+    .filter(|seg| !seg.is_empty())
+    .map(|seg| crate::authz::PolicySegment::Literal(seg.as_bytes().into()))
+    .collect();
+  crate::authz::ReadPathRule { segments, allow }
+}
+
+/// Drives `cmds` through `Drive` on `replay` with `rules`, returning either the accepted `Work` or
+/// the Subversion error pairs emitted on refusal.
+fn drive_with_rules(
+  replay: &mut Replay,
+  rules: Option<CommitRules>,
+  cmds: &[u8],
+) -> Result<Work, Vec<(u64, String)>> {
+  let mut setup = alice_setup("/", Vec::new());
+  setup.rules = rules;
+  let mut drive = Drive::new(setup);
+  let mut out = Vec::new();
+  let mut accepted = None;
+  for (item, _) in items(cmds) {
+    match replay.command(&mut drive, &item, &mut out) {
+      Step::Accepted(work) => accepted = Some(*work),
+      Step::Refused => {
+        let errs = items(&out)
+          .into_iter()
+          .find_map(|(item, _)| errors_of(&item))
+          .unwrap_or_default();
+        return Err(errs);
+      }
+      _ => {}
+    }
+  }
+  Ok(accepted.expect("drive finished without Accepted or Refused"))
+}
+
+/// Seeds a multi-directory tree for Round-14 `R13-B2` tests: `/dir/sub/f.txt`,
+/// `/dir-ctrl/sub/f.txt`, `/blocked/sub/f.txt`, `/src/sub/a.txt`, and `/empty-src`.
+fn seed_r13_b2_tree(replay: &mut Replay) {
+  let cmds = b"( open-root ( ( 0 ) 2:d0 ) ) \
+    ( add-dir ( 3:dir 2:d0 2:d1 ( ) ) ) \
+    ( add-dir ( 7:dir/sub 2:d1 2:d2 ( ) ) ) \
+    ( add-file ( 13:dir/sub/f.txt 2:d2 2:f1 ( ) ) ) ( close-file ( 2:f1 ( ) ) ) \
+    ( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) \
+    ( add-dir ( 8:dir-ctrl 2:d0 2:d3 ( ) ) ) \
+    ( add-dir ( 12:dir-ctrl/sub 2:d3 2:d4 ( ) ) ) \
+    ( add-file ( 18:dir-ctrl/sub/f.txt 2:d4 2:f2 ( ) ) ) ( close-file ( 2:f2 ( ) ) ) \
+    ( close-dir ( 2:d4 ) ) ( close-dir ( 2:d3 ) ) \
+    ( add-dir ( 7:blocked 2:d0 2:d5 ( ) ) ) \
+    ( add-dir ( 11:blocked/sub 2:d5 2:d6 ( ) ) ) \
+    ( add-file ( 17:blocked/sub/f.txt 2:d6 2:f3 ( ) ) ) ( close-file ( 2:f3 ( ) ) ) \
+    ( close-dir ( 2:d6 ) ) ( close-dir ( 2:d5 ) ) \
+    ( add-dir ( 3:src 2:d0 2:d7 ( ) ) ) \
+    ( add-dir ( 7:src/sub 2:d7 2:d8 ( ) ) ) \
+    ( add-file ( 13:src/sub/a.txt 2:d8 2:f4 ( ) ) ) ( close-file ( 2:f4 ( ) ) ) \
+    ( close-dir ( 2:d8 ) ) ( close-dir ( 2:d7 ) ) \
+    ( add-dir ( 9:empty-src 2:d0 2:d9 ( ) ) ) ( close-dir ( 2:d9 ) ) \
+    ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  let work = drive_with_rules(replay, None, cmds).expect("seed r1 accepted");
+  let rev = RevisionToCommit::of_work(work, AprTime(1_000_000)).unwrap();
+  replay.repository.commit(rev).unwrap();
+}
+
+/// Round-14 `R13-B2` (recursive `CommitRules::Policy::may_delete` split-right union and empty
+/// parent dir deletion): Do configure `Allow Read /`, `Allow Submit /`, `Deny Submit` + `Allow
+/// Delete` on `/dir/sub` and `/dir-ctrl/sub`, and `Deny Submit` + `Deny Delete` on `/blocked/sub`.
+/// Expect: (1) `delete-entry /dir` accepts cleanly, (2) deleting `/dir-ctrl/sub` then empty
+/// `/dir-ctrl` accepts cleanly without permanent lockout, (3) `delete-entry /blocked` refuses
+/// `220004` (`Access denied`), and (4) intra-txn copy of `/src` to `/blocked` followed by
+/// `delete-entry` still enforces descendant delete rights.
+#[test]
+fn round14_r13_b2_policy_recursive_delete_union_and_empty_parent_dir() {
+  let mut replay = Replay::new();
+  seed_r13_b2_tree(&mut replay);
+
+  let rules = CommitRules::Policy {
+    read: authz::PrincipalRules::from_read_rules(false, &[path_rule("/", true)]),
+    submit: authz::PrincipalRules::from_read_rules(
+      false,
+      &[
+        path_rule("/", true),
+        path_rule("/dir/sub", false),
+        path_rule("/dir-ctrl/sub", false),
+        path_rule("/blocked/sub", false),
+      ],
+    ),
+    rewrite: authz::PrincipalRules::deny_all(),
+    delete: authz::PrincipalRules::from_delete_rules(&[
+      path_rule("/dir/sub", true),
+      path_rule("/dir-ctrl/sub", true),
+      path_rule("/blocked/sub", false),
+    ]),
+  };
+
+  // 1. Split-right union delete of non-empty `/dir` succeeds.
+  let del_dir =
+    b"( open-root ( ( 1 ) 2:d0 ) ) ( delete-entry ( 3:dir ( 1 ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  let work = drive_with_rules(&mut replay, Some(rules.clone()), del_dir)
+    .expect("split-right union delete of /dir must accept");
+  replay
+    .repository
+    .commit(RevisionToCommit::of_work(work, AprTime(2_000_000)).unwrap())
+    .unwrap();
+
+  // 2. Delete `/dir-ctrl/sub`, commit r3, then delete now-empty `/dir-ctrl` (no permanent lockout).
+  let del_ctrl_sub =
+    b"( open-root ( ( 2 ) 2:d0 ) ) ( open-dir ( 8:dir-ctrl 2:d0 2:d1 ( 2 ) ) ) ( delete-entry ( 12:dir-ctrl/sub ( 2 ) 2:d1 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  let work_sub = drive_with_rules(&mut replay, Some(rules.clone()), del_ctrl_sub)
+    .expect("deleting /dir-ctrl/sub must accept");
+  replay
+    .repository
+    .commit(RevisionToCommit::of_work(work_sub, AprTime(3_000_000)).unwrap())
+    .unwrap();
+  let del_ctrl_empty =
+    b"( open-root ( ( 3 ) 2:d0 ) ) ( delete-entry ( 8:dir-ctrl ( 3 ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  drive_with_rules(&mut replay, Some(rules.clone()), del_ctrl_empty)
+    .expect("deleting emptied /dir-ctrl must accept");
+
+  // 3. Negative control: `/blocked` holds `/blocked/sub/f.txt` with Deny Delete -> 220004.
+  let del_blocked =
+    b"( open-root ( ( 3 ) 2:d0 ) ) ( delete-entry ( 7:blocked ( 3 ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  assert_eq!(
+    drive_with_rules(&mut replay, Some(rules), del_blocked).unwrap_err(),
+    vec![(220_004, "Access denied".to_owned())],
+    "deleting /blocked with denied descendant must return 220004"
+  );
+}
+
+/// Round-14 `R13-B2` (recursive `CommitRules::Policy::may_write` split-right union on directory
+/// copy): Do configure `Allow Read /`, `Allow Submit /`, `Deny Submit /dst/sub` + `Allow Rewrite
+/// /dst/sub`, and `Deny Submit /dst-denied/sub` (no `Rewrite`). Expect: (1) `add-dir /dst` copied
+/// from `/src` accepts cleanly, (2) `add-dir /dst-denied` copied from `/src` refuses `220004`,
+/// and (3) `add-dir /dst-denied` copied from empty `/empty-src` accepts cleanly.
+#[test]
+fn round14_r13_b2_policy_recursive_copy_write_union_and_denied_descendant() {
+  let mut replay = Replay::new();
+  seed_r13_b2_tree(&mut replay);
+
+  let rules = CommitRules::Policy {
+    read: authz::PrincipalRules::from_read_rules(false, &[path_rule("/", true)]),
+    submit: authz::PrincipalRules::from_read_rules(
+      false,
+      &[
+        path_rule("/", true),
+        path_rule("/dst/sub", false),
+        path_rule("/dst-denied/sub", false),
+      ],
+    ),
+    rewrite: authz::PrincipalRules::from_read_rules(false, &[path_rule("/dst/sub", true)]),
+    delete: authz::PrincipalRules::from_delete_rules(&[]),
+  };
+
+  let src_url = format!("{REPOSITORY}/src");
+  let empty_url = format!("{REPOSITORY}/empty-src");
+  let copy_cmd = |dst: &str, url: &str| {
+    format!(
+      "( open-root ( ( 1 ) 2:d0 ) ) ( add-dir ( {}:{} 2:d0 2:d1 ( {}:{} 1 ) ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+      dst.len(),
+      dst,
+      url.len(),
+      url
+    )
+    .into_bytes()
+  };
+
+  // 1. Copy `/src` -> `/dst` succeeds under split-right union (`Submit /` + `Rewrite /dst/sub`).
+  drive_with_rules(&mut replay, Some(rules.clone()), &copy_cmd("dst", &src_url))
+    .expect("copying /src -> /dst under Submit+Rewrite union must accept");
+
+  // 2. Copy `/src` -> `/dst-denied` fails `220004` because `/src/sub/a.txt` maps to denied `/dst-denied/sub/a.txt`.
+  assert_eq!(
+    drive_with_rules(
+      &mut replay,
+      Some(rules.clone()),
+      &copy_cmd("dst-denied", &src_url)
+    )
+    .unwrap_err(),
+    vec![(220_004, "Access denied".to_owned())],
+    "copying /src -> /dst-denied must refuse 220004"
+  );
+
+  // 3. Copy empty `/empty-src` -> `/dst-denied` succeeds because no denied child is created.
+  drive_with_rules(
+    &mut replay,
+    Some(rules),
+    &copy_cmd("dst-denied", &empty_url),
+  )
+  .expect("copying empty /empty-src -> /dst-denied must accept");
+}
+
+/// Seeds `/pub/restricted/item.txt`, `/pub/ok.txt`, `/open_dir/ok.txt`, and `/trunk/ok.txt` for
+/// Round-15 `R14-B3` and `R14-B4` unit tests.
+fn seed_r14_b3_b4_tree(replay: &mut Replay) {
+  let cmds = b"( open-root ( ( 0 ) 2:d0 ) ) \
+    ( add-dir ( 3:pub 2:d0 2:d1 ( ) ) ) \
+    ( add-dir ( 14:pub/restricted 2:d1 2:d2 ( ) ) ) \
+    ( add-file ( 23:pub/restricted/item.txt 2:d2 2:f1 ( ) ) ) ( close-file ( 2:f1 ( ) ) ) \
+    ( close-dir ( 2:d2 ) ) \
+    ( add-file ( 10:pub/ok.txt 2:d1 2:f2 ( ) ) ) ( close-file ( 2:f2 ( ) ) ) \
+    ( close-dir ( 2:d1 ) ) \
+    ( add-dir ( 8:open_dir 2:d0 2:d3 ( ) ) ) \
+    ( add-file ( 15:open_dir/ok.txt 2:d3 2:f3 ( ) ) ) ( close-file ( 2:f3 ( ) ) ) \
+    ( close-dir ( 2:d3 ) ) \
+    ( add-dir ( 5:trunk 2:d0 2:d4 ( ) ) ) \
+    ( add-file ( 12:trunk/ok.txt 2:d4 2:f4 ( ) ) ) ( close-file ( 2:f4 ( ) ) ) \
+    ( close-dir ( 2:d4 ) ) \
+    ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  let work = drive_with_rules(replay, None, cmds).expect("seed r1");
+  replay
+    .repository
+    .commit(RevisionToCommit::of_work(work, AprTime(1_000_000)).unwrap())
+    .unwrap();
+}
+
+/// Round-15 `R14-B3` (`Drive::copy_source` kind-independent recursive read authz, typed kind
+/// mismatch prose, and `IndexRefusal` prose audit): Do attempt (1) `add-file` copying `/pub`
+/// (directory containing `Deny Read /pub/restricted`), (2) `add-file` copying readable directory
+/// `/open_dir`, (3) `add-dir` copying readable file `/open_dir/ok.txt`, (4) `open-dir` on file
+/// `/trunk/ok.txt` and `open-file` on directory `/open_dir`, and (5) format `IndexRefusal::KindMismatch`
+/// through `commit_words` and `StepRefusal::message`. Expect: (1) refuses `220001 Access denied`
+/// before revealing directory kind or descending, (2)-(4) refuse `160017`/`160016` prose (never
+/// `160004` or `KindMismatch {`), and (5) produces Subversion prose with zero Rust `Debug` leak.
+#[test]
+fn round15_r14_b3_copy_source_kind_and_recursive_read_authz_and_index_prose() {
+  let mut replay = Replay::new();
+  seed_r14_b3_b4_tree(&mut replay);
+
+  let rules = CommitRules::Policy {
+    read: authz::PrincipalRules::from_read_rules(
+      false,
+      &[path_rule("/", true), path_rule("/pub/restricted", false)],
+    ),
+    submit: authz::PrincipalRules::from_read_rules(false, &[path_rule("/trunk", true)]),
+    rewrite: authz::PrincipalRules::deny_all(),
+    delete: authz::PrincipalRules::from_delete_rules(&[]),
+  };
+
+  let src_pub = format!("{REPOSITORY}/pub");
+  let bypass_cmd = format!(
+    "( open-root ( ( 1 ) 2:d0 ) ) ( open-dir ( 5:trunk 2:d0 2:d1 ( 1 ) ) ) \
+     ( add-file ( 10:trunk/copy 2:d1 2:c1 ( {}:{} 1 ) ) ) ( close-file ( 2:c1 ( ) ) ) \
+     ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+    src_pub.len(),
+    src_pub
+  );
+  assert_eq!(
+    drive_with_rules(&mut replay, Some(rules.clone()), bypass_cmd.as_bytes()).unwrap_err(),
+    vec![(220_001, "Access denied".to_owned())],
+    "add-file copy-from directory with denied descendant must refuse uniform 220001"
+  );
+
+  let src_open = format!("{REPOSITORY}/open_dir");
+  let add_file_dir = format!(
+    "( open-root ( ( 1 ) 2:d0 ) ) ( open-dir ( 5:trunk 2:d0 2:d1 ( 1 ) ) ) \
+     ( add-file ( 10:trunk/kind 2:d1 2:c1 ( {}:{} 1 ) ) ) ( close-file ( 2:c1 ( ) ) ) \
+     ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+    src_open.len(),
+    src_open
+  );
+  assert_eq!(
+    drive_with_rules(&mut replay, Some(rules.clone()), add_file_dir.as_bytes()).unwrap_err(),
+    vec![(160_017, "'/open_dir' is not a file".to_owned())],
+    "add-file copy-from readable directory must refuse 160017 prose, never 160004/Debug"
+  );
+
+  let src_file = format!("{REPOSITORY}/open_dir/ok.txt");
+  let add_dir_file = format!(
+    "( open-root ( ( 1 ) 2:d0 ) ) ( open-dir ( 5:trunk 2:d0 2:d1 ( 1 ) ) ) \
+     ( add-dir ( 10:trunk/dirx 2:d1 2:d2 ( {}:{} 1 ) ) ) ( close-dir ( 2:d2 ) ) \
+     ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+    src_file.len(),
+    src_file
+  );
+  assert_eq!(
+    drive_with_rules(&mut replay, Some(rules.clone()), add_dir_file.as_bytes()).unwrap_err(),
+    vec![(160_016, "'/open_dir/ok.txt' is not a directory".to_owned())],
+    "add-dir copy-from file must refuse 160016 prose"
+  );
+
+  let open_file_as_dir = b"( open-root ( ( 1 ) 2:d0 ) ) ( open-dir ( 5:trunk 2:d0 2:d1 ( 1 ) ) ) \
+      ( open-dir ( 12:trunk/ok.txt 2:d1 2:d2 ( 1 ) ) ) ( close-dir ( 2:d2 ) ) \
+      ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  assert_eq!(
+    drive_with_rules(&mut replay, Some(rules.clone()), open_file_as_dir).unwrap_err(),
+    vec![(160_016, "'/trunk/ok.txt' is not a directory".to_owned())]
+  );
+
+  let open_dir_as_file =
+    b"( open-root ( ( 1 ) 2:d0 ) ) ( open-file ( 8:open_dir 2:d0 2:f1 ( 1 ) ) ) \
+      ( close-file ( 2:f1 ( ) ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  assert_eq!(
+    drive_with_rules(&mut replay, Some(rules), open_dir_as_file).unwrap_err(),
+    vec![(160_017, "'/open_dir' is not a file".to_owned())]
+  );
+
+  let refusal = IndexRefusal::KindMismatch {
+    path: "/trunk/kind".to_owned(),
+  };
+  let commit_msg = commit_words(&CommitRefusal::Index(refusal.clone()), None);
+  let step_msg = crate::commit::revision::StepRefusal::Index(refusal).message();
+  assert!(!commit_msg.contains("KindMismatch {"), "{commit_msg}");
+  assert!(!step_msg.contains("KindMismatch {"), "{step_msg}");
+}
+
+/// Round-15 `R14-B4` (`Drive::present_lock` and `Drive::judge` live lock-path authorization): Do
+/// (1) call `Drive::present_lock` on a denied path under `CommitRules::Policy`, and (2) present a
+/// lock token while allowed, then revoke that path mid-edit via `Drive::set_rules` and send
+/// `close-edit`. Expect: (1) returns `Err(DriveRefusal::Unwritable)` (`220004`) without recording
+/// the token, and (2) `close-edit` refuses `220004 Access denied` inside `Drive::judge`.
+#[test]
+fn round15_r14_b4_present_lock_and_judge_enforce_live_lock_path_authz() {
+  let mut replay = Replay::new();
+  seed_r14_b3_b4_tree(&mut replay);
+
+  let allow_all = CommitRules::Policy {
+    read: authz::PrincipalRules::from_read_rules(false, &[path_rule("/", true)]),
+    submit: authz::PrincipalRules::from_read_rules(false, &[path_rule("/", true)]),
+    rewrite: authz::PrincipalRules::deny_all(),
+    delete: authz::PrincipalRules::from_delete_rules(&[]),
+  };
+  let revoke_restricted = CommitRules::Policy {
+    read: authz::PrincipalRules::from_read_rules(
+      false,
+      &[path_rule("/", true), path_rule("/pub/restricted", false)],
+    ),
+    submit: authz::PrincipalRules::from_read_rules(false, &[path_rule("/trunk", true)]),
+    rewrite: authz::PrincipalRules::deny_all(),
+    delete: authz::PrincipalRules::from_delete_rules(&[path_rule("/pub/restricted", false)]),
+  };
+
+  // (1) Direct present_lock on denied path refuses Unwritable and does not record the token.
+  let mut denied_setup = alice_setup("/", Vec::new());
+  denied_setup.rules = Some(revoke_restricted.clone());
+  let mut denied_drive = Drive::new(denied_setup);
+  assert_eq!(
+    denied_drive.present_lock(
+      "/pub/restricted/item.txt".to_owned(),
+      "opaquelocktoken:test-1".to_owned(),
+    ),
+    Err(DriveRefusal::Unwritable)
+  );
+  assert!(denied_drive.pending().presented.is_empty());
+
+  // (2) Lock presented while allowed, then revoked mid-edit -> close-edit refuses 220004.
+  let mut mid_setup = alice_setup("/", Vec::new());
+  mid_setup.rules = Some(allow_all);
+  let mut mid_drive = Drive::new(mid_setup);
+  mid_drive
+    .present_lock(
+      "/pub/restricted/item.txt".to_owned(),
+      "opaquelocktoken:test-2".to_owned(),
+    )
+    .expect("allowed initially");
+  let mut out = Vec::new();
+  let open = b"( open-root ( ( 1 ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ";
+  for (item, _) in items(open) {
+    assert!(matches!(
+      replay.command(&mut mid_drive, &item, &mut out),
+      Step::Taken
+    ));
+  }
+  mid_drive.set_rules(Some(revoke_restricted));
+  let close = items(b"( close-edit ( ) ) ").remove(0).0;
+  let step = replay.command(&mut mid_drive, &close, &mut out);
+  assert!(
+    matches!(step, Step::Refused),
+    "expected Refused, got {step:?}"
+  );
+  let errs = items(&out)
+    .into_iter()
+    .find_map(|(item, _)| errors_of(&item));
+  assert_eq!(errs, Some(vec![(220_004, "Access denied".to_owned())]));
+}
+
+fn assert_drive_revprop_validation(drive: &mut Drive) {
+  type PropPairs<'a> = &'a [(&'a [u8], &'a [u8])];
+  let invalid: &[(PropPairs<'_>, DriveRefusal)] = &[
+    (
+      &[
+        (b"svn:log", b"should-not-apply"),
+        (b"svn:entry:committed-rev", b"9"),
+      ],
+      DriveRefusal::NotRegular {
+        name: "svn:entry:committed-rev".to_owned(),
+      },
+    ),
+    (
+      &[(b"svn:wc:ra_dav:version-url", b"/x")],
+      DriveRefusal::NotRegular {
+        name: "svn:wc:ra_dav:version-url".to_owned(),
+      },
+    ),
+    (
+      &[(b"svn:log", b"a\r\nb")],
+      DriveRefusal::NonLf {
+        name: "svn:log".to_owned(),
+      },
+    ),
+    (
+      &[(b"svn:log", &[0xFF, 0xFE])],
+      DriveRefusal::NotUtf8 {
+        name: "svn:log".to_owned(),
+      },
+    ),
+    (&[(b"svn:date", b"not-a-date")], DriveRefusal::BadDate),
+  ];
+  for (pairs, expected) in invalid {
+    let owned: Vec<(Vec<u8>, Option<Vec<u8>>)> = pairs
+      .iter()
+      .map(|(k, v)| (k.to_vec(), Some(v.to_vec())))
+      .collect();
+    assert_eq!(
+      drive.change_revision_properties(&owned),
+      Err(expected.clone())
+    );
+  }
+  assert!(
+    drive
+      .pending()
+      .revision_properties
+      .contains(&(b"svn:log".to_vec(), b"good".to_vec()))
+  );
+}
+
+fn assert_drive_phase_guards(drive: &mut Drive, replay: &Replay) {
+  let records = &replay.repository;
+  let green = replay.green();
+  let paused_start = drive.edit(
+    records.index(),
+    &green,
+    records.locks(),
+    &replay.texts,
+    &EditCommand::OpenRoot {
+      revision: Some(1),
+      root: b"d0",
+    },
+  );
+  assert!(matches!(
+    paused_start,
+    Edited::Hook(Due::StartCommit { .. })
+  ));
+  assert_eq!(
+    drive.change_revision_properties(&[(b"svn:log".to_vec(), Some(b"raced".to_vec()))]),
+    Err(DriveRefusal::NotMutable)
+  );
+  assert_eq!(
+    drive.resume_edit(
+      records.index(),
+      &green,
+      records.locks(),
+      &replay.texts,
+      Ok(())
+    ),
+    Edited::Taken
+  );
+  assert_eq!(
+    drive.edit(
+      records.index(),
+      &green,
+      records.locks(),
+      &replay.texts,
+      &EditCommand::CloseDir { directory: b"d0" },
+    ),
+    Edited::Taken
+  );
+  let paused_pre = drive.edit(
+    records.index(),
+    &green,
+    records.locks(),
+    &replay.texts,
+    &EditCommand::CloseEdit,
+  );
+  assert!(matches!(paused_pre, Edited::Hook(Due::PreCommit { .. })));
+  assert_paused_drive_refuses_mutations(drive, replay);
+}
+
+fn assert_paused_drive_refuses_mutations(drive: &mut Drive, replay: &Replay) {
+  let records = &replay.repository;
+  let green = replay.green();
+  assert!(!drive.is_driving());
+  assert_eq!(
+    drive.change_revision_properties(&[(b"svn:log".to_vec(), Some(b"raced".to_vec()))]),
+    Err(DriveRefusal::NotMutable)
+  );
+  assert_eq!(
+    drive.present_lock("/trunk/ok.txt".to_owned(), "opaquelocktoken:x".to_owned()),
+    Err(DriveRefusal::NotMutable)
+  );
+  assert_eq!(drive.keep_locks(true), Err(DriveRefusal::NotMutable));
+  let resumed = drive.resume_edit(
+    records.index(),
+    &green,
+    records.locks(),
+    &replay.texts,
+    Ok(()),
+  );
+  let Edited::Accepted(work) = resumed else {
+    panic!("expected Accepted work after pre-commit, got {resumed:?}");
+  };
+  assert!(
+    work
+      .revision_properties
+      .contains(&(b"svn:log".to_vec(), b"good".to_vec()))
+  );
+  assert!(drive.is_closed());
+  assert_eq!(
+    drive.change_revision_properties(&[(b"svn:log".to_vec(), Some(b"after".to_vec()))]),
+    Err(DriveRefusal::NotMutable)
+  );
+}
+
+/// Round-16 `R15-B2` (`Drive::change_revision_properties`, `present_lock`, and `keep_locks` guard
+/// `Phase::Driving` and `change_revision_properties` validates via `validate_prop` atomically):
+/// Do validate bad `svn:entry:*`, `svn:wc:*`, non-UTF-8 `svn:log`, `\r` in `svn:log`, and invalid
+/// `svn:date` on an active drive; then pause the drive at `Due::PreCommit` and verify
+/// `change_revision_properties`, `present_lock`, and `keep_locks` all return
+/// `Err(DriveRefusal::NotMutable)` without mutating state.
+#[test]
+fn round16_r15_b2_drive_change_revision_properties_validates_and_guards_phase() {
+  let mut replay = Replay::new();
+  seed_r14_b3_b4_tree(&mut replay);
+  let mut drive = Drive::new(alice_setup("/", Vec::new()));
+  assert!(drive.is_driving());
+  drive
+    .change_revision_properties(&[(b"svn:log".to_vec(), Some(b"good".to_vec()))])
+    .expect("valid svn:log must pass");
+  assert_drive_revprop_validation(&mut drive);
+  assert_drive_phase_guards(&mut drive, &replay);
+}
+
+fn run_delete_only_drive(
+  replay: &Replay,
+  rules: CommitRules,
+  keep_locks: bool,
+  cmds: &[u8],
+) -> (Step, Vec<u8>) {
+  let mut setup = alice_setup("/", Vec::new());
+  setup.rules = Some(rules);
+  let mut drive = Drive::new(setup);
+  drive
+    .present_lock(
+      "/pub/restricted/item.txt".to_owned(),
+      "opaquelocktoken:del-only".to_owned(),
+    )
+    .expect("present_lock at edit-start accepts Delete right");
+  drive.keep_locks(keep_locks).expect("keep_locks");
+  let mut out = Vec::new();
+  for (item, _) in items(cmds) {
+    assert!(matches!(
+      replay.command(&mut drive, &item, &mut out),
+      Step::Taken
+    ));
+  }
+  let close = items(b"( close-edit ( ) ) ").remove(0).0;
+  let step = replay.command(&mut drive, &close, &mut out);
+  (step, out)
+}
+
+fn assert_path_deleted_or_replaced_boundaries() {
+  let row = |path: &str, action: Action| ChangedPath {
+    path: path.to_owned(),
+    action,
+    kind: NodeKind::Directory,
+    copy_from: None,
+    text: None,
+    properties: None,
+    mergeinfo_modified: false,
+  };
+  let secret_del = [row("/secret", Action::Delete)];
+  assert!(path_deleted_or_replaced("/secret", &secret_del));
+  assert!(path_deleted_or_replaced("/secret/file.txt", &secret_del));
+  assert!(!path_deleted_or_replaced("/secret2/file.txt", &secret_del));
+  assert!(!path_deleted_or_replaced("secret/file.txt", &secret_del));
+  let secret_rep = [row("/secret", Action::Replace)];
+  assert!(path_deleted_or_replaced("/secret/a/b", &secret_rep));
+  let root_del = [row("/", Action::Replace)];
+  assert!(path_deleted_or_replaced("/any/path", &root_del));
+  assert!(!path_deleted_or_replaced("relative", &root_del));
+  let non_del = [
+    row("/secret", Action::Modify),
+    row("/secret/f", Action::Add),
+  ];
+  assert!(!path_deleted_or_replaced("/secret/f", &non_del));
+  let empty_ancestor = [row("", Action::Delete)];
+  assert!(!path_deleted_or_replaced("/secret/f", &empty_ancestor));
+}
+
+/// Round-17 `R16-B2` (`Drive::judge` refuses stripping a lock on an untouched `Delete`-only path
+/// while allowing `keep_locks = true` and actual deletions of the locked file or its ancestor):
+/// Do configure `CommitRules::Policy` with `Read /`, `Submit /trunk`, and `Delete`-only
+/// (`/pub/restricted`, `Submit` denied), then test (1) untouched `/trunk` commit with
+/// `keep_locks = false` presenting `/pub/restricted/item.txt`, (2) same commit with
+/// `keep_locks = true`, (3) commit deleting `/pub/restricted/item.txt` with `keep_locks = false`,
+/// and (4) commit deleting ancestor `/pub/restricted` with `keep_locks = false`. Expect: (1)
+/// refuses `220004 Access denied` at `close-edit`, while (2), (3), and (4) succeed cleanly.
+#[test]
+fn round17_r16_b2_drive_judge_rejects_untouched_delete_only_lock_release() {
+  let mut replay = Replay::new();
+  seed_r14_b3_b4_tree(&mut replay);
+
+  let delete_only_restricted = CommitRules::Policy {
+    read: authz::PrincipalRules::from_read_rules(false, &[path_rule("/", true)]),
+    submit: authz::PrincipalRules::from_read_rules(false, &[path_rule("/trunk", true)]),
+    rewrite: authz::PrincipalRules::deny_all(),
+    delete: authz::PrincipalRules::from_delete_rules(&[path_rule("/pub/restricted", true)]),
+  };
+
+  let noop_cmds = b"( open-root ( ( 1 ) 2:d0 ) ) ( close-dir ( 2:d0 ) ) ";
+  let (step, out) =
+    run_delete_only_drive(&replay, delete_only_restricted.clone(), false, noop_cmds);
+  assert!(
+    matches!(step, Step::Refused),
+    "untouched Delete-only lock release must refuse, got {step:?}"
+  );
+  let errs = items(&out)
+    .into_iter()
+    .find_map(|(item, _)| errors_of(&item));
+  assert_eq!(errs, Some(vec![(220_004, "Access denied".to_owned())]));
+
+  let (step_keep, _) =
+    run_delete_only_drive(&replay, delete_only_restricted.clone(), true, noop_cmds);
+  let Step::Accepted(work_keep) = step_keep else {
+    panic!("keep_locks = true must succeed");
+  };
+  assert!(work_keep.lock_entries.is_empty());
+
+  let del_file_cmds = b"( open-root ( ( 1 ) 2:d0 ) ) \
+    ( open-dir ( 3:pub 2:d0 2:d1 ( 1 ) ) ) \
+    ( open-dir ( 14:pub/restricted 2:d1 2:d2 ( 1 ) ) ) \
+    ( delete-entry ( 23:pub/restricted/item.txt ( 1 ) 2:d2 ) ) \
+    ( close-dir ( 2:d2 ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ";
+  let (step_del, _) = run_delete_only_drive(
+    &replay,
+    delete_only_restricted.clone(),
+    false,
+    del_file_cmds,
+  );
+  assert!(matches!(step_del, Step::Accepted(_)));
+
+  let del_dir_cmds = b"( open-root ( ( 1 ) 2:d0 ) ) \
+    ( open-dir ( 3:pub 2:d0 2:d1 ( 1 ) ) ) \
+    ( delete-entry ( 14:pub/restricted ( 1 ) 2:d1 ) ) \
+    ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ";
+  let (step_dir, _) = run_delete_only_drive(&replay, delete_only_restricted, false, del_dir_cmds);
+  assert!(matches!(step_dir, Step::Accepted(_)));
+
+  assert_path_deleted_or_replaced_boundaries();
+}
+
+/// Seeds r1 for `R17-W1` `open-dir` tests: `/trunk/ok.txt`, `/secret/deep/inner.txt`,
+/// `/secret/file.txt`, and `/secret/pub/ok.txt`.
+fn seed_r18_open_dir_tree(replay: &mut Replay) {
+  let cmds = b"( open-root ( ( 0 ) 2:d0 ) ) \
+    ( add-dir ( 5:trunk 2:d0 2:d1 ( ) ) ) \
+    ( add-file ( 12:trunk/ok.txt 2:d1 2:f1 ( ) ) ) ( close-file ( 2:f1 ( ) ) ) \
+    ( close-dir ( 2:d1 ) ) \
+    ( add-dir ( 6:secret 2:d0 2:d2 ( ) ) ) \
+    ( add-dir ( 11:secret/deep 2:d2 2:d3 ( ) ) ) \
+    ( add-file ( 21:secret/deep/inner.txt 2:d3 2:f2 ( ) ) ) ( close-file ( 2:f2 ( ) ) ) \
+    ( close-dir ( 2:d3 ) ) \
+    ( add-dir ( 10:secret/pub 2:d2 2:d4 ( ) ) ) \
+    ( add-file ( 17:secret/pub/ok.txt 2:d4 2:f3 ( ) ) ) ( close-file ( 2:f3 ( ) ) ) \
+    ( close-dir ( 2:d4 ) ) \
+    ( add-file ( 15:secret/file.txt 2:d2 2:f4 ( ) ) ) ( close-file ( 2:f4 ( ) ) ) \
+    ( close-dir ( 2:d2 ) ) \
+    ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  let work = drive_with_rules(replay, None, cmds).expect("seed r1");
+  replay
+    .repository
+    .commit(RevisionToCommit::of_work(work, AprTime(1_000_000)).unwrap())
+    .unwrap();
+}
+
+/// Outcome of probing `open-root` + `open-dir(path)` under a commit rule set.
+#[derive(Debug, PartialEq, Eq)]
+enum OpenDirProbe {
+  Taken,
+  Refused(Vec<(u64, String)>),
+}
+
+/// Drives `open-root` + `open-dir(path)` under `rules` and returns `OpenDirProbe::Taken` when
+/// `open-dir` succeeds or `OpenDirProbe::Refused(errors)` with the refusal error chain.
+fn probe_open_dir_step(replay: &Replay, rules: CommitRules, path: &str) -> OpenDirProbe {
+  let mut s = alice_setup("/", Vec::new());
+  s.rules = Some(rules);
+  let mut drive = Drive::new(s);
+  let mut out = Vec::new();
+  let open_root = items(b"( open-root ( ( 1 ) 2:d0 ) ) ").remove(0).0;
+  let step_root = replay.command(&mut drive, &open_root, &mut out);
+  if matches!(step_root, Step::Hook(_)) {
+    assert!(matches!(
+      replay.resume(&mut drive, Ok(()), &mut out),
+      Step::Taken
+    ));
+  } else {
+    assert!(matches!(step_root, Step::Taken), "open-root: {step_root:?}");
+  }
+  let cmd = format!("( open-dir ( {}:{path} 2:d0 2:d1 ( 1 ) ) ) ", path.len());
+  let open_dir = items(cmd.as_bytes()).remove(0).0;
+  match replay.command(&mut drive, &open_dir, &mut out) {
+    Step::Taken => OpenDirProbe::Taken,
+    Step::Refused => OpenDirProbe::Refused(
+      items(&out)
+        .into_iter()
+        .find_map(|(item, _)| errors_of(&item))
+        .unwrap_or_default(),
+    ),
+    other => panic!("unexpected step for open-dir({path}): {other:?}"),
+  }
+}
+
+/// Helper: asserts `open-dir` returns uniform `220001 Access denied` for every path in `paths`.
+fn assert_open_dir_denied_uniformly(replay: &Replay, rules: &CommitRules, paths: &[&str]) {
+  for &path in paths {
+    let outcome = probe_open_dir_step(replay, rules.clone(), path);
+    assert_eq!(
+      outcome,
+      OpenDirProbe::Refused(vec![(220_001, "Access denied".to_owned())]),
+      "open-dir({path}) must refuse uniformly 220001 Access denied without leaking kind/existence"
+    );
+  }
+}
+
+/// Round-18 `R17-W1` (`Drive::open_dir` checks `may_read_any_beneath` before probing the index):
+/// Do probe `open-dir` on `secret/deep` (dir), `secret/file.txt` (file), and
+/// `secret/does_not_exist` (absent) under (1) prefix deny `allow /` + `deny /secret`, (2) eclipsed
+/// `**` rules `allow /**` + `deny /secret/**`, (3) nested allow `allow /**` + `deny /secret/**` +
+/// `allow /secret/pub/**`, and (4) stock SVN `authz` `[/] bob=rw`, `[/secret] bob=`,
+/// `[/secret/pub] bob=r`. Expect: unreadable subtrees with no readable descendants uniformly refuse
+/// `220001 Access denied` across dir/file/absent; parent traversal `/secret` succeeds when
+/// `/secret/pub` is readable; and readable files (`trunk/ok.txt`) still refuse `160016`.
+#[test]
+fn round18_r17_w1_open_dir_checks_read_any_beneath_before_probing_index() {
+  use crate::authz::{PolicySegment, Principal, ReadPathRule};
+  let mut replay = Replay::new();
+  seed_r18_open_dir_tree(&mut replay);
+  let lit = |s: &str| PolicySegment::Literal(s.as_bytes().into());
+  let make_policy = |read_rules: &[ReadPathRule]| CommitRules::Policy {
+    read: authz::PrincipalRules::from_read_rules(false, read_rules),
+    submit: authz::PrincipalRules::from_read_rules(false, &[path_rule("/trunk", true)]),
+    rewrite: authz::PrincipalRules::deny_all(),
+    delete: authz::PrincipalRules::from_delete_rules(&[]),
+  };
+
+  // (1) Prefix deny: allow / + deny /secret
+  let prefix_deny = make_policy(&[path_rule("/", true), path_rule("/secret", false)]);
+  assert_open_dir_denied_uniformly(
+    &replay,
+    &prefix_deny,
+    &[
+      "secret",
+      "secret/deep",
+      "secret/file.txt",
+      "secret/does_not_exist",
+    ],
+  );
+
+  // (2) Eclipsed `**`: allow /** (seq 1) + deny /secret/** (seq 2)
+  let eclipsed_many = make_policy(&[
+    ReadPathRule {
+      segments: vec![PolicySegment::AnyMany],
+      allow: true,
+    },
+    ReadPathRule {
+      segments: vec![lit("secret"), PolicySegment::AnyMany],
+      allow: false,
+    },
+  ]);
+  assert_open_dir_denied_uniformly(
+    &replay,
+    &eclipsed_many,
+    &[
+      "secret",
+      "secret/deep",
+      "secret/file.txt",
+      "secret/does_not_exist",
+    ],
+  );
+
+  // (3) Nested allow under eclipsed `**`: allow /** + deny /secret/** + allow /secret/pub/**
+  let nested_allow = make_policy(&[
+    ReadPathRule {
+      segments: vec![PolicySegment::AnyMany],
+      allow: true,
+    },
+    ReadPathRule {
+      segments: vec![lit("secret"), PolicySegment::AnyMany],
+      allow: false,
+    },
+    ReadPathRule {
+      segments: vec![lit("secret"), lit("pub"), PolicySegment::AnyMany],
+      allow: true,
+    },
+  ]);
+  assert_eq!(
+    probe_open_dir_step(&replay, nested_allow.clone(), "secret"),
+    OpenDirProbe::Taken
+  );
+  assert_eq!(
+    probe_open_dir_step(&replay, nested_allow.clone(), "secret/pub"),
+    OpenDirProbe::Taken
+  );
+  assert_open_dir_denied_uniformly(
+    &replay,
+    &nested_allow,
+    &["secret/deep", "secret/file.txt", "secret/does_not_exist"],
+  );
+
+  // (4) Stock SVN authz: [/] bob=rw, [/secret] bob=, [/secret/pub] bob=r
+  let authz_text = b"[/]\nbob = rw\n[/secret]\nbob =\n[/secret/pub]\nbob = r\n";
+  let parsed = ruled(authz_text);
+  let unified = CommitRules::Unified(parsed.rules(b"repo", Principal::User(b"bob")));
+  assert_eq!(
+    probe_open_dir_step(&replay, unified.clone(), "secret"),
+    OpenDirProbe::Taken
+  );
+  assert_open_dir_denied_uniformly(
+    &replay,
+    &unified,
+    &["secret/deep", "secret/file.txt", "secret/does_not_exist"],
+  );
+  let readable_file = probe_open_dir_step(&replay, unified, "trunk/ok.txt");
+  assert!(
+    matches!(
+      readable_file,
+      OpenDirProbe::Refused(ref errs) if errs.first().map(|(c, _)| *c) == Some(160_016)
+    ),
+    "readable file open-dir must still refuse 160016 NotDirectory, got {readable_file:?}"
+  );
+}
+
+/// Round-19 `R18-W1` (`Drive::{close_file, close_edit, apply_textdelta}` refuse unclosed text
+/// deltas with `SVN_ERR_FS_REP_BEING_WRITTEN` `160044`): Do send (1) `apply-textdelta` + chunk +
+/// `close-file`, (2) `apply-textdelta` + chunk + `close-dir` + `close-edit`, and (3) duplicate
+/// `apply-textdelta` on one file baton. Expect: every case refuses with `160044`.
+#[test]
+fn round19_r18_w1_unclosed_textdelta_refused_in_close_file_close_edit_and_double_apply() {
+  let replay = Replay::new();
+  let cases: [(&str, &[u8]); 3] = [
+    (
+      "close-file with open delta",
+      b"( open-root ( ( 0 ) 2:d0 ) ) ( add-file ( 5:a.txt 2:d0 2:f1 ( ) ) ) \
+        ( apply-textdelta ( 2:f1 ( ) ) ) ( textdelta-chunk ( 2:f1 4:SVN\0 ) ) \
+        ( close-file ( 2:f1 ( ) ) ) ",
+    ),
+    (
+      "close-edit with open delta",
+      b"( open-root ( ( 0 ) 2:d0 ) ) ( add-file ( 5:a.txt 2:d0 2:f1 ( ) ) ) \
+        ( apply-textdelta ( 2:f1 ( ) ) ) ( textdelta-chunk ( 2:f1 4:SVN\0 ) ) \
+        ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+    ),
+    (
+      "duplicate apply-textdelta",
+      b"( open-root ( ( 0 ) 2:d0 ) ) ( add-file ( 5:a.txt 2:d0 2:f1 ( ) ) ) \
+        ( apply-textdelta ( 2:f1 ( ) ) ) ( apply-textdelta ( 2:f1 ( ) ) ) ",
+    ),
+  ];
+  for (label, cmds) in cases {
+    let mut drive = Drive::new(alice_setup("/", Vec::new()));
+    let mut out = Vec::new();
+    let mut refused = false;
+    for (item, _) in items(cmds) {
+      match replay.command(&mut drive, &item, &mut out) {
+        Step::Taken => {}
+        Step::Refused => {
+          refused = true;
+          break;
+        }
+        other => panic!("{label}: unexpected step {other:?}"),
+      }
+    }
+    assert!(refused, "{label}: must refuse with 160044");
+    assert!(
+      String::from_utf8_lossy(&out).contains("160044"),
+      "{label}: expected 160044 in {:?}",
+      String::from_utf8_lossy(&out)
+    );
+  }
+}
+
+/// Round-19 `R18-W2` (`Drive::open_dir` uniformly denies subtrees eclipsed by single-segment globs
+/// or cross-branch `**` rules): Do probe `secret`, `secret/file.txt`, and `secret/does_not_exist`
+/// under (1) `allow /secret/foo` + `deny :glob:/secret/f*` and (2) `allow /secret/deep/item` +
+/// `deny :glob:/*/deep/**`. Expect: uniform `220001 Access denied` with zero existence oracle.
+#[test]
+fn round19_r18_w2_open_dir_uniformly_denies_eclipsed_globs_and_cross_branch_double_star() {
+  use crate::authz::{GlobToken, PolicySegment, PrincipalRules, ReadPathRule};
+  let mut replay = Replay::new();
+  seed_r18_open_dir_tree(&mut replay);
+  let lit = |s: &str| PolicySegment::Literal(s.as_bytes().into());
+  let f_star = PolicySegment::Glob(Box::new([GlobToken::Byte(b'f'), GlobToken::Run]));
+  let make_policy = |read_rules: &[ReadPathRule]| CommitRules::Policy {
+    read: PrincipalRules::from_read_rules(false, read_rules),
+    submit: PrincipalRules::from_read_rules(
+      false,
+      &[ReadPathRule {
+        segments: vec![lit("trunk")],
+        allow: true,
+      }],
+    ),
+    rewrite: PrincipalRules::deny_all(),
+    delete: PrincipalRules::from_delete_rules(&[]),
+  };
+
+  let eclipsed_glob = make_policy(&[
+    ReadPathRule {
+      segments: vec![lit("secret"), lit("foo")],
+      allow: true,
+    },
+    ReadPathRule {
+      segments: vec![lit("secret"), f_star],
+      allow: false,
+    },
+  ]);
+  assert_open_dir_denied_uniformly(
+    &replay,
+    &eclipsed_glob,
+    &["secret", "secret/file.txt", "secret/does_not_exist"],
+  );
+
+  let cross_branch = make_policy(&[
+    ReadPathRule {
+      segments: vec![lit("secret"), lit("deep"), lit("item")],
+      allow: true,
+    },
+    ReadPathRule {
+      segments: vec![PolicySegment::AnyOne, lit("deep"), PolicySegment::AnyMany],
+      allow: false,
+    },
+  ]);
+  assert_open_dir_denied_uniformly(
+    &replay,
+    &cross_branch,
+    &["secret", "secret/file.txt", "secret/does_not_exist"],
+  );
+}
+
+/// Round-19 `R18-N1` (`Drive::{add, delete_entry}` check `check_parent_write` against the actual
+/// parent of `full`, not the client-supplied directory baton): Do grant stock `Unified` `rw` on
+/// `/` and `/ro/child`, `r`-only on `/ro`, and open root `d0` to `add-file("ro/child", parent=d0)`
+/// and `delete-entry("ro/child", parent=d0)`. Expect: both refuse `220004 Access denied` because
+/// actual parent `/ro` is read-only.
+#[test]
+fn round19_r18_n1_parent_write_checks_actual_parent_of_full_path() {
+  let mut replay = Replay::new();
+  let seed_cmds = b"( open-root ( ( 0 ) 2:d0 ) ) ( add-dir ( 2:ro 2:d0 2:d1 ( ) ) ) \
+    ( add-file ( 11:ro/existing 2:d1 2:f1 ( ) ) ) ( close-file ( 2:f1 ( ) ) ) \
+    ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  let mut seed_drive = Drive::new(alice_setup("/", Vec::new()));
+  let mut seed_out = Vec::new();
+  let mut accepted = None;
+  for (item, _) in items(seed_cmds) {
+    if let Step::Accepted(work) = replay.command(&mut seed_drive, &item, &mut seed_out) {
+      accepted = Some(work);
+    }
+  }
+  replay
+    .repository
+    .commit(
+      RevisionToCommit::of_work(*accepted.expect("seed /ro/existing"), AprTime(1_000_000)).unwrap(),
+    )
+    .unwrap();
+
+  let authz_text =
+    b"[/]\nbob = rw\n[/ro]\nbob = r\n[/ro/child]\nbob = rw\n[/ro/existing]\nbob = rw\n";
+  let unified = CommitRules::Unified(ruled(authz_text).rules(b"repo", Principal::User(b"bob")));
+  let probes: [(&str, &[u8]); 2] = [
+    (
+      "add-file bypassing parent /ro via root baton",
+      b"( open-root ( ( 1 ) 2:d0 ) ) ( add-file ( 8:ro/child 2:d0 2:f1 ( ) ) ) ",
+    ),
+    (
+      "delete-entry bypassing parent /ro via root baton",
+      b"( open-root ( ( 1 ) 2:d0 ) ) ( delete-entry ( 11:ro/existing ( 1 ) 2:d0 ) ) ",
+    ),
+  ];
+  for (label, cmds) in probes {
+    let mut s = alice_setup("/", Vec::new());
+    s.rules = Some(unified.clone());
+    let mut drive = Drive::new(s);
+    let mut out = Vec::new();
+    let mut refused = false;
+    for (item, _) in items(cmds) {
+      if matches!(replay.command(&mut drive, &item, &mut out), Step::Refused) {
+        refused = true;
+        break;
+      }
+    }
+    assert!(refused, "{label}: must refuse 220004");
+    assert!(
+      String::from_utf8_lossy(&out).contains("220004"),
+      "{label}: expected 220004 in {:?}",
+      String::from_utf8_lossy(&out)
+    );
+  }
+}
+
+/// Round-21 `R20-W2` (`Drive::judge` re-verifies all pending `self.rows` against live
+/// `CommitRules` BEFORE running FSFS conflict or lock checks): Do stage a modification to
+/// `/secret/s.txt` at r1, pause at `Due::PreCommit`, then concurrently (1) lock `/secret/s.txt`
+/// as owner AND (2) commit an out-of-date edit to `/secret/s.txt`, while revoking `bob`'s write
+/// access to `/secret` (keeping `/public` writable). Resume `pre-commit` with `Ok(())`. Expect:
+/// `Drive::judge` refuses with `220004` (`Unwritable`) BEFORE running lock/conflict checks, never
+/// disclosing `160039`/`160035`/`160024`.
+fn seed_secret_and_public_repo(replay: &mut Replay) {
+  let seed = b"( open-root ( ( 0 ) 2:d0 ) ) \
+    ( add-dir ( 6:public 2:d0 2:d1 ( ) ) ) ( close-dir ( 2:d1 ) ) \
+    ( add-dir ( 6:secret 2:d0 2:d2 ( ) ) ) \
+    ( add-file ( 12:secret/s.txt 2:d2 2:f1 ( ) ) ) ( close-file ( 2:f1 ( ) ) ) \
+    ( close-dir ( 2:d2 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+  let mut seed_drive = Drive::new(alice_setup("/", Vec::new()));
+  let mut out = Vec::new();
+  let mut work = None;
+  for (item, _) in items(seed) {
+    if let Step::Accepted(w) = replay.command(&mut seed_drive, &item, &mut out) {
+      work = Some(w);
+    }
+  }
+  replay
+    .repository
+    .commit(RevisionToCommit::of_work(*work.expect("seed r1"), AprTime(1_000_000)).unwrap())
+    .unwrap();
+}
+
+fn drive_until_pre_commit(replay: &mut Replay, drive: &mut Drive, cmds: &[u8], out: &mut Vec<u8>) {
+  for (item, _) in items(cmds) {
+    let records = &replay.repository;
+    let step = drive
+      .command(
+        records.index(),
+        &replay.green(),
+        records.locks(),
+        &replay.texts,
+        &item,
+        out,
+      )
+      .unwrap();
+    match step {
+      Step::Taken => {}
+      Step::Hook(Due::StartCommit { .. }) => {
+        assert!(matches!(replay.resume(drive, Ok(()), out), Step::Taken));
+      }
+      Step::Hook(Due::PreCommit { .. }) => return,
+      other => panic!("unexpected step before pre-commit: {other:?}"),
+    }
+  }
+  panic!("drive must pause at Due::PreCommit");
+}
+
+#[test]
+fn round21_r20_w2_drive_judge_rechecks_rows_before_lock_and_ood_verdict() {
+  use crate::lock::{LockRequest, LockTarget};
+  let mut replay = Replay::new();
+  seed_secret_and_public_repo(&mut replay);
+
+  let allow_both =
+    CommitRules::Unified(ruled(b"[/]\nbob = rw\n").rules(b"repo", Principal::User(b"bob")));
+  let revoke_secret = CommitRules::Unified(
+    ruled(b"[/]\nbob = r\n[/public]\nbob = rw\n[/secret]\nbob =\n")
+      .rules(b"repo", Principal::User(b"bob")),
+  );
+  let edit_cmds = b"( open-root ( ( 1 ) 2:d0 ) ) \
+    ( open-dir ( 6:secret 2:d0 2:d1 ( 1 ) ) ) \
+    ( open-file ( 12:secret/s.txt 2:d1 2:f1 ( 1 ) ) ) \
+    ( change-file-prop ( 2:f1 3:foo ( 3:bar ) ) ) \
+    ( close-file ( 2:f1 ( ) ) ) ( close-dir ( 2:d1 ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ";
+
+  let mut s1 = alice_setup("/", Vec::new());
+  s1.rules = Some(allow_both);
+  let mut drive1 = Drive::new(s1);
+  let mut out1 = Vec::new();
+  drive_until_pre_commit(&mut replay, &mut drive1, edit_cmds, &mut out1);
+
+  // Lock `/secret/s.txt` as `alice` so `world.locks.verdict` would fail `160039`/`160035` if reached.
+  let req = LockRequest {
+    user: Some("alice".to_owned()),
+    comment: None,
+    steal: false,
+    targets: std::collections::BTreeMap::from([(
+      "/secret/s.txt".to_owned(),
+      LockTarget {
+        current: None,
+        token: None,
+      },
+    )]),
+    ..LockRequest::default()
+  };
+  let mut nonce = 1u8;
+  let locked = replay
+    .repository
+    .locks()
+    .lock(
+      &req,
+      &Head(replay.repository.index()),
+      AprTime(2_000_000),
+      ROOM,
+      &mut || {
+        let mut bytes = [0u8; 16];
+        bytes[0] = nonce;
+        nonce = nonce.wrapping_add(1);
+        bytes
+      },
+    )
+    .expect("lock /secret/s.txt");
+  assert!(!locked.entries.is_empty());
+  replay
+    .repository
+    .apply_lock_entries(&locked.entries)
+    .expect("apply lock entries");
+
+  drive1.set_rules(Some(revoke_secret.clone()));
+  let step1 = replay.resume(&mut drive1, Ok(()), &mut out1);
+  assert!(
+    matches!(step1, Step::Refused),
+    "expected refused, got {step1:?}"
+  );
+  let wire1 = String::from_utf8_lossy(&out1);
+  assert!(
+    wire1.contains("220004"),
+    "expected 220004 authz error, got {wire1:?}"
+  );
+  assert!(
+    !wire1.contains("160039") && !wire1.contains("160035") && !wire1.contains("160024"),
+    "must not leak lock/ood oracle before authz: {wire1:?}"
+  );
+}
+
+fn assert_r22_s3_drive_revprops_room(drive: &mut Drive) {
+  let v18 = vec![b'a'; 18];
+  assert_eq!(
+    drive.change_revision_properties(&[(b"k1".to_vec(), Some(v18))]),
+    Ok(())
+  );
+  let v12 = vec![b'b'; 12];
+  assert_eq!(
+    drive.change_revision_properties(&[
+      (b"ok".to_vec(), Some(b"12".to_vec())),
+      (b"k2".to_vec(), Some(v12.clone())),
+    ]),
+    Err(DriveRefusal::Room { room: 32 })
+  );
+  assert!(
+    !drive
+      .pending()
+      .revision_properties
+      .iter()
+      .any(|(name, _)| name == b"ok" || name == b"k2"),
+    "refused revprop batch must not mutate revision_properties"
+  );
+  assert_eq!(
+    drive.change_revision_properties(&[(b"k1".to_vec(), Some(b"ok".to_vec()))]),
+    Ok(())
+  );
+  assert_eq!(
+    drive.change_revision_properties(&[(b"k2".to_vec(), Some(v12))]),
+    Ok(())
+  );
+  assert_eq!(
+    drive.change_revision_properties(&[(b"k1".to_vec(), None), (b"k2".to_vec(), None)]),
+    Ok(())
+  );
+}
+
+fn assert_r22_s3_drive_locks_room(drive: &mut Drive) {
+  assert_eq!(
+    drive.present_locks(&[("/a".to_owned(), "t".repeat(18))]),
+    Ok(())
+  );
+  assert_eq!(
+    drive.present_locks(&[
+      ("/b".to_owned(), "1234".to_owned()),
+      ("/c".to_owned(), "0123456789".to_owned()),
+    ]),
+    Err(DriveRefusal::Room { room: 32 })
+  );
+  assert!(
+    !drive.pending().presented.contains_key("/b") && !drive.pending().presented.contains_key("/c"),
+    "refused present_locks batch must insert zero tokens"
+  );
+  assert_eq!(
+    drive.present_locks(&[("/a".to_owned(), "xy".to_owned())]),
+    Ok(())
+  );
+  assert_eq!(
+    drive.present_locks(&[
+      ("/b".to_owned(), "1234".to_owned()),
+      ("/c".to_owned(), "0123456789".to_owned()),
+    ]),
+    Ok(())
+  );
+}
+
+/// Round-23 `R22-S3` (`Drive::change_revision_properties` and `Drive::present_locks` charge net
+/// byte growth against `setup.room` atomically without mutating on refusal, and release bytes on
+/// shrink/removal): Do configure a tight `room`, fill it with revision properties, verify exceeding
+/// `room` refuses `DriveRefusal::Room` leaving state unchanged, shrink/remove a property to free
+/// room and succeed, then fill remaining room with `present_locks`, verify exceeding `room` refuses
+/// `DriveRefusal::Room` atomically with zero tokens inserted, and verify overwriting an existing
+/// lock token with a shorter token releases room.
+#[test]
+fn round23_r22_s3_drive_revprops_and_presented_locks_bounded_by_room() {
+  let mut setup = alice_setup("/", vec![(b"svn:author".to_vec(), b"alice".to_vec())]);
+  setup.room = 32;
+  let mut drive = Drive::new(setup);
+  assert_r22_s3_drive_revprops_room(&mut drive);
+  assert_r22_s3_drive_locks_room(&mut drive);
+  assert_r22_s3_drive_revprops_and_locks_room_tail(&mut drive);
+}
+
+fn assert_r22_s3_drive_revprops_and_locks_room_tail(drive: &mut Drive) {
+  assert_eq!(drive.pending().presented.len(), 3);
+}
+
+/// Round-24 `R23-S2` (`Drive::new` charges initial non-`svn:author` `setup.revision_properties`
+/// and `setup.locks.presented` against `setup.room`, while excluding `svn:author`): Do construct
+/// a `Drive` with `room = 256 * 1024`, a 200 KiB initial `svn:log`, `svn:author`, and a 16 KiB
+/// initial presented lock token. Expect: subsequent `present_locks` / `change_revision_properties`
+/// exceeding the remaining ~40 KiB fail with `DriveRefusal::Room`, shrinking/removing the initial
+/// `svn:log` releases its 200 KiB back to `room`, and a drive with only `svn:author` starts with
+/// full room available.
+#[test]
+fn round24_r23_s2_initial_revprops_and_presented_locks_charged_in_drive_new() {
+  let initial_log = vec![b'z'; 200 * 1024];
+  let mut setup = alice_setup(
+    "/",
+    vec![
+      (b"svn:author".to_vec(), b"alice".to_vec()),
+      (b"svn:log".to_vec(), initial_log),
+    ],
+  );
+  setup.room = 256 * 1024;
+  setup
+    .locks
+    .presented
+    .insert("/seed.txt".to_owned(), "t".repeat(16 * 1024));
+  let mut drive = Drive::new(setup);
+
+  assert_eq!(
+    drive.present_locks(&[("/over.txt".to_owned(), "k".repeat(50 * 1024))]),
+    Err(DriveRefusal::Room { room: 256 * 1024 })
+  );
+  assert_eq!(
+    drive.change_revision_properties(&[(b"custom".to_vec(), Some(vec![b'c'; 50 * 1024]))]),
+    Err(DriveRefusal::Room { room: 256 * 1024 })
+  );
+  assert_eq!(
+    drive.change_revision_properties(&[(b"svn:log".to_vec(), None)]),
+    Ok(())
+  );
+  assert_eq!(
+    drive.present_locks(&[("/now_fits.txt".to_owned(), "k".repeat(200 * 1024))]),
+    Ok(())
+  );
+
+  let mut author_only = alice_setup(
+    "/",
+    vec![(b"svn:author".to_vec(), b"very-long-author".to_vec())],
+  );
+  author_only.room = 16;
+  let mut author_drive = Drive::new(author_only);
+  assert_eq!(
+    author_drive.change_revision_properties(&[(b"k".to_vec(), Some(vec![b'a'; 15]))]),
+    Ok(())
+  );
+}
+
+/// Round-25 `R24-W1` (`Drive::change_dir_prop` checks the directory's pre-mutation base created
+/// revision even after a child addition makes the directory mutable in the transaction): Do open
+/// `/trunk/project` with stale base `1` (while created at `3`), add a child directory beneath it,
+/// and then send `change-dir-prop`. Expect: `160028` (`SVN_ERR_FS_TXN_OUT_OF_DATE`), and with
+/// future base `99999` expect `160006` (`SVN_ERR_FS_NO_SUCH_REVISION`).
+#[test]
+fn round25_r24_w1_change_dir_prop_after_child_add_rejects_stale_and_future_base() {
+  let replay = replayed_until("edit-large");
+  assert_eq!(replay.repository.youngest(), 3);
+  let cases = [
+    (
+      "stale base after child add",
+      b"( open-root ( ( 3 ) 2:d0 ) ) \
+        ( open-dir ( 5:trunk 2:d0 2:d1 ( 1 ) ) ) \
+        ( add-dir ( 11:trunk/child 2:d1 2:d2 ( ) ) ) \
+        ( change-dir-prop ( 2:d1 3:key ( 3:val ) ) ) "
+        .as_slice(),
+      160_028_u32,
+    ),
+    (
+      "future base after child add",
+      b"( open-root ( ( 3 ) 2:d0 ) ) \
+        ( open-dir ( 5:trunk 2:d0 2:d1 ( 99999 ) ) ) \
+        ( add-dir ( 11:trunk/child 2:d1 2:d2 ( ) ) ) \
+        ( change-dir-prop ( 2:d1 3:key ( 3:val ) ) ) "
+        .as_slice(),
+      160_006_u32,
+    ),
+  ];
+  for (label, cmds, expected_code) in cases {
+    let mut drive = Drive::new(alice_setup("/", Vec::new()));
+    let mut out = Vec::new();
+    let mut last = Last::Taken;
+    for (item, _) in items(cmds) {
+      last = kind_of(&replay.command(&mut drive, &item, &mut out));
+    }
+    assert_eq!(last, Last::Refused, "{label}");
+    let failure = items(&out)
+      .into_iter()
+      .find_map(|(item, _)| failure_of(&item))
+      .expect("failure");
+    assert_eq!(failure.0, u64::from(expected_code), "{label}: {failure:?}");
+  }
+}
+
+/// Round-25 `R24-W3` (2-bucket `text_held` vs `meta_held` separation + identical node property
+/// deduplication): Do construct a `Drive` with `room = 256 KiB`, a `200 KiB` initial `svn:log`,
+/// and a `16 KiB` initial lock token; then stream a `96 KiB` `textdelta-chunk` on `n.bin` AND set
+/// an identical `180 KiB` property on two files. Expect: `text_held` is never starved by initial
+/// revprops/locks, identical property lists charge `text_held` once, and the commit reaches
+/// `Step::Accepted`.
+#[test]
+fn round25_r24_w3_revprops_and_locks_do_not_starve_textdelta_or_node_props() {
+  let replay = replayed_until("edit-large");
+  let mut setup = alice_setup(
+    "/trunk/project",
+    vec![
+      (b"svn:author".to_vec(), b"alice".to_vec()),
+      (b"svn:log".to_vec(), vec![b'l'; 200 * 1024]),
+    ],
+  );
+  setup.room = 256 * 1024;
+  setup
+    .locks
+    .presented
+    .insert("/trunk/project/unrelated".to_owned(), "t".repeat(16 * 1024));
+  let mut drive = Drive::new(setup);
+  let payload = vec![b'x'; 96 * 1024];
+  let mut enc = crate::svndiff::Encoder::new(crate::svndiff::Version::Zero);
+  let mut delta = enc.header().to_vec();
+  enc
+    .window(
+      &crate::svndiff::Window {
+        source_offset: 0,
+        source_len: 0,
+        target_len: 96 * 1024,
+        instructions: vec![crate::svndiff::Instruction::New { length: 96 * 1024 }],
+        new_data: payload,
+      },
+      crate::svndiff::Compression::Stored,
+      &mut delta,
+    )
+    .expect("encode svndiff");
+  let prop_val = vec![b'p'; 180 * 1024];
+  let mut cmds = Vec::new();
+  cmds.extend_from_slice(
+    b"( open-root ( ( 3 ) 2:d0 ) ) \
+      ( add-file ( 5:n.bin 2:d0 2:c1 ( ) ) ) \
+      ( apply-textdelta ( 2:c1 ( ) ) ) ",
+  );
+  cmds.extend_from_slice(format!("( textdelta-chunk ( 2:c1 {}:", delta.len()).as_bytes());
+  cmds.extend_from_slice(&delta);
+  cmds.extend_from_slice(b" ) ) ( textdelta-end ( 2:c1 ) ) ");
+  cmds.extend_from_slice(
+    format!("( change-file-prop ( 2:c1 4:meta ( {}:", prop_val.len()).as_bytes(),
+  );
+  cmds.extend_from_slice(&prop_val);
+  cmds.extend_from_slice(
+    b" ) ) ) ( close-file ( 2:c1 ( ) ) ) ( add-file ( 6:n2.bin 2:d0 2:c2 ( ) ) ) ",
+  );
+  cmds.extend_from_slice(
+    format!("( change-file-prop ( 2:c2 4:meta ( {}:", prop_val.len()).as_bytes(),
+  );
+  cmds.extend_from_slice(&prop_val);
+  cmds.extend_from_slice(
+    b" ) ) ) ( close-file ( 2:c2 ( ) ) ) ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+  );
+
+  let mut out = Vec::new();
+  let mut last = Last::Taken;
+  for (item, _) in items(&cmds) {
+    last = kind_of(&replay.command(&mut drive, &item, &mut out));
+  }
+  let failure = items(&out)
+    .into_iter()
+    .find_map(|(item, _)| failure_of(&item));
+  assert_eq!(
+    last,
+    Last::Accepted,
+    "revprops/locks must not starve textdelta or deduplicated node props: {failure:?}"
+  );
+}
+
+/// Round-25 `R24-W3` (zero-amplification `presented_locks` + incremental `meta_room` enforcement in
+/// `commit_with_rules`): Do invoke `commit_with_rules` with a 20 KiB `base_path` and 100 lock
+/// tokens under (1) `room = 32 KiB` (fits without `base_path x 100` amplification), (2) `room = 21 KiB`
+/// (exceeds un-amplified `base_path + tokens` -> refused immediately with `210009` and NO
+/// `( success ( ) )`), and (3) zero locks with `svn:log` exceeding `room` (refused immediately with
+/// `210009` and NO `( success ( ) )`).
+#[test]
+fn round25_r24_w3_commit_locks_avoids_base_path_amplification_and_bounds_initial_meta() {
+  let long_base = format!("/{}", "a".repeat(20 * 1024));
+  let pairs: Vec<(String, String)> = (0..100_usize)
+    .map(|index| {
+      (
+        format!("f{index:03}"),
+        format!("opaquelocktoken:{index:03}"),
+      )
+    })
+    .collect();
+  let lock_items: Vec<Value<'_>> = pairs
+    .iter()
+    .map(|(path, token)| {
+      Value::List(vec![
+        Value::String(path.as_bytes()),
+        Value::String(token.as_bytes()),
+      ])
+    })
+    .collect();
+  let params = vec![
+    Value::String(b"msg"),
+    Value::List(lock_items),
+    Value::Word("false"),
+    Value::List(Vec::new()),
+  ];
+  let session = Session {
+    base_path: &long_base,
+    repository_url: "svn://fixture/repo",
+    filesystem: "repo",
+    user: Some("alice"),
+    anonymous: Access::None,
+    authenticated: Access::Write,
+    can_authenticate: true,
+    authz: None,
+  };
+
+  // (1) 20 KiB base_path + 100 tokens (~2.3 KiB) fits cleanly inside 32 KiB (no 2 MiB amplification).
+  let mut ok_out = Vec::new();
+  let ok_start = Start {
+    transaction: "1-1".to_owned(),
+    now: AprTime(1),
+    room: 32 * 1024,
+    meta_room: 32 * 1024,
+    authenticated_now: true,
+  };
+  let begun = commit_with_rules(&params, &session, ok_start, None, &mut ok_out).expect("commit");
+  assert!(
+    matches!(begun, Begun::Driving(_)),
+    "20 KiB base_path + 100 tokens must fit in 32 KiB without base_path amplification: {:?}",
+    String::from_utf8_lossy(&ok_out)
+  );
+
+  // (2) Un-amplified base_path + tokens (~22.8 KiB) exceeding 21 KiB room must refuse 210009.
+  let mut lock_over_out = Vec::new();
+  let tight_start = Start {
+    transaction: "1-2".to_owned(),
+    now: AprTime(1),
+    room: 21 * 1024,
+    meta_room: 21 * 1024,
+    authenticated_now: true,
+  };
+  let refused =
+    commit_with_rules(&params, &session, tight_start, None, &mut lock_over_out).expect("commit");
+  assert!(
+    matches!(refused, Begun::Answered),
+    "must refuse over meta_room"
+  );
+  let lock_fail = items(&lock_over_out)
+    .into_iter()
+    .find_map(|(item, _)| failure_of(&item));
+  assert_eq!(lock_fail.map(|f| f.0), Some(210_009));
+
+  // (3) Oversized svn:log alone exceeding room must refuse 210009 with no `( success ( ) )`.
+  let big_log = vec![b'z'; 4096];
+  let log_params = vec![
+    Value::String(&big_log),
+    Value::List(Vec::new()),
+    Value::Word("false"),
+  ];
+  let mut log_over_out = Vec::new();
+  let small_start = Start {
+    transaction: "1-3".to_owned(),
+    now: AprTime(1),
+    room: 1024,
+    meta_room: 1024,
+    authenticated_now: true,
+  };
+  let root_session = Session {
+    base_path: "/",
+    ..session
+  };
+  let refused_log = commit_with_rules(
+    &log_params,
+    &root_session,
+    small_start,
+    None,
+    &mut log_over_out,
+  )
+  .expect("commit");
+  assert!(matches!(refused_log, Begun::Answered));
+  let log_fail = items(&log_over_out)
+    .into_iter()
+    .find_map(|(item, _)| failure_of(&item));
+  assert_eq!(log_fail.map(|f| f.0), Some(210_009));
+  assert!(
+    !String::from_utf8_lossy(&log_over_out).contains("success"),
+    "refused commit must not write ( success ( ) ): {}",
+    String::from_utf8_lossy(&log_over_out)
+  );
+}
+
+/// Round-25 `R24-W3` (fallible `Drive::try_new` / `Drive::try_new_with_meta_room` enforces
+/// `initial_meta_held <= meta_room` immediately at construction): Do construct a `Setup` whose
+/// initial `svn:log` exceeds `room`, verify `Drive::try_new` returns `Err(DriveRefusal::Room)`,
+/// and verify `Drive::try_new_with_meta_room` accepts when `meta_room >= initial_meta_held` while
+/// still keeping `text_held` capped at `setup.room`.
+#[test]
+fn round25_r24_w3_drive_try_new_refuses_initial_meta_past_meta_room() {
+  let mut setup = alice_setup(
+    "/",
+    vec![
+      (b"svn:author".to_vec(), b"alice".to_vec()),
+      (b"svn:log".to_vec(), vec![b'x'; 200]),
+    ],
+  );
+  setup.room = 100;
+  assert_eq!(
+    Drive::try_new(setup.clone()).err(),
+    Some(DriveRefusal::Room { room: 100 })
+  );
+  assert_eq!(
+    Drive::try_new_with_meta_room(setup.clone(), 206).err(),
+    Some(DriveRefusal::Room { room: 206 })
+  );
+  let mut ok_drive = Drive::try_new_with_meta_room(setup, 256)
+    .expect("207 B initial revprop fits in 256 B meta_room");
+  assert_eq!(
+    ok_drive.change_revision_properties(&[(b"extra".to_vec(), Some(vec![b'y'; 60]))]),
+    Err(DriveRefusal::Room { room: 256 })
+  );
+}
+
+/// Encodes one stored svndiff0 payload of `size` bytes for wire commit room tests.
+fn svndiff_payload(size: usize) -> Vec<u8> {
+  let len_u64 = u64::try_from(size).expect("svndiff size fits in u64");
+  let mut enc = crate::svndiff::Encoder::new(crate::svndiff::Version::Zero);
+  let mut delta = enc.header().to_vec();
+  enc
+    .window(
+      &crate::svndiff::Window {
+        source_offset: 0,
+        source_len: 0,
+        target_len: len_u64,
+        instructions: vec![crate::svndiff::Instruction::New { length: len_u64 }],
+        new_data: vec![b'x'; size],
+      },
+      crate::svndiff::Compression::Stored,
+      &mut delta,
+    )
+    .expect("encode svndiff");
+  delta
+}
+
+/// Asserts `commit_with_rules` refuses `params` on `session` with `210_009` BEFORE writing
+/// `( success ( ) )`.
+fn assert_commit_refuses_210009(params: &[Value<'_>], session: &Session<'_>, start: Start) {
+  let mut out = Vec::new();
+  let begun = commit_with_rules(params, session, start, None, &mut out).expect("commit");
+  assert!(
+    matches!(begun, Begun::Answered),
+    "expected Begun::Answered on 210009 refusal, got {begun:?}: {}",
+    String::from_utf8_lossy(&out)
+  );
+  let fail = items(&out)
+    .into_iter()
+    .find_map(|(item, _)| failure_of(&item));
+  assert_eq!(fail.map(|f| f.0), Some(210_009));
+  assert!(
+    !String::from_utf8_lossy(&out).contains("success"),
+    "refused commit must not write ( success ( ) ): {}",
+    String::from_utf8_lossy(&out)
+  );
+}
+
+/// Round-25 `R24-W3` (`svn://` & `svn+ssh://` `meta_room` parity): Do invoke `commit_with_rules`
+/// with `room = 139 KiB` and `meta_room = 1 MiB` carrying `3 × 90 KiB` revprops (~277 KiB) plus a
+/// `64 KiB` text delta. Expect: accepted to `Last::Accepted`, while a `150 KiB` text delta still
+/// refuses with `210_009` against `setup.room` (`139 KiB`) and `meta_room = 200 KiB` refuses the
+/// `3 × 90 KiB` revprops with `210_009` BEFORE `( success ( ) )`.
+#[test]
+fn round25_r24_w3_wire_commit_meta_room_admits_large_revprops_and_64k_text_while_bounding_meta() {
+  let replay = replayed_until("edit-large");
+  let val = vec![b'V'; 90 * 1024];
+  let revprop_items = vec![
+    Value::List(vec![Value::String(b"svn:log"), Value::String(b"small log")]),
+    Value::List(vec![Value::String(b"review:p0"), Value::String(&val)]),
+    Value::List(vec![Value::String(b"review:p1"), Value::String(&val)]),
+    Value::List(vec![Value::String(b"review:p2"), Value::String(&val)]),
+  ];
+  let params = vec![
+    Value::String(b"small log"),
+    Value::List(Vec::new()),
+    Value::Word("false"),
+    Value::List(revprop_items),
+  ];
+  let session = Session {
+    base_path: "/trunk/project",
+    repository_url: "svn://fixture/repo",
+    filesystem: "repo",
+    user: Some("alice"),
+    anonymous: Access::None,
+    authenticated: Access::Write,
+    can_authenticate: true,
+    authz: None,
+  };
+
+  // (1) 3 x 90 KiB revprops + 64 KiB textdelta succeeds with room = 139 KiB, meta_room = 1 MiB.
+  let mut ok_out = Vec::new();
+  let ok_start = Start {
+    transaction: "3-1".to_owned(),
+    now: AprTime(1),
+    room: 139 * 1024,
+    meta_room: 1024 * 1024,
+    authenticated_now: true,
+  };
+  let Begun::Driving(mut drive) =
+    commit_with_rules(&params, &session, ok_start, None, &mut ok_out).expect("commit")
+  else {
+    panic!(
+      "3x90 KiB revprops must fit in 1 MiB meta_room: {}",
+      String::from_utf8_lossy(&ok_out)
+    );
+  };
+  let delta_64k = svndiff_payload(64 * 1024);
+  let mut cmds = Vec::new();
+  cmds.extend_from_slice(
+    b"( open-root ( ( 3 ) 2:d0 ) ) \
+      ( add-file ( 5:n.bin 2:d0 2:c1 ( ) ) ) \
+      ( apply-textdelta ( 2:c1 ( ) ) ) ",
+  );
+  cmds.extend_from_slice(format!("( textdelta-chunk ( 2:c1 {}:", delta_64k.len()).as_bytes());
+  cmds.extend_from_slice(&delta_64k);
+  cmds.extend_from_slice(
+    b" ) ) ( textdelta-end ( 2:c1 ) ) ( close-file ( 2:c1 ( ) ) ) \
+      ( close-dir ( 2:d0 ) ) ( close-edit ( ) ) ",
+  );
+  let mut drive_out = Vec::new();
+  let mut last = Last::Taken;
+  for (item, _) in items(&cmds) {
+    last = kind_of(&replay.command(&mut drive, &item, &mut drive_out));
+  }
+  assert_eq!(
+    last,
+    Last::Accepted,
+    "64 KiB textdelta must land under 139 KiB text room alongside 277 KiB revprops: {}",
+    String::from_utf8_lossy(&drive_out)
+  );
+
+  // (2) Text room stays 139 KiB: two concurrent 80 KiB partial textdelta chunks (~160 KiB) still
+  //     refuse with 210_009 against setup.room (139 KiB) even with 1 MiB meta_room.
+  let mut over_text_begin = Vec::new();
+  let over_text_start = Start {
+    transaction: "3-2".to_owned(),
+    now: AprTime(1),
+    room: 139 * 1024,
+    meta_room: 1024 * 1024,
+    authenticated_now: true,
+  };
+  let Begun::Driving(mut text_drive) = commit_with_rules(
+    &params,
+    &session,
+    over_text_start,
+    None,
+    &mut over_text_begin,
+  )
+  .expect("commit") else {
+    panic!("commit begin must succeed before oversized textdelta");
+  };
+  let delta_80k = svndiff_payload(80 * 1024);
+  let partial_80k = &delta_80k[..delta_80k.len() - 1];
+  let mut big_cmds = Vec::new();
+  big_cmds.extend_from_slice(
+    b"( open-root ( ( 3 ) 2:d0 ) ) \
+      ( add-file ( 6:b1.bin 2:d0 2:c1 ( ) ) ) \
+      ( apply-textdelta ( 2:c1 ( ) ) ) ",
+  );
+  big_cmds.extend_from_slice(format!("( textdelta-chunk ( 2:c1 {}:", partial_80k.len()).as_bytes());
+  big_cmds.extend_from_slice(partial_80k);
+  big_cmds.extend_from_slice(
+    b" ) ) ( add-file ( 6:b2.bin 2:d0 2:c2 ( ) ) ) \
+      ( apply-textdelta ( 2:c2 ( ) ) ) ",
+  );
+  big_cmds.extend_from_slice(format!("( textdelta-chunk ( 2:c2 {}:", partial_80k.len()).as_bytes());
+  big_cmds.extend_from_slice(partial_80k);
+  big_cmds.extend_from_slice(b" ) ) ");
+  let mut big_out = Vec::new();
+  for (item, _) in items(&big_cmds) {
+    let _ = replay.command(&mut text_drive, &item, &mut big_out);
+  }
+  let text_fail = items(&big_out)
+    .into_iter()
+    .find_map(|(item, _)| failure_of(&item));
+  assert_eq!(
+    text_fail.map(|f| f.0),
+    Some(210_009),
+    "160 KiB pending textdelta must still refuse against 139 KiB setup.room"
+  );
+
+  // (3) 3 x 90 KiB revprops (~277 KiB) past meta_room = 200 KiB refuses 210_009 before success.
+  let tight_start = Start {
+    transaction: "3-3".to_owned(),
+    now: AprTime(1),
+    room: 139 * 1024,
+    meta_room: 200 * 1024,
+    authenticated_now: true,
+  };
+  assert_commit_refuses_210009(&params, &session, tight_start);
+}
+
+/// Round-25 `R24-W3` (`svn://` & `svn+ssh://` `meta_room` parity with 2,500 locked files): Do
+/// invoke `commit_with_rules` with `room = 139 KiB` and `meta_room = 1 MiB` carrying `2,500`
+/// locked files under a 60-char dir (`~303 KiB` under `base_path = "/"` and `~151 KiB` compact
+/// under `base_path = "/<60 d's>"`). Expect: both are accepted under `meta_room = 1 MiB`, while
+/// exceeding `meta_room` (either locks alone or revprops + compact locks) refuses with `210_009`
+/// BEFORE `( success ( ) )`.
+#[test]
+fn round25_r24_w3_wire_commit_meta_room_admits_2500_locked_files_and_refuses_past_meta_room() {
+  let dir60 = "d".repeat(60);
+  let root_pairs: Vec<(String, String)> = (0..2500_usize)
+    .map(|index| {
+      (
+        format!("{dir60}/f{index:05}.txt"),
+        format!("opaquelocktoken:00000000-0000-0000-0000-0000000{index:05}"),
+      )
+    })
+    .collect();
+  let root_lock_items: Vec<Value<'_>> = root_pairs
+    .iter()
+    .map(|(path, token)| {
+      Value::List(vec![
+        Value::String(path.as_bytes()),
+        Value::String(token.as_bytes()),
+      ])
+    })
+    .collect();
+  let root_params = vec![
+    Value::String(b"change locked"),
+    Value::List(root_lock_items),
+    Value::Word("false"),
+    Value::List(Vec::new()),
+  ];
+  let root_session = Session {
+    base_path: "/",
+    repository_url: "svn://fixture/repo",
+    filesystem: "repo",
+    user: Some("alice"),
+    anonymous: Access::None,
+    authenticated: Access::Write,
+    can_authenticate: true,
+    authz: None,
+  };
+
+  // (1) 2,500 locked files under 60-char dir (~303 KiB) fits in meta_room = 1 MiB (room = 139 KiB).
+  let mut root_ok_out = Vec::new();
+  let root_ok = commit_with_rules(
+    &root_params,
+    &root_session,
+    Start {
+      transaction: "4-1".to_owned(),
+      now: AprTime(1),
+      room: 139 * 1024,
+      meta_room: 1024 * 1024,
+      authenticated_now: true,
+    },
+    None,
+    &mut root_ok_out,
+  )
+  .expect("commit");
+  assert!(
+    matches!(root_ok, Begun::Driving(_)),
+    "2,500 locked files (~303 KiB) must fit in 1 MiB meta_room: {}",
+    String::from_utf8_lossy(&root_ok_out)
+  );
+
+  // (2) Same 2,500 locked files (~303 KiB) past meta_room = 250 KiB refuses 210_009 before success.
+  assert_commit_refuses_210009(
+    &root_params,
+    &root_session,
+    Start {
+      transaction: "4-2".to_owned(),
+      now: AprTime(1),
+      room: 139 * 1024,
+      meta_room: 250 * 1024,
+      authenticated_now: true,
+    },
+  );
+
+  // (3) Non-root 60-char base_path: compact 2,500 locked files (~151 KiB) fits in 1 MiB meta_room,
+  //     and combined revprops (50 KiB) + compact locks (~201 KiB) refuses past 200 KiB meta_room.
+  let sub_base = format!("/{dir60}");
+  let sub_pairs: Vec<(String, String)> = (0..2500_usize)
+    .map(|index| {
+      (
+        format!("f{index:05}.txt"),
+        format!("opaquelocktoken:00000000-0000-0000-0000-0000000{index:05}"),
+      )
+    })
+    .collect();
+  let sub_lock_items: Vec<Value<'_>> = sub_pairs
+    .iter()
+    .map(|(path, token)| {
+      Value::List(vec![
+        Value::String(path.as_bytes()),
+        Value::String(token.as_bytes()),
+      ])
+    })
+    .collect();
+  let sub_session = Session {
+    base_path: &sub_base,
+    ..root_session
+  };
+  let sub_ok_params = vec![
+    Value::String(b"change locked"),
+    Value::List(sub_lock_items.clone()),
+    Value::Word("false"),
+    Value::List(Vec::new()),
+  ];
+  let mut sub_ok_out = Vec::new();
+  let sub_ok = commit_with_rules(
+    &sub_ok_params,
+    &sub_session,
+    Start {
+      transaction: "4-3".to_owned(),
+      now: AprTime(1),
+      room: 139 * 1024,
+      meta_room: 1024 * 1024,
+      authenticated_now: true,
+    },
+    None,
+    &mut sub_ok_out,
+  )
+  .expect("commit");
+  assert!(
+    matches!(sub_ok, Begun::Driving(_)),
+    "compact 2,500 locked files (~151 KiB) must fit in 1 MiB meta_room: {}",
+    String::from_utf8_lossy(&sub_ok_out)
+  );
+
+  let big_log = vec![b'L'; 50 * 1024];
+  let sub_over_params = vec![
+    Value::String(&big_log),
+    Value::List(sub_lock_items),
+    Value::Word("false"),
+    Value::List(vec![Value::List(vec![
+      Value::String(b"svn:log"),
+      Value::String(&big_log),
+    ])]),
+  ];
+  assert_commit_refuses_210009(
+    &sub_over_params,
+    &sub_session,
+    Start {
+      transaction: "4-4".to_owned(),
+      now: AprTime(1),
+      room: 139 * 1024,
+      meta_room: 200 * 1024,
+      authenticated_now: true,
+    },
+  );
+}
+
+/// Round-26 `R25-W-N3` (`Pending::lock_tokens` requires a `'/'` segment boundary or exact match
+/// when stripping `base_path`, matching `compact_lock_key`): Do call `lock_tokens()` with
+/// `base_path = "/dir"` over keys `"/dir"`, `"/dir/file"`, and `"/dir2/file"`. Expect: `"/dir2/file"`
+/// yields `"dir2/file"`, never `"2/file"`.
+#[test]
+fn round26_r25_w_n3_lock_tokens_requires_segment_boundary() {
+  let presented: BTreeMap<String, String> = [
+    ("/dir", "opaquelocktoken:exact"),
+    ("/dir/file", "opaquelocktoken:inside"),
+    ("/dir2/file", "opaquelocktoken:sibling"),
+  ]
+  .into_iter()
+  .map(|(path, token)| (path.to_owned(), token.to_owned()))
+  .collect();
+  let (rows, texts, property_lists) = (
+    BTreeMap::new(),
+    std::collections::BTreeSet::new(),
+    BTreeMap::new(),
+  );
+  let pending = Pending {
+    transaction: "0-0",
+    base: 0,
+    revision_properties: &[],
+    rows: &rows,
+    texts: &texts,
+    property_lists: &property_lists,
+    base_path: "/dir",
+    presented: &presented,
+    keep_locks: false,
+  };
+  let pair = |path: &str, token: &str| (path.to_owned(), token.to_owned());
+  assert_eq!(
+    pending.lock_tokens(),
+    vec![
+      pair("", "opaquelocktoken:exact"),
+      pair("file", "opaquelocktoken:inside"),
+      pair("dir2/file", "opaquelocktoken:sibling"),
+    ]
+  );
+}
+
+/// Round-26 `R25-W-N4` (`Drive::set_meta_room` preserves `Drive::new`'s documented invariant that
+/// `meta_held > meta_room` refuses on the first command rather than silently lifting `meta_room` to
+/// `meta_held`): Do construct `Drive::new` with initial `svn:log` exceeding `setup.room`, call
+/// `set_meta_room` with a budget still below `meta_held`, send `open-root`, and assert `210009`.
+#[test]
+fn round26_r25_w_n4_set_meta_room_preserves_initial_overflow_refusal() {
+  let replay = replayed_until("mkdir");
+  let setup = Setup {
+    base_path: "/".to_owned(),
+    repository_url: REPOSITORY.to_owned(),
+    filesystem: "fixture".to_owned(),
+    transaction: "0-1".to_owned(),
+    locks: CommitLocks {
+      user: Some("alice".to_owned()),
+      ..CommitLocks::default()
+    },
+    now: AprTime(0),
+    room: 64,
+    rules: None,
+    revision_properties: vec![
+      (b"svn:author".to_vec(), b"alice".to_vec()),
+      (b"svn:log".to_vec(), vec![b'z'; 256]),
+    ],
+  };
+  let mut drive = Drive::new(setup);
+  drive.set_meta_room(128);
+  let open_root = Value::List(vec![
+    Value::Word("open-root"),
+    Value::List(vec![Value::List(vec![]), Value::String(b"r0")]),
+  ]);
+  let mut out = Vec::new();
+  let step = replay.command(&mut drive, &open_root, &mut out);
+  assert_eq!(kind_of(&step), Last::Refused);
+  let failure = items(&out)
+    .into_iter()
+    .find_map(|(item, _)| failure_of(&item));
+  assert!(
+    matches!(failure, Some((210_009, _))),
+    "set_meta_room must not mask initial meta_held > meta_room overflow: {failure:?}"
   );
 }

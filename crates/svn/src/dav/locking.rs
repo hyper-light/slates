@@ -126,6 +126,10 @@ const HTTP_CONFLICT: u16 = 409;
 /// Format: RFC 9110 §15.5.13.
 const HTTP_PRECONDITION_FAILED: u16 = 412;
 
+/// HTTP 413, Content Too Large.
+/// Format: RFC 9110 §15.5.14.
+const HTTP_CONTENT_TOO_LARGE: u16 = 413;
+
 /// HTTP 423, Locked.
 /// Format: RFC 4918 §11.3.
 const HTTP_LOCKED: u16 = 423;
@@ -142,6 +146,11 @@ const HTTP_NOT_IMPLEMENTED: u16 = 501;
 /// Format: `svn_error_codes.h`, the filesystem category's start (160,000) plus 13 and plus 6.
 const NOT_FOUND_CODES: [u32; 2] = [160_013, 160_006];
 
+/// `SVN_ERR_RA_NOT_AUTHORIZED`, `SVN_ERR_AUTHZ_ROOT_UNREADABLE`, `SVN_ERR_AUTHZ_UNREADABLE`, and
+/// `SVN_ERR_AUTHZ_UNWRITABLE`, which `dav_svn__convert_err` answers 403 (`mod_dav_svn/util.c`).
+/// Format: `svn_error_codes.h`, RA category (170,000) + 1 and authz category (220,000) + 0, 1, 4.
+const FORBIDDEN_CODES: [u32; 4] = [170_001, 220_000, 220_001, 220_004];
+
 /// `SVN_ERR_FS_LOCK_OWNER_MISMATCH` and `SVN_ERR_FS_PATH_ALREADY_LOCKED`, which `dav_svn__convert_err` answers 423.
 /// Format: `svn_error_codes.h`, the filesystem category's start (160,000) plus 39 and plus 35.
 const LOCKED_CODES: [u32; 2] = [160_039, 160_035];
@@ -153,6 +162,26 @@ const SVN_ERR_UNSUPPORTED_FEATURE: u32 = 200_007;
 /// `SVN_ERR_FS_PROP_BASEVALUE_MISMATCH`, which `dav_svn__convert_err` answers 412.
 /// Format: `svn_error_codes.h`, the filesystem category's start (160,000) plus 49.
 const SVN_ERR_FS_PROP_BASEVALUE_MISMATCH: u32 = 160_049;
+
+/// `SVN_ERR_BAD_PROPERTY_VALUE`, which maps to HTTP `400 Bad Request` across commit and revprop
+/// property validation (`A-947` Round 23 `R22-S4`).
+/// Format: `svn_error_codes.h`, the bad-argument category's start (125,000) plus 5.
+const SVN_ERR_BAD_PROPERTY_VALUE: u32 = 125_005;
+
+/// `SVN_ERR_FS_CONFLICT` and `SVN_ERR_FS_TXN_OUT_OF_DATE`, which `dav_svn__convert_err` answers
+/// `409 Conflict` (`mod_dav_svn/util.c`, `A-947` Round-25 `R24-W1`).
+/// Format: `svn_error_codes.h`, the filesystem category's start (160,000) plus 24 and plus 28.
+const CONFLICT_CODES: [u32; 2] = [160_024, 160_028];
+
+/// Subversion's sentinel for an unspecified revision (`SVN_INVALID_REVNUM = -1`), sent in
+/// `X-SVN-Version-Name: -1` (`A-947` Round-25 `R24-W2`).
+/// Format: `subversion/include/svn_types.h` (`SVN_INVALID_REVNUM`).
+const SVN_INVALID_REVNUM_TEXT: &str = "-1";
+
+/// `SVN_ERR_RA_SVN_REQUEST_SIZE`, which maps to HTTP `413 Content Too Large` across all DAV
+/// commit and report endpoints (`A-947` Round 24 `R23-S1`).
+/// Format: `svn_error_codes.h`, the ra_svn category's start (210,000) plus 9.
+const SVN_ERR_RA_SVN_REQUEST_SIZE: u32 = 210_009;
 
 /// What `dav_svn__sanitize_error` puts in place of a lock request's error it does not name.
 /// Format: `lock.c` `append_locks` 841.
@@ -658,17 +687,21 @@ fn parent_is_directory(path: &str, head: &impl HeadView) -> Result<(), MethodRef
   }
 }
 
-/// `X-SVN-Version-Name`'s revision: none for no header or a negative number, refused unless decimal.
+/// `X-SVN-Version-Name`'s revision: none for no header or `SVN_INVALID_REVNUM` (`"-1"`), refused
+/// unless an ASCII-digit unsigned decimal revision (`A-947` Round-25 `R24-W2`, Round-26 `R25-W-N1`).
 fn version_name(header: Option<&str>) -> Result<Option<u64>, MethodRefusal> {
-  let Some(value) = header.map(str::trim) else {
-    return Ok(None);
-  };
-  let number = value
-    .parse::<i64>()
-    .map_err(|_| MethodRefusal::VersionName {
+  match header.map(str::trim) {
+    None | Some(SVN_INVALID_REVNUM_TEXT) => Ok(None),
+    Some(value) if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => value
+      .parse::<u64>()
+      .map(Some)
+      .map_err(|_| MethodRefusal::VersionName {
+        value: value.to_owned(),
+      }),
+    Some(value) => Err(MethodRefusal::VersionName {
       value: value.to_owned(),
-    })?;
-  Ok(u64::try_from(number).ok())
+    }),
+  }
 }
 
 /// LOCK's answer to the lock table's decision for its path: the new lock's discovery, or the refusal as `append_locks`
@@ -912,11 +945,20 @@ fn malformed_token_message(token: &str) -> String {
   format!("Lock token '{token}' is not ASCII or is a control character at byte {at}")
 }
 
-/// The status `dav_svn__convert_err` gives a Subversion error (`util.c` 140-157): its own for the codes it maps, else
-/// `status`, the one its caller suggests (the lock verbs' 500, a log-report's 400).
+/// The status `dav_svn__convert_err` gives a Subversion error (`util.c` 140-157): its own for the codes it maps
+/// (`400`, `413`, `404`, `403`, `501`, `423`, `412`), else `status`, the one its caller suggests (the lock verbs' 500, a
+/// log-report's 400).
 pub fn convert_status(code: u32, status: u16) -> u16 {
-  if NOT_FOUND_CODES.contains(&code) {
+  if code == SVN_ERR_BAD_PROPERTY_VALUE {
+    HTTP_BAD_REQUEST
+  } else if code == SVN_ERR_RA_SVN_REQUEST_SIZE {
+    HTTP_CONTENT_TOO_LARGE
+  } else if NOT_FOUND_CODES.contains(&code) {
     HTTP_NOT_FOUND
+  } else if CONFLICT_CODES.contains(&code) {
+    HTTP_CONFLICT
+  } else if FORBIDDEN_CODES.contains(&code) {
+    HTTP_FORBIDDEN
   } else if code == SVN_ERR_UNSUPPORTED_FEATURE {
     HTTP_NOT_IMPLEMENTED
   } else if LOCKED_CODES.contains(&code) {

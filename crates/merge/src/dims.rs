@@ -971,6 +971,11 @@ pub(crate) struct Xattrs {
 }
 
 impl Xattrs {
+  /// Whether no extended attributes are stored on any path.
+  pub(crate) fn is_empty(&self) -> bool {
+    self.map.root.is_empty(&self.map.nodes)
+  }
+
   /// `name`'s value on `path`.
   pub(crate) fn get(&self, path: &str, name: &str) -> Option<&Vec<u8>> {
     self.map.get(attribute_key(path, name))

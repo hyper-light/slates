@@ -10,7 +10,8 @@
 //!
 //! **What.** A [`NodeMoves`] takes the walk an effect a unit and keeps only what a link can touch, in owned paths, so it
 //! lives across the steps of the commit's beginning:
-//! - **Links:** the version's own link effects, each link's last target (none for a removal).
+//! - **Links:** the version's own link effects, each link's write target (`Some`) winning over a work removal (`None`) at
+//!   the same path to match `CommitPhase::Removed` before `CommitPhase::Set` (`A-947` Round 20 `R19-P1`).
 //! - **Walk:** each removal, rename and replacement whose path some link survives: a home no link survives moves no node,
 //!   renamed or not, so it is passed over.
 //! - **Pairs:** each kept rename whose source the version removes, its surviving links named at its new path.
@@ -31,7 +32,7 @@ pub(super) struct NodeMoves {
   phase: Phase,
   /// The next effect, or the next kept rename.
   at: usize,
-  /// The version's links: each link's path and its last target, none for a removal.
+  /// The version's links: each link's path and its surviving target (`Some` wins over a work removal `None`).
   links: BTreeMap<String, Option<String>>,
   /// The paths the version's links target, any of their targets: a path one of them may survive.
   targets: BTreeSet<String>,
@@ -94,12 +95,22 @@ impl NodeMoves {
       return;
     };
     match effect {
-      Effect::Hardlink(path, target) => {
+      Effect::Hardlink(path, _, true) => {
+        // A link created against a node made in this increment (`NodeOrigin::Made`) targets the
+        // new node, never the removed/renamed base node at `target`; record `None` so replacing an
+        // existing base link at `path` still detaches it from its old node (`A-947` Round 21
+        // `R20-P2`).
+        self.links.insert(path.clone(), None);
+      }
+      Effect::Hardlink(path, target, false) => {
         self.links.insert(path.clone(), Some(target.clone()));
         self.targets.insert(target.clone());
       }
       Effect::RemoveHardlink(path) => {
-        self.links.insert(path.clone(), None);
+        // Work removals run in `CommitPhase::Removed` strictly before writes in `CommitPhase::Set`,
+        // so a removal never clobbers a work `Hardlink` targeting the same path (`A-947` Round 20
+        // `R19-P1`).
+        self.links.entry(path.clone()).or_insert(None);
       }
       _ => {}
     }
@@ -143,7 +154,7 @@ impl NodeMoves {
       for link in surviving_links(green, &from, &self.links) {
         self
           .moves
-          .push(Effect::Hardlink(link.to_owned(), to.clone()));
+          .push(Effect::Hardlink(link.to_owned(), to.clone(), false));
       }
       self.renamed.insert(from);
     }

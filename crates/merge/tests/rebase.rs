@@ -179,3 +179,42 @@ fn a_rebase_of_one_files_edit_holds_one_file_of_a_thousand() {
   assert_eq!(version, 1);
   assert_eq!(changed.keys().collect::<Vec<_>>(), vec!["f0002"]);
 }
+
+/// Round-26 `R25-P3` (A-202 pinned counterexample from seed
+/// `cc 4936239317d545d6a8c22bff402b70bcb89afd9013e76394fae344229682d29b`): an identical-byte
+/// in-place overwrite on `d/x` must be omitted from both `Rebased::changed` and `Rebased::journal`.
+#[test]
+fn r25_p3_identical_byte_overwrite_is_omitted_from_rebased_changed() -> Result<(), TestCaseError> {
+  let origin = Origin {
+    files: vec![("d/x".to_owned(), vec![237, 237, 237])],
+    ..Origin::default()
+  };
+  let rebasing = Green::with_origin(origin.clone());
+  let mut accepting = Green::with_origin(origin);
+  let inc = Build::new()
+    .overwrite("d/x", 0, &[237, 237])
+    .with_id([0xA5; 32], 0);
+  let before = head_files(&rebasing);
+  let Rebased::Rebased {
+    version,
+    changed,
+    journal,
+  } = rebasing.rebase(&inc)
+  else {
+    return Err(TestCaseError::fail(
+      "identical-byte overwrite must rebase cleanly",
+    ));
+  };
+  prop_assert_eq!(version, 0);
+  prop_assert!(
+    changed.is_empty() && journal.is_empty(),
+    "unchanged overwrite must omit changed ({changed:?}) and journal ({journal:?})"
+  );
+  let submitted = accepting.submit(&inc);
+  let accepted = matches!(
+    submitted,
+    Outcome::Accepted { .. } | Outcome::Identical { .. }
+  );
+  prop_assert!(accepted, "submit answered {submitted:?}");
+  restated_is(&before, &changed, &head_files(&accepting))
+}

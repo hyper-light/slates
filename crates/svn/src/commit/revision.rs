@@ -220,8 +220,8 @@ impl StepRefusal {
       Self::OutOfDate { .. } => TRANSACTION_OUT_OF_DATE.to_owned(),
       Self::Room { .. } | Self::Date { .. } => GENERAL_FILESYSTEM_ERROR.to_owned(),
       Self::Corrupt => FILESYSTEM_IS_CORRUPT.to_owned(),
-      Self::Index(refusal) => format!("{refusal:?}"),
-      Self::Lock(refusal) => format!("{refusal:?}"),
+      Self::Index(refusal) => super::drive::index_refusal_message(refusal),
+      Self::Lock(refusal) => super::drive::lock_words(refusal, None),
       Self::Verdict { refusal, user } => commit_words(refusal, user.as_deref()),
     }
   }

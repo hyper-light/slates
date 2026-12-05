@@ -313,7 +313,7 @@ impl FileRevsStream {
       .ok_or_else(|| Failure::not_found(&revision.path, revision.revision))?;
     let properties = match &self.last {
       Some(last) if last.list == node.properties() => last.properties.clone(),
-      _ => reads.owned_properties(&node),
+      _ => reads.owned_properties(&node)?,
     };
     let previous: &[(Vec<u8>, Vec<u8>)] = self
       .last
@@ -325,10 +325,7 @@ impl FileRevsStream {
       Some(last) if self.request.merged && last.path != revision.path => true,
       Some(last) => !same_text(last.text, node.text()),
     };
-    let revision_properties = reads
-      .repository
-      .revision_properties(revision.revision)
-      .unwrap_or_default();
+    let revision_properties = visible_revision_properties(reads, revision.revision)?;
     if self.writer == RevsWriter::Items {
       let item = Value::List(vec![
         Value::String(revision.path.as_bytes()),
@@ -651,18 +648,19 @@ impl<R: Repository + ?Sized> Reads<'_, R> {
     Ok(merged)
   }
 
-  /// A node's properties, owned.
-  fn owned_properties(&self, node: &Node<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
-    match node.properties() {
+  /// A node's properties, owned; propagates `SVN_ERR_FS_CORRUPT` if a held property list is
+  /// absent from storage.
+  fn owned_properties(&self, node: &Node<'_>) -> Result<super::PropertyPairs, Failure> {
+    Ok(match node.properties() {
       PropertyList::Empty => Vec::new(),
       PropertyList::Held { identity, .. } => self
         .repository
         .properties(&identity)
-        .unwrap_or_default()
+        .ok_or_else(Failure::corrupt)?
         .into_iter()
         .map(|(name, value)| (name.to_vec(), value.to_vec()))
         .collect(),
-    }
+    })
   }
 }
 
@@ -783,6 +781,33 @@ impl From<ItemError> for Stop {
   fn from(error: ItemError) -> Self {
     Self::Unwritten(error)
   }
+}
+
+/// Borrowed `(name, value)` revision property pairs visible for one revision.
+type RevisionProperties<'a> = Vec<(&'a [u8], &'a [u8])>;
+
+/// Revision properties visible to `reads` at `revision` (`svn_repos_fs_revision_proplist`, A-947
+/// Round 12): empty when `Nothing` is readable (never probing storage on hidden revisions),
+/// `svn:author` and `svn:date` alone on `Partial`, all properties on `Full`, and
+/// `SVN_ERR_FS_CORRUPT` when revprop storage is absent on a readable revision.
+fn visible_revision_properties<'reads, R: Repository + ?Sized>(
+  reads: &Reads<'reads, R>,
+  revision: Revision,
+) -> Result<RevisionProperties<'reads>, Failure> {
+  let access = reads.revision_access(revision)?;
+  if access == super::RevisionAccess::Nothing {
+    return Ok(Vec::new());
+  }
+  let properties = reads
+    .repository
+    .revision_properties(revision)
+    .ok_or_else(Failure::corrupt)?;
+  Ok(
+    properties
+      .into_iter()
+      .filter(|(name, _)| access.shows(name))
+      .collect(),
+  )
 }
 
 /// Revision properties with their names as text, as `send_prop` writes them.

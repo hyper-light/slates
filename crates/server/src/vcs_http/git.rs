@@ -66,13 +66,19 @@ use slates_git::lfs::Timestamp;
 use slates_git::lfs::serve::{self as lfs_serve, Endpoint, RouteRefused, Routed};
 use slates_http::Admission;
 use slates_http::head::{Head, Target, Version as HttpVersion};
+use slates_http::percent::{self, Plus};
 use slates_http::reply::Status;
 use slates_http_edge::connection::{Fields, StatusMode};
 use slates_http_edge::credential::{self, Credential, CredentialRefused};
 
-use super::{Answer, ClientGone, Decided, Exchange, Failed, Site};
+use super::{Answer, ClientGone, Decided, Exchange, Failed, RouteStage, Site};
 use crate::lfs::LfsCall;
 use crate::vcs_policy::{self, Right};
+
+/// Format: bytes a percent-escape in a Git HTTP/LFS path may not decode to (slash or NUL).
+const PATH_REFUSED: &[u8] = b"/\0";
+/// Format: trailing segment pair separating repository name from Git LFS endpoints.
+const LFS_SUFFIX: &[u8] = b"/info/lfs";
 
 /// The rights a principal must hold on some name of a repository for Git LFS to answer it at all (the module doc): a
 /// download or a listing reads, an upload, a lock or a verification submits, releasing another's lock rewrites
@@ -663,6 +669,8 @@ pub(crate) struct GitSite<A, R, S, L = NoLfs> {
   services: S,
   /// Git LFS's service.
   lfs: L,
+  /// Monotonic cross-shard routing stage carried across [`Answer::Move`].
+  stage: RouteStage,
 }
 
 impl<A, R, S> GitSite<A, R, S, NoLfs> {
@@ -682,6 +690,7 @@ impl<A, R, S> GitSite<A, R, S, NoLfs> {
       repositories,
       services,
       lfs: NoLfs,
+      stage: RouteStage::Initial,
     }
   }
 }
@@ -696,6 +705,7 @@ impl<A, R, S, L> GitSite<A, R, S, L> {
       repositories: self.repositories,
       services: self.services,
       lfs,
+      stage: self.stage,
     }
   }
 }
@@ -709,24 +719,85 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     head: &Head<'_>,
     secure: bool,
   ) -> Decided<SiteExchange<S::Exchange, L>> {
+    self.answer_with(head, secure, None).await
+  }
+
+  /// Reuses `pre_proven` when a router already proved credentials, otherwise proves `head`.
+  async fn resolve_proof(
+    &self,
+    head: &Head<'_>,
+    pre_proven: Option<Proven>,
+  ) -> Result<Proven, Refused> {
+    match pre_proven {
+      Some(proven) => Ok(proven),
+      None => self.proof(head).await,
+    }
+  }
+
+  /// Refuses `head` using an authentication failure already classified by [`super::ToolSites`]
+  /// without parsing or proving credentials a second time.
+  fn answer_unauthenticated(
+    &self,
+    head: &Head<'_>,
+    refused: Refused,
+  ) -> Decided<SiteExchange<S::Exchange, L>> {
     match lfs_serve::route(head, &mut Admission::new(self.room)) {
-      Ok(routed) => return self.answer_lfs(head, secure, routed).await,
+      Ok(_) => {
+        if authority(head).is_none() {
+          return refused_with(Status::BAD_REQUEST, cache_fields(), false);
+        }
+        return lfs_challenged(self.refuse(refused, false));
+      }
+      Err(RouteRefused::NotFound) => {}
+      Err(route_refused) => return lfs_route_refused(route_refused, head.version, false),
+    }
+    match http::route(head, &mut Admission::new(self.room)) {
+      Ok(_) => self.refuse(refused, false),
+      Err(route_refused) => {
+        let (status, fields) = http::refusal_parts(route_refused, head.version);
+        refused_with(status, owned(&fields), false)
+      }
+    }
+  }
+
+  /// Like [`Self::answer`], reusing `pre_proven` when a router already proved the request's
+  /// credentials before inspecting the repository catalog.
+  async fn answer_with(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    pre_proven: Option<Proven>,
+  ) -> Decided<SiteExchange<S::Exchange, L>> {
+    match lfs_serve::route(head, &mut Admission::new(self.room)) {
+      Ok(routed) => return self.answer_lfs(head, secure, routed, pre_proven).await,
       // Not an LFS path: git's own routes decide it.
       Err(RouteRefused::NotFound) => {}
-      Err(refused) => return lfs_route_refused(refused, head.version),
+      Err(refused) => return lfs_route_refused(refused, head.version, pre_proven.is_some()),
     }
     let route = match http::route(head, &mut Admission::new(self.room)) {
       Ok(route) => route,
       Err(refused) => {
         let (status, fields) = http::refusal_parts(refused, head.version);
-        return refused_with(status, owned(&fields), false);
+        return refused_with(status, owned(&fields), pre_proven.is_some());
       }
     };
-    let proven = match self.proof(head).await {
+    let proven = match self.resolve_proof(head, pre_proven).await {
       Ok(proven) => proven,
       Err(refused) => return self.refuse(refused, false),
     };
-    let asked = Asked::of(route);
+    self
+      .answer_git_proven(head, Asked::of(route), &proven.principal)
+      .await
+  }
+
+  /// Resolves the repository and policy for a routed Git smart HTTP request with `principal`
+  /// already proved.
+  async fn answer_git_proven(
+    &mut self,
+    head: &Head<'_>,
+    asked: Asked,
+    principal: &Principal,
+  ) -> Decided<SiteExchange<S::Exchange, L>> {
     if let Located::Elsewhere(shard) = self.repositories.locate(&asked.repository) {
       return Decided {
         answer: Answer::Move { shard },
@@ -744,8 +815,8 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     if let Some(elsewhere) = self.repositories.elsewhere(&repository).await {
       return moved(head, elsewhere);
     }
-    match vcs_policy::reaches(&repository, &proven.principal, rights(asked.service)) {
-      Ok(true) => self.start(&asked, &repository, &proven.principal),
+    match vcs_policy::reaches(&repository, principal, rights(asked.service)) {
+      Ok(true) => self.start(&asked, &repository, principal),
       Ok(false) => self.refuse(Refused::Forbidden, true),
       // A policy its tool cannot read is a damaged record (A-622's guard keeps such rules out): never judged without it.
       Err(_) => self.refuse(Refused::Unreadable, true),
@@ -762,13 +833,18 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     head: &Head<'_>,
     secure: bool,
     routed: Routed,
+    pre_proven: Option<Proven>,
   ) -> Decided<SiteExchange<S::Exchange, L>> {
     let Some(authority) = authority(head) else {
-      return refused_with(Status::BAD_REQUEST, cache_fields(), false);
+      self.stage = RouteStage::Initial;
+      return refused_with(Status::BAD_REQUEST, cache_fields(), pre_proven.is_some());
     };
-    let proven = match self.proof(head).await {
+    let proven = match self.resolve_proof(head, pre_proven).await {
       Ok(proven) => proven,
-      Err(refused) => return lfs_challenged(self.refuse(refused, false)),
+      Err(refused) => {
+        self.stage = RouteStage::Initial;
+        return lfs_challenged(self.refuse(refused, false));
+      }
     };
     let routed = self.lfs_named(routed);
     let repository_id = match self.lfs_gate(&routed.repo, &proven.principal) {
@@ -779,8 +855,12 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
           proven: true,
         };
       }
-      Gate::Refused(refused) => return self.refuse(refused, true),
+      Gate::Refused(refused) => {
+        self.stage = RouteStage::Initial;
+        return self.refuse(refused, true);
+      }
     };
+    self.stage = RouteStage::Initial;
     if let Some(reason) = self.repositories.unrecovered(repository_id) {
       return self.unavailable_body(reason);
     }
@@ -810,24 +890,42 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     }
   }
 
-  /// How the repository named `name` stands with `principal` for Git LFS (the module doc, steps 3 and 4).
-  /// `routed` naming the repository git-lfs meant (main 01a20182's r28): its name as asked where a repository has it;
-  /// else, for one ending `.git`, the name without it, where a repository has that. git-lfs finds its server at the
-  /// remote's URL with `.git/info/lfs` appended where the URL does not end in `.git` [B: git-lfs,
-  /// `docs/api/server-discovery.md`], so a clone of `/project` asks `/project.git/info/lfs`. The exact name always wins:
-  /// a repository named `project.git` is reached at `/project.git/info/lfs` whatever `project` is.
-  fn lfs_named(&self, mut routed: Routed) -> Routed {
-    let known = |name: &str| {
-      matches!(self.repositories.locate(name), Located::Elsewhere(_))
-        || self.repositories.find(name).is_some()
-    };
-    if !known(&routed.repo)
-      && let Some(bare) = routed.repo.strip_suffix(".git")
-      && known(bare)
+  /// Resolves `routed`'s repository name for Git LFS, preserving exact `.git` repository names
+  /// while stripping `.git` to the bare repository when the exact `.git` name was confirmed absent
+  /// on its owning shard. Advances `self.stage` to [`RouteStage::LfsBareFallback`] before moving
+  /// to another shard for the bare name so arrival resolves the bare name directly without
+  /// bouncing back to the `.git` shard.
+  fn lfs_named(&mut self, mut routed: Routed) -> Routed {
+    if self.stage == RouteStage::LfsBareFallback {
+      if let Some(bare) = routed.repo.strip_suffix(".git") {
+        routed.repo = bare.to_owned();
+      }
+      return routed;
+    }
+    if matches!(self.repositories.locate(&routed.repo), Located::Here)
+      && self.repositories.find(&routed.repo).is_none()
     {
-      routed.repo = bare.to_owned();
+      self.lfs_strip_if_bare_known(&mut routed);
     }
     routed
+  }
+
+  /// Strips a trailing `.git` suffix from `routed.repo` when the bare repository lives elsewhere
+  /// (setting [`RouteStage::LfsBareFallback`]) or exists locally.
+  fn lfs_strip_if_bare_known(&mut self, routed: &mut Routed) {
+    let Some(bare) = routed.repo.strip_suffix(".git") else {
+      return;
+    };
+    match self.repositories.locate(bare) {
+      Located::Elsewhere(_) => {
+        self.stage = RouteStage::LfsBareFallback;
+        routed.repo = bare.to_owned();
+      }
+      Located::Here if self.repositories.find(bare).is_some() => {
+        routed.repo = bare.to_owned();
+      }
+      Located::Here => {}
+    }
   }
 
   fn lfs_gate(&self, name: &str, principal: &Principal) -> Gate {
@@ -955,6 +1053,139 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> S
   async fn decide(&mut self, head: &Head<'_>, secure: bool) -> Decided<Self::Exchange> {
     self.answer(head, secure).await
   }
+
+  async fn decide_proven(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &Proven,
+  ) -> Decided<Self::Exchange> {
+    self.answer_with(head, secure, Some(proven.clone())).await
+  }
+
+  async fn decide_unauthenticated(
+    &mut self,
+    head: &Head<'_>,
+    _secure: bool,
+    refused: Refused,
+  ) -> Decided<Self::Exchange> {
+    self.answer_unauthenticated(head, refused)
+  }
+
+  fn route_stage(&self) -> RouteStage {
+    self.stage
+  }
+
+  fn set_route_stage(&mut self, stage: RouteStage) {
+    self.stage = stage;
+  }
+}
+
+/// Decodes `head`'s path without its leading slash within `room`, rejecting malformed escapes and
+/// escaped slashes or NULs (matching `slates_git::http::route` and `slates_git::lfs::serve::route`).
+fn decode_relative_path(head: &Head<'_>, room: u64) -> Option<Vec<u8>> {
+  let Target::Path { path, .. } = head.target else {
+    return None;
+  };
+  let relative = path.strip_prefix(b"/")?;
+  if percent::names_any(relative, PATH_REFUSED) {
+    return None;
+  }
+  decode_charged(relative, room)
+}
+
+/// Charges `relative`'s decoded length against `room` and percent-decodes it.
+fn decode_charged(relative: &[u8], room: u64) -> Option<Vec<u8>> {
+  let length = percent::decoded_len(relative).ok()?;
+  Admission::new(room)
+    .charge(u64::try_from(length).ok()?)
+    .ok()?;
+  let mut decoded = Vec::new();
+  decoded.try_reserve_exact(length).ok()?;
+  percent::decode_into(relative, Plus::Plus, &mut decoded).ok()?;
+  Some(decoded)
+}
+
+/// Validates a decoded repository path prefix (non-empty UTF-8 with no empty, `.`, or `..` segments).
+fn valid_repo_name(bytes: &[u8]) -> Option<String> {
+  if bytes.is_empty()
+    || bytes
+      .split(|byte| *byte == b'/')
+      .any(|segment| matches!(segment, b"" | b"." | b".."))
+  {
+    return None;
+  }
+  String::from_utf8(bytes.to_vec()).ok()
+}
+
+/// Strips a Git smart/dumb HTTP endpoint suffix already validated by `slates_git::http::route`.
+fn strip_git_http_suffix(decoded: &[u8]) -> Option<&[u8]> {
+  let mut segments = decoded.rsplit(|byte| *byte == b'/');
+  let last = segments.next()?;
+  let second = segments.next();
+  let third = segments.next();
+  let span = match (third, second, last) {
+    (_, Some(b"info"), b"refs") => b"/info/refs".len(),
+    (_, _, b"HEAD" | b"git-upload-pack" | b"git-receive-pack" | b"git-upload-archive") => {
+      last.len().saturating_add(1)
+    }
+    (Some(b"objects"), Some(middle), file) => b"/objects/"
+      .len()
+      .saturating_add(middle.len())
+      .saturating_add(1)
+      .saturating_add(file.len()),
+    _ => return None,
+  };
+  let prefix_len = decoded.len().checked_sub(span)?;
+  decoded.get(..prefix_len)
+}
+
+/// Returns the syntactic repository name targeted by a Git LFS request within `room` (including
+/// disallowed HTTP methods so registered multi-segment Git repositories return `405 Method Not
+/// Allowed` instead of falling through to a parent repository), or `None` when `head` does not
+/// name a Git LFS endpoint.
+pub(crate) fn lfs_repo_candidate(head: &Head<'_>, room: u64) -> Option<String> {
+  match lfs_serve::route(head, &mut Admission::new(room)) {
+    Ok(routed) => Some(routed.repo),
+    Err(
+      RouteRefused::MethodNotAllowed(_)
+      | RouteRefused::UnsupportedMediaType
+      | RouteRefused::NotAcceptable
+      | RouteRefused::Head(_),
+    ) => {
+      let decoded = decode_relative_path(head, room)?;
+      let at = decoded
+        .windows(LFS_SUFFIX.len())
+        .rposition(|window| window == LFS_SUFFIX)?;
+      valid_repo_name(decoded.get(..at)?)
+    }
+    Err(RouteRefused::NotFound | RouteRefused::BadPath | RouteRefused::PastRoom) => None,
+  }
+}
+
+/// Returns the syntactic repository name targeted by a Git smart or dumb HTTP request within
+/// `room` (including disallowed HTTP methods so registered multi-segment Git repositories return
+/// `405 Method Not Allowed` instead of falling through to a parent repository), or `None` when
+/// `head` does not match a Git HTTP route.
+pub(crate) fn http_repo_candidate(head: &Head<'_>, room: u64) -> Option<String> {
+  match http::route(head, &mut Admission::new(room)) {
+    Ok(Route::Advertise { repo, .. } | Route::Serve { repo, .. }) => Some(repo),
+    Err(
+      http::RouteRefused::MethodNotAllowed(_)
+      | http::RouteRefused::DumbProtocol
+      | http::RouteRefused::UnsupportedService
+      | http::RouteRefused::ServiceNotServed
+      | http::RouteRefused::UnsupportedMediaType
+      | http::RouteRefused::LengthRequired
+      | http::RouteRefused::Head(_),
+    ) => {
+      let decoded = decode_relative_path(head, room)?;
+      valid_repo_name(strip_git_http_suffix(&decoded)?)
+    }
+    Err(
+      http::RouteRefused::NotFound | http::RouteRefused::BadPath | http::RouteRefused::PastRoom,
+    ) => None,
+  }
 }
 
 /// The rights a principal must hold on some name of a repository for `service` to start (the module doc, step 4).
@@ -1037,7 +1268,7 @@ fn owned(fields: &[Field]) -> Fields {
 
 /// An LFS route's refusal, whoever asks (the module doc): its status, `Allow` naming the endpoint's methods on a `405`,
 /// then the cache fields every refusal of the site carries, as git's own routes' do.
-fn lfs_route_refused<E>(refused: RouteRefused, version: HttpVersion) -> Decided<E> {
+fn lfs_route_refused<E>(refused: RouteRefused, version: HttpVersion, proven: bool) -> Decided<E> {
   let status = refused.status(version);
   let mut fields = match refused {
     RouteRefused::MethodNotAllowed(allow) if status == Status::METHOD_NOT_ALLOWED => {
@@ -1046,7 +1277,7 @@ fn lfs_route_refused<E>(refused: RouteRefused, version: HttpVersion) -> Decided<
     _ => Fields::new(),
   };
   fields.extend(cache_fields());
-  refused_with(status, fields, false)
+  refused_with(status, fields, proven)
 }
 
 /// `decided`, a `401`'s every `WWW-Authenticate` challenge named again in `LFS-Authenticate` (the module doc).
@@ -1086,6 +1317,165 @@ fn query_of(head: &Head<'_>) -> Vec<u8> {
 fn expiry_of(ns: Option<u64>) -> Option<Timestamp> {
   let seconds = ns?.checked_div(NS_PER_SECOND)?;
   Timestamp::from_unix(i64::try_from(seconds).ok()?)
+}
+
+#[cfg(test)]
+mod stage_tests {
+  use std::future::Future;
+  use std::pin::pin;
+  use std::task::{Context, Poll, Waker};
+
+  use slates_db::catalog::{RepositoryId, RepositoryRecord};
+  use slates_git::lfs::serve::{Answer as LfsAnswer, Endpoint, Kind};
+  use slates_http::Admission;
+  use slates_http::head::{HeadReader, Progress};
+  use slates_http::reply::Status;
+  use slates_http_edge::credential::Credential;
+
+  use super::{
+    Authenticator, Elsewhere, GitServices, GitSite, LfsService, Located, Proven, Repositories,
+    ServiceRefused, Start, Unproven,
+  };
+  use crate::lfs::LfsCall;
+  use crate::vcs_http::{Answer, ClientGone, Exchange, Failed, RouteStage, Site};
+
+  /// Shape: room large enough for one LFS request head.
+  const ROOM: u64 = 1 << 16;
+
+  enum NeverExchange {}
+  impl Exchange for NeverExchange {
+    async fn body(&mut self, _: &[u8]) -> Result<(), Failed> {
+      match *self {}
+    }
+    async fn body_end(&mut self, _: ClientGone<'_>) -> Result<(), Failed> {
+      match *self {}
+    }
+    async fn reply(&mut self, _: &mut Vec<u8>, _: ClientGone<'_>) -> Result<bool, Failed> {
+      match *self {}
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  struct DummyGit;
+  impl GitServices for DummyGit {
+    type Exchange = NeverExchange;
+    fn start(&mut self, _: &Start<'_>) -> Result<NeverExchange, ServiceRefused> {
+      Err(ServiceRefused::Unavailable)
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  struct DummyLfs;
+  impl LfsService for DummyLfs {
+    fn serves(&self, _: &Endpoint) -> bool {
+      true
+    }
+    fn answer(&mut self, _: &LfsCall<'_>) -> LfsAnswer {
+      LfsAnswer {
+        status: Status::OK,
+        kind: Kind::Json,
+        challenge: None,
+        body: Vec::new(),
+      }
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  struct RejectAuth;
+  impl Authenticator for RejectAuth {
+    async fn prove(&self, _: &Credential) -> Result<Proven, Unproven> {
+      Err(Unproven::Unknown)
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  struct EmptyRepos;
+  impl Repositories for EmptyRepos {
+    fn locate(&self, _: &str) -> Located {
+      Located::Here
+    }
+    fn find(&self, _: &str) -> Option<RepositoryRecord> {
+      None
+    }
+    fn unrecovered(&self, _: RepositoryId) -> Option<&'static str> {
+      None
+    }
+    async fn elsewhere(&self, _: &RepositoryRecord) -> Option<Elsewhere> {
+      None
+    }
+  }
+
+  fn ready<T>(future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    match future.as_mut().poll(&mut context) {
+      Poll::Ready(value) => value,
+      Poll::Pending => panic!("stage test future must resolve immediately"),
+    }
+  }
+
+  /// Round-14 P4 (`GitSite::answer_lfs` resets `RouteStage` before early `400`/`401` returns): Do
+  /// prime a `GitSite` with `RouteStage::LfsBareFallback`, then send an LFS request with no `Host`
+  /// (`400`) and an LFS request without credentials (`401`). Expect: both return their refusal
+  /// status and reset `route_stage()` to `RouteStage::Initial`.
+  #[test]
+  fn round14_p4_answer_lfs_resets_route_stage_on_early_400_and_401() {
+    let mut site =
+      GitSite::new("slates".to_owned(), ROOM, RejectAuth, EmptyRepos, DummyGit).with_lfs(DummyLfs);
+
+    // Case 1: HTTP/1.0 LFS request with no Host -> 400 Bad Request must reset stage.
+    site.set_route_stage(RouteStage::LfsBareFallback);
+    let no_host = b"POST /demo.git/info/lfs/objects/batch HTTP/1.0\r\nContent-Type: application/vnd.git-lfs+json\r\nAccept: application/vnd.git-lfs+json\r\n\r\n";
+    let mut reader = HeadReader::new();
+    let mut admission = Admission::new(ROOM);
+    let Progress::Complete { value: head, .. } = reader.read(no_host, &mut admission).unwrap()
+    else {
+      panic!("head must parse");
+    };
+    let decided = ready(site.answer(&head, false));
+    assert!(
+      matches!(
+        decided.answer,
+        Answer::Refuse {
+          status: Status::BAD_REQUEST,
+          ..
+        }
+      ),
+      "expected 400 Bad Request"
+    );
+    assert_eq!(
+      site.route_stage(),
+      RouteStage::Initial,
+      "early 400 in answer_lfs must reset route_stage to Initial"
+    );
+
+    // Case 2: HTTP/1.1 LFS request with no Authorization -> 401 Unauthorized must reset stage.
+    site.set_route_stage(RouteStage::LfsBareFallback);
+    let no_auth = b"POST /demo.git/info/lfs/objects/batch HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/vnd.git-lfs+json\r\nAccept: application/vnd.git-lfs+json\r\n\r\n";
+    let mut reader2 = HeadReader::new();
+    let mut admission2 = Admission::new(ROOM);
+    let Progress::Complete { value: head2, .. } = reader2.read(no_auth, &mut admission2).unwrap()
+    else {
+      panic!("head2 must parse");
+    };
+    let decided2 = ready(site.answer(&head2, false));
+    assert!(
+      matches!(
+        decided2.answer,
+        Answer::Refuse {
+          status: Status::UNAUTHORIZED,
+          ..
+        }
+      ),
+      "expected 401 Unauthorized"
+    );
+    assert_eq!(
+      site.route_stage(),
+      RouteStage::Initial,
+      "early 401 in answer_lfs must reset route_stage to Initial"
+    );
+  }
 }
 
 #[cfg(test)]

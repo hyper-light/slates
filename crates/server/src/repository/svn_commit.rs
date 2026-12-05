@@ -47,10 +47,10 @@
 //!
 //! **Not declared yet** (refused typed, [`Uncommitted::Unsupported`], counted [`UNSUPPORTED`], nothing changed; GAPS
 //! §4.17.4): a directory deleted or replaced beneath a copy the same revision made from a revision older than the head,
-//! whose tree no public read of the engine lists at that version; a node of another kind beneath a copy from an older
-//! revision than the head holds there, a replacement by a copy of a source the head no longer holds, and an addition
-//! or replacement by a row of the same revision over a path the copy sets back ([`restore`]); and a replacement without
-//! history that changes a node's kind, which the engine refuses as `TypeChanged` (GAPS §8f).
+//! whose tree `Green::beneath` does not list at that version; and an addition, replacement, or directory deletion by a
+//! row of the same revision over a path that an older-revision copy's [`restore`] sets back. Atomic kind replacements
+//! (file <-> directory) via `Action::Replace` or `Action::Add` over a removed ancestor, older-revision copies whose
+//! source changed kind or was deleted since the copied revision, and cross-kind restores are declared and landed.
 //!
 //! **A client's work** ([`land_work`], A-698): what both ra_svn transports call with the work their connection
 //! accepted at `close-edit`, `svn://` and `svnserve -t` through the SSH tunnel sharing A-656's connection. The revision
@@ -165,6 +165,8 @@ pub(crate) enum Uncommitted {
   /// The node's changeset store refused the record's changeset, or the daemon holds none (C2, A-767 C6): nothing of it
   /// is in the register.
   Unstored,
+  /// Live policy authorization denied the commit or record landing (R10, A-947): nothing applied.
+  Forbidden,
   /// An imported revision whose history and change index alone would reserve more of its green's retention than the
   /// green may hold (its cap less what it holds once folded; `ImportBatch::room`): nothing of it staged.
   PastRetention {
@@ -178,8 +180,7 @@ pub(crate) enum Uncommitted {
 /// Format: `SVN_ERR_FS_GENERAL`, the filesystem category's start (160,000): the error a refusal of the step's own that
 /// FSFS has no closer error for is answered with (`svn_error_codes.h`).
 const SVN_ERR_FS_GENERAL: u32 = 160_000;
-/// Format: `SVN_ERR_FS_CORRUPT`, the filesystem category's start plus 4 (`svn_error_codes.h`).
-const SVN_ERR_FS_CORRUPT: u32 = 160_004;
+use slates_svn::handshake::SVN_ERR_FS_CORRUPT;
 /// Format: `SVN_ERR_UNSUPPORTED_FEATURE`, the miscellaneous category's start (200,000) plus 7 (`svn_error_codes.h`).
 const SVN_ERR_UNSUPPORTED_FEATURE: u32 = 200_007;
 
@@ -232,6 +233,10 @@ impl Uncommitted {
         SVN_ERR_FS_GENERAL,
         "The repository's store did not take the commit".to_owned(),
       ),
+      Uncommitted::Forbidden => (
+        crate::vcs_svn::NOT_AUTHORIZED,
+        "Authorization failed".to_owned(),
+      ),
       Uncommitted::PastRetention { reserved, room } => (
         SVN_ERR_FS_GENERAL,
         format!("The revision's history would hold {reserved} bytes of its green's {room}"),
@@ -239,6 +244,61 @@ impl Uncommitted {
     };
     Answered::Refused { code, message }
   }
+}
+
+/// How a Subversion work landing resolves the owner principal for A-635's append gate.
+#[derive(Clone, Copy)]
+enum WorkAuthz<'a> {
+  /// Caller already supplies the repository owner principal directly (imports and direct tests).
+  Owner(&'a Principal),
+  /// Re-verify live shard policy and live `HEAD` for `actor` synchronously inside the landing turn
+  /// immediately before the owner-signed register append (A-947 Round 11).
+  Live(&'a Principal),
+}
+
+/// Resolves the owner principal for A-635's append gate synchronously inside the landing turn.
+fn resolve_work_owner(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  authz: WorkAuthz<'_>,
+  changes: &[ChangedPath],
+  lock_entries: &[slates_svn::lock::LockEntry],
+) -> Result<Principal, Uncommitted> {
+  match authz {
+    WorkAuthz::Owner(owner) => Ok(owner.clone()),
+    WorkAuthz::Live(actor) => {
+      match crate::vcs_store::svn_view::authorize_commit_in(
+        state,
+        repository,
+        actor,
+        changes,
+        lock_entries,
+      ) {
+        crate::vcs_store::svn_view::LandAuthz::Allowed(owner) => Ok(owner),
+        crate::vcs_store::svn_view::LandAuthz::Denied => Err(Uncommitted::Forbidden),
+        crate::vcs_store::svn_view::LandAuthz::StoreMissing => Err(Uncommitted::NotHeld),
+      }
+    }
+  }
+}
+
+/// Synchronously re-verifies live authorization (changed paths AND re-judged lock entries) under
+/// the held landing turn (zero `.await` points before register append) and commits `prepared`.
+fn commit_work_authorized(
+  state: &mut ShardState,
+  authz: WorkAuthz<'_>,
+  repository: RepositoryId,
+  reference: Vec<u8>,
+  prepared: Prepared,
+) -> Result<Committed, Uncommitted> {
+  let owner = resolve_work_owner(
+    state,
+    repository,
+    authz,
+    prepared.checked.changes(),
+    prepared.checked.lock_entries(),
+  )?;
+  commit_prepared(state, (&owner, repository), reference, prepared)
 }
 
 /// Lands a client's accepted `work` on `repository`'s logs by `principal` (§4.17.1 "A push's intake"; main's ruling (B)
@@ -258,15 +318,51 @@ pub(crate) async fn land_work(
   work: Work,
   texts: &dyn slates_svn::commit::drive::TextSink,
 ) -> Option<Result<Committed, Uncommitted>> {
+  land_work_with(
+    principal,
+    WorkAuthz::Owner(principal),
+    repository,
+    work,
+    texts,
+  )
+  .await
+}
+
+/// Lands a client's accepted `work` for `actor` on `repository`, attributing intake usage to
+/// `actor` and re-verifying live shard policy and live `HEAD` synchronously under the held landing
+/// turn right before A-635's owner-checked register append (zero `.await` points between
+/// authorization and append; A-947 Round 11).
+pub(crate) async fn land_work_authorized(
+  (actor, repository): (&Principal, RepositoryId),
+  work: Work,
+  texts: &dyn slates_svn::commit::drive::TextSink,
+) -> Option<Result<Committed, Uncommitted>> {
+  match crate::vcs_store::svn_view::authorize_work_landing(repository, actor, &work) {
+    crate::vcs_store::svn_view::LandAuthz::Allowed(_) => {}
+    crate::vcs_store::svn_view::LandAuthz::Denied => return Some(Err(Uncommitted::Forbidden)),
+    crate::vcs_store::svn_view::LandAuthz::StoreMissing => return None,
+  }
+  land_work_with(actor, WorkAuthz::Live(actor), repository, work, texts).await
+}
+
+/// Shared intake-counted landing path for [`land_work`] and [`land_work_authorized`]: attributes
+/// `vcs_usage` to `actor` while `authz` supplies the owner principal for A-635's append gate.
+async fn land_work_with(
+  actor: &Principal,
+  authz: WorkAuthz<'_>,
+  repository: RepositoryId,
+  work: Work,
+  texts: &dyn slates_svn::commit::drive::TextSink,
+) -> Option<Result<Committed, Uncommitted>> {
   let bytes = texts_bytes(&work);
   let _live = crate::vcs_share::Live::begin(repository);
   let _ = crate::state::with_state(|state| {
     let now = slates_rt::futures::now_ns();
     state
       .vcs_usage
-      .begun(&repository, principal, slates_vcs::Work::Intake, now);
+      .begun(&repository, actor, slates_vcs::Work::Intake, now);
   });
-  let landed = landed_work((principal, repository), work, texts).await;
+  let landed = landed_work(authz, repository, work, texts).await;
   if landed.is_some() {
     let _ = crate::state::with_state(|state| {
       let now = slates_rt::futures::now_ns();
@@ -294,7 +390,8 @@ fn texts_bytes(work: &Work) -> u64 {
 
 /// [`land_work`]'s landing, uncounted.
 async fn landed_work(
-  (principal, repository): (&Principal, RepositoryId),
+  authz: WorkAuthz<'_>,
+  repository: RepositoryId,
   work: Work,
   texts: &dyn slates_svn::commit::drive::TextSink,
 ) -> Option<Result<Committed, Uncommitted>> {
@@ -338,13 +435,20 @@ async fn landed_work(
     turn,
     (repository, carried),
     |state| {
+      resolve_work_owner(
+        state,
+        repository,
+        authz,
+        &work.record.changes,
+        &work.lock_entries,
+      )?;
       let now = AprTime::from_wall_ns(slates_vfs::clock::Clock::wall_ns(&mut state.clock));
       let locks = work.locks.clone();
       let revision = Revision::of_work(work, now).map_err(Uncommitted::Step)?;
       prepare_revision(state, repository, (revision, plans), Some((&locks, now)))
     },
     |state, reference, prepared| {
-      let committed = commit_prepared(state, (principal, repository), reference, prepared);
+      let committed = commit_work_authorized(state, authz, repository, reference, prepared);
       // Committed or refused, the content store lets go what the commit put (C2 stage B part 2 (b)): a committed
       // revision's texts are its changeset's on the node's store, read through it from now on, and the head's files
       // are the green's.
@@ -1262,6 +1366,45 @@ pub(crate) async fn land_record_with(
     (repository, Vec::new()),
     |state| record_prepared(state, repository, record),
     |state, reference, record| record_committed(state, (principal, repository), reference, record),
+    |_| {},
+  )
+  .await
+}
+
+/// Resolves the owner principal for a non-revision record synchronously inside the landing turn.
+fn authorize_record_owner(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  actor: &Principal,
+  record: &Record,
+) -> Result<Principal, Uncommitted> {
+  match crate::vcs_store::svn_view::authorize_record_in(state, repository, actor, record) {
+    crate::vcs_store::svn_view::LandAuthz::Allowed(owner) => Ok(owner),
+    crate::vcs_store::svn_view::LandAuthz::Denied => Err(Uncommitted::Forbidden),
+    crate::vcs_store::svn_view::LandAuthz::StoreMissing => Err(Uncommitted::NotHeld),
+  }
+}
+
+/// [`land_record_with`] for an authorized principal: re-verifies live shard policy synchronously
+/// under the held landing turn in both the prepare step and the commit step immediately before
+/// A-635's owner-checked register append (zero `.await` points between authorization and append;
+/// A-947 Round 11).
+pub(crate) async fn land_record_authorized(
+  turn: landing::Turn,
+  (actor, repository): (&Principal, RepositoryId),
+  record: Record,
+) -> Option<Result<(), Uncommitted>> {
+  landed_with(
+    turn,
+    (repository, Vec::new()),
+    |state| {
+      authorize_record_owner(state, repository, actor, &record)?;
+      record_prepared(state, repository, record)
+    },
+    |state, reference, record| {
+      let owner = authorize_record_owner(state, repository, actor, &record)?;
+      record_committed(state, (&owner, repository), reference, record)
+    },
     |_| {},
   )
   .await
@@ -2375,28 +2518,32 @@ impl<'b> Building<'b> {
       .filter(|gone| moved(gone, &path, "").is_some() || **gone == path)
       .cloned()
       .collect();
-    for gone in &held {
-      self.gone.remove(gone);
-    }
     let replace = row.action == Action::Replace || !held.is_empty();
     let from = self.doc.paths.intern(green_path(&source.path));
     let flags = if replace { REPLACE } else { 0 };
     // A copy from an older revision is made from the head and set back where its source changed since (P7's
     // finding (1), `restore`): the green keeps no version for it.
     let head = self.records.youngest();
-    let version = match self.plans.remove(&row.path) {
+    let (version, from_head) = match self.plans.remove(&row.path) {
       Some(plan) if source.revision < head => {
-        if !plan.from_head && replace {
-          return Err(Uncommitted::Unsupported {
-            path: row.path.clone(),
-          });
-        }
         self.restores.extend(plan.restores);
-        plan.from_head.then_some(head)
+        (plan.from_head.then_some(head), plan.from_head)
       }
-      None if source.revision >= head => Some(source.revision),
+      None if source.revision >= head => (Some(source.revision), true),
       _ => return Err(corrupt()),
     };
+    if !from_head && replace {
+      // No `OpKind::Copy` is emitted when the source disappeared or changed kind since
+      // `source.revision`; keep the replaced destination (and any descendants) in `self.gone`
+      // so `restored` removes or updates them cleanly.
+      if row.action == Action::Replace {
+        self.remove(row, true)?;
+      }
+    } else {
+      for gone in &held {
+        self.gone.remove(gone);
+      }
+    }
     if let Some(version) = version {
       self.op_at(OpKind::Copy, &path, (version, 0, from), flags);
     }
@@ -2513,6 +2660,9 @@ impl<'b> Building<'b> {
         text,
         props,
       } => {
+        if let Some(stood) = self.gone.remove(path) {
+          return self.replace_node(path, stood, (directory, text.as_ref(), Some(props)));
+        }
         if directory {
           self.op(OpKind::Mkdir, path);
         } else {
@@ -2529,13 +2679,7 @@ impl<'b> Building<'b> {
         directory,
         text,
         props,
-      } => {
-        if !directory {
-          self.replace_text(path, brought.len, text.as_ref())?;
-        }
-        self.properties(path, Some(props), brought.props);
-        Ok(())
-      }
+      } => self.replace_node(path, brought, (directory, text.as_ref(), Some(props))),
     }
   }
 
@@ -2566,18 +2710,45 @@ impl<'b> Building<'b> {
     Ok(())
   }
 
-  /// A node made again where one stood (module docs): of its kind, its text the row's or none and its property list the
-  /// row's or none; a node of another kind is not declared yet.
+  /// A node made again where one stood (module docs): of its kind, updated in place, or of the
+  /// opposite kind, removed and recreated in the same increment (`slates_merge` drops replaced
+  /// metadata before applying the new node's attributes).
   fn remake(&mut self, row: &ChangedPath, path: &str, stood: Stood) -> Result<(), Uncommitted> {
-    if stood.directory != (row.kind == NodeKind::Directory) {
-      return Err(Uncommitted::Unsupported {
-        path: row.path.clone(),
-      });
+    self.replace_node(
+      path,
+      stood,
+      (
+        row.kind == NodeKind::Directory,
+        row.text.as_ref(),
+        row.properties,
+      ),
+    )
+  }
+
+  /// Replaces `stood` at `path` with a node of `directory` kind, optional `text`, and `props`.
+  fn replace_node(
+    &mut self,
+    path: &str,
+    stood: Stood,
+    (directory, text, props): (bool, Option<&Text>, Option<PropertyList>),
+  ) -> Result<(), Uncommitted> {
+    if stood.directory != directory {
+      self.gone.insert(path.to_owned(), stood);
+      if directory {
+        self.op(OpKind::Mkdir, path);
+      } else {
+        self.op(OpKind::Create, path);
+        if let Some(text) = text {
+          self.insert(path, text)?;
+        }
+      }
+      self.properties(path, props, false);
+      return Ok(());
     }
     if !stood.directory {
-      self.replace_text(path, stood.len, row.text.as_ref())?;
+      self.replace_text(path, stood.len, text)?;
     }
-    let list = row.properties.unwrap_or(PropertyList::Empty);
+    let list = props.unwrap_or(PropertyList::Empty);
     self.properties(path, Some(list), stood.props);
     Ok(())
   }

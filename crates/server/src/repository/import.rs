@@ -520,6 +520,9 @@ fn of_step(room: u64, refusal: Uncommitted, (revision, landed): (u64, u64)) -> R
         landed,
       })
     }
+    Uncommitted::Forbidden => Refusal::Forbidden {
+      verb: "push".to_owned(),
+    },
     Uncommitted::NotHeld | Uncommitted::Diverged | Uncommitted::Unstored => {
       Refusal::ContentUnavailable
     }

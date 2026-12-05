@@ -466,15 +466,15 @@ impl ListStream {
       NodeKind::Directory => DIRECTORY_SIZE,
       NodeKind::File => node.text().map_or(0, |text| text.size),
     };
-    dirent.has_properties = reads.has_properties(node);
+    dirent.has_properties = reads.has_properties(node)?;
     dirent.created = node.created_revision();
-    let time = match reads.revision_property(dirent.created, DATE_PROPERTY) {
+    let time = match reads.revision_property(dirent.created, DATE_PROPERTY)? {
       Some(date) => parse_time(c_string_of(date)).ok_or_else(Failure::bogus_date)?,
       None => 0,
     };
     dirent.date = format_time(time);
     dirent.author = reads
-      .revision_property(dirent.created, AUTHOR_PROPERTY)
+      .revision_property(dirent.created, AUTHOR_PROPERTY)?
       .map(<[u8]>::to_vec);
     Ok(dirent)
   }
@@ -852,7 +852,7 @@ impl DavList {
   ) -> Result<(), Failure> {
     let created = node.created_revision();
     let date = if self.fields.time {
-      match reads.revision_property(created, DATE_PROPERTY) {
+      match reads.revision_property(created, DATE_PROPERTY)? {
         Some(raw) => {
           let parsed = parse_time(c_string_of(raw)).ok_or_else(Failure::bogus_date)?;
           Some(crate::lock::AprTime(parsed))
@@ -864,7 +864,7 @@ impl DavList {
     };
     let author = if self.fields.author {
       reads
-        .revision_property(created, AUTHOR_PROPERTY)
+        .revision_property(created, AUTHOR_PROPERTY)?
         .map(|raw| {
           let text = String::from_utf8_lossy(c_string_of(raw));
           crate::dav::xml::fuzzy_escape(&text).into_owned()
@@ -872,6 +872,11 @@ impl DavList {
     } else {
       None
     };
+    let has_props = self
+      .fields
+      .has_properties
+      .then(|| reads.has_properties(node))
+      .transpose()?;
     let item = crate::dav::listing::ListItem {
       // `mod_dav_svn/reports/list.c` `list_receiver` writes the canonical FS path (`svn_repos_list`'s `path`,
       // starting with `/`); `libsvn_client`'s `list_receiver` strips `baton->abs_path` via `svn_dirent_skip_ancestor`.
@@ -883,10 +888,7 @@ impl DavList {
       },
       size: (self.fields.size && node.kind() == NodeKind::File)
         .then(|| node.text().map_or(0, |text| text.size)),
-      has_props: self
-        .fields
-        .has_properties
-        .then(|| reads.has_properties(node)),
+      has_props,
       created_rev: self.fields.created.then_some(created),
       date,
       author,

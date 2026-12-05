@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::copy::{in_tree, joined, relative};
-use super::{ContentSource, Effect, Green, IdentityKey, content_volume_ops};
+use super::{ContentSource, Effect, Green, IdentityKey, RestatedCopy, content_volume_ops};
 use crate::increment::{Base, VolumeOp};
 
 /// Takes everything in `root`'s tree out of `base`.
@@ -70,19 +70,19 @@ impl Green {
   }
 
   /// Restates a file effect that names a source (`ContentSource::Copied`, the module docs): beneath a copy restated
-  /// before it (`copies`, each destination with its source's version, in the order restated), the edits the work made
-  /// there over the bytes the copy brings; anywhere else the rename it is, its source's removal the rename's
+  /// before it (`copies`, each destination with its source and source's version, in the order restated), the edits the
+  /// work made there over the bytes the copy brings; anywhere else the rename it is, its source's removal the rename's
   /// (`moved_from`). The file's bytes after the rebase go into `changed`.
   pub(super) fn restate_sourced(
     &self,
     (path, bytes, from, edits): (String, Vec<u8>, String, Vec<crate::ops_doc::Op>),
-    (copies, moved_from): (&[(String, u64)], &mut BTreeSet<String>),
+    (copies, moved_from): (&[RestatedCopy], &mut BTreeSet<String>),
     (journal, changed): (&mut Vec<VolumeOp>, &mut BTreeMap<String, Option<Vec<u8>>>),
   ) {
-    match copies.iter().rev().find(|(root, _)| in_tree(&path, root)) {
-      Some((_, version)) => {
+    match copies.iter().rev().find(|copy| in_tree(&path, &copy.dst)) {
+      Some(copy) => {
         let brought = self
-          .content_len_at(&from, *version)
+          .content_len_at(&from, copy.version)
           .map_or(0, |len| u64::try_from(len).unwrap_or(u64::MAX));
         journal.extend(content_volume_ops(&path, &edits, brought));
       }

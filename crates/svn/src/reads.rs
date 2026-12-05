@@ -369,7 +369,7 @@ pub enum Authentication {
 /// How much of a revision the session may read (`svn_repos_revision_access_level_t`), judged from its changed paths
 /// and the sources of those copied (`svn_repos_check_revision_access`, `detect_changed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RevisionAccess {
+pub(crate) enum RevisionAccess {
   /// Every changed path and copy source is readable, or the revision changed nothing: every revision property shows.
   Full,
   /// Some changed path or copy source is not: the author and the date alone show.
@@ -389,7 +389,7 @@ impl RevisionAccess {
   }
 
   /// Whether a revision property named `name` shows at this level.
-  fn shows(self, name: &[u8]) -> bool {
+  pub(crate) fn shows(self, name: &[u8]) -> bool {
     match self {
       Self::Full => true,
       Self::Partial => PARTLY_READABLE_PROPERTIES.contains(&name),
@@ -570,17 +570,15 @@ pub fn answer_lock_read<R: Repository + ?Sized>(
 /// `svn_repos_check_revision_access` (`repos.c`): how much of `revision` a session reading by `authz` may read. Without
 /// rules, or for a revision that changed nothing, all of it; else from each changed path and, for one a copy added, its
 /// source, until one of each kind is found.
-fn revision_access_in(
+pub(crate) fn revision_access(
   index: &Index,
   authz: Option<&PrincipalRules>,
   revision: Revision,
-) -> Result<RevisionAccess, Failure> {
+) -> Result<RevisionAccess, IndexRefusal> {
   if authz.is_none() {
     return Ok(RevisionAccess::Full);
   }
-  let changes = index
-    .changes(revision)
-    .map_err(|refusal| Failure::of_index(&refusal))?;
+  let changes = index.changes(revision)?;
   if changes.is_empty() {
     return Ok(RevisionAccess::Full);
   }
@@ -605,10 +603,19 @@ fn revision_access_in(
   Ok(RevisionAccess::of(found_readable, found_unreadable))
 }
 
+/// [`revision_access`] with index refusals formatted for `ra_svn`.
+fn revision_access_in(
+  index: &Index,
+  authz: Option<&PrincipalRules>,
+  revision: Revision,
+) -> Result<RevisionAccess, Failure> {
+  revision_access(index, authz, revision).map_err(|refusal| Failure::of_index(&refusal))
+}
+
 /// Whether a session reading by `authz` may read all of `revision` (`svn_repos_check_revision_access`'s
 /// `svn_repos_revision_access_full`), what a revision property's change asks first (A-702); refused with the error
 /// number and words of a revision the index does not hold.
-pub(crate) fn revision_wholly_readable(
+pub fn revision_wholly_readable(
   index: &Index,
   authz: Option<&PrincipalRules>,
   revision: Revision,
@@ -634,9 +641,15 @@ pub(crate) fn readable_revision_properties<'value, R: Repository + ?Sized>(
   }
   let access = revision_access_in(index, authz, revision)
     .map_err(|failure| (failure.code, failure.message))?;
+  if access == RevisionAccess::Nothing {
+    return Ok(proplist(Vec::new()));
+  }
   let properties = repository
     .revision_properties(revision)
-    .unwrap_or_default()
+    .ok_or_else(|| {
+      let failure = Failure::corrupt();
+      (failure.code, failure.message)
+    })?
     .into_iter()
     .filter(|(name, _)| access.shows(name))
     .collect();
@@ -843,7 +856,7 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
   /// `rev_hunt.c` `get_time`: a revision's date, refused when it has none or one that does not parse.
   fn time_of(&self, revision: Revision) -> Result<i64, Failure> {
     let date = self
-      .revision_property(revision, DATE_PROPERTY)
+      .revision_property(revision, DATE_PROPERTY)?
       .ok_or_else(|| {
         Failure::new(
           SVN_ERR_FS_GENERAL,
@@ -865,14 +878,19 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
       .and_then(|revision| Ok((revision, self.revision_access(revision)?)));
     match found {
       Ok((revision, access)) => {
-        let properties = self
-          .repository
-          .revision_properties(revision)
-          .unwrap_or_default()
-          .into_iter()
-          .filter(|(name, _)| access.shows(name))
-          .collect();
-        self.success(vec![proplist(properties)])
+        if access == RevisionAccess::Nothing {
+          return self.success(vec![proplist(Vec::new())]);
+        }
+        match self.repository.revision_properties(revision) {
+          Some(all) => {
+            let properties = all
+              .into_iter()
+              .filter(|(name, _)| access.shows(name))
+              .collect();
+            self.success(vec![proplist(properties)])
+          }
+          None => self.failure(&Failure::corrupt()),
+        }
       }
       Err(failure) => self.failure(&failure),
     }
@@ -890,12 +908,15 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
       .and_then(|revision| Ok((revision, self.revision_access(revision)?)));
     match found {
       Ok((revision, access)) => {
-        let value = self
-          .revision_property(revision, name)
-          .filter(|_| access.shows(name));
-        self.success(vec![Value::List(
-          value.map(Value::String).into_iter().collect(),
-        )])
+        if !access.shows(name) {
+          return self.success(vec![Value::List(Vec::new())]);
+        }
+        match self.revision_property(revision, name) {
+          Ok(value) => self.success(vec![Value::List(
+            value.map(Value::String).into_iter().collect(),
+          )]),
+          Err(failure) => self.failure(&failure),
+        }
       }
       Err(failure) => self.failure(&failure),
     }
@@ -946,26 +967,26 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
   }
 
   /// A node's dirent as `stat` writes it (`svn_repos_stat`): kind, size, whether it has properties, created revision,
-  /// and that revision's date and author when it has them; a date that does not parse is refused.
+  /// that revision's date (or time 0's `1970-01-01T00:00:00.000000Z` when `svn:date` is absent, matching stock
+  /// `svnserve` 1.15 so stock `svn info` never dereferences a missing date), and its author; a date that does not parse
+  /// is refused, and missing revprop storage propagates `SVN_ERR_FS_CORRUPT`.
   fn dirent(&self, node: &Node<'reads>) -> Result<Dirent<'reads>, Failure> {
     let size = match node.kind() {
       NodeKind::Directory => DIRECTORY_SIZE,
       NodeKind::File => node.text().map_or(0, |text| text.size),
     };
     let created = node.created_revision();
-    let date = match self.revision_property(created, DATE_PROPERTY) {
-      Some(date) => Some(format_time(
-        parse_time(c_string_of(date)).ok_or_else(Failure::bogus_date)?,
-      )),
-      None => None,
+    let time = match self.revision_property(created, DATE_PROPERTY)? {
+      Some(date) => parse_time(c_string_of(date)).ok_or_else(Failure::bogus_date)?,
+      None => 0,
     };
     Ok(Dirent {
       kind: node.kind(),
       size,
-      has_properties: self.has_properties(node),
+      has_properties: self.has_properties(node)?,
       created,
-      date,
-      author: self.revision_property(created, AUTHOR_PROPERTY),
+      date: format_time(time),
+      author: self.revision_property(created, AUTHOR_PROPERTY)?,
     })
   }
 
@@ -1086,7 +1107,10 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
         && let Some(node) = self.node(ancestor, revision)?
         && let PropertyList::Held { identity, .. } = node.properties()
       {
-        let properties = self.repository.properties(&identity).unwrap_or_default();
+        let properties = self
+          .repository
+          .properties(&identity)
+          .ok_or_else(Failure::corrupt)?;
         if !properties.is_empty() {
           found.push((
             ancestor.strip_prefix(SEPARATOR).unwrap_or(ancestor),
@@ -1183,7 +1207,7 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
       PropertyList::Held { identity, .. } => self
         .repository
         .properties(&identity)
-        .unwrap_or_default()
+        .ok_or_else(Failure::corrupt)?
         .into_iter()
         .map(|(name, value)| (name.to_vec(), value.to_vec()))
         .collect(),
@@ -1193,10 +1217,10 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
       ENTRY_COMMITTED_REV.to_vec(),
       created.to_string().into_bytes(),
     ));
-    if let Some(date) = self.revision_property(created, DATE_PROPERTY) {
+    if let Some(date) = self.revision_property(created, DATE_PROPERTY)? {
       properties.push((ENTRY_COMMITTED_DATE.to_vec(), date.to_vec()));
     }
-    if let Some(author) = self.revision_property(created, AUTHOR_PROPERTY) {
+    if let Some(author) = self.revision_property(created, AUTHOR_PROPERTY)? {
       properties.push((ENTRY_LAST_AUTHOR.to_vec(), author.to_vec()));
     }
     properties.push((ENTRY_UUID.to_vec(), self.uuid.as_bytes().to_vec()));
@@ -1259,7 +1283,7 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
         let revprops = self
           .repository
           .revision_properties(created)
-          .unwrap_or_default();
+          .ok_or_else(Failure::corrupt)?;
         let find = |prop: &[u8]| {
           revprops
             .iter()
@@ -1274,7 +1298,7 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
       name,
       kind: fields.kind.then(|| node.kind()),
       size,
-      has_properties: fields.has_properties && self.has_properties(node),
+      has_properties: fields.has_properties && self.has_properties(node)?,
       created: committed.unwrap_or(0),
       date,
       author,
@@ -1453,25 +1477,37 @@ impl<'reads, R: Repository + ?Sized> Reads<'reads, R> {
     }
   }
 
-  /// Whether a node's property list holds any property.
-  fn has_properties(&self, node: &Node<'_>) -> bool {
+  /// Whether a node's property list holds any property, propagating `SVN_ERR_FS_CORRUPT` when
+  /// `PropertyList::Held` names missing property storage.
+  fn has_properties(&self, node: &Node<'_>) -> Result<bool, Failure> {
     match node.properties() {
-      PropertyList::Empty => false,
+      PropertyList::Empty => Ok(false),
       PropertyList::Held { identity, .. } => self
         .repository
         .properties(&identity)
-        .is_some_and(|properties| !properties.is_empty()),
+        .map(|properties| !properties.is_empty())
+        .ok_or_else(Failure::corrupt),
     }
   }
 
-  /// One revision property's value.
-  fn revision_property(&self, revision: Revision, name: &[u8]) -> Option<&'reads [u8]> {
-    self
+  /// One revision property's value, refusing with `SVN_ERR_FS_CORRUPT` when revprop storage is
+  /// absent (`None`) for an existing revision while returning `Ok(None)` when the revision's
+  /// revprop map exists (`Some`) and omits `name`.
+  fn revision_property(
+    &self,
+    revision: Revision,
+    name: &[u8],
+  ) -> Result<Option<&'reads [u8]>, Failure> {
+    let properties = self
       .repository
-      .revision_properties(revision)?
-      .into_iter()
-      .find(|(property, _)| *property == name)
-      .map(|(_, value)| value)
+      .revision_properties(revision)
+      .ok_or_else(Failure::corrupt)?;
+    Ok(
+      properties
+        .into_iter()
+        .find(|(property, _)| *property == name)
+        .map(|(_, value)| value),
+    )
   }
 
   /// A revision a command names, refused as FSFS refuses it.
@@ -1772,27 +1808,21 @@ struct Dirent<'repository> {
   has_properties: bool,
   /// The revision it was created in.
   created: Revision,
-  /// That revision's date, as `svn_time_to_cstring` writes it.
-  date: Option<String>,
+  /// That revision's date, as `svn_time_to_cstring` writes it (time 0 when `svn:date` is absent).
+  date: String,
   /// That revision's author.
   author: Option<&'repository [u8]>,
 }
 
 impl Dirent<'_> {
-  /// `( kind size has-props created-rev ( [ date ] ) ( [ author ] ) )`.
+  /// `( kind size has-props created-rev ( date ) ( [ author ] ) )`.
   fn value(&self) -> Value<'_> {
     Value::List(vec![
       Value::Word(kind_word(self.kind)),
       Value::Number(self.size),
       Value::Word(bool_word(self.has_properties)),
       Value::Number(self.created),
-      Value::List(
-        self
-          .date
-          .iter()
-          .map(|date| Value::String(date.as_bytes()))
-          .collect(),
-      ),
+      Value::List(vec![Value::String(self.date.as_bytes())]),
       Value::List(self.author.map(Value::String).into_iter().collect()),
     ])
   }

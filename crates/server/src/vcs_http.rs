@@ -84,9 +84,11 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::task::Poll;
 
+use slates_db::catalog::{RepositoryRecord, VcsTool};
 use slates_http::head::Head;
 use slates_http::reply::Status;
 use slates_http_edge::connection::{Connection, Decision, Ended, Fields, Next, Phase, StatusMode};
+use slates_http_edge::credential::{Credential, CredentialRefused};
 use slates_http_edge::tls::{HttpsSession, ServingIdentity};
 use slates_rt::TaskId;
 use slates_rt::error::RtError;
@@ -379,6 +381,35 @@ pub(crate) struct Decided<E> {
   pub(crate) proven: bool,
 }
 
+/// Monotonic cross-shard routing stage carried across [`Answer::Move`] ([`ToolSites`],
+/// [`git::GitSite`]): guarantees every request resolves in bounded shard hops with zero ping-pong
+/// cycles, even across nested multi-segment repositories and cross-shard Git LFS `.git` aliases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RouteStage {
+  /// First attempt, or moving toward a multi-segment Mercurial (`?cmd=`) repository candidate's
+  /// owning shard (the full decoded path, strictly longer than any stripped Git/LFS candidate).
+  #[default]
+  Initial,
+  /// Multi-segment Mercurial candidate was checked (or not applicable); now checking any
+  /// multi-segment Git LFS or Git smart/dumb HTTP repository candidate on its owning shard.
+  ExactGit,
+  /// Exact multi-segment Git LFS candidate ending in `.git` (e.g. `team/app.git`) was already
+  /// checked on its owning shard and absent; now checking its `.git`-stripped multi-segment alias
+  /// (`team/app`).
+  ExactLfsBare,
+  /// Multi-segment syntactic repository candidates (Mercurial, Git/LFS, and any `.git` LFS bare
+  /// alias) were already checked on their owning shards and did not match their tool; now checking
+  /// the first path segment on its owning shard (e.g. `project` for SVN-5 `/project/trunk/HEAD`).
+  ExactAbsent,
+  /// The first path segment was already checked on its owning shard and is not a registered
+  /// repository (or delegated onward from it); dispatch directly by protocol without bouncing back.
+  FirstAbsent,
+  /// `GitSite` already confirmed the exact `.git` LFS repository name absent on its owning shard,
+  /// stripped `.git`, and moved to the bare repository's owning shard; `GitSite` resolves the bare
+  /// name directly without re-checking the `.git` name.
+  LfsBareFallback,
+}
+
 /// A tool's site: what decides each request's head (git's, [`git::GitSite`]).
 pub(crate) trait Site {
   /// The exchange a served request runs.
@@ -388,6 +419,48 @@ pub(crate) trait Site {
   /// Basic and Bearer are taken alike over TLS and on the loopback cleartext edge, the only cleartext one [`serve`]
   /// serves (A-686).
   async fn decide(&mut self, head: &Head<'_>, secure: bool) -> Decided<Self::Exchange>;
+
+  /// Decides `head` reusing `proven` credentials when [`ToolSites`] already authenticated the
+  /// request before inspecting the repository catalog, avoiding a second credential lookup.
+  async fn decide_proven(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    _proven: &git::Proven,
+  ) -> Decided<Self::Exchange> {
+    self.decide(head, secure).await
+  }
+
+  /// Refuses `head` using an authentication failure already classified by [`ToolSites`] without
+  /// re-parsing or re-proving credentials.
+  async fn decide_unauthenticated(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    _refused: git::Refused,
+  ) -> Decided<Self::Exchange> {
+    self.decide(head, secure).await
+  }
+
+  /// Current cross-shard routing stage carried across [`Answer::Move`].
+  fn route_stage(&self) -> RouteStage {
+    RouteStage::Initial
+  }
+
+  /// Sets the cross-shard routing stage (restored on arrival after [`Answer::Move`] and reset to
+  /// [`RouteStage::Initial`] once a request is served or refused).
+  fn set_route_stage(&mut self, _stage: RouteStage) {}
+}
+
+/// Credential and repository catalog lookups [`ToolSites`] reads before dispatching by registered
+/// [`VcsTool`], implemented once on [`svn::SvnSite`] so no state is duplicated.
+pub(crate) trait ToolLookup {
+  /// Proves `credential` to a principal (or why not).
+  async fn prove_credential(&self, credential: &Credential) -> Result<git::Proven, git::Unproven>;
+  /// Where the repository named `name` lives.
+  fn locate_repository(&self, name: &str) -> git::Located;
+  /// The repository named `name` on this shard, if held here.
+  fn find_repository(&self, name: &str) -> Option<RepositoryRecord>;
 }
 
 impl<E> Decided<E> {
@@ -465,10 +538,17 @@ pub(crate) fn store_unavailable<E>(unrecovered: Option<&'static str>) -> Decided
   }
 }
 
-/// The daemon's sites on one edge (A-680 part 2, A-681): Mercurial's decides a wire request, whose query names a command
-/// ([`hg::wire_request`]); Subversion's a request of a method no other client sends or naming its special segment
-/// ([`svn::dav_request`]); and git's every other request, so each tool's clients reach their repositories at one
-/// address. A repository of another tool is answered as one that does not exist, by the site that was asked.
+/// The daemon's sites on one edge (A-680 part 2, A-681, SVN-5): routes by the repository's
+/// registered [`VcsTool`] after proving credentials, so Subversion paths ending in Git or Git LFS
+/// suffixes (`.../HEAD`, `.../info/refs`, `.../git-upload-pack`, `.../objects/info/packs`,
+/// `.../info/lfs/objects/...`) are never hijacked to `GitSite`, while Git smart/dumb HTTP, Git
+/// LFS, and Mercurial wire/hgweb continue to reach their own sites.
+///
+/// **Auth-before-existence (least privilege):** unauthenticated or invalid-credential requests
+/// never consult the repository catalog or move across shards; accepted Git smart HTTP / LFS
+/// routes challenge via `GitSite` (`401` with `WWW-Authenticate` and `LFS-Authenticate`) and every
+/// other request challenges via `SvnSite` (`401` with `WWW-Authenticate`), so nonexistent, private
+/// Subversion, and private Git repositories answer identically before authentication.
 pub(crate) struct ToolSites<G, H, S> {
   /// git's site.
   git: G,
@@ -476,14 +556,22 @@ pub(crate) struct ToolSites<G, H, S> {
   hg: H,
   /// Subversion's site.
   svn: S,
-  /// The room a request's query is read within to tell a Mercurial request: the edge's request room.
+  /// The room a request's query and path are read within.
   room: u64,
+  /// Cross-shard routing stage for the request currently being decided.
+  stage: RouteStage,
 }
 
 impl<G, H, S> ToolSites<G, H, S> {
   /// git's site `git`, Mercurial's `hg` and Subversion's `svn` on one edge, a query read within `room`.
   pub(crate) fn new(git: G, hg: H, svn: S, room: u64) -> Self {
-    Self { git, hg, svn, room }
+    Self {
+      git,
+      hg,
+      svn,
+      room,
+      stage: RouteStage::Initial,
+    }
   }
 }
 
@@ -590,17 +678,447 @@ fn lfs_transfer(head: &Head<'_>, room: u64) -> bool {
   )
 }
 
-impl<G: Site, H: Site, S: Site> Site for ToolSites<G, H, S> {
+/// Whether `head` matches any Git smart or dumb HTTP route, read within `room`.
+fn git_http_route(head: &Head<'_>, room: u64) -> bool {
+  !matches!(
+    slates_git::http::route(head, &mut slates_http::Admission::new(room)),
+    Err(slates_git::http::RouteRefused::NotFound)
+  )
+}
+
+/// Which VCS site handles an incoming HTTP request head.
+enum SiteRoute {
+  /// Mercurial wire-protocol site.
+  Hg,
+  /// Subversion WebDAV and public `GET`/`HEAD` site.
+  Svn,
+  /// Git smart HTTP, dumb HTTP, and LFS site.
+  Git,
+}
+
+/// Whether `head` parses as an accepted Git smart HTTP or Git LFS route (syntax only, never
+/// inspecting the repository catalog): unauthenticated requests to these endpoints receive Git/LFS
+/// `401` challenges and refusal counters, while dumb-Git and `405` suffixes fall through to
+/// uniform `401` without leaking repository existence or tool type.
+fn is_accepted_git_route(head: &Head<'_>, room: u64) -> bool {
+  slates_git::lfs::serve::route(head, &mut slates_http::Admission::new(room)).is_ok()
+    || slates_git::http::route(head, &mut slates_http::Admission::new(room)).is_ok()
+}
+
+/// Picks the site for `head` within `room` purely by protocol syntax (used when no first-segment
+/// repository exists on its owner shard, e.g. slash-named Git/Hg repos or `.git` LFS aliases).
+fn classify_route(head: &Head<'_>, room: u64) -> SiteRoute {
+  if hg::wire_request(head, room) {
+    SiteRoute::Hg
+  } else if lfs_transfer(head, room) {
+    SiteRoute::Git
+  } else if svn::dav_request(head, room) {
+    SiteRoute::Svn
+  } else if git_http_route(head, room) {
+    SiteRoute::Git
+  } else if matches!(head.method, b"GET" | b"HEAD") {
+    SiteRoute::Svn
+  } else {
+    SiteRoute::Git
+  }
+}
+
+/// Outcome of proving `head`'s credentials once before consulting the repository catalog.
+enum PreAuth {
+  /// Credentials proved a principal.
+  Proven(git::Proven),
+  /// Credentials were missing, malformed, or did not prove a principal.
+  Refused(git::Refused),
+}
+
+/// Which Git protocol shape a multi-segment syntactic repository candidate matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactKind {
+  /// Exact Git LFS repository path (may end in `.git`, falling back to bare alias if absent).
+  LfsExact,
+  /// `.git`-stripped Git LFS alias for a multi-segment repository.
+  LfsBare,
+  /// Exact Git smart or dumb HTTP repository path.
+  Git,
+}
+
+/// Multi-segment syntactic Git/LFS repository candidate extracted from an HTTP request head.
+struct ExactCandidate {
+  /// Decoded repository name containing at least one `/`.
+  name: String,
+  /// Protocol kind that matched `name`.
+  kind: ExactKind,
+}
+
+/// Extracts a multi-segment Mercurial `?cmd=` wire repository candidate (full decoded path) when
+/// the repository name contains `/`.
+fn exact_hg_multi_segment_candidate(head: &Head<'_>, room: u64) -> Option<String> {
+  hg::wire_repo_candidate(head, room).filter(|repo| repo.contains('/'))
+}
+
+/// Extracts the exact multi-segment Git LFS or Git smart/dumb HTTP repository candidate when the
+/// stripped repository name contains `/`, never letting a single-segment LFS candidate suppress a
+/// multi-segment Git candidate.
+fn exact_git_multi_segment_candidate(head: &Head<'_>, room: u64) -> Option<ExactCandidate> {
+  if let Some(name) = git::lfs_repo_candidate(head, room).filter(|repo| repo.contains('/')) {
+    return Some(ExactCandidate {
+      name,
+      kind: ExactKind::LfsExact,
+    });
+  }
+  let name = git::http_repo_candidate(head, room).filter(|repo| repo.contains('/'))?;
+  Some(ExactCandidate {
+    name,
+    kind: ExactKind::Git,
+  })
+}
+
+/// Extracts the `.git`-stripped multi-segment repository alias for a Git LFS request when its
+/// exact repository path ends with `.git` and the stripped name still contains `/`.
+fn exact_lfs_bare_candidate(head: &Head<'_>, room: u64) -> Option<ExactCandidate> {
+  let repo = git::lfs_repo_candidate(head, room)?;
+  let bare = repo.strip_suffix(".git")?;
+  bare.contains('/').then(|| ExactCandidate {
+    name: bare.to_owned(),
+    kind: ExactKind::LfsBare,
+  })
+}
+
+impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
+  /// Proves `head`'s credentials once before any repository lookup so malformed or invalid
+  /// credentials never trigger a second parse or lookup.
+  async fn authenticate_before_lookup(&self, head: &Head<'_>) -> PreAuth {
+    let credential = match slates_http_edge::credential::credential(head) {
+      Ok(Some(credential)) => credential,
+      Ok(None) | Err(CredentialRefused::UnknownScheme) => {
+        return PreAuth::Refused(git::Refused::NoCredentials);
+      }
+      Err(CredentialRefused::Repeated | CredentialRefused::Malformed) => {
+        return PreAuth::Refused(git::Refused::MalformedCredentials);
+      }
+    };
+    match self.svn.prove_credential(&credential).await {
+      Ok(proven) => PreAuth::Proven(proven),
+      Err(unproven) => PreAuth::Refused(git::Refused::Unproven(unproven)),
+    }
+  }
+
+  /// Challenges an unauthenticated or invalid-credential request without inspecting the repository
+  /// catalog or re-proving credentials (auth-before-existence).
+  async fn dispatch_unauthenticated(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    refused: git::Refused,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    if is_accepted_git_route(head, self.room) {
+      self
+        .git
+        .decide_unauthenticated(head, secure, refused)
+        .await
+        .map(ToolExchange::Git)
+    } else {
+      self
+        .svn
+        .decide_unauthenticated(head, secure, refused)
+        .await
+        .map(ToolExchange::Svn)
+    }
+  }
+
+  /// Dispatches an already-authenticated `head` by protocol syntax alone.
+  async fn dispatch_by_protocol_proven(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    match classify_route(head, self.room) {
+      SiteRoute::Hg => self
+        .hg
+        .decide_proven(head, secure, proven)
+        .await
+        .map(ToolExchange::Hg),
+      SiteRoute::Svn => self
+        .svn
+        .decide_proven(head, secure, proven)
+        .await
+        .map(ToolExchange::Svn),
+      SiteRoute::Git => self
+        .git
+        .decide_proven(head, secure, proven)
+        .await
+        .map(ToolExchange::Git),
+    }
+  }
+
+  /// Dispatches an authenticated request for a repository whose registered `tool` is known here.
+  async fn dispatch_for_tool(
+    &mut self,
+    tool: VcsTool,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    match tool {
+      VcsTool::Subversion => {
+        if svn::dav_request(head, self.room) || matches!(head.method, b"GET" | b"HEAD") {
+          self
+            .svn
+            .decide_proven(head, secure, proven)
+            .await
+            .map(ToolExchange::Svn)
+        } else {
+          // Non-`!svn` POST (e.g. Git LFS batch or git-upload-pack) against a Subversion
+          // repository: GitSite refuses it 404 because the repository is not a Git repository.
+          self
+            .git
+            .decide_proven(head, secure, proven)
+            .await
+            .map(ToolExchange::Git)
+        }
+      }
+      VcsTool::Git => self
+        .git
+        .decide_proven(head, secure, proven)
+        .await
+        .map(ToolExchange::Git),
+      VcsTool::Mercurial => self
+        .hg
+        .decide_proven(head, secure, proven)
+        .await
+        .map(ToolExchange::Hg),
+    }
+  }
+
+  /// Dispatches an authenticated multi-segment Git/LFS candidate matched to `VcsTool::Git`.
+  async fn dispatch_exact_git_match(
+    &mut self,
+    kind: ExactKind,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    if kind == ExactKind::LfsBare {
+      self.git.set_route_stage(RouteStage::LfsBareFallback);
+    }
+    self
+      .git
+      .decide_proven(head, secure, proven)
+      .await
+      .map(ToolExchange::Git)
+  }
+
+  /// Propagates `LfsBareFallback` or `FirstAbsent` when a delegated site returns `Answer::Move`.
+  fn advance_stage_on_move(
+    &mut self,
+    answer: &Answer<ToolExchange<G::Exchange, H::Exchange, S::Exchange>>,
+  ) {
+    if matches!(answer, Answer::Move { .. }) {
+      self.stage = if self.git.route_stage() == RouteStage::LfsBareFallback {
+        RouteStage::LfsBareFallback
+      } else {
+        RouteStage::FirstAbsent
+      };
+    }
+  }
+
+  /// Stage `LfsBareFallback`: dispatches directly to `GitSite` with bare-alias resolution forced.
+  async fn dispatch_lfs_bare_fallback(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    self.git.set_route_stage(RouteStage::LfsBareFallback);
+    self
+      .git
+      .decide_proven(head, secure, proven)
+      .await
+      .map(ToolExchange::Git)
+  }
+
+  /// Stage `FirstAbsent`: dispatches by protocol syntax and preserves `LfsBareFallback` on move.
+  async fn dispatch_after_first_absent(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    let decided = self.dispatch_by_protocol_proven(head, secure, proven).await;
+    self.advance_stage_on_move(&decided.answer);
+    decided
+  }
+
+  /// Stage `ExactAbsent` (or `Initial` without a multi-segment candidate): resolves the first path
+  /// segment on its owning shard, advancing to `FirstAbsent` if absent or redirected onward.
+  async fn decide_first_segment_proven(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    let Some(first) = svn::first_path_segment(head, self.room) else {
+      return self.dispatch_after_first_absent(head, secure, proven).await;
+    };
+    if let git::Located::Elsewhere(shard) = self.svn.locate_repository(&first) {
+      return Decided {
+        answer: Answer::Move { shard },
+        proven: true,
+      };
+    }
+    let decided = match self.svn.find_repository(&first) {
+      Some(record) => {
+        self
+          .dispatch_for_tool(record.tool, head, secure, proven)
+          .await
+      }
+      None => {
+        self.stage = RouteStage::FirstAbsent;
+        self.dispatch_by_protocol_proven(head, secure, proven).await
+      }
+    };
+    self.advance_stage_on_move(&decided.answer);
+    decided
+  }
+
+  /// Stage `ExactLfsBare`: resolves a `.git`-stripped multi-segment LFS alias on its owning shard,
+  /// advancing to `ExactAbsent` (first-segment lookup) if absent.
+  async fn decide_exact_lfs_bare(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    if let Some(candidate) = exact_lfs_bare_candidate(head, self.room) {
+      if let git::Located::Elsewhere(shard) = self.svn.locate_repository(&candidate.name) {
+        return Decided {
+          answer: Answer::Move { shard },
+          proven: true,
+        };
+      }
+      if self
+        .svn
+        .find_repository(&candidate.name)
+        .is_some_and(|record| record.tool == VcsTool::Git)
+      {
+        return self
+          .dispatch_exact_git_match(candidate.kind, head, secure, proven)
+          .await;
+      }
+    }
+    self.stage = RouteStage::ExactAbsent;
+    self.decide_first_segment_proven(head, secure, proven).await
+  }
+
+  /// Stage `ExactGit`: checks any multi-segment Git LFS or Git smart/dumb HTTP repository
+  /// candidate on its owning shard before falling back to its `.git`-stripped LFS alias
+  /// (`ExactLfsBare`) or the first path segment (`ExactAbsent`).
+  async fn decide_exact_git_proven(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    let Some(candidate) = exact_git_multi_segment_candidate(head, self.room) else {
+      self.stage = RouteStage::ExactAbsent;
+      return self.decide_first_segment_proven(head, secure, proven).await;
+    };
+    if let git::Located::Elsewhere(shard) = self.svn.locate_repository(&candidate.name) {
+      return Decided {
+        answer: Answer::Move { shard },
+        proven: true,
+      };
+    }
+    if self
+      .svn
+      .find_repository(&candidate.name)
+      .is_some_and(|record| record.tool == VcsTool::Git)
+    {
+      return self
+        .dispatch_exact_git_match(candidate.kind, head, secure, proven)
+        .await;
+    }
+    if candidate.kind == ExactKind::LfsExact && exact_lfs_bare_candidate(head, self.room).is_some()
+    {
+      self.stage = RouteStage::ExactLfsBare;
+      return self.decide_exact_lfs_bare(head, secure, proven).await;
+    }
+    self.stage = RouteStage::ExactAbsent;
+    self.decide_first_segment_proven(head, secure, proven).await
+  }
+
+  /// Stage `Initial`: checks any multi-segment Mercurial (`?cmd=`) repository candidate (full
+  /// decoded path, strictly longer than any Git/LFS stripped candidate) on its owning shard before
+  /// advancing to [`RouteStage::ExactGit`].
+  async fn decide_initial_proven(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    if let Some(name) = exact_hg_multi_segment_candidate(head, self.room) {
+      if let git::Located::Elsewhere(shard) = self.svn.locate_repository(&name) {
+        return Decided {
+          answer: Answer::Move { shard },
+          proven: true,
+        };
+      }
+      if self
+        .svn
+        .find_repository(&name)
+        .is_some_and(|record| record.tool == VcsTool::Mercurial)
+      {
+        return self
+          .hg
+          .decide_proven(head, secure, proven)
+          .await
+          .map(ToolExchange::Hg);
+      }
+    }
+    self.stage = RouteStage::ExactGit;
+    self.decide_exact_git_proven(head, secure, proven).await
+  }
+
+  /// Routes an authenticated request from the current monotonic [`RouteStage`].
+  async fn decide_proven_stage(
+    &mut self,
+    head: &Head<'_>,
+    secure: bool,
+    proven: &git::Proven,
+  ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    match self.stage {
+      RouteStage::LfsBareFallback => self.dispatch_lfs_bare_fallback(head, secure, proven).await,
+      RouteStage::FirstAbsent => self.dispatch_after_first_absent(head, secure, proven).await,
+      RouteStage::ExactAbsent => self.decide_first_segment_proven(head, secure, proven).await,
+      RouteStage::ExactLfsBare => self.decide_exact_lfs_bare(head, secure, proven).await,
+      RouteStage::ExactGit => self.decide_exact_git_proven(head, secure, proven).await,
+      RouteStage::Initial => self.decide_initial_proven(head, secure, proven).await,
+    }
+  }
+}
+
+impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
   type Exchange = ToolExchange<G::Exchange, H::Exchange, S::Exchange>;
 
+  fn route_stage(&self) -> RouteStage {
+    self.stage
+  }
+
+  fn set_route_stage(&mut self, stage: RouteStage) {
+    self.stage = stage;
+    self.git.set_route_stage(stage);
+  }
+
   async fn decide(&mut self, head: &Head<'_>, secure: bool) -> Decided<Self::Exchange> {
-    if hg::wire_request(head, self.room) {
-      self.hg.decide(head, secure).await.map(ToolExchange::Hg)
-    } else if svn::dav_request(head) && !lfs_transfer(head, self.room) {
-      self.svn.decide(head, secure).await.map(ToolExchange::Svn)
-    } else {
-      self.git.decide(head, secure).await.map(ToolExchange::Git)
+    let decided = match self.authenticate_before_lookup(head).await {
+      PreAuth::Proven(proven) => self.decide_proven_stage(head, secure, &proven).await,
+      PreAuth::Refused(refused) => self.dispatch_unauthenticated(head, secure, refused).await,
+    };
+    if !matches!(decided.answer, Answer::Move { .. }) {
+      self.set_route_stage(RouteStage::Initial);
     }
+    decided
   }
 }
 
@@ -1036,7 +1554,14 @@ where
     let seat = seat_for(state).await?;
     let slot = seat.slot;
     let tracker = Tracker::new(round_trip);
-    match spawn_child(drive(stream, connection, site.clone(), seat, tracker)) {
+    match spawn_child(drive(
+      stream,
+      connection,
+      site.clone(),
+      seat,
+      tracker,
+      RouteStage::Initial,
+    )) {
       Ok(task) => {
         let _ = state.with(|state| state.set_task(slot, task));
         if detach(task).is_err() {
@@ -1486,6 +2011,7 @@ impl<S: Site> Parts<S> {
         status,
         exchange,
       } => {
+        self.site.set_route_stage(RouteStage::Initial);
         self.service = Some(Started {
           exchange,
           head_only: head_only || is_head,
@@ -1503,6 +2029,7 @@ impl<S: Site> Parts<S> {
         }
       }
       Answer::Refuse { status, fields } => {
+        self.site.set_route_stage(RouteStage::Initial);
         self.service = None;
         connection.decide(Decision::Refuse { status, fields });
       }
@@ -1511,6 +2038,7 @@ impl<S: Site> Parts<S> {
         fields,
         body,
       } => {
+        self.site.set_route_stage(RouteStage::Initial);
         self.service = None;
         connection.decide(Decision::RefuseWithBody {
           status,
@@ -1764,16 +2292,19 @@ async fn drive<S, M>(
   make: M,
   seat: Seat,
   tracker: Tracker,
+  stage: RouteStage,
 ) where
   S: Site + 'static,
   M: Fn() -> S + Clone + Send + 'static,
 {
+  let mut site = make();
+  site.set_route_stage(stage);
   let mut parts = Parts {
     socket: Socket { stream },
     state: seat.state,
     slot: seat.slot,
     tracker,
-    site: make(),
+    site,
     secure: connection.secure(),
     service: None,
     reply: Vec::new(),
@@ -1785,6 +2316,7 @@ async fn drive<S, M>(
       drop(seat);
     }
     Exit::Moved(shard) => {
+      let next_stage = parts.site.route_stage();
       let Parts {
         socket,
         tracker,
@@ -1802,6 +2334,7 @@ async fn drive<S, M>(
           connection,
           tracker,
           make,
+          stage: next_stage,
         },
       );
     }
@@ -1819,6 +2352,8 @@ struct Moving<M> {
   tracker: Tracker,
   /// What makes its site.
   make: M,
+  /// Cross-shard routing stage for the undecided head in `connection`.
+  stage: RouteStage,
 }
 
 /// Moves `moving` to runtime shard `shard`: one spawn on that shard's control channel carrying the connection, which
@@ -1860,6 +2395,7 @@ where
     connection,
     tracker,
     make,
+    stage,
   } = moving;
   let (Some(state), Ok(stream)) = (here(), TcpStream::from_owned(stream)) else {
     slates_machine::log_line!(
@@ -1869,7 +2405,7 @@ where
     return;
   };
   match slates_rt::futures::spawn(serve_arrival::<S, M>(
-    state, stream, connection, tracker, make,
+    state, stream, connection, tracker, make, stage,
   )) {
     Ok(task) => {
       if detach(task).is_err() {
@@ -1895,6 +2431,7 @@ async fn serve_arrival<S, M>(
   connection: Connection,
   tracker: Tracker,
   make: M,
+  stage: RouteStage,
 ) where
   S: Site + 'static,
   M: Fn() -> S + Clone + Send + 'static,
@@ -1913,7 +2450,7 @@ async fn serve_arrival<S, M>(
     }
     state.count(|counts| counts.arrived = counts.arrived.saturating_add(1));
   });
-  drive(stream, connection, make, seat, tracker).await;
+  drive(stream, connection, make, seat, tracker, stage).await;
 }
 
 /// Why a connection that moved here was not seated.

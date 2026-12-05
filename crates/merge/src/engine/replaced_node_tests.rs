@@ -1389,7 +1389,11 @@ impl Whole {
     if index == over || !stood(self.kind(base, index)) || !stood(self.kind(base, over)) {
       return Ok(());
     }
-    let same_file = self.file_named(index) == self.file_named(over);
+    let unchanged = |slot: usize| {
+      self.removed[slot] <= base && (self.now(slot) != Kind::Hardlink || self.changed[slot] <= base)
+    };
+    let same_file =
+      self.file_named(index) == self.file_named(over) && unchanged(index) && unchanged(over);
     // A file over which the work never saw a link is refused before anything else (A-670).
     let expected = if self.linked_late(over, base) {
       Some(MergeConflictClass::RenameRename)

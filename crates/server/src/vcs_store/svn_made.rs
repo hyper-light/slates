@@ -332,6 +332,9 @@ fn refusal_of(refused: &Uncommitted) -> Refusal {
     Uncommitted::Budget { available } => Refusal::BudgetExceeded {
       available: *available,
     },
+    Uncommitted::Forbidden => Refusal::Forbidden {
+      verb: "push".to_owned(),
+    },
     Uncommitted::Append(AppendRefused::Repository(refusal) | AppendRefused::Entry(refusal)) => {
       refusal.clone()
     }

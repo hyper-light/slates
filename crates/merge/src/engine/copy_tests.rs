@@ -3217,3 +3217,954 @@ fn overlapping_overwrites_match_apply_over_and_keep_serial_and_staged_identical(
     assert_eq!(counts(&staged), counts(&serial));
   }
 }
+
+/// Round-9 Item 1 (`copied_create` & `copied_mkdir` on copied hardlinks): Do copy a tree holding a
+/// hard link (`src/alias -> src/original`) into `dst` and in the same increment attempt (1)
+/// `create("dst/alias")`, (2) `unlink("dst/alias") + create("dst/alias")`, and (3)
+/// `unlink("dst/alias") + mkdir("dst/alias")`. Expect: every case conflicts with
+/// `MergeConflictClass::TypeChanged` at `"dst/alias"` and leaves `head == 2` with no dual-dimension
+/// corruption.
+#[test]
+fn round9_item1_copied_create_and_mkdir_refuse_copied_hardlinks() {
+  let seed = || {
+    let mut green = Green::new();
+    let mut initial = Work::default();
+    initial.mkdir("src").create("src/original", b"existing");
+    accept(&mut green, &initial, 1);
+    let mut linked = Work::default();
+    linked.link("src/alias", "src/original");
+    accept(&mut green, &linked, 2);
+    green
+  };
+
+  let mut copy_create = Work::default();
+  copy_create
+    .copy("src", "dst", 2)
+    .create("dst/alias", b"different");
+
+  let mut copy_unlink_create = Work::default();
+  copy_unlink_create
+    .copy("src", "dst", 2)
+    .unlink("dst/alias")
+    .create("dst/alias", b"different");
+
+  let mut copy_unlink_mkdir = Work::default();
+  copy_unlink_mkdir
+    .copy("src", "dst", 2)
+    .unlink("dst/alias")
+    .mkdir("dst/alias");
+
+  for (label, work) in [
+    ("copy+create", copy_create),
+    ("copy+unlink+create", copy_unlink_create),
+    ("copy+unlink+mkdir", copy_unlink_mkdir),
+  ] {
+    let mut green = seed();
+    let outcome = green.submit(&work.at(3, 2));
+    assert!(
+      matches!(
+        &outcome,
+        Outcome::Conflict { windows, .. }
+          if windows.iter().any(|w| w.path == "dst/alias" && w.class == MergeConflictClass::TypeChanged)
+      ),
+      "{label} over copied hardlink must conflict with TypeChanged: {outcome:?}"
+    );
+    assert_eq!(green.head(), 2, "{label} must not advance head");
+    assert_eq!(green.content_bytes("dst/alias"), None);
+    assert_eq!(green.hardlink("dst/alias"), None);
+    assert!(!green.dirs.contains_key("dst/alias"));
+  }
+}
+
+/// Builds a seeded `Green` at version 2 holding `src/original` and `src/alias -> src/original`.
+fn seeded_copied_hardlink_green() -> Green {
+  let mut green = Green::new();
+  let mut initial = Work::default();
+  initial.mkdir("src").create("src/original", b"existing");
+  accept(&mut green, &initial, 1);
+  let mut linked = Work::default();
+  linked.link("src/alias", "src/original");
+  accept(&mut green, &linked, 2);
+  green
+}
+
+/// Round-10 Item 1 (`copied_create`, `copied_mkdir`, `copied_unlink` on copied hardlink targets
+/// and copied hardlinks): Do copy a tree holding `src/alias -> src/original` into `dst` and in the
+/// same increment attempt Case A (`unlink("dst/original") + mkdir("dst/original")`), Case B
+/// (`unlink("dst/original") + create("dst/original", b"replaced")`), Case D1
+/// (`unlink("dst/original")` alone), and Case D2 (`unlink("dst/alias")` alone). Expect: every case
+/// conflicts with `MergeConflictClass::TypeChanged` at the targeted path, leaving `head == 2` with
+/// no hardlink-to-directory, silent retarget, or dangling hardlink.
+#[test]
+fn round10_item1_copied_ops_refuse_copied_hardlink_targets_and_alias_unlinks() {
+  let mut case_a = Work::default();
+  case_a
+    .copy("src", "dst", 2)
+    .unlink("dst/original")
+    .mkdir("dst/original");
+
+  let mut case_b = Work::default();
+  case_b
+    .copy("src", "dst", 2)
+    .unlink("dst/original")
+    .create("dst/original", b"replaced");
+
+  let mut unlink_target = Work::default();
+  unlink_target.copy("src", "dst", 2).unlink("dst/original");
+
+  let mut unlink_alias = Work::default();
+  unlink_alias.copy("src", "dst", 2).unlink("dst/alias");
+
+  for (label, expected_path, work) in [
+    ("Case A copy+unlink+mkdir target", "dst/original", case_a),
+    ("Case B copy+unlink+create target", "dst/original", case_b),
+    ("Case D1 copy+unlink target", "dst/original", unlink_target),
+    ("Case D2 copy+unlink alias", "dst/alias", unlink_alias),
+  ] {
+    let mut green = seeded_copied_hardlink_green();
+    let outcome = green.submit(&work.at(3, 2));
+    assert!(
+      matches!(
+        &outcome,
+        Outcome::Conflict { windows, .. }
+          if windows.iter().any(|w| w.path == expected_path && w.class == MergeConflictClass::TypeChanged)
+      ),
+      "{label} must conflict with TypeChanged at {expected_path}: {outcome:?}"
+    );
+    assert_eq!(green.head(), 2, "{label} must not advance head");
+    assert_eq!(green.hardlink("dst/alias"), None);
+    assert!(!green.dirs.contains_key("dst/original"));
+  }
+}
+
+/// Round-10 Item 1 (Case C copied `rmdir(d) + mkdir(d)`): Do copy `src` (containing empty `src/d`)
+/// into `dst` and in the same increment run `rmdir("dst/d") + mkdir("dst/d")`, then replay the
+/// chain entry on a replica. Expect: version 2 accepts, `dst/d` remains a directory on both live
+/// and replayed greens, and both match `head_identity_from_scratch()`.
+#[test]
+fn round10_item1_copied_rmdir_then_mkdir_preserves_directory_and_replays() {
+  let seed = || {
+    let mut green = Green::new();
+    let mut initial = Work::default();
+    initial.mkdir("src").mkdir("src/d");
+    accept(&mut green, &initial, 1);
+    green
+  };
+  let mut green = seed();
+  let mut replica = seed();
+  let mut work = Work::default();
+  work.copy("src", "dst", 1).rmdir("dst/d").mkdir("dst/d");
+  let increment = work.at(2, 1);
+  let (outcome, applied) = green.submit_resolved(&increment);
+  assert_eq!(outcome, Outcome::Accepted { version: 2 });
+  assert!(
+    green.is_dir("dst/d"),
+    "copied rmdir+mkdir must preserve directory dst/d"
+  );
+  assert_eq!(green.head_identity(), green.head_identity_from_scratch());
+
+  let applied = applied.expect("accepted copied rmdir+mkdir effects");
+  let increment_bytes = increment.encode();
+  let entry = chain_entry::encode(
+    chain_entry::held_for_tests(&increment_bytes),
+    &increment,
+    &applied,
+    None,
+    None,
+    None,
+  );
+  let decoded = chain_entry::decode(&entry, &increment_bytes).expect("entry decodes");
+  assert_eq!(
+    replica.apply_recorded(&mut decoded.increment.clone(), &decoded.applied),
+    2
+  );
+  assert!(
+    replica.is_dir("dst/d"),
+    "replayed copied rmdir+mkdir must preserve directory dst/d"
+  );
+  assert_eq!(replica.head_identity(), green.head_identity());
+}
+
+/// Builds a seeded `Green` at version 2 holding `src/original`, `src/alias -> src/original`,
+/// `src/outlink -> outside`, `other/x`, and `outside`.
+fn seeded_nested_replace_hardlink_green() -> Green {
+  let mut green = Green::new();
+  let mut initial = Work::default();
+  initial
+    .mkdir("src")
+    .create("src/original", b"orig")
+    .mkdir("other")
+    .create("other/x", b"other-x")
+    .create("outside", b"outside-bytes");
+  accept(&mut green, &initial, 1);
+  let mut linked = Work::default();
+  linked
+    .link("src/alias", "src/original")
+    .link("src/outlink", "outside");
+  accept(&mut green, &linked, 2);
+  green
+}
+
+/// Builds a seeded `Green` at version 2 holding `src/sub/orig`, `src/sub/alias -> src/sub/orig`,
+/// and `other/y`.
+fn seeded_nested_subtree_hardlink_green() -> Green {
+  let mut green = Green::new();
+  let mut initial = Work::default();
+  initial
+    .mkdir("src")
+    .mkdir("src/sub")
+    .create("src/sub/orig", b"orig")
+    .mkdir("other")
+    .create("other/y", b"y");
+  accept(&mut green, &initial, 1);
+  let mut linked = Work::default();
+  linked.link("src/sub/alias", "src/sub/orig");
+  accept(&mut green, &linked, 2);
+  green
+}
+
+/// Asserts that `work` against `green` conflicts with `TypeChanged` at `expected_path` and leaves
+/// `green.head() == 2`.
+fn assert_nested_replace_type_changed(
+  label: &str,
+  expected_path: &str,
+  green: &mut Green,
+  work: &Work,
+) {
+  let outcome = green.submit(&work.at(3, 2));
+  assert!(
+    matches!(
+      &outcome,
+      Outcome::Conflict { windows, .. }
+        if windows.iter().any(|w| w.path == expected_path && w.class == MergeConflictClass::TypeChanged)
+    ),
+    "{label} must refuse TypeChanged at {expected_path}: {outcome:?}"
+  );
+  assert_eq!(green.head(), 2, "{label} must not advance head");
+}
+
+/// Round-11 Item 1 (`R10-B1`, nested `copy + replace` over copied hardlinks / targets / subtrees):
+/// Do copy `src` to `dst` and in the same increment issue a nested `replace` covering all five
+/// cases `M1a`–`M1e`: (M1a) replace copied hardlink `dst/alias` with dir, (M1b) replace copied
+/// hardlink target `dst/original` with dir, (M1c) replace `dst/original` with file, (M1d) replace
+/// subdirectory `dst/sub` holding a hardlink, and (M1e) replace copied outside-hardlink
+/// `dst/outlink` with dir. Expect: all 5 refuse with `MergeConflictClass::TypeChanged` at the
+/// replaced destination, leaving `head == 2` and zero dual-dimension or dangling-hardlink state.
+#[test]
+fn round11_item1_nested_copy_replace_refuses_copied_hardlinks_targets_and_subtrees() {
+  let mut m1a = Work::default();
+  m1a.copy("src", "dst", 2).replace("other", "dst/alias", 2);
+  assert_nested_replace_type_changed(
+    "M1a replace copied hardlink with dir",
+    "dst/alias",
+    &mut seeded_nested_replace_hardlink_green(),
+    &m1a,
+  );
+
+  let mut m1b = Work::default();
+  m1b
+    .copy("src", "dst", 2)
+    .replace("other", "dst/original", 2);
+  assert_nested_replace_type_changed(
+    "M1b replace copied hardlink target with dir",
+    "dst/original",
+    &mut seeded_nested_replace_hardlink_green(),
+    &m1b,
+  );
+
+  let mut m1c = Work::default();
+  m1c
+    .copy("src", "dst", 2)
+    .replace("other/x", "dst/original", 2);
+  assert_nested_replace_type_changed(
+    "M1c replace copied hardlink target with file",
+    "dst/original",
+    &mut seeded_nested_replace_hardlink_green(),
+    &m1c,
+  );
+
+  let mut m1d = Work::default();
+  m1d.copy("src", "dst", 2).replace("other", "dst/sub", 2);
+  assert_nested_replace_type_changed(
+    "M1d replace subtree holding hardlink",
+    "dst/sub",
+    &mut seeded_nested_subtree_hardlink_green(),
+    &m1d,
+  );
+
+  let mut m1e = Work::default();
+  m1e.copy("src", "dst", 2).replace("other", "dst/outlink", 2);
+  assert_nested_replace_type_changed(
+    "M1e replace copied outside-hardlink with dir",
+    "dst/outlink",
+    &mut seeded_nested_replace_hardlink_green(),
+    &m1e,
+  );
+}
+
+/// Asserts that `M11` (hardlink added at v3, absent at v2, copied at v2) refuses with
+/// `CopyRefusal::ChangedSourceLink`.
+fn assert_m11_future_hardlink_refused() {
+  let mut green = Green::new();
+  let mut v1 = Work::default();
+  v1.mkdir("src").create("src/original", b"orig");
+  accept(&mut green, &v1, 1);
+  accept(&mut green, Work::default().create("src/other", b"other"), 2);
+  accept(
+    &mut green,
+    Work::default().link("src/alias", "src/original"),
+    3,
+  );
+  let outcome = green.submit(&Work::default().copy("src", "dst", 2).at(4, 3));
+  assert_eq!(
+    outcome,
+    Outcome::CopyRefused {
+      path: "dst".to_owned(),
+      case: crate::engine::CopyRefusal::ChangedSourceLink,
+    }
+  );
+  assert_eq!(green.head(), 3);
+  assert_eq!(green.hardlink("dst/alias"), None);
+}
+
+/// Asserts that `M11b` (regular file at v1 replaced by hardlink at v3, copied at v1) refuses with
+/// `CopyRefusal::ChangedSourceLink` without producing dual-dimension file+hardlink corruption.
+fn assert_m11b_file_replaced_by_hardlink_refused() {
+  let mut green = Green::new();
+  let mut v1 = Work::default();
+  v1.mkdir("src")
+    .create("src/original", b"orig")
+    .create("src/alias", b"separate");
+  accept(&mut green, &v1, 1);
+  accept(&mut green, Work::default().unlink("src/alias"), 2);
+  accept(
+    &mut green,
+    Work::default().link("src/alias", "src/original"),
+    3,
+  );
+  let outcome = green.submit(&Work::default().copy("src", "dst", 1).at(4, 3));
+  assert_eq!(
+    outcome,
+    Outcome::CopyRefused {
+      path: "dst".to_owned(),
+      case: crate::engine::CopyRefusal::ChangedSourceLink,
+    }
+  );
+  assert_eq!(green.head(), 3);
+  assert_eq!(green.content_bytes("dst/alias"), None);
+  assert_eq!(green.hardlink("dst/alias"), None);
+}
+
+/// Round-11 Item 2 (`R10-B2`, historical `copy_fix` with future hardlinks): Do test `M11`
+/// (hardlink added after `version`), `M11b` (regular file at `version` replaced by hardlink at
+/// HEAD), and a positive control where `src/alias -> src/original` existed unchanged since
+/// `version` while a sibling file changed. Expect: `M11` and `M11b` refuse with
+/// `CopyRefusal::ChangedSourceLink`, while the unchanged hardlink copies cleanly and preserves
+/// `head_identity == head_identity_from_scratch()`.
+#[test]
+fn round11_item2_historical_copy_refuses_future_hardlink_and_allows_unchanged_hardlink() {
+  assert_m11_future_hardlink_refused();
+  assert_m11b_file_replaced_by_hardlink_refused();
+
+  let mut green = Green::new();
+  let mut v1 = Work::default();
+  v1.mkdir("src").create("src/original", b"orig");
+  accept(&mut green, &v1, 1);
+  accept(
+    &mut green,
+    Work::default().link("src/alias", "src/original"),
+    2,
+  );
+  accept(&mut green, Work::default().create("src/other", b"later"), 3);
+  let outcome = green.submit(&Work::default().copy("src", "dst", 2).at(4, 3));
+  assert_eq!(outcome, Outcome::Accepted { version: 4 });
+  assert_eq!(green.content_bytes("dst/original"), Some(&b"orig"[..]));
+  assert_eq!(green.hardlink("dst/alias"), Some("dst/original"));
+  assert_eq!(green.content_bytes("dst/other"), None);
+  assert_eq!(green.head_identity(), green.head_identity_from_scratch());
+}
+
+/// Round-11 Item 8 (Case M2b copied `rmdir(dst/d) + mkdir(dst/d)` drops stale directory metadata):
+/// Do copy `src` (with `src/d` carrying mode `0o750` and xattr `user.old`) into `dst`, run
+/// `rmdir("dst/d") + mkdir("dst/d")` with fresh xattr `user.new`, and replay on a replica. Expect:
+/// old mode and xattr are dropped on `dst/d`, fresh xattr stands, and replay matches head identity.
+#[test]
+fn round11_item8_copied_rmdir_mkdir_drops_stale_dir_metadata_and_replays() {
+  let seed = || {
+    let mut green = Green::new();
+    let mut initial = Work::default();
+    initial
+      .mkdir("src")
+      .mkdir("src/d")
+      .mode("src/d", 0o750)
+      .xattr("src/d", "user.old", b"stale");
+    accept(&mut green, &initial, 1);
+    green
+  };
+  let mut green = seed();
+  let replica = seed();
+  let mut work = Work::default();
+  work
+    .copy("src", "dst", 1)
+    .rmdir("dst/d")
+    .mkdir("dst/d")
+    .xattr("dst/d", "user.new", b"fresh");
+  let increment = work.at(2, 1);
+  let (outcome, applied) = green.submit_resolved(&increment);
+  assert_eq!(outcome, Outcome::Accepted { version: 2 });
+  assert!(green.is_dir("dst/d"));
+  assert_eq!(green.mode("dst/d"), None, "old copied dir mode must drop");
+  assert_eq!(
+    green.xattr("dst/d", "user.old"),
+    None,
+    "old copied dir xattr must drop"
+  );
+  assert_eq!(green.xattr("dst/d", "user.new"), Some(&b"fresh"[..]));
+  assert_eq!(green.head_identity(), green.head_identity_from_scratch());
+  let applied = applied.expect("accepted copied rmdir+mkdir");
+  assert_replays_alike(&mut green, replica, &increment, &applied);
+}
+
+/// Builds a seeded `Green` at version 1 holding `src/sub/child` (file) for Round-12 `R11-B3` tests.
+fn seeded_two_copy_sub_dir_green() -> Green {
+  let mut green = Green::new();
+  let mut initial = Work::default();
+  initial
+    .mkdir("src")
+    .mkdir("src/sub")
+    .create("src/sub/child", b"child");
+  accept(&mut green, &initial, 1);
+  green
+}
+
+/// Asserts that submitting `work` on `green` (at head 1) conflicts with `DeleteModify` on `path`
+/// without advancing head or leaving `b/sub` as a file/dir or `b/sub/child` present.
+fn assert_copied_rmdir_conflict(mut green: Green, work: &Work, path: &str, label: &str) {
+  let outcome = green.submit(&work.at(2, 1));
+  assert!(
+    matches!(
+      &outcome,
+      Outcome::Conflict { windows, .. }
+        if windows.iter().any(|w| w.path == path && w.class == MergeConflictClass::DeleteModify)
+    ),
+    "{label} must conflict with DeleteModify at {path}: {outcome:?}"
+  );
+  assert_eq!(green.head(), 1, "{label} must not advance head");
+  assert_eq!(green.content_bytes("b/sub"), None);
+  assert_eq!(green.content_bytes("b/sub/child"), None);
+  assert!(!green.is_dir("b/sub"));
+}
+
+/// Round-12 `R11-B3` (exact two-copy repro + positive control): Do test (1) two copies of `src`
+/// where `a/sub/child` is unlinked while `b/sub` is rmdir'd and replaced with a file, and
+/// (2) positive control unlinking `b/sub/child` instead. Expect: (1) refuses with
+/// `MergeConflictClass::DeleteModify` on `"b/sub"` without corruption, while (2) accepts cleanly,
+/// preserves `a/sub/child`, and matches `head_identity_from_scratch()`.
+#[test]
+fn round12_r11_b3_copied_rmdir_scopes_cleared_per_copy() {
+  // 1. Exact R11-B3 repro: unlinking a/sub/child must not clear b/sub/child.
+  let mut cross_copy = Work::default();
+  cross_copy
+    .copy("src", "a", 1)
+    .copy("src", "b", 1)
+    .unlink("a/sub/child")
+    .rmdir("b/sub")
+    .create("b/sub", b"file-over-dir");
+  assert_copied_rmdir_conflict(
+    seeded_two_copy_sub_dir_green(),
+    &cross_copy,
+    "b/sub",
+    "two-copy cross-aliasing rmdir",
+  );
+
+  // 2. Positive control: unlinking b/sub/child empties b/sub while preserving a/sub/child.
+  let mut green_ok = seeded_two_copy_sub_dir_green();
+  let mut same_copy = Work::default();
+  same_copy
+    .copy("src", "a", 1)
+    .copy("src", "b", 1)
+    .unlink("b/sub/child")
+    .rmdir("b/sub")
+    .create("b/sub", b"file-over-dir");
+  assert_eq!(
+    green_ok.submit(&same_copy.at(2, 1)),
+    Outcome::Accepted { version: 2 }
+  );
+  assert_eq!(green_ok.content_bytes("b/sub"), Some(&b"file-over-dir"[..]));
+  assert!(!green_ok.is_dir("b/sub"));
+  assert_eq!(green_ok.content_bytes("b/sub/child"), None);
+  assert_eq!(green_ok.content_bytes("a/sub/child"), Some(&b"child"[..]));
+  assert_eq!(
+    green_ok.head_identity(),
+    green_ok.head_identity_from_scratch()
+  );
+}
+
+/// Round-12 `R11-B3` (live-child siblings + positive control): Do test (1) a nested copy placed
+/// beneath `b/sub` alongside `rmdir("b/sub")`, (2) `unlink("b/sub/child") + rmdir("b/sub") +
+/// create("b/sub/new")` without `mkdir("b/sub")`, (3) the same with `mkdir("b/sub")`, and
+/// (4) `unlink("b/sub/inner")` against a copied subdirectory `src/sub/inner`. Expect: (1), (2),
+/// and (4) refuse with `MergeConflictClass::DeleteModify` on `"b/sub"` without corruption, while
+/// (3) accepts cleanly and matches `head_identity_from_scratch()`.
+#[test]
+fn round12_r11_b3_copied_rmdir_blocks_live_children_and_siblings() {
+  // 1. Sibling (a): nested copy strictly beneath rmdir target keeps directory non-empty.
+  let mut green_nested = Green::new();
+  let mut seed_nested = Work::default();
+  seed_nested
+    .mkdir("src")
+    .mkdir("src/sub")
+    .create("other", b"nested-file");
+  accept(&mut green_nested, &seed_nested, 1);
+  let mut nested_copy = Work::default();
+  nested_copy
+    .copy("src", "b", 1)
+    .copy("other", "b/sub/nested", 1)
+    .rmdir("b/sub")
+    .create("b/sub", b"file");
+  assert_copied_rmdir_conflict(
+    green_nested,
+    &nested_copy,
+    "b/sub",
+    "nested copy beneath rmdir target",
+  );
+
+  // 2. Sibling (b): creating b/sub/new under rmdir("b/sub") without mkdir("b/sub") must refuse.
+  let mut orphan_child = Work::default();
+  orphan_child
+    .copy("src", "b", 1)
+    .unlink("b/sub/child")
+    .rmdir("b/sub")
+    .create("b/sub/new", b"orphan");
+  assert_copied_rmdir_conflict(
+    seeded_two_copy_sub_dir_green(),
+    &orphan_child,
+    "b/sub",
+    "create child under removed dir without mkdir",
+  );
+
+  // 3. Sibling (b) positive control: rmdir + mkdir + create new child accepts cleanly.
+  let mut green_fresh = seeded_two_copy_sub_dir_green();
+  let mut fresh_dir = Work::default();
+  fresh_dir
+    .copy("src", "b", 1)
+    .unlink("b/sub/child")
+    .rmdir("b/sub")
+    .mkdir("b/sub")
+    .create("b/sub/new", b"fresh");
+  assert_eq!(
+    green_fresh.submit(&fresh_dir.at(2, 1)),
+    Outcome::Accepted { version: 2 }
+  );
+  assert!(green_fresh.is_dir("b/sub"));
+  assert_eq!(green_fresh.content_bytes("b/sub/child"), None);
+  assert_eq!(green_fresh.content_bytes("b/sub/new"), Some(&b"fresh"[..]));
+  assert_eq!(
+    green_fresh.head_identity(),
+    green_fresh.head_identity_from_scratch()
+  );
+
+  // 4. Sibling: unlink on a copied subdirectory must not count as clearing it for parent rmdir.
+  let mut green_sub = Green::new();
+  let mut seed_sub = Work::default();
+  seed_sub
+    .mkdir("src")
+    .mkdir("src/sub")
+    .mkdir("src/sub/inner");
+  accept(&mut green_sub, &seed_sub, 1);
+  let mut unlink_dir = Work::default();
+  unlink_dir
+    .copy("src", "b", 1)
+    .unlink("b/sub/inner")
+    .rmdir("b/sub")
+    .create("b/sub", b"file");
+  assert_copied_rmdir_conflict(
+    green_sub,
+    &unlink_dir,
+    "b/sub",
+    "unlink on copied subdirectory before parent rmdir",
+  );
+}
+
+fn assert_copied_type_conflict(mut green: Green, work: &Work, path: &str, label: &str) {
+  let outcome = green.submit(&work.at(2, 1));
+  assert!(
+    matches!(
+      outcome,
+      Outcome::Conflict { ref windows, .. }
+        if windows.iter().any(|w| w.path == path && w.class == MergeConflictClass::TypeChanged)
+    ),
+    "{label}: expected TypeChanged on {path}, got {outcome:?}"
+  );
+  assert_eq!(green.head(), 1, "{label}: head must not advance");
+  assert!(
+    !(green.content_bytes(path).is_some() && green.is_dir(path)),
+    "{label}: {path} must not be both file and dir"
+  );
+}
+
+/// Round-13 `R12-B2` + `copy.rs:1332` P3 (copied multi-kind creation exclusion and Case 5 positive
+/// control): Do submit (1) Case 4b copied `rmdir + mkdir + create`, (2) Case 4d copied file
+/// `unlink + mkdir + create`, (3) copied `unlink + mkdir + overwrite`, (4) copied wrong-kind
+/// `rmdir` on a file before parent `rmdir + create`, and (5) Case 5 valid `copy + unlink(old) +
+/// rmdir(dst/sub) + mkdir(dst/sub) + nested copy(other -> dst/sub/new)` with replica replay.
+/// Expect: (1)–(3) refuse `TypeChanged` with zero dual file+dir state, (4) refuses without tree
+/// corruption, and (5) accepts cleanly with matching `head_identity_from_scratch()` and replay.
+#[test]
+fn round13_r12_b2_copied_conflicting_creations_refused_and_case5_recreated_dir_nested_copy_accepts()
+{
+  // Case 4b: copied rmdir + mkdir + create
+  let mut g4b = Green::new();
+  let mut seed_4b = Work::default();
+  seed_4b.mkdir("src").mkdir("src/sub");
+  accept(&mut g4b, &seed_4b, 1);
+  let mut bad_4b = Work::default();
+  bad_4b
+    .copy("src", "dst", 1)
+    .rmdir("dst/sub")
+    .mkdir("dst/sub")
+    .create("dst/sub", b"dual");
+  assert_copied_type_conflict(g4b, &bad_4b, "dst/sub", "Case 4b copied rmdir+mkdir+create");
+
+  // Case 4d: copied file unlink + mkdir + create
+  let mut g4d = Green::new();
+  let mut seed_4d = Work::default();
+  seed_4d.mkdir("src").create("src/f", b"orig");
+  accept(&mut g4d, &seed_4d, 1);
+  let mut bad_4d = Work::default();
+  bad_4d
+    .copy("src", "dst", 1)
+    .unlink("dst/f")
+    .mkdir("dst/f")
+    .create("dst/f", b"dual");
+  assert_copied_type_conflict(g4d, &bad_4d, "dst/f", "Case 4d copied unlink+mkdir+create");
+
+  // Copied sibling: unlink + mkdir + overwrite
+  let mut g4e = Green::new();
+  accept(&mut g4e, &seed_4d, 1);
+  let mut bad_4e = Work::default();
+  bad_4e
+    .copy("src", "dst", 1)
+    .unlink("dst/f")
+    .mkdir("dst/f")
+    .overwrite("dst/f", 0, b"edit");
+  assert_copied_type_conflict(
+    g4e,
+    &bad_4e,
+    "dst/f",
+    "copied unlink+mkdir+overwrite must refuse",
+  );
+
+  // Copied sibling: wrong-kind rmdir on file child before parent rmdir + create
+  let mut wrong_rmdir = Work::default();
+  wrong_rmdir
+    .copy("src", "dst", 1)
+    .rmdir("dst/sub/child")
+    .rmdir("dst/sub")
+    .create("dst/sub", b"file");
+  assert_copied_rmdir_conflict(
+    seeded_two_copy_sub_dir_green(),
+    &wrong_rmdir,
+    "dst/sub",
+    "rmdir on copied child file must not clear parent dir",
+  );
+
+  // Case 5 positive control: recreated copied directory accepts nested copy + replays identically.
+  let mut g5 = Green::new();
+  let mut replica = Green::new();
+  let mut seed_5 = Work::default();
+  seed_5
+    .mkdir("src")
+    .mkdir("src/sub")
+    .create("src/sub/old", b"old")
+    .create("other", b"new");
+  accept(&mut g5, &seed_5, 1);
+  accept(&mut replica, &seed_5, 1);
+
+  let mut case5 = Work::default();
+  case5
+    .copy("src", "dst", 1)
+    .unlink("dst/sub/old")
+    .rmdir("dst/sub")
+    .mkdir("dst/sub")
+    .copy("other", "dst/sub/new", 1);
+  let inc = case5.at(2, 1);
+  let (outcome, applied) = g5.submit_resolved(&inc);
+  assert_eq!(outcome, Outcome::Accepted { version: 2 });
+  assert!(g5.is_dir("dst/sub"));
+  assert_eq!(g5.content_bytes("dst/sub/old"), None);
+  assert_eq!(g5.content_bytes("dst/sub/new"), Some(&b"new"[..]));
+  assert_eq!(g5.head_identity(), g5.head_identity_from_scratch());
+
+  let applied = applied.expect("Case 5 accepted effects");
+  let mut replay_inc = inc.clone();
+  assert_eq!(replica.apply_recorded(&mut replay_inc, &applied), 2);
+  assert_eq!(replica.head_identity(), g5.head_identity());
+}
+
+/// Round-17 `R16-S5` (`decide_copied_metadata` rejects mode/xattr on unlinked/removed copied paths
+/// without re-establishment): Do submit (1) `copy + unlink(dst/f) + mode(dst/f) + xattr(dst/f)`
+/// without recreate, (2) `copy + unlink(dst/f) + symlink(dst/f) + mode(dst/f) + xattr(dst/f)`
+/// (symlink does not establish a metadata-bearing node), (3) `copy + rmdir(dst/sub) + mode(dst/sub)`
+/// without recreate, and (4) positive control `copy + unlink(dst/f) + create(dst/f) + mode(dst/f) +
+/// xattr(dst/f)`. Expect: (1)–(3) refuse `DeleteModify` (leaving zero stray mode/xattr on symlinks
+/// or unlinked paths), while (4) accepts with the new mode and xattr intact.
+#[test]
+fn round17_r16_s5_copied_unlink_metadata_refuses_delete_modify() {
+  let seed = || {
+    let mut green = Green::new();
+    let mut init = Work::default();
+    init
+      .mkdir("src")
+      .mkdir("src/sub")
+      .create("src/f", b"orig")
+      .mode("src/f", 0o644)
+      .xattr("src/f", "user.a", b"1");
+    accept(&mut green, &init, 1);
+    green
+  };
+
+  // (1) copy + unlink(dst/f) + symlink(dst/f) + mode + xattr (must not leave stray metadata on symlink)
+  let mut w2 = Work::default();
+  let tgt = w2.name("target");
+  w2.copy("src", "dst", 1)
+    .unlink("dst/f")
+    .push(OpKind::Symlink, "dst/f", 0, 0, tgt)
+    .mode("dst/f", 0o755)
+    .xattr("dst/f", "user.k", b"v");
+  let mut g2 = seed();
+  let out2 = g2.submit(&w2.at(2, 1));
+  assert!(
+    matches!(
+      out2,
+      Outcome::Conflict { ref windows, .. }
+        if windows.iter().any(|w| w.path == "dst/f" && w.class == MergeConflictClass::DeleteModify)
+    ),
+    "copy + unlink + symlink + mode/xattr must refuse DeleteModify (got {out2:?}; symlink={:?}, stray mode={:?}, xattr={:?})",
+    g2.symlink("dst/f"),
+    g2.mode("dst/f"),
+    g2.xattr("dst/f", "user.k"),
+  );
+
+  // (2) copy + unlink(dst/f) + mode + xattr without recreate
+  let mut w1 = Work::default();
+  w1.copy("src", "dst", 1)
+    .unlink("dst/f")
+    .mode("dst/f", 0o755)
+    .xattr("dst/f", "user.k", b"v");
+  assert_copied_rmdir_conflict(
+    seed(),
+    &w1,
+    "dst/f",
+    "copy + unlink + mode/xattr without recreate must refuse DeleteModify",
+  );
+
+  // (3) copy + rmdir(dst/sub) + mode without recreate
+  let mut w3 = Work::default();
+  w3.copy("src", "dst", 1)
+    .rmdir("dst/sub")
+    .mode("dst/sub", 0o700);
+  assert_copied_rmdir_conflict(
+    seed(),
+    &w3,
+    "dst/sub",
+    "copy + rmdir + mode without recreate must refuse DeleteModify",
+  );
+
+  // (4) Positive control: copy + unlink(dst/f) + create(dst/f) + mode + xattr
+  let mut g4 = seed();
+  let mut w4 = Work::default();
+  w4.copy("src", "dst", 1)
+    .unlink("dst/f")
+    .create("dst/f", b"new")
+    .mode("dst/f", 0o755)
+    .xattr("dst/f", "user.k", b"v");
+  assert_eq!(g4.submit(&w4.at(2, 1)), Outcome::Accepted { version: 2 });
+  assert_eq!(g4.content_bytes("dst/f"), Some(&b"new"[..]));
+  assert_eq!(g4.mode("dst/f"), Some(0o755));
+  assert_eq!(g4.xattr("dst/f", "user.k"), Some(&b"v"[..]));
+  assert_eq!(g4.xattr("dst/f", "user.a"), None);
+  assert_eq!(g4.head_identity(), g4.head_identity_from_scratch());
+}
+
+/// Round-18 `R17-P2` (copied `Unlink` + content `Overwrite` without `Create` refuses
+/// `DeleteModify` rather than resurrecting the deleted copied file): Do submit (1) `copy(src ->
+/// dst) + unlink(dst/f) + overwrite(dst/f, b"boom")` without `create`, and (2) positive control
+/// `copy(src -> dst) + unlink(dst/f) + create(dst/f, b"new")`. Expect: (1) refuses `DeleteModify`
+/// on `dst/f` while (2) accepts with `dst/f == b"new"`.
+#[test]
+fn round18_r17_p2_copied_unlink_plus_overwrite_without_create_refuses_delete_modify() {
+  let seed = || {
+    let mut green = Green::new();
+    let mut init = Work::default();
+    init.mkdir("src").create("src/f", b"orig");
+    accept(&mut green, &init, 1);
+    green
+  };
+
+  let mut w1 = Work::default();
+  w1.copy("src", "dst", 1)
+    .unlink("dst/f")
+    .overwrite("dst/f", 0, b"boom");
+  let mut g1 = seed();
+  let out1 = g1.submit(&w1.at(2, 1));
+  assert!(
+    matches!(
+      out1,
+      Outcome::Conflict { ref windows, .. }
+        if windows.iter().any(|w| w.path == "dst/f" && w.class == MergeConflictClass::DeleteModify)
+    ),
+    "copy + unlink + overwrite without create must refuse DeleteModify: {out1:?}"
+  );
+  assert_eq!(g1.content_bytes("dst/f"), None);
+
+  let mut w2 = Work::default();
+  w2.copy("src", "dst", 1)
+    .unlink("dst/f")
+    .create("dst/f", b"new");
+  let mut g2 = seed();
+  assert_eq!(g2.submit(&w2.at(2, 1)), Outcome::Accepted { version: 2 });
+  assert_eq!(g2.content_bytes("dst/f"), Some(&b"new"[..]));
+  assert_eq!(g2.head_identity(), g2.head_identity_from_scratch());
+}
+
+/// Seeds a `Green` at version 1 with `src/p/x`, `src/p/sub/z`, and `other` for `R31-M3` nested
+/// replacing-copy rmdir tests.
+fn r31_m3_seed_nested_replace() -> Green {
+  let mut green = Green::new();
+  let mut init = Work::default();
+  init
+    .mkdir("src")
+    .mkdir("src/p")
+    .create("src/p/x", b"old")
+    .create("other", b"new");
+  accept(&mut green, &init, 1);
+  green
+}
+
+/// Asserts that `work` accepts on `green` at version 2 with `dst` standing, `dst/p` removed,
+/// `removed_child` absent, `src_path == src_bytes`, and matching scratch identity (`A-947`
+/// Round-32 `R31-M3`).
+fn assert_r31_m3_accepted(
+  mut green: Green,
+  work: &Work,
+  removed_child: &str,
+  (src_path, src_bytes): (&str, &[u8]),
+) {
+  assert_eq!(
+    green.submit(&work.at(2, 1)),
+    Outcome::Accepted { version: 2 }
+  );
+  assert!(green.is_dir("dst"));
+  assert!(!green.is_dir("dst/p"));
+  assert_eq!(green.content_bytes(removed_child), None);
+  assert_eq!(green.content_bytes(src_path), Some(src_bytes));
+  assert_eq!(green.head_identity(), green.head_identity_from_scratch());
+}
+
+/// Round-32 `R31-M3`: Do submit (1) `Copy(src -> dst) + Copy(src/p/x -> dst/p/x, replace: true) +
+/// Unlink(dst/p/x) + Rmdir(dst/p)` (exact repro), (2) a nested replacing file copy over a copied
+/// non-empty subdirectory `src/p/sub/z` followed by `Unlink(dst/p/sub) + Rmdir(dst/p)`, and
+/// (3) negative control omitting `Unlink(dst/p/x)`. Expect: (1) and (2) accept with `dst/p`
+/// removed, `src/p/x` untouched, and matching scratch identity; (3) refuses `DeleteModify` on
+/// `dst/p`.
+#[test]
+fn round32_r31_m3_nested_replacing_copy_unlinked_under_copied_rmdir_accepts_and_blocks_live() {
+  // (1) Exact R31-M3 repro: inner replace:true file copy unlinked before parent rmdir.
+  let mut w1 = Work::default();
+  w1.copy("src", "dst", 1)
+    .replace("src/p/x", "dst/p/x", 1)
+    .unlink("dst/p/x")
+    .rmdir("dst/p");
+  assert_r31_m3_accepted(
+    r31_m3_seed_nested_replace(),
+    &w1,
+    "dst/p/x",
+    ("src/p/x", b"old"),
+  );
+
+  // (2) Nested replace:true file copy wiping a copied subdirectory tree before unlink + rmdir.
+  let mut g2 = Green::new();
+  let mut init2 = Work::default();
+  init2
+    .mkdir("src")
+    .mkdir("src/p")
+    .mkdir("src/p/sub")
+    .create("src/p/sub/z", b"deep")
+    .create("other", b"file");
+  accept(&mut g2, &init2, 1);
+  let mut w2 = Work::default();
+  w2.copy("src", "dst", 1)
+    .replace("other", "dst/p/sub", 1)
+    .unlink("dst/p/sub")
+    .rmdir("dst/p");
+  assert_r31_m3_accepted(g2, &w2, "dst/p/sub/z", ("src/p/sub/z", b"deep"));
+
+  // (3) Negative control: omitting Unlink(dst/p/x) must still refuse DeleteModify on dst/p.
+  let mut w3 = Work::default();
+  w3.copy("src", "dst", 1)
+    .replace("src/p/x", "dst/p/x", 1)
+    .rmdir("dst/p");
+  assert_copied_rmdir_conflict(
+    r31_m3_seed_nested_replace(),
+    &w3,
+    "dst/p",
+    "un-unlinked replacing nested copy under rmdir must refuse DeleteModify",
+  );
+}
+
+/// Round-33 `R32-M1`: Do submit a recreated copied directory (`Rmdir(c/d) + Mkdir(c/d)`) with a
+/// nested `replace: true` copy (`s2 -> c/d/sub`) shadowing a live outer-copy subtree (`s1/d/sub`),
+/// plus a positive control where `s1/d` has only an unlinked file (`s1/d/a`) and no pre-`Rmdir`
+/// child at `c/d/sub`. Expect: the non-empty recreated `Rmdir(c/d)` refuses `DeleteModify("c/d")`
+/// because replay runs nested copies after `Mkdir(c/d)`, while the emptied control accepts cleanly.
+#[test]
+fn round33_r32_m1_recreated_copied_rmdir_refuses_unremoved_nested_replacing_copy() {
+  let mut g_nonempty = Green::new();
+  let mut seed = Work::default();
+  seed
+    .mkdir("s1")
+    .mkdir("s1/d")
+    .mkdir("s1/d/sub")
+    .create("s1/d/sub/old", b"OLD")
+    .create("s1/d/a", b"A")
+    .mkdir("s2")
+    .create("s2/new", b"NEW");
+  accept(&mut g_nonempty, &seed, 1);
+
+  let mut w_bad = Work::default();
+  w_bad
+    .copy("s1", "c", 1)
+    .replace("s2", "c/d/sub", 1)
+    .unlink("c/d/a")
+    .rmdir("c/d")
+    .mkdir("c/d");
+  assert_copied_rmdir_conflict(
+    g_nonempty,
+    &w_bad,
+    "c/d",
+    "recreated copied Rmdir(c/d) must not treat post-Mkdir nested replacing copy as shadowing pre-Rmdir outer child",
+  );
+
+  // Positive control: when s1/d has no unremoved outer children, Rmdir+Mkdir+nested copy accepts.
+  let mut g_empty = Green::new();
+  let mut seed_empty = Work::default();
+  seed_empty
+    .mkdir("s1")
+    .mkdir("s1/d")
+    .create("s1/d/a", b"A")
+    .mkdir("s2")
+    .create("s2/new", b"NEW");
+  accept(&mut g_empty, &seed_empty, 1);
+
+  let mut w_ok = Work::default();
+  w_ok
+    .copy("s1", "c", 1)
+    .replace("s2", "c/d/sub", 1)
+    .unlink("c/d/a")
+    .rmdir("c/d")
+    .mkdir("c/d");
+  accept(&mut g_empty, &w_ok, 2);
+  assert_eq!(g_empty.content_bytes("c/d/sub/new"), Some(&b"NEW"[..]));
+  assert_eq!(g_empty.content_bytes("c/d/a"), None);
+}

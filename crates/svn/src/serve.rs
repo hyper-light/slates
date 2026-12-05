@@ -100,8 +100,8 @@ use crate::authz::{self, Authz};
 use crate::commit::drive::{self as commit_drive, Begun, Drive, Due, Pending, Start, Step, Work};
 use crate::commit::revision::StepRefusal;
 use crate::handshake::{
-  self, Access, ClientOpen, CommandMechanisms, CramKey, Principal, Repository, Session, Unserved,
-  Verdict,
+  self, Access, ClientOpen, CommandMechanisms, CramAccount, CramKey, CramVerdict, Principal,
+  Repository, Session, Unserved, Verdict,
 };
 use crate::index::{Index, Revision};
 use crate::lock::{AprTime, LockTable};
@@ -155,6 +155,30 @@ const SVN_ERR_UNSUPPORTED_FEATURE: u32 = 200_007;
 /// The words a commit the owner does not make yet is refused with.
 /// Format: slates' own, `svnserve` having no such refusal.
 const NOT_SERVED: &str = "This server does not make commits yet";
+
+/// Commands of `svnserve`'s `main_commands` answered by the read module (`reads::answer` and
+/// `reads::answer_lock_read`) that require repository read access (`serve.c` `must_have_access`).
+/// Format: `serve.c`'s `main_commands` read-only verbs plus `get-lock` and `get-locks`.
+const READ_COMMANDS: [&str; 18] = [
+  "get-latest-rev",
+  "get-dated-rev",
+  "rev-proplist",
+  "rev-prop",
+  "check-path",
+  "stat",
+  "get-mergeinfo",
+  "get-iprops",
+  "get-dir",
+  "get-locations",
+  "get-file",
+  "list",
+  "get-location-segments",
+  "get-deleted-rev",
+  "log",
+  "get-file-revs",
+  "get-lock",
+  "get-locks",
+];
 
 /// The bounds a connection keeps, each its caller's, derived from its shard's budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +467,12 @@ struct Established {
   /// The rules the session's reads are judged by, with the principal they were compiled for; `None`
   /// until a read needs them ([`Established::reads_session`]).
   read_rules: Option<ReadRules>,
+  /// Caller-supplied per-path read rules compiled from the server's `SvnPolicy`, taking precedence
+  /// over `Policy::authz` when present ([`Connection::set_read_rules`]).
+  policy_read_rules: Option<authz::PrincipalRules>,
+  /// Caller-supplied per-path commit rules compiled from the server's `SvnPolicy`, taking
+  /// precedence over `Policy::authz` during commit drives ([`Connection::set_commit_rules`]).
+  policy_commit_rules: Option<commit_drive::CommitRules>,
 }
 
 /// A session's read rules and the principal they were compiled for (A-606): `svnserve` keeps one
@@ -486,10 +516,35 @@ impl ReadRules {
 }
 
 impl Established {
-  /// The session's one read rule ([`ReadRules::for_principal`]), which the read commands, an
-  /// update's target and the update's drive all judge paths by ([`authz::may_read`]).
+  /// The repository-wide access level `policy` grants the session's current principal.
+  fn current_access(&self, policy: &Policy<'_>) -> authz::Access {
+    match self.session.principal {
+      Principal::Anonymous => policy.anonymous,
+      Principal::User(_) => policy.authenticated,
+    }
+  }
+
+  /// The session's one read rule ([`Connection::set_read_rules`] or [`ReadRules::for_principal`]),
+  /// which the read commands, an update's target and the update's drive all judge paths by
+  /// ([`authz::may_read`]).
   fn compiled_read_rules(&mut self, policy: &Policy<'_>) -> Option<&authz::PrincipalRules> {
+    if self.policy_read_rules.is_some() {
+      return self.policy_read_rules.as_ref();
+    }
     ReadRules::for_principal(&mut self.read_rules, &self.session.principal, policy)
+  }
+
+  /// The session's effective policy-derived commit rules: explicit [`Self::policy_commit_rules`]
+  /// when configured, else a read-guard wrapper around [`Self::policy_read_rules`] so denied read
+  /// paths are never reachable through `open-file` / `apply-textdelta` / `COPY` even when a caller
+  /// configured read rules alone.
+  fn effective_commit_rules(&self) -> Option<commit_drive::CommitRules> {
+    self.policy_commit_rules.clone().or_else(|| {
+      self
+        .policy_read_rules
+        .clone()
+        .map(commit_drive::CommitRules::from_read_guard)
+    })
   }
 
   /// How the client may authenticate for one command needing `level`, as `must_have_access` finds
@@ -533,7 +588,11 @@ impl Established {
     policy: &Policy<'_>,
     authentication: reads::Authentication,
   ) -> reads::Session<'_> {
-    let authz = ReadRules::for_principal(&mut self.read_rules, &self.session.principal, policy);
+    let authz = if self.policy_read_rules.is_some() {
+      self.policy_read_rules.as_ref()
+    } else {
+      ReadRules::for_principal(&mut self.read_rules, &self.session.principal, policy)
+    };
     reads::Session {
       base: &self.base,
       uuid: &self.uuid,
@@ -553,6 +612,16 @@ fn user_of(principal: &Principal) -> Option<&[u8]> {
   }
 }
 
+/// Internal commit start pairing caller [`CommitStart`] with its derived `meta_room` so both travel
+/// together across [`Interrupted::Commit`], `begin_commit`, and `call_commit`.
+#[derive(Debug)]
+struct CommitBegin {
+  /// Caller-supplied transaction name, instant, and text/property room.
+  start: CommitStart,
+  /// Metadata room for non-`svn:author` revision properties and compact presented lock tokens.
+  meta_room: usize,
+}
+
 /// A command an authentication for it interrupted, run again once the client is established.
 #[derive(Debug)]
 enum Interrupted {
@@ -560,11 +629,18 @@ enum Interrupted {
   Commit {
     /// The item.
     command: Vec<u8>,
-    /// The caller's start.
-    start: CommitStart,
+    /// The caller's start and metadata room.
+    begin: CommitBegin,
   },
-  /// `update`: its item.
-  Update {
+  /// A report command (`update`, `status`, `switch`, `diff`): its kind and item.
+  Report {
+    /// Which report command was interrupted.
+    kind: RequestKind,
+    /// The item.
+    command: Vec<u8>,
+  },
+  /// A replay command (`replay`, `replay-range`): its item.
+  Replay {
     /// The item.
     command: Vec<u8>,
   },
@@ -672,6 +748,10 @@ pub struct Connection {
   /// The last refusal a commit's drive answered, described, until its caller takes it for its log
   /// ([`Connection::take_drive_refused`]).
   drive_refused: Option<String>,
+  /// Per-path read rules set before establishment, moved into [`Established::policy_read_rules`].
+  pending_read_rules: Option<authz::PrincipalRules>,
+  /// Per-path commit rules set before establishment, moved into [`Established::policy_commit_rules`].
+  pending_commit_rules: Option<commit_drive::CommitRules>,
 }
 
 impl Connection {
@@ -687,7 +767,55 @@ impl Connection {
       url: Vec::new(),
       resolved: None,
       drive_refused: None,
+      pending_read_rules: None,
+      pending_commit_rules: None,
     })
+  }
+
+  /// Sets or clears caller-supplied per-path read rules for this session (`SvnPolicy` compiled via
+  /// [`authz::PrincipalRules::from_read_rules`]). When `Some`, every read, report, replay, and
+  /// revision-property path check uses these rules instead of `Policy::authz`.
+  pub fn set_read_rules(&mut self, rules: Option<authz::PrincipalRules>) {
+    match self.established_mut() {
+      Some(established) => established.policy_read_rules = rules,
+      None => self.pending_read_rules = rules,
+    }
+  }
+
+  /// Sets or clears caller-supplied per-path commit rules for this session (live `SvnPolicy`
+  /// compiled into [`commit_drive::CommitRules`]), also updating any in-flight commit drive so
+  /// mid-edit policy revocations take effect on the very next editor command.
+  pub fn set_commit_rules(&mut self, rules: Option<commit_drive::CommitRules>) {
+    if let Phase::Committing(_, drive) | Phase::Hooked(_, drive) = &mut self.phase {
+      drive.set_rules(rules.clone());
+    }
+    match self.established_mut() {
+      Some(established) => established.policy_commit_rules = rules,
+      None => self.pending_commit_rules = rules,
+    }
+  }
+
+  /// Mutable access to the established session, when past the handshake and not ended.
+  fn established_mut(&mut self) -> Option<&mut Established> {
+    match &mut self.phase {
+      Phase::Commands(established)
+      | Phase::Streaming(established, _)
+      | Phase::Replaying(established, _)
+      | Phase::Reporting(established, _)
+      | Phase::CommitAsked(established, _)
+      | Phase::Authenticating(established, _, _)
+      | Phase::Resuming(established, _)
+      | Phase::Committing(established, _)
+      | Phase::Hooked(established, _)
+      | Phase::Accepted(established)
+      | Phase::Dropping(established)
+      | Phase::LockAsked(established, _, _)
+      | Phase::LockHooking(established, _)
+      | Phase::Locking(established, _)
+      | Phase::LockFinishing(established, _)
+      | Phase::RevisionProperty(established, _) => Some(established),
+      Phase::Handshake(_) | Phase::Ended => None,
+    }
   }
 
   /// What the connection waits on its client for now.
@@ -904,6 +1032,65 @@ impl Connection {
     }
   }
 
+  /// Verifies the CRAM-MD5 response against `account`, binding its canonical principal and
+  /// refusing unauthorized principals with `SVN_ERR_RA_NOT_AUTHORIZED` only after the digest
+  /// verifies.
+  ///
+  /// # Errors
+  /// [`Refused::OutOfTurn`] unless a response naming a user was just read.
+  pub fn key_as(
+    &mut self,
+    account: Option<CramAccount<'_>>,
+    out: &mut Vec<u8>,
+  ) -> Result<CramVerdict, Refused> {
+    match std::mem::replace(&mut self.phase, Phase::Ended) {
+      Phase::Handshake(mut server) => match server.key_as(account, out) {
+        Ok(CramVerdict::Established(principal)) => {
+          self.establish(&server)?;
+          Ok(CramVerdict::Established(principal))
+        }
+        Ok(CramVerdict::Denied(principal)) => Ok(CramVerdict::Denied(principal)),
+        other => {
+          self.phase = Phase::Handshake(server);
+          other.map_err(Refused::Handshake)
+        }
+      },
+      Phase::Authenticating(established, mut server, interrupted) => {
+        match server.key_as(account, out) {
+          Ok(CramVerdict::Established(principal)) => {
+            self.authenticated(established, &server, interrupted)?;
+            Ok(CramVerdict::Established(principal))
+          }
+          Ok(CramVerdict::Denied(principal)) => Ok(CramVerdict::Denied(principal)),
+          other => {
+            self.phase = Phase::Authenticating(established, server, interrupted);
+            other.map_err(Refused::Handshake)
+          }
+        }
+      }
+      other => {
+        self.phase = other;
+        Err(Refused::OutOfTurn)
+      }
+    }
+  }
+
+  /// Appends a typed command failure `( failure ( ( code message "" 0 ) ) )` and ends the
+  /// connection, so a fatal repository failure (such as an unrecovered store) reaches the client
+  /// cleanly instead of dropping the socket.
+  ///
+  /// # Errors
+  /// [`Refused::Item`] if encoding the failure fails.
+  pub fn fail_command(
+    &mut self,
+    code: u32,
+    message: &str,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Refused> {
+    self.phase = Phase::Ended;
+    write_failure(&[(code, message.to_owned())], out)
+  }
+
   /// Begins the commit the client asked for ([`Turn::CommitAsked`]) with `start`, through A-655's
   /// entry point as `serve.c` `commit` begins it: its answer appended to `out`, after which the
   /// drive takes the client's editor commands; or an authentication for write asked first, the
@@ -921,6 +1108,28 @@ impl Connection {
   where
     R: ?Sized,
   {
+    let meta_room = start.room;
+    self.commit_with_meta_room(start, meta_room, sources, out)
+  }
+
+  /// Begins the commit the client asked for ([`Turn::CommitAsked`]) with `start` and an explicit
+  /// metadata room `meta_room` for non-`svn:author` revision properties and compact presented lock
+  /// tokens (`A-947` Round-25 `R24-W3`), keeping pending texts and node property lists bounded by
+  /// `start.room`.
+  ///
+  /// # Errors
+  /// [`Refused::OutOfTurn`] unless the client just asked for a commit; [`Refused::Malformed`] for
+  /// parameters `svnserve` cannot read, which end the connection.
+  pub fn commit_with_meta_room<R>(
+    &mut self,
+    start: CommitStart,
+    meta_room: usize,
+    sources: &Sources<'_, R>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Refused>
+  where
+    R: ?Sized,
+  {
     let (established, command) = match std::mem::replace(&mut self.phase, Phase::Ended) {
       Phase::CommitAsked(established, command) => (established, command),
       other => {
@@ -928,7 +1137,8 @@ impl Connection {
         return Err(Refused::OutOfTurn);
       }
     };
-    self.begin_commit(established, command, start, false, &sources.policy, out)
+    let begin = CommitBegin { start, meta_room };
+    self.begin_commit(established, command, begin, false, &sources.policy, out)
   }
 
   /// The last refusal a commit's drive answered, described (its typed cause, or the errors a hook or the caller refused
@@ -1132,6 +1342,8 @@ impl Connection {
       repository_url: resolved.repository_url,
       mechanisms: resolved.mechanisms,
       read_rules: None,
+      policy_read_rules: self.pending_read_rules.take(),
+      policy_commit_rules: self.pending_commit_rules.take(),
     }));
     Ok(())
   }
@@ -1175,6 +1387,8 @@ impl Connection {
     interrupted: Box<Interrupted>,
   ) -> Result<(), Refused> {
     established.session = server.session().cloned().ok_or(Refused::OutOfTurn)?;
+    established.policy_read_rules = None;
+    established.policy_commit_rules = None;
     self.phase = Phase::Resuming(established, interrupted);
     Ok(())
   }
@@ -1197,6 +1411,9 @@ impl Connection {
       }
       Parsed::Item { value, consumed } => (value, consumed),
     };
+    if established.current_access(&sources.policy) < authz::Access::Read {
+      return self.command_without_read(established, sources, &value, input, consumed, out);
+    }
     let authentication = established.reads_authentication(&sources.policy);
     let session = established.reads_session(&sources.policy, authentication);
     let outcome = read_answer(sources, &session, &value, out).map_err(Refused::Item)?;
@@ -1218,47 +1435,99 @@ impl Connection {
       Outcome::Elsewhere => {
         let (name, params) = command_of(&value).ok_or(Refused::Malformed)?;
         let item = input.get(..consumed).ok_or(Refused::Malformed)?;
-        let answered = self.elsewhere(&mut established, sources, name, params, item, out)?;
-        Ok(match answered {
-          Answered::Here => {
-            self.phase = Phase::Commands(established);
-            Turn::Took { consumed }
-          }
-          Answered::Reporting(exchange) => {
-            self.phase = Phase::Reporting(established, exchange);
-            Turn::Took { consumed }
-          }
-          Answered::Authenticating(server, interrupted) => {
-            self.phase = Phase::Authenticating(established, server, interrupted);
-            Turn::Took { consumed }
-          }
-          Answered::CommitAsked => {
-            self.phase = Phase::CommitAsked(established, item.to_vec());
-            Turn::CommitAsked { consumed }
-          }
-          Answered::LockAsked => {
-            self.phase = Phase::LockAsked(established, item.to_vec(), false);
-            Turn::LockAsked { consumed }
-          }
-          Answered::Replaying(replaying) => {
-            self.phase = Phase::Replaying(established, replaying);
-            Turn::Took { consumed }
-          }
-          Answered::RevisionProperty(pending) => {
-            let call = Box::new(pending.call());
-            self.phase = Phase::RevisionProperty(established, pending);
-            Turn::RevisionPropertyHook { call, consumed }
-          }
-          Answered::Unserved => {
-            self.phase = Phase::Commands(established);
-            Turn::Unserved {
-              command: name,
-              consumed,
-            }
-          }
-        })
+        self.dispatch_elsewhere(established, sources, (name, params, item), consumed, out)
       }
     }
+  }
+
+  /// Handles a command while the session's current principal has `Access::None` under `policy`:
+  /// every read, report, replay, and lock-read command is refused `SVN_ERR_RA_NOT_AUTHORIZED` (or
+  /// challenges an anonymous session when authentication could grant read), while write commands
+  /// still reach their own write-access checks and unknown commands answer `UnknownCommand`.
+  fn command_without_read<'a, R>(
+    &mut self,
+    established: Box<Established>,
+    sources: &Sources<'_, R>,
+    value: &Value<'a>,
+    input: &'a [u8],
+    consumed: usize,
+    out: &mut Vec<u8>,
+  ) -> Result<Turn<'a>, Refused>
+  where
+    R: reads::Repository + ?Sized,
+  {
+    let (name, params) = command_of(value).ok_or(Refused::Malformed)?;
+    let item = input.get(..consumed).ok_or(Refused::Malformed)?;
+    if let Some(interrupted) = read_interrupted(name, item) {
+      self.ask_or_deny_read(established, interrupted, &sources.policy, out)?;
+      return Ok(Turn::Took { consumed });
+    }
+    if is_write_or_session_command(name) {
+      return self.dispatch_elsewhere(established, sources, (name, params, item), consumed, out);
+    }
+    ReportFailure::UnknownCommand {
+      name: name.to_owned(),
+    }
+    .write(out)
+    .map_err(Refused::Report)?;
+    self.phase = Phase::Commands(established);
+    Ok(Turn::Unserved {
+      command: name,
+      consumed,
+    })
+  }
+
+  /// Dispatches a command handled outside `reads::answer` and updates the connection phase.
+  fn dispatch_elsewhere<'a, R>(
+    &mut self,
+    mut established: Box<Established>,
+    sources: &Sources<'_, R>,
+    (name, params, item): (&'a str, &[Value<'a>], &[u8]),
+    consumed: usize,
+    out: &mut Vec<u8>,
+  ) -> Result<Turn<'a>, Refused>
+  where
+    R: reads::Repository + ?Sized,
+  {
+    let answered = self.elsewhere(&mut established, sources, name, params, item, out)?;
+    Ok(match answered {
+      Answered::Here => {
+        self.phase = Phase::Commands(established);
+        Turn::Took { consumed }
+      }
+      Answered::Reporting(exchange) => {
+        self.phase = Phase::Reporting(established, exchange);
+        Turn::Took { consumed }
+      }
+      Answered::Authenticating(server, interrupted) => {
+        self.phase = Phase::Authenticating(established, server, interrupted);
+        Turn::Took { consumed }
+      }
+      Answered::CommitAsked => {
+        self.phase = Phase::CommitAsked(established, item.to_vec());
+        Turn::CommitAsked { consumed }
+      }
+      Answered::LockAsked => {
+        self.phase = Phase::LockAsked(established, item.to_vec(), false);
+        Turn::LockAsked { consumed }
+      }
+      Answered::Replaying(replaying) => {
+        self.phase = Phase::Replaying(established, replaying);
+        Turn::Took { consumed }
+      }
+      Answered::RevisionProperty(pending) => {
+        let call = Box::new(pending.call());
+        self.phase = Phase::RevisionProperty(established, pending);
+        Turn::RevisionPropertyHook { call, consumed }
+      }
+      Answered::Unserved => {
+        self.phase = Phase::Commands(established);
+        Turn::Unserved {
+          command: name,
+          consumed,
+        }
+      }
+    })
   }
 
   /// A command the read commands hand over, whose item is `item`: `reparent`, `commit`, a report
@@ -1316,7 +1585,8 @@ impl Connection {
       && !readable
       && let Some(server) = self.ask(established, &sources.policy, authz::Access::Read, out)?
     {
-      let interrupted = Interrupted::Update {
+      let interrupted = Interrupted::Report {
+        kind,
         command: item.to_vec(),
       };
       return Ok(Answered::Authenticating(server, Box::new(interrupted)));
@@ -1364,9 +1634,20 @@ impl Connection {
     policy: &Policy<'_>,
     out: &mut Vec<u8>,
   ) -> Result<(), Refused> {
+    self.ask_or_deny_read(established, Interrupted::Read { command }, policy, out)
+  }
+
+  /// Challenges an anonymous session for `Access::Read` to resume `interrupted`, or refuses
+  /// `SVN_ERR_RA_NOT_AUTHORIZED` when authentication cannot grant read access.
+  fn ask_or_deny_read(
+    &mut self,
+    established: Box<Established>,
+    interrupted: Interrupted,
+    policy: &Policy<'_>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Refused> {
     match self.ask(&established, policy, authz::Access::Read, out)? {
       Some(server) => {
-        let interrupted = Interrupted::Read { command };
         self.phase = Phase::Authenticating(established, server, Box::new(interrupted));
       }
       None => {
@@ -1392,6 +1673,13 @@ impl Connection {
   where
     R: reads::Repository + ?Sized,
   {
+    if established.current_access(&sources.policy) < authz::Access::Read {
+      ReportFailure::NotAuthorized
+        .write(out)
+        .map_err(Refused::Report)?;
+      self.phase = Phase::Commands(established);
+      return Ok(());
+    }
     let value = self.whole_item(command)?;
     let session = established.reads_session(&sources.policy, reads::Authentication::Done);
     let outcome = read_answer(sources, &session, &value, out).map_err(Refused::Item)?;
@@ -1470,25 +1758,72 @@ impl Connection {
           }
         }
       }
-      Interrupted::Commit { command, start } => {
-        self.begin_commit(established, command, start, true, &sources.policy, out)?;
+      Interrupted::Commit { command, begin } => {
+        self.begin_commit(established, command, begin, true, &sources.policy, out)?;
       }
-      Interrupted::Update { command } => {
-        let request = {
-          let value = self.whole_item(&command)?;
-          let (_, params) = command_of(&value).ok_or(Refused::Malformed)?;
-          Request::read(RequestKind::Update, params).map_err(Refused::Report)?
-        };
-        let target = join_fspath(&established.base, &request.target);
-        let readable = authz::may_read(established.compiled_read_rules(&sources.policy), &target);
-        let begun = self.begin_report(&established, sources.index, request, readable, true, out)?;
-        self.phase = match begun {
-          Some(exchange) => Phase::Reporting(established, exchange),
-          None => Phase::Commands(established),
-        };
+      Interrupted::Report { kind, command } => {
+        self.resume_report(established, kind, &command, sources, out)?;
+      }
+      Interrupted::Replay { command } => {
+        self.resume_replay(established, &command, sources, out)?;
       }
     }
     Ok(Turn::Wrote)
+  }
+
+  /// Resumes a report command (`update`, `status`, `switch`, `diff`) after authentication.
+  fn resume_report<R>(
+    &mut self,
+    mut established: Box<Established>,
+    kind: RequestKind,
+    command: &[u8],
+    sources: &Sources<'_, R>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Refused>
+  where
+    R: reads::Repository + ?Sized,
+  {
+    let request = {
+      let value = self.whole_item(command)?;
+      let (_, params) = command_of(&value).ok_or(Refused::Malformed)?;
+      Request::read(kind, params).map_err(Refused::Report)?
+    };
+    let target = join_fspath(&established.base, &request.target);
+    let readable = established.current_access(&sources.policy) >= authz::Access::Read
+      && authz::may_read(established.compiled_read_rules(&sources.policy), &target);
+    let begun = self.begin_report(&established, sources.index, request, readable, true, out)?;
+    self.phase = match begun {
+      Some(exchange) => Phase::Reporting(established, exchange),
+      None => Phase::Commands(established),
+    };
+    Ok(())
+  }
+
+  /// Resumes a `replay` or `replay-range` command after authentication without emitting a second
+  /// trivial authentication request.
+  fn resume_replay<R>(
+    &mut self,
+    established: Box<Established>,
+    command: &[u8],
+    sources: &Sources<'_, R>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Refused>
+  where
+    R: reads::Repository + ?Sized,
+  {
+    if established.current_access(&sources.policy) < authz::Access::Read {
+      ReportFailure::NotAuthorized
+        .write(out)
+        .map_err(Refused::Report)?;
+      self.phase = Phase::Commands(established);
+      return Ok(());
+    }
+    let value = self.whole_item(command)?;
+    let (name, params) = command_of(&value).ok_or(Refused::Malformed)?;
+    let mut discard = Vec::new();
+    let replaying = self.begin_replay(name, params, &mut discard)?;
+    self.phase = Phase::Replaying(established, Box::new(replaying));
+    Ok(())
   }
 
   /// A commit begun through A-655's entry point, `authenticated_now` once the client has just
@@ -1497,7 +1832,7 @@ impl Connection {
     &mut self,
     established: Box<Established>,
     command: Vec<u8>,
-    start: CommitStart,
+    begin: CommitBegin,
     authenticated_now: bool,
     policy: &Policy<'_>,
     out: &mut Vec<u8>,
@@ -1505,7 +1840,7 @@ impl Connection {
     let begun = self.call_commit(
       &established,
       &command,
-      &start,
+      &begin,
       authenticated_now,
       policy,
       out,
@@ -1522,7 +1857,7 @@ impl Connection {
         };
         match asked {
           Some(server) => {
-            let interrupted = Box::new(Interrupted::Commit { command, start });
+            let interrupted = Box::new(Interrupted::Commit { command, begin });
             self.phase = Phase::Authenticating(established, server, interrupted);
           }
           None => {
@@ -1542,7 +1877,7 @@ impl Connection {
     &self,
     established: &Established,
     command: &[u8],
-    start: &CommitStart,
+    begin: &CommitBegin,
     authenticated_now: bool,
     policy: &Policy<'_>,
     out: &mut Vec<u8>,
@@ -1567,12 +1902,20 @@ impl Connection {
       authz: policy.authz,
     };
     let start = Start {
-      transaction: start.transaction.clone(),
-      now: start.now,
-      room: start.room,
+      transaction: begin.start.transaction.clone(),
+      now: begin.start.now,
+      room: begin.start.room,
+      meta_room: begin.meta_room,
       authenticated_now,
     };
-    commit_drive::commit(params, &session, start, out).map_err(Refused::Item)
+    commit_drive::commit_with_rules(
+      params,
+      &session,
+      start,
+      established.effective_commit_rules(),
+      out,
+    )
+    .map_err(Refused::Item)
   }
 
   /// A commit's drive takes the client's next editor command.
@@ -1846,6 +2189,31 @@ fn command_of<'v, 'a>(value: &'v Value<'a>) -> Option<(&'a str, &'v [Value<'a>])
   }
 }
 
+/// The [`Interrupted`] read/report/replay record for `name` when a session lacks read access.
+fn read_interrupted(name: &str, item: &[u8]) -> Option<Interrupted> {
+  if READ_COMMANDS.contains(&name) {
+    Some(Interrupted::Read {
+      command: item.to_vec(),
+    })
+  } else if replays::is_replay(name) {
+    Some(Interrupted::Replay {
+      command: item.to_vec(),
+    })
+  } else {
+    RequestKind::of(name).map(|kind| Interrupted::Report {
+      kind,
+      command: item.to_vec(),
+    })
+  }
+}
+
+/// Whether `name` is handled by write or session-control paths rather than read access.
+fn is_write_or_session_command(name: &str) -> bool {
+  matches!(name, COMMIT | REPARENT)
+    || locks::is_lock_verb(name)
+    || revprops::is_revision_property_change(name)
+}
+
 /// A repository's root URL as A-655 compares a copy source's with it, decoded as
 /// `svn_path_uri_decode` decodes it (`serve.c` 1551); `None` for one that names no UTF-8 path.
 fn decoded_url(root_url: &[u8]) -> Option<String> {
@@ -1882,4 +2250,684 @@ fn write_failure(errors: &[(u32, String)], out: &mut Vec<u8>) -> Result<(), Refu
     out,
   )
   .map_err(Refused::Item)
+}
+
+#[cfg(test)]
+mod redteam_tests {
+  use super::*;
+  use crate::report::drive::green::{Green, NOW, repository};
+  use crate::report::recorded::{ROOT_URL, UUID};
+
+  /// Shape: bounds large enough for every test command.
+  const LIMITS: Limits = Limits {
+    item_bytes: 1 << 20,
+    report_room: 1 << 20,
+    most_open: 64,
+  };
+  /// Shape: a budget large enough for every test command.
+  const BUDGET: Budget = Budget {
+    room: 1 << 20,
+    steps: 1 << 16,
+    quantum: None,
+  };
+  /// Shape: a client answer naming `ROOT_URL` with `edit-pipeline`.
+  const OPEN_ROOT: &[u8] =
+    b"( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) 20:svn://127.0.0.1/repo 8:SVN/1.15 ( ) ) ";
+  /// Shape: the client's `EXTERNAL` auth-response.
+  const EXTERNAL_AUTH: &[u8] = b"( EXTERNAL ( 0: ) ) ";
+  /// Format: `SVN_ERR_RA_NOT_AUTHORIZED` "Authorization failed".
+  const NOT_AUTHORIZED: &str = "( failure ( ( 170001 20:Authorization failed 0: 0 ) ) ) ";
+
+  /// Establishes an authenticated session as `user` via `EXTERNAL` on the fixtures repository.
+  fn authenticated_session(user: &[u8]) -> Connection {
+    let mut out = Vec::new();
+    let mut connection = Connection::new(LIMITS, &mut out).unwrap();
+    let Turn::Opened { consumed, .. } = connection
+      .receive(None::<&Sources<'_, Green>>, OPEN_ROOT, &mut out, BUDGET)
+      .unwrap()
+    else {
+      panic!("expected Opened");
+    };
+    assert_eq!(consumed, OPEN_ROOT.len());
+    let repository = Repository {
+      uuid: UUID,
+      root_url: ROOT_URL,
+      realm: UUID,
+      mergeinfo: true,
+      anonymous: false,
+      tunnel_user: Some(user),
+      cram_md5: true,
+    };
+    assert_eq!(connection.open(&repository, &mut out), Ok(Access::Asked));
+    let Turn::Established { .. } = connection
+      .receive(None::<&Sources<'_, Green>>, EXTERNAL_AUTH, &mut out, BUDGET)
+      .unwrap()
+    else {
+      panic!("expected Established");
+    };
+    connection
+  }
+
+  /// Sends one command on `connection` under `sources` until it awaits the next command.
+  fn send_command(
+    connection: &mut Connection,
+    sources: &Sources<'_, Green>,
+    command: &[u8],
+  ) -> String {
+    let mut out = Vec::new();
+    let mut rest = command;
+    loop {
+      match connection.receive(Some(sources), rest, &mut out, BUDGET) {
+        Ok(Turn::Took { consumed } | Turn::Established { consumed, .. }) => {
+          rest = &rest[consumed..];
+        }
+        Ok(Turn::Wrote) => {}
+        Ok(Turn::NeedMore { .. }) => return String::from_utf8_lossy(&out).into_owned(),
+        other => panic!(
+          "unexpected turn for {:?}: {other:?}",
+          String::from_utf8_lossy(command)
+        ),
+      }
+    }
+  }
+
+  /// SVN-1: Do authenticate a user and run every read/report/replay/lock-read command while
+  /// `policy.authenticated == Access::None` and `policy.authz == None`, then repeat as a user
+  /// with `Access::Write`. Expect: every single read command refused `E170001`
+  /// ("Authorization failed") with zero repository data leaked when `Access::None`, while
+  /// `Access::Write` succeeds.
+  #[test]
+  fn authenticated_user_with_none_access_is_refused_every_read_command() {
+    let (index, green) = repository();
+    let locks = LockTable::new();
+    let texts = crate::commit::drive::HeldTexts::new();
+    let denied = Sources {
+      index: &index,
+      repository: &green,
+      locks: &locks,
+      now: NOW,
+      policy: Policy {
+        anonymous: authz::Access::None,
+        authenticated: authz::Access::None,
+        authz: None,
+        filesystem: "repo",
+      },
+      texts: &texts,
+    };
+    let allowed = Sources {
+      policy: Policy {
+        anonymous: authz::Access::None,
+        authenticated: authz::Access::Write,
+        authz: None,
+        filesystem: "repo",
+      },
+      ..denied
+    };
+    let commands: [&[u8]; 16] = [
+      b"( get-latest-rev ( ) ) ",
+      b"( get-dated-rev ( 27:2026-11-19T00:00:00.000000Z ) ) ",
+      b"( rev-proplist ( 1 ) ) ",
+      b"( rev-prop ( 1 7:svn:log ) ) ",
+      b"( check-path ( 5:trunk ( 1 ) ) ) ",
+      b"( stat ( 5:trunk ( 1 ) ) ) ",
+      b"( get-dir ( 5:trunk ( 1 ) true true ( kind ) ) ) ",
+      b"( get-file ( 11:trunk/a.txt ( 1 ) true true ) ) ",
+      b"( log ( ( 0: ) ( 1 ) ( 1 ) true false 0 false all-revprops ( ) ) ) ",
+      b"( get-locations ( 11:trunk/a.txt 1 ( 1 ) ) ) ",
+      b"( get-file-revs ( 11:trunk/a.txt ( 0 ) ( 1 ) false ) ) ",
+      b"( get-lock ( 11:trunk/a.txt ) ) ",
+      b"( get-locks ( 0: ( ) ) ) ",
+      b"( update ( ( 1 ) 0: true infinity false false ) ) ",
+      b"( status ( ( 1 ) 0: true infinity ) ) ",
+      b"( replay ( 1 0 true ) ) ",
+    ];
+    let mut connection = authenticated_session(b"stranger");
+    for command in commands {
+      let reply = send_command(&mut connection, &denied, command);
+      assert_eq!(
+        reply,
+        NOT_AUTHORIZED,
+        "command {} must be refused E170001 when policy.authenticated == Access::None",
+        String::from_utf8_lossy(command)
+      );
+    }
+    let mut owner = authenticated_session(b"owner");
+    let latest = send_command(&mut owner, &allowed, b"( get-latest-rev ( ) ) ");
+    assert!(latest.contains("( success ( 6 ) ) "), "{latest}");
+  }
+
+  /// Helper that drives `Connection` through greeting + `open` + `CRAM-MD5` challenge and
+  /// returns `(connection, response_wire_bytes, challenge)`.
+  fn cram_handshake_until_key(wire_user: &[u8], secret: &[u8]) -> (Connection, Vec<u8>) {
+    let mut out = Vec::new();
+    let mut connection = Connection::new(LIMITS, &mut out).unwrap();
+    let Turn::Opened { .. } = connection
+      .receive(None::<&Sources<'_, Green>>, OPEN_ROOT, &mut out, BUDGET)
+      .unwrap()
+    else {
+      panic!("expected Opened");
+    };
+    let repository = Repository {
+      uuid: UUID,
+      root_url: ROOT_URL,
+      realm: UUID,
+      mergeinfo: true,
+      anonymous: false,
+      tunnel_user: None,
+      cram_md5: true,
+    };
+    assert_eq!(connection.open(&repository, &mut out), Ok(Access::Asked));
+    out.clear();
+    let choose = b"( CRAM-MD5 ( ) ) ";
+    let Turn::ChallengeNeeded { .. } = connection
+      .receive(None::<&Sources<'_, Green>>, choose, &mut out, BUDGET)
+      .unwrap()
+    else {
+      panic!("expected ChallengeNeeded");
+    };
+    out.clear();
+    let host = c"localhost";
+    connection.challenge(7, 42, host, &mut out).unwrap();
+    let challenge = b"<7.42@localhost>";
+    let digest = CramKey::from_secret(secret).digest(challenge);
+    let mut hex = String::new();
+    for byte in digest {
+      use std::fmt::Write as _;
+      let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let mut response = wire_user.to_vec();
+    response.push(b' ');
+    response.extend_from_slice(hex.as_bytes());
+    let wire = format!(
+      "{}:{} ",
+      response.len(),
+      String::from_utf8(response).unwrap()
+    )
+    .into_bytes();
+    out.clear();
+    let Turn::KeyNeeded { user, .. } = connection
+      .receive(None::<&Sources<'_, Green>>, &wire, &mut out, BUDGET)
+      .unwrap()
+    else {
+      panic!("expected KeyNeeded");
+    };
+    assert_eq!(user, wire_user);
+    (connection, out)
+  }
+
+  fn assert_cram_wrong_password_hides_authz(key: &CramKey) {
+    let (mut wrong, mut out) = cram_handshake_until_key(b"tok-stranger", b"wrong-secret");
+    let verdict = wrong
+      .key_as(
+        Some(CramAccount {
+          key,
+          principal: Some(b"uid:4242"),
+          authorized: false,
+        }),
+        &mut out,
+      )
+      .unwrap();
+    assert_eq!(
+      verdict,
+      CramVerdict::Failed(handshake::AuthFailure::WrongPassword)
+    );
+    let wire = String::from_utf8_lossy(&out);
+    assert!(wire.contains("Password incorrect"), "{wire}");
+    assert!(
+      !wire.contains("170001"),
+      "wrong password must not leak authz: {wire}"
+    );
+  }
+
+  fn assert_cram_unauthorized_denies_with_e170001(key: &CramKey) {
+    let (mut denied, mut out) = cram_handshake_until_key(b"tok-stranger", b"correct-secret");
+    let verdict = denied
+      .key_as(
+        Some(CramAccount {
+          key,
+          principal: Some(b"uid:4242"),
+          authorized: false,
+        }),
+        &mut out,
+      )
+      .unwrap();
+    assert_eq!(
+      verdict,
+      CramVerdict::Denied(Principal::User(b"uid:4242".to_vec()))
+    );
+    assert_eq!(denied.waiting(), Waiting::Ended);
+    let wire = String::from_utf8_lossy(&out);
+    assert_eq!(
+      wire,
+      "( success ( ) ) ( failure ( ( 170001 36:No access allowed to this repository 0: 0 ) ) ) "
+    );
+  }
+
+  fn assert_cram_authorized_binds_canonical_principal(key: &CramKey) -> Connection {
+    let (mut authed, mut out) = cram_handshake_until_key(b"deadbeef01", b"correct-secret");
+    let verdict = authed
+      .key_as(
+        Some(CramAccount {
+          key,
+          principal: Some(b"uid:1000"),
+          authorized: true,
+        }),
+        &mut out,
+      )
+      .unwrap();
+    assert_eq!(
+      verdict,
+      CramVerdict::Established(Principal::User(b"uid:1000".to_vec()))
+    );
+    assert_eq!(
+      authed.session().map(|session| &session.principal),
+      Some(&Principal::User(b"uid:1000".to_vec()))
+    );
+    authed
+  }
+
+  fn assert_unrecovered_store_emits_typed_e160004(authed: &mut Connection) {
+    let (code, message) = Unserved::StoreUnrecovered { name: b"repo" }.failure();
+    assert_eq!(code, 160_004);
+    assert!(
+      String::from_utf8_lossy(&message).contains("unrecovered"),
+      "{}",
+      String::from_utf8_lossy(&message)
+    );
+    let mut out = Vec::new();
+    authed
+      .fail_command(
+        160_004,
+        "Repository 'repo' store is unrecovered or corrupt",
+        &mut out,
+      )
+      .unwrap();
+    assert_eq!(authed.waiting(), Waiting::Ended);
+    let wire = String::from_utf8_lossy(&out);
+    assert!(
+      wire.contains("160004") && wire.contains("unrecovered"),
+      "{wire}"
+    );
+  }
+
+  /// SVN-1 + SVN-2 + Bonus: Do CRAM-MD5 `key_as` with (a) wrong password on an unauthorized user,
+  /// (b) valid password on an unauthorized user, (c) valid password on an authorized token whose
+  /// canonical principal differs from the wire token id, and (d) `Unserved::StoreUnrecovered` +
+  /// `Connection::fail_command`. Expect: (a) `WrongPassword` with no authorization oracle,
+  /// (b) `Denied` with `( success ( ) )` followed by `E170001 "No access allowed to this
+  /// repository"`, (c) `Established(Principal::User(b"uid:1000"))`, and (d) typed `E160004` frames.
+  #[test]
+  fn cram_key_as_enforces_authz_binds_canonical_principal_and_unrecovered_store_fails_typed() {
+    let key = CramKey::from_secret(b"correct-secret");
+    assert_cram_wrong_password_hides_authz(&key);
+    assert_cram_unauthorized_denies_with_e170001(&key);
+    let mut authed = assert_cram_authorized_binds_canonical_principal(&key);
+    assert_unrecovered_store_emits_typed_e160004(&mut authed);
+  }
+
+  /// Opens an anonymous session whose repository also offers `EXTERNAL` for `tunnel_user`.
+  fn anonymous_session_with_external(user: &[u8]) -> Connection {
+    let mut out = Vec::new();
+    let mut connection = Connection::new(LIMITS, &mut out).unwrap();
+    let Turn::Opened { .. } = connection
+      .receive(None::<&Sources<'_, Green>>, OPEN_ROOT, &mut out, BUDGET)
+      .unwrap()
+    else {
+      panic!("expected Opened");
+    };
+    let repository = Repository {
+      uuid: UUID,
+      root_url: ROOT_URL,
+      realm: UUID,
+      mergeinfo: true,
+      anonymous: true,
+      tunnel_user: Some(user),
+      cram_md5: false,
+    };
+    assert_eq!(connection.open(&repository, &mut out), Ok(Access::Asked));
+    let Turn::Established { .. } = connection
+      .receive(
+        None::<&Sources<'_, Green>>,
+        b"( ANONYMOUS ( 0: ) ) ",
+        &mut out,
+        BUDGET,
+      )
+      .unwrap()
+    else {
+      panic!("expected anonymous Established");
+    };
+    connection
+  }
+
+  /// Do send `status`, `switch`, `diff`, `replay`, and `replay-range` on an anonymous session
+  /// when `policy.anonymous == Access::None` and `policy.authenticated == Access::Read`, then
+  /// satisfy the challenge via `EXTERNAL`. Expect: each command emits an authentication challenge
+  /// naming `EXTERNAL` (rather than failing immediately) and resumes cleanly once authenticated.
+  #[test]
+  fn anonymous_report_and_replay_commands_challenge_and_resume_when_auth_grants_read() {
+    let (index, green) = repository();
+    let locks = LockTable::new();
+    let texts = crate::commit::drive::HeldTexts::new();
+    let sources = Sources {
+      index: &index,
+      repository: &green,
+      locks: &locks,
+      now: NOW,
+      policy: Policy {
+        anonymous: authz::Access::None,
+        authenticated: authz::Access::Read,
+        authz: None,
+        filesystem: "repo",
+      },
+      texts: &texts,
+    };
+
+    let cases: &[(&str, &[u8], bool)] = &[
+      ("status", b"( status ( 0: true ( 0 ) infinity ) ) ", true),
+      (
+        "switch",
+        b"( switch ( ( 0 ) 0: true 20:svn://127.0.0.1/repo infinity ) ) ",
+        true,
+      ),
+      (
+        "diff",
+        b"( diff ( ( 0 ) 0: true false 20:svn://127.0.0.1/repo false infinity ) ) ",
+        true,
+      ),
+      ("replay", b"( replay ( 0 0 true ) ) ", false),
+      ("replay-range", b"( replay-range ( 0 0 0 true ) ) ", false),
+    ];
+
+    for (label, command, is_report) in cases {
+      let mut conn = anonymous_session_with_external(b"alice");
+      let challenge = send_command(&mut conn, &sources, command);
+      assert!(
+        challenge.contains("EXTERNAL"),
+        "{label}: expected auth challenge, got {challenge}"
+      );
+      assert!(
+        !challenge.contains("170001"),
+        "{label}: must challenge before denying, got {challenge}"
+      );
+      let after_auth = send_command(&mut conn, &sources, EXTERNAL_AUTH);
+      assert!(
+        !after_auth.contains("170001"),
+        "{label}: resumed command must be authorized, got {after_auth}"
+      );
+      if *is_report {
+        let report_end = send_command(
+          &mut conn,
+          &sources,
+          b"( set-path ( 0: 0 false ( ) infinity ) ) ( finish-report ( ) ) ",
+        );
+        assert!(
+          report_end.contains("close-edit") && !report_end.contains("170001"),
+          "{label}: report must finish cleanly, got {report_end}"
+        );
+      } else {
+        assert!(
+          after_auth.contains("finish-replay") && after_auth.contains("( success ( ) )"),
+          "{label}: replay must finish cleanly without duplicate trivial auth, got {after_auth}"
+        );
+        assert!(
+          !after_auth.contains("( success ( ( ) 0: ) )"),
+          "{label}: resumed replay must not emit a redundant trivial auth request: {after_auth}"
+        );
+      }
+    }
+  }
+
+  /// Round-4 Blocker 2 (`Connection::set_read_rules` unit check): Do install compiled policy read
+  /// rules via `Connection::set_read_rules` denying the first child directory under `/` while
+  /// keeping `Policy::authz == None`, and send `get-dir` on the denied child and on `/`. Expect:
+  /// `get-dir` on the denied child fails with `E170001` and `get-dir` on `/` omits the denied child.
+  #[test]
+  fn set_read_rules_enforces_per_path_deny_read_without_authz_file() {
+    let (index, green) = repository();
+    let youngest = index.youngest();
+    let entries = index.listing("/", youngest).unwrap().unwrap();
+    let (hidden, _) = entries.first().expect("fixture has root child");
+    let locks = LockTable::new();
+    let texts = crate::commit::drive::HeldTexts::new();
+    let sources = Sources {
+      index: &index,
+      repository: &green,
+      locks: &locks,
+      now: NOW,
+      policy: Policy {
+        anonymous: authz::Access::None,
+        authenticated: authz::Access::Write,
+        authz: None,
+        filesystem: "repo",
+      },
+      texts: &texts,
+    };
+    let rules = authz::PrincipalRules::from_read_rules(
+      false,
+      &[
+        authz::ReadPathRule {
+          segments: vec![],
+          allow: true,
+        },
+        authz::ReadPathRule {
+          segments: vec![authz::PolicySegment::Literal(hidden.as_bytes().into())],
+          allow: false,
+        },
+      ],
+    );
+    let mut conn = authenticated_session(b"alice");
+    conn.set_read_rules(Some(rules));
+    let cmd_hidden = format!(
+      "( get-dir ( {}:{} ( {youngest} ) false true ( kind ) false ) ) ",
+      hidden.len(),
+      hidden
+    );
+    let hidden_out = send_command(&mut conn, &sources, cmd_hidden.as_bytes());
+    assert!(
+      hidden_out.contains("170001"),
+      "denied path must fail E170001: {hidden_out}"
+    );
+    let cmd_root = format!("( get-dir ( 0: ( {youngest} ) false true ( kind ) false ) ) ");
+    let root_out = send_command(&mut conn, &sources, cmd_root.as_bytes());
+    let hidden_token = format!("{}:{}", hidden.len(), hidden);
+    assert!(
+      !root_out.contains(&hidden_token),
+      "root listing must hide denied entry {hidden}: {root_out}"
+    );
+  }
+
+  /// Drives a `Connection` through `commit`, hooks, and editor commands, returning the raw wire
+  /// output.
+  fn drive_commit_wire<R: reads::Repository + commit_drive::Green + ?Sized>(
+    conn: &mut Connection,
+    sources: &Sources<'_, R>,
+    input: &[u8],
+  ) -> String {
+    let mut out = Vec::new();
+    let mut rest = input;
+    loop {
+      match conn.receive(Some(sources), rest, &mut out, BUDGET).unwrap() {
+        Turn::Took { consumed } | Turn::Established { consumed, .. } => rest = &rest[consumed..],
+        Turn::CommitAsked { consumed } => {
+          rest = &rest[consumed..];
+          conn
+            .commit(
+              CommitStart {
+                transaction: "1-1".to_owned(),
+                now: NOW,
+                room: BUDGET.room,
+              },
+              sources,
+              &mut out,
+            )
+            .unwrap();
+        }
+        Turn::Hook { consumed, .. } => {
+          rest = &rest[consumed..];
+          let _ = conn.answer_hook(Ok(()), sources, &mut out).unwrap();
+        }
+        Turn::Wrote => {}
+        Turn::NeedMore { .. } => return String::from_utf8_lossy(&out).into_owned(),
+        other => panic!("unexpected turn: {other:?}"),
+      }
+    }
+  }
+
+  /// Round-11 Item 3 (`R10-B3`, mid-edit commit-drive authz on `ra_svn`): Do install policy rules
+  /// denying read on the fixture's first root child (both via `set_read_rules` alone and via
+  /// `set_commit_rules` with `CommitRules::Policy` granting `Allow Submit /` without `Read` on the
+  /// denied subtree), then send `commit` + `open-root` + `open-dir` + `open-file` +
+  /// `apply-textdelta` + `close-file` targeting a file inside the denied subtree. Expect: refused
+  /// immediately with `E220001` (`Unreadable`), leaking zero `actual:` MD5 checksum bytes.
+  #[test]
+  fn round11_item3_ra_svn_commit_drive_refuses_denied_read_without_checksum_leak() {
+    let (index, green) = repository();
+    let youngest = index.youngest();
+    let (denied_root, _) = index
+      .listing("/", youngest)
+      .unwrap()
+      .unwrap()
+      .into_iter()
+      .next()
+      .expect("fixture has root child");
+    let target_file = first_file_under(&index, &format!("/{denied_root}"), youngest)
+      .expect("fixture has file under first root child");
+    let rel_file = target_file.trim_start_matches('/');
+    let locks = LockTable::new();
+    let texts = crate::commit::drive::HeldTexts::new();
+    let sources = Sources {
+      index: &index,
+      repository: &green,
+      locks: &locks,
+      now: NOW,
+      policy: Policy {
+        anonymous: authz::Access::None,
+        authenticated: authz::Access::Write,
+        authz: None,
+        filesystem: "repo",
+      },
+      texts: &texts,
+    };
+    let read_rules = authz::PrincipalRules::from_read_rules(
+      false,
+      &[
+        authz::ReadPathRule {
+          segments: vec![],
+          allow: true,
+        },
+        authz::ReadPathRule {
+          segments: vec![authz::PolicySegment::Literal(denied_root.as_bytes().into())],
+          allow: false,
+        },
+      ],
+    );
+    let edit_cmd = format!(
+      "( commit ( 5:exfil ( ) false ( ( 7:svn:log 5:exfil ) ) ) ) \
+       ( open-root ( ( {youngest} ) 2:d0 ) ) \
+       ( open-file ( {}:{} 2:d0 2:c1 ( {youngest} ) ) ) \
+       ( apply-textdelta ( 2:c1 ( ) ) ) \
+       ( textdelta-chunk ( 2:c1 11:SVN\x00\x00\x01\x01\x02\x00\x01\x00 ) ) \
+       ( textdelta-end ( 2:c1 ) ) \
+       ( close-file ( 2:c1 ( 32:11111111111111111111111111111111 ) ) ) \
+       ( abort-edit ( ) ) ",
+      rel_file.len(),
+      rel_file
+    );
+
+    // 1. Read rules alone (`set_read_rules`) guard commit drives against denied reads.
+    let mut conn_read = authenticated_session(b"bob");
+    conn_read.set_read_rules(Some(read_rules.clone()));
+    let reply_read = drive_commit_wire(&mut conn_read, &sources, edit_cmd.as_bytes());
+    assert!(
+      reply_read.contains("220001") && !reply_read.contains("actual:"),
+      "read-guarded commit drive must refuse E220001 without leaking MD5: {reply_read}"
+    );
+
+    // 2. Write-only-no-read (`Allow Submit /` + `Deny Read /<denied_root>`) must NOT escalate.
+    let split = commit_drive::CommitRules::Policy {
+      read: read_rules,
+      submit: authz::PrincipalRules::from_read_rules(true, &[]),
+      rewrite: authz::PrincipalRules::deny_all(),
+      delete: authz::PrincipalRules::from_delete_rules(&[]),
+    };
+    let mut conn_split = authenticated_session(b"bob");
+    conn_split.set_commit_rules(Some(split));
+    let reply_split = drive_commit_wire(&mut conn_split, &sources, edit_cmd.as_bytes());
+    assert!(
+      reply_split.contains("220001") && !reply_split.contains("actual:"),
+      "write-without-read must refuse E220001 without leaking MD5: {reply_split}"
+    );
+  }
+
+  /// Finds the first file path at or beneath `dir` in `index` at `revision`.
+  fn first_file_under(index: &Index, dir: &str, revision: u64) -> Option<String> {
+    let mut stack = vec![dir.to_owned()];
+    while let Some(current) = stack.pop() {
+      let entries = index.listing(&current, revision).ok().flatten()?;
+      for (name, id) in entries {
+        let child = format!("{}/{name}", current.trim_end_matches('/'));
+        if index.node_revision(id).ok()?.kind() == crate::index::NodeKind::File {
+          return Some(child);
+        }
+        stack.push(child);
+      }
+    }
+    None
+  }
+
+  /// Round-11 Item 7 (`changed_properties` & `pre_revprop_change` return `SVN_ERR_FS_CORRUPT`
+  /// `160004` when `revision <= index.youngest()` lacks stored revision properties): Do wrap the
+  /// fixture repository so `revision_properties` returns `None`, and call both `pre_revprop_change`
+  /// and `changed_properties` for an existing revision (`<= youngest`) and a non-existent revision
+  /// (`youngest + 1`). Expect: existing revision returns `160004`, future revision returns `160006`.
+  #[test]
+  fn round11_item7_missing_revprops_for_existing_revision_returns_fs_corrupt() {
+    struct MissingRevprops;
+    impl crate::mergeinfo::Contents for MissingRevprops {
+      fn entries(&self, _: &str, _: crate::index::Revision) -> Option<Vec<String>> {
+        None
+      }
+      fn mergeinfo_value(&self, _: &crate::index::ContentIdentity) -> Option<&[u8]> {
+        None
+      }
+    }
+    impl reads::Repository for MissingRevprops {
+      fn text(
+        &self,
+        _: &crate::index::ContentIdentity,
+        _: u64,
+      ) -> Option<std::borrow::Cow<'_, [u8]>> {
+        None
+      }
+      fn properties(&self, _: &crate::index::ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {
+        None
+      }
+      fn revision_properties(&self, _: crate::index::Revision) -> Option<Vec<(&[u8], &[u8])>> {
+        None
+      }
+    }
+
+    let (index, _) = repository();
+    let youngest = index.youngest();
+    let existing = RevisionPropertyChange {
+      revision: youngest,
+      name: b"svn:log".to_vec(),
+      value: Some(b"updated".to_vec()),
+      expected: None,
+    };
+    let pre_err = pre_revprop_change(&index, &MissingRevprops, &existing, "alice".to_owned())
+      .expect_err("missing revprops on existing revision must fail pre_revprop_change");
+    assert_eq!(pre_err[0].0, 160_004);
+    let chg_err = changed_properties(&index, &MissingRevprops, &existing)
+      .expect_err("missing revprops on existing revision must fail changed_properties");
+    assert_eq!(chg_err[0].0, 160_004);
+
+    let future = RevisionPropertyChange {
+      revision: youngest + 1,
+      ..existing
+    };
+    let future_err = changed_properties(&index, &MissingRevprops, &future)
+      .expect_err("revision past youngest must fail NO_SUCH_REVISION");
+    assert_eq!(future_err[0].0, 160_006);
+  }
 }

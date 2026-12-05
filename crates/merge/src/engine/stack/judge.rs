@@ -128,10 +128,12 @@ impl Green {
   /// are the verdict's, which judges the restated upper as a work based on it.
   fn upper_unseen_links(&self, r: &Resolved, against: &Against<'_>, windows: &mut Windows) {
     let cleared = r.cleared();
+    let renamed_sources =
+      crate::engine::deciding::Deciding::renamed_sources_for(self, r, against.at);
     let homes: BTreeSet<&str> = r
       .content
       .keys()
-      .filter_map(|heir| self.handed_home(r, heir, &cleared))
+      .filter_map(|heir| self.handed_home(r, heir, against.at, (&cleared, &renamed_sources)))
       .collect();
     let removed = r
       .unlinks
@@ -139,15 +141,43 @@ impl Green {
       .map(|path| (path, MergeConflictClass::DeleteModify));
     let replaced = r
       .renames
-      .keys()
-      .filter(|dst| !cleared.contains(*dst))
-      .map(|path| (path, MergeConflictClass::RenameRename));
+      .iter()
+      .filter(|&(dst, src)| {
+        let dst_cleared =
+          r.unlinks.contains(dst) || r.rmdirs.contains(dst) || renamed_sources.contains(dst);
+        !dst_cleared && !self.noop_same_file_in_stack(src, dst, against)
+      })
+      .map(|(path, _)| (path, MergeConflictClass::RenameRename));
     for (path, class) in removed.chain(replaced) {
       let file = self.content_len_at(path, against.at).is_some();
       if file && !homes.contains(path.as_str()) && self.linked_by_another(path, against) {
         windows.whole(path, class);
       }
     }
+  }
+
+  /// Whether renaming `from` onto `dst` is a POSIX no-op as seen by an upper in a stack
+  /// (`against.since = (base, landed)`): either identical paths, or two names of one file at
+  /// `against.at` whose file identities and hardlink bindings were not altered by any commit
+  /// outside the stack (`A-947` Round-33 `R32-S2`).
+  fn noop_same_file_in_stack(&self, from: &str, dst: &str, against: &Against<'_>) -> bool {
+    if from == dst {
+      return true;
+    }
+    let (base, landed) = against.since;
+    let seen = |version: u64| version <= base || landed.contains(&version);
+    let from_home = self.hardlink_at(from, against.at);
+    let dst_home = self.hardlink_at(dst, against.at);
+    if from_home.as_deref().unwrap_or(from) != dst_home.as_deref().unwrap_or(dst) {
+      return false;
+    }
+    let endpoint_seen = |path: &str| {
+      let change = against.change(path);
+      let hl_changed = self.changed_last(self.hardlink_changed_of(path), path);
+      let removal_seen = self.file_removed_of(path).copied().is_none_or(seen);
+      !change.node && !change.hardlink && seen(hl_changed) && removal_seen
+    };
+    endpoint_seen(from) && endpoint_seen(dst)
   }
 
   /// Whether a link naming the file at `path` was last made or turned by a version after the stack's base that no work

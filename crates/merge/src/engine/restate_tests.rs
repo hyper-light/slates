@@ -1331,3 +1331,81 @@ fn every_restated_work_reads_as_its_own_order() -> Result<(), String> {
   eprintln!("restate oracle census: {:?}", census.into_inner());
   Ok(())
 }
+
+/// Regression test for Round-24 proptest failure (seed
+/// `cc d54626713be25f1ffb883033387d936157c495dc3e9dab96e94402edb66eafbd`): Do rebase a work that
+/// links `l` to `TARGET`, renames `FILE` over `TARGET`, unlinks the base hardlink `LINK`, and
+/// links `LINK` back to `l` (same canonical node as `LINK` at HEAD). Expect all four oracle
+/// readings — including recomposing and resubmitting `restated.journal` against HEAD — to agree.
+#[test]
+fn restated_relinked_head_hardlink_with_same_inode_follower_resubmits_cleanly() -> Result<(), String>
+{
+  let raws: [Raw; 6] = [
+    (7, 4, 0),
+    (107, 0, 21),
+    (67, 0, 0),
+    (54, 216, 152),
+    (12, 26, 0),
+    (77, 0, 173),
+  ];
+  let head = Head::of(51);
+  let draft = Draft::of(head, &raws)?;
+  let seen = agreed_over(head, &draft.steps)?;
+  reads(&seen, TARGET, (b"<f>\n", &[TARGET, "m", "n"]))?;
+  reads(&seen, LINK, (b"<g>\n", &[LINK, "l"]))?;
+  reads(&seen, "l", (b"<g>\n", &[LINK, "l"]))?;
+  absent(&seen, FILE)
+}
+
+/// Sibling cases for [`restated_relinked_head_hardlink_with_same_inode_follower_resubmits_cleanly`]:
+/// Do (1) rebase the unlink-based proptest witness `(93, [(37, 1, 4), (50, 8, 0), (162, 21, 0),
+/// (22, 69, 0), (22, 9, 0), (7, 32, 55)])`, (2) rebase direct `Unlink(LINK); Link(LINK, TARGET);
+/// Link("l", LINK)` both alone and followed by `Unlink(LINK)`, and (3) compose and submit a no-op
+/// self-rename `Rename(FILE, FILE)` followed by `Link("l", FILE)`. Expect every case to compose
+/// without dangling `NodeOrigin::Made` references and accept with exact inode equivalence.
+#[test]
+fn restated_relinked_head_hardlink_siblings_resubmit_cleanly() -> Result<(), String> {
+  let raws: [Raw; 6] = [
+    (37, 1, 4),
+    (50, 8, 0),
+    (162, 21, 0),
+    (22, 69, 0),
+    (22, 9, 0),
+    (7, 32, 55),
+  ];
+  let head = Head::of(93);
+  let draft = Draft::of(head, &raws)?;
+  let seen = agreed_over(head, &draft.steps)?;
+  reads(&seen, LINK, (b"<g>\n", &[LINK, "m"]))?;
+  reads(&seen, "m", (b"<g>\n", &[LINK, "m"]))?;
+  absent(&seen, TARGET)?;
+
+  let direct = agreed(&[unlink(LINK), link(LINK, TARGET), link("l", LINK)])?;
+  reads(&direct, "l", (b"<g>\n", &[TARGET, LINK, "l"]))?;
+  let direct_unlinked = agreed(&[
+    unlink(LINK),
+    link(LINK, TARGET),
+    link("l", LINK),
+    unlink(LINK),
+  ])?;
+  reads(&direct_unlinked, "l", (b"<g>\n", &[TARGET, "l"]))?;
+  absent(&direct_unlinked, LINK)?;
+
+  let (mut green, _) = fixture(Head::Plain)?;
+  let noop_journal = [
+    VolumeOp::Rename {
+      from: FILE.to_owned(),
+      to: FILE.to_owned(),
+    },
+    VolumeOp::Link {
+      path: "l".to_owned(),
+      target: FILE.to_owned(),
+    },
+  ];
+  let inc = compose(&green, (1, WORK), &noop_journal, &BTreeMap::new())?
+    .map_err(|refused| format!("self-rename + link refused: {refused:?}"))?;
+  match green.submit(&inc) {
+    Outcome::Accepted { .. } => reads(&seen_in(&green), "l", (b"<f>\n", &[FILE, "l"])),
+    other => Err(format!("self-rename + link answered {other:?}")),
+  }
+}

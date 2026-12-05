@@ -48,6 +48,9 @@ use super::{
 use crate::index::{Action, ChangedPath, Revision};
 use crate::mergeinfo::Mergeinfo;
 use crate::ra_svn::{ItemError, Value, write};
+
+/// One revision's `(name, value)` property pairs borrowed from the repository.
+type BorrowedRevprops<'value> = Vec<(&'value [u8], &'value [u8])>;
 use merged::{
   MergeinfoChanges, PathListRange, combine, outside_history, reduce_search, store_search,
 };
@@ -285,6 +288,16 @@ struct Sending {
   subtractive: bool,
   /// Whether it is a merged revision.
   handling: bool,
+}
+
+/// Read-only inspection of a revision's changed paths before opening wire/XML framing.
+struct InspectedChanges<'reads> {
+  /// Whether any readable changed path lies outside the log's own history (`interesting_merge`).
+  outside: bool,
+  /// Effective revision visibility from readable/unreadable changed paths and copy sources.
+  access: RevisionAccess,
+  /// Readable changed paths paired with whether each path's copy source is readable.
+  visible: Vec<(&'reads ChangedPath, bool)>,
 }
 
 /// A frame of the log's walk.
@@ -656,23 +669,31 @@ impl LogStream {
   /// `send_log` and `fill_log_entry`: the revision's changed paths when asked (never revision 0's), its revision
   /// properties as asked, then its entry; a merged revision only when a changed path lies outside the log's own history
   /// (`interesting_merge`) and it was not sent before (`nested_merges`), its changed paths written either way. With
-  /// rules, `detect_changed`: a changed path the session may not read is left out, and a copy source it may not read
-  /// dropped from its change; then the revision properties shown are as many as the session may read of the revision.
-  fn send<R: Repository + ?Sized>(
+  /// rules, `inspect_changed`: a changed path the session may not read is left out, and a copy source it may not read
+  /// dropped from its change; then `entry_properties` resolves revision properties BEFORE writing any changed-path
+  /// header so missing revprop storage propagates `SVN_ERR_FS_CORRUPT` without corrupting `ra_svn` or DAV framing.
+  fn send<'reads, R: Repository + ?Sized>(
     &mut self,
-    reads: &mut Reads<'_, R>,
+    reads: &mut Reads<'reads, R>,
     revision: Revision,
     sending: Sending,
   ) -> Result<(), Stop> {
     let judged = sending.handling && !self.history.is_empty();
-    let (outside, access) =
+    let inspected =
       if revision > 0 && (self.request.changed_paths || judged || reads.authz.is_some()) {
-        self.detect_changed(reads, revision, judged)?
+        self.inspect_changed(reads, revision, judged)?
       } else {
-        (false, RevisionAccess::Full)
+        InspectedChanges {
+          outside: false,
+          access: RevisionAccess::Full,
+          visible: Vec::new(),
+        }
       };
-    let properties = self.entry_properties(reads, revision, access);
-    if judged && !outside {
+    let properties = self.entry_properties(reads, revision, inspected.access)?;
+    for (change, source_readable) in inspected.visible {
+      self.changed_path(reads, change, source_readable)?;
+    }
+    if judged && !inspected.outside {
       return Ok(());
     }
     if sending.handling
@@ -690,24 +711,33 @@ impl LogStream {
     Ok(())
   }
 
-  /// `detect_changed` with the receivers `send_log` gives it: each changed path the session may read written when
-  /// asked (its copy source too when the session may read that), and, when `judged`, whether one of them lies outside
-  /// the log's own history (`interesting_merge`). Answers that, and how much of the revision the session may read: all
-  /// of a revision that changed nothing.
-  fn detect_changed<R: Repository + ?Sized>(
-    &mut self,
-    reads: &mut Reads<'_, R>,
+  /// Inspects `revision`'s changed paths without emitting wire bytes yet: computes `(outside,
+  /// access)` and, when `self.request.changed_paths` is set, collects each readable changed path
+  /// with whether its copy source is readable so [`Self::send`] can verify revision properties
+  /// before opening the entry's wire/XML framing.
+  fn inspect_changed<'reads, R: Repository + ?Sized>(
+    &self,
+    reads: &Reads<'reads, R>,
     revision: Revision,
     judged: bool,
-  ) -> Result<(bool, RevisionAccess), Stop> {
+  ) -> Result<InspectedChanges<'reads>, Stop> {
     let changes = reads
       .index
       .changes(revision)
       .map_err(|refusal| Failure::of_index(&refusal))?;
     if changes.is_empty() {
-      return Ok((false, RevisionAccess::Full));
+      return Ok(InspectedChanges {
+        outside: false,
+        access: RevisionAccess::Full,
+        visible: Vec::new(),
+      });
     }
     let (mut found_readable, mut found_unreadable, mut outside) = (false, false, false);
+    let mut visible = if self.request.changed_paths {
+      Vec::with_capacity(changes.len())
+    } else {
+      Vec::new()
+    };
     for change in changes {
       if !reads.readable(&change.path) {
         found_unreadable = true;
@@ -720,14 +750,15 @@ impl LogStream {
         .is_none_or(|source| reads.readable(&source.path));
       found_unreadable |= !source_readable;
       if self.request.changed_paths {
-        self.changed_path(reads, change, source_readable)?;
+        visible.push((change, source_readable));
       }
       outside = outside || (judged && outside_history(&self.history, revision, &change.path));
     }
-    Ok((
+    Ok(InspectedChanges {
       outside,
-      RevisionAccess::of(found_readable, found_unreadable),
-    ))
+      access: RevisionAccess::of(found_readable, found_unreadable),
+      visible,
+    })
   }
 
   /// `handle_merged_revisions`' last entry, revision 0 marked `invalid-revnum`, closing an entry's children; nothing
@@ -810,26 +841,26 @@ impl LogStream {
     reads: &Reads<'value, R>,
     revision: Revision,
     access: RevisionAccess,
-  ) -> Option<Vec<(&'value [u8], &'value [u8])>> {
+  ) -> Result<Option<BorrowedRevprops<'value>>, Failure> {
     if access == RevisionAccess::Nothing {
-      return None;
+      return Ok(None);
     }
     let wanted = match &self.request.revprops {
       Revprops::All => None,
-      Revprops::Named(names) if names.is_empty() => return None,
+      Revprops::Named(names) if names.is_empty() => return Ok(None),
       Revprops::Named(names) => Some(names),
     };
     let all = reads
       .repository
       .revision_properties(revision)
-      .unwrap_or_default();
+      .ok_or_else(Failure::corrupt)?;
     let Some(names) = wanted else {
-      return Some(
+      return Ok(Some(
         all
           .into_iter()
           .filter(|(name, _)| access.shows(name))
           .collect(),
-      );
+      ));
     };
     let matched = access == RevisionAccess::Full
       && names.len() == all.len()
@@ -837,7 +868,7 @@ impl LogStream {
         .iter()
         .all(|name| all.iter().any(|(held, _)| *held == name.as_slice()));
     if matched {
-      return Some(all);
+      return Ok(Some(all));
     }
     let mut chosen: Vec<(&[u8], &[u8])> = Vec::new();
     for name in names.iter().filter(|name| access.shows(name)) {
@@ -847,7 +878,7 @@ impl LogStream {
         chosen.push((held, value));
       }
     }
-    Some(chosen)
+    Ok(Some(chosen))
   }
 
   /// `revision_receiver`, or a `log-report`'s writer's `log_revision_receiver`: the entry written, then one more entry

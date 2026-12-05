@@ -11,14 +11,18 @@
 //! (`Index::children`), a property list decoded in place, a text from an offset to its end. And the owner's instant,
 //! its clock's wall time, at which a lock's expiry is judged (`lock.c` `lock_expired`).
 //!
-//! **Read rules.** A repository's record names no Subversion authorization file yet, so no rule narrows a principal's
-//! reads below what the repository's policy lets it read (`crate::vcs_policy::reaches`, asked before anything is lent),
-//! as `svnserve` and `mod_authz_svn` read every path of a repository whose configuration names no `authz-db` (GAPS).
+//! **Read rules.** Each principal's per-path `SvnPolicy` read rules (`crate::vcs_policy::svn_read_rules_for`) are
+//! compiled into [`slates_svn::authz::PrincipalRules`] and lent via [`Lent::rules`] for HTTP WebDAV (`ServedRecords`)
+//! and via `Connection::set_read_rules` for `svn://` (`crate::vcs_svn`) and `svn+ssh://` (`TunnelRecords::read_rules`),
+//! failing closed to `PrincipalRules::deny_all` when no repository record is held or its policy cannot be compiled.
+//! Authorized non-owner writes verify live policy on the owner shard ([`authorize_record_landing`],
+//! [`authorize_work_landing`]) before passing the repository's owner principal to A-635's owner-checked log append
+//! (`repository::svn_commit`).
 //!
 //! **The tunnel's lender** ([`TunnelRecords`], `svnserve -t` over the daemon's SSH site, A-688): the same records lent
 //! as the tunnel's sources, opened with the UUID as the realm and `EXTERNAL` alone (the SSH key proved the principal,
 //! whose reach the tunnel judged before opening), the session writing where it reaches, and its accepted work landed
-//! through the owner's commit step (`repository::svn_commit::land_work`, A-698).
+//! through the owner's commit step (`repository::svn_commit::land_work_authorized`, A-698).
 //!
 //! **Not lent.** A repository whose records this shard does not hold: one of another tool, one on another shard, or
 //! one whose creation's record has not been replayed. The site answers it `503`.
@@ -63,10 +67,10 @@ impl SvnStores for ServedRecords {
   fn lend_held<T>(
     &mut self,
     hold: &SvnHold,
-    _principal: &Principal,
+    principal: &Principal,
     step: impl FnOnce(&Lent<'_, SvnView<'_>>) -> T,
   ) -> Option<T> {
-    crate::state::with_state(|state| lend_held_in(state, hold, step)).flatten()
+    crate::state::with_state(|state| lend_held_for_in(state, hold, Some(principal), step)).flatten()
   }
 
   fn holds(&self, id: RepositoryId) -> bool {
@@ -76,21 +80,40 @@ impl SvnStores for ServedRecords {
   fn lend<T>(
     &mut self,
     id: RepositoryId,
-    _principal: &Principal,
+    principal: &Principal,
     step: impl FnOnce(&Lent<'_, SvnView<'_>>) -> T,
   ) -> Option<T> {
-    crate::state::with_state(|state| lend_in(state, id, step)).flatten()
+    crate::state::with_state(|state| lend_for_in(state, id, Some(principal), step)).flatten()
   }
 
   fn begin_commit(
     &mut self,
     id: RepositoryId,
     principal: &Principal,
+    activity: Option<&str>,
     setup_of: impl FnOnce(String, AprTime) -> Setup,
   ) -> Option<Result<(String, Option<Due>), HttpAnswer>> {
     crate::state::with_state(|state| {
       let now = AprTime::from_wall_ns(state.clock.wall_ns());
+      let now_ns = state.clock.monotonic_ns();
+      let key = principal.key();
       let youngest = state.vcs_stores.subversion_records(id)?.index().youngest();
+      if let Some(activity) = activity {
+        state
+          .vcs_stores
+          .release_idle_dav_commits(now_ns, crate::vcs_http::idle_bound_ns());
+        if state
+          .vcs_stores
+          .dav_commit_of_activity(id, &key, activity)
+          .is_some()
+        {
+          return Some(Err(HttpAnswer {
+            status: slates_http::reply::Status::METHOD_NOT_ALLOWED.code,
+            headers: Vec::new(),
+            body: Vec::new(),
+          }));
+        }
+      }
       let name = state.vcs_stores.dav_transaction_name(youngest);
       // The commit's sink: in memory until the green's staged blocks take its texts (w-perf's wiring of A-716).
       let texts = Box::new(slates_svn::commit::drive::HeldTexts::new());
@@ -103,8 +126,10 @@ impl SvnStores for ServedRecords {
         };
         DavCommit::begin_hooked(setup, &world, texts)
       })?;
-      Some(begun.map(|(commit, due)| {
-        let key = principal.key();
+      Some(begun.map(|(mut commit, due)| {
+        if let Some(activity) = activity {
+          commit.set_activity(activity);
+        }
         let now_ns = state.clock.monotonic_ns();
         state
           .vcs_stores
@@ -122,6 +147,10 @@ impl SvnStores for ServedRecords {
     activity: &str,
   ) -> Option<String> {
     crate::state::with_state(|state| {
+      let now_ns = state.clock.monotonic_ns();
+      state
+        .vcs_stores
+        .release_idle_dav_commits(now_ns, crate::vcs_http::idle_bound_ns());
       state
         .vcs_stores
         .dav_commit_of_activity(id, &principal.key(), activity)
@@ -183,20 +212,40 @@ impl SvnStores for ServedRecords {
     work: Work,
     texts: &dyn slates_svn::commit::drive::TextSink,
   ) -> Option<Result<Committed, svn_commit::Uncommitted>> {
-    svn_commit::land_work((principal, id), work, texts).await
+    land_authorized_work(id, principal, work, texts).await
   }
+
   async fn lock_verb(
     &mut self,
     id: RepositoryId,
     principal: &Principal,
+    path: &str,
     judge: impl FnOnce(
       &Lent<'_, SvnView<'_>>,
       &mut dyn FnMut() -> [u8; UUID_BYTES],
     ) -> (Vec<LockEntry>, HttpAnswer),
   ) -> Option<Result<HttpAnswer, svn_commit::Uncommitted>> {
-    // The landing turn, held from the judgment to the entries' landing (C2): no other landing moves the lock table
-    // between them.
+    // The landing turn, held from the live policy check and judgment to the entries' landing (C2):
+    // no other landing moves the lock table between them, and write access revoked during
+    // `pre-lock`/`pre-unlock` returns `403` even when `entries.is_empty()` (`A-947` Round 19
+    // `R18-S5`). `Turn`'s `Drop` releases the turn on every early return (`A-947` Round 20
+    // `R19-N2`).
     let turn = svn_commit::landing::turn(id).await?;
+    let authz =
+      crate::state::with_state(|state| authorize_lock_path_in(state, id, principal, path))
+        .unwrap_or(LandAuthz::Denied);
+    match authz {
+      LandAuthz::Allowed(_) => {}
+      LandAuthz::Denied => {
+        return Some(Ok(slates_svn::dav::locking::error_answer(
+          slates_http::reply::Status::FORBIDDEN.code,
+          true,
+          crate::vcs_svn::NOT_AUTHORIZED,
+          "Authorization failed",
+        )));
+      }
+      LandAuthz::StoreMissing => return None,
+    }
     let judged = crate::state::with_state(|state| {
       let undrawn = std::cell::Cell::new(false);
       let mut draw = || {
@@ -206,7 +255,7 @@ impl SvnStores for ServedRecords {
         }
         token
       };
-      let judged = lend_in(state, id, |lent| judge(lent, &mut draw))?;
+      let judged = lend_for_in(state, id, Some(principal), |lent| judge(lent, &mut draw))?;
       if undrawn.get() {
         crate::fleet::count_refusal(TOKEN_UNDRAWN);
         return Some(Err(svn_commit::Uncommitted::NotHeld));
@@ -221,13 +270,24 @@ impl SvnStores for ServedRecords {
     if entries.is_empty() {
       return Some(Ok(answer));
     }
-    let landed = svn_commit::land_record_with(
+    match land_authorized_record(
       turn,
-      (principal, id),
+      id,
+      principal,
       slates_svn::commit::record::Record::Locks(entries),
     )
-    .await?;
-    Some(landed.map(|()| answer))
+    .await
+    {
+      RecordLanding::Landed => Some(Ok(answer)),
+      RecordLanding::Denied => Some(Ok(slates_svn::dav::locking::error_answer(
+        slates_http::reply::Status::FORBIDDEN.code,
+        true,
+        crate::vcs_svn::NOT_AUTHORIZED,
+        "Authorization failed",
+      ))),
+      RecordLanding::StoreMissing => None,
+      RecordLanding::Refused(refused) => Some(Err(refused)),
+    }
   }
 
   async fn change_revision_property(
@@ -236,14 +296,14 @@ impl SvnStores for ServedRecords {
     principal: &Principal,
     change: &slates_svn::serve::RevisionPropertyChange,
   ) -> Option<Result<(), Vec<(u32, String)>>> {
-    // The landing turn, held from the judgment to the record's landing (C2): no other change lands in between.
+    // The landing turn, held from the live post-hook authorization check and judgment to the
+    // record's landing (C2; `A-947` Round 20 `R19-W2`, `R19-N2`): no other change lands in
+    // between, revoked access refuses before comparing `old_value_p`, and `Turn`'s `Drop`
+    // releases the turn on every early return.
     let turn = svn_commit::landing::turn(id).await?;
-    let judged = crate::state::with_state(|state| {
-      lend_in(state, id, |lent| {
-        slates_svn::serve::changed_properties(lent.repository, change)
-      })
-    })
-    .flatten()?;
+    let judged =
+      crate::state::with_state(|state| judge_authorized_revprop_in(state, id, principal, change))
+        .flatten()?;
     let properties = match judged {
       Ok(properties) => properties,
       Err(chain) => return Some(Err(chain)),
@@ -252,8 +312,332 @@ impl SvnStores for ServedRecords {
       revision: change.revision,
       properties,
     };
-    let landed = svn_commit::land_record_with(turn, (principal, id), record).await?;
-    Some(landed.map_err(|refused| vec![refused.failure()]))
+    match land_authorized_record(turn, id, principal, record).await {
+      RecordLanding::Landed => Some(Ok(())),
+      RecordLanding::Denied => Some(Err(vec![(
+        crate::vcs_svn::NOT_AUTHORIZED,
+        "Authorization failed".to_owned(),
+      )])),
+      RecordLanding::StoreMissing => None,
+      RecordLanding::Refused(refused) => Some(Err(vec![refused.failure()])),
+    }
+  }
+}
+
+/// Outcome of authorizing a Subversion landing for `principal` against the live repository record
+/// before passing the repository's owner principal to A-635's owner-checked log append
+/// (`repository::svn_commit`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LandAuthz {
+  /// Authorized; carries the repository's owner principal for A-635's append gate.
+  Allowed(Principal),
+  /// Policy denied `principal` (or the repository record is missing or unreadable).
+  Denied,
+  /// The repository's Subversion records are not held on this shard.
+  StoreMissing,
+}
+
+/// Outcome of landing an authorized non-revision Subversion record (`Locks` or
+/// `RevisionProperties`) under a held landing turn.
+pub(crate) enum RecordLanding {
+  /// Landed on the node's changeset store and committed in the register.
+  Landed,
+  /// Live policy denied `principal` (`E170001` / HTTP `403`).
+  Denied,
+  /// The repository's records are not held on this shard.
+  StoreMissing,
+  /// The commit step refused the record.
+  Refused(svn_commit::Uncommitted),
+}
+
+/// Verifies per-path Subversion write permission for every live lock mutation in `entries`: every
+/// newly set lock requires `Submit` (`deleting = false`); every removal of an unexpired lock
+/// requires `Submit` (`deleting = false`), or `Delete` (`deleting = true`) ONLY when `changes`
+/// actually deletes or replaces that path or an ancestor directory (`A-947` Round 17 `R16-B1`,
+/// `R16-B2`). Expired locks pruned opportunistically (`locks.get_lock(path, now).is_none()`) are
+/// not live user unlocks.
+fn lock_entries_authorized(
+  record: &slates_db::catalog::RepositoryRecord,
+  locks: &slates_svn::lock::LockTable,
+  now: AprTime,
+  principal: &Principal,
+  changes: &[slates_svn::index::ChangedPath],
+  entries: &[LockEntry],
+) -> bool {
+  entries.iter().all(|entry| match entry {
+    LockEntry::Set(lock) => {
+      crate::vcs_policy::svn_path_write_allowed(record, principal, lock.path.as_bytes(), false)
+        .unwrap_or(false)
+    }
+    LockEntry::Removed { path, .. } => {
+      locks.get_lock(path, now).is_none()
+        || crate::vcs_policy::svn_path_write_allowed(record, principal, path.as_bytes(), false)
+          .unwrap_or(false)
+        || (slates_svn::commit::drive::path_deleted_or_replaced(path, changes)
+          && crate::vcs_policy::svn_path_write_allowed(record, principal, path.as_bytes(), true)
+            .unwrap_or(false))
+    }
+  })
+}
+
+/// Authorizes landing a non-revision Subversion `record` (`Locks` or `RevisionProperties`) for
+/// `principal` against the live repository record and Subversion records.
+fn authorize_record_for(
+  repo: &slates_db::catalog::RepositoryRecord,
+  records: &slates_svn::migration::Repository,
+  now: AprTime,
+  principal: &Principal,
+  record: &slates_svn::commit::record::Record,
+) -> LandAuthz {
+  if !matches!(
+    crate::vcs_policy::svn_access(repo, principal),
+    Ok(crate::vcs_policy::SvnAccess::Write)
+  ) {
+    return LandAuthz::Denied;
+  }
+  let permitted = match record {
+    slates_svn::commit::record::Record::Locks(entries) => {
+      lock_entries_authorized(repo, records.locks(), now, principal, &[], entries)
+    }
+    slates_svn::commit::record::Record::RevisionProperties { revision, .. } => {
+      let live_read_rules = crate::vcs_policy::svn_read_rules(repo, principal);
+      slates_svn::reads::revision_wholly_readable(
+        records.index(),
+        Some(&live_read_rules),
+        *revision,
+      )
+      .unwrap_or(false)
+    }
+    _ => *principal == repo.owner,
+  };
+  if permitted {
+    LandAuthz::Allowed(repo.owner.clone())
+  } else {
+    LandAuthz::Denied
+  }
+}
+
+/// Authorizes a live HTTP `LOCK` / `UNLOCK` target `path` against live shard policy before
+/// reading the lock table or returning early on empty lock entries (`A-947` Round 19 `R18-S5`).
+fn authorize_lock_path_in(
+  state: &mut ShardState,
+  id: RepositoryId,
+  principal: &Principal,
+  path: &str,
+) -> LandAuthz {
+  let Some(repo) = state.db.partition().repositories().repository(id).cloned() else {
+    return LandAuthz::Denied;
+  };
+  if !served(state, id) {
+    return LandAuthz::StoreMissing;
+  }
+  let repo_writable = matches!(
+    crate::vcs_policy::svn_access(&repo, principal),
+    Ok(crate::vcs_policy::SvnAccess::Write)
+  );
+  let path_writable =
+    crate::vcs_policy::svn_path_write_allowed(&repo, principal, path.as_bytes(), false)
+      .unwrap_or(false);
+  if repo_writable && path_writable {
+    LandAuthz::Allowed(repo.owner)
+  } else {
+    LandAuthz::Denied
+  }
+}
+
+/// Authorizes landing a non-revision Subversion `record` (`Locks` or `RevisionProperties`) for
+/// `principal` against the live repository record on `state`.
+pub(crate) fn authorize_record_in(
+  state: &mut ShardState,
+  id: RepositoryId,
+  principal: &Principal,
+  record: &slates_svn::commit::record::Record,
+) -> LandAuthz {
+  let Some(repo) = state.db.partition().repositories().repository(id).cloned() else {
+    return LandAuthz::Denied;
+  };
+  if !served(state, id) {
+    return LandAuthz::StoreMissing;
+  }
+  let now = AprTime::from_wall_ns(state.clock.wall_ns());
+  let Some(records) = state.vcs_stores.subversion_records(id) else {
+    return LandAuthz::StoreMissing;
+  };
+  authorize_record_for(&repo, records, now, principal, record)
+}
+
+/// Authorizes landing a non-revision Subversion `record` for `principal` on the owner shard.
+pub(crate) fn authorize_record_landing(
+  id: RepositoryId,
+  principal: &Principal,
+  record: &slates_svn::commit::record::Record,
+) -> LandAuthz {
+  crate::state::with_state(|state| authorize_record_in(state, id, principal, record))
+    .unwrap_or(LandAuthz::Denied)
+}
+
+/// Authorizes landing Subversion `changes` and `lock_entries` for `principal` against the live
+/// repository record, live lock table, and live `HEAD` on `state`, returning the repository's owner
+/// principal for A-635's owner-checked log append when permitted (A-947 Round 11 + Round 15
+/// `R14-B4`: evaluated synchronously under the landing turn with zero `.await` points before
+/// append, ensuring active locks on unauthorized paths are never released).
+pub(crate) fn authorize_commit_in(
+  state: &mut ShardState,
+  id: RepositoryId,
+  principal: &Principal,
+  changes: &[slates_svn::index::ChangedPath],
+  lock_entries: &[LockEntry],
+) -> LandAuthz {
+  let Some(repo) = state.db.partition().repositories().repository(id).cloned() else {
+    return LandAuthz::Denied;
+  };
+  if !matches!(
+    crate::vcs_policy::svn_access(&repo, principal),
+    Ok(crate::vcs_policy::SvnAccess::Write)
+  ) {
+    return LandAuthz::Denied;
+  }
+  let admitted = lend_in(state, id, |lent| {
+    if !lock_entries_authorized(
+      &repo,
+      lent.locks,
+      lent.now,
+      principal,
+      changes,
+      lock_entries,
+    ) {
+      return false;
+    }
+    let head = lent.index.youngest();
+    crate::vcs_policy::admit_svn_changes(
+      &repo.owner,
+      &repo.policy,
+      principal,
+      (lent.index, head),
+      changes,
+    )
+    .is_ok()
+  });
+  match admitted {
+    None => LandAuthz::StoreMissing,
+    Some(true) => LandAuthz::Allowed(repo.owner),
+    Some(false) => LandAuthz::Denied,
+  }
+}
+
+/// Authorizes landing a Subversion commit `work` (changed paths and lock entries) for `principal`
+/// against the live repository record, live lock table, and live `HEAD` on `state`, returning the
+/// repository's owner principal for A-635's owner-checked log append when permitted.
+pub(crate) fn authorize_work_in(
+  state: &mut ShardState,
+  id: RepositoryId,
+  principal: &Principal,
+  work: &Work,
+) -> LandAuthz {
+  authorize_commit_in(
+    state,
+    id,
+    principal,
+    &work.record.changes,
+    &work.lock_entries,
+  )
+}
+
+/// Authorizes landing a Subversion commit `work` for `principal` on the owner shard.
+pub(crate) fn authorize_work_landing(
+  id: RepositoryId,
+  principal: &Principal,
+  work: &Work,
+) -> LandAuthz {
+  crate::state::with_state(|state| authorize_work_in(state, id, principal, work))
+    .unwrap_or(LandAuthz::Denied)
+}
+
+/// Outcome of authorizing and computing the updated revision property map under a landing turn.
+type JudgedRevProps = Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, Vec<(u32, String)>>;
+
+/// Verifies live repository write access and whole-revision readability under the held landing
+/// turn BEFORE judging `change` against stored revprops, preventing post-hook revocation equality
+/// oracles on `old_value_p` (`A-947` Round 20 `R19-W2`).
+fn judge_authorized_revprop_in(
+  state: &mut ShardState,
+  id: RepositoryId,
+  principal: &Principal,
+  change: &slates_svn::serve::RevisionPropertyChange,
+) -> Option<JudgedRevProps> {
+  let Some(repo) = state.db.partition().repositories().repository(id).cloned() else {
+    return Some(Err(vec![(
+      crate::vcs_svn::NOT_AUTHORIZED,
+      "Authorization failed".to_owned(),
+    )]));
+  };
+  if !served(state, id) {
+    return None;
+  }
+  if !matches!(
+    crate::vcs_policy::svn_access(&repo, principal),
+    Ok(crate::vcs_policy::SvnAccess::Write)
+  ) {
+    return Some(Err(vec![(
+      crate::vcs_svn::NOT_AUTHORIZED,
+      "Authorization failed".to_owned(),
+    )]));
+  }
+  let read_rules = crate::vcs_policy::svn_read_rules(&repo, principal);
+  lend_for_in(
+    state,
+    id,
+    Some(principal),
+    |lent| match slates_svn::reads::revision_wholly_readable(
+      lent.index,
+      Some(&read_rules),
+      change.revision,
+    ) {
+      Ok(true) => slates_svn::serve::changed_properties(lent.index, lent.repository, change),
+      Ok(false) => Err(vec![(
+        crate::vcs_svn::AUTHZ_UNREADABLE,
+        format!(
+          "Write denied:  not authorized to read all of revision {}",
+          change.revision
+        ),
+      )]),
+      Err(failure) => Err(vec![failure]),
+    },
+  )
+}
+
+/// Authorizes `work` for `principal` against the live repository record and live `HEAD`
+/// (re-verified synchronously under the landing turn right before A-635's owner-checked log append)
+/// while attributing intake usage to `principal`.
+async fn land_authorized_work(
+  id: RepositoryId,
+  principal: &Principal,
+  work: Work,
+  texts: &dyn slates_svn::commit::drive::TextSink,
+) -> Option<Result<Committed, svn_commit::Uncommitted>> {
+  svn_commit::land_work_authorized((principal, id), work, texts).await
+}
+
+/// Authorizes `record` for `principal` against the live repository record and lands it under
+/// `turn` (re-verified synchronously inside the landing turn right before A-635's owner-checked
+/// log append). `turn`'s `Drop` releases it on denial or missing store (`A-947` Round 20
+/// `R19-N2`).
+pub(crate) async fn land_authorized_record(
+  turn: svn_commit::landing::Turn,
+  id: RepositoryId,
+  principal: &Principal,
+  record: slates_svn::commit::record::Record,
+) -> RecordLanding {
+  match authorize_record_landing(id, principal, &record) {
+    LandAuthz::Allowed(_) => {}
+    LandAuthz::Denied => return RecordLanding::Denied,
+    LandAuthz::StoreMissing => return RecordLanding::StoreMissing,
+  }
+  match svn_commit::land_record_authorized(turn, (principal, id), record).await {
+    None => RecordLanding::StoreMissing,
+    Some(Ok(())) => RecordLanding::Landed,
+    Some(Err(svn_commit::Uncommitted::Forbidden)) => RecordLanding::Denied,
+    Some(Err(refused)) => RecordLanding::Refused(refused),
   }
 }
 
@@ -271,11 +655,30 @@ pub(crate) fn lend_in<T>(
   id: RepositoryId,
   step: impl FnOnce(&Lent<'_, SvnView<'_>>) -> T,
 ) -> Option<T> {
+  lend_for_in(state, id, None, step)
+}
+
+/// Runs `step` over repository `id`'s records in `state` for `principal` (populating compiled
+/// per-path [`slates_svn::authz::PrincipalRules`] when `Some`, failing closed to `deny_all` if the
+/// repository record is missing or damaged); none when `state` holds none or an import is under way.
+pub(crate) fn lend_for_in<T>(
+  state: &mut ShardState,
+  id: RepositoryId,
+  principal: Option<&Principal>,
+  step: impl FnOnce(&Lent<'_, SvnView<'_>>) -> T,
+) -> Option<T> {
   if !served(state, id) {
     return None;
   }
   let now = AprTime::from_wall_ns(state.clock.wall_ns());
-  with_view(state, (id, None), |view| lent_of(view, now, step)).flatten()
+  let rules = principal.map(|principal| {
+    let record = state.db.partition().repositories().repository(id);
+    crate::vcs_policy::svn_read_rules_for(record, principal)
+  });
+  with_view(state, (id, None), |view| {
+    lent_of(view, now, rules.as_ref(), step)
+  })
+  .flatten()
 }
 
 /// Runs `step` over the view a session reads of repository `id`'s records (its own, or the generation `held` a fetch
@@ -509,18 +912,34 @@ pub(crate) fn lend_held_in<T>(
   hold: &SvnHold,
   step: impl FnOnce(&Lent<'_, SvnView<'_>>) -> T,
 ) -> Option<T> {
+  lend_held_for_in(state, hold, None, step)
+}
+
+/// Runs `step` over the records `hold` holds for `principal` (populating per-path read rules when
+/// `Some`); none when they are gone.
+pub(crate) fn lend_held_for_in<T>(
+  state: &mut ShardState,
+  hold: &SvnHold,
+  principal: Option<&Principal>,
+  step: impl FnOnce(&Lent<'_, SvnView<'_>>) -> T,
+) -> Option<T> {
   let now = AprTime::from_wall_ns(state.clock.wall_ns());
   let generation = hold.generation?;
+  let rules = principal.map(|principal| {
+    let record = state.db.partition().repositories().repository(hold.id);
+    crate::vcs_policy::svn_read_rules_for(record, principal)
+  });
   with_view(state, (hold.id, Some(generation)), |view| {
-    lent_of(view, now, step)
+    lent_of(view, now, rules.as_ref(), step)
   })
   .flatten()
 }
 
-/// Runs `step` over `view` lent at `now`.
+/// Runs `step` over `view` lent at `now` with compiled per-path read `rules`.
 fn lent_of<T>(
   view: &SvnView<'_>,
   now: AprTime,
+  rules: Option<&slates_svn::authz::PrincipalRules>,
   step: impl FnOnce(&Lent<'_, SvnView<'_>>) -> T,
 ) -> Option<T> {
   let records = view.records;
@@ -532,7 +951,7 @@ fn lent_of<T>(
     repository: view,
     uuid,
     locks: records.locks(),
-    rules: None,
+    rules,
     now,
   }))
 }
@@ -541,6 +960,52 @@ fn lent_of<T>(
 /// this shard's map holds.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TunnelRecords;
+
+/// Derives `svn+ssh://` session access (`Write`/`Read`/`None`) for `principal` on `record` using
+/// the same policy check as `svn://` (`crate::vcs_svn::access_for_record`), failing closed to
+/// `Access::None` when no repository record is held.
+pub(crate) fn tunnel_access(
+  record: Option<&slates_db::catalog::RepositoryRecord>,
+  principal: &Principal,
+) -> slates_svn::authz::Access {
+  record.map_or(slates_svn::authz::Access::None, |record| {
+    crate::vcs_svn::access_for_record(record, principal)
+  })
+}
+
+impl TunnelRecords {
+  /// Lends repository `id`'s tunnel sources with session access computed by `access_of`.
+  fn lend_with_access<T>(
+    id: RepositoryId,
+    texts: &dyn slates_svn::commit::drive::TextSink,
+    access_of: impl FnOnce(Option<&slates_db::catalog::RepositoryRecord>) -> slates_svn::authz::Access,
+    step: impl FnOnce(&Sources<'_, SvnView<'_>>) -> T,
+  ) -> Option<T> {
+    crate::state::with_state(|state| {
+      let (name, authenticated) = {
+        let record = state.db.partition().repositories().repository(id);
+        let name = record.map(|record| record.name.clone()).unwrap_or_default();
+        (name, access_of(record))
+      };
+      lend_in(state, id, |lent| {
+        step(&Sources {
+          index: lent.index,
+          repository: lent.repository,
+          locks: lent.locks,
+          now: lent.now,
+          policy: Policy {
+            anonymous: slates_svn::authz::Access::None,
+            authenticated,
+            authz: None,
+            filesystem: &name,
+          },
+          texts,
+        })
+      })
+    })
+    .flatten()
+  }
+}
 
 /// Whether a repository keeps mergeinfo, which `repos-info` announces: every one does, as an FSFS repository of a
 /// format that records mergeinfo announces it (`svn_repos_has_capability`).
@@ -555,6 +1020,10 @@ impl crate::vcs_ssh::svn::SvnStores for TunnelRecords {
 
   fn holds(&self, id: RepositoryId) -> bool {
     crate::state::with_state(|state| served(state, id)).unwrap_or(false)
+  }
+
+  fn unrecovered(&self, id: RepositoryId) -> bool {
+    crate::state::with_state(|state| state.vcs_stores.unrecovered(id).is_some()).unwrap_or(false)
   }
 
   fn opening<T>(&mut self, id: RepositoryId, step: impl FnOnce(&Opening<'_>) -> T) -> Option<T> {
@@ -579,31 +1048,45 @@ impl crate::vcs_ssh::svn::SvnStores for TunnelRecords {
     texts: &dyn slates_svn::commit::drive::TextSink,
     step: impl FnOnce(&Sources<'_, SvnView<'_>>) -> T,
   ) -> Option<T> {
-    crate::state::with_state(|state| {
-      let name = state
-        .db
-        .partition()
-        .repositories()
-        .repository(id)
-        .map(|record| record.name.clone())
-        .unwrap_or_default();
-      lend_in(state, id, |lent| {
-        step(&Sources {
-          index: lent.index,
-          repository: lent.repository,
-          locks: lent.locks,
-          now: lent.now,
-          policy: Policy {
-            anonymous: slates_svn::authz::Access::None,
-            authenticated: slates_svn::authz::Access::Write,
-            authz: None,
-            filesystem: &name,
-          },
-          texts,
-        })
+    Self::lend_with_access(id, texts, |_| slates_svn::authz::Access::None, step)
+  }
+
+  fn lend_for<T>(
+    &mut self,
+    id: RepositoryId,
+    principal: &Principal,
+    texts: &dyn slates_svn::commit::drive::TextSink,
+    step: impl FnOnce(&Sources<'_, SvnView<'_>>) -> T,
+  ) -> Option<T> {
+    Self::lend_with_access(id, texts, |record| tunnel_access(record, principal), step)
+  }
+
+  fn read_rules(
+    &self,
+    id: RepositoryId,
+    principal: &Principal,
+  ) -> Option<slates_svn::authz::PrincipalRules> {
+    Some(
+      crate::state::with_state(|state| {
+        let record = state.db.partition().repositories().repository(id);
+        crate::vcs_policy::svn_read_rules_for(record, principal)
       })
-    })
-    .flatten()
+      .unwrap_or_else(slates_svn::authz::PrincipalRules::deny_all),
+    )
+  }
+
+  fn commit_rules(
+    &self,
+    id: RepositoryId,
+    principal: &Principal,
+  ) -> Option<slates_svn::commit::drive::CommitRules> {
+    Some(
+      crate::state::with_state(|state| {
+        let record = state.db.partition().repositories().repository(id);
+        crate::vcs_policy::svn_commit_rules_for(record, principal)
+      })
+      .unwrap_or_else(slates_svn::commit::drive::CommitRules::deny_all),
+    )
   }
 
   async fn commit(
@@ -613,7 +1096,7 @@ impl crate::vcs_ssh::svn::SvnStores for TunnelRecords {
     work: Work,
     texts: &dyn slates_svn::commit::drive::TextSink,
   ) -> Option<Result<Committed, svn_commit::Uncommitted>> {
-    svn_commit::land_work((principal, id), work, texts).await
+    land_authorized_work(id, principal, work, texts).await
   }
 
   type Turn = svn_commit::landing::Turn;
@@ -641,6 +1124,243 @@ impl crate::vcs_ssh::svn::SvnStores for TunnelRecords {
     principal: &Principal,
     record: slates_svn::commit::record::Record,
   ) -> Option<Result<(), svn_commit::Uncommitted>> {
-    svn_commit::land_record_with(turn, (principal, id), record).await
+    match land_authorized_record(turn, id, principal, record).await {
+      RecordLanding::Landed => Some(Ok(())),
+      RecordLanding::Denied => Some(Err(svn_commit::Uncommitted::Forbidden)),
+      RecordLanding::StoreMissing => None,
+      RecordLanding::Refused(refused) => Some(Err(refused)),
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::BTreeMap;
+
+  use slates_db::catalog::{
+    ObjectFormat, PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho, Principal,
+    RepositoryId, RepositoryPolicy, RepositoryRecord, VcsTool,
+  };
+  use slates_svn::commit::record::Record;
+  use slates_svn::commit::revision::Revision as RevisionToCommit;
+  use slates_svn::dump::Uuid;
+  use slates_svn::index::{Action, ChangedPath, CopySource, NodeKind, RevisionRecord, Text};
+  use slates_svn::lock::AprTime;
+  use slates_svn::migration::{Repository as SvnRecords, Room};
+
+  use super::{LandAuthz, authorize_record_for};
+  use crate::repository::svn_commit::Uncommitted;
+
+  /// Shape: scratch room for small pure-RAM Subversion test repositories.
+  const TEST_ROOM: Room = Room {
+    entries: 1 << 12,
+    bytes: 1 << 16,
+  };
+  /// Shape: test repository owner uid.
+  const OWNER_UID: u32 = 1000;
+  /// Shape: test non-owner principal uid.
+  const STRANGER_UID: u32 = 2000;
+
+  fn svn_rule(pattern: &str, right: PolicyRight, effect: PolicyEffect) -> PolicyRule {
+    PolicyRule {
+      names: PolicyNames::Paths,
+      pattern: pattern.to_owned(),
+      right,
+      effect,
+      who: PolicyWho::Anyone,
+    }
+  }
+
+  fn add_change(
+    path: &str,
+    kind: NodeKind,
+    bytes: Option<&[u8]>,
+    copy_from: Option<CopySource>,
+  ) -> ChangedPath {
+    ChangedPath {
+      path: path.to_owned(),
+      action: Action::Add,
+      kind,
+      copy_from,
+      text: bytes.map(|body| Text {
+        identity: *blake3::hash(body).as_bytes(),
+        md5: [0; 16],
+        sha1: [0; 20],
+        size: u64::try_from(body.len()).expect("test body fits u64"),
+      }),
+      properties: None,
+      mergeinfo_modified: false,
+    }
+  }
+
+  fn seeded_records() -> SvnRecords {
+    let uuid = Uuid::parse(b"00000000-0000-4000-8000-00000000a947").expect("test uuid");
+    let mut records =
+      SvnRecords::new(uuid, b"2026-12-02T00:00:00.000000Z", TEST_ROOM).expect("init svn records");
+    let secret = b"top-secret\n";
+    let public = b"public-ok\n";
+    let mut r1 = RevisionToCommit {
+      head: 0,
+      record: RevisionRecord {
+        transaction: "0-1".to_owned(),
+        changes: vec![
+          add_change("/secret", NodeKind::Directory, None, None),
+          add_change("/secret/file.txt", NodeKind::File, Some(secret), None),
+        ],
+      },
+      properties: BTreeMap::from([(b"svn:log".to_vec(), b"r1 secret".to_vec())]),
+      contents: BTreeMap::from([(*blake3::hash(secret).as_bytes(), secret.to_vec())]),
+      stored: BTreeMap::new(),
+      lock_entries: Vec::new(),
+    };
+    let _ = records.take_texts(&mut r1);
+    assert_eq!(records.commit(r1), Ok(1));
+
+    let mut r2 = RevisionToCommit {
+      head: 1,
+      record: RevisionRecord {
+        transaction: "1-2".to_owned(),
+        changes: vec![
+          add_change("/public", NodeKind::Directory, None, None),
+          add_change("/public/ok.txt", NodeKind::File, Some(public), None),
+        ],
+      },
+      properties: BTreeMap::from([(b"svn:log".to_vec(), b"r2 public".to_vec())]),
+      contents: BTreeMap::from([(*blake3::hash(public).as_bytes(), public.to_vec())]),
+      stored: BTreeMap::new(),
+      lock_entries: Vec::new(),
+    };
+    let _ = records.take_texts(&mut r2);
+    assert_eq!(records.commit(r2), Ok(2));
+
+    let mut r3 = RevisionToCommit {
+      head: 2,
+      record: RevisionRecord {
+        transaction: "2-3".to_owned(),
+        changes: vec![add_change(
+          "/public/copied.txt",
+          NodeKind::File,
+          Some(secret),
+          Some(CopySource {
+            path: "/secret/file.txt".to_owned(),
+            revision: 1,
+          }),
+        )],
+      },
+      properties: BTreeMap::from([(b"svn:log".to_vec(), b"r3 copy from secret".to_vec())]),
+      contents: BTreeMap::new(),
+      stored: BTreeMap::new(),
+      lock_entries: Vec::new(),
+    };
+    let _ = records.take_texts(&mut r3);
+    assert_eq!(records.commit(r3), Ok(3));
+    records
+  }
+
+  fn principal(uid: u32) -> Principal {
+    Principal::Uid {
+      host: slates_db::HostId(1),
+      uid,
+    }
+  }
+
+  fn repo_with_rules(rules: Vec<PolicyRule>) -> RepositoryRecord {
+    RepositoryRecord {
+      id: RepositoryId { bytes: [1; 16] },
+      name: "team".to_owned(),
+      tool: VcsTool::Subversion,
+      format: ObjectFormat::Revisions,
+      default_branch: Some("trunk".to_owned()),
+      owner: principal(OWNER_UID),
+      policy: RepositoryPolicy {
+        rules,
+        ..RepositoryPolicy::default()
+      },
+      index_bits: 0,
+    }
+  }
+
+  fn revprop_record(revision: u64) -> Record {
+    Record::RevisionProperties {
+      revision,
+      properties: BTreeMap::from([(b"svn:log".to_vec(), b"edited".to_vec())]),
+    }
+  }
+
+  /// Round-10 Item 4 (live `revision_wholly_readable` re-verification on `Record::RevisionProperties`):
+  /// Do authorize a revprop change while `principal` has full `Read + Submit /`, then narrow read
+  /// rules mid-hook with `Deny Read /secret` while retaining `SvnAccess::Write` via `/public`.
+  /// Expect: `svn_access` remains `Write`, revprop landings for r1 (touches `/secret`) and r3
+  /// (copies from `/secret/file.txt@1`) return `LandAuthz::Denied` (which maps to
+  /// `Uncommitted::Forbidden` -> `E170001`), while r2 (touches only `/public`) stays `Allowed`.
+  #[test]
+  fn round10_item4_mid_hook_read_narrowing_refuses_revprop_landing() {
+    let records = seeded_records();
+    let stranger = principal(STRANGER_UID);
+    let owner = principal(OWNER_UID);
+    let initial_rules = vec![
+      svn_rule("/", PolicyRight::Read, PolicyEffect::Allow),
+      svn_rule("/", PolicyRight::Submit, PolicyEffect::Allow),
+    ];
+    let repo_before = repo_with_rules(initial_rules.clone());
+    assert_eq!(
+      authorize_record_for(
+        &repo_before,
+        &records,
+        AprTime(0),
+        &stranger,
+        &revprop_record(1)
+      ),
+      LandAuthz::Allowed(owner.clone())
+    );
+
+    let mut narrowed_rules = initial_rules;
+    narrowed_rules.push(svn_rule("/secret", PolicyRight::Read, PolicyEffect::Deny));
+    let repo_after = repo_with_rules(narrowed_rules);
+    assert_eq!(
+      crate::vcs_policy::svn_access(&repo_after, &stranger),
+      Ok(crate::vcs_policy::SvnAccess::Write),
+      "principal retains repository-wide Write via /public"
+    );
+    assert_eq!(
+      authorize_record_for(
+        &repo_after,
+        &records,
+        AprTime(0),
+        &stranger,
+        &revprop_record(1)
+      ),
+      LandAuthz::Denied,
+      "r1 touches /secret so revprop landing must be denied"
+    );
+    assert_eq!(
+      authorize_record_for(
+        &repo_after,
+        &records,
+        AprTime(0),
+        &stranger,
+        &revprop_record(3)
+      ),
+      LandAuthz::Denied,
+      "r3 copies from /secret so revprop landing must be denied"
+    );
+    assert_eq!(
+      authorize_record_for(
+        &repo_after,
+        &records,
+        AprTime(0),
+        &stranger,
+        &revprop_record(2)
+      ),
+      LandAuthz::Allowed(owner),
+      "r2 touches only /public so revprop landing stays allowed"
+    );
+    assert_eq!(
+      Uncommitted::Forbidden.failure(),
+      (
+        crate::vcs_svn::NOT_AUTHORIZED,
+        "Authorization failed".to_owned()
+      )
+    );
   }
 }

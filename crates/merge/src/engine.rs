@@ -2364,6 +2364,12 @@ thread_local! {
   /// The paths this thread's folds visited ([`Green::fold_history_before`]): the changes since each fold's last floor,
   /// never the green, which `fold_tests` counts.
   pub(crate) static FOLD_PATHS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  /// Count of `in_replay_order` calls that hit the non-`Base`-hardlink cycle fallback (`A-947`
+  /// Round 24 `R23-P1`–`R23-P3`): asserted zero by `assert_posix_rebase_oracle`.
+  pub(crate) static REPLAY_CYCLE_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+  /// Count of full dependency graph builds executed inside `break_rename_cycles` (`A-947` Round 27
+  /// `R26-M2`): asserted O(1) waves (`<= 2` builds) for disjoint rename swap pairs.
+  pub(crate) static BREAK_CYCLE_GRAPH_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A fold of a green's histories below a floor being taken a unit at a time ([`Green::fold_begin`], A-920 11a).
@@ -2694,6 +2700,82 @@ fn present_at(history: &[(u64, bool)], version: u64) -> bool {
     .get(..history.partition_point(|(recorded, _)| *recorded <= version))
     .and_then(<[_]>::last)
     .is_some_and(|(_, present)| *present)
+}
+
+/// Appends `(version, value)` to a per-version history, updating the last entry in place if an
+/// earlier step in the same version (such as dropping replaced metadata) already recorded one.
+fn push_versioned<T>(history: &mut Vec<(u64, T)>, version: u64, value: T) {
+  if let Some((last_version, last_value)) = history.last_mut()
+    && *last_version == version
+  {
+    *last_value = value;
+  } else {
+    history.push((version, value));
+  }
+}
+
+/// The node kind removed or created by an [`Effect`], used to detect any same-increment kind
+/// replacement whose old mode and attributes must be dropped before new metadata applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectKind {
+  Content,
+  Directory,
+  Symlink,
+  Hardlink,
+  Special,
+}
+
+impl EffectKind {
+  /// Shape: five distinct node-kind bits packed into a `u8`.
+  const fn mask(self) -> u8 {
+    match self {
+      Self::Content => 1 << 0,
+      Self::Directory => 1 << 1,
+      Self::Symlink => 1 << 2,
+      Self::Hardlink => 1 << 3,
+      Self::Special => 1 << 4,
+    }
+  }
+}
+
+/// The node kind removed by `effect`, if it removes a node.
+fn removed_kind(effect: &Effect) -> Option<EffectKind> {
+  match effect {
+    Effect::RemoveContent(_) => Some(EffectKind::Content),
+    Effect::RemoveDir(_) => Some(EffectKind::Directory),
+    Effect::RemoveSymlink(_) => Some(EffectKind::Symlink),
+    Effect::RemoveHardlink(_) => Some(EffectKind::Hardlink),
+    Effect::RemoveSpecial(_) => Some(EffectKind::Special),
+    _ => None,
+  }
+}
+
+/// The node kind created by `effect`, if it creates a node.
+fn created_kind(effect: &Effect) -> Option<EffectKind> {
+  match effect {
+    Effect::SetContent(..) => Some(EffectKind::Content),
+    Effect::MakeDir(_) => Some(EffectKind::Directory),
+    Effect::Symlink(..) => Some(EffectKind::Symlink),
+    Effect::Hardlink(..) => Some(EffectKind::Hardlink),
+    Effect::Special(..) => Some(EffectKind::Special),
+    _ => None,
+  }
+}
+
+/// Paths in `effects` that remove one node kind and create a different node kind in the same
+/// version (e.g. dir <-> file, symlink/hardlink/special <-> file/dir), computed through the
+/// production [`PathOrder`] pass.
+#[cfg(test)]
+fn kind_replaced_paths(effects: &[Effect]) -> BTreeSet<String> {
+  let mut order = PathOrder::default();
+  if !effects.is_empty() {
+    let mut at = 0usize;
+    while !order.find_run(effects, at) {
+      at = at.saturating_add(1);
+    }
+  }
+  while order.merge_one(effects) {}
+  order.replaced.into_iter().collect()
 }
 
 /// The base range an op touches, for overlap testing.
@@ -3173,6 +3255,51 @@ impl Resolved {
     cleared
   }
 
+  /// Whether `self` adds or edits any node strictly beneath `prefix` (`"{path}/"` for a non-empty
+  /// directory `path`, `""` for the root) in O(log N) via range lookups (`A-947` Round 13
+  /// `R12-B1`): regular files, directories, symlinks, hard links, IPC nodes, rename destinations,
+  /// copy destinations, or content edits.
+  pub(super) fn adds_child_beneath(&self, prefix: &str) -> bool {
+    set_has_strict_child(&self.creates, prefix)
+      || set_has_strict_child(&self.mkdirs, prefix)
+      || map_has_strict_child(&self.symlinks, prefix)
+      || map_has_strict_child(&self.hardlinks, prefix)
+      || map_has_strict_child(&self.specials, prefix)
+      || map_has_strict_child(&self.renames, prefix)
+      || map_has_strict_child(&self.copies, prefix)
+      || map_has_strict_child(&self.content, prefix)
+  }
+
+  /// Whether `self` declares more than one mutually-exclusive node-kind creation or file-edit at
+  /// `path` (e.g., `Create + Mkdir`, `Unlink + Mkdir + Overwrite`, `Create + Symlink`, `Create +
+  /// Rename`), which would otherwise commit dual-kind corruption at `path` (`A-947` Round 13
+  /// `R12-B2`).
+  fn has_conflicting_creations(&self, path: &str) -> bool {
+    let created = self.creates.contains(path);
+    let renamed = self.renames.contains_key(path);
+    let content_only = !created && !renamed && self.content.contains_key(path);
+    [
+      created,
+      renamed,
+      content_only,
+      self.mkdirs.contains(path),
+      self.symlinks.contains_key(path),
+      self.hardlinks.contains_key(path),
+      self.specials.contains_key(path),
+    ]
+    .into_iter()
+    .filter(|&present| present)
+    .count()
+      > 1
+  }
+
+  /// Marks `path` invalid when `self` declares conflicting node-kind creations at `path`.
+  fn check_kind_conflict(&mut self, path: &str) {
+    if self.has_conflicting_creations(path) {
+      self.invalid.insert(path.to_owned());
+    }
+  }
+
   /// Whether this increment declares anything of `path` beyond writes (A-669): it removes it or renames it away (one of
   /// `cleared`, [`Resolved::cleared`]), creates it, renames another file onto it, or makes a hard or symbolic link
   /// there. Writes declared at a link and nothing else of it are the ones a node passes on with (`Green::handed_home`).
@@ -3231,6 +3358,28 @@ impl Resolved {
       self.invalid.insert(dst);
     }
   }
+}
+
+/// Whether `set` contains any key strictly greater than `prefix` that begins with `prefix`.
+fn set_has_strict_child(set: &BTreeSet<String>, prefix: &str) -> bool {
+  set
+    .range::<str, _>((
+      std::ops::Bound::Excluded(prefix),
+      std::ops::Bound::Unbounded,
+    ))
+    .next()
+    .is_some_and(|candidate| candidate.starts_with(prefix))
+}
+
+/// Whether `map` contains any key strictly greater than `prefix` that begins with `prefix`.
+fn map_has_strict_child<V>(map: &BTreeMap<String, V>, prefix: &str) -> bool {
+  map
+    .range::<str, _>((
+      std::ops::Bound::Excluded(prefix),
+      std::ops::Bound::Unbounded,
+    ))
+    .next()
+    .is_some_and(|(candidate, _)| candidate.starts_with(prefix))
 }
 
 /// What a commit applies once every other effect has landed ([`Green::commit_step`]): the files it removes, then the files it
@@ -3391,6 +3540,10 @@ struct Beginning {
   moves: Option<Box<node_moves::NodeMoves>>,
   /// The paths the copies changed, in path order, once they are committed.
   copied: Vec<String>,
+  /// Effect index where derived post-work effects (`node_moves`, `copy_link_effects`) begin so
+  /// heir `RemoveHardlink` effects apply after the work's own `Hardlink` writes (`A-947` Round 19
+  /// `R18-P3`).
+  post_effects_at: usize,
   order: PathOrder,
 }
 
@@ -3429,6 +3582,17 @@ struct PathOrder {
   last: Option<usize>,
   /// Where the run being found begins.
   run_start: usize,
+  /// Node kinds removed on the current path group (`EffectKind::mask` bits).
+  removed_kinds: u8,
+  /// Node kinds created on the current path group (`EffectKind::mask` bits).
+  created_kinds: u8,
+  /// Whether the current path group creates a brand-new regular file (`ContentSource::Created`),
+  /// as opposed to a file-over-file rename (`ContentSource::Copied`, `A-618`).
+  created_fresh_file: bool,
+  /// Paths with a same-increment replacement (cross-kind transition, `RemoveDir + MakeDir`, or
+  /// `RemoveContent + SetContent(_, _, _, ContentSource::Created(_))`), whose old mode and
+  /// attributes must be dropped before [`CommitPhase::Effects`] runs (`A-947` Round-29 `R28-M1`).
+  replaced: Vec<String>,
 }
 
 /// Format: no rank, for an effect whose path an earlier one in the order has ([`PathOrder::slot_of`]).
@@ -3513,26 +3677,84 @@ impl PathOrder {
     self.run_start = end;
   }
 
-  /// The least path left ranked, unless it is the last one's: whether any was left.
-  fn merge_one(&mut self, effects: &[Effect]) -> bool {
-    let Some(&top) = self.heap.first() else {
-      return false;
-    };
-    let Some(&(next, end)) = self.runs.get(top) else {
-      return false;
-    };
-    let path = effects.get(next).map(Effect::path);
+  /// Records the previous path group in [`Self::replaced`] when it removed one node kind and
+  /// created a different node kind in the same version, replaced a directory via same-increment
+  /// `RemoveDir + MakeDir`, replaced a special node via same-increment `RemoveSpecial + Special`
+  /// (`A-947` Round-35 `R34-M1`), or replaced a removed regular file with a fresh `Create`
+  /// (`RemoveContent + SetContent(_, _, _, ContentSource::Created(_))`, `A-947` Round-29 `R28-M1`,
+  /// while keeping `A-618` file-over-file `ContentSource::Copied` renames untouched), then clears
+  /// the per-path replacement trackers.
+  fn flush_replaced(&mut self, effects: &[Effect]) {
+    let dir_mask = EffectKind::Directory.mask();
+    let file_mask = EffectKind::Content.mask();
+    let special_mask = EffectKind::Special.mask();
+    let replaced = self.removed_kinds != 0
+      && self.created_kinds != 0
+      && (self.removed_kinds != self.created_kinds
+        || self.removed_kinds.count_ones() > 1
+        || (self.removed_kinds == dir_mask && self.created_kinds == dir_mask)
+        || (self.removed_kinds == special_mask && self.created_kinds == special_mask)
+        || (self.removed_kinds & file_mask != 0 && self.created_fresh_file));
+    if replaced
+      && let Some(place) = self.last
+      && let Some(effect) = effects.get(place)
+    {
+      self.replaced.push(effect.path().to_owned());
+    }
+    self.removed_kinds = 0;
+    self.created_kinds = 0;
+    self.created_fresh_file = false;
+  }
+
+  /// Tracks node-kind removals, creations, and fresh-file creations on the current path group.
+  fn note_kind(&mut self, effect: &Effect) {
+    if let Some(kind) = removed_kind(effect) {
+      self.removed_kinds |= kind.mask();
+    }
+    if let Some(kind) = created_kind(effect) {
+      self.created_kinds |= kind.mask();
+    }
+    if matches!(
+      effect,
+      Effect::SetContent(_, _, _, ContentSource::Created(_))
+    ) {
+      self.created_fresh_file = true;
+    }
+  }
+
+  /// Ranks `next` when it begins a new path group (flushing the previous group's cross-kind
+  /// replacement check) and records its node-kind transition.
+  fn advance_path(&mut self, effects: &[Effect], next: usize) {
+    let effect = effects.get(next);
+    let path = effect.map(Effect::path);
     let last = self
       .last
       .and_then(|last| effects.get(last))
       .map(Effect::path);
-    if last != path
-      && let Some(slot) = self.slot_of.get_mut(next)
-    {
-      *slot = self.ranked;
-      self.ranked = self.ranked.saturating_add(1);
-      self.last = Some(next);
+    if last != path {
+      self.flush_replaced(effects);
+      if let Some(slot) = self.slot_of.get_mut(next) {
+        *slot = self.ranked;
+        self.ranked = self.ranked.saturating_add(1);
+        self.last = Some(next);
+      }
     }
+    if let Some(effect) = effect {
+      self.note_kind(effect);
+    }
+  }
+
+  /// The least path left ranked, unless it is the last one's: whether any was left.
+  fn merge_one(&mut self, effects: &[Effect]) -> bool {
+    let Some(&top) = self.heap.first() else {
+      self.flush_replaced(effects);
+      return false;
+    };
+    let Some(&(next, end)) = self.runs.get(top) else {
+      self.flush_replaced(effects);
+      return false;
+    };
+    self.advance_path(effects, next);
     let after = next.saturating_add(1);
     if let Some(run) = self.runs.get_mut(top) {
       run.0 = after;
@@ -3601,7 +3823,12 @@ struct CommitRun {
   version: u64,
   effects: std::vec::IntoIter<Effect>,
   place: usize,
+  /// Effect index where derived post-work effects (`node_moves`, `copy_link_effects`) begin.
+  post_effects_at: usize,
   names: Vec<(usize, crate::named::Identity)>,
+  /// Same-increment cross-kind replacement paths whose old mode and attributes are dropped before
+  /// [`CommitPhase::Effects`] applies the replacement node's own metadata.
+  replaced: Vec<String>,
   staged: Staged,
   /// The paths it changed, in path order with no tree (A-920 3m); the hard links naming one that was a special join them
   /// once found (A-920 piece 1b).
@@ -3621,6 +3848,9 @@ struct CommitRun {
 /// Where a [`CommitRun`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommitPhase {
+  /// Dropping old mode and attributes on same-increment cross-kind replacement paths before their
+  /// replacement metadata effects apply.
+  Replaced,
   /// Applying its effects in order.
   Effects,
   /// Removing the files staged removed.
@@ -3637,10 +3867,76 @@ enum CommitPhase {
   Ended,
 }
 
+/// Builds a [`CommitRun`] once [`Beginning`] has ordered the effects and collected any
+/// same-increment cross-kind replacement paths.
+fn finish_beginning(version: u64, effects: Vec<Effect>, begun: Beginning) -> CommitRun {
+  let Beginning {
+    names,
+    copied,
+    post_effects_at,
+    order,
+    ..
+  } = begun;
+  let ranked = usize::try_from(order.ranked).unwrap_or(0);
+  let mut replaced = order.replaced;
+  replaced.reverse();
+  let phase = if replaced.is_empty() {
+    CommitPhase::Effects
+  } else {
+    CommitPhase::Replaced
+  };
+  CommitRun {
+    version,
+    effects: effects.into_iter(),
+    place: 0,
+    post_effects_at,
+    names,
+    replaced,
+    staged: Staged::default(),
+    changed: ChangedPaths {
+      paths: std::iter::repeat_with(String::new).take(ranked).collect(),
+      slot_of: order.slot_of,
+      copied,
+      links: Vec::new(),
+      at: [0; 3],
+    },
+    entries: Vec::new(),
+    unmarked: Vec::new(),
+    staged_deltas: Vec::new(),
+    phase,
+  }
+}
+
+/// A file, symlink, hardlink, or special removal staged for [`CommitPhase::Removed`] so every
+/// removal completes before [`CommitPhase::Set`] writes any new node (`A-947` Round 19 `R18-P3`,
+/// Round 35 `R34-M1`).
+enum StagedRemoval {
+  Content(String),
+  Symlink(String),
+  Hardlink(String),
+  Special(String),
+}
+
+/// A file, symlink, hardlink, or special write (or derived post-work heir `RemoveHardlink`) staged
+/// for [`CommitPhase::Set`] after every work removal in [`CommitPhase::Removed`] has finished
+/// (`A-947` Round 19 `R18-P3`, Round 35 `R34-M1`).
+enum StagedWrite {
+  File(StagedFile),
+  Symlink(String, String),
+  Hardlink {
+    path: String,
+    target: String,
+    made: bool,
+    post_effect: bool,
+  },
+  RemoveHardlink(String),
+  Special(String, SpecialNode),
+}
+
 #[derive(Default)]
 struct Staged {
-  removed: Vec<String>,
-  set: Vec<StagedFile>,
+  removed: Vec<StagedRemoval>,
+  set: Vec<StagedWrite>,
   /// The paths whose file, directory or link the commit removes: their mode and attributes go with them once nothing
   /// stands there (A-618).
   emptied: Vec<String>,
@@ -3681,8 +3977,11 @@ enum Effect {
   Symlink(String, String),
   /// Remove a symlink (its path is unlinked).
   RemoveSymlink(String),
-  /// Create or retarget a hard link (a namespace edge to the target file).
-  Hardlink(String, String),
+  /// Create or retarget a hard link (a namespace edge to the target file); the flag is `true` when
+  /// the link targets a node created in the same increment (`NodeOrigin::Made`), so [`NodeMoves`]
+  /// and [`in_replay_order`] never conflate it with a removed or renamed base node at the same
+  /// path (`A-947` Round 21 `R20-P2`).
+  Hardlink(String, String, bool),
   /// Remove a hard link's name (the shared file's fate is the volume's concern at apply time).
   RemoveHardlink(String),
   /// Set an xattr value.
@@ -3738,7 +4037,7 @@ impl Effect {
       Effect::Mode(path, mode) => Applied::Mode(path.clone(), *mode),
       Effect::Symlink(path, target) => Applied::Symlink(path.clone(), target.clone()),
       Effect::RemoveSymlink(path) => Applied::RemoveSymlink(path.clone()),
-      Effect::Hardlink(path, target) => Applied::Hardlink(path.clone(), target.clone()),
+      Effect::Hardlink(path, target, _) => Applied::Hardlink(path.clone(), target.clone()),
       Effect::RemoveHardlink(path) => Applied::RemoveHardlink(path.clone()),
       Effect::SetXattr(path, name, value) => {
         Applied::SetXattr(path.clone(), name.clone(), value.clone())
@@ -3773,7 +4072,7 @@ impl Effect {
       | Effect::Mode(path, _)
       | Effect::Symlink(path, _)
       | Effect::RemoveSymlink(path)
-      | Effect::Hardlink(path, _)
+      | Effect::Hardlink(path, _, _)
       | Effect::RemoveHardlink(path)
       | Effect::SetXattr(path, ..)
       | Effect::RemoveXattr(path, _)
@@ -3793,17 +4092,6 @@ impl Effect {
     }
   }
 
-  /// The name this effect frees for another node: a removal of what stands there.
-  fn frees(&self) -> Option<&str> {
-    match self {
-      Effect::RemoveContent(path)
-      | Effect::RemoveSpecial(path)
-      | Effect::RemoveSymlink(path)
-      | Effect::RemoveHardlink(path) => Some(path),
-      _ => None,
-    }
-  }
-
   fn identity_key(&self) -> IdentityKey {
     match self {
       Effect::Special(path, _) | Effect::RemoveSpecial(path) => IdentityKey::Special(path.clone()),
@@ -3811,7 +4099,7 @@ impl Effect {
       Effect::MakeDir(path) | Effect::RemoveDir(path) => IdentityKey::Dir(path.clone()),
       Effect::Mode(path, _) => IdentityKey::Mode(path.clone()),
       Effect::Symlink(path, _) | Effect::RemoveSymlink(path) => IdentityKey::Symlink(path.clone()),
-      Effect::Hardlink(path, _) | Effect::RemoveHardlink(path) => {
+      Effect::Hardlink(path, _, _) | Effect::RemoveHardlink(path) => {
         IdentityKey::Hardlink(path.clone())
       }
       Effect::SetXattr(path, name, _) | Effect::RemoveXattr(path, name) => {
@@ -6490,64 +6778,71 @@ impl Green {
   fn resolve_op(inc: &Increment, r: &mut Resolved, op: &Op) {
     // Resolve a path-table reference (a 64-bit index, A-621) to its name; an index the table does not hold names nothing.
     let name = |index: u64| inc.doc.paths.path(index).unwrap_or_default().to_owned();
-    {
-      let path = name(op.path);
-      match op.kind {
-        _ if is_content(op.kind) => r.content.entry(path).or_default().push(*op),
-        OpKind::Mknod => match special_payload(&inc.doc, inc.post(), op) {
-          Ok(node) => {
-            r.specials.insert(path, node);
-          }
-          Err(_) => {
-            r.invalid.insert(path);
-          }
-        },
-        OpKind::Create => {
-          r.creates.insert(path);
-        }
-        OpKind::Unlink => {
-          r.unlinks.insert(path);
-        }
-        OpKind::Mkdir => {
-          r.mkdirs.insert(path);
-        }
-        OpKind::Rmdir => {
-          r.rmdirs.insert(path);
-        }
-        OpKind::SetMode => {
-          r.modes
-            .insert(path, u32::try_from(op.len).unwrap_or(u32::MAX));
-        }
-        OpKind::Symlink => {
-          r.symlinks.insert(path, name(op.src));
-        }
-        OpKind::Link => match link_target(&inc.doc, op.src) {
-          Some(target) => {
-            r.hardlinks.insert(path, target);
-          }
-          None => {
-            r.invalid.insert(path);
-          }
-        },
-        OpKind::Rename => {
-          r.renames.insert(path, name(op.src));
-        }
-        OpKind::SetXattr => {
-          let value = post_slice(inc.post(), op.src, op.len);
-          r.xattr_sets.push((path, name(op.at), value));
-        }
-        OpKind::RemoveXattr => r.xattr_removes.push((path, name(op.at))),
-        OpKind::Copy => r.declare_copy(
-          path,
-          copy::CopySpec {
-            source: name(op.src),
-            version: op.at,
-            replace: op.replaces(),
-          },
-        ),
-        OpKind::Overwrite | OpKind::Extend | OpKind::Truncate | OpKind::Insert | OpKind::Delete => {
-        }
+    let raw_path = inc.doc.paths.path(op.path).unwrap_or_default();
+    let path = raw_path.to_owned();
+    match op.kind {
+      _ if is_content(op.kind) => {
+        r.content.entry(path).or_default().push(*op);
+        r.check_kind_conflict(raw_path);
       }
+      OpKind::Mknod => match special_payload(&inc.doc, inc.post(), op) {
+        Ok(node) => {
+          r.specials.insert(path, node);
+          r.check_kind_conflict(raw_path);
+        }
+        Err(_) => {
+          r.invalid.insert(path);
+        }
+      },
+      OpKind::Create => {
+        r.creates.insert(path);
+        r.check_kind_conflict(raw_path);
+      }
+      OpKind::Unlink => {
+        r.unlinks.insert(path);
+      }
+      OpKind::Mkdir => {
+        r.mkdirs.insert(path);
+        r.check_kind_conflict(raw_path);
+      }
+      OpKind::Rmdir => {
+        r.rmdirs.insert(path);
+      }
+      OpKind::SetMode => {
+        r.modes
+          .insert(path, u32::try_from(op.len).unwrap_or(u32::MAX));
+      }
+      OpKind::Symlink => {
+        r.symlinks.insert(path, name(op.src));
+        r.check_kind_conflict(raw_path);
+      }
+      OpKind::Link => match link_target(&inc.doc, op.src) {
+        Some(target) => {
+          r.hardlinks.insert(path, target);
+          r.check_kind_conflict(raw_path);
+        }
+        None => {
+          r.invalid.insert(path);
+        }
+      },
+      OpKind::Rename => {
+        r.renames.insert(path, name(op.src));
+        r.check_kind_conflict(raw_path);
+      }
+      OpKind::SetXattr => {
+        let value = post_slice(inc.post(), op.src, op.len);
+        r.xattr_sets.push((path, name(op.at), value));
+      }
+      OpKind::RemoveXattr => r.xattr_removes.push((path, name(op.at))),
+      OpKind::Copy => r.declare_copy(
+        path,
+        copy::CopySpec {
+          source: name(op.src),
+          version: op.at,
+          replace: op.replaces(),
+        },
+      ),
+      OpKind::Overwrite | OpKind::Extend | OpKind::Truncate | OpKind::Insert | OpKind::Delete => {}
     }
   }
 
@@ -6570,17 +6865,38 @@ impl Green {
     self.file_named(a) == self.file_named(b)
   }
 
+  /// Whether `from` and `dst` are a POSIX no-op rename as seen from `base`: either identical
+  /// paths, or two names of one file at HEAD whose file identity and hardlink bindings were not
+  /// replaced or retargeted after `base` (`A-947` Round 21 `R20-P1`, Round 27 `R26-M-S3`).
+  pub(super) fn noop_same_file(&self, from: &str, dst: &str, base: u64) -> bool {
+    from == dst
+      || (self.same_file(from, dst)
+        && !self.file_removed_since(from, base)
+        && !self.file_removed_since(dst, base)
+        && self.changed_last(self.hardlink_changed_of(from), from) <= base
+        && self.changed_last(self.hardlink_changed_of(dst), dst) <= base)
+  }
+
+  /// Whether renaming `from` onto `dst` from `base` is a POSIX no-op: either identical paths, or
+  /// two unchanged names of one file whose destination `dst` is NOT cleared in this increment
+  /// (`A-947` Round 22 `R21-P5`).
+  pub(super) fn is_noop_rename(&self, from: &str, dst: &str, dst_cleared: bool, base: u64) -> bool {
+    from == dst || (!dst_cleared && self.noop_same_file(from, dst, base))
+  }
+
   /// What a rename replaces at its destination `dst`, as POSIX `rename` replaces any destination
   /// but a directory: the effect removing the node standing there; none for a free destination, a
-  /// file a file's set overwrites (A-612 records it), or a node the increment removes itself
-  /// (`cleared`). Refused when the node is not the one the work's base held: a directory, or a
-  /// symbolic link, hard link or IPC node changed after the base, is a type change, and a file
-  /// changed after it rename against rename (A-643; A-646: an unchanged link or IPC node was
-  /// refused too). A node hard links name survives the replacement at them (`Green::node_moves`).
+  /// file a file's set overwrites (A-612 records it), or a node the increment already removes
+  /// itself (`dst_cleared`, excluding POSIX no-op renames). Refused when the node is not the one
+  /// the work's base held: a directory, or a symbolic link, hard link or IPC node changed after
+  /// the base, is a type change, and a file whose bytes changed after the base is rename against
+  /// rename (A-643; A-646: an unchanged link or IPC node was refused too; per A-618, path-keyed
+  /// metadata survives a same-kind file-over-file rename unless explicitly changed). A node hard
+  /// links name survives the replacement at them (`Green::node_moves`).
   fn replaced_by_rename(
     &self,
     dst: &str,
-    (base, cleared): (u64, &BTreeSet<String>),
+    (base, dst_cleared): (u64, bool),
     source_is_file: bool,
   ) -> Result<Option<Effect>, ConflictWindow> {
     let (symlink, hardlink, special) = (
@@ -6596,7 +6912,7 @@ impl Green {
     if self.changed_last(self.last_changed_of(dst), dst) > base {
       return Err(Green::window(dst, MergeConflictClass::RenameRename));
     }
-    if cleared.contains(dst) {
+    if dst_cleared {
       return Ok(None);
     }
     let path = dst.to_owned();
@@ -6621,14 +6937,16 @@ impl Green {
     &self,
     (dst, ops): (&str, &[Op]),
     (base, post_state): (u64, crate::named::Post<'_>),
-    (from, cleared): (&str, &BTreeSet<String>),
+    (from, dst_cleared): (&str, bool),
     effects: &mut Vec<Effect>,
   ) -> Result<(), ConflictWindow> {
     // Two names of one file renamed one over the other: POSIX `rename` does nothing, and neither
     // does the verdict, which would otherwise remove the file and leave a link naming itself
     // (A-643: a hard link over the file it names; A-646: the file over its own link, or two links
-    // to one file).
-    if from == dst || self.same_file(from, dst) {
+    // to one file). Never treat two distinct paths as a no-op if `dst` was cleared in this
+    // increment (`A-947` Round 22 `R21-P5`) or if either endpoint's hardlink or file identity
+    // changed after `base` (`A-947` Round 21 `R20-P1`).
+    if self.is_noop_rename(from, dst, dst_cleared, base) {
       return Ok(());
     }
     // The source must still name something — a file, a symlink or a hard link. A source an
@@ -6647,7 +6965,7 @@ impl Green {
     }
     // What stands at the destination is replaced, as POSIX `rename` replaces any destination but a
     // directory, when it is the node the work's base held (`replaced_by_rename`).
-    let replaced = self.replaced_by_rename(dst, (base, cleared), source_is_file)?;
+    let replaced = self.replaced_by_rename(dst, (base, dst_cleared), source_is_file)?;
     // Move whatever the source names, capturing its current value so an intervening change to the
     // source follows the move, and removing the source name.
     if let Some(source) = self.head_bytes(from) {
@@ -6662,13 +6980,18 @@ impl Green {
         ContentSource::Copied(from.to_owned(), edits),
       ));
       effects.push(Effect::RemoveContent(from.to_owned()));
+    } else if !ops.is_empty() {
+      // Symlinks hold no regular-file bytes, and writes through non-home hardlinks are refused as
+      // `TypeChanged` consistently with `content_refused` (`occupied_by_nonfile`, `A-947` Round 23
+      // `R22-P2`).
+      return Err(Green::window(dst, MergeConflictClass::TypeChanged));
     } else if let Some(target) = self.symlinks.get(from) {
       effects.extend(replaced);
       effects.push(Effect::Symlink(dst.to_owned(), target.clone()));
       effects.push(Effect::RemoveSymlink(from.to_owned()));
     } else if let Some(target) = self.hardlinks.get(from) {
       effects.extend(replaced);
-      effects.push(Effect::Hardlink(dst.to_owned(), target.clone()));
+      effects.push(Effect::Hardlink(dst.to_owned(), target.clone(), false));
       effects.push(Effect::RemoveHardlink(from.to_owned()));
     }
     Ok(())
@@ -6713,18 +7036,28 @@ impl Green {
       .collect()
   }
 
-  /// Merges a create at `path` with `bytes`.
+  /// Merges a create at `path` with `bytes`, treating files/symlinks/hardlinks moved away by a
+  /// non-no-op rename (`renamed_sources`) as cleared in the same increment (`A-947` Round 19
+  /// `R18-P2`).
   fn merge_create(
     &self,
     path: &str,
     (declared, post): (&[Op], crate::named::Post<'_>),
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
   ) -> Result<Option<Effect>, ConflictWindow> {
-    if self.occupied_by_nonfile(path) {
+    let cleared_movable = r.unlinks.contains(path) || renamed_sources.contains(path);
+    let dir_clashes = self.dirs.contains_key(path) && !r.rmdirs.contains(path);
+    let non_dir_clashes = ((self.symlinks.contains_key(path) || self.hardlinks.contains_key(path))
+      && !cleared_movable)
+      || (self.specials.contains_key(path) && !r.unlinks.contains(path));
+    if dir_clashes || non_dir_clashes {
       return Err(Green::window(path, MergeConflictClass::TypeChanged));
     }
     match self.content.get(path) {
-      // A file stands there: the create is the same file or a conflict, which only its bytes tell.
-      Some(current) => {
+      // A file stands there and this increment neither unlinks nor renames it away: the create is
+      // either an identical concurrent creation or a CreateCreate conflict, which only its bytes
+      // tell (`A-947` Round 15 `R14-B2`, Round 19 `R18-P2`).
+      Some(current) if !cleared_movable => {
         // A file held by its object's name alone is told by its digest, the plain BLAKE3 of its bytes (A-873).
         let made = apply(&[], declared, post);
         let same = match current {
@@ -6740,8 +7073,10 @@ impl Green {
           Err(Green::window(path, MergeConflictClass::CreateCreate))
         }
       }
-      // None does: the file's bytes are made at the commit (A-760: a 500 MB text is never made in a verdict).
-      None => {
+      // None does, or the same increment unlinks/renames the old file first (`CommitPhase::Removed`
+      // runs before `CommitPhase::Set`): the file's bytes are made at the commit (A-760: a 500 MB
+      // text is never made in a verdict).
+      _ => {
         let ops = vec![insert_whole(applied_len(0, declared))];
         Ok(Some(Effect::SetContent(
           path.to_owned(),
@@ -6812,10 +7147,11 @@ impl Green {
     &self,
     inc: &Increment,
     path: &str,
+    cleared: bool,
     (ops, placed): (&[Op], Option<(u64, &[position::Placed])>),
     sink: &mut position::UnitSink<'_>,
   ) {
-    if let Some(class) = self.content_refused(inc, path) {
+    if let Some(class) = self.content_refused(inc, path, cleared) {
       sink.of(Err(Green::window(path, class)));
       return;
     }
@@ -6926,12 +7262,22 @@ impl Green {
     out.extend(placed.iter().map(|place| place.advanced(&since)));
   }
 
-  /// Why an edit of `path` is refused before its ops are placed, if it is: no file at the path (a type change, or delete
-  /// against modify); a copy after the base replaced the file whole, which no delta records, so the edit was declared
-  /// against other bytes (A-586); or the file the work edited was removed after its base, whatever stands at the path
-  /// now (§4.16 "The verdict"), never an edit mapped into the file that took its place, whose delta (one insert of its
-  /// whole length) every op of the work would shift past (A-612).
-  fn content_refused(&self, inc: &Increment, path: &str) -> Option<MergeConflictClass> {
+  /// Why an edit of `path` is refused before its ops are placed, if it is: the same increment
+  /// unlinks or renames away `path` without creating/renaming onto it (`cleared`, `A-947` Round-18
+  /// `R17-P2`); no file at the path (a type change, or delete against modify); a copy after the
+  /// base replaced the file whole, which no delta records, so the edit was declared against other
+  /// bytes (A-586); or the file the work edited was removed after its base, whatever stands at the
+  /// path now (§4.16 "The verdict"), never an edit mapped into the file that took its place, whose
+  /// delta (one insert of its whole length) every op of the work would shift past (A-612).
+  fn content_refused(
+    &self,
+    inc: &Increment,
+    path: &str,
+    cleared: bool,
+  ) -> Option<MergeConflictClass> {
+    if cleared {
+      return Some(MergeConflictClass::DeleteModify);
+    }
     if !self.content.contains_key(path) {
       return Some(if self.occupied_by_nonfile(path) {
         MergeConflictClass::TypeChanged
@@ -7051,16 +7397,23 @@ impl Green {
       .collect()
   }
 
-  /// Merges a directory creation.
-  fn merge_mkdir(&self, path: &str) -> Result<Option<Effect>, ConflictWindow> {
-    if self.content.contains_key(path)
+  /// Merges a directory creation, treating files/symlinks/hardlinks moved away by a non-no-op
+  /// rename (`renamed_sources`) as cleared in the same increment (`A-947` Round 19 `R18-P2`).
+  fn merge_mkdir(
+    &self,
+    path: &str,
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
+  ) -> Result<Option<Effect>, ConflictWindow> {
+    let cleared_movable = r.unlinks.contains(path) || renamed_sources.contains(path);
+    let occupied = ((self.content.contains_key(path)
       || self.symlinks.contains_key(path)
-      || self.hardlinks.contains_key(path)
-      || self.specials.contains_key(path)
-    {
+      || self.hardlinks.contains_key(path))
+      && !cleared_movable)
+      || (self.specials.contains_key(path) && !r.unlinks.contains(path));
+    if occupied {
       return Err(Green::window(path, MergeConflictClass::TypeChanged));
     }
-    if self.dirs.contains_key(path) {
+    if self.dirs.contains_key(path) && !r.rmdirs.contains(path) {
       return Ok(None);
     }
     Ok(Some(Effect::MakeDir(path.to_owned())))
@@ -7115,6 +7468,30 @@ impl Green {
     ]
   }
 
+  /// Which of the head's node maps at `child` are actually removed by `r` (`renamed_sources` =
+  /// non-no-op rename sources where `dst != src && !same_file(src, dst)`), matching each removal
+  /// op to the node kinds it removes: `rmdirs` removes directories alone, `unlinks` removes
+  /// non-directories, and `renames` moves files, symbolic links, and hard links (`A-947` Round 13
+  /// `R12-B1`, Round 14 `R13-B1`).
+  fn cleared_kinds_at(
+    &self,
+    r: &Resolved,
+    renamed_sources: &BTreeSet<String>,
+    child: &str,
+  ) -> [bool; 5] {
+    let [content, dir, symlink, hardlink, special] = self.held_at(child);
+    let unlinked = r.unlinks.contains(child);
+    let rmdired = r.rmdirs.contains(child);
+    let renamed = renamed_sources.contains(child);
+    [
+      content && (unlinked || renamed),
+      dir && rmdired,
+      symlink && (unlinked || renamed),
+      hardlink && (unlinked || renamed),
+      special && unlinked,
+    ]
+  }
+
   /// Metadata on a former IPC inode cannot silently apply to another kind that now owns its
   /// name, even when the replacement already has the requested value. An absent name is handled
   /// by each verb's existing delete/idempotence rule.
@@ -7132,32 +7509,160 @@ impl Green {
     previous != current
   }
 
-  /// Merges a mode change.
+  /// The source of a non-no-op rename targeting `path` (`src != path` and either `path` is
+  /// cleared in `r` or `!noop_same_file(src, path, base)`), or `None` when `r` declares no rename
+  /// onto `path` or the rename is a base-valid POSIX no-op (`A-947` Round 22 `R21-P5`, Round 27
+  /// `R26-M-S3`).
+  fn non_noop_rename_source<'a>(
+    &self,
+    path: &str,
+    base: u64,
+    (r, renamed_sources): (&'a Resolved, &BTreeSet<String>),
+  ) -> Option<&'a str> {
+    let src = r.renames.get(path)?.as_str();
+    let dst_cleared =
+      r.unlinks.contains(path) || r.rmdirs.contains(path) || renamed_sources.contains(path);
+    (src != path && (dst_cleared || !self.noop_same_file(src, path, base))).then_some(src)
+  }
+
+  /// Whether `r` establishes a metadata-bearing node (regular file, directory, or IPC node) at
+  /// `path` at HEAD: direct creation (`creates`, `mkdirs`, `specials`, `resolution_establishes`),
+  /// or a non-no-op rename whose source is a standing regular file not removed after `base`
+  /// (`A-947` Round-18 `R17-P1`, Round 22 `R21-P5`, Round 27 `R26-M-S3`).
+  fn metadata_established(
+    &self,
+    path: &str,
+    base: u64,
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
+  ) -> bool {
+    if r.creates.contains(path)
+      || r.mkdirs.contains(path)
+      || r.specials.contains_key(path)
+      || r.resolution_establishes.contains(path)
+    {
+      return true;
+    }
+    self
+      .non_noop_rename_source(path, base, (r, renamed_sources))
+      .is_some_and(|src| self.content.contains_key(src) && !self.file_removed_since(src, base))
+  }
+
+  /// Whether `r` removes or replaces the metadata-bearing node currently standing at `path`
+  /// (`rmdirs` for a directory; `unlinks`, non-no-op rename away, or non-no-op rename overwrite
+  /// for a regular file; `unlinks` or non-no-op rename overwrite for an IPC node).
+  fn metadata_target_cleared(
+    &self,
+    path: &str,
+    base: u64,
+    r: &Resolved,
+    renamed_sources: &BTreeSet<String>,
+  ) -> bool {
+    if self.dirs.contains_key(path) {
+      return r.rmdirs.contains(path);
+    }
+    let overwritten = self
+      .non_noop_rename_source(path, base, (r, renamed_sources))
+      .is_some();
+    if self.content.contains_key(path) {
+      r.unlinks.contains(path) || renamed_sources.contains(path) || overwritten
+    } else if self.specials.contains_key(path) {
+      r.unlinks.contains(path) || overwritten
+    } else {
+      false
+    }
+  }
+
+  /// Whether a metadata-bearing node (root, regular file, directory, or IPC node) survives at
+  /// `path` after `r`'s removals and non-no-op rename replacements, without counting nodes `r`
+  /// itself establishes.
+  fn metadata_target_stands(
+    &self,
+    path: &str,
+    base: u64,
+    r: &Resolved,
+    renamed_sources: &BTreeSet<String>,
+  ) -> bool {
+    if path.is_empty() {
+      return true;
+    }
+    let present = self.dirs.contains_key(path)
+      || self.content.contains_key(path)
+      || self.specials.contains_key(path);
+    present && !self.metadata_target_cleared(path, base, r, renamed_sources)
+  }
+
+  /// Whether writing metadata (mode or xattr) at `path` is refused before value comparison:
+  /// absent, removed, or overwritten by a non-metadata rename without establishing a
+  /// metadata-bearing node (`DeleteModify`, `A-947` Round-17 `R16-S5` sibling & Round-18
+  /// `R17-P1`), removed after `base` (`DeleteModify`, A-631), or replaced across IPC kinds
+  /// (`TypeChanged`).
+  fn metadata_write_refused(
+    &self,
+    path: &str,
+    base: u64,
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
+  ) -> Option<MergeConflictClass> {
+    if self.metadata_established(path, base, (r, renamed_sources)) {
+      return None;
+    }
+    // The root, the empty path, is always present (A-618, the deriver's `present_directories`).
+    if !self.metadata_target_stands(path, base, r, renamed_sources)
+      || self.file_removed_since(path, base)
+    {
+      return Some(MergeConflictClass::DeleteModify);
+    }
+    self
+      .special_kind_changed(path, base)
+      .then_some(MergeConflictClass::TypeChanged)
+  }
+
+  /// Whether `r` replaces a standing metadata-bearing node at `path` in a way that drops or
+  /// supersedes its old metadata (`Rmdir`, `Unlink`, cross-kind `Rename` over an IPC node, or
+  /// `Mkdir`/`Create` over a renamed-away regular file), excluding same-kind file-over-file
+  /// `Rename(src -> path)` which preserves path-keyed metadata (`A-618`, `SLATES_DESIGN.md` §4.16)
+  /// and must therefore keep `MetaMeta` enforcement against concurrent metadata edits (`A-947`
+  /// Round 19 `R18-P1`, Round 29 `R28-M1`).
+  fn metadata_replaces_standing(
+    &self,
+    path: &str,
+    base: u64,
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
+  ) -> bool {
+    if !self.metadata_established(path, base, (r, renamed_sources)) {
+      return false;
+    }
+    if self.dirs.contains_key(path) {
+      r.rmdirs.contains(path)
+    } else if self.specials.contains_key(path) {
+      r.unlinks.contains(path)
+        || self
+          .non_noop_rename_source(path, base, (r, renamed_sources))
+          .is_some()
+    } else if self.content.contains_key(path) {
+      r.unlinks.contains(path)
+        || (renamed_sources.contains(path) && (r.mkdirs.contains(path) || r.creates.contains(path)))
+    } else {
+      false
+    }
+  }
+
+  /// Merges a mode change, refusing `DeleteModify` when `r` removes or replaces the standing node
+  /// at `path` without establishing a metadata-bearing replacement (`A-947` Round-17 `R16-S5`
+  /// sibling, Round-18 `R17-P1`), enforcing `MetaMeta` on same-kind file-over-file renames
+  /// (`A-947` Round-19 `R18-P1`), and never returning `Ok(None)` when a replacement drops the old
+  /// node's metadata via `CommitPhase::Replaced`.
   fn merge_setmode(
     &self,
     path: &str,
     base: u64,
     mode: u32,
-    established: bool,
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
   ) -> Result<Option<Effect>, ConflictWindow> {
-    // The root, the empty path, is always present (A-618, the deriver's `present_directories`).
-    if !path.is_empty()
-      && !self.content.contains_key(path)
-      && !self.dirs.contains_key(path)
-      && !self.specials.contains_key(path)
-      && !established
-    {
-      return Err(Green::window(path, MergeConflictClass::DeleteModify));
+    if let Some(class) = self.metadata_write_refused(path, base, (r, renamed_sources)) {
+      return Err(Green::window(path, class));
     }
-    // A file removed after the work's base is gone for it, whatever stands at the path now: the
-    // mode was set on a file that no longer exists (A-631, as A-612 for an edit).
-    if !established && self.file_removed_since(path, base) {
-      return Err(Green::window(path, MergeConflictClass::DeleteModify));
-    }
-    if !established && self.special_kind_changed(path, base) {
-      return Err(Green::window(path, MergeConflictClass::TypeChanged));
-    }
-    if self.changed_last(self.mode_changed_of(path), path) > base {
+    let replacing = self.metadata_replaces_standing(path, base, (r, renamed_sources));
+    if !replacing && self.changed_last(self.mode_changed_of(path), path) > base {
       if self.modes.get(path).copied() == Some(mode) {
         return Ok(None);
       }
@@ -7166,23 +7671,26 @@ impl Green {
     Ok(Some(Effect::Mode(path.to_owned(), mode)))
   }
 
-  /// Merges a symbolic link.
+  /// Merges a symbolic link, permitting same-increment replacement of an unlinked/renamed-away
+  /// non-directory or removed directory and never returning `Ok(None)` when the same increment
+  /// emits `RemoveSymlink` (`A-947` Round 15 `R14-S3`, Round 19 `R18-P2`).
   fn merge_symlink(
     &self,
     path: &str,
     base: u64,
     target: &str,
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
   ) -> Result<Option<Effect>, ConflictWindow> {
-    // A file, directory or hard link already at this path is a different kind — a type conflict. An
-    // existing symlink is not: that is the retarget case decided just below.
-    if self.content.contains_key(path)
-      || self.dirs.contains_key(path)
-      || self.hardlinks.contains_key(path)
-      || self.specials.contains_key(path)
-    {
+    let cleared_movable = r.unlinks.contains(path) || renamed_sources.contains(path);
+    let dir_clashes = self.dirs.contains_key(path) && !r.rmdirs.contains(path);
+    let non_dir_clashes = ((self.content.contains_key(path) || self.hardlinks.contains_key(path))
+      && !cleared_movable)
+      || (self.specials.contains_key(path) && !r.unlinks.contains(path));
+    if dir_clashes || non_dir_clashes {
       return Err(Green::window(path, MergeConflictClass::TypeChanged));
     }
-    if self.changed_last(self.symlink_changed_of(path), path) > base {
+    let replacing_symlink = cleared_movable && self.symlinks.contains_key(path);
+    if !replacing_symlink && self.changed_last(self.symlink_changed_of(path), path) > base {
       if self.symlinks.get(path).map(String::as_str) == Some(target) {
         return Ok(None);
       }
@@ -7191,26 +7699,52 @@ impl Green {
     Ok(Some(Effect::Symlink(path.to_owned(), target.to_owned())))
   }
 
+  /// Whether a `Base` hard link resolving to `home == path` is valid: either `path` is a standing
+  /// regular file renamed away (`NodeMoves::pair_one` repoints the link, `A-947` Round-26
+  /// `R25-P2`), or `path` is unlinked while a distinct surviving base alias `target != path` keeps
+  /// its inode alive (`NodeMoves::hand_one` keeps the inode across `path` and `target`, `A-947`
+  /// Round-27 `R26-M3`).
+  fn permits_self_home_hardlink(
+    &self,
+    path: &str,
+    target: &str,
+    made: Option<&str>,
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
+  ) -> bool {
+    if made.is_some() {
+      return false;
+    }
+    let renamed_file_away = renamed_sources.contains(path) && self.content.contains_key(path);
+    let unlinked_via_surviving_alias = r.unlinks.contains(path)
+      && (self.content.contains_key(path) || self.specials.contains_key(path))
+      && target != path
+      && !r.unlinks.contains(target)
+      && !renamed_sources.contains(target)
+      && !r.hardlinks.contains_key(target);
+    renamed_file_away || unlinked_via_surviving_alias
+  }
+
   /// Merges a hard link (a differing intervening link is a conflict). The link names a node, never
   /// a path (A-646): its target is the home of the node the work named, the one it makes (`made`),
   /// or the one at the target at the work's base, while that has not changed since
-  /// (`Green::node_home`; A-643 refused a target removed after the base). The node is resolved
-  /// before the link's own path is judged, since that judgement compares the node's home with the
-  /// link the head holds there: a link naming no node is refused for that, whatever changed its
-  /// path.
+  /// (`Green::node_home`; A-643 refused a target removed after the base). Permits same-increment
+  /// replacement of an unlinked/renamed-away non-directory or removed directory (permitting
+  /// `home == path` only via [`Self::permits_self_home_hardlink`], `A-947` Round-26 `R25-P2`,
+  /// Round-27 `R26-M3`), and never returns `Ok(None)` when the same increment emits
+  /// `RemoveHardlink` (`A-947` Round 15 `R14-S3`, Round 19 `R18-P2`).
   fn merge_hardlink(
     &self,
     path: &str,
     base: u64,
     (target, made): (&str, Option<&str>),
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
   ) -> Result<Option<Effect>, ConflictWindow> {
-    // A file, directory or symlink already at this path is a different kind — a type conflict. An
-    // existing hard link is not: that is the retarget case decided just below.
-    if self.content.contains_key(path)
-      || self.dirs.contains_key(path)
-      || self.symlinks.contains_key(path)
-      || self.specials.contains_key(path)
-    {
+    let cleared_movable = r.unlinks.contains(path) || renamed_sources.contains(path);
+    let dir_clashes = self.dirs.contains_key(path) && !r.rmdirs.contains(path);
+    let non_dir_clashes = ((self.content.contains_key(path) || self.symlinks.contains_key(path))
+      && !cleared_movable)
+      || (self.specials.contains_key(path) && !r.unlinks.contains(path));
+    if dir_clashes || non_dir_clashes {
       return Err(Green::window(path, MergeConflictClass::TypeChanged));
     }
     let home = match made {
@@ -7219,13 +7753,21 @@ impl Green {
         .node_home(target, base)
         .map_err(|class| Green::window(path, class))?,
     };
-    if self.changed_last(self.hardlink_changed_of(path), path) > base {
+    if home == path && !self.permits_self_home_hardlink(path, target, made, (r, renamed_sources)) {
+      return Err(Green::window(path, MergeConflictClass::TypeChanged));
+    }
+    let replacing_link = cleared_movable && self.hardlinks.contains_key(path);
+    if !replacing_link && self.changed_last(self.hardlink_changed_of(path), path) > base {
       if self.hardlinks.get(path) == Some(&home) {
         return Ok(None);
       }
       return Err(Green::window(path, MergeConflictClass::CreateCreate));
     }
-    Ok(Some(Effect::Hardlink(path.to_owned(), home)))
+    Ok(Some(Effect::Hardlink(
+      path.to_owned(),
+      home,
+      made.is_some(),
+    )))
   }
 
   /// The home now of the node at `path` at version `base`: the file or IPC node a hard link there
@@ -7265,33 +7807,25 @@ impl Green {
   }
 
   /// Merges an xattr set; a differing intervening value for the same `(path, name)` conflicts.
+  /// Refuses `DeleteModify` when `r` removes or replaces the standing node at `path` without
+  /// establishing a metadata-bearing replacement (`A-947` Round-17 `R16-S5` sibling, Round-18
+  /// `R17-P1`), enforces `MetaMeta` on same-kind file-over-file renames (`A-947` Round-19
+  /// `R18-P1`), and never returns `Ok(None)` when a replacement drops old metadata via
+  /// `CommitPhase::Replaced`.
   fn merge_set_xattr(
     &self,
     path: &str,
     name: &str,
     base: u64,
     value: &[u8],
-    established: bool,
+    (r, renamed_sources): (&Resolved, &BTreeSet<String>),
   ) -> Result<Option<Effect>, ConflictWindow> {
-    // The root, the empty path, is always present (A-618, the deriver's `present_directories`).
-    if !path.is_empty()
-      && !self.content.contains_key(path)
-      && !self.dirs.contains_key(path)
-      && !self.specials.contains_key(path)
-      && !established
-    {
-      return Err(Green::window(path, MergeConflictClass::DeleteModify));
+    if let Some(class) = self.metadata_write_refused(path, base, (r, renamed_sources)) {
+      return Err(Green::window(path, class));
     }
-    // An attribute set on a file removed after the work's base was set on a file that no longer
-    // exists (A-631).
-    if !established && self.file_removed_since(path, base) {
-      return Err(Green::window(path, MergeConflictClass::DeleteModify));
-    }
-    if !established && self.special_kind_changed(path, base) {
-      return Err(Green::window(path, MergeConflictClass::TypeChanged));
-    }
+    let replacing = self.metadata_replaces_standing(path, base, (r, renamed_sources));
     let key = (path.to_owned(), name.to_owned());
-    if self.changed_last(self.xattr_changed.get(&key), path) > base {
+    if !replacing && self.changed_last(self.xattr_changed.get(&key), path) > base {
       if self.xattrs.get(path, name).map(Vec::as_slice) == Some(value) {
         return Ok(None);
       }
@@ -7333,12 +7867,16 @@ impl Green {
   /// An IPC creation compares the complete captured metadata, without ever comparing stream
   /// bytes. A different kind is a type conflict; a differing concurrent creation conflicts. A submodule's link moved to
   /// another commit is the same kind with another commit ([`SpecialKind::same_type`](crate::special::SpecialKind::same_type), A-637): accepted, or a
-  /// `CreateCreate` conflict when another work moved it since the base.
+  /// `CreateCreate` conflict when another work moved it since the base. When `unlinked` is set
+  /// (`OpKind::Unlink` + `OpKind::Mknod` on the same path, `A-947` Round-35 `R34-M1`), an equal
+  /// replacement still emits `Effect::Special` so [`CommitPhase::Set`] recreates the node after
+  /// [`CommitPhase::Removed`] unlinks the prior inode.
   fn merge_special(
     &self,
     path: &str,
     base: u64,
     node: SpecialNode,
+    unlinked: bool,
   ) -> Result<Option<Effect>, ConflictWindow> {
     if self.content.contains_key(path)
       || self.dirs.contains_key(path)
@@ -7351,7 +7889,7 @@ impl Green {
       if !current.kind.same_type(node.kind) {
         return Err(Green::window(path, MergeConflictClass::TypeChanged));
       }
-      if current == &node {
+      if !unlinked && current == &node {
         return Ok(None);
       }
     }
@@ -7361,22 +7899,60 @@ impl Green {
     Ok(Some(Effect::Special(path.to_owned(), node)))
   }
 
+  /// Whether another hard link naming `home` besides `path` also declares a handed write in `r`
+  /// (`A-947` Round 25 `R24-P3`): one removed/replaced node can hand writes to at most one heir,
+  /// otherwise `merge_handed` would fork a single inode into multiple unlinked files. Checked in
+  /// [`Green::content_fits`] under `decide_first`'s existing `Footprint::links_naming(&leaving(r))`
+  /// so `judge_computed` stays bit-exact with serial `submit`.
+  fn handed_heir_collides(
+    &self,
+    r: &Resolved,
+    base: u64,
+    (cleared, renamed_sources): (&BTreeSet<String>, &BTreeSet<String>),
+    (path, home): (&str, &str),
+  ) -> bool {
+    self.links_to.get(home).is_some_and(|links| {
+      links.iter().any(|other| {
+        other != path
+          && r.content.contains_key(other)
+          && self.handed_home(r, other, base, (cleared, renamed_sources)) == Some(home)
+      })
+    })
+  }
+
   /// Whether `path`'s content ops fit the content they edit at the increment's base ([`fits_base`]): a created path
-  /// edits nothing, a renamed-into path edits its source, and a link a node passes to with the work's writes edits the
-  /// node's home ([`Green::handed_home`], A-669). `cleared` is the paths the work removes itself ([`Resolved::cleared`]).
+  /// edits nothing, a renamed-into path edits its source (or the file's canonical home on a POSIX no-op same-file
+  /// rename, `A-947` Round 20 `R19-P3`), and a link a node passes to with the work's writes edits the node's home
+  /// ([`Green::handed_home`], A-669). `cleared` is the paths the work removes itself ([`Resolved::cleared`]).
   fn content_fits(
     &self,
     inc: &Increment,
     r: &Resolved,
-    cleared: &BTreeSet<String>,
+    (cleared, renamed_sources): (&BTreeSet<String>, &BTreeSet<String>),
     (path, ops): (&str, &[Op]),
   ) -> bool {
-    let edited = r
-      .renames
-      .get(path)
-      .map(String::as_str)
-      .or_else(|| self.handed_home(r, path, cleared))
-      .unwrap_or(path);
+    let dst_cleared =
+      r.unlinks.contains(path) || r.rmdirs.contains(path) || renamed_sources.contains(path);
+    let edited = match r.renames.get(path) {
+      Some(src) if self.is_noop_rename(src, path, dst_cleared, inc.base) => {
+        if self.hardlinks.contains_key(path)
+          && self.changed_last(self.hardlink_changed_of(path), path) > inc.base
+        {
+          return false;
+        }
+        self.file_named(path)
+      }
+      Some(src) => src.as_str(),
+      None => match self.handed_home(r, path, inc.base, (cleared, renamed_sources)) {
+        Some(home)
+          if self.handed_heir_collides(r, inc.base, (cleared, renamed_sources), (path, home)) =>
+        {
+          return false;
+        }
+        Some(home) => home,
+        None => path,
+      },
+    };
     let base_len = if r.creates.contains(path) {
       0
     } else {
@@ -7453,14 +8029,30 @@ impl Green {
         .any(|(link, target)| target == path && outlived(link))
   }
 
-  /// The home whose node passes with the work's writes to the head's link `path` (A-669): `path` is a hard link at the
-  /// head, the increment declares writes at it and nothing else of it ([`Resolved::declares_more_than_writes`]), and it
-  /// removes the link's home or renames another file onto it. Only the deriver's hand-over declares writes at a link
-  /// (`crate::increment`'s `heirs_of_writes`); any other write at a link stays unfit, as a write through a hard link is
-  /// owed.
-  fn handed_home(&self, r: &Resolved, path: &str, cleared: &BTreeSet<String>) -> Option<&str> {
+  /// The home whose node passes with the work's writes to the head's link `path` (A-669): `path`
+  /// is a hard link at the head, the increment declares writes at it and nothing else of it
+  /// ([`Resolved::declares_more_than_writes`]), the link's home is NOT moved away by a non-no-op
+  /// rename (`!renamed_sources.contains(home)`), and the increment removes the home or overwrites
+  /// it with a non-no-op rename (`!self.noop_same_file(src, home, base)`, `A-947` Round 15
+  /// `R14-B1`, Round 28 `R27-M5`). Only the deriver's hand-over declares writes at a link
+  /// (`crate::increment`'s `heirs_of_writes`); any other write at a link stays unfit, as a write
+  /// through a hard link is owed.
+  fn handed_home(
+    &self,
+    r: &Resolved,
+    path: &str,
+    base: u64,
+    (cleared, renamed_sources): (&BTreeSet<String>, &BTreeSet<String>),
+  ) -> Option<&str> {
     let home = self.hardlinks.get(path)?.as_str();
-    let leaves = r.unlinks.contains(home) || r.renames.contains_key(home);
+    if renamed_sources.contains(home) {
+      return None;
+    }
+    let leaves = r.unlinks.contains(home)
+      || r
+        .renames
+        .get(home)
+        .is_some_and(|src| src != home && !self.noop_same_file(src, home, base));
     (!r.declares_more_than_writes(path, cleared) && leaves).then_some(home)
   }
 
@@ -7526,17 +8118,17 @@ impl Green {
         .saturating_add(SPECIAL_NODE_BYTES);
     }
     self.aside.special(path.clone(), version);
-    self
-      .special_history
-      .entry(path)
-      .or_default()
-      .push((version, Some(node)));
+    push_versioned(
+      self.special_history.entry(path).or_default(),
+      version,
+      Some(node),
+    );
   }
 
-  /// Remove the live inode and its metadata while retaining their historical values.
-  fn remove_special(&mut self, path: String, version: u64) {
+  /// Removes the live IPC inode while retaining its historical value, leaving metadata drop to
+  /// [`CommitPhase::Replaced`] / [`CommitPhase::Emptied`] (or [`Self::remove_special`]).
+  fn remove_special_now(&mut self, path: String, version: u64) {
     self.aside.removed(path.clone(), version);
-    // The inode's own key is marked by its effect; its mode and attributes go with it and are marked here.
     self.mark_special(&path);
     let at = self.seed_of(&self.special_history, &path, &path, version);
     seed(
@@ -7551,12 +8143,13 @@ impl Green {
         .saturating_add(SPECIAL_NODE_BYTES);
     }
     self.aside.special(path.clone(), version);
+    push_versioned(self.special_history.entry(path).or_default(), version, None);
+  }
+
+  /// Remove the live inode and its metadata while retaining their historical values.
+  fn remove_special(&mut self, path: String, version: u64) {
     self.drop_metadata(&path, version);
-    self
-      .special_history
-      .entry(path)
-      .or_default()
-      .push((version, None));
+    self.remove_special_now(path, version);
   }
 
   /// Removes `path`'s mode and attributes, keeping their values in the history and marking what the identity and the
@@ -7577,11 +8170,11 @@ impl Green {
         .identity_aside
         .dirty(IdentityKey::Mode(path.to_owned()));
       self.aside.mode(path.to_owned(), version);
-      self
-        .mode_history
-        .entry(path.to_owned())
-        .or_default()
-        .push((version, None));
+      push_versioned(
+        self.mode_history.entry(path.to_owned()).or_default(),
+        version,
+        None,
+      );
     }
     let attributes: Vec<(String, Vec<u8>)> = self
       .xattrs
@@ -7598,11 +8191,7 @@ impl Green {
         .identity_aside
         .dirty(IdentityKey::Xattr(key.0.clone(), key.1.clone()));
       self.aside.xattr(key.clone(), version);
-      self
-        .xattr_history
-        .entry(key)
-        .or_default()
-        .push((version, None));
+      push_versioned(self.xattr_history.entry(key).or_default(), version, None);
     }
   }
 
@@ -7740,6 +8329,8 @@ impl Green {
   fn commit_step(&mut self, run: &mut CommitRun, spent: &mut dyn FnMut() -> bool) -> bool {
     loop {
       match run.phase {
+        // Same-increment cross-kind replacements drop old metadata before new metadata applies.
+        CommitPhase::Replaced => self.replaced_one(run),
         // The effects' places are where the verdict put them: the node moves and links are added after every one.
         CommitPhase::Effects => match run.effects.next() {
           Some(effect) => {
@@ -7760,24 +8351,25 @@ impl Green {
               *path = effect.path().to_owned();
               self.commit_paths_made = self.commit_paths_made.saturating_add(1);
             }
-            self.apply_effect(effect, run.version, &mut run.staged, name);
+            let post_effect = place >= run.post_effects_at;
+            self.stage_effect(effect, (run.version, post_effect), &mut run.staged, name);
           }
           None => {
-            // The files removed in the order they were staged.
+            // The files and links removed in the order they were staged.
             run.staged.removed.reverse();
             run.phase = CommitPhase::Removed;
           }
         },
         CommitPhase::Removed => match run.staged.removed.pop() {
-          Some(path) => self.remove_file_now(&path, run.version),
+          Some(removal) => self.apply_staged_removal(removal, run.version),
           None => {
-            // The files are set in the order they were staged.
+            // The files and links are set in the order they were staged.
             run.staged.set.reverse();
             run.phase = CommitPhase::Set;
           }
         },
         CommitPhase::Set => match run.staged.set.pop() {
-          Some(file) => self.set_file(file, run.version, &mut run.staged_deltas),
+          Some(write) => self.apply_staged_write(write, run.version, &mut run.staged_deltas),
           None => {
             // The paths emptied in the order they were staged.
             run.staged.emptied.reverse();
@@ -7799,9 +8391,22 @@ impl Green {
     }
   }
 
+  /// Drops old mode and attributes on the next same-increment cross-kind replacement path, one
+  /// path per cooperative unit, before [`CommitPhase::Effects`] applies the replacement node's
+  /// metadata effects so old metadata never leaks onto the new kind.
+  fn replaced_one(&mut self, run: &mut CommitRun) {
+    if let Some(path) = run.replaced.pop() {
+      self.drop_metadata(&path, run.version);
+    }
+    if run.replaced.is_empty() {
+      run.phase = CommitPhase::Effects;
+    }
+  }
+
   /// A commit's end, a unit a step (A-920 piece 1b: 6.6 ms whole at 9,000 files, debug): a path emptied takes its mode
   /// and attributes with it once nothing stands there. A file, a directory or a link this version removed takes them
-  /// once nothing stands at its path (a rename or a file made again in the same version keeps them), as a special's do:
+  /// once nothing stands at its path (a rename onto the path in the same version keeps them; a fresh Create drops them
+  /// in CommitPhase::Replaced), as a special's do:
   /// they are the inode's, so a path made again later starts without them (A-618; a file a client deleted and pushed
   /// again kept the deleted one's mode 0755). Once every one is, the head version advances and its changes are recorded.
   fn emptied_one(&mut self, run: &mut CommitRun) {
@@ -7948,12 +8553,139 @@ impl Green {
       moves.push(Effect::SetXattr(heir_path.clone(), name, value.clone()));
     }
     for link in survivors {
-      moves.push(Effect::Hardlink(link.to_owned(), heir_path.clone()));
+      moves.push(Effect::Hardlink(link.to_owned(), heir_path.clone(), false));
     }
   }
 
-  /// Applies one accepted effect at `version`, but a file's removal or new bytes, which are staged for the end of the
-  /// commit ([`Staged`]), and a copy, which `commit_copies` applied first.
+  /// Stages file, symlink, and hardlink removals/writes into [`Staged`] so all removals run in
+  /// [`CommitPhase::Removed`] strictly before writes in [`CommitPhase::Set`] (`A-947` Round 19
+  /// `R18-P3`), delegating every other effect to [`Self::apply_effect`].
+  fn stage_effect(
+    &mut self,
+    effect: Effect,
+    (version, post_effect): (u64, bool),
+    staged: &mut Staged,
+    name: Option<crate::named::Identity>,
+  ) {
+    match effect {
+      Effect::SetContent(path, bytes, ops, source) => {
+        self.mark_dirty(IdentityKey::File(path.clone()));
+        staged.set.push(StagedWrite::File(StagedFile {
+          path,
+          bytes: bytes.unwrap_or_default(),
+          ops,
+          renamed: matches!(source, ContentSource::Copied(..)),
+          name,
+        }));
+      }
+      Effect::RemoveContent(path) => {
+        self.mark_dirty(IdentityKey::File(path.clone()));
+        staged.emptied.push(path.clone());
+        staged.removed.push(StagedRemoval::Content(path));
+      }
+      Effect::Symlink(path, target) => {
+        self.mark_dirty(IdentityKey::Symlink(path.clone()));
+        staged.set.push(StagedWrite::Symlink(path, target));
+      }
+      Effect::RemoveSymlink(path) => {
+        self.mark_dirty(IdentityKey::Symlink(path.clone()));
+        staged.emptied.push(path.clone());
+        staged.removed.push(StagedRemoval::Symlink(path));
+      }
+      Effect::Hardlink(path, target, made) => {
+        self.mark_dirty(IdentityKey::Hardlink(path.clone()));
+        staged.set.push(StagedWrite::Hardlink {
+          path,
+          target,
+          made,
+          post_effect,
+        });
+      }
+      Effect::RemoveHardlink(path) => {
+        self.mark_dirty(IdentityKey::Hardlink(path.clone()));
+        staged.emptied.push(path.clone());
+        if post_effect {
+          staged.set.push(StagedWrite::RemoveHardlink(path));
+        } else {
+          staged.removed.push(StagedRemoval::Hardlink(path));
+        }
+      }
+      Effect::Special(path, node) => {
+        self.mark_dirty(IdentityKey::Special(path.clone()));
+        staged.set.push(StagedWrite::Special(path, node));
+      }
+      Effect::RemoveSpecial(path) => {
+        self.mark_dirty(IdentityKey::Special(path.clone()));
+        staged.emptied.push(path.clone());
+        staged.removed.push(StagedRemoval::Special(path));
+      }
+      other => self.apply_effect(other, version, staged, name),
+    }
+  }
+
+  /// Applies one staged removal in [`CommitPhase::Removed`] (`A-947` Round 19 `R18-P3`, Round 35
+  /// `R34-M1`).
+  fn apply_staged_removal(&mut self, removal: StagedRemoval, version: u64) {
+    match removal {
+      StagedRemoval::Content(path) => self.remove_file_now(&path, version),
+      StagedRemoval::Symlink(path) => self.remove_symlink_now(path, version),
+      StagedRemoval::Hardlink(path) => self.remove_hardlink_now(path, version),
+      StagedRemoval::Special(path) => self.remove_special_now(path, version),
+    }
+  }
+
+  /// Applies one staged file, symlink, hardlink, or special write in [`CommitPhase::Set`]
+  /// (`A-947` Round 19 `R18-P3`, Round 35 `R34-M1`).
+  fn apply_staged_write(
+    &mut self,
+    write: StagedWrite,
+    version: u64,
+    staged_deltas: &mut Vec<(String, Vec<Op>)>,
+  ) {
+    match write {
+      StagedWrite::File(file) => self.set_file(file, version, staged_deltas),
+      StagedWrite::Symlink(path, target) => self.set_symlink(path, Some(target), version),
+      StagedWrite::Hardlink {
+        path,
+        target,
+        made,
+        post_effect,
+      } => {
+        // Direct work retargeting over an existing hardlink (to another target or a `Made` node)
+        // replaces the prior link binding just like `Unlink + Link`, recording `file_removed` so
+        // stale-base renames from `path` conflict `RenameRename` (`A-947` Round 22 `R21-P4`),
+        // whereas derived `post_effect` repoints preserve the existing inode binding (`A-646`).
+        if !post_effect
+          && self
+            .hardlinks
+            .get(&path)
+            .is_some_and(|old| made || old != &target)
+        {
+          self.aside.removed(path.clone(), version);
+        }
+        self.set_hardlink(path, Some(target), version);
+      }
+      StagedWrite::RemoveHardlink(path) => self.remove_hardlink_now(path, version),
+      StagedWrite::Special(path, node) => self.commit_special(path, node, version),
+    }
+  }
+
+  /// Removes a symlink at `path` in `version`, recording the removal aside and in symlink history.
+  fn remove_symlink_now(&mut self, path: String, version: u64) {
+    self.aside.removed(path.clone(), version);
+    self.set_symlink(path, None, version);
+  }
+
+  /// Removes a hard link at `path` in `version`, recording the removal aside and in hardlink history.
+  fn remove_hardlink_now(&mut self, path: String, version: u64) {
+    self.aside.removed(path.clone(), version);
+    self.set_hardlink(path, None, version);
+  }
+
+  /// Applies one accepted effect immediately at `version`, except a file's removal or new bytes
+  /// (which stage into `staged`) and a copy (which `commit_copies` applied first). Used by
+  /// [`Self::stage_effect`] for non-staged effects and by `copy::clear_tree` for immediate tree
+  /// removals (`RemoveDir`/`RemoveSymlink`).
   ///
   /// A file's new bytes are named `name` when they are the whole of that object ([`named_files`]).
   fn apply_effect(
@@ -7969,16 +8701,18 @@ impl Green {
       Effect::Special(path, node) => self.commit_special(path, node, version),
       Effect::RemoveSpecial(path) => self.remove_special(path, version),
       // Every file's bytes are made by now (`Green::make_mapped`, the commit's first step).
-      Effect::SetContent(path, bytes, ops, source) => staged.set.push(StagedFile {
-        path,
-        bytes: bytes.unwrap_or_default(),
-        ops,
-        renamed: matches!(source, ContentSource::Copied(..)),
-        name,
-      }),
+      Effect::SetContent(path, bytes, ops, source) => {
+        staged.set.push(StagedWrite::File(StagedFile {
+          path,
+          bytes: bytes.unwrap_or_default(),
+          ops,
+          renamed: matches!(source, ContentSource::Copied(..)),
+          name,
+        }));
+      }
       Effect::RemoveContent(path) => {
         staged.emptied.push(path.clone());
-        staged.removed.push(path);
+        staged.removed.push(StagedRemoval::Content(path));
       }
       // Each key's history first records the value it held when its history does not hold it (`seed`: since version
       // 0 by the one history rule, A-534; since a copy, A-586), then its change.
@@ -7988,11 +8722,7 @@ impl Green {
         let at = self.seed_of(&self.dir_history, &path, &path, version);
         seed(&mut self.dir_history, &path, stood, at);
         self.dirs.insert(&path, ());
-        self
-          .dir_history
-          .entry(path)
-          .or_default()
-          .push((version, true));
+        push_versioned(self.dir_history.entry(path).or_default(), version, true);
       }
       Effect::RemoveDir(path) => {
         self.aside.removed(path.clone(), version);
@@ -8002,11 +8732,7 @@ impl Green {
         let at = self.seed_of(&self.dir_history, &path, &path, version);
         seed(&mut self.dir_history, &path, stood, at);
         self.dirs.remove(&path);
-        self
-          .dir_history
-          .entry(path)
-          .or_default()
-          .push((version, false));
+        push_versioned(self.dir_history.entry(path).or_default(), version, false);
       }
       Effect::Mode(path, mode) => {
         self.mark_mode(&path);
@@ -8019,23 +8745,21 @@ impl Green {
         );
         self.modes.insert(&path, mode);
         self.aside.mode(path.clone(), version);
-        self
-          .mode_history
-          .entry(path)
-          .or_default()
-          .push((version, Some(mode)));
+        push_versioned(
+          self.mode_history.entry(path).or_default(),
+          version,
+          Some(mode),
+        );
       }
       Effect::Symlink(path, target) => self.set_symlink(path, Some(target), version),
       Effect::RemoveSymlink(path) => {
-        self.aside.removed(path.clone(), version);
         staged.emptied.push(path.clone());
-        self.set_symlink(path, None, version);
+        self.remove_symlink_now(path, version);
       }
-      Effect::Hardlink(path, target) => self.set_hardlink(path, Some(target), version),
+      Effect::Hardlink(path, target, _) => self.set_hardlink(path, Some(target), version),
       Effect::RemoveHardlink(path) => {
-        self.aside.removed(path.clone(), version);
         staged.emptied.push(path.clone());
-        self.set_hardlink(path, None, version);
+        self.remove_hardlink_now(path, version);
       }
       Effect::SetXattr(path, name, value) => self.set_xattr((path, name), Some(value), version),
       Effect::RemoveXattr(path, name) => self.set_xattr((path, name), None, version),
@@ -8063,11 +8787,11 @@ impl Green {
       }
     }
     self.aside.symlink(path.clone(), version);
-    self
-      .symlink_history
-      .entry(path)
-      .or_default()
-      .push((version, target));
+    push_versioned(
+      self.symlink_history.entry(path).or_default(),
+      version,
+      target,
+    );
   }
 
   /// Sets or removes (`None`) a hard link at `version`, the reverse map of links with it and its history recording the
@@ -8087,11 +8811,11 @@ impl Green {
     };
     relink(&mut self.links_to, &path, old.as_deref(), target.as_deref());
     self.aside.hardlink(path.clone(), version);
-    self
-      .hardlink_history
-      .entry(path)
-      .or_default()
-      .push((version, target));
+    push_versioned(
+      self.hardlink_history.entry(path).or_default(),
+      version,
+      target,
+    );
   }
 
   /// Sets or removes (`None`) an attribute at `version`, its history recording the change.
@@ -8105,11 +8829,7 @@ impl Green {
     let at = self.seed_of(&self.xattr_history, &key, &key.0, version);
     seed(&mut self.xattr_history, &key, before, at);
     self.aside.xattr(key.clone(), version);
-    self
-      .xattr_history
-      .entry(key)
-      .or_default()
-      .push((version, value));
+    push_versioned(self.xattr_history.entry(key).or_default(), version, value);
   }
 
   /// Removes the file at `path` at `version` (a staged removal, or a replaced tree's, A-626): its last value stays in
@@ -8720,7 +9440,8 @@ impl Green {
       Reached::Verdict { units, applied, .. } => {
         // Reached at the head, nothing since: its effects are the ones reached, and so what the chain records of them.
         let unchanged = self.since(computed.at, computed.floor).is_nothing();
-        let units = self.at_head(inc, (computed.at, computed.floor), units);
+        let mut units = self.at_head(inc, (computed.at, computed.floor), units);
+        mark_made_hardlinks(&mut units.effects, inc);
         (units, unchanged.then_some(applied))
       }
     };
@@ -9273,6 +9994,7 @@ impl Green {
       return ApplyStep::More;
     }
     if let Prep::Effects = run.prep {
+      mark_made_hardlinks(&mut run.effects, inc);
       // A file a named run makes whole takes the run's buffer, read for this apply (A-760), with no copy, as a judged
       // verdict's commit does (`Green::commit_held`); every other file is made first, while every buffer is in place.
       run.read = core::mem::take(&mut inc.named.read);
@@ -9536,6 +10258,7 @@ impl Green {
       links: 0,
       moves: None,
       copied: Vec::new(),
+      post_effects_at: run.effects.len(),
       order: PathOrder::default(),
     }));
     None
@@ -9698,31 +10421,11 @@ impl Green {
         let Prep::Beginning(begun) = core::mem::replace(&mut run.prep, Prep::Effects) else {
           return Some(ApplyStep::More);
         };
-        let Beginning {
-          names,
-          copied,
-          order,
-          ..
-        } = *begun;
-        let ranked = usize::try_from(order.ranked).unwrap_or(0);
-        run.commit = Some(CommitRun {
+        run.commit = Some(finish_beginning(
           version,
-          effects: core::mem::take(&mut run.effects).into_iter(),
-          place: 0,
-          names,
-          staged: Staged::default(),
-          changed: ChangedPaths {
-            paths: std::iter::repeat_with(String::new).take(ranked).collect(),
-            slot_of: order.slot_of,
-            copied,
-            links: Vec::new(),
-            at: [0; 3],
-          },
-          entries: Vec::new(),
-          unmarked: Vec::new(),
-          staged_deltas: Vec::new(),
-          phase: CommitPhase::Effects,
-        });
+          core::mem::take(&mut run.effects),
+          *begun,
+        ));
         return Some(ApplyStep::More);
       }
     }
@@ -9737,10 +10440,11 @@ impl Green {
     applied: &[crate::chain_entry::Applied],
   ) -> Vec<Effect> {
     let copies = copy::EntryCopies::of(applied);
-    let effects: Vec<Effect> = applied
+    let mut effects: Vec<Effect> = applied
       .iter()
       .map(|effect| self.effect_of(effect, (inc.post(), &copies)))
       .collect();
+    mark_made_hardlinks(&mut effects, inc);
     self.commit_reads(&effects, inc.post());
     effects
   }
@@ -9846,7 +10550,7 @@ impl Green {
       Applied::Mode(path, mode) => Effect::Mode(path.clone(), *mode),
       Applied::Symlink(path, target) => Effect::Symlink(path.clone(), target.clone()),
       Applied::RemoveSymlink(path) => Effect::RemoveSymlink(path.clone()),
-      Applied::Hardlink(path, target) => Effect::Hardlink(path.clone(), target.clone()),
+      Applied::Hardlink(path, target) => Effect::Hardlink(path.clone(), target.clone(), false),
       Applied::RemoveHardlink(path) => Effect::RemoveHardlink(path.clone()),
       Applied::SetXattr(path, name, value) => {
         Effect::SetXattr(path.clone(), name.clone(), value.clone())
@@ -10668,13 +11372,46 @@ impl Green {
     let removed_links = removed_links(&effects);
     let (handed, refilled) = self.handed_in(&effects);
     let mut out = RestatePartsOut::default();
-    for effect in in_replay_order(effects) {
-      self.restate_part_effect(
-        effect,
-        post_state,
-        (&removed_links, &handed, &refilled),
-        &mut out,
-      );
+    let actions = in_replay_order(self, effects, &handed);
+    let drop_remove_xattr = unreplayable_remove_xattr_paths(self, &actions, &handed);
+    out.pre_remove = PreRemoveXattrs::collect(self, &actions, (&removed_links, &drop_remove_xattr));
+    for action in actions {
+      match action {
+        ReplayAction::Effect(effect) => self.restate_part_effect(
+          effect,
+          post_state,
+          (&removed_links, &handed, &refilled, &drop_remove_xattr),
+          &mut out,
+        ),
+        ReplayAction::LinkFromSurvivor {
+          path,
+          target,
+          from_len,
+          edits,
+          bytes,
+        } => {
+          out.emptied.remove(&path);
+          out.journal.push(crate::increment::VolumeOp::Link {
+            path: path.clone(),
+            target,
+          });
+          out
+            .journal
+            .extend(content_volume_ops(&path, &edits, from_len));
+          out.changed.insert(path, Some(RebasedFile::Whole(bytes)));
+        }
+        ReplayAction::Materialized(entry) => {
+          if let Some((file_path, bytes)) = self.restate_materialized(
+            entry,
+            (&removed_links, &out.copies, &mut out.emptied),
+            &mut out.journal,
+          ) {
+            out
+              .changed
+              .insert(file_path, Some(RebasedFile::Whole(bytes)));
+          }
+        }
+      }
     }
     for (heir, bytes) in heirs {
       out.changed.insert(heir, bytes.map(RebasedFile::Whole));
@@ -10692,25 +11429,40 @@ impl Green {
     &self,
     effect: Effect,
     post_state: crate::named::Post<'_>,
-    (removed_links, handed, refilled): (&BTreeSet<String>, &BTreeSet<String>, &BTreeSet<String>),
+    (removed_links, handed, refilled, drop_remove_xattr): (
+      &BTreeSet<String>,
+      &BTreeSet<String>,
+      &BTreeSet<String>,
+      &BTreeSet<String>,
+    ),
     out: &mut RestatePartsOut,
   ) {
     use crate::increment::VolumeOp;
     let RestatePartsOut {
       copies,
       moved_from,
+      emptied,
+      pre_remove,
       journal,
       changed,
     } = out;
     match effect {
       Effect::Special(path, node) => {
-        if self.specials.contains_key(&path) {
-          journal.push(VolumeOp::Unlink { path: path.clone() });
-        }
-        let mode = self.mode(&path).unwrap_or(0);
-        journal.push(VolumeOp::Mknod { path, node, mode });
+        let standing = self.effective_has_special(&path, copies);
+        pre_remove.emit_before_unlink(&path, standing && !emptied.contains(&path), journal);
+        restate_replace_unlink(standing, &path, emptied, journal);
+        let mode = self.effective_mode(&path, copies).unwrap_or(0);
+        journal.push(VolumeOp::Mknod {
+          path: path.clone(),
+          node,
+          mode,
+        });
+        pre_remove.emit_preserved_special(&path, journal);
       }
-      Effect::RemoveSpecial(path) => journal.push(VolumeOp::Unlink { path }),
+      Effect::RemoveSpecial(path) => {
+        pre_remove.emit_before_unlink(&path, !emptied.contains(&path), journal);
+        vacate_once(path, emptied, journal);
+      }
       Effect::RemoveHardlink(path) | Effect::Mode(path, _) | Effect::SetXattr(path, ..)
         if handed.contains(&path) => {}
       Effect::SetContent(path, bytes, _, ContentSource::Copied(home, edits))
@@ -10721,6 +11473,7 @@ impl Green {
         changed.insert(path, Some(RebasedFile::Whole(bytes.unwrap_or_default())));
       }
       Effect::SetContent(path, bytes, _, ContentSource::Copied(from, edits)) => {
+        emptied.remove(&path);
         let mut whole_changed: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
         self.restate_sourced(
           (path, bytes.unwrap_or_default(), from, edits),
@@ -10732,7 +11485,10 @@ impl Green {
         }
       }
       Effect::SetContent(path, None, ops, ContentSource::Mapped) => {
-        let head_len = self.content.get(&path).map_or(0, |head| head.len());
+        if self.mapped_parts_unchanged(&path, &ops, post_state, (copies, emptied)) {
+          return;
+        }
+        let head_len = self.effective_content_len(&path, copies).unwrap_or(0);
         let restated = content_volume_ops(&path, &ops, head_len);
         let has_journal = !restated.is_empty();
         journal.extend(restated);
@@ -10741,37 +11497,58 @@ impl Green {
           changed.insert(path, Some(parts));
         }
       }
-      Effect::SetContent(path, bytes, ops, _) => {
-        if !self.content.contains_key(&path) {
-          journal.push(VolumeOp::Create { path: path.clone() });
+      Effect::SetContent(path, bytes, ops, source) => {
+        if self.mapped_whole_unchanged(&path, bytes.as_deref(), &source, (copies, emptied)) {
+          return;
         }
-        let head_len = self.content.get(&path).map_or(0, |head| head.len());
-        journal.extend(content_volume_ops(&path, &ops, head_len));
+        let was_emptied = emptied.remove(&path);
+        let standing_len = self.effective_content_len(&path, copies);
+        let absent = standing_len.is_none() || was_emptied;
+        restate_content_ops(&path, &ops, absent, standing_len.unwrap_or(0), journal);
         changed.insert(path, Some(RebasedFile::Whole(bytes.unwrap_or_default())));
       }
       Effect::RemoveContent(path) => {
-        if !moved_from.remove(&path) && !refilled.contains(&path) {
+        let was_moved = moved_from.remove(&path);
+        if emptied.insert(path.clone()) && !was_moved && !refilled.contains(&path) {
           journal.push(VolumeOp::Unlink { path: path.clone() });
         }
         changed.insert(path, None);
       }
-      Effect::MakeDir(path) => journal.push(VolumeOp::Mkdir { path }),
-      Effect::RemoveDir(path) => journal.push(VolumeOp::Rmdir { path }),
-      Effect::Mode(path, mode) => journal.push(VolumeOp::SetMode { path, mode }),
-      Effect::Symlink(path, target) => journal.push(VolumeOp::Symlink { path, target }),
-      Effect::RemoveSymlink(path) | Effect::RemoveHardlink(path) => {
-        journal.push(VolumeOp::Unlink { path });
+      Effect::MakeDir(path) => {
+        emptied.remove(&path);
+        journal.push(VolumeOp::Mkdir { path });
       }
-      Effect::Hardlink(path, target) => {
-        if self.hardlinks.contains_key(&path) && !removed_links.contains(&path) {
-          journal.push(VolumeOp::Unlink { path: path.clone() });
-        }
+      Effect::RemoveDir(path) => {
+        pre_remove.emit_before_rmdir(&path, journal);
+        journal.push(VolumeOp::Rmdir { path });
+      }
+      Effect::Mode(path, mode) => journal.push(VolumeOp::SetMode { path, mode }),
+      Effect::Symlink(path, target) => {
+        restate_replace_unlink(
+          self.effective_has_symlink(&path, copies),
+          &path,
+          emptied,
+          journal,
+        );
+        journal.push(VolumeOp::Symlink { path, target });
+      }
+      Effect::RemoveSymlink(path) | Effect::RemoveHardlink(path) => {
+        vacate_once(path, emptied, journal);
+      }
+      Effect::Hardlink(path, target, _) => {
+        let needs_unlink =
+          self.effective_has_hardlink(&path, copies) && !removed_links.contains(&path);
+        restate_replace_unlink(needs_unlink, &path, emptied, journal);
         journal.push(VolumeOp::Link { path, target });
       }
       Effect::SetXattr(path, name, value) => {
         journal.push(VolumeOp::SetXattr { path, name, value });
       }
-      Effect::RemoveXattr(path, name) => journal.push(VolumeOp::RemoveXattr { path, name }),
+      Effect::RemoveXattr(path, name) => {
+        if pre_remove.should_emit_post(&path, &name, drop_remove_xattr) {
+          journal.push(VolumeOp::RemoveXattr { path, name });
+        }
+      }
       Effect::CopyTree {
         dst,
         from,
@@ -10779,7 +11556,12 @@ impl Green {
         replace,
         ..
       } => {
-        copies.push((dst.clone(), version));
+        emptied.retain(|path| !copy::in_tree(path, &dst));
+        copies.push(RestatedCopy {
+          dst: dst.clone(),
+          from: from.clone(),
+          version,
+        });
         journal.push(VolumeOp::Copy {
           from,
           to: dst,
@@ -10790,26 +11572,202 @@ impl Green {
     }
   }
 
+  /// Translates `path` through the latest restated copy whose destination tree covers it,
+  /// returning `(source_path, copy_version)` (`A-947` Round-35 `R34-M5`).
+  fn copied_origin(&self, path: &str, copies: &[RestatedCopy]) -> Option<(String, u64)> {
+    copies
+      .iter()
+      .rev()
+      .find(|entry| copy::in_tree(path, &entry.dst))
+      .map(|entry| {
+        let rel = copy::relative(path, &entry.dst).unwrap_or_default();
+        (copy::joined(&entry.from, rel), entry.version)
+      })
+  }
+
+  /// Effective standing regular-file length at `path` on the volume after earlier restated copies
+  /// (`A-947` Round-35 `R34-M5`).
+  fn effective_content_len(&self, path: &str, copies: &[RestatedCopy]) -> Option<u64> {
+    match self.copied_origin(path, copies) {
+      Some((src, version)) => self
+        .content_len_at(&src, version)
+        .map(|len| u64::try_from(len).unwrap_or(u64::MAX)),
+      None => self.content.get(path).map(|held| held.len()),
+    }
+  }
+
+  /// Whether a special node effectively stands at `path` after earlier restated copies (`A-947`
+  /// Round-35 `R34-M5`).
+  fn effective_has_special(&self, path: &str, copies: &[RestatedCopy]) -> bool {
+    match self.copied_origin(path, copies) {
+      Some((src, version)) => self.special_at(&src, version).is_some(),
+      None => self.specials.contains_key(path),
+    }
+  }
+
+  /// Whether a symlink effectively stands at `path` after earlier restated copies (`A-947`
+  /// Round-35 `R34-M5`).
+  fn effective_has_symlink(&self, path: &str, copies: &[RestatedCopy]) -> bool {
+    match self.copied_origin(path, copies) {
+      Some((src, version)) => self.symlink_at(&src, version).is_some(),
+      None => self.symlinks.contains_key(path),
+    }
+  }
+
+  /// Effective mode at `path` after earlier restated copies (`A-947` Round-35 `R34-M5`).
+  fn effective_mode(&self, path: &str, copies: &[RestatedCopy]) -> Option<u32> {
+    match self.copied_origin(path, copies) {
+      Some((src, version)) => self.mode_at(&src, version),
+      None => self.mode(path),
+    }
+  }
+
+  /// Whether a hard link effectively stands at `path` after earlier restated copies (copies never
+  /// bring hard links, `A-586`; `A-947` Round-35 `R34-M5`).
+  fn effective_has_hardlink(&self, path: &str, copies: &[RestatedCopy]) -> bool {
+    !under_restated_copy(path, copies) && self.hardlinks.contains_key(path)
+  }
+
+  /// All xattrs held by `path` at `version` (reconstructed via `xattr_history` and live HEAD
+  /// `xattrs` for historical versions, matching [`Self::entries_at`]).
+  fn xattrs_at(&self, path: &str, version: u64) -> Vec<(String, Vec<u8>)> {
+    if version >= self.head() {
+      return self
+        .xattrs
+        .of(path)
+        .map(|(name, value)| (name, value.clone()))
+        .collect();
+    }
+    let from = (path.to_owned(), String::new());
+    let recorded = self
+      .xattr_history
+      .range(from..)
+      .take_while(|((attr_path, _), _)| attr_path == path)
+      .map(|((_, name), _)| name.clone());
+    let names: Vec<String> =
+      union_keys(self.xattrs.of(path).map(|(name, _)| name), recorded).collect();
+    names
+      .into_iter()
+      .filter_map(|name| {
+        self
+          .xattr_at(path, &name, version)
+          .map(|value| (name, value))
+      })
+      .collect()
+  }
+
+  /// Whether an in-place resident `ContentSource::Mapped` edit leaves HEAD bytes unchanged, so
+  /// neither `journal` nor `changed` should carry a no-op write (`A-202`, `A-947` Round-26
+  /// `R25-P3`).
+  fn mapped_parts_unchanged(
+    &self,
+    path: &str,
+    ops: &[Op],
+    post_state: crate::named::Post<'_>,
+    (copies, emptied): (&[RestatedCopy], &BTreeSet<String>),
+  ) -> bool {
+    !emptied.contains(path)
+      && !under_restated_copy(path, copies)
+      && matches!(
+        self.content.get(path),
+        Some(Content::Bytes(head)) if ops_match_head(head, ops, post_state)
+      )
+  }
+
+  /// Whether a materialized `ContentSource::Mapped` edit is an in-place no-op whose final bytes
+  /// equal HEAD (`A-202`, `A-947` Round-26 `R25-P3`).
+  fn mapped_whole_unchanged(
+    &self,
+    path: &str,
+    bytes: Option<&[u8]>,
+    source: &ContentSource,
+    (copies, emptied): (&[RestatedCopy], &BTreeSet<String>),
+  ) -> bool {
+    matches!(source, ContentSource::Mapped)
+      && !emptied.contains(path)
+      && !under_restated_copy(path, copies)
+      && self.content.contains_key(path)
+      && same_content(bytes, self.content.get(path))
+  }
+
+  /// Emits journal ops for a cycle-broken `Base` hardlink materialized directly from its canonical
+  /// HEAD inode (`A-947` Round 24 `R23-P1`), returning `Some((path, bytes))` for regular files.
+  /// Freshly `Create`d regular files never emit `VolumeOp::RemoveXattr` (POSIX freshly created
+  /// inodes have zero xattrs so `removexattr` fails with `ENOATTR`/`ENODATA`, and `recompose ->
+  /// resubmit` already clears prior HEAD xattrs via `PathOrder::flush_replaced`, `A-947` Round-31
+  /// `R30-M2`).
+  fn restate_materialized(
+    &self,
+    entry: MaterializedEntry,
+    (removed_links, copies, emptied): (&BTreeSet<String>, &[RestatedCopy], &mut BTreeSet<String>),
+    journal: &mut Vec<crate::increment::VolumeOp>,
+  ) -> Option<(String, Vec<u8>)> {
+    use crate::increment::VolumeOp;
+    let MaterializedEntry {
+      path,
+      node,
+      mode,
+      xattrs,
+    } = entry;
+    let needs_unlink = self.effective_has_hardlink(&path, copies) && !removed_links.contains(&path);
+    restate_replace_unlink(needs_unlink, &path, emptied, journal);
+    match node {
+      MaterializedNode::File(bytes) => {
+        journal.push(VolumeOp::Create { path: path.clone() });
+        if !bytes.is_empty() {
+          journal.push(VolumeOp::Insert {
+            path: path.clone(),
+            at: 0,
+            len: len_of(&bytes),
+          });
+        }
+        if let Some(file_mode) = mode {
+          journal.push(VolumeOp::SetMode {
+            path: path.clone(),
+            mode: file_mode,
+          });
+        }
+        for (name, value) in xattrs {
+          journal.push(VolumeOp::SetXattr {
+            path: path.clone(),
+            name,
+            value,
+          });
+        }
+        Some((path, bytes))
+      }
+      MaterializedNode::Special(spec) => {
+        // Any absent HEAD xattrs on an unshared standing same-type special node were emitted
+        // pre-unlink via `PreRemoveXattrs` before `Unlink` so POSIX/APFS replay never hits
+        // `ENOATTR` on this freshly `mknod`'d inode (`A-947` Round-34 `R33-M1`, Round-35 `R34-M1`).
+        journal.push(VolumeOp::Mknod {
+          path: path.clone(),
+          node: spec,
+          mode: mode.unwrap_or(0),
+        });
+        for (name, value) in xattrs {
+          journal.push(VolumeOp::SetXattr {
+            path: path.clone(),
+            name,
+            value,
+          });
+        }
+        None
+      }
+    }
+  }
+
   /// Drops unchanged whole files from `changed` unless their restated journal writes them (keeping `Own` bytes).
   fn prune_unchanged_rebased(
     &self,
     journal: &[crate::increment::VolumeOp],
     changed: &mut BTreeMap<String, Option<RebasedFile>>,
   ) {
-    use crate::increment::VolumeOp;
-    let journal_content_paths: BTreeSet<&str> = journal
-      .iter()
-      .filter_map(|op| match op {
-        VolumeOp::Overwrite { path, .. }
-        | VolumeOp::Insert { path, .. }
-        | VolumeOp::Extend { path, .. } => Some(path.as_str()),
-        _ => None,
-      })
-      .collect();
+    let written = journal_content_paths(journal);
     changed.retain(|path, after| match after {
       Some(RebasedFile::Parts { .. }) => true,
       Some(RebasedFile::Whole(bytes)) => {
-        journal_content_paths.contains(path.as_str())
+        written.contains(path.as_str())
           || !same_content(Some(bytes.as_slice()), self.content.get(path))
       }
       None => !same_content(None, self.content.get(path)),
@@ -10854,16 +11812,22 @@ impl Green {
     }
   }
 
-  /// The links a version's effects hand a node to with the work's writes ([`Green::merge_handed`]: a copy into the
-  /// head's link that names its source, which no rename makes, since a rename between two names of one file does
-  /// nothing), and those nodes' homes that a rename refills (a copy from another file into the home) (A-669).
+  /// The links a version's effects hand a node to with the work's writes ([`Green::merge_handed`]:
+  /// a copy into the head's link immediately paired with `RemoveHardlink(path)`, never confused
+  /// with a cleared-destination rename `Rename(b -> a)` onto `a`'s vacated link, `A-947` Round 22
+  /// `R21-P5`), and those nodes' homes that a rename refills (a copy from another file into the
+  /// home) (A-669).
   fn handed_in(&self, effects: &[Effect]) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut handed = BTreeSet::new();
     let mut homes = BTreeSet::new();
     let mut copied_into = BTreeSet::new();
-    for effect in effects {
+    for (idx, effect) in effects.iter().enumerate() {
       if let Effect::SetContent(path, _, _, ContentSource::Copied(from, _)) = effect {
-        if self.hardlinks.get(path) == Some(from) {
+        let followed_by_unlink_heir = matches!(
+          effects.get(idx.saturating_add(1)),
+          Some(Effect::RemoveHardlink(removed)) if removed == path
+        );
+        if followed_by_unlink_heir && self.hardlinks.get(path) == Some(from) {
           handed.insert(path.clone());
           homes.insert(from.clone());
         } else {
@@ -10876,10 +11840,13 @@ impl Green {
   }
 
   /// Restates the accepted effects of a clean rebase as the work's changes over the head and its
-  /// journal: each content effect's file, kept only where it ends different from the head's; the
-  /// journal is the effects as declared operations in head coordinates (a content op keeps its mapped
-  /// range, a file new to the head is created first), in the order a volume with real inodes replays
-  /// them ([`in_replay_order`], A-663): each hard link where the node it names still stands at the name
+  /// journal: each content effect's file, omitting pure in-place byte-identical `Mapped` edits
+  /// from both `journal` and `changed` (`A-202`, `A-947` Round-26 `R25-P3`) while retaining every
+  /// file whose bytes differ from the head or whose structural recreation/swap/survivor-link edit
+  /// emits content-writing ops in `journal` (`A-947` Round-23 `R22-P3`); the journal is the effects
+  /// as declared operations in head coordinates (a content op keeps its mapped range, a file new to
+  /// the head is created first), in the order a volume with real inodes replays them
+  /// ([`in_replay_order`], A-663): each hard link where the node it names still stands at the name
   /// it names it by, and one made where the head holds another after that one's removal. A node handed
   /// on to a link with the work's writes is restated as the work made it, the writes on its home and
   /// then the home's removal ([`Green::handed_in`], A-669). A node the work's removal or replacement
@@ -10891,14 +11858,9 @@ impl Green {
     to: u64,
     post_state: crate::named::Post<'_>,
   ) -> Rebased {
-    use crate::increment::VolumeOp;
     self.make_mapped(&mut effects, post_state, &[]);
     // The links the version's removals and replacements hand a node to, as the commit hands it on (A-669's rule).
     let heirs = self.heirs_of(&effects);
-    let mut changed: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
-    let mut journal: Vec<VolumeOp> = Vec::new();
-    // The sources of the renames restated: each one's removal is the rename's, not an unlink of its own.
-    let mut moved_from: BTreeSet<String> = BTreeSet::new();
     // The head's links the effects remove themselves (a link's rename over one): a link made at such a name follows
     // that removal and needs none of its own.
     let removed_links = removed_links(&effects);
@@ -10907,163 +11869,2737 @@ impl Green {
     // it), since a volume's link names the node already. The link's removal and the node's mode and attributes at it
     // are the commit's.
     let (handed, refilled) = self.handed_in(&effects);
-    // The copies restated so far, each destination with its source's version: a file set beneath one from its source
-    // is the work's edit there, restated over what the copy brings (A-626 part 4, `copy_restate`).
-    let mut copies: Vec<(String, u64)> = Vec::new();
-    for effect in in_replay_order(effects) {
-      match effect {
-        Effect::Special(path, node) => {
-          if self.specials.contains_key(&path) {
-            journal.push(VolumeOp::Unlink { path: path.clone() });
-          }
-          let mode = self.mode(&path).unwrap_or(0);
-          journal.push(VolumeOp::Mknod { path, node, mode });
-        }
-        Effect::RemoveSpecial(path) => journal.push(VolumeOp::Unlink { path }),
-        Effect::RemoveHardlink(path) | Effect::Mode(path, _) | Effect::SetXattr(path, ..)
-          if handed.contains(&path) => {}
-        Effect::SetContent(path, bytes, _, ContentSource::Copied(home, edits))
-          if handed.contains(&path) =>
+    let mut out = RestateWholeOut::default();
+    let actions = in_replay_order(self, effects, &handed);
+    let drop_remove_xattr = unreplayable_remove_xattr_paths(self, &actions, &handed);
+    out.pre_remove = PreRemoveXattrs::collect(self, &actions, (&removed_links, &drop_remove_xattr));
+    for action in actions {
+      self.restate_whole_action(
+        action,
+        (&removed_links, &handed, &refilled, &drop_remove_xattr),
+        &mut out,
+      );
+    }
+    // After the work's own changes, as the commit applies its node moves after the version's effects.
+    out.changed.extend(heirs);
+    // Keep every path whose bytes differ from the head AND every `Some` entry read by content
+    // writes in `journal` (`A-947` Round 23 `R22-P3`, matching `prune_unchanged_rebased`).
+    let written = journal_content_paths(&out.journal);
+    out.changed.retain(|path, after| match after {
+      Some(bytes) => {
+        written.contains(path.as_str())
+          || !same_content(Some(bytes.as_slice()), self.content.get(path))
+      }
+      None => !same_content(None, self.content.get(path)),
+    });
+    Rebased::Rebased {
+      version: to,
+      changed: out.changed,
+      journal: out.journal,
+    }
+  }
+
+  /// Restates one [`ReplayAction`] into `out` for [`Green::rebased_from`].
+  fn restate_whole_action(
+    &self,
+    action: ReplayAction,
+    (removed_links, handed, refilled, drop_remove_xattr): (
+      &BTreeSet<String>,
+      &BTreeSet<String>,
+      &BTreeSet<String>,
+      &BTreeSet<String>,
+    ),
+    out: &mut RestateWholeOut,
+  ) {
+    use crate::increment::VolumeOp;
+    let RestateWholeOut {
+      copies,
+      moved_from,
+      emptied,
+      pre_remove,
+      journal,
+      changed,
+    } = out;
+    let effect = match action {
+      ReplayAction::Effect(effect) => effect,
+      ReplayAction::LinkFromSurvivor {
+        path,
+        target,
+        from_len,
+        edits,
+        bytes,
+      } => {
+        emptied.remove(&path);
+        journal.push(VolumeOp::Link {
+          path: path.clone(),
+          target,
+        });
+        journal.extend(content_volume_ops(&path, &edits, from_len));
+        changed.insert(path, Some(bytes));
+        return;
+      }
+      ReplayAction::Materialized(entry) => {
+        if let Some((file_path, bytes)) =
+          self.restate_materialized(entry, (removed_links, copies, emptied), journal)
         {
-          let home_len = self.content.get(&home).map_or(0, |held| held.len());
-          journal.extend(content_volume_ops(&home, &edits, home_len));
-          changed.insert(path, Some(bytes.unwrap_or_default()));
+          changed.insert(file_path, Some(bytes));
         }
-        // A rename is restated as the rename it is, in head coordinates, as the composer states one (one `Rename`,
-        // replacing whatever the head holds there): its whole-file insert stands for bytes supplied by the move, and
-        // replayed over a head that holds the destination it would add them to that file's own. A file beneath a copy
-        // names its source in the copied tree too, and is the work's edit there (`Green::restate_sourced`).
-        Effect::SetContent(path, bytes, _, ContentSource::Copied(from, edits)) => self
-          .restate_sourced(
-            (path, bytes.unwrap_or_default(), from, edits),
-            (&copies, &mut moved_from),
-            (&mut journal, &mut changed),
-          ),
-        Effect::SetContent(path, bytes, ops, _) => {
-          if !self.content.contains_key(&path) {
-            journal.push(VolumeOp::Create { path: path.clone() });
-          }
-          let head_len = self.content.get(&path).map_or(0, |head| head.len());
-          journal.extend(content_volume_ops(&path, &ops, head_len));
-          changed.insert(path, Some(bytes.unwrap_or_default()));
+        return;
+      }
+    };
+    match effect {
+      Effect::Special(path, node) => {
+        let standing = self.effective_has_special(&path, copies);
+        pre_remove.emit_before_unlink(&path, standing && !emptied.contains(&path), journal);
+        restate_replace_unlink(standing, &path, emptied, journal);
+        let mode = self.effective_mode(&path, copies).unwrap_or(0);
+        journal.push(VolumeOp::Mknod {
+          path: path.clone(),
+          node,
+          mode,
+        });
+        pre_remove.emit_preserved_special(&path, journal);
+      }
+      Effect::RemoveSpecial(path) => {
+        pre_remove.emit_before_unlink(&path, !emptied.contains(&path), journal);
+        vacate_once(path, emptied, journal);
+      }
+      Effect::RemoveHardlink(path) | Effect::Mode(path, _) | Effect::SetXattr(path, ..)
+        if handed.contains(&path) => {}
+      Effect::SetContent(path, bytes, _, ContentSource::Copied(home, edits))
+        if handed.contains(&path) =>
+      {
+        let home_len = self.content.get(&home).map_or(0, |held| held.len());
+        journal.extend(content_volume_ops(&home, &edits, home_len));
+        changed.insert(path, Some(bytes.unwrap_or_default()));
+      }
+      Effect::SetContent(path, bytes, _, ContentSource::Copied(from, edits)) => {
+        emptied.remove(&path);
+        self.restate_sourced(
+          (path, bytes.unwrap_or_default(), from, edits),
+          (copies, moved_from),
+          (journal, changed),
+        );
+      }
+      Effect::SetContent(path, bytes, ops, source) => {
+        if self.mapped_whole_unchanged(&path, bytes.as_deref(), &source, (copies, emptied)) {
+          return;
         }
-        Effect::RemoveContent(path) => {
-          if !moved_from.remove(&path) && !refilled.contains(&path) {
-            journal.push(VolumeOp::Unlink { path: path.clone() });
-          }
-          changed.insert(path, None);
+        let was_emptied = emptied.remove(&path);
+        let standing_len = self.effective_content_len(&path, copies);
+        let absent = standing_len.is_none() || was_emptied;
+        restate_content_ops(&path, &ops, absent, standing_len.unwrap_or(0), journal);
+        changed.insert(path, Some(bytes.unwrap_or_default()));
+      }
+      Effect::RemoveContent(path) => {
+        let was_moved = moved_from.remove(&path);
+        if emptied.insert(path.clone()) && !was_moved && !refilled.contains(&path) {
+          journal.push(VolumeOp::Unlink { path: path.clone() });
         }
-        Effect::MakeDir(path) => journal.push(VolumeOp::Mkdir { path }),
-        Effect::RemoveDir(path) => journal.push(VolumeOp::Rmdir { path }),
-        Effect::Mode(path, mode) => journal.push(VolumeOp::SetMode { path, mode }),
-        Effect::Symlink(path, target) => journal.push(VolumeOp::Symlink { path, target }),
-        Effect::RemoveSymlink(path) | Effect::RemoveHardlink(path) => {
-          journal.push(VolumeOp::Unlink { path });
+        changed.insert(path, None);
+      }
+      Effect::MakeDir(path) => {
+        emptied.remove(&path);
+        journal.push(VolumeOp::Mkdir { path });
+      }
+      Effect::RemoveDir(path) => {
+        pre_remove.emit_before_rmdir(&path, journal);
+        journal.push(VolumeOp::Rmdir { path });
+      }
+      Effect::Mode(path, mode) => journal.push(VolumeOp::SetMode { path, mode }),
+      Effect::Symlink(path, target) => {
+        restate_replace_unlink(
+          self.effective_has_symlink(&path, copies),
+          &path,
+          emptied,
+          journal,
+        );
+        journal.push(VolumeOp::Symlink { path, target });
+      }
+      Effect::RemoveSymlink(path) | Effect::RemoveHardlink(path) => {
+        vacate_once(path, emptied, journal);
+      }
+      Effect::Hardlink(path, target, _) => {
+        let needs_unlink =
+          self.effective_has_hardlink(&path, copies) && !removed_links.contains(&path);
+        restate_replace_unlink(needs_unlink, &path, emptied, journal);
+        journal.push(VolumeOp::Link { path, target });
+      }
+      Effect::SetXattr(path, name, value) => {
+        journal.push(VolumeOp::SetXattr { path, name, value });
+      }
+      Effect::RemoveXattr(path, name) => {
+        if pre_remove.should_emit_post(&path, &name, drop_remove_xattr) {
+          journal.push(VolumeOp::RemoveXattr { path, name });
         }
-        Effect::Hardlink(path, target) => {
-          // A link made where the head holds another replaces it: the old link goes first, since a volume refuses a
-          // name already held, and so does the deriver composing the journal again (`LinkOverExisting`; A-663).
-          if self.hardlinks.contains_key(&path) && !removed_links.contains(&path) {
-            journal.push(VolumeOp::Unlink { path: path.clone() });
-          }
-          journal.push(VolumeOp::Link { path, target });
-        }
-        Effect::SetXattr(path, name, value) => {
-          journal.push(VolumeOp::SetXattr { path, name, value });
-        }
-        Effect::RemoveXattr(path, name) => journal.push(VolumeOp::RemoveXattr { path, name }),
-        // A copy as the deriver's copy (A-626 part 4): the verdict's copies come first, so what the work does beneath
-        // one is restated after it, against what it brings.
-        Effect::CopyTree {
-          dst,
+      }
+      Effect::CopyTree {
+        dst,
+        from,
+        version,
+        replace,
+        ..
+      } => {
+        emptied.retain(|path| !copy::in_tree(path, &dst));
+        copies.push(RestatedCopy {
+          dst: dst.clone(),
+          from: from.clone(),
+          version,
+        });
+        journal.push(VolumeOp::Copy {
           from,
+          to: dst,
           version,
           replace,
-          ..
-        } => {
-          copies.push((dst.clone(), version));
-          journal.push(VolumeOp::Copy {
-            from,
-            to: dst,
-            version,
-            replace,
-          });
+        });
+      }
+    }
+  }
+}
+
+/// Emits `VolumeOp::Create` (when `absent` on the volume or emptied earlier in this rebase) and
+/// restated content ops over `standing_len` (`0` when newly created) for [`Green::rebased_from`]
+/// and [`Green::rebased_from_parts`] (`A-947` Round 20 `R19-P2`, Round 35 `R34-M5`).
+fn restate_content_ops(
+  path: &str,
+  ops: &[Op],
+  absent: bool,
+  standing_len: u64,
+  journal: &mut Vec<crate::increment::VolumeOp>,
+) {
+  if absent {
+    journal.push(crate::increment::VolumeOp::Create {
+      path: path.to_owned(),
+    });
+  }
+  let head_len = if absent { 0 } else { standing_len };
+  journal.extend(content_volume_ops(path, ops, head_len));
+}
+
+/// Whether `path` lies inside any destination tree restated by an earlier `VolumeOp::Copy`.
+fn under_restated_copy(path: &str, copies: &[RestatedCopy]) -> bool {
+  copies.iter().any(|entry| copy::in_tree(path, &entry.dst))
+}
+
+/// Whether `head[in_start..in_start + len]` equals `head[out_pos..out_pos + len]`, short-circuiting
+/// identical-offset self-comparisons in O(1).
+fn head_slice_matches(head: &[u8], in_start: u64, out_pos: u64, len: u64) -> bool {
+  if len == 0 || in_start == out_pos {
+    return true;
+  }
+  let (Ok(src), Ok(dst), Ok(count)) = (
+    usize::try_from(in_start),
+    usize::try_from(out_pos),
+    usize::try_from(len),
+  ) else {
+    return false;
+  };
+  let Some(lhs) = src.checked_add(count).and_then(|end| head.get(src..end)) else {
+    return false;
+  };
+  let Some(rhs) = dst.checked_add(count).and_then(|end| head.get(dst..end)) else {
+    return false;
+  };
+  lhs == rhs
+}
+
+/// Whether `post_state.span(src, len)` equals `head[out_pos..]`, returning the matched byte count.
+fn post_span_matches_head(
+  head: &[u8],
+  out_pos: u64,
+  post_state: crate::named::Post<'_>,
+  (src, len): (u64, u64),
+) -> Option<u64> {
+  let bytes = post_state.span(src, len);
+  let dst = usize::try_from(out_pos).ok()?;
+  let end = dst.checked_add(bytes.len())?;
+  (head.get(dst..end) == Some(bytes.as_ref())).then_some(len_of(&bytes))
+}
+
+/// Whether `apply(head, ops, post_state) == head` without allocating or scanning unshifted head
+/// bytes (O(edit_size) for unshifted overwrites, `A-947` Round-26 `R25-P3`).
+fn ops_match_head(head: &[u8], ops: &[Op], post_state: crate::named::Post<'_>) -> bool {
+  let head_len = len_of(head);
+  if made_len(head_len, ops, post_state.len()) != head_len {
+    return false;
+  }
+  let (mut pos, mut out) = (0u64, 0u64);
+  for op in ops {
+    if op.at > pos {
+      let clamped_pos = pos.min(head_len);
+      let gap = op.at.min(head_len).saturating_sub(clamped_pos);
+      if !head_slice_matches(head, clamped_pos, out, gap) {
+        return false;
+      }
+      out = out.saturating_add(gap);
+      pos = op.at;
+    }
+    match op.kind {
+      OpKind::Delete => pos = pos.saturating_add(op.len),
+      OpKind::Truncate => pos = head_len,
+      OpKind::Overwrite | OpKind::Insert | OpKind::Extend => {
+        let Some(written) = post_span_matches_head(head, out, post_state, (op.src, op.len)) else {
+          return false;
+        };
+        out = out.saturating_add(written);
+        if op.kind == OpKind::Overwrite {
+          pos = pos.saturating_add(op.len);
+        }
+      }
+      _ => {}
+    }
+  }
+  let tail = head_len.saturating_sub(pos);
+  head_slice_matches(head, pos, out, tail) && out.saturating_add(tail) == head_len
+}
+
+/// Records `path` as emptied and emits at most one `VolumeOp::Unlink` per vacate cycle (`A-947`
+/// Round-25 `R24-P3`).
+fn vacate_once(
+  path: String,
+  emptied: &mut BTreeSet<String>,
+  journal: &mut Vec<crate::increment::VolumeOp>,
+) {
+  if emptied.insert(path.clone()) {
+    journal.push(crate::increment::VolumeOp::Unlink { path });
+  }
+}
+
+/// Clears `path` from `emptied` and emits `VolumeOp::Unlink` only when `existed` at HEAD and
+/// `path` was not already vacated earlier in this rebase (`A-947` Round-25 `R24-P3`).
+fn restate_replace_unlink(
+  existed: bool,
+  path: &str,
+  emptied: &mut BTreeSet<String>,
+  journal: &mut Vec<crate::increment::VolumeOp>,
+) {
+  let was_emptied = emptied.remove(path);
+  if existed && !was_emptied {
+    journal.push(crate::increment::VolumeOp::Unlink {
+      path: path.to_owned(),
+    });
+  }
+}
+
+/// Paths whose post-rebase bytes are read by restated content-writing operations in `journal`
+/// (`A-947` Round 23 `R22-P3`).
+fn journal_content_paths(journal: &[crate::increment::VolumeOp]) -> BTreeSet<&str> {
+  use crate::increment::VolumeOp;
+  journal
+    .iter()
+    .filter_map(|op| match op {
+      VolumeOp::Overwrite { path, .. }
+      | VolumeOp::Insert { path, .. }
+      | VolumeOp::Extend { path, .. } => Some(path.as_str()),
+      _ => None,
+    })
+    .collect()
+}
+
+/// Restores `made = true` on any [`Effect::Hardlink`] reconstructed from [`Applied::Hardlink`]
+/// whose `(path, target)` came from a `NodeOrigin::Made` link in `inc` (`A-947` Round 21
+/// `R20-P2`), keeping chain-entry and `computed_wire` formats unchanged while preserving exact
+/// primary/replica parity in `NodeMoves` and `in_replay_order`.
+fn mark_made_hardlinks(effects: &mut [Effect], inc: &Increment) {
+  if inc.doc.nodes.node(0).is_none()
+    || !effects
+      .iter()
+      .any(|effect| matches!(effect, Effect::Hardlink(_, _, false)))
+  {
+    return;
+  }
+  let resolved = Green::resolve(inc);
+  for effect in effects {
+    if let Effect::Hardlink(path, target, made) = effect
+      && !*made
+      && let Some(link) = resolved.hardlinks.get(path.as_str())
+      && let Some((_, Some(home))) = resolved.link_node(link)
+      && home == target.as_str()
+    {
+      *made = true;
+    }
+  }
+}
+
+/// Payload materialized from a canonical HEAD inode when a cyclic `Base` hardlink has no acyclic
+/// surviving HEAD alias (`A-947` Round 24 `R23-P1`).
+enum MaterializedNode {
+  File(Vec<u8>),
+  Special(SpecialNode),
+}
+
+/// Complete materialized regular-file or special-node entry emitted for a cycle-broken `Base`
+/// hardlink (`A-947` Round 24 `R23-P1`).
+struct MaterializedEntry {
+  path: String,
+  node: MaterializedNode,
+  mode: Option<u32>,
+  xattrs: Vec<(String, Vec<u8>)>,
+}
+
+/// One emitted action from [`in_replay_order`]: either a restated [`Effect`], a cycle-broken
+/// regular-file rename restored via `VolumeOp::Link` against a surviving hardlink of its source
+/// followed by any mapped post-rename edits (`A-947` Round 22 `R21-P2`), or a cycle-broken `Base`
+/// hardlink materialized directly from its canonical HEAD inode (`A-947` Round 24 `R23-P1`).
+enum ReplayAction {
+  Effect(Effect),
+  LinkFromSurvivor {
+    path: String,
+    target: String,
+    from_len: u64,
+    edits: Vec<Op>,
+    bytes: Vec<u8>,
+  },
+  Materialized(MaterializedEntry),
+}
+
+/// One atomic unit in [`in_replay_order`]: either a single action, or a regular-file rename paired
+/// with its immediate source removal (`SetContent(dst, Copied(from))` + `RemoveContent(from)`) so
+/// topological ordering never splits a rename from its source removal (`A-947` Round 21 `R20-P3`,
+/// Round 22 `R21-P1`/`R21-P2`/`R21-P3`/`R21-P5`).
+struct ReplayStep {
+  action: ReplayAction,
+  paired_removal: Option<Effect>,
+  /// Explicit prerequisite step (an unbroken rename or a new `Base` hardlink whose output this
+  /// step links to).
+  depends_on: Option<usize>,
+  /// Path whose `vacates` must run strictly after this step (keeps a HEAD alias alive until a
+  /// retargeted `Base` hardlink attaches to it).
+  keep_alive: Option<String>,
+}
+
+impl ReplayStep {
+  /// The path this step removes or moves away from, freeing that name for a later occupation.
+  fn vacates(&self, handed: &BTreeSet<String>) -> Option<&str> {
+    let ReplayAction::Effect(primary) = &self.action else {
+      return None;
+    };
+    match primary {
+      Effect::RemoveContent(path)
+      | Effect::RemoveSymlink(path)
+      | Effect::RemoveSpecial(path)
+      | Effect::RemoveDir(path) => Some(path.as_str()),
+      Effect::RemoveHardlink(path) if !handed.contains(path) => Some(path.as_str()),
+      Effect::SetContent(_, _, _, ContentSource::Copied(from, _))
+        if self.paired_removal.is_some() =>
+      {
+        Some(from.as_str())
+      }
+      _ => None,
+    }
+  }
+
+  /// The path this step creates or moves a node into (including `CopyTree { dst, .. }`,
+  /// `A-947` Round 22 `R21-P3`).
+  fn occupies(&self, handed: &BTreeSet<String>, roots: &[&str]) -> Option<&str> {
+    match &self.action {
+      ReplayAction::LinkFromSurvivor { path, .. }
+      | ReplayAction::Materialized(MaterializedEntry { path, .. }) => Some(path.as_str()),
+      ReplayAction::Effect(primary) => match primary {
+        Effect::SetContent(path, _, _, ContentSource::Created(_))
+        | Effect::MakeDir(path)
+        | Effect::Symlink(path, _)
+        | Effect::Hardlink(path, _, _)
+        | Effect::Special(path, _)
+        | Effect::CopyTree { dst: path, .. } => Some(path.as_str()),
+        Effect::SetContent(path, _, _, ContentSource::Copied(..))
+          if !handed.contains(path) && !copy_restate::copied_edit(primary, roots) =>
+        {
+          Some(path.as_str())
+        }
+        _ => None,
+      },
+    }
+  }
+
+  /// The path of a node newly created in this increment (`Create` or `Mknod`) that a
+  /// `NodeOrigin::Made` hardlink may target.
+  fn creates_node(&self) -> Option<&str> {
+    let ReplayAction::Effect(primary) = &self.action else {
+      return None;
+    };
+    match primary {
+      Effect::SetContent(path, _, _, ContentSource::Created(_)) | Effect::Special(path, _) => {
+        Some(path.as_str())
+      }
+      _ => None,
+    }
+  }
+
+  /// Homes whose base node this step removes or moves away (excluding copied-tree edits and
+  /// `handed` writes, which edit the home in place).
+  fn unhomes(&self, handed: &BTreeSet<String>, roots: &[&str]) -> [Option<&str>; 2] {
+    let ReplayAction::Effect(primary) = &self.action else {
+      return [None, None];
+    };
+    if copy_restate::copied_edit(primary, roots) || self.handed_home(handed).is_some() {
+      return [None, None];
+    }
+    primary.unhomes()
+  }
+
+  /// The home modified in place by a `handed` write step, if this is one.
+  fn handed_home(&self, handed: &BTreeSet<String>) -> Option<&str> {
+    let ReplayAction::Effect(Effect::SetContent(path, _, _, ContentSource::Copied(home, _))) =
+      &self.action
+    else {
+      return None;
+    };
+    handed.contains(path).then_some(home.as_str())
+  }
+
+  /// The target path of a non-handed metadata effect (`Mode`, `SetXattr`, `RemoveXattr`).
+  fn metadata_path(&self, handed: &BTreeSet<String>) -> Option<&str> {
+    let ReplayAction::Effect(primary) = &self.action else {
+      return None;
+    };
+    match primary {
+      Effect::Mode(path, _) | Effect::SetXattr(path, ..) | Effect::RemoveXattr(path, _)
+        if !handed.contains(path) =>
+      {
+        Some(path.as_str())
+      }
+      _ => None,
+    }
+  }
+
+  /// If this step is a paired regular-file rename (`from -> dst`), returns `(from, dst)`.
+  fn rename_pair(&self) -> Option<(&str, &str)> {
+    let ReplayAction::Effect(Effect::SetContent(dst, _, _, ContentSource::Copied(from, _))) =
+      &self.action
+    else {
+      return None;
+    };
+    self
+      .paired_removal
+      .is_some()
+      .then_some((from.as_str(), dst.as_str()))
+  }
+
+  /// The primary path affected by this step.
+  fn path(&self) -> &str {
+    match &self.action {
+      ReplayAction::Effect(effect) => effect.path(),
+      ReplayAction::LinkFromSurvivor { path, .. }
+      | ReplayAction::Materialized(MaterializedEntry { path, .. }) => path.as_str(),
+    }
+  }
+
+  /// Converts a cycle-breaking regular-file rename with no surviving hardlinks into a `Created`
+  /// file write, dropping its paired source removal.
+  fn break_cycle_created(&mut self) {
+    if let ReplayAction::Effect(Effect::SetContent(_, _, _, source)) = &mut self.action {
+      *source = ContentSource::Created(Vec::new());
+    }
+    self.paired_removal = None;
+  }
+
+  /// Converts a cycle-breaking regular-file rename whose source has a surviving hardlink `target`
+  /// into [`ReplayAction::LinkFromSurvivor`] so inode identity and post-rename edits are both
+  /// preserved (`A-947` Round 22 `R21-P2`).
+  fn break_cycle_linked(&mut self, target: String, from_len: u64, dep: Option<usize>) {
+    let placeholder = ReplayAction::Effect(Effect::RemoveDir(String::new()));
+    let prev = core::mem::replace(&mut self.action, placeholder);
+    let ReplayAction::Effect(Effect::SetContent(path, bytes, _, ContentSource::Copied(_, edits))) =
+      prev
+    else {
+      self.action = prev;
+      return;
+    };
+    self.action = ReplayAction::LinkFromSurvivor {
+      path,
+      target,
+      from_len,
+      edits,
+      bytes: bytes.unwrap_or_default(),
+    };
+    self.paired_removal = None;
+    self.depends_on = dep;
+  }
+}
+
+/// Strict directory ancestors of `path`, nearest first (`"a/b/c"` yields `"a/b"`, `"a"`).
+fn strict_ancestors(path: &str) -> impl Iterator<Item = &str> {
+  let mut current = path;
+  std::iter::from_fn(move || {
+    let slash = current.rfind('/')?;
+    current = current.get(..slash)?;
+    (!current.is_empty()).then_some(current)
+  })
+}
+
+/// Groups `effects` into [`ReplayStep`]s, pairing each non-handed, non-copied regular-file rename
+/// `SetContent(dst, Copied(from))` with its immediate `RemoveContent(from)` partner.
+fn group_replay_steps(
+  effects: Vec<Effect>,
+  handed: &BTreeSet<String>,
+  roots: &[&str],
+) -> Vec<ReplayStep> {
+  let mut iter = effects.into_iter().peekable();
+  let mut steps = Vec::new();
+  while let Some(effect) = iter.next() {
+    let paired_removal = if let Effect::SetContent(dst, _, _, ContentSource::Copied(from, _)) =
+      &effect
+      && !handed.contains(dst)
+      && !copy_restate::copied_edit(&effect, roots)
+      && matches!(iter.peek(), Some(Effect::RemoveContent(removed)) if removed == from)
+    {
+      iter.next()
+    } else {
+      None
+    };
+    steps.push(ReplayStep {
+      action: ReplayAction::Effect(effect),
+      paired_removal,
+      depends_on: None,
+      keep_alive: None,
+    });
+  }
+  steps
+}
+
+/// How [`break_rename_cycles`] breaks one cycle edge.
+enum CycleBreak {
+  Created(usize),
+  Linked {
+    idx: usize,
+    target: String,
+    from_len: u64,
+    dep: Option<usize>,
+  },
+}
+
+/// Collects the sets of paths vacated and occupied across `steps`.
+fn collect_step_paths(
+  steps: &[ReplayStep],
+  handed: &BTreeSet<String>,
+  roots: &[&str],
+) -> (BTreeSet<String>, BTreeSet<String>) {
+  let mut vacated = BTreeSet::new();
+  let mut occupied = BTreeSet::new();
+  for step in steps {
+    if let Some(path) = step.vacates(handed) {
+      vacated.insert(path.to_owned());
+    }
+    if let Some(path) = step.occupies(handed, roots) {
+      occupied.insert(path.to_owned());
+    }
+  }
+  (vacated, occupied)
+}
+
+/// Returns a HEAD hardlink of `home` that is neither vacated nor occupied anywhere in `steps`.
+fn untouched_head_link(
+  green: &Green,
+  home: &str,
+  vacated: &BTreeSet<String>,
+  occupied: &BTreeSet<String>,
+) -> Option<String> {
+  green.links_to.get(home)?.iter().find_map(|link| {
+    (!vacated.contains(link.as_str()) && !occupied.contains(link.as_str())).then(|| link.clone())
+  })
+}
+
+/// Indexes the first `Base` [`Effect::Hardlink`] step `(step_idx, link_path)` per target home so
+/// [`score_cycle_break`] avoids scanning `steps` per cycle candidate (`A-947` Round-27 `R26-M2`).
+fn index_base_links_by_home(steps: &[ReplayStep]) -> BTreeMap<String, (usize, String)> {
+  let mut by_home = BTreeMap::new();
+  for (idx, step) in steps.iter().enumerate() {
+    if let ReplayAction::Effect(Effect::Hardlink(path, target, false)) = &step.action {
+      by_home
+        .entry(target.clone())
+        .or_insert_with(|| (idx, path.clone()));
+    }
+  }
+  by_home
+}
+
+/// Preference rank for breaking a paired regular-file rename in a cycle (`A-947` Round 22 `R21-P2`,
+/// Round 25 `R24-P1`): no surviving hardlinks first, else an untouched HEAD hardlink, else a new
+/// `Base` hardlink created in this increment.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BreakRank {
+  Created,
+  UntouchedHeadLink,
+  NewBaseLink,
+}
+
+/// Whether `path` is occupied by any node kind at HEAD (`A-947` Round 25 `R24-P1`, `R24-P2`).
+fn path_exists_at_head(green: &Green, path: &str) -> bool {
+  green.content.contains_key(path)
+    || green.hardlinks.contains_key(path)
+    || green.symlinks.contains_key(path)
+    || green.specials.contains_key(path)
+    || green.dirs.contains_key(path)
+}
+
+/// Wave-scoped read-only indexes shared across all cyclic SCCs in [`break_rename_cycles`].
+struct CycleBreakWave<'w> {
+  vacated: &'w BTreeSet<String>,
+  occupied: &'w BTreeSet<String>,
+  base_links: &'w BTreeMap<String, (usize, String)>,
+}
+
+/// Scores one paired regular-file rename candidate `idx` for cycle breaking, preferring a fresh
+/// destination (`!path_exists_at_head`) so recomposing the restated journal avoids creating or
+/// linking over a renamed-away base path when a fresh destination is in the cycle (`A-947` Round
+/// 25 `R24-P1`), then ordering by [`BreakRank`].
+fn score_cycle_break(
+  green: &Green,
+  steps: &[ReplayStep],
+  idx: usize,
+  wave: &CycleBreakWave<'_>,
+) -> Option<((bool, BreakRank), CycleBreak)> {
+  let (from, dst) = steps.get(idx)?.rename_pair()?;
+  let dst_at_head = path_exists_at_head(green, dst);
+  let from_len = green.content.get(from).map_or(0, |held| held.len());
+  let (rank, chosen) =
+    if let Some(target) = untouched_head_link(green, from, wave.vacated, wave.occupied) {
+      (
+        BreakRank::UntouchedHeadLink,
+        CycleBreak::Linked {
+          idx,
+          target,
+          from_len,
+          dep: None,
+        },
+      )
+    } else if let Some((link_idx, target)) = wave.base_links.get(from) {
+      (
+        BreakRank::NewBaseLink,
+        CycleBreak::Linked {
+          idx,
+          target: target.clone(),
+          from_len,
+          dep: Some(*link_idx),
+        },
+      )
+    } else {
+      (BreakRank::Created, CycleBreak::Created(idx))
+    };
+  Some(((dst_at_head, rank), chosen))
+}
+
+/// Picks the best edge in `cycle` to break without severing hardlink inode identity (`A-947`
+/// Round 22 `R21-P2`, Round 25 `R24-P1`, Round 27 `R26-M2`): prefers a fresh destination over an
+/// occupied HEAD path, then no surviving hardlinks (`Created`), else an untouched HEAD hardlink
+/// (`LinkFromSurvivor`), else a new `Base` hardlink created in this increment.
+fn choose_cycle_break(
+  green: &Green,
+  steps: &[ReplayStep],
+  cycle: &[usize],
+  wave: &CycleBreakWave<'_>,
+) -> Option<CycleBreak> {
+  let mut best_score: Option<(bool, BreakRank)> = None;
+  let mut best_pick: Option<CycleBreak> = None;
+  for &idx in cycle {
+    if let Some((score, pick)) = score_cycle_break(green, steps, idx, wave)
+      && best_score.is_none_or(|prev| score < prev)
+    {
+      best_score = Some(score);
+      best_pick = Some(pick);
+    }
+  }
+  best_pick
+}
+
+/// Iterative Tarjan SCC state over the `unemitted` subgraph (`A-947` Round-27 `R26-M2`), avoiding
+/// recursion so arbitrarily deep graphs never overflow the call stack.
+struct TarjanScc {
+  in_unemitted: Vec<bool>,
+  index_of: Vec<Option<usize>>,
+  lowlink: Vec<usize>,
+  on_stack: Vec<bool>,
+  tarjan_stack: Vec<usize>,
+  next_index: usize,
+  cyclic_sccs: Vec<Vec<usize>>,
+}
+
+impl TarjanScc {
+  /// Initializes Tarjan state restricted to `unemitted` over `len` vertices.
+  fn new(len: usize, unemitted: &[usize]) -> Self {
+    let mut in_unemitted = vec![false; len];
+    for &idx in unemitted {
+      if let Some(slot) = in_unemitted.get_mut(idx) {
+        *slot = true;
+      }
+    }
+    Self {
+      in_unemitted,
+      index_of: vec![None; len],
+      lowlink: vec![0; len],
+      on_stack: vec![false; len],
+      tarjan_stack: Vec::new(),
+      next_index: 0,
+      cyclic_sccs: Vec::new(),
+    }
+  }
+
+  /// Marks `node` discovered and pushes it onto the Tarjan stack.
+  fn discover(&mut self, node: usize) {
+    let id = self.next_index;
+    self.next_index = self.next_index.saturating_add(1);
+    if let Some(slot) = self.index_of.get_mut(node) {
+      *slot = Some(id);
+    }
+    if let Some(slot) = self.lowlink.get_mut(node) {
+      *slot = id;
+    }
+    if let Some(slot) = self.on_stack.get_mut(node) {
+      *slot = true;
+    }
+    self.tarjan_stack.push(node);
+  }
+
+  /// Completes `cur`: propagates `lowlink` to `parent` and pops any cyclic SCC rooted at `cur`.
+  fn finish_node(&mut self, cur: usize, parent: Option<usize>) {
+    let cur_low = self.lowlink.get(cur).copied().unwrap_or(usize::MAX);
+    if let Some(parent_node) = parent
+      && let Some(slot) = self.lowlink.get_mut(parent_node)
+    {
+      *slot = (*slot).min(cur_low);
+    }
+    if self.index_of.get(cur).copied().flatten() != Some(cur_low) {
+      return;
+    }
+    let mut comp = Vec::new();
+    while let Some(member) = self.tarjan_stack.pop() {
+      if let Some(slot) = self.on_stack.get_mut(member) {
+        *slot = false;
+      }
+      comp.push(member);
+      if member == cur {
+        break;
+      }
+    }
+    if comp.len() > 1 {
+      comp.sort_unstable();
+      self.cyclic_sccs.push(comp);
+    }
+  }
+
+  /// Explores the component reachable from `start` iteratively.
+  fn walk_from(&mut self, start: usize, edges: &[Vec<usize>]) {
+    self.discover(start);
+    let mut call_stack = vec![(start, 0usize)];
+    while let Some((node, edge_pos)) = call_stack.last_mut() {
+      let cur = *node;
+      let Some(&next) = edges.get(cur).and_then(|outs| outs.get(*edge_pos)) else {
+        call_stack.pop();
+        let parent = call_stack.last().map(|&(parent_node, _)| parent_node);
+        self.finish_node(cur, parent);
+        continue;
+      };
+      *edge_pos = edge_pos.saturating_add(1);
+      if !self.in_unemitted.get(next).copied().unwrap_or(false) {
+        continue;
+      }
+      if self.index_of.get(next).copied().flatten().is_none() {
+        self.discover(next);
+        call_stack.push((next, 0));
+      } else if self.on_stack.get(next).copied().unwrap_or(false)
+        && let Some(next_id) = self.index_of.get(next).copied().flatten()
+        && let Some(slot) = self.lowlink.get_mut(cur)
+      {
+        *slot = (*slot).min(next_id);
+      }
+    }
+  }
+}
+
+/// Computes all cyclic strongly connected components (`len > 1`, sorted deterministically by min
+/// step index) within `unemitted` in O(V + E) (`A-947` Round-27 `R26-M2`).
+fn tarjan_cyclic_sccs(len: usize, unemitted: &[usize], edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+  let mut state = TarjanScc::new(len, unemitted);
+  for &start in unemitted {
+    if state.index_of.get(start).copied().flatten().is_none() {
+      state.walk_from(start, edges);
+    }
+  }
+  state
+    .cyclic_sccs
+    .sort_unstable_by_key(|comp| comp.first().copied().unwrap_or(usize::MAX));
+  state.cyclic_sccs
+}
+
+/// Cyclic SCCs containing paired regular-file renames together with the wave's structural
+/// dependency edges (`A-947` Round-29 `R28-M5`).
+struct RenameSccs {
+  sccs: Vec<Vec<usize>>,
+  edges: Vec<Vec<usize>>,
+}
+
+/// Finds all cyclic strongly connected components containing at least one paired regular-file
+/// rename in one O((V + E) log V) pass (`A-947` Round 25 `R24-P1`, Round 27 `R26-M2`, Round 29
+/// `R28-M5`).
+fn find_structural_rename_sccs(
+  steps: &[ReplayStep],
+  handed: &BTreeSet<String>,
+  roots: &[&str],
+) -> RenameSccs {
+  #[cfg(test)]
+  BREAK_CYCLE_GRAPH_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+  let index = ReplayIndex::build(steps, handed, roots);
+  let mut graph = ReplayGraph::new(steps.len());
+  for (idx, step) in steps.iter().enumerate() {
+    add_step_edges_inner(idx, step, &index, (handed, roots), false, &mut graph);
+  }
+  drop(index);
+  let Err(OrderCycle {
+    unemitted, edges, ..
+  }) = graph.order_checked_with_edges()
+  else {
+    return RenameSccs {
+      sccs: Vec::new(),
+      edges: Vec::new(),
+    };
+  };
+  let sccs = tarjan_cyclic_sccs(steps.len(), &unemitted, &edges)
+    .into_iter()
+    .filter(|comp| {
+      comp
+        .iter()
+        .any(|&idx| steps.get(idx).and_then(ReplayStep::rename_pair).is_some())
+    })
+    .collect();
+  RenameSccs { sccs, edges }
+}
+
+/// Outcome of applying one [`CycleBreak`]: optional detached `(from, RemoveContent(from))` plus
+/// optional `dst` path converted into `ContentSource::Created` (`A-947` Round-31 `R30-M2`).
+struct AppliedCycleBreak {
+  detached: Option<(String, Effect)>,
+  created_dst: Option<String>,
+}
+
+/// Applies one chosen [`CycleBreak`] onto `steps`, returning its `(from, RemoveContent(from))`
+/// pair and any `dst` converted to `ContentSource::Created` so [`break_rename_cycles`] can detach
+/// uncovered removals and preserve standing HEAD metadata (`A-947` Round 25 `R24-P1`, Round 31
+/// `R30-M2`).
+fn apply_cycle_break(steps: &mut [ReplayStep], chosen: CycleBreak) -> AppliedCycleBreak {
+  let idx = match chosen {
+    CycleBreak::Created(idx) | CycleBreak::Linked { idx, .. } => idx,
+  };
+  let pair = steps
+    .get(idx)
+    .and_then(ReplayStep::rename_pair)
+    .map(|(from, dst)| (from.to_owned(), dst.to_owned()));
+  let (from, dst) = match pair {
+    Some((from, dst)) => (Some(from), Some(dst)),
+    None => (None, None),
+  };
+  let removal = steps
+    .get_mut(idx)
+    .and_then(|step| step.paired_removal.take());
+  let created_dst = match chosen {
+    CycleBreak::Created(idx) => {
+      if let Some(step) = steps.get_mut(idx) {
+        step.break_cycle_created();
+      }
+      dst
+    }
+    CycleBreak::Linked {
+      idx,
+      target,
+      from_len,
+      dep,
+    } => {
+      if let Some(step) = steps.get_mut(idx) {
+        step.break_cycle_linked(target, from_len, dep);
+      }
+      None
+    }
+  };
+  AppliedCycleBreak {
+    detached: from.zip(removal),
+    created_dst,
+  }
+}
+
+/// Collects existing `Effect::Mode` paths and `Effect::SetXattr`/`RemoveXattr` names on
+/// `created_dsts` in one pass over `steps` (`A-947` Round-31 `R30-M2`).
+fn existing_cycle_created_meta(
+  steps: &[ReplayStep],
+  created_dsts: &BTreeSet<String>,
+) -> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
+  let mut has_mode: BTreeSet<String> = BTreeSet::new();
+  let mut touched_xattrs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+  for step in steps {
+    match &step.action {
+      ReplayAction::Effect(Effect::Mode(path, _)) if created_dsts.contains(path) => {
+        has_mode.insert(path.clone());
+      }
+      ReplayAction::Effect(Effect::SetXattr(path, name, _) | Effect::RemoveXattr(path, name))
+        if created_dsts.contains(path) =>
+      {
+        touched_xattrs
+          .entry(path.clone())
+          .or_default()
+          .insert(name.clone());
+      }
+      _ => {}
+    }
+  }
+  (has_mode, touched_xattrs)
+}
+
+/// Preserves the exact standing HEAD mode and xattrs that `Green::submit` keeps on a regular-file
+/// rename destination (`A-618`) after [`apply_cycle_break`] converts that rename into
+/// `ContentSource::Created`, so `PathOrder::flush_replaced` and POSIX `Create` do not wipe
+/// destination metadata on `rebase -> recompose -> resubmit` (`A-947` Round-31 `R30-M2`).
+fn preserve_cycle_created_metadata(
+  green: &Green,
+  steps: &mut Vec<ReplayStep>,
+  created_dsts: &BTreeSet<String>,
+) {
+  if created_dsts.is_empty() {
+    return;
+  }
+  let (has_mode, touched_xattrs) = existing_cycle_created_meta(steps, created_dsts);
+  for dst in created_dsts {
+    if !green.content.contains_key(dst) {
+      continue;
+    }
+    if !has_mode.contains(dst)
+      && let Some(&mode) = green.modes.get(dst)
+    {
+      steps.push(ReplayStep {
+        action: ReplayAction::Effect(Effect::Mode(dst.clone(), mode)),
+        paired_removal: None,
+        depends_on: None,
+        keep_alive: None,
+      });
+    }
+    let skipped = touched_xattrs.get(dst);
+    for (name, value) in green.xattrs.of(dst) {
+      if !skipped.is_some_and(|names| names.contains(&name)) {
+        steps.push(ReplayStep {
+          action: ReplayAction::Effect(Effect::SetXattr(dst.clone(), name, value.clone())),
+          paired_removal: None,
+          depends_on: None,
+          keep_alive: None,
+        });
+      }
+    }
+  }
+}
+
+/// Whether `step` is a directory removal or creation (`RemoveDir`/`MakeDir`).
+fn is_dir_step(step: &ReplayStep) -> bool {
+  matches!(
+    step.action,
+    ReplayAction::Effect(Effect::RemoveDir(_) | Effect::MakeDir(_))
+  )
+}
+
+/// Whether `path` lies strictly beneath directory `dir`.
+fn under_dir(path: &str, dir: &str) -> bool {
+  path
+    .strip_prefix(dir)
+    .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Directories replaced inside `scc` (both `RemoveDir(d)` and `MakeDir(d)` belong to `scc`,
+/// `A-947` Round-28 `R27-M6`).
+fn replaced_dirs_in_scc<'a>(steps: &'a [ReplayStep], scc: &[usize]) -> BTreeSet<&'a str> {
+  let mut rmdirs = BTreeSet::new();
+  let mut mkdirs = BTreeSet::new();
+  for &idx in scc {
+    match steps.get(idx).map(|step| &step.action) {
+      Some(ReplayAction::Effect(Effect::RemoveDir(dir))) => {
+        rmdirs.insert(dir.as_str());
+      }
+      Some(ReplayAction::Effect(Effect::MakeDir(dir))) => {
+        mkdirs.insert(dir.as_str());
+      }
+      _ => {}
+    }
+  }
+  rmdirs.intersection(&mkdirs).copied().collect()
+}
+
+/// Whether paired rename `(from, dst)` lies strictly beneath one shared replaced directory in
+/// `replaced_dirs` (forming an unavoidable individual 3-cycle `rename -> Rmdir(d) -> Mkdir(d) ->
+/// rename`, `A-947` Round-28 `R27-M6`).
+fn shares_replaced_dir(from: &str, dst: &str, replaced_dirs: &BTreeSet<&str>) -> bool {
+  strict_ancestors(from).any(|anc| replaced_dirs.contains(anc) && under_dir(dst, anc))
+}
+
+/// Outermost (shallowest) directory in `replaced_dirs` that is a strict ancestor of `path`, if any
+/// (`A-947` Round-30 `R29-M1`).
+fn outermost_replaced_dir<'a>(path: &'a str, replaced_dirs: &BTreeSet<&str>) -> Option<&'a str> {
+  strict_ancestors(path)
+    .filter(|anc| replaced_dirs.contains(anc))
+    .last()
+}
+
+/// Which hub-boundary cut owns a cross-boundary paired rename (`A-947` Round-30 `R29-M1`).
+enum BoundarySide {
+  Entering,
+  Leaving,
+}
+
+/// Classifies a cross-boundary paired rename `(from, dst)` relative to `replaced_dirs` into
+/// [`BoundarySide`]:
+/// - `Entering`: outside->replaced renames (`None -> Some(_)`) and lexicographically downward
+///   replaced->replaced renames (`src_dir > dst_dir`, entering the lexicographically smaller
+///   replaced directory, `ReplayGraph` flow `dst_dir -> src_dir`);
+/// - `Leaving`: replaced->outside renames (`Some(_) -> None`) and lexicographically upward
+///   replaced->replaced renames (`src_dir < dst_dir`, leaving the lexicographically smaller
+///   replaced directory, `ReplayGraph` flow `src_dir -> dst_dir`).
+///
+/// Because [`collect_hub_same_dir_breaks`] already broke every rename sharing a replaced ancestor,
+/// `src_dir != dst_dir` whenever both are `Some`, so either full side makes all surviving
+/// replaced-directory flows strictly monotonic in `replaced_dirs` and eliminates every cycle
+/// routed through any `d ∈ replaced_dirs` in one wave.
+fn classify_hub_boundary(
+  from: &str,
+  dst: &str,
+  replaced_dirs: &BTreeSet<&str>,
+) -> Option<BoundarySide> {
+  match (
+    outermost_replaced_dir(from, replaced_dirs),
+    outermost_replaced_dir(dst, replaced_dirs),
+  ) {
+    (None, Some(_)) => Some(BoundarySide::Entering),
+    (Some(_), None) => Some(BoundarySide::Leaving),
+    (Some(src_dir), Some(dst_dir)) => match src_dir.cmp(dst_dir) {
+      std::cmp::Ordering::Greater => Some(BoundarySide::Entering),
+      std::cmp::Ordering::Less => Some(BoundarySide::Leaving),
+      std::cmp::Ordering::Equal => None,
+    },
+    (None, None) => None,
+  }
+}
+
+/// Candidate hub-boundary cut set for one replaced-directory SCC, scored by cut size, then
+/// HEAD-occupied destinations, then hardlink-preserving breaks (`A-947` Round-30 `R29-M1`).
+#[derive(Default)]
+struct BoundaryCut {
+  picks: Vec<CycleBreak>,
+  head_dsts: usize,
+  linked: usize,
+}
+
+impl BoundaryCut {
+  /// Adds one scored cycle break to this candidate cut.
+  fn push(&mut self, (dst_at_head, rank): (bool, BreakRank), pick: CycleBreak) {
+    self.picks.push(pick);
+    if dst_at_head {
+      self.head_dsts = self.head_dsts.saturating_add(1);
+    }
+    if rank != BreakRank::Created {
+      self.linked = self.linked.saturating_add(1);
+    }
+  }
+
+  /// Comparison key preferring smaller cuts, then fewer HEAD-occupied destinations, then fewer
+  /// hardlink breaks.
+  fn score(&self) -> (usize, usize, usize) {
+    (self.picks.len(), self.head_dsts, self.linked)
+  }
+}
+
+/// Selects the better-scored non-empty [`BoundaryCut`], preferring `entering` on ties.
+fn choose_better_boundary_cut(entering: BoundaryCut, leaving: BoundaryCut) -> Vec<CycleBreak> {
+  match (entering.picks.is_empty(), leaving.picks.is_empty()) {
+    (false, true) => entering.picks,
+    (true, false) => leaving.picks,
+    (false, false) if leaving.score() < entering.score() => leaving.picks,
+    (false, false) => entering.picks,
+    (true, true) => Vec::new(),
+  }
+}
+
+/// Cuts all cycles routed across the boundaries of `replaced_dirs` inside `scc` in one wave for
+/// any unbroken replaced-directory SCC (1-dir asymmetric cross-boundary, 2-dir outside-routed,
+/// nested replaced dirs, cross-dir stars, and K-dir chains, `A-947` Round-29 `R28-M5`, Round-30
+/// `R29-M1`).
+fn collect_hub_boundary_breaks(
+  green: &Green,
+  steps: &[ReplayStep],
+  scc: &[usize],
+  replaced_dirs: &BTreeSet<&str>,
+  wave: &CycleBreakWave<'_>,
+) -> Vec<CycleBreak> {
+  let mut entering = BoundaryCut::default();
+  let mut leaving = BoundaryCut::default();
+  for &idx in scc {
+    let Some((from, dst)) = steps.get(idx).and_then(ReplayStep::rename_pair) else {
+      continue;
+    };
+    let Some(side) = classify_hub_boundary(from, dst, replaced_dirs) else {
+      continue;
+    };
+    if let Some((score, pick)) = score_cycle_break(green, steps, idx, wave) {
+      match side {
+        BoundarySide::Entering => entering.push(score, pick),
+        BoundarySide::Leaving => leaving.push(score, pick),
+      }
+    }
+  }
+  choose_better_boundary_cut(entering, leaving)
+}
+
+/// Replaced-directory SCC metadata tracked across the O(V + E) wave break pass (`A-947` Round-29
+/// `R28-M5`).
+struct HubScc<'a> {
+  scc_id: usize,
+  replaced_dirs: BTreeSet<&'a str>,
+  broke: bool,
+}
+
+/// Collects same-replaced-directory hub breaks for `scc` and appends remaining non-directory
+/// vertices to `hub_non_dir` (tagged with `hub_idx` in `owner_hub`) for the single wave-wide
+/// non-directory sub-SCC Tarjan pass (`A-947` Round-28 `R27-M6`, Round-29 `R28-M5`).
+fn collect_hub_same_dir_breaks(
+  green: &Green,
+  steps: &[ReplayStep],
+  (scc, hub_idx): (&[usize], usize),
+  replaced_dirs: &BTreeSet<&str>,
+  wave: &CycleBreakWave<'_>,
+  (picks, hub_non_dir, owner_hub): (&mut Vec<CycleBreak>, &mut Vec<usize>, &mut [usize]),
+) -> bool {
+  let mut broke = false;
+  for &idx in scc {
+    if let Some((from, dst)) = steps.get(idx).and_then(ReplayStep::rename_pair)
+      && shares_replaced_dir(from, dst, replaced_dirs)
+      && let Some((_, pick)) = score_cycle_break(green, steps, idx, wave)
+    {
+      picks.push(pick);
+      broke = true;
+      continue;
+    }
+    if steps.get(idx).is_some_and(|step| !is_dir_step(step)) {
+      hub_non_dir.push(idx);
+      if let Some(slot) = owner_hub.get_mut(idx) {
+        *slot = hub_idx;
+      }
+    }
+  }
+  broke
+}
+
+/// Runs the single wave-wide Tarjan pass over non-directory vertices of replaced-directory SCCs
+/// (`hub_non_dir`), breaking every disjoint cross-boundary swap sub-cycle in one wave (`A-947`
+/// Round-29 `R28-M5`).
+fn collect_hub_sub_scc_breaks(
+  green: &Green,
+  steps: &[ReplayStep],
+  (hub_non_dir, owner_hub, edges): (&[usize], &[usize], &[Vec<usize>]),
+  wave: &CycleBreakWave<'_>,
+  (hub_sccs, picks): (&mut [HubScc<'_>], &mut Vec<CycleBreak>),
+) {
+  for sub_scc in tarjan_cyclic_sccs(steps.len(), hub_non_dir, edges) {
+    let Some(pick) = choose_cycle_break(green, steps, &sub_scc, wave) else {
+      continue;
+    };
+    picks.push(pick);
+    if let Some(&first) = sub_scc.first()
+      && let Some(&hub_idx) = owner_hub.get(first)
+      && let Some(hub) = hub_sccs.get_mut(hub_idx)
+    {
+      hub.broke = true;
+    }
+  }
+}
+
+/// Resolves any replaced-directory SCC left unbroken after same-directory and non-directory
+/// sub-SCC passes by cutting the better-scored hub boundary ([`collect_hub_boundary_breaks`]),
+/// else falling back to a single [`choose_cycle_break`] (`A-947` Round-29 `R28-M5`, Round-30
+/// `R29-M1`).
+fn collect_hub_fallback_breaks(
+  green: &Green,
+  steps: &[ReplayStep],
+  sccs: &[Vec<usize>],
+  hub_sccs: &[HubScc<'_>],
+  wave: &CycleBreakWave<'_>,
+  picks: &mut Vec<CycleBreak>,
+) {
+  for hub in hub_sccs {
+    if hub.broke {
+      continue;
+    }
+    let Some(scc) = sccs.get(hub.scc_id) else {
+      continue;
+    };
+    let batch = collect_hub_boundary_breaks(green, steps, scc, &hub.replaced_dirs, wave);
+    if !batch.is_empty() {
+      picks.extend(batch);
+    } else {
+      picks.extend(choose_cycle_break(green, steps, scc, wave));
+    }
+  }
+}
+
+/// Collects all [`CycleBreak`] picks for one wave in O(V + E):
+/// 1. Plain (non-replaced-dir) SCCs pick one [`choose_cycle_break`] each;
+/// 2. Replaced-directory SCCs batch all same-replaced-directory renames (`shares_replaced_dir`);
+/// 3. One wave-wide Tarjan pass over remaining non-directory vertices inside replaced-directory
+///    SCCs breaks every disjoint cross-boundary swap sub-cycle in the same wave;
+/// 4. Any remaining unbroken replaced-directory SCC cuts its hub boundary in one batch
+///    (`collect_hub_boundary_breaks`) or falls back to a single [`choose_cycle_break`] (`A-947`
+///    Round-28 `R27-M6`, Round-29 `R28-M5`, Round-30 `R29-M1`).
+fn collect_wave_cycle_breaks(
+  green: &Green,
+  steps: &[ReplayStep],
+  found: &RenameSccs,
+  wave: &CycleBreakWave<'_>,
+) -> Vec<CycleBreak> {
+  let mut picks = Vec::new();
+  let mut hub_sccs: Vec<HubScc<'_>> = Vec::new();
+  let mut hub_non_dir: Vec<usize> = Vec::new();
+  let mut owner_hub: Vec<usize> = Vec::new();
+  for (scc_id, scc) in found.sccs.iter().enumerate() {
+    let replaced_dirs = replaced_dirs_in_scc(steps, scc);
+    if replaced_dirs.is_empty() {
+      picks.extend(choose_cycle_break(green, steps, scc, wave));
+      continue;
+    }
+    if owner_hub.is_empty() {
+      owner_hub.resize(steps.len(), usize::MAX);
+    }
+    let hub_idx = hub_sccs.len();
+    let broke = collect_hub_same_dir_breaks(
+      green,
+      steps,
+      (scc, hub_idx),
+      &replaced_dirs,
+      wave,
+      (&mut picks, &mut hub_non_dir, &mut owner_hub),
+    );
+    hub_sccs.push(HubScc {
+      scc_id,
+      replaced_dirs,
+      broke,
+    });
+  }
+  if !hub_non_dir.is_empty() {
+    collect_hub_sub_scc_breaks(
+      green,
+      steps,
+      (&hub_non_dir, &owner_hub, &found.edges),
+      wave,
+      (&mut hub_sccs, &mut picks),
+    );
+  }
+  collect_hub_fallback_breaks(green, steps, &found.sccs, &hub_sccs, wave, &mut picks);
+  picks
+}
+
+/// Lazily initialized wave indexes shared across all waves in [`break_rename_cycles`] (`A-947`
+/// Round-28 `N1`).
+struct CycleBreakCache {
+  vacated: BTreeSet<String>,
+  occupied: BTreeSet<String>,
+  base_links: BTreeMap<String, (usize, String)>,
+}
+
+/// Breaks any structural cycle involving paired regular-file renames — both direct rename swap
+/// cycles (`Rename(a->b) + Rename(b->a)`) and directory-ancestry cycles routed through `Rmdir`/
+/// `Mkdir` (same-directory hubs, cross-boundary swap pairs, asymmetric cross-boundary/outside-
+/// routed cycles, cross-directory stars, nested hubs, and K-dir chains) — in O(waves × (V + E)
+/// log V) with lazily indexed `(vacated, occupied, base_links)` across waves (2 graph builds for N
+/// disjoint swap pairs, N same-replaced-dir renames, N cross-boundary swaps, or N hub-boundary
+/// cycles instead of N + 1, `A-947` Round 21 `R20-P3`, Round 22 `R21-P2`, Round 25 `R24-P1`,
+/// Round 27 `R26-M2`, Round 28 `R27-M6`/`N1`, Round 29 `R28-M5`, Round 30 `R29-M1`).
+fn break_rename_cycles(
+  green: &Green,
+  steps: &mut Vec<ReplayStep>,
+  handed: &BTreeSet<String>,
+  roots: &[&str],
+) {
+  if !steps.iter().any(|step| step.rename_pair().is_some()) {
+    return;
+  }
+  let rmdirs: BTreeSet<String> = steps
+    .iter()
+    .filter_map(|step| match &step.action {
+      ReplayAction::Effect(Effect::RemoveDir(dir)) => Some(dir.clone()),
+      _ => None,
+    })
+    .collect();
+  let mut broken_removals: Vec<(String, Effect)> = Vec::new();
+  let mut created_dsts: BTreeSet<String> = BTreeSet::new();
+  let mut wave_cache: Option<CycleBreakCache> = None;
+  let limit = steps.len().saturating_add(1);
+  for _ in 0..limit {
+    let found = find_structural_rename_sccs(steps, handed, roots);
+    if found.sccs.is_empty() {
+      break;
+    }
+    let cache = wave_cache.get_or_insert_with(|| {
+      let (vacated, occupied) = collect_step_paths(steps, handed, roots);
+      let base_links = index_base_links_by_home(steps);
+      CycleBreakCache {
+        vacated,
+        occupied,
+        base_links,
+      }
+    });
+    let wave = CycleBreakWave {
+      vacated: &cache.vacated,
+      occupied: &cache.occupied,
+      base_links: &cache.base_links,
+    };
+    let picks = collect_wave_cycle_breaks(green, steps, &found, &wave);
+    if picks.is_empty() {
+      break;
+    }
+    for chosen in picks {
+      let applied = apply_cycle_break(steps, chosen);
+      if let Some(detached) = applied.detached {
+        broken_removals.push(detached);
+      }
+      if let Some(dst) = applied.created_dst {
+        created_dsts.insert(dst);
+      }
+    }
+  }
+  detach_broken_removals(steps, &rmdirs, broken_removals);
+  preserve_cycle_created_metadata(green, steps, &created_dsts);
+}
+
+/// Appends detached `RemoveContent(from)` steps for cycle-broken renames whose `from` is under an
+/// `Rmdir` or not overwritten in place by a surviving unbroken rename.
+fn detach_broken_removals(
+  steps: &mut Vec<ReplayStep>,
+  rmdirs: &BTreeSet<String>,
+  broken_removals: Vec<(String, Effect)>,
+) {
+  if broken_removals.is_empty() {
+    return;
+  }
+  let unbroken_dsts: BTreeSet<String> = steps
+    .iter()
+    .filter_map(|step| Some(step.rename_pair()?.1.to_owned()))
+    .collect();
+  let mut existing_removes: BTreeSet<String> = steps
+    .iter()
+    .filter_map(|step| match &step.action {
+      ReplayAction::Effect(Effect::RemoveContent(path)) => Some(path.clone()),
+      _ => None,
+    })
+    .collect();
+  for (from, removal) in broken_removals {
+    let under_rmdir = strict_ancestors(&from).any(|anc| rmdirs.contains(anc));
+    if (under_rmdir || !unbroken_dsts.contains(&from)) && existing_removes.insert(from) {
+      steps.push(ReplayStep {
+        action: ReplayAction::Effect(removal),
+        paired_removal: None,
+        depends_on: None,
+        keep_alive: None,
+      });
+    }
+  }
+}
+
+/// Resolved strategy for one canonical HEAD inode group of pending `Base` hardlinks (`A-947`
+/// Round 24 `R23-P1`–`R23-P3`).
+enum PendingGroupChoice {
+  /// Leader acquires the inode via HEAD `alias` with `keep_alive`; followers chain onto leader.
+  ViaAlias { leader_idx: usize, alias: String },
+  /// No acyclic HEAD alias exists: materialize leader directly and chain followers onto leader.
+  Materialize { leader_idx: usize },
+}
+
+/// All HEAD path names referring to `home`'s inode (`home` itself plus its HEAD hardlinks).
+fn head_aliases(green: &Green, home: &str) -> Vec<String> {
+  let mut aliases = vec![home.to_owned()];
+  if let Some(links) = green.links_to.get(home) {
+    aliases.extend(links.iter().cloned());
+  }
+  aliases
+}
+
+/// Every step index that removes, overwrites, or unhomes HEAD path `alias`.
+fn alias_outgoing_targets<'a>(
+  alias: &str,
+  index: &'a ReplayIndex<'a>,
+) -> impl Iterator<Item = usize> + 'a {
+  index
+    .vacates
+    .get(alias)
+    .into_iter()
+    .flatten()
+    .chain(index.occupies.get(alias).into_iter().flatten())
+    .chain(index.unhomes.get(alias).into_iter().flatten())
+    .copied()
+}
+
+/// Collects every ancestor of `start` (including `start`) along `rev` reverse adjacency lists.
+fn ancestors_of(start: usize, rev: &[Vec<usize>]) -> BTreeSet<usize> {
+  let mut seen = BTreeSet::new();
+  let mut stack = vec![start];
+  while let Some(node) = stack.pop() {
+    if seen.insert(node) {
+      stack.extend(rev.get(node).into_iter().flatten().copied());
+    }
+  }
+  seen
+}
+
+/// Pushes reverse edges `from -> to` (`to != from`) onto `rev` and returns the touched targets for
+/// exact rollback via [`pop_tentative_rev`].
+fn push_tentative_rev(
+  rev: &mut [Vec<usize>],
+  from: usize,
+  targets: impl Iterator<Item = usize>,
+) -> Vec<usize> {
+  let mut pushed = Vec::new();
+  for to in targets {
+    if to != from
+      && let Some(preds) = rev.get_mut(to)
+    {
+      preds.push(from);
+      pushed.push(to);
+    }
+  }
+  pushed
+}
+
+/// Reverts reverse edges pushed by [`push_tentative_rev`] in exact LIFO order.
+fn pop_tentative_rev(rev: &mut [Vec<usize>], pushed: &[usize]) {
+  for &to in pushed.iter().rev() {
+    if let Some(preds) = rev.get_mut(to) {
+      preds.pop();
+    }
+  }
+}
+
+/// All acyclic `(leader_idx, alias)` options for one `leader_idx` in `members`.
+fn leader_unblocked_options(
+  aliases: &[String],
+  leader_idx: usize,
+  leader_path: &str,
+  members: &[usize],
+  rev: &[Vec<usize>],
+  index: &ReplayIndex<'_>,
+) -> Vec<(usize, String)> {
+  let anc = ancestors_of(leader_idx, rev);
+  if members
+    .iter()
+    .any(|&other| other != leader_idx && anc.contains(&other))
+  {
+    return Vec::new();
+  }
+  aliases
+    .iter()
+    .filter(|alias| {
+      alias.as_str() != leader_path
+        && alias_outgoing_targets(alias, index)
+          .all(|target| target == leader_idx || !anc.contains(&target))
+    })
+    .map(|alias| (leader_idx, alias.clone()))
+    .collect()
+}
+
+/// All currently-unblocked `(leader_idx, alias)` options for pending group `(home, members)`.
+fn group_unblocked_options(
+  green: &Green,
+  steps: &[ReplayStep],
+  home: &str,
+  members: &[usize],
+  rev: &[Vec<usize>],
+  index: &ReplayIndex<'_>,
+) -> Vec<(usize, String)> {
+  let aliases = head_aliases(green, home);
+  let mut options = Vec::new();
+  for &leader_idx in members {
+    let leader_path = steps
+      .get(leader_idx)
+      .map(ReplayStep::path)
+      .unwrap_or_default();
+    options.extend(leader_unblocked_options(
+      &aliases,
+      leader_idx,
+      leader_path,
+      members,
+      rev,
+      index,
+    ));
+  }
+  options
+}
+
+/// Builds reverse adjacency lists over `steps` omitting tentative `-> unhomes` edges for `skip`.
+fn structural_rev_edges(
+  steps: &[ReplayStep],
+  index: &ReplayIndex<'_>,
+  (handed, roots): (&BTreeSet<String>, &[&str]),
+  skip: &BTreeSet<usize>,
+) -> Vec<Vec<usize>> {
+  let mut graph = ReplayGraph::new(steps.len());
+  for (idx, step) in steps.iter().enumerate() {
+    add_step_edges_inner(
+      idx,
+      step,
+      index,
+      (handed, roots),
+      !skip.contains(&idx),
+      &mut graph,
+    );
+  }
+  let mut rev = vec![Vec::new(); steps.len()];
+  for (from, outs) in graph.edges.iter().enumerate() {
+    for &to in outs {
+      if let Some(preds) = rev.get_mut(to) {
+        preds.push(from);
+      }
+    }
+  }
+  rev
+}
+
+/// One-step lookahead score `(starves_other_group, options_blocked, alias_is_occupied)`.
+type AliasScore = (bool, usize, bool);
+
+/// Remaining unsolved group summary with its baseline unblocked option count.
+struct OtherGroup {
+  home: String,
+  members: Vec<usize>,
+  baseline: usize,
+}
+
+/// Most-constrained pending group selected for Stage-3 resolution along with its unblocked
+/// options and the remaining unsolved groups' baseline counts.
+struct PendingGroupEval {
+  home: String,
+  members: Vec<usize>,
+  options: Vec<(usize, String)>,
+  others: Vec<OtherGroup>,
+}
+
+/// One-step lookahead score `(starves_other_group, options_blocked, alias_is_occupied)` for
+/// committing `(leader_idx, alias)` on `members`; smaller tuples are strictly preferred (`A-947`
+/// Round 24 `R23-P3`).
+fn score_alias_option(
+  green: &Green,
+  steps: &[ReplayStep],
+  (leader_idx, alias, members): (usize, &str, &[usize]),
+  others: &[OtherGroup],
+  (rev, index, occupied): (&mut [Vec<usize>], &ReplayIndex<'_>, &BTreeSet<String>),
+) -> AliasScore {
+  let targets = alias_outgoing_targets(alias, index).chain(members.iter().copied());
+  let pushed = push_tentative_rev(rev, leader_idx, targets);
+  let mut starves = false;
+  let mut blocked = 0usize;
+  for other in others {
+    let after =
+      group_unblocked_options(green, steps, &other.home, &other.members, rev, index).len();
+    if after == 0 {
+      starves = true;
+    }
+    blocked = blocked.saturating_add(other.baseline.saturating_sub(after));
+  }
+  pop_tentative_rev(rev, &pushed);
+  (starves, blocked, occupied.contains(alias))
+}
+
+/// Picks the best unblocked `(leader_idx, alias)` option via 1-step lookahead over `others`.
+fn pick_best_alias_option(
+  green: &Green,
+  steps: &[ReplayStep],
+  options: Vec<(usize, String)>,
+  members: &[usize],
+  others: &[OtherGroup],
+  (rev, index, occupied): (&mut [Vec<usize>], &ReplayIndex<'_>, &BTreeSet<String>),
+) -> Option<(usize, String)> {
+  let mut best_score: Option<AliasScore> = None;
+  let mut best_choice: Option<(usize, String)> = None;
+  for (leader_idx, alias) in options {
+    let score = score_alias_option(
+      green,
+      steps,
+      (leader_idx, alias.as_str(), members),
+      others,
+      (rev, index, occupied),
+    );
+    if best_score.is_none_or(|prev| score < prev) {
+      best_score = Some(score);
+      best_choice = Some((leader_idx, alias));
+    }
+  }
+  best_choice
+}
+
+/// Picks a minimal-ancestor leader in `members` for materialization so chaining `members \ {leader}`
+/// onto `leader` never introduces a cycle, preferring a member absent from HEAD altogether (none of
+/// `content`, `hardlinks`, `symlinks`, `specials`, `dirs`), then a non-HEAD-hardlink member (`A-947`
+/// Round 25 `R24-P2`).
+fn pick_materialized_leader(
+  green: &Green,
+  steps: &[ReplayStep],
+  members: &[usize],
+  rev: &[Vec<usize>],
+) -> Option<usize> {
+  let minimal: Vec<usize> = members
+    .iter()
+    .copied()
+    .filter(|&leader_idx| {
+      let anc = ancestors_of(leader_idx, rev);
+      !members
+        .iter()
+        .any(|&other| other != leader_idx && anc.contains(&other))
+    })
+    .collect();
+  minimal
+    .iter()
+    .copied()
+    .find(|&idx| {
+      steps
+        .get(idx)
+        .is_some_and(|step| !path_exists_at_head(green, step.path()))
+    })
+    .or_else(|| {
+      minimal.iter().copied().find(|&idx| {
+        steps
+          .get(idx)
+          .is_some_and(|step| !green.hardlinks.contains_key(step.path()))
+      })
+    })
+    .or_else(|| minimal.first().copied())
+    .or_else(|| members.first().copied())
+}
+
+/// Converts a `Base` hardlink step into [`ReplayAction::Materialized`] carrying `home`'s exact
+/// HEAD bytes/special payload, mode, and xattrs, dropping all outgoing alias dependencies. Returns
+/// `false` without mutating `step` if `home` holds neither a HEAD special nor readable HEAD bytes
+/// (never fabricating 0-byte files on a missing home, `A-947` Round 25 `R24-P1`).
+fn materialize_step(green: &Green, step: &mut ReplayStep, home: &str) -> bool {
+  let path = step.path().to_owned();
+  let node = if let Some(spec) = green.specials.get(home) {
+    MaterializedNode::Special(*spec)
+  } else if let Some(bytes) = green.head_bytes(home) {
+    MaterializedNode::File(bytes.to_vec())
+  } else {
+    return false;
+  };
+  let mode = green.modes.get(home).copied();
+  let xattrs = green
+    .xattrs
+    .of(home)
+    .map(|(name, value)| (name, value.clone()))
+    .collect();
+  step.action = ReplayAction::Materialized(MaterializedEntry {
+    path,
+    node,
+    mode,
+    xattrs,
+  });
+  step.depends_on = None;
+  step.keep_alive = None;
+  true
+}
+
+/// Chains all follower steps in `members \ {leader_idx}` directly onto `leader_idx`'s path.
+fn chain_group_followers(steps: &mut [ReplayStep], leader_idx: usize, members: &[usize]) {
+  let Some(leader_path) = steps.get(leader_idx).map(|step| step.path().to_owned()) else {
+    return;
+  };
+  for &other in members {
+    if other == leader_idx {
+      continue;
+    }
+    if let Some(step) = steps.get_mut(other)
+      && let ReplayAction::Effect(Effect::Hardlink(_, home, false)) = &mut step.action
+    {
+      *home = leader_path.clone();
+      step.depends_on = Some(leader_idx);
+      step.keep_alive = None;
+    }
+  }
+}
+
+/// Applies one resolved [`PendingGroupChoice`] onto `steps`.
+fn apply_pending_choice(
+  green: &Green,
+  steps: &mut [ReplayStep],
+  home: &str,
+  members: &[usize],
+  choice: PendingGroupChoice,
+) {
+  match choice {
+    PendingGroupChoice::ViaAlias { leader_idx, alias } => {
+      if let Some(step) = steps.get_mut(leader_idx)
+        && let ReplayAction::Effect(Effect::Hardlink(_, target, false)) = &mut step.action
+      {
+        *target = alias.clone();
+        step.depends_on = None;
+        step.keep_alive = Some(alias);
+      }
+      chain_group_followers(steps, leader_idx, members);
+    }
+    PendingGroupChoice::Materialize { leader_idx } => {
+      if let Some(step) = steps.get_mut(leader_idx) {
+        materialize_step(green, step, home);
+      }
+      chain_group_followers(steps, leader_idx, members);
+    }
+  }
+}
+
+/// Evaluates unblocked option lists for every unsolved group and removes the most-constrained
+/// (fewest options, immediately surfacing any 0-option group for materialization).
+fn pop_most_constrained_group(
+  green: &Green,
+  steps: &[ReplayStep],
+  unsolved: &mut Vec<(String, Vec<usize>)>,
+  rev: &[Vec<usize>],
+  index: &ReplayIndex<'_>,
+) -> Option<PendingGroupEval> {
+  let mut evaluated: Vec<Vec<(usize, String)>> = unsolved
+    .iter()
+    .map(|(home, members)| group_unblocked_options(green, steps, home, members, rev, index))
+    .collect();
+  let best_pos = evaluated
+    .iter()
+    .enumerate()
+    .min_by_key(|(_, opts)| opts.len())
+    .map(|(pos, _)| pos)?;
+  let (home, members) = unsolved.remove(best_pos);
+  let options = evaluated.remove(best_pos);
+  let others = unsolved
+    .iter()
+    .zip(evaluated.iter())
+    .map(|((other_home, other_members), other_opts)| OtherGroup {
+      home: other_home.clone(),
+      members: other_members.clone(),
+      baseline: other_opts.len(),
+    })
+    .collect();
+  Some(PendingGroupEval {
+    home,
+    members,
+    options,
+    others,
+  })
+}
+
+/// Resolves every pending canonical-HEAD-inode group jointly via MRV + 1-step lookahead,
+/// materializing a leader whenever no acyclic HEAD alias exists (`A-947` Round 24
+/// `R23-P1`–`R23-P3`).
+fn resolve_pending_groups(
+  green: &Green,
+  steps: &mut [ReplayStep],
+  pending_by_home: BTreeMap<String, Vec<usize>>,
+  (handed, roots, occupied): (&BTreeSet<String>, &[&str], &BTreeSet<String>),
+) {
+  if pending_by_home.is_empty() {
+    return;
+  }
+  let skip: BTreeSet<usize> = pending_by_home.values().flatten().copied().collect();
+  let index = ReplayIndex::build(steps, handed, roots);
+  let mut rev = structural_rev_edges(steps, &index, (handed, roots), &skip);
+  let mut unsolved: Vec<(String, Vec<usize>)> = pending_by_home.into_iter().collect();
+  let mut resolved = Vec::with_capacity(unsolved.len());
+  while let Some(PendingGroupEval {
+    home,
+    members,
+    options,
+    others,
+  }) = pop_most_constrained_group(green, steps, &mut unsolved, &rev, &index)
+  {
+    let choice = if let Some((leader_idx, alias)) = pick_best_alias_option(
+      green,
+      steps,
+      options,
+      &members,
+      &others,
+      (&mut rev, &index, occupied),
+    ) {
+      let targets = alias_outgoing_targets(&alias, &index).chain(members.iter().copied());
+      let _pushed = push_tentative_rev(&mut rev, leader_idx, targets);
+      PendingGroupChoice::ViaAlias { leader_idx, alias }
+    } else if let Some(leader_idx) = pick_materialized_leader(green, steps, &members, &rev) {
+      let _pushed = push_tentative_rev(&mut rev, leader_idx, members.iter().copied());
+      PendingGroupChoice::Materialize { leader_idx }
+    } else {
+      continue;
+    };
+    resolved.push((home, members, choice));
+  }
+  drop(index);
+  for (home, members, choice) in resolved {
+    apply_pending_choice(green, steps, &home, &members, choice);
+  }
+}
+
+/// Unified cycle-free `Base` [`Effect::Hardlink`] resolver (`A-947` Round 22 `R21-P1`/`R21-P5`,
+/// Round 23 `R22-P1`/`R22-S1`, Round 24 `R23-P1`–`R23-P3`):
+/// 1. Edge-free exact retargets onto unbroken paired renames (`rename -> link`) and untouched HEAD
+///    hardlinks (neither vacated nor occupied).
+/// 2. Per-canonical-HEAD-inode grouping of every remaining unhomed or self-linked `Base` hardlink
+///    (never eagerly pre-picking self-link aliases before graph construction), electing one leader
+///    per group via MRV + 1-step lookahead (or materializing the leader when no acyclic alias
+///    exists) and chaining all same-inode followers onto the leader.
+///
+/// Returns a map from pending step index to canonical HEAD home for Stage-4 safety verification.
+fn retarget_base_hardlinks(
+  green: &Green,
+  steps: &mut [ReplayStep],
+  handed: &BTreeSet<String>,
+  roots: &[&str],
+) -> BTreeMap<usize, String> {
+  let unbroken_renames: BTreeMap<String, (usize, String)> = steps
+    .iter()
+    .enumerate()
+    .filter_map(|(idx, step)| {
+      let (from, dst) = step.rename_pair()?;
+      Some((from.to_owned(), (idx, dst.to_owned())))
+    })
+    .collect();
+  let (vacated, occupied) = collect_step_paths(steps, handed, roots);
+  let unhomed: BTreeSet<String> = steps
+    .iter()
+    .flat_map(|step| step.unhomes(handed, roots))
+    .flatten()
+    .map(str::to_owned)
+    .collect();
+  let mut pending_by_home: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+  let mut canonical_homes: BTreeMap<usize, String> = BTreeMap::new();
+  for (idx, step) in steps.iter_mut().enumerate() {
+    let ReplayAction::Effect(Effect::Hardlink(path, home, false)) = &mut step.action else {
+      continue;
+    };
+    canonical_homes.insert(idx, green.file_named(home).to_owned());
+    if let Some((rename_idx, new_home)) = unbroken_renames.get(home.as_str()) {
+      *home = new_home.clone();
+      step.depends_on = Some(*rename_idx);
+      step.keep_alive = None;
+    } else if unhomed.contains(home.as_str()) || path == home {
+      if let Some(alias) = untouched_head_link(green, home, &vacated, &occupied) {
+        *home = alias;
+        step.depends_on = None;
+        step.keep_alive = None;
+      } else {
+        pending_by_home.entry(home.clone()).or_default().push(idx);
+      }
+    }
+  }
+  resolve_pending_groups(green, steps, pending_by_home, (handed, roots, &occupied));
+  canonical_homes
+}
+
+/// Path-indexed lookup tables for O(N * depth) POSIX dependency graph construction.
+#[derive(Default)]
+struct ReplayIndex<'a> {
+  vacates: BTreeMap<&'a str, Vec<usize>>,
+  occupies: BTreeMap<&'a str, Vec<usize>>,
+  unhomes: BTreeMap<&'a str, Vec<usize>>,
+  creates: BTreeMap<&'a str, Vec<usize>>,
+  mkdirs: BTreeMap<&'a str, Vec<usize>>,
+  rmdirs: BTreeMap<&'a str, Vec<usize>>,
+  copies: BTreeMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> ReplayIndex<'a> {
+  /// Indexes every step's POSIX path roles once.
+  fn build(steps: &'a [ReplayStep], handed: &BTreeSet<String>, roots: &[&str]) -> Self {
+    let mut index = Self::default();
+    for (idx, step) in steps.iter().enumerate() {
+      if let Some(path) = step.vacates(handed) {
+        index.vacates.entry(path).or_default().push(idx);
+      }
+      if let Some(path) = step.occupies(handed, roots) {
+        index.occupies.entry(path).or_default().push(idx);
+      }
+      for home in step.unhomes(handed, roots).into_iter().flatten() {
+        index.unhomes.entry(home).or_default().push(idx);
+      }
+      if let Some(path) = step.creates_node() {
+        index.creates.entry(path).or_default().push(idx);
+      }
+      if let ReplayAction::Effect(primary) = &step.action {
+        match primary {
+          Effect::MakeDir(dir) => index.mkdirs.entry(dir.as_str()).or_default().push(idx),
+          Effect::RemoveDir(dir) => index.rmdirs.entry(dir.as_str()).or_default().push(idx),
+          Effect::CopyTree { dst, .. } => index.copies.entry(dst.as_str()).or_default().push(idx),
+          _ => {}
         }
       }
     }
-    // After the work's own changes, as the commit applies its node moves after the version's effects.
-    changed.extend(heirs);
-    // Only what ends different from the head is the work's own: bytes equal to the head's, and the
-    // removal of a file the head does not hold, are no change.
-    changed.retain(|path, after| !same_content(after.as_deref(), self.content.get(path)));
-    Rebased::Rebased {
-      version: to,
-      changed,
-      journal,
+    index
+  }
+}
+
+/// Residual state when [`ReplayGraph::order_checked_with_edges`] detects a directed cycle.
+struct OrderCycle {
+  partial: Vec<usize>,
+  unemitted: Vec<usize>,
+  edges: Vec<Vec<usize>>,
+}
+
+/// Directed adjacency list + in-degree counts for Kahn's deterministic topological sort.
+struct ReplayGraph {
+  edges: Vec<Vec<usize>>,
+  in_degree: Vec<usize>,
+}
+
+impl ReplayGraph {
+  /// Empty graph of `len` steps.
+  fn new(len: usize) -> Self {
+    Self {
+      edges: vec![Vec::new(); len],
+      in_degree: vec![0; len],
+    }
+  }
+
+  /// Adds directed edge `from -> to` when `from != to`.
+  fn add(&mut self, from: usize, to: usize) {
+    if from == to {
+      return;
+    }
+    if let (Some(out), Some(deg)) = (self.edges.get_mut(from), self.in_degree.get_mut(to)) {
+      out.push(to);
+      *deg = deg.saturating_add(1);
+    }
+  }
+
+  /// Adds edges `u -> to` for every `u` in `sources`.
+  fn add_all_to(&mut self, sources: Option<&Vec<usize>>, to: usize) {
+    for &from in sources.into_iter().flatten() {
+      self.add(from, to);
+    }
+  }
+
+  /// Adds edges `from -> v` for every `v` in `targets`.
+  fn add_from_to_all(&mut self, from: usize, targets: Option<&Vec<usize>>) {
+    for &to in targets.into_iter().flatten() {
+      self.add(from, to);
+    }
+  }
+
+  /// Decrements in-degrees of `node`'s outgoing neighbors and enqueues newly ready steps.
+  fn release_outgoing(&mut self, node: usize, emitted: &[bool], ready: &mut BTreeSet<usize>) {
+    for &next in self.edges.get(node).into_iter().flatten() {
+      if let Some(deg) = self.in_degree.get_mut(next) {
+        *deg = deg.saturating_sub(1);
+        if *deg == 0 && !emitted.get(next).copied().unwrap_or(true) {
+          ready.insert(next);
+        }
+      }
+    }
+  }
+
+  /// Deterministic topological order breaking ties by smallest original index. Returns
+  /// `Err(OrderCycle)` whenever any graph cycle remains (`A-947` Round 24, Round 25 `R24-P1`).
+  fn order_checked_with_edges(mut self) -> Result<Vec<usize>, OrderCycle> {
+    let len = self.in_degree.len();
+    let mut ready: BTreeSet<usize> = self
+      .in_degree
+      .iter()
+      .enumerate()
+      .filter_map(|(idx, &deg)| (deg == 0).then_some(idx))
+      .collect();
+    let mut emitted = vec![false; len];
+    let mut order = Vec::with_capacity(len);
+    while let Some(node) = ready.pop_first() {
+      if emitted.get(node).copied().unwrap_or(true) {
+        continue;
+      }
+      if let Some(slot) = emitted.get_mut(node) {
+        *slot = true;
+      }
+      order.push(node);
+      self.release_outgoing(node, &emitted, &mut ready);
+    }
+    if order.len() == len {
+      Ok(order)
+    } else {
+      let unemitted = emitted
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, done)| (!done).then_some(idx))
+        .collect();
+      Err(OrderCycle {
+        partial: order,
+        unemitted,
+        edges: self.edges,
+      })
+    }
+  }
+
+  /// Deterministic topological order breaking ties by smallest original index. Returns
+  /// `Err((partial_order, unemitted))` whenever any graph cycle remains (`A-947` Round 24).
+  fn order_checked(self) -> Result<Vec<usize>, (Vec<usize>, Vec<usize>)> {
+    self
+      .order_checked_with_edges()
+      .map_err(|cycle| (cycle.partial, cycle.unemitted))
+  }
+}
+
+/// Adds `CopyTree -> copied-tree op` edges for step `idx`.
+fn add_copy_edges(
+  idx: usize,
+  path: &str,
+  copies: &BTreeMap<&str, Vec<usize>>,
+  graph: &mut ReplayGraph,
+) {
+  if copies.is_empty() {
+    return;
+  }
+  for anc in copy::ancestors(path) {
+    for &copy_idx in copies.get(anc).into_iter().flatten() {
+      if copy_idx < idx {
+        graph.add(copy_idx, idx);
+      }
     }
   }
 }
 
-/// A version's effects in the order a volume with real inodes replays them (A-663; §4.16 "Rebase, the only corrective
-/// path"). A hard link names the node at its target when it is made (A-646), so a restated link must meet that node at
-/// the name it names it by: each link moves to just before the first effect that moves its node away from that name or
-/// removes it there (a rename from it or over it, a removal), when one comes before it ([`link_places`]). Every other
-/// effect keeps the verdict's order, and so does a link nothing moves, which comes after the effect that made its node.
-/// The verdict's order put every link after the renames and removals, so `ln g l; mv f g` restated put `l` on `f`'s
-/// file, and a link to a node the work renamed or removed named an emptied name.
-fn in_replay_order(effects: Vec<Effect>) -> Vec<Effect> {
-  let places = link_places(&effects);
-  let mut before: BTreeMap<usize, Vec<Effect>> = BTreeMap::new();
-  let mut kept = Vec::with_capacity(effects.len());
-  for (index, effect) in effects.into_iter().enumerate() {
-    match places.get(&index) {
-      Some(&place) => before.entry(place).or_default().push(effect),
-      None => kept.push((index, effect)),
+/// Adds hardlink, handed-write, explicit prerequisite/keep-alive, and metadata ordering edges for
+/// step `idx`.
+fn add_link_and_meta_edges(
+  idx: usize,
+  step: &ReplayStep,
+  index: &ReplayIndex<'_>,
+  handed: &BTreeSet<String>,
+  include_unhomed_link: bool,
+  graph: &mut ReplayGraph,
+) {
+  if let Some(dep) = step.depends_on {
+    graph.add(dep, idx);
+  }
+  if let Some(keep) = step.keep_alive.as_deref() {
+    graph.add_from_to_all(idx, index.vacates.get(keep));
+    graph.add_from_to_all(idx, index.occupies.get(keep));
+    graph.add_from_to_all(idx, index.unhomes.get(keep));
+  }
+  if let Some(home) = step.handed_home(handed) {
+    graph.add_from_to_all(idx, index.unhomes.get(home));
+  }
+  if let ReplayAction::Effect(Effect::Hardlink(_, home, made)) = &step.action {
+    if *made {
+      graph.add_all_to(index.creates.get(home.as_str()), idx);
+    } else if include_unhomed_link && step.depends_on.is_none() && step.keep_alive.is_none() {
+      graph.add_from_to_all(idx, index.unhomes.get(home.as_str()));
     }
   }
-  let mut ordered = Vec::with_capacity(kept.len());
-  for (index, effect) in kept {
-    ordered.extend(before.remove(&index).into_iter().flatten());
-    ordered.push(effect);
+  if let Some(path) = step.metadata_path(handed) {
+    graph.add_all_to(index.occupies.get(path), idx);
   }
-  // A link's place is a kept effect's, since a link never moves a node, so nothing is left here; were anything, it
-  // would keep its order rather than be lost.
-  ordered.extend(before.into_values().flatten());
-  ordered
 }
 
-/// Where [`in_replay_order`] restates each hard link, by the link's index among `effects`: the index of the first effect
-/// that moves the node it names away from its home or removes it there ([`Effect::unhomes`]), when that comes before
-/// the link and after the last effect before the link that frees the link's own name ([`Effect::frees`]). A link with no
-/// such place keeps its own; both bounds cross only in a document the deriver never composes (a link's own rename over
-/// a held name, whose node another rename moves first), where the link keeps the verdict's order as before.
-fn link_places(effects: &[Effect]) -> BTreeMap<usize, usize> {
-  // A file set beneath a copy names its source in the copied tree, and moves no node (A-626 part 4).
-  let roots = copy_restate::copy_roots(effects);
-  let mut unhomed: BTreeMap<&str, usize> = BTreeMap::new();
-  for (index, effect) in effects.iter().enumerate() {
-    if copy_restate::copied_edit(effect, &roots) {
+/// Whether `copies` contains an `Effect::CopyTree` targeting `path` at a step index `< idx`.
+fn has_earlier_copy(copies: &BTreeMap<&str, Vec<usize>>, path: &str, idx: usize) -> bool {
+  copies
+    .get(path)
+    .is_some_and(|indices| indices.iter().any(|&copy_idx| copy_idx < idx))
+}
+
+/// Adds `vacate_idx -> RemoveDir(anc)` edges for every strict ancestor `anc` of `path`, skipping
+/// recreated ancestors (`MakeDir(anc)` present) whenever `path` lies inside an earlier `CopyTree`
+/// strictly beneath `anc` (`copy_root != anc`), which already depends on `MakeDir(anc)` and runs
+/// after `RemoveDir(anc)` (`A-947` Round-35 `R34-M2`).
+fn add_vacate_rmdir_edges(
+  idx: usize,
+  path: &str,
+  index: &ReplayIndex<'_>,
+  graph: &mut ReplayGraph,
+) {
+  let mut seen_copy_below = has_earlier_copy(&index.copies, path, idx);
+  for anc in strict_ancestors(path) {
+    if !(seen_copy_below && index.mkdirs.contains_key(anc)) {
+      graph.add_from_to_all(idx, index.rmdirs.get(anc));
+    }
+    if has_earlier_copy(&index.copies, anc, idx) {
+      seen_copy_below = true;
+    }
+  }
+}
+
+/// Adds all POSIX ordering edges incident to step `idx`, optionally omitting undecided `Base`
+/// hardlink `-> unhomes` edges while [`resolve_pending_groups`] checks structural ancestors.
+fn add_step_edges_inner(
+  idx: usize,
+  step: &ReplayStep,
+  index: &ReplayIndex<'_>,
+  (handed, roots): (&BTreeSet<String>, &[&str]),
+  include_unhomed_link: bool,
+  graph: &mut ReplayGraph,
+) {
+  if let Some(path) = step.occupies(handed, roots) {
+    // `Effect::CopyTree` runs in `PHASES[1]` before every vacate phase (`PHASES[5..9]`): a
+    // replacing copy overwrites `dst` directly and any vacate at `dst` is a post-copy removal
+    // already ordered after `CopyTree` by `add_copy_edges` (`A-947` Round-34 `R33-M2`, Round-35
+    // `R34-M2`/`S2`).
+    if !matches!(step.action, ReplayAction::Effect(Effect::CopyTree { .. })) {
+      graph.add_all_to(index.vacates.get(path), idx);
+    }
+    for anc in strict_ancestors(path) {
+      graph.add_all_to(index.mkdirs.get(anc), idx);
+    }
+  }
+  if let Some(path) = step.vacates(handed) {
+    add_vacate_rmdir_edges(idx, path, index, graph);
+  }
+  add_link_and_meta_edges(idx, step, index, handed, include_unhomed_link, graph);
+  add_copy_edges(idx, step.path(), &index.copies, graph);
+}
+
+/// Adds all POSIX ordering edges incident to step `idx`.
+fn add_step_edges(
+  idx: usize,
+  step: &ReplayStep,
+  index: &ReplayIndex<'_>,
+  (handed, roots): (&BTreeSet<String>, &[&str]),
+  graph: &mut ReplayGraph,
+) {
+  add_step_edges_inner(idx, step, index, (handed, roots), true, graph);
+}
+
+/// Picks one unemitted `Base` hardlink in `unemitted` to materialize as Stage-4 cycle breaker,
+/// preferring a group leader with `keep_alive` so its chained followers keep shared inode identity.
+fn pick_unemitted_base_link(steps: &[ReplayStep], unemitted: &[usize]) -> Option<usize> {
+  let is_base_link = |idx: usize| {
+    steps.get(idx).is_some_and(|step| {
+      matches!(
+        step.action,
+        ReplayAction::Effect(Effect::Hardlink(_, _, false))
+      )
+    })
+  };
+  unemitted
+    .iter()
+    .copied()
+    .find(|&idx| is_base_link(idx) && steps.get(idx).is_some_and(|step| step.keep_alive.is_some()))
+    .or_else(|| unemitted.iter().copied().find(|&idx| is_base_link(idx)))
+}
+
+/// Builds the full POSIX dependency graph and verifies zero cycles remain; if a deeper multi-group
+/// `Base`-hardlink cycle survives Stage 3, materializes one unemitted `Base` hardlink per pass
+/// until `order_checked` succeeds (`A-947` Round 24 `R23-P1`–`R23-P3`).
+fn resolve_acyclic_order(
+  green: &Green,
+  steps: &mut [ReplayStep],
+  canonical_homes: &BTreeMap<usize, String>,
+  (handed, roots): (&BTreeSet<String>, &[&str]),
+) -> Vec<usize> {
+  let limit = steps.len().saturating_add(1);
+  for _ in 0..limit {
+    let index = ReplayIndex::build(steps, handed, roots);
+    let mut graph = ReplayGraph::new(steps.len());
+    for (idx, step) in steps.iter().enumerate() {
+      add_step_edges(idx, step, &index, (handed, roots), &mut graph);
+    }
+    drop(index);
+    match graph.order_checked() {
+      Ok(order) => return order,
+      Err((mut partial, unemitted)) => {
+        if let Some(break_idx) = pick_unemitted_base_link(steps, &unemitted)
+          && let Some(home) = canonical_homes.get(&break_idx).map(String::as_str)
+          && let Some(step) = steps.get_mut(break_idx)
+          && materialize_step(green, step, home)
+        {
+          continue;
+        }
+        #[cfg(test)]
+        REPLAY_CYCLE_FALLBACKS.with(|count| count.set(count.get().saturating_add(1)));
+        partial.extend(unemitted);
+        return partial;
+      }
+    }
+  }
+  (0..steps.len()).collect()
+}
+
+/// Follows `depends_on` hops from `start` to find a materialized regular-file leader step, if any
+/// (`A-947` Round-27 `R26-M1`).
+fn materialized_file_root_idx(steps: &[ReplayStep], start: usize) -> Option<usize> {
+  let mut cur = start;
+  for _ in 0..steps.len() {
+    let step = steps.get(cur)?;
+    if matches!(
+      step.action,
+      ReplayAction::Materialized(MaterializedEntry {
+        node: MaterializedNode::File(_),
+        ..
+      })
+    ) {
+      return Some(cur);
+    }
+    cur = step.depends_on?;
+  }
+  None
+}
+
+/// Redirects `Mode`/`SetXattr`/`RemoveXattr` steps targeting materialized `LinkFromSurvivor`
+/// paths onto their materialized regular-file leader, returning the redirected step indices
+/// (`A-947` Round-28 `R27-M1`, Round-33 `R32-M2`).
+fn redirect_materialized_survivor_meta(
+  steps: &mut [ReplayStep],
+  meta_redirect: &BTreeMap<String, String>,
+) -> BTreeSet<usize> {
+  let mut redirected = BTreeSet::new();
+  if meta_redirect.is_empty() {
+    return redirected;
+  }
+  for (idx, step) in steps.iter_mut().enumerate() {
+    if let ReplayAction::Effect(
+      Effect::Mode(path, _) | Effect::SetXattr(path, ..) | Effect::RemoveXattr(path, _),
+    ) = &mut step.action
+      && let Some(mat_path) = meta_redirect.get(path.as_str())
+    {
+      *path = mat_path.clone();
+      redirected.insert(idx);
+    }
+  }
+  redirected
+}
+
+/// Reseeds a materialized regular-file leader's baseline `mode` and `xattrs` from the standing
+/// HEAD regular-file metadata of its `LinkFromSurvivor` rename destination `dst` (matching
+/// `Green::submit`'s `A-618` path-keyed rename destination semantics, or empty metadata when `dst`
+/// is fresh / cross-kind replaced; `A-947` Round-33 `R32-M2`).
+fn seed_materialized_rename_meta(
+  green: &Green,
+  steps: &mut [ReplayStep],
+  rename_baselines: &[(usize, String)],
+) {
+  for (mat_idx, dst) in rename_baselines {
+    let Some(ReplayStep {
+      action:
+        ReplayAction::Materialized(MaterializedEntry {
+          node: MaterializedNode::File(_),
+          mode,
+          xattrs,
+          ..
+        }),
+      ..
+    }) = steps.get_mut(*mat_idx)
+    else {
+      continue;
+    };
+    if green.content.contains_key(dst.as_str()) {
+      *mode = green.modes.get(dst.as_str()).copied();
+      *xattrs = green
+        .xattrs
+        .of(dst.as_str())
+        .map(|(name, value)| (name, value.clone()))
+        .collect();
+    } else {
+      *mode = None;
+      xattrs.clear();
+    }
+  }
+}
+
+/// Metadata mutation folded into a [`ReplayAction::Materialized`] regular file during
+/// [`fold_materialized_file_meta`] (`A-947` Round-32 `R31-M1`).
+enum MaterializedMetaOp {
+  Mode(u32),
+  SetXattr(String, Vec<u8>),
+  RemoveXattr(String),
+}
+
+/// Updates an existing xattr entry in `xattrs` by `name`, or appends `(name, value)` when absent.
+fn upsert_xattr(xattrs: &mut Vec<(String, Vec<u8>)>, name: &str, value: &[u8]) {
+  if let Some((_, existing)) = xattrs.iter_mut().find(|(key, _)| key == name) {
+    existing.clear();
+    existing.extend_from_slice(value);
+  } else {
+    xattrs.push((name.to_owned(), value.to_vec()));
+  }
+}
+
+/// Extracts `(materialized_step_idx, op)` when `step` is a non-handed `Mode`, `SetXattr`, or
+/// `RemoveXattr` effect targeting a materialized regular file in `mat_files`.
+fn materialized_meta_op(
+  step: &ReplayStep,
+  mat_files: &BTreeMap<String, usize>,
+  handed: &BTreeSet<String>,
+) -> Option<(usize, MaterializedMetaOp)> {
+  let ReplayAction::Effect(effect) = &step.action else {
+    return None;
+  };
+  let (path, op) = match effect {
+    Effect::Mode(path, mode) => (path.as_str(), MaterializedMetaOp::Mode(*mode)),
+    Effect::SetXattr(path, name, value) => (
+      path.as_str(),
+      MaterializedMetaOp::SetXattr(name.clone(), value.clone()),
+    ),
+    Effect::RemoveXattr(path, name) => {
+      (path.as_str(), MaterializedMetaOp::RemoveXattr(name.clone()))
+    }
+    _ => return None,
+  };
+  if handed.contains(path) {
+    return None;
+  }
+  mat_files.get(path).copied().map(|mat_idx| (mat_idx, op))
+}
+
+/// Applies one folded [`MaterializedMetaOp`] directly onto a [`ReplayAction::Materialized`] file.
+fn apply_materialized_meta_op(step: Option<&mut ReplayStep>, op: MaterializedMetaOp) {
+  let Some(ReplayStep {
+    action: ReplayAction::Materialized(MaterializedEntry { mode, xattrs, .. }),
+    ..
+  }) = step
+  else {
+    return;
+  };
+  match op {
+    MaterializedMetaOp::Mode(new_mode) => *mode = Some(new_mode),
+    MaterializedMetaOp::SetXattr(name, value) => upsert_xattr(xattrs, &name, &value),
+    MaterializedMetaOp::RemoveXattr(name) => xattrs.retain(|(existing, _)| existing != &name),
+  }
+}
+
+/// Folds redirected `Mode`/`SetXattr`/`RemoveXattr` steps (originating on `LinkFromSurvivor`
+/// aliases in `redirected`) targeting any [`ReplayAction::Materialized`] regular file in replay
+/// `order` into that entry's own metadata, leaving direct non-redirected `RemoveXattr` effects
+/// untouched so `NodeMoves::hand_over` xattrs survive and `unreplayable_remove_xattr_paths` omits
+/// them (`A-947` Round-32 `R31-M1`, Round-33 `R32-M2`).
+fn fold_materialized_file_meta(
+  steps: &mut [ReplayStep],
+  order: &[usize],
+  handed: &BTreeSet<String>,
+  redirected: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+  if redirected.is_empty() {
+    return BTreeSet::new();
+  }
+  let mut mat_files: BTreeMap<String, usize> = BTreeMap::new();
+  let mut folded: BTreeSet<usize> = BTreeSet::new();
+  for &idx in order {
+    let Some(step) = steps.get(idx) else {
+      continue;
+    };
+    if let ReplayAction::Materialized(MaterializedEntry {
+      path,
+      node: MaterializedNode::File(_),
+      ..
+    }) = &step.action
+    {
+      mat_files.insert(path.clone(), idx);
       continue;
     }
-    for home in effect.unhomes().into_iter().flatten() {
-      unhomed.entry(home).or_insert(index);
+    if !redirected.contains(&idx) || step.paired_removal.is_some() {
+      continue;
     }
+    let Some((mat_idx, op)) = materialized_meta_op(step, &mat_files, handed) else {
+      continue;
+    };
+    apply_materialized_meta_op(steps.get_mut(mat_idx), op);
+    folded.insert(idx);
   }
-  let mut freed: BTreeMap<&str, usize> = BTreeMap::new();
-  let mut places = BTreeMap::new();
-  for (index, effect) in effects.iter().enumerate() {
-    if let Effect::Hardlink(path, home) = effect
-      && let Some(&place) = unhomed.get(home.as_str())
-      && place < index
-      && freed.get(path.as_str()).is_none_or(|&at| at < place)
+  folded
+}
+
+/// Folds post-rename edits and metadata ops from any [`ReplayAction::LinkFromSurvivor`] whose
+/// target chain leads to a [`ReplayAction::Materialized`] regular file onto that materialized
+/// leader: updates the materialized entry's final bytes, reseeds its baseline metadata from the
+/// rename destination's standing HEAD regular-file metadata (`A-618`), clears redundant edits on
+/// the link step, redirects `Mode`/`SetXattr`/`RemoveXattr` steps from the link path onto the
+/// leader path, and folds redirected metadata ops into the materialized entry itself (`A-947`
+/// Round-27 `R26-M1`, Round-28 `R27-M1`, Round-32 `R31-M1`, Round-33 `R32-M2`).
+fn fold_materialized_survivor_edits(
+  green: &Green,
+  steps: &mut [ReplayStep],
+  order: &[usize],
+  handed: &BTreeSet<String>,
+) -> BTreeSet<usize> {
+  let mut updates: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+  let mut meta_redirect: BTreeMap<String, String> = BTreeMap::new();
+  let mut rename_baselines: Vec<(usize, String)> = Vec::new();
+  for (idx, step) in steps.iter().enumerate() {
+    if let ReplayAction::LinkFromSurvivor {
+      path, edits, bytes, ..
+    } = &step.action
+      && let Some(dep) = step.depends_on
+      && let Some(mat_idx) = materialized_file_root_idx(steps, dep)
     {
-      places.insert(index, place);
-    }
-    if let Some(path) = effect.frees() {
-      freed.insert(path, index);
+      rename_baselines.push((mat_idx, path.clone()));
+      if let Some(mat_path) = steps.get(mat_idx).map(ReplayStep::path) {
+        meta_redirect.insert(path.clone(), mat_path.to_owned());
+      }
+      if !edits.is_empty() {
+        updates.push((idx, mat_idx, bytes.clone()));
+      }
     }
   }
-  places
+  for (link_idx, mat_idx, final_bytes) in updates {
+    if let Some(ReplayStep {
+      action:
+        ReplayAction::Materialized(MaterializedEntry {
+          node: MaterializedNode::File(mat_bytes),
+          ..
+        }),
+      ..
+    }) = steps.get_mut(mat_idx)
+    {
+      *mat_bytes = final_bytes;
+    }
+    if let Some(ReplayStep {
+      action: ReplayAction::LinkFromSurvivor { edits, .. },
+      ..
+    }) = steps.get_mut(link_idx)
+    {
+      edits.clear();
+    }
+  }
+  seed_materialized_rename_meta(green, steps, &rename_baselines);
+  let redirected = redirect_materialized_survivor_meta(steps, &meta_redirect);
+  fold_materialized_file_meta(steps, order, handed, &redirected)
+}
+
+/// Copy prefixes recorded in replay order, indexed by destination root so finding the latest
+/// earlier `Effect::CopyTree` covering `path` runs in O(depth(path) * log C) with O(C) space
+/// instead of cloning or linearly scanning every copy per target (`A-947` Round-37 `R36-P2`).
+#[derive(Default)]
+struct CopyPrefixIndex<'a> {
+  /// Latest `(from, version, seq)` seen at each `CopyTree` destination root.
+  by_dst: BTreeMap<&'a str, (&'a str, u64, usize)>,
+  next_seq: usize,
+}
+
+impl<'a> CopyPrefixIndex<'a> {
+  /// Records one `Effect::CopyTree { dst, from, version, .. }` in replay order.
+  fn push(&mut self, dst: &'a str, from: &'a str, version: u64) {
+    let seq = self.next_seq;
+    self.next_seq = self.next_seq.saturating_add(1);
+    self.by_dst.insert(dst, (from, version, seq));
+  }
+
+  /// Translates `path` through the latest recorded `CopyTree` whose destination tree covers it.
+  fn source_of(&self, path: &str) -> Option<(String, u64)> {
+    if self.by_dst.is_empty() {
+      return None;
+    }
+    let mut best = self.newer_at("", None);
+    if !path.is_empty() {
+      best = self.newer_at(path, best);
+      for (slash, _) in path.match_indices('/') {
+        if let Some(prefix) = path.get(..slash) {
+          best = self.newer_at(prefix, best);
+        }
+      }
+    }
+    best.map(|(dst, from, version, _)| {
+      let rel = copy::relative(path, dst).unwrap_or_default();
+      (copy::joined(from, rel), version)
+    })
+  }
+
+  /// Returns the entry at `dst` if it exists and was recorded later than `best`.
+  fn newer_at(
+    &self,
+    dst: &str,
+    best: Option<(&'a str, &'a str, u64, usize)>,
+  ) -> Option<(&'a str, &'a str, u64, usize)> {
+    let Some((&key, &(from, version, seq))) = self.by_dst.get_key_value(dst) else {
+      return best;
+    };
+    match best {
+      Some((_, _, _, best_seq)) if best_seq >= seq => best,
+      _ => Some((key, from, version, seq)),
+    }
+  }
+}
+
+/// Whether `path` stood as a directory at `origin` (an earlier covering `CopyTree`), or at HEAD
+/// when uncovered (`A-947` Round-35 `R34-M3`).
+fn standing_dir_at_origin(green: &Green, path: &str, origin: Option<&(String, u64)>) -> bool {
+  match origin {
+    Some((src, version)) => green.dir_at(src, *version),
+    None => green.dirs.contains_key(path),
+  }
+}
+
+/// Standing `SpecialNode` at `path` from `origin` (an earlier covering `CopyTree`), or at HEAD
+/// when uncovered (`A-947` Round-35 `R34-M5`).
+fn standing_special_at_origin(
+  green: &Green,
+  path: &str,
+  origin: Option<&(String, u64)>,
+) -> Option<SpecialNode> {
+  match origin {
+    Some((src, version)) => green.special_at(src, *version),
+    None => green.specials.get(path).copied(),
+  }
+}
+
+/// Standing xattrs at `path` from `origin` (an earlier covering `CopyTree`), or at HEAD when
+/// uncovered.
+fn standing_xattrs_at_origin(
+  green: &Green,
+  path: &str,
+  origin: Option<&(String, u64)>,
+) -> Vec<(String, Vec<u8>)> {
+  match origin {
+    Some((src, version)) => green.xattrs_at(src, *version),
+    None if green.xattrs.is_empty() => Vec::new(),
+    None => green
+      .xattrs
+      .of(path)
+      .map(|(name, value)| (name, value.clone()))
+      .collect(),
+  }
+}
+
+/// Mutable state threaded through [`unreplayable_remove_xattr_paths`].
+struct MetaStandTrack<'a> {
+  stands: BTreeMap<&'a str, bool>,
+  copies: CopyPrefixIndex<'a>,
+  removed_specials: BTreeSet<&'a str>,
+}
+
+/// Updates `stands[path]` when `path` is a tracked `RemoveXattr` candidate.
+fn set_meta_stand(stands: &mut BTreeMap<&str, bool>, path: &str, live: bool) {
+  if let Some(slot) = stands.get_mut(path) {
+    *slot = live;
+  }
+}
+
+/// Updates post-rebase metadata-bearing status of tracked `RemoveXattr` candidate paths for one
+/// [`ReplayAction`] (`A-947` Round-27 `R26-M-S2`, Round-31 `R30-M2`, Round-33 `R32-M3`/`R32-S1`,
+/// Round-34 `R33-M1`, Round-35 `R34-M1`/`R34-M3`/`R34-M5`/`M7`: materialized entries and freshly
+/// `Create`d files, cross-kind/fresh/unlinked `Mknod`, and cross-kind/fresh `MakeDir` start with
+/// zero xattrs on POSIX, whereas in-place same-type standing/copied special nodes and standing or
+/// copied recreated directories retain `RemoveXattr` parity via [`PreRemoveXattrs`]).
+fn track_meta_standing_action<'a>(
+  green: &Green,
+  action: &'a ReplayAction,
+  handed: &BTreeSet<String>,
+  track: &mut MetaStandTrack<'a>,
+) {
+  match action {
+    ReplayAction::Materialized(entry) => set_meta_stand(&mut track.stands, &entry.path, false),
+    ReplayAction::LinkFromSurvivor { path, .. } => set_meta_stand(&mut track.stands, path, true),
+    ReplayAction::Effect(effect) => track_meta_standing_effect(green, effect, handed, track),
+  }
+}
+
+/// Effect half of [`track_meta_standing_action`].
+fn track_meta_standing_effect<'a>(
+  green: &Green,
+  effect: &'a Effect,
+  handed: &BTreeSet<String>,
+  track: &mut MetaStandTrack<'a>,
+) {
+  match effect {
+    Effect::SetContent(path, _, _, source) if !handed.contains(path) => {
+      set_meta_stand(
+        &mut track.stands,
+        path,
+        !matches!(source, ContentSource::Created(_)),
+      );
+    }
+    Effect::Special(path, node) => {
+      let origin = track.copies.source_of(path);
+      let live = !track.removed_specials.contains(path.as_str())
+        && standing_special_at_origin(green, path, origin.as_ref())
+          .is_some_and(|cur| cur.kind.same_type(node.kind));
+      set_meta_stand(&mut track.stands, path, live);
+    }
+    Effect::RemoveSpecial(path) => {
+      track.removed_specials.insert(path.as_str());
+      set_meta_stand(&mut track.stands, path, false);
+    }
+    Effect::MakeDir(path) => {
+      let origin = track.copies.source_of(path);
+      let live = standing_dir_at_origin(green, path, origin.as_ref());
+      set_meta_stand(&mut track.stands, path, live);
+    }
+    Effect::RemoveContent(path)
+    | Effect::RemoveDir(path)
+    | Effect::Symlink(path, _)
+    | Effect::Hardlink(path, _, _) => set_meta_stand(&mut track.stands, path, false),
+    Effect::CopyTree {
+      dst, from, version, ..
+    } => {
+      track.copies.push(dst.as_str(), from.as_str(), *version);
+      for (&path, slot) in track.stands.iter_mut() {
+        if copy::in_tree(path, dst) {
+          *slot = true;
+        }
+      }
+    }
+    _ => {}
+  }
+}
+
+/// Returns paths carrying an `Effect::RemoveXattr` whose post-rebase node is absent or a
+/// non-metadata kind (symlink/hardlink/fresh inode), so `rebased_from` and `rebased_from_parts`
+/// omit unreplayable `VolumeOp::RemoveXattr` ops while `Green::submit` stays unchanged (`A-947`
+/// Round-27 `R26-M-S2`, Round-35 `R34-M3`/`R34-M5`).
+fn unreplayable_remove_xattr_paths(
+  green: &Green,
+  actions: &[ReplayAction],
+  handed: &BTreeSet<String>,
+) -> BTreeSet<String> {
+  let stands: BTreeMap<&str, bool> = actions
+    .iter()
+    .filter_map(|action| match action {
+      ReplayAction::Effect(Effect::RemoveXattr(path, _)) => Some(path.as_str()),
+      _ => None,
+    })
+    .map(|path| {
+      let head_meta = path.is_empty()
+        || green.content.contains_key(path)
+        || green.dirs.contains_key(path)
+        || green.specials.contains_key(path);
+      (path, head_meta)
+    })
+    .collect();
+  if stands.is_empty() {
+    return BTreeSet::new();
+  }
+  let mut track = MetaStandTrack {
+    stands,
+    copies: CopyPrefixIndex::default(),
+    removed_specials: BTreeSet::new(),
+  };
+  for action in actions {
+    track_meta_standing_action(green, action, handed, &mut track);
+  }
+  track
+    .stands
+    .into_iter()
+    .filter(|&(_, live)| !live)
+    .map(|(path, _)| path.to_owned())
+    .collect()
+}
+
+/// A version's effects in the order a volume with real inodes replays them (A-663; §4.16 "Rebase,
+/// the only corrective path"; `A-947` Round 21 `R20-P2`/`R20-P3`, Round 22 `R21-P1`/`R21-P2`/
+/// `R21-P3`/`R21-P5`, Round 24 `R23-P1`–`R23-P3`, Round 27 `R26-M1`/`R26-M2`). Pairs regular-file
+/// renames with their source removals, breaks any swap cycles cleanly in O(waves × (V + E) log V)
+/// while preserving surviving hardlink inode identity, resolves all `Base` hardlinks cycle-free
+/// (retargeting onto unbroken renames, untouched aliases, or jointly elected per-inode leaders with
+/// follower chaining and exact materialization when no acyclic alias exists), folds post-rename
+/// edits from `LinkFromSurvivor` into materialized leaders, and topologically orders every step
+/// under POSIX dependencies with a Stage-4 checked-order safety net.
+fn in_replay_order(
+  green: &Green,
+  effects: Vec<Effect>,
+  handed: &BTreeSet<String>,
+) -> Vec<ReplayAction> {
+  let roots: Vec<String> = copy_restate::copy_roots(&effects)
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+  let roots_ref: Vec<&str> = roots.iter().map(String::as_str).collect();
+  let mut steps = group_replay_steps(effects, handed, &roots_ref);
+  break_rename_cycles(green, &mut steps, handed, &roots_ref);
+  let canonical_homes = retarget_base_hardlinks(green, &mut steps, handed, &roots_ref);
+  let order = resolve_acyclic_order(green, &mut steps, &canonical_homes, (handed, &roots_ref));
+  let folded = fold_materialized_survivor_edits(green, &mut steps, &order, handed);
+  let mut slots: Vec<Option<ReplayStep>> = steps.into_iter().map(Some).collect();
+  let mut ordered = Vec::with_capacity(slots.len());
+  for idx in order {
+    if folded.contains(&idx) {
+      continue;
+    }
+    if let Some(step) = slots.get_mut(idx).and_then(Option::take) {
+      ordered.push(step.action);
+      if let Some(removal) = step.paired_removal {
+        ordered.push(ReplayAction::Effect(removal));
+      }
+    }
+  }
+  ordered
 }
 
 /// The names whose hard links a version's effects remove ([`Effect::RemoveHardlink`]).
@@ -11077,11 +14613,457 @@ fn removed_links(effects: &[Effect]) -> BTreeSet<String> {
     .collect()
 }
 
+/// Canonical HEAD homes targeted by any `Base` [`Effect::Hardlink`] (`made == false`) in `actions`
+/// (`A-947` Round-37 `R36-P1`: precomputed once per [`PreRemoveXattrs::collect`] so checking each
+/// special replacement is O(log H) instead of scanning `actions` quadratically).
+fn base_linked_homes<'a>(green: &'a Green, actions: &'a [ReplayAction]) -> BTreeSet<&'a str> {
+  actions
+    .iter()
+    .filter_map(|action| match action {
+      ReplayAction::Effect(Effect::Hardlink(_, target, false)) => {
+        Some(green.file_named(target.as_str()))
+      }
+      _ => None,
+    })
+    .collect()
+}
+
+/// Whether `path`'s standing HEAD special inode has any surviving hard link (either an unremoved
+/// HEAD link in `green.links_to` or a precomputed `Base` [`Effect::Hardlink`] home in
+/// `linked_homes`). Mutating xattrs on `path` before `VolumeOp::Unlink(path)` would wipe those
+/// surviving hard links' shared inode on POSIX/APFS (`A-947` Round-35 `R34-M1`, Round-37 `R36-P1`).
+fn head_special_inode_is_shared(
+  green: &Green,
+  path: &str,
+  linked_homes: &BTreeSet<&str>,
+  removed_links: &BTreeSet<String>,
+) -> bool {
+  let kept_head_link = green
+    .links_to
+    .get(path)
+    .is_some_and(|links| links.iter().any(|link| !removed_links.contains(link)));
+  kept_head_link || linked_homes.contains(path)
+}
+
+/// Pre-removal xattr hoisting and post-`Mknod` xattr preservation during rebase restatement
+/// (`A-947` Round-34 `R33-M1`, Round-35 `R34-M1`/`R34-M3`/`R34-M5`):
+/// - For unshared same-type standing/copied `SpecialNode` replacements, emits `VolumeOp::RemoveXattr`
+///   strictly before `VolumeOp::Unlink` (zero APFS `ENOATTR`, never mutating any hardlink-shared
+///   inode) and re-emits untouched surviving xattrs after `VolumeOp::Mknod` on in-place
+///   `Effect::Special` updates.
+/// - For standing or copied directories recreated via `RemoveDir + MakeDir` (directories cannot be
+///   hardlinked on POSIX), hoists `VolumeOp::RemoveXattr` strictly before `VolumeOp::Rmdir` so
+///   real APFS avoids `ENOATTR` while `compose_directories` recompose -> resubmit parity holds.
+#[derive(Default)]
+struct PreRemoveXattrs {
+  before_unlink: BTreeMap<String, BTreeSet<String>>,
+  before_rmdir: BTreeMap<String, BTreeSet<String>>,
+  preserved_special: BTreeMap<String, Vec<(String, Vec<u8>)>>,
+  hoisted: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// One candidate special-node replacement inspected by [`PreRemoveXattrs::record_special_target`].
+struct SpecialTarget<'a> {
+  path: &'a str,
+  kind: crate::special::SpecialKind,
+  materialized_xattrs: Option<&'a [(String, Vec<u8>)]>,
+}
+
+/// Targets discovered while scanning `actions` for [`PreRemoveXattrs::collect`].
+struct PreRemoveTargets<'a> {
+  /// Same-type replaced specials: `(can_hoist_pre_unlink, is_in_place_effect)`.
+  specials: BTreeMap<&'a str, (bool, bool)>,
+  /// Recreated standing/copied directories (`RemoveDir + MakeDir`).
+  recreated_dirs: BTreeSet<&'a str>,
+  /// Effective copy origin `(src, version)` for targets covered by an earlier `CopyTree`
+  /// (uncovered HEAD targets are absent; O(1) per target, zero `Vec` cloning, `A-947` Round-37
+  /// `R36-P2`).
+  copy_origins: BTreeMap<&'a str, (String, u64)>,
+}
+
+/// Explicit `SetXattr` and non-dropped `RemoveXattr` names indexed by path for [`PreRemoveXattrs`].
+#[derive(Default)]
+struct XattrEffects<'a> {
+  sets: BTreeMap<&'a str, BTreeSet<&'a str>>,
+  removes: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl PreRemoveXattrs {
+  /// Scans `actions` once to plan pre-unlink/pre-rmdir `RemoveXattr` hoisting and post-`Mknod`
+  /// surviving-xattr preservation.
+  fn collect(
+    green: &Green,
+    actions: &[ReplayAction],
+    (removed_links, drop_remove_xattr): (&BTreeSet<String>, &BTreeSet<String>),
+  ) -> Self {
+    let mut out = Self::default();
+    if green.xattrs.is_empty()
+      && !actions.iter().any(|action| {
+        matches!(
+          action,
+          ReplayAction::Effect(Effect::CopyTree { .. } | Effect::RemoveXattr(_, _))
+        )
+      })
+    {
+      return out;
+    }
+    let targets = Self::find_targets(green, actions, removed_links, &mut out);
+    if targets.specials.is_empty() && targets.recreated_dirs.is_empty() {
+      return out;
+    }
+    let effects = Self::collect_xattr_effects(actions, drop_remove_xattr);
+    out.hoist_special_xattrs(green, &targets, &effects);
+    out.hoist_dir_xattrs(green, &targets, &effects);
+    out
+  }
+
+  /// Identifies same-type replaced specials and recreated standing/copied directories in `actions`.
+  fn find_targets<'a>(
+    green: &Green,
+    actions: &'a [ReplayAction],
+    removed_links: &BTreeSet<String>,
+    out: &mut Self,
+  ) -> PreRemoveTargets<'a> {
+    let linked_homes = base_linked_homes(green, actions);
+    let mut copies = CopyPrefixIndex::default();
+    let mut removed_dirs: BTreeSet<&'a str> = BTreeSet::new();
+    let mut removed_specials: BTreeSet<&'a str> = BTreeSet::new();
+    let mut targets = PreRemoveTargets {
+      specials: BTreeMap::new(),
+      recreated_dirs: BTreeSet::new(),
+      copy_origins: BTreeMap::new(),
+    };
+    for action in actions {
+      match action {
+        ReplayAction::Effect(Effect::CopyTree {
+          dst, from, version, ..
+        }) => copies.push(dst.as_str(), from.as_str(), *version),
+        ReplayAction::Effect(Effect::RemoveSpecial(path)) => {
+          removed_specials.insert(path.as_str());
+        }
+        ReplayAction::Effect(Effect::RemoveDir(path)) => {
+          removed_dirs.insert(path.as_str());
+        }
+        ReplayAction::Effect(Effect::MakeDir(path)) if removed_dirs.contains(path.as_str()) => {
+          Self::record_dir_target(green, path.as_str(), &copies, &mut targets);
+        }
+        ReplayAction::Effect(Effect::Special(path, node))
+          if !removed_specials.contains(path.as_str()) =>
+        {
+          out.record_special_target(
+            green,
+            SpecialTarget {
+              path: path.as_str(),
+              kind: node.kind,
+              materialized_xattrs: None,
+            },
+            (&copies, &linked_homes, removed_links),
+            &mut targets,
+          );
+        }
+        ReplayAction::Materialized(MaterializedEntry {
+          path,
+          node: MaterializedNode::Special(spec),
+          xattrs,
+          ..
+        }) => {
+          out.record_special_target(
+            green,
+            SpecialTarget {
+              path: path.as_str(),
+              kind: spec.kind,
+              materialized_xattrs: Some(xattrs.as_slice()),
+            },
+            (&copies, &linked_homes, removed_links),
+            &mut targets,
+          );
+        }
+        _ => {}
+      }
+    }
+    targets
+  }
+
+  /// Records a recreated standing/copied directory target if `path` stood as a directory before
+  /// `MakeDir(path)`.
+  fn record_dir_target<'a>(
+    green: &Green,
+    path: &'a str,
+    copies: &CopyPrefixIndex<'a>,
+    targets: &mut PreRemoveTargets<'a>,
+  ) {
+    let origin = copies.source_of(path);
+    if standing_dir_at_origin(green, path, origin.as_ref()) {
+      targets.recreated_dirs.insert(path);
+      if let Some(origin) = origin {
+        targets.copy_origins.insert(path, origin);
+      }
+    }
+  }
+
+  /// Records a same-type replaced standing/copied special target (`materialized_xattrs == None`
+  /// for in-place `Effect::Special`, `Some(xattrs)` for `MaterializedNode::Special`).
+  fn record_special_target<'a>(
+    &mut self,
+    green: &Green,
+    target: SpecialTarget<'a>,
+    (copies, linked_homes, removed_links): (
+      &CopyPrefixIndex<'a>,
+      &BTreeSet<&str>,
+      &BTreeSet<String>,
+    ),
+    targets: &mut PreRemoveTargets<'a>,
+  ) {
+    let origin = copies.source_of(target.path);
+    if !standing_special_at_origin(green, target.path, origin.as_ref())
+      .is_some_and(|cur| cur.kind.same_type(target.kind))
+    {
+      return;
+    }
+    let unshared = origin.is_some()
+      || !head_special_inode_is_shared(green, target.path, linked_homes, removed_links);
+    targets.specials.insert(
+      target.path,
+      (unshared, target.materialized_xattrs.is_none()),
+    );
+    if let Some(xattrs) = target.materialized_xattrs {
+      if unshared {
+        let standing = standing_xattrs_at_origin(green, target.path, origin.as_ref());
+        self.add_absent_xattrs(&standing, target.path, xattrs);
+      }
+    } else if let Some(origin) = origin {
+      targets.copy_origins.insert(target.path, origin);
+    }
+  }
+
+  /// Indexes explicit `Effect::SetXattr` and non-dropped `Effect::RemoveXattr` names per path.
+  fn collect_xattr_effects<'a>(
+    actions: &'a [ReplayAction],
+    drop_remove_xattr: &BTreeSet<String>,
+  ) -> XattrEffects<'a> {
+    let mut effects = XattrEffects::default();
+    for action in actions {
+      match action {
+        ReplayAction::Effect(Effect::SetXattr(path, name, _)) => {
+          effects
+            .sets
+            .entry(path.as_str())
+            .or_default()
+            .insert(name.as_str());
+        }
+        ReplayAction::Effect(Effect::RemoveXattr(path, name))
+          if !drop_remove_xattr.contains(path) =>
+        {
+          effects
+            .removes
+            .entry(path.as_str())
+            .or_default()
+            .insert(name.as_str());
+        }
+        _ => {}
+      }
+    }
+    effects
+  }
+
+  /// Adds standing xattrs on `path` absent from `keep` to `before_unlink`.
+  fn add_absent_xattrs(
+    &mut self,
+    standing: &[(String, Vec<u8>)],
+    path: &str,
+    keep: &[(String, Vec<u8>)],
+  ) {
+    let keep_names: BTreeSet<&str> = keep.iter().map(|(name, _)| name.as_str()).collect();
+    for (name, _) in standing {
+      if !keep_names.contains(name.as_str()) {
+        self
+          .before_unlink
+          .entry(path.to_owned())
+          .or_default()
+          .insert(name.clone());
+      }
+    }
+  }
+
+  /// Plans pre-unlink `RemoveXattr` hoisting and post-`Mknod` untouched-xattr preservation for
+  /// same-type replaced specials.
+  fn hoist_special_xattrs(
+    &mut self,
+    green: &Green,
+    targets: &PreRemoveTargets<'_>,
+    effects: &XattrEffects<'_>,
+  ) {
+    for (&path, &(unshared, in_place_effect)) in &targets.specials {
+      for &name in effects.removes.get(path).into_iter().flatten() {
+        self
+          .hoisted
+          .entry(path.to_owned())
+          .or_default()
+          .insert(name.to_owned());
+        if unshared {
+          self
+            .before_unlink
+            .entry(path.to_owned())
+            .or_default()
+            .insert(name.to_owned());
+        }
+      }
+      if !in_place_effect {
+        continue;
+      }
+      let origin = targets.copy_origins.get(path);
+      let preserved: Vec<(String, Vec<u8>)> = standing_xattrs_at_origin(green, path, origin)
+        .into_iter()
+        .filter(|(name, _)| {
+          !effects
+            .sets
+            .get(path)
+            .is_some_and(|s| s.contains(name.as_str()))
+            && !effects
+              .removes
+              .get(path)
+              .is_some_and(|r| r.contains(name.as_str()))
+        })
+        .collect();
+      if !preserved.is_empty() {
+        self.preserved_special.insert(path.to_owned(), preserved);
+      }
+    }
+  }
+
+  /// Plans pre-rmdir `RemoveXattr` hoisting for recreated standing or copied directories.
+  fn hoist_dir_xattrs(
+    &mut self,
+    green: &Green,
+    targets: &PreRemoveTargets<'_>,
+    effects: &XattrEffects<'_>,
+  ) {
+    for &path in &targets.recreated_dirs {
+      for &name in effects.removes.get(path).into_iter().flatten() {
+        self
+          .hoisted
+          .entry(path.to_owned())
+          .or_default()
+          .insert(name.to_owned());
+        self
+          .before_rmdir
+          .entry(path.to_owned())
+          .or_default()
+          .insert(name.to_owned());
+      }
+      let origin = targets.copy_origins.get(path);
+      for (name, _) in standing_xattrs_at_origin(green, path, origin) {
+        if !effects
+          .sets
+          .get(path)
+          .is_some_and(|s| s.contains(name.as_str()))
+        {
+          self
+            .before_rmdir
+            .entry(path.to_owned())
+            .or_default()
+            .insert(name);
+        }
+      }
+    }
+  }
+
+  /// Drains and emits any pre-unlink `VolumeOp::RemoveXattr` ops for `path` when `will_unlink`.
+  fn emit_before_unlink(
+    &mut self,
+    path: &str,
+    will_unlink: bool,
+    journal: &mut Vec<crate::increment::VolumeOp>,
+  ) {
+    if !will_unlink {
+      return;
+    }
+    if let Some(names) = self.before_unlink.remove(path) {
+      for name in names {
+        journal.push(crate::increment::VolumeOp::RemoveXattr {
+          path: path.to_owned(),
+          name,
+        });
+      }
+    }
+  }
+
+  /// Drains and emits any pre-rmdir `VolumeOp::RemoveXattr` ops for a recreated directory `path`.
+  fn emit_before_rmdir(&mut self, path: &str, journal: &mut Vec<crate::increment::VolumeOp>) {
+    if let Some(names) = self.before_rmdir.remove(path) {
+      for name in names {
+        journal.push(crate::increment::VolumeOp::RemoveXattr {
+          path: path.to_owned(),
+          name,
+        });
+      }
+    }
+  }
+
+  /// Drains and re-emits untouched surviving xattrs after `VolumeOp::Mknod` on an in-place
+  /// same-type `Effect::Special` replacement so POSIX/APFS and recompose parity keep them.
+  fn emit_preserved_special(&mut self, path: &str, journal: &mut Vec<crate::increment::VolumeOp>) {
+    if let Some(attrs) = self.preserved_special.remove(path) {
+      for (name, value) in attrs {
+        journal.push(crate::increment::VolumeOp::SetXattr {
+          path: path.to_owned(),
+          name,
+          value,
+        });
+      }
+    }
+  }
+
+  /// Whether a post-creation `Effect::RemoveXattr(path, name)` should still be emitted.
+  fn should_emit_post(&self, path: &str, name: &str, drop_remove_xattr: &BTreeSet<String>) -> bool {
+    !drop_remove_xattr.contains(path)
+      && !self
+        .hoisted
+        .get(path)
+        .is_some_and(|names| names.contains(name))
+  }
+}
+
+/// One `VolumeOp::Copy` already restated during rebase: its destination root, source root, and
+/// source version (`A-626` part 4, `A-947` Round-35 `R34-M5`).
+pub(super) struct RestatedCopy {
+  pub(super) dst: String,
+  pub(super) from: String,
+  pub(super) version: u64,
+}
+
+/// Mutable outputs accumulated while restating effects for [`Green::rebased_from`].
+#[derive(Default)]
+struct RestateWholeOut {
+  /// The copies restated so far, each destination with its source and source's version: a file set
+  /// beneath one from its source is the work's edit there, restated over what the copy brings
+  /// (A-626 part 4, `copy_restate`), and subsequent replacement/absence checks read the copied
+  /// tree rather than pre-copy HEAD (`A-947` Round-35 `R34-M5`).
+  copies: Vec<RestatedCopy>,
+  /// The sources of the renames restated: each one's removal is the rename's, not an unlink of its
+  /// own.
+  moved_from: BTreeSet<String>,
+  /// Paths already vacated earlier in this rebase so a subsequent creation emits `Create` instead
+  /// of editing an absent path (`A-947` Round-20 `R19-P2`) and repeated vacates never double-unlink.
+  emptied: BTreeSet<String>,
+  /// Pre-unlink / pre-rmdir xattr hoisting and post-`Mknod` xattr preservation state.
+  pre_remove: PreRemoveXattrs,
+  journal: Vec<crate::increment::VolumeOp>,
+  changed: BTreeMap<String, Option<Vec<u8>>>,
+}
+
 /// Mutable outputs accumulated while restating effects for [`Green::rebased_from_parts`].
 #[derive(Default)]
 struct RestatePartsOut {
-  copies: Vec<(String, u64)>,
+  /// The copies restated so far (`A-626` part 4, `A-947` Round-35 `R34-M5`).
+  copies: Vec<RestatedCopy>,
+  /// The sources of the renames restated: each one's removal is the rename's, not an unlink of its
+  /// own.
   moved_from: BTreeSet<String>,
+  /// Paths already vacated earlier in this rebase (`A-947` Round-20 `R19-P2`).
+  emptied: BTreeSet<String>,
+  /// Pre-unlink / pre-rmdir xattr hoisting and post-`Mknod` xattr preservation state.
+  pre_remove: PreRemoveXattrs,
   journal: Vec<crate::increment::VolumeOp>,
   changed: BTreeMap<String, Option<RebasedFile>>,
 }
@@ -12123,5 +16105,1121 @@ mod tests {
         "CheckpointEncoder must match Checkpoint::into_encoded byte-for-byte at slice={slice}"
       );
     }
+  }
+}
+
+#[cfg(test)]
+mod kind_replace_tests {
+  use super::*;
+
+  #[derive(Default)]
+  struct Ops {
+    doc: OpsDoc,
+    post: Vec<u8>,
+  }
+
+  impl Ops {
+    fn create(mut self, path: &str, bytes: &[u8]) -> Self {
+      let index = self.doc.paths.intern(path);
+      self.doc.ops.push(Op {
+        kind: OpKind::Create,
+        flags: 0,
+        path: index,
+        at: 0,
+        len: 0,
+        src: u64::MAX,
+      });
+      if !bytes.is_empty() {
+        let src = self.post.len() as u64;
+        self.post.extend_from_slice(bytes);
+        self.doc.ops.push(Op {
+          kind: OpKind::Insert,
+          flags: 0,
+          path: index,
+          at: 0,
+          len: bytes.len() as u64,
+          src,
+        });
+      }
+      self
+    }
+
+    fn overwrite(mut self, path: &str, at: u64, bytes: &[u8]) -> Self {
+      let index = self.doc.paths.intern(path);
+      let src = self.post.len() as u64;
+      self.post.extend_from_slice(bytes);
+      self.doc.ops.push(Op {
+        kind: OpKind::Overwrite,
+        flags: 0,
+        path: index,
+        at,
+        len: bytes.len() as u64,
+        src,
+      });
+      self
+    }
+
+    fn unlink(mut self, path: &str) -> Self {
+      let index = self.doc.paths.intern(path);
+      self.doc.ops.push(Op {
+        kind: OpKind::Unlink,
+        flags: 0,
+        path: index,
+        at: 0,
+        len: 0,
+        src: u64::MAX,
+      });
+      self
+    }
+
+    fn mkdir(mut self, path: &str) -> Self {
+      let index = self.doc.paths.intern(path);
+      self.doc.ops.push(Op {
+        kind: OpKind::Mkdir,
+        flags: 0,
+        path: index,
+        at: 0,
+        len: 0,
+        src: u64::MAX,
+      });
+      self
+    }
+
+    fn rmdir(mut self, path: &str) -> Self {
+      let index = self.doc.paths.intern(path);
+      self.doc.ops.push(Op {
+        kind: OpKind::Rmdir,
+        flags: 0,
+        path: index,
+        at: 0,
+        len: 0,
+        src: u64::MAX,
+      });
+      self
+    }
+
+    fn mode(mut self, path: &str, mode: u32) -> Self {
+      let index = self.doc.paths.intern(path);
+      self.doc.ops.push(Op {
+        kind: OpKind::SetMode,
+        flags: 0,
+        path: index,
+        at: 0,
+        len: u64::from(mode),
+        src: u64::MAX,
+      });
+      self
+    }
+
+    fn xattr(mut self, path: &str, name: &str, value: &[u8]) -> Self {
+      let path = self.doc.paths.intern(path);
+      let attr = self.doc.paths.intern(name);
+      let src = self.post.len() as u64;
+      self.post.extend_from_slice(value);
+      self.doc.ops.push(Op {
+        kind: OpKind::SetXattr,
+        flags: 0,
+        path,
+        at: attr,
+        len: value.len() as u64,
+        src,
+      });
+      self
+    }
+
+    fn copy(mut self, src: &str, dst: &str, version: u64) -> Self {
+      let dst = self.doc.paths.intern(dst);
+      let src = self.doc.paths.intern(src);
+      self.doc.ops.push(Op {
+        kind: OpKind::Copy,
+        flags: 0,
+        path: dst,
+        at: version,
+        len: 0,
+        src,
+      });
+      self
+    }
+
+    fn symlink(mut self, path: &str, target: &str) -> Self {
+      let path = self.doc.paths.intern(path);
+      let target = self.doc.paths.intern(target);
+      self.doc.ops.push(Op {
+        kind: OpKind::Symlink,
+        flags: 0,
+        path,
+        at: 0,
+        len: 0,
+        src: target,
+      });
+      self
+    }
+
+    fn rename(mut self, src: &str, dst: &str) -> Self {
+      let dst = self.doc.paths.intern(dst);
+      let src = self.doc.paths.intern(src);
+      self.doc.ops.push(Op {
+        kind: OpKind::Rename,
+        flags: 0,
+        path: dst,
+        at: 0,
+        len: 0,
+        src,
+      });
+      self
+    }
+
+    fn link(mut self, path: &str, target: &str) -> Self {
+      let path = self.doc.paths.intern(path);
+      let target = self.doc.paths.intern(target);
+      let node = self.doc.nodes.intern(crate::ops_doc::NodeRef {
+        path: target,
+        origin: crate::ops_doc::NodeOrigin::Base,
+      });
+      self.doc.ops.push(Op {
+        kind: OpKind::Link,
+        flags: 0,
+        path,
+        at: 0,
+        len: 0,
+        src: node,
+      });
+      self
+    }
+
+    fn fifo(mut self, path: &str) -> Self {
+      let path = self.doc.paths.intern(path);
+      let encoded = SpecialNode {
+        kind: crate::special::SpecialKind::Fifo,
+        uid: 0,
+        gid: 0,
+        atime: 0,
+        mtime: 0,
+        ctime: 0,
+        btime: 0,
+      }
+      .encode();
+      let src = self.post.len() as u64;
+      self.post.extend_from_slice(&encoded);
+      self.doc.ops.push(Op {
+        kind: OpKind::Mknod,
+        flags: 0,
+        path,
+        at: 0,
+        len: encoded.len() as u64,
+        src,
+      });
+      self
+    }
+
+    fn at(self, id: u8, base: u64) -> Increment {
+      Increment {
+        id: [id; 32],
+        base,
+        doc: self.doc,
+        post_state: self.post,
+        evidence: Vec::new(),
+        named: Default::default(),
+      }
+    }
+  }
+
+  fn assert_kind_replace_head_target(green: &Green) {
+    assert_eq!(green.content_bytes("target"), Some(b"newfile".as_slice()));
+    assert!(!green.dirs.contains_key("target"));
+    assert_eq!(green.content_bytes("target/child"), None);
+    assert_eq!(green.modes.get("target"), None);
+    assert_eq!(green.xattrs.get("target", "user.old"), None);
+    assert_eq!(
+      green.xattrs.get("target", "user.fresh").map(Vec::as_slice),
+      Some(b"fval".as_slice())
+    );
+  }
+
+  fn assert_kind_replace_head_swap(green: &Green) {
+    assert!(green.dirs.contains_key("swap"));
+    assert_eq!(green.content_bytes("swap"), None);
+    assert_eq!(
+      green.content_bytes("swap/sub"),
+      Some(b"childbytes".as_slice())
+    );
+    assert_eq!(green.modes.get("swap"), None);
+    assert_eq!(green.xattrs.get("swap", "user.old"), None);
+    assert_eq!(
+      green.xattrs.get("swap", "user.fresh").map(Vec::as_slice),
+      Some(b"dval".as_slice())
+    );
+  }
+
+  fn assert_kind_replace_v1_target(green: &Green) {
+    assert!(green.dir_at("target", 1));
+    assert_eq!(green.content_at("target", 1), None);
+    assert_eq!(green.mode_at("target", 1), Some(0o755));
+    assert_eq!(
+      green.xattr_at("target", "user.old", 1).as_deref(),
+      Some(b"dirval".as_slice())
+    );
+  }
+
+  fn assert_kind_replace_v1_swap(green: &Green) {
+    assert!(!green.dir_at("swap", 1));
+    assert_eq!(
+      green.content_at("swap", 1),
+      Some(ContentAt::Bytes(std::borrow::Cow::Borrowed(b"oldbytes")))
+    );
+    assert_eq!(green.mode_at("swap", 1), Some(0o755));
+    assert_eq!(
+      green.xattr_at("swap", "user.old", 1).as_deref(),
+      Some(b"fileval".as_slice())
+    );
+  }
+
+  fn replay_chain_entry(
+    replayed: &mut Green,
+    inc: &Increment,
+    applied: &[crate::chain_entry::Applied],
+    expected_version: u64,
+  ) {
+    let inc_bytes = inc.encode();
+    let entry = crate::chain_entry::encode(
+      crate::chain_entry::held_for_tests(&inc_bytes),
+      inc,
+      applied,
+      None,
+      None,
+      None,
+    );
+    let decoded = crate::chain_entry::decode(&entry, &inc_bytes).expect("decode chain entry");
+    let mut replay_inc = decoded.increment;
+    assert_eq!(
+      replayed.apply_recorded(&mut replay_inc, &decoded.applied),
+      expected_version
+    );
+  }
+
+  fn assert_kind_replace_replay(
+    replayed: &mut Green,
+    green: &mut Green,
+    v2: &Increment,
+    applied: &[crate::chain_entry::Applied],
+  ) {
+    replay_chain_entry(replayed, v2, applied, 2);
+    assert_eq!(replayed.head_identity(), green.head_identity());
+    assert_eq!(replayed.modes.get("target"), None);
+    assert_eq!(replayed.xattrs.get("target", "user.old"), None);
+    assert_eq!(replayed.modes.get("swap"), None);
+    assert_eq!(replayed.xattrs.get("swap", "user.old"), None);
+  }
+
+  fn assert_kind_replace_checkpoint(green: &Green, expected_identity: [u8; 32]) {
+    let checkpoint = green.checkpoint(2).expect("checkpoint at 2");
+    let mut restored = Green::restore(crate::origin::Origin::default(), &checkpoint);
+    assert_eq!(restored.head_identity(), expected_identity);
+    assert_eq!(
+      restored.content_bytes("target"),
+      Some(b"newfile".as_slice())
+    );
+    assert!(restored.dirs.contains_key("swap"));
+    assert_eq!(restored.xattrs.get("target", "user.old"), None);
+    assert_eq!(restored.xattrs.get("swap", "user.old"), None);
+  }
+
+  fn assert_kind_replace_fold(green: &mut Green, expected_identity: [u8; 32]) {
+    green.fold_history_before(2);
+    assert_eq!(green.head_identity(), expected_identity);
+    assert_eq!(green.content_bytes("target"), Some(b"newfile".as_slice()));
+    assert!(green.dirs.contains_key("swap"));
+  }
+
+  /// SVN-3 / Invariant 2 & 3a: Do replace a non-empty directory (`target`) with a file and a
+  /// file (`swap`) with a directory + child in one increment; verify old modes and xattrs do NOT
+  /// leak, v1 historical reads stay intact, chain replay matches `head_identity()`, and
+  /// checkpoint + fold preserve v2 cleanly.
+  #[test]
+  fn kind_replace_dir_to_file_and_file_to_dir_drop_old_metadata_and_replay_identically() {
+    let v1 = Ops::default()
+      .mkdir("target")
+      .mode("target", 0o755)
+      .xattr("target", "user.old", b"dirval")
+      .create("target/child", b"inner")
+      .create("swap", b"oldbytes")
+      .mode("swap", 0o755)
+      .xattr("swap", "user.old", b"fileval")
+      .at(1, 0);
+    let mut green = Green::new();
+    let mut replayed = Green::new();
+    assert_eq!(green.submit(&v1), Outcome::Accepted { version: 1 });
+    assert_eq!(replayed.submit(&v1), Outcome::Accepted { version: 1 });
+
+    let v2 = Ops::default()
+      .unlink("target/child")
+      .rmdir("target")
+      .create("target", b"newfile")
+      .xattr("target", "user.fresh", b"fval")
+      .unlink("swap")
+      .mkdir("swap")
+      .xattr("swap", "user.fresh", b"dval")
+      .create("swap/sub", b"childbytes")
+      .at(2, 1);
+    let (outcome, applied) = green.submit_resolved(&v2);
+    assert_eq!(outcome, Outcome::Accepted { version: 2 });
+    let applied = applied.expect("accepted version effects");
+
+    assert_kind_replace_head_target(&green);
+    assert_kind_replace_head_swap(&green);
+    assert_kind_replace_v1_target(&green);
+    assert_kind_replace_v1_swap(&green);
+    assert_kind_replace_replay(&mut replayed, &mut green, &v2, &applied);
+
+    let expected_identity = green.head_identity();
+    assert_kind_replace_checkpoint(&green, expected_identity);
+    assert_kind_replace_fold(&mut green, expected_identity);
+  }
+
+  fn assert_copied_tree_kind_replace_sub(green: &Green) {
+    assert_eq!(green.content_bytes("dst/sub"), Some(b"replaced".as_slice()));
+    assert!(!green.dirs.contains_key("dst/sub"));
+    assert_eq!(green.xattrs.get("dst/sub", "user.old"), None);
+    assert_eq!(
+      green.xattrs.get("dst/sub", "user.new").map(Vec::as_slice),
+      Some(b"ok".as_slice())
+    );
+  }
+
+  fn assert_copied_tree_kind_replace_item(green: &Green) {
+    assert!(green.dirs.contains_key("dst/item"));
+    assert_eq!(green.content_bytes("dst/item"), None);
+    assert_eq!(green.content_bytes("dst/item/k"), Some(b"kid".as_slice()));
+    assert_eq!(green.xattrs.get("dst/item", "user.old"), None);
+  }
+
+  /// SVN-3 / Invariant 2 & 3a (copied tree): Do copy `src` -> `dst` and replace `dst/sub`
+  /// (dir -> file) and `dst/item` (file -> dir + child) in the same increment; expect acceptance,
+  /// zero leaked xattrs, and bit-exact chain replay.
+  #[test]
+  fn kind_replace_inside_copied_tree_in_same_increment_and_replay() {
+    let v1 = Ops::default()
+      .mkdir("src")
+      .mkdir("src/sub")
+      .xattr("src/sub", "user.old", b"1")
+      .create("src/sub/a", b"inner")
+      .create("src/item", b"orig")
+      .xattr("src/item", "user.old", b"2")
+      .at(1, 0);
+    let mut green = Green::new();
+    let mut replayed = Green::new();
+    assert_eq!(green.submit(&v1), Outcome::Accepted { version: 1 });
+    assert_eq!(replayed.submit(&v1), Outcome::Accepted { version: 1 });
+
+    let v2 = Ops::default()
+      .copy("src", "dst", 1)
+      .unlink("dst/sub/a")
+      .rmdir("dst/sub")
+      .create("dst/sub", b"replaced")
+      .xattr("dst/sub", "user.new", b"ok")
+      .unlink("dst/item")
+      .mkdir("dst/item")
+      .create("dst/item/k", b"kid")
+      .at(2, 1);
+    let (outcome, applied) = green.submit_resolved(&v2);
+    assert_eq!(outcome, Outcome::Accepted { version: 2 });
+    let applied = applied.expect("accepted copied-tree kind replace");
+    assert_copied_tree_kind_replace_sub(&green);
+    assert_copied_tree_kind_replace_item(&green);
+
+    replay_chain_entry(&mut replayed, &v2, &applied, 2);
+    assert_eq!(replayed.head_identity(), green.head_identity());
+  }
+
+  fn assert_conflict_class(
+    outcome: &Outcome,
+    path: &str,
+    class: MergeConflictClass,
+    message: &str,
+  ) {
+    assert!(
+      matches!(
+        outcome,
+        Outcome::Conflict { windows }
+          if windows.iter().any(|window| window.path == path && window.class == class)
+      ),
+      "{message}"
+    );
+  }
+
+  fn seeded_kind_replace_green(seed: &Increment) -> Green {
+    let mut green = Green::new();
+    assert_eq!(green.submit(seed), Outcome::Accepted { version: 1 });
+    green
+  }
+
+  fn assert_concurrent_replace_delete_modify(
+    seed: &Increment,
+    concurrent: &Increment,
+    replace: &Increment,
+    path: &str,
+    message: &str,
+  ) {
+    let mut green = seeded_kind_replace_green(seed);
+    assert_eq!(green.submit(concurrent), Outcome::Accepted { version: 2 });
+    assert_conflict_class(
+      &green.submit(replace),
+      path,
+      MergeConflictClass::DeleteModify,
+      message,
+    );
+  }
+
+  /// SVN-3 / Invariant 1 & 3b-c: Verify concurrent `DeleteModify` and non-removing `TypeChanged`
+  /// remain strictly enforced.
+  #[test]
+  fn kind_replace_preserves_concurrent_delete_modify_and_type_changed() {
+    let seed = Ops::default()
+      .mkdir("dir")
+      .create("dir/a", b"a")
+      .create("file", b"orig")
+      .at(1, 0);
+
+    let concurrent_edit = Ops::default().overwrite("file", 0, b"edit").at(2, 1);
+    let replace_file = Ops::default().unlink("file").mkdir("file").at(3, 1);
+    assert_concurrent_replace_delete_modify(
+      &seed,
+      &concurrent_edit,
+      &replace_file,
+      "file",
+      "concurrent file edit must trigger DeleteModify",
+    );
+
+    let concurrent_child = Ops::default().create("dir/late", b"late").at(2, 1);
+    let replace_dir = Ops::default()
+      .unlink("dir/a")
+      .rmdir("dir")
+      .create("dir", b"nowfile")
+      .at(3, 1);
+    assert_concurrent_replace_delete_modify(
+      &seed,
+      &concurrent_child,
+      &replace_dir,
+      "dir",
+      "concurrent child in replaced dir must trigger DeleteModify",
+    );
+
+    let concurrent_xattr = Ops::default().xattr("dir", "user.k", b"v").at(2, 1);
+    let replace_dir_meta = Ops::default()
+      .unlink("dir/a")
+      .rmdir("dir")
+      .create("dir", b"nowfile")
+      .at(3, 1);
+    assert_concurrent_replace_delete_modify(
+      &seed,
+      &concurrent_xattr,
+      &replace_dir_meta,
+      "dir",
+      "concurrent dir xattr change must trigger DeleteModify",
+    );
+
+    let mut g4 = seeded_kind_replace_green(&seed);
+    let bare_create = Ops::default().create("dir", b"clash").at(2, 1);
+    assert_conflict_class(
+      &g4.submit(&bare_create),
+      "dir",
+      MergeConflictClass::TypeChanged,
+      "Create over dir without rmdir must trigger TypeChanged",
+    );
+
+    let bare_mkdir = Ops::default().mkdir("file").at(3, 1);
+    assert_conflict_class(
+      &g4.submit(&bare_mkdir),
+      "file",
+      MergeConflictClass::TypeChanged,
+      "Mkdir over file without unlink must trigger TypeChanged",
+    );
+  }
+
+  fn assert_non_dir_initial_state(green: &Green) {
+    assert!(green.special("fifo").is_some());
+    assert_eq!(green.mode("fifo"), Some(0o640));
+    assert_eq!(green.xattr("fifo", "user.old"), Some(b"special".as_slice()));
+    assert_eq!(
+      green.symlinks.get("link").map(String::as_str),
+      Some("target.txt")
+    );
+  }
+
+  fn assert_fifo_replaced_with_regular_file(green: &Green) {
+    assert!(green.special("fifo").is_none());
+    assert_eq!(
+      green.content_bytes("fifo"),
+      Some(b"now-regular\n".as_slice())
+    );
+    assert_eq!(green.mode("fifo"), None, "old special mode must drop");
+    assert_eq!(
+      green.xattr("fifo", "user.old"),
+      None,
+      "old special xattr must drop"
+    );
+    assert_eq!(green.xattr("fifo", "user.file"), Some(b"fresh".as_slice()));
+  }
+
+  fn assert_symlink_replaced_with_regular_file(green: &Green) {
+    assert_eq!(green.symlinks.get("link"), None);
+    assert_eq!(
+      green.content_bytes("link"),
+      Some(b"from-symlink\n".as_slice())
+    );
+    assert_eq!(
+      green.xattr("link", "user.file"),
+      Some(b"link-now-file".as_slice())
+    );
+  }
+
+  fn assert_cross_kind_effect_classification() {
+    // Cross-kind transitions, directory replacement (`RemoveDir + MakeDir`), and fresh file
+    // recreation (`RemoveContent + SetContent(_, Created)`) are flagged (`R28-M1`); same-kind
+    // file-over-file renames (`RemoveContent + SetContent(_, Copied)`, `A-618`) are not.
+    let effects = [
+      Effect::RemoveSymlink("sym".to_owned()),
+      Effect::SetContent(
+        "sym".to_owned(),
+        None,
+        Vec::new(),
+        ContentSource::Created(Vec::new()),
+      ),
+      Effect::RemoveHardlink("hl".to_owned()),
+      Effect::SetContent(
+        "hl".to_owned(),
+        None,
+        Vec::new(),
+        ContentSource::Created(Vec::new()),
+      ),
+      Effect::RemoveDir("dir".to_owned()),
+      Effect::MakeDir("dir".to_owned()),
+      Effect::RemoveContent("fresh".to_owned()),
+      Effect::SetContent(
+        "fresh".to_owned(),
+        None,
+        Vec::new(),
+        ContentSource::Created(Vec::new()),
+      ),
+      Effect::RemoveContent("renamed".to_owned()),
+      Effect::SetContent(
+        "renamed".to_owned(),
+        None,
+        Vec::new(),
+        ContentSource::Copied("src".to_owned(), Vec::new()),
+      ),
+    ];
+    let replaced = kind_replaced_paths(&effects);
+    assert!(replaced.contains("sym"));
+    assert!(replaced.contains("hl"));
+    assert!(replaced.contains("dir"));
+    assert!(replaced.contains("fresh"));
+    assert!(!replaced.contains("renamed"));
+  }
+
+  /// Do replace non-directory nodes of different kinds (a FIFO special node carrying mode + xattr,
+  /// and a symlink) with regular files in one increment, and replay on a second `Green`. Expect:
+  /// v2 accepts both replacements, the special node's old mode and xattr are dropped while new
+  /// file bytes and xattrs stand, the symlink becomes a regular file, `kind_replaced_paths` flags
+  /// all cross-kind transitions (including symlink/hardlink/special <-> file) while preserving
+  /// same-kind file replacement, and replay reaches the identical head identity.
+  #[test]
+  fn non_dir_kind_replacement_to_regular_file_drops_stale_metadata_and_replays() {
+    let v1 = Ops::default()
+      .fifo("fifo")
+      .mode("fifo", 0o640)
+      .xattr("fifo", "user.old", b"special")
+      .symlink("link", "target.txt")
+      .at(1, 0);
+    let mut green = Green::new();
+    let mut replayed = Green::new();
+    assert_eq!(green.submit(&v1), Outcome::Accepted { version: 1 });
+    assert_eq!(replayed.submit(&v1), Outcome::Accepted { version: 1 });
+    assert_non_dir_initial_state(&green);
+
+    let v2 = Ops::default()
+      .unlink("fifo")
+      .create("fifo", b"now-regular\n")
+      .xattr("fifo", "user.file", b"fresh")
+      .unlink("link")
+      .create("link", b"from-symlink\n")
+      .xattr("link", "user.file", b"link-now-file")
+      .at(2, 1);
+    let (outcome, applied) = green.submit_resolved(&v2);
+    assert_eq!(outcome, Outcome::Accepted { version: 2 });
+    let applied = applied.expect("accepted non-dir kind replace");
+    assert_fifo_replaced_with_regular_file(&green);
+    assert_symlink_replaced_with_regular_file(&green);
+    assert_cross_kind_effect_classification();
+
+    replay_chain_entry(&mut replayed, &v2, &applied, 2);
+    assert_eq!(replayed.head_identity(), green.head_identity());
+  }
+
+  fn assert_non_empty_rmdir_mkdir_conflicts(green: &mut Green) {
+    let v3 = Ops::default().create("d/child", b"keep").at(3, 2);
+    assert_eq!(green.submit(&v3), Outcome::Accepted { version: 3 });
+    let non_empty = Ops::default().rmdir("d").mkdir("d").at(4, 3);
+    assert!(
+      matches!(
+        green.submit(&non_empty),
+        Outcome::Conflict { ref windows, .. }
+          if windows.iter().any(|w| w.path == "d" && w.class == MergeConflictClass::DeleteModify)
+      ),
+      "non-empty rmdir+mkdir must still conflict DeleteModify"
+    );
+    assert!(green.is_dir("d"));
+  }
+
+  /// Round-10 Item 1 (Case C non-copied `rmdir(d) + mkdir(d)`): Do create directory `d`, then
+  /// submit `rmdir("d") + mkdir("d")` in one increment and replay on a second `Green`; also verify
+  /// a non-empty `d/child` still conflicts with `DeleteModify`. Expect: empty `rmdir+mkdir`
+  /// accepts, preserves directory `d` with `head_identity == head_identity_from_scratch`, replays
+  /// identically, and non-empty `rmdir+mkdir` conflicts without deleting `d`.
+  #[test]
+  fn round10_item1_rmdir_then_mkdir_preserves_directory_and_replays() {
+    let v1 = Ops::default().mkdir("d").at(1, 0);
+    let mut green = Green::new();
+    let mut replayed = Green::new();
+    assert_eq!(green.submit(&v1), Outcome::Accepted { version: 1 });
+    assert_eq!(replayed.submit(&v1), Outcome::Accepted { version: 1 });
+
+    let v2 = Ops::default().rmdir("d").mkdir("d").at(2, 1);
+    let (outcome, applied) = green.submit_resolved(&v2);
+    assert_eq!(outcome, Outcome::Accepted { version: 2 });
+    let applied = applied.expect("accepted rmdir+mkdir effects");
+    assert!(green.is_dir("d"), "rmdir+mkdir must preserve directory d");
+    assert_eq!(green.head_identity(), green.head_identity_from_scratch());
+
+    replay_chain_entry(&mut replayed, &v2, &applied, 2);
+    assert!(
+      replayed.is_dir("d"),
+      "replayed rmdir+mkdir must preserve directory d"
+    );
+    assert_eq!(replayed.head_identity(), green.head_identity());
+    assert_non_empty_rmdir_mkdir_conflicts(&mut green);
+  }
+
+  /// Asserts that `path` remains a directory whose stale mode and `user.old` xattr dropped while
+  /// its fresh `user.new` xattr stands.
+  fn assert_fresh_dir_metadata(green: &Green, path: &str) {
+    assert!(green.is_dir(path), "{path} must remain a directory");
+    assert_eq!(green.mode(path), None, "old dir mode must drop");
+    assert_eq!(
+      green.xattr(path, "user.old"),
+      None,
+      "old dir xattr must drop"
+    );
+    assert_eq!(
+      green.xattr(path, "user.new"),
+      Some(b"fresh".as_slice()),
+      "fresh dir xattr must stand"
+    );
+  }
+
+  /// Round-11 Item 8 (Case M2a non-copied `rmdir(d) + mkdir(d)` drops stale directory metadata):
+  /// Do create directory `d` with mode `0o750` and xattr `user.old`, then submit
+  /// `rmdir("d") + mkdir("d")` with fresh xattr `user.new`, and replay on a replica. Expect:
+  /// `d` remains a directory, old mode and xattr are dropped, fresh xattr stands, and replay
+  /// matches head identity.
+  #[test]
+  fn round11_item8_rmdir_mkdir_drops_stale_dir_metadata_and_replays() {
+    let v1 = Ops::default()
+      .mkdir("d")
+      .mode("d", 0o750)
+      .xattr("d", "user.old", b"stale")
+      .at(1, 0);
+    let mut green = Green::new();
+    let mut replayed = Green::new();
+    assert_eq!(green.submit(&v1), Outcome::Accepted { version: 1 });
+    assert_eq!(replayed.submit(&v1), Outcome::Accepted { version: 1 });
+
+    let v2 = Ops::default()
+      .rmdir("d")
+      .mkdir("d")
+      .xattr("d", "user.new", b"fresh")
+      .at(2, 1);
+    let (outcome, applied) = green.submit_resolved(&v2);
+    assert_eq!(outcome, Outcome::Accepted { version: 2 });
+    let applied = applied.expect("accepted rmdir+mkdir");
+    assert_fresh_dir_metadata(&green, "d");
+    assert_eq!(green.head_identity(), green.head_identity_from_scratch());
+
+    replay_chain_entry(&mut replayed, &v2, &applied, 2);
+    assert_fresh_dir_metadata(&replayed, "d");
+    assert_eq!(replayed.head_identity(), green.head_identity());
+  }
+
+  fn assert_non_copied_rmdir_refused(seed: &Increment, bad: &Increment, label: &str) {
+    let mut green = seeded_kind_replace_green(seed);
+    assert_conflict_class(
+      &green.submit(bad),
+      "d",
+      MergeConflictClass::DeleteModify,
+      label,
+    );
+    assert_eq!(green.head(), 1, "{label}: head must not advance");
+    assert!(green.is_dir("d"), "{label}: d must stay a directory");
+    assert!(
+      green.content_bytes("d").is_none(),
+      "{label}: d must not become a file"
+    );
+  }
+
+  /// Round-13 `R12-B1` (non-copied `Rmdir + Create` wrong-kind child removal and new descendants):
+  /// Do submit (1) `unlink("d/sub") + rmdir("d") + create("d")` over a child directory `d/sub`,
+  /// (2) `rmdir("d") + create("d")` paired with each descendant addition kind (`create`, `mkdir`,
+  /// `symlink`, `fifo`, `rename`, `link`, `copy`) strictly beneath `d`, plus positive controls
+  /// (`rmdir("d/sub") + rmdir("d") + create("d")` and `rmdir("d") + mkdir("d") + create("d/child")`).
+  /// Expect: all unsafe cases refuse `DeleteModify` on `"d"` with zero tree corruption, while
+  /// both positive controls accept with matching `head_identity_from_scratch()`.
+  #[test]
+  fn round13_r12_b1_non_copied_rmdir_refuses_wrong_kind_unlink_and_new_descendants() {
+    let sub_seed = Ops::default().mkdir("d").mkdir("d/sub").at(1, 0);
+    let wrong_unlink = Ops::default()
+      .unlink("d/sub")
+      .rmdir("d")
+      .create("d", b"now_file")
+      .at(2, 1);
+    assert_non_copied_rmdir_refused(
+      &sub_seed,
+      &wrong_unlink,
+      "unlink on child dir must not clear d/sub for rmdir(d)",
+    );
+
+    let mut ok_sub = seeded_kind_replace_green(&sub_seed);
+    let right_rmdir = Ops::default()
+      .rmdir("d/sub")
+      .rmdir("d")
+      .create("d", b"now_file")
+      .at(2, 1);
+    assert_eq!(
+      ok_sub.submit(&right_rmdir),
+      Outcome::Accepted { version: 2 }
+    );
+    assert_eq!(ok_sub.content_bytes("d"), Some(&b"now_file"[..]));
+    assert!(!ok_sub.is_dir("d") && !ok_sub.is_dir("d/sub"));
+    assert_eq!(ok_sub.head_identity(), ok_sub.head_identity_from_scratch());
+
+    let dir_seed = Ops::default()
+      .mkdir("d")
+      .create("src", b"copied")
+      .create("anchor", b"anchor")
+      .at(1, 0);
+    let child_cases = [
+      (
+        "create child",
+        Ops::default()
+          .rmdir("d")
+          .create("d", b"f")
+          .create("d/child", b"c")
+          .at(2, 1),
+      ),
+      (
+        "mkdir child",
+        Ops::default()
+          .rmdir("d")
+          .create("d", b"f")
+          .mkdir("d/child")
+          .at(2, 1),
+      ),
+      (
+        "symlink child",
+        Ops::default()
+          .rmdir("d")
+          .create("d", b"f")
+          .symlink("d/child", "t")
+          .at(2, 1),
+      ),
+      (
+        "special child",
+        Ops::default()
+          .rmdir("d")
+          .create("d", b"f")
+          .fifo("d/child")
+          .at(2, 1),
+      ),
+      (
+        "rename child",
+        Ops::default()
+          .rmdir("d")
+          .create("d", b"f")
+          .rename("src", "d/child")
+          .at(2, 1),
+      ),
+      (
+        "hardlink child",
+        Ops::default()
+          .rmdir("d")
+          .create("d", b"f")
+          .link("d/child", "anchor")
+          .at(2, 1),
+      ),
+      (
+        "copy child",
+        Ops::default()
+          .rmdir("d")
+          .create("d", b"f")
+          .copy("src", "d/child", 1)
+          .at(2, 1),
+      ),
+    ];
+    for (label, bad) in child_cases {
+      assert_non_copied_rmdir_refused(&dir_seed, &bad, label);
+    }
+
+    let mut recreated = seeded_kind_replace_green(&dir_seed);
+    let valid_recreate = Ops::default()
+      .rmdir("d")
+      .mkdir("d")
+      .create("d/child", b"fresh")
+      .at(2, 1);
+    assert_eq!(
+      recreated.submit(&valid_recreate),
+      Outcome::Accepted { version: 2 }
+    );
+    assert!(recreated.is_dir("d"));
+    assert_eq!(recreated.content_bytes("d/child"), Some(&b"fresh"[..]));
+    assert_eq!(
+      recreated.head_identity(),
+      recreated.head_identity_from_scratch()
+    );
+  }
+
+  fn assert_dual_creation_refused(seed: &Increment, bad: &Increment, path: &str, label: &str) {
+    let mut green = seeded_kind_replace_green(seed);
+    assert_conflict_class(
+      &green.submit(bad),
+      path,
+      MergeConflictClass::TypeChanged,
+      label,
+    );
+    assert_eq!(green.head(), 1, "{label}: head must not advance");
+    assert!(
+      !(green.content_bytes(path).is_some() && green.is_dir(path)),
+      "{label}: {path} must not be both file and dir"
+    );
+  }
+
+  /// Round-13 `R12-B2` (non-copied multi-kind creation exclusion): Do submit conflicting creation
+  /// kinds on the same path — `rmdir+mkdir+create` on a dir (Case 4a), `unlink+mkdir+create` on a
+  /// symlink (Case 4c), `unlink+mkdir+overwrite` on a file, and fresh multi-kind pairs (`create+
+  /// mkdir`, `create+symlink`, `mkdir+symlink`, `create+rename`). Expect: every case refuses with
+  /// `MergeConflictClass::TypeChanged` without creating dual-kind state.
+  #[test]
+  fn round13_r12_b2_non_copied_conflicting_creation_kinds_refused() {
+    let seed = Ops::default()
+      .mkdir("d")
+      .symlink("s", "target")
+      .create("f", b"orig")
+      .create("src", b"src")
+      .at(1, 0);
+    let cases = [
+      (
+        "d",
+        "Case 4a: rmdir + mkdir + create",
+        Ops::default()
+          .rmdir("d")
+          .mkdir("d")
+          .create("d", b"dual")
+          .at(2, 1),
+      ),
+      (
+        "s",
+        "Case 4c: symlink unlink + mkdir + create",
+        Ops::default()
+          .unlink("s")
+          .mkdir("s")
+          .create("s", b"dual")
+          .at(2, 1),
+      ),
+      (
+        "f",
+        "file unlink + mkdir + overwrite",
+        Ops::default()
+          .unlink("f")
+          .mkdir("f")
+          .overwrite("f", 0, b"edit")
+          .at(2, 1),
+      ),
+      (
+        "x",
+        "fresh create + mkdir",
+        Ops::default().create("x", b"a").mkdir("x").at(2, 1),
+      ),
+      (
+        "x",
+        "fresh create + symlink",
+        Ops::default().create("x", b"a").symlink("x", "t").at(2, 1),
+      ),
+      (
+        "x",
+        "fresh mkdir + symlink",
+        Ops::default().mkdir("x").symlink("x", "t").at(2, 1),
+      ),
+      (
+        "x",
+        "fresh create + rename",
+        Ops::default().create("x", b"a").rename("src", "x").at(2, 1),
+      ),
+      (
+        "x",
+        "fresh create + hardlink",
+        Ops::default().create("x", b"a").link("x", "src").at(2, 1),
+      ),
+    ];
+    for (path, label, bad) in cases {
+      assert_dual_creation_refused(&seed, &bad, path, label);
+    }
+  }
+
+  /// Asserts that `bad` is refused with `DeleteModify` on `"d"` without advancing `green` past
+  /// `expected_head` and keeping `"d"` as a directory.
+  fn assert_no_op_rename_rmdir_refused(
+    green: &mut Green,
+    bad: &Increment,
+    expected_head: u64,
+    label: &str,
+  ) {
+    assert_conflict_class(
+      &green.submit(bad),
+      "d",
+      MergeConflictClass::DeleteModify,
+      label,
+    );
+    assert_eq!(green.head(), expected_head, "{label}: head must not move");
+    assert!(green.is_dir("d"), "{label}: d must stay a directory");
+    assert!(
+      green.content_bytes("d").is_none(),
+      "{label}: d must not become a file"
+    );
+  }
+
+  /// Verifies Cases 1, 2, and 4 of `R13-B1`: same-file hardlink rename no-ops (`d/f -> hl`,
+  /// `d/hl -> anchor`, and two distinct hardlinks `d/hl -> ext` to `anchor`) must not count as
+  /// removing children beneath `rmdir("d")`.
+  fn assert_same_file_hardlink_rename_rmdir_cases() {
+    // Case 1: rename("d/f", "hl") where hl -> d/f
+    let mut g1 = Green::new();
+    let v1 = Ops::default().mkdir("d").create("d/f", b"secret").at(1, 0);
+    assert_eq!(g1.submit(&v1), Outcome::Accepted { version: 1 });
+    let v2 = Ops::default().link("hl", "d/f").at(2, 1);
+    assert_eq!(g1.submit(&v2), Outcome::Accepted { version: 2 });
+    let bad1 = Ops::default()
+      .rename("d/f", "hl")
+      .rmdir("d")
+      .create("d", b"now_file")
+      .at(3, 2);
+    assert_no_op_rename_rmdir_refused(&mut g1, &bad1, 2, "Case 1: file -> own hardlink");
+    assert_eq!(g1.content_bytes("d/f"), Some(&b"secret"[..]));
+
+    // Case 2: rename("d/hl", "anchor") where d/hl -> anchor
+    let mut g2 = Green::new();
+    let s1 = Ops::default().mkdir("d").create("anchor", b"a").at(1, 0);
+    assert_eq!(g2.submit(&s1), Outcome::Accepted { version: 1 });
+    let s2 = Ops::default().link("d/hl", "anchor").at(2, 1);
+    assert_eq!(g2.submit(&s2), Outcome::Accepted { version: 2 });
+    let bad2 = Ops::default()
+      .rename("d/hl", "anchor")
+      .rmdir("d")
+      .create("d", b"now_file")
+      .at(3, 2);
+    assert_no_op_rename_rmdir_refused(&mut g2, &bad2, 2, "Case 2: hardlink -> its home");
+    assert_eq!(
+      g2.hardlinks().find(|(p, _)| p == "d/hl").map(|(_, t)| t),
+      Some("anchor")
+    );
+
+    // Case 4: rename("d/hl", "ext") where both d/hl -> anchor and ext -> anchor
+    let s3 = Ops::default().link("ext", "anchor").at(3, 2);
+    assert_eq!(g2.submit(&s3), Outcome::Accepted { version: 3 });
+    let bad4 = Ops::default()
+      .rename("d/hl", "ext")
+      .rmdir("d")
+      .create("d", b"now_file")
+      .at(4, 3);
+    assert_no_op_rename_rmdir_refused(&mut g2, &bad4, 3, "Case 4: hardlink -> sibling hardlink");
+  }
+
+  /// Submits `inc` on `green` and replays its applied entry onto `replayed`, asserting acceptance
+  /// at `version`.
+  fn submit_and_replay(green: &mut Green, replayed: &mut Green, inc: &Increment, version: u64) {
+    let (out, applied) = green.submit_resolved(inc);
+    assert_eq!(out, Outcome::Accepted { version });
+    replay_chain_entry(replayed, inc, &applied.unwrap(), version);
+  }
+
+  /// Verifies Case 3 (self-rename no-op preserving directory xattrs).
+  fn assert_self_rename_rmdir_case() {
+    let mut g3 = Green::new();
+    let v1 = Ops::default()
+      .mkdir("d")
+      .xattr("d", "user.old", b"keep")
+      .create("d/f", b"secret")
+      .at(1, 0);
+    assert_eq!(g3.submit(&v1), Outcome::Accepted { version: 1 });
+    let bad3 = Ops::default()
+      .rename("d/f", "d/f")
+      .rmdir("d")
+      .mkdir("d")
+      .at(2, 1);
+    assert_no_op_rename_rmdir_refused(&mut g3, &bad3, 1, "Case 3: self-rename no-op");
+    assert_eq!(g3.xattr("d", "user.old"), Some(&b"keep"[..]));
+    assert_eq!(g3.content_bytes("d/f"), Some(&b"secret"[..]));
+  }
+
+  /// Verifies sibling `replaced_by_rename` when a replaced hardlink is also the source of a no-op
+  /// rename, and the positive control (real rename out of `d` + `rmdir` + `create`, with replay).
+  fn assert_no_op_rename_sibling_and_positive_control() {
+    let mut sib = Green::new();
+    let mut sib_replay = Green::new();
+    let sv1 = Ops::default()
+      .create("anchor", b"a")
+      .create("other", b"o")
+      .at(1, 0);
+    submit_and_replay(&mut sib, &mut sib_replay, &sv1, 1);
+    let sv2 = Ops::default().link("b", "anchor").at(2, 1);
+    submit_and_replay(&mut sib, &mut sib_replay, &sv2, 2);
+    let sv3 = Ops::default()
+      .rename("b", "anchor")
+      .rename("other", "b")
+      .at(3, 2);
+    submit_and_replay(&mut sib, &mut sib_replay, &sv3, 3);
+    assert_eq!(sib.content_bytes("b"), Some(&b"o"[..]));
+    assert!(
+      sib.hardlinks().all(|(p, _)| p != "b"),
+      "b must not remain in hardlinks after replacement"
+    );
+    assert_eq!(sib.head_identity(), sib.head_identity_from_scratch());
+    assert_eq!(sib_replay.head_identity(), sib.head_identity());
+
+    let mut ctrl = Green::new();
+    let mut ctrl_replay = Green::new();
+    let cv1 = Ops::default().mkdir("d").create("d/f", b"moved").at(1, 0);
+    submit_and_replay(&mut ctrl, &mut ctrl_replay, &cv1, 1);
+    let cv2 = Ops::default()
+      .rename("d/f", "out")
+      .rmdir("d")
+      .create("d", b"now_file")
+      .at(2, 1);
+    submit_and_replay(&mut ctrl, &mut ctrl_replay, &cv2, 2);
+    assert_eq!(ctrl.content_bytes("d"), Some(&b"now_file"[..]));
+    assert_eq!(ctrl.content_bytes("out"), Some(&b"moved"[..]));
+    assert!(!ctrl.is_dir("d") && ctrl.content_bytes("d/f").is_none());
+    assert_eq!(ctrl.head_identity(), ctrl.head_identity_from_scratch());
+    assert_eq!(ctrl_replay.head_identity(), ctrl.head_identity());
+  }
+
+  /// Round-14 `R13-B1` (POSIX no-op renames must not clear `rmdir` children or suppress
+  /// `replaced_by_rename`): Do submit same-file hardlink renames (`d/f -> hl`, `d/hl -> anchor`,
+  /// `d/hl -> ext`), self-rename (`d/f -> d/f`), sibling no-op rename + replacement onto `b`, and a
+  /// real rename control. Expect: every no-op rename + `rmdir` refuses `DeleteModify` on `"d"`, the
+  /// replaced hardlink loses its hardlink entry cleanly, and the positive control accepts and replays
+  /// byte-identically.
+  #[test]
+  fn round14_r13_b1_no_op_same_file_and_self_rename_never_clears_rmdir_children() {
+    assert_same_file_hardlink_rename_rmdir_cases();
+    assert_self_rename_rmdir_case();
+    assert_no_op_rename_sibling_and_positive_control();
   }
 }

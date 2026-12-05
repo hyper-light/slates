@@ -3623,3 +3623,877 @@ fn the_texts_a_changeset_carries_walked_a_unit_a_call_are_the_whole_walks() {
     "a unit a text put and a row, then the end"
   );
 }
+
+fn assert_svn3_r2_green_state(state: &ShardState, green: DbVolumeId) {
+  let engine = state.greens.get(&green).expect("the green");
+  assert!(engine.xattr("trunk/del_dir", PROPS).is_none());
+  assert!(engine.xattr("trunk/del_file", PROPS).is_none());
+  assert!(engine.is_dir("trunk/box/sub"));
+  assert!(!engine.is_dir("trunk/box/nested"));
+  assert!(engine.xattr("trunk/box/sub", PROPS).is_none());
+  assert!(engine.xattr("trunk/box/nested", PROPS).is_none());
+  assert!(!engine.is_dir("trunk/removed"));
+}
+
+fn assert_svn3_r2_records_kinds(state: &ShardState, svn: RepositoryId) {
+  let records = state
+    .vcs_stores
+    .subversion_records(svn)
+    .expect("the records");
+  assert_eq!(records.index().youngest(), 2);
+  let dir_node = records.index().node("/trunk/dir", 2).unwrap().unwrap();
+  let swap_node = records.index().node("/trunk/swap", 2).unwrap().unwrap();
+  assert_eq!(dir_node.kind(), NodeKind::File);
+  assert_eq!(swap_node.kind(), NodeKind::Directory);
+  assert_eq!(
+    records
+      .index()
+      .node("/trunk/box/sub", 2)
+      .unwrap()
+      .unwrap()
+      .kind(),
+    NodeKind::Directory
+  );
+  assert_eq!(
+    records
+      .index()
+      .node("/trunk/box/nested", 2)
+      .unwrap()
+      .unwrap()
+      .kind(),
+    NodeKind::File
+  );
+}
+
+fn assert_svn3_r2_records_removed(state: &ShardState, svn: RepositoryId) {
+  let records = state
+    .vcs_stores
+    .subversion_records(svn)
+    .expect("the records");
+  assert!(records.index().node("/trunk/removed", 2).unwrap().is_none());
+  assert!(
+    records
+      .index()
+      .node("/trunk/dir/inner.txt", 2)
+      .unwrap()
+      .is_none()
+  );
+  assert!(
+    records
+      .index()
+      .node("/trunk/del_dir/sub/x.txt", 2)
+      .unwrap()
+      .is_none()
+  );
+}
+
+/// SVN-3: Do replace files with directories and non-empty directories with files in one commit —
+/// via direct `Action::Replace`, via `Action::Add` over children queued in `self.gone` when their
+/// parent directory is replaced in the same revision, and alongside standalone `Action::Delete` +
+/// `Action::Add` rows, with new children added under newly created directories and old properties
+/// cleared — then rebuild the store from persisted changesets. Expect: revision 2 commits cleanly
+/// (no `Uncommitted::Unsupported`), every replaced path holds the new kind, bytes, children, and
+/// properties (without leaking replaced node properties), deleted paths vanish, and rebuild
+/// recovers revision 2 identically.
+#[test]
+fn t_svn3_atomic_file_to_dir_and_dir_to_file_replacements_succeed_and_recover() {
+  stored(|| async move {
+    let (svn, green) = subversion("kind-replace").await;
+    let old_file_props = list("tag", "old-file");
+    let old_dir_props = list("tag", "old-dir");
+    let new_file_props = list("tag", "new-file");
+    let new_dir_props = list("tag", "new-dir");
+    let r1_rows = vec![
+      row("/trunk", Action::Add, NodeKind::Directory),
+      ChangedPath {
+        properties: Some(held(&old_file_props)),
+        ..file("/trunk/swap", Action::Add, b"old-file\n")
+      },
+      ChangedPath {
+        properties: Some(held(&old_dir_props)),
+        ..row("/trunk/dir", Action::Add, NodeKind::Directory)
+      },
+      file("/trunk/dir/inner.txt", Action::Add, b"inner\n"),
+      file("/trunk/del_file", Action::Add, b"df\n"),
+      row("/trunk/del_dir", Action::Add, NodeKind::Directory),
+      row("/trunk/del_dir/sub", Action::Add, NodeKind::Directory),
+      file("/trunk/del_dir/sub/x.txt", Action::Add, b"x\n"),
+      row("/trunk/box", Action::Add, NodeKind::Directory),
+      ChangedPath {
+        properties: Some(held(&old_file_props)),
+        ..file("/trunk/box/sub", Action::Add, b"box-file\n")
+      },
+      ChangedPath {
+        properties: Some(held(&old_dir_props)),
+        ..row("/trunk/box/nested", Action::Add, NodeKind::Directory)
+      },
+      file("/trunk/box/nested/leaf.txt", Action::Add, b"leaf\n"),
+      row("/trunk/removed", Action::Add, NodeKind::Directory),
+      file("/trunk/removed/gone.txt", Action::Add, b"gone\n"),
+    ];
+    let r1 = revision(
+      0,
+      r1_rows,
+      &[
+        &old_file_props,
+        &old_dir_props,
+        b"old-file\n",
+        b"inner\n",
+        b"df\n",
+        b"x\n",
+        b"box-file\n",
+        b"leaf\n",
+        b"gone\n",
+      ],
+    );
+    assert_eq!(commit((&owner(), svn), r1, None).await, answered(1));
+
+    let r2_rows = vec![
+      // File -> Dir via Replace + new child in the same revision.
+      ChangedPath {
+        properties: Some(held(&new_dir_props)),
+        ..row("/trunk/swap", Action::Replace, NodeKind::Directory)
+      },
+      file("/trunk/swap/child.txt", Action::Add, b"new-child\n"),
+      // Non-empty Dir -> File via Replace.
+      ChangedPath {
+        properties: Some(held(&new_file_props)),
+        ..file("/trunk/dir", Action::Replace, b"now-file\n")
+      },
+      // File -> Dir via Replace (no props) + child.
+      row("/trunk/del_file", Action::Replace, NodeKind::Directory),
+      file("/trunk/del_file/k.txt", Action::Add, b"kid\n"),
+      // Nested non-empty Dir -> File via Replace (no props).
+      file("/trunk/del_dir", Action::Replace, b"flat\n"),
+      // Ancestor directory Replace queues children in `self.gone`, then Action::Add swaps their
+      // kinds (file -> dir and dir -> file) through `Building::add` -> `remake`.
+      row("/trunk/box", Action::Replace, NodeKind::Directory),
+      row("/trunk/box/sub", Action::Add, NodeKind::Directory),
+      file("/trunk/box/sub/k2.txt", Action::Add, b"kid2\n"),
+      file("/trunk/box/nested", Action::Add, b"flat-nested\n"),
+      // Standalone Action::Delete alongside sibling Action::Add.
+      row("/trunk/removed", Action::Delete, NodeKind::Directory),
+      file("/trunk/added_sibling", Action::Add, b"sib\n"),
+    ];
+    let r2 = revision(
+      1,
+      r2_rows,
+      &[
+        &new_dir_props,
+        &new_file_props,
+        b"new-child\n",
+        b"now-file\n",
+        b"kid\n",
+        b"flat\n",
+        b"kid2\n",
+        b"flat-nested\n",
+        b"sib\n",
+      ],
+    );
+    assert_eq!(commit((&owner(), svn), r2, None).await, answered(2));
+
+    // Verify both the green and the SVN records at r2.
+    let (swap_dir, dir_is_dir, del_file_dir, del_dir_is_dir, dir_props_id, swap_props_id) =
+      on(|state| {
+        assert_svn3_r2_green_state(state, green);
+        assert_svn3_r2_records_kinds(state, svn);
+        assert_svn3_r2_records_removed(state, svn);
+        let engine = state.greens.get(&green).expect("the green");
+        (
+          engine.is_dir("trunk/swap"),
+          engine.is_dir("trunk/dir"),
+          engine.is_dir("trunk/del_file"),
+          engine.is_dir("trunk/del_dir"),
+          engine.xattr("trunk/dir", PROPS).map(<[u8]>::to_vec),
+          engine.xattr("trunk/swap", PROPS).map(<[u8]>::to_vec),
+        )
+      });
+    assert_eq!(
+      (swap_dir, dir_is_dir, del_file_dir, del_dir_is_dir),
+      (true, false, true, false)
+    );
+    assert_eq!(
+      dir_props_id.as_deref(),
+      Some(identity(&new_file_props).as_slice())
+    );
+    assert_eq!(
+      swap_props_id.as_deref(),
+      Some(identity(&new_dir_props).as_slice())
+    );
+    let dir_bytes = crate::vcs_store::named_objects::read_file_brought(green, "trunk/dir").await;
+    assert_eq!(dir_bytes.as_deref(), Some(&b"now-file\n"[..]));
+    let child_bytes =
+      crate::vcs_store::named_objects::read_file_brought(green, "trunk/swap/child.txt").await;
+    assert_eq!(child_bytes.as_deref(), Some(&b"new-child\n"[..]));
+    let flat_bytes =
+      crate::vcs_store::named_objects::read_file_brought(green, "trunk/del_dir").await;
+    assert_eq!(flat_bytes.as_deref(), Some(&b"flat\n"[..]));
+    let box_nested_bytes =
+      crate::vcs_store::named_objects::read_file_brought(green, "trunk/box/nested").await;
+    assert_eq!(box_nested_bytes.as_deref(), Some(&b"flat-nested\n"[..]));
+    let sib_bytes =
+      crate::vcs_store::named_objects::read_file_brought(green, "trunk/added_sibling").await;
+    assert_eq!(sib_bytes.as_deref(), Some(&b"sib\n"[..]));
+
+    // Rebuild the SVN store from persisted changesets and verify r2 recovers cleanly.
+    on(|state| crate::vcs_store::rebuild(state, svn));
+    youngest_reaches(svn, 2).await;
+    let recovered = on(|state| {
+      let records = state
+        .vcs_stores
+        .subversion_records(svn)
+        .expect("rebuilt records");
+      (
+        records
+          .index()
+          .node("/trunk/swap", 2)
+          .unwrap()
+          .unwrap()
+          .kind(),
+        records
+          .index()
+          .node("/trunk/dir", 2)
+          .unwrap()
+          .unwrap()
+          .kind(),
+        records
+          .index()
+          .node("/trunk/swap/child.txt", 2)
+          .unwrap()
+          .is_some(),
+      )
+    });
+    assert_eq!(recovered, (NodeKind::Directory, NodeKind::File, true));
+  });
+}
+
+/// SVN-3 (older-revision copy across intervening kind change, `restore.rs`): Do create `/trunk/item`
+/// (file) and `/trunk/dir` (dir with `a.txt`) in r1, swap both kinds in r2, and copy `/trunk@1` to
+/// `/branch` in r3. Expect: r3 commits cleanly with `/branch/item` a file (`v1\n`) and
+/// `/branch/dir` a directory holding `/branch/dir/a.txt` (`a\n`).
+#[test]
+fn t_svn3_older_revision_copy_with_intervening_kind_change_succeeds() {
+  stored(|| async move {
+    let (svn, green) = subversion("restore-kind").await;
+    let r1 = revision(
+      0,
+      vec![
+        row("/trunk", Action::Add, NodeKind::Directory),
+        file("/trunk/item", Action::Add, b"v1\n"),
+        row("/trunk/dir", Action::Add, NodeKind::Directory),
+        file("/trunk/dir/a.txt", Action::Add, b"a\n"),
+      ],
+      &[b"v1\n", b"a\n"],
+    );
+    assert_eq!(commit((&owner(), svn), r1, None).await, answered(1));
+
+    let r2 = revision(
+      1,
+      vec![
+        row("/trunk/item", Action::Replace, NodeKind::Directory),
+        file("/trunk/item/x.txt", Action::Add, b"x\n"),
+        file("/trunk/dir", Action::Replace, b"r2\n"),
+      ],
+      &[b"x\n", b"r2\n"],
+    );
+    assert_eq!(commit((&owner(), svn), r2, None).await, answered(2));
+
+    let r3 = revision(
+      2,
+      vec![ChangedPath {
+        copy_from: Some(CopySource {
+          path: "/trunk".to_owned(),
+          revision: 1,
+        }),
+        ..row("/branch", Action::Add, NodeKind::Directory)
+      }],
+      &[],
+    );
+    assert_eq!(commit((&owner(), svn), r3, None).await, answered(3));
+
+    let (item_is_dir, dir_is_dir) = on(|state| {
+      let engine = state.greens.get(&green).expect("the green");
+      (engine.is_dir("branch/item"), engine.is_dir("branch/dir"))
+    });
+    assert_eq!((item_is_dir, dir_is_dir), (false, true));
+    let item_bytes = crate::vcs_store::named_objects::read_file_brought(green, "branch/item").await;
+    assert_eq!(item_bytes.as_deref(), Some(&b"v1\n"[..]));
+    let a_bytes =
+      crate::vcs_store::named_objects::read_file_brought(green, "branch/dir/a.txt").await;
+    assert_eq!(a_bytes.as_deref(), Some(&b"a\n"[..]));
+  });
+}
+
+/// Round-9 Item 7 (`Uncommitted::Forbidden` -> `E170001` `"Authorization failed"`): Do inspect
+/// `Uncommitted::Forbidden::answered()` and `Uncommitted::Forbidden::failure()`. Expect: exact
+/// `(170_001, "Authorization failed")` with zero `160000` general error and zero raw Rust `Debug`
+/// leakage (`Repository(Forbidden ...)`).
+#[test]
+fn round9_item7_uncommitted_forbidden_maps_to_e170001_without_debug_leak() {
+  let answered = Uncommitted::Forbidden.answered();
+  assert_eq!(
+    answered,
+    slates_svn::serve::Uncommitted::Refused {
+      code: crate::vcs_svn::NOT_AUTHORIZED,
+      message: "Authorization failed".to_owned(),
+    }
+  );
+  let (code, message) = Uncommitted::Forbidden.failure();
+  assert_eq!(code, 170_001);
+  assert_eq!(message, "Authorization failed");
+  assert!(!message.contains("Repository(") && !message.contains("Forbidden"));
+}
+
+/// Round-11 Item 5 (zero-TOCTOU landing-turn live authz + actor usage attribution):
+/// Do grant `bob` `Allow Read /` + `Allow Submit /trunk`, land a commit via `land_work_authorized`
+/// and assert `vcs_usage` attributes intake to `bob` (not `owner()`); then prepare a second
+/// revision for `bob`, revoke `bob`'s policy on `state.db` before `commit_work_authorized`, and
+/// attempt both `commit_work_authorized` and `authorize_record_owner` synchronously under the
+/// landing turn. Expect: both return `Err(Uncommitted::Forbidden)` with zero register mutation.
+#[test]
+fn round11_item5_revoking_policy_before_commit_step_refuses_and_usage_attributes_actor() {
+  use slates_ipc::protocol::{
+    PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho, ReplyBody, RequestBody,
+  };
+  stored(|| async move {
+    let (svn, green) = subversion("r11-item5").await;
+    let bob = Principal::Uid {
+      host: slates_db::HostId(0),
+      uid: 2000,
+    };
+    let allow_bob = vec![
+      PolicyRule {
+        names: PolicyNames::Paths,
+        pattern: "/".to_owned(),
+        right: PolicyRight::Read,
+        effect: PolicyEffect::Allow,
+        who: PolicyWho::Anyone,
+      },
+      PolicyRule {
+        names: PolicyNames::Paths,
+        pattern: "/trunk".to_owned(),
+        right: PolicyRight::Submit,
+        effect: PolicyEffect::Allow,
+        who: PolicyWho::Anyone,
+      },
+    ];
+    let set_reply = on(|state| {
+      crate::verbs::dispatch(
+        state,
+        1,
+        &owner(),
+        RequestBody::SetRepositoryPolicy {
+          repository: "r11-item5".to_owned(),
+          read: 0,
+          rules: allow_bob,
+          hooks: Vec::new(),
+          hooks_env: Vec::new(),
+          signers: Vec::new(),
+          hg_publishing: true,
+        },
+      )
+    });
+    assert_eq!(set_reply, ReplyBody::Acknowledged);
+
+    use slates_svn::commit::drive::TextSink;
+    let sink = slates_svn::commit::drive::HeldTexts::new();
+    let payload = b"actor-intake\n";
+    let staged = sink.stage(None).unwrap();
+    sink.append(staged, payload).unwrap();
+    sink.seal(staged, identity(payload)).unwrap();
+    let mut work1 = Work {
+      head: 0,
+      record: RevisionRecord {
+        transaction: "0-1".to_owned(),
+        changes: vec![
+          row("/trunk", Action::Add, NodeKind::Directory),
+          file("/trunk/ok.txt", Action::Add, payload),
+        ],
+      },
+      property_lists: BTreeMap::new(),
+      texts: std::collections::BTreeSet::from([identity(payload)]),
+      locks: CommitLocks {
+        user: Some("bob".to_owned()),
+        presented: BTreeMap::new(),
+        keep: false,
+      },
+      lock_entries: Vec::new(),
+      revision_properties: vec![(b"svn:log".to_vec(), b"r1".to_vec())],
+    };
+    let landed = super::land_work_authorized((&bob, svn), work1.clone(), &sink)
+      .await
+      .expect("shard alive")
+      .expect("authorized bob commit lands");
+    assert_eq!(landed.revision, 1);
+
+    let attributed = on(|state| {
+      state.vcs_usage.usage(&svn).map(|row| {
+        row
+          .principals()
+          .iter()
+          .map(|entry| entry.principal.clone())
+          .collect::<Vec<_>>()
+      })
+    });
+    assert_eq!(
+      attributed,
+      Some(vec![bob.clone()]),
+      "vcs_usage intake must attribute to committing actor, not owner"
+    );
+
+    // Prepare a second commit while bob is authorized, then revoke bob's policy before commit_work_authorized.
+    let payload2 = b"v2\n";
+    work1.head = 1;
+    work1.record = RevisionRecord {
+      transaction: "1-2".to_owned(),
+      changes: vec![file("/trunk/ok.txt", Action::Modify, payload2)],
+    };
+    work1.texts = std::collections::BTreeSet::from([identity(payload2)]);
+    let rev2 = Revision::of_work(work1, DATE_INSTANT).unwrap();
+    let before = on(|state| whole(state, (svn, green)));
+    let outcome = on(|state| {
+      let (_, prepared) = super::prepare_revision(
+        state,
+        svn,
+        (rev2, super::restore::CopyPlans::default()),
+        None,
+      )
+      .expect("prepare succeeds while authorized");
+      let revoke = crate::verbs::dispatch(
+        state,
+        1,
+        &owner(),
+        RequestBody::SetRepositoryPolicy {
+          repository: "r11-item5".to_owned(),
+          read: 1,
+          rules: Vec::new(),
+          hooks: Vec::new(),
+          hooks_env: Vec::new(),
+          signers: Vec::new(),
+          hg_publishing: true,
+        },
+      );
+      assert_eq!(revoke, ReplyBody::Acknowledged);
+      let work_res = super::commit_work_authorized(
+        state,
+        super::WorkAuthz::Live(&bob),
+        svn,
+        super::landing::reference(2),
+        prepared,
+      );
+      let rec_res = super::authorize_record_owner(
+        state,
+        svn,
+        &bob,
+        &Record::RevisionProperties {
+          revision: 1,
+          properties: BTreeMap::from([(b"svn:log".to_vec(), b"late".to_vec())]),
+        },
+      );
+      (work_res, rec_res)
+    });
+    assert_eq!(outcome.0, Err(Uncommitted::Forbidden));
+    assert_eq!(outcome.1, Err(Uncommitted::Forbidden));
+    assert_eq!(on(|state| whole(state, (svn, green))), before);
+  });
+}
+
+/// Round-15 `R14-B4` (`authorize_work_in` and `land_work_authorized` enforce live path policy on
+/// `work.lock_entries` and re-judged `prepared.checked.lock_entries()`): Do seed `/trunk/ok.txt`
+/// and `/restricted/file.txt`, lock `/restricted/file.txt` as Bob while allowed, then revoke
+/// `/restricted` while keeping `/trunk` writable. Expect: (1) `authorize_work_in` returns
+/// `LandAuthz::Denied` for a work modifying `/trunk/ok.txt` while carrying an active
+/// `LockEntry::Removed` on `/restricted/file.txt`, (2) `land_work_authorized` returns
+/// `Some(Err(Uncommitted::Forbidden))` (even when `work.lock_entries` starts empty and `work.locks`
+/// would re-judge the release inside `prepare_revision`!) leaving the lock intact, and (3) an
+/// already-expired lock removal on `/restricted/file.txt` is still allowed.
+#[test]
+fn round15_r14_b4_authorize_work_and_land_work_reject_unauthorized_lock_entries() {
+  use slates_ipc::protocol::{
+    PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho, ReplyBody, RequestBody,
+  };
+  use slates_svn::lock::{Lock, LockEntry, LockToken};
+  stored(|| async move {
+    let (svn, _) = subversion("r15b4-land").await;
+    let seed = revision(
+      0,
+      vec![
+        row("/trunk", Action::Add, NodeKind::Directory),
+        file("/trunk/ok.txt", Action::Add, b"v1\n"),
+        row("/restricted", Action::Add, NodeKind::Directory),
+        file("/restricted/file.txt", Action::Add, b"protected\n"),
+      ],
+      &[b"v1\n", b"protected\n"],
+    );
+    assert_eq!(commit((&owner(), svn), seed, None).await, answered(1));
+
+    let bob = Principal::Uid {
+      host: slates_db::HostId(0),
+      uid: 4242,
+    };
+    let bob_name = crate::lfs::owner_name(&bob);
+    let token = LockToken::drawn([0x42; slates_svn::lock::UUID_BYTES]);
+    let lock = Lock {
+      path: "/restricted/file.txt".to_owned(),
+      token: token.clone(),
+      owner: bob_name.clone(),
+      comment: None,
+      is_dav_comment: false,
+      created: DATE_INSTANT,
+      expires: None,
+    };
+    assert_eq!(
+      super::land_record((&owner(), svn), Record::Locks(vec![LockEntry::Set(lock)])).await,
+      Some(Ok(()))
+    );
+
+    let rule = |pattern: &str, right: PolicyRight, effect: PolicyEffect| PolicyRule {
+      names: PolicyNames::Paths,
+      pattern: pattern.to_owned(),
+      right,
+      effect,
+      who: PolicyWho::Anyone,
+    };
+    let revoke_restricted = vec![
+      rule("/", PolicyRight::Read, PolicyEffect::Allow),
+      rule("/restricted", PolicyRight::Read, PolicyEffect::Deny),
+      rule("/trunk", PolicyRight::Submit, PolicyEffect::Allow),
+      rule("/restricted", PolicyRight::Submit, PolicyEffect::Deny),
+      rule("/restricted", PolicyRight::Delete, PolicyEffect::Deny),
+    ];
+    on(|state| {
+      let rep = crate::verbs::dispatch(
+        state,
+        1,
+        &owner(),
+        RequestBody::SetRepositoryPolicy {
+          repository: "r15b4-land".to_owned(),
+          read: 0,
+          rules: revoke_restricted,
+          hooks: Vec::new(),
+          hooks_env: Vec::new(),
+          signers: Vec::new(),
+          hg_publishing: true,
+        },
+      );
+      assert_eq!(rep, ReplyBody::Acknowledged);
+    });
+
+    use slates_svn::commit::drive::TextSink;
+    let payload = b"v2\n";
+    let texts = slates_svn::commit::drive::HeldTexts::new();
+    let staged = texts.stage(None).unwrap();
+    texts.append(staged, payload).unwrap();
+    texts.seal(staged, identity(payload)).unwrap();
+    let removed_entry = LockEntry::Removed {
+      path: "/restricted/file.txt".to_owned(),
+      token: token.clone(),
+    };
+    let work_with_entry = Work {
+      head: 1,
+      record: RevisionRecord {
+        transaction: "1-1".to_owned(),
+        changes: vec![file("/trunk/ok.txt", Action::Modify, payload)],
+      },
+      lock_entries: vec![removed_entry.clone()],
+      revision_properties: vec![(b"svn:log".to_vec(), b"unlock".to_vec())],
+      texts: std::iter::once(identity(payload)).collect(),
+      property_lists: BTreeMap::new(),
+      locks: CommitLocks {
+        user: Some(bob_name.clone()),
+        presented: BTreeMap::from([("/restricted/file.txt".to_owned(), token.as_str().to_owned())]),
+        keep: false,
+      },
+    };
+    let authz_direct =
+      on(|state| crate::vcs_store::svn_view::authorize_work_in(state, svn, &bob, &work_with_entry));
+    assert_eq!(
+      authz_direct,
+      crate::vcs_store::svn_view::LandAuthz::Denied,
+      "authorize_work_in must deny active lock removal on revoked path"
+    );
+
+    // Even if work.lock_entries starts empty, prepare_revision re-judges work.locks and produces
+    // LockEntry::Removed, which commit_work_authorized must synchronously reject under the turn!
+    let mut work_rejudged = work_with_entry;
+    work_rejudged.lock_entries.clear();
+    let landed = super::land_work_authorized((&bob, svn), work_rejudged, &texts).await;
+    assert_eq!(
+      landed,
+      Some(Err(Uncommitted::Forbidden)),
+      "land_work_authorized must reject re-judged unauthorized lock release"
+    );
+    let still_locked = on(|state| {
+      state
+        .vcs_stores
+        .subversion_records(svn)
+        .and_then(|rec| rec.locks().get_lock("/restricted/file.txt", AprTime(0)))
+        .is_some()
+    });
+    assert!(
+      still_locked,
+      "lock on /restricted/file.txt must remain intact"
+    );
+
+    // Positive control: an already-expired lock removal on /restricted/file.txt is permitted.
+    let expired_token = LockToken::drawn([0x43; slates_svn::lock::UUID_BYTES]);
+    let expired_lock = Lock {
+      path: "/restricted/file.txt".to_owned(),
+      token: expired_token.clone(),
+      owner: bob_name,
+      comment: None,
+      is_dav_comment: false,
+      created: AprTime(1_000_000),
+      expires: Some(AprTime(2_000_000)),
+    };
+    assert_eq!(
+      super::land_record(
+        (&owner(), svn),
+        Record::Locks(vec![LockEntry::Set(expired_lock)]),
+      )
+      .await,
+      Some(Ok(()))
+    );
+    let expired_work = Work {
+      head: 1,
+      record: RevisionRecord {
+        transaction: "1-2".to_owned(),
+        changes: vec![file("/trunk/ok.txt", Action::Modify, payload)],
+      },
+      lock_entries: vec![LockEntry::Removed {
+        path: "/restricted/file.txt".to_owned(),
+        token: expired_token,
+      }],
+      revision_properties: vec![(b"svn:log".to_vec(), b"expired".to_vec())],
+      texts: std::iter::once(identity(payload)).collect(),
+      property_lists: BTreeMap::new(),
+      locks: CommitLocks::default(),
+    };
+    let expired_authz =
+      on(|state| crate::vcs_store::svn_view::authorize_work_in(state, svn, &bob, &expired_work));
+    assert_eq!(
+      expired_authz,
+      crate::vcs_store::svn_view::LandAuthz::Allowed(owner()),
+      "expired lock cleanup must still be allowed"
+    );
+  });
+}
+
+/// Round-17 `R16-B1` + `R16-B2` (`authorize_record_in` requires `Submit`-only for standalone
+/// `Record::Locks` removals, and `authorize_work_in` permits `Delete`-only lock removals ONLY
+/// when the commit's changes delete or replace that path or an ancestor directory): Do grant Bob
+/// `Read /`, `Submit /trunk`, `Delete /restricted`, and `Deny Submit /restricted`, plant an active
+/// lock on `/restricted/file.txt` and an expired lock on `/restricted/expired.txt`, and verify:
+/// (1) standalone `authorize_record_in` on active `/restricted/file.txt` returns `Denied`,
+/// (2) standalone `authorize_record_in` on expired `/restricted/expired.txt` returns `Allowed`,
+/// (3) `authorize_work_in` modifying only `/trunk/ok.txt` with `LockEntry::Removed` on
+/// `/restricted/file.txt` returns `Denied`, (4) `authorize_work_in` deleting `/restricted/file.txt`
+/// or ancestor `/restricted` returns `Allowed`, and (5) `keep_locks = true` with empty
+/// `lock_entries` modifying `/trunk/ok.txt` returns `Allowed`.
+#[test]
+fn round17_r16_b1_b2_authorize_record_and_work_enforce_submit_vs_delete_lock_release() {
+  use slates_ipc::protocol::{
+    PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho, ReplyBody, RequestBody,
+  };
+  use slates_svn::lock::{Lock, LockEntry, LockToken};
+  stored(|| async move {
+    let (svn, _) = subversion("r17b1b2-land").await;
+    let seed = revision(
+      0,
+      vec![
+        row("/trunk", Action::Add, NodeKind::Directory),
+        file("/trunk/ok.txt", Action::Add, b"v1\n"),
+        row("/restricted", Action::Add, NodeKind::Directory),
+        file("/restricted/file.txt", Action::Add, b"protected\n"),
+        file("/restricted/expired.txt", Action::Add, b"old\n"),
+      ],
+      &[b"v1\n", b"protected\n", b"old\n"],
+    );
+    assert_eq!(commit((&owner(), svn), seed, None).await, answered(1));
+
+    let bob = Principal::Uid {
+      host: slates_db::HostId(0),
+      uid: 4243,
+    };
+    let bob_name = crate::lfs::owner_name(&bob);
+    let active_tok = LockToken::drawn([0x51; slates_svn::lock::UUID_BYTES]);
+    let expired_tok = LockToken::drawn([0x52; slates_svn::lock::UUID_BYTES]);
+    let active_lock = Lock {
+      path: "/restricted/file.txt".to_owned(),
+      token: active_tok.clone(),
+      owner: bob_name.clone(),
+      comment: None,
+      is_dav_comment: false,
+      created: DATE_INSTANT,
+      expires: None,
+    };
+    let expired_lock = Lock {
+      path: "/restricted/expired.txt".to_owned(),
+      token: expired_tok.clone(),
+      owner: bob_name.clone(),
+      comment: None,
+      is_dav_comment: false,
+      created: AprTime(1_000_000),
+      expires: Some(AprTime(2_000_000)),
+    };
+    assert_eq!(
+      super::land_record(
+        (&owner(), svn),
+        Record::Locks(vec![
+          LockEntry::Set(active_lock),
+          LockEntry::Set(expired_lock),
+        ]),
+      )
+      .await,
+      Some(Ok(()))
+    );
+
+    let rule = |pattern: &str, right: PolicyRight, effect: PolicyEffect| PolicyRule {
+      names: PolicyNames::Paths,
+      pattern: pattern.to_owned(),
+      right,
+      effect,
+      who: PolicyWho::Anyone,
+    };
+    let delete_only_restricted = vec![
+      rule("/", PolicyRight::Read, PolicyEffect::Allow),
+      rule("/trunk", PolicyRight::Submit, PolicyEffect::Allow),
+      rule("/restricted", PolicyRight::Delete, PolicyEffect::Allow),
+      rule("/restricted", PolicyRight::Submit, PolicyEffect::Deny),
+    ];
+    on(|state| {
+      let rep = crate::verbs::dispatch(
+        state,
+        1,
+        &owner(),
+        RequestBody::SetRepositoryPolicy {
+          repository: "r17b1b2-land".to_owned(),
+          read: 0,
+          rules: delete_only_restricted,
+          hooks: Vec::new(),
+          hooks_env: Vec::new(),
+          signers: Vec::new(),
+          hg_publishing: true,
+        },
+      );
+      assert_eq!(rep, ReplyBody::Acknowledged);
+    });
+
+    // (1) R16-B1: standalone Record::Locks removal of active lock under Delete-only -> Denied.
+    let active_rm = LockEntry::Removed {
+      path: "/restricted/file.txt".to_owned(),
+      token: active_tok.clone(),
+    };
+    let rec_denied = on(|state| {
+      crate::vcs_store::svn_view::authorize_record_in(
+        state,
+        svn,
+        &bob,
+        &Record::Locks(vec![active_rm.clone()]),
+      )
+    });
+    assert_eq!(
+      rec_denied,
+      crate::vcs_store::svn_view::LandAuthz::Denied,
+      "standalone Record::Locks must reject active unlock under Delete-only policy"
+    );
+
+    // (2) R16-B1 positive control: expired lock pruning remains Allowed under Delete-only.
+    let expired_rm = LockEntry::Removed {
+      path: "/restricted/expired.txt".to_owned(),
+      token: expired_tok,
+    };
+    let rec_expired = on(|state| {
+      crate::vcs_store::svn_view::authorize_record_in(
+        state,
+        svn,
+        &bob,
+        &Record::Locks(vec![expired_rm]),
+      )
+    });
+    assert_eq!(
+      rec_expired,
+      crate::vcs_store::svn_view::LandAuthz::Allowed(owner()),
+      "expired lock pruning in Record::Locks must remain allowed"
+    );
+
+    // (3) R16-B2: commit touching only /trunk/ok.txt stripping lock on untouched Delete-only path.
+    let payload = b"v2\n";
+    let untouched_work = Work {
+      head: 1,
+      record: RevisionRecord {
+        transaction: "1-1".to_owned(),
+        changes: vec![file("/trunk/ok.txt", Action::Modify, payload)],
+      },
+      lock_entries: vec![active_rm.clone()],
+      revision_properties: vec![(b"svn:log".to_vec(), b"bypass".to_vec())],
+      texts: std::iter::once(identity(payload)).collect(),
+      property_lists: BTreeMap::new(),
+      locks: CommitLocks {
+        user: Some(bob_name.clone()),
+        presented: BTreeMap::from([(
+          "/restricted/file.txt".to_owned(),
+          active_tok.as_str().to_owned(),
+        )]),
+        keep: false,
+      },
+    };
+    assert_eq!(
+      on(|state| crate::vcs_store::svn_view::authorize_work_in(state, svn, &bob, &untouched_work)),
+      crate::vcs_store::svn_view::LandAuthz::Denied,
+      "authorize_work_in must deny lock removal on untouched Delete-only path"
+    );
+
+    // (4) R16-B2 positive controls: deleting the locked file or its ancestor dir -> Allowed.
+    let delete_file_work = Work {
+      record: RevisionRecord {
+        transaction: "1-2".to_owned(),
+        changes: vec![row("/restricted/file.txt", Action::Delete, NodeKind::File)],
+      },
+      texts: std::collections::BTreeSet::new(),
+      ..untouched_work.clone()
+    };
+    assert_eq!(
+      on(|state| crate::vcs_store::svn_view::authorize_work_in(
+        state,
+        svn,
+        &bob,
+        &delete_file_work
+      )),
+      crate::vcs_store::svn_view::LandAuthz::Allowed(owner()),
+      "deleting the locked file under Delete-only must allow releasing its lock"
+    );
+    let delete_dir_work = Work {
+      record: RevisionRecord {
+        transaction: "1-3".to_owned(),
+        changes: vec![row("/restricted", Action::Delete, NodeKind::Directory)],
+      },
+      texts: std::collections::BTreeSet::new(),
+      ..untouched_work.clone()
+    };
+    assert_eq!(
+      on(|state| crate::vcs_store::svn_view::authorize_work_in(state, svn, &bob, &delete_dir_work)),
+      crate::vcs_store::svn_view::LandAuthz::Allowed(owner()),
+      "deleting an ancestor directory under Delete-only must allow releasing descendant lock"
+    );
+
+    // (5) R16-B2 positive control: keep_locks = true leaves lock_entries empty -> Allowed.
+    let keep_work = Work {
+      lock_entries: Vec::new(),
+      locks: CommitLocks {
+        user: Some(bob_name),
+        presented: BTreeMap::from([(
+          "/restricted/file.txt".to_owned(),
+          active_tok.as_str().to_owned(),
+        )]),
+        keep: true,
+      },
+      ..untouched_work
+    };
+    assert_eq!(
+      on(|state| crate::vcs_store::svn_view::authorize_work_in(state, svn, &bob, &keep_work)),
+      crate::vcs_store::svn_view::LandAuthz::Allowed(owner()),
+      "keep_locks commit with no lock removals must be allowed"
+    );
+  });
+}

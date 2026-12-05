@@ -1843,3 +1843,223 @@ fn an_anonymous_revision_property_change_authenticates_first() {
     "{turn}"
   );
 }
+
+/// Round-13 P3 (`change-rev-prop2` with `expected = Some(...)` validates stored revprops and
+/// `youngest` before invoking `pre-revprop-change`): Do send `change-rev-prop2` with
+/// `dont-care = false` for out-of-range revision `99` over `Connection::receive` +
+/// `revision_property_refused` + `pre_revprop_change`, and for existing revision `1` against a
+/// repository whose stored revision properties are missing (`None`). Expect: out-of-range fails
+/// `160006` (`No such revision 99`) and missing storage fails `160004` (`FS_CORRUPT`) BEFORE
+/// handing out `Turn::RevisionPropertyHook`.
+#[test]
+fn round13_p3_change_rev_prop2_validates_storage_and_youngest_before_pre_hook() {
+  use crate::index::{ContentIdentity, Revision};
+  use crate::reads::Repository as ReadsRepository;
+  struct MissingRevprops<'a>(&'a Green);
+  impl crate::mergeinfo::Contents for MissingRevprops<'_> {
+    fn entries(&self, path: &str, revision: Revision) -> Option<Vec<String>> {
+      self.0.entries(path, revision)
+    }
+    fn mergeinfo_value(&self, identity: &ContentIdentity) -> Option<&[u8]> {
+      self.0.mergeinfo_value(identity)
+    }
+  }
+  impl ReadsRepository for MissingRevprops<'_> {
+    fn text(&self, identity: &ContentIdentity, offset: u64) -> Option<std::borrow::Cow<'_, [u8]>> {
+      ReadsRepository::text(self.0, identity, offset)
+    }
+    fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {
+      ReadsRepository::properties(self.0, identity)
+    }
+    fn revision_properties(&self, _revision: Revision) -> Option<Vec<(&[u8], &[u8])>> {
+      None
+    }
+  }
+  impl crate::commit::drive::Green for MissingRevprops<'_> {
+    fn text(&self, identity: &ContentIdentity) -> Option<std::borrow::Cow<'_, [u8]>> {
+      crate::commit::drive::Green::text(self.0, identity)
+    }
+    fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {
+      crate::commit::drive::Green::properties(self.0, identity)
+    }
+    fn name_text(&self, text: &[u8]) -> ContentIdentity {
+      self.0.name_text(text)
+    }
+    fn name_properties(&self, properties: &[(Vec<u8>, Vec<u8>)]) -> ContentIdentity {
+      self.0.name_properties(properties)
+    }
+  }
+
+  let fixture = fixture();
+  let mut connection = established_on(&alices_tunnel(), EXTERNALLY);
+
+  // 1. Out-of-range revision 99 with expected = Some(Some("old")): must fail 160006 pre-hook.
+  let cmd_future = b"( change-rev-prop2 ( 99 7:svn:log ( 3:new ) ( false 3:old ) ) ) ";
+  let (out_future, turn_future) = send(&fixture, &mut connection, cmd_future);
+  assert_eq!(
+    out_future,
+    format!(
+      "{TRIVIAL_AUTH}{}",
+      failure_of(&[(160_006, "No such revision 99")])
+    )
+  );
+  assert!(
+    turn_future.as_deref().is_ok_and(|t| t.starts_with("Took")),
+    "out-of-range change-rev-prop2 must not reach RevisionPropertyHook: {turn_future:?}"
+  );
+
+  let change_future = crate::serve::RevisionPropertyChange {
+    revision: 99,
+    name: b"svn:log".to_vec(),
+    value: Some(b"new".to_vec()),
+    expected: Some(Some(b"old".to_vec())),
+  };
+  let pre_future = crate::serve::pre_revprop_change(
+    &fixture.index,
+    &fixture.green,
+    &change_future,
+    "alice".to_owned(),
+  )
+  .expect_err("out-of-range revision with expected=Some must fail pre_revprop_change");
+  assert_eq!(pre_future.first().map(|(c, _)| *c), Some(160_006));
+
+  // 2. Existing revision 1 with missing revprops storage and expected = Some(Some("old")):
+  // must fail 160004 pre-hook without entering RevisionPropertyHook.
+  let corrupt_repo = MissingRevprops(&fixture.green);
+  let corrupt_sources = Sources {
+    index: &fixture.index,
+    repository: &corrupt_repo,
+    locks: &fixture.locks,
+    policy: Policy {
+      filesystem: "repo",
+      anonymous: authz::Access::Read,
+      authenticated: authz::Access::Write,
+      authz: None,
+    },
+    now: fixture.now,
+    texts: &fixture.texts,
+  };
+  let cmd_corrupt = b"( change-rev-prop2 ( 1 7:svn:log ( 3:new ) ( false 3:old ) ) ) ";
+  let mut out_corrupt = Vec::new();
+  let turn_corrupt = connection
+    .receive(
+      Some(&corrupt_sources),
+      cmd_corrupt,
+      &mut out_corrupt,
+      PLENTY,
+    )
+    .expect("receive corrupt revprop");
+  assert!(
+    matches!(turn_corrupt, Turn::Took { consumed } if consumed == cmd_corrupt.len()),
+    "corrupt change-rev-prop2 must not hand out RevisionPropertyHook: {turn_corrupt:?}"
+  );
+  let text_corrupt = String::from_utf8_lossy(&out_corrupt);
+  assert!(
+    text_corrupt.contains("160004"),
+    "corrupt change-rev-prop2 must report 160004: {text_corrupt}"
+  );
+}
+
+/// Encodes one `ra_svn` `( commit ( ... ) )` command carrying `3 × 90 KiB` custom revision
+/// properties (~277 KiB) for `Connection::commit_with_meta_room` parity tests.
+fn commit_cmd_with_three_90k_revprops() -> Vec<u8> {
+  let payload = "V".repeat(90 * 1024);
+  let len = payload.len();
+  format!(
+    "( commit ( 9:small log ( ) false ( ( 7:svn:log 9:small log ) ( 9:review:p0 {len}:{payload} ) ( 9:review:p1 {len}:{payload} ) ( 9:review:p2 {len}:{payload} ) ) ) ) "
+  )
+  .into_bytes()
+}
+
+/// `CommitStart` with a single-item room (`139 KiB`) smaller than a `3 × 90 KiB` revprop payload.
+fn tight_commit_start() -> CommitStart {
+  CommitStart {
+    transaction: TRANSACTION.to_owned(),
+    now: AprTime(0),
+    room: 139 * 1024,
+  }
+}
+
+/// Round-25 `R24-W3` (`Connection::commit_with_meta_room` direct accept and over-bound refusal):
+/// Do send a `commit` item carrying `3 × 90 KiB` revprops (~277 KiB) with `CommitStart::room =
+/// 139 KiB` and (1) `meta_room = 1 MiB` vs (2) `meta_room = 200 KiB`. Expect: (1) succeeds into
+/// `Waiting::Edit`, while (2) refuses `210009` BEFORE writing `( success ( ) )`.
+#[test]
+fn round25_r24_w3_connection_commit_with_meta_room_accepts_within_and_refuses_past_bound() {
+  let fixture = fixture();
+  let cmd = commit_cmd_with_three_90k_revprops();
+
+  let mut direct = established_on(&alices_tunnel(), EXTERNALLY);
+  let (_, turn) = send(&fixture, &mut direct, &cmd);
+  assert!(turn.unwrap().starts_with("CommitAsked"));
+  let mut direct_out = Vec::new();
+  direct
+    .commit_with_meta_room(
+      tight_commit_start(),
+      1 << 20,
+      &fixture.sources(),
+      &mut direct_out,
+    )
+    .unwrap();
+  assert_eq!(
+    String::from_utf8_lossy(&direct_out),
+    format!("{TRIVIAL_AUTH}( success ( ) ) ")
+  );
+  assert_eq!(direct.waiting(), Waiting::Edit);
+
+  let mut refused = established_on(&alices_tunnel(), EXTERNALLY);
+  let (_, turn) = send(&fixture, &mut refused, &cmd);
+  assert!(turn.unwrap().starts_with("CommitAsked"));
+  let mut refused_out = Vec::new();
+  refused
+    .commit_with_meta_room(
+      tight_commit_start(),
+      200 * 1024,
+      &fixture.sources(),
+      &mut refused_out,
+    )
+    .unwrap();
+  let refused_text = String::from_utf8_lossy(&refused_out);
+  assert!(
+    refused_text.contains("210009") && !refused_text.contains("( success ( ) )"),
+    "expected 210009 refusal before success when revprops exceed meta_room: {refused_text}"
+  );
+  assert_eq!(refused.waiting(), Waiting::Command);
+}
+
+/// Round-25 `R24-W3` (`Connection::commit_with_meta_room` across CRAM-MD5 write authentication):
+/// Do send a `commit` item carrying `3 × 90 KiB` revprops (~277 KiB) anonymously, invoke
+/// `commit_with_meta_room` with `room = 139 KiB` and `meta_room = 1 MiB`, then complete CRAM-MD5
+/// authentication. Expect: `Interrupted::Commit` preserves `meta_room = 1 MiB` across resume and
+/// enters `Waiting::Edit`.
+#[test]
+fn round25_r24_w3_connection_commit_with_meta_room_preserves_bound_across_cram_md5_auth() {
+  let fixture = fixture();
+  let cmd = commit_cmd_with_three_90k_revprops();
+
+  let mut authed = established();
+  let (_, turn) = send(&fixture, &mut authed, &cmd);
+  assert!(turn.unwrap().starts_with("CommitAsked"));
+  let mut auth_out = Vec::new();
+  authed
+    .commit_with_meta_room(
+      tight_commit_start(),
+      1 << 20,
+      &fixture.sources(),
+      &mut auth_out,
+    )
+    .unwrap();
+  assert_eq!(String::from_utf8_lossy(&auth_out), cram_md5_request());
+  assert_eq!(authed.waiting(), Waiting::Handshake);
+  let (_, verdict) = cram_md5(&mut authed, b"alice", ALICE_SECRET);
+  assert_eq!(
+    verdict,
+    Verdict::Established(Principal::User(b"alice".to_vec()))
+  );
+  let (resumed_out, resumed_turn) = send(&fixture, &mut authed, b"");
+  assert_eq!(
+    (resumed_out.as_str(), resumed_turn),
+    ("( success ( ) ) ", Ok(format!("{:?}", Turn::Wrote)))
+  );
+  assert_eq!(authed.waiting(), Waiting::Edit);
+}
