@@ -35,8 +35,8 @@ use super::shallow::Cut;
 use super::sparse::Verdict;
 use super::{Counters, Filter, Graph, Held, Patterns, Peak, Refusal, Request, Run, charge};
 use crate::object_name::{Kind, ObjectId};
-use crate::positions::{Positions, Sieve};
-use crate::{Admission, Hold};
+use crate::positions::{KeepStep, NextStep, Positions, Sieve, SieveReserve};
+use crate::{Admission, Hold, PastAdmission};
 
 /// Format: the byte between a path's segments.
 const SLASH: u8 = b'/';
@@ -145,8 +145,10 @@ pub(super) struct Selecting<N, G> {
   gathered_charged: u64,
   /// `gathered` being filtered a window at a time ([`Stage::FilterReached`]), and what the filter kept of it.
   sieve: Sieve,
-  /// Bytes of what `sieve` kept charged to the admission so far.
+  /// Bytes of what `sieve` kept charged permanently to the admission so far.
   kept_charged: u64,
+  /// Temporary admission hold covering overlap while `sieve` converts between representations.
+  sieve_temp: Option<Hold>,
 }
 
 /// Where a selection is (the stages of [`Selecting`]).
@@ -166,7 +168,12 @@ enum Stage {
   FilterReached {
     /// The next position in the sieve to examine.
     next: u64,
+    /// Exclusive end of the active `Kind::Blob` run under a size-reading filter, reused across
+    /// successive blobs in the same run so `kind_run` is not repeated per blob.
+    blob_run: Option<u64>,
   },
+  /// Finishing bounded post-filter settlement conversion before handing off to [`Stage::WantsReached`].
+  SettleReached,
   /// Ensuring wanted tags, trees and blobs themselves are included regardless of the filter.
   WantsReached {
     /// The next entry in `reached_targets`.
@@ -365,6 +372,84 @@ fn size_for<S: Graph>(filter: Option<&Filter>, graph: &S, node: S::Node, kind: K
   }
 }
 
+/// Admission bridge for [`Sieve`]: charges permanent capacity growth and holds temporary
+/// conversion overlap before any backing `Vec` allocates or reallocates.
+struct FilterReserve<'a> {
+  admission: &'a mut Admission,
+  kept_charged: &'a mut u64,
+  temp: &'a mut Option<Hold>,
+}
+
+impl<'a> FilterReserve<'a> {
+  /// Constructs a reservation adapter over `admission`, `kept_charged`, and `temp`.
+  fn new(
+    admission: &'a mut Admission,
+    kept_charged: &'a mut u64,
+    temp: &'a mut Option<Hold>,
+  ) -> FilterReserve<'a> {
+    FilterReserve {
+      admission,
+      kept_charged,
+      temp,
+    }
+  }
+}
+
+impl SieveReserve for FilterReserve<'_> {
+  type Error = Refusal;
+
+  fn reserve_kept(&mut self, capacity_bytes: u64) -> Result<(), Refusal> {
+    if capacity_bytes <= *self.kept_charged {
+      return Ok(());
+    }
+    let delta = capacity_bytes.saturating_sub(*self.kept_charged);
+    self
+      .admission
+      .charge(delta)
+      .map_err(Refusal::PastAdmission)?;
+    *self.kept_charged = capacity_bytes;
+    Ok(())
+  }
+
+  fn begin_convert(&mut self, old_bytes: u64, new_bytes: u64) -> Result<(), Refusal> {
+    let perm_delta = new_bytes.saturating_sub(*self.kept_charged);
+    let after_perm = (*self.kept_charged).saturating_add(perm_delta);
+    let temp_overlap = old_bytes
+      .saturating_add(new_bytes)
+      .saturating_sub(after_perm);
+    let total = perm_delta.saturating_add(temp_overlap);
+    let left = self.admission.left();
+    if left < total {
+      return Err(Refusal::PastAdmission(PastAdmission { asked: total, left }));
+    }
+    let hold = if temp_overlap > 0 {
+      Some(
+        self
+          .admission
+          .hold(temp_overlap)
+          .map_err(Refusal::PastAdmission)?,
+      )
+    } else {
+      None
+    };
+    if let Err(past) = self.admission.charge(perm_delta) {
+      if let Some(held) = hold {
+        self.admission.release(held);
+      }
+      return Err(Refusal::PastAdmission(past));
+    }
+    *self.kept_charged = after_perm;
+    *self.temp = hold;
+    Ok(())
+  }
+
+  fn finish_convert(&mut self) {
+    if let Some(hold) = self.temp.take() {
+      self.admission.release(hold);
+    }
+  }
+}
+
 impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
   /// Begins the selection of what `request` asks over `sides`: when there are no common haves, shallow cuts or
   /// depth-dependent filters, checks one want per unit ([`Stage::CheckReached`]) whether every unrun want has a
@@ -408,6 +493,7 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
       gathered_charged: 0,
       sieve: Sieve::default(),
       kept_charged: 0,
+      sieve_temp: None,
       chosen: Sets {
         objects: Held::default(),
         opened: if depth_decides {
@@ -471,7 +557,9 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     }
     match self.stage {
       Stage::CheckReached { .. } | Stage::Tips { .. } => UnitKind::Tips,
-      Stage::Reached { .. } | Stage::FilterReached { .. } => UnitKind::Choose,
+      Stage::Reached { .. } | Stage::FilterReached { .. } | Stage::SettleReached => {
+        UnitKind::Choose
+      }
       Stage::WantsReached { .. } => UnitKind::Wants,
       Stage::Commits => UnitKind::Commits,
       Stage::Edges { .. } => UnitKind::Edges,
@@ -522,9 +610,10 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     match self.stage {
       Stage::CheckReached { at } => self.step_check_reached(graph, at, admission)?,
       Stage::Reached { at } => self.step_reached(graph, at, admission, counters)?,
-      Stage::FilterReached { next } => {
-        self.step_filter_reached(graph, next, admission, counters)?;
+      Stage::FilterReached { next, blob_run } => {
+        self.step_filter_reached(graph, next, blob_run, admission, counters)?;
       }
+      Stage::SettleReached => self.step_settle_reached(admission)?,
       Stage::WantsReached { at } => self.step_wants_reached(graph, at, admission)?,
       Stage::Tips { at } => self.paint_tip(graph, at, admission)?,
       Stage::Commits => {
@@ -660,7 +749,10 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
         };
       } else {
         self.sieve = Sieve::of(core::mem::take(&mut self.gathered));
-        self.stage = Stage::FilterReached { next: 0 };
+        self.stage = Stage::FilterReached {
+          next: 0,
+          blob_run: None,
+        };
       }
       return Ok(());
     };
@@ -682,63 +774,166 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     Ok(())
   }
 
-  /// One unit of [`Stage::FilterReached`]: the gathered set's next position and the window of its run of one type
-  /// ([`Graph::kind_run`]), kept whole or left out whole by the run's type, a container at most (A-639); a blob alone
-  /// where the filter reads blobs' sizes. Once none is left, what was kept is the objects chosen.
+  /// One unit of [`Stage::FilterReached`]: advances a bounded gap search, in-flight conversion, or
+  /// one type-run window (a container at most, A-639), reserving backing capacity before allocation
+  /// and reusing the active blob run end across successive size-checked blobs.
   fn step_filter_reached<S: Graph<Node = N, Green = G>>(
     &mut self,
     graph: &S,
     next: u64,
+    blob_run: Option<u64>,
     admission: &mut Admission,
     counters: &mut Counters,
   ) -> Result<(), Refusal> {
-    let Some(position) = self.sieve.next_from(next) else {
-      let kept = core::mem::take(&mut self.sieve).finish();
-      self.chosen.objects = Held::from_charged(kept, self.kept_charged, admission)?;
-      self.stage = Stage::WantsReached { at: 0 };
+    if self.sieve.is_converting() {
+      let mut reserve = FilterReserve::new(admission, &mut self.kept_charged, &mut self.sieve_temp);
+      if let Err(refusal) = self.sieve.keep_step(next, next, &mut reserve) {
+        self.drop_sieve(admission);
+        return Err(refusal);
+      }
       return Ok(());
-    };
-    let end = match N::try_from(position) {
-      Ok(node) => self.filter_window(graph, node, position, counters),
-      Err(_) => position.saturating_add(1),
-    };
-    let bytes = self.sieve.kept_bytes();
-    if bytes > self.kept_charged {
-      admission
-        .charge(bytes.saturating_sub(self.kept_charged))
-        .map_err(Refusal::PastAdmission)?;
-      self.kept_charged = bytes;
     }
-    self.stage = Stage::FilterReached { next: end };
+    match self.sieve.next_step(next) {
+      NextStep::End => self.begin_settle_or_finish(admission),
+      NextStep::Gap(resume) => {
+        let kept_run = blob_run.filter(|&end| resume < end);
+        self.stage = Stage::FilterReached {
+          next: resume,
+          blob_run: kept_run,
+        };
+        Ok(())
+      }
+      NextStep::Found(position) => {
+        let result = match N::try_from(position) {
+          Ok(node) => self.filter_window(graph, node, position, blob_run, admission, counters),
+          Err(_) => Ok((position.saturating_add(1), None)),
+        };
+        match result {
+          Ok((end, next_run)) => {
+            self.stage = Stage::FilterReached {
+              next: end,
+              blob_run: next_run,
+            };
+            Ok(())
+          }
+          Err(refusal) => {
+            self.drop_sieve(admission);
+            Err(refusal)
+          }
+        }
+      }
+    }
+  }
+
+  /// Begins bounded post-filter settlement when the kept form is not yet cheapest, or hands off in
+  /// O(1) immediately when it already is.
+  fn begin_settle_or_finish(&mut self, admission: &mut Admission) -> Result<(), Refusal> {
+    if !self.sieve.needs_settle() {
+      return self.finish_sieve(admission);
+    }
+    let mut reserve = FilterReserve::new(admission, &mut self.kept_charged, &mut self.sieve_temp);
+    match self.sieve.settle_step(&mut reserve) {
+      Ok(_) => {
+        self.stage = Stage::SettleReached;
+        Ok(())
+      }
+      Err(Refusal::PastAdmission(_)) if !self.sieve.is_converting() => {
+        // Keep the already-charged valid representation rather than failing on a shrinking copy.
+        self.finish_sieve(admission)
+      }
+      Err(refusal) => {
+        self.drop_sieve(admission);
+        Err(refusal)
+      }
+    }
+  }
+
+  /// One unit of [`Stage::SettleReached`]: advances an active post-filter conversion by at most
+  /// one container, then hands off the settled set in O(1) on the next unit.
+  fn step_settle_reached(&mut self, admission: &mut Admission) -> Result<(), Refusal> {
+    if self.sieve.is_converting() {
+      let mut reserve = FilterReserve::new(admission, &mut self.kept_charged, &mut self.sieve_temp);
+      self.sieve.settle_step(&mut reserve)?;
+      return Ok(());
+    }
+    self.finish_sieve(admission)
+  }
+
+  /// Consumes `self.sieve` in O(1) and moves its kept set (and stats) into `self.chosen.objects`.
+  fn finish_sieve(&mut self, admission: &mut Admission) -> Result<(), Refusal> {
+    let (kept, stats) = core::mem::take(&mut self.sieve).finish();
+    self.chosen.objects = Held::from_charged(kept, stats, self.kept_charged, admission)?;
+    self.stage = Stage::WantsReached { at: 0 };
     Ok(())
   }
 
-  /// Filters the window of the sieve from `node`, at `position`, to the end of its run of one type: kept or left out
-  /// whole by the type where the filter decides by type alone, as it decides each object of it (a size is read for a
-  /// blob alone, under a filter that reads sizes, [`size_for`]); the blob alone otherwise. Where the window ends.
+  /// Drops temporary sieve buffers on refusal and releases any temporary conversion hold.
+  fn drop_sieve(&mut self, admission: &mut Admission) {
+    self.sieve = Sieve::default();
+    if let Some(hold) = self.sieve_temp.take() {
+      admission.release(hold);
+    }
+  }
+
+  /// Filters the window of the sieve from `node`, at `position`, to the end of its run of one type:
+  /// kept or left out whole by the type where the filter decides by type alone; a blob alone where
+  /// the filter reads sizes, reusing `blob_run` across blobs in the same run.
   fn filter_window<S: Graph<Node = N, Green = G>>(
     &mut self,
     graph: &S,
     node: N,
     position: u64,
+    blob_run: Option<u64>,
+    admission: &mut Admission,
     counters: &mut Counters,
-  ) -> u64 {
+  ) -> Result<(u64, Option<u64>), Refusal> {
     let after = position.saturating_add(1);
-    let (run_end, kind) = graph.kind_run(node);
     let filter = self.asked.filter.as_ref();
-    if kind == Kind::Blob && filter.is_some_and(Filter::reads_size) {
-      let size = size_for(filter, graph, node, kind);
-      if filter.is_none_or(|filter| filter.admits(kind, size, 0)) {
-        self.sieve.keep(position, after);
-      }
-      return after;
+    let reads_size = filter.is_some_and(Filter::reads_size);
+    let (run_end, kind) = match blob_run {
+      Some(end) if reads_size && position < end => (end, Kind::Blob),
+      _ => graph.kind_run(node),
+    };
+    if kind == Kind::Blob && reads_size {
+      return self.filter_sized_blob(graph, node, position, run_end, admission);
     }
     let to = run_end.max(after);
-    if filter.is_none_or(|filter| filter.admits(kind, 0, 0)) {
-      counters.blobless_set_intersections = counters.blobless_set_intersections.saturating_add(1);
-      return self.sieve.keep(position, to);
+    if !filter.is_none_or(|filter| filter.admits(kind, 0, 0)) {
+      return Ok((to, None));
     }
-    to
+    let mut reserve = FilterReserve::new(admission, &mut self.kept_charged, &mut self.sieve_temp);
+    match self.sieve.keep_step(position, to, &mut reserve)? {
+      KeepStep::More => Ok((position, None)),
+      KeepStep::Done(end) => {
+        counters.blobless_set_intersections = counters.blobless_set_intersections.saturating_add(1);
+        Ok((end, None))
+      }
+    }
+  }
+
+  /// Evaluates a single size-filtered blob inside `[position, run_end)`, retaining `run_end` for
+  /// subsequent blobs in the same run.
+  fn filter_sized_blob<S: Graph<Node = N, Green = G>>(
+    &mut self,
+    graph: &S,
+    node: N,
+    position: u64,
+    run_end: u64,
+    admission: &mut Admission,
+  ) -> Result<(u64, Option<u64>), Refusal> {
+    let after = position.saturating_add(1);
+    let filter = self.asked.filter.as_ref();
+    let kind = Kind::Blob;
+    let size = size_for(filter, graph, node, kind);
+    let next_run = (after < run_end).then_some(run_end);
+    if !filter.is_none_or(|filter| filter.admits(kind, size, 0)) {
+      return Ok((after, next_run));
+    }
+    let mut reserve = FilterReserve::new(admission, &mut self.kept_charged, &mut self.sieve_temp);
+    match self.sieve.keep_step(position, after, &mut reserve)? {
+      KeepStep::More => Ok((position, Some(run_end))),
+      KeepStep::Done(_) => Ok((after, next_run)),
+    }
   }
 
   /// One unit of [`Stage::WantsReached`]: ensures each wanted tag chain, tree or blob is sent

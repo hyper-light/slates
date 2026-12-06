@@ -181,6 +181,27 @@ impl Positions {
     set
   }
 
+  /// A bit table already trimmed and verified cheapest (from [`Sieve::finish`] or an unmodified
+  /// settled holder): skips [`Self::settle`] so closing a filter or answer never scans all bitmap
+  /// words in one unit.
+  pub(crate) fn from_settled_bits(start: u64, words: Vec<u64>) -> Positions {
+    Positions {
+      form: Form::Bits {
+        start: start.saturating_sub(start % WORD_BITS),
+        words,
+      },
+    }
+  }
+
+  /// Unwraps a bit-table set without copying so a mutable holder can adopt its words directly;
+  /// returns `Err(self)` for runs or a sorted list.
+  pub(crate) fn into_bits(self) -> Result<(u64, Vec<u64>), Positions> {
+    match self.form {
+      Form::Bits { start, words } => Ok((start, words)),
+      form => Err(Positions { form }),
+    }
+  }
+
   /// The bytes the set costs in its form.
   pub fn bytes(&self) -> u64 {
     match &self.form {
@@ -295,13 +316,11 @@ impl Positions {
   }
 
   /// The set's first position and the position past its last; none when empty.
-  fn bounds(&self) -> Option<(u64, u64)> {
+  pub(crate) fn bounds(&self) -> Option<(u64, u64)> {
     match &self.form {
       Form::Runs(runs) => Some((runs.first()?.0, runs.last()?.1)),
       Form::List(list) => Some((*list.first()?, list.last()?.saturating_add(1))),
-      Form::Bits { .. } => self
-        .stats()
-        .map(|(_, _, first, last)| (first, last.saturating_add(1))),
+      Form::Bits { start, words } => bits_bounds(*start, words),
     }
   }
 
@@ -767,6 +786,10 @@ impl Positions {
 /// table (8 KiB) or 2^15 runs at most, whatever the set's size (CLAUDE.md §3: a unit's work is bounded, never the set's).
 pub(crate) const WINDOW_POSITIONS: u64 = 1 << 16;
 
+/// Derived: bit-table words in one Roaring container (`WINDOW_POSITIONS / WORD_BITS` = 1,024 words, 8 KiB); bounds
+/// every gap search and incremental representation conversion unit in [`Sieve`].
+const WINDOW_WORDS: usize = 1 << 10;
+
 /// The position past the container `position` lies in ([`WINDOW_POSITIONS`]).
 fn container_end(position: u64) -> u64 {
   position
@@ -774,124 +797,1087 @@ fn container_end(position: u64) -> u64 {
     .saturating_add(WINDOW_POSITIONS)
 }
 
-/// A set's positions kept a window at a time (A-639: a per-object filter decides a run of one type whole, and a landing
-/// gives each type's objects one run): the set, owned, and what is kept of it so far, both in the set's own form, so a
-/// window is read and kept a run, a listed position or a word at a time as the set keeps them. A window spans one
-/// container at most ([`WINDOW_POSITIONS`]) and begins past every window kept before; [`Sieve::finish`] gives what was
-/// kept, settled in its cheapest form, as every made set is.
-#[derive(Debug, Default)]
-pub(crate) struct Sieve {
-  form: Sieving,
+/// Exact settlement measurements maintained incrementally across ascending [`Sieve`] keeps and
+/// updated in O(1) for single-bit inserts into a settled bitmap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptStats {
+  /// Contiguous runs `[start, end)` held.
+  runs: u64,
+  /// Distinct positions held.
+  count: u64,
+  /// Lowest position held (meaningful when `count > 0`).
+  first: u64,
+  /// Highest position held (meaningful when `count > 0`).
+  last: u64,
 }
 
-/// A [`Sieve`]'s set and what is kept of it: one form for both, so the two can never disagree.
-#[derive(Debug)]
-enum Sieving {
-  /// Runs `[start, end)` of each.
-  Runs {
-    /// The set's runs.
-    source: Vec<(u64, u64)>,
-    /// The runs kept.
-    kept: Vec<(u64, u64)>,
-  },
-  /// Positions of each, ascending.
-  List {
-    /// The set's positions.
-    source: Vec<u64>,
-    /// The positions kept.
-    kept: Vec<u64>,
-  },
-  /// Bit tables from one `start`, a word's first position, so a word of one is the same word of the other.
-  Bits {
-    /// The position of both tables' first word's lowest bit.
-    start: u64,
-    /// The set's words.
-    source: Vec<u64>,
-    /// The words kept, as far as the last window kept reaches.
-    kept: Vec<u64>,
-  },
+/// Which representation minimizes bytes for a kept set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeptKind {
+  Runs,
+  List,
+  Bits,
 }
 
-impl Default for Sieving {
-  fn default() -> Sieving {
-    Sieving::Runs {
-      source: Vec::new(),
-      kept: Vec::new(),
+impl KeptStats {
+  /// Words spanning `first..=last`, or `0` when empty.
+  fn span_words(self) -> u64 {
+    if self.count == 0 {
+      return 0;
+    }
+    (self.last / WORD_BITS)
+      .saturating_sub(self.first / WORD_BITS)
+      .saturating_add(1)
+  }
+
+  /// Cheapest representation for these stats (prefers runs on tie with list/bits, and bits on
+  /// tie with list so single-word sets never churn on adjacent inserts).
+  fn cheapest(self) -> KeptKind {
+    let runs_cost = RUN_BYTES.saturating_mul(self.runs);
+    let list_cost = WORD_BYTES.saturating_mul(self.count);
+    let bits_cost = WORD_BYTES.saturating_mul(self.span_words());
+    if runs_cost <= list_cost && runs_cost <= bits_cost {
+      KeptKind::Runs
+    } else if bits_cost <= list_cost {
+      KeptKind::Bits
+    } else {
+      KeptKind::List
     }
   }
+
+  /// Whether a bit table remains at least as cheap as runs and list.
+  pub(crate) fn cheapest_is_bits(self) -> bool {
+    self.count > 0 && self.cheapest() == KeptKind::Bits
+  }
+
+  /// Combines `self` with a strictly higher non-empty ascending window `added`.
+  fn merged(self, added: KeptStats) -> KeptStats {
+    if self.count == 0 {
+      return added;
+    }
+    let joins = added.first == self.last.saturating_add(1);
+    KeptStats {
+      runs: self
+        .runs
+        .saturating_add(added.runs)
+        .saturating_sub(u64::from(joins)),
+      count: self.count.saturating_add(added.count),
+      first: self.first,
+      last: added.last,
+    }
+  }
+
+  /// Updates stats in O(1) after inserting a new `position` whose neighbor bits are `left` and
+  /// `right`.
+  pub(crate) fn record_insert_bit(&mut self, position: u64, left: bool, right: bool) {
+    if self.count == 0 {
+      *self = KeptStats {
+        runs: 1,
+        count: 1,
+        first: position,
+        last: position,
+      };
+      return;
+    }
+    self.count = self.count.saturating_add(1);
+    self.first = self.first.min(position);
+    self.last = self.last.max(position);
+    self.runs = match (left, right) {
+      (true, true) => self.runs.saturating_sub(1),
+      (false, false) => self.runs.saturating_add(1),
+      _ => self.runs,
+    };
+  }
+}
+
+/// Admission hook for [`Sieve`]: reserves exact backing `Vec` capacity before every allocation or
+/// growth, and holds temporary conversion overlap until the old buffer drops.
+pub(crate) trait SieveReserve {
+  /// Refusal type returned when admission denies room.
+  type Error;
+
+  /// Reserves permanent capacity so the kept buffer can hold `capacity_bytes`.
+  fn reserve_kept(&mut self, capacity_bytes: u64) -> Result<(), Self::Error>;
+
+  /// Reserves temporary overlap while a conversion holds `old_bytes` alongside `new_bytes`.
+  fn begin_convert(&mut self, old_bytes: u64, new_bytes: u64) -> Result<(), Self::Error>;
+
+  /// Releases the temporary overlap held since [`Self::begin_convert`] once the old buffer drops.
+  fn finish_convert(&mut self);
+}
+
+/// Outcome of one bounded step searching for the next source position at or after `from`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextStep {
+  /// Found the least source position at or after `from`.
+  Found(u64),
+  /// Scanned one container of empty words without finding a bit; resume at the given position.
+  Gap(u64),
+  /// No source position exists at or after `from`.
+  End,
+}
+
+/// Outcome of one bounded step keeping a window in [`Sieve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeepStep {
+  /// Spent one bounded turn advancing a representation conversion; call again with the same window.
+  More,
+  /// Kept the window up to the returned exclusive end position.
+  Done(u64),
+}
+
+/// Backing storage for the positions kept by a [`Sieve`], independent of the source's form.
+#[derive(Debug, Default)]
+enum KeptForm {
+  #[default]
+  Empty,
+  Runs(Vec<(u64, u64)>),
+  List(Vec<u64>),
+  Bits {
+    /// First kept word's lowest position (anchored at the first kept word, never the source's).
+    start: u64,
+    /// Words from `start` through the word holding `stats.last`.
+    words: Vec<u64>,
+  },
+}
+
+impl KeptForm {
+  /// Exact heap bytes currently retained by the backing `Vec`.
+  fn capacity_bytes(&self) -> u64 {
+    match self {
+      KeptForm::Empty => 0,
+      KeptForm::Runs(runs) => RUN_BYTES.saturating_mul(crate::to_u64(runs.capacity())),
+      KeptForm::List(list) => WORD_BYTES.saturating_mul(crate::to_u64(list.capacity())),
+      KeptForm::Bits { words, .. } => WORD_BYTES.saturating_mul(crate::to_u64(words.capacity())),
+    }
+  }
+
+  /// Kind of a populated form; `None` when empty.
+  fn kind(&self) -> Option<KeptKind> {
+    match self {
+      KeptForm::Empty => None,
+      KeptForm::Runs(_) => Some(KeptKind::Runs),
+      KeptForm::List(_) => Some(KeptKind::List),
+      KeptForm::Bits { .. } => Some(KeptKind::Bits),
+    }
+  }
+}
+
+/// Incremental bounded conversion between two [`KeptForm`]s, advancing at most [`WINDOW_WORDS`]
+/// words or entries per turn so no single turn scans an unbounded buffer.
+#[derive(Debug)]
+struct Converting {
+  /// Previous representation being drained.
+  from: KeptForm,
+  /// Cursor in `from` (word index, run index, or list index).
+  at: usize,
+  /// Open run start for `Bits -> Runs`, or next position inside `runs[at]` for `Runs -> List`/`Bits`.
+  cursor: Option<u64>,
+  /// Final word count for `-> Bits` targets so zero-extension stays bounded per turn.
+  target_words: usize,
+  /// Pre-sized destination representation being filled.
+  into: KeptForm,
+}
+
+impl Converting {
+  /// Exact heap bytes retained by both buffers while the conversion is active.
+  #[cfg(test)]
+  fn capacity_bytes(&self) -> u64 {
+    self
+      .from
+      .capacity_bytes()
+      .saturating_add(self.into.capacity_bytes())
+  }
+
+  /// Advances the conversion by at most [`WINDOW_WORDS`] units; returns `true` once complete.
+  fn step(&mut self) -> bool {
+    match (&self.from, &mut self.into) {
+      (KeptForm::Bits { start, words }, KeptForm::Runs(dst)) => {
+        convert_bits_to_runs(*start, words, &mut self.at, &mut self.cursor, dst)
+      }
+      (KeptForm::Bits { start, words }, KeptForm::List(dst)) => {
+        convert_bits_to_list(*start, words, &mut self.at, dst)
+      }
+      (KeptForm::Runs(src), KeptForm::Bits { start, words }) => convert_runs_to_bits(
+        src,
+        &mut self.at,
+        &mut self.cursor,
+        self.target_words,
+        *start,
+        words,
+      ),
+      (KeptForm::Runs(src), KeptForm::List(dst)) => {
+        convert_runs_to_list(src, &mut self.at, &mut self.cursor, dst)
+      }
+      (KeptForm::List(src), KeptForm::Runs(dst)) => convert_list_to_runs(src, &mut self.at, dst),
+      (KeptForm::List(src), KeptForm::Bits { start, words }) => {
+        convert_list_to_bits(src, &mut self.at, self.target_words, *start, words)
+      }
+      _ => true,
+    }
+  }
+}
+
+/// Summary of the source positions falling inside one `[from, end)` container window.
+#[derive(Clone, Copy)]
+struct WindowSummary {
+  /// Exact stats of the positions inside `[from, end)`.
+  stats: KeptStats,
+  /// Index slice bounds in `source` (first run index for `Runs`, `low..high` for `List`, or
+  /// non-zero word range `first_nz..=last_nz` for `Bits`).
+  lo: usize,
+  hi: usize,
+}
+
+/// A set's positions kept a window at a time (A-639: a per-object filter decides a run of one type whole, and a landing
+/// gives each type's objects one run): the set is owned in its original form while what is kept adapts dynamically to
+/// output growth, anchored at the first kept word, reserving exact backing capacity before every allocation, and
+/// tracking exact settlement statistics incrementally so closing never scans the whole table.
+#[derive(Debug, Default)]
+pub(crate) struct Sieve {
+  /// Input set being sieved, never mutated.
+  source: Form,
+  /// Upper bound on the highest word index in `source` (O(1) at construction), clamping bitmap growth.
+  source_max_word: Option<u64>,
+  /// Upper bound on list length when `source` is a list.
+  source_max_list: Option<usize>,
+  /// Kept positions in their dynamically chosen form.
+  kept: KeptForm,
+  /// Exact incremental stats for `kept` (preserved across any in-progress conversion).
+  stats: KeptStats,
+  /// Active bounded conversion, if one is in flight.
+  converting: Option<Converting>,
 }
 
 impl Sieve {
   /// The sieve of `source`, nothing kept yet.
   pub(crate) fn of(source: Positions) -> Sieve {
-    let form = match source.form {
-      Form::Runs(source) => Sieving::Runs {
-        source,
-        kept: Vec::new(),
-      },
-      Form::List(source) => Sieving::List {
-        source,
-        kept: Vec::new(),
-      },
-      Form::Bits { start, words } => Sieving::Bits {
-        start,
-        source: words,
-        kept: Vec::new(),
-      },
+    let (source_max_word, source_max_list) = match &source.form {
+      Form::Runs(runs) => (
+        runs
+          .last()
+          .map(|&(_, end)| end.saturating_sub(1) / WORD_BITS),
+        None,
+      ),
+      Form::List(list) => (list.last().map(|&last| last / WORD_BITS), Some(list.len())),
+      Form::Bits { start, words } => (
+        (!words.is_empty()).then(|| {
+          (*start / WORD_BITS).saturating_add(crate::to_u64(words.len()).saturating_sub(1))
+        }),
+        None,
+      ),
     };
-    Sieve { form }
-  }
-
-  /// The least position of the set at `from` or after it.
-  pub(crate) fn next_from(&self, from: u64) -> Option<u64> {
-    match &self.form {
-      Sieving::Runs { source, .. } => runs_next_from(source, from),
-      Sieving::List { source, .. } => list_next_from(source, from),
-      Sieving::Bits { start, source, .. } => bit_from(*start, source, from),
+    Sieve {
+      source: source.form,
+      source_max_word,
+      source_max_list,
+      kept: KeptForm::Empty,
+      stats: KeptStats::default(),
+      converting: None,
     }
   }
 
-  /// Keeps the set's positions from `from` up to `to`, or up to the end of `from`'s container where that comes first;
-  /// `from` is past every position kept before. The position the window ends at, where the next one begins.
-  pub(crate) fn keep(&mut self, from: u64, to: u64) -> u64 {
+  /// Searches up to one container ([`WINDOW_WORDS`] bitmap words) for the least source position at
+  /// or after `from`, returning [`NextStep::Gap`] so callers carry a cursor across turns.
+  pub(crate) fn next_step(&self, from: u64) -> NextStep {
+    match &self.source {
+      Form::Runs(runs) => runs_next_from(runs, from).map_or(NextStep::End, NextStep::Found),
+      Form::List(list) => list_next_from(list, from).map_or(NextStep::End, NextStep::Found),
+      Form::Bits { start, words } => bit_from_bounded(*start, words, from),
+    }
+  }
+
+  /// Whether a bounded representation conversion is currently in flight.
+  pub(crate) fn is_converting(&self) -> bool {
+    self.converting.is_some()
+  }
+
+  /// Whether closing the sieve requires a bounded settlement conversion before [`Self::finish`].
+  pub(crate) fn needs_settle(&self) -> bool {
+    self.converting.is_some()
+      || self
+        .kept
+        .kind()
+        .is_some_and(|kind| kind != self.stats.cheapest())
+  }
+
+  /// Keeps the set's positions from `from` up to `to`, or up to the end of `from`'s container
+  /// where that comes first (`from` is past every position kept before), reserving exact capacity
+  /// through `reserve` before allocating.
+  pub(crate) fn keep_step<R: SieveReserve>(
+    &mut self,
+    from: u64,
+    to: u64,
+    reserve: &mut R,
+  ) -> Result<KeepStep, R::Error> {
+    if self.converting.is_some() {
+      self.advance_converting(reserve);
+      return Ok(KeepStep::More);
+    }
     let end = to.min(container_end(from));
-    match &mut self.form {
-      Sieving::Runs { source, kept } => keep_runs(source, kept, (from, end)),
-      Sieving::List { source, kept } => {
-        let low = source.partition_point(|held| *held < from);
-        let high = source.partition_point(|held| *held < end);
-        kept.extend_from_slice(source.get(low..high).unwrap_or_default());
-      }
-      Sieving::Bits {
-        start,
-        source,
-        kept,
-      } => keep_words(*start, source, kept, (from, end)),
-    }
-    end
-  }
-
-  /// The bytes what is kept costs so far.
-  pub(crate) fn kept_bytes(&self) -> u64 {
-    match &self.form {
-      Sieving::Runs { kept, .. } => RUN_BYTES.saturating_mul(crate::to_u64(kept.len())),
-      Sieving::List { kept, .. } | Sieving::Bits { kept, .. } => {
-        WORD_BYTES.saturating_mul(crate::to_u64(kept.len()))
-      }
-    }
-  }
-
-  /// What was kept, the set given up, settled in its cheapest form.
-  pub(crate) fn finish(self) -> Positions {
-    let form = match self.form {
-      Sieving::Runs { kept, .. } => Form::Runs(kept),
-      Sieving::List { kept, .. } => Form::List(kept),
-      Sieving::Bits { start, kept, .. } => Form::Bits { start, words: kept },
+    let Some(summary) = summarize_window(&self.source, (from, end)) else {
+      return Ok(KeepStep::Done(end));
     };
-    let mut set = Positions { form };
-    set.settle();
-    set
+    let proj = self.stats.merged(summary.stats);
+    if !self.prepare_form(proj, reserve)? {
+      return Ok(KeepStep::More);
+    }
+    write_window(&self.source, summary, (from, end), &mut self.kept);
+    self.stats = proj;
+    Ok(KeepStep::Done(end))
   }
+
+  /// Advances bounded post-filter settlement by at most one container; returns `Ok(true)` once
+  /// [`Self::finish`] can hand over the kept set in O(1) without scanning.
+  pub(crate) fn settle_step<R: SieveReserve>(&mut self, reserve: &mut R) -> Result<bool, R::Error> {
+    if self.converting.is_some() {
+      return Ok(self.advance_converting(reserve));
+    }
+    let Some(current) = self.kept.kind() else {
+      return Ok(true);
+    };
+    let target = self.stats.cheapest();
+    if current == target {
+      return Ok(true);
+    }
+    let target_cap = self.exact_len_for(target, self.stats);
+    self.begin_conversion(target, target_cap, self.stats, reserve)?;
+    Ok(self.advance_converting(reserve))
+  }
+
+  /// Exact retained heap bytes of the kept storage (including any active conversion buffer).
+  #[cfg(test)]
+  pub(crate) fn kept_bytes(&self) -> u64 {
+    self.kept.capacity_bytes().saturating_add(
+      self
+        .converting
+        .as_ref()
+        .map_or(0, Converting::capacity_bytes),
+    )
+  }
+
+  /// Consumes the sieve and returns what was kept in O(1) (zero word visits), paired with exact
+  /// [`KeptStats`] when the output is a trimmed cheapest bit table.
+  pub(crate) fn finish(self) -> (Positions, Option<KeptStats>) {
+    match self.kept {
+      KeptForm::Empty => (Positions::new(), None),
+      KeptForm::Runs(runs) => (
+        Positions {
+          form: Form::Runs(runs),
+        },
+        None,
+      ),
+      KeptForm::List(list) => (
+        Positions {
+          form: Form::List(list),
+        },
+        None,
+      ),
+      KeptForm::Bits { start, words } => {
+        let tracked = self.stats.cheapest_is_bits().then_some(self.stats);
+        (Positions::from_settled_bits(start, words), tracked)
+      }
+    }
+  }
+
+  /// Ensures `self.kept` has capacity in its chosen form for `proj`, returning `Ok(false)` when a
+  /// multi-turn conversion was started and needs another unit before writing the window.
+  fn prepare_form<R: SieveReserve>(
+    &mut self,
+    proj: KeptStats,
+    reserve: &mut R,
+  ) -> Result<bool, R::Error> {
+    if matches!(self.kept, KeptForm::Empty) {
+      let kind = proj.cheapest();
+      let cap = self.exact_len_for(kind, proj);
+      self.init_empty(kind, cap, proj.first, reserve)?;
+      return Ok(true);
+    }
+    let (cur_kind, cur_cap, needed) = self.current_capacity_need(proj);
+    if needed <= cur_cap {
+      return Ok(true);
+    }
+    let cur_next_cap = grow_cap(cur_cap, needed, self.max_cap_for(cur_kind, proj));
+    let cur_next_bytes = elem_bytes(cur_kind).saturating_mul(crate::to_u64(cur_next_cap));
+    if let Some((alt_kind, alt_cap)) = self.cheaper_alternative(cur_kind, cur_next_bytes, proj) {
+      return self.switch_for_growth(alt_kind, alt_cap, proj, reserve);
+    }
+    reserve.reserve_kept(cur_next_bytes)?;
+    grow_kept_in_place(&mut self.kept, cur_next_cap);
+    Ok(true)
+  }
+
+  /// Initializes an empty kept buffer into `kind` with exact capacity `cap`, reserving first.
+  fn init_empty<R: SieveReserve>(
+    &mut self,
+    kind: KeptKind,
+    cap: usize,
+    first: u64,
+    reserve: &mut R,
+  ) -> Result<(), R::Error> {
+    let bytes = elem_bytes(kind).saturating_mul(crate::to_u64(cap));
+    reserve.reserve_kept(bytes)?;
+    self.kept = allocate_kept(kind, cap, first);
+    Ok(())
+  }
+
+  /// Current form's kind, retained capacity, and required length for `proj`.
+  fn current_capacity_need(&self, proj: KeptStats) -> (KeptKind, usize, usize) {
+    match &self.kept {
+      KeptForm::Runs(runs) => (KeptKind::Runs, runs.capacity(), to_usize(proj.runs)),
+      KeptForm::List(list) => (KeptKind::List, list.capacity(), to_usize(proj.count)),
+      KeptForm::Bits { words, .. } => (
+        KeptKind::Bits,
+        words.capacity(),
+        to_usize(proj.span_words()),
+      ),
+      KeptForm::Empty => (KeptKind::Runs, 0, 0),
+    }
+  }
+
+  /// Strict capacity ceiling for `kind` given `proj.first` and `source`'s known bounds.
+  fn max_cap_for(&self, kind: KeptKind, proj: KeptStats) -> usize {
+    match kind {
+      KeptKind::Runs => usize::MAX,
+      KeptKind::List => self.source_max_list.unwrap_or(usize::MAX),
+      KeptKind::Bits => self.source_max_word.map_or(usize::MAX, |max_w| {
+        to_usize(
+          max_w
+            .saturating_sub(proj.first / WORD_BITS)
+            .saturating_add(1),
+        )
+      }),
+    }
+  }
+
+  /// Exact element or word count required for `kind` to represent `stats`.
+  fn exact_len_for(&self, kind: KeptKind, stats: KeptStats) -> usize {
+    match kind {
+      KeptKind::Runs => to_usize(stats.runs),
+      KeptKind::List => to_usize(stats.count),
+      KeptKind::Bits => to_usize(stats.span_words()),
+    }
+  }
+
+  /// Finds the strictly cheapest alternative form whose allocated capacity bytes beat
+  /// `cur_next_bytes`, ensuring geometric headroom so repeated growth never thrashes.
+  fn cheaper_alternative(
+    &self,
+    cur_kind: KeptKind,
+    cur_next_bytes: u64,
+    proj: KeptStats,
+  ) -> Option<(KeptKind, usize)> {
+    let mut best: Option<(KeptKind, usize, u64)> = None;
+    for kind in [KeptKind::Runs, KeptKind::List, KeptKind::Bits] {
+      if kind == cur_kind {
+        continue;
+      }
+      let existing = self.exact_len_for(kind, self.stats);
+      let needed = self.exact_len_for(kind, proj);
+      let cap = grow_cap(existing, needed, self.max_cap_for(kind, proj));
+      let bytes = elem_bytes(kind).saturating_mul(crate::to_u64(cap));
+      if bytes < cur_next_bytes && best.is_none_or(|(_, _, prev)| bytes < prev) {
+        best = Some((kind, cap, bytes));
+      }
+    }
+    best.map(|(kind, cap, _)| (kind, cap))
+  }
+
+  /// Switches from `self.kept` into `alt_kind` with capacity `alt_cap`, reusing a single-word
+  /// bitmap's `Vec<u64>` in place when converting to `List` and bounding larger conversions.
+  fn switch_for_growth<R: SieveReserve>(
+    &mut self,
+    alt_kind: KeptKind,
+    alt_cap: usize,
+    proj: KeptStats,
+    reserve: &mut R,
+  ) -> Result<bool, R::Error> {
+    if alt_kind == KeptKind::List
+      && let KeptForm::Bits { start, words } = &self.kept
+      && words.len() == 1
+    {
+      let start = *start;
+      return self.reuse_single_word_as_list(start, alt_cap, reserve);
+    }
+    self.begin_conversion(alt_kind, alt_cap, proj, reserve)?;
+    self.advance_converting(reserve);
+    Ok(false)
+  }
+
+  /// Reuses a 1-word bitmap buffer in place as a sorted list with zero temporary double allocation.
+  fn reuse_single_word_as_list<R: SieveReserve>(
+    &mut self,
+    start: u64,
+    alt_cap: usize,
+    reserve: &mut R,
+  ) -> Result<bool, R::Error> {
+    let KeptForm::Bits { words, .. } = &mut self.kept else {
+      return Ok(true);
+    };
+    let word = words.first().copied().unwrap_or(0);
+    if alt_cap > words.capacity() {
+      let bytes = WORD_BYTES.saturating_mul(crate::to_u64(alt_cap));
+      reserve.reserve_kept(bytes)?;
+      words.reserve_exact(alt_cap.saturating_sub(words.len()));
+    }
+    let mut list = core::mem::take(words);
+    list.clear();
+    push_word_bits(start, word, &mut list);
+    self.kept = KeptForm::List(list);
+    Ok(true)
+  }
+
+  /// Reserves conversion overlap and installs a [`Converting`] state without mutating `self.kept`
+  /// on refusal.
+  fn begin_conversion<R: SieveReserve>(
+    &mut self,
+    target: KeptKind,
+    target_cap: usize,
+    target_stats: KeptStats,
+    reserve: &mut R,
+  ) -> Result<(), R::Error> {
+    let old_bytes = self.kept.capacity_bytes();
+    let new_bytes = elem_bytes(target).saturating_mul(crate::to_u64(target_cap));
+    reserve.begin_convert(old_bytes, new_bytes)?;
+    let into = allocate_kept(target, target_cap, target_stats.first);
+    let from = core::mem::take(&mut self.kept);
+    self.converting = Some(Converting {
+      from,
+      at: 0,
+      cursor: None,
+      target_words: to_usize(self.stats.span_words()),
+      into,
+    });
+    Ok(())
+  }
+
+  /// Steps an active conversion once, installing the new buffer and releasing overlap if finished.
+  fn advance_converting<R: SieveReserve>(&mut self, reserve: &mut R) -> bool {
+    let Some(conv) = &mut self.converting else {
+      return true;
+    };
+    if !conv.step() {
+      return false;
+    }
+    if let Some(finished) = self.converting.take() {
+      let Converting { from, into, .. } = finished;
+      drop(from);
+      reserve.finish_convert();
+      self.kept = into;
+    }
+    true
+  }
+}
+
+/// Bytes per entry for `kind`.
+fn elem_bytes(kind: KeptKind) -> u64 {
+  match kind {
+    KeptKind::Runs => RUN_BYTES,
+    KeptKind::List | KeptKind::Bits => WORD_BYTES,
+  }
+}
+
+/// Saturating `u64 -> usize` conversion for buffer sizes.
+fn to_usize(value: u64) -> usize {
+  usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Geometric growth capacity for `needed`, clamped at `max_cap` once `current` is non-zero.
+fn grow_cap(current: usize, needed: usize, max_cap: usize) -> usize {
+  if needed <= current {
+    return current;
+  }
+  if current == 0 {
+    return needed;
+  }
+  let ceiling = max_cap.max(needed);
+  current.saturating_mul(2).max(needed).min(ceiling)
+}
+
+/// Allocates an empty [`KeptForm`] of `kind` with exact capacity `cap`, anchored at `first`'s word.
+fn allocate_kept(kind: KeptKind, cap: usize, first: u64) -> KeptForm {
+  match kind {
+    KeptKind::Runs => KeptForm::Runs(Vec::with_capacity(cap)),
+    KeptKind::List => KeptForm::List(Vec::with_capacity(cap)),
+    KeptKind::Bits => KeptForm::Bits {
+      start: first.saturating_sub(first % WORD_BITS),
+      words: Vec::with_capacity(cap),
+    },
+  }
+}
+
+/// Reserves exact capacity `target_cap` on `kept`'s backing `Vec` after admission approved it.
+fn grow_kept_in_place(kept: &mut KeptForm, target_cap: usize) {
+  match kept {
+    KeptForm::Runs(runs) => runs.reserve_exact(target_cap.saturating_sub(runs.len())),
+    KeptForm::List(list) => list.reserve_exact(target_cap.saturating_sub(list.len())),
+    KeptForm::Bits { words, .. } => words.reserve_exact(target_cap.saturating_sub(words.len())),
+    KeptForm::Empty => {}
+  }
+}
+
+/// Summarizes `source`'s positions inside `[from, to)` without allocating.
+fn summarize_window(source: &Form, (from, to): (u64, u64)) -> Option<WindowSummary> {
+  if to <= from {
+    return None;
+  }
+  match source {
+    Form::Runs(runs) => summarize_runs_window(runs, (from, to)),
+    Form::List(list) => summarize_list_window(list, (from, to)),
+    Form::Bits { start, words } => summarize_bits_window(*start, words, (from, to)),
+  }
+}
+
+/// Summarizes clipped runs of `source` inside `[from, to)`.
+fn summarize_runs_window(source: &[(u64, u64)], (from, to): (u64, u64)) -> Option<WindowSummary> {
+  let lo = source.partition_point(|run| run.1 <= from);
+  let mut stats = KeptStats::default();
+  let mut hi = lo;
+  for &(start, end) in source.get(lo..).unwrap_or_default() {
+    if start >= to {
+      break;
+    }
+    let (low, high) = (start.max(from), end.min(to));
+    if low < high {
+      let run_stats = KeptStats {
+        runs: 1,
+        count: high.saturating_sub(low),
+        first: low,
+        last: high.saturating_sub(1),
+      };
+      stats = stats.merged(run_stats);
+    }
+    hi = hi.saturating_add(1);
+  }
+  (stats.count > 0).then_some(WindowSummary { stats, lo, hi })
+}
+
+/// Summarizes listed positions of `source` inside `[from, to)`.
+fn summarize_list_window(source: &[u64], (from, to): (u64, u64)) -> Option<WindowSummary> {
+  let lo = source.partition_point(|held| *held < from);
+  let hi = source.partition_point(|held| *held < to);
+  let slice = source.get(lo..hi)?;
+  let (&first, &last) = (slice.first()?, slice.last()?);
+  let breaks = slice
+    .windows(2)
+    .filter(|pair| matches!(pair, [left, right] if right.saturating_sub(*left) > 1))
+    .count();
+  let stats = KeptStats {
+    runs: crate::to_u64(breaks).saturating_add(1),
+    count: crate::to_u64(slice.len()),
+    first,
+    last,
+  };
+  Some(WindowSummary { stats, lo, hi })
+}
+
+/// Masked word slice parameters for `[from, to)` within a bit table starting at `start`.
+fn bits_window_range(
+  start: u64,
+  len: usize,
+  (from, to): (u64, u64),
+) -> Option<(usize, usize, u64, u64)> {
+  let past = start.saturating_add(crate::to_u64(len).saturating_mul(WORD_BITS));
+  let (from, to) = (from.max(start), to.min(past));
+  if to <= from {
+    return None;
+  }
+  let (first, last) = (
+    from.saturating_sub(start),
+    to.saturating_sub(1).saturating_sub(start),
+  );
+  let (w_lo, w_hi) = (
+    usize::try_from(first / WORD_BITS).ok()?,
+    usize::try_from(last / WORD_BITS).ok()?,
+  );
+  Some((w_lo, w_hi, first % WORD_BITS, last % WORD_BITS))
+}
+
+/// Mask for word `at` inside `[w_lo, w_hi]` with low/high bit offsets `(low_bit, high_bit)`.
+fn window_word_mask(at: usize, w_lo: usize, w_hi: usize, low_bit: u64, high_bit: u64) -> u64 {
+  let low = if at == w_lo { low_bit } else { 0 };
+  let high = if at == w_hi {
+    high_bit
+  } else {
+    WORD_BITS.saturating_sub(1)
+  };
+  mask(low, high)
+}
+
+/// Summarizes masked bit-table words of `source` inside `[from, to)` (at most one container).
+fn summarize_bits_window(start: u64, source: &[u64], bounds: (u64, u64)) -> Option<WindowSummary> {
+  let (w_lo, w_hi, low_bit, high_bit) = bits_window_range(start, source.len(), bounds)?;
+  let slice = source.get(w_lo..=w_hi)?;
+  let mut stats = KeptStats::default();
+  let mut first_nz: Option<usize> = None;
+  let mut last_nz = w_lo;
+  for (off, &raw) in slice.iter().enumerate() {
+    let at = w_lo.saturating_add(off);
+    let masked = raw & window_word_mask(at, w_lo, w_hi, low_bit, high_bit);
+    if masked == 0 {
+      continue;
+    }
+    first_nz.get_or_insert(at);
+    last_nz = at;
+    let base = start.saturating_add(crate::to_u64(at).saturating_mul(WORD_BITS));
+    stats = stats.merged(word_stats(base, masked));
+  }
+  let lo = first_nz?;
+  Some(WindowSummary {
+    stats,
+    lo,
+    hi: last_nz,
+  })
+}
+
+/// Exact [`KeptStats`] for a single non-zero `word` whose bit 0 sits at `base`.
+fn word_stats(base: u64, word: u64) -> KeptStats {
+  let last_bit = u64::BITS
+    .saturating_sub(1)
+    .saturating_sub(word.leading_zeros());
+  let starts = word & !(word << 1);
+  KeptStats {
+    runs: u64::from(starts.count_ones()),
+    count: u64::from(word.count_ones()),
+    first: base.saturating_add(u64::from(word.trailing_zeros())),
+    last: base.saturating_add(u64::from(last_bit)),
+  }
+}
+
+/// Writes `source`'s positions in `summary` (`[from, to)`) into pre-sized `kept`.
+fn write_window(source: &Form, summary: WindowSummary, bounds: (u64, u64), kept: &mut KeptForm) {
+  match kept {
+    KeptForm::Runs(dst) => write_into_runs(source, summary, bounds, dst),
+    KeptForm::List(dst) => write_into_list(source, summary, bounds, dst),
+    KeptForm::Bits { start, words } => write_into_bits(source, summary, bounds, *start, words),
+    KeptForm::Empty => {}
+  }
+}
+
+/// Appends one clipped run `(low, high)` into `dst`, coalescing with the previous run when adjacent.
+fn push_run(dst: &mut Vec<(u64, u64)>, low: u64, high: u64) {
+  match dst.last_mut() {
+    _ if high <= low => {}
+    Some(last) if last.1 == low => last.1 = high,
+    _ => dst.push((low, high)),
+  }
+}
+
+/// Appends `summary`'s positions from `source` into `KeptForm::Runs`.
+fn write_into_runs(
+  source: &Form,
+  summary: WindowSummary,
+  (from, to): (u64, u64),
+  dst: &mut Vec<(u64, u64)>,
+) {
+  match source {
+    Form::Runs(runs) => {
+      for &(start, end) in runs.get(summary.lo..summary.hi).unwrap_or_default() {
+        push_run(dst, start.max(from), end.min(to));
+      }
+    }
+    Form::List(list) => {
+      for &pos in list.get(summary.lo..summary.hi).unwrap_or_default() {
+        push_run(dst, pos, pos.saturating_add(1));
+      }
+    }
+    Form::Bits { start, words } => {
+      let Some((w_lo, w_hi, low_bit, high_bit)) =
+        bits_window_range(*start, words.len(), (from, to))
+      else {
+        return;
+      };
+      let mut open: Option<u64> = None;
+      for at in summary.lo..=summary.hi {
+        let raw = words.get(at).copied().unwrap_or(0);
+        let masked = raw & window_word_mask(at, w_lo, w_hi, low_bit, high_bit);
+        let base = start.saturating_add(crate::to_u64(at).saturating_mul(WORD_BITS));
+        extract_word_runs(base, masked, &mut open, dst);
+      }
+      if let Some(run_start) = open {
+        let end_pos = start.saturating_add(
+          crate::to_u64(summary.hi)
+            .saturating_add(1)
+            .saturating_mul(WORD_BITS),
+        );
+        push_run(dst, run_start, end_pos);
+      }
+    }
+  }
+}
+
+/// Appends `summary`'s positions from `source` into `KeptForm::List`.
+fn write_into_list(
+  source: &Form,
+  summary: WindowSummary,
+  (from, to): (u64, u64),
+  dst: &mut Vec<u64>,
+) {
+  match source {
+    Form::Runs(runs) => {
+      for &(start, end) in runs.get(summary.lo..summary.hi).unwrap_or_default() {
+        dst.extend(start.max(from)..end.min(to));
+      }
+    }
+    Form::List(list) => dst.extend_from_slice(list.get(summary.lo..summary.hi).unwrap_or_default()),
+    Form::Bits { start, words } => {
+      let Some((w_lo, w_hi, low_bit, high_bit)) =
+        bits_window_range(*start, words.len(), (from, to))
+      else {
+        return;
+      };
+      for at in summary.lo..=summary.hi {
+        let raw = words.get(at).copied().unwrap_or(0);
+        let masked = raw & window_word_mask(at, w_lo, w_hi, low_bit, high_bit);
+        let base = start.saturating_add(crate::to_u64(at).saturating_mul(WORD_BITS));
+        push_word_bits(base, masked, dst);
+      }
+    }
+  }
+}
+
+/// Appends `summary`'s positions from `source` into `KeptForm::Bits` anchored at `kept_start`.
+fn write_into_bits(
+  source: &Form,
+  summary: WindowSummary,
+  (from, to): (u64, u64),
+  kept_start: u64,
+  dst: &mut Vec<u64>,
+) {
+  let needed = to_usize(
+    (summary.stats.last / WORD_BITS)
+      .saturating_sub(kept_start / WORD_BITS)
+      .saturating_add(1),
+  );
+  if dst.len() < needed {
+    dst.resize(needed, 0);
+  }
+  match source {
+    Form::Runs(runs) => {
+      for &(start, end) in runs.get(summary.lo..summary.hi).unwrap_or_default() {
+        fill(dst, kept_start, (start.max(from), end.min(to)));
+      }
+    }
+    Form::List(list) => {
+      for &pos in list.get(summary.lo..summary.hi).unwrap_or_default() {
+        set_existing_bit(dst, kept_start, pos);
+      }
+    }
+    Form::Bits { start, words } => {
+      or_bits_window(*start, words, summary, (from, to), kept_start, dst);
+    }
+  }
+}
+
+/// ORs masked source words `summary.lo..=summary.hi` into `dst` shifted to `kept_start`.
+fn or_bits_window(
+  src_start: u64,
+  src_words: &[u64],
+  summary: WindowSummary,
+  bounds: (u64, u64),
+  kept_start: u64,
+  dst: &mut [u64],
+) {
+  let Some((w_lo, w_hi, low_bit, high_bit)) = bits_window_range(src_start, src_words.len(), bounds)
+  else {
+    return;
+  };
+  let Ok(shift) = usize::try_from(kept_start.saturating_sub(src_start) / WORD_BITS) else {
+    return;
+  };
+  for at in summary.lo..=summary.hi {
+    let raw = src_words.get(at).copied().unwrap_or(0);
+    let masked = raw & window_word_mask(at, w_lo, w_hi, low_bit, high_bit);
+    if let Some(slot) = at.checked_sub(shift).and_then(|idx| dst.get_mut(idx)) {
+      *slot |= masked;
+    }
+  }
+}
+
+/// Sets `position`'s bit inside pre-sized `words` starting at `start`.
+fn set_existing_bit(words: &mut [u64], start: u64, position: u64) {
+  let offset = position.saturating_sub(start);
+  if let Ok(idx) = usize::try_from(offset / WORD_BITS)
+    && let Some(slot) = words.get_mut(idx)
+  {
+    *slot |= 1u64 << (offset % WORD_BITS);
+  }
+}
+
+/// Appends every set bit position of `word` (whose bit 0 sits at `base`) to `dst`.
+fn push_word_bits(base: u64, mut word: u64, dst: &mut Vec<u64>) {
+  while word != 0 {
+    let bit = u64::from(word.trailing_zeros());
+    word &= word.wrapping_sub(1);
+    dst.push(base.saturating_add(bit));
+  }
+}
+
+/// Feeds one `word` at `base` into `open` and `dst`, coalescing with the previous run when adjacent.
+fn extract_word_runs(base: u64, word: u64, open: &mut Option<u64>, dst: &mut Vec<(u64, u64)>) {
+  let mut bit = 0_u64;
+  while bit < WORD_BITS {
+    let rest = word
+      .checked_shr(u32::try_from(bit).unwrap_or(u32::MAX))
+      .unwrap_or(0);
+    match *open {
+      Some(from) => {
+        bit = bit
+          .saturating_add(u64::from(rest.trailing_ones()))
+          .min(WORD_BITS);
+        if bit < WORD_BITS {
+          push_run(dst, from, base.saturating_add(bit));
+          *open = None;
+        }
+      }
+      None if rest == 0 => break,
+      None => {
+        bit = bit.saturating_add(u64::from(rest.trailing_zeros()));
+        *open = Some(base.saturating_add(bit));
+      }
+    }
+  }
+}
+
+/// Converts at most [`WINDOW_WORDS`] words of `Bits` into `Runs`.
+fn convert_bits_to_runs(
+  start: u64,
+  src: &[u64],
+  at: &mut usize,
+  open: &mut Option<u64>,
+  dst: &mut Vec<(u64, u64)>,
+) -> bool {
+  let end = (*at).saturating_add(WINDOW_WORDS).min(src.len());
+  for (off, &word) in src.get(*at..end).unwrap_or_default().iter().enumerate() {
+    let idx = (*at).saturating_add(off);
+    let base = start.saturating_add(crate::to_u64(idx).saturating_mul(WORD_BITS));
+    extract_word_runs(base, word, open, dst);
+  }
+  *at = end;
+  if *at >= src.len() {
+    if let Some(from) = open.take() {
+      let limit = start.saturating_add(crate::to_u64(src.len()).saturating_mul(WORD_BITS));
+      push_run(dst, from, limit);
+    }
+    return true;
+  }
+  false
+}
+
+/// Converts at most [`WINDOW_WORDS`] words of `Bits` into `List`.
+fn convert_bits_to_list(start: u64, src: &[u64], at: &mut usize, dst: &mut Vec<u64>) -> bool {
+  let end = (*at).saturating_add(WINDOW_WORDS).min(src.len());
+  for (off, &word) in src.get(*at..end).unwrap_or_default().iter().enumerate() {
+    let idx = (*at).saturating_add(off);
+    let base = start.saturating_add(crate::to_u64(idx).saturating_mul(WORD_BITS));
+    push_word_bits(base, word, dst);
+  }
+  *at = end;
+  *at >= src.len()
+}
+
+/// Converts at most [`WINDOW_WORDS`] runs or target words of `Runs` into `Bits`.
+fn convert_runs_to_bits(
+  src: &[(u64, u64)],
+  at: &mut usize,
+  cursor: &mut Option<u64>,
+  target_words: usize,
+  dst_start: u64,
+  dst: &mut Vec<u64>,
+) -> bool {
+  let mut cur_end = dst_start.saturating_add(crate::to_u64(dst.len()).saturating_mul(WORD_BITS));
+  let needs_words = src
+    .get(*at)
+    .is_none_or(|run| cursor.unwrap_or(run.0) >= cur_end);
+  if needs_words && dst.len() < target_words {
+    let next_len = dst.len().saturating_add(WINDOW_WORDS).min(target_words);
+    dst.resize(next_len, 0);
+    cur_end = dst_start.saturating_add(crate::to_u64(next_len).saturating_mul(WORD_BITS));
+  }
+  let mut budget = WINDOW_WORDS;
+  while budget > 0
+    && let Some(&(start, end)) = src.get(*at)
+  {
+    let low = cursor.unwrap_or(start);
+    if low >= cur_end {
+      break;
+    }
+    let high = end.min(cur_end);
+    fill(dst, dst_start, (low, high));
+    budget = budget.saturating_sub(1);
+    if high >= end {
+      *at = at.saturating_add(1);
+      *cursor = None;
+    } else {
+      *cursor = Some(high);
+      break;
+    }
+  }
+  *at >= src.len() && dst.len() >= target_words
+}
+
+/// Converts at most [`WINDOW_WORDS`] positions of `Runs` into `List`.
+fn convert_runs_to_list(
+  src: &[(u64, u64)],
+  at: &mut usize,
+  cursor: &mut Option<u64>,
+  dst: &mut Vec<u64>,
+) -> bool {
+  let mut left = WINDOW_WORDS;
+  while left > 0
+    && let Some(&(start, end)) = src.get(*at)
+  {
+    let pos = cursor.unwrap_or(start);
+    let take = end.saturating_sub(pos).min(crate::to_u64(left));
+    let next = pos.saturating_add(take);
+    dst.extend(pos..next);
+    left = left.saturating_sub(to_usize(take));
+    if next >= end {
+      *at = at.saturating_add(1);
+      *cursor = None;
+    } else {
+      *cursor = Some(next);
+    }
+  }
+  *at >= src.len()
+}
+
+/// Converts at most [`WINDOW_WORDS`] entries of `List` into `Runs`.
+fn convert_list_to_runs(src: &[u64], at: &mut usize, dst: &mut Vec<(u64, u64)>) -> bool {
+  let end = (*at).saturating_add(WINDOW_WORDS).min(src.len());
+  for &pos in src.get(*at..end).unwrap_or_default() {
+    push_run(dst, pos, pos.saturating_add(1));
+  }
+  *at = end;
+  *at >= src.len()
+}
+
+/// Converts at most [`WINDOW_WORDS`] entries or target words of `List` into `Bits`.
+fn convert_list_to_bits(
+  src: &[u64],
+  at: &mut usize,
+  target_words: usize,
+  dst_start: u64,
+  dst: &mut Vec<u64>,
+) -> bool {
+  let mut cur_end = dst_start.saturating_add(crate::to_u64(dst.len()).saturating_mul(WORD_BITS));
+  if src.get(*at).is_none_or(|&pos| pos >= cur_end) && dst.len() < target_words {
+    let next_len = dst.len().saturating_add(WINDOW_WORDS).min(target_words);
+    dst.resize(next_len, 0);
+    cur_end = dst_start.saturating_add(crate::to_u64(next_len).saturating_mul(WORD_BITS));
+  }
+  let mut budget = WINDOW_WORDS;
+  while budget > 0
+    && let Some(&pos) = src.get(*at)
+  {
+    if pos >= cur_end {
+      break;
+    }
+    set_existing_bit(dst, dst_start, pos);
+    *at = at.saturating_add(1);
+    budget = budget.saturating_sub(1);
+  }
+  *at >= src.len() && dst.len() >= target_words
 }
 
 /// The least position at `from` or after it of the runs `runs`, found by halving them.
@@ -905,52 +1891,31 @@ fn list_next_from(list: &[u64], from: u64) -> Option<u64> {
   list.get(list.partition_point(|held| *held < from)).copied()
 }
 
-/// Appends to `kept` the runs `source` holds within `[from, to)`, clipped to it, a run at a time from the first that
-/// ends past `from`; a run that begins where `kept`'s last ends extends it, so the runs stay apart.
-fn keep_runs(source: &[(u64, u64)], kept: &mut Vec<(u64, u64)>, (from, to): (u64, u64)) {
-  let first = source.partition_point(|run| run.1 <= from);
-  let within = source.get(first..).unwrap_or_default();
-  for &(start, end) in within.iter().take_while(|run| run.0 < to) {
-    let (low, high) = (start.max(from), end.min(to));
-    match kept.last_mut() {
-      _ if high <= low => {}
-      Some(last) if last.1 == low => last.1 = high,
-      _ => kept.push((low, high)),
-    }
-  }
-}
-
-/// Ors into `kept` the words of the table `source` from `start` within `[from, to)`, masked at its two ends, a word at a
-/// time; `kept` grows to the window's last word, the words it skipped left clear.
-fn keep_words(start: u64, source: &[u64], kept: &mut Vec<u64>, (from, to): (u64, u64)) {
-  let past = start.saturating_add(crate::to_u64(source.len()).saturating_mul(WORD_BITS));
-  let (from, to) = (from.max(start), to.min(past));
-  if to <= from {
-    return;
-  }
-  let (first, last) = (
-    from.saturating_sub(start),
-    to.saturating_sub(1).saturating_sub(start),
-  );
-  let (Ok(word_low), Ok(word_high)) = (
-    usize::try_from(first / WORD_BITS),
-    usize::try_from(last / WORD_BITS),
-  ) else {
-    return;
+/// Bounded bit-table scan for the least set bit at or after `from`, inspecting at most
+/// [`WINDOW_WORDS`] words before returning [`NextStep::Gap`] with the resume cursor.
+fn bit_from_bounded(start: u64, words: &[u64], from: u64) -> NextStep {
+  let offset = from.saturating_sub(start);
+  let Ok(mut at) = usize::try_from(offset / WORD_BITS) else {
+    return NextStep::End;
   };
-  if kept.len() <= word_high {
-    kept.resize(word_high.saturating_add(1), 0);
+  let limit = at.saturating_add(WINDOW_WORDS).min(words.len());
+  let mut bit_mask = u64::MAX << (offset % WORD_BITS);
+  while at < limit {
+    let word = words.get(at).copied().unwrap_or(0);
+    let held = word & bit_mask;
+    if held != 0 {
+      let word_start = start.saturating_add(crate::to_u64(at).saturating_mul(WORD_BITS));
+      return NextStep::Found(word_start.saturating_add(u64::from(held.trailing_zeros())));
+    }
+    bit_mask = u64::MAX;
+    at = at.saturating_add(1);
   }
-  let words = source.get(word_low..=word_high).unwrap_or_default();
-  let slots = kept.get_mut(word_low..=word_high).unwrap_or_default();
-  for (at, (slot, word)) in (word_low..).zip(slots.iter_mut().zip(words)) {
-    let low = if at == word_low { first % WORD_BITS } else { 0 };
-    let high = if at == word_high {
-      last % WORD_BITS
-    } else {
-      WORD_BITS.saturating_sub(1)
-    };
-    *slot |= word & mask(low, high);
+  if limit >= words.len() {
+    return NextStep::End;
+  }
+  match start.checked_add(crate::to_u64(limit).saturating_mul(WORD_BITS)) {
+    Some(resume) => NextStep::Gap(resume),
+    None => NextStep::End,
   }
 }
 
@@ -1226,6 +2191,24 @@ impl Iterator for BitsRunsIter<'_> {
   }
 }
 
+/// First position and exclusive end of a bit table without scanning interior words.
+fn bits_bounds(start: u64, words: &[u64]) -> Option<(u64, u64)> {
+  let first_word = words.iter().position(|&w| w != 0)?;
+  let last_word = words.iter().rposition(|&w| w != 0)?;
+  let first_bits = words.get(first_word).copied().unwrap_or(0);
+  let last_bits = words.get(last_word).copied().unwrap_or(0);
+  let first = start
+    .saturating_add(crate::to_u64(first_word).saturating_mul(WORD_BITS))
+    .saturating_add(u64::from(first_bits.trailing_zeros()));
+  let last_offset = u64::BITS
+    .saturating_sub(1)
+    .saturating_sub(last_bits.leading_zeros());
+  let last = start
+    .saturating_add(crate::to_u64(last_word).saturating_mul(WORD_BITS))
+    .saturating_add(u64::from(last_offset));
+  Some((first, last.saturating_add(1)))
+}
+
 /// Computes `(runs, count, first, last, first_word, last_word_excl)` for a bit table in one
 /// linear word pass using `w & !((w << 1) | prev_msb)` for exact run transitions.
 fn bits_stats(start: u64, words: &[u64]) -> Option<(u64, u64, u64, u64, usize, usize)> {
@@ -1478,22 +2461,118 @@ mod tests {
       ];
       for set in forms {
         let mut sieve = super::Sieve::of(set);
+        let mut reserve = TestReserve::new(u64::MAX);
         for from in [0, 65_535, 65_536, 131_071, 199_999] {
-          prop_assert_eq!(sieve.next_from(from), model.range(from..).next().copied());
+          prop_assert_eq!(next_all(&sieve, from), model.range(from..).next().copied());
         }
         for &(from, to, kept) in windows.iter().filter(|window| window.2) {
           let mut at = from;
           while at < to {
-            let end = sieve.keep(at, to);
+            let end = keep_window(&mut sieve, at, to, &mut reserve).unwrap();
             prop_assert!(at < end && end <= to && end - at <= super::WINDOW_POSITIONS, "{} {} {}", at, end, to);
             if end < to {
               prop_assert_eq!(end % super::WINDOW_POSITIONS, 0);
             }
+            prop_assert!(sieve.kept_bytes() <= reserve.live_reserved());
             at = end;
           }
           prop_assert!(kept);
         }
-        prop_assert_eq!(sieve.finish().iter().collect::<Vec<_>>(), expected.clone());
+        while !sieve.settle_step(&mut reserve).unwrap() {
+          prop_assert!(sieve.kept_bytes() <= reserve.live_reserved());
+        }
+        prop_assert_eq!(reserve.temp_held, 0);
+        let (out, _) = sieve.finish();
+        prop_assert_eq!(out.iter().collect::<Vec<_>>(), expected.clone());
+        prop_assert!(within_bound(&out), "{:?}: {} bytes", out, out.bytes());
+      }
+    }
+  }
+
+  /// Admission-tracking test harness for [`super::Sieve`].
+  struct TestReserve {
+    left: u64,
+    kept_charged: u64,
+    temp_held: u64,
+  }
+
+  impl TestReserve {
+    fn new(budget: u64) -> TestReserve {
+      TestReserve {
+        left: budget,
+        kept_charged: 0,
+        temp_held: 0,
+      }
+    }
+
+    fn live_reserved(&self) -> u64 {
+      self.kept_charged.saturating_add(self.temp_held)
+    }
+  }
+
+  impl super::SieveReserve for TestReserve {
+    type Error = u64;
+
+    fn reserve_kept(&mut self, capacity_bytes: u64) -> Result<(), u64> {
+      if capacity_bytes <= self.kept_charged {
+        return Ok(());
+      }
+      let delta = capacity_bytes.saturating_sub(self.kept_charged);
+      if self.left < delta {
+        return Err(delta);
+      }
+      self.left -= delta;
+      self.kept_charged = capacity_bytes;
+      Ok(())
+    }
+
+    fn begin_convert(&mut self, old_bytes: u64, new_bytes: u64) -> Result<(), u64> {
+      let perm_delta = new_bytes.saturating_sub(self.kept_charged);
+      let after_perm = self.kept_charged.saturating_add(perm_delta);
+      let temp_overlap = old_bytes
+        .saturating_add(new_bytes)
+        .saturating_sub(after_perm);
+      let total = perm_delta.saturating_add(temp_overlap);
+      if self.left < total {
+        return Err(total);
+      }
+      self.left -= total;
+      self.kept_charged = after_perm;
+      self.temp_held = temp_overlap;
+      Ok(())
+    }
+
+    fn finish_convert(&mut self) {
+      self.left = self.left.saturating_add(self.temp_held);
+      self.temp_held = 0;
+    }
+  }
+
+  /// Drives bounded [`super::Sieve::next_step`] across gaps to find the next position at or after `from`.
+  fn next_all(sieve: &super::Sieve, mut from: u64) -> Option<u64> {
+    loop {
+      match sieve.next_step(from) {
+        super::NextStep::Found(pos) => return Some(pos),
+        super::NextStep::Gap(resume) => {
+          assert!(resume > from);
+          from = resume;
+        }
+        super::NextStep::End => return None,
+      }
+    }
+  }
+
+  /// Drives bounded [`super::Sieve::keep_step`] across any in-flight conversion until one window completes.
+  fn keep_window(
+    sieve: &mut super::Sieve,
+    from: u64,
+    to: u64,
+    reserve: &mut TestReserve,
+  ) -> Result<u64, u64> {
+    loop {
+      match sieve.keep_step(from, to, reserve)? {
+        super::KeepStep::More => {}
+        super::KeepStep::Done(end) => return Ok(end),
       }
     }
   }
@@ -1707,5 +2786,84 @@ mod tests {
     assert_eq!(whole.bytes(), 1_128);
     assert!(within_bound(&whole));
     assert_eq!(whole, built(&scattered, true));
+  }
+
+  /// Step 6a (P2 #1): do keep one position at the end of a four-container bitmap. Expect: the
+  /// kept bitmap anchors at the first kept word (8 B, not 32 KiB) and yields the exact position.
+  #[test]
+  fn step6a_sieve_anchors_late_keep_at_first_kept_word() {
+    let words = vec![0x5555_5555_5555_5555_u64; 4 * super::WINDOW_WORDS];
+    let end = u64::try_from(words.len()).unwrap() * super::WORD_BITS;
+    let mut late = super::Sieve::of(Positions::of_bits(0, words));
+    let mut reserve = TestReserve::new(u64::MAX);
+    assert_eq!(
+      keep_window(&mut late, end - 2, end - 1, &mut reserve),
+      Ok(end - 1)
+    );
+    assert_eq!(late.kept_bytes(), 8);
+    assert_eq!(reserve.kept_charged, 8);
+    let (out, _) = late.finish();
+    assert_eq!(out.iter().collect::<Vec<_>>(), vec![end - 2]);
+  }
+
+  /// Step 6a (P2 #2): do keep five scattered list positions checking exact capacity accounting on
+  /// every step, then refuse a keep past a tight budget before allocating. Expect: list capacity
+  /// stays fully accounted (64 B for 5 items), and refusal allocates 0 bytes with budget intact.
+  #[test]
+  fn step6a_sieve_accounts_capacity_and_refuses_before_alloc() {
+    let source = Positions::of((0..9_u64).map(|p| p * 1_024).collect());
+    let mut scattered = super::Sieve::of(source.clone());
+    let mut acct = TestReserve::new(u64::MAX);
+    for p in [0_u64, 1_024, 2_048, 3_072, 4_096] {
+      assert_eq!(keep_window(&mut scattered, p, p + 1, &mut acct), Ok(p + 1));
+      assert!(acct.live_reserved() >= scattered.kept_bytes());
+    }
+    assert_eq!((scattered.kept_bytes(), acct.kept_charged), (64, 64));
+
+    let mut tight = super::Sieve::of(source);
+    let mut small = TestReserve::new(4);
+    assert_eq!(keep_window(&mut tight, 0, 1, &mut small), Err(8));
+    assert_eq!((tight.kept_bytes(), small.left), (0, 4));
+  }
+
+  /// Step 6a (P2 #4): do seek across a two-container empty gap in a four-container bitmap and
+  /// convert a multi-container bitmap to runs when trailing solid containers make runs cheaper.
+  /// Expect: `next_step` yields bounded container-sized gaps before finding the target, and
+  /// multi-container settlement completes across bounded turns with exact output and 0 temp hold.
+  #[test]
+  fn step6a_sieve_bounds_gap_search_and_multi_container_conversions() {
+    let count = 4 * super::WINDOW_WORDS;
+    let end = u64::try_from(count).unwrap() * super::WORD_BITS;
+    let mut words = vec![0x5555_5555_5555_5555_u64; count];
+    words[count / 4..count * 3 / 4].fill(0);
+    let gap_sieve = super::Sieve::of(Positions::of_bits(0, words));
+    let (mut cursor, mut turns) = (end / 4, 0_usize);
+    let found = loop {
+      turns += 1;
+      match gap_sieve.next_step(cursor) {
+        super::NextStep::Found(pos) => break pos,
+        super::NextStep::Gap(resume) => {
+          assert!(resume > cursor && resume - cursor <= super::WINDOW_POSITIONS);
+          cursor = resume;
+        }
+        super::NextStep::End => panic!("expected bit after empty gap"),
+      }
+    };
+    assert_eq!((found, turns), (end * 3 / 4, 3));
+
+    let mut mixed = vec![u64::MAX; count];
+    mixed[..super::WINDOW_WORDS].fill(0x5555_5555_5555_5555);
+    let expected = Positions::of_bits(0, mixed.clone());
+    let mut conv = super::Sieve::of(expected.clone());
+    let mut reserve = TestReserve::new(u64::MAX);
+    let mut at = 0_u64;
+    while at < end {
+      at = keep_window(&mut conv, at, end, &mut reserve).unwrap();
+    }
+    while !conv.settle_step(&mut reserve).unwrap() {}
+    assert_eq!(reserve.temp_held, 0);
+    let (out, _) = conv.finish();
+    assert_eq!(out, expected);
+    assert!(within_bound(&out));
   }
 }

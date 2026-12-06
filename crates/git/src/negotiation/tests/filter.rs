@@ -1,13 +1,18 @@
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Filter, Refusal, check_served};
 use crate::Admission;
-use crate::negotiation::{Answer, Begun, CommitRow, Counters, Graph, Request, begin, negotiate};
+use crate::negotiation::{
+  Answer, Begun, CommitRow, Counters, Graph, Refusal as NegotiationRefusal, Request, UnitKind,
+  begin, last_unit, negotiate,
+};
 use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
 use crate::positions::Positions;
 use crate::served::{self, MAIN, REFS, SECOND, SIDE, THIRD};
-use crate::store::{Repository, StoreGraph};
+use crate::store::{NamedRef, Repository, StoreGraph};
 use crate::unpack::Object;
+use slates_vcs::ContentStore;
 
 /// A repository laid out as A-639's landings lay theirs out: each push's new objects given positions in its runs' order,
 /// each run one type, kept by first position as the store keeps them (`Repository`'s `kinds`); one green whose head is
@@ -23,6 +28,8 @@ struct Landed {
   reached: Positions,
   /// Whether [`Graph::kind_run`] gives the runs.
   runs: bool,
+  /// Total calls made to [`Graph::kind_run`], for verifying blob-run caching.
+  kind_run_calls: Cell<u64>,
 }
 
 /// The wanted commit's position: every layout below begins with a push whose first run is commits.
@@ -47,6 +54,7 @@ impl Landed {
       each,
       reached,
       runs,
+      kind_run_calls: Cell::new(0),
     }
   }
 
@@ -93,6 +101,7 @@ impl Graph for Landed {
     *kind
   }
   fn kind_run(&self, node: u64) -> (u64, Kind) {
+    self.kind_run_calls.set(self.kind_run_calls.get() + 1);
     if !self.runs {
       return (node + 1, self.kind(node));
     }
@@ -433,6 +442,285 @@ fn step6a_a_store_clone_sieved_by_its_type_runs_sends_what_each_object_decides()
     assert!(outcome.counters.blobless_set_intersections > 0);
     assert_eq!(graph.fault(), None);
   }
+}
+
+/// Builds a tree and commit over `files` for tight-admission and explicit-want store fixtures.
+fn tree_and_commit(files: &[&Object]) -> [Object; 2] {
+  let mut raw = Vec::new();
+  for (idx, blob) in files.iter().enumerate() {
+    raw.extend_from_slice(format!("100644 f-{idx:06}\0").as_bytes());
+    raw.extend_from_slice(blob.id.as_bytes());
+  }
+  let tree = object(Kind::Tree, raw);
+  let text = format!(
+    "tree {}\nauthor A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n\nfixture\n",
+    tree.id
+  );
+  [tree, object(Kind::Commit, text.into_bytes())]
+}
+
+/// Repository with 2,048 alternating small/large blobs, a full ref (single run), a subset ref
+/// (scattered bitmap), and an explicit-tree ref.
+struct SizedFixture {
+  repository: Repository,
+  storage: ContentStore,
+  blobs: Vec<Object>,
+  full_tree: ObjectId,
+  full_commit: ObjectId,
+  subset_tree: ObjectId,
+  subset_commit: ObjectId,
+}
+
+impl SizedFixture {
+  fn build() -> SizedFixture {
+    let mut blobs: Vec<Object> = (0..2_048_u32)
+      .map(|i| {
+        let mut bytes = i.to_le_bytes().to_vec();
+        if i % 2 == 1 {
+          bytes.extend_from_slice(b"-large");
+        }
+        object(Kind::Blob, bytes)
+      })
+      .collect();
+    blobs.sort_by_key(|blob| blob.id);
+    let all_refs: Vec<&Object> = blobs.iter().collect();
+    let [full_tree, full_commit] = tree_and_commit(&all_refs);
+    let subset_refs: Vec<&Object> = all_refs.iter().copied().step_by(2).collect();
+    let [subset_tree, subset_commit] = tree_and_commit(&subset_refs);
+    let mut repository = Repository::new(ObjectFormat::Sha1);
+    let mut storage = ContentStore::new(1 << 26, 1 << 10).unwrap();
+    let mut first = blobs.clone();
+    first.push(full_tree.clone());
+    first.push(full_commit.clone());
+    served::commit(
+      &mut repository,
+      &mut storage,
+      &first,
+      &[(1, &full_commit.id.to_string())],
+    );
+    served::commit(
+      &mut repository,
+      &mut storage,
+      &[subset_tree.clone(), subset_commit.clone()],
+      &[(2, &subset_commit.id.to_string())],
+    );
+    served::commit(
+      &mut repository,
+      &mut storage,
+      &[],
+      &[(3, &full_tree.id.to_string())],
+    );
+    SizedFixture {
+      repository,
+      storage,
+      blobs,
+      full_tree: full_tree.id,
+      full_commit: full_commit.id,
+      subset_tree: subset_tree.id,
+      subset_commit: subset_commit.id,
+    }
+  }
+}
+
+/// Outcome of [`run_budgeted_fetch`].
+enum BudgetedFetch {
+  Pack {
+    ids: BTreeSet<ObjectId>,
+    charged: u64,
+    steps: u64,
+    max_want_charge: u64,
+  },
+  Refused {
+    refusal: NegotiationRefusal,
+    charge_delta: u64,
+  },
+}
+
+/// Runs one-unit `begin`/`step` selection over `graph` and records exact admission deltas.
+fn run_budgeted_fetch(
+  graph: &StoreGraph<'_>,
+  wants: &[ObjectId],
+  filter: &Filter,
+  room: u64,
+) -> BudgetedFetch {
+  let mut admission = Admission::new(room);
+  let request = Request {
+    wants,
+    haves: &[],
+    done: true,
+    wait_for_done: false,
+    shallow: &[],
+    deepen: None,
+    filter: Some(filter),
+    sparse: None,
+    include_tag: false,
+    thin: false,
+  };
+  let Begun::Selecting(mut pending) = begin(graph, &request, &mut admission).unwrap() else {
+    panic!("expected selection");
+  };
+  let (mut steps, mut max_want_charge) = (0_u64, 0_u64);
+  loop {
+    let before = admission.left();
+    steps += 1;
+    let out = match pending.step(graph, &mut admission, &mut || true) {
+      Ok(out) => out,
+      Err(refusal) => {
+        return BudgetedFetch::Refused {
+          refusal,
+          charge_delta: before - admission.left(),
+        };
+      }
+    };
+    if last_unit() == UnitKind::Wants {
+      max_want_charge = max_want_charge.max(before - admission.left());
+    }
+    if let Some(outcome) = out {
+      let Answer::Pack(pack) = outcome.answer else {
+        panic!("expected pack");
+      };
+      let ids = pack.objects.iter().map(|pos| graph.id(pos)).collect();
+      return BudgetedFetch::Pack {
+        ids,
+        charged: room - admission.left(),
+        steps,
+        max_want_charge,
+      };
+    }
+  }
+}
+
+/// Step 6a (P2 #1 & #2): do run `blob:limit=8` at 1,024 B budget (single-run source, scattered
+/// output), `blob:none` at 384 B budget (scattered bitmap source, two-object output), and
+/// `blob:none` at 308 B budget (4 B left for kept storage). Expect: both tight budgets succeed at
+/// or below parent charges (320 B and 312 B) with exact IDs, and the 308 B request returns
+/// `PastAdmission` with zero charge delta on the refused step.
+#[test]
+fn step6a_tight_admission_parity_and_refusal_before_alloc() {
+  let fx = SizedFixture::build();
+  let refs = [
+    NamedRef {
+      name: b"refs/heads/full",
+      green: 1,
+    },
+    NamedRef {
+      name: b"refs/heads/subset",
+      green: 2,
+    },
+  ];
+  let graph = StoreGraph::new(&fx.repository, &fx.storage, &refs);
+
+  let BudgetedFetch::Pack {
+    ids: sizes_ids,
+    charged: sizes_charged,
+    ..
+  } = run_budgeted_fetch(&graph, &[fx.full_commit], &Filter::BlobLimit(8), 1_024)
+  else {
+    panic!("expected sizes pack");
+  };
+  let mut expected_sizes: BTreeSet<ObjectId> = fx
+    .blobs
+    .iter()
+    .filter(|b| b.content.len() < 8)
+    .map(|b| b.id)
+    .collect();
+  expected_sizes.insert(fx.full_tree);
+  expected_sizes.insert(fx.full_commit);
+  assert_eq!(sizes_ids, expected_sizes);
+  assert!(sizes_charged <= 320, "sizes charged {sizes_charged} > 320");
+
+  let BudgetedFetch::Pack {
+    ids: prefix_ids,
+    charged: prefix_charged,
+    steps: prefix_steps,
+    ..
+  } = run_budgeted_fetch(&graph, &[fx.subset_commit], &Filter::BlobNone, 384)
+  else {
+    panic!("expected prefix pack");
+  };
+  let expected_prefix = BTreeSet::from([fx.subset_tree, fx.subset_commit]);
+  assert_eq!(prefix_ids, expected_prefix);
+  assert!(
+    prefix_charged <= 312,
+    "prefix charged {prefix_charged} > 312"
+  );
+  assert!(prefix_steps <= 16, "prefix took {prefix_steps} steps");
+
+  let refused = run_budgeted_fetch(&graph, &[fx.subset_commit], &Filter::BlobNone, 308);
+  assert!(matches!(
+    refused,
+    BudgetedFetch::Refused {
+      refusal: NegotiationRefusal::PastAdmission(_),
+      charge_delta: 0,
+    }
+  ));
+}
+
+/// Step 6a (P2 #3): do run `combine:object:type=blob+blob:limit=8` with an explicit tree want so
+/// `WantsReached` inserts into a settled bitmap handed over by `Held::from_charged`. Expect:
+/// exact 1,025 IDs, total charge at or below parent (360 B), and zero extra charge on want insert.
+#[test]
+fn step6a_explicit_want_on_settled_bitmap_transfers_bits_directly() {
+  let fx = SizedFixture::build();
+  let refs = [
+    NamedRef {
+      name: b"refs/heads/full",
+      green: 1,
+    },
+    NamedRef {
+      name: b"refs/tags/explicit-tree",
+      green: 3,
+    },
+  ];
+  let graph = StoreGraph::new(&fx.repository, &fx.storage, &refs);
+  let filter = Filter::Combine(vec![Filter::ObjectType(Kind::Blob), Filter::BlobLimit(8)]);
+  let BudgetedFetch::Pack {
+    ids,
+    charged,
+    max_want_charge,
+    ..
+  } = run_budgeted_fetch(&graph, &[fx.full_commit, fx.full_tree], &filter, 65_536)
+  else {
+    panic!("expected want-tree pack");
+  };
+  let mut expected: BTreeSet<ObjectId> = fx
+    .blobs
+    .iter()
+    .filter(|b| b.content.len() < 8)
+    .map(|b| b.id)
+    .collect();
+  expected.insert(fx.full_tree);
+  assert_eq!(ids, expected);
+  assert!(charged <= 360, "want-tree charged {charged} > 360");
+  assert_eq!(max_want_charge, 0);
+}
+
+/// Step 6a (P2 #4 & P3 #5): do filter a four-container bitmap with a two-container empty gap under
+/// `blob:none`, and filter a 2,048-blob run under `blob:limit=300`. Expect: the gap search
+/// finishes in bounded container turns with exact IDs, and `blob:limit` queries `kind_run` once
+/// per type run (3 calls total, not once per blob).
+#[test]
+fn step6a_bounded_gap_search_and_blob_limit_kind_run_reuse() {
+  let gap_pushes: [&[(Kind, u64)]; 1] = [&[
+    (Kind::Commit, 1),
+    (Kind::Tree, 1),
+    (Kind::Blob, 4 * 65_536 - 2),
+  ]];
+  let gap_graph = Landed::of(
+    &gap_pushes,
+    |pos| pos % 2 == 0 && !(65_536..3 * 65_536).contains(&pos),
+    true,
+  );
+  let (gap_sent, _, gap_units) = clone_under(&gap_graph, &Filter::BlobNone, Some(1));
+  assert_eq!(gap_sent, gap_graph.oracle(&Filter::BlobNone));
+  assert!(gap_units <= 20, "gap clone took {gap_units} units");
+
+  let sized_pushes: [&[(Kind, u64)]; 1] =
+    [&[(Kind::Commit, 1), (Kind::Tree, 1), (Kind::Blob, 2_048)]];
+  let sized_graph = Landed::of(&sized_pushes, |_| true, true);
+  let (sized_sent, _, _) = clone_under(&sized_graph, &Filter::BlobLimit(300), Some(1));
+  assert_eq!(sized_sent, sized_graph.oracle(&Filter::BlobLimit(300)));
+  assert_eq!(sized_graph.kind_run_calls.get(), 3);
 }
 
 /// A-615 part 2 (`list-objects-filter-options.c` `gently_parse_list_objects_filter`; rev-list-options "--filter"): do

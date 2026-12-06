@@ -51,7 +51,7 @@ mod shallow;
 pub mod sparse;
 
 use crate::object_name::{Kind, ObjectId};
-use crate::positions::Positions;
+use crate::positions::{KeptStats, Positions};
 use crate::{Admission, PastAdmission};
 
 pub use filter::Filter;
@@ -482,10 +482,22 @@ pub(super) struct Held {
   charged: u64,
 }
 
+/// Settlement tracking for [`Form::Bits`] so an already-settled bitmap handed over from a sieve
+/// or reachability set returns to [`Positions`] without rescanning all words in `Stage::Done`.
+#[derive(Clone, Copy, Debug)]
+enum BitsSettled {
+  /// Built or modified without incremental stats; `into_positions` calls [`Positions::of_bits`].
+  Unknown,
+  /// Transferred directly from an already-settled bitmap and unmodified since.
+  Clean,
+  /// Transferred with exact incremental stats, updated O(1) on single-bit inserts.
+  Tracked(KeptStats),
+}
+
 /// The two forms a [`Held`] keeps its positions in.
 #[derive(Debug)]
 enum Form {
-  /// Runs of positions.
+  /// Runs (or sorted list) of positions.
   Runs(Positions),
   /// A bit for each position from `start`, a word for each 64 of them.
   Bits {
@@ -493,6 +505,8 @@ enum Form {
     start: u64,
     /// The words.
     words: Vec<u64>,
+    /// Whether `words` is already trimmed and cheapest, avoiding a full-table scan on close.
+    settled: BitsSettled,
   },
 }
 
@@ -515,13 +529,15 @@ impl Held {
     positions: Positions,
     admission: &mut Admission,
   ) -> Result<Held, Refusal> {
-    Held::from_charged(positions, 0, admission)
+    Held::from_charged(positions, None, 0, admission)
   }
 
-  /// A `Held` of `positions` whose making charged `charged` bytes to `admission` already (a sieve charges what it keeps
-  /// as it keeps it): only what the set costs past that is charged now.
+  /// A `Held` of `positions` whose making charged `charged` bytes to `admission` already (a sieve
+  /// charges what it keeps as it keeps it): only what the set costs past that is charged now, and a
+  /// settled bit table moves directly into [`Form::Bits`] without wrapping in [`Form::Runs`].
   pub(super) fn from_charged(
     positions: Positions,
+    stats: Option<KeptStats>,
     charged: u64,
     admission: &mut Admission,
   ) -> Result<Held, Refusal> {
@@ -529,8 +545,16 @@ impl Held {
     admission
       .charge(bytes.saturating_sub(charged))
       .map_err(Refusal::PastAdmission)?;
+    let form = match positions.into_bits() {
+      Ok((start, words)) => Form::Bits {
+        start,
+        words,
+        settled: stats.map_or(BitsSettled::Clean, BitsSettled::Tracked),
+      },
+      Err(other) => Form::Runs(other),
+    };
     Ok(Held {
-      form: Form::Runs(positions),
+      form,
       charged: bytes.max(charged),
     })
   }
@@ -544,7 +568,11 @@ impl Held {
     let position = node.into();
     let new = match &mut self.form {
       Form::Runs(runs) => runs.insert_new(position),
-      Form::Bits { start, words } => set_bit(start, words, position),
+      Form::Bits {
+        start,
+        words,
+        settled,
+      } => insert_held_bit(start, words, settled, position),
     };
     if new {
       self.choose_form();
@@ -564,7 +592,7 @@ impl Held {
     let position = node.into();
     match &self.form {
       Form::Runs(runs) => runs.contains(position),
-      Form::Bits { start, words } => bit(*start, words, position),
+      Form::Bits { start, words, .. } => bit(*start, words, position),
     }
   }
 
@@ -572,7 +600,7 @@ impl Held {
   pub(super) fn next_from(&self, from: u64) -> Option<u64> {
     match &self.form {
       Form::Runs(runs) => runs.next_from(from),
-      Form::Bits { start, words } => {
+      Form::Bits { start, words, .. } => {
         let mut at = from.max(*start);
         loop {
           let offset = at.saturating_sub(*start);
@@ -609,7 +637,17 @@ impl Held {
   pub(super) fn into_positions(self) -> Positions {
     match self.form {
       Form::Runs(runs) => runs,
-      Form::Bits { start, words } => Positions::of_bits(start, words),
+      Form::Bits {
+        start,
+        words,
+        settled,
+      } => match settled {
+        BitsSettled::Clean => Positions::from_settled_bits(start, words),
+        BitsSettled::Tracked(stats) if stats.cheapest_is_bits() => {
+          Positions::from_settled_bits(start, words)
+        }
+        _ => Positions::of_bits(start, words),
+      },
     }
   }
 
@@ -628,8 +666,7 @@ impl Held {
     let Form::Runs(runs) = &self.form else {
       return;
     };
-    let (Some(&(first, _)), Some(&(_, end))) = (runs.run_pairs().first(), runs.run_pairs().last())
-    else {
+    let Some((first, end)) = runs.bounds() else {
       return;
     };
     let span_words = end.saturating_sub(first).div_ceil(WORD_BITS);
@@ -646,8 +683,29 @@ impl Held {
     self.form = Form::Bits {
       start: start_at,
       words,
+      settled: BitsSettled::Unknown,
     };
   }
+}
+
+/// Inserts `position` into a [`Form::Bits`] table, updating `settled` in O(1) when tracked.
+fn insert_held_bit(
+  start: &mut u64,
+  words: &mut Vec<u64>,
+  settled: &mut BitsSettled,
+  position: u64,
+) -> bool {
+  let left = position > 0 && bit(*start, words, position.saturating_sub(1));
+  let right = position < u64::MAX && bit(*start, words, position.saturating_add(1));
+  let new = set_bit(start, words, position);
+  if new {
+    match settled {
+      BitsSettled::Tracked(stats) => stats.record_insert_bit(position, left, right),
+      BitsSettled::Clean => *settled = BitsSettled::Unknown,
+      BitsSettled::Unknown => {}
+    }
+  }
+  new
 }
 
 /// Whether the bit table of `words` from `start` holds `position`.
