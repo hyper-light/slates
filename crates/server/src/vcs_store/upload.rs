@@ -316,6 +316,8 @@ async fn prepare_remote_upload(
 
 /// Runs a forwarded upload-pack request on its repository's owner shard, populating `EdgeCache`
 /// and streaming framed wire chunks back to the accepting shard until completion or disconnect.
+/// Empty choosing/negotiation turns are never pushed across the cross-shard channel, and streaming
+/// pack bytes are coalesced up to one client region (`edge_room`) after the first non-empty flush.
 async fn run_remote_upload_on_owner(
   spec: crate::vcs_http::git::upload::RemoteUploadSpec,
   sender: slates_rt::sync::Sender<crate::vcs_http::git::upload::RemoteReply>,
@@ -328,12 +330,25 @@ async fn run_remote_upload_on_owner(
       return;
     }
   };
+  let target_bytes = usize::try_from(spec.edge_room)
+    .unwrap_or(slates_git::pktline::MAX_LEN)
+    .max(slates_git::pktline::MAX_LEN);
+  let mut batch = Vec::new();
+  let mut sent_first = false;
   loop {
-    let mut chunk = Vec::new();
-    match exchange.run_reply(&mut chunk).await {
+    let before = batch.len();
+    match exchange.run_reply(&mut batch).await {
       Ok(more) => {
-        if sender.send(RemoteReply::Chunk(chunk, more)).await.is_err() || !more {
-          return;
+        let stalled_with_data = batch.len() == before && !batch.is_empty();
+        let should_flush = !more
+          || stalled_with_data
+          || (!batch.is_empty() && (!sent_first || batch.len() >= target_bytes));
+        if should_flush {
+          let chunk = core::mem::take(&mut batch);
+          sent_first = true;
+          if sender.send(RemoteReply::Chunk(chunk, more)).await.is_err() || !more {
+            return;
+          }
         }
         slates_rt::futures::yield_now().await;
       }

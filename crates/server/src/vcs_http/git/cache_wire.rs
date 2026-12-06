@@ -11,11 +11,12 @@ use slates_db::catalog::{Principal, RepositoryId, RepositoryRecord};
 use slates_git::Admission;
 use slates_git::http::Version;
 use slates_git::object_name::{ObjectFormat, ObjectId};
+use slates_git::pktline::{self, Packet};
 use slates_git::receive::HiddenRefs;
 use slates_git::upload::AGENT;
 use slates_git::v0::{
   AdvertisedRef, Advertisement as V0Advertisement, Capabilities as V0Capabilities,
-  Capability as V0Capability, Version as V0Version,
+  Capability as V0Capability, ClientLine as V0ClientLine, Version as V0Version,
 };
 use slates_git::v2::advertisement::{self as v2_adv, Advertisement as V2Advertisement};
 use slates_git::v2::fetch::Argument as FetchArgument;
@@ -80,14 +81,18 @@ const V0_FILTER: &[u8] = b"filter";
 /// Format: `agent` capability name for protocol v0/v1.
 const V0_AGENT: &[u8] = b"agent";
 
+/// Format: valued capabilities a v0/v1 client may send back (`upload-pack.c`).
+const V0_VALUED: [&[u8]; 3] = [V0_FILTER, OBJECT_FORMAT, V0_AGENT];
+
 /// Format: `blob:none` partial-clone filter spec cached in [`PackCacheKey`].
 const FILTER_BLOB_NONE: &[u8] = b"blob:none";
 
 /// Format: serialization version tag for [`RefSnapshot`] bytes inside the shared cache object.
 const SNAPSHOT_MAGIC: u8 = 1;
 
-/// Format: serialization version tag for [`PackCacheKey`] canonical bytes.
-const PACK_KEY_MAGIC: u8 = 1;
+/// Format: serialization version tag for [`PackCacheKey`] canonical bytes (v2 carries an explicit
+/// [`WireFraming`] discriminant separating protocol versions and sideband modes).
+const PACK_KEY_MAGIC: u8 = 2;
 
 /// Format: domain separator hashing visible ref lists when a principal sees a filtered subset.
 const VISIBLE_REFS_DOMAIN: &[u8] = b"slates.git-cache.visible-refs.v1";
@@ -460,9 +465,32 @@ fn check_v2_command(command: &CommandRequest<'_>, expected: Command, format: Obj
     && command.object_format() == Some(format)
 }
 
-/// Parsed cacheable protocol v2 `fetch` parameters.
-#[derive(Default)]
+/// Negotiated Git wire protocol version and sideband framing mode encoded explicitly in
+/// [`PackCacheKey`] so pre-framed cached wire bytes never mismatch client capabilities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WireFraming {
+  /// Format: wire-key tag for protocol v2 `fetch` with standard `packfile` section (band-1 side-band-64k inside packfile).
+  V2PackfileSideband64k = 1,
+  /// Format: wire-key tag for protocol v2 `fetch` with `sideband-all` (all sections multiplexed on band 1).
+  V2SidebandAll = 2,
+  /// Format: wire-key tag for protocol v0 `fetch` with `side-band-64k` (65520-byte band-1 pkt-lines + flush).
+  V0Sideband64k = 3,
+  /// Format: wire-key tag for protocol v0 `fetch` with legacy `side-band` (1000-byte band-1 pkt-lines + flush).
+  V0Sideband = 4,
+  /// Format: wire-key tag for protocol v0 `fetch` without sideband (raw unframed pack bytes after NAK/shallow).
+  V0Raw = 5,
+  /// Format: wire-key tag for protocol v1 `fetch` with `side-band-64k`.
+  V1Sideband64k = 6,
+  /// Format: wire-key tag for protocol v1 `fetch` with legacy `side-band`.
+  V1Sideband = 7,
+  /// Format: wire-key tag for protocol v1 `fetch` without sideband (raw unframed pack bytes).
+  V1Raw = 8,
+}
+
+/// Parsed cacheable Git `fetch` parameters across protocol v0, v1, and v2.
 struct CacheableFetch<'a> {
+  framing: WireFraming,
   wants: Vec<ObjectId>,
   want_refs: Vec<&'a [u8]>,
   deepen: Option<u32>,
@@ -478,6 +506,24 @@ struct CacheableFetch<'a> {
 }
 
 impl<'a> CacheableFetch<'a> {
+  fn new(framing: WireFraming) -> Self {
+    Self {
+      framing,
+      wants: Vec::new(),
+      want_refs: Vec::new(),
+      deepen: None,
+      blob_none: false,
+      done: false,
+      wait_for_done: false,
+      include_tag: false,
+      thin_pack: false,
+      ofs_delta: false,
+      sideband_all: false,
+      no_progress: false,
+      has_packfile_uris: false,
+    }
+  }
+
   /// Folds one protocol v2 `fetch` argument; returns `false` when the request is not eligible for
   /// fresh pack caching (e.g. non-empty `have`, `shallow`, `deepen-since`, `deepen-not`,
   /// `deepen-relative`, or unsupported filter).
@@ -495,7 +541,10 @@ impl<'a> CacheableFetch<'a> {
       FetchArgument::IncludeTag => self.include_tag = true,
       FetchArgument::ThinPack => self.thin_pack = true,
       FetchArgument::OfsDelta => self.ofs_delta = true,
-      FetchArgument::SidebandAll => self.sideband_all = true,
+      FetchArgument::SidebandAll => {
+        self.sideband_all = true;
+        self.framing = WireFraming::V2SidebandAll;
+      }
       FetchArgument::NoProgress => self.no_progress = true,
       FetchArgument::Deepen(depth) => self.deepen = Some(depth),
       FetchArgument::Filter(FILTER_BLOB_NONE) => self.blob_none = true,
@@ -529,10 +578,172 @@ impl<'a> CacheableFetch<'a> {
   }
 }
 
+/// State folded while scanning a fresh stateless protocol v0/v1 upload-pack request.
+#[derive(Default)]
+struct V0FetchScan {
+  wants: Vec<ObjectId>,
+  deepen: Option<u32>,
+  blob_none: bool,
+  sideband_64k: bool,
+  sideband: bool,
+  thin_pack: bool,
+  ofs_delta: bool,
+  include_tag: bool,
+  no_progress: bool,
+}
+
+impl V0FetchScan {
+  /// Validates and folds one capability list from a protocol v0/v1 `want` line.
+  fn apply_caps(&mut self, caps: V0Capabilities<'_>, format: ObjectFormat) -> bool {
+    for cap in caps.iter() {
+      let allowed = match cap.value {
+        None => V0_FLAGS.contains(&cap.name),
+        Some(value) => {
+          V0_VALUED.contains(&cap.name)
+            && (cap.name != OBJECT_FORMAT || value == format.name().as_bytes())
+        }
+      };
+      if !allowed || cap.name == b"deepen-relative" {
+        return false;
+      }
+      match cap.name {
+        b"side-band-64k" => self.sideband_64k = true,
+        b"side-band" => self.sideband = true,
+        b"thin-pack" => self.thin_pack = true,
+        b"ofs-delta" => self.ofs_delta = true,
+        b"include-tag" => self.include_tag = true,
+        b"no-progress" => self.no_progress = true,
+        _ => {}
+      }
+    }
+    true
+  }
+
+  fn framing(&self, version: Version) -> WireFraming {
+    match (version, self.sideband_64k, self.sideband) {
+      (Version::V1, true, _) => WireFraming::V1Sideband64k,
+      (Version::V1, false, true) => WireFraming::V1Sideband,
+      (Version::V1, false, false) => WireFraming::V1Raw,
+      (_, true, _) => WireFraming::V0Sideband64k,
+      (_, false, true) => WireFraming::V0Sideband,
+      (_, false, false) => WireFraming::V0Raw,
+    }
+  }
+
+  fn into_cacheable(self, version: Version) -> CacheableFetch<'static> {
+    let framing = self.framing(version);
+    CacheableFetch {
+      framing,
+      wants: self.wants,
+      want_refs: Vec::new(),
+      deepen: self.deepen,
+      blob_none: self.blob_none,
+      done: true,
+      wait_for_done: false,
+      include_tag: self.include_tag,
+      thin_pack: self.thin_pack,
+      ofs_delta: self.ofs_delta,
+      sideband_all: false,
+      no_progress: self.no_progress,
+      has_packfile_uris: false,
+    }
+  }
+}
+
+/// Parses a cacheable fresh stateless protocol v0/v1 `fetch` (`haves` empty, `shallow` empty,
+/// ended by `done` with no trailing bytes, valid capabilities, supported filter).
+fn parse_v0_fetch(
+  version: Version,
+  format: ObjectFormat,
+  request_bytes: &[u8],
+) -> Option<CacheableFetch<'static>> {
+  let mut at = 0usize;
+  let mut in_haves = false;
+  let mut scan = V0FetchScan::default();
+  loop {
+    let rest = request_bytes.get(at..)?;
+    let (packet, took) = pktline::read(rest, 0).ok()??;
+    at = at.checked_add(took)?;
+    match (in_haves, packet) {
+      (false, Packet::Flush) => in_haves = true,
+      (false, Packet::Data(data)) => {
+        if !apply_v0_want_line(&mut scan, V0ClientLine::read(data, format).ok()?, format) {
+          return None;
+        }
+      }
+      (true, Packet::Data(data)) => {
+        let line = V0ClientLine::read(data, format).ok()?;
+        if line != V0ClientLine::Done || at != request_bytes.len() || scan.wants.is_empty() {
+          return None;
+        }
+        return Some(scan.into_cacheable(version));
+      }
+      _ => return None,
+    }
+  }
+}
+
+/// Folds one pre-flush protocol v0/v1 client line into `scan`.
+fn apply_v0_want_line(
+  scan: &mut V0FetchScan,
+  line: V0ClientLine<'_>,
+  format: ObjectFormat,
+) -> bool {
+  match line {
+    V0ClientLine::Want { id, capabilities } => {
+      scan.wants.push(id);
+      capabilities.is_none_or(|caps| scan.apply_caps(caps, format))
+    }
+    V0ClientLine::Deepen(depth) => {
+      scan.deepen = Some(depth);
+      true
+    }
+    V0ClientLine::Filter(FILTER_BLOB_NONE) => {
+      scan.blob_none = true;
+      true
+    }
+    V0ClientLine::Shallow(_)
+    | V0ClientLine::DeepenSince(_)
+    | V0ClientLine::DeepenNot(_)
+    | V0ClientLine::Filter(_)
+    | V0ClientLine::Have(_)
+    | V0ClientLine::Done
+    | V0ClientLine::Error(_) => false,
+  }
+}
+
+/// Parses a cacheable fresh protocol v2 `fetch` request.
+fn parse_v2_fetch<'a>(
+  format: ObjectFormat,
+  request_bytes: &'a [u8],
+  room: u64,
+) -> Option<CacheableFetch<'a>> {
+  let mut admission = Admission::new(room);
+  let Request::Command(command) = v2_request::decode(request_bytes, &mut admission).ok()? else {
+    return None;
+  };
+  if !check_v2_command(&command, Command::Fetch, format) {
+    return None;
+  }
+  let Arguments::Fetch(arguments) = command.arguments else {
+    return None;
+  };
+  let mut parsed = CacheableFetch::new(WireFraming::V2PackfileSideband64k);
+  for line in &arguments {
+    if !parsed.apply(line.value) {
+      return None;
+    }
+  }
+  if parsed.wants.is_empty() && parsed.want_refs.is_empty() {
+    return None;
+  }
+  Some(parsed)
+}
+
 impl PackCacheKey {
   /// Parses a Git HTTP upload-pack request and builds a canonical [`PackCacheKey`] when the
-  /// request is a cacheable fresh protocol v2 `fetch` (`have` empty, `shallow` empty, no time/ref
-  /// shallow cuts, no unsupported filter, valid capabilities/format, non-empty wants).
+  /// request is a cacheable fresh protocol v0, v1, or v2 `fetch` (`have` empty, `shallow` empty,
+  /// no time/ref shallow cuts, no unsupported filter, valid capabilities/format, non-empty wants).
   pub(crate) fn parse(
     repository: RepositoryId,
     version: Version,
@@ -541,28 +752,10 @@ impl PackCacheKey {
     request_bytes: &[u8],
     room: u64,
   ) -> Option<Self> {
-    if version != Version::V2 {
-      return None;
-    }
-    let mut admission = Admission::new(room);
-    let Request::Command(command) = v2_request::decode(request_bytes, &mut admission).ok()? else {
-      return None;
+    let parsed = match version {
+      Version::V2 => parse_v2_fetch(format, request_bytes, room)?,
+      Version::V0 | Version::V1 => parse_v0_fetch(version, format, request_bytes)?,
     };
-    if !check_v2_command(&command, Command::Fetch, format) {
-      return None;
-    }
-    let Arguments::Fetch(arguments) = command.arguments else {
-      return None;
-    };
-    let mut parsed = CacheableFetch::default();
-    for line in &arguments {
-      if !parsed.apply(line.value) {
-        return None;
-      }
-    }
-    if parsed.wants.is_empty() && parsed.want_refs.is_empty() {
-      return None;
-    }
     encode_pack_key(repository, format, visible_refs_digest, &parsed)
   }
 }
@@ -576,6 +769,7 @@ fn encode_pack_key(
 ) -> Option<PackCacheKey> {
   let mut encoded = vec![
     PACK_KEY_MAGIC,
+    parsed.framing as u8,
     format_tag(format),
     parsed.flags_byte(),
     u8::from(parsed.has_packfile_uris),

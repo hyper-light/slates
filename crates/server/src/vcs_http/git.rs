@@ -373,6 +373,18 @@ impl<U: Exchange, R: Exchange> Exchange for HalfExchange<U, R> {
     }
   }
 
+  async fn reply_into(
+    &mut self,
+    scratch: &mut Vec<u8>,
+    gone: ClientGone<'_>,
+    emit: impl FnOnce(&[u8]),
+  ) -> Result<bool, Failed> {
+    match self {
+      HalfExchange::Upload(upload) => upload.reply_into(scratch, gone, emit).await,
+      HalfExchange::Receive(receive) => receive.reply_into(scratch, gone, emit).await,
+    }
+  }
+
   fn sent(&mut self, sent: crate::vcs_store::upload::Sent) {
     if let HalfExchange::Upload(upload) = self {
       upload.sent(sent);
@@ -453,6 +465,20 @@ impl<E: Exchange> Exchange for GitExchange<E> {
       return Ok(true);
     }
     self.service.reply(out, gone).await
+  }
+
+  async fn reply_into(
+    &mut self,
+    scratch: &mut Vec<u8>,
+    gone: ClientGone<'_>,
+    emit: impl FnOnce(&[u8]),
+  ) -> Result<bool, Failed> {
+    if !self.prelude.is_empty() {
+      let prelude = std::mem::take(&mut self.prelude);
+      emit(&prelude);
+      return Ok(true);
+    }
+    self.service.reply_into(scratch, gone, emit).await
   }
 
   fn sent(&mut self, sent: crate::vcs_store::upload::Sent) {
@@ -631,6 +657,18 @@ impl<E: Exchange, L: LfsService> Exchange for SiteExchange<E, L> {
     match self {
       SiteExchange::Git(git) => git.reply(out, gone).await,
       SiteExchange::Lfs(lfs) => lfs.reply(out, gone).await,
+    }
+  }
+
+  async fn reply_into(
+    &mut self,
+    scratch: &mut Vec<u8>,
+    gone: ClientGone<'_>,
+    emit: impl FnOnce(&[u8]),
+  ) -> Result<bool, Failed> {
+    match self {
+      SiteExchange::Git(git) => git.reply_into(scratch, gone, emit).await,
+      SiteExchange::Lfs(lfs) => lfs.reply_into(scratch, gone, emit).await,
     }
   }
 

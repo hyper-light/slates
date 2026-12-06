@@ -326,6 +326,22 @@ pub(crate) trait Exchange {
   /// `gone` resolves if the client goes while the reply is made (a git push answered in the reply's turns, which may
   /// run a hook, A-722's keepalive).
   async fn reply(&mut self, out: &mut Vec<u8>, gone: ClientGone<'_>) -> Result<bool, Failed>;
+  /// Streams the reply's next run directly to `emit`, bypassing `scratch` when the exchange holds
+  /// contiguous pre-framed bytes (such as `EdgeCache` pack wire slices). Default implementations
+  /// delegate to [`Exchange::reply`] using `scratch`.
+  async fn reply_into(
+    &mut self,
+    scratch: &mut Vec<u8>,
+    gone: ClientGone<'_>,
+    emit: impl FnOnce(&[u8]),
+  ) -> Result<bool, Failed> {
+    scratch.clear();
+    let more = self.reply(scratch, gone).await?;
+    if !scratch.is_empty() {
+      emit(scratch);
+    }
+    Ok(more)
+  }
   /// Hears one write of what the connection sent while this exchange was served (A-859 part A): its bytes, how long the
   /// peer took them in, and whether the write found the socket full. Nothing by default; git's fetch learns its link's
   /// price from it.
@@ -669,6 +685,19 @@ impl<G: Exchange, H: Exchange, S: Exchange> Exchange for ToolExchange<G, H, S> {
       Self::Git(exchange) => exchange.reply(out, gone).await,
       Self::Hg(exchange) => exchange.reply(out, gone).await,
       Self::Svn(exchange) => exchange.reply(out, gone).await,
+    }
+  }
+
+  async fn reply_into(
+    &mut self,
+    scratch: &mut Vec<u8>,
+    gone: ClientGone<'_>,
+    emit: impl FnOnce(&[u8]),
+  ) -> Result<bool, Failed> {
+    match self {
+      Self::Git(exchange) => exchange.reply_into(scratch, gone, emit).await,
+      Self::Hg(exchange) => exchange.reply_into(scratch, gone, emit).await,
+      Self::Svn(exchange) => exchange.reply_into(scratch, gone, emit).await,
     }
   }
 
@@ -2198,7 +2227,19 @@ impl<S: Site> Parts<S> {
     }
   }
 
-  /// Passes the service's next reply run to the engine, or the reply's end, yielding on streamed runs: one run a turn.
+  /// Sizes the socket's kernel send/receive buffers to one derived client region (`Bounds::room`)
+  /// once when a connection enters multi-turn reply streaming so large cached pack chunks write
+  /// without mid-chunk `EAGAIN` splits on hosts with smaller default loopback buffers.
+  fn reserve_stream_buffers(&self) {
+    if let Some(room) = self.state.with(|state| state.bounds.room)
+      && let Ok(bytes) = usize::try_from(room)
+    {
+      let _ = self.socket.stream.reserve_buffers(bytes);
+    }
+  }
+
+  /// Passes the service's next reply run to the engine, or the reply's end, flushing ready socket
+  /// bytes before yielding on streamed runs so the kernel drains data in parallel with the yield.
   /// The service's reply status and its reply fields go to the engine first, once, before any of the reply.
   async fn reply(&mut self, connection: &mut Connection) -> Flow {
     if !self.give_reply_fields(connection).await {
@@ -2213,19 +2254,52 @@ impl<S: Site> Parts<S> {
       connection.reply_end();
       return Flow::Go;
     }
-    self.reply.clear();
     let gone = ClientGone::watching(&self.socket.stream);
     let was_streamed = started.streamed;
-    let should_yield = match started.exchange.reply(&mut self.reply, gone).await {
+    let mut wrote_any = false;
+    let outcome = started
+      .exchange
+      .reply_into(&mut self.reply, gone, |chunk| {
+        if !chunk.is_empty() {
+          wrote_any = true;
+          connection.reply(chunk);
+        }
+      })
+      .await;
+    let should_yield = self.settle_reply_run(connection, outcome, (was_streamed, wrote_any));
+    if should_yield {
+      if matches!(connection.next_step(), Next::Write)
+        && let Flow::End(why) = self.write(connection).await
+      {
+        return Flow::End(why);
+      }
+      yield_reply_run().await;
+    }
+    Flow::Go
+  }
+
+  /// Applies the result of one [`Exchange::reply_into`] step to `connection` and returns whether
+  /// this streamed reply turn should flush and yield.
+  fn settle_reply_run(
+    &mut self,
+    connection: &mut Connection,
+    outcome: Result<bool, Failed>,
+    (was_streamed, wrote_any): (bool, bool),
+  ) -> bool {
+    match outcome {
       Ok(true) => {
-        started.streamed = true;
-        connection.reply(&self.reply);
+        if let Some(started) = self.service.as_mut() {
+          started.streamed = true;
+        }
+        if !was_streamed {
+          self.reserve_stream_buffers();
+        }
+        if !wrote_any {
+          connection.reply(&[]);
+        }
         true
       }
       Ok(false) => {
-        if !self.reply.is_empty() {
-          connection.reply(&self.reply);
-        }
         self.reply = Vec::new();
         self.service = None;
         connection.reply_end();
@@ -2241,11 +2315,7 @@ impl<S: Site> Parts<S> {
         connection.fail(status);
         false
       }
-    };
-    if should_yield {
-      yield_reply_run().await;
     }
-    Flow::Go
   }
 
   /// Closes the socket's write side for a staged close, which only a refusal begins: the refusal is counted here, as it

@@ -73,6 +73,11 @@ pub(crate) enum RequestChargeRefused {
   StateUnlent,
 }
 
+/// Derived: client regions streamed per warm cached pack turn (`2 × Bounds::room = 512 KiB`),
+/// halving HTTP chunk-framing and yield round-trips while bounding peak per-connection memory under
+/// concurrent fan-out.
+const CACHED_PACK_CHUNK_REGIONS: usize = 2;
+
 /// How long a fetch held past its room waits for its repository's shard to give it more (A-855): the daemon's
 /// observation budget, the longest it waits on any party before judging it, git's keepalive written meanwhile; past it
 /// the refusal is answered as it was before.
@@ -738,6 +743,23 @@ impl<L: StoreLender> Exchange for Upload<L> {
     }
     self.reply_live(out).await
   }
+
+  async fn reply_into(
+    &mut self,
+    scratch: &mut Vec<u8>,
+    _gone: ClientGone<'_>,
+    emit: impl FnOnce(&[u8]),
+  ) -> Result<bool, Failed> {
+    if !matches!(self.cached, CachedReply::None) {
+      return self.reply_cached_into(emit).await;
+    }
+    scratch.clear();
+    let more = self.reply_live(scratch).await?;
+    if !scratch.is_empty() {
+      emit(scratch);
+    }
+    Ok(more)
+  }
 }
 
 /// Outcome of inspecting a `POST /git-upload-pack` request against the read-anywhere cache.
@@ -774,12 +796,13 @@ impl<L: StoreLender> Upload<L> {
     }
   }
 
-  /// Derived chunk ceiling for cached wire streaming: one client edge region (`Bounds::room`),
-  /// floored at one full Git pkt-line (`MAX_LEN`).
+  /// Derived chunk ceiling for cached wire streaming: [`CACHED_PACK_CHUNK_REGIONS`] client edge
+  /// regions (`Bounds::room`), floored at one full Git pkt-line (`MAX_LEN`).
   fn cached_chunk_bytes(&self) -> usize {
     usize::try_from(self.edge_room)
       .unwrap_or(MAX_LEN)
       .max(MAX_LEN)
+      .saturating_mul(CACHED_PACK_CHUNK_REGIONS)
   }
 
   /// Resolves `GET info/refs?service=git-upload-pack` from `EdgeCache`, remote owner, or live store.
@@ -798,20 +821,20 @@ impl<L: StoreLender> Upload<L> {
     Ok(())
   }
 
-  /// Attempts to render `GET info/refs` directly from a generation-validated [`RefSnapshot`].
+  /// Attempts to render `GET info/refs` directly from a generation-validated [`RefSnapshot`]
+  /// without cloning the snapshot's ref list.
   fn try_cached_advertise(&mut self) -> bool {
-    let Some((_, _, snapshot)) = super::cache::fresh_ref_snapshot(&self.repo_name) else {
-      return false;
-    };
-    let rendered = match self.version {
-      Version::V2 => super::cache_wire::render_v2_advertisement(snapshot.format, self.admitted),
-      Version::V0 | Version::V1 => super::cache_wire::render_v0_advertisement(
-        &snapshot,
-        &self.reader,
-        self.version,
-        self.admitted,
-      ),
-    };
+    let version = self.version;
+    let admitted = self.admitted;
+    let reader = &self.reader;
+    let rendered =
+      super::cache::with_ref_snapshot(&self.repo_name, |_, _, snapshot| match version {
+        Version::V2 => super::cache_wire::render_v2_advertisement(snapshot.format, admitted),
+        Version::V0 | Version::V1 => {
+          super::cache_wire::render_v0_advertisement(snapshot, reader, version, admitted)
+        }
+      })
+      .flatten();
     let Some(data) = rendered else {
       return false;
     };
@@ -847,54 +870,52 @@ impl<L: StoreLender> Upload<L> {
     Ok(())
   }
 
-  /// Checks `EdgeCache` for a `POST` (`ls-refs` first, then cacheable fresh `fetch` pack image).
+  /// Checks `EdgeCache` for a `POST` (`ls-refs` first, then cacheable fresh `fetch` pack image)
+  /// without cloning the cached [`RefSnapshot`].
   fn check_post_cache(&mut self, answer_room: u64) -> PostCacheDecision {
-    let snapshot_entry = super::cache::fresh_ref_snapshot(&self.repo_name).or_else(|| {
-      if self.remote_owner.is_none() {
-        self.lender.publish_ref_snapshot(self.repository)
-      } else {
-        None
-      }
-    });
-    let Some((owner_p, owner_gen, snapshot)) = snapshot_entry else {
-      return PostCacheDecision::Plain;
-    };
-    if self.version == Version::V2
-      && let Some(query) =
-        super::cache_wire::parse_v2_ls_refs(&self.request, snapshot.format, answer_room)
-      && let Some(data) =
-        super::cache::serve_cached_ls_refs(&self.repo_name, &self.reader, &query, answer_room)
-    {
-      release_request_buffer(
-        &mut self.lender,
-        &mut self.request,
-        &mut self.charged_request,
-      );
-      super::cache::record_ls_refs_hit();
-      self.cached = CachedReply::Bytes { data, sent: 0 };
-      return PostCacheDecision::Served;
-    }
-    let Some(vis) = super::cache_wire::visible_refs_digest(&snapshot, &self.reader) else {
-      return PostCacheDecision::Plain;
-    };
-    let Some(pack_key) = super::cache_wire::PackCacheKey::parse(
+    let req = (
       self.repository,
       self.version,
-      snapshot.format,
-      vis,
-      &self.request,
+      self.request.as_slice(),
       answer_room,
-    ) else {
-      return PostCacheDecision::Plain;
-    };
-    if let Some(guard) = super::cache::try_open_pack(&pack_key, owner_p, owner_gen) {
-      self.install_pack_hit(guard);
-      return PostCacheDecision::Served;
+    );
+    let lookup =
+      super::cache::lookup_cached_post(&self.repo_name, &self.reader, req).or_else(|| {
+        if self.remote_owner.is_none()
+          && self.lender.publish_ref_snapshot(self.repository).is_some()
+        {
+          super::cache::lookup_cached_post(&self.repo_name, &self.reader, req)
+        } else {
+          None
+        }
+      });
+    match lookup {
+      Some(super::cache::PostLookup::LsRefs(data)) => {
+        release_request_buffer(
+          &mut self.lender,
+          &mut self.request,
+          &mut self.charged_request,
+        );
+        super::cache::record_ls_refs_hit();
+        self.cached = CachedReply::Bytes { data, sent: 0 };
+        PostCacheDecision::Served
+      }
+      Some(super::cache::PostLookup::PackKey {
+        owner_p,
+        owner_gen,
+        key,
+      }) => {
+        if let Some(guard) = super::cache::try_open_pack(&key, owner_p, owner_gen) {
+          self.install_pack_hit(guard);
+          return PostCacheDecision::Served;
+        }
+        if self.remote_owner.is_none() {
+          super::cache::record_pack_miss();
+        }
+        PostCacheDecision::Capture(key, owner_p, owner_gen)
+      }
+      Some(super::cache::PostLookup::Plain) | None => PostCacheDecision::Plain,
     }
-    if self.remote_owner.is_none() {
-      super::cache::record_pack_miss();
-    }
-    PostCacheDecision::Capture(pack_key, owner_p, owner_gen)
   }
 
   /// Switches this exchange into direct zero-FIFO cached pack streaming.
@@ -968,7 +989,52 @@ impl<L: StoreLender> Upload<L> {
       }
       CachedReply::Remote(receiver) => match receiver.recv().await {
         Ok(RemoteReply::Chunk(mut bytes, more)) => {
-          out.append(&mut bytes);
+          if out.is_empty() {
+            *out = bytes;
+          } else {
+            out.append(&mut bytes);
+          }
+          Ok(more)
+        }
+        Ok(RemoteReply::Failed(failed)) => Err(failed),
+        Err(_) => Err(Failed(Status::SERVICE_UNAVAILABLE)),
+      },
+      CachedReply::None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+    }
+  }
+
+  /// Streams one cached or owner-forwarded reply turn directly to `emit` without copying through
+  /// an intermediate connection `Vec<u8>` or zero-filling scratch storage.
+  async fn reply_cached_into(&mut self, emit: impl FnOnce(&[u8])) -> Result<bool, Failed> {
+    let chunk_limit = self.cached_chunk_bytes();
+    match &mut self.cached {
+      CachedReply::Bytes { data, sent } => {
+        let rest = data.get(*sent..).unwrap_or_default();
+        let take = rest.len().min(chunk_limit);
+        if let Some(slice) = rest.get(..take)
+          && !slice.is_empty()
+        {
+          emit(slice);
+        }
+        *sent = sent.saturating_add(take);
+        Ok(*sent < data.len())
+      }
+      CachedReply::Pack {
+        guard,
+        cursor,
+        chunk_bytes,
+      } => {
+        let taken = guard
+          .with_chunk(*cursor, *chunk_bytes, emit)
+          .ok_or(Failed(Status::INTERNAL_SERVER_ERROR))?;
+        *cursor = cursor.saturating_add(taken);
+        Ok(*cursor < guard.len())
+      }
+      CachedReply::Remote(receiver) => match receiver.recv().await {
+        Ok(RemoteReply::Chunk(bytes, more)) => {
+          if !bytes.is_empty() {
+            emit(&bytes);
+          }
           Ok(more)
         }
         Ok(RemoteReply::Failed(failed)) => Err(failed),

@@ -30,7 +30,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use slates_db::catalog::{Principal, RepositoryRecord};
+use slates_db::catalog::{Principal, RepositoryId, RepositoryRecord};
+use slates_git::http::Version;
 use slates_mem::words::{RunId, Width, WordRun, Words};
 use slates_mem::{SparseObject, unlink_handoff};
 use slates_rt::error::RtError;
@@ -39,7 +40,7 @@ use slates_rt::shard::Kept;
 use crate::config::DaemonConfig;
 use crate::vcs_http::git::cache_wire::{
   ALL_REFS_VISIBLE, LsRefsQuery, PackCacheKey, RefSnapshot, decode_snapshot, encode_snapshot,
-  hash_128, render_v2_ls_refs, visible_refs_digest,
+  hash_128, parse_v2_ls_refs, render_v2_ls_refs, visible_refs_digest,
 };
 
 /// Counter: Git protocol v2 `ls-refs` requests answered from the read-anywhere cache. Format: counter name.
@@ -929,25 +930,33 @@ impl EdgeCache {
       .map_or(0, |word| word.load(Ordering::Acquire))
   }
 
-  /// Copies `len` bytes from `offset` in the shared pack pool into `out`.
-  fn read_pack_bytes(&self, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+  /// Reads `len` bytes from `offset` in the shared pack pool into this shard's pre-initialized
+  /// scratch buffer (avoiding per-chunk `memset` and heap allocation) and hands the slice to
+  /// `emit`.
+  fn with_pack_bytes(&self, offset: usize, len: usize, emit: impl FnOnce(&[u8])) -> bool {
     let Ok(sparse) = self.sparse.try_borrow() else {
       return false;
     };
-    let start = out.len();
-    if out.try_reserve(len).is_err() {
-      return false;
-    }
-    out.resize(start.saturating_add(len), 0);
-    let Some(dst) = out.get_mut(start..) else {
-      out.truncate(start);
-      return false;
-    };
-    if sparse.read(offset, dst).is_err() {
-      out.truncate(start);
-      return false;
-    }
-    true
+    PACK_READ_SCRATCH.with(|cell| {
+      let Ok(mut scratch) = cell.try_borrow_mut() else {
+        return false;
+      };
+      if scratch.len() < len {
+        let grow = len.saturating_sub(scratch.len());
+        if scratch.try_reserve(grow).is_err() {
+          return false;
+        }
+        scratch.resize(len, 0);
+      }
+      let Some(dst) = scratch.get_mut(..len) else {
+        return false;
+      };
+      if sparse.read(offset, dst).is_err() {
+        return false;
+      }
+      emit(dst);
+      true
+    })
   }
 
   /// Writes `bytes` into the shared pack pool at `offset`.
@@ -1019,12 +1028,14 @@ impl PackReadGuard {
     self.wire_len
   }
 
-  /// Copies up to `max_bytes` starting at `cursor` into `out`, returning the number of bytes copied.
-  pub(crate) fn copy_chunk(
+  /// Streams up to `max_bytes` starting at `cursor` directly to `emit` through the shard's
+  /// pre-initialized scratch buffer (zero per-chunk zero-fill, zero intermediate `Vec` allocation),
+  /// returning the number of bytes emitted.
+  pub(crate) fn with_chunk(
     &self,
     cursor: usize,
     max_bytes: usize,
-    out: &mut Vec<u8>,
+    emit: impl FnOnce(&[u8]),
   ) -> Option<usize> {
     if cursor >= self.wire_len {
       return Some(0);
@@ -1033,8 +1044,18 @@ impl PackReadGuard {
     let offset = self.wire_offset.checked_add(cursor)?;
     let ok = self
       .cache
-      .with(|cache| cache.read_pack_bytes(offset, take, out))?;
+      .with(|cache| cache.with_pack_bytes(offset, take, emit))?;
     ok.then_some(take)
+  }
+
+  /// Copies up to `max_bytes` starting at `cursor` into `out`, returning the number of bytes copied.
+  pub(crate) fn copy_chunk(
+    &self,
+    cursor: usize,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+  ) -> Option<usize> {
+    self.with_chunk(cursor, max_bytes, |slice| out.extend_from_slice(slice))
   }
 }
 
@@ -1180,6 +1201,9 @@ thread_local! {
   static L1_CREDS: RefCell<L1CredTable> = RefCell::new(L1CredTable::default());
   /// Last observed `(edge_id, db.next_seq, yielded_repositories.len)` on this shard thread.
   static SHARD_OBSERVED: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+  /// Pre-initialized shard-local scratch buffer for reading warm pack slices out of `SparseObject`
+  /// without per-chunk zero-fill or heap allocation.
+  static PACK_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Keeps `cache` on this shard for its life and resets any prior shard-local L1 tables.
@@ -1411,38 +1435,98 @@ fn with_fresh_ref_snapshot<R>(
   })
 }
 
-/// Returns a cloned fresh `(owner_partition, owner_part_gen, RefSnapshot)` for `repo_name`.
-pub(crate) fn fresh_ref_snapshot(repo_name: &str) -> Option<(usize, u64, RefSnapshot)> {
+/// Runs `f` with a borrowed fresh `(owner_partition, owner_part_gen, &RefSnapshot)` for
+/// `repo_name` without cloning the snapshot's ref list.
+pub(crate) fn with_ref_snapshot<R>(
+  repo_name: &str,
+  f: impl FnOnce(usize, u64, &RefSnapshot) -> R,
+) -> Option<R> {
   with_fresh_ref_snapshot(repo_name, |owner_p, owner_gen, entry| {
-    (owner_p, owner_gen, entry.snapshot.clone())
+    f(owner_p, owner_gen, &entry.snapshot)
   })
 }
 
-/// Renders or reuses a shard-local pre-rendered protocol v2 `ls-refs` wire response for `repo_name`
-/// and `principal` against `query` within `room`.
-pub(crate) fn serve_cached_ls_refs(
-  repo_name: &str,
+/// Outcome of inspecting a `POST /git-upload-pack` request directly against the shard-local L1
+/// [`RefSnapshot`] without cloning the ref table.
+pub(crate) enum PostLookup {
+  /// Served completely from the pre-rendered `ls-refs` cache.
+  LsRefs(Vec<u8>),
+  /// Cacheable fresh fetch with its canonical pack key and snapshot generation.
+  PackKey {
+    owner_p: usize,
+    owner_gen: u64,
+    key: PackCacheKey,
+  },
+  /// Snapshot was present and fresh, but the request is not eligible for `ls-refs` or pack caching.
+  Plain,
+}
+
+/// Evaluates `ls-refs` and fresh-fetch [`PackCacheKey`] lookup directly against `entry` without
+/// cloning [`RefSnapshot`].
+fn evaluate_l1_post(
+  entry: &mut L1RefEntry,
+  principal: &Principal,
+  (repository, version, request, room): (RepositoryId, Version, &[u8], u64),
+) -> PostLookup {
+  if version == Version::V2
+    && let Some(query) = parse_v2_ls_refs(request, entry.snapshot.format, room)
+    && let Some(data) = render_or_reuse_ls_refs(entry, principal, &query, room)
+  {
+    return PostLookup::LsRefs(data);
+  }
+  let Some(vis) = visible_refs_digest(&entry.snapshot, principal) else {
+    return PostLookup::Plain;
+  };
+  let Some(key) = PackCacheKey::parse(
+    repository,
+    version,
+    entry.snapshot.format,
+    vis,
+    request,
+    room,
+  ) else {
+    return PostLookup::Plain;
+  };
+  PostLookup::PackKey {
+    owner_p: entry.owner_partition,
+    owner_gen: entry.owner_part_gen,
+    key,
+  }
+}
+
+/// Renders or reuses a shard-local pre-rendered `ls-refs` wire response directly from `entry`.
+fn render_or_reuse_ls_refs(
+  entry: &mut L1RefEntry,
   principal: &Principal,
   query: &LsRefsQuery,
   room: u64,
 ) -> Option<Vec<u8>> {
+  let unrestricted = visible_refs_digest(&entry.snapshot, principal) == Some(ALL_REFS_VISIBLE);
+  if unrestricted && let Some(cached) = entry.rendered_ls_refs.get(query) {
+    return Some(cached.clone());
+  }
+  let rendered = render_v2_ls_refs(&entry.snapshot, principal, query, room)?;
+  if unrestricted {
+    if entry.rendered_ls_refs.len() >= L1_RENDERED_QUERIES_CAP {
+      entry.rendered_ls_refs.clear();
+    }
+    entry
+      .rendered_ls_refs
+      .insert(query.clone(), rendered.clone());
+  }
+  Some(rendered)
+}
+
+/// Inspects a `POST /git-upload-pack` request against the fresh L1/shared [`RefSnapshot`] for
+/// `repo_name` with zero snapshot cloning; returns `None` only when no fresh snapshot exists yet.
+pub(crate) fn lookup_cached_post(
+  repo_name: &str,
+  principal: &Principal,
+  req: (RepositoryId, Version, &[u8], u64),
+) -> Option<PostLookup> {
   with_fresh_ref_snapshot(repo_name, |_, _, entry| {
-    let unrestricted = visible_refs_digest(&entry.snapshot, principal) == Some(ALL_REFS_VISIBLE);
-    if unrestricted && let Some(cached) = entry.rendered_ls_refs.get(query) {
-      return Some(cached.clone());
-    }
-    let rendered = render_v2_ls_refs(&entry.snapshot, principal, query, room)?;
-    if unrestricted {
-      if entry.rendered_ls_refs.len() >= L1_RENDERED_QUERIES_CAP {
-        entry.rendered_ls_refs.clear();
-      }
-      entry
-        .rendered_ls_refs
-        .insert(query.clone(), rendered.clone());
-    }
-    Some(rendered)
+    evaluate_l1_post(entry, principal, req)
   })
-  .flatten()
 }
 
 /// Looks up a pinned [`PackReadGuard`] for `key` at `(owner_partition, owner_part_gen)`.

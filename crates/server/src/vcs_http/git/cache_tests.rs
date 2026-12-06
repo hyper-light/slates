@@ -1323,6 +1323,43 @@ fn run_ssh_push_and_hold_before_yield(
     .expect("spawn SSH push task on owner shard");
 }
 
+fn warm_refs_and_pack_for_commit(
+  daemon: &Daemon,
+  port: u16,
+  repo: &str,
+  c1_id: ObjectId,
+  c1_hex: &str,
+) {
+  let ls_all = ls_refs_body(&[b"symrefs\n"]);
+  for _ in 0..8 {
+    let (st, body) = upload_pack(port, repo, Some(OWNER_TOKEN), Some("version=2"), &ls_all);
+    assert!(st == 200 && String::from_utf8_lossy(&body).contains(c1_hex));
+  }
+  let fetch_c1 = fetch_body(&[c1_id], Some(1), false);
+  for _ in 0..3 {
+    let (st, _) = upload_pack(port, repo, Some(OWNER_TOKEN), Some("version=2"), &fetch_c1);
+    assert_eq!(st, 200);
+  }
+  let (_, _, pack_hits_warm, _) = edge_counters(daemon);
+  assert!(
+    pack_hits_warm >= 1,
+    "non-vacuity: pack cache must be warm before SSH push"
+  );
+}
+
+fn assert_ls_refs_sees_only_commit(port: u16, repo: &str, want_hex: &str, stale_hex: &str) {
+  let ls_all = ls_refs_body(&[b"symrefs\n"]);
+  for _ in 0..8 {
+    let (st, body) = upload_pack(port, repo, Some(OWNER_TOKEN), Some("version=2"), &ls_all);
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(st, 200);
+    assert!(
+      text.contains(want_hex) && !text.contains(stale_hex),
+      "expected immediate HTTP ls-refs to return {want_hex}, got: {text}"
+    );
+  }
+}
+
 /// Regression: SSH `git-receive-pack` (`vcs_ssh::receive::ReceiveCommand` via `ThisShard`) must
 /// synchronously invalidate `EdgeCache` for the owner partition BEFORE flushing its push reply,
 /// never relying on the asynchronous next-tick `spawn_generation_poller`.
@@ -1341,7 +1378,6 @@ fn ssh_receive_pack_synchronously_invalidates_edge_cache_before_reply_flushes() 
   create_repo(&daemon, REPO_PARTITION, &repo);
   enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
 
-  // Push C1 over HTTP and warm EdgeCache (refs + pack) on non-owner shards.
   let (b1_id, b1) = git_object(Kind::Blob, b"ssh-sync-v1\n");
   let (t1_id, t1) = git_object(Kind::Tree, &tree_body(&[("s.txt", b1_id)]));
   let (c1_id, c1) = git_object(Kind::Commit, &commit_body(t1_id, None, 1_700_060_000, "c1"));
@@ -1351,22 +1387,7 @@ fn ssh_receive_pack_synchronously_invalidates_edge_cache_before_reply_flushes() 
     &[(Kind::Blob, &b1), (Kind::Tree, &t1), (Kind::Commit, &c1)],
   );
   assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push1).0, 200);
-
-  let ls_all = ls_refs_body(&[b"symrefs\n"]);
-  for _ in 0..8 {
-    let (st, body) = upload_pack(port, &repo, Some(OWNER_TOKEN), Some("version=2"), &ls_all);
-    assert!(st == 200 && String::from_utf8_lossy(&body).contains(&c1_hex));
-  }
-  let fetch_c1 = fetch_body(&[c1_id], Some(1), false);
-  for _ in 0..3 {
-    let (st, _) = upload_pack(port, &repo, Some(OWNER_TOKEN), Some("version=2"), &fetch_c1);
-    assert_eq!(st, 200);
-  }
-  let (_, _, pack_hits_warm, _) = edge_counters(&daemon);
-  assert!(
-    pack_hits_warm >= 1,
-    "non-vacuity: pack cache must be warm before SSH push"
-  );
+  warm_refs_and_pack_for_commit(&daemon, port, &repo, c1_id, &c1_hex);
 
   let non_owner = (REPO_PARTITION + 1) % usize::from(SHARDS);
   let (gen_before, warm_before) = run_on_shard(&daemon, non_owner, {
@@ -1383,7 +1404,6 @@ fn ssh_receive_pack_synchronously_invalidates_edge_cache_before_reply_flushes() 
     "non-owner must see warm EdgeCache before SSH push"
   );
 
-  // Push C2 over SSH `git-receive-pack` and inspect non-owner BEFORE owner yields.
   let (b2_id, b2) = git_object(Kind::Blob, b"ssh-sync-v2\n");
   let (t2_id, t2) = git_object(Kind::Tree, &tree_body(&[("s.txt", b2_id)]));
   let (c2_id, c2) = git_object(
@@ -1419,27 +1439,12 @@ fn ssh_receive_pack_synchronously_invalidates_edge_cache_before_reply_flushes() 
     ssh_reply.contains("ok refs/heads/main"),
     "expected successful SSH push report, got: {ssh_reply}"
   );
-
   assert!(
-    gen_at_exit > gen_before,
-    "SSH receive-pack must bump owner partition generation synchronously before returning \
-     Exited(0) (before={gen_before}, at_exit={gen_at_exit})"
+    gen_at_exit > gen_before && !non_owner_fresh_before_yield,
+    "SSH receive-pack must bump owner gen ({gen_before} -> {gen_at_exit}) and invalidate \
+     non-owner synchronously before reply flush (fresh={non_owner_fresh_before_yield})"
   );
-  assert!(
-    !non_owner_fresh_before_yield,
-    "non-owner shard must synchronously see EdgeCache invalidated before SSH reply flushes"
-  );
-
-  // End-to-end check: immediate HTTP ls-refs across all shards must see C2, never stale C1.
-  for _ in 0..8 {
-    let (st, body) = upload_pack(port, &repo, Some(OWNER_TOKEN), Some("version=2"), &ls_all);
-    let text = String::from_utf8_lossy(&body);
-    assert_eq!(st, 200);
-    assert!(
-      text.contains(&c2_hex) && !text.contains(&c1_hex),
-      "expected immediate HTTP ls-refs to return C2 ({c2_hex}), got: {text}"
-    );
-  }
+  assert_ls_refs_sees_only_commit(port, &repo, &c2_hex, &c1_hex);
   daemon.stop();
 }
 
@@ -1727,4 +1732,273 @@ fn fresh_depth_one_fetch_skips_encode_while_deepen_and_full_clone_encode() {
       .collect(),
     "full clone pack must contain all 6 objects"
   );
+}
+
+fn v2_fetch_body_with_caps(
+  wants: &[ObjectId],
+  deepen: Option<u32>,
+  blobless: bool,
+  sideband_all: bool,
+) -> Vec<u8> {
+  let mut req = Vec::new();
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut req).expect("cmd");
+  pktline::write(Packet::Data(b"object-format=sha1\n"), &mut req).expect("fmt");
+  pktline::write(Packet::Delim, &mut req).expect("delim");
+  pktline::write(Packet::Data(b"ofs-delta\n"), &mut req).expect("ofs-delta");
+  if sideband_all {
+    pktline::write(Packet::Data(b"sideband-all\n"), &mut req).expect("sideband-all");
+  }
+  if let Some(depth) = deepen {
+    let line = format!("deepen {depth}\n");
+    pktline::write(Packet::Data(line.as_bytes()), &mut req).expect("deepen");
+  }
+  if blobless {
+    pktline::write(Packet::Data(b"filter blob:none\n"), &mut req).expect("filter");
+  }
+  for want in wants {
+    let line = format!("want {want}\n");
+    pktline::write(Packet::Data(line.as_bytes()), &mut req).expect("want");
+  }
+  pktline::write(Packet::Data(b"done\n"), &mut req).expect("done");
+  pktline::write(Packet::Flush, &mut req).expect("flush");
+  req
+}
+
+fn v0_fetch_body(want: ObjectId, caps: &str, deepen: Option<u32>) -> Vec<u8> {
+  let mut req = Vec::new();
+  let first = if caps.is_empty() {
+    format!("want {want}\n")
+  } else {
+    format!("want {want} {caps}\n")
+  };
+  pktline::write(Packet::Data(first.as_bytes()), &mut req).expect("want");
+  if let Some(depth) = deepen {
+    let line = format!("deepen {depth}\n");
+    pktline::write(Packet::Data(line.as_bytes()), &mut req).expect("deepen");
+  }
+  pktline::write(Packet::Flush, &mut req).expect("flush");
+  pktline::write(Packet::Data(b"done\n"), &mut req).expect("done");
+  req
+}
+
+fn extract_pack_from_v0_sideband(wire: &[u8]) -> Vec<u8> {
+  let mut at = 0usize;
+  let mut pack = Vec::new();
+  while at < wire.len() {
+    let Some((pkt, took)) = pktline::read(&wire[at..], 0).expect("pkt") else {
+      break;
+    };
+    at += took;
+    if let Packet::Data(data) = pkt
+      && data.first() == Some(&1)
+    {
+      pack.extend_from_slice(&data[1..]);
+    }
+  }
+  pack
+}
+
+fn assert_all_keys_pairwise_distinct(keys: &[PackCacheKey]) {
+  let unique: std::collections::BTreeSet<&[u8]> =
+    keys.iter().map(|key| key.encoded.as_slice()).collect();
+  assert_eq!(
+    unique.len(),
+    keys.len(),
+    "expected all {} framing/protocol/shallow/filter pack keys to be distinct",
+    keys.len()
+  );
+}
+
+fn fetch_twice_identical(port: u16, repo: &str, protocol: &str, body: &[u8]) -> Vec<u8> {
+  let (st1, w1) = upload_pack(port, repo, Some(OWNER_TOKEN), Some(protocol), body);
+  let (st2, w2) = upload_pack(port, repo, Some(OWNER_TOKEN), Some(protocol), body);
+  assert!(st1 == 200 && st2 == 200 && w1 == w2);
+  w2
+}
+
+fn assert_pack_ids(pack_bytes: &[u8], expected: &std::collections::BTreeSet<ObjectId>) {
+  let actual: std::collections::BTreeSet<ObjectId> =
+    unpack_objects(pack_bytes).into_keys().collect();
+  assert_eq!(&actual, expected);
+}
+
+/// Pre-framed `EdgeCache` wire key separation: protocol v2 standard vs v2 `sideband-all`,
+/// protocol v1 `side-band-64k` vs `side-band` vs raw (non-sideband), protocol v0 vs v1 vs v2,
+/// shallow vs full, and filtered vs unfiltered must produce distinct keys and never leak
+/// mismatched framing across warm HTTP cache hits, with non-vacuity hit/miss counters moving.
+#[test]
+fn pack_cache_key_separates_wire_framing_protocols_shallow_and_filters_with_hit_counters() {
+  use slates_git::http::Version;
+
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  let repo_id = create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+
+  let (b_id, b) = git_object(Kind::Blob, b"wire-framing-separation\n");
+  let (t_id, t) = git_object(Kind::Tree, &tree_body(&[("w.txt", b_id)]));
+  let (c_id, c) = git_object(
+    Kind::Commit,
+    &commit_body(t_id, None, 1_700_080_000, "wire"),
+  );
+  let c_hex = c_id.to_string();
+  let push = build_push_request(
+    &[(ZERO_SHA1, &c_hex, "refs/heads/main")],
+    &[(Kind::Blob, &b), (Kind::Tree, &t), (Kind::Commit, &c)],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push).0, 200);
+
+  let v2_std = v2_fetch_body_with_caps(&[c_id], None, false, false);
+  let v2_sball = v2_fetch_body_with_caps(&[c_id], None, false, true);
+  let v2_d1 = v2_fetch_body_with_caps(&[c_id], Some(1), false, false);
+  let v2_d2 = v2_fetch_body_with_caps(&[c_id], Some(2), false, false);
+  let v2_blobless = v2_fetch_body_with_caps(&[c_id], None, true, false);
+  let v1_sb64k = v0_fetch_body(c_id, "ofs-delta side-band-64k", None);
+  let v1_sb = v0_fetch_body(c_id, "ofs-delta side-band", None);
+  let v1_raw = v0_fetch_body(c_id, "ofs-delta", None);
+
+  let parse_key = |ver: Version, req: &[u8]| {
+    PackCacheKey::parse(
+      repo_id,
+      ver,
+      GitFormat::Sha1,
+      ALL_REFS_VISIBLE,
+      req,
+      ORACLE_ROOM,
+    )
+    .expect("cacheable fetch key")
+  };
+  assert_all_keys_pairwise_distinct(&[
+    parse_key(Version::V2, &v2_std),
+    parse_key(Version::V2, &v2_sball),
+    parse_key(Version::V2, &v2_d1),
+    parse_key(Version::V2, &v2_d2),
+    parse_key(Version::V2, &v2_blobless),
+    parse_key(Version::V1, &v1_sb64k),
+    parse_key(Version::V1, &v1_sb),
+    parse_key(Version::V1, &v1_raw),
+    parse_key(Version::V0, &v1_sb64k),
+    parse_key(Version::V0, &v1_raw),
+  ]);
+
+  assert_eq!(
+    info_refs(port, &repo, Some(OWNER_TOKEN), Some("version=2")).0,
+    200
+  );
+  let expected_ids: std::collections::BTreeSet<ObjectId> = [c_id, t_id, b_id].into_iter().collect();
+
+  let w2 = fetch_twice_identical(port, &repo, "version=2", &v2_std);
+  assert_pack_ids(&extract_pack_from_v2_fetch(&w2), &expected_ids);
+
+  let sb2 = fetch_twice_identical(port, &repo, "version=2", &v2_sball);
+  let (first_pkt, _) = pktline::read(&sb2, 0).expect("pkt").expect("first pkt");
+  assert!(
+    sb2 != w2 && matches!(first_pkt, Packet::Data(d) if d.first() == Some(&1)),
+    "sideband-all wire must differ from standard v2 and multiplex section header on band 1"
+  );
+
+  let v1s2 = fetch_twice_identical(port, &repo, "version=1", &v1_sb64k);
+  assert!(v1s2.starts_with(b"0008NAK\n"));
+  assert_pack_ids(&extract_pack_from_v0_sideband(&v1s2[8..]), &expected_ids);
+
+  let r2 = fetch_twice_identical(port, &repo, "version=1", &v1_raw);
+  assert!(r2.starts_with(b"0008NAK\nPACK"));
+  assert_pack_ids(&r2[8..], &expected_ids);
+
+  let (_, _, pack_hits, pack_misses) = edge_counters(&daemon);
+  daemon.stop();
+  assert!(
+    pack_hits >= 4 && pack_misses >= 4,
+    "non-vacuity: expected >= 4 hits & >= 4 misses across distinct framings, got hits={pack_hits} misses={pack_misses}"
+  );
+}
+
+/// Cold-clone forwarding regression: forwarding a cold upload-pack miss from a non-owner shard to
+/// the owner shard must NOT flood the cross-shard channel with empty `RemoteReply::Chunk(vec![],
+/// true)` frames during choosing/negotiation turns, while streaming exact bytes and populating
+/// `EdgeCache`.
+#[test]
+fn remote_upload_suppresses_empty_choosing_chunks_and_populates_edge_cache() {
+  use crate::vcs_http::git::upload::{RemoteReply, RemoteUploadSpec};
+
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  let repo_id = create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+
+  let (b_id, b) = git_object(Kind::Blob, b"remote-coalesce-check\n");
+  let (t_id, t) = git_object(Kind::Tree, &tree_body(&[("r.txt", b_id)]));
+  let (c_id, c) = git_object(Kind::Commit, &commit_body(t_id, None, 1_700_090_000, "rem"));
+  let c_hex = c_id.to_string();
+  let push = build_push_request(
+    &[(ZERO_SHA1, &c_hex, "refs/heads/main")],
+    &[(Kind::Blob, &b), (Kind::Tree, &t), (Kind::Commit, &c)],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push).0, 200);
+
+  let req_body = fetch_body(&[c_id], None, false);
+  let owner_shard = daemon.shards()[REPO_PARTITION].0;
+  let non_owner = (REPO_PARTITION + 1) % usize::from(SHARDS);
+  let (tx, rx) = std::sync::mpsc::channel();
+  let non_owner_shard = daemon.shards()[non_owner];
+  let spawn_req = slates_rt::task::SpawnRequest::new(
+    Box::pin(async move {
+      let task = slates_rt::futures::spawn(async move {
+        let mut stores = ShardStores;
+        let mut receiver = stores
+          .spawn_remote_post(
+            owner_shard,
+            RemoteUploadSpec {
+              repository: repo_id,
+              reader: owner_principal(),
+              version: slates_git::http::Version::V2,
+              advertise: false,
+              request: req_body,
+              edge_room: ORACLE_ROOM,
+              keepalive_ns: crate::config::GIT_KEEPALIVE_NS,
+            },
+          )
+          .expect("spawn remote post");
+        let mut empty_mid_chunks = 0usize;
+        let mut wire = Vec::new();
+        loop {
+          match receiver.recv().await.expect("remote reply") {
+            RemoteReply::Chunk(bytes, more) => {
+              if bytes.is_empty() && more {
+                empty_mid_chunks += 1;
+              }
+              wire.extend_from_slice(&bytes);
+              if !more {
+                break;
+              }
+            }
+            RemoteReply::Failed(failed) => panic!("remote upload failed: {failed:?}"),
+          }
+        }
+        let _ = tx.send((empty_mid_chunks, wire));
+      })
+      .expect("spawn non-owner remote test task");
+      let _ = slates_rt::futures::detach(task);
+    }),
+    None,
+  );
+  slates_rt::registry::send_control(
+    non_owner_shard.0,
+    slates_rt::control::Control::Spawn(Box::new(spawn_req)),
+  )
+  .expect("send control");
+  let (empty_mid_chunks, wire) = rx.recv_timeout(SOCKET_TIMEOUT).expect("remote test done");
+  daemon.stop();
+
+  assert_eq!(
+    empty_mid_chunks, 0,
+    "owner-shard remote forwarder must never send empty mid-stream RemoteReply::Chunk frames"
+  );
+  let ids: std::collections::BTreeSet<ObjectId> =
+    unpack_objects(&extract_pack_from_v2_fetch(&wire))
+      .into_keys()
+      .collect();
+  assert_eq!(ids, [c_id, t_id, b_id].into_iter().collect());
 }

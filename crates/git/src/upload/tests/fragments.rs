@@ -629,18 +629,7 @@ fn serve_with_counters(
   }
 }
 
-/// Depth=1 shallow pack fast path: a fresh single-tip `deepen 1` fetch must bypass delta search
-/// (`loose_deltas == 0`) while emitting an exact, valid pack containing only the tip snapshot,
-/// while subsequent `--deepen` and full clones still emit exact histories and use normal deltas.
-#[test]
-fn depth_one_shallow_fetch_skips_delta_search_while_preserving_exact_pack_and_deepen() {
-  let old_blob = make_object(
-    crate::object_name::Kind::Blob,
-    b"old history blob\n".to_vec(),
-  );
-  let tree1 = make_tree(&[("old.txt", old_blob.id)]);
-  let commit1 = make_commit(tree1.id, None, "commit 1");
-
+fn build_similar_blobs_pair() -> (Object, Object) {
   let mut body_a = vec![b'x'; 4096];
   for (idx, byte) in body_a.iter_mut().enumerate() {
     *byte = b'a'.wrapping_add(u8::try_from(idx % 23).unwrap());
@@ -654,6 +643,21 @@ fn depth_one_shallow_fetch_skips_delta_search_while_preserving_exact_pack_and_de
     base: blob_a.id,
     depth: 3,
   });
+  (blob_a, blob_b)
+}
+
+/// Depth=1 shallow pack fast path: a fresh single-tip `deepen 1` fetch must bypass delta search
+/// (`loose_deltas == 0`) while emitting an exact, valid pack containing only the tip snapshot,
+/// while subsequent `--deepen` and full clones still emit exact histories and use normal deltas.
+#[test]
+fn depth_one_shallow_fetch_skips_delta_search_while_preserving_exact_pack_and_deepen() {
+  let old_blob = make_object(
+    crate::object_name::Kind::Blob,
+    b"old history blob\n".to_vec(),
+  );
+  let tree1 = make_tree(&[("old.txt", old_blob.id)]);
+  let commit1 = make_commit(tree1.id, None, "commit 1");
+  let (blob_a, blob_b) = build_similar_blobs_pair();
   let tree2 = make_tree(&[("a.txt", blob_a.id), ("b.txt", blob_b.id)]);
   let commit2 = make_commit(tree2.id, Some(commit1.id), "commit 2");
 
