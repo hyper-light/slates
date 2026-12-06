@@ -133,6 +133,144 @@ pub struct PackPlan<'p> {
   /// so `store::Upload` sets delta-search depth to 0 while still reusing whole stored entries and
   /// in-snapshot stored deltas directly.
   pub shallow_snapshot: bool,
+  /// When the entire answer is a single verified self-contained packfile that can be streamed
+  /// verbatim without re-packing (Path A: cold full clone on a clean single-pack repository),
+  /// names its content id and total byte length.
+  pub direct_pack: Option<(slates_vcs::ContentId, u64)>,
+  /// Whether this answer took the whole-repository filtered fast path (Path B: cold filtered clone
+  /// planned directly from `Repository::kinds` without commit/tree walks).
+  pub whole_repo_filtered: bool,
+}
+
+/// Whole-repository cold-clone fast-path plan produced in O(R + landings) microseconds without
+/// walking commits or trees once all 5 reachability/visibility/coverage guards pass.
+pub(super) enum WholeRepoPlan {
+  /// Path A: stream the single verified self-contained packfile verbatim from `ContentStore`.
+  DirectPack(slates_vcs::ContentId, u64),
+  /// Path B: stream `objects` (built directly from `Repository::kinds` + explicitly wanted objects)
+  /// through pack-order emission; `filtered` distinguishes filtered clones (non-vacuity counter).
+  Positions {
+    objects: crate::positions::Positions,
+    filtered: bool,
+  },
+}
+
+/// Evaluates the exact 5-condition whole-repository clone guard in O(R + landings) with zero
+/// object reads:
+/// 1. `haves.is_empty() && shallow.is_empty() && deepen.is_none() && !wants.is_empty()`
+/// 2. `filter` is `None` or per-object and size-free (`BlobNone`, `ObjectType`, size-free `Combine`)
+/// 3. `repository.whole_repo_reachable() && repository.next_position() > 0`
+/// 4. Zero live refs hidden by read policy (`repository.all_live_refs_visible(served.refs)`)
+/// 5. Full live-tip coverage (every live head position in `repository` is in `request.wants`)
+pub(super) fn whole_repo_plan(
+  graph: &StoreGraph<'_>,
+  served: &Served<'_>,
+  request: &negotiation::Request<'_>,
+  ofs_delta: bool,
+) -> Option<WholeRepoPlan> {
+  let repo = served.repository;
+  let eligible = request.haves.is_empty()
+    && request.shallow.is_empty()
+    && request.deepen.is_none()
+    && !request.wants.is_empty()
+    && request
+      .filter
+      .is_none_or(|filter| filter.is_per_object() && !filter.reads_size())
+    && repo.whole_repo_reachable()
+    && repo.next_position() > 0
+    && repo.all_live_refs_visible(served.refs);
+  if !eligible {
+    return None;
+  }
+  let want_positions = sorted_want_positions(graph, request.wants)?;
+  let covers_all_tips = repo
+    .live_head_positions()
+    .all(|pos| want_positions.binary_search(&pos).is_ok());
+  if !covers_all_tips {
+    return None;
+  }
+  if request.filter.is_none()
+    && ofs_delta
+    && !repo.has_unpacked_objects()
+    && let Some((pack_id, meta)) = repo.single_pack()
+    && meta.entry_count == repo.next_position()
+    && !meta.has_external_ref_deltas
+  {
+    return Some(WholeRepoPlan::DirectPack(pack_id, meta.len));
+  }
+  let (objects, filtered) = match request.filter {
+    None => (
+      crate::positions::Positions::span(0, repo.next_position()),
+      false,
+    ),
+    Some(filter) => (
+      whole_repo_filtered_positions(graph, repo, filter, &want_positions),
+      true,
+    ),
+  };
+  Some(WholeRepoPlan::Positions { objects, filtered })
+}
+
+/// Resolves every wanted id to its repository position, returning sorted deduplicated positions
+/// or `None` if any want is missing.
+fn sorted_want_positions(graph: &StoreGraph<'_>, wants: &[ObjectId]) -> Option<Vec<u64>> {
+  use crate::negotiation::Graph as _;
+  let mut positions = Vec::with_capacity(wants.len());
+  for id in wants {
+    positions.push(graph.node(id)?);
+  }
+  positions.sort_unstable();
+  positions.dedup();
+  Some(positions)
+}
+
+/// Builds the exact whole-repository filtered object set in O(landings) from `Repository::kinds`
+/// plus explicitly wanted objects and peeled tag targets (matching `negotiation::objects`).
+fn whole_repo_filtered_positions(
+  graph: &StoreGraph<'_>,
+  repo: &Repository,
+  filter: &Filter,
+  want_positions: &[u64],
+) -> crate::positions::Positions {
+  use crate::negotiation::Graph as _;
+  let mut runs: Vec<(u64, u64)> = Vec::new();
+  for (&start, &(end, kind)) in repo.kinds() {
+    if !filter.admits(kind, 0, 0) || start >= end {
+      continue;
+    }
+    if let Some(last) = runs.last_mut()
+      && last.1 == start
+    {
+      last.1 = end;
+    } else {
+      runs.push((start, end));
+    }
+  }
+  let mut objects = crate::positions::Positions::of_ascending_runs(runs);
+  for &want in want_positions {
+    let mut current = want;
+    loop {
+      match repo.kind_at(current) {
+        Some(crate::object_name::Kind::Tag) => {
+          objects.insert(current);
+          let Some(next) = graph.target(current) else {
+            break;
+          };
+          current = next;
+        }
+        Some(
+          crate::object_name::Kind::Commit
+          | crate::object_name::Kind::Tree
+          | crate::object_name::Kind::Blob,
+        ) => {
+          objects.insert(current);
+          break;
+        }
+        None => break,
+      }
+    }
+  }
+  objects
 }
 
 /// Returns `true` when `request` asks for a fresh single-tip `depth=1` shallow snapshot
@@ -467,7 +605,7 @@ fn serve_with<P: PackSource>(
       .map(Answer::whole)
       .map_err(Refused::plain),
     (Version::V0 | Version::V1, Asked::Request(bytes)) if turns => {
-      v0::answer_in_turns::<P>(served, bytes, admission).map_err(Refused::plain)
+      v0::answer_in_turns(served, bytes, packs, admission).map_err(Refused::plain)
     }
     (Version::V0 | Version::V1, Asked::Request(bytes)) => {
       v0::answer(served, bytes, packs, admission).map_err(Refused::plain)

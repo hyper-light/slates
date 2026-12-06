@@ -41,6 +41,10 @@ pub struct Planned {
   ofs_delta: bool,
   /// Fresh single-tip `depth=1` shallow snapshot (`PackPlan::shallow_snapshot`).
   shallow_snapshot: bool,
+  /// Single verified packfile streamed verbatim (Path A, `PackPlan::direct_pack`).
+  direct_pack: Option<(slates_vcs::ContentId, u64)>,
+  /// Whole-repository filtered fast path (Path B, `PackPlan::whole_repo_filtered`).
+  whole_repo_filtered: bool,
 }
 
 impl Planned {
@@ -68,6 +72,8 @@ impl Planned {
       thin: plan.thin,
       ofs_delta: plan.ofs_delta,
       shallow_snapshot: plan.shallow_snapshot,
+      direct_pack: plan.direct_pack,
+      whole_repo_filtered: plan.whole_repo_filtered,
     })
   }
 }
@@ -95,6 +101,14 @@ impl Answered for Planned {
 
   fn shallow_snapshot(&self) -> bool {
     self.shallow_snapshot
+  }
+
+  fn direct_pack(&self) -> Option<(slates_vcs::ContentId, u64)> {
+    self.direct_pack
+  }
+
+  fn whole_repo_filtered(&self) -> bool {
+    self.whole_repo_filtered
   }
 
   fn admits(&self, kind: Kind, size: u64) -> bool {

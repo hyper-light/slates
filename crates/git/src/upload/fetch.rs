@@ -180,7 +180,14 @@ pub(super) fn answer<P: PackSource>(
     thin: asked.flags.thin,
   };
   let shallow_snapshot = super::is_shallow_snapshot(&request);
-  let answer = if turns {
+  let fast = if asked.flags.done && sparse.dies.is_none() {
+    super::whole_repo_plan(graph, served, &request, asked.flags.ofs_delta)
+  } else {
+    None
+  };
+  let answer = if let Some(whole) = fast {
+    written_whole_repo(served, &asked, whole, packs, sparse, admission).map_err(refused)?
+  } else if turns {
     match negotiation::begin(graph, &request, admission)
       .map_err(|refusal| refused(Refusal::Negotiation(refusal)))?
     {
@@ -374,6 +381,8 @@ fn written<P: PackSource>(
         thin: asked.flags.thin,
         ofs_delta: asked.flags.ofs_delta,
         shallow_snapshot,
+        direct_pack: None,
+        whole_repo_filtered: false,
       };
       let source = packs
         .begin(served, &plan, admission)
@@ -400,6 +409,56 @@ fn written<P: PackSource>(
         .map(|answer| answer.counted(outcome.counters))
     }
   }
+}
+
+/// Streams a whole-repository cold-clone fast-path answer (Path A verbatim pack or Path B
+/// `Repository::kinds` filtered set) directly without commit/tree negotiation turns.
+fn written_whole_repo<P: PackSource>(
+  served: &Served<'_>,
+  asked: &Asked<'_>,
+  whole: super::WholeRepoPlan,
+  packs: &mut P,
+  sparse: sparse::Read,
+  admission: &mut Admission,
+) -> Result<Answer<P::Pack>, Refusal> {
+  let empty = crate::positions::Positions::new();
+  let (objects, direct_pack, whole_repo_filtered) = match whole {
+    super::WholeRepoPlan::DirectPack(pack_id, len) => (empty, Some((pack_id, len)), false),
+    super::WholeRepoPlan::Positions { objects, filtered } => (objects, None, filtered),
+  };
+  let plan = PackPlan {
+    runs: &[],
+    objects: &objects,
+    held: None,
+    filter: asked.filter.as_ref(),
+    thin: asked.flags.thin,
+    ofs_delta: asked.flags.ofs_delta,
+    shallow_snapshot: false,
+    direct_pack,
+    whole_repo_filtered,
+  };
+  let source = packs
+    .begin(served, &plan, admission)
+    .map_err(Refusal::Pack)?;
+  let multiplexed = asked.flags.multiplexed;
+  let header = if multiplexed && asked.flags.uris {
+    Header::AtThePack
+  } else {
+    Header::First
+  };
+  let (bytes, (response, at)) = charged(admission, |out| {
+    before_pack(
+      (None, None),
+      &asked.wanted,
+      served.repository.format(),
+      multiplexed,
+      header,
+      &sparse.said,
+      out,
+    )
+  })?;
+  Answer::streaming(bytes, Framing::V2(response), at, source, admission)
+    .map(|answer| answer.counted(negotiation::Counters::default()))
 }
 
 /// The answer to a fetch still being negotiated (A-745): `ready`'s search, the cut and the choice of the pack's objects

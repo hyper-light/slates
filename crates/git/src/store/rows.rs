@@ -119,6 +119,19 @@ pub struct RowKey {
 }
 
 impl RowKey {
+  /// Constructs a stack-allocated key from `bytes` when it fits within [`MAX_KEY_BYTES`].
+  pub fn from_slice(slice: &[u8]) -> Option<RowKey> {
+    if slice.len() > MAX_KEY_BYTES {
+      return None;
+    }
+    let mut bytes = [0u8; MAX_KEY_BYTES];
+    bytes.get_mut(..slice.len())?.copy_from_slice(slice);
+    Some(RowKey {
+      bytes,
+      len: slice.len(),
+    })
+  }
+
   /// The live key bytes.
   pub fn as_slice(&self) -> &[u8] {
     self.bytes.get(..self.len).unwrap_or_default()
@@ -429,6 +442,32 @@ pub fn decode_position(payload: &[u8]) -> Option<u64> {
   fields.word()
 }
 
+/// Decodes only `(kind, len, position, pack)` from an object row payload without decoding commit
+/// parent lists or allocating on the heap, used by pack-order streaming (`store::upload`).
+pub fn decode_order_meta(payload: &[u8]) -> Option<(Kind, u64, u64, Option<PackedRow>)> {
+  let (&marked, rest) = payload.split_first()?;
+  let kind = kind_of(marked & !IN_PACK)?;
+  let mut fields = Fields { bytes: rest };
+  let (len, position) = (fields.word()?, fields.word()?);
+  let pack = if marked & IN_PACK != 0 {
+    let (offset, raw_len, crc, base) = (
+      fields.word()?,
+      fields.word()?,
+      fields.word()?,
+      fields.word()?,
+    );
+    Some(PackedRow {
+      offset,
+      len: raw_len,
+      crc: u32::try_from(crc).ok()?,
+      base: base.checked_sub(1),
+    })
+  } else {
+    None
+  };
+  Some((kind, len, position, pack))
+}
+
 /// Decodes only the byte length of an object row payload without allocating.
 pub fn decode_len(payload: &[u8]) -> Option<u64> {
   let (&marked, rest) = payload.split_first()?;
@@ -565,6 +604,10 @@ mod tests {
     assert_eq!(decode(&encoded), Some(row));
     assert_eq!(decode_position(&encoded), Some(99));
     assert_eq!(decode_len(&encoded), Some(321));
+    assert_eq!(
+      decode_order_meta(&encoded),
+      Some((Kind::Commit, 321, 99, packed))
+    );
     assert_eq!(
       decode_commit_header(&encoded),
       Some((55, 1_700_000_000, 12))

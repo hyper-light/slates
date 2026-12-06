@@ -372,6 +372,8 @@ fn a_pack_through_the_source_is_read_from_the_kept_parts() {
     thin: false,
     ofs_delta: true,
     shallow_snapshot: false,
+    direct_pack: None,
+    whole_repo_filtered: false,
   };
   let served = serving(&fixture, &REFS, MAIN_REF);
   let mut clock = Ticks(0);
@@ -418,6 +420,8 @@ fn a_plan_past_its_admission_is_refused() {
     thin: true,
     ofs_delta: true,
     shallow_snapshot: false,
+    direct_pack: None,
+    whole_repo_filtered: false,
   };
   let served = serving(&fixture, &REFS, MAIN_REF);
   let mut clock = Ticks(0);
@@ -449,6 +453,8 @@ fn a745_a_plans_objects_are_charged_as_runs_never_an_object_at_a_time() {
       thin: true,
       ofs_delta: true,
       shallow_snapshot: false,
+      direct_pack: None,
+      whole_repo_filtered: false,
     };
     let served = serving(&fixture, &REFS, MAIN_REF);
     let mut clock = Ticks(0);
@@ -497,6 +503,8 @@ fn a745_a_deepenings_scattered_objects_are_planned_within_a_slices_room() {
     thin: true,
     ofs_delta: true,
     shallow_snapshot: false,
+    direct_pack: None,
+    whole_repo_filtered: false,
   };
   let served = serving(&fixture, &REFS, MAIN_REF);
   let mut clock = Ticks(0);

@@ -606,6 +606,17 @@ fn with_pack<P: PackSource>(
     sparse: sparse.patterns.as_ref(),
     ..*request
   };
+  if sparse.dies.is_none()
+    && let Some(whole) = super::whole_repo_plan(graph, served, &request, chosen.ofs_delta)
+  {
+    return stream_whole_repo_v0(
+      (served, request.filter),
+      (head, chosen, &sparse.said),
+      whole,
+      packs,
+      admission,
+    );
+  }
   let outcome = negotiation::negotiate(graph, &request, admission).map_err(Refusal::Negotiation)?;
   let negotiation::Answer::Pack(pack) = outcome.answer else {
     return Ok(Answer::whole(head).counted(outcome.counters));
@@ -626,12 +637,48 @@ fn with_pack<P: PackSource>(
     thin: chosen.thin,
     ofs_delta: chosen.ofs_delta,
     shallow_snapshot: super::is_shallow_snapshot(&request),
+    direct_pack: None,
+    whole_repo_filtered: false,
   };
   let source = packs
     .begin(served, &plan, admission)
     .map_err(Refusal::Pack)?;
   Answer::streaming(head, chosen.framing, 0, source, admission)
     .map(|answer| answer.counted(outcome.counters))
+}
+
+/// Streams a whole-repository cold-clone fast-path answer (Path A or Path B) for protocol v0/v1.
+fn stream_whole_repo_v0<P: PackSource>(
+  (served, filter): (&Served<'_>, Option<&Filter>),
+  (mut head, chosen, said): (Vec<u8>, Chosen, &answer::Said),
+  whole: super::WholeRepoPlan,
+  packs: &mut P,
+  admission: &mut Admission,
+) -> Result<Answer<P::Pack>, Refusal> {
+  if chosen.framing.is_banded() {
+    answer::relay(said, &mut head, admission)?;
+  }
+  let empty = crate::positions::Positions::new();
+  let (objects, direct_pack, whole_repo_filtered) = match whole {
+    super::WholeRepoPlan::DirectPack(pack_id, len) => (empty, Some((pack_id, len)), false),
+    super::WholeRepoPlan::Positions { objects, filtered } => (objects, None, filtered),
+  };
+  let plan = PackPlan {
+    runs: &[],
+    objects: &objects,
+    held: None,
+    filter,
+    thin: chosen.thin,
+    ofs_delta: chosen.ofs_delta,
+    shallow_snapshot: false,
+    direct_pack,
+    whole_repo_filtered,
+  };
+  let source = packs
+    .begin(served, &plan, admission)
+    .map_err(Refusal::Pack)?;
+  Answer::streaming(head, chosen.framing, 0, source, admission)
+    .map(|answer| answer.counted(negotiation::Counters::default()))
 }
 
 /// What the haves have taught the server so far, have by have (`get_common_commits`, `do_got_oid`).
@@ -817,6 +864,7 @@ fn at_flush(
 pub(super) fn answer_in_turns<P: PackSource>(
   served: &Served<'_>,
   bytes: &[u8],
+  packs: &mut P,
   admission: &mut Admission,
 ) -> Result<Answer<P::Pack>, Refusal> {
   refs::check_order(served.refs)?;
@@ -860,6 +908,24 @@ pub(super) fn answer_in_turns<P: PackSource>(
     include_tag: chosen.include_tag,
     thin: chosen.thin,
   };
+  if asked.done
+    && sparse.dies.is_none()
+    && let Some(whole) = super::whole_repo_plan(&graph, served, &request, chosen.ofs_delta)
+  {
+    if let Some(fault) = graph.fault() {
+      return Err(Refusal::Store(fault));
+    }
+    let (head, ()) = charged(admission, |out| {
+      ServerLine::Nak.write(out).map_err(Refusal::Write)
+    })?;
+    return stream_whole_repo_v0(
+      (served, filter.as_ref()),
+      (head, chosen, &sparse.said),
+      whole,
+      packs,
+      admission,
+    );
+  }
   let deepens = request.deepen.is_some();
   let shallow_snapshot = super::is_shallow_snapshot(&request);
   let begun = negotiation::begin(&graph, &request, admission).map_err(Refusal::Negotiation)?;

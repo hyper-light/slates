@@ -380,8 +380,9 @@ fn an_object_past_a_window_gets_a_delta_exactly_when_its_search_fits_the_admissi
   let (repository, objects) = two_large_files(format, &mut store);
   let (first, second) = (objects[2].content.len(), objects[3].content.len());
   // A-859: the loose stage's table of where each object it sends begins, a word pair an object, charged once; and
-  // A-864's piece 1, its order, three words an object.
-  let table = to_u64(objects.len() * (size_of::<(u64, u64)>() + size_of::<(u64, u64, u64)>()));
+  // A-864's piece 1, its order of cached entry metadata (`ORDER_ENTRY_BYTES` an object).
+  let table =
+    to_u64(objects.len() * (size_of::<(u64, u64)>() + crate::store::upload::ORDER_ENTRY_BYTES));
   let charge = to_u64(first + second) + Search::held_most(first, second) + table;
   let mut answer = Answer::objects(&repository.brought(&store, 1, 0).unwrap());
   for ofs in [true, false] {

@@ -142,6 +142,17 @@ pub trait Answered {
   fn shallow_snapshot(&self) -> bool {
     false
   }
+  /// When the entire answer is a single verified self-contained packfile that can be streamed
+  /// verbatim without re-packing (Path A: cold full clone on a clean single-pack repository),
+  /// returns its content id and byte length.
+  fn direct_pack(&self) -> Option<(ContentId, u64)> {
+    None
+  }
+  /// Whether this answer took the whole-repository filtered fast path (Path B: cold filtered clone
+  /// over `Repository::kinds` without walking commits or trees).
+  fn whole_repo_filtered(&self) -> bool {
+    false
+  }
   /// Whether the request's filter sends an object of `kind` and `size` that a run brought (A-615's per-object filter,
   /// which decides by kind and size alone, sending a smaller object wherever it sends a larger one); every one with no
   /// filter.
@@ -222,6 +233,10 @@ pub struct UploadCounters {
   /// The most of a part's entries in position order one unit of marking its wanted entries read: a window's worth of
   /// handles at most, however many entries the part holds (module docs, **Slices**).
   pub marks_read_most: u64,
+  /// Cold full clones served verbatim from a verified single-pack file without re-packing (Path A).
+  pub direct_pack_streams: u64,
+  /// Cold filtered clones planned directly from `Repository::kinds` without commit/tree walks (Path B).
+  pub whole_repo_filtered_clones: u64,
 }
 
 /// What the loose stage does with an object's pushed entry (A-859).
@@ -249,8 +264,49 @@ enum DeltaReuse {
   Stopped,
 }
 
+/// Format: sentinel [`OrderedEntry::pack`] ordinal marking an object stored whole outside any
+/// packfile; pack ordinals start at 0 and are bounded by landed packs (< `u32::MAX`).
+const WHOLE_PACK_ORDINAL: u32 = u32::MAX;
+
+/// Derived: byte footprint of one [`OrderedEntry`] charged to the request's admission in
+/// `Stage::Order` / `Stage::OrderScan`.
+#[cfg(test)]
+pub(crate) const ORDER_ENTRY_BYTES: usize = size_of::<OrderedEntry>();
+
+/// Cached index row metadata for one loose object ordered by `(pack, offset, position)` so
+/// [`Upload::loose`] reuses packed entries directly without a second LSM index lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OrderedEntry {
+  pack: u32,
+  offset: u64,
+  position: u64,
+  kind: Kind,
+  obj_len: u64,
+  raw_len: u64,
+  crc: u32,
+  base_plus_one: u64,
+}
+
+impl Ord for OrderedEntry {
+  fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+    (self.pack, self.offset, self.position).cmp(&(other.pack, other.offset, other.position))
+  }
+}
+
+impl PartialOrd for OrderedEntry {
+  fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
 /// Where the stream is (module docs).
 enum Stage {
+  /// Verbatim streaming of a verified self-contained packfile from `ContentStore` (Path A).
+  DirectPack {
+    content: ContentId,
+    len: u64,
+    from: u64,
+  },
   /// Reading the answer's objects into the wanted set, from its kept unit `next` (a run, a listed position or a table
   /// word, as its form keeps them).
   Objects { next: usize },
@@ -278,6 +334,9 @@ enum Stage {
     from: u64,
     offered: BTreeSet<(u64, u64, bool)>,
   },
+  /// Sequential scan over object rows `[b"o", b"p")` populating [`Upload::order`] without random
+  /// `Index::get` probes or position-row reads when `wanted.len() * ceil_log2(N) >= N`.
+  OrderScan { after: Option<rows::RowKey> },
   /// Reading where each object no part covered lies, from position `from` on, into the loose stage's order (A-864's
   /// piece 1: a pack's objects in the pack's own order).
   Order { from: u64 },
@@ -473,13 +532,18 @@ pub struct Upload<A> {
   /// written before it): a pushed delta whose base is still wanted and not yet placed, and its base above it; as deep
   /// as the deepest chain any push carried (`Repository::learned_depth`), a word an object charged with the stage's.
   ahead: Vec<u64>,
-  /// The objects no part covered, in the order the loose stage sends them ([`Upload::order_unit`]): each by its pack's
-  /// ordinal (`packs`), its offset there and its position, those held whole last by position.
-  order: Vec<(u64, u64, u64)>,
+  /// The objects no part covered, in the order the loose stage sends them ([`Upload::order_unit`]
+  /// or [`Upload::order_scan_unit`]): cached entry metadata ordered by `(pack, offset, position)`
+  /// so [`Upload::loose`] avoids a second LSM lookup per object.
+  order: Vec<OrderedEntry>,
   /// Each pack the loose stage's objects lie in, by its ordinal in `order`, in the order first met.
-  packs: BTreeMap<ContentId, u64>,
+  packs: BTreeMap<ContentId, u32>,
   /// The same packs by ordinal, each with its length.
   pack_lens: Vec<(ContentId, u64)>,
+  /// Whether [`UploadCounters::direct_pack_streams`] was counted on the first direct-pack turn.
+  direct_counted: bool,
+  /// Whether [`UploadCounters::whole_repo_filtered_clones`] was counted on the first filtered turn.
+  filtered_counted: bool,
   /// The let-go window a unit met and stopped at, its work kept to be taken again once it is brought back (goal 93
   /// item 2a's look-ahead, A-864 piece 2): taken by [`Upload::waiting`].
   waiting: core::cell::Cell<Option<packed::Waited>>,
@@ -525,6 +589,18 @@ enum ReuseHeader {
   Unreadable,
 }
 
+/// Outcome of attempting direct reuse from cached [`OrderedEntry`] metadata in [`Upload::loose`].
+enum FastReuse {
+  /// Handled completely without touching the LSM index; proceed to this stage.
+  Done(Stage),
+  /// Kept CRC32 missed or header could not be reused: fetch full row and rebuild/verify entry.
+  Rebuild,
+  /// Entry cannot be reused as-is (e.g., delta base unavailable): fetch full row and encode afresh.
+  Encode,
+  /// Cached metadata does not apply (whole object, `ahead` base, or test override).
+  NotApplicable,
+}
+
 /// Outcome of verifying a reused packed entry's raw CRC32 across let-go windows.
 enum CrcChecked {
   /// Raw bytes matched the kept CRC32: header and compressed data start offset.
@@ -548,11 +624,21 @@ impl<A: Answered> Upload<A> {
     let sends_all = KINDS.iter().all(|kind| answer.admits(*kind, u64::MAX));
     let encoder = Encoder::new(answer.ofs_delta());
     let format = repository.format();
+    let direct = answer.direct_pack();
+    let stage = match direct {
+      Some((content, len)) => Stage::DirectPack {
+        content,
+        len,
+        from: 0,
+      },
+      None => Stage::Objects { next: 0 },
+    };
+    let hasher = direct.is_none().then(|| Hasher::pack_checksum(format));
     Upload {
       answer,
       format,
       sends_all,
-      stage: Stage::Objects { next: 0 },
+      stage,
       wanted: Positions::new(),
       reading: None,
       sent: Positions::new(),
@@ -560,7 +646,7 @@ impl<A: Answered> Upload<A> {
       counted: 0,
       entries: 0,
       at: 0,
-      hasher: Some(Hasher::pack_checksum(format)),
+      hasher,
       window,
       levels,
       depth,
@@ -571,6 +657,8 @@ impl<A: Answered> Upload<A> {
       order: Vec::new(),
       packs: BTreeMap::new(),
       pack_lens: Vec::new(),
+      direct_counted: false,
+      filtered_counted: false,
       waiting: core::cell::Cell::new(None),
       last_stop: None,
       checking: None,
@@ -606,6 +694,11 @@ impl<A: Answered> Upload<A> {
     } = turn;
     let start = clock.now_ns();
     self.counters.turns = self.counters.turns.saturating_add(1);
+    if !self.filtered_counted && self.answer.whole_repo_filtered() {
+      self.filtered_counted = true;
+      self.counters.whole_repo_filtered_clones =
+        self.counters.whole_repo_filtered_clones.saturating_add(1);
+    }
     let mut context = Context {
       repository,
       store,
@@ -619,7 +712,14 @@ impl<A: Answered> Upload<A> {
         // A unit met a let-go window and stopped, nothing of it written: the turn ends, the window to be brought back.
         Ok(Progress::More) if self.is_waiting() => return Ok(Progress::More),
         // A unit done: a later stop, at any window, is waited for again.
-        Ok(Progress::More) => self.last_stop = None,
+        Ok(Progress::More) => {
+          self.last_stop = None;
+          // Direct pack streaming copies one ContentStore window per turn so `Streamed::written`
+          // stays strictly bounded by `store.window()` rather than buffering the whole packfile.
+          if matches!(self.stage, Stage::DirectPack { .. }) {
+            return Ok(Progress::More);
+          }
+        }
         Err(refused) => {
           self.stage = Stage::Refused(refused);
           return Err(refused);
@@ -657,6 +757,9 @@ impl<A: Answered> Upload<A> {
     out: &mut impl Out,
   ) -> Result<Stage, StoreRefused> {
     match stage {
+      Stage::DirectPack { content, len, from } => {
+        self.copy_direct_pack_window(cx.store, (content, len, from), out)
+      }
       Stage::Objects { next } => self.read_objects(cx, next),
       Stage::Gather { run, version, from } => self.gather(cx, (run, version, from)),
       Stage::Header => self.header(out),
@@ -668,6 +771,7 @@ impl<A: Answered> Upload<A> {
       Stage::CoverFrom => Ok(self.cover_from(cx)),
       Stage::Cover { greens, at, part } => self.cover(cx, greens, at, part),
       Stage::Holders { from, offered } => self.holders(cx, from, offered),
+      Stage::OrderScan { after } => self.order_scan_unit(cx, after),
       Stage::Order { from } => self.order_unit(cx, from),
       Stage::Loose { from } => self.loose(cx, from, out),
       Stage::Trailer => self.trailer(out),
@@ -1197,9 +1301,80 @@ impl<A: Answered> Upload<A> {
     Ok(Some(Pending::Deflate(deflating)))
   }
 
+  /// Streams one `ContentStore` window of a verified self-contained packfile verbatim without
+  /// re-hashing or re-packing (Path A), stopping cleanly on any evicted (`Away`) window for
+  /// `read_ahead` bring-back.
+  fn copy_direct_pack_window(
+    &mut self,
+    store: &ContentStore,
+    (content, len, from): (ContentId, u64, u64),
+    out: &mut impl Out,
+  ) -> Result<Stage, StoreRefused> {
+    if from == 0 && !self.direct_counted {
+      self.direct_counted = true;
+      self.counters.direct_pack_streams = self.counters.direct_pack_streams.saturating_add(1);
+    }
+    if from >= len {
+      return Ok(Stage::Done);
+    }
+    let window = to_u64(store.window());
+    let index = from.checked_div(window).unwrap_or(0);
+    let start = index.saturating_mul(window);
+    let Some(bytes) = store.window_at(&content, len, index) else {
+      let waited = packed::Waited {
+        pack: content,
+        len,
+        offset: from,
+      };
+      if store.away_window(&content, len, from).is_some() && self.stop_at(store, waited) {
+        return Ok(Stage::DirectPack { content, len, from });
+      }
+      return Err(StoreRefused::FragmentUnreadable);
+    };
+    let upto = len.min(start.saturating_add(to_u64(bytes.len())));
+    let piece = within(
+      &bytes,
+      from.saturating_sub(start),
+      upto.saturating_sub(start),
+    )?;
+    if upto <= from {
+      return Err(StoreRefused::FragmentUnreadable);
+    }
+    out.put(piece);
+    self.at = self.at.saturating_add(to_u64(piece.len()));
+    Ok(if upto >= len {
+      Stage::Done
+    } else {
+      Stage::DirectPack {
+        content,
+        len,
+        from: upto,
+      }
+    })
+  }
+
+  /// Chooses between sequential `[b"o", b"p")` index scan (`OrderScan`) and contiguous-run
+  /// position-range lookups (`Order`) using the analytical crossover `k * ceil_log2(N) >= N` (R3).
+  fn begin_order(&self, cx: &Context<'_>) -> Stage {
+    if self.wanted.is_empty() {
+      return Stage::Loose { from: 0 };
+    }
+    let total = cx.repository.next_position().max(1);
+    let log_total = u64::from(u64::BITS.saturating_sub(total.leading_zeros())).max(1);
+    if self.wanted.len().saturating_mul(log_total) >= total {
+      Stage::OrderScan { after: None }
+    } else {
+      Stage::Order { from: 0 }
+    }
+  }
+
   /// The greens whose kept parts may cover what is left: those a head of whose versions is still wanted, the largest
-  /// base pack first (module docs, **What it sends** 2).
+  /// base pack first (module docs, **What it sends** 2). Skips cover and holders directly when no kept fragments or
+  /// base packs exist in the repository.
   fn cover_from(&self, cx: &Context<'_>) -> Stage {
+    if cx.repository.kept_fragment_bytes() == 0 && !cx.repository.has_base_packs() {
+      return self.begin_order(cx);
+    }
     let mut wanted: Vec<u64> = cx
       .repository
       .heads()
@@ -1228,6 +1403,9 @@ impl<A: Answered> Upload<A> {
     part: Part,
   ) -> Result<Stage, StoreRefused> {
     let Some(green) = greens.get(at).copied() else {
+      if cx.repository.kept_fragment_bytes() == 0 {
+        return Ok(self.begin_order(cx));
+      }
       return Ok(Stage::Holders {
         from: 0,
         offered: BTreeSet::new(),
@@ -1247,7 +1425,7 @@ impl<A: Answered> Upload<A> {
   }
 
   /// One object still wanted (module docs, **What it sends** 2): the parts of the version its row says brought it
-  /// offered, once each.
+  /// offered, once each, reading kind from `Repository::kind_at` with zero index lookups.
   fn holders(
     &mut self,
     cx: &Context<'_>,
@@ -1255,10 +1433,13 @@ impl<A: Answered> Upload<A> {
     mut offered: BTreeSet<(u64, u64, bool)>,
   ) -> Result<Stage, StoreRefused> {
     let Some(position) = self.wanted.next_from(from) else {
-      return Ok(Stage::Order { from: 0 });
+      return Ok(self.begin_order(cx));
     };
-    let (_, row, _) = cx.repository.stored_at(cx.store, position)?;
-    let blobs = row.kind == Kind::Blob;
+    let kind = cx
+      .repository
+      .kind_at(position)
+      .ok_or(StoreRefused::NoPosition { position })?;
+    let blobs = kind == Kind::Blob;
     if let Some((green, version)) = cx.repository.bringer_of(position)
       && offered.insert((green, version, blobs))
       && let Ok(version) = usize::try_from(version)
@@ -1379,44 +1560,173 @@ impl<A: Answered> Upload<A> {
         offset: *from,
       });
     }
+    if let Stage::DirectPack { content, len, from } = self.stage {
+      return Some(packed::Waited {
+        pack: content,
+        len,
+        offset: from,
+      });
+    }
     let Stage::Loose { from } = self.stage else {
       return None;
     };
-    let (pack, offset, _) = *self.order.get(usize::try_from(from).ok()?)?;
-    let (pack, len) = *self.pack_lens.get(usize::try_from(pack).ok()?)?;
-    Some(packed::Waited { pack, len, offset })
+    let entry = *self.order.get(usize::try_from(from).ok()?)?;
+    let (pack, len) = *self.pack_lens.get(usize::try_from(entry.pack).ok()?)?;
+    Some(packed::Waited {
+      pack,
+      len,
+      offset: entry.offset,
+    })
   }
 
-  /// One unit of the loose stage's order (A-864's piece 1; main 01a20182's ruling of 2026-11-22): where the next object
-  /// no part covered lies read from its row, the object noted by its pack and offset there, or last by its position for
-  /// one held whole; with none left, the order sorted, so the loose stage reads each pack's entries in the pack's own
-  /// order, front to back (as git writes the entries it reuses), its bases before their offset deltas and each window
-  /// wanted once. Each object noted is charged three words to the request's admission (a pack's ordinal, an offset and
-  /// a position: 24 bytes an object, 3.6 MB for git/git's 150,000).
+  /// Registers `pack` (with `len`) in `self.packs`/`self.pack_lens`, returning its `u32` ordinal.
+  fn pack_ordinal(&mut self, pack: ContentId, len: u64) -> Result<u32, StoreRefused> {
+    if let Some(&ordinal) = self.packs.get(&pack) {
+      return Ok(ordinal);
+    }
+    let ordinal = u32::try_from(self.pack_lens.len()).map_err(|_| StoreRefused::PackTooLarge)?;
+    self.pack_lens.push((pack, len));
+    self.packs.insert(pack, ordinal);
+    Ok(ordinal)
+  }
+
+  /// Charges and appends one [`OrderedEntry`] decoded from an index object row.
+  fn push_ordered_meta(
+    &mut self,
+    cx: &mut Context<'_>,
+    content: ContentId,
+    (kind, obj_len, position, packed): (Kind, u64, u64, Option<rows::PackedRow>),
+  ) -> Result<(), StoreRefused> {
+    cx.admission
+      .charge_items::<OrderedEntry>(1)
+      .map_err(|_| StoreRefused::PackTooLarge)?;
+    let entry = match packed {
+      Some(packed) => {
+        let len = cx.repository.pack_len(&content);
+        let pack = self.pack_ordinal(content, len)?;
+        OrderedEntry {
+          pack,
+          offset: packed.offset,
+          position,
+          kind,
+          obj_len,
+          raw_len: packed.len,
+          crc: packed.crc,
+          base_plus_one: packed.base.map_or(0, |b| b.saturating_add(1)),
+        }
+      }
+      None => OrderedEntry {
+        pack: WHOLE_PACK_ORDINAL,
+        offset: position,
+        position,
+        kind,
+        obj_len,
+        raw_len: 0,
+        crc: 0,
+        base_plus_one: 0,
+      },
+    };
+    self.order.push(entry);
+    Ok(())
+  }
+
+  /// One unit of sequential `[b"o", b"p")` index scanning (`Stage::OrderScan`): streams up to a
+  /// window's worth of object rows sequentially, keeping every row whose position is in
+  /// `self.wanted` with zero random `Index::get` probes and zero position-row reads.
+  fn order_scan_unit(
+    &mut self,
+    cx: &mut Context<'_>,
+    after: Option<rows::RowKey>,
+  ) -> Result<Stage, StoreRefused> {
+    let start: &[u8] = after
+      .as_ref()
+      .map_or(&[rows::OBJECT_KEY], rows::RowKey::as_slice);
+    let end = &[rows::POSITION_KEY];
+    let limit = handles(cx.store).max(1);
+    let mut scanned = 0_usize;
+    for row in cx.repository.index().iter_range(cx.store, (start, end)) {
+      if after
+        .as_ref()
+        .is_some_and(|prev| row.key() == prev.as_slice())
+      {
+        continue;
+      }
+      scanned = scanned.saturating_add(1);
+      let key = row.key();
+      let more = scanned >= limit;
+      let next_after = more.then(|| rows::RowKey::from_slice(key)).flatten();
+      if let Some(meta) = rows::decode_order_meta(row.payload())
+        && self.wanted.contains(meta.2)
+        && let Some(content) = row.contents().next()
+      {
+        self.push_ordered_meta(cx, content, meta)?;
+      }
+      if more {
+        return Ok(Stage::OrderScan { after: next_after });
+      }
+    }
+    if to_u64(self.order.len()) != self.wanted.len() {
+      let missing = self.first_missing_ordered();
+      return Err(StoreRefused::NoPosition { position: missing });
+    }
+    self.order.sort_unstable();
+    Ok(Stage::Loose { from: 0 })
+  }
+
+  /// Returns the first wanted position absent from `self.order` when `order_scan_unit` finds a gap.
+  fn first_missing_ordered(&self) -> u64 {
+    let mut seen: Vec<u64> = self.order.iter().map(|entry| entry.position).collect();
+    seen.sort_unstable();
+    self
+      .wanted
+      .iter()
+      .find(|pos| seen.binary_search(pos).is_err())
+      .unwrap_or(0)
+  }
+
+  /// One unit of the loose stage's order for sparse `wanted` sets (A-864 piece 1): scans up to a
+  /// window's worth of contiguous wanted positions sequentially via `Index::iter_range` over `b'p'`
+  /// and decodes each object row without heap allocations (`rows::decode_order_meta`).
   fn order_unit(&mut self, cx: &mut Context<'_>, from: u64) -> Result<Stage, StoreRefused> {
-    let Some(position) = self.wanted.next_from(from) else {
+    let Some(first) = self.wanted.next_from(from) else {
       self.order.sort_unstable();
       return Ok(Stage::Loose { from: 0 });
     };
-    let (_, _, stored) = cx.repository.stored_at(cx.store, position)?;
-    cx.admission
-      .charge_items::<(u64, u64, u64)>(1)
-      .map_err(|_| StoreRefused::PackTooLarge)?;
-    let key = match stored {
-      StoredAt::InPack(place) => {
-        let packs = to_u64(self.packs.len());
-        let pack = *self.packs.entry(place.pack).or_insert_with(|| {
-          self.pack_lens.push((place.pack, place.len));
-          packs
-        });
-        (pack, place.offset, position)
+    let limit = to_u64(handles(cx.store).max(1));
+    let mut run_end = first.saturating_add(1);
+    while run_end.saturating_sub(first) < limit && self.wanted.contains(run_end) {
+      run_end = run_end.saturating_add(1);
+    }
+    let start_key = rows::position_key(first);
+    let end_key = rows::position_key(run_end);
+    let mut expected = first;
+    for pos_row in cx
+      .repository
+      .index()
+      .iter_range(cx.store, (start_key.as_slice(), end_key.as_slice()))
+    {
+      let id = rows::position_id(self.format, pos_row.payload())
+        .ok_or(StoreRefused::NoPosition { position: expected })?;
+      let found = cx
+        .repository
+        .index()
+        .get(cx.store, &rows::object_key(&id))
+        .ok_or(StoreRefused::Missing { id })?;
+      let content = found
+        .contents()
+        .next()
+        .ok_or(StoreRefused::Unreadable { id })?;
+      let meta = rows::decode_order_meta(found.payload()).ok_or(StoreRefused::Unreadable { id })?;
+      if meta.2 != expected {
+        return Err(StoreRefused::NoPosition { position: expected });
       }
-      StoredAt::Whole(_) => (u64::MAX, position, position),
-    };
-    self.order.push(key);
-    Ok(Stage::Order {
-      from: position.saturating_add(1),
-    })
+      self.push_ordered_meta(cx, content, meta)?;
+      expected = expected.saturating_add(1);
+    }
+    if expected < run_end {
+      return Err(StoreRefused::NoPosition { position: expected });
+    }
+    Ok(Stage::Order { from: run_end })
   }
 
   /// The loose stage after the object at `position`, taken at `from` with `next` after it, stopped at a let-go window
@@ -1430,61 +1740,150 @@ impl<A: Answered> Upload<A> {
     Stage::Loose { from }
   }
 
-  /// The object [`Self::loose`] takes this turn, and the stage after it: the one a delta's base put ahead, else the
-  /// order's object at `from`. `Err` with the stage to go on to when the turn takes none: the order is done (the
-  /// trailer), or its object was placed already, ahead of its turn as a delta's base.
-  fn loose_next(&mut self, from: u64) -> Result<(u64, Stage), Stage> {
+  /// The object [`Self::loose`] takes this turn, its cached [`OrderedEntry`] (if taken from
+  /// `self.order` rather than popped from `self.ahead`), and the next `from` index.
+  fn loose_next(&mut self, from: u64) -> Result<(u64, Option<OrderedEntry>, u64), Stage> {
     if let Some(position) = self.ahead.pop() {
-      return Ok((position, Stage::Loose { from }));
+      return Ok((position, None, from));
     }
-    let Some(&(_, _, position)) = usize::try_from(from).ok().and_then(|at| self.order.get(at))
-    else {
+    let Some(&entry) = usize::try_from(from).ok().and_then(|at| self.order.get(at)) else {
       self.encoder.clear_recent();
       return Err(Stage::Trailer);
     };
-    let next = Stage::Loose {
-      from: from.saturating_add(1),
-    };
-    if self.loose_at.contains_key(&position) {
-      return Err(next);
+    let next_from = from.saturating_add(1);
+    if self.loose_at.contains_key(&entry.position) {
+      return Err(Stage::Loose { from: next_from });
     }
-    Ok((position, next))
+    Ok((entry.position, Some(entry), next_from))
   }
 
-  /// One object no part covered (module docs, **What it sends** 3): encoded with the fragments' encoder when it is a
-  /// window long at most; past a window, searched against the earlier ones past a window when the request's admission
-  /// holds the search, and sent whole otherwise (`loose_large`).
+  /// Outcome of attempting direct reuse from cached [`OrderedEntry`] metadata before touching the
+  /// LSM index.
+  fn fast_reuse_ordered(
+    &mut self,
+    cx: &mut Context<'_>,
+    entry: OrderedEntry,
+    (from, next_from): (u64, u64),
+    out: &mut impl Out,
+  ) -> Result<FastReuse, StoreRefused> {
+    #[cfg(test)]
+    if REUSE_OFF.with(core::cell::Cell::get) || KEPT_OFF.with(core::cell::Cell::get) {
+      return Ok(FastReuse::NotApplicable);
+    }
+    if entry.pack == WHOLE_PACK_ORDINAL || entry.raw_len == 0 {
+      return Ok(FastReuse::NotApplicable);
+    }
+    let Some(&(pack, len)) = usize::try_from(entry.pack)
+      .ok()
+      .and_then(|idx| self.pack_lens.get(idx))
+    else {
+      return Ok(FastReuse::NotApplicable);
+    };
+    let place = InPack {
+      pack,
+      len,
+      offset: entry.offset,
+    };
+    self.note_pack_read(place);
+    let packed = rows::PackedRow {
+      offset: entry.offset,
+      len: entry.raw_len,
+      crc: entry.crc,
+      base: entry.base_plus_one.checked_sub(1),
+    };
+    let next = Stage::Loose { from: next_from };
+    match self.reused_as_kept_meta(cx, (entry.kind, entry.obj_len, place, packed), out)? {
+      Some(Reuse::Sent(pending)) => {
+        self.entries = self.entries.saturating_add(1);
+        self.pending = Some(pending);
+        Ok(FastReuse::Done(next))
+      }
+      Some(Reuse::BaseFirst(base)) => Ok(FastReuse::Done(self.defer_for_base(
+        entry.position,
+        base,
+        from,
+      ))),
+      Some(Reuse::Stopped) => Ok(FastReuse::Done(self.retaken(entry.position, (from, next)))),
+      Some(Reuse::Encode) => Ok(FastReuse::Encode),
+      None => Ok(FastReuse::Rebuild),
+    }
+  }
+
+  /// Puts `position` back behind its still-wanted delta `base` on `self.ahead`.
+  fn defer_for_base(&mut self, position: u64, base: u64, from: u64) -> Stage {
+    self.loose_at.remove(&position);
+    self.prepaid.insert(position);
+    self.ahead.push(position);
+    self.ahead.push(base);
+    Stage::Loose { from }
+  }
+
+  /// Notes a packed entry read at `place`, counting backward reads within the same pack.
+  fn note_pack_read(&mut self, place: InPack) {
+    if self
+      .last_read
+      .is_some_and(|(pack, offset)| pack == place.pack && place.offset < offset)
+    {
+      self.counters.backward_reads = self.counters.backward_reads.saturating_add(1);
+    }
+    self.last_read = Some((place.pack, place.offset));
+  }
+
+  /// One object no part covered (module docs, **What it sends** 3): tries direct reuse from cached
+  /// [`OrderedEntry`] metadata with zero LSM lookups first; falls back to `stored_at` only on
+  /// CRC32 mismatch, whole non-pack storage, delta re-encoding, or `ahead` bases.
   fn loose(
     &mut self,
     cx: &mut Context<'_>,
     from: u64,
     out: &mut impl Out,
   ) -> Result<Stage, StoreRefused> {
-    let (position, next) = match self.loose_next(from) {
+    let (position, entry, next_from) = match self.loose_next(from) {
       Ok(taken) => taken,
       Err(stage) => return Ok(stage),
     };
-    let (id, row, stored) = cx.repository.stored_at(cx.store, position)?;
     self.charge_placement_once(cx, position)?;
     self.loose_at.insert(position, self.at);
-    match self.reused(cx, (id, &row, stored, position), out)? {
-      Reuse::Sent(pending) => {
-        self.entries = self.entries.saturating_add(1);
-        self.pending = Some(pending);
-        return Ok(next);
+    let fast = match entry {
+      Some(entry) => self.fast_reuse_ordered(cx, entry, (from, next_from), out)?,
+      None => FastReuse::NotApplicable,
+    };
+    let need_reuse = match fast {
+      FastReuse::Done(stage) => return Ok(stage),
+      FastReuse::Encode => None,
+      FastReuse::Rebuild => Some(false),
+      FastReuse::NotApplicable => Some(true),
+    };
+    let next = Stage::Loose { from: next_from };
+    let (id, row, stored) = cx.repository.stored_at(cx.store, position)?;
+    if let Some(try_kept) = need_reuse {
+      let reused = if try_kept {
+        self.reused(cx, (id, &row, stored, position), out)?
+      } else {
+        self.reused_rebuild(cx, (id, &row, stored, position), out)?
+      };
+      match reused {
+        Reuse::Sent(pending) => {
+          self.entries = self.entries.saturating_add(1);
+          self.pending = Some(pending);
+          return Ok(next);
+        }
+        Reuse::BaseFirst(base) => return Ok(self.defer_for_base(position, base, from)),
+        Reuse::Stopped => return Ok(self.retaken(position, (from, next))),
+        Reuse::Encode => {}
       }
-      Reuse::BaseFirst(base) => {
-        // Placed after its base, which goes first (its charge kept for when it is placed).
-        self.loose_at.remove(&position);
-        self.prepaid.insert(position);
-        self.ahead.push(position);
-        self.ahead.push(base);
-        return Ok(Stage::Loose { from });
-      }
-      // A-864 piece 2: its entry's read met a let-go window.
-      Reuse::Stopped => return Ok(self.retaken(position, (from, next))),
-      Reuse::Encode => {}
     }
+    self.loose_encode_fallback(cx, (id, row, stored, position), (from, next), out)
+  }
+
+  /// Encodes a loose object afresh (whole or delta-searched) when pack reuse did not apply.
+  fn loose_encode_fallback(
+    &mut self,
+    cx: &mut Context<'_>,
+    (id, row, stored, position): (ObjectId, ObjectRow, StoredAt, u64),
+    (from, next): (u64, Stage),
+    out: &mut impl Out,
+  ) -> Result<Stage, StoreRefused> {
     if row.len > to_u64(cx.store.window()) {
       let Some(pending) = self.loose_large(cx, (id, row, stored), out)? else {
         return Ok(self.retaken(position, (from, next)));
@@ -1580,22 +1979,42 @@ impl<A: Answered> Upload<A> {
     if REUSE_OFF.with(core::cell::Cell::get) {
       return Ok(Reuse::Encode);
     }
-    if self
-      .last_read
-      .is_some_and(|(pack, offset)| pack == place.pack && place.offset < offset)
-    {
-      self.counters.backward_reads = self.counters.backward_reads.saturating_add(1);
-    }
-    self.last_read = Some((place.pack, place.offset));
+    self.note_pack_read(place);
     #[cfg(test)]
     let row_pack = row.pack.filter(|_| !KEPT_OFF.with(core::cell::Cell::get));
     #[cfg(not(test))]
     let row_pack = row.pack;
     if let Some(packed) = row_pack
-      && let Some(reuse) = self.reused_as_kept(cx, (row, place, packed), out)?
+      && let Some(reuse) = self.reused_as_kept_meta(cx, (row.kind, row.len, place, packed), out)?
     {
       return Ok(reuse);
     }
+    self.reused_rebuild_in_pack(cx, (id, row, stored, place, position), out)
+  }
+
+  /// Rebuilds and verifies a packed entry when [`Self::fast_reuse_ordered`] already recorded the
+  /// pack read and saw a kept CRC32 miss (skipping duplicate `backward_reads` and kept check).
+  fn reused_rebuild(
+    &mut self,
+    cx: &mut Context<'_>,
+    (id, row, stored, position): (ObjectId, &ObjectRow, StoredAt, u64),
+    out: &mut impl Out,
+  ) -> Result<Reuse, StoreRefused> {
+    let StoredAt::InPack(place) = stored else {
+      self.counters.reuse_no_entry = self.counters.reuse_no_entry.saturating_add(1);
+      return Ok(Reuse::Encode);
+    };
+    self.reused_rebuild_in_pack(cx, (id, row, stored, place, position), out)
+  }
+
+  /// Rebuilds a packed entry at `place` (inflating and verifying SHA/delta) to check reuse when
+  /// kept CRC32 metadata is absent or mismatched (A-864).
+  fn reused_rebuild_in_pack(
+    &mut self,
+    cx: &mut Context<'_>,
+    (id, row, stored, place, position): (ObjectId, &ObjectRow, StoredAt, InPack, u64),
+    out: &mut impl Out,
+  ) -> Result<Reuse, StoreRefused> {
     // A-864: rebuilt to be checked only where the kept CRC32 missed.
     self.counters.reuse_rebuilt = self.counters.reuse_rebuilt.saturating_add(1);
     let mut scratch = Vec::new();
@@ -1722,7 +2141,7 @@ impl<A: Answered> Upload<A> {
   fn take_checking_or_header(
     &mut self,
     cx: &Context<'_>,
-    row: &ObjectRow,
+    obj_len: u64,
     place: InPack,
   ) -> ReuseHeader {
     if let Some(pending) = self.checking.take()
@@ -1730,7 +2149,7 @@ impl<A: Answered> Upload<A> {
     {
       return ReuseHeader::Ready(pending);
     }
-    let room = cx.repository.largest_object().max(row.len);
+    let room = cx.repository.largest_object().max(obj_len);
     match packed::entry_header(cx.store, (place, self.format), room) {
       Ok((header, data)) => ReuseHeader::Ready(PendingCrc {
         place,
@@ -1748,9 +2167,9 @@ impl<A: Answered> Upload<A> {
   fn check_kept_crc(
     &mut self,
     cx: &Context<'_>,
-    (row, place, packed): (&ObjectRow, InPack, rows::PackedRow),
+    (obj_len, place, packed): (u64, InPack, rows::PackedRow),
   ) -> CrcChecked {
-    let mut pending = match self.take_checking_or_header(cx, row, place) {
+    let mut pending = match self.take_checking_or_header(cx, obj_len, place) {
       ReuseHeader::Ready(pending) => pending,
       ReuseHeader::Stopped => return CrcChecked::Stopped,
       ReuseHeader::Unreadable => return CrcChecked::Missed,
@@ -1798,27 +2217,27 @@ impl<A: Answered> Upload<A> {
     }
   }
 
-  /// `row`'s pushed entry sent on as it lies by what its row keeps of it (A-864, `rows::PackedRow`; git's
-  /// `write_reuse_object`): its header read, the CRC32 of its raw bytes checked against the kept one, a delta's base by
-  /// the position its row names, placed first where it is still wanted (git's `write_one`); then its data copied, no
-  /// object read. None where its CRC32 misses (counted `reuse_crc_missed`) or its header cannot be read: the caller
-  /// rebuilds the object to check it, as before.
-  fn reused_as_kept(
+  /// Sends a pushed entry on as it lies using only cached `(kind, obj_len, place, packed)`
+  /// metadata (A-864, `rows::PackedRow`; git's `write_reuse_object`): checks the base gate,
+  /// verifies raw CRC32 against `packed.crc`, writes the header, and schedules raw copy without
+  /// touching the LSM index. Returns `None` on CRC32 miss or unreadable header so the caller
+  /// falls back to rebuilding and verifying the object.
+  fn reused_as_kept_meta(
     &mut self,
     cx: &mut Context<'_>,
-    (row, place, packed): (&ObjectRow, InPack, rows::PackedRow),
+    (kind, obj_len, place, packed): (Kind, u64, InPack, rows::PackedRow),
     out: &mut impl Out,
   ) -> Result<Option<Reuse>, StoreRefused> {
     if let Some(early) = self.reuse_base_gate(cx, packed.base) {
       return Ok(Some(early));
     }
-    let (header, data) = match self.check_kept_crc(cx, (row, place, packed)) {
+    let (header, data) = match self.check_kept_crc(cx, (obj_len, place, packed)) {
       CrcChecked::Matched(header, data) => (header, data),
       CrcChecked::Stopped => return Ok(Some(Reuse::Stopped)),
       CrcChecked::Missed => return Ok(None),
     };
     let Some(representation) =
-      self.reused_representation(cx, row.kind, header.representation, packed.base)?
+      self.reused_representation(cx, kind, header.representation, packed.base)?
     else {
       return Ok(None);
     };

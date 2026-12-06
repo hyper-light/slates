@@ -1362,6 +1362,38 @@ impl Repository {
     self.heads.keys().copied()
   }
 
+  /// Position-ordered runs of object kinds (`start -> (end, Kind)`) across all committed landings.
+  pub(crate) fn kinds(&self) -> &BTreeMap<u64, (u64, Kind)> {
+    &self.kinds
+  }
+
+  /// Whether every live ref green in this repository is visible in `refs` (zero live refs hidden
+  /// by read policy).
+  pub(crate) fn all_live_refs_visible(&self, refs: &[graph::NamedRef<'_>]) -> bool {
+    let mut visible_live = BTreeSet::new();
+    for named in refs {
+      if self.current_head(named.green).is_some() {
+        visible_live.insert(named.green);
+      }
+    }
+    visible_live.len() == self.head_entries
+  }
+
+  /// Read-only view of the repository's object/position index for sequential pack-order scans.
+  pub(super) fn index(&self) -> &Index {
+    &self.index
+  }
+
+  /// Stored byte length of the landed packfile named by `content`; `0` if unknown.
+  pub(super) fn pack_len(&self, content: &ContentId) -> u64 {
+    self.packs.get(content).map_or(0, |meta| meta.len)
+  }
+
+  /// Whether any green currently holds a rebuilt base pack.
+  pub(super) fn has_base_packs(&self) -> bool {
+    self.chains.values().any(|chain| chain.base.is_some())
+  }
+
   /// The bytes of the indexed object whose row is `row`, naming `content` ([`Repository::read_stored`]).
   pub fn row_bytes<'s>(
     &self,

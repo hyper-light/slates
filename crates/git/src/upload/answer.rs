@@ -607,6 +607,8 @@ impl<K> Answer<K> {
       thin: choosing.options.thin,
       ofs_delta: choosing.options.ofs_delta,
       shallow_snapshot: choosing.options.shallow_snapshot,
+      direct_pack: None,
+      whole_repo_filtered: false,
     };
     match packs.begin(served, &plan, admission) {
       Ok(source) => {

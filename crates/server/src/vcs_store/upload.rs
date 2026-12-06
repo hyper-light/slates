@@ -1646,10 +1646,16 @@ pub(crate) const POSITION_CACHE_UNROOMED: &str = "vcs_store.git_upload.position_
 /// A counter of a fetch's stream's paths ([`STREAM_COUNTED`]): its name and the stream's count it adds.
 pub(crate) type StreamCount = (&'static str, fn(&UploadCounters) -> u64);
 
+/// Counter: cold full clones streamed verbatim from a verified single packfile (Path A). Format: a counter name.
+pub(crate) const DIRECT_PACK_STREAMS: &str = "vcs_store.git_upload.direct_pack_streams";
+/// Counter: cold filtered clones planned directly from `Repository::kinds` (Path B). Format: a counter name.
+pub(crate) const WHOLE_REPO_FILTERED_CLONES: &str =
+  "vcs_store.git_upload.whole_repo_filtered_clones";
+
 /// Counters: the paths a fetch's stream sent its objects by (`slates_git::store::UploadCounters`, A-859; main 01a20182's
 /// order of 2026-11-22 04:53), counted on its shard as each step of its answer writes, so the daemon's status says which
 /// path a clone's objects took, a clone cut short too. Format: each a counter name and the stream's count it adds.
-pub(crate) const STREAM_COUNTED: [StreamCount; 18] = [
+pub(crate) const STREAM_COUNTED: [StreamCount; 20] = [
   ("vcs_store.git_upload.parts_copied", |c| c.parts_copied),
   ("vcs_store.git_upload.parts_by_entry", |c| c.parts_by_entry),
   ("vcs_store.git_upload.entries_judged", |c| c.entries_judged),
@@ -1674,6 +1680,8 @@ pub(crate) const STREAM_COUNTED: [StreamCount; 18] = [
   ("vcs_store.git_upload.reuse_rebuilt", |c| c.reuse_rebuilt),
   ("vcs_store.git_upload.backward_reads", |c| c.backward_reads),
   ("vcs_store.git_upload.stops", |c| c.stops),
+  (DIRECT_PACK_STREAMS, |c| c.direct_pack_streams),
+  (WHOLE_REPO_FILTERED_CLONES, |c| c.whole_repo_filtered_clones),
 ];
 
 /// Counter: deflate states the shard's thread made, none kept to take (A-868, `slates_git::store::deflaters`): O(the

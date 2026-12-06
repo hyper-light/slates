@@ -2153,3 +2153,470 @@ fn one_round_skips_underived_versions_and_falls_back_cleanly() {
   assert_eq!(sent_ids, expected);
   repository.release(&mut store).unwrap();
 }
+
+/// Encodes a protocol v2 `fetch` request body for tests.
+fn v2_fetch_request(wants: &[ObjectId], filter: Option<&str>, ofs_delta: bool) -> Vec<u8> {
+  let mut req = Vec::new();
+  crate::pktline::write(crate::pktline::Packet::Data(b"command=fetch\n"), &mut req).unwrap();
+  crate::pktline::write(
+    crate::pktline::Packet::Data(b"object-format=sha1\n"),
+    &mut req,
+  )
+  .unwrap();
+  crate::pktline::write(crate::pktline::Packet::Delim, &mut req).unwrap();
+  if ofs_delta {
+    crate::pktline::write(crate::pktline::Packet::Data(b"ofs-delta\n"), &mut req).unwrap();
+  }
+  if let Some(spec) = filter {
+    let line = format!("filter {spec}\n");
+    crate::pktline::write(crate::pktline::Packet::Data(line.as_bytes()), &mut req).unwrap();
+  }
+  for want in wants {
+    let line = format!("want {want}\n");
+    crate::pktline::write(crate::pktline::Packet::Data(line.as_bytes()), &mut req).unwrap();
+  }
+  crate::pktline::write(crate::pktline::Packet::Data(b"done\n"), &mut req).unwrap();
+  crate::pktline::write(crate::pktline::Packet::Flush, &mut req).unwrap();
+  req
+}
+
+/// Drives `upload::serve_in_turns` to completion, returning the raw pack bytes and final
+/// `UploadCounters`.
+fn run_v2_clone(
+  repository: &Repository,
+  store: &ContentStore,
+  refs: &[crate::store::NamedRef<'_>],
+  request: &[u8],
+) -> (Vec<u8>, UploadCounters) {
+  let served = crate::upload::Served {
+    repository,
+    store,
+    refs,
+    head: b"refs/heads/main",
+  };
+  let mut clock = Ticks(0);
+  let mut packs = crate::upload::Fragments {
+    clock: &mut clock,
+    exchange: EXCHANGE,
+    quantum_ns: u64::MAX,
+  };
+  let mut admission = Admission::new(u64::MAX);
+  let mut answer = crate::upload::serve_in_turns(
+    &served,
+    crate::http::Version::V2,
+    crate::upload::Asked::Request(request),
+    &mut packs,
+    &mut admission,
+  );
+  assert_eq!(answer.refusal(), None, "unexpected refusal");
+  let mut wire = Vec::new();
+  loop {
+    let mut chunk = Vec::new();
+    let written = answer.write(&served, &mut packs, &mut admission, &mut chunk, 1 << 20);
+    wire.extend_from_slice(&chunk);
+    if written == crate::upload::Written::End {
+      break;
+    }
+  }
+  assert_eq!(answer.refusal(), None, "refusal mid-stream");
+  let counters = answer
+    .pack_source()
+    .map_or_else(UploadCounters::default, |p| p.counters());
+  let pack = extract_v2_pack_bytes(&wire);
+  (pack, counters)
+}
+
+/// Extracts band-1 pack bytes from a protocol v2 `fetch` response.
+fn extract_v2_pack_bytes(wire: &[u8]) -> Vec<u8> {
+  let mut rest = wire;
+  let mut offset = 0_u64;
+  let mut in_pack = false;
+  let mut pack = Vec::new();
+  while !rest.is_empty() {
+    let (packet, consumed) = crate::pktline::read(rest, offset).unwrap().unwrap();
+    offset = offset.saturating_add(u64::try_from(consumed).unwrap());
+    rest = rest.get(consumed..).unwrap();
+    if let crate::pktline::Packet::Data(data) = packet {
+      if !in_pack {
+        if data == b"packfile\n" {
+          in_pack = true;
+        }
+      } else if data.first() == Some(&1) {
+        pack.extend_from_slice(&data[1..]);
+      }
+    }
+  }
+  pack
+}
+
+/// Unpacks raw pack bytes and returns the set of object ids and their kinds.
+fn unpack_ids_and_kinds(format: ObjectFormat, pack: &[u8]) -> Vec<(ObjectId, Kind)> {
+  let unpacked = crate::unpack::read_whole(
+    pack,
+    format,
+    &crate::unpack::NoIndex,
+    &mut Admission::new(u64::MAX),
+  )
+  .expect("valid pack");
+  unpacked
+    .objects
+    .into_iter()
+    .map(|o| (o.id, o.kind))
+    .collect()
+}
+
+/// R4 / Wave-4B Commit 2 (Traps 1, 2, 3, 5, 6, 7). Do: exercise Path A (direct verified pack
+/// stream), Path B (`--filter=blob:none` via `Repository::kinds` + sequential `OrderScan` + 0-lookup
+/// `Stage::Loose`), multi-pack, `!ofs-delta`, evicted `Away` pack window, orphan object, force-push,
+/// ref delete, and `PolicyHidden` ref omission. Expect: exact object sets and non-vacuity counters
+/// on every path with zero leaks.
+#[test]
+fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all_traps() {
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+  let b1 = blob(format, b"hello-world-file-body-0123456789\n");
+  let t1 = tree(format, &[(Mode::File, b"readme.txt", b1.id)]);
+  let c1 = commit(format, t1.id, &[], 1_700_000_000);
+  let b2 = blob(format, b"hello-world-file-body-0123456789-v2\n");
+  let t2 = tree(format, &[(Mode::File, b"readme.txt", b2.id)]);
+  let c2 = commit(format, t2.id, &[c1.id], 1_700_000_010);
+  let pack1 = test_pack_bytes(
+    format,
+    &[
+      (Kind::Blob, &b1.content),
+      (Kind::Tree, &t1.content),
+      (Kind::Commit, &c1.content),
+      (Kind::Blob, &b2.content),
+      (Kind::Tree, &t2.content),
+      (Kind::Commit, &c2.content),
+    ],
+    &[],
+  );
+
+  // Trap 5 & Trap 6: clean single-pack repo -> Path A on full clone, Path B on blob:none!
+  let mut st = store_with_budget();
+  let mut repo = Repository::new(format);
+  let (_, mut push1) = check_and_load_pack(
+    &mut st,
+    &repo,
+    &pack1,
+    vec![crate::receive::Command {
+      old: zero,
+      new: c2.id,
+      name: b"refs/heads/main".to_vec(),
+    }],
+  );
+  repo.seal(&st, &mut push1).unwrap();
+  let mv1 = repo.admit(&st, &push1, 1, Some(c2.id)).unwrap();
+  repo.commit(&mut st, &mut push1, &[mv1]).unwrap();
+  let visible_all = [crate::store::NamedRef {
+    name: b"refs/heads/main",
+    green: 1,
+  }];
+
+  // Path A: cold full clone with ofs-delta.
+  let (full_pack, full_counters) = run_v2_clone(
+    &repo,
+    &st,
+    &visible_all,
+    &v2_fetch_request(&[c2.id], None, true),
+  );
+  assert_eq!(full_counters.direct_pack_streams, 1, "Path A must fire");
+  assert_eq!(full_counters.whole_repo_filtered_clones, 0);
+  assert_eq!(
+    full_pack, pack1,
+    "Path A streams verified pack bytes verbatim"
+  );
+  let full_objs: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &full_pack)
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+  assert_eq!(
+    full_objs,
+    [b1.id, t1.id, c1.id, b2.id, t2.id, c2.id]
+      .into_iter()
+      .collect()
+  );
+
+  // Path B: cold --filter=blob:none clone.
+  let (blobless_pack, blobless_counters) = run_v2_clone(
+    &repo,
+    &st,
+    &visible_all,
+    &v2_fetch_request(&[c2.id], Some("blob:none"), true),
+  );
+  assert_eq!(blobless_counters.direct_pack_streams, 0);
+  assert_eq!(
+    blobless_counters.whole_repo_filtered_clones, 1,
+    "Path B must fire on cold blobless clone"
+  );
+  let blobless_objs = unpack_ids_and_kinds(format, &blobless_pack);
+  assert!(
+    blobless_objs.iter().all(|(_, kind)| *kind != Kind::Blob),
+    "blobless pack must contain zero blobs"
+  );
+  let blobless_ids: BTreeSet<ObjectId> = blobless_objs.into_iter().map(|(id, _)| id).collect();
+  assert_eq!(
+    blobless_ids,
+    [t1.id, c1.id, t2.id, c2.id].into_iter().collect()
+  );
+
+  // Trap 7a: !ofs-delta must NOT hit Path A, emits valid pack via Path B.
+  let (no_ofs_pack, no_ofs_counters) = run_v2_clone(
+    &repo,
+    &st,
+    &visible_all,
+    &v2_fetch_request(&[c2.id], None, false),
+  );
+  assert_eq!(no_ofs_counters.direct_pack_streams, 0);
+  let no_ofs_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &no_ofs_pack)
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+  assert_eq!(no_ofs_ids, full_objs);
+
+  // Trap 7b: Evicted Away pack window on Path A stops cleanly and resumes once brought back!
+  let (pack_id, pack_meta) = repo.single_pack().expect("single pack");
+  let (first_win, first_bytes) = {
+    let layout = st.object_layout(&pack_id);
+    let win_id = layout[0].0;
+    let bytes = st
+      .window_at(&pack_id, pack_meta.len, 0)
+      .unwrap()
+      .into_owned();
+    (win_id, bytes)
+  };
+  assert!(st.mark_landed(&first_win));
+  st.let_go_landed(&first_win, None).unwrap();
+  let served_away = crate::upload::Served {
+    repository: &repo,
+    store: &st,
+    refs: &visible_all,
+    head: b"refs/heads/main",
+  };
+  let mut clock = Ticks(0);
+  let mut packs_away = crate::upload::Fragments {
+    clock: &mut clock,
+    exchange: EXCHANGE,
+    quantum_ns: u64::MAX,
+  };
+  let mut admission = Admission::new(u64::MAX);
+  let req_away = v2_fetch_request(&[c2.id], None, true);
+  let mut answer_away = crate::upload::serve_in_turns(
+    &served_away,
+    crate::http::Version::V2,
+    crate::upload::Asked::Request(&req_away),
+    &mut packs_away,
+    &mut admission,
+  );
+  let mut wire_away = Vec::new();
+  let mut saw_away = false;
+  let mut chunk = Vec::new();
+  let status = answer_away.write(
+    &served_away,
+    &mut packs_away,
+    &mut admission,
+    &mut chunk,
+    1 << 20,
+  );
+  wire_away.extend_from_slice(&chunk);
+  if status != crate::upload::Written::End
+    && let Some(pack_stream) = answer_away.pack_source()
+    && pack_stream.is_waiting()
+  {
+    let (_next, stopped) = pack_stream.pack_reads();
+    assert!(stopped.is_some(), "Path A must report Away Waited token");
+    saw_away = true;
+  }
+  assert!(
+    saw_away,
+    "evicted pack window must trigger Away stop on Path A"
+  );
+  st.bring_back(&first_win, &first_bytes).unwrap();
+  let served_back = crate::upload::Served {
+    repository: &repo,
+    store: &st,
+    refs: &visible_all,
+    head: b"refs/heads/main",
+  };
+  loop {
+    let mut chunk = Vec::new();
+    let written = answer_away.write(
+      &served_back,
+      &mut packs_away,
+      &mut admission,
+      &mut chunk,
+      1 << 20,
+    );
+    wire_away.extend_from_slice(&chunk);
+    if written == crate::upload::Written::End {
+      break;
+    }
+  }
+  assert_eq!(answer_away.refusal(), None);
+  assert_eq!(extract_v2_pack_bytes(&wire_away), pack1);
+
+  // Trap 7c & Trap 3: Multi-pack clean FF + second branch `secret` hidden by PolicyHidden!
+  let b_sec = blob(format, b"top-secret-branch-data");
+  let t_sec = tree(format, &[(Mode::File, b"secret.txt", b_sec.id)]);
+  let c_sec = commit(format, t_sec.id, &[c2.id], 1_700_000_020);
+  let pack2 = test_pack_bytes(
+    format,
+    &[
+      (Kind::Blob, &b_sec.content),
+      (Kind::Tree, &t_sec.content),
+      (Kind::Commit, &c_sec.content),
+    ],
+    &[],
+  );
+  let (_, mut push2) = check_and_load_pack(
+    &mut st,
+    &repo,
+    &pack2,
+    vec![crate::receive::Command {
+      old: zero,
+      new: c_sec.id,
+      name: b"refs/heads/secret".to_vec(),
+    }],
+  );
+  repo.seal(&st, &mut push2).unwrap();
+  let mv2 = repo.admit(&st, &push2, 2, Some(c_sec.id)).unwrap();
+  repo.commit(&mut st, &mut push2, &[mv2]).unwrap();
+  assert!(repo.whole_repo_reachable());
+
+  // Multi-pack with all refs visible -> Path B (direct_pack_streams == 0), emits all 9 objects!
+  let visible_both = [
+    crate::store::NamedRef {
+      name: b"refs/heads/main",
+      green: 1,
+    },
+    crate::store::NamedRef {
+      name: b"refs/heads/secret",
+      green: 2,
+    },
+  ];
+  let (multi_pack, multi_counters) = run_v2_clone(
+    &repo,
+    &st,
+    &visible_both,
+    &v2_fetch_request(&[c2.id, c_sec.id], None, true),
+  );
+  assert_eq!(multi_counters.direct_pack_streams, 0);
+  let multi_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &multi_pack)
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+  assert_eq!(multi_ids.len(), 9);
+
+  // Trap 3 (PolicyHidden): only `main` visible in `served.refs` -> fast path MUST NOT fire and
+  // `secret` objects MUST NOT leak on full OR blobless clone!
+  let (hid_full, hid_full_c) = run_v2_clone(
+    &repo,
+    &st,
+    &visible_all,
+    &v2_fetch_request(&[c2.id], None, true),
+  );
+  assert_eq!(hid_full_c.direct_pack_streams, 0);
+  let hid_full_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &hid_full)
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+  assert_eq!(
+    hid_full_ids, full_objs,
+    "hidden ref objects must never leak"
+  );
+  let (hid_bl, hid_bl_c) = run_v2_clone(
+    &repo,
+    &st,
+    &visible_all,
+    &v2_fetch_request(&[c2.id], Some("blob:none"), true),
+  );
+  assert_eq!(hid_bl_c.whole_repo_filtered_clones, 0);
+  let hid_bl_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &hid_bl)
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+  assert_eq!(
+    hid_bl_ids, blobless_ids,
+    "hidden ref trees/commits must never leak"
+  );
+
+  // Trap 2: Force-push (non-FF) resets `secret` back to c1 -> c_sec/t_sec/b_sec are unreachable
+  // and MUST NOT be emitted!
+  let mv_ff_back = repo.admit(&st, &push2, 2, Some(c1.id)).unwrap();
+  repo.commit(&mut st, &mut push2, &[mv_ff_back]).unwrap();
+  assert!(!repo.whole_repo_reachable());
+  let (post_fp, post_fp_c) = run_v2_clone(
+    &repo,
+    &st,
+    &visible_both,
+    &v2_fetch_request(&[c2.id, c1.id], None, true),
+  );
+  assert_eq!(post_fp_c.direct_pack_streams, 0);
+  let post_fp_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &post_fp)
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+  assert_eq!(
+    post_fp_ids, full_objs,
+    "orphaned post-force-push objects must not be emitted"
+  );
+  repo.release(&mut st).unwrap();
+
+  // Trap 1: Unreachable orphan blob + orphan commit in pushed pack -> NEVER emitted on full OR
+  // blobless clone!
+  let orphan_blob = blob(format, b"orphan-secret-blob");
+  let orphan_commit = commit(format, t1.id, &[], 1_700_000_999);
+  let pack_orphan = test_pack_bytes(
+    format,
+    &[
+      (Kind::Blob, &b1.content),
+      (Kind::Tree, &t1.content),
+      (Kind::Commit, &c1.content),
+      (Kind::Blob, &orphan_blob.content),
+      (Kind::Commit, &orphan_commit.content),
+    ],
+    &[],
+  );
+  let mut st_o = store_with_budget();
+  let mut repo_o = Repository::new(format);
+  let (_, mut push_o) = check_and_load_pack(
+    &mut st_o,
+    &repo_o,
+    &pack_orphan,
+    vec![crate::receive::Command {
+      old: zero,
+      new: c1.id,
+      name: b"refs/heads/main".to_vec(),
+    }],
+  );
+  repo_o.seal(&st_o, &mut push_o).unwrap();
+  let mv_o = repo_o.admit(&st_o, &push_o, 1, Some(c1.id)).unwrap();
+  repo_o.commit(&mut st_o, &mut push_o, &[mv_o]).unwrap();
+  assert!(!repo_o.whole_repo_reachable());
+  let (o_full, o_full_c) = run_v2_clone(
+    &repo_o,
+    &st_o,
+    &visible_all,
+    &v2_fetch_request(&[c1.id], None, true),
+  );
+  assert_eq!(o_full_c.direct_pack_streams, 0);
+  let o_full_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &o_full)
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+  assert_eq!(o_full_ids, [b1.id, t1.id, c1.id].into_iter().collect());
+  let (o_bl, o_bl_c) = run_v2_clone(
+    &repo_o,
+    &st_o,
+    &visible_all,
+    &v2_fetch_request(&[c1.id], Some("blob:none"), true),
+  );
+  assert_eq!(o_bl_c.whole_repo_filtered_clones, 0);
+  let o_bl_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &o_bl)
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+  assert_eq!(o_bl_ids, [t1.id, c1.id].into_iter().collect());
+  repo_o.release(&mut st_o).unwrap();
+}
