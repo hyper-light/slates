@@ -63,11 +63,11 @@ use mantle_engine::trunk::TrunkConfig;
 use slates_land::store_root::{StoreRoot, StoreRootRefusal};
 
 use crate::log::{
-  Appending, BoundaryHint, ChangesetLog, HEADER_BYTES, Header, Located, LogError, MIN_RECORD_BYTES,
-  PREV_ID_BYTES, SEAL_BYTES, SEAL_PREAMBLE_BYTES, SECTION_HEAD_BYTES, Seal, SealPreamble, Section,
-  SectionCrc, SectionKind, SyncPolicy, TRAILER_BYTES, Tool, decode_seal_preamble,
-  encode_seal_preamble, has_valid_record_at, sections_in, verified_identity_of_section,
-  verify_record_boundary_at, verify_seal_matches_log,
+  AnchorFacts, Appending, BoundaryHint, ChangesetLog, HEADER_BYTES, Header, Located, LogAnchor,
+  LogError, MIN_RECORD_BYTES, PREV_ID_BYTES, SEAL_BYTES, SEAL_PREAMBLE_BYTES, SECTION_HEAD_BYTES,
+  Seal, SealPreamble, Section, SectionCrc, SectionKind, SyncPolicy, TRAILER_BYTES, Tool,
+  decode_seal_preamble, encode_seal_preamble, has_valid_record_at, id_prefix, sections_in,
+  verified_identity_of_section, verify_record_boundary_at, verify_seal_matches_log,
 };
 use crate::staging::{Identity, Staging};
 
@@ -75,9 +75,10 @@ use crate::staging::{Identity, Staging};
 pub const LOG_FILE: &str = "changesets";
 /// Format: the engine's file name in the store's directory.
 pub const ROWS_FILE: &str = "rows";
-/// Format: the tag of the persisted boundary anchor row (`A`: `[b'A'] -> (offset, len)` LE),
-/// naming the latest committed record frame ending at `applied` so `Store::open` verifies the
-/// checkpoint boundary in O(1) even after every changeset has been forgotten.
+/// Format: the tag of the persisted boundary anchor row
+/// (`A`: `[b'A'] -> (offset, len, durable_end_at_write, identity_prefix)` LE), naming the latest
+/// committed record frame ending at `applied` and its `FORMAT = 4` chain facts so `Store::open`
+/// verifies the checkpoint boundary and seeds recovery in O(1) without re-reading pre-anchor bytes.
 const ANCHOR_ROW: u8 = b'A';
 /// Format: the changeset table's tag, the first byte of its keys.
 const CHANGESETS: u8 = b'C';
@@ -96,8 +97,15 @@ const SEAL_ROW: u8 = b'S';
 /// Format: the sparse unhealthy-watch table's tag (`W`: `[b'W', repo: 16B BE, axis: u8, id: 32B] -> []`,
 /// 0 rows on healthy stores).
 const UNHEALTHY_WATCHES: u8 = b'W';
-/// Format: a boundary anchor row's value: little-endian `(offset, len)` of the record ending at `applied`.
-const ANCHOR_VALUE_BYTES: usize = U64 + U64;
+/// Format: byte offset of `len` inside an `ANCHOR_ROW` (`A`) value, after `offset`.
+const ANCHOR_LEN_AT: usize = U64;
+/// Format: byte offset of `durable_end_at_write` inside an `ANCHOR_ROW` (`A`) value, after `len`.
+const ANCHOR_DURABLE_END_AT: usize = ANCHOR_LEN_AT + U64;
+/// Format: byte offset of `identity_prefix` inside an `ANCHOR_ROW` (`A`) value, after `durable_end_at_write`.
+const ANCHOR_ID_PREFIX_AT: usize = ANCHOR_DURABLE_END_AT + U64;
+/// Format: a boundary anchor row's value: little-endian `(offset, len, durable_end_at_write)` plus
+/// the boundary record's [`PREV_ID_BYTES`]-byte identity prefix (32 bytes).
+const ANCHOR_VALUE_BYTES: usize = ANCHOR_ID_PREFIX_AT + PREV_ID_BYTES;
 /// Format: a shared-payload row's key: the tag and the 32-byte payload identity.
 const SHARED_KEY_BYTES: usize = AFTER_TAG + IDENTITY;
 /// Format: an unhealthy-watch row key's axis byte offset, after the tag and 16-byte big-endian repo id.
@@ -315,7 +323,7 @@ struct PieceMetrics {
 /// and sparse `W` (unhealthy `T`/`I` watch entries), kept in lockstep with `ShardDb`.
 #[derive(Debug, Default)]
 struct StoreIndexState {
-  anchor: Option<(u64, u64)>,
+  anchor: Option<LogAnchor>,
   watches: crate::texts::UnhealthyWatches,
   shared_payloads: std::collections::HashSet<Identity>,
   /// The changes the operation in flight made, each with what undoes it, so an operation whose
@@ -328,7 +336,7 @@ struct StoreIndexState {
 #[derive(Debug)]
 enum IndexUndo {
   /// The anchor advanced from this one.
-  Anchor(Option<(u64, u64)>),
+  Anchor(Option<LogAnchor>),
   /// This payload was recorded shared.
   SharedInserted(Identity),
   /// This payload's share was dropped.
@@ -367,28 +375,22 @@ impl StoreIndexState {
     &self.shared_payloads
   }
 
-  /// Advances the persisted `A` (`ANCHOR_ROW`) boundary record when `offset + len` exceeds the
+  /// Advances the persisted `A` (`ANCHOR_ROW`) boundary record when `anchor.end()` exceeds the
   /// current anchor end. Never deleted on `Store::forget()`.
   fn advance_anchor(
     &mut self,
     rows: &mut dyn RowStore,
-    offset: u64,
-    len: u64,
+    anchor: LogAnchor,
   ) -> Result<(), StoreError> {
-    let Some(end) = offset.checked_add(len) else {
+    let Some(end) = anchor.end() else {
       return Err(StoreError::BadRow);
     };
-    let current_end = self
-      .anchor
-      .and_then(|(off, cur_len)| off.checked_add(cur_len))
-      .unwrap_or(0);
+    let current_end = self.anchor.and_then(LogAnchor::end).unwrap_or(0);
     if end > current_end {
-      let mut value = [0u8; ANCHOR_VALUE_BYTES];
-      put(&mut value, 0, &offset.to_le_bytes());
-      put(&mut value, U64, &len.to_le_bytes());
+      let value = encode_anchor(anchor);
       rows.put(&[ANCHOR_ROW], &value)?;
       self.undo.push(IndexUndo::Anchor(self.anchor));
-      self.anchor = Some((offset, len));
+      self.anchor = Some(anchor);
     }
     Ok(())
   }
@@ -666,14 +668,14 @@ impl BufferedLanding {
 }
 
 /// Bounded FIFO queue of buffered landings awaiting [`Store::sync`] (or `rows` application),
-/// paired with the durable checkpoint fence `(end, last_frame)` immediately preceding the queue's
+/// paired with the durable checkpoint fence `(end, last_anchor)` immediately preceding the queue's
 /// head entry so `Store::checkpoint`, `Store::record_grant`, `Store::scrub`, and un-synced
 /// checkpoints never persist `rows`, `A`, or `applied` past `durable_end` (S4 / A-904).
 #[derive(Debug, Default)]
 struct PendingBuffered {
   entries: std::collections::VecDeque<BufferedLanding>,
   bytes: usize,
-  fence: Option<(u64, Option<(u64, u64)>)>,
+  fence: Option<(u64, Option<LogAnchor>)>,
 }
 
 impl PendingBuffered {
@@ -704,7 +706,7 @@ impl PendingBuffered {
     Ok(())
   }
 
-  fn push(&mut self, entry: BufferedLanding, durable_fence: (u64, Option<(u64, u64)>)) {
+  fn push(&mut self, entry: BufferedLanding, durable_fence: (u64, Option<LogAnchor>)) {
     if self.entries.is_empty() {
       self.fence = Some(durable_fence);
     }
@@ -722,7 +724,7 @@ impl PendingBuffered {
     if self.entries.is_empty() {
       self.fence = None;
     } else {
-      self.fence = Some((located.end(), Some((located.offset, located.len))));
+      self.fence = Some((located.end(), Some(LogAnchor::from_located(located))));
     }
   }
 
@@ -731,10 +733,10 @@ impl PendingBuffered {
     self.entries.push_front(entry);
   }
 
-  fn checkpoint_fence<F: BlockFile>(&self, log: &ChangesetLog<F>) -> (u64, Option<(u64, u64)>) {
+  fn checkpoint_fence<F: BlockFile>(&self, log: &ChangesetLog<F>) -> (u64, Option<LogAnchor>) {
     self
       .fence
-      .unwrap_or_else(|| (log.durable_end(), log.last_frame()))
+      .unwrap_or_else(|| (log.durable_end(), log.last_anchor()))
   }
 }
 
@@ -1637,7 +1639,7 @@ impl Store {
     let seal = self.log.seal();
     let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
     let rows_end = match self.index_state.anchor {
-      Some((offset, len)) => offset.checked_add(len).ok_or(StoreError::BadRow)?,
+      Some(anchor) => anchor.end().ok_or(StoreError::BadRow)?,
       None => preamble_len,
     };
     if rows_end > self.log.end() {
@@ -1739,19 +1741,43 @@ fn read_seal_row(rows: &mut dyn RowStore) -> Result<Option<[u8; SEAL_BYTES]>, St
   }
 }
 
-/// Decodes a 16-byte little-endian `(offset, len)` value from `ANCHOR_ROW` (`A`).
-fn decode_anchor(value: &[u8]) -> Result<(u64, u64), StoreError> {
+/// Encodes a persisted boundary anchor (`LogAnchor`) into its [`ANCHOR_VALUE_BYTES`]-byte row value.
+fn encode_anchor(anchor: LogAnchor) -> [u8; ANCHOR_VALUE_BYTES] {
+  let mut value = [0u8; ANCHOR_VALUE_BYTES];
+  put(&mut value, 0, &anchor.offset.to_le_bytes());
+  put(&mut value, ANCHOR_LEN_AT, &anchor.len.to_le_bytes());
+  put(
+    &mut value,
+    ANCHOR_DURABLE_END_AT,
+    &anchor.durable_end_at_write.to_le_bytes(),
+  );
+  put(&mut value, ANCHOR_ID_PREFIX_AT, &anchor.identity_prefix);
+  value
+}
+
+/// Decodes a [`ANCHOR_VALUE_BYTES`]-byte little-endian [`LogAnchor`] value from `ANCHOR_ROW` (`A`).
+fn decode_anchor(value: &[u8]) -> Result<LogAnchor, StoreError> {
   if value.len() != ANCHOR_VALUE_BYTES {
     return Err(StoreError::BadRow);
   }
   let offset = u64_at(value, 0).ok_or(StoreError::BadRow)?;
-  let len = u64_at(value, U64).ok_or(StoreError::BadRow)?;
-  Ok((offset, len))
+  let len = u64_at(value, ANCHOR_LEN_AT).ok_or(StoreError::BadRow)?;
+  let durable_end_at_write = u64_at(value, ANCHOR_DURABLE_END_AT).ok_or(StoreError::BadRow)?;
+  let identity_prefix: [u8; PREV_ID_BYTES] = value
+    .get(ANCHOR_ID_PREFIX_AT..ANCHOR_VALUE_BYTES)
+    .and_then(|slice| slice.try_into().ok())
+    .ok_or(StoreError::BadRow)?;
+  Ok(LogAnchor {
+    offset,
+    len,
+    durable_end_at_write,
+    identity_prefix,
+  })
 }
 
 /// Reads the persisted boundary anchor (`A` row) from `rows` in O(1) (scanning at most 2 keys
 /// under `[ANCHOR_ROW]..[ANCHOR_ROW + 1]` so multi-byte `A*` keys are rejected on open).
-fn read_anchor_row(rows: &mut dyn RowStore) -> Result<Option<(u64, u64)>, StoreError> {
+fn read_anchor_row(rows: &mut dyn RowStore) -> Result<Option<LogAnchor>, StoreError> {
   let start = [ANCHOR_ROW];
   let end = [ANCHOR_ROW.saturating_add(1)];
   let mut found = Rows::new();
@@ -1775,16 +1801,20 @@ fn read_anchor_row(rows: &mut dyn RowStore) -> Result<Option<(u64, u64)>, StoreE
   }
 }
 
-/// Validates a decoded boundary anchor `(offset, len)` against `preamble_len` and `applied`.
+/// Validates a decoded boundary anchor [`LogAnchor`] against `preamble_len` and `applied`.
 fn validate_anchor_bounds(
-  (offset, len): (u64, u64),
+  anchor: LogAnchor,
   preamble_len: u64,
   applied: u64,
 ) -> Result<(), StoreError> {
-  if offset < preamble_len || len < MIN_RECORD_BYTES {
+  if anchor.offset < preamble_len
+    || anchor.len < MIN_RECORD_BYTES
+    || anchor.durable_end_at_write < preamble_len
+    || anchor.durable_end_at_write > anchor.offset
+  {
     return Err(StoreError::BadRow);
   }
-  if offset.checked_add(len) != Some(applied) {
+  if anchor.end() != Some(applied) {
     return Err(StoreError::Log(LogError::Corrupt(
       "a checkpoint offset not at a record boundary",
     )));
@@ -1797,7 +1827,7 @@ fn require_valid_anchor_row(
   rows: &mut dyn RowStore,
   preamble_len: u64,
   applied: u64,
-) -> Result<(u64, u64), StoreError> {
+) -> Result<LogAnchor, StoreError> {
   let Some(anchor) = read_anchor_row(rows)? else {
     return Err(StoreError::Log(LogError::Corrupt(
       "missing committed checkpoint anchor",
@@ -2279,7 +2309,7 @@ fn validate_block_row(key: &[u8], entry: &[u8], bounds: PayloadBounds) -> Result
 #[derive(Default)]
 struct ScrubState {
   saw_seal: bool,
-  anchor: Option<(u64, u64)>,
+  anchor: Option<LogAnchor>,
   checkpoint: CheckpointBoundary,
 }
 
@@ -2339,16 +2369,17 @@ fn finish_scrub_populated<F: BlockFile>(
   if !state.saw_seal {
     return Err(StoreError::Log(LogError::Corrupt("a store seal mismatch")));
   }
-  let Some((anchor_off, anchor_len)) = state.anchor else {
+  let Some(anchor) = state.anchor else {
     return Err(StoreError::Log(LogError::Corrupt(
       "missing committed checkpoint anchor",
     )));
   };
+  let (anchor_off, anchor_len) = anchor.frame();
   let boundary_c = state.checkpoint.boundary.resolve()?;
   let max_prior_row = state.checkpoint.max_prior.resolve()?;
   let row_identity = match boundary_c {
     Some((c_off, c_len, c_id)) => {
-      if (c_off, c_len) != (anchor_off, anchor_len) {
+      if (c_off, c_len) != (anchor_off, anchor_len) || id_prefix(&c_id) != anchor.identity_prefix {
         return Err(StoreError::Log(LogError::Corrupt(
           "a checkpoint offset not at a record boundary",
         )));
@@ -2427,7 +2458,7 @@ fn rebuild_open_index_state<F: BlockFile>(
   rows: &mut dyn RowStore,
   log_file: &F,
   (applied, seal, page_size): (u64, &[u8; SEAL_BYTES], usize),
-  (anchor, memory): (Option<(u64, u64)>, usize),
+  (anchor, memory): (Option<LogAnchor>, usize),
 ) -> Result<StoreIndexState, StoreError> {
   let mut scopes = std::collections::BTreeMap::<u128, crate::texts::RepoHealScope>::new();
   clear_table_prefix(rows, UNHEALTHY_WATCHES, page_size, |key, value| {
@@ -2502,14 +2533,14 @@ fn open_populated_checkpoint_state<F: BlockFile>(
   log_file: &F,
   (applied, page_size): (u64, usize),
   seal: &[u8; SEAL_BYTES],
-  anchor: (u64, u64),
+  anchor: LogAnchor,
 ) -> Result<StoreIndexState, StoreError> {
   verify_record_boundary_at(
     log_file,
     applied,
     seal,
     BoundaryHint {
-      row: Some(anchor),
+      row: Some(anchor.frame()),
       row_identity: None,
       max_prior_row: None,
     },
@@ -2674,7 +2705,7 @@ fn verify_and_repair_damaged_preamble<F: BlockFile>(
     &mut rows,
     (file_len, preamble_len, applied),
     &seal,
-    anchor.map(|(offset, _)| offset),
+    anchor.map(|record| record.offset),
   )?;
   let index_state = if let Some(anchor) = anchor {
     open_populated_checkpoint_state(&mut rows, &log_file, (applied, page_size), &seal, anchor)?
@@ -3151,34 +3182,47 @@ fn open_and_replay(
   let mut buffer = Vec::new();
   let memory_budget = usize::try_from(sizing.disk).unwrap_or(usize::MAX);
   let pending_memory_budget = sizing.memory;
-  let log = ChangesetLog::recover_sealed(log_file, replay_from, seal, |file, located| {
-    if replayed.is_ok() {
-      tail_replayed = true;
-      let mut cursor = ReplayCursor {
-        value: &mut value,
-        buffer: &mut buffer,
-        corrupt_rows_skipped: &mut corrupt_rows_skipped,
-        index_state: &mut index_state,
-        last_consolidated: &mut last_consolidated,
-        next_cut: &mut next_cut,
-      };
-      replayed = replay_one_record(
-        file,
-        &mut rows,
-        located,
-        (applied, &seal, page_size, memory_budget),
-        consolidate_until,
-        &mut cursor,
-      );
-      if let Err(StoreError::Engine(ref error)) = replayed
-        && error.wants_extents()
-      {
-        next_cut.get_or_insert(last_consolidated.unwrap_or(located.offset));
+  let anchor_facts = match index_state.anchor {
+    Some(anchor) => AnchorFacts {
+      offset: replay_from,
+      durable_end: anchor.durable_end_at_write,
+      identity_prefix: Some(anchor.identity_prefix),
+    },
+    None => AnchorFacts {
+      offset: replay_from,
+      durable_end: replay_from,
+      identity_prefix: Some([0u8; PREV_ID_BYTES]),
+    },
+  };
+  let log =
+    ChangesetLog::recover_sealed_from_anchor(log_file, anchor_facts, seal, |file, located| {
+      if replayed.is_ok() {
+        tail_replayed = true;
+        let mut cursor = ReplayCursor {
+          value: &mut value,
+          buffer: &mut buffer,
+          corrupt_rows_skipped: &mut corrupt_rows_skipped,
+          index_state: &mut index_state,
+          last_consolidated: &mut last_consolidated,
+          next_cut: &mut next_cut,
+        };
+        replayed = replay_one_record(
+          file,
+          &mut rows,
+          located,
+          (applied, &seal, page_size, memory_budget),
+          consolidate_until,
+          &mut cursor,
+        );
+        if let Err(StoreError::Engine(ref error)) = replayed
+          && error.wants_extents()
+        {
+          next_cut.get_or_insert(last_consolidated.unwrap_or(located.offset));
+        }
+        replayed = index_state.settle(std::mem::replace(&mut replayed, Ok(())));
       }
-      replayed = index_state.settle(std::mem::replace(&mut replayed, Ok(())));
-    }
-  })
-  .map_err(StoreError::from)?;
+    })
+    .map_err(StoreError::from)?;
   if let Err(error) = replayed {
     if let Some(cut) = next_cut
       && matches!(error, StoreError::Engine(ref engine) if engine.wants_extents())
@@ -3192,8 +3236,8 @@ fn open_and_replay(
       "resync read budget exhausted",
     ))));
   }
-  if let Some((offset, len)) = log.last_frame() {
-    index_state.advance_anchor(&mut rows, offset, len)?;
+  if let Some(anchor) = log.last_anchor() {
+    index_state.advance_anchor(&mut rows, anchor)?;
   }
   index_state.settle(Ok(()))?;
   Ok(ReplayedStore {
@@ -3843,16 +3887,16 @@ fn grant_row<F: BlockFile>(
   Ok((row, true))
 }
 
-/// Checkpoints `rows` strictly at the durable applied fence `(fence_end, fence_frame)` after
-/// pointing the `A` (`ANCHOR_ROW`) anchor at `fence_frame`, so `rows`, `A`, and `applied` never
+/// Checkpoints `rows` strictly at the durable applied fence `(fence_end, fence_anchor)` after
+/// pointing the `A` (`ANCHOR_ROW`) anchor at `fence_anchor`, so `rows`, `A`, and `applied` never
 /// advance past `durable_end` or unapplied buffered landings (S4 / A-904).
 fn checkpoint_at_fence<F: BlockFile>(
   rows: &mut ShardDb<F>,
-  (fence_end, fence_frame): (u64, Option<(u64, u64)>),
+  (fence_end, fence_anchor): (u64, Option<LogAnchor>),
   index_state: &mut StoreIndexState,
 ) -> Result<(), StoreError> {
-  if let Some((offset, len)) = fence_frame {
-    index_state.advance_anchor(rows, offset, len)?;
+  if let Some(anchor) = fence_anchor {
+    index_state.advance_anchor(rows, anchor)?;
   }
   rows.checkpoint(fence_end)?;
   Ok(())
@@ -3866,7 +3910,7 @@ fn checkpoint_at_log_end<F: BlockFile>(
   log: &ChangesetLog<F>,
   index_state: &mut StoreIndexState,
 ) -> Result<(), StoreError> {
-  checkpoint_at_fence(rows, (log.durable_end(), log.last_frame()), index_state)
+  checkpoint_at_fence(rows, (log.durable_end(), log.last_anchor()), index_state)
 }
 
 /// The `Texts` entries of a committed record's section `section`, read whole from `file` into
@@ -4921,7 +4965,7 @@ fn apply_prepared_record_rows<F: BlockFile>(
     },
     index_state,
   )?;
-  index_state.advance_anchor(rows, located.offset, located.len)
+  index_state.advance_anchor(rows, LogAnchor::from_located(located))
 }
 
 /// Puts every row of the committed record `located`: validates every section (header, section
@@ -5129,7 +5173,7 @@ fn adopt_untracked_span<F: BlockFile>(
   span: (u64, u64),
   seal: &[u8; SEAL_BYTES],
   pending_buffered: &mut PendingBuffered,
-  fence_before: (u64, Option<(u64, u64)>),
+  fence_before: (u64, Option<LogAnchor>),
   budget: Option<usize>,
 ) -> Result<(), StoreError> {
   let records = crate::log::collect_committed_span(file, span, seal)?;
@@ -5252,7 +5296,7 @@ fn commit_open_landing_in<F: BlockFile>(
     Err(error) => return index_state.settle(Err(error)),
   };
   entry.located = located;
-  pending_buffered.push(entry, (log.durable_end(), log.last_frame()));
+  pending_buffered.push(entry, (log.durable_end(), log.last_anchor()));
   if was_buffered {
     return index_state.settle(Ok(located));
   }

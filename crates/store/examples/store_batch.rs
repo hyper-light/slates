@@ -130,9 +130,10 @@ fn engine_memory_bounds() -> Result<(usize, usize), String> {
   Ok((min_mem, max_mem))
 }
 
-/// Derived: computes the engine memtable and pending-buffered RAM loan from the batch's
-/// `(segments, seg_bytes)` geometry (`segments * (record + keyed sections + multi-piece B digests)`
-/// doubled for memtable headroom, clamped to `[min_mem, max_mem]`).
+/// Derived: computes the engine RAM loan from the batch's `(segments, seg_bytes)` geometry:
+/// `segments * (record + keyed sections + multi-piece B digests)` accounted twice (once for the
+/// `PendingBuffered` queue and once for the `ShardDb` memtable), floored at `min_mem` and refused
+/// above `max_mem`.
 fn derive_engine_memory(
   segments: usize,
   seg_bytes: usize,
@@ -148,9 +149,11 @@ fn derive_engine_memory(
         .ok_or_else(|| "per-segment metadata size overflows usize".to_owned())?,
     )
     .ok_or_else(|| "per-segment metadata size overflows usize".to_owned())?;
-  let batch_meta = segments
+  let one_copy = segments
     .checked_mul(per_segment)
-    .and_then(|bytes| bytes.checked_mul(KEYED_SECTIONS_PER_SEGMENT))
+    .ok_or_else(|| "batch metadata size overflows usize".to_owned())?;
+  let batch_meta = one_copy
+    .checked_add(one_copy)
     .ok_or_else(|| "batch metadata size overflows usize".to_owned())?;
   if batch_meta > max_mem {
     return Err(format!(

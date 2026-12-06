@@ -2340,9 +2340,7 @@ mod sim_tests {
       records.push(located);
     }
     if let Some(last) = records.last() {
-      let mut anchor = [0u8; super::super::ANCHOR_VALUE_BYTES];
-      anchor[..8].copy_from_slice(&last.offset.to_le_bytes());
-      anchor[8..16].copy_from_slice(&last.len.to_le_bytes());
+      let anchor = super::super::encode_anchor(crate::log::LogAnchor::from_located(last));
       rows.put(&[super::super::ANCHOR_ROW], &anchor).unwrap();
     }
     let applied = log.end();
@@ -3740,7 +3738,7 @@ mod sim_tests {
     rows_writes.store(0, std::sync::atomic::Ordering::Relaxed);
     let hint = super::super::read_anchor_row(&mut rows_b)
       .unwrap()
-      .map(|(offset, _)| offset);
+      .map(|anchor| anchor.offset);
     assert_eq!(
       hint,
       Some(recs_b[1].offset),
@@ -6006,13 +6004,9 @@ fn assert_real_open_corrupt_unmutated(label: &str, log_bytes: &[u8], rows_bytes:
   assert_eq!(snapshot_dir(dir.path()), before, "{label}: files mutated");
 }
 
-/// The `A` (`ANCHOR_ROW`) value naming the record frame `(offset, len)` that ends at `applied`,
-/// as `Store` persists it: two little-endian `u64`s.
-fn encoded_anchor_value(offset: u64, len: u64) -> [u8; super::ANCHOR_VALUE_BYTES] {
-  let mut value = [0u8; super::ANCHOR_VALUE_BYTES];
-  value[..8].copy_from_slice(&offset.to_le_bytes());
-  value[8..].copy_from_slice(&len.to_le_bytes());
-  value
+/// The `A` (`ANCHOR_ROW`) value naming the record frame and `FORMAT = 4` chain facts of `rec`.
+fn encoded_anchor_value(rec: &crate::log::Located) -> [u8; super::ANCHOR_VALUE_BYTES] {
+  super::encode_anchor(crate::log::LogAnchor::from_located(rec))
 }
 
 /// Builds a valid `C` row value pointing to `[offset, offset + len)` with tool `Git`.
@@ -6512,7 +6506,7 @@ struct PopulatedCase<'a> {
 fn check_populated_case(
   case: &PopulatedCase<'_>,
   seal: &[u8; SEAL_BYTES],
-  (applied, c_val, anchor): (u64, &[u8; VALUE_BYTES], (u64, u64)),
+  (applied, c_val, rec): (u64, &[u8; VALUE_BYTES], &crate::log::Located),
   (log_sealed, log_damaged): (&[u8], &[u8]),
 ) {
   let dir = ScratchDir::new(case.name);
@@ -6528,11 +6522,8 @@ fn check_populated_case(
       db.put(&[super::CONTENTS], case.pb_val).unwrap();
       db.put(&[super::BLOCK_DIGESTS], case.pb_val).unwrap();
     }
-    db.put(
-      &[super::ANCHOR_ROW],
-      &encoded_anchor_value(anchor.0, anchor.1),
-    )
-    .unwrap();
+    db.put(&[super::ANCHOR_ROW], &encoded_anchor_value(rec))
+      .unwrap();
     db.put(&changeset_key(1, 1), c_val).unwrap();
     db.put(&g_key_owned, case.g_val).unwrap();
   });
@@ -6601,7 +6592,7 @@ fn assert_populated_grant_and_meta_cases() {
     check_populated_case(
       case,
       &seal,
-      (rec.end(), &c_val, (rec.offset, rec.len)),
+      (rec.end(), &c_val, &rec),
       (&log_sealed, &log_damaged),
     );
   }
@@ -6636,11 +6627,8 @@ fn malformed_c_rows_refused_without_mutation_at_checkpoint_open() {
   let dir1 = ScratchDir::new("a946-r3-b2-c1");
   let rows1 = build_real_rows_image("a946-r3-b2-c1-rows", Some(rec.end()), |db| {
     db.put(&[SEAL_ROW], &seal).unwrap();
-    db.put(
-      &[super::ANCHOR_ROW],
-      &encoded_anchor_value(rec.offset, rec.len),
-    )
-    .unwrap();
+    db.put(&[super::ANCHOR_ROW], &encoded_anchor_value(&rec))
+      .unwrap();
     db.put(&changeset_key(1, 1), &c_val).unwrap();
     db.put(&changeset_key(99, 1), b"bad").unwrap();
   });
@@ -6657,11 +6645,8 @@ fn malformed_c_rows_refused_without_mutation_at_checkpoint_open() {
     db.put(&[SEAL_ROW], &seal).unwrap();
     db.put(&[super::CONTENTS], &[]).unwrap();
     db.put(&[super::BLOCK_DIGESTS], &[]).unwrap();
-    db.put(
-      &[super::ANCHOR_ROW],
-      &encoded_anchor_value(rec.offset, rec.len),
-    )
-    .unwrap();
+    db.put(&[super::ANCHOR_ROW], &encoded_anchor_value(&rec))
+      .unwrap();
     db.put(&changeset_key(1, 1), &c_val).unwrap();
     db.put(&changeset_key(99, 1), b"bad").unwrap();
   });
@@ -6682,11 +6667,8 @@ fn malformed_c_rows_refused_without_mutation_at_checkpoint_open() {
     db.put(&[SEAL_ROW], &seal).unwrap();
     db.put(&[super::CONTENTS], &[]).unwrap();
     db.put(&[super::BLOCK_DIGESTS], &[]).unwrap();
-    db.put(
-      &[super::ANCHOR_ROW],
-      &encoded_anchor_value(rec.offset, rec.len),
-    )
-    .unwrap();
+    db.put(&[super::ANCHOR_ROW], &encoded_anchor_value(&rec))
+      .unwrap();
     db.put(&changeset_key(1, 1), &[0u8]).unwrap();
   });
   create_file_with(&dir3.path().join(LOG_FILE), &log_sealed);
@@ -14934,7 +14916,7 @@ impl S4SimStore {
     let rows_end = self
       .index_state
       .anchor
-      .map_or(preamble_len, |(off, len)| off + len);
+      .map_or(preamble_len, |anchor| anchor.offset + anchor.len);
     super::scrub_rows_in(
       &mut self.rows,
       self.log.file(),
@@ -16103,4 +16085,216 @@ fn s4_pending_buffered_respects_sizing_memory_and_tight_sync_land_folds() {
   assert_eq!(s2.buffered_landings_pending(), 0);
   assert_eq!(s2.buffered_landings_synced(), 40);
   s2.scrub().unwrap();
+}
+
+/// Reads all bytes of `path` via `OpenOptions` (no `std::fs::read` allow required).
+fn s4_read_file_bytes(path: &Path) -> Vec<u8> {
+  use std::io::Read;
+  let mut file = std::fs::OpenOptions::new().read(true).open(path).unwrap();
+  let mut out = Vec::new();
+  file.read_to_end(&mut out).unwrap();
+  out
+}
+
+/// Builds a real store with `r1` sync, `r2..=r5` `land_buffered` + `sync()`, and optional `r6`
+/// sync, returning `(log_bytes, rows_bytes_at_r2_midbatch_checkpoint, located_records, payloads)`.
+fn s4_r3_seed_store_midbatch(
+  label: &str,
+  with_r6: bool,
+) -> (Vec<u8>, Vec<u8>, Vec<crate::log::Located>, Vec<Vec<u8>>) {
+  let dir = ScratchDir::new(label);
+  let staging = Staging::new(1 << 20);
+  let payloads: Vec<Vec<u8>> = (1u8..=6)
+    .map(|seq| pattern_bytes(3_000, seq.wrapping_mul(17), 7))
+    .collect();
+  let mut located = Vec::new();
+  let seal;
+  {
+    let mut store = open_store(dir.path());
+    let gid = store.grant().id;
+    seal = store.log.seal();
+    let r1 = store
+      .land(
+        s4_header(gid, 1, 1, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[0]))],
+        &staging,
+      )
+      .unwrap();
+    located.push(r1);
+    for seq in 2u64..=5 {
+      let body = &payloads[usize::try_from(seq - 1).unwrap()];
+      let r = store
+        .land_buffered(
+          s4_header(gid, 1, seq, 1),
+          &[(SectionKind::Payload, Contents::Bytes(body))],
+          &staging,
+        )
+        .unwrap();
+      located.push(r);
+    }
+    store.sync().unwrap();
+    if with_r6 {
+      let r6 = store
+        .land(
+          s4_header(gid, 1, 6, 1),
+          &[(SectionKind::Payload, Contents::Bytes(&payloads[5]))],
+          &staging,
+        )
+        .unwrap();
+      located.push(r6);
+    }
+  }
+  let log_bytes = s4_read_file_bytes(&dir.path().join(LOG_FILE));
+  // Build a mid-batch `rows` checkpoint at `r2.end()` (as `drain_pending_entries` + `checkpoint()`
+  // produces when an apply fails mid-batch) containing `S`, `A(r2)`, and `r1..=r2` indexed rows.
+  let r1 = located[0];
+  let r2 = located[1];
+  let log_sim = hyper_block::sim::SimFile::new(
+    hyper_block::buf::Alignment::BYTE,
+    hyper_block::buf::Alignment::BYTE,
+    801,
+  )
+  .unwrap();
+  log_sim.write_all_at(&log_bytes, 0).unwrap();
+  log_sim.sync_data().unwrap();
+  let rows_bytes = build_real_rows_image(&format!("{label}-mid-rows"), Some(r2.end()), |db| {
+    db.put(&[SEAL_ROW], &seal).unwrap();
+    db.put(&[super::CONTENTS], &[]).unwrap();
+    db.put(&[super::BLOCK_DIGESTS], &[]).unwrap();
+    let mut val = Vec::new();
+    let mut buf = Vec::new();
+    let mut skipped = 0u64;
+    let mut idx = super::StoreIndexState::default();
+    for rec in [r1, r2] {
+      super::put_rows_from_log(
+        db,
+        &log_sim,
+        (r2.end(), &seal, mantle_engine::store::MIN_PAGE),
+        &rec,
+        (&mut val, &mut buf),
+        None,
+        (&mut skipped, &mut idx),
+      )
+      .unwrap();
+    }
+  });
+  (log_bytes, rows_bytes, located, payloads)
+}
+
+/// Reopens a store from `(log_bytes, optional rows_bytes)` after flipping the bits at `flips`,
+/// asserting recovered sequences, exact payload readback for every surviving record, and `scrub`.
+fn s4_r3_assert_store_recovery(
+  label: &str,
+  log_bytes: &[u8],
+  rows_bytes: Option<&[u8]>,
+  flips: &[u64],
+  expected_seqs: &[u64],
+  payloads: &[Vec<u8>],
+) {
+  let dir = ScratchDir::new(label);
+  let mut faulted = log_bytes.to_vec();
+  for &at in flips {
+    faulted[usize::try_from(at).unwrap()] ^= 0x01;
+  }
+  s4_write_file_bytes(&dir.path().join(LOG_FILE), &faulted);
+  if let Some(rows) = rows_bytes {
+    s4_write_file_bytes(&dir.path().join(ROWS_FILE), rows);
+  }
+  let mut store = open_store(dir.path());
+  let got_seqs: Vec<u64> = store
+    .changesets(1, 0, 16)
+    .unwrap()
+    .iter()
+    .map(|row| row.sequence)
+    .collect();
+  assert_eq!(got_seqs, expected_seqs, "{label}");
+  for &seq in expected_seqs {
+    let body = &payloads[usize::try_from(seq - 1).unwrap()];
+    assert_eq!(
+      read_piece_whole(&mut store, body).as_deref(),
+      Some(body.as_slice()),
+      "{label}: payload mismatch for seq={seq}"
+    );
+  }
+  store.scrub().unwrap();
+}
+
+/// S4 R3 end-to-end Store oracle (P2 / P3 / P4): Do: exercise real `Store::open` + `Store::scrub`
+/// over (a) a mid-batch persisted `ANCHOR_ROW` checkpoint (`r2.end()`) with 1-bit flips in `r3`'s
+/// header, `r2`'s trailer, AND BOTH simultaneously (both with `r6` and with `r2..r5` as the tail
+/// batch), and (b) a tail synced buffered batch (`r1` sync, `r2..r5` `land_buffered` + `sync()`)
+/// with `rows` rebuilt from the log after 1-bit flips in `r3`'s payload or header.
+/// Expect: every durable record past the fault survives with verified payload bytes and clean
+/// `Store::scrub()`.
+#[test]
+fn s4_r3_store_midbatch_checkpoint_anchor_and_tail_batch_media_faults() {
+  let (log_r6, rows_r6, locs_r6, payloads_r6) = s4_r3_seed_store_midbatch("s4-r3-mb-r6", true);
+  let (r2, r3) = (locs_r6[1], locs_r6[2]);
+  let hdr_bit = r3.offset + u64::try_from(HEADER_BYTES / 2).unwrap();
+  let trl_bit = r2.end() - u64::try_from(TRAILER_BYTES).unwrap() + 40;
+
+  s4_r3_assert_store_recovery(
+    "s4-r3-mb-r6-hdr",
+    &log_r6,
+    Some(&rows_r6),
+    &[hdr_bit],
+    &[1, 2, 4, 5, 6],
+    &payloads_r6,
+  );
+  s4_r3_assert_store_recovery(
+    "s4-r3-mb-r6-trl",
+    &log_r6,
+    Some(&rows_r6),
+    &[trl_bit],
+    &[1, 2, 3, 4, 5, 6],
+    &payloads_r6,
+  );
+  s4_r3_assert_store_recovery(
+    "s4-r3-mb-r6-both",
+    &log_r6,
+    Some(&rows_r6),
+    &[trl_bit, hdr_bit],
+    &[1, 2, 4, 5, 6],
+    &payloads_r6,
+  );
+
+  let (log_eof, rows_eof, locs_eof, payloads_eof) =
+    s4_r3_seed_store_midbatch("s4-r3-mb-eof", false);
+  let (r2_e, r3_e) = (locs_eof[1], locs_eof[2]);
+  let hdr_e = r3_e.offset + u64::try_from(HEADER_BYTES / 2).unwrap();
+  let pay_e = r3_e.end() - 200;
+  let trl_e = r2_e.end() - u64::try_from(TRAILER_BYTES).unwrap() + 40;
+
+  s4_r3_assert_store_recovery(
+    "s4-r3-mb-eof-hdr",
+    &log_eof,
+    Some(&rows_eof),
+    &[hdr_e],
+    &[1, 2, 4, 5],
+    &payloads_eof,
+  );
+  s4_r3_assert_store_recovery(
+    "s4-r3-mb-eof-both",
+    &log_eof,
+    Some(&rows_eof),
+    &[trl_e, hdr_e],
+    &[1, 2, 4, 5],
+    &payloads_eof,
+  );
+  s4_r3_assert_store_recovery(
+    "s4-r3-tail-pay",
+    &log_eof,
+    None,
+    &[pay_e],
+    &[1, 2, 4, 5],
+    &payloads_eof,
+  );
+  s4_r3_assert_store_recovery(
+    "s4-r3-tail-hdr",
+    &log_eof,
+    None,
+    &[hdr_e],
+    &[1, 2, 4, 5],
+    &payloads_eof,
+  );
 }

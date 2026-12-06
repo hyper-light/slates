@@ -1213,10 +1213,20 @@ fn s4_owner_buffered_sliced_and_whole_landings_sync_barrier_and_stop_fence() {
   assert_eq!(synced_count, 3);
   owner.stop().unwrap();
 
-  // Clean stop synced and checkpointed seq=4: reopen must recover [1, 2, 3, 4] and p4 intact!
+  // Clean stop synced and checkpointed seq=4 (leaving the 48-byte `SLSF` sync-proof fence right at
+  // `durable_end`): reopen must recover [1, 2, 3, 4] and p4 intact!
   let log_path = dir.join("changesets");
   let bytes = std::fs::read(&log_path).unwrap();
-  assert_eq!(u64::try_from(bytes.len()).unwrap(), durable_end);
+  let fence_bytes = u64::try_from(slates_store::log::SYNC_FENCE_BYTES).unwrap();
+  assert_eq!(
+    u64::try_from(bytes.len()).unwrap(),
+    durable_end + fence_bytes
+  );
+  let fence_at = usize::try_from(durable_end).unwrap();
+  assert_eq!(
+    &bytes[fence_at..fence_at + slates_store::log::SYNC_FENCE_MAGIC.len()],
+    &slates_store::log::SYNC_FENCE_MAGIC
+  );
 
   let reopened = start(&dir);
   let handle = reopened.handle();
