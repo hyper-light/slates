@@ -639,7 +639,6 @@ fn a_large_texts_windows_are_driven_with_no_step_past_its_budget() {
         Drive::new(trunk_report(from, 6, false), b"u").with_encoding(encoding.0, encoding.1);
       let (mut most, mut window_steps, mut largest_piece) = (0usize, 0usize, 0usize);
       let (mut streams, mut stream) = (Vec::new(), None::<Vec<u8>>);
-      let direct_before = DIRECT_SVNDIFF0_WINDOWS.load(Ordering::Relaxed);
       take_most_window_units();
       loop {
         let next = drive.next(&sources, 1);
@@ -664,10 +663,10 @@ fn a_large_texts_windows_are_driven_with_no_step_past_its_budget() {
           _ => {}
         }
       }
-      let direct_after = DIRECT_SVNDIFF0_WINDOWS.load(Ordering::Relaxed);
+      let direct_windows = drive.direct_svndiff0_windows();
       if base.is_none() && encoding == (Version::Zero, Compression::Stored) {
         assert!(
-          direct_after > direct_before,
+          direct_windows > 0,
           "r{from}, {encoding:?}: direct svndiff0 fulltext fast path must fire"
         );
         assert!(
@@ -681,6 +680,10 @@ fn a_large_texts_windows_are_driven_with_no_step_past_its_budget() {
           "r{from}, {encoding:?}: direct svndiff0 fulltext must decode to big.txt byte-for-byte"
         );
       } else {
+        assert_eq!(
+          direct_windows, 0,
+          "r{from}, {encoding:?}: direct svndiff0 fast path must not fire on delta or svndiff2"
+        );
         assert!(
           streams.contains(&expected),
           "r{from}, {encoding:?}: big.txt's stream"
@@ -1040,20 +1043,20 @@ fn a_drive_that_waits_for_its_texts_pieces_makes_the_same_calls() {
   assert_eq!(calls, whole);
 }
 
-/// Commit 1 parity & non-vacuity test: direct `svndiff0` fulltext streaming decodes to byte-exact
-/// parity with `svndiff2` + LZ4, increments `DIRECT_SVNDIFF0_WINDOWS`, and loopback `encoding_of`
-/// One streamed file delta captured in tests: optional base MD5 and raw svndiff bytes.
+/// A-955 parity & non-vacuity helper: one streamed file delta captured in tests (optional base MD5
+/// and raw svndiff bytes).
 type CapturedStream = (Option<[u8; 16]>, Vec<u8>);
 
 /// Drives a `trunk_report(from, 6, false)` with `encoding` and optional `copy_step`, returning the
-/// encoded editor wire bytes and each file's `(base_md5, raw_svndiff_stream)`.
+/// encoded editor wire bytes, each file's `(base_md5, raw_svndiff_stream)`, and this drive's
+/// isolated `direct_svndiff0_windows()` count.
 fn collect_svndiff_streams(
   sources: &Sources<'_, Green>,
   caps: &crate::handshake::ClientCapabilities,
   from: Revision,
   encoding: (Version, Compression),
   copy_step: Option<usize>,
-) -> (Vec<u8>, Vec<CapturedStream>) {
+) -> (Vec<u8>, Vec<CapturedStream>, u64) {
   let mut drive =
     Drive::new(trunk_report(from, 6, false), b"u").with_encoding(encoding.0, encoding.1);
   if let Some(step) = copy_step {
@@ -1086,7 +1089,7 @@ fn collect_svndiff_streams(
       }
     }
   }
-  (wire, streams)
+  (wire, streams, drive.direct_svndiff0_windows())
 }
 
 /// Decodes and asserts byte-for-byte parity between two sets of svndiff streams (`v0` vs `v2`).
@@ -1153,9 +1156,8 @@ fn direct_svndiff0_fulltext_and_slice_deltas_match_svndiff2_byte_for_byte() {
   };
   let by_md5 = texts_by_md5(&green);
 
-  // Fulltext + mixed report (r4 -> r6): direct svndiff0 vs svndiff2+LZ4 decoded payload parity + non-vacuity.
-  let before = DIRECT_SVNDIFF0_WINDOWS.load(Ordering::Relaxed);
-  let (_, streams_v0) = collect_svndiff_streams(
+  // Fulltext + mixed report (r4 -> r6): direct svndiff0 vs svndiff2+LZ4 decoded payload parity + isolated non-vacuity.
+  let (_, streams_v0, direct_v0) = collect_svndiff_streams(
     &sources,
     &svndiff2_caps,
     4,
@@ -1163,33 +1165,38 @@ fn direct_svndiff0_fulltext_and_slice_deltas_match_svndiff2_byte_for_byte() {
     Some(65_536),
   );
   assert!(
-    DIRECT_SVNDIFF0_WINDOWS.load(Ordering::Relaxed) > before,
-    "DIRECT_SVNDIFF0_WINDOWS must increment on fulltext svndiff0 checkout"
+    direct_v0 > 0,
+    "drive.direct_svndiff0_windows() must increment on fulltext svndiff0 checkout"
   );
-  let (_, streams_v2) = collect_svndiff_streams(
+  let (_, streams_v2, direct_v2) = collect_svndiff_streams(
     &sources,
     &svndiff2_caps,
     4,
     (Version::Two, Compression::Lz4),
     Some(65_536),
   );
+  assert_eq!(
+    direct_v2, 0,
+    "drive.direct_svndiff0_windows() must stay 0 on svndiff2+LZ4 checkout"
+  );
   assert_stream_parity(&by_md5, &streams_v0, &streams_v2, &six);
 
   // Delta (r5 -> r6): slice-sized copy_step (65536) produces byte-exact wire output matching 1 KiB.
-  let (wire_1k, streams_1k) = collect_svndiff_streams(
+  let (wire_1k, streams_1k, direct_1k) = collect_svndiff_streams(
     &sources,
     &svndiff2_caps,
     5,
     (Version::Zero, Compression::Stored),
     None,
   );
-  let (wire_64k, streams_64k) = collect_svndiff_streams(
+  let (wire_64k, streams_64k, direct_64k) = collect_svndiff_streams(
     &sources,
     &svndiff2_caps,
     5,
     (Version::Zero, Compression::Stored),
     Some(65_536),
   );
+  assert_eq!((direct_1k, direct_64k), (0, 0));
   assert_eq!(streams_1k, streams_64k);
   assert_eq!(wire_1k, wire_64k);
   let (_, w_delta) = crate::svndiff::decode_all(
@@ -1205,4 +1212,103 @@ fn direct_svndiff0_fulltext_and_slice_deltas_match_svndiff2_byte_for_byte() {
   )
   .unwrap();
   assert_eq!(crate::svndiff::apply_all(&five, &w_delta).unwrap(), six);
+}
+
+/// Advances `drive` until `/trunk/big` reaches `DirectoryPhase::Targets` with at least
+/// `min_entries` pending target entries.
+fn drive_to_big_targets(
+  drive: &mut Drive,
+  sources: &Sources<'_, green::Green>,
+  min_entries: usize,
+) -> bool {
+  while !matches!(drive.next(sources, 1), Next::Ended) {
+    let ready = drive.frames.iter().any(|frame| {
+      matches!(
+        frame,
+        Frame::Directory(dir)
+          if dir.t_path == "/trunk/big"
+            && dir.phase == DirectoryPhase::Targets
+            && dir.t_entries.len() > min_entries
+      )
+    });
+    if ready {
+      return true;
+    }
+  }
+  false
+}
+
+/// A-955 (`Drive::upcoming_texts` bounded scan on sparse large directories): Do drive a sparse
+/// single-revision update (`youngest - 1 -> youngest`) and a full checkout (`start_empty = true`)
+/// over a ~900-entry directory (`/trunk/big`), pausing once its `t_entries` table is populated.
+/// Expect: on the sparse update, `upcoming_texts(16, ..)` inspects at most `16 * TEXTS_PER_FILE`
+/// (32) entries and `upcoming_texts(10_000, ..)` inspects at most `UPCOMING_SCAN_CEILING` (256)
+/// entries instead of walking all ~900 unchanged entries; `max_items = 0` scans 0 entries; and on
+/// the dense checkout `upcoming_texts(8, ..)` collects 8 changed file identities.
+#[test]
+fn upcoming_texts_bounds_directory_scan_on_sparse_large_directories() {
+  let (index, green) = green::repository_from(&long_directory_history(100, 10));
+  let locks = LockTable::new();
+  let sources = Sources {
+    index: &index,
+    repository: &green,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let youngest = index.youngest();
+  let total_entries = index
+    .children("/trunk/big", youngest)
+    .unwrap()
+    .unwrap()
+    .len();
+  assert!(
+    total_entries > UPCOMING_SCAN_CEILING * 2,
+    "non-vacuity: directory must exceed 2 * UPCOMING_SCAN_CEILING (got {total_entries})"
+  );
+
+  // Sparse update: youngest - 1 -> youngest (only a handful of files changed in ~900-entry dir).
+  let mut sparse = Drive::new(trunk_report(youngest - 1, youngest, false), b"u");
+  assert!(
+    drive_to_big_targets(&mut sparse, &sources, UPCOMING_SCAN_CEILING * 2),
+    "must reach populated Targets phase for /trunk/big"
+  );
+
+  let _ = sparse.upcoming_texts(0, u64::MAX);
+  assert_eq!(take_last_upcoming_scanned(), 0);
+
+  let _ = sparse.upcoming_texts(16, 1 << 20);
+  let scanned_small = take_last_upcoming_scanned();
+  assert!(
+    scanned_small > 0 && scanned_small <= 16 * TEXTS_PER_FILE,
+    "sparse scan with max_items=16 must stay within 1..={} (got {scanned_small})",
+    16 * TEXTS_PER_FILE
+  );
+
+  let _ = sparse.upcoming_texts(10_000, u64::MAX);
+  let scanned_large = take_last_upcoming_scanned();
+  assert_eq!(
+    scanned_large, UPCOMING_SCAN_CEILING,
+    "sparse scan with large max_items must cap at UPCOMING_SCAN_CEILING ({UPCOMING_SCAN_CEILING}), not walk {total_entries}"
+  );
+
+  // Dense checkout: start_empty = true collects requested upcoming file identities within cap.
+  let mut report = trunk_report(youngest, youngest, false);
+  report.target_info.start_empty = true;
+  let mut dense = Drive::new(report, b"u");
+  assert!(
+    drive_to_big_targets(&mut dense, &sources, 16),
+    "must reach populated checkout Targets phase"
+  );
+  let upcoming = dense.upcoming_texts(8, 1 << 20);
+  let scanned_dense = take_last_upcoming_scanned();
+  assert_eq!(
+    upcoming.len(),
+    8,
+    "dense checkout must fill requested batch"
+  );
+  assert!(
+    scanned_dense <= 8 * TEXTS_PER_FILE,
+    "dense checkout scan must stay bounded ({scanned_dense})"
+  );
 }

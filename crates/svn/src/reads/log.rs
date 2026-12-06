@@ -48,11 +48,6 @@ use super::{
 use crate::index::{Action, ChangedPath, Revision};
 use crate::mergeinfo::Mergeinfo;
 use crate::ra_svn::{ITEM_END, ItemError, Value, write, write_string_head};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Non-vacuity counter: `ra_svn` log entries serialized through the zero-allocation direct wire
-/// writer (`write_items_entry_direct`).
-pub static DIRECT_LOG_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
 /// One revision's `(name, value)` property pairs borrowed from the repository.
 type BorrowedRevprops<'value> = Vec<(&'value [u8], &'value [u8])>;
@@ -428,6 +423,9 @@ pub(super) struct LogStream {
   nested: Option<BTreeSet<Revision>>,
   /// The sources and ranges nested walks have searched (`processed`), while the newest-first walk keeps it.
   processed: Option<Mergeinfo>,
+  /// Non-vacuity counter: `ra_svn` log entries serialized through the zero-allocation direct wire
+  /// writer by this stream (`write_items_entry_direct`).
+  direct_log_entries: u64,
 }
 
 impl LogStream {
@@ -445,7 +443,14 @@ impl LogStream {
       history: Mergeinfo::default(),
       nested: None,
       processed: None,
+      direct_log_entries: 0,
     }
+  }
+
+  /// Non-vacuity counter: `ra_svn` log entries serialized through the zero-allocation direct wire
+  /// writer by this stream.
+  pub(super) fn direct_log_entries(&self) -> u64 {
+    self.direct_log_entries
   }
 
   /// Steps until the bytes written and the steps taken reach `room`, at least one step, or until the log ends.
@@ -921,6 +926,7 @@ impl LogStream {
     match &mut self.receiver.writer {
       Writer::Items { started } => {
         write_entry_revprops(reads.out, started, revision, flags, &properties)?;
+        self.direct_log_entries = self.direct_log_entries.saturating_add(1);
       }
       Writer::Dav(writer) => write_dav_revprops(writer, reads.out, revision, flags, &properties),
     }
@@ -1156,7 +1162,6 @@ fn write_items_entry_direct(
   standard: StandardFields<'_>,
   all_properties: &[(&[u8], &[u8])],
 ) -> Result<(), ItemError> {
-  DIRECT_LOG_ENTRIES.fetch_add(1, Ordering::Relaxed);
   if !*started {
     out.extend_from_slice(LIST_OPEN);
     out.extend_from_slice(LIST_OPEN);

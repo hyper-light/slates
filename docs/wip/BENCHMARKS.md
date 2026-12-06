@@ -20645,6 +20645,60 @@ enabled on a scratch hardlinked copy vs `slates` loopback HTTP edge). Dataset: `
 
 ---
 
+## Subversion Direct `svndiff0` Streaming, A-783 Pacing, Policy-Gen Authz Cache, Exact `grants_all()` + Zero-Alloc `log -q`, and Base-Text LRU Prefetch (`A-955` / `w5c-svn-fast`; 2026-12-06)
+
+- **Hardware & environment:** Apple M5 Max (`Mac17,6`, 18 cores [6 Super + 12 Performance], 128 GiB RAM, macOS arm64),
+  Rust `1.98.1` release builds, `/opt/homebrew/bin/{svn,svnserve,svnadmin}` `1.15.0` (`svnserve -c 0 -T` matched
+  uncompressed loopback transport).
+- **Dataset:** `git-2000.dump` (`458,114,318` bytes, `2,000` revisions, `4,872` regular files, `5,099` total checkout
+  entries).
+- **Command & load discipline:** `clamber_bench.py --suite svn-ops --rounds 3` (counterbalanced arms: `base_first = 2`,
+  `cand_first = 1`; **`overloaded_rounds = 0`**, `invalid_load_probes = 0`, `load_start = { 13.84 18.55 20.29 }`,
+  `load_end = { 15.55 14.51 16.69 }`, UTC `2026-12-06T22:07:53Z..22:20:56Z`; artifact
+  `w4_fest6_svn_w5c_2026_12_06_21_20_37.json`).
+- **Arms:** `stock_svn` (`svnserve -c 0 -T`) vs `main_1a8f` (`main @ 1a8fc75eacb1`) vs `w5c_svn` (Stage 6 binary built
+  at `6d1c94ebc5` = Commits 1+2 `76379479e0`+`d0e1a6e5e9` + Commit 3 `6d1c94ebc5`). **Commit 3 (`6d1c94ebc5`, 1-shot
+  `svn commit` + `StagePace`) was measured-and-dropped** below; `clamber/w5c-svn-fast` retains Commits 1+2 plus the R1
+  blind-review polish (`A-955`).
+
+### 1. Stage 6 Quiesced `svn-ops` Results (`n = 3`, `overloaded_rounds = 0`, 2026-12-06)
+
+| Metric | `stock_svn` (`-c 0 -T`) all 3 rounds (median ± σ) | `main @ 1a8fc75e` all 3 rounds (median ± σ) | `w5c_svn` all 3 rounds (median ± σ) | Speedup vs `main` (95% CI, MWU `p`) | Speedup vs `stock_svn` (95% CI, MWU `p`) |
+|---|---|---|---|---|---|
+| `svn_checkout_server_s` (s) | `0.9692`, `0.6291`, `1.3517` (`0.9692 ± 0.3615`) | `0.8597`, `0.6921`, `0.8682` (`0.8597 ± 0.0993`) | `0.1403`, `0.1603`, `0.2033` (**`0.1603 ± 0.0322`**) | **`5.36×`** (`[3.40, 6.19]`, `p = 0.1`) | **`6.05×`** (`[3.09, 9.63]`, `p = 0.1`; **`11.2×` tighter σ**) |
+| `svn_checkout` E2E (s) | `5.4048`, `5.3057`, `5.9229` (`5.4048 ± 0.3315`) | `5.3486`, `5.5752`, `5.0290` (`5.3486 ± 0.2744`) | `4.2728`, `4.3358`, `6.7328` (`4.3358 ± 1.4025`) | `1.23×` (`[0.75, 1.30]`, `p = 0.7`) | `1.25×` (`[0.79, 1.39]`, `p = 0.7`; client WC floor) |
+| `svn_log_q_server_s` (s) | `0.2149`, `0.0604`, `0.2496` (`0.2149 ± 0.1007`) | `0.0026`, `0.0017`, `0.0018` (`0.0018 ± 0.0005`) | `0.0010`, `0.0010`, `0.0011` (**`0.0010 ± 0.00004`**, exact `0.001018`) | **`1.76×`** (`[1.63, 2.61]`, `p = 0.1`) | **`211.2×`** (`~215×` rounded; `[56.7, 252.2]`, `p = 0.1`) |
+| `svn_log_q` E2E (s) | `0.2796`, `0.0912`, `0.2874` (`0.2796 ± 0.1111`) | `0.0519`, `0.0499`, `0.0489` (`0.0499 ± 0.0015`) | `0.0532`, `0.0430`, `0.0591` (`0.0532 ± 0.0082`) | `0.94×` (`p = 0.7`; client spawn floor) | **`5.26×`** (`[1.54, 6.69]`, `p = 0.1`) |
+| `svn_update_1000_server_s` (s) | `0.7078`, `0.4928`, `0.6078` (`0.6078 ± 0.1076`) | `0.3761`, `0.3546`, `0.3628` (`0.3628 ± 0.0109`) | `0.2942`, `0.3123`, `0.3012` (**`0.3012 ± 0.0091`**) | **`1.20×`** (`[1.14, 1.28]`, `p = 0.1`) | **`2.02×`** (`[1.58, 2.41]`, `p = 0.1`) |
+| `svn_update_1000` E2E (s) | `2.9799`, `2.9762`, `2.9757` (`2.9762 ± 0.0023`) | `2.9863`, `1.9808`, `2.9772` (`2.9772 ± 0.5779`) | `1.9854`, `1.9706`, `2.9764` (**`1.9854 ± 0.5765`**) | `1.50×` (`-0.99 s` median, `p = 0.4`) | `1.50×` (`-0.99 s` median, `p = 0.4`) |
+| `svn_update_1_server_s` (s) | `0.0014`, `0.0009`, `0.0010` (`0.0010 ± 0.0003`) | `0.0020`, `0.0024`, `0.0023` (`0.0023 ± 0.0002`) | `0.0012`, `0.0012`, `0.0013` (**`0.0012 ± 0.0001`**) | **`1.86×`** (`~1.9×`; `[1.55, 1.99]`, `p = 0.1`) | `0.80×` (`[0.73, 1.20]`, `p = 0.7`) |
+| `svn_update_1` E2E (s) | `0.9542`, `0.9710`, `0.9584` (`0.9584 ± 0.0087`) | `0.9619`, `0.9600`, `0.9675` (`0.9619 ± 0.0039`) | `0.9647`, `0.9681`, `0.9709` (`0.9681 ± 0.0031`) | `0.99×` (`p = 0.2`; client floor) | `0.99×` (`p = 0.7`; client floor) |
+| `svn_commit_server_s` (s)* | `0.0649`, `0.0559`, `0.0649` (`0.0649 ± 0.0052`) | `0.0070`, `0.0071`, `0.0099` (`0.0071 ± 0.0016`) | `0.0125`, `0.0066`, `0.0144` (`0.0125 ± 0.0041`)* | `0.57×`* (**Commit 3 dropped**) | `5.19×`* |
+| `svn_load` (s)* | `129.461`, `132.228`, `128.848` (`129.461 ± 1.801`) | `5.442`, `4.827`, `4.954` (`4.954 ± 0.324`) | `5.524`, `4.846`, `5.514` (`5.514 ± 0.388`)* | `0.90×`* (**Commit 3 dropped**) | **`23.48×`** (`[23.3, 27.3]`, `p = 0.1`) |
+
+- **Daemon telemetry (Stage 6 binary `6d1c94ebc5` before R1 polish):** `vcs_svn.answers` dropped from `78,204` (`main`)
+  to **`4,169`** (`18.8×` fewer shard answer turns), `vcs_svn.yield_wait_ns` dropped from `413.8 ms` to **`2.6 ms`**
+  (`157×` reduction), `vcs_svn.policy_rules_cached = 4,136` vs `policy_rules_compiled = 9` (`99.8%` cache hit rate), and
+  `vcs_store.svn_texts.piece_cache_hits = 3,181` with `piece_fetched` dropping from `11,498` to `3,924` (`2.93×` fewer
+  store round-trips). Peak daemon RSS in the pre-polish binary was `562.34 MiB` (`560.44`, `562.34`, `588.58 MiB`) vs
+  `main_1a8f` `472.05 MiB` (`437.41`, `472.05`, `570.17 MiB`), FD delta `+10/+29/+23` vs `+19/+21/+31`; the R1 polish
+  wires `Pieces::cached` to `ShardBudget` (`charge_retention`/`credit_retention`) and drains it on idle
+  (`reclaim_if_idle`), removing the uncharged idle cache residency.
+
+### 2. Measured-and-Rejected Record & Verification (`A-955`, 2026-12-06)
+
+- **Measured-and-dropped — Commit 3 (`6d1c94ebc5`, 1-shot `svn commit` + `StagePace`):** measured in Stage 6
+  (`w4_fest6_svn_w5c_2026_12_06_21_20_37.json`) with `svn_commit_server_s` regressing from `0.0071 s` (`main`) to
+  `0.0125 s` and `svn_load` from `4.954 s` to `5.514 s` (while `svn_checkout_server_s`, `svn_log_q_server_s`,
+  `svn_update_1000_server_s`, and `svn_update_1_server_s` came purely from Commits 1+2). Dropped from `clamber/w5c-svn-fast`;
+  Commits 1+2 (`76379479e0` + `d0e1a6e5e9`) + R1 polish retained.
+- **Compliance & probes:** **`66/66` `ci/interop/svn-matrix.sh`** (`33/33 ROUTE=svn` + `33/33 ROUTE=http`) PASS; blind
+  R1 review (`w5c-svn-r1-claude`) **`VERDICT: CLEAR`** (`0` blockers, `run-probes.sh` 200,000-seed `grants_all()`
+  soundness probe `0` errors, `simple_insertion_prefix` exact 17-byte ceiling and round-trip parity at every boundary
+  length, `format_decimal` exact).
+
+---
+
 ## Wave-3 Git Push Zero-Reinflate, Zero-ReCRC, Deduplicated Tree Connectivity, Double-Buffered Pipelining, and Compact Intake Layouts (A-956; 2026-12-06)
 
 **Hardware & environment:** Apple M5 Max, 18 cores (6 Super + 12 Performance), 128 GiB RAM, macOS arm64, Rust 1.98.1

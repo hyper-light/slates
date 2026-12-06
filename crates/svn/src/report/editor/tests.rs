@@ -556,3 +556,32 @@ fn a_window_encoding_whose_lengths_do_not_hold_is_refused() {
   let whole: [&[u8]; 3] = [b"\x00\x00\x03\x01\x03", b"\x83", b"abc"];
   assert_eq!(window_sections(b"\x00\x00\x03\x01\x03\x83abc"), Ok(whole));
 }
+
+/// A-955 (`SIMPLE_PREFIX_LIMIT` exact 17-byte bound): Do encode `simple_insertion_prefix` at the
+/// maximum `WINDOW_LIMIT` (102,400 B) with and without the 4-byte `SVN\0` header, at boundary
+/// varint transitions (`1`, `63`, `64`, `127`, `128`, `16_383`, `16_384`, `WINDOW_LIMIT`), and
+/// outside bounds (`0`, `WINDOW_LIMIT + 1`). Expect: exact 17-byte width at `WINDOW_LIMIT` with
+/// header (13 without), valid `svndiff0` round-trip at every boundary, and `None` outside bounds.
+#[test]
+fn simple_insertion_prefix_hits_exact_17_byte_ceiling_at_window_limit() {
+  let limit = usize::try_from(WINDOW_LIMIT).unwrap();
+  assert_eq!(SIMPLE_PREFIX_LIMIT, 17);
+  let (_, max_with_header) = simple_insertion_prefix(true, limit).unwrap();
+  let (_, max_without_header) = simple_insertion_prefix(false, limit).unwrap();
+  assert_eq!(max_with_header, SIMPLE_PREFIX_LIMIT);
+  assert_eq!(max_without_header, SIMPLE_PREFIX_LIMIT - HEADER_LEN);
+  assert!(simple_insertion_prefix(true, 0).is_none());
+  assert!(simple_insertion_prefix(true, limit + 1).is_none());
+
+  for len in [1usize, 63, 64, 127, 128, 16_383, 16_384, limit] {
+    let payload: Vec<u8> = (0..len)
+      .map(|idx| u8::try_from(idx % 251).unwrap())
+      .collect();
+    let (prefix, prefix_len) = simple_insertion_prefix(true, len).unwrap();
+    let mut encoded = prefix[..prefix_len].to_vec();
+    encoded.extend_from_slice(&payload);
+    let (version, windows) = crate::svndiff::decode_all(&encoded).unwrap();
+    assert_eq!(version, Version::Zero);
+    assert_eq!(crate::svndiff::apply_all(&[], &windows).unwrap(), payload);
+  }
+}

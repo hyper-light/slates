@@ -97,6 +97,15 @@ impl Stream {
     }
   }
 
+  /// Non-vacuity counter: `ra_svn` log entries serialized through the zero-allocation direct wire
+  /// writer by this stream (0 for non-log streams).
+  pub fn direct_log_entries(&self) -> u64 {
+    match &self.rest {
+      Rest::Log(log) => log.direct_log_entries(),
+      _ => 0,
+    }
+  }
+
   /// Writes the answer's next items into `out`, until what this slice wrote and visited reaches the budget's room or the
   /// answer is whole; at least one step; `get-file-revs` within the budget's quantum too (A-751).
   ///

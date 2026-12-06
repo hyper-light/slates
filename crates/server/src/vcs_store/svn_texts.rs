@@ -52,8 +52,10 @@ struct CachedPiece {
 
 /// Text pieces read through the node's changeset store for drives waiting on them (C2 stage B part 2; module docs,
 /// "Reading"): active reader holds live in `pinned` (counted by [`Pieces::len`]), while recently released and
-/// directory-prefetched non-HEAD base texts live in bounded LRU `cached`, evicted immediately under admission pressure
-/// (`piece_cache_cap`).
+/// directory-prefetched non-HEAD base texts live in bounded LRU `cached`. Every cached byte is charged to
+/// `state.store.budget` via `charge_retention` / `credit_retention`, trimmed against live `budget.admittable()` (after
+/// `content_holder::charge_held`) capped by one slab region (`region_cache_cap`) on insert/demote, and reclaimed back
+/// to 0 by [`reclaim_if_idle`] once an `svn://` read finishes with no active pinned reader on the shard.
 #[derive(Debug, Default)]
 pub(crate) struct Pieces {
   /// Pieces pinned by an active waiting reader (`FetchedPiece`), keyed by `(identity, offset)`.
@@ -62,7 +64,7 @@ pub(crate) struct Pieces {
   cached: BTreeMap<(ContentIdentity, u64), CachedPiece>,
   /// Eviction order `(tick, identity, offset)` matching `cached`.
   lru: BTreeSet<(u64, ContentIdentity, u64)>,
-  /// Total payload bytes currently retained in `cached`.
+  /// Total payload bytes currently retained in `cached` (equals net bytes charged to `ShardBudget`).
   cached_bytes: u64,
   /// Monotonic tick counter for LRU ordering.
   tick: u64,
@@ -73,6 +75,11 @@ impl Pieces {
   #[cfg(test)]
   pub(crate) fn len(&self) -> usize {
     self.pinned.len()
+  }
+
+  /// Whether no waiting reader currently holds a pinned piece on this shard.
+  fn pinned_is_empty(&self) -> bool {
+    self.pinned.is_empty()
   }
 
   /// The piece of `identity` holding `offset`, from `offset` on, checking pinned holds then the
@@ -93,17 +100,20 @@ impl Pieces {
     self.pinned.contains_key(&(*identity, 0)) || self.cached.contains_key(&(*identity, 0))
   }
 
-  /// Promotes an exact cached `(identity, offset)` piece into `pinned` if present, avoiding a store
-  /// round-trip.
-  fn promote_cached(&mut self, identity: ContentIdentity, offset: u64) -> bool {
+  /// Promotes an exact cached `(identity, offset)` piece into `pinned` if present, crediting its
+  /// retention charge back to `budget` and avoiding a store round-trip.
+  fn promote_cached(
+    &mut self,
+    budget: &mut slates_mem::budget::ShardBudget,
+    identity: ContentIdentity,
+    offset: u64,
+  ) -> bool {
     let key = (identity, offset);
     let Some(entry) = self.cached.remove(&key) else {
       return false;
     };
     self.lru.remove(&(entry.tick, identity, offset));
-    self.cached_bytes = self
-      .cached_bytes
-      .saturating_sub(u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX));
+    self.credit_bytes(budget, u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX));
     self.pin(key, entry.bytes);
     true
   }
@@ -114,41 +124,69 @@ impl Pieces {
     held.1 = held.1.saturating_add(1);
   }
 
-  /// Retains `bytes` at `key` inside the bounded LRU cache under `cap` bytes, evicting oldest
-  /// entries first and dropping `bytes` if it exceeds `cap`.
-  fn insert_cached(&mut self, key: (ContentIdentity, u64), bytes: Vec<u8>, cap: u64) {
-    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if size == 0 || size > cap {
-      self.evict_to(cap);
-      return;
-    }
+  /// Retains `bytes` at `key` inside the bounded LRU cache charged to `budget` under
+  /// `budget.admittable().min(region_cap)`, evicting oldest entries first and dropping `bytes` if
+  /// it exceeds the live cap or `charge_retention` refuses it. Returns whether `bytes` was cached.
+  fn insert_cached(
+    &mut self,
+    budget: &mut slates_mem::budget::ShardBudget,
+    key: (ContentIdentity, u64),
+    bytes: Vec<u8>,
+    region_cap: u64,
+  ) -> bool {
     if let Some(old) = self.cached.remove(&key) {
       self.lru.remove(&(old.tick, key.0, key.1));
-      self.cached_bytes = self
-        .cached_bytes
-        .saturating_sub(u64::try_from(old.bytes.len()).unwrap_or(u64::MAX));
+      self.credit_bytes(budget, u64::try_from(old.bytes.len()).unwrap_or(u64::MAX));
     }
-    self.evict_to(cap.saturating_sub(size));
+    let cap = budget.admittable().min(region_cap);
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if size == 0 || size > cap {
+      self.evict_to(budget, cap);
+      return false;
+    }
+    self.evict_to(budget, cap.saturating_sub(size));
+    if budget.charge_retention(size).is_err() {
+      return false;
+    }
     self.tick = self.tick.saturating_add(1);
     let tick = self.tick;
     self.cached.insert(key, CachedPiece { bytes, tick });
     self.lru.insert((tick, key.0, key.1));
     self.cached_bytes = self.cached_bytes.saturating_add(size);
+    true
   }
 
-  /// Evicts oldest cached entries until `cached_bytes <= target`.
-  fn evict_to(&mut self, target: u64) {
+  /// Evicts oldest cached entries until `cached_bytes <= target`, crediting every evicted byte
+  /// back to `budget`.
+  fn evict_to(&mut self, budget: &mut slates_mem::budget::ShardBudget, target: u64) {
     while self.cached_bytes > target {
       let Some((tick, identity, offset)) = self.lru.pop_first() else {
-        self.cached_bytes = 0;
+        self.cached.clear();
+        self.credit_bytes(budget, self.cached_bytes);
         break;
       };
-      if let Some(removed) = self.cached.remove(&(identity, offset)) {
-        debug_assert_eq!(removed.tick, tick);
-        self.cached_bytes = self
-          .cached_bytes
-          .saturating_sub(u64::try_from(removed.bytes.len()).unwrap_or(u64::MAX));
+      let matches_tick = self
+        .cached
+        .get(&(identity, offset))
+        .is_some_and(|entry| entry.tick == tick);
+      if !matches_tick {
+        continue;
       }
+      if let Some(removed) = self.cached.remove(&(identity, offset)) {
+        self.credit_bytes(
+          budget,
+          u64::try_from(removed.bytes.len()).unwrap_or(u64::MAX),
+        );
+      }
+    }
+  }
+
+  /// Credits up to `self.cached_bytes` back to `budget` and decrements `self.cached_bytes`.
+  fn credit_bytes(&mut self, budget: &mut slates_mem::budget::ShardBudget, bytes: u64) {
+    let credited = bytes.min(self.cached_bytes);
+    self.cached_bytes = self.cached_bytes.saturating_sub(credited);
+    if credited > 0 {
+      budget.credit_retention(credited);
     }
   }
 }
@@ -169,12 +207,30 @@ fn lookup_piece_in<'a, V>(
   bytes_of(value).get(skip..).filter(|rest| !rest.is_empty())
 }
 
+/// Derived slab-region ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): at most
+/// one IPC slab region (`region.total_bytes()`).
+fn region_cache_cap(state: &ShardState) -> u64 {
+  u64::try_from(state.config.region.total_bytes()).unwrap_or(u64::MAX)
+}
+
 /// Derived byte ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): capped by both
-/// live shard admission headroom (`store.admittable()`) and one slab region (`region.total_bytes()`),
-/// collapsing to 0 under admission pressure.
-fn piece_cache_cap(state: &ShardState) -> u64 {
-  let region = u64::try_from(state.config.region.total_bytes()).unwrap_or(u64::MAX);
-  state.store.admittable().min(region)
+/// live mapped shard budget headroom (`store.budget.admittable()`, after charging held image frees
+/// via `content_holder::charge_held`) and one slab region (`region.total_bytes()`), collapsing to 0
+/// under admission pressure.
+fn piece_cache_cap(state: &mut ShardState) -> u64 {
+  crate::content_holder::charge_held(state);
+  state.store.budget.admittable().min(region_cache_cap(state))
+}
+
+/// Clears [`Pieces::cached`] and credits its full retention charge back to `state.store.budget`
+/// when no waiting reader currently holds a pinned piece on this shard.
+pub(crate) fn reclaim_if_idle(state: &mut ShardState) {
+  if state.vcs_stores.svn_pieces.pinned_is_empty() && state.vcs_stores.svn_pieces.cached_bytes > 0 {
+    let ShardState {
+      store, vcs_stores, ..
+    } = state;
+    vcs_stores.svn_pieces.evict_to(&mut store.budget, 0);
+  }
 }
 
 /// Counter: a text piece a waiting drive read through the node's changeset store (C2 stage B part 2). Format: a counter
@@ -199,10 +255,12 @@ pub(crate) async fn fetch_piece(
   wanted: slates_svn::reads::Wanted,
 ) -> bool {
   let cached = crate::state::with_state(|state| {
-    if state
-      .vcs_stores
+    let ShardState {
+      store, vcs_stores, ..
+    } = state;
+    if vcs_stores
       .svn_pieces
-      .promote_cached(wanted.text, wanted.offset)
+      .promote_cached(&mut store.budget, wanted.text, wanted.offset)
     {
       state.count(PIECE_CACHE_HITS, 1);
       return Some(true);
@@ -244,7 +302,9 @@ pub(crate) async fn fetch_piece(
 
 /// Batch-prefetches `wanted` together with upcoming sibling non-HEAD texts in one `StoreHandle::texts`
 /// round-trip when `wanted` is at offset 0 and not already resident, populating [`Pieces::cached`]
-/// within the derived cache cap so subsequent sibling files avoid serial store round-trips.
+/// within the derived cache cap so subsequent sibling files avoid serial store round-trips. Because
+/// prefetching is speculative, returns immediately on `OwnerError::Busy` or any store refusal
+/// without retrying, so the wanted fetch is never delayed.
 pub(crate) async fn prefetch_batch(
   repository: slates_db::catalog::RepositoryId,
   wanted: slates_svn::reads::Wanted,
@@ -259,25 +319,28 @@ pub(crate) async fn prefetch_batch(
     return;
   };
   let from = u128::from_be_bytes(repository.bytes);
-  let made = loop {
-    match disk.texts(from, identities.clone(), batch_cap).await {
-      Ok(slates_store::owner::MadeTexts::Made(made)) => break Some(made),
-      Err(slates_store::owner::OwnerError::Busy) => slates_rt::futures::yield_now().await,
-      _ => break None,
-    }
-  };
-  let Some(texts) = made else {
+  let Ok(slates_store::owner::MadeTexts::Made(texts)) =
+    disk.texts(from, identities.clone(), batch_cap).await
+  else {
     return;
   };
   let _ = crate::state::with_state(|state| {
-    let cap = piece_cache_cap(state);
+    crate::content_holder::charge_held(state);
+    let region = region_cache_cap(state);
     let mut added = 0u64;
-    for (identity, bytes) in identities.into_iter().zip(texts) {
-      if !bytes.is_empty() {
-        state
-          .vcs_stores
-          .svn_pieces
-          .insert_cached((identity, 0), bytes, cap);
+    // Insert in reverse order so `wanted` (index 0) and the nearest upcoming siblings receive the
+    // newest LRU ticks and survive eviction before farther-ahead prefetched entries.
+    for (identity, bytes) in identities.into_iter().zip(texts).rev() {
+      if bytes.is_empty() {
+        continue;
+      }
+      let ShardState {
+        store, vcs_stores, ..
+      } = state;
+      if vcs_stores
+        .svn_pieces
+        .insert_cached(&mut store.budget, (identity, 0), bytes, region)
+      {
         added = added.saturating_add(1);
       }
     }
@@ -291,7 +354,7 @@ pub(crate) async fn prefetch_batch(
 /// Plans a bounded batch prefetch on the owner shard, filtering out texts already resident in the
 /// green, content store, or piece cache.
 fn plan_prefetch(
-  state: &ShardState,
+  state: &mut ShardState,
   repository: slates_db::catalog::RepositoryId,
   wanted: slates_svn::reads::Wanted,
   upcoming: Vec<ContentIdentity>,
@@ -737,19 +800,32 @@ fn named_texts(state: &ShardState, green: slates_db::catalog::VolumeId) -> Vec<N
 pub(crate) const BYTES_BROUGHT: &str = "vcs_store.svn_texts.bytes_brought";
 
 /// Lets go the reader's hold on the piece `wanted` it fetched ([`fetch_piece`]), demoting the last
-/// hold into the bounded LRU base-text cache under live admission headroom.
+/// hold into the bounded, budget-charged LRU base-text cache under live admission headroom.
 pub(crate) fn let_go(state: &mut ShardState, wanted: slates_svn::reads::Wanted) {
-  let cap = piece_cache_cap(state);
-  let pieces = &mut state.vcs_stores.svn_pieces;
   let key = (wanted.text, wanted.offset);
-  let remove = if let Some(held) = pieces.pinned.get_mut(&key) {
-    held.1 = held.1.saturating_sub(1);
-    held.1 == 0
-  } else {
-    false
+  let removed = {
+    let pieces = &mut state.vcs_stores.svn_pieces;
+    let remove = if let Some(held) = pieces.pinned.get_mut(&key) {
+      held.1 = held.1.saturating_sub(1);
+      held.1 == 0
+    } else {
+      false
+    };
+    if remove {
+      pieces.pinned.remove(&key).map(|(bytes, _)| bytes)
+    } else {
+      None
+    }
   };
-  if remove && let Some((bytes, _)) = pieces.pinned.remove(&key) {
-    pieces.insert_cached(key, bytes, cap);
+  if let Some(bytes) = removed {
+    crate::content_holder::charge_held(state);
+    let region = region_cache_cap(state);
+    let ShardState {
+      store, vcs_stores, ..
+    } = state;
+    let _ = vcs_stores
+      .svn_pieces
+      .insert_cached(&mut store.budget, key, bytes, region);
   }
 }
 
@@ -1267,5 +1343,84 @@ mod tests {
     }
     assert_eq!((steps + 1, reading.bytes()), (3, bytes.as_slice()));
     assert_eq!(texts.text(&identity).as_deref(), Some(bytes.as_slice()));
+  }
+
+  /// A-955 (`Pieces::cached` budget charging, LRU eviction, and stale-tick resilience): Do insert,
+  /// replace after injecting a stale LRU tick, and trigger LRU eviction under a 1,024-byte region
+  /// cap. Expect: `budget.retained()` equals `pieces.cached_bytes` at every step, stale LRU ticks
+  /// are skipped without panicking or evicting newer entries, and the oldest real entry is evicted.
+  #[test]
+  fn pieces_cache_charges_budget_and_handles_stale_lru_ticks() {
+    let mut budget = slates_mem::budget::ShardBudget::new(2_048, 0);
+    let mut pieces = Pieces::default();
+    let id_a = *blake3::hash(b"piece-a").as_bytes();
+    let id_b = *blake3::hash(b"piece-b").as_bytes();
+    let id_c = *blake3::hash(b"piece-c").as_bytes();
+
+    let inserted_ab = (
+      pieces.insert_cached(&mut budget, (id_a, 0), vec![1u8; 400], 1_024),
+      pieces.insert_cached(&mut budget, (id_b, 0), vec![2u8; 400], 1_024),
+    );
+    pieces.lru.insert((0, id_a, 0));
+    let replaced_a = pieces.insert_cached(&mut budget, (id_a, 0), vec![3u8; 300], 1_024);
+    let after_replace = (pieces.cached_bytes, budget.retained());
+    let inserted_c = pieces.insert_cached(&mut budget, (id_c, 0), vec![4u8; 500], 1_024);
+
+    assert_eq!(
+      (inserted_ab, replaced_a, inserted_c),
+      ((true, true), true, true)
+    );
+    assert_eq!(after_replace, (700, 700));
+    assert_eq!((pieces.cached_bytes, budget.retained()), (800, 800));
+    assert_eq!(
+      (
+        pieces.at(&id_b, 0).is_none(),
+        pieces.at(&id_a, 0),
+        pieces.at(&id_c, 0)
+      ),
+      (true, Some(&[3u8; 300][..]), Some(&[4u8; 500][..]))
+    );
+  }
+
+  /// A-955 (`Pieces::cached` promotion credit & pressure collapse): Do promote one cached piece
+  /// into `pinned`, then set `ShardBudget` hold so `admittable() == 0` and attempt another insert.
+  /// Expect: promotion credits the promoted piece's retention charge immediately, zero admittable
+  /// room refuses the new insert and drains all remaining cached bytes back to `0` retention while
+  /// keeping the pinned piece intact.
+  #[test]
+  fn pieces_cache_promotes_and_drains_under_budget_pressure() {
+    let mut budget = slates_mem::budget::ShardBudget::new(2_048, 0);
+    let mut pieces = Pieces::default();
+    let id_a = *blake3::hash(b"piece-a").as_bytes();
+    let id_b = *blake3::hash(b"piece-b").as_bytes();
+    let id_c = *blake3::hash(b"piece-c").as_bytes();
+
+    let seeded = (
+      pieces.insert_cached(&mut budget, (id_a, 0), vec![3u8; 300], 1_024),
+      pieces.insert_cached(&mut budget, (id_c, 0), vec![4u8; 500], 1_024),
+    );
+    let promoted = pieces.promote_cached(&mut budget, id_a, 0);
+    let after_promote = (pieces.len(), pieces.cached_bytes, budget.retained());
+
+    budget.set_hold(budget.admittable());
+    let admittable_at_pressure = budget.admittable();
+    let inserted_under_pressure =
+      pieces.insert_cached(&mut budget, (id_b, 0), vec![5u8; 100], 1_024);
+
+    assert_eq!(
+      (
+        seeded,
+        promoted,
+        admittable_at_pressure,
+        inserted_under_pressure
+      ),
+      ((true, true), true, 0, false)
+    );
+    assert_eq!(after_promote, (1, 500, 500));
+    assert_eq!((pieces.cached_bytes, budget.retained()), (0, 0));
+    assert_eq!(
+      (pieces.at(&id_c, 0).is_none(), pieces.at(&id_a, 0)),
+      (true, Some(&[3u8; 300][..]))
+    );
   }
 }

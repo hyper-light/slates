@@ -3815,3 +3815,130 @@ fn round15_r14_s4_log_g_v_duplicate_and_self_merge_balanced_xml_and_ra_svn() {
     dav.0
   );
 }
+
+/// A-955 (`LogStream::direct_log_entries` isolated non-vacuity & wire parity): Do drive `ra_svn`
+/// `log` for standard-revprop `log -q` under `grants_all()` rules, `all-revprops`, and duplicate
+/// named revprops (`svn:author` repeated), plus a non-log `list` stream. Expect: each `LogStream`
+/// reports `0` before resuming and exact per-instance `direct_log_entries()` after draining (zero
+/// global atomics), matching `DavLog` entry-for-entry, while non-log streams report `0`.
+#[test]
+fn direct_log_entries_counts_per_stream_and_matches_dav_across_revprop_modes() {
+  let fixture = Fixture::new();
+  let youngest = fixture.index.youngest();
+  let expected_revs = youngest + 1;
+  let allow_all = crate::authz::PrincipalRules::from_read_rules(true, &[]);
+  assert!(allow_all.grants_all());
+  let allow_all_session = Session {
+    authz: Some(&allow_all),
+    ..ROOT_SESSION
+  };
+
+  let cases: [(&str, LogCase, &Session<'_>); 3] = [
+    (
+      "log -q standard revprops under grants_all",
+      LogCase {
+        paths: &[""],
+        start: Some(youngest),
+        end: Some(0),
+        changed: false,
+        strict: false,
+        limit: 0,
+        merged: false,
+        revprops: Some(&["svn:author", "svn:date"]),
+      },
+      &allow_all_session,
+    ),
+    (
+      "all-revprops",
+      LogCase {
+        paths: &[""],
+        start: Some(youngest),
+        end: Some(0),
+        changed: true,
+        strict: false,
+        limit: 0,
+        merged: false,
+        revprops: None,
+      },
+      &ROOT_SESSION,
+    ),
+    (
+      "duplicate named revprops fallback",
+      LogCase {
+        paths: &[""],
+        start: Some(youngest),
+        end: Some(0),
+        changed: false,
+        strict: false,
+        limit: 0,
+        merged: false,
+        revprops: Some(&["svn:author", "svn:author"]),
+      },
+      &ROOT_SESSION,
+    ),
+  ];
+
+  for (label, case, session) in cases {
+    let cmd = items_log_command(&case);
+    let value = items(cmd.as_bytes()).remove(0);
+    let mut out = Vec::new();
+    let Outcome::Streaming(mut stream) =
+      answer(&fixture.index, &fixture.green, session, &value, &mut out).unwrap()
+    else {
+      panic!("{label}: expected streaming ra_svn log");
+    };
+    assert_eq!(
+      stream.direct_log_entries(),
+      0,
+      "{label}: fresh stream starts at 0"
+    );
+    while stream
+      .resume(
+        &fixture.index,
+        &fixture.green,
+        session,
+        &mut out,
+        untimed(SLICE_ROOM),
+      )
+      .unwrap()
+      == Progress::More
+    {}
+    assert_eq!(
+      stream.direct_log_entries(),
+      expected_revs,
+      "{label}: direct_log_entries must count exactly this stream's entries"
+    );
+    let dav = dav_log(&fixture, &case, session.authz);
+    let ra = items_log(&fixture, &case, session.authz);
+    assert_eq!(dav, ra, "{label}: ra_svn direct writer must match DAV");
+  }
+
+  let list_cmd = items(b"( list ( 0: ( 1 ) infinity ( kind ) ) ) ").remove(0);
+  let mut list_out = Vec::new();
+  let Outcome::Streaming(mut list_stream) = answer(
+    &fixture.index,
+    &fixture.green,
+    &ROOT_SESSION,
+    &list_cmd,
+    &mut list_out,
+  )
+  .unwrap() else {
+    panic!("expected streaming list");
+  };
+  while list_stream
+    .resume(
+      &fixture.index,
+      &fixture.green,
+      &ROOT_SESSION,
+      &mut list_out,
+      untimed(SLICE_ROOM),
+    )
+    .unwrap()
+    == Progress::More
+  {}
+  assert_eq!(
+    list_stream.direct_log_entries(),
+    0,
+    "non-log streams must report 0 direct_log_entries"
+  );
+}

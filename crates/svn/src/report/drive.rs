@@ -75,11 +75,6 @@ use crate::svndiff::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Non-vacuity counter: uncompressed `svndiff0` fulltext simple-insertion windows streamed directly
-/// from borrowed repository bytes without intermediate `WindowWork` / `piece_of` copies.
-pub static DIRECT_SVNDIFF0_WINDOWS: AtomicU64 = AtomicU64::new(0);
 
 /// The facts of the node an [`Call::OpenRoot`], [`Call::Open`] or [`Call::Add`] names, as the
 /// repository holds them in the drive's target revision: what a protocol derives its own words from
@@ -777,6 +772,9 @@ pub struct Drive {
   /// Reusable scratch buffer for owned fulltext runs or multi-part delta writes, eliminating
   /// per-piece `Vec` heap allocations.
   direct_scratch: Vec<u8>,
+  /// Non-vacuity counter: uncompressed `svndiff0` fulltext simple-insertion windows streamed
+  /// directly by this drive without intermediate `WindowWork` / `piece_of` copies.
+  direct_svndiff0_windows: u64,
 }
 
 /// Direct zero-allocation call available at the top frame of [`Drive::frames`].
@@ -818,7 +816,14 @@ impl Drive {
       encoding: (Version::Zero, Compression::Stored),
       copy_step: STEP_WORK,
       direct_scratch: Vec::new(),
+      direct_svndiff0_windows: 0,
     }
+  }
+
+  /// Non-vacuity counter: uncompressed `svndiff0` fulltext simple-insertion windows streamed
+  /// directly by this drive without intermediate `WindowWork` / `piece_of` copies.
+  pub fn direct_svndiff0_windows(&self) -> u64 {
+    self.direct_svndiff0_windows
   }
 
   /// The drive with its deltas encoded in `version` with `compression`, as its consumer negotiated
@@ -839,17 +844,34 @@ impl Drive {
 
   /// Peeks at upcoming file base/target content identities in open directory frames so the server
   /// can batch-prefetch evicted historical base texts from the changeset store in one round-trip.
+  /// Inspects at most `min(max_items * TEXTS_PER_FILE, UPCOMING_SCAN_CEILING)` directory entries
+  /// across open frames so sparse updates in large directories stay bounded per shard turn.
   pub fn upcoming_texts(&self, max_items: usize, max_bytes: u64) -> Vec<ContentIdentity> {
+    if max_items == 0 || max_bytes == 0 {
+      note_upcoming_scanned(0);
+      return Vec::new();
+    }
+    let scan_cap = max_items
+      .saturating_mul(TEXTS_PER_FILE)
+      .min(UPCOMING_SCAN_CEILING);
+    let mut scan_left = scan_cap;
     let mut out = Vec::new();
     let mut bytes = 0u64;
     for frame in self.frames.iter().rev() {
       if let Frame::Directory(dir) = frame {
-        collect_dir_upcoming(dir, (max_items, max_bytes), &mut out, &mut bytes);
-        if out.len() >= max_items || bytes >= max_bytes {
+        collect_dir_upcoming(
+          dir,
+          (max_items, max_bytes),
+          &mut scan_left,
+          &mut out,
+          &mut bytes,
+        );
+        if out.len() >= max_items || bytes >= max_bytes || scan_left == 0 {
           break;
         }
       }
     }
+    note_upcoming_scanned(scan_cap.saturating_sub(scan_left));
     out
   }
 
@@ -1054,7 +1076,7 @@ impl Drive {
     if file.sent >= text.size {
       file.phase = FilePhase::End;
     }
-    DIRECT_SVNDIFF0_WINDOWS.fetch_add(1, Ordering::Relaxed);
+    self.direct_svndiff0_windows = self.direct_svndiff0_windows.saturating_add(1);
     match run {
       Cow::Borrowed(slice) => Next::Call(Call::SimpleInsertion {
         header,
@@ -1835,18 +1857,31 @@ fn advance_directory_past_properties(directory: &mut DirectoryFrame) {
   }
 }
 
+/// Each changed file entry yields at most two text identities (source base and target).
+/// Shape: `[s_entry.text, t_entry.text]` — two text slots per file.
+const TEXTS_PER_FILE: usize = 2;
+
+/// Maximum directory entries scanned in one [`Drive::upcoming_texts`] call: `LIST_STEP * LIST_STEP`
+/// (256 in-memory `BTreeMap::get` lookups), bounding sparse-directory prefetch scans to one shard
+/// turn regardless of directory size or `max_items`.
+/// Derived: `LIST_STEP × LIST_STEP` from [`LIST_STEP`] (A-759).
+const UPCOMING_SCAN_CEILING: usize = LIST_STEP * LIST_STEP;
+
 /// Collects upcoming changed-file base and target text identities from `dir` within `(max_items,
-/// max_bytes)` for batch prefetching.
+/// max_bytes)`, inspecting at most `*scan_left` directory entries so sparse updates in large
+/// directories stay bounded per shard turn.
 fn collect_dir_upcoming(
   dir: &DirectoryFrame,
   (max_items, max_bytes): (usize, u64),
+  scan_left: &mut usize,
   out: &mut Vec<ContentIdentity>,
   bytes: &mut u64,
 ) {
   for (name, t_entry) in &dir.t_entries {
-    if out.len() >= max_items || *bytes >= max_bytes {
+    if out.len() >= max_items || *bytes >= max_bytes || *scan_left == 0 {
       return;
     }
+    *scan_left = scan_left.saturating_sub(1);
     if t_entry.kind != NodeKind::File {
       continue;
     }
@@ -2060,6 +2095,8 @@ pub(crate) const LIST_STEP: usize = 16;
 thread_local! {
   /// The most entries one listing step read on this thread since [`take_most_listed`].
   static MOST_LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  /// Entries inspected by the last [`Drive::upcoming_texts`] call on this thread.
+  static LAST_UPCOMING_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Notes a listing step's entries, for the tests that hold every step to [`LIST_STEP`].
@@ -2072,10 +2109,26 @@ fn note_listed(entries: usize) {
 #[cfg(not(test))]
 fn note_listed(_entries: usize) {}
 
+/// Notes how many entries [`Drive::upcoming_texts`] inspected, for bounded-scan tests.
+#[cfg(test)]
+fn note_upcoming_scanned(entries: usize) {
+  LAST_UPCOMING_SCANNED.with(|last| last.set(entries));
+}
+
+/// Outside tests, prefetch scan counts are not tracked.
+#[cfg(not(test))]
+fn note_upcoming_scanned(_entries: usize) {}
+
 /// The most entries one listing step read on this thread since the last call, and the tally begun again.
 #[cfg(test)]
 pub(crate) fn take_most_listed() -> usize {
   MOST_LISTED.with(|most| most.replace(0))
+}
+
+/// How many directory entries the last [`Drive::upcoming_texts`] call inspected on this thread.
+#[cfg(test)]
+pub(crate) fn take_last_upcoming_scanned() -> usize {
+  LAST_UPCOMING_SCANNED.with(|last| last.replace(0))
 }
 
 /// A property list's properties in name order, each name UTF-8 as every property name is.

@@ -186,11 +186,12 @@ pub(crate) const DECIMAL_DIGITS: usize = 20;
 /// Shape: 1 letter prefix + [`DECIMAL_DIGITS`].
 const TOKEN_BYTES: usize = 1 + DECIMAL_DIGITS;
 
-/// Upper bound on an uncompressed `svndiff0` simple-insertion header chunk: 4-byte `SVN\0` header,
-/// five window header varints (at most 17 bytes for lengths up to [`WINDOW_LIMIT`]), and one
-/// `Instruction::New` (at most 4 bytes), padded to 32 bytes.
-/// Shape: `4 + 17 + 4 = 25 <= 32`.
-pub(crate) const SIMPLE_PREFIX_LIMIT: usize = 32;
+/// Exact byte ceiling of an uncompressed `svndiff0` simple-insertion header chunk for target
+/// lengths up to [`WINDOW_LIMIT`] (102,400 < 2^21): 4-byte `SVN\0` header + five window-header
+/// varints (`source_offset=0` [1] + `source_len=0` [1] + `target_len` [<=3] + `inst_len<=4` [1] +
+/// `new_len` [<=3] = 9 bytes) + one `Instruction::New` (1 selector + <=3 length bytes = 4 bytes).
+/// Derived: `4 + 1 + 1 + 3 + 1 + 3 + 4 = 17` bytes (`notes/svndiff`, `WINDOW_LIMIT`).
+pub(crate) const SIMPLE_PREFIX_LIMIT: usize = HEADER_LEN + 1 + 1 + 3 + 1 + 3 + 4;
 
 /// The `svndiff0` four-byte stream magic header.
 /// Format: `notes/svndiff` 14-16, `"SVN\0"` for version 0.
@@ -281,7 +282,6 @@ fn push_svndiff_int(value: u64, buf: &mut [u8], len: &mut usize) -> bool {
   true
 }
 
-/// Encodes the first write of an `svndiff0` simple-insertion window of `length` new bytes
 /// Encodes a single `svndiff0` `Instruction::New` of `target_len` bytes onto the stack.
 fn encode_new_instruction(target_len: u64) -> Option<([u8; INTEGER_LIMIT + 1], usize)> {
   let mut inst = [0u8; INTEGER_LIMIT + 1];
