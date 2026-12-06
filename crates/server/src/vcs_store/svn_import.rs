@@ -688,10 +688,15 @@ async fn unversioned_landed(
     None => Ok(()),
   };
   Some(match flushed {
-    Ok(()) => svn_commit::land_record((principal, id), record)
-      .await?
-      .map(|()| false)
-      .map_err(|refusal| load_failed(refusal, revision)),
+    Ok(()) => {
+      let landed = svn_commit::land_record((principal, id), record).await?;
+      if landed.is_ok() {
+        super::svn_view::bump_svn_epoch(id);
+      }
+      landed
+        .map(|()| false)
+        .map_err(|refusal| load_failed(refusal, revision))
+    }
     Err(refusal) => Err(load_failed(refusal, revision)),
   })
 }
@@ -944,6 +949,8 @@ fn end(state: &mut ShardState, mut importing: Importing) {
 /// Gives back repository `id`'s import under way, if there is one (the module doc's cancellation): what it charged, its
 /// file and directory. What freeing the repository does first (the map's `free`).
 pub(crate) fn abandon(state: &mut ShardState, id: RepositoryId) {
+  super::svn_view::bump_svn_epoch(id);
+  crate::vcs_svn::log_cache::evict_quiet_local(id);
   if let Some(importing) = state.vcs_stores.svn_imports.remove(&id) {
     end(state, importing);
     state.count(ABANDONED, 1);
@@ -981,7 +988,13 @@ pub(crate) async fn run(id: RepositoryId) -> Option<Result<Loaded, LoadFailed>> 
     })??;
     match turned {
       Ok(Turned::More) => {}
-      Ok(Turned::Done(loaded)) => return Some(Ok(loaded)),
+      Ok(Turned::Done(loaded)) => {
+        super::svn_view::bump_svn_epoch(id);
+        let _ = crate::state::with_state(|state| {
+          crate::vcs_svn::log_cache::prewarm_quiet_log(state, id);
+        });
+        return Some(Ok(loaded));
+      }
       Err(failed) => return Some(Err(failed)),
     }
   }

@@ -68,7 +68,7 @@ use crate::vcs_store::svn_texts::SvnView;
 use slates_db::catalog::{Principal, RepositoryId, VcsTool};
 use slates_rt::futures::{cancel, detach, now_ns, spawn_child, step_budget_ns, yield_now};
 use slates_rt::shard::Kept;
-use slates_rt::tcp::{OwnedStream, SocketAddrV4, TcpListener, TcpStream};
+use slates_rt::tcp::{OwnedStream, RoundTrip, SocketAddrV4, TcpListener, TcpStream};
 use slates_rt::{RtError, Runtime, ShardId, TaskId, futures};
 use slates_svn::commit::drive::{Due, Work};
 use slates_svn::dump::Uuid;
@@ -187,6 +187,14 @@ const READ_WAIT_NS: &str = "vcs_svn.read_wait_ns";
 /// Counter: the nanoseconds the conversations waited to be polled again after yielding a turn ([`go_on`]): the shard's
 /// other work.
 const YIELD_WAIT_NS: &str = "vcs_svn.yield_wait_ns";
+/// Counter: `svndiff0` (uncompressed) delta windows emitted on this shard (S8a non-vacuity).
+/// Format: a counter name in the daemon's status report.
+pub(crate) const SVNDIFF0_WINDOWS: &str = "vcs_svn.svndiff0_windows";
+/// Counter: `svndiff2` (LZ4-compressed) delta windows emitted on this shard (S8a non-vacuity).
+/// Format: a counter name in the daemon's status report.
+pub(crate) const SVNDIFF2_WINDOWS: &str = "vcs_svn.svndiff2_windows";
+
+pub(crate) mod log_cache;
 
 /// Adds the nanoseconds since `since` (the shard's clock, [`now_ns`]) to counter `kind`: one phase of a conversation.
 fn count_since(kind: &'static str, since: u64) {
@@ -597,7 +605,7 @@ async fn serve(
     );
     let seat = seat_for(state).await?;
     let slot = seat.slot;
-    match spawn_child(converse(stream, seat, limits, bound_ns)) {
+    match spawn_child(converse(stream, seat, limits, bound_ns, round_trip)) {
       Ok(task) => {
         let _ = state.with(|state| state.set_task(slot, task));
         if detach(task).is_err() {
@@ -718,6 +726,17 @@ enum Next {
   End,
 }
 
+/// Cached per-connection Subversion policy verdict on the owner shard, validated against live
+/// `(record.id, record.policy.version)` before every turn so `SetRepositoryPolicy` takes effect
+/// immediately without recompiling rules on every streaming quantum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedPolicy {
+  /// Catalog policy version under which `access` and `Connection` rules were installed.
+  version: u64,
+  /// Effective repository-level access (`None`, `Read`, or `Write`).
+  access: slates_svn::authz::Access,
+}
+
 /// A connection's state that moves with it to its repository's owner (the module doc): plain data, so it moves whole.
 struct Conversation {
   /// The connection, its answer read.
@@ -728,7 +747,15 @@ struct Conversation {
   limits: Limits,
   /// Per-wait overdue bound derived from the TCP handshake RTT (`first_rto_ns`).
   bound_ns: u64,
-  /// The repository opened, once it is, on its owner shard.
+  /// Kernel TCP handshake round trip measured at accept (cold-start anchor for S8a `LinkRate`).
+  round_trip: RoundTrip,
+  /// Cumulative bytes written on bulk socket flushes for adaptive `svndiff0` vs `svndiff2` selection.
+  bulk_write_bytes: u64,
+  /// Cumulative nanoseconds spent on bulk socket flushes.
+  bulk_write_ns: u64,
+  /// Set once the client issues `reparent`, disabling initial-base read-anywhere fast paths.
+  reparented: bool,
+  /// The repository opened, once it is.
   opened: Option<Opened>,
   /// The principal the client's token proved, once it authenticated.
   principal: Option<Principal>,
@@ -747,12 +774,55 @@ struct Conversation {
   brought: BroughtBases,
 }
 
-/// The repository a conversation opened: its id and name on the owner shard.
+impl Conversation {
+  /// Measured link drain rate for adaptive `svndiff0` vs `svndiff2` selection (S8a): uses the
+  /// observed bulk socket drain rate once bulk output has been written, else cold-starts from the
+  /// kernel TCP handshake RTT.
+  fn link_rate(&self) -> slates_svn::report::editor::LinkRate {
+    if self.bulk_write_bytes > 0 {
+      slates_svn::report::editor::LinkRate::new(self.bulk_write_bytes, self.bulk_write_ns)
+    } else {
+      let window = u64::try_from(READ_BYTES).unwrap_or(u64::MAX);
+      slates_svn::report::editor::LinkRate::cold_from_rtt(
+        self.round_trip.ns,
+        self.round_trip.resolution_ns,
+        window,
+      )
+    }
+  }
+
+  /// Records a socket write sample when large enough to measure link throughput rather than
+  /// small-frame syscall overhead (R3: at least `SVN_PAGE_BYTES` or slower than RTT clock resolution).
+  fn record_write(&mut self, bytes: usize, spent_ns: u64) {
+    if bytes >= SVN_PAGE_BYTES || spent_ns > self.round_trip.resolution_ns {
+      let added = u64::try_from(bytes).unwrap_or(u64::MAX);
+      self.bulk_write_bytes = self.bulk_write_bytes.saturating_add(added);
+      self.bulk_write_ns = self.bulk_write_ns.saturating_add(spent_ns);
+    }
+  }
+
+  /// Derived: coalesced output flush threshold while a streaming read/report fetch is active (R3):
+  /// one `svndiff` window capped by the connection's item budget.
+  fn streaming_flush_bytes(&self) -> usize {
+    usize::try_from(slates_svn::svndiff::WINDOW_LIMIT)
+      .unwrap_or(usize::MAX)
+      .min(self.limits.item_bytes)
+  }
+}
+
+/// The repository a conversation opened: its id, name, owner shard, initial session base, and
+/// per-connection cached policy version.
 struct Opened {
   /// Its id.
   id: RepositoryId,
   /// Its name, which its green goes by in FSFS's messages.
   name: String,
+  /// The runtime shard whose partition owns this repository's record and store.
+  owner_shard: u16,
+  /// Initial canonical repository path from the client's open URL (`"/"` or `"/subpath"`).
+  session_base: String,
+  /// Cached compiled policy version on `owner_shard`.
+  cached_policy: Option<CachedPolicy>,
   /// Where its commits' new texts go (`slates_svn::commit::drive::TextSink`): kept in memory per connection until the
   /// green's staged blocks take them (w-perf's wiring of A-716's `Green::stage`); given back at each commit's start and
   /// after its landing.
@@ -765,13 +835,20 @@ enum Stepped {
   Go,
   /// It ends.
   End,
-  /// Its repository lives on another shard: it moves there.
-  Elsewhere(Found, Located),
+  /// An authenticated session hit a command requiring its owner shard's store/register; move it
+  /// there whole with its unread input intact.
+  Migrate(u16),
 }
 
 /// One connection, seated (the module doc): the greeting, then the conversation, each wait on the client marked overdue
 /// past `bound_ns` from the greeting, and waited on.
-async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) {
+async fn converse(
+  stream: TcpStream,
+  seat: Seat,
+  limits: Limits,
+  bound_ns: u64,
+  round_trip: RoundTrip,
+) {
   let mut out = Vec::new();
   let Ok(connection) = Connection::new(limits, &mut out) else {
     return;
@@ -784,6 +861,10 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
     input: Vec::new(),
     limits,
     bound_ns,
+    round_trip,
+    bulk_write_bytes: 0,
+    bulk_write_ns: 0,
+    reparented: false,
     opened: None,
     principal: None,
     commits: 0,
@@ -830,16 +911,15 @@ async fn go_on(stream: TcpStream, mut conversation: Conversation, seat: Seat) {
     match went {
       Stepped::Go => {}
       Stepped::End => return,
-      Stepped::Elsewhere(found, located) => {
+      Stepped::Migrate(shard) => {
         // A hold is given back on the shard that holds its records, and so is a fetched piece or brought base text.
         conversation.held = None;
         conversation.fetched = None;
         conversation.brought.give_back();
         migrate(Moving {
+          shard,
           stream: stream.into_owned(),
           conversation,
-          found,
-          located,
         });
         return;
       }
@@ -847,15 +927,306 @@ async fn go_on(stream: TcpStream, mut conversation: Conversation, seat: Seat) {
   }
 }
 
-/// One call of the conversation's connection and what follows it: its output written, then a read, a consumption, a
-/// repository opened here, or the move to where its name lives.
+/// Checks live repository existence, store availability, validation stamp, and principal
+/// authorization on `owner_shard` (inline when already on `owner_shard`, else one bounded
+/// cross-shard call).
+async fn check_live_repo(
+  owner_shard: u16,
+  id: RepositoryId,
+  name: &str,
+  principal: &Principal,
+) -> Option<log_cache::LiveRepoCheck> {
+  let origin = this_shard()?;
+  if origin == owner_shard {
+    return crate::state::with_state(|state| {
+      log_cache::check_live_repo_in(state, id, name, principal)
+    });
+  }
+  let owned_name = name.to_owned();
+  let owned_principal = principal.clone();
+  crate::xshard::call_in_shard_time_given_room(
+    origin,
+    owner_shard,
+    move |state| log_cache::check_live_repo_in(state, id, &owned_name, &owned_principal),
+    crate::daemon::LIVENESS_BUDGET_NS,
+  )
+  .await
+}
+
+/// Renders a cache-miss read-only `log` command on `owner_shard` (inline when already on
+/// `owner_shard`, else one bounded cross-shard call).
+async fn render_log_remote_or_local(
+  owner_shard: u16,
+  request: log_cache::OwnerRenderRequest,
+) -> Option<log_cache::OwnerRender> {
+  let origin = this_shard()?;
+  if origin == owner_shard {
+    return crate::state::with_state(|state| log_cache::render_log_on_owner(state, &request));
+  }
+  crate::xshard::call_in_shard_time_given_room(
+    origin,
+    owner_shard,
+    move |state| log_cache::render_log_on_owner(state, &request),
+    crate::daemon::LIVENESS_BUDGET_NS,
+  )
+  .await
+}
+
+/// Finishes one fast-path command answer: counts `ANSWER_NS` / `ANSWERS`, writes `out`, consumes
+/// `consumed` bytes of client input, and parks on the socket immediately if idle.
+async fn finish_fast_reply(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  out: &mut Vec<u8>,
+  seat: &Seat,
+  (answering, consumed): (u64, usize),
+) -> Stepped {
+  count_since(ANSWER_NS, answering);
+  let _ = crate::state::with_state(|state| state.count(ANSWERS, 1));
+  if !out.is_empty() && !written_timed(stream, conversation, out).await {
+    return Stepped::End;
+  }
+  out.clear();
+  consume(conversation, consumed);
+  read_if_idle(stream, conversation, out, seat, Stepped::Go).await
+}
+
+/// Serves `( get-latest-rev ( ) )` directly on whichever shard accepted the TCP connection after
+/// validating live repository access and youngest revision on the owner shard.
+async fn handle_fast_latest_rev(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  consumed: usize,
+  out: &mut Vec<u8>,
+  seat: &Seat,
+) -> Stepped {
+  let Some((owner_shard, id, name, principal)) = conversation
+    .opened
+    .as_ref()
+    .zip(conversation.principal.as_ref())
+    .map(|(opened, principal)| {
+      (
+        opened.owner_shard,
+        opened.id,
+        opened.name.clone(),
+        principal.clone(),
+      )
+    })
+  else {
+    return Stepped::End;
+  };
+  let answering = now_ns();
+  match check_live_repo(owner_shard, id, &name, &principal).await {
+    Some(log_cache::LiveRepoCheck::Authorized { stamp, .. }) => {
+      log_cache::write_latest_rev(stamp.youngest, out);
+      finish_fast_reply(stream, conversation, out, seat, (answering, consumed)).await
+    }
+    Some(log_cache::LiveRepoCheck::Denied) => {
+      out.extend_from_slice(log_cache::AUTHZ_FAILED_WIRE);
+      finish_fast_reply(stream, conversation, out, seat, (answering, consumed)).await
+    }
+    Some(log_cache::LiveRepoCheck::StoreMissing) => {
+      end_store_missing(stream, conversation, &name, out).await
+    }
+    None => Stepped::End,
+  }
+}
+
+/// Handles a shard-local `log` cache miss by rendering on `owner_shard` (using the pre-warmed
+/// descending quiet-log index when applicable) and caching the wire response on this shard.
+async fn miss_fast_log(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  query: log_cache::ParsedLogQuery,
+  (answering, consumed): (u64, usize),
+  (out, seat): (&mut Vec<u8>, &Seat),
+) -> Option<Stepped> {
+  let (owner_shard, request) = {
+    let opened = conversation.opened.as_ref()?;
+    let principal = conversation.principal.as_ref()?;
+    let capabilities = conversation
+      .connection
+      .session()
+      .map(|session| session.capabilities)
+      .unwrap_or_default();
+    let raw_command = conversation.input.get(..consumed)?.to_vec();
+    (
+      opened.owner_shard,
+      log_cache::OwnerRenderRequest {
+        id: opened.id,
+        name: opened.name.clone(),
+        principal: principal.clone(),
+        session_base: opened.session_base.clone(),
+        capabilities,
+        raw_command,
+        query: query.clone(),
+        limits: conversation.limits,
+      },
+    )
+  };
+  let name = request.name.clone();
+  match render_log_remote_or_local(owner_shard, request).await {
+    Some(log_cache::OwnerRender::Rendered { wire, stamp }) => {
+      log_cache::record_miss();
+      out.extend_from_slice(&wire);
+      if let Some(insert_key) = log_cache::settle_log_key(&query, stamp) {
+        log_cache::insert_local(insert_key, wire);
+      }
+      Some(finish_fast_reply(stream, conversation, out, seat, (answering, consumed)).await)
+    }
+    Some(log_cache::OwnerRender::Denied) => {
+      out.extend_from_slice(log_cache::AUTHZ_FAILED_WIRE);
+      Some(finish_fast_reply(stream, conversation, out, seat, (answering, consumed)).await)
+    }
+    Some(log_cache::OwnerRender::StoreMissing) => {
+      Some(end_store_missing(stream, conversation, &name, out).await)
+    }
+    Some(log_cache::OwnerRender::Fallback) => None,
+    None => Some(Stepped::End),
+  }
+}
+
+/// Serves a cacheable read-only `log` command directly on the accepting shard after validating
+/// live repository stamp and unrestricted read access on the owner shard; returns `None` when
+/// the query must fall back to canonical `Connection` execution on the owner shard.
+async fn handle_fast_log(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  query: log_cache::ParsedLogQuery,
+  consumed: usize,
+  out: &mut Vec<u8>,
+  seat: &Seat,
+) -> Option<Stepped> {
+  let (owner_shard, id, name, principal) = {
+    let opened = conversation.opened.as_ref()?;
+    let principal = conversation.principal.as_ref()?;
+    (
+      opened.owner_shard,
+      opened.id,
+      opened.name.clone(),
+      principal.clone(),
+    )
+  };
+  let answering = now_ns();
+  let stamp = match check_live_repo(owner_shard, id, &name, &principal).await {
+    Some(log_cache::LiveRepoCheck::Authorized {
+      stamp,
+      unrestricted_read: true,
+      ..
+    }) => stamp,
+    Some(log_cache::LiveRepoCheck::Authorized {
+      unrestricted_read: false,
+      ..
+    }) => return None,
+    Some(log_cache::LiveRepoCheck::Denied) => {
+      out.extend_from_slice(log_cache::AUTHZ_FAILED_WIRE);
+      return Some(finish_fast_reply(stream, conversation, out, seat, (answering, consumed)).await);
+    }
+    Some(log_cache::LiveRepoCheck::StoreMissing) => {
+      return Some(end_store_missing(stream, conversation, &name, out).await);
+    }
+    None => return Some(Stepped::End),
+  };
+  let key = log_cache::settle_log_key(&query, stamp)?;
+  if log_cache::lookup_local(&key, out) {
+    log_cache::record_hit();
+    return Some(finish_fast_reply(stream, conversation, out, seat, (answering, consumed)).await);
+  }
+  miss_fast_log(
+    stream,
+    conversation,
+    query,
+    (answering, consumed),
+    (out, seat),
+  )
+  .await
+}
+
+/// Attempts read-anywhere fast-path handling of the next buffered command on an authenticated,
+/// non-reparented session (`get-latest-rev`, cacheable read-only `log`). Returns `None` to fall
+/// through to owner-shard `Connection` execution (migrating lazily if off the owner shard).
+async fn try_fast_command(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  out: &mut Vec<u8>,
+  seat: &Seat,
+) -> Option<Stepped> {
+  if conversation.reparented
+    || conversation.connection.fetching()
+    || conversation.connection.waiting() != slates_svn::serve::Waiting::Command
+    || conversation.principal.is_none()
+  {
+    return None;
+  }
+  let session_base = conversation.opened.as_ref()?.session_base.clone();
+  match log_cache::parse_fast_command(&conversation.input, &session_base, conversation.limits) {
+    log_cache::FastCommand::NeedMore => {
+      *out = Vec::new();
+      Some(read_step(stream, conversation, seat).await)
+    }
+    log_cache::FastCommand::GetLatestRev { consumed } => {
+      Some(handle_fast_latest_rev(stream, conversation, consumed, out, seat).await)
+    }
+    log_cache::FastCommand::CacheableLog { query, consumed } => {
+      handle_fast_log(stream, conversation, query, consumed, out, seat).await
+    }
+    log_cache::FastCommand::Reparent => {
+      conversation.reparented = true;
+      None
+    }
+    log_cache::FastCommand::Other => None,
+  }
+}
+
+/// Flushes `out` to `stream` unless a streaming report/read fetch is mid-window and can coalesce
+/// more bytes up to [`Conversation::streaming_flush_bytes`]. Returns `false` if the socket write
+/// failed.
+async fn flush_or_coalesce(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  next: &Next,
+  out: &mut Vec<u8>,
+) -> bool {
+  let coalesce = conversation.connection.fetching()
+    && matches!(next, Next::Again)
+    && out.len() < conversation.streaming_flush_bytes();
+  if coalesce {
+    return true;
+  }
+  if !out.is_empty() && !written_timed(stream, conversation, out).await {
+    return false;
+  }
+  // Release `out` capacity before parking on an idle client read so 10k idle connections keep zero reply scratch.
+  if matches!(next, Next::Read) {
+    *out = Vec::new();
+  } else {
+    out.clear();
+  }
+  true
+}
+
+/// One call of the conversation's connection and what follows it: read-anywhere fast paths for
+/// `get-latest-rev` and cacheable `log`, lazy owner-shard migration for stateful/write commands,
+/// coalesced streaming output flushes, and adaptive `svndiff0`/`svndiff2` encoding.
 async fn step(
   stream: &TcpStream,
   conversation: &mut Conversation,
   out: &mut Vec<u8>,
   seat: &Seat,
 ) -> Stepped {
-  out.clear();
+  if !conversation.connection.fetching() {
+    out.clear();
+  }
+  if let Some(fast) = try_fast_command(stream, conversation, out, seat).await {
+    return fast;
+  }
+  if let (Some(opened), Some(_)) = (
+    conversation.opened.as_ref(),
+    conversation.principal.as_ref(),
+  ) && Some(opened.owner_shard) != this_shard()
+  {
+    return Stepped::Migrate(opened.owner_shard);
+  }
   let answering = now_ns();
   let next = {
     // A-740: a shard stuck answering a call (a replay, a log, an update's drive) names it.
@@ -864,8 +1235,6 @@ async fn step(
   };
   count_since(ANSWER_NS, answering);
   let _ = crate::state::with_state(|state| state.count(ANSWERS, 1));
-  // The piece the last wait fetched stays held while the read goes on, since a call reads only a quantum of the
-  // drive's steps in it (goal 93); its answer ended, the piece goes.
   if !conversation.connection.fetching() {
     conversation.fetched = None;
   }
@@ -875,23 +1244,22 @@ async fn step(
   ) {
     conversation.brought.give_back();
   }
-  if !out.is_empty() && !written_timed(stream, out).await {
+  if !flush_or_coalesce(stream, conversation, &next, out).await {
     return Stepped::End;
-  }
-  // Release `out` capacity before parking on an idle client read so 10k idle connections keep zero reply scratch.
-  if matches!(next, Next::Read) {
-    *out = Vec::new();
-  } else {
-    out.clear();
   }
   follow(stream, conversation, next, out, seat).await
 }
 
-/// Writes an answer's bytes `out` to `stream`, the wait counted ([`WRITE_WAIT_NS`]): whether they were written.
-async fn written_timed(stream: &TcpStream, out: &[u8]) -> bool {
+/// Writes an answer's bytes `out` to `stream`, counting `WRITE_WAIT_NS` and updating the
+/// conversation's measured link drain rate for S8a adaptive `svndiff0`/`svndiff2` selection.
+async fn written_timed(stream: &TcpStream, conversation: &mut Conversation, out: &[u8]) -> bool {
   let writing = now_ns();
   let wrote = stream.write_all(out).await.is_ok();
-  count_since(WRITE_WAIT_NS, writing);
+  let spent = now_ns().saturating_sub(writing);
+  let _ = crate::state::with_state(|state| state.count(WRITE_WAIT_NS, spent));
+  if wrote {
+    conversation.record_write(out.len(), spent);
+  }
   wrote
 }
 
@@ -989,7 +1357,7 @@ async fn end_store_missing(
   out.clear();
   fail_store_missing(&mut conversation.connection, name, out);
   if !out.is_empty() {
-    let _ = written_timed(stream, out).await;
+    let _ = written_timed(stream, conversation, out).await;
   }
   Stepped::End
 }
@@ -1067,21 +1435,21 @@ fn consume(conversation: &mut Conversation, bytes: usize) {
   }
 }
 
-/// After a URL resolved to `found`: its repository opened here, the move to the shard it lives on, or the end when the
-/// lookup went unanswered.
+/// After a URL resolved to `found`: locates the repository and reads its id/UUID on its owner
+/// shard in one cross-shard lookup, then opens the handshake right on the accepting shard so
+/// read-only sessions (`get-latest-rev`, cached `log`) never migrate off the accepting shard.
 async fn located_step(
   stream: &TcpStream,
   conversation: &mut Conversation,
   found: Found,
   out: &mut Vec<u8>,
 ) -> Stepped {
-  match locate(&found).await {
-    Location::Found(located) if Some(located.shard) != this_shard() => {
-      Stepped::Elsewhere(found, located)
+  match locate_held(&found).await {
+    LocatedHeld::Found(located, held) => {
+      opened_with_held(stream, conversation, &found, Some((&located, held)), out).await
     }
-    Location::Found(located) => opened(stream, conversation, &found, Some(&located), out).await,
-    Location::Nowhere => opened(stream, conversation, &found, None, out).await,
-    Location::Unanswered => {
+    LocatedHeld::Nowhere => opened_with_held(stream, conversation, &found, None, out).await,
+    LocatedHeld::Unanswered => {
       crate::fleet::count_refusal(LOOKUP_UNANSWERED);
       Stepped::End
     }
@@ -1101,10 +1469,52 @@ pub(crate) fn timed(budget: Budget) -> Budget {
   }
 }
 
+/// Refreshes `connection`'s live per-path read/commit rules and returns `principal`'s effective
+/// repository access on `state`, skipping policy recompilation whenever `record.policy.version`
+/// matches `opened.cached_policy`. Fails closed (`Access::None` + `deny_all`) if the record is
+/// absent or replaced.
+fn refresh_session_policy(
+  state: &crate::state::ShardState,
+  opened: &mut Opened,
+  principal: &Principal,
+  connection: &mut Connection,
+) -> slates_svn::authz::Access {
+  let record = state
+    .db
+    .partition()
+    .repositories()
+    .repository_named(&opened.name)
+    .filter(|record| record.id == opened.id);
+  match record {
+    Some(record) => {
+      if let Some(cached) = opened.cached_policy
+        && cached.version == record.policy.version
+      {
+        return cached.access;
+      }
+      let access = access_for_record(record, principal);
+      connection.set_read_rules(Some(crate::vcs_policy::svn_read_rules(record, principal)));
+      connection.set_commit_rules(Some(crate::vcs_policy::svn_commit_rules(record, principal)));
+      opened.cached_policy = Some(CachedPolicy {
+        version: record.policy.version,
+        access,
+      });
+      access
+    }
+    None => {
+      opened.cached_policy = None;
+      connection.set_read_rules(Some(slates_svn::authz::PrincipalRules::deny_all()));
+      connection.set_commit_rules(Some(slates_svn::commit::drive::CommitRules::deny_all()));
+      slates_svn::authz::Access::None
+    }
+  }
+}
+
 /// What the conversation's connection makes of the client's bytes, its output appended to `out` (the module doc):
 /// before a session is established the handshake asks for more bytes, hands over the client's answer, whose URL is
 /// resolved, or asks for a CRAM-MD5 challenge or key; once the client authenticated, each call is handed its
-/// repository's sources, lent afresh on the owner ([`lend_in`]). A commit, and any refusal, ends the connection, the
+/// repository's sources, lent afresh on the owner ([`lend_in`]), under the conversation's measured [`LinkRate`]
+/// for S8a adaptive `svndiff0`/`svndiff2` selection. A commit, and any refusal, ends the connection, the
 /// refusal's words already in `out`.
 fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> Next {
   let budget = timed(Budget {
@@ -1112,6 +1522,7 @@ fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> Next {
     steps: conversation.limits.most_open,
     quantum: None,
   });
+  let link_rate = conversation.link_rate();
   let Conversation {
     connection,
     input,
@@ -1120,23 +1531,54 @@ fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> Next {
     held,
     ..
   } = conversation;
-  let (Some(opened), Some(principal)) = (opened.as_ref(), principal.as_ref()) else {
+  let (Some(opened), Some(principal)) = (opened.as_mut(), principal.as_ref()) else {
     let turn = connection.receive(None::<&Sources<'_, Unresolved>>, input, out, budget);
     return next_of(connection, turn, out);
   };
-  let (read_rules, commit_rules) = live_session_rules(opened, principal);
-  connection.set_read_rules(Some(read_rules));
-  connection.set_commit_rules(Some(commit_rules));
-  let lent = held_sources(opened, principal, held.as_ref(), |sources| {
-    let turn = connection.receive(Some(sources), input, out, budget);
-    next_of(connection, turn, out)
-  });
-  // A read whose answer goes on past this call holds the records this call read, in the same step (A-749 rule 4).
-  if !connection.fetching() {
-    *held = None;
-  } else if held.is_none() {
-    *held = crate::state::with_state(|state| hold_in(state, opened.id)).flatten();
-  }
+  let before0 = slates_svn::report::editor::svndiff0_windows();
+  let before2 = slates_svn::report::editor::svndiff2_windows();
+  let lent = crate::state::with_state(|state| {
+    let authenticated = refresh_session_policy(state, opened, principal, connection);
+    let sources_of = |lent: &Lent<'_, SvnView<'_>>| {
+      let sources = Sources {
+        index: lent.index,
+        repository: lent.repository,
+        locks: lent.locks,
+        now: lent.now,
+        policy: Policy {
+          anonymous: slates_svn::authz::Access::None,
+          authenticated,
+          authz: None,
+          filesystem: &opened.name,
+        },
+        texts: &opened.texts,
+      };
+      slates_svn::report::exchange::with_link_rate(Some(link_rate), || {
+        let turn = connection.receive(Some(&sources), input, out, budget);
+        next_of(connection, turn, out)
+      })
+    };
+    let next = match held.as_ref() {
+      Some(hold) => lend_held_in(state, hold, sources_of),
+      None => lend_in(state, opened.id, sources_of),
+    };
+    let delta0 = slates_svn::report::editor::svndiff0_windows().saturating_sub(before0);
+    let delta2 = slates_svn::report::editor::svndiff2_windows().saturating_sub(before2);
+    if delta0 > 0 {
+      state.count(SVNDIFF0_WINDOWS, delta0);
+    }
+    if delta2 > 0 {
+      state.count(SVNDIFF2_WINDOWS, delta2);
+    }
+    // A read whose answer goes on past this call holds the records this call read, in the same step (A-749 rule 4).
+    if !connection.fetching() {
+      *held = None;
+    } else if held.is_none() {
+      *held = hold_in(state, opened.id);
+    }
+    next
+  })
+  .flatten();
   lent.unwrap_or_else(|| {
     fail_store_missing(connection, &opened.name, out);
     Next::End
@@ -1326,9 +1768,11 @@ fn next_of(
 }
 
 /// Flushes any bytes encoded in `out` to `stream` (including terminal refusal frames when `!went`),
-/// then continues only if `went` and the write succeeded.
-async fn written(stream: &TcpStream, went: bool, out: &[u8]) -> Stepped {
-  if !out.is_empty() && stream.write_all(out).await.is_err() {
+/// clears `out`, and continues only if `went` and the write succeeded.
+async fn written(stream: &TcpStream, went: bool, out: &mut Vec<u8>) -> Stepped {
+  let wrote = out.is_empty() || stream.write_all(out).await.is_ok();
+  out.clear();
+  if !wrote {
     return Stepped::End;
   }
   if went { Stepped::Go } else { Stepped::End }
@@ -1374,11 +1818,12 @@ fn begin_commit(conversation: &mut Conversation, out: &mut Vec<u8>) -> bool {
     principal,
     ..
   } = conversation;
-  let (Some(opened), Some(principal)) = (opened.as_ref(), principal.as_ref()) else {
+  let (Some(opened), Some(principal)) = (opened.as_mut(), principal.as_ref()) else {
     return false;
   };
   // A drive that ended without landing (an abort, a refusal) leaves its texts: given back as the next commit starts.
   opened.texts.clear();
+  opened.cached_policy = None;
   let (read_rules, commit_rules) = live_session_rules(opened, principal);
   connection.set_read_rules(Some(read_rules));
   connection.set_commit_rules(Some(commit_rules));
@@ -2215,11 +2660,12 @@ async fn answer_hook(
     principal,
     ..
   } = &mut *conversation;
-  let (Some(opened), Some(principal)) = (opened.as_ref(), principal.as_ref()) else {
+  let (Some(opened), Some(principal)) = (opened.as_mut(), principal.as_ref()) else {
     return false;
   };
   // Refresh live read and commit rules after the hook/base wait before resuming the drive so
   // `Drive::judge` evaluates against the latest shard policy (`A-947` Round 17 `R16-S3`).
+  opened.cached_policy = None;
   let (read_rules, commit_rules) = live_session_rules(opened, principal);
   connection.set_read_rules(Some(read_rules));
   connection.set_commit_rules(Some(commit_rules));
@@ -2733,6 +3179,9 @@ async fn land(
     fail_store_missing(&mut conversation.connection, &name, out);
     return false;
   };
+  if landed.is_ok() {
+    crate::vcs_store::svn_view::bump_svn_epoch(id);
+  }
   // post-commit runs once the revision stands, and its failure is `commit-info`'s `post-commit-err` (A-730).
   let post_commit = match &landed {
     Ok(committed) => {
@@ -2787,8 +3236,10 @@ async fn challenge(stream: &TcpStream, connection: &mut Connection, out: &mut Ve
     .is_err()
     || stream.write_all(out).await.is_err()
   {
+    out.clear();
     return Stepped::End;
   }
+  out.clear();
   Stepped::Go
 }
 
@@ -2807,15 +3258,21 @@ async fn keyed(
   if found.is_err() {
     crate::fleet::count_refusal(UNKEYED);
   }
+  let authorized = match (&found, conversation.opened.as_ref()) {
+    (Ok(found), Some(opened)) => matches!(
+      check_live_repo(
+        opened.owner_shard,
+        opened.id,
+        &opened.name,
+        &found.principal
+      )
+      .await,
+      Some(log_cache::LiveRepoCheck::Authorized { .. } | log_cache::LiveRepoCheck::StoreMissing)
+    ),
+    _ => false,
+  };
   let resolved = found.as_ref().ok().map(|found| {
     let canonical = crate::lfs::owner_name(&found.principal);
-    let authorized = conversation.opened.as_ref().is_some_and(|opened| {
-      crate::state::with_state(|state| {
-        authenticated_access(state, opened.id, &opened.name, &found.principal)
-          >= slates_svn::authz::Access::Read
-      })
-      .unwrap_or(false)
-    });
     (canonical, authorized, &found.key)
   });
   let account = resolved
@@ -2837,7 +3294,9 @@ async fn keyed(
     Ok(CramVerdict::Failed(_)) => false,
     Err(_) => return Stepped::End,
   };
-  if !out.is_empty() && stream.write_all(out).await.is_err() {
+  let wrote = out.is_empty() || stream.write_all(out).await.is_ok();
+  out.clear();
+  if !wrote {
     return Stepped::End;
   }
   if end { Stepped::End } else { Stepped::Go }
@@ -2926,6 +3385,68 @@ fn deepest_held(
     .cloned()
 }
 
+/// Result of locating a Subversion repository and reading its id and store UUID on its owner
+/// shard in one cross-shard round trip.
+enum LocatedHeld {
+  /// Found on its owner shard with its current held state.
+  Found(Located, Held),
+  /// No candidate names a Subversion repository.
+  Nowhere,
+  /// A shard asked did not answer within the liveness budget.
+  Unanswered,
+}
+
+/// Locates the deepest Subversion repository matching `found` and reads its id/UUID on the owner
+/// shard in the same cross-shard round trip so accepting shards can open and serve read-anywhere
+/// sessions without migrating at handshake time.
+async fn locate_held(found: &Found) -> LocatedHeld {
+  let Some((origin, asked)) = crate::state::with_state(|state| {
+    let mut asked: BTreeMap<u16, Vec<(usize, String)>> = BTreeMap::new();
+    for (depth, name) in found.candidates() {
+      let partition = crate::verbs::owner_of_name(&name, state.shards.len());
+      if let Some(shard) = crate::verbs::shard_of_partition(state, partition) {
+        asked.entry(shard).or_default().push((depth, name));
+      }
+    }
+    (state.shard, asked)
+  }) else {
+    return LocatedHeld::Unanswered;
+  };
+  let mut deepest: Option<(Located, Held)> = None;
+  for (shard, names) in asked {
+    let result = crate::xshard::call_in_shard_time_given_room(
+      origin,
+      shard,
+      move |state| deepest_held_with_uuid(state, &names),
+      crate::daemon::LIVENESS_BUDGET_NS,
+    )
+    .await;
+    match result {
+      None => return LocatedHeld::Unanswered,
+      Some(Some((depth, name, held)))
+        if deepest.as_ref().is_none_or(|(best, _)| depth > best.depth) =>
+      {
+        deepest = Some((Located { shard, name, depth }, held));
+      }
+      Some(_) => {}
+    }
+  }
+  deepest.map_or(LocatedHeld::Nowhere, |(located, held)| {
+    LocatedHeld::Found(located, held)
+  })
+}
+
+/// The longest of `names` held on `state` as a Subversion repository, paired with its [`Held`]
+/// id and store UUID read on the same shard.
+fn deepest_held_with_uuid(
+  state: &mut crate::state::ShardState,
+  names: &[(usize, String)],
+) -> Option<(usize, String, Held)> {
+  let (depth, name) = deepest_held(state, names)?;
+  let held = held_in(state, &name);
+  Some((depth, name, held))
+}
+
 /// The runtime shard this task runs on, if any.
 fn this_shard() -> Option<u16> {
   crate::state::with_state(|state| state.shard)
@@ -2941,48 +3462,49 @@ enum Held {
   None,
 }
 
-/// What this shard holds of repository `name` (the module doc, "Opened").
-fn held(name: &str) -> Held {
-  crate::state::with_state(|state| {
-    let Some(id) = state
-      .db
-      .partition()
-      .repositories()
-      .repository_named(name)
-      .filter(|record| record.tool == VcsTool::Subversion)
-      .map(|record| record.id)
-    else {
-      return Held::None;
-    };
-    // The records as the shared lender lends them on their owner (`vcs_store::svn_view`), the UUID its text.
-    match lend_in(state, id, |lent| Uuid::parse(lent.uuid.as_bytes())).flatten() {
-      Some(uuid) => Held::Repository(id, uuid),
-      None => Held::NoStore,
-    }
-  })
-  .unwrap_or(Held::None)
+/// What `state` holds of repository `name` (the module doc, "Opened").
+fn held_in(state: &mut crate::state::ShardState, name: &str) -> Held {
+  let Some(id) = state
+    .db
+    .partition()
+    .repositories()
+    .repository_named(name)
+    .filter(|record| record.tool == VcsTool::Subversion)
+    .map(|record| record.id)
+  else {
+    return Held::None;
+  };
+  // The records as the shared lender lends them on their owner (`vcs_store::svn_view`), the UUID its text.
+  match lend_in(state, id, |lent| Uuid::parse(lent.uuid.as_bytes())).flatten() {
+    Some(uuid) => Held::Repository(id, uuid),
+    None => Held::NoStore,
+  }
 }
 
-/// Answers the client's URL on the shard that owns its repository (the module doc, "Opened"): the repository
-/// `located` names opened with the mechanisms it allows, or, with none located or none held here any more, "No
-/// repository found"; the answer written to `stream`. Whether the conversation goes on, which it does while the
-/// client's mechanism is awaited.
-async fn opened(
+/// Answers the client's URL on the accepting shard using the owner-shard [`Held`] lookup result:
+/// opens the repository with the mechanisms it allows, or refuses "No repository found" /
+/// `StoreUnrecovered`, writing the answer to `stream`.
+async fn opened_with_held(
   stream: &TcpStream,
   conversation: &mut Conversation,
   found: &Found,
-  located: Option<&Located>,
+  resolved: Option<(&Located, Held)>,
   out: &mut Vec<u8>,
 ) -> Stepped {
   out.clear();
   let connection = &mut conversation.connection;
-  let go = match located.map(|located| (located, held(&located.name))) {
+  let go = match resolved {
     Some((located, Held::Repository(id, uuid))) => {
       let asked = open(connection, found, located.depth, uuid, out);
       if asked {
+        let session_base =
+          log_cache::initial_session_base(found, located.depth).unwrap_or_else(|| "/".to_owned());
         conversation.opened = Some(Opened {
           id,
           name: located.name.clone(),
+          owner_shard: located.shard,
+          session_base,
+          cached_policy: None,
           texts: slates_svn::commit::drive::HeldTexts::new(),
         });
       }
@@ -3004,7 +3526,9 @@ async fn opened(
       false
     }
   };
-  if !out.is_empty() && stream.write_all(out).await.is_err() {
+  let wrote = out.is_empty() || stream.write_all(out).await.is_ok();
+  out.clear();
+  if !wrote {
     return Stepped::End;
   }
   if go { Stepped::Go } else { Stepped::End }
@@ -3040,24 +3564,22 @@ fn open(
   }
 }
 
-/// A connection on its way to the shard its repository lives on (the module doc): its socket's handle, its
-/// conversation, where its URL leads and where its repository was found. Each part is plain data, so it moves whole.
+/// An authenticated connection moving lazily to its repository's owner shard once it receives a
+/// command requiring the owner's store or register (`update`, `commit`, `lock`, `reparent`, etc.).
 struct Moving {
+  /// Target owner shard.
+  shard: u16,
   /// The socket's handle, its readiness armed on no shard between awaits.
   stream: OwnedStream,
-  /// The conversation, its answer read.
+  /// The already-opened, authenticated conversation with its unread command bytes in `input`.
   conversation: Conversation,
-  /// Where its URL leads.
-  found: Found,
-  /// Where its repository was found.
-  located: Located,
 }
 
 /// Moves `moving` to its repository's shard: one spawn on that shard's control channel carrying the connection, which
 /// there adopts the socket and is seated and served ([`arrived`]). A spawn the channel refuses dropped the handle with
 /// it, so the connection closed; it is counted, as the HTTP edge counts a refused move.
 fn migrate(moving: Moving) {
-  let shard = moving.located.shard;
+  let shard = moving.shard;
   let arrive = slates_rt::task::SpawnRequest::new(
     Box::pin(async move {
       arrived(moving);
@@ -3072,20 +3594,19 @@ fn migrate(moving: Moving) {
 }
 
 /// A connection arrived on this shard ([`migrate`]): its socket adopted here and its serving a task of this shard's,
-/// which seats it ([`seat_arrival`]) and opens its repository. Lost, and counted, on a shard keeping no listener state
+/// which seats it ([`seat_arrival`]) and resumes serving. Lost, and counted, on a shard keeping no listener state
 /// or where the socket cannot be adopted.
 fn arrived(moving: Moving) {
   let Moving {
     stream,
     conversation,
-    found,
-    located,
+    ..
   } = moving;
   let (Some(state), Ok(stream)) = (here(), TcpStream::from_owned(stream)) else {
     crate::fleet::count_refusal(ARRIVAL_LOST);
     return;
   };
-  match futures::spawn(serve_arrival(state, stream, conversation, found, located)) {
+  match futures::spawn(serve_arrival(state, stream, conversation)) {
     Ok(task) => {
       if detach(task).is_err() {
         crate::fleet::count_refusal(NOT_DETACHED);
@@ -3097,15 +3618,9 @@ fn arrived(moving: Moving) {
   }
 }
 
-/// Seats a connection that moved here, opens its repository and serves it on: its task is the seat's, so a reap here
-/// cancels it.
-async fn serve_arrival(
-  state: Kept<ListenerState>,
-  stream: TcpStream,
-  mut conversation: Conversation,
-  found: Found,
-  located: Located,
-) {
+/// Seats a connection that moved here and resumes serving its buffered command on the owner shard:
+/// its task is the seat's, so a reap here cancels it.
+async fn serve_arrival(state: Kept<ListenerState>, stream: TcpStream, conversation: Conversation) {
   let seat = match seat_arrival(state).await {
     Ok(seat) => seat,
     Err(ArrivalRefused::Full) => {
@@ -3121,11 +3636,7 @@ async fn serve_arrival(
   if let Some(task) = futures::current_task() {
     let _ = state.with(|state| state.set_task(slot, task));
   }
-  let mut out = Vec::new();
-  let stepped = opened(&stream, &mut conversation, &found, Some(&located), &mut out).await;
-  if matches!(stepped, Stepped::Go) {
-    go_on(stream, conversation, seat).await;
-  }
+  go_on(stream, conversation, seat).await;
 }
 
 /// Why a connection that moved here was not seated.

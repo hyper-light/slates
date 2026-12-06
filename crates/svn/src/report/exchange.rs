@@ -42,8 +42,10 @@
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
+
 use super::drive::{Call, Drive, DriveFailure, Next, Sources};
-use super::editor::{EditorRefused, EditorWriter};
+use super::editor::{EditorRefused, EditorWriter, LinkRate, Lz4Profile, encoding_for};
 use super::tuple::{self, Field};
 use super::{
   Begun, Context, LONGEST_WORD, PARSED_ITEM_BYTES, Progress, Refused, ReportFailure, Reporter,
@@ -52,6 +54,38 @@ use super::{
 use crate::handshake::ClientCapabilities;
 use crate::ra_svn::{self, Bounds, Parsed, Parser, Value};
 use crate::reads::Repository;
+use crate::svndiff::{Compression, Version};
+
+thread_local! {
+  /// Scoped link drain rate for adaptive `svndiff0` vs `svndiff2` selection on the current shard
+  /// thread (S8a, R2: thread-local, zero locks, restored on guard drop).
+  static ACTIVE_LINK_RATE: Cell<Option<LinkRate>> = const { Cell::new(None) };
+}
+
+/// Restores [`ACTIVE_LINK_RATE`] when a [`with_link_rate`] scope leaves.
+struct LinkRateGuard {
+  /// Value that was active before entering the scope.
+  previous: Option<LinkRate>,
+}
+
+impl Drop for LinkRateGuard {
+  fn drop(&mut self) {
+    ACTIVE_LINK_RATE.with(|slot| slot.set(self.previous));
+  }
+}
+
+/// Runs `f` with `rate` installed as the thread-local link rate consulted when an [`Exchange`]
+/// finishes its report and selects `svndiff0` vs `svndiff2`/LZ4 (S8a).
+pub fn with_link_rate<R>(rate: Option<LinkRate>, f: impl FnOnce() -> R) -> R {
+  let previous = ACTIVE_LINK_RATE.with(|slot| slot.replace(rate));
+  let _guard = LinkRateGuard { previous };
+  f()
+}
+
+/// Returns the thread-local link rate active on this shard thread, if any.
+fn active_link_rate() -> Option<LinkRate> {
+  ACTIVE_LINK_RATE.with(Cell::get)
+}
 
 /// The deepest list a client's answer holds: `( failure ( ( apr-err message file line ) ) )`.
 /// Format: `marshal.c` `svn_ra_svn__handle_failure_status`, three lists deep.
@@ -304,6 +338,8 @@ pub struct Exchange {
   item_bytes: usize,
   /// The most nodes the drive holds open at once.
   most_open: usize,
+  /// Optional explicit link drain rate override for adaptive `svndiff0` vs `svndiff2` selection.
+  link_rate: Option<LinkRate>,
   /// A call's bytes that would have taken the last turn past its room after others: written first
   /// by the next.
   held: Vec<u8>,
@@ -320,6 +356,20 @@ impl Exchange {
     request: Request,
     out: &mut Vec<u8>,
   ) -> Result<Opened, Refused> {
+    Self::begin_with_link_rate(context, request, active_link_rate(), out)
+  }
+
+  /// Like [`Self::begin`], pinning an explicit measured [`LinkRate`] for adaptive `svndiff0` vs
+  /// `svndiff2`/LZ4 selection when the report finishes (S8a).
+  ///
+  /// # Errors
+  /// [`Refused`] when an answer cannot be written.
+  pub fn begin_with_link_rate(
+    context: &Context<'_>,
+    request: Request,
+    link_rate: Option<LinkRate>,
+    out: &mut Vec<u8>,
+  ) -> Result<Opened, Refused> {
     Ok(match Reporter::begin(context, request, out)? {
       Begun::Reporting(reporter) => Opened::Reporting(Box::new(Self {
         phase: Phase::Reporting(reporter),
@@ -327,10 +377,30 @@ impl Exchange {
         uuid: context.session.uuid.clone(),
         item_bytes: context.item_bytes,
         most_open: context.most_open,
+        link_rate,
         held: Vec::new(),
       })),
       Begun::Failed(failure) => Opened::Failed(failure),
     })
+  }
+
+  /// The svndiff `(Version, Compression)` chosen once this exchange enters its driving phase.
+  pub fn encoding(&self) -> Option<(Version, Compression)> {
+    match &self.phase {
+      Phase::Driving(_, writer) | Phase::Closing(writer) => Some(writer.encoding()),
+      _ => None,
+    }
+  }
+
+  /// Non-vacuity window counts `(svndiff0_windows, svndiff2_windows)` emitted by the active
+  /// editor writer, if this exchange is driving or closing.
+  pub fn window_counts(&self) -> (u64, u64) {
+    match &self.phase {
+      Phase::Driving(_, writer) | Phase::Closing(writer) => {
+        (writer.svndiff0_windows(), writer.svndiff2_windows())
+      }
+      _ => (0, 0),
+    }
   }
 
   /// What the exchange waits on its client for now.
@@ -397,9 +467,11 @@ impl Exchange {
         Ok(Turn::Took { consumed })
       }
       Progress::Finished { report, consumed } => {
-        let (version, compression) = super::editor::encoding_of(&self.capabilities);
+        let link = active_link_rate().or(self.link_rate);
+        let (version, compression) = encoding_for(&self.capabilities, link, Lz4Profile::measured());
         let drive = Drive::new(*report, &self.uuid).with_encoding(version, compression);
-        let writer = EditorWriter::new(&self.capabilities, self.most_open);
+        let writer =
+          EditorWriter::with_encoding(&self.capabilities, self.most_open, version, compression);
         self.phase = Phase::Driving(Box::new(drive), writer);
         Ok(Turn::Took { consumed })
       }
@@ -675,4 +747,174 @@ fn write_failure(errors: &[Error], out: &mut Vec<u8>) -> Result<(), Refused> {
 /// One item appended.
 fn leaf(value: &Value<'_>, out: &mut Vec<u8>) -> Result<(), Refused> {
   ra_svn::write(value, out).map_err(Refused::Item)
+}
+
+#[cfg(test)]
+mod adaptive_exchange_tests {
+  use super::*;
+  use crate::lock::LockTable;
+  use crate::report::drive::green::{NOW, normalize, repository, rules_of, texts_by_md5};
+  use crate::report::editor::{svndiff0_windows, svndiff2_windows};
+  use crate::report::recorded::{
+    command, context, drive_items, items, read_drive, recorded, report_command, session,
+  };
+
+  /// Output of replaying one recorded exchange under a link rate.
+  struct ReplayRun {
+    out: Vec<u8>,
+    encoding: Option<(Version, Compression)>,
+    counts: (u64, u64),
+  }
+
+  /// Replays recorded session `name` under `link_rate`.
+  fn replay_with_rate(name: &str, link_rate: Option<LinkRate>) -> ReplayRun {
+    let (index, green) = repository();
+    let locks = LockTable::new();
+    let rec = recorded(name);
+    let sess = session();
+    let (session_path, cmd_index, request) = report_command(rec);
+    let ctx = context(&sess, &session_path, rec.client);
+    let client_items = items(rec.client);
+    let finish = client_items
+      .iter()
+      .enumerate()
+      .skip(cmd_index + 1)
+      .find(|(_, item)| command(item).is_some_and(|(cmd, _)| cmd == "finish-report"))
+      .map_or(client_items.len() - 1, |(at, _)| at);
+    let report_bytes = client_items[cmd_index + 1..=finish].concat();
+    let answer_bytes = client_items
+      .get(finish + 1)
+      .map_or_else(Vec::new, |item| item.to_vec());
+    let budget = Budget {
+      room: 1 << 24,
+      steps: 1 << 20,
+      quantum: None,
+    };
+    let rules = rules_of(None);
+    let sources = Sources {
+      index: &index,
+      repository: &green,
+      locks: &locks,
+      now: NOW,
+      rules: Some(&rules),
+    };
+    let mut out = Vec::new();
+    let mut exchange = with_link_rate(link_rate, || {
+      match Exchange::begin(&ctx, request, &mut out).unwrap() {
+        Opened::Reporting(exchange) => exchange,
+        Opened::Failed(failure) => panic!("{name}: unexpected failure {failure:?}"),
+      }
+    });
+    let mut input = report_bytes;
+    let mut encoding = None;
+    let mut counts = (0u64, 0u64);
+    loop {
+      let turn = with_link_rate(link_rate, || {
+        exchange
+          .receive(&sources, &input, &mut out, budget)
+          .unwrap()
+      });
+      if encoding.is_none() {
+        encoding = exchange.encoding();
+      }
+      let current = exchange.window_counts();
+      if current != (0, 0) {
+        counts = current;
+      }
+      match turn {
+        Turn::Took { consumed } => {
+          input.drain(..consumed);
+        }
+        Turn::Wrote => {}
+        Turn::NeedMore { .. } => {
+          assert_eq!(exchange.awaiting(), Awaiting::Answer);
+          input.extend_from_slice(&answer_bytes);
+        }
+        Turn::Answered { .. } => break,
+        Turn::Waiting(_) => panic!("{name}: unexpected async wait"),
+      }
+    }
+    ReplayRun {
+      out,
+      encoding,
+      counts,
+    }
+  }
+
+  /// Verifies adaptive `svndiff0` vs `svndiff2` selection and normalized parity for one recording.
+  fn assert_recording_adapts(
+    name: &str,
+    texts: &std::collections::BTreeMap<[u8; 16], Vec<u8>>,
+    slow_wan: LinkRate,
+  ) {
+    let v0_before = svndiff0_windows();
+    let v2_before = svndiff2_windows();
+
+    let fast = replay_with_rate(name, Some(LinkRate::unpaced()));
+    let slow = replay_with_rate(name, Some(slow_wan));
+    assert_eq!(
+      (
+        fast.encoding,
+        fast.counts.1,
+        slow.encoding,
+        slow.counts.0,
+        fast.counts.0,
+      ),
+      (
+        Some((Version::Zero, Compression::Stored)),
+        0,
+        Some((Version::Two, Compression::Lz4)),
+        0,
+        slow.counts.1,
+      ),
+      "{name}: fast link must emit svndiff0 and slow link svndiff2 with identical window counts"
+    );
+    assert!(
+      fast.counts.0 > 0
+        && svndiff0_windows() >= v0_before + fast.counts.0
+        && svndiff2_windows() >= v2_before + slow.counts.1,
+      "{name}: non-vacuity counters did not move"
+    );
+
+    let fast_drive = read_drive(&drive_items(&fast.out)).calls;
+    let slow_drive = read_drive(&drive_items(&slow.out)).calls;
+    assert_eq!(
+      normalize(fast_drive, texts),
+      normalize(slow_drive, texts),
+      "{name}: svndiff0 and svndiff2 must decode to identical file contents and editor calls"
+    );
+  }
+
+  /// S8a: Do replay recorded stock `checkout-r1.1` and `update-to-head.1` exchanges under both a
+  /// fast loopback link rate (`LinkRate::unpaced()`) and a slow WAN link rate (100 KiB in 100 ms).
+  /// Expect: fast link chooses `(Version::Zero, Compression::Stored)` and increments
+  /// `svndiff0_windows` alone; slow link chooses `(Version::Two, Compression::Lz4)` and increments
+  /// `svndiff2_windows` alone; both produce identical normalized editor calls and decoded file
+  /// texts.
+  #[test]
+  fn s8a_exchange_selects_svndiff0_vs_svndiff2_by_link_rate_with_exact_parity() {
+    let (_, green) = repository();
+    let texts = texts_by_md5(&green);
+    let slow_wan = LinkRate::new(100_000, 100_000_000);
+
+    for name in ["checkout-r1.1", "update-to-head.1"] {
+      assert_recording_adapts(name, &texts, slow_wan);
+    }
+  }
+
+  /// Nested `with_link_rate` scopes restore the outer rate cleanly on exit.
+  #[test]
+  fn with_link_rate_restores_previous_scope() {
+    assert_eq!(active_link_rate(), None);
+    let outer = LinkRate::unpaced();
+    let inner = LinkRate::new(100_000, 50_000_000);
+    with_link_rate(Some(outer), || {
+      assert_eq!(active_link_rate(), Some(outer));
+      with_link_rate(Some(inner), || {
+        assert_eq!(active_link_rate(), Some(inner));
+      });
+      assert_eq!(active_link_rate(), Some(outer));
+    });
+    assert_eq!(active_link_rate(), None);
+  }
 }

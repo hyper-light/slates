@@ -1503,3 +1503,401 @@ fn a_replay_fetches_each_piece_of_a_stored_text_once() {
   );
   assert_eq!(held, 0, "a fetched piece was kept");
 }
+
+/// Enrolls a token for `uid` and signs in over loopback `svn://` at `port` for `url`.
+fn sign_in_with(
+  daemon: &Daemon,
+  port: u16,
+  greeting: &[u8],
+  url: &str,
+  (uid, secret): (u32, &[u8]),
+) -> SignedIn {
+  let material = CredentialMaterial::HttpToken {
+    id: crate::credentials::token_id(secret),
+    cram_md5_contexts: crate::credentials::cram_md5_contexts(secret),
+  };
+  let id = crate::credentials::id_of(&material);
+  let partition = usize::from(crate::credentials::owner_of(&id, usize::from(SHARDS)));
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    let principal = slates_ipc::protocol::Principal::Uid { host: 0, uid };
+    let proof = crate::credentials::enroll_proof(&state.issuer_secret, &principal, &material, None);
+    let body = RequestBody::EnrollCredential {
+      principal,
+      material,
+      expires_ns: None,
+      proof,
+    };
+    crate::verbs::dispatch(
+      state,
+      0,
+      &Principal::Uid {
+        host: HostId(0),
+        uid,
+      },
+      body,
+    )
+  });
+  assert_eq!(reply, ReplyBody::CredentialEnrolled { id });
+  let mut stream = ClientStream::connect(("127.0.0.1", port)).expect("the listener takes it");
+  stream
+    .set_read_timeout(Some(Duration::from_nanos(PATIENCE_NS)))
+    .expect("a read timeout");
+  let greeted = read_up_to(&mut stream, greeting.len());
+  assert_eq!(text(&greeted), text(greeting), "the greeting");
+  let answer = replaced(NO_ACCESS_CLIENT, &string_item(NONE_URL), &string_item(url));
+  stream.write_all(&answer).expect("the answer is sent");
+  let asked = read_items(&mut stream, 1);
+  stream
+    .write_all(b"( CRAM-MD5 ( ) ) ")
+    .expect("the mechanism");
+  let step = read_items(&mut stream, 1);
+  let challenge = challenge_of(&step).to_owned();
+  let user: String = crate::credentials::token_id(secret)
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
+  let digest: String = slates_svn::handshake::CramKey::from_secret(secret)
+    .digest(challenge.as_bytes())
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
+  let response = format!("{user} {digest}");
+  stream
+    .write_all(format!("{}:{response} ", response.len()).as_bytes())
+    .expect("the response");
+  let established = read_items(&mut stream, 2);
+  let uuid = asked
+    .split_once("36:")
+    .and_then(|(_, rest)| rest.get(..36))
+    .unwrap_or_default()
+    .to_owned();
+  SignedIn {
+    stream,
+    written: format!("{asked}{step}{established}"),
+    step,
+    uuid,
+  }
+}
+
+/// Sums shard counter `kind` across both partitions of `daemon`.
+fn sum_counter(daemon: &Daemon, kind: &'static str) -> u64 {
+  [LISTENER, OTHER]
+    .into_iter()
+    .map(|partition| {
+      crate::daemon::observe_at(daemon, partition, |state| {
+        state.refusals.get(kind).copied().unwrap_or(0)
+      })
+    })
+    .sum()
+}
+
+/// Sends a `log` command and reads its complete wire reply (`trivial_auth + entries + done + tail`).
+fn ask_log(stream: &mut ClientStream, command: &[u8]) -> Vec<u8> {
+  stream.write_all(command).expect("log command written");
+  let (bytes, whole) = read_answer(stream, (b"done ", 1), b"( success ( ) ) ");
+  assert!(whole, "incomplete log response: {}", text(&bytes));
+  bytes
+}
+
+/// Updates `name`'s policy rules on `OTHER` using the live policy version.
+fn set_reader_policy(daemon: &Daemon, name: &str, rules: Vec<slates_ipc::protocol::PolicyRule>) {
+  let repo_name = name.to_owned();
+  let reply = crate::daemon::observe_at(daemon, OTHER, move |state| {
+    let read = state
+      .db
+      .partition()
+      .repositories()
+      .repository_named(&repo_name)
+      .map_or(0, |record| record.policy.version);
+    crate::verbs::dispatch(
+      state,
+      0,
+      &Principal::Uid {
+        host: HostId(0),
+        uid: OWNER,
+      },
+      RequestBody::SetRepositoryPolicy {
+        repository: repo_name,
+        read,
+        rules,
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::Acknowledged);
+}
+
+/// Verifies mid-connection path restriction and full revocation on an already-open reader socket.
+fn assert_mid_session_log_authz(
+  daemon: &Daemon,
+  port: u16,
+  greeting: &[u8],
+  name: &str,
+  log_q_head: &[u8],
+) {
+  use slates_ipc::protocol::{
+    PolicyEffect, PolicyEntry, PolicyNames, PolicyRight, PolicyRule, PolicyWho,
+  };
+  const READER_UID: u32 = 5678;
+  const READER_TOKEN: &[u8] = b"vcs-svn-log-cache-reader-token";
+  let reader_who = PolicyWho::AnyOf {
+    entries: vec![PolicyEntry::Is {
+      principal: slates_ipc::protocol::Principal::Uid {
+        host: 0,
+        uid: READER_UID,
+      },
+    }],
+  };
+  let url = format!("svn://127.0.0.1:{port}/{name}");
+  set_reader_policy(
+    daemon,
+    name,
+    vec![PolicyRule {
+      names: PolicyNames::Paths,
+      pattern: "/".to_owned(),
+      right: PolicyRight::Read,
+      effect: PolicyEffect::Allow,
+      who: reader_who.clone(),
+    }],
+  );
+  let mut reader = sign_in_with(daemon, port, greeting, &url, (READER_UID, READER_TOKEN));
+  let reader_full = text(&ask_log(&mut reader.stream, log_q_head));
+  assert!(
+    reader_full.contains("( ( ) 3 ( "),
+    "unrestricted reader should see r3 author/date: {reader_full}"
+  );
+
+  // Mid-connection path restriction on /trunk: r3 touched only /trunk, so r3 revprops must redact.
+  set_reader_policy(
+    daemon,
+    name,
+    vec![
+      PolicyRule {
+        names: PolicyNames::Paths,
+        pattern: "/".to_owned(),
+        right: PolicyRight::Read,
+        effect: PolicyEffect::Allow,
+        who: reader_who.clone(),
+      },
+      PolicyRule {
+        names: PolicyNames::Paths,
+        pattern: "/trunk".to_owned(),
+        right: PolicyRight::Read,
+        effect: PolicyEffect::Deny,
+        who: reader_who,
+      },
+    ],
+  );
+  let restricted = text(&ask_log(&mut reader.stream, log_q_head));
+  assert!(
+    restricted.contains("( ( ) 3 ( ) ( ) ( ) "),
+    "path-restricted reader must see redacted r3 immediately without cached leak: {restricted}"
+  );
+
+  // Mid-connection full revocation: next log -q on the same open socket must fail with E170001.
+  set_reader_policy(daemon, name, Vec::new());
+  let denied = asked(&mut reader.stream, log_q_head, 1);
+  assert!(
+    denied.contains("170001"),
+    "revoked reader must receive E170001 immediately: {denied}"
+  );
+}
+
+/// Commits r3 (`/trunk`) and (on Unix) mutates r1's `svn:author` to `carol`, verifying immediate
+/// cache invalidation on `owner`.
+fn assert_commit_and_revprop_invalidate_log_cache(
+  daemon: &Daemon,
+  name: &str,
+  owner: &mut SignedIn,
+  log_q_head: &[u8],
+) {
+  let commit_at = MKDIR_COMMIT
+    .windows(COMMIT_START.len())
+    .position(|window| window == COMMIT_START)
+    .expect("recorded commit");
+  let committed = asked(&mut owner.stream, &MKDIR_COMMIT[commit_at..], 5);
+  assert!(committed.contains("( 3 ( 27:"), "expected r3: {committed}");
+  assert_eq!(
+    asked(&mut owner.stream, b"( get-latest-rev ( ) ) ", 2),
+    "( success ( ( ) 0: ) ) ( success ( 3 ) ) "
+  );
+  let after_commit = text(&ask_log(&mut owner.stream, log_q_head));
+  assert!(
+    after_commit.contains("( ( ) 3 ( "),
+    "r3 missing immediately after commit: {after_commit}"
+  );
+
+  #[cfg(unix)]
+  {
+    use slates_ipc::protocol::HookPointName;
+    let dir = crate::git_hooks::tests::ScratchDir::new();
+    let allow_revprop = hook_script(&dir.path, "pre-revprop-change", "exit 0");
+    set_svn_hooks(
+      daemon,
+      OTHER,
+      name,
+      vec![(HookPointName::SvnPreRevpropChange, allow_revprop)],
+    );
+    owner
+      .stream
+      .set_read_timeout(Some(Duration::from_nanos(HOOK_PATIENCE_NS)))
+      .expect("hook timeout");
+    let changed = asked(
+      &mut owner.stream,
+      b"( change-rev-prop ( 1 10:svn:author 5:carol ) ) ",
+      2,
+    );
+    assert_eq!(changed, "( success ( ( ) 0: ) ) ( success ( ) ) ");
+    let after_revprop = text(&ask_log(&mut owner.stream, log_q_head));
+    assert!(
+      after_revprop.contains("( ( ) 1 ( 5:carol )"),
+      "r1 author must reflect carol immediately after change-rev-prop: {after_revprop}"
+    );
+  }
+  #[cfg(not(unix))]
+  let _ = (daemon, name);
+}
+
+/// Leap V2 + V3 (read-anywhere cached `svn log -q`, parity, and immediate invalidation):
+/// Do: import a 2-revision repository on `OTHER` (pre-warming the quiet-log index), issue repeated
+/// `log -q` queries across sessions, commit a new revision (`/trunk`), mutate r1's `svn:author`
+/// via `change-rev-prop` (Unix), and mid-connection restrict then revoke a second principal's
+/// policy via `SetRepositoryPolicy`.
+/// Expect:
+/// 1. `vcs_svn.log_cache_misses >= 1` and `vcs_svn.log_cache_hits >= 1` with byte-identical wire
+///    replies across every hit and miss.
+/// 2. The new commit (r3) and `change-rev-prop` (`carol`) appear immediately on the very next
+///    `log -q` with zero stale cache reads.
+/// 3. Mid-connection `Deny Read /trunk` immediately redacts r3 on the already-open socket (zero
+///    authz leak from the shared unrestricted cache), and full revocation immediately returns
+///    `170001` (`Authorization failed`).
+#[test]
+fn v2_v3_log_q_read_anywhere_cache_hits_parity_and_invalidation() {
+  const LOG_Q_R2: &[u8] =
+    b"( log ( ( 0: ) ( 2 ) ( 0 ) false false 0 false revprops ( 10:svn:author 8:svn:date ) ) ) ";
+  const LOG_Q_HEAD: &[u8] =
+    b"( log ( ( 0: ) ( ) ( 0 ) false false 0 false revprops ( 10:svn:author 8:svn:date ) ) ) ";
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  #[cfg(unix)]
+  daemon
+    .record_root_mount(std::path::Path::new(TEST_ROOT))
+    .expect("root mount recorded");
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+
+  let name = name_on("svn-logcache-", OTHER);
+  let dump = two_versions(b"hello v1\n", b"hello v2\n");
+  let made = name.clone();
+  let loaded = crate::test_store::run_at(
+    &daemon,
+    OTHER,
+    move || async move {
+      use crate::vcs_store::svn_import::tests::{imported, subversion};
+      let (id, _) = subversion(&made).await;
+      imported(id, dump).await.0.map(|loaded| loaded.youngest)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(loaded, Ok(2));
+
+  let url = format!("svn://127.0.0.1:{port}/{name}");
+  let mut owner = sign_in(port, &greeting, &url);
+  assert_eq!(
+    asked(&mut owner.stream, b"( get-latest-rev ( ) ) ", 2),
+    "( success ( ( ) 0: ) ) ( success ( 2 ) ) "
+  );
+  let first = ask_log(&mut owner.stream, LOG_Q_R2);
+  let second = ask_log(&mut owner.stream, LOG_Q_R2);
+  let first_text = text(&first);
+  assert!(
+    first == second
+      && first_text.contains("( ( ) 2 ( 5:alice )")
+      && first_text.contains("( ( ) 1 ( 5:alice )"),
+    "cached log -q must be byte-identical and include r2/r1: {first_text}"
+  );
+  for _ in 0..4 {
+    let mut fresh = sign_in(port, &greeting, &url);
+    assert_eq!(ask_log(&mut fresh.stream, LOG_Q_R2), first);
+  }
+  assert!(
+    sum_counter(&daemon, super::log_cache::LOG_CACHE_MISSES) >= 1
+      && sum_counter(&daemon, super::log_cache::LOG_CACHE_HITS) >= 1,
+    "log cache hit/miss counters did not move"
+  );
+
+  assert_commit_and_revprop_invalidate_log_cache(&daemon, &name, &mut owner, LOG_Q_HEAD);
+  assert_mid_session_log_authz(&daemon, port, &greeting, &name, LOG_Q_HEAD);
+}
+
+/// S8a (adaptive `svndiff0` vs `svndiff2` wire selection on live loopback `svn://` checkout):
+/// Do: import a repository containing a multi-window file (`STORED_TEXT_BYTES`), sign in over
+/// loopback `svn://` announcing `accepts-svndiff2`, and execute a full checkout `update` report.
+/// Expect: `vcs_svn.svndiff0_windows > 0`, `vcs_svn.svndiff2_windows == 0`, and the wire drive
+/// carries uncompressed `svndiff0` headers (`SVN\0`) with zero `svndiff2` (`SVN\x02`) headers.
+#[test]
+fn s8a_live_checkout_selects_svndiff0_on_loopback_and_counts_windows() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+  let name = name_on("svn-s8a-co-", OTHER);
+  let payload = b"repeated compressible text line for svndiff0 loopback test\n".repeat(4096);
+  let dump = two_versions(b"v1\n", &payload);
+  let made = name.clone();
+  let loaded = crate::test_store::run_at(
+    &daemon,
+    OTHER,
+    move || async move {
+      use crate::vcs_store::svn_import::tests::{imported, subversion};
+      let (id, _) = subversion(&made).await;
+      imported(id, dump).await.0.map(|loaded| loaded.youngest)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(loaded, Ok(2));
+
+  let url = format!("svn://127.0.0.1:{port}/{name}");
+  let mut signed = sign_in(port, &greeting, &url);
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 2 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 2 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("update report sent");
+  let (drive, whole) = read_answer(
+    &mut signed.stream,
+    (b"( close-edit ( ) ) ", 1),
+    b"( close-edit ( ) ) ",
+  );
+  assert!(whole, "incomplete checkout drive ({} bytes)", drive.len());
+  let svndiff0 = sum_counter(&daemon, super::SVNDIFF0_WINDOWS);
+  let svndiff2 = sum_counter(&daemon, super::SVNDIFF2_WINDOWS);
+  assert!(svndiff0 > 0, "expected svndiff0 windows > 0 on loopback");
+  assert_eq!(
+    svndiff2, 0,
+    "expected zero svndiff2 windows on fast loopback"
+  );
+  assert!(
+    drive.windows(4).any(|window| window == b"SVN\0"),
+    "expected svndiff0 magic SVN\\0 in checkout drive"
+  );
+  assert!(
+    !drive.windows(4).any(|window| window == b"SVN\x02"),
+    "unexpected svndiff2 magic SVN\\x02 in fast loopback checkout drive"
+  );
+}

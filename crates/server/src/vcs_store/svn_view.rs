@@ -27,9 +27,44 @@
 //! **Not lent.** A repository whose records this shard does not hold: one of another tool, one on another shard, or
 //! one whose creation's record has not been replayed. The site answers it `503`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use slates_db::catalog::{Principal, RepositoryId};
 use slates_svn::lock::{AprTime, LockEntry, UUID_BYTES};
 use slates_svn::migration::WithTexts;
+
+/// Derived: one cache-line-padded atomic epoch slot per leading byte of `RepositoryId`
+/// (`u8::MAX as usize + 1 = 256` slots × 128 B = 32 KiB static BSS). Zero locks, zero heap
+/// allocations, zero false sharing across stripes, and zero writes on reads (R2/R3).
+const SVN_EPOCH_STRIPES: usize = (u8::MAX as usize) + 1;
+
+/// Cache-line-padded generation counter for Subversion repository mutations (commits, imports,
+/// revprop changes, lock updates, rebuilds, and store frees). Bumped with `Release` only on write
+/// paths and validated with `Acquire` on read-anywhere shard caches (R2, Leap V2+V3).
+#[repr(align(128))]
+struct PaddedEpoch(AtomicU64);
+
+/// Striped atomic epoch table indexed by `id.bytes[0]` (`SVN_EPOCH_STRIPES`).
+static SVN_EPOCHS: [PaddedEpoch; SVN_EPOCH_STRIPES] =
+  [const { PaddedEpoch(AtomicU64::new(1)) }; SVN_EPOCH_STRIPES];
+
+/// Bumps the lock-free `Release` mutation epoch for Subversion repository `id` so read-anywhere
+/// caches on every shard observe the mutation immediately (R2, Leap V2+V3).
+pub(crate) fn bump_svn_epoch(id: RepositoryId) {
+  let slot = usize::from(id.bytes.first().copied().unwrap_or(0));
+  if let Some(counter) = SVN_EPOCHS.get(slot) {
+    counter.0.fetch_add(1, Ordering::Release);
+  }
+}
+
+/// Reads the current `Acquire` mutation epoch for Subversion repository `id` with zero writes on
+/// the read path (R2, Leap V2+V3).
+pub(crate) fn load_svn_epoch(id: RepositoryId) -> u64 {
+  let slot = usize::from(id.bytes.first().copied().unwrap_or(0));
+  SVN_EPOCHS
+    .get(slot)
+    .map_or(0, |counter| counter.0.load(Ordering::Acquire))
+}
 
 use super::svn_texts::{HeadTexts, SvnView};
 use slates_vfs::clock::Clock;
@@ -615,7 +650,11 @@ async fn land_authorized_work(
   work: Work,
   texts: &dyn slates_svn::commit::drive::TextSink,
 ) -> Option<Result<Committed, svn_commit::Uncommitted>> {
-  svn_commit::land_work_authorized((principal, id), work, texts).await
+  let landed = svn_commit::land_work_authorized((principal, id), work, texts).await;
+  if matches!(landed, Some(Ok(_))) {
+    bump_svn_epoch(id);
+  }
+  landed
 }
 
 /// Authorizes `record` for `principal` against the live repository record and lands it under
@@ -635,7 +674,10 @@ pub(crate) async fn land_authorized_record(
   }
   match svn_commit::land_record_authorized(turn, (principal, id), record).await {
     None => RecordLanding::StoreMissing,
-    Some(Ok(())) => RecordLanding::Landed,
+    Some(Ok(())) => {
+      bump_svn_epoch(id);
+      RecordLanding::Landed
+    }
     Some(Err(svn_commit::Uncommitted::Forbidden)) => RecordLanding::Denied,
     Some(Err(refused)) => RecordLanding::Refused(refused),
   }

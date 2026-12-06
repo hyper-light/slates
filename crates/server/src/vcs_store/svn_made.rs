@@ -276,7 +276,10 @@ async fn made_commit_landing(
     return;
   }
   let _ = crate::state::with_state(move |state| match landed {
-    Some(Ok(Some(_))) => state.count(MADE, 1),
+    Some(Ok(Some(_))) => {
+      super::svn_view::bump_svn_epoch(repository);
+      state.count(MADE, 1);
+    }
     // Refused by the entry's guard (recorded), or its green made again meanwhile (given up): nothing applied.
     Some(Ok(None)) | None => {}
     Some(Err(refused)) => {

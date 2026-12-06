@@ -844,6 +844,9 @@ pub(crate) fn follow(
   released: &[FileText],
   held: &[FileText],
 ) {
+  if let Some(repository) = subversion_of(state, green) {
+    super::svn_view::bump_svn_epoch(repository);
+  }
   let mut at = 0;
   follow_some(state, green, (released, held), (&mut at, u64::MAX));
 }
@@ -858,6 +861,9 @@ pub(crate) fn follow_some(
   (at, deadline_ns): (&mut usize, u64),
 ) -> bool {
   if *at == 0 {
+    if let Some(repository) = subversion_of(state, green) {
+      super::svn_view::bump_svn_epoch(repository);
+    }
     set_room(state, green);
   }
   let total = released.len().saturating_add(held.len());
@@ -898,6 +904,7 @@ pub(crate) fn follow_some(
 /// Holds every file of repository `id`'s head in its green, in byte order, where the green holds none (module docs: a
 /// green a recovery made again). A green that holds texts already keeps its table.
 pub(crate) fn rehold_head(state: &mut ShardState, id: RepositoryId, green: DbVolumeId) {
+  super::svn_view::bump_svn_epoch(id);
   let fresh = state
     .greens
     .get(&green)
