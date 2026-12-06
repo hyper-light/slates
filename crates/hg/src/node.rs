@@ -26,6 +26,45 @@ use crate::{NODE_LEN, Node};
 /// Format: hexadecimal, the base of a node's written digits (`node.hex`, `bin`).
 const HEX_RADIX: u32 = 16;
 
+/// Format: sentinel value in the hexadecimal decode tables for any non-hex byte (`HEX_HIGH_MASK` set).
+const HEX_BAD: u8 = 0xFF;
+
+/// Format: bitmask detecting any `HEX_BAD` nibble accumulated across a 40-digit node decode.
+const HEX_HIGH_MASK: u8 = 0xF0;
+
+/// Format: bit shift placing the high hexadecimal nibble into the upper four bits of a byte.
+const HEX_NIBBLE_SHIFT: u32 = 4;
+
+/// Format: number of possible byte values indexing the hexadecimal decode lookup tables.
+const HEX_TABLE_LEN: usize = 256;
+
+/// Format: numeric value of hexadecimal digit `'a'` / `'A'`.
+const HEX_LETTER_BASE: u8 = 10;
+
+/// Format: builds a 256-entry hexadecimal digit lookup table at compile time.
+const fn build_hex_lut(allow_upper: bool) -> [u8; HEX_TABLE_LEN] {
+  let mut table = [HEX_BAD; HEX_TABLE_LEN];
+  let mut rest: &mut [u8] = &mut table;
+  let mut byte: u8 = 0;
+  while let Some((slot, tail)) = rest.split_first_mut() {
+    *slot = match byte {
+      b'0'..=b'9' => byte.saturating_sub(b'0'),
+      b'a'..=b'f' => byte.saturating_sub(b'a').saturating_add(HEX_LETTER_BASE),
+      b'A'..=b'F' if allow_upper => byte.saturating_sub(b'A').saturating_add(HEX_LETTER_BASE),
+      _ => HEX_BAD,
+    };
+    byte = byte.wrapping_add(1);
+    rest = tail;
+  }
+  table
+}
+
+/// Format: 256-entry case-insensitive hexadecimal digit lookup table (`node.bin`).
+const HEX_LUT: [u8; HEX_TABLE_LEN] = build_hex_lut(true);
+
+/// Format: 256-entry lower-case hexadecimal digit lookup table for manifest entries (rejects `'A'..='F'`).
+const HEX_LOWER_LUT: [u8; HEX_TABLE_LEN] = build_hex_lut(false);
+
 /// Parents and a text in which SHA-1's collision detection found a known collision attack: refused, as 7.2 refuses
 /// them ("sha1 collision attack detected"), with the plain SHA-1 they hash to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,17 +145,31 @@ pub fn compute_prefixed(
   hasher.finish()
 }
 
-/// The node forty hexadecimal digits write, in either case as 7.2's `bin` reads them; `None` for any other field.
-pub(crate) fn from_hex(field: &[u8]) -> Option<Node> {
+/// Decodes forty hexadecimal digits against `lut` without branching per digit.
+fn decode_hex(field: &[u8], lut: &[u8; 256]) -> Option<Node> {
   let (pairs, odd) = field.as_chunks::<2>();
   if !odd.is_empty() || pairs.len() != NODE_LEN {
     return None;
   }
-  let mut node = [0; NODE_LEN];
-  for (byte, pair) in node.iter_mut().zip(pairs) {
-    *byte = crate::quote::hex_pair(pair)?;
+  let mut node = [0u8; NODE_LEN];
+  let mut invalid = 0u8;
+  for (byte, &[hi_ch, lo_ch]) in node.iter_mut().zip(pairs) {
+    let hi = lut.get(usize::from(hi_ch)).copied().unwrap_or(HEX_BAD);
+    let lo = lut.get(usize::from(lo_ch)).copied().unwrap_or(HEX_BAD);
+    invalid |= hi | lo;
+    *byte = (hi << HEX_NIBBLE_SHIFT) | lo;
   }
-  Some(node)
+  (invalid & HEX_HIGH_MASK == 0).then_some(node)
+}
+
+/// The node forty hexadecimal digits write, in either case as 7.2's `bin` reads them; `None` for any other field.
+pub(crate) fn from_hex(field: &[u8]) -> Option<Node> {
+  decode_hex(field, &HEX_LUT)
+}
+
+/// The node forty lower-case hexadecimal digits write (manifest lines); `None` for any upper-case or invalid byte.
+pub(crate) fn from_hex_lower(field: &[u8]) -> Option<Node> {
+  decode_hex(field, &HEX_LOWER_LUT)
 }
 
 /// Writes a node's forty lower-case hexadecimal digits, as 7.2's `hex` writes them.
@@ -194,7 +247,9 @@ pub fn check(node: &Node, p1: &Node, p2: &Node, text: &[u8]) -> Result<(), Refus
 
 #[cfg(test)]
 mod tests {
-  use super::{CollisionAttack, Hasher, Refusal, check, compute, from_hex, write_hex};
+  use super::{
+    CollisionAttack, Hasher, Refusal, check, compute, from_hex, from_hex_lower, write_hex,
+  };
   use crate::NULL_NODE;
   use crate::fixtures::{hex, node};
   use proptest::prelude::*;
@@ -242,6 +297,49 @@ mod tests {
     let mut start = Hasher::new();
     start.update(&SHATTERED_1[..192]);
     assert!(start.finish().is_ok());
+  }
+
+  /// Exhaustive hex decode oracle: tests every byte 0..=255 in both nibble positions for both
+  /// `from_hex` (case-insensitive) and `from_hex_lower` (strictly lower-case), plus all length
+  /// mismatches.
+  #[test]
+  fn from_hex_and_from_hex_lower_validate_every_byte_exhaustively() {
+    let valid_lower = b"0123456789abcdef";
+    let valid_upper = b"0123456789ABCDEF";
+    for hi in 0..=255u8 {
+      let hi_lower = valid_lower.iter().position(|&c| c == hi);
+      let hi_upper = valid_upper.iter().position(|&c| c == hi);
+      let mut buf = [b'0'; 40];
+      buf[0] = hi;
+      buf[39] = hi;
+      let any_hex = hi_lower.or(hi_upper);
+      let expected_any = any_hex.map(|v| {
+        let nibble = u8::try_from(v).unwrap();
+        let mut node = [0u8; 20];
+        node[0] = nibble << 4;
+        node[19] = nibble;
+        node
+      });
+      assert_eq!(from_hex(&buf), expected_any, "from_hex byte 0x{hi:02x}");
+      let expected_lower = hi_lower.map(|v| {
+        let nibble = u8::try_from(v).unwrap();
+        let mut node = [0u8; 20];
+        node[0] = nibble << 4;
+        node[19] = nibble;
+        node
+      });
+      assert_eq!(
+        from_hex_lower(&buf),
+        expected_lower,
+        "from_hex_lower byte 0x{hi:02x}"
+      );
+    }
+    assert_eq!(from_hex(b""), None);
+    assert_eq!(from_hex_lower(b""), None);
+    assert_eq!(from_hex(&[b'a'; 39]), None);
+    assert_eq!(from_hex(&[b'a'; 41]), None);
+    assert_eq!(from_hex_lower(&[b'A'; 40]), None);
+    assert_eq!(from_hex(&[b'A'; 40]), Some([0xAA; 20]));
   }
 
   proptest! {

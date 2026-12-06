@@ -115,7 +115,7 @@ struct FileDeltaSpec {
 pub struct FileGroupWork {
   file_idx: usize,
   path: Vec<u8>,
-  window: usize,
+  max_item_bytes: u64,
   max_group_bytes: u64,
   room_left: u64,
   seed_base: Option<(Node, Vec<u8>, [u8; 32])>,
@@ -126,6 +126,7 @@ pub struct FileGroupWork {
 pub struct FileRevWork {
   file_idx: usize,
   at: usize,
+  is_last_in_group: bool,
   path: Vec<u8>,
   meta: RevMeta,
   place: Range<u64>,
@@ -212,6 +213,8 @@ pub struct FileGroupDone {
 pub struct FileRevDone {
   file_idx: usize,
   at: usize,
+  is_last_in_group: bool,
+  path: Vec<u8>,
   meta: RevMeta,
   place: Range<u64>,
   text_len: usize,
@@ -372,6 +375,8 @@ fn verify_file_rev(work: FileRevWork) -> Result<FileRevDone, Refused> {
   Ok(FileRevDone {
     file_idx: work.file_idx,
     at: work.at,
+    is_last_in_group: work.is_last_in_group,
+    path: work.path,
     meta: work.meta,
     place: work.place,
     text_len,
@@ -492,7 +497,7 @@ fn verify_file_group(work: FileGroupWork) -> FileGroupDone {
       }
     };
     let text_u64 = to_u64(text.len());
-    if text.len() > work.window
+    if text_u64 > work.max_item_bytes
       || (!revs.is_empty() && accumulated.saturating_add(text_u64) > work.max_group_bytes)
     {
       return FileGroupDone {
@@ -652,6 +657,18 @@ fn whole_place(base: Node, delta: &[u8], place: Range<u64>) -> Option<Range<u64>
   Some(place.start.saturating_add(to_u64(start))..place.end)
 }
 
+/// Derives the single-item byte cap for batched multi-shard intake from the batch's total byte
+/// budget (`max_bytes`) and the content store's `window` (R3: half of `max_bytes`, at least one
+/// store window, never above `max_bytes`). Items past this cap stream window-by-window on the
+/// serial path.
+fn batch_item_cap(max_bytes: u64, window: usize) -> u64 {
+  max_bytes
+    .checked_div(2)
+    .unwrap_or(0)
+    .max(to_u64(window))
+    .min(max_bytes)
+}
+
 impl Intake {
   /// Prepares a read-only batch of self-contained [`BatchWork`] items for parallel multi-shard
   /// verification, or `None` when the current step must run serially (pending large revision,
@@ -661,7 +678,7 @@ impl Intake {
     payload: &S,
     store: &ContentStore,
     admission: &Admission,
-    (max_bytes, max_items): (u64, usize),
+    (max_bytes, max_items, shards): (u64, usize, usize),
   ) -> Option<Vec<BatchWork>> {
     if self.taker.pending.is_some()
       || self.taker.merging.is_some()
@@ -673,18 +690,36 @@ impl Intake {
     {
       return None;
     }
+    let max_item_bytes = batch_item_cap(max_bytes, store.window());
     match self.taker.stage {
-      Stage::Changelog(at) => {
-        self.prepare_changelog_batch(payload, store, admission, at, (max_bytes, max_items))
-      }
-      Stage::Manifests(at) => {
-        self.prepare_manifest_batch(payload, store, admission, at, (max_bytes, max_items))
-      }
+      Stage::Changelog(at) => self.prepare_changelog_batch(
+        payload,
+        store,
+        admission,
+        at,
+        (max_bytes, max_item_bytes, max_items),
+      ),
+      Stage::Manifests(at) => self.prepare_manifest_batch(
+        payload,
+        store,
+        admission,
+        at,
+        (max_bytes, max_item_bytes, max_items),
+      ),
       Stage::Files { file, at } => {
+        let shard_share = max_bytes
+          .checked_div(to_u64(shards.max(1)))
+          .unwrap_or(max_bytes)
+          .max(to_u64(store.window()));
         if at == 0
           && self.taker.path.is_none()
-          && let Some(groups) =
-            self.prepare_file_groups_batch(payload, store, admission, file, (max_bytes, max_items))
+          && let Some(groups) = self.prepare_file_groups_batch(
+            payload,
+            store,
+            admission,
+            file,
+            (max_bytes, max_item_bytes, shard_share, max_items),
+          )
         {
           return Some(groups);
         }
@@ -693,7 +728,7 @@ impl Intake {
           store,
           admission,
           (file, at),
-          (max_bytes, max_items),
+          (max_bytes, max_item_bytes, max_items),
         )
       }
       Stage::ManifestsPresent(_) | Stage::FilesPresent | Stage::Done => None,
@@ -707,9 +742,8 @@ impl Intake {
     store: &ContentStore,
     admission: &Admission,
     start: usize,
-    (max_bytes, max_items): (u64, usize),
+    (max_bytes, max_item_bytes, max_items): (u64, u64, usize),
   ) -> Option<Vec<BatchWork>> {
-    let window = store.window();
     let mut items: Vec<ChangelogWork> = Vec::new();
     let mut batch_idx: BTreeMap<Node, usize> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
@@ -733,13 +767,13 @@ impl Intake {
       let Ok(text) = delta::apply(base.bytes.as_ref(), revision.data, &mut trial) else {
         break;
       };
-      if text.len() > window {
+      let text_u64 = to_u64(text.len());
+      if text_u64 > max_item_bytes {
         break;
       }
       let Some(place) = whole_place(revision.base, revision.data, place) else {
         break;
       };
-      let text_u64 = to_u64(text.len());
       if !items.is_empty() && total_bytes.saturating_add(text_u64) > max_bytes {
         break;
       }
@@ -771,11 +805,10 @@ impl Intake {
     store: &ContentStore,
     admission: &Admission,
     start: usize,
-    (max_bytes, max_items): (u64, usize),
+    (max_bytes, max_item_bytes, max_items): (u64, u64, usize),
   ) -> Option<Vec<BatchWork>> {
     let initial_prev = self.initial_manifest_prev(store)?;
     let mut prev_node = initial_prev.as_ref().map(|(node, _)| *node);
-    let window = store.window();
     let mut items: Vec<ManifestWork> = Vec::new();
     let mut batch_idx: BTreeMap<Node, usize> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
@@ -799,13 +832,13 @@ impl Intake {
       let Ok(text) = delta::apply(base.bytes.as_ref(), revision.data, &mut trial) else {
         break;
       };
-      if text.len() > window {
+      let text_u64 = to_u64(text.len());
+      if text_u64 > max_item_bytes {
         break;
       }
       let Some(place) = whole_place(revision.base, revision.data, place) else {
         break;
       };
-      let text_u64 = to_u64(text.len());
       if !items.is_empty() && total_bytes.saturating_add(text_u64) > max_bytes {
         break;
       }
@@ -875,10 +908,10 @@ impl Intake {
     store: &ContentStore,
     admission: &Admission,
     start_file: usize,
-    (max_bytes, max_items): (u64, usize),
+    (max_bytes, max_item_bytes, shard_share, max_items): (u64, u64, u64, usize),
   ) -> Option<Vec<BatchWork>> {
-    let window = store.window();
     let mut groups: Vec<BatchWork> = Vec::new();
+    let mut batch_paths: BTreeSet<&[u8]> = BTreeSet::new();
     let mut raw_bytes: u64 = 0;
     let mut file = start_file;
     while groups.len() < max_items {
@@ -888,7 +921,7 @@ impl Intake {
       let Ok(path) = payload.bytes(name) else {
         break;
       };
-      if audit(path).is_err() || revisions.is_empty() {
+      if audit(path).is_err() || revisions.is_empty() || !batch_paths.insert(path) {
         break;
       }
       let Some((work, group_raw)) = self.build_file_group_work(
@@ -896,10 +929,15 @@ impl Intake {
         store,
         admission.left(),
         (file, path, &revisions),
-        (window, max_bytes),
+        (max_item_bytes, max_bytes),
       ) else {
         break;
       };
+      // A multi-revision file whose deltas exceed one shard's share splits better across all
+      // shards via `prepare_file_revs_batch` than running serially on one worker shard.
+      if work.revisions.len() >= 2 && group_raw > shard_share {
+        break;
+      }
       if !groups.is_empty() && raw_bytes.saturating_add(group_raw) > max_bytes {
         break;
       }
@@ -918,6 +956,30 @@ impl Intake {
     (!single_rev_only).then_some(groups)
   }
 
+  /// Checks whether one revision inside a candidate [`FileGroupWork`] is eligible for parallel
+  /// worker execution (`S7c1`/`S7c2`: skips LSM probes when the log/repo started empty).
+  fn file_group_rev_eligible(
+    &self,
+    log: Log<'_>,
+    revision: &Revision<'_>,
+    seen: &BTreeSet<Node>,
+    log_empty: bool,
+    store: &ContentStore,
+  ) -> bool {
+    if revision.flags != 0
+      || seen.contains(&revision.node)
+      || (!log_empty && self.taker.fork.rev(store, log, &revision.node).is_some())
+      || !self.taker.has_changelog_link(&revision.link, store)
+    {
+      return false;
+    }
+    [revision.p1, revision.p2].into_iter().all(|parent| {
+      parent == NULL_NODE
+        || seen.contains(&parent)
+        || (!log_empty && self.taker.fork.rev(store, log, &parent).is_some())
+    })
+  }
+
   /// Packages one file group into [`FileGroupWork`] if every revision in it is new, well-linked,
   /// and resolves cleanly within the group (or against one resident fork base).
   fn build_file_group_work<S: Source + ?Sized>(
@@ -926,35 +988,23 @@ impl Intake {
     store: &ContentStore,
     room_left: u64,
     (file_idx, path, revisions): (usize, &[u8], &Range<usize>),
-    (window, max_group_bytes): (usize, u64),
+    (max_item_bytes, max_group_bytes): (u64, u64),
   ) -> Option<(FileGroupWork, u64)> {
     let log = Log::File(path);
+    let log_empty = self.taker.log_empty_at_start(log);
     let mut seen: BTreeSet<Node> = BTreeSet::new();
     let mut specs: Vec<FileDeltaSpec> = Vec::with_capacity(revisions.len());
     let mut seed_base: Option<(Node, Vec<u8>, [u8; 32])> = None;
     let mut raw_bytes: u64 = 0;
     for at in 0..revisions.len() {
       let (revision, place) = self.frame.placed(payload, revisions, at).ok()??;
-      if revision.flags != 0
-        || seen.contains(&revision.node)
-        || self.taker.fork.rev(store, log, &revision.node).is_some()
-        || self
-          .taker
-          .fork
-          .rev(store, Log::Changelog, &revision.link)
-          .is_none()
-      {
+      if !self.file_group_rev_eligible(log, &revision, &seen, log_empty, store) {
         return None;
       }
-      for parent in [revision.p1, revision.p2] {
-        if parent != NULL_NODE
-          && !seen.contains(&parent)
-          && self.taker.fork.rev(store, log, &parent).is_none()
-        {
+      if revision.base != NULL_NODE && !seen.contains(&revision.base) {
+        if log_empty {
           return None;
         }
-      }
-      if revision.base != NULL_NODE && !seen.contains(&revision.base) {
         if let Some((seed_node, _, _)) = &seed_base {
           if *seed_node != revision.base {
             return None;
@@ -981,7 +1031,7 @@ impl Intake {
       FileGroupWork {
         file_idx,
         path: path.to_vec(),
-        window,
+        max_item_bytes,
         max_group_bytes,
         room_left,
         seed_base,
@@ -991,20 +1041,26 @@ impl Intake {
     ))
   }
 
-  /// Prepares a batch of revisions within the currently open file group (`Stage::Files { file, at }`
-  /// with `self.taker.path.is_some()`), enabling multi-shard verification of huge single files.
+  /// Prepares a batch of revisions within file group `file_idx` (open or starting at `at == 0`),
+  /// enabling multi-shard verification of huge single files.
   fn prepare_file_revs_batch<S: Source + ?Sized>(
     &self,
     payload: &S,
     store: &ContentStore,
     admission: &Admission,
     (file_idx, start_at): (usize, usize),
-    (max_bytes, max_items): (u64, usize),
+    (max_bytes, max_item_bytes, max_items): (u64, u64, usize),
   ) -> Option<Vec<BatchWork>> {
-    let path = self.taker.path.as_deref()?;
-    let (_, revisions) = self.frame.0.files.get(file_idx)?;
+    let (name, revisions) = self.frame.0.files.get(file_idx)?;
+    let path = match self.taker.path.as_deref() {
+      Some(path) => path,
+      None => {
+        let path = payload.bytes(name.clone()).ok()?;
+        audit(path).ok()?;
+        path
+      }
+    };
     let log = Log::File(path);
-    let window = store.window();
     let mut items: Vec<FileRevWork> = Vec::new();
     let mut batch_idx: BTreeMap<Node, usize> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
@@ -1025,13 +1081,13 @@ impl Intake {
       let Ok(text) = delta::apply(base.bytes.as_ref(), revision.data, &mut trial) else {
         break;
       };
-      if text.len() > window {
+      let text_u64 = to_u64(text.len());
+      if text_u64 > max_item_bytes {
         break;
       }
       let Some(place) = whole_place(revision.base, revision.data, place) else {
         break;
       };
-      let text_u64 = to_u64(text.len());
       if !items.is_empty() && total_bytes.saturating_add(text_u64) > max_bytes {
         break;
       }
@@ -1039,9 +1095,11 @@ impl Intake {
       let idx_in_batch = items.len();
       batch_idx.insert(revision.node, idx_in_batch);
       total_bytes = total_bytes.saturating_add(text_u64);
+      let is_last_in_group = at.saturating_add(1) >= revisions.len();
       items.push(FileRevWork {
         file_idx,
         at,
+        is_last_in_group,
         path: path.to_vec(),
         meta: rev_meta(&revision),
         place,
@@ -1054,10 +1112,11 @@ impl Intake {
       });
       at = at.saturating_add(1);
     }
-    // Only the last item or items marked `based_later` need their text returned to shard 0.
+    // Only the last item (when more revisions follow in this group) or items marked `based_later`
+    // need their text returned to shard 0.
     let last_idx = items.len().saturating_sub(1);
     for (idx, item) in items.iter_mut().enumerate() {
-      item.keep_text = item.based_later || idx == last_idx;
+      item.keep_text = item.based_later || (idx == last_idx && !item.is_last_in_group);
     }
     (items.len() >= 2).then(|| {
       items
@@ -1085,19 +1144,13 @@ impl Intake {
     {
       return false;
     }
-    if log != Log::Changelog
-      && self
-        .taker
-        .fork
-        .rev(store, Log::Changelog, &revision.link)
-        .is_none()
-    {
+    if log != Log::Changelog && !self.taker.has_changelog_link(&revision.link, store) {
       return false;
     }
     [revision.p1, revision.p2].into_iter().all(|parent| {
       parent == NULL_NODE
         || batch_idx.contains_key(&parent)
-        || self.taker.fork.rev(store, log, &parent).is_some()
+        || self.taker.log_has_node(log, &parent, store)
     })
   }
 
@@ -1263,6 +1316,7 @@ impl Taker {
     let text = done.hashed.into_bytes();
     *admission = trial;
     self.next_rev = Some(kept_one.map_or(next_rev, |info| info.rev).saturating_add(1));
+    self.known_changesets.insert(done.meta.node);
     self.manifest_of.push((done.meta.node, done.manifest));
     self.intaken.changesets.push(done.meta.node);
     self.note_logged(logged);
@@ -1353,6 +1407,7 @@ impl Taker {
     self.awaited.extend(awaited);
     self.note_logged(logged);
     self.brought.insert(done.meta.node);
+    self.known_manifests.insert(done.meta.node);
     self.intaken.kept = self.intaken.kept.saturating_add(1);
     self.intaken.bytes = self.intaken.bytes.saturating_add(to_u64(text_len));
     self.intaken.longest_step_bytes = self.intaken.longest_step_bytes.max(to_u64(text_len));
@@ -1508,7 +1563,11 @@ impl Taker {
     batch_identities: &mut BTreeMap<Node, [u8; 32]>,
     (store, admission): (&mut ContentStore, &mut Admission),
   ) -> Result<(), Refused> {
-    let path = self.path.clone().unwrap_or_default();
+    if self.path.is_none() {
+      admission.charge(to_u64(done.path.len()))?;
+      self.path = Some(done.path.clone());
+    }
+    let path = done.path;
     let log = Log::File(&path);
     let mut trial = *admission;
     let next_rev = self.next_rev.unwrap_or_else(|| self.fork.len(store, log));
@@ -1562,6 +1621,13 @@ impl Taker {
       (kept_one, next_rev),
     );
     batch_identities.insert(done.meta.node, done.text_identity);
+    if done.is_last_in_group {
+      self.enter(Stage::Files {
+        file: done.file_idx.saturating_add(1),
+        at: 0,
+      });
+      return Ok(());
+    }
     if done.last_on_base {
       self.cache.release(&done.meta.base, &mut self.spares);
     }
@@ -1599,16 +1665,24 @@ impl Taker {
     working.charge_items::<(Vec<u8>, Node)>(written.len())?;
     let mut awaited = Vec::new();
     for (path, node) in written {
-      let held = self.fork.rev(store, Log::File(&path), &node).is_some();
-      if held || self.awaited.contains(&(path.clone(), node)) {
+      let held =
+        !self.repo_empty_at_start && self.fork.rev(store, Log::File(&path), &node).is_some();
+      let key = (path, node);
+      if held || self.awaited.contains(&key) {
         continue;
       }
       if to_u64(self.awaited.len().saturating_add(awaited.len())) >= self.bringing {
-        return Err(Unverified::MissingFile { path, node }.into());
+        return Err(
+          Unverified::MissingFile {
+            path: key.0,
+            node: key.1,
+          }
+          .into(),
+        );
       }
       admission.charge_items::<(Vec<u8>, Node)>(1)?;
-      admission.charge(to_u64(path.len()))?;
-      awaited.push((path, node));
+      admission.charge(to_u64(key.0.len()))?;
+      awaited.push(key);
     }
     Ok(awaited)
   }

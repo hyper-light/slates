@@ -39,9 +39,11 @@ pub enum Stopped {
 /// ahead of it (module docs).
 #[derive(Clone, Debug, Default)]
 pub struct Diffing {
-  /// The base's bytes read and not yet passed, from `base_at`.
+  /// The base's buffered bytes; unread bytes start at `base_pos` so advancing a line is O(1) without per-line shifts.
   base: Vec<u8>,
-  /// Where `base` begins in the base: the base line next met.
+  /// Index into `base` of the next unread byte.
+  base_pos: usize,
+  /// Where `base[base_pos..]` begins in the base: the base line next met.
   base_at: u64,
   /// The new text's line not yet ended.
   partial: Vec<u8>,
@@ -66,6 +68,7 @@ impl Diffing {
       self
         .base
         .len()
+        .saturating_sub(self.base_pos)
         .saturating_add(self.partial.len())
         .saturating_add(self.run.as_ref().map_or(0, |(_, data)| data.len())),
     )
@@ -109,6 +112,7 @@ impl Diffing {
       self.run.get_or_insert_with(|| (self.base_at, Vec::new()));
       self.base_at = end;
       self.base.clear();
+      self.base_pos = 0;
     }
     self.close(out)
   }
@@ -124,7 +128,8 @@ impl Diffing {
       let Some(len) = self.base_line(base)? else {
         return self.insert(line, out);
       };
-      let base_line = self.base.get(..len).unwrap_or_default();
+      let end = self.base_pos.saturating_add(len);
+      let base_line = self.base.get(self.base_pos..end).unwrap_or_default();
       if base_line == line {
         self.close(out)?;
         self.pass(len, false);
@@ -141,18 +146,36 @@ impl Diffing {
     }
   }
 
+  /// Compacts consumed prefix bytes in `self.base` before refilling from `base`.
+  fn compact_base(&mut self) {
+    if self.base_pos == 0 {
+      return;
+    }
+    let unread = self.base.len().saturating_sub(self.base_pos);
+    if unread == 0 {
+      self.base.clear();
+    } else {
+      self.base.copy_within(self.base_pos.., 0);
+      self.base.truncate(unread);
+    }
+    self.base_pos = 0;
+  }
+
   /// The length of the base's next line, read ahead into `base` a window at a time until its end: none past the base's
   /// end. A last line with no newline is a line.
   fn base_line(&mut self, base: &mut dyn BaseRead) -> Result<Option<usize>, Stopped> {
     loop {
-      if let Some(end) = self.base.iter().position(|byte| *byte == NEWLINE) {
+      let unread = self.base.get(self.base_pos..).unwrap_or_default();
+      if let Some(end) = unread.iter().position(|byte| *byte == NEWLINE) {
         return Ok(Some(end.saturating_add(1)));
       }
-      let read_to = self.base_at.saturating_add(to_u64(self.base.len()));
+      let unread_len = unread.len();
+      let read_to = self.base_at.saturating_add(to_u64(unread_len));
       let left = base.len().saturating_sub(read_to);
       if left == 0 {
-        return Ok((!self.base.is_empty()).then_some(self.base.len()));
+        return Ok((unread_len > 0).then_some(unread_len));
       }
+      self.compact_base();
       let n = usize::try_from(left).unwrap_or(usize::MAX).min(self.window);
       if base.read_into(read_to, n, &mut self.base).is_none() {
         return Err(Stopped::Unread { at: read_to });
@@ -165,7 +188,12 @@ impl Diffing {
     if removed {
       self.run.get_or_insert_with(|| (self.base_at, Vec::new()));
     }
-    self.base.drain(..len.min(self.base.len()));
+    let advance = len.min(self.base.len().saturating_sub(self.base_pos));
+    self.base_pos = self.base_pos.saturating_add(advance);
+    if self.base_pos >= self.base.len() {
+      self.base.clear();
+      self.base_pos = 0;
+    }
     self.base_at = self.base_at.saturating_add(to_u64(len));
   }
 

@@ -200,8 +200,9 @@ pub(super) struct Patched {
   made: bool,
   /// Its node's check.
   checking: node::Checking,
-  /// Its identity's hash.
-  identity: blake3::Hasher,
+  /// Full-text BLAKE3 hasher, populated only when the revision has a `\x01\n` metadata block;
+  /// metadata-free revisions reuse `ContentStore`'s `Writing` identity directly with zero double-hash.
+  identity: Option<blake3::Hasher>,
   /// Its framing, read so far.
   framing: Framing,
   /// Its bytes being kept.
@@ -275,7 +276,7 @@ impl Taker {
       patching: Patching::default(),
       made: false,
       checking: node::Checking::new(&revision.node, &revision.p1, &revision.p2),
-      identity: blake3::Hasher::new(),
+      identity: None,
       framing: Framing::Undecided(Vec::new()),
       writing: None,
       after,
@@ -409,7 +410,6 @@ impl Taker {
       return Ok(());
     };
     patched.checking.update(made);
-    patched.identity.update(made);
     let mut rest = made;
     loop {
       match &mut patched.framing {
@@ -424,6 +424,9 @@ impl Taker {
           let head = core::mem::take(head);
           if head == MARKER {
             admission.charge(to_u64(head.len()))?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&head);
+            patched.identity = Some(hasher);
             patched.framing = Framing::Block(head);
           } else {
             patched.framing = Framing::Bytes(Vec::new());
@@ -431,6 +434,9 @@ impl Taker {
           }
         }
         Framing::Block(block) => {
+          if let Some(hasher) = patched.identity.as_mut() {
+            hasher.update(rest);
+          }
           let searched_from = block.len().saturating_sub(1).max(MARKER.len());
           admission.charge(to_u64(rest.len()))?;
           block.extend_from_slice(rest);
@@ -455,6 +461,9 @@ impl Taker {
           return Ok(());
         }
         Framing::Bytes(_) => {
+          if let Some(hasher) = patched.identity.as_mut() {
+            hasher.update(rest);
+          }
           put_bytes((&mut patched.writing, &mut self.spares), store, rest)?;
           return Ok(());
         }
@@ -658,7 +667,11 @@ impl Taker {
       data: &[],
       sidedata: None,
     };
-    let identity = *identity.finalize().as_bytes();
+    let identity = match (identity, kept) {
+      (Some(hasher), _) => *hasher.finalize().as_bytes(),
+      (None, Some(kept)) => kept.0,
+      (None, None) => *blake3::hash(&text).as_bytes(),
+    };
     self.keep_taken(
       log,
       &revision,
@@ -680,7 +693,7 @@ type Ending = (
   Option<[u8; 32]>,
   Patching,
   node::Checking,
-  blake3::Hasher,
+  Option<blake3::Hasher>,
   Framing,
   Option<Writing>,
 );

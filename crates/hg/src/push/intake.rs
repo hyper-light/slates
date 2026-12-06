@@ -36,7 +36,7 @@
 
 use core::ops::Range;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use slates_vcs::{ContentId, ContentStore, IndexRefused, Merge, MergeStep};
 
@@ -245,6 +245,24 @@ enum Stage {
   Done,
 }
 
+/// Coarse stage identity used by the server driver to break out of serial fallback slices as soon
+/// as a log or file-group boundary is crossed and return to multi-shard batched verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageTag {
+  /// Taking changelog revisions.
+  Changelog,
+  /// Taking manifest revisions.
+  Manifests,
+  /// Taking revisions of file group `usize`.
+  File(usize),
+  /// Checking that each changeset's manifest is present.
+  ManifestsPresent,
+  /// Checking that each awaited file revision is present.
+  FilesPresent,
+  /// Intake finished.
+  Done,
+}
+
 /// The changegroup's framing as places in its bytes (`crate::framing::Framed`), so the intake borrows nothing between
 /// steps; which of its revisions a delta past the next one rests on ([`Frame::based_later`]); and which revisions are
 /// the last of their group to rest on their base ([`Frame::last_on_base`]).
@@ -403,6 +421,36 @@ impl Intake {
     }
   }
 
+  /// Whether an active LSM merge or multi-step streaming revision is currently in flight.
+  pub fn in_serial_work(&self) -> bool {
+    self.taker.merging.is_some()
+      || self.taker.pending.is_some()
+      || self.taker.patched.is_some()
+      || self.taker.manifesting.is_some()
+  }
+
+  /// Coarse stage/file-group tag for detecting log and file boundaries in [`Self::step`].
+  pub fn stage_tag(&self) -> StageTag {
+    match self.taker.stage {
+      Stage::Changelog(_) => StageTag::Changelog,
+      Stage::Manifests(_) => StageTag::Manifests,
+      Stage::Files { file, .. } => StageTag::File(file),
+      Stage::ManifestsPresent(_) => StageTag::ManifestsPresent,
+      Stage::FilesPresent => StageTag::FilesPresent,
+      Stage::Done => StageTag::Done,
+    }
+  }
+
+  /// Raises the batched base-cache bound once the server has admitted the push's known need.
+  pub fn grow_cache_bound(&mut self, bound: u64) {
+    self.taker.cache.grow_bound(bound);
+  }
+
+  /// Whether the target index held zero rows when this intake began (`S7c1`).
+  pub fn repo_empty_at_start(&self) -> bool {
+    self.taker.repo_empty_at_start
+  }
+
   /// The most its steps keep charged to the push's admission from the first to the last (main 01a20182's ruling (a) of
   /// 2026-11-22 04:23: a push's need is known at its begin, so it is admitted it up front, never the learned demand that
   /// predicts an unknown one): told from its framing before any revision is taken, by the charges the steps make
@@ -478,6 +526,18 @@ struct Taker {
   stage: Stage,
   /// The nodes the push brought in the log being taken, to tell a revision brought earlier from one held.
   brought: BTreeSet<Node>,
+  /// Whether the target index held zero rows across all logs when intake began (`S7c1`): lets
+  /// membership and parent checks skip LSM store probes for any log not seen earlier in this push.
+  repo_empty_at_start: bool,
+  /// File paths already finished by an earlier file group in this push (only populated when
+  /// `repo_empty_at_start` is true) so duplicate hostile file groups fall back to `fork.rev`.
+  prior_file_paths: BTreeSet<Vec<u8>>,
+  /// Push-local set of changelog nodes confirmed present in `fork` (`S7c2`), avoiding LSM probes
+  /// when validating `revision.link` across manifests and filelogs.
+  known_changesets: HashSet<Node>,
+  /// Push-local set of manifest nodes confirmed present in `fork`, avoiding LSM probes during
+  /// `Stage::ManifestsPresent`.
+  known_manifests: HashSet<Node>,
   /// Each new changeset and the manifest its text names.
   manifest_of: Vec<(Node, Node)>,
   /// The file revisions the new manifests' written entries name (each file's path and node) that the fork lacked when
@@ -752,6 +812,11 @@ impl BaseCache {
       bound: room,
       ..BaseCache::default()
     }
+  }
+
+  /// Raises the byte bound when the push's admission grows after `Intake::begin`.
+  fn grow_bound(&mut self, bound: u64) {
+    self.bound = self.bound.max(bound);
   }
 
   /// Pre-computed BLAKE3 identity of a cached node, if kept.
@@ -1146,7 +1211,10 @@ impl Intake {
     store: &mut ContentStore,
     room: u64,
   ) -> Result<Self, Refused> {
-    let fork = index.fork(store).map_err(Unindexed::Fork)?;
+    let mut fork = index.fork(store).map_err(Unindexed::Fork)?;
+    let repo_empty_at_start = fork.is_empty(store, Log::Changelog)
+      && fork.is_empty(store, Log::Manifest)
+      && fork.rows().iter(store).next().is_none();
     let bringing = frame.0.files.iter().fold(0_u64, |total, (_, revisions)| {
       total.saturating_add(to_u64(revisions.len()))
     });
@@ -1156,6 +1224,10 @@ impl Intake {
         fork,
         stage: Stage::Changelog(0),
         brought: BTreeSet::new(),
+        repo_empty_at_start,
+        prior_file_paths: BTreeSet::new(),
+        known_changesets: HashSet::new(),
+        known_manifests: HashSet::new(),
         manifest_of: Vec::new(),
         awaited: BTreeSet::new(),
         bringing,
@@ -1561,6 +1633,9 @@ impl Taker {
       }
     };
     let Some((revision, place)) = next else {
+      if self.repo_empty_at_start {
+        self.prior_file_paths.insert(path);
+      }
       self.enter(Stage::Files {
         file: file.saturating_add(1),
         at: 0,
@@ -1588,7 +1663,11 @@ impl Taker {
 
   /// Moves to `stage`, a new log's: what the last one brought is let go.
   fn enter(&mut self, stage: Stage) {
-    self.path = None;
+    if let Some(path) = self.path.take()
+      && self.repo_empty_at_start
+    {
+      self.prior_file_paths.insert(path);
+    }
     self.asked = None;
     self.brought.clear();
     if let Some((_, text)) = self.last.take() {
@@ -1603,11 +1682,48 @@ impl Taker {
     self.stage = stage;
   }
 
+  /// Whether `log` held zero rows in `fork` before the current log group began (`S7c1`).
+  fn log_empty_at_start(&self, log: Log<'_>) -> bool {
+    if !self.repo_empty_at_start {
+      return false;
+    }
+    match log {
+      Log::Changelog | Log::Manifest => true,
+      Log::File(path) => !self.prior_file_paths.contains(path),
+    }
+  }
+
+  /// Whether `node` exists in `log`, consulting `self.brought` first and skipping LSM store probes
+  /// when `log` started empty (`S7c1`).
+  fn log_has_node(&self, log: Log<'_>, node: &Node, store: &ContentStore) -> bool {
+    if self.brought.contains(node) {
+      return true;
+    }
+    if self.log_empty_at_start(log) {
+      return false;
+    }
+    self.fork.rev(store, log, node).is_some()
+  }
+
+  /// Whether `link` exists in `Log::Changelog`, consulting the push-local `known_changesets` set
+  /// first and skipping LSM probes when the repository started empty (`S7c1`/`S7c2`).
+  fn has_changelog_link(&self, link: &Node, store: &ContentStore) -> bool {
+    if self.known_changesets.contains(link) {
+      return true;
+    }
+    if self.repo_empty_at_start {
+      return false;
+    }
+    self.fork.rev(store, Log::Changelog, link).is_some()
+  }
+
   /// Checks whether `node` is already in this push's `brought` set (`Some(false)`) or held in the
   /// fork (`Some(true)`), returning `None` for a new revision.
   fn seen_revision(&self, log: Log<'_>, node: &Node, store: &ContentStore) -> Option<bool> {
     if self.brought.contains(node) {
       Some(false)
+    } else if self.log_empty_at_start(log) {
+      None
     } else if self.fork.rev(store, log, node).is_some() {
       Some(true)
     } else {
@@ -1668,6 +1784,11 @@ impl Taker {
     admission: &mut Admission,
   ) -> Result<(), Refused> {
     self.intaken.passed_over = self.intaken.passed_over.saturating_add(1);
+    if log == Log::Changelog {
+      self.known_changesets.insert(node);
+    } else if log == Log::Manifest {
+      self.known_manifests.insert(node);
+    }
     if held && log == Log::Changelog {
       admission.charge_items::<Node>(1)?;
       self.intaken.held_changesets.push(node);
@@ -1947,6 +2068,16 @@ impl Taker {
     read: Option<ReadAs>,
     (store, trial): (&ContentStore, &mut Admission),
   ) -> Result<ReadAs, Refused> {
+    if log != Log::Changelog && !self.has_changelog_link(&revision.link, store) {
+      return Err(
+        Unverified::UnknownLink {
+          log: log_of(log),
+          node: revision.node,
+          link: revision.link,
+        }
+        .into(),
+      );
+    }
     match read {
       // Read as it streamed ([`manifesting`]'s manifests): what noting it holds charged here, as `awaited_of` charges it.
       Some(read) => {
@@ -2034,6 +2165,9 @@ impl Taker {
     self.apply_read(read);
     self.note_logged(logged);
     self.brought.insert(revision.node);
+    if log == Log::Manifest {
+      self.known_manifests.insert(revision.node);
+    }
     self.intaken.kept = self.intaken.kept.saturating_add(1);
     self.intaken.bytes = self.intaken.bytes.saturating_add(len);
     let identity = identity
@@ -2106,7 +2240,7 @@ impl Taker {
     }
     let unknown = [revision.p1, revision.p2]
       .into_iter()
-      .find(|parent| *parent != NULL_NODE && self.fork.rev(store, log, parent).is_none());
+      .find(|parent| *parent != NULL_NODE && !self.log_has_node(log, parent, store));
     match unknown {
       Some(parent) => Err(Unverified::UnknownParent {
         log: log_of(log),
@@ -2174,11 +2308,7 @@ impl Taker {
       admission.charge_items::<(Node, Node)>(2)?;
       return Ok(ReadAs::Changeset { node, manifest });
     }
-    if self
-      .fork
-      .rev(store, Log::Changelog, &revision.link)
-      .is_none()
-    {
+    if !self.has_changelog_link(&revision.link, store) {
       return Err(
         Unverified::UnknownLink {
           log: log_of(log),
@@ -2213,6 +2343,7 @@ impl Taker {
   fn apply_read(&mut self, read: ReadAs) {
     match read {
       ReadAs::Changeset { node, manifest } => {
+        self.known_changesets.insert(node);
         self.manifest_of.push((node, manifest));
         self.intaken.changesets.push(node);
       }
@@ -2227,7 +2358,10 @@ impl Taker {
       self.stage = Stage::FilesPresent;
       return Ok(Stepped::More);
     };
-    if manifest != NULL_NODE && self.fork.rev(store, Log::Manifest, &manifest).is_none() {
+    let present = manifest == NULL_NODE
+      || self.known_manifests.contains(&manifest)
+      || (!self.repo_empty_at_start && self.fork.rev(store, Log::Manifest, &manifest).is_some());
+    if !present {
       return Err(
         Unverified::MissingManifest {
           changeset,
@@ -2280,16 +2414,24 @@ impl Taker {
     let mut awaited = Vec::new();
     for (path, node) in written {
       audit(&path)?;
-      let held = self.fork.rev(store, Log::File(&path), &node).is_some();
-      if held || self.awaited.contains(&(path.clone(), node)) {
+      let held =
+        !self.repo_empty_at_start && self.fork.rev(store, Log::File(&path), &node).is_some();
+      let key = (path, node);
+      if held || self.awaited.contains(&key) {
         continue;
       }
       if to_u64(self.awaited.len().saturating_add(awaited.len())) >= self.bringing {
-        return Err(Unverified::MissingFile { path, node }.into());
+        return Err(
+          Unverified::MissingFile {
+            path: key.0,
+            node: key.1,
+          }
+          .into(),
+        );
       }
       admission.charge_items::<(Vec<u8>, Node)>(1)?;
-      admission.charge(to_u64(path.len()))?;
-      awaited.push((path, node));
+      admission.charge(to_u64(key.0.len()))?;
+      awaited.push(key);
     }
     Ok(ReadAs::Manifest { awaited })
   }

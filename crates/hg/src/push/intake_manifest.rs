@@ -572,7 +572,7 @@ impl Taker {
         if let Some(writing) = manifesting.keeping.writing().take() {
           store.abandon_object(writing);
         }
-        if let Some(small) = manifesting.small.take() {
+        if let Some(small) = manifesting.small.as_ref() {
           if let Keeping::Diff {
             prev: Some(Base::Given { object, .. }),
             ..
@@ -581,9 +581,7 @@ impl Taker {
             given_back(store, object);
           }
           let mut writing = None;
-          let put = put_window(&mut writing, store, &small);
-          self.spares.give(small);
-          put?;
+          put_window(&mut writing, store, small)?;
           manifesting.keeping = Keeping::Whole { writing };
           manifesting.stored = Some(manifest_row::WHOLE);
           return Ok(Out::Done);
@@ -813,10 +811,11 @@ impl Taker {
   ) -> Result<(), Refused> {
     audit(entry.path)?;
     let path = entry.path.to_vec();
-    let held = self
-      .fork
-      .rev(store, Log::File(&path), &entry.node)
-      .is_some();
+    let held = !self.repo_empty_at_start
+      && self
+        .fork
+        .rev(store, Log::File(&path), &entry.node)
+        .is_some();
     let key = (path, entry.node);
     if held || self.awaited.contains(&key) || awaited.contains(&key) {
       return Ok(());
@@ -899,8 +898,20 @@ impl Taker {
     // The row holds its content again, and the put's own hold is given back with the keep's (`keep_one`); a given base's
     // and a given last manifest's are given back either way.
     let after = manifesting.after;
+    let small = manifesting.small.take();
     give_back(store, manifesting, &mut self.spares);
-    kept_taken?;
+    if let Err(refused) = kept_taken {
+      if let Some(small) = small {
+        self.spares.give(small);
+      }
+      return Err(refused);
+    }
+    if let Some(small) = small {
+      if let Some((_, old)) = self.last.replace((node, small)) {
+        self.spares.give(old);
+      }
+      self.last_later = false;
+    }
     // Counted once kept, so a keep refused past its admission and taken again counts it once.
     if stored == manifest_row::WHOLE {
       self.intaken.manifests_kept_whole_bytes =

@@ -745,6 +745,19 @@ impl HeldSegment {
       landed,
     );
   }
+
+  /// Forgets this segment's sequence from the node store when a pipelined landing finished after
+  /// its owning push task was cancelled (`hg_push`'s `InFlightSegment` cancellation cleanup).
+  pub(crate) async fn forget(&self) {
+    let forgot = self
+      .disk
+      .forget(self.header.repository, self.header.sequence)
+      .await;
+    let _ = crate::state::with_state(|state| match forgot {
+      Ok(dropped) => state.count(RUN_ROWS_FORGOTTEN, dropped),
+      Err(_) => state.count(RUN_ROWS_UNFORGOTTEN, 1),
+    });
+  }
 }
 
 /// Gives back a push segment's held `sections` (A-767 C1): where it `landed`, each is let go a slice a turn and its

@@ -882,7 +882,7 @@ fn batched_intake_matches_serial_intake_byte_for_byte() {
       part.payload.as_slice(),
       &batch_store,
       &batch_room,
-      (1 << 20, 64),
+      (1 << 20, 64, 4),
     ) {
       batches += 1;
       batched_items += work.len();
@@ -3725,4 +3725,324 @@ fn stepped_answering(
     }
   };
   (taken, steps, asked)
+}
+
+/// Runs `taking` to completion over `payload` using `prepare_batch` + `verify_batch_item` +
+/// `apply_batch`, falling back to serial `step` when `prepare_batch` yields none.
+fn finish_batched(
+  taking: &mut Intake,
+  payload: &[u8],
+  store: &mut ContentStore,
+  batch_room: &mut Admission,
+  caps: (u64, usize, usize),
+) -> Result<(usize, usize), Refused> {
+  let mut batches = 0_usize;
+  let mut items = 0_usize;
+  loop {
+    if let Some(work) = taking.prepare_batch(payload, store, batch_room, caps) {
+      batches += 1;
+      items += work.len();
+      let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+      taking.apply_batch(store, batch_room, done)?;
+      continue;
+    }
+    match taking.step(payload, store, batch_room)? {
+      Stepped::More => {}
+      Stepped::Done => return Ok((batches, items)),
+      Stepped::Wanted(_) | Stepped::Store => return Ok((batches, items)),
+    }
+  }
+}
+
+/// Runs `Intake` on `payload` using `prepare_batch` + `verify_batch_item` + `apply_batch`, falling
+/// back to serial `step` when `prepare_batch` yields none; returns `Ok(Some(...))` on completion.
+fn run_batched(
+  version: crate::changegroup::Version,
+  payload: &[u8],
+  index: &mut HgIndex,
+  store: &mut ContentStore,
+  caps: (u64, usize, usize),
+) -> Result<Option<(HgIndex, Intaken, usize, usize)>, Refused> {
+  let mut batch_room = room();
+  let mut taking = Intake::begin((version, payload), index, store, &mut batch_room)?;
+  let (batches, items) = finish_batched(&mut taking, payload, store, &mut batch_room, caps)?;
+  Ok(
+    taking
+      .finish()
+      .ok()
+      .map(|(fork, intaken)| (fork, intaken, batches, items)),
+  )
+}
+
+/// S7c1 behavioral test: `repo_empty_at_start()` is true on an empty index and false after a push
+/// lands, and a hostile changegroup repeating the same file path in two file groups on an empty
+/// repo still deduplicates identically on both serial and batched paths without storing duplicates.
+#[test]
+fn repo_empty_at_start_flag_and_duplicate_hostile_file_groups_on_empty_repo() {
+  let part = stock();
+  let mut index = HgIndex::new();
+  let mut st = store();
+  let mut r = room();
+  let first = Intake::begin(
+    (part.version, part.payload.as_slice()),
+    &mut index,
+    &mut st,
+    &mut r,
+  )
+  .unwrap();
+  assert!(first.repo_empty_at_start());
+  drop(first);
+
+  let (mut landed_fork, _, _) = intake(&part, &mut index, &mut st, &mut room()).unwrap();
+  let mut r2 = room();
+  let second = Intake::begin(
+    (part.version, part.payload.as_slice()),
+    &mut landed_fork,
+    &mut st,
+    &mut r2,
+  )
+  .unwrap();
+  assert!(!second.repo_empty_at_start());
+  drop(second);
+  landed_fork.release(&mut st).unwrap();
+
+  // Hostile duplicate file group: clone the first file group and append it again.
+  let mut decoded =
+    crate::changegroup::Changegroup::decode(&part.payload, part.version, &mut room()).unwrap();
+  assert!(!decoded.files.is_empty());
+  let duplicate = decoded.files[0].clone();
+  decoded.files.push(duplicate);
+  let mut dup_payload = Vec::new();
+  decoded.encode(&mut dup_payload).unwrap();
+  let dup_part = ChangegroupPart {
+    payload: dup_payload,
+    ..part.clone()
+  };
+
+  let mut serial_index = HgIndex::new();
+  let mut serial_store = store();
+  let (serial_fork, serial_intaken, _) =
+    intake(&dup_part, &mut serial_index, &mut serial_store, &mut room()).unwrap();
+
+  let mut batch_index = HgIndex::new();
+  let mut batch_store = store();
+  let (batch_fork, batch_intaken, batches, items) = run_batched(
+    dup_part.version,
+    &dup_part.payload,
+    &mut batch_index,
+    &mut batch_store,
+    (1 << 20, 64, 4),
+  )
+  .unwrap()
+  .unwrap();
+
+  assert!(batches > 0 && items > 0);
+  assert_eq!(batch_intaken.changesets, serial_intaken.changesets);
+  assert_eq!(batch_intaken.kept, serial_intaken.kept);
+  assert_eq!(batch_intaken.texts, serial_intaken.texts);
+  serial_fork.release(&mut serial_store).unwrap();
+  batch_fork.release(&mut batch_store).unwrap();
+}
+
+/// S7c2 behavioral test: push-local changelog link validation rejects an unknown link node on both
+/// empty and non-empty repositories across both serial and batched intake.
+#[test]
+fn push_local_link_map_rejects_unknown_link_on_empty_and_non_empty_repos() {
+  let part = stock();
+  let mut decoded =
+    crate::changegroup::Changegroup::decode(&part.payload, part.version, &mut room()).unwrap();
+  decoded.revisions[decoded.manifests.start].link = [0x77; 20];
+  let mut bad_payload = Vec::new();
+  decoded.encode(&mut bad_payload).unwrap();
+  let bad_part = ChangegroupPart {
+    payload: bad_payload,
+    ..part.clone()
+  };
+
+  // Empty repo: serial and batched both refuse UnknownLink.
+  let mut empty_serial_idx = HgIndex::new();
+  let mut empty_serial_st = store();
+  assert!(matches!(
+    intake(
+      &bad_part,
+      &mut empty_serial_idx,
+      &mut empty_serial_st,
+      &mut room()
+    ),
+    Err(Refused::Unverified(Unverified::UnknownLink { .. }))
+  ));
+
+  let mut empty_batch_idx = HgIndex::new();
+  let mut empty_batch_st = store();
+  assert!(matches!(
+    run_batched(
+      bad_part.version,
+      &bad_part.payload,
+      &mut empty_batch_idx,
+      &mut empty_batch_st,
+      (1 << 20, 64, 4),
+    ),
+    Err(Refused::Unverified(Unverified::UnknownLink { .. }))
+  ));
+
+  // Non-empty repo: seed with stock first, then push a second bundle with a corrupt link.
+  let mut seeded_idx = HgIndex::new();
+  let mut seeded_st = store();
+  let (mut seeded_fork, _, _) =
+    intake(&part, &mut seeded_idx, &mut seeded_st, &mut room()).unwrap();
+  let (second_payload, _) = file_push(&[(b"extra", None)], ([0; 20], [0; 20], &[]));
+  let mut second_cg = crate::changegroup::Changegroup::decode(
+    &second_payload,
+    crate::changegroup::Version::V03,
+    &mut room(),
+  )
+  .unwrap();
+  let file_rev_idx = second_cg.files[0].revisions.start;
+  second_cg.revisions[file_rev_idx].link = [0x66; 20];
+  let mut bad_second = Vec::new();
+  second_cg.encode(&mut bad_second).unwrap();
+
+  assert!(matches!(
+    run_batched(
+      crate::changegroup::Version::V03,
+      &bad_second,
+      &mut seeded_fork,
+      &mut seeded_st,
+      (1 << 20, 64, 4),
+    ),
+    Err(Refused::Unverified(Unverified::UnknownLink { .. }))
+  ));
+  seeded_fork.release(&mut seeded_st).unwrap();
+}
+
+/// Parallel scatter parity for large multi-window files (`> WINDOW`) and multi-revision file groups
+/// split across shards from `at == 0`: batched intake must execute non-vacuous batches and produce
+/// byte-identical `Intaken`, `KeptText`, and reconstructed file/manifest texts as serial intake.
+#[test]
+fn batched_intake_handles_multi_window_files_and_splits_large_multi_rev_file_groups() {
+  let base_len = WINDOW * 2 + 137;
+  let mut texts: Vec<Vec<u8>> = Vec::with_capacity(6);
+  for rev in 0..6_usize {
+    let mut buf = vec![b'a' + u8::try_from(rev).unwrap(); base_len];
+    let mark = format!("rev-{rev:04}\n");
+    buf[rev * 128..rev * 128 + mark.len()].copy_from_slice(mark.as_bytes());
+    texts.push(buf);
+  }
+  let specs: Vec<(&[u8], Option<usize>)> = texts
+    .iter()
+    .enumerate()
+    .map(|(idx, bytes)| (bytes.as_slice(), idx.checked_sub(1)))
+    .collect();
+  let (payload, _) = file_push(&specs, ([0; 20], [0; 20], &[]));
+  let part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: payload.clone(),
+    ..stock()
+  };
+
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (serial_fork, serial_intaken, _) =
+    intake(&part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+
+  let mut batch_idx = HgIndex::new();
+  let mut batch_st = store();
+  let (batch_fork, batch_intaken, batches, items) = run_batched(
+    crate::changegroup::Version::V03,
+    &payload,
+    &mut batch_idx,
+    &mut batch_st,
+    (1 << 20, 64, 4),
+  )
+  .unwrap()
+  .unwrap();
+
+  assert!(
+    batches >= 3 && items >= 12,
+    "expected batched changelog, manifest, and multi-window file revs: batches={batches} items={items}"
+  );
+  assert_eq!(batch_intaken.changesets, serial_intaken.changesets);
+  assert_eq!(batch_intaken.kept, serial_intaken.kept);
+  assert_eq!(batch_intaken.bytes, serial_intaken.bytes);
+  assert_eq!(batch_intaken.texts, serial_intaken.texts);
+  for rev in 0..serial_fork.len(&serial_st, Log::File(b"f")) {
+    assert_eq!(
+      batch_fork.revision_text(&batch_st, Log::File(b"f"), rev),
+      serial_fork.revision_text(&serial_st, Log::File(b"f"), rev),
+      "file rev {rev} text mismatch"
+    );
+  }
+  serial_fork.release(&mut serial_st).unwrap();
+  batch_fork.release(&mut batch_st).unwrap();
+}
+
+/// Regression test for the `self.last` destruction bug: taking a manifest through the serial
+/// `manifest_stage` path must preserve `self.last` so subsequent manifests immediately resume
+/// multi-shard `prepare_batch` instead of falling back permanently to serial intake.
+#[test]
+fn serial_manifest_finish_preserves_last_so_subsequent_manifests_batch() {
+  let specs: Vec<(&[u8], Option<usize>)> = vec![
+    (b"line 0\n", None),
+    (b"line 0\nline 1\n", Some(0)),
+    (b"line 0\nline 1\nline 2\n", Some(1)),
+    (b"line 0\nline 1\nline 2\nline 3\n", Some(2)),
+    (b"line 0\nline 1\nline 2\nline 3\nline 4\n", Some(3)),
+  ];
+  let (payload, _) = file_push(&specs, ([0; 20], [0; 20], &[]));
+  let part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: payload.clone(),
+    ..stock()
+  };
+
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (serial_fork, serial_intaken, _) =
+    intake(&part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+
+  let mut idx = HgIndex::new();
+  let mut st = store();
+  let mut r = room();
+  let mut taking = Intake::begin(
+    (crate::changegroup::Version::V03, payload.as_slice()),
+    &mut idx,
+    &mut st,
+    &mut r,
+  )
+  .unwrap();
+
+  // Step serially through all changelogs and the first manifest revision.
+  while taking.stage_tag() != super::StageTag::Manifests {
+    assert_eq!(
+      taking.step(&payload, &mut st, &mut r).unwrap(),
+      Stepped::More
+    );
+  }
+  let mut manifest_steps = 0_usize;
+  while taking.in_serial_work() || manifest_steps == 0 {
+    assert_eq!(
+      taking.step(&payload, &mut st, &mut r).unwrap(),
+      Stepped::More
+    );
+    manifest_steps += 1;
+  }
+
+  // Immediately after serial manifest rev 0 finishes, `prepare_batch` MUST take the remaining 4 manifests.
+  let work = taking
+    .prepare_batch(&payload, &st, &r, (1 << 20, 64, 4))
+    .expect("remaining manifests must batch immediately after serial manifest_finish");
+  assert!(
+    work.len() >= 4,
+    "expected remaining 4 manifests in batch, got {}",
+    work.len()
+  );
+  let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+  taking.apply_batch(&mut st, &mut r, done).unwrap();
+  finish_batched(&mut taking, &payload, &mut st, &mut r, (1 << 20, 64, 4)).unwrap();
+  let (batch_fork, batch_intaken) = taking.finish().ok().unwrap();
+  assert_eq!(batch_intaken.changesets, serial_intaken.changesets);
+  assert_eq!(batch_intaken.kept, serial_intaken.kept);
+  assert_eq!(batch_intaken.texts, serial_intaken.texts);
+  serial_fork.release(&mut serial_st).unwrap();
+  batch_fork.release(&mut st).unwrap();
 }

@@ -17,7 +17,7 @@ use core::cmp::Ordering;
 use core::slice::Split;
 
 use crate::Node;
-use crate::node::{from_hex, write_hex};
+use crate::node::{from_hex_lower, write_hex};
 use crate::out::{Measure, Out};
 use crate::read::to_u64;
 
@@ -53,9 +53,11 @@ impl Flag {
 
   /// The flag a byte names.
   fn from_byte(byte: u8) -> Option<Self> {
-    [Self::Executable, Self::Link]
-      .into_iter()
-      .find(|flag| flag.byte() == Some(byte))
+    match byte {
+      b'x' => Some(Self::Executable),
+      b'l' => Some(Self::Link),
+      _ => None,
+    }
   }
 }
 
@@ -293,32 +295,49 @@ impl Checking {
     let mut rest = piece;
     while let Some(end) = rest.iter().position(is_newline) {
       let (line, after) = rest.split_at(end);
-      self.partial.extend_from_slice(line);
-      let start = self
-        .fed
-        .saturating_sub(to_u64(self.partial.len().saturating_sub(line.len())));
       let consumed = to_u64(end).saturating_add(1);
-      let range = start..self.fed.saturating_add(consumed);
-      let index = self.line;
-      let entry = parse(&self.partial).ok_or(Refusal::Line { line: index })?;
-      if self
-        .previous
-        .as_deref()
-        .is_some_and(|before| before >= entry.path)
-      {
-        return Err(Refusal::Order { line: index });
+      if self.partial.is_empty() {
+        let range = self.fed..self.fed.saturating_add(consumed);
+        self.check_line(line, range, each)?;
+      } else {
+        let start = self.fed.saturating_sub(to_u64(self.partial.len()));
+        self.partial.extend_from_slice(line);
+        let range = start..self.fed.saturating_add(consumed);
+        let whole = core::mem::take(&mut self.partial);
+        let checked = self.check_line(&whole, range, each);
+        self.partial = whole;
+        self.partial.clear();
+        checked?;
       }
-      each(range, entry)?;
-      let previous = self.previous.get_or_insert_with(Vec::new);
-      previous.clear();
-      previous.extend_from_slice(entry.path);
-      self.partial.clear();
-      self.line = index.saturating_add(1);
       self.fed = self.fed.saturating_add(consumed);
       rest = after.get(1..).unwrap_or_default();
     }
     self.partial.extend_from_slice(rest);
     self.fed = self.fed.saturating_add(to_u64(rest.len()));
+    Ok(())
+  }
+
+  /// Parses, order-checks, and yields one complete manifest `line` at `range`.
+  fn check_line(
+    &mut self,
+    line: &[u8],
+    range: core::ops::Range<u64>,
+    each: &mut EachLine<'_>,
+  ) -> Result<(), Refusal> {
+    let index = self.line;
+    let entry = parse(line).ok_or(Refusal::Line { line: index })?;
+    if self
+      .previous
+      .as_deref()
+      .is_some_and(|before| before >= entry.path)
+    {
+      return Err(Refusal::Order { line: index });
+    }
+    each(range, entry)?;
+    let previous = self.previous.get_or_insert_with(Vec::new);
+    previous.clear();
+    previous.extend_from_slice(entry.path);
+    self.line = index.saturating_add(1);
     Ok(())
   }
 
@@ -374,10 +393,7 @@ pub(crate) fn parse(line: &[u8]) -> Option<Entry<'_>> {
     [byte] => Flag::from_byte(*byte)?,
     _ => return None,
   };
-  if hex.iter().any(u8::is_ascii_uppercase) {
-    return None;
-  }
-  let node = from_hex(hex)?;
+  let node = from_hex_lower(hex)?;
   Some(Entry { path, node, flag })
 }
 
