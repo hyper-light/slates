@@ -179,22 +179,40 @@ pub(super) fn answer<P: PackSource>(
     include_tag: asked.flags.include_tag,
     thin: asked.flags.thin,
   };
+  let shallow_snapshot = super::is_shallow_snapshot(&request);
   let answer = if turns {
     match negotiation::begin(graph, &request, admission)
       .map_err(|refusal| refused(Refusal::Negotiation(refusal)))?
     {
-      negotiation::Begun::Answered(outcome) => {
-        written(served, &asked, *outcome, packs, sparse, admission)
-      }
-      negotiation::Begun::Selecting(negotiating) => {
-        choosing(served, &asked, *negotiating, sparse, admission)
-      }
+      negotiation::Begun::Answered(outcome) => written(
+        served,
+        (&asked, shallow_snapshot),
+        *outcome,
+        packs,
+        sparse,
+        admission,
+      ),
+      negotiation::Begun::Selecting(negotiating) => choosing(
+        served,
+        (&asked, shallow_snapshot),
+        *negotiating,
+        sparse,
+        admission,
+      ),
     }
     .map_err(refused)?
   } else {
     let outcome = negotiation::negotiate(graph, &request, admission)
       .map_err(|refusal| refused(Refusal::Negotiation(refusal)))?;
-    written(served, &asked, outcome, packs, sparse, admission).map_err(refused)?
+    written(
+      served,
+      (&asked, shallow_snapshot),
+      outcome,
+      packs,
+      sparse,
+      admission,
+    )
+    .map_err(refused)?
   };
   drop(asked);
   admission.release(lists);
@@ -312,7 +330,7 @@ enum Header {
 /// what `pack-objects` wrote before it, and never for a pack that never begins.
 fn written<P: PackSource>(
   served: &Served<'_>,
-  asked: &Asked<'_>,
+  (asked, shallow_snapshot): (&Asked<'_>, bool),
   outcome: Outcome<u64, u64>,
   packs: &mut P,
   sparse: sparse::Read,
@@ -355,6 +373,7 @@ fn written<P: PackSource>(
         filter: asked.filter.as_ref(),
         thin: asked.flags.thin,
         ofs_delta: asked.flags.ofs_delta,
+        shallow_snapshot,
       };
       let source = packs
         .begin(served, &plan, admission)
@@ -388,7 +407,7 @@ fn written<P: PackSource>(
 /// they are decided ([`Before`]); the last step begins the pack.
 fn choosing<K>(
   served: &Served<'_>,
-  asked: &Asked<'_>,
+  (asked, shallow_snapshot): (&Asked<'_>, bool),
   negotiating: negotiation::Negotiating<u64, u64>,
   sparse: sparse::Read,
   admission: &mut Admission,
@@ -397,8 +416,11 @@ fn choosing<K>(
   Ok(Answer::choosing(super::answer::Choosing::new(
     negotiating,
     asked.filter.clone(),
-    asked.flags.thin,
-    asked.flags.ofs_delta,
+    super::answer::PackOptions {
+      thin: asked.flags.thin,
+      ofs_delta: asked.flags.ofs_delta,
+      shallow_snapshot,
+    },
     before,
   )))
 }

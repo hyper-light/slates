@@ -208,6 +208,17 @@ pub struct Answer<K> {
   already: usize,
 }
 
+/// Pack encoding options carried from a negotiated request to [`PackPlan`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PackOptions {
+  /// `thin-pack`.
+  pub(super) thin: bool,
+  /// `ofs-delta`.
+  pub(super) ofs_delta: bool,
+  /// Fresh single-tip `depth=1` shallow snapshot (`PackPlan::shallow_snapshot`).
+  pub(super) shallow_snapshot: bool,
+}
+
 /// A fetch still being negotiated (A-745, §4.17.1 "A fetch's answer" rule 3): the negotiation (`ready`'s search, the
 /// cut, the choice of the pack's objects), stepped within the owner's quantum by [`Answer::write_within`]; what the
 /// sections before the pack are written from until they are decided; and what the pack's source begins with once the
@@ -219,10 +230,8 @@ pub(super) struct Choosing {
   before: Option<Opening>,
   /// The request's filter.
   filter: Option<Filter>,
-  /// `thin-pack`.
-  thin: bool,
-  /// `ofs-delta`.
-  ofs_delta: bool,
+  /// Pack encoding options (`thin-pack`, `ofs-delta`, `shallow_snapshot`).
+  options: PackOptions,
   /// How the pack's data will be framed, once the sections before it are written.
   framing: Option<Framing>,
   /// How many bytes of the response come before the pack.
@@ -239,16 +248,14 @@ impl Choosing {
   pub(super) fn new(
     negotiating: Negotiating<u64, u64>,
     filter: Option<Filter>,
-    thin: bool,
-    ofs_delta: bool,
+    options: PackOptions,
     before: Before,
   ) -> Choosing {
     Choosing {
       negotiating,
       before: Some(Opening::V2(before)),
       filter,
-      thin,
-      ofs_delta,
+      options,
       framing: None,
       at: 0,
       packet: 0,
@@ -263,16 +270,14 @@ impl Choosing {
   pub(super) fn v0(
     negotiating: Negotiating<u64, u64>,
     filter: Option<Filter>,
-    thin: bool,
-    ofs_delta: bool,
+    options: PackOptions,
     opening: super::v0::Opening,
   ) -> Choosing {
     Choosing {
       negotiating,
       before: Some(Opening::V0(Box::new(opening))),
       filter,
-      thin,
-      ofs_delta,
+      options,
       framing: None,
       at: 0,
       packet: 0,
@@ -599,8 +604,9 @@ impl<K> Answer<K> {
       objects: &pack.objects,
       held: (!pack.held.is_empty()).then_some(&pack.held),
       filter: choosing.filter.as_ref(),
-      thin: choosing.thin,
-      ofs_delta: choosing.ofs_delta,
+      thin: choosing.options.thin,
+      ofs_delta: choosing.options.ofs_delta,
+      shallow_snapshot: choosing.options.shallow_snapshot,
     };
     match packs.begin(served, &plan, admission) {
       Ok(source) => {

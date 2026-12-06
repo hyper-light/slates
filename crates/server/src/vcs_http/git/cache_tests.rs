@@ -1442,3 +1442,289 @@ fn ssh_receive_pack_synchronously_invalidates_edge_cache_before_reply_flushes() 
   }
   daemon.stop();
 }
+
+#[derive(Clone)]
+struct CountingStores {
+  inner: ShardStores,
+  encoded: std::sync::mpsc::Sender<()>,
+}
+
+impl StoreLender for CountingStores {
+  type Packs = <ShardStores as StoreLender>::Packs;
+  type Hold = <ShardStores as StoreLender>::Hold;
+
+  fn holds(&self, id: RepositoryId) -> bool {
+    self.inner.holds(id)
+  }
+
+  fn room(&mut self, repository: RepositoryId) -> Option<u64> {
+    self.inner.room(repository)
+  }
+
+  fn charge_request(
+    &mut self,
+    bytes: u64,
+  ) -> Result<(), crate::vcs_http::git::upload::RequestChargeRefused> {
+    self.inner.charge_request(bytes)
+  }
+
+  fn release_request(&mut self, bytes: u64) {
+    self.inner.release_request(bytes);
+  }
+
+  fn lend<R>(
+    &mut self,
+    asked: (RepositoryId, &Principal),
+    step: impl FnOnce(&upload::Served<'_>, &mut Self::Packs) -> R,
+  ) -> Option<R> {
+    self.inner.lend(asked, step)
+  }
+
+  fn lend_objects<R>(
+    &mut self,
+    id: RepositoryId,
+    step: impl FnOnce(&upload::Served<'_>, &mut Self::Packs) -> R,
+  ) -> Option<R> {
+    self.inner.lend_objects(id, step)
+  }
+
+  fn hold(&mut self, id: RepositoryId, reader: &Principal) -> Option<Self::Hold> {
+    self.inner.hold(id, reader)
+  }
+
+  fn lend_held<R>(
+    &mut self,
+    hold: &Self::Hold,
+    step: impl FnOnce(&upload::Served<'_>, &mut Self::Packs) -> R,
+  ) -> Option<R> {
+    self.inner.lend_held(hold, step)
+  }
+
+  fn lend_held_objects<R>(
+    &mut self,
+    hold: &Self::Hold,
+    step: impl FnOnce(&upload::Served<'_>, &mut Self::Packs) -> R,
+  ) -> Option<R> {
+    self.inner.lend_held_objects(hold, step)
+  }
+
+  fn pack_reads(
+    pack: &<Self::Packs as upload::PackSource>::Pack,
+  ) -> crate::vcs_http::git::upload::PackReads {
+    <ShardStores as StoreLender>::pack_reads(pack)
+  }
+
+  fn pack_waiting(pack: &<Self::Packs as upload::PackSource>::Pack) -> bool {
+    <ShardStores as StoreLender>::pack_waiting(pack)
+  }
+
+  async fn read_ahead(
+    &mut self,
+    reads: crate::vcs_http::git::upload::PackReads,
+    resident: &mut crate::vcs_http::git::upload::Resident,
+  ) {
+    self.inner.read_ahead(reads, resident).await;
+  }
+
+  fn let_go_behind(
+    &mut self,
+    resident: &mut crate::vcs_http::git::upload::Resident,
+    next: Option<slates_git::store::packed::Waited>,
+  ) {
+    self.inner.let_go_behind(resident, next);
+  }
+
+  fn let_go_finished(
+    &mut self,
+    id: RepositoryId,
+    resident: &mut crate::vcs_http::git::upload::Resident,
+    generation_held: bool,
+  ) {
+    self.inner.let_go_finished(id, resident, generation_held);
+  }
+
+  async fn bring_back(
+    &mut self,
+    waited: slates_git::store::packed::Waited,
+  ) -> Option<crate::vcs_store::read_through::Reading> {
+    self.inner.bring_back(waited).await
+  }
+
+  async fn encode(&mut self, id: RepositoryId) {
+    let _ = self.encoded.send(());
+    self.inner.encode(id).await;
+  }
+}
+
+fn fetch_deepen_relative_body(want: ObjectId, shallow: ObjectId, depth: u32) -> Vec<u8> {
+  let mut req = Vec::new();
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut req).expect("cmd");
+  pktline::write(Packet::Data(b"object-format=sha1\n"), &mut req).expect("fmt");
+  pktline::write(Packet::Delim, &mut req).expect("delim");
+  pktline::write(Packet::Data(b"ofs-delta\n"), &mut req).expect("ofs");
+  pktline::write(Packet::Data(format!("want {want}\n").as_bytes()), &mut req).expect("want");
+  pktline::write(
+    Packet::Data(format!("shallow {shallow}\n").as_bytes()),
+    &mut req,
+  )
+  .expect("shallow");
+  pktline::write(Packet::Data(b"deepen-relative\n"), &mut req).expect("rel");
+  pktline::write(
+    Packet::Data(format!("deepen {depth}\n").as_bytes()),
+    &mut req,
+  )
+  .expect("deepen");
+  pktline::write(Packet::Data(b"done\n"), &mut req).expect("done");
+  pktline::write(Packet::Flush, &mut req).expect("flush");
+  req
+}
+
+async fn run_counting_http_fetch(
+  record: &slates_db::catalog::RepositoryRecord,
+  lender: CountingStores,
+  body: &[u8],
+) -> Vec<u8> {
+  use crate::vcs_http::git::{GitServices, Start, UploadServices};
+  use crate::vcs_http::{ClientGone, Exchange};
+
+  let mut services = UploadServices::new(lender, ORACLE_ROOM, crate::config::GIT_KEEPALIVE_NS);
+  let principal = owner_principal();
+  let mut exchange = services
+    .start(&Start {
+      repository: record,
+      principal: &principal,
+      service: slates_git::http::Service::UploadPack,
+      version: slates_git::http::Version::V2,
+      advertise: false,
+    })
+    .expect("start upload exchange");
+  exchange.body(body).await.expect("feed fetch body");
+  exchange
+    .body_end(ClientGone::never())
+    .await
+    .expect("end fetch body");
+  let mut wire = Vec::new();
+  loop {
+    let more = exchange
+      .reply(&mut wire, ClientGone::never())
+      .await
+      .expect("reply turn");
+    if !more {
+      return wire;
+    }
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// Fresh single-tip `depth=1` HTTP and SSH fetches must skip full-history `derive_for_read` +
+/// `encode_for_fetch` (`StoreLender::encode`), while subsequent `--deepen` and full clones still
+/// invoke `encode` and return exact object sets.
+#[test]
+fn fresh_depth_one_fetch_skips_encode_while_deepen_and_full_clone_encode() {
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+
+  let (b1_id, b1) = git_object(Kind::Blob, b"history-v1\n");
+  let (t1_id, t1) = git_object(Kind::Tree, &tree_body(&[("h.txt", b1_id)]));
+  let (c1_id, c1) = git_object(Kind::Commit, &commit_body(t1_id, None, 1_700_070_000, "c1"));
+  let (b2_id, b2) = git_object(Kind::Blob, b"history-v2\n");
+  let (t2_id, t2) = git_object(Kind::Tree, &tree_body(&[("h.txt", b2_id)]));
+  let (c2_id, c2) = git_object(
+    Kind::Commit,
+    &commit_body(t2_id, Some(c1_id), 1_700_070_001, "c2"),
+  );
+  let c2_hex = c2_id.to_string();
+  let push = build_push_request(
+    &[(ZERO_SHA1, &c2_hex, "refs/heads/main")],
+    &[
+      (Kind::Blob, &b1),
+      (Kind::Tree, &t1),
+      (Kind::Commit, &c1),
+      (Kind::Blob, &b2),
+      (Kind::Tree, &t2),
+      (Kind::Commit, &c2),
+    ],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push).0, 200);
+
+  let req_d1 = fetch_body(&[c2_id], Some(1), false);
+  let req_deepen = fetch_deepen_relative_body(c2_id, c2_id, 1);
+  let req_full = fetch_body(&[c2_id], None, false);
+
+  let (tx_res, rx_res) = std::sync::mpsc::channel();
+  let shard = daemon.shards()[REPO_PARTITION];
+  let repo_owned = repo.clone();
+  let req = slates_rt::task::SpawnRequest::new(
+    Box::pin(async move {
+      let task = slates_rt::futures::spawn(async move {
+        let record = ShardRepositories.find(&repo_owned).expect("repo record");
+        let (tx_enc, rx_enc) = std::sync::mpsc::channel();
+        let lender = CountingStores {
+          inner: ShardStores,
+          encoded: tx_enc,
+        };
+        let wire_d1 = run_counting_http_fetch(&record, lender.clone(), &req_d1).await;
+        let enc_after_d1 = rx_enc.try_iter().count();
+        let wire_deepen = run_counting_http_fetch(&record, lender.clone(), &req_deepen).await;
+        let enc_after_deepen = rx_enc.try_iter().count();
+        let wire_full = run_counting_http_fetch(&record, lender, &req_full).await;
+        let enc_after_full = rx_enc.try_iter().count();
+        let _ = tx_res.send((
+          enc_after_d1,
+          enc_after_deepen,
+          enc_after_full,
+          wire_d1,
+          wire_deepen,
+          wire_full,
+        ));
+      })
+      .expect("spawn local counting fetch task");
+      let _ = slates_rt::futures::detach(task);
+    }),
+    None,
+  );
+  slates_rt::registry::send_control(shard.0, slates_rt::control::Control::Spawn(Box::new(req)))
+    .expect("spawn on owner shard");
+  let (enc_d1, enc_deepen, enc_full, wire_d1, wire_deepen, wire_full) = rx_res
+    .recv_timeout(SOCKET_TIMEOUT)
+    .expect("counting fetches completed");
+  daemon.stop();
+
+  assert_eq!(
+    enc_d1, 0,
+    "fresh single-tip depth=1 fetch must NOT invoke derive_for_read/encode_for_fetch"
+  );
+  assert_eq!(
+    enc_deepen, 1,
+    "deepening fetch must still invoke encode_for_fetch"
+  );
+  assert_eq!(
+    enc_full, 1,
+    "full clone fetch must still invoke encode_for_fetch"
+  );
+  let d1_ids: std::collections::BTreeSet<ObjectId> =
+    unpack_objects(&extract_pack_from_v2_fetch(&wire_d1))
+      .into_keys()
+      .collect();
+  assert_eq!(
+    d1_ids,
+    [c2_id, t2_id, b2_id].into_iter().collect(),
+    "depth=1 pack must contain strictly the tip commit, tree, and blob"
+  );
+  let deepen_pack = extract_pack_from_v2_fetch(&wire_deepen);
+  assert!(!deepen_pack.is_empty());
+  let full_ids: std::collections::BTreeSet<ObjectId> =
+    unpack_objects(&extract_pack_from_v2_fetch(&wire_full))
+      .into_keys()
+      .collect();
+  assert_eq!(
+    full_ids,
+    [c1_id, t1_id, b1_id, c2_id, t2_id, b2_id]
+      .into_iter()
+      .collect(),
+    "full clone pack must contain all 6 objects"
+  );
+}

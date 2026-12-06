@@ -371,6 +371,7 @@ fn a_pack_through_the_source_is_read_from_the_kept_parts() {
     filter: None,
     thin: false,
     ofs_delta: true,
+    shallow_snapshot: false,
   };
   let served = serving(&fixture, &REFS, MAIN_REF);
   let mut clock = Ticks(0);
@@ -416,6 +417,7 @@ fn a_plan_past_its_admission_is_refused() {
     filter: None,
     thin: true,
     ofs_delta: true,
+    shallow_snapshot: false,
   };
   let served = serving(&fixture, &REFS, MAIN_REF);
   let mut clock = Ticks(0);
@@ -446,6 +448,7 @@ fn a745_a_plans_objects_are_charged_as_runs_never_an_object_at_a_time() {
       filter: None,
       thin: true,
       ofs_delta: true,
+      shallow_snapshot: false,
     };
     let served = serving(&fixture, &REFS, MAIN_REF);
     let mut clock = Ticks(0);
@@ -493,6 +496,7 @@ fn a745_a_deepenings_scattered_objects_are_planned_within_a_slices_room() {
     filter: None,
     thin: true,
     ofs_delta: true,
+    shallow_snapshot: false,
   };
   let served = serving(&fixture, &REFS, MAIN_REF);
   let mut clock = Ticks(0);
@@ -509,4 +513,223 @@ fn a745_a_deepenings_scattered_objects_are_planned_within_a_slices_room() {
     "charged {}",
     ROOM - admission.left()
   );
+}
+
+fn make_object(kind: crate::object_name::Kind, content: Vec<u8>) -> Object {
+  let id = crate::object_name::name_of(ObjectFormat::Sha1, kind, &content).unwrap();
+  Object {
+    offset: 0,
+    stored: u64::try_from(content.len()).unwrap(),
+    kind,
+    id,
+    content,
+    chain: None,
+  }
+}
+
+fn make_tree(entries: &[(&str, ObjectId)]) -> Object {
+  let mut content = Vec::new();
+  for (name, id) in entries {
+    content.extend_from_slice(format!("100644 {name}\0").as_bytes());
+    content.extend_from_slice(id.as_bytes());
+  }
+  make_object(crate::object_name::Kind::Tree, content)
+}
+
+fn make_commit(tree: ObjectId, parent: Option<ObjectId>, msg: &str) -> Object {
+  let mut content = format!("tree {tree}\n");
+  if let Some(parent) = parent {
+    content.push_str(&format!("parent {parent}\n"));
+  }
+  content.push_str(&format!(
+    "author Test <t@example.com> 1700000000 +0000\n\
+     committer Test <t@example.com> 1700000000 +0000\n\n{msg}\n"
+  ));
+  make_object(crate::object_name::Kind::Commit, content.into_bytes())
+}
+
+fn v2_fetch_req(want: ObjectId, shallow: Option<ObjectId>, deepen: Option<(u32, bool)>) -> Vec<u8> {
+  let mut out = Vec::new();
+  crate::pktline::write(crate::pktline::Packet::Data(b"command=fetch\n"), &mut out).unwrap();
+  crate::pktline::write(
+    crate::pktline::Packet::Data(b"object-format=sha1\n"),
+    &mut out,
+  )
+  .unwrap();
+  crate::pktline::write(crate::pktline::Packet::Delim, &mut out).unwrap();
+  crate::pktline::write(crate::pktline::Packet::Data(b"ofs-delta\n"), &mut out).unwrap();
+  crate::pktline::write(
+    crate::pktline::Packet::Data(format!("want {want}\n").as_bytes()),
+    &mut out,
+  )
+  .unwrap();
+  if let Some(id) = shallow {
+    crate::pktline::write(
+      crate::pktline::Packet::Data(format!("shallow {id}\n").as_bytes()),
+      &mut out,
+    )
+    .unwrap();
+  }
+  if let Some((depth, relative)) = deepen {
+    if relative {
+      crate::pktline::write(crate::pktline::Packet::Data(b"deepen-relative\n"), &mut out).unwrap();
+    }
+    crate::pktline::write(
+      crate::pktline::Packet::Data(format!("deepen {depth}\n").as_bytes()),
+      &mut out,
+    )
+    .unwrap();
+  }
+  crate::pktline::write(crate::pktline::Packet::Data(b"done\n"), &mut out).unwrap();
+  crate::pktline::write(crate::pktline::Packet::Flush, &mut out).unwrap();
+  out
+}
+
+fn serve_with_counters(
+  served: &Served<'_>,
+  request: &[u8],
+) -> (Vec<u8>, crate::store::UploadCounters) {
+  let mut clock = Ticks(0);
+  let mut admission = Admission::new(u64::MAX);
+  let mut source = Fragments {
+    clock: &mut clock,
+    exchange: EXCHANGE,
+    quantum_ns: LONG_TURN,
+  };
+  let mut answer = crate::upload::serve_in_turns(
+    served,
+    Version::V2,
+    Asked::Request(request),
+    &mut source,
+    &mut admission,
+  );
+  assert_eq!(answer.refusal(), None);
+  let mut bytes = Vec::new();
+  let mut counters = crate::store::UploadCounters::default();
+  loop {
+    let mut step_source = Fragments {
+      clock: &mut clock,
+      exchange: EXCHANGE,
+      quantum_ns: LONG_TURN,
+    };
+    let written = answer.write(
+      served,
+      &mut step_source,
+      &mut admission,
+      &mut bytes,
+      usize::MAX,
+    );
+    if let Some(pack) = answer.pack_source() {
+      counters = pack.counters();
+    }
+    if written == Written::End {
+      assert_eq!(answer.refusal(), None);
+      return (bytes, counters);
+    }
+  }
+}
+
+/// Depth=1 shallow pack fast path: a fresh single-tip `deepen 1` fetch must bypass delta search
+/// (`loose_deltas == 0`) while emitting an exact, valid pack containing only the tip snapshot,
+/// while subsequent `--deepen` and full clones still emit exact histories and use normal deltas.
+#[test]
+fn depth_one_shallow_fetch_skips_delta_search_while_preserving_exact_pack_and_deepen() {
+  let old_blob = make_object(
+    crate::object_name::Kind::Blob,
+    b"old history blob\n".to_vec(),
+  );
+  let tree1 = make_tree(&[("old.txt", old_blob.id)]);
+  let commit1 = make_commit(tree1.id, None, "commit 1");
+
+  let mut body_a = vec![b'x'; 4096];
+  for (idx, byte) in body_a.iter_mut().enumerate() {
+    *byte = b'a'.wrapping_add(u8::try_from(idx % 23).unwrap());
+  }
+  let mut body_b = body_a.clone();
+  body_b[2048] = b'Z';
+  let blob_a = make_object(crate::object_name::Kind::Blob, body_a);
+  let mut blob_b = make_object(crate::object_name::Kind::Blob, body_b);
+  // Teach the repository a non-zero delta chain depth (matching real pushed packs).
+  blob_b.chain = Some(crate::unpack::Chain {
+    base: blob_a.id,
+    depth: 3,
+  });
+  let tree2 = make_tree(&[("a.txt", blob_a.id), ("b.txt", blob_b.id)]);
+  let commit2 = make_commit(tree2.id, Some(commit1.id), "commit 2");
+
+  let objects = vec![
+    old_blob.clone(),
+    tree1.clone(),
+    commit1.clone(),
+    blob_a.clone(),
+    blob_b.clone(),
+    tree2.clone(),
+    commit2.clone(),
+  ];
+  let mut store = slates_vcs::ContentStore::new(1 << 24, 1 << 10).unwrap();
+  let mut repository = crate::store::Repository::new(ObjectFormat::Sha1);
+  let c1_hex = commit1.id.to_string();
+  let c2_hex = commit2.id.to_string();
+  served::commit(&mut repository, &mut store, &objects, &[(MAIN, &c1_hex)]);
+  served::commit(&mut repository, &mut store, &[], &[(MAIN, &c2_hex)]);
+  assert!(
+    repository.learned_depth() >= 3,
+    "non-vacuity: repository must have non-zero learned delta depth"
+  );
+  let refs = [crate::upload::NamedRef {
+    name: MAIN_REF,
+    green: MAIN,
+  }];
+  let served = Served {
+    repository: &repository,
+    store: &store,
+    refs: &refs,
+    head: MAIN_REF,
+  };
+
+  // 1. Fresh depth=1 shallow fetch: must bypass delta search (`loose_deltas == 0`) and return
+  //    strictly `{commit2, tree2, blob_a, blob_b}`.
+  let req_d1 = v2_fetch_req(commit2.id, None, Some((1, false)));
+  let (wire_d1, counters_d1) = serve_with_counters(&served, &req_d1);
+  assert_eq!(
+    counters_d1.loose_deltas, 0,
+    "fresh depth=1 shallow snapshot must skip delta search, got {counters_d1:?}"
+  );
+  assert!(
+    counters_d1.loose_whole + counters_d1.reused_whole >= 4,
+    "non-vacuity: expected >= 4 whole entries in depth=1 pack, got {counters_d1:?}"
+  );
+  let d1_ids: BTreeSet<ObjectId> = pack_objects(&wire_d1, &[])
+    .into_iter()
+    .map(|obj| obj.id)
+    .collect();
+  let expected_d1: BTreeSet<ObjectId> = [commit2.id, tree2.id, blob_a.id, blob_b.id]
+    .into_iter()
+    .collect();
+  assert_eq!(d1_ids, expected_d1);
+
+  // 2. Follow-up `git fetch --deepen=1` from shallow commit2: delivers commit1 + tree1 + old_blob.
+  let req_deepen = v2_fetch_req(commit2.id, Some(commit2.id), Some((1, true)));
+  let (wire_deepen, _) = serve_with_counters(&served, &req_deepen);
+  let deepen_ids: BTreeSet<ObjectId> = pack_objects(&wire_deepen, &objects)
+    .into_iter()
+    .map(|obj| obj.id)
+    .collect();
+  assert!(deepen_ids.contains(&commit1.id));
+  assert!(deepen_ids.contains(&tree1.id));
+  assert!(deepen_ids.contains(&old_blob.id));
+
+  // 3. Full clone (no deepen): still runs normal delta search across similar blobs.
+  let req_full = v2_fetch_req(commit2.id, None, None);
+  let (wire_full, counters_full) = serve_with_counters(&served, &req_full);
+  assert!(
+    counters_full.loose_deltas >= 1,
+    "non-shallow full clone must retain normal delta compression, got {counters_full:?}"
+  );
+  let full_ids: BTreeSet<ObjectId> = pack_objects(&wire_full, &[])
+    .into_iter()
+    .map(|obj| obj.id)
+    .collect();
+  let expected_full: BTreeSet<ObjectId> = objects.iter().map(|obj| obj.id).collect();
+  assert_eq!(full_ids, expected_full);
 }

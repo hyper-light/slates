@@ -756,7 +756,9 @@ impl<L: StoreLender> UploadCommand<L> {
     );
     // A-718: the store's versions derived and encoded once, before the session's first fetch is answered; a listing reads
     // neither (goal 93, r405: `git ls-remote` after a whole push waited 29 to 54 s for them).
-    if !self.readied && crate::vcs_http::git::upload::fetches(self.version, &self.request) {
+    if !self.readied
+      && crate::vcs_http::git::upload::needs_encode(self.version, &self.request, room)
+    {
       self.readied = true;
       self.lender.encode(self.repository).await;
     }

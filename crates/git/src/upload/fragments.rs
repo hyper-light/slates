@@ -39,6 +39,8 @@ pub struct Planned {
   thin: bool,
   /// `ofs-delta`.
   ofs_delta: bool,
+  /// Fresh single-tip `depth=1` shallow snapshot (`PackPlan::shallow_snapshot`).
+  shallow_snapshot: bool,
 }
 
 impl Planned {
@@ -65,6 +67,7 @@ impl Planned {
       filter: plan.filter.cloned(),
       thin: plan.thin,
       ofs_delta: plan.ofs_delta,
+      shallow_snapshot: plan.shallow_snapshot,
     })
   }
 }
@@ -88,6 +91,10 @@ impl Answered for Planned {
 
   fn ofs_delta(&self) -> bool {
     self.ofs_delta
+  }
+
+  fn shallow_snapshot(&self) -> bool {
+    self.shallow_snapshot
   }
 
   fn admits(&self, kind: Kind, size: u64) -> bool {

@@ -128,6 +128,30 @@ pub struct PackPlan<'p> {
   pub thin: bool,
   /// `ofs-delta`: the client reads a delta whose base is named by its offset.
   pub ofs_delta: bool,
+  /// Fresh single-tip `depth=1` shallow snapshot (`deepen 1`, not relative, empty `haves`, empty
+  /// `shallow`, single distinct want): there are no historical revisions of any path in the pack,
+  /// so `store::Upload` sets delta-search depth to 0 while still reusing whole stored entries and
+  /// in-snapshot stored deltas directly.
+  pub shallow_snapshot: bool,
+}
+
+/// Returns `true` when `request` asks for a fresh single-tip `depth=1` shallow snapshot
+/// (`deepen 1`, not relative, empty `haves`, empty `shallow`, and a single distinct wanted commit).
+/// Such a pack holds at most one revision of every path, so cross-file delta search buys negligible
+/// size savings while dominating cold shallow-clone CPU.
+pub(super) fn is_shallow_snapshot(request: &crate::negotiation::Request<'_>) -> bool {
+  matches!(
+    request.deepen,
+    Some(crate::negotiation::Deepen::Depth {
+      depth: 1,
+      relative: false,
+    })
+  ) && request.haves.is_empty()
+    && request.shallow.is_empty()
+    && request
+      .wants
+      .first()
+      .is_some_and(|first| request.wants.iter().all(|id| id == first))
 }
 
 /// Why a pack's source could not go on.

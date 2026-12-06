@@ -625,6 +625,7 @@ fn with_pack<P: PackSource>(
     filter: request.filter,
     thin: chosen.thin,
     ofs_delta: chosen.ofs_delta,
+    shallow_snapshot: super::is_shallow_snapshot(&request),
   };
   let source = packs
     .begin(served, &plan, admission)
@@ -860,6 +861,7 @@ pub(super) fn answer_in_turns<P: PackSource>(
     thin: chosen.thin,
   };
   let deepens = request.deepen.is_some();
+  let shallow_snapshot = super::is_shallow_snapshot(&request);
   let begun = negotiation::begin(&graph, &request, admission).map_err(Refusal::Negotiation)?;
   if let Some(fault) = graph.fault() {
     return Err(Refusal::Store(fault));
@@ -889,8 +891,11 @@ pub(super) fn answer_in_turns<P: PackSource>(
   Ok(Answer::choosing(answer::Choosing::v0(
     *negotiating,
     filter,
-    chosen.thin,
-    chosen.ofs_delta,
+    answer::PackOptions {
+      thin: chosen.thin,
+      ofs_delta: chosen.ofs_delta,
+      shallow_snapshot,
+    },
     opening,
   )))
 }

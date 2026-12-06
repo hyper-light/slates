@@ -268,6 +268,101 @@ pub(crate) fn fetches(version: Version, request: &[u8]) -> bool {
       .is_none_or(|command| command == slates_git::v2::request::Command::Fetch)
 }
 
+/// Incremental scan state determining whether a protocol v2 `fetch` asks for a single-tip
+/// `depth=1` shallow snapshot with no history inputs.
+#[derive(Default)]
+struct DepthOneScan<'a> {
+  depth: Option<u32>,
+  want: Option<slates_git::object_name::ObjectId>,
+  want_ref: Option<&'a [u8]>,
+}
+
+impl<'a> DepthOneScan<'a> {
+  /// Folds one protocol v2 `fetch` argument; returns `false` as soon as the request is ineligible
+  /// for the fresh single-tip `depth=1` shortcut.
+  fn apply(&mut self, argument: slates_git::v2::fetch::Argument<'a>) -> bool {
+    use slates_git::v2::fetch::Argument;
+    match argument {
+      Argument::Deepen(value) => {
+        self.depth = Some(value);
+        true
+      }
+      Argument::Want(id) => self.record_want(id),
+      Argument::WantRef(name) => self.record_want_ref(name),
+      Argument::Have(_)
+      | Argument::Shallow(_)
+      | Argument::DeepenSince(_)
+      | Argument::DeepenNot(_)
+      | Argument::DeepenRelative => false,
+      Argument::Done
+      | Argument::WaitForDone
+      | Argument::IncludeTag
+      | Argument::ThinPack
+      | Argument::OfsDelta
+      | Argument::SidebandAll
+      | Argument::NoProgress
+      | Argument::Filter(_)
+      | Argument::PackfileUris(_) => true,
+    }
+  }
+
+  fn record_want(&mut self, id: slates_git::object_name::ObjectId) -> bool {
+    if self.want_ref.is_some() || self.want.is_some_and(|first| first != id) {
+      return false;
+    }
+    self.want = Some(id);
+    true
+  }
+
+  fn record_want_ref(&mut self, name: &'a [u8]) -> bool {
+    if self.want.is_some() || self.want_ref.is_some_and(|first| first != name) {
+      return false;
+    }
+    self.want_ref = Some(name);
+    true
+  }
+
+  fn is_fresh_depth_one(&self) -> bool {
+    self.depth == Some(1) && (self.want.is_some() || self.want_ref.is_some())
+  }
+}
+
+/// Returns `true` when `request` is a valid protocol v2 `fetch` asking for a single-tip
+/// `deepen 1` shallow snapshot (`haves` empty, `shallow` empty, no `deepen-since`, no
+/// `deepen-not`, no `deepen-relative`).
+fn is_fresh_depth_one_v2_fetch(version: Version, request: &[u8], room: u64) -> bool {
+  use slates_git::v2::request::{Arguments, Command, Request};
+
+  if version != Version::V2 {
+    return false;
+  }
+  let mut admission = Admission::new(room);
+  let Ok(Request::Command(command)) = slates_git::v2::request::decode(request, &mut admission)
+  else {
+    return false;
+  };
+  if command.command() != Command::Fetch {
+    return false;
+  }
+  let Arguments::Fetch(arguments) = command.arguments else {
+    return false;
+  };
+  let mut scan = DepthOneScan::default();
+  arguments.iter().all(|line| scan.apply(line.value)) && scan.is_fresh_depth_one()
+}
+
+/// Whether `request` requires deriving full-history reachability bitmaps (`derive_for_read`) and
+/// encoding pack fragments (`encode_for_fetch`) before serving.
+///
+/// A fresh single-tip `depth=1` protocol v2 fetch walks only the tip commit and its tree, never
+/// reads full-history `D(k)` reachability sets, and skips delta search
+/// (`PackPlan::shallow_snapshot`). Deferring `encode` avoids paying multi-second full-history
+/// derivation on initial shallow clones while any subsequent non-shallow or deepening fetch
+/// derives and encodes normally.
+pub(crate) fn needs_encode(version: Version, request: &[u8], room: u64) -> bool {
+  fetches(version, request) && !is_fresh_depth_one_v2_fetch(version, request, room)
+}
+
 /// A window an answer's read-through brought back or pinned (A-864 piece 3): its pack, where it ends there, and its
 /// identity, let go again once the answer's cursor has passed it (or once the cursor moves off the object a stopped
 /// read was for, `pinned`), and only if no other concurrent reader still pins the same window.
@@ -1235,7 +1330,9 @@ impl<L: StoreLender> Upload<L> {
         self.install_pack_hit(guard);
         return Ok(None);
       }
-      self.lender.encode(self.repository).await;
+      if needs_encode(self.version, &self.request, self.admitted) {
+        self.lender.encode(self.repository).await;
+      }
     }
     let Self {
       lender,

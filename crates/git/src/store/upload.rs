@@ -136,6 +136,12 @@ pub trait Answered {
   }
   /// Whether the client said `ofs-delta`: a delta may name its base by its offset back.
   fn ofs_delta(&self) -> bool;
+  /// Whether this answer is a fresh single-tip `depth=1` shallow snapshot with no historical
+  /// revisions of any path: when `true`, [`Upload`] sets delta-search depth to 0 while continuing
+  /// to reuse whole stored entries and in-snapshot stored deltas directly.
+  fn shallow_snapshot(&self) -> bool {
+    false
+  }
   /// Whether the request's filter sends an object of `kind` and `size` that a run brought (A-615's per-object filter,
   /// which decides by kind and size alone, sending a smaller object wherever it sends a larger one); every one with no
   /// filter.
@@ -533,7 +539,12 @@ impl<A: Answered> Upload<A> {
   /// The stream of the pack that answers `answer` from `repository`, encoding with a copy of the repository's learned
   /// rules.
   pub fn new(answer: A, repository: &Repository) -> Upload<A> {
-    let (window, levels, depth) = repository.rules();
+    let (window, levels, learned_depth) = repository.rules();
+    let depth = if answer.shallow_snapshot() {
+      0
+    } else {
+      learned_depth
+    };
     let sends_all = KINDS.iter().all(|kind| answer.admits(*kind, u64::MAX));
     let encoder = Encoder::new(answer.ofs_delta());
     let format = repository.format();
