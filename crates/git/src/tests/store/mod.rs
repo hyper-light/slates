@@ -1212,6 +1212,95 @@ fn t_a614a_whether_derivations_are_due_is_answered_without_walking_the_versions(
   assert!(store.is_empty());
 }
 
+/// Every version due derived as a fetch's request derives it (`slates_server::vcs_store::git_derive`): one
+/// [`Repository::deriving_due`] queue, a unit a turn, each version kept as it comes; the refusal that ended it, if one did.
+fn derived_due_in_turns(
+  repository: &Repository,
+  store: &mut ContentStore,
+) -> Result<(), StoreRefused> {
+  let mut deriving = repository.deriving_due(store);
+  let mut clock = Ticking(0);
+  loop {
+    let quantum = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: 0,
+    };
+    match repository.derive_turn(store, &mut deriving, quantum)? {
+      Derived::More => {}
+      Derived::Sets {
+        green,
+        version,
+        sets,
+      } => repository.keep_derived(store, (green, version), &sets)?,
+      Derived::Done => return Ok(()),
+    }
+  }
+}
+
+/// Shape: the commit of [`line_with_old_tags`]'s line that green 1 is rewound to, well behind its tip.
+const REWOUND_TO: usize = 10;
+
+/// git/git's `git fetch` after a push answered `Pack(Store(Deferred))` (`slates_server::vcs_store::git_derive` dropped a
+/// derivation refused as a cycle). Do: push [`line_with_old_tags`]'s line as green 1's create at its tip, then rewind
+/// green 1 to the line's [`REWOUND_TO`]-th commit, both versions left for their first reader; derive every version due in
+/// one queue, as a fetch's request does. Expect: no refusal; every version known; the rewound version reaching exactly
+/// its commit's history and the first the whole line. Red before: the rewound version, its head the older commit, came
+/// off the queue first, needed the first version still queued behind it, and the queue refused that as a version asked
+/// twice (`StoreRefused::NoVersion`), leaving both unknown.
+#[test]
+fn a_version_due_that_another_needs_first_is_derived_first_never_refused_as_a_cycle() {
+  let format = ObjectFormat::Sha1;
+  let mut store = store();
+  let mut repository = Repository::new(format);
+  let (line, tip, _) = line_with_old_tags(format);
+  let commit_ids: Vec<ObjectId> = line.iter().skip(2).step_by(3).map(|made| made.id).collect();
+  let mut push = sealed(&repository, &mut store, line.clone());
+  let created = repository.admit(&store, &push, 1, Some(tip)).unwrap();
+  repository
+    .commit(&mut store, &mut push, &[created])
+    .unwrap();
+  let mut push = sealed(&repository, &mut store, Vec::new());
+  let rewound = repository
+    .admit(&store, &push, 1, Some(commit_ids[REWOUND_TO]))
+    .unwrap();
+  repository
+    .commit(&mut store, &mut push, &[rewound])
+    .unwrap();
+  assert_eq!(
+    repository.counters().walked,
+    0,
+    "both left for their reader"
+  );
+  assert_eq!(derived_due_in_turns(&repository, &mut store), Ok(()));
+  assert!(!repository.derivations_due(), "every version known");
+  let whole = sorted(line.iter().map(|made| made.id).collect());
+  let history = sorted(
+    line[..3 * (REWOUND_TO + 1)]
+      .iter()
+      .map(|made| made.id)
+      .collect(),
+  );
+  assert_eq!(
+    ids(
+      &repository,
+      &store,
+      &repository.reached(&store, 1, 0).unwrap()
+    ),
+    whole
+  );
+  assert_eq!(
+    ids(
+      &repository,
+      &store,
+      &repository.reached(&store, 1, 1).unwrap()
+    ),
+    history
+  );
+  repository.forget_derived(&mut store).unwrap();
+  repository.release(&mut store).unwrap();
+  assert!(store.is_empty());
+}
+
 /// The green and version the landing map gives each position of `positions`.
 fn bringers(repository: &Repository, positions: &Positions) -> BTreeSet<Option<(u64, u64)>> {
   let mut found = BTreeSet::new();

@@ -60800,6 +60800,13 @@ for one version of a 600-commit line; green at most 8.
 2. `t_a614a_tags_at_old_commits_derive_each_from_the_one_before_a_unit_a_turn`: sliced, a base found for each tag, and
    fewer objects walked than twice the line's.
 3. `vcs_store::tests::t_a722_p4g_a_replayed_records_move_is_admitted_an_object_a_turn` now holds a replay to no walk.
+4. `a_version_due_that_another_needs_first_is_derived_first_never_refused_as_a_cycle` (2026-12-06, found by use:
+   git/git's `git fetch` after a one-commit push aborted "possible repository corruption", the daemon logging
+   `Pack(Store(Deferred { .. }))`). `deriving_due` queues every unknown version, and its derivation refused a version
+   that the version under way follows from, queued further down, as a version asked twice (`NoVersion`), so
+   `git_derive` dropped it and the fetch read a version never derived: 5 refusals and 3 fetches left with versions due
+   in one git-ops round (`vcs_store.git_derive.{refused,read_left_due}`). A cycle is now asked only of the chain under
+   way (`Deriving::need`); a queued version is derived first and found known when its turn comes.
 
 Also applied to: `crates/git/src/store/{repository,admitting,deriving,protect,reach,mod}.rs`, the git store's tests,
 `crates/server/src/vcs_store.rs`, `crates/server/src/vcs_store/{git_derive,git_encode,upload,tests}.rs`,

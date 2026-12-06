@@ -170,6 +170,10 @@ impl IndexedWalk {
 pub struct Deriving {
   /// The versions to derive, the asked one first, each before those it follows from: the last is derived next.
   waiting: Vec<(u64, usize)>,
+  /// How many of `waiting`'s last versions were put there because the one below each follows from it
+  /// ([`Deriving::need`]): with the version below them all, the chain under way. A version queued due further down
+  /// (`Repository::deriving_due` queues every one) is no part of it.
+  needed: usize,
   /// The version being derived and where its derivation stands.
   now: Option<Now>,
   /// An empty push, through which base searches read the committed index alone.
@@ -190,6 +194,35 @@ impl Deriving {
   /// Monotonic count of completed derivation units so far.
   pub fn progress_epoch(&self) -> u64 {
     self.progress_epoch
+  }
+
+  /// Puts `first`, which the last version waiting follows from, before it. A version's sets never follow from its own
+  /// or a later one's, so `first` already in the chain under way is a history that is its own ancestor: refused rather
+  /// than looped on. Queued due further down, it is derived now, and found known when its turn there comes.
+  fn need(&mut self, first: (u64, usize)) -> Result<(), StoreRefused> {
+    let under_way = self
+      .waiting
+      .len()
+      .saturating_sub(self.needed.saturating_add(1));
+    if self
+      .waiting
+      .get(under_way..)
+      .is_some_and(|chain| chain.contains(&first))
+    {
+      return Err(StoreRefused::NoVersion {
+        green: first.0,
+        version: crate::to_u64(first.1),
+      });
+    }
+    self.waiting.push(first);
+    self.needed = self.needed.saturating_add(1);
+    Ok(())
+  }
+
+  /// The last version waiting is known: taken off the queue, and off the chain under way where it was one.
+  fn known(&mut self) {
+    self.waiting.pop();
+    self.needed = self.needed.saturating_sub(1);
   }
 }
 
@@ -275,6 +308,7 @@ impl Repository {
     self.version_record(green, version)?;
     Ok(Deriving {
       waiting: vec![(green, version)],
+      needed: 0,
       now: None,
       push: Push::new(self.format),
       seen: SeenPositions::default(),
@@ -307,6 +341,7 @@ impl Repository {
     due.sort_unstable_by(|one, other| other.cmp(one));
     Deriving {
       waiting: due.into_iter().map(|(_, key)| key).collect(),
+      needed: 0,
       now: None,
       push: Push::new(self.format),
       seen: SeenPositions::default(),
@@ -342,7 +377,7 @@ impl Repository {
     let deadline = quantum.clock.now_ns().saturating_add(quantum.ns);
     let mut units = 0_u32;
     loop {
-      if deriving.now.is_none() && deriving.waiting.is_empty() {
+      if deriving.is_done() {
         return Ok(Derived::Done);
       }
       let unit = self.derive_unit(store, deriving)?;
@@ -529,20 +564,12 @@ impl Repository {
         return Ok(Unit::Went);
       };
       if self.value_of(key.0, key.1)?.is_some() {
-        deriving.waiting.pop();
+        deriving.known();
         return Ok(Unit::Went);
       }
       return match self.begin(store, key)? {
         Begun::Needs(first) => {
-          // A version's sets never follow from its own or a later one's, so a version asked twice is a history that
-          // is its own ancestor: refused rather than looped on.
-          if deriving.waiting.contains(&first) {
-            return Err(StoreRefused::NoVersion {
-              green: first.0,
-              version: crate::to_u64(first.1),
-            });
-          }
-          deriving.waiting.push(first);
+          deriving.need(first)?;
           Ok(Unit::Went)
         }
         Begun::Now(now) => {
@@ -551,7 +578,7 @@ impl Repository {
           Ok(Unit::Went)
         }
         Begun::Sets(sets) => {
-          deriving.waiting.pop();
+          deriving.known();
           Ok(Unit::Sets(key, sets))
         }
       };
@@ -655,7 +682,7 @@ impl Repository {
     match step_result {
       Ok(Some(sets)) => {
         deriving.seen.clear();
-        deriving.waiting.pop();
+        deriving.known();
         Ok(Unit::Sets(now.key, sets))
       }
       Ok(None) => {
