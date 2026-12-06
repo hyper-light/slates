@@ -5441,10 +5441,11 @@ mod sim_tests {
     let reads_before_commit = log.file().reads();
     let (mut value, mut skipped, mut synced) = (Vec::new(), 0u64, 0u64);
     let mut pending = super::super::PendingBuffered::default();
+    let mut applied_spans = super::super::AppliedSpans::new(log.durable_end());
     let located = super::super::commit_open_landing_in(
       &mut log,
       &mut live_rows,
-      (&mut open_payloads, &mut pending),
+      (&mut open_payloads, &mut pending, &mut applied_spans),
       crate::log::SyncPolicy::Sync,
       (MIN_PAGE, usize::MAX, usize::MAX),
       &mut value,
@@ -5698,19 +5699,21 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 /// with legacy `FORMAT = 1` (`SLCS`), prior `FORMAT = 2` (`SLSE`), and future `FORMAT = 4`
 /// (`SLSE`), record SHA-256 of `changesets` before `Store::open`, call `Store::open`, and compare
 /// SHA-256 and directory contents afterwards.
-/// Expect: each foreign format refuses `LogError::UnsupportedFormat(1 | 2 | 4)` with SHA-256
+/// Expect: each foreign format refuses `LogError::UnsupportedFormat(1 | 2 | 3 | 5)` with SHA-256
 /// identical `changesets` bytes and ZERO `rows` file created.
 #[test]
-fn r8_b1_format_3_refuses_v1_v2_and_v4_leaving_sha256_identical() {
+fn r8_b1_format_4_refuses_v1_v2_v3_and_v5_leaving_sha256_identical() {
   let mut v1 = [0u8; HEADER_BYTES];
   v1[..4].copy_from_slice(b"SLCS");
   v1[4..6].copy_from_slice(&1u16.to_le_bytes());
   let v2 = encode_future_preamble(2, &[0x22u8; SEAL_BYTES]);
-  let v4 = encode_future_preamble(4, &[0x44u8; SEAL_BYTES]);
+  let v3 = encode_future_preamble(3, &[0x33u8; SEAL_BYTES]);
+  let v5 = encode_future_preamble(5, &[0x55u8; SEAL_BYTES]);
   for (label, bytes, expected) in [
     ("r8-fmt-v1", v1.as_slice(), 1u16),
     ("r8-fmt-v2", v2.as_slice(), 2u16),
-    ("r8-fmt-v4", v4.as_slice(), 4u16),
+    ("r8-fmt-v3", v3.as_slice(), 3u16),
+    ("r8-fmt-v5", v5.as_slice(), 5u16),
   ] {
     let dir = ScratchDir::new(label);
     let log_path = dir.path().join(LOG_FILE);
@@ -7896,7 +7899,7 @@ fn append_r5_budget_exhaustion_tail(log_path: &Path, seal: &[u8; SEAL_BYTES], ba
   file.sync_data().unwrap();
 }
 
-/// Encodes a valid `FORMAT = 3` header with `sections` sections at `offset` for the
+/// Encodes a valid `FORMAT = 4` header with `sections` sections at `offset` for the
 /// `r5_store_open_refuses_budget_exhausted_log` storm tail.
 fn encode_r5_storm_header(
   seq: u64,
@@ -7917,11 +7920,13 @@ fn encode_r5_storm_header(
   out[56..64].copy_from_slice(&seq.to_le_bytes());
   out[64..66].copy_from_slice(&sections.to_le_bytes());
   out[66..68].copy_from_slice(&0u16.to_le_bytes());
+  out[68..76].copy_from_slice(&offset.to_le_bytes());
+  out[76..84].copy_from_slice(&[0u8; 8]);
   let crc = mantle_crc::crc32c_extend(
     mantle_crc::crc32c_extend(mantle_crc::crc32c(seal), &offset.to_le_bytes()),
-    &out[..68],
+    &out[..84],
   );
-  out[68..72].copy_from_slice(&crc.to_le_bytes());
+  out[84..88].copy_from_slice(&crc.to_le_bytes());
 }
 
 /// Encodes a closed `S_TAG`-authenticated section head (with intentionally wrong body CRC `0`) for
@@ -14756,6 +14761,7 @@ struct S4SimStore {
   log: ChangesetLog<hyper_block::sim::SimFile>,
   rows: mantle_engine::shard_db::ShardDb<hyper_block::sim::SimFile>,
   pending: super::PendingBuffered,
+  applied_spans: super::AppliedSpans,
   index_state: super::StoreIndexState,
   value: Vec<u8>,
   corrupt_rows_skipped: u64,
@@ -14798,11 +14804,13 @@ impl S4SimStore {
     let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
     rows.checkpoint(preamble_len).unwrap();
     let log = ChangesetLog::recover_sealed(log_sim, preamble_len, seal, |_, _| {}).unwrap();
+    let applied_through = log.durable_end();
     Self {
       seal,
       log,
       rows,
       pending: super::PendingBuffered::default(),
+      applied_spans: super::AppliedSpans::new(applied_through),
       index_state: super::StoreIndexState::default(),
       value,
       corrupt_rows_skipped: 0,
@@ -14865,7 +14873,11 @@ impl S4SimStore {
     let located = super::commit_open_landing_in(
       &mut self.log,
       &mut self.rows,
-      (&mut open_payloads, &mut self.pending),
+      (
+        &mut open_payloads,
+        &mut self.pending,
+        &mut self.applied_spans,
+      ),
       crate::log::SyncPolicy::Buffered,
       (
         self.page_size,
@@ -14888,7 +14900,7 @@ impl S4SimStore {
     super::sync_pending_in(
       &mut self.log,
       &mut self.rows,
-      &mut self.pending,
+      (&mut self.pending, &mut self.applied_spans),
       (self.page_size, self.memory_budget),
       &mut self.value,
       (
@@ -15535,13 +15547,21 @@ fn s4_many_texts(sequence: u64, payload: &[u8], count: usize, path_pad: &str) ->
   texts::encode(&entries)
 }
 
-/// Verifies `Store::open` enforces strict causal prefix recovery when unsynced buffered record 3
-/// is zeroed while record 4 (`judged_over = 3`) and independent sibling repo 2 survive.
-#[test]
-fn s4_power_loss_reordered_buffered_records_preserve_causal_prefix() {
-  let dir = ScratchDir::new("s4-r2-b1-prefix");
+/// Returns the sorted sequence numbers stored for `repo`.
+fn s4_sequences(store: &mut Store, repo: u128) -> Vec<u64> {
+  store
+    .changesets(repo, 0, 16)
+    .unwrap()
+    .into_iter()
+    .map(|row| row.sequence)
+    .collect()
+}
+
+/// Builds a fresh store with two synced records `(1, 1), (1, 2)` and three unsynced buffered
+/// records `(1, 3), (1, 4), (2, 1)` using `payloads`, returning `r3`'s `(offset, len)` and `raw`.
+fn s4_prepare_buffered_reordered_log(label: &str, payloads: &[Vec<u8>]) -> (ScratchDir, u64, u64) {
+  let dir = ScratchDir::new(label);
   let staging = Staging::new(0);
-  let payloads: Vec<Vec<u8>> = (1u8..=5).map(|byte| vec![byte; 6_000]).collect();
   let (offset3, len3) = {
     let mut store = open_store(dir.path());
     let grant = store.grant().id;
@@ -15582,100 +15602,301 @@ fn s4_power_loss_reordered_buffered_records_preserve_causal_prefix() {
       .unwrap();
     (r3.offset, r3.len)
   };
-  let log_path = dir.path().join(LOG_FILE);
-  let mut raw = std::fs::read(&log_path).unwrap();
-  raw[usize::try_from(offset3).unwrap()..usize::try_from(offset3 + len3).unwrap()].fill(0);
-  s4_write_file_bytes(&log_path, &raw);
+  (dir, offset3, len3)
+}
 
-  // Reopen 1: repo 1 strictly [1, 2] (no [1, 2, 4] hole!), repo 2 sibling intact, scrub clean.
-  let mut reopened = open_store(dir.path());
-  let seqs1: Vec<u64> = reopened
-    .changesets(1, 0, 16)
-    .unwrap()
-    .into_iter()
-    .map(|row| row.sequence)
-    .collect();
-  let seqs2: Vec<u64> = reopened
-    .changesets(2, 0, 16)
-    .unwrap()
-    .into_iter()
-    .map(|row| row.sequence)
-    .collect();
-  assert_eq!((seqs1, seqs2), (vec![1, 2], vec![1]));
-  assert_eq!(reopened.corrupt_rows_skipped(), 1);
-  assert_eq!(read_piece_whole(&mut reopened, &payloads[3]), None);
-  assert_eq!(
-    read_piece_whole(&mut reopened, &payloads[4]).as_deref(),
-    Some(payloads[4].as_slice())
-  );
-  reopened.scrub().unwrap();
-  drop(reopened);
+/// Verifies `Store::open` enforces exact `FORMAT = 4` strict-prefix recovery when unsynced
+/// buffered record 3 is lost to zeroed sectors, stale non-zero bytes, or an interior torn page
+/// (`Verify::Damaged`), refusing both dependent `r4` and independent sibling `(2, 1)`.
+#[test]
+fn s4_power_loss_reordered_buffered_records_preserve_causal_prefix() {
+  let payloads: Vec<Vec<u8>> = (1u8..=5).map(|byte| vec![byte; 24_000]).collect();
+  for (label, fill_byte, interior_page_only) in [
+    ("s4-r3-zeroed", 0x00u8, false),
+    ("s4-r3-stale-nonzero", 0x66u8, false),
+    ("s4-r3-torn-page-damaged", 0x77u8, true),
+  ] {
+    let (dir, offset3, len3) = s4_prepare_buffered_reordered_log(label, &payloads);
+    let log_path = dir.path().join(LOG_FILE);
+    let mut raw = std::fs::read(&log_path).unwrap();
+    let start3 = usize::try_from(offset3).unwrap();
+    let end3 = usize::try_from(offset3 + len3).unwrap();
+    if interior_page_only {
+      raw[start3 + 4_096..start3 + 12_288].fill(fill_byte);
+    } else {
+      raw[start3..end3].fill(fill_byte);
+    }
+    s4_write_file_bytes(&log_path, &raw);
 
-  // Cold rebuild from LOG_FILE alone must produce identical prefix [1, 2] and [1].
-  let cold_dir = ScratchDir::new("s4-r2-b1-cold");
-  s4_write_file_bytes(&cold_dir.path().join(LOG_FILE), &raw);
-  let mut cold = open_store(cold_dir.path());
-  let cold_seqs: Vec<u64> = cold
-    .changesets(1, 0, 16)
-    .unwrap()
-    .into_iter()
-    .map(|row| row.sequence)
-    .collect();
-  assert_eq!(cold_seqs, vec![1, 2]);
-  assert_eq!(cold.corrupt_rows_skipped(), 1);
-  cold.scrub().unwrap();
+    // Reopen 1 + Reopen 2 (idempotent): strict prefix ([1, 2], []), zero skips.
+    for _ in 0..2 {
+      let mut reopened = open_store(dir.path());
+      assert_eq!(
+        (
+          s4_sequences(&mut reopened, 1),
+          s4_sequences(&mut reopened, 2)
+        ),
+        (vec![1, 2], vec![]),
+        "{label}: unsynced records after broken/damaged r3 must not survive"
+      );
+      assert_eq!(reopened.corrupt_rows_skipped(), 0, "{label}");
+      assert_eq!(
+        read_piece_whole(&mut reopened, &payloads[3]),
+        None,
+        "{label}"
+      );
+      assert_eq!(
+        read_piece_whole(&mut reopened, &payloads[4]),
+        None,
+        "{label}"
+      );
+      reopened.scrub().unwrap();
+    }
 
-  // Partial 512B-sector power-loss tear inside unsynced r3 (leaving r3's header non-zero while an
-  // interior aligned 512B sector of r3 is unpersisted/zeroed and r4 survived) must also keep [1, 2].
-  let partial_dir = ScratchDir::new("s4-r2-b1-partial-sector");
-  let orig = {
-    let mut store = open_store(partial_dir.path());
-    let grant = store.grant().id;
-    let _ = store
-      .land(
-        s4_header(grant, 1, 1, 0),
-        &[(SectionKind::Payload, Contents::Bytes(&payloads[0]))],
+    // Cold rebuild from LOG_FILE alone must match identically.
+    let cold_dir = ScratchDir::new(&format!("{label}-cold"));
+    s4_write_file_bytes(&cold_dir.path().join(LOG_FILE), &raw);
+    let mut cold = open_store(cold_dir.path());
+    assert_eq!(
+      (s4_sequences(&mut cold, 1), s4_sequences(&mut cold, 2)),
+      (vec![1, 2], vec![]),
+      "{label}: cold rebuild must match"
+    );
+    assert_eq!(cold.corrupt_rows_skipped(), 0, "{label}");
+    cold.scrub().unwrap();
+  }
+}
+
+/// S4 R3 regression (B1 creation + Rule B exact-boundary rewrite): Do:
+/// (a) buffer creation `seq = 0` (`judged_over = 0`) and `seq = 1` (`judged_over = 0`), overwrite
+/// `seq = 0` with stale non-zero bytes, and reopen;
+/// (b) sync `[r1, r2, r3]`, capture `r3` bytes, rebuild a branch from `r1` with an equal-length
+/// `r2'` (different payload, synced), and splice stale `r3` at the exact byte offset `r2'.end()`.
+/// Expect: (a) recovers empty `[]` (no orphan `seq = 1`); (b) Rule B (`H_PREV_ID`) rejects stale
+/// `r3` cleanly despite `r3.durable_end_at_write == r2'.end()` passing Rule A.
+#[test]
+fn s4_creation_loss_and_exact_length_rewrite_chain_reject_orphans() {
+  let staging = Staging::new(0);
+  // (a) Creation seq = 0 lost to stale non-zero bytes; seq = 1 (judged_over = 0) must not survive.
+  let dir_create = ScratchDir::new("s4-r3-creation");
+  let (off0, len0) = {
+    let mut store = open_store(dir_create.path());
+    let g = store.grant().id;
+    let r0 = store
+      .land_buffered(
+        s4_header(g, 1, 0, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&[0x11u8; 4_096]))],
         &staging,
       )
       .unwrap();
     let _ = store
+      .land_buffered(
+        s4_header(g, 1, 1, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&[0x22u8; 4_096]))],
+        &staging,
+      )
+      .unwrap();
+    (r0.offset, r0.len)
+  };
+  let create_log = dir_create.path().join(LOG_FILE);
+  let mut create_raw = std::fs::read(&create_log).unwrap();
+  create_raw[usize::try_from(off0).unwrap()..usize::try_from(off0 + len0).unwrap()].fill(0x55);
+  s4_write_file_bytes(&create_log, &create_raw);
+  let mut reopened_create = open_store(dir_create.path());
+  assert_eq!(s4_sequences(&mut reopened_create, 1), Vec::<u64>::new());
+  assert_eq!(reopened_create.corrupt_rows_skipped(), 0);
+  reopened_create.scrub().unwrap();
+
+  // (b) Exact-length post-crash rewrite: synced r3 sits at exact boundary r2'.end() with matching
+  // seal and durable_end_at_write == r3.offset; only H_PREV_ID catches the branch mismatch.
+  let dir_a = ScratchDir::new("s4-r3-rule-b-orig");
+  let (r1_end, r2_len, r3_off, r3_bytes, prefix_r1) = {
+    let mut store = open_store(dir_a.path());
+    let g = store.grant().id;
+    let r1 = store
       .land(
-        s4_header(grant, 1, 2, 0),
-        &[(SectionKind::Payload, Contents::Bytes(&payloads[1]))],
+        s4_header(g, 1, 1, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&[0xA1u8; 1_024]))],
+        &staging,
+      )
+      .unwrap();
+    let r2 = store
+      .land(
+        s4_header(g, 1, 2, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&[0xA2u8; 1_024]))],
         &staging,
       )
       .unwrap();
     let r3 = store
-      .land_buffered(
-        s4_header(grant, 1, 3, 0),
-        &[(SectionKind::Payload, Contents::Bytes(&payloads[2]))],
+      .land(
+        s4_header(g, 1, 3, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&[0xA3u8; 1_024]))],
         &staging,
       )
       .unwrap();
-    let _ = store
-      .land_buffered(
-        s4_header(grant, 1, 4, 0),
-        &[(SectionKind::Payload, Contents::Bytes(&payloads[3]))],
-        &staging,
-      )
-      .unwrap();
-    r3.offset
+    let raw = std::fs::read(dir_a.path().join(LOG_FILE)).unwrap();
+    let p1 = raw[..usize::try_from(r1.end()).unwrap()].to_vec();
+    let b3 = raw[usize::try_from(r3.offset).unwrap()..usize::try_from(r3.end()).unwrap()].to_vec();
+    (r1.end(), r2.len, r3.offset, b3, p1)
   };
-  let partial_path = partial_dir.path().join(LOG_FILE);
-  let mut torn = std::fs::read(&partial_path).unwrap();
-  let aligned_mid = usize::try_from(((orig / 512) + 2) * 512).unwrap();
-  torn[aligned_mid..aligned_mid + 512].fill(0);
-  s4_write_file_bytes(&partial_path, &torn);
-  let mut torn_open = open_store(partial_dir.path());
-  let torn_seqs: Vec<u64> = torn_open
-    .changesets(1, 0, 16)
-    .unwrap()
-    .into_iter()
-    .map(|row| row.sequence)
-    .collect();
-  assert_eq!(torn_seqs, vec![1, 2]);
-  assert_eq!(torn_open.corrupt_rows_skipped(), 1);
-  torn_open.scrub().unwrap();
+  let dir_b = ScratchDir::new("s4-r3-rule-b-rewrite");
+  s4_write_file_bytes(&dir_b.path().join(LOG_FILE), &prefix_r1);
+  let r2_prime = {
+    let mut store = open_store(dir_b.path());
+    let g = store.grant().id;
+    store
+      .land(
+        s4_header(g, 1, 2, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&[0xB2u8; 1_024]))],
+        &staging,
+      )
+      .unwrap()
+  };
+  assert_eq!(r2_prime.offset, r1_end);
+  assert_eq!(r2_prime.len, r2_len);
+  assert_eq!(r2_prime.end(), r3_off);
+  let mut spliced = std::fs::read(dir_b.path().join(LOG_FILE)).unwrap();
+  spliced.extend_from_slice(&r3_bytes);
+  s4_write_file_bytes(&dir_b.path().join(LOG_FILE), &spliced);
+
+  let mut reopened_b = open_store(dir_b.path());
+  assert_eq!(s4_sequences(&mut reopened_b, 1), vec![1, 2]);
+  assert_eq!(reopened_b.corrupt_rows_skipped(), 0);
+  assert_eq!(
+    read_piece_whole(&mut reopened_b, &[0xB2u8; 1_024]).as_deref(),
+    Some([0xB2u8; 1_024].as_slice())
+  );
+  assert_eq!(read_piece_whole(&mut reopened_b, &[0xA3u8; 1_024]), None);
+  reopened_b.scrub().unwrap();
+}
+
+/// S4 R3 regression (B2 A-946 media fault with 8 KiB all-zero payload): Do: land 4 synced
+/// changesets on the same repository (`judged_over = sequence - 1`) via `Store::land` where
+/// record 2 carries an 8 KiB all-zero payload; flip 1 bit inside record 2's payload (Damaged)
+/// and separately inside record 2's header (Broken); rebuild/reopen.
+/// Expect: because record 3 proves `durable_end_at_write == r3.offset > r2.offset`, records
+/// `[1, 3, 4]` survive with readable payloads and clean `scrub()`.
+#[test]
+fn s4_same_repo_media_fault_with_zero_payload_preserves_later_synced_changesets() {
+  let staging = Staging::new(0);
+  let p1 = vec![0x11u8; 2_048];
+  let p2 = vec![0x00u8; 8_192];
+  let p3 = vec![0x33u8; 2_048];
+  let p4 = vec![0x44u8; 2_048];
+  for (label, flip_offset_in_r2) in [
+    ("s4-r3-b2-payload-flip", 512usize),
+    ("s4-r3-b2-header-flip", 10usize),
+  ] {
+    let dir = ScratchDir::new(label);
+    let r2_off = {
+      let mut store = open_store(dir.path());
+      let g = store.grant().id;
+      let _ = store
+        .land(
+          s4_header(g, 1, 1, 0),
+          &[(SectionKind::Payload, Contents::Bytes(&p1))],
+          &staging,
+        )
+        .unwrap();
+      let r2 = store
+        .land(
+          s4_header(g, 1, 2, 0),
+          &[(SectionKind::Payload, Contents::Bytes(&p2))],
+          &staging,
+        )
+        .unwrap();
+      let _ = store
+        .land(
+          s4_header(g, 1, 3, 0),
+          &[(SectionKind::Payload, Contents::Bytes(&p3))],
+          &staging,
+        )
+        .unwrap();
+      let _ = store
+        .land(
+          s4_header(g, 1, 4, 0),
+          &[(SectionKind::Payload, Contents::Bytes(&p4))],
+          &staging,
+        )
+        .unwrap();
+      r2.offset
+    };
+    let log_path = dir.path().join(LOG_FILE);
+    let mut raw = std::fs::read(&log_path).unwrap();
+    let bit_pos = usize::try_from(r2_off).unwrap() + flip_offset_in_r2;
+    raw[bit_pos] ^= 0x01;
+    let cold_dir = ScratchDir::new(&format!("{label}-cold"));
+    s4_write_file_bytes(&cold_dir.path().join(LOG_FILE), &raw);
+
+    let mut reopened = open_store(cold_dir.path());
+    assert_eq!(
+      s4_sequences(&mut reopened, 1),
+      vec![1, 3, 4],
+      "{label}: durable synced records [3, 4] must survive 1-bit media fault in zero-payload r2"
+    );
+    assert_eq!(reopened.corrupt_rows_skipped(), 0, "{label}");
+    assert_eq!(
+      read_piece_whole(&mut reopened, &p1).as_deref(),
+      Some(p1.as_slice())
+    );
+    assert_eq!(
+      read_piece_whole(&mut reopened, &p3).as_deref(),
+      Some(p3.as_slice())
+    );
+    assert_eq!(
+      read_piece_whole(&mut reopened, &p4).as_deref(),
+      Some(p4.as_slice())
+    );
+    reopened.scrub().unwrap();
+  }
+}
+
+/// S4 R3 regression (P5 `Store::applied` after `sync` + `forget`): Do: land `(1, 1)`, commit
+/// `(1, 2)` via `begin().commit_buffered()`, call `sync()` (which adopts and applies `r2`), call
+/// `forget(1, 2)`, then call `applied(&r2)` and also `applied(&forged)` with a tampered identity.
+/// Expect: `applied(&r2)` succeeds without resurrecting `seq = 2` (live and reopened stay `[1]`),
+/// while `applied(&forged)` still refuses `LogError::Corrupt`.
+#[test]
+fn s4_store_applied_after_sync_and_forget_does_not_resurrect() {
+  let dir = ScratchDir::new("s4-r3-p5-applied-forget");
+  let staging = Staging::new(0);
+  let p1 = vec![0x11u8; 512];
+  let p2 = vec![0x22u8; 512];
+  {
+    let mut store = open_store(dir.path());
+    let g = store.grant().id;
+    let _ = store
+      .land(
+        s4_header(g, 1, 1, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&p1))],
+        &staging,
+      )
+      .unwrap();
+    let mut app = store.begin(s4_header(g, 1, 2, 1)).unwrap();
+    app.section(SectionKind::Payload, to_u64(p2.len())).unwrap();
+    app.piece(&p2).unwrap();
+    let r2 = app.commit_buffered().unwrap();
+    assert_eq!(store.sync().unwrap(), r2.end());
+    assert!(store.forget(1, 2).unwrap() > 0);
+    assert_eq!(s4_sequences(&mut store, 1), vec![1]);
+
+    // Calling applied(&r2) after sync() + forget() must NOT re-apply or resurrect seq = 2.
+    store.applied(&r2).unwrap();
+    assert_eq!(s4_sequences(&mut store, 1), vec![1]);
+
+    // A forged Located inside the synced span must still fail log verification.
+    let mut forged = r2;
+    forged.identity[0] ^= 0xFF;
+    assert!(matches!(
+      store.applied(&forged),
+      Err(StoreError::Log(LogError::Corrupt(_)))
+    ));
+    store.scrub().unwrap();
+  }
+  let mut reopened = open_store(dir.path());
+  assert_eq!(s4_sequences(&mut reopened, 1), vec![1]);
+  assert_eq!(read_piece_whole(&mut reopened, &p2), None);
+  reopened.scrub().unwrap();
 }
 
 /// S4 R2 regression (Claude B2): Do: `land_buffered(1, 1)` then `forget(1, 1)`, followed by

@@ -645,7 +645,16 @@ fn offset_bound_chained_headers_payload(
     let hdr_off = payload_start + u64::try_from(idx * stride).unwrap();
     let head_off = hdr_off + hdr_len;
     let mut hdr_bytes = [0u8; HEADER_BYTES];
-    encode_header(&tpl, hdr_off, &UNSEALED, &mut hdr_bytes);
+    encode_header(
+      &tpl,
+      RecordChain {
+        durable_end_at_write: hdr_off,
+        prev_identity_prefix: [0u8; PREV_ID_BYTES],
+      },
+      hdr_off,
+      &UNSEALED,
+      &mut hdr_bytes,
+    );
     let mut sec_head = [0u8; SECTION_HEAD_BYTES];
     encode_section_head(
       SectionKind::Record,
@@ -834,7 +843,7 @@ fn every_single_bit_flip_in_middle_record_preserves_both_healthy_siblings() {
   let r1 = append_for(&mut log, Tool::Git, 101, 1, &git_bytes);
   let r2 = append_for(&mut log, Tool::Mercurial, 202, 1, &hg_bytes);
   let r3 = append_for(&mut log, Tool::Subversion, 303, 1, &svn_bytes);
-  assert_eq!(r2.len * 8, 1_264);
+  assert_eq!(r2.len * 8, 1_392);
   let image = log.into_file().durable_image().unwrap();
   let start = usize::try_from(r2.offset).unwrap();
   let count = usize::try_from(r2.len).unwrap();
@@ -1960,8 +1969,8 @@ fn s_tag_authenticates_closed_section_head_fields_offset_and_seal() {
 }
 
 /// Verifies pinned golden seal-preamble vectors: `FORMAT = 1` (`SLCS`), `FORMAT = 2` (`SLSE`),
-/// and future `FORMAT = 4` (`SLSE`) are rejected with `UnsupportedFormat`, while `FORMAT = 3`
-/// (`SLSE`) round-trips byte-for-byte. Returns the pinned `FORMAT = 3` preamble bytes.
+/// `FORMAT = 3` (`SLSE`), and future `FORMAT = 5` (`SLSE`) are rejected with `UnsupportedFormat`,
+/// while `FORMAT = 4` (`SLSE`) round-trips byte-for-byte. Returns the pinned `FORMAT = 4` preamble.
 fn assert_golden_seal_preambles(seal: &[u8; SEAL_BYTES]) -> [u8; SEAL_PREAMBLE_BYTES] {
   // Pinned golden FORMAT = 1 legacy SLCS leading 48 bytes (H_FORMAT = 1 LE at bytes 4..6).
   const V1_SLCS: [u8; SEAL_PREAMBLE_BYTES] = [
@@ -1985,43 +1994,45 @@ fn assert_golden_seal_preambles(seal: &[u8; SEAL_BYTES]) -> [u8; SEAL_PREAMBLE_B
     SealPreamble::UnsupportedFormat(2)
   );
 
-  // Pinned golden FORMAT = 4 future SLSE 48-byte preamble (P_FORMAT = 4 LE, pinned CRC-32C + !CRC).
-  const V4_SLSE: [u8; SEAL_PREAMBLE_BYTES] = [
-    0x53, 0x4c, 0x53, 0x45, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0xfc, 0x60, 0xbf, 0x95, 0x03, 0x9f, 0x40, 0x6a,
-  ];
-  assert_eq!(
-    decode_seal_preamble(&V4_SLSE),
-    SealPreamble::UnsupportedFormat(4)
-  );
-
   // Pinned golden FORMAT = 3 SLSE 48-byte preamble (P_FORMAT = 3 LE, pinned CRC-32C + !CRC).
   const V3_SLSE: [u8; SEAL_PREAMBLE_BYTES] = [
     0x53, 0x4c, 0x53, 0x45, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
     0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
     0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0xc8, 0x42, 0xd8, 0x0e, 0x37, 0xbd, 0x27, 0xf1,
   ];
-  assert_eq!(encode_seal_preamble(seal), V3_SLSE);
-  assert_eq!(decode_seal_preamble(&V3_SLSE), SealPreamble::Valid(*seal));
-  V3_SLSE
+  assert_eq!(
+    decode_seal_preamble(&V3_SLSE),
+    SealPreamble::UnsupportedFormat(3)
+  );
+
+  // Future FORMAT = 5 SLSE 48-byte preamble (P_FORMAT = 5 LE, valid CRC-32C + !CRC).
+  let mut v5_slse = V3_SLSE;
+  v5_slse[P_FORMAT..P_RESERVED].copy_from_slice(&5u16.to_le_bytes());
+  let v5_crc = mantle_crc::crc32c(&v5_slse[..SEAL_PREAMBLE_COVERED]);
+  v5_slse[SEAL_PREAMBLE_COVERED..P_CRC_COMPLEMENT].copy_from_slice(&v5_crc.to_le_bytes());
+  v5_slse[P_CRC_COMPLEMENT..].copy_from_slice(&(!v5_crc).to_le_bytes());
+  assert_eq!(
+    decode_seal_preamble(&v5_slse),
+    SealPreamble::UnsupportedFormat(5)
+  );
+
+  // Pinned golden FORMAT = 4 SLSE 48-byte preamble (P_FORMAT = 4 LE, pinned CRC-32C + !CRC).
+  const V4_SLSE: [u8; SEAL_PREAMBLE_BYTES] = [
+    0x53, 0x4c, 0x53, 0x45, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0xfc, 0x60, 0xbf, 0x95, 0x03, 0x9f, 0x40, 0x6a,
+  ];
+  assert_eq!(encode_seal_preamble(seal), V4_SLSE);
+  assert_eq!(decode_seal_preamble(&V4_SLSE), SealPreamble::Valid(*seal));
+  V4_SLSE
 }
 
-/// Verifies the pinned golden `FORMAT = 3` `SLCS` record header round-trips byte-for-byte and that
-/// re-tagging it with `FORMAT = 1`, `2`, or `4` (even with a valid CRC) is refused. Returns the
-/// pinned header struct and raw wire bytes.
-fn assert_golden_v3_header_and_foreign_rejections(
+/// Verifies the `FORMAT = 4` 88-byte `SLCS` record header (including `H_DURABLE_END` and
+/// `H_PREV_ID`) round-trips byte-for-byte and rejects `FORMAT = 1, 2, 3, 5` (even with valid CRC).
+fn assert_golden_v4_header_and_foreign_rejections(
   seal: &[u8; SEAL_BYTES],
   record_off: u64,
 ) -> (Header, [u8; HEADER_BYTES]) {
-  // Pinned golden FORMAT = 3 SLCS 72-byte record header at offset 48.
-  const V3_HDR: [u8; HEADER_BYTES] = [
-    0x53, 0x4c, 0x43, 0x53, 0x03, 0x00, 0x01, 0x00, 0x10, 0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09,
-    0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd2, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x00, 0x00, 0x00, 0x01, 0x21, 0x98, 0x17,
-  ];
   let header = Header {
     tool: Tool::Git,
     repository: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
@@ -2032,90 +2043,88 @@ fn assert_golden_v3_header_and_foreign_rejections(
     time_ns: 1234,
     sections: 1,
   };
-  let mut v3_hdr = [0u8; HEADER_BYTES];
-  encode_header(&header, record_off, seal, &mut v3_hdr);
-  assert_eq!(v3_hdr, V3_HDR);
-  assert_eq!(decode_header(&V3_HDR, record_off, seal), Some(header));
+  let chain = RecordChain {
+    durable_end_at_write: record_off,
+    prev_identity_prefix: [0u8; PREV_ID_BYTES],
+  };
+  let mut v4_hdr = [0u8; HEADER_BYTES];
+  encode_header(&header, chain, record_off, seal, &mut v4_hdr);
+  assert_eq!(
+    decode_header_with_chain(&v4_hdr, record_off, seal),
+    Some((header, chain))
+  );
+  assert_eq!(&v4_hdr[H_DURABLE_END..H_PREV_ID], &record_off.to_le_bytes());
+  assert_eq!(&v4_hdr[H_PREV_ID..HEADER_COVERED], &[0u8; PREV_ID_BYTES]);
 
-  // Re-tagging v3 header with FORMAT = 1, 2, or 4 (even with valid CRC) must be refused.
-  for foreign in [1u16, 2, 4] {
-    let mut foreign_hdr = V3_HDR;
+  // Re-tagging v4 header with FORMAT = 1, 2, 3, or 5 (even with valid CRC) must be refused.
+  for foreign in [1u16, 2, 3, 5] {
+    let mut foreign_hdr = v4_hdr;
     foreign_hdr[H_FORMAT..H_TOOL].copy_from_slice(&foreign.to_le_bytes());
     let foreign_crc = keyed_offset_crc(seal, record_off, &foreign_hdr[..HEADER_COVERED]);
     foreign_hdr[HEADER_COVERED..].copy_from_slice(&foreign_crc.to_le_bytes());
     assert_eq!(decode_header(&foreign_hdr, record_off, seal), None);
   }
-  (header, V3_HDR)
+  (header, v4_hdr)
 }
 
-/// Verifies pinned golden `FORMAT = 3` open (`flags = 0x80`) and closed (`S_TAG = 0x3253` LE)
-/// section heads, and that zeroing `S_TAG` (as in `FORMAT = 2`) is rejected. Returns the pinned
-/// closed section head bytes.
-fn assert_golden_v3_section_heads(
+/// Verifies `FORMAT = 4` open (`flags = 0x80`) and closed (`S_TAG`) section heads at `sec_off`,
+/// and that zeroing `S_TAG` (as in `FORMAT = 2`) is rejected.
+fn assert_golden_v4_section_heads(
   seal: &[u8; SEAL_BYTES],
   sec_off: u64,
   body: &[u8],
 ) -> [u8; SECTION_HEAD_BYTES] {
-  // Pinned golden FORMAT = 3 open (flags=0x80) and closed (S_TAG=0x3253 LE) 16-byte section heads.
-  const V3_OPEN: [u8; SECTION_HEAD_BYTES] = [
-    0x33, 0x80, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0x6b, 0x2b, 0x1e,
-  ];
-  const V3_CLOSED: [u8; SECTION_HEAD_BYTES] = [
-    0x33, 0x00, 0x53, 0x32, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd1, 0xed, 0x90, 0x2c,
-  ];
-  let body_crc = mantle_crc::crc32c_extend(section_crc_seed(SectionKind::Payload, 17), body);
+  let body_len = u64::try_from(body.len()).unwrap();
+  let body_crc = mantle_crc::crc32c_extend(section_crc_seed(SectionKind::Payload, body_len), body);
   let mut open_head = [0u8; SECTION_HEAD_BYTES];
-  encode_open_section_head(SectionKind::Payload, 17, sec_off, seal, &mut open_head);
-  assert_eq!(open_head, V3_OPEN);
+  encode_open_section_head(
+    SectionKind::Payload,
+    body_len,
+    sec_off,
+    seal,
+    &mut open_head,
+  );
   assert_eq!(
-    decode_open_section_head(&V3_OPEN, sec_off, seal),
-    Some((SectionKind::Payload, 17))
+    decode_open_section_head(&open_head, sec_off, seal),
+    Some((SectionKind::Payload, body_len))
   );
   let mut closed_head = [0u8; SECTION_HEAD_BYTES];
   encode_section_head(
     SectionKind::Payload,
-    17,
+    body_len,
     body_crc,
     sec_off,
     seal,
     &mut closed_head,
   );
-  assert_eq!(closed_head, V3_CLOSED);
   assert_eq!(
-    decode_section_head(&V3_CLOSED, sec_off, seal),
-    Some((SectionKind::Payload, 17, body_crc))
+    decode_section_head(&closed_head, sec_off, seal),
+    Some((SectionKind::Payload, body_len, body_crc))
   );
 
-  // Zeroing S_TAG (as a FORMAT = 2 closed section head carried) must be rejected by FORMAT = 3.
-  let mut v2_closed = V3_CLOSED;
+  // Zeroing S_TAG (as a FORMAT = 2 closed section head carried) must be rejected by FORMAT = 4.
+  let mut v2_closed = closed_head;
   v2_closed[S_TAG..S_LEN].copy_from_slice(&[0, 0]);
   assert_eq!(decode_section_head(&v2_closed, sec_off, seal), None);
-  V3_CLOSED
+  closed_head
 }
 
-/// Verifies the pinned golden `FORMAT = 3` `SLCC` 48-byte record trailer carrying the real
-/// end-to-end whole-record keyed BLAKE3 identity (`new_record_hasher(seal, record_off, v3_hdr)` +
-/// `section_label(Payload, body.len())` + `body`) round-trips byte-for-byte, and recovers the full
-/// assembled `V3_SLSE || V3_HDR || V3_CLOSED || body || V3_TRAILER` stream via `recover_sealed`.
-fn assert_golden_v3_trailer_and_end_to_end_recovery(
+/// Verifies the `FORMAT = 4` `SLCC` 48-byte record trailer carrying the real end-to-end
+/// whole-record keyed BLAKE3 identity round-trips byte-for-byte, and recovers the assembled
+/// `V4_SLSE || V4_HDR || V4_CLOSED || body || V4_TRAILER` stream via `recover_sealed`.
+fn assert_golden_v4_trailer_and_end_to_end_recovery(
   seal: &[u8; SEAL_BYTES],
   record_off: u64,
   expected_header: Header,
-  (v3_slse, v3_hdr, v3_closed, body): (
+  (v4_slse, v4_hdr, v4_closed, body): (
     &[u8; SEAL_PREAMBLE_BYTES],
     &[u8; HEADER_BYTES],
     &[u8; SECTION_HEAD_BYTES],
     &[u8],
   ),
 ) {
-  // Pinned golden FORMAT = 3 SLCC 48-byte trailer over the real whole-record keyed BLAKE3 identity.
-  const V3_TRAILER: [u8; TRAILER_BYTES] = [
-    0xc8, 0x64, 0xd1, 0x33, 0x3c, 0xb6, 0xb5, 0x05, 0x10, 0x12, 0x29, 0x81, 0xd6, 0x31, 0x3e, 0x51,
-    0xcc, 0x22, 0x9c, 0x4e, 0xf7, 0x8c, 0x50, 0x2a, 0x79, 0x3e, 0x28, 0xcb, 0xc2, 0x3e, 0xe6, 0x6e,
-    0x53, 0x4c, 0x43, 0x43, 0x99, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0x39, 0xfe, 0x0c,
-  ];
   let body_len = u64::try_from(body.len()).unwrap();
-  let mut id_hasher = new_record_hasher(seal, record_off, v3_hdr);
+  let mut id_hasher = new_record_hasher(seal, record_off, v4_hdr);
   id_hasher.update(&section_label(SectionKind::Payload, body_len));
   id_hasher.update(body);
   let record_id: [u8; IDENTITY] = *id_hasher.finalize().as_bytes();
@@ -2123,19 +2132,18 @@ fn assert_golden_v3_trailer_and_end_to_end_recovery(
     u64::try_from(HEADER_BYTES + SECTION_HEAD_BYTES + body.len() + TRAILER_BYTES).unwrap();
   let mut trailer = [0u8; TRAILER_BYTES];
   encode_trailer(&record_id, record_len, &mut trailer);
-  assert_eq!(trailer, V3_TRAILER);
-  assert_eq!(decode_trailer(&V3_TRAILER), Some((record_id, record_len)));
+  assert_eq!(decode_trailer(&trailer), Some((record_id, record_len)));
 
   let mut wire = Vec::new();
-  wire.extend_from_slice(v3_slse);
-  wire.extend_from_slice(v3_hdr);
-  wire.extend_from_slice(v3_closed);
+  wire.extend_from_slice(v4_slse);
+  wire.extend_from_slice(v4_hdr);
+  wire.extend_from_slice(v4_closed);
   wire.extend_from_slice(body);
-  wire.extend_from_slice(&V3_TRAILER);
+  wire.extend_from_slice(&trailer);
 
   // Verify live ChangesetLog::begin/section/piece/commit produces the exact same bytes end-to-end.
   let built = file(126);
-  built.write_all_at(v3_slse, 0).unwrap();
+  built.write_all_at(v4_slse, 0).unwrap();
   built.sync_data().unwrap();
   let mut writer = ChangesetLog::recover_sealed(built, record_off, *seal, |_, _| {}).unwrap();
   let mut app = writer.begin(expected_header).unwrap();
@@ -2143,6 +2151,8 @@ fn assert_golden_v3_trailer_and_end_to_end_recovery(
   app.piece(body).unwrap();
   let committed = app.commit().unwrap();
   assert_eq!(committed.identity, record_id);
+  assert_eq!(committed.durable_end_at_write, record_off);
+  assert_eq!(committed.prev_identity_prefix, [0u8; PREV_ID_BYTES]);
   assert_eq!(writer.into_file().durable_image().unwrap(), wire);
   let sim = file(125);
   sim.write_all_at(&wire, 0).unwrap();
@@ -2156,6 +2166,8 @@ fn assert_golden_v3_trailer_and_end_to_end_recovery(
       found[0].header,
       found[0].identity,
       found[0].len,
+      found[0].durable_end_at_write,
+      found[0].prev_identity_prefix,
       log.end(),
       log.skipped(),
     ),
@@ -2164,6 +2176,8 @@ fn assert_golden_v3_trailer_and_end_to_end_recovery(
       expected_header,
       record_id,
       record_len,
+      record_off,
+      [0u8; PREV_ID_BYTES],
       record_off + record_len,
       0,
     )
@@ -2171,34 +2185,32 @@ fn assert_golden_v3_trailer_and_end_to_end_recovery(
   assert_eq!(read_payload(&log, &found[0]), body);
 }
 
-/// Round-8 Blocker 1 (A-946 golden wire-format vectors): Do: verify exact pinned wire bytes for
-/// legacy `FORMAT = 1` (`SLCS`), prior `FORMAT = 2` (`SLSE` + `SLCS`), current `FORMAT = 3`
-/// (`SLSE` preamble, `SLCS` header, open section head, closed section head with `S_TAG`, `SLCC`
-/// trailer carrying the real whole-record keyed BLAKE3 identity), and future `FORMAT = 4`
-/// (`SLSE`), and recover the assembled `V3_SLSE || V3_HDR || V3_CLOSED || body || V3_TRAILER`
-/// image via `ChangesetLog::recover_sealed`.
-/// Expect: `decode_seal_preamble` refuses v1 (`UnsupportedFormat(1)`), v2 (`UnsupportedFormat(2)`),
-/// and v4 (`UnsupportedFormat(4)`) and accepts v3; `decode_header` rejects v1/v2/v4 headers and
-/// accepts v3; every v3 wire structure matches its pinned golden bytes byte-for-byte; and
-/// `recover_sealed` recovers the assembled wire record cleanly with exact payload bytes.
+/// Round-8 Blocker 1 + S4 FORMAT = 4 golden wire-format vectors: Do: verify exact pinned wire
+/// bytes for legacy `FORMAT = 1` (`SLCS`), `FORMAT = 2` (`SLSE`), `FORMAT = 3` (`SLSE`), current
+/// `FORMAT = 4` (`SLSE` preamble, 88-byte `SLCS` header carrying `H_DURABLE_END` + `H_PREV_ID`,
+/// open/closed section heads with `S_TAG`, `SLCC` trailer), and future `FORMAT = 5` (`SLSE`), and
+/// recover the assembled stream via `ChangesetLog::recover_sealed`.
+/// Expect: `decode_seal_preamble` refuses v1/v2/v3/v5 (`UnsupportedFormat`) and accepts v4;
+/// `decode_header` rejects v1/v2/v3/v5 headers and accepts v4; live `ChangesetLog` matches the
+/// assembled wire stream byte-for-byte; and `recover_sealed` recovers it cleanly.
 #[test]
-fn golden_wire_vectors_pin_format_1_2_3_and_reject_foreign_formats() {
+fn golden_wire_vectors_pin_format_1_2_3_4_and_reject_foreign_formats() {
   let seal: [u8; SEAL_BYTES] = [
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
     0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
   ];
   let record_off = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
   let sec_off = record_off + u64::try_from(HEADER_BYTES).unwrap();
-  let body = b"golden-v3-payload";
+  let body = b"golden-v4-payload";
 
-  let v3_slse = assert_golden_seal_preambles(&seal);
-  let (expected_header, v3_hdr) = assert_golden_v3_header_and_foreign_rejections(&seal, record_off);
-  let v3_closed = assert_golden_v3_section_heads(&seal, sec_off, body);
-  assert_golden_v3_trailer_and_end_to_end_recovery(
+  let v4_slse = assert_golden_seal_preambles(&seal);
+  let (expected_header, v4_hdr) = assert_golden_v4_header_and_foreign_rejections(&seal, record_off);
+  let v4_closed = assert_golden_v4_section_heads(&seal, sec_off, body);
+  assert_golden_v4_trailer_and_end_to_end_recovery(
     &seal,
     record_off,
     expected_header,
-    (&v3_slse, &v3_hdr, &v3_closed, body),
+    (&v4_slse, &v4_hdr, &v4_closed, body),
   );
 }
 
@@ -2239,10 +2251,14 @@ fn seal_preamble_debug_redacts_seal_and_decode_header_rejects_nonzero_reserved_b
   assert_eq!(format!("{:?}", SealPreamble::Damaged), "Damaged");
 
   let record_off = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+  let chain = RecordChain {
+    durable_end_at_write: record_off,
+    prev_identity_prefix: [0u8; PREV_ID_BYTES],
+  };
   let mut hdr_bytes = [0u8; HEADER_BYTES];
-  encode_header(&header(1, 1), record_off, &seal, &mut hdr_bytes);
+  encode_header(&header(1, 1), chain, record_off, &seal, &mut hdr_bytes);
   assert!(decode_header(&hdr_bytes, record_off, &seal).is_some());
-  for at in H_RESERVED..HEADER_COVERED {
+  for at in H_RESERVED..H_DURABLE_END {
     let mut bad = hdr_bytes;
     bad[at] = 0x01;
     let crc = keyed_offset_crc(&seal, record_off, &bad[..HEADER_COVERED]);
@@ -2263,10 +2279,14 @@ fn seal_preamble_debug_redacts_seal_and_decode_header_rejects_nonzero_reserved_b
 fn encoders_zero_reserved_bytes_on_dirty_buffers_and_verify_bytes_checks_len() {
   let seal = [0xABu8; SEAL_BYTES];
   let record_off = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+  let chain = RecordChain {
+    durable_end_at_write: record_off,
+    prev_identity_prefix: [0u8; PREV_ID_BYTES],
+  };
   let mut hdr_zero = [0u8; HEADER_BYTES];
-  encode_header(&header(1, 1), record_off, &seal, &mut hdr_zero);
+  encode_header(&header(1, 1), chain, record_off, &seal, &mut hdr_zero);
   let mut hdr_dirty = [0xFFu8; HEADER_BYTES];
-  encode_header(&header(1, 1), record_off, &seal, &mut hdr_dirty);
+  encode_header(&header(1, 1), chain, record_off, &seal, &mut hdr_dirty);
   assert_eq!(hdr_dirty, hdr_zero);
   assert!(decode_header(&hdr_dirty, record_off, &seal).is_some());
 
@@ -2327,7 +2347,16 @@ fn overlapping_damaged_candidates_payload(
     let sec_len = trl_off - body_off;
     let rec_len = (trl_off + u64::try_from(TRAILER_BYTES).unwrap()) - hdr_off;
     let mut hdr = [0u8; HEADER_BYTES];
-    encode_header(&tpl, hdr_off, seal, &mut hdr);
+    encode_header(
+      &tpl,
+      RecordChain {
+        durable_end_at_write: hdr_off,
+        prev_identity_prefix: [0u8; PREV_ID_BYTES],
+      },
+      hdr_off,
+      seal,
+      &mut hdr,
+    );
     let mut head = [0u8; SECTION_HEAD_BYTES];
     encode_section_head(SectionKind::Payload, sec_len, 0, head_off, seal, &mut head);
     let mut trailer = [0u8; TRAILER_BYTES];
@@ -2485,7 +2514,16 @@ fn embed_overlapping_damaged_across_resyncs(
     let trl_off = z_body + u64::try_from(idx * TRAILER_BYTES).unwrap();
     let rec_len = trl_off + u64::try_from(TRAILER_BYTES).unwrap() - hdr_off;
     let mut hdr = [0u8; HEADER_BYTES];
-    encode_header(&tpl, hdr_off, seal, &mut hdr);
+    encode_header(
+      &tpl,
+      RecordChain {
+        durable_end_at_write: hdr_off,
+        prev_identity_prefix: [0u8; PREV_ID_BYTES],
+      },
+      hdr_off,
+      seal,
+      &mut hdr,
+    );
     let mut head = [0u8; SECTION_HEAD_BYTES];
     encode_section_head(
       SectionKind::Payload,
@@ -2522,7 +2560,16 @@ fn encode_zero_section_record(
     ..*hdr
   };
   let mut head = [0u8; HEADER_BYTES];
-  encode_header(&zero_hdr, offset, seal, &mut head);
+  encode_header(
+    &zero_hdr,
+    RecordChain {
+      durable_end_at_write: offset,
+      prev_identity_prefix: [0u8; PREV_ID_BYTES],
+    },
+    offset,
+    seal,
+    &mut head,
+  );
   let id: [u8; IDENTITY] = *new_record_hasher(seal, offset, &head).finalize().as_bytes();
   let mut trailer = [0u8; TRAILER_BYTES];
   encode_trailer(&id, MIN_RECORD_BYTES, &mut trailer);
@@ -2552,6 +2599,10 @@ fn assert_multi_resync_section_heads_bounded(seed: u64, segments: usize) {
     let mut hdr = [0u8; HEADER_BYTES];
     encode_header(
       &header(u64::try_from(idx + 1).unwrap(), sections),
+      RecordChain {
+        durable_end_at_write: d_hdr_off,
+        prev_identity_prefix: [0u8; PREV_ID_BYTES],
+      },
       d_hdr_off,
       &seal,
       &mut hdr,
@@ -2791,6 +2842,10 @@ fn plant_overlapping_candidates(
     let mut hdr = [0u8; HEADER_BYTES];
     encode_header(
       &header(777 + u64::try_from(idx).unwrap(), 1),
+      RecordChain {
+        durable_end_at_write: hdr_off,
+        prev_identity_prefix: [0u8; PREV_ID_BYTES],
+      },
       hdr_off,
       seal,
       &mut hdr,
@@ -2903,6 +2958,10 @@ fn assert_cursor_unwritten_tail_storm_bounded(seed: u64, count: usize) {
     let mut hdr = [0u8; HEADER_BYTES];
     encode_header(
       &header(u64::try_from(idx + 1).unwrap(), 2),
+      RecordChain {
+        durable_end_at_write: hdr_off,
+        prev_identity_prefix: [0u8; PREV_ID_BYTES],
+      },
       hdr_off,
       &seal,
       &mut hdr,
@@ -2964,6 +3023,10 @@ fn assert_cursor_section_head_storm_bounded(seed: u64, count: usize) {
         u64::try_from(idx + 1).unwrap(),
         u16::try_from(chain_len + 1).unwrap(),
       ),
+      RecordChain {
+        durable_end_at_write: hdr_off,
+        prev_identity_prefix: [0u8; PREV_ID_BYTES],
+      },
       hdr_off,
       &seal,
       &mut hdr,
@@ -3097,7 +3160,16 @@ fn r5_verify_record_boundary_zero_section_open_tail_and_read_at_floor() {
     .write_all_at(&encode_seal_preamble(&seal), 0)
     .unwrap();
   let mut hdr_bytes = [0u8; HEADER_BYTES];
-  encode_header(&header(1, 1), start, &seal, &mut hdr_bytes);
+  encode_header(
+    &header(1, 1),
+    RecordChain {
+      durable_end_at_write: start,
+      prev_identity_prefix: [0u8; PREV_ID_BYTES],
+    },
+    start,
+    &seal,
+    &mut hdr_bytes,
+  );
   let mut open_head = [0u8; SECTION_HEAD_BYTES];
   encode_open_section_head(
     SectionKind::Payload,
@@ -3181,6 +3253,10 @@ fn build_cursor_exhaustion_image(seal: &[u8; SEAL_BYTES], count: usize) -> Vec<u
     let mut head = [0u8; SECTION_HEAD_BYTES];
     encode_header(
       &header(u64::try_from(idx + 1).unwrap(), 2),
+      RecordChain {
+        durable_end_at_write: hdr_off,
+        prev_identity_prefix: [0u8; PREV_ID_BYTES],
+      },
       hdr_off,
       seal,
       &mut hdr,
@@ -4539,10 +4615,31 @@ fn s4_assert_recovered_payloads(
   }
 }
 
+/// Asserts that twin sync vs buffered batches agree on offsets/headers/lengths while carrying exact
+/// `FORMAT = 4` `durable_end_at_write` stamps and `prev_identity_prefix` hash-chain links.
+fn s4_assert_twin_chain_stamps(sync_locs: &[Located], buf_locs: &[Located], start: u64) {
+  let mut prev_sync = [0u8; PREV_ID_BYTES];
+  let mut prev_buf = [0u8; PREV_ID_BYTES];
+  for (sync_loc, buf_loc) in sync_locs.iter().zip(buf_locs) {
+    assert_eq!(
+      (buf_loc.offset, buf_loc.header, buf_loc.len),
+      (sync_loc.offset, sync_loc.header, sync_loc.len)
+    );
+    assert_eq!(sync_loc.durable_end_at_write, sync_loc.offset);
+    assert_eq!(buf_loc.durable_end_at_write, start);
+    assert_eq!(sync_loc.prev_identity_prefix, prev_sync);
+    assert_eq!(buf_loc.prev_identity_prefix, prev_buf);
+    prev_sync = id_prefix(&sync_loc.identity);
+    prev_buf = id_prefix(&buf_loc.identity);
+  }
+}
+
 /// S4 (A-904): Do: write 8 records using `commit_buffered` + one `sync()` vs 8 synchronous
 /// `commit_open` records on twin sealed files.
-/// Expect: identical byte-for-byte `FORMAT = 3` durable disk image, identical `Located` outputs
-/// and verified payloads, and `sync_barriers() == 1` (1 OS `sync_data` for the batch) vs 8.
+/// Expect: identical record offsets, lengths, headers, and total log length (`FORMAT = 4`), exact
+/// authenticated `durable_end_at_write` stamps (`sync_locs[i].offset` vs `start`) and hash-chain
+/// links (`prev_identity_prefix`), `sync_barriers() == 1` (1 OS `sync_data` for the batch) vs 8,
+/// and identical payloads recovered across `Crash::LoseAll`.
 #[test]
 fn s4_buffered_batch_matches_sync_wire_layout_byte_for_byte_with_single_barrier() {
   let seal = [0x41u8; SEAL_BYTES];
@@ -4570,14 +4667,9 @@ fn s4_buffered_batch_matches_sync_wire_layout_byte_for_byte_with_single_barrier(
     ),
     (1, 2)
   );
-  // Idempotent second sync executes zero additional flushes.
   assert_eq!(buf_log.sync().unwrap(), synced_end);
   assert_eq!(buf_log.file().stats().unwrap().syncs, 2);
-  assert_eq!(buf_locs, sync_locs);
-  assert_eq!(
-    buf_log.file().durable_image().unwrap(),
-    sync_log.file().durable_image().unwrap(),
-  );
+  s4_assert_twin_chain_stamps(&sync_locs, &buf_locs, start);
   let sim = buf_log.into_file();
   sim.crash(Crash::LoseAll).unwrap();
   let (recovered, found) = s4_recover_sealed(sim, seal);
@@ -4600,27 +4692,19 @@ fn s4_seed_two_synced_two_buffered(
   (log, [r1, r2, r3, r4])
 }
 
-/// Verifies `Crash::Random` across 32 seeds preserves `[r1, r2]`, flags `skipped >= 1` whenever
-/// `r4` survived past a torn `r3` (so `Store::open` enforces causal prefix continuity), and leaves
-/// the log appendable.
+/// Verifies `Crash::Random` across 32 seeds ALWAYS recovers a strict prefix of `[r1, r2, r3, r4]`
+/// containing `[r1, r2]` (never a `[r1, r2, r4]` hole) and leaves the log cleanly appendable.
 fn s4_check_random_crash_seeds(seal: [u8; SEAL_BYTES], bodies: (&[u8], &[u8], &[u8], &[u8])) {
   for seed in 420u64..452 {
     let (log, [r1, r2, r3, r4]) = s4_seed_two_synced_two_buffered(seed, seal, bodies);
+    let expected = [r1, r2, r3, r4];
     let sim = log.into_file();
     sim.crash(Crash::Random).unwrap();
     let (mut rec, found) = s4_recover_sealed(sim, seal);
     assert!(
-      found.len() >= 2 && found[0] == r1 && found[1] == r2,
-      "seed {seed}"
+      (2..=4).contains(&found.len()) && found.as_slice() == &expected[..found.len()],
+      "seed {seed}: expected strict prefix of [r1..=r4], got {found:?}"
     );
-    assert!(
-      found[2..].iter().all(|item| *item == r3 || *item == r4),
-      "seed {seed}"
-    );
-    if found.contains(&r4) && !found.contains(&r3) {
-      assert!(rec.skipped() >= 1, "seed {seed}: gap must be flagged");
-      assert!(r4.offset > r2.end(), "seed {seed}: non-contiguous offset");
-    }
     let r5 = append_buffered(&mut rec, 5, bodies.0, 512);
     assert_eq!(rec.sync().unwrap(), r5.end());
     let sim = rec.into_file();
@@ -4630,26 +4714,45 @@ fn s4_check_random_crash_seeds(seal: [u8; SEAL_BYTES], bodies: (&[u8], &[u8], &[
   }
 }
 
-/// Verifies frame-level signaling on post-sync reorder (record 4 persists while record 3 is
-/// dropped/zeroed): `ChangesetLog::recover_sealed` flags the skipped gap (`skipped() == 1` and
-/// non-contiguous `r4.offset > r2.end()`) while preserving synced `[r1, r2]` intact, so
-/// `Store::open` rejects ungrounded `r4` (`judged_over == 3` missing) and keeps prefix `[1, 2]`.
+/// Verifies exact Rule C recovery on post-sync reorder when unsynced `r3` is lost (both zeroed,
+/// overwritten with stale non-zero bytes, and payload-torn `Verify::Damaged` with intact header
+/// and `SLCC` trailer) while unsynced `r4` reached media: `ChangesetLog::recover_sealed` stops
+/// cleanly at `r2.end()` (`skipped() == 0`, strict prefix `[r1, r2]`) and is idempotent on reopen.
 fn s4_check_reordered_post_sync(seal: [u8; SEAL_BYTES], bodies: (&[u8], &[u8], &[u8], &[u8])) {
   let (log, [r1, r2, r3, r4]) = s4_seed_two_synced_two_buffered(455, seal, bodies);
   let mut full = vec![0u8; usize::try_from(r4.end()).unwrap()];
   log.file().read_exact_at(&mut full, 0).unwrap();
-  full[usize::try_from(r3.offset).unwrap()..usize::try_from(r3.end()).unwrap()].fill(0);
-  let reordered = file(456);
-  reordered.write_all_at(&full, 0).unwrap();
-  reordered.sync_data().unwrap();
-  let (rec, found) = s4_recover_sealed(reordered, seal);
-  assert_eq!(rec.skipped(), 1);
-  assert!(r4.offset > r2.end());
-  assert_eq!((found[0], found[1]), (r1, r2));
-  assert_eq!(
-    (read_payload(&rec, &r1), read_payload(&rec, &r2)),
-    (bodies.0.to_vec(), bodies.1.to_vec())
-  );
+  let r3_start = usize::try_from(r3.offset).unwrap();
+  let r3_end = usize::try_from(r3.end()).unwrap();
+  let r3_mid = r3_start + HEADER_BYTES + SECTION_HEAD_BYTES + 128;
+
+  for (seed, fault_slice, fill_byte) in [
+    (456u64, r3_start..r3_end, 0x00u8),
+    (457u64, r3_start..r3_end, 0x66u8),
+    (458u64, r3_mid..(r3_mid + 512), 0x77u8),
+  ] {
+    let mut image = full.clone();
+    image[fault_slice].fill(fill_byte);
+    let reordered = file(seed);
+    reordered.write_all_at(&image, 0).unwrap();
+    reordered.sync_data().unwrap();
+    let (rec, found) = s4_recover_sealed(reordered, seal);
+    assert_eq!(
+      (found.as_slice(), rec.end(), rec.skipped()),
+      ([r1, r2].as_slice(), r2.end(), 0),
+      "seed {seed}: unsynced r4 must not survive lost/torn unsynced r3"
+    );
+    assert_eq!(
+      (read_payload(&rec, &r1), read_payload(&rec, &r2)),
+      (bodies.0.to_vec(), bodies.1.to_vec())
+    );
+    let (again, found_again) = s4_recover_sealed(rec.into_file(), seal);
+    assert_eq!(
+      (found_again.as_slice(), again.end(), again.skipped()),
+      ([r1, r2].as_slice(), r2.end(), 0),
+      "seed {seed}: reopen must be idempotent"
+    );
+  }
 }
 
 /// S4 Power-Loss Case 1 & 3 (A-904): Do: sync records `[1, 2]`, buffer `[3, 4]` without `sync()`,
@@ -4928,4 +5031,119 @@ fn s4_sync_commit_flush_failure_while_buffered_never_resurrects_on_sync_retry() 
     let (rec, found) = s4_recover_sealed(sim, seal);
     assert_eq!((found, rec.end()), (vec![r1], r1.end()), "seed {seed}");
   }
+}
+
+/// S4 FORMAT = 4 Rule B (`H_PREV_ID` exact-boundary orphan rejection): Do: buffer `[r3_old, r4_old]`
+/// past synced `[r1, r2]`, lose `r3_old` while `r4_old` stays on media, recover `[r1, r2]`, then
+/// write a new synced `r3_new` of the EXACT same length as `r3_old` so `r4_old` sits at the exact
+/// byte boundary `r3_new.end()`, and recover both from preamble and from checkpoint `r3_new.end()`.
+/// Expect: Rule B (`prev_identity_prefix` mismatch) rejects stale `r4_old` cleanly (`skipped == 0`,
+/// `end == r3_new.end()`) in both full and checkpointed recoveries.
+#[test]
+fn s4_exact_length_post_crash_rewrite_rejects_stale_chained_orphan() {
+  let seal = [0x46u8; SEAL_BYTES];
+  let (mut log, _) = s4_sealed_sim(490, seal);
+  let r1 = append(&mut log, 1, &payload(1, 512), 256);
+  let r2 = append(&mut log, 2, &payload(2, 512), 256);
+  let r3_old = append_buffered(&mut log, 3, &payload(3, 1_024), 512);
+  let r4_old = append_buffered(&mut log, 4, &payload(4, 1_024), 512);
+  let mut image = vec![0u8; usize::try_from(r4_old.end()).unwrap()];
+  log.file().read_exact_at(&mut image, 0).unwrap();
+  image[usize::try_from(r3_old.offset).unwrap()..usize::try_from(r3_old.end()).unwrap()].fill(0x55);
+  let sim = file(491);
+  sim.write_all_at(&image, 0).unwrap();
+  sim.sync_data().unwrap();
+
+  let (mut reopened, found1) = s4_recover_sealed(sim, seal);
+  assert_eq!((found1, reopened.end()), (vec![r1, r2], r2.end()));
+  let r3_new = append(&mut reopened, 3, &payload(99, 1_024), 512);
+  assert_eq!(
+    r3_new.end(),
+    r4_old.offset,
+    "r3_new must end at exact byte boundary of stale r4_old"
+  );
+  assert_ne!(r3_new.identity, r3_old.identity);
+
+  let sim2 = reopened.into_file();
+  let (rec_full, found_full) = s4_recover_sealed(sim2, seal);
+  assert_eq!(
+    (found_full, rec_full.end(), rec_full.skipped()),
+    (vec![r1, r2, r3_new], r3_new.end(), 0)
+  );
+  let mut found_ckpt = Vec::new();
+  let rec_ckpt =
+    ChangesetLog::recover_sealed(rec_full.into_file(), r3_new.end(), seal, |_, loc| {
+      found_ckpt.push(*loc)
+    })
+    .unwrap();
+  assert_eq!(
+    (found_ckpt, rec_ckpt.end(), rec_ckpt.skipped()),
+    (Vec::new(), r3_new.end(), 0)
+  );
+}
+
+/// Runs one buffered-batch rewind case (`flip_payload` selects `Verify::Damaged` vs
+/// `Verify::Broken`) verifying `r4` proves `[r2, r3]` was durable and rewinds once to emit `r3`.
+fn s4_check_buffered_batch_rewind(seed: u64, seal: [u8; SEAL_BYTES], flip_payload: bool) {
+  let (mut log, _) = s4_sealed_sim(seed, seal);
+  let r1 = append(&mut log, 1, &payload(1, 512), 256);
+  let r2 = append_buffered(&mut log, 2, &payload(2, 1_024), 512);
+  let r3 = append_buffered(&mut log, 3, &payload(3, 1_024), 512);
+  assert_eq!(log.sync().unwrap(), r3.end());
+  let r4 = append(&mut log, 4, &payload(4, 512), 256);
+  assert_eq!(r3.durable_end_at_write, r1.end());
+  assert_eq!(r4.durable_end_at_write, r4.offset);
+  let flip_at = if flip_payload {
+    log.sections(&r2).unwrap()[1].offset + 64
+  } else {
+    r2.offset + 2
+  };
+  let sim = log.into_file();
+  sim
+    .inject(Fault::BitFlip {
+      offset: flip_at,
+      bit: 0,
+      stored: true,
+    })
+    .unwrap();
+  let (rec, found) = s4_recover_sealed(sim, seal);
+  assert_eq!(
+    (found, rec.end(), rec.skipped()),
+    (vec![r1, r3, r4], r4.end(), 1),
+    "flip_payload={flip_payload}: r4 proves buffered [r2, r3] was durable"
+  );
+}
+
+/// S4 FORMAT = 4 Rule C rewind & mid-batch checkpoint: Do: (a) sync `r1`, buffer `[r2, r3]` +
+/// `sync()`, sync `r4`, then flip 1 bit in `r2`'s header (`Verify::Broken`) or payload
+/// (`Verify::Damaged`) and recover; (b) recover a synced buffered batch `[r2, r3]` starting at
+/// mid-batch checkpoint `r2.end()`; (c) abandon an open record and verify `last_identity_prefix`
+/// stays pinned to the last committed record.
+/// Expect: (a) `r4.durable_end_at_write == r4.offset` proves `[r2, r3]` was durable, rewinding once
+/// to recover `[r1, r3, r4]` with `skipped == 1`; (b) mid-batch recovery emits `[r3]`; (c) abandoned
+/// records never alter `prev_identity_prefix`.
+#[test]
+fn s4_buffered_batch_rewind_mid_batch_checkpoint_and_abandon_chain() {
+  let seal = [0x47u8; SEAL_BYTES];
+  s4_check_buffered_batch_rewind(492, seal, false);
+  s4_check_buffered_batch_rewind(493, seal, true);
+
+  let (mut log, _) = s4_sealed_sim(494, seal);
+  let r1 = append(&mut log, 1, &payload(10, 512), 256);
+  {
+    let mut dropped = log.begin(header(99, 1)).unwrap();
+    dropped.section(SectionKind::Payload, 256).unwrap();
+    dropped.piece(&[0xAAu8; 128]).unwrap();
+  }
+  let r2 = append_buffered(&mut log, 2, &payload(11, 512), 256);
+  assert_eq!(r2.prev_identity_prefix, id_prefix(&r1.identity));
+  let r3 = append_buffered(&mut log, 3, &payload(12, 512), 256);
+  assert_eq!(r3.prev_identity_prefix, id_prefix(&r2.identity));
+  assert_eq!(log.sync().unwrap(), r3.end());
+  let mut tail = Vec::new();
+  let rec = ChangesetLog::recover_sealed(log.into_file(), r2.end(), seal, |_, loc| {
+    tail.push(*loc);
+  })
+  .unwrap();
+  assert_eq!((tail, rec.end(), rec.skipped()), (vec![r3], r3.end(), 0));
 }

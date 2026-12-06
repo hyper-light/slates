@@ -64,10 +64,10 @@ use slates_land::store_root::{StoreRoot, StoreRootRefusal};
 
 use crate::log::{
   Appending, BoundaryHint, ChangesetLog, HEADER_BYTES, Header, Located, LogError, MIN_RECORD_BYTES,
-  SEAL_BYTES, SEAL_PREAMBLE_BYTES, SECTION_HEAD_BYTES, Seal, SealPreamble, Section, SectionCrc,
-  SectionKind, SyncPolicy, TRAILER_BYTES, Tool, decode_seal_preamble, encode_seal_preamble,
-  has_valid_record_at, sections_in, verified_identity_of_section, verify_record_boundary_at,
-  verify_seal_matches_log,
+  PREV_ID_BYTES, SEAL_BYTES, SEAL_PREAMBLE_BYTES, SECTION_HEAD_BYTES, Seal, SealPreamble, Section,
+  SectionCrc, SectionKind, SyncPolicy, TRAILER_BYTES, Tool, decode_seal_preamble,
+  encode_seal_preamble, has_valid_record_at, sections_in, verified_identity_of_section,
+  verify_record_boundary_at, verify_seal_matches_log,
 };
 use crate::staging::{Identity, Staging};
 
@@ -169,10 +169,6 @@ const MIN_STORE_EXTENTS: u64 = 5;
 const SEAL_CHECK_SCAN_LIMIT: usize = 2;
 /// What names the pending-buffered landing queue's refusal at its memory bound.
 const BUFFERED_LANDINGS: &str = "buffered store landings";
-/// Format: standard 512-byte storage sector atomicity width used during `Store::open` replay to
-/// distinguish unpersisted power-loss gaps (all-zero leading or aligned sectors) from post-commit
-/// single-bit media faults (A-946 vs S4 / A-904).
-const POWER_LOSS_SECTOR_BYTES: u64 = 512;
 
 /// What the store may hold, from its caller: the memory its shard lends it and the disk its grant allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -742,6 +738,56 @@ impl PendingBuffered {
   }
 }
 
+/// O(1) tracker of committed log spans whose rows have already been applied into `rows`
+/// (through [`Store::open`], [`Store::land`], [`Store::commit_landing`], [`Store::sync`], or
+/// [`Store::applied`]), so calling [`Store::applied`] on an already-synced record verifies its
+/// frame without re-applying rows or resurrecting forgotten changesets.
+#[derive(Clone, Copy, Debug, Default)]
+struct AppliedSpans {
+  /// Exclusive log end offset up to which every committed record has already been applied.
+  through: u64,
+  /// Most recent contiguous span applied past an earlier unapplied direct `Appending::commit`.
+  last_synced: Option<(u64, u64)>,
+}
+
+impl AppliedSpans {
+  fn new(through: u64) -> Self {
+    Self {
+      through,
+      last_synced: None,
+    }
+  }
+
+  fn contains(&self, located: &Located) -> bool {
+    located.end() <= self.through
+      || self
+        .last_synced
+        .is_some_and(|(start, end)| located.offset >= start && located.end() <= end)
+  }
+
+  fn note_applied(&mut self, start: u64, end: u64) {
+    if start <= self.through && end > self.through {
+      self.through = end;
+      if let Some((sync_start, sync_end)) = self.last_synced
+        && sync_start <= self.through
+      {
+        self.through = self.through.max(sync_end);
+        self.last_synced = None;
+      }
+      return;
+    }
+    if end <= self.through {
+      return;
+    }
+    self.last_synced = match self.last_synced {
+      Some((prev_start, prev_end)) if start <= prev_end && end >= prev_start => {
+        Some((prev_start.min(start), prev_end.max(end)))
+      }
+      _ => Some((start, end)),
+    };
+  }
+}
+
 /// The store, open.
 #[derive(Debug)]
 pub struct Store {
@@ -773,6 +819,8 @@ pub struct Store {
   /// Buffered landings whose `SLCC` trailers are written in [`LOG_FILE`] awaiting [`Store::sync`]
   /// (keeping `rows`, `A`, and checkpoints fenced at or below `durable_end`, S4 / A-904).
   pending_buffered: PendingBuffered,
+  /// O(1) tracker of committed log spans already applied into `rows`.
+  applied_spans: AppliedSpans,
   /// Non-vacuity counter of buffered landings synced through [`Store::sync`] or a following
   /// synchronous commit barrier (S4 / A-904).
   buffered_landings_synced: u64,
@@ -1176,7 +1224,11 @@ impl Store {
     commit_open_landing_in(
       &mut self.log,
       &mut self.rows,
-      (&mut self.open_payloads, &mut self.pending_buffered),
+      (
+        &mut self.open_payloads,
+        &mut self.pending_buffered,
+        &mut self.applied_spans,
+      ),
       policy,
       (
         self.page_size,
@@ -1200,7 +1252,7 @@ impl Store {
     sync_pending_in(
       &mut self.log,
       &mut self.rows,
-      &mut self.pending_buffered,
+      (&mut self.pending_buffered, &mut self.applied_spans),
       (self.page_size, self.memory_budget),
       &mut self.value,
       (
@@ -1221,6 +1273,10 @@ impl Store {
   /// are read back from the log, as a recovery's replay reads them, so a changeset landed a slice at a time gets every row
   /// `land` puts (`C`, `P`/`B` for each keyed section, `T`/`H`/`I`/`K` from its `Texts`; w-perf's finding).
   ///
+  /// If `located` was already applied (for example by [`Store::sync`] or a prior [`Store::applied`]),
+  /// its frame in [`LOG_FILE`] is still verified (so forged descriptors refuse [`LogError::Corrupt`])
+  /// and no rows are re-applied (so a forgotten changeset is never resurrected).
+  ///
   /// The apply runs once over a [`StagedRows`] buffer of the rows and reaches the engine only when
   /// it finished: a damaged row anywhere it reads refuses [`StoreError::BadRow`] with no row and no
   /// in-memory index state changed (A-946 R19).
@@ -1232,6 +1288,9 @@ impl Store {
     }
     if self.has_pending_buffered() {
       self.sync()?;
+    }
+    if self.applied_spans.contains(located) {
+      return verify_located_in_log(&self.log, located);
     }
     let mut buffer = Vec::new();
     let seal = self.log.seal();
@@ -1256,7 +1315,11 @@ impl Store {
     if ran.is_err() {
       self.corrupt_rows_skipped = skipped_before;
     }
-    self.index_state.settle(ran)
+    self.index_state.settle(ran)?;
+    self
+      .applied_spans
+      .note_applied(located.offset, located.end());
+    Ok(())
   }
 
   /// Lands a changeset whose sections are `sections`, each bytes the caller holds or a content staged in `staging`
@@ -2996,69 +3059,6 @@ fn try_consolidate_if_room<F: BlockFile>(rows: &mut ShardDb<F>) -> Result<bool, 
   }
 }
 
-/// Returns `true` when `[offset, offset + len)` in `file` consists solely of zero bytes, reading
-/// into `buffer` in one bounded read (`len <= POWER_LOSS_SECTOR_BYTES`).
-fn sector_slice_all_zero<F: BlockFile>(
-  file: &F,
-  offset: u64,
-  len: u64,
-  buffer: &mut Vec<u8>,
-) -> Result<bool, StoreError> {
-  let take = usize::try_from(len).map_err(|_| LogError::TooLarge)?;
-  buffer.resize(take, 0);
-  file.read_exact_at(buffer, offset)?;
-  Ok(buffer.iter().all(|byte| *byte == 0))
-}
-
-/// Returns `true` when skipped span `[gap_start, gap_end)` contains an unpersisted zeroed sector
-/// characteristic of power-loss write reordering of unsynced buffered records: either its leading
-/// sector slice `[gap_start, min(gap_end, next_sector_boundary(gap_start)))` is all zero, or any
-/// complete [`POWER_LOSS_SECTOR_BYTES`]-aligned sector inside `[gap_start, gap_end)` is all zero.
-/// Post-commit single-bit media faults in headers, section heads, or payloads leave the leading
-/// `SLCS` byte and sectors non-zero, preserving A-946 media-fault isolation.
-fn span_has_unpersisted_zero_sector<F: BlockFile>(
-  file: &F,
-  (gap_start, gap_end): (u64, u64),
-  buffer: &mut Vec<u8>,
-) -> Result<bool, StoreError> {
-  if gap_end <= gap_start {
-    return Ok(false);
-  }
-  let next_boundary = gap_start
-    .checked_div(POWER_LOSS_SECTOR_BYTES)
-    .and_then(|idx| idx.checked_add(1))
-    .and_then(|next| next.checked_mul(POWER_LOSS_SECTOR_BYTES))
-    .ok_or(LogError::TooLarge)?;
-  let lead_end = gap_end.min(next_boundary);
-  let lead_len = lead_end.saturating_sub(gap_start);
-  if sector_slice_all_zero(file, gap_start, lead_len, buffer)? {
-    return Ok(true);
-  }
-  let mut at = lead_end;
-  while at
-    .checked_add(POWER_LOSS_SECTOR_BYTES)
-    .is_some_and(|end| end <= gap_end)
-  {
-    if sector_slice_all_zero(file, at, POWER_LOSS_SECTOR_BYTES, buffer)? {
-      return Ok(true);
-    }
-    at = at
-      .checked_add(POWER_LOSS_SECTOR_BYTES)
-      .ok_or(LogError::TooLarge)?;
-  }
-  Ok(false)
-}
-
-/// Returns `true` when `located` declares no prior changeset (`judged_over == 0`) or its
-/// declared predecessor `(repository, judged_over)` is already indexed in `rows`.
-fn has_causal_predecessor(rows: &mut dyn RowStore, located: &Located) -> Result<bool, StoreError> {
-  if located.header.judged_over == 0 {
-    return Ok(true);
-  }
-  let key = changeset_key(located.header.repository, located.header.judged_over);
-  Ok(changeset_row(rows, &key)?.is_some())
-}
-
 /// Mutable state threaded through [`replay_one_record`] during [`open_and_replay`].
 struct ReplayCursor<'a> {
   value: &'a mut Vec<u8>,
@@ -3067,14 +3067,10 @@ struct ReplayCursor<'a> {
   index_state: &'a mut StoreIndexState,
   last_consolidated: &'a mut Option<u64>,
   next_cut: &'a mut Option<u64>,
-  expected_next_offset: &'a mut u64,
-  saw_unpersisted_gap: &'a mut bool,
 }
 
-/// Applies one recovered record during [`open_and_replay`]: when recovery crossed an unpersisted
-/// zeroed power-loss gap (`saw_unpersisted_gap`), rejects any record whose declared `judged_over`
-/// predecessor is missing from `rows` (preserving per-repository causal prefixes under unsynced
-/// power-loss reordering while keeping A-946 post-commit media-fault isolation intact).
+/// Applies one verified record emitted by [`ChangesetLog::recover_sealed`] during
+/// [`open_and_replay`].
 fn replay_one_record<F: BlockFile>(
   file: &F,
   rows: &mut ShardDb<F>,
@@ -3083,25 +3079,6 @@ fn replay_one_record<F: BlockFile>(
   consolidate_until: Option<u64>,
   cursor: &mut ReplayCursor<'_>,
 ) -> Result<(), StoreError> {
-  let expected = *cursor.expected_next_offset;
-  *cursor.expected_next_offset = located.end();
-  if !*cursor.saw_unpersisted_gap
-    && located.offset > expected
-    && span_has_unpersisted_zero_sector(file, (expected, located.offset), cursor.buffer)?
-  {
-    *cursor.saw_unpersisted_gap = true;
-  }
-  if *cursor.saw_unpersisted_gap && !has_causal_predecessor(rows, located)? {
-    slates_machine::log_line!(
-      "slates-store: skipped ungrounded record repo={} seq={} judged_over={} at offset {} after unpersisted power-loss gap",
-      located.header.repository,
-      located.header.sequence,
-      located.header.judged_over,
-      located.offset
-    );
-    *cursor.corrupt_rows_skipped = cursor.corrupt_rows_skipped.saturating_add(1);
-    return Ok(());
-  }
   let end = applied.max(located.end());
   let bounds = committed_log_bounds(end)?;
   let mut staged = StagedRows::new(rows, bounds, memory_budget);
@@ -3171,8 +3148,6 @@ fn open_and_replay(
   }
   let mut last_consolidated: Option<u64> = None;
   let mut tail_replayed = false;
-  let mut expected_next_offset = replay_from;
-  let mut saw_unpersisted_gap = false;
   let mut buffer = Vec::new();
   let memory_budget = usize::try_from(sizing.disk).unwrap_or(usize::MAX);
   let pending_memory_budget = sizing.memory;
@@ -3186,8 +3161,6 @@ fn open_and_replay(
         index_state: &mut index_state,
         last_consolidated: &mut last_consolidated,
         next_cut: &mut next_cut,
-        expected_next_offset: &mut expected_next_offset,
-        saw_unpersisted_gap: &mut saw_unpersisted_gap,
       };
       replayed = replay_one_record(
         file,
@@ -3244,6 +3217,7 @@ fn open_and_replay(
 /// preamble if needed, checkpoints staged index upgrades, and checkpoints a replayed tail or a
 /// deferred grant row ([`Store::checkpoint_replayed`]) so the next open replays nothing.
 fn finish_open(root: StoreRoot, replayed: ReplayedStore) -> Result<Store, StoreError> {
+  let applied_through = replayed.log.durable_end();
   let mut store = Store {
     root,
     log: replayed.log,
@@ -3257,6 +3231,7 @@ fn finish_open(root: StoreRoot, replayed: ReplayedStore) -> Result<Store, StoreE
     scan: ScanScratch::default(),
     open_payloads: OpenPayloads::default(),
     pending_buffered: PendingBuffered::default(),
+    applied_spans: AppliedSpans::new(applied_through),
     buffered_landings_synced: 0,
     preamble_sync_barriers: replayed.preamble_sync_barriers,
     index_state: replayed.index_state,
@@ -3998,8 +3973,31 @@ fn sections_of<F: BlockFile>(
     identity: row.identity,
     len: row.len,
     flush_ns: 0,
+    durable_end_at_write: 0,
+    prev_identity_prefix: [0u8; PREV_ID_BYTES],
   };
   Ok(sections_in(file, &located, seal)?)
+}
+
+/// Verifies that `located` names an intact committed record in `log` (offset in bounds, header
+/// matches `located.header`, and `SLCC` trailer matches `located.len` and `located.identity`).
+fn verify_located_in_log<F: BlockFile>(
+  log: &ChangesetLog<F>,
+  located: &Located,
+) -> Result<(), StoreError> {
+  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
+  if located.offset < preamble_len || located.end() > log.end() {
+    return Err(StoreError::Log(LogError::Corrupt(
+      "a record outside the committed log range",
+    )));
+  }
+  let seal = log.seal();
+  let header = crate::log::header_in(log.file(), located.offset, log.end(), &seal)?;
+  if header != located.header {
+    return Err(StoreError::Log(LogError::Corrupt("a changeset's header")));
+  }
+  crate::log::verify_trailer_in(log.file(), log.end(), located)?;
+  Ok(())
 }
 
 /// Returns `(offset, end)` of `C[repository, sequence]` in 1 point lookup (used by cold O(1)-RAM
@@ -5199,7 +5197,11 @@ fn commit_direct_sync_landing_in<F: BlockFile>(
 fn commit_open_landing_in<F: BlockFile>(
   log: &mut ChangesetLog<F>,
   rows: &mut ShardDb<F>,
-  (open_payloads, pending_buffered): (&mut OpenPayloads, &mut PendingBuffered),
+  (open_payloads, pending_buffered, applied_spans): (
+    &mut OpenPayloads,
+    &mut PendingBuffered,
+    &mut AppliedSpans,
+  ),
   policy: SyncPolicy,
   (page_size, memory_budget, pending_memory_budget): (usize, usize, usize),
   value: &mut Vec<u8>,
@@ -5212,14 +5214,16 @@ fn commit_open_landing_in<F: BlockFile>(
   let known_keyed = open_payloads.finish();
   let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
   if policy == SyncPolicy::Sync && pending_buffered.is_empty() {
-    return commit_direct_sync_landing_in(
+    let located = commit_direct_sync_landing_in(
       log,
       rows,
       known_keyed,
       (preamble_len, page_size, memory_budget),
       value,
       (corrupt_rows_skipped, index_state),
-    );
+    )?;
+    applied_spans.note_applied(located.offset, located.end());
+    return Ok(located);
   }
   let was_buffered = policy == SyncPolicy::Buffered;
   let pending_ref: &PendingBuffered = pending_buffered;
@@ -5255,7 +5259,7 @@ fn commit_open_landing_in<F: BlockFile>(
   drain_pending_entries(
     log,
     rows,
-    pending_buffered,
+    (pending_buffered, applied_spans),
     (preamble_len, page_size, memory_budget),
     value,
     (corrupt_rows_skipped, index_state, buffered_landings_synced),
@@ -5325,7 +5329,7 @@ fn apply_one_pending_entry<F: BlockFile>(
 fn drain_pending_entries<F: BlockFile>(
   log: &ChangesetLog<F>,
   rows: &mut ShardDb<F>,
-  pending_buffered: &mut PendingBuffered,
+  (pending_buffered, applied_spans): (&mut PendingBuffered, &mut AppliedSpans),
   (preamble_len, page_size, memory_budget): (u64, usize, usize),
   value: &mut Vec<u8>,
   (corrupt_rows_skipped, index_state, buffered_landings_synced): (
@@ -5348,6 +5352,7 @@ fn drain_pending_entries<F: BlockFile>(
     ) {
       Ok(applied) => {
         pending_buffered.note_applied(&applied);
+        applied_spans.note_applied(applied.offset, applied.end());
         if was_buffered {
           *buffered_landings_synced = buffered_landings_synced.saturating_add(1);
         }
@@ -5368,7 +5373,7 @@ fn drain_pending_entries<F: BlockFile>(
 fn sync_pending_in<F: BlockFile>(
   log: &mut ChangesetLog<F>,
   rows: &mut ShardDb<F>,
-  pending_buffered: &mut PendingBuffered,
+  (pending_buffered, applied_spans): (&mut PendingBuffered, &mut AppliedSpans),
   (page_size, memory_budget): (usize, usize),
   value: &mut Vec<u8>,
   (corrupt_rows_skipped, index_state, buffered_landings_synced): (
@@ -5395,7 +5400,7 @@ fn sync_pending_in<F: BlockFile>(
   drain_pending_entries(
     log,
     rows,
-    pending_buffered,
+    (pending_buffered, applied_spans),
     (preamble_len, page_size, memory_budget),
     value,
     (corrupt_rows_skipped, index_state, buffered_landings_synced),

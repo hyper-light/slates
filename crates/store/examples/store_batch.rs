@@ -1,4 +1,4 @@
-//! Multi-segment `FORMAT = 3` store batch benchmark driver (S4 / A-904).
+//! Multi-segment `FORMAT = 4` store batch benchmark driver (S4 / A-904).
 //!
 //! Drives [`Store::land`] (`--mode per-segment`) vs [`Store::land_buffered`] + [`Store::sync`]
 //! (`--mode buffered`) over a real granted [`Store`] directory, verifies reopen recovery, row
@@ -18,16 +18,14 @@ use slates_store::log::{FORMAT, Header, Located, SectionKind, Tool};
 use slates_store::staging::{Identity, Staging};
 use slates_store::store::{Contents, PIECE_BYTES, Sizing, Store};
 
-/// Derived: engine memtable and pending-buffered memory loan (`512 * PIECE_BYTES` = 32 MiB), sized
-/// so batch runs stay bounded while holding multi-thousand-segment `C`/`P`/`B` rows without
-/// premature memtable thrashing.
-const ENGINE_MEMORY: usize = 512 * PIECE_BYTES;
 /// Shape: engine disk allowance for the benchmark store (1 GiB).
 const ENGINE_DISK: u64 = 1 << 30;
 /// Shape: engine extent size matching existing `slates-store` benchmarks and tests (128 KiB).
 const ENGINE_EXTENT_BYTES: u64 = 128 << 10;
 /// Shape: engine trunk fanout matching existing `slates-store` benchmarks and tests.
 const ENGINE_FANOUT: usize = 8;
+/// Format: keyed sections per benchmark segment (`SectionKind::Record` + `SectionKind::Payload`).
+const KEYED_SECTIONS_PER_SEGMENT: usize = 2;
 /// Shape: repository identifier used for the benchmark batch's grant and changesets.
 const REPO_ID: u64 = 1;
 /// Shape: splitmix64 Weyl sequence increment for deterministic non-sparse payload bytes.
@@ -66,6 +64,7 @@ struct Args {
   dir: PathBuf,
   segments: usize,
   seg_bytes: usize,
+  engine_memory: usize,
   mode: Mode,
 }
 
@@ -109,7 +108,59 @@ fn parse_mode(raw: &str) -> Result<Mode, String> {
   }
 }
 
-/// Validates parsed CLI bounds against [`ENGINE_MEMORY`] and [`ENGINE_DISK`] so hostile or
+/// Derived: one full trunk fanout of extents (`ENGINE_EXTENT_BYTES * ENGINE_FANOUT` = 1 MiB) and
+/// the two-level trunk fanout fraction of the disk grant
+/// (`ENGINE_DISK / (ENGINE_FANOUT * ENGINE_FANOUT)` = 16 MiB).
+fn engine_memory_bounds() -> Result<(usize, usize), String> {
+  let extent = usize::try_from(ENGINE_EXTENT_BYTES)
+    .map_err(|_| "ENGINE_EXTENT_BYTES past usize".to_owned())?;
+  let min_mem = extent
+    .checked_mul(ENGINE_FANOUT)
+    .ok_or_else(|| "min engine memory overflow".to_owned())?;
+  let fanout_sq = u64::try_from(
+    ENGINE_FANOUT
+      .checked_mul(ENGINE_FANOUT)
+      .ok_or_else(|| "fanout^2 overflow".to_owned())?,
+  )
+  .map_err(|_| "fanout^2 past u64".to_owned())?;
+  let max_mem = ENGINE_DISK
+    .checked_div(fanout_sq)
+    .and_then(|bytes| usize::try_from(bytes).ok())
+    .ok_or_else(|| "max engine memory overflow".to_owned())?;
+  Ok((min_mem, max_mem))
+}
+
+/// Derived: computes the engine memtable and pending-buffered RAM loan from the batch's
+/// `(segments, seg_bytes)` geometry (`segments * (record + keyed sections + multi-piece B digests)`
+/// doubled for memtable headroom, clamped to `[min_mem, max_mem]`).
+fn derive_engine_memory(
+  segments: usize,
+  seg_bytes: usize,
+  (min_mem, max_mem): (usize, usize),
+) -> Result<usize, String> {
+  let pieces = seg_bytes.div_ceil(PIECE_BYTES);
+  let block_digests = if seg_bytes > PIECE_BYTES { pieces } else { 0 };
+  let per_segment = size_of::<(Located, Identity)>()
+    .checked_add(
+      KEYED_SECTIONS_PER_SEGMENT
+        .saturating_add(block_digests)
+        .checked_mul(size_of::<Identity>())
+        .ok_or_else(|| "per-segment metadata size overflows usize".to_owned())?,
+    )
+    .ok_or_else(|| "per-segment metadata size overflows usize".to_owned())?;
+  let batch_meta = segments
+    .checked_mul(per_segment)
+    .and_then(|bytes| bytes.checked_mul(KEYED_SECTIONS_PER_SEGMENT))
+    .ok_or_else(|| "batch metadata size overflows usize".to_owned())?;
+  if batch_meta > max_mem {
+    return Err(format!(
+      "--segments {segments} metadata budget ({batch_meta} B) exceeds max engine memory {max_mem}"
+    ));
+  }
+  Ok(batch_meta.max(min_mem))
+}
+
+/// Validates parsed CLI bounds against the derived memory ceiling and [`ENGINE_DISK`] so hostile or
 /// oversized arguments fail cleanly before any buffer reservation.
 fn validate_args(
   dir: PathBuf,
@@ -117,19 +168,21 @@ fn validate_args(
   seg_bytes: usize,
   mode: Mode,
 ) -> Result<Args, String> {
-  if seg_bytes > ENGINE_MEMORY {
+  let (min_mem, max_mem) = engine_memory_bounds()?;
+  if seg_bytes > max_mem {
     return Err(format!(
-      "--bytes {seg_bytes} exceeds engine memory budget {ENGINE_MEMORY}"
+      "--bytes {seg_bytes} exceeds max engine memory budget {max_mem}"
     ));
   }
   let record_vec_bytes = segments
     .checked_mul(size_of::<(Located, Identity)>())
     .ok_or_else(|| format!("--segments {segments} overflows record table size"))?;
-  if record_vec_bytes > ENGINE_MEMORY {
+  if record_vec_bytes > max_mem {
     return Err(format!(
-      "--segments {segments} record index ({record_vec_bytes} B) exceeds engine memory budget {ENGINE_MEMORY}"
+      "--segments {segments} record index ({record_vec_bytes} B) exceeds max engine memory budget {max_mem}"
     ));
   }
+  let engine_memory = derive_engine_memory(segments, seg_bytes, (min_mem, max_mem))?;
   let seg_u64 = u64::try_from(segments).map_err(|_| "--segments past u64".to_owned())?;
   let bytes_u64 = u64::try_from(seg_bytes).map_err(|_| "--bytes past u64".to_owned())?;
   let total_bytes = seg_u64
@@ -144,6 +197,7 @@ fn validate_args(
     dir,
     segments,
     seg_bytes,
+    engine_memory,
     mode,
   })
 }
@@ -198,8 +252,8 @@ fn fill_segment_payload(sequence: u64, buf: &mut [u8]) {
   }
 }
 
-/// Opens the store at `dir` under its standing grant with [`Sizing`] derived from the shape constants.
-fn open_bench_store(dir: &Path) -> Result<Store, String> {
+/// Opens the store at `dir` under its standing grant with [`Sizing`] derived from the batch geometry.
+fn open_bench_store(dir: &Path, engine_memory: usize) -> Result<Store, String> {
   let target = StoreRoot::identify(dir).map_err(|error| format!("identify store dir: {error}"))?;
   let grant = StoreGrant {
     repository: REPO_ID,
@@ -210,7 +264,7 @@ fn open_bench_store(dir: &Path) -> Result<Store, String> {
   Store::open(
     root,
     Sizing {
-      memory: ENGINE_MEMORY,
+      memory: engine_memory,
       disk: ENGINE_DISK,
       extent_bytes: ENGINE_EXTENT_BYTES,
       fanout: ENGINE_FANOUT,
@@ -222,7 +276,7 @@ fn open_bench_store(dir: &Path) -> Result<Store, String> {
 /// Runs the open + multi-segment append + sync phase according to `args.mode`.
 fn run_batch(dir: &Path, args: &Args) -> Result<BatchRun, String> {
   let write_sync_start = Instant::now();
-  let mut store = open_bench_store(dir)?;
+  let mut store = open_bench_store(dir, args.engine_memory)?;
   let grant_id = store.grant().id;
   let staging = Staging::new(0);
   let mut payload = Vec::new();
@@ -350,7 +404,7 @@ fn verify_sample_payload(
 /// Reopens the store fresh from disk (performing zero writes to `changesets`) and verifies every
 /// changeset row, sampled payloads, durable end offset, and full 12-table `Store::scrub`.
 fn verify_reopen(dir: &Path, args: &Args, run: &BatchRun) -> Result<(), String> {
-  let mut reopened = open_bench_store(dir)?;
+  let mut reopened = open_bench_store(dir, args.engine_memory)?;
   if reopened.durable_end() != run.durable_end {
     return Err(format!(
       "reopened durable_end {} != expected {}",
