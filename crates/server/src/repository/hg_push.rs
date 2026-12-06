@@ -3622,11 +3622,19 @@ impl Taking {
     let max_items = usize::try_from(max_bytes.checked_div(item_overhead).unwrap_or(0))
       .unwrap_or(usize::MAX)
       .max(workers);
+    // Size per-file group split shares for Credit-1 dynamic chunking (~4× workers) so large
+    // multi-revision files split into fine-grained per-revision items while preserving
+    // `resident_half.min(room_half)` RSS caps (R3, R8).
+    let dynamic_shares = if workers > 1 {
+      workers.saturating_mul(crate::xshard::COMPUTE_CHUNKS_PER_WORKER)
+    } else {
+      1
+    };
     intake.prepare_batch(
       payload.as_slice(),
       content,
       room,
-      (max_bytes, max_items, workers),
+      (max_bytes, max_items, dynamic_shares),
     )
   }
 
@@ -4708,13 +4716,13 @@ fn push_chunk_entry(
 }
 
 /// Target per-slice step cost for the contiguous run of `<= budget` deltas starting at `at`:
-/// balanced across `parts` shards while strictly capped at `budget` (one copy slice per worker
-/// turn).
+/// balanced across `parts` fine-grained dynamic chunks within `wave_budget` total temporary bytes
+/// while strictly capped at `budget` (one copy slice per worker turn).
 fn wave_slice_target(
   texts: &[slates_hg::push::intake::KeptText],
   at: usize,
   parts: usize,
-  budget: u64,
+  (budget, wave_budget): (u64, u64),
 ) -> u64 {
   let run_cost = texts
     .get(at..)
@@ -4722,33 +4730,47 @@ fn wave_slice_target(
     .iter()
     .map(delta_step_cost)
     .take_while(|&cost| cost <= budget)
-    .fold(0u64, u64::saturating_add);
+    .fold(0u64, u64::saturating_add)
+    .min(wave_budget);
   let part_count = u64::try_from(parts).unwrap_or(1).max(1);
   run_cost.div_ceil(part_count).min(budget).max(1)
 }
 
-/// Packs one bounded wave of at most `max_slices` copy-slice-bounded [`ChunkSlice`] items from
-/// `texts[at..]`, stopping before any single delta whose step cost exceeds `budget` (which is
-/// stepped cooperatively instead) and yielding on the origin shard every `budget` bytes copied.
-async fn pack_chunk_wave(
-  (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
-  start: usize,
-  max_slices: usize,
-  budget: u64,
-) -> Option<(Vec<ChunkSlice>, usize)> {
-  let target = wave_slice_target(texts, start, max_slices, budget);
-  let mut slices = Vec::with_capacity(max_slices);
-  let mut current = ChunkSlice {
+/// Empty [`ChunkSlice`] bounded to `budget` plain bytes.
+fn empty_chunk_slice(budget: u64) -> ChunkSlice {
+  ChunkSlice {
     texts: Vec::new(),
     bytes: Vec::new(),
     budget,
-  };
+  }
+}
+
+/// Packs one bounded wave of fine-grained copy-slice-bounded [`ChunkSlice`] items (up to
+/// `workers * COMPUTE_CHUNKS_PER_WORKER` slices, total plain step cost strictly bounded to
+/// `workers * budget`) from `texts[start..]`, stopping before any single delta whose step cost
+/// exceeds `budget` (stepped cooperatively instead) and yielding on the origin shard every
+/// `budget` bytes copied.
+async fn pack_chunk_wave(
+  (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
+  start: usize,
+  workers: usize,
+  budget: u64,
+) -> Option<(Vec<ChunkSlice>, usize)> {
+  let active = workers.max(1);
+  let max_slices = active.saturating_mul(crate::xshard::COMPUTE_CHUNKS_PER_WORKER);
+  let wave_budget = budget.saturating_mul(u64::try_from(active).unwrap_or(1));
+  let target = wave_slice_target(texts, start, max_slices, (budget, wave_budget));
+  let mut slices = Vec::with_capacity(max_slices);
+  let mut current = empty_chunk_slice(budget);
   let mut current_cost = 0u64;
+  let mut wave_cost = 0u64;
   let mut copied_turn = 0u64;
   let mut at = start;
   while let Some(kept) = texts.get(at) {
     let cost = delta_step_cost(kept);
-    if cost > budget {
+    let past_wave = (!slices.is_empty() || !current.texts.is_empty())
+      && wave_cost.saturating_add(cost) > wave_budget;
+    if cost > budget || past_wave {
       break;
     }
     if !current.texts.is_empty() && current_cost.saturating_add(cost) > target {
@@ -4756,15 +4778,12 @@ async fn pack_chunk_wave(
       if slices.len() >= max_slices {
         return Some((slices, at));
       }
-      current = ChunkSlice {
-        texts: Vec::new(),
-        bytes: Vec::new(),
-        budget,
-      };
+      current = empty_chunk_slice(budget);
       current_cost = 0;
     }
     push_chunk_entry(&mut current, kept, slice)?;
     current_cost = current_cost.saturating_add(cost);
+    wave_cost = wave_cost.saturating_add(cost);
     copied_turn = copied_turn.saturating_add(delta_plain_bytes(kept));
     at = at.saturating_add(1);
     if copied_turn >= budget {
@@ -4900,10 +4919,11 @@ async fn compress_large_delta_paced(
 }
 
 /// Scatters zstd revlog chunk compression across all daemon shards and parked bulk-compute helpers
-/// in copy-slice-bounded waves (`<= workers` slices of `<= budget` bytes each), routing any single
-/// `> budget` delta to cooperative per-slice compression so both shard hold time and peak
-/// temporary scatter memory stay strictly bounded while keeping output byte-identical to serial
-/// [`chunk_turn`].
+/// in copy-slice-bounded waves (`<= workers * COMPUTE_CHUNKS_PER_WORKER` fine-grained slices
+/// bounded to `<= budget` per slice and `<= workers * budget` temporary bytes per wave), routing
+/// any single `> budget` delta to cooperative per-slice compression so both shard hold time and
+/// peak temporary scatter memory stay strictly bounded while keeping output byte-identical to
+/// serial [`chunk_turn`].
 async fn chunked_scattered(
   (origin, shards, quantum_ns, budget): (u16, &[u16], u64, u64),
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
@@ -5960,13 +5980,18 @@ mod parallel_chunk_tests {
     if parts.is_empty() {
       return WaveOutcome::LargeDelta;
     }
-    assert!(parts.len() <= shards);
+    let max_slices = shards.saturating_mul(crate::xshard::COMPUTE_CHUNKS_PER_WORKER);
+    assert!(parts.len() <= max_slices);
+    let mut wave_bytes = 0u64;
     for part in &parts {
-      assert!(
-        u64::try_from(part.bytes.len()).expect("len fits u64") <= budget,
-        "scattered slice exceeded copy-slice budget"
-      );
+      let len = u64::try_from(part.bytes.len()).expect("len fits u64");
+      assert!(len <= budget, "scattered slice exceeded copy-slice budget");
+      wave_bytes = wave_bytes.saturating_add(len);
     }
+    assert!(
+      wave_bytes <= budget.saturating_mul(u64::try_from(shards).expect("shards fits u64")),
+      "scattered wave exceeded temporary wave byte cap"
+    );
     let done: Vec<_> = parts.into_iter().map(compress_chunk_slice).collect();
     for item in &done {
       let ok = item.as_ref().expect("compress slice");

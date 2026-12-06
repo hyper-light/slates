@@ -465,13 +465,14 @@ fn run_hash_span(item: HashSpanItem) -> Option<slates_vcs::content::HashedSubtre
 }
 
 /// Derived parallel wave width (windows per scatter wave) for contiguous `bytes`: capped at both
-/// `shard_count` (one window per shard per wave) and `window_count / PARALLEL_WAVE_MIN` so
-/// transient wave copies stay strictly below `2×` and approach `1×` as object size grows (R3).
-fn parallel_wave_windows(window_count: usize, shard_count: usize, window: usize) -> usize {
-  if shard_count < PARALLEL_WAVE_MIN || !slates_vcs::content::is_blake3_subtree_window(window) {
+/// `worker_count` (derived from active shards + parked bulk helpers) and
+/// `window_count / PARALLEL_WAVE_MIN` so transient wave copies stay strictly below `2×` and
+/// approach `1×` as object size grows (R3).
+fn parallel_wave_windows(window_count: usize, worker_count: usize, window: usize) -> usize {
+  if worker_count < PARALLEL_WAVE_MIN || !slates_vcs::content::is_blake3_subtree_window(window) {
     return 0;
   }
-  shard_count.min(window_count / PARALLEL_WAVE_MIN)
+  worker_count.min(window_count / PARALLEL_WAVE_MIN)
 }
 
 /// Cooperative step pacer mirroring `xshard::run_compute_chunk_paced`: yields between single windows
@@ -615,8 +616,11 @@ async fn prepare_chunks(
   }
   let quantum_ns = crate::state::with_state(|state| state.config.step_quantum_ns())?;
   let items = chunk_items(chunks, window)?;
+  let workers = shards
+    .len()
+    .saturating_add(crate::bulk_pool::worker_count());
   let parts =
-    if shards.len() >= PARALLEL_WAVE_MIN && slates_vcs::content::is_blake3_subtree_window(window) {
+    if workers >= PARALLEL_WAVE_MIN && slates_vcs::content::is_blake3_subtree_window(window) {
       let weight = |item: &HashSpanItem| u64::try_from(item.bytes.len()).unwrap_or(u64::MAX).max(1);
       let work: fn(HashSpanItem) -> Option<slates_vcs::content::HashedSubtree> = run_hash_span;
       let results =
@@ -634,8 +638,9 @@ async fn prepare_chunks(
 
 /// Hashes raw contiguous `bytes` into a verified [`PreparedHome`]: uses bounded single-window
 /// parallel waves via [`slates_vcs::content::ParallelWindowHasher`] and
-/// [`crate::xshard::scatter_compute`] whenever multi-shard wave hashing fits below half the
-/// payload, and cooperates in place with zero copies otherwise (A-951 / S5e, R8).
+/// [`crate::xshard::scatter_compute`] across active shards and parked bulk helpers whenever
+/// multi-worker wave hashing fits below half the payload, and cooperates in place with zero copies
+/// otherwise (A-951 / S5e, R8).
 async fn prepare_bytes(origin: u16, shards: &[u16], bytes: Vec<u8>) -> Option<PreparedHome> {
   let (window, quantum_ns) = crate::state::with_state(|state| {
     (
@@ -647,7 +652,15 @@ async fn prepare_bytes(origin: u16, shards: &[u16], bytes: Vec<u8>) -> Option<Pr
     return Some(PreparedHome::Hashed(slates_vcs::Hashed::of(bytes)));
   }
   let mut hasher = slates_vcs::content::ParallelWindowHasher::new(bytes, window)?;
-  let wave_windows = parallel_wave_windows(hasher.window_count(), shards.len(), window);
+  let workers = shards
+    .len()
+    .saturating_add(crate::bulk_pool::worker_count());
+  let wave_cap = if workers >= PARALLEL_WAVE_MIN {
+    workers.saturating_mul(crate::xshard::COMPUTE_CHUNKS_PER_WORKER)
+  } else {
+    workers
+  };
+  let wave_windows = parallel_wave_windows(hasher.window_count(), wave_cap, window);
   if wave_windows >= PARALLEL_WAVE_MIN {
     hash_waves_parallel(origin, shards, &mut hasher, wave_windows, quantum_ns).await?;
   } else {

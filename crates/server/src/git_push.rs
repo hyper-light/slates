@@ -1066,15 +1066,32 @@ impl<P> ReceivePack<P> {
     lender.lend(|state| self.finish_deferred_on_shard(state, read))
   }
 
-  /// Hands the push the client's next `bytes`, pipelining multi-shard SHA-1DC + BLAKE3 + fsck +
-  /// commit/tag verification across all daemon shards while the owner shard inflates incoming pack
-  /// bytes (R2, R3, R8). Returns `None` if `lender` could not lend the shard or a remote shard
-  /// shut down mid-batch.
+  /// Non-blockingly drains completed remote verification chunks and refills freed workers while
+  /// the owner shard continues inflating incoming pack bytes or applying waiting deltas.
+  fn pump_in_flight(&mut self) {
+    if let Some(active) = self.in_flight.as_mut() {
+      active.scatter.pump();
+    }
+  }
+
+  /// Like [`Self::pump_in_flight`], called inside an active shard borrow (`&mut ShardState`) so
+  /// dispatch counters record directly on `state` without re-borrowing thread-local state.
+  fn pump_in_flight_on_shard(&mut self, state: &mut ShardState) {
+    if let Some(active) = self.in_flight.as_mut() {
+      active.scatter.pump_on_shard(state);
+    }
+  }
+
+  /// Hands the push the client's next `bytes`, pipelining multi-worker SHA-1DC + BLAKE3 + fsck +
+  /// commit/tag verification across all daemon shards and parked bulk helpers while the owner
+  /// shard inflates incoming pack bytes (R2, R3, R8). Returns `None` if `lender` could not lend
+  /// the shard or a remote worker aborted mid-batch.
   pub(crate) async fn input_pipelined<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
     bytes: &[u8],
   ) -> Option<Result<bool, PushFailed>> {
+    self.pump_in_flight();
     self.flush_oversized_in_flight(lender).await?;
     let step = match lender.lend(|state| self.input_deferred_on_shard(state, bytes))? {
       Ok(step) => step,
@@ -1083,6 +1100,7 @@ impl<P> ReceivePack<P> {
         return Some(Err(failed));
       }
     };
+    self.pump_in_flight();
     match step {
       DeferredStep::Ready => Some(Ok(true)),
       DeferredStep::More(None) => Some(Ok(false)),
@@ -1227,15 +1245,17 @@ impl<P> ReceivePack<P> {
     pipeline_half_target(meta.window_budget, in_flight_bytes, meta.window_bytes)
   }
 
-  /// Runs one double-buffered multi-shard step of deferred waiting-delta resolution: applies ready
+  /// Runs one double-buffered multi-worker step of deferred waiting-delta resolution: applies ready
   /// deltas into `pending_batch` cooperatively on the owner shard while the previous `in_flight`
-  /// batch verifies across remote shards, flushes `in_flight` in exact pack order before launching
-  /// `pending_batch` (`include_origin = false` when scattering remotely), and drains all in-flight
-  /// work cleanly on `Done`, `Away`, `Failed`, or error.
+  /// batch verifies across remote shards and parked bulk helpers (pumping Credit-1 refills between
+  /// owner-shard turns), flushes `in_flight` in exact pack order before launching `pending_batch`
+  /// (`include_origin = false` when scattering remotely), and drains all in-flight work cleanly on
+  /// `Done`, `Away`, `Failed`, or error.
   pub(crate) async fn resolve_step_pipelined<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
   ) -> Option<Result<bool, PushFailed>> {
+    self.pump_in_flight();
     self.flush_oversized_in_flight(lender).await?;
     if let Some(err) = self.deferred_error.take() {
       self.pending_batch.release_all(&mut self.admission);
@@ -1403,6 +1423,7 @@ impl<P> ReceivePack<P> {
             .map_err(PushFailed::Exchange)
         })?
       };
+      self.pump_in_flight_on_shard(state);
       if step != slates_git::unpack::DeferredResolve::Batch
         || self.pending_batch.bytes() >= batch_target
       {

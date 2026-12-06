@@ -257,20 +257,31 @@ pub(crate) fn worker_count() -> usize {
   })
 }
 
-/// Non-blockingly dispatches `job` to helper `helper`. Returns `true` when enqueued and `false`
-/// immediately if no pool is installed, `helper` is out of range, the helper's bounded queue is
-/// full, or the helper is shutting down.
-pub(crate) fn try_dispatch(helper: usize, job: BulkJob) -> bool {
+/// Typed refusal returned by [`try_dispatch`] when a helper cannot take a job immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchRefused {
+  /// The helper's bounded queue is momentarily full (temporary backpressure).
+  Full,
+  /// No pool is installed, the helper index is out of range, or the helper has shut down.
+  Disconnected,
+}
+
+/// Non-blockingly dispatches `job` to helper `helper`. Returns `Ok(())` when enqueued,
+/// `Err(DispatchRefused::Full)` when the helper's bounded queue is momentarily full, or
+/// `Err(DispatchRefused::Disconnected)` if no pool is installed, `helper` is out of range, or the
+/// helper is shutting down.
+pub(crate) fn try_dispatch(helper: usize, job: BulkJob) -> Result<(), DispatchRefused> {
   END.with(|installed| {
     let Ok(slot) = installed.try_borrow() else {
-      return false;
+      return Err(DispatchRefused::Full);
     };
     let Some(sender) = slot.as_ref().and_then(|end| end.senders.get(helper)) else {
-      return false;
+      return Err(DispatchRefused::Disconnected);
     };
     match sender.try_send(BulkMsg::Job(job)) {
-      Ok(()) => true,
-      Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+      Ok(()) => Ok(()),
+      Err(TrySendError::Full(_)) => Err(DispatchRefused::Full),
+      Err(TrySendError::Disconnected(_)) => Err(DispatchRefused::Disconnected),
     }
   })
 }
@@ -303,10 +314,10 @@ mod tests {
     assert!(BulkPool::start(0, 5).is_none());
     install(None);
     assert_eq!(worker_count(), 0);
-    assert!(!try_dispatch(
-      0,
-      BulkJob::new(|meter| meter.record_items(1))
-    ));
+    assert_eq!(
+      try_dispatch(0, BulkJob::new(|meter| meter.record_items(1))),
+      Err(DispatchRefused::Disconnected)
+    );
   }
 
   /// R2 / R3 / R9 / Banned #9. Do: start a 3-worker `BulkPool`, dispatch one job per worker,
@@ -333,7 +344,7 @@ mod tests {
           let _ = tx.send((helper, tid));
         }),
       );
-      assert!(dispatched, "helper {helper} accepted job");
+      assert_eq!(dispatched, Ok(()), "helper {helper} accepted job");
       receivers.push((helper, rx));
     }
 
@@ -355,15 +366,15 @@ mod tests {
     );
 
     pool.stop();
-    assert!(!try_dispatch(
-      0,
-      BulkJob::new(|meter| meter.record_items(1))
-    ));
+    assert_eq!(
+      try_dispatch(0, BulkJob::new(|meter| meter.record_items(1))),
+      Err(DispatchRefused::Disconnected)
+    );
   }
 
   /// Banned #8 (bounded queue backpressure). Do: start a 1-worker pool with `active_shards = 1`
   /// (`queue_depth == 1`), block the worker in job 0 behind a deterministic channel gate, fill the
-  /// 1-slot queue with job 1, and attempt job 2. Expect: job 2 is immediately refused (`false`)
+  /// 1-slot queue with job 1, and attempt job 2. Expect: job 2 is immediately refused (`Full`)
   /// without blocking, and releasing the gate completes jobs 0 and 1 cleanly.
   #[test]
   fn full_queue_refuses_immediately_without_blocking() {
@@ -375,30 +386,37 @@ mod tests {
     let (done1_tx, done1_rx) = std::sync::mpsc::sync_channel::<u64>(1);
 
     // Job 0 occupies the helper thread itself.
-    assert!(try_dispatch(
-      0,
-      BulkJob::new(move |meter| {
-        let _ = started_tx.send(());
-        let _ = release_rx.recv();
-        meter.record_items(1);
-      })
-    ));
+    assert_eq!(
+      try_dispatch(
+        0,
+        BulkJob::new(move |meter| {
+          let _ = started_tx.send(());
+          let _ = release_rx.recv();
+          meter.record_items(1);
+        })
+      ),
+      Ok(())
+    );
     started_rx
       .recv_timeout(std::time::Duration::from_secs(5))
       .expect("job 0 entered helper");
 
     // Job 1 fills the 1-slot bounded channel.
-    assert!(try_dispatch(
-      0,
-      BulkJob::new(move |meter| {
-        meter.record_items(2);
-        let _ = done1_tx.send(99);
-      })
-    ));
+    assert_eq!(
+      try_dispatch(
+        0,
+        BulkJob::new(move |meter| {
+          meter.record_items(2);
+          let _ = done1_tx.send(99);
+        })
+      ),
+      Ok(())
+    );
 
-    // Job 2 must immediately hit backpressure (`false`) without blocking.
-    assert!(
-      !try_dispatch(0, BulkJob::new(|meter| meter.record_items(3))),
+    // Job 2 must immediately hit backpressure (`Full`) without blocking.
+    assert_eq!(
+      try_dispatch(0, BulkJob::new(|meter| meter.record_items(3))),
+      Err(DispatchRefused::Full),
       "full bounded queue must refuse non-blockingly"
     );
 
