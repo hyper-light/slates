@@ -1032,6 +1032,12 @@ impl<P> ReceivePack<P> {
     Some(())
   }
 
+  /// Whether at least one remote worker (another shard or a parked bulk helper) is available to
+  /// overlap verification asynchronously while the owner shard keeps inflating or applying deltas.
+  fn has_remote_workers(meta: &DispatchMeta) -> bool {
+    meta.shards.len() > 1 || crate::bulk_pool::worker_count() > 0
+  }
+
   /// Dispatches a full `pending_batch` after awaiting any prior `in_flight` scatter.
   async fn dispatch_more_batch<L: crate::vcs_http::git::ShardLender>(
     &mut self,
@@ -1039,7 +1045,7 @@ impl<P> ReceivePack<P> {
     meta: &DispatchMeta,
   ) -> Option<Result<bool, PushFailed>> {
     self.flush_in_flight(lender).await?;
-    if meta.shards.len() > 1 {
+    if Self::has_remote_workers(meta) {
       self.launch_pending(meta, true, false);
     } else {
       self.flush_pending_blocking(lender, meta).await?;
@@ -1121,9 +1127,10 @@ impl<P> ReceivePack<P> {
     Some(())
   }
 
-  /// Launches `self.pending_batch` onto `meta.shards` (excluding `meta.origin` when
-  /// `!include_origin` so `origin` inflates the next batch with zero serial tail, or locally on
-  /// `meta.origin` when `!scatter_remote`), storing the handle in `self.in_flight`.
+  /// Launches `self.pending_batch` onto `meta.shards` plus any parked bulk-compute helpers
+  /// (excluding `meta.origin` when `!include_origin` so `origin` inflates the next batch with zero
+  /// serial tail, or strictly locally on `meta.origin` when `!scatter_remote`), storing the handle
+  /// in `self.in_flight`.
   fn launch_pending(&mut self, meta: &DispatchMeta, scatter_remote: bool, include_origin: bool) {
     #[cfg(test)]
     self.record_pipeline_peak();
@@ -1133,17 +1140,14 @@ impl<P> ReceivePack<P> {
       return;
     }
     let groups = group_unverified(raw, meta);
-    let targets: &[u16] = if scatter_remote {
-      &meta.shards
-    } else {
-      core::slice::from_ref(&meta.origin)
-    };
     let weight = |group: &VerifyGroup| group.bytes.max(1);
     let work: fn(VerifyGroup) -> slates_git::receive::VerifiedGroup = run_verify_group;
-    let scatter = if scatter_remote && !include_origin {
+    let scatter = if !scatter_remote {
+      crate::xshard::ComputeScatter::launch_local(groups, work, meta.quantum_ns)
+    } else if !include_origin {
       crate::xshard::ComputeScatter::launch_remote(
         meta.origin,
-        targets,
+        &meta.shards,
         groups,
         weight,
         work,
@@ -1152,7 +1156,7 @@ impl<P> ReceivePack<P> {
     } else {
       crate::xshard::ComputeScatter::launch(
         meta.origin,
-        targets,
+        &meta.shards,
         groups,
         weight,
         work,
@@ -1299,7 +1303,7 @@ impl<P> ReceivePack<P> {
   }
 
   /// Launches `pending_batch` asynchronously onto remote workers (`include_origin = false`) when
-  /// `allow_async` and multi-shard remote scattering apply, otherwise flushes synchronously.
+  /// `allow_async` and remote scattering apply, otherwise flushes synchronously.
   async fn launch_or_flush_pending<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1310,7 +1314,7 @@ impl<P> ReceivePack<P> {
       return Some(false);
     }
     let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-    if allow_async && scatter_remote && meta.shards.len() > 1 {
+    if allow_async && scatter_remote && Self::has_remote_workers(meta) {
       self.launch_pending(meta, true, false);
       return Some(false);
     }

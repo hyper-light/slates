@@ -325,6 +325,9 @@ pub struct Daemon {
   doorbell: Option<DoorbellThread>,
   /// The reaper (A-920): drops what the shards' releases took on its own thread, stopped after the shards.
   reaper: Option<crate::reaper::Reaper>,
+  /// Parked non-spinning bulk-compute helpers on idle non-Efficiency physical cores (§4.3, R8, R9),
+  /// stopped and joined after `runtime.shutdown()` drops every shard's TLS sender.
+  bulk_pool: Option<crate::bulk_pool::BulkPool>,
   /// The liveness watchdog (A-228): the beat's writer, stopped after the shards.
   watchdog: Option<crate::watchdog::Watchdog>,
   /// The writer of the shards' log lines (A-305), stopped after the shards, so it writes every line they queued.
@@ -1151,6 +1154,9 @@ impl Daemon {
     // The reaper (A-920), before any shard starts: each shard's thread installs its end as it starts.
     let reaper =
       crate::reaper::Reaper::start(shards.first().map_or(0, |shard| shard.0), shards.len());
+    // Parked bulk-compute helpers on idle non-Efficiency physical cores (§4.3, R3, R8, R9), started
+    // before any shard so each shard thread installs its end at start.
+    let bulk_pool = start_bulk_pool(profile, shards.len());
     // The daemon's spawner (A-924): started now, before any client's descriptor is open, with an end a shard. Every hook
     // and helper a shard starts is started by it, so a spawn never copies this process's descriptor table.
     #[cfg(unix)]
@@ -1270,6 +1276,7 @@ impl Daemon {
           None
         },
         reaper: reaper.as_ref().map(crate::reaper::Reaper::end),
+        bulk_pool: bulk_pool.as_ref().map(crate::bulk_pool::BulkPool::end),
         devices: inherited_devices.next().unwrap_or_default(),
         #[cfg(target_os = "linux")]
         copies: inherited_copies.next().unwrap_or_default(),
@@ -1279,6 +1286,7 @@ impl Daemon {
       let holds = ShardHolds {
         stop_watch,
         reaper: reaper.as_ref().map(crate::reaper::Reaper::end),
+        bulk_pool: bulk_pool.as_ref().map(crate::bulk_pool::BulkPool::end),
         winfsp: inherited_winfsp.next().unwrap_or_default(),
         channel: if index == 0 {
           windows_channel.take()
@@ -1437,6 +1445,7 @@ impl Daemon {
       segment,
       doorbell,
       reaper,
+      bulk_pool,
       watchdog: Some(watchdog),
       log_writer: Some(log_writer),
       config,
@@ -5104,6 +5113,11 @@ impl Daemon {
     if let Some(mut reaper) = self.reaper.take() {
       reaper.stop();
     }
+    // Parked bulk-compute helpers after `runtime.shutdown()` has joined every shard and dropped
+    // every shard's TLS sender (R9, Banned #9).
+    if let Some(mut bulk_pool) = self.bulk_pool.take() {
+      bulk_pool.stop();
+    }
     // Last, so a draining daemon still beats while its shards step (A-228).
     if let Some(mut watchdog) = self.watchdog.take() {
       watchdog.stop();
@@ -5402,6 +5416,8 @@ struct ShardHolds {
   spawner_owner: Option<SpawnerOwner>,
   /// This shard's end of the daemon's reaper (A-920).
   reaper: Option<crate::reaper::ReaperEnd>,
+  /// This shard's end of the daemon's parked bulk-compute helper pool (§4.3, R9).
+  bulk_pool: Option<crate::bulk_pool::BulkPoolEnd>,
   /// The held devices.
   devices: Vec<crate::fuse_hold::HeldDevice>,
   /// The held writable copies.
@@ -5419,6 +5435,8 @@ struct ShardHolds {
   stop_watch: Option<std::sync::mpsc::Receiver<StopWatch>>,
   /// This shard's end of the daemon's reaper (A-920).
   reaper: Option<crate::reaper::ReaperEnd>,
+  /// This shard's end of the daemon's parked bulk-compute helper pool (§4.3, R9).
+  bulk_pool: Option<crate::bulk_pool::BulkPoolEnd>,
   /// The held WinFsp mounts.
   winfsp: Vec<crate::winfsp::InheritedMount>,
   /// The hold channel's daemon end: the control shard installs it.
@@ -5731,6 +5749,7 @@ async fn init_shard(
   let ShardHolds {
     stop_watch: stop_watch_install,
     reaper,
+    bulk_pool,
     winfsp: inherited_winfsp,
     channel: windows_channel,
     resync: inherited_resync,
@@ -5738,8 +5757,12 @@ async fn init_shard(
   } = holds;
   #[cfg(unix)]
   let reaper = holds.reaper;
+  #[cfg(unix)]
+  let bulk_pool = holds.bulk_pool;
   // This shard's end of the daemon's reaper (A-920), before anything on the shard can release a green.
   crate::reaper::install(reaper);
+  // This shard's end of the daemon's parked bulk-compute helper pool (§4.3, R9).
+  crate::bulk_pool::install(bulk_pool);
   #[cfg(unix)]
   let inherited_dax = holds.dax;
   #[cfg(unix)]
@@ -8467,6 +8490,35 @@ fn start_shards_route(
 /// Counter: the Shards stream route that did not bind its socket (macOS): the Shards form is refused while it stands.
 #[cfg(target_os = "macos")]
 const SHARDS_ROUTE_UNBOUND: &str = "shards.route_unbound";
+
+/// Derives, logs (R3), and starts the daemon's parked bulk-compute helper pool (§4.3, R8, R9).
+///
+/// The helper count is `Placement::of(...).bulk_helpers` capped by the residual non-Efficiency
+/// cores remaining after the daemon's actual `active_shards` (preventing oversubscription if
+/// `--shards` exceeds the default fastest-class count, while keeping homogeneous topologies at
+/// zero helpers even under single-shard test overrides).
+fn start_bulk_pool(
+  profile: &MachineProfile,
+  active_shards: usize,
+) -> Option<crate::bulk_pool::BulkPool> {
+  let placement =
+    slates_machine::placement::Placement::of(&profile.facts.cores, profile.facts.cpu_budget);
+  let for_active = slates_machine::placement::Placement::bulk_helpers_for(
+    &profile.facts.cores,
+    profile.facts.cpu_budget,
+    active_shards,
+  );
+  let workers = placement.bulk_helpers.min(for_active.get());
+  slates_machine::log_line!(
+    "slates daemon: bulk_helpers = {} (active_shards = {}, queue_depth = {}): {} (anchors {:?})",
+    workers,
+    active_shards,
+    crate::bulk_pool::queue_depth(active_shards),
+    for_active.formula,
+    for_active.anchors
+  );
+  crate::bulk_pool::BulkPool::start(workers, active_shards)
+}
 
 /// Logs what raising the descriptor limit did (A-837) as the boot profile logs a derived value: the soft limit before,
 /// the hard limit, the platform's cap, the soft limit after, and whether the kernel refused. The daemon calls it at its

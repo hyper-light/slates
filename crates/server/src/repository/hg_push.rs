@@ -3590,8 +3590,9 @@ impl Taking {
   /// verification (`slates_hg::push::intake::verify_batch_item`). Batch bytes are derived from
   /// half of the remaining resident segment budget (`segment_resident_bytes - in_flight_bytes`,
   /// keeping work + output + any in-flight segment within one resident segment) clamped to half
-  /// of `room.left()`, and item count from `max_bytes / batch_item_overhead` floored at `shards`
-  /// so small revisions pack across all shards without exceeding the memory budget (R3, R8).
+  /// of `room.left()`, and item count from `max_bytes / batch_item_overhead` floored at `workers`
+  /// (shards + parked bulk helpers) so small revisions pack across all compute workers without
+  /// exceeding the memory budget (R3, R8).
   fn prepare_batch(
     &self,
     state: &ShardState,
@@ -3607,7 +3608,11 @@ impl Taking {
       .unwrap_or(0);
     let room_half = room.left().checked_div(2).unwrap_or(0);
     let max_bytes = resident_half.min(room_half);
-    let shards = state.shards.len().max(1);
+    let workers = state
+      .shards
+      .len()
+      .saturating_add(crate::bulk_pool::worker_count())
+      .max(1);
     let item_overhead = u64::try_from(
       slates_hg::push::intake::batch_item_overhead()
         .max(state.config.cache_line)
@@ -3616,12 +3621,12 @@ impl Taking {
     .unwrap_or(1);
     let max_items = usize::try_from(max_bytes.checked_div(item_overhead).unwrap_or(0))
       .unwrap_or(usize::MAX)
-      .max(shards);
+      .max(workers);
     intake.prepare_batch(
       payload.as_slice(),
       content,
       room,
-      (max_bytes, max_items, shards),
+      (max_bytes, max_items, workers),
     )
   }
 
@@ -4894,10 +4899,11 @@ async fn compress_large_delta_paced(
   Some(true)
 }
 
-/// Scatters zstd revlog chunk compression across all daemon shards in copy-slice-bounded waves
-/// (`<= shards.len()` slices of `<= budget` bytes each), routing any single `> budget` delta to
-/// cooperative per-slice compression so both shard hold time and peak temporary scatter memory stay
-/// strictly bounded while keeping output byte-identical to serial [`chunk_turn`].
+/// Scatters zstd revlog chunk compression across all daemon shards and parked bulk-compute helpers
+/// in copy-slice-bounded waves (`<= workers` slices of `<= budget` bytes each), routing any single
+/// `> budget` delta to cooperative per-slice compression so both shard hold time and peak
+/// temporary scatter memory stay strictly bounded while keeping output byte-identical to serial
+/// [`chunk_turn`].
 async fn chunked_scattered(
   (origin, shards, quantum_ns, budget): (u16, &[u16], u64, u64),
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
@@ -4906,10 +4912,13 @@ async fn chunked_scattered(
   let began = slates_rt::futures::now_ns();
   let mut out: super::hg_run::Chunks = (Vec::new(), Vec::with_capacity(texts.len()));
   let mut stats = ChunkStats::default();
+  let workers = shards
+    .len()
+    .saturating_add(crate::bulk_pool::worker_count())
+    .max(1);
   let mut at = 0usize;
   while at < texts.len() {
-    let Some((parts, next_at)) = pack_chunk_wave((texts, slice), at, shards.len(), budget).await
-    else {
+    let Some((parts, next_at)) = pack_chunk_wave((texts, slice), at, workers, budget).await else {
       return Some(None);
     };
     if !parts.is_empty() {
@@ -4967,8 +4976,12 @@ pub(crate) async fn chunked_paced(
       state.config.copy_slice_bytes().max(1),
     )
   })?;
+  let workers = shards
+    .len()
+    .saturating_add(crate::bulk_pool::worker_count())
+    .max(1);
   let total_plain = total_plain_bytes(texts);
-  if shards.len() > 1 && texts.len() >= shards.len() && total_plain > budget {
+  if workers > 1 && texts.len() >= 2 && total_plain > budget {
     return chunked_scattered((origin, &shards, quantum_ns, budget), (texts, slice), costs).await;
   }
   let Ok(mut chunked) = slates_hg::push::chunked::Chunked::begin(texts.len()) else {

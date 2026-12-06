@@ -1205,26 +1205,46 @@ pub async fn within_shard_time<T: 'static>(
   }
 }
 
-/// Counter: remote shard chunks dispatched by [`ComputeScatter`] / [`scatter_compute`] (non-vacuity
-/// counter proving multi-shard parallel compute actually ran off the origin shard).
-/// Format: a counter name in the daemon's status report.
+/// Counter: remote shard and bulk-helper chunks dispatched by [`ComputeScatter`] /
+/// [`scatter_compute`] (non-vacuity counter proving parallel compute actually ran off the origin
+/// shard). Format: a counter name in the daemon's status report.
 pub(crate) const COMPUTE_SCATTER_REMOTE_CHUNKS: &str = "xshard.compute_scatter_remote_chunks";
 
-/// A bounded, cancel-safe, lock-free multi-shard compute scatter in flight (R2: zero `Arc`/locks,
-/// R8: single code path degenerating locally at one shard).
+/// Counter: chunks dispatched to parked bulk-compute helpers by [`ComputeScatter`] /
+/// [`scatter_compute`]. Format: a counter name in the daemon's status report.
+pub(crate) const COMPUTE_SCATTER_BULK_CHUNKS: &str = "xshard.compute_scatter_bulk_chunks";
+
+/// One execution target for [`ComputeScatter`]: an event-loop shard or a parked bulk-compute
+/// helper thread ([`crate::bulk_pool`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScatterTarget {
+  Shard(u16),
+  BulkHelper(usize),
+}
+
+/// Outcome of attempting to dispatch one [`ComputeScatter`] bucket to its target.
+enum DispatchOutcome<I, O> {
+  Local(IndexedChunk<I>),
+  RemoteShard(slates_rt::sync::ChannelReceiver<IndexedChunk<O>>),
+  BulkHelper(slates_rt::sync::ChannelReceiver<IndexedChunk<O>>),
+}
+
+/// A bounded, cancel-safe, lock-free multi-worker compute scatter in flight (R2: zero `Arc`/locks,
+/// R8: single code path degenerating locally at one shard with zero bulk helpers).
 ///
-/// Items are balanced across `shards` by caller-supplied byte weight using longest-processing-time
-/// assignment, dispatched to remote shards via `Control::Spawn` with a 1-slot `slates_rt::sync`
-/// handoff (so a `ControlFull` or channel-capacity refusal keeps that chunk locally with zero lost
-/// work), and reassembled in exact original item order in [`ComputeScatter::finish`].
+/// Items are balanced across `shards` and any parked [`crate::bulk_pool`] helpers by
+/// caller-supplied byte weight using longest-processing-time assignment, dispatched with bounded
+/// 1-slot handoffs (so `ControlFull`, a full helper queue, or channel-capacity refusal keeps that
+/// chunk locally with zero lost work), and reassembled in exact original item order in
+/// [`ComputeScatter::finish`].
 pub(crate) struct ComputeScatter<I, O, F> {
   /// Total number of items to reassemble in original order.
   total: usize,
   /// Chunks kept on the origin shard (bucket 0 plus any fallback chunks whose remote dispatch met
   /// backpressure).
   local: Vec<Vec<(usize, I)>>,
-  /// Remote shard result channels in flight (`Send`, lock-free wake on completion, cancel-safe on
-  /// drop).
+  /// Remote shard and bulk-helper result channels in flight (`Send`, lock-free wake on completion,
+  /// cancel-safe on drop).
   remote: Vec<slates_rt::sync::ChannelReceiver<IndexedChunk<O>>>,
   /// Pure stateless work function run on each item.
   work: F,
@@ -1238,10 +1258,31 @@ where
   O: Send + 'static,
   F: Fn(I) -> O + Copy + Send + 'static,
 {
-  /// Splits `items` across `shards` balanced by `weight`, launches remote chunks immediately on
-  /// every shard other than `origin`, and holds `origin`'s chunk for [`ComputeScatter::finish`].
+  /// Holds all `items` locally on the origin shard without dispatching to remote shards or parked
+  /// bulk helpers (used for tiny batches below one content window where dispatch overhead would
+  /// exceed compute time).
+  pub(crate) fn launch_local(items: Vec<I>, work: F, quantum_ns: u64) -> Self {
+    let total = items.len();
+    let local = if total == 0 {
+      Vec::new()
+    } else {
+      vec![items.into_iter().enumerate().collect()]
+    };
+    Self {
+      total,
+      local,
+      remote: Vec::new(),
+      work,
+      quantum_ns,
+    }
+  }
+
+  /// Splits `items` across `shards` and parked bulk helpers balanced by `weight`, launches remote
+  /// chunks immediately on every non-origin target, and holds `origin`'s chunk for
+  /// [`ComputeScatter::finish`].
   ///
-  /// When `shards.len() <= 1` or `items.len() <= 1`, no cross-shard message is sent (R8).
+  /// When no remote shard or bulk helper exists, or `items.len() <= 1`, no cross-thread message is
+  /// sent (R8).
   pub(crate) fn launch(
     origin: u16,
     shards: &[u16],
@@ -1253,10 +1294,10 @@ where
     Self::launch_with(origin, shards, true, items, weight, work, quantum_ns)
   }
 
-  /// Like [`ComputeScatter::launch`], but when `shards` contains remote shards (`!= origin`),
-  /// dispatches 100% of `items` to remote shards so `origin` can pipeline its own work (such as
-  /// pack inflation) with zero local serial tail in [`ComputeScatter::finish`]. Degenerates locally
-  /// at 1 shard (R8).
+  /// Like [`ComputeScatter::launch`], but when any remote shard (`!= origin`) or parked bulk
+  /// helper exists, dispatches 100% of `items` off `origin` so `origin` can pipeline its own work
+  /// (such as pack inflation) with zero local serial tail in [`ComputeScatter::finish`].
+  /// Degenerates locally when no remote worker exists (R8).
   pub(crate) fn launch_remote(
     origin: u16,
     shards: &[u16],
@@ -1269,7 +1310,7 @@ where
   }
 
   /// Shared launcher parameterized by whether `origin` receives a local bucket alongside remote
-  /// shards.
+  /// shards and parked bulk helpers.
   fn launch_with(
     origin: u16,
     shards: &[u16],
@@ -1280,40 +1321,35 @@ where
     quantum_ns: u64,
   ) -> Self {
     let total = items.len();
-    let targets = scatter_targets(origin, shards, include_origin);
-    if (targets.len() == 1 && targets.first() == Some(&origin)) || total == 0 {
-      let indexed = items.into_iter().enumerate().collect();
-      return Self {
-        total,
-        local: vec![indexed],
-        remote: Vec::new(),
-        work,
-        quantum_ns,
-      };
+    let helpers = crate::bulk_pool::worker_count();
+    let targets = scatter_targets(origin, shards, helpers, include_origin);
+    if total == 0 || (targets.len() == 1 && targets.first() == Some(&ScatterTarget::Shard(origin)))
+    {
+      return Self::launch_local(items, work, quantum_ns);
     }
     let buckets = assign_lpt_buckets(items, targets.len(), weight);
     let mut local = Vec::new();
     let mut remote = Vec::with_capacity(targets.len());
     let mut dispatched: u64 = 0;
+    let mut bulk_dispatched: u64 = 0;
     for (target, bucket) in targets.into_iter().zip(buckets) {
       if bucket.is_empty() {
         continue;
       }
-      if target == origin {
-        local.push(bucket);
-        continue;
-      }
-      match dispatch_compute_chunk(target, bucket, work, quantum_ns) {
-        Ok(receiver) => {
+      match dispatch_scatter_target(origin, target, bucket, work, quantum_ns) {
+        DispatchOutcome::Local(chunk) => local.push(chunk),
+        DispatchOutcome::RemoteShard(receiver) => {
           remote.push(receiver);
           dispatched = dispatched.saturating_add(1);
         }
-        Err(returned) => local.push(returned),
+        DispatchOutcome::BulkHelper(receiver) => {
+          remote.push(receiver);
+          dispatched = dispatched.saturating_add(1);
+          bulk_dispatched = bulk_dispatched.saturating_add(1);
+        }
       }
     }
-    if dispatched > 0 {
-      state::with_state_counted(|s| s.count(COMPUTE_SCATTER_REMOTE_CHUNKS, dispatched));
-    }
+    record_scatter_counts(dispatched, bulk_dispatched);
     Self {
       total,
       local,
@@ -1361,22 +1397,75 @@ where
     .await
 }
 
-/// Ordered deduplicated scatter targets: includes `origin` when `include_origin` is true or when
-/// no remote shard exists (R8).
-fn scatter_targets(origin: u16, shards: &[u16], include_origin: bool) -> Vec<u16> {
-  let mut targets = Vec::with_capacity(shards.len().max(1));
+/// Ordered deduplicated scatter targets: `origin` (when `include_origin`), then spinning remote
+/// shards (already awake, lowest wakeup latency), then parked [`crate::bulk_pool`] helpers so
+/// small batches stay on spinning shards while bulk waves fan out across all idle non-Efficiency
+/// cores. Falls back to `[Shard(origin)]` when no remote target exists (R8).
+fn scatter_targets(
+  origin: u16,
+  shards: &[u16],
+  helpers: usize,
+  include_origin: bool,
+) -> Vec<ScatterTarget> {
+  let mut targets = Vec::with_capacity(shards.len().saturating_add(helpers).max(1));
   if include_origin {
-    targets.push(origin);
+    targets.push(ScatterTarget::Shard(origin));
   }
   for &shard in shards {
-    if shard != origin && !targets.contains(&shard) {
-      targets.push(shard);
+    let candidate = ScatterTarget::Shard(shard);
+    if shard != origin && !targets.contains(&candidate) {
+      targets.push(candidate);
     }
   }
+  for helper in 0..helpers {
+    targets.push(ScatterTarget::BulkHelper(helper));
+  }
   if targets.is_empty() {
-    targets.push(origin);
+    targets.push(ScatterTarget::Shard(origin));
   }
   targets
+}
+
+/// Dispatches one bucket to `target`, falling back to [`DispatchOutcome::Local`] on any
+/// backpressure or channel refusal without losing items.
+fn dispatch_scatter_target<I, O, F>(
+  origin: u16,
+  target: ScatterTarget,
+  bucket: IndexedChunk<I>,
+  work: F,
+  quantum_ns: u64,
+) -> DispatchOutcome<I, O>
+where
+  I: Send + 'static,
+  O: Send + 'static,
+  F: Fn(I) -> O + Copy + Send + 'static,
+{
+  match target {
+    ScatterTarget::Shard(shard) if shard == origin => DispatchOutcome::Local(bucket),
+    ScatterTarget::Shard(shard) => match dispatch_compute_chunk(shard, bucket, work, quantum_ns) {
+      Ok(receiver) => DispatchOutcome::RemoteShard(receiver),
+      Err(returned) => DispatchOutcome::Local(returned),
+    },
+    ScatterTarget::BulkHelper(helper) => match dispatch_bulk_chunk(helper, bucket, work) {
+      Ok(receiver) => DispatchOutcome::BulkHelper(receiver),
+      Err(returned) => DispatchOutcome::Local(returned),
+    },
+  }
+}
+
+/// Records shard-side dispatch counters for [`ComputeScatter::launch_with`].
+fn record_scatter_counts(dispatched: u64, bulk_dispatched: u64) {
+  if dispatched == 0 && bulk_dispatched == 0 {
+    return;
+  }
+  state::with_state_counted(|s| {
+    if dispatched > 0 {
+      s.count(COMPUTE_SCATTER_REMOTE_CHUNKS, dispatched);
+    }
+    if bulk_dispatched > 0 {
+      s.count(COMPUTE_SCATTER_BULK_CHUNKS, bulk_dispatched);
+    }
+  });
 }
 
 /// Assigns indexed `items` across `count` buckets using longest-processing-time-first balancing by
@@ -1453,6 +1542,48 @@ where
     });
   }
   Ok(out_receiver)
+}
+
+/// Dispatches `chunk` to parked bulk helper `helper` using a 1-slot `std::sync::mpsc::sync_channel`
+/// for input handoff and a 1-slot `slates_rt::sync::channel` for lock-free shard wakeup on output
+/// completion. If the helper queue is full or disconnected, `chunk` is never moved and is returned
+/// intact for local execution (zero `Arc`, zero locks, zero `unsafe`, 100% cancel-safe).
+fn dispatch_bulk_chunk<I, O, F>(
+  helper: usize,
+  chunk: IndexedChunk<I>,
+  work: F,
+) -> Result<slates_rt::sync::ChannelReceiver<IndexedChunk<O>>, IndexedChunk<I>>
+where
+  I: Send + 'static,
+  O: Send + 'static,
+  F: Fn(I) -> O + Copy + Send + 'static,
+{
+  let Ok((out_sender, out_receiver)) = slates_rt::sync::channel::<IndexedChunk<O>>(1) else {
+    return Err(chunk);
+  };
+  let (in_sender, in_receiver) = std::sync::mpsc::sync_channel::<IndexedChunk<I>>(1);
+  let job = crate::bulk_pool::BulkJob::new(move |meter| {
+    let Ok(received) = in_receiver.recv() else {
+      return;
+    };
+    let count = u64::try_from(received.len()).unwrap_or(u64::MAX);
+    let out: IndexedChunk<O> = received
+      .into_iter()
+      .map(|(index, item)| (index, work(item)))
+      .collect();
+    meter.record_items(count);
+    let _ = out_sender.try_send(out);
+  });
+  if !crate::bulk_pool::try_dispatch(helper, job) {
+    return Err(chunk);
+  }
+  match in_sender.try_send(chunk) {
+    Ok(()) => Ok(out_receiver),
+    Err(
+      std::sync::mpsc::TrySendError::Full(returned)
+      | std::sync::mpsc::TrySendError::Disconnected(returned),
+    ) => Err(returned),
+  }
 }
 
 /// Executes `chunk` cooperatively on the current shard, yielding at the shard's step ceiling or
@@ -2453,6 +2584,293 @@ mod tests {
     });
     rx.recv_timeout(std::time::Duration::from_secs(15))
       .expect("scatter test completed");
+    daemon.stop();
+  }
+
+  /// R2 / R3 / R8 / R9: `ComputeScatter` fans out across both remote shards and parked
+  /// `BulkPool` helpers, preserves exact item order against a serial oracle, proves helper
+  /// execution via `bulk_pool::completed_chunks` / `completed_items` and
+  /// `COMPUTE_SCATTER_BULK_CHUNKS`, keeps `launch_local` strictly local, and joins cleanly.
+  #[test]
+  fn compute_scatter_fans_out_to_bulk_helpers_matches_oracle_and_moves_counters() {
+    let daemon = crate::daemon::audit_daemon_of(2);
+    let mut pool = crate::bulk_pool::BulkPool::start(4, 2).expect("4-worker bulk pool starts");
+    let pool_end = pool.end();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    crate::daemon::observe_first(&daemon, move |state| {
+      crate::bulk_pool::install(Some(pool_end));
+      let origin = state.shard;
+      let shards = state.shards.clone();
+      let quantum = state.config.step_quantum_ns();
+      let task = slates_rt::futures::spawn(async move {
+        let items: Vec<(usize, Vec<u8>)> = (0..64)
+          .map(|idx| {
+            let len = if idx % 7 == 0 { 8192 } else { 41 + idx * 17 };
+            (idx, vec![u8::try_from(idx).unwrap_or(0); len])
+          })
+          .collect();
+        let expected: Vec<(usize, [u8; 32])> = items
+          .iter()
+          .map(|(idx, bytes)| (*idx, *blake3::hash(bytes).as_bytes()))
+          .collect();
+
+        // `launch_local` executes strictly on the origin shard thread with zero remote or helper
+        // dispatch (verified via both per-shard counter isolation and observed thread IDs).
+        let origin_tid = std::thread::current().id();
+        let local_bulk_before = state::with_state(|s| {
+          s.refusals
+            .get(COMPUTE_SCATTER_BULK_CHUNKS)
+            .copied()
+            .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        let local_out = ComputeScatter::launch_local(
+          items.clone(),
+          |(idx, bytes)| {
+            (
+              idx,
+              *blake3::hash(&bytes).as_bytes(),
+              std::thread::current().id(),
+            )
+          },
+          quantum,
+        )
+        .finish()
+        .await
+        .expect("local scatter");
+        let local_hashes: Vec<(usize, [u8; 32])> = local_out
+          .iter()
+          .map(|(idx, hash, tid)| {
+            assert_eq!(*tid, origin_tid, "launch_local must run on origin shard");
+            (*idx, *hash)
+          })
+          .collect();
+        assert_eq!(local_hashes, expected);
+        let local_bulk_after = state::with_state(|s| {
+          s.refusals
+            .get(COMPUTE_SCATTER_BULK_CHUNKS)
+            .copied()
+            .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        assert_eq!(
+          local_bulk_after, local_bulk_before,
+          "launch_local must not dispatch to bulk helpers"
+        );
+
+        // `scatter_compute` fans out across origin + remote shard + 4 bulk helpers.
+        let chunks_before = crate::bulk_pool::completed_chunks();
+        let items_before = crate::bulk_pool::completed_items();
+        let bulk_before = state::with_state(|s| {
+          s.refusals
+            .get(COMPUTE_SCATTER_BULK_CHUNKS)
+            .copied()
+            .unwrap_or(0)
+        })
+        .unwrap_or(0);
+
+        let scattered = scatter_compute(
+          origin,
+          &shards,
+          items.clone(),
+          |(_, bytes)| u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+          |(idx, bytes)| (idx, *blake3::hash(&bytes).as_bytes()),
+          quantum,
+        )
+        .await
+        .expect("scatter across shards and bulk helpers");
+        assert_eq!(scattered, expected);
+
+        let chunks_after = crate::bulk_pool::completed_chunks();
+        let items_after = crate::bulk_pool::completed_items();
+        let bulk_after = state::with_state(|s| {
+          s.refusals
+            .get(COMPUTE_SCATTER_BULK_CHUNKS)
+            .copied()
+            .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        assert!(
+          chunks_after > chunks_before,
+          "expected bulk helpers to execute chunks: before={chunks_before} after={chunks_after}"
+        );
+        assert!(
+          items_after > items_before,
+          "expected bulk helpers to execute items: before={items_before} after={items_after}"
+        );
+        assert!(
+          bulk_after > bulk_before,
+          "expected COMPUTE_SCATTER_BULK_CHUNKS to advance: before={bulk_before} after={bulk_after}"
+        );
+
+        // `launch_remote` dispatches 100% of items off origin onto remote shard + bulk helpers.
+        let remote_chunks_before = crate::bulk_pool::completed_chunks();
+        let remote_out = ComputeScatter::launch_remote(
+          origin,
+          &shards,
+          items,
+          |(_, bytes)| u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+          |(idx, bytes)| (idx, *blake3::hash(&bytes).as_bytes()),
+          quantum,
+        )
+        .finish()
+        .await
+        .expect("remote scatter across shard and bulk helpers");
+        assert_eq!(remote_out, expected);
+        assert!(
+          crate::bulk_pool::completed_chunks() > remote_chunks_before,
+          "launch_remote must engage bulk helpers"
+        );
+
+        crate::bulk_pool::install(None);
+        let _ = tx.send(());
+      })
+      .expect("spawn bulk helper scatter test");
+      let _ = slates_rt::futures::detach(task);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(15))
+      .expect("bulk helper scatter test completed");
+    pool.stop();
+    daemon.stop();
+  }
+
+  /// Banned #8 / Robustness: when a parked bulk helper's bounded queue is completely full,
+  /// `ComputeScatter` falls back seamlessly to local execution without blocking or losing any item.
+  #[test]
+  fn compute_scatter_falls_back_locally_on_full_bulk_helper_queue_with_zero_loss() {
+    let daemon = crate::daemon::audit_daemon();
+    let mut pool = crate::bulk_pool::BulkPool::start(1, 1).expect("1-worker bulk pool starts");
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (filler_done_tx, filler_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+    // Occupy the lone helper thread and fill its 1-slot bounded queue from the test thread
+    // before launching `ComputeScatter` on the shard.
+    crate::bulk_pool::install(Some(pool.end()));
+    assert!(crate::bulk_pool::try_dispatch(
+      0,
+      crate::bulk_pool::BulkJob::new(move |meter| {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv();
+        meter.record_items(1);
+      })
+    ));
+    started_rx
+      .recv_timeout(std::time::Duration::from_secs(5))
+      .expect("blocker entered helper");
+    assert!(crate::bulk_pool::try_dispatch(
+      0,
+      crate::bulk_pool::BulkJob::new(move |meter| {
+        meter.record_items(1);
+        let _ = filler_done_tx.send(());
+      })
+    ));
+    crate::bulk_pool::install(None);
+
+    let pool_end = pool.end();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    crate::daemon::observe_first(&daemon, move |state| {
+      crate::bulk_pool::install(Some(pool_end));
+      let origin = state.shard;
+      let quantum = state.config.step_quantum_ns();
+      let task = slates_rt::futures::spawn(async move {
+        let items: Vec<(usize, Vec<u8>)> = (0..32)
+          .map(|idx| (idx, vec![u8::try_from(idx).unwrap_or(0); 64 + idx * 19]))
+          .collect();
+        let expected: Vec<(usize, [u8; 32])> = items
+          .iter()
+          .map(|(idx, bytes)| (*idx, *blake3::hash(bytes).as_bytes()))
+          .collect();
+        let out = scatter_compute(
+          origin,
+          &[origin],
+          items,
+          |(_, bytes)| u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+          |(idx, bytes)| (idx, *blake3::hash(&bytes).as_bytes()),
+          quantum,
+        )
+        .await
+        .expect("fallback scatter completes without losing items");
+        assert_eq!(out, expected);
+        crate::bulk_pool::install(None);
+        let _ = tx.send(());
+      })
+      .expect("spawn backpressure test");
+      let _ = slates_rt::futures::detach(task);
+    });
+
+    rx.recv_timeout(std::time::Duration::from_secs(15))
+      .expect("fallback scatter completed while helper queue stayed full");
+    release_tx.send(()).expect("release helper blocker");
+    filler_done_rx
+      .recv_timeout(std::time::Duration::from_secs(5))
+      .expect("queued filler job drained after release");
+    pool.stop();
+    daemon.stop();
+  }
+
+  /// Cancellation safety: dropping a launched `ComputeScatter` mid-flight while bulk helpers are
+  /// executing drops their outputs cleanly on the closed receiver without leaking or wedging
+  /// subsequent scatters or pool shutdown.
+  #[test]
+  fn compute_scatter_cancelling_bulk_helpers_mid_flight_leaks_nothing() {
+    let daemon = crate::daemon::audit_daemon();
+    let mut pool = crate::bulk_pool::BulkPool::start(2, 1).expect("2-worker bulk pool starts");
+    let pool_end = pool.end();
+    let (gate_tx, gate_rx) = std::sync::mpsc::sync_channel::<()>(2);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+
+    crate::daemon::observe_first(&daemon, move |state| {
+      crate::bulk_pool::install(Some(pool_end));
+      let origin = state.shard;
+      let quantum = state.config.step_quantum_ns();
+      let task = slates_rt::futures::spawn(async move {
+        let items: Vec<(usize, Vec<u8>)> = (0..32)
+          .map(|idx| (idx, vec![u8::try_from(idx).unwrap_or(0); 128 + idx * 11]))
+          .collect();
+        let expected: Vec<(usize, [u8; 32])> = items
+          .iter()
+          .map(|(idx, bytes)| (*idx, *blake3::hash(bytes).as_bytes()))
+          .collect();
+
+        // Launch 100% onto the 2 bulk helpers and immediately cancel by dropping the handle.
+        let cancelled = ComputeScatter::launch_remote(
+          origin,
+          &[origin],
+          items.clone(),
+          |(_, bytes)| u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+          |(idx, bytes)| (idx, *blake3::hash(&bytes).as_bytes()),
+          quantum,
+        );
+        drop(cancelled);
+
+        // Immediately run another scatter on the same pool; must complete with exact oracle match.
+        let follow_up = scatter_compute(
+          origin,
+          &[origin],
+          items,
+          |(_, bytes)| u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+          |(idx, bytes)| (idx, *blake3::hash(&bytes).as_bytes()),
+          quantum,
+        )
+        .await
+        .expect("follow-up scatter after mid-flight cancellation");
+        assert_eq!(follow_up, expected);
+
+        let _ = gate_tx.send(());
+        crate::bulk_pool::install(None);
+        let _ = tx.send(());
+      })
+      .expect("spawn cancellation test");
+      let _ = slates_rt::futures::detach(task);
+    });
+
+    rx.recv_timeout(std::time::Duration::from_secs(15))
+      .expect("cancellation test completed");
+    gate_rx
+      .recv_timeout(std::time::Duration::from_secs(5))
+      .expect("shard cleared TLS");
+    pool.stop();
     daemon.stop();
   }
 }

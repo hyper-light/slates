@@ -52,7 +52,7 @@
 
 use crate::derived;
 use crate::derived::Derived;
-use crate::facts::{CoreFacts, CpuBudget};
+use crate::facts::{CoreClass, CoreFacts, CpuBudget};
 
 use std::collections::BTreeSet;
 
@@ -76,13 +76,18 @@ impl Fixing {
   };
 }
 
-/// Where a process's shards run.
+/// Where a process's shards and parked bulk-compute helpers run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
   /// How many shards run.
   pub shards: Derived<u16>,
   /// The cores they are fixed to, when the process owns its cores; `None` when the OS places every shard.
   pub fixed: Option<FixedCores>,
+  /// How many parked non-spinning bulk-compute helpers run on idle non-Efficiency physical cores
+  /// not used by spinning event-loop shards or control/OS/clients (R3, R8, R9).
+  ///
+  /// Derived: `non_efficiency_physical_cores.min(budget.whole_cpus()).saturating_sub(active_shards).saturating_sub(1)`.
+  pub bulk_helpers: usize,
 }
 
 /// The cores of a placement that fixes its shards.
@@ -133,8 +138,50 @@ impl Placement {
     let fixed = (owned && fixing == Fixing::Keeps)
       .then(|| fixed_cores(&class))
       .flatten();
-    Placement { shards, fixed }
+    let bulk_helpers = Self::bulk_helpers_for(cores, budget, usize::from(shards.get())).get();
+    Placement {
+      shards,
+      fixed,
+      bulk_helpers,
+    }
   }
+
+  /// Parked non-spinning bulk-compute helper count for `cores` under `budget` with `active_shards`
+  /// spinning event-loop shards (R3, R8, R9): distinct physical non-Efficiency cores capped by the
+  /// CPU budget, minus `active_shards`, minus one core reserved for control, the OS, and clients.
+  pub fn bulk_helpers_for(
+    cores: &[CoreFacts],
+    budget: Option<CpuBudget>,
+    active_shards: usize,
+  ) -> Derived<usize> {
+    let non_efficiency_physical_cores = count_non_efficiency_physical_cores(cores);
+    let at_once = budget.map_or(u64::MAX, |budget| budget.whole_cpus());
+    let active = u64::try_from(active_shards).unwrap_or(u64::MAX);
+    let helpers = usize::try_from(
+      non_efficiency_physical_cores
+        .min(at_once)
+        .saturating_sub(active)
+        .saturating_sub(1),
+    )
+    .unwrap_or(usize::MAX);
+    derived!(
+      helpers,
+      "distinct non-Efficiency physical cores capped by CPU budget, minus active spinning shards, minus 1 core reserved for control/OS/clients",
+      ["cores.class", "cores.physical", "cpu_budget", "shards"]
+    )
+  }
+}
+
+/// Distinct physical non-Efficiency cores in `cores`: hardware threads of one physical core count
+/// once, and Efficiency cores are excluded so bulk helpers never spill onto low-power cores.
+fn count_non_efficiency_physical_cores(cores: &[CoreFacts]) -> u64 {
+  let mut seen: BTreeSet<u32> = BTreeSet::new();
+  for core in cores {
+    if core.class != CoreClass::Efficiency {
+      seen.insert(core.physical);
+    }
+  }
+  u64::try_from(seen.len()).unwrap_or(u64::MAX)
 }
 
 /// The control core and the shard cores of a class the process owns: its first core for control and each
@@ -377,6 +424,20 @@ mod tests {
       class.min(buys).saturating_sub(1).max(1),
       "{cores:?} {quota:?}"
     );
+    let non_efficiency = cores
+      .iter()
+      .filter(|c| c.class != CoreClass::Efficiency)
+      .map(|c| c.physical)
+      .collect::<BTreeSet<u32>>()
+      .len();
+    assert_eq!(
+      placement.bulk_helpers,
+      non_efficiency
+        .min(buys)
+        .saturating_sub(shards)
+        .saturating_sub(1),
+      "{cores:?} {quota:?}"
+    );
     let owned = quota.is_none_or(|b| b.covers(cores.len()));
     match &placement.fixed {
       None => assert!(!owned || cores.is_empty(), "{cores:?} {quota:?}"),
@@ -479,5 +540,91 @@ mod tests {
       cfg!(windows),
       "Windows waits; Linux and macOS keep"
     );
+  }
+
+  fn typed_core(id: u32, class: CoreClass, level: u32, physical: u32) -> CoreFacts {
+    CoreFacts {
+      id,
+      class,
+      level,
+      numa: 0,
+      l2_bytes: 0,
+      physical,
+    }
+  }
+
+  /// R3 / R8 / R9. Do: place an Apple M5 Max topology (6 Super at level 0 and 12 Performance at
+  /// level 1, no quota), the same topology with 4 extra Efficiency cores, and a 10 Performance with
+  /// 4 Efficiency machine. Expect: M5 Max derives 5 spinning shards and 12 parked bulk helpers;
+  /// Efficiency cores never add bulk helpers; 10 Performance with 4 Efficiency derives 9 shards
+  /// and 0 bulk helpers.
+  #[test]
+  fn apple_m5_max_derives_twelve_bulk_helpers_and_excludes_efficiency_cores() {
+    let mut m5_max: Vec<CoreFacts> = (0..6)
+      .map(|id| typed_core(id, CoreClass::Super, 0, id))
+      .collect();
+    m5_max.extend((6..18).map(|id| typed_core(id, CoreClass::Performance, 1, id)));
+    let placement = keeps(&m5_max, None);
+    assert_eq!(placement.shards.get(), 5);
+    assert_eq!(placement.bulk_helpers, 12);
+
+    let mut with_efficiency = m5_max;
+    with_efficiency.extend((18..22).map(|id| typed_core(id, CoreClass::Efficiency, 2, id)));
+    let placement_eff = keeps(&with_efficiency, None);
+    assert_eq!(placement_eff.shards.get(), 5);
+    assert_eq!(placement_eff.bulk_helpers, 12);
+
+    let mut perf_and_eff: Vec<CoreFacts> = (0..10)
+      .map(|id| typed_core(id, CoreClass::Performance, 0, id))
+      .collect();
+    perf_and_eff.extend((10..14).map(|id| typed_core(id, CoreClass::Efficiency, 1, id)));
+    let degenerate = keeps(&perf_and_eff, None);
+    assert_eq!(degenerate.shards.get(), 9);
+    assert_eq!(degenerate.bulk_helpers, 0);
+  }
+
+  /// R3 / R8. Do: place a homogeneous 16-core Linux machine (both 1-thread and 2-thread SMT
+  /// layouts). Expect: 15 spinning shards and 0 bulk helpers so zero helper threads are spawned.
+  #[test]
+  fn homogeneous_sixteen_core_linux_derives_zero_bulk_helpers() {
+    let single_thread: Vec<CoreFacts> = (0..16)
+      .map(|id| typed_core(id, CoreClass::Performance, 0, id))
+      .collect();
+    let single = keeps(&single_thread, None);
+    assert_eq!(single.shards.get(), 15);
+    assert_eq!(single.bulk_helpers, 0);
+
+    let smt: Vec<CoreFacts> = (0..32)
+      .map(|id| typed_core(id, CoreClass::Performance, 0, id % 16))
+      .collect();
+    let multi = keeps(&smt, None);
+    assert_eq!(multi.shards.get(), 15);
+    assert_eq!(multi.bulk_helpers, 0);
+  }
+
+  /// R3 / R8. Do: place a 4-CPU cgroup container over both a homogeneous 16-core host and a
+  /// 6 Super + 12 Performance host, plus an 8-CPU cgroup container over 6 Super + 12 Performance.
+  /// Expect: 4-CPU cgroup derives 3 shards and 0 bulk helpers in both cases; 8-CPU cgroup over
+  /// 6 Super + 12 Performance derives 5 shards and 2 bulk helpers within the cgroup budget.
+  #[test]
+  fn cgroup_four_cpu_container_derives_zero_bulk_helpers() {
+    let homogeneous: Vec<CoreFacts> = (0..16)
+      .map(|id| typed_core(id, CoreClass::Performance, 0, id))
+      .collect();
+    let capped_homo = keeps(&homogeneous, budget(4));
+    assert_eq!(capped_homo.shards.get(), 3);
+    assert_eq!(capped_homo.bulk_helpers, 0);
+
+    let mut hybrid: Vec<CoreFacts> = (0..6)
+      .map(|id| typed_core(id, CoreClass::Super, 0, id))
+      .collect();
+    hybrid.extend((6..18).map(|id| typed_core(id, CoreClass::Performance, 1, id)));
+    let capped_hybrid = keeps(&hybrid, budget(4));
+    assert_eq!(capped_hybrid.shards.get(), 3);
+    assert_eq!(capped_hybrid.bulk_helpers, 0);
+
+    let partial_hybrid = keeps(&hybrid, budget(8));
+    assert_eq!(partial_hybrid.shards.get(), 5);
+    assert_eq!(partial_hybrid.bulk_helpers, 2);
   }
 }
