@@ -467,6 +467,9 @@ impl<L: ShardLender> Receive<L> {
       match step {
         Answering::Answered(received) => {
           drop(turn);
+          // Synchronously bump this partition's shared read-cache generation before returning the
+          // push reply so no concurrent reader on any shard observes pre-push refs or packs.
+          super::cache::invalidate_this_partition();
           if finish_answered(
             lender,
             repository,

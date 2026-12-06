@@ -233,6 +233,116 @@ impl StoreLender for ShardStores {
     super::git_derive::derive_for_read(id).await;
     super::git_encode::encode_for_fetch(id).await;
   }
+
+  fn publish_ref_snapshot(
+    &mut self,
+    id: RepositoryId,
+  ) -> Option<(usize, u64, crate::vcs_http::git::cache_wire::RefSnapshot)> {
+    publish_ref_snapshot_for(id)
+  }
+
+  fn spawn_remote_post(
+    &mut self,
+    owner_shard: u16,
+    spec: crate::vcs_http::git::upload::RemoteUploadSpec,
+  ) -> Option<slates_rt::sync::ChannelReceiver<crate::vcs_http::git::upload::RemoteReply>> {
+    spawn_remote_upload(owner_shard, spec)
+  }
+}
+
+/// Derived: double-buffered chunk pipe (2 chunks in flight so the owner shard prepares the next
+/// chunk while the accepting shard flushes the previous one to TCP, bounded to ~2 client regions).
+const REMOTE_UPLOAD_CHANNEL_SLOTS: usize = 2;
+
+/// Spawns a live upload-pack exchange on `owner_shard` for a cache-miss request received on a
+/// non-owner shard, streaming framed reply chunks over a bounded backpressured channel.
+fn spawn_remote_upload(
+  owner_shard: u16,
+  spec: crate::vcs_http::git::upload::RemoteUploadSpec,
+) -> Option<slates_rt::sync::ChannelReceiver<crate::vcs_http::git::upload::RemoteReply>> {
+  let (sender, receiver) = slates_rt::sync::channel(REMOTE_UPLOAD_CHANNEL_SLOTS).ok()?;
+  let task = slates_rt::task::SpawnRequest::new(
+    Box::pin(async move {
+      if let Ok(child) = slates_rt::futures::spawn(run_remote_upload_on_owner(spec, sender)) {
+        let _ = slates_rt::futures::detach(child);
+      }
+    }),
+    None,
+  );
+  slates_rt::registry::send_control(
+    owner_shard,
+    slates_rt::control::Control::Spawn(Box::new(task)),
+  )
+  .ok()?;
+  Some(receiver)
+}
+
+/// Starts and feeds a forwarded upload-pack request on its owner shard up to `body_end`.
+async fn prepare_remote_upload(
+  spec: &crate::vcs_http::git::upload::RemoteUploadSpec,
+) -> Result<crate::vcs_http::git::upload::Upload<ShardStores>, crate::vcs_http::Failed> {
+  use crate::vcs_http::Failed;
+  use crate::vcs_http::git::{GitServices, Start, UploadServices};
+  use slates_git::http::Service;
+  use slates_http::reply::Status;
+
+  let record = crate::state::with_state(|state| {
+    state
+      .db
+      .partition()
+      .repositories()
+      .repository(spec.repository)
+      .cloned()
+  })
+  .flatten()
+  .ok_or(Failed(Status::NOT_FOUND))?;
+  let mut services = UploadServices::new(ShardStores, spec.edge_room, spec.keepalive_ns);
+  let start = Start {
+    repository: &record,
+    principal: &spec.reader,
+    service: Service::UploadPack,
+    version: spec.version,
+    advertise: spec.advertise,
+  };
+  let mut exchange = services
+    .start(&start)
+    .map_err(|_| Failed(Status::SERVICE_UNAVAILABLE))?;
+  if !spec.advertise {
+    exchange.run_body_bytes(&spec.request).await?;
+  }
+  exchange.run_body_end().await?;
+  Ok(exchange)
+}
+
+/// Runs a forwarded upload-pack request on its repository's owner shard, populating `EdgeCache`
+/// and streaming framed wire chunks back to the accepting shard until completion or disconnect.
+async fn run_remote_upload_on_owner(
+  spec: crate::vcs_http::git::upload::RemoteUploadSpec,
+  sender: slates_rt::sync::Sender<crate::vcs_http::git::upload::RemoteReply>,
+) {
+  use crate::vcs_http::git::upload::RemoteReply;
+  let mut exchange = match prepare_remote_upload(&spec).await {
+    Ok(exchange) => exchange,
+    Err(failed) => {
+      let _ = sender.send(RemoteReply::Failed(failed)).await;
+      return;
+    }
+  };
+  loop {
+    let mut chunk = Vec::new();
+    match exchange.run_reply(&mut chunk).await {
+      Ok(more) => {
+        if sender.send(RemoteReply::Chunk(chunk, more)).await.is_err() || !more {
+          return;
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      Err(failed) => {
+        let _ = sender.send(RemoteReply::Failed(failed)).await;
+        return;
+      }
+    }
+  }
 }
 
 /// Counter: a let-go window of a git repository's pack that could not be brought back before a fetch or an encoding
@@ -1250,6 +1360,110 @@ fn readable_refs(
     .collect();
   refs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
   Some(refs)
+}
+
+/// Builds and publishes a generation-validated [`RefSnapshot`] for repository `id` on its owner
+/// shard into the active HTTP edge's lock-free read-anywhere cache (Leap G5/S6b/G3). Returns
+/// `(owner_partition, owner_part_gen, snapshot)` when published; `None` when no edge cache is
+/// active, the repository is unlendable/yielded, or any tag peel met a let-go pack window.
+pub(crate) fn publish_ref_snapshot_for(
+  id: RepositoryId,
+) -> Option<(usize, u64, crate::vcs_http::git::cache_wire::RefSnapshot)> {
+  use crate::vcs_http::git::cache;
+  cache::cache_here()?;
+  let partition =
+    crate::state::with_state(|state| state.shards.iter().position(|&shard| shard == state.shard))
+      .flatten()?;
+  // Ensure any DB or yield change on this shard is reflected in `partition_gen` before tagging the
+  // snapshot so a concurrent mutation never publishes under a stale generation.
+  cache::sync_this_shard_generation(partition);
+  let part_gen = cache::partition_gen(partition);
+  if part_gen == 0 {
+    return None;
+  }
+  let snapshot =
+    crate::state::with_state_counted(|state| build_ref_snapshot(state, id)).flatten()?;
+  cache::publish_ref_snapshot(partition, part_gen, snapshot.clone());
+  Some((partition, part_gen, snapshot))
+}
+
+/// Builds an unfiltered [`RefSnapshot`] over repository `id`'s live store on its owner shard.
+/// Returns `None` if `id` is yielded, unlendable, or any tag peel encounters a store/let-go fault.
+fn build_ref_snapshot(
+  state: &mut ShardState,
+  id: RepositoryId,
+) -> Option<crate::vcs_http::git::cache_wire::RefSnapshot> {
+  use crate::vcs_http::git::cache_wire::{CachedRef, RefSnapshot};
+  use slates_git::negotiation::Graph;
+  use slates_git::store::StoreGraph;
+  if state.yielded_repositories.contains(&id) {
+    return None;
+  }
+  let (record, head) = lendable(state, id)?;
+  let record = record.clone();
+  let mut all_refs: Vec<(Vec<u8>, u64)> = state
+    .db
+    .partition()
+    .repositories()
+    .branches(id, "")
+    .filter_map(|(name, green)| Some((ref_of(name)?, super::green_key(green))))
+    .collect();
+  all_refs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+  let named: Vec<NamedRef<'_>> = all_refs
+    .iter()
+    .map(|(name, green)| NamedRef {
+      name,
+      green: *green,
+    })
+    .collect();
+  let admittable = super::admittable_room(state);
+  super::within_known_room(state, admittable, |stores| {
+    let (content, store) = stores.git_ref(id)?;
+    let graph = StoreGraph::new(&store.repository, content, &named);
+    let mut resolved = Vec::with_capacity(all_refs.len());
+    for (name, green) in &all_refs {
+      if let Some(node) = graph.head(*green) {
+        resolved.push(CachedRef {
+          name: name.clone(),
+          oid: graph.id(node),
+          peeled: peeled_tag_oid(&graph, node),
+        });
+      }
+    }
+    if graph.fault().is_some() {
+      return None;
+    }
+    Some(RefSnapshot {
+      record,
+      head,
+      format: store.repository.format(),
+      refs: resolved,
+    })
+  })
+}
+
+/// Recursively peels an annotated tag object in `graph` using Floyd's cycle check (mirroring
+/// `slates_git::upload::refs::peeled_node`), returning `None` for non-tags or cycles.
+fn peeled_tag_oid(
+  graph: &slates_git::store::StoreGraph<'_>,
+  node: u64,
+) -> Option<slates_git::object_name::ObjectId> {
+  use slates_git::negotiation::Graph;
+  use slates_git::object_name::Kind;
+  let mut slow = node;
+  let mut fast = node;
+  while graph.kind(fast) == Kind::Tag {
+    fast = graph.target(fast)?;
+    if graph.kind(fast) != Kind::Tag {
+      break;
+    }
+    fast = graph.target(fast)?;
+    slow = graph.target(slow)?;
+    if slow == fast {
+      return None;
+    }
+  }
+  (fast != node).then(|| graph.id(fast))
 }
 
 /// Derived: the owner's exchange, what a byte the fragments' encoder saves is worth in its time (§4.11's value of a byte

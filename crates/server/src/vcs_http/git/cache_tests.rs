@@ -1,0 +1,1111 @@
+//! Behavioral and non-vacuity tests for the lock-free, generation-validated read-anywhere Git HTTP
+//! cache (`cache.rs`, `cache_wire.rs`, `upload.rs`, `receive.rs`, `git.rs`, `daemon_edge.rs`; Leap
+//! G5/S6b/G3).
+//!
+//! Every test drives observable HTTP or `EdgeCache` behavior ("do X, expect Y") and asserts
+//! non-vacuity counters (`git_ls_refs_cache_hits`, `git_pack_cache_hits`, `git_pack_cache_misses`)
+//! so a silently dead cache path can never masquerade as passing.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpStream as ClientStream;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use slates_db::HostId;
+use slates_db::catalog::{Principal, RepositoryId};
+use slates_git::Admission;
+use slates_git::object_name::{Hasher, Kind, ObjectFormat as GitFormat, ObjectId};
+use slates_git::pktline::{self, Packet};
+use slates_git::unpack::{self, NoIndex};
+use slates_git::upload::{self, Asked, Written};
+use slates_ipc::protocol::{
+  CredentialMaterial, ObjectFormat, PolicyEffect, PolicyEntry, PolicyNames, PolicyRight,
+  PolicyRule, PolicyWho, ReplyBody, RequestBody, VcsTool,
+};
+use slates_rt::tcp::{Ipv4Addr, SocketAddrV4};
+
+use super::{
+  EdgeCache, GIT_INFO_REFS_CACHE_HITS, GIT_LS_REFS_CACHE_HITS, GIT_PACK_CACHE_EVICTIONS,
+  GIT_PACK_CACHE_HITS, GIT_PACK_CACHE_MISSES, counters_here, git_ls_refs_cache_hits,
+  git_pack_cache_hits, git_pack_cache_misses,
+};
+use crate::config::VcsHttpConfig;
+use crate::daemon::{Daemon, SegmentSource};
+use crate::test_patience::serving_at;
+use crate::test_store::StoredDaemon;
+use crate::vcs_http::daemon_edge_tests::stored_pack;
+use crate::vcs_http::git::StoreLender;
+use crate::vcs_http::git::cache_wire::{
+  ALL_REFS_VISIBLE, PackCacheKey, parse_v2_ls_refs, render_v0_advertisement,
+  render_v2_advertisement, render_v2_ls_refs,
+};
+use crate::vcs_http::{Counts, here};
+use crate::vcs_store::upload::ShardStores;
+
+/// Shape: four shards so requests accepted on non-owner shards exercise read-anywhere serving and
+/// balanced accept spread.
+const SHARDS: u16 = 4;
+/// Shape: partition owning the test repository (non-control shard).
+const REPO_PARTITION: usize = 2;
+/// Shape: uid of the repository owner.
+const OWNER_UID: u32 = 1001;
+/// Shape: uid of a restricted reader admitted only to selected refs.
+const READER_UID: u32 = 1002;
+/// Shape: uid of a stranger with no repository access.
+const STRANGER_UID: u32 = 1003;
+/// Shape: owner HTTP bearer token.
+const OWNER_TOKEN: &str = "slates_cache_owner_tok";
+/// Shape: restricted reader HTTP bearer token.
+const READER_TOKEN: &str = "slates_cache_reader_tok";
+/// Shape: stranger HTTP bearer token.
+const STRANGER_TOKEN: &str = "slates_cache_stranger_tok";
+/// Shape: expired HTTP bearer token.
+const EXPIRED_TOKEN: &str = "slates_cache_expired_tok";
+/// Shape: timestamp one nanosecond after Unix epoch for expired token tests.
+const EXPIRED_AT_NS: u64 = 1;
+/// Shape: SHA-1 all-zero OID used for Git ref creation commands.
+const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
+/// Shape: per-socket timeout for loopback HTTP test requests.
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shape: room large enough for wire rendering in oracle tests.
+const ORACLE_ROOM: u64 = 1 << 20;
+
+fn owner_principal() -> Principal {
+  Principal::Uid {
+    host: HostId(0),
+    uid: OWNER_UID,
+  }
+}
+
+fn start_daemon() -> StoredDaemon {
+  static NEXT: AtomicU32 = AtomicU32::new(0);
+  let profile = crate::daemon::test_profile();
+  let instance = format!(
+    "git-cache-{}-{}",
+    std::process::id(),
+    NEXT.fetch_add(1, Ordering::Relaxed)
+  );
+  let mut config = crate::DaemonConfig::derive(&profile, &instance, Some(SHARDS));
+  config.vcs_http = Some(VcsHttpConfig {
+    address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    identity: None,
+  });
+  let daemon = StoredDaemon::start(
+    "git-cache",
+    &profile,
+    config,
+    SegmentSource::Create { name: instance },
+  )
+  .expect("daemon starts");
+  daemon.bootstrap(true).expect("daemon bootstraps");
+  let port = daemon.vcs_http_port().expect("HTTP edge started");
+  let shards: Vec<u16> = daemon.shards().iter().map(|shard| shard.0).collect();
+  serving_at(port, &shards);
+  daemon
+}
+
+fn repo_name_on(partition: usize) -> String {
+  (0u32..)
+    .map(|serial| format!("cache-repo-{serial}.git"))
+    .find(|name| usize::from(crate::verbs::owner_of_name(name, usize::from(SHARDS))) == partition)
+    .expect("name maps to target partition")
+}
+
+fn create_repo(daemon: &Daemon, partition: usize, name: &str) -> RepositoryId {
+  crate::test_store::create_on(
+    daemon,
+    partition,
+    &owner_principal(),
+    (name, VcsTool::Git, ObjectFormat::Sha1, "main"),
+  );
+  let owned = name.to_owned();
+  crate::daemon::observe_at(daemon, partition, move |state| {
+    state
+      .db
+      .partition()
+      .repositories()
+      .repository_named(&owned)
+      .expect("created repository")
+      .id
+  })
+}
+
+fn enroll_token(daemon: &Daemon, token: &str, uid: u32, expires_ns: Option<u64>) -> [u8; 32] {
+  let id = crate::credentials::token_id(token.as_bytes());
+  let cram_md5_contexts = crate::credentials::cram_md5_contexts(token.as_bytes());
+  let partition = usize::from(crate::credentials::owner_of(&id, usize::from(SHARDS)));
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    let principal = slates_ipc::protocol::Principal::Uid { host: 0, uid };
+    let material = CredentialMaterial::HttpToken {
+      id,
+      cram_md5_contexts,
+    };
+    let proof =
+      crate::credentials::enroll_proof(&state.issuer_secret, &principal, &material, expires_ns);
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner_principal(),
+      RequestBody::EnrollCredential {
+        principal,
+        material,
+        expires_ns,
+        proof,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::CredentialEnrolled { id });
+  id
+}
+
+fn revoke_token(daemon: &Daemon, id: [u8; 32]) {
+  let partition = usize::from(crate::credentials::owner_of(&id, usize::from(SHARDS)));
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    let proof = crate::credentials::revoke_proof(&state.issuer_secret, &id);
+    crate::verbs::dispatch(
+      state,
+      2,
+      &owner_principal(),
+      RequestBody::RevokeCredential { id, proof },
+    )
+  });
+  assert_eq!(reply, ReplyBody::CredentialRevoked);
+}
+
+fn set_policy(daemon: &Daemon, repo: &str, read_version: u64, rules: Vec<PolicyRule>) {
+  let repo = repo.to_owned();
+  let reply = crate::daemon::observe_at(daemon, REPO_PARTITION, move |state| {
+    crate::verbs::dispatch(
+      state,
+      10,
+      &owner_principal(),
+      RequestBody::SetRepositoryPolicy {
+        repository: repo,
+        read: read_version,
+        rules,
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::Acknowledged);
+}
+
+fn http_request(
+  port: u16,
+  method: &str,
+  target: &str,
+  headers: &[(&str, &str)],
+  body: &[u8],
+) -> (u16, Vec<u8>) {
+  let mut stream =
+    ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).expect("connect");
+  stream
+    .set_read_timeout(Some(SOCKET_TIMEOUT))
+    .expect("timeout");
+  stream
+    .set_write_timeout(Some(SOCKET_TIMEOUT))
+    .expect("timeout");
+  let mut head =
+    format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+  for (name, value) in headers {
+    head.push_str(&format!("{name}: {value}\r\n"));
+  }
+  if !body.is_empty() || method == "POST" {
+    head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+  }
+  head.push_str("\r\n");
+  stream.write_all(head.as_bytes()).expect("write head");
+  if !body.is_empty() {
+    stream.write_all(body).expect("write body");
+  }
+  stream.flush().expect("flush");
+  let mut raw = Vec::new();
+  stream.read_to_end(&mut raw).expect("read response");
+  parse_http_response(&raw)
+}
+
+fn parse_http_response(raw: &[u8]) -> (u16, Vec<u8>) {
+  let split = raw
+    .windows(4)
+    .position(|window| window == b"\r\n\r\n")
+    .expect("HTTP response header boundary");
+  let head = std::str::from_utf8(&raw[..split]).expect("UTF-8 HTTP head");
+  let status_line = head.lines().next().expect("status line");
+  let status: u16 = status_line
+    .split_whitespace()
+    .nth(1)
+    .expect("status code")
+    .parse()
+    .expect("numeric status");
+  let chunked = head.lines().any(|line| {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+  });
+  let body_raw = &raw[split + 4..];
+  let body = if chunked {
+    decode_chunked(body_raw)
+  } else {
+    body_raw.to_vec()
+  };
+  (status, body)
+}
+
+fn decode_chunked(mut bytes: &[u8]) -> Vec<u8> {
+  let mut out = Vec::new();
+  loop {
+    let crlf = bytes
+      .windows(2)
+      .position(|w| w == b"\r\n")
+      .expect("chunk size CRLF");
+    let size_hex = std::str::from_utf8(&bytes[..crlf])
+      .expect("chunk size utf8")
+      .split(';')
+      .next()
+      .expect("size part")
+      .trim();
+    let size = usize::from_str_radix(size_hex, 16).expect("hex chunk size");
+    bytes = &bytes[crlf + 2..];
+    if size == 0 {
+      break;
+    }
+    out.extend_from_slice(&bytes[..size]);
+    bytes = &bytes[size + 2..];
+  }
+  out
+}
+
+fn info_refs(port: u16, repo: &str, token: Option<&str>, protocol: Option<&str>) -> (u16, Vec<u8>) {
+  let target = format!("/{repo}/info/refs?service=git-upload-pack");
+  let auth = token.map(|t| format!("Bearer {t}"));
+  let mut headers = Vec::new();
+  if let Some(ref auth_val) = auth {
+    headers.push(("Authorization", auth_val.as_str()));
+  }
+  if let Some(proto) = protocol {
+    headers.push(("Git-Protocol", proto));
+  }
+  http_request(port, "GET", &target, &headers, &[])
+}
+
+fn upload_pack(
+  port: u16,
+  repo: &str,
+  token: Option<&str>,
+  protocol: Option<&str>,
+  body: &[u8],
+) -> (u16, Vec<u8>) {
+  let target = format!("/{repo}/git-upload-pack");
+  let auth = token.map(|t| format!("Bearer {t}"));
+  let mut headers = vec![("Content-Type", "application/x-git-upload-pack-request")];
+  if let Some(ref auth_val) = auth {
+    headers.push(("Authorization", auth_val.as_str()));
+  }
+  if let Some(proto) = protocol {
+    headers.push(("Git-Protocol", proto));
+  }
+  http_request(port, "POST", &target, &headers, body)
+}
+
+fn receive_pack(port: u16, repo: &str, token: &str, body: &[u8]) -> (u16, Vec<u8>) {
+  let target = format!("/{repo}/git-receive-pack");
+  let auth = format!("Bearer {token}");
+  let headers = [
+    ("Authorization", auth.as_str()),
+    ("Content-Type", "application/x-git-receive-pack-request"),
+  ];
+  http_request(port, "POST", &target, &headers, body)
+}
+
+fn git_object(kind: Kind, body: &[u8]) -> (ObjectId, Vec<u8>) {
+  let id = Hasher::raw(GitFormat::Sha1)
+    .name(kind, body)
+    .expect("hash object");
+  (id, body.to_vec())
+}
+
+fn tree_body(entries: &[(&str, ObjectId)]) -> Vec<u8> {
+  let mut body = Vec::new();
+  for (name, id) in entries {
+    body.extend_from_slice(format!("100644 {name}\0").as_bytes());
+    body.extend_from_slice(id.as_bytes());
+  }
+  body
+}
+
+fn commit_body(tree: ObjectId, parent: Option<ObjectId>, timestamp: u64, msg: &str) -> Vec<u8> {
+  let mut body = format!("tree {tree}\n");
+  if let Some(parent) = parent {
+    body.push_str(&format!("parent {parent}\n"));
+  }
+  body.push_str(&format!(
+    "author Test <test@example.com> {timestamp} +0000\n\
+     committer Test <test@example.com> {timestamp} +0000\n\n{msg}\n"
+  ));
+  body.into_bytes()
+}
+
+fn tag_body(target: ObjectId, tag_name: &str, timestamp: u64) -> Vec<u8> {
+  format!(
+    "object {target}\ntype commit\ntag {tag_name}\n\
+     tagger Test <test@example.com> {timestamp} +0000\n\nRelease {tag_name}\n"
+  )
+  .into_bytes()
+}
+
+fn build_push_request(commands: &[(&str, &str, &str)], objects: &[(Kind, &[u8])]) -> Vec<u8> {
+  let mut req = Vec::new();
+  for (idx, (old, new, ref_name)) in commands.iter().enumerate() {
+    let line = if idx == 0 {
+      format!("{old} {new} {ref_name}\0 report-status")
+    } else {
+      format!("{old} {new} {ref_name}")
+    };
+    pktline::write(Packet::Data(line.as_bytes()), &mut req).expect("cmd pktline");
+  }
+  pktline::write(Packet::Flush, &mut req).expect("flush");
+  req.extend_from_slice(&stored_pack(objects));
+  req
+}
+
+fn ls_refs_body(args: &[&[u8]]) -> Vec<u8> {
+  let mut req = Vec::new();
+  pktline::write(Packet::Data(b"command=ls-refs\n"), &mut req).expect("cmd");
+  pktline::write(Packet::Delim, &mut req).expect("delim");
+  for arg in args {
+    pktline::write(Packet::Data(arg), &mut req).expect("arg");
+  }
+  pktline::write(Packet::Flush, &mut req).expect("flush");
+  req
+}
+
+fn fetch_body(wants: &[ObjectId], deepen: Option<u32>, blobless: bool) -> Vec<u8> {
+  let mut req = Vec::new();
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut req).expect("cmd");
+  pktline::write(Packet::Data(b"object-format=sha1\n"), &mut req).expect("fmt");
+  pktline::write(Packet::Delim, &mut req).expect("delim");
+  pktline::write(Packet::Data(b"ofs-delta\n"), &mut req).expect("ofs-delta");
+  pktline::write(Packet::Data(b"thin-pack\n"), &mut req).expect("thin-pack");
+  if let Some(depth) = deepen {
+    let line = format!("deepen {depth}\n");
+    pktline::write(Packet::Data(line.as_bytes()), &mut req).expect("deepen");
+  }
+  if blobless {
+    pktline::write(Packet::Data(b"filter blob:none\n"), &mut req).expect("filter");
+  }
+  for want in wants {
+    let line = format!("want {want}\n");
+    pktline::write(Packet::Data(line.as_bytes()), &mut req).expect("want");
+  }
+  pktline::write(Packet::Data(b"done\n"), &mut req).expect("done");
+  pktline::write(Packet::Flush, &mut req).expect("flush");
+  req
+}
+
+fn extract_pack_from_v2_fetch(wire: &[u8]) -> Vec<u8> {
+  let mut at = 0usize;
+  let mut in_pack = false;
+  let mut pack = Vec::new();
+  while at < wire.len() {
+    let Some((packet, next)) =
+      pktline::read(&wire[at..], u64::try_from(at).expect("offset")).expect("valid pktline")
+    else {
+      break;
+    };
+    at += next;
+    match packet {
+      Packet::Data(b"packfile\n") => in_pack = true,
+      Packet::Data(bytes) if in_pack && bytes.first() == Some(&1) => {
+        pack.extend_from_slice(&bytes[1..]);
+      }
+      Packet::Flush if in_pack => break,
+      _ => {}
+    }
+  }
+  pack
+}
+
+fn unpack_objects(pack_bytes: &[u8]) -> BTreeMap<ObjectId, (Kind, Vec<u8>)> {
+  let mut admission = Admission::new(ORACLE_ROOM * 8);
+  let unpacked = unpack::read_whole(pack_bytes, GitFormat::Sha1, &NoIndex, &mut admission)
+    .expect("valid packfile");
+  unpacked
+    .objects
+    .into_iter()
+    .map(|obj| (obj.id, (obj.kind, obj.content)))
+    .collect()
+}
+
+fn sum_shard_counter(daemon: &Daemon, counter: &'static str) -> u64 {
+  (0..usize::from(SHARDS)).fold(0u64, |acc, part| {
+    acc.saturating_add(crate::daemon::observe_at(daemon, part, move |state| {
+      state.refusals.get(counter).copied().unwrap_or(0)
+    }))
+  })
+}
+
+fn edge_counters(daemon: &Daemon) -> (u64, u64, u64, u64) {
+  crate::daemon::observe_at(daemon, 0, |_| {
+    let all = counters_here();
+    (
+      git_ls_refs_cache_hits(),
+      all.git_info_refs_cache_hits,
+      git_pack_cache_hits(),
+      git_pack_cache_misses(),
+    )
+  })
+}
+
+fn sum_accepted_per_shard(daemon: &Daemon) -> Vec<u64> {
+  (0..usize::from(SHARDS))
+    .map(|part| {
+      crate::daemon::observe_at(daemon, part, |_| {
+        here()
+          .and_then(|kept| kept.with(|state| state.counts()))
+          .map_or(0, |counts: Counts| counts.accepted)
+      })
+    })
+    .collect()
+}
+
+/// Runs the live `slates_git::upload::serve` oracle directly against the repository's store on its
+/// owner shard, returning the exact wire bytes produced without touching the read-anywhere cache.
+fn oracle_ls_refs_on_owner(daemon: &Daemon, repo_id: RepositoryId, body: Vec<u8>) -> Vec<u8> {
+  let (tx, rx) = std::sync::mpsc::channel();
+  let owner_shard = daemon.shards()[REPO_PARTITION];
+  let principal = owner_principal();
+  let req = slates_rt::task::SpawnRequest::new(
+    Box::pin(async move {
+      let mut lender = ShardStores;
+      let bytes = lender
+        .lend((repo_id, &principal), |served, packs| {
+          let mut admission = Admission::new(ORACLE_ROOM);
+          let mut answer = upload::serve(
+            served,
+            slates_git::http::Version::V2,
+            Asked::Request(&body),
+            packs,
+            &mut admission,
+          );
+          let mut out = Vec::new();
+          while answer.write(
+            served,
+            packs,
+            &mut admission,
+            &mut out,
+            slates_git::pktline::MAX_LEN,
+          ) == Written::More
+          {}
+          out
+        })
+        .expect("oracle lent store");
+      let _ = tx.send(bytes);
+    }),
+    None,
+  );
+  slates_rt::registry::send_control(
+    owner_shard.0,
+    slates_rt::control::Control::Spawn(Box::new(req)),
+  )
+  .expect("spawn oracle");
+  rx.recv_timeout(SOCKET_TIMEOUT).expect("oracle bytes")
+}
+
+fn verify_info_refs_and_oracle_ls_refs(
+  daemon: &Daemon,
+  port: u16,
+  repo: &str,
+  repo_id: RepositoryId,
+  commit_id: ObjectId,
+) {
+  let (s_v2_cold, b_v2_cold) = info_refs(port, repo, Some(OWNER_TOKEN), Some("version=2"));
+  let (s_v2_warm, b_v2_warm) = info_refs(port, repo, Some(OWNER_TOKEN), Some("version=2"));
+  assert_eq!((s_v2_cold, s_v2_warm), (200, 200));
+  assert_eq!(b_v2_warm, b_v2_cold, "v2 info/refs warm == cold");
+
+  let (s_v0_1, b_v0_1) = info_refs(port, repo, Some(OWNER_TOKEN), None);
+  let (s_v0_2, b_v0_2) = info_refs(port, repo, Some(OWNER_TOKEN), None);
+  assert_eq!((s_v0_1, s_v0_2), (200, 200));
+  assert_eq!(b_v0_1, b_v0_2, "v0 info/refs deterministic");
+  assert!(String::from_utf8_lossy(&b_v0_1).contains(&format!("{commit_id} refs/tags/v1.0^{{}}")));
+
+  let queries: [&[&[u8]]; 6] = [
+    &[],
+    &[b"symrefs\n", b"peel\n"],
+    &[b"symrefs\n", b"peel\n", b"unborn\n", b"ref-prefix HEAD\n"],
+    &[b"peel\n", b"ref-prefix refs/tags/\n"],
+    &[
+      b"symrefs\n",
+      b"peel\n",
+      b"ref-prefix refs/heads/\n",
+      b"ref-prefix refs/heads/main\n",
+      b"ref-prefix refs/tags/\n",
+    ],
+    &[b"ref-prefix refs/does-not-exist/\n"],
+  ];
+  for args in queries {
+    let body = ls_refs_body(args);
+    let expected = oracle_ls_refs_on_owner(daemon, repo_id, body.clone());
+    for _ in 0..2 {
+      let (status, got) = upload_pack(port, repo, Some(OWNER_TOKEN), Some("version=2"), &body);
+      assert_eq!(status, 200);
+      assert_eq!(got, expected, "ls-refs wire mismatch for args {args:?}");
+    }
+  }
+}
+
+/// Leap G5 (`ls-refs` + `info/refs` byte-exact parity and read-anywhere cache hit proof).
+/// Do: push a commit + branch + annotated tag to a 4-shard daemon, then compare cached `ls-refs`
+/// (with `symrefs`, `peel`, `unborn`, single and overlapping `ref-prefix`es) and `info/refs`
+/// (v0/v2) against the live `slates_git::upload::serve` oracle on the owner shard.
+/// Expect: every response is byte-for-byte identical to the oracle and `git_ls_refs_cache_hits`
+/// plus `vcs_http.git.info_refs_cache_hits` strictly increase across shards.
+#[test]
+fn ls_refs_and_info_refs_match_oracle_byte_for_byte_and_hit_cache() {
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  let repo_id = create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+
+  let (blob_id, blob) = git_object(Kind::Blob, b"hello slates read-anywhere cache\n");
+  let (tree_id, tree) = git_object(Kind::Tree, &tree_body(&[("readme.txt", blob_id)]));
+  let (commit_id, commit) = git_object(
+    Kind::Commit,
+    &commit_body(tree_id, None, 1_700_000_000, "init"),
+  );
+  let (tag_id, tag) = git_object(Kind::Tag, &tag_body(commit_id, "v1.0", 1_700_000_010));
+  let commit_hex = commit_id.to_string();
+  let tag_hex = tag_id.to_string();
+  let push_req = build_push_request(
+    &[
+      (ZERO_SHA1, &commit_hex, "refs/heads/main"),
+      (ZERO_SHA1, &commit_hex, "refs/heads/feature"),
+      (ZERO_SHA1, &tag_hex, "refs/tags/v1.0"),
+    ],
+    &[
+      (Kind::Blob, &blob),
+      (Kind::Tree, &tree),
+      (Kind::Commit, &commit),
+      (Kind::Tag, &tag),
+    ],
+  );
+  let (push_status, push_body) = receive_pack(port, &repo, OWNER_TOKEN, &push_req);
+  assert!(push_status == 200 && String::from_utf8_lossy(&push_body).contains("ok refs/tags/v1.0"));
+
+  verify_info_refs_and_oracle_ls_refs(&daemon, port, &repo, repo_id, commit_id);
+
+  let (ls_hits, info_hits, _, _) = edge_counters(&daemon);
+  let shard_ls_hits = sum_shard_counter(&daemon, GIT_LS_REFS_CACHE_HITS);
+  let shard_info_hits = sum_shard_counter(&daemon, GIT_INFO_REFS_CACHE_HITS);
+  daemon.stop();
+  assert!(ls_hits >= 12 && ls_hits == shard_ls_hits);
+  assert!(info_hits >= 2 && info_hits == shard_info_hits);
+}
+
+fn fetch_cold_and_warm(port: u16, repo: &str, req: &[u8]) -> BTreeMap<ObjectId, (Kind, Vec<u8>)> {
+  let (s1, cold) = upload_pack(port, repo, Some(OWNER_TOKEN), Some("version=2"), req);
+  let (s2, warm) = upload_pack(port, repo, Some(OWNER_TOKEN), Some("version=2"), req);
+  assert_eq!((s1, s2), (200, 200));
+  assert_eq!(warm, cold, "warm pack wire response == cold response");
+  unpack_objects(&extract_pack_from_v2_fetch(&warm))
+}
+
+/// Leap S6b + G3 (cached pre-framed `depth 1`, warm full clone, and `blob:none` packs).
+/// Do: push a 3-commit history, then run cold and warm `depth 1`, full clone, and `blob:none`
+/// protocol v2 fetches across all shards.
+/// Expect: every warm fetch returns bytes identical to the cold fetch, every unpacked packfile
+/// passes strict unpack with exact expected object counts, and `git_pack_cache_misses` /
+/// `git_pack_cache_hits` both advance.
+#[test]
+fn depth1_full_and_blobless_fetch_packs_are_byte_identical_and_hit_pack_cache() {
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+
+  let (b1_id, b1) = git_object(Kind::Blob, b"commit one payload\n");
+  let (t1_id, t1) = git_object(Kind::Tree, &tree_body(&[("a.txt", b1_id)]));
+  let (c1_id, c1) = git_object(Kind::Commit, &commit_body(t1_id, None, 1_700_001_000, "c1"));
+  let (b2_id, b2) = git_object(Kind::Blob, b"commit two payload\n");
+  let (t2_id, t2) = git_object(
+    Kind::Tree,
+    &tree_body(&[("a.txt", b1_id), ("b.txt", b2_id)]),
+  );
+  let (c2_id, c2) = git_object(
+    Kind::Commit,
+    &commit_body(t2_id, Some(c1_id), 1_700_002_000, "c2"),
+  );
+  let (b3_id, b3) = git_object(Kind::Blob, b"commit three payload\n");
+  let (t3_id, t3) = git_object(
+    Kind::Tree,
+    &tree_body(&[("a.txt", b1_id), ("b.txt", b2_id), ("c.txt", b3_id)]),
+  );
+  let (c3_id, c3) = git_object(
+    Kind::Commit,
+    &commit_body(t3_id, Some(c2_id), 1_700_003_000, "c3"),
+  );
+
+  let c3_hex = c3_id.to_string();
+  let push_req = build_push_request(
+    &[(ZERO_SHA1, &c3_hex, "refs/heads/main")],
+    &[
+      (Kind::Blob, &b1),
+      (Kind::Tree, &t1),
+      (Kind::Commit, &c1),
+      (Kind::Blob, &b2),
+      (Kind::Tree, &t2),
+      (Kind::Commit, &c2),
+      (Kind::Blob, &b3),
+      (Kind::Tree, &t3),
+      (Kind::Commit, &c3),
+    ],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push_req).0, 200);
+  assert_eq!(
+    info_refs(port, &repo, Some(OWNER_TOKEN), Some("version=2")).0,
+    200
+  );
+
+  let d1_objs = fetch_cold_and_warm(port, &repo, &fetch_body(&[c3_id], Some(1), false));
+  assert!(
+    d1_objs.contains_key(&c3_id) && !d1_objs.contains_key(&c2_id) && d1_objs.contains_key(&b3_id)
+  );
+  let full_objs = fetch_cold_and_warm(port, &repo, &fetch_body(&[c3_id], None, false));
+  assert_eq!(full_objs.len(), 9);
+  let bl_objs = fetch_cold_and_warm(port, &repo, &fetch_body(&[c3_id], None, true));
+  assert!(bl_objs.len() == 6 && bl_objs.values().all(|(kind, _)| *kind != Kind::Blob));
+
+  let (_, _, pack_hits, pack_misses) = edge_counters(&daemon);
+  let shard_pack_hits = sum_shard_counter(&daemon, GIT_PACK_CACHE_HITS);
+  let shard_pack_misses = sum_shard_counter(&daemon, GIT_PACK_CACHE_MISSES);
+  daemon.stop();
+  assert_eq!((pack_misses, pack_hits), (3, 3));
+  assert_eq!(
+    (pack_hits, pack_misses),
+    (shard_pack_hits, shard_pack_misses)
+  );
+}
+
+fn assert_ls_refs_status_all_shards(
+  port: u16,
+  repo: &str,
+  token: &str,
+  ls_all: &[u8],
+  expected_status: u16,
+) {
+  for _ in 0..4 {
+    assert_eq!(
+      upload_pack(port, repo, Some(token), Some("version=2"), ls_all).0,
+      expected_status
+    );
+  }
+}
+
+fn assert_ls_refs_contains_all_shards(
+  port: u16,
+  repo: &str,
+  token: &str,
+  ls_all: &[u8],
+  must_contain: &str,
+  must_omit: Option<&str>,
+) {
+  for _ in 0..4 {
+    let (st, body) = upload_pack(port, repo, Some(token), Some("version=2"), ls_all);
+    let text = String::from_utf8_lossy(&body);
+    assert!(st == 200 && text.contains(must_contain));
+    if let Some(omitted) = must_omit {
+      assert!(!text.contains(omitted), "stale ref visible: {text}");
+    }
+  }
+}
+
+fn allow_reader_rule(pattern: &str) -> Vec<PolicyRule> {
+  vec![PolicyRule {
+    names: PolicyNames::Refs,
+    pattern: pattern.to_owned(),
+    right: PolicyRight::Read,
+    effect: PolicyEffect::Allow,
+    who: PolicyWho::AnyOf {
+      entries: vec![PolicyEntry::Is {
+        principal: slates_ipc::protocol::Principal::Uid {
+          host: 0,
+          uid: READER_UID,
+        },
+      }],
+    },
+  }]
+}
+
+/// Immediate invalidation across push, `CreateBranch`, `SetRepositoryPolicy`, and
+/// `DestroyRepository`.
+/// Do: warm `ls-refs` and `depth 1` caches across shards, then mutate the repo via each path.
+/// Expect: every mutation invalidates all shards immediately with zero stale reads.
+#[test]
+fn mutations_immediately_invalidate_cached_refs_and_packs() {
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+  enroll_token(&daemon, READER_TOKEN, READER_UID, None);
+  set_policy(&daemon, &repo, 0, allow_reader_rule("refs/heads/*"));
+
+  let (b1_id, b1) = git_object(Kind::Blob, b"v1\n");
+  let (t1_id, t1) = git_object(Kind::Tree, &tree_body(&[("f.txt", b1_id)]));
+  let (c1_id, c1) = git_object(Kind::Commit, &commit_body(t1_id, None, 1_700_010_000, "v1"));
+  let c1_hex = c1_id.to_string();
+  let push1 = build_push_request(
+    &[(ZERO_SHA1, &c1_hex, "refs/heads/main")],
+    &[(Kind::Blob, &b1), (Kind::Tree, &t1), (Kind::Commit, &c1)],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push1).0, 200);
+
+  let ls_all = ls_refs_body(&[b"symrefs\n"]);
+  assert_ls_refs_contains_all_shards(port, &repo, READER_TOKEN, &ls_all, &c1_hex, None);
+  assert_eq!(
+    upload_pack(
+      port,
+      &repo,
+      Some(OWNER_TOKEN),
+      Some("version=2"),
+      &fetch_body(&[c1_id], Some(1), false),
+    )
+    .0,
+    200
+  );
+
+  let (b2_id, b2) = git_object(Kind::Blob, b"v2\n");
+  let (t2_id, t2) = git_object(Kind::Tree, &tree_body(&[("f.txt", b2_id)]));
+  let (c2_id, c2) = git_object(
+    Kind::Commit,
+    &commit_body(t2_id, Some(c1_id), 1_700_020_000, "v2"),
+  );
+  let c2_hex = c2_id.to_string();
+  let push2 = build_push_request(
+    &[(&c1_hex, &c2_hex, "refs/heads/main")],
+    &[(Kind::Blob, &b2), (Kind::Tree, &t2), (Kind::Commit, &c2)],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push2).0, 200);
+  assert_ls_refs_contains_all_shards(port, &repo, OWNER_TOKEN, &ls_all, &c2_hex, Some(&c1_hex));
+
+  let repo_for_branch = repo.clone();
+  let branch_reply = crate::daemon::observe_at(&daemon, REPO_PARTITION, move |state| {
+    crate::verbs::dispatch(
+      state,
+      11,
+      &owner_principal(),
+      RequestBody::CreateBranch {
+        repository: repo_for_branch,
+        name: "release".to_owned(),
+        from: "main".to_owned(),
+        version: None,
+      },
+    )
+  });
+  assert!(matches!(branch_reply, ReplyBody::GreenCreated { .. }));
+  assert_ls_refs_contains_all_shards(
+    port,
+    &repo,
+    OWNER_TOKEN,
+    &ls_all,
+    "refs/heads/release",
+    None,
+  );
+
+  set_policy(&daemon, &repo, 1, Vec::new());
+  assert_ls_refs_status_all_shards(port, &repo, READER_TOKEN, &ls_all, 403);
+
+  let repo_for_destroy = repo.clone();
+  let delete_reply = crate::daemon::observe_at(&daemon, REPO_PARTITION, move |state| {
+    crate::verbs::dispatch(
+      state,
+      13,
+      &owner_principal(),
+      RequestBody::DestroyRepository {
+        repository: repo_for_destroy,
+      },
+    )
+  });
+  assert_eq!(delete_reply, ReplyBody::Destroyed);
+  assert_ls_refs_status_all_shards(port, &repo, OWNER_TOKEN, &ls_all, 404);
+  daemon.stop();
+}
+
+fn assert_auth_refusals_while_hot(port: u16, repo: &str, ls_all: &[u8]) {
+  assert_eq!(
+    upload_pack(port, repo, None, Some("version=2"), ls_all).0,
+    401
+  );
+  assert_eq!(
+    upload_pack(port, repo, Some("slates_bogus"), Some("version=2"), ls_all).0,
+    401
+  );
+  assert_eq!(
+    upload_pack(port, repo, Some(EXPIRED_TOKEN), Some("version=2"), ls_all).0,
+    401
+  );
+  assert_eq!(
+    upload_pack(port, repo, Some(STRANGER_TOKEN), Some("version=2"), ls_all).0,
+    403
+  );
+}
+
+/// Auth `401`/`403` enforcement, per-principal hidden-ref isolation, and credential revocation
+/// invalidation while ref, pack, and L1 credential caches are hot.
+#[test]
+fn auth_401_and_403_enforced_while_cache_is_hot_and_revocation_invalidates_cred_cache() {
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+  let reader_cred_id = enroll_token(&daemon, READER_TOKEN, READER_UID, None);
+  enroll_token(&daemon, STRANGER_TOKEN, STRANGER_UID, None);
+  enroll_token(&daemon, EXPIRED_TOKEN, OWNER_UID, Some(EXPIRED_AT_NS));
+  set_policy(&daemon, &repo, 0, allow_reader_rule("refs/heads/main"));
+
+  let (b1_id, b1) = git_object(Kind::Blob, b"public\n");
+  let (t1_id, t1) = git_object(Kind::Tree, &tree_body(&[("pub.txt", b1_id)]));
+  let (c1_id, c1) = git_object(
+    Kind::Commit,
+    &commit_body(t1_id, None, 1_700_030_000, "pub"),
+  );
+  let (b2_id, b2) = git_object(Kind::Blob, b"secret\n");
+  let (t2_id, t2) = git_object(Kind::Tree, &tree_body(&[("sec.txt", b2_id)]));
+  let (c2_id, c2) = git_object(
+    Kind::Commit,
+    &commit_body(t2_id, None, 1_700_030_001, "sec"),
+  );
+  let c1_hex = c1_id.to_string();
+  let c2_hex = c2_id.to_string();
+  let push = build_push_request(
+    &[
+      (ZERO_SHA1, &c1_hex, "refs/heads/main"),
+      (ZERO_SHA1, &c2_hex, "refs/heads/secret"),
+    ],
+    &[
+      (Kind::Blob, &b1),
+      (Kind::Tree, &t1),
+      (Kind::Commit, &c1),
+      (Kind::Blob, &b2),
+      (Kind::Tree, &t2),
+      (Kind::Commit, &c2),
+    ],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push).0, 200);
+
+  let ls_all = ls_refs_body(&[b"symrefs\n"]);
+  assert_ls_refs_contains_all_shards(port, &repo, OWNER_TOKEN, &ls_all, "refs/heads/secret", None);
+  assert_ls_refs_contains_all_shards(
+    port,
+    &repo,
+    READER_TOKEN,
+    &ls_all,
+    "refs/heads/main",
+    Some("refs/heads/secret"),
+  );
+
+  let secret_fetch = fetch_body(&[c2_id], Some(1), false);
+  assert_eq!(
+    upload_pack(
+      port,
+      &repo,
+      Some(OWNER_TOKEN),
+      Some("version=2"),
+      &secret_fetch
+    )
+    .0,
+    200
+  );
+  let (st_reader_secret, body_reader_secret) = upload_pack(
+    port,
+    &repo,
+    Some(READER_TOKEN),
+    Some("version=2"),
+    &secret_fetch,
+  );
+  assert!(
+    st_reader_secret == 200
+      && (String::from_utf8_lossy(&body_reader_secret).contains("ERR")
+        || !body_reader_secret.windows(4).any(|w| w == b"PACK"))
+  );
+
+  assert_auth_refusals_while_hot(port, &repo, &ls_all);
+
+  revoke_token(&daemon, reader_cred_id);
+  for _ in 0..8 {
+    assert_eq!(
+      upload_pack(port, &repo, Some(READER_TOKEN), Some("version=2"), &ls_all).0,
+      401
+    );
+  }
+  daemon.stop();
+}
+
+/// Deterministic bounded cache eviction and pinned-reader safety on [`EdgeCache`].
+/// Do: create a 2-slot shared `EdgeCache` across 2 shard handles, write K1 and K2, pin K1 with a
+/// live read guard, write K3 (evicting K2 instead of pinned K1), and check counter accounting.
+/// Expect: K1 remains intact while pinned, K2 is evicted (`git_pack_cache_evictions >= 1`), and K3
+/// reads back identically across shards.
+#[test]
+fn bounded_pack_cache_evicts_deterministically_and_respects_pinned_readers() {
+  let caches = EdgeCache::create_sized(2, (2, 4096), (2, 4096), 4096, 4).expect("edge cache");
+  let mut iter = caches.into_iter();
+  let shard0 = iter.next().expect("shard 0");
+  let shard1 = iter.next().expect("shard 1");
+  let gen0 = shard0.partition_gen(0);
+  assert_eq!(gen0, 1);
+
+  let repo_id = RepositoryId { bytes: [7u8; 16] };
+  let make_key = |seed: u8| {
+    let oid = Hasher::raw(GitFormat::Sha1)
+      .name(Kind::Blob, &[seed])
+      .expect("hash");
+    let req = fetch_body(&[oid], Some(1), false);
+    PackCacheKey::parse(
+      repo_id,
+      slates_git::http::Version::V2,
+      GitFormat::Sha1,
+      ALL_REFS_VISIBLE,
+      &req,
+      ORACLE_ROOM,
+    )
+    .expect("cacheable key")
+  };
+  let k1 = make_key(1);
+  let k2 = make_key(2);
+  let k3 = make_key(3);
+
+  let profile = crate::daemon::test_profile();
+  let mut rt_config =
+    slates_rt::RuntimeConfig::from_profile(&profile, 32, 32, crate::daemon::LIVENESS_BUDGET_NS);
+  rt_config.shards = 2;
+  let rt = slates_rt::Runtime::start(&rt_config).expect("runtime");
+  let shards = rt.shard_ids().to_vec();
+  let s0 = shards[0];
+  let s1 = shards[1];
+  let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+  let (tx_release, rx_release) = std::sync::mpsc::channel();
+  let (tx_done, rx_done) = std::sync::mpsc::channel();
+
+  let k1_r = k1.clone();
+  let k2_r = k2.clone();
+  let k3_r = k3.clone();
+  rt.spawn_on(s1, async move {
+    let _ = super::keep_cache_here(shard1);
+    let _ = rx_ready.recv();
+    let guard_k1 = super::try_open_pack(&k1_r, 0, gen0).expect("K1 hits on shard1");
+    tx_release.send(()).expect("signal pinned");
+    let _ = rx_ready.recv();
+    let mut out_k1 = Vec::new();
+    let taken = guard_k1.copy_chunk(0, 1024, &mut out_k1).expect("read K1");
+    assert_eq!(taken, 11);
+    assert_eq!(out_k1, b"pack-one-ok");
+    drop(guard_k1);
+
+    assert!(
+      super::try_open_pack(&k2_r, 0, gen0).is_none(),
+      "K2 must have been evicted while K1 was pinned"
+    );
+    let guard_k3 = super::try_open_pack(&k3_r, 0, gen0).expect("K3 hits on shard1");
+    let mut out_k3 = Vec::new();
+    let taken3 = guard_k3.copy_chunk(0, 1024, &mut out_k3).expect("read K3");
+    assert_eq!(taken3, 13);
+    assert_eq!(out_k3, b"pack-three-ok");
+    drop(guard_k3);
+    let counters = counters_here();
+    tx_done
+      .send(counters.git_pack_cache_evictions)
+      .expect("done");
+  })
+  .expect("spawn s1");
+
+  rt.spawn_on(s0, async move {
+    let _ = super::keep_cache_here(shard0);
+    let mut w1 = super::try_begin_pack(&k1, 0, gen0).expect("begin K1");
+    w1.append(b"pack-one-ok");
+    assert!(w1.finish());
+
+    let mut w2 = super::try_begin_pack(&k2, 0, gen0).expect("begin K2");
+    w2.append(b"pack-two-ok");
+    assert!(w2.finish());
+
+    tx_ready.send(()).expect("notify s1");
+    let _ = rx_release.recv();
+
+    let mut w3 = super::try_begin_pack(&k3, 0, gen0).expect("begin K3 evicting K2");
+    w3.append(b"pack-three-ok");
+    assert!(w3.finish());
+
+    tx_ready.send(()).expect("notify s1 verify");
+  })
+  .expect("spawn s0");
+
+  let evictions = rx_done
+    .recv_timeout(Duration::from_secs(10))
+    .expect("eviction test completed");
+  rt.shutdown().expect("runtime shutdown");
+  assert!(
+    evictions >= 1,
+    "expected at least 1 deterministic pack eviction ({GIT_PACK_CACHE_EVICTIONS}), got {evictions}"
+  );
+  assert!(render_v2_advertisement(GitFormat::Sha1, ORACLE_ROOM).is_some());
+  let _ = (parse_v2_ls_refs, render_v0_advertisement, render_v2_ls_refs);
+}
+
+/// Balanced accept distribution across shards on macOS/non-Linux (`daemon_edge.rs`).
+/// Do: start a 4-shard daemon, warm the ref cache, issue 24 `ls-refs` requests, and inspect each
+/// shard's accepted connection count.
+/// Expect: connections distribute across all 4 shards rather than piling onto 1 shard, and
+/// `git_ls_refs_cache_hits` moves on non-owner shards too.
+#[test]
+fn balanced_accept_distributes_connections_across_shards() {
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+
+  let (b_id, b) = git_object(Kind::Blob, b"balance\n");
+  let (t_id, t) = git_object(Kind::Tree, &tree_body(&[("b.txt", b_id)]));
+  let (c_id, c) = git_object(Kind::Commit, &commit_body(t_id, None, 1_700_040_000, "bal"));
+  let c_hex = c_id.to_string();
+  let push = build_push_request(
+    &[(ZERO_SHA1, &c_hex, "refs/heads/main")],
+    &[(Kind::Blob, &b), (Kind::Tree, &t), (Kind::Commit, &c)],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push).0, 200);
+
+  let ls_all = ls_refs_body(&[b"symrefs\n"]);
+  assert_eq!(
+    upload_pack(port, &repo, Some(OWNER_TOKEN), Some("version=2"), &ls_all).0,
+    200
+  );
+  for _ in 0..24 {
+    let (st, body) = upload_pack(port, &repo, Some(OWNER_TOKEN), Some("version=2"), &ls_all);
+    assert_eq!(st, 200);
+    assert!(String::from_utf8_lossy(&body).contains(&c_hex));
+  }
+
+  let accepted = sum_accepted_per_shard(&daemon);
+  let (ls_hits, _, _, _) = edge_counters(&daemon);
+  daemon.stop();
+  let active_shards = accepted.iter().filter(|&&n| n > 0).count();
+  #[cfg(not(target_os = "linux"))]
+  assert_eq!(
+    active_shards,
+    usize::from(SHARDS),
+    "expected balanced round-robin across all {SHARDS} shards, got {accepted:?}"
+  );
+  #[cfg(target_os = "linux")]
+  assert!(
+    active_shards >= 1,
+    "expected connections accepted across shards, got {accepted:?}"
+  );
+  assert!(ls_hits >= 24, "expected >= 24 ls-refs hits, got {ls_hits}");
+}

@@ -209,6 +209,53 @@ pub(crate) trait StoreLender {
   /// version not yet encoded as its fragments, a turn at a time, yielding between turns, so the answer copies them. A
   /// lender whose store needs nothing made does nothing.
   async fn encode(&mut self, _id: RepositoryId) {}
+
+  /// Builds and publishes a generation-validated [`RefSnapshot`] for repository `id` into the
+  /// active HTTP edge's lock-free read-anywhere cache (Leap G5/S6b/G3). Returns `None` for lenders
+  /// without an edge cache.
+  fn publish_ref_snapshot(
+    &mut self,
+    _id: RepositoryId,
+  ) -> Option<(usize, u64, super::cache_wire::RefSnapshot)> {
+    None
+  }
+
+  /// Spawns a live upload-pack exchange on `owner_shard` for a cache-miss request received on a
+  /// non-owner shard, streaming framed reply chunks over a bounded channel. Default returns `None`
+  /// for in-memory test lenders without a multi-shard runtime.
+  fn spawn_remote_post(
+    &mut self,
+    _owner_shard: u16,
+    _spec: RemoteUploadSpec,
+  ) -> Option<slates_rt::sync::ChannelReceiver<RemoteReply>> {
+    None
+  }
+}
+
+/// Request specification handed to a repository's owner shard on a read-anywhere cache miss.
+pub(crate) struct RemoteUploadSpec {
+  /// Target repository id.
+  pub(crate) repository: RepositoryId,
+  /// Authenticated principal.
+  pub(crate) reader: Principal,
+  /// Negotiated Git wire protocol version.
+  pub(crate) version: Version,
+  /// Whether this is an advertisement (`GET info/refs`) rather than a `POST` command request.
+  pub(crate) advertise: bool,
+  /// Full `POST` request body bytes (empty when `advertise` is true).
+  pub(crate) request: Vec<u8>,
+  /// Edge per-connection request room.
+  pub(crate) edge_room: u64,
+  /// Git side-band keepalive interval.
+  pub(crate) keepalive_ns: u64,
+}
+
+/// One framed reply chunk or terminal failure streamed back from a repository's owner shard.
+pub(crate) enum RemoteReply {
+  /// Wire bytes to write to the client and whether more chunks follow.
+  Chunk(Vec<u8>, bool),
+  /// Terminal exchange failure status.
+  Failed(Failed),
 }
 
 /// Whether `request`, upload-pack's at `version`, may be a fetch, so its store's versions are derived and encoded before
@@ -379,6 +426,26 @@ impl<L: StoreLender + Clone> GitServices for UploadServices<L> {
       .lender
       .room(start.repository.id)
       .ok_or(ServiceRefused::Unavailable)?;
+    Ok(self.build_upload(start, shard, None))
+  }
+
+  fn start_remote(
+    &mut self,
+    owner_shard: u16,
+    start: &Start<'_>,
+  ) -> Result<Upload<L>, ServiceRefused> {
+    if start.service != Service::UploadPack {
+      return Err(ServiceRefused::Unavailable);
+    }
+    let shard = self.lender.room(start.repository.id).unwrap_or(self.room);
+    Ok(self.build_upload(start, shard, Some(owner_shard)))
+  }
+}
+
+impl<L: StoreLender + Clone> UploadServices<L> {
+  /// Constructs one [`Upload`] exchange for either the owner shard (`remote_owner == None`) or a
+  /// read-anywhere shard (`remote_owner == Some(owner_shard)`).
+  fn build_upload(&self, start: &Start<'_>, shard: u64, remote_owner: Option<u16>) -> Upload<L> {
     // A-855 & A-948: a `POST /git-upload-pack` promisor fetch (`git clone --filter=blob:none`)
     // sends ~50 B per `want`, exceeding a 256 KiB edge region past ~5,200 blobs. Admit POST
     // request bytes (and the HTTP edge's `gunzip` inflation via `Exchange::body_room`) to `shard`,
@@ -388,17 +455,22 @@ impl<L: StoreLender + Clone> GitServices for UploadServices<L> {
     } else {
       shard
     };
-    Ok(Upload {
+    Upload {
       lender: self.lender.clone(),
       repository: start.repository.id,
+      repo_name: start.repository.name.clone(),
       reader: start.principal.clone(),
       version: start.version,
       advertise: start.advertise,
+      remote_owner,
+      edge_room: self.room,
       request_room: Admission::new(request_room),
       admission: Admission::new(shard),
       request: Vec::new(),
       charged_request: 0,
       answer: None,
+      cached: CachedReply::None,
+      pack_capture: None,
       generation: None,
       keepalive_ns: self.keepalive_ns,
       last_written_ns: slates_rt::futures::now_ns(),
@@ -410,8 +482,24 @@ impl<L: StoreLender + Clone> GitServices for UploadServices<L> {
       reading: crate::vcs_store::read_through::Reading::default(),
       last_away: None,
       fetch_turn: None,
-    })
+    }
   }
+}
+
+/// Fast-path or remote reply backing an [`Upload`] exchange when not running live on the owner shard.
+enum CachedReply {
+  /// Standard live owner-shard `Answer` path.
+  None,
+  /// Pre-rendered wire bytes (`info/refs` or `ls-refs`) answered directly without store lends.
+  Bytes { data: Vec<u8>, sent: usize },
+  /// Pinned lock-free shared pack wire image streamed directly from `EdgeCache`.
+  Pack {
+    guard: super::cache::PackReadGuard,
+    cursor: usize,
+    chunk_bytes: usize,
+  },
+  /// Cache-miss request forwarded to the repository's owner shard over a bounded channel.
+  Remote(slates_rt::sync::ChannelReceiver<RemoteReply>),
 }
 
 /// One upload-pack exchange: the advertisement, or one request held whole, answered once the body has ended and its
@@ -421,12 +509,18 @@ pub(crate) struct Upload<L: StoreLender> {
   lender: L,
   /// The repository.
   repository: RepositoryId,
+  /// Repository name for generation-validated cache lookups.
+  repo_name: String,
   /// Who asks: the refs the request's step is lent are the ones this principal may read.
   reader: Principal,
   /// The protocol version the client asked for.
   version: Version,
   /// Whether the exchange is the advertisement.
   advertise: bool,
+  /// Owner shard runtime id when started read-anywhere on a non-owner shard; `None` on the owner.
+  remote_owner: Option<u16>,
+  /// Edge per-connection request room (derived chunk ceiling for cached pack streaming).
+  edge_room: u64,
   /// The request's room: its bytes as they arrive (A-745: a request's room bounds the request, and its answer is
   /// admitted on its own).
   request_room: Admission,
@@ -439,6 +533,10 @@ pub(crate) struct Upload<L: StoreLender> {
   charged_request: u64,
   /// The answer, once made.
   answer: Option<Answer<<L::Packs as PackSource>::Pack>>,
+  /// Cached or owner-forwarded reply mode bypassing live pack construction on hits.
+  cached: CachedReply,
+  /// Active lock-free pack capture teeing a live cache-miss response into `EdgeCache`.
+  pack_capture: Option<super::cache::PackWriteGuard>,
   /// The generation a request's answer began on, held until the answer is written (A-745 rule 4).
   generation: Option<L::Hold>,
   /// How long the answer may write nothing before git's keepalive is written.
@@ -533,30 +631,273 @@ impl<L: StoreLender> Exchange for Upload<L> {
   }
 
   async fn body_end(&mut self, _gone: ClientGone<'_>) -> Result<(), Failed> {
-    let made = if self.advertise {
-      self.advertise_answer().await?
+    if self.advertise {
+      return self.finish_advertise_body().await;
+    }
+    self.finish_post_body().await
+  }
+
+  async fn reply(&mut self, out: &mut Vec<u8>, _gone: ClientGone<'_>) -> Result<bool, Failed> {
+    if !matches!(self.cached, CachedReply::None) {
+      return self.reply_cached(out).await;
+    }
+    self.reply_live(out).await
+  }
+}
+
+/// Outcome of inspecting a `POST /git-upload-pack` request against the read-anywhere cache.
+enum PostCacheDecision {
+  /// Answered completely from `EdgeCache` (`ls-refs` or pinned pack wire image).
+  Served,
+  /// Cacheable fresh fetch that missed the pack cache; capture on live owner-shard execution.
+  Capture(super::cache_wire::PackCacheKey, usize, u64),
+  /// Non-cacheable request (incremental `have`, `object-info`, invalid request, v0/v1).
+  Plain,
+}
+
+impl<L: StoreLender> Upload<L> {
+  /// Feeds request body bytes into an owner-shard exchange driven remotely over a bounded channel.
+  pub(crate) async fn run_body_bytes(&mut self, bytes: &[u8]) -> Result<(), Failed> {
+    self.body(bytes).await
+  }
+
+  /// Finalizes the request body on an owner-shard exchange driven remotely over a bounded channel.
+  pub(crate) async fn run_body_end(&mut self) -> Result<(), Failed> {
+    if self.advertise {
+      self.finish_advertise_body().await
     } else {
-      self.request_answer().await?
-    };
+      self.finish_post_body().await
+    }
+  }
+
+  /// Produces the next reply chunk on an owner-shard exchange driven remotely over a bounded channel.
+  pub(crate) async fn run_reply(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
+    if !matches!(self.cached, CachedReply::None) {
+      self.reply_cached(out).await
+    } else {
+      self.reply_live(out).await
+    }
+  }
+
+  /// Derived chunk ceiling for cached wire streaming: one client edge region (`Bounds::room`),
+  /// floored at one full Git pkt-line (`MAX_LEN`).
+  fn cached_chunk_bytes(&self) -> usize {
+    usize::try_from(self.edge_room)
+      .unwrap_or(MAX_LEN)
+      .max(MAX_LEN)
+  }
+
+  /// Resolves `GET info/refs?service=git-upload-pack` from `EdgeCache`, remote owner, or live store.
+  async fn finish_advertise_body(&mut self) -> Result<(), Failed> {
+    if self.try_cached_advertise() {
+      return Ok(());
+    }
+    if let Some(owner) = self.remote_owner {
+      return self.forward_to_owner(owner);
+    }
+    let made = self.advertise_answer().await?;
+    if made.refusal().is_none() {
+      let _ = self.lender.publish_ref_snapshot(self.repository);
+    }
     self.answer = Some(made);
     Ok(())
   }
 
-  async fn reply(&mut self, out: &mut Vec<u8>, _gone: ClientGone<'_>) -> Result<bool, Failed> {
+  /// Attempts to render `GET info/refs` directly from a generation-validated [`RefSnapshot`].
+  fn try_cached_advertise(&mut self) -> bool {
+    let Some((_, _, snapshot)) = super::cache::fresh_ref_snapshot(&self.repo_name) else {
+      return false;
+    };
+    let rendered = match self.version {
+      Version::V2 => super::cache_wire::render_v2_advertisement(snapshot.format, self.admitted),
+      Version::V0 | Version::V1 => super::cache_wire::render_v0_advertisement(
+        &snapshot,
+        &self.reader,
+        self.version,
+        self.admitted,
+      ),
+    };
+    let Some(data) = rendered else {
+      return false;
+    };
+    super::cache::record_info_refs_hit();
+    self.cached = CachedReply::Bytes { data, sent: 0 };
+    true
+  }
+
+  /// Resolves `POST /git-upload-pack` via `ls-refs` cache, pack wire cache, remote owner, or live store.
+  async fn finish_post_body(&mut self) -> Result<(), Failed> {
+    trim_request_buffer(
+      &mut self.lender,
+      &mut self.request,
+      &mut self.charged_request,
+    );
+    let answer_room = self.admitted.saturating_sub(self.charged_request);
+    self.admission = Admission::new(answer_room);
+    self.admitted = answer_room;
+    let decision = self.check_post_cache(answer_room);
+    if matches!(decision, PostCacheDecision::Served) {
+      return Ok(());
+    }
+    if let Some(owner) = self.remote_owner {
+      return self.forward_to_owner(owner);
+    }
+    let pending = match decision {
+      PostCacheDecision::Capture(key, owner_p, owner_gen) => Some((key, owner_p, owner_gen)),
+      PostCacheDecision::Plain | PostCacheDecision::Served => None,
+    };
+    if let Some(made) = self.request_answer(pending).await? {
+      self.answer = Some(made);
+    }
+    Ok(())
+  }
+
+  /// Checks `EdgeCache` for a `POST` (`ls-refs` first, then cacheable fresh `fetch` pack image).
+  fn check_post_cache(&mut self, answer_room: u64) -> PostCacheDecision {
+    let snapshot_entry = super::cache::fresh_ref_snapshot(&self.repo_name).or_else(|| {
+      if self.remote_owner.is_none() {
+        self.lender.publish_ref_snapshot(self.repository)
+      } else {
+        None
+      }
+    });
+    let Some((owner_p, owner_gen, snapshot)) = snapshot_entry else {
+      return PostCacheDecision::Plain;
+    };
+    if self.version == Version::V2
+      && let Some(query) =
+        super::cache_wire::parse_v2_ls_refs(&self.request, snapshot.format, answer_room)
+      && let Some(data) =
+        super::cache::serve_cached_ls_refs(&self.repo_name, &self.reader, &query, answer_room)
+    {
+      release_request_buffer(
+        &mut self.lender,
+        &mut self.request,
+        &mut self.charged_request,
+      );
+      super::cache::record_ls_refs_hit();
+      self.cached = CachedReply::Bytes { data, sent: 0 };
+      return PostCacheDecision::Served;
+    }
+    let Some(vis) = super::cache_wire::visible_refs_digest(&snapshot, &self.reader) else {
+      return PostCacheDecision::Plain;
+    };
+    let Some(pack_key) = super::cache_wire::PackCacheKey::parse(
+      self.repository,
+      self.version,
+      snapshot.format,
+      vis,
+      &self.request,
+      answer_room,
+    ) else {
+      return PostCacheDecision::Plain;
+    };
+    if let Some(guard) = super::cache::try_open_pack(&pack_key, owner_p, owner_gen) {
+      self.install_pack_hit(guard);
+      return PostCacheDecision::Served;
+    }
+    if self.remote_owner.is_none() {
+      super::cache::record_pack_miss();
+    }
+    PostCacheDecision::Capture(pack_key, owner_p, owner_gen)
+  }
+
+  /// Switches this exchange into direct zero-FIFO cached pack streaming.
+  fn install_pack_hit(&mut self, guard: super::cache::PackReadGuard) {
+    release_request_buffer(
+      &mut self.lender,
+      &mut self.request,
+      &mut self.charged_request,
+    );
+    super::cache::record_pack_hit();
+    let chunk_bytes = self.cached_chunk_bytes();
+    self.cached = CachedReply::Pack {
+      guard,
+      cursor: 0,
+      chunk_bytes,
+    };
+  }
+
+  /// Forwards a cache-miss request received on a non-owner shard to `owner_shard` over a bounded
+  /// cross-shard chunk channel.
+  fn forward_to_owner(&mut self, owner_shard: u16) -> Result<(), Failed> {
+    let request = std::mem::take(&mut self.request);
+    release_request_buffer(
+      &mut self.lender,
+      &mut self.request,
+      &mut self.charged_request,
+    );
+    let spec = RemoteUploadSpec {
+      repository: self.repository,
+      reader: self.reader.clone(),
+      version: self.version,
+      advertise: self.advertise,
+      request,
+      edge_room: self.edge_room,
+      keepalive_ns: self.keepalive_ns,
+    };
+    let receiver = self
+      .lender
+      .spawn_remote_post(owner_shard, spec)
+      .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
+    self.cached = CachedReply::Remote(receiver);
+    Ok(())
+  }
+
+  /// Streams one reply turn from a cached byte slice, pinned pack slot, or owner-shard channel.
+  async fn reply_cached(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
+    let chunk_limit = self.cached_chunk_bytes();
+    match &mut self.cached {
+      CachedReply::Bytes { data, sent } => {
+        if *sent == 0 && data.len() <= chunk_limit {
+          out.append(data);
+          *sent = out.len();
+          return Ok(false);
+        }
+        let rest = data.get(*sent..).unwrap_or_default();
+        let take = rest.len().min(chunk_limit);
+        out.extend_from_slice(rest.get(..take).unwrap_or_default());
+        *sent = sent.saturating_add(take);
+        Ok(*sent < data.len())
+      }
+      CachedReply::Pack {
+        guard,
+        cursor,
+        chunk_bytes,
+      } => {
+        let taken = guard
+          .copy_chunk(*cursor, *chunk_bytes, out)
+          .ok_or(Failed(Status::INTERNAL_SERVER_ERROR))?;
+        *cursor = cursor.saturating_add(taken);
+        Ok(*cursor < guard.len())
+      }
+      CachedReply::Remote(receiver) => match receiver.recv().await {
+        Ok(RemoteReply::Chunk(mut bytes, more)) => {
+          out.append(&mut bytes);
+          Ok(more)
+        }
+        Ok(RemoteReply::Failed(failed)) => Err(failed),
+        Err(_) => Err(Failed(Status::SERVICE_UNAVAILABLE)),
+      },
+      CachedReply::None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+    }
+  }
+
+  /// Runs one live owner-shard upload-pack reply turn, teeing raw framed bytes into `pack_capture`
+  /// when capturing a cacheable fresh fetch.
+  async fn reply_live(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
     let Self {
       lender,
       repository,
       admission,
-      request,
-      charged_request,
       answer,
+      pack_capture,
       generation,
       keepalive_ns,
       last_written_ns,
       resident,
       reading,
       last_away,
-      fetch_turn,
       ..
     } = self;
     let Some(made) = answer.as_mut() else {
@@ -582,6 +923,12 @@ impl<L: StoreLender> Exchange for Upload<L> {
     .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
     reading.read();
     let now = slates_rt::futures::now_ns();
+    // Tee only raw framed wire bytes written by `step_within_quantum` before any keepalive probe.
+    if let Some(capture) = pack_capture.as_mut()
+      && let Some(fresh) = out.get(before..)
+    {
+      capture.append(fresh);
+    }
     if let Some(held) = generation.as_ref() {
       lender.wrote(
         held,
@@ -605,24 +952,46 @@ impl<L: StoreLender> Exchange for Upload<L> {
       return Ok(true);
     }
     if written != Written::More {
-      // The answer is written: release the buffered request charge and unpin (and let go if no
-      // sibling work is live on this repository) before giving back its generation so the last
-      // fetch's idle give-back sees both zero pins and the freed request budget, and release the
-      // repository's fetch turn so the next queued fetch begins immediately.
-      release_request_buffer(lender, request, charged_request);
-      lender.let_go_finished(*repository, resident, generation.is_some());
-      *generation = None;
-      *fetch_turn = None;
-      // A refused answer (a pack the store could not finish ends with git's abort words, A-639) is counted and named in
-      // the log by its typed refusal, so a client's "possible repository corruption" has its cause on the server.
-      if let Some(refusal) = made.refusal() {
-        slates_machine::log_line!(
-          "slates-server: a git fetch of repository {repository:?} was answered refused: {refusal:?}"
-        );
-        let _ = crate::state::with_state_counted(|state| state.count(UPLOAD_REFUSED, 1));
-      }
+      self.finish_live_reply();
     }
     Ok(written == Written::More)
+  }
+
+  /// Releases buffers, settles pack cache capture, drops generation/fetch holds, and logs any
+  /// upload-pack refusal once a live reply completes.
+  fn finish_live_reply(&mut self) {
+    let refusal = self.answer.as_ref().and_then(Answer::refusal);
+    settle_pack_capture(&mut self.pack_capture, refusal.is_none());
+    release_request_buffer(
+      &mut self.lender,
+      &mut self.request,
+      &mut self.charged_request,
+    );
+    self.lender.let_go_finished(
+      self.repository,
+      &mut self.resident,
+      self.generation.is_some(),
+    );
+    self.generation = None;
+    self.fetch_turn = None;
+    if let Some(refusal) = refusal {
+      slates_machine::log_line!(
+        "slates-server: a git fetch of repository {:?} was answered refused: {refusal:?}",
+        self.repository
+      );
+      let _ = crate::state::with_state_counted(|state| state.count(UPLOAD_REFUSED, 1));
+    }
+  }
+}
+
+/// Finalizes or aborts an active pack capture once the live upload completes.
+fn settle_pack_capture(capture: &mut Option<super::cache::PackWriteGuard>, succeeded: bool) {
+  if let Some(mut guard) = capture.take() {
+    if succeeded {
+      let _ = guard.finish();
+    } else {
+      guard.abort();
+    }
   }
 }
 
@@ -843,7 +1212,31 @@ impl<L: StoreLender> Upload<L> {
 
   /// Builds a POST upload-pack answer, serializing active pack-generating fetches per repository
   /// (FIFO) while leaving metadata verbs (`ls-refs`, `object-info`, `bundle-uri`) unqueued.
-  async fn request_answer(&mut self) -> Result<Answer<<L::Packs as PackSource>::Pack>, Failed> {
+  /// Re-checks `EdgeCache` after acquiring the FIFO turn so concurrent cold bursts immediately reuse
+  /// the pack produced by the leading fetch without rebuilding it.
+  async fn request_answer(
+    &mut self,
+    pending_capture: Option<(super::cache_wire::PackCacheKey, usize, u64)>,
+  ) -> Result<Option<Answer<<L::Packs as PackSource>::Pack>>, Failed> {
+    let unavailable = Failed(Status::SERVICE_UNAVAILABLE);
+    // A-718: the store's versions derived and encoded before a fetch is answered; a protocol v2 command other than
+    // `fetch` reads neither (goal 93, r405: `git ls-remote` after a whole push waited 29 to 54 s for them).
+    if fetches(self.version, &self.request) {
+      // Serialize active pack-generating fetches per repository on this shard (FIFO) so concurrent
+      // fetches finish in order with hot L1/L2 cache and bounded memory rather than lockstepping
+      // hundreds of pack streams; metadata verbs (`info/refs`, `ls-refs`, `object-info`) never
+      // wait here, and slow/overdue peers release the turn in `reply_overdue`.
+      self.fetch_turn = Some(crate::vcs_share::turns::take_fetch(self.repository).await);
+      if let Some((ref key, owner_p, owner_gen)) = pending_capture
+        && super::cache::partition_gen(owner_p) == owner_gen
+        && let Some(guard) = super::cache::try_open_pack(key, owner_p, owner_gen)
+      {
+        self.fetch_turn = None;
+        self.install_pack_hit(guard);
+        return Ok(None);
+      }
+      self.lender.encode(self.repository).await;
+    }
     let Self {
       lender,
       repository,
@@ -851,30 +1244,10 @@ impl<L: StoreLender> Upload<L> {
       version,
       admission,
       request,
-      charged_request,
       generation,
-      admitted,
-      fetch_turn,
+      pack_capture,
       ..
     } = self;
-    let unavailable = Failed(Status::SERVICE_UNAVAILABLE);
-    // Trim excess doubling tail capacity before computing answer admission so `charged_request +
-    // answer_room <= shard` and `wait_for_room`'s `room > *admitted` wakes on any live shard room
-    // growth without starving answers behind unused vector slack (A-948).
-    trim_request_buffer(lender, request, charged_request);
-    let answer_room = admitted.saturating_sub(*charged_request);
-    *admission = Admission::new(answer_room);
-    *admitted = answer_room;
-    // A-718: the store's versions derived and encoded before a fetch is answered; a protocol v2 command other than
-    // `fetch` reads neither (goal 93, r405: `git ls-remote` after a whole push waited 29 to 54 s for them).
-    if fetches(*version, request) {
-      // Serialize active pack-generating fetches per repository on this shard (FIFO) so concurrent
-      // fetches finish in order with hot L1/L2 cache and bounded memory rather than lockstepping
-      // hundreds of pack streams; metadata verbs (`info/refs`, `ls-refs`, `object-info`) never
-      // wait here, and slow/overdue peers release the turn in `reply_overdue`.
-      *fetch_turn = Some(crate::vcs_share::turns::take_fetch(*repository).await);
-      lender.encode(*repository).await;
-    }
     let held = lender.hold(*repository, reader).ok_or(unavailable)?;
     let mut last = None;
     let mut reading = crate::vcs_store::read_through::Reading::default();
@@ -905,8 +1278,14 @@ impl<L: StoreLender> Upload<L> {
       reading.hold(brought);
       last = Some(waited);
     };
+    if made.refusal().is_none()
+      && let Some((key, owner_p, owner_gen)) = pending_capture
+      && super::cache::partition_gen(owner_p) == owner_gen
+    {
+      *pack_capture = super::cache::try_begin_pack(&key, owner_p, owner_gen);
+    }
     *generation = Some(held);
-    Ok(made)
+    Ok(Some(made))
   }
 
   /// A turn of an answer held for a let-go window its read met before its pack (A-864's readers; main 01a20182's r52):

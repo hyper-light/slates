@@ -94,6 +94,8 @@ const LFS_AUTHENTICATE: &[u8] = b"LFS-Authenticate";
 /// Format: nanoseconds in a second, the credential record's unit against an LFS action's.
 const NS_PER_SECOND: u64 = 1_000_000_000;
 
+pub(crate) mod cache;
+pub(crate) mod cache_wire;
 mod receive;
 pub(crate) mod upload;
 
@@ -156,8 +158,14 @@ pub(crate) enum Elsewhere {
 
 /// Where a repository is found by its name.
 pub(crate) trait Repositories {
-  /// Where the repository named `name` lives.
+  /// Where the repository named `name` lives (may return [`Located::Here`] on a non-owner shard
+  /// when a fresh read-anywhere edge cache snapshot is available for Git smart HTTP reads).
   fn locate(&self, name: &str) -> Located;
+  /// Where the repository named `name` authoritatively lives (always its owner shard, ignoring
+  /// read-anywhere caches). Defaults to [`Self::locate`].
+  fn locate_owner(&self, name: &str) -> Located {
+    self.locate(name)
+  }
   /// The repository named `name` on this shard, if one is.
   fn find(&self, name: &str) -> Option<RepositoryRecord>;
   /// Where `repository` went, where this node holds it but no longer owns it (A-921 part 2); `None` where it serves it.
@@ -281,6 +289,15 @@ pub(crate) trait GitServices {
   type Exchange: Exchange;
   /// Starts the service `start` names, or refuses it.
   fn start(&mut self, start: &Start<'_>) -> Result<Self::Exchange, ServiceRefused>;
+  /// Starts an upload-pack exchange on a non-owner shard using the read-anywhere edge cache,
+  /// forwarding cache misses to `owner_shard`.
+  fn start_remote(
+    &mut self,
+    _owner_shard: u16,
+    _start: &Start<'_>,
+  ) -> Result<Self::Exchange, ServiceRefused> {
+    Err(ServiceRefused::Unavailable)
+  }
 }
 
 /// git's two services, each from its own half: upload-pack's from `upload`, receive-pack's from `receive` (A-654 part
@@ -379,6 +396,20 @@ impl<U: GitServices, R: GitServices> GitServices for Halves<U, R> {
     match start.service {
       Service::UploadPack => self.upload.start(start).map(HalfExchange::Upload),
       Service::ReceivePack => self.receive.start(start).map(HalfExchange::Receive),
+    }
+  }
+
+  fn start_remote(
+    &mut self,
+    owner_shard: u16,
+    start: &Start<'_>,
+  ) -> Result<Self::Exchange, ServiceRefused> {
+    match start.service {
+      Service::UploadPack => self
+        .upload
+        .start_remote(owner_shard, start)
+        .map(HalfExchange::Upload),
+      Service::ReceivePack => Err(ServiceRefused::Unavailable),
     }
   }
 }
@@ -809,35 +840,62 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
   }
 
   /// Resolves the repository and policy for a routed Git smart HTTP request with `principal`
-  /// already proved.
+  /// already proved. Read-only `upload-pack` requests with a fresh edge cache snapshot run on the
+  /// accepting shard without moving; pushes, missing records, and policy refusals always route to
+  /// the authoritative owner shard.
   async fn answer_git_proven(
     &mut self,
     head: &Head<'_>,
     asked: Asked,
     principal: &Principal,
   ) -> Decided<SiteExchange<S::Exchange, L>> {
-    if let Located::Elsewhere(shard) = self.repositories.locate(&asked.repository) {
-      return Decided {
-        answer: Answer::Move { shard },
-        proven: true,
-      };
-    }
-    let Some(repository) = self
-      .repositories
-      .find(&asked.repository)
-      .filter(|repository| repository.tool == VcsTool::Git)
-    else {
-      return self.refuse(Refused::NoRepository, true);
+    let (owner, repository) = match self.resolve_git_repository(&asked) {
+      ResolvedGitRepo::Found(owner, repository) => (owner, repository),
+      ResolvedGitRepo::Decided(decided) => return decided,
     };
     // A repository a takeover moved from this node is answered with where it went (A-921 part 2), never served here.
     if let Some(elsewhere) = self.repositories.elsewhere(&repository).await {
       return moved(head, elsewhere);
     }
     match vcs_policy::reaches(&repository, principal, rights(asked.service)) {
-      Ok(true) => self.start(&asked, &repository, principal),
-      Ok(false) => self.refuse(Refused::Forbidden, true),
+      Ok(true) => self.start_for_owner(owner, &asked, &repository, principal),
+      Ok(false) => self.refuse_or_move(owner, Refused::Forbidden),
       // A policy its tool cannot read is a damaged record (A-622's guard keeps such rules out): never judged without it.
-      Err(_) => self.refuse(Refused::Unreadable, true),
+      Err(_) => self.refuse_or_move(owner, Refused::Unreadable),
+    }
+  }
+
+  /// Resolves `(owner, RepositoryRecord)` for a Git smart HTTP request, moving non-`upload-pack`
+  /// traffic or cache misses to the authoritative owner shard.
+  fn resolve_git_repository(&self, asked: &Asked) -> ResolvedGitRepo<SiteExchange<S::Exchange, L>> {
+    let owner = self.repositories.locate_owner(&asked.repository);
+    if asked.service != Service::UploadPack
+      && let Located::Elsewhere(shard) = owner
+    {
+      return ResolvedGitRepo::Decided(move_proven(shard));
+    }
+    if let Located::Elsewhere(shard) = self.repositories.locate(&asked.repository) {
+      return ResolvedGitRepo::Decided(move_proven(shard));
+    }
+    let Some(repository) = self
+      .repositories
+      .find(&asked.repository)
+      .filter(|repository| repository.tool == VcsTool::Git)
+    else {
+      return ResolvedGitRepo::Decided(self.refuse_or_move(owner, Refused::NoRepository));
+    };
+    ResolvedGitRepo::Found(owner, repository)
+  }
+
+  /// Moves a decision to `owner` when evaluated off-owner, or refuses locally on the owner shard.
+  fn refuse_or_move(
+    &self,
+    owner: Located,
+    refused: Refused,
+  ) -> Decided<SiteExchange<S::Exchange, L>> {
+    match owner {
+      Located::Elsewhere(shard) => move_proven(shard),
+      Located::Here => self.refuse(refused, true),
     }
   }
 
@@ -920,7 +978,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
       }
       return routed;
     }
-    if matches!(self.repositories.locate(&routed.repo), Located::Here)
+    if matches!(self.repositories.locate_owner(&routed.repo), Located::Here)
       && self.repositories.find(&routed.repo).is_none()
     {
       self.lfs_strip_if_bare_known(&mut routed);
@@ -934,7 +992,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     let Some(bare) = routed.repo.strip_suffix(".git") else {
       return;
     };
-    match self.repositories.locate(bare) {
+    match self.repositories.locate_owner(bare) {
       Located::Elsewhere(_) => {
         self.stage = RouteStage::LfsBareFallback;
         routed.repo = bare.to_owned();
@@ -947,7 +1005,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
   }
 
   fn lfs_gate(&self, name: &str, principal: &Principal) -> Gate {
-    if let Located::Elsewhere(shard) = self.repositories.locate(name) {
+    if let Located::Elsewhere(shard) = self.repositories.locate_owner(name) {
       return Gate::Elsewhere(shard);
     }
     let found = self.repositories.find(name);
@@ -1020,11 +1078,11 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     }
   }
 
-  /// Starts the service `asked` names for `principal` on `repository`: served with its reply's fields and its exchange,
-  /// or `503` while it has not landed or the repository's store is not here (with a typed diagnostic body when the
-  /// store failed recovery).
-  fn start(
+  /// Starts the service `asked` names for `principal` on `repository`, locally when `owner` is
+  /// [`Located::Here`] or via [`GitServices::start_remote`] when serving a cached read off-owner.
+  fn start_for_owner(
     &mut self,
+    owner: Located,
     asked: &Asked,
     repository: &RepositoryRecord,
     principal: &Principal,
@@ -1036,7 +1094,11 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
       version: asked.version,
       advertise: asked.advertise,
     };
-    let service = match self.services.start(&start) {
+    let started = match owner {
+      Located::Here => self.services.start(&start),
+      Located::Elsewhere(owner_shard) => self.services.start_remote(owner_shard, &start),
+    };
+    let service = match started {
       Ok(service) => service,
       Err(ServiceRefused::Unavailable) => return self.unavailable(repository.id),
       Err(refused) => return self.refuse(refused.kind(), true),
@@ -1211,6 +1273,22 @@ fn rights(service: Service) -> &'static [Right] {
   match service {
     Service::UploadPack => &[Right::Read],
     Service::ReceivePack => &[Right::Submit, Right::Rewrite, Right::Delete],
+  }
+}
+
+/// Result of resolving a Git smart HTTP request's repository and authoritative owner shard.
+enum ResolvedGitRepo<E> {
+  /// Repository resolved with its authoritative owner shard.
+  Found(Located, RepositoryRecord),
+  /// Early move or refusal decision.
+  Decided(Decided<E>),
+}
+
+/// A proven cross-shard move to `shard`.
+fn move_proven<E>(shard: u16) -> Decided<E> {
+  Decided {
+    answer: Answer::Move { shard },
+    proven: true,
   }
 }
 

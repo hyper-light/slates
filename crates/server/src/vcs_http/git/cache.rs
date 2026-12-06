@@ -1,0 +1,1919 @@
+//! Lock-free, generation-validated read-anywhere cache for Git HTTP (`info/refs`, `ls-refs`, and
+//! pre-framed `fetch` wire packs; §4.17.2, R1–R4, D-7, D-8, Leap G5/S6b/G3).
+//!
+//! **One shared sparse RAM object per HTTP edge (R1, R2, R3, zero `unsafe`).**
+//! At `daemon_edge::start`, the edge allocates one [`slates_mem::SparseObject`] sized from the
+//! daemon's derived shard budget (`DaemonConfig::reserve_per_shard` and `RegionGeometry::total_bytes`),
+//! opens one shard-local handle per shard, and immediately unlinks the macOS shm name so no kernel
+//! name outlives the process. Each shard keeps its own `SparseObject` handle in `Kept<EdgeCache>`
+//! on its shard thread — zero `Arc`, zero `Rc`, zero `Mutex`, zero `RwLock`, zero new `unsafe`,
+//! zero physical RAM duplication across shards, and automatic OS reclamation on daemon stop.
+//!
+//! **Generation-validated coherence.**
+//! Each partition owns a cache-line-padded (`128`-byte stride) `AtomicU64` generation word in the
+//! shared header. Reads perform only `Ordering::Acquire` loads (zero shared writes on read hits).
+//! Every HTTP push synchronously bumps its owner partition's generation before answering, and a
+//! lightweight per-shard runtime poller (`ShardContext::register_poller`) checks `(db.next_seq,
+//! yielded_repositories.len)` on every active shard step (zero timers, zero idle wakeups) so CLI
+//! verbs (`DeleteRepository`, `SetRepositoryPolicy`, `CreateBranch`, `RepositoryDefaultSet`), SSH
+//! pushes, credential/consumer revocations, and takeovers invalidate all shards immediately.
+//!
+//! **ABA-free wait-free-read / lock-free-write slot state machine.**
+//! Each ref-snapshot slot and pack wire-image slot packs `(epoch << 2) | tag` (`EMPTY = 0`,
+//! `WRITING = 1`, `READY = 2`, `RETIRING = 3`) beside a `readers` pin counter. Readers increment
+//! `readers` (`SeqCst`) then re-verify the exact `(epoch, READY)` word before touching payload
+//! bytes; writers transition `READY -> RETIRING` (`SeqCst`), wait for `readers == 0` (`SeqCst`),
+//! and claim `((epoch + 1) << 2) | WRITING`. Both [`PackReadGuard`] and [`PackWriteGuard`] unwind
+//! cleanly on drop (cancellation safety by construction).
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use slates_db::catalog::{Principal, RepositoryRecord};
+use slates_mem::words::{RunId, Width, WordRun, Words};
+use slates_mem::{SparseObject, unlink_handoff};
+use slates_rt::error::RtError;
+use slates_rt::shard::Kept;
+
+use crate::config::DaemonConfig;
+use crate::vcs_http::git::cache_wire::{
+  ALL_REFS_VISIBLE, LsRefsQuery, PackCacheKey, RefSnapshot, decode_snapshot, encode_snapshot,
+  hash_128, render_v2_ls_refs, visible_refs_digest,
+};
+
+/// Counter: Git protocol v2 `ls-refs` requests answered from the read-anywhere cache. Format: counter name.
+pub(crate) const GIT_LS_REFS_CACHE_HITS: &str = "vcs_http.git.ls_refs_cache_hits";
+/// Counter: Git `GET info/refs?service=git-upload-pack` advertisements answered from cache. Format: counter name.
+pub(crate) const GIT_INFO_REFS_CACHE_HITS: &str = "vcs_http.git.info_refs_cache_hits";
+/// Counter: Git protocol v2 `fetch` requests streamed directly from a cached pre-framed pack. Format: counter name.
+pub(crate) const GIT_PACK_CACHE_HITS: &str = "vcs_http.git.pack_cache_hits";
+/// Counter: cacheable Git protocol v2 `fetch` requests that missed the pack cache and ran live. Format: counter name.
+pub(crate) const GIT_PACK_CACHE_MISSES: &str = "vcs_http.git.pack_cache_misses";
+/// Counter: cached pack wire-image slots evicted under deterministic LRU replacement. Format: counter name.
+pub(crate) const GIT_PACK_CACHE_EVICTIONS: &str = "vcs_http.git.pack_cache_evictions";
+
+/// Format: cache-line stride in bytes isolating independent atomic words on Apple Silicon / SMP (AGENTS.md §3).
+const CACHE_LINE_BYTES: usize = 128;
+
+/// Format: bit shift separating the 62-bit monotonic slot epoch from the 2-bit slot state tag.
+const SLOT_EPOCH_SHIFT: u32 = 2;
+/// Format: bit mask extracting the 2-bit slot state tag from a packed state word.
+const SLOT_TAG_MASK: u64 = 0b11;
+/// Format: slot state tag — unoccupied slot with zero readers.
+const SLOT_EMPTY: u64 = 0;
+/// Format: slot state tag — exclusively owned by one writer populating payload bytes.
+const SLOT_WRITING: u64 = 1;
+/// Format: slot state tag — immutable published payload readable concurrently by all shards.
+const SLOT_READY: u64 = 2;
+/// Format: slot state tag — retired for eviction; no new readers admitted until `readers == 0`.
+const SLOT_RETIRING: u64 = 3;
+
+/// Format: initial partition generation value (zero is reserved as never-valid).
+const INITIAL_PARTITION_GEN: u64 = 1;
+
+/// Shape: bounded shared ref-snapshot slots per HTTP edge (concurrent hot Git repositories with
+/// deterministic LRU eviction).
+pub(crate) const REF_CACHE_SLOTS: usize = 16;
+
+/// Shape: bounded shared pack wire-image slots per HTTP edge (holds canonical depth-1 tip, warm
+/// full clone, blobless partial clone, and an active secondary ref/in-flight slot without
+/// duplicating multi-hundred-MiB buffers per shard).
+pub(crate) const PACK_CACHE_SLOTS: usize = 4;
+
+/// Shape: client regions reserved per ref-snapshot slot (4 × 256 KiB = 1 MiB, holding ~12,000
+/// resolved refs with peeled tag OIDs).
+const REF_SLOT_REGIONS: usize = 4;
+
+/// Shape: bounded pre-rendered `ls-refs` wire responses retained per cached repository on a shard's
+/// L1 cache (covers common distinct query shapes — full refs, `refs/heads/`, `HEAD` — with FIFO/LRU
+/// clearing past the cap).
+const L1_RENDERED_QUERIES_CAP: usize = 8;
+
+/// Format: domain separator hashing repository names into 64-bit directory tags.
+const REPO_NAME_DOMAIN: &[u8] = b"slates.git-cache.repo-name.v1";
+
+/// Format: byte stride of one 64-bit atomic word in header slots.
+const WORD_BYTES: usize = size_of::<u64>();
+
+/// Monotonic process-local id distinguishing distinct HTTP edges created in the same process
+/// (parallel multi-daemon test runs).
+static NEXT_EDGE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Snapshot of non-vacuity cache counters summed across all shards of an HTTP edge.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CacheCounters {
+  /// Protocol v2 `ls-refs` cache hits.
+  pub(crate) git_ls_refs_cache_hits: u64,
+  /// `info/refs` advertisement cache hits.
+  pub(crate) git_info_refs_cache_hits: u64,
+  /// Cached pre-framed pack wire-image hits.
+  pub(crate) git_pack_cache_hits: u64,
+  /// Cacheable fresh fetch pack cache misses.
+  pub(crate) git_pack_cache_misses: u64,
+  /// Pack cache slot evictions.
+  pub(crate) git_pack_cache_evictions: u64,
+}
+
+/// Resolved [`RunId`]s for the 5 per-shard cache-line-padded counters.
+#[derive(Clone, Copy, Debug)]
+struct CounterRuns {
+  ls_refs_hits: RunId,
+  info_refs_hits: RunId,
+  pack_hits: RunId,
+  pack_misses: RunId,
+  pack_evictions: RunId,
+}
+
+/// Resolved [`RunId`]s for the 7 header words of each ref-snapshot slot.
+#[derive(Clone, Copy, Debug)]
+struct RefHeaderRuns {
+  state: RunId,
+  readers: RunId,
+  name_hash: RunId,
+  owner_partition: RunId,
+  owner_part_gen: RunId,
+  payload_len: RunId,
+  lru: RunId,
+}
+
+/// Resolved [`RunId`]s for the 9 header words of each pack wire-image slot.
+#[derive(Clone, Copy, Debug)]
+struct PackHeaderRuns {
+  state: RunId,
+  readers: RunId,
+  key_hash_lo: RunId,
+  key_hash_hi: RunId,
+  owner_partition: RunId,
+  owner_part_gen: RunId,
+  key_len: RunId,
+  wire_len: RunId,
+  lru: RunId,
+}
+
+/// Format: count of 64-bit per-shard cache counter fields in one cache-line record.
+const COUNTER_FIELDS: usize = 5;
+/// Format: count of 64-bit metadata fields in one ref-snapshot slot header record.
+const REF_HEADER_FIELDS: usize = 7;
+/// Format: count of 64-bit metadata fields in one pack wire-image slot header record.
+const PACK_HEADER_FIELDS: usize = 9;
+
+/// Validated byte offsets and declared word runs of one edge's shared [`SparseObject`].
+#[derive(Clone, Copy, Debug)]
+struct CacheLayout {
+  shards: usize,
+  ref_slots: usize,
+  pack_slots: usize,
+  ref_slot_bytes: usize,
+  pack_slot_bytes: usize,
+  ref_data_offset: usize,
+  pack_data_offset: usize,
+  total_bytes: usize,
+  lru_clock_run: WordRun,
+  part_gens_run: WordRun,
+  counter_runs: [WordRun; COUNTER_FIELDS],
+  ref_header_runs: [WordRun; REF_HEADER_FIELDS],
+  pack_header_runs: [WordRun; PACK_HEADER_FIELDS],
+}
+
+impl CacheLayout {
+  /// Derives the complete page-aligned layout for `shards` shards, `ref_slots`/`pack_slots`, and
+  /// per-slot byte capacities rounded up to whole `page`s.
+  fn derive(
+    shards: usize,
+    (ref_slots, ref_slot_bytes): (usize, usize),
+    (pack_slots, pack_slot_bytes): (usize, usize),
+    page: usize,
+  ) -> Option<Self> {
+    let shards = shards.max(1);
+    let page = page.max(CACHE_LINE_BYTES);
+    let ref_slot_bytes = align_up(ref_slot_bytes.max(page), page)?;
+    let pack_slot_bytes = align_up(pack_slot_bytes.max(page), page)?;
+
+    let lru_clock_offset = 0usize;
+    let part_gens_offset = CACHE_LINE_BYTES;
+    let counters_offset = part_gens_offset.checked_add(shards.checked_mul(CACHE_LINE_BYTES)?)?;
+    let ref_headers_offset = counters_offset.checked_add(shards.checked_mul(CACHE_LINE_BYTES)?)?;
+    let pack_headers_offset =
+      ref_headers_offset.checked_add(ref_slots.checked_mul(CACHE_LINE_BYTES)?)?;
+    let headers_end = pack_headers_offset.checked_add(pack_slots.checked_mul(CACHE_LINE_BYTES)?)?;
+
+    let ref_data_offset = align_up(headers_end, page)?;
+    let pack_data_offset = ref_data_offset.checked_add(ref_slots.checked_mul(ref_slot_bytes)?)?;
+    let total_bytes = pack_data_offset.checked_add(pack_slots.checked_mul(pack_slot_bytes)?)?;
+
+    Some(Self {
+      shards,
+      ref_slots,
+      pack_slots,
+      ref_slot_bytes,
+      pack_slot_bytes,
+      ref_data_offset,
+      pack_data_offset,
+      total_bytes,
+      lru_clock_run: WordRun::one(lru_clock_offset, Width::U64),
+      part_gens_run: WordRun::strided(part_gens_offset, CACHE_LINE_BYTES, shards, Width::U64),
+      counter_runs: strided_fields::<COUNTER_FIELDS>(counters_offset, shards),
+      ref_header_runs: strided_fields::<REF_HEADER_FIELDS>(ref_headers_offset, ref_slots),
+      pack_header_runs: strided_fields::<PACK_HEADER_FIELDS>(pack_headers_offset, pack_slots),
+    })
+  }
+
+  /// Builds the [`Words`] declaration covering all atomic header words.
+  fn words(&self) -> Words {
+    let mut words = Words::new()
+      .with(self.lru_clock_run)
+      .with(self.part_gens_run);
+    for run in self.counter_runs {
+      words = words.with(run);
+    }
+    for run in self.ref_header_runs {
+      words = words.with(run);
+    }
+    for run in self.pack_header_runs {
+      words = words.with(run);
+    }
+    words
+  }
+
+  /// Byte offset of ref snapshot slot `slot`'s payload area.
+  fn ref_slot_offset(&self, slot: usize) -> Option<usize> {
+    if slot >= self.ref_slots {
+      return None;
+    }
+    self
+      .ref_data_offset
+      .checked_add(slot.checked_mul(self.ref_slot_bytes)?)
+  }
+
+  /// Byte offset of pack wire-image slot `slot`'s payload area.
+  fn pack_slot_offset(&self, slot: usize) -> Option<usize> {
+    if slot >= self.pack_slots {
+      return None;
+    }
+    self
+      .pack_data_offset
+      .checked_add(slot.checked_mul(self.pack_slot_bytes)?)
+  }
+}
+
+/// Resolved [`RunId`] handles into a validated [`SparseObject`] layout.
+#[derive(Clone, Copy, Debug)]
+struct ResolvedRuns {
+  lru_clock: RunId,
+  part_gens: RunId,
+  counters: CounterRuns,
+  ref_headers: RefHeaderRuns,
+  pack_headers: PackHeaderRuns,
+}
+
+impl ResolvedRuns {
+  /// Resolves every declared [`WordRun`] against `sparse`.
+  fn resolve(sparse: &SparseObject, layout: &CacheLayout) -> Option<Self> {
+    Some(Self {
+      lru_clock: sparse.resolve(&layout.lru_clock_run).ok()?,
+      part_gens: sparse.resolve(&layout.part_gens_run).ok()?,
+      counters: resolve_counter_runs(sparse, layout.counter_runs)?,
+      ref_headers: resolve_ref_header_runs(sparse, layout.ref_header_runs)?,
+      pack_headers: resolve_pack_header_runs(sparse, layout.pack_header_runs)?,
+    })
+  }
+}
+
+/// Resolves the 5 per-shard cache counter runs.
+fn resolve_counter_runs(
+  sparse: &SparseObject,
+  [c0, c1, c2, c3, c4]: [WordRun; COUNTER_FIELDS],
+) -> Option<CounterRuns> {
+  Some(CounterRuns {
+    ls_refs_hits: sparse.resolve(&c0).ok()?,
+    info_refs_hits: sparse.resolve(&c1).ok()?,
+    pack_hits: sparse.resolve(&c2).ok()?,
+    pack_misses: sparse.resolve(&c3).ok()?,
+    pack_evictions: sparse.resolve(&c4).ok()?,
+  })
+}
+
+/// Resolves the 7 ref-snapshot slot header runs.
+fn resolve_ref_header_runs(
+  sparse: &SparseObject,
+  [r0, r1, r2, r3, r4, r5, r6]: [WordRun; REF_HEADER_FIELDS],
+) -> Option<RefHeaderRuns> {
+  Some(RefHeaderRuns {
+    state: sparse.resolve(&r0).ok()?,
+    readers: sparse.resolve(&r1).ok()?,
+    name_hash: sparse.resolve(&r2).ok()?,
+    owner_partition: sparse.resolve(&r3).ok()?,
+    owner_part_gen: sparse.resolve(&r4).ok()?,
+    payload_len: sparse.resolve(&r5).ok()?,
+    lru: sparse.resolve(&r6).ok()?,
+  })
+}
+
+/// Resolves the 9 pack wire-image slot header runs.
+fn resolve_pack_header_runs(
+  sparse: &SparseObject,
+  [p0, p1, p2, p3, p4, p5, p6, p7, p8]: [WordRun; PACK_HEADER_FIELDS],
+) -> Option<PackHeaderRuns> {
+  Some(PackHeaderRuns {
+    state: sparse.resolve(&p0).ok()?,
+    readers: sparse.resolve(&p1).ok()?,
+    key_hash_lo: sparse.resolve(&p2).ok()?,
+    key_hash_hi: sparse.resolve(&p3).ok()?,
+    owner_partition: sparse.resolve(&p4).ok()?,
+    owner_part_gen: sparse.resolve(&p5).ok()?,
+    key_len: sparse.resolve(&p6).ok()?,
+    wire_len: sparse.resolve(&p7).ok()?,
+    lru: sparse.resolve(&p8).ok()?,
+  })
+}
+
+/// Shard-local handle to one HTTP edge's lock-free shared Git read cache. Stored in `Kept` on each
+/// shard thread and dropped automatically when the runtime stops.
+pub(crate) struct EdgeCache {
+  edge_id: u64,
+  shard_index: usize,
+  cred_cap: usize,
+  layout: CacheLayout,
+  runs: ResolvedRuns,
+  sparse: RefCell<SparseObject>,
+}
+
+impl EdgeCache {
+  /// Creates one shared [`SparseObject`] for an HTTP edge serving `shards` shards and opens one
+  /// independent [`EdgeCache`] handle per shard, deriving capacities from `config`. Immediately
+  /// unlinks any OS shm name on macOS after all shard handles are opened.
+  pub(crate) fn create_for_edge(shards: usize, config: &DaemonConfig) -> Option<Vec<Self>> {
+    let region_bytes = config.region.total_bytes();
+    let ref_slot_bytes = region_bytes.saturating_mul(REF_SLOT_REGIONS);
+    let reserve_bytes = usize::try_from(config.reserve_per_shard).unwrap_or(usize::MAX);
+    let pack_slot_bytes = reserve_bytes
+      .checked_div(PACK_CACHE_SLOTS)
+      .unwrap_or(region_bytes)
+      .max(region_bytes);
+    Self::create_sized(
+      shards,
+      (REF_CACHE_SLOTS, ref_slot_bytes),
+      (PACK_CACHE_SLOTS, pack_slot_bytes),
+      config.page,
+      config.clients_per_shard.max(1),
+    )
+  }
+
+  /// Creates an edge cache with explicit slot counts and capacities (used by [`Self::create_for_edge`]
+  /// and deterministic eviction tests).
+  pub(crate) fn create_sized(
+    shards: usize,
+    ref_spec: (usize, usize),
+    pack_spec: (usize, usize),
+    page: usize,
+    cred_cap: usize,
+  ) -> Option<Vec<Self>> {
+    let shards = shards.max(1);
+    let layout = CacheLayout::derive(shards, ref_spec, pack_spec, page)?;
+    let words = layout.words();
+    let edge_id = NEXT_EDGE_ID.fetch_add(1, Ordering::Relaxed);
+    let shm_name = unique_shm_name(edge_id);
+    let primary = SparseObject::create(&shm_name, layout.total_bytes, words.clone()).ok()?;
+    let handoff = primary.handoff().ok()?;
+    let mut handles = Vec::with_capacity(shards);
+    handles.push(primary);
+    for _ in 1..shards {
+      match SparseObject::open(&handoff, layout.total_bytes, words.clone()) {
+        Ok(opened) => handles.push(opened),
+        Err(_) => {
+          let _ = unlink_handoff(&handoff);
+          return None;
+        }
+      }
+    }
+    let _ = unlink_handoff(&handoff);
+    init_header_words(handles.first()?, &layout)?;
+    let mut caches = Vec::with_capacity(shards);
+    for (shard_index, sparse) in handles.into_iter().enumerate() {
+      let runs = ResolvedRuns::resolve(&sparse, &layout)?;
+      caches.push(EdgeCache {
+        edge_id,
+        shard_index,
+        cred_cap: cred_cap.max(1),
+        layout,
+        runs,
+        sparse: RefCell::new(sparse),
+      });
+    }
+    Some(caches)
+  }
+
+  /// Current monotonic generation of `partition` (`Acquire` load; zero shared writes).
+  pub(crate) fn partition_gen(&self, partition: usize) -> u64 {
+    if partition >= self.layout.shards {
+      return 0;
+    }
+    self
+      .sparse
+      .try_borrow()
+      .ok()
+      .and_then(|sparse| {
+        sparse
+          .run_u64(self.runs.part_gens, partition)
+          .ok()
+          .map(|word| word.load(Ordering::Acquire))
+      })
+      .unwrap_or(0)
+  }
+
+  /// Atomically bumps `partition`'s generation (`Release`), immediately invalidating every cached
+  /// ref snapshot, pack wire image, and credential entry bound to `partition` on all shards.
+  pub(crate) fn bump_partition_gen(&self, partition: usize) -> u64 {
+    if partition >= self.layout.shards {
+      return 0;
+    }
+    self
+      .sparse
+      .try_borrow()
+      .ok()
+      .and_then(|sparse| {
+        sparse
+          .run_u64(self.runs.part_gens, partition)
+          .ok()
+          .map(|word| word.fetch_add(1, Ordering::Release).saturating_add(1))
+      })
+      .unwrap_or(0)
+  }
+
+  /// Increments this shard's cache-line-padded counter (`Relaxed`; zero cross-core contention).
+  fn count_local(&self, run: RunId) {
+    if let Ok(sparse) = self.sparse.try_borrow()
+      && let Ok(word) = sparse.run_u64(run, self.shard_index)
+    {
+      word.fetch_add(1, Ordering::Relaxed);
+    }
+  }
+
+  /// Sums all per-shard counters across this edge.
+  #[cfg(test)]
+  pub(crate) fn counters(&self) -> CacheCounters {
+    let Ok(sparse) = self.sparse.try_borrow() else {
+      return CacheCounters::default();
+    };
+    let sum = |run: RunId| -> u64 {
+      (0..self.layout.shards).fold(0u64, |acc, idx| {
+        let val = sparse
+          .run_u64(run, idx)
+          .map_or(0, |w| w.load(Ordering::Relaxed));
+        acc.saturating_add(val)
+      })
+    };
+    CacheCounters {
+      git_ls_refs_cache_hits: sum(self.runs.counters.ls_refs_hits),
+      git_info_refs_cache_hits: sum(self.runs.counters.info_refs_hits),
+      git_pack_cache_hits: sum(self.runs.counters.pack_hits),
+      git_pack_cache_misses: sum(self.runs.counters.pack_misses),
+      git_pack_cache_evictions: sum(self.runs.counters.pack_evictions),
+    }
+  }
+
+  /// Advances the global LRU clock on cache installation (never called on hits).
+  fn next_lru(&self, sparse: &SparseObject) -> u64 {
+    sparse.run_u64(self.runs.lru_clock, 0).map_or(1, |word| {
+      word.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    })
+  }
+
+  /// Publishes `snapshot` for `owner_partition` at `owner_part_gen` into the shared ref directory.
+  /// Returns `true` if published, `false` if serialized bytes exceed the slot ceiling or all slots
+  /// are pinned by active readers.
+  pub(crate) fn publish_ref_snapshot(
+    &self,
+    owner_partition: usize,
+    owner_part_gen: u64,
+    snapshot: &RefSnapshot,
+  ) -> bool {
+    if owner_part_gen == 0 || owner_part_gen != self.partition_gen(owner_partition) {
+      return false;
+    }
+    let Some(payload) = encode_snapshot(snapshot) else {
+      return false;
+    };
+    if payload.len() > self.layout.ref_slot_bytes {
+      return false;
+    }
+    let (name_hash, _) = hash_128(REPO_NAME_DOMAIN, snapshot.record.name.as_bytes());
+    let Ok(mut sparse) = self.sparse.try_borrow_mut() else {
+      return false;
+    };
+    let Some((slot, epoch)) = self.claim_ref_slot(&sparse, name_hash, owner_partition) else {
+      return false;
+    };
+    let written = write_ref_slot(
+      &mut sparse,
+      &self.layout,
+      &self.runs,
+      (slot, epoch),
+      (name_hash, owner_partition, owner_part_gen),
+      &payload,
+    );
+    if !written || self.partition_gen_inner(&sparse, owner_partition) != owner_part_gen {
+      abort_slot(&sparse, self.runs.ref_headers.state, slot, epoch);
+      return false;
+    }
+    publish_slot(&sparse, self.runs.ref_headers.state, slot, epoch);
+    true
+  }
+
+  /// Loads a fresh [`RefSnapshot`] matching `repo_name` from the shared ref directory, checking
+  /// exact repository name equality and live `partition_gen[owner_partition]`.
+  pub(crate) fn load_ref_snapshot(&self, repo_name: &str) -> Option<(usize, u64, RefSnapshot)> {
+    let (name_hash, _) = hash_128(REPO_NAME_DOMAIN, repo_name.as_bytes());
+    let sparse = self.sparse.try_borrow().ok()?;
+    for slot in 0..self.layout.ref_slots {
+      let Some((owner_partition, owner_part_gen, payload_len)) =
+        self.pin_matching_ref_slot(&sparse, slot, name_hash)
+      else {
+        continue;
+      };
+      let decoded = read_ref_payload(&sparse, &self.layout, slot, payload_len)
+        .and_then(|bytes| decode_snapshot(&bytes))
+        .filter(|snap| snap.record.name == repo_name);
+      release_reader(&sparse, self.runs.ref_headers.readers, slot);
+      if let Some(snapshot) = decoded {
+        return Some((owner_partition, owner_part_gen, snapshot));
+      }
+    }
+    None
+  }
+
+  /// Checks whether a live `RefSnapshot` for `repo_name` is present in the shared ref directory.
+  fn has_ref_snapshot_in_shared(&self, repo_name: &str) -> bool {
+    let (name_hash, _) = hash_128(REPO_NAME_DOMAIN, repo_name.as_bytes());
+    let Ok(sparse) = self.sparse.try_borrow() else {
+      return false;
+    };
+    for slot in 0..self.layout.ref_slots {
+      let Some((_, _, payload_len)) = self.pin_matching_ref_slot(&sparse, slot, name_hash) else {
+        continue;
+      };
+      let matched = read_ref_payload(&sparse, &self.layout, slot, payload_len)
+        .and_then(|bytes| decode_snapshot(&bytes))
+        .is_some_and(|snap| snap.record.name == repo_name);
+      release_reader(&sparse, self.runs.ref_headers.readers, slot);
+      if matched {
+        return true;
+      }
+    }
+    false
+  }
+
+  /// Pins ref slot `slot` if it is `READY`, matches `name_hash`, and its partition generation is
+  /// still live. Caller MUST call [`release_reader`] when returning `Some`.
+  fn pin_matching_ref_slot(
+    &self,
+    sparse: &SparseObject,
+    slot: usize,
+    name_hash: u64,
+  ) -> Option<(usize, u64, usize)> {
+    let hdr = self.runs.ref_headers;
+    let s0 = sparse
+      .run_u64(hdr.state, slot)
+      .ok()?
+      .load(Ordering::Acquire);
+    if slot_tag(s0) != SLOT_READY {
+      return None;
+    }
+    if sparse
+      .run_u64(hdr.name_hash, slot)
+      .ok()?
+      .load(Ordering::Relaxed)
+      != name_hash
+    {
+      return None;
+    }
+    let owner_p = usize::try_from(
+      sparse
+        .run_u64(hdr.owner_partition, slot)
+        .ok()?
+        .load(Ordering::Relaxed),
+    )
+    .ok()?;
+    let owner_gen = sparse
+      .run_u64(hdr.owner_part_gen, slot)
+      .ok()?
+      .load(Ordering::Relaxed);
+    if owner_gen == 0 || self.partition_gen_inner(sparse, owner_p) != owner_gen {
+      return None;
+    }
+    if !pin_slot_verified(sparse, hdr.state, hdr.readers, slot, s0) {
+      return None;
+    }
+    if sparse
+      .run_u64(hdr.name_hash, slot)
+      .ok()?
+      .load(Ordering::Acquire)
+      != name_hash
+      || self.partition_gen_inner(sparse, owner_p) != owner_gen
+    {
+      release_reader(sparse, hdr.readers, slot);
+      return None;
+    }
+    let payload_len = usize::try_from(
+      sparse
+        .run_u64(hdr.payload_len, slot)
+        .ok()?
+        .load(Ordering::Acquire),
+    )
+    .ok()?;
+    Some((owner_p, owner_gen, payload_len))
+  }
+
+  /// Claims a free, stale, same-repo, or LRU ref slot for exclusive writing.
+  fn claim_ref_slot(
+    &self,
+    sparse: &SparseObject,
+    name_hash: u64,
+    owner_partition: usize,
+  ) -> Option<(usize, u64)> {
+    let hdr = self.runs.ref_headers;
+    let target_owner = u64::try_from(owner_partition).ok()?;
+    if let Some(claimed) =
+      claim_empty_or_retired(sparse, hdr.state, hdr.readers, self.layout.ref_slots)
+    {
+      return Some(claimed);
+    }
+    let mut victim: Option<(usize, u64, u64)> = None;
+    for slot in 0..self.layout.ref_slots {
+      match self.classify_ref_slot(sparse, slot, name_hash, target_owner) {
+        SlotCandidate::Skip => {}
+        SlotCandidate::Prefer(s0) => {
+          if let Some(claimed) = retire_and_claim(sparse, hdr.state, hdr.readers, slot, s0) {
+            return Some(claimed);
+          }
+        }
+        SlotCandidate::Live { state: s0, lru } => {
+          if victim.is_none_or(|(_, _, best_lru)| lru < best_lru) {
+            victim = Some((slot, s0, lru));
+          }
+        }
+      }
+    }
+    let (slot, s0, _) = victim?;
+    retire_and_claim(sparse, hdr.state, hdr.readers, slot, s0)
+  }
+
+  /// Classifies ref slot `slot` as skip, preferred replacement (stale/same repo), or live LRU victim.
+  fn classify_ref_slot(
+    &self,
+    sparse: &SparseObject,
+    slot: usize,
+    name_hash: u64,
+    target_owner: u64,
+  ) -> SlotCandidate {
+    let hdr = self.runs.ref_headers;
+    let Some(s0) = load_word(sparse, hdr.state, slot, Ordering::Acquire) else {
+      return SlotCandidate::Skip;
+    };
+    if slot_tag(s0) != SLOT_READY
+      || load_word(sparse, hdr.readers, slot, Ordering::Acquire) != Some(0)
+    {
+      return SlotCandidate::Skip;
+    }
+    let Some(slot_owner) = load_word(sparse, hdr.owner_partition, slot, Ordering::Relaxed) else {
+      return SlotCandidate::Skip;
+    };
+    let Some(slot_gen) = load_word(sparse, hdr.owner_part_gen, slot, Ordering::Relaxed) else {
+      return SlotCandidate::Skip;
+    };
+    let Some(slot_hash) = load_word(sparse, hdr.name_hash, slot, Ordering::Relaxed) else {
+      return SlotCandidate::Skip;
+    };
+    let stale = usize::try_from(slot_owner)
+      .ok()
+      .is_none_or(|p| self.partition_gen_inner(sparse, p) != slot_gen);
+    if stale || (slot_owner == target_owner && slot_hash == name_hash) {
+      return SlotCandidate::Prefer(s0);
+    }
+    let lru = load_word(sparse, hdr.lru, slot, Ordering::Relaxed).unwrap_or(0);
+    SlotCandidate::Live { state: s0, lru }
+  }
+
+  /// Opens a pinned read handle to a matching fresh pack wire image in the shared [`SparseObject`].
+  fn try_open_pack_inner(
+    &self,
+    kept: Kept<EdgeCache>,
+    key: &PackCacheKey,
+    owner_partition: usize,
+    owner_part_gen: u64,
+  ) -> Option<PackReadGuard> {
+    if owner_part_gen == 0 || owner_part_gen != self.partition_gen(owner_partition) {
+      return None;
+    }
+    let sparse = self.sparse.try_borrow().ok()?;
+    let key_len = key.encoded.len();
+    for slot in 0..self.layout.pack_slots {
+      let Some((wire_offset, wire_len)) =
+        self.pin_matching_pack_slot(&sparse, slot, key, owner_partition, owner_part_gen, key_len)
+      else {
+        continue;
+      };
+      return Some(PackReadGuard {
+        cache: kept,
+        slot,
+        wire_offset,
+        wire_len,
+      });
+    }
+    None
+  }
+
+  /// Pins pack slot `slot` if it is `READY`, matches `key` (128-bit hash + exact key bytes), and
+  /// matches `(owner_partition, owner_part_gen)`.
+  fn pin_matching_pack_slot(
+    &self,
+    sparse: &SparseObject,
+    slot: usize,
+    key: &PackCacheKey,
+    owner_partition: usize,
+    owner_part_gen: u64,
+    key_len: usize,
+  ) -> Option<(usize, usize)> {
+    let hdr = self.runs.pack_headers;
+    let s0 = sparse
+      .run_u64(hdr.state, slot)
+      .ok()?
+      .load(Ordering::Acquire);
+    if slot_tag(s0) != SLOT_READY {
+      return None;
+    }
+    if !pack_header_matches(
+      sparse,
+      hdr,
+      slot,
+      key,
+      owner_partition,
+      owner_part_gen,
+      key_len,
+    ) {
+      return None;
+    }
+    if !pin_slot_verified(sparse, hdr.state, hdr.readers, slot, s0) {
+      return None;
+    }
+    if !pack_header_matches(
+      sparse,
+      hdr,
+      slot,
+      key,
+      owner_partition,
+      owner_part_gen,
+      key_len,
+    ) || self.partition_gen_inner(sparse, owner_partition) != owner_part_gen
+    {
+      release_reader(sparse, hdr.readers, slot);
+      return None;
+    }
+    let base = self.layout.pack_slot_offset(slot)?;
+    let mut stored_key = vec![0u8; key_len];
+    if sparse.read(base, &mut stored_key).is_err() || stored_key != key.encoded {
+      release_reader(sparse, hdr.readers, slot);
+      return None;
+    }
+    let wire_len = usize::try_from(
+      sparse
+        .run_u64(hdr.wire_len, slot)
+        .ok()?
+        .load(Ordering::Acquire),
+    )
+    .ok()?;
+    let wire_offset = base.checked_add(key_len)?;
+    if key_len.checked_add(wire_len)? > self.layout.pack_slot_bytes {
+      release_reader(sparse, hdr.readers, slot);
+      return None;
+    }
+    Some((wire_offset, wire_len))
+  }
+
+  /// Begins capturing a cacheable pack wire response into a claimed shared pack slot.
+  fn try_begin_pack_inner(
+    &self,
+    kept: Kept<EdgeCache>,
+    key: &PackCacheKey,
+    owner_partition: usize,
+    owner_part_gen: u64,
+  ) -> Option<PackWriteGuard> {
+    if owner_part_gen == 0 || owner_part_gen != self.partition_gen(owner_partition) {
+      return None;
+    }
+    let key_len = key.encoded.len();
+    if key_len >= self.layout.pack_slot_bytes {
+      return None;
+    }
+    let mut sparse = self.sparse.try_borrow_mut().ok()?;
+    let (slot, epoch, evicted) = self.claim_pack_slot(&sparse, key, owner_partition)?;
+    let base = self.layout.pack_slot_offset(slot)?;
+    if sparse.write(base, &key.encoded).is_err() {
+      abort_slot(&sparse, self.runs.pack_headers.state, slot, epoch);
+      return None;
+    }
+    let hdr = self.runs.pack_headers;
+    let lru = self.next_lru(&sparse);
+    let ok = store_pack_header(
+      &sparse,
+      hdr,
+      slot,
+      key,
+      (owner_partition, owner_part_gen, key_len, lru),
+    );
+    if !ok {
+      abort_slot(&sparse, hdr.state, slot, epoch);
+      return None;
+    }
+    if evicted {
+      if let Ok(word) = sparse.run_u64(self.runs.counters.pack_evictions, self.shard_index) {
+        word.fetch_add(1, Ordering::Relaxed);
+      }
+      let _ = crate::state::with_state(|state| state.count(GIT_PACK_CACHE_EVICTIONS, 1));
+    }
+    Some(PackWriteGuard {
+      cache: kept,
+      slot,
+      epoch,
+      owner_partition,
+      owner_part_gen,
+      wire_base: base.checked_add(key_len)?,
+      wire_cap: self.layout.pack_slot_bytes.saturating_sub(key_len),
+      written: 0,
+      aborted: false,
+      finished: false,
+    })
+  }
+
+  /// Claims an empty, stale, or LRU pack slot; returns `(slot, new_epoch, evicted_live_entry)`.
+  fn claim_pack_slot(
+    &self,
+    sparse: &SparseObject,
+    key: &PackCacheKey,
+    owner_partition: usize,
+  ) -> Option<(usize, u64, bool)> {
+    let hdr = self.runs.pack_headers;
+    let target_owner = u64::try_from(owner_partition).ok()?;
+    if let Some((slot, epoch)) =
+      claim_empty_or_retired(sparse, hdr.state, hdr.readers, self.layout.pack_slots)
+    {
+      return Some((slot, epoch, false));
+    }
+    let mut victim: Option<(usize, u64, u64)> = None;
+    for slot in 0..self.layout.pack_slots {
+      match self.classify_pack_slot(sparse, slot, key, target_owner) {
+        SlotCandidate::Skip => {}
+        SlotCandidate::Prefer(s0) => {
+          if let Some((claimed, epoch)) = retire_and_claim(sparse, hdr.state, hdr.readers, slot, s0)
+          {
+            return Some((claimed, epoch, false));
+          }
+        }
+        SlotCandidate::Live { state: s0, lru } => {
+          if victim.is_none_or(|(_, _, best_lru)| lru < best_lru) {
+            victim = Some((slot, s0, lru));
+          }
+        }
+      }
+    }
+    let (slot, s0, _) = victim?;
+    let (claimed, epoch) = retire_and_claim(sparse, hdr.state, hdr.readers, slot, s0)?;
+    Some((claimed, epoch, true))
+  }
+
+  /// Classifies pack slot `slot` as skip, preferred replacement (stale/same key), or live LRU victim.
+  fn classify_pack_slot(
+    &self,
+    sparse: &SparseObject,
+    slot: usize,
+    key: &PackCacheKey,
+    target_owner: u64,
+  ) -> SlotCandidate {
+    let hdr = self.runs.pack_headers;
+    let Some(s0) = load_word(sparse, hdr.state, slot, Ordering::Acquire) else {
+      return SlotCandidate::Skip;
+    };
+    if slot_tag(s0) != SLOT_READY
+      || load_word(sparse, hdr.readers, slot, Ordering::Acquire) != Some(0)
+    {
+      return SlotCandidate::Skip;
+    }
+    let Some(slot_owner) = load_word(sparse, hdr.owner_partition, slot, Ordering::Relaxed) else {
+      return SlotCandidate::Skip;
+    };
+    let Some(slot_gen) = load_word(sparse, hdr.owner_part_gen, slot, Ordering::Relaxed) else {
+      return SlotCandidate::Skip;
+    };
+    let stale = usize::try_from(slot_owner)
+      .ok()
+      .is_none_or(|p| self.partition_gen_inner(sparse, p) != slot_gen);
+    let same_key = slot_owner == target_owner
+      && load_word(sparse, hdr.key_hash_lo, slot, Ordering::Relaxed) == Some(key.hash_lo)
+      && load_word(sparse, hdr.key_hash_hi, slot, Ordering::Relaxed) == Some(key.hash_hi);
+    if stale || same_key {
+      return SlotCandidate::Prefer(s0);
+    }
+    let lru = load_word(sparse, hdr.lru, slot, Ordering::Relaxed).unwrap_or(0);
+    SlotCandidate::Live { state: s0, lru }
+  }
+
+  /// Internal helper reading `partition_gen[partition]` from an already-borrowed `sparse`.
+  fn partition_gen_inner(&self, sparse: &SparseObject, partition: usize) -> u64 {
+    if partition >= self.layout.shards {
+      return 0;
+    }
+    sparse
+      .run_u64(self.runs.part_gens, partition)
+      .map_or(0, |word| word.load(Ordering::Acquire))
+  }
+
+  /// Copies `len` bytes from `offset` in the shared pack pool into `out`.
+  fn read_pack_bytes(&self, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+    let Ok(sparse) = self.sparse.try_borrow() else {
+      return false;
+    };
+    let start = out.len();
+    if out.try_reserve(len).is_err() {
+      return false;
+    }
+    out.resize(start.saturating_add(len), 0);
+    let Some(dst) = out.get_mut(start..) else {
+      out.truncate(start);
+      return false;
+    };
+    if sparse.read(offset, dst).is_err() {
+      out.truncate(start);
+      return false;
+    }
+    true
+  }
+
+  /// Writes `bytes` into the shared pack pool at `offset`.
+  fn write_pack_bytes(&self, offset: usize, bytes: &[u8]) -> bool {
+    let Ok(mut sparse) = self.sparse.try_borrow_mut() else {
+      return false;
+    };
+    sparse.write(offset, bytes).is_ok()
+  }
+
+  /// Releases a reader pin on pack slot `slot`.
+  fn release_pack_reader(&self, slot: usize) {
+    if let Ok(sparse) = self.sparse.try_borrow() {
+      release_reader(&sparse, self.runs.pack_headers.readers, slot);
+    }
+  }
+
+  /// Publishes a completed pack capture if `owner_part_gen` is still current.
+  fn finish_pack_write(
+    &self,
+    slot: usize,
+    epoch: u64,
+    owner_partition: usize,
+    owner_part_gen: u64,
+    wire_len: usize,
+  ) -> bool {
+    let Ok(sparse) = self.sparse.try_borrow() else {
+      return false;
+    };
+    let hdr = self.runs.pack_headers;
+    if self.partition_gen_inner(&sparse, owner_partition) != owner_part_gen {
+      abort_slot(&sparse, hdr.state, slot, epoch);
+      return false;
+    }
+    let Some(len_u64) = u64::try_from(wire_len).ok() else {
+      abort_slot(&sparse, hdr.state, slot, epoch);
+      return false;
+    };
+    if let Ok(word) = sparse.run_u64(hdr.wire_len, slot) {
+      word.store(len_u64, Ordering::Release);
+    } else {
+      abort_slot(&sparse, hdr.state, slot, epoch);
+      return false;
+    }
+    publish_slot(&sparse, hdr.state, slot, epoch);
+    true
+  }
+
+  /// Aborts an unfinished pack write, returning `slot` to `EMPTY`.
+  fn abort_pack_write(&self, slot: usize, epoch: u64) {
+    if let Ok(sparse) = self.sparse.try_borrow() {
+      abort_slot(&sparse, self.runs.pack_headers.state, slot, epoch);
+    }
+  }
+}
+
+/// Pinned lock-free read guard over one immutable cached pack wire image in [`EdgeCache`].
+/// Automatically unpins the slot on drop (cancellation safety by construction).
+pub(crate) struct PackReadGuard {
+  cache: Kept<EdgeCache>,
+  slot: usize,
+  wire_offset: usize,
+  wire_len: usize,
+}
+
+impl PackReadGuard {
+  /// Total framed wire bytes in this cached pack response.
+  pub(crate) fn len(&self) -> usize {
+    self.wire_len
+  }
+
+  /// Copies up to `max_bytes` starting at `cursor` into `out`, returning the number of bytes copied.
+  pub(crate) fn copy_chunk(
+    &self,
+    cursor: usize,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+  ) -> Option<usize> {
+    if cursor >= self.wire_len {
+      return Some(0);
+    }
+    let take = self.wire_len.saturating_sub(cursor).min(max_bytes);
+    let offset = self.wire_offset.checked_add(cursor)?;
+    let ok = self
+      .cache
+      .with(|cache| cache.read_pack_bytes(offset, take, out))?;
+    ok.then_some(take)
+  }
+}
+
+impl Drop for PackReadGuard {
+  fn drop(&mut self) {
+    let slot = self.slot;
+    let _ = self.cache.with(|cache| cache.release_pack_reader(slot));
+  }
+}
+
+/// Exclusive lock-free write guard teeing a live upload-pack response into one shared cache slot.
+/// Automatically aborts (`WRITING -> EMPTY`) on drop if dropped before [`Self::finish`].
+pub(crate) struct PackWriteGuard {
+  cache: Kept<EdgeCache>,
+  slot: usize,
+  epoch: u64,
+  owner_partition: usize,
+  owner_part_gen: u64,
+  wire_base: usize,
+  wire_cap: usize,
+  written: usize,
+  aborted: bool,
+  finished: bool,
+}
+
+impl PackWriteGuard {
+  /// Appends a framed wire chunk to the capture slot; aborts cleanly and releases the slot if the
+  /// pack exceeds the slot's derived capacity.
+  pub(crate) fn append(&mut self, bytes: &[u8]) {
+    if self.aborted || self.finished || bytes.is_empty() {
+      return;
+    }
+    let Some(next_len) = self.written.checked_add(bytes.len()) else {
+      self.abort();
+      return;
+    };
+    if next_len > self.wire_cap {
+      self.abort();
+      return;
+    }
+    let Some(offset) = self.wire_base.checked_add(self.written) else {
+      self.abort();
+      return;
+    };
+    let ok = self
+      .cache
+      .with(|cache| cache.write_pack_bytes(offset, bytes))
+      .unwrap_or(false);
+    if ok {
+      self.written = next_len;
+    } else {
+      self.abort();
+    }
+  }
+
+  /// Aborts the capture immediately, returning the slot to `EMPTY`.
+  pub(crate) fn abort(&mut self) {
+    if !self.aborted && !self.finished {
+      self.aborted = true;
+      let (slot, epoch) = (self.slot, self.epoch);
+      let _ = self.cache.with(|cache| cache.abort_pack_write(slot, epoch));
+    }
+  }
+
+  /// Publishes the captured wire image if it remained within budget and the repository's partition
+  /// generation did not advance during capture.
+  pub(crate) fn finish(mut self) -> bool {
+    if self.aborted || self.finished || self.written == 0 {
+      self.abort();
+      return false;
+    }
+    self.finished = true;
+    let (slot, epoch, owner_p, owner_gen, wire_len) = (
+      self.slot,
+      self.epoch,
+      self.owner_partition,
+      self.owner_part_gen,
+      self.written,
+    );
+    self
+      .cache
+      .with(|cache| cache.finish_pack_write(slot, epoch, owner_p, owner_gen, wire_len))
+      .unwrap_or(false)
+  }
+}
+
+impl Drop for PackWriteGuard {
+  fn drop(&mut self) {
+    self.abort();
+  }
+}
+
+/// One shard-local L1 cached [`RefSnapshot`] with pre-rendered unrestricted `ls-refs` wire answers.
+struct L1RefEntry {
+  edge_id: u64,
+  owner_partition: usize,
+  owner_part_gen: u64,
+  snapshot: RefSnapshot,
+  rendered_ls_refs: BTreeMap<LsRefsQuery, Vec<u8>>,
+  last_use: u64,
+}
+
+/// Bounded shard-local L1 cache of deserialized [`RefSnapshot`]s (zero atomic writes on hits).
+#[derive(Default)]
+struct L1RefTable {
+  clock: u64,
+  entries: BTreeMap<String, L1RefEntry>,
+}
+
+/// One shard-local L1 cached positive HTTP credential lookup (never stores raw tokens, only the
+/// 32-byte SHA-256 `token_id`, validated by partition generation and live wall clock).
+pub(crate) struct CachedCredential {
+  /// Proven principal.
+  pub(crate) principal: Principal,
+  /// Optional credential expiry in Unix wall-clock nanoseconds.
+  pub(crate) expires_ns: Option<u64>,
+}
+
+/// Internal L1 credential entry tagged with the credential and optional consumer partition epochs.
+struct L1CredEntry {
+  edge_id: u64,
+  cred_partition: usize,
+  cred_part_gen: u64,
+  consumer_partition: Option<(usize, u64)>,
+  principal: Principal,
+  expires_ns: Option<u64>,
+  last_use: u64,
+}
+
+/// Bounded shard-local L1 cache of proven HTTP token records.
+#[derive(Default)]
+struct L1CredTable {
+  clock: u64,
+  entries: BTreeMap<[u8; 32], L1CredEntry>,
+}
+
+thread_local! {
+  /// This shard's kept handle to the active HTTP edge's shared [`EdgeCache`].
+  static CACHE_HERE: Cell<Option<Kept<EdgeCache>>> = const { Cell::new(None) };
+  /// This shard's L1 deserialized ref-snapshot cache (zero shared atomic RMWs on hits).
+  static L1_REFS: RefCell<L1RefTable> = RefCell::new(L1RefTable::default());
+  /// This shard's L1 positive credential cache (validated against partition generations + expiry).
+  static L1_CREDS: RefCell<L1CredTable> = RefCell::new(L1CredTable::default());
+  /// Last observed `(edge_id, db.next_seq, yielded_repositories.len)` on this shard thread.
+  static SHARD_OBSERVED: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// Keeps `cache` on this shard for its life and resets any prior shard-local L1 tables.
+pub(crate) fn keep_cache_here(cache: EdgeCache) -> Result<Kept<EdgeCache>, RtError> {
+  let edge_id = cache.edge_id;
+  let kept = slates_rt::registry::with_current(|context| context.keep(cache))
+    .ok_or(RtError::NotOnShardThread)??;
+  CACHE_HERE.with(|cell| cell.set(Some(kept)));
+  L1_REFS.with(|table| {
+    if let Ok(mut guard) = table.try_borrow_mut() {
+      guard.entries.clear();
+      guard.clock = 0;
+    }
+  });
+  L1_CREDS.with(|table| {
+    if let Ok(mut guard) = table.try_borrow_mut() {
+      guard.entries.clear();
+      guard.clock = 0;
+    }
+  });
+  let (seq, yielded) = current_shard_fingerprint().unwrap_or((0, 0));
+  SHARD_OBSERVED.with(|cell| cell.set((edge_id, seq, yielded)));
+  Ok(kept)
+}
+
+/// Registers a zero-timer runtime poller on this shard that observes `(db.next_seq,
+/// yielded_repositories.len)` on every active shard step and bumps this partition's shared
+/// generation word immediately whenever any DB mutation or takeover yield lands.
+pub(crate) fn spawn_generation_poller(partition_index: usize) {
+  let spawned = slates_rt::futures::spawn(async move {
+    if let Some(task) = slates_rt::futures::current_task() {
+      let _ = slates_rt::registry::with_current(|ctx| {
+        ctx.register_poller(
+          task,
+          Box::new(move || {
+            sync_this_shard_generation(partition_index);
+            false
+          }),
+        )
+      });
+    }
+    slates_rt::futures::idle().await;
+  });
+  if let Ok(task) = spawned {
+    let _ = slates_rt::futures::detach(task);
+  }
+}
+
+/// Checks whether this shard's DB sequence or yielded-repository count advanced since the last
+/// check; bumps `partition_gen[partition_index]` (`Release`) only when mutated.
+pub(crate) fn sync_this_shard_generation(partition_index: usize) {
+  let Some(kept) = cache_here() else {
+    return;
+  };
+  let Some((seq, yielded)) = current_shard_fingerprint() else {
+    return;
+  };
+  let Some(edge_id) = kept.with(|cache| cache.edge_id) else {
+    return;
+  };
+  let changed = SHARD_OBSERVED.with(|cell| {
+    let prev = cell.get();
+    if prev == (edge_id, seq, yielded) {
+      return false;
+    }
+    cell.set((edge_id, seq, yielded));
+    prev.0 == edge_id
+  });
+  if changed {
+    let _ = kept.with(|cache| cache.bump_partition_gen(partition_index));
+  }
+}
+
+/// Synchronously invalidates the current owner shard's partition generation (called on HTTP
+/// `git-receive-pack` commits before flushing the push reply so readers see zero stale window).
+pub(crate) fn invalidate_this_partition() {
+  let Some(kept) = cache_here() else {
+    return;
+  };
+  let Some((edge_id, partition_index)) = kept.with(|cache| (cache.edge_id, cache.shard_index))
+  else {
+    return;
+  };
+  if let Some((seq, yielded)) = current_shard_fingerprint() {
+    SHARD_OBSERVED.with(|cell| cell.set((edge_id, seq, yielded)));
+  }
+  let _ = kept.with(|cache| cache.bump_partition_gen(partition_index));
+}
+
+/// Returns this shard's kept [`EdgeCache`] handle, if an HTTP edge initialized one here.
+pub(crate) fn cache_here() -> Option<Kept<EdgeCache>> {
+  CACHE_HERE.with(Cell::get)
+}
+
+/// Returns the current generation of `partition` on the active edge, or `0` when no edge cache is
+/// active.
+pub(crate) fn partition_gen(partition: usize) -> u64 {
+  cache_here()
+    .and_then(|kept| kept.with(|cache| cache.partition_gen(partition)))
+    .unwrap_or(0)
+}
+
+/// Returns summed non-vacuity counters across all shards of the active HTTP edge.
+#[cfg(test)]
+pub(crate) fn counters_here() -> CacheCounters {
+  cache_here()
+    .and_then(|kept| kept.with(EdgeCache::counters))
+    .unwrap_or_default()
+}
+
+/// Returns total protocol v2 `ls-refs` cache hits across all shards of the active HTTP edge.
+#[cfg(test)]
+pub(crate) fn git_ls_refs_cache_hits() -> u64 {
+  counters_here().git_ls_refs_cache_hits
+}
+
+/// Returns total pre-framed pack wire-image cache hits across all shards of the active HTTP edge.
+#[cfg(test)]
+pub(crate) fn git_pack_cache_hits() -> u64 {
+  counters_here().git_pack_cache_hits
+}
+
+/// Returns total cacheable fresh fetch pack cache misses across all shards of the active HTTP edge.
+#[cfg(test)]
+pub(crate) fn git_pack_cache_misses() -> u64 {
+  counters_here().git_pack_cache_misses
+}
+
+/// Records one `ls-refs` cache hit on this shard's padded atomic counter and `ShardState`.
+pub(crate) fn record_ls_refs_hit() {
+  if let Some(kept) = cache_here() {
+    let _ = kept.with(|cache| cache.count_local(cache.runs.counters.ls_refs_hits));
+  }
+  let _ = crate::state::with_state(|state| state.count(GIT_LS_REFS_CACHE_HITS, 1));
+}
+
+/// Records one `info/refs` cache hit on this shard's padded atomic counter and `ShardState`.
+pub(crate) fn record_info_refs_hit() {
+  if let Some(kept) = cache_here() {
+    let _ = kept.with(|cache| cache.count_local(cache.runs.counters.info_refs_hits));
+  }
+  let _ = crate::state::with_state(|state| state.count(GIT_INFO_REFS_CACHE_HITS, 1));
+}
+
+/// Records one pack cache hit on this shard's padded atomic counter and `ShardState`.
+pub(crate) fn record_pack_hit() {
+  if let Some(kept) = cache_here() {
+    let _ = kept.with(|cache| cache.count_local(cache.runs.counters.pack_hits));
+  }
+  let _ = crate::state::with_state(|state| state.count(GIT_PACK_CACHE_HITS, 1));
+}
+
+/// Records one cacheable pack cache miss on this shard's padded atomic counter and `ShardState`.
+pub(crate) fn record_pack_miss() {
+  if let Some(kept) = cache_here() {
+    let _ = kept.with(|cache| cache.count_local(cache.runs.counters.pack_misses));
+  }
+  let _ = crate::state::with_state(|state| state.count(GIT_PACK_CACHE_MISSES, 1));
+}
+
+/// Publishes `snapshot` from the owner shard into both the shared [`EdgeCache`] and this shard's
+/// L1 table.
+pub(crate) fn publish_ref_snapshot(
+  owner_partition: usize,
+  owner_part_gen: u64,
+  snapshot: RefSnapshot,
+) {
+  let Some(kept) = cache_here() else {
+    return;
+  };
+  let Some(edge_id) = kept.with(|cache| {
+    let _ = cache.publish_ref_snapshot(owner_partition, owner_part_gen, &snapshot);
+    cache.edge_id
+  }) else {
+    return;
+  };
+  insert_l1_ref(edge_id, owner_partition, owner_part_gen, snapshot);
+}
+
+/// Whether a generation-validated [`RefSnapshot`] for `repo_name` is available for read-anywhere
+/// serving on this shard.
+pub(crate) fn has_fresh_ref_snapshot(repo_name: &str) -> bool {
+  let Some(kept) = cache_here() else {
+    return false;
+  };
+  let Some(edge_id) = kept.with(|cache| cache.edge_id) else {
+    return false;
+  };
+  if l1_ref_is_fresh(kept, edge_id, repo_name) {
+    return true;
+  }
+  kept
+    .with(|cache| cache.has_ref_snapshot_in_shared(repo_name))
+    .unwrap_or(false)
+}
+
+/// Returns the cached [`RepositoryRecord`] for `repo_name` if a fresh snapshot exists.
+pub(crate) fn cached_record(repo_name: &str) -> Option<RepositoryRecord> {
+  with_fresh_ref_snapshot(repo_name, |_, _, entry| entry.snapshot.record.clone())
+}
+
+/// Runs `f` with a fresh L1 [`RefSnapshot`] entry for `repo_name`, loading it from the shared
+/// [`EdgeCache`] into L1 on an L1 miss.
+fn with_fresh_ref_snapshot<R>(
+  repo_name: &str,
+  f: impl FnOnce(usize, u64, &mut L1RefEntry) -> R,
+) -> Option<R> {
+  let kept = cache_here()?;
+  let edge_id = kept.with(|cache| cache.edge_id)?;
+  if !l1_ref_is_fresh(kept, edge_id, repo_name) {
+    let (owner_p, owner_gen, snapshot) = kept
+      .with(|cache| cache.load_ref_snapshot(repo_name))
+      .flatten()?;
+    insert_l1_ref(edge_id, owner_p, owner_gen, snapshot);
+  }
+  L1_REFS.with(|table| {
+    let mut guard = table.try_borrow_mut().ok()?;
+    guard.clock = guard.clock.saturating_add(1);
+    let now = guard.clock;
+    let entry = guard.entries.get_mut(repo_name)?;
+    if entry.edge_id != edge_id
+      || kept.with(|c| c.partition_gen(entry.owner_partition)) != Some(entry.owner_part_gen)
+    {
+      return None;
+    }
+    entry.last_use = now;
+    let (owner_p, owner_gen) = (entry.owner_partition, entry.owner_part_gen);
+    Some(f(owner_p, owner_gen, entry))
+  })
+}
+
+/// Returns a cloned fresh `(owner_partition, owner_part_gen, RefSnapshot)` for `repo_name`.
+pub(crate) fn fresh_ref_snapshot(repo_name: &str) -> Option<(usize, u64, RefSnapshot)> {
+  with_fresh_ref_snapshot(repo_name, |owner_p, owner_gen, entry| {
+    (owner_p, owner_gen, entry.snapshot.clone())
+  })
+}
+
+/// Renders or reuses a shard-local pre-rendered protocol v2 `ls-refs` wire response for `repo_name`
+/// and `principal` against `query` within `room`.
+pub(crate) fn serve_cached_ls_refs(
+  repo_name: &str,
+  principal: &Principal,
+  query: &LsRefsQuery,
+  room: u64,
+) -> Option<Vec<u8>> {
+  with_fresh_ref_snapshot(repo_name, |_, _, entry| {
+    let unrestricted = visible_refs_digest(&entry.snapshot, principal) == Some(ALL_REFS_VISIBLE);
+    if unrestricted && let Some(cached) = entry.rendered_ls_refs.get(query) {
+      return Some(cached.clone());
+    }
+    let rendered = render_v2_ls_refs(&entry.snapshot, principal, query, room)?;
+    if unrestricted {
+      if entry.rendered_ls_refs.len() >= L1_RENDERED_QUERIES_CAP {
+        entry.rendered_ls_refs.clear();
+      }
+      entry
+        .rendered_ls_refs
+        .insert(query.clone(), rendered.clone());
+    }
+    Some(rendered)
+  })
+  .flatten()
+}
+
+/// Looks up a pinned [`PackReadGuard`] for `key` at `(owner_partition, owner_part_gen)`.
+pub(crate) fn try_open_pack(
+  key: &PackCacheKey,
+  owner_partition: usize,
+  owner_part_gen: u64,
+) -> Option<PackReadGuard> {
+  let kept = cache_here()?;
+  kept
+    .with(|cache| cache.try_open_pack_inner(kept, key, owner_partition, owner_part_gen))
+    .flatten()
+}
+
+/// Claims a [`PackWriteGuard`] to capture a cacheable pack response for `key`.
+pub(crate) fn try_begin_pack(
+  key: &PackCacheKey,
+  owner_partition: usize,
+  owner_part_gen: u64,
+) -> Option<PackWriteGuard> {
+  let kept = cache_here()?;
+  kept
+    .with(|cache| cache.try_begin_pack_inner(kept, key, owner_partition, owner_part_gen))
+    .flatten()
+}
+
+/// Looks up `token_id` in this shard's L1 credential cache, verifying live partition generations
+/// for both the credential record and any owning consumer plus live wall-clock expiry.
+pub(crate) fn lookup_cached_credential(
+  token_id: &[u8; 32],
+  now_ns: u64,
+) -> Option<CachedCredential> {
+  let kept = cache_here()?;
+  let edge_id = kept.with(|cache| cache.edge_id)?;
+  L1_CREDS.with(|table| {
+    let mut guard = table.try_borrow_mut().ok()?;
+    guard.clock = guard.clock.saturating_add(1);
+    let tick = guard.clock;
+    let entry = guard.entries.get_mut(token_id)?;
+    let cred_live = entry.edge_id == edge_id
+      && entry.cred_part_gen > 0
+      && kept.with(|c| c.partition_gen(entry.cred_partition)) == Some(entry.cred_part_gen);
+    let consumer_live = entry.consumer_partition.is_none_or(|(p, part_gen)| {
+      part_gen > 0 && kept.with(|c| c.partition_gen(p)) == Some(part_gen)
+    });
+    let not_expired = entry.expires_ns.is_none_or(|exp| now_ns < exp);
+    if !cred_live || !consumer_live || !not_expired {
+      guard.entries.remove(token_id);
+      return None;
+    }
+    entry.last_use = tick;
+    Some(CachedCredential {
+      principal: entry.principal.clone(),
+      expires_ns: entry.expires_ns,
+    })
+  })
+}
+
+/// Inserts a proven live HTTP token into this shard's bounded L1 credential cache.
+pub(crate) fn store_cached_credential(
+  token_id: [u8; 32],
+  (cred_partition, cred_part_gen): (usize, u64),
+  consumer_partition: Option<(usize, u64)>,
+  principal: Principal,
+  expires_ns: Option<u64>,
+) {
+  let Some(kept) = cache_here() else {
+    return;
+  };
+  let Some((edge_id, cap)) = kept.with(|cache| (cache.edge_id, cache.cred_cap)) else {
+    return;
+  };
+  if cred_part_gen == 0 {
+    return;
+  }
+  L1_CREDS.with(|table| {
+    let Ok(mut guard) = table.try_borrow_mut() else {
+      return;
+    };
+    if guard.entries.len() >= cap && !guard.entries.contains_key(&token_id) {
+      evict_oldest_cred(&mut guard);
+    }
+    guard.clock = guard.clock.saturating_add(1);
+    let tick = guard.clock;
+    guard.entries.insert(
+      token_id,
+      L1CredEntry {
+        edge_id,
+        cred_partition,
+        cred_part_gen,
+        consumer_partition,
+        principal,
+        expires_ns,
+        last_use: tick,
+      },
+    );
+  });
+}
+
+/// Checks whether `repo_name` is already fresh in this shard's L1 table.
+fn l1_ref_is_fresh(kept: Kept<EdgeCache>, edge_id: u64, repo_name: &str) -> bool {
+  L1_REFS.with(|table| {
+    let Ok(guard) = table.try_borrow() else {
+      return false;
+    };
+    let Some(entry) = guard.entries.get(repo_name) else {
+      return false;
+    };
+    entry.edge_id == edge_id
+      && entry.owner_part_gen > 0
+      && kept.with(|c| c.partition_gen(entry.owner_partition)) == Some(entry.owner_part_gen)
+  })
+}
+
+/// Inserts `snapshot` into this shard's bounded L1 ref table, evicting the oldest entry at capacity.
+fn insert_l1_ref(edge_id: u64, owner_partition: usize, owner_part_gen: u64, snapshot: RefSnapshot) {
+  L1_REFS.with(|table| {
+    let Ok(mut guard) = table.try_borrow_mut() else {
+      return;
+    };
+    if guard.entries.len() >= REF_CACHE_SLOTS
+      && !guard.entries.contains_key(&snapshot.record.name)
+      && let Some(oldest) = guard
+        .entries
+        .iter()
+        .min_by_key(|(_, entry)| entry.last_use)
+        .map(|(name, _)| name.clone())
+    {
+      guard.entries.remove(&oldest);
+    }
+    guard.clock = guard.clock.saturating_add(1);
+    let tick = guard.clock;
+    let name = snapshot.record.name.clone();
+    guard.entries.insert(
+      name,
+      L1RefEntry {
+        edge_id,
+        owner_partition,
+        owner_part_gen,
+        snapshot,
+        rendered_ls_refs: BTreeMap::new(),
+        last_use: tick,
+      },
+    );
+  });
+}
+
+/// Evicts the least-recently-used entry from `table`.
+fn evict_oldest_cred(table: &mut L1CredTable) {
+  if let Some(oldest) = table
+    .entries
+    .iter()
+    .min_by_key(|(_, entry)| entry.last_use)
+    .map(|(id, _)| *id)
+  {
+    table.entries.remove(&oldest);
+  }
+}
+
+/// Reads `(db.next_seq, yielded_repositories.len)` from the current shard's state.
+fn current_shard_fingerprint() -> Option<(u64, u64)> {
+  crate::state::with_state(|state| {
+    let seq = state.db.next_seq();
+    let yielded = u64::try_from(state.yielded_repositories.len()).unwrap_or(u64::MAX);
+    (seq, yielded)
+  })
+}
+
+/// Initializes partition generation words to [`INITIAL_PARTITION_GEN`] on freshly created objects.
+fn init_header_words(sparse: &SparseObject, layout: &CacheLayout) -> Option<()> {
+  let part_gens = sparse.resolve(&layout.part_gens_run).ok()?;
+  for idx in 0..layout.shards {
+    sparse
+      .run_u64(part_gens, idx)
+      .ok()?
+      .store(INITIAL_PARTITION_GEN, Ordering::Release);
+  }
+  Some(())
+}
+
+/// Declares `N` consecutive 64-bit fields at 8-byte offsets within `count` `CACHE_LINE_BYTES`-strided
+/// header records starting at `base`.
+fn strided_fields<const N: usize>(base: usize, count: usize) -> [WordRun; N] {
+  core::array::from_fn(|field| {
+    WordRun::strided(
+      base.saturating_add(field.saturating_mul(WORD_BYTES)),
+      CACHE_LINE_BYTES,
+      count,
+      Width::U64,
+    )
+  })
+}
+
+/// Short per-process unique shared-memory name well under macOS's 31-character `shm_open` limit.
+fn unique_shm_name(edge_id: u64) -> String {
+  /// Format: low 16 bits of PID and 24 bits of edge id keep name <= 17 ASCII bytes.
+  const PID_MASK: u32 = 0xFFFF;
+  /// Format: low 24 bits of monotonic edge counter.
+  const EDGE_MASK: u64 = 0xFF_FFFF;
+  format!(
+    "sgc-{:04x}-{:06x}",
+    std::process::id() & PID_MASK,
+    edge_id & EDGE_MASK
+  )
+}
+
+/// Rounds `value` up to the next multiple of `align` (non-zero).
+fn align_up(value: usize, align: usize) -> Option<usize> {
+  value.checked_next_multiple_of(align.max(1))
+}
+
+/// Extracts the 2-bit state tag from packed word `word`.
+const fn slot_tag(word: u64) -> u64 {
+  word & SLOT_TAG_MASK
+}
+
+/// Extracts the 62-bit epoch from packed word `word`.
+const fn slot_epoch(word: u64) -> u64 {
+  word >> SLOT_EPOCH_SHIFT
+}
+
+/// Packs `(epoch, tag)` into a state word.
+const fn pack_state(epoch: u64, tag: u64) -> u64 {
+  (epoch << SLOT_EPOCH_SHIFT) | (tag & SLOT_TAG_MASK)
+}
+
+/// Classification of an existing slot during claim/eviction scan.
+enum SlotCandidate {
+  Skip,
+  Prefer(u64),
+  Live { state: u64, lru: u64 },
+}
+
+/// Loads one 64-bit atomic word at `(run, slot)` with `order`.
+fn load_word(sparse: &SparseObject, run: RunId, slot: usize, order: Ordering) -> Option<u64> {
+  sparse.run_u64(run, slot).ok().map(|w| w.load(order))
+}
+
+/// Atomically pins `slot` (`readers += 1`, `SeqCst`) and re-verifies `state == expected_state`.
+fn pin_slot_verified(
+  sparse: &SparseObject,
+  state_run: RunId,
+  readers_run: RunId,
+  slot: usize,
+  expected_state: u64,
+) -> bool {
+  let (Ok(state_w), Ok(readers_w)) = (
+    sparse.run_u64(state_run, slot),
+    sparse.run_u64(readers_run, slot),
+  ) else {
+    return false;
+  };
+  readers_w.fetch_add(1, Ordering::SeqCst);
+  if state_w.load(Ordering::SeqCst) == expected_state {
+    return true;
+  }
+  readers_w.fetch_sub(1, Ordering::Release);
+  false
+}
+
+/// Decrements `readers` for `slot` (`Release`).
+fn release_reader(sparse: &SparseObject, readers_run: RunId, slot: usize) {
+  if let Ok(readers_w) = sparse.run_u64(readers_run, slot) {
+    readers_w.fetch_sub(1, Ordering::Release);
+  }
+}
+
+/// Transitions a `WRITING` slot at `epoch` to `READY` (`Release`).
+fn publish_slot(sparse: &SparseObject, state_run: RunId, slot: usize, epoch: u64) {
+  if let Ok(state_w) = sparse.run_u64(state_run, slot) {
+    state_w.store(pack_state(epoch, SLOT_READY), Ordering::Release);
+  }
+}
+
+/// Transitions a `WRITING` slot at `epoch` back to `EMPTY` (`Release`).
+fn abort_slot(sparse: &SparseObject, state_run: RunId, slot: usize, epoch: u64) {
+  if let Ok(state_w) = sparse.run_u64(state_run, slot) {
+    state_w.store(pack_state(epoch, SLOT_EMPTY), Ordering::Release);
+  }
+}
+
+/// Scans `0..count` for an `EMPTY` slot or a `RETIRING` slot with `readers == 0` and claims it
+/// exclusively as `WRITING`.
+fn claim_empty_or_retired(
+  sparse: &SparseObject,
+  state_run: RunId,
+  readers_run: RunId,
+  count: usize,
+) -> Option<(usize, u64)> {
+  for slot in 0..count {
+    let (Ok(state_w), Ok(readers_w)) = (
+      sparse.run_u64(state_run, slot),
+      sparse.run_u64(readers_run, slot),
+    ) else {
+      continue;
+    };
+    let s0 = state_w.load(Ordering::Acquire);
+    let tag = slot_tag(s0);
+    if (tag == SLOT_EMPTY || tag == SLOT_RETIRING) && readers_w.load(Ordering::SeqCst) == 0 {
+      let next_epoch = slot_epoch(s0).wrapping_add(1);
+      if state_w
+        .compare_exchange(
+          s0,
+          pack_state(next_epoch, SLOT_WRITING),
+          Ordering::SeqCst,
+          Ordering::Relaxed,
+        )
+        .is_ok()
+      {
+        return Some((slot, next_epoch));
+      }
+    }
+  }
+  None
+}
+
+/// Retires a `READY` slot (`READY -> RETIRING`) and claims it as `WRITING` if `readers == 0`.
+fn retire_and_claim(
+  sparse: &SparseObject,
+  state_run: RunId,
+  readers_run: RunId,
+  slot: usize,
+  s0: u64,
+) -> Option<(usize, u64)> {
+  let (Ok(state_w), Ok(readers_w)) = (
+    sparse.run_u64(state_run, slot),
+    sparse.run_u64(readers_run, slot),
+  ) else {
+    return None;
+  };
+  let retiring = pack_state(slot_epoch(s0), SLOT_RETIRING);
+  if state_w
+    .compare_exchange(s0, retiring, Ordering::SeqCst, Ordering::Relaxed)
+    .is_err()
+  {
+    return None;
+  }
+  if readers_w.load(Ordering::SeqCst) != 0 {
+    return None;
+  }
+  let next_epoch = slot_epoch(s0).wrapping_add(1);
+  state_w
+    .compare_exchange(
+      retiring,
+      pack_state(next_epoch, SLOT_WRITING),
+      Ordering::SeqCst,
+      Ordering::Relaxed,
+    )
+    .ok()
+    .map(|_| (slot, next_epoch))
+}
+
+/// Writes a ref snapshot's bytes and header fields into claimed `slot`.
+fn write_ref_slot(
+  sparse: &mut SparseObject,
+  layout: &CacheLayout,
+  runs: &ResolvedRuns,
+  (slot, _epoch): (usize, u64),
+  (name_hash, owner_partition, owner_part_gen): (u64, usize, u64),
+  payload: &[u8],
+) -> bool {
+  let Some(offset) = layout.ref_slot_offset(slot) else {
+    return false;
+  };
+  if sparse.write(offset, payload).is_err() {
+    return false;
+  }
+  let Some(owner_u64) = u64::try_from(owner_partition).ok() else {
+    return false;
+  };
+  let Some(len_u64) = u64::try_from(payload.len()).ok() else {
+    return false;
+  };
+  let lru = sparse
+    .run_u64(runs.lru_clock, 0)
+    .map_or(1, |w| w.fetch_add(1, Ordering::Relaxed).saturating_add(1));
+  let hdr = runs.ref_headers;
+  let pairs = [
+    (hdr.name_hash, name_hash),
+    (hdr.owner_partition, owner_u64),
+    (hdr.owner_part_gen, owner_part_gen),
+    (hdr.payload_len, len_u64),
+    (hdr.lru, lru),
+  ];
+  for (run, value) in pairs {
+    let Ok(word) = sparse.run_u64(run, slot) else {
+      return false;
+    };
+    word.store(value, Ordering::Release);
+  }
+  true
+}
+
+/// Reads `payload_len` bytes from ref snapshot slot `slot`.
+fn read_ref_payload(
+  sparse: &SparseObject,
+  layout: &CacheLayout,
+  slot: usize,
+  payload_len: usize,
+) -> Option<Vec<u8>> {
+  if payload_len > layout.ref_slot_bytes {
+    return None;
+  }
+  let offset = layout.ref_slot_offset(slot)?;
+  let mut buf = vec![0u8; payload_len];
+  sparse.read(offset, &mut buf).ok()?;
+  Some(buf)
+}
+
+/// Checks whether pack slot `slot`'s header fields match `key` and `(owner_partition, owner_part_gen)`.
+fn pack_header_matches(
+  sparse: &SparseObject,
+  hdr: PackHeaderRuns,
+  slot: usize,
+  key: &PackCacheKey,
+  owner_partition: usize,
+  owner_part_gen: u64,
+  key_len: usize,
+) -> bool {
+  let (Some(owner_u64), Some(key_len_u64)) = (
+    u64::try_from(owner_partition).ok(),
+    u64::try_from(key_len).ok(),
+  ) else {
+    return false;
+  };
+  let checks = [
+    (hdr.key_hash_lo, key.hash_lo),
+    (hdr.key_hash_hi, key.hash_hi),
+    (hdr.owner_partition, owner_u64),
+    (hdr.owner_part_gen, owner_part_gen),
+    (hdr.key_len, key_len_u64),
+  ];
+  checks.into_iter().all(|(run, expected)| {
+    sparse
+      .run_u64(run, slot)
+      .is_ok_and(|w| w.load(Ordering::Acquire) == expected)
+  })
+}
+
+/// Stores metadata header fields into claimed pack slot `slot`.
+fn store_pack_header(
+  sparse: &SparseObject,
+  hdr: PackHeaderRuns,
+  slot: usize,
+  key: &PackCacheKey,
+  (owner_partition, owner_part_gen, key_len, lru): (usize, u64, usize, u64),
+) -> bool {
+  let (Some(owner_u64), Some(key_len_u64)) = (
+    u64::try_from(owner_partition).ok(),
+    u64::try_from(key_len).ok(),
+  ) else {
+    return false;
+  };
+  let pairs = [
+    (hdr.key_hash_lo, key.hash_lo),
+    (hdr.key_hash_hi, key.hash_hi),
+    (hdr.owner_partition, owner_u64),
+    (hdr.owner_part_gen, owner_part_gen),
+    (hdr.key_len, key_len_u64),
+    (hdr.wire_len, 0),
+    (hdr.lru, lru),
+  ];
+  for (run, value) in pairs {
+    let Ok(word) = sparse.run_u64(run, slot) else {
+      return false;
+    };
+    word.store(value, Ordering::Release);
+  }
+  true
+}
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod tests;

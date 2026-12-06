@@ -36,17 +36,26 @@ use slates_db::catalog::{CredentialKind, Principal, RepositoryRecord};
 use slates_git::lfs::serve::{Answer as LfsAnswer, Endpoint};
 use slates_http::reply::Status;
 use slates_http_edge::credential::Credential;
-use slates_rt::tcp::{SocketAddrV4, TcpListener};
+use slates_rt::control::Control;
+use slates_rt::shard::Kept;
+use slates_rt::task::SpawnRequest;
+use slates_rt::tcp::{OwnedStream, RoundTrip, SocketAddrV4, TcpListener, TcpStream};
 use slates_rt::{RtError, Runtime, ShardId, futures};
 use slates_vfs::clock::Clock;
 
+use super::git::cache;
 use super::git::{
   Authenticator, GitSite, Halves, LfsService, Located, Proven, ReceiveServices, Repositories,
   ThisShard, Unproven, UploadServices,
 };
 use super::hg::HgSite;
 use super::svn::SvnSite;
-use super::{Bounds, EdgeState, ToolSites, admits_cleartext, keep_here, serve};
+use super::waits::Tracker;
+use super::{
+  Bounds, EdgeRefused, EdgeState, Listening, NO_ROUND_TRIP, NO_SESSION, NOT_DETACHED, RouteStage,
+  SPAWN_REFUSED, Site, ToolSites, admits_cleartext, drive, here, keep_here, seat_arrival, seat_for,
+  serve,
+};
 use crate::config::DaemonConfig;
 use crate::lfs::LfsCall;
 use crate::vcs_store::hg_view::ServedViews;
@@ -58,7 +67,8 @@ const NOT_STARTED: &str = "vcs_http.not_started";
 /// Counter: a shard that could not keep its edge state, so a connection that moves there is lost.
 const NOT_KEPT: &str = "vcs_http.not_kept";
 
-/// Proves a request's token by the credential record (the module doc).
+/// Proves a request's token by the credential record (the module doc), checking the accepting
+/// shard's generation-validated L1 credential cache first so hot Git reads avoid cross-shard hops.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RecordedCredentials;
 
@@ -68,39 +78,91 @@ impl Authenticator for RecordedCredentials {
       Credential::Basic { password, .. } => (password.as_slice(), false),
       Credential::Bearer(token) => (token.as_slice(), true),
     };
-    let record = crate::credentials::find(crate::credentials::token_id(token))
-      .await
-      .map_err(|_| Unproven::Unanswered)?
-      .ok_or(Unproven::Unknown)?;
-    if !matches!(record.kind, CredentialKind::HttpToken { .. }) {
-      return Err(Unproven::NotAToken);
-    }
-    let now_ns = crate::state::with_state(|state| state.clock.wall_ns())
-      .and_then(|ns| u64::try_from(ns).ok())
-      .ok_or(Unproven::Unanswered)?;
-    if !record.live_at(now_ns) {
-      return Err(Unproven::Expired);
-    }
-    if let Principal::Consumer { consumer, .. } = &record.principal
-      && crate::credentials::consumer_revoked(*consumer)
-        .await
-        .map_err(|_| Unproven::Unanswered)?
+    let id = crate::credentials::token_id(token);
+    if let Some(now_ns) = wall_clock_ns()
+      && let Some(cached) = cache::lookup_cached_credential(&id, now_ns)
     {
-      return Err(Unproven::Revoked);
+      return Ok(Proven {
+        principal: cached.principal,
+        bearer_expires_ns: if bearer { cached.expires_ns } else { None },
+      });
     }
-    Ok(Proven {
-      principal: record.principal,
-      bearer_expires_ns: if bearer { record.expires_ns } else { None },
-    })
+    prove_from_record(id, bearer).await
   }
 }
 
-/// Locates and finds repositories on the partitions their names route to (the module doc).
+/// Reads the current shard's wall clock in nanoseconds as `u64`.
+fn wall_clock_ns() -> Option<u64> {
+  crate::state::with_state(|state| state.clock.wall_ns()).and_then(|ns| u64::try_from(ns).ok())
+}
+
+/// Resolves `id` from its authoritative credential partition (and consumer partition when needed),
+/// caching positive live proofs in this shard's generation-validated L1 table.
+async fn prove_from_record(id: [u8; 32], bearer: bool) -> Result<Proven, Unproven> {
+  let cred_partition = crate::state::with_state(|state| {
+    usize::from(crate::credentials::owner_of(&id, state.shards.len()))
+  });
+  let cred_gen = cred_partition.map_or(0, cache::partition_gen);
+  let record = crate::credentials::find(id)
+    .await
+    .map_err(|_| Unproven::Unanswered)?
+    .ok_or(Unproven::Unknown)?;
+  if !matches!(record.kind, CredentialKind::HttpToken { .. }) {
+    return Err(Unproven::NotAToken);
+  }
+  let now_ns = wall_clock_ns().ok_or(Unproven::Unanswered)?;
+  if !record.live_at(now_ns) {
+    return Err(Unproven::Expired);
+  }
+  let consumer_info = check_consumer_live(&record.principal).await?;
+  if let Some(cred_p) = cred_partition
+    && cred_gen > 0
+  {
+    cache::store_cached_credential(
+      id,
+      (cred_p, cred_gen),
+      consumer_info,
+      record.principal.clone(),
+      record.expires_ns,
+    );
+  }
+  Ok(Proven {
+    principal: record.principal,
+    bearer_expires_ns: if bearer { record.expires_ns } else { None },
+  })
+}
+
+/// Verifies that an enrolled consumer principal has not been revoked and captures its partition
+/// generation snapshot prior to querying the consumer partition.
+async fn check_consumer_live(principal: &Principal) -> Result<Option<(usize, u64)>, Unproven> {
+  let Principal::Consumer { consumer, .. } = principal else {
+    return Ok(None);
+  };
+  let partition = usize::from(crate::verbs::owner_of_consumer(*consumer));
+  let part_gen = cache::partition_gen(partition);
+  if crate::credentials::consumer_revoked(*consumer)
+    .await
+    .map_err(|_| Unproven::Unanswered)?
+  {
+    return Err(Unproven::Revoked);
+  }
+  Ok(Some((partition, part_gen)))
+}
+
+/// Locates and finds repositories on the partitions their names route to (the module doc),
+/// serving cached Git repositories read-anywhere on the accepting shard when fresh.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ShardRepositories;
 
 impl Repositories for ShardRepositories {
   fn locate(&self, name: &str) -> Located {
+    if cache::has_fresh_ref_snapshot(name) {
+      return Located::Here;
+    }
+    self.locate_owner(name)
+  }
+
+  fn locate_owner(&self, name: &str) -> Located {
     crate::state::with_state(|state| {
       let partition = crate::verbs::owner_of_name(name, state.shards.len());
       match crate::verbs::shard_of_partition(state, partition) {
@@ -113,15 +175,18 @@ impl Repositories for ShardRepositories {
   }
 
   fn find(&self, name: &str) -> Option<RepositoryRecord> {
-    crate::state::with_state(|state| {
-      state
-        .db
-        .partition()
-        .repositories()
-        .repository_named(name)
-        .cloned()
-    })
-    .flatten()
+    if matches!(self.locate_owner(name), Located::Here) {
+      return crate::state::with_state(|state| {
+        state
+          .db
+          .partition()
+          .repositories()
+          .repository_named(name)
+          .cloned()
+      })
+      .flatten();
+    }
+    cache::cached_record(name)
   }
 
   fn moved_here(&self, repository: &RepositoryRecord) -> bool {
@@ -312,52 +377,361 @@ pub(crate) fn start(
   // borrows `&'static str` across its three tool sites with zero per-connection heap allocations.
   let realm: &'static str = Box::leak(format!("slates {}", config.instance).into_boxed_str());
   let make = site(realm, bounds.room, config.git_keepalive_ns);
-  // Distribute independent listener handles (`TcpListener::try_clone`) and shard-local TLS identities across every
-  // shard so all shards accept connections in parallel instead of bottlenecking on the control shard.
-  let mut per_shard: Vec<(
-    ShardId,
-    Option<TcpListener>,
-    Option<slates_http_edge::tls::ServingIdentity>,
-  )> = Vec::with_capacity(shards.len());
-  for shard in shards.iter().copied().filter(|shard| *shard != control) {
-    let shard_identity = match identity.as_ref().map(|id| id.try_clone()).transpose() {
-      Ok(cloned) => cloned,
-      Err(refused) => {
-        return Ok(not_started(&format!(
-          "its identity could not be cloned for shard {}: {refused:?}",
-          shard.0
-        )));
-      }
+  let mut edge_caches: Vec<Option<cache::EdgeCache>> =
+    match cache::EdgeCache::create_for_edge(shards.len(), config) {
+      Some(caches) => caches.into_iter().map(Some).collect(),
+      None => (0..shards.len()).map(|_| None).collect(),
     };
-    let shard_listener = listener.share_for_shard(bounds.backlog()).ok();
-    per_shard.push((shard, shard_listener, shard_identity));
-  }
-  per_shard.push((control, Some(listener), identity));
-  for (shard, shard_listener, shard_identity) in per_shard {
+  let balanced = balance_accept(shards.len());
+  let shard_ids: Vec<u16> = shards.iter().map(|shard| shard.0).collect();
+  let per_shard = match prepare_shards(
+    shards,
+    control,
+    listener,
+    identity,
+    &mut edge_caches,
+    bounds.backlog(),
+    balanced,
+  ) {
+    Ok(prepared) => prepared,
+    Err(why) => return Ok(not_started(&why)),
+  };
+  for setup in per_shard {
     let make = make.clone();
-    runtime.spawn_on(shard, async move {
-      let Ok(state) = keep_here(EdgeState::new(bounds, shard_identity)) else {
-        crate::fleet::count_refusal(NOT_KEPT);
-        return;
-      };
-      if let Some(shard_listener) = shard_listener {
-        let served = futures::spawn(async move {
-          if let Err(refused) = serve(shard_listener, state, make).await {
-            slates_machine::log_line!("slates-server: the HTTP edge stopped: {refused}");
-          }
-        });
-        match served {
-          Ok(task) => {
-            let _ = futures::detach(task);
-          }
-          Err(_) => {
-            crate::fleet::count_refusal(NOT_STARTED);
-          }
-        }
-      }
+    let shard_ids = shard_ids.clone();
+    runtime.spawn_on(setup.shard, async move {
+      start_shard_edge(setup, bounds, make, shard_ids, balanced);
     })?;
   }
   Ok(Some(port))
+}
+
+/// Per-shard startup bundle moved onto each shard thread by [`start`].
+struct ShardEdgeSetup {
+  partition: usize,
+  shard: ShardId,
+  listener: Option<TcpListener>,
+  identity: Option<slates_http_edge::tls::ServingIdentity>,
+  cache: Option<cache::EdgeCache>,
+}
+
+/// Whether this platform distributes accepted HTTP connections from `control` across all shards
+/// in round-robin instead of duplicating one listening fd onto every shard's poller. On Linux,
+/// per-shard `SO_REUSEPORT` sockets balance in kernel space; on macOS/non-Linux, duplicating one
+/// fd across N `kqueue`s wakes all shards or starves sibling shards under bursts.
+#[cfg(target_os = "linux")]
+const fn balance_accept(_shards: usize) -> bool {
+  false
+}
+
+/// See Linux counterpart.
+#[cfg(not(target_os = "linux"))]
+const fn balance_accept(shards: usize) -> bool {
+  shards > 1
+}
+
+/// Clones TLS identities and pairs each shard in partition order with its optional listener and
+/// [`cache::EdgeCache`] handle.
+fn prepare_shards(
+  shards: &[ShardId],
+  control: ShardId,
+  listener: TcpListener,
+  identity: Option<slates_http_edge::tls::ServingIdentity>,
+  edge_caches: &mut [Option<cache::EdgeCache>],
+  backlog: i32,
+  balanced: bool,
+) -> Result<Vec<ShardEdgeSetup>, String> {
+  let mut listener_holder = Some(listener);
+  let mut identity_holder = identity;
+  let mut prepared = Vec::with_capacity(shards.len());
+  for (partition, &shard) in shards.iter().enumerate() {
+    if shard == control {
+      continue;
+    }
+    let shard_cache = edge_caches.get_mut(partition).and_then(Option::take);
+    let shard_identity = identity_holder
+      .as_ref()
+      .map(|id| id.try_clone())
+      .transpose()
+      .map_err(|refused| {
+        format!(
+          "its identity could not be cloned for shard {}: {refused:?}",
+          shard.0
+        )
+      })?;
+    let shard_listener = if balanced {
+      None
+    } else {
+      listener_holder
+        .as_ref()
+        .and_then(|l| l.share_for_shard(backlog).ok())
+    };
+    prepared.push(ShardEdgeSetup {
+      partition,
+      shard,
+      listener: shard_listener,
+      identity: shard_identity,
+      cache: shard_cache,
+    });
+  }
+  let control_partition = shards
+    .iter()
+    .position(|shard| *shard == control)
+    .unwrap_or(0);
+  let control_cache = edge_caches
+    .get_mut(control_partition)
+    .and_then(Option::take);
+  prepared.push(ShardEdgeSetup {
+    partition: control_partition,
+    shard: control,
+    listener: listener_holder.take(),
+    identity: identity_holder.take(),
+    cache: control_cache,
+  });
+  Ok(prepared)
+}
+
+/// Initializes edge state, read-anywhere cache, generation poller, and listener task on one shard.
+fn start_shard_edge<S, M>(
+  setup: ShardEdgeSetup,
+  bounds: Bounds,
+  make: M,
+  shard_ids: Vec<u16>,
+  balanced: bool,
+) where
+  S: Site + 'static,
+  M: Fn() -> S + Clone + Send + 'static,
+{
+  let Ok(state) = keep_here(EdgeState::new(bounds, setup.identity)) else {
+    crate::fleet::count_refusal(NOT_KEPT);
+    return;
+  };
+  if let Some(edge_cache) = setup.cache {
+    let _ = cache::keep_cache_here(edge_cache);
+    cache::spawn_generation_poller(setup.partition);
+  }
+  let Some(shard_listener) = setup.listener else {
+    return;
+  };
+  let served = futures::spawn(async move {
+    let outcome = if balanced {
+      serve_balanced(shard_listener, state, make, setup.shard.0, shard_ids).await
+    } else {
+      serve(shard_listener, state, make).await
+    };
+    if let Err(refused) = outcome {
+      slates_machine::log_line!("slates-server: the HTTP edge stopped: {refused}");
+    }
+  });
+  match served {
+    Ok(task) => {
+      let _ = futures::detach(task);
+    }
+    Err(_) => {
+      crate::fleet::count_refusal(NOT_STARTED);
+    }
+  }
+}
+
+/// Accepts connections on `control` and round-robin distributes them across `shard_ids` via
+/// bounded control channels (`send_control_or_return` + `kick_if_parked`), avoiding macOS
+/// multi-kqueue accept thundering herd and single-shard burst skew.
+async fn serve_balanced<S, M>(
+  listener: TcpListener,
+  state: Kept<EdgeState>,
+  site: M,
+  self_shard: u16,
+  shard_ids: Vec<u16>,
+) -> Result<(), EdgeRefused>
+where
+  S: Site + 'static,
+  M: Fn() -> S + Clone + Send + 'static,
+{
+  let address = listener.local_addr().map_err(EdgeRefused::Listener)?;
+  let _listening = Listening {
+    port: address.port(),
+  };
+  let secure = state
+    .with(|edge| edge.identity.is_some())
+    .ok_or(EdgeRefused::StateGone)?;
+  if !secure && !admits_cleartext(address) {
+    return Err(EdgeRefused::CleartextOffLoopback);
+  }
+  let mut next_index: usize = 0;
+  let mut batch_start_ns = futures::now_ns();
+  loop {
+    let stream = match listener.accept_now().map_err(EdgeRefused::Listener)? {
+      Some(stream) => stream,
+      None => {
+        listener
+          .wait_readable()
+          .await
+          .map_err(EdgeRefused::Listener)?;
+        batch_start_ns = futures::now_ns();
+        continue;
+      }
+    };
+    let Ok(round_trip) = stream.round_trip() else {
+      let _ = state.with(|edge| edge.count(|c| c.failed = c.failed.saturating_add(1)));
+      crate::fleet::count_refusal(NO_ROUND_TRIP);
+      continue;
+    };
+    let len = shard_ids.len().max(1);
+    let idx = next_index.checked_rem(len).unwrap_or(0);
+    next_index = next_index.wrapping_add(1);
+    let target = shard_ids.get(idx).copied().unwrap_or(self_shard);
+    if target == self_shard {
+      serve_local_accepted(stream, round_trip, state, site.clone()).await?;
+    } else {
+      dispatch_balanced(
+        stream,
+        Tracker::new(round_trip),
+        site.clone(),
+        &shard_ids,
+        idx,
+      );
+    }
+    if futures::step_budget_ns()
+      .is_some_and(|budget| futures::now_ns().saturating_sub(batch_start_ns) >= budget)
+    {
+      futures::yield_now().await;
+      batch_start_ns = futures::now_ns();
+    }
+  }
+}
+
+/// Serves an accepted stream locally on the accepting shard (identical to [`serve`]).
+async fn serve_local_accepted<S, M>(
+  stream: TcpStream,
+  round_trip: RoundTrip,
+  state: Kept<EdgeState>,
+  site: M,
+) -> Result<(), EdgeRefused>
+where
+  S: Site + 'static,
+  M: Fn() -> S + Clone + Send + 'static,
+{
+  let Some(connection) = state
+    .with(EdgeState::connection)
+    .ok_or(EdgeRefused::StateGone)?
+  else {
+    let _ = state.with(|edge| edge.count(|c| c.failed = c.failed.saturating_add(1)));
+    crate::fleet::count_refusal(NO_SESSION);
+    return Ok(());
+  };
+  let seat = seat_for(state).await?;
+  let slot = seat.slot;
+  let tracker = Tracker::new(round_trip);
+  match futures::spawn_child(drive(
+    stream,
+    connection,
+    site,
+    seat,
+    tracker,
+    RouteStage::Initial,
+  )) {
+    Ok(task) => {
+      let _ = state.with(|edge| edge.set_task(slot, task));
+      if futures::detach(task).is_err() {
+        crate::fleet::count_refusal(NOT_DETACHED);
+      }
+    }
+    Err(_) => {
+      crate::fleet::count_refusal(SPAWN_REFUSED);
+    }
+  }
+  Ok(())
+}
+
+/// Hands an accepted socket to the target shard in `shard_ids` starting at `start_idx`, spilling
+/// to the next shard if a target control ring is transiently full.
+fn dispatch_balanced<S, M>(
+  stream: TcpStream,
+  tracker: Tracker,
+  make: M,
+  shard_ids: &[u16],
+  start_idx: usize,
+) where
+  S: Site + 'static,
+  M: Fn() -> S + Clone + Send + 'static,
+{
+  let owned = stream.into_owned();
+  let mut request = Control::Spawn(Box::new(SpawnRequest::new(
+    Box::pin(async move {
+      accept_balanced::<S, M>(owned, tracker, make);
+    }),
+    None,
+  )));
+  for offset in 0..shard_ids.len() {
+    let idx = start_idx
+      .wrapping_add(offset)
+      .checked_rem(shard_ids.len())
+      .unwrap_or(0);
+    let Some(&target) = shard_ids.get(idx) else {
+      break;
+    };
+    match slates_rt::registry::send_control_or_return(target, request) {
+      Ok(()) => return,
+      Err(refused) => match refused.message {
+        Some(returned) => request = returned,
+        None => break,
+      },
+    }
+  }
+  crate::fleet::count_refusal(SPAWN_REFUSED);
+}
+
+/// Adopts a balanced accepted socket on the target shard, increments its `accepted` count, and
+/// spawns a bounded arrival-seated task to drive the connection.
+fn accept_balanced<S, M>(owned: OwnedStream, tracker: Tracker, make: M)
+where
+  S: Site + 'static,
+  M: Fn() -> S + Clone + Send + 'static,
+{
+  let (Some(state), Ok(stream)) = (here(), TcpStream::from_owned(owned)) else {
+    return;
+  };
+  let Some(connection) = state.with(EdgeState::connection).flatten() else {
+    let _ = state.with(|edge| edge.count(|c| c.failed = c.failed.saturating_add(1)));
+    crate::fleet::count_refusal(NO_SESSION);
+    return;
+  };
+  match futures::spawn(serve_balanced_arrival(
+    state, stream, connection, tracker, make,
+  )) {
+    Ok(task) => {
+      if futures::detach(task).is_err() {
+        crate::fleet::count_refusal(NOT_DETACHED);
+      }
+    }
+    Err(_) => {
+      crate::fleet::count_refusal(SPAWN_REFUSED);
+    }
+  }
+}
+
+/// Seats a balanced accepted connection on its target shard (bounded by `seat_arrival`) and drives
+/// it identically to a locally accepted connection.
+async fn serve_balanced_arrival<S, M>(
+  state: Kept<EdgeState>,
+  stream: TcpStream,
+  connection: slates_http_edge::connection::Connection,
+  tracker: Tracker,
+  make: M,
+) where
+  S: Site + 'static,
+  M: Fn() -> S + Clone + Send + 'static,
+{
+  let Ok(seat) = seat_arrival(state).await else {
+    return;
+  };
+  let slot = seat.slot;
+  let _ = state.with(|edge| {
+    if let Some(task) = futures::current_task() {
+      edge.set_task(slot, task);
+    }
+  });
+  drive(stream, connection, make, seat, tracker, RouteStage::Initial).await;
 }
 
 /// Logs why the edge did not start: no port to report. Logged, not counted: the shards' counters are not yet serving.
