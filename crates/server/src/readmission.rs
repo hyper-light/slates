@@ -122,17 +122,24 @@ pub(crate) const REGISTERS_LET_GO_UNPUBLISHED: &str =
 
 /// Marks every repository this shard's partition holds as yielded (A-921 part 2), after pruning the set to the
 /// partition's repositories: a successor's now, answered with where its owner is, never served here. Counted.
+/// Every newly yielded Mercurial repository also invalidates its Read-Anywhere and bulk caches (`A-953`) so off-owner
+/// shards that have not yet installed the advanced `host_epoch` stop serving cached replies immediately.
 fn yield_repositories(state: &mut ShardState) {
-  let held: BTreeSet<slates_db::catalog::RepositoryId> = state
-    .db
-    .partition()
-    .repositories()
-    .repositories()
-    .map(|record| record.id)
-    .collect();
+  let mut held = BTreeSet::new();
+  let mut mercurial = Vec::new();
+  for record in state.db.partition().repositories().repositories() {
+    held.insert(record.id);
+    if record.tool == slates_db::catalog::VcsTool::Mercurial {
+      mercurial.push(record.id);
+    }
+  }
   state
     .yielded_repositories
     .retain(|repository| held.contains(repository));
+  let newly_mercurial: Vec<slates_db::catalog::RepositoryId> = mercurial
+    .into_iter()
+    .filter(|id| !state.yielded_repositories.contains(id))
+    .collect();
   let before = state.yielded_repositories.len();
   state.yielded_repositories.extend(held);
   let added = state.yielded_repositories.len().saturating_sub(before);
@@ -140,6 +147,9 @@ fn yield_repositories(state: &mut ShardState) {
     REPOSITORIES_YIELDED,
     u64::try_from(added).unwrap_or(u64::MAX),
   );
+  for id in newly_mercurial {
+    crate::vcs_http::hg_cache::invalidate_repo_in(state, id);
+  }
 }
 
 /// Format: the status count of repositories marked yielded at a re-admission (A-921 part 2).

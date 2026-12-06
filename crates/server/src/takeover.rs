@@ -517,11 +517,12 @@ fn pages_outstanding(
 
 /// Invalidates Mercurial HTTP Read-Anywhere and bulk cache entries for `object` when it is an
 /// object's own register (`RegisterClass::Own`, which shares its 16-byte id with `RepositoryId`).
-fn invalidate_hg_cache_for_object(object: ObjectId) {
+fn invalidate_hg_cache_for_object(state: &mut ShardState, object: ObjectId) {
   if object.class() == RegisterClass::Own {
-    crate::vcs_http::hg_cache::invalidate_repo(slates_db::catalog::RepositoryId {
-      bytes: object.0,
-    });
+    crate::vcs_http::hg_cache::invalidate_repo_in(
+      state,
+      slates_db::catalog::RepositoryId { bytes: object.0 },
+    );
   }
 }
 
@@ -532,7 +533,7 @@ fn invalidate_hg_cache_for_object(object: ObjectId) {
 /// `attach.foreign_refused.*`). A shard the message does not reach (its admission bound) is counted
 /// (`xshard.run_refused`) and learns the owner as before, from a lookup.
 pub(crate) fn track_owner_on_every_shard(state: &mut ShardState, object: ObjectId, owner: HostId) {
-  invalidate_hg_cache_for_object(object);
+  invalidate_hg_cache_for_object(state, object);
   state.fleet.track_object_owner(object, owner);
   let origin = state.shard;
   for shard in state
@@ -837,7 +838,7 @@ fn let_go_settled_away(state: &mut ShardState, object: ObjectId, certified: bool
 /// owes once the object's registers are retired (AUD-29-43), or every shard but this one kept the entry for good. A shard
 /// the message does not reach is counted (`xshard.run_refused`).
 pub(crate) fn forget_owner_on_every_shard(state: &mut ShardState, object: ObjectId) {
-  invalidate_hg_cache_for_object(object);
+  invalidate_hg_cache_for_object(state, object);
   state.fleet.forget_object(object);
   let origin = state.shard;
   for shard in state
@@ -2131,9 +2132,10 @@ async fn record_given_up(objects: &[ObjectId], waited_on: &'static str) -> Vec<(
       shard,
       move |s| {
         for id in ids {
-          crate::vcs_http::hg_cache::invalidate_repo(slates_db::catalog::RepositoryId {
-            bytes: id.bytes,
-          });
+          crate::vcs_http::hg_cache::invalidate_repo_in(
+            s,
+            slates_db::catalog::RepositoryId { bytes: id.bytes },
+          );
           s.unrecovered.insert(
             id,
             slates_ipc::protocol::RecoveryCause::TakeoverIncomplete {
@@ -2843,7 +2845,7 @@ fn adopt_own(
     // queued as a volume or a green.
     reserve_adopted_name(state, object, &repository);
     if repository.tool == slates_db::catalog::VcsTool::Mercurial {
-      crate::vcs_http::hg_cache::invalidate_repo(repository.id);
+      crate::vcs_http::hg_cache::invalidate_repo_in(state, repository.id);
     }
     state
       .pending_repositories
@@ -3017,7 +3019,7 @@ pub(crate) fn rebuild_repository(
     return false;
   }
   if record.tool == slates_db::catalog::VcsTool::Mercurial {
-    crate::vcs_http::hg_cache::invalidate_repo(record.id);
+    crate::vcs_http::hg_cache::invalidate_repo_in(state, record.id);
   }
   state.count(
     TAKEOVER_REPOSITORY_OPERATION_DROPPED,

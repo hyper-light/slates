@@ -1,35 +1,50 @@
 //! Read-Anywhere generation-validated pre-rendered wire cache and owner-shard bulk payload cache
-//! for Mercurial HTTP read commands (§4.17.3 "Pull and clone", R2, R3, R4).
+//! for Mercurial HTTP read commands (§4.17.3 "Pull and clone", R2, R3, R4, A-953).
 //!
-//! **Small wire replies (`heads`, `capabilities`, `branchmap`, `listkeys`, `known`, read-only
-//! `batch`).** Stored per shard in a thread-local [`RefCell`] bounded by a derived memory cap
-//! (zero locks, zero `Arc`/`Rc`, zero `unsafe`). When a repository's owner shard renders a cacheable
-//! read reply on a miss, it stores the entry locally and fans a bounded copy to sibling shards over
-//! `slates_rt::registry::send_control` at most once per `(key, epoch)`. Accepting shards validate
-//! each hit in ~2 ns via one cache-line-padded `AtomicU64::load(Ordering::Acquire)` against
-//! [`REPO_EPOCHS`] — staying in shared MESI state across all cores on reads — and STILL run the
-//! full `vcs_policy::reaches` ACL check on the cached `RepositoryRecord` after live credential
-//! authentication (`ToolSites::authenticate_before_lookup`) before serving directly without
-//! `Answer::Move`.
+//! **Small wire replies (`heads`, `capabilities`, `branchmap`, `listkeys`, low-cardinality
+//! read-only `batch`).** High-cardinality discovery commands (`known`, node-bearing `batch`) are
+//! intentionally excluded so one-off negotiation queries never pollute the cache. On the owner
+//! shard, replies are stored in a thread-local O(1) intrusive-index LRU [`ShardSmallCache`]
+//! bounded by a derived memory cap with exact [`RepositoryRecord`] heap accounting (including
+//! `rules`, `hooks`, `hooks_env`, and `signers`). To serve Read-Anywhere hits from EVERY shard
+//! without `Control::Spawn` fan-out, detached tasks, `Arc`/`Mutex`/`RwLock`, per-shard RAM
+//! duplication, or `unsafe`, the owner shard synchronously publishes one wire-encoded copy into a
+//! bounded 4-way set-associative lock-free seqlock table ([`SHARED_SMALL`]) using the Boehm 2012
+//! fence-to-fence protocol (`AtomicU64` payload words). Accepting shards read lock-free with zero
+//! shared cache-line writes, validate [`REPO_EPOCHS`] in ~2 ns via one cache-line-padded
+//! `AtomicU64::load(Ordering::Acquire)`, and STILL enforce full live `vcs_policy::reaches` ACL
+//! checks on the cached [`RepositoryRecord`] after live credential authentication before answering
+//! directly without `Answer::Move`.
 //!
 //! **Bulk payloads (`stream_out`, `stream2`, full-clone `bundle2`).** Stored once on the
-//! repository's owner shard (never duplicated across shards so RSS stays bounded) and pinned by
-//! generational [`BulkLease`] handles while streaming in large unthrottled chunks, avoiding any
-//! full-payload copy per reader and keeping in-flight clones consistent across concurrent pushes.
+//! repository's owner shard (never duplicated across shards so RSS stays bounded), charged against
+//! both the shard's derived bulk cap (`min(reserve_per_shard, admittable + held)`) and live
+//! `ShardBudget` (`Store::grow` / `budget.release`) for BOTH cached slots and in-flight
+//! [`BulkRecorder`] buffers, with at most ONE active [`BulkRecorder`] per [`BulkKey`] so
+//! concurrent cold clones never duplicate buffering. In-flight readers pin slots via `!Send` RAII
+//! [`BulkLease`] handles returning explicit [`BulkLeaseError`] on missing slot or busy borrow.
 //!
 //! **Invalidation.** Every Hg push (`unbundle`, `pushkey`, `batch(pushkey)`), import, made commit,
 //! rebuild, recount, live policy update (`SetRepositoryPolicy`), bookmark namespace change,
-//! repository destroy, or shard takeover bumps the repository's [`REPO_EPOCHS`] slot with `AcqRel`
+//! repository destroy, shard takeover, or owner-shard host re-admission yield
+//! (`readmission::yield_repositories`) bumps the repository's [`REPO_EPOCHS`] slot with `AcqRel`
 //! ordering and immediately retires owner-shard bulk and local small entries so dead payloads drop
-//! from RSS right away. Host re-admission (`readmission::install_placement`, which advances
-//! `host_epoch` and marks repositories yielded) also rotates [`daemon_namespace`], immediately
-//! invalidating all prior shard-local cache entries.
+//! from RSS right away. Host re-admission also rotates [`daemon_namespace`] on each shard as it
+//! installs the advanced `host_epoch`.
 
 use core::cell::RefCell;
+use core::hash::BuildHasher;
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::OnceLock;
 
-use slates_db::catalog::{RepositoryId, RepositoryRecord};
+use slates_db::catalog::{
+  HookConfig, HooksEnvSection, HooksEnvVariable, PolicyEntry, PolicyRule, PolicyWho, Principal,
+  RepositoryId, RepositoryPolicy, RepositoryRecord,
+};
+use slates_wire::Wire;
 
 use crate::state::ShardState;
 
@@ -39,40 +54,85 @@ pub(crate) const HG_WIRE_CACHE_HITS: &str = "vcs_http.hg_wire_cache_hits";
 /// Counter: Mercurial small wire-cache misses rendered from the repository store (non-vacuity).
 /// Format: a counter name in the status report.
 pub(crate) const HG_WIRE_CACHE_MISSES: &str = "vcs_http.hg_wire_cache_misses";
+/// Counter: shared Read-Anywhere small-cache publishes skipped (oversized or contended slot).
+/// Format: a counter name in the status report.
+pub(crate) const HG_WIRE_CACHE_SHARED_SKIPPED: &str = "vcs_http.hg_wire_cache_shared_skipped";
 /// Counter: Mercurial bulk clone-cache hits (`stream_out`, `stream2`, full `bundle2`, non-vacuity).
 /// Format: a counter name in the status report.
 pub(crate) const HG_BULK_CACHE_HITS: &str = "vcs_http.hg_bulk_cache_hits";
 /// Counter: Mercurial bulk clone-cache misses streamed from the store (non-vacuity).
 /// Format: a counter name in the status report.
 pub(crate) const HG_BULK_CACHE_MISSES: &str = "vcs_http.hg_bulk_cache_misses";
+/// Counter: Mercurial bulk cache inserts or recorder growths refused (cap, budget, or stale epoch).
+/// Format: a counter name in the status report.
+pub(crate) const HG_BULK_CACHE_REFUSED: &str = "vcs_http.hg_bulk_cache_refused";
+/// Counter: concurrent cold-clone streams skipped from recording because one recorder is already
+/// active for the same [`BulkKey`] (non-vacuity).
+/// Format: a counter name in the status report.
+pub(crate) const HG_BULK_CACHE_DEDUP_SKIPPED: &str = "vcs_http.hg_bulk_cache_dedup_skipped";
 
-/// Derived: one cache-line-padded generation slot per shard registry capacity slot
-/// (`slates_rt::registry::MAX_SHARDS`), keeping static BSS bounded while isolating unrelated
-/// repositories onto separate 128-byte cache lines.
+/// Derived: one cache-line-padded generation slot per supported runtime shard partition
+/// (`slates_rt::registry::MAX_SHARDS`, 1024 × 128 B = 128 KiB static BSS fitting inside one L2
+/// slice); mixing all 16 bytes of `RepositoryId` (host + partition + counter) isolates unrelated
+/// repositories onto independent 128-byte cache lines while rare collisions only force a safe miss.
 const EPOCH_SLOTS: usize = slates_rt::registry::MAX_SHARDS;
 
-/// Derived: divisor keeping owner-shard bulk clone cache within half of live admittable headroom
-/// (`Store::admittable() / BULK_HEADROOM_DIVISOR`) so pushes, volumes, and active fetches retain
-/// the other half.
-const BULK_HEADROOM_DIVISOR: u64 = 2;
+/// Format: SplitMix64 first mixing multiplier (Steele et al., OOPSLA'14) spreading host,
+/// partition, and counter bits uniformly across [`EPOCH_SLOTS`].
+const SPLITMIX_MULT: u64 = 0xbf58_476d_1ce4_e5b9;
+/// Format: SplitMix64 second mixing multiplier (Steele et al., OOPSLA'14) preventing periodic
+/// repeated-byte ids from cancelling across the two 64-bit halves.
+const SPLITMIX_MULT_2: u64 = 0x94d0_49bb_1331_11eb;
+/// Format: half the width of a `u64` (32 bits) used to rotate the partition/counter half before add.
+const HALF_U64_BITS: u32 = 32;
+/// Format: SplitMix64 high-bit avalanche shift (Steele et al., OOPSLA'14).
+const SPLITMIX_SHIFT: u32 = 30;
 
-/// Shape: fixed byte overhead estimated per cached small entry beyond its key and body slices
-/// (map node pointers, `RepositoryRecord` scalars, and metadata fields).
-const SMALL_ENTRY_OVERHEAD_BYTES: usize = 256;
+/// Format: bytes in one 64-bit atomic word of a shared seqlock payload slot.
+const WORD_BYTES: usize = core::mem::size_of::<u64>();
+/// Derived: 64-bit atomic payload words per Read-Anywhere seqlock slot, derived from RFC 9110 §3.1
+/// `slates_http::MAX_LINE` (`8000` bytes / 8 = `1000` words) so low-cardinality wire replies plus
+/// their wire-encoded `RepositoryRecord` fit in one slot without magic sizing.
+const SHARED_SLOT_WORDS: usize = slates_http::MAX_LINE / WORD_BYTES;
+/// Derived: exact byte capacity of one Read-Anywhere seqlock slot payload (`8000` bytes).
+const SHARED_SLOT_BYTES: usize = SHARED_SLOT_WORDS * WORD_BYTES;
+/// Shape: 4-way set associativity matching CPU L1/L2 cache associativity to avoid conflict misses
+/// across repositories hashing to the same bucket while bounding lookup probes to 4 cache lines.
+const SHARED_WAYS: usize = 4;
+/// Derived: set count (`MAX_SHARDS / SHARED_WAYS²`, 64 sets × 4 ways = 256 shared slots ≈ 2 MiB
+/// allocated lazily on first Mercurial HTTP publish), bounding process-wide Read-Anywhere RAM to
+/// one shared copy across all shards.
+const SHARED_SETS: usize = slates_rt::registry::MAX_SHARDS / (SHARED_WAYS * SHARED_WAYS);
+/// Derived: total shared Read-Anywhere seqlock slots (`SHARED_SETS * SHARED_WAYS`).
+const SHARED_TOTAL_SLOTS: usize = SHARED_SETS * SHARED_WAYS;
+/// Format: even seqlock increment between successive published snapshots (`0` = empty, odd = write
+/// in progress, even `>= 2` = readable).
+const SEQLOCK_STEP: u64 = 2;
+/// Shape: each local [`ShardSmallCache`] entry keeps its [`WireKey`] in both its lookup map and its
+/// arena node (for O(1) tail eviction without reverse-scanning the map).
+const SMALL_KEY_COPIES: usize = 2;
+/// Derived: geometric buffer doubling factor (CLRS amortized O(N) growth, matching A-948
+/// `git::upload::reserve_request_bytes`).
+const BULK_GROWTH_FACTOR: usize = 2;
 
 /// One repository generation bucket on its own 128-byte cache line (Apple M-series / x86-64 L2
 /// spatial prefetcher isolation; R2 zero locks).
+/// Shape: 128-byte cache-line alignment.
 #[repr(align(128))]
 struct PaddedEpoch(AtomicU64);
 
-/// Per-shard padded hit/miss telemetry counters avoiding cross-core cache-line bouncing on hot
-/// Read-Anywhere cache hits (AGENTS.md §3).
+/// Per-shard padded hit/miss/refusal telemetry counters avoiding cross-core cache-line bouncing on
+/// hot Read-Anywhere cache hits (AGENTS.md §3).
+/// Shape: 128-byte cache-line alignment.
 #[repr(align(128))]
 struct ShardCounters {
   wire_hits: AtomicU64,
   wire_misses: AtomicU64,
+  wire_shared_skipped: AtomicU64,
   bulk_hits: AtomicU64,
   bulk_misses: AtomicU64,
+  bulk_refused: AtomicU64,
+  bulk_dedup_skipped: AtomicU64,
 }
 
 impl ShardCounters {
@@ -80,8 +140,11 @@ impl ShardCounters {
     Self {
       wire_hits: AtomicU64::new(0),
       wire_misses: AtomicU64::new(0),
+      wire_shared_skipped: AtomicU64::new(0),
       bulk_hits: AtomicU64::new(0),
       bulk_misses: AtomicU64::new(0),
+      bulk_refused: AtomicU64::new(0),
+      bulk_dedup_skipped: AtomicU64::new(0),
     }
   }
 }
@@ -94,16 +157,46 @@ static REPO_EPOCHS: [PaddedEpoch; EPOCH_SLOTS] =
 static COUNTERS: [ShardCounters; slates_rt::registry::MAX_SHARDS] =
   [const { ShardCounters::new() }; slates_rt::registry::MAX_SHARDS];
 
-/// Maps `id` to its generation bucket in [`REPO_EPOCHS`].
-fn epoch_slot(id: RepositoryId) -> usize {
-  let word = u64::from_le_bytes(
+/// Splits `id` into `(host_hi, partition_and_counter_lo)` words.
+fn split_repo_id(id: RepositoryId) -> (u64, u64) {
+  let hi = u64::from_be_bytes(
     id.bytes
-      .first_chunk::<{ core::mem::size_of::<u64>() }>()
+      .first_chunk::<WORD_BYTES>()
       .copied()
       .unwrap_or_default(),
   );
+  let lo = u64::from_be_bytes(
+    id.bytes
+      .last_chunk::<WORD_BYTES>()
+      .copied()
+      .unwrap_or_default(),
+  );
+  (hi, lo)
+}
+
+/// Recombines `(host_hi, partition_and_counter_lo)` words into a [`RepositoryId`].
+fn join_repo_id(hi: u64, lo: u64) -> RepositoryId {
+  let mut bytes = [0u8; core::mem::size_of::<RepositoryId>()];
+  if let Some(first) = bytes.first_chunk_mut::<WORD_BYTES>() {
+    *first = hi.to_be_bytes();
+  }
+  if let Some(last) = bytes.last_chunk_mut::<WORD_BYTES>() {
+    *last = lo.to_be_bytes();
+  }
+  RepositoryId { bytes }
+}
+
+/// Maps `id` to its generation bucket in [`REPO_EPOCHS`], mixing all 16 bytes (creator host,
+/// partition, and counter) so distinct repositories minted on one host never collapse to one slot.
+fn epoch_slot(id: RepositoryId) -> usize {
+  let (hi, lo) = split_repo_id(id);
+  let mixed = hi
+    .wrapping_mul(SPLITMIX_MULT)
+    .wrapping_add(lo.rotate_left(HALF_U64_BITS))
+    .wrapping_mul(SPLITMIX_MULT_2);
+  let spread = mixed ^ (mixed >> SPLITMIX_SHIFT);
   let slots = u64::try_from(EPOCH_SLOTS).unwrap_or(1);
-  usize::try_from(word.checked_rem(slots).unwrap_or(0)).unwrap_or(0)
+  usize::try_from(spread.checked_rem(slots).unwrap_or(0)).unwrap_or(0)
 }
 
 /// Current monotonic generation of repository `id` (`Acquire` load, ~2 ns, zero cache-line writes).
@@ -128,6 +221,26 @@ pub(crate) fn invalidate_repo(id: RepositoryId) {
   HG_BULK_CACHE.with(|cell| {
     if let Ok(mut cache) = cell.try_borrow_mut() {
       cache.retire_repo(id);
+      cache.flush_shard_releases();
+    }
+  });
+}
+
+/// Like [`invalidate_repo`] when the caller already holds `&mut ShardState`, immediately returning
+/// any retired owner-shard bulk cache reservations to `state.store.budget`.
+pub(crate) fn invalidate_repo_in(state: &mut ShardState, id: RepositoryId) {
+  if let Some(slot) = REPO_EPOCHS.get(epoch_slot(id)) {
+    slot.0.fetch_add(1, Ordering::AcqRel);
+  }
+  HG_SMALL_CACHE.with(|cell| {
+    if let Ok(mut cache) = cell.try_borrow_mut() {
+      cache.evict_repo(id);
+    }
+  });
+  HG_BULK_CACHE.with(|cell| {
+    if let Ok(mut cache) = cell.try_borrow_mut() {
+      cache.retire_repo(id);
+      cache.flush_shard_releases_in(state);
     }
   });
 }
@@ -156,6 +269,14 @@ pub(crate) fn record_wire_miss() {
   let _ = crate::state::with_state(|state| state.count(HG_WIRE_CACHE_MISSES, 1));
 }
 
+/// Records one skipped publish to [`SHARED_SMALL`] (oversized payload or contended slot).
+fn record_wire_shared_skipped() {
+  if let Some(slot) = COUNTERS.get(counter_slot()) {
+    slot.wire_shared_skipped.fetch_add(1, Ordering::Relaxed);
+  }
+  let _ = crate::state::with_state(|state| state.count(HG_WIRE_CACHE_SHARED_SKIPPED, 1));
+}
+
 /// Records one bulk clone-cache hit on this shard.
 pub(crate) fn record_bulk_hit() {
   if let Some(slot) = COUNTERS.get(counter_slot()) {
@@ -170,6 +291,23 @@ pub(crate) fn record_bulk_miss() {
     slot.bulk_misses.fetch_add(1, Ordering::Relaxed);
   }
   let _ = crate::state::with_state(|state| state.count(HG_BULK_CACHE_MISSES, 1));
+}
+
+/// Records one refused bulk cache insert or recorder reservation (cap, budget, or stale epoch).
+pub(crate) fn record_bulk_refused() {
+  if let Some(slot) = COUNTERS.get(counter_slot()) {
+    slot.bulk_refused.fetch_add(1, Ordering::Relaxed);
+  }
+  let _ = crate::state::with_state(|state| state.count(HG_BULK_CACHE_REFUSED, 1));
+}
+
+/// Records one concurrent cold-clone stream skipped from recording because another recorder is
+/// already active for the same [`BulkKey`].
+fn record_bulk_dedup_skipped() {
+  if let Some(slot) = COUNTERS.get(counter_slot()) {
+    slot.bulk_dedup_skipped.fetch_add(1, Ordering::Relaxed);
+  }
+  let _ = crate::state::with_state(|state| state.count(HG_BULK_CACHE_DEDUP_SKIPPED, 1));
 }
 
 /// Total small wire-cache hits summed across all shard slots (non-vacuity inspection).
@@ -208,10 +346,28 @@ pub(crate) fn hg_bulk_cache_misses() -> u64 {
     .fold(0, u64::saturating_add)
 }
 
+/// Total refused bulk cache inserts or recorder reservations across all shard slots.
+#[cfg(test)]
+pub(crate) fn hg_bulk_cache_refused() -> u64 {
+  COUNTERS
+    .iter()
+    .map(|slot| slot.bulk_refused.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Total concurrent cold-clone streams deduplicated against an active [`BulkRecorder`].
+#[cfg(test)]
+pub(crate) fn hg_bulk_cache_dedup_skipped() -> u64 {
+  COUNTERS
+    .iter()
+    .map(|slot| slot.bulk_dedup_skipped.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
 /// Stable namespace hash identifying the active daemon instance and host epoch so sequential or
-/// concurrent in-process test daemons sharing repository names never cross-contaminate shard-local
-/// caches, and a host re-admission (`readmission::install_placement`, which advances `host_epoch`
-/// and populates `yielded_repositories`) immediately invalidates all prior shard-local entries.
+/// concurrent in-process test daemons sharing repository names never cross-contaminate caches,
+/// and a host re-admission (`readmission::install_placement`, advancing `host_epoch`) immediately
+/// rotates each shard's lookup namespace.
 pub(crate) fn daemon_namespace(state: &ShardState) -> u64 {
   let mut hasher = blake3::Hasher::new();
   hasher.update(state.config.instance.as_bytes());
@@ -220,7 +376,7 @@ pub(crate) fn daemon_namespace(state: &ShardState) -> u64 {
   u64::from_le_bytes(
     digest
       .as_bytes()
-      .first_chunk::<{ core::mem::size_of::<u64>() }>()
+      .first_chunk::<WORD_BYTES>()
       .copied()
       .unwrap_or_default(),
   )
@@ -236,30 +392,33 @@ pub(crate) fn small_cache_cap_bytes(state: &ShardState) -> usize {
     .saturating_mul(state.shards.len().max(1))
 }
 
-/// Derived bulk clone-cache byte cap on this owner shard: half of live admittable headroom
-/// (`Store::admittable() / BULK_HEADROOM_DIVISOR`).
+/// Derived bulk clone-cache byte ceiling on this owner shard: bounded by the lesser of the shard's
+/// derived memory-class share (`DaemonConfig::reserve_per_shard`) and live admittable headroom
+/// (`Store::admittable()`, which already excludes operation headroom and pressure holds) plus the
+/// bytes this shard's bulk cache has already charged to `ShardBudget`.
 pub(crate) fn bulk_cache_cap_bytes(state: &ShardState) -> usize {
-  let half = state
-    .store
-    .admittable()
-    .checked_div(BULK_HEADROOM_DIVISOR)
-    .unwrap_or(0);
-  usize::try_from(half).unwrap_or(usize::MAX)
+  let held = HG_BULK_CACHE.with(|cell| {
+    cell
+      .try_borrow()
+      .map_or(0, |cache| cache.shard_charged_bytes)
+  });
+  let available = state.store.admittable().saturating_add(held);
+  let bound = state.config.reserve_per_shard.min(available);
+  usize::try_from(bound).unwrap_or(usize::MAX)
 }
 
-/// Cacheable small read-only Mercurial wire commands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Cacheable low-cardinality read-only Mercurial wire commands.
+#[derive(Wire, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum WireCmd {
   Heads,
   Capabilities,
   Branchmap,
   Listkeys,
-  Known,
   Batch,
 }
 
 /// Key for one cached small read-only Mercurial HTTP wire reply.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Wire, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct WireKey {
   /// Daemon or test namespace preventing cross-instance collisions.
   pub(crate) namespace: u64,
@@ -269,6 +428,97 @@ pub(crate) struct WireKey {
   pub(crate) cmd: WireCmd,
   /// Canonical command arguments (empty for argument-free commands).
   pub(crate) args: Vec<u8>,
+}
+
+/// Heap bytes owned by `principal` beyond `size_of::<Principal>()`.
+fn principal_heap_bytes(principal: &Principal) -> usize {
+  match principal {
+    Principal::Sid { sid, .. } => sid.capacity(),
+    Principal::Uid { .. } | Principal::Certificate { .. } | Principal::Consumer { .. } => 0,
+  }
+}
+
+/// Heap bytes owned by `rule` beyond `size_of::<PolicyRule>()`.
+fn policy_rule_heap_bytes(rule: &PolicyRule) -> usize {
+  let who_bytes = match &rule.who {
+    PolicyWho::Anyone => 0,
+    PolicyWho::AnyOf { entries } => entries
+      .capacity()
+      .saturating_mul(core::mem::size_of::<PolicyEntry>())
+      .saturating_add(entries.iter().fold(0usize, |acc, entry| {
+        let principal = match entry {
+          PolicyEntry::Is { principal } | PolicyEntry::IsNot { principal } => principal,
+        };
+        acc.saturating_add(principal_heap_bytes(principal))
+      })),
+  };
+  rule.pattern.capacity().saturating_add(who_bytes)
+}
+
+/// Heap bytes owned by `sections` beyond `size_of::<Vec<HooksEnvSection>>()`.
+fn hooks_env_heap_bytes(sections: &[HooksEnvSection]) -> usize {
+  sections.iter().fold(0usize, |acc, section| {
+    let vars = section
+      .variables
+      .capacity()
+      .saturating_mul(core::mem::size_of::<HooksEnvVariable>())
+      .saturating_add(section.variables.iter().fold(0usize, |va, var| {
+        va.saturating_add(var.name.capacity())
+          .saturating_add(var.value.capacity())
+      }));
+    acc
+      .saturating_add(section.name.capacity())
+      .saturating_add(vars)
+  })
+}
+
+/// Heap bytes owned by `policy` beyond `size_of::<RepositoryPolicy>()`.
+fn policy_heap_bytes(policy: &RepositoryPolicy) -> usize {
+  let rules = policy
+    .rules
+    .capacity()
+    .saturating_mul(core::mem::size_of::<PolicyRule>())
+    .saturating_add(policy.rules.iter().fold(0usize, |acc, rule| {
+      acc.saturating_add(policy_rule_heap_bytes(rule))
+    }));
+  let hooks = policy
+    .hooks
+    .capacity()
+    .saturating_mul(core::mem::size_of::<HookConfig>())
+    .saturating_add(policy.hooks.iter().fold(0usize, |acc, hook| {
+      acc
+        .saturating_add(hook.name.capacity())
+        .saturating_add(hook.program.capacity())
+    }));
+  let hooks_env = policy
+    .hooks_env
+    .capacity()
+    .saturating_mul(core::mem::size_of::<HooksEnvSection>())
+    .saturating_add(hooks_env_heap_bytes(&policy.hooks_env));
+  let signers = policy
+    .signers
+    .capacity()
+    .saturating_mul(core::mem::size_of::<Vec<u8>>())
+    .saturating_add(
+      policy
+        .signers
+        .iter()
+        .fold(0usize, |acc, signer| acc.saturating_add(signer.capacity())),
+    );
+  rules
+    .saturating_add(hooks)
+    .saturating_add(hooks_env)
+    .saturating_add(signers)
+}
+
+/// Exact owned heap byte footprint of `record` beyond `size_of::<RepositoryRecord>()`.
+pub(crate) fn repository_record_heap_bytes(record: &RepositoryRecord) -> usize {
+  record
+    .name
+    .capacity()
+    .saturating_add(record.default_branch.as_ref().map_or(0, String::capacity))
+    .saturating_add(principal_heap_bytes(&record.owner))
+    .saturating_add(policy_heap_bytes(&record.policy))
 }
 
 /// Cached small read-only wire response plus repository snapshot for live ACL enforcement.
@@ -286,14 +536,14 @@ pub(crate) struct SmallEntry {
   pub(crate) media_type: &'static [u8],
   /// Pre-rendered wire response body.
   pub(crate) body: Vec<u8>,
-  /// Monotonic LRU clock tick.
-  last_used: u64,
-  /// Accounted memory size in bytes.
+  /// Accounted memory size in bytes (struct overhead + exact heap capacities).
   bytes: usize,
 }
 
 impl SmallEntry {
-  /// Builds an entry with its accounted memory size computed from `key` and payload slices.
+  /// Builds an entry whose accounted byte footprint includes exact struct overhead, key buffers,
+  /// full [`RepositoryRecord`] heap allocations (`rules`, `hooks`, `hooks_env`, `signers`), and
+  /// wire payload capacity.
   pub(crate) fn new(
     key: &WireKey,
     repo_id: RepositoryId,
@@ -303,10 +553,18 @@ impl SmallEntry {
     body: Vec<u8>,
   ) -> Self {
     let policy_version = repository.policy.version;
-    let bytes = SMALL_ENTRY_OVERHEAD_BYTES
-      .saturating_add(key.repo_name.len())
-      .saturating_add(key.args.len())
-      .saturating_add(body.len());
+    let fixed = core::mem::size_of::<Option<SmallNode>>()
+      .saturating_add(core::mem::size_of::<(WireKey, usize)>())
+      .saturating_add(core::mem::size_of::<(RepositoryId, usize)>());
+    let key_heap = key
+      .repo_name
+      .capacity()
+      .saturating_add(key.args.capacity())
+      .saturating_mul(SMALL_KEY_COPIES);
+    let bytes = fixed
+      .saturating_add(key_heap)
+      .saturating_add(repository_record_heap_bytes(&repository))
+      .saturating_add(body.capacity());
     Self {
       repo_id,
       epoch,
@@ -314,117 +572,502 @@ impl SmallEntry {
       repository,
       media_type,
       body,
-      last_used: 0,
       bytes,
     }
   }
 }
 
-/// Bounded per-shard LRU cache of pre-rendered small read-only Hg wire responses.
+/// One node in [`ShardSmallCache`]'s intrusive index-based LRU list (zero `unsafe`).
+struct SmallNode {
+  key: WireKey,
+  entry: SmallEntry,
+  prev: Option<usize>,
+  next: Option<usize>,
+}
+
+/// Bounded per-shard O(1) intrusive-index LRU cache of pre-rendered small read-only Hg wire
+/// responses.
 #[derive(Default)]
 struct ShardSmallCache {
-  entries: BTreeMap<WireKey, SmallEntry>,
+  nodes: Vec<Option<SmallNode>>,
+  free: Vec<usize>,
+  index: HashMap<WireKey, usize>,
+  by_repo: BTreeSet<(RepositoryId, usize)>,
+  head: Option<usize>,
+  tail: Option<usize>,
   used_bytes: usize,
-  tick: u64,
   #[cfg(test)]
   cap_override: Option<usize>,
 }
 
 impl ShardSmallCache {
-  /// Advances the shard-local LRU tick.
-  fn next_tick(&mut self) -> u64 {
-    self.tick = self.tick.saturating_add(1);
-    self.tick
+  /// Unlinks `slot` from the doubly-linked LRU index list in O(1).
+  fn unlink(&mut self, slot: usize) {
+    let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) else {
+      return;
+    };
+    let prev = node.prev.take();
+    let next = node.next.take();
+    match prev {
+      Some(p) => {
+        if let Some(pnode) = self.nodes.get_mut(p).and_then(Option::as_mut) {
+          pnode.next = next;
+        }
+      }
+      None => self.head = next,
+    }
+    match next {
+      Some(n) => {
+        if let Some(nnode) = self.nodes.get_mut(n).and_then(Option::as_mut) {
+          nnode.prev = prev;
+        }
+      }
+      None => self.tail = prev,
+    }
   }
 
-  /// Removes a key if present and credits its bytes.
+  /// Pushes detached `slot` to the MRU front of the LRU list in O(1).
+  fn push_front(&mut self, slot: usize) {
+    let old_head = self.head;
+    if let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) {
+      node.prev = None;
+      node.next = old_head;
+    }
+    match old_head {
+      Some(h) => {
+        if let Some(hnode) = self.nodes.get_mut(h).and_then(Option::as_mut) {
+          hnode.prev = Some(slot);
+        }
+      }
+      None => self.tail = Some(slot),
+    }
+    self.head = Some(slot);
+  }
+
+  /// Removes `slot` from the LRU list, index maps, and byte accounting in O(1) amortized.
+  fn remove_slot(&mut self, slot: usize) {
+    self.unlink(slot);
+    let Some(node) = self.nodes.get_mut(slot).and_then(Option::take) else {
+      return;
+    };
+    self.used_bytes = self.used_bytes.saturating_sub(node.entry.bytes);
+    self.index.remove(&node.key);
+    self.by_repo.remove(&(node.entry.repo_id, slot));
+    self.free.push(slot);
+  }
+
+  /// Removes `key` if present.
   fn remove_key(&mut self, key: &WireKey) {
-    if let Some(old) = self.entries.remove(key) {
-      self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+    if let Some(&slot) = self.index.get(key) {
+      self.remove_slot(slot);
     }
   }
 
-  /// Removes every entry belonging to `repo_id`.
+  /// Removes every entry belonging to `repo_id` via `by_repo` without scanning unrelated repos.
   fn evict_repo(&mut self, repo_id: RepositoryId) {
-    let doomed: Vec<WireKey> = self
-      .entries
-      .iter()
-      .filter(|(_, entry)| entry.repo_id == repo_id)
-      .map(|(key, _)| key.clone())
+    let doomed: Vec<usize> = self
+      .by_repo
+      .range((repo_id, 0)..=(repo_id, usize::MAX))
+      .map(|&(_, slot)| slot)
       .collect();
-    for key in doomed {
-      self.remove_key(&key);
+    for slot in doomed {
+      self.remove_slot(slot);
     }
   }
 
-  /// Evicts generation-stale entries first, then oldest `last_used` entries until `needed` fits.
+  /// Evicts least-recently-used tail entries in O(1) per eviction ONLY while `used + needed > cap`.
   fn make_room(&mut self, needed: usize, cap: usize) {
-    let stale: Vec<WireKey> = self
-      .entries
-      .iter()
-      .filter(|(_, entry)| current_epoch(entry.repo_id) != entry.epoch)
-      .map(|(key, _)| key.clone())
-      .collect();
-    for key in stale {
-      self.remove_key(&key);
-    }
     while self.used_bytes.saturating_add(needed) > cap {
-      let Some(oldest) = self
-        .entries
-        .iter()
-        .min_by_key(|(_, entry)| entry.last_used)
-        .map(|(key, _)| key.clone())
-      else {
+      let Some(oldest) = self.tail else {
         break;
       };
-      self.remove_key(&oldest);
+      self.remove_slot(oldest);
     }
+  }
+
+  /// Allocates a slot index from the free list or appends to the arena.
+  fn alloc_slot(&mut self, node: SmallNode) -> usize {
+    if let Some(slot) = self.free.pop()
+      && let Some(cell) = self.nodes.get_mut(slot)
+    {
+      *cell = Some(node);
+      return slot;
+    }
+    let slot = self.nodes.len();
+    self.nodes.push(Some(node));
+    slot
   }
 
   /// Inserts `entry` under `key` within `cap`, returning whether it was newly inserted for this
-  /// `(repo_id, epoch, policy_version)` (used to deduplicate sibling shard fan-out).
-  fn insert(&mut self, key: WireKey, mut entry: SmallEntry, cap: usize) -> bool {
+  /// `(repo_id, epoch, policy_version)`.
+  fn insert(&mut self, key: WireKey, entry: SmallEntry, cap: usize) -> bool {
     #[cfg(test)]
     let cap = self.cap_override.unwrap_or(cap);
     if entry.bytes > cap || current_epoch(entry.repo_id) != entry.epoch {
       return false;
     }
-    let already_fresh = self.entries.get(&key).is_some_and(|existing| {
-      existing.repo_id == entry.repo_id
-        && existing.epoch == entry.epoch
-        && existing.policy_version == entry.policy_version
+    let already_fresh = self.index.get(&key).is_some_and(|&slot| {
+      self
+        .nodes
+        .get(slot)
+        .and_then(Option::as_ref)
+        .is_some_and(|existing| {
+          existing.entry.repo_id == entry.repo_id
+            && existing.entry.epoch == entry.epoch
+            && existing.entry.policy_version == entry.policy_version
+        })
     });
     self.remove_key(&key);
     self.make_room(entry.bytes, cap);
     if self.used_bytes.saturating_add(entry.bytes) > cap {
       return false;
     }
-    entry.last_used = self.next_tick();
-    self.used_bytes = self.used_bytes.saturating_add(entry.bytes);
-    self.entries.insert(key, entry);
+    let repo_id = entry.repo_id;
+    let bytes = entry.bytes;
+    let node = SmallNode {
+      key: key.clone(),
+      entry,
+      prev: None,
+      next: None,
+    };
+    let slot = self.alloc_slot(node);
+    self.used_bytes = self.used_bytes.saturating_add(bytes);
+    self.index.insert(key, slot);
+    self.by_repo.insert((repo_id, slot));
+    self.push_front(slot);
     !already_fresh
   }
 
-  /// Looks up `key`, validating `current_epoch(repo_id) == entry.epoch` (dropping stale entries).
+  /// Looks up `key` in O(1), lazily dropping generation-stale entries on access.
   fn get(&mut self, key: &WireKey) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
+    let slot = *self.index.get(key)?;
     let stale = self
-      .entries
-      .get(key)
-      .is_some_and(|entry| current_epoch(entry.repo_id) != entry.epoch);
+      .nodes
+      .get(slot)
+      .and_then(Option::as_ref)
+      .is_some_and(|node| current_epoch(node.entry.repo_id) != node.entry.epoch);
     if stale {
-      self.remove_key(key);
+      self.remove_slot(slot);
       return None;
     }
-    let tick = self.next_tick();
-    let entry = self.entries.get_mut(key)?;
-    entry.last_used = tick;
+    if self.head != Some(slot) {
+      self.unlink(slot);
+      self.push_front(slot);
+    }
+    let node = self.nodes.get(slot).and_then(Option::as_ref)?;
     Some((
-      entry.repository.clone(),
-      entry.media_type,
-      entry.body.clone(),
-      entry.policy_version,
+      node.entry.repository.clone(),
+      node.entry.media_type,
+      node.entry.body.clone(),
+      node.entry.policy_version,
     ))
   }
+}
+
+/// Wire-encoded payload carried in one [`SharedSmallSlot`] (zero `unsafe`, zero manual framing).
+#[derive(Wire)]
+struct SharedWireRecord {
+  key: WireKey,
+  repository: RepositoryRecord,
+  body: Vec<u8>,
+}
+
+/// One lock-free Read-Anywhere small-cache slot using Boehm 2012 fence-to-fence seqlock ordering
+/// over `AtomicU64` words (zero locks, zero `Arc`/`Mutex`/`RwLock`, zero `unsafe`, zero shared
+/// writes on read hits).
+/// Shape: 128-byte cache-line alignment isolating neighboring slots.
+#[repr(align(128))]
+struct SharedSmallSlot {
+  /// Seqlock sequence: `0` = empty, odd = writer active, even `>= 2` = published readable snapshot.
+  seq: AtomicU64,
+  /// Keyed SipHash-1-3 digest of [`WireKey`] for fast rejection before reading payload words.
+  key_hash: AtomicU64,
+  /// Creator-host half of `RepositoryId`.
+  repo_id_hi: AtomicU64,
+  /// Partition + counter half of `RepositoryId`.
+  repo_id_lo: AtomicU64,
+  /// Repository epoch in [`REPO_EPOCHS`] captured before rendering.
+  epoch: AtomicU64,
+  /// Policy version captured when rendered.
+  policy_version: AtomicU64,
+  /// Monotonic write order counter for victim selection inside a 4-way set.
+  write_order: AtomicU64,
+  /// Encoded payload length in bytes (`<= SHARED_SLOT_BYTES`).
+  payload_len: AtomicU64,
+  /// Fixed-size atomic word payload buffer (`SHARED_SLOT_BYTES` bytes).
+  payload: Box<[AtomicU64]>,
+}
+
+impl SharedSmallSlot {
+  fn new() -> Self {
+    let payload: Vec<AtomicU64> = (0..SHARED_SLOT_WORDS).map(|_| AtomicU64::new(0)).collect();
+    Self {
+      seq: AtomicU64::new(0),
+      key_hash: AtomicU64::new(0),
+      repo_id_hi: AtomicU64::new(0),
+      repo_id_lo: AtomicU64::new(0),
+      epoch: AtomicU64::new(0),
+      policy_version: AtomicU64::new(0),
+      write_order: AtomicU64::new(0),
+      payload_len: AtomicU64::new(0),
+      payload: payload.into_boxed_slice(),
+    }
+  }
+}
+
+/// RAII guard restoring an acquired [`SharedSmallSlot`] seqlock sequence to even on drop so a
+/// writer can never leave a slot wedged odd.
+struct SlotWriteGuard<'a> {
+  slot: &'a SharedSmallSlot,
+  done_seq: u64,
+}
+
+impl Drop for SlotWriteGuard<'_> {
+  fn drop(&mut self) {
+    self.slot.seq.store(self.done_seq, Ordering::Release);
+  }
+}
+
+/// Process-wide lazily allocated 4-way set-associative Read-Anywhere small-cache table.
+struct SharedSmallTable {
+  slots: Box<[SharedSmallSlot]>,
+  write_clock: PaddedEpoch,
+}
+
+impl SharedSmallTable {
+  fn new() -> Self {
+    let slots: Vec<SharedSmallSlot> = (0..SHARED_TOTAL_SLOTS)
+      .map(|_| SharedSmallSlot::new())
+      .collect();
+    Self {
+      slots: slots.into_boxed_slice(),
+      write_clock: PaddedEpoch(AtomicU64::new(1)),
+    }
+  }
+}
+
+/// Per-process keyed SipHash-1-3 state hashing [`WireKey`]s into [`SHARED_SMALL`] buckets.
+static SHARED_SMALL_HASHER: OnceLock<RandomState> = OnceLock::new();
+/// Lazily initialized Read-Anywhere shared small-cache table (0 B RSS until first Hg HTTP publish).
+static SHARED_SMALL: OnceLock<SharedSmallTable> = OnceLock::new();
+
+/// Computes a keyed 64-bit hash of `key` for [`SHARED_SMALL`] set selection and fast rejection.
+fn shared_key_hash(key: &WireKey) -> u64 {
+  SHARED_SMALL_HASHER
+    .get_or_init(RandomState::new)
+    .hash_one(key)
+}
+
+/// Returns the first slot index of the 4-way set for `key_hash`.
+fn shared_set_start(key_hash: u64) -> usize {
+  let sets = u64::try_from(SHARED_SETS).unwrap_or(1);
+  let set = usize::try_from(key_hash.checked_rem(sets).unwrap_or(0)).unwrap_or(0);
+  set.saturating_mul(SHARED_WAYS)
+}
+
+/// Copies `len` bytes out of `slot.payload` via `Relaxed` 64-bit atomic loads.
+fn copy_slot_bytes(slot: &SharedSmallSlot, len: usize) -> Option<Vec<u8>> {
+  let words = len.div_ceil(WORD_BYTES);
+  let slice = slot.payload.get(..words)?;
+  let mut out = Vec::with_capacity(words.saturating_mul(WORD_BYTES));
+  for word in slice {
+    out.extend_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
+  }
+  out.truncate(len);
+  Some(out)
+}
+
+/// Copies `bytes` into `slot.payload` via `Relaxed` 64-bit atomic stores.
+fn write_slot_bytes(slot: &SharedSmallSlot, bytes: &[u8]) {
+  for (index, chunk) in bytes.chunks(WORD_BYTES).enumerate() {
+    let mut buf = [0u8; WORD_BYTES];
+    if let Some(dst) = buf.get_mut(..chunk.len()) {
+      dst.copy_from_slice(chunk);
+    }
+    if let Some(word) = slot.payload.get(index) {
+      word.store(u64::from_le_bytes(buf), Ordering::Relaxed);
+    }
+  }
+}
+
+/// Decodes and validates one [`SharedWireRecord`] copied from a consistent seqlock snapshot.
+fn decode_shared_record(
+  bytes: &[u8],
+  key: &WireKey,
+  repo_id: RepositoryId,
+  policy_version: u64,
+) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
+  let mut cursor = bytes;
+  let record = SharedWireRecord::decode(&mut cursor).ok()?;
+  if !cursor.is_empty()
+    || record.key != *key
+    || record.repository.id != repo_id
+    || record.repository.policy.version != policy_version
+  {
+    return None;
+  }
+  Some((
+    record.repository,
+    slates_hg::http::MEDIA_TYPE_V1,
+    record.body,
+    policy_version,
+  ))
+}
+
+/// Attempts one wait-free Boehm-2012 fence-to-fence seqlock read from `slot`.
+fn read_shared_slot(
+  slot: &SharedSmallSlot,
+  key: &WireKey,
+  key_hash: u64,
+) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
+  let s1 = slot.seq.load(Ordering::Acquire);
+  if s1 == 0 || (s1 & 1) != 0 || slot.key_hash.load(Ordering::Relaxed) != key_hash {
+    return None;
+  }
+  let repo_id = join_repo_id(
+    slot.repo_id_hi.load(Ordering::Relaxed),
+    slot.repo_id_lo.load(Ordering::Relaxed),
+  );
+  let epoch = slot.epoch.load(Ordering::Relaxed);
+  let policy_version = slot.policy_version.load(Ordering::Relaxed);
+  let len = usize::try_from(slot.payload_len.load(Ordering::Relaxed)).ok()?;
+  if len == 0 || len > SHARED_SLOT_BYTES || current_epoch(repo_id) != epoch {
+    return None;
+  }
+  let bytes = copy_slot_bytes(slot, len)?;
+  core::sync::atomic::fence(Ordering::Acquire);
+  let s2 = slot.seq.load(Ordering::Relaxed);
+  if s1 != s2 || current_epoch(repo_id) != epoch {
+    return None;
+  }
+  decode_shared_record(&bytes, key, repo_id, policy_version)
+}
+
+/// Wait-free Read-Anywhere lookup across the 4-way set in [`SHARED_SMALL`] (zero shared writes).
+fn lookup_shared_small(key: &WireKey) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
+  let table = SHARED_SMALL.get()?;
+  let key_hash = shared_key_hash(key);
+  let start = shared_set_start(key_hash);
+  let ways = table.slots.get(start..start.saturating_add(SHARED_WAYS))?;
+  for slot in ways {
+    if let Some(hit) = read_shared_slot(slot, key, key_hash) {
+      return Some(hit);
+    }
+  }
+  None
+}
+
+/// Ranks a candidate way in a 4-way set for replacement: lower tuple wins
+/// `(tier: 0=same key, 1=empty, 2=stale epoch, 3=live LRU; write_order)`.
+fn slot_victim_rank(
+  slot: &SharedSmallSlot,
+  key_hash: u64,
+  repo_id: RepositoryId,
+) -> Option<(u8, u64)> {
+  let seq = slot.seq.load(Ordering::Acquire);
+  if (seq & 1) != 0 || seq.checked_add(SEQLOCK_STEP).is_none() {
+    return None;
+  }
+  if seq == 0 {
+    return Some((1, 0));
+  }
+  let slot_repo = join_repo_id(
+    slot.repo_id_hi.load(Ordering::Relaxed),
+    slot.repo_id_lo.load(Ordering::Relaxed),
+  );
+  let slot_hash = slot.key_hash.load(Ordering::Relaxed);
+  let slot_epoch = slot.epoch.load(Ordering::Relaxed);
+  let order = slot.write_order.load(Ordering::Relaxed);
+  if slot_hash == key_hash && slot_repo == repo_id {
+    return Some((0, order));
+  }
+  /// Shape: victim priority tier for generation-stale slots (evicted before live entries).
+  const STALE_TIER: u8 = 2;
+  /// Shape: victim priority tier for live entries (evicted oldest `write_order` first).
+  const LIVE_TIER: u8 = 3;
+  if current_epoch(slot_repo) != slot_epoch {
+    Some((STALE_TIER, order))
+  } else {
+    Some((LIVE_TIER, order))
+  }
+}
+
+/// Attempts a non-blocking seqlock claim (`s -> s + 1`) on `slot`.
+fn try_claim_slot(slot: &SharedSmallSlot) -> Option<SlotWriteGuard<'_>> {
+  let seq = slot.seq.load(Ordering::Acquire);
+  if (seq & 1) != 0 {
+    return None;
+  }
+  let writing = seq.checked_add(1)?;
+  let done_seq = seq.checked_add(SEQLOCK_STEP)?;
+  slot
+    .seq
+    .compare_exchange(seq, writing, Ordering::Acquire, Ordering::Relaxed)
+    .ok()?;
+  Some(SlotWriteGuard { slot, done_seq })
+}
+
+/// Synchronously publishes one wire-encoded entry into [`SHARED_SMALL`] with zero `Control::Spawn`,
+/// zero blocking, and zero per-shard duplication.
+fn publish_shared_small(key: &WireKey, entry: &SmallEntry) {
+  if entry.media_type != slates_hg::http::MEDIA_TYPE_V1 {
+    return;
+  }
+  let record = SharedWireRecord {
+    key: key.clone(),
+    repository: entry.repository.clone(),
+    body: entry.body.clone(),
+  };
+  let mut encoded = Vec::new();
+  record.encode(&mut encoded);
+  if encoded.is_empty() || encoded.len() > SHARED_SLOT_BYTES {
+    record_wire_shared_skipped();
+    return;
+  }
+  let table = SHARED_SMALL.get_or_init(SharedSmallTable::new);
+  let key_hash = shared_key_hash(key);
+  let start = shared_set_start(key_hash);
+  let Some(ways) = table.slots.get(start..start.saturating_add(SHARED_WAYS)) else {
+    record_wire_shared_skipped();
+    return;
+  };
+  let mut candidates: Vec<((u8, u64), usize)> = ways
+    .iter()
+    .enumerate()
+    .filter_map(|(idx, slot)| {
+      slot_victim_rank(slot, key_hash, entry.repo_id).map(|rank| (rank, idx))
+    })
+    .collect();
+  candidates.sort_unstable_by_key(|(rank, _)| *rank);
+  for (_, idx) in candidates {
+    let Some(slot) = ways.get(idx) else {
+      continue;
+    };
+    let Some(_guard) = try_claim_slot(slot) else {
+      continue;
+    };
+    // Boehm 2012 §4: writer release fence between odd `seq` store and relaxed payload writes
+    // synchronizes-with the reader's acquire fence before its second `seq` load.
+    core::sync::atomic::fence(Ordering::Release);
+    let (hi, lo) = split_repo_id(entry.repo_id);
+    let order = table.write_clock.0.fetch_add(1, Ordering::Relaxed);
+    slot.payload_len.store(0, Ordering::Relaxed);
+    slot.key_hash.store(key_hash, Ordering::Relaxed);
+    slot.repo_id_hi.store(hi, Ordering::Relaxed);
+    slot.repo_id_lo.store(lo, Ordering::Relaxed);
+    slot.epoch.store(entry.epoch, Ordering::Relaxed);
+    slot
+      .policy_version
+      .store(entry.policy_version, Ordering::Relaxed);
+    slot.write_order.store(order, Ordering::Relaxed);
+    write_slot_bytes(slot, &encoded);
+    if current_epoch(entry.repo_id) == entry.epoch {
+      let len = u64::try_from(encoded.len()).unwrap_or(0);
+      slot.payload_len.store(len, Ordering::Relaxed);
+    }
+    return;
+  }
+  record_wire_shared_skipped();
 }
 
 /// Kind of bulk Mercurial clone payload cached on the owner shard.
@@ -451,6 +1094,17 @@ pub(crate) struct BulkKey {
   pub(crate) variant: Vec<u8>,
 }
 
+/// Typed failure reading a chunk from a pinned [`BulkLease`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BulkLeaseError {
+  /// The shard-local bulk cache was already mutably borrowed on this thread.
+  CacheBusy,
+  /// The leased slot id was absent from this shard's bulk cache.
+  MissingSlot,
+  /// The requested byte offset exceeded the leased payload length.
+  OutOfBounds,
+}
+
 /// One pinned immutable bulk clone payload on the owner shard.
 struct BulkSlot {
   key: BulkKey,
@@ -458,17 +1112,27 @@ struct BulkSlot {
   policy_version: u64,
   media_type: &'static [u8],
   body: Vec<u8>,
+  /// Accounted heap capacity (`body.capacity()`).
+  charged: usize,
+  /// Bytes charged against this shard's live `ShardBudget` (`0` off-shard in unit tests).
+  shard_charged: u64,
   last_used: u64,
   readers: u64,
   retired: bool,
 }
 
-/// Bounded owner-shard cache of immutable bulk clone payloads pinned by [`BulkLease`] handles.
+/// Bounded owner-shard cache of immutable bulk clone payloads pinned by [`BulkLease`] handles,
+/// tracking both cached slots and in-flight [`BulkRecorder`] buffers against the shard budget and
+/// enforcing at most one active recorder per [`BulkKey`].
 #[derive(Default)]
 struct ShardBulkCache {
   slots: BTreeMap<u64, BulkSlot>,
   live_index: BTreeMap<BulkKey, u64>,
+  active_recorders: BTreeSet<BulkKey>,
   used_bytes: usize,
+  recording_bytes: usize,
+  shard_charged_bytes: u64,
+  pending_shard_release: u64,
   next_slot: u64,
   tick: u64,
   #[cfg(test)]
@@ -481,6 +1145,70 @@ impl ShardBulkCache {
     self.tick
   }
 
+  /// Total bytes held by cached slots plus in-flight recorders.
+  fn total_used(&self) -> usize {
+    self.used_bytes.saturating_add(self.recording_bytes)
+  }
+
+  /// Queues `bytes` previously charged to `ShardBudget` for release.
+  fn queue_shard_release(&mut self, bytes: u64) {
+    self.pending_shard_release = self.pending_shard_release.saturating_add(bytes);
+  }
+
+  /// Releases any queued `ShardBudget` bytes directly into `state.store.budget`.
+  fn flush_shard_releases_in(&mut self, state: &mut ShardState) {
+    let to_release = self.pending_shard_release;
+    if to_release == 0 {
+      return;
+    }
+    state
+      .store
+      .budget
+      .release(slates_mem::budget::Reservation { bytes: to_release });
+    self.pending_shard_release = 0;
+    self.shard_charged_bytes = self.shard_charged_bytes.saturating_sub(to_release);
+  }
+
+  /// Releases any queued `ShardBudget` bytes when shard state is not already borrowed on this thread.
+  fn flush_shard_releases(&mut self) {
+    let to_release = self.pending_shard_release;
+    if to_release == 0 {
+      return;
+    }
+    if crate::state::with_state(|state| {
+      state
+        .store
+        .budget
+        .release(slates_mem::budget::Reservation { bytes: to_release });
+    })
+    .is_some()
+    {
+      self.pending_shard_release = 0;
+      self.shard_charged_bytes = self.shard_charged_bytes.saturating_sub(to_release);
+    }
+  }
+
+  /// Charges `delta` bytes against the live `ShardBudget` when running on a shard thread (netting
+  /// against queued releases first); returns `Ok(charged_to_shard)` (`0` in off-shard unit tests).
+  fn charge_shard(&mut self, delta: u64) -> Result<u64, ()> {
+    if delta == 0 {
+      return Ok(0);
+    }
+    self.flush_shard_releases();
+    if delta <= self.pending_shard_release {
+      self.pending_shard_release = self.pending_shard_release.saturating_sub(delta);
+      return Ok(delta);
+    }
+    match crate::state::with_state(|state| state.store.grow(delta)) {
+      Some(Ok(_)) => {
+        self.shard_charged_bytes = self.shard_charged_bytes.saturating_add(delta);
+        Ok(delta)
+      }
+      Some(Err(_)) => Err(()),
+      None => Ok(0),
+    }
+  }
+
   /// Drops `slot_id` when it has zero active readers; otherwise marks it retired so the final
   /// [`BulkLease::drop`] frees it.
   fn retire_slot(&mut self, slot_id: u64) {
@@ -489,7 +1217,8 @@ impl ShardBulkCache {
       slot.readers == 0
     });
     if drop_now && let Some(slot) = self.slots.remove(&slot_id) {
-      self.used_bytes = self.used_bytes.saturating_sub(slot.body.len());
+      self.used_bytes = self.used_bytes.saturating_sub(slot.charged);
+      self.queue_shard_release(slot.shard_charged);
     }
   }
 
@@ -507,8 +1236,11 @@ impl ShardBulkCache {
     }
   }
 
-  /// Evicts stale then unpinned LRU slots until `needed` bytes fit within `cap`.
+  /// Evicts stale then unpinned LRU slots ONLY when `total_used + needed > cap`.
   fn make_room(&mut self, needed: usize, cap: usize) {
+    if self.total_used().saturating_add(needed) <= cap {
+      return;
+    }
     let stale: Vec<(BulkKey, u64)> = self
       .live_index
       .iter()
@@ -524,7 +1256,7 @@ impl ShardBulkCache {
       self.live_index.remove(&key);
       self.retire_slot(slot_id);
     }
-    while self.used_bytes.saturating_add(needed) > cap {
+    while self.total_used().saturating_add(needed) > cap {
       let Some((key, slot_id)) = self
         .live_index
         .iter()
@@ -540,34 +1272,57 @@ impl ShardBulkCache {
       self.live_index.remove(&key);
       self.retire_slot(slot_id);
     }
+    self.flush_shard_releases();
   }
 
-  /// Inserts a completed bulk payload if still fresh and within `cap`.
-  fn insert(
+  /// Effective cap after applying any test override.
+  fn effective_cap(&self, cap: usize) -> usize {
+    #[cfg(test)]
+    if let Some(override_cap) = self.cap_override {
+      return override_cap;
+    }
+    cap
+  }
+
+  /// Reserves `delta` additional bytes for an active [`BulkRecorder`] within `cap` and
+  /// `ShardBudget`, evicting stale/unpinned slots if needed.
+  fn reserve_recording(&mut self, delta: usize, cap: usize) -> Option<u64> {
+    if delta == 0 {
+      return Some(0);
+    }
+    let cap = self.effective_cap(cap);
+    self.make_room(delta, cap);
+    if self.total_used().saturating_add(delta) > cap {
+      return None;
+    }
+    let delta_u64 = u64::try_from(delta).ok()?;
+    let shard_charged = self.charge_shard(delta_u64).ok()?;
+    self.recording_bytes = self.recording_bytes.saturating_add(delta);
+    Some(shard_charged)
+  }
+
+  /// Releases `bytes` / `shard_bytes` previously reserved for an active [`BulkRecorder`].
+  fn release_recording(&mut self, bytes: usize, shard_bytes: u64) {
+    self.recording_bytes = self.recording_bytes.saturating_sub(bytes);
+    self.queue_shard_release(shard_bytes);
+    self.flush_shard_releases();
+  }
+
+  /// Inserts a pre-charged bulk slot without double-charging `ShardBudget`.
+  fn store_charged_slot(
     &mut self,
     key: BulkKey,
-    epoch: u64,
-    policy_version: u64,
-    media_type: &'static [u8],
+    (epoch, policy_version, media_type): (u64, u64, &'static [u8]),
     body: Vec<u8>,
-    cap: usize,
-  ) -> bool {
-    #[cfg(test)]
-    let cap = self.cap_override.unwrap_or(cap);
-    if body.len() > cap || current_epoch(key.repo_id) != epoch {
-      return false;
-    }
+    (charged, shard_charged): (usize, u64),
+  ) {
     if let Some(old_slot) = self.live_index.remove(&key) {
       self.retire_slot(old_slot);
-    }
-    self.make_room(body.len(), cap);
-    if self.used_bytes.saturating_add(body.len()) > cap {
-      return false;
     }
     self.next_slot = self.next_slot.saturating_add(1);
     let slot_id = self.next_slot;
     let last_used = self.next_tick();
-    self.used_bytes = self.used_bytes.saturating_add(body.len());
+    self.used_bytes = self.used_bytes.saturating_add(charged);
     self.live_index.insert(key.clone(), slot_id);
     self.slots.insert(
       slot_id,
@@ -577,10 +1332,102 @@ impl ShardBulkCache {
         policy_version,
         media_type,
         body,
+        charged,
+        shard_charged,
         last_used,
         readers: 0,
         retired: false,
       },
+    );
+    self.flush_shard_releases();
+  }
+
+  /// Inserts a completed bulk payload if still fresh, within `cap`, and admitted by `ShardBudget`.
+  fn insert(
+    &mut self,
+    key: BulkKey,
+    epoch: u64,
+    policy_version: u64,
+    media_type: &'static [u8],
+    mut body: Vec<u8>,
+    cap: usize,
+  ) -> bool {
+    let cap = self.effective_cap(cap);
+    body.shrink_to_fit();
+    let charged = body.capacity();
+    if charged > cap || current_epoch(key.repo_id) != epoch {
+      return false;
+    }
+    if let Some(old_slot) = self.live_index.remove(&key) {
+      self.retire_slot(old_slot);
+    }
+    self.make_room(charged, cap);
+    if self.total_used().saturating_add(charged) > cap {
+      return false;
+    }
+    let Ok(delta_u64) = u64::try_from(charged) else {
+      return false;
+    };
+    let Ok(shard_charged) = self.charge_shard(delta_u64) else {
+      return false;
+    };
+    self.store_charged_slot(
+      key,
+      (epoch, policy_version, media_type),
+      body,
+      (charged, shard_charged),
+    );
+    true
+  }
+
+  /// Commits a completed [`BulkRecorder`], transferring its already-charged capacity seamlessly to
+  /// a cached [`BulkSlot`] and releasing excess tail capacity back to `ShardBudget`.
+  fn commit_recorder(
+    &mut self,
+    key: BulkKey,
+    (epoch, policy_version, media_type, limit): (u64, u64, &'static [u8], usize),
+    mut body: Vec<u8>,
+    (charged, shard_charged): (usize, u64),
+  ) -> bool {
+    self.active_recorders.remove(&key);
+    self.recording_bytes = self.recording_bytes.saturating_sub(charged);
+    if key.kind == BulkKind::StreamOut && body == b"1\n" {
+      self.queue_shard_release(shard_charged);
+      self.flush_shard_releases();
+      return false;
+    }
+    let cap = self.effective_cap(limit);
+    body.shrink_to_fit();
+    let final_cap = body.capacity();
+    let final_shard = if shard_charged > 0 {
+      let want = u64::try_from(final_cap).unwrap_or(shard_charged);
+      let excess = shard_charged.saturating_sub(want);
+      self.queue_shard_release(excess);
+      shard_charged.saturating_sub(excess)
+    } else {
+      0
+    };
+    if final_cap > cap || current_epoch(key.repo_id) != epoch {
+      self.queue_shard_release(final_shard);
+      self.flush_shard_releases();
+      record_bulk_refused();
+      return false;
+    }
+    if let Some(old_slot) = self.live_index.remove(&key) {
+      self.retire_slot(old_slot);
+    }
+    self.make_room(final_cap, cap);
+    if self.total_used().saturating_add(final_cap) > cap {
+      self.queue_shard_release(final_shard);
+      self.flush_shard_releases();
+      record_bulk_refused();
+      return false;
+    }
+    self.store_charged_slot(
+      key,
+      (epoch, policy_version, media_type),
+      body,
+      (final_cap, final_shard),
     );
     true
   }
@@ -592,6 +1439,7 @@ impl ShardBulkCache {
     epoch: u64,
     policy_version: u64,
   ) -> Option<(u64, &'static [u8], usize)> {
+    self.flush_shard_releases();
     let slot_id = *self.live_index.get(key)?;
     let valid = self.slots.get(&slot_id).is_some_and(|slot| {
       !slot.retired
@@ -602,6 +1450,7 @@ impl ShardBulkCache {
     if !valid {
       self.live_index.remove(key);
       self.retire_slot(slot_id);
+      self.flush_shard_releases();
       return None;
     }
     let tick = self.next_tick();
@@ -618,17 +1467,154 @@ impl ShardBulkCache {
       slot.retired && slot.readers == 0
     });
     if drop_now && let Some(slot) = self.slots.remove(&slot_id) {
-      self.used_bytes = self.used_bytes.saturating_sub(slot.body.len());
+      self.used_bytes = self.used_bytes.saturating_sub(slot.charged);
+      self.queue_shard_release(slot.shard_charged);
     }
+    self.flush_shard_releases();
   }
 }
 
-/// RAII lease keeping an owner-shard bulk cache slot alive while streaming chunks to a client
-/// (zero full-payload copies, zero `Arc`, zero locks).
+/// `!Send` owner-shard bulk payload recorder enforcing single-recorder-per-key deduplication,
+/// live `ShardBudget` capacity accounting, and automatic rollback on drop.
+pub(crate) struct BulkRecorder {
+  key: BulkKey,
+  epoch: u64,
+  policy_version: u64,
+  media_type: &'static [u8],
+  body: Vec<u8>,
+  limit: usize,
+  charged: usize,
+  shard_charged: u64,
+  active: bool,
+  _not_send: PhantomData<*const ()>,
+}
+
+impl BulkRecorder {
+  /// Grows `self.body` to at least `target` while charging exact `Vec::capacity()` deltas against
+  /// [`ShardBulkCache`] and live `ShardBudget`.
+  fn try_grow_to(&mut self, target: usize) -> bool {
+    let delta = target.saturating_sub(self.charged);
+    let reserved = HG_BULK_CACHE.with(|cell| {
+      cell
+        .try_borrow_mut()
+        .ok()?
+        .reserve_recording(delta, self.limit)
+    });
+    let Some(shard_delta) = reserved else {
+      return false;
+    };
+    if self
+      .body
+      .try_reserve_exact(target.saturating_sub(self.body.len()))
+      .is_err()
+    {
+      HG_BULK_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+          cache.release_recording(delta, shard_delta);
+        }
+      });
+      return false;
+    }
+    self.charged = self.charged.saturating_add(delta);
+    self.shard_charged = self.shard_charged.saturating_add(shard_delta);
+    let actual = self.body.capacity();
+    if actual > self.charged {
+      let extra = actual.saturating_sub(self.charged);
+      let extra_res = HG_BULK_CACHE.with(|cell| {
+        cell
+          .try_borrow_mut()
+          .ok()?
+          .reserve_recording(extra, self.limit)
+      });
+      let Some(extra_shard) = extra_res else {
+        return false;
+      };
+      self.charged = actual;
+      self.shard_charged = self.shard_charged.saturating_add(extra_shard);
+    }
+    true
+  }
+
+  /// Appends `slice` while staying within `self.limit` and the shard's live budget; returns
+  /// `false` (and counts [`HG_BULK_CACHE_REFUSED`]) if refused or if the repository epoch moved.
+  pub(crate) fn extend(&mut self, slice: &[u8]) -> bool {
+    if slice.is_empty() {
+      return true;
+    }
+    if current_epoch(self.key.repo_id) != self.epoch {
+      record_bulk_refused();
+      return false;
+    }
+    let Some(needed) = self.body.len().checked_add(slice.len()) else {
+      record_bulk_refused();
+      return false;
+    };
+    if needed > self.limit {
+      record_bulk_refused();
+      return false;
+    }
+    if needed > self.body.capacity() {
+      let target = self
+        .body
+        .capacity()
+        .saturating_mul(BULK_GROWTH_FACTOR)
+        .max(needed)
+        .min(self.limit);
+      let grown = self.try_grow_to(target) || (target > needed && self.try_grow_to(needed));
+      if !grown {
+        record_bulk_refused();
+        return false;
+      }
+    }
+    self.body.extend_from_slice(slice);
+    true
+  }
+
+  /// Commits the recorded bulk payload into [`HG_BULK_CACHE`] (releasing its active-recorder slot
+  /// and reconciling its budget charge); returns whether the payload was cached.
+  pub(crate) fn finish(mut self) -> bool {
+    self.active = false;
+    let key = self.key.clone();
+    let meta = (self.epoch, self.policy_version, self.media_type, self.limit);
+    let body = core::mem::take(&mut self.body);
+    let charges = (self.charged, self.shard_charged);
+    self.charged = 0;
+    self.shard_charged = 0;
+    HG_BULK_CACHE.with(|cell| {
+      cell
+        .try_borrow_mut()
+        .ok()
+        .is_some_and(|mut c| c.commit_recorder(key, meta, body, charges))
+    })
+  }
+}
+
+impl Drop for BulkRecorder {
+  fn drop(&mut self) {
+    if !self.active {
+      return;
+    }
+    self.active = false;
+    let charged = self.charged;
+    let shard_charged = self.shard_charged;
+    self.charged = 0;
+    self.shard_charged = 0;
+    HG_BULK_CACHE.with(|cell| {
+      if let Ok(mut cache) = cell.try_borrow_mut() {
+        cache.active_recorders.remove(&self.key);
+        cache.release_recording(charged, shard_charged);
+      }
+    });
+  }
+}
+
+/// `!Send` RAII lease keeping an owner-shard bulk cache slot alive while streaming chunks to a
+/// client (zero full-payload copies, zero `Arc`, zero locks, compile-time shard affinity).
 pub(crate) struct BulkLease {
   slot_id: u64,
   media_type: &'static [u8],
   total_len: usize,
+  _not_send: PhantomData<*const ()>,
 }
 
 impl BulkLease {
@@ -642,20 +1628,30 @@ impl BulkLease {
     self.total_len
   }
 
-  /// Appends up to `max_bytes` starting at `offset` into `out`, returning the new offset.
-  pub(crate) fn copy_chunk(&self, offset: usize, max_bytes: usize, out: &mut Vec<u8>) -> usize {
+  /// Appends up to `max_bytes` starting at `offset` into `out`, returning the new offset or a
+  /// typed [`BulkLeaseError`] so a missing slot or busy borrow never looks like clean EOF.
+  pub(crate) fn copy_chunk(
+    &self,
+    offset: usize,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+  ) -> Result<usize, BulkLeaseError> {
     HG_BULK_CACHE.with(|cell| {
       let Ok(cache) = cell.try_borrow() else {
-        return self.total_len;
+        return Err(BulkLeaseError::CacheBusy);
       };
       let Some(slot) = cache.slots.get(&self.slot_id) else {
-        return self.total_len;
+        return Err(BulkLeaseError::MissingSlot);
       };
-      let end = offset.saturating_add(max_bytes).min(slot.body.len());
-      if let Some(slice) = slot.body.get(offset..end) {
-        out.extend_from_slice(slice);
+      if offset > slot.body.len() {
+        return Err(BulkLeaseError::OutOfBounds);
       }
-      end
+      let end = offset.saturating_add(max_bytes).min(slot.body.len());
+      let Some(slice) = slot.body.get(offset..end) else {
+        return Err(BulkLeaseError::OutOfBounds);
+      };
+      out.extend_from_slice(slice);
+      Ok(end)
     })
   }
 }
@@ -672,31 +1668,38 @@ impl Drop for BulkLease {
 }
 
 thread_local! {
-  /// Per-shard bounded LRU cache of small pre-rendered Hg wire responses (Read-Anywhere).
+  /// Per-shard bounded O(1) LRU cache of small pre-rendered Hg wire responses.
   static HG_SMALL_CACHE: RefCell<ShardSmallCache> = RefCell::new(ShardSmallCache::default());
   /// Owner-shard bounded cache of immutable bulk clone payloads (`stream_out`, `stream2`, `bundle2`).
   static HG_BULK_CACHE: RefCell<ShardBulkCache> = RefCell::new(ShardBulkCache::default());
 }
 
-/// Looks up `key` in this shard's small wire cache, returning `(repository, media_type, body,
-/// policy_version)` when the entry's generation still matches [`REPO_EPOCHS`].
+/// Looks up `key` in this shard's small wire cache, falling through to the lock-free shared
+/// Read-Anywhere seqlock table ([`SHARED_SMALL`]), validating `REPO_EPOCHS` on every hit.
 pub(crate) fn lookup_small(
   key: &WireKey,
 ) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
-  HG_SMALL_CACHE.with(|cell| cell.try_borrow_mut().ok()?.get(key))
+  let local = HG_SMALL_CACHE.with(|cell| {
+    let mut cache = cell.try_borrow_mut().ok()?;
+    if cache.index.is_empty() {
+      return None;
+    }
+    cache.get(key)
+  });
+  local.or_else(|| lookup_shared_small(key))
 }
 
 /// Inserts `(key, entry)` into this shard's small wire cache and, when newly published for this
-/// epoch and within `max_fanout_bytes`, fans a copy to sibling shards over their bounded control
-/// channels so future reads on ANY accepting shard hit locally with zero cross-shard hops.
+/// epoch and within `max_shared_bytes`, publishes one copy into [`SHARED_SMALL`] synchronously so
+/// future reads on ANY shard hit lock-free with zero `Control::Spawn` fan-out.
 pub(crate) fn publish_small(
   key: WireKey,
   entry: SmallEntry,
   cap_bytes: usize,
-  max_fanout_bytes: usize,
+  max_shared_bytes: usize,
 ) {
-  let fanout_eligible = entry.bytes <= max_fanout_bytes;
-  let fanout_payload = fanout_eligible.then(|| (key.clone(), entry.clone()));
+  let shared_eligible = entry.bytes <= max_shared_bytes;
+  let shared_payload = shared_eligible.then(|| (key.clone(), entry.clone()));
   let newly_stored = HG_SMALL_CACHE.with(|cell| {
     cell
       .try_borrow_mut()
@@ -706,40 +1709,50 @@ pub(crate) fn publish_small(
   if !newly_stored {
     return;
   }
-  let Some((fan_key, fan_entry)) = fanout_payload else {
-    return;
-  };
-  let siblings: Vec<u16> = crate::state::with_state(|state| {
-    state
-      .shards
-      .iter()
-      .copied()
-      .filter(|&shard| shard != state.shard)
-      .collect()
-  })
-  .unwrap_or_default();
-  for shard in siblings {
-    let k = fan_key.clone();
-    let e = fan_entry.clone();
-    let request = slates_rt::task::SpawnRequest::new(
-      Box::pin(async move {
-        let local_cap =
-          crate::state::with_state(|state| small_cache_cap_bytes(state)).unwrap_or(cap_bytes);
-        HG_SMALL_CACHE.with(|cell| {
-          if let Ok(mut cache) = cell.try_borrow_mut() {
-            let _ = cache.insert(k, e, local_cap);
-          }
-        });
-      }),
-      None,
-    );
-    // Best-effort non-blocking fan-out: if a sibling's control channel is momentarily full,
-    // its next read simply falls through to the owner shard without blocking or failing.
-    let _ = slates_rt::registry::send_control(
-      shard,
-      slates_rt::control::Control::Spawn(Box::new(request)),
-    );
+  if let Some((shared_key, shared_entry)) = shared_payload {
+    publish_shared_small(&shared_key, &shared_entry);
   }
+}
+
+/// Starts a budgeted [`BulkRecorder`] for `key` on this owner shard when no other concurrent
+/// stream is already recording `key` and `cap_bytes > 0`.
+pub(crate) fn begin_bulk_recorder(
+  key: BulkKey,
+  epoch: u64,
+  policy_version: u64,
+  media_type: &'static [u8],
+  cap_bytes: usize,
+) -> Option<BulkRecorder> {
+  if cap_bytes == 0 || current_epoch(key.repo_id) != epoch {
+    return None;
+  }
+  let claimed = HG_BULK_CACHE.with(|cell| {
+    let Ok(mut cache) = cell.try_borrow_mut() else {
+      return None;
+    };
+    cache.flush_shard_releases();
+    if cache.active_recorders.contains(&key) {
+      return Some(false);
+    }
+    cache.active_recorders.insert(key.clone());
+    Some(true)
+  })?;
+  if !claimed {
+    record_bulk_dedup_skipped();
+    return None;
+  }
+  Some(BulkRecorder {
+    key,
+    epoch,
+    policy_version,
+    media_type,
+    body: Vec::new(),
+    limit: cap_bytes,
+    charged: 0,
+    shard_charged: 0,
+    active: true,
+    _not_send: PhantomData,
+  })
 }
 
 /// Leases a pinned bulk clone payload matching `(key, epoch, policy_version)` on this owner shard.
@@ -751,11 +1764,14 @@ pub(crate) fn lease_bulk(key: &BulkKey, epoch: u64, policy_version: u64) -> Opti
       slot_id,
       media_type,
       total_len,
+      _not_send: PhantomData,
     })
   })
 }
 
-/// Inserts a completed bulk clone payload into this owner shard's bounded cache.
+/// Inserts a completed bulk clone payload into this owner shard's bounded cache, counting refusals
+/// under [`HG_BULK_CACHE_REFUSED`].
+#[cfg(test)]
 pub(crate) fn insert_bulk(
   key: BulkKey,
   epoch: u64,
@@ -764,12 +1780,16 @@ pub(crate) fn insert_bulk(
   body: Vec<u8>,
   cap_bytes: usize,
 ) -> bool {
-  HG_BULK_CACHE.with(|cell| {
+  let ok = HG_BULK_CACHE.with(|cell| {
     cell
       .try_borrow_mut()
       .ok()
       .is_some_and(|mut c| c.insert(key, epoch, policy_version, media_type, body, cap_bytes))
-  })
+  });
+  if !ok {
+    record_bulk_refused();
+  }
+  ok
 }
 
 #[cfg(test)]
@@ -797,17 +1817,31 @@ pub(crate) fn bulk_used_bytes_for_test() -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn bulk_recording_bytes_for_test() -> usize {
+  HG_BULK_CACHE.with(|cell| cell.borrow().recording_bytes)
+}
+
+#[cfg(test)]
 pub(crate) fn clear_local_for_test() {
   HG_SMALL_CACHE.with(|cell| {
     let mut c = cell.borrow_mut();
-    c.entries.clear();
+    c.nodes.clear();
+    c.free.clear();
+    c.index.clear();
+    c.by_repo.clear();
+    c.head = None;
+    c.tail = None;
     c.used_bytes = 0;
   });
   HG_BULK_CACHE.with(|cell| {
     let mut c = cell.borrow_mut();
     c.slots.clear();
     c.live_index.clear();
+    c.active_recorders.clear();
     c.used_bytes = 0;
+    c.recording_bytes = 0;
+    c.pending_shard_release = 0;
+    c.shard_charged_bytes = 0;
   });
 }
 
@@ -1603,6 +2637,7 @@ mod tests {
     );
 
     verify_off_owner_refusals(&mut site);
+    invalidate_repo(repo_id);
     clear_local_for_test();
   }
 
@@ -1739,7 +2774,9 @@ mod tests {
     let mut streamed = Vec::new();
     let mut off = 0;
     while off < lease_a.total_len() {
-      off = lease_a.copy_chunk(off, 64, &mut streamed);
+      off = lease_a
+        .copy_chunk(off, 64, &mut streamed)
+        .expect("leased bulk chunk copy succeeds");
     }
     let used_while_leased = bulk_used_bytes_for_test();
     drop(lease_a);
@@ -1751,6 +2788,7 @@ mod tests {
       vec![b'B'; 300],
       bulk_cap,
     );
+    let refused_before = super::hg_bulk_cache_refused();
     let oversized = insert_bulk(
       bk1.clone(),
       new_epoch,
@@ -1767,9 +2805,10 @@ mod tests {
         used_while_leased == payload_a.len(),
         ok_b,
         oversized,
+        super::hg_bulk_cache_refused() > refused_before,
         bulk_used_bytes_for_test() <= bulk_cap,
       ),
-      (true, true, true, true, true, false, true)
+      (true, true, true, true, true, false, true, true)
     );
     set_bulk_cap_for_test(None);
   }
@@ -2065,5 +3104,372 @@ mod tests {
       "readmission host_epoch advance must invalidate off-owner cache"
     );
     daemon.stop();
+  }
+
+  /// A-953 (readmission owner-shard-only yield race): do warm an off-owner shard's Read-Anywhere
+  /// cache for a Mercurial repository owned by partition 1, then install a re-admission placement
+  /// (`host_epoch + 1`) on the OWNER shard ONLY (mirroring asynchronous per-shard placement
+  /// delivery while off-owner shard 0 still carries the old `host_epoch`). Expect off-owner cache
+  /// lookup to return `None` immediately so requests reach the owner's `307` (`elsewhere()`).
+  #[test]
+  fn owner_shard_yield_without_off_owner_install_immediately_invalidates_off_owner_cache() {
+    let (daemon, port, name) = start_daemon();
+    let made = history_of(&[("c0", "a.txt", b"yield-race\n", None, "default")]);
+    hg_unbundle_post(port, &name, &history_bundle(&made, &[0]));
+    let expected_body = format!("{}\n", crate::verbs::hex_of(&made[0].node)).into_bytes();
+
+    let warm = hg_get(port, &format!("/{name}?cmd=heads"), Some(OWNER_TOKEN), &[]);
+    assert_eq!((warm.0, warm.2), (200, expected_body.clone()));
+    let repo_id = wait_off_owner_warm(&daemon, &name);
+    assert_eq!(
+      probe_off_owner_heads(&daemon, &name, owner_principal(), OWNER_TOKEN),
+      Some(expected_body)
+    );
+
+    let yielded = crate::daemon::observe_at(&daemon, REPO_PARTITION, move |state| {
+      let mut next = state.fleet.configuration().clone();
+      next.host_epoch = slates_db::register::HostEpoch(next.host_epoch.0.saturating_add(1));
+      let members = state.fleet.members().to_vec();
+      crate::readmission::install_placement(state, next, &members);
+      state.yielded_repositories.contains(&repo_id)
+    });
+    assert!(
+      yielded,
+      "owner shard must hold the repository yielded after its placement install"
+    );
+
+    let after = probe_off_owner_heads(&daemon, &name, owner_principal(), OWNER_TOKEN);
+    daemon.stop();
+    assert_eq!(
+      after, None,
+      "off-owner shard must not serve a cached reply after owner-shard yield"
+    );
+  }
+
+  fn insert_numbered_small(
+    cache: &mut super::ShardSmallCache,
+    repo: RepositoryId,
+    record: &RepositoryRecord,
+    namespace: u64,
+    serial: u64,
+  ) {
+    let key = WireKey {
+      namespace,
+      repo_name: record.name.clone(),
+      cmd: WireCmd::Listkeys,
+      args: serial.to_le_bytes().to_vec(),
+    };
+    let entry = SmallEntry::new(
+      &key,
+      repo,
+      current_epoch(repo),
+      record.clone(),
+      slates_hg::http::MEDIA_TYPE_V1,
+      b"1\n".to_vec(),
+    );
+    let _ = cache.insert(key, entry, usize::MAX);
+  }
+
+  fn build_heavy_policy_record(repo: RepositoryId) -> RepositoryRecord {
+    let mut record = test_record(repo, "heavy/policy");
+    for n in 0..64u32 {
+      record.policy.rules.push(slates_db::catalog::PolicyRule {
+        names: slates_db::catalog::PolicyNames::Branches,
+        pattern: format!("release/branch-{n:04}-{}", "x".repeat(64)),
+        right: slates_db::catalog::PolicyRight::Read,
+        effect: slates_db::catalog::PolicyEffect::Allow,
+        who: slates_db::catalog::PolicyWho::Anyone,
+      });
+      record.policy.signers.push(vec![0xaa; 128]);
+    }
+    record
+  }
+
+  /// A-953 (O(1) small-cache insert/eviction and real `RepositoryRecord` memory accounting): do
+  /// fill `ShardSmallCache` past 20,000 distinct entries and measure 200-insert batches at 1k, 5k,
+  /// and 20k held entries, plus verify `evict_repo` removes only the target repo and that a
+  /// `RepositoryRecord` carrying large `rules`/`hooks`/`signers` is charged its real heap bytes.
+  #[test]
+  fn small_cache_o1_insert_eviction_and_exact_repository_record_accounting() {
+    let repo_a = RepositoryId { bytes: [0x61; 16] };
+    let repo_b = RepositoryId { bytes: [0x62; 16] };
+    let record_a = test_record(repo_a, "scale/a");
+    let record_b = test_record(repo_b, "scale/b");
+
+    let mut cache = super::ShardSmallCache::default();
+    let mut inserted = 0u64;
+    let mut per_insert_ns = Vec::new();
+    for held in [1_000u64, 5_000, 20_000] {
+      while inserted < held {
+        insert_numbered_small(&mut cache, repo_a, &record_a, 1, inserted);
+        inserted += 1;
+      }
+      let start = std::time::Instant::now();
+      for probe in 0..200u64 {
+        insert_numbered_small(&mut cache, repo_a, &record_a, 2, inserted + probe);
+      }
+      inserted += 200;
+      per_insert_ns.push((cache.index.len(), start.elapsed().as_nanos() / 200));
+    }
+    let first_ns = per_insert_ns.first().map_or(1, |t| t.1.max(1));
+    let last_ns = per_insert_ns.last().map_or(0, |t| t.1);
+    let key_b = WireKey {
+      namespace: 3,
+      repo_name: "scale/b".into(),
+      cmd: WireCmd::Heads,
+      args: Vec::new(),
+    };
+    let entry_b = SmallEntry::new(
+      &key_b,
+      repo_b,
+      current_epoch(repo_b),
+      record_b,
+      slates_hg::http::MEDIA_TYPE_V1,
+      b"head\n".to_vec(),
+    );
+    let expected_b_bytes = entry_b.bytes;
+    let inserted_b = cache.insert(key_b.clone(), entry_b, usize::MAX);
+    cache.evict_repo(repo_a);
+
+    let heavy_key = WireKey {
+      namespace: 4,
+      repo_name: "heavy/policy".into(),
+      cmd: WireCmd::Heads,
+      args: Vec::new(),
+    };
+    let heavy_entry = SmallEntry::new(
+      &heavy_key,
+      repo_b,
+      current_epoch(repo_b),
+      build_heavy_policy_record(repo_b),
+      slates_hg::http::MEDIA_TYPE_V1,
+      b"h\n".to_vec(),
+    );
+    let heavy_bytes = heavy_entry.bytes;
+    let tight_cap = heavy_bytes.saturating_sub(1);
+    let heavy_accepted = cache.insert(heavy_key, heavy_entry, tight_cap);
+
+    assert_eq!(
+      (
+        inserted >= 20_000,
+        last_ns < first_ns.saturating_mul(10),
+        inserted_b,
+        cache.index.len(),
+        cache.used_bytes,
+        cache.get(&key_b).is_some(),
+        heavy_bytes > 12_000,
+        heavy_accepted,
+      ),
+      (true, true, true, 1, expected_b_bytes, true, true, false),
+      "o1 timings={per_insert_ns:?}, heavy_bytes={heavy_bytes}"
+    );
+  }
+
+  /// A-953 (`BulkLease` `!Send` + explicit typed error on missing slot / busy borrow): do lease a
+  /// cached bulk slot, force a busy mutable borrow (`CacheBusy`), clear the local bulk cache to
+  /// drop the slot (`MissingSlot`), and verify out-of-bounds offsets (`OutOfBounds`). Expect typed
+  /// `Err(BulkLeaseError::*)` rather than silent `Ok(total_len)` EOF.
+  #[test]
+  fn bulk_lease_missing_slot_and_busy_borrow_return_typed_errors() {
+    // Compile-time `!Send` check on `BulkLease` and `BulkRecorder`: if either type ever became
+    // `Send`, both `AmbiguousIfSend<()>` and `AmbiguousIfSend<IfSend>` would match and fail to
+    // compile (the `static_assertions::assert_not_impl_any!` pattern).
+    trait AmbiguousIfSend<A> {
+      fn check_not_send() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    struct IfSend;
+    impl<T: Send + ?Sized> AmbiguousIfSend<IfSend> for T {}
+    <super::BulkLease as AmbiguousIfSend<_>>::check_not_send();
+    <super::BulkRecorder as AmbiguousIfSend<_>>::check_not_send();
+
+    clear_local_for_test();
+    let repo_id = RepositoryId { bytes: [0x88; 16] };
+    let epoch = current_epoch(repo_id);
+    let key = BulkKey {
+      namespace: 0x1ea5_e001,
+      repo_id,
+      kind: BulkKind::StreamOut,
+      variant: b"err-check".to_vec(),
+    };
+    let payload = b"0123456789abcdef".to_vec();
+    assert!(insert_bulk(
+      key.clone(),
+      epoch,
+      1,
+      slates_hg::http::MEDIA_TYPE_V1,
+      payload.clone(),
+      4096,
+    ));
+    let lease = lease_bulk(&key, epoch, 1).expect("lease succeeds");
+    let mut out = Vec::new();
+    assert_eq!(lease.copy_chunk(0, 8, &mut out), Ok(8));
+    assert_eq!(out, b"01234567");
+    assert_eq!(
+      lease.copy_chunk(payload.len().saturating_add(1), 8, &mut out),
+      Err(super::BulkLeaseError::OutOfBounds)
+    );
+    super::HG_BULK_CACHE.with(|cell| {
+      let _busy = cell.borrow_mut();
+      assert_eq!(
+        lease.copy_chunk(8, 8, &mut out),
+        Err(super::BulkLeaseError::CacheBusy)
+      );
+    });
+    clear_local_for_test();
+    assert_eq!(
+      lease.copy_chunk(8, 8, &mut out),
+      Err(super::BulkLeaseError::MissingSlot)
+    );
+    drop(lease);
+    clear_local_for_test();
+  }
+
+  /// A-953 (single active `BulkRecorder` per key, live budget accounting, rollback on drop, and
+  /// counted refusals): do start one recorder for a key, attempt a concurrent second recorder for
+  /// the same key, grow the recorder past cap to verify refusal counting and automatic rollback on
+  /// drop, then complete a fresh recorder and verify `lease_bulk` serves the exact payload.
+  #[test]
+  fn bulk_recorder_dedups_concurrent_cold_clones_and_enforces_cap() {
+    clear_local_for_test();
+    let repo_id = RepositoryId { bytes: [0x99; 16] };
+    let epoch = current_epoch(repo_id);
+    let key = BulkKey {
+      namespace: 0xde00_b001,
+      repo_id,
+      kind: BulkKind::FullBundle2,
+      variant: b"clone".to_vec(),
+    };
+    let cap = 256;
+    set_bulk_cap_for_test(Some(cap));
+    let dedup_before = super::hg_bulk_cache_dedup_skipped();
+    let refused_before = super::hg_bulk_cache_refused();
+
+    let mut rec1 =
+      super::begin_bulk_recorder(key.clone(), epoch, 1, slates_hg::http::MEDIA_TYPE_V1, cap)
+        .expect("first recorder claims key");
+    let dup_none =
+      super::begin_bulk_recorder(key.clone(), epoch, 1, slates_hg::http::MEDIA_TYPE_V1, cap)
+        .is_none();
+    let dedup_moved = super::hg_bulk_cache_dedup_skipped() > dedup_before;
+    let first_ok = rec1.extend(&[b'A'; 128]);
+    let rec_bytes_mid = super::bulk_recording_bytes_for_test();
+    let overflow_ok = rec1.extend(&[b'B'; 200]);
+    let refused_moved = super::hg_bulk_cache_refused() > refused_before;
+    drop(rec1);
+    let rec_bytes_after_drop = super::bulk_recording_bytes_for_test();
+
+    let mut rec2 =
+      super::begin_bulk_recorder(key.clone(), epoch, 1, slates_hg::http::MEDIA_TYPE_V1, cap)
+        .expect("key unlocked after previous recorder dropped");
+    let committed = rec2.extend(b"hello-") && rec2.extend(b"recorded-bundle2") && rec2.finish();
+    let rec_bytes_after_commit = super::bulk_recording_bytes_for_test();
+    let lease = lease_bulk(&key, epoch, 1).expect("committed recorder payload is leaseable");
+    let mut got = Vec::new();
+    let end = lease
+      .copy_chunk(0, lease.total_len(), &mut got)
+      .expect("copy committed bulk payload");
+    drop(lease);
+    set_bulk_cap_for_test(None);
+    clear_local_for_test();
+
+    assert_eq!(
+      (
+        dup_none,
+        dedup_moved,
+        first_ok,
+        rec_bytes_mid >= 128 && rec_bytes_mid <= cap,
+        overflow_ok,
+        refused_moved,
+        rec_bytes_after_drop,
+        committed,
+        rec_bytes_after_commit,
+        end,
+        got,
+      ),
+      (
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
+        0,
+        true,
+        0,
+        22,
+        b"hello-recorded-bundle2".to_vec(),
+      )
+    );
+  }
+
+  /// A-953 (high-cardinality discovery exclusion): do issue `?cmd=known` and node-bearing
+  /// `?cmd=batch` requests against a real two-shard daemon alongside low-cardinality `heads` and
+  /// `batch(heads;listkeys bookmarks)`. Expect `known` and node-bearing `batch` to answer `200`
+  /// accurately while NEVER moving `hg_wire_cache_hits` or `hg_wire_cache_misses`, whereas
+  /// low-cardinality commands hit the Read-Anywhere cache cleanly.
+  #[test]
+  fn known_and_node_bearing_batch_bypass_small_cache() {
+    let (daemon, port, name) = start_daemon();
+    let made = history_of(&[("c0", "a.txt", b"known-bypass\n", None, "default")]);
+    hg_unbundle_post(port, &name, &history_bundle(&made, &[0]));
+    let tip_hex = crate::verbs::hex_of(&made[0].node);
+
+    let before_hits = daemon_counter_sum(&daemon, HG_WIRE_CACHE_HITS);
+    let before_misses = daemon_counter_sum(&daemon, super::HG_WIRE_CACHE_MISSES);
+    let known_q = format!("/{name}?cmd=known&nodes={tip_hex}");
+    let known_reply = hg_get(port, &known_q, Some(OWNER_TOKEN), &[]);
+    assert_eq!((known_reply.0, known_reply.2), (200, b"1".to_vec()));
+    let batch_known_q = format!("/{name}?cmd=batch&cmds=known+nodes%3D{tip_hex}");
+    let batch_known = hg_get(port, &batch_known_q, Some(OWNER_TOKEN), &[]);
+    assert_eq!((batch_known.0, batch_known.2), (200, b"1".to_vec()));
+    let batch_between_q = format!("/{name}?cmd=batch&cmds=between+pairs%3D{tip_hex}-{ZERO_HEX}");
+    let batch_between = hg_get(port, &batch_between_q, Some(OWNER_TOKEN), &[]);
+    assert_eq!(batch_between.0, 200);
+    assert_eq!(
+      (
+        daemon_counter_sum(&daemon, HG_WIRE_CACHE_HITS),
+        daemon_counter_sum(&daemon, super::HG_WIRE_CACHE_MISSES),
+      ),
+      (before_hits, before_misses),
+      "high-cardinality known/between/node-batch must never touch the small wire cache"
+    );
+
+    // Low-cardinality batch (`heads` + `listkeys namespace=bookmarks`) IS cached and hits.
+    let low_batch_q = format!("/{name}?cmd=batch&cmds=heads+%3Blistkeys+namespace%3Dbookmarks");
+    let b1 = hg_get(port, &low_batch_q, Some(OWNER_TOKEN), &[]);
+    let b2 = hg_get(port, &low_batch_q, Some(OWNER_TOKEN), &[]);
+    assert_twice_identical("low-cardinality batch", b1, b2);
+    assert!(daemon_counter_sum(&daemon, HG_WIRE_CACHE_HITS) > before_hits);
+    daemon.stop();
+  }
+
+  /// A-953 (`epoch_slot` mixes all 16 bytes of `RepositoryId`): do mint 64 distinct
+  /// `RepositoryId`s sharing the exact same creator-host high 8 bytes (`bytes[0..8]`) with
+  /// sequential partition/counter low 8 bytes, plus 64 periodic repeated-byte ids `[b; 16]`.
+  /// Expect both families to spread across many distinct `REPO_EPOCHS` cache lines.
+  #[test]
+  fn same_host_repository_ids_spread_across_epoch_slots() {
+    let mut same_host_slots = std::collections::BTreeSet::new();
+    for counter in 0..64u64 {
+      let mut bytes = [0u8; 16];
+      bytes[..8].copy_from_slice(&0x1234_5678_9abc_def0_u64.to_be_bytes());
+      bytes[8..].copy_from_slice(&counter.to_be_bytes());
+      same_host_slots.insert(super::epoch_slot(RepositoryId { bytes }));
+    }
+    assert!(
+      same_host_slots.len() >= 48,
+      "64 same-host repos should spread across >= 48 epoch slots, got {}",
+      same_host_slots.len()
+    );
+    let mut repeated_slots = std::collections::BTreeSet::new();
+    for byte in 0..64u8 {
+      repeated_slots.insert(super::epoch_slot(RepositoryId { bytes: [byte; 16] }));
+    }
+    assert!(
+      repeated_slots.len() >= 48,
+      "64 repeated-byte repo ids should spread across >= 48 epoch slots, got {}",
+      repeated_slots.len()
+    );
   }
 }

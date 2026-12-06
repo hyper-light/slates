@@ -77,7 +77,9 @@ use slates_http_edge::connection::{Fields, StatusMode};
 use slates_http_edge::credential;
 
 use super::git::{Authenticator, Located, Repositories, Unproven};
-use super::hg_cache::{self, BulkKey, BulkKind, BulkLease, SmallEntry, WireCmd, WireKey};
+use super::hg_cache::{
+  self, BulkKey, BulkKind, BulkLease, BulkRecorder, SmallEntry, WireCmd, WireKey,
+};
 use super::{Answer, ClientGone, Decided, Exchange, Failed, Site};
 use crate::repository::hg_push::Pushing;
 use crate::vcs_policy::{self, Right};
@@ -257,29 +259,6 @@ enum Made {
     /// Derived write chunk size (`reply_write_window`).
     chunk_bytes: usize,
   },
-}
-
-/// Bounded recorder teeing a streaming bulk clone answer (`stream_out`, `stream2`, full `bundle2`)
-/// so a clean completion at an unchanged epoch populates the owner-shard bulk cache.
-struct BulkRecorder {
-  key: BulkKey,
-  epoch: u64,
-  policy_version: u64,
-  media_type: &'static [u8],
-  body: Vec<u8>,
-  limit: usize,
-}
-
-impl BulkRecorder {
-  /// Appends `slice` while total length stays within `self.limit`; returns `false` if exceeded.
-  fn extend(&mut self, slice: &[u8]) -> bool {
-    let next = self.body.len().saturating_add(slice.len());
-    if next > self.limit {
-      return false;
-    }
-    self.body.extend_from_slice(slice);
-    true
-  }
 }
 
 /// Derived: reply write chunk target when uncontended: the edge's per-request client region room
@@ -1161,7 +1140,9 @@ impl<S: HgStores> Exchange for HgExchange<S> {
         offset,
         chunk_bytes,
       }) => {
-        let next = lease.copy_chunk(offset, chunk_bytes, out);
+        let next = lease
+          .copy_chunk(offset, chunk_bytes, out)
+          .map_err(|_| Failed(Status::INTERNAL_SERVER_ERROR))?;
         if next < lease.total_len() {
           self.answered = Some(Made::CachedBulk {
             lease,
@@ -1350,8 +1331,9 @@ impl<S: HgStores> HgExchange<S> {
     epoch
   }
 
-  /// Publishes a non-error `application/mercurial-0.1` wire reply into the small cache and fans it
-  /// to sibling shards when within the derived per-entry fan-out room.
+  /// Publishes a non-error `application/mercurial-0.1` wire reply into the shard's small cache
+  /// and synchronously publishes one Read-Anywhere copy into the lock-free shared seqlock table
+  /// when within the derived per-entry room.
   fn maybe_publish_small(
     &self,
     cache_ctx: Option<(u64, usize, usize)>,
@@ -1374,8 +1356,8 @@ impl<S: HgStores> HgExchange<S> {
       media_type,
       body.to_vec(),
     );
-    let max_fanout = usize::try_from(self.request_room).unwrap_or(usize::MAX);
-    hg_cache::publish_small(key, entry, small_cap, max_fanout);
+    let max_shared = usize::try_from(self.request_room).unwrap_or(usize::MAX);
+    hg_cache::publish_small(key, entry, small_cap, max_shared);
   }
 
   /// Starts a streamed reply (`stream_out`, `stream2`, `getbundle`, `lookup`) on a bulk cache
@@ -1411,14 +1393,8 @@ impl<S: HgStores> HgExchange<S> {
       return Err(Failed(Status::SERVICE_UNAVAILABLE));
     }
     if let (Some(key), Some((_, _, bulk_cap))) = (bulk_key, cache_ctx) {
-      self.bulk_recorder = Some(BulkRecorder {
-        key,
-        epoch,
-        policy_version: policy_ver,
-        media_type: streamed.media_type(),
-        body: Vec::new(),
-        limit: bulk_cap,
-      });
+      self.bulk_recorder =
+        hg_cache::begin_bulk_recorder(key, epoch, policy_ver, streamed.media_type(), bulk_cap);
     }
     self.generation = Some(generation);
     self.answered = Some(Made::Streamed(streamed));
@@ -1478,8 +1454,8 @@ impl<S: HgStores> HgExchange<S> {
     }
   }
 
-  /// Tees emitted reply bytes into `bulk_recorder`, dropping it on overflow and committing to the
-  /// owner-shard bulk cache when `done` is true.
+  /// Tees emitted reply bytes into `bulk_recorder`, dropping it on overflow (releasing its budget
+  /// reservation and active-key claim) and committing to the owner-shard bulk cache on completion.
   fn record_streamed_slice(&mut self, slice: &[u8], done: bool) {
     let Some(mut recorder) = self.bulk_recorder.take() else {
       return;
@@ -1491,17 +1467,7 @@ impl<S: HgStores> HgExchange<S> {
       self.bulk_recorder = Some(recorder);
       return;
     }
-    if recorder.key.kind == BulkKind::StreamOut && recorder.body == b"1\n" {
-      return;
-    }
-    let _ = hg_cache::insert_bulk(
-      recorder.key,
-      recorder.epoch,
-      recorder.policy_version,
-      recorder.media_type,
-      recorder.body,
-      recorder.limit,
-    );
+    let _cached = recorder.finish();
   }
 
   /// One turn of a streamed answer (A-745, §4.17.1 "A fetch's answer"): the repository's view lent for the turn alone,
@@ -1689,20 +1655,11 @@ async fn answered_pushkey<S: HgStores>(
 /// Format: 40 ASCII hex zeros encoding Mercurial's `NULL_NODE` in `getbundle` `common` arguments.
 const NULL_NODE_HEX: &[u8] = b"0000000000000000000000000000000000000000";
 
-/// Format: read-only Mercurial wire commands allowed inside a cacheable `batch` request (never
-/// `pushkey` or `unbundle`).
-const CACHEABLE_BATCH_COMMANDS: &[&[u8]] = &[
-  b"between",
-  b"branches",
-  b"branchmap",
-  b"capabilities",
-  b"heads",
-  b"hello",
-  b"known",
-  b"listkeys",
-  b"lookup",
-  b"protocaps",
-];
+/// Format: low-cardinality argument-free read-only Mercurial wire commands allowed inside a
+/// cacheable `batch` request (never `pushkey`, `unbundle`, `known`, `between`, `branches`, or
+/// `lookup`, so high-cardinality per-pull node queries never pollute the cache).
+const CACHEABLE_NOARG_BATCH_COMMANDS: &[&[u8]] =
+  &[b"branchmap", b"capabilities", b"heads", b"hello"];
 
 /// Format: read-only string commands eligible for the fast O(H)-`heads` batch path without
 /// `StoreWants`.
@@ -1737,8 +1694,9 @@ fn head_small_wire_key(
   request_small_wire_key(namespace, repo_name, &request, room)
 }
 
-/// Builds a [`WireKey`] from a parsed Mercurial HTTP request when the command is a cacheable
-/// small read-only wire command.
+/// Builds a [`WireKey`] from a parsed Mercurial HTTP request when the command is a low-cardinality
+/// deterministic read-only wire command (`heads`, `capabilities`, `branchmap`, `listkeys`, or
+/// non-node read-only `batch`; `known` and node-bearing batches are never cached).
 fn request_small_wire_key(
   namespace: u64,
   repo_name: &str,
@@ -1753,7 +1711,6 @@ fn request_small_wire_key(
     b"capabilities" => (WireCmd::Capabilities, Vec::new()),
     b"branchmap" => (WireCmd::Branchmap, Vec::new()),
     b"listkeys" => (WireCmd::Listkeys, fields.value(b"namespace")?.to_vec()),
-    b"known" => (WireCmd::Known, fields.value(b"nodes")?.to_vec()),
     b"batch" => {
       let cmds = fields.value(b"cmds").unwrap_or_default();
       if !is_cacheable_batch(cmds, room) {
@@ -1771,17 +1728,28 @@ fn request_small_wire_key(
   })
 }
 
-/// Whether every sub-call in a `batch` `cmds` payload is a read-only cacheable wire command.
+/// Whether one batch sub-call is a low-cardinality deterministic read-only command carrying no
+/// per-pull node arguments.
+fn is_cacheable_batch_call(call: &slates_hg::batch::Call<'_>) -> bool {
+  if CACHEABLE_NOARG_BATCH_COMMANDS.contains(&call.command) {
+    return call.arguments.is_empty();
+  }
+  call.command == b"listkeys"
+    && call.arguments.len() == 1
+    && call
+      .arguments
+      .first()
+      .is_some_and(|(name, _)| *name == b"namespace")
+}
+
+/// Whether every sub-call in a `batch` `cmds` payload is a low-cardinality cacheable read command.
 fn is_cacheable_batch(cmds: &[u8], room: u64) -> bool {
   let mut admission = Admission::new(room);
   let mut buf = Vec::new();
   let Ok(calls) = slates_hg::batch::calls(cmds, &mut admission, &mut buf) else {
     return false;
   };
-  !calls.is_empty()
-    && calls
-      .iter()
-      .all(|call| CACHEABLE_BATCH_COMMANDS.contains(&call.command))
+  !calls.is_empty() && calls.iter().all(is_cacheable_batch_call)
 }
 
 /// Encodes newest-first topological head nodes as Mercurial's `heads` wire reply (`hex ... \n`,

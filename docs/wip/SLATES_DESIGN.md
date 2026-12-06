@@ -15175,6 +15175,13 @@ struct HgIndex { changelog: Tables<HgChangelogRow>, manifests: Art<TreePath, Tab
    index in RAM at one register position (§4.17.1 "Reads"): one consistent cut of every line, bookmark and phase.
    Status (A-705): `lookup` served over both transports in 7.2's `revsymbol` order (`serve::lookup`); tags beyond `tip`
    owed.
+   Status (A-953): `HgIndex::topo_heads` maintains topological heads in O(log H) across `append_changesets` and is
+   unified into `discovery::head_revs` when the served view has no hidden/secret phase filter; low-cardinality
+   deterministic HTTP read commands (`heads`, `capabilities`, `branchmap`, `listkeys`, and non-node read-only `batch`)
+   are cached per-shard (O(1) intrusive-index LRU with exact `RepositoryRecord` heap accounting) and published
+   synchronously to a bounded lock-free 4-way Boehm-2012 fence-to-fence seqlock table (`SHARED_SMALL`, zero
+   `Control::Spawn` fan-out, zero per-shard duplication, zero `unsafe`) validated by cache-line-padded `REPO_EPOCHS`
+   while enforcing live credential authentication and `vcs_policy::reaches` ACLs on every Read-Anywhere hit.
 2. `getbundle` with `common` and `heads`: the missing changesets are the ancestors of `heads` that are not ancestors of
    `common`, in the served view (no secret and no hidden changeset), walked over revision numbers as Mercurial's own
    outgoing computation walks them [C: `exchange._computeoutgoing`].
@@ -15185,9 +15192,17 @@ struct HgIndex { changelog: Tables<HgChangelogRow>, manifests: Art<TreePath, Tab
    delta whose base qualifies is sent as held (in its stored compression to a client that accepts
    `delta-compression`); any other is computed once and held by the identity of what it encodes (§4.17.1 "Objects",
    item 2). A delta is an encoding for the wire: no verdict ever reads one.
+   Status (A-953): `render.rs` resolves delta bases via a per-table `RandomState`-keyed (SipHash-1-3) flat open-addressed
+   `FirstBase` table (load factor <= 0.5, O(1) average probes, immune to attacker-chosen colliding low bits of
+   `ContentId`), and uncontended HTTP clone replies emit up to a derived `reply_write_window` (256 KiB per-request
+   client region room floored by `slates_http::MAX_LINE`) per turn.
 5. A clone of heads the server has served before is one held artefact (the bundle for that head set's identity, or the
    stream of that view), sent from RAM; inline clone bundles (`get_cached_bundle_inline`, `clonebundles_manifest`)
    advertise it while it is held. Whether an artefact stays is learned (the table below).
+   Status (A-953): owner-shard `HG_BULK_CACHE` stores immutable `stream_out`, `stream2`, and full-clone `bundle2`
+   payloads once per owner shard, charged against `min(reserve_per_shard, admittable + held)` and live `ShardBudget`
+   for both cached slots and at-most-one-per-key `!Send` `BulkRecorder`s, pinned by `!Send` RAII `BulkLease` handles
+   returning typed `BulkLeaseError` on missing slot or busy borrow.
 
 **Push.** Each step names what it refuses; nothing takes effect before step 6.
 Status (A-729 part 1, the index's storage): a manifest is kept as its delta against the one before while its chain's
@@ -67912,3 +67927,24 @@ Applied in the same change to:
   - **Pre-polish diagnostic baseline & attribution (historical record):** pre-polish `d90c3f5af2` (measured on its earlier pre-A-950 parent `f40ceff6faf3`, `n = 4`) cut `hg_push_full_server_s` from `41.289 ± 0.606 s` to `14.321 ± 0.522 s` (`2.88×`) but regressed peak RSS by `+394.3 MiB` (`1,054.9 -> 1,449.2 MiB`); single-run non-quiesced `vmmap -summary` attribution (`+442.2 MiB`, `1,087.5 -> 1,529.7 MiB`) verified post-polish `arenas` dropped from `576.0 MiB` (9 extents) back to `320.0 MiB` (5 extents, exact `main` parity), `MALLOC_SMALL (empty)` fell from `97.5 MiB` to `1.0 MiB`, and end `Physical footprint` fell from `741.9 MiB` to `489.2 MiB` (`-54.2 MiB` below `main`'s `543.4 MiB`).
 - **Verification:** `cargo fmt --check`, `slates-hg --lib` (`502/502`), `slates-server --lib` (`repository::hg_` `58/58`, `vcs_http::hg` `12/12`, `vcs_store::hg_import` `14/14`, `vcs_http::daemon_edge::tests::a_pushs_file_lands_as_a_chunk_the_stream_copies_and_the_clone_decodes` `1/1`), and `ci/interop/hg-matrix.sh` (`30/30` PASS on 57,036-changeset `hg-src`).
 - **Applied in the same change to:** `crates/hg/src/{manifest,manifest_diff,node}.rs`, `crates/hg/src/push/{intake,intake_batch,intake_manifest,intake_patched,intake_tests}.rs`, `crates/server/src/repository/{hg_push,hg_run}.rs`, `crates/server/src/vcs_store/hg_sized.rs`, `docs/wip/{SLATES_DESIGN,GAPS,BENCHMARKS}.md`.
+
+---
+
+### A-953 — O(log H) maintained `HgIndex::topo_heads`, Read-Anywhere lock-free Mercurial wire cache, keyed `FirstBase`, 256 KiB clone write window, and budgeted owner-shard `HG_BULK_CACHE` (2026-12-06; §4.17.3 "Pull and clone", R2, R3, R4; updates A-619, A-650, A-680, A-745; `A-951`–`A-952` reserved by parallel lanes)
+
+- **Design:**
+  1. **O(log H) maintained topological heads (`crates/hg/src/index.rs`, `crates/hg/src/serve/{discovery.rs,indexed.rs,mod.rs}`, `crates/server/src/vcs_store/hg_view.rs`):** `HgIndex` maintains `topo_heads: BTreeSet<u32>` incrementally inside `append_changesets` (removing parent revisions and inserting the new revision in O(log H)) and exposes `topological_head_nodes` / `maintained_heads` unified directly inside `discovery::head_revs` when the served view has zero non-public phase roots and zero obsmarkers (`ServedViews::fast_heads`), avoiding O(N) full-changelog scans on `heads`, `branchmap`, `batch`, and full-clone `getbundle`.
+  2. **Read-Anywhere lock-free Mercurial small wire cache (`crates/server/src/vcs_http.rs`, `crates/server/src/vcs_http/{hg.rs,hg_cache.rs}`):**
+     - Caches ONLY low-cardinality deterministic HTTP read commands (`heads`, `capabilities`, `branchmap`, `listkeys`, and non-node read-only `batch`: argument-free `branchmap`/`capabilities`/`heads`/`hello` and single-`namespace` `listkeys`); high-cardinality `known` and node-bearing `batch` (`known`/`between`/`branches`/`lookup`) bypass the cache completely.
+     - Per-shard `ShardSmallCache` uses an O(1) intrusive index-based LRU arena + `HashMap<WireKey, usize>` + `by_repo: BTreeSet<(RepositoryId, usize)>` (zero O(N) scans on insert or `evict_repo`, zero `unsafe`) and accounts exact heap memory for every entry including `RepositoryRecord`'s `name`, `default_branch`, `owner`, `policy.rules`, `policy.hooks`, `policy.hooks_env`, and `policy.signers` (no magic 256 B estimate).
+     - Cross-shard Read-Anywhere visibility uses one lazily allocated 4-way set-associative lock-free seqlock table (`SHARED_SMALL`: `SHARED_SETS = MAX_SHARDS / 16` = 64 sets × 4 ways = 256 slots × `slates_http::MAX_LINE` = 8,000 B `AtomicU64` words ≈ 2 MiB total across the entire process) using the Boehm 2012 fence-to-fence seqlock protocol (`seq` even = readable, odd = writer active via non-blocking CAS + RAII `SlotWriteGuard` + writer `fence(Release)` before relaxed word stores + reader `fence(Acquire)` before reload) with `slates_wire::Wire` encoding — eliminating `Control::Spawn` fan-out, detached tasks, `Arc`/`Rc`/`Mutex`/`RwLock`, `unsafe`, and N-shard RAM duplication.
+     - Accepting shards validate hits in ~2 ns via one cache-line-padded `AtomicU64::load(Ordering::Acquire)` against `REPO_EPOCHS` (`EPOCH_SLOTS = MAX_SHARDS`, mixing all 16 bytes of `RepositoryId` via SplitMix64 so same-host and periodic ids spread across independent 128-byte cache lines) and still run live credential authentication (`ToolSites::authenticate_before_lookup`) and `vcs_policy::reaches` ACL enforcement before serving directly without `Answer::Move`.
+     - **Coherent invalidation (`crates/server/src/{readmission.rs,repository.rs,takeover.rs}`, `crates/server/src/vcs_store/{hg_import.rs,hg_made.rs,hg_sized.rs,hg_view.rs}`):** every Hg push (`unbundle`, `pushkey`, `batch(pushkey)`, SSH), import, made commit, rebuild, recount, live policy update (`SetRepositoryPolicy`), branch op, destroy, shard takeover (`track_owner_on_every_shard`, `forget_owner_on_every_shard`, adoption/rebuild), AND owner-shard host re-admission yield (`readmission::yield_repositories`) calls `hg_cache::invalidate_repo` / `invalidate_repo_in` (`AcqRel` bump of `REPO_EPOCHS` + immediate eviction/retirement + synchronous `ShardBudget` release), ensuring off-owner shards stop serving cached replies immediately even before installing an asynchronous placement message.
+  3. **Keyed `FirstBase` open-addressed delta-base table (`crates/hg/src/render.rs`):** replaces `BTreeMap<[u8; 32], u32>` with a flat power-of-two probe table (`FIRST_BASE_LOAD_FACTOR = 2`, load factor <= 0.5) keyed by a per-table `std::collections::hash_map::RandomState` (SipHash-1-3), keeping O(1) average probes while defeating adversarial low-bit `ContentId` collision attacks.
+  4. **256 KiB uncontended write window & single-copy budgeted `HG_BULK_CACHE` (`crates/server/src/vcs_http/{hg.rs,hg_cache.rs}`):** uncontended streamed replies emit up to `reply_write_window(request_room)` (per-request client region room, 256 KiB, floored by `slates_http::MAX_LINE`) per turn while still yielding at one shard quantum when sibling tasks wait. Owner-shard `HG_BULK_CACHE` caches immutable `stream_out`, `stream2`, and full-clone `bundle2` payloads once per owner shard, bounded by `min(reserve_per_shard, admittable + held)` (zero arbitrary `/ 2` divisor) and charging actual `Vec::capacity()` against live `ShardBudget` (`Store::grow` / `budget.release`) for BOTH cached `BulkSlot`s and in-flight `!Send` `BulkRecorder`s; at most one active `BulkRecorder` runs per `BulkKey` (deduplicating concurrent cold clones, counted under `HG_BULK_CACHE_DEDUP_SKIPPED`), refusals are counted under `HG_BULK_CACHE_REFUSED`, aborted recorders roll back automatically on `Drop`, and pinned `!Send` `BulkLease::copy_chunk` returns typed `Result<usize, BulkLeaseError>` (`CacheBusy`, `MissingSlot`, `OutOfBounds`) so missing slots or busy borrows never masquerade as clean EOF.
+- **Measured evidence (Apple M5 Max, 18 cores, 128 GiB RAM, macOS arm64, `2026-12-06`, dead-quiet Wave-2, `overloaded_rounds = 0`; full table in `docs/wip/BENCHMARKS.md`):**
+  - Concurrent `hg heads` (`N = 16`): `73.8 req/s` (`main`) → **`11,040 req/s`** (`p99 = 1.6 ms`, **`149x` `main`** / **`88x` tuned `stock_hg`**).
+  - Concurrent `hg heads` (`N = 64`): `74.4 req/s` (`main`) → **`9,756 req/s`** (`p99 = 5.5 ms`, **`130x` `main`** / **`79x` tuned `stock_hg`**).
+  - Incremental pull server time (`hg_pull_inc_server_s`): `5.5 ms` → **`3.7 ms`** (`p = 0.0286`).
+  - Compliance matrix `ci/interop/hg-matrix.sh`: **30/30 PASS** (peak RSS **81 MiB**).
+- **Applied in the same change to:** `crates/hg/src/{index.rs,render.rs,serve/{discovery.rs,indexed.rs,mod.rs}}`, `crates/server/src/{readmission.rs,repository.rs,takeover.rs,vcs_http.rs,vcs_http/{hg.rs,hg_cache.rs},vcs_store/{hg_import.rs,hg_made.rs,hg_sized.rs,hg_view.rs}}`, `docs/wip/{SLATES_DESIGN.md,GAPS.md,BENCHMARKS.md}`.

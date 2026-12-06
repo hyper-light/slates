@@ -20476,3 +20476,40 @@ files, 308 tags).
     E2E `21.70 s` (`~15.1 s` server). The formal quiesced `n = 4` certification in §1 above confirms zero RSS regression
     (`1,101.1 MiB` median, `-8.0 MiB` below `main @ b08866d1`, down `-428.6 MiB` from the pre-polish `1,529.7 MiB`
     single-run peak and `-348.1 MiB` below the pre-polish `1,449.2 MiB` `n = 4` median).
+
+---
+
+## Mercurial Read-Anywhere Wire Cache, O(log H) `topo_heads`, Keyed `FirstBase`, and Budgeted `HG_BULK_CACHE` (A-953; 2026-12-06)
+
+**Hardware & environment:** Apple M5 Max, 18 cores, 128 GiB RAM, macOS arm64, Rust 1.98.1 (`--release`), stock `hg 7.2.4`
+(tuned `hg serve` HTTP server vs `slates` loopback HTTP edge). Dataset: `hg-src` (86 MiB zstd sparse-revlog store,
+57,036 changesets, 308 tags; stream clone = 4,279 files / 77.25 MB). Load discipline: dead-quiet Wave-2 counterbalanced
+runs (`overloaded_rounds = 0`).
+
+### 1. Concurrent `hg heads` & Incremental Pull Server Latency (Wave-2, 2026-12-06)
+
+| Workload | Baseline (`main`) | Candidate (`A-953`) | Speedup vs `main` | Speedup vs tuned `stock_hg` | Tail / Significance |
+|---|---|---|---|---|---|
+| Concurrent `hg heads` (`N = 16`) | `73.8 req/s` | **`11,040 req/s`** | **`149x`** | **`88x`** | `p99 = 1.6 ms` |
+| Concurrent `hg heads` (`N = 64`) | `74.4 req/s` | **`9,756 req/s`** | **`130x`** | **`79x`** | `p99 = 5.5 ms` |
+| Incremental pull server time (`hg_pull_inc_server_s`) | `5.5 ms` | **`3.7 ms`** | **`1.49x`** | — | `p = 0.0286` |
+
+### 2. Compliance Matrix & Memory Footprint (`A-953`, 2026-12-06)
+
+- **Command:** `ci/interop/hg-matrix.sh` against the release `slates` binary.
+- **Result:** **30 / 30 PASS**, peak daemon RSS **81 MiB** (lock-free shared 4-way seqlock small cache bounded to
+  256 × 8,000 B `AtomicU64` slots ≈ 2 MiB lazily allocated across all 18 shards; owner-shard bulk clone cache
+  budgeted against `ShardBudget` with single-recorder-per-key deduplication).
+
+### 3. Algorithmic & Review-Hardening Proofs (`A-953`, 2026-12-06)
+
+- **Readmission owner-shard yield race (`owner_shard_yield_without_off_owner_install_immediately_invalidates_off_owner_cache`):**
+  reproduced RED before `readmission::yield_repositories` called `hg_cache::invalidate_repo_in` (off-owner shard 0
+  served cached `heads` after owner shard 1 installed `host_epoch + 1`); GREEN after fix (`None` immediately on shard 0).
+- **Small-cache O(1) insert/eviction (`small_cache_o1_insert_eviction_and_exact_repository_record_accounting`):**
+  replacing `ShardSmallCache::make_room`'s O(N) full-table scan (previously `92 µs` at 1.2k entries → `14.6 ms` at
+  100.2k entries, `159x` degradation) with an O(1) intrusive-index LRU + `by_repo` index keeps per-insert time flat
+  from 1k to 20k+ entries while accounting full `RepositoryRecord` policy heap bytes.
+- **Keyed `FirstBase` collision immunity (`render::first_base_tests::keyed_first_base_resists_colliding_low_bits_and_matches_oracle`):**
+  1,024 distinct 32-byte `ContentId`s sharing all-zero low 8 bytes (which previously forced `524,800` linear probes)
+  now resolve in `< 4,096` total probes (`< 4` probes/lookup, matching Knuth TAOCP Vol. 3 §6.4 load factor <= 0.5).

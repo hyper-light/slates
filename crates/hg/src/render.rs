@@ -28,7 +28,9 @@
 //! and a send pass ([`Streaming`]), until the changeset store keeps each revision's chunk as 7.2 stores it from its
 //! arrival (w-hg's piece (b)), which [`crate::revlog_chunk`] serves alike.
 
+use core::hash::BuildHasher;
 use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
 
 use slates_vcs::ContentStore;
 
@@ -647,34 +649,34 @@ pub fn answer_want(
 /// Vol. 3 §6.4, bounding average linear probes <= 1.5 and guaranteeing at least one empty slot).
 const FIRST_BASE_LOAD_FACTOR: usize = 2;
 
-/// Flat open-addressed delta-base lookup table indexed directly by BLAKE3 content-id prefix
-/// (uniformly distributed, zero SipHash and zero per-entry tree-node allocations), allocated only
-/// for logs that contain at least one delta revision (`row.base.is_some()`).
+/// Flat open-addressed delta-base lookup table keyed by a per-table random `RandomState`
+/// (SipHash-1-3, Aumasson & Bernstein INDOCRYPT'12) so an attacker with push rights cannot craft
+/// colliding BLAKE3 content-id low bits to trigger O(n²) probing, allocated only for logs that
+/// contain at least one delta revision (`row.base.is_some()`).
 #[derive(Debug)]
 enum FirstBase {
   /// No revision in this log carries a delta base.
   None,
   /// Power-of-two flat probe table mapping full-text BLAKE3 id to its first revision (`NONE` = empty).
-  Table(Vec<([u8; 32], u32)>),
+  Table {
+    hasher: RandomState,
+    entries: Vec<([u8; 32], u32)>,
+  },
 }
 
-/// Maps a 32-byte BLAKE3 content id to its starting slot in a power-of-two table of size `mask + 1`.
-fn first_base_slot(key: &[u8; 32], mask: usize) -> usize {
-  let word = u64::from_le_bytes(
-    key
-      .first_chunk::<{ core::mem::size_of::<u64>() }>()
-      .copied()
-      .unwrap_or_default(),
-  );
-  usize::try_from(word & u64::try_from(mask).unwrap_or(u64::MAX)).unwrap_or(0)
+/// Maps a 32-byte BLAKE3 content id to its starting slot in a power-of-two table of size `mask + 1`
+/// using the table's per-render keyed `RandomState`.
+fn first_base_slot(hasher: &RandomState, key: &[u8; 32], mask: usize) -> usize {
+  let digest = hasher.hash_one(key);
+  usize::try_from(digest & u64::try_from(mask).unwrap_or(u64::MAX)).unwrap_or(0)
 }
 
 /// Inserts `(key, rev)` into open-addressed `table` only if `key` is not already present.
-fn insert_first_base(table: &mut [([u8; 32], u32)], key: [u8; 32], rev: u32) {
+fn insert_first_base(hasher: &RandomState, table: &mut [([u8; 32], u32)], key: [u8; 32], rev: u32) {
   let Some(mask) = table.len().checked_sub(1) else {
     return;
   };
-  let mut slot = first_base_slot(&key, mask);
+  let mut slot = first_base_slot(hasher, &key, mask);
   for _ in 0..table.len() {
     let Some(entry) = table.get_mut(slot) else {
       return;
@@ -691,24 +693,29 @@ fn insert_first_base(table: &mut [([u8; 32], u32)], key: [u8; 32], rev: u32) {
 }
 
 impl FirstBase {
-  /// Looks up the first revision holding `base` text identity.
-  fn get(&self, base: &[u8; 32]) -> Option<u32> {
-    let Self::Table(table) = self else {
+  /// Looks up the first revision holding `base` text identity, returning `(rev, probes)`.
+  fn lookup_with_probes(&self, base: &[u8; 32]) -> Option<(u32, usize)> {
+    let Self::Table { hasher, entries } = self else {
       return None;
     };
-    let mask = table.len().checked_sub(1)?;
-    let mut slot = first_base_slot(base, mask);
-    for _ in 0..table.len() {
-      let (key, rev) = table.get(slot)?;
+    let mask = entries.len().checked_sub(1)?;
+    let mut slot = first_base_slot(hasher, base, mask);
+    for probes in 1..=entries.len() {
+      let (key, rev) = entries.get(slot)?;
       if *rev == NONE {
         return None;
       }
       if key == base {
-        return Some(*rev);
+        return Some((*rev, probes));
       }
       slot = slot.wrapping_add(1) & mask;
     }
     None
+  }
+
+  /// Looks up the first revision holding `base` text identity.
+  fn get(&self, base: &[u8; 32]) -> Option<u32> {
+    self.lookup_with_probes(base).map(|(rev, _)| rev)
   }
 }
 
@@ -1978,8 +1985,8 @@ fn changelog_servable(stored: &StoredLog) -> bool {
   })
 }
 
-/// Builds the flat open-addressed delta base lookup table only when at least one revision in the
-/// log carries a base.
+/// Builds the flat keyed open-addressed delta base lookup table only when at least one revision in
+/// the log carries a base.
 fn build_first_base(revisions: &[StoredRevision], any_based: bool) -> FirstBase {
   if !any_based || revisions.is_empty() {
     return FirstBase::None;
@@ -1990,11 +1997,12 @@ fn build_first_base(revisions: &[StoredRevision], any_based: bool) -> FirstBase 
     .checked_next_power_of_two()
     .unwrap_or(FIRST_BASE_LOAD_FACTOR)
     .max(FIRST_BASE_LOAD_FACTOR);
-  let mut table = vec![([0u8; 32], NONE); cap];
+  let hasher = RandomState::new();
+  let mut entries = vec![([0u8; 32], NONE); cap];
   for (rev, row) in (0_u32..).zip(revisions) {
-    insert_first_base(&mut table, row.text, rev);
+    insert_first_base(&hasher, &mut entries, row.text, rev);
   }
-  FirstBase::Table(table)
+  FirstBase::Table { hasher, entries }
 }
 
 /// The first log the walk writes: the first file log, else the manifest log, else the changelog; none for an empty
@@ -2497,4 +2505,66 @@ fn obsstore(
     out.extend_from_slice(body);
   }
   Ok((!out.is_empty()).then_some(out))
+}
+
+#[cfg(test)]
+mod first_base_tests {
+  use std::collections::BTreeMap;
+
+  use super::{FirstBase, StoredPlace, StoredRevision, build_first_base};
+
+  fn stored_row(text: [u8; 32], base: Option<[u8; 32]>) -> StoredRevision {
+    StoredRevision {
+      text,
+      base,
+      place: StoredPlace {
+        payload: [0u8; 32],
+        offset: 0,
+        len: 0,
+        chunk: false,
+      },
+    }
+  }
+
+  /// A-953: do build `FirstBase` over 1,024 distinct 32-byte text identities whose low 8 bytes are
+  /// all zero (adversarial prefix collision that forced `1024 * 1025 / 2 = 524,800` linear probes
+  /// when indexed directly by unkeyed low bits), plus duplicate entries and missing probes. Expect
+  /// exact agreement with a `BTreeMap` oracle (preserving the first revision for duplicates) and
+  /// O(1) average probe depth (`total_probes < count * 4`, bounding linear-probe DoS).
+  #[test]
+  fn keyed_first_base_resists_colliding_low_bits_and_matches_oracle() {
+    const COUNT: usize = 1_024;
+    let mut oracle = BTreeMap::new();
+    let mut rows = Vec::with_capacity(COUNT + 2);
+    for idx in 0..COUNT {
+      let mut key = [0u8; 32];
+      let tag = u64::try_from(idx).unwrap_or(0).to_le_bytes();
+      key[8..16].copy_from_slice(&tag);
+      key[24..32].copy_from_slice(&tag);
+      let rev = u32::try_from(idx).unwrap_or(0);
+      oracle.entry(key).or_insert(rev);
+      rows.push(stored_row(key, (idx > 0).then_some([0u8; 32])));
+    }
+    // Duplicate of revision 7 at a later revision: table must keep first revision (7).
+    let dup_key = rows[7].text;
+    rows.push(stored_row(dup_key, Some(dup_key)));
+
+    let table = build_first_base(&rows, true);
+    let mut total_probes = 0usize;
+    for (key, expected_rev) in &oracle {
+      let (found, probes) = table
+        .lookup_with_probes(key)
+        .expect("inserted colliding-prefix key must be found");
+      assert_eq!(found, *expected_rev);
+      total_probes = total_probes.saturating_add(probes);
+    }
+    assert_eq!(table.get(&dup_key), Some(7));
+    let absent = [0xffu8; 32];
+    assert_eq!(table.get(&absent), None);
+    assert!(
+      total_probes < COUNT.saturating_mul(4),
+      "keyed FirstBase probed {total_probes} slots across {COUNT} colliding-prefix keys (expected O(1)/lookup)"
+    );
+    assert!(matches!(build_first_base(&rows, false), FirstBase::None));
+  }
 }
