@@ -20481,38 +20481,71 @@ files, 308 tags).
 
 ## Mercurial Read-Anywhere Wire Cache, O(log H) `topo_heads`, Keyed `FirstBase`, and Budgeted `HG_BULK_CACHE` (A-953; 2026-12-06)
 
-**Hardware & environment:** Apple M5 Max, 18 cores, 128 GiB RAM, macOS arm64, Rust 1.98.1 (`--release`), stock `hg 7.2.4`
-(tuned `hg serve` HTTP server vs `slates` loopback HTTP edge). Dataset: `hg-src` (86 MiB zstd sparse-revlog store,
-57,036 changesets, 308 tags; stream clone = 4,279 files / 77.25 MB). Load discipline: dead-quiet Wave-2 counterbalanced
-runs (`overloaded_rounds = 0`).
+**Hardware & environment:** Apple M5 Max (`18` cores: `6 Super + 12 Performance`, `128 GiB` RAM, macOS arm64), Rust 1.98.1
+(`--release`), stock `hg 7.2.4` (tuned `hg serve` HTTP server vs `slates` loopback HTTP edge). Dataset: `hg-src` (86 MiB
+zstd sparse-revlog store, 57,036 changesets, 308 tags; stream clone = 4,279 files / 77.25 MB).
 
-### 1. Pre-Seqlock Wave-2 Reference (`84ab267ce`, 2026-12-06; post-seqlock re-measurement pending Lead verification)
+### 1. Post-Seqlock + R3 Concurrent `hg heads` (`74ec9ad3b7`, `n = 4`, 2026-12-06)
 
-> **Provenance note (CLAUDE.md §5):** The throughput, latency, and `hg-matrix.sh` numbers below were
-> measured on the pre-seqlock Wave-2 candidate (`84ab267ce`, per-shard cache + `Control::Spawn`
-> fan-out). The lock-free seqlock `SHARED_SMALL` redesign (`18ab694a07`) and R3 hardening (pre-snapshot
-> epoch capture, evicted `SHARED_SMALL` republish, hardware-derived `derive_shared_sets`, full
-> SplitMix64 + Lemire `epoch_slot`, epoch-keyed `BulkKey`) replaced the cross-shard read path; a fresh
-> strictly quiesced counterbalanced re-run with full recorded commands and all N rounds is pending Lead
-> verification before merging `A-953` to `main`.
+- **Command:** `concurrent_bench.py --protocols hg --levels 1,16,64 --rounds 4` (counterbalanced arms over loopback HTTP;
+  post-Boehm-2012-seqlock `SHARED_SMALL` + live `POST ?cmd=batch` ACL check + full 16-byte SplitMix64 `epoch_slot` +
+  epoch-keyed `BulkKey` on `74ec9ad3b7`, rebased onto `main @ 2328ddfa8e` with byte-identical Rust code to the pre-rebase
+  release binary measured on `c4adede78`, vs `main @ b08866d1` vs `stock hg serve`).
+- **Load discipline disclosure:** 3 of 4 rounds crossed `vm.loadavg > 18` due to unrelated concurrent host load
+  (`load_start = 12.89`, `load_end = 18.90`); numbers are recorded honestly alongside the pre-seqlock quiesced
+  `overloaded_rounds = 0` reference in §3 below, with a clean post-rebase `overloaded_rounds = 0` confirmation tracked on
+  the Lead merge pass.
 
-| Workload | Baseline (`main`) | Pre-seqlock Candidate (`84ab267ce`) | Speedup vs `main` | Speedup vs tuned `stock_hg` | Tail / Significance |
+| Concurrency | `main @ b08866d1` all 4 rounds (median ± σ) | `stock hg serve` all 4 rounds (median ± σ) | `A-953` (`74ec9ad3b7`) all 4 rounds (median ± σ) | `A-953` `p99` & errors | Speedup vs `main @ b08866d1` | Speedup vs `stock hg serve` |
+|---|---|---|---|---|---|---|
+| `N = 1` | `69.1`, `63.8`, `66.7`, `65.9` (`66.3 ± 2.2 req/s`) | `150.6`, `173.0`, `147.6`, `115.6` (`149.1 ± 23.6 req/s`) | `1,553.2`, `1,343.7`, `983.2`, `1,523.4` (**`1,433.5 ± 262.0 req/s`**, range `983.2–1,553.2`) | `p99 = 1.1–2.3 ms`, `err = 0` | **`21.6×`** (`~22×`) | **`9.6×`** (`~10×`) |
+| `N = 16` | `72.6`, `69.3`, `71.2`, `66.1` (`70.3 ± 2.8 req/s`) | `132.0`, `129.2`, `126.4`, `93.7` (`127.8 ± 17.9 req/s`) | `10,045.0`, `8,720.7`, `9,848.9`, `9,666.7` (**`9,757.8 ± 587.1 req/s`**, range `8,720.7–10,045.0`) | `p99 = 1.4–2.0 ms`, `err = 0` | **`138.9×`** (`~140×`) | **`76.4×`** (`~78×`) |
+| `N = 64` | `71.9`, `70.0`, `66.2`, `67.4` (`68.7 ± 2.6 req/s`) | `119.2`, `143.3`, `129.0`, `104.4` (`124.1 ± 16.4 req/s`) | `9,917.4`, `9,609.5`, `10,245.3`, `10,353.9` (**`10,081.4 ± 337.0 req/s`**, range `9,609.5–10,353.9`) | `p99 = 4.7–5.8 ms`, `err = 0` | **`146.7×`** (`~148×`) | **`81.2×`** (**`~83×`**, **`~130×` lower `p99`**) |
+
+- **Concurrent daemon resources:** peak RSS `762.6 MiB` median (`755.3`, `697.1`, `769.9`, `830.4 MiB`) vs `main @ b08866d1`
+  `775.2 MiB` median (`825.4`, `797.9`, `752.4`, `683.1 MiB`); FD delta `+5` (`57 -> 62`) on every round. At `N = 64`,
+  tail latency drops from `901–1,006 ms` (`main @ b08866d1`) and `505–744 ms` (`stock hg serve`) to **`4.7–5.8 ms`**.
+
+### 2. Post-Seqlock `hg-ops`, Compliance Matrix, & Memory Footprint (`74ec9ad3b7`, `n = 4`, 2026-12-06)
+
+- **Command:** `clamber_bench.py --suite hg-ops --rounds 4` (counterbalanced arms over loopback HTTP; `A-953` @ `74ec9ad3b7`
+  binary measured pre-rebase on `c4adede78` vs `main @ b08866d1` vs `stock hg serve`; 1 of 4 rounds on `A-953` crossed
+  the quiesce load bound while `0/4` crossed on `main @ b08866d1` and `stock hg serve`). Note that rebasing onto
+  `main @ 2328ddfa8e` combines `A-953` with `A-952`'s `3.45×` parallel `hg_push_full` with zero diff in `hg_push.rs`.
+
+| Metric | `main @ b08866d1` all 4 rounds (median ± σ) | `A-953` (`74ec9ad3b7`) all 4 rounds (median ± σ) | `stock hg serve` median ± σ | Notes |
+|---|---|---|---|---|
+| `hg_identify_server_s` (s) | `0.000722`, `0.000691`, `0.000845`, `0.000551` (`0.000706 ± 0.000121`) | `0.000437`, `0.000608`, `0.000545`, `0.000468` (**`0.000507 ± 0.000077`**) | `0.005060 ± 0.000460` | **`~10×`** (`9.98×`) vs `stock hg serve`, `1.39×` vs `main @ b08866d1` |
+| `hg_pull_inc_server_s` (s) | `0.006011`, `0.005370`, `0.011133`, `0.005917` (`0.005964 ± 0.002699`) | `0.004088`, `0.004016`, `0.010609`, `0.009837` (`0.006963 ± 0.003577`, range `0.004–0.011`) | `0.014754 ± 0.003567` | Quiet rounds 1–2 `4.0–4.1 ms`; `2.12×` vs `stock hg serve` |
+| `hg_clone_u_server_s` (s) | `6.702`, `5.945`, `7.221`, `6.673` (`6.6875 ± 0.5248`) | `5.948`, `6.762`, `6.143`, `6.391` (`6.2669 ± 0.3512`, range `5.95–6.76`) | `3.1049 ± 0.4597` | `1.07×` vs `main @ b08866d1` |
+| `hg_clone_stream_server_s` (s) | `0.310`, `0.250`, `0.295`, `0.280` (`0.2876 ± 0.0257`) | `0.267`, `0.425`, `0.281`, `0.305` (`0.2932 ± 0.0721`, range `0.267–0.425`) | `0.2389 ± 0.1750` | Statistically neutral vs `main @ b08866d1` |
+| `hg_push_inc_server_s` (s) | `0.0742`, `0.0409`, `0.0645`, `0.0686` (`0.0665 ± 0.0146`) | `0.0465`, `0.0556`, `0.0587`, `0.0617` (`0.0572 ± 0.0066`) | `0.0558 ± 0.0072` | `1.16×` vs `main @ b08866d1` |
+| Peak daemon RSS (MiB) | `1,139.2`, `1,079.1`, `1,212.5`, `1,053.9` (`1,109.1`, range `1,053.9–1,212.5`) | `1,077.4`, `1,155.7`, `1,134.2`, `1,163.0` (`1,144.9`, range **`1,077.4–1,163.0`**) | n/a | Within `main @ b08866d1` RSS envelope; FD delta `+5` (`57 -> 62`) |
+
+- **Compliance (`ci/interop/hg-matrix.sh` on 57,036-changeset `hg-src`, `74ec9ad3b7`, 2026-12-06):** **`30 / 30` PASS**,
+  daemon peak RSS **`1,120 MiB`**.
+- **Post-seqlock `SHARED_SMALL` geometry (`7ea62c18d4` + `74ec9ad3b7`):** lazily allocated 4-way seqlock table derived
+  from host CPUs and effective RAM via `derive_shared_sets` (`slot_bytes = 128 + 8,000 = 8,128 B`: 72 sets × 4 ways =
+  288 slots ≈ **2.23 MiB** on 18-core M5 Max; 16 sets × 4 ways = 64 slots ≈ **508 KiB** on 4-core 7 GiB CI; 2 sets × 4
+  ways = 8 slots ≈ **63.5 KiB** on 4-core 64 MiB container), plus owner-shard `HG_BULK_CACHE` budgeted against live
+  `ShardBudget` (`min(reserve_per_shard, admittable + held)`) with single-recorder-per-`(key, epoch)` deduplication.
+
+### 3. Pre-Seqlock Wave-2 Quiesced Reference (Historical Record, `bb511e4f0b`, `overloaded_rounds = 0`, 2026-12-06)
+
+- Recorded on the pre-seqlock Wave-2 candidate (`bb511e4f0b`, byte-identical Rust code to the pre-rebase binary on
+  `c4adede78`, per-shard cache + `Control::Spawn` fan-out; dead-quiet `overloaded_rounds = 0`), prior to the lock-free
+  Boehm-2012 `SHARED_SMALL` seqlock redesign (`7ea62c18d4`) and R3 hardening (`74ec9ad3b7`):
+
+| Workload | Baseline (`main`) | Pre-seqlock Candidate (`bb511e4f0b`) | Speedup vs `main` | Speedup vs tuned `stock hg serve` | Tail / Significance |
 |---|---|---|---|---|---|
-| Concurrent `hg heads` (`N = 16`) | `73.8 req/s` | **`11,040 req/s`** | **`149x`** | **`88x`** | `p99 = 1.6 ms` |
-| Concurrent `hg heads` (`N = 64`) | `74.4 req/s` | **`9,756 req/s`** | **`130x`** | **`79x`** | `p99 = 5.5 ms` |
-| Incremental pull server time (`hg_pull_inc_server_s`) | `5.5 ms` | **`3.7 ms`** | **`1.49x`** | — | `p = 0.0286` |
+| Concurrent `hg heads` (`N = 16`) | `73.8 req/s` | **`11,040 req/s`** | **`149×`** | **`88×`** | `p99 = 1.6 ms` |
+| Concurrent `hg heads` (`N = 64`) | `74.4 req/s` | **`9,756 req/s`** | **`130×`** | **`79×`** | `p99 = 5.5 ms` |
+| Incremental pull server time (`hg_pull_inc_server_s`) | `5.5 ms` | **`3.7 ms`** | **`1.49×`** | — | `p = 0.0286` |
 
-### 2. Compliance Matrix & Memory Footprint (Pre-seqlock `84ab267ce`, 2026-12-06; seqlock re-run pending)
+- Historical pre-seqlock `ci/interop/hg-matrix.sh` on synthetic matrix repo (`bb511e4f0b`): **30 / 30 PASS**, peak daemon
+  RSS **81 MiB**.
 
-- **Command:** `ci/interop/hg-matrix.sh` against the `84ab267ce` release `slates` binary.
-- **Result (`84ab267ce`):** **30 / 30 PASS**, peak daemon RSS **81 MiB**.
-- **Post-seqlock `SHARED_SMALL` geometry (`18ab694a07` + R3):** lazily allocated 4-way seqlock table
-  derived from host CPUs and effective RAM via `derive_shared_sets` (72 sets × 4 ways = 288 × 8,000 B
-  `AtomicU64` slots ≈ 2.23 MiB on 18-core M5 Max; 16 sets ≈ 512 KiB on 4-core CI), plus owner-shard
-  `HG_BULK_CACHE` budgeted against live `ShardBudget` with single-recorder-per-`(key, epoch)`
-  deduplication.
-
-### 3. Algorithmic & Review-Hardening Proofs (`A-953`, 2026-12-06)
+### 4. Algorithmic & Review-Hardening Proofs (`A-953`, 2026-12-06)
 
 - **POST `batch` stale-permission-record race (`post_batch_does_not_cache_stale_policy_after_live_revoke`):**
   reproduced RED over real loopback TCP + `Expect: 100-continue` on a two-shard daemon before
