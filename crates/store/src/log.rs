@@ -1,29 +1,77 @@
 //! The changeset log (A-767 item 2): a repository's history, an append-only file of landed changesets, each one record.
 //!
+//! **Store preamble.** A [`crate::store::Store`]'s changeset log begins at offset 0 with a [`SEAL_PREAMBLE_BYTES`]-byte
+//! self-describing `SLSE` preamble (`SLSE`, [`FORMAT`] as little-endian `u16`, two reserved zero bytes, the store's
+//! 32-byte random per-store seal, the CRC-32C of those 40 bytes, and its bitwise complement). Because the seal is
+//! stored in the log's own preamble, it detects media faults, torn or misdirected writes, and cross-store or
+//! cross-offset splices (not cryptographic tampering by an adversary with read/write access to the log file). Later
+//! `SLSE` formats keep this 48-byte preamble layout and trailing CRC-32C + complement placement so
+//! [`decode_seal_preamble`] validates the preamble checksum before checking `P_FORMAT`: a single-bit media flip in
+//! `P_FORMAT` classifies as [`SealPreamble::Damaged`] (recoverable from `rows`'s backup `S` row) while a genuine
+//! future format classifies as [`SealPreamble::UnsupportedFormat`]. The preamble makes the log self-contained so the
+//! derived `rows` index can be deleted and rebuilt with every committed record intact and the log byte-identical from
+//! the log alone, and lets `Store::open` refuse legacy `FORMAT = 1`, prior `FORMAT = 2`, or future format versions
+//! with [`LogError::UnsupportedFormat`] before creating or mutating any file.
+//!
 //! **A record** (all integers little-endian):
-//! - a header of [`HEADER_BYTES`]: magic `SLCS`, the format, the tool, a flags byte, then the repository, the
+//! - a header of [`HEADER_BYTES`]: magic `SLCS`, [`FORMAT`] (`3`), the tool, a flags byte, then the repository, the
 //!   changeset's sequence in it, the sequence it was judged over, the grant, the work and the time (the repository a
-//!   `u128`, the rest each a `u64`), the
-//!   section count (`u16`), two zero bytes, and the CRC-32C of everything before it;
-//! - its sections, each a head of [`SECTION_HEAD_BYTES`] (the kind, three zero bytes, the length as a `u64`, the CRC-32C
-//!   of the section's bytes) followed by the bytes;
+//!   `u128`, the rest each a `u64`), the section count (`u16`), two zero bytes, and the CRC-32C of the log's
+//!   32-byte seal, the record's file offset (`u64` little-endian), and the 68 header bytes before the CRC;
+//! - its sections, each a head of [`SECTION_HEAD_BYTES`] followed by the section's bytes. Each section kind uses an
+//!   extended Hamming(8,4) wire tag (pairwise distance `>= 4`, distance `4` from `0x00` and `0xFF`) so any 1-, 2-, or
+//!   3-bit flip in `S_KIND` fails head decoding immediately. When a section opens before its pieces stream, its head
+//!   holds the kind, `SECTION_OPEN_FLAG` (`0x80`), two zero bytes, its declared length (`u64`), and the
+//!   `(seal, section_head_offset)`-keyed CRC-32C of those 12 bytes. When the section closes, those 16 bytes are
+//!   overwritten with the closed head: the kind, a zero flags byte, the 16-bit keyed BLAKE3 section-head tag
+//!   (`S_TAG`, binding `(seal, section_head_offset, kind_byte, flags, len, crc)` so each 4-bit `S_KIND` rewrite or
+//!   length, flags, offset, or CRC corruption fails head decoding with probability `1 - 2^-16` per head under the
+//!   media-fault threat model with zero wire expansion before body bytes are read), the actual
+//!   length as a `u64`, and the CRC-32C over the section's 9-byte `(kind, len)` label followed by its body bytes;
 //! - a trailer of [`TRAILER_BYTES`]: the changeset's identity, the commit magic `SLCC`, the record's whole length
-//!   (`u64`), and the CRC-32C of the trailer before it. The identity is BLAKE3 of the header and, for each section in
-//!   order, its kind, its length (`u64`) and its bytes: the content, not the checksums, so it is hashed as the bytes are
-//!   written and nothing is read back to name a record.
+//!   (`u64`), and the CRC-32C of the trailer before it. The identity is keyed BLAKE3 (keyed by the log's 32-byte seal)
+//!   over the record's file offset (`u64` little-endian), the header bytes, and, for each section in order, its kind,
+//!   its length (`u64`) and its bytes: bound to both position and per-store seal, hashed as bytes are written so
+//!   nothing is read back to name a record.
 //!
 //! **Appending.** A record is written where the log ends, a section at a time and a section's bytes in pieces of any
-//! size, so an import of any size holds one piece in memory; a section's CRC is filled into its head once its bytes are
-//! written. The trailer is written last, then one flush of the file (`sync_data`: `F_FULLFSYNC` on macOS,
-//! `fdatasync` on Linux, `FlushFileBuffers` on Windows), and only then does the log's end move past the record: a
-//! reader of the log sees a record only once it is committed and durable. A record abandoned before its commit (its
-//! writer dropped, an error) leaves bytes past the end that the next append overwrites.
+//! size, so an import of any size holds one piece in memory; opening a section writes its authenticated open head, and
+//! closing it overwrites those 16 bytes with the closed head and payload CRC. The trailer is written last, then one
+//! flush of the file (`sync_data`: `F_FULLFSYNC` on macOS, `fdatasync` on Linux, `FlushFileBuffers` on Windows), and
+//! only then does the log's end move past the record: a reader of the log sees a record only once it is committed and
+//! durable. A record abandoned before its commit (its writer dropped, an error) leaves bytes past the end that the next
+//! append overwrites.
 //!
 //! **Recovery.** The log is read from a committed offset the caller trusts (the engine's checkpoint, A-767 item 3, or
-//! the file's start), record by record, each verified whole: the header's CRC, every section's CRC, the trailer's CRC
-//! and length, and the identity recomputed over the record. The first record that does not verify is where the log
-//! ends: a write torn by a crash, or the bytes of a record never committed. A record whose trailer reached the device
-//! before a crash is whole and is kept, as any write that completed.
+//! the file's start), record by record, each verified whole against `(offset, seal)`: the header's CRC, every section's
+//! CRC, the trailer's CRC and length, and the keyed BLAKE3 identity recomputed over the record. A record whose header,
+//! section heads, and commit trailer all verify at `cursor` (`Verify::Damaged`) but whose payload CRC or identity fails
+//! has an authenticated boundary `[cursor, next)`: it is never indexed, recovery skips directly to `next`, and `end`
+//! advances to `next` so a subsequent append never overwrites intact blocks of a damaged committed tail record. At
+//! `FrameContext::Cursor` (never during resync), an authenticated `(offset, seal)` header whose next section head
+//! decodes as a genuinely authenticated open-section head (`SECTION_OPEN_FLAG` with valid `(seal, head_offset)` CRC),
+//! whose declared remaining record cannot finish before EOF, and whose prior closed sections all pass CRC verification
+//! is an interrupted uncommitted write at EOF (`Verify::UnwrittenTail`): recovery logs the offset and trailing byte
+//! count and stops cleanly in O(1) reads without scanning the uncommitted tail payload and without incrementing
+//! `skipped`. An all-zero section head `[0u8; SECTION_HEAD_BYTES]` (from a lost 16 B, 512 B, or 4 KiB sector or a
+//! flipped kind bit) is always `Verify::Broken`, never `Verify::UnwrittenTail`. Both cursor verification and linear
+//! resync share the recovery-wide `ResyncBudget` (`section_heads = (len - from) / SECTION_HEAD_BYTES + 1` and
+//! `payload_bytes = 2 * (len - from)` via `PAYLOAD_BUDGET_SPANS`): cursor outcomes that advance past every byte read
+//! (`Preamble`, `Valid`, `Damaged`) or halt (`UnwrittenTail`) restore the saved budget, whereas `Verify::Broken` retains
+//! its spend so repeated cursor `Verify::Broken` storms remain linear. Whenever header decoding, section-head framing,
+//! or commit-trailer verification fails at `cursor`, recovery never trusts an unverified `section.len` to stop early or
+//! jump past siblings; it scans linearly from `cursor + 1` in `VERIFY_PIECE` chunks (overlapping by
+//! `HEADER_OVERLAP`) through a monotonic `ScanWindow`, verifying framed candidates directly under the shared budget
+//! and stopping fail-closed at the last verified record on `Verify::BudgetExhausted` (never skipping an unverified
+//! candidate as `Verify::Damaged`). False `SLCS` occurrences inside payloads or torn EOF
+//! tails fail `(offset, seal)` header CRC verification immediately in memory without touching disk or section heads,
+//! so mid-file faults (including zeroed sectors and every single-bit media fault in a header, section descriptor,
+//! payload, or trailer) recover healthy trailing siblings while uncommitted torn EOF tails stop cleanly at the last
+//! genuine committed record. Note the single-16B-burst coverage boundary at a checkpoint boundary: a burst destroying
+//! BOTH the `SLCS` header and section 0's head (`record_start + 64..80`) leaves neither an authentic header nor an
+//! authentic section-0 `S_TAG` chain, so boundary verification refuses it fail-closed rather than accepting an
+//! unauthenticated boundary. A record whose trailer reached the device before a crash is whole and is kept, as any
+//! write that completed.
 
 use std::fmt;
 
@@ -34,8 +82,11 @@ use hyper_block::block::BlockFile;
 const MAGIC: [u8; 4] = *b"SLCS";
 /// Format: the trailer's commit magic.
 const COMMIT: [u8; 4] = *b"SLCC";
-/// Format: this layout's number.
-const FORMAT: u16 = 1;
+/// Format: the store seal preamble's magic at offset 0 of a `Store`'s changeset log.
+const SEAL_MAGIC: [u8; 4] = *b"SLSE";
+/// Format: this layout's number (3 = sealed + offset-bound + authenticated open-section head +
+/// Hamming(8,4) `S_KIND` + `S_TAG` closed section-head tag + header-bound `SectionCrc`, A-946).
+pub const FORMAT: u16 = 3;
 /// Format: a `u16` field's width.
 const U16: usize = size_of::<u16>();
 /// Format: a `u32` field's width.
@@ -46,6 +97,25 @@ const U64: usize = size_of::<u64>();
 const U128: usize = size_of::<u128>();
 /// Format: an identity's width (BLAKE3).
 const IDENTITY: usize = blake3::OUT_LEN;
+/// Format: a per-store log seal's width (keyed BLAKE3 key size).
+pub const SEAL_BYTES: usize = blake3::KEY_LEN;
+/// Format: the all-zero seal used by unit tests over bare logs (records still bind to their exact
+/// file offset). Restricted to tests so production callers always pass the store's real seal.
+#[cfg(test)]
+pub(crate) const UNSEALED: [u8; SEAL_BYTES] = [0u8; SEAL_BYTES];
+
+/// Format: the seal preamble's format field, after its magic.
+const P_FORMAT: usize = SEAL_MAGIC.len();
+/// Format: the seal preamble's two reserved zero bytes, after its format.
+const P_RESERVED: usize = P_FORMAT + U16;
+/// Format: the seal preamble's 32-byte per-store seal, after its reserved bytes.
+const P_SEAL: usize = P_RESERVED + U16;
+/// Format: the seal preamble's CRC-32C, after its seal: the bytes its CRC covers.
+const SEAL_PREAMBLE_COVERED: usize = P_SEAL + SEAL_BYTES;
+/// Format: the seal preamble's bitwise-complement CRC guard, after its CRC.
+const P_CRC_COMPLEMENT: usize = SEAL_PREAMBLE_COVERED + U32;
+/// Format: the store seal preamble's width in bytes (48 bytes).
+pub const SEAL_PREAMBLE_BYTES: usize = P_CRC_COMPLEMENT + U32;
 
 /// Format: the header's format field, after its magic.
 const H_FORMAT: usize = MAGIC.len();
@@ -67,21 +137,38 @@ const H_WORK: usize = H_GRANT + U64;
 const H_TIME: usize = H_WORK + U64;
 /// Format: the header's section count, after the time.
 const H_SECTIONS: usize = H_TIME + U64;
+/// Format: the header's two reserved zero bytes, after the section count.
+const H_RESERVED: usize = H_SECTIONS + U16;
 /// Format: the header's CRC, after the section count and two zero bytes: the bytes its CRC covers.
-const HEADER_COVERED: usize = H_SECTIONS + U16 + U16;
+const HEADER_COVERED: usize = H_RESERVED + U16;
 /// Format: the header's bytes, its CRC last.
 pub const HEADER_BYTES: usize = HEADER_COVERED + U32;
 
-/// Format: a section head's zero bytes, after its kind byte.
-const S_ZERO: usize = 1;
-/// Format: a section head's zero bytes' count (the head's length field is `u64`-aligned).
-const S_ZERO_LEN: usize = U32 - 1;
-/// Format: a section head's length, after its zero bytes.
-const S_LEN: usize = S_ZERO + S_ZERO_LEN;
+/// Format: a section head's flags byte, after its kind byte (`0` for a closed section,
+/// [`SECTION_OPEN_FLAG`] for an open section written before its bytes stream).
+const S_FLAGS: usize = 1;
+/// Format: flags byte value marking an open, uncommitted section head authenticated against
+/// `(seal, section_head_offset)` rather than holding a payload CRC.
+const SECTION_OPEN_FLAG: u8 = 0x80;
+
+/// The length a let-go record's first section head declares, written back open
+/// ([`ChangesetLog::abandon_open`]). Format: no file holds `u64::MAX` bytes past a section's
+/// start, so [`open_record_exceeds_file`] finds such a record past every file's end, and the
+/// next open passes it as the unwritten tail in one step whatever the file's length.
+const UNWRITTEN_TAIL_LEN: u64 = u64::MAX;
+/// Format: a closed section head's 16-bit keyed section-head tag (`S_TAG`), after its flags byte
+/// (replacing the prior two reserved zero bytes in `FORMAT = 3`; open-section heads keep zero here
+/// because their 32-bit keyed CRC in `S_CRC` authenticates the entire open head; `S_LEN` remains
+/// `u64`-aligned).
+const S_TAG: usize = S_FLAGS + 1;
+/// Format: a section head's length, after its tag bytes.
+const S_LEN: usize = S_TAG + U16;
 /// Format: a section head's CRC, after its length.
 const S_CRC: usize = S_LEN + U64;
 /// Format: a section head's bytes.
 pub const SECTION_HEAD_BYTES: usize = S_CRC + U32;
+/// Format: domain separator mixed into a closed section head's 16-bit keyed BLAKE3 `S_TAG`.
+const SECTION_HEAD_TAG_DOMAIN: &[u8] = b"slates-log-section-head-v3\0";
 
 /// Format: the trailer's commit magic, after the identity.
 const T_COMMIT: usize = IDENTITY;
@@ -96,6 +183,17 @@ const LABEL_BYTES: usize = 1 + U64;
 /// Format: the bytes a recovery's verification reads at a time, a buffer it keeps across sections. The
 /// identity's hash and the CRC take pieces of any length; this is the read's size, not a tuning of either.
 const VERIFY_PIECE: usize = 1 << 16;
+/// Format: the fewest bytes a committed record can occupy: a zero-section header and its commit trailer.
+pub(crate) const MIN_RECORD_BYTES: u64 = (HEADER_BYTES + TRAILER_BYTES) as u64;
+/// Format: bytes overlapped between adjacent [`VERIFY_PIECE`] scan chunks so every candidate record
+/// header in `[scan_start, len - MIN_RECORD_BYTES]` lies wholly inside one chunk and rejects false
+/// [`MAGIC`] bytes in memory without disk reads.
+const HEADER_OVERLAP: usize = HEADER_BYTES.saturating_sub(1);
+/// Derived: `1x (len - from)` covers all honest non-overlapping damaged records in `[from, len)`,
+/// plus `1x (len - from)` headroom so one overlapping known-seal candidate cannot starve
+/// verification of a trailing intact valid record up to `len - from` (which refunds on `Valid`);
+/// total failed payload reads stay `<= 2x (len - from)`.
+const PAYLOAD_BUDGET_SPANS: u64 = 2;
 
 /// The tool whose changeset a record holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +217,7 @@ impl Tool {
     }
   }
 
-  fn from_byte(byte: u8) -> Option<Self> {
+  pub(crate) fn from_byte(byte: u8) -> Option<Self> {
     // Format: the tool's byte in the log, as `byte` writes it.
     match byte {
       1 => Some(Tool::Git),
@@ -146,6 +244,27 @@ pub enum SectionKind {
   Texts,
 }
 
+/// Format: extended Hamming(8,4) wire tag for [`SectionKind::Record`] (pairwise distance `>= 4`
+/// across all five kinds and distance `4` from `0x00`/`0xFF`).
+const KIND_RECORD: u8 = 0x0F;
+/// Format: extended Hamming(8,4) wire tag for [`SectionKind::Payload`] (pairwise distance `>= 4`).
+const KIND_PAYLOAD: u8 = 0x33;
+/// Format: extended Hamming(8,4) wire tag for [`SectionKind::Work`] (pairwise distance `>= 4`).
+const KIND_WORK: u8 = 0x55;
+/// Format: extended Hamming(8,4) wire tag for [`SectionKind::Names`] (pairwise distance `>= 4`).
+const KIND_NAMES: u8 = 0x66;
+/// Format: extended Hamming(8,4) wire tag for [`SectionKind::Texts`] (pairwise distance `>= 4`).
+const KIND_TEXTS: u8 = 0x99;
+/// Format: the five wire section kinds in [`SectionKind`], used to authenticate a damaged closed
+/// section head against the record's 256-bit keyed BLAKE3 trailer identity.
+const ALL_SECTION_KINDS: [SectionKind; 5] = [
+  SectionKind::Record,
+  SectionKind::Payload,
+  SectionKind::Work,
+  SectionKind::Names,
+  SectionKind::Texts,
+];
+
 impl SectionKind {
   /// Whether the store keys a section of this kind by its identity, the plain BLAKE3 of its bytes, so a reader brings it
   /// back by that identity alone (`Store::piece`): a `Payload` (A-767 C5: git's pack, Mercurial's chunks), a `Record` and
@@ -160,26 +279,22 @@ impl SectionKind {
   }
 
   fn byte(self) -> u8 {
-    // Format: a section's kind byte (A-767 item 2; the format agreed with w-hg, w-git, w-svn).
     match self {
-      SectionKind::Record => 1,
-      SectionKind::Payload => 2,
-      SectionKind::Work => 3,
-      // Format: as above, in the agreed order.
-      SectionKind::Names => 4,
-      SectionKind::Texts => 5,
+      SectionKind::Record => KIND_RECORD,
+      SectionKind::Payload => KIND_PAYLOAD,
+      SectionKind::Work => KIND_WORK,
+      SectionKind::Names => KIND_NAMES,
+      SectionKind::Texts => KIND_TEXTS,
     }
   }
 
   fn from_byte(byte: u8) -> Option<Self> {
-    // Format: a section's kind byte, as `byte` writes it.
     match byte {
-      1 => Some(SectionKind::Record),
-      2 => Some(SectionKind::Payload),
-      3 => Some(SectionKind::Work),
-      // Format: as above, in the agreed order.
-      4 => Some(SectionKind::Names),
-      5 => Some(SectionKind::Texts),
+      KIND_RECORD => Some(SectionKind::Record),
+      KIND_PAYLOAD => Some(SectionKind::Payload),
+      KIND_WORK => Some(SectionKind::Work),
+      KIND_NAMES => Some(SectionKind::Names),
+      KIND_TEXTS => Some(SectionKind::Texts),
       _ => None,
     }
   }
@@ -215,7 +330,8 @@ pub struct Located {
   pub offset: u64,
   /// Its header.
   pub header: Header,
-  /// Its identity (BLAKE3 of the header and each section's kind, length and bytes).
+  /// Its identity (keyed BLAKE3 bound to `(offset, seal)` over the header and each section's kind,
+  /// length and bytes).
   pub identity: [u8; IDENTITY],
   /// Its whole length, trailer included.
   pub len: u64,
@@ -240,7 +356,7 @@ impl Located {
   }
 }
 
-/// One section of a committed record: its kind and where its bytes are.
+/// One section of a committed record: its kind, where its bytes are, and its CRC-32C checksum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Section {
   /// The kind.
@@ -249,6 +365,61 @@ pub struct Section {
   pub offset: u64,
   /// Its length.
   pub len: u64,
+  /// CRC-32C of the section's `(kind, len)` label followed by its body bytes, as recorded in its
+  /// closed section head.
+  pub crc: u32,
+}
+
+/// Incremental CRC-32C verifier for a [`Section`]'s `(kind, len)` label and body bytes streamed
+/// across pieces.
+#[derive(Clone, Copy, Debug)]
+pub struct SectionCrc {
+  expected: u32,
+  running: u32,
+}
+
+impl SectionCrc {
+  /// Starts verifying a section of `(kind, len)` whose closed head recorded `expected` CRC-32C.
+  pub fn for_section(kind: SectionKind, len: u64, expected: u32) -> Self {
+    Self {
+      expected,
+      running: section_crc_seed(kind, len),
+    }
+  }
+
+  /// Feeds the next contiguous piece of the section's bytes into the running CRC-32C.
+  pub fn update(&mut self, piece: &[u8]) {
+    self.running = mantle_crc::crc32c_extend(self.running, piece);
+  }
+
+  /// Verifies that the accumulated CRC-32C matches the section head's checksum.
+  pub fn finish(self) -> Result<(), LogError> {
+    if self.running == self.expected {
+      Ok(())
+    } else {
+      Err(LogError::Corrupt("a section's bytes"))
+    }
+  }
+}
+
+impl Section {
+  /// Verifies that `bytes` matches this section's recorded length and header-bound CRC-32C.
+  pub fn verify_bytes(&self, bytes: &[u8]) -> Result<(), LogError> {
+    let len = u64::try_from(bytes.len()).map_err(|_| LogError::TooLarge)?;
+    if len != self.len {
+      return Err(LogError::Corrupt("a section's bytes"));
+    }
+    let crc = mantle_crc::crc32c_extend(section_crc_seed(self.kind, self.len), bytes);
+    if crc != self.crc {
+      return Err(LogError::Corrupt("a section's bytes"));
+    }
+    Ok(())
+  }
+
+  /// Starts an incremental CRC-32C verifier for streaming this section piece by piece.
+  pub fn crc_verifier(&self) -> SectionCrc {
+    SectionCrc::for_section(self.kind, self.len, self.crc)
+  }
 }
 
 /// Why the log refused.
@@ -265,6 +436,8 @@ pub enum LogError {
   /// A record read where a committed one was expected does not verify (the caller's offset is not a record's start, or
   /// the bytes changed under the log).
   Corrupt(&'static str),
+  /// The changeset log's on-disk format version is not supported by this binary.
+  UnsupportedFormat(u16),
 }
 
 impl fmt::Display for LogError {
@@ -274,6 +447,31 @@ impl fmt::Display for LogError {
       Self::OutOfOrder(what) => write!(f, "a changeset appended out of order: {what}"),
       Self::TooLarge => f.write_str("a changeset past what the log can hold"),
       Self::Corrupt(what) => write!(f, "a changeset that does not verify: {what}"),
+      Self::UnsupportedFormat(found) => write!(
+        f,
+        "unsupported changeset log format version {found} (this binary expects format {FORMAT})"
+      ),
+    }
+  }
+}
+
+/// Result of inspecting the leading bytes of a non-empty store changeset log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SealPreamble {
+  /// Valid `SLSE` preamble matching [`FORMAT`], carrying the store's 32-byte seal.
+  Valid([u8; SEAL_BYTES]),
+  /// Recognized `SLSE` or legacy unprefixed `SLCS` log whose format version differs from [`FORMAT`].
+  UnsupportedFormat(u16),
+  /// Damaged, truncated, or unrecognized preamble bytes.
+  Damaged,
+}
+
+impl fmt::Debug for SealPreamble {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Valid(_) => f.write_str("Valid([redacted])"),
+      Self::UnsupportedFormat(found) => f.debug_tuple("UnsupportedFormat").field(found).finish(),
+      Self::Damaged => f.write_str("Damaged"),
     }
   }
 }
@@ -286,12 +484,32 @@ impl From<DiskError> for LogError {
   }
 }
 
+/// Per-store 32-byte seal binding record headers, section heads, and BLAKE3 identities to one
+/// store; redacted in `Debug` output so raw seal bytes are not printed into logs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seal(pub(crate) [u8; SEAL_BYTES]);
+
+impl fmt::Debug for Seal {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("Seal([redacted])")
+  }
+}
+
 /// The changeset log over the block file `F`.
 #[derive(Debug)]
 pub struct ChangesetLog<F: BlockFile> {
   file: F,
+  /// Per-store 32-byte seal mixed into every record header CRC, section-head tag, and BLAKE3 identity.
+  seal: Seal,
   /// Where the committed records end: the next append's offset.
   end: u64,
+  /// `(offset, len)` of the last committed record frame ending at `end` (applied or skipped), if
+  /// any record was committed or recovered past the starting offset.
+  last_frame: Option<(u64, u64)>,
+  /// Damaged committed records or broken mid-file spans skipped during recovery (non-vacuity counter).
+  skipped: u64,
+  /// Whether recovery stopped early because its linear read budget ran out before EOF.
+  budget_exhausted: bool,
   /// The record being appended, if one is: its state lives here, not in a borrow, so a record appended a slice at a
   /// time over many requests leaves the log readable between them (the owner's sliced landing).
   open: Option<OpenRecord>,
@@ -301,7 +519,7 @@ pub struct ChangesetLog<F: BlockFile> {
 }
 
 /// A record being appended: its header, where it starts and where its next byte goes, its identity so far, the sections
-/// begun and the open one.
+/// begun, the closed sections recorded in order, and the open one.
 #[derive(Debug)]
 struct OpenRecord {
   header: Header,
@@ -309,33 +527,114 @@ struct OpenRecord {
   at: u64,
   identity: blake3::Hasher,
   written: u16,
+  closed_sections: Vec<Section>,
   section: Option<OpenSection>,
+  /// The raw bytes of each `SectionKind::Texts` section begun, in section order (the last one
+  /// still filling while it is the open section), decoded before the `SLCC` trailer is written.
+  texts: Vec<Vec<u8>>,
+}
+
+/// What a pre-commit check sees of the record [`ChangesetLog::commit_open_checked`] is about to
+/// commit: the log's committed prefix and the record's sections and place in the log.
+pub(crate) struct PreCommit<'a, F> {
+  /// The block file under the log.
+  pub(crate) file: &'a F,
+  /// The end of the committed prefix, where the open record starts.
+  pub(crate) end: u64,
+  /// The store's seal.
+  pub(crate) seal: &'a [u8; SEAL_BYTES],
+  /// What the commit will answer, its flush not yet timed (`flush_ns` 0): the record's offset,
+  /// identity and length once its trailer is written.
+  pub(crate) located: &'a Located,
+  /// The open record's closed sections, in order.
+  pub(crate) sections: &'a [Section],
 }
 
 impl<F: BlockFile> ChangesetLog<F> {
-  /// Opens the log over `file`, whose committed records run from `from` (a committed offset the caller trusts: the
-  /// file's start, or where the engine's checkpoint says it applied to), calling `each` with every committed record
-  /// found after it, in order, with the file to read its sections from ([`sections_in`]). The log ends at the first
-  /// record that does not verify.
-  pub fn recover(file: F, from: u64, mut each: impl FnMut(&F, &Located)) -> Result<Self, LogError> {
+  /// Opens the log over `file` with [`UNSEALED`] (records still bind to their exact file offset),
+  /// recovering committed records from `from` on and calling `each` with every verified record.
+  /// Restricted to unit tests so production callers always pass the store's real seal.
+  #[cfg(test)]
+  pub(crate) fn recover(
+    file: F,
+    from: u64,
+    each: impl FnMut(&F, &Located),
+  ) -> Result<Self, LogError> {
+    Self::recover_sealed(file, from, UNSEALED, each)
+  }
+
+  /// Opens the log over `file` from committed offset `from`, verifying every record's header CRC,
+  /// section-head tags, and keyed BLAKE3 identity against `(offset, seal)` and storing `seal` for
+  /// all future appends.
+  pub fn recover_sealed(
+    file: F,
+    from: u64,
+    seal: [u8; SEAL_BYTES],
+    mut each: impl FnMut(&F, &Located),
+  ) -> Result<Self, LogError> {
     let len = file.len()?;
-    let mut end = from;
-    let mut buffer = Vec::new();
-    while let Some(located) = verify_at(&file, end, len, &mut buffer)? {
-      each(&file, &located);
-      end = located.end();
+    if from > len {
+      return Err(LogError::Corrupt("a recovery offset past the log's end"));
+    }
+    let mut progress = RecoverState {
+      end: from,
+      last_frame: None,
+      cursor: from,
+      skipped: 0,
+      budget_exhausted: false,
+      seal,
+      budget: ResyncBudget::for_span(from, len)?,
+    };
+    let mut verify_buf = Vec::new();
+    let mut scan_window = ScanWindow::new();
+    while progress.cursor < len {
+      let keep_going = step_recover(
+        &file,
+        len,
+        &mut progress,
+        (&mut scan_window, &mut verify_buf),
+        &mut each,
+      )?;
+      if !keep_going {
+        break;
+      }
     }
     Ok(Self {
       file,
-      end,
+      seal: Seal(seal),
+      end: progress.end,
+      last_frame: progress.last_frame,
+      skipped: progress.skipped,
+      budget_exhausted: progress.budget_exhausted,
       open: None,
       read_ns: core::cell::Cell::new(0),
     })
   }
 
+  /// The 32-byte seal this log authenticates its records with.
+  pub fn seal(&self) -> [u8; SEAL_BYTES] {
+    self.seal.0
+  }
+
   /// Where the committed records end.
   pub fn end(&self) -> u64 {
     self.end
+  }
+
+  /// `(offset, len)` of the last committed record frame ending at [`ChangesetLog::end`], when at
+  /// least one record was committed or recovered past the log's starting offset.
+  pub(crate) fn last_frame(&self) -> Option<(u64, u64)> {
+    self.last_frame
+  }
+
+  /// Damaged committed records or broken mid-file spans skipped during recovery.
+  pub fn skipped(&self) -> u64 {
+    self.skipped
+  }
+
+  /// Whether recovery stopped early because its linear read budget ran out before EOF.
+  pub fn budget_exhausted(&self) -> bool {
+    self.budget_exhausted
   }
 
   /// The block file under the log.
@@ -359,19 +658,25 @@ impl<F: BlockFile> ChangesetLog<F> {
     if self.open.is_some() {
       return Err(LogError::OutOfOrder("a record is already open"));
     }
-    let mut bytes = [0u8; HEADER_BYTES];
-    encode_header(&header, &mut bytes);
     let start = self.end;
+    let at = offset_after(start, HEADER_BYTES)?;
+    let mut closed_sections = Vec::new();
+    closed_sections
+      .try_reserve_exact(usize::from(header.sections))
+      .map_err(|_| LogError::TooLarge)?;
+    let mut bytes = [0u8; HEADER_BYTES];
+    encode_header(&header, start, &self.seal.0, &mut bytes);
     self.file.write_all_at(&bytes, start)?;
-    let mut identity = blake3::Hasher::new();
-    identity.update(&bytes);
+    let identity = new_record_hasher(&self.seal.0, start, &bytes);
     self.open = Some(OpenRecord {
       header,
       start,
-      at: offset_after(start, HEADER_BYTES)?,
+      at,
       identity,
       written: 0,
+      closed_sections,
       section: None,
+      texts: Vec::new(),
     });
     Ok(())
   }
@@ -381,18 +686,75 @@ impl<F: BlockFile> ChangesetLog<F> {
     self.open.is_some()
   }
 
-  /// Begins the open record's next section, `len` bytes of `kind`; its bytes follow through [`ChangesetLog::open_piece`].
-  pub fn open_section(&mut self, kind: SectionKind, len: u64) -> Result<(), LogError> {
-    self.close_section()?;
+  /// Validates that an open record is structurally ready to commit (a record is open, any active
+  /// section has received all declared bytes, and every declared section has been opened) without
+  /// writing a trailer or mutating the log.
+  pub(crate) fn check_open_ready(&self) -> Result<Header, LogError> {
     let record = self
       .open
-      .as_mut()
+      .as_ref()
+      .ok_or(LogError::OutOfOrder("a commit with no record open"))?;
+    if let Some(section) = record.section
+      && section.done != section.len
+    {
+      return Err(LogError::OutOfOrder(
+        "a section closed before its bytes were whole",
+      ));
+    }
+    if record.written != record.header.sections {
+      return Err(LogError::OutOfOrder("fewer sections than the header names"));
+    }
+    Ok(record.header)
+  }
+
+  /// Byte offset in the log where the currently open section's body starts, if a section is open.
+  pub(crate) fn open_section_offset(&self) -> Option<u64> {
+    let section = self.open.as_ref()?.section?;
+    offset_after(section.head, SECTION_HEAD_BYTES).ok()
+  }
+
+  /// Validates that a new section of `len` bytes can be opened on the active open record without
+  /// mutating disk: a record is open, any active section has received all declared bytes, fewer
+  /// than `header.sections` sections have been opened, and the section head, body, and trailing
+  /// commit trailer all fit in `u64`.
+  fn check_open_section_ready(&self, len: u64) -> Result<(u64, u64), LogError> {
+    let record = self
+      .open
+      .as_ref()
       .ok_or(LogError::OutOfOrder("a section with no record open"))?;
+    if let Some(section) = record.section
+      && section.done != section.len
+    {
+      return Err(LogError::OutOfOrder(
+        "a section closed before its bytes were whole",
+      ));
+    }
     if record.written >= record.header.sections {
       return Err(LogError::OutOfOrder("more sections than the header names"));
     }
     let head = record.at;
-    record.at = offset_after(head, SECTION_HEAD_BYTES)?;
+    let next_at = offset_after(head, SECTION_HEAD_BYTES)?;
+    let section_end = next_at.checked_add(len).ok_or(LogError::TooLarge)?;
+    let _ = offset_after(section_end, TRAILER_BYTES)?;
+    Ok((head, next_at))
+  }
+
+  /// Begins the open record's next section, `len` bytes of `kind`; writes an authenticated open-section head before its
+  /// bytes follow through [`ChangesetLog::open_piece`]. A `Texts` section's buffer is reserved only once the record can
+  /// take the section, so an out-of-order or oversized request allocates nothing.
+  pub fn open_section(&mut self, kind: SectionKind, len: u64) -> Result<(), LogError> {
+    let (head, next_at) = self.check_open_section_ready(len)?;
+    let texts = reserve_texts_section(kind, len)?;
+    self.close_section()?;
+    let seal = self.seal.0;
+    let mut open_head = [0u8; SECTION_HEAD_BYTES];
+    encode_open_section_head(kind, len, head, &seal, &mut open_head);
+    self.file.write_all_at(&open_head, head)?;
+    let record = self
+      .open
+      .as_mut()
+      .ok_or(LogError::OutOfOrder("a section with no record open"))?;
+    record.at = next_at;
     record.written = record.written.saturating_add(1);
     record.identity.update(&section_label(kind, len));
     record.section = Some(OpenSection {
@@ -400,8 +762,11 @@ impl<F: BlockFile> ChangesetLog<F> {
       kind,
       len,
       done: 0,
-      crc: 0,
+      crc: section_crc_seed(kind, len),
     });
+    if let Some(buffer) = texts {
+      record.texts.push(buffer);
+    }
     Ok(())
   }
 
@@ -419,8 +784,14 @@ impl<F: BlockFile> ChangesetLog<F> {
     if done > section.len {
       return Err(LogError::OutOfOrder("a section's bytes past its length"));
     }
+    let next_at = record.at.checked_add(count).ok_or(LogError::TooLarge)?;
     self.file.write_all_at(bytes, record.at)?;
-    record.at = record.at.checked_add(count).ok_or(LogError::TooLarge)?;
+    if section.kind == SectionKind::Texts
+      && let Some(buffer) = record.texts.last_mut()
+    {
+      buffer.extend_from_slice(bytes);
+    }
+    record.at = next_at;
     record.identity.update(bytes);
     section.crc = mantle_crc::crc32c_extend(section.crc, bytes);
     section.done = done;
@@ -430,10 +801,7 @@ impl<F: BlockFile> ChangesetLog<F> {
 
   /// Writes the open section's head now that its bytes are whole and their CRC known.
   fn close_section(&mut self) -> Result<(), LogError> {
-    let Some(record) = self.open.as_mut() else {
-      return Ok(());
-    };
-    let Some(section) = record.section.take() else {
+    let Some(section) = self.open.as_ref().and_then(|record| record.section) else {
       return Ok(());
     };
     if section.done != section.len {
@@ -441,61 +809,228 @@ impl<F: BlockFile> ChangesetLog<F> {
         "a section closed before its bytes were whole",
       ));
     }
+    let seal = self.seal.0;
     let mut head = [0u8; SECTION_HEAD_BYTES];
-    encode_section_head(section.kind, section.len, section.crc, &mut head);
+    encode_section_head(
+      section.kind,
+      section.len,
+      section.crc,
+      section.head,
+      &seal,
+      &mut head,
+    );
     self.file.write_all_at(&head, section.head)?;
+    let offset = offset_after(section.head, SECTION_HEAD_BYTES)?;
+    if let Some(record) = self.open.as_mut() {
+      record.closed_sections.push(Section {
+        kind: section.kind,
+        offset,
+        len: section.len,
+        crc: section.crc,
+      });
+      record.section = None;
+    }
     Ok(())
   }
 
   /// Commits the open record: the trailer written, the log flushed, and only then the log's end moved past it. Refused,
-  /// with nothing committed and the record let go, when a section is not whole or fewer sections were written than the
-  /// header names.
+  /// with nothing committed and the record let go, when a section is not whole, fewer sections were written than the
+  /// header names, or a `Texts` section does not decode (`Corrupt("an invalid texts section")`).
   pub fn commit_open(&mut self) -> Result<Located, LogError> {
-    let closed = self.close_section();
+    self
+      .commit_open_checked(|_, _| Ok::<(), LogError>(()), |()| Ok(()))
+      .map(|(located, ())| located)
+  }
+
+  /// Commits the open record as [`ChangesetLog::commit_open`] does once `check` approves it. The one path every commit
+  /// takes ([`Appending::commit`], [`crate::store::Store::commit_landing`], and [`ChangesetLog::commit_open`]): the
+  /// record's open section is closed and its `Texts` sections are decoded, then `check` sees the record as it will be
+  /// committed (its [`Located`], its sections and its decoded entries, the record's bytes readable in the file as a
+  /// committed record's are) before the trailer is written. A refusal, the preview's or `check`'s, lets the record go
+  /// with the log's end unmoved ([`Self::abandon_open`]), so the next open finds the unwritten tail it passes in one
+  /// step (A-946 R21). Returns what `check` returned, so a landing applies the rows it staged once the trailer is durable,
+  /// with no read-back and no second decode (A-946 R19); when the trailer's write is refused, `abandon` gives back what
+  /// `check` returned, and the write's refusal is returned, or `abandon`'s if it too refuses.
+  pub(crate) fn commit_open_checked<E: From<LogError>, T>(
+    &mut self,
+    check: impl FnOnce(PreCommit<'_, F>, Vec<crate::texts::TextEntry>) -> Result<T, E>,
+    abandon: impl FnOnce(T) -> Result<(), E>,
+  ) -> Result<(Located, T), E> {
+    let (located, texts) = match self.preview() {
+      Ok(previewed) => previewed,
+      Err(error) => {
+        self.abandon_open();
+        return Err(error.into());
+      }
+    };
+    let sections = self.open.as_ref().map_or(&[] as &[Section], |record| {
+      record.closed_sections.as_slice()
+    });
+    let checked = check(
+      PreCommit {
+        file: &self.file,
+        end: self.end,
+        seal: &self.seal.0,
+        located: &located,
+        sections,
+      },
+      texts,
+    );
+    let approved = match checked {
+      Ok(approved) => approved,
+      Err(error) => {
+        self.abandon_open();
+        return Err(error);
+      }
+    };
+    match self.write_commit(located) {
+      Ok(located) => Ok((located, approved)),
+      Err(error) => {
+        abandon(approved)?;
+        Err(error.into())
+      }
+    }
+  }
+
+  /// The open record checked whole, its `Texts` sections decoded and its last section closed ([`Self::preview_open`]):
+  /// what it will commit, and its entries.
+  fn preview(&mut self) -> Result<(Located, Vec<crate::texts::TextEntry>), LogError> {
+    let header = self.check_open_ready()?;
+    let texts = self.open.as_ref().map_or_else(
+      || Ok(Vec::new()),
+      |record| decode_texts_sections(&record.texts),
+    )?;
+    let located = self.preview_open(header)?;
+    Ok((located, texts))
+  }
+
+  /// Closes the open record's last section and answers what committing it will: its offset, identity and length,
+  /// with no flush timed yet. Nothing is committed: the trailer is not written.
+  fn preview_open(&mut self, header: Header) -> Result<Located, LogError> {
+    self.close_section()?;
+    let record = self
+      .open
+      .as_ref()
+      .ok_or(LogError::OutOfOrder("a commit with no record open"))?;
+    let past = offset_after(record.at, TRAILER_BYTES)?;
+    let located = Located {
+      offset: record.start,
+      header,
+      identity: *record.identity.finalize().as_bytes(),
+      len: past.checked_sub(record.start).ok_or(LogError::TooLarge)?,
+      flush_ns: 0,
+    };
+    Ok(located)
+  }
+
+  /// Writes the checked open record's trailer for `located`, flushes, and moves the log's end past it. A refused trailer
+  /// write lets the record go ([`Self::abandon_record`]): the commit is refused, so the record must read uncommitted
+  /// whatever part of the trailer reached the file. A refused flush does not: its trailer was written whole and may
+  /// already be durable, so its first section's closed head stays as written.
+  fn write_commit(&mut self, mut located: Located) -> Result<Located, LogError> {
     let record = self
       .open
       .take()
       .ok_or(LogError::OutOfOrder("a commit with no record open"))?;
-    closed?;
-    if record.written != record.header.sections {
-      return Err(LogError::OutOfOrder("fewer sections than the header names"));
-    }
-    let identity: [u8; IDENTITY] = *record.identity.finalize().as_bytes();
-    let past = offset_after(record.at, TRAILER_BYTES)?;
-    let len = past.checked_sub(record.start).ok_or(LogError::TooLarge)?;
     let mut trailer = [0u8; TRAILER_BYTES];
-    encode_trailer(&identity, len, &mut trailer);
-    self.file.write_all_at(&trailer, record.at)?;
+    encode_trailer(&located.identity, located.len, &mut trailer);
+    let written = offset_after(record.at, TRAILER_BYTES).and_then(|past| {
+      self.file.write_all_at(&trailer, record.at)?;
+      Ok(past)
+    });
+    let past = match written {
+      Ok(past) => past,
+      Err(error) => {
+        self.abandon_record(&record);
+        return Err(error);
+      }
+    };
     let flushing = slates_machine::clock::monotonic_ns();
     self.file.sync_data()?;
-    let flush_ns = slates_machine::clock::monotonic_ns().saturating_sub(flushing);
+    located.flush_ns = slates_machine::clock::monotonic_ns().saturating_sub(flushing);
     self.end = past;
-    Ok(Located {
-      offset: record.start,
-      header: record.header,
-      identity,
-      len,
-      flush_ns,
-    })
+    self.last_frame = Some((record.start, located.len));
+    Ok(located)
   }
 
   /// Lets the open record go uncommitted: the log's end stays where it was, and the next record overwrites its bytes.
+  ///
+  /// The record is reopened in place as the unwritten tail (`abandon_record`), so the next open passes it in one
+  /// step rather than reading and hashing every section closed before the refusal, however many there were and whatever
+  /// an earlier, longer record left past it (A-946 R21, R22). A failed write-back costs only that read, and is logged,
+  /// not returned: a caller letting a refused record go is owed that refusal.
   pub fn abandon_open(&mut self) {
-    self.open = None;
+    if let Some(record) = self.open.take() {
+      self.abandon_record(&record);
+    }
+  }
+
+  /// Writes `record`'s first section head back open, declaring [`UNWRITTEN_TAIL_LEN`], over whatever head it held
+  /// (closed by a later section's start, by a commit's preview, or left by an earlier, longer record that started at the
+  /// same offset). A record with no section begun is given one when the file runs past its header: its header is
+  /// rewritten to name one section if it named none (a recovery reads a section-less record's trailer straight after
+  /// its header, and found an earlier record's bytes there, A-946 R22), and its first head is written open as a payload
+  /// section's. A file that ends at the header leaves nothing to pass. Every refusal is logged, never returned.
+  fn abandon_record(&mut self, record: &OpenRecord) {
+    let Ok(head_at) = offset_after(record.start, HEADER_BYTES) else {
+      return;
+    };
+    let begun = record
+      .closed_sections
+      .first()
+      .map(|section| section.kind)
+      .or_else(|| record.section.map(|section| section.kind));
+    let reopened = match begun {
+      Some(kind) => self.write_open_head(kind, head_at),
+      None => self.reopen_unbegun(record, head_at),
+    };
+    if let Err(error) = reopened {
+      slates_machine::log_line!(
+        "slates-store: a let-go record at offset {} was not reopened as the unwritten tail ({error})",
+        record.start
+      );
+    }
+  }
+
+  /// Reopens a let-go record that began no section, when the file holds bytes past its header: a header that named no
+  /// section rewritten to name one, then that section's head written open ([`Self::write_open_head`]).
+  fn reopen_unbegun(&mut self, record: &OpenRecord, head_at: u64) -> Result<(), DiskError> {
+    if self.file.len()? <= head_at {
+      return Ok(());
+    }
+    if record.header.sections == 0 {
+      let mut header = record.header;
+      header.sections = 1;
+      let mut bytes = [0u8; HEADER_BYTES];
+      encode_header(&header, record.start, &self.seal.0, &mut bytes);
+      self.file.write_all_at(&bytes, record.start)?;
+    }
+    self.write_open_head(SectionKind::Payload, head_at)
+  }
+
+  /// Writes an open head of `kind` declaring [`UNWRITTEN_TAIL_LEN`] at `head_at`, a let-go record's first section head.
+  fn write_open_head(&mut self, kind: SectionKind, head_at: u64) -> Result<(), DiskError> {
+    let mut open = [0u8; SECTION_HEAD_BYTES];
+    encode_open_section_head(kind, UNWRITTEN_TAIL_LEN, head_at, &self.seal.0, &mut open);
+    self.file.write_all_at(&open, head_at)
   }
 
   /// The sections of the committed record `located`, in order.
   pub fn sections(&self, located: &Located) -> Result<Vec<Section>, LogError> {
-    sections_in(&self.file, located)
+    sections_in(&self.file, located, &self.seal.0)
   }
 
   /// The header of the committed record at `offset` (a row's offset): read and its CRC checked.
   pub fn header_at(&self, offset: u64) -> Result<Header, LogError> {
-    header_in(&self.file, offset, self.end)
+    header_in(&self.file, offset, self.end, &self.seal.0)
   }
 
   /// Reads `buf.len()` bytes of the log from `offset` (inside a committed record's section, by its [`Section`]).
   pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), LogError> {
+    let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
+    if offset < preamble_len {
+      return Err(LogError::Corrupt("a read inside the store seal preamble"));
+    }
     let past = offset_after(offset, buf.len())?;
     if past > self.end {
       return Err(LogError::Corrupt("a read past the committed records"));
@@ -515,7 +1050,9 @@ impl<F: BlockFile> ChangesetLog<F> {
 }
 
 /// A record being appended in one borrow of the log: its sections written in order, its commit the last step
-/// ([`Appending::commit`]). Dropped before its commit, it lets the record go and leaves the log's end where it was.
+/// ([`Appending::commit`]). Any `SectionKind::Texts` sections are buffered with bounded exact reservation and
+/// validated before the `SLCC` trailer is written, so an undecodable `Texts` section is refused without advancing the
+/// log's end. Dropped before its commit, it lets the record go and leaves the log's end where it was.
 #[derive(Debug)]
 pub struct Appending<'a, F: BlockFile> {
   log: &'a mut ChangesetLog<F>,
@@ -530,6 +1067,39 @@ struct OpenSection {
   crc: u32,
 }
 
+/// Reserves an exact buffer for a `SectionKind::Texts` section of `len` bytes before its first
+/// byte reaches disk ([`ChangesetLog::open_section`]), so the section is decoded by
+/// [`decode_texts_sections`] before its record's `SLCC` trailer is written.
+fn reserve_texts_section(kind: SectionKind, len: u64) -> Result<Option<Vec<u8>>, LogError> {
+  if kind != SectionKind::Texts {
+    return Ok(None);
+  }
+  let cap = usize::try_from(len).map_err(|_| LogError::TooLarge)?;
+  let mut buf = Vec::new();
+  buf.try_reserve_exact(cap).map_err(|_| LogError::TooLarge)?;
+  Ok(Some(buf))
+}
+
+/// Decodes the buffered `SectionKind::Texts` sections of one record, in section order, into one
+/// flat ordinal sequence that `u32` ordinals can index, refusing
+/// `Corrupt("an invalid texts section")` before the record's `SLCC` trailer is written.
+fn decode_texts_sections(sections: &[Vec<u8>]) -> Result<Vec<crate::texts::TextEntry>, LogError> {
+  let mut combined = Vec::new();
+  for raw in sections {
+    let mut entries =
+      crate::texts::decode(raw).map_err(|_| LogError::Corrupt("an invalid texts section"))?;
+    combined.append(&mut entries);
+  }
+  if combined
+    .len()
+    .checked_sub(1)
+    .is_some_and(|last| u32::try_from(last).is_err())
+  {
+    return Err(LogError::Corrupt("an invalid texts section"));
+  }
+  Ok(combined)
+}
+
 impl<F: BlockFile> Appending<'_, F> {
   /// Begins the next section, `len` bytes of `kind`; its bytes follow through [`Appending::piece`].
   pub fn section(&mut self, kind: SectionKind, len: u64) -> Result<(), LogError> {
@@ -541,7 +1111,8 @@ impl<F: BlockFile> Appending<'_, F> {
     self.log.open_piece(bytes)
   }
 
-  /// Commits the record ([`ChangesetLog::commit_open`]).
+  /// Commits the record ([`ChangesetLog::commit_open`]); an undecodable `Texts` section lets it go
+  /// without writing `SLCC` or advancing the log's end.
   pub fn commit(self) -> Result<Located, LogError> {
     self.log.commit_open()
   }
@@ -553,47 +1124,1481 @@ impl<F: BlockFile> Drop for Appending<'_, F> {
   }
 }
 
-/// Reads the checked header at a row's offset within the committed prefix ending at `end`.
-pub(crate) fn header_in<F: BlockFile>(file: &F, offset: u64, end: u64) -> Result<Header, LogError> {
+/// Reads the checked header and its raw [`HEADER_BYTES`] bytes at `offset` within `end`.
+fn header_bytes_in<F: BlockFile>(
+  file: &F,
+  offset: u64,
+  end: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Result<(Header, [u8; HEADER_BYTES]), LogError> {
   if offset_after(offset, HEADER_BYTES)? > end {
     return Err(LogError::Corrupt("a header past the committed records"));
   }
   let mut head = [0u8; HEADER_BYTES];
   file.read_exact_at(&mut head, offset)?;
-  decode_header(&head).ok_or(LogError::Corrupt("a header"))
+  let header = decode_header(&head, offset, seal).ok_or(LogError::Corrupt("a header"))?;
+  Ok((header, head))
 }
 
-/// The sections of the committed record `located` in `file`, in order: each head read for its kind and length.
-pub fn sections_in<F: BlockFile>(file: &F, located: &Located) -> Result<Vec<Section>, LogError> {
+/// Reads the checked header at a row's offset within the committed prefix ending at `end`.
+pub(crate) fn header_in<F: BlockFile>(
+  file: &F,
+  offset: u64,
+  end: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Result<Header, LogError> {
+  header_bytes_in(file, offset, end, seal).map(|(header, _)| header)
+}
+
+/// Reads and verifies the committed record's [`TRAILER_BYTES`]-byte `SLCC` trailer at the end of
+/// `[located.offset, located.offset + located.len)` within `committed_end`, refusing
+/// [`LogError::Corrupt`] if decoding fails or the trailer disagrees with `located.len` or
+/// `located.identity`.
+pub(crate) fn verify_trailer_in<F: BlockFile>(
+  file: &F,
+  committed_end: u64,
+  located: &Located,
+) -> Result<(), LogError> {
+  if located.len < MIN_RECORD_BYTES {
+    return Err(LogError::Corrupt("a record's length"));
+  }
+  let record_end = located
+    .offset
+    .checked_add(located.len)
+    .ok_or(LogError::Corrupt("a record's length"))?;
+  if record_end > committed_end {
+    return Err(LogError::Corrupt("a record past the committed records"));
+  }
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let header_bytes = u64::try_from(HEADER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let trailer_at = record_end
+    .checked_sub(trailer_bytes)
+    .filter(|at| *at >= located.offset.saturating_add(header_bytes))
+    .ok_or(LogError::Corrupt("a record's trailer"))?;
+  let mut trailer = [0u8; TRAILER_BYTES];
+  file.read_exact_at(&mut trailer, trailer_at)?;
+  let Some((identity, record_len)) = decode_trailer(&trailer) else {
+    return Err(LogError::Corrupt("a record's trailer"));
+  };
+  if record_len != located.len || identity != located.identity {
+    return Err(LogError::Corrupt("a record's trailer"));
+  }
+  Ok(())
+}
+
+/// Verifies that `[record_start, applied)` holds a valid `(record_start, seal)` header and closed
+/// section heads framing cleanly to `applied - TRAILER_BYTES`.
+fn verify_boundary_frame<F: BlockFile>(
+  file: &F,
+  (record_start, record_len, applied): (u64, u64, u64),
+  identity: &[u8; IDENTITY],
+  seal: &[u8; SEAL_BYTES],
+) -> Result<(), LogError> {
+  let header = header_in(file, record_start, applied, seal)?;
+  let located = Located {
+    offset: record_start,
+    header,
+    identity: *identity,
+    len: record_len,
+    flush_ns: 0,
+  };
+  let _ = sections_in(file, &located, seal)?;
+  Ok(())
+}
+
+/// Checkpoint boundary hints supplied by `rows` to [`verify_record_boundary_at`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BoundaryHint {
+  /// The boundary record ending at `applied` (`(offset, len)`), from persisted `A` or a `C` row.
+  pub(crate) row: Option<(u64, u64)>,
+  /// Optional 32-byte record identity checked against an intact `SLCC` trailer (e.g., `Store::scrub`).
+  pub(crate) row_identity: Option<[u8; IDENTITY]>,
+  /// `(offset, end)` of the `C` row with the largest `end < applied`, if any.
+  pub(crate) max_prior_row: Option<(u64, u64)>,
+}
+
+/// Refusal emitted whenever `applied` is not proven to end a committed record under `seal`.
+fn not_boundary_error() -> LogError {
+  LogError::Corrupt("a checkpoint offset not at a record boundary")
+}
+
+/// Maps any [`LogError::Corrupt`] into [`not_boundary_error`] while propagating I/O and overflow
+/// errors directly.
+fn corrupt_to_not_boundary(error: LogError) -> LogError {
+  match error {
+    LogError::Corrupt(_) => not_boundary_error(),
+    other => other,
+  }
+}
+
+/// Converts a boundary proof `Result` into `Ok(true)` on success, `Ok(false)` on
+/// [`LogError::Corrupt`], and propagates I/O or overflow errors immediately.
+fn boundary_proof_ok(result: Result<(), LogError>) -> Result<bool, LogError> {
+  match result {
+    Ok(()) => Ok(true),
+    Err(LogError::Corrupt(_)) => Ok(false),
+    Err(error) => Err(error),
+  }
+}
+
+/// Walks `sections` closed `S_TAG`-authenticated section heads starting at `sections_start` within
+/// `sections_end`, charging each read to `budget` and returning the offset immediately after the
+/// final section body.
+fn walk_record_sections_budgeted<F: BlockFile>(
+  file: &F,
+  (sections_start, sections_end): (u64, u64),
+  sections: u16,
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+) -> Result<u64, LogError> {
+  let mut at = sections_start;
+  for _ in 0..sections {
+    if !budget.take_section_head() {
+      return Err(not_boundary_error());
+    }
+    let (_, next) =
+      read_bounded_section(file, at, sections_end, seal).map_err(corrupt_to_not_boundary)?;
+    at = next;
+  }
+  Ok(at)
+}
+
+/// Verifies an intermediate record's `SLCC` trailer at `[sec_end, next_record)` during
+/// [`walk_sealed_frames_to`], returning `next_record` when `record_len == next_record - at` and at
+/// least [`MIN_RECORD_BYTES`] remain before `target_end`.
+fn verify_intermediate_trailer_budgeted<F: BlockFile>(
+  file: &F,
+  (at, sec_end, target_end): (u64, u64, u64),
+  budget: &mut ResyncBudget,
+) -> Result<u64, LogError> {
+  let next_record = offset_after(sec_end, TRAILER_BYTES)?;
+  if next_record
+    .checked_add(MIN_RECORD_BYTES)
+    .is_none_or(|min_end| min_end > target_end)
+    || !budget.take_section_head()
+  {
+    return Err(not_boundary_error());
+  }
+  let mut trailer = [0u8; TRAILER_BYTES];
+  file.read_exact_at(&mut trailer, sec_end)?;
+  let Some((_, rec_len)) = decode_trailer(&trailer) else {
+    return Err(not_boundary_error());
+  };
+  if next_record.checked_sub(at) != Some(rec_len) {
+    return Err(not_boundary_error());
+  }
+  Ok(next_record)
+}
+
+/// Walks `header.sections` closed `S_TAG` heads from `at + HEADER_BYTES` within `sections_end`,
+/// returning `Ok(None)` when the closed chain lands at exact `sections_end` or `Ok(Some(next_at))`
+/// after verifying the intermediate `SLCC` trailer.
+fn step_walk_decoded_frame<F: BlockFile>(
+  file: &F,
+  (at, sections_end, target_end): (u64, u64, u64),
+  header: Header,
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+) -> Result<Option<u64>, LogError> {
+  let sections_start = offset_after(at, HEADER_BYTES)?;
+  let sec_end = walk_record_sections_budgeted(
+    file,
+    (sections_start, sections_end),
+    header.sections,
+    seal,
+    budget,
+  )?;
+  if sec_end == sections_end {
+    return Ok(None);
+  }
+  verify_intermediate_trailer_budgeted(file, (at, sec_end, target_end), budget).map(Some)
+}
+
+/// Advances one record frame at `at` during [`walk_sealed_frames_to`], returning `Ok(None)` when
+/// its closed `S_TAG` sections land at exact `sections_end` or `Ok(Some(next_at))` after verifying
+/// its intermediate `SLCC` trailer.
+fn step_walk_sealed_frame<F: BlockFile>(
+  file: &F,
+  (at, sections_end, target_end): (u64, u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+) -> Result<Option<u64>, LogError> {
+  if !at
+    .checked_add(MIN_RECORD_BYTES)
+    .is_some_and(|min_end| min_end <= target_end)
+    || !budget.take_section_head()
+  {
+    return Err(not_boundary_error());
+  }
+  let header = header_in(file, at, target_end, seal).map_err(corrupt_to_not_boundary)?;
+  step_walk_decoded_frame(file, (at, sections_end, target_end), header, seal, budget)
+}
+
+/// Outcome of walking contiguous seal-authenticated frames from an already-decoded header.
+enum ContiguousWalk {
+  /// A closed `S_TAG` chain landed at exact `sections_end`.
+  ReachedTarget,
+  /// Walking stopped at `end_at`: `candidate` when the first frame failed, or the start offset of
+  /// the first failing frame after `>= 1` complete authentic frames.
+  StoppedAt(u64),
+}
+
+/// Walks one already-decoded `(candidate, seal)` header and any following contiguous intact
+/// records up to `sections_end`, returning [`ContiguousWalk::ReachedTarget`] when a closed `S_TAG`
+/// chain lands at exact `sections_end` or [`ContiguousWalk::StoppedAt`] with the failing frame's
+/// start offset so [`resync_walk_sealed_frames_to`] never re-walks already-verified frames.
+fn walk_contiguous_from_decoded<F: BlockFile>(
+  file: &F,
+  (candidate, sections_end, target_end): (u64, u64, u64),
+  header: Header,
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+) -> Result<ContiguousWalk, LogError> {
+  let mut next = match step_walk_decoded_frame(
+    file,
+    (candidate, sections_end, target_end),
+    header,
+    seal,
+    budget,
+  ) {
+    Ok(next) => next,
+    Err(LogError::Corrupt(_)) => return Ok(ContiguousWalk::StoppedAt(candidate)),
+    Err(error) => return Err(error),
+  };
+  while let Some(at) = next {
+    match step_walk_sealed_frame(file, (at, sections_end, target_end), seal, budget) {
+      Ok(advanced) => next = advanced,
+      Err(LogError::Corrupt(_)) => return Ok(ContiguousWalk::StoppedAt(at)),
+      Err(error) => return Err(error),
+    }
+  }
+  Ok(ContiguousWalk::ReachedTarget)
+}
+
+/// Outcome of checking one [`MAGIC`] candidate inside [`probe_sealed_frame_chunk`].
+enum CandidateProbe {
+  /// Candidate bytes do not decode as an authentic `(candidate, seal)` header.
+  NotHeader,
+  /// An authentic `(candidate, seal)` header's closed `S_TAG` chain reached exact `sections_end`.
+  Found,
+  /// Contiguous walk stopped at `stopped_at`; resume scanning strictly after `stopped_at`.
+  ResumeAfter(u64),
+  /// The shared [`ResyncBudget`] ran out before completing the scan.
+  BudgetExhausted,
+}
+
+/// Outcome of scanning one [`VERIFY_PIECE`] chunk in [`resync_walk_sealed_frames_to`].
+enum FrameScanProbe {
+  /// An authentic `(candidate, seal)` header's closed `S_TAG` chain reached exact `sections_end`.
+  Found,
+  /// Complete authentic frame(s) walked past the current chunk; resume monotonically at `next_scan`.
+  JumpTo(u64),
+  /// No matching frame starts in this chunk.
+  Exhausted,
+  /// The shared [`ResyncBudget`] ran out before completing the scan.
+  BudgetExhausted,
+}
+
+/// Checks one in-memory [`MAGIC`] candidate during [`resync_walk_sealed_frames_to`], rejecting
+/// non-matching headers without disk I/O and walking authentic `(candidate, seal)` frames under
+/// `budget`.
+fn probe_sealed_frame_candidate<F: BlockFile>(
+  file: &F,
+  (candidate, sections_end, target_end): (u64, u64, u64),
+  head_slice: &[u8],
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+) -> Result<CandidateProbe, LogError> {
+  let Ok(head_bytes): Result<[u8; HEADER_BYTES], _> = head_slice.try_into() else {
+    return Ok(CandidateProbe::NotHeader);
+  };
+  let Some(header) = decode_header(&head_bytes, candidate, seal) else {
+    return Ok(CandidateProbe::NotHeader);
+  };
+  if !budget.take_section_head() {
+    return Ok(CandidateProbe::BudgetExhausted);
+  }
+  match walk_contiguous_from_decoded(
+    file,
+    (candidate, sections_end, target_end),
+    header,
+    seal,
+    budget,
+  )? {
+    ContiguousWalk::ReachedTarget => Ok(CandidateProbe::Found),
+    ContiguousWalk::StoppedAt(_) if budget.section_heads == 0 => {
+      Ok(CandidateProbe::BudgetExhausted)
+    }
+    ContiguousWalk::StoppedAt(stopped_at) => Ok(CandidateProbe::ResumeAfter(stopped_at)),
+  }
+}
+
+/// One in-bounds [`MAGIC`] candidate found in a [`VERIFY_PIECE`] scan chunk.
+struct ChunkCandidate<'a> {
+  at: usize,
+  offset: u64,
+  head: &'a [u8],
+}
+
+/// Finds the next in-bounds [`MAGIC`] candidate header slice in `chunk` at or after `pos`.
+fn next_candidate_in_chunk(
+  scan: u64,
+  chunk: &[u8],
+  pos: usize,
+  target_end: u64,
+) -> Result<Option<ChunkCandidate<'_>>, LogError> {
+  let Some(at) = find_magic(chunk, pos) else {
+    return Ok(None);
+  };
+  let Some(head) = chunk.get(at..at.saturating_add(HEADER_BYTES)) else {
+    return Ok(None);
+  };
+  let offset = offset_after(scan, at)?;
+  if !offset
+    .checked_add(MIN_RECORD_BYTES)
+    .is_some_and(|min_end| min_end <= target_end)
+  {
+    return Ok(None);
+  }
+  Ok(Some(ChunkCandidate { at, offset, head }))
+}
+
+/// Converts file offset `next_scan` into an index inside `chunk` when at least [`HEADER_BYTES`]
+/// remain in `chunk`; otherwise returns `None` so the caller advances `ScanWindow` directly.
+fn chunk_resume_pos(scan: u64, next_scan: u64, chunk_len: usize) -> Option<usize> {
+  let rel = usize::try_from(next_scan.checked_sub(scan)?).ok()?;
+  (rel.saturating_add(HEADER_BYTES) <= chunk_len).then_some(rel)
+}
+
+/// Probes [`MAGIC`] candidates in `chunk` (starting at `scan`) within
+/// `[scan, target_end - MIN_RECORD_BYTES]` under `budget`, jumping strictly past any already-walked
+/// contiguous chain so each intact frame is walked at most once.
+fn probe_sealed_frame_chunk<F: BlockFile>(
+  file: &F,
+  (scan, sections_end, target_end): (u64, u64, u64),
+  chunk: &[u8],
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+) -> Result<FrameScanProbe, LogError> {
+  let mut pos = 0usize;
+  while let Some(candidate) = next_candidate_in_chunk(scan, chunk, pos, target_end)? {
+    match probe_sealed_frame_candidate(
+      file,
+      (candidate.offset, sections_end, target_end),
+      candidate.head,
+      seal,
+      budget,
+    )? {
+      CandidateProbe::NotHeader => pos = candidate.at.saturating_add(1),
+      CandidateProbe::Found => return Ok(FrameScanProbe::Found),
+      CandidateProbe::BudgetExhausted => return Ok(FrameScanProbe::BudgetExhausted),
+      CandidateProbe::ResumeAfter(stopped_at) => {
+        let next_scan = stopped_at.saturating_add(1);
+        let Some(next_pos) = chunk_resume_pos(scan, next_scan, chunk.len()) else {
+          return Ok(FrameScanProbe::JumpTo(next_scan));
+        };
+        pos = next_pos;
+      }
+    }
+  }
+  Ok(FrameScanProbe::Exhausted)
+}
+
+/// Bounded monotonic [`ScanWindow`] fallback over `[scan_start, target_end - MIN_RECORD_BYTES]`
+/// under `budget` when a prior `Verify::Broken` resync interrupts the zero-payload fast path in
+/// [`walk_sealed_frames_to`]: walks each intact record at most once (`O(N)`) and succeeds only when
+/// an authentic `(candidate, seal)` header's closed `S_TAG` chain lands at exact `sections_end`.
+fn resync_walk_sealed_frames_to<F: BlockFile>(
+  file: &F,
+  (scan_start, sections_end, target_end): (u64, u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+) -> Result<(), LogError> {
+  let overlap = u64::try_from(HEADER_OVERLAP).map_err(|_| LogError::TooLarge)?;
+  let mut scan_window = ScanWindow::new();
+  let mut scan = scan_start;
+  while scan
+    .checked_add(MIN_RECORD_BYTES)
+    .is_some_and(|need| need <= target_end)
+  {
+    let chunk = scan_window.slice_at(file, scan, target_end)?;
+    let read = u64::try_from(chunk.len()).map_err(|_| LogError::TooLarge)?;
+    match probe_sealed_frame_chunk(file, (scan, sections_end, target_end), chunk, seal, budget)? {
+      FrameScanProbe::Found => return Ok(()),
+      FrameScanProbe::BudgetExhausted => return Err(not_boundary_error()),
+      FrameScanProbe::JumpTo(next_scan) => {
+        scan = scan.saturating_add(1).max(next_scan);
+      }
+      FrameScanProbe::Exhausted => {
+        if scan.checked_add(read).is_none_or(|end| end >= target_end) {
+          break;
+        }
+        let step = read.saturating_sub(overlap).max(1);
+        scan = scan.checked_add(step).ok_or(LogError::TooLarge)?;
+      }
+    }
+  }
+  Err(not_boundary_error())
+}
+
+/// Walks one or more seal-authenticated records from `start` to `target_end` under [`ResyncBudget`]:
+/// uses a zero-payload fast path (`step_walk_sealed_frame`) across contiguous intact records, and
+/// if a prior `Verify::Broken` resync span interrupts the walk before `sections_end`, falls back
+/// to a bounded monotonic [`ScanWindow`] scan over `[at + 1, target_end - MIN_RECORD_BYTES]` under
+/// the same budget, succeeding only when an authentic `(cand, seal)` header's closed `S_TAG` chain
+/// lands at exact `target_end - TRAILER_BYTES` (tolerating a damaged final `SLCC` trailer).
+fn walk_sealed_frames_to<F: BlockFile>(
+  file: &F,
+  start: u64,
+  target_end: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Result<(), LogError> {
+  if !target_end
+    .checked_sub(start)
+    .is_some_and(|span| span >= MIN_RECORD_BYTES)
+  {
+    return Err(not_boundary_error());
+  }
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let sections_end = target_end
+    .checked_sub(trailer_bytes)
+    .ok_or_else(not_boundary_error)?;
+  let mut budget = ResyncBudget::for_span(start, target_end)?;
+  let mut at = start;
+  loop {
+    match step_walk_sealed_frame(file, (at, sections_end, target_end), seal, &mut budget) {
+      Ok(Some(next_at)) => at = next_at,
+      Ok(None) => return Ok(()),
+      Err(LogError::Corrupt(_)) => {
+        return resync_walk_sealed_frames_to(
+          file,
+          (at.saturating_add(1), sections_end, target_end),
+          seal,
+          &mut budget,
+        );
+      }
+      Err(error) => return Err(error),
+    }
+  }
+}
+
+/// Proves that a preceding intact seal-authenticated record ends cleanly at `boundary` (`> preamble_len`).
+fn verify_preceding_record_ends_at<F: BlockFile>(
+  file: &F,
+  boundary: u64,
+  preamble_len: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Result<(), LogError> {
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let trailer_at = boundary
+    .checked_sub(trailer_bytes)
+    .filter(|at| *at >= preamble_len)
+    .ok_or_else(not_boundary_error)?;
+  let mut trailer = [0u8; TRAILER_BYTES];
+  file.read_exact_at(&mut trailer, trailer_at)?;
+  let Some((prev_id, prev_len)) = decode_trailer(&trailer) else {
+    return Err(not_boundary_error());
+  };
+  let Some(prev_start) = boundary
+    .checked_sub(prev_len)
+    .filter(|start| prev_len >= MIN_RECORD_BYTES && *start >= preamble_len)
+  else {
+    return Err(not_boundary_error());
+  };
+  verify_boundary_frame(file, (prev_start, prev_len, boundary), &prev_id, seal)
+    .map_err(corrupt_to_not_boundary)
+}
+
+/// Proves that `record_start` ends a preceding record whose `SLCS` header was damaged (for example,
+/// skipped during an earlier recovery) while its `SLCC` trailer and closed `S_TAG` section chain
+/// remain intact (`prev_len > MIN_RECORD_BYTES`).
+fn verify_preceding_damaged_header_record<F: BlockFile>(
+  file: &F,
+  record_start: u64,
+  preamble_len: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Result<(), LogError> {
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let trailer_at = record_start
+    .checked_sub(trailer_bytes)
+    .filter(|at| *at >= preamble_len)
+    .ok_or_else(not_boundary_error)?;
+  let mut trailer = [0u8; TRAILER_BYTES];
+  file.read_exact_at(&mut trailer, trailer_at)?;
+  let Some((_, prev_len)) = decode_trailer(&trailer) else {
+    return Err(not_boundary_error());
+  };
+  let Some(prev_start) = record_start
+    .checked_sub(prev_len)
+    .filter(|start| prev_len > MIN_RECORD_BYTES && *start >= preamble_len)
+  else {
+    return Err(not_boundary_error());
+  };
+  let sections_start = offset_after(prev_start, HEADER_BYTES)?;
+  verify_closed_sections_exact(file, sections_start, trailer_at, seal)
+}
+
+/// Proves that `record_start` ends a preceding record whose closed section head was damaged (for
+/// example, skipped during an earlier recovery) while its `(prev_start, seal)` `SLCS` header and
+/// `SLCC` trailer remain intact, authenticating it via 256-bit keyed BLAKE3 `prev_id`.
+fn verify_preceding_damaged_section_record<F: BlockFile>(
+  file: &F,
+  record_start: u64,
+  preamble_len: u64,
+  seal: &[u8; SEAL_BYTES],
+  hint: BoundaryHint,
+) -> Result<(), LogError> {
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let trailer_at = record_start
+    .checked_sub(trailer_bytes)
+    .filter(|at| *at >= preamble_len)
+    .ok_or_else(not_boundary_error)?;
+  let mut trailer = [0u8; TRAILER_BYTES];
+  file.read_exact_at(&mut trailer, trailer_at)?;
+  let Some((prev_id, prev_len)) = decode_trailer(&trailer) else {
+    return Err(not_boundary_error());
+  };
+  let Some(prev_start) = record_start
+    .checked_sub(prev_len)
+    .filter(|start| prev_len > MIN_RECORD_BYTES && *start >= preamble_len)
+  else {
+    return Err(not_boundary_error());
+  };
+  if !hint
+    .max_prior_row
+    .is_none_or(|(ps, pe)| (pe == record_start && prev_start == ps) || prev_start >= pe)
+  {
+    return Err(not_boundary_error());
+  }
+  let (prev_hdr, prev_hdr_bytes) =
+    header_bytes_in(file, prev_start, record_start, seal).map_err(corrupt_to_not_boundary)?;
+  verify_damaged_closed_section_authenticated(
+    file,
+    (prev_start, record_start),
+    (prev_hdr, &prev_hdr_bytes),
+    &prev_id,
+    seal,
+  )
+}
+
+/// Proves that `record_start` ends a preceding record whose `SLCC` trailer was damaged (such as a
+/// contiguous boundary-spanning fault hitting the preceding trailer and current header) by framing
+/// from `hint.max_prior_row` (in O(1) when it ends at `record_start`, or via
+/// [`walk_sealed_frames_to`] across intermediate dead or resynced records) or from `preamble_len`.
+fn verify_preceding_damaged_trailer_record<F: BlockFile>(
+  file: &F,
+  record_start: u64,
+  preamble_len: u64,
+  seal: &[u8; SEAL_BYTES],
+  hint: BoundaryHint,
+) -> Result<(), LogError> {
+  let Some((prior_start, prior_end)) = hint.max_prior_row else {
+    return walk_sealed_frames_to(file, preamble_len, record_start, seal);
+  };
+  if prior_end < preamble_len || prior_end > record_start {
+    return Err(not_boundary_error());
+  }
+  if prior_end < record_start {
+    return walk_sealed_frames_to(file, prior_end, record_start, seal);
+  }
+  let Some(prior_len) = prior_end
+    .checked_sub(prior_start)
+    .filter(|len| *len >= MIN_RECORD_BYTES && prior_start >= preamble_len)
+  else {
+    return Err(not_boundary_error());
+  };
+  verify_boundary_frame(
+    file,
+    (prior_start, prior_len, record_start),
+    &[0u8; IDENTITY],
+    seal,
+  )
+  .map_err(corrupt_to_not_boundary)
+}
+
+/// Proves that `record_start` (`> preamble_len`) sits at a genuine preceding record boundary:
+/// accepts an intact preceding record (O(1) fast path), a preceding header-damaged record with an
+/// intact `SLCC` trailer and closed `S_TAG` section chain, a preceding closed-section-head-damaged
+/// record authenticated via 256-bit keyed BLAKE3 `prev_id`, or a preceding trailer-damaged /
+/// boundary-spanning-fault record framed from `hint.max_prior_row` or `preamble_len`.
+fn verify_preceding_record_boundary<F: BlockFile>(
+  file: &F,
+  record_start: u64,
+  preamble_len: u64,
+  seal: &[u8; SEAL_BYTES],
+  hint: BoundaryHint,
+) -> Result<(), LogError> {
+  if boundary_proof_ok(verify_preceding_record_ends_at(
+    file,
+    record_start,
+    preamble_len,
+    seal,
+  ))? {
+    return Ok(());
+  }
+  if boundary_proof_ok(verify_preceding_damaged_header_record(
+    file,
+    record_start,
+    preamble_len,
+    seal,
+  ))? {
+    return Ok(());
+  }
+  if boundary_proof_ok(verify_preceding_damaged_section_record(
+    file,
+    record_start,
+    preamble_len,
+    seal,
+    hint,
+  ))? {
+    return Ok(());
+  }
+  if boundary_proof_ok(verify_preceding_damaged_trailer_record(
+    file,
+    record_start,
+    preamble_len,
+    seal,
+    hint,
+  ))? {
+    return Ok(());
+  }
+  Err(not_boundary_error())
+}
+
+/// Walks closed `S_TAG`-authenticated section heads from `sections_start`, accepting only when the
+/// chain ends at `sections_end` within `u16::MAX` heads (for a boundary record whose `SLCS` header
+/// suffered a post-checkpoint media fault).
+fn verify_closed_sections_exact<F: BlockFile>(
+  file: &F,
+  sections_start: u64,
+  sections_end: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Result<(), LogError> {
+  let mut at = sections_start;
+  for _ in 0..u16::MAX {
+    if at == sections_end {
+      return Ok(());
+    }
+    match read_bounded_section(file, at, sections_end, seal) {
+      Ok((_, next)) => at = next,
+      Err(LogError::Corrupt(_)) => return Err(not_boundary_error()),
+      Err(error) => return Err(error),
+    }
+  }
+  if at == sections_end {
+    Ok(())
+  } else {
+    Err(not_boundary_error())
+  }
+}
+
+/// Intact prefix sections and location of the first damaged closed section head in a boundary
+/// record whose `SLCS` header verified.
+struct DamagedHead {
+  prefix: Vec<Section>,
+  damaged_idx: u16,
+  body_at: u64,
+  raw_len: u64,
+}
+
+/// Outcome of probing one section head inside [`find_first_damaged_section_head`].
+enum DamagedSectionProbe {
+  /// Closed `S_TAG`-authenticated head whose body fits within `sections_end`.
+  Intact(Section, u64),
+  /// Damaged non-open section head inside `[sections_start, sections_end)`.
+  Damaged { body_at: u64, raw_len: u64 },
+  /// Head runs past `sections_end`, decodes as an uncommitted open head, exceeds budget, or spans
+  /// past `sections_end`.
+  Invalid,
+}
+
+/// Probes one section head at `at` within `sections_end` under `budget`.
+fn probe_damaged_section_head<F: BlockFile>(
+  file: &F,
+  (at, sections_end): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+) -> Result<DamagedSectionProbe, LogError> {
+  let Some(body_at) = fits_after(at, SECTION_HEAD_BYTES, sections_end)? else {
+    return Ok(DamagedSectionProbe::Invalid);
+  };
+  if !budget.take_section_head() {
+    return Ok(DamagedSectionProbe::Invalid);
+  }
+  let mut head = [0u8; SECTION_HEAD_BYTES];
+  file.read_exact_at(&mut head, at)?;
+  if decode_open_section_head(&head, at, seal).is_some() {
+    return Ok(DamagedSectionProbe::Invalid);
+  }
+  let Some((kind, len, crc)) = decode_section_head(&head, at, seal) else {
+    let raw_len = get_u64(&head, S_LEN).ok_or_else(not_boundary_error)?;
+    return Ok(DamagedSectionProbe::Damaged { body_at, raw_len });
+  };
+  let Some(next) = body_at.checked_add(len).filter(|end| *end <= sections_end) else {
+    return Ok(DamagedSectionProbe::Invalid);
+  };
+  Ok(DamagedSectionProbe::Intact(
+    Section {
+      kind,
+      offset: body_at,
+      len,
+      crc,
+    },
+    next,
+  ))
+}
+
+/// Walks closed `S_TAG` section heads from `sections_start` until the first damaged non-open head
+/// under `budget`, rejecting uncommitted open heads, sections spanning past `sections_end`, and
+/// records whose heads all decoded cleanly.
+fn find_first_damaged_section_head<F: BlockFile>(
+  file: &F,
+  (sections_start, sections_end): (u64, u64),
+  sections: u16,
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+) -> Result<DamagedHead, LogError> {
+  let mut prefix = Vec::new();
+  let mut at = sections_start;
+  for idx in 0..sections {
+    match probe_damaged_section_head(file, (at, sections_end), seal, budget)? {
+      DamagedSectionProbe::Intact(section, next) => {
+        prefix.push(section);
+        at = next;
+      }
+      DamagedSectionProbe::Damaged { body_at, raw_len } => {
+        return Ok(DamagedHead {
+          prefix,
+          damaged_idx: idx,
+          body_at,
+          raw_len,
+        });
+      }
+      DamagedSectionProbe::Invalid => return Err(not_boundary_error()),
+    }
+  }
+  Err(not_boundary_error())
+}
+
+/// Derived: recovery budget for authenticating one boundary record whose closed section head is
+/// damaged — `resync_section_budget(record_start, applied)` for distinct real section heads plus
+/// `u64::BITS + 1` initial probe misses across `raw_len` and the `u64::BITS` single-bit `S_LEN`
+/// flips (with [`SuffixMemo`] guaranteeing every distinct head offset is read from disk at most
+/// once).
+fn damaged_section_budget(record_start: u64, applied: u64) -> Result<ResyncBudget, LogError> {
+  let mut budget = ResyncBudget::for_span(record_start, applied)?;
+  let probe_misses = u64::from(u64::BITS).saturating_add(1);
+  budget.section_heads = budget.section_heads.saturating_add(probe_misses);
+  Ok(budget)
+}
+
+/// Returns `true` when at least `remaining_left` closed section heads fit in `[at, sections_end]`.
+fn fits_remaining_heads(at: u64, remaining_left: u16, sections_end: u64) -> Result<bool, LogError> {
+  let head_bytes = u64::try_from(SECTION_HEAD_BYTES).map_err(|_| LogError::TooLarge)?;
+  Ok(
+    at.checked_add(u64::from(remaining_left).saturating_mul(head_bytes))
+      .is_some_and(|min_end| min_end <= sections_end),
+  )
+}
+
+/// Bounded memoization cache over closed `S_TAG` section heads within
+/// `[damaged.body_at, sections_end)` during [`verify_damaged_middle_section_authenticated`]:
+/// every distinct head offset is read from disk and charged to [`ResyncBudget`] at most once across
+/// all `1 + u64::BITS` length candidates, and one `Vec<Section>` buffer is reused across attempts.
+struct SuffixMemo {
+  /// Cached single-step closed `S_TAG` head decode at each probed offset (`None` = invalid head).
+  heads: std::collections::BTreeMap<u64, Option<(Section, u64)>>,
+  /// Cached exact closed `S_TAG` section count from an offset to `sections_end` (`None` = proven
+  /// dead end that cannot reach `sections_end`).
+  tail_counts: std::collections::BTreeMap<u64, Option<u16>>,
+  /// Reusable suffix section buffer materialized only when a candidate matches `remaining` heads.
+  suffix: Vec<Section>,
+  /// Reusable offset walk stack used to backfill `tail_counts` on walk resolution.
+  visited: Vec<u64>,
+}
+
+impl SuffixMemo {
+  fn new() -> Self {
+    Self {
+      heads: std::collections::BTreeMap::new(),
+      tail_counts: std::collections::BTreeMap::new(),
+      suffix: Vec::new(),
+      visited: Vec::new(),
+    }
+  }
+
+  /// Returns `Some(count)` when `at` already has a known exact distance to `sections_end`.
+  fn known_tail_count(&mut self, at: u64, sections_end: u64) -> Option<Option<u16>> {
+    if let Some(&cached) = self.tail_counts.get(&at) {
+      return Some(cached);
+    }
+    if at == sections_end {
+      self.tail_counts.insert(sections_end, Some(0));
+      return Some(Some(0));
+    }
+    None
+  }
+
+  /// Reads and caches one closed `S_TAG` head at `at` within `sections_end`, spending from
+  /// `budget` only on a cache miss.
+  fn read_head_cached<F: BlockFile>(
+    &mut self,
+    file: &F,
+    (at, sections_end): (u64, u64),
+    seal: &[u8; SEAL_BYTES],
+    budget: &mut ResyncBudget,
+  ) -> Result<Option<(Section, u64)>, LogError> {
+    if let Some(&cached) = self.heads.get(&at) {
+      return Ok(cached);
+    }
+    if !budget.take_section_head() {
+      return Err(not_boundary_error());
+    }
+    let decoded = match read_bounded_section(file, at, sections_end, seal) {
+      Ok(pair) => Some(pair),
+      Err(LogError::Corrupt(_)) => None,
+      Err(error) => return Err(error),
+    };
+    self.heads.insert(at, decoded);
+    Ok(decoded)
+  }
+
+  /// Backfills exact `tail_counts` for every offset in `self.visited` from resolved `base_count`,
+  /// returning the total section count from the walk's start offset.
+  fn backfill_counts(&mut self, base_count: Option<u16>) -> Option<u16> {
+    let mut running = base_count;
+    for &offset in self.visited.iter().rev() {
+      running = running.and_then(|count| count.checked_add(1));
+      self.tail_counts.insert(offset, running);
+    }
+    running
+  }
+
+  /// Walks closed `S_TAG` heads from `start` up to `remaining` steps under `budget`, stopping
+  /// early on cached `tail_counts`, `sections_end`, a dead end, or an impossible remaining-head
+  /// fit bound.
+  fn walk_to_tail_count<F: BlockFile>(
+    &mut self,
+    file: &F,
+    (start, sections_end): (u64, u64),
+    remaining: u16,
+    seal: &[u8; SEAL_BYTES],
+    budget: &mut ResyncBudget,
+  ) -> Result<Option<u16>, LogError> {
+    self.visited.clear();
+    let mut at = start;
+    for step in 0..=remaining {
+      if let Some(known) = self.known_tail_count(at, sections_end) {
+        return Ok(self.backfill_counts(known));
+      }
+      let left = remaining.saturating_sub(step);
+      if left == 0 || !fits_remaining_heads(at, left, sections_end)? {
+        return Ok(None);
+      }
+      let Some((_, next)) = self.read_head_cached(file, (at, sections_end), seal, budget)? else {
+        self.tail_counts.insert(at, None);
+        return Ok(self.backfill_counts(None));
+      };
+      self.visited.push(at);
+      at = next;
+    }
+    Ok(None)
+  }
+
+  /// Populates reusable `self.suffix` from cached `self.heads` for an exact `remaining`-section
+  /// match starting at `start` (zero disk reads, zero budget spend).
+  fn materialize_suffix(&mut self, start: u64, remaining: u16) -> Result<bool, LogError> {
+    self.suffix.clear();
+    let need = usize::from(remaining);
+    if self.suffix.capacity() < need {
+      self
+        .suffix
+        .try_reserve_exact(need)
+        .map_err(|_| LogError::TooLarge)?;
+    }
+    let mut at = start;
+    for _ in 0..remaining {
+      let Some(&(section, next)) = self.heads.get(&at).and_then(Option::as_ref) else {
+        self.suffix.clear();
+        return Ok(false);
+      };
+      self.suffix.push(section);
+      at = next;
+    }
+    Ok(true)
+  }
+
+  /// Attempts to frame `remaining` closed `S_TAG` section heads from `start` to exact
+  /// `sections_end` into reusable `self.suffix`, returning `Ok(true)` only on an exact match.
+  fn try_frame_remaining<F: BlockFile>(
+    &mut self,
+    file: &F,
+    (start, sections_end): (u64, u64),
+    remaining: u16,
+    seal: &[u8; SEAL_BYTES],
+    budget: &mut ResyncBudget,
+  ) -> Result<bool, LogError> {
+    let total = self.walk_to_tail_count(file, (start, sections_end), remaining, seal, budget)?;
+    if total != Some(remaining) {
+      return Ok(false);
+    }
+    self.materialize_suffix(start, remaining)
+  }
+}
+
+/// Streams `len` bytes from `offset` in [`VERIFY_PIECE`] chunks into every hasher in `hashers`,
+/// charging each read to `budget` and returning `Ok(false)` when payload budget runs out.
+fn stream_range_into_hashers<F: BlockFile>(
+  file: &F,
+  (offset, len): (u64, u64),
+  hashers: &mut [blake3::Hasher],
+  budget: &mut ResyncBudget,
+  buffer: &mut Vec<u8>,
+) -> Result<bool, LogError> {
+  buffer.resize(VERIFY_PIECE, 0);
+  let piece_cap = u64::try_from(VERIFY_PIECE).map_err(|_| LogError::TooLarge)?;
+  let mut done = 0u64;
+  while done < len {
+    let left = len.checked_sub(done).ok_or(LogError::TooLarge)?;
+    let take_u64 = left.min(piece_cap);
+    if !spend_bytes(budget, take_u64) {
+      return Ok(false);
+    }
+    let take = usize::try_from(take_u64).map_err(|_| LogError::TooLarge)?;
+    let piece = buffer.get_mut(..take).ok_or(LogError::TooLarge)?;
+    file.read_exact_at(piece, offset.checked_add(done).ok_or(LogError::TooLarge)?)?;
+    for hasher in hashers.iter_mut() {
+      hasher.update(piece);
+    }
+    done = done.checked_add(take_u64).ok_or(LogError::TooLarge)?;
+  }
+  Ok(true)
+}
+
+/// Feeds each section's `(kind, len)` label and body bytes into every hasher in `hashers` under
+/// `budget`.
+fn hash_intact_sections<F: BlockFile>(
+  file: &F,
+  sections: &[Section],
+  hashers: &mut [blake3::Hasher],
+  budget: &mut ResyncBudget,
+  buffer: &mut Vec<u8>,
+) -> Result<bool, LogError> {
+  for section in sections {
+    let label = section_label(section.kind, section.len);
+    for hasher in hashers.iter_mut() {
+      hasher.update(&label);
+    }
+    if !stream_range_into_hashers(file, (section.offset, section.len), hashers, budget, buffer)? {
+      return Ok(false);
+    }
+  }
+  Ok(true)
+}
+
+/// Stream-verifies `base_hasher` (covering `(seal, record_start, hdr_bytes)` and intact prefix
+/// sections), followed by the damaged section `(body_at, damaged_len)` branched across all five
+/// [`ALL_SECTION_KINDS`] and intact `suffix` sections in one pass under `budget`, returning
+/// `Ok(true)` only when one finalized digest equals the 256-bit keyed BLAKE3 `trailer_id`.
+fn authenticate_damaged_section_candidate<F: BlockFile>(
+  file: &F,
+  base_hasher: &blake3::Hasher,
+  (body_at, damaged_len): (u64, u64),
+  suffix: &[Section],
+  trailer_id: &[u8; IDENTITY],
+  (budget, buffer): (&mut ResyncBudget, &mut Vec<u8>),
+) -> Result<bool, LogError> {
+  let mut hashers: [blake3::Hasher; ALL_SECTION_KINDS.len()] = core::array::from_fn(|index| {
+    let mut hasher = base_hasher.clone();
+    if let Some(&kind) = ALL_SECTION_KINDS.get(index) {
+      hasher.update(&section_label(kind, damaged_len));
+    }
+    hasher
+  });
+  if !stream_range_into_hashers(file, (body_at, damaged_len), &mut hashers, budget, buffer)? {
+    return Ok(false);
+  }
+  if !hash_intact_sections(file, suffix, &mut hashers, budget, buffer)? {
+    return Ok(false);
+  }
+  Ok(
+    hashers
+      .iter()
+      .any(|hasher| hasher.finalize().as_bytes() == trailer_id),
+  )
+}
+
+/// Tests one candidate `cand_len` (bounded by `max_cand_len`) for a non-final damaged section
+/// head: frames remaining closed `S_TAG` suffix sections to exact `sections_end` via `memo` and
+/// authenticates against `trailer_id`.
+fn try_authenticate_candidate_len<F: BlockFile>(
+  file: &F,
+  base_hasher: &blake3::Hasher,
+  (body_at, cand_len, max_cand_len, sections_end): (u64, u64, u64, u64),
+  (remaining, seal, trailer_id): (u16, &[u8; SEAL_BYTES], &[u8; IDENTITY]),
+  (budget, buffer, memo): (&mut ResyncBudget, &mut Vec<u8>, &mut SuffixMemo),
+) -> Result<bool, LogError> {
+  if cand_len > max_cand_len {
+    return Ok(false);
+  }
+  let suffix_start = body_at
+    .checked_add(cand_len)
+    .ok_or_else(not_boundary_error)?;
+  if !memo.try_frame_remaining(file, (suffix_start, sections_end), remaining, seal, budget)? {
+    return Ok(false);
+  }
+  authenticate_damaged_section_candidate(
+    file,
+    base_hasher,
+    (body_at, cand_len),
+    &memo.suffix,
+    trailer_id,
+    (budget, buffer),
+  )
+}
+
+/// Tries `damaged.raw_len` and each single-bit `S_LEN` flip for a non-final damaged section head
+/// (`remaining > 0`), memoizing suffix heads in one [`SuffixMemo`] so every distinct head offset
+/// is read from disk at most once, and succeeding only when remaining closed `S_TAG` sections
+/// frame to exact `sections_end` and one of the five 256-bit keyed BLAKE3 digests equals
+/// `trailer_id`.
+fn verify_damaged_middle_section_authenticated<F: BlockFile>(
+  file: &F,
+  base_hasher: &blake3::Hasher,
+  (damaged, sections_end, remaining): (&DamagedHead, u64, u16),
+  (seal, trailer_id): (&[u8; SEAL_BYTES], &[u8; IDENTITY]),
+  (budget, buffer): (&mut ResyncBudget, &mut Vec<u8>),
+) -> Result<(), LogError> {
+  let head_bytes = u64::try_from(SECTION_HEAD_BYTES).map_err(|_| LogError::TooLarge)?;
+  let min_tail = u64::from(remaining)
+    .checked_mul(head_bytes)
+    .ok_or_else(not_boundary_error)?;
+  let max_cand_len = sections_end
+    .checked_sub(damaged.body_at)
+    .and_then(|avail| avail.checked_sub(min_tail))
+    .ok_or_else(not_boundary_error)?;
+  let mut memo = SuffixMemo::new();
+  if try_authenticate_candidate_len(
+    file,
+    base_hasher,
+    (damaged.body_at, damaged.raw_len, max_cand_len, sections_end),
+    (remaining, seal, trailer_id),
+    (budget, buffer, &mut memo),
+  )? {
+    return Ok(());
+  }
+  for bit in 0..u64::BITS {
+    let cand_len = damaged.raw_len ^ (1u64 << bit);
+    if try_authenticate_candidate_len(
+      file,
+      base_hasher,
+      (damaged.body_at, cand_len, max_cand_len, sections_end),
+      (remaining, seal, trailer_id),
+      (budget, buffer, &mut memo),
+    )? {
+      return Ok(());
+    }
+  }
+  Err(not_boundary_error())
+}
+
+/// Authenticates a damaged final (or sole) section head whose body spans `[body_at, sections_end)`.
+fn verify_damaged_final_section_authenticated<F: BlockFile>(
+  file: &F,
+  base_hasher: &blake3::Hasher,
+  (body_at, sections_end): (u64, u64),
+  trailer_id: &[u8; IDENTITY],
+  (budget, buffer): (&mut ResyncBudget, &mut Vec<u8>),
+) -> Result<(), LogError> {
+  let damaged_len = sections_end
+    .checked_sub(body_at)
+    .ok_or_else(not_boundary_error)?;
+  if authenticate_damaged_section_candidate(
+    file,
+    base_hasher,
+    (body_at, damaged_len),
+    &[],
+    trailer_id,
+    (budget, buffer),
+  )? {
+    Ok(())
+  } else {
+    Err(not_boundary_error())
+  }
+}
+
+/// Authenticates a boundary record whose `(record_start, seal)` `SLCS` header and `SLCC` trailer
+/// decoded cleanly but whose closed section head suffered a media fault: rejects uncommitted open
+/// heads and intact sections spanning past `applied`, determines the damaged section's framed
+/// length (`sections_end - body_at` when final, or `raw_len` / single-bit `S_LEN` flip framing all
+/// remaining closed `S_TAG` heads to exact `sections_end`), and verifies the 256-bit keyed BLAKE3
+/// `trailer_id` across all five [`SectionKind`] variants in one pass under [`ResyncBudget`].
+fn verify_damaged_closed_section_authenticated<F: BlockFile>(
+  file: &F,
+  (record_start, applied): (u64, u64),
+  (header, head_bytes): (Header, &[u8; HEADER_BYTES]),
+  trailer_id: &[u8; IDENTITY],
+  seal: &[u8; SEAL_BYTES],
+) -> Result<(), LogError> {
+  let sections_start = offset_after(record_start, HEADER_BYTES)?;
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let sections_end = applied
+    .checked_sub(trailer_bytes)
+    .ok_or_else(not_boundary_error)?;
+  let mut budget = damaged_section_budget(record_start, applied)?;
+  let damaged = find_first_damaged_section_head(
+    file,
+    (sections_start, sections_end),
+    header.sections,
+    seal,
+    &mut budget,
+  )?;
+  let mut base_hasher = new_record_hasher(seal, record_start, head_bytes);
+  let mut buffer = Vec::new();
+  if !hash_intact_sections(
+    file,
+    &damaged.prefix,
+    core::slice::from_mut(&mut base_hasher),
+    &mut budget,
+    &mut buffer,
+  )? {
+    return Err(not_boundary_error());
+  }
+  let remaining = header
+    .sections
+    .saturating_sub(damaged.damaged_idx.saturating_add(1));
+  if remaining == 0 {
+    return verify_damaged_final_section_authenticated(
+      file,
+      &base_hasher,
+      (damaged.body_at, sections_end),
+      trailer_id,
+      (&mut budget, &mut buffer),
+    );
+  }
+  verify_damaged_middle_section_authenticated(
+    file,
+    &base_hasher,
+    (&damaged, sections_end, remaining),
+    (seal, trailer_id),
+    (&mut budget, &mut buffer),
+  )
+}
+
+/// Verifies a boundary record whose `SLCC` trailer decoded cleanly but whose header or closed
+/// section head suffered a post-checkpoint media fault:
+/// - Checks `header_bytes_in(file, record_start, applied, seal)` first: when `Ok((hdr, bytes))`,
+///   authenticates the damaged closed section head against the 256-bit keyed BLAKE3 `trailer_id`
+///   via [`verify_damaged_closed_section_authenticated`] without requiring an intact preceding
+///   record.
+/// - When `header_bytes_in` fails with `LogError::Corrupt(_)`:
+///   - For `record_len > MIN_RECORD_BYTES`, proves the `(seal, head_offset)`-keyed `S_TAG` closed
+///     section chain frames cleanly to `applied - TRAILER_BYTES` and, when
+///     `record_start > preamble_len`, verifies `record_start` against the preceding record via
+///     [`verify_preceding_record_boundary`].
+///   - For `record_len == MIN_RECORD_BYTES` (zero-section record), accepts at `preamble_len` or
+///     after a verified preceding record boundary. `FORMAT = 3` wire-format limit: because the
+///     `SLCC` trailer CRC-32C is unkeyed and a zero-section record has no `S_TAG`-keyed section
+///     heads, a damaged `SLCS` header on a `MIN_RECORD_BYTES` record cannot be cryptographically
+///     distinguished from a zero-section record carrying an unkeyed `SLCC(MIN_RECORD_BYTES)`
+///     trailer without changing the `FORMAT = 3` wire layout.
+fn verify_damaged_boundary_record<F: BlockFile>(
+  file: &F,
+  (record_start, record_len, applied): (u64, u64, u64),
+  preamble_len: u64,
+  trailer_id: &[u8; IDENTITY],
+  seal: &[u8; SEAL_BYTES],
+  hint: BoundaryHint,
+) -> Result<(), LogError> {
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let sections_start = offset_after(record_start, HEADER_BYTES)?;
+  let sections_end = applied
+    .checked_sub(trailer_bytes)
+    .ok_or_else(not_boundary_error)?;
+  match header_bytes_in(file, record_start, applied, seal) {
+    Ok((hdr, hdr_bytes)) => verify_damaged_closed_section_authenticated(
+      file,
+      (record_start, applied),
+      (hdr, &hdr_bytes),
+      trailer_id,
+      seal,
+    ),
+    Err(LogError::Corrupt(_)) => {
+      if record_len > MIN_RECORD_BYTES {
+        verify_closed_sections_exact(file, sections_start, sections_end, seal)?;
+      }
+      if record_start > preamble_len {
+        verify_preceding_record_boundary(file, record_start, preamble_len, seal, hint)?;
+      }
+      Ok(())
+    }
+    Err(error) => Err(error),
+  }
+}
+
+/// Verifies a boundary record whose `SLCC` trailer failed decoding or bounds checks: uses the O(1)
+/// [`verify_boundary_frame`] fast path when `hint.row` names the unique boundary `C` row ending at
+/// `applied`, and otherwise walks seal-authenticated dead tail records from
+/// `hint.max_prior_row.map_or(preamble_len, |(_, end)| end)` to `applied` via
+/// [`walk_sealed_frames_to`].
+fn verify_damaged_boundary_trailer<F: BlockFile>(
+  file: &F,
+  applied: u64,
+  preamble_len: u64,
+  seal: &[u8; SEAL_BYTES],
+  hint: BoundaryHint,
+) -> Result<(), LogError> {
+  if let Some((row_start, row_len)) = hint.row {
+    let valid = row_len >= MIN_RECORD_BYTES
+      && row_start >= preamble_len
+      && row_start.checked_add(row_len) == Some(applied)
+      && hint
+        .max_prior_row
+        .is_none_or(|(_, prior_end)| row_start >= prior_end);
+    if !valid {
+      return Err(not_boundary_error());
+    }
+    return verify_boundary_frame(file, (row_start, row_len, applied), &[0u8; IDENTITY], seal)
+      .map_err(corrupt_to_not_boundary);
+  }
+  let start = hint.max_prior_row.map_or(preamble_len, |(_, end)| end);
+  if start < preamble_len {
+    return Err(not_boundary_error());
+  }
+  walk_sealed_frames_to(file, start, applied, seal)
+}
+
+/// Verifies that `applied` (`>= SEAL_PREAMBLE_BYTES + MIN_RECORD_BYTES`) is the exact end boundary
+/// of a seal-authenticated committed record in `file` under `seal`:
+/// - When `[applied - TRAILER_BYTES, applied)` decodes as a valid in-bounds `SLCC` trailer:
+///   refuses any disagreement with `hint.row` and any overlap with `hint.max_prior_row`, accepts
+///   immediately when `verify_boundary_frame` verifies `(record_start, seal)` `SLCS` + closed
+///   `S_TAG` sections, and on header/section-head media fault delegates to header-first,
+///   keyed-BLAKE3-authenticated, preceding-fault-tolerant [`verify_damaged_boundary_record`]
+///   (rejecting uncommitted abandoned `open_record` tails, mid-payload unsealed `SLCC` trailers,
+///   truncated multi-section records, intact sections spanning past `applied`, and open
+///   uncommitted tails).
+/// - When the `SLCC` trailer fails decoding or bounds (trailer media fault): verifies `hint.row`
+///   directly in O(1) when present, or walks seal-authenticated dead tail records from
+///   `hint.max_prior_row.map_or(SEAL_PREAMBLE_BYTES, |(_, end)| end)` to `applied - TRAILER_BYTES`
+///   under [`ResyncBudget`] via [`walk_sealed_frames_to`] (zero-payload fast path on contiguous
+///   records, bounded monotonic [`ScanWindow`] fallback across prior `Verify::Broken` resync spans).
+pub(crate) fn verify_record_boundary_at<F: BlockFile>(
+  file: &F,
+  applied: u64,
+  seal: &[u8; SEAL_BYTES],
+  hint: BoundaryHint,
+) -> Result<(), LogError> {
+  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
+  let Some((record_start, record_len, identity)) = trailer_frame_at(file, applied, preamble_len)?
+  else {
+    return verify_damaged_boundary_trailer(file, applied, preamble_len, seal, hint);
+  };
+  if hint
+    .row
+    .is_some_and(|expected| expected != (record_start, record_len))
+    || hint
+      .row_identity
+      .is_some_and(|expected| expected != identity)
+    || hint
+      .max_prior_row
+      .is_some_and(|(_, prior_end)| record_start < prior_end)
+  {
+    return Err(not_boundary_error());
+  }
+  match verify_boundary_frame(file, (record_start, record_len, applied), &identity, seal) {
+    Ok(()) => Ok(()),
+    Err(LogError::Corrupt(_)) => verify_damaged_boundary_record(
+      file,
+      (record_start, record_len, applied),
+      preamble_len,
+      &identity,
+      seal,
+      hint,
+    ),
+    Err(error) => Err(error),
+  }
+}
+
+/// The record frame whose `SLCC` trailer ends at `end`: its start, length, and identity, or `None`
+/// when the trailer fails its commit mark or CRC-32C, or names a record shorter than
+/// [`MIN_RECORD_BYTES`] or starting before `preamble_len`.
+fn trailer_frame_at<F: BlockFile>(
+  file: &F,
+  end: u64,
+  preamble_len: u64,
+) -> Result<Option<(u64, u64, [u8; IDENTITY])>, LogError> {
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let trailer_at = end
+    .checked_sub(trailer_bytes)
+    .ok_or_else(not_boundary_error)?;
+  let mut trailer = [0u8; TRAILER_BYTES];
+  file.read_exact_at(&mut trailer, trailer_at)?;
+  Ok(decode_trailer(&trailer).and_then(|(identity, record_len)| {
+    let start = end
+      .checked_sub(record_len)
+      .filter(|start| record_len >= MIN_RECORD_BYTES && *start >= preamble_len)?;
+    Some((start, record_len, identity))
+  }))
+}
+
+/// Verifies strictly that `frame` (`(offset, len)`, the log's last committed frame) is the record
+/// ending at `end` under `seal`: its `SLCC` trailer decodes in bounds and names `frame`, its
+/// `(offset, seal)` header authenticates, and its `S_TAG`-authenticated section heads frame exactly
+/// to the trailer; refuses [`LogError::Corrupt`] otherwise. Unlike [`verify_record_boundary_at`],
+/// which proves a checkpoint's boundary through media faults on a record whose rows it already
+/// holds, it never falls back to a damaged-record proof: a committed record whose rows are not
+/// applied yet is applied from this very frame, so `Store::scrub` must refuse a damaged one.
+pub(crate) fn verify_committed_frame_at<F: BlockFile>(
+  file: &F,
+  end: u64,
+  seal: &[u8; SEAL_BYTES],
+  frame: Option<(u64, u64)>,
+) -> Result<(), LogError> {
+  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
+  let Some((record_start, record_len, identity)) = trailer_frame_at(file, end, preamble_len)?
+  else {
+    return Err(LogError::Corrupt("a record's trailer"));
+  };
+  if frame != Some((record_start, record_len)) {
+    return Err(not_boundary_error());
+  }
+  verify_boundary_frame(file, (record_start, record_len, end), &identity, seal)
+}
+
+/// Verifies strictly, as [`verify_committed_frame_at`] verifies one, every committed record frame
+/// between `start` (the record boundary the rows are applied up to) and `end` (the log's end), the
+/// last first: the frame ending at `end` must be `last`, and each earlier frame must end where the
+/// later one starts, down to `start` exactly. A damaged record anywhere in the unapplied tail
+/// refuses [`LogError::Corrupt`], not only the last one, since `Store::open` applies every one of
+/// them from these very frames (A-946 R18). A non-empty tail with no `last` refuses too, so the
+/// first frame is never left unmatched (A-946 R19).
+pub(crate) fn verify_committed_frames_between<F: BlockFile>(
+  file: &F,
+  (start, end): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  last: Option<(u64, u64)>,
+) -> Result<(), LogError> {
+  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
+  if start < end && last.is_none() {
+    return Err(not_boundary_error());
+  }
+  let mut frame_end = end;
+  let mut expected = last;
+  while frame_end > start {
+    let Some((record_start, record_len, identity)) =
+      trailer_frame_at(file, frame_end, preamble_len)?
+    else {
+      return Err(LogError::Corrupt("a record's trailer"));
+    };
+    if record_start < start || expected.is_some_and(|frame| frame != (record_start, record_len)) {
+      return Err(not_boundary_error());
+    }
+    verify_boundary_frame(file, (record_start, record_len, frame_end), &identity, seal)?;
+    frame_end = record_start;
+    expected = None;
+  }
+  Ok(())
+}
+
+/// Reads one closed section head at `at` bounded within `sections_end`, authenticating `S_TAG`
+/// against `(seal, at)` and returning the section and the offset immediately after its body.
+fn read_bounded_section<F: BlockFile>(
+  file: &F,
+  at: u64,
+  sections_end: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Result<(Section, u64), LogError> {
+  let offset =
+    offset_after(at, SECTION_HEAD_BYTES).map_err(|_| LogError::Corrupt("a section's length"))?;
+  if offset > sections_end {
+    return Err(LogError::Corrupt("a section's length"));
+  }
+  let mut head = [0u8; SECTION_HEAD_BYTES];
+  file.read_exact_at(&mut head, at)?;
+  let (kind, len, crc) =
+    decode_section_head(&head, at, seal).ok_or(LogError::Corrupt("a section's head"))?;
+  let next = offset
+    .checked_add(len)
+    .ok_or(LogError::Corrupt("a section's length"))?;
+  if next > sections_end {
+    return Err(LogError::Corrupt("a section's length"));
+  }
+  Ok((
+    Section {
+      kind,
+      offset,
+      len,
+      crc,
+    },
+    next,
+  ))
+}
+
+/// The sections of the committed record `located` in `file`, in order: each head authenticated
+/// against `(seal, head_offset)` for its kind, offset, length, and CRC-32C, bounded strictly by
+/// `located`'s record frame.
+pub fn sections_in<F: BlockFile>(
+  file: &F,
+  located: &Located,
+  seal: &[u8; SEAL_BYTES],
+) -> Result<Vec<Section>, LogError> {
+  let record_end = located
+    .offset
+    .checked_add(located.len)
+    .ok_or(LogError::Corrupt("a record's length"))?;
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let sections_end = record_end
+    .checked_sub(trailer_bytes)
+    .ok_or(LogError::Corrupt("a record's length"))?;
+  let mut at = offset_after(located.offset, HEADER_BYTES)
+    .map_err(|_| LogError::Corrupt("a record's length"))?;
+  if at > sections_end {
+    return Err(LogError::Corrupt("a record's length"));
+  }
   let mut sections = Vec::new();
   sections
     .try_reserve_exact(usize::from(located.header.sections))
     .map_err(|_| LogError::TooLarge)?;
-  let mut at = offset_after(located.offset, HEADER_BYTES)?;
   for _ in 0..located.header.sections {
-    let mut head = [0u8; SECTION_HEAD_BYTES];
-    file.read_exact_at(&mut head, at)?;
-    let (kind, len, _) = decode_section_head(&head).ok_or(LogError::Corrupt("a section's head"))?;
-    let offset = offset_after(at, SECTION_HEAD_BYTES)?;
-    sections.push(Section { kind, offset, len });
-    at = offset.checked_add(len).ok_or(LogError::TooLarge)?;
+    let (section, next) = read_bounded_section(file, at, sections_end, seal)?;
+    sections.push(section);
+    at = next;
+  }
+  if at != sections_end {
+    return Err(LogError::Corrupt("a record's section layout"));
   }
   Ok(sections)
 }
 
-/// BLAKE3 of `len` bytes of `file` from `offset`, read `VERIFY_PIECE` at a time into `buffer`.
-pub fn identity_of_range<F: BlockFile>(
+/// BLAKE3 of `section`'s bytes in `file`, refusing [`LogError::Corrupt`] if their header-bound
+/// CRC-32C does not match `section.crc`.
+pub fn verified_identity_of_section<F: BlockFile>(
   file: &F,
-  offset: u64,
-  len: u64,
+  section: &Section,
   buffer: &mut Vec<u8>,
 ) -> Result<[u8; IDENTITY], LogError> {
   let mut hasher = blake3::Hasher::new();
-  hash_range(file, &mut hasher, offset, len, buffer)?;
+  let seed = section_crc_seed(section.kind, section.len);
+  let HashRange::Done(crc) = hash_range(
+    file,
+    &mut hasher,
+    (section.offset, section.len),
+    seed,
+    None,
+    buffer,
+  )?
+  else {
+    return Err(LogError::TooLarge);
+  };
+  if crc != section.crc {
+    return Err(LogError::Corrupt("a section's bytes"));
+  }
   Ok(*hasher.finalize().as_bytes())
 }
 
-/// Format: what a section adds to its record's identity before its bytes: its kind and its length.
+/// Format: what a section adds to its record's identity and section CRC before its bytes: its kind
+/// and its length.
 fn section_label(kind: SectionKind, len: u64) -> [u8; LABEL_BYTES] {
   let mut label = [0u8; LABEL_BYTES];
   if let Some(byte) = label.first_mut() {
@@ -603,115 +2608,1042 @@ fn section_label(kind: SectionKind, len: u64) -> [u8; LABEL_BYTES] {
   label
 }
 
+/// Initial CRC-32C seed covering a section's 9-byte `(kind, len)` label before its body bytes.
+fn section_crc_seed(kind: SectionKind, len: u64) -> u32 {
+  mantle_crc::crc32c(&section_label(kind, len))
+}
+
 /// `offset` plus `count` bytes, refused past `u64`.
 fn offset_after(offset: u64, count: usize) -> Result<u64, LogError> {
   let count = u64::try_from(count).map_err(|_| LogError::TooLarge)?;
   offset.checked_add(count).ok_or(LogError::TooLarge)
 }
 
-/// Feeds `len` bytes of `file` from `offset` to `hasher`, `VERIFY_PIECE` at a time, and gives back their CRC-32C.
+/// Outcome of reading and hashing a byte range under a [`FrameContext`].
+enum HashRange {
+  /// Every byte was read and hashed, yielding this running CRC-32C.
+  Done(u32),
+  /// The resync payload-read byte budget ran out before reading the next piece.
+  BudgetExhausted,
+}
+
+/// Outcome of verifying a record's sections under a [`FrameContext`].
+enum SectionsVerified {
+  /// Every section head and body CRC verified, ending at this trailer offset.
+  Complete(u64),
+  /// A section head failed to decode, ran past `len`, or failed its body CRC.
+  Failed,
+  /// The resync payload-read byte budget ran out while reading section heads or payloads.
+  BudgetExhausted,
+}
+
+/// Feeds `len` bytes of `file` from `offset` to `hasher`, `VERIFY_PIECE` at a time, charging each
+/// piece to `budget` (when present) before reading, and extends `seed_crc` across those bytes to
+/// give back the final CRC-32C.
 fn hash_range<F: BlockFile>(
   file: &F,
   hasher: &mut blake3::Hasher,
-  offset: u64,
-  len: u64,
+  (offset, len): (u64, u64),
+  seed_crc: u32,
+  mut budget: Option<&mut ResyncBudget>,
   buffer: &mut Vec<u8>,
-) -> Result<u32, LogError> {
+) -> Result<HashRange, LogError> {
   buffer.resize(VERIFY_PIECE, 0);
-  let mut crc = 0u32;
+  let mut crc = seed_crc;
   let mut done = 0u64;
   while done < len {
     let left = len.checked_sub(done).ok_or(LogError::TooLarge)?;
-    let take =
-      usize::try_from(left.min(u64::try_from(VERIFY_PIECE).map_err(|_| LogError::TooLarge)?))
-        .map_err(|_| LogError::TooLarge)?;
+    let take_u64 = left.min(u64::try_from(VERIFY_PIECE).map_err(|_| LogError::TooLarge)?);
+    if let Some(budget) = budget.as_deref_mut()
+      && !spend_bytes(budget, take_u64)
+    {
+      return Ok(HashRange::BudgetExhausted);
+    }
+    let take = usize::try_from(take_u64).map_err(|_| LogError::TooLarge)?;
     let piece = buffer.get_mut(..take).ok_or(LogError::TooLarge)?;
     file.read_exact_at(piece, offset.checked_add(done).ok_or(LogError::TooLarge)?)?;
     hasher.update(piece);
     crc = mantle_crc::crc32c_extend(crc, piece);
-    done = done
-      .checked_add(u64::try_from(take).map_err(|_| LogError::TooLarge)?)
-      .ok_or(LogError::TooLarge)?;
+    done = done.checked_add(take_u64).ok_or(LogError::TooLarge)?;
   }
-  Ok(crc)
+  Ok(HashRange::Done(crc))
 }
 
-/// The record's `sections` sections from `at` in a file of `len` bytes, each read whole within the file, its label and
-/// bytes hashed into `identity`, its bytes matching its CRC: where they end, or `None` where one does not verify.
+/// Verifies one section starting at `at` within `len`, returning the offset past its body,
+/// [`SectionsVerified::Failed`], or [`SectionsVerified::BudgetExhausted`].
+fn verify_one_section<F: BlockFile>(
+  file: &F,
+  (at, len): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  identity: &mut blake3::Hasher,
+  budget: &mut ResyncBudget,
+  buffer: &mut Vec<u8>,
+) -> Result<SectionsVerified, LogError> {
+  let Some(bytes_at) = fits_after(at, SECTION_HEAD_BYTES, len)? else {
+    return Ok(SectionsVerified::Failed);
+  };
+  let head_bytes = u64::try_from(SECTION_HEAD_BYTES).map_err(|_| LogError::TooLarge)?;
+  if !spend_bytes(budget, head_bytes) {
+    return Ok(SectionsVerified::BudgetExhausted);
+  }
+  let mut section = [0u8; SECTION_HEAD_BYTES];
+  file.read_exact_at(&mut section, at)?;
+  let Some((kind, section_len, crc)) = decode_section_head(&section, at, seal) else {
+    return Ok(SectionsVerified::Failed);
+  };
+  let Some(past) = bytes_at
+    .checked_add(section_len)
+    .filter(|past| *past <= len)
+  else {
+    return Ok(SectionsVerified::Failed);
+  };
+  identity.update(&section_label(kind, section_len));
+  let seed = section_crc_seed(kind, section_len);
+  match hash_range(
+    file,
+    identity,
+    (bytes_at, section_len),
+    seed,
+    Some(budget),
+    buffer,
+  )? {
+    HashRange::Done(got) if got == crc => Ok(SectionsVerified::Complete(past)),
+    HashRange::Done(_) => Ok(SectionsVerified::Failed),
+    HashRange::BudgetExhausted => Ok(SectionsVerified::BudgetExhausted),
+  }
+}
+
+/// The record's `sections` sections from `at` in a file of `len` bytes, each head authenticated
+/// against `(seal, head_offset)`, read whole within the file under `budget`, its label and bytes
+/// hashed into `identity`, its bytes matching its CRC.
 fn sections_verified<F: BlockFile>(
   file: &F,
   (mut at, len): (u64, u64),
   sections: u16,
+  seal: &[u8; SEAL_BYTES],
   identity: &mut blake3::Hasher,
+  budget: &mut ResyncBudget,
   buffer: &mut Vec<u8>,
-) -> Result<Option<u64>, LogError> {
+) -> Result<SectionsVerified, LogError> {
   for _ in 0..sections {
-    if !offset_after(at, SECTION_HEAD_BYTES).is_ok_and(|past| past <= len) {
-      return Ok(None);
+    match verify_one_section(file, (at, len), seal, identity, budget, buffer)? {
+      SectionsVerified::Complete(past) => at = past,
+      other => return Ok(other),
     }
-    let mut section = [0u8; SECTION_HEAD_BYTES];
-    file.read_exact_at(&mut section, at)?;
-    let Some((kind, section_len, crc)) = decode_section_head(&section) else {
-      return Ok(None);
-    };
-    let bytes_at = offset_after(at, SECTION_HEAD_BYTES)?;
-    let Some(past) = bytes_at
-      .checked_add(section_len)
-      .filter(|past| *past <= len)
-    else {
-      return Ok(None);
-    };
-    identity.update(&section_label(kind, section_len));
-    if hash_range(file, identity, bytes_at, section_len, buffer)? != crc {
-      return Ok(None);
-    }
-    at = past;
   }
-  Ok(Some(at))
+  Ok(SectionsVerified::Complete(at))
 }
 
-/// Verifies the record at `offset` in a file of `len` bytes: `None` where none verifies (the log ends there).
-fn verify_at<F: BlockFile>(
-  file: &F,
-  offset: u64,
-  len: u64,
-  buffer: &mut Vec<u8>,
-) -> Result<Option<Located>, LogError> {
-  let fits = |at: u64, count: usize| offset_after(at, count).is_ok_and(|past| past <= len);
-  if !fits(offset, HEADER_BYTES) {
-    return Ok(None);
+/// A record whose header, section heads, and `SLCC` commit trailer all decoded and matched lengths.
+struct Framed {
+  header: Header,
+  head_bytes: [u8; HEADER_BYTES],
+  recorded: [u8; IDENTITY],
+  past: u64,
+}
+
+/// Mutable cursor and accounting state carried through [`ChangesetLog::recover_sealed`].
+struct RecoverState {
+  end: u64,
+  last_frame: Option<(u64, u64)>,
+  cursor: u64,
+  skipped: u64,
+  budget_exhausted: bool,
+  seal: [u8; SEAL_BYTES],
+  budget: ResyncBudget,
+}
+
+/// Outcome of framing a record's section heads without reading payload bytes.
+enum SectionsFrame {
+  /// Every section head decoded cleanly and fit within `len`, ending at this trailer offset.
+  Complete(u64),
+  /// A genuinely authenticated open-section head after `prior_sections` closed sections whose
+  /// declared remaining record cannot finish before EOF (an interrupted uncommitted write at EOF).
+  UnwrittenTail { prior_sections: u16 },
+  /// A section head failed to decode (including all-zeroes) or a section ran past `len`.
+  Broken,
+  /// The resync section-head read budget ran out before all sections were framed.
+  BudgetExhausted,
+}
+
+/// Structural framing check of a record at `offset` before hashing any section payload.
+enum Frame {
+  /// Valid `(offset, seal)` header, valid section heads fitting in the file, and a valid `SLCC`
+  /// commit trailer whose `record_len` matches `past - offset`.
+  Committed(Framed),
+  /// Valid `(offset, seal)` header followed by an authenticated open-section head after
+  /// `prior_sections` framed sections whose declared remaining record cannot finish before EOF.
+  UnwrittenTail { prior_sections: u16 },
+  /// Header, section heads, or commit trailer failed verification or ran past `len`.
+  Broken,
+  /// A recovery read budget (section heads or payload bytes) ran out while verifying this
+  /// candidate.
+  BudgetExhausted,
+}
+
+/// Outcome of verifying a record at `offset`.
+enum Verify {
+  /// A valid store `SLSE` seal preamble at offset `0` matching this recovery's `seal`.
+  Preamble { next: u64 },
+  /// A verified committed record.
+  Valid(Located),
+  /// A structurally committed record whose header, section heads, and `SLCC` trailer all verified
+  /// at `offset`, but whose payload CRC or keyed BLAKE3 identity failed: never indexed, skip
+  /// directly to `next`.
+  Damaged { next: u64 },
+  /// Valid `(offset, seal)` header followed by a genuinely authenticated open-section head whose
+  /// declared remaining record cannot finish before EOF and whose prior sections all verify: stop
+  /// cleanly without scanning the uncommitted tail payload.
+  UnwrittenTail,
+  /// Header, section head, or commit trailer failed verification (or ran past `len`): never trust
+  /// an unverified `section.len` to jump or stop early; resync linearly from `cursor + 1`.
+  Broken,
+  /// A recovery read budget (section heads or payload bytes) ran out while verifying this
+  /// candidate.
+  BudgetExhausted,
+}
+
+/// Recovery-wide linear work budgets shared across every [`resync_from`] scan of one recovery:
+/// both section-head/trailer reads and failed candidate payload verification bytes stay
+/// `O(len - from)`.
+#[derive(Clone, Copy)]
+struct ResyncBudget {
+  /// Remaining section-head and trailer reads allowed during candidate framing.
+  section_heads: u64,
+  /// Remaining payload bytes allowed to be read and hashed across failed candidates.
+  payload_bytes: u64,
+}
+
+impl ResyncBudget {
+  /// Derived linear recovery-wide budget across `[from, len)`:
+  /// - `section_heads`: at most one head/trailer read per [`SECTION_HEAD_BYTES`] of `[from, len)`
+  ///   plus one;
+  /// - `payload_bytes`: [`PAYLOAD_BUDGET_SPANS`] * `(len - from)` (`2x` the span: `1x` for honest
+  ///   non-overlapping damaged records plus `1x` headroom so one overlapping known-seal candidate
+  ///   cannot starve verification of a trailing intact valid record, which refunds on `Valid`).
+  fn for_span(from: u64, len: u64) -> Result<Self, LogError> {
+    Ok(Self {
+      section_heads: resync_section_budget(from, len)?,
+      payload_bytes: len
+        .saturating_sub(from)
+        .saturating_mul(PAYLOAD_BUDGET_SPANS),
+    })
   }
-  let mut head = [0u8; HEADER_BYTES];
-  file.read_exact_at(&mut head, offset)?;
-  let Some(header) = decode_header(&head) else {
-    return Ok(None);
+
+  /// Consumes one header, section-head, or trailer read from this budget, returning `false` when
+  /// exhausted.
+  fn take_section_head(&mut self) -> bool {
+    spend_read(self)
+  }
+}
+
+/// Monotonic read window reused across every [`resync_from`] scan of one recovery so repeated
+/// resyncs never re-read overlapping [`VERIFY_PIECE`] chunks from disk.
+struct ScanWindow {
+  /// File offset where `buf[..valid]` begins (`start == 0 && valid == 0` when empty).
+  start: u64,
+  /// Number of valid file bytes currently held in `buf[..valid]`.
+  valid: usize,
+  /// Backing chunk buffer grown lazily to [`VERIFY_PIECE`].
+  buf: Vec<u8>,
+}
+
+impl ScanWindow {
+  /// Creates an empty scan window with no allocated buffer yet.
+  fn new() -> Self {
+    Self {
+      start: 0,
+      valid: 0,
+      buf: Vec::new(),
+    }
+  }
+
+  /// Exclusive file offset at the end of the currently buffered bytes.
+  fn end(&self) -> Result<u64, LogError> {
+    offset_after(self.start, self.valid)
+  }
+
+  /// Shifts `keep` overlap bytes from `rel` to index `0` and reads only new bytes from disk up to
+  /// `target` total bytes in `self.buf`.
+  fn refill_from<F: BlockFile>(
+    &mut self,
+    file: &F,
+    scan: u64,
+    (keep, rel): (usize, usize),
+    target: usize,
+  ) -> Result<(), LogError> {
+    self.buf.resize(VERIFY_PIECE, 0);
+    if keep > 0 {
+      let keep_end = rel.checked_add(keep).ok_or(LogError::TooLarge)?;
+      self.buf.copy_within(rel..keep_end, 0);
+    }
+    let read_from = offset_after(scan, keep)?;
+    let tail = self.buf.get_mut(keep..target).ok_or(LogError::TooLarge)?;
+    if !tail.is_empty() {
+      file.read_exact_at(tail, read_from)?;
+    }
+    self.start = scan;
+    self.valid = target;
+    Ok(())
+  }
+
+  /// Returns a buffered slice starting at `scan` (at least [`HEADER_BYTES`] bytes whenever
+  /// `len - scan >= HEADER_BYTES`), reading each file byte at most once as `scan` advances.
+  fn slice_at<F: BlockFile>(&mut self, file: &F, scan: u64, len: u64) -> Result<&[u8], LogError> {
+    let piece_len = u64::try_from(VERIFY_PIECE).map_err(|_| LogError::TooLarge)?;
+    let buf_end = self.end()?;
+    let inside = self.valid > 0 && scan >= self.start && scan < buf_end;
+    if inside {
+      let rel = usize::try_from(scan.saturating_sub(self.start)).map_err(|_| LogError::TooLarge)?;
+      let avail = self.valid.saturating_sub(rel);
+      if buf_end >= len || avail >= HEADER_BYTES {
+        return self.buf.get(rel..self.valid).ok_or(LogError::TooLarge);
+      }
+      let left = len.checked_sub(scan).ok_or(LogError::TooLarge)?;
+      let target = usize::try_from(left.min(piece_len)).map_err(|_| LogError::TooLarge)?;
+      self.refill_from(file, scan, (avail, rel), target)?;
+      return self.buf.get(..self.valid).ok_or(LogError::TooLarge);
+    }
+    let left = len.checked_sub(scan).ok_or(LogError::TooLarge)?;
+    let target = usize::try_from(left.min(piece_len)).map_err(|_| LogError::TooLarge)?;
+    self.refill_from(file, scan, (0, 0), target)?;
+    self.buf.get(..self.valid).ok_or(LogError::TooLarge)
+  }
+}
+
+/// Whether framing runs at the recovery cursor (may confirm an unwritten tail) or inside a linear
+/// resync scan (never confirms an unwritten tail); both paths spend from the shared recovery-wide
+/// [`ResyncBudget`] so repeated `Verify::Broken` storms at the cursor stay linear.
+enum FrameContext<'a> {
+  /// Top-level verification at the recovery cursor, bounded by the recovery-wide budget.
+  Cursor(&'a mut ResyncBudget),
+  /// Candidate probing inside linear resync, bounded by the recovery-wide budget.
+  Resync(&'a mut ResyncBudget),
+}
+
+impl FrameContext<'_> {
+  fn budget(&mut self) -> &mut ResyncBudget {
+    match self {
+      Self::Cursor(budget) | Self::Resync(budget) => budget,
+    }
+  }
+}
+
+/// Outcome of scanning one [`VERIFY_PIECE`] chunk for the next committed record.
+enum ChunkProbe {
+  /// Found a verified committed record.
+  Found(Located),
+  /// No verified record starts in this chunk.
+  Exhausted,
+  /// A linear resync read budget (section heads or payload bytes) ran out.
+  BudgetExhausted,
+}
+
+/// `at + count` when it fits within `len`, or `None` when it runs past `len`.
+fn fits_after(at: u64, count: usize, len: u64) -> Result<Option<u64>, LogError> {
+  let past = offset_after(at, count)?;
+  Ok((past <= len).then_some(past))
+}
+
+/// Consumes one section-head or trailer read from `budget`, returning `false` when exhausted.
+fn spend_read(budget: &mut ResyncBudget) -> bool {
+  if budget.section_heads == 0 {
+    return false;
+  }
+  budget.section_heads = budget.section_heads.saturating_sub(1);
+  true
+}
+
+/// Consumes `bytes` of payload-read budget from `budget`, returning `false` when insufficient
+/// budget remains.
+fn spend_bytes(budget: &mut ResyncBudget, bytes: u64) -> bool {
+  let Some(left) = budget.payload_bytes.checked_sub(bytes) else {
+    budget.payload_bytes = 0;
+    return false;
   };
-  let mut identity = blake3::Hasher::new();
-  identity.update(&head);
-  let start = offset_after(offset, HEADER_BYTES)?;
-  let Some(at) = sections_verified(file, (start, len), header.sections, &mut identity, buffer)?
-  else {
-    return Ok(None);
+  budget.payload_bytes = left;
+  true
+}
+
+/// Returns `true` when an open section starting at `bytes_at` with `declared_len`, followed by
+/// `remaining_sections` minimum section heads and the commit trailer, cannot finish within `len`.
+fn open_record_exceeds_file(
+  bytes_at: u64,
+  declared_len: u64,
+  remaining_sections: u16,
+  len: u64,
+) -> bool {
+  let remaining_heads = u64::try_from(SECTION_HEAD_BYTES)
+    .ok()
+    .and_then(|width| u64::from(remaining_sections).checked_mul(width));
+  let trailer = u64::try_from(TRAILER_BYTES).ok();
+  let min_end = bytes_at
+    .checked_add(declared_len)
+    .and_then(|at| at.checked_add(remaining_heads?))
+    .and_then(|at| at.checked_add(trailer?));
+  min_end.is_none_or(|need| need > len)
+}
+
+/// Classifies a non-closed section head at `(at, bytes_at)` under `(seal, context)`.
+fn classify_non_closed_section(
+  section: &[u8; SECTION_HEAD_BYTES],
+  (at, bytes_at, len): (u64, u64, u64),
+  (prior_sections, remaining_sections): (u16, u16),
+  seal: &[u8; SEAL_BYTES],
+  context: &FrameContext<'_>,
+) -> SectionsFrame {
+  let open_tail = matches!(context, FrameContext::Cursor(_))
+    && decode_open_section_head(section, at, seal).is_some_and(|(_, declared_len)| {
+      open_record_exceeds_file(bytes_at, declared_len, remaining_sections, len)
+    });
+  if open_tail {
+    SectionsFrame::UnwrittenTail { prior_sections }
+  } else {
+    SectionsFrame::Broken
+  }
+}
+
+/// Frames one section head at `at` within a file of `len` bytes under `(seal, context)`.
+/// An all-zero head is always `Broken`; only a genuinely authenticated open-section head at
+/// `FrameContext::Cursor` whose declared remaining record exceeds `len` returns `UnwrittenTail`.
+fn step_section<F: BlockFile>(
+  file: &F,
+  (at, len): (u64, u64),
+  (prior_sections, remaining_sections): (u16, u16),
+  seal: &[u8; SEAL_BYTES],
+  context: &mut FrameContext<'_>,
+) -> Result<SectionsFrame, LogError> {
+  let Some(bytes_at) = fits_after(at, SECTION_HEAD_BYTES, len)? else {
+    return Ok(SectionsFrame::Broken);
   };
-  if !fits(at, TRAILER_BYTES) {
-    return Ok(None);
+  if !spend_read(context.budget()) {
+    return Ok(SectionsFrame::BudgetExhausted);
+  }
+  let mut section = [0u8; SECTION_HEAD_BYTES];
+  file.read_exact_at(&mut section, at)?;
+  if let Some((_, section_len, _)) = decode_section_head(&section, at, seal) {
+    let next = bytes_at
+      .checked_add(section_len)
+      .filter(|past| *past <= len);
+    return Ok(next.map_or(SectionsFrame::Broken, SectionsFrame::Complete));
+  }
+  Ok(classify_non_closed_section(
+    &section,
+    (at, bytes_at, len),
+    (prior_sections, remaining_sections),
+    seal,
+    context,
+  ))
+}
+
+/// Walks `sections` section heads from `at` without reading payload bytes, charging each head read
+/// to `context`'s budget.
+fn frame_sections_budgeted<F: BlockFile>(
+  file: &F,
+  (mut at, len): (u64, u64),
+  sections: u16,
+  seal: &[u8; SEAL_BYTES],
+  context: &mut FrameContext<'_>,
+) -> Result<SectionsFrame, LogError> {
+  for prior_sections in 0..sections {
+    let remaining_sections = sections.saturating_sub(prior_sections.saturating_add(1));
+    match step_section(
+      file,
+      (at, len),
+      (prior_sections, remaining_sections),
+      seal,
+      context,
+    )? {
+      SectionsFrame::Complete(next) => at = next,
+      other => return Ok(other),
+    }
+  }
+  Ok(SectionsFrame::Complete(at))
+}
+
+/// Reads and checks the commit trailer at `at` for a record spanning `[offset, past)`, charging
+/// one read to `context`'s budget so zero-section trailer storms remain bounded.
+fn frame_trailer<F: BlockFile>(
+  file: &F,
+  (offset, at, past): (u64, u64, u64),
+  header: Header,
+  head_bytes: [u8; HEADER_BYTES],
+  context: &mut FrameContext<'_>,
+) -> Result<Frame, LogError> {
+  if !spend_read(context.budget()) {
+    return Ok(Frame::BudgetExhausted);
   }
   let mut trailer = [0u8; TRAILER_BYTES];
   file.read_exact_at(&mut trailer, at)?;
   let Some((recorded, record_len)) = decode_trailer(&trailer) else {
+    return Ok(Frame::Broken);
+  };
+  if past.checked_sub(offset) != Some(record_len) {
+    return Ok(Frame::Broken);
+  }
+  Ok(Frame::Committed(Framed {
+    header,
+    head_bytes,
+    recorded,
+    past,
+  }))
+}
+
+/// Frames the sections and commit trailer following an already-decoded header at `offset`.
+fn frame_decoded_header<F: BlockFile>(
+  file: &F,
+  (offset, len): (u64, u64),
+  (header, head_bytes): (Header, [u8; HEADER_BYTES]),
+  seal: &[u8; SEAL_BYTES],
+  context: &mut FrameContext<'_>,
+) -> Result<Frame, LogError> {
+  let Some(start) = fits_after(offset, HEADER_BYTES, len)? else {
+    return Ok(Frame::Broken);
+  };
+  let at = match frame_sections_budgeted(file, (start, len), header.sections, seal, context)? {
+    SectionsFrame::Complete(at) => at,
+    SectionsFrame::UnwrittenTail { prior_sections } => {
+      return Ok(Frame::UnwrittenTail { prior_sections });
+    }
+    SectionsFrame::Broken => return Ok(Frame::Broken),
+    SectionsFrame::BudgetExhausted => return Ok(Frame::BudgetExhausted),
+  };
+  let Some(past) = fits_after(at, TRAILER_BYTES, len)? else {
+    return Ok(Frame::Broken);
+  };
+  frame_trailer(file, (offset, at, past), header, head_bytes, context)
+}
+
+/// Confirms an `UnwrittenTail` found after `prior_sections` closed sections: verifies each prior
+/// section's CRC under `budget` when `prior_sections > 0` so damage in an earlier section falls
+/// back to resync while repeated broken open-tail storms stay linearly bounded.
+fn verify_unwritten_tail<F: BlockFile>(
+  file: &F,
+  (offset, len): (u64, u64),
+  (seal, head_bytes): (&[u8; SEAL_BYTES], &[u8; HEADER_BYTES]),
+  prior_sections: u16,
+  budget: &mut ResyncBudget,
+  buffer: &mut Vec<u8>,
+) -> Result<Verify, LogError> {
+  if prior_sections == 0 {
+    return Ok(Verify::UnwrittenTail);
+  }
+  let mut identity = new_record_hasher(seal, offset, head_bytes);
+  let start = offset_after(offset, HEADER_BYTES)?;
+  let verified = sections_verified(
+    file,
+    (start, len),
+    prior_sections,
+    seal,
+    &mut identity,
+    budget,
+    buffer,
+  )?;
+  Ok(match verified {
+    SectionsVerified::Complete(_) => Verify::UnwrittenTail,
+    SectionsVerified::Failed => Verify::Broken,
+    SectionsVerified::BudgetExhausted => Verify::BudgetExhausted,
+  })
+}
+
+/// Verifies every section's CRC and the whole-record keyed BLAKE3 identity for a framed record,
+/// charging payload reads to `budget` and returning [`Verify::BudgetExhausted`] (never
+/// [`Verify::Damaged`]) when the recovery-wide payload budget runs out.
+fn verify_committed<F: BlockFile>(
+  file: &F,
+  (offset, len): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  framed: &Framed,
+  budget: &mut ResyncBudget,
+  buffer: &mut Vec<u8>,
+) -> Result<Verify, LogError> {
+  let mut identity = new_record_hasher(seal, offset, &framed.head_bytes);
+  let start = offset_after(offset, HEADER_BYTES)?;
+  let verified_end = match sections_verified(
+    file,
+    (start, len),
+    framed.header.sections,
+    seal,
+    &mut identity,
+    budget,
+    buffer,
+  )? {
+    SectionsVerified::Complete(at) => Some(at),
+    SectionsVerified::Failed => None,
+    SectionsVerified::BudgetExhausted => return Ok(Verify::BudgetExhausted),
+  };
+  let Some(record_len) = framed.past.checked_sub(offset) else {
+    return Ok(Verify::Broken);
+  };
+  let end_matches =
+    verified_end.is_some_and(|at| offset_after(at, TRAILER_BYTES).ok() == Some(framed.past));
+  if end_matches && *identity.finalize().as_bytes() == framed.recorded {
+    Ok(Verify::Valid(Located {
+      offset,
+      header: framed.header,
+      identity: framed.recorded,
+      len: record_len,
+      flush_ns: 0,
+    }))
+  } else {
+    Ok(Verify::Damaged { next: framed.past })
+  }
+}
+
+/// Frames and verifies a record whose header has already been decoded at `offset`.
+fn verify_decoded_header<F: BlockFile>(
+  file: &F,
+  (offset, len): (u64, u64),
+  (header, head_bytes): (Header, [u8; HEADER_BYTES]),
+  seal: &[u8; SEAL_BYTES],
+  mut context: FrameContext<'_>,
+  buffer: &mut Vec<u8>,
+) -> Result<Verify, LogError> {
+  match frame_decoded_header(
+    file,
+    (offset, len),
+    (header, head_bytes),
+    seal,
+    &mut context,
+  )? {
+    Frame::Broken => Ok(Verify::Broken),
+    Frame::BudgetExhausted => Ok(Verify::BudgetExhausted),
+    Frame::UnwrittenTail { prior_sections } => match context {
+      FrameContext::Cursor(budget) => verify_unwritten_tail(
+        file,
+        (offset, len),
+        (seal, &head_bytes),
+        prior_sections,
+        budget,
+        buffer,
+      ),
+      FrameContext::Resync(_) => Ok(Verify::Broken),
+    },
+    Frame::Committed(framed) => {
+      verify_committed(file, (offset, len), seal, &framed, context.budget(), buffer)
+    }
+  }
+}
+
+/// Checks whether `prefix` at offset `0` is a valid `SLSE` store preamble matching `seal`.
+fn matching_preamble_at_zero(offset: u64, prefix: &[u8], seal: &[u8; SEAL_BYTES]) -> Option<u64> {
+  if offset != 0 {
+    return None;
+  }
+  let head = prefix.get(..SEAL_PREAMBLE_BYTES)?;
+  (decode_seal_preamble(head) == SealPreamble::Valid(*seal))
+    .then(|| offset_after(0, SEAL_PREAMBLE_BYTES).ok())
+    .flatten()
+}
+
+/// Checks an offset-0 file shorter than [`HEADER_BYTES`] for an exact [`SEAL_PREAMBLE_BYTES`]
+/// matching `SLSE` preamble.
+fn verify_short_preamble<F: BlockFile>(
+  file: &F,
+  (offset, len): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+) -> Result<Verify, LogError> {
+  if offset != 0 || fits_after(0, SEAL_PREAMBLE_BYTES, len)?.is_none() {
+    return Ok(Verify::Broken);
+  }
+  let mut preamble = [0u8; SEAL_PREAMBLE_BYTES];
+  file.read_exact_at(&mut preamble, 0)?;
+  Ok(
+    matching_preamble_at_zero(0, &preamble, seal)
+      .map_or(Verify::Broken, |next| Verify::Preamble { next }),
+  )
+}
+
+/// Reads and verifies the record at `offset` in a file of `len` bytes against `(offset, seal)`,
+/// charging section-head, trailer, and payload verification reads to `budget`.
+fn verify_at<F: BlockFile>(
+  file: &F,
+  (offset, len): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+  buffer: &mut Vec<u8>,
+) -> Result<Verify, LogError> {
+  if fits_after(offset, HEADER_BYTES, len)?.is_none() {
+    return verify_short_preamble(file, (offset, len), seal);
+  }
+  let mut head_bytes = [0u8; HEADER_BYTES];
+  file.read_exact_at(&mut head_bytes, offset)?;
+  let Some(header) = decode_header(&head_bytes, offset, seal) else {
+    return Ok(
+      matching_preamble_at_zero(offset, &head_bytes, seal)
+        .map_or(Verify::Broken, |next| Verify::Preamble { next }),
+    );
+  };
+  verify_decoded_header(
+    file,
+    (offset, len),
+    (header, head_bytes),
+    seal,
+    FrameContext::Cursor(budget),
+    buffer,
+  )
+}
+
+/// First offset at or after `from` in `chunk` where [`MAGIC`] begins, if any.
+fn find_magic(chunk: &[u8], from: usize) -> Option<usize> {
+  let tail = chunk.get(from..)?;
+  let relative = tail
+    .windows(MAGIC.len())
+    .position(|window| window == MAGIC)?;
+  from.checked_add(relative)
+}
+
+/// Checks one in-memory [`MAGIC`] candidate at `chunk[at..at + HEADER_BYTES]`, rejecting false
+/// occurrences against `(candidate, seal)` without touching disk and refunding `budget` when the
+/// candidate verifies as [`Verify::Valid`].
+fn probe_candidate<F: BlockFile>(
+  file: &F,
+  (candidate, len): (u64, u64),
+  head_slice: &[u8],
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+  verify_buf: &mut Vec<u8>,
+) -> Result<Option<ChunkProbe>, LogError> {
+  let Ok(head_bytes): Result<[u8; HEADER_BYTES], _> = head_slice.try_into() else {
     return Ok(None);
   };
-  let past = offset_after(at, TRAILER_BYTES)?;
-  if past.checked_sub(offset) != Some(record_len) || *identity.finalize().as_bytes() != recorded {
+  let Some(header) = decode_header(&head_bytes, candidate, seal) else {
     return Ok(None);
+  };
+  let saved_budget = *budget;
+  match verify_decoded_header(
+    file,
+    (candidate, len),
+    (header, head_bytes),
+    seal,
+    FrameContext::Resync(budget),
+    verify_buf,
+  )? {
+    Verify::Valid(located) => {
+      *budget = saved_budget;
+      Ok(Some(ChunkProbe::Found(located)))
+    }
+    Verify::BudgetExhausted => Ok(Some(ChunkProbe::BudgetExhausted)),
+    // Never jump past a `Damaged` or `UnwrittenTail` candidate during resync; advance one byte to
+    // preserve linearity and prevent crafted headers from skipping healthy trailing siblings.
+    Verify::Preamble { .. } | Verify::Damaged { .. } | Verify::UnwrittenTail | Verify::Broken => {
+      Ok(None)
+    }
   }
-  Ok(Some(Located {
-    offset,
-    header,
-    identity: recorded,
-    len: record_len,
-    flush_ns: 0,
-  }))
+}
+
+/// Probes every [`MAGIC`] candidate whose full header lies inside `chunk` (starting at `scan`),
+/// rejecting false headers in memory and enforcing `budget` so total work stays linear.
+fn probe_chunk<F: BlockFile>(
+  file: &F,
+  (scan, len): (u64, u64),
+  chunk: &[u8],
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+  verify_buf: &mut Vec<u8>,
+) -> Result<ChunkProbe, LogError> {
+  let mut pos = 0usize;
+  while let Some(at) = find_magic(chunk, pos) {
+    let Some(head_slice) = chunk.get(at..at.saturating_add(HEADER_BYTES)) else {
+      break;
+    };
+    let candidate = offset_after(scan, at)?;
+    if let Some(found) =
+      probe_candidate(file, (candidate, len), head_slice, seal, budget, verify_buf)?
+    {
+      return Ok(found);
+    }
+    pos = at.saturating_add(1);
+  }
+  Ok(ChunkProbe::Exhausted)
+}
+
+/// Derived linear budget for section-head reads across a resync scan from `scan_start` to `len`:
+/// at most one section-head read per [`SECTION_HEAD_BYTES`] of scanned bytes, plus one.
+fn resync_section_budget(scan_start: u64, len: u64) -> Result<u64, LogError> {
+  let head_bytes = u64::try_from(SECTION_HEAD_BYTES).map_err(|_| LogError::TooLarge)?;
+  Ok(
+    len
+      .saturating_sub(scan_start)
+      .checked_div(head_bytes)
+      .unwrap_or(0)
+      .saturating_add(1),
+  )
+}
+
+/// Outcome of scanning linearly from `scan_start` for the next committed record.
+enum ResyncOutcome {
+  /// Found a verified committed record.
+  Found(Located),
+  /// Reached EOF with no further verified committed record.
+  Eof,
+  /// Stopped early because the recovery-wide linear read budget ran out.
+  BudgetExhausted,
+}
+
+/// Scans linearly from `scan_start` through the monotonic [`ScanWindow`] (overlapping by
+/// [`HEADER_OVERLAP`] bytes in memory so every candidate header lies wholly in memory without
+/// re-reading bytes across repeated resyncs) for the next `(offset, seal)`-verified committed
+/// record, returning [`ResyncOutcome::Eof`] at EOF or [`ResyncOutcome::BudgetExhausted`] when
+/// `budget` runs out.
+fn resync_from<F: BlockFile>(
+  file: &F,
+  (scan_start, len): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  budget: &mut ResyncBudget,
+  (scan_window, verify_buf): (&mut ScanWindow, &mut Vec<u8>),
+) -> Result<ResyncOutcome, LogError> {
+  let overlap = u64::try_from(HEADER_OVERLAP).map_err(|_| LogError::TooLarge)?;
+  let mut scan = scan_start;
+  while scan
+    .checked_add(MIN_RECORD_BYTES)
+    .is_some_and(|need| need <= len)
+  {
+    let chunk = scan_window.slice_at(file, scan, len)?;
+    let read = u64::try_from(chunk.len()).map_err(|_| LogError::TooLarge)?;
+    match probe_chunk(file, (scan, len), chunk, seal, budget, verify_buf)? {
+      ChunkProbe::Found(located) => return Ok(ResyncOutcome::Found(located)),
+      ChunkProbe::BudgetExhausted => {
+        slates_machine::log_line!(
+          "slates-store: changeset log stopped resync from offset {scan_start}: resync read budget exhausted"
+        );
+        return Ok(ResyncOutcome::BudgetExhausted);
+      }
+      ChunkProbe::Exhausted => {
+        if scan.checked_add(read).is_none_or(|end| end >= len) {
+          break;
+        }
+        let step = read.saturating_sub(overlap).max(1);
+        scan = scan.checked_add(step).ok_or(LogError::TooLarge)?;
+      }
+    }
+  }
+  Ok(ResyncOutcome::Eof)
+}
+
+/// Scans forward from `scan_start` past unframed or broken bytes starting at `cursor`; returns
+/// `true` when a verified committed record was found and indexed, or `false` to stop cleanly.
+fn apply_resync_scan<F: BlockFile>(
+  file: &F,
+  (scan_start, len): (u64, u64),
+  progress: &mut RecoverState,
+  buffers: (&mut ScanWindow, &mut Vec<u8>),
+  each: &mut impl FnMut(&F, &Located),
+) -> Result<bool, LogError> {
+  let cursor = progress.cursor;
+  let located = match resync_from(
+    file,
+    (scan_start, len),
+    &progress.seal,
+    &mut progress.budget,
+    buffers,
+  )? {
+    ResyncOutcome::Found(located) => located,
+    ResyncOutcome::Eof => return Ok(false),
+    ResyncOutcome::BudgetExhausted => {
+      progress.budget_exhausted = true;
+      return Ok(false);
+    }
+  };
+  progress.skipped = progress.skipped.saturating_add(1);
+  slates_machine::log_line!(
+    "slates-store: changeset log resynchronized past corrupt span {cursor}..{}",
+    located.offset
+  );
+  each(file, &located);
+  progress.last_frame = Some((located.offset, located.len));
+  progress.end = located.end();
+  progress.cursor = progress.end;
+  Ok(true)
+}
+
+/// Returns `true` when `offset` starts a valid committed record in `file` under `seal`.
+fn is_valid_record_at<F: BlockFile>(
+  file: &F,
+  (offset, file_len): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  verify_buf: &mut Vec<u8>,
+) -> Result<bool, LogError> {
+  let mut budget = ResyncBudget::for_span(offset, file_len)?;
+  Ok(matches!(
+    verify_at(file, (offset, file_len), seal, &mut budget, verify_buf)?,
+    Verify::Valid(_)
+  ))
+}
+
+/// Returns `true` when `offset` starts a valid committed record in `file` under `seal`.
+pub(crate) fn has_valid_record_at<F: BlockFile>(
+  file: &F,
+  (offset, file_len): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+) -> Result<bool, LogError> {
+  let mut verify_buf = Vec::new();
+  is_valid_record_at(file, (offset, file_len), seal, &mut verify_buf)
+}
+
+/// Returns `true` when at least one committed record in `[SEAL_PREAMBLE_BYTES, file_len)` of
+/// `file` verifies as [`Verify::Valid`] under `seal`: checks `hint_offset` (from `rows`) first
+/// when present, and falls back to linear [`resync_from`] (so stores copied to a new directory
+/// retain recovery over records written under a prior grant, verified by the 256-bit keyed BLAKE3
+/// `seal` digest).
+pub(crate) fn verify_seal_matches_log<F: BlockFile>(
+  file: &F,
+  file_len: u64,
+  seal: &[u8; SEAL_BYTES],
+  hint_offset: Option<u64>,
+) -> Result<bool, LogError> {
+  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
+  if file_len <= preamble_len {
+    return Ok(false);
+  }
+  let mut verify_buf = Vec::new();
+  if let Some(hint) = hint_offset.filter(|off| *off >= preamble_len && *off < file_len)
+    && is_valid_record_at(file, (hint, file_len), seal, &mut verify_buf)?
+  {
+    return Ok(true);
+  }
+  let mut scan_window = ScanWindow::new();
+  let mut budget = ResyncBudget::for_span(preamble_len, file_len)?;
+  Ok(matches!(
+    resync_from(
+      file,
+      (preamble_len, file_len),
+      seal,
+      &mut budget,
+      (&mut scan_window, &mut verify_buf),
+    )?,
+    ResyncOutcome::Found(_)
+  ))
+}
+
+/// Runs one step of [`ChangesetLog::recover_sealed`]; returns `false` when recovery stops cleanly.
+fn step_recover<F: BlockFile>(
+  file: &F,
+  len: u64,
+  progress: &mut RecoverState,
+  buffers: (&mut ScanWindow, &mut Vec<u8>),
+  each: &mut impl FnMut(&F, &Located),
+) -> Result<bool, LogError> {
+  let cursor = progress.cursor;
+  let saved_budget = progress.budget;
+  match verify_at(
+    file,
+    (cursor, len),
+    &progress.seal,
+    &mut progress.budget,
+    buffers.1,
+  )? {
+    Verify::Preamble { next } => {
+      progress.budget = saved_budget;
+      progress.end = next;
+      progress.cursor = next;
+      Ok(true)
+    }
+    Verify::Valid(located) => {
+      progress.budget = saved_budget;
+      each(file, &located);
+      progress.last_frame = Some((located.offset, located.len));
+      progress.end = located.end();
+      progress.cursor = progress.end;
+      Ok(true)
+    }
+    Verify::Damaged { next } => {
+      progress.budget = saved_budget;
+      progress.skipped = progress.skipped.saturating_add(1);
+      slates_machine::log_line!(
+        "slates-store: changeset log skipped damaged committed record at offset {cursor} (len {})",
+        next.saturating_sub(cursor)
+      );
+      progress.last_frame = Some((cursor, next.saturating_sub(cursor)));
+      progress.end = next;
+      progress.cursor = next;
+      Ok(true)
+    }
+    Verify::UnwrittenTail => {
+      progress.budget = saved_budget;
+      slates_machine::log_line!(
+        "slates-store: changeset log stopped at uncommitted open tail offset {cursor} ({} trailing bytes)",
+        len.saturating_sub(cursor)
+      );
+      Ok(false)
+    }
+    Verify::BudgetExhausted => {
+      progress.budget_exhausted = true;
+      slates_machine::log_line!(
+        "slates-store: changeset log stopped recovery at offset {cursor}: read budget exhausted"
+      );
+      Ok(false)
+    }
+    Verify::Broken => apply_resync_scan(
+      file,
+      (cursor.saturating_add(1), len),
+      progress,
+      buffers,
+      each,
+    ),
+  }
+}
+
+/// Encodes the 48-byte `SLSE` store seal preamble carrying [`FORMAT`] and `seal`.
+pub fn encode_seal_preamble(seal: &[u8; SEAL_BYTES]) -> [u8; SEAL_PREAMBLE_BYTES] {
+  let mut out = [0u8; SEAL_PREAMBLE_BYTES];
+  put_bytes(&mut out, 0, &SEAL_MAGIC);
+  put_u16(&mut out, P_FORMAT, FORMAT);
+  put_bytes(&mut out, P_SEAL, seal);
+  let crc = out
+    .get(..SEAL_PREAMBLE_COVERED)
+    .map_or(0, mantle_crc::crc32c);
+  put_u32(&mut out, SEAL_PREAMBLE_COVERED, crc);
+  put_u32(&mut out, P_CRC_COMPLEMENT, !crc);
+  out
+}
+
+/// Validates the 48-byte `SLSE` preamble's length and CRC-32C + bitwise complement first so a
+/// single-bit flip in `P_FORMAT` classifies as [`SealPreamble::Damaged`], then checks `P_FORMAT`
+/// and reserved zero bytes.
+fn verify_seal_preamble(prefix: &[u8]) -> SealPreamble {
+  if prefix.len() != SEAL_PREAMBLE_BYTES {
+    return SealPreamble::Damaged;
+  }
+  let Some(covered) = prefix.get(..SEAL_PREAMBLE_COVERED) else {
+    return SealPreamble::Damaged;
+  };
+  let expected = mantle_crc::crc32c(covered);
+  let crc_ok = get_u32(prefix, SEAL_PREAMBLE_COVERED) == Some(expected)
+    && get_u32(prefix, P_CRC_COMPLEMENT) == Some(!expected);
+  if !crc_ok {
+    return SealPreamble::Damaged;
+  }
+  let Some(found) = get_u16(prefix, P_FORMAT) else {
+    return SealPreamble::Damaged;
+  };
+  if found != FORMAT {
+    return SealPreamble::UnsupportedFormat(found);
+  }
+  let Some(reserved) = prefix.get(P_RESERVED..P_SEAL) else {
+    return SealPreamble::Damaged;
+  };
+  if reserved.iter().any(|byte| *byte != 0) {
+    return SealPreamble::Damaged;
+  }
+  get_array::<SEAL_BYTES>(prefix, P_SEAL).map_or(SealPreamble::Damaged, SealPreamble::Valid)
+}
+
+/// Decodes the leading bytes (`1..=SEAL_PREAMBLE_BYTES`) of a non-empty store changeset log.
+pub fn decode_seal_preamble(prefix: &[u8]) -> SealPreamble {
+  let Some(magic) = get_array::<{ SEAL_MAGIC.len() }>(prefix, 0) else {
+    return SealPreamble::Damaged;
+  };
+  if magic == SEAL_MAGIC {
+    return verify_seal_preamble(prefix);
+  }
+  if magic == MAGIC
+    && let Some(found) = get_u16(prefix, H_FORMAT)
+    && found != FORMAT
+  {
+    return SealPreamble::UnsupportedFormat(found);
+  }
+  SealPreamble::Damaged
 }
 
 fn put_bytes(out: &mut [u8], at: usize, value: &[u8]) {
@@ -751,10 +3683,35 @@ fn get_u64(bytes: &[u8], at: usize) -> Option<u64> {
   get_array(bytes, at).map(u64::from_le_bytes)
 }
 
-fn encode_header(header: &Header, out: &mut [u8; HEADER_BYTES]) {
+/// Computes CRC-32C bound to `(seal, offset)` over `covered` (a record header or open-section head).
+fn keyed_offset_crc(seal: &[u8; SEAL_BYTES], offset: u64, covered: &[u8]) -> u32 {
+  let crc = mantle_crc::crc32c(seal);
+  let crc = mantle_crc::crc32c_extend(crc, &offset.to_le_bytes());
+  mantle_crc::crc32c_extend(crc, covered)
+}
+
+/// Initializes a record's keyed BLAKE3 identity hasher bound to `(seal, offset)` and `head_bytes`.
+fn new_record_hasher(
+  seal: &[u8; SEAL_BYTES],
+  offset: u64,
+  head_bytes: &[u8; HEADER_BYTES],
+) -> blake3::Hasher {
+  let mut identity = blake3::Hasher::new_keyed(seal);
+  identity.update(&offset.to_le_bytes());
+  identity.update(head_bytes);
+  identity
+}
+
+fn encode_header(
+  header: &Header,
+  offset: u64,
+  seal: &[u8; SEAL_BYTES],
+  out: &mut [u8; HEADER_BYTES],
+) {
   put_bytes(out, 0, &MAGIC);
   put_u16(out, H_FORMAT, FORMAT);
   put_bytes(out, H_TOOL, &[header.tool.byte()]);
+  put_bytes(out, H_FLAGS, &[0]);
   put_bytes(out, H_REPOSITORY, &header.repository.to_le_bytes());
   put_u64(out, H_SEQUENCE, header.sequence);
   put_u64(out, H_JUDGED, header.judged_over);
@@ -762,18 +3719,30 @@ fn encode_header(header: &Header, out: &mut [u8; HEADER_BYTES]) {
   put_u64(out, H_WORK, header.work);
   put_u64(out, H_TIME, header.time_ns);
   put_u16(out, H_SECTIONS, header.sections);
-  let crc = out.get(..HEADER_COVERED).map_or(0, mantle_crc::crc32c);
+  put_u16(out, H_RESERVED, 0);
+  let crc = out
+    .get(..HEADER_COVERED)
+    .map_or(0, |covered| keyed_offset_crc(seal, offset, covered));
   put_u32(out, HEADER_COVERED, crc);
 }
 
-fn decode_header(bytes: &[u8; HEADER_BYTES]) -> Option<Header> {
+fn decode_header(
+  bytes: &[u8; HEADER_BYTES],
+  offset: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Option<Header> {
   if get_array::<{ MAGIC.len() }>(bytes, 0)? != MAGIC
     || get_u16(bytes, H_FORMAT)? != FORMAT
     || *bytes.get(H_FLAGS)? != 0
+    || bytes
+      .get(H_RESERVED..HEADER_COVERED)?
+      .iter()
+      .any(|byte| *byte != 0)
   {
     return None;
   }
-  if get_u32(bytes, HEADER_COVERED)? != mantle_crc::crc32c(bytes.get(..HEADER_COVERED)?) {
+  if get_u32(bytes, HEADER_COVERED)? != keyed_offset_crc(seal, offset, bytes.get(..HEADER_COVERED)?)
+  {
     return None;
   }
   Some(Header {
@@ -788,21 +3757,99 @@ fn decode_header(bytes: &[u8; HEADER_BYTES]) -> Option<Header> {
   })
 }
 
-fn encode_section_head(kind: SectionKind, len: u64, crc: u32, out: &mut [u8; SECTION_HEAD_BYTES]) {
-  put_bytes(out, 0, &[kind.byte()]);
+/// Encodes a 16-byte authenticated open-section head at `head_offset`, written before the
+/// section's payload streams and overwritten by [`encode_section_head`] when the section closes.
+fn encode_open_section_head(
+  kind: SectionKind,
+  declared_len: u64,
+  head_offset: u64,
+  seal: &[u8; SEAL_BYTES],
+  out: &mut [u8; SECTION_HEAD_BYTES],
+) {
+  put_bytes(out, 0, &[kind.byte(), SECTION_OPEN_FLAG]);
+  put_u16(out, S_TAG, 0);
+  put_u64(out, S_LEN, declared_len);
+  let crc = out
+    .get(..S_CRC)
+    .map_or(0, |covered| keyed_offset_crc(seal, head_offset, covered));
+  put_u32(out, S_CRC, crc);
+}
+
+/// Decodes a 16-byte authenticated open-section head at `head_offset` against `(seal, head_offset)`.
+fn decode_open_section_head(
+  bytes: &[u8; SECTION_HEAD_BYTES],
+  head_offset: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Option<(SectionKind, u64)> {
+  if *bytes.get(S_FLAGS)? != SECTION_OPEN_FLAG
+    || bytes.get(S_TAG..S_LEN)?.iter().any(|byte| *byte != 0)
+  {
+    return None;
+  }
+  let kind = SectionKind::from_byte(*bytes.first()?)?;
+  let declared_len = get_u64(bytes, S_LEN)?;
+  if get_u32(bytes, S_CRC)? != keyed_offset_crc(seal, head_offset, bytes.get(..S_CRC)?) {
+    return None;
+  }
+  Some((kind, declared_len))
+}
+
+/// Computes the 16-bit keyed BLAKE3 authentication tag (`S_TAG`) binding a closed section head's
+/// `(kind_byte, flags, len, crc)` to `(seal, head_offset)`.
+fn section_head_tag(
+  seal: &[u8; SEAL_BYTES],
+  head_offset: u64,
+  (kind_byte, flags, len, crc): (u8, u8, u64, u32),
+) -> u16 {
+  let mut hasher = blake3::Hasher::new_keyed(seal);
+  hasher.update(SECTION_HEAD_TAG_DOMAIN);
+  hasher.update(&head_offset.to_le_bytes());
+  hasher.update(&[kind_byte, flags]);
+  hasher.update(&len.to_le_bytes());
+  hasher.update(&crc.to_le_bytes());
+  let hash = hasher.finalize();
+  get_u16(hash.as_bytes(), 0).unwrap_or(0)
+}
+
+fn encode_section_head(
+  kind: SectionKind,
+  len: u64,
+  crc: u32,
+  head_offset: u64,
+  seal: &[u8; SEAL_BYTES],
+  out: &mut [u8; SECTION_HEAD_BYTES],
+) {
+  let kind_byte = kind.byte();
+  let tag = section_head_tag(seal, head_offset, (kind_byte, 0, len, crc));
+  put_bytes(out, 0, &[kind_byte, 0]);
+  put_u16(out, S_TAG, tag);
   put_u64(out, S_LEN, len);
   put_u32(out, S_CRC, crc);
 }
 
-fn decode_section_head(bytes: &[u8; SECTION_HEAD_BYTES]) -> Option<(SectionKind, u64, u32)> {
-  if bytes.get(S_ZERO..S_LEN)?.iter().any(|byte| *byte != 0) {
+/// Decodes a 16-byte closed section head at `head_offset` under `seal` into `(kind, len, crc)`,
+/// rejecting non-zero flags, any invalid Hamming(8,4) `S_KIND` tag, and any 16-bit `S_TAG` MAC
+/// mismatch (catching each 4-bit `S_KIND` rewrite or length, flags, offset, and CRC corruption
+/// with probability `1 - 2^-16` per head under the media-fault threat model before body bytes
+/// are read).
+pub(crate) fn decode_section_head(
+  bytes: &[u8; SECTION_HEAD_BYTES],
+  head_offset: u64,
+  seal: &[u8; SEAL_BYTES],
+) -> Option<(SectionKind, u64, u32)> {
+  let flags = *bytes.get(S_FLAGS)?;
+  if flags != 0 {
     return None;
   }
-  Some((
-    SectionKind::from_byte(*bytes.first()?)?,
-    get_u64(bytes, S_LEN)?,
-    get_u32(bytes, S_CRC)?,
-  ))
+  let kind_byte = *bytes.first()?;
+  let kind = SectionKind::from_byte(kind_byte)?;
+  let tag = get_u16(bytes, S_TAG)?;
+  let len = get_u64(bytes, S_LEN)?;
+  let crc = get_u32(bytes, S_CRC)?;
+  if tag != section_head_tag(seal, head_offset, (kind_byte, flags, len, crc)) {
+    return None;
+  }
+  Some((kind, len, crc))
 }
 
 fn encode_trailer(identity: &[u8; IDENTITY], len: u64, out: &mut [u8; TRAILER_BYTES]) {

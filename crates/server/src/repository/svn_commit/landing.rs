@@ -568,42 +568,51 @@ pub(crate) async fn changeset_record(
 
 /// Every `Record` section of repository `repository`'s changeset `sequence`, in order, read back from the store `disk` a
 /// piece at a time past one piece: a commit's one record, or an import's batch's revisions (C2 stage C). A busy owner
-/// is asked again after a yield. Refused `NoRecord` where the changeset holds none.
+/// is asked again after a yield. Refused `NoRecord` where the changeset holds none, and `Store` on any section CRC
+/// mismatch.
 pub(crate) async fn changeset_records(
   disk: &StoreHandle,
   repository: RepositoryId,
   sequence: u64,
 ) -> Result<Vec<Vec<u8>>, Unread> {
   let wanted = u128::from_be_bytes(repository.bytes);
-  let rows = patiently(|| disk.changesets(wanted, sequence, 1)).await?;
+  let rows = patiently(|| disk.changesets(wanted, sequence, 1))
+    .await
+    .map_err(|error| {
+      slates_machine::log_line!(
+        "slates-server: failed listing Subversion changesets repository={wanted:032x} sequence={sequence}: {error}"
+      );
+      Unread::Store
+    })?;
   let row = rows
     .into_iter()
     .find(|row| row.repository == wanted && row.sequence == sequence)
     .ok_or(Unread::Missing)?;
-  let sections = patiently(|| disk.sections(row)).await?;
+  let sections = patiently(|| disk.sections(row)).await.map_err(|error| {
+    slates_machine::log_line!(
+      "slates-server: failed reading Subversion changeset sections repository={wanted:032x} sequence={sequence} offset={}: {error}",
+      row.offset
+    );
+    Unread::Store
+  })?;
   let mut records = Vec::new();
   for at in sections
     .into_iter()
     .filter(|at| at.section.kind == SectionKind::Record)
   {
-    if let Some(bytes) = at.inline {
-      records.push(bytes);
-      continue;
-    }
-    let len = usize::try_from(at.section.len).map_err(|_| Unread::Store)?;
-    let mut record = Vec::new();
-    record.try_reserve_exact(len).map_err(|_| Unread::Store)?;
-    while record.len() < len {
-      let done = u64::try_from(record.len()).map_err(|_| Unread::Store)?;
-      let offset = at.section.offset.saturating_add(done);
-      let rest = at.section.len.saturating_sub(done);
-      let piece = patiently(|| disk.read(offset, rest)).await?;
-      if piece.is_empty() {
-        return Err(Unread::Store);
-      }
-      record.extend_from_slice(&piece);
-    }
-    record.truncate(len);
+    let section = at.section;
+    let record = StoreHandle::read_section_with(at, |offset, rest| {
+      patiently(move || disk.read(offset, rest))
+    })
+    .await
+    .map_err(|error| {
+      slates_machine::log_line!(
+        "slates-server: failed reading Subversion Record section repository={wanted:032x} sequence={sequence} offset={} len={}: {error}",
+        section.offset,
+        section.len
+      );
+      Unread::Store
+    })?;
     records.push(record);
   }
   if records.is_empty() {
@@ -612,15 +621,16 @@ pub(crate) async fn changeset_records(
   Ok(records)
 }
 
-/// `ask` answered, asked again after a yield while the store's owner is busy.
+/// `ask` answered, asked again after a yield while the store's owner is busy; any non-`Busy`
+/// [`OwnerError`] is returned to the caller so it can log context before translating.
 async fn patiently<T, F: Future<Output = Result<T, OwnerError>>>(
   mut ask: impl FnMut() -> F,
-) -> Result<T, Unread> {
+) -> Result<T, OwnerError> {
   loop {
     match ask().await {
       Ok(answer) => return Ok(answer),
       Err(OwnerError::Busy) => slates_rt::futures::yield_now().await,
-      Err(_) => return Err(Unread::Store),
+      Err(error) => return Err(error),
     }
   }
 }
@@ -659,5 +669,107 @@ mod tests {
     assert_ne!(first, second);
     gates.give_back(repository, first);
     assert!(gates.held(repository));
+  }
+
+  /// Shape: one shard for async Subversion landing store tests.
+  fn runtime() -> slates_rt::runtime::LocalRuntime {
+    slates_rt::runtime::LocalRuntime::new(&slates_rt::runtime::RuntimeConfig {
+      shards: 1,
+      tasks_per_shard: 8,
+      timers_per_shard: 8,
+      ring_entries: 64,
+      step_budget_ns: 1_000_000,
+      timer_tick_ns: 100_000,
+      batch: 8,
+      pin: false,
+      cores: Vec::new(),
+      page_bytes: 4096,
+      spin_ns: 0,
+      wake_tracking: None,
+    })
+    .unwrap()
+  }
+
+  /// Round-1 Item 4 (`[P3]`): Do: land a multi-piece (`> PIECE_BYTES`) Subversion `Record`
+  /// section onto a real `TestStore`, verify `changeset_records` reads exact bytes before fault
+  /// injection, stop the owner (checkpointing `rows`), flip 1 body byte past `PIECE_BYTES` in
+  /// `changesets`, restart the owner, and call `changeset_records`.
+  /// Expect: `changeset_records` refuses `Err(Unread::Store)` (removing `crc.finish()` in
+  /// `StoreHandle::read_section_with` turns this test red).
+  #[test]
+  fn multi_piece_svn_record_corruption_refused_by_changeset_records() {
+    use slates_store::store::{LOG_FILE, PIECE_BYTES};
+
+    let mut store = crate::test_store::TestStore::start("svn-multi-record-crc");
+    let repository = RepositoryId { bytes: [0x21; 16] };
+    let record_bytes: Vec<u8> = (0..(PIECE_BYTES + 1_024))
+      .map(|at| u8::try_from((at * 19 + 5) % 251).unwrap())
+      .collect();
+
+    let sec_offset = {
+      let handle = store.handle();
+      let landing = record_bytes.clone();
+      let expected = record_bytes.clone();
+      runtime()
+        .block_on(async move {
+          handle
+            .land(
+              header(repository, 1, handle.grant()),
+              vec![(SectionKind::Record, landing)],
+            )
+            .await
+            .unwrap();
+          let got = changeset_records(&handle, repository, 1).await.unwrap();
+          assert_eq!(got, vec![expected]);
+          let rows = handle
+            .changesets(u128::from_be_bytes(repository.bytes), 1, 1)
+            .await
+            .unwrap();
+          let sections = handle.sections(rows[0]).await.unwrap();
+          assert!(sections[0].inline.is_none());
+          sections[0].section.offset
+        })
+        .unwrap()
+    };
+
+    store.stop_owner();
+    let dir = store.dir().to_path_buf();
+    let log_file = hyper_block::file::DeviceFile::adopt(
+      crate::test_store::root(&dir).open_file(LOG_FILE).unwrap(),
+      &dir.join(LOG_FILE),
+      hyper_block::file::CachingRequest::Buffered,
+      hyper_block::buf::Alignment::BYTE,
+    )
+    .unwrap();
+    let flip_at = sec_offset + u64::try_from(PIECE_BYTES + 37).unwrap();
+    let mut byte = [0u8; 1];
+    log_file.read_exact_at(&mut byte, flip_at).unwrap();
+    byte[0] ^= 0x01;
+    log_file.write_all_at(&byte, flip_at).unwrap();
+    log_file.sync_data().unwrap();
+    drop(log_file);
+
+    store.restart_owner();
+    let handle = store.handle();
+    let (rows_len, sections_len, is_inline, read) = runtime()
+      .block_on(async move {
+        let rows = handle
+          .changesets(u128::from_be_bytes(repository.bytes), 1, 1)
+          .await
+          .unwrap();
+        let sections = handle.sections(rows[0]).await.unwrap();
+        let read = changeset_records(&handle, repository, 1).await;
+        (
+          rows.len(),
+          sections.len(),
+          sections[0].inline.is_some(),
+          read,
+        )
+      })
+      .unwrap();
+    assert_eq!(rows_len, 1);
+    assert_eq!(sections_len, 1);
+    assert!(!is_inline);
+    assert_eq!(read, Err(Unread::Store));
   }
 }

@@ -555,31 +555,27 @@ impl Compaction {
             } = self;
             let Some((key, op, value)) = merge.entry() else {
                 // The merge is done: the last part is sealed, or the compaction is.
-                match building.take() {
-                    Some((first, mut b, _)) => {
-                        b.seal(store)?;
-                        closing.push_back((first, b));
-                        continue;
-                    }
-                    None => break,
+                if seal_building(store, building, closing)? {
+                    continue;
                 }
+                break;
             };
             if !(*drop_tombstones && op == Op::Delete) {
-                if building.as_ref().is_some_and(|(_, _, n)| *n >= *per)
-                    && let Some((first, mut b, _)) = building.take()
-                {
-                    b.seal(store)?;
-                    closing.push_back((first, b));
+                if building.as_ref().is_some_and(|(_, _, n)| *n >= *per) {
+                    seal_building(store, building, closing)?;
                 }
                 let (_, b, n) = match building.as_mut() {
                     Some(b) => b,
                     None => {
-                        let mut b = Builder::new(store, Keys::AtMost((*remaining).min(*per)))?;
+                        let b = Builder::new(store, Keys::AtMost((*remaining).min(*per)))?;
                         // Every key from this first to the range's end, or to the inputs' last
-                        // keys, shares with it what it shares with that bound.
+                        // keys, shares with it what it shares with that bound. The builder is the
+                        // compaction's before it is told so: a refusal leaves it for the abort.
                         let bound = merge.end.as_deref().unwrap_or(ceiling.as_slice());
-                        b.set_shared(crate::util::keys::common_prefix(key, bound))?;
-                        building.insert((key.to_vec(), b, 0))
+                        let shared = crate::util::keys::common_prefix(key, bound);
+                        let made = building.insert((key.to_vec(), b, 0));
+                        made.1.set_shared(shared)?;
+                        made
                     }
                 };
                 b.add(store, key, op, value)?;
@@ -600,12 +596,14 @@ impl Compaction {
             && self.closing.is_empty()
     }
 
-    /// The branches made, each with its first key, in key order; the merge must be done.
+    /// The branches made, each with its first key, in key order; the merge must be done. Refused
+    /// before it is, the compaction is given up ([`Self::abort`]).
     pub fn finish<F: BlockFile>(
         self,
         store: &mut Store<F>,
     ) -> Result<Vec<(Vec<u8>, Branch)>, Error> {
         if !self.is_done() {
+            self.abort(store)?;
             return Err(Error::InvalidArgument {
                 what: "a compaction finished before its merge",
             });
@@ -613,6 +611,66 @@ impl Compaction {
         self.merge.give_back(store);
         Ok(self.out)
     }
+
+    /// Gives the compaction up unfinished, after a step refused: every part it made released with
+    /// its extents (the one being built, those sealed whose filters were still to write, and the
+    /// branches made), and every input's cursor given back with its pages. Nothing it made is named
+    /// by a trunk, so the store's extents count as they did before it began. The first refusal of
+    /// a release is returned once every one was tried (A-946 R22).
+    pub fn abort<F: BlockFile>(self, store: &mut Store<F>) -> Result<(), Error> {
+        let Self {
+            merge,
+            building,
+            closing,
+            out,
+            ..
+        } = self;
+        merge.give_back(store);
+        let builders = building
+            .map(|(_, b, _)| b)
+            .into_iter()
+            .chain(closing.into_iter().map(|(_, b)| b));
+        let mut released = Ok(());
+        for b in builders {
+            released = released.and(b.abort(store));
+        }
+        for (_, branch) in out {
+            released = released.and(branch.release_extents(store));
+        }
+        released
+    }
+}
+
+/// Seals the part being built where it stands, then moves it to those whose filters are still to
+/// write: a refused seal leaves the part the compaction's, for [`Compaction::abort`] to release.
+/// False when no part was being built.
+fn seal_building<F: BlockFile>(
+    store: &mut Store<F>,
+    building: &mut Option<(Vec<u8>, Builder, u64)>,
+    closing: &mut std::collections::VecDeque<(Vec<u8>, Builder)>,
+) -> Result<bool, Error> {
+    let Some((_, b, _)) = building.as_mut() else {
+        return Ok(false);
+    };
+    b.seal(store)?;
+    if let Some((first, b, _)) = building.take() {
+        closing.push_back((first, b));
+    }
+    Ok(true)
+}
+
+/// Steps `c` over `branches` to its end and takes the branches it made; a refused step gives it up
+/// ([`Compaction::abort`]), and the step's refusal is returned, or the abort's if it too refuses.
+fn run_to_end<F: BlockFile>(
+    store: &mut Store<F>,
+    mut c: Compaction,
+    branches: &[Branch],
+) -> Result<Vec<(Vec<u8>, Branch)>, Error> {
+    if let Err(error) = c.step(store, branches, u64::MAX) {
+        c.abort(store)?;
+        return Err(error);
+    }
+    c.finish(store)
 }
 
 /// Merges `branches` (newest first) over `[from, end)` into a new branch: the newest entry of
@@ -625,9 +683,11 @@ pub fn compact<F: BlockFile>(
     end: Option<&[u8]>,
     drop_tombstones: bool,
 ) -> Result<Option<Branch>, Error> {
-    let mut c = Compaction::new(store, branches, from, end, drop_tombstones, u64::MAX)?;
-    c.step(store, branches, u64::MAX)?;
-    Ok(c.finish(store)?.into_iter().next().map(|(_, b)| b))
+    let c = Compaction::new(store, branches, from, end, drop_tombstones, u64::MAX)?;
+    Ok(run_to_end(store, c, branches)?
+        .into_iter()
+        .next()
+        .map(|(_, b)| b))
 }
 
 /// [`compact`] into branches of at most `per` entries each: each with its first key, in key
@@ -640,7 +700,6 @@ pub fn compact_split<F: BlockFile>(
     drop_tombstones: bool,
     per: u64,
 ) -> Result<Vec<(Vec<u8>, Branch)>, Error> {
-    let mut c = Compaction::new(store, branches, from, end, drop_tombstones, per)?;
-    c.step(store, branches, u64::MAX)?;
-    c.finish(store)
+    let c = Compaction::new(store, branches, from, end, drop_tombstones, per)?;
+    run_to_end(store, c, branches)
 }

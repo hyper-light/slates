@@ -247,6 +247,11 @@ impl Trunk {
             .fold(pending, u64::saturating_add)
     }
 
+    /// Whether every task is blocked on segment growth that the store cannot advance in place.
+    fn stalled_on_growth<F: BlockFile>(&self, store: &Store<F>) -> bool {
+        !self.awaits_results() && store.grows_in_place() && self.capacity_wanted > store.capacity()
+    }
+
     /// Runs maintenance, waiting on the workers, until the root has room for more branches.
     /// Refused when a pass leaves it without room, changes nothing, and leaves no task out and
     /// no node to look at: no task could free it.
@@ -256,7 +261,11 @@ impl Trunk {
         while !self.has_room() {
             self.run(store, u64::MAX)?;
             let now = self.progress();
-            if !self.has_room() && now == mark && self.tasks.is_empty() && self.looking.is_empty() {
+            if !self.has_room()
+                && now == mark
+                && self.looking.is_empty()
+                && (self.tasks.is_empty() || self.stalled_on_growth(store))
+            {
                 return Err(Error::InvalidArgument {
                     what: "a trunk whose root no task can make room in",
                 });
@@ -268,13 +277,17 @@ impl Trunk {
 
     /// Runs all maintenance to the end, each step waiting on the workers. Refused when a step
     /// leaves work, changes nothing, and leaves no task out and no node to look at: what is
-    /// left, no task can do.
+    /// left, no task can do. A step refused after it freed extents goes on ([`Self::freeing`]).
     pub fn drain<F: BlockFile>(&mut self, store: &mut Store<F>) -> Result<(), Error> {
         let mut mark = self.progress();
         while !self.is_idle() {
-            self.step(store, u64::MAX)?;
+            self.freeing(store)?;
             let now = self.progress();
-            if !self.is_idle() && now == mark && self.tasks.is_empty() && self.looking.is_empty() {
+            if !self.is_idle()
+                && now == mark
+                && self.looking.is_empty()
+                && (self.tasks.is_empty() || self.stalled_on_growth(store))
+            {
                 return Err(Error::InvalidArgument {
                     what: "a trunk whose maintenance no task can finish",
                 });
@@ -282,6 +295,42 @@ impl Trunk {
             mark = now;
         }
         Ok(())
+    }
+
+    /// A step of [`Self::drain`] and whole consolidation (`Trunk::consolidate_step` at
+    /// `u64::MAX`). Refused for want of extents ([`Error::wants_extents`]), the drain goes on
+    /// exactly when the pass made durable progress that may unblock the next pass:
+    /// - it left the store more extents free than it had;
+    /// - it left the trunk less maintenance owed ([`Self::debt`]): a compaction applied at a net
+    ///   loss of extents leaves tombstones the next pass drops (A-946);
+    /// - it applied at least one task ([`Self::applied`]): any compaction, flush, or split may
+    ///   expose tombstones or unblock child/parent work on the next pass (A-946 R26 b3 / R27b).
+    ///
+    /// The drain ends: the store's extents and the trunk's debt bound how often a pass can free
+    /// the one or pay the other, and the tasks a trunk given no new branches can apply are finite,
+    /// a count that only grows ([`Self::applied`]).
+    pub(super) fn freeing<F: BlockFile>(&mut self, store: &mut Store<F>) -> Result<u64, Error> {
+        let before = (store.capacity(), self.debt(), self.applied());
+        match self.step(store, u64::MAX) {
+            Err(error)
+                if error.wants_extents()
+                    && (store.capacity() > before.0
+                        || self.debt() < before.1
+                        || self.applied() > before.2) =>
+            {
+                Ok(0)
+            }
+            passed => passed,
+        }
+    }
+
+    /// The tasks applied so far: compactions, flushes and splits, a count that only grows.
+    fn applied(&self) -> u64 {
+        let s = &self.stats;
+        s.pivot_compactions
+            .saturating_add(s.leaf_compactions)
+            .saturating_add(s.flushes)
+            .saturating_add(s.splits)
     }
 
     /// One pass of [`Self::make_room`] without waiting on the workers, yielding on pages still
@@ -325,6 +374,11 @@ impl Trunk {
     /// queued node looked at, the inline tasks stepped (the root's first), the workers' jobs
     /// handed out and taken back as [`Wait`] says, every finished task applied, and what that
     /// set off looked at and handed out. Returns the units spent.
+    ///
+    /// A finished task holds its parts' extents and keeps its dead inputs' until it applies, so
+    /// none outlives the pass that finished it: a pass refused while stepping or tending applies
+    /// the tasks it finished before the refusal returns. One left unapplied kept those extents
+    /// held for good, every later pass refused again before it applied (A-946 R23).
     pub(super) fn run<F: BlockFile>(
         &mut self,
         store: &mut Store<F>,
@@ -340,6 +394,45 @@ impl Trunk {
         if self.abandoning.is_some() {
             return self.abandon_tasks(store).map(|_| 0);
         }
+        let stepped = self.step_and_tend(store, budget);
+        self.apply_done(store)?;
+        let used = stepped?;
+        if self.abandoning.is_some() {
+            // A failed job's abandonment is the next pass's whole work ([`Self::abandon_tasks`]):
+            // nothing is planned or handed out while its jobs are being waited for.
+            return Ok(used);
+        }
+        self.incorporate_pending(store)?;
+        self.look(store)?;
+        if self.pool.is_some() {
+            self.hand_out(store)?;
+        }
+        self.end_consolidation();
+        Ok(used)
+    }
+
+    /// [`Self::dispatch_tasks`]; refused while a job is out, the refusal starts the abandonment
+    /// of every job, as a failed job's does ([`Self::abandon_tasks`]): the jobs out are waited
+    /// for and their grants released before the refusal is answered. Answered at once, the job
+    /// out stayed out, its result never taken by a pass refused again before it could be (A-946
+    /// R24).
+    fn hand_out<F: BlockFile>(&mut self, store: &mut Store<F>) -> Result<(), Error> {
+        match self.dispatch_tasks(store) {
+            Err(error) if self.tasks.iter().any(|t| t.run.out()) => {
+                self.abandoning = Some(error);
+                self.abandon_tasks(store)
+            }
+            dispatched => dispatched,
+        }
+    }
+
+    /// [`Self::run`]'s pass up to its applying: pending branches into the root, the nodes queued
+    /// looked at, the inline tasks stepped and the workers' jobs tended. Returns the units spent.
+    fn step_and_tend<F: BlockFile>(
+        &mut self,
+        store: &mut Store<F>,
+        budget: u64,
+    ) -> Result<u64, Error> {
         self.incorporate_pending(store)?;
         self.start_consolidation()?;
         self.sweep();
@@ -348,13 +441,6 @@ impl Trunk {
         if self.pool.is_some() {
             self.tend_tasks(store)?;
         }
-        self.apply_done(store)?;
-        self.incorporate_pending(store)?;
-        self.look(store)?;
-        if self.pool.is_some() && self.abandoning.is_none() {
-            self.dispatch_tasks(store)?;
-        }
-        self.end_consolidation();
         Ok(used)
     }
 
@@ -1102,6 +1188,10 @@ impl Trunk {
 
     /// Steps the inline tasks for up to `budget` units, the root's first: each finished one
     /// keeps its parts to apply. A step that stops for a page still being read ends the pass.
+    /// A step or growth refused for want of extents is held while every remaining task of both
+    /// passes has its turn, and answered after: a task behind it paused part-way, or one needing
+    /// fewer extents, finishes or is given up rather than keep its parts' extents (A-946 R24,
+    /// R27).
     fn step_inline<F: BlockFile>(
         &mut self,
         store: &mut Store<F>,
@@ -1111,6 +1201,7 @@ impl Trunk {
         // The merging timed where it runs, a clock read a task's step, so a step with no inline
         // task reads none: a compacted key's measured cost ([`Trunk::note_merge`]).
         let mut merge_ns = 0u64;
+        let mut refused = None;
         let root = self.root;
         // Two passes, the root's tasks first: they free room for pending branches.
         'passes: for roots in [true, false] {
@@ -1123,15 +1214,22 @@ impl Trunk {
                 (t.node == root) == roots
                     && matches!(&t.run, Running::Inline(c) if c.holds_inputs())
             });
-            for at in 0..self.tasks.len() {
-                if self.tasks.get(at).is_none_or(|t| (t.node == root) != roots) {
+            let mut at = 0usize;
+            while at < self.tasks.len() {
+                let current = at;
+                at = at.saturating_add(1);
+                if self
+                    .tasks
+                    .get(current)
+                    .is_none_or(|t| (t.node == root) != roots)
+                {
                     continue;
                 }
                 if used >= budget || self.io_waiting {
                     break 'passes;
                 }
                 let yield_io = self.yield_io;
-                let Some(task) = self.tasks.get_mut(at) else {
+                let Some(task) = self.tasks.get_mut(current) else {
                     break 'passes;
                 };
                 let Running::Inline(c) = &mut task.run else {
@@ -1144,8 +1242,8 @@ impl Trunk {
                 let node = self.nodes.get(task.node).ok_or(corrupt())?;
                 // A task about to write takes its output's room first, as a worker's job takes
                 // its grant (`dispatch_tasks`): the inputs' extents and one more a part, the
-                // file grown in place where the shard may, else asked of the shard's growth and
-                // the task stepped once it has grown.
+                // file grown in place to the whole ask where the shard may (`Store::grow_now_to`),
+                // else asked of the shard's growth and the task stepped once it has grown.
                 if c.opening() && store.segments().is_some() {
                     let (extents, entries) = task_inputs(node, &task.what)?.fold(
                         (0u64, 0u64),
@@ -1164,8 +1262,14 @@ impl Trunk {
                     };
                     let asked = extents.saturating_add(parts).saturating_add(1);
                     if store.capacity() < asked {
-                        if store.grows_in_place() {
-                            store.grow_now(asked)?;
+                        // A growth refused for want of extents is held as a step's refusal is:
+                        // answered once the remaining tasks have had their turn, since a smaller
+                        // task or one dropping tombstones behind it can free extents (A-946 R27).
+                        if store.grows_in_place()
+                            && let Err(error) = store.grow_now_to(asked)
+                        {
+                            hold_refusal(&mut refused, error)?;
+                            continue;
                         }
                         if store.capacity() < asked {
                             self.capacity_wanted = self.capacity_wanted.max(asked);
@@ -1173,7 +1277,7 @@ impl Trunk {
                         }
                     }
                 }
-                let Some(task) = self.tasks.get_mut(at) else {
+                let Some(task) = self.tasks.get_mut(current) else {
                     break 'passes;
                 };
                 let Running::Inline(c) = &mut task.run else {
@@ -1190,17 +1294,22 @@ impl Trunk {
                     Err(error) => {
                         // Opening was canceled before any output was built: the task stays, so a
                         // caller can repair the read and resume. A later merge error may have
-                        // consumed output and is not restartable: the task goes and is planned anew.
+                        // consumed output and is not restartable: the task goes, what it built
+                        // released, and is planned anew.
                         if !c.opening() {
-                            let task = self.tasks.remove(at);
-                            if let What::Settle { .. } = task.what
-                                && let Some(c) = self.node_mut(task.node)?.wants.as_mut()
-                            {
-                                c.started = false;
-                            }
-                            self.queue(task.node);
+                            self.give_up_task(store, current)?;
+                            at = current;
+                            holding = self.tasks.iter().any(|t| {
+                                (t.node == root) == roots
+                                    && matches!(&t.run, Running::Inline(c) if c.holds_inputs())
+                            });
                         }
-                        return Err(error);
+                        // Refused for want of extents, the pass goes on to the remaining tasks:
+                        // one behind it that needs fewer or zero extents (dropping tombstones) or
+                        // paused part-way holding extents can finish and free its inputs' extents
+                        // in this pass (A-946 R24, R27).
+                        hold_refusal(&mut refused, error)?;
+                        continue;
                     }
                 };
                 used = used.saturating_add(spent);
@@ -1209,7 +1318,7 @@ impl Trunk {
                 if opens && holding {
                     self.note_opened();
                 }
-                let Some(task) = self.tasks.get_mut(at) else {
+                let Some(task) = self.tasks.get_mut(current) else {
                     break 'passes;
                 };
                 let Running::Inline(c) = &mut task.run else {
@@ -1228,14 +1337,74 @@ impl Trunk {
                     if self.timed {
                         self.stats.finish_ns = self.stats.finish_ns.saturating_add(ns);
                     }
-                    if let Some(task) = self.tasks.get_mut(at) {
+                    if let Some(task) = self.tasks.get_mut(current) {
                         task.run = Running::Finished(parts);
                     }
                 }
             }
         }
         self.note_merge(merge_ns, used);
-        Ok(used)
+        refused.map_or(Ok(used), Err)
+    }
+
+    /// Gives up the inline task at `at` after its merge refused past its opening: its compaction
+    /// aborted ([`Compaction::abort`]: every part it built released with its extents, its inputs'
+    /// cursors given back), a settle's node no longer started, and the node queued to be planned
+    /// anew. The node is restored before the abort's refusal, if any, is returned (A-946 R22).
+    fn give_up_task<F: BlockFile>(&mut self, store: &mut Store<F>, at: usize) -> Result<(), Error> {
+        let NodeTask {
+            node, what, run, ..
+        } = self.tasks.remove(at);
+        // Only a task stepped inline is given up here: any other is a trunk out of step.
+        let aborted = match run {
+            Running::Inline(c) => (*c).abort(store),
+            Running::Finished(_) | Running::Remote { .. } => Err(corrupt()),
+        };
+        self.restore_aborted_task(node, &what)?;
+        aborted
+    }
+
+    /// Restores an aborted or abandoned task's node to the look queue: a settle is no longer
+    /// started (and if its parent holds live in-flight bundles blocked by this leaf's split, the
+    /// split intent is yielded so the parent can flush those bundles—potentially tombstones that
+    /// shrink the leaf—before retrying), and a pivot compaction's child is queued too so a child
+    /// waiting for that pivot's compaction to end before taking its change is never orphaned.
+    fn restore_aborted_task(&mut self, node: usize, what: &What) -> Result<(), Error> {
+        match what {
+            What::Settle { .. } => {
+                let splits = self.node(node)?.wants.is_some_and(Change::splits);
+                let mut yielded_to_parent = false;
+                if splits && node != self.root {
+                    let (parent, i) = self.parent_of(node)?;
+                    let pnode = self.node(parent)?;
+                    let live = pnode
+                        .pivots
+                        .get(i)
+                        .is_some_and(|p| pnode.inflight.len() > p.start);
+                    if live {
+                        self.clear_wants(node)?;
+                        self.queue(parent);
+                        yielded_to_parent = true;
+                    }
+                }
+                if !yielded_to_parent && let Some(c) = self.node_mut(node)?.wants.as_mut() {
+                    c.started = false;
+                }
+            }
+            What::Compact { key, .. } => {
+                if let Some(child) = self
+                    .node(node)?
+                    .pivots
+                    .iter()
+                    .find(|p| p.key == *key)
+                    .and_then(|p| p.child)
+                {
+                    self.queue(child);
+                }
+            }
+        }
+        self.queue(node);
+        Ok(())
     }
 
     /// A task opened its inputs: the most holding theirs at once, counted.
@@ -1425,16 +1594,62 @@ impl Trunk {
         self.wait != Wait::No || !self.pending.is_empty() || !self.has_room() || self.consolidating
     }
 
+    /// Whether a job is out on a worker or done and not yet applied: its result, taken and
+    /// applied, frees the extents its dead inputs held and gives back what its grant left.
+    fn awaits_results(&self) -> bool {
+        self.tasks.iter().any(|t| t.run.out() || t.run.done())
+    }
+
+    /// A job's growth or grant `refused`: true, the hand-out to stop, answered, when it is for
+    /// want of extents while another job's result is awaited ([`Self::awaits_results`]). With
+    /// none awaited, false: the first such refusal is held in `held` and the hand-out goes on to
+    /// the jobs after it, a smaller one fitting what is left ([`Self::handed_out`]). Any other
+    /// refusal is answered.
+    fn refused_unless_awaiting(
+        &self,
+        refused: Error,
+        held: &mut Option<Error>,
+    ) -> Result<bool, Error> {
+        match refused {
+            refused if refused.wants_extents() && self.awaits_results() => Ok(true),
+            refused if refused.wants_extents() => {
+                held.get_or_insert(refused);
+                Ok(false)
+            }
+            refused => Err(refused),
+        }
+    }
+
+    /// The end of a hand-out that held the refusal `held`: answered unless a job's result is now
+    /// awaited, one handed out after it among them, whose result frees extents.
+    fn handed_out(&self, held: Option<Error>) -> Result<(), Error> {
+        if self.awaits_results() {
+            return Ok(());
+        }
+        held.map_or(Ok(()), Err)
+    }
+
     /// Hands out each ready job whose inputs have landed (waited for when the step waits),
     /// the root's first, while a worker is free, each with a grant sized to what it reads: the
     /// extents its range of its inputs fills, and one more a part it may make. A job that needs
     /// more asks for it, and the pool answers from the store ([`Pool::take`]).
+    ///
+    /// A job refused its grant for want of extents while another is out or done stays ready and
+    /// the hand-out stops there, answered: the pass goes on to take and apply that other job's
+    /// result ([`Self::awaits_results`]), which frees extents. Refused instead, the pass never
+    /// reached the take, so every later pass was refused the same way before it, the finished
+    /// job's result and the extents it held trapped for good (A-946 R24). Refused with no job out
+    /// or done, the hand-out goes on to the jobs after it, and the refusal is answered at its end
+    /// unless one of them went out: a smaller job fitting the extents left frees its inputs'.
+    /// Answered at once, a ready job that fit never went out behind the one that did not (A-946
+    /// R25).
     fn dispatch_tasks<F: BlockFile>(&mut self, store: &mut Store<F>) -> Result<(), Error> {
         let wait = self.wait != Wait::No;
         let admit = self.admit();
         let root = self.root;
+        let mut refused = None;
         // Two passes, the root's jobs first: they free room for pending branches.
-        for roots in [true, false] {
+        'passes: for roots in [true, false] {
             for at in 0..self.tasks.len() {
                 if self.tasks.get(at).is_none_or(|t| (t.node == root) != roots) {
                     continue;
@@ -1450,13 +1665,13 @@ impl Trunk {
                     continue;
                 };
                 let Some(pool) = self.pool.as_mut() else {
-                    return Ok(());
+                    break 'passes;
                 };
                 if !pool.can_take(store, admit)? {
                     // Every seat held: only a worker's message frees one, so the shard waits for
                     // it rather than pass again.
                     pool.want_message();
-                    return Ok(());
+                    break 'passes;
                 }
                 let mut landed = true;
                 for b in &task.inputs {
@@ -1496,9 +1711,15 @@ impl Trunk {
                 let needed = extents.saturating_add(parts);
                 let asked = u64::try_from(needed).unwrap_or(u64::MAX);
                 if store.segments().is_some() && store.capacity() < asked {
-                    if store.grows_in_place() {
-                        // Where the shard may wait, its file grows by the grant here.
-                        store.grow_now(asked)?;
+                    // Where the shard may wait, its file grows to the whole grant here: one
+                    // segment may admit less than asked (`Store::grow_now_to`).
+                    if store.grows_in_place()
+                        && let Err(error) = store.grow_now_to(asked)
+                    {
+                        if self.refused_unless_awaiting(error, &mut refused)? {
+                            return Ok(());
+                        }
+                        continue;
                     }
                     if store.capacity() < asked {
                         // The file's admitted extents cannot hold it yet: the shard grows the
@@ -1507,7 +1728,15 @@ impl Trunk {
                         continue;
                     }
                 }
-                let given = store.grant(needed)?;
+                let given = match store.grant(needed) {
+                    Ok(given) => given,
+                    Err(error) => {
+                        if self.refused_unless_awaiting(error, &mut refused)? {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                };
                 let State::Ready(task) = std::mem::replace(state, State::Dropped) else {
                     continue;
                 };
@@ -1552,12 +1781,12 @@ impl Trunk {
                         store.grant_back(&job.grant)?;
                         grant.clear();
                         pool.want_message();
-                        return Ok(());
+                        break 'passes;
                     }
                 }
             }
         }
-        Ok(())
+        self.handed_out(refused)
     }
 
     /// Hands out ready jobs and takes the workers' results, for as long as [`Wait`] says: not
@@ -1567,8 +1796,8 @@ impl Trunk {
         // Each loop takes a result or returns, and a task gives one result at most, since none is
         // planned or applied here: the tasks bound it, and a last loop finds none out.
         for _ in 0..=self.tasks.len() {
-            self.dispatch_tasks(store)?;
-            if !self.tasks.iter().any(|t| t.run.out()) {
+            self.hand_out(store)?;
+            if self.abandoning.is_some() || !self.tasks.iter().any(|t| t.run.out()) {
                 return Ok(());
             }
             let wait = match self.wait {
@@ -1634,15 +1863,26 @@ impl Trunk {
     /// anew.
     fn abandon_tasks<F: BlockFile>(&mut self, store: &mut Store<F>) -> Result<(), Error> {
         let wait = self.wait != Wait::No;
+        let mut take_error = None;
         // Each loop takes a job back or returns: the jobs out bound it.
         for _ in 0..=self.tasks.len() {
             if !self.tasks.iter().any(|t| t.run.out()) {
                 break;
             }
-            let pool = self.pool.as_mut().ok_or(no_pool())?;
-            let Some(back) = pool.take(store, Owner::Trunk, wait)? else {
-                self.workers_waiting = true;
-                return Ok(());
+            let Some(pool) = self.pool.as_mut() else {
+                take_error = Some(no_pool());
+                break;
+            };
+            let back = match pool.take(store, Owner::Trunk, wait) {
+                Ok(Some(back)) => back,
+                Ok(None) => {
+                    self.workers_waiting = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    take_error = Some(error);
+                    break;
+                }
             };
             if let Some(kept) = back.kept {
                 store.unlend_pages(*kept);
@@ -1656,37 +1896,115 @@ impl Trunk {
                 }
             }
         }
-        if self.tasks.iter().any(|t| t.run.out()) {
+        if take_error.is_none() && self.tasks.iter().any(|t| t.run.out()) {
             self.workers_waiting = true;
             return Ok(());
         }
+        let mut first = take_error;
         let mut kept = Vec::with_capacity(self.tasks.len());
         for t in std::mem::take(&mut self.tasks) {
-            match t.run {
-                Running::Remote { grant, state } => {
-                    if let State::Done(out) = state
-                        && let Some(kept) = out.kept
-                    {
-                        store.unlend_pages(*kept);
-                    }
-                    for e in grant {
-                        store.release(e)?;
-                    }
-                    if let What::Settle { .. } = t.what
-                        && let Some(c) = self.node_mut(t.node)?.wants.as_mut()
-                    {
-                        c.started = false;
-                    }
-                    self.queue(t.node);
+            if matches!(t.run, Running::Remote { .. }) && !t.run.out() {
+                if let Err(error) = self.release_remote_task(store, t) {
+                    first.get_or_insert(error);
                 }
-                _ => kept.push(t),
+            } else {
+                kept.push(t);
             }
         }
         self.tasks = kept;
-        match self.abandoning.take() {
-            Some(error) => Err(error),
-            None => Ok(()),
+        let pending = if self.tasks.iter().any(|t| t.run.out()) {
+            None
+        } else {
+            self.abandoning.take()
+        };
+        pending.or(first).map_or(Ok(()), Err)
+    }
+
+    /// Releases a non-running remote task's grant extents and cached pages and restores its node,
+    /// trying every release before returning the first refusal.
+    fn release_remote_task<F: BlockFile>(
+        &mut self,
+        store: &mut Store<F>,
+        task: NodeTask,
+    ) -> Result<(), Error> {
+        let Running::Remote { grant, state } = task.run else {
+            return Err(corrupt());
+        };
+        if let State::Done(out) = state
+            && let Some(kept) = out.kept
+        {
+            store.unlend_pages(*kept);
         }
+        let mut first = None;
+        for e in grant {
+            if let Err(error) = store.release(e) {
+                first.get_or_insert(error);
+            }
+        }
+        if let Err(error) = self.restore_aborted_task(task.node, &task.what) {
+            first.get_or_insert(error);
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Waits for every remote compaction and aborts every inline or finished task, releasing all
+    /// extents they hold and restoring their nodes so no task holds an extent past a failed flush.
+    pub(crate) fn abandon_all<F: BlockFile>(&mut self, store: &mut Store<F>) -> Result<(), Error> {
+        if self.tasks.is_empty() {
+            return Ok(());
+        }
+        let mut first = None;
+        if self
+            .tasks
+            .iter()
+            .any(|t| matches!(t.run, Running::Remote { .. }))
+        {
+            self.wait = Wait::All;
+            if let Err(error) = self.abandon_tasks(store) {
+                first.get_or_insert(error);
+            }
+        }
+        let mut remaining = Vec::new();
+        for task in std::mem::take(&mut self.tasks) {
+            if matches!(task.run, Running::Remote { .. }) {
+                if task.run.out() {
+                    remaining.push(task);
+                } else if let Err(error) = self.release_remote_task(store, task) {
+                    first.get_or_insert(error);
+                }
+                continue;
+            }
+            if let Err(error) = self.release_local_task(store, task) {
+                first.get_or_insert(error);
+            }
+        }
+        self.tasks = remaining;
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Releases one inline or finished task's extents and restores its node's queued state.
+    fn release_local_task<F: BlockFile>(
+        &mut self,
+        store: &mut Store<F>,
+        task: NodeTask,
+    ) -> Result<(), Error> {
+        let mut first = match task.run {
+            Running::Inline(c) => (*c).abort(store).err(),
+            Running::Finished(parts) => {
+                let mut err = None;
+                for (_, branch) in parts {
+                    if let Err(e) = branch.release_extents(store) {
+                        err.get_or_insert(e);
+                    }
+                }
+                err
+            }
+            Running::Remote { .. } => Some(corrupt()),
+        };
+        if let Err(error) = self.restore_aborted_task(task.node, &task.what) {
+            first.get_or_insert(error);
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Node `n`'s in-flight list lost its first `dead` bundles: its tasks' planned ranges move
@@ -1708,6 +2026,19 @@ impl Trunk {
         self.tasks
             .iter()
             .any(|t| matches!(t.run, Running::Inline(_)))
+    }
+}
+
+/// A refusal met part-way through a pass of tasks: any refusal for want of extents is held in
+/// `refused` (keeping the first) to answer once the rest of the pass has had its turn, since
+/// tasks behind it that need fewer or zero extents or finish paused work free extents; any other
+/// refusal is answered now.
+fn hold_refusal(refused: &mut Option<Error>, error: Error) -> Result<(), Error> {
+    if error.wants_extents() {
+        refused.get_or_insert(error);
+        Ok(())
+    } else {
+        Err(error)
     }
 }
 
@@ -1949,5 +2280,51 @@ mod reuse_tests {
             (0, u64::MAX),
         );
         assert!(u64::try_from(some).unwrap() < y, "{some} of {y}");
+    }
+
+    /// Do: enqueue two remote tasks whose first grant contains an invalid extent (`0`, causing
+    /// `store.release(0)` to refuse `InvalidArgument`) followed by valid allocated extents on both
+    /// tasks, plus a third still-`Out` remote task with no pool (so `abandon_tasks` hits a pool
+    /// error in `abandon_all`).
+    /// Expect: `abandon_all` accumulates the error without early-exiting, releases every valid
+    /// non-`Out` task grant (`refs[e] == 0`), and preserves the `Out` task in `self.tasks` rather
+    /// than silently dropping its grant (A-946 R29 S3).
+    #[test]
+    fn r29_s3_abandon_all_releases_remaining_grants_after_release_and_take_errors() {
+        let align = Alignment::new(4096).unwrap();
+        let file = SimFile::new(align, Alignment::new(512).unwrap(), 11).unwrap();
+        let mut store = Store::create(file, CONFIG).unwrap();
+        let e1 = store.allocate_extent().unwrap();
+        let e2 = store.allocate_extent().unwrap();
+        let e_out = store.allocate_extent().unwrap();
+        let mut trunk = Trunk::new(TrunkConfig {
+            fanout: 2,
+            leaf_entries: 8,
+        })
+        .unwrap();
+        let make_task = |grant: Vec<u64>, state: State| NodeTask {
+            node: 0,
+            what: What::Compact {
+                key: Vec::new(),
+                start: 0,
+                covered: 0,
+            },
+            run: Running::Remote { grant, state },
+            units: 1,
+            reuse: Reuse::default(),
+        };
+        trunk.tasks.push(make_task(vec![0, e1], State::Dropped));
+        trunk.tasks.push(make_task(vec![e2], State::Dropped));
+        trunk.tasks.push(make_task(
+            vec![e_out],
+            State::Out(Ticket { worker: 0, job: 1 }),
+        ));
+        let err = trunk.abandon_all(&mut store);
+        assert!(err.is_err(), "expected error from missing pool / extent 0");
+        assert_eq!(store.refs().get(usize::try_from(e1).unwrap()), Some(&0));
+        assert_eq!(store.refs().get(usize::try_from(e2).unwrap()), Some(&0));
+        assert_eq!(store.refs().get(usize::try_from(e_out).unwrap()), Some(&1));
+        assert_eq!(trunk.tasks.len(), 1);
+        assert!(trunk.tasks[0].run.out());
     }
 }

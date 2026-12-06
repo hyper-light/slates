@@ -24,9 +24,9 @@
 //! opens the newest checkpoint and the caller replays the log from the index after it.
 
 use crate::branch::filter::Keys;
-use crate::branch::{Builder, Op};
+use crate::branch::{Branch, Builder, Op};
 use crate::error::Error;
-use crate::memtable::hashed::{HashMem, Walk};
+use crate::memtable::hashed::{HashMem, Walk, entry_bytes};
 use crate::rows::Rows;
 use crate::scan::{BorrowedScanMerge, ScanMerge};
 use crate::store::{Config, IntoFile, Store};
@@ -34,7 +34,82 @@ use crate::trunk::pool::{self, Back, Growth, Job, Owner, Pool, SortPack, Spawn, 
 use crate::trunk::{Source, Trunk, TrunkConfig};
 use crate::util::reuse;
 use hyper_block::block::BlockFile;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+
+/// A batch [`ShardDb::prepare_batch`] made ready to take effect, to commit or give back.
+#[must_use]
+#[derive(Debug)]
+pub struct PreparedBatch(Prepared);
+
+/// Where a prepared batch goes: nowhere, into the active memtable's room, or into the trunk as
+/// the branch it was packed into.
+#[derive(Debug)]
+enum Prepared {
+    Empty,
+    Memtable,
+    Branch(Branch),
+}
+
+/// What a batch takes: the memtable bytes its entries would, its keys, and whether any is a put
+/// (a deletion is taken while the trunk's metadata is full; [`ShardDb::set_metadata_limit`]).
+struct BatchShape {
+    bytes: usize,
+    keys: u64,
+    puts: bool,
+}
+
+impl BatchShape {
+    /// `writes`' shape, refused as a memtable refuses an entry: a key past 64 KiB, a value past
+    /// 4 GiB, or bytes past the address space.
+    fn of(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<Self, Error> {
+        let mut bytes = 0usize;
+        let mut puts = false;
+        for (key, value) in writes {
+            let value_len = value.as_ref().map_or(0, Vec::len);
+            u16::try_from(key.len()).map_err(|_| Error::InvalidArgument {
+                what: "a key past 64 KiB",
+            })?;
+            u32::try_from(value_len).map_err(|_| Error::InvalidArgument {
+                what: "a value past 4 GiB",
+            })?;
+            bytes = entry_bytes(key.len(), value_len)
+                .and_then(|entry| bytes.checked_add(entry))
+                .ok_or(Error::InvalidArgument {
+                    what: "an entry past the address space",
+                })?;
+            puts |= value.is_some();
+        }
+        Ok(Self {
+            bytes,
+            keys: u64::try_from(writes.len()).unwrap_or(u64::MAX),
+            puts,
+        })
+    }
+}
+
+/// `writes` added to `builder` in key order (a map's), then its tree sealed and its filter
+/// written whole.
+fn fill_batch<F: BlockFile>(
+    builder: &mut Builder,
+    store: &mut Store<F>,
+    writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+) -> Result<(), Error> {
+    for (key, value) in writes {
+        let (op, bytes) = match value {
+            Some(value) => (Op::Put, value.as_slice()),
+            None => (Op::Delete, &[][..]),
+        };
+        builder.add(store, key, op, bytes)?;
+    }
+    builder.seal(store)?;
+    if builder.write_filter(store, u64::MAX)? {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument {
+            what: "a batch's filter left unwritten",
+        })
+    }
+}
 
 /// The time maintenance took on the put path: packing memtables into branches, the trunk's
 /// steps, and the stalls, a put paying a debt whole because its room ran out; in total and at the
@@ -207,11 +282,13 @@ struct Packing {
 /// pending branches are read newest first. Its job's ticket, the extents granted the job, the
 /// worker's result once back, when it began packing, its first failure, and the bytes of its
 /// sorted packing's buffers, out with the worker. A failed input stays readable and never
-/// retires past its older predecessors ([`ShardDb::retire`]).
+/// retires past its older predecessors ([`ShardDb::retire`]). Its ticket is none once its job
+/// was refused for want of extents with nothing lost ([`ShardDb::requeue`]): no job is
+/// out for it, and the shard packs it ([`ShardDb::pack_refused_front`]).
 #[derive(Debug)]
 struct Frozen {
     mem: HashMem,
-    ticket: Ticket,
+    ticket: Option<Ticket>,
     grant: Vec<u64>,
     back: Option<Back>,
     since: std::time::Instant,
@@ -219,11 +296,61 @@ struct Frozen {
     sorting: usize,
 }
 
+/// A sorted packing offered to the workers ([`ShardDb::offer_sort`]): taken by one, with its
+/// job's ticket, the extents granted the job and the bytes of its buffers out with the worker; or
+/// kept, back, when none is free now or the file must grow first.
+enum SortOffer {
+    Taken {
+        ticket: Ticket,
+        grant: Vec<u64>,
+        sorting: usize,
+    },
+    Kept(SortPack),
+}
+
+/// A builder for `mem`'s branch, made before the memtable closes, so a refusal leaves it open.
+fn packing_builder<F: BlockFile>(store: &mut Store<F>, mem: &HashMem) -> Result<Builder, Error> {
+    let keys = Keys::Exactly(u64::try_from(mem.len()).unwrap_or(u64::MAX));
+    let mut builder = Builder::new(store, keys)?;
+    // Every key of the memtable shares what it kept of its first key's.
+    if let Err(error) = builder.set_shared(mem.skip()) {
+        builder.abort(store)?;
+        return Err(error);
+    }
+    Ok(builder)
+}
+
 impl Frozen {
     /// Whether its worker result or retained failure is ready to report.
     fn ready(&self) -> bool {
         self.back.is_some() || self.error.is_some()
     }
+
+    /// Whether its job is out on a worker, its result still to come: what a wait for a packing
+    /// worker's branch waits for. One refused and left for the shard to pack is not.
+    fn out(&self) -> bool {
+        self.ticket.is_some() && !self.ready()
+    }
+}
+
+/// Whether a packing worker's result is a refusal for want of extents with nothing lost on the
+/// device: its memtable may be packed again, no failure to report.
+fn refused_for_extents(back: &Back) -> bool {
+    back.physical_error.is_none() && back.result.as_ref().is_err_and(Error::wants_extents)
+}
+
+/// Whether a packing worker's result may be given up for its memtable to be packed again with
+/// nothing lost: refused for want of extents, or packed with nothing lost on the device.
+fn packs_again(back: &Back) -> bool {
+    back.physical_error.is_none() && back.result.as_ref().err().is_none_or(Error::wants_extents)
+}
+
+/// The failure a packing worker's job came back with, one lost on the device first.
+fn back_failure(back: &Back) -> Option<Error> {
+    back.physical_error
+        .as_ref()
+        .or_else(|| back.result.as_ref().err())
+        .cloned()
 }
 
 impl Packing {
@@ -404,10 +531,10 @@ pub struct ShardDb<F: BlockFile> {
     order_bound: usize,
     /// The resident metadata its branches may hold before a put that would pack a memtable is
     /// refused ([`Self::set_metadata_limit`]), none for no limit; and the last look at it: the
-    /// trunk's merged and held entries then and whether it was at or past the limit, looked at
-    /// again only once its branches have changed.
+    /// trunk's merged and held entries and its pending branches then, and whether it was at or
+    /// past the limit, looked at again only once its branches have changed.
     metadata_limit: Option<u64>,
-    metadata_look: Option<((u64, u64), bool)>,
+    metadata_look: Option<((u64, u64, usize), bool)>,
     /// Nanoseconds scans have spent on the active memtable's runs being many rather than one,
     /// not yet spent back on merging them. Idle time merges them only once this covers the merge's
     /// measured cost: the ski-rental rule, within twice the cost of the best choice made knowing
@@ -999,8 +1126,12 @@ impl<F: BlockFile> ShardDb<F> {
     /// returns.
     pub fn checkpoint(&mut self, applied: u64) -> Result<(), Error> {
         self.no_checkpoint_mutation()?;
+        if let Err(error) = self.check_writable("checkpoint a shard") {
+            self.abandon_in_flight();
+            return Err(error);
+        }
         self.flush()?;
-        let head = self.trunk.save(&mut self.store)?;
+        let head = self.trunk.save_for_checkpoint(&mut self.store)?;
         self.store.checkpoint(Some(head), applied)
     }
 
@@ -1084,7 +1215,12 @@ impl<F: BlockFile> ShardDb<F> {
         }
     }
 
+    /// Refuses a write once the shard latched a failure: a worker's, on a frozen memtable, or
+    /// the shard's own, a cleanup refused after a failed flush or packing among them (A-946 R28).
     fn no_worker_failure(&self) -> Result<(), Error> {
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
+        }
         // Looked for first, so a put with no failed packing clones nothing.
         if self.frozen.iter().all(|f| f.error.is_none()) {
             return Ok(());
@@ -1094,6 +1230,19 @@ impl<F: BlockFile> ShardDb<F> {
             .find_map(|f| f.error.as_ref())
             .cloned()
             .map_or(Ok(()), Err)
+    }
+
+    /// Refuses mutating and maintenance entrypoints once the shard latched a failure
+    /// ([`Self::no_worker_failure`]) or its store was fenced by a failed write or flush.
+    fn check_writable(&self, op: &'static str) -> Result<(), Error> {
+        self.no_worker_failure()?;
+        if self.store.fenced() {
+            return Err(Error::Io {
+                op,
+                detail: "the store was fenced by a failed write or flush".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Whether the runtime can perform required I/O through the device and maintenance workers.
@@ -1127,10 +1276,6 @@ impl<F: BlockFile> ShardDb<F> {
     /// A range's checkpoint advances only on its own receipts. The serialized trunk and
     /// allocator stay unchanged between Save and the second flush's commit.
     pub(crate) fn checkpoint_paced(&mut self, applied: u64, keys: u64) -> Result<bool, Error> {
-        self.require_async_backend()?;
-        // The checkpoint's flush and its map's extents need the file's admitted extents, which
-        // only this drives while the checkpoint steps.
-        self.grow(false)?;
         if let Some(checkpoint) = &self.checkpoint {
             if checkpoint.applied != applied {
                 return Err(Error::InvalidArgument {
@@ -1140,12 +1285,25 @@ impl<F: BlockFile> ShardDb<F> {
             if let Some(error) = &checkpoint.error {
                 return Err(error.clone());
             }
+            if matches!(checkpoint.phase, CheckpointPhase::Flush)
+                || (matches!(checkpoint.phase, CheckpointPhase::Save) && !self.trunk.saving())
+            {
+                self.check_writable("checkpoint a shard")?;
+            }
+            self.require_async_backend()?;
         } else {
+            self.check_writable("checkpoint a shard")?;
+            self.require_async_backend()?;
             self.checkpoint = Some(Checkpoint {
                 applied,
                 phase: CheckpointPhase::Flush,
                 error: None,
             });
+        }
+        // The checkpoint's flush and its map's extents need the file's admitted extents, which
+        // only this drives while the checkpoint steps.
+        if !self.store.fenced() {
+            self.grow(false)?;
         }
         let result = self.advance_checkpoint(keys);
         if let Err(error) = &result
@@ -1270,14 +1428,19 @@ impl<F: BlockFile> ShardDb<F> {
     }
 
     /// Whether a put that would pack the memtable is refused for the trunk's metadata
-    /// ([`Self::set_metadata_limit`]): looked at again only once a packing has landed or a
-    /// compaction merged since the last look (the trunk's held and merged entries), so a range
-    /// refusing puts walks its branches once a change, not once a put.
+    /// ([`Self::set_metadata_limit`]): looked at again only once a packing or a batch's branch
+    /// has landed or a compaction merged since the last look (the trunk's held, merged and
+    /// pending entries), so a range refusing puts walks its branches once a change, not once a
+    /// put.
     fn metadata_full(&mut self) -> bool {
         let Some(limit) = self.metadata_limit else {
             return false;
         };
-        let at = (self.trunk.merged(), self.trunk.held_entries());
+        let at = (
+            self.trunk.merged(),
+            self.trunk.held_entries(),
+            self.trunk.pending(),
+        );
         if let Some((seen, full)) = self.metadata_look
             && seen == at
         {
@@ -2490,6 +2653,178 @@ impl<F: BlockFile> ShardDb<F> {
         self.apply(key, Op::Delete, &[])
     }
 
+    /// Makes `writes` (each key's value, or its deletion where `None`) ready to take effect
+    /// together ([`Self::commit_batch`]), so a caller can make its own record of them durable in
+    /// between: every step the engine may refuse runs here, and a refusal leaves every row as it
+    /// was. A batch the active memtable has room for costs no I/O; one an empty memtable holds
+    /// rotates the full one first; a larger one is packed into a branch of its own, the
+    /// memtables before it flushed into the trunk first, so the branch is the newest source a
+    /// read meets. A preparation not committed goes back through [`Self::abort_batch`]. Refused
+    /// on a shard with an async writer attached, whose writes the blocking packing here does not
+    /// order with.
+    pub fn prepare_batch(
+        &mut self,
+        writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Result<PreparedBatch, Error> {
+        self.no_worker_failure()?;
+        self.no_checkpoint_mutation()?;
+        if self.store.has_issuer() {
+            return Err(Error::InvalidArgument {
+                what: "a prepared batch on a shard with an attached async writer",
+            });
+        }
+        if self.store.fenced() {
+            return Err(Error::Io {
+                op: "apply a shard entry",
+                detail: "the store was fenced by a failed write or flush".into(),
+            });
+        }
+        if writes.is_empty() {
+            return Ok(PreparedBatch(Prepared::Empty));
+        }
+        let shape = BatchShape::of(writes)?;
+        self.trim();
+        if self.batch_fits_now(shape.bytes)? {
+            return Ok(PreparedBatch(Prepared::Memtable));
+        }
+        if shape.puts && self.metadata_full() {
+            return Err(self.metadata_refusal());
+        }
+        if self.batch_fits_rotated(shape.bytes)? {
+            return Ok(PreparedBatch(Prepared::Memtable));
+        }
+        self.pack_batch(writes, &shape)
+            .map(|branch| PreparedBatch(Prepared::Branch(branch)))
+    }
+
+    /// Whether a batch of `bytes`, no larger than a memtable, fits the memtable a rotation of
+    /// the full one leaves ([`Self::batch_fits_now`]); a larger batch is not tried.
+    fn batch_fits_rotated(&mut self, bytes: usize) -> Result<bool, Error> {
+        if bytes > self.mem_limit {
+            return Ok(false);
+        }
+        if !self.mem.is_empty() {
+            self.rotate()?;
+        }
+        self.batch_fits_now(bytes)
+    }
+
+    /// Whether a batch of `bytes` fits the active memtable once the shares of the work its puts
+    /// owe are paid (pacing, as [`Self::pace`] pays a put's), which happens only when it fits.
+    fn batch_fits_now(&mut self, bytes: usize) -> Result<bool, Error> {
+        if bytes > self.mem.room() {
+            return Ok(false);
+        }
+        self.grow(false)?;
+        self.pay_shares(bytes, self.mem.room().saturating_sub(bytes), false)?;
+        Ok(bytes <= self.mem.room())
+    }
+
+    /// `writes` packed into a branch no trunk holds yet, after every memtable before them went
+    /// into the trunk and its root has room for one more branch. A refusal mid-pack releases the
+    /// extents the branch took.
+    fn pack_batch(
+        &mut self,
+        writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        shape: &BatchShape,
+    ) -> Result<Branch, Error> {
+        self.flush()?;
+        // The flush put the memtables in the trunk, which may have crossed the metadata limit
+        // [`Self::prepare_batch`] checked before it: a batch of puts is then refused here, before
+        // its branch is packed (A-946 R22).
+        if shape.puts && self.metadata_full() {
+            return Err(self.metadata_refusal());
+        }
+        if !self.trunk.has_room() {
+            self.trunk.make_room(&mut self.store)?;
+        }
+        // The batch's bytes in extents, and one for the last partial one, as a packing's grant.
+        let run = self.store.run_bytes().max(1);
+        let extents = crate::util::div_ceil_usize(shape.bytes, run)
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.grow_for(u64::try_from(extents).unwrap_or(u64::MAX))?;
+        let mut builder = Builder::new(&mut self.store, Keys::Exactly(shape.keys))?;
+        if let Err(error) = fill_batch(&mut builder, &mut self.store, writes) {
+            builder.abort(&mut self.store)?;
+            return Err(error);
+        }
+        builder.into_branch(&mut self.store)
+    }
+
+    /// Makes the prepared `writes` take effect, the same `writes` [`Self::prepare_batch`] was
+    /// given: entries into the memtable it found room in, or its branch into the trunk as the
+    /// newest, the memtables kept for reads given back, since they are read before the trunk
+    /// and may hold older values of its keys. Refused only for a batch not the one prepared.
+    pub fn commit_batch(
+        &mut self,
+        prepared: PreparedBatch,
+        writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Result<(), Error> {
+        match prepared.0 {
+            Prepared::Empty => Ok(()),
+            Prepared::Memtable => self.insert_batch(writes),
+            Prepared::Branch(branch) => {
+                for key in writes.keys() {
+                    self.forget_record(key);
+                }
+                self.give_back_kept();
+                self.kept_whole = false;
+                self.trunk.add(branch);
+                self.metadata_look = None;
+                self.ops = self
+                    .ops
+                    .wrapping_add(u64::try_from(writes.len()).unwrap_or(u64::MAX));
+                self.flush_stats.flushes = self.flush_stats.flushes.saturating_add(1);
+                Ok(())
+            }
+        }
+    }
+
+    /// `writes` into the active memtable, which [`Self::prepare_batch`] found room for with each
+    /// put's share of work already paid: what is left of a put's pacing is its own order work.
+    fn insert_batch(&mut self, writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<(), Error> {
+        let t = self.timed.then(std::time::Instant::now);
+        for (key, value) in writes {
+            let (op, bytes) = match value {
+                Some(value) => (Op::Put, value.as_slice()),
+                None => (Op::Delete, &[][..]),
+            };
+            let h = crate::branch::filter::hash(key);
+            if let Some(r) = self.records.as_mut() {
+                r.invalidate(key, h);
+            }
+            self.mem.insert_hashed(key, h, op, bytes)?;
+            self.ops = self.ops.wrapping_add(1);
+            if self.order_paced || !self.mem.mirrored() {
+                let room = self.mem.room();
+                let moved = self.mem.order_put(1, self.order_bound, room);
+                let f = &mut self.flush_stats;
+                f.order_moves = f
+                    .order_moves
+                    .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
+            }
+        }
+        let ns = ns_since(t);
+        self.flush_stats.insert_ns = self.flush_stats.insert_ns.saturating_add(ns);
+        Ok(())
+    }
+
+    /// Drops `key`'s cached record: a write makes it stale.
+    fn forget_record(&mut self, key: &[u8]) {
+        if let Some(r) = self.records.as_mut() {
+            r.invalidate(key, crate::branch::filter::hash(key));
+        }
+    }
+
+    /// Gives back a preparation not committed: a packed branch's extents released.
+    pub fn abort_batch(&mut self, prepared: PreparedBatch) -> Result<(), Error> {
+        match prepared.0 {
+            Prepared::Empty | Prepared::Memtable => Ok(()),
+            Prepared::Branch(branch) => branch.release_extents(&mut self.store),
+        }
+    }
+
     /// The value `key` holds, into `value`; false when it holds none.
     pub fn get(&mut self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
         self.count_get();
@@ -3381,11 +3716,7 @@ impl<F: BlockFile> ShardDb<F> {
         // Where the shard may wait it grows here, so no growth is out on a worker while its own
         // allocations need one ([`Store::grows_in_place`]); a runtime's shard hands it to one.
         if self.store.grows_in_place() {
-            self.store.grow_segment(p.start, p.extents, !p.added)?;
-            self.store.growth_added();
-            self.note_lead();
-            self.store.admit(p.start, p.extents)?;
-            return Ok(true);
+            return self.grow_in_place_booked(p);
         }
         let Some(pool) = self.trunk.pool_mut() else {
             self.store.growth_abandoned();
@@ -3412,11 +3743,7 @@ impl<F: BlockFile> ShardDb<F> {
                 pool.want_message();
                 if self.store.grows_in_place() {
                     // Every worker is occupied and the shard may wait: grown here.
-                    self.store.grow_segment(p.start, p.extents, !p.added)?;
-                    self.store.growth_added();
-                    self.note_lead();
-                    self.store.admit(p.start, p.extents)?;
-                    return Ok(true);
+                    return self.grow_in_place_booked(p);
                 }
                 // The next look books it again.
                 self.store.growth_abandoned();
@@ -3427,6 +3754,22 @@ impl<F: BlockFile> ShardDb<F> {
                 Err(error)
             }
         }
+    }
+
+    fn grow_in_place_booked(&mut self, p: crate::store::Pending) -> Result<bool, Error> {
+        let grown = self
+            .store
+            .grow_segment(p.start, p.extents, !p.added)
+            .and_then(|()| {
+                self.store.growth_added();
+                self.note_lead();
+                self.store.admit(p.start, p.extents)
+            });
+        if let Err(error) = grown {
+            self.store.growth_abandoned();
+            return Err(error);
+        }
+        Ok(true)
     }
 
     /// Room found short at a runtime task's idle step: a packing's hand-off, a ready job's grant
@@ -3514,7 +3857,13 @@ impl<F: BlockFile> ShardDb<F> {
             let room = room.saturating_sub(bytes);
             let w = share(left, bytes, room, &mut self.pack_carry);
             self.flush_stats.pack_share_most = self.flush_stats.pack_share_most.max(w);
-            self.pack_some(w, false)?;
+            // Refused for want of extents, a put that may wait pays the trunk's maintenance
+            // first and packs again ([`Self::making_room`]), as a flush does: a compaction paused
+            // holding extents is finished or given up, never kept while every put is refused
+            // (A-946). A range's paced turn spends no budget on the trunk here: its own step
+            // does.
+            let budget = if paced { 0 } else { u64::MAX };
+            self.making_room(budget, |db| db.pack_some(w, false))?;
         } else if !self.frozen.is_empty() {
             self.take_packs(false)?;
         }
@@ -3601,55 +3950,19 @@ impl<F: BlockFile> ShardDb<F> {
             // is back, waited for when `wait`.
             return self.take_packs(wait);
         }
-        let Some(p) = &mut self.packing else {
-            return Ok(());
-        };
         let t = self.timed.then(std::time::Instant::now);
-        let mut w = w;
-        // The memtable's order first: its sort and merges, a slice of the budget.
-        if p.mem.debt() > 0 {
-            let paid = p.mem.pay(usize::try_from(w).unwrap_or(usize::MAX));
-            w = w.saturating_sub(u64::try_from(paid).unwrap_or(u64::MAX));
-        }
-        if p.mem.debt() == 0 && p.walk.is_none() {
-            p.walk = Some(p.mem.walk_start());
-        }
+        let w = self.pay_packing_order(w);
         if w == 0 {
             return Ok(());
         }
-        let Packing {
-            mem,
-            walk,
-            builder,
-            packed,
-            ..
-        } = p;
-        let Some(builder) = builder.as_mut() else {
-            return Ok(());
+        self.packing_builder_made()?;
+        let whole = match self.pack_entries(w) {
+            Ok(whole) => whole,
+            Err(error) => {
+                self.abort_packing()?;
+                return Err(error);
+            }
         };
-        let store = &mut self.store;
-        let entries = u64::try_from(mem.len().saturating_sub(*packed)).unwrap_or(u64::MAX);
-        let walked = if walk.is_some() { w.min(entries) } else { 0 };
-        if walked > 0
-            && let Some(walk) = walk.as_mut()
-        {
-            let limit = usize::try_from(walked).unwrap_or(usize::MAX);
-            let visited = mem.walk_some_hashed(walk, limit, |k, op, v, h| {
-                builder.add_hashed(store, k, op, v, h)
-            })?;
-            *packed = packed.saturating_add(visited);
-        }
-        let mut whole = false;
-        let over = if walk.is_some() {
-            w.saturating_sub(walked)
-        } else {
-            0
-        };
-        if *packed >= mem.len() && over > 0 {
-            builder.seal(store)?;
-            let pages = over.checked_div(builder.page_keys()).unwrap_or(1).max(1);
-            whole = builder.write_filter(store, pages)?;
-        }
         self.note_pack(ns_since(t));
         if whole {
             self.finish_packing()?;
@@ -3657,8 +3970,103 @@ impl<F: BlockFile> ShardDb<F> {
         Ok(())
     }
 
+    /// Pays up to `w` keys' worth of the packing memtable's order work (its sort and merges),
+    /// opening its walk once none is owed: the worth left for its entries.
+    fn pay_packing_order(&mut self, w: u64) -> u64 {
+        let Some(p) = self.packing.as_mut() else {
+            return 0;
+        };
+        let mut w = w;
+        if p.mem.debt() > 0 {
+            let paid = p.mem.pay(usize::try_from(w).unwrap_or(usize::MAX));
+            w = w.saturating_sub(u64::try_from(paid).unwrap_or(u64::MAX));
+        }
+        if p.mem.debt() == 0 && p.walk.is_none() {
+            p.walk = Some(p.mem.walk_start());
+        }
+        w
+    }
+
+    /// `w` keys' worth of the packing memtable's entries walked into its builder, then its
+    /// filter's pages at their worth in keys once every entry is in: whether its branch is whole.
+    fn pack_entries(&mut self, w: u64) -> Result<bool, Error> {
+        let Some(Packing {
+            mem,
+            walk: Some(walk),
+            builder: Some(builder),
+            packed,
+            ..
+        }) = self.packing.as_mut()
+        else {
+            return Ok(false);
+        };
+        let store = &mut self.store;
+        let entries = u64::try_from(mem.len().saturating_sub(*packed)).unwrap_or(u64::MAX);
+        let walked = w.min(entries);
+        if walked > 0 {
+            let limit = usize::try_from(walked).unwrap_or(usize::MAX);
+            let visited = mem.walk_some_hashed(walk, limit, |k, op, v, h| {
+                builder.add_hashed(store, k, op, v, h)
+            })?;
+            *packed = packed.saturating_add(visited);
+        }
+        let over = w.saturating_sub(walked);
+        if *packed < mem.len() || over == 0 {
+            return Ok(false);
+        }
+        builder.seal(store)?;
+        let pages = over.checked_div(builder.page_keys()).unwrap_or(1).max(1);
+        builder.write_filter(store, pages)
+    }
+
+    /// The packing memtable's builder, made once the shard packs it: when its worker's copy is
+    /// given up (the memtable closed, its order then the shard's to pay, and a file kept as
+    /// segments grown first for its bytes, waited for as the shard's own allocations may), or
+    /// again after a refusal gave the last one back ([`Self::abort_packing`]). The growth is asked
+    /// whenever a builder is to be made, so a growth refused is asked again by the next call
+    /// (A-946 R22).
+    fn packing_builder_made(&mut self) -> Result<(), Error> {
+        let Some(p) = self.packing.as_mut() else {
+            return Ok(());
+        };
+        if let Some(pack) = p.sort.take() {
+            p.mem.close();
+            self.keep_sort_pack(pack);
+        }
+        let Some(p) = self.packing.as_ref().filter(|p| p.builder.is_none()) else {
+            return Ok(());
+        };
+        // The memtable's bytes in extents, and one for the last partial one.
+        let run = self.store.run_bytes().max(1);
+        let extents = crate::util::div_ceil_usize(p.mem.bytes(), run)
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.grow_for(u64::try_from(extents).unwrap_or(u64::MAX))?;
+        let Some(p) = self.packing.as_mut() else {
+            return Ok(());
+        };
+        p.builder = Some(packing_builder(&mut self.store, &p.mem)?);
+        Ok(())
+    }
+
+    /// Gives the packing memtable's branch up after a refusal mid-pack: its builder's extents
+    /// released and its walk to begin again, the memtable kept as the packing one, read as
+    /// before, for the next share or finish to pack from its first entry with a new builder.
+    fn abort_packing(&mut self) -> Result<(), Error> {
+        let Some(p) = self.packing.as_mut() else {
+            return Ok(());
+        };
+        p.walk = None;
+        p.packed = 0;
+        match p.builder.take() {
+            Some(builder) => builder.abort(&mut self.store),
+            None => Ok(()),
+        }
+    }
+
     /// The packing memtable waiting for a worker goes to one free now, frozen and read until its
-    /// branch is back: whether one took it.
+    /// branch is back: whether one took it. Refused, it stays the packing memtable, closed for
+    /// the shard to pack, as one no worker took.
     fn hand_off_sorted(&mut self) -> Result<bool, Error> {
         let Some(mut p) = self.packing.take() else {
             return Ok(false);
@@ -3667,13 +4075,19 @@ impl<F: BlockFile> ShardDb<F> {
             self.packing = Some(p);
             return Ok(false);
         };
-        match self.sort_off(p.mem, pack, p.since)? {
-            None => Ok(true),
-            Some((mem, pack)) => {
+        match self.sort_off(p.mem, pack, p.since) {
+            Ok(None) => Ok(true),
+            Ok(Some((mem, pack))) => {
                 p.mem = mem;
                 p.sort = Some(pack);
                 self.packing = Some(p);
                 Ok(false)
+            }
+            Err((error, mut mem)) => {
+                mem.close();
+                p.mem = mem;
+                self.packing = Some(p);
+                Err(error)
             }
         }
     }
@@ -3686,41 +4100,82 @@ impl<F: BlockFile> ShardDb<F> {
     /// Takes the packing workers' branches that are back, waiting for one when `wait` and a
     /// memtable is frozen: each goes to its memtable, and those whose older memtables' are all
     /// in go to the trunk as pending, oldest first ([`Self::retire`]).
+    ///
+    /// One that may wait first takes the results already back, then packs the oldest frozen
+    /// memtable here when its job was refused ([`Self::pack_refused_front`]), and waits only
+    /// while a job is out: a refused job's memtable has none to wait for, so a wait on it never
+    /// ended.
     fn take_packs(&mut self, wait: bool) -> Result<(), Error> {
-        let mut wait = wait
-            && self
-                .frozen
-                .iter()
-                .any(|f| f.back.is_none() && f.error.is_none());
+        let taken = (|| {
+            if wait {
+                self.take_backs(false)?;
+                self.pack_refused_front(true)?;
+            }
+            self.take_backs(wait)
+        })();
+        if wait && taken.is_err() {
+            self.abandon_frozen();
+        }
+        taken
+    }
+
+    /// The loop of [`Self::take_packs`]: the results back are given to their memtables and the
+    /// ready ones retired, waiting for one when `wait` and a job is out.
+    fn take_backs(&mut self, wait: bool) -> Result<(), Error> {
+        let mut wait = wait;
         loop {
             // Results already in are retired whether or not another comes.
             self.retire_ready()?;
+            let out = self.frozen.iter().any(Frozen::out);
             let Some(pool) = self.trunk.pool_mut() else {
                 return Ok(());
             };
-            let Some(back) = pool.take(&mut self.store, Owner::Pack, wait)? else {
-                if pool.out_for(Owner::Pack)
-                    && self
-                        .frozen
-                        .iter()
-                        .any(|f| f.back.is_none() && f.error.is_none())
-                {
+            let Some(back) = pool.take(&mut self.store, Owner::Pack, wait && out)? else {
+                if pool.out_for(Owner::Pack) && out {
                     pool.want_message();
                 }
                 return Ok(());
             };
             wait = false;
-            let Some(f) = self.frozen.iter_mut().find(|f| f.ticket == back.ticket) else {
-                return Err(Error::InvalidArgument {
-                    what: "a packed branch for no frozen memtable",
-                });
-            };
-            f.back = Some(back);
+            self.give_back(back)?;
         }
     }
 
-    /// Retires the frozen memtables at the front that are ready, oldest first.
+    /// A packing worker's result, given to the frozen memtable whose job it is.
+    fn give_back(&mut self, back: Back) -> Result<(), Error> {
+        let Some(f) = self
+            .frozen
+            .iter_mut()
+            .find(|f| f.ticket == Some(back.ticket))
+        else {
+            return Err(Error::InvalidArgument {
+                what: "a packed branch for no frozen memtable",
+            });
+        };
+        f.back = Some(back);
+        Ok(())
+    }
+
+    /// Retires the frozen memtables at the front that are ready, oldest first, once every job
+    /// back failed, wherever it is in the queue, is failed in its place
+    /// ([`Self::fail_failed_frozen`]) and every job refused for want of extents is put back for
+    /// the shard to pack ([`Self::requeue_where`]): its extents are free for the oldest's packing
+    /// at once. A failure found is the answer even while an older memtable waits to be packed.
     fn retire_ready(&mut self) -> Result<(), Error> {
+        let failed = self.fail_failed_frozen();
+        self.requeue_where(refused_for_extents)?;
+        let retired = self.retire_front();
+        if failed.is_err() || retired.is_err() {
+            // Nothing retires past a failure: each job behind it, back with nothing lost, gives
+            // its extents back now, its memtable read as before.
+            self.requeue_where(packs_again)?;
+        }
+        retired.and(failed)
+    }
+
+    /// Retires the ready frozen memtables at the front, oldest first, up to the first not ready
+    /// or failed ([`Self::retire`]).
+    fn retire_front(&mut self) -> Result<(), Error> {
         while self.frozen.front().is_some_and(Frozen::ready) {
             if let Some(f) = self.frozen.pop_front() {
                 self.retire(f)?;
@@ -3729,12 +4184,109 @@ impl<F: BlockFile> ShardDb<F> {
         Ok(())
     }
 
+    /// Fails in its place every frozen memtable whose packing job came back lost on the device
+    /// or refused for other than want of extents ([`packs_again`]), wherever it is in the queue
+    /// ([`Self::fail_frozen`]). An older memtable put back for the shard to pack retires nothing
+    /// past it, so it would otherwise hide the younger failure, the extents that job held and
+    /// the latch that refuses later writes (A-946 R26 b2). The first failure found, if any.
+    fn fail_failed_frozen(&mut self) -> Result<(), Error> {
+        let mut frozen = std::mem::take(&mut self.frozen);
+        let mut first = None;
+        for f in &mut frozen {
+            if let Some(error) = f.error.as_ref() {
+                first.get_or_insert_with(|| error.clone());
+                continue;
+            }
+            let failed = f
+                .back
+                .as_ref()
+                .filter(|back| !packs_again(back))
+                .and_then(back_failure);
+            if let Some(error) = failed {
+                first.get_or_insert_with(|| error.clone());
+                self.fail_frozen(f, error);
+            }
+        }
+        self.frozen = frozen;
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Waits for every remaining in-flight packing job and gives back every frozen memtable's
+    /// extents after a blocking drain or pack failed: each failed job is failed in place and
+    /// each job back with nothing lost is put back readable with its grant and top-ups released
+    /// (A-946 R26 b2).
+    fn abandon_frozen(&mut self) {
+        while self.frozen.iter().any(Frozen::out) {
+            let Some(pool) = self.trunk.pool_mut() else {
+                break;
+            };
+            match pool.take(&mut self.store, Owner::Pack, true) {
+                Ok(Some(back)) => {
+                    if let Err(error) = self.give_back(back) {
+                        self.terminal_error.get_or_insert(error);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    self.terminal_error.get_or_insert(error);
+                    break;
+                }
+            }
+        }
+        if let Err(error) = self.fail_failed_frozen() {
+            self.terminal_error.get_or_insert(error);
+        }
+        if let Err(error) = self.requeue_where(packs_again) {
+            self.terminal_error.get_or_insert(error);
+        }
+    }
+
+    /// Fails a frozen memtable in its place on `error`, its packing worker's failure: the cache
+    /// room its packing kept and its sorted buffers given back, its grant and the extents topped
+    /// up to it released, and the failure latched on it and on the shard, the first failure
+    /// first. A release refused is latched after it, its extent left named where it was and not
+    /// released again. The memtable stays readable and retires nothing ([`Self::retire`]).
+    fn fail_frozen(&mut self, f: &mut Frozen, error: Error) {
+        if let Some(back) = f.back.as_mut() {
+            if let Some(kept) = back.kept.take() {
+                self.store.unlend_pages(*kept);
+            }
+            if let Some(pack) = back.sorted.take() {
+                f.sorting = 0;
+                self.keep_sort_pack(pack);
+            }
+        }
+        let terminal = &mut self.terminal_error;
+        terminal.get_or_insert_with(|| error.clone());
+        let store = &mut self.store;
+        let mut release = |extent: &u64| match store.release(*extent) {
+            Ok(()) => false,
+            Err(cleanup) => {
+                terminal.get_or_insert(cleanup);
+                true
+            }
+        };
+        f.grant.retain(&mut release);
+        if let Some(back) = f.back.as_mut() {
+            back.topped.retain(&mut release);
+        }
+        f.error.get_or_insert(error);
+    }
+
     /// A frozen memtable's branch goes to the trunk as pending, the memtable is kept cleared for
     /// a later fill, and the packing's latency is measured ([`Self::frozen_most`]).
     ///
     /// A worker failure is reported after its physical drain; the memtable remains readable.
     /// No shard-owned Builder repeats the failed job, and nothing younger retires past it.
+    /// A job refused for want of extents is no failure, and never retires: [`Self::retire_ready`]
+    /// put it back for the shard to pack first.
     fn retire(&mut self, mut f: Frozen) -> Result<(), Error> {
+        if f.error.is_none()
+            && let Some(error) = f.back.as_ref().and_then(back_failure)
+        {
+            self.fail_frozen(&mut f, error);
+        }
         let mut keys = None;
         let mut cuts = Vec::new();
         // The cache's room the packing kept its pages in: the trunk's to adopt with its branches,
@@ -3752,33 +4304,6 @@ impl<F: BlockFile> ShardDb<F> {
                 keys = Some(std::mem::take(&mut pack.keys));
                 cuts = std::mem::take(&mut pack.cuts);
                 self.keep_sort_pack(pack);
-            }
-            let failed = back
-                .physical_error
-                .as_ref()
-                .or_else(|| back.result.as_ref().err())
-                .cloned();
-            if let Some(error) = failed {
-                // The first worker/physical error precedes cleanup errors. Failed releases
-                // remain named in their original vectors, but are not attempted again.
-                let terminal = &mut self.terminal_error;
-                terminal.get_or_insert_with(|| error.clone());
-                let store = &mut self.store;
-                f.grant.retain(|extent| match store.release(*extent) {
-                    Ok(()) => false,
-                    Err(cleanup) => {
-                        terminal.get_or_insert(cleanup);
-                        true
-                    }
-                });
-                back.topped.retain(|extent| match store.release(*extent) {
-                    Ok(()) => false,
-                    Err(cleanup) => {
-                        terminal.get_or_insert(cleanup);
-                        true
-                    }
-                });
-                return Err(error);
             }
             let out = back.result.as_mut().map_err(|error| error.clone())?;
             let mut cleanup_error = None;
@@ -3859,6 +4384,166 @@ impl<F: BlockFile> ShardDb<F> {
         self.flush_stats.retire_ns = self.flush_stats.retire_ns.saturating_add(ns);
         self.flush_stats.flushes = self.flush_stats.flushes.saturating_add(1);
         Ok(())
+    }
+
+    /// Puts back, for the shard to pack, every frozen memtable whose job is back with a result
+    /// `back_is` accepts and no failure of its own ([`Self::requeue`]): how many.
+    fn requeue_where(&mut self, back_is: fn(&Back) -> bool) -> Result<usize, Error> {
+        let mut frozen = std::mem::take(&mut self.frozen);
+        let mut requeued = 0usize;
+        let mut released = Ok(());
+        for f in &mut frozen {
+            if f.error.is_none() && f.back.as_ref().is_some_and(back_is) {
+                released = self.requeue(f);
+                if released.is_err() {
+                    break;
+                }
+                requeued = requeued.saturating_add(1);
+            }
+        }
+        self.frozen = frozen;
+        released.map(|()| requeued)
+    }
+
+    /// A frozen memtable whose packing worker's job is back with nothing lost on the device,
+    /// refused for want of extents or packed, put back in its place for the shard to pack
+    /// ([`Self::pack_refused_front`]): its grant and the extents topped up to it released, a
+    /// packed branch's among them, its packing's buffers kept among the spares, and it closed,
+    /// read as before, with no job out. No failure is latched: later writes, a one-key delete
+    /// among them, are admitted while the trunk can free extents (A-946). A release refused is
+    /// the shard's failure, latched as a worker's is, the memtable keeping its result.
+    fn requeue(&mut self, f: &mut Frozen) -> Result<(), Error> {
+        let Some(mut back) = f.back.take() else {
+            return Err(Error::InvalidArgument {
+                what: "a refused packing with no worker result",
+            });
+        };
+        if let Some(kept) = back.kept.take() {
+            self.store.unlend_pages(*kept);
+        }
+        if let Some(pack) = back.sorted.take() {
+            self.keep_sort_pack(pack);
+        }
+        if let Ok(out) = &back.result {
+            self.store.extend_end(out.end);
+        }
+        let mut cleanup = None;
+        let store = &mut self.store;
+        let mut release = |extent: &u64| match store.release(*extent) {
+            Ok(()) => false,
+            Err(error) => {
+                cleanup.get_or_insert(error);
+                true
+            }
+        };
+        f.grant.retain(&mut release);
+        back.topped.retain(&mut release);
+        if let Some(error) = cleanup {
+            self.terminal_error.get_or_insert_with(|| error.clone());
+            f.error = Some(error.clone());
+            f.back = Some(back);
+            return Err(error);
+        }
+        f.ticket = None;
+        f.sorting = 0;
+        f.mem.close();
+        Ok(())
+    }
+
+    /// Packs the oldest frozen memtable here when its job was refused ([`Self::requeue`]). Refused
+    /// for want of extents while younger memtables hold some, each younger job is taken back,
+    /// waited for when `wait`, and put back for the shard to pack after it, a packed branch given
+    /// up, and the packing memtable's builder given back; the oldest is then packed again with
+    /// what they held ([`Self::requeue_younger`]), so no younger memtable keeps extents the oldest
+    /// needs while it waits (A-946).
+    fn pack_refused_front(&mut self, wait: bool) -> Result<(), Error> {
+        match self.pack_front_here() {
+            Err(error) if error.wants_extents() && self.requeue_younger(wait)? => {
+                self.pack_front_here()
+            }
+            packed => packed,
+        }
+    }
+
+    /// The younger memtables' hold on extents given up for the oldest's packing
+    /// ([`Self::pack_refused_front`]): the packing memtable's builder given back, every frozen
+    /// job out taken back when `wait`, and each back put back for the shard to pack. Whether
+    /// anything was given up. A job back failed is failed in its place
+    /// ([`Self::fail_failed_frozen`]) and answered once every other is put back, so the oldest's
+    /// refusal hides no younger failure and no job back keeps its extents past it.
+    fn requeue_younger(&mut self, wait: bool) -> Result<bool, Error> {
+        let built = self.packing.as_ref().is_some_and(|p| p.builder.is_some());
+        self.abort_packing()?;
+        while wait && self.frozen.iter().any(Frozen::out) {
+            let Some(pool) = self.trunk.pool_mut() else {
+                break;
+            };
+            let Some(back) = pool.take(&mut self.store, Owner::Pack, true)? else {
+                break;
+            };
+            self.give_back(back)?;
+        }
+        let failed = self.fail_failed_frozen();
+        let requeued = self.requeue_where(packs_again)?;
+        failed.map(|()| built || requeued > 0)
+    }
+
+    /// Packs the oldest frozen memtable here when no job is out for it: built as the packing
+    /// memtable is, in its slot ([`Self::packing_builder_made`], [`Self::packed_branch`]), its
+    /// branch added to the trunk before any younger memtable's, and the memtable kept for gets.
+    /// Refused, every extent its branch took is given back and it stays the oldest frozen
+    /// memtable, read as before. The packing memtable, younger, is back in its slot either way.
+    fn pack_front_here(&mut self) -> Result<(), Error> {
+        if !self
+            .frozen
+            .front()
+            .is_some_and(|f| f.ticket.is_none() && !f.ready())
+        {
+            return Ok(());
+        }
+        let Some(Frozen { mem, since, .. }) = self.frozen.pop_front() else {
+            return Ok(());
+        };
+        let younger = self.packing.replace(Packing {
+            mem,
+            sort: None,
+            walk: None,
+            builder: None,
+            packed: 0,
+            since,
+        });
+        let built = self.packing_builder_made().and_then(|()| {
+            if let Some(p) = self.packing.as_mut() {
+                p.mem.pay(usize::MAX);
+                p.walk.get_or_insert_with(|| p.mem.walk_start());
+            }
+            self.packed_branch()
+        });
+        let Some(Packing { mem, .. }) = std::mem::replace(&mut self.packing, younger) else {
+            return Err(Error::InvalidArgument {
+                what: "a refused packing lost from its slot",
+            });
+        };
+        match built {
+            Ok(branch) => {
+                self.trunk.add(branch);
+                self.keep(mem, None)?;
+                self.flush_stats.flushes = self.flush_stats.flushes.saturating_add(1);
+                Ok(())
+            }
+            Err(error) => {
+                self.frozen.push_front(Frozen {
+                    mem,
+                    ticket: None,
+                    grant: Vec::new(),
+                    back: None,
+                    since,
+                    error: None,
+                    sorting: 0,
+                });
+                Err(error)
+            }
+        }
     }
 
     /// A packed memtable, its branch in the trunk, with its key list when a worker packed it:
@@ -4289,16 +4974,23 @@ impl<F: BlockFile> ShardDb<F> {
     }
 
     /// Takes every frozen memtable's branch, waiting for each: the front retires once ready, and
-    /// one not ready has its worker's result coming, which the wait takes.
+    /// one not ready has its worker's result coming, which the wait takes. On any failure, every
+    /// other job still out is waited for and its extents released before the failure returns.
     fn drain_frozen(&mut self) -> Result<(), Error> {
-        loop {
-            self.retire_ready()?;
-            if self.frozen.is_empty() {
-                return Ok(());
+        let drained = (|| {
+            loop {
+                self.retire_ready()?;
+                if self.frozen.is_empty() {
+                    return Ok(());
+                }
+                // The frozen memtables pack in parallel on their workers: a wait is the slowest's.
+                self.take_packs(true)?;
             }
-            // The frozen memtables pack in parallel on their workers: a wait is the slowest's.
-            self.take_packs(true)?;
+        })();
+        if drained.is_err() {
+            self.abandon_frozen();
         }
+        drained
     }
 
     /// Charges a scan's `run_seeks` seeks of the runs, each `many` comparisons where one run would
@@ -4523,6 +5215,7 @@ impl<F: BlockFile> ShardDb<F> {
     }
 
     fn idle_step_with(&mut self, keys: u64, paced: bool) -> Result<u64, Error> {
+        self.check_writable("step shard maintenance")?;
         let done = self.idle_step_inner(keys, paced)?;
         self.look_when_idle();
         // Idle work may have kept a compaction's pages or a page read: the kept memtables give
@@ -4539,19 +5232,36 @@ impl<F: BlockFile> ShardDb<F> {
             return Ok(1);
         }
         let left = self.pack_left();
-        if left > 0 || self.packing.is_some() {
+        let trunk_owed = self.trunk.debt() > 0 || !self.trunk.is_idle();
+        let packed = if left > 0 || self.packing.is_some() {
             // At least one: a memtable packed whole with no filter page left still has its
             // branch to finish.
             let w = keys.min(left).max(1);
-            self.pack_some(w, !paced)?;
-            return Ok(w);
+            Some(self.pack_some(w, !paced).map(|()| w))
+        } else if !self.frozen.is_empty() {
+            // Only workers' branches owed: the oldest packed here if its job was refused, and an
+            // idle shard that may wait waits for the oldest out ([`Self::take_packs`]). A paced
+            // turn may not wait, and packs the oldest itself.
+            let refused = if paced {
+                self.take_backs(false)
+                    .and_then(|()| self.pack_refused_front(false))
+            } else {
+                Ok(())
+            };
+            Some(refused.and_then(|()| self.take_packs(!paced)).map(|()| 1))
+        } else {
+            None
+        };
+        match packed {
+            // Refused for want of extents with the trunk's maintenance owed: the trunk's step
+            // below finishes or gives up what holds them, and a later step packs again, so a
+            // paused compaction never keeps its extents while every idle step is refused
+            // (A-946).
+            Some(Err(error)) if trunk_owed && error.wants_extents() => {}
+            Some(done) => return done,
+            None => {}
         }
-        if !self.frozen.is_empty() {
-            // Only workers' branches owed: an idle shard that may wait waits for the oldest.
-            self.take_packs(!paced)?;
-            return Ok(1);
-        }
-        if self.trunk.debt() > 0 || !self.trunk.is_idle() {
+        if trunk_owed {
             let t = self.timed.then(std::time::Instant::now);
             let used = if paced {
                 self.trunk.step_paced(&mut self.store, keys)?
@@ -4646,80 +5356,84 @@ impl<F: BlockFile> ShardDb<F> {
     }
 
     /// Packs the rest of the packing memtable and takes every frozen one's branch, all going to
-    /// the trunk as pending in age order, and keeps a memtable, cleared, for the next fill.
+    /// the trunk as pending in age order, and keeps a memtable, cleared, for the next fill. A
+    /// refusal mid-pack keeps the packing memtable, every row in it still read, and gives back
+    /// every extent its branch took ([`Self::abort_packing`]), so a later finish packs it again.
     fn finish_packing(&mut self) -> Result<(), Error> {
         // One waiting for a worker goes to one free now; with none free, the shard packs it.
-        if self.packing.as_ref().is_some_and(|p| p.sort.is_some()) && self.hand_off_sorted()? {
+        if self.packing.as_ref().is_some_and(|p| p.sort.is_some()) && self.handed_off_to_finish()? {
             return self.drain_frozen();
         }
-        let Some(p) = self.packing.as_mut() else {
+        if self.packing.is_none() {
             return self.drain_frozen();
-        };
+        }
         let t = self.timed.then(std::time::Instant::now);
-        if let Some(pack) = p.sort.take() {
-            p.mem.close();
-            let entries = u64::try_from(p.mem.len()).unwrap_or(u64::MAX);
-            // The memtable's bytes in extents, and one for the last partial one: a file kept as
-            // segments grows first, waited for, as the shard's own allocations may.
-            let run = self.store.run_bytes().max(1);
-            let extents = crate::util::div_ceil_usize(p.mem.bytes(), run)
-                .unwrap_or(0)
-                .saturating_add(1);
-            self.keep_sort_pack(pack);
-            self.grow_for(u64::try_from(extents).unwrap_or(u64::MAX))?;
-            let mut builder = Builder::new(&mut self.store, Keys::Exactly(entries))?;
-            if let Some(p) = self.packing.as_mut() {
-                // Every key of the memtable shares what it kept of its first key's.
-                builder.set_shared(p.mem.skip())?;
-                p.builder = Some(builder);
+        // Built here: after every older memtable's branch, pending in age order. Its builder is
+        // made once they are in, since their packing may give a builder back for the extents it
+        // holds ([`Self::pack_refused_front`]); a refused drain gives back one made earlier.
+        if let Err(error) = self.drain_frozen() {
+            self.abort_packing()?;
+            return Err(error);
+        }
+        self.packing_builder_made()?;
+        if let Some(p) = self.packing.as_mut() {
+            // The order work left, whole, then the walk from where packing left it.
+            p.mem.pay(usize::MAX);
+            if p.walk.is_none() {
+                p.walk = Some(p.mem.walk_start());
             }
         }
-        let Some(p) = self.packing.as_mut() else {
-            return self.drain_frozen();
-        };
-        // The order work left, whole, then the walk from where packing left it.
-        p.mem.pay(usize::MAX);
-        if p.walk.is_none() {
-            p.walk = Some(p.mem.walk_start());
-        }
-        // Built here: after every older memtable's branch, pending in age order.
-        self.drain_frozen()?;
-        let (mem, walk, mut builder) = match self.packing.take() {
-            Some(Packing {
-                mem,
-                walk,
-                builder: Some(builder),
-                ..
-            }) => (mem, walk, builder),
-            Some(other) => {
-                // No builder: kept, never dropped with its entries.
-                self.packing = Some(other);
-                return Err(Error::InvalidArgument {
-                    what: "a packing finished with no builder",
-                });
-            }
-            None => return Ok(()),
-        };
-        let mut walk = match walk {
-            Some(w) => w,
-            None => mem.walk_start(),
-        };
-        let store = &mut self.store;
-        mem.walk_some_hashed(&mut walk, usize::MAX, |k, op, v, h| {
-            builder.add_hashed(store, k, op, v, h)
-        })?;
-        let branch = builder.finish(&mut self.store)?;
+        let branch = self.packed_branch()?;
         let ns = ns_since(t);
         self.note_pack(ns);
         self.flush_stats.pack_finish_ns = self.flush_stats.pack_finish_ns.saturating_add(ns);
         self.trunk.add(branch);
         let t = self.timed.then(std::time::Instant::now);
-        self.keep(mem, None)?;
+        if let Some(p) = self.packing.take() {
+            self.keep(p.mem, None)?;
+        }
         let ns = ns_since(t);
         self.flush_stats.retire_ns = self.flush_stats.retire_ns.saturating_add(ns);
         self.pack_carry = 0;
         self.flush_stats.flushes = self.flush_stats.flushes.saturating_add(1);
         Ok(())
+    }
+
+    /// The packing memtable's branch: the rest of its walk added, then its tree sealed and its
+    /// filter written whole ([`Builder::finish`]). Refused, its builder is given back and its
+    /// walk begins again ([`Self::abort_packing`]), the memtable still the packing one.
+    fn packed_branch(&mut self) -> Result<Branch, Error> {
+        let Some(Packing {
+            mem,
+            walk: Some(walk),
+            builder: Some(builder),
+            ..
+        }) = self.packing.as_mut()
+        else {
+            return Err(Error::InvalidArgument {
+                what: "a packing finished with no builder",
+            });
+        };
+        let store = &mut self.store;
+        let walked = mem.walk_some_hashed(walk, usize::MAX, |k, op, v, h| {
+            builder.add_hashed(store, k, op, v, h)
+        });
+        // Walked whole, the builder leaves the packing for its branch: `finish` gives back what
+        // it took if refused. A refused walk leaves it for `abort_packing` to give back.
+        let branch = walked
+            .and_then(|_| {
+                self.packing
+                    .as_mut()
+                    .and_then(|p| p.builder.take())
+                    .ok_or(Error::InvalidArgument {
+                        what: "a packing finished with no builder",
+                    })
+            })
+            .and_then(|builder| builder.finish(&mut self.store));
+        if branch.is_err() {
+            self.abort_packing()?;
+        }
+        branch
     }
 
     /// The memtable the next fill takes: the spare one, else a new one, given a mirror when
@@ -4795,11 +5509,9 @@ impl<F: BlockFile> ShardDb<F> {
     /// read until its branch is back; with none free now, it waits as the packing memtable for
     /// the first free ([`Self::hand_off_sorted`]). Without workers, or with the copy's memory
     /// refused, the shard packs it, its order a debt paid a slice at a time. Scans since the last rotation have the next memtable ordered as it fills.
-    fn pack_full(&mut self, mut full: HashMem) -> Result<(), Error> {
-        // Rent paid on one memtable's runs buys no merge of the next's.
-        self.tidy_rent_ns = 0;
-        self.order_paced = self.scans != self.scans_at_rotation;
-        self.scans_at_rotation = self.scans;
+    /// Refused before it is frozen or packing, `full` comes back with the refusal, every row in
+    /// it, open to puts ([`Self::rotate_full`]).
+    fn pack_full(&mut self, mut full: HashMem) -> Result<(), (Error, HashMem)> {
         let since = std::time::Instant::now();
         let arena = match full.take_mirror() {
             Some(arena) => Some(arena),
@@ -4835,47 +5547,117 @@ impl<F: BlockFile> ShardDb<F> {
             }
             return Ok(());
         }
+        // The builder before the memtable closes: refused, it is still the active one.
+        let builder = match packing_builder(&mut self.store, &full) {
+            Ok(builder) => builder,
+            Err(error) => return Err((error, full)),
+        };
         full.close();
-        self.packing = Some(self.packing_of(full)?);
+        self.packing = Some(Packing {
+            mem: full,
+            sort: None,
+            walk: None,
+            builder: Some(builder),
+            packed: 0,
+            since,
+        });
         Ok(())
+    }
+
+    /// The full active memtable goes to its packing ([`Self::pack_full`]) and a cleared one takes
+    /// the puts. Refused, the full one stays the active memtable, every row in it still read and
+    /// open to puts, and the cleared one goes back as the spare; the pacing the rotation resets
+    /// is reset only once it happened (A-946 R22).
+    fn rotate_full(&mut self) -> Result<(), Error> {
+        let fresh = self.fresh_mem()?;
+        let full = std::mem::replace(&mut self.mem, fresh);
+        let Err((error, full)) = self.pack_full(full) else {
+            // Rent paid on one memtable's runs buys no merge of the next's, and scans since the
+            // last rotation have the next memtable ordered as it fills.
+            self.tidy_rent_ns = 0;
+            self.order_paced = self.scans != self.scans_at_rotation;
+            self.scans_at_rotation = self.scans;
+            return Ok(());
+        };
+        let fresh = std::mem::replace(&mut self.mem, full);
+        if self.spare.is_none() {
+            self.spare = Some(fresh);
+        }
+        Err(error)
     }
 
     /// Hands `full` and its arena's copy in `pack` to a worker that sorts and packs it, the
     /// memtable frozen at once, read until its branch is back: None. Both back when no worker
-    /// takes it now, or the file must grow first.
+    /// takes it now, or the file must grow first; `full` back with a refusal, every row in it.
     fn sort_off(
         &mut self,
         full: HashMem,
-        mut pack: SortPack,
+        pack: SortPack,
         since: std::time::Instant,
-    ) -> Result<Option<(HashMem, SortPack)>, Error> {
+    ) -> Result<Option<(HashMem, SortPack)>, (Error, HashMem)> {
+        let (ticket, grant, sorting) = match self.offer_sort(full.bytes(), pack) {
+            Ok(SortOffer::Taken {
+                ticket,
+                grant,
+                sorting,
+            }) => (ticket, grant, sorting),
+            Ok(SortOffer::Kept(pack)) => return Ok(Some((full, pack))),
+            Err(error) => return Err((error, full)),
+        };
+        self.frozen.push_back(Frozen {
+            mem: full,
+            ticket: Some(ticket),
+            grant,
+            back: None,
+            since,
+            error: None,
+            sorting,
+        });
+        let held = u64::try_from(self.frozen.len()).unwrap_or(u64::MAX);
+        self.flush_stats.frozen_most = self.flush_stats.frozen_most.max(held);
+        self.pack_carry = 0;
+        Ok(None)
+    }
+
+    /// Offers a sorted packing of a memtable of `bytes` to the first free worker
+    /// ([`Self::sort_off`]). Refused, `pack` is kept among the spares ([`Self::keep_sort_pack`]),
+    /// its arena's room with it, rather than dropped (A-946 R22).
+    fn offer_sort(&mut self, bytes: usize, mut pack: SortPack) -> Result<SortOffer, Error> {
         // The packing ends a branch at each of the root's pivot keys, each branch then that
         // pivot's (research/57 §7), and each branch begins an extent.
         self.trunk.root_cuts(&mut pack.cuts);
         let run = self.store.run_bytes().max(1);
-        let extents = crate::util::div_ceil_usize(full.bytes(), run)
+        let extents = crate::util::div_ceil_usize(bytes, run)
             .unwrap_or(0)
             .saturating_add(1)
             .saturating_add(pack.cuts.len());
         let asked = u64::try_from(extents).unwrap_or(u64::MAX);
         // The seat first: taking what the workers sent answers their asks for extents, which
         // take from the extents counted next.
-        let admitted = match self.trunk.pool_mut() {
-            Some(pool) => pool.can_take(&mut self.store, true)?,
+        let admitted = match self
+            .trunk
+            .pool_mut()
+            .map(|pool| pool.can_take(&mut self.store, true))
+        {
+            Some(Ok(admitted)) => admitted,
+            Some(Err(error)) => return Err(self.refuse_sort(error, pack)),
             None => false,
         };
         if self.store.segments().is_some() && self.store.capacity() < asked {
             self.packing_wanted = self.packing_wanted.max(asked);
-            return Ok(Some((full, pack)));
+            return Ok(SortOffer::Kept(pack));
         }
         let Some(pool) = self.trunk.pool_mut().filter(|_| admitted) else {
             if let Some(pool) = self.trunk.pool_mut() {
                 // Every worker busy: a completion frees the one this packing needs.
                 pool.want_message();
             }
-            return Ok(Some((full, pack)));
+            return Ok(SortOffer::Kept(pack));
         };
-        let grant = self.store.grant(extents)?;
+        let grant = match self.store.grant(extents) {
+            Ok(grant) => grant,
+            Err(error) => return Err(self.refuse_sort(error, pack)),
+        };
         let sorting = pack.memory();
         // A packing cut at the root's pivot keys may become their bundles' branches as written,
         // so it keeps its pages in the cache's room as a compaction does, at most its grant's.
@@ -4895,63 +5677,43 @@ impl<F: BlockFile> ShardDb<F> {
         let sent = match pool.send(job, Owner::Pack, true) {
             Ok(sent) => sent,
             Err((error, job)) => {
-                let job = *job;
-                if let Some(kept) = job.keep {
-                    self.store.unlend_pages(*kept);
-                }
-                self.store.grant_back(&job.grant)?;
-                return Err(error);
+                let pack = self.take_back_sort(*job)?;
+                return Err(self.refuse_sort(error, pack));
             }
         };
         let ticket = match sent {
             Ok(ticket) => ticket,
-            Err(job) => {
-                let mut job = *job;
-                if let Some(kept) = job.keep.take() {
-                    self.store.unlend_pages(*kept);
-                }
-                self.store.grant_back(&job.grant)?;
-                let Job { work, .. } = job;
-                let Work::Sort(pack) = work else {
-                    return Err(Error::InvalidArgument {
-                        what: "a sorted packing's job came back as other work",
-                    });
-                };
-                return Ok(Some((full, pack)));
-            }
+            Err(job) => return Ok(SortOffer::Kept(self.take_back_sort(*job)?)),
         };
-        self.frozen.push_back(Frozen {
-            mem: full,
+        Ok(SortOffer::Taken {
             ticket,
             grant,
-            back: None,
-            since,
-            error: None,
             sorting,
-        });
-        let held = u64::try_from(self.frozen.len()).unwrap_or(u64::MAX);
-        self.flush_stats.frozen_most = self.flush_stats.frozen_most.max(held);
-        self.pack_carry = 0;
-        Ok(None)
+        })
     }
 
-    /// A full memtable as the packing one the shard packs itself: its builder now, its order a
-    /// debt paid a slice at a time.
-    fn packing_of(&mut self, mem: HashMem) -> Result<Packing, Error> {
-        let mut builder = Builder::new(
-            &mut self.store,
-            Keys::Exactly(u64::try_from(mem.len()).unwrap_or(u64::MAX)),
-        )?;
-        // Every key of the memtable shares what it kept of its first key's.
-        builder.set_shared(mem.skip())?;
-        Ok(Packing {
-            mem,
-            sort: None,
-            walk: None,
-            builder: Some(builder),
-            packed: 0,
-            since: std::time::Instant::now(),
-        })
+    /// A sorted packing's job no worker took, back: its lent pages and granted extents returned
+    /// to the store, and its packing.
+    fn take_back_sort(&mut self, job: Job) -> Result<SortPack, Error> {
+        let Job {
+            work, grant, keep, ..
+        } = job;
+        if let Some(kept) = keep {
+            self.store.unlend_pages(*kept);
+        }
+        self.store.grant_back(&grant)?;
+        let Work::Sort(pack) = work else {
+            return Err(Error::InvalidArgument {
+                what: "a sorted packing's job came back as other work",
+            });
+        };
+        Ok(pack)
+    }
+
+    /// `error`, a refused offer's, with its packing `pack` kept among the spares.
+    fn refuse_sort(&mut self, error: Error, pack: SortPack) -> Error {
+        self.keep_sort_pack(pack);
+        error
     }
 
     /// The same rotation as the blocking API, paid in the task's existing slice budget.
@@ -4961,7 +5723,6 @@ impl<F: BlockFile> ShardDb<F> {
         self.require_async_backend()?;
         if self.rotation.is_none() {
             self.rebudget();
-            self.flush_stats.rotations = self.flush_stats.rotations.saturating_add(1);
             let now = std::time::Instant::now();
             if let Some(r) = self.rotated {
                 self.fill_ns =
@@ -5027,9 +5788,9 @@ impl<F: BlockFile> ShardDb<F> {
                 return Ok(false);
             }
         }
-        let fresh = self.fresh_mem()?;
-        let full = std::mem::replace(&mut self.mem, fresh);
-        self.pack_full(full)?;
+        self.rotate_full()?;
+        // Counted once it happened, as [`Self::rotate`] counts (A-946 R23).
+        self.flush_stats.rotations = self.flush_stats.rotations.saturating_add(1);
         let r = self.rotation.take().ok_or(Error::InvalidArgument {
             what: "a resumed rotation with no initial state",
         })?;
@@ -5052,6 +5813,7 @@ impl<F: BlockFile> ShardDb<F> {
     /// Packs every memtable and finishes its maintenance before a range starts durability.
     /// A false result owns all unfinished work.
     pub(crate) fn flush_paced(&mut self, keys: u64) -> Result<bool, Error> {
+        self.check_writable("flush a shard")?;
         self.trunk.clear_io_wait();
         self.require_async_backend()?;
         // A job the file's admitted extents cannot hold waits for growth, which only this
@@ -5066,9 +5828,7 @@ impl<F: BlockFile> ShardDb<F> {
             return Ok(false);
         }
         if !self.mem.is_empty() {
-            let fresh = self.fresh_mem()?;
-            let full = std::mem::replace(&mut self.mem, fresh);
-            self.pack_full(full)?;
+            self.rotate_full()?;
             return Ok(false);
         }
         if !self.trunk.is_idle() {
@@ -5084,7 +5844,6 @@ impl<F: BlockFile> ShardDb<F> {
     /// trunk's maintenance when its root has no room for more branches.
     fn rotate(&mut self) -> Result<(), Error> {
         self.rebudget();
-        self.flush_stats.rotations = self.flush_stats.rotations.saturating_add(1);
         let now = std::time::Instant::now();
         // The fill lasts from the last rotation's end: a stall there is not the fill's time,
         // which would lower the measured overlap and make the next rotation wait for more.
@@ -5094,17 +5853,23 @@ impl<F: BlockFile> ShardDb<F> {
         }
         let t = if self.timed { Some(now) } else { None };
         let mut stalled = false;
-        if self.packing.is_some() && !self.hand_off_sorted()? {
-            // No worker free for it, or one the shard packs: built here, its branch after the
-            // older ones'.
-            self.finish_packing()?;
-            stalled = true;
+        if self.packing.is_some() {
+            // To a worker free now; with none free, or one the shard packs, built here, its
+            // branch after the older ones'. Either refused for want of extents, the trunk's
+            // maintenance is paid first ([`Self::making_room`]), so the put is not refused while
+            // the trunk holds what it lacks (A-946).
+            let packed = self.flush_stats.flushes;
+            self.making_room(u64::MAX, Self::hand_off_or_pack)?;
+            stalled = self.flush_stats.flushes != packed;
         }
         // Whatever froze them (this rotation, or a put's share that fed one whole), no more stay
         // frozen than the measure says overlap: the oldest are waited for.
         let most = self.frozen_most();
         while self.frozen.len() > most {
-            self.take_packs(true)?;
+            // The oldest's branch on its way into the trunk: one whose job was refused is packed
+            // here, the trunk's maintenance paid first if it lacks the extents, as for the
+            // packing memtable above.
+            self.making_room(u64::MAX, |db| db.take_packs(true))?;
             stalled = true;
         }
         if !self.trunk.has_room() {
@@ -5123,21 +5888,84 @@ impl<F: BlockFile> ShardDb<F> {
             f.stall_ns = f.stall_ns.saturating_add(ns);
             f.stall_max_ns = f.stall_max_ns.max(ns);
         }
-        let fresh = self.fresh_mem()?;
-        let full = std::mem::replace(&mut self.mem, fresh);
-        self.pack_full(full)?;
+        self.making_room(u64::MAX, Self::rotate_full)?;
+        // Counted once it happened: a refused rotation leaves the memtable active, no rotation.
+        self.flush_stats.rotations = self.flush_stats.rotations.saturating_add(1);
         self.rotated = Some(std::time::Instant::now());
         Ok(())
     }
 
+    /// The packing memtable to a worker free now ([`Self::hand_off_sorted`]), else packed here
+    /// ([`Self::finish_packing`]).
+    fn hand_off_or_pack(&mut self) -> Result<(), Error> {
+        if self.handed_off_to_finish()? {
+            return Ok(());
+        }
+        self.finish_packing()
+    }
+
+    /// [`Self::hand_off_sorted`] where the packing is to be finished: refused the extents to hand
+    /// it off, the packing memtable is the shard's to pack, as one no worker took, after every
+    /// older memtable's branch ([`Self::drain_frozen`]), so the refusal never skips the frozen
+    /// memtables ([`Self::finish_packing`], A-946 R26 suggestion 3).
+    fn handed_off_to_finish(&mut self) -> Result<bool, Error> {
+        match self.hand_off_sorted() {
+            Err(error) if error.wants_extents() => Ok(false),
+            handed => handed,
+        }
+    }
+
+    /// `op`, a step that puts a memtable's branch on its way into the trunk (its packing
+    /// finished, or the full memtable rotated to its packing). Refused for want of extents while
+    /// the trunk has maintenance owed, the trunk's is paid first, up to `budget` work units (to
+    /// its end at `u64::MAX`), and `op` tried again: every branch the trunk holds is older than
+    /// every memtable, so paying it first keeps the order of ages, and a compaction it finishes
+    /// frees its dead inputs' extents, one it gives up those its parts took. Refused instead,
+    /// a compaction paused holding extents stayed paused, every later flush, maintenance and
+    /// checkpoint refused at this step before the trunk could free them (A-946 R24).
+    /// Returns the units the trunk took, and whether `op` happened: not only when a finite
+    /// budget went on the trunk and its maintenance is still owed.
+    fn making_room(
+        &mut self,
+        budget: u64,
+        mut op: impl FnMut(&mut Self) -> Result<(), Error>,
+    ) -> Result<(u64, bool), Error> {
+        match op(self) {
+            Err(error) if error.wants_extents() && budget > 0 && !self.trunk.is_idle() => {}
+            done => return done.map(|()| (0, true)),
+        }
+        let used = if budget == u64::MAX {
+            self.trunk.drain(&mut self.store)?;
+            0
+        } else {
+            self.trunk.step(&mut self.store, budget)?
+        };
+        match op(self) {
+            Err(error) if error.wants_extents() && budget < u64::MAX && !self.trunk.is_idle() => {
+                Ok((used, false))
+            }
+            done => done.map(|()| (used, true)),
+        }
+    }
+
     /// Pays maintenance owed, for the shard's idle time: the packing memtable's whole, then up
     /// to `budget` work units of the trunk's (initial leaf moves, merged keys and filter pages),
-    /// then the cache's freed pages with the budget left.
+    /// then the cache's freed pages with the budget left. The packing refused for want of
+    /// extents, the trunk's maintenance is paid first ([`Self::making_room`]).
     /// Returns the work done, less than `budget` only once nothing is owed.
     pub fn maintain(&mut self, budget: u64) -> Result<u64, Error> {
-        self.finish_packing()?;
+        self.check_writable("maintain a shard")?;
+        self.no_checkpoint_mutation()?;
+        let (paid, packed) = self.making_room(budget, Self::finish_packing)?;
+        if !packed {
+            // The budget went on the trunk, whose maintenance frees the packing's room.
+            return Ok(paid.max(budget));
+        }
         let t = self.timed.then(std::time::Instant::now);
-        let mut used = self.trunk.step(&mut self.store, budget)?;
+        let mut used = self
+            .trunk
+            .step(&mut self.store, budget.saturating_sub(paid))?
+            .saturating_add(paid);
         if self.timed {
             self.note_trunk(ns_since(t));
         }
@@ -5176,21 +6004,55 @@ impl<F: BlockFile> ShardDb<F> {
         Ok(used)
     }
 
-    /// Packs every memtable into the trunk and runs its maintenance to the end.
+    /// Packs every memtable into the trunk and runs its maintenance to the end. A packing or
+    /// rotation refused for want of extents runs the trunk's maintenance first
+    /// ([`Self::making_room`]). Refused, at the packing or at the trunk's drain, every task the
+    /// trunk holds is given up with the extents its parts took ([`Self::abandon_trunk_tasks`]):
+    /// a task paused part-way kept them past the refusal, named by no branch (A-946 R28 b1).
     pub fn flush(&mut self) -> Result<(), Error> {
         self.no_checkpoint_mutation()?;
-        self.finish_packing()?;
-        if !self.mem.is_empty() {
-            let fresh = self.fresh_mem()?;
-            let full = std::mem::replace(&mut self.mem, fresh);
-            self.pack_full(full)?;
-            self.finish_packing()?;
+        if let Err(error) = self.check_writable("flush a shard") {
+            self.abandon_in_flight();
+            return Err(error);
+        }
+        let packed = (|| {
+            self.making_room(u64::MAX, Self::finish_packing)?;
+            if !self.mem.is_empty() {
+                self.making_room(u64::MAX, Self::rotate_full)?;
+                self.making_room(u64::MAX, Self::finish_packing)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = packed {
+            self.abandon_in_flight();
+            return Err(error);
         }
         let t = self.timed.then(std::time::Instant::now);
-        self.trunk.drain(&mut self.store)?;
+        if let Err(error) = self.trunk.drain(&mut self.store) {
+            self.abandon_trunk_tasks();
+            return Err(error);
+        }
         self.note_trunk(ns_since(t));
         self.trunk_carry = 0;
         Ok(())
+    }
+
+    /// Drains any in-flight packing workers, aborts any local packing builder, and gives up every
+    /// task the trunk holds so no refused flush or checkpoint leaves unnamed extents behind.
+    fn abandon_in_flight(&mut self) {
+        self.abandon_frozen();
+        if let Err(cleanup) = self.abort_packing() {
+            self.terminal_error.get_or_insert(cleanup);
+        }
+        self.abandon_trunk_tasks();
+    }
+
+    /// Gives up every task the trunk holds after a refused flush, releasing the extents each
+    /// holds; a release refused is latched as the shard's failure ([`Self::no_worker_failure`]).
+    fn abandon_trunk_tasks(&mut self) {
+        if let Err(cleanup) = self.trunk.abandon_all(&mut self.store) {
+            self.terminal_error.get_or_insert(cleanup);
+        }
     }
 
     /// The flushes' time, the trunk's maintenance, and the store's I/O since the engine started.
@@ -5879,6 +6741,7 @@ mod frozen_tests {
         state: Mutex<Stall>,
         changed: Condvar,
         fail: AtomicBool,
+        fail_other: AtomicUsize,
         opened: AtomicUsize,
     }
 
@@ -5897,6 +6760,7 @@ mod frozen_tests {
                 }),
                 changed: Condvar::new(),
                 fail: AtomicBool::new(false),
+                fail_other: AtomicUsize::new(usize::MAX),
                 opened: AtomicUsize::new(0),
             }
         }
@@ -5961,27 +6825,33 @@ mod frozen_tests {
             self.file.read_exact_at(buf, offset)
         }
         fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), DiskError> {
-            if let Some(g) = self
-                .gates
-                .filter(|g| g.worker.load(Ordering::SeqCst) == self.worker)
-            {
-                let mut s = g.state();
-                while s.held {
-                    s.waiting = true;
-                    g.changed.notify_all();
-                    s = g
-                        .changed
-                        .wait(s)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-                drop(s);
-                // One failure an arming: taken and cleared at once.
-                if g.fail.swap(false, Ordering::SeqCst) {
+            if let Some(g) = self.gates {
+                if g.fail_other.load(Ordering::SeqCst) == self.worker {
                     return Err(DiskError::Io {
-                        op: "a test's failed write",
+                        op: "a test's failed younger write",
                         path: std::path::PathBuf::new(),
-                        source: std::io::Error::other("a test's failed write"),
+                        source: std::io::Error::other("a test's failed younger write"),
                     });
+                }
+                if g.worker.load(Ordering::SeqCst) == self.worker {
+                    let mut s = g.state();
+                    while s.held {
+                        s.waiting = true;
+                        g.changed.notify_all();
+                        s = g
+                            .changed
+                            .wait(s)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    drop(s);
+                    // One failure an arming: taken and cleared at once.
+                    if g.fail.swap(false, Ordering::SeqCst) {
+                        return Err(DiskError::Io {
+                            op: "a test's failed write",
+                            path: std::path::PathBuf::new(),
+                            source: std::io::Error::other("a test's failed write"),
+                        });
+                    }
                 }
             }
             self.file.write_all_at(buf, offset)
@@ -5999,6 +6869,7 @@ mod frozen_tests {
     impl Drop for Open {
         fn drop(&mut self) {
             self.0.fail.store(false, Ordering::SeqCst);
+            self.0.fail_other.store(usize::MAX, Ordering::SeqCst);
             self.0.release();
         }
     }
@@ -6143,7 +7014,7 @@ mod frozen_tests {
              packing held for a seat {:?}, {} workers opened",
             db.frozen
                 .iter()
-                .map(|f| (f.ticket.worker, f.ready()))
+                .map(|f| (f.ticket.map(|t| t.worker), f.ready()))
                 .collect::<Vec<_>>(),
             db.packing.as_ref().map(|p| p.sort.is_some()),
             gates.opened.load(Ordering::SeqCst)
@@ -6151,7 +7022,7 @@ mod frozen_tests {
         assert!(
             db.frozen
                 .front()
-                .is_some_and(|f| f.ticket.worker == worker && !f.ready()),
+                .is_some_and(|f| f.ticket.is_some_and(|t| t.worker == worker) && !f.ready()),
             "the stalled packing is the oldest frozen"
         );
         worker
@@ -6285,6 +7156,69 @@ mod frozen_tests {
         db.check_references().unwrap();
     }
 
+    static GATES_C: Gates = Gates::new();
+
+    /// Do: stall the oldest frozen worker while a younger worker fails with an I/O error first,
+    /// release the older worker, flush, check references, put, and flush again.
+    /// Expect: flush answers the I/O failure only after draining the older worker and releasing
+    /// its grant and top-ups, every extent stays named once, later puts are refused with the
+    /// failure, and every entry stays readable (A-946 R26 b2).
+    #[test]
+    fn a_younger_workers_failure_drains_the_older_and_names_every_extent() {
+        if Pool::cores() < 2 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let mut db = ShardDb::create(plain(&path, true), STORE, MEM, TRUNK).unwrap();
+        let _open = Open(&GATES_C);
+        let mut oracle = BTreeMap::new();
+        db.set_workers(gated(&path, &GATES_C)).unwrap();
+        let mut i = 0u64;
+        warm(&mut db, &mut oracle, &mut i, put_or_delete);
+        stall_oldest(&mut db, &mut oracle, &mut i, put_or_delete, &GATES_C, false);
+        GATES_C.fail_other.store(1, Ordering::SeqCst);
+        let rotations = db.flush_stats.rotations;
+        while db.flush_stats.rotations == rotations {
+            put_or_delete(&mut db, &mut oracle, i);
+            i += 1;
+        }
+        assert!(db.frozen.len() >= 2, "two frozen memtables out at once");
+        // Pull the younger worker's Done(Err(Io)) into the pool's undelivered queue while the
+        // older worker is still stalled so flush() is guaranteed to see the younger failure first.
+        let deadline = std::time::Instant::now() + WAIT;
+        while !db
+            .trunk
+            .pool_mut()
+            .unwrap()
+            .poll_one(&mut db.store)
+            .unwrap()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "younger worker failure did not arrive within the failure guard"
+            );
+            std::thread::yield_now();
+        }
+        assert!(db.frozen.front().is_some_and(Frozen::out));
+        GATES_C.release();
+        let flushed = db.flush();
+        assert!(matches!(flushed, Err(Error::Io { .. })), "{flushed:?}");
+        assert!(!db.frozen.iter().any(Frozen::out));
+        db.check_references().unwrap();
+        check(&mut db, &oracle);
+        assert!(matches!(
+            db.put(b"after", b"refused"),
+            Err(Error::Io { .. })
+        ));
+        let flushed_again = db.flush();
+        assert!(
+            matches!(flushed_again, Err(Error::Io { .. })),
+            "{flushed_again:?}"
+        );
+        db.check_references().unwrap();
+    }
+
     /// The cap rounds the measured overlap up: a packing that lasts any part of a fill reaches the
     /// rotation that freezes it, so one a little shorter than a fill may still be out there; with
     /// no workers, or no fill measured, none ([`ShardDb::frozen_most`]).
@@ -6316,5 +7250,2252 @@ mod frozen_tests {
         db.fill_ns = 0;
         db.pack_ns = 5_000;
         assert_eq!(db.frozen_most(), 0, "no fill measured, none");
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    //! A batch prepared, then committed or given back (`ShardDb::prepare_batch`, A-946 R20):
+    //! every row of a committed batch reads as written, over every older source, whether it went
+    //! into the memtable's room or into a branch of its own; a batch given back leaves the rows
+    //! and the store's extents as they were.
+    use super::*;
+    use hyper_block::buf::Alignment;
+    use hyper_block::file::{CachingRequest, DeviceFile};
+
+    const STORE: Config = Config {
+        page_size: 4096,
+        extent_pages: 8,
+        max_extents: 1 << 16,
+    };
+    const TRUNK: TrunkConfig = TrunkConfig {
+        fanout: 3,
+        leaf_entries: 96,
+    };
+    const MEM: usize = 8 * 1024;
+
+    fn engine(dir: &std::path::Path) -> ShardDb<DeviceFile> {
+        let file = DeviceFile::open(
+            &dir.join("store"),
+            true,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+        )
+        .unwrap();
+        ShardDb::create(file, STORE, MEM, TRUNK).unwrap()
+    }
+
+    fn key(index: u64) -> Vec<u8> {
+        format!("k{index:08}").into_bytes()
+    }
+
+    fn rows(db: &mut ShardDb<DeviceFile>) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let (mut from, mut next, mut page) = (Vec::new(), Vec::new(), Rows::new());
+        let mut all = BTreeMap::new();
+        loop {
+            page.clear();
+            let more = db.scan(&from, None, 64, &mut page, &mut next).unwrap();
+            for (k, v) in page.iter() {
+                all.insert(k.to_vec(), v.to_vec());
+            }
+            if !more {
+                return all;
+            }
+            std::mem::swap(&mut from, &mut next);
+        }
+    }
+
+    /// 50 rows held as `old`, and a batch over them: every third of them deleted, every other
+    /// even one overwritten, and `added` new rows.
+    fn held_and_batch(
+        db: &mut ShardDb<DeviceFile>,
+        added: u64,
+    ) -> (
+        BTreeMap<Vec<u8>, Vec<u8>>,
+        BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) {
+        let mut held = BTreeMap::new();
+        for index in 0..50 {
+            db.put(&key(index), b"old").unwrap();
+            held.insert(key(index), b"old".to_vec());
+        }
+        let mut writes = BTreeMap::new();
+        for index in 0..50 + added {
+            let write = if index < 50 && index % 3 == 0 {
+                None
+            } else if index >= 50 || index % 2 == 0 {
+                Some(format!("new-value-{index:08}").into_bytes())
+            } else {
+                continue;
+            };
+            writes.insert(key(index), write);
+        }
+        (held, writes)
+    }
+
+    /// Every key of `writes` read by a get as `writes` names it: its value, or none.
+    fn gets_read(db: &mut ShardDb<DeviceFile>, writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
+        let mut value = Vec::new();
+        for (k, v) in writes {
+            let found = db.get(k, &mut value).unwrap();
+            assert_eq!(found.then_some(&value), v.as_ref(), "{k:?}");
+        }
+    }
+
+    fn applied(
+        mut held: BTreeMap<Vec<u8>, Vec<u8>>,
+        writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        for (k, v) in writes {
+            match v {
+                Some(v) => held.insert(k.clone(), v.clone()),
+                None => held.remove(k),
+            };
+        }
+        held
+    }
+
+    /// Do: hold 50 rows, then prepare and commit a batch of a few rows, then one of 400 more
+    /// (past one memtable, so packed as a branch of its own).
+    /// Expect: after each, every row reads by get and by scan as the oracle says; the store
+    /// names each extent it holds once.
+    #[test]
+    fn a_committed_batch_reads_as_written_over_older_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = engine(dir.path());
+        for added in [4u64, 400] {
+            let (_, writes) = held_and_batch(&mut db, added);
+            let held = rows(&mut db);
+            let prepared = db.prepare_batch(&writes).unwrap();
+            db.commit_batch(prepared, &writes).unwrap();
+            let oracle = applied(held, &writes);
+            assert_eq!(rows(&mut db), oracle, "added {added}");
+            gets_read(&mut db, &writes);
+        }
+        db.flush().unwrap();
+        db.check_references().unwrap();
+    }
+
+    /// The memtable bytes `writes` take, as [`ShardDb::prepare_batch`] counts them.
+    fn batch_bytes(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> usize {
+        writes
+            .iter()
+            .map(|(k, v)| entry_bytes(k.len(), v.as_ref().map_or(0, Vec::len)).unwrap())
+            .sum()
+    }
+
+    /// Do: hold 50 rows, then commit a batch past the room the memtable has left but no larger
+    /// than a memtable.
+    /// Expect: the engine rotates exactly once for it (the count that shows the rotation path
+    /// ran), and every row reads as the oracle says.
+    #[test]
+    fn a_batch_past_the_room_left_rotates_once_and_reads_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = engine(dir.path());
+        let (_, mut writes) = held_and_batch(&mut db, 0);
+        let room = db.mem.room();
+        let mut index = 1_000u64;
+        while batch_bytes(&writes) <= room {
+            writes.insert(key(index), Some(b"filler-value".to_vec()));
+            index += 1;
+        }
+        assert!(batch_bytes(&writes) <= MEM, "the batch fits a memtable");
+        let held = rows(&mut db);
+        let before = db.stats().0.rotations;
+        let prepared = db.prepare_batch(&writes).unwrap();
+        db.commit_batch(prepared, &writes).unwrap();
+        assert_eq!(db.stats().0.rotations, before + 1);
+        assert_eq!(rows(&mut db), applied(held, &writes));
+        gets_read(&mut db, &writes);
+    }
+
+    /// Do: hold 50 rows, prepare a batch of 400 more (packed as its own branch), then give it
+    /// back.
+    /// Expect: the rows read as before, and the store names each extent it holds once: the
+    /// branch's extents went back.
+    #[test]
+    fn an_aborted_batch_leaves_rows_and_extents_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = engine(dir.path());
+        let (held, writes) = held_and_batch(&mut db, 400);
+        let prepared = db.prepare_batch(&writes).unwrap();
+        db.abort_batch(prepared).unwrap();
+        assert_eq!(rows(&mut db), held);
+        db.flush().unwrap();
+        db.check_references().unwrap();
+    }
+
+    /// An engine of `max_extents` extents of `extent_pages` pages, its memtable `mem` bytes.
+    fn tight_engine(
+        dir: &std::path::Path,
+        (extent_pages, max_extents): (u32, u64),
+        mem: usize,
+    ) -> ShardDb<DeviceFile> {
+        let file = DeviceFile::open(
+            &dir.join("store"),
+            true,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+        )
+        .unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages,
+            max_extents,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 96,
+        };
+        ShardDb::create(file, config, mem, trunk).unwrap()
+    }
+
+    /// `count` puts of `tag`'s keys, each value `bytes` long.
+    fn puts(tag: &str, count: u64, bytes: usize) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+        (0..count)
+            .map(|index| {
+                (
+                    format!("{tag}-{index:06}").into_bytes(),
+                    Some(vec![0x42; bytes]),
+                )
+            })
+            .collect()
+    }
+
+    /// Commits batches past a 2 KiB memtable, each a branch of its own, until the store has no
+    /// extent left for one: the first refused `LimitExceeded`.
+    fn fill_until_refused(db: &mut ShardDb<DeviceFile>) {
+        for round in 0..100 {
+            let writes = puts(&format!("fill-{round:04}"), 80, 40);
+            match db.prepare_batch(&writes) {
+                Ok(prepared) => db.commit_batch(prepared, &writes).unwrap(),
+                Err(Error::LimitExceeded { .. }) => return,
+                Err(error) => panic!("filling the store: {error:?}"),
+            }
+        }
+        panic!("the store never filled");
+    }
+
+    fn commit(db: &mut ShardDb<DeviceFile>, writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
+        let prepared = db.prepare_batch(writes).unwrap();
+        db.commit_batch(prepared, writes).unwrap();
+    }
+
+    /// Do: fill a store of five extents with branches until a batch past the memtable is
+    /// refused; commit a small batch into the memtable; then prepare another batch past the
+    /// memtable, whose flush must pack the memtable into extents the store has none of.
+    /// Expect: the preparation is refused `LimitExceeded`; every row, the small batch's too,
+    /// reads by get and scan as before; the store names each extent it holds once (A-946 R21,
+    /// the R20 review's p1a: before, the refused flush dropped the memtable's rows).
+    #[test]
+    fn a_batch_refused_at_its_flush_keeps_the_memtables_rows_and_extents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = tight_engine(dir.path(), (8, 5), 2048);
+        fill_until_refused(&mut db);
+        let small = puts("small", 1, 15);
+        commit(&mut db, &small);
+        let held = rows(&mut db);
+        let refused = db.prepare_batch(&puts("refused", 80, 40));
+        assert!(
+            matches!(refused, Err(Error::LimitExceeded { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(rows(&mut db), held);
+        gets_read(&mut db, &small);
+        db.check_references().unwrap();
+    }
+
+    /// Do: fill a store of five extents with branches until a batch past the memtable is
+    /// refused; commit a batch filling most of the memtable, then one past its room (the first
+    /// rotated to packing); then prepare a third past the room, whose rotation must finish the
+    /// packing into extents the store has none of; then flush.
+    /// Expect: the second batch rotated once; the third preparation and the flush are each
+    /// refused `LimitExceeded` (the flush packing again with a new builder, not refused for
+    /// having none); every row of the first two batches reads as before after each; the store
+    /// names each extent it holds once after each (A-946 R21, the R20 review's p1c: before, the
+    /// rotation dropped the packing memtable's rows).
+    #[test]
+    fn a_rotation_refused_finishing_its_packing_keeps_the_packing_rows_and_extents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = tight_engine(dir.path(), (8, 5), 2048);
+        fill_until_refused(&mut db);
+        let (first, second) = (puts("m1", 27, 50), puts("m2", 7, 50));
+        commit(&mut db, &first);
+        let rotations = db.stats().0.rotations;
+        commit(&mut db, &second);
+        assert_eq!(db.stats().0.rotations, rotations + 1);
+        let held = rows(&mut db);
+        let refused = db.prepare_batch(&puts("m3", 27, 50));
+        assert!(
+            matches!(refused, Err(Error::LimitExceeded { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(rows(&mut db), held);
+        db.check_references().unwrap();
+        let flushed = db.flush();
+        assert!(
+            matches!(flushed, Err(Error::LimitExceeded { .. })),
+            "{flushed:?}"
+        );
+        assert_eq!(rows(&mut db), held);
+        gets_read(&mut db, &first);
+        gets_read(&mut db, &second);
+        db.check_references().unwrap();
+    }
+
+    /// Do: in a store with one extent free (two pages an extent), commit 200 rows into a 32 KiB
+    /// memtable, then prepare a batch past the memtable, whose flush packs the 200 rows into the
+    /// free extent and is refused the next.
+    /// Expect: the preparation is refused `LimitExceeded`; all 200 rows read as before; the store
+    /// names each extent it holds once, the one the packing took given back (A-946 R21, the R20
+    /// review's p1e: before, it leaked, `CountMismatch`, and the 200 rows were dropped).
+    #[test]
+    fn a_packing_refused_mid_pack_gives_back_the_extents_it_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = tight_engine(dir.path(), (2, 3), 32 * 1024);
+        let held_rows = puts("k", 200, 80);
+        commit(&mut db, &held_rows);
+        let held = rows(&mut db);
+        assert_eq!(held.len(), 200);
+        let refused = db.prepare_batch(&puts("b", 500, 80));
+        assert!(
+            matches!(refused, Err(Error::LimitExceeded { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(rows(&mut db), held);
+        db.check_references().unwrap();
+    }
+
+    /// Do: limit the trunk's resident metadata to 500 bytes; commit one batch past the memtable
+    /// (its branch at least that much metadata), then prepare a second.
+    /// Expect: the second is refused `LimitExceeded` for the metadata, the rows as the first left
+    /// them (A-946 R21, the R20 review's p5: before, the look cached before the first branch
+    /// landed admitted the second).
+    #[test]
+    fn a_batch_after_a_branch_past_the_metadata_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = tight_engine(dir.path(), (8, 1 << 12), 2048);
+        let limit = 500;
+        db.set_metadata_limit(Some(limit));
+        commit(&mut db, &puts("b1", 80, 40));
+        let resident = u64::try_from(db.trunk.memory().total()).unwrap();
+        assert!(resident >= limit, "{resident}");
+        let held = rows(&mut db);
+        let refused = db.prepare_batch(&puts("b2", 80, 40));
+        assert!(
+            matches!(
+                refused,
+                Err(Error::LimitExceeded {
+                    what: "a range's resident metadata",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(rows(&mut db), held);
+    }
+
+    /// Do: hold a few rows in the memtable, under a metadata limit one byte past what the trunk
+    /// holds now; then prepare a batch of puts past a memtable, whose flush puts the held rows'
+    /// branch in the trunk.
+    /// Expect: the batch is refused `LimitExceeded` for the metadata, after its flush and before
+    /// its own branch is packed; every row reads as before, none of the batch's; the store names
+    /// each extent it holds once (A-946 R22, the R21 review's nit: before, the look taken before
+    /// the flush admitted the batch, and its branch was packed past the limit).
+    #[test]
+    fn a_batch_whose_flush_crosses_the_metadata_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = tight_engine(dir.path(), (8, 1 << 12), 2048);
+        commit(&mut db, &puts("held", 8, 40));
+        let resident = u64::try_from(db.trunk.memory().total()).unwrap();
+        db.set_metadata_limit(Some(resident + 1));
+        let held = rows(&mut db);
+        let refused = db.prepare_batch(&puts("past", 80, 40));
+        assert!(
+            matches!(
+                refused,
+                Err(Error::LimitExceeded {
+                    what: "a range's resident metadata",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        assert!(u64::try_from(db.trunk.memory().total()).unwrap() > resident);
+        assert_eq!(rows(&mut db), held);
+        db.check_references().unwrap();
+    }
+
+    /// A store of 15 extents of two pages, a 2 KiB memtable and a trunk of fanout 2 with 16-entry
+    /// leaves, holding four batches past the memtable, each packed as a branch of its own.
+    fn compacting_engine(dir: &std::path::Path) -> ShardDb<DeviceFile> {
+        let file = DeviceFile::open(
+            &dir.join("store"),
+            true,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+        )
+        .unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 15,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        };
+        let mut db = ShardDb::create(file, config, 2048, trunk).unwrap();
+        for round in 0..4u64 {
+            let batch = if round % 2 == 0 {
+                puts(&format!("r{round:03}"), 60, 80)
+            } else {
+                puts(&format!("s{round:03}"), 12, 60)
+            };
+            commit(&mut db, &batch);
+        }
+        db
+    }
+
+    /// Batches of 15 small puts committed, at most `most`, until one is refused: how many were.
+    fn small_commits(db: &mut ShardDb<DeviceFile>, most: u64) -> usize {
+        (0..most)
+            .take_while(|index| {
+                let writes = puts(&format!("c{index:02}"), 15, 60);
+                db.prepare_batch(&writes)
+                    .is_ok_and(|prepared| db.commit_batch(prepared, &writes).is_ok())
+            })
+            .count()
+    }
+
+    /// Deletes `keys` in order until one is refused, then checkpoints: how many deletes were
+    /// taken, and what the checkpoint answered.
+    fn delete_then_checkpoint(
+        db: &mut ShardDb<DeviceFile>,
+        keys: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> (usize, Result<(), Error>) {
+        let deleted = keys.keys().take_while(|key| db.delete(key).is_ok()).count();
+        (deleted, db.checkpoint(42))
+    }
+
+    /// Do: on a store of 15 extents holding four branches, prepare a fifth batch past the
+    /// memtable, whose flush's compaction runs out of extents part-way through the parts it
+    /// builds; then commit small batches; and on a twin after the same refusal, delete the rows
+    /// until a delete is refused, then checkpoint. Each against a twin never refused.
+    /// Expect: the batch is refused `LimitExceeded` with every row as before; the store names
+    /// each extent it holds once; all four small batches commit, as on the twin; as many deletes
+    /// are taken as on the twin, and the checkpoint answers as it does there (A-946 R22, the R21
+    /// review's b1: before, the given-up task's compaction was dropped with the extents its parts
+    /// took, `CountMismatch`, and one small batch of four committed).
+    #[test]
+    fn a_compaction_refused_part_way_gives_back_every_extent_its_parts_took() {
+        let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
+        let [mut control, mut db, mut control_emptied, mut emptied] =
+            dirs.each_ref().map(|dir| compacting_engine(dir.path()));
+        let held = rows(&mut db);
+        let refused = db.prepare_batch(&puts("r004", 60, 80));
+        assert!(
+            matches!(refused, Err(Error::LimitExceeded { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(rows(&mut db), held);
+        db.check_references().unwrap();
+        assert_eq!(small_commits(&mut control, 4), 4);
+        assert_eq!(small_commits(&mut db, 4), 4);
+        assert!(emptied.prepare_batch(&puts("r004", 60, 80)).is_err());
+        let expected = delete_then_checkpoint(&mut control_emptied, &held);
+        assert_eq!(delete_then_checkpoint(&mut emptied, &held), expected);
+    }
+
+    /// Unarmed: a [`Faults`] countdown that fails nothing.
+    const UNARMED: usize = usize::MAX;
+
+    /// The shard's device faults: the reads, and the writes, still to pass before one fails,
+    /// [`UNARMED`] for none; one failure an arming.
+    struct Faults {
+        reads: std::sync::atomic::AtomicUsize,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Faults {
+        /// Whether this call is the one `left` counts down to, disarming it when it is.
+        fn fails(left: &std::sync::atomic::AtomicUsize) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            left.fetch_update(SeqCst, SeqCst, |n| match n {
+                UNARMED => None,
+                0 => Some(UNARMED),
+                n => n.checked_sub(1),
+            }) == Ok(0)
+        }
+
+        fn injected(op: &'static str) -> hyper_block::DiskError {
+            hyper_block::DiskError::Io {
+                op,
+                path: std::path::PathBuf::new(),
+                source: std::io::Error::other(op),
+            }
+        }
+    }
+
+    /// The shard's own file, its reads and writes failed as its test's [`Faults`] are armed.
+    struct Faulty {
+        file: DeviceFile,
+        faults: &'static Faults,
+    }
+
+    impl BlockFile for Faulty {
+        fn alignment(&self) -> Alignment {
+            self.file.alignment()
+        }
+        fn len(&self) -> Result<u64, hyper_block::DiskError> {
+            self.file.len()
+        }
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), hyper_block::DiskError> {
+            if Faults::fails(&self.faults.reads) {
+                return Err(Faults::injected("a test's failed read"));
+            }
+            self.file.read_exact_at(buf, offset)
+        }
+        fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), hyper_block::DiskError> {
+            if Faults::fails(&self.faults.writes) {
+                return Err(Faults::injected("a test's failed write"));
+            }
+            self.file.write_all_at(buf, offset)
+        }
+        fn sync_data(&self) -> Result<(), hyper_block::DiskError> {
+            self.file.sync_data()
+        }
+    }
+
+    /// A store of 128 extents of two pages, an 8 KiB memtable and a trunk of fanout 2 with
+    /// 8-entry leaves over a [`Faulty`] file, fed rounds of 12 puts of 400 bytes split between
+    /// two leaves and stepped by budgets of 3 units until an inline compaction is left paused
+    /// part-way, holding extents no branch names yet: the engine, or `None` when 40 rounds left
+    /// none paused.
+    fn paused_compaction_engine(
+        dir: &std::path::Path,
+        faults: &'static Faults,
+    ) -> Option<ShardDb<Faulty>> {
+        let file = DeviceFile::open(
+            &dir.join("store"),
+            true,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+        )
+        .unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 128,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 8,
+        };
+        let mut db = ShardDb::create(Faulty { file, faults }, config, 8 * 1024, trunk).unwrap();
+        for round in 0..40u8 {
+            for index in 0..12u8 {
+                let side = if index % 2 == 0 { "a" } else { "z" };
+                let key = format!("{side}-{round:03}-{index:03}");
+                db.put(key.as_bytes(), &[round.wrapping_add(index); 400])
+                    .unwrap();
+            }
+            if round == 3 {
+                db.flush().unwrap();
+                db.check_references().unwrap();
+            }
+            if round >= 6 {
+                for _ in 0..6 {
+                    db.maintain(3).unwrap();
+                }
+                if db.check_references().is_err() {
+                    return Some(db);
+                }
+            }
+        }
+        None
+    }
+
+    /// Do: on engines left with an inline compaction paused part-way holding extents, fail the
+    /// shard's n-th read, and on twins its n-th write, for n from 0 through 7, during a flush;
+    /// then, where the flush was refused, check the store's extents, flush again and put a row.
+    /// Expect: every refused flush answers `Io`, after which the store names each extent it
+    /// holds once; after a failed read the next flush and put are admitted; after a failed write
+    /// the store is fenced and refuses both `Io`. At least one refusal of each kind fell in the
+    /// trunk's drain (A-946 R28 b1: before, a drain refused `Io` returned without giving up the
+    /// paused task, whose parts' extents no branch named, `CountMismatch`, at the first read and
+    /// the third write).
+    #[test]
+    fn a_flush_refused_by_the_device_gives_back_every_extent_a_paused_compaction_holds() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut refused = [0usize; 2];
+        for (kind, reads) in [true, false].into_iter().enumerate() {
+            for nth in 0..8usize {
+                let dir = tempfile::tempdir().unwrap();
+                let faults: &'static Faults = Box::leak(Box::new(Faults {
+                    reads: UNARMED.into(),
+                    writes: UNARMED.into(),
+                }));
+                let mut db = paused_compaction_engine(dir.path(), faults)
+                    .unwrap_or_else(|| panic!("reads={reads} nth={nth}: no compaction paused"));
+                let armed = if reads { &faults.reads } else { &faults.writes };
+                armed.store(nth, SeqCst);
+                let flushed = db.flush();
+                armed.store(UNARMED, SeqCst);
+                if flushed.is_ok() {
+                    continue;
+                }
+                assert!(
+                    matches!(flushed, Err(Error::Io { .. })),
+                    "reads={reads} nth={nth}: {flushed:?}"
+                );
+                refused[kind] += 1;
+                db.check_references()
+                    .unwrap_or_else(|e| panic!("reads={reads} nth={nth}: {e:?}"));
+                let (flushed_again, put) = (db.flush(), db.put(b"after", b"v"));
+                if reads {
+                    assert_eq!(flushed_again, Ok(()), "nth={nth}");
+                    assert_eq!(put, Ok(()), "nth={nth}");
+                } else {
+                    assert!(matches!(flushed_again, Err(Error::Io { .. })), "nth={nth}");
+                    assert!(matches!(put, Err(Error::Io { .. })), "nth={nth}");
+                }
+                db.check_references()
+                    .unwrap_or_else(|e| panic!("reads={reads} nth={nth}: {e:?}"));
+            }
+        }
+        assert!(
+            refused.iter().all(|&n| n > 0),
+            "no flush was refused: {refused:?}"
+        );
+    }
+
+    /// A batch of `keys` puts tagged `tag`, alternating between keys below and above every other
+    /// batch's, so the trunk's two leaves each take half; each value `bytes` long.
+    fn two_leaf_batch(tag: &str, keys: u64, bytes: usize) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+        (0..keys)
+            .map(|index| {
+                let side = if index % 2 == 0 { "a" } else { "z" };
+                (
+                    format!("{side}-{tag}-{index:05}").into_bytes(),
+                    Some(vec![0x5a; bytes]),
+                )
+            })
+            .collect()
+    }
+
+    /// A store of 12 extents of two pages, a 2 KiB memtable and a trunk of fanout 2 with
+    /// 16-entry leaves, holding five batches of 30 puts past the memtable split between two
+    /// leaves: the next batch's flush plans a compaction for each of the root's two pivots.
+    fn two_leaf_engine(dir: &std::path::Path) -> ShardDb<DeviceFile> {
+        let file = DeviceFile::open(
+            &dir.join("store"),
+            true,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+        )
+        .unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 12,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        };
+        let mut db = ShardDb::create(file, config, 2048, trunk).unwrap();
+        for round in 0..5u64 {
+            commit(&mut db, &two_leaf_batch(&format!("{round:03}"), 30, 60));
+        }
+        db
+    }
+
+    /// Do: on a store of 12 extents whose trunk has two leaves, prepare a batch past the
+    /// memtable whose room-making compactions finish one pivot's task and are refused the
+    /// extents for the next; then flush and checkpoint; and on a twin after the same refusal,
+    /// commit small batches. Each against a twin never refused.
+    /// Expect: the batch is refused `LimitExceeded` with every row as before; the store names
+    /// each extent it holds once; the flush and the checkpoint answer as on the twin, each
+    /// leaving every extent named once; as many small batches commit as on the twin (A-946 R23,
+    /// the R22 review's p1: before, the finished task stayed unapplied, the extents of the parts
+    /// it built named by no branch, `CountMismatch`).
+    #[test]
+    fn a_refusal_after_a_finished_compaction_applies_the_finished_one() {
+        let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
+        let [mut control, mut db, mut control_small, mut small] =
+            dirs.each_ref().map(|dir| two_leaf_engine(dir.path()));
+        let held = rows(&mut db);
+        let trigger = two_leaf_batch("trig", 30, 60);
+        for refused in [db.prepare_batch(&trigger), small.prepare_batch(&trigger)] {
+            assert!(
+                matches!(refused, Err(Error::LimitExceeded { .. })),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(rows(&mut db), held);
+        db.check_references().unwrap();
+        assert_eq!(db.flush(), control.flush());
+        db.check_references().unwrap();
+        assert_eq!(db.checkpoint(42), control.checkpoint(42));
+        db.check_references().unwrap();
+        assert_eq!(rows(&mut db), held);
+        assert_eq!(
+            small_commits(&mut small, 10),
+            small_commits(&mut control_small, 10)
+        );
+    }
+
+    /// 36 puts of 100 bytes, nine to each of four leaves' key ranges, numbered from `first`.
+    fn four_leaf_batch(first: u64) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+        ["a", "g", "n", "z"]
+            .iter()
+            .cycle()
+            .zip(0..36u64)
+            .map(|(side, index)| {
+                (
+                    format!("{side}-{:05}", first + index).into_bytes(),
+                    Some(vec![0x7e; 100]),
+                )
+            })
+            .collect()
+    }
+
+    /// A store of 19 extents of two pages, a 2 KiB memtable and a trunk of fanout 2 with
+    /// 16-entry leaves, holding seven batches of `four_leaf_batch`: three of new keys, so the
+    /// leaves split, then four overwriting the first batch's keys.
+    fn four_leaf_engine(dir: &std::path::Path) -> ShardDb<DeviceFile> {
+        let file = DeviceFile::open(
+            &dir.join("store"),
+            true,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+        )
+        .unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 19,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        };
+        let mut db = ShardDb::create(file, config, 2048, trunk).unwrap();
+        for round in 0..7u64 {
+            let first = if round < 3 { round * 12 } else { 0 };
+            commit(&mut db, &four_leaf_batch(first));
+        }
+        db
+    }
+
+    /// Do: on a store of 19 extents whose trunk has four leaves, prepare a batch overwriting the
+    /// first batch's keys, whose room-making drain finishes one task and is refused the extents
+    /// for the next after that task freed some; commit it; then flush and checkpoint.
+    /// Expect: the batch is admitted, the drain going on past the refusal its own freed extents
+    /// answer; the store names each extent it holds once; every row reads as the batch wrote it
+    /// over the rows before; the flush and the checkpoint answer `Ok` or `LimitExceeded` (the
+    /// batch's rows now in, 19 extents may not hold every memtable packed), each leaving every
+    /// extent named once and every row as committed (A-946 R25, the R24 review's suggestion 1: before,
+    /// the drain answered the refusal at once and the batch was refused, where a second drain
+    /// would have finished; A-946 R23, the R22 review's p1c: before that, the finished task was
+    /// never applied, `CountMismatch`, and five flushes in a row were refused `LimitExceeded`).
+    #[test]
+    fn a_refusal_after_a_finished_compaction_leaves_room_to_flush_and_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = four_leaf_engine(dir.path());
+        let mut expected = rows(&mut db);
+        let batch = four_leaf_batch(0);
+        let prepared = db.prepare_batch(&batch);
+        assert!(prepared.is_ok(), "{prepared:?}");
+        db.commit_batch(prepared.unwrap(), &batch).unwrap();
+        for (key, value) in &batch {
+            expected.insert(key.clone(), value.clone().unwrap());
+        }
+        assert_eq!(rows(&mut db), expected);
+        db.check_references().unwrap();
+        let flushed = db.flush();
+        named_after(&db, flushed, "flush");
+        assert_eq!(rows(&mut db), expected);
+        let checkpointed = db.checkpoint(42);
+        named_after(&db, checkpointed, "checkpoint");
+        assert_eq!(rows(&mut db), expected);
+    }
+
+    /// An engine as [`two_leaf_engine`] builds, at `max_extents` extents; none when the five
+    /// batches do not fit.
+    fn two_leaf_engine_of(dir: &std::path::Path, max_extents: u64) -> Option<ShardDb<DeviceFile>> {
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        };
+        let mut db = ShardDb::create(device(&dir.join("store"), true), config, 2048, trunk).ok()?;
+        for round in 0..5u64 {
+            let batch = two_leaf_batch(&format!("{round:03}"), 30, 60);
+            let prepared = db.prepare_batch(&batch).ok()?;
+            db.commit_batch(prepared, &batch).unwrap();
+        }
+        Some(db)
+    }
+
+    fn device(path: &std::path::Path, create: bool) -> DeviceFile {
+        DeviceFile::open(
+            path,
+            create,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Do: on stores of 13 to 18 extents whose trunk has two leaves, hand maintenance to the
+    /// workers and prepare a batch past the memtable, whose room-making jobs are refused their
+    /// grants for want of extents while another job is out; then flush.
+    /// Expect: wherever the batch is refused `LimitExceeded`, the flush answers `Ok` or
+    /// `LimitExceeded`, leaves no job out, every extent named once and every row as before
+    /// (A-946 R24, the R23 review's p1b: before, each pass was refused handing out the next job
+    /// before it took the one out, whose result and extents stayed held for good: `CountMismatch`,
+    /// and every flush, maintenance and checkpoint refused).
+    #[test]
+    fn a_grant_refused_while_a_job_is_out_waits_for_that_jobs_result() {
+        let mut refusals = 0;
+        for max_extents in 13..=18u64 {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(mut db) = two_leaf_engine_of(dir.path(), max_extents) else {
+                continue;
+            };
+            let path = dir.path().join("store");
+            db.set_workers(move || Ok(device(&path, false))).unwrap();
+            let held = rows(&mut db);
+            let refused = db.prepare_batch(&two_leaf_batch("trig", 30, 60));
+            if !matches!(refused, Err(Error::LimitExceeded { .. })) {
+                continue;
+            }
+            refusals += 1;
+            let flushed = db.flush();
+            assert!(
+                matches!(flushed, Ok(()) | Err(Error::LimitExceeded { .. })),
+                "{max_extents}: {flushed:?}"
+            );
+            assert!(!db.trunk.workers_out(), "{max_extents}");
+            db.check_references().unwrap();
+            assert_eq!(rows(&mut db), held, "{max_extents}");
+        }
+        assert!(refusals > 0, "no store size refused the batch");
+    }
+
+    /// Every extent `store` holds named once by its map, `trunk`'s image or one of its
+    /// branches, each held once: the rule [`ShardDb::check_references`] holds a shard to.
+    fn trunk_names_every_extent(store: &Store<DeviceFile>, trunk: &Trunk) -> bool {
+        let mut named = std::collections::BTreeSet::from([0u64]);
+        let branches = trunk.branches();
+        let all = store
+            .map_extents()
+            .iter()
+            .chain(trunk.image_extents())
+            .chain(branches.iter().flat_map(|b| b.extents.iter()));
+        for &e in all {
+            if !named.insert(e) {
+                return false;
+            }
+        }
+        let held: Vec<(usize, u32)> = store
+            .refs()
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, c)| c > 0)
+            .collect();
+        held.len() == named.len()
+            && held
+                .iter()
+                .all(|&(e, c)| c == 1 && named.contains(&u64::try_from(e).unwrap()))
+    }
+
+    /// A trunk of fanout 2 with 16-entry leaves over a store of `max_extents` extents, holding
+    /// five branches of 30 puts split between two leaves, the last not yet compacted, and a
+    /// sixth just added; none when they do not fit.
+    fn two_leaf_trunk(
+        path: &std::path::Path,
+        max_extents: u64,
+    ) -> Option<(Store<DeviceFile>, Trunk)> {
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents,
+        };
+        let mut store = Store::create(device(path, true), config).ok()?;
+        let mut trunk = Trunk::new(TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        })
+        .unwrap();
+        for round in 0..6u64 {
+            let tag = if round < 5 {
+                format!("{round:03}")
+            } else {
+                "extra".into()
+            };
+            let batch = two_leaf_batch(&tag, 30, 60);
+            let mut b = crate::branch::Builder::new(
+                &mut store,
+                crate::branch::filter::Keys::Exactly(u64::try_from(batch.len()).unwrap()),
+            )
+            .ok()?;
+            for (k, v) in &batch {
+                b.add(&mut store, k, Op::Put, v.as_deref().unwrap()).ok()?;
+            }
+            trunk.add(b.finish(&mut store).ok()?);
+            if round < 4 {
+                trunk.drain(&mut store).ok()?;
+            }
+        }
+        (trunk.shape().unwrap().2 >= 2).then_some((store, trunk))
+    }
+
+    /// Do: on stores of 14 to 19 extents, a trunk of two leaves with two branches to compact
+    /// hands its jobs to one worker, steps once, then drains twice; where the drain is
+    /// admitted, its inline twin drains too.
+    /// Expect: the drain answers `Ok` or `LimitExceeded`, the second as the first, with no job
+    /// out and every extent named once; an admitted drain's twin is admitted with every extent
+    /// named once (A-946 R24, the R23 review's p1c: before, with the one worker's job out, every
+    /// step was refused the next job's grant before it took the first job's result, the job out
+    /// for good and `CountMismatch`). A worker's grant holds a job's extents up front, an inline
+    /// compaction takes them as it writes, so the twin may drain where the pool is refused
+    /// (measured at 16 to 18 extents).
+    #[test]
+    fn one_worker_drains_or_refuses_with_no_job_out() {
+        let mut drained = 0;
+        for max_extents in 14..=19u64 {
+            let dir = tempfile::tempdir().unwrap();
+            let (Some((mut store, mut trunk)), Some((mut twin_store, mut twin))) = (
+                two_leaf_trunk(&dir.path().join("pooled"), max_extents),
+                two_leaf_trunk(&dir.path().join("inline"), max_extents),
+            ) else {
+                continue;
+            };
+            let path = dir.path().join("pooled");
+            let config = store.config();
+            let spawn: crate::trunk::pool::Spawn = Box::new(move |seat| {
+                let file = device(&path, false);
+                std::thread::Builder::new()
+                    .spawn(move || crate::trunk::pool::serve(file, config, seat))
+                    .map_err(|e| Error::Io {
+                        op: "spawn a maintenance worker",
+                        detail: e.to_string(),
+                    })
+            });
+            trunk.set_pool(crate::trunk::pool::Pool::new(spawn, 1).unwrap());
+            let stepped = trunk.step(&mut store, 1);
+            assert!(
+                matches!(stepped, Ok(_) | Err(Error::LimitExceeded { .. })),
+                "{max_extents}: {stepped:?}"
+            );
+            drained += 1;
+            let first = trunk.drain(&mut store);
+            assert!(
+                matches!(first, Ok(()) | Err(Error::LimitExceeded { .. })),
+                "{max_extents}: {first:?}"
+            );
+            assert!(!trunk.workers_out(), "{max_extents}");
+            assert!(trunk_names_every_extent(&store, &trunk), "{max_extents}");
+            assert_eq!(trunk.drain(&mut store), first, "{max_extents}");
+            if first.is_ok() {
+                assert_eq!(twin.drain(&mut twin_store), Ok(()), "{max_extents}");
+                assert!(
+                    trunk_names_every_extent(&twin_store, &twin),
+                    "{max_extents}"
+                );
+            }
+        }
+        assert!(drained > 0, "no store size held the trunk");
+    }
+
+    /// `count` puts of 90 bytes over 160 keys spread across four leaves' key ranges, from the
+    /// first, until one is refused: the put refused, if any.
+    fn spread_puts(db: &mut ShardDb<DeviceFile>, count: u64) -> Option<u64> {
+        (0..count).find(|&i| {
+            let key = format!("{}-{:05}", side(i), i % 160).into_bytes();
+            db.put(&key, &[u8::try_from(i & 0xff).unwrap(); 90])
+                .is_err()
+        })
+    }
+
+    /// The first letter of the `i`th key's leaf range, four in turn.
+    fn side(i: u64) -> &'static str {
+        match i % 4 {
+            0 => "a",
+            1 => "g",
+            2 => "n",
+            _ => "z",
+        }
+    }
+
+    /// `answer`, a flush's, maintenance's or checkpoint's, is admitted or refused for want of
+    /// extents, and leaves every extent named once.
+    fn named_after(db: &ShardDb<DeviceFile>, answer: Result<(), Error>, what: &str) {
+        assert!(
+            matches!(answer, Ok(()) | Err(Error::LimitExceeded { .. })),
+            "{what}: {answer:?}"
+        );
+        db.check_references()
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    }
+
+    /// Do: on a shard with no workers, 257 puts admitted at 24 extents, and puts until one is
+    /// refused at 20, 21 and 22; then flush, maintain all, checkpoint, and prepare a batch of
+    /// deletes.
+    /// Expect: each answers `Ok` or `LimitExceeded` and leaves every extent named once (A-946
+    /// R24, the R23 review's p2: before, a compaction paused part-way held its parts' extents,
+    /// unnamed, while each of them was refused finishing the packing memtable first, and,
+    /// below 23 extents, while the root's compaction stepped first was refused before the paused
+    /// one was stepped: `CountMismatch` for good).
+    #[test]
+    fn a_packing_refused_room_pays_the_older_trunk_first() {
+        for (max_extents, puts) in [(24u64, 257u64), (20, 800), (21, 800), (22, 800)] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = Config {
+                page_size: 4096,
+                extent_pages: 2,
+                max_extents,
+            };
+            let trunk = TrunkConfig {
+                fanout: 2,
+                leaf_entries: 16,
+            };
+            let mut db =
+                ShardDb::create(device(&dir.path().join("store"), true), config, 2048, trunk)
+                    .unwrap();
+            let refused = spread_puts(&mut db, puts);
+            assert_eq!(
+                refused.is_none(),
+                max_extents == 24,
+                "{max_extents}: {refused:?}"
+            );
+            let flushed = db.flush();
+            named_after(&db, flushed, "flush");
+            let maintained = db.maintain(u64::MAX).map(|_| ());
+            named_after(&db, maintained, "maintain");
+            let checkpointed = db.checkpoint(99);
+            named_after(&db, checkpointed, "checkpoint");
+            let deletes: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..20u64)
+                .map(|i| (format!("{}-{i:05}", side(i)).into_bytes(), None))
+                .collect();
+            let prepared = db.prepare_batch(&deletes);
+            let answer = match prepared {
+                Ok(prepared) => db.commit_batch(prepared, &deletes),
+                Err(error) => Err(error),
+            };
+            named_after(&db, answer, "a batch of deletes");
+        }
+    }
+
+    /// A branch of `batch` built in `store`.
+    fn branch_of(
+        store: &mut Store<impl BlockFile>,
+        batch: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Branch {
+        let mut b = crate::branch::Builder::new(
+            store,
+            crate::branch::filter::Keys::Exactly(u64::try_from(batch.len()).unwrap()),
+        )
+        .unwrap();
+        for (k, v) in batch {
+            match v {
+                Some(v) => b.add(store, k, Op::Put, v).unwrap(),
+                None => b.add(store, k, Op::Delete, &[]).unwrap(),
+            }
+        }
+        b.finish(store).unwrap()
+    }
+
+    /// Round `round`'s 30 puts, each `bytes` bytes of `byte`, spread over four leaves' ranges.
+    fn spread_batch(round: u64, byte: u8, bytes: usize) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+        (0..30u64)
+            .map(|i| {
+                (
+                    format!("{}-{round:03}-{i:05}", side(i)).into_bytes(),
+                    Some(vec![byte; bytes]),
+                )
+            })
+            .collect()
+    }
+
+    /// Do: on a file kept as segments, whose store grows in place, at 23 extents, drain four
+    /// batches into a trunk of fanout 2, then add a batch at a time and step it five units at a
+    /// time until the trunk's extents are not all named (a compaction paused part-way); then
+    /// add a small batch and drain twice.
+    /// Expect: each drain answers `Ok` or `LimitExceeded`, and after each every extent the store
+    /// holds is named once (A-946 R25, the R24 review's b1: before, the root's compaction was
+    /// refused its growth in place and the refusal answered at once, the other pass's paused
+    /// compaction never stepped: its parts' extents named by nothing after both drains).
+    #[test]
+    fn a_growth_refused_in_place_steps_the_other_pass_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = hyper_block::segmented::SegmentedFile::create(
+            &dir.path().join("store"),
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+            1 << 10,
+        )
+        .unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 23,
+        };
+        let mut store = Store::create(file, config).unwrap();
+        assert!(store.grows_in_place(), "the store does not grow in place");
+        let _ = store.grow_now(23);
+        let mut trunk = Trunk::new(TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        })
+        .unwrap();
+        for round in 0..4u64 {
+            trunk.add(branch_of(&mut store, &spread_batch(round, 0x42, 70)));
+            trunk.drain(&mut store).unwrap();
+        }
+        let mut paused = false;
+        'rounds: for round in 4..7u64 {
+            trunk.add(branch_of(&mut store, &spread_batch(round, 0x43, 70)));
+            for _ in 0..15 {
+                let _ = trunk.step(&mut store, 5);
+                if !trunk_names_every_extent_in(&store, &trunk) {
+                    paused = true;
+                    break 'rounds;
+                }
+            }
+        }
+        assert!(paused, "no step left a compaction paused part-way");
+        let extra: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..8u64)
+            .map(|j| {
+                (
+                    format!("{}-extra-{j:03}", side(j)).into_bytes(),
+                    Some(vec![0x55; 90]),
+                )
+            })
+            .collect();
+        trunk.add(branch_of(&mut store, &extra));
+        for drain in 0..2 {
+            let drained = trunk.drain(&mut store);
+            assert!(
+                matches!(drained, Ok(()) | Err(Error::LimitExceeded { .. })),
+                "drain {drain}: {drained:?}"
+            );
+            assert!(
+                trunk_names_every_extent_in(&store, &trunk),
+                "drain {drain}: an extent named by nothing"
+            );
+        }
+    }
+
+    /// [`trunk_names_every_extent`] over any file.
+    fn trunk_names_every_extent_in(store: &Store<impl BlockFile>, trunk: &Trunk) -> bool {
+        let mut named = std::collections::BTreeSet::from([0u64]);
+        let branches = trunk.branches();
+        let all = store
+            .map_extents()
+            .iter()
+            .chain(trunk.image_extents())
+            .chain(branches.iter().flat_map(|b| b.extents.iter()));
+        for &e in all {
+            if !named.insert(e) {
+                return false;
+            }
+        }
+        let held: Vec<(usize, u32)> = store
+            .refs()
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, c)| c > 0)
+            .collect();
+        held.len() == named.len()
+            && held
+                .iter()
+                .all(|&(e, c)| c == 1 && named.contains(&u64::try_from(e).unwrap()))
+    }
+
+    /// Do: on a shard with no workers at 20 extents, puts until one is refused, then six idle
+    /// steps, each may wait.
+    /// Expect: each step answers a count or `LimitExceeded`, and after them every extent the
+    /// shard holds is named once and every row put reads as put (A-946 R25, the R24 review's
+    /// b2: before, each idle step was refused packing the packing memtable and never stepped
+    /// the trunk, whose paused compaction held its parts' extents: `CountMismatch` for good).
+    #[test]
+    fn an_idle_step_refused_packing_steps_the_trunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 20,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        };
+        let mut db =
+            ShardDb::create(device(&dir.path().join("store"), true), config, 2048, trunk).unwrap();
+        let refused = spread_puts(&mut db, 800).unwrap();
+        let mut admitted = BTreeMap::new();
+        for i in 0..=refused {
+            admitted.insert(
+                format!("{}-{:05}", side(i), i % 160).into_bytes(),
+                vec![u8::try_from(i & 0xff).unwrap(); 90],
+            );
+        }
+        // The refused put's row is written before its share of the work owed is refused
+        // ([`ShardDb::apply`]), or not at all when its rotation was refused first.
+        let with_refused = admitted.clone();
+        admitted.remove(format!("{}-{:05}", side(refused), refused % 160).as_bytes());
+        for i in refused.saturating_sub(160)..refused {
+            admitted.insert(
+                format!("{}-{:05}", side(i), i % 160).into_bytes(),
+                vec![u8::try_from(i & 0xff).unwrap(); 90],
+            );
+        }
+        for step in 0..6 {
+            let stepped = db.idle_step(u64::MAX);
+            assert!(
+                matches!(stepped, Ok(_) | Err(Error::LimitExceeded { .. })),
+                "step {step}: {stepped:?}"
+            );
+        }
+        db.check_references().unwrap();
+        let read = rows(&mut db);
+        assert!(read == admitted || read == with_refused, "rows drifted");
+    }
+
+    /// Do: on a shard of 16 extents with packing workers and a 64 KiB memtable, puts of 2,040
+    /// bytes until one is refused, then flush; then prepare and commit a batch deleting one key,
+    /// delete another, and flush again.
+    /// Expect: the first flush is refused `LimitExceeded` with a frozen memtable put back for the
+    /// shard to pack (its sort's top-up refused for want of extents); the delete batch and the
+    /// delete are admitted; each flush leaves no job out and every extent named once; every row
+    /// reads as written, the two keys deleted (A-946 R25, the R24 review's b3: before, the
+    /// worker's refusal was latched as the shard's failure, and every later write, a one-key
+    /// delete among them, was refused for good).
+    #[test]
+    fn a_sort_refused_its_top_up_is_packed_again_not_latched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 16,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        };
+        let mut db = ShardDb::create(device(&path, true), config, 64 * 1024, trunk).unwrap();
+        db.set_workers(move || Ok(device(&path, false))).unwrap();
+        let mut expected = BTreeMap::new();
+        for i in 0..40u64 {
+            let key = format!("k-{i:05}").into_bytes();
+            let value = vec![u8::try_from(i & 0xff).unwrap(); 2040];
+            if db.put(&key, &value).is_err() {
+                break;
+            }
+            expected.insert(key, value);
+        }
+        let flushed = db.flush();
+        assert!(
+            matches!(flushed, Err(Error::LimitExceeded { .. })),
+            "{flushed:?}"
+        );
+        assert!(
+            db.frozen.front().is_some_and(|f| f.ticket.is_none()),
+            "no refused packing was put back for the shard"
+        );
+        assert!(!db.trunk.workers_out());
+        db.check_references().unwrap();
+        assert_eq!(rows(&mut db), expected);
+        let deletes = BTreeMap::from([(b"k-00000".to_vec(), None)]);
+        let prepared = db.prepare_batch(&deletes).unwrap();
+        db.commit_batch(prepared, &deletes).unwrap();
+        db.delete(b"k-00001").unwrap();
+        expected.remove(b"k-00000".as_slice());
+        expected.remove(b"k-00001".as_slice());
+        assert_eq!(rows(&mut db), expected);
+        let again = db.flush();
+        assert!(
+            matches!(again, Ok(()) | Err(Error::LimitExceeded { .. })),
+            "{again:?}"
+        );
+        assert!(!db.trunk.workers_out());
+        db.check_references().unwrap();
+        assert_eq!(rows(&mut db), expected);
+    }
+
+    /// Do: at 21 extents, a trunk of fanout 2 with 8-entry leaves over two leaves; three rounds
+    /// of deletes each stepped 20 units, a step of one, then a batch of 20 large puts added;
+    /// drain twice.
+    /// Expect: the second drain answers as the first, each leaving every extent named once
+    /// (A-946 R25, the R24 review's suggestion 1: before, the first drain was refused
+    /// `LimitExceeded` after its other pass had freed extents, and the second, at once, was
+    /// admitted).
+    #[test]
+    fn a_drain_refused_after_freeing_extents_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 21,
+        };
+        let mut store = Store::create(device(&dir.path().join("store"), true), config).unwrap();
+        let mut trunk = Trunk::new(TrunkConfig {
+            fanout: 2,
+            leaf_entries: 8,
+        })
+        .unwrap();
+        let mut first: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..8u64)
+            .map(|i| (format!("a-{i:04}").into_bytes(), Some(vec![0x11; 100])))
+            .collect();
+        first.extend((0..14u64).map(|i| (format!("z-{i:04}").into_bytes(), Some(vec![0x22; 900]))));
+        trunk.add(branch_of(&mut store, &first));
+        trunk.drain(&mut store).unwrap();
+        if trunk.shape().unwrap().2 < 2 {
+            let second: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (8..16u64)
+                .map(|i| (format!("a-{i:04}").into_bytes(), Some(vec![0x11; 100])))
+                .collect();
+            trunk.add(branch_of(&mut store, &second));
+            trunk.drain(&mut store).unwrap();
+        }
+        for round in 0..3u64 {
+            let mut deletes: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..14u64)
+                .map(|i| (format!("z-{i:04}").into_bytes(), None))
+                .collect();
+            deletes.insert(format!("z-keep-{round}").into_bytes(), Some(vec![0x33; 10]));
+            trunk.add(branch_of(&mut store, &deletes));
+            trunk.step(&mut store, 20).unwrap();
+        }
+        let _ = trunk.step(&mut store, 1);
+        let big: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..20u64)
+            .map(|i| (format!("a-big-{i:04}").into_bytes(), Some(vec![0x99; 800])))
+            .collect();
+        trunk.add(branch_of(&mut store, &big));
+        let drained = trunk.drain(&mut store);
+        assert!(
+            matches!(drained, Ok(()) | Err(Error::LimitExceeded { .. })),
+            "{drained:?}"
+        );
+        assert!(trunk_names_every_extent(&store, &trunk));
+        assert_eq!(trunk.drain(&mut store), drained);
+        assert!(trunk_names_every_extent(&store, &trunk));
+    }
+
+    /// Do: at 14 extents, a trunk of fanout 2 with 8-entry leaves over a branch of 22 puts,
+    /// drained; three rounds of deletes, each stepped ten units; drain twice.
+    /// Expect: the second drain answers as the first, each leaving every extent named once
+    /// (A-946, the R25 review's p6: before, the first drain was refused `LimitExceeded` after a
+    /// pass applied a compaction that left the store fewer extents free than before, and the
+    /// second, at once, was admitted).
+    #[test]
+    fn a_drain_refused_after_a_compaction_at_a_loss_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 14,
+        };
+        let mut store = Store::create(device(&dir.path().join("store"), true), config).unwrap();
+        let mut trunk = Trunk::new(TrunkConfig {
+            fanout: 2,
+            leaf_entries: 8,
+        })
+        .unwrap();
+        let mut first: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..8u64)
+            .map(|i| (format!("a-{i:04}").into_bytes(), Some(vec![0x11; 100])))
+            .collect();
+        first.extend((0..14u64).map(|i| (format!("z-{i:04}").into_bytes(), Some(vec![0x22; 900]))));
+        trunk.add(branch_of(&mut store, &first));
+        assert!(matches!(
+            trunk.drain(&mut store),
+            Ok(()) | Err(Error::LimitExceeded { .. })
+        ));
+        for round in 0..3u64 {
+            let mut deletes: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..14u64)
+                .map(|i| (format!("z-{i:04}").into_bytes(), None))
+                .collect();
+            deletes.insert(format!("z-keep-{round}").into_bytes(), Some(vec![0x33; 10]));
+            let Some(branch) = try_branch_of(&mut store, &deletes) else {
+                break;
+            };
+            trunk.add(branch);
+            assert!(matches!(
+                trunk.step(&mut store, 10),
+                Ok(_) | Err(Error::LimitExceeded { .. })
+            ));
+        }
+        let drained = trunk.drain(&mut store);
+        assert!(
+            matches!(drained, Ok(()) | Err(Error::LimitExceeded { .. })),
+            "{drained:?}"
+        );
+        assert!(trunk_names_every_extent(&store, &trunk));
+        assert_eq!(trunk.drain(&mut store), drained);
+        assert!(trunk_names_every_extent(&store, &trunk));
+    }
+
+    /// [`branch_of`], or none when the store refuses it, every extent its builder took given back.
+    fn try_branch_of(
+        store: &mut Store<impl BlockFile>,
+        batch: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Option<Branch> {
+        let keys = crate::branch::filter::Keys::Exactly(u64::try_from(batch.len()).unwrap());
+        let mut b = crate::branch::Builder::new(store, keys).ok()?;
+        for (k, v) in batch {
+            let added = match v {
+                Some(v) => b.add(store, k, Op::Put, v),
+                None => b.add(store, k, Op::Delete, &[]),
+            };
+            if added.is_err() {
+                b.abort(store).unwrap();
+                return None;
+            }
+        }
+        b.finish(store).ok()
+    }
+
+    /// The R26 review's drain fixture for `seed` at `max_extents`: a branch of `a` and wider `z`
+    /// puts drained, then rounds of a branch deleting every `z` key and keeping one more, each
+    /// stepped by a budget the seed picks; the trunk and store left for a drain. None when the
+    /// store refuses the first branch.
+    fn deleted_rounds(
+        dir: &std::path::Path,
+        seed: u64,
+        max_extents: u64,
+    ) -> Option<(Store<DeviceFile>, Trunk)> {
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents,
+        };
+        let mut store = Store::create(device(&dir.join("store"), true), config).unwrap();
+        let pick =
+            |list: [u64; 4], at: u64| list.get(usize::try_from(at % 4).unwrap()).copied().unwrap();
+        let mut trunk = Trunk::new(TrunkConfig {
+            fanout: 2,
+            leaf_entries: pick([6, 8, 10, 12], seed),
+        })
+        .unwrap();
+        let width = usize::try_from(pick([600, 900, 1150, 1400], seed / 3)).unwrap();
+        let mut batch: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..pick([5, 8, 12, 16], seed / 4))
+            .map(|i| (format!("a-{i:04}").into_bytes(), Some(vec![17; 100])))
+            .collect();
+        let wide = pick([10, 14, 18, 22], seed / 16);
+        batch.extend((0..wide).map(|i| (format!("z-{i:04}").into_bytes(), Some(vec![34; width]))));
+        trunk.add(try_branch_of(&mut store, &batch)?);
+        assert!(matches!(
+            trunk.drain(&mut store),
+            Ok(()) | Err(Error::LimitExceeded { .. })
+        ));
+        for round in 0..3 + seed % 4 {
+            let mut deletes: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..wide)
+                .map(|i| (format!("z-{i:04}").into_bytes(), None))
+                .collect();
+            deletes.insert(format!("z-keep-{round}").into_bytes(), Some(vec![51; 10]));
+            let Some(branch) = try_branch_of(&mut store, &deletes) else {
+                break;
+            };
+            trunk.add(branch);
+            let stepped = trunk.step(&mut store, pick([1, 6, 10, 16], seed / 5));
+            assert!(
+                matches!(stepped, Ok(_) | Err(Error::LimitExceeded { .. })),
+                "{stepped:?}"
+            );
+        }
+        Some((store, trunk))
+    }
+
+    /// Do: [`deleted_rounds`] at seed 5 and 15 extents (a two-pass budget over 8-entry leaves),
+    /// drained twice.
+    /// Expect: the second drain answers as the first, each leaving every extent named once
+    /// (A-946, the R26 review's b3 and its drain-variants sweep: before, the first drain was
+    /// refused `LimitExceeded` after a pass whose compaction set a child to be looked at, work
+    /// the debt does not count, and the second was admitted).
+    #[test]
+    fn a_drain_refused_after_its_pass_set_a_node_to_look_at_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, mut trunk) = deleted_rounds(dir.path(), 5, 15).unwrap();
+        let drained = trunk.drain(&mut store);
+        assert!(
+            matches!(drained, Ok(()) | Err(Error::LimitExceeded { .. })),
+            "{drained:?}"
+        );
+        assert!(trunk_names_every_extent(&store, &trunk));
+        assert_eq!(trunk.drain(&mut store), drained);
+        assert!(trunk_names_every_extent(&store, &trunk));
+    }
+
+    /// Do: the R26 review's seeded trial 31: at 26 extents, a trunk of fanout 2 with 16-entry
+    /// leaves; rounds of puts over four key ranges or deletes of the keys put, each a branch
+    /// stepped one unit, as an xorshift generator seeded `0x9E37_79B9_7F4A_7C15` picks them;
+    /// drained twice.
+    /// Expect: the second drain answers as the first, each leaving every extent named once
+    /// (A-946, the R26 review's b3: before, the first was refused `LimitExceeded` after a pass
+    /// applied a compaction at no loss of extents and owing nothing, and the second freed
+    /// extents and was admitted).
+    #[test]
+    fn a_drain_refused_after_work_at_no_loss_goes_on() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut rounds = Vec::new();
+        for trial in 0..=31u64 {
+            next();
+            let count = 4 + next() % 6;
+            rounds = (0..count)
+                .map(|round| {
+                    (
+                        (next() % 3) == 0 && round > 0,
+                        6 + next() % 18,
+                        next() % 4,
+                        next() % 4,
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(trial <= 31);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 26,
+        };
+        let mut store = Store::create(device(&dir.path().join("store"), true), config).unwrap();
+        let mut trunk = Trunk::new(TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        })
+        .unwrap();
+        let mut live: Vec<Vec<u8>> = Vec::new();
+        for (index, &(deletes, keys, width, range)) in rounds.iter().enumerate() {
+            let mut batch = BTreeMap::new();
+            if deletes && !live.is_empty() {
+                for key in live.iter().take(usize::try_from(keys).unwrap()) {
+                    batch.insert(key.clone(), None);
+                }
+                batch.insert(format!("z-keep-{index}").into_bytes(), Some(vec![0x33; 16]));
+            } else {
+                let width = [80usize, 300, 700, 1100][usize::try_from(width).unwrap()];
+                for at in 0..keys {
+                    let prefix = ["a", "g", "n", "z"][usize::try_from((range + at) % 4).unwrap()];
+                    let key = format!("{prefix}-{index:02}-{at:03}").into_bytes();
+                    live.push(key.clone());
+                    let byte = (u8::try_from(index).unwrap() ^ u8::try_from(at).unwrap()) | 1;
+                    batch.insert(key, Some(vec![byte; width]));
+                }
+            }
+            let Some(branch) = try_branch_of(&mut store, &batch) else {
+                break;
+            };
+            trunk.add(branch);
+            let stepped = trunk.step(&mut store, 1);
+            assert!(
+                matches!(stepped, Ok(_) | Err(Error::LimitExceeded { .. })),
+                "{stepped:?}"
+            );
+        }
+        let drained = trunk.drain(&mut store);
+        assert!(
+            matches!(drained, Ok(()) | Err(Error::LimitExceeded { .. })),
+            "{drained:?}"
+        );
+        assert!(trunk_names_every_extent(&store, &trunk));
+        assert_eq!(trunk.drain(&mut store), drained);
+        assert!(trunk_names_every_extent(&store, &trunk));
+    }
+
+    /// Do: on a shard of 16 extents with packing workers and an 8 KiB memtable, puts of 1,000
+    /// bytes over four key ranges until one is refused; flush; then delete rows until a delete
+    /// is refused or ten are deleted, and flush again.
+    /// Expect: more than one memtable was frozen at once; each flush answers `Ok` or
+    /// `LimitExceeded`, leaves no job out and every extent the shard holds named once; every
+    /// row admitted reads as put, those deleted gone (A-946, the R25 review's p2: before, the
+    /// oldest memtable, its job refused, was packed again while younger memtables' jobs held
+    /// their grants, and refused before they were taken back: `CountMismatch` for good).
+    #[test]
+    fn a_refused_flush_with_younger_memtables_frozen_holds_no_extent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = worker_engine(&dir.path().join("store"), 16, 8192);
+        let mut admitted = puts_until_refused(&mut db, 1000);
+        assert!(
+            db.stats().0.frozen_most >= 2,
+            "no two memtables were frozen"
+        );
+        flush_holding_nothing(&mut db);
+        assert_reads(&mut db, &admitted, &[]);
+        let keys: Vec<Vec<u8>> = admitted.keys().take(10).cloned().collect();
+        let mut gone = Vec::new();
+        for key in keys {
+            admitted.remove(&key);
+            let deleted = db.delete(&key);
+            assert!(
+                matches!(deleted, Ok(()) | Err(Error::LimitExceeded { .. })),
+                "{deleted:?}"
+            );
+            if deleted.is_err() {
+                break;
+            }
+            gone.push(key);
+        }
+        flush_holding_nothing(&mut db);
+        assert_reads(&mut db, &admitted, &gone);
+    }
+
+    /// A shard at `max_extents` extents, its memtables of `memtable` bytes packed by workers.
+    fn worker_engine(
+        path: &std::path::Path,
+        max_extents: u64,
+        memtable: usize,
+    ) -> ShardDb<DeviceFile> {
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        };
+        let mut db = ShardDb::create(device(path, true), config, memtable, trunk).unwrap();
+        let workers = path.to_path_buf();
+        db.set_workers(move || Ok(device(&workers, false))).unwrap();
+        db
+    }
+
+    /// Puts rows of `bytes` bytes over four key ranges until one is refused `LimitExceeded`: the
+    /// rows admitted.
+    fn puts_until_refused(
+        db: &mut ShardDb<DeviceFile>,
+        bytes: usize,
+    ) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut admitted = BTreeMap::new();
+        for i in 0..300u64 {
+            let key = format!("{}-{i:05}", side(i)).into_bytes();
+            let value = vec![u8::try_from(i & 0xff).unwrap(); bytes];
+            let put = db.put(&key, &value);
+            if put.is_err() {
+                assert!(matches!(put, Err(Error::LimitExceeded { .. })), "{put:?}");
+                return admitted;
+            }
+            admitted.insert(key, value);
+        }
+        panic!("no put was refused");
+    }
+
+    /// Flushes `db`: the flush answers `Ok` or `LimitExceeded`, leaves no job out, and every
+    /// extent the shard holds is named once.
+    fn flush_holding_nothing(db: &mut ShardDb<DeviceFile>) {
+        let flushed = db.flush();
+        assert!(
+            matches!(flushed, Ok(()) | Err(Error::LimitExceeded { .. })),
+            "{flushed:?}"
+        );
+        assert!(!db.trunk.workers_out());
+        db.check_references().unwrap();
+    }
+
+    /// Every row of `admitted` reads as put, and no key of `gone` reads.
+    fn assert_reads(
+        db: &mut ShardDb<DeviceFile>,
+        admitted: &BTreeMap<Vec<u8>, Vec<u8>>,
+        gone: &[Vec<u8>],
+    ) {
+        let read = rows(db);
+        for (key, value) in admitted {
+            assert_eq!(read.get(key), Some(value), "{key:?}");
+        }
+        for key in gone {
+            assert!(!read.contains_key(key), "{key:?} deleted, read");
+        }
+    }
+
+    /// Do: on a file kept as segments, whose store grows in place, at 14 extents, with packing
+    /// workers and a 64 KiB memtable, puts of 2,040 bytes until one is refused, then flush, on a
+    /// thread the test waits for at most a minute.
+    /// Expect: the flush answers `Ok` or `LimitExceeded` and leaves no job out (A-946, the R25
+    /// review's p5: before, a worker's ask for more extents met a growth refused at the store's
+    /// bound, and the pool answered the shard with the refusal and the worker with nothing: the
+    /// worker waited for its answer and the flush for the worker, for good).
+    #[test]
+    fn a_workers_ask_refused_its_growth_is_answered() {
+        assert_segmented_flush_answers(14, 40);
+    }
+
+    /// Do: the scenario of [`a_workers_ask_refused_its_growth_is_answered`] with 30 puts, at
+    /// each bound from 12 to 19 extents.
+    /// Expect: every flush answers `Ok` or `LimitExceeded` with every extent named (A-946, the R26
+    /// review's b1: a growth admitted part of a worker's ask short of the store's bound, the pool
+    /// queued the rest for a growth the waiting shard never made, and 8 of 8 bounds hung).
+    #[test]
+    fn a_workers_ask_grown_part_way_is_answered() {
+        for max_extents in 12..=19 {
+            assert_segmented_flush_answers(max_extents, 30);
+        }
+    }
+
+    /// Three frozen memtables on `dir`'s shard: the oldest put back for the shard to pack, no job
+    /// out for it; a younger one whose job came back failed on the device, holding a grant of two
+    /// extents and one topped up to it; and the youngest, whose job came back packed with nothing
+    /// lost, holding a grant of one extent it left unused.
+    fn older_put_back_younger_failed(dir: &std::path::Path) -> ShardDb<DeviceFile> {
+        let mut db = engine(dir);
+        let mut frozen = Vec::new();
+        for key in [&b"older"[..], b"younger", b"youngest"] {
+            db.put(key, b"v").unwrap();
+            let fresh = db.fresh_mem().unwrap();
+            let mut mem = std::mem::replace(&mut db.mem, fresh);
+            mem.close();
+            frozen.push(mem);
+        }
+        let youngest = frozen.pop().unwrap();
+        let younger = frozen.pop().unwrap();
+        let older = frozen.pop().unwrap();
+        let ticket = Ticket { worker: 0, job: 1 };
+        let grant = db.store.grant(2).unwrap();
+        let topped = db.store.grant(1).unwrap();
+        let failure = Error::Io {
+            op: "write a packed branch",
+            detail: "injected".into(),
+        };
+        let since = std::time::Instant::now();
+        db.frozen.push_back(Frozen {
+            mem: older,
+            ticket: None,
+            grant: Vec::new(),
+            back: None,
+            since,
+            error: None,
+            sorting: 0,
+        });
+        db.frozen.push_back(Frozen {
+            mem: younger,
+            ticket: Some(ticket),
+            grant,
+            back: Some(Back {
+                ticket,
+                result: Err(failure),
+                kept: None,
+                physical_error: None,
+                topped,
+                sorted: None,
+                indexed: None,
+            }),
+            since,
+            error: None,
+            sorting: 0,
+        });
+        let packed = Ticket { worker: 1, job: 2 };
+        let unused = db.store.grant(1).unwrap();
+        let end = db.store.end();
+        db.frozen.push_back(Frozen {
+            mem: youngest,
+            ticket: Some(packed),
+            grant: unused.clone(),
+            back: Some(Back {
+                ticket: packed,
+                result: Ok(crate::trunk::pool::Output {
+                    parts: Vec::new(),
+                    unused,
+                    end,
+                    ns: 0,
+                    units: 0,
+                    read_wait_ns: 0,
+                    kept: None,
+                }),
+                kept: None,
+                physical_error: None,
+                topped: Vec::new(),
+                sorted: None,
+                indexed: None,
+            }),
+            since,
+            error: None,
+            sorting: 0,
+        });
+        db
+    }
+
+    /// Do: on a shard holding [`older_put_back_younger_failed`]'s two frozen memtables, retire
+    /// what is ready, check the extents named, then put.
+    /// Expect: the younger job's I/O failure is the answer, every extent is named once again,
+    /// and the put is refused with it (A-946, the R26 review's b2: the older memtable, which
+    /// retires nothing past it, hid the failure; the job's three extents stayed held,
+    /// `CountMismatch`, and later puts were admitted).
+    #[test]
+    fn a_younger_jobs_failure_is_answered_past_an_older_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = older_put_back_younger_failed(dir.path());
+        let retired = db.retire_ready();
+        assert!(matches!(retired, Err(Error::Io { .. })), "{retired:?}");
+        db.check_references().unwrap();
+        let put = db.put(b"after", b"v");
+        assert!(matches!(put, Err(Error::Io { .. })), "{put:?}");
+    }
+
+    /// Do: the same shard's younger memtables given up for the oldest's packing
+    /// ([`ShardDb::requeue_younger`]), then the extents checked and a put.
+    /// Expect: the same answers: a failed job is no refusal for want of extents to pack around.
+    #[test]
+    fn a_younger_jobs_failure_is_answered_when_the_oldest_wants_its_extents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = older_put_back_younger_failed(dir.path());
+        let requeued = db.requeue_younger(true);
+        assert!(matches!(requeued, Err(Error::Io { .. })), "{requeued:?}");
+        db.check_references().unwrap();
+        let put = db.put(b"after", b"v");
+        assert!(matches!(put, Err(Error::Io { .. })), "{put:?}");
+    }
+
+    /// Runs [`segmented_worker_flush`] on a thread waited for at most a minute: the flush
+    /// answers `Ok` or `LimitExceeded`, and every extent stays named.
+    fn assert_segmented_flush_answers(max_extents: u64, puts: u64) {
+        let (done, finished) = std::sync::mpsc::channel();
+        let flush =
+            std::thread::spawn(move || done.send(segmented_worker_flush(max_extents, puts)));
+        // A bound on a hang, not a speed: the flush takes milliseconds.
+        let flushed = finished.recv_timeout(std::time::Duration::from_secs(60));
+        assert!(
+            matches!(
+                flushed,
+                Ok((Ok(()) | Err(Error::LimitExceeded { .. }), Ok(())))
+            ),
+            "{max_extents} extents: {flushed:?}"
+        );
+        flush.join().unwrap().unwrap();
+    }
+
+    /// The scenario of [`a_workers_ask_refused_its_growth_is_answered`] up to its flush: the
+    /// flush's answer once no job is out, and the reference check after it.
+    fn segmented_worker_flush(
+        max_extents: u64,
+        puts: u64,
+    ) -> (Result<(), Error>, Result<(), Error>) {
+        use hyper_block::segmented::SegmentedFile;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let segments = |path: &std::path::Path, create: bool| {
+            let alignment = Alignment::new(4096).unwrap();
+            let opened = if create {
+                SegmentedFile::create(path, CachingRequest::Buffered, alignment, 1 << 10)
+            } else {
+                SegmentedFile::open(path, CachingRequest::Buffered, alignment, 1 << 10)
+            };
+            opened.map_err(|error| Error::Io {
+                op: "open a file kept as segments",
+                detail: error.to_string(),
+            })
+        };
+        let config = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents,
+        };
+        let trunk = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 16,
+        };
+        let file = segments(&path, true).unwrap();
+        let mut db = ShardDb::create(file, config, 64 * 1024, trunk).unwrap();
+        let workers = path.clone();
+        db.set_workers(move || segments(&workers, false)).unwrap();
+        for i in 0..puts {
+            let value = vec![u8::try_from(i & 0xff).unwrap(); 2040];
+            if db.put(format!("k-{i:05}").as_bytes(), &value).is_err() {
+                break;
+            }
+        }
+        let flushed = db.flush();
+        assert!(!db.trunk.workers_out());
+        (flushed, db.check_references())
+    }
+
+    /// Fault controls for a [`FaultySegmented`] wrapper around [`SegmentedFile`]: arms transient
+    /// `grow` or `write_whole` I/O failures without `Arc` or locks.
+    struct SegFaults {
+        fail_grow: std::sync::atomic::AtomicBool,
+        fail_write_whole: std::sync::atomic::AtomicBool,
+        grow_calls: std::sync::atomic::AtomicUsize,
+        grow_hits: std::sync::atomic::AtomicUsize,
+        write_whole_hits: std::sync::atomic::AtomicUsize,
+    }
+
+    struct FaultySegmented {
+        file: hyper_block::segmented::SegmentedFile,
+        faults: &'static SegFaults,
+    }
+
+    impl BlockFile for FaultySegmented {
+        fn alignment(&self) -> Alignment {
+            self.file.alignment()
+        }
+        fn layout_block(&self) -> Alignment {
+            self.file.layout_block()
+        }
+        fn len(&self) -> Result<u64, hyper_block::DiskError> {
+            self.file.len()
+        }
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), hyper_block::DiskError> {
+            self.file.read_exact_at(buf, offset)
+        }
+        fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), hyper_block::DiskError> {
+            self.file.write_all_at(buf, offset)
+        }
+        fn sync_data(&self) -> Result<(), hyper_block::DiskError> {
+            self.file.sync_data()
+        }
+        fn fills_new_space(&self) -> bool {
+            self.file.fills_new_space()
+        }
+        fn grows_by_segments(&self) -> bool {
+            self.file.grows_by_segments()
+        }
+        fn grow(&self, len: u64) -> Result<Option<u64>, hyper_block::DiskError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.faults.grow_calls.fetch_add(1, SeqCst);
+            if self.faults.fail_grow.load(SeqCst) {
+                self.faults.grow_hits.fetch_add(1, SeqCst);
+                return Err(Faults::injected("a test's failed segment grow"));
+            }
+            self.file.grow(len)
+        }
+        fn write_whole(
+            &self,
+            offset: u64,
+            copies: u64,
+            fill: &[u8],
+        ) -> Result<(), hyper_block::DiskError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.faults.fail_write_whole.load(SeqCst) {
+                self.faults.write_whole_hits.fetch_add(1, SeqCst);
+                return Err(Faults::injected("a test's failed write_whole"));
+            }
+            self.file.write_whole(offset, copies, fill)
+        }
+        fn segment_end(&self, offset: u64) -> Result<Option<u64>, hyper_block::DiskError> {
+            self.file.segment_end(offset)
+        }
+    }
+
+    fn run_transient_segment_io_case(fail_write_whole: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seg");
+        let faults: &'static SegFaults = Box::leak(Box::new(SegFaults {
+            fail_grow: false.into(),
+            fail_write_whole: false.into(),
+            grow_calls: 0.into(),
+            grow_hits: 0.into(),
+            write_whole_hits: 0.into(),
+        }));
+        let inner = hyper_block::segmented::SegmentedFile::create(
+            &path,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+            1 << 10,
+        )
+        .unwrap();
+        let mut db = ShardDb::create(
+            FaultySegmented {
+                file: inner,
+                faults,
+            },
+            Config {
+                page_size: 4096,
+                extent_pages: 2,
+                max_extents: 64,
+            },
+            4 * 1024,
+            TrunkConfig {
+                fanout: 2,
+                leaf_entries: 4,
+            },
+        )
+        .unwrap();
+        for i in 0..16u64 {
+            let side = if i % 2 == 0 { "a" } else { "z" };
+            db.put(format!("{side}-{i:04}").as_bytes(), &[7u8; 400])
+                .unwrap();
+        }
+        if fail_write_whole {
+            faults.fail_write_whole.store(true, SeqCst);
+        } else {
+            faults.fail_grow.store(true, SeqCst);
+        }
+        let mut hit = db.flush();
+        for extra in 0..50u64 {
+            if hit.is_err() {
+                break;
+            }
+            for j in 0..4u64 {
+                if let Err(error) = db.put(format!("m-{extra:03}-{j}").as_bytes(), &[8u8; 400]) {
+                    hit = Err(error);
+                    break;
+                }
+            }
+            if hit.is_ok() {
+                hit = db.flush();
+            }
+        }
+        assert!(matches!(hit, Err(Error::Io { .. })), "{hit:?}");
+        let hits = if fail_write_whole {
+            faults.write_whole_hits.load(SeqCst)
+        } else {
+            faults.grow_hits.load(SeqCst)
+        };
+        assert!(hits > 0, "fault never fired");
+        let calls_after_io = faults.grow_calls.load(SeqCst);
+        if fail_write_whole {
+            let pending = db.store.segments().unwrap().pending.unwrap();
+            assert!(
+                pending.added,
+                "segment added before write_whole must stay marked added"
+            );
+        }
+        faults.fail_grow.store(false, SeqCst);
+        faults.fail_write_whole.store(false, SeqCst);
+        if fail_write_whole {
+            // Admitting the already-added pending segment must only zero-fill it, never re-grow.
+            db.store.grow_now(1).unwrap();
+            assert_eq!(
+                faults.grow_calls.load(SeqCst),
+                calls_after_io,
+                "retrying an added segment must only zero-fill, not re-grow"
+            );
+            assert!(db.store.segments().unwrap().pending.is_none());
+        }
+        db.flush().unwrap();
+        for j in 0..24u64 {
+            db.put(format!("post-{j:04}").as_bytes(), &[42u8; 700])
+                .unwrap();
+        }
+        db.flush().unwrap();
+        db.check_references().unwrap();
+    }
+
+    /// Do: on a segmented shard, inject a transient `grow` I/O failure and (on a twin) a
+    /// transient `write_whole` I/O failure during inline compaction growth, clear the fault, then
+    /// flush, write 24 more entries, flush again and check references inside a hang guard.
+    /// Expect: neither case hangs `Trunk::drain` nor wedges capacity; `write_whole` retry skips
+    /// `file.grow` because `p.added` was latched immediately after `file.grow` succeeded; both
+    /// recover cleanly with `check_references() == Ok(())` (A-946 R29 B1).
+    #[test]
+    fn r29_b1_transient_segment_growth_io_recovers_without_wedging_or_hanging() {
+        for fail_write_whole in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                run_transient_segment_io_case(fail_write_whole);
+                let _ = tx.send(());
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(()) => handle.join().unwrap(),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("fail_write_whole={fail_write_whole}: hung in drain");
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    handle.join().unwrap();
+                }
+            }
+        }
+    }
+
+    /// Do: (a) fill a 20-extent shard with long keys so `Trunk::save` needs >=2 extents until
+    /// `checkpoint` fails `LimitExceeded`, then check references; (b) on a tight shard with
+    /// exactly 1 free extent (`capacity() == 1`), call `checkpoint` expecting `LimitExceeded` and
+    /// check both `capacity() == 1` and `check_references()`; (c) fail the 1st write (`Trunk::save`)
+    /// and on a twin the 2nd write (`Store::checkpoint` map write) with `Error::Io`, and check
+    /// references after each.
+    /// Expect: zero leaked extents (`check_references() == Ok(())`) in every failure path, and a
+    /// failed `checkpoint` with 1 free extent leaves that extent free rather than deferred-free
+    /// (A-946 R29 B2 + S2).
+    #[test]
+    fn r29_b2_failed_checkpoint_and_trunk_save_leak_no_extents_and_keep_last_free_extent() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // (a) Multi-extent Trunk::save LimitExceeded must leak zero extents.
+        let dir_a = tempfile::tempdir().unwrap();
+        let file_a = DeviceFile::open(
+            &dir_a.path().join("store"),
+            true,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+        )
+        .unwrap();
+        let cfg_a = Config {
+            page_size: 4096,
+            extent_pages: 2,
+            max_extents: 20,
+        };
+        let tcfg_a = TrunkConfig {
+            fanout: 2,
+            leaf_entries: 4,
+        };
+        let mut db_a = ShardDb::create(file_a, cfg_a, 4 * 1024, tcfg_a).unwrap();
+        let mut hit_cp_limit = false;
+        for i in 0..400u64 {
+            let k = format!(
+                "long-pivot-key-prefix-for-large-trunk-image-padding-{i:06}-{}",
+                "k".repeat(120)
+            )
+            .into_bytes();
+            let v = vec![u8::try_from(i % 251).unwrap(); 180];
+            if db_a.put(&k, &v).is_err() {
+                break;
+            }
+            if i % 8 == 7 {
+                if db_a.flush().is_err() {
+                    break;
+                }
+                if let Err(err) = db_a.checkpoint(i + 1) {
+                    assert!(matches!(err, Error::LimitExceeded { .. }), "{err:?}");
+                    db_a.check_references().unwrap();
+                    hit_cp_limit = true;
+                    break;
+                }
+            }
+        }
+        assert!(hit_cp_limit, "vacuous: never hit checkpoint LimitExceeded");
+
+        // (b) 1 free extent preserved when ShardDb::checkpoint cannot fit image + map.
+        let dir_b = tempfile::tempdir().unwrap();
+        let mut db_b = engine(dir_b.path());
+        db_b.put(b"seed", b"value").unwrap();
+        db_b.checkpoint(1).unwrap();
+        let cap = usize::try_from(db_b.store.capacity()).unwrap();
+        assert!(cap >= 2);
+        let held = db_b.store.grant(cap - 1).unwrap();
+        assert_eq!(db_b.store.capacity(), 1);
+        let refused = db_b.checkpoint(2);
+        assert!(
+            matches!(refused, Err(Error::LimitExceeded { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(
+            db_b.store.capacity(),
+            1,
+            "failed checkpoint must not burn the last free extent into deferred-free"
+        );
+        db_b.store.grant_back(&held).unwrap();
+        db_b.check_references().unwrap();
+
+        // (c) Write Io inside Trunk::save (nth=0) and Store::checkpoint map write (nth=1).
+        for nth in [0usize, 1] {
+            let dir_c = tempfile::tempdir().unwrap();
+            let faults: &'static Faults = Box::leak(Box::new(Faults {
+                reads: UNARMED.into(),
+                writes: UNARMED.into(),
+            }));
+            let file_c = DeviceFile::open(
+                &dir_c.path().join("store"),
+                true,
+                CachingRequest::Buffered,
+                Alignment::new(4096).unwrap(),
+            )
+            .unwrap();
+            let mut db_c = ShardDb::create(
+                Faulty {
+                    file: file_c,
+                    faults,
+                },
+                Config {
+                    page_size: 4096,
+                    extent_pages: 2,
+                    max_extents: 64,
+                },
+                8 * 1024,
+                TrunkConfig {
+                    fanout: 2,
+                    leaf_entries: 8,
+                },
+            )
+            .unwrap();
+            db_c.put(b"k1", b"v1").unwrap();
+            db_c.flush().unwrap();
+            faults.writes.store(nth, SeqCst);
+            let cp = db_c.checkpoint(1);
+            faults.writes.store(UNARMED, SeqCst);
+            assert!(matches!(cp, Err(Error::Io { .. })), "nth={nth}: {cp:?}");
+            db_c.check_references()
+                .unwrap_or_else(|e| panic!("nth={nth}: {e:?}"));
+        }
+    }
+
+    /// Do: (a) fence a shard via a write I/O failure inside `checkpoint` while `mem` is empty and
+    /// `trunk` is idle, then call `flush`, `maintain`, `checkpoint` and `idle_step`; (b) latch
+    /// `terminal_error` on an unfenced shard, then call `flush`, `maintain`, `checkpoint`,
+    /// `idle_step`, `flush_paced` and `checkpoint_paced`.
+    /// Expect: every call refuses `Error::Io` instead of bypassing the fence or latched failure
+    /// (A-946 R29 B3).
+    #[test]
+    fn r29_b3_fenced_or_failed_shard_refuses_flush_maintain_checkpoint_and_idle_step() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // (a) Fenced store with empty mem and idle trunk.
+        let dir_a = tempfile::tempdir().unwrap();
+        let faults: &'static Faults = Box::leak(Box::new(Faults {
+            reads: UNARMED.into(),
+            writes: UNARMED.into(),
+        }));
+        let file_a = DeviceFile::open(
+            &dir_a.path().join("store"),
+            true,
+            CachingRequest::Buffered,
+            Alignment::new(4096).unwrap(),
+        )
+        .unwrap();
+        let mut db_a = ShardDb::create(
+            Faulty {
+                file: file_a,
+                faults,
+            },
+            Config {
+                page_size: 4096,
+                extent_pages: 2,
+                max_extents: 64,
+            },
+            8 * 1024,
+            TrunkConfig {
+                fanout: 2,
+                leaf_entries: 8,
+            },
+        )
+        .unwrap();
+        db_a.put(b"k1", b"v1").unwrap();
+        db_a.flush().unwrap();
+        faults.writes.store(0, SeqCst);
+        let cp = db_a.checkpoint(1);
+        faults.writes.store(UNARMED, SeqCst);
+        assert!(matches!(cp, Err(Error::Io { .. })), "{cp:?}");
+        assert!(matches!(db_a.flush(), Err(Error::Io { .. })));
+        assert!(matches!(db_a.maintain(u64::MAX), Err(Error::Io { .. })));
+        assert!(matches!(db_a.checkpoint(2), Err(Error::Io { .. })));
+        assert!(matches!(db_a.idle_step(1), Err(Error::Io { .. })));
+        assert!(matches!(db_a.flush_paced(1), Err(Error::Io { .. })));
+        assert!(matches!(db_a.checkpoint_paced(2, 1), Err(Error::Io { .. })));
+
+        // (b) Latched terminal_error on an unfenced shard.
+        let dir_b = tempfile::tempdir().unwrap();
+        let mut db_b = engine(dir_b.path());
+        db_b.terminal_error = Some(Error::Io {
+            op: "injected terminal",
+            detail: "latched".into(),
+        });
+        assert!(matches!(db_b.flush(), Err(Error::Io { .. })));
+        assert!(matches!(db_b.maintain(u64::MAX), Err(Error::Io { .. })));
+        assert!(matches!(db_b.checkpoint(1), Err(Error::Io { .. })));
+        assert!(matches!(db_b.idle_step(1), Err(Error::Io { .. })));
+        assert!(matches!(db_b.flush_paced(1), Err(Error::Io { .. })));
+        assert!(matches!(db_b.checkpoint_paced(1, 1), Err(Error::Io { .. })));
     }
 }

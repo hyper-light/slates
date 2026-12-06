@@ -838,3 +838,243 @@ fn reads_further_apart_than_a_wake_park_at_once() {
   assert_eq!(parked.parks, APART.0, "every read met parked: {parked:?}");
   println!("owner spin, apart: {parked:?}");
 }
+
+/// Flips one bit at `offset` in `path` and flushes it to disk.
+fn flip_bit(path: &Path, offset: u64, bit: u8) {
+  use std::io::{Read, Seek, SeekFrom, Write};
+  let mut file = std::fs::OpenOptions::new()
+    .read(true)
+    .write(true)
+    .open(path)
+    .unwrap();
+  file.seek(SeekFrom::Start(offset)).unwrap();
+  let mut byte = [0u8; 1];
+  file.read_exact(&mut byte).unwrap();
+  byte[0] ^= 1u8 << bit;
+  file.seek(SeekFrom::Start(offset)).unwrap();
+  file.write_all(&byte).unwrap();
+  file.sync_all().unwrap();
+}
+
+/// Overwrites one byte at `offset` in `path` and flushes it to disk.
+fn write_byte(path: &Path, offset: u64, value: u8) {
+  use std::io::{Seek, SeekFrom, Write};
+  let mut file = std::fs::OpenOptions::new()
+    .read(true)
+    .write(true)
+    .open(path)
+    .unwrap();
+  file.seek(SeekFrom::Start(offset)).unwrap();
+  file.write_all(&[value]).unwrap();
+  file.sync_all().unwrap();
+}
+
+/// Round-5 Blocker 3 + Round-8 Blocker 2 (A-946): Do: land both an inline (`<= 64 KiB`) and a
+/// multi-piece (`> 64 KiB`) `SectionKind::Record`, stop the owner (checkpointing `rows`), flip
+/// 1 bit in each `Record` section body in `changesets`, restart the owner, and read both via
+/// `StoreHandle::sections` and `StoreHandle::read_section`.
+/// Expect: inline tampered `Record` refuses `OwnerError::Store(StoreError::Log(LogError::Corrupt))`
+/// immediately inside `handle.sections`, and multi-piece tampered `Record` refuses `Corrupt`
+/// inside `handle.read_section`.
+#[test]
+fn corrupt_checkpointed_record_section_is_refused_inline_and_multipiece() {
+  use slates_store::log::LogError;
+  use slates_store::owner::OwnerError;
+  use slates_store::store::{LOG_FILE, PIECE_BYTES, StoreError};
+
+  let dir = scratch("record-crc");
+  let inline_msg = b"clean-audit-msg".to_vec();
+  let multi_msg: Vec<u8> = (0..(2 * PIECE_BYTES + 123))
+    .map(|at| u8::try_from((at * 17 + 3) % 251).unwrap())
+    .collect();
+  let runtime = runtime();
+
+  let (inline_off, multi_off) = {
+    let owner = start(&dir);
+    let handle = owner.handle();
+    let inline_bytes = inline_msg.clone();
+    let multi_bytes = multi_msg.clone();
+    let offsets = runtime
+      .block_on(async move {
+        handle
+          .land(header(1), vec![(SectionKind::Record, inline_bytes.clone())])
+          .await
+          .unwrap();
+        handle
+          .land(header(2), vec![(SectionKind::Record, multi_bytes.clone())])
+          .await
+          .unwrap();
+        let rows = handle.changesets(11, 1, 10).await.unwrap();
+        let s1 = handle.sections(rows[0]).await.unwrap();
+        let s2 = handle.sections(rows[1]).await.unwrap();
+        assert_eq!(s1[0].inline.as_deref(), Some(inline_bytes.as_slice()));
+        assert!(s2[0].inline.is_none());
+        assert_eq!(
+          handle.read_section(s2[0].clone()).await.unwrap(),
+          multi_bytes
+        );
+        (s1[0].section.offset, s2[0].section.offset)
+      })
+      .unwrap();
+    owner.stop().unwrap();
+    offsets
+  };
+
+  let log_path = dir.join(LOG_FILE);
+  flip_bit(&log_path, inline_off + 6, 1);
+  flip_bit(
+    &log_path,
+    multi_off + u64::try_from(PIECE_BYTES + 55).unwrap(),
+    2,
+  );
+
+  let owner = start(&dir);
+  let handle = owner.handle();
+  let (inline_res, multi_res) = runtime
+    .block_on(async move {
+      let rows = handle.changesets(11, 1, 10).await.unwrap();
+      let inline_res = handle.sections(rows[0]).await;
+      let multi_sections = handle.sections(rows[1]).await.unwrap();
+      let multi_res = handle.read_section(multi_sections[0].clone()).await;
+      (inline_res, multi_res)
+    })
+    .unwrap();
+  assert!(
+    matches!(
+      inline_res,
+      Err(OwnerError::Store(StoreError::Log(LogError::Corrupt(
+        "a section's bytes"
+      ))))
+    ),
+    "inline tampered Record must refuse Corrupt, got {inline_res:?}"
+  );
+  assert!(
+    matches!(
+      multi_res,
+      Err(OwnerError::Store(StoreError::Log(LogError::Corrupt(
+        "a section's bytes"
+      ))))
+    ),
+    "multi-piece tampered Record must refuse Corrupt, got {multi_res:?}"
+  );
+  owner.stop().unwrap();
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A-946 (`S_TAG` closed section-head MAC): Do: land a changeset carrying an inline `Record`
+/// followed by a multi-piece (`> PIECE_BYTES`) `Record`, stop the owner (checkpointing `rows`),
+/// rewrite the second `Record`'s `S_KIND` byte with a 4-bit flip from `0x0F` (`Record`) to `0x55`
+/// (`Work`), restart the owner, and call `StoreHandle::sections`.
+///
+/// Expect: `StoreHandle::sections` immediately refuses `OwnerError::Store(StoreError::Log(
+/// LogError::Corrupt("a section's head")))` via `S_TAG` instead of silently classifying the
+/// multi-piece `Record` as `Work` and dropping it.
+#[test]
+fn multipiece_record_skind_rewrite_refused_by_owner_sections() {
+  use slates_store::log::{LogError, SECTION_HEAD_BYTES};
+  use slates_store::owner::OwnerError;
+  use slates_store::store::{LOG_FILE, PIECE_BYTES, StoreError};
+
+  let dir = scratch("multipiece-record-skind-rewrite");
+  let rec1 = b"record-one-inline".to_vec();
+  let rec2: Vec<u8> = (0..(PIECE_BYTES + 1024))
+    .map(|at| u8::try_from((at * 13 + 7) % 251).unwrap())
+    .collect();
+  let runtime = runtime();
+
+  let rec2_head_off = {
+    let owner = start(&dir);
+    let handle = owner.handle();
+    let off = runtime
+      .block_on(async move {
+        handle
+          .land(
+            header(1),
+            vec![(SectionKind::Record, rec1), (SectionKind::Record, rec2)],
+          )
+          .await
+          .unwrap();
+        let rows = handle.changesets(11, 1, 10).await.unwrap();
+        let secs = handle.sections(rows[0]).await.unwrap();
+        assert_eq!(secs.len(), 2);
+        assert!(secs[0].inline.is_some());
+        assert!(secs[1].inline.is_none());
+        secs[1].section.offset - u64::try_from(SECTION_HEAD_BYTES).unwrap()
+      })
+      .unwrap();
+    owner.stop().unwrap();
+    off
+  };
+
+  // 4-bit S_KIND rewrite: Record (0x0F) -> Work (0x55).
+  write_byte(&dir.join(LOG_FILE), rec2_head_off, 0x55);
+
+  let owner = start(&dir);
+  let handle = owner.handle();
+  let res = runtime
+    .block_on(async move {
+      let rows = handle.changesets(11, 1, 10).await.unwrap();
+      handle.sections(rows[0]).await
+    })
+    .unwrap();
+  assert!(
+    matches!(
+      res,
+      Err(OwnerError::Store(StoreError::Log(LogError::Corrupt(
+        "a section's head"
+      ))))
+    ),
+    "multi-piece Record 0x0F->0x55 Work rewrite must fail S_TAG inside owner::sections_of, got {res:?}"
+  );
+  owner.stop().unwrap();
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A-946 (`StoreHandle::read_section` inline CRC boundary): Do: fetch a valid inline `SectionAt`
+/// from `StoreHandle::sections`, tamper 1 byte inside its `inline` buffer, and pass it to
+/// `StoreHandle::read_section`.
+///
+/// Expect: `StoreHandle::read_section` verifies `at.section.verify_bytes` on the inline path too
+/// and refuses `OwnerError::Store(StoreError::Log(LogError::Corrupt("a section's bytes")))`.
+#[test]
+fn read_section_verifies_inline_bytes_at_boundary() {
+  use slates_store::log::LogError;
+  use slates_store::owner::OwnerError;
+  use slates_store::store::StoreError;
+
+  let dir = scratch("read-section-inline-boundary");
+  let owner = start(&dir);
+  let handle = owner.handle();
+  let runtime = runtime();
+  let (good, bad) = runtime
+    .block_on(async move {
+      handle
+        .land(
+          header(1),
+          vec![(SectionKind::Record, b"valid-inline-record".to_vec())],
+        )
+        .await
+        .unwrap();
+      let rows = handle.changesets(11, 1, 10).await.unwrap();
+      let mut at = handle.sections(rows[0]).await.unwrap().remove(0);
+      let ok = handle.read_section(at.clone()).await.unwrap();
+      if let Some(bytes) = at.inline.as_mut() {
+        bytes[0] ^= 0x01;
+      }
+      let err = handle.read_section(at).await;
+      (ok, err)
+    })
+    .unwrap();
+  assert_eq!(good, b"valid-inline-record");
+  assert!(
+    matches!(
+      bad,
+      Err(OwnerError::Store(StoreError::Log(LogError::Corrupt(
+        "a section's bytes"
+      ))))
+    ),
+    "tampered inline SectionAt must refuse Corrupt at read_section boundary, got {bad:?}"
+  );
+  owner.stop().unwrap();
+  let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1161,10 +1161,16 @@ impl Builder {
         Ok(Separator { first, head, total })
     }
 
-    /// Writes every page left and returns the branch; a builder given no entry is refused.
+    /// Writes every page left and returns the branch; a builder given no entry is refused. A
+    /// refusal gives the builder up ([`Self::abort`]), every extent it took released.
     pub fn finish<F: BlockFile>(mut self, store: &mut Store<F>) -> Result<Branch, Error> {
-        self.seal(store)?;
-        self.write_filter(store, u64::MAX)?;
+        if let Err(error) = self
+            .seal(store)
+            .and_then(|()| self.write_filter(store, u64::MAX))
+        {
+            self.abort(store)?;
+            return Err(error);
+        }
         self.into_branch(store)
     }
 
@@ -1384,6 +1390,31 @@ impl Builder {
         });
         branch
     }
+
+    /// Gives up the branch being built: its run and working lists back to `store` and every
+    /// extent it took released, the pages queued in the run dropped with it, as nothing names
+    /// them. The first refusal of a release is returned once every extent was tried.
+    pub fn abort<F: BlockFile>(self, store: &mut Store<F>) -> Result<(), Error> {
+        store.give_run(self.run);
+        let released = release_all(store, &self.extents);
+        let mut pages = self.spare_pages;
+        let mut levels = self.levels;
+        pages.append(&mut levels);
+        store.give_lists(crate::store::Lists {
+            extents: self.extents,
+            counts: self.counts,
+            separators: self.separators,
+            keys: self.keys,
+            range: self.range,
+            index: self.index,
+            levels,
+            pages,
+            firsts: self.firsts,
+            last: self.last,
+            payload: self.payload,
+        });
+        released
+    }
 }
 
 /// A page's decoded head: its kind, entries, prefix, and where its offsets start.
@@ -1584,6 +1615,25 @@ impl Branch {
             taken: self.taken,
         }
     }
+
+    /// Gives up a branch no trunk took: each extent holding its pages released to `store`, the
+    /// first refusal returned once every one was tried.
+    pub fn release_extents<F: BlockFile>(self, store: &mut Store<F>) -> Result<(), Error> {
+        release_all(store, &self.extents)
+    }
+}
+
+/// Releases each of `extents` to `store`, every one tried: the first refusal back.
+fn release_all<F: BlockFile>(store: &mut Store<F>, extents: &[u64]) -> Result<(), Error> {
+    let mut first = Ok(());
+    for &extent in extents {
+        if let Err(error) = store.release(extent)
+            && first.is_ok()
+        {
+            first = Err(error);
+        }
+    }
+    first
 }
 
 impl Branch {

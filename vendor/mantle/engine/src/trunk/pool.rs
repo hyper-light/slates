@@ -426,103 +426,12 @@ fn run_guarded<F: BlockFile>(
 /// Runs `job`: the branches made, and the work units a compaction merged (none for a packing).
 fn run<F: BlockFile>(store: &mut Store<F>, job: &mut Job) -> Result<(Parts, u64), Error> {
     store.begin_job(&job.grant, job.file_end, job.generation)?;
-    let mut units = 0u64;
-    let parts = match &mut job.work {
-        Work::Compact(t) => {
-            let mut c = Compaction::new(
-                store,
-                &t.inputs,
-                &t.from,
-                t.end.as_deref(),
-                t.drop_tombstones,
-                t.per,
-            )?;
-            units = c.step(store, &t.inputs, u64::MAX)?;
-            c.finish(store)?
-        }
-        Work::Sort(pack) => {
-            let SortPack {
-                entries,
-                skip,
-                arena,
-                sorter,
-                keys,
-                cuts,
-                ends,
-            } = pack;
-            let kept = sorter.sort(arena, *skip)?;
-            // The memtable counted each key once as it took it: the sort keeps as many.
-            if u64::try_from(kept).ok() != Some(*entries) {
-                return Err(Error::Corruption {
-                    what: "a memtable's sorted entries",
-                    why: crate::error::Malformed::CountMismatch,
-                });
-            }
-            // A branch for each root pivot the memtable holds keys of: the first ends below the
-            // second pivot's key, each next one below the pivot key after its own.
-            sorter.ends_below(arena, cuts.get(1..).unwrap_or(&[]), ends)?;
-            let end_of = |part: usize| ends.get(part).copied().unwrap_or(kept);
-            // The walk's keys, each its newest entry, with their offsets in the copy, the
-            // arena's own: the index over kept memtables is built from them.
-            keys.clear();
-            keys.hashes
-                .try_reserve(usize::try_from(*entries).unwrap_or(usize::MAX))
-                .map_err(|_| Error::LimitExceeded {
-                    what: "a memtable's key list",
-                    limit: *entries,
-                })?;
-            keys.offsets
-                .try_reserve(usize::try_from(*entries).unwrap_or(usize::MAX))
-                .map_err(|_| Error::LimitExceeded {
-                    what: "a memtable's key list",
-                    limit: *entries,
-                })?;
-            let mut parts: Vec<(Vec<u8>, Branch)> = Vec::new();
-            let (mut part, mut walked) = (0usize, 0usize);
-            let mut building: Option<Builder> = None;
-            sorter.each_at(arena, |k, op, v, h, at| {
-                // Past the part the last entry ended: its branch finished, and every part with
-                // no entry passed over.
-                while walked >= end_of(part) {
-                    if let Some(b) = building.take() {
-                        let key = cuts.get(part).cloned().unwrap_or_default();
-                        parts.push((key, b.finish(store)?));
-                    }
-                    part = part.checked_add(1).ok_or(Error::Corruption {
-                        what: "a memtable's packed parts",
-                        why: crate::error::Malformed::CountMismatch,
-                    })?;
-                }
-                if building.is_none() {
-                    let n = end_of(part).saturating_sub(walked);
-                    let n = u64::try_from(n).unwrap_or(u64::MAX);
-                    let mut b = Builder::new(store, Keys::Exactly(n))?;
-                    // The part's keys share what every key of the memtable does, and what its
-                    // first shares with the next part's cut, which they all lie below.
-                    let below = cuts
-                        .get(part.saturating_add(1))
-                        .map_or(0, |c| crate::util::keys::common_prefix(k, c));
-                    b.set_shared((*skip).max(below))?;
-                    building = Some(b);
-                }
-                let b = building.as_mut().ok_or(Error::Corruption {
-                    what: "a memtable's packed parts",
-                    why: crate::error::Malformed::CountMismatch,
-                })?;
-                keys.push(crate::branch::filter::hash(k), at);
-                b.add_hashed(store, k, op, v, h)?;
-                walked = walked.saturating_add(1);
-                Ok(())
-            })?;
-            if let Some(b) = building.take() {
-                let key = cuts.get(part).cloned().unwrap_or_default();
-                parts.push((key, b.finish(store)?));
-            }
-            parts
-        }
+    match &mut job.work {
+        Work::Compact(t) => run_compact(store, t),
+        Work::Sort(pack) => run_sort(store, pack).map(|parts| (parts, 0)),
         Work::Grow(g) => {
             store.grow_segment(g.start, g.extents, g.add)?;
-            Vec::new()
+            Ok((Vec::new(), 0))
         }
         Work::Index(job) => {
             let IndexJob {
@@ -532,10 +441,137 @@ fn run<F: BlockFile>(store: &mut Store<F>, job: &mut Job) -> Result<(Parts, u64)
                 sweep,
             } = job.as_mut();
             index.extend(lists, *oldest, *sweep);
-            Vec::new()
+            Ok((Vec::new(), 0))
+        }
+    }
+}
+
+/// A compaction's job: its parts, and the work units it merged. Refused, it is given up as the
+/// shard gives up an inline one (`Trunk::give_up_task`): its cursors and the parts it built
+/// given back before the refusal returns (A-946 R23).
+fn run_compact<F: BlockFile>(store: &mut Store<F>, t: &Task) -> Result<(Parts, u64), Error> {
+    let mut c = Compaction::new(
+        store,
+        &t.inputs,
+        &t.from,
+        t.end.as_deref(),
+        t.drop_tombstones,
+        t.per,
+    )?;
+    let units = match c.step(store, &t.inputs, u64::MAX) {
+        Ok(units) => units,
+        Err(error) => {
+            c.abort(store)?;
+            return Err(error);
         }
     };
-    Ok((parts, units))
+    Ok((c.finish(store)?, units))
+}
+
+/// A sorted packing's job: a branch for each root pivot the memtable holds keys of. Refused
+/// part-way, the branch being built is given up and every branch built released before the
+/// refusal returns, as a refused compaction's are: kept, each repeated refusal left the extents
+/// they took and the run and lists they borrowed lent to a job that no longer held them (A-946
+/// R24). The first refusal of a release is returned once every one was tried.
+fn run_sort<F: BlockFile>(store: &mut Store<F>, pack: &mut SortPack) -> Result<Parts, Error> {
+    let mut parts = Vec::new();
+    let mut building = None;
+    let Err(error) = sort_into(store, pack, &mut parts, &mut building) else {
+        return Ok(parts);
+    };
+    let mut released = building.map_or(Ok(()), |b: Builder| b.abort(store));
+    for (_, b) in parts {
+        released = released.and(b.release_extents(store));
+    }
+    released.and(Err(error))
+}
+
+/// Sorts `pack`'s memtable and builds its branches into `parts`, the one being built in
+/// `building` until it is finished.
+fn sort_into<F: BlockFile>(
+    store: &mut Store<F>,
+    pack: &mut SortPack,
+    parts: &mut Parts,
+    building: &mut Option<Builder>,
+) -> Result<(), Error> {
+    let SortPack {
+        entries,
+        skip,
+        arena,
+        sorter,
+        keys,
+        cuts,
+        ends,
+    } = pack;
+    let kept = sorter.sort(arena, *skip)?;
+    // The memtable counted each key once as it took it: the sort keeps as many.
+    if u64::try_from(kept).ok() != Some(*entries) {
+        return Err(Error::Corruption {
+            what: "a memtable's sorted entries",
+            why: crate::error::Malformed::CountMismatch,
+        });
+    }
+    // A branch for each root pivot the memtable holds keys of: the first ends below the second
+    // pivot's key, each next one below the pivot key after its own.
+    sorter.ends_below(arena, cuts.get(1..).unwrap_or(&[]), ends)?;
+    let end_of = |part: usize| ends.get(part).copied().unwrap_or(kept);
+    // The walk's keys, each its newest entry, with their offsets in the copy, the arena's own:
+    // the index over kept memtables is built from them.
+    keys.clear();
+    keys.hashes
+        .try_reserve(usize::try_from(*entries).unwrap_or(usize::MAX))
+        .map_err(|_| Error::LimitExceeded {
+            what: "a memtable's key list",
+            limit: *entries,
+        })?;
+    keys.offsets
+        .try_reserve(usize::try_from(*entries).unwrap_or(usize::MAX))
+        .map_err(|_| Error::LimitExceeded {
+            what: "a memtable's key list",
+            limit: *entries,
+        })?;
+    let (mut part, mut walked) = (0usize, 0usize);
+    sorter.each_at(arena, |k, op, v, h, at| {
+        // Past the part the last entry ended: its branch finished, and every part with no entry
+        // passed over.
+        while walked >= end_of(part) {
+            if let Some(b) = building.take() {
+                let key = cuts.get(part).cloned().unwrap_or_default();
+                parts.push((key, b.finish(store)?));
+            }
+            part = part.checked_add(1).ok_or(Error::Corruption {
+                what: "a memtable's packed parts",
+                why: crate::error::Malformed::CountMismatch,
+            })?;
+        }
+        if building.is_none() {
+            let n = end_of(part).saturating_sub(walked);
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            let mut b = Builder::new(store, Keys::Exactly(n))?;
+            // The part's keys share what every key of the memtable does, and what its first
+            // shares with the next part's cut, which they all lie below. Refused, the builder
+            // is the job's to give up.
+            let below = cuts
+                .get(part.saturating_add(1))
+                .map_or(0, |c| crate::util::keys::common_prefix(k, c));
+            let shared = b.set_shared((*skip).max(below));
+            *building = Some(b);
+            shared?;
+        }
+        let b = building.as_mut().ok_or(Error::Corruption {
+            what: "a memtable's packed parts",
+            why: crate::error::Malformed::CountMismatch,
+        })?;
+        keys.push(crate::branch::filter::hash(k), at);
+        b.add_hashed(store, k, op, v, h)?;
+        walked = walked.saturating_add(1);
+        Ok(())
+    })?;
+    if let Some(b) = building.take() {
+        let key = cuts.get(part).cloned().unwrap_or_default();
+        parts.push((key, b.finish(store)?));
+    }
+    Ok(())
 }
 
 fn gone(what: &'static str) -> Error {
@@ -1295,6 +1331,11 @@ impl Pool {
 
     /// Takes one message from the workers, waiting for one when `wait`: an ask for extents is
     /// answered from `store`, a result kept for its owner. Whether one was taken.
+    #[cfg(test)]
+    pub(crate) fn poll_one<F: BlockFile>(&mut self, store: &mut Store<F>) -> Result<bool, Error> {
+        self.next(store, false)
+    }
+
     fn next<F: BlockFile>(&mut self, store: &mut Store<F>, wait: bool) -> Result<bool, Error> {
         let message = match self.messages.try_recv() {
             Ok(Some(m)) => m,
@@ -1343,23 +1384,25 @@ impl Pool {
                 }
             }
             Message::Need { worker, n } => {
-                // A file grown by segments may not have admitted the extents yet: the ask waits,
-                // one a worker, until growth does ([`Self::answer_needs`]).
+                // A file grown by segments may not have admitted the extents yet. Where the shard
+                // may wait, it waits here for this reply, so its file grows to the whole ask now
+                // and the worker is answered with the grant or the growth's refusal: queued, the
+                // ask would wait on a growth the waiting shard never makes (A-946 R26 b1).
+                // Elsewhere the ask waits, one a worker, until growth does
+                // ([`Self::answer_needs`]).
                 let asked = u64::try_from(n).unwrap_or(u64::MAX);
+                let mut grown = Ok(());
                 if !self.closing && store.segments().is_some() && store.capacity() < asked {
-                    if store.grows_in_place() {
-                        // Where the shard may wait, its file grows by the ask here.
-                        store.grow_now(asked)?;
-                    }
-                    if store.capacity() < asked {
+                    if !store.grows_in_place() {
                         self.needs.push_back((worker, n));
                         return Ok(true);
                     }
+                    grown = store.grow_now_to(asked);
                 }
                 let more = if self.closing {
                     Err(gone("give a closing worker extents"))
                 } else {
-                    store.grant(n)
+                    grown.and_then(|()| store.grant(n))
                 };
                 let w = self
                     .workers
@@ -1630,3 +1673,86 @@ mod growth_asker;
 #[cfg(test)]
 #[path = "relay.rs"]
 pub(crate) mod relay;
+
+#[cfg(test)]
+mod sort_refused {
+    //! A sorted packing refused part-way gives back what its branches took (A-946 R24).
+    use super::*;
+    use crate::branch::Op;
+    use crate::memtable::hashed::HashMem;
+    use hyper_block::buf::Alignment;
+    use hyper_block::file::{CachingRequest, DeviceFile};
+
+    const CONFIG: Config = Config {
+        page_size: 4096,
+        extent_pages: 2,
+        max_extents: 64,
+    };
+
+    fn open(path: &std::path::Path, create: bool) -> DeviceFile {
+        DeviceFile::open(
+            path,
+            create,
+            CachingRequest::Buffered,
+            Alignment::new(CONFIG.page_size).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A memtable of 80 puts of `bytes`, packed at `cuts`.
+    fn pack(bytes: usize, cuts: Vec<Vec<u8>>) -> SortPack {
+        let mut mem = HashMem::new(64 * 1024).unwrap();
+        mem.mirror_into(Vec::new()).unwrap();
+        for i in 0..80u64 {
+            let key = format!("s-{i:05}").into_bytes();
+            mem.insert(&key, Op::Put, &vec![0x42; bytes]).unwrap();
+        }
+        SortPack {
+            entries: u64::try_from(mem.len()).unwrap(),
+            skip: mem.skip(),
+            arena: mem.take_mirror().unwrap(),
+            cuts,
+            ..SortPack::default()
+        }
+    }
+
+    /// Do: a worker's store runs a sorted packing three times, each with a grant of one extent
+    /// and no refill, so the packing is refused for want of extents part-way: one packing a
+    /// single branch past its first extent, one cut at two keys past its first branch.
+    /// Expect: each run is refused `LimitExceeded` and leaves no buffer out on the worker's
+    /// store (A-946 R24, the R23 review's suggestion 1: before, the branch being built was
+    /// dropped still holding the run it borrowed, one more buffer out each refusal).
+    #[test]
+    fn a_sorted_packing_refused_part_way_gives_back_what_it_borrowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let mut shard = Store::create(open(&path, true), CONFIG).unwrap();
+        let mut worker = Store::worker(open(&path, false), CONFIG).unwrap();
+        let cuts = vec![Vec::new(), b"s-00020".to_vec(), b"s-00040".to_vec()];
+        for mut packing in [pack(400, Vec::new()), pack(90, cuts)] {
+            for _ in 0..3 {
+                let grant = shard.grant(1).unwrap();
+                let mut job = Job {
+                    work: Work::Sort(packing),
+                    grant: grant.clone(),
+                    file_end: shard.end(),
+                    generation: shard.generation(),
+                    keep: None,
+                };
+                let refused = run(&mut worker, &mut job);
+                assert!(
+                    matches!(refused, Err(Error::LimitExceeded { .. })),
+                    "{refused:?}"
+                );
+                assert_eq!(worker.io_stats().buffers_out, 0);
+                let Work::Sort(back) = job.work else {
+                    panic!("a sorted packing's job came back as other work");
+                };
+                packing = back;
+                for e in grant {
+                    shard.release(e).unwrap();
+                }
+            }
+        }
+    }
+}

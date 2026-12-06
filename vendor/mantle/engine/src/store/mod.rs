@@ -1610,7 +1610,6 @@ impl<F: BlockFile> Store<F> {
     pub fn grow_segment(&mut self, start: u64, extents: u64, add: bool) -> Result<(), Error> {
         blocking_allowed("a synchronous segment write in a runtime task")?;
         let bytes = Self::extent_bytes(self.config)?;
-        let file = self.file.as_ref().ok_or_else(Self::original_missing)?;
         let len = extents
             .checked_mul(bytes)
             .ok_or(corrupt(Malformed::TooLarge))?;
@@ -1618,6 +1617,7 @@ impl<F: BlockFile> Store<F> {
             .checked_mul(bytes)
             .ok_or(corrupt(Malformed::TooLarge))?;
         if add {
+            let file = self.file.as_ref().ok_or_else(Self::original_missing)?;
             let placed = file
                 .grow(len)
                 .map_err(|e| io("add a store segment", e))?
@@ -1629,7 +1629,11 @@ impl<F: BlockFile> Store<F> {
                     what: "a segment added somewhere other than past the admitted extents",
                 });
             }
+            // Mark the segment added immediately after `file.grow` succeeds so a transient
+            // failure during zero-fill retries `write_whole` without re-growing the file.
+            self.growth_added();
         }
+        let file = self.file.as_ref().ok_or_else(Self::original_missing)?;
         if !ZEROS_NEW_SEGMENTS {
             return Ok(());
         }
@@ -1698,9 +1702,32 @@ impl<F: BlockFile> Store<F> {
     /// own (creation, recovery, a store with no workers).
     pub fn grow_now(&mut self, extents: u64) -> Result<(), Error> {
         if let Some(p) = self.begin_growth(extents)? {
-            self.grow_segment(p.start, p.extents, !p.added)?;
-            self.growth_added();
-            self.admit(p.start, p.extents)?;
+            let grown = self
+                .grow_segment(p.start, p.extents, !p.added)
+                .and_then(|()| {
+                    self.growth_added();
+                    self.admit(p.start, p.extents)
+                });
+            if let Err(error) = grown {
+                self.growth_abandoned();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Grows here and now ([`Self::grow_now`]) a segment at a time until the allocator may hand
+    /// out `wanted` extents. One segment may admit less than asked (a segment booked already and
+    /// smaller, or the store's bound near), so the next is booked for the rest; at the bound the
+    /// growth is refused `LimitExceeded`. Returns short of `wanted` only when a growth is out on
+    /// a worker, which nothing here can finish.
+    pub fn grow_now_to(&mut self, wanted: u64) -> Result<(), Error> {
+        while self.capacity() < wanted {
+            let before = self.capacity();
+            self.grow_now(wanted)?;
+            if self.capacity() <= before {
+                break;
+            }
         }
         Ok(())
     }
@@ -4680,41 +4707,91 @@ impl<F: BlockFile> Store<F> {
         }
     }
 
-    /// Makes a checkpoint naming `root` with state through Raft index `applied`, durable when
-    /// this returns, in the order the module describes.
-    pub fn checkpoint(&mut self, root: Option<u64>, applied: u64) -> Result<(), Error> {
-        blocking_allowed("a synchronous store checkpoint in a runtime task")?;
-        self.allocator_available()?;
-        let generation = self
-            .durable
-            .generation
-            .checked_add(1)
-            .ok_or(corrupt(Malformed::TooLarge))?;
-        // The new map's extents: enough pages for every extent's count, its own included, so
-        // the extents are taken until the count they must hold stops growing.
-        let per_page = self.page_capacity() / 4;
+    /// Extents the next checkpoint's allocator map will take after `extra_allocs` further
+    /// allocations (such as a trunk image saved immediately before the checkpoint).
+    pub(crate) fn checkpoint_map_extents_after(&self, extra_allocs: usize) -> Result<usize, Error> {
+        let per_page = self.page_capacity() / std::mem::size_of::<u32>();
         let per_extent =
             per_page.saturating_mul(usize::try_from(self.config.extent_pages).unwrap_or(0));
+        if per_extent == 0 {
+            return Err(corrupt(Malformed::TooLarge));
+        }
         let max_map = superblock::max_map_extents(self.page_capacity());
-        let mut map = Vec::new();
-        while map.len().saturating_mul(per_extent) < self.alloc.refs().len() {
-            if map.len() >= max_map {
+        let mut refs_len = self.alloc.refs().len();
+        let unallocated = self.alloc.limit().saturating_sub(self.alloc.high_water());
+        let mut free_len = usize::try_from(self.alloc.capacity().saturating_sub(unallocated))
+            .unwrap_or(usize::MAX);
+        let from_free = extra_allocs.min(free_len);
+        free_len = free_len.saturating_sub(from_free);
+        refs_len = refs_len
+            .checked_add(extra_allocs.saturating_sub(from_free))
+            .ok_or(corrupt(Malformed::TooLarge))?;
+        let mut map = 0usize;
+        while map.saturating_mul(per_extent) < refs_len {
+            if map >= max_map {
                 return Err(Error::LimitExceeded {
                     what: "allocator map extents a superblock names",
                     limit: u64::try_from(max_map).unwrap_or(u64::MAX),
                 });
             }
-            map.push(self.alloc.allocate()?);
+            map = map.saturating_add(1);
+            if free_len > 0 {
+                free_len = free_len.saturating_sub(1);
+            } else {
+                refs_len = refs_len
+                    .checked_add(1)
+                    .ok_or(corrupt(Malformed::TooLarge))?;
+            }
         }
-        // The old map is not named by this checkpoint: released now, so the counts persisted
-        // show it free, and kept from reuse (pending) until this checkpoint is durable.
+        Ok(map)
+    }
+
+    /// Ensures at least `needed` extents are available to allocate (growing in place on a
+    /// segmented file where permitted), refusing `LimitExceeded` before any allocation occurs.
+    pub(crate) fn ensure_extents(&mut self, needed: u64) -> Result<(), Error> {
+        self.allocator_available()?;
+        if self.capacity() < needed && self.grows_in_place() {
+            self.grow_now_to(needed)?;
+        }
+        if self.capacity() < needed {
+            return Err(Error::LimitExceeded {
+                what: "extents of a store",
+                limit: self.alloc.limit(),
+            });
+        }
+        Ok(())
+    }
+
+    fn give_back_extents(&mut self, extents: &[u64]) {
+        for &extent in extents {
+            let _ = self.alloc.give_back(extent);
+        }
+    }
+
+    fn write_checkpoint_pages(
+        &mut self,
+        root: Option<u64>,
+        applied: u64,
+        generation: u64,
+        per_page: usize,
+        map: &[u64],
+    ) -> Result<Superblock, Error> {
+        // The counts persisted show the old map free; `self.alloc` releases the old map only once
+        // the checkpoint is durable so an I/O failure mid-checkpoint leaves `self.durable.map`
+        // matching `self.alloc.refs()`.
+        let mut refs: Vec<u32> = self.alloc.refs().to_vec();
         for &extent in &self.durable.map {
-            self.alloc.release(extent)?;
+            let idx = usize::try_from(extent).map_err(|_| corrupt(Malformed::TooLarge))?;
+            let count = refs
+                .get_mut(idx)
+                .filter(|c| **c > 0)
+                .ok_or(Error::InvalidArgument {
+                    what: "a release of an extent that is not held",
+                })?;
+            *count = count.saturating_sub(1);
         }
-        // The counts as this checkpoint names them, written page by page into the map extents.
-        let refs: Vec<u32> = self.alloc.refs().to_vec();
         let mut chunks = refs.chunks(per_page);
-        'extents: for &extent in &map {
+        'extents: for &extent in map {
             for i in 0..self.config.extent_pages {
                 let Some(chunk) = chunks.next() else {
                     break 'extents;
@@ -4725,21 +4802,75 @@ impl<F: BlockFile> Store<F> {
             }
         }
         self.sync()?;
-        let page_size = self.durable.page_size;
         let sb = Superblock {
-            page_size,
+            page_size: self.durable.page_size,
             extent_pages: self.config.extent_pages,
             generation,
             applied,
             root,
             extents: u64::try_from(refs.len()).map_err(|_| corrupt(Malformed::TooLarge))?,
-            map,
+            map: map.to_vec(),
         };
         let mut payload = vec![0u8; sb.encoded_len()?];
         sb.encode(&mut payload)?;
         self.put(sb.slot(), Kind::Superblock, generation, &payload)?;
         self.sync()?;
+        Ok(sb)
+    }
+
+    /// Makes a checkpoint naming `root` with state through Raft index `applied`, durable when
+    /// this returns, in the order the module describes.
+    pub fn checkpoint(&mut self, root: Option<u64>, applied: u64) -> Result<(), Error> {
+        blocking_allowed("a synchronous store checkpoint in a runtime task")?;
+        self.allocator_available()?;
+        if self.fenced {
+            return Err(io(
+                "checkpoint a store",
+                "the store was fenced by a failed write or flush",
+            ));
+        }
+        let generation = self
+            .durable
+            .generation
+            .checked_add(1)
+            .ok_or(corrupt(Malformed::TooLarge))?;
+        let map_needed = self.checkpoint_map_extents_after(0)?;
+        self.ensure_extents(u64::try_from(map_needed).map_err(|_| corrupt(Malformed::TooLarge))?)?;
+        // The new map's extents: enough pages for every extent's count, its own included, so
+        // the extents are taken until the count they must hold stops growing.
+        let per_page = self.page_capacity() / std::mem::size_of::<u32>();
+        let per_extent =
+            per_page.saturating_mul(usize::try_from(self.config.extent_pages).unwrap_or(0));
+        let max_map = superblock::max_map_extents(self.page_capacity());
+        let mut map = Vec::new();
+        while map.len().saturating_mul(per_extent) < self.alloc.refs().len() {
+            let allocated = if map.len() >= max_map {
+                Err(Error::LimitExceeded {
+                    what: "allocator map extents a superblock names",
+                    limit: u64::try_from(max_map).unwrap_or(u64::MAX),
+                })
+            } else {
+                self.alloc.allocate()
+            };
+            match allocated {
+                Ok(extent) => map.push(extent),
+                Err(error) => {
+                    self.give_back_extents(&map);
+                    return Err(error);
+                }
+            }
+        }
+        let sb = match self.write_checkpoint_pages(root, applied, generation, per_page, &map) {
+            Ok(sb) => sb,
+            Err(error) => {
+                self.give_back_extents(&map);
+                return Err(error);
+            }
+        };
         // Durable: every extent this checkpoint no longer names, the old map's included, is free.
+        for &extent in &self.durable.map {
+            self.alloc.release(extent)?;
+        }
         self.durable = sb;
         self.alloc.durable();
         Ok(())

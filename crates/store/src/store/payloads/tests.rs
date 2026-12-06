@@ -3,11 +3,15 @@
 
 use hyper_block::buf::Alignment;
 use hyper_block::sim::SimFile;
+use mantle_engine::shard_db::ShardDb;
 use mantle_engine::store::{Config, IntoFile, MIN_PAGE};
 use mantle_engine::trunk::TrunkConfig;
 
 use super::*;
-use crate::log::{ChangesetLog, Header, Located, SectionKind, Tool};
+use crate::log::{
+  ChangesetLog, Header, Located, SEAL_PREAMBLE_BYTES, SectionKind, Tool, UNSEALED,
+  encode_seal_preamble,
+};
 use crate::store::put_changeset;
 
 fn file(seed: u64) -> SimFile {
@@ -75,7 +79,13 @@ fn an_old_payload_checkpoint_recovers_only_the_surviving_copies_once() {
   };
   let memory = 1 << 20;
   let mut rows = ShardDb::create(file(1), config, memory, trunk).unwrap();
-  let mut log = ChangesetLog::recover(file(2), 0, |_, _| {}).unwrap();
+  let log_file = file(2);
+  log_file
+    .write_all_at(&encode_seal_preamble(&UNSEALED), 0)
+    .unwrap();
+  log_file.sync_data().unwrap();
+  let start = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+  let mut log = ChangesetLog::recover(log_file, start, |_, _| {}).unwrap();
   let shared = b"owned by both surviving changesets";
   let replaced = b"only in the replaced changeset";
   let first = append(&mut log, 1, shared);
@@ -84,7 +94,7 @@ fn an_old_payload_checkpoint_recovers_only_the_surviving_copies_once() {
   let orphan = append(&mut log, 4, replaced);
   let mut value = Vec::new();
   for located in [&first, &second] {
-    put_changeset(&mut rows, log.file(), located, &mut value).unwrap();
+    put_changeset(&mut rows, log.file(), log.end(), located, &mut value).unwrap();
   }
   let shared_id = blake3::hash(shared);
   let orphan_id = blake3::hash(replaced);
@@ -101,7 +111,8 @@ fn an_old_payload_checkpoint_recovers_only_the_surviving_copies_once() {
 
   // One changeset per page exercises the continuation while the index is modified.
   let page = CHANGESET_ENTRY_BYTES;
-  index_checkpoint(&mut rows, log.file(), log.end(), page).unwrap();
+  let seal = log.seal();
+  index_checkpoint(&mut rows, log.file(), (log.end(), &seal), page).unwrap();
   let IntoFile::Finished {
     file: saved,
     result,
@@ -112,15 +123,25 @@ fn an_old_payload_checkpoint_recovers_only_the_surviving_copies_once() {
   result.unwrap();
   let (mut rows, applied) = ShardDb::open(saved, config, memory, trunk).unwrap();
   // A second open has the marker. An empty log here makes any repeated read of its prefix fail.
-  index_checkpoint(&mut rows, &file(3), applied, page).unwrap();
+  index_checkpoint(&mut rows, &file(3), (applied, &seal), page).unwrap();
   assert_eq!(read(&mut rows, &log, orphan_id.as_bytes()), None);
   for located in [&first, &second] {
     assert_eq!(
       read(&mut rows, &log, shared_id.as_bytes()).as_deref(),
       Some(shared.as_slice())
     );
-    let offset = log.sections(located).unwrap().first().unwrap().offset;
-    assert!(forget(&mut rows, shared_id.as_bytes(), offset, &mut value).unwrap() > 0);
+    let section = *log.sections(located).unwrap().first().unwrap();
+    assert!(
+      forget_in_log(
+        &mut rows,
+        (log.file(), log.end(), &seal),
+        shared_id.as_bytes(),
+        (section.offset, section.len),
+        &mut value,
+      )
+      .unwrap()
+        > 0
+    );
   }
   assert_eq!(read(&mut rows, &log, shared_id.as_bytes()), None);
 }

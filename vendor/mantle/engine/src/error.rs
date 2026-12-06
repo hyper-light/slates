@@ -119,4 +119,20 @@ impl Error {
     pub(crate) const fn corruption(what: &'static str, why: Malformed) -> Self {
         Self::Corruption { what, why }
     }
+
+    /// Whether this is a refusal for want of extents: the store's, those granted a maintenance
+    /// worker (`store::alloc`), or those a file kept as segments could not be grown by
+    /// (`ShardDb::grow_for`), which the extents work frees can answer. An entry too large for its
+    /// page, or a list the memory refused, is bounded otherwise.
+    pub fn wants_extents(&self) -> bool {
+        matches!(
+            self,
+            Self::LimitExceeded {
+                what: "extents of a store"
+                    | "extents granted a maintenance worker"
+                    | "extents a store's file could be grown by",
+                ..
+            }
+        )
+    }
 }

@@ -607,7 +607,9 @@ pub struct TextCache {
   /// The most bytes one decode made: a read's decompression, bounded by its text's length (goal 93, main's ruling (b),
   /// its condition (1): counted most a read).
   pub decoded_most: u64,
-  /// The changesets those places lie in, each recorded as a chain's place is read from it ([`Store::make_chain`]).
+  /// The changeset sequence numbers whose places contributed verified chain steps to this cache
+  /// (`Store::make_chain_step`); a cache shared across repositories deduplicates equal sequence
+  /// numbers across repositories.
   pub changesets: std::collections::BTreeSet<u64>,
   /// The chunks laid on fresh memory (a fresh mapping of the allocator's floor each, its pages faulted in): goal 93,
   /// main's churn ruling of 2026-11-25 (hg's 57k push mapped 4.5 GB of them, 80.9% of its mapped churn).
@@ -974,59 +976,1605 @@ impl TextCache {
   }
 }
 
-/// Puts the `T` and `H` rows of a landed changeset's `Texts` section `bytes` (A-645's derived per-path read form): at
-/// its landing, and again at a recovery's replay, as the `P` rows are.
-///
-/// # Errors
-/// [`StoreError::BadRow`] for a section that does not decode; the engine's refusals.
-pub(crate) fn put_rows<F: hyper_block::block::BlockFile>(
-  rows: &mut mantle_engine::shard_db::ShardDb<F>,
-  header: &crate::log::Header,
-  bytes: &[u8],
+/// Result of updating or inspecting one `I` (tool-id) row during [`put_entries`].
+enum ToolPutResult {
+  /// Existing or newly written `I` row has a live `P` row.
+  Live,
+  /// An existing dead-`P` `I` row was overwritten by an incoming live-`P` entry.
+  HealedDead,
+  /// Resulting `I` row is dead-`P`; watch the incoming payload (and any retained dead existing payload).
+  DeadWatch(Option<Identity>, Identity),
+}
+
+/// Writes `I[key]` when absent or upgrading a dead-`P` row with a live-`P` `entry`, using cached
+/// `P` lengths so single-payload commits look up `P` once, and returns its [`ToolPutResult`].
+fn put_tool_row(
+  rows: &mut dyn crate::store::RowStore,
+  key: &[u8],
+  (sequence, entry): (u64, &TextEntry),
+  state: &mut PutIndexState<'_>,
+) -> Result<ToolPutResult, StoreError> {
+  state.held.clear();
+  if !rows.get(key, &mut state.held)? {
+    write_tool_row_entry(rows, key, sequence, entry, &mut state.value)?;
+    return if cached_payload_live(
+      rows,
+      &entry.place,
+      &mut state.payload_lens,
+      &mut state.scratch,
+    )? {
+      Ok(ToolPutResult::Live)
+    } else {
+      Ok(ToolPutResult::DeadWatch(None, entry.place.payload))
+    };
+  }
+  let (_, existing) = decode_tool_value(&state.held)?;
+  if cached_payload_live(
+    rows,
+    &existing.place,
+    &mut state.payload_lens,
+    &mut state.scratch,
+  )? {
+    return Ok(ToolPutResult::Live);
+  }
+  let existing_payload = Some(existing.place.payload);
+  if cached_payload_live(
+    rows,
+    &entry.place,
+    &mut state.payload_lens,
+    &mut state.scratch,
+  )? {
+    write_tool_row_entry(rows, key, sequence, entry, &mut state.value)?;
+    Ok(ToolPutResult::HealedDead)
+  } else {
+    Ok(ToolPutResult::DeadWatch(
+      existing_payload,
+      entry.place.payload,
+    ))
+  }
+}
+
+/// Encodes and writes one `I` row value (`text_id || TextRow`) at `key`.
+fn write_tool_row_entry(
+  rows: &mut dyn crate::store::RowStore,
+  key: &[u8],
+  sequence: u64,
+  entry: &TextEntry,
+  value: &mut Vec<u8>,
 ) -> Result<(), StoreError> {
-  let entries = decode(bytes).map_err(|_| StoreError::BadRow)?;
-  let mut value = Vec::with_capacity(TEXT_VALUE_BYTES);
-  let mut held = Vec::with_capacity(TEXT_VALUE_BYTES);
-  for (ordinal, entry) in entries.into_iter().enumerate() {
-    let ordinal = u32::try_from(ordinal).map_err(|_| StoreError::BadRow)?;
-    rows.put(
-      &keeper_key(header.repository, &entry.text, (header.sequence, ordinal)),
-      &[],
-    )?;
-    rows.put(
-      &history_key(
-        header.repository,
-        blake3::hash(&entry.path).as_bytes(),
-        (header.sequence, ordinal),
-      ),
-      &entry.text,
-    )?;
-    // The version of its path by its tool's id, as it landed (its own base and place, never another path's: a text
-    // two paths share keeps one `T` row, whose base may be a version of the other), the first landing's.
-    if !entry.tool_id.is_empty() {
-      let key = tool_key(
-        header.repository,
-        blake3::hash(&entry.path).as_bytes(),
-        &entry.tool_id,
-      );
-      if !rows.get(&key, &mut held)? {
-        value.clear();
-        value.extend_from_slice(&entry.text);
-        put_row_value(&mut value, header.sequence, &entry);
-        rows.put(&key, &value)?;
+  value.clear();
+  value.extend_from_slice(&entry.text);
+  put_row_value(value, sequence, entry);
+  rows.put(key, value)?;
+  Ok(())
+}
+
+/// Reusable state carried across Phase B indexing in [`put_entries`].
+struct PutIndexState<'a> {
+  deleted_payloads: Option<&'a std::collections::HashSet<Identity>>,
+  payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+  deleted_payload_existing: std::collections::HashSet<Identity>,
+  tool_watch_payloads: std::collections::HashSet<Identity>,
+  healed_dead_tool: bool,
+  value: Vec<u8>,
+  held: Vec<u8>,
+  scratch: Vec<u8>,
+}
+
+impl<'a> PutIndexState<'a> {
+  fn new(deleted_payloads: Option<&'a std::collections::HashSet<Identity>>) -> Self {
+    Self {
+      deleted_payloads,
+      payload_lens: std::collections::HashMap::new(),
+      deleted_payload_existing: std::collections::HashSet::new(),
+      tool_watch_payloads: std::collections::HashSet::new(),
+      healed_dead_tool: false,
+      value: Vec::with_capacity(TEXT_VALUE_BYTES),
+      held: Vec::with_capacity(TEXT_VALUE_BYTES),
+      scratch: Vec::new(),
+    }
+  }
+}
+
+/// Side-effect summary of [`put_entries`] for post-put watch maintenance and shared-payload
+/// survivor healing.
+#[derive(Debug, Default)]
+pub(crate) struct PutEntriesOutcome {
+  /// Missing/unhealthy text bases and dead payloads watched by entries left unpromoted or
+  /// dead-`P` `I` rows written/retained during this call.
+  pub(crate) watch: RepoWatch,
+  /// `true` iff `put_entries` overwrote an existing `T` row whose prior `place.payload` was in
+  /// `deleted_payloads`.
+  pub(crate) overwrote_deleted_payload_t: bool,
+  /// `true` iff `put_entries` overwrote an existing dead-`P` `I` row with a live-`P` entry.
+  pub(crate) healed_dead_tool: bool,
+}
+
+/// Classification of an entry deferred past Phase B's O(1) unique-absent fast path in
+/// [`put_entries`].
+#[derive(Clone, Copy)]
+enum DeferredPut {
+  /// `T[entry.text]` was absent before Phase B, and `entry.text` occurs multiple times in
+  /// `entries`.
+  DupAbsent(usize),
+  /// `T[entry.text]` already existed before Phase B.
+  Existing(usize),
+}
+
+/// Shared linear-time static health cache for existing `T` rows in one repository.
+///
+/// Every visited node is classified once into `healthy` or `unhealthy` so checking any subset
+/// (or all) of a repository's `T` rows takes strictly O(visited nodes) lookups.
+#[derive(Default)]
+struct StaticHealthCache {
+  healthy: std::collections::HashSet<Identity>,
+  unhealthy: std::collections::HashSet<Identity>,
+}
+
+/// Reads `T[text]` (reusing `seeded` when already decoded) and returns `Ok(Some(row.base))` only
+/// when the row exists and its `place` has a live `P` row.
+fn next_live_row_base(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  text: &Identity,
+  seeded: Option<TextRow>,
+  scratch: &mut Vec<u8>,
+) -> Result<Option<Option<Identity>>, StoreError> {
+  let row = match seeded {
+    Some(row) => row,
+    None => match read_text_row(rows, repository, text, scratch)? {
+      Some(row) => row,
+      None => return Ok(None),
+    },
+  };
+  if !payload_live_for_place(rows, &row.place, scratch)? {
+    return Ok(None);
+  }
+  Ok(Some(row.base))
+}
+
+/// Which existing rows a [`put_entries`] base walk steps through rather than trusts (A-946 R18 B1).
+/// The persisted `W` rows name every unhealthy `T` row of a repository, so any other row whose
+/// payload is live heads a healthy chain; only this call's own texts, whose rows it may have just
+/// written, and the repository's watched texts need walking. One bound serves every walk from an
+/// incoming entry's base: Phase C2's promotion of re-landed and duplicate texts and the watch of
+/// fresh rows (A-946 R18b). An existing text's own chain is walked whole by Phase C1, so its health
+/// never rests on the `W` rows.
+struct WalkBound<'a> {
+  written: &'a std::collections::HashSet<Identity>,
+  watched: Option<&'a std::collections::HashSet<Identity>>,
+}
+
+impl WalkBound<'_> {
+  fn trusts(&self, text: &Identity) -> bool {
+    !self.written.contains(text) && !self.watched.is_some_and(|watched| watched.contains(text))
+  }
+}
+
+/// One step of a [`WalkBound`] walk from `text` (of the whole chain when `bound` is `None`): `None`
+/// when its row is absent or its payload dead, `Some(None)` when the chain ends healthy here (a
+/// whole, or a row `bound` trusts), and `Some(Some(base))` when the walk goes on to `base`.
+fn bounded_step(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, text): (u128, &Identity),
+  bound: Option<&WalkBound<'_>>,
+  (payload_lens, scratch): (
+    &mut std::collections::HashMap<Identity, Option<u64>>,
+    &mut Vec<u8>,
+  ),
+) -> Result<Option<Option<Identity>>, StoreError> {
+  let Some(row) = read_text_row(rows, repository, text, scratch)? else {
+    return Ok(None);
+  };
+  if !cached_payload_live(rows, &row.place, payload_lens, scratch)? {
+    return Ok(None);
+  }
+  Ok(Some(
+    row
+      .base
+      .filter(|_| bound.is_none_or(|bound| !bound.trusts(text))),
+  ))
+}
+
+impl StaticHealthCache {
+  /// Returns `true` when `T[start]` in `repository` is healthy (live `P` and acyclic chain to
+  /// a live whole), memoizing every visited node so repeated queries take amortized O(1).
+  fn is_healthy(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    repository: u128,
+    start: Identity,
+    first_row: Option<TextRow>,
+    scratch: &mut Vec<u8>,
+  ) -> Result<bool, StoreError> {
+    let mut seeded = first_row;
+    self.walk(start, |text| {
+      next_live_row_base(rows, repository, text, seeded.take(), scratch)
+    })
+  }
+
+  /// [`Self::is_healthy`] bounded by `bound`: a trusted row with a live payload ends the walk
+  /// healthy, so a healthy chain costs O(1) rows however long it is.
+  fn is_healthy_within(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    (repository, start): (u128, Identity),
+    bound: &WalkBound<'_>,
+    (payload_lens, scratch): (
+      &mut std::collections::HashMap<Identity, Option<u64>>,
+      &mut Vec<u8>,
+    ),
+  ) -> Result<bool, StoreError> {
+    self.walk(start, |text| {
+      bounded_step(
+        rows,
+        (repository, text),
+        Some(bound),
+        (payload_lens, scratch),
+      )
+    })
+  }
+
+  /// Follows `step` from `start` until a whole, a memoized node, a dead end, or a cycle, recording
+  /// every visited node's verdict.
+  fn walk(
+    &mut self,
+    start: Identity,
+    mut step: impl FnMut(&Identity) -> Result<Option<Option<Identity>>, StoreError>,
+  ) -> Result<bool, StoreError> {
+    let mut cur = start;
+    let mut visited = Vec::new();
+    let mut visited_set = std::collections::HashSet::new();
+    loop {
+      if self.healthy.contains(&cur) {
+        self.healthy.extend(visited);
+        return Ok(true);
+      }
+      if self.unhealthy.contains(&cur) || !visited_set.insert(cur) {
+        self.unhealthy.extend(visited);
+        return Ok(false);
+      }
+      visited.push(cur);
+      match step(&cur)? {
+        None => {
+          self.unhealthy.extend(visited);
+          return Ok(false);
+        }
+        Some(None) => {
+          self.healthy.extend(visited);
+          return Ok(true);
+        }
+        Some(Some(next)) => cur = next,
       }
     }
-    // A text's row is the first changeset's that kept it, never replaced: a text that comes back (a file reverted, a
-    // copy, a version with its base's bytes) is made as it first was, so every base names an older row and no chain
-    // loops (A, then B against A, then A against B would otherwise make A and B each other's base).
-    if rows.get(&text_key(header.repository, &entry.text), &mut held)? {
+  }
+}
+
+/// Counts text-id multiplicity across `entries`: `false` = seen once, `true` = seen multiple
+/// times. Skips map allocation when `entries.len() <= 1`.
+fn count_duplicate_texts(entries: &[TextEntry]) -> std::collections::HashMap<Identity, bool> {
+  if entries.len() <= 1 {
+    return std::collections::HashMap::new();
+  }
+  let mut seen = std::collections::HashMap::with_capacity(entries.len());
+  for entry in entries {
+    seen
+      .entry(entry.text)
+      .and_modify(|dup| *dup = true)
+      .or_insert(false);
+  }
+  seen
+}
+
+/// Writes `K`, `H`, and (when absent or upgrading a dead-`P` row with a live-`P` entry) `I` rows
+/// for one `(index, entry)` of `header`, tracking any dead-`P` `I` watches and any existing `T`
+/// row referencing a shared deleted payload. Writes `T[entry.text]` directly in O(1) when absent
+/// and unique in `entries`; otherwise returns the entry's [`DeferredPut`] classification.
+fn put_entry_indexes(
+  rows: &mut dyn crate::store::RowStore,
+  header: &crate::log::Header,
+  (index, ordinal, is_duplicate): (usize, u32, bool),
+  entry: &TextEntry,
+  state: &mut PutIndexState<'_>,
+) -> Result<Option<DeferredPut>, StoreError> {
+  let path_hash = *blake3::hash(&entry.path).as_bytes();
+  rows.put(
+    &keeper_key(header.repository, &entry.text, (header.sequence, ordinal)),
+    &[],
+  )?;
+  rows.put(
+    &history_key(header.repository, &path_hash, (header.sequence, ordinal)),
+    &entry.text,
+  )?;
+  if !entry.tool_id.is_empty() {
+    let key = tool_key(header.repository, &path_hash, &entry.tool_id);
+    match put_tool_row(rows, &key, (header.sequence, entry), state)? {
+      ToolPutResult::Live => {}
+      ToolPutResult::HealedDead => state.healed_dead_tool = true,
+      ToolPutResult::DeadWatch(existing_p, incoming_p) => {
+        if let Some(payload) = existing_p {
+          state.tool_watch_payloads.insert(payload);
+        }
+        state.tool_watch_payloads.insert(incoming_p);
+      }
+    }
+  }
+  let t_key = text_key(header.repository, &entry.text);
+  state.held.clear();
+  if rows.get(&t_key, &mut state.held)? {
+    let existing = decode_row(&state.held).ok_or(StoreError::BadRow)?;
+    if state
+      .deleted_payloads
+      .is_some_and(|deleted| deleted.contains(&existing.place.payload))
+    {
+      state.deleted_payload_existing.insert(entry.text);
+    }
+    return Ok(Some(DeferredPut::Existing(index)));
+  }
+  if is_duplicate {
+    return Ok(Some(DeferredPut::DupAbsent(index)));
+  }
+  write_text_row(
+    rows,
+    (header.repository, header.sequence),
+    entry,
+    &mut state.value,
+  )?;
+  Ok(None)
+}
+
+/// Outcome of Phase C1 static health filtering over deferred `put_entries` entries.
+struct PendingPutSet {
+  known_healthy: std::collections::HashSet<Identity>,
+  pending: Vec<usize>,
+  pending_texts: std::collections::HashSet<Identity>,
+  existing_pending: Vec<Identity>,
+}
+
+/// Appends one deferred candidate into `pending_set` when absent or statically unhealthy.
+fn record_pending_candidate(
+  entries: &[TextEntry],
+  item: DeferredPut,
+  healthy: &std::collections::HashSet<Identity>,
+  existing_seen: &mut std::collections::HashSet<Identity>,
+  out: &mut PendingPutSet,
+) {
+  let (index, is_existing) = match item {
+    DeferredPut::DupAbsent(index) => (index, false),
+    DeferredPut::Existing(index) => (index, true),
+  };
+  let Some(entry) = entries.get(index) else {
+    return;
+  };
+  if is_existing && healthy.contains(&entry.text) {
+    return;
+  }
+  out.pending.push(index);
+  out.pending_texts.insert(entry.text);
+  if is_existing && existing_seen.insert(entry.text) {
+    out.existing_pending.push(entry.text);
+  }
+}
+
+/// Phase C1: evaluates every `DeferredPut::Existing` entry once through a shared
+/// [`StaticHealthCache`] in amortized O(1) per node, keeping statically healthy identities and
+/// returning remaining unhealthy existing + duplicate-absent indices in original ordinal order.
+fn filter_unhealthy_pending(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  entries: &[TextEntry],
+  deferred: &[DeferredPut],
+  scratch: &mut Vec<u8>,
+) -> Result<PendingPutSet, StoreError> {
+  let mut health = StaticHealthCache::default();
+  for &item in deferred {
+    if let DeferredPut::Existing(index) = item
+      && let Some(entry) = entries.get(index)
+    {
+      let _ = health.is_healthy(rows, repository, entry.text, None, scratch)?;
+    }
+  }
+  let healthy = health.healthy;
+  let mut existing_seen = std::collections::HashSet::new();
+  let mut out = PendingPutSet {
+    known_healthy: std::collections::HashSet::new(),
+    pending: Vec::new(),
+    pending_texts: std::collections::HashSet::new(),
+    existing_pending: Vec::new(),
+  };
+  for &item in deferred {
+    record_pending_candidate(entries, item, &healthy, &mut existing_seen, &mut out);
+  }
+  out.known_healthy = healthy;
+  Ok(out)
+}
+
+/// Memoized base-chain reachability outcome during Phase C2 of `put_entries` and
+/// `run_promotion_fixed_point`.
+enum ChainStatus {
+  /// Reaches a live whole (`base == None`) or a `known_healthy` text.
+  Healthy,
+  /// Reaches an unresolved text in `pending_texts` that may heal later in this pass.
+  BlockedOn(Identity),
+  /// Hits an absent/dead-`P` non-pending text or a cycle strictly outside `pending_texts`.
+  Unresolvable,
+}
+
+/// A waiter registered under a pending blocker identity during Phase C2 worklist promotion.
+enum PutWaiter {
+  /// Existing unhealthy `T[text_id]` row in `rows` that heals in place once its pending base heals.
+  Existing(Identity),
+  /// Incoming candidate `entries[index]` waiting for its pending base to heal.
+  Candidate(usize),
+}
+
+/// O(N) memoized promotion cache and dependency worklist shared by `put_entries` (`PutWaiter`) and
+/// `run_promotion_fixed_point` (`KeeperWaiter`).
+struct PutChainCache<W> {
+  known_healthy: std::collections::HashSet<Identity>,
+  known_unresolvable: std::collections::HashSet<Identity>,
+  blocked_on: std::collections::HashMap<Identity, Identity>,
+  payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+  dependents: std::collections::HashMap<Identity, Vec<W>>,
+  newly_healthy: std::collections::VecDeque<Identity>,
+}
+
+/// Cached `payload_live_for_place` lookup (`P` rows are immutable during promotion and watch
+/// passes): resolves each distinct `place.payload` at most once from `rows`.
+fn cached_payload_live(
+  rows: &mut dyn crate::store::RowStore,
+  place: &Place,
+  payload_lens: &mut std::collections::HashMap<Identity, Option<u64>>,
+  scratch: &mut Vec<u8>,
+) -> Result<bool, StoreError> {
+  let landed = match payload_lens.get(&place.payload) {
+    Some(&cached) => cached,
+    None => {
+      scratch.clear();
+      let key = crate::store::content_key(&place.payload);
+      let resolved = if rows.get(&key, scratch)? {
+        Some(checked_landed_len(rows, &key, scratch)?)
+      } else {
+        None
+      };
+      payload_lens.insert(place.payload, resolved);
+      resolved
+    }
+  };
+  Ok(landed.is_some_and(|landed_len| {
+    place
+      .offset
+      .checked_add(place.len)
+      .is_some_and(|end| end <= landed_len)
+  }))
+}
+
+/// Missing or unhealthy `text` and `payload` identities watched for one repository that currently
+/// holds at least one unhealthy `T` row or dead-`P` `I` row.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RepoWatch {
+  texts: std::collections::HashSet<Identity>,
+  text_payloads: std::collections::HashSet<Identity>,
+  tool_payloads: std::collections::HashSet<Identity>,
+}
+
+impl RepoWatch {
+  fn is_empty(&self) -> bool {
+    self.texts.is_empty() && self.text_payloads.is_empty() && self.tool_payloads.is_empty()
+  }
+
+  fn has_text_watch(&self) -> bool {
+    !self.texts.is_empty() || !self.text_payloads.is_empty()
+  }
+
+  fn has_tool_watch(&self) -> bool {
+    !self.tool_payloads.is_empty()
+  }
+
+  fn axis_mut(&mut self, axis: WatchAxis) -> &mut std::collections::HashSet<Identity> {
+    match axis {
+      WatchAxis::Text => &mut self.texts,
+      WatchAxis::TextPayload => &mut self.text_payloads,
+      WatchAxis::ToolPayload => &mut self.tool_payloads,
+    }
+  }
+
+  pub(crate) fn merge_tool_payloads(&mut self, payloads: std::collections::HashSet<Identity>) {
+    self.tool_payloads.extend(payloads);
+  }
+}
+
+/// Which unhealthy derived tables of a repository need scanning and watch refresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RepoHealScope {
+  pub(crate) texts: bool,
+  pub(crate) tools: bool,
+}
+
+impl RepoHealScope {
+  pub(crate) fn any(self) -> bool {
+    self.texts || self.tools
+  }
+}
+
+/// Explicit update to one repository's entry in [`UnhealthyWatches`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) enum WatchUpdate {
+  /// The mutation left the repository's existing watch set unchanged.
+  #[default]
+  NoChange,
+  /// A full repository `T` health scan computed the exact current `T` watch set (preserving any
+  /// independent dead-`P` `I` watches, or removing the repo when both are empty).
+  ReplaceTexts {
+    texts: std::collections::HashSet<Identity>,
+    payloads: std::collections::HashSet<Identity>,
+  },
+}
+
+/// Format: watch axis tag in `W` (`UNHEALTHY_WATCHES`) rows for watched text identities (`T` chains).
+pub(crate) const WATCH_AXIS_TEXT: u8 = 0;
+/// Format: watch axis tag in `W` (`UNHEALTHY_WATCHES`) rows for dead `T`-row payload identities.
+pub(crate) const WATCH_AXIS_TEXT_PAYLOAD: u8 = 1;
+/// Format: watch axis tag in `W` (`UNHEALTHY_WATCHES`) rows for dead `I`-row payload identities.
+pub(crate) const WATCH_AXIS_TOOL_PAYLOAD: u8 = 2;
+
+/// Which of a repository's three watch sets one `W` row belongs to, parsed once from the row's tag
+/// ([`WatchAxis::from_tag`]) so an in-memory update never meets an unknown tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchAxis {
+  /// [`WATCH_AXIS_TEXT`]: a missing or unhealthy text identity of a `T` chain.
+  Text,
+  /// [`WATCH_AXIS_TEXT_PAYLOAD`]: a dead `T`-row payload identity.
+  TextPayload,
+  /// [`WATCH_AXIS_TOOL_PAYLOAD`]: a dead `I`-row payload identity.
+  ToolPayload,
+}
+
+impl WatchAxis {
+  /// The axis a `W` row's `tag` names, or `None` for a tag no axis has.
+  pub(crate) fn from_tag(tag: u8) -> Option<Self> {
+    match tag {
+      WATCH_AXIS_TEXT => Some(Self::Text),
+      WATCH_AXIS_TEXT_PAYLOAD => Some(Self::TextPayload),
+      WATCH_AXIS_TOOL_PAYLOAD => Some(Self::ToolPayload),
+      _ => None,
+    }
+  }
+
+  /// The tag a `W` row stores for this axis.
+  pub(crate) fn tag(self) -> u8 {
+    match self {
+      Self::Text => WATCH_AXIS_TEXT,
+      Self::TextPayload => WATCH_AXIS_TEXT_PAYLOAD,
+      Self::ToolPayload => WATCH_AXIS_TOOL_PAYLOAD,
+    }
+  }
+}
+
+/// Exact added and removed `(axis, identity)` watch entries for one repository: the one description
+/// of a watch change, built without touching [`UnhealthyWatches`], written to the persisted `W` rows
+/// first, and mirrored into memory ([`UnhealthyWatches::apply_delta`]) only once every row write
+/// succeeded, so a refused write never leaves memory ahead of `rows`.
+#[derive(Debug, Default)]
+pub(crate) struct WatchDelta {
+  pub(crate) put: Vec<(WatchAxis, Identity)>,
+  pub(crate) delete: Vec<(WatchAxis, Identity)>,
+}
+
+/// Appends an `(axis, id)` put for each identity of `new` that `old` lacks.
+fn put_unwatched(
+  axis: WatchAxis,
+  old: Option<&std::collections::HashSet<Identity>>,
+  new: &std::collections::HashSet<Identity>,
+  delta: &mut WatchDelta,
+) {
+  for &id in new {
+    if !old.is_some_and(|old| old.contains(&id)) {
+      delta.put.push((axis, id));
+    }
+  }
+}
+
+/// Appends the `(axis, id)` differences from `old` to `new` into `delta`.
+fn diff_watch_axis(
+  axis: WatchAxis,
+  old: Option<&std::collections::HashSet<Identity>>,
+  new: &std::collections::HashSet<Identity>,
+  delta: &mut WatchDelta,
+) {
+  for &id in old.into_iter().flatten() {
+    if !new.contains(&id) {
+      delta.delete.push((axis, id));
+    }
+  }
+  put_unwatched(axis, old, new, delta);
+}
+
+/// In-memory mirror of persisted sparse `W` (`UNHEALTHY_WATCHES`) rows, mapping repositories that
+/// currently contain unhealthy `T` rows or dead-`P` `I` rows to the missing/unhealthy text and
+/// payload identities whose arrival can heal them.
+///
+/// Healthy repositories occupy zero entries in memory and zero `W` rows on disk, keeping normal
+/// `open`/`land`/`replace`/`forget` O(1). Repositories with permanently unrecoverable `T` or `I`
+/// rows skip scanning on unrelated lands in O(1) because neither incoming `texts` nor incoming
+/// keyed payloads intersect the watch set.
+#[derive(Debug, Default)]
+pub(crate) struct UnhealthyWatches {
+  repos: std::collections::BTreeMap<u128, RepoWatch>,
+  payload_repos: std::collections::HashMap<Identity, std::collections::BTreeSet<u128>>,
+}
+
+impl UnhealthyWatches {
+  /// Inserts one validated persisted `W` row entry `(repository, axis, id)` during O(1)
+  /// `Store::open` loading.
+  pub(crate) fn insert_persisted(&mut self, repository: u128, axis: WatchAxis, id: Identity) {
+    self.insert(repository, axis, id);
+  }
+
+  /// The texts `repository` watches, `None` while it is healthy: every unhealthy `T` row of the
+  /// repository and the missing or unhealthy texts its chain names.
+  pub(crate) fn watched_texts(
+    &self,
+    repository: u128,
+  ) -> Option<&std::collections::HashSet<Identity>> {
+    self.repos.get(&repository).map(|watch| &watch.texts)
+  }
+
+  /// Returns `true` when `repository` has a `T` watch entry matching any `entry.text` in `entries`.
+  pub(crate) fn any_text_watched(&self, repository: u128, entries: &[TextEntry]) -> bool {
+    let Some(watch) = self.repos.get(&repository) else {
+      return false;
+    };
+    entries
+      .iter()
+      .any(|entry| watch.texts.contains(&entry.text))
+  }
+
+  /// Returns `true` when any repository currently watches `payload` for `T` or `I` healing.
+  pub(crate) fn is_payload_watched(&self, payload: &Identity) -> bool {
+    self.payload_repos.contains_key(payload)
+  }
+
+  /// Returns the active `(texts, tools)` watch axes for `repository`, or `None` when healthy.
+  pub(crate) fn refresh_scope(&self, repository: u128) -> Option<RepoHealScope> {
+    let watch = self.repos.get(&repository)?;
+    Some(RepoHealScope {
+      texts: watch.has_text_watch(),
+      tools: watch.has_tool_watch(),
+    })
+  }
+
+  /// Returns each repository watching any payload identity in `payloads`, along with which
+  /// table(s) (`T`, `I`, or both) matched.
+  pub(crate) fn payload_hits(
+    &self,
+    payloads: impl IntoIterator<Item = Identity>,
+  ) -> std::collections::BTreeMap<u128, RepoHealScope> {
+    if self.payload_repos.is_empty() {
+      return std::collections::BTreeMap::new();
+    }
+    let mut hits = std::collections::BTreeMap::<u128, RepoHealScope>::new();
+    for payload in payloads {
+      let Some(repos) = self.payload_repos.get(&payload) else {
+        continue;
+      };
+      for &repo in repos {
+        let Some(watch) = self.repos.get(&repo) else {
+          continue;
+        };
+        let scope = hits.entry(repo).or_default();
+        if watch.text_payloads.contains(&payload) {
+          scope.texts = true;
+        }
+        if watch.tool_payloads.contains(&payload) {
+          scope.tools = true;
+        }
+      }
+    }
+    hits
+  }
+
+  /// The `W`-row delta replacing `repository`'s `T` watch sets with `texts` and `text_payloads`
+  /// while keeping its independent `I` watch payloads; `self` is unchanged.
+  pub(crate) fn replace_texts_delta(
+    &self,
+    repository: u128,
+    texts: &std::collections::HashSet<Identity>,
+    text_payloads: &std::collections::HashSet<Identity>,
+  ) -> WatchDelta {
+    let current = self.repos.get(&repository);
+    let mut delta = WatchDelta::default();
+    diff_watch_axis(
+      WatchAxis::Text,
+      current.map(|watch| &watch.texts),
+      texts,
+      &mut delta,
+    );
+    diff_watch_axis(
+      WatchAxis::TextPayload,
+      current.map(|watch| &watch.text_payloads),
+      text_payloads,
+      &mut delta,
+    );
+    delta
+  }
+
+  /// The `W`-row delta replacing `repository`'s `I` watch payloads with `tool_payloads` while
+  /// keeping its independent `T` watches; `self` is unchanged.
+  pub(crate) fn replace_tools_delta(
+    &self,
+    repository: u128,
+    tool_payloads: &std::collections::HashSet<Identity>,
+  ) -> WatchDelta {
+    let mut delta = WatchDelta::default();
+    diff_watch_axis(
+      WatchAxis::ToolPayload,
+      self
+        .repos
+        .get(&repository)
+        .map(|watch| &watch.tool_payloads),
+      tool_payloads,
+      &mut delta,
+    );
+    delta
+  }
+
+  /// The `W`-row puts merging the axes of `watch` that `replaced` does not name into
+  /// `repository`'s watch entry (none for an empty `watch`); `self` is unchanged.
+  pub(crate) fn merge_delta(
+    &self,
+    repository: u128,
+    watch: &RepoWatch,
+    replaced: RepoHealScope,
+  ) -> WatchDelta {
+    let current = self.repos.get(&repository);
+    let mut delta = WatchDelta::default();
+    if !replaced.texts {
+      put_unwatched(
+        WatchAxis::Text,
+        current.map(|known| &known.texts),
+        &watch.texts,
+        &mut delta,
+      );
+      put_unwatched(
+        WatchAxis::TextPayload,
+        current.map(|known| &known.text_payloads),
+        &watch.text_payloads,
+        &mut delta,
+      );
+    }
+    if !replaced.tools {
+      put_unwatched(
+        WatchAxis::ToolPayload,
+        current.map(|known| &known.tool_payloads),
+        &watch.tool_payloads,
+        &mut delta,
+      );
+    }
+    delta
+  }
+
+  /// The `W`-row puts merging dead-`P` `I` watch payloads into `repository` (none when empty);
+  /// `self` is unchanged.
+  pub(crate) fn merge_tools_delta(
+    &self,
+    repository: u128,
+    tool_payloads: &std::collections::HashSet<Identity>,
+  ) -> WatchDelta {
+    let mut delta = WatchDelta::default();
+    put_unwatched(
+      WatchAxis::ToolPayload,
+      self
+        .repos
+        .get(&repository)
+        .map(|known| &known.tool_payloads),
+      tool_payloads,
+      &mut delta,
+    );
+    delta
+  }
+
+  /// The `W`-row delta of an explicit [`WatchUpdate`] for `repository`; `self` is unchanged.
+  pub(crate) fn update_delta(&self, repository: u128, update: &WatchUpdate) -> WatchDelta {
+    match update {
+      WatchUpdate::NoChange => WatchDelta::default(),
+      WatchUpdate::ReplaceTexts { texts, payloads } => {
+        self.replace_texts_delta(repository, texts, payloads)
+      }
+    }
+  }
+
+  /// Mirrors `delta`, whose `W` rows are already written, into memory: its deletes, then its puts.
+  pub(crate) fn apply_delta(&mut self, repository: u128, delta: &WatchDelta) {
+    for &(axis, id) in &delta.delete {
+      self.remove(repository, axis, id);
+    }
+    for &(axis, id) in &delta.put {
+      self.insert(repository, axis, id);
+    }
+  }
+
+  fn insert(&mut self, repository: u128, axis: WatchAxis, id: Identity) {
+    self
+      .repos
+      .entry(repository)
+      .or_default()
+      .axis_mut(axis)
+      .insert(id);
+    if axis != WatchAxis::Text {
+      self.payload_repos.entry(id).or_default().insert(repository);
+    }
+  }
+
+  fn remove(&mut self, repository: u128, axis: WatchAxis, id: Identity) {
+    let Some(watch) = self.repos.get_mut(&repository) else {
+      return;
+    };
+    watch.axis_mut(axis).remove(&id);
+    let detach = match axis {
+      WatchAxis::Text => false,
+      WatchAxis::TextPayload => !watch.tool_payloads.contains(&id),
+      WatchAxis::ToolPayload => !watch.text_payloads.contains(&id),
+    };
+    if watch.is_empty() {
+      self.repos.remove(&repository);
+    }
+    if detach {
+      self.detach_payload(repository, id);
+    }
+  }
+
+  fn detach_payload(&mut self, repository: u128, payload: Identity) {
+    let empty = self.payload_repos.get_mut(&payload).is_some_and(|repos| {
+      repos.remove(&repository);
+      repos.is_empty()
+    });
+    if empty {
+      self.payload_repos.remove(&payload);
+    }
+  }
+}
+
+/// Linear-time collector of watched missing/unhealthy text bases and dead payloads for one
+/// repository, memoizing visited `T` nodes and `P` lengths so shared tails are walked once.
+struct WatchCollector {
+  known_healthy: std::collections::HashSet<Identity>,
+  walked_unhealthy: std::collections::HashSet<Identity>,
+  payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+  scratch: Vec<u8>,
+  watch: RepoWatch,
+}
+
+impl WatchCollector {
+  fn new(
+    known_healthy: std::collections::HashSet<Identity>,
+    payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+  ) -> Self {
+    Self {
+      known_healthy,
+      walked_unhealthy: std::collections::HashSet::new(),
+      payload_lens,
+      scratch: Vec::new(),
+      watch: RepoWatch::default(),
+    }
+  }
+
+  fn record_unhealthy_path(&mut self, path: &[Identity]) {
+    self.watch.texts.extend(path.iter().copied());
+    self.walked_unhealthy.extend(path.iter().copied());
+  }
+
+  /// Follows `start`'s `T` chain, adding visited nodes (and any dead payload encountered) to
+  /// `self.watch` only when the chain terminates at an absent, dead-`P`, or cyclic node.
+  fn watch_chain(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    repository: u128,
+    start: Identity,
+  ) -> Result<(), StoreError> {
+    let mut cur = start;
+    let mut path = Vec::new();
+    let mut local_seen = std::collections::HashSet::new();
+    loop {
+      if self.known_healthy.contains(&cur) {
+        self.known_healthy.extend(path);
+        return Ok(());
+      }
+      if self.walked_unhealthy.contains(&cur) || !local_seen.insert(cur) {
+        self.record_unhealthy_path(&path);
+        return Ok(());
+      }
+      path.push(cur);
+      let Some(row) = read_text_row(rows, repository, &cur, &mut self.scratch)? else {
+        self.record_unhealthy_path(&path);
+        return Ok(());
+      };
+      if !cached_payload_live(rows, &row.place, &mut self.payload_lens, &mut self.scratch)? {
+        self.watch.text_payloads.insert(row.place.payload);
+        self.record_unhealthy_path(&path);
+        return Ok(());
+      }
+      match row.base {
+        None => {
+          self.known_healthy.extend(path);
+          return Ok(());
+        }
+        Some(next) => cur = next,
+      }
+    }
+  }
+
+  /// Records watch dependencies for one `(place, base)` candidate: watches `place.payload` when
+  /// dead, otherwise follows `base` along `T`.
+  fn watch_place_and_base(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    repository: u128,
+    place: &Place,
+    base: Option<Identity>,
+  ) -> Result<(), StoreError> {
+    if !cached_payload_live(rows, place, &mut self.payload_lens, &mut self.scratch)? {
+      self.watch.text_payloads.insert(place.payload);
+      return Ok(());
+    }
+    if let Some(base) = base {
+      self.watch_chain(rows, repository, base)?;
+    }
+    Ok(())
+  }
+
+  /// Records watch dependencies for the current `T[text_id]` row in `rows`.
+  fn watch_text_row(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    repository: u128,
+    text_id: Identity,
+  ) -> Result<(), StoreError> {
+    self.watch.texts.insert(text_id);
+    if let Some(row) = read_text_row(rows, repository, &text_id, &mut self.scratch)? {
+      self.watch_place_and_base(rows, repository, &row.place, row.base)?;
+    }
+    Ok(())
+  }
+
+  /// Records watch dependencies for every readable keeper in `keepers` matching `text_id`.
+  fn watch_keepers(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    (repository, text_id): (u128, Identity),
+    keepers: &[(u64, u32)],
+    (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+  ) -> Result<(), StoreError> {
+    for &(keeper, ordinal) in keepers {
+      let Some((place, base)) = keeper_cache
+        .entry_ref(rows, (repository, keeper, ordinal), entries_of)?
+        .filter(|kept| kept.text == text_id)
+        .map(|kept| (kept.place, kept.base))
+      else {
+        continue;
+      };
+      self.watch_place_and_base(rows, repository, &place, base)?;
+    }
+    Ok(())
+  }
+}
+
+/// Collects watched `(texts, text_payloads)` for every unhealthy identity in `text_ids` and its
+/// surviving keepers without mutating `rows`.
+fn collect_watch_for_text_ids(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  text_ids: &[Identity],
+  known_healthy: std::collections::HashSet<Identity>,
+  (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+) -> Result<
+  (
+    std::collections::HashSet<Identity>,
+    std::collections::HashSet<Identity>,
+  ),
+  StoreError,
+> {
+  if text_ids.is_empty() {
+    return Ok((
+      std::collections::HashSet::new(),
+      std::collections::HashSet::new(),
+    ));
+  }
+  let mut collector = WatchCollector::new(known_healthy, std::collections::HashMap::new());
+  for &text_id in text_ids {
+    collector.watch_text_row(rows, repository, text_id)?;
+    let keepers = keepers_of(rows, (repository, &text_id), None)?;
+    collector.watch_keepers(
+      rows,
+      (repository, text_id),
+      &keepers,
+      (entries_of, keeper_cache),
+    )?;
+  }
+  Ok((collector.watch.texts, collector.watch.text_payloads))
+}
+
+impl<W> PutChainCache<W> {
+  fn new(known_healthy: std::collections::HashSet<Identity>) -> Self {
+    Self::with_payload_lens(known_healthy, std::collections::HashMap::new())
+  }
+
+  fn with_payload_lens(
+    known_healthy: std::collections::HashSet<Identity>,
+    payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+  ) -> Self {
+    Self {
+      known_healthy,
+      known_unresolvable: std::collections::HashSet::new(),
+      blocked_on: std::collections::HashMap::new(),
+      payload_lens,
+      dependents: std::collections::HashMap::new(),
+      newly_healthy: std::collections::VecDeque::new(),
+    }
+  }
+
+  /// Cached `payload_live_for_place` lookup (`P` rows are immutable during promotion passes).
+  fn payload_live_for_place(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    place: &Place,
+    scratch: &mut Vec<u8>,
+  ) -> Result<bool, StoreError> {
+    cached_payload_live(rows, place, &mut self.payload_lens, scratch)
+  }
+
+  /// Reads `T[text]` and returns `Ok(Some(row.base))` only when `T[text]` exists and its `place`
+  /// has a live `P` row (using cached `P` lengths).
+  fn live_text_row_base(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    repository: u128,
+    text: &Identity,
+    scratch: &mut Vec<u8>,
+  ) -> Result<Option<Option<Identity>>, StoreError> {
+    let Some(row) = read_text_row(rows, repository, text, scratch)? else {
+      return Ok(None);
+    };
+    if !self.payload_live_for_place(rows, &row.place, scratch)? {
+      return Ok(None);
+    }
+    Ok(Some(row.base))
+  }
+
+  /// Marks `text_id` healthy (monotonically) and queues it to wake any dependent waiters.
+  fn mark_healthy(&mut self, text_id: Identity) {
+    if self.known_healthy.insert(text_id) {
+      self.newly_healthy.push_back(text_id);
+    }
+  }
+
+  /// Maps every node in `visited` to `blocker` in `blocked_on` and returns `BlockedOn(blocker)`.
+  fn record_blocked(&mut self, visited: &[Identity], blocker: Identity) -> ChainStatus {
+    for &node in visited {
+      self.blocked_on.insert(node, blocker);
+    }
+    ChainStatus::BlockedOn(blocker)
+  }
+
+  /// Resolves `cur` from memoized state or `pending_texts` without reading `rows` when possible.
+  fn check_cached(
+    &mut self,
+    cur: Identity,
+    pending_texts: &std::collections::HashSet<Identity>,
+    visited: &[Identity],
+  ) -> Option<ChainStatus> {
+    if self.known_healthy.contains(&cur) {
+      self.known_healthy.extend(visited.iter().copied());
+      return Some(ChainStatus::Healthy);
+    }
+    if self.known_unresolvable.contains(&cur) {
+      self.known_unresolvable.extend(visited.iter().copied());
+      return Some(ChainStatus::Unresolvable);
+    }
+    if let Some(&blocker) = self.blocked_on.get(&cur) {
+      if self.known_healthy.contains(&blocker) {
+        self.known_healthy.insert(cur);
+        self.known_healthy.extend(visited.iter().copied());
+        return Some(ChainStatus::Healthy);
+      }
+      return Some(self.record_blocked(visited, blocker));
+    }
+    if pending_texts.contains(&cur) {
+      return Some(self.record_blocked(visited, cur));
+    }
+    None
+  }
+}
+
+/// Evaluates `start_id`'s base chain in amortized O(1) using `cache`, stopping on any memoized
+/// result, pending text in `pending_texts`, or row `bound` trusts ([`bounded_step`]).
+fn check_base_chain_memoized<W>(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  start_id: Identity,
+  (pending_texts, bound): (&std::collections::HashSet<Identity>, Option<&WalkBound<'_>>),
+  cache: &mut PutChainCache<W>,
+  scratch: &mut Vec<u8>,
+) -> Result<ChainStatus, StoreError> {
+  let mut cur = start_id;
+  let mut visited = Vec::new();
+  let mut visited_set = std::collections::HashSet::new();
+  loop {
+    if let Some(status) = cache.check_cached(cur, pending_texts, &visited) {
+      return Ok(status);
+    }
+    if !visited_set.insert(cur) {
+      cache.known_unresolvable.extend(visited);
+      return Ok(ChainStatus::Unresolvable);
+    }
+    visited.push(cur);
+    match bounded_step(
+      rows,
+      (repository, &cur),
+      bound,
+      (&mut cache.payload_lens, scratch),
+    )? {
+      None => {
+        cache.known_unresolvable.extend(visited);
+        return Ok(ChainStatus::Unresolvable);
+      }
+      Some(None) => {
+        cache.known_healthy.extend(visited);
+        return Ok(ChainStatus::Healthy);
+      }
+      Some(Some(next)) => cur = next,
+    }
+  }
+}
+
+/// Registers existing unhealthy `T` rows whose live-`P` chain depends on a text in `pending_texts`
+/// so they heal in place (preserving original landing ownership) the moment their blocker heals.
+/// Each existing row's own chain is walked whole, as Phase C1 walks it.
+fn register_existing_put_waiters(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  existing_pending: &[Identity],
+  pending_texts: &std::collections::HashSet<Identity>,
+  cache: &mut PutChainCache<PutWaiter>,
+  scratch: &mut Vec<u8>,
+) -> Result<(), StoreError> {
+  for &text_id in existing_pending {
+    if cache.known_healthy.contains(&text_id) {
       continue;
     }
-    value.clear();
-    put_row_value(&mut value, header.sequence, &entry);
-    rows.put(&text_key(header.repository, &entry.text), &value)?;
+    let Some(Some(base)) = cache.live_text_row_base(rows, repository, &text_id, scratch)? else {
+      continue;
+    };
+    match check_base_chain_memoized(
+      rows,
+      repository,
+      base,
+      (pending_texts, None),
+      cache,
+      scratch,
+    )? {
+      ChainStatus::Healthy => cache.mark_healthy(text_id),
+      ChainStatus::BlockedOn(blocker) => {
+        cache
+          .dependents
+          .entry(blocker)
+          .or_default()
+          .push(PutWaiter::Existing(text_id));
+      }
+      ChainStatus::Unresolvable => {}
+    }
   }
   Ok(())
+}
+
+/// Shared Phase C2/C3 promotion context: the put's [`WalkBound`] and whether any existing `T` row
+/// referencing a deleted shared payload was overwritten.
+struct PutPromoteCtx<'a> {
+  pending_texts: &'a std::collections::HashSet<Identity>,
+  bound: &'a WalkBound<'a>,
+  deleted_payload_existing: &'a std::collections::HashSet<Identity>,
+  overwrote_deleted_payload_t: bool,
+}
+
+/// Attempts to promote one pending candidate `entries[index]` in Phase C2, registering it in
+/// `cache.dependents` when blocked on another unresolved pending text.
+fn try_promote_put_candidate(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, sequence): (u128, u64),
+  (index, entry): (usize, &TextEntry),
+  ctx: &mut PutPromoteCtx<'_>,
+  cache: &mut PutChainCache<PutWaiter>,
+  (value, scratch): (&mut Vec<u8>, &mut Vec<u8>),
+) -> Result<(), StoreError> {
+  if cache.known_healthy.contains(&entry.text)
+    || !cache.payload_live_for_place(rows, &entry.place, scratch)?
+  {
+    return Ok(());
+  }
+  let status = match entry.base {
+    None => ChainStatus::Healthy,
+    Some(base) => check_base_chain_memoized(
+      rows,
+      repository,
+      base,
+      (ctx.pending_texts, Some(ctx.bound)),
+      cache,
+      scratch,
+    )?,
+  };
+  match status {
+    ChainStatus::Healthy => {
+      write_text_row(rows, (repository, sequence), entry, value)?;
+      if ctx.deleted_payload_existing.contains(&entry.text) {
+        ctx.overwrote_deleted_payload_t = true;
+      }
+      cache.mark_healthy(entry.text);
+    }
+    ChainStatus::BlockedOn(blocker) => {
+      cache
+        .dependents
+        .entry(blocker)
+        .or_default()
+        .push(PutWaiter::Candidate(index));
+    }
+    ChainStatus::Unresolvable => {}
+  }
+  Ok(())
+}
+
+/// Handles one woken [`PutWaiter`] after its blocker entered `cache.known_healthy`.
+fn wake_put_waiter(
+  rows: &mut dyn crate::store::RowStore,
+  target: (u128, u64),
+  entries: &[TextEntry],
+  waiter: PutWaiter,
+  (ctx, cache): (&mut PutPromoteCtx<'_>, &mut PutChainCache<PutWaiter>),
+  (value, scratch): (&mut Vec<u8>, &mut Vec<u8>),
+) -> Result<(), StoreError> {
+  match waiter {
+    PutWaiter::Existing(text_id) => {
+      if !cache.known_healthy.contains(&text_id) {
+        cache.mark_healthy(text_id);
+      }
+      Ok(())
+    }
+    PutWaiter::Candidate(index) => match entries.get(index) {
+      Some(entry) => {
+        try_promote_put_candidate(rows, target, (index, entry), ctx, cache, (value, scratch))
+      }
+      None => Ok(()),
+    },
+  }
+}
+
+/// Drains `cache.newly_healthy`, waking every dependent waiter in deterministic registration order.
+fn drain_newly_healthy(
+  rows: &mut dyn crate::store::RowStore,
+  target: (u128, u64),
+  entries: &[TextEntry],
+  ctx: &mut PutPromoteCtx<'_>,
+  cache: &mut PutChainCache<PutWaiter>,
+  (value, scratch): (&mut Vec<u8>, &mut Vec<u8>),
+) -> Result<(), StoreError> {
+  while let Some(healed) = cache.newly_healthy.pop_front() {
+    let Some(waiters) = cache.dependents.remove(&healed) else {
+      continue;
+    };
+    for waiter in waiters {
+      wake_put_waiter(
+        rows,
+        target,
+        entries,
+        waiter,
+        (ctx, cache),
+        (value, scratch),
+      )?;
+    }
+  }
+  Ok(())
+}
+
+/// Writes fallback `T` rows for any `put_entries` candidates that did not achieve a rooted live-`P`
+/// chain during fixed-point promotion: inserts absent `T` rows (preserving first-entry semantics
+/// for brand-new texts) and upgrades existing dead-`P` rows when the incoming entry has a live `P`
+/// row.
+fn should_write_fallback_text(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  entry: &TextEntry,
+  scratch: &mut Vec<u8>,
+) -> Result<bool, StoreError> {
+  let Some(existing) = read_text_row(rows, repository, &entry.text, scratch)? else {
+    return Ok(true);
+  };
+  if payload_live_for_place(rows, &existing.place, scratch)? {
+    return Ok(false);
+  }
+  payload_live_for_place(rows, &entry.place, scratch)
+}
+
+/// Applies fallback `T` writes for `put_entries` candidates left unpromoted after memoized
+/// worklist convergence.
+fn apply_put_candidate_fallbacks(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, sequence): (u128, u64),
+  entries: &[TextEntry],
+  (pending, known_healthy): (&[usize], &std::collections::HashSet<Identity>),
+  ctx: &mut PutPromoteCtx<'_>,
+  (value, scratch): (&mut Vec<u8>, &mut Vec<u8>),
+) -> Result<(), StoreError> {
+  for &index in pending {
+    if let Some(entry) = entries.get(index)
+      && !known_healthy.contains(&entry.text)
+      && should_write_fallback_text(rows, repository, entry, scratch)?
+    {
+      write_text_row(rows, (repository, sequence), entry, value)?;
+      if ctx.deleted_payload_existing.contains(&entry.text) {
+        ctx.overwrote_deleted_payload_t = true;
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Snapshots pre-fallback existing `T` rows for unpromoted identities in `existing_pending` so
+/// dead-`P` original rows stay watched even if Phase C3 overwrites them with a live-`P` delta.
+fn snapshot_unpromoted_existing(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  existing_pending: &[Identity],
+  known_healthy: &std::collections::HashSet<Identity>,
+  scratch: &mut Vec<u8>,
+) -> Result<Vec<(Identity, TextRow)>, StoreError> {
+  let mut prior = Vec::new();
+  for &text_id in existing_pending {
+    if !known_healthy.contains(&text_id)
+      && let Some(row) = read_text_row(rows, repository, &text_id, scratch)?
+    {
+      prior.push((text_id, row));
+    }
+  }
+  Ok(prior)
+}
+
+/// Collects watched missing/unhealthy bases and dead payloads for any entries left unpromoted by
+/// `promote_pending_puts` (zero work when all pending entries converged healthy).
+fn collect_unpromoted_put_watch(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  entries: &[TextEntry],
+  (pending, prior_existing): (&[usize], &[(Identity, TextRow)]),
+  cache: PutChainCache<PutWaiter>,
+) -> Result<RepoWatch, StoreError> {
+  let mut collector = WatchCollector::new(cache.known_healthy, cache.payload_lens);
+  for &(text_id, row) in prior_existing {
+    collector.watch.texts.insert(text_id);
+    collector.watch_place_and_base(rows, repository, &row.place, row.base)?;
+  }
+  for &index in pending {
+    if let Some(entry) = entries.get(index)
+      && !collector.known_healthy.contains(&entry.text)
+    {
+      collector.watch.texts.insert(entry.text);
+      collector.watch_place_and_base(rows, repository, &entry.place, entry.base)?;
+    }
+  }
+  Ok(collector.watch)
+}
+
+/// Watches each `T` row Phase B wrote fresh that a cold rebuild would find unhealthy (a dead
+/// payload, or a base chain not reaching a live whole text), as [`collect_unpromoted_put_watch`]
+/// watches deferred entries, so live, reopened, and rebuilt `W` rows agree. Runs after promotion,
+/// which can heal a base a fresh row names. Each base walk is bounded by `bound`, so a delta landed
+/// on a healthy chain reads O(1) rows rather than its whole chain: 800 sequential one-delta
+/// landings replayed 46.82x the time of 100 walking to the root (A-946 R18 B1).
+fn collect_fresh_put_watch(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  entries: &[TextEntry],
+  (fresh, bound): (&[usize], &WalkBound<'_>),
+) -> Result<RepoWatch, StoreError> {
+  let mut health = StaticHealthCache::default();
+  let mut payload_lens = std::collections::HashMap::new();
+  let mut scratch = Vec::new();
+  let mut unhealthy = Vec::new();
+  for entry in fresh.iter().filter_map(|&index| entries.get(index)) {
+    let healthy = cached_payload_live(rows, &entry.place, &mut payload_lens, &mut scratch)?
+      && match entry.base {
+        Some(base) => health.is_healthy_within(
+          rows,
+          (repository, base),
+          bound,
+          (&mut payload_lens, &mut scratch),
+        )?,
+        None => true,
+      };
+    if !healthy {
+      unhealthy.push(entry);
+    }
+  }
+  if unhealthy.is_empty() {
+    return Ok(RepoWatch::default());
+  }
+  let mut collector = WatchCollector::new(health.healthy, payload_lens);
+  for entry in unhealthy {
+    collector.watch.texts.insert(entry.text);
+    collector.watch_place_and_base(rows, repository, &entry.place, entry.base)?;
+  }
+  Ok(collector.watch)
+}
+
+/// Runs Phase C2 (memoized O(N) worklist promotion, each incoming entry's base walk bounded by
+/// `bound`) and Phase C3 (fallbacks) for `pending_set`, returning
+/// `(watch, overwrote_deleted_payload_t)` for entries left unpromoted.
+fn promote_pending_puts(
+  rows: &mut dyn crate::store::RowStore,
+  (target, bound): ((u128, u64), &WalkBound<'_>),
+  entries: &[TextEntry],
+  pending_set: PendingPutSet,
+  state: &mut PutIndexState<'_>,
+) -> Result<(RepoWatch, bool), StoreError> {
+  let mut cache = PutChainCache::with_payload_lens(
+    pending_set.known_healthy,
+    core::mem::take(&mut state.payload_lens),
+  );
+  let mut ctx = PutPromoteCtx {
+    pending_texts: &pending_set.pending_texts,
+    bound,
+    deleted_payload_existing: &state.deleted_payload_existing,
+    overwrote_deleted_payload_t: false,
+  };
+  register_existing_put_waiters(
+    rows,
+    target.0,
+    &pending_set.existing_pending,
+    ctx.pending_texts,
+    &mut cache,
+    &mut state.scratch,
+  )?;
+  drain_newly_healthy(
+    rows,
+    target,
+    entries,
+    &mut ctx,
+    &mut cache,
+    (&mut state.value, &mut state.scratch),
+  )?;
+  for &index in &pending_set.pending {
+    if let Some(entry) = entries.get(index) {
+      try_promote_put_candidate(
+        rows,
+        target,
+        (index, entry),
+        &mut ctx,
+        &mut cache,
+        (&mut state.value, &mut state.scratch),
+      )?;
+      drain_newly_healthy(
+        rows,
+        target,
+        entries,
+        &mut ctx,
+        &mut cache,
+        (&mut state.value, &mut state.scratch),
+      )?;
+    }
+  }
+  let any_unpromoted = pending_set
+    .pending_texts
+    .iter()
+    .any(|id| !cache.known_healthy.contains(id));
+  if !any_unpromoted {
+    return Ok((RepoWatch::default(), ctx.overwrote_deleted_payload_t));
+  }
+  let prior_existing = snapshot_unpromoted_existing(
+    rows,
+    target.0,
+    &pending_set.existing_pending,
+    &cache.known_healthy,
+    &mut state.scratch,
+  )?;
+  apply_put_candidate_fallbacks(
+    rows,
+    target,
+    entries,
+    (&pending_set.pending, &cache.known_healthy),
+    &mut ctx,
+    (&mut state.value, &mut state.scratch),
+  )?;
+  let watch = collect_unpromoted_put_watch(
+    rows,
+    target.0,
+    entries,
+    (&pending_set.pending, &prior_existing),
+    cache,
+  )?;
+  Ok((watch, ctx.overwrote_deleted_payload_t))
+}
+
+/// Puts the `K`, `H`, `I`, and `T` rows for already-decoded `entries` of a landed changeset's
+/// `Texts` section (A-645's derived per-path read form): at its landing and again at recovery
+/// replay, after the caller has validated and decoded the section before mutating any row.
+/// Unique absent `T` rows write directly in O(1); already-existing and duplicate-absent entries
+/// run strictly O(N) memoized static health filtering and dependency-worklist promotion so healthy
+/// existing `T` and `I` rows stay owned by their original landing while unhealthy (cyclic,
+/// dangling, or dead-`P`) `T` rows and dead-`P` `I` rows heal cleanly. Every walk from an entry's
+/// base is bounded by one [`WalkBound`] of `entries` and `watched` (the repository's watched texts),
+/// and an existing text's own chain is walked whole. Returns [`PutEntriesOutcome`]
+/// carrying watched bases/payloads for unpromoted `T` or dead-`P` `I` rows and whether any
+/// existing `T` row referencing `deleted_payloads` was overwritten.
+///
+/// # Errors
+/// [`StoreError::BadRow`] if `entries` overflows `u32` ordinals; the engine's refusals.
+pub(crate) fn put_entries(
+  rows: &mut dyn crate::store::RowStore,
+  header: &crate::log::Header,
+  entries: Vec<TextEntry>,
+  (deleted_payloads, watched): (&[Identity], Option<&std::collections::HashSet<Identity>>),
+) -> Result<PutEntriesOutcome, StoreError> {
+  if entries
+    .len()
+    .checked_sub(1)
+    .is_some_and(|last| u32::try_from(last).is_err())
+  {
+    return Err(StoreError::BadRow);
+  }
+  let deleted_set: Option<std::collections::HashSet<Identity>> =
+    (!deleted_payloads.is_empty()).then(|| deleted_payloads.iter().copied().collect());
+  let duplicates = count_duplicate_texts(&entries);
+  let written = entries.iter().map(|entry| entry.text).collect();
+  let bound = WalkBound {
+    written: &written,
+    watched,
+  };
+  let mut state = PutIndexState::new(deleted_set.as_ref());
+  let mut deferred = Vec::new();
+  let mut fresh = Vec::new();
+  for (index, entry) in entries.iter().enumerate() {
+    let ordinal = u32::try_from(index).map_err(|_| StoreError::BadRow)?;
+    let is_duplicate = duplicates.get(&entry.text).copied().unwrap_or(false);
+    match put_entry_indexes(
+      rows,
+      header,
+      (index, ordinal, is_duplicate),
+      entry,
+      &mut state,
+    )? {
+      Some(item) => deferred.push(item),
+      None => fresh.push(index),
+    }
+  }
+  let (mut watch, overwrote_deleted_payload_t) = if deferred.is_empty() {
+    (RepoWatch::default(), false)
+  } else {
+    let pending_set = filter_unhealthy_pending(
+      rows,
+      header.repository,
+      &entries,
+      &deferred,
+      &mut state.scratch,
+    )?;
+    if pending_set.pending.is_empty() {
+      (RepoWatch::default(), false)
+    } else {
+      promote_pending_puts(
+        rows,
+        ((header.repository, header.sequence), &bound),
+        &entries,
+        pending_set,
+        &mut state,
+      )?
+    }
+  };
+  let fresh_watch = collect_fresh_put_watch(rows, header.repository, &entries, (&fresh, &bound))?;
+  watch.texts.extend(fresh_watch.texts);
+  watch.text_payloads.extend(fresh_watch.text_payloads);
+  watch.tool_payloads.extend(state.tool_watch_payloads);
+  Ok(PutEntriesOutcome {
+    watch,
+    overwrote_deleted_payload_t,
+    healed_dead_tool: state.healed_dead_tool,
+  })
 }
 
 /// Appends a text row's value of `entry`, landed at `sequence`: the sequence, the length, the base's mark and identity,
@@ -1054,10 +2602,32 @@ fn text_key(repository: u128, text: &Identity) -> [u8; TEXT_KEY_BYTES] {
   key
 }
 
-/// What reads back a changeset's text entries by its sequence, over the store's rows: the store's own reader, lent to
-/// [`forget_rows`] and [`next_keeper`].
-pub(crate) type EntriesOf<'a, F> = dyn FnMut(&mut mantle_engine::shard_db::ShardDb<F>, u64) -> Result<Vec<TextEntry>, StoreError>
-  + 'a;
+/// What reads back a changeset's text entries by `(repository, sequence)`, over the store's rows:
+/// the store's own reader, lent to [`forget_rows`], [`forget_rows_by_sequence`],
+/// [`heal_unhealthy_repo`], [`refresh_repo_watches`], and [`heal_deleted_payloads`].
+pub(crate) type EntriesOf<'a> =
+  dyn FnMut(&mut dyn crate::store::RowStore, u128, u64) -> Result<Vec<TextEntry>, StoreError> + 'a;
+
+/// Controls whether retiring `T` rows immediately scans surviving `T` rows in the repository to
+/// heal broken upstream-base dependents or defers that scan until replacement texts are indexed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurvivorHealing {
+  /// Scan and heal broken surviving dependents immediately (`Store::forget`).
+  Immediate,
+  /// Skip repository-wide survivor scanning now; report `needs_survivor_heal` so the caller runs
+  /// [`heal_unhealthy_repo`] once replacement texts are indexed.
+  Deferred,
+}
+
+/// Outcome of forgetting a changeset's `K`, `H`, `T`, and `I` rows.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ForgetOutcome {
+  pub(crate) rows_changed: u64,
+  pub(crate) needs_survivor_heal: bool,
+  pub(crate) watch_update: WatchUpdate,
+  pub(crate) dead_tool_payloads: std::collections::HashSet<Identity>,
+  pub(crate) promoted_payloads: std::collections::HashSet<Identity>,
+}
 
 /// A keeper row's key.
 fn keeper_key(
@@ -1085,22 +2655,27 @@ fn keeper_key(
   key
 }
 
-/// The keepers of repository `repository`'s text `text` other than `forgotten`'s, oldest first: each changeset's
-/// sequence and its entry's place in its section.
-fn keepers_of<F: hyper_block::block::BlockFile>(
-  rows: &mut mantle_engine::shard_db::ShardDb<F>,
+/// The keepers of repository `repository`'s text `text` (excluding `exclude` when `Some`), oldest
+/// first: each changeset's sequence and its entry's place in its section.
+fn keepers_of(
+  rows: &mut dyn crate::store::RowStore,
   (repository, text): (u128, &Identity),
-  forgotten: u64,
+  exclude: Option<u64>,
 ) -> Result<Vec<(u64, u32)>, StoreError> {
-  let prefix = &keeper_key(repository, text, (0, 0))[..1 + REPOSITORY + IDENTITY];
+  let full = keeper_key(repository, text, (0, 0));
+  let prefix = full
+    .get(..1 + REPOSITORY + IDENTITY)
+    .ok_or(StoreError::BadRow)?;
   let end = prefix_end(prefix);
   let (mut found, mut start, mut next) = (Vec::new(), prefix.to_vec(), Vec::new());
   loop {
     let mut page = mantle_engine::rows::Rows::default();
     let more = rows.scan(&start, end.as_deref(), KEEPERS_A_SCAN, &mut page, &mut next)?;
-    for (key, _) in page.iter() {
-      // The sequence, then the entry's place, read by checked chunks from where the text's identity ends: a key shorter
-      // than a keeper's is refused, never read past.
+    for (key, value) in page.iter() {
+      // Exact key length and empty value required on every `K` row touched during forget or heal.
+      if key.len() != KEEPER_KEY_BYTES || !value.is_empty() {
+        return Err(StoreError::BadRow);
+      }
       let (sequence, ordinal) = key
         .get(KEEPER_SEQUENCE_AT..)
         .and_then(|rest| rest.split_first_chunk::<LONG>())
@@ -1109,7 +2684,7 @@ fn keepers_of<F: hyper_block::block::BlockFile>(
           Some((u64::from_be_bytes(*sequence), u32::from_be_bytes(*ordinal)))
         })
         .ok_or(StoreError::BadRow)?;
-      if sequence != forgotten {
+      if exclude != Some(sequence) {
         found.push((sequence, ordinal));
       }
     }
@@ -1120,88 +2695,1691 @@ fn keepers_of<F: hyper_block::block::BlockFile>(
   }
 }
 
+/// Format: the repository-scoped table prefix: the table tag and big-endian repository id.
+const REPO_PREFIX_BYTES: usize = 1 + REPOSITORY;
+/// Format: bytes of a text row's key and value combined, used to bound per-page fallback scans.
+const TEXT_ROW_ENTRY_BYTES: usize = TEXT_KEY_BYTES + TEXT_VALUE_BYTES;
 /// Format: the keeper rows a scan's page reads: a page of the engine's scan, not a tuning of the forgetting.
 const KEEPERS_A_SCAN: usize = 256;
 
-/// Forgets the rows the `Texts` section `entries` of repository `repository`'s changeset `sequence` put ([`put_rows`]):
-/// its history and keeper rows; and its `T` and `I` rows where they are its own (the first keeper's), each moved to the
-/// next keeper of the same text (and, an `I` row, of the same path and tool id), read back by `entries_of`, or
-/// forgotten where none other kept it. The rows forgotten or moved.
+/// Per-call cache of decoded keeper `Texts` sections keyed by `(repository, sequence)`, dropped
+/// immediately when `forget_rows`, `forget_rows_by_sequence`, `heal_unhealthy_repo`,
+/// `refresh_repo_watches`, or `heal_deleted_payloads` returns so each
+/// distinct keeper changeset is read from the log and decoded at most once per operation.
+#[derive(Default)]
+struct KeeperTextsCache {
+  sections: std::collections::HashMap<(u128, u64), Option<Vec<TextEntry>>>,
+}
+
+impl KeeperTextsCache {
+  /// Loads and caches `(repository, keeper)` via `entries_of` on first access, logging and
+  /// caching `None` once when the keeper fails verification (`LogError::Corrupt`).
+  fn load_section(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    (repository, keeper): (u128, u64),
+    entries_of: &mut EntriesOf<'_>,
+  ) -> Result<(), StoreError> {
+    let key = (repository, keeper);
+    if self.sections.contains_key(&key) {
+      return Ok(());
+    }
+    let loaded = match entries_of(rows, repository, keeper) {
+      Ok(entries) => Some(entries),
+      Err(StoreError::Log(crate::log::LogError::Corrupt(what))) => {
+        slates_machine::log_line!(
+          "slates-store: forget skipped corrupt keeper repo={repository} seq={keeper} ({what})"
+        );
+        None
+      }
+      Err(error) => return Err(error),
+    };
+    self.sections.insert(key, loaded);
+    Ok(())
+  }
+
+  /// Borrows keeper `(repository, keeper, ordinal)` from the cache (loading on first access).
+  fn entry_ref(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    (repository, keeper, ordinal): (u128, u64, u32),
+    entries_of: &mut EntriesOf<'_>,
+  ) -> Result<Option<&TextEntry>, StoreError> {
+    self.load_section(rows, (repository, keeper), entries_of)?;
+    Ok(self.cached_entry(repository, keeper, ordinal))
+  }
+
+  /// Borrows an already-loaded keeper `(repository, keeper, ordinal)` from the cache without I/O.
+  fn cached_entry(&self, repository: u128, keeper: u64, ordinal: u32) -> Option<&TextEntry> {
+    let at = usize::try_from(ordinal).ok()?;
+    self
+      .sections
+      .get(&(repository, keeper))
+      .and_then(Option::as_ref)
+      .and_then(|entries| entries.get(at))
+  }
+}
+
+/// Returns `true` when `place.payload` has a live `P` row in `rows` whose landed length covers
+/// `place.offset..place.offset + place.len`.
+fn payload_live_for_place(
+  rows: &mut dyn crate::store::RowStore,
+  place: &Place,
+  scratch: &mut Vec<u8>,
+) -> Result<bool, StoreError> {
+  scratch.clear();
+  let key = crate::store::content_key(&place.payload);
+  if !rows.get(&key, scratch)? {
+    return Ok(false);
+  }
+  let landed_len = checked_landed_len(rows, &key, scratch)?;
+  Ok(
+    place
+      .offset
+      .checked_add(place.len)
+      .is_some_and(|end| end <= landed_len),
+  )
+}
+
+/// The landed length of the `P` row `value` under `key`, refusing [`StoreError::BadRow`] when it
+/// does not decode or, where `rows` knows the log its rows index, names bytes outside it (a row
+/// already in the engine may not name the bytes of a record landing now; A-946 R19).
+fn checked_landed_len(
+  rows: &dyn crate::store::RowStore,
+  key: &[u8],
+  value: &[u8],
+) -> Result<u64, StoreError> {
+  let (offset, landed_len) = crate::store::decode_content(value).ok_or(StoreError::BadRow)?;
+  let within = rows
+    .payload_bounds_for(key)
+    .is_none_or(|(preamble_len, end)| {
+      offset >= preamble_len
+        && offset
+          .checked_add(landed_len)
+          .is_some_and(|stop| stop <= end)
+    });
+  if within {
+    Ok(landed_len)
+  } else {
+    Err(StoreError::BadRow)
+  }
+}
+
+/// Reads and decodes `T[text]` in `repository`: `Ok(None)` when absent, [`StoreError::BadRow`]
+/// when present but malformed, so damage is never mistaken for a missing text.
+fn read_text_row(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  text: &Identity,
+  scratch: &mut Vec<u8>,
+) -> Result<Option<TextRow>, StoreError> {
+  scratch.clear();
+  if !rows.get(&text_key(repository, text), scratch)? {
+    return Ok(None);
+  }
+  decode_row(scratch).map(Some).ok_or(StoreError::BadRow)
+}
+
+/// Writes `T[entry.text]` for `(repository, sequence)` using reusable `value` buffer.
+fn write_text_row(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, sequence): (u128, u64),
+  entry: &TextEntry,
+  value: &mut Vec<u8>,
+) -> Result<(), StoreError> {
+  value.clear();
+  put_row_value(value, sequence, entry);
+  rows.put(&text_key(repository, &entry.text), value)?;
+  Ok(())
+}
+
+/// One retired `T` row (`text_id` plus optional original raw bytes to restore if this was an
+/// unforgotten surviving row whose own payload is still live or whose keepers are unreadable).
+struct RetiredText {
+  text_id: Identity,
+  restore_if_unreadable: Option<Vec<u8>>,
+}
+
+/// Retired `T` rows grouped by repository in deterministic order for payload-deletion healing.
+type AffectedRepoTexts = std::collections::BTreeMap<u128, Vec<RetiredText>>;
+
+/// One retired `T` row awaiting keeper promotion after all `T` rows owned by the forgotten
+/// sequence (or broken by a deleted payload/upstream base) have been deleted from `rows`.
+struct PendingText {
+  text_id: Identity,
+  keepers: Vec<(u64, u32)>,
+  /// Original raw `T` row bytes for an unforgotten surviving `T` row so fallbacks preserve its
+  /// live-`P` entry (or keep `BadRow` on unreadable dead-`P` rows instead of silently returning
+  /// `Ok(None)`). `None` for texts owned by the forgotten sequence itself.
+  restore_if_unreadable: Option<Vec<u8>>,
+}
+
+/// Shared mutable state across fixed-point promotion runs for one repository.
+struct PromoteState<'a> {
+  keeper_cache: &'a mut KeeperTextsCache,
+  known_healthy: std::collections::HashSet<Identity>,
+  promoted_payloads: std::collections::HashSet<Identity>,
+  held: Vec<u8>,
+  scratch: Vec<u8>,
+}
+
+/// A keeper candidate waiting for an unresolved pending base to become healthy during
+/// `run_promotion_fixed_point`.
+#[derive(Clone, Copy)]
+struct KeeperWaiter {
+  pending_idx: usize,
+  keeper: u64,
+  ordinal: u32,
+}
+
+/// Mutable worklist state for one O(N) memoized fixed-point promotion run.
+struct PromoteWorklist<'a> {
+  pending_texts: std::collections::HashSet<Identity>,
+  cache: PutChainCache<KeeperWaiter>,
+  promoted: Vec<bool>,
+  promoted_payloads: &'a mut std::collections::HashSet<Identity>,
+  held: &'a mut Vec<u8>,
+  scratch: &'a mut Vec<u8>,
+}
+
+/// Fallback keeper classified by whether its `place` has a live `P` row.
+enum FallbackKeeper {
+  LivePayload(u64, TextEntry),
+  DeadPayload(u64, TextEntry),
+}
+
+/// Loads surviving keepers for every item in `retired`, returning `(pending, had_permanent_loss)`
+/// where `had_permanent_loss` is true if any retired text had zero surviving keepers.
+fn load_pending_texts(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, exclude): (u128, Option<u64>),
+  retired: Vec<RetiredText>,
+) -> Result<(Vec<PendingText>, bool), StoreError> {
+  let mut pending = Vec::new();
+  let mut had_permanent_loss = false;
+  for item in retired {
+    let keepers = keepers_of(rows, (repository, &item.text_id), exclude)?;
+    if keepers.is_empty() {
+      had_permanent_loss = true;
+    } else {
+      pending.push(PendingText {
+        text_id: item.text_id,
+        keepers,
+        restore_if_unreadable: item.restore_if_unreadable,
+      });
+    }
+  }
+  Ok((pending, had_permanent_loss))
+}
+
+/// Selects a fallback keeper when no rooted acyclic live-`P` keeper exists for `text_id`: prefers
+/// the first readable matching keeper with a live `P` row, falling back to the first readable
+/// matching keeper if none has a live `P` row.
+fn find_fallback_keeper(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, text_id): (u128, &Identity),
+  keepers: &[(u64, u32)],
+  entries_of: &mut EntriesOf<'_>,
+  state: &mut PromoteState<'_>,
+) -> Result<Option<FallbackKeeper>, StoreError> {
+  let mut first_dead: Option<(u64, TextEntry)> = None;
+  for &(keeper, ordinal) in keepers {
+    let Some(kept) = state
+      .keeper_cache
+      .entry_ref(rows, (repository, keeper, ordinal), entries_of)?
+      .filter(|kept| kept.text == *text_id)
+    else {
+      continue;
+    };
+    if payload_live_for_place(rows, &kept.place, &mut state.scratch)? {
+      return Ok(Some(FallbackKeeper::LivePayload(keeper, kept.clone())));
+    }
+    if first_dead.is_none() {
+      first_dead = Some((keeper, kept.clone()));
+    }
+  }
+  Ok(first_dead.map(|(keeper, kept)| FallbackKeeper::DeadPayload(keeper, kept)))
+}
+
+/// Applies `status` for `kept` at `waiter`: writes `T` and marks `text_id` healthy on
+/// `ChainStatus::Healthy`, or queues `waiter` under `blocker` on `ChainStatus::BlockedOn(blocker)`
+/// (ignoring self-blocks). Returns `Ok(true)` when `waiter.pending_idx` was promoted.
+fn apply_keeper_chain_status(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, text_id): (u128, Identity),
+  waiter: KeeperWaiter,
+  kept: &TextEntry,
+  status: ChainStatus,
+  work: &mut PromoteWorklist<'_>,
+) -> Result<bool, StoreError> {
+  match status {
+    ChainStatus::Healthy => {
+      write_text_row(rows, (repository, waiter.keeper), kept, work.held)?;
+      work.promoted_payloads.insert(kept.place.payload);
+      if let Some(flag) = work.promoted.get_mut(waiter.pending_idx) {
+        *flag = true;
+      }
+      work.cache.mark_healthy(text_id);
+      Ok(true)
+    }
+    ChainStatus::BlockedOn(blocker) if blocker != text_id => {
+      work
+        .cache
+        .dependents
+        .entry(blocker)
+        .or_default()
+        .push(waiter);
+      Ok(false)
+    }
+    ChainStatus::BlockedOn(_) | ChainStatus::Unresolvable => Ok(false),
+  }
+}
+
+/// Evaluates one `(keeper, ordinal)` candidate for `pending[pending_idx]`: writes `T` and queues
+/// `text_id` on `work.cache.newly_healthy` when rooted and live-`P`, or registers a
+/// [`KeeperWaiter`] under its pending blocker when blocked on another pending text.
+fn evaluate_keeper_for_pending(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  (pending_idx, text_id): (usize, Identity),
+  (keeper, ordinal): (u64, u32),
+  (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+  work: &mut PromoteWorklist<'_>,
+) -> Result<bool, StoreError> {
+  let Some(kept) = keeper_cache
+    .entry_ref(rows, (repository, keeper, ordinal), entries_of)?
+    .filter(|kept| kept.text == text_id)
+  else {
+    return Ok(false);
+  };
+  if !work
+    .cache
+    .payload_live_for_place(rows, &kept.place, work.scratch)?
+  {
+    return Ok(false);
+  }
+  let status = match kept.base {
+    None => ChainStatus::Healthy,
+    Some(base) => check_base_chain_memoized(
+      rows,
+      repository,
+      base,
+      (&work.pending_texts, None),
+      &mut work.cache,
+      work.scratch,
+    )?,
+  };
+  apply_keeper_chain_status(
+    rows,
+    (repository, text_id),
+    KeeperWaiter {
+      pending_idx,
+      keeper,
+      ordinal,
+    },
+    kept,
+    status,
+    work,
+  )
+}
+
+/// Wakes one [`KeeperWaiter`] after its pending blocker entered `work.cache.known_healthy`.
+fn wake_keeper_waiter(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  pending: &[PendingText],
+  waiter: KeeperWaiter,
+  (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+  work: &mut PromoteWorklist<'_>,
+) -> Result<(), StoreError> {
+  if work
+    .promoted
+    .get(waiter.pending_idx)
+    .copied()
+    .unwrap_or(true)
+  {
+    return Ok(());
+  }
+  let Some(item) = pending.get(waiter.pending_idx) else {
+    return Ok(());
+  };
+  let Some(kept) = keeper_cache
+    .entry_ref(
+      rows,
+      (repository, waiter.keeper, waiter.ordinal),
+      entries_of,
+    )?
+    .filter(|kept| kept.text == item.text_id)
+  else {
+    return Ok(());
+  };
+  let status = match kept.base {
+    None => ChainStatus::Healthy,
+    Some(base) => check_base_chain_memoized(
+      rows,
+      repository,
+      base,
+      (&work.pending_texts, None),
+      &mut work.cache,
+      work.scratch,
+    )?,
+  };
+  let _ = apply_keeper_chain_status(rows, (repository, item.text_id), waiter, kept, status, work)?;
+  Ok(())
+}
+
+/// Drains `work.cache.newly_healthy` in deterministic FIFO order until fixed-point convergence.
+fn drain_keeper_worklist(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  pending: &[PendingText],
+  (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+  work: &mut PromoteWorklist<'_>,
+) -> Result<(), StoreError> {
+  while let Some(healed) = work.cache.newly_healthy.pop_front() {
+    let Some(waiters) = work.cache.dependents.remove(&healed) else {
+      continue;
+    };
+    for waiter in waiters {
+      wake_keeper_waiter(
+        rows,
+        repository,
+        pending,
+        waiter,
+        (entries_of, keeper_cache),
+        work,
+      )?;
+    }
+  }
+  Ok(())
+}
+
+/// Converges `pending` in strictly O(N) time using a memoized [`PutChainCache`] and dependency
+/// worklist, returning any items left unpromoted in their original order.
+fn run_promotion_fixed_point(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  pending: Vec<PendingText>,
+  entries_of: &mut EntriesOf<'_>,
+  state: &mut PromoteState<'_>,
+) -> Result<Vec<PendingText>, StoreError> {
+  if pending.is_empty() {
+    return Ok(pending);
+  }
+  let pending_texts: std::collections::HashSet<Identity> =
+    pending.iter().map(|item| item.text_id).collect();
+  let mut work = PromoteWorklist {
+    pending_texts,
+    cache: PutChainCache::new(core::mem::take(&mut state.known_healthy)),
+    promoted: vec![false; pending.len()],
+    promoted_payloads: &mut state.promoted_payloads,
+    held: &mut state.held,
+    scratch: &mut state.scratch,
+  };
+  for (pending_idx, item) in pending.iter().enumerate() {
+    for &keeper_ref in &item.keepers {
+      if evaluate_keeper_for_pending(
+        rows,
+        repository,
+        (pending_idx, item.text_id),
+        keeper_ref,
+        (entries_of, state.keeper_cache),
+        &mut work,
+      )? {
+        break;
+      }
+    }
+  }
+  drain_keeper_worklist(
+    rows,
+    repository,
+    &pending,
+    (entries_of, state.keeper_cache),
+    &mut work,
+  )?;
+  state.known_healthy = work.cache.known_healthy;
+  let unpromoted = pending
+    .into_iter()
+    .zip(work.promoted)
+    .filter_map(|(item, done)| (!done).then_some(item))
+    .collect();
+  Ok(unpromoted)
+}
+
+/// Scans every surviving `T` row in `repository` in linear O(T_repo) time using a shared
+/// [`StaticHealthCache`], returning `(unhealthy_rows, healthy_ids)`.
+fn collect_unhealthy_survivors(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  per_page: usize,
+) -> Result<(Vec<RetiredText>, std::collections::HashSet<Identity>), StoreError> {
+  let prefix = repo_prefix(TEXTS, repository);
+  let mut health = StaticHealthCache::default();
+  let mut scratch = Vec::new();
+  let mut unhealthy = Vec::new();
+  scan_prefix(rows, &prefix, per_page, |rows, key, entry| {
+    if key.len() != TEXT_KEY_BYTES {
+      return Err(StoreError::BadRow);
+    }
+    let text_id: Identity = key
+      .get(REPO_PREFIX_BYTES..TEXT_KEY_BYTES)
+      .and_then(|bytes| bytes.try_into().ok())
+      .ok_or(StoreError::BadRow)?;
+    let row = decode_row(entry).ok_or(StoreError::BadRow)?;
+    if !health.is_healthy(rows, repository, text_id, Some(row), &mut scratch)? {
+      unhealthy.push(RetiredText {
+        text_id,
+        restore_if_unreadable: Some(entry.to_vec()),
+      });
+    }
+    Ok(())
+  })?;
+  Ok((unhealthy, health.healthy))
+}
+
+/// Retires surviving unhealthy `T` rows in `repository` that have surviving keepers into `pending`
+/// so upstream-base dependents (dangling or cyclic after an upstream retirement) can promote a
+/// healthy whole/acyclic keeper.
+fn retire_unhealthy_survivors(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, exclude): (u128, Option<u64>),
+  per_page: usize,
+  pending: &mut Vec<PendingText>,
+) -> Result<bool, StoreError> {
+  let (unhealthy, _) = collect_unhealthy_survivors(rows, repository, per_page)?;
+  if unhealthy.is_empty() {
+    return Ok(false);
+  }
+  let mut added = false;
+  for item in unhealthy {
+    let keepers = keepers_of(rows, (repository, &item.text_id), exclude)?;
+    if keepers.is_empty() {
+      continue;
+    }
+    rows.delete(&text_key(repository, &item.text_id))?;
+    pending.push(PendingText {
+      text_id: item.text_id,
+      keepers,
+      restore_if_unreadable: item.restore_if_unreadable,
+    });
+    added = true;
+  }
+  Ok(added)
+}
+
+/// Returns `true` when `raw`'s `T` row `place` still has a live `P` row; a `raw` that does not
+/// decode is refused [`StoreError::BadRow`].
+fn raw_row_has_live_payload(
+  rows: &mut dyn crate::store::RowStore,
+  raw: &[u8],
+  scratch: &mut Vec<u8>,
+) -> Result<bool, StoreError> {
+  let orig = decode_row(raw).ok_or(StoreError::BadRow)?;
+  payload_live_for_place(rows, &orig.place, scratch)
+}
+
+/// Writes the fallback `T` row for one unpromoted [`PendingText`]: preserves original live-`P`
+/// unforgotten survivor rows intact (never clobbering them to older broken keepers), upgrades
+/// dead-`P` unforgotten survivors only when a live-`P` fallback keeper exists (else restores raw),
+/// and selects the best readable fallback keeper for retired rows of the forgotten sequence.
+fn apply_retired_fallback_item(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  item: &PendingText,
+  entries_of: &mut EntriesOf<'_>,
+  state: &mut PromoteState<'_>,
+) -> Result<(), StoreError> {
+  if let Some(raw) = item.restore_if_unreadable.as_deref() {
+    if raw_row_has_live_payload(rows, raw, &mut state.scratch)? {
+      rows.put(&text_key(repository, &item.text_id), raw)?;
+      return Ok(());
+    }
+    if let Some(FallbackKeeper::LivePayload(keeper, kept)) = find_fallback_keeper(
+      rows,
+      (repository, &item.text_id),
+      &item.keepers,
+      entries_of,
+      state,
+    )? {
+      write_text_row(rows, (repository, keeper), &kept, &mut state.held)?;
+      state.promoted_payloads.insert(kept.place.payload);
+    } else {
+      rows.put(&text_key(repository, &item.text_id), raw)?;
+    }
+    return Ok(());
+  }
+  if let Some(
+    FallbackKeeper::LivePayload(keeper, kept) | FallbackKeeper::DeadPayload(keeper, kept),
+  ) = find_fallback_keeper(
+    rows,
+    (repository, &item.text_id),
+    &item.keepers,
+    entries_of,
+    state,
+  )? {
+    write_text_row(rows, (repository, keeper), &kept, &mut state.held)?;
+    state.promoted_payloads.insert(kept.place.payload);
+  }
+  Ok(())
+}
+
+/// Writes fallback keepers (or restores original unforgotten `T` rows) for items left unpromoted
+/// after fixed-point convergence.
+fn apply_retired_fallbacks(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  pending: &[PendingText],
+  entries_of: &mut EntriesOf<'_>,
+  state: &mut PromoteState<'_>,
+) -> Result<(), StoreError> {
+  for item in pending {
+    apply_retired_fallback_item(rows, repository, item, entries_of, state)?;
+  }
+  Ok(())
+}
+
+/// Collects the refreshed `(texts, text_payloads)` for every still-unhealthy item in `pending`
+/// after `apply_retired_fallbacks` has written their final `T` rows, reusing `state.keeper_cache`
+/// so keeper sections incur zero extra log reads.
+fn collect_watch_for_pending(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  pending: &[PendingText],
+  entries_of: &mut EntriesOf<'_>,
+  state: &mut PromoteState<'_>,
+) -> Result<
+  (
+    std::collections::HashSet<Identity>,
+    std::collections::HashSet<Identity>,
+  ),
+  StoreError,
+> {
+  if pending.is_empty() {
+    return Ok((
+      std::collections::HashSet::new(),
+      std::collections::HashSet::new(),
+    ));
+  }
+  let mut collector = WatchCollector::new(
+    core::mem::take(&mut state.known_healthy),
+    std::collections::HashMap::new(),
+  );
+  for item in pending {
+    collector.watch_text_row(rows, repository, item.text_id)?;
+    collector.watch_keepers(
+      rows,
+      (repository, item.text_id),
+      &item.keepers,
+      (entries_of, state.keeper_cache),
+    )?;
+  }
+  state.known_healthy = collector.known_healthy;
+  Ok((collector.watch.texts, collector.watch.text_payloads))
+}
+
+/// Atomically promotes surviving keepers for every [`RetiredText`] in `retired` after their `T`
+/// rows have been deleted from `rows`: converges rooted acyclic live-`P` keepers in O(N); when any
+/// retired text suffered permanent loss or stayed unpromoted, either immediately runs one linear
+/// O(T_repo) survivor heal (`SurvivorHealing::Immediate`) and returns `WatchUpdate::ReplaceTexts`
+/// with the exact refreshed `T` watch set, or returns `needs_survivor_heal == true`
+/// (`SurvivorHealing::Deferred`) so a replacement caller runs [`heal_unhealthy_repo`] after
+/// indexing replacement texts.
+fn promote_retired_texts(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, exclude): (u128, Option<u64>),
+  retired: Vec<RetiredText>,
+  (per_page, healing): (usize, SurvivorHealing),
+  entries_of: &mut EntriesOf<'_>,
+  keeper_cache: &mut KeeperTextsCache,
+) -> Result<(bool, WatchUpdate, std::collections::HashSet<Identity>), StoreError> {
+  let (pending, had_permanent_loss) = load_pending_texts(rows, (repository, exclude), retired)?;
+  let mut state = PromoteState {
+    keeper_cache,
+    known_healthy: std::collections::HashSet::new(),
+    promoted_payloads: std::collections::HashSet::new(),
+    held: Vec::with_capacity(TEXT_VALUE_BYTES),
+    scratch: Vec::new(),
+  };
+  let mut pending = run_promotion_fixed_point(rows, repository, pending, entries_of, &mut state)?;
+  let disrupted = had_permanent_loss || !pending.is_empty();
+  let scanned_repo = match healing {
+    SurvivorHealing::Immediate => {
+      if disrupted
+        && retire_unhealthy_survivors(rows, (repository, exclude), per_page, &mut pending)?
+      {
+        pending = run_promotion_fixed_point(rows, repository, pending, entries_of, &mut state)?;
+      }
+      disrupted
+    }
+    SurvivorHealing::Deferred => false,
+  };
+  apply_retired_fallbacks(rows, repository, &pending, entries_of, &mut state)?;
+  let watch_update = if scanned_repo {
+    let (texts, payloads) =
+      collect_watch_for_pending(rows, repository, &pending, entries_of, &mut state)?;
+    WatchUpdate::ReplaceTexts { texts, payloads }
+  } else {
+    WatchUpdate::NoChange
+  };
+  let needs_survivor_heal = matches!(healing, SurvivorHealing::Deferred) && disrupted;
+  Ok((needs_survivor_heal, watch_update, state.promoted_payloads))
+}
+
+/// Result of healing or refreshing one repository's unhealthy `T` and/or dead-`P` `I` rows.
+#[derive(Debug, Default)]
+pub(crate) struct RepoHealOutcome {
+  pub(crate) texts: Option<(
+    std::collections::HashSet<Identity>,
+    std::collections::HashSet<Identity>,
+  )>,
+  pub(crate) tool_payloads: Option<std::collections::HashSet<Identity>>,
+  pub(crate) promoted_payloads: std::collections::HashSet<Identity>,
+}
+
+/// Result of healing surviving `T` rows of one repository.
+#[derive(Default)]
+struct RepoTextHealPass {
+  watch: (
+    std::collections::HashSet<Identity>,
+    std::collections::HashSet<Identity>,
+  ),
+  promoted_payloads: std::collections::HashSet<Identity>,
+}
+
+/// Scans surviving `T` rows of `repository`, heals unhealthy chains in O(N), and returns
+/// [`RepoTextHealPass`].
+fn heal_repo_texts_pass(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  per_page: usize,
+  (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+) -> Result<RepoTextHealPass, StoreError> {
+  let mut pending = Vec::new();
+  if !retire_unhealthy_survivors(rows, (repository, None), per_page, &mut pending)? {
+    return Ok(RepoTextHealPass::default());
+  }
+  let mut state = PromoteState {
+    keeper_cache,
+    known_healthy: std::collections::HashSet::new(),
+    promoted_payloads: std::collections::HashSet::new(),
+    held: Vec::with_capacity(TEXT_VALUE_BYTES),
+    scratch: Vec::new(),
+  };
+  let pending = run_promotion_fixed_point(rows, repository, pending, entries_of, &mut state)?;
+  apply_retired_fallbacks(rows, repository, &pending, entries_of, &mut state)?;
+  let watch = collect_watch_for_pending(rows, repository, &pending, entries_of, &mut state)?;
+  Ok(RepoTextHealPass {
+    watch,
+    promoted_payloads: state.promoted_payloads,
+  })
+}
+
+/// Scans surviving `T` and/or `I` rows of `repository` (selected by `scope`) after replacement
+/// indexing (`put_entries`), watched base/payload arrival, or post-`stage_checkpoint_index`
+/// rebuild, promoting rooted acyclic live-`P` keepers in O(N) for unhealthy `T` rows and live-`P`
+/// keepers in O(N) for dead-`P` `I` rows while preserving unhealed unforgotten rows intact.
+pub(crate) fn heal_unhealthy_repo(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  page_size: usize,
+  scope: RepoHealScope,
+  entries_of: &mut EntriesOf<'_>,
+) -> Result<RepoHealOutcome, StoreError> {
+  let per_page = page_size
+    .checked_div(TEXT_ROW_ENTRY_BYTES)
+    .unwrap_or(1)
+    .max(1);
+  let mut keeper_cache = KeeperTextsCache::default();
+  let mut outcome = RepoHealOutcome::default();
+  if scope.texts {
+    let pass = heal_repo_texts_pass(rows, repository, per_page, (entries_of, &mut keeper_cache))?;
+    outcome.texts = Some(pass.watch);
+    outcome.promoted_payloads.extend(pass.promoted_payloads);
+  }
+  if scope.tools {
+    let dead_tools = collect_dead_tools_in_repo(rows, repository, per_page)?;
+    let mut promoted = promote_retired_tool_rows(
+      rows,
+      dead_tools,
+      None,
+      UnmatchedToolPolicy::KeepIfKeepersExist,
+      (entries_of, &mut keeper_cache),
+    )?;
+    outcome.tool_payloads = Some(
+      promoted
+        .dead_payloads
+        .remove(&repository)
+        .unwrap_or_default(),
+    );
+    outcome.promoted_payloads.extend(promoted.promoted_payloads);
+  }
+  Ok(outcome)
+}
+
+/// Read-only watch refresh for `repository` (selected by `scope`): recomputes exact watched bases
+/// and payloads from surviving `T`/`I` rows and surviving keepers without mutating `rows`, pruning
+/// stale watches left behind after forgetting or replacing a non-canonical alternate keeper.
+pub(crate) fn refresh_repo_watches(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  page_size: usize,
+  scope: RepoHealScope,
+  entries_of: &mut EntriesOf<'_>,
+) -> Result<RepoHealOutcome, StoreError> {
+  let per_page = page_size
+    .checked_div(TEXT_ROW_ENTRY_BYTES)
+    .unwrap_or(1)
+    .max(1);
+  let mut keeper_cache = KeeperTextsCache::default();
+  let mut outcome = RepoHealOutcome::default();
+  if scope.texts {
+    let (unhealthy, healthy) = collect_unhealthy_survivors(rows, repository, per_page)?;
+    let text_ids: Vec<Identity> = unhealthy.into_iter().map(|item| item.text_id).collect();
+    let watch = collect_watch_for_text_ids(
+      rows,
+      repository,
+      &text_ids,
+      healthy,
+      (entries_of, &mut keeper_cache),
+    )?;
+    outcome.texts = Some(watch);
+  }
+  if scope.tools {
+    let tool_payloads =
+      watch_dead_tools_in_repo(rows, repository, per_page, (entries_of, &mut keeper_cache))?;
+    outcome.tool_payloads = Some(tool_payloads);
+  }
+  Ok(outcome)
+}
+
+/// One retired or payload-affected `I` row awaiting live-`P` keeper promotion.
+struct RetiredTool {
+  repo: u128,
+  key: Vec<u8>,
+  text_id: Identity,
+  path_hash: Identity,
+  tool_id: Vec<u8>,
+  /// Original dead `place.payload` when preserving an unforgotten surviving `I` row.
+  fallback_payload: Option<Identity>,
+}
+
+/// Policy when a retired or payload-affected `I` row has no live-`P` matching surviving keeper.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnmatchedToolPolicy {
+  /// Owned by a forgotten sequence: write first dead-`P` keeper if any, else delete.
+  Delete,
+  /// Owned by an unforgotten surviving changeset: delete only when `(repo, text_id)` has zero `K`
+  /// rows left; otherwise preserve the existing row unchanged so reads refuse `BadRow`.
+  KeepIfKeepersExist,
+}
+
+/// Best surviving keeper match found so far for one `(path_hash, tool_id)` in a shared-text group.
+enum ToolMatch {
+  Unmatched,
+  DeadPayload {
+    first: (u64, u32),
+    dead_payloads: Vec<Identity>,
+  },
+  LivePayload(u64, u32),
+}
+
+/// Per-repo dead-`P` `I` watch payloads and promoted payloads produced by
+/// [`promote_retired_tool_rows`].
+#[derive(Debug, Default)]
+struct ToolPromotionOutcome {
+  dead_payloads: std::collections::BTreeMap<u128, std::collections::HashSet<Identity>>,
+  promoted_payloads: std::collections::HashSet<Identity>,
+}
+
+/// Two-level borrowed lookup table `(path_hash -> (tool_id -> ToolMatch))` for one `(repo,
+/// text_id)` group: O(1) on both `path_hash` and `tool_id` with zero key allocations and no
+/// lifetime coupling to `KeeperTextsCache`.
+type GroupToolMatches<'g> =
+  std::collections::HashMap<Identity, std::collections::HashMap<&'g [u8], ToolMatch>>;
+
+/// Scans `keepers` (ascending `(sequence, ordinal)` order) once for a `(repo, text_id)` group,
+/// matching every `(path_hash, tool_id)` in `group` in O(1) per keeper entry (first live-`P`
+/// keeper wins, else first dead-`P` keeper plus every dead keeper payload) and stopping early as
+/// soon as every target in `group` has a live-`P` match.
+fn match_group_keepers<'g>(
+  rows: &mut dyn crate::store::RowStore,
+  (repo, text_id): (u128, Identity),
+  group: &'g [RetiredTool],
+  keepers: &[(u64, u32)],
+  (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+  (payload_lens, scratch): (
+    &mut std::collections::HashMap<Identity, Option<u64>>,
+    &mut Vec<u8>,
+  ),
+) -> Result<GroupToolMatches<'g>, StoreError> {
+  let mut matches: GroupToolMatches<'g> = std::collections::HashMap::new();
+  let mut remaining_live = 0usize;
+  for tool in group {
+    let by_id = matches.entry(tool.path_hash).or_default();
+    if by_id
+      .insert(tool.tool_id.as_slice(), ToolMatch::Unmatched)
+      .is_none()
+    {
+      remaining_live = remaining_live.saturating_add(1);
+    }
+  }
+  for &(keeper, ordinal) in keepers {
+    if remaining_live == 0 {
+      break;
+    }
+    let Some((path_hash, tool_id, place)) = keeper_cache
+      .entry_ref(rows, (repo, keeper, ordinal), entries_of)?
+      .filter(|kept| kept.text == text_id && !kept.tool_id.is_empty())
+      .map(|kept| {
+        (
+          *blake3::hash(&kept.path).as_bytes(),
+          kept.tool_id.as_slice(),
+          kept.place,
+        )
+      })
+    else {
+      continue;
+    };
+    let Some(slot) = matches
+      .get_mut(&path_hash)
+      .and_then(|by_id| by_id.get_mut(tool_id))
+    else {
+      continue;
+    };
+    if matches!(*slot, ToolMatch::LivePayload(..)) {
+      continue;
+    }
+    if cached_payload_live(rows, &place, payload_lens, scratch)? {
+      *slot = ToolMatch::LivePayload(keeper, ordinal);
+      remaining_live = remaining_live.saturating_sub(1);
+    } else {
+      match slot {
+        ToolMatch::Unmatched => {
+          *slot = ToolMatch::DeadPayload {
+            first: (keeper, ordinal),
+            dead_payloads: vec![place.payload],
+          };
+        }
+        ToolMatch::DeadPayload { dead_payloads, .. } => dead_payloads.push(place.payload),
+        ToolMatch::LivePayload(..) => {}
+      }
+    }
+  }
+  Ok(matches)
+}
+
+/// Applies one resolved [`ToolMatch`] for `tool`, writing live/retired `I` rows and recording any
+/// still-dead keeper payloads or promoted payload into `outcome`.
+fn apply_one_tool_match(
+  rows: &mut dyn crate::store::RowStore,
+  repo: u128,
+  tool: &RetiredTool,
+  matched: Option<&ToolMatch>,
+  unmatched: UnmatchedToolPolicy,
+  (keeper_cache, held, outcome): (&KeeperTextsCache, &mut Vec<u8>, &mut ToolPromotionOutcome),
+) -> Result<(), StoreError> {
+  match matched {
+    Some(ToolMatch::LivePayload(keeper, ordinal)) => {
+      if let Some(kept) = keeper_cache.cached_entry(repo, *keeper, *ordinal) {
+        write_tool_row_entry(rows, &tool.key, *keeper, kept, held)?;
+        outcome.promoted_payloads.insert(kept.place.payload);
+      }
+    }
+    Some(ToolMatch::DeadPayload {
+      first: (keeper, ordinal),
+      dead_payloads,
+    }) => {
+      if unmatched == UnmatchedToolPolicy::Delete
+        && let Some(kept) = keeper_cache.cached_entry(repo, *keeper, *ordinal)
+      {
+        write_tool_row_entry(rows, &tool.key, *keeper, kept, held)?;
+        outcome.promoted_payloads.insert(kept.place.payload);
+      }
+      let watched = outcome.dead_payloads.entry(repo).or_default();
+      watched.extend(dead_payloads.iter().copied());
+      if let Some(fallback) = tool.fallback_payload {
+        watched.insert(fallback);
+      }
+    }
+    Some(ToolMatch::Unmatched) | None => {
+      if unmatched == UnmatchedToolPolicy::Delete {
+        rows.delete(&tool.key)?;
+      } else if let Some(fallback) = tool.fallback_payload {
+        outcome
+          .dead_payloads
+          .entry(repo)
+          .or_default()
+          .insert(fallback);
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Writes winning keeper `I` rows (or applies `unmatched` policy) for one `(repo, text_id)` group.
+fn apply_group_tool_matches(
+  rows: &mut dyn crate::store::RowStore,
+  repo: u128,
+  group: &[RetiredTool],
+  matches: &GroupToolMatches<'_>,
+  unmatched: UnmatchedToolPolicy,
+  (keeper_cache, held, outcome): (&KeeperTextsCache, &mut Vec<u8>, &mut ToolPromotionOutcome),
+) -> Result<(), StoreError> {
+  for tool in group {
+    let matched = matches
+      .get(&tool.path_hash)
+      .and_then(|by_id| by_id.get(tool.tool_id.as_slice()));
+    apply_one_tool_match(
+      rows,
+      repo,
+      tool,
+      matched,
+      unmatched,
+      (keeper_cache, held, outcome),
+    )?;
+  }
+  Ok(())
+}
+
+/// Promotes or deletes `tools` in O(N) by grouping on `(repo, text_id)`, scanning `keepers_of`
+/// once per distinct `(repo, text_id)`, indexing surviving keepers in ascending sequence order
+/// with cached `P` checks, and resolving every retired/affected `I` row in the group in O(1).
+fn promote_retired_tool_rows(
+  rows: &mut dyn crate::store::RowStore,
+  tools: Vec<RetiredTool>,
+  exclude: Option<u64>,
+  unmatched: UnmatchedToolPolicy,
+  (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+) -> Result<ToolPromotionOutcome, StoreError> {
+  let mut outcome = ToolPromotionOutcome::default();
+  if tools.is_empty() {
+    return Ok(outcome);
+  }
+  let mut grouped: std::collections::BTreeMap<(u128, Identity), Vec<RetiredTool>> =
+    std::collections::BTreeMap::new();
+  for tool in tools {
+    grouped
+      .entry((tool.repo, tool.text_id))
+      .or_default()
+      .push(tool);
+  }
+  let mut payload_lens = std::collections::HashMap::new();
+  let mut scratch = Vec::new();
+  let mut held = Vec::with_capacity(IDENTITY.saturating_add(TEXT_VALUE_BYTES));
+  for ((repo, text_id), group) in grouped {
+    let keepers = keepers_of(rows, (repo, &text_id), exclude)?;
+    if keepers.is_empty() {
+      for tool in &group {
+        rows.delete(&tool.key)?;
+      }
+      continue;
+    }
+    let matches = match_group_keepers(
+      rows,
+      (repo, text_id),
+      &group,
+      &keepers,
+      (entries_of, keeper_cache),
+      (&mut payload_lens, &mut scratch),
+    )?;
+    apply_group_tool_matches(
+      rows,
+      repo,
+      &group,
+      &matches,
+      unmatched,
+      (keeper_cache, &mut held, &mut outcome),
+    )?;
+  }
+  Ok(outcome)
+}
+
+/// Parses `(path_hash, tool_id)` from a validated `I` row key.
+fn parse_tool_key_fields(key: &[u8]) -> Result<(Identity, Vec<u8>), StoreError> {
+  let path_hash: Identity = key
+    .get(REPO_PREFIX_BYTES..TOOL_KEY_FIXED)
+    .and_then(|bytes| bytes.try_into().ok())
+    .ok_or(StoreError::BadRow)?;
+  let tool_id = key
+    .get(TOOL_KEY_FIXED..)
+    .ok_or(StoreError::BadRow)?
+    .to_vec();
+  Ok((path_hash, tool_id))
+}
+
+/// Scans `I` rows of `repository` in bounded pages with cached `P` lookups and returns every row
+/// whose `place` currently has a dead `P` row.
+fn collect_dead_tools_in_repo(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  per_page: usize,
+) -> Result<Vec<RetiredTool>, StoreError> {
+  let prefix = repo_prefix(TOOLS, repository);
+  let mut payload_lens = std::collections::HashMap::new();
+  let mut scratch = Vec::new();
+  let mut dead = Vec::new();
+  scan_prefix(rows, &prefix, per_page, |rows, key, entry| {
+    let (text_id, row) = decode_tool_value(entry)?;
+    if cached_payload_live(rows, &row.place, &mut payload_lens, &mut scratch)? {
+      return Ok(());
+    }
+    let (path_hash, tool_id) = parse_tool_key_fields(key)?;
+    dead.push(RetiredTool {
+      repo: repository,
+      key: key.to_vec(),
+      text_id,
+      path_hash,
+      tool_id,
+      fallback_payload: Some(row.place.payload),
+    });
+    Ok(())
+  })?;
+  Ok(dead)
+}
+
+/// Collects watched `place.payload` identities for one `(repository, text_id)` group of dead-`P`
+/// `I` rows without mutating `rows`.
+fn watch_dead_tool_group(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, text_id): (u128, Identity),
+  group: &[RetiredTool],
+  (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+  watched: &mut std::collections::HashSet<Identity>,
+) -> Result<(), StoreError> {
+  let mut targets: std::collections::HashMap<Identity, std::collections::HashSet<&[u8]>> =
+    std::collections::HashMap::new();
+  for tool in group {
+    if let Some(fallback) = tool.fallback_payload {
+      watched.insert(fallback);
+    }
+    targets
+      .entry(tool.path_hash)
+      .or_default()
+      .insert(tool.tool_id.as_slice());
+  }
+  let keepers = keepers_of(rows, (repository, &text_id), None)?;
+  for (keeper, ordinal) in keepers {
+    let Some(kept) = keeper_cache
+      .entry_ref(rows, (repository, keeper, ordinal), entries_of)?
+      .filter(|kept| kept.text == text_id && !kept.tool_id.is_empty())
+    else {
+      continue;
+    };
+    let path_hash = *blake3::hash(&kept.path).as_bytes();
+    if targets
+      .get(&path_hash)
+      .is_some_and(|ids| ids.contains(kept.tool_id.as_slice()))
+    {
+      watched.insert(kept.place.payload);
+    }
+  }
+  Ok(())
+}
+
+/// Read-only O(N) watch collection for dead-`P` `I` rows in `repository`: groups dead `I` rows by
+/// `text_id`, scans `keepers_of` once per group, and returns all surviving keeper payloads that
+/// could heal them.
+fn watch_dead_tools_in_repo(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  per_page: usize,
+  (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
+) -> Result<std::collections::HashSet<Identity>, StoreError> {
+  let dead = collect_dead_tools_in_repo(rows, repository, per_page)?;
+  if dead.is_empty() {
+    return Ok(std::collections::HashSet::new());
+  }
+  let mut grouped: std::collections::BTreeMap<Identity, Vec<RetiredTool>> =
+    std::collections::BTreeMap::new();
+  for tool in dead {
+    grouped.entry(tool.text_id).or_default().push(tool);
+  }
+  let mut watched = std::collections::HashSet::new();
+  for (text_id, group) in grouped {
+    watch_dead_tool_group(
+      rows,
+      (repository, text_id),
+      &group,
+      (entries_of, keeper_cache),
+      &mut watched,
+    )?;
+  }
+  Ok(watched)
+}
+
+/// Deletes an `I` row owned by `(repository, sequence)` and records it for live-`P` promotion,
+/// failing closed with [`StoreError::BadRow`] if the existing `I` row is malformed.
+fn retire_tool_row(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, sequence): (u128, u64),
+  (path_hash, tool_id): (Identity, &[u8]),
+  retired_tools: &mut Vec<RetiredTool>,
+  held: &mut Vec<u8>,
+) -> Result<u64, StoreError> {
+  if tool_id.is_empty() {
+    return Ok(0);
+  }
+  let i_key = tool_key(repository, &path_hash, tool_id);
+  if !rows.get(&i_key, held)? {
+    return Ok(0);
+  }
+  let (held_text_id, row) = decode_tool_value(held)?;
+  if row.sequence != sequence {
+    return Ok(0);
+  }
+  rows.delete(&i_key)?;
+  retired_tools.push(RetiredTool {
+    repo: repository,
+    key: i_key,
+    text_id: held_text_id,
+    path_hash,
+    tool_id: tool_id.to_vec(),
+    fallback_payload: None,
+  });
+  Ok(1)
+}
+
+/// Deletes `K` and `H` rows for one `(repository, sequence, ordinal)` entry and immediately
+/// deletes any `T` or `I` row owned by `sequence`, collecting them for sequence-atomic promotion
+/// (preserving the decoded `text_id` from the retired `I` row and failing closed with
+/// [`StoreError::BadRow`] on a malformed `T` or `I` row, a `K` row holding bytes, or an `H` row not
+/// one identity wide).
+fn retire_entry_rows(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, sequence, ordinal): (u128, u64, u32),
+  entry: &TextEntry,
+  (retired_texts, retired_tools): (&mut Vec<RetiredText>, &mut Vec<RetiredTool>),
+  held: &mut Vec<u8>,
+) -> Result<u64, StoreError> {
+  let path_hash = *blake3::hash(&entry.path).as_bytes();
+  let keeper = keeper_key(repository, &entry.text, (sequence, ordinal));
+  held.clear();
+  if rows.get(&keeper, held)? && !held.is_empty() {
+    return Err(StoreError::BadRow);
+  }
+  rows.delete(&keeper)?;
+  let history = history_key(repository, &path_hash, (sequence, ordinal));
+  held.clear();
+  if rows.get(&history, held)? && held.len() != IDENTITY {
+    return Err(StoreError::BadRow);
+  }
+  rows.delete(&history)?;
+  let mut forgotten = 1_u64.saturating_add(1);
+  let t_key = text_key(repository, &entry.text);
+  if rows.get(&t_key, held)? {
+    let row = decode_row(held).ok_or(StoreError::BadRow)?;
+    if row.sequence == sequence {
+      rows.delete(&t_key)?;
+      retired_texts.push(RetiredText {
+        text_id: entry.text,
+        restore_if_unreadable: None,
+      });
+      forgotten = forgotten.saturating_add(1);
+    }
+  }
+  let tool_changed = retire_tool_row(
+    rows,
+    (repository, sequence),
+    (path_hash, &entry.tool_id),
+    retired_tools,
+    held,
+  )?;
+  Ok(forgotten.saturating_add(tool_changed))
+}
+
+/// Forgets the rows the `Texts` section `entries` of repository `repository`'s changeset `sequence` put ([`put_entries`]):
+/// deletes all `K`, `H`, `T`, and `I` rows owned by `(repository, sequence)` first so sibling rows
+/// of the same forgotten changeset never masquerade as live bases, then promotes surviving keepers
+/// atomically (`promote_retired_texts` for `T`, `promote_retired_tool_rows` for `I`, sharing one
+/// per-call keeper cache). Returns [`ForgetOutcome`] reporting rows changed, whether deferred
+/// survivor healing (`SurvivorHealing::Deferred`) is needed after replacement indexing, any
+/// [`WatchUpdate`] for `T`, any dead-`P` `I` watch payloads, and any promoted payload ids.
 ///
 /// # Errors
 /// [`StoreError::BadRow`] for a row that does not decode; `entries_of`'s and the engine's refusals.
-pub(crate) fn forget_rows<F: hyper_block::block::BlockFile>(
-  rows: &mut mantle_engine::shard_db::ShardDb<F>,
+pub(crate) fn forget_rows(
+  rows: &mut dyn crate::store::RowStore,
   (repository, sequence): (u128, u64),
   entries: &[TextEntry],
-  entries_of: &mut EntriesOf<'_, F>,
-) -> Result<u64, StoreError> {
+  healing: SurvivorHealing,
+  entries_of: &mut EntriesOf<'_>,
+) -> Result<ForgetOutcome, StoreError> {
   let mut forgotten = 0_u64;
+  let mut retired_texts = Vec::new();
+  let mut retired_tools = Vec::new();
   let mut held = Vec::with_capacity(TEXT_VALUE_BYTES);
   for (ordinal, entry) in entries.iter().enumerate() {
     let ordinal = u32::try_from(ordinal).map_err(|_| StoreError::BadRow)?;
-    let path = *blake3::hash(&entry.path).as_bytes();
-    rows.delete(&keeper_key(repository, &entry.text, (sequence, ordinal)))?;
-    rows.delete(&history_key(repository, &path, (sequence, ordinal)))?;
-    forgotten = forgotten.saturating_add(2);
-    let keepers = keepers_of(rows, (repository, &entry.text), sequence)?;
-    let text = text_key(repository, &entry.text);
-    if rows.get(&text, &mut held)? && decode_row(&held).is_some_and(|row| row.sequence == sequence)
-    {
-      let next = next_keeper(rows, &keepers, entries_of, |kept| kept.text == entry.text)?;
-      match next {
-        Some((keeper, kept)) => {
-          held.clear();
-          put_row_value(&mut held, keeper, &kept);
-          rows.put(&text, &held)?;
-        }
-        None => rows.delete(&text)?,
-      }
-      forgotten = forgotten.saturating_add(1);
-    }
-    if entry.tool_id.is_empty() {
-      continue;
-    }
-    let tool = tool_key(repository, &path, &entry.tool_id);
-    if rows.get(&tool, &mut held)?
-      && decode_tool_value(&held).is_ok_and(|(_, row)| row.sequence == sequence)
-    {
-      let next = next_keeper(rows, &keepers, entries_of, |kept| {
-        kept.text == entry.text && kept.path == entry.path && kept.tool_id == entry.tool_id
-      })?;
-      match next {
-        Some((keeper, kept)) => {
-          held.clear();
-          held.extend_from_slice(&kept.text);
-          put_row_value(&mut held, keeper, &kept);
-          rows.put(&tool, &held)?;
-        }
-        None => rows.delete(&tool)?,
-      }
-      forgotten = forgotten.saturating_add(1);
-    }
+    let changed = retire_entry_rows(
+      rows,
+      (repository, sequence, ordinal),
+      entry,
+      (&mut retired_texts, &mut retired_tools),
+      &mut held,
+    )?;
+    forgotten = forgotten.saturating_add(changed);
   }
+  check_surviving_keepers(rows, (repository, sequence), entries, &retired_texts)?;
+  let mut keeper_cache = KeeperTextsCache::default();
+  let (needs_survivor_heal, watch_update, mut promoted_payloads) = promote_retired_texts(
+    rows,
+    (repository, Some(sequence)),
+    retired_texts,
+    (KEEPERS_A_SCAN, healing),
+    entries_of,
+    &mut keeper_cache,
+  )?;
+  let mut tool_outcome = promote_retired_tool_rows(
+    rows,
+    retired_tools,
+    Some(sequence),
+    UnmatchedToolPolicy::Delete,
+    (entries_of, &mut keeper_cache),
+  )?;
+  promoted_payloads.extend(tool_outcome.promoted_payloads);
+  Ok(ForgetOutcome {
+    rows_changed: forgotten,
+    needs_survivor_heal,
+    watch_update,
+    dead_tool_payloads: tool_outcome
+      .dead_payloads
+      .remove(&repository)
+      .unwrap_or_default(),
+    promoted_payloads,
+  })
+}
+
+/// Refuses [`StoreError::BadRow`] when a `K` row that survives retiring `(repository, sequence)`'s
+/// `entries` is damaged ([`keepers_of`] checks each row's shape), for every retired text, whether or
+/// not its `T` row was the retired sequence's: a later forget or heal promotes from those keepers,
+/// so a damaged one refuses this run with no row changed (design A-946 item 7 (c); R18 B3). The
+/// texts in `promoted` are left to [`load_pending_texts`], which reads every one's keepers through
+/// the same [`keepers_of`] with the same sequence passed over, so each range is scanned once
+/// (A-946 R20).
+fn check_surviving_keepers(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, sequence): (u128, u64),
+  entries: &[TextEntry],
+  promoted: &[RetiredText],
+) -> Result<(), StoreError> {
+  let promoted: std::collections::HashSet<&Identity> =
+    promoted.iter().map(|item| &item.text_id).collect();
+  let texts: std::collections::HashSet<Identity> = entries
+    .iter()
+    .map(|entry| entry.text)
+    .filter(|text| !promoted.contains(text))
+    .collect();
+  for text in &texts {
+    keepers_of(rows, (repository, text), Some(sequence))?;
+  }
+  Ok(())
+}
+
+/// Builds the repository-scoped scan prefix `[tag, repository_be]`.
+fn repo_prefix(tag: u8, repository: u128) -> [u8; REPO_PREFIX_BYTES] {
+  let mut prefix = [0u8; REPO_PREFIX_BYTES];
+  if let Some(first) = prefix.first_mut() {
+    *first = tag;
+  }
+  if let Some(rest) = prefix.get_mut(1..) {
+    rest.copy_from_slice(&repository.to_be_bytes());
+  }
+  prefix
+}
+
+/// Streams every row whose key starts with `prefix` in bounded pages of `per_page` entries.
+fn scan_prefix(
+  rows: &mut dyn crate::store::RowStore,
+  prefix: &[u8],
+  per_page: usize,
+  mut each: impl FnMut(&mut dyn crate::store::RowStore, &[u8], &[u8]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+  let end = prefix_end(prefix);
+  let mut start = prefix.to_vec();
+  let mut next = Vec::new();
+  let mut page = mantle_engine::rows::Rows::default();
+  loop {
+    page.clear();
+    let more = rows.scan(&start, end.as_deref(), per_page, &mut page, &mut next)?;
+    for (key, entry) in page.iter() {
+      each(rows, key, entry)?;
+    }
+    if !more {
+      return Ok(());
+    }
+    core::mem::swap(&mut start, &mut next);
+  }
+}
+
+/// Deletes every `K` or `H` row belonging to `(repository, sequence)` within `table` using bounded
+/// per-page scans.
+fn forget_sequence_keyed_table(
+  rows: &mut dyn crate::store::RowStore,
+  table: u8,
+  (repository, sequence): (u128, u64),
+  per_page: usize,
+) -> Result<u64, StoreError> {
+  let prefix = repo_prefix(table, repository);
+  // `K` rows are written empty and `H` rows hold one text identity; any other value is damage.
+  let value_len = if table == HISTORY { IDENTITY } else { 0 };
+  let mut forgotten = 0_u64;
+  scan_prefix(rows, &prefix, per_page, |rows, key, value| {
+    if key.len() != KEEPER_KEY_BYTES || value.len() != value_len {
+      return Err(StoreError::BadRow);
+    }
+    let row_seq = key
+      .get(KEEPER_SEQUENCE_AT..)
+      .and_then(|rest| rest.first_chunk::<LONG>())
+      .map(|bytes| u64::from_be_bytes(*bytes))
+      .ok_or(StoreError::BadRow)?;
+    if row_seq == sequence {
+      rows.delete(key)?;
+      forgotten = forgotten.saturating_add(1);
+    }
+    Ok(())
+  })?;
   Ok(forgotten)
 }
 
-/// The first of `keepers` whose entry is `wanted`: its sequence and its entry, read back by `entries_of`.
-fn next_keeper<F: hyper_block::block::BlockFile>(
-  rows: &mut mantle_engine::shard_db::ShardDb<F>,
-  keepers: &[(u64, u32)],
-  entries_of: &mut EntriesOf<'_, F>,
-  wanted: impl Fn(&TextEntry) -> bool,
-) -> Result<Option<(u64, TextEntry)>, StoreError> {
-  for (keeper, ordinal) in keepers {
-    let entries = entries_of(rows, *keeper)?;
-    if let Some(kept) = usize::try_from(*ordinal)
-      .ok()
-      .and_then(|at| entries.into_iter().nth(at))
-      .filter(|kept| wanted(kept))
-    {
-      return Ok(Some((*keeper, kept)));
+/// Deletes every `T` row in `repository` owned by `sequence` before promoting surviving keepers
+/// atomically via [`promote_retired_texts`].
+fn forget_text_table_by_sequence(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, sequence): (u128, u64),
+  (per_page, healing): (usize, SurvivorHealing),
+  entries_of: &mut EntriesOf<'_>,
+  keeper_cache: &mut KeeperTextsCache,
+) -> Result<ForgetOutcome, StoreError> {
+  let prefix = repo_prefix(TEXTS, repository);
+  let mut retired = Vec::new();
+  let mut forgotten = 0_u64;
+  scan_prefix(rows, &prefix, per_page, |rows, key, entry| {
+    let row = decode_row(entry).ok_or(StoreError::BadRow)?;
+    if row.sequence != sequence {
+      return Ok(());
+    }
+    if key.len() != TEXT_KEY_BYTES {
+      return Err(StoreError::BadRow);
+    }
+    let text_id: Identity = key
+      .get(REPO_PREFIX_BYTES..TEXT_KEY_BYTES)
+      .and_then(|bytes| bytes.try_into().ok())
+      .ok_or(StoreError::BadRow)?;
+    rows.delete(key)?;
+    retired.push(RetiredText {
+      text_id,
+      restore_if_unreadable: None,
+    });
+    forgotten = forgotten.saturating_add(1);
+    Ok(())
+  })?;
+  let (needs_survivor_heal, watch_update, promoted_payloads) = promote_retired_texts(
+    rows,
+    (repository, Some(sequence)),
+    retired,
+    (per_page, healing),
+    entries_of,
+    keeper_cache,
+  )?;
+  Ok(ForgetOutcome {
+    rows_changed: forgotten,
+    needs_survivor_heal,
+    watch_update,
+    dead_tool_payloads: std::collections::HashSet::new(),
+    promoted_payloads,
+  })
+}
+
+/// Collects every `I` row in `repository` owned by `sequence` and promotes or deletes them in O(N)
+/// via [`promote_retired_tool_rows`].
+fn forget_tool_table_by_sequence(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, sequence): (u128, u64),
+  per_page: usize,
+  entries_of: &mut EntriesOf<'_>,
+  keeper_cache: &mut KeeperTextsCache,
+) -> Result<(u64, ToolPromotionOutcome), StoreError> {
+  let prefix = repo_prefix(TOOLS, repository);
+  let mut retired_tools = Vec::new();
+  let mut forgotten = 0_u64;
+  scan_prefix(rows, &prefix, per_page, |_rows, key, entry| {
+    let (text_id, row) = decode_tool_value(entry)?;
+    if row.sequence != sequence {
+      return Ok(());
+    }
+    let (path_hash, tool_id) = parse_tool_key_fields(key)?;
+    retired_tools.push(RetiredTool {
+      repo: repository,
+      key: key.to_vec(),
+      text_id,
+      path_hash,
+      tool_id,
+      fallback_payload: None,
+    });
+    forgotten = forgotten.saturating_add(1);
+    Ok(())
+  })?;
+  let tool_outcome = promote_retired_tool_rows(
+    rows,
+    retired_tools,
+    Some(sequence),
+    UnmatchedToolPolicy::Delete,
+    (entries_of, keeper_cache),
+  )?;
+  Ok((forgotten, tool_outcome))
+}
+
+/// Fallback cleanup when a forgotten changeset's record or `Texts` section fails verification on
+/// disk: scans repository-scoped `K`, `H`, `T`, and `I` tables in bounded pages to delete every
+/// `K`/`H` row of `(repository, sequence)`, delete all `T` rows owned by `sequence` before
+/// sequence-atomic fixed-point promotion (`promote_retired_texts`), and promote or delete every
+/// `I` row owned by `sequence` in O(N) via [`promote_retired_tool_rows`].
+pub(crate) fn forget_rows_by_sequence(
+  rows: &mut dyn crate::store::RowStore,
+  (repository, sequence): (u128, u64),
+  (page_size, healing): (usize, SurvivorHealing),
+  entries_of: &mut EntriesOf<'_>,
+) -> Result<ForgetOutcome, StoreError> {
+  let per_page = page_size
+    .checked_div(TEXT_ROW_ENTRY_BYTES)
+    .unwrap_or(1)
+    .max(1);
+  let mut keeper_cache = KeeperTextsCache::default();
+  let mut forgotten = forget_sequence_keyed_table(rows, KEEPERS, (repository, sequence), per_page)?;
+  forgotten = forgotten.saturating_add(forget_sequence_keyed_table(
+    rows,
+    HISTORY,
+    (repository, sequence),
+    per_page,
+  )?);
+  let mut text_outcome = forget_text_table_by_sequence(
+    rows,
+    (repository, sequence),
+    (per_page, healing),
+    entries_of,
+    &mut keeper_cache,
+  )?;
+  forgotten = forgotten.saturating_add(text_outcome.rows_changed);
+  let (tool_rows, mut tool_outcome) = forget_tool_table_by_sequence(
+    rows,
+    (repository, sequence),
+    per_page,
+    entries_of,
+    &mut keeper_cache,
+  )?;
+  forgotten = forgotten.saturating_add(tool_rows);
+  text_outcome
+    .promoted_payloads
+    .extend(tool_outcome.promoted_payloads);
+  Ok(ForgetOutcome {
+    rows_changed: forgotten,
+    needs_survivor_heal: text_outcome.needs_survivor_heal,
+    watch_update: text_outcome.watch_update,
+    dead_tool_payloads: tool_outcome
+      .dead_payloads
+      .remove(&repository)
+      .unwrap_or_default(),
+    promoted_payloads: text_outcome.promoted_payloads,
+  })
+}
+
+/// Decodes the big-endian repository id at bytes `1..REPO_PREFIX_BYTES` of a `T` or `I` key.
+fn key_repository(key: &[u8]) -> Result<u128, StoreError> {
+  key
+    .get(1..REPO_PREFIX_BYTES)
+    .and_then(|bytes| bytes.try_into().ok())
+    .map(u128::from_be_bytes)
+    .ok_or(StoreError::BadRow)
+}
+
+/// Scans `T` across all repositories for rows whose `place.payload` lies in `deleted`, grouped by
+/// repository in deterministic `BTreeMap` order.
+fn collect_affected_texts_by_payload(
+  rows: &mut dyn crate::store::RowStore,
+  deleted: &std::collections::HashSet<Identity>,
+  per_page: usize,
+) -> Result<AffectedRepoTexts, StoreError> {
+  let mut affected = AffectedRepoTexts::new();
+  scan_prefix(rows, &[TEXTS], per_page, |_rows, key, entry| {
+    let row = decode_row(entry).ok_or(StoreError::BadRow)?;
+    if !deleted.contains(&row.place.payload) {
+      return Ok(());
+    }
+    if key.len() != TEXT_KEY_BYTES {
+      return Err(StoreError::BadRow);
+    }
+    let repo = key_repository(key)?;
+    let text_id: Identity = key
+      .get(REPO_PREFIX_BYTES..TEXT_KEY_BYTES)
+      .and_then(|bytes| bytes.try_into().ok())
+      .ok_or(StoreError::BadRow)?;
+    affected.entry(repo).or_default().push(RetiredText {
+      text_id,
+      restore_if_unreadable: Some(entry.to_vec()),
+    });
+    Ok(())
+  })?;
+  Ok(affected)
+}
+
+/// Scans `I` across all repositories for rows whose `place.payload` lies in `deleted`.
+fn collect_affected_tools_by_payload(
+  rows: &mut dyn crate::store::RowStore,
+  deleted: &std::collections::HashSet<Identity>,
+  per_page: usize,
+) -> Result<Vec<RetiredTool>, StoreError> {
+  let mut affected = Vec::new();
+  scan_prefix(rows, &[TOOLS], per_page, |_rows, key, entry| {
+    let (text_id, row) = decode_tool_value(entry)?;
+    if !deleted.contains(&row.place.payload) {
+      return Ok(());
+    }
+    let repo = key_repository(key)?;
+    let (path_hash, tool_id) = parse_tool_key_fields(key)?;
+    affected.push(RetiredTool {
+      repo,
+      key: key.to_vec(),
+      text_id,
+      path_hash,
+      tool_id,
+      fallback_payload: Some(row.place.payload),
+    });
+    Ok(())
+  })?;
+  Ok(affected)
+}
+
+/// Watch updates and promoted payloads produced by [`heal_deleted_payload_texts`].
+struct DeletedPayloadTextHeal {
+  updates: Vec<(u128, WatchUpdate)>,
+  promoted_payloads: std::collections::HashSet<Identity>,
+}
+
+/// Promotes surviving rooted live-`P` keepers (falling back to the original unforgotten keeper so
+/// unrecoverable reads still refuse `BadRow`) for every `(repo, affected)` `T` row group,
+/// returning [`DeletedPayloadTextHeal`].
+fn heal_deleted_payload_texts(
+  rows: &mut dyn crate::store::RowStore,
+  affected: AffectedRepoTexts,
+  per_page: usize,
+  entries_of: &mut EntriesOf<'_>,
+  keeper_cache: &mut KeeperTextsCache,
+) -> Result<DeletedPayloadTextHeal, StoreError> {
+  let mut updates = Vec::new();
+  let mut promoted_payloads = std::collections::HashSet::new();
+  for (repo, items) in affected {
+    for item in &items {
+      rows.delete(&text_key(repo, &item.text_id))?;
+    }
+    let (_, update, promoted) = promote_retired_texts(
+      rows,
+      (repo, None),
+      items,
+      (per_page, SurvivorHealing::Immediate),
+      entries_of,
+      keeper_cache,
+    )?;
+    promoted_payloads.extend(promoted);
+    if update != WatchUpdate::NoChange {
+      updates.push((repo, update));
     }
   }
-  Ok(None)
+  Ok(DeletedPayloadTextHeal {
+    updates,
+    promoted_payloads,
+  })
+}
+
+/// Per-repository watch updates and promoted payloads produced by [`heal_deleted_payloads`].
+#[derive(Debug, Default)]
+pub(crate) struct DeletedPayloadHeal {
+  pub(crate) text_updates: Vec<(u128, WatchUpdate)>,
+  pub(crate) dead_tool_payloads:
+    std::collections::BTreeMap<u128, std::collections::HashSet<Identity>>,
+  pub(crate) promoted_payloads: std::collections::HashSet<Identity>,
+}
+
+/// Heals surviving `T` and `I` rows across ALL repositories whose `place.payload` is in
+/// `deleted_payloads` after a forgotten or replaced changeset deleted a shared primary `P` row
+/// with no surviving healthy alternate: promotes rooted live-`P` keepers (and heals any dependent
+/// `T` chains), promotes affected `I` rows in O(N) via [`promote_retired_tool_rows`], preserves
+/// unrecoverable unforgotten rows so reads honestly refuse `BadRow`, and returns
+/// [`DeletedPayloadHeal`] carrying per-repo `T` updates, dead-`P` `I` watch payloads, and
+/// promoted payloads.
+pub(crate) fn heal_deleted_payloads(
+  rows: &mut dyn crate::store::RowStore,
+  deleted_payloads: &[Identity],
+  page_size: usize,
+  entries_of: &mut EntriesOf<'_>,
+) -> Result<DeletedPayloadHeal, StoreError> {
+  if deleted_payloads.is_empty() {
+    return Ok(DeletedPayloadHeal::default());
+  }
+  let deleted: std::collections::HashSet<Identity> = deleted_payloads.iter().copied().collect();
+  let per_page = page_size
+    .checked_div(TEXT_ROW_ENTRY_BYTES)
+    .unwrap_or(1)
+    .max(1);
+  let mut keeper_cache = KeeperTextsCache::default();
+  let affected_t = collect_affected_texts_by_payload(rows, &deleted, per_page)?;
+  let text_heal =
+    heal_deleted_payload_texts(rows, affected_t, per_page, entries_of, &mut keeper_cache)?;
+  let text_updates = text_heal.updates;
+  let mut promoted_payloads = text_heal.promoted_payloads;
+  let affected_i = collect_affected_tools_by_payload(rows, &deleted, per_page)?;
+  let tool_outcome = promote_retired_tool_rows(
+    rows,
+    affected_i,
+    None,
+    UnmatchedToolPolicy::KeepIfKeepersExist,
+    (entries_of, &mut keeper_cache),
+  )?;
+  promoted_payloads.extend(tool_outcome.promoted_payloads);
+  Ok(DeletedPayloadHeal {
+    text_updates,
+    dead_tool_payloads: tool_outcome.dead_payloads,
+    promoted_payloads,
+  })
 }
 
 /// A history row's key.
@@ -1277,6 +4455,326 @@ fn decode_row(value: &[u8]) -> Option<TextRow> {
     place,
     form,
   })
+}
+
+/// One-entry cache of the last looked-up `C[repo, seq]` byte range `[offset, end)` for O(1)-RAM
+/// cold rebuild streaming.
+type LastChangesetRange = Option<((u128, u64), Option<(u64, u64)>)>;
+
+/// Returns `(offset, end)` of `C[repo, seq]` using a 1-entry stack cache so adjacent `I`/`T` rows
+/// from the same changeset reuse the lookup in O(1) RAM.
+fn cached_changeset_range(
+  rows: &mut dyn crate::store::RowStore,
+  (repo, seq): (u128, u64),
+  last_cs: &mut LastChangesetRange,
+  scratch: &mut Vec<u8>,
+) -> Result<Option<(u64, u64)>, StoreError> {
+  if let Some((key, range)) = *last_cs
+    && key == (repo, seq)
+  {
+    return Ok(range);
+  }
+  let range = crate::store::changeset_range_at(rows, repo, seq, scratch)?;
+  *last_cs = Some(((repo, seq), range));
+  Ok(range)
+}
+
+/// Checks `place` against primary `P[place.payload]` and `C[repo, seq]` in O(1) RAM: returns
+/// `(place_live, is_shared)`, where `is_shared` holds iff `P` is absent or its offset lies outside
+/// `C[repo, seq]`'s `[offset, end)` range.
+fn inspect_rebuilt_payload_ref(
+  rows: &mut dyn crate::store::RowStore,
+  place: &Place,
+  owner: (u128, u64),
+  last_cs: &mut LastChangesetRange,
+  scratch: &mut Vec<u8>,
+) -> Result<(bool, bool), StoreError> {
+  scratch.clear();
+  if !rows.get(&crate::store::content_key(&place.payload), scratch)? {
+    return Ok((false, true));
+  }
+  let (p_offset, landed_len) = crate::store::decode_content(scratch).ok_or(StoreError::BadRow)?;
+  let place_live = place
+    .offset
+    .checked_add(place.len)
+    .is_some_and(|end| end <= landed_len);
+  let cs_range = cached_changeset_range(rows, owner, last_cs, scratch)?;
+  let self_owned = cs_range.is_some_and(|(start, end)| start <= p_offset && p_offset < end);
+  Ok((place_live, !self_owned))
+}
+
+/// Result of advancing one link along `T[repository, id]` during O(1)-RAM health checking.
+enum LiveTextStep {
+  Whole,
+  Next(Identity),
+  Broken,
+}
+
+/// Reads `T[repository, id]` and checks its `place` has a live `P` row in O(1) RAM.
+fn step_live_text_o1(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  id: &Identity,
+  scratch: &mut Vec<u8>,
+) -> Result<LiveTextStep, StoreError> {
+  let Some(row) = read_text_row(rows, repository, id, scratch)? else {
+    return Ok(LiveTextStep::Broken);
+  };
+  if !payload_live_for_place(rows, &row.place, scratch)? {
+    return Ok(LiveTextStep::Broken);
+  }
+  Ok(match row.base {
+    None => LiveTextStep::Whole,
+    Some(base) => LiveTextStep::Next(base),
+  })
+}
+
+/// The bytes one [`HealthyChains`] slot may cost, so the rebuild's memo never overshoots its loan
+/// mid-resize (A-946 R18 nit 4). Just after a doubling a hashbrown table holds 16/7 buckets per
+/// entry (twice its 7/8 maximum load), and while it resizes the old table (8/7) and the new one
+/// (16/7) are both allocated: 24/7 (3.43) buckets per entry.
+/// Derived: (identity + hashbrown control byte) x 24/7 buckets per entry, rounded up to 4.
+const HEALTHY_CHAIN_SLOT_BYTES: usize = (size_of::<Identity>() + size_of::<u8>()) * 4;
+
+/// The identities of one repository's `T` rows a cold rebuild has proved reach a live whole text,
+/// so each chain link is walked about once instead of once per text above it (`probe_e2`: a
+/// 64 -> 512 linear delta chain rebuilt 52.6x slower before, quadratic). The `T` scan is ordered
+/// by repository, so the set is cleared when the scan enters the next one. It holds at most the
+/// engine's memory loan in [`HEALTHY_CHAIN_SLOT_BYTES`] slots, a loan the rebuild may spend once
+/// since it runs before the store serves; once full it stops growing and a walk relies on Floyd's
+/// cycle check alone, which needs no memory.
+struct HealthyChains {
+  repository: Option<u128>,
+  healthy: std::collections::HashSet<Identity>,
+  slots: usize,
+}
+
+impl HealthyChains {
+  fn new(memory: usize) -> Self {
+    Self {
+      repository: None,
+      healthy: std::collections::HashSet::new(),
+      slots: memory.checked_div(HEALTHY_CHAIN_SLOT_BYTES).unwrap_or(0),
+    }
+  }
+
+  /// Starts `repository`'s rows, forgetting another repository's proofs.
+  fn enter(&mut self, repository: u128) {
+    if self.repository != Some(repository) {
+      self.healthy.clear();
+      self.repository = Some(repository);
+    }
+  }
+
+  /// Records every link from `start` up to the first one already proved, `start`'s chain having
+  /// just been proved healthy, while slots remain.
+  fn remember(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    repository: u128,
+    start: Identity,
+    scratch: &mut Vec<u8>,
+  ) -> Result<(), StoreError> {
+    let mut link = start;
+    while self.healthy.len() < self.slots && self.healthy.insert(link) {
+      match step_live_text_o1(rows, repository, &link, scratch)? {
+        LiveTextStep::Next(base) => link = base,
+        LiveTextStep::Whole | LiveTextStep::Broken => return Ok(()),
+      }
+    }
+    Ok(())
+  }
+}
+
+/// One link of a Floyd walk: a proved link ends the walk as healthy, as a whole text does.
+fn step_known_text(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  (id, proved): (&Identity, &std::collections::HashSet<Identity>),
+  scratch: &mut Vec<u8>,
+) -> Result<LiveTextStep, StoreError> {
+  if proved.contains(id) {
+    return Ok(LiveTextStep::Whole);
+  }
+  step_live_text_o1(rows, repository, id, scratch)
+}
+
+/// Floyd tortoise-and-hare chain check: returns `Ok(true)` iff `T[repository, start]` reaches a
+/// live-`P` whole text, or a link `chains` already proved, without a missing base, a dead `P` row,
+/// or a cycle; a healthy chain's links are then remembered in `chains`.
+fn base_chain_healthy_o1(
+  rows: &mut dyn crate::store::RowStore,
+  repository: u128,
+  start: Identity,
+  (chains, scratch): (&mut HealthyChains, &mut Vec<u8>),
+) -> Result<bool, StoreError> {
+  let mut slow = start;
+  let mut fast = start;
+  let healthy = loop {
+    let mid = match step_known_text(rows, repository, (&fast, &chains.healthy), scratch)? {
+      LiveTextStep::Whole => break true,
+      LiveTextStep::Broken => break false,
+      LiveTextStep::Next(mid) => mid,
+    };
+    fast = match step_known_text(rows, repository, (&mid, &chains.healthy), scratch)? {
+      LiveTextStep::Whole => break true,
+      LiveTextStep::Broken => break false,
+      LiveTextStep::Next(next_fast) => next_fast,
+    };
+    slow = match step_known_text(rows, repository, (&slow, &chains.healthy), scratch)? {
+      LiveTextStep::Whole => break true,
+      LiveTextStep::Broken => break false,
+      LiveTextStep::Next(next_slow) => next_slow,
+    };
+    if slow == fast {
+      break false;
+    }
+  };
+  if healthy {
+    chains.remember(rows, repository, start, scratch)?;
+  }
+  Ok(healthy)
+}
+
+/// Streams `I` (`TOOLS`) rows in bounded pages using O(1) working RAM, reporting shared payloads
+/// to `on_shared` and flagging repos with dead-`P` `I` rows into `scopes`.
+fn scan_rebuilt_tools_o1(
+  rows: &mut dyn crate::store::RowStore,
+  per_page: usize,
+  (scopes, last_cs, scratch): (
+    &mut std::collections::BTreeMap<u128, RepoHealScope>,
+    &mut LastChangesetRange,
+    &mut Vec<u8>,
+  ),
+  on_shared: &mut impl FnMut(&mut dyn crate::store::RowStore, Identity) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+  let mut start = vec![TOOLS];
+  let end = [TOOLS.saturating_add(1)];
+  let mut next = Vec::new();
+  let mut page = mantle_engine::rows::Rows::new();
+  loop {
+    page.clear();
+    let more = rows.scan(&start, Some(&end), per_page, &mut page, &mut next)?;
+    for (key, value) in page.iter() {
+      if key.len() <= TOOL_KEY_FIXED {
+        return Err(StoreError::BadRow);
+      }
+      let (_, row) = decode_tool_value(value)?;
+      let repo = key_repository(key)?;
+      let (place_live, is_shared) =
+        inspect_rebuilt_payload_ref(rows, &row.place, (repo, row.sequence), last_cs, scratch)?;
+      if is_shared {
+        on_shared(rows, row.place.payload)?;
+      }
+      if !place_live {
+        scopes.entry(repo).or_default().tools = true;
+      }
+    }
+    if !more {
+      return Ok(());
+    }
+    core::mem::swap(&mut start, &mut next);
+  }
+}
+
+/// Streams `T` (`TEXTS`) rows in bounded pages using O(1) working RAM, reporting shared payloads
+/// to `on_shared` and flagging repos with dead-`P`, dangling-base, or cyclic `T` rows into `scopes`.
+fn scan_rebuilt_texts_o1(
+  rows: &mut dyn crate::store::RowStore,
+  (per_page, memory): (usize, usize),
+  (scopes, last_cs, scratch): (
+    &mut std::collections::BTreeMap<u128, RepoHealScope>,
+    &mut LastChangesetRange,
+    &mut Vec<u8>,
+  ),
+  on_shared: &mut impl FnMut(&mut dyn crate::store::RowStore, Identity) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+  let mut start = vec![TEXTS];
+  let end = [TEXTS.saturating_add(1)];
+  let mut next = Vec::new();
+  let mut page = mantle_engine::rows::Rows::new();
+  let mut chains = HealthyChains::new(memory);
+  loop {
+    page.clear();
+    let more = rows.scan(&start, Some(&end), per_page, &mut page, &mut next)?;
+    for (key, value) in page.iter() {
+      if key.len() != TEXT_KEY_BYTES {
+        return Err(StoreError::BadRow);
+      }
+      let row = decode_row(value).ok_or(StoreError::BadRow)?;
+      let repo = key_repository(key)?;
+      chains.enter(repo);
+      let (place_live, is_shared) =
+        inspect_rebuilt_payload_ref(rows, &row.place, (repo, row.sequence), last_cs, scratch)?;
+      if is_shared {
+        on_shared(rows, row.place.payload)?;
+      }
+      if !place_live {
+        scopes.entry(repo).or_default().texts = true;
+      } else if let Some(base) = row.base
+        && !scopes.get(&repo).is_some_and(|scope| scope.texts)
+        && !base_chain_healthy_o1(rows, repo, base, (&mut chains, scratch))?
+      {
+        scopes.entry(repo).or_default().texts = true;
+      }
+    }
+    if !more {
+      return Ok(());
+    }
+    core::mem::swap(&mut start, &mut next);
+  }
+}
+
+/// Cold `stage_checkpoint_index` rebuild pass over `I` and `T` in strictly O(1) working RAM:
+/// validates every `I`/`T` row, populates shared payloads via `on_shared` using point lookups to
+/// `P` and `C` (never an unbounded map), and flags unhealthy repositories into `scopes`.
+pub(crate) fn scan_rebuilt_index_health(
+  rows: &mut dyn crate::store::RowStore,
+  (page_size, memory): (usize, usize),
+  scopes: &mut std::collections::BTreeMap<u128, RepoHealScope>,
+  on_shared: &mut impl FnMut(&mut dyn crate::store::RowStore, Identity) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+  let per_page = page_size
+    .checked_div(TEXT_ROW_ENTRY_BYTES)
+    .unwrap_or(1)
+    .max(1);
+  let mut last_cs: LastChangesetRange = None;
+  let mut scratch = Vec::new();
+  scan_rebuilt_tools_o1(
+    rows,
+    per_page,
+    (scopes, &mut last_cs, &mut scratch),
+    on_shared,
+  )?;
+  scan_rebuilt_texts_o1(
+    rows,
+    (per_page, memory),
+    (scopes, &mut last_cs, &mut scratch),
+    on_shared,
+  )
+}
+
+/// Validates one row belonging to the derived text tables (`T`, `H`, `K`, `I`).
+///
+/// Returns `Ok(true)` when `key` belongs to one of those tables and both key and value satisfy its
+/// exact wire layout, `Ok(false)` when `key` belongs to another table, and `Err(StoreError::BadRow)`
+/// when a `T`/`H`/`K`/`I` row is malformed.
+pub(crate) fn validate_row(key: &[u8], value: &[u8]) -> Result<bool, StoreError> {
+  let Some(&tag) = key.first() else {
+    return Ok(false);
+  };
+  let valid = match tag {
+    TEXTS => key.len() == TEXT_KEY_BYTES && decode_row(value).is_some(),
+    HISTORY => key.len() == HISTORY_KEY_BYTES && value.len() == IDENTITY,
+    KEEPERS => key.len() == KEEPER_KEY_BYTES && value.is_empty(),
+    TOOLS => key.len() > TOOL_KEY_FIXED && decode_tool_value(value).is_ok(),
+    _ => return Ok(false),
+  };
+  if valid {
+    Ok(true)
+  } else {
+    Err(StoreError::BadRow)
+  }
 }
 
 /// The bytes `stored`, read at `row`'s place, as its text's whole or edit: as they are for a raw place; a revlog chunk
@@ -1449,6 +4947,9 @@ impl Store {
     let (found, _) = self.scan_rows((&start, Some(&end), limit), |out, _| {
       let mut found = Vec::with_capacity(limit.min(out.len()));
       for (key, value) in out.iter() {
+        if key.len() != HISTORY_KEY_BYTES {
+          return Err(StoreError::BadRow);
+        }
         let sequence = key
           .get(
             HISTORY_KEY_BYTES.saturating_sub(LONG + ORDINAL)
@@ -1635,14 +5136,10 @@ impl Store {
       if span_end > payload_len {
         return Err(StoreError::BadRow);
       }
-      let mut span = vec![
-        0u8;
-        usize::try_from(span_end.saturating_sub(span_start))
-          .map_err(|_| StoreError::BadRow)?
-      ];
-      self.log().read_at(
-        &mut span,
-        base.checked_add(span_start).ok_or(StoreError::BadRow)?,
+      let span = self.read_verified_span(
+        &first.payload,
+        (base, payload_len),
+        (span_start, span_end.saturating_sub(span_start)),
       )?;
       self.place_read();
       for place in places.get(at..end).unwrap_or_default() {
@@ -1707,7 +5204,8 @@ impl Store {
   }
 
   /// Makes the texts of `chain` (newest first, its oldest a whole or an edit of a text the cache holds), oldest first,
-  /// each applied to the one before in `base` and made into `next`, and keeps each.
+  /// each applied to the one before in `base` and made into `next`, verifying each rebuilt text's BLAKE3 against its
+  /// expected `identity` before keeping it in `cache`.
   fn make_chain(
     &mut self,
     staging: &Staging,
@@ -1725,30 +5223,66 @@ impl Store {
       base.extend_from_slice(held?);
     }
     while let Some((identity, row)) = chain.pop() {
-      let bytes = self.read_place(staging, &row.place, cache)?;
-      let bytes = plain_of(bytes, &row, to_u64(base.len()), cache)?;
-      cache.changesets.insert(row.sequence);
-      match row.base {
-        None => {
-          if to_u64(bytes.len()) != row.len {
-            return Err(StoreError::BadRow);
-          }
-          next.clear();
-          next.extend_from_slice(&bytes);
-        }
-        Some(_) => {
-          apply_into(base, &bytes, row.len, next).map_err(|_| StoreError::BadRow)?;
-          cache.edits = cache.edits.saturating_add(1);
-        }
-      }
-      cache.made = cache.made.saturating_add(1);
-      cache.keep(identity, next);
+      self.make_chain_step(staging, &identity, &row, cache, (base, next))?;
       std::mem::swap(base, next);
     }
     Ok(())
   }
 
-  /// The bytes at `place`: from the staging while its payload is in flight, else from the log, a piece at a time.
+  /// Reads, decodes, applies, and cryptographically verifies one chain step (`row`) into `next`.
+  /// When decoding or delta application fails on an on-disk span, verifies the enclosing
+  /// [`crate::store::PIECE_BYTES`] blocks so disk bit-flips surface as `LogError::Corrupt`.
+  fn make_chain_step(
+    &mut self,
+    staging: &Staging,
+    identity: &Identity,
+    row: &TextRow,
+    cache: &mut TextCache,
+    (base, next): (&mut Vec<u8>, &mut Vec<u8>),
+  ) -> Result<(), StoreError> {
+    let bytes = self.read_place(staging, &row.place, cache)?;
+    let plain = match plain_of(bytes, row, to_u64(base.len()), cache) {
+      Ok(plain) => plain,
+      Err(err) => {
+        if matches!(err, StoreError::Undecodable) {
+          self.verify_place_if_on_disk(staging, &row.place)?;
+        }
+        return Err(err);
+      }
+    };
+    if let Err(err) = apply_and_verify_chain_step(identity, row, &plain, base, next, cache) {
+      if matches!(err, StoreError::BadRow) {
+        self.verify_place_if_on_disk(staging, &row.place)?;
+      }
+      return Err(err);
+    }
+    cache.changesets.insert(row.sequence);
+    Ok(())
+  }
+
+  /// Verifies the on-disk [`crate::store::PIECE_BYTES`] blocks covering `place` so a disk
+  /// bit-flip that broke chunk decoding or delta application is classified as `LogError::Corrupt`.
+  fn verify_place_if_on_disk(
+    &mut self,
+    staging: &Staging,
+    place: &Place,
+  ) -> Result<(), StoreError> {
+    if staging.get(&place.payload).is_some() {
+      return Ok(());
+    }
+    let (at, payload_len) = self
+      .content_place(&place.payload)?
+      .ok_or(StoreError::BadRow)?;
+    let _ =
+      self.read_verified_span(&place.payload, (at, payload_len), (place.offset, place.len))?;
+    Ok(())
+  }
+
+  /// The bytes at `place`: from the staging while its payload is in flight, else the exact span
+  /// from the log. Callers in [`Self::make_chain`] verify every rebuilt text against its 256-bit
+  /// BLAKE3 identity (and verify enclosing [`crate::store::PIECE_BYTES`] blocks on decode or delta
+  /// error), avoiding O(PIECE_BYTES) read amplification on tiny texts while preserving end-to-end
+  /// integrity; raw unhashed span reads ([`Self::places_bytes`]) verify blocks directly.
   fn read_place(
     &mut self,
     staging: &Staging,
@@ -1756,9 +5290,9 @@ impl Store {
     cache: &mut TextCache,
   ) -> Result<Vec<u8>, StoreError> {
     cache.places = cache.places.saturating_add(1);
-    let start = usize::try_from(place.offset).map_err(|_| StoreError::BadRow)?;
     let len = usize::try_from(place.len).map_err(|_| StoreError::BadRow)?;
     if let Some(bytes) = staging.get(&place.payload) {
+      let start = usize::try_from(place.offset).map_err(|_| StoreError::BadRow)?;
       return bytes
         .get(start..start.checked_add(len).ok_or(StoreError::BadRow)?)
         .map(<[u8]>::to_vec)
@@ -1767,6 +5301,19 @@ impl Store {
     let (at, payload_len) = self
       .content_place(&place.payload)?
       .ok_or(StoreError::BadRow)?;
+    let preamble_len =
+      u64::try_from(crate::log::SEAL_PREAMBLE_BYTES).map_err(|_| StoreError::BadRow)?;
+    if at < preamble_len {
+      return Err(StoreError::Log(crate::log::LogError::Corrupt(
+        "a read inside the store seal preamble",
+      )));
+    }
+    let payload_end = at.checked_add(payload_len).ok_or(StoreError::BadRow)?;
+    if payload_end > self.log().end() {
+      return Err(StoreError::Log(crate::log::LogError::Corrupt(
+        "a read past the committed records",
+      )));
+    }
     let end = place
       .offset
       .checked_add(place.len)
@@ -1774,13 +5321,49 @@ impl Store {
     if end > payload_len {
       return Err(StoreError::BadRow);
     }
-    let mut bytes = vec![0u8; len];
-    self.log().read_at(
-      &mut bytes,
-      at.checked_add(place.offset).ok_or(StoreError::BadRow)?,
-    )?;
+    let read_at = at.checked_add(place.offset).ok_or(StoreError::BadRow)?;
+    let mut bytes = Vec::new();
+    bytes
+      .try_reserve_exact(len)
+      .map_err(|_| StoreError::Sizing("a text place past memory"))?;
+    bytes.resize(len, 0);
+    self.log().read_at(&mut bytes, read_at)?;
     Ok(bytes)
   }
+}
+
+/// Materializes one chain step into `next` (whole copy or delta edit over `base`), verifies its
+/// whole-text BLAKE3 against `identity`, and inserts into `cache` only on a match so corrupted
+/// bytes never poison [`TextCache`].
+fn apply_and_verify_chain_step(
+  identity: &Identity,
+  row: &TextRow,
+  bytes: &[u8],
+  base: &[u8],
+  next: &mut Vec<u8>,
+  cache: &mut TextCache,
+) -> Result<(), StoreError> {
+  match row.base {
+    None => {
+      if to_u64(bytes.len()) != row.len {
+        return Err(StoreError::BadRow);
+      }
+      next.clear();
+      next.extend_from_slice(bytes);
+    }
+    Some(_) => {
+      apply_into(base, bytes, row.len, next).map_err(|_| StoreError::BadRow)?;
+      cache.edits = cache.edits.saturating_add(1);
+    }
+  }
+  if *blake3::hash(next).as_bytes() != *identity {
+    return Err(StoreError::Log(crate::log::LogError::Corrupt(
+      "a text's bytes",
+    )));
+  }
+  cache.made = cache.made.saturating_add(1);
+  cache.keep(*identity, next);
+  Ok(())
 }
 
 #[cfg(test)]

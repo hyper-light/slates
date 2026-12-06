@@ -61,8 +61,7 @@ use std::fmt;
 use slates_land::store_root::StoreRoot;
 use slates_rt::sync::{self, ChannelReceiver, Sender, SyncError};
 
-use crate::log::Section;
-use crate::log::{Header, Located, SectionKind};
+use crate::log::{Header, Located, Section, SectionKind};
 use crate::staging::{Identity, Staging};
 use crate::store::{Changeset, Contents, PIECE_BYTES, Sizing, Store, StoreError};
 use crate::texts::{Place, TextCache, TextCacheFigures, TextRow};
@@ -1213,7 +1212,8 @@ impl Landings {
   }
 }
 
-/// `row`'s sections, each small one with its bytes.
+/// `row`'s sections, each small (`<= PIECE_BYTES`) one read into memory and verified against its
+/// closed section head's CRC-32C before being returned.
 fn sections_of(store: &Store, row: &Changeset) -> Result<Vec<SectionAt>, StoreError> {
   let piece = u64::try_from(PIECE_BYTES).map_err(|_| StoreError::BadRow)?;
   store
@@ -1221,7 +1221,9 @@ fn sections_of(store: &Store, row: &Changeset) -> Result<Vec<SectionAt>, StoreEr
     .into_iter()
     .map(|section| {
       let inline = if section.len <= piece {
-        Some(store.read(section.offset, section.len)?)
+        let bytes = store.read(section.offset, section.len)?;
+        section.verify_bytes(&bytes)?;
+        Some(bytes)
       } else {
         None
       };
@@ -1405,6 +1407,38 @@ impl StoreHandle {
         answers,
       )
       .await
+  }
+
+  /// Reads an entire [`SectionAt`] (verifying inline bytes against `section.crc` when present, or
+  /// streaming via `read_piece` and verifying accumulated CRC-32C against `section.crc`), refusing
+  /// [`LogError::Corrupt`] on any byte mismatch. Callers needing per-piece `Busy` retry pass a
+  /// retrying `read_piece` closure so no caller duplicates the reserve/CRC/length loop.
+  pub async fn read_section_with<Fut>(
+    at: SectionAt,
+    mut read_piece: impl FnMut(u64, u64) -> Fut,
+  ) -> Result<Vec<u8>, OwnerError>
+  where
+    Fut: core::future::Future<Output = Result<Vec<u8>, OwnerError>>,
+  {
+    if let Some(bytes) = at.inline {
+      at.section
+        .verify_bytes(&bytes)
+        .map_err(|error| OwnerError::Store(StoreError::Log(error)))?;
+      return Ok(bytes);
+    }
+    let mut reader = crate::store::SectionReader::new(at.section).map_err(OwnerError::Store)?;
+    while let Some((offset, rest)) = reader.next_span().map_err(OwnerError::Store)? {
+      let piece = read_piece(offset, rest).await?;
+      reader.push_piece(&piece, rest).map_err(OwnerError::Store)?;
+    }
+    reader.finish().map_err(OwnerError::Store)
+  }
+
+  /// Reads an entire [`SectionAt`] (verifying inline bytes against `section.crc` when present, or
+  /// streaming via [`StoreHandle::read`] and verifying accumulated CRC-32C against `section.crc`),
+  /// refusing [`LogError::Corrupt`] on any byte mismatch.
+  pub async fn read_section(&self, at: SectionAt) -> Result<Vec<u8>, OwnerError> {
+    Self::read_section_with(at, |offset, rest| self.read(offset, rest)).await
   }
 
   /// The texts `identities` of `repository`, each made whole from its chain on the owner, in order, in one request

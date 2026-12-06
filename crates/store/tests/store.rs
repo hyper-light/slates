@@ -620,6 +620,7 @@ fn read_back(store: &mut Store, identity: &[u8; 32], len: u64) -> Option<Vec<u8>
 /// the one changeset at the same place, its payload read back byte for byte.
 #[test]
 fn a_changeset_landed_in_pieces_is_the_changeset_landed_whole_byte_for_byte() {
+  use slates_store::log::SEAL_PREAMBLE_BYTES;
   use slates_store::store::{LOG_FILE, PIECE_BYTES};
   let payload = oracle_payload(200_000);
   let whole_dir = scratch("oracle-whole");
@@ -628,6 +629,8 @@ fn a_changeset_landed_in_pieces_is_the_changeset_landed_whole_byte_for_byte() {
   let reference = std::fs::read(whole_dir.join(LOG_FILE)).unwrap();
   for piece in [997, PIECE_BYTES] {
     let dir = scratch(&format!("oracle-pieces-{piece}"));
+    // Seed the same 48-byte SLSE preamble so both stores share the same per-store seal.
+    std::fs::write(dir.join(LOG_FILE), &reference[..SEAL_PREAMBLE_BYTES]).unwrap();
     let mut store = open(&dir);
     land_pieces_to(&mut store, (1, &payload), (piece, usize::MAX));
     let located = store.commit_landing().unwrap();
@@ -661,6 +664,7 @@ fn a_changeset_landed_in_pieces_is_the_changeset_landed_whole_byte_for_byte() {
 /// reference's (both landed whole in one store, no crash).
 #[test]
 fn a_landing_crashed_at_each_piece_recovers_to_the_changeset_before_and_lands_again_whole() {
+  use slates_store::log::SEAL_PREAMBLE_BYTES;
   use slates_store::store::{LOG_FILE, PIECE_BYTES};
   let first = oracle_payload(1_000);
   let payload = oracle_payload(4 * PIECE_BYTES + 123);
@@ -675,6 +679,8 @@ fn a_landing_crashed_at_each_piece_recovers_to_the_changeset_before_and_lands_ag
   let reference_log = std::fs::read(reference_dir.join(LOG_FILE)).unwrap();
   for cut in 0..=pieces {
     let dir = scratch(&format!("crash-at-{cut}"));
+    // Seed the same 48-byte SLSE preamble so both stores share the same per-store seal.
+    std::fs::write(dir.join(LOG_FILE), &reference_log[..SEAL_PREAMBLE_BYTES]).unwrap();
     let mut store = open(&dir);
     land_whole(&mut store, 1, &first);
     land_pieces_to(&mut store, (2, &payload), (PIECE_BYTES, cut));

@@ -1486,6 +1486,8 @@ impl Trunk {
         self.consolidate = true;
         let used = if paced {
             self.step_paced(store, budget)
+        } else if budget == u64::MAX {
+            self.freeing(store)
         } else {
             self.step(store, budget)
         };
@@ -1794,6 +1796,25 @@ impl Trunk {
     /// the checkpoint naming this one is durable (the store's deferred free). Every node's
     /// in-flight list is empty between incorporations, which the image relies on.
     pub fn save<F: BlockFile>(&mut self, store: &mut Store<F>) -> Result<u64, Error> {
+        self.save_inner(store, false)
+    }
+
+    /// [`Self::save`] for [`crate::shard_db::ShardDb::checkpoint`]: requires room for both the
+    /// trunk image and the checkpoint's allocator map before allocating or replacing `self.saved`,
+    /// so a checkpoint refused for want of extents never burns the last free extent into
+    /// deferred-free.
+    pub(crate) fn save_for_checkpoint<F: BlockFile>(
+        &mut self,
+        store: &mut Store<F>,
+    ) -> Result<u64, Error> {
+        self.save_inner(store, true)
+    }
+
+    fn save_inner<F: BlockFile>(
+        &mut self,
+        store: &mut Store<F>,
+        include_map: bool,
+    ) -> Result<u64, Error> {
         if self.saving() {
             return Err(Error::InvalidArgument {
                 what: "a synchronous save during a paced checkpoint",
@@ -1804,6 +1825,43 @@ impl Trunk {
                 what: "a trunk saved with maintenance pending",
             });
         }
+        let blob = self.encode_image()?;
+        // The header page, then the blob's pages, in fresh extents.
+        let capacity = store.page_capacity();
+        let per = usize::try_from(store.extent_pages()).map_err(|_| corrupt())?;
+        let pages = blob.len().div_ceil(capacity).saturating_add(1);
+        let extents = pages.div_ceil(per);
+        let header_room = capacity.saturating_sub(image_header_bytes()?) / size_of::<u64>();
+        if extents > header_room {
+            return Err(Error::LimitExceeded {
+                what: "extents a trunk image's header names",
+                limit: u64::try_from(header_room).unwrap_or(u64::MAX),
+            });
+        }
+        let map_extents = if include_map {
+            store.checkpoint_map_extents_after(extents)?
+        } else {
+            0
+        };
+        let total_extents = extents.checked_add(map_extents).ok_or(corrupt())?;
+        store.ensure_extents(u64::try_from(total_extents).map_err(|_| corrupt())?)?;
+        let mut fresh = Vec::with_capacity(extents);
+        let head = match Self::write_image(store, &blob, per, extents, &mut fresh) {
+            Ok(head) => head,
+            Err(error) => {
+                for extent in fresh {
+                    let _ = store.release(extent);
+                }
+                return Err(error);
+            }
+        };
+        for e in std::mem::replace(&mut self.saved, fresh) {
+            store.release(e)?;
+        }
+        Ok(head)
+    }
+
+    fn encode_image(&self) -> Result<Vec<u8>, Error> {
         let mut blob = Vec::new();
         blob.push(IMAGE_FORMAT);
         let put32 = |v: &mut Vec<u8>, n: usize| -> Result<(), Error> {
@@ -1840,19 +1898,17 @@ impl Trunk {
                 }
             }
         }
-        // The header page, then the blob's pages, in fresh extents.
+        Ok(blob)
+    }
+
+    fn write_image<F: BlockFile>(
+        store: &mut Store<F>,
+        blob: &[u8],
+        per: usize,
+        extents: usize,
+        fresh: &mut Vec<u64>,
+    ) -> Result<u64, Error> {
         let capacity = store.page_capacity();
-        let per = usize::try_from(store.extent_pages()).map_err(|_| corrupt())?;
-        let pages = blob.len().div_ceil(capacity).saturating_add(1);
-        let extents = pages.div_ceil(per);
-        let header_room = capacity.saturating_sub(20) / 8;
-        if extents > header_room {
-            return Err(Error::LimitExceeded {
-                what: "extents a trunk image's header names",
-                limit: u64::try_from(header_room).unwrap_or(u64::MAX),
-            });
-        }
-        let mut fresh = Vec::with_capacity(extents);
         for _ in 0..extents {
             fresh.push(store.allocate_extent()?);
         }
@@ -1865,28 +1921,32 @@ impl Trunk {
                 u32::try_from(i.checked_rem(per).ok_or(corrupt())?).map_err(|_| corrupt())?,
             )
         };
-        let mut header = Vec::with_capacity(extents.saturating_mul(8).saturating_add(20));
+        let header_len = extents
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(image_header_bytes()?);
+        let mut header = Vec::with_capacity(header_len);
         header.extend_from_slice(&IMAGE_MAGIC.to_le_bytes());
         header.extend_from_slice(
             &u64::try_from(blob.len())
                 .map_err(|_| corrupt())?
                 .to_le_bytes(),
         );
-        put32(&mut header, extents)?;
-        for e in &fresh {
+        header.extend_from_slice(&u32::try_from(extents).map_err(|_| corrupt())?.to_le_bytes());
+        for e in fresh.iter() {
             header.extend_from_slice(&e.to_le_bytes());
         }
         let head = address_of(store, 0)?;
         let mut run = store.run()?;
-        store.queue_page(&mut run, head, &header)?;
-        for (i, chunk) in blob.chunks(capacity).enumerate() {
-            let address = address_of(store, i.saturating_add(1))?;
-            store.queue_page(&mut run, address, chunk)?;
-        }
-        store.write_run(&mut run)?;
-        for e in std::mem::replace(&mut self.saved, fresh) {
-            store.release(e)?;
-        }
+        let written = (|| -> Result<(), Error> {
+            store.queue_page(&mut run, head, &header)?;
+            for (i, chunk) in blob.chunks(capacity).enumerate() {
+                let address = address_of(store, i.saturating_add(1))?;
+                store.queue_page(&mut run, address, chunk)?;
+            }
+            store.write_run(&mut run)
+        })();
+        store.give_run(run);
+        written?;
         Ok(head)
     }
 
