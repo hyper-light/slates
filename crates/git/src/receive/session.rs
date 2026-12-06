@@ -75,6 +75,8 @@ pub struct VerifiedObject {
   pub offset: u64,
   /// Stored byte length in the pack.
   pub stored: u64,
+  /// The CRC32 of its `stored` bytes, taken by the reader as they streamed in ([`unpack::Unverified::crc`]).
+  pub crc: u32,
   /// Object kind.
   pub kind: crate::object_name::Kind,
   /// Delta chain depth (`0` for whole).
@@ -132,11 +134,62 @@ pub fn verify_unpacked(
     at: object.at,
     offset: object.offset,
     stored: object.stored,
+    crc: object.crc,
     kind: object.kind,
     depth: object.depth,
     hold: object.hold,
     outcome,
   }
+}
+
+/// The first object of the pack git's checks refuse, and the `.gitmodules` and `.gitattributes` entries pushed trees
+/// name ([`Session`]'s `refused` and `special`).
+type Found<'f, R> = (
+  &'f R,
+  &'f mut Option<(ObjectId, crate::objects::FsckId)>,
+  &'f mut Vec<super::fsck::SpecialBlob>,
+);
+
+/// `item`, worker-verified, settled into `reader` in pack order and its checks' findings noted in `found` (the first
+/// refusal, unless the repository holds it already): the object ready for admission, its entry as the reader consumed
+/// it in order (raw length, CRC32, and the base its settled chain names) carried with it, so no read of the pack is
+/// made for it again (A-864). Refused, its hold is handed back: a collision attack; or an entry the reader cannot settle,
+/// its chain reaching no object resolved before it.
+fn settled_object<R: Repository + ?Sized>(
+  reader: &mut unpack::Reader<'static, NoIndex>,
+  item: VerifiedObject,
+  (repository, refused, special): Found<'_, R>,
+) -> Result<SettledObject, (unpack::Refusal, crate::Hold)> {
+  let body = match item.outcome {
+    Ok(body) => body,
+    Err(refusal) => return Err((refusal, item.hold)),
+  };
+  let Some(chain) = reader.settle_named(item.at, body.id) else {
+    return Err((unpack::Refusal::Cycle { at: item.offset }, item.hold));
+  };
+  if refused.is_none() && item.kind != crate::object_name::Kind::Blob && !repository.holds(&body.id)
+  {
+    match body.fsck_refusal {
+      Some(finding) => *refused = Some((body.id, finding)),
+      None => special.extend(body.special),
+    }
+  }
+  Ok(SettledObject {
+    placed: crate::store::PrecomputedPlaced {
+      offset: item.offset,
+      kind: item.kind,
+      id: body.id,
+      identity: body.content_id,
+      len: crate::to_u64(body.content.len()),
+      depth: item.depth,
+      meta: body.meta,
+      raw_len: item.stored,
+      crc: item.crc,
+      base: chain.map(|chain| chain.base),
+    },
+    content: body.content,
+    hold: item.hold,
+  })
 }
 
 /// What a session reads or does next.
@@ -330,39 +383,14 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
         admission.release(item.hold);
         continue;
       }
-      let body = match item.outcome {
-        Ok(body) => body,
-        Err(refusal) => {
-          admission.release(item.hold);
+      let found = (repository, &mut self.refused, &mut self.special);
+      match settled_object(reader, item, found) {
+        Ok(object) => settled.push(object),
+        Err((refusal, hold)) => {
+          admission.release(hold);
           first_error = Some(refusal);
-          continue;
-        }
-      };
-      let _ = reader.settle_named(item.at, body.id);
-      if self.refused.is_none()
-        && item.kind != crate::object_name::Kind::Blob
-        && !repository.holds(&body.id)
-      {
-        if let Some(finding) = body.fsck_refusal {
-          self.refused = Some((body.id, finding));
-        } else {
-          self.special.extend(body.special);
         }
       }
-      let len = crate::to_u64(body.content.len());
-      settled.push(SettledObject {
-        placed: crate::store::PrecomputedPlaced {
-          offset: item.offset,
-          kind: item.kind,
-          id: body.id,
-          identity: body.content_id,
-          len,
-          depth: item.depth,
-          meta: body.meta,
-        },
-        content: body.content,
-        hold: item.hold,
-      });
     }
     (settled, first_error)
   }

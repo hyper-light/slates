@@ -9,7 +9,9 @@ use slates_vcs::{ContentId, ContentStore};
 use crate::Admission;
 use crate::object_name::{Kind, ObjectFormat, ObjectId};
 use crate::store::packed::{Base, Bases, InPack, PackedRefused, Scratch, Waited, read};
-use crate::store::{GitNaming, Incoming, Push, Repository, StoredAt};
+use crate::store::{
+  GitNaming, Incoming, PrecomputedPlaced, Push, Repository, StoredAt, parse_meta,
+};
 use crate::unpack::{self, NoIndex, Outside};
 
 /// Shape: a window small enough that the captured packs' entries cross windows (the fixtures' packs are a few hundred
@@ -257,6 +259,80 @@ fn incoming(object: &unpack::Object) -> Incoming<'_> {
   }
 }
 
+/// An object of a pack as its reader handed it to a keeper: the object, and the CRC32 of its entry's `stored` bytes,
+/// taken as the pack streamed in (`unpack::ObjectRef::crc`).
+type Intaken = (unpack::Object, u32);
+
+/// A keeper that keeps each object whole and notes it with its entry's CRC32 as the reader handed it in; a thin pack's
+/// bases read from `outside`.
+struct Noting<'h> {
+  kept: unpack::Held,
+  outside: &'h Held,
+  objects: Vec<Intaken>,
+}
+
+impl unpack::Contents for Noting<'_> {
+  fn content(&self, at: usize, id: &ObjectId) -> Option<std::borrow::Cow<'_, [u8]>> {
+    self.kept.content(at, id)
+  }
+}
+
+impl unpack::Keep for Noting<'_> {
+  fn keep(
+    &mut self,
+    at: usize,
+    object: unpack::ObjectRef<'_>,
+    hold: crate::Hold,
+    admission: &mut Admission,
+  ) -> Result<(), unpack::Refusal> {
+    self.objects.push((object.to_object(), object.crc));
+    self.kept.keep(at, object, hold, admission)
+  }
+
+  fn release(&mut self, hold: crate::Hold, admission: &mut Admission) {
+    self.kept.release(hold, admission);
+  }
+}
+
+impl Outside for Noting<'_> {
+  fn object(&self, id: &ObjectId) -> Option<(Kind, &[u8])> {
+    self.outside.object(id)
+  }
+}
+
+/// `pack` read in one call into a keeper, as a push's intake reads it, its thin bases from `outside`: each object with
+/// its entry's CRC32, in pack order.
+fn read_intaken(pack: &[u8], outside: &Held) -> Vec<Intaken> {
+  let mut admission = Admission::new(u64::MAX);
+  let mut reader = unpack::Reader::new(ObjectFormat::Sha1, &NoIndex);
+  let mut noting = Noting {
+    kept: unpack::Held::default(),
+    outside,
+    objects: Vec::new(),
+  };
+  reader.read_into(pack, &mut admission, &mut noting).unwrap();
+  reader.finish_into(&mut admission, &mut noting).unwrap();
+  noting.objects.sort_by_key(|(object, _)| object.offset);
+  noting.objects
+}
+
+/// `object` as a push's intake hands it over named, hashed and parsed, with its entry as the reader consumed it in
+/// order (`receive::Session::settle_deferred`'s handoff): what `Push::admit_precomputed` admits.
+fn precomputed((object, crc): &Intaken) -> PrecomputedPlaced {
+  PrecomputedPlaced {
+    offset: object.offset,
+    kind: object.kind,
+    id: object.id,
+    identity: ContentId::of(&object.content),
+    len: crate::to_u64(object.content.len()),
+    depth: object.chain.map_or(0, |chain| chain.depth),
+    meta: parse_meta(ObjectFormat::Sha1, object.kind, &object.content, ROOM),
+    raw_len: object.stored,
+    crc: *crc,
+    base: object.chain.map(|chain| chain.base),
+  }
+}
+
 /// B2, a push read in place while judged (main's ruling B part 2). Do: for each captured push, hand a push its pack
 /// seven bytes a call, as a client's bytes arrive, and admit each object its reader resolved where its entry begins,
 /// keeping none of the objects' bytes; read every object back through the push. Expect: each object's bytes those of
@@ -267,26 +343,23 @@ fn incoming(object: &unpack::Object) -> Incoming<'_> {
 fn b2_every_object_of_a_push_read_where_it_lies_in_its_pack_is_the_object_read_whole() {
   for (name, request, before) in PUSHES {
     let (pack, held) = captured(request, before);
-    let whole = read_whole(&pack, &held);
+    let intaken = read_intaken(&pack, &held);
     let mut store = ContentStore::new(1 << 26, SMALL_WINDOW).unwrap();
     let used = store.used();
-    let naming = GitNaming {
-      format: ObjectFormat::Sha1,
-    };
     let mut push = Push::new(ObjectFormat::Sha1);
     for piece in pack.chunks(7) {
       push.extend_pack(&mut store, piece).unwrap();
     }
-    for object in &whole.objects {
+    for object in &intaken {
       push
-        .admit_placed::<_, Infallible>(&store, &naming, (incoming(object), object.offset))
-        .unwrap_or_else(|refused| panic!("{name} at {}: {refused:?}", object.offset));
+        .admit_precomputed::<Infallible>(precomputed(object))
+        .unwrap_or_else(|refused| panic!("{name} at {}: {refused:?}", object.0.offset));
     }
     let outside = Located {
       entries: BTreeMap::new(),
       held: &held,
     };
-    for object in &whole.objects {
+    for (object, _) in &intaken {
       let read = push
         .bytes(&store, &outside, &object.id)
         .unwrap_or_else(|| panic!("{name}: {} not held", object.id))
@@ -586,32 +659,30 @@ fn landed_create() -> (Repository, ContentStore, Vec<unpack::Object>) {
 fn landed_create_in(window: usize) -> (Repository, ContentStore, Vec<unpack::Object>, Vec<u8>) {
   let (_, request, before) = PUSHES[0];
   let (pack, held) = captured(request, before);
-  let whole = read_whole(&pack, &held);
+  let intaken = read_intaken(&pack, &held);
   let mut store = ContentStore::new(1 << 26, window).unwrap();
   let mut repository = Repository::new(ObjectFormat::Sha1);
-  let naming = GitNaming {
-    format: ObjectFormat::Sha1,
-  };
   let mut push = Push::new(ObjectFormat::Sha1);
   push.extend_pack(&mut store, &pack).unwrap();
-  for object in &whole.objects {
+  for object in &intaken {
     push
-      .admit_placed::<_, Infallible>(&store, &naming, (incoming(object), object.offset))
+      .admit_precomputed::<Infallible>(precomputed(object))
       .unwrap();
   }
   repository.seal(&store, &mut push).unwrap();
   repository.stage(&mut store, &mut push).unwrap();
-  let commit = whole
-    .objects
+  let commit = intaken
     .iter()
-    .find(|object| object.kind == Kind::Commit)
+    .find(|(object, _)| object.kind == Kind::Commit)
     .unwrap()
+    .0
     .id;
   let moved = repository.admit(&store, &push, 1, Some(commit)).unwrap();
   repository.commit(&mut store, &mut push, &[moved]).unwrap();
   super::derive_all(&repository, &mut store);
   push.abandon(&mut store).unwrap();
-  (repository, store, whole.objects, pack)
+  let objects = intaken.into_iter().map(|(object, _)| object).collect();
+  (repository, store, objects, pack)
 }
 
 /// The objects of `pack`, read whole as `index-pack` reads one, by name with their bytes.
@@ -1734,4 +1805,70 @@ fn a_pushs_read_cache_is_widened_within_its_grant_and_reads_past_it_whole() {
     asked,
     "{name}: the chain's ask"
   );
+}
+
+/// Stock git's captured `create` push sealed and staged into an empty repository, its objects admitted with their
+/// entries as the pack's reader consumed them in order (`Push::admit_precomputed`) where `intake`, else by their offsets
+/// alone (`Push::admit_placed`): the push, its store, and its objects with their entries' CRC32s.
+fn staged_create(intake: bool) -> (Push, ContentStore, Vec<Intaken>) {
+  let (_, request, before) = PUSHES[0];
+  let (pack, held) = captured(request, before);
+  let intaken = read_intaken(&pack, &held);
+  let mut store = ContentStore::new(1 << 26, PIECE2_WINDOW).unwrap();
+  let mut repository = Repository::new(ObjectFormat::Sha1);
+  let naming = GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  let mut push = Push::new(ObjectFormat::Sha1);
+  push.extend_pack(&mut store, &pack).unwrap();
+  for object in &intaken {
+    if intake {
+      push
+        .admit_precomputed::<Infallible>(precomputed(object))
+        .unwrap();
+    } else {
+      let place = (incoming(&object.0), object.0.offset);
+      push
+        .admit_placed::<_, Infallible>(&store, &naming, place)
+        .unwrap();
+    }
+  }
+  repository.seal(&store, &mut push).unwrap();
+  repository.stage(&mut store, &mut push).unwrap();
+  (push, store, intaken)
+}
+
+/// A-950 (the staging read every entry of a push's pack back in random order, its header parsed and its raw bytes
+/// hashed again, `Push::entry_of`; git's `index-pack` takes each CRC32 as the pack streams in). Do: stage stock git's
+/// captured `create` push into an empty repository twice, its objects handed in with their entries as the pack's
+/// reader consumed them in order (`Push::admit_precomputed`, the handoff of both intakes), and admitted by their offsets
+/// alone (`Push::admit_placed`). Expect: the first staging took every entry from its intake, `intake_crc_hits` the
+/// objects admitted, and read none back; the second read every one back and took none from an intake; each entry's raw
+/// length, CRC32 and base the same both ways, its CRC32 `packed::raw_crc` of its bytes in the stored pack.
+#[test]
+fn a950_staging_takes_every_entry_from_the_intake_with_no_read_back() {
+  let (intake, store, objects) = staged_create(true);
+  let admitted = crate::to_u64(objects.len());
+  assert!(admitted > 0);
+  assert_eq!(
+    (intake.intake_crc_hits(), intake.entry_rereads()),
+    (admitted, 0)
+  );
+  let (reread, reread_store, _) = staged_create(false);
+  assert_eq!(
+    (reread.intake_crc_hits(), reread.entry_rereads()),
+    (0, admitted)
+  );
+  let (pack, len) = intake.stored_pack().unwrap();
+  for (object, crc) in &objects {
+    let offset = object.offset;
+    let place = InPack { pack, len, offset };
+    let oracle = crate::store::packed::raw_crc(&store, place, object.stored).unwrap();
+    assert_eq!(*crc, oracle, "at {offset}");
+    let expected = Some((object.stored, oracle, object.chain.map(|chain| chain.base)));
+    let taken = intake.entry_of(&store, &object.id).unwrap();
+    assert_eq!(taken, expected, "intake at {offset}");
+    let read_back = reread.entry_of(&reread_store, &object.id).unwrap();
+    assert_eq!(read_back, expected, "read back at {offset}");
+  }
 }

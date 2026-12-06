@@ -233,9 +233,10 @@ impl Repository {
   }
 
   /// The content the row of the push's object `id` names and its entry there: its own content, held whole; or the push's
-  /// pack its staging put in the store ([`Step::Packing`]) and the entry, its place, raw length, CRC32 and base read
-  /// where it lies there (A-864, `Push::entry_of`). Any let-go window encountered across the entry's header or body is
-  /// noted via [`Repository::wait_for`] before returning `Malformed` so restaging brings it back.
+  /// pack its staging put in the store ([`Step::Packing`]) and the entry, its place, raw length, CRC32 and base (A-864,
+  /// `Push::entry_of`): as the pack's reader consumed it in order, or, for an object admitted by its offset alone, read
+  /// where it lies there. Any let-go window such a read meets across the entry's header or body is noted via
+  /// [`Repository::wait_for`] before returning `Malformed` so restaging brings it back.
   fn stored_for_row(
     &self,
     store: &ContentStore,

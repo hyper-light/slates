@@ -1410,3 +1410,204 @@ fn read_back_turn(
     },
   )
 }
+
+/// What a keeper was handed of an entry: where it begins, the bytes it takes, their CRC32, and the base its chain names.
+type Intaken = (u64, u64, u32, Option<ObjectId>);
+
+/// A keeper that keeps each object as [`super::Held`] does and notes the entry the reader handed in with it.
+#[derive(Default)]
+struct Noting {
+  held: super::Held,
+  seen: Vec<Intaken>,
+}
+
+impl Contents for Noting {
+  fn content(&self, at: usize, id: &ObjectId) -> Option<std::borrow::Cow<'_, [u8]>> {
+    self.held.content(at, id)
+  }
+}
+
+impl Keep for Noting {
+  fn keep(
+    &mut self,
+    at: usize,
+    object: super::ObjectRef<'_>,
+    hold: Hold,
+    admission: &mut Admission,
+  ) -> Result<(), Refusal> {
+    let base = object.chain.map(|chain| chain.base);
+    self
+      .seen
+      .push((object.offset, object.stored, object.crc, base));
+    self.held.keep(at, object, hold, admission)
+  }
+
+  fn release(&mut self, hold: Hold, admission: &mut Admission) {
+    self.held.release(hold, admission);
+  }
+}
+
+impl Outside for Noting {
+  fn object(&self, _id: &ObjectId) -> Option<(Kind, &[u8])> {
+    None
+  }
+}
+
+/// `bytes` read `chunk` bytes a call into a keeper ([`Reader::read_into`], a push's direct intake), its waiting deltas
+/// resolved at its end: each entry as the keeper was handed it, in pack order.
+fn intaken_direct(bytes: &[u8], format: ObjectFormat, chunk: usize) -> Vec<Intaken> {
+  let mut admission = unbounded();
+  let mut reader = Reader::new(format, &NoIndex);
+  let mut noting = Noting::default();
+  for piece in bytes.chunks(chunk) {
+    let took = reader
+      .read_into(piece, &mut admission, &mut noting)
+      .unwrap();
+    assert_eq!(took, piece.len());
+  }
+  reader.finish_into(&mut admission, &mut noting).unwrap();
+  noting.seen.sort_unstable();
+  noting.seen
+}
+
+/// Every object of `batch` named and settled in pack order, as a push's shards hand them back
+/// (`crate::receive::Session::settle_deferred`), and kept with the chain its settle names.
+fn settle_batch(
+  reader: &mut Reader<'_, NoIndex>,
+  batch: &mut super::DeferredBatch,
+  admission: &mut Admission,
+  noting: &mut Noting,
+) {
+  for object in batch.take() {
+    let id = name_of(reader.format(), object.kind, &object.content).unwrap();
+    let chain = reader.settle_named(object.at, id).unwrap();
+    let kept = super::ObjectRef {
+      offset: object.offset,
+      stored: object.stored,
+      crc: object.crc,
+      kind: object.kind,
+      id,
+      content: &object.content,
+      chain,
+    };
+    noting
+      .keep(object.at, kept, object.hold, admission)
+      .unwrap();
+  }
+}
+
+/// `bytes` read `chunk` bytes a call with each object's naming deferred ([`Reader::read_deferred`], a push's deferred
+/// intake), each batch settled as it fills, then its waiting deltas resolved a turn at a time
+/// ([`Reader::resolve_turn_deferred`]): each entry as it was settled, in pack order.
+fn intaken_deferred(bytes: &[u8], format: ObjectFormat, chunk: usize) -> Vec<Intaken> {
+  let mut admission = unbounded();
+  let mut reader = Reader::new(format, &NoIndex);
+  let mut noting = Noting::default();
+  let mut batch = super::DeferredBatch::default();
+  for piece in bytes.chunks(chunk) {
+    let took = reader
+      .read_deferred(piece, &mut admission, &mut noting, &mut batch)
+      .unwrap();
+    assert_eq!(took, piece.len());
+    settle_batch(&mut reader, &mut batch, &mut admission, &mut noting);
+  }
+  let mut clock = Ticking(0);
+  for _ in 0..bytes.len() {
+    let quantum = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
+    let step = reader
+      .resolve_turn_deferred(&mut admission, &mut noting, &mut batch, (u64::MAX, quantum))
+      .unwrap();
+    settle_batch(&mut reader, &mut batch, &mut admission, &mut noting);
+    if step == super::DeferredResolve::Done {
+      noting.seen.sort_unstable();
+      return noting.seen;
+    }
+  }
+  panic!("the deferred resolution never ended");
+}
+
+/// A-950 (the push's staging read every entry back in random order to hash it, `Push::entry_of`; git's `index-pack`
+/// takes each entry's CRC32 as it streams in, `input_crc32`). Do: write a pack of a blob and a commit stored whole, an
+/// offset delta on the blob, a reference delta whose base comes last, an offset delta on that reference delta (waiting
+/// on a delta not yet resolved), and the late base; read it into a keeper (a push's direct intake) and with its naming
+/// deferred (its deferred intake), a byte a call, seven a call and whole, in both formats. Expect: every entry handed in
+/// once, with the bytes to the next entry (the last's to the trailer), the CRC32 of exactly those bytes of the pack, and
+/// its delta's base by name: the offset delta on the unresolved reference delta names that delta's object.
+#[test]
+fn a950_each_entrys_raw_length_crc32_and_base_are_taken_in_order_as_the_pack_streams_in() {
+  for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+    let blob: &[u8] = b"hello world\n";
+    let edited: &[u8] = b"hello there world\n";
+    let late: &[u8] = b"a base that comes last\n";
+    let first: &[u8] = b"a base that comes last, edited\n";
+    let second: &[u8] = b"a base that comes last, edited twice\n";
+    let commit: &[u8] = b"a commit's content, as the reader sees it\n";
+    let mut builder = Builder::new(format);
+    let mut starts = vec![builder.put(Representation::Whole(Kind::Blob), blob)];
+    starts.push(builder.put(Representation::Whole(Kind::Commit), commit));
+    let ofs = Representation::OfsDelta { base: starts[0] };
+    starts.push(builder.put(ofs, &delta_between(blob, edited)));
+    let by_id = Representation::RefDelta {
+      base: blob_id(format, late),
+    };
+    starts.push(builder.put(by_id, &delta_between(late, first)));
+    let on_waiting = Representation::OfsDelta { base: starts[3] };
+    starts.push(builder.put(on_waiting, &delta_between(first, second)));
+    starts.push(builder.put(Representation::Whole(Kind::Blob), late));
+    let bytes = builder.finish();
+    let bases = [
+      None,
+      None,
+      Some(blob_id(format, blob)),
+      Some(blob_id(format, late)),
+      Some(blob_id(format, first)),
+      None,
+    ];
+    let trailer = wide(bytes.len() - format.raw_len());
+    let ends = starts.iter().skip(1).copied().chain([trailer]);
+    let expected: Vec<Intaken> = starts
+      .iter()
+      .zip(ends)
+      .zip(bases)
+      .map(|((&start, end), base)| {
+        let raw = &bytes[narrow(start)..narrow(end)];
+        (start, end - start, crc32fast::hash(raw), base)
+      })
+      .collect();
+    for chunk in [1, 7, bytes.len()] {
+      let direct = intaken_direct(&bytes, format, chunk);
+      assert_eq!(direct, expected, "{format:?} direct, {chunk} a call");
+      let deferred = intaken_deferred(&bytes, format, chunk);
+      assert_eq!(deferred, expected, "{format:?} deferred, {chunk} a call");
+    }
+  }
+}
+
+/// A-950 against stock git (the CRC32 `git index-pack` keeps in its `.idx` v2 for each entry, captured with each
+/// fixture pack). Do: read each captured pack (offset deltas, reference deltas, SHA-256) into a keeper and with its
+/// naming deferred, eleven bytes a call. Expect: each entry's CRC32, handed in with its object, the one git's index
+/// keeps at that entry's offset; every entry of git's index handed in once.
+#[test]
+fn a950_each_entrys_crc32_is_the_one_stock_gits_index_keeps() {
+  for pack in every_pack() {
+    let index = Idx::decode(pack.idx, pack.format).unwrap();
+    let mut git: Vec<(u64, u32)> = index
+      .entries()
+      .map(|entry| (entry.offset, entry.crc32))
+      .collect();
+    git.sort_unstable();
+    for (path, intaken) in [
+      ("direct", intaken_direct(pack.bytes, pack.format, 11)),
+      ("deferred", intaken_deferred(pack.bytes, pack.format, 11)),
+    ] {
+      let ours: Vec<(u64, u32)> = intaken
+        .iter()
+        .map(|&(offset, _, crc, _)| (offset, crc))
+        .collect();
+      assert_eq!(ours, git, "{} {path}", pack.name);
+    }
+  }
+}

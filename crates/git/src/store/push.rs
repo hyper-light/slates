@@ -179,6 +179,15 @@ pub struct PrecomputedPlaced {
   pub depth: u64,
   /// Pre-parsed commit/tag metadata from [`parse_meta`].
   pub meta: Option<ParsedMeta>,
+  /// The bytes its entry takes in the pack, its header and its compressed data, as the pack's reader consumed them in
+  /// order (`crate::unpack::Unverified::stored`).
+  pub raw_len: u64,
+  /// The CRC32 of those bytes, taken by the reader as they streamed in (`crate::unpack::Unverified::crc`): what its row
+  /// keeps (A-864), never read back from the pack.
+  pub crc: u32,
+  /// For a delta, the object it was applied to (an offset delta's base entry's name, a reference delta's base), as
+  /// the reader resolved it; `None` for an object stored whole.
+  pub base: Option<ObjectId>,
 }
 
 /// What a push holds of a commit beyond its bytes: its tree, parents and date, read as it arrived, and its generation
@@ -242,6 +251,18 @@ struct Placed {
   len: u64,
   /// Its content identity.
   identity: ContentId,
+  /// Its entry as the pack's reader consumed it in order ([`Push::admit_precomputed`]); `None` for one admitted by its
+  /// offset alone ([`Push::admit_placed`]), whose entry [`Push::entry_of`] reads back from the pack.
+  intake: Option<Intake>,
+}
+
+/// What a row keeps of an entry of the push's pack (A-864, `rows::PackedRow`), as the pack's reader consumed it in
+/// order: the bytes it takes, their CRC32, and for a delta, the object it was applied to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Intake {
+  raw_len: u64,
+  crc: u32,
+  base: Option<ObjectId>,
 }
 
 /// A landed push's maps by object, given up by its landing ([`Push::release_holds`]) and freed after the landing's
@@ -359,6 +380,11 @@ pub struct Push {
   reading: RefCell<Scratch>,
   /// What its landing gave up, to be freed after the landing's step ([`Shedding`]); empty until it lands.
   shedding: Shedding,
+  /// The entries [`Push::entry_of`] answered from what the pack's reader consumed in order, never read back: the
+  /// non-vacuity counter of the reader's in-order CRC32 (A-864). In a cell because an answer is a look, not a change.
+  intake_crc_hits: core::cell::Cell<u64>,
+  /// The entries [`Push::entry_of`] read back from the pack and hashed again: an object admitted by its offset alone.
+  entry_rereads: core::cell::Cell<u64>,
 }
 
 impl Push {
@@ -384,7 +410,21 @@ impl Push {
       largest: 0,
       reading: RefCell::new(Scratch::default()),
       shedding: Shedding::default(),
+      intake_crc_hits: core::cell::Cell::new(0),
+      entry_rereads: core::cell::Cell::new(0),
     }
+  }
+
+  /// The entries of its pack whose raw length, CRC32 and base its staging took from what the pack's reader consumed in
+  /// order ([`Push::admit_precomputed`]), with no read of the pack.
+  pub fn intake_crc_hits(&self) -> u64 {
+    self.intake_crc_hits.get()
+  }
+
+  /// The entries of its pack its staging read back from the pack and hashed again: objects admitted by their offset
+  /// alone ([`Push::admit_placed`]).
+  pub fn entry_rereads(&self) -> u64 {
+    self.entry_rereads.get()
   }
 
   /// The repository's format.
@@ -452,7 +492,9 @@ impl Push {
   }
 
   /// Admits an object whose Git `id`, plain BLAKE3 `identity`, and commit/tag `meta` were already
-  /// computed on a worker shard, skipping all hashing and parsing on the owner shard.
+  /// computed on a worker shard, skipping all hashing and parsing on the owner shard; its entry's raw
+  /// length, CRC32 and base kept as the pack's reader consumed them in order, so its staging reads
+  /// none of its entry back ([`Push::entry_of`]).
   pub fn admit_precomputed<R>(
     &mut self,
     object: PrecomputedPlaced,
@@ -510,6 +552,11 @@ impl Push {
         offset: object.offset,
         len: object.len,
         identity: object.identity,
+        intake: Some(Intake {
+          raw_len: object.raw_len,
+          crc: object.crc,
+          base: object.base,
+        }),
       },
     );
     self.sealed = false;
@@ -561,6 +608,7 @@ impl Push {
         offset,
         len,
         identity,
+        intake: None,
       },
     );
     self.sealed = false;
@@ -1040,12 +1088,46 @@ impl Push {
     }
   }
 
-  /// What a row keeps of placed object `id`'s entry in the push's pack (A-864, `rows::PackedRow`): its raw length, to the
-  /// next entry or the pack's trailer; the CRC32 of those raw bytes; and for a delta, the object it is a delta against
-  /// (an offset delta's by the entry it names, a reference delta's by its name). Returns `Err(waited)` when any window
-  /// spanning `[offset, end)` (header or body) is let go in the content store, and `Ok(None)` for an unplaced object or
-  /// genuinely missing/malformed pack bytes.
+  /// What a row keeps of placed object `id`'s entry in the push's pack (A-864, `rows::PackedRow`): its raw length; the
+  /// CRC32 of those raw bytes; and for a delta, the object it is a delta against. An object the pack's reader handed in
+  /// ([`Push::admit_precomputed`]) is answered from what the reader consumed in order, with no read of the pack; one
+  /// admitted by its offset alone ([`Push::admit_placed`]) from its entry read back ([`Push::entry_read`]). Returns
+  /// `Err(waited)` when a read back meets a let-go window, and `Ok(None)` for an unplaced object or missing or malformed
+  /// pack bytes.
   pub(crate) fn entry_of(
+    &self,
+    store: &ContentStore,
+    id: &ObjectId,
+  ) -> Result<Option<(u64, u32, Option<ObjectId>)>, packed::Waited> {
+    let Some(placed) = self.placed.get(id) else {
+      return Ok(None);
+    };
+    let entry = match placed.intake {
+      Some(intake) => {
+        self
+          .intake_crc_hits
+          .set(self.intake_crc_hits.get().saturating_add(1));
+        Some((intake.raw_len, intake.crc, intake.base))
+      }
+      None => {
+        self
+          .entry_rereads
+          .set(self.entry_rereads.get().saturating_add(1));
+        self.entry_read(store, id)?
+      }
+    };
+    #[cfg(test)]
+    let entry = entry.map(|(raw_len, crc, base)| {
+      let missed = u32::from(MISKEEP_NEXT_CRC.with(|next| next.replace(false)));
+      (raw_len, crc ^ missed, base)
+    });
+    Ok(entry)
+  }
+
+  /// [`Push::entry_of`] of an object admitted by its offset alone: its raw length, to the next entry or the pack's
+  /// trailer; the CRC32 of those raw bytes; and for a delta, the object it is a delta against (an offset delta's by the
+  /// entry it names, a reference delta's by its name), each read back from the pack.
+  fn entry_read(
     &self,
     store: &ContentStore,
     id: &ObjectId,
@@ -1068,8 +1150,6 @@ impl Push {
       Ok(crc) => crc,
       Err(refused) => return refused.waited().map_or(Ok(None), Err),
     };
-    #[cfg(test)]
-    let crc = crc ^ u32::from(MISKEEP_NEXT_CRC.with(|next| next.replace(false)));
     Ok(Some((raw_len, crc, base)))
   }
 
