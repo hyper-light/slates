@@ -171,6 +171,12 @@ pub struct Counters {
   pub waiting_found: u64,
   /// Of the asks, those that harvested I/O ([`ShardContext::harvest_period_ns`]): at most one a harvest period.
   pub paced_harvests: u64,
+  /// Non-blocking driver harvests (`driver.wait(Some(0))`) executed across paced asks, busy steps,
+  /// idle slices, and idle spins (a non-vacuity count of the zero-interest harvest guard).
+  pub io_harvests: u64,
+  /// Non-blocking harvest checks skipped because the shard held neither descriptor readiness
+  /// interests nor pending driver work (`ShardContext::needs_harvest`).
+  pub harvests_skipped: u64,
   /// Pollers woken because their ring had something (client command rings).
   pub poller_wakes: u64,
   /// Idle spins that ran out and parked.
@@ -403,6 +409,9 @@ pub struct ShardContext {
   /// Timestamp (shard clock, ns) when the driver was last harvested or waited in, shared by the
   /// busy loop and [`ShardContext::others_waiting`] so neither exceeds [`busy_harvest_due`].
   last_harvest_ns: Cell<u64>,
+  /// Non-blocking harvest checks skipped because no interest or pending driver work existed
+  /// ([`Counters::harvests_skipped`]).
+  harvests_skipped: Cell<u64>,
   fixed_spin_ns: u64,
   /// Whether the shard's thread holds Linux's round-robin real-time class (`slates_machine::round_robin`, 84a's Linux
   /// half): then it never spins idle. It parks at once when it has no work, its idle window none and its closed-loop
@@ -620,6 +629,7 @@ impl ShardContext {
       harvested_at_ns: Cell::new(0),
       batch_left: Cell::new(0),
       last_harvest_ns: Cell::new(0),
+      harvests_skipped: Cell::new(0),
       fixed_spin_ns: config.spin_ns,
       parks_at_once: slates_machine::round_robin::holds() == Some(true),
       real_time: driver.kind() != DriverKind::Simulation,
@@ -796,8 +806,31 @@ impl ShardContext {
     waiting
   }
 
-  /// Checks pending driver/poller/timer work and, once [`Self::harvest_period_ns`] has passed since
-  /// the last harvest, runs one non-blocking harvest; returns `(waiting, harvested)`.
+  /// Whether a non-blocking driver harvest can find a completion or pending nop: true when at least
+  /// one task holds a registered descriptor readiness interest ([`Self::interests`]) or the driver
+  /// reports pending work ([`Driver::has_pending`]). When false, `driver.wait(Some(0))` can wake no
+  /// task, inbound rings and pollers are still checked lock-free, and any concurrent kick stays
+  /// armed on the driver until [`Self::park`] wakes immediately (A-798).
+  fn needs_harvest(&self) -> bool {
+    let has_interests = !self
+      .interests
+      .try_borrow()
+      .is_ok_and(|interests| interests.is_empty());
+    let needed = has_interests
+      || self
+        .with_inner(|inner| inner.driver.has_pending())
+        .unwrap_or(false);
+    if !needed {
+      self
+        .harvests_skipped
+        .set(self.harvests_skipped.get().saturating_add(1));
+    }
+    needed
+  }
+
+  /// Checks pending driver/poller/timer work and, when [`Self::needs_harvest`] holds and
+  /// [`Self::harvest_period_ns`] has passed since the last harvest returned, runs one non-blocking
+  /// harvest; returns `(waiting, harvested)`.
   fn check_inner_and_harvest(&self) -> (bool, bool) {
     let now = self.now_ns();
     let inner = self
@@ -814,7 +847,8 @@ impl ShardContext {
     if inner {
       return (true, false);
     }
-    let harvesting = now.saturating_sub(self.harvested_at_ns.get()) >= self.harvest_period_ns();
+    let harvesting = self.needs_harvest()
+      && now.saturating_sub(self.harvested_at_ns.get()) >= self.harvest_period_ns();
     let woke = harvesting && self.harvest_paced(now);
     if !woke {
       // No one waits: the step may go on another quantum from here, or as long as this ask took if longer (the step
@@ -830,7 +864,7 @@ impl ShardContext {
   /// loop's [`Self::last_harvest_ns`], and returns whether a task was actually woken.
   fn harvest_paced(&self, now: u64) -> bool {
     let (any, woke) = self.harvest_io();
-    let after = self.now_ns();
+    let after = self.harvested_at_ns.get();
     let elapsed = after.saturating_sub(now);
     if !any {
       self.learn_turn(elapsed);
@@ -845,29 +879,43 @@ impl ShardContext {
     woke
   }
 
-  /// Derived: how long a paced step's asks leave I/O unharvested (A-783, main 01a20182's ruling of 2026-11-25): `P =
-  /// max(c, o)`, `c` a harvest's measured cost ([`Self::harvest_cost`]) and `o` the shard's measured scheduler overrun
-  /// ([`Self::scheduler_overrun_ns`]): no waiter on this shard is woken more precisely than the scheduler lets it run, so
-  /// harvesting sooner than that buys an arrival nothing, and a harvest takes at most `c / o` of a paced step. On a quiet
-  /// host (`o` under `c`) every ask a harvest's cost after the last harvests, as before; with nothing measured, every
-  /// ask. A socket's arrival mid-step is seen up to `P` later, never past the step's end, where the run loop harvests;
-  /// an inbound ring's word, a due timer, a ready task or a ready poller are seen at the next ask. Measured: on
-  /// git/git's clone the harvest was 39 % of the encoding behind a push (main's sample: 375 of 951 samples in `kevent`
-  /// under `others_waiting`). The pace's own target error was the first rule (`P = c / s`), and it fell at both ends:
-  /// `s` clamps to the whole wherever the overrun passes a quantum, every ask harvesting under load, and to a part in a
-  /// million on a quiet host, seconds between harvests (`a_connection_arriving_on_a_busy_shard_is_seen_waiting` unseen).
+  /// Derived: how long a paced step's asks leave I/O unharvested (A-783): minimizing the combined
+  /// relative polling CPU tax `c / P` and ceiling-latency fraction `P / L` gives
+  /// `d/dP(c / P + P / L) = 0 => P* = isqrt(c * L)`, floored by `max(o, c)` and clamped at `L`,
+  /// where:
+  /// - `c` is a paced harvest's measured cost ([`Self::harvest_cost`]),
+  /// - `o` is the shard's measured scheduler overrun ([`Self::scheduler_overrun_ns`]), and
+  /// - `L` is the shard's derived step ceiling ([`Self::step_ceiling_ns`], the watchdog look
+  ///   `HEARTBEAT_NS` in the daemon, else one quantum).
+  ///
+  /// At `P* = isqrt(c * L)`, CPU polling share `c / P*` equals ceiling-latency share `P* / L`
+  /// (`sqrt(c / L)`) with zero magic constants: on a quiet host (`o == 0`, `L = 100 ms`), `c ~ 2 µs`
+  /// derives `P* ~ 447 µs` (`0.45 %` CPU tax, `< 0.5 ms` worst-case TCP arrival detection) and
+  /// `c ~ 13 µs` derives `P* ~ 1.14 ms` (`1.14 %` CPU tax). Before the first harvest (`c == 0`),
+  /// `P = o` (0 on a quiet host, harvesting on the first ask to measure `c`). Under load (`o > P*`),
+  /// scheduler overrun governs. Inbound rings, ready pollers, due timers, and ready/same-batch tasks
+  /// are checked lock-free before this period is consulted, leaving R9 ring latency untouched.
   pub fn harvest_period_ns(&self) -> u64 {
-    self
-      .harvest_cost
-      .get()
-      .estimate_ns()
-      .max(self.scheduler_overrun_ns())
+    let cost = self.harvest_cost.get().estimate_ns();
+    let overrun = self.scheduler_overrun_ns();
+    let ceiling = self.step_ceiling_ns();
+    let product = u128::from(cost).saturating_mul(u128::from(ceiling));
+    let optimal = u64::try_from(product.isqrt())
+      .unwrap_or(ceiling)
+      .min(ceiling);
+    overrun.max(cost).max(optimal)
   }
 
   /// Holds the measured scheduler overrun at `ns` (a test's stand-in for a loaded host's, [`Self::harvest_period_ns`]).
   #[cfg(test)]
   pub(crate) fn hold_scheduler_overrun_ns(&self, ns: u64) {
     self.scheduler_overrun_ns.set(ns);
+  }
+
+  /// Current measured cost estimate `c` of a paced harvest, nanoseconds (for [`Self::harvest_period_ns`] tests).
+  #[cfg(test)]
+  pub(crate) fn harvest_cost_estimate_ns(&self) -> u64 {
+    self.harvest_cost.get().estimate_ns()
   }
 
   /// Whether any inbound ring holds a word (a check without a syscall).
@@ -920,6 +968,7 @@ impl ShardContext {
     let held_turn = self.held_turn.get();
     c.held_turn_ns = held_turn.and_then(|turns| turns.met_ns()).unwrap_or(0);
     c.held_turns = held_turn.map_or(0, |turns| turns.turns());
+    c.harvests_skipped = self.harvests_skipped.get();
     c
   }
 
@@ -1518,13 +1567,9 @@ impl ShardContext {
       if outcome.did_work {
         // No more often than a harvest costs, measured from the last one's end ([`crate::busy_harvest`]): on macOS an
         // empty harvest sleeps about 13 µs, and stamped before it, every busy step after the first slept.
-        let now = self.now_ns();
-        let quantum = self.quantum_ns();
-        let needs_harvest = !self.interests.borrow().is_empty()
-          || self
-            .with_inner(|inner| inner.driver.has_pending())
-            .unwrap_or(false);
-        if needs_harvest {
+        if self.needs_harvest() {
+          let now = self.now_ns();
+          let quantum = self.quantum_ns();
           let _ = self.try_busy_harvest(now, quantum);
         }
         continue;
@@ -1537,19 +1582,27 @@ impl ShardContext {
       // whatever it answered, left that task to run, not to wait out a park: the daemon's idle work borrows its state,
       // whose hooks may wake a task, and until 2026-11-23 the shard parked with it ready (A-881, `parked_with_ready`).
       if self.idle_slice() || !self.local.is_empty() {
-        // The driver is harvested between idle slices, as the idle spin harvests it each turn: a step queues only what
-        // is already woken, and only a park, the spin or a busy stretch's quantum ask the driver, so without this a
-        // socket's readiness waited for the idle work to run out (the daemon's memory sweep on idle time held live
-        // writes 50-120 ms, g228; `tests/idle_work_io.rs`).
-        let _ = self.harvest_io();
-        self.last_harvest_ns.set(self.now_ns());
+        // The driver is harvested between idle slices when interests or pending driver work exist:
+        // a socket's readiness must not wait for idle work to run out (g228; `tests/idle_work_io.rs`),
+        // while compute-only shards with no interests skip the syscall.
+        self.harvest_idle_slice();
         continue;
       }
       self.park(outcome.next_deadline_ns);
-      self.last_harvest_ns.set(self.now_ns());
+      let after_park = self.now_ns();
+      self.last_harvest_ns.set(after_park);
+      self.harvested_at_ns.set(after_park);
     }
     drop(entered);
     self.exited.set(true);
+  }
+
+  /// Harvests ready I/O between idle slices when [`Self::needs_harvest`] holds.
+  fn harvest_idle_slice(&self) {
+    if self.needs_harvest() {
+      let _ = self.harvest_io();
+      self.last_harvest_ns.set(self.harvested_at_ns.get());
+    }
   }
 
   /// Runs a non-blocking busy harvest if [`busy_harvest_due`] says its interval has passed,
@@ -1559,7 +1612,7 @@ impl ShardContext {
     let last_wait_ns = self.last_harvest_ns.get();
     if busy_harvest_due(last_wait_ns, now, quantum, self.harvest_cost_ns()) {
       let (any, woke) = self.harvest_io();
-      let after = self.now_ns();
+      let after = self.harvested_at_ns.get();
       if !any {
         self.learn_turn(after.saturating_sub(now));
       }
@@ -1580,13 +1633,15 @@ impl ShardContext {
   /// would otherwise wait out the window. Returns `(any_completion, woke_task)`: `any_completion` tells
   /// `learn_turn` whether the driver wait was empty, while `woke_task` tells `others_waiting()` and
   /// `spin_for_work` whether a task was actually queued (avoiding bogus yields on unwatched writable sockets).
+  /// Stamps [`Self::harvested_at_ns`] **after** `driver.wait(Some(0))` returns so the wait's own duration is
+  /// never charged against the next [`Self::harvest_period_ns`].
   /// Unlike `park` it does not set the parked flag: the shard is not waiting, so a concurrent kick must not
   /// believe it is. A driver error other than loss is left for the next real wait to surface; loss is
   /// likewise deferred (this is a best-effort poll, not the loop's liveness point).
   fn harvest_io(&self) -> (bool, bool) {
-    self.harvested_at_ns.set(self.now_ns());
-    self
+    let outcome = self
       .with_inner(|inner| {
+        inner.counters.io_harvests = inner.counters.io_harvests.saturating_add(1);
         let mut completions = std::mem::take(&mut inner.completions);
         let result = inner.driver.wait(Some(0), &mut completions);
         let any = !completions.is_empty();
@@ -1601,7 +1656,9 @@ impl ShardContext {
         }
         (any, woke)
       })
-      .unwrap_or((false, false))
+      .unwrap_or((false, false));
+    self.harvested_at_ns.set(self.now_ns());
+    outcome
   }
 
   /// Spins out the rest of the idle window the last client activity opened
@@ -1635,28 +1692,27 @@ impl ShardContext {
     found
   }
 
+  /// Checks one idle-spin turn for work in A-798 order: driver harvest first (only when
+  /// [`Self::needs_harvest`] holds; when it is false no `driver.wait(Some(0))` runs so any
+  /// concurrent kick stays armed until [`Self::park`]), then inbound rings, pending driver nops,
+  /// and ready pollers.
+  fn spin_has_work(&self) -> bool {
+    let woke = self.needs_harvest() && self.harvest_io().1;
+    woke
+      || self.has_inbound()
+      || self
+        .with_inner(|inner| inner.driver.has_pending() || self.wake_ready_pollers(inner))
+        .unwrap_or(false)
+  }
+
   /// The spin itself: true when work arrived or `deadline_ns` fell due before `spin_end`. Each turn
-  /// asks the rings, the pollers and the driver: a socket's readiness is work as much as a ring's
-  /// message, and no driver can tell it without a (non-blocking) poll — without one a request arriving
-  /// on a socket waited until the window ended and the shard parked (`tests/tcp.rs`).
+  /// asks the driver (only when interests or pending driver work exist), the rings, and the pollers:
+  /// a socket's readiness is work as much as a ring's message, and no driver can tell it without a
+  /// non-blocking poll (`tests/tcp.rs`).
   fn spin_for_work(&self, spin_end: u64, deadline_ns: Option<u64>) -> bool {
     let mut turn_began = self.now_ns();
     loop {
-      // A poller's question may consume its signal (the daemon's doorbell flag is swapped to false
-      // when asked), so the spin wakes the pollers it finds ready rather than only reporting them:
-      // asked here and dropped, a ring would be lost until the next one (`tests/pollers.rs`).
-      // The driver first, then the rings and the pollers (A-798's lost wake): a harvest takes the kicks pending with
-      // the completions and reports only the completions, and a kick is sent after its message is published, so a
-      // message whose kick this harvest took is visible to the looks after it. Looked at before the harvest, a message
-      // published between the look and the harvest lost its kick to the harvest, and a spin ending on that turn parked
-      // with the message unseen and no kick left to wake it.
-      let (_, woke) = self.harvest_io();
-      if woke
-        || self.has_inbound()
-        || self
-          .with_inner(|inner| inner.driver.has_pending() || self.wake_ready_pollers(inner))
-          .unwrap_or(false)
-      {
+      if self.spin_has_work() {
         self.with_inner(|inner| {
           inner.counters.spin_hits = inner.counters.spin_hits.saturating_add(1)
         });
