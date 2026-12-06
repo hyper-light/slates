@@ -1489,7 +1489,7 @@ impl Repository {
     id: &ObjectId,
   ) -> Result<Vec<ObjectId>, StoreRefused> {
     if let Some(arrived) = push.commits().get(id) {
-      return Ok(arrived.parents.clone());
+      return Ok(push.commit_parents(arrived).to_vec());
     }
     let (row, _) = self
       .indexed(store, id)
@@ -1777,13 +1777,14 @@ impl Repository {
       let Some(arrived) = push.commits().get(&id).filter(|_| !done.contains_key(&id)) else {
         continue;
       };
+      let parents = push.commit_parents(arrived);
       if parents_done {
-        let greatest = self.parents_generation(store, &arrived.parents, done)?;
+        let greatest = self.parents_generation(store, parents, done)?;
         done.insert(id, greatest.saturating_add(1));
         continue;
       }
       stack.push((id, true));
-      for parent in &arrived.parents {
+      for parent in parents {
         if push.commits().contains_key(parent) && !done.contains_key(parent) {
           stack.push((*parent, false));
         }
@@ -2634,8 +2635,8 @@ impl Repository {
       .commits()
       .get(id)
       .ok_or(StoreRefused::Unreadable { id: *id })?;
-    let parents = arrived
-      .parents
+    let parents = push
+      .commit_parents(arrived)
       .iter()
       .map(|parent| self.position_of(store, positions, parent))
       .collect::<Result<Vec<u64>, StoreRefused>>()?;

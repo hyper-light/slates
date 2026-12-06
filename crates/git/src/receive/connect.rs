@@ -38,7 +38,7 @@
 
 use super::{Pushed, Refusal, Repository, Request, reserve};
 use crate::away::WaitOnce;
-use crate::object_name::{Kind, ObjectFormat, ObjectId};
+use crate::object_name::{Kind, MAX_RAW_LEN, ObjectFormat, ObjectId, SHA1_RAW_LEN};
 use crate::objects::{self, ObjectRefused, commit::Commit, tag::Tag};
 use crate::store::hook_view::Quantum;
 use crate::store::learn::Clock;
@@ -60,6 +60,10 @@ const TREE_EDGE_ROOM_DIVISOR: u64 = 4;
 
 /// Derived: linear-probing max load divisor (`1 / 2` => <= 50% load factor).
 const TARGET_LOAD_DIVISOR: usize = 2;
+
+/// Derived: geometric growth slack divisor (`1 / 4` => 1.25x growth instead of 2x power-of-two
+/// doubling) bounding unused target-vector capacity slack to at most 20%.
+const TARGET_GROW_SLACK_DIVISOR: usize = 4;
 
 /// Derived: binary halving for adaptive clock pacing inside [`Walk::turn`], converging in O(log N)
 /// clock samples without overshooting the turn quantum.
@@ -85,23 +89,193 @@ pub(crate) struct TreeTarget {
   pub(crate) id: ObjectId,
 }
 
+/// Compact SHA-1 tree target (`1 + 20 = 21` bytes vs `34` bytes for `(Kind, ObjectId)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sha1Target {
+  kind: Kind,
+  bytes: [u8; SHA1_RAW_LEN],
+}
+
+/// Compact SHA-256 tree target (`1 + 32 = 33` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sha256Target {
+  kind: Kind,
+  bytes: [u8; MAX_RAW_LEN],
+}
+
+/// Format-exact compact storage for unique tree targets so SHA-1 pushes pay 21 bytes per unique
+/// target rather than 34 bytes (`(Kind, ObjectId)` with 12 zero bytes + redundant format tag).
+#[derive(Debug, Default)]
+enum TargetStore {
+  #[default]
+  Empty,
+  Sha1(Vec<Sha1Target>),
+  Sha256(Vec<Sha256Target>),
+}
+
+impl TargetStore {
+  /// Empty target store typed for `format`.
+  fn for_format(format: ObjectFormat) -> Self {
+    match format {
+      ObjectFormat::Sha1 => Self::Sha1(Vec::new()),
+      ObjectFormat::Sha256 => Self::Sha256(Vec::new()),
+    }
+  }
+
+  /// Number of stored targets.
+  fn len(&self) -> usize {
+    match self {
+      Self::Empty => 0,
+      Self::Sha1(items) => items.len(),
+      Self::Sha256(items) => items.len(),
+    }
+  }
+
+  /// Allocated slot capacity of the underlying vector.
+  fn capacity(&self) -> usize {
+    match self {
+      Self::Empty => 0,
+      Self::Sha1(items) => items.capacity(),
+      Self::Sha256(items) => items.capacity(),
+    }
+  }
+
+  /// Size of one element for `format`.
+  fn item_size(format: ObjectFormat) -> usize {
+    match format {
+      ObjectFormat::Sha1 => core::mem::size_of::<Sha1Target>(),
+      ObjectFormat::Sha256 => core::mem::size_of::<Sha256Target>(),
+    }
+  }
+
+  /// Allocated byte capacity currently held by the underlying vector.
+  #[cfg(test)]
+  fn byte_capacity(&self) -> u64 {
+    match self {
+      Self::Empty => 0,
+      Self::Sha1(items) => crate::to_u64(items.capacity())
+        .saturating_mul(crate::to_u64(core::mem::size_of::<Sha1Target>())),
+      Self::Sha256(items) => crate::to_u64(items.capacity())
+        .saturating_mul(crate::to_u64(core::mem::size_of::<Sha256Target>())),
+    }
+  }
+
+  /// Ensures storage is initialized for `format` and has capacity for at least `want_cap` items.
+  fn reserve_to(&mut self, format: ObjectFormat, want_cap: usize) -> bool {
+    if matches!(self, Self::Empty) {
+      *self = Self::for_format(format);
+    }
+    match (self, format) {
+      (Self::Sha1(items), ObjectFormat::Sha1) => {
+        let extra = want_cap.saturating_sub(items.len());
+        items.try_reserve_exact(extra).is_ok()
+      }
+      (Self::Sha256(items), ObjectFormat::Sha256) => {
+        let extra = want_cap.saturating_sub(items.len());
+        items.try_reserve_exact(extra).is_ok()
+      }
+      _ => false,
+    }
+  }
+
+  /// Appends `target` into the matching format vector.
+  fn push(&mut self, target: TreeTarget) -> bool {
+    match (self, target.id.format()) {
+      (Self::Sha1(items), ObjectFormat::Sha1) => {
+        let Ok(bytes) = <[u8; SHA1_RAW_LEN]>::try_from(target.id.as_bytes()) else {
+          return false;
+        };
+        items.push(Sha1Target {
+          kind: target.kind,
+          bytes,
+        });
+        true
+      }
+      (Self::Sha256(items), ObjectFormat::Sha256) => {
+        let Ok(bytes) = <[u8; MAX_RAW_LEN]>::try_from(target.id.as_bytes()) else {
+          return false;
+        };
+        items.push(Sha256Target {
+          kind: target.kind,
+          bytes,
+        });
+        true
+      }
+      _ => false,
+    }
+  }
+
+  /// Returns whether slot `idx` equals `target` without reconstructing an `ObjectId`.
+  fn equals_at(&self, idx: usize, target: TreeTarget) -> bool {
+    match (self, target.id.format()) {
+      (Self::Sha1(items), ObjectFormat::Sha1) => items.get(idx).is_some_and(|item| {
+        item.kind == target.kind && item.bytes.as_slice() == target.id.as_bytes()
+      }),
+      (Self::Sha256(items), ObjectFormat::Sha256) => items.get(idx).is_some_and(|item| {
+        item.kind == target.kind && item.bytes.as_slice() == target.id.as_bytes()
+      }),
+      _ => false,
+    }
+  }
+
+  /// Hashes the target at slot `idx` for open-addressed table rehashing.
+  fn hash_at(&self, idx: usize) -> Option<u64> {
+    match self {
+      Self::Empty => None,
+      Self::Sha1(items) => items
+        .get(idx)
+        .map(|item| hash_target_bytes(item.kind, &item.bytes)),
+      Self::Sha256(items) => items
+        .get(idx)
+        .map(|item| hash_target_bytes(item.kind, &item.bytes)),
+    }
+  }
+
+  /// Reads target `idx` back as a [`TreeTarget`].
+  fn get(&self, idx: usize) -> Option<TreeTarget> {
+    match self {
+      Self::Empty => None,
+      Self::Sha1(items) => items.get(idx).and_then(|item| {
+        ObjectId::from_bytes(ObjectFormat::Sha1, &item.bytes).map(|id| TreeTarget {
+          kind: item.kind,
+          id,
+        })
+      }),
+      Self::Sha256(items) => items.get(idx).and_then(|item| {
+        ObjectId::from_bytes(ObjectFormat::Sha256, &item.bytes).map(|id| TreeTarget {
+          kind: item.kind,
+          id,
+        })
+      }),
+    }
+  }
+
+  /// Drops unused trailing capacity before shipping deduplicated targets across shards.
+  fn shrink_to_fit(&mut self) {
+    match self {
+      Self::Empty => {}
+      Self::Sha1(items) => items.shrink_to_fit(),
+      Self::Sha256(items) => items.shrink_to_fit(),
+    }
+  }
+}
+
 /// Deduplicated non-gitlink `(Kind, ObjectId)` tree targets extracted on a worker shard for one
 /// verification group (`verify_unpacked_group`).
 #[derive(Debug, Default)]
 pub struct ChunkTreeTargets {
-  /// Unique `(Kind, ObjectId)` targets referenced by valid trees in this group.
-  pub(crate) targets: Vec<TreeTarget>,
+  /// Compact format-exact unique targets referenced by valid trees in this group.
+  targets: TargetStore,
   /// Count of valid tree entries in this group covered by `targets` (duplicates included).
   pub(crate) trees_covered: usize,
   /// True when any tree failed parsing or exceeded the worker-local dedup memory cap.
   pub(crate) malformed: bool,
 }
 
-/// Hashes `(kind, id)` using the cryptographic `ObjectId` prefix without SipHash overhead.
+/// Hashes `(kind, raw_bytes)` using the cryptographic digest prefix without SipHash overhead.
 #[inline]
-fn hash_target(kind: Kind, id: &ObjectId) -> u64 {
-  let head = id
-    .as_bytes()
+fn hash_target_bytes(kind: Kind, raw: &[u8]) -> u64 {
+  let head = raw
     .first_chunk::<TARGET_HASH_WORD_BYTES>()
     .map_or(0_u64, |chunk| u64::from_le_bytes(*chunk));
   let mixed = (head ^ u64::from(kind.pack_number())).wrapping_mul(TARGET_HASH_MIX);
@@ -109,16 +283,17 @@ fn hash_target(kind: Kind, id: &ObjectId) -> u64 {
 }
 
 /// Returns the slot index in `table` holding `target` (or the first empty slot where it belongs).
-fn probe_slot(table: &[u32], targets: &[TreeTarget], target: TreeTarget) -> Option<(usize, bool)> {
+fn probe_slot(table: &[u32], targets: &TargetStore, target: TreeTarget) -> Option<(usize, bool)> {
   let mask = table.len().checked_sub(1)?;
-  let mut slot = usize::try_from(hash_target(target.kind, &target.id)).unwrap_or(0) & mask;
+  let hash = hash_target_bytes(target.kind, target.id.as_bytes());
+  let mut slot = usize::try_from(hash).unwrap_or(0) & mask;
   for _ in 0..table.len() {
     let entry = *table.get(slot)?;
     if entry == 0 {
       return Some((slot, false));
     }
     let idx = usize::try_from(entry.saturating_sub(1)).ok()?;
-    if targets.get(idx).copied() == Some(target) {
+    if targets.equals_at(idx, target) {
       return Some((slot, true));
     }
     slot = slot.wrapping_add(1) & mask;
@@ -127,14 +302,15 @@ fn probe_slot(table: &[u32], targets: &[TreeTarget], target: TreeTarget) -> Opti
 }
 
 /// Rebuilds an open-addressed `u32` slot table of `new_slots` (power of two) for `targets`.
-fn rehash_table(targets: &[TreeTarget], new_slots: usize) -> Option<Vec<u32>> {
+fn rehash_table(targets: &TargetStore, new_slots: usize) -> Option<Vec<u32>> {
   let mut table = Vec::new();
   table.try_reserve_exact(new_slots).ok()?;
   table.resize(new_slots, 0);
   let mask = new_slots.checked_sub(1)?;
-  for (idx, target) in targets.iter().enumerate() {
+  for idx in 0..targets.len() {
     let code = u32::try_from(idx.saturating_add(1)).ok()?;
-    let mut slot = usize::try_from(hash_target(target.kind, &target.id)).unwrap_or(0) & mask;
+    let hash = targets.hash_at(idx)?;
+    let mut slot = usize::try_from(hash).unwrap_or(0) & mask;
     for _ in 0..new_slots {
       let cell = table.get_mut(slot)?;
       if *cell == 0 {
@@ -147,19 +323,46 @@ fn rehash_table(targets: &[TreeTarget], new_slots: usize) -> Option<Vec<u32>> {
   Some(table)
 }
 
-/// Computes the byte footprint of `targets` and `table` capacities.
-fn table_bytes(target_cap: usize, table_cap: usize) -> u64 {
-  let targets_bytes =
-    crate::to_u64(target_cap).saturating_mul(crate::to_u64(core::mem::size_of::<TreeTarget>()));
-  let slots_bytes =
-    crate::to_u64(table_cap).saturating_mul(crate::to_u64(core::mem::size_of::<u32>()));
-  targets_bytes.saturating_add(slots_bytes)
+/// Computes the byte footprint of `target_cap` compact targets of `format`.
+fn target_store_bytes(format: ObjectFormat, target_cap: usize) -> u64 {
+  crate::to_u64(target_cap).saturating_mul(crate::to_u64(TargetStore::item_size(format)))
+}
+
+/// Computes the byte footprint of `table_cap` open-addressed `u32` hash slots.
+fn table_slot_bytes(table_cap: usize) -> u64 {
+  crate::to_u64(table_cap).saturating_mul(crate::to_u64(core::mem::size_of::<u32>()))
+}
+
+/// Target power-of-two slot count keeping open-addressed hash load <= 50%.
+fn next_table_slots(current: usize, needed: usize) -> Option<usize> {
+  let min_slots = needed
+    .saturating_mul(TARGET_LOAD_DIVISOR)
+    .max(MIN_TARGET_TABLE_SLOTS);
+  if current >= min_slots {
+    Some(current)
+  } else {
+    min_slots.checked_next_power_of_two()
+  }
+}
+
+/// Target compact vector capacity using 1.25x geometric growth (`TARGET_GROW_SLACK_DIVISOR`)
+/// instead of 2x power-of-two doubling, bounding unused slack to <= 20%.
+fn next_target_cap(current: usize, needed: usize) -> usize {
+  if current >= needed {
+    return current;
+  }
+  let slack = current.checked_div(TARGET_GROW_SLACK_DIVISOR).unwrap_or(0);
+  current
+    .saturating_add(slack)
+    .max(needed)
+    .max(MIN_TARGET_TABLE_SLOTS)
 }
 
 /// Worker-local bounded deduplicator used inside `verify_unpacked_group` before shipping only the
-/// compact unique `Vec<TreeTarget>` back to the owner shard.
+/// compact shrunk unique [`TargetStore`] back to the owner shard.
 pub(crate) struct LocalTargetDedup {
-  targets: Vec<TreeTarget>,
+  format: ObjectFormat,
+  targets: TargetStore,
   table: Vec<u32>,
   trees_covered: usize,
   malformed: bool,
@@ -168,9 +371,10 @@ pub(crate) struct LocalTargetDedup {
 
 impl LocalTargetDedup {
   /// Starts a worker-local deduplicator bounded to `room / TREE_EDGE_ROOM_DIVISOR` bytes.
-  pub(crate) fn new(room: u64) -> Self {
+  pub(crate) fn new(format: ObjectFormat, room: u64) -> Self {
     Self {
-      targets: Vec::new(),
+      format,
+      targets: TargetStore::for_format(format),
       table: Vec::new(),
       trees_covered: 0,
       malformed: false,
@@ -181,13 +385,14 @@ impl LocalTargetDedup {
   /// Marks this group unable to accelerate tree connectivity (fallback to exact `judge_tree`).
   pub(crate) fn mark_malformed(&mut self) {
     self.malformed = true;
-    self.targets = Vec::new();
+    self.targets = TargetStore::Empty;
     self.table = Vec::new();
   }
 
   /// Extracts and deduplicates all non-gitlink `(Kind, ObjectId)` targets of one raw tree object.
   pub(crate) fn record_tree(&mut self, format: ObjectFormat, content: &[u8]) {
-    if self.malformed {
+    if self.malformed || format != self.format {
+      self.mark_malformed();
       return;
     }
     for entry in crate::objects::tree::entries(content, format) {
@@ -226,7 +431,9 @@ impl LocalTargetDedup {
     let Ok(code) = u32::try_from(next_len) else {
       return false;
     };
-    self.targets.push(target);
+    if !self.targets.push(target) {
+      return false;
+    }
     if let Some(cell) = self.table.get_mut(slot) {
       *cell = code;
       true
@@ -237,19 +444,19 @@ impl LocalTargetDedup {
 
   /// Grows `targets` and `table` within `self.byte_cap`.
   fn ensure_capacity(&mut self, needed: usize) -> bool {
-    let want_table = self.needed_table_slots(needed);
-    let want_targets = self.needed_target_cap(needed);
+    let Some(want_table) = next_table_slots(self.table.len(), needed) else {
+      return false;
+    };
+    let want_targets = next_target_cap(self.targets.capacity(), needed);
     if want_table == self.table.len() && want_targets == self.targets.capacity() {
       return true;
     }
-    if table_bytes(want_targets, want_table) > self.byte_cap {
+    let want_bytes =
+      target_store_bytes(self.format, want_targets).saturating_add(table_slot_bytes(want_table));
+    if want_bytes > self.byte_cap {
       return false;
     }
-    if want_targets > self.targets.capacity()
-      && self
-        .targets
-        .try_reserve_exact(want_targets.saturating_sub(self.targets.len()))
-        .is_err()
+    if want_targets > self.targets.capacity() && !self.targets.reserve_to(self.format, want_targets)
     {
       return false;
     }
@@ -262,32 +469,9 @@ impl LocalTargetDedup {
     true
   }
 
-  /// Target power-of-two slot count keeping load <= 50%.
-  fn needed_table_slots(&self, needed: usize) -> usize {
-    let min_slots = needed
-      .saturating_mul(TARGET_LOAD_DIVISOR)
-      .max(MIN_TARGET_TABLE_SLOTS);
-    if self.table.len() >= min_slots {
-      self.table.len()
-    } else {
-      min_slots.checked_next_power_of_two().unwrap_or(usize::MAX)
-    }
-  }
-
-  /// Target `Vec<TreeTarget>` capacity (doubling from `MIN_TARGET_TABLE_SLOTS`).
-  fn needed_target_cap(&self, needed: usize) -> usize {
-    if self.targets.capacity() >= needed {
-      self.targets.capacity()
-    } else {
-      needed
-        .max(MIN_TARGET_TABLE_SLOTS)
-        .checked_next_power_of_two()
-        .unwrap_or(needed)
-    }
-  }
-
-  /// Drops the hash index and returns only the compact deduplicated targets to ship across shards.
-  pub(crate) fn finish(self) -> ChunkTreeTargets {
+  /// Drops the hash index and shrinks unused vector capacity before shipping across shards.
+  pub(crate) fn finish(mut self) -> ChunkTreeTargets {
+    self.targets.shrink_to_fit();
     ChunkTreeTargets {
       targets: self.targets,
       trees_covered: self.trees_covered,
@@ -300,12 +484,14 @@ impl LocalTargetDedup {
 /// by pushed trees across all verified worker groups.
 #[derive(Debug, Default)]
 pub(crate) struct TreeEdgeSet {
-  targets: Vec<TreeTarget>,
+  targets: TargetStore,
   table: Vec<u32>,
   trees_covered: usize,
   invalidated: bool,
-  charged_bytes: u64,
-  holds: Vec<Hold>,
+  targets_charged: u64,
+  table_charged: u64,
+  targets_holds: Vec<Hold>,
+  table_holds: Vec<Hold>,
 }
 
 impl TreeEdgeSet {
@@ -320,7 +506,11 @@ impl TreeEdgeSet {
       self.invalidate(admission);
       return;
     }
-    for target in chunk.targets {
+    for idx in 0..chunk.targets.len() {
+      let Some(target) = chunk.targets.get(idx) else {
+        self.invalidate(admission);
+        return;
+      };
       if !self.insert(target, admission) {
         self.invalidate(admission);
         return;
@@ -335,14 +525,42 @@ impl TreeEdgeSet {
     self.release(admission);
   }
 
-  /// Frees all buffers and returns every admission hold to `admission`.
-  pub(crate) fn release(&mut self, admission: &mut Admission) {
-    for hold in self.holds.drain(..) {
+  /// Drops the open-addressed hash table immediately once insertion finishes (entering
+  /// `Pass::TreeTargets`), releasing its memory and admission holds while keeping only the
+  /// compact sequential target list for the pass.
+  pub(crate) fn finish_inserting(&mut self, admission: &mut Admission) {
+    for hold in self.table_holds.drain(..) {
       admission.release(hold);
     }
-    self.targets = Vec::new();
+    self.table_holds = Vec::new();
     self.table = Vec::new();
-    self.charged_bytes = 0;
+    self.table_charged = 0;
+  }
+
+  /// Frees all buffers and returns every admission hold to `admission`.
+  pub(crate) fn release(&mut self, admission: &mut Admission) {
+    self.finish_inserting(admission);
+    for hold in self.targets_holds.drain(..) {
+      admission.release(hold);
+    }
+    self.targets_holds = Vec::new();
+    self.targets = TargetStore::Empty;
+    self.targets_charged = 0;
+  }
+
+  /// Live heap bytes currently retained by `targets` plus `table` (used by memory-bound tests).
+  #[cfg(test)]
+  pub(crate) fn retained_bytes(&self) -> u64 {
+    self
+      .targets
+      .byte_capacity()
+      .saturating_add(table_slot_bytes(self.table.capacity()))
+  }
+
+  /// Live heap bytes currently retained by the hash index `table` alone (used by tests).
+  #[cfg(test)]
+  pub(crate) fn table_retained_bytes(&self) -> u64 {
+    table_slot_bytes(self.table.capacity())
   }
 
   /// Whether this set covers all `total_trees` tree objects in the pack without invalidation.
@@ -352,14 +570,14 @@ impl TreeEdgeSet {
 
   /// Returns the unique target at cursor `at`.
   fn get(&self, at: usize) -> Option<TreeTarget> {
-    self.targets.get(at).copied()
+    self.targets.get(at)
   }
 
   /// Inserts `target`, charging incremental growth against `admission` up to
   /// `admission.left() / TREE_EDGE_ROOM_DIVISOR`.
   fn insert(&mut self, target: TreeTarget, admission: &mut Admission) -> bool {
     let next_len = self.targets.len().saturating_add(1);
-    if !self.ensure_capacity(next_len, admission) {
+    if !self.ensure_capacity(target.id.format(), next_len, admission) {
       return false;
     }
     let Some((slot, present)) = probe_slot(&self.table, &self.targets, target) else {
@@ -371,7 +589,9 @@ impl TreeEdgeSet {
     let Ok(code) = u32::try_from(next_len) else {
       return false;
     };
-    self.targets.push(target);
+    if !self.targets.push(target) {
+      return false;
+    }
     if let Some(cell) = self.table.get_mut(slot) {
       *cell = code;
       true
@@ -380,52 +600,27 @@ impl TreeEdgeSet {
     }
   }
 
-  /// Grows `targets` and `table` while holding the incremental byte delta against `admission`.
-  fn ensure_capacity(&mut self, needed: usize, admission: &mut Admission) -> bool {
-    let min_slots = needed
-      .saturating_mul(TARGET_LOAD_DIVISOR)
-      .max(MIN_TARGET_TABLE_SLOTS);
-    let want_table = if self.table.len() >= min_slots {
-      self.table.len()
-    } else {
-      let Some(pow) = min_slots.checked_next_power_of_two() else {
-        return false;
-      };
-      pow
+  /// Grows `targets` and `table` while holding incremental byte deltas against `admission`.
+  fn ensure_capacity(
+    &mut self,
+    format: ObjectFormat,
+    needed: usize,
+    admission: &mut Admission,
+  ) -> bool {
+    let Some(want_table) = next_table_slots(self.table.len(), needed) else {
+      return false;
     };
-    let want_targets = if self.targets.capacity() >= needed {
-      self.targets.capacity()
-    } else {
-      needed
-        .max(MIN_TARGET_TABLE_SLOTS)
-        .checked_next_power_of_two()
-        .unwrap_or(needed)
-    };
+    let want_targets = next_target_cap(self.targets.capacity(), needed);
     if want_table == self.table.len() && want_targets == self.targets.capacity() {
       return true;
     }
-    let want_bytes = table_bytes(want_targets, want_table);
-    let delta = want_bytes.saturating_sub(self.charged_bytes);
-    let cap = admission
-      .left()
-      .checked_div(TREE_EDGE_ROOM_DIVISOR)
-      .unwrap_or(0);
-    if delta > cap {
+    let delta_targets =
+      target_store_bytes(format, want_targets).saturating_sub(self.targets_charged);
+    let delta_table = table_slot_bytes(want_table).saturating_sub(self.table_charged);
+    if !self.charge_growth(delta_targets, delta_table, admission) {
       return false;
     }
-    if delta > 0 {
-      let Ok(hold) = admission.hold(delta) else {
-        return false;
-      };
-      self.holds.push(hold);
-      self.charged_bytes = self.charged_bytes.saturating_add(delta);
-    }
-    if want_targets > self.targets.capacity()
-      && self
-        .targets
-        .try_reserve_exact(want_targets.saturating_sub(self.targets.len()))
-        .is_err()
-    {
+    if want_targets > self.targets.capacity() && !self.targets.reserve_to(format, want_targets) {
       return false;
     }
     if want_table > self.table.len() {
@@ -433,6 +628,39 @@ impl TreeEdgeSet {
         return false;
       };
       self.table = rehashed;
+    }
+    true
+  }
+
+  /// Charges incremental `targets` and `table` byte growth against `admission` within the quarter-room
+  /// cap, keeping their holds separate so `table` is released eagerly at `Pass::TreeTargets`.
+  fn charge_growth(
+    &mut self,
+    delta_targets: u64,
+    delta_table: u64,
+    admission: &mut Admission,
+  ) -> bool {
+    let total_delta = delta_targets.saturating_add(delta_table);
+    let cap = admission
+      .left()
+      .checked_div(TREE_EDGE_ROOM_DIVISOR)
+      .unwrap_or(0);
+    if total_delta > cap {
+      return false;
+    }
+    if delta_targets > 0 {
+      let Ok(hold) = admission.hold(delta_targets) else {
+        return false;
+      };
+      self.targets_holds.push(hold);
+      self.targets_charged = self.targets_charged.saturating_add(delta_targets);
+    }
+    if delta_table > 0 {
+      let Ok(hold) = admission.hold(delta_table) else {
+        return false;
+      };
+      self.table_holds.push(hold);
+      self.table_charged = self.table_charged.saturating_add(delta_table);
     }
     true
   }
@@ -653,6 +881,9 @@ impl Walk {
       .filter(|object| object.kind == Kind::Tree)
       .count();
     let pass = if tree_edges.covers_all(total_trees) {
+      // No more insertions will happen: drop the open-addressed hash table immediately before
+      // starting `Pass::TreeTargets`, freeing its pages and admission holds early.
+      tree_edges.finish_inserting(admission);
       Pass::TreeTargets
     } else {
       tree_edges.release(admission);
@@ -694,6 +925,15 @@ impl Walk {
   /// Non-vacuity counters collected during this connectivity walk.
   pub(crate) fn counters(&self) -> WalkCounters {
     self.counters
+  }
+
+  /// Live `(total_bytes, table_bytes)` retained by `tree_edges` (for memory-bound tests).
+  #[cfg(test)]
+  pub(crate) fn tree_edges_retained_bytes(&self) -> (u64, u64) {
+    (
+      self.tree_edges.retained_bytes(),
+      self.tree_edges.table_retained_bytes(),
+    )
   }
 
   /// One turn of the walk over `request`'s `pushed` objects and `repository`, for `quantum` and at

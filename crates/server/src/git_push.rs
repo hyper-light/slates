@@ -243,9 +243,64 @@ pub(crate) enum Unlanded {
   AttemptsAtBound,
 }
 
-/// Derived: two pipelined verification batches (`pending_batch` and `in_flight`) plus equal
-/// working headroom for delta application share the push's remaining admission (`2 × 2 = 4`).
-const PIPELINE_ROOM_DIVISOR: u64 = 4;
+/// Derived: number of concurrent pipeline buffers (`in_flight` verifying on remote shards plus
+/// `pending_batch` inflating on the owner shard), so splitting the single-window pipeline budget
+/// across `PIPELINE_BUFFERS` keeps total in-flight bytes bounded to `<= 1x` single-window budget.
+const PIPELINE_BUFFERS: u64 = 2;
+
+/// Derived: total in-flight pipeline bytes across both concurrent buffers never exceed half of
+/// remaining admission (`admission.left() / 2`), leaving the other half for delta-application and
+/// staging headroom (each half stays `<= admission.left() / 4`).
+const PIPELINE_ROOM_DIVISOR: u64 = 2;
+
+/// Pure derivation of the single-window byte budget across both concurrent Git push pipeline
+/// buffers (`in_flight` + `pending_batch`): bounded by the smaller of one shard's throughput over
+/// `step_ceiling_ns` (`rate_batch`) and one `LOADED_LATENCY_BAR` verification wave across all
+/// `shards` (`wave_per_shard.max(window_bytes) * shards`), floored at one `window_bytes` per
+/// shard, and capped to `admission_left / PIPELINE_ROOM_DIVISOR` (floored at one `window_bytes`).
+fn compute_pipeline_window(
+  rate_batch: u64,
+  wave_per_shard: u64,
+  shards: u64,
+  window_bytes: u64,
+  admission_left: u64,
+) -> u64 {
+  let shards = shards.max(1);
+  let window_bytes = window_bytes.max(1);
+  let wave_cap = wave_per_shard.max(window_bytes).saturating_mul(shards);
+  let min_batch = window_bytes.saturating_mul(shards);
+  let room_cap = admission_left
+    .checked_div(PIPELINE_ROOM_DIVISOR)
+    .unwrap_or(0);
+  rate_batch
+    .min(wave_cap)
+    .max(min_batch)
+    .min(room_cap.max(window_bytes))
+}
+
+/// Pure derivation of the per-half target bytes for `pending_batch` given the single-window
+/// budget `single_window` and bytes already `in_flight_bytes` on remote workers: never exceeds
+/// `single_window / PIPELINE_BUFFERS` and trims further if `in_flight_bytes` overshot its half,
+/// keeping `in_flight_bytes + pending_batch` within `single_window` (floored at `window_bytes`).
+fn pipeline_half_target(single_window: u64, in_flight_bytes: u64, window_bytes: u64) -> u64 {
+  let window_bytes = window_bytes.max(1);
+  let half = single_window
+    .checked_div(PIPELINE_BUFFERS)
+    .unwrap_or(0)
+    .max(window_bytes);
+  if in_flight_bytes == 0 {
+    return half.min(single_window.max(window_bytes));
+  }
+  let remaining = single_window.saturating_sub(in_flight_bytes);
+  half.min(remaining).max(window_bytes)
+}
+
+/// Releases every admission hold carried by `group` without admitting its objects.
+fn release_verified_group(group: slates_git::receive::VerifiedGroup, admission: &mut Admission) {
+  for item in group.items {
+    admission.release(item.hold);
+  }
+}
 
 /// Counter: pushed commits and tags judged in `Checking::turn` from pre-parsed `PushedMeta`
 /// without re-inflating pack bytes. Format: a counter name.
@@ -325,6 +380,7 @@ struct DispatchMeta {
   shards: Vec<u16>,
   quantum_ns: u64,
   window_bytes: u64,
+  window_budget: u64,
   group_bytes: u64,
   format: slates_git::object_name::ObjectFormat,
   room: u64,
@@ -394,6 +450,17 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   /// Previous batch currently running SHA-1DC + BLAKE3 + fsck + commit/tag parse across remote
   /// shards while the owner shard inflates the next batch.
   in_flight: Option<GitVerifyScatter>,
+  /// Uncompressed bytes currently held by `in_flight` on remote workers (`0` when `in_flight` is
+  /// `None`), subtracted from the single-window budget when sizing the concurrent `pending_batch`.
+  in_flight_bytes: u64,
+  /// Single-window byte budget snapshotted when `in_flight` was launched: if an oversized single
+  /// object pushed `in_flight_bytes >= in_flight_window`, the next step flushes `in_flight` before
+  /// accumulating a new `pending_batch`.
+  in_flight_window: u64,
+  /// Maximum simultaneous `in_flight_bytes + pending_batch.bytes()` observed across pipelined
+  /// intake and delta resolution (test non-vacuity and memory-bound assertion).
+  #[cfg(test)]
+  peak_pipeline_bytes: u64,
   /// First worker collision error observed while settling pipelined batches, applied in pack order.
   deferred_error: Option<slates_git::unpack::Refusal>,
   /// The let-go window its last step's readers met, noted in its own slot for its driver alone to bring back
@@ -858,6 +925,10 @@ impl<P> ReceivePack<P> {
       refusal_names: None,
       pending_batch: slates_git::unpack::DeferredBatch::default(),
       in_flight: None,
+      in_flight_bytes: 0,
+      in_flight_window: 0,
+      #[cfg(test)]
+      peak_pipeline_bytes: 0,
       deferred_error: None,
       waits: slates_git::away::Waits::default(),
       reading: core::cell::Cell::default(),
@@ -891,6 +962,47 @@ impl<P> ReceivePack<P> {
     }
   }
 
+  /// Drops any in-flight scatter handle and releases all buffered pending holds on fatal error.
+  fn clear_pipeline(&mut self) {
+    self.in_flight = None;
+    self.in_flight_bytes = 0;
+    self.in_flight_window = 0;
+    self.pending_batch.release_all(&mut self.admission);
+  }
+
+  /// Flushes `self.in_flight` eagerly before filling the next `pending_batch` when an oversized
+  /// batch already met or exceeded its single-window budget, so two full windows never overlap.
+  async fn flush_oversized_in_flight<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+  ) -> Option<()> {
+    if self.in_flight.is_some() && self.in_flight_bytes >= self.in_flight_window {
+      self.flush_in_flight(lender).await?;
+    }
+    Some(())
+  }
+
+  /// Records the combined in-flight and pending pipeline bytes for test memory-bound checks.
+  #[cfg(test)]
+  fn record_pipeline_peak(&mut self) {
+    let live = self
+      .in_flight_bytes
+      .saturating_add(self.pending_batch.bytes());
+    self.peak_pipeline_bytes = self.peak_pipeline_bytes.max(live);
+  }
+
+  /// Peak simultaneous `in_flight_bytes + pending_batch.bytes()` observed across this push.
+  #[cfg(test)]
+  pub(crate) fn peak_pipeline_bytes(&self) -> u64 {
+    self.peak_pipeline_bytes
+  }
+
+  /// Retained capacity (bytes) of the push's transient `queue_bytes` buffer (test helper).
+  #[cfg(test)]
+  pub(crate) fn queue_bytes_capacity(&self) -> usize {
+    self.queue_bytes.capacity()
+  }
+
   /// Hands the push the client's next `bytes`, pipelining multi-shard SHA-1DC + BLAKE3 + fsck +
   /// commit/tag verification across all daemon shards while the owner shard inflates incoming pack
   /// bytes (R2, R3, R8). Returns `None` if `lender` could not lend the shard or a remote shard
@@ -900,11 +1012,11 @@ impl<P> ReceivePack<P> {
     lender: &mut L,
     bytes: &[u8],
   ) -> Option<Result<bool, PushFailed>> {
+    self.flush_oversized_in_flight(lender).await?;
     let step = match lender.lend(|state| self.input_deferred_on_shard(state, bytes))? {
       Ok(step) => step,
       Err(failed) => {
-        self.in_flight = None;
-        self.pending_batch.release_all(&mut self.admission);
+        self.clear_pipeline();
         return Some(Err(failed));
       }
     };
@@ -913,7 +1025,13 @@ impl<P> ReceivePack<P> {
       DeferredStep::More(None) => Some(Ok(false)),
       DeferredStep::More(Some(meta)) => {
         self.flush_in_flight(lender).await?;
-        self.launch_pending(&meta, true, false);
+        if meta.shards.len() > 1 {
+          self.launch_pending(&meta, true, false);
+        } else {
+          let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
+          self.launch_pending(&meta, scatter_remote, true);
+          self.flush_in_flight(lender).await?;
+        }
         Some(Ok(false))
       }
       DeferredStep::PackEnded { read, meta } => {
@@ -959,6 +1077,10 @@ impl<P> ReceivePack<P> {
     let Some(scatter) = self.in_flight.take() else {
       return Some(());
     };
+    #[cfg(test)]
+    self.record_pipeline_peak();
+    self.in_flight_bytes = 0;
+    self.in_flight_window = 0;
     let verified = scatter.finish().await?;
     lender.lend(|state| self.settle_on_shard(state, verified))?;
     Some(())
@@ -968,6 +1090,9 @@ impl<P> ReceivePack<P> {
   /// `!include_origin` so `origin` inflates the next batch with zero serial tail, or locally on
   /// `meta.origin` when `!scatter_remote`), storing the handle in `self.in_flight`.
   fn launch_pending(&mut self, meta: &DispatchMeta, scatter_remote: bool, include_origin: bool) {
+    #[cfg(test)]
+    self.record_pipeline_peak();
+    let batch_bytes = self.pending_batch.bytes();
     let raw = self.pending_batch.take();
     if raw.is_empty() {
       return;
@@ -1000,6 +1125,8 @@ impl<P> ReceivePack<P> {
       )
     };
     self.in_flight = Some(scatter);
+    self.in_flight_bytes = batch_bytes;
+    self.in_flight_window = meta.window_budget;
   }
 
   /// Snapshots routing and pacing metadata from `state` for [`Self::launch_pending`].
@@ -1010,9 +1137,13 @@ impl<P> ReceivePack<P> {
       .map_or(1, |content| u64::try_from(content.window()).unwrap_or(1))
       .max(1);
     let quantum_ns = state.config.step_quantum_ns();
+    // Size each worker verification group from the step quantum ceiling (not the quiet minimum
+    // quantum, which drops below a single tree's bytes) capped at one content window so adjacent
+    // tree revisions share worker-local deduplication without holding more than one window per
+    // group or exceeding the shard's quantum ceiling.
     let group_bytes = state
       .config
-      .archive_slice_bytes_within(quantum_ns)
+      .archive_slice_bytes_within(crate::config::STEP_QUANTUM_CEILING_NS)
       .min(window_bytes)
       .max(1);
     let room = state
@@ -1020,11 +1151,13 @@ impl<P> ReceivePack<P> {
       .content()
       .map_or(0, ContentStore::room)
       .max(self.admission.left());
+    let window_budget = self.pipeline_window_budget(state, window_bytes, quantum_ns);
     DispatchMeta {
       origin: state.shard,
       shards: state.shards.clone(),
       quantum_ns,
       window_bytes,
+      window_budget,
       group_bytes,
       format: self.session.format(),
       room,
@@ -1036,23 +1169,28 @@ impl<P> ReceivePack<P> {
     self.session.is_resolving()
   }
 
-  /// Derived batch target (bytes) for deferred multi-shard Git verification: sized from the
-  /// machine's measured BLAKE3 throughput over `step_ceiling_ns`, floored by one content window per
-  /// shard, and capped to a quarter of remaining admission (`PIPELINE_ROOM_DIVISOR`).
-  fn deferred_batch_target(&self, state: &ShardState, meta: &DispatchMeta) -> u64 {
-    let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(meta.quantum_ns);
+  /// Derived single-window byte budget across both concurrent pipeline buffers (`in_flight` and
+  /// `pending_batch`).
+  fn pipeline_window_budget(&self, state: &ShardState, window_bytes: u64, quantum_ns: u64) -> u64 {
+    let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum_ns);
     let rate_batch = state.config.archive_slice_bytes_within(ceiling_ns);
-    let min_batch = meta
-      .window_bytes
-      .saturating_mul(u64::try_from(meta.shards.len().max(1)).unwrap_or(1));
-    let room_cap = self
-      .admission
-      .left()
-      .checked_div(PIPELINE_ROOM_DIVISOR)
-      .unwrap_or(0);
-    rate_batch
-      .max(min_batch)
-      .min(room_cap.max(meta.window_bytes))
+    let wave_per_shard = state
+      .config
+      .archive_slice_bytes_within(crate::config::LOADED_LATENCY_BAR.get());
+    let shards = u64::try_from(state.shards.len().max(1)).unwrap_or(1);
+    compute_pipeline_window(
+      rate_batch,
+      wave_per_shard,
+      shards,
+      window_bytes,
+      self.admission.left(),
+    )
+  }
+
+  /// Derived per-half target bytes for `self.pending_batch` so two concurrent pipelined halves
+  /// (`in_flight` + `pending_batch`) stay within one single-window budget (`meta.window_budget`).
+  fn deferred_batch_target(&self, meta: &DispatchMeta) -> u64 {
+    pipeline_half_target(meta.window_budget, self.in_flight_bytes, meta.window_bytes)
   }
 
   /// Runs one double-buffered multi-shard step of deferred waiting-delta resolution: applies ready
@@ -1064,12 +1202,17 @@ impl<P> ReceivePack<P> {
     &mut self,
     lender: &mut L,
   ) -> Option<Result<bool, PushFailed>> {
+    self.flush_oversized_in_flight(lender).await?;
+    if let Some(err) = self.deferred_error.take() {
+      self.pending_batch.release_all(&mut self.admission);
+      lender.lend(|state| self.finish_resolving_error_on_shard(state, err))?;
+      return Some(Ok(true));
+    }
     let had_in_flight = self.in_flight.is_some();
     let (outcome, meta) = match lender.lend(|state| self.resolve_deferred_on_shard(state))? {
       Ok(step) => step,
       Err(failed) => {
-        self.in_flight = None;
-        self.pending_batch.release_all(&mut self.admission);
+        self.clear_pipeline();
         return Some(Err(failed));
       }
     };
@@ -1172,10 +1315,12 @@ impl<P> ReceivePack<P> {
   ) -> Result<(slates_git::unpack::DeferredResolve, DispatchMeta), PushFailed> {
     let began = slates_rt::futures::now_ns();
     let meta = self.dispatch_meta(state);
-    let batch_target = self.deferred_batch_target(state, &meta);
+    let batch_target = self.deferred_batch_target(&meta);
     let quantum_ns = meta.quantum_ns;
     let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum_ns);
     let outcome = self.resolve_deferred_loop(state, batch_target, (began, quantum_ns, ceiling_ns));
+    #[cfg(test)]
+    self.record_pipeline_peak();
     charge_step(state, self.repository, began, 0);
     let outcome = outcome.map_err(|failed| self.bounded(failed))?;
     Ok((outcome, meta))
@@ -1249,6 +1394,7 @@ impl<P> ReceivePack<P> {
     state: &mut ShardState,
     err: slates_git::unpack::Refusal,
   ) {
+    self.queue_bytes = Vec::new();
     let Self {
       repository,
       session,
@@ -1312,6 +1458,8 @@ impl<P> ReceivePack<P> {
         Ok::<_, PushFailed>((called, site.queue))
       })?
     };
+    #[cfg(test)]
+    self.record_pipeline_peak();
     self.admit_deferred_queue(state, bytes, queue);
     let bytes_in = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     self.read_bytes = self.read_bytes.saturating_add(bytes_in);
@@ -1323,9 +1471,12 @@ impl<P> ReceivePack<P> {
       .keep_refusal_names()
       .map_err(|failed| self.bounded(failed))?;
     let meta = self.dispatch_meta(state);
-    let batch_target = self.deferred_batch_target(state, &meta);
+    let batch_target = self.deferred_batch_target(&meta);
     Ok(match outcome {
-      slates_git::receive::DeferredInput::Ready => DeferredStep::Ready,
+      slates_git::receive::DeferredInput::Ready => {
+        self.queue_bytes = Vec::new();
+        DeferredStep::Ready
+      }
       slates_git::receive::DeferredInput::More => {
         let should_dispatch = self.pending_batch.bytes() >= batch_target;
         DeferredStep::More(should_dispatch.then_some(meta))
@@ -1363,52 +1514,67 @@ impl<P> ReceivePack<P> {
   }
 
   /// Settles one worker-verified batch into `Session`, `Reader`, and `Quarantine` in exact pack
-  /// order on the owner shard.
+  /// order on the owner shard, one group at a time so settled buffers never duplicate the entire
+  /// batch in memory.
   fn settle_on_shard(
     &mut self,
     state: &mut ShardState,
     verified: Vec<slates_git::receive::VerifiedGroup>,
   ) {
     let began = slates_rt::futures::now_ns();
-    let settled = {
-      let Self {
-        repository,
-        session,
-        admission,
-        waits,
-        ..
-      } = self;
-      with_room(state, |state| {
-        let Some((content, git)) = state.vcs_stores.git_ref(*repository) else {
-          for group in verified {
-            for item in group.items {
-              admission.release(item.hold);
-            }
-          }
-          return (Vec::new(), None);
-        };
-        let indexed = IndexedObjects::new(&git.repository, content, admission.left()).noting(waits);
-        let mut all_settled = Vec::new();
-        let mut first_error = None;
-        for group in verified {
-          if first_error.is_some() {
-            for item in group.items {
-              admission.release(item.hold);
-            }
-            continue;
-          }
-          let (group_settled, err) = session.settle_deferred_group(group, &indexed, admission);
-          all_settled.extend(group_settled);
-          if first_error.is_none() {
-            first_error = err;
-          }
-        }
-        (all_settled, first_error)
-      })
-    };
-    let (settled, err) = settled;
+    let mut first_error = None;
+    for group in verified {
+      if first_error.is_some() {
+        release_verified_group(group, &mut self.admission);
+        continue;
+      }
+      let (settled, err) = self.settle_verified_group_on_shard(state, group);
+      if first_error.is_none() {
+        first_error = err;
+      }
+      self.admit_or_release_settled(state, settled);
+    }
     if self.deferred_error.is_none() {
-      self.deferred_error = err;
+      self.deferred_error = first_error;
+    }
+    charge_step(state, self.repository, began, 0);
+  }
+
+  /// Settles a single worker-verified group against `Session` and `Reader` on `state`.
+  fn settle_verified_group_on_shard(
+    &mut self,
+    state: &mut ShardState,
+    group: slates_git::receive::VerifiedGroup,
+  ) -> (
+    Vec<slates_git::receive::SettledObject>,
+    Option<slates_git::unpack::Refusal>,
+  ) {
+    let Self {
+      repository,
+      session,
+      admission,
+      waits,
+      ..
+    } = self;
+    with_room(state, |state| {
+      let Some((content, git)) = state.vcs_stores.git_ref(*repository) else {
+        release_verified_group(group, admission);
+        return (Vec::new(), None);
+      };
+      let indexed = IndexedObjects::new(&git.repository, content, admission.left()).noting(waits);
+      session.settle_deferred_group(group, &indexed, admission)
+    })
+  }
+
+  /// Admits one settled group to quarantine or releases its holds when quarantine is absent or
+  /// already refused.
+  fn admit_or_release_settled(
+    &mut self,
+    state: &mut ShardState,
+    settled: Vec<slates_git::receive::SettledObject>,
+  ) {
+    if settled.is_empty() {
+      return;
     }
     match (self.quarantine.as_mut(), self.unadmitted.is_some()) {
       (Some(quarantine), false) => {
@@ -1423,7 +1589,6 @@ impl<P> ReceivePack<P> {
         }
       }
     }
-    charge_step(state, self.repository, began, 0);
   }
 
   /// Completes deferred pack intake on the owner shard once all in-flight batches have settled.
@@ -1441,6 +1606,9 @@ impl<P> ReceivePack<P> {
     self
       .keep_refusal_names()
       .map_err(|failed| self.bounded(failed))?;
+    if finished {
+      self.queue_bytes = Vec::new();
+    }
     Ok(finished)
   }
 
@@ -1535,6 +1703,9 @@ impl<P> ReceivePack<P> {
     self
       .keep_refusal_names()
       .map_err(|failed| self.bounded(failed))?;
+    if ended {
+      self.queue_bytes = Vec::new();
+    }
     Ok(ended)
   }
 
@@ -1683,6 +1854,7 @@ impl<P> ReceivePack<P> {
   ) -> Result<Begun, PushFailed> {
     let record = record_of(state, self.repository)?;
     let checked = self.session.checked().ok_or(PushFailed::Unchecked)?;
+    self.queue_bytes = Vec::new();
     if let Some(hook) = git_hook(&record).filter(|_| !can_present) {
       self.give_back(state);
       let answering = self.declined(&mut Declining::hook(hook, state.hook_views.shows()), out)?;

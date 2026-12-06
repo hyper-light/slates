@@ -10154,3 +10154,329 @@ fn s5d_partial_homing_failure_never_runs_land_and_leaks_zero_holds() {
   assert_s5d_partial_case(&names_fail, held_after_b, "Names fails / Pack OK");
   assert_eq!(total_landed, 0, "no changeset landed on partial failure");
 }
+
+/// Wave-3 RSS budget-split & group-sizing gate:
+/// 1. Asserts `compute_pipeline_window` caps the combined two-buffer window by one
+///    `LOADED_LATENCY_BAR` wave across shards (`wave_per_shard * shards`) rather than a 100 ms
+///    burst (`rate_batch`), preventing +250 MiB double-buffered spikes on 18-shard hosts.
+/// 2. Asserts `pipeline_half_target` splits the single-window budget across `PIPELINE_BUFFERS = 2`
+///    and trims the concurrent `pending_batch` whenever `in_flight_bytes` overshoots its half,
+///    keeping `in_flight_bytes + pending_target <= single_window`.
+/// 3. Asserts `ReceivePack::dispatch_meta` derives `group_bytes` from `STEP_QUANTUM_CEILING_NS`
+///    (capped by `window_bytes`) rather than the tiny quiet `step_quantum_ns`.
+#[test]
+fn wave3_rss_pipeline_window_budget_splits_buffers_and_uses_quantum_ceiling_groups() {
+  // 18-shard Apple M5 Max profile: 5 GB/s BLAKE3, 256 KiB window, 2 GiB admission.
+  let window_bytes = 256 * 1024;
+  let rate_batch = 250_000_000;
+  let wave_per_shard = 2_500_000;
+  let shards = 18;
+  let admission = 2 * 1024 * 1024 * 1024;
+
+  let single_window =
+    super::compute_pipeline_window(rate_batch, wave_per_shard, shards, window_bytes, admission);
+  assert_eq!(single_window, wave_per_shard * shards);
+  let first_half = super::pipeline_half_target(single_window, 0, window_bytes);
+  let second_half = super::pipeline_half_target(single_window, first_half, window_bytes);
+  assert!(
+    first_half.saturating_add(second_half) <= single_window,
+    "two concurrent halves must fit within 1x single_window: {first_half} + {second_half} > {single_window}"
+  );
+
+  // If batch 1 overshoots its half by 5.5 MB (e.g. a large blob), batch 2 trims to stay <= 1x.
+  let overshot = first_half + 5_500_000;
+  let trimmed = super::pipeline_half_target(single_window, overshot, window_bytes);
+  assert_eq!(
+    overshot + trimmed,
+    single_window,
+    "second half must trim overshoot to keep combined in-flight <= single_window"
+  );
+
+  // Tight admission: single_window respects admission / 2 and half stays bounded.
+  let tight_window = super::compute_pipeline_window(rate_batch, wave_per_shard, 4, 4096, 64 * 1024);
+  assert_eq!(tight_window, 32 * 1024);
+  let tight_half = super::pipeline_half_target(tight_window, 0, 4096);
+  assert_eq!(tight_half, 16 * 1024);
+  assert!(tight_half * 2 <= tight_window);
+
+  // Live ShardState check: group_bytes uses STEP_QUANTUM_CEILING_NS capped by window_bytes.
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(S5_TEST_SHARDS);
+  let repository = git_repository_on(&daemon, "w3-meta");
+  let (group_bytes, expected_group, live_window_budget) =
+    crate::daemon::observe_first(&daemon, move |state| {
+      let push = ReceivePack::start(
+        state,
+        (&owner(), repository),
+        false,
+        &mut Vec::new(),
+        Unpresented,
+      )
+      .expect("started");
+      let meta = push.dispatch_meta(state);
+      let expected = state
+        .config
+        .archive_slice_bytes_within(crate::config::STEP_QUANTUM_CEILING_NS)
+        .min(meta.window_bytes)
+        .max(1);
+      (meta.group_bytes, expected, meta.window_budget)
+    });
+  daemon.stop();
+  assert_eq!(group_bytes, expected_group);
+  assert!(live_window_budget > 0);
+}
+
+/// Builds a distinct compressible blob of `len` bytes tagged with `tag` so each blob has a unique
+/// SHA-1 while compressing cleanly in test packs.
+fn compressible_tagged_blob(tag: u32, len: usize) -> Vec<u8> {
+  let mut blob = vec![b'a'; len];
+  let prefix = format!("blob-{tag:06}-");
+  let copy_len = prefix.len().min(blob.len());
+  blob[..copy_len].copy_from_slice(&prefix.as_bytes()[..copy_len]);
+  blob
+}
+
+/// Builds a valid multi-blob commit + tree pack (blobs first, then tree and commit) for
+/// pipelined memory-bound testing.
+fn multi_blob_pack(blob_sizes: &[(u32, usize)]) -> (ObjectId, Vec<u8>, Vec<(String, Vec<u8>)>) {
+  use slates_git::object_name::{Kind, name_of};
+  let mut objects = Vec::with_capacity(blob_sizes.len() + 2);
+  let mut tree_entries = Vec::with_capacity(blob_sizes.len());
+  let mut expected_files = Vec::with_capacity(blob_sizes.len());
+  for &(tag, len) in blob_sizes {
+    let bytes = compressible_tagged_blob(tag, len);
+    let id = name_of(ObjectFormat::Sha1, Kind::Blob, &bytes).unwrap();
+    let name = format!("f{tag:04}.txt");
+    tree_entries.push((name.clone(), id));
+    expected_files.push((name, bytes.clone()));
+    objects.push((Kind::Blob, bytes));
+  }
+  tree_entries.sort_by(|a, b| a.0.cmp(&b.0));
+  expected_files.sort_by(|a, b| a.0.cmp(&b.0));
+  let mut tree = Vec::new();
+  for (name, id) in &tree_entries {
+    tree.extend_from_slice(b"100644 ");
+    tree.extend_from_slice(name.as_bytes());
+    tree.push(0);
+    tree.extend_from_slice(id.as_bytes());
+  }
+  let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).unwrap();
+  let commit = format!(
+    "tree {tree_id}\nauthor Test <t@example.com> 1700000000 +0000\ncommitter Test <t@example.com> 1700000000 +0000\n\nw3 rss test\n"
+  )
+  .into_bytes();
+  let commit_id = name_of(ObjectFormat::Sha1, Kind::Commit, &commit).unwrap();
+  objects.push((Kind::Tree, tree));
+  objects.push((Kind::Commit, commit));
+  (commit_id, pack_of_objects(&objects), expected_files)
+}
+
+/// Drives a pipelined push in `chunk_len`-byte pieces and returns
+/// `(received, window_budget, peak_pipeline_bytes, queue_cap_at_answer)`.
+async fn drive_pipelined_measured(
+  repository: RepositoryId,
+  request: &[u8],
+  chunk_len: usize,
+) -> Result<(Received, u64, u64, usize), String> {
+  use crate::state::with_state;
+  let mut lender = crate::vcs_http::git::ThisShard;
+  let (mut push, window_budget) = with_state(|state| {
+    let push = ReceivePack::start(
+      state,
+      (&owner(), repository),
+      false,
+      &mut Vec::new(),
+      Unpresented,
+    )?;
+    let budget = push.dispatch_meta(state).window_budget;
+    Ok::<_, super::PushFailed>((push, budget))
+  })
+  .ok_or("no state to start")?
+  .map_err(|failed| format!("not started: {failed:?}"))?;
+
+  for piece in request.chunks(chunk_len) {
+    push
+      .input_pipelined(&mut lender, piece)
+      .await
+      .ok_or("no state for input_pipelined")?
+      .map_err(|failed| format!("input_pipelined failed: {failed:?}"))?;
+  }
+  push
+    .end_pipelined(&mut lender)
+    .await
+    .ok_or("no state for end_pipelined")?
+    .map_err(|failed| format!("end_pipelined failed: {failed:?}"))?;
+  while push.is_resolving() {
+    push
+      .resolve_step_pipelined(&mut lender)
+      .await
+      .ok_or("no state for resolve_step_pipelined")?
+      .map_err(|failed| format!("resolve_step_pipelined failed: {failed:?}"))?;
+  }
+  let peak_pipeline = push.peak_pipeline_bytes();
+  let mut answer = Vec::new();
+  loop {
+    let step = with_state(|state| push.answer_step(state, &mut answer))
+      .ok_or("no state for answer_step")?
+      .map_err(|failed| format!("answer_step failed: {failed:?}"))?;
+    match step {
+      Answering::Answered(received) => {
+        return Ok((
+          *received,
+          window_budget,
+          peak_pipeline,
+          push.queue_bytes_capacity(),
+        ));
+      }
+      Answering::Turned => {
+        push.bring_back_waited().await;
+        carry_awaited(&mut push).await?;
+        slates_rt::futures::yield_now().await;
+      }
+      #[cfg(unix)]
+      Answering::Hook(_) => return Err("no hook configured".to_owned()),
+    }
+  }
+}
+
+/// Wave-3 RSS end-to-end pipelined memory-bound & parity gate:
+/// Do: on a 4-shard store-backed daemon (rate tuned so `single_window == 4 * window_bytes`),
+/// drive two multi-batch pipelined pushes:
+///   (a) 16 blobs totaling `2x single_window` (exercises overlapped double-buffering across
+///       multiple batches), compared byte-for-byte against `pushed_sync_path_in_steps`, and
+///   (b) one oversized blob (`single_window + window_bytes`) followed by 8 trailing blobs
+///       (exercises `flush_oversized_in_flight` so the oversized batch never overlaps the next).
+/// Expect:
+/// - Both pushes succeed (`ok`) with byte-identical landed files vs serial intake,
+/// - `peak_pipeline_bytes > 0` and stays bounded to `<= 1x single_window` (+ single-chunk margin)
+///   on (a) and strictly `< oversized + half` on (b),
+/// - `queue_bytes_capacity == 0` into `Sealing` / completion,
+/// - Zero-reinflate counters (`PUSH_CONNECT_META_JUDGED`, `PUSH_CONNECT_TREE_TARGETS_VERIFIED`,
+///   `PUSH_CONNECT_TREES_SKIPPED`) all move.
+#[test]
+fn wave3_rss_pipelined_push_bounds_in_flight_bytes_and_drops_queue_into_sealing() {
+  let store = crate::test_store::TestStore::start("w3-rss-bound");
+  let handle = store.handle();
+  let daemon = crate::daemon::audit_daemon_of_configured(S5_TEST_SHARDS, move |config| {
+    config.vcs_disk = Some(handle);
+    // Keep `wave_per_shard <= window_bytes` so `single_window == 4 * window_bytes` on 4 shards,
+    // allowing fast deterministic multi-batch overlap tests without allocating tens of MiB.
+    config.blake3_bytes_per_second = 64 * 1024 * 1024;
+  });
+  crate::test_store::keep_landed(&daemon);
+  let repo_multi = git_repository_on(&daemon, "w3-multi");
+  let repo_serial = git_repository_on(&daemon, "w3-serial");
+  let repo_oversized = git_repository_on(&daemon, "w3-oversized");
+
+  let window_bytes = crate::daemon::observe_first(&daemon, |state| {
+    state
+      .vcs_stores
+      .content()
+      .map_or(65_536, slates_vcs::ContentStore::window)
+  });
+  let blob_len = window_bytes / 2;
+  let normal_specs: Vec<(u32, usize)> = (0..16).map(|idx| (idx, blob_len)).collect();
+  let (normal_tip, normal_pack, expected_normal) = multi_blob_pack(&normal_specs);
+  let normal_req = request(
+    &[("", &normal_tip.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &normal_pack,
+  );
+
+  // (a) Multi-batch overlapped pipelined push vs serial reference.
+  let (sent_a, got_a) = std::sync::mpsc::sync_channel(1);
+  let req_a = normal_req.clone();
+  crate::daemon::observe_first(&daemon, move |_| {
+    let task = slates_rt::futures::spawn(async move {
+      let _ = sent_a.send(drive_pipelined_measured(repo_multi, &req_a, 128).await);
+    })
+    .expect("spawn normal");
+    slates_rt::futures::detach(task).expect("detached");
+  });
+  let (rec_a, budget_a, peak_a, queue_cap_a) = got_a
+    .recv_timeout(std::time::Duration::from_secs(60))
+    .expect("normal recv")
+    .expect("normal push succeeded");
+  assert_eq!(reasons(&rec_a), [b"ok"]);
+  assert_eq!(queue_cap_a, 0, "queue_bytes must drop before Sealing");
+  let blob_len_u64 = u64::try_from(blob_len).unwrap();
+  let half_a = budget_a / 2;
+  assert!(
+    peak_a > half_a,
+    "non-vacuity: multi-batch push must overlap in_flight + pending ({peak_a} <= {half_a})"
+  );
+  assert!(
+    peak_a <= budget_a + blob_len_u64 * 2,
+    "overlapped peak must stay bounded to <= 1x single_window ({peak_a} > {} + 2*blob)",
+    budget_a
+  );
+
+  let (_, serial_rec) =
+    pushed_sync_path_in_steps(&daemon, repo_serial, &normal_req).expect("serial push");
+  assert_eq!(reasons(&serial_rec), [b"ok"]);
+  let piped_files =
+    crate::daemon::observe_first(&daemon, move |state| files(state, repo_multi, "main"));
+  let serial_files =
+    crate::daemon::observe_first(&daemon, move |state| files(state, repo_serial, "main"));
+  assert_eq!(piped_files, expected_normal);
+  assert_eq!(piped_files, serial_files);
+
+  // (b) Single oversized blob (> single_window) followed by 8 blobs must flush before overlap.
+  let oversized_len = usize::try_from(budget_a).unwrap() + window_bytes;
+  let mut oversized_specs = vec![(0u32, oversized_len)];
+  oversized_specs.extend((1..=8u32).map(|idx| (idx, blob_len)));
+  let (over_tip, over_pack, expected_over) = multi_blob_pack(&oversized_specs);
+  let over_req = request(
+    &[("", &over_tip.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &over_pack,
+  );
+  let (sent_b, got_b) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(&daemon, move |_| {
+    let task = slates_rt::futures::spawn(async move {
+      let _ = sent_b.send(drive_pipelined_measured(repo_oversized, &over_req, 128).await);
+    })
+    .expect("spawn oversized");
+    slates_rt::futures::detach(task).expect("detached");
+  });
+  let (rec_b, budget_b, peak_b, queue_cap_b) = got_b
+    .recv_timeout(std::time::Duration::from_secs(60))
+    .expect("oversized recv")
+    .expect("oversized push succeeded");
+  assert_eq!(reasons(&rec_b), [b"ok"]);
+  assert_eq!(queue_cap_b, 0, "queue_bytes must drop before Sealing");
+  let oversized_u64 = u64::try_from(oversized_len).unwrap();
+  assert!(
+    peak_b >= oversized_u64,
+    "non-vacuity: oversized blob passed through pipeline ({peak_b} < {oversized_u64})"
+  );
+  assert!(
+    peak_b < oversized_u64 + budget_b / 2,
+    "oversized in_flight must flush before accumulating next half ({peak_b} >= {})",
+    oversized_u64 + budget_b / 2
+  );
+  let over_files =
+    crate::daemon::observe_first(&daemon, move |state| files(state, repo_oversized, "main"));
+  assert_eq!(over_files, expected_over);
+
+  let meta_judged = sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::PUSH_CONNECT_META_JUDGED);
+  let targets_verified = sum_daemon_counter(
+    &daemon,
+    S5_TEST_SHARDS,
+    super::PUSH_CONNECT_TREE_TARGETS_VERIFIED,
+  );
+  let trees_skipped =
+    sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::PUSH_CONNECT_TREES_SKIPPED);
+  daemon.stop();
+  assert!(
+    meta_judged >= 2,
+    "PUSH_CONNECT_META_JUDGED moved: {meta_judged}"
+  );
+  assert!(
+    targets_verified >= 25,
+    "PUSH_CONNECT_TREE_TARGETS_VERIFIED moved: {targets_verified}"
+  );
+  assert!(
+    trees_skipped >= 2,
+    "PUSH_CONNECT_TREES_SKIPPED moved: {trees_skipped}"
+  );
+}

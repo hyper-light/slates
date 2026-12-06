@@ -2668,30 +2668,44 @@ impl GitPush {
     );
   }
 
-  /// Admits `objects`, pre-verified and pre-hashed on worker shards (`slates_git::receive::verify_unpacked`),
-  /// skipping SHA-1DC, BLAKE3, and commit/tag parsing on the owner shard.
+  /// Admits `settled`, pre-verified and pre-hashed on worker shards
+  /// (`slates_git::receive::verify_unpacked_group`), skipping SHA-1DC, BLAKE3, and commit/tag
+  /// parsing on the owner shard, and releases every admission hold even on early refusal.
   pub(crate) fn admit_precomputed_all(
     &mut self,
     state: &mut ShardState,
-    objects: Vec<(slates_git::store::PrecomputedPlaced, Vec<u8>)>,
+    settled: Vec<slates_git::receive::SettledObject>,
+    admission: &mut slates_git::Admission,
   ) -> Result<(), GitRefused> {
-    within_budget(state, 0, |stores| {
+    let mut iter = settled.into_iter();
+    let admitted = within_budget(state, 0, |stores| {
       let (content, store) = stores.git(self.repository).ok_or(GitRefused::NoStore)?;
-      for (placed, bytes) in objects {
-        let offset = placed.offset;
-        let kind = placed.kind;
-        admit_precomputed_object(content, store, (&mut self.push, &mut self.record), placed)?;
+      for item in &mut iter {
+        let offset = item.placed.offset;
+        let kind = item.placed.kind;
+        let admitted = admit_precomputed_object(
+          content,
+          store,
+          (&mut self.push, &mut self.record),
+          item.placed,
+        );
+        admission.release(item.hold);
+        admitted?;
         // Git packfiles order commits -> trees -> blobs; caching blobs here copies gigabytes of
         // blob bytes into `Recent` only to evict every commit and tree right before connectivity
         // checking (`Checking::turn`, which never reads blobs). Keep commits/trees/tags hot while
         // any cross-batch blob delta base inflates on demand from the in-RAM pack.
         if kind != slates_git::object_name::Kind::Blob {
-          self.push.keep_read(offset, kind, bytes);
+          self.push.keep_read(offset, kind, item.content);
         }
       }
       self.push.true_up_recent(content);
       Ok(())
-    })
+    });
+    for item in iter {
+      admission.release(item.hold);
+    }
+    admitted
   }
 
   /// Admits `objects`, a pack's as its reader resolved them, queued with their bytes in `bytes`, each held where its

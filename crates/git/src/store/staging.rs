@@ -39,16 +39,15 @@ const QUANTUM_HALF_DIVISOR: u128 = 2;
 /// Format: git's four object kinds (`Commit`, `Tree`, `Blob`, `Tag`).
 const KIND_COUNT: usize = 4;
 
-/// A new object as staging meets it: its id, type, the content its row names (its own, or the pack it lies in), its
-/// length, its assigned position (once positioned), and for one read from a pack, its entry there ([`InPackFresh`]).
+/// Compact staging record for one new object: its id, type, and assigned position (48 bytes vs
+/// 144 bytes previously, saving ~40.7 MiB on 424k-object pushes). Full storage metadata (`content`,
+/// `len`, and pack `(offset, raw_len, crc, base)`) stays on [`Push`] and streams in lockstep during
+/// [`Step::Rows`].
 #[derive(Clone, Copy, Debug)]
 struct FreshItem {
   id: ObjectId,
   kind: Kind,
-  content: ContentId,
-  len: u64,
   position: u64,
-  pack: Option<InPackFresh>,
 }
 
 /// A new object's entry in the pack it lies in, as staging meets it (A-864): where it begins, its raw length, the CRC32
@@ -263,7 +262,42 @@ impl Staging {
   pub fn is_ended(&self) -> bool {
     matches!(self.step, Step::Ended)
   }
+
+  /// Transient staging buffer bytes retained by `Step::Generations` or `fresh` (zero once in
+  /// `Step::Sealing` or `Step::Ended`; used by memory-bound tests).
+  #[cfg(test)]
+  pub(crate) fn transient_bytes(&self) -> u64 {
+    match &self.step {
+      Step::Generations {
+        ids, done, stack, ..
+      } => crate::to_u64(ids.capacity())
+        .saturating_mul(crate::to_u64(core::mem::size_of::<ObjectId>()))
+        .saturating_add(
+          crate::to_u64(done.capacity())
+            .saturating_mul(crate::to_u64(core::mem::size_of::<(ObjectId, u64)>())),
+        )
+        .saturating_add(
+          crate::to_u64(stack.capacity())
+            .saturating_mul(crate::to_u64(core::mem::size_of::<(ObjectId, bool)>())),
+        ),
+      Step::Fresh { fresh, .. } | Step::Positions { fresh, .. } | Step::Rows { fresh, .. } => {
+        crate::to_u64(fresh.capacity())
+          .saturating_mul(crate::to_u64(core::mem::size_of::<FreshItem>()))
+      }
+      Step::Packing | Step::Forking | Step::Sealing { .. } | Step::Ended => 0,
+    }
+  }
+
+  /// Whether staging is currently in [`Step::Sealing`] (for eager-drop tests).
+  #[cfg(test)]
+  pub(crate) fn is_sealing(&self) -> bool {
+    matches!(self.step, Step::Sealing { .. })
+  }
 }
+
+/// Shape: byte size of [`FreshItem`] exposed for memory-budget unit tests.
+#[cfg(test)]
+pub(crate) const FRESH_ITEM_SIZE: usize = core::mem::size_of::<FreshItem>();
 
 /// Releases any fork held by `step` and transitions it to [`Step::Ended`].
 fn abandon_step(step: &mut Step, store: &mut ContentStore) -> Result<(), StoreRefused> {
@@ -502,9 +536,7 @@ impl Repository {
       return Ok(BatchOutcome::Ended);
     };
     let ran = match (!push.has_loose(), push.stored_pack()) {
-      (true, Some((pack_id, _))) => {
-        self.fresh_placed_batch(store, push, pack_id, (after, fresh, kinds), stride)?
-      }
+      (true, Some(_)) => self.fresh_placed_batch(store, push, (after, fresh, kinds), stride)?,
       _ => self.fresh_mixed_batch(store, push, (after, fresh, kinds), stride)?,
     };
     if ran > 0 {
@@ -514,33 +546,28 @@ impl Repository {
   }
 
   /// Pack-only fast path for [`Self::fresh_batch`]: streams `stride` placed objects in a single
-  /// `BTreeMap` range walk and reads precomputed `(raw_len, crc, base)` directly without per-object
-  /// `placed` / `stored` lookups.
+  /// `BTreeMap` range walk, recording compact 48-byte [`FreshItem`] entries without duplicating
+  /// pack metadata that [`Self::rows_placed_batch`] streams in lockstep.
   fn fresh_placed_batch(
     &self,
     store: &ContentStore,
     push: &Push,
-    pack_id: ContentId,
     (after, fresh, kinds): (&mut Option<ObjectId>, &mut Vec<FreshItem>, &mut KindSlots),
     stride: usize,
   ) -> Result<usize, StoreRefused> {
     let mut ran = 0usize;
     let cursor = *after;
-    for (id, number, len, offset, precomputed) in push.placed_after(cursor.as_ref()).take(stride) {
+    for (id, number, ..) in push.placed_after(cursor.as_ref()).take(stride) {
       ran = ran.saturating_add(1);
       *after = Some(id);
       if self.indexed(store, &id).is_some() {
         continue;
       }
       let kind = kind_of(number).ok_or(StoreRefused::Malformed { id })?;
-      let entry = self.entry_for_placed(store, push, &id, offset, precomputed)?;
       fresh.push(FreshItem {
         id,
         kind,
-        content: pack_id,
-        len,
         position: 0,
-        pack: Some(entry),
       });
       kinds.add(kind);
     }
@@ -566,14 +593,10 @@ impl Repository {
         continue;
       }
       let kind = kind_of(held.number).ok_or(StoreRefused::Malformed { id })?;
-      let (content, pack) = self.stored_for_row(store, push, &id)?;
       fresh.push(FreshItem {
         id,
         kind,
-        content,
-        len: held.len,
         position: 0,
-        pack,
       });
       kinds.add(kind);
     }
@@ -634,15 +657,12 @@ impl Repository {
     else {
       return Ok(BatchOutcome::Ended);
     };
-    let mut ran = 0usize;
-    while ran < stride {
-      let Some(object) = fresh.get(*at).copied() else {
-        break;
-      };
-      self.rows_of(store, push, positions, object, fork)?;
-      *at = at.saturating_add(1);
-      ran = ran.saturating_add(1);
-    }
+    let ran = match (!push.has_loose(), push.stored_pack()) {
+      (true, Some((pack_id, _))) => {
+        self.rows_placed_batch(store, push, pack_id, (fresh, at, positions, fork), stride)?
+      }
+      _ => self.rows_mixed_batch(store, push, (fresh, at, positions, fork), stride)?,
+    };
     if ran > 0 {
       return Ok(BatchOutcome::Worked(ran));
     }
@@ -665,23 +685,96 @@ impl Repository {
     Ok(BatchOutcome::Transitioned)
   }
 
+  /// Pack-only fast path for [`Self::rows_batch`]: walks `push.placed_after` in lockstep with
+  /// `fresh[*at..]` so each row reads its length and precomputed pack entry in O(1) amortized
+  /// without per-item `BTreeMap` descents or copying metadata into `fresh`.
+  fn rows_placed_batch(
+    &self,
+    store: &mut ContentStore,
+    push: &Push,
+    pack_id: ContentId,
+    (fresh, at, positions, fork): (
+      &[FreshItem],
+      &mut usize,
+      &BTreeMap<ObjectId, u64>,
+      &mut Index,
+    ),
+    stride: usize,
+  ) -> Result<usize, StoreRefused> {
+    let cursor = (*at)
+      .checked_sub(1)
+      .and_then(|prev| fresh.get(prev))
+      .map(|item| item.id);
+    let mut placed_iter = push.placed_after(cursor.as_ref());
+    let mut ran = 0usize;
+    while ran < stride {
+      let Some(item) = fresh.get(*at).copied() else {
+        break;
+      };
+      let Some((_, _, len, offset, precomputed)) =
+        placed_iter.find(|(placed_id, ..)| *placed_id == item.id)
+      else {
+        return Err(StoreRefused::Unreadable { id: item.id });
+      };
+      let entry = self.entry_for_placed(store, push, &item.id, offset, precomputed)?;
+      self.rows_of(
+        store,
+        push,
+        positions,
+        (item, pack_id, len, Some(entry)),
+        fork,
+      )?;
+      *at = at.saturating_add(1);
+      ran = ran.saturating_add(1);
+    }
+    Ok(ran)
+  }
+
+  /// General fallback for [`Self::rows_batch`] when loose quarantine objects are present.
+  fn rows_mixed_batch(
+    &self,
+    store: &mut ContentStore,
+    push: &Push,
+    (fresh, at, positions, fork): (
+      &[FreshItem],
+      &mut usize,
+      &BTreeMap<ObjectId, u64>,
+      &mut Index,
+    ),
+    stride: usize,
+  ) -> Result<usize, StoreRefused> {
+    let mut ran = 0usize;
+    while ran < stride {
+      let Some(item) = fresh.get(*at).copied() else {
+        break;
+      };
+      let held = push
+        .object(&item.id)
+        .ok_or(StoreRefused::Unreadable { id: item.id })?;
+      let (content, pack) = self.stored_for_row(store, push, &item.id)?;
+      self.rows_of(
+        store,
+        push,
+        positions,
+        (item, content, held.len, pack),
+        fork,
+      )?;
+      *at = at.saturating_add(1);
+      ran = ran.saturating_add(1);
+    }
+    Ok(ran)
+  }
+
   /// Inserts `object`'s rows into `fork`: its object row, with a commit's part, and its position row.
   fn rows_of(
     &self,
     store: &mut ContentStore,
     push: &Push,
     positions: &BTreeMap<ObjectId, u64>,
-    object: FreshItem,
+    (object, content, len, offset): (FreshItem, ContentId, u64, Option<InPackFresh>),
     fork: &mut Index,
   ) -> Result<(), StoreRefused> {
-    let FreshItem {
-      id,
-      kind,
-      content,
-      len,
-      position,
-      pack: offset,
-    } = object;
+    let FreshItem { id, kind, position } = object;
     let pack = match offset {
       Some((offset, raw, crc, base)) => Some(rows::PackedRow {
         offset,

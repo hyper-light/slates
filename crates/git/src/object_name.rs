@@ -280,6 +280,9 @@ const FORMATS: [(ObjectFormat, &str, usize); 2] = [
   (ObjectFormat::Sha256, "sha256", 32),
 ];
 
+/// Format: the raw byte length of a SHA-1 object name (`GIT_SHA1_RAWSZ`).
+pub(crate) const SHA1_RAW_LEN: usize = 20;
+
 /// Derived: the longest object name any format makes, SHA-256's.
 pub(crate) const MAX_RAW_LEN: usize = 32;
 

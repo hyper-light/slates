@@ -158,6 +158,18 @@ impl Checking {
     }
   }
 
+  /// Live `(total_bytes, table_bytes)` retained by `tree_edges` across stages (for tests).
+  #[cfg(test)]
+  pub(crate) fn tree_edges_retained_bytes(&self) -> (u64, u64) {
+    match &self.stage {
+      Stage::Walk { walk, .. } => walk.tree_edges_retained_bytes(),
+      _ => (
+        self.tree_edges.retained_bytes(),
+        self.tree_edges.table_retained_bytes(),
+      ),
+    }
+  }
+
   /// Whether every check is made.
   pub fn is_done(&self) -> bool {
     matches!(self.stage, Stage::Connected { .. } | Stage::Refused)
@@ -299,6 +311,7 @@ impl Checking {
           return Ok(true);
         }
         self.stopped.answered();
+        self.tree_edges.release(admission);
         let (count, id) = (objects.len(), object.id);
         refuse_pack(&mut self.unpacked, &mut self.stage, count, id, finding);
       }
@@ -321,7 +334,13 @@ impl Checking {
       _ => &[],
     };
     self.stopped.answered();
-    let pushed = Pushed::new(objects, Some(contents), admission)?;
+    let pushed = match Pushed::new(objects, Some(contents), admission) {
+      Ok(pushed) => pushed,
+      Err(refusal) => {
+        self.tree_edges.release(admission);
+        return Err(refusal);
+      }
+    };
     self.stage = if self.special.is_empty() {
       let tree_edges = core::mem::take(&mut self.tree_edges);
       let walk = Walk::new_with_trees(&self.request, &pushed, tree_edges, admission)?;
@@ -356,6 +375,7 @@ impl Checking {
     };
     let Some(entry) = self.special.get(*at).copied() else {
       self.stopped.answered();
+      self.special = Vec::new();
       let pushed = Pushed {
         objects,
         by_id: core::mem::take(by_id),

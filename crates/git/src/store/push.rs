@@ -101,6 +101,60 @@ pub enum PushRefused<R> {
   Content(ContentRefused),
 }
 
+/// Shape: minimum parent count carried by [`CommitParents::Many`] (a merge commit has at least two
+/// parents; 0 and 1 live inline in [`CommitParents::Zero`] and [`CommitParents::One`]).
+const MERGE_MIN_PARENTS: usize = 2;
+
+/// Compact parent list carried by [`ParsedMeta::Commit`] from worker shards to the owner shard:
+/// stores 0 or 1 parent inline (zero heap allocations for single-parent and root commits) and an
+/// exact-fit boxed slice for merges (2+ parents), avoiding Rust `Vec`'s minimum-4-element (132 B)
+/// allocation per commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitParents {
+  /// Root commit with no parents.
+  Zero,
+  /// Single-parent commit stored inline with zero heap allocation.
+  One(ObjectId),
+  /// Merge commit (2+ parents) stored as an exact-fit boxed slice.
+  Many(Box<[ObjectId]>),
+}
+
+impl CommitParents {
+  /// Collects `parents` into the most compact [`CommitParents`] variant.
+  pub fn from_iter(mut parents: impl Iterator<Item = ObjectId>) -> Self {
+    let Some(first) = parents.next() else {
+      return Self::Zero;
+    };
+    let Some(second) = parents.next() else {
+      return Self::One(first);
+    };
+    let mut all = Vec::with_capacity(MERGE_MIN_PARENTS);
+    all.push(first);
+    all.push(second);
+    all.extend(parents);
+    Self::Many(all.into_boxed_slice())
+  }
+
+  /// Borrows the parents in header order.
+  pub fn as_slice(&self) -> &[ObjectId] {
+    match self {
+      Self::Zero => &[],
+      Self::One(parent) => core::slice::from_ref(parent),
+      Self::Many(parents) => parents,
+    }
+  }
+
+  /// Number of parents.
+  pub fn len(&self) -> usize {
+    self.as_slice().len()
+  }
+
+  /// Whether this commit has no parents.
+  pub fn is_empty(&self) -> bool {
+    matches!(self, Self::Zero)
+  }
+}
+
 /// Pre-parsed commit or tag metadata computed on a worker shard alongside SHA-1DC, BLAKE3, and
 /// `fsck`, avoiding re-parsing on the repository's owner shard during quarantine admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,8 +163,8 @@ pub enum ParsedMeta {
   Commit {
     /// Root tree id.
     tree: ObjectId,
-    /// Parent commit ids.
-    parents: Vec<ObjectId>,
+    /// Parent commit ids in header order.
+    parents: CommitParents,
     /// Committer timestamp seconds.
     date: u64,
   },
@@ -141,7 +195,7 @@ pub fn parse_meta(
       let Some(tree) = commit.tree(format) else {
         return Some(ParsedMeta::BadCommit);
       };
-      let parents: Vec<ObjectId> = commit.parents(format).collect();
+      let parents = CommitParents::from_iter(commit.parents(format));
       let Some(date) = commit
         .committer()
         .and_then(|line| Ident::parse(line).ok())
@@ -185,16 +239,21 @@ pub struct PrecomputedPlaced {
   pub crc: u32,
   /// Delta base object id (`None` for whole entries).
   pub base: Option<ObjectId>,
+  /// In-pack base entry byte offset when the delta base lives earlier in this pack (`None` for
+  /// whole objects and outside thin-pack bases), enabling 4-byte `offset - base_offset` storage.
+  pub base_offset: Option<u64>,
   /// Pre-parsed commit/tag metadata from [`parse_meta`].
   pub meta: Option<ParsedMeta>,
 }
 
-/// What a push holds of a commit beyond its bytes: its tree, parents and date, read as it arrived, and its generation
-/// number once the push is sealed (zero before).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a push holds of a commit beyond its bytes: its tree, flat parent-pool range
+/// (`Push::commit_parents`), committer date, and generation number once sealed (zero before).
+/// Compact 64-byte layout eliminating per-commit `Vec<ObjectId>` heap allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Arrived {
   pub(crate) tree: ObjectId,
-  pub(crate) parents: Vec<ObjectId>,
+  pub(crate) parents_start: u32,
+  pub(crate) parents_len: u32,
   pub(crate) date: u64,
   pub(crate) generation: u64,
 }
@@ -245,31 +304,42 @@ pub(crate) type PrecomputedEntry = (u64, u32, Option<ObjectId>);
 /// One placed pack object yielded by [`Push::placed_after`].
 pub(crate) type PlacedRecord = (ObjectId, u8, u64, u64, Option<PrecomputedEntry>);
 
-/// Precomputed raw pack entry metadata captured once while unpacking (`unpack::Reader`) so
-/// staging serves `(raw_len, crc, base)` without re-reading headers or re-hashing the packfile.
+/// Encoding tag for a [`Placed`] object's unpack-captured entry metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct EntryMeta {
-  /// Raw byte length of the entry in the pack (header + compressed stream).
-  raw_len: u64,
-  /// IEEE CRC32 of the raw entry bytes.
-  crc: u32,
-  /// Delta base object id (`None` for whole objects).
-  base: Option<ObjectId>,
+enum EntryTag {
+  /// No unpack-time precomputed metadata; staging computes `(raw_len, crc, base)` from the pack.
+  Fallback,
+  /// Precomputed `(raw_len, crc)` for a whole (non-delta) pack entry.
+  Whole,
+  /// Precomputed `(raw_len, crc)` for an in-pack delta whose base lies at `offset - delta_back`
+  /// in `Push::entries` (zero side-map storage for >99% of pack deltas).
+  DeltaBack,
+  /// Precomputed `(raw_len, crc)` whose delta base `ObjectId` lives in `Push::delta_bases`
+  /// (thin-pack `REF_DELTA`, forward `REF_DELTA`, or delta distance >= 4 GiB).
+  DeltaSpilled,
 }
 
 /// An object of the push's own pack (module docs, "Read in place while judged").
+/// Compact 64-byte layout (down from 104 bytes when embedding `Option<ObjectId>` per entry, saving
+/// ~24 MiB on 424k-object pushes while keeping zero-reCRC staging intact).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Placed {
-  /// Its type's number.
-  number: u8,
   /// Where its entry begins in the pack.
   offset: u64,
-  /// Its length.
+  /// Uncompressed object length.
   len: u64,
   /// Its content identity.
   identity: ContentId,
-  /// Precomputed raw length, IEEE CRC32, and delta base captured during unpack, when available.
-  entry: Option<EntryMeta>,
+  /// Precomputed raw pack entry length (`u32::MAX` spills to `Push::large_raw_lens`).
+  raw_len: u32,
+  /// Precomputed IEEE CRC32 of the raw pack entry bytes.
+  crc: u32,
+  /// Distance back to the base entry (`offset - base_offset`) when `entry_tag == DeltaBack`.
+  delta_back: u32,
+  /// Its type's number.
+  number: u8,
+  /// Precomputed entry metadata & base representation tag.
+  entry_tag: EntryTag,
 }
 
 /// A landed push's maps by object, given up by its landing ([`Push::release_holds`]) and freed after the landing's
@@ -284,6 +354,8 @@ pub struct Shedding {
   placed: BTreeMap<ObjectId, Placed>,
   entries: BTreeMap<u64, ObjectId>,
   passed_over: BTreeMap<ObjectId, u64>,
+  delta_bases: BTreeMap<u64, ObjectId>,
+  large_raw_lens: BTreeMap<u64, u64>,
   positions: BTreeMap<ObjectId, u64>,
 }
 
@@ -296,6 +368,8 @@ impl Shedding {
       self.placed.len(),
       self.entries.len(),
       self.passed_over.len(),
+      self.delta_bases.len(),
+      self.large_raw_lens.len(),
       self.positions.len(),
     ]
     .into_iter()
@@ -321,6 +395,8 @@ impl Shedding {
         .or_else(|| self.placed.pop_first().map(drop))
         .or_else(|| self.entries.pop_first().map(drop))
         .or_else(|| self.passed_over.pop_first().map(drop))
+        .or_else(|| self.delta_bases.pop_first().map(drop))
+        .or_else(|| self.large_raw_lens.pop_first().map(drop))
         .or_else(|| self.positions.pop_first().map(drop));
       if one.is_none() {
         return (true, freed);
@@ -339,6 +415,10 @@ pub struct Push {
   format: ObjectFormat,
   quarantine: Quarantine,
   commits: BTreeMap<ObjectId, Arrived>,
+  /// Flat contiguous parent pool indexed by [`Arrived::parents_start`]..`+parents_len`, replacing
+  /// per-commit `Vec<ObjectId>` heap allocations (~86k allocations on `git/git`) with one
+  /// `LargeMapped`-eligible buffer unmapped immediately on `release_holds`.
+  commit_parents: Vec<ObjectId>,
   /// Each admitted annotated tag's target object id and declared target kind, by tag id: stored in
   /// the tag's `ObjectRow` at staging time so peeling never inflates pack data after let-go, and
   /// served to connectivity checks without re-inflating tags.
@@ -371,6 +451,11 @@ pub struct Push {
   /// in-pack delta resolution and connectivity checks to read them directly from RAM (`pack`/`recent`)
   /// rather than hitting a let-go window of an older landed pack on disk.
   passed_over: BTreeMap<ObjectId, u64>,
+  /// Sparse side map of delta base ids keyed by entry offset for thin-pack `REF_DELTA`, forward
+  /// `REF_DELTA`, or >= 4 GiB offset deltas that cannot be represented as `EntryTag::DeltaBack`.
+  delta_bases: BTreeMap<u64, ObjectId>,
+  /// Sparse side map of entry raw byte lengths >= `u32::MAX`, keyed by entry offset.
+  large_raw_lens: BTreeMap<u64, u64>,
   /// The pack put in the content store as one content by the push's staging, a window a unit (A-722's record v4: rows
   /// name their objects by where they lie in it, never a second copy inflated): its identity and length, held by the
   /// push until its rows hold it.
@@ -400,6 +485,7 @@ impl Push {
       format,
       quarantine: Quarantine::new(),
       commits: BTreeMap::new(),
+      commit_parents: Vec::new(),
       tags: BTreeMap::new(),
       parents_held: 0,
       sealed: false,
@@ -411,6 +497,8 @@ impl Push {
       placed: BTreeMap::new(),
       entries: BTreeMap::new(),
       passed_over: BTreeMap::new(),
+      delta_bases: BTreeMap::new(),
+      large_raw_lens: BTreeMap::new(),
       stored_pack: None,
       unlanded: Vec::new(),
       largest: 0,
@@ -490,6 +578,114 @@ impl Push {
     self.admit_placed_named(store, (incoming, offset), id)
   }
 
+  /// Encodes optional unpack-time `(raw_len, crc, base, base_offset)` into `Placed`'s compact
+  /// 13-byte inline fields (`raw_len: u32`, `crc: u32`, `delta_back: u32`, `entry_tag`), spilling
+  /// only `raw_len >= u32::MAX` or non-back-offset bases (`REF_DELTA`, forward deltas, or distance
+  /// `>= 4 GiB`) into sparse side maps.
+  fn encode_entry(
+    &mut self,
+    offset: u64,
+    entry: Option<(u64, u32, Option<ObjectId>, Option<u64>)>,
+  ) -> (u32, u32, u32, EntryTag) {
+    let Some((raw_len, crc, base, base_offset)) = entry else {
+      return (0, 0, 0, EntryTag::Fallback);
+    };
+    let raw_len_u32 = match u32::try_from(raw_len) {
+      Ok(short) if short < u32::MAX => short,
+      _ => {
+        self.large_raw_lens.insert(offset, raw_len);
+        u32::MAX
+      }
+    };
+    let Some(base_id) = base else {
+      return (raw_len_u32, crc, 0, EntryTag::Whole);
+    };
+    let candidate_off = base_offset
+      .or_else(|| self.placed.get(&base_id).map(|placed| placed.offset))
+      .or_else(|| self.passed_over.get(&base_id).copied());
+    if let Some(back) = candidate_off
+      .and_then(|base_off| offset.checked_sub(base_off))
+      .and_then(|diff| u32::try_from(diff).ok())
+      .filter(|&back| {
+        back > 0 && self.entries.get(&offset.saturating_sub(u64::from(back))) == Some(&base_id)
+      })
+    {
+      return (raw_len_u32, crc, back, EntryTag::DeltaBack);
+    }
+    self.delta_bases.insert(offset, base_id);
+    (raw_len_u32, crc, 0, EntryTag::DeltaSpilled)
+  }
+
+  /// Decodes precomputed `(raw_len, crc, base)` from a compact [`Placed`] record, returning `None`
+  /// for `EntryTag::Fallback` or if a spilled side-map entry is absent.
+  fn decode_entry(&self, placed: &Placed) -> Option<PrecomputedEntry> {
+    if placed.entry_tag == EntryTag::Fallback {
+      return None;
+    }
+    let raw_len = if placed.raw_len == u32::MAX {
+      *self.large_raw_lens.get(&placed.offset)?
+    } else {
+      u64::from(placed.raw_len)
+    };
+    let base = match placed.entry_tag {
+      EntryTag::Fallback => return None,
+      EntryTag::Whole => None,
+      EntryTag::DeltaBack => {
+        let base_off = placed.offset.checked_sub(u64::from(placed.delta_back))?;
+        Some(*self.entries.get(&base_off)?)
+      }
+      EntryTag::DeltaSpilled => Some(*self.delta_bases.get(&placed.offset)?),
+    };
+    Some((raw_len, placed.crc, base))
+  }
+
+  /// Stores a parsed commit in `self.commits`, appending its parent ids to the flat
+  /// `self.commit_parents` pool so commits allocate zero per-commit `Vec`s.
+  fn append_commit<R>(
+    &mut self,
+    id: ObjectId,
+    tree: ObjectId,
+    parents: &[ObjectId],
+    date: u64,
+  ) -> Result<(), PushRefused<R>> {
+    let start = u32::try_from(self.commit_parents.len())
+      .map_err(|_| PushRefused::Content(ContentRefused::CountExhausted))?;
+    let len = u32::try_from(parents.len())
+      .map_err(|_| PushRefused::Content(ContentRefused::CountExhausted))?;
+    let _ = start
+      .checked_add(len)
+      .ok_or(PushRefused::Content(ContentRefused::CountExhausted))?;
+    self.commit_parents.extend_from_slice(parents);
+    let named = parents.len();
+    let replaced = self.commits.insert(
+      id,
+      Arrived {
+        tree,
+        parents_start: start,
+        parents_len: len,
+        date,
+        generation: 0,
+      },
+    );
+    let gone = replaced.map_or(0, |replaced| {
+      usize::try_from(replaced.parents_len).unwrap_or(0)
+    });
+    self.parents_held = self.parents_held.saturating_sub(gone).saturating_add(named);
+    Ok(())
+  }
+
+  /// Borrows the parent commit ids of `arrived` from the flat `commit_parents` pool.
+  pub(crate) fn commit_parents(&self, arrived: &Arrived) -> &[ObjectId] {
+    let Ok(start) = usize::try_from(arrived.parents_start) else {
+      return &[];
+    };
+    let Ok(len) = usize::try_from(arrived.parents_len) else {
+      return &[];
+    };
+    let end = start.saturating_add(len);
+    self.commit_parents.get(start..end).unwrap_or_default()
+  }
+
   /// Admits an object whose Git `id`, plain BLAKE3 `identity`, and commit/tag `meta` were already
   /// computed on a worker shard, skipping all hashing and parsing on the owner shard.
   pub fn admit_precomputed<R>(
@@ -521,39 +717,29 @@ impl Push {
         tree,
         parents,
         date,
-      }) => {
-        let named = parents.len();
-        let replaced = self.commits.insert(
-          object.id,
-          Arrived {
-            tree,
-            parents,
-            date,
-            generation: 0,
-          },
-        );
-        let gone = replaced.map_or(0, |replaced| replaced.parents.len());
-        self.parents_held = self.parents_held.saturating_sub(gone).saturating_add(named);
-      }
+      }) => self.append_commit(object.id, tree, parents.as_slice(), date)?,
       Some(ParsedMeta::BadCommit) => return Err(PushRefused::BadCommit { id: object.id }),
       Some(ParsedMeta::Tag { target, kind }) => {
         self.tags.insert(object.id, (target, kind));
       }
       None => {}
     }
+    let (raw_len, crc, delta_back, entry_tag) = self.encode_entry(
+      object.offset,
+      Some((object.raw_len, object.crc, object.base, object.base_offset)),
+    );
     self.largest = self.largest.max(object.len);
     self.placed.insert(
       object.id,
       Placed {
-        number,
         offset: object.offset,
         len: object.len,
         identity: object.identity,
-        entry: Some(EntryMeta {
-          raw_len: object.raw_len,
-          crc: object.crc,
-          base: object.base,
-        }),
+        raw_len,
+        crc,
+        delta_back,
+        number,
+        entry_tag,
       },
     );
     self.sealed = false;
@@ -588,7 +774,7 @@ impl Push {
       store,
       (incoming, offset),
       id,
-      Some(EntryMeta { raw_len, crc, base }),
+      Some((raw_len, crc, base, None)),
     )
   }
 
@@ -598,7 +784,7 @@ impl Push {
     store: &ContentStore,
     (incoming, offset): (Incoming<'_>, u64),
     id: ObjectId,
-    entry: Option<EntryMeta>,
+    entry: Option<(u64, u32, Option<ObjectId>, Option<u64>)>,
   ) -> Result<(ObjectId, Admitted), PushRefused<R>> {
     if id.format() != self.format {
       return Err(PushRefused::IdMismatch { id });
@@ -625,15 +811,19 @@ impl Push {
     } else if incoming.kind == Kind::Tag {
       self.read_tag(id, incoming.content, store.room());
     }
+    let (raw_len, crc, delta_back, entry_tag) = self.encode_entry(offset, entry);
     self.largest = self.largest.max(len);
     self.placed.insert(
       id,
       Placed {
-        number,
         offset,
         len,
         identity,
-        entry,
+        raw_len,
+        crc,
+        delta_back,
+        number,
+        entry_tag,
       },
     );
     self.sealed = false;
@@ -927,7 +1117,7 @@ impl Push {
     if let Some(commit) = self.commits.get(id) {
       return Some(crate::unpack::PushedMeta::Commit {
         tree: commit.tree,
-        parents: &commit.parents,
+        parents: self.commit_parents(commit),
       });
     }
     if let Some((target, Some(kind))) = self.tags.get(id) {
@@ -954,25 +1144,13 @@ impl Push {
     let bad = || PushRefused::BadCommit { id };
     let commit = Commit::parse(content, &mut Admission::new(room)).map_err(|_| bad())?;
     let tree = commit.tree(self.format).ok_or_else(bad)?;
-    let parents: Vec<ObjectId> = commit.parents(self.format).collect();
-    let named = parents.len();
+    let parents = CommitParents::from_iter(commit.parents(self.format));
     let date = commit
       .committer()
       .and_then(|line| Ident::parse(line).ok())
       .map(|ident| ident.seconds)
       .ok_or_else(bad)?;
-    let replaced = self.commits.insert(
-      id,
-      Arrived {
-        tree,
-        parents,
-        date,
-        generation: 0,
-      },
-    );
-    let gone = replaced.map_or(0, |replaced| replaced.parents.len());
-    self.parents_held = self.parents_held.saturating_sub(gone).saturating_add(named);
-    Ok(())
+    self.append_commit(id, tree, parents.as_slice(), date)
   }
 
   /// The objects held.
@@ -1043,15 +1221,18 @@ impl Push {
     after: Option<&ObjectId>,
   ) -> impl Iterator<Item = PlacedRecord> + '_ {
     let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-    self.placed.range((from, Bound::Unbounded)).map(|(id, p)| {
-      (
-        *id,
-        p.number,
-        p.len,
-        p.offset,
-        p.entry.map(|e| (e.raw_len, e.crc, e.base)),
-      )
-    })
+    self
+      .placed
+      .range((from, Bound::Unbounded))
+      .map(|(id, placed)| {
+        (
+          *id,
+          placed.number,
+          placed.len,
+          placed.offset,
+          self.decode_entry(placed),
+        )
+      })
   }
 
   /// Every object held, in its ids' order.
@@ -1163,7 +1344,7 @@ impl Push {
     let Some(placed) = self.placed.get(id) else {
       return Ok(None);
     };
-    let entry = placed.entry.map(|meta| (meta.raw_len, meta.crc, meta.base));
+    let entry = self.decode_entry(placed);
     self.entry_of_placed(store, id, placed.offset, entry)
   }
 
@@ -1283,10 +1464,13 @@ impl Push {
   /// its pack's entries) are given up whole, not freed, to be freed after the landing's step ([`Shedding`]).
   pub(crate) fn release_holds(&mut self, store: &mut ContentStore) -> Result<(), ContentRefused> {
     self.shedding.commits = core::mem::take(&mut self.commits);
+    self.commit_parents = Vec::new();
     self.shedding.tags = core::mem::take(&mut self.tags);
     self.shedding.placed = core::mem::take(&mut self.placed);
     self.shedding.entries = core::mem::take(&mut self.entries);
     self.shedding.passed_over = core::mem::take(&mut self.passed_over);
+    self.shedding.delta_bases = core::mem::take(&mut self.delta_bases);
+    self.shedding.large_raw_lens = core::mem::take(&mut self.large_raw_lens);
     self.parents_held = 0;
     let placed = self.release_placed(store);
     self.quarantine.abandon(store).and(placed)
@@ -1308,6 +1492,8 @@ impl Push {
     self.placed = BTreeMap::new();
     self.entries = BTreeMap::new();
     self.passed_over = BTreeMap::new();
+    self.delta_bases = BTreeMap::new();
+    self.large_raw_lens = BTreeMap::new();
     // Discharge `recent` before resetting `Scratch` so its `ContentStore` charge is never leaked.
     self.release_recent(store);
     *self.reading.get_mut() = Scratch::default();
@@ -1324,7 +1510,9 @@ impl Push {
         .saturating_add(self.tags.len())
         .saturating_add(self.placed.len())
         .saturating_add(self.entries.len())
-        .saturating_add(self.passed_over.len()),
+        .saturating_add(self.passed_over.len())
+        .saturating_add(self.delta_bases.len())
+        .saturating_add(self.large_raw_lens.len()),
     )
   }
 
@@ -1381,6 +1569,8 @@ impl Push {
       self.pack_len = 0;
       self.entries = BTreeMap::new();
       self.passed_over = BTreeMap::new();
+      self.delta_bases = BTreeMap::new();
+      self.large_raw_lens = BTreeMap::new();
       *self.reading.get_mut() = Scratch::default();
     }
   }
@@ -1963,7 +2153,7 @@ mod tests {
       for unverified in batch.take() {
         let verified = verify_unpacked(ObjectFormat::Sha1, u64::MAX, unverified);
         let body = verified.outcome.unwrap();
-        let chain = reader.settle_named(verified.at, body.id).flatten();
+        let settled_chain = reader.settle_named(verified.at, body.id).flatten();
         site.kept.insert(body.id, body.content.clone());
         let placed = PrecomputedPlaced {
           offset: verified.offset,
@@ -1974,7 +2164,8 @@ mod tests {
           depth: verified.depth,
           raw_len: verified.stored,
           crc: verified.crc,
-          base: chain.map(|c| c.base),
+          base: settled_chain.map(|(c, _)| c.base),
+          base_offset: settled_chain.and_then(|(_, off)| off),
           meta: body.meta,
         };
         push.admit_precomputed::<Infallible>(placed).unwrap();
@@ -2289,5 +2480,277 @@ mod tests {
     }
     unit_repo.release(&mut unit_store).unwrap();
     paced_repo.release(&mut paced_store).unwrap();
+  }
+
+  /// Wave-3 RSS compact-layout & eager-drop gate:
+  /// 1. Asserts compact per-object layouts (`Placed <= 64 B`, `Arrived <= 64 B`,
+  ///    `FreshItem <= 48 B`) — preventing per-object bloat across 424k-object pushes.
+  /// 2. Exercises `CommitParents` (`Zero`, `One`, `Many`), flat `Push::commit_parents` pool,
+  ///    `EntryTag::DeltaBack` (zero `delta_bases` spill on OFS_DELTA), `EntryTag::DeltaSpilled`
+  ///    (thin REF_DELTA round-trip), and `large_raw_lens` (`> u32::MAX` raw length spill).
+  /// 3. Steps `Repository::stage_turn` unit-by-unit and asserts `staging.transient_bytes() > 0`
+  ///    during `Generations`/`Fresh`/`Rows` and `== 0` upon entering `Step::Sealing`.
+  #[test]
+  fn compact_layouts_flat_parent_pool_entry_spills_and_staging_eager_drop() {
+    use super::{Arrived, EntryTag, Placed};
+    use crate::object_name::name_of;
+
+    assert!(
+      core::mem::size_of::<Placed>() <= 64,
+      "Placed regressed above 64 B: {}",
+      core::mem::size_of::<Placed>()
+    );
+    assert!(
+      core::mem::size_of::<Arrived>() <= 64,
+      "Arrived regressed above 64 B: {}",
+      core::mem::size_of::<Arrived>()
+    );
+    assert!(
+      crate::store::repository::staging::FRESH_ITEM_SIZE <= 48,
+      "FreshItem regressed above 48 B: {}",
+      crate::store::repository::staging::FRESH_ITEM_SIZE
+    );
+
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = Push::new(ObjectFormat::Sha1);
+
+    let blob_a = b"base blob payload for compact layout test\n";
+    let blob_b = b"base blob payload for compact layout test - delta\n";
+    let blob_a_id = name_of(ObjectFormat::Sha1, Kind::Blob, blob_a).unwrap();
+    let blob_b_id = name_of(ObjectFormat::Sha1, Kind::Blob, blob_b).unwrap();
+    let mut tree = Vec::new();
+    tree.extend_from_slice(b"100644 a.txt\0");
+    tree.extend_from_slice(blob_a_id.as_bytes());
+    let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).unwrap();
+
+    let commit0 = format!(
+      "tree {tree_id}\nauthor A <a@example.com> 100 +0000\ncommitter A <a@example.com> 100 +0000\n\nroot\n"
+    )
+    .into_bytes();
+    let commit0_id = name_of(ObjectFormat::Sha1, Kind::Commit, &commit0).unwrap();
+    let commit1 = format!(
+      "tree {tree_id}\nparent {commit0_id}\nauthor A <a@example.com> 101 +0000\ncommitter A <a@example.com> 101 +0000\n\none\n"
+    )
+    .into_bytes();
+    let commit1_id = name_of(ObjectFormat::Sha1, Kind::Commit, &commit1).unwrap();
+    let commit2 = format!(
+      "tree {tree_id}\nparent {commit0_id}\nauthor A <a@example.com> 102 +0000\ncommitter A <a@example.com> 102 +0000\n\ntwo\n"
+    )
+    .into_bytes();
+    let commit2_id = name_of(ObjectFormat::Sha1, Kind::Commit, &commit2).unwrap();
+    let merge = format!(
+      "tree {tree_id}\nparent {commit0_id}\nparent {commit1_id}\nparent {commit2_id}\nauthor A <a@example.com> 103 +0000\ncommitter A <a@example.com> 103 +0000\n\nmerge\n"
+    )
+    .into_bytes();
+    let merge_id = name_of(ObjectFormat::Sha1, Kind::Commit, &merge).unwrap();
+
+    // Seed `blob_a` in repository so a thin `REF_DELTA` against an external base exercises
+    // `EntryTag::DeltaSpilled` alongside an in-pack `OFS_DELTA` (`EntryTag::DeltaBack`).
+    let mut seed = Push::new(ObjectFormat::Sha1);
+    let seed_pack = crate::pack::of_whole(
+      ObjectFormat::Sha1,
+      [
+        (Kind::Blob, blob_a.as_slice()),
+        (Kind::Tree, tree.as_slice()),
+        (Kind::Commit, commit0.as_slice()),
+      ]
+      .into_iter(),
+    )
+    .unwrap();
+    seed.extend_pack(&mut store, &seed_pack).unwrap();
+    for (kind, id, bytes) in [
+      (Kind::Blob, blob_a_id, blob_a.as_slice()),
+      (Kind::Tree, tree_id, tree.as_slice()),
+      (Kind::Commit, commit0_id, commit0.as_slice()),
+    ] {
+      seed
+        .admit::<_, Infallible>(
+          &mut store,
+          &repo.naming(),
+          Incoming {
+            kind,
+            claimed: Some(id),
+            content: bytes,
+            depth: 0,
+          },
+        )
+        .unwrap();
+    }
+    repo.seal(&store, &mut seed).unwrap();
+    repo.stage(&mut store, &mut seed).unwrap();
+    let seed_mv = repo.admit(&store, &seed, 1, Some(commit0_id)).unwrap();
+    repo.commit(&mut store, &mut seed, &[seed_mv]).unwrap();
+
+    // Build pack with whole objects and admit via `admit_precomputed`.
+    let push_pack = crate::pack::of_whole(
+      ObjectFormat::Sha1,
+      [
+        (Kind::Blob, blob_b.as_slice()),
+        (Kind::Commit, commit1.as_slice()),
+        (Kind::Commit, commit2.as_slice()),
+        (Kind::Commit, merge.as_slice()),
+      ]
+      .into_iter(),
+    )
+    .unwrap();
+    push.extend_pack(&mut store, &push_pack).unwrap();
+    let pack_entries = [
+      (Kind::Blob, blob_b_id, blob_b.as_slice(), 12u64),
+      (Kind::Commit, commit1_id, commit1.as_slice(), 64u64),
+      (Kind::Commit, commit2_id, commit2.as_slice(), 128u64),
+      (Kind::Commit, merge_id, merge.as_slice(), 192u64),
+    ];
+    for (kind, id, bytes, offset) in pack_entries {
+      let meta = super::parse_meta(ObjectFormat::Sha1, kind, bytes, u64::MAX);
+      let placed = PrecomputedPlaced {
+        kind,
+        id,
+        identity: slates_vcs::ContentId::of(bytes),
+        len: crate::to_u64(bytes.len()),
+        depth: 0,
+        offset,
+        raw_len: 32,
+        crc: 0x1234_5678,
+        base: None,
+        base_offset: None,
+        meta,
+      };
+      push.admit_precomputed::<Infallible>(placed).unwrap();
+    }
+    assert_eq!(
+      push.delta_bases.len(),
+      0,
+      "whole entries must not spill delta_bases"
+    );
+    assert_eq!(
+      push.large_raw_lens.len(),
+      0,
+      "small entries must not spill large_raw_lens"
+    );
+
+    // Verify `encode_entry` / `decode_entry` for `DeltaBack`, `DeltaSpilled`, and `large_raw_lens`.
+    let huge_len = u64::from(u32::MAX).saturating_add(17);
+    let (raw_len, crc, delta_back, entry_tag) =
+      push.encode_entry(192, Some((huge_len, 0xabcd, Some(commit1_id), Some(64))));
+    assert_eq!(entry_tag, EntryTag::DeltaBack);
+    assert_eq!(
+      push.delta_bases.len(),
+      0,
+      "OFS_DELTA must stay inline via DeltaBack"
+    );
+    assert_eq!(
+      push.large_raw_lens.len(),
+      1,
+      "raw_len >= u32::MAX must spill cleanly"
+    );
+    let synthetic_back = Placed {
+      offset: 192,
+      len: crate::to_u64(blob_b.len()),
+      identity: slates_vcs::ContentId::of(blob_b),
+      raw_len,
+      crc,
+      delta_back,
+      number: Kind::Blob.pack_number(),
+      entry_tag,
+    };
+    assert_eq!(
+      push.decode_entry(&synthetic_back),
+      Some((huge_len, 0xabcd, Some(commit1_id)))
+    );
+
+    let (raw_len, crc, delta_back, entry_tag) =
+      push.encode_entry(256, Some((99, 0xbeef, Some(blob_a_id), None)));
+    assert_eq!(entry_tag, EntryTag::DeltaSpilled);
+    assert_eq!(
+      push.delta_bases.len(),
+      1,
+      "external REF_DELTA spills base id"
+    );
+    let synthetic_spilled = Placed {
+      offset: 256,
+      len: crate::to_u64(blob_b.len()),
+      identity: slates_vcs::ContentId::of(blob_b),
+      raw_len,
+      crc,
+      delta_back,
+      number: Kind::Blob.pack_number(),
+      entry_tag,
+    };
+    assert_eq!(
+      push.decode_entry(&synthetic_spilled),
+      Some((99, 0xbeef, Some(blob_a_id)))
+    );
+    // Clean up synthetic spill entries before real staging.
+    push.delta_bases.clear();
+    push.large_raw_lens.clear();
+
+    // Verify flat `commit_parents` pool & `pushed_meta` for 1-parent and 3-parent commits.
+    assert_eq!(
+      push.commit_parents.len(),
+      5,
+      "1 + 1 + 3 parents in flat pool"
+    );
+    assert_eq!(
+      push.pushed_meta(&commit1_id),
+      Some(crate::unpack::PushedMeta::Commit {
+        tree: tree_id,
+        parents: core::slice::from_ref(&commit0_id),
+      })
+    );
+    assert_eq!(
+      push.pushed_meta(&merge_id),
+      Some(crate::unpack::PushedMeta::Commit {
+        tree: tree_id,
+        parents: &[commit0_id, commit1_id, commit2_id],
+      })
+    );
+
+    // Verify `Staging::transient_bytes()` is non-zero during `Generations`/`Fresh`/`Rows` and
+    // drops to `0` once `Step::Sealing` is reached.
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+    let mut clock = CountingClock::new();
+    let mut saw_transient = false;
+    let mut saw_sealing_zero = false;
+    loop {
+      let bytes = staging.transient_bytes();
+      if bytes > 0 {
+        saw_transient = true;
+      }
+      if staging.is_sealing() {
+        assert_eq!(
+          bytes, 0,
+          "Staging transient buffers must be 0 in Step::Sealing"
+        );
+        saw_sealing_zero = true;
+      }
+      let done = repo
+        .stage_turn(
+          &mut store,
+          &mut push,
+          &mut staging,
+          Quantum {
+            clock: &mut clock,
+            ns: 0,
+          },
+        )
+        .unwrap();
+      if done {
+        assert_eq!(staging.transient_bytes(), 0);
+        break;
+      }
+    }
+    assert!(
+      saw_transient,
+      "non-vacuity: Staging held transient buffers during build"
+    );
+    assert!(
+      saw_sealing_zero,
+      "non-vacuity: Staging entered Step::Sealing with 0 transient bytes"
+    );
+
+    push.abandon(&mut store).unwrap();
+    repo.release(&mut store).unwrap();
+    assert_eq!((store.used(), store.charged()), (0, 0));
   }
 }

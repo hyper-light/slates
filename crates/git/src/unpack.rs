@@ -1157,30 +1157,38 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
 
   /// Settles one entry previously placed in [`State::PendingName`] by [`Reader::read_deferred`] or
   /// [`Reader::resolve_turn_deferred`] once its worker-computed [`ObjectId`] is known, in exact
-  /// pack order: returns the entry's resolved [`Chain`], and if deferred delta resolution is under
-  /// way, queues any `REF_DELTA` children waiting on `Key::Id(id)`.
-  pub fn settle_named(&mut self, at: usize, id: ObjectId) -> Option<Option<Chain>> {
+  /// pack order: returns `(chain, base_offset)` (with `base_offset = Some(offset)` for in-pack
+  /// bases and `None` for outside thin bases), and if deferred delta resolution is under way,
+  /// queues any `REF_DELTA` children waiting on `Key::Id(id)`.
+  pub fn settle_named(&mut self, at: usize, id: ObjectId) -> Option<Option<(Chain, Option<u64>)>> {
     let pending = match self.entries.get(at).map(|record| &record.state) {
       Some(State::PendingName(pending)) => *pending,
       _ => return None,
     };
-    let chain = match pending.base {
+    let settled = match pending.base {
       PendingBase::Whole => None,
       PendingBase::Entry(base_idx) => {
-        let base_id = match self.entries.get(base_idx).map(|record| &record.state) {
-          Some(State::Resolved(resolved)) => resolved.id,
-          _ => return None,
+        let base_record = self.entries.get(base_idx)?;
+        let State::Resolved(resolved) = &base_record.state else {
+          return None;
         };
-        Some(Chain {
+        Some((
+          Chain {
+            base: resolved.id,
+            depth: pending.depth,
+          },
+          Some(base_record.offset),
+        ))
+      }
+      PendingBase::Outside(base_id) => Some((
+        Chain {
           base: base_id,
           depth: pending.depth,
-        })
-      }
-      PendingBase::Outside(base_id) => Some(Chain {
-        base: base_id,
-        depth: pending.depth,
-      }),
+        },
+        None,
+      )),
     };
+    let chain = settled.map(|(chain, _)| chain);
     if let Some(record) = self.entries.get_mut(at) {
       record.state = State::Resolved(Resolved {
         kind: pending.kind,
@@ -1198,7 +1206,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         &mut resolving.pending,
       );
     }
-    Some(chain)
+    Some(settled)
   }
 
   /// Number of pack entries currently in [`State::PendingName`] awaiting [`Reader::settle_named`].

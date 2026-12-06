@@ -162,7 +162,7 @@ pub fn verify_unpacked_group(
   objects: Vec<unpack::Unverified>,
 ) -> VerifiedGroup {
   let mut items = Vec::with_capacity(objects.len());
-  let mut dedup = LocalTargetDedup::new(room);
+  let mut dedup = LocalTargetDedup::new(format, room);
   for object in objects {
     let verified = verify_unpacked(format, room, object);
     if verified.kind == crate::object_name::Kind::Tree {
@@ -258,6 +258,18 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     }
   }
 
+  /// Live `(total_bytes, table_bytes)` retained by `tree_edges` across session states (for tests).
+  #[cfg(test)]
+  pub(crate) fn tree_edges_retained_bytes(&self) -> (u64, u64) {
+    match &self.state {
+      State::Checking(checking) => checking.tree_edges_retained_bytes(),
+      _ => (
+        self.tree_edges.retained_bytes(),
+        self.tree_edges.table_retained_bytes(),
+      ),
+    }
+  }
+
   /// The hidden-ref policy the session started under.
   pub fn hidden(&self) -> &H {
     &self.hidden
@@ -306,6 +318,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
   ) -> Result<DeferredInput, Refusal> {
     let taken = self.take_deferred(bytes, site, admission, batch);
     if taken.is_err() {
+      self.tree_edges.release(admission);
       self.state = State::Done;
     }
     taken
@@ -427,7 +440,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
           continue;
         }
       };
-      let chain = reader.settle_named(item.at, body.id).flatten();
+      let settled_chain = reader.settle_named(item.at, body.id).flatten();
       if self.refused.is_none()
         && item.kind != crate::object_name::Kind::Blob
         && !repository.holds(&body.id)
@@ -449,7 +462,8 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
           depth: item.depth,
           raw_len: item.stored,
           crc: item.crc,
-          base: chain.map(|resolved| resolved.base),
+          base: settled_chain.map(|(resolved, _)| resolved.base),
+          base_offset: settled_chain.and_then(|(_, base_offset)| base_offset),
           meta: body.meta,
         },
         content: body.content,

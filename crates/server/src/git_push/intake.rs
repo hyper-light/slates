@@ -185,24 +185,14 @@ impl Contents for Quarantined<'_> {
 }
 
 /// Admits `settled`, pre-verified objects settled from a multi-shard compute batch, to
-/// `quarantine` without re-hashing on the owner shard, then releases every hold back to `admission`.
+/// `quarantine` without re-hashing on the owner shard, releasing every hold back to `admission`.
 pub(super) fn admit_settled(
   state: &mut ShardState,
   quarantine: &mut GitPush,
   settled: Vec<slates_git::receive::SettledObject>,
   admission: &mut Admission,
 ) -> Result<(), GitRefused> {
-  let mut objects = Vec::with_capacity(settled.len());
-  let mut holds = Vec::with_capacity(settled.len());
-  for item in settled {
-    objects.push((item.placed, item.content));
-    holds.push(item.hold);
-  }
-  let admitted = quarantine.admit_precomputed_all(state, objects);
-  for hold in holds {
-    admission.release(hold);
-  }
-  admitted
+  quarantine.admit_precomputed_all(state, settled, admission)
 }
 
 /// Admits `queue`, the objects a session call resolved, to `quarantine` on the shard's state, each held where it lies in
