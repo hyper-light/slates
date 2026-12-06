@@ -820,10 +820,17 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     );
     let read = match turned {
       Ok(unpack::DeferredResolve::Batch) => return Ok(unpack::DeferredResolve::Batch),
+      Ok(unpack::DeferredResolve::NeedSettle) => return Ok(unpack::DeferredResolve::NeedSettle),
       Ok(unpack::DeferredResolve::Away) => return Ok(unpack::DeferredResolve::Away),
+      Ok(unpack::DeferredResolve::Failed(refusal)) => {
+        return Ok(unpack::DeferredResolve::Failed(refusal));
+      }
       Ok(unpack::DeferredResolve::Done) => Ok(()),
       Err(refusal) => {
         batch.release_all(admission);
+        if reader.pending_names() > 0 {
+          return Ok(unpack::DeferredResolve::Failed(refusal));
+        }
         Err(refusal)
       }
     };

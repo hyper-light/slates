@@ -2998,18 +2998,16 @@ fn admit_object(
   )
 }
 
+/// Precomputed pack entry span, IEEE CRC32, and optional delta base id captured during unpack.
+type PackEntryMeta = (u64, u32, Option<ObjectId>);
+
 /// Inner implementation of [`admit_object`] optionally carrying unpack-captured `(raw_len, crc32,
 /// base)` pack metadata so sealing does not re-read headers or re-hash raw entry bytes.
 fn admit_object_with_entry(
   content: &mut ContentStore,
   store: &GitStore,
   (push, record): (&mut Push, &mut RecordWriter),
-  (incoming, offset, entry, named): (
-    Incoming<'_>,
-    Option<u64>,
-    Option<(u64, u32, Option<ObjectId>)>,
-    Named,
-  ),
+  (incoming, offset, entry, named): (Incoming<'_>, Option<u64>, Option<PackEntryMeta>, Named),
 ) -> Result<(), GitRefused> {
   if let Some(claimed) = incoming.claimed
     && store.repository.object(content, &claimed).is_some()

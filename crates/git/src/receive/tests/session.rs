@@ -511,12 +511,22 @@ fn drive_deferred_resolve(
       ns: 0,
     };
     match session.resolve_turn_deferred(site, admission, batch, (resolve_target, quantum)) {
-      Ok(crate::unpack::DeferredResolve::Batch | crate::unpack::DeferredResolve::Away) => {
+      Ok(
+        crate::unpack::DeferredResolve::Batch
+        | crate::unpack::DeferredResolve::NeedSettle
+        | crate::unpack::DeferredResolve::Away,
+      ) => {
         settle_items(session, site, admission, batch.take(), &mut deferred_error);
         if let Some(err) = deferred_error.take() {
           session.finish_resolving_with_error(err, site, admission);
           break;
         }
+      }
+      Ok(crate::unpack::DeferredResolve::Failed(err)) => {
+        settle_items(session, site, admission, batch.take(), &mut deferred_error);
+        let winner = deferred_error.take().unwrap_or(err);
+        session.finish_resolving_with_error(winner, site, admission);
+        break;
       }
       Ok(crate::unpack::DeferredResolve::Done) => break,
       Err(err) => {
@@ -1008,6 +1018,80 @@ impl<R: crate::receive::Repository> crate::unpack::Keep for MetaCountingSite<'_,
   }
 }
 
+/// Verifies and settles `batch` as one worker group into `session` and `site`.
+fn flush_group_batch<R: crate::receive::Repository>(
+  session: &mut Session<'_, &super::HideRefs>,
+  site: &mut MetaCountingSite<'_, R>,
+  admission: &mut crate::Admission,
+  batch: &mut crate::unpack::DeferredBatch,
+  deferred_error: &mut Option<crate::unpack::Refusal>,
+) {
+  let raw = batch.take();
+  if raw.is_empty() {
+    return;
+  }
+  let group = crate::receive::verify_unpacked_group(session.format(), admission.left(), raw);
+  let (settled, err) = session.settle_deferred_group(group, site.repository, admission);
+  if deferred_error.is_none() {
+    *deferred_error = err;
+  }
+  let mut to_record = Vec::with_capacity(settled.len());
+  for item in settled {
+    let hold = item.hold;
+    to_record.push(crate::receive::SettledObject {
+      placed: item.placed,
+      content: item.content,
+      hold: admission.hold(0).unwrap(),
+    });
+    admission.release(hold);
+  }
+  site.record_settled(to_record);
+}
+
+/// Drives deferred resolving and checking turns with `site.counting` enabled during checking.
+fn finish_group_resolve_and_check<R: crate::receive::Repository>(
+  session: &mut Session<'_, &super::HideRefs>,
+  site: &mut MetaCountingSite<'_, R>,
+  repository: &R,
+  admission: &mut crate::Admission,
+  batch: &mut crate::unpack::DeferredBatch,
+) {
+  let mut deferred_error = None;
+  while session.is_resolving() {
+    let mut clock = Still;
+    let quantum = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
+    let step = session
+      .resolve_turn_deferred(site, admission, batch, (u64::MAX, quantum))
+      .unwrap();
+    flush_group_batch(session, site, admission, batch, &mut deferred_error);
+    if let Some(err) = deferred_error.take() {
+      session.finish_resolving_with_error(err, site, admission);
+      break;
+    }
+    if step == crate::unpack::DeferredResolve::Done {
+      break;
+    }
+  }
+  site.counting.set(true);
+  while session.is_checking() {
+    let mut clock = Still;
+    let quantum = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
+    if session
+      .check_turn_with((repository, site), admission, quantum)
+      .unwrap()
+    {
+      break;
+    }
+  }
+  site.counting.set(false);
+}
+
 /// Runs a full push request through `input_deferred` + `verify_unpacked_group` +
 /// `settle_deferred_group` + `resolve_turn_deferred` + `check_turn_with`, returning the wire
 /// report, `Received`, `WalkCounters`, and `Contents::content()` call count during checking.
@@ -1022,40 +1106,12 @@ fn run_group_deferred<R: crate::receive::Repository>(
   let mut site = MetaCountingSite::new(repository);
   let mut batch = crate::unpack::DeferredBatch::default();
   let mut deferred_error = None;
-  let flush = |session: &mut Session<'_, &super::HideRefs>,
-               site: &mut MetaCountingSite<'_, R>,
-               admission: &mut crate::Admission,
-               batch: &mut crate::unpack::DeferredBatch,
-               deferred_error: &mut Option<crate::unpack::Refusal>| {
-    let raw = batch.take();
-    if raw.is_empty() {
-      return;
-    }
-    let group = crate::receive::verify_unpacked_group(session.format(), admission.left(), raw);
-    let (settled, err) = session.settle_deferred_group(group, site.repository, admission);
-    if deferred_error.is_none() {
-      *deferred_error = err;
-    }
-    let holds: Vec<_> = settled.iter().map(|s| s.hold.bytes()).collect();
-    let _ = holds;
-    let mut to_record = Vec::with_capacity(settled.len());
-    for item in settled {
-      let hold = item.hold;
-      to_record.push(crate::receive::SettledObject {
-        placed: item.placed,
-        content: item.content,
-        hold: admission.hold(0).unwrap(),
-      });
-      admission.release(hold);
-    }
-    site.record_settled(to_record);
-  };
 
   let mut checked = Ok(false);
   for piece in request.chunks(67) {
     match session.input_deferred(piece, &mut site, admission, &mut batch) {
       Ok(crate::receive::DeferredInput::More) => {
-        flush(
+        flush_group_batch(
           &mut session,
           &mut site,
           admission,
@@ -1068,7 +1124,7 @@ fn run_group_deferred<R: crate::receive::Repository>(
         break;
       }
       Ok(crate::receive::DeferredInput::PackEnded(read)) => {
-        flush(
+        flush_group_batch(
           &mut session,
           &mut site,
           admission,
@@ -1087,7 +1143,7 @@ fn run_group_deferred<R: crate::receive::Repository>(
     }
   }
   if checked == Ok(false) {
-    flush(
+    flush_group_batch(
       &mut session,
       &mut site,
       admission,
@@ -1100,45 +1156,7 @@ fn run_group_deferred<R: crate::receive::Repository>(
     };
   }
   if checked == Ok(true) {
-    while session.is_resolving() {
-      let mut clock = Still;
-      let quantum = crate::store::hook_view::Quantum {
-        clock: &mut clock,
-        ns: u64::MAX,
-      };
-      let step = session
-        .resolve_turn_deferred(&mut site, admission, &mut batch, (u64::MAX, quantum))
-        .unwrap();
-      flush(
-        &mut session,
-        &mut site,
-        admission,
-        &mut batch,
-        &mut deferred_error,
-      );
-      if let Some(err) = deferred_error.take() {
-        session.finish_resolving_with_error(err, &mut site, admission);
-        break;
-      }
-      if step == crate::unpack::DeferredResolve::Done {
-        break;
-      }
-    }
-    site.counting.set(true);
-    while session.is_checking() {
-      let mut clock = Still;
-      let quantum = crate::store::hook_view::Quantum {
-        clock: &mut clock,
-        ns: u64::MAX,
-      };
-      if session
-        .check_turn_with((repository, &site), admission, quantum)
-        .unwrap()
-      {
-        break;
-      }
-    }
-    site.counting.set(false);
+    finish_group_resolve_and_check(&mut session, &mut site, repository, admission, &mut batch);
   }
   let counters = session.walk_counters();
   let reads = site.content_calls.get();
@@ -1311,183 +1329,200 @@ impl crate::receive::Repository for RepoAwayOnce<'_> {
   }
 }
 
-/// Wave-3 edge-case oracle: verifies zero-reinflate connectivity matches naive `Session::input`
-/// across submodules/gitlinks, annotated tags (valid and wrong-kind), multi-command partial
-/// missing-blob fallback, wrong-kind tree entries, shallow commits, SHA-256 repos, `TreeEdgeSet`
-/// admission-overflow fallback, and `repository.away()` pause/resume inside `Pass::TreeTargets`.
-#[test]
-fn zero_reinflate_connectivity_handles_submodules_tags_partial_missing_shallow_away_and_overflow() {
+/// Runs a serial `Session::input` push to completion for oracle comparison.
+fn run_serial_for_advertised(
+  advertised: &crate::receive::Advertised<'_>,
+  request: &[u8],
+  repo: &Repo,
+) -> Answered {
+  let mut serial_sess = Session::new(advertised, &HIDDEN);
+  assert_eq!(serial_sess.input(request, repo, &mut unbounded()), Ok(true));
+  while serial_sess.is_checking() {
+    let mut clock = Still;
+    serial_sess
+      .check_turn(
+        repo,
+        &mut unbounded(),
+        crate::store::hook_view::Quantum {
+          clock: &mut clock,
+          ns: u64::MAX,
+        },
+      )
+      .unwrap();
+  }
+  let mut written = Vec::new();
+  let result = serial_sess.answer(&mut git_policy(repo), &mut written, &mut unbounded());
+  Answered { result, written }
+}
+
+/// Verifies complete, partial-missing, wrong-kind, and shallow pushes for `format`.
+fn assert_zero_reinflate_cases_for_format(format: crate::object_name::ObjectFormat) {
   use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
 
-  for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
-    let zero = ObjectId::null(format);
-    let advertised = crate::receive::Advertised {
-      format,
-      ..ADVERTISED
-    };
-    let blob = b"hello world\n".to_vec();
-    let blob_id = name_of(format, Kind::Blob, &blob).unwrap();
-    let absent_submodule = name_of(format, Kind::Commit, b"absent submodule commit").unwrap();
-    let empty_tree: Vec<u8> = Vec::new();
-    let empty_tree_id = name_of(format, Kind::Tree, &empty_tree).unwrap();
-    let tree = make_tree(&[
-      (b"100644", b"a.txt", blob_id),
-      (b"40000", b"empty", empty_tree_id),
-      (b"160000", b"sub", absent_submodule),
-    ]);
-    let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
-    let commit = make_commit(tree_id, &[], "root\n");
-    let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
-    let tag = make_tag(commit_id, "commit", "v1");
-    let tag_id = name_of(format, Kind::Tag, &tag).unwrap();
+  let zero = ObjectId::null(format);
+  let advertised = crate::receive::Advertised {
+    format,
+    ..ADVERTISED
+  };
+  let blob = b"hello world\n".to_vec();
+  let blob_id = name_of(format, Kind::Blob, &blob).unwrap();
+  let absent_submodule = name_of(format, Kind::Commit, b"absent submodule commit").unwrap();
+  let empty_tree: Vec<u8> = Vec::new();
+  let empty_tree_id = name_of(format, Kind::Tree, &empty_tree).unwrap();
+  let tree = make_tree(&[
+    (b"100644", b"a.txt", blob_id),
+    (b"40000", b"empty", empty_tree_id),
+    (b"160000", b"sub", absent_submodule),
+  ]);
+  let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
+  let commit = make_commit(tree_id, &[], "root\n");
+  let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
+  let tag = make_tag(commit_id, "commit", "v1");
+  let tag_id = name_of(format, Kind::Tag, &tag).unwrap();
+  let empty_pack = crate::pack::of_whole(ObjectFormat::Sha1, core::iter::empty()).unwrap();
+  let repo = Repo::from_pack(&empty_pack);
 
-    // 1. Complete push with commit + tree + empty tree + gitlink + annotated tag: 0 reads!
-    let empty_pack = crate::pack::of_whole(ObjectFormat::Sha1, core::iter::empty()).unwrap();
-    let repo = Repo::from_pack(&empty_pack);
-    let req = build_push_request(
-      format,
-      &[],
-      &[
-        (zero, commit_id, b"refs/heads/main"),
-        (zero, tag_id, b"refs/tags/v1"),
-      ],
-      &[
-        (Kind::Blob, &blob),
-        (Kind::Tree, &empty_tree),
-        (Kind::Tree, &tree),
-        (Kind::Commit, &commit),
-        (Kind::Tag, &tag),
-      ],
-    );
-    let mut admission = unbounded();
-    let (accel, counters, reads) =
-      run_group_deferred(&advertised, &req, &repo, &mut admission, &repo);
-    assert_eq!(
-      reads, 0,
-      "{format:?}: complete push must read 0 object bytes"
-    );
-    assert_eq!(
-      counters.meta_judged, 2,
-      "{format:?}: commit + tag via PushedMeta"
-    );
-    assert_eq!(counters.trees_skipped, 2, "{format:?}: both trees skipped");
-    assert!(counters.tree_targets_verified >= 2);
-    assert!(
-      accel
-        .result
-        .as_ref()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .outcomes
-        .iter()
-        .all(|o| matches!(o, crate::receive::Outcome::Ok(_)))
-    );
+  // 1. Complete push with commit + tree + empty tree + gitlink + annotated tag: 0 reads.
+  let req = build_push_request(
+    format,
+    &[],
+    &[
+      (zero, commit_id, b"refs/heads/main"),
+      (zero, tag_id, b"refs/tags/v1"),
+    ],
+    &[
+      (Kind::Blob, &blob),
+      (Kind::Tree, &empty_tree),
+      (Kind::Tree, &tree),
+      (Kind::Commit, &commit),
+      (Kind::Tag, &tag),
+    ],
+  );
+  let (accel, counters, reads) =
+    run_group_deferred(&advertised, &req, &repo, &mut unbounded(), &repo);
+  assert_eq!(reads, 0, "{format:?}: complete push must read 0 bytes");
+  assert_eq!(counters.meta_judged, 2);
+  assert_eq!(counters.trees_skipped, 2);
+  assert!(counters.tree_targets_verified >= 2);
+  assert!(
+    accel
+      .result
+      .unwrap()
+      .unwrap()
+      .outcomes
+      .iter()
+      .all(|o| matches!(o, crate::receive::Outcome::Ok(_)))
+  );
 
-    // 2. Multi-command partial push: cmd 1 Complete, cmd 2 reaches tree missing a blob.
-    let missing_blob_id = name_of(format, Kind::Blob, b"missing blob").unwrap();
-    let bad_tree = make_tree(&[(b"100644", b"gone.txt", missing_blob_id)]);
-    let bad_tree_id = name_of(format, Kind::Tree, &bad_tree).unwrap();
-    let bad_commit = make_commit(bad_tree_id, &[], "broken\n");
-    let bad_commit_id = name_of(format, Kind::Commit, &bad_commit).unwrap();
-    let partial_req = build_push_request(
-      format,
-      &[],
-      &[
-        (zero, commit_id, b"refs/heads/good"),
-        (zero, bad_commit_id, b"refs/heads/bad"),
-      ],
-      &[
-        (Kind::Blob, &blob),
-        (Kind::Tree, &empty_tree),
-        (Kind::Tree, &tree),
-        (Kind::Commit, &commit),
-        (Kind::Tree, &bad_tree),
-        (Kind::Commit, &bad_commit),
-      ],
-    );
-    let mut serial_sess = Session::new(&advertised, &HIDDEN);
-    assert_eq!(
-      serial_sess.input(&partial_req, &repo, &mut unbounded()),
-      Ok(true)
-    );
-    while serial_sess.is_checking() {
-      let mut clock = Still;
-      serial_sess
-        .check_turn(
-          &repo,
-          &mut unbounded(),
-          crate::store::hook_view::Quantum {
-            clock: &mut clock,
-            ns: u64::MAX,
-          },
-        )
-        .unwrap();
-    }
-    let mut serial_out = Vec::new();
-    let serial_res = serial_sess.answer(&mut git_policy(&repo), &mut serial_out, &mut unbounded());
-    let (accel_partial, partial_counters, _) =
-      run_group_deferred(&advertised, &partial_req, &repo, &mut unbounded(), &repo);
-    assert_eq!(accel_partial.written, serial_out, "{format:?} partial push");
-    assert_eq!(accel_partial.result, serial_res, "{format:?} partial push");
-    assert_eq!(
-      partial_counters.trees_skipped, 0,
-      "partial missing target must fall back to exact per-tree judge_tree"
-    );
+  // 2. Multi-command partial push: cmd 1 Complete, cmd 2 reaches tree missing a blob.
+  let missing_blob_id = name_of(format, Kind::Blob, b"missing blob").unwrap();
+  let bad_tree = make_tree(&[(b"100644", b"gone.txt", missing_blob_id)]);
+  let bad_commit = make_commit(
+    name_of(format, Kind::Tree, &bad_tree).unwrap(),
+    &[],
+    "bad\n",
+  );
+  let bad_commit_id = name_of(format, Kind::Commit, &bad_commit).unwrap();
+  let partial_req = build_push_request(
+    format,
+    &[],
+    &[
+      (zero, commit_id, b"refs/heads/good"),
+      (zero, bad_commit_id, b"refs/heads/bad"),
+    ],
+    &[
+      (Kind::Blob, &blob),
+      (Kind::Tree, &empty_tree),
+      (Kind::Tree, &tree),
+      (Kind::Commit, &commit),
+      (Kind::Tree, &bad_tree),
+      (Kind::Commit, &bad_commit),
+    ],
+  );
+  let serial = run_serial_for_advertised(&advertised, &partial_req, &repo);
+  let (accel_partial, partial_counters, _) =
+    run_group_deferred(&advertised, &partial_req, &repo, &mut unbounded(), &repo);
+  assert_eq!(accel_partial.written, serial.written);
+  assert_eq!(accel_partial.result, serial.result);
+  assert_eq!(partial_counters.trees_skipped, 0);
 
-    // 3. Wrong-kind tree entry (100644 pointing to a Tree) + wrong-kind tag (type blob -> commit).
-    let wrong_tree = make_tree(&[(b"100644", b"dir_as_file", empty_tree_id)]);
-    let wrong_tree_id = name_of(format, Kind::Tree, &wrong_tree).unwrap();
-    let wrong_commit = make_commit(wrong_tree_id, &[], "wrong kind\n");
-    let wrong_commit_id = name_of(format, Kind::Commit, &wrong_commit).unwrap();
-    let wrong_tag = make_tag(commit_id, "blob", "badtag");
-    let wrong_tag_id = name_of(format, Kind::Tag, &wrong_tag).unwrap();
-    let wrong_req = build_push_request(
-      format,
-      &[],
-      &[
-        (zero, wrong_commit_id, b"refs/heads/wrong"),
-        (zero, wrong_tag_id, b"refs/tags/badtag"),
-      ],
-      &[
-        (Kind::Blob, &blob),
-        (Kind::Tree, &empty_tree),
-        (Kind::Tree, &tree),
-        (Kind::Commit, &commit),
-        (Kind::Tree, &wrong_tree),
-        (Kind::Commit, &wrong_commit),
-        (Kind::Tag, &wrong_tag),
-      ],
-    );
-    let (accel_wrong, _, _) =
-      run_group_deferred(&advertised, &wrong_req, &repo, &mut unbounded(), &repo);
-    let outcomes = &accel_wrong.result.unwrap().unwrap().outcomes;
-    assert!(
-      outcomes
-        .iter()
-        .all(|o| !matches!(o, crate::receive::Outcome::Ok(_))),
-      "{format:?} wrong kinds must fail"
-    );
+  // 3. Wrong-kind tree entry + wrong-kind tag + shallow commit missing parent.
+  assert_wrong_kind_and_shallow(
+    &advertised,
+    &repo,
+    (&blob, &empty_tree, &tree, &commit),
+    (empty_tree_id, commit_id),
+  );
+}
 
-    // 4. Shallow commit missing parent -> Shallow refusal matching naive.
-    let missing_parent = name_of(format, Kind::Commit, b"missing parent").unwrap();
-    let shallow_commit = make_commit(empty_tree_id, &[missing_parent], "shallow\n");
-    let shallow_id = name_of(format, Kind::Commit, &shallow_commit).unwrap();
-    let shallow_req = build_push_request(
-      format,
-      &[shallow_id],
-      &[(zero, shallow_id, b"refs/heads/shallow")],
-      &[(Kind::Tree, &empty_tree), (Kind::Commit, &shallow_commit)],
-    );
-    let (accel_shallow, _, _) =
-      run_group_deferred(&advertised, &shallow_req, &repo, &mut unbounded(), &repo);
-    assert!(
-      String::from_utf8_lossy(&accel_shallow.written).contains("shallow update not allowed"),
-      "{format:?} shallow commit must report shallow refusal"
-    );
-  }
+/// Verifies wrong-kind tree/tag targets and shallow missing parents for `advertised.format`.
+fn assert_wrong_kind_and_shallow(
+  advertised: &crate::receive::Advertised<'_>,
+  repo: &Repo,
+  (blob, empty_tree, tree, commit): (&[u8], &[u8], &[u8], &[u8]),
+  (empty_tree_id, commit_id): (crate::object_name::ObjectId, crate::object_name::ObjectId),
+) {
+  use crate::object_name::{Kind, ObjectId, name_of};
 
-  // 5. `repository.away()` inside `Pass::TreeTargets`: pauses and resumes cleanly when back!
+  let format = advertised.format;
+  let zero = ObjectId::null(format);
+  let wrong_tree = make_tree(&[(b"100644", b"dir_as_file", empty_tree_id)]);
+  let wrong_commit = make_commit(
+    name_of(format, Kind::Tree, &wrong_tree).unwrap(),
+    &[],
+    "wrong\n",
+  );
+  let wrong_commit_id = name_of(format, Kind::Commit, &wrong_commit).unwrap();
+  let wrong_tag = make_tag(commit_id, "blob", "badtag");
+  let wrong_tag_id = name_of(format, Kind::Tag, &wrong_tag).unwrap();
+  let wrong_req = build_push_request(
+    format,
+    &[],
+    &[
+      (zero, wrong_commit_id, b"refs/heads/wrong"),
+      (zero, wrong_tag_id, b"refs/tags/badtag"),
+    ],
+    &[
+      (Kind::Blob, blob),
+      (Kind::Tree, empty_tree),
+      (Kind::Tree, tree),
+      (Kind::Commit, commit),
+      (Kind::Tree, &wrong_tree),
+      (Kind::Commit, &wrong_commit),
+      (Kind::Tag, &wrong_tag),
+    ],
+  );
+  let (accel_wrong, _, _) =
+    run_group_deferred(advertised, &wrong_req, repo, &mut unbounded(), repo);
+  assert!(
+    accel_wrong
+      .result
+      .unwrap()
+      .unwrap()
+      .outcomes
+      .iter()
+      .all(|o| !matches!(o, crate::receive::Outcome::Ok(_)))
+  );
+
+  let missing_parent = name_of(format, Kind::Commit, b"missing parent").unwrap();
+  let shallow_commit = make_commit(empty_tree_id, &[missing_parent], "shallow\n");
+  let shallow_id = name_of(format, Kind::Commit, &shallow_commit).unwrap();
+  let shallow_req = build_push_request(
+    format,
+    &[shallow_id],
+    &[(zero, shallow_id, b"refs/heads/shallow")],
+    &[(Kind::Tree, empty_tree), (Kind::Commit, &shallow_commit)],
+  );
+  let (accel_shallow, _, _) =
+    run_group_deferred(advertised, &shallow_req, repo, &mut unbounded(), repo);
+  assert!(String::from_utf8_lossy(&accel_shallow.written).contains("shallow update not allowed"));
+}
+
+/// Verifies `repository.away()` pause/resume inside `Pass::TreeTargets` and `TreeEdgeSet`
+/// admission-overflow fallback.
+fn assert_tree_targets_away_and_overflow() {
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+
   let format = ObjectFormat::Sha1;
   let zero = ObjectId::null(format);
   let repo_blob = b"existing repo blob\n".to_vec();
@@ -1496,8 +1531,11 @@ fn zero_reinflate_connectivity_handles_submodules_tags_partial_missing_shallow_a
     crate::pack::of_whole(format, [(Kind::Blob, repo_blob.as_slice())].into_iter()).unwrap();
   let repo = Repo::from_pack(&seed_pack);
   let thin_tree = make_tree(&[(b"100644", b"from_repo.txt", repo_blob_id)]);
-  let thin_tree_id = name_of(format, Kind::Tree, &thin_tree).unwrap();
-  let thin_commit = make_commit(thin_tree_id, &[], "thin\n");
+  let thin_commit = make_commit(
+    name_of(format, Kind::Tree, &thin_tree).unwrap(),
+    &[],
+    "thin\n",
+  );
   let thin_commit_id = name_of(format, Kind::Commit, &thin_commit).unwrap();
   let thin_req = build_push_request(
     format,
@@ -1515,80 +1553,65 @@ fn zero_reinflate_connectivity_handles_submodules_tags_partial_missing_shallow_a
   let mut site = MetaCountingSite::new(&away_repo);
   let mut batch = crate::unpack::DeferredBatch::default();
   let mut admission = unbounded();
-  let res = session
+  let crate::receive::DeferredInput::PackEnded(read) = session
     .input_deferred(&thin_req, &mut site, &mut admission, &mut batch)
-    .unwrap();
-  let crate::receive::DeferredInput::PackEnded(read) = res else {
+    .unwrap()
+  else {
     panic!("expected PackEnded");
   };
-  let group = crate::receive::verify_unpacked_group(format, admission.left(), batch.take());
-  let (settled, err) = session.settle_deferred_group(group, &away_repo, &mut admission);
-  assert!(err.is_none());
-  for item in settled {
-    let hold = item.hold;
-    site.record_settled(vec![crate::receive::SettledObject {
-      placed: item.placed,
-      content: item.content,
-      hold: admission.hold(0).unwrap(),
-    }]);
-    admission.release(hold);
-  }
+  let mut deferred_error = None;
+  flush_group_batch(
+    &mut session,
+    &mut site,
+    &mut admission,
+    &mut batch,
+    &mut deferred_error,
+  );
+  assert!(deferred_error.is_none());
   assert_eq!(
     session.finish_deferred(read, &mut site, &mut admission),
     Ok(true)
   );
   while session.is_resolving() {
     let mut clock = Still;
+    let quantum = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
     session
-      .resolve_turn_deferred(
-        &mut site,
-        &mut admission,
-        &mut batch,
-        (
-          u64::MAX,
-          crate::store::hook_view::Quantum {
-            clock: &mut clock,
-            ns: u64::MAX,
-          },
-        ),
-      )
+      .resolve_turn_deferred(&mut site, &mut admission, &mut batch, (u64::MAX, quantum))
       .unwrap();
   }
   site.counting.set(true);
   let mut clock = Still;
+  let quantum = crate::store::hook_view::Quantum {
+    clock: &mut clock,
+    ns: u64::MAX,
+  };
   assert_eq!(
-    session.check_turn_with(
-      (&away_repo, &site),
-      &mut admission,
-      crate::store::hook_view::Quantum {
-        clock: &mut clock,
-        ns: u64::MAX,
-      }
-    ),
-    Ok(false),
-    "Pass::TreeTargets must pause on repository.away()"
+    session.check_turn_with((&away_repo, &site), &mut admission, quantum),
+    Ok(false)
   );
   away_repo.back.set(true);
+  let quantum = crate::store::hook_view::Quantum {
+    clock: &mut clock,
+    ns: u64::MAX,
+  };
   assert_eq!(
-    session.check_turn_with(
-      (&away_repo, &site),
-      &mut admission,
-      crate::store::hook_view::Quantum {
-        clock: &mut clock,
-        ns: u64::MAX,
-      }
-    ),
-    Ok(true),
-    "Pass::TreeTargets must resume and complete once window is back"
+    session.check_turn_with((&away_repo, &site), &mut admission, quantum),
+    Ok(true)
   );
   assert_eq!(site.content_calls.get(), 0);
   assert_eq!(session.walk_counters().trees_skipped, 1);
   assert_eq!(session.walk_counters().tree_targets_verified, 1);
+  assert_tree_edges_overflow_fallback(&thin_req, &repo);
+}
 
-  // 6. Tight admission budget forcing `TreeEdgeSet` overflow -> graceful release & exact fallback!
+/// Verifies `TreeEdgeSet` releases all holds and falls back cleanly under tight admission.
+fn assert_tree_edges_overflow_fallback(thin_req: &[u8], repo: &Repo) {
   let mut tight = crate::Admission::new(4096);
   let (tight_res, tight_counters, _) =
-    run_group_deferred(&ADVERTISED, &thin_req, &repo, &mut tight, &repo);
+    run_group_deferred(&ADVERTISED, thin_req, repo, &mut tight, repo);
   assert!(
     tight_res
       .result
@@ -1596,11 +1619,233 @@ fn zero_reinflate_connectivity_handles_submodules_tags_partial_missing_shallow_a
       .unwrap()
       .outcomes
       .iter()
-      .all(|o| matches!(o, crate::receive::Outcome::Ok(_))),
-    "overflow fallback must still verify and accept valid push"
+      .all(|o| matches!(o, crate::receive::Outcome::Ok(_)))
   );
-  assert_eq!(
-    tight_counters.trees_skipped, 0,
-    "tight admission must trigger TreeEdgeSet overflow fallback"
+  assert_eq!(tight_counters.trees_skipped, 0);
+}
+
+/// Wave-3 edge-case oracle: verifies zero-reinflate connectivity matches naive `Session::input`
+/// across submodules/gitlinks, annotated tags (valid and wrong-kind), multi-command partial
+/// missing-blob fallback, wrong-kind tree entries, shallow commits, SHA-256 repos, `TreeEdgeSet`
+/// admission-overflow fallback, and `repository.away()` pause/resume inside `Pass::TreeTargets`.
+#[test]
+fn zero_reinflate_connectivity_handles_submodules_tags_partial_missing_shallow_away_and_overflow() {
+  for format in [
+    crate::object_name::ObjectFormat::Sha1,
+    crate::object_name::ObjectFormat::Sha256,
+  ] {
+    assert_zero_reinflate_cases_for_format(format);
+  }
+  assert_tree_targets_away_and_overflow();
+}
+
+/// Feeds `request` in pipelined overlap mode so `OFS_DELTA`/`REF_DELTA` entries enter `Waiting`.
+fn feed_overlap_for_double_buf(
+  session: &mut Session<'static, &'static super::HideRefs>,
+  site: &mut DeferredSite<'_>,
+  admission: &mut crate::Admission,
+  request: &[u8],
+) -> Result<bool, crate::receive::Refusal> {
+  let mut pending = crate::unpack::DeferredBatch::default();
+  let mut in_flight: Vec<crate::unpack::Unverified> = Vec::new();
+  let mut deferred_error: Option<crate::unpack::Refusal> = None;
+  let mut checked = Ok(false);
+  for piece in request.chunks(37) {
+    match session.input_deferred(piece, site, admission, &mut pending) {
+      Ok(crate::receive::DeferredInput::More) => {
+        if !pending.is_empty() {
+          settle_items(
+            session,
+            site,
+            admission,
+            core::mem::take(&mut in_flight),
+            &mut deferred_error,
+          );
+          in_flight = pending.take();
+        }
+      }
+      Ok(crate::receive::DeferredInput::Ready) => return Ok(true),
+      Ok(crate::receive::DeferredInput::PackEnded(read)) => {
+        settle_items(
+          session,
+          site,
+          admission,
+          core::mem::take(&mut in_flight),
+          &mut deferred_error,
+        );
+        settle_items(
+          session,
+          site,
+          admission,
+          pending.take(),
+          &mut deferred_error,
+        );
+        let read = deferred_error.take().map_or(read, Err);
+        return session.finish_deferred(read, site, admission);
+      }
+      Err(err) => {
+        for obj in core::mem::take(&mut in_flight) {
+          admission.release(obj.hold);
+        }
+        pending.release_all(admission);
+        return Err(err);
+      }
+    }
+  }
+  if checked == Ok(false) {
+    settle_items(
+      session,
+      site,
+      admission,
+      core::mem::take(&mut in_flight),
+      &mut deferred_error,
+    );
+    settle_items(
+      session,
+      site,
+      admission,
+      pending.take(),
+      &mut deferred_error,
+    );
+    checked = match deferred_error.take() {
+      Some(err) => session.finish_deferred(Err(err), site, admission),
+      None => session.end_into(site, admission),
+    };
+  }
+  checked
+}
+
+/// Drives double-buffered `resolve_turn_deferred` mirroring `ReceivePack::resolve_step_pipelined`.
+fn drive_double_buffered_resolve(
+  session: &mut Session<'static, &'static super::HideRefs>,
+  site: &mut DeferredSite<'_>,
+  admission: &mut crate::Admission,
+) -> u64 {
+  let mut pending = crate::unpack::DeferredBatch::default();
+  let mut in_flight: Vec<crate::unpack::Unverified> = Vec::new();
+  let mut deferred_error: Option<crate::unpack::Refusal> = None;
+  let mut clock = super::Ticking(0);
+  let mut need_settles = 0u64;
+  while session.is_resolving() {
+    let had_in_flight = !in_flight.is_empty();
+    let quantum = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: 0,
+    };
+    let outcome = session
+      .resolve_turn_deferred(site, admission, &mut pending, (1, quantum))
+      .unwrap();
+    settle_items(
+      session,
+      site,
+      admission,
+      core::mem::take(&mut in_flight),
+      &mut deferred_error,
+    );
+    if let Some(err) = deferred_error.take() {
+      pending.release_all(admission);
+      session.finish_resolving_with_error(err, site, admission);
+      break;
+    }
+    match outcome {
+      crate::unpack::DeferredResolve::Failed(err) => {
+        pending.release_all(admission);
+        session.finish_resolving_with_error(err, site, admission);
+        break;
+      }
+      crate::unpack::DeferredResolve::Done => {
+        settle_items(
+          session,
+          site,
+          admission,
+          pending.take(),
+          &mut deferred_error,
+        );
+        if let Some(err) = deferred_error.take() {
+          session.finish_resolving_with_error(err, site, admission);
+        }
+        break;
+      }
+      crate::unpack::DeferredResolve::Away => {
+        settle_items(
+          session,
+          site,
+          admission,
+          pending.take(),
+          &mut deferred_error,
+        );
+      }
+      crate::unpack::DeferredResolve::NeedSettle => {
+        need_settles = need_settles.saturating_add(1);
+        if had_in_flight && !pending.is_empty() {
+          in_flight = pending.take();
+        } else {
+          settle_items(
+            session,
+            site,
+            admission,
+            pending.take(),
+            &mut deferred_error,
+          );
+        }
+      }
+      crate::unpack::DeferredResolve::Batch => {
+        if !pending.is_empty() {
+          in_flight = pending.take();
+        }
+      }
+    }
+  }
+  while session.is_checking() {
+    let quantum = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
+    if session
+      .check_turn_with((&*site, &*site), admission, quantum)
+      .unwrap()
+    {
+      break;
+    }
+  }
+  need_settles
+}
+
+/// Wave-3 double-buffered `resolve_step_pipelined` oracle: simulates holding Batch N in flight
+/// while Batch N+1 resolves waiting deltas (`resolve_turn_deferred` with `target = 1`), exercising
+/// `DeferredResolve::Batch`, `DeferredResolve::NeedSettle`, thin outside bases, and exact
+/// pack-order error precedence (`deferred_error` in `in_flight` vs `DeferredResolve::Failed`).
+#[test]
+fn double_buffered_deferred_resolve_matches_serial_and_preserves_pack_order_errors() {
+  let mut total_need_settle = 0u64;
+  for scenario in scenarios() {
+    let repository = Repo::from_pack(scenario.before_pack);
+    let serial = fed_in_pieces(scenario.request, 61, &repository);
+    let mut admission = unbounded();
+    let mut session = Session::new(&ADVERTISED, &HIDDEN);
+    let mut site = DeferredSite {
+      repository: &repository,
+      kept: std::collections::BTreeMap::new(),
+    };
+    let checked =
+      feed_overlap_for_double_buf(&mut session, &mut site, &mut admission, scenario.request);
+    if checked == Ok(true) {
+      total_need_settle = total_need_settle.saturating_add(drive_double_buffered_resolve(
+        &mut session,
+        &mut site,
+        &mut admission,
+      ));
+    }
+    let mut written = Vec::new();
+    let result = checked.and_then(|_| {
+      let mut policy = git_policy(&repository);
+      session.answer_with(&mut policy, Some(&site), &mut written, &mut admission)
+    });
+    assert_eq!(written, serial.written, "double-buf {}", scenario.name);
+    assert_eq!(result, serial.result, "double-buf {}", scenario.name);
+  }
+  assert!(
+    total_need_settle > 0,
+    "non-vacuity: double-buffered resolve must hit NeedSettle"
   );
 }

@@ -239,6 +239,12 @@ pub struct HeldObject {
   pub at: HeldAt,
 }
 
+/// Precomputed raw entry span, IEEE CRC32, and optional delta base id for a placed pack object.
+pub(crate) type PrecomputedEntry = (u64, u32, Option<ObjectId>);
+
+/// One placed pack object yielded by [`Push::placed_after`].
+pub(crate) type PlacedRecord = (ObjectId, u8, u64, u64, Option<PrecomputedEntry>);
+
 /// Precomputed raw pack entry metadata captured once while unpacking (`unpack::Reader`) so
 /// staging serves `(raw_len, crc, base)` without re-reading headers or re-hashing the packfile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1035,7 +1041,7 @@ impl Push {
   pub(crate) fn placed_after(
     &self,
     after: Option<&ObjectId>,
-  ) -> impl Iterator<Item = (ObjectId, u8, u64, u64, Option<(u64, u32, Option<ObjectId>)>)> + '_ {
+  ) -> impl Iterator<Item = PlacedRecord> + '_ {
     let from = after.map_or(Bound::Unbounded, Bound::Excluded);
     self.placed.range((from, Bound::Unbounded)).map(|(id, p)| {
       (
@@ -1607,20 +1613,26 @@ mod tests {
     ),
   ];
 
+  /// Outside base objects indexed by id for thin-pack CRC oracle tests.
+  type OutsideMap = BTreeMap<ObjectId, (Kind, Vec<u8>)>;
+
+  /// Captured unpack entry fields recorded by [`OracleSite`].
+  struct OracleEntry {
+    offset: u64,
+    stored: u64,
+    crc: u32,
+    kind: Kind,
+    id: ObjectId,
+    base: Option<ObjectId>,
+    depth: u64,
+    content: Vec<u8>,
+  }
+
   /// In-memory keeper + outside-base site for unpack CRC oracle tests.
   struct OracleSite {
-    outside: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    outside: OutsideMap,
     kept: BTreeMap<ObjectId, Vec<u8>>,
-    entries: Vec<(
-      u64,
-      u64,
-      u32,
-      Kind,
-      ObjectId,
-      Option<ObjectId>,
-      u64,
-      Vec<u8>,
-    )>,
+    entries: Vec<OracleEntry>,
   }
 
   impl Outside for OracleSite {
@@ -1644,16 +1656,16 @@ mod tests {
       admission: &mut Admission,
     ) -> Result<(), unpack::Refusal> {
       self.kept.insert(object.id, object.content.to_vec());
-      self.entries.push((
-        object.offset,
-        object.stored,
-        object.crc,
-        object.kind,
-        object.id,
-        object.chain.map(|c| c.base),
-        object.chain.map_or(0, |c| c.depth),
-        object.content.to_vec(),
-      ));
+      self.entries.push(OracleEntry {
+        offset: object.offset,
+        stored: object.stored,
+        crc: object.crc,
+        kind: object.kind,
+        id: object.id,
+        base: object.chain.map(|c| c.base),
+        depth: object.chain.map_or(0, |c| c.depth),
+        content: object.content.to_vec(),
+      });
       admission.release(hold);
       Ok(())
     }
@@ -1733,7 +1745,7 @@ mod tests {
 
   /// Writes a custom pack carrying whole, `OFS_DELTA`, in-pack `REF_DELTA`, thin `REF_DELTA`,
   /// and duplicate entries so every representation is covered by the CRC oracle.
-  fn build_mixed_pack(format: ObjectFormat) -> (Vec<u8>, BTreeMap<ObjectId, (Kind, Vec<u8>)>) {
+  fn build_mixed_pack(format: ObjectFormat) -> (Vec<u8>, OutsideMap) {
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
@@ -1891,7 +1903,17 @@ mod tests {
       reader.read_into(chunk, &mut admission, &mut site).unwrap();
     }
     reader.finish_into(&mut admission, &mut site).unwrap();
-    for (offset, stored, crc, kind, id, base, depth, content) in site.entries {
+    for OracleEntry {
+      offset,
+      stored,
+      crc,
+      kind,
+      id,
+      base,
+      depth,
+      content,
+    } in site.entries
+    {
       let incoming = Incoming {
         kind,
         claimed: Some(id),
@@ -1900,7 +1922,7 @@ mod tests {
       };
       push
         .admit_placed_named_with_entry::<Infallible>(
-          &mut store,
+          &store,
           (incoming, offset),
           id,
           (stored, crc, base),
@@ -2001,7 +2023,7 @@ mod tests {
   /// pack (whole, `OFS_DELTA`, in-pack `REF_DELTA`, thin `REF_DELTA`, duplicate, and 1-byte
   /// streaming) through both synchronous and deferred paths, plus hostile truncated/corrupt packs.
   /// Expect: precomputed `(raw_len, crc32, base)` matches `compute_entry_of` (`read_entry_header`
-  /// + `packed::raw_crc`) byte-for-byte on every object, non-vacuity counter advances for every
+  /// and `packed::raw_crc`) byte-for-byte on every object, non-vacuity counter advances for every
   /// placed object, and corrupt/truncated packs are refused cleanly.
   #[test]
   fn unpack_captured_entry_crc_matches_raw_crc_oracle_across_all_representations() {
@@ -2090,7 +2112,17 @@ mod tests {
       .read_into(&mixed_pack, &mut admission, &mut site)
       .unwrap();
     reader.finish_into(&mut admission, &mut site).unwrap();
-    for (offset, stored, crc, kind, id, base, depth, content) in site.entries {
+    for OracleEntry {
+      offset,
+      stored,
+      crc,
+      kind,
+      id,
+      base,
+      depth,
+      content,
+    } in site.entries
+    {
       let incoming = Incoming {
         kind,
         claimed: Some(id),
@@ -2099,7 +2131,7 @@ mod tests {
       };
       push
         .admit_placed_named_with_entry::<Infallible>(
-          &mut store,
+          &store,
           (incoming, offset),
           id,
           (stored, crc, base),
@@ -2175,7 +2207,17 @@ mod tests {
         .unwrap();
       reader.finish_into(&mut admission, &mut site).unwrap();
       let mut pushed_ids = Vec::new();
-      for (offset, stored, crc, kind, id, base, depth, content) in site.entries {
+      for OracleEntry {
+        offset,
+        stored,
+        crc,
+        kind,
+        id,
+        base,
+        depth,
+        content,
+      } in site.entries
+      {
         if repo.object(&store, &id).is_some() {
           push.entry_at(offset, id);
           continue;
@@ -2189,7 +2231,7 @@ mod tests {
         };
         push
           .admit_placed_named_with_entry::<Infallible>(
-            &mut store,
+            &store,
             (incoming, offset),
             id,
             (stored, crc, base),

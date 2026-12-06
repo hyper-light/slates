@@ -1055,41 +1055,112 @@ impl<P> ReceivePack<P> {
       .min(room_cap.max(meta.window_bytes))
   }
 
-  /// Runs one multi-shard batch of deferred waiting-delta resolution: applies ready deltas into
-  /// `pending_batch` cooperatively on the owner shard, scatters SHA-1DC + BLAKE3 + fsck +
-  /// commit/tag parse across all daemon shards, settles the batch in pack order, and brings back
-  /// any let-go pack window before returning whether resolution is finished.
+  /// Runs one double-buffered multi-shard step of deferred waiting-delta resolution: applies ready
+  /// deltas into `pending_batch` cooperatively on the owner shard while the previous `in_flight`
+  /// batch verifies across remote shards, flushes `in_flight` in exact pack order before launching
+  /// `pending_batch` (`include_origin = false` when scattering remotely), and drains all in-flight
+  /// work cleanly on `Done`, `Away`, `Failed`, or error.
   pub(crate) async fn resolve_step_pipelined<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
   ) -> Option<Result<bool, PushFailed>> {
+    let had_in_flight = self.in_flight.is_some();
     let (outcome, meta) = match lender.lend(|state| self.resolve_deferred_on_shard(state))? {
       Ok(step) => step,
       Err(failed) => {
+        self.in_flight = None;
         self.pending_batch.release_all(&mut self.admission);
         return Some(Err(failed));
       }
     };
-    if !self.pending_batch.is_empty() {
-      let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-      self.launch_pending(&meta, scatter_remote, true);
-      self.flush_in_flight(lender).await?;
-    }
+    self.flush_in_flight(lender).await?;
     if let Some(err) = self.deferred_error.take() {
+      self.pending_batch.release_all(&mut self.admission);
       lender.lend(|state| self.finish_resolving_error_on_shard(state, err))?;
       return Some(Ok(true));
     }
+    self
+      .finish_resolve_outcome(lender, outcome, &meta, had_in_flight)
+      .await
+  }
+
+  /// Dispatches `pending_batch` and advances resolution according to `outcome` after the previous
+  /// `in_flight` batch has been settled.
+  async fn finish_resolve_outcome<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    outcome: slates_git::unpack::DeferredResolve,
+    meta: &DispatchMeta,
+    had_in_flight: bool,
+  ) -> Option<Result<bool, PushFailed>> {
     match outcome {
-      slates_git::unpack::DeferredResolve::Done => Some(Ok(true)),
+      slates_git::unpack::DeferredResolve::Failed(err) => {
+        self.pending_batch.release_all(&mut self.admission);
+        lender.lend(|state| self.finish_resolving_error_on_shard(state, err))?;
+        Some(Ok(true))
+      }
+      slates_git::unpack::DeferredResolve::Done => {
+        let _ = self.flush_pending_sync(lender, meta).await?;
+        Some(Ok(true))
+      }
       slates_git::unpack::DeferredResolve::Away => {
+        if self.flush_pending_sync(lender, meta).await? {
+          return Some(Ok(true));
+        }
         self.bring_back_waited().await;
         Some(Ok(false))
       }
-      slates_git::unpack::DeferredResolve::Batch => {
+      slates_git::unpack::DeferredResolve::NeedSettle
+      | slates_git::unpack::DeferredResolve::Batch => {
+        let allow_async = outcome == slates_git::unpack::DeferredResolve::Batch || had_in_flight;
+        if self
+          .launch_or_flush_pending(lender, meta, allow_async)
+          .await?
+        {
+          return Some(Ok(true));
+        }
         slates_rt::futures::yield_now().await;
         Some(Ok(false))
       }
     }
+  }
+
+  /// Launches `pending_batch` asynchronously onto remote workers (`include_origin = false`) when
+  /// `allow_async` and multi-shard remote scattering apply, otherwise flushes synchronously.
+  async fn launch_or_flush_pending<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    meta: &DispatchMeta,
+    allow_async: bool,
+  ) -> Option<bool> {
+    if self.pending_batch.is_empty() {
+      return Some(false);
+    }
+    let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
+    if allow_async && scatter_remote && meta.shards.len() > 1 {
+      self.launch_pending(meta, true, false);
+      return Some(false);
+    }
+    self.flush_pending_sync(lender, meta).await
+  }
+
+  /// Synchronously scatters and settles `pending_batch` (if non-empty) and finishes resolving
+  /// with any deferred collision error; returns `Some(true)` if resolution ended on error.
+  async fn flush_pending_sync<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    meta: &DispatchMeta,
+  ) -> Option<bool> {
+    if !self.pending_batch.is_empty() {
+      let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
+      self.launch_pending(meta, scatter_remote, true);
+      self.flush_in_flight(lender).await?;
+    }
+    if let Some(err) = self.deferred_error.take() {
+      lender.lend(|state| self.finish_resolving_error_on_shard(state, err))?;
+      return Some(true);
+    }
+    Some(false)
   }
 
   /// Owner-shard paced step of [`Self::resolve_step_pipelined`]: applies waiting deltas into

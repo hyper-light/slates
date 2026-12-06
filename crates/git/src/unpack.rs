@@ -684,11 +684,19 @@ struct PendingName {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeferredResolve {
   /// Produced unverified objects in `batch` (or hit target/quantum) ready for multi-shard
-  /// verification and settling via [`Reader::settle_named`] before the next turn.
+  /// verification and settling via [`Reader::settle_named`]; more ready work remains so the caller
+  /// may overlap verification of the previous batch with delta application of the next.
   Batch,
+  /// Cannot advance further until in-flight [`State::PendingName`] entries settle (e.g., a child
+  /// delta awaits an in-flight base or all in-pack deltas finished before probing outside bases).
+  NeedSettle,
   /// Paused because a base object lies in a let-go pack window; caller must settle any objects
   /// already placed in `batch` and bring back the window before calling again.
   Away,
+  /// Resolution met an unpack refusal while earlier [`State::PendingName`] entries are still in
+  /// flight: caller must settle any in-flight batch first (so earlier pack-order collision errors
+  /// take precedence) and then finish resolving with this refusal if no earlier error occurred.
+  Failed(Refusal),
   /// Every waiting delta is resolved and settled; caller may finish the pack.
   Done,
 }
@@ -876,6 +884,8 @@ pub struct Reader<'index, L: Locate + ?Sized = NoIndex> {
   objects: Option<u32>,
   /// Every entry read, in pack order.
   entries: Vec<Record>,
+  /// Count of entries currently in [`State::PendingName`] awaiting [`Reader::settle_named`].
+  pending_names: usize,
   /// The keeper of a pack read whole into memory ([`Reader::read`]).
   held: Held,
   /// The waiting deltas' resolution under way between turns ([`Reader::resolve_turn`]), once the pack is whole.
@@ -956,6 +966,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       remaining: 0,
       objects: None,
       entries: Vec::new(),
+      pending_names: 0,
       held: Held::default(),
       resolving: None,
       inflating: Vec::new(),
@@ -1176,6 +1187,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         id,
         chain,
       });
+      self.pending_names = self.pending_names.saturating_sub(1);
     }
     if let Some(resolving) = &mut self.resolving {
       let _ = list_children_for_key(
@@ -1187,6 +1199,11 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       );
     }
     Some(chain)
+  }
+
+  /// Number of pack entries currently in [`State::PendingName`] awaiting [`Reader::settle_named`].
+  pub fn pending_names(&self) -> usize {
+    self.pending_names
   }
 
   /// Reads from `rest` what the stage takes next in deferred-naming mode.
@@ -1237,6 +1254,9 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let stored = self.at.saturating_sub(data.began);
     let at = self.entries.len();
     let (record, unverified) = self.record_deferred(at, data, stored, (admission, keep, batch))?;
+    if matches!(record.state, State::PendingName(_)) {
+      self.pending_names = self.pending_names.saturating_add(1);
+    }
     self.entries.push(record);
     if let Some(unverified) = unverified {
       batch.push(unverified);
@@ -1924,7 +1944,11 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       return Err(Refusal::Truncated { at: self.at });
     }
     let Some(mut resolving) = self.init_resolving(admission)? else {
-      return Ok(DeferredResolve::Done);
+      return Ok(if !batch.is_empty() || self.pending_names > 0 {
+        DeferredResolve::NeedSettle
+      } else {
+        DeferredResolve::Done
+      });
     };
     let step = self.resolve_deferred_loop(
       &mut resolving,
@@ -1935,8 +1959,8 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     if step != DeferredResolve::Done {
       return Ok(step);
     }
-    if !batch.is_empty() {
-      return Ok(DeferredResolve::Batch);
+    if !batch.is_empty() || self.pending_names > 0 {
+      return Ok(DeferredResolve::NeedSettle);
     }
     let first = self
       .entries
@@ -1971,7 +1995,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
           (admission, &mut *keep, batch),
         )? {
           DeferredUnit::Continue => continue,
-          DeferredUnit::NeedSettle => return Ok(DeferredResolve::Batch),
+          DeferredUnit::NeedSettle => return Ok(DeferredResolve::NeedSettle),
           DeferredUnit::Away => return Ok(DeferredResolve::Away),
         }
       }
@@ -1984,8 +2008,8 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       if let Some((key, child)) = resolving.waiting.get(resolving.outside).copied() {
         // Settle every in-pack PendingName object (and queue its Key::Id children) before probing
         // outside repository bases, preserving exact serial resolution semantics on thin packs.
-        if !batch.is_empty() {
-          return Ok(DeferredResolve::Batch);
+        if !batch.is_empty() || self.pending_names > 0 {
+          return Ok(DeferredResolve::NeedSettle);
         }
         if self.resolve_outside_unit_deferred(
           (key, child),
@@ -2107,6 +2131,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         depth,
       }),
     );
+    self.pending_names = self.pending_names.saturating_add(1);
     if let State::Waiting(old) = prev {
       keep.release(old.hold, admission);
     }
@@ -2231,6 +2256,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         depth: 1,
       }),
     );
+    self.pending_names = self.pending_names.saturating_add(1);
     if let State::Waiting(old) = prev {
       keep.release(old.hold, admission);
     }
