@@ -24,6 +24,7 @@ use slates_ipc::protocol::{
   PolicyRule, PolicyWho, ReplyBody, RequestBody, VcsTool,
 };
 use slates_rt::tcp::{Ipv4Addr, SocketAddrV4};
+use slates_vfs::clock::Clock;
 
 use super::{
   EdgeCache, GIT_INFO_REFS_CACHE_HITS, GIT_LS_REFS_CACHE_HITS, GIT_PACK_CACHE_EVICTIONS,
@@ -70,6 +71,8 @@ const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shape: room large enough for wire rendering in oracle tests.
 const ORACLE_ROOM: u64 = 1 << 20;
+/// Shape: client id used for synthetic transactional ring-verb and channel revocation checks.
+const RING_CLIENT_ID: u32 = 91;
 
 fn owner_principal() -> Principal {
   Principal::Uid {
@@ -2230,29 +2233,485 @@ fn incremental_fetch_skips_visibility_digest() {
   );
 }
 
-/// R1 remediation P3 + poller lifecycle checks:
-/// Do: construct `EdgeCache::create_for_edge` across 1-shard and 4-shard derived `DaemonConfig`s
-/// and restart an edge's cache and generation poller on the same shard twice.
-/// Expect: derived edge sizing produces positive slot counts and capacities scaling with config
-/// without picked magic numbers, and poller replacement leaves no duplicate stale poller behind.
+/// Runs `body` on `REPO_PARTITION` through the transactional client-ring path
+/// (`verbs::run_recorded_for_test` -> `commit_settled`) inside one shard step, proving the
+/// partition generation advances and `repo`'s cached ref snapshot becomes stale BEFORE returning
+/// from the transaction (while `verbs::dispatch` saw an uncommitted transaction and before
+/// `try_with_state`'s close hook or any next-step poller runs), with zero stale `200` HTTP reads
+/// on non-owner shards in-step.
+fn assert_transactional_same_step_invalidation(
+  daemon: &Daemon,
+  port: u16,
+  repo: &str,
+  sequence: u32,
+  body: RequestBody,
+  probe: Option<(&str, &[u8], &str)>,
+) -> ReplyBody {
+  let repo_in_step = repo.to_owned();
+  let probe_owned =
+    probe.map(|(tok, req, marker)| (tok.to_owned(), req.to_vec(), marker.to_owned()));
+  let (reply, gen_before, gen_after, fresh_before, fresh_after, stale_hits) =
+    crate::daemon::observe_at(daemon, REPO_PARTITION, move |state| {
+      let gen_before = super::partition_gen(REPO_PARTITION);
+      let fresh_before = has_fresh_ref_snapshot(&repo_in_step);
+      let req_id = slates_wire::request::RequestId {
+        client: RING_CLIENT_ID,
+        sequence,
+      };
+      let reply = crate::verbs::run_recorded_for_test(
+        state,
+        (state.origin_anchor.0, req_id),
+        &owner_principal(),
+        body,
+      )
+      .expect("transactional ring verb completed immediately");
+      let gen_after = super::partition_gen(REPO_PARTITION);
+      let fresh_after = has_fresh_ref_snapshot(&repo_in_step);
+      let stale_hits = probe_owned.map_or(0, |(tok, req, marker)| {
+        (0..4)
+          .filter_map(|_| {
+            try_upload_pack_bounded(port, &repo_in_step, &tok, &req, Duration::from_millis(120))
+          })
+          .filter(|(st, out)| *st == 200 && String::from_utf8_lossy(out).contains(&marker))
+          .count()
+      });
+      (
+        reply,
+        gen_before,
+        gen_after,
+        fresh_before,
+        fresh_after,
+        stale_hits,
+      )
+    });
+  assert!(
+    fresh_before,
+    "non-vacuity: ref snapshot must be warm before transactional ring verb"
+  );
+  assert!(
+    gen_after > gen_before && !fresh_after,
+    "commit_settled must invalidate cache synchronously before reply: gen {gen_before}->{gen_after}, fresh_after={fresh_after}"
+  );
+  assert_eq!(
+    stale_hits, 0,
+    "non-owner shards must serve zero stale 200 responses in-step after transactional commit"
+  );
+  reply
+}
+
+/// Revokes `cred_id` through the production `credentials::revoke_in_region` path from shard 0
+/// (off `cred_partition`), returning the reply and `(gen_before, gen_after)` sampled immediately
+/// upon `revoke_in_region` returning.
+fn revoke_credential_in_region(
+  daemon: &Daemon,
+  cred_id: [u8; 32],
+  cred_partition: usize,
+) -> (ReplyBody, u64, u64) {
+  let proof = crate::daemon::observe_at(daemon, cred_partition, move |state| {
+    crate::credentials::revoke_proof(&state.issuer_secret, &cred_id)
+  });
+  let origin = daemon.shards()[0].0;
+  let owner = daemon.shards()[cred_partition].0;
+  let (tx, rx) = std::sync::mpsc::channel();
+  crate::daemon::observe_at(daemon, 0, move |_state| {
+    let gen_before = super::partition_gen(cred_partition);
+    let budget = crate::fleet::live_budget();
+    let spawned = slates_rt::futures::spawn(async move {
+      let reply = crate::credentials::revoke_in_region(
+        origin,
+        owner,
+        (owner_principal(), cred_id, proof),
+        budget,
+      )
+      .await;
+      let gen_after = super::partition_gen(cred_partition);
+      let _ = tx.send((reply, gen_before, gen_after));
+    });
+    if let Ok(task) = spawned {
+      let _ = slates_rt::futures::detach(task);
+    }
+  });
+  rx.recv_timeout(SOCKET_TIMEOUT)
+    .expect("revoke_in_region completed")
+}
+
+/// Seats a test client channel on `state` and returns its handle plus the client's mapping.
+fn seat_test_channel(
+  state: &mut crate::state::ShardState,
+  client_id: u32,
+  principal: Principal,
+) -> (
+  slates_mem::Handle<crate::state::ClientSlot>,
+  slates_ipc::ClientRegion,
+) {
+  static REGIONS: AtomicU32 = AtomicU32::new(0);
+  let name = format!(
+    "slates-cr-git-cache-{}-{}",
+    std::process::id(),
+    REGIONS.fetch_add(1, Ordering::Relaxed)
+  );
+  #[cfg(target_os = "macos")]
+  let region = {
+    let mut created =
+      slates_ipc::ClientRegion::create(&name, client_id, state.shard, state.config.region)
+        .expect("client region");
+    created.unlink_name().expect("unlink region");
+    created
+  };
+  #[cfg(not(target_os = "macos"))]
+  let region = slates_ipc::ClientRegion::create(&name, client_id, state.shard, state.config.region)
+    .expect("client region");
+  #[cfg(unix)]
+  let client = region.open_again().expect("open client mapping");
+  #[cfg(windows)]
+  let client = {
+    let (handoff, len) = region.handoff().expect("region handoff");
+    slates_ipc::ClientRegion::open(&handoff, len).expect("open client mapping")
+  };
+  let seat = state
+    .clients
+    .insert(crate::state::ClientSlot {
+      status_pages: crate::status_pages::StatusPages::default(),
+      end: slates_ipc::DaemonEnd::new(region),
+      principal,
+      client_id,
+      pid: 0,
+      retiring: false,
+      watch: None,
+      proven: true,
+      control: None,
+      revoked: false,
+      consumer_policy: None,
+      identities: None,
+      owner_route: None,
+      read_ahead: None,
+      read_ahead_pending: 0,
+      remote_volumes: Vec::new(),
+      maps_sent: std::collections::BTreeSet::new(),
+    })
+    .expect("insert client slot");
+  (seat, client)
+}
+
+/// Enrolls a consumer on `REPO_PARTITION` via `run_recorded_for_test` and revokes it through the
+/// production `verbs::serve` -> `RequestBody::Revoke` -> `revoke_everywhere` channel path from
+/// shard 0, returning `(reply, gen_before, gen_after, fresh_after)` sampled once `Revoked` arrives.
+fn revoke_consumer_via_channel(daemon: &Daemon, repo: &str) -> (ReplyBody, u64, u64, bool) {
+  let (consumer, revoke_proof) = crate::daemon::observe_at(daemon, REPO_PARTITION, move |state| {
+    let enroll_proof = crate::landing::enroll_proof(&state.issuer_secret, OWNER_UID);
+    let req_id = slates_wire::request::RequestId {
+      client: RING_CLIENT_ID,
+      sequence: 10,
+    };
+    let reply = crate::verbs::run_recorded_for_test(
+      state,
+      (state.origin_anchor.0, req_id),
+      &owner_principal(),
+      RequestBody::Enroll {
+        account: OWNER_UID,
+        proof: enroll_proof,
+      },
+    )
+    .expect("enroll consumer");
+    let ReplyBody::Enrolled { consumer, .. } = reply else {
+      panic!("expected Enrolled reply, got {reply:?}");
+    };
+    let proof = crate::landing::revoke_proof(&state.issuer_secret, consumer);
+    (consumer, proof)
+  });
+  let (seat, mut client_region) = crate::daemon::observe_at(daemon, 0, move |state| {
+    seat_test_channel(state, RING_CLIENT_ID.saturating_add(1), owner_principal())
+  });
+  let req_id = slates_wire::request::RequestId {
+    client: RING_CLIENT_ID.saturating_add(1),
+    sequence: 1,
+  };
+  let body = RequestBody::Revoke {
+    consumer,
+    proof: revoke_proof,
+  };
+  let slot = slates_ipc::protocol::pack(
+    &mut client_region,
+    slates_ipc::protocol::Direction::Request,
+    0,
+    req_id.word(),
+    &body,
+  )
+  .expect("pack RequestBody::Revoke");
+  let request = slates_ipc::Request {
+    request: slot.request,
+    kind: slot.kind,
+    payload: slot.payload,
+  };
+  let mut end = slates_ipc::ClientEnd::new(client_region);
+  let (served_forwarded, gen_before) = crate::daemon::observe_at(daemon, 0, move |state| {
+    let gen_before = super::partition_gen(REPO_PARTITION);
+    let now = state.clock.monotonic_ns();
+    let served = crate::verbs::serve(state, seat, &request, now);
+    (
+      matches!(served, crate::verbs::Served::Forwarded),
+      gen_before,
+    )
+  });
+  assert!(
+    served_forwarded,
+    "RequestBody::Revoke must route through the channel revoke_everywhere task"
+  );
+  let raw_reply = end
+    .wait(Some(crate::daemon::OBSERVE_BUDGET_NS))
+    .expect("channel reply arrived");
+  let reply: ReplyBody =
+    slates_ipc::protocol::unpack(end.region(), raw_reply.kind, &raw_reply.payload)
+      .expect("unpack Revoked");
+  let repo_check = repo.to_owned();
+  let (gen_after, fresh_after) = crate::daemon::observe_at(daemon, 0, move |_state| {
+    (
+      super::partition_gen(REPO_PARTITION),
+      has_fresh_ref_snapshot(&repo_check),
+    )
+  });
+  (reply, gen_before, gen_after, fresh_after)
+}
+
+/// R2 P4 behavioral guard for `verbs::commit_settled` and production channel revocation paths:
+/// Do: warm `ls-refs` and credential caches across shards, then (1) run `RetireBranch`,
+/// `SetRepositoryPolicy`, and `DestroyRepository` through transactional `verbs::run_recorded_for_test`
+/// (`commit_settled`), (2) revoke a hot reader token via `credentials::revoke_in_region`, and
+/// (3) revoke an enrolled consumer on `REPO_PARTITION` via `verbs::serve` (`RequestBody::Revoke` ->
+/// `revoke_everywhere`).
+/// Expect: every transactional ring commit invalidates the edge cache synchronously before returning
+/// (failing if the `commit_settled` hook is removed) with zero stale in-step HTTP reads, credential
+/// revocation advances its partition generation synchronously before returning and turns HTTP into
+/// `401` across all shards, and consumer revocation advances `REPO_PARTITION`'s generation and
+/// clears the warm ref snapshot before `ReplyBody::Revoked` lands.
+#[test]
+fn transactional_ring_verbs_and_channel_revocations_invalidate_synchronously() {
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+  let reader_token = non_control_reader_token();
+  let reader_cred_id = enroll_token(&daemon, &reader_token, READER_UID, None);
+  let cred_partition = usize::from(crate::credentials::owner_of(
+    &reader_cred_id,
+    usize::from(SHARDS),
+  ));
+  assert_ne!(cred_partition, 0, "reader token must live off shard 0");
+  set_policy(&daemon, &repo, 0, allow_reader_rule("refs/heads/*"));
+
+  let (b1_id, b1) = git_object(Kind::Blob, b"ring-v1\n");
+  let (t1_id, t1) = git_object(Kind::Tree, &tree_body(&[("f.txt", b1_id)]));
+  let (c1_id, c1) = git_object(
+    Kind::Commit,
+    &commit_body(t1_id, None, 1_700_050_000, "ring-v1"),
+  );
+  let c1_hex = c1_id.to_string();
+  let push = build_push_request(
+    &[
+      (ZERO_SHA1, &c1_hex, "refs/heads/main"),
+      (ZERO_SHA1, &c1_hex, "refs/heads/ring-release"),
+    ],
+    &[(Kind::Blob, &b1), (Kind::Tree, &t1), (Kind::Commit, &c1)],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push).0, 200);
+
+  let ls_all = ls_refs_body(&[b"symrefs\n"]);
+  assert_ls_refs_contains_all_shards(
+    port,
+    &repo,
+    &reader_token,
+    &ls_all,
+    "refs/heads/ring-release",
+    None,
+  );
+
+  let retire_reply = assert_transactional_same_step_invalidation(
+    &daemon,
+    port,
+    &repo,
+    1,
+    RequestBody::RetireBranch {
+      repository: repo.clone(),
+      name: "ring-release".to_owned(),
+    },
+    Some((&reader_token, &ls_all, "refs/heads/ring-release")),
+  );
+  assert_eq!(retire_reply, ReplyBody::Acknowledged);
+  assert_ls_refs_contains_all_shards(
+    port,
+    &repo,
+    &reader_token,
+    &ls_all,
+    "refs/heads/main",
+    Some("refs/heads/ring-release"),
+  );
+
+  let (cred_reply, cred_before, cred_after) =
+    revoke_credential_in_region(&daemon, reader_cred_id, cred_partition);
+  assert_eq!(cred_reply, ReplyBody::CredentialRevoked);
+  assert!(
+    cred_after > cred_before,
+    "revoke_in_region must advance credential partition gen before reply: {cred_before}->{cred_after}"
+  );
+  assert_ls_refs_status_all_shards(port, &repo, &reader_token, &ls_all, 401);
+
+  assert_ls_refs_contains_all_shards(port, &repo, OWNER_TOKEN, &ls_all, &c1_hex, None);
+  let (cons_reply, cons_before, cons_after, cons_fresh_after) =
+    revoke_consumer_via_channel(&daemon, &repo);
+  assert_eq!(cons_reply, ReplyBody::Revoked);
+  assert!(
+    cons_after > cons_before && !cons_fresh_after,
+    "RequestBody::Revoke must invalidate partition cache before Revoked reply: gen {cons_before}->{cons_after}, fresh={cons_fresh_after}"
+  );
+
+  let reader2 = format!("{reader_token}_policy");
+  enroll_token(&daemon, &reader2, READER_UID, None);
+  assert_ls_refs_contains_all_shards(port, &repo, &reader2, &ls_all, &c1_hex, None);
+  let policy_reply = assert_transactional_same_step_invalidation(
+    &daemon,
+    port,
+    &repo,
+    2,
+    RequestBody::SetRepositoryPolicy {
+      repository: repo.clone(),
+      read: 1,
+      rules: Vec::new(),
+      hooks: Vec::new(),
+      hooks_env: Vec::new(),
+      signers: Vec::new(),
+      hg_publishing: true,
+    },
+    Some((&reader2, &ls_all, &c1_hex)),
+  );
+  assert_eq!(policy_reply, ReplyBody::Acknowledged);
+  assert_ls_refs_status_all_shards(port, &repo, &reader2, &ls_all, 403);
+
+  assert_ls_refs_contains_all_shards(port, &repo, OWNER_TOKEN, &ls_all, &c1_hex, None);
+  let delete_reply = assert_transactional_same_step_invalidation(
+    &daemon,
+    port,
+    &repo,
+    3,
+    RequestBody::DestroyRepository {
+      repository: repo.clone(),
+    },
+    Some((OWNER_TOKEN, &ls_all, &c1_hex)),
+  );
+  assert_eq!(delete_reply, ReplyBody::Destroyed);
+  assert_ls_refs_status_all_shards(port, &repo, OWNER_TOKEN, &ls_all, 404);
+  daemon.stop();
+}
+
+/// Builds a minimal [`RefSnapshot`] for cross-shard observable [`EdgeCache::create_for_edge`] tests.
+fn sample_ref_snapshot(repo_name: &str) -> crate::vcs_http::git::cache_wire::RefSnapshot {
+  let oid = Hasher::raw(GitFormat::Sha1)
+    .name(Kind::Blob, repo_name.as_bytes())
+    .expect("hash");
+  crate::vcs_http::git::cache_wire::RefSnapshot {
+    record: slates_db::catalog::RepositoryRecord {
+      id: RepositoryId { bytes: [9u8; 16] },
+      name: repo_name.to_owned(),
+      tool: slates_db::catalog::VcsTool::Git,
+      format: slates_db::catalog::ObjectFormat::Sha1,
+      default_branch: Some("main".to_owned()),
+      owner: owner_principal(),
+      policy: slates_db::catalog::RepositoryPolicy::default(),
+      index_bits: 0,
+    },
+    head: b"refs/heads/main".to_vec(),
+    format: GitFormat::Sha1,
+    refs: vec![crate::vcs_http::git::cache_wire::CachedRef {
+      name: b"refs/heads/main".to_vec(),
+      oid,
+      peeled: None,
+    }],
+  }
+}
+
+/// Proves a derived `EdgeCache::create_for_edge` set supports cross-shard ref publish, coherent
+/// load on another shard, and immediate generation-bump invalidation without reading internal fields.
+fn assert_derived_edge_cache_coherence(shards: usize, name: &str) {
+  let profile = crate::daemon::test_profile();
+  let cfg = crate::DaemonConfig::derive(&profile, name, Some(u16::try_from(shards).expect("u16")));
+  let caches = EdgeCache::create_for_edge(shards, &cfg).expect("derived edge cache");
+  assert_eq!(caches.len(), shards);
+  let snapshot = sample_ref_snapshot(name);
+  let writer = &caches[0];
+  let reader = &caches[shards - 1];
+  let gen0 = writer.partition_gen(0);
+  assert!(
+    writer.publish_ref_snapshot(0, gen0, &snapshot),
+    "derived {shards}-shard edge cache must publish a ref snapshot"
+  );
+  let loaded = reader
+    .load_ref_snapshot(name)
+    .expect("sibling shard must read published snapshot");
+  assert_eq!(loaded.0, 0);
+  assert_eq!(loaded.1, gen0);
+  assert_eq!(loaded.2.record.name, name);
+  assert_eq!(loaded.2.refs, snapshot.refs);
+  assert!(writer.bump_partition_gen(0) > gen0);
+  assert!(
+    reader.load_ref_snapshot(name).is_none(),
+    "generation bump must invalidate derived edge cache across shards"
+  );
+}
+
+/// Restarts `EdgeCache` and generation pollers on every shard of a live `Daemon` using a fresh
+/// derived `EdgeCache::create_for_edge`.
+fn restart_daemon_edge_cache(daemon: &Daemon) {
+  let shards: Vec<u16> = daemon.shards().iter().map(|shard| shard.0).collect();
+  let cfg = crate::daemon::observe_at(daemon, 0, |state| state.config.clone());
+  let (tx, rx) = std::sync::mpsc::channel();
+  crate::daemon::observe_at(daemon, 0, move |_state| {
+    let origin = shards[0];
+    let handles = EdgeCache::create_for_edge(shards.len(), &cfg).expect("restarted edge cache");
+    let spawned = slates_rt::futures::spawn(async move {
+      for (partition, (shard_id, handle)) in shards.into_iter().zip(handles).enumerate() {
+        if partition == 0 {
+          let _ = super::keep_cache_here(handle);
+          super::spawn_generation_poller(0);
+        } else {
+          crate::xshard::call_in_shard_time(
+            origin,
+            shard_id,
+            move |_state| {
+              let _ = super::keep_cache_here(handle);
+              super::spawn_generation_poller(partition);
+            },
+            crate::daemon::LIVENESS_BUDGET_NS,
+          )
+          .await
+          .expect("restarted sibling shard cache");
+        }
+      }
+      let _ = tx.send(());
+    });
+    if let Ok(task) = spawned {
+      let _ = slates_rt::futures::detach(task);
+    }
+  });
+  rx.recv_timeout(SOCKET_TIMEOUT)
+    .expect("edge cache restarted across all shards");
+}
+
+/// R2 P4 observable edge sizing & poller restart lifecycle checks (R5):
+/// Do: (1) construct `EdgeCache::create_for_edge` across 1-, 4-, and 8-shard derived configs and
+/// exercise cross-shard snapshot publish/read/invalidation; (2) install and restart the cache and
+/// generation poller three times on an isolated 1-shard runtime while observing live task and
+/// cancellation counts; (3) restart the edge cache and pollers on a live 4-shard daemon and verify
+/// post-restart cache hits and synchronous transactional invalidation over HTTP.
+/// Expect: every derived edge cache serves and invalidates coherently; each poller restart actually
+/// cancels and terminates the prior poller task so exactly one poller lives on the shard; and the
+/// restarted daemon edge serves cache hits and synchronously invalidates subsequent mutations.
 #[test]
 fn derived_edge_sizing_and_poller_restart_hold() {
-  let profile = crate::daemon::test_profile();
-  let cfg_one = crate::DaemonConfig::derive(&profile, "cache-size-1", Some(1));
-  let cfg_four = crate::DaemonConfig::derive(&profile, "cache-size-4", Some(4));
-  let cfg_eight = crate::DaemonConfig::derive(&profile, "cache-size-8", Some(8));
-  let one = EdgeCache::create_for_edge(1, &cfg_one).expect("1-shard edge cache");
-  let four = EdgeCache::create_for_edge(4, &cfg_four).expect("4-shard edge cache");
-  let eight = EdgeCache::create_for_edge(8, &cfg_eight).expect("8-shard edge cache");
-  assert_eq!(one.len(), 1);
-  assert_eq!(four.len(), 4);
-  assert_eq!(eight.len(), 8);
-  assert!(four[0].layout.ref_slots >= 4);
-  assert!(four[0].layout.pack_slots >= super::MIN_PACK_SLOTS);
-  assert!(eight[0].layout.pack_slots > four[0].layout.pack_slots);
-  assert!(four[0].layout.ref_slot_bytes >= cfg_four.region.total_bytes());
-  assert!(four[0].layout.pack_slot_bytes >= cfg_four.region.total_bytes());
+  assert_derived_edge_cache_coherence(1, "cache-size-1");
+  assert_derived_edge_cache_coherence(4, "cache-size-4");
+  assert_derived_edge_cache_coherence(8, "cache-size-8");
 
+  let profile = crate::daemon::test_profile();
   let mut rt_cfg =
     slates_rt::RuntimeConfig::from_profile(&profile, 32, 32, crate::daemon::LIVENESS_BUDGET_NS);
   rt_cfg.shards = 1;
@@ -2265,21 +2724,100 @@ fn derived_edge_sizing_and_poller_restart_hold() {
   let c2 = EdgeCache::create_sized(1, (2, 4096), (2, 4096), 4096, 4)
     .expect("c2")
     .remove(0);
+  let c3 = EdgeCache::create_sized(1, (2, 4096), (2, 4096), 4096, 4)
+    .expect("c3")
+    .remove(0);
   rt.spawn_on(shard, async move {
+    let snapshot_rt = || {
+      slates_rt::registry::with_current(|ctx| (ctx.live_tasks(), ctx.counters().cancelled))
+        .expect("on shard thread")
+    };
+    let (live_base, cancelled_base) = snapshot_rt();
     let _ = super::keep_cache_here(c1);
     super::spawn_generation_poller(0);
     slates_rt::futures::yield_now().await;
-    let first_task = super::POLLER_TASK.with(std::cell::Cell::get);
+    slates_rt::futures::yield_now().await;
+    let first = snapshot_rt();
+
     let _ = super::keep_cache_here(c2);
     super::spawn_generation_poller(0);
     slates_rt::futures::yield_now().await;
-    let second_task = super::POLLER_TASK.with(std::cell::Cell::get);
-    let _ = tx.send((first_task, second_task));
+    slates_rt::futures::yield_now().await;
+    let second = snapshot_rt();
+
+    let _ = super::keep_cache_here(c3);
+    super::spawn_generation_poller(0);
+    slates_rt::futures::yield_now().await;
+    slates_rt::futures::yield_now().await;
+    let third = snapshot_rt();
+    let _ = tx.send(((live_base, cancelled_base), first, second, third));
   })
   .expect("spawn poller restart test");
-  let (first_task, second_task) = rx
+  let ((live_base, cancelled_base), first, second, third) = rx
     .recv_timeout(Duration::from_secs(10))
     .expect("poller check");
   rt.shutdown().expect("shutdown");
-  assert!(first_task.is_some() && second_task.is_some() && first_task != second_task);
+  assert_eq!(first, (live_base + 1, cancelled_base));
+  assert_eq!(
+    second,
+    (live_base + 1, cancelled_base + 1),
+    "first poller must terminate on restart so only one poller runs"
+  );
+  assert_eq!(
+    third,
+    (live_base + 1, cancelled_base + 2),
+    "second poller must terminate on third restart so pollers never accumulate"
+  );
+
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+  enroll_token(&daemon, READER_TOKEN, READER_UID, None);
+  set_policy(&daemon, &repo, 0, allow_reader_rule("refs/heads/*"));
+  let (b1_id, b1) = git_object(Kind::Blob, b"restart-v1\n");
+  let (t1_id, t1) = git_object(Kind::Tree, &tree_body(&[("r.txt", b1_id)]));
+  let (c1_id, c1) = git_object(
+    Kind::Commit,
+    &commit_body(t1_id, None, 1_700_060_000, "restart-v1"),
+  );
+  let c1_hex = c1_id.to_string();
+  let push = build_push_request(
+    &[(ZERO_SHA1, &c1_hex, "refs/heads/main")],
+    &[(Kind::Blob, &b1), (Kind::Tree, &t1), (Kind::Commit, &c1)],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push).0, 200);
+  let ls_all = ls_refs_body(&[b"symrefs\n"]);
+  assert_ls_refs_contains_all_shards(port, &repo, READER_TOKEN, &ls_all, &c1_hex, None);
+
+  restart_daemon_edge_cache(&daemon);
+  let hits_after_restart_start =
+    crate::daemon::observe_at(&daemon, 0, |_| git_ls_refs_cache_hits());
+  assert_ls_refs_contains_all_shards(port, &repo, READER_TOKEN, &ls_all, &c1_hex, None);
+  let hits_after_restart_warm = crate::daemon::observe_at(&daemon, 0, |_| git_ls_refs_cache_hits());
+  assert!(
+    hits_after_restart_warm > hits_after_restart_start,
+    "non-vacuity: restarted edge cache must serve ls-refs cache hits ({hits_after_restart_start} -> {hits_after_restart_warm})"
+  );
+
+  let policy_reply = assert_transactional_same_step_invalidation(
+    &daemon,
+    port,
+    &repo,
+    1,
+    RequestBody::SetRepositoryPolicy {
+      repository: repo.clone(),
+      read: 1,
+      rules: Vec::new(),
+      hooks: Vec::new(),
+      hooks_env: Vec::new(),
+      signers: Vec::new(),
+      hg_publishing: true,
+    },
+    Some((READER_TOKEN, &ls_all, &c1_hex)),
+  );
+  assert_eq!(policy_reply, ReplyBody::Acknowledged);
+  assert_ls_refs_status_all_shards(port, &repo, READER_TOKEN, &ls_all, 403);
+  daemon.stop();
 }

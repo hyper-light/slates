@@ -14113,6 +14113,34 @@ engine: the verdict, rebase, position mapping, the register).
 > Basic, answered from the repository's store) and against a real anchor (a clone with no credentials refused in hg's
 > own words), and over a daemon's loopback cleartext edge, where the owner's token as Basic's password is answered with
 > receive-pack's advertisement.
+>
+> **Status (2026-12-06, A-954: lock-free Read-Anywhere Git HTTP `EdgeCache`, pre-framed wire replies, zero-copy warm pack
+> streaming, fresh `depth=1` delta-search bypass, synchronous pre-reply generation invalidation, loopback buffer
+> reservation, and balanced accept with seat spill).** `vcs_http::git::cache` (`EdgeCache`, backed by one shared
+> `slates_mem::SparseObject` per HTTP edge sized from `DaemonConfig` with zero `Arc`/`Rc`/`Mutex`/`RwLock` and zero new
+> `unsafe`) serves authenticated, ACL-checked Git HTTP `GET info/refs?service=git-upload-pack`, `POST ls-refs`, and
+> pre-framed `fetch` wire packs (`WireFraming`-separated v0/v1/v2 full, shallow `depth=1`, and `blob:none` clones keyed
+> with per-principal visible-refs digest isolation) directly on the accepting shard without `Answer::Move`, while keeping
+> `ShardRepositories::{locate,find}` authoritative for SSH, Mercurial, Subversion, receive-pack, and Git LFS. Warm cached
+> packs stream through shard-local `PACK_READ_SCRATCH` + `Exchange::reply_into` directly into `Connection::reply` (up to
+> `min(large_class_bytes, copy_slice_bytes).max(edge_room)` per turn), flushing ready socket bytes before yielding and
+> reserving socket buffers on loopback sockets only (`vcs_http.buffer_reserve_refused` on failure). Fresh single-tip
+> `depth=1` shallow fetches (`PackPlan::shallow_snapshot` / `upload::needs_encode`) bypass loose delta search (`depth=0`
+> while keeping raw pack reuse) and defer full-history `derive_for_read`/`encode_for_fetch` across HTTP and SSH. Every
+> partition mutation — DB transaction commits (`verbs::commit_settled` before `send_reply` on client-ring verbs such as
+> `SetRepositoryPolicy`, `CreateBranch`, and `DestroyRepository`, plus `repository::recorded_after_landing`), direct
+> `verbs::dispatch`, `state::try_with_state` close (covering SSH/HTTP pushes, `RequestBody::RevokeCredential` via
+> `credentials::revoke_in_region`, `RequestBody::Revoke` via `revoke_everywhere`, and takeover yields), and HTTP push
+> completion — synchronously bumps its cache-line-padded `AtomicU64` partition generation (`Ordering::Release`) before
+> any reply leaves, with a single-instance per-shard `ShardContext::register_poller` backstop cancelled and unregistered
+> on edge restart. On macOS/non-Linux, `serve_balanced` distributes accepted TCP connections round-robin across shards
+> with non-blocking `try_seat_now` and sibling spill so a full local shard never stalls accept. On Apple M5 Max (`git-git`
+> 86,386 commits, quiesced `overloaded_rounds = 0`, `n = 4`), `git_clone_warm_server_s` drops `3.1052 s → 0.0624 ± 0.0055 s`
+> (`49.76×` `main`, `6.45×` `stock_http`, `50×` tighter σ, `p = 0.0286`), `git_ls_remote_server_s` drops `0.0060 s → 0.0031 s`
+> (`1.93×` `main`, `8.88×` `stock_http`), `git_clone_shallow_server_s` drops `0.3226 s → 0.1996 s` (`1.62×` `main`,
+> `3.56×` `stock_http`), and concurrent `N = 16/64` reaches `9,422 / 7,664 req/s` `ls-refs` (`~17× / 12.5×` `stock_http`)
+> and `54.5 / 55.6 req/s` `fetch_depth1` (`~18×` `main`, `~4.5×` `stock_http`, `~6.5×` lower `p99`) with `27/27`
+> `git-matrix` and `30/30` `hg-matrix` PASS.
 
 **Role.** Serve stock git clients, and clients built on other git libraries, over smart HTTP and SSH: fetch and clone
 by protocol v2, push by the receive-pack exchange, with the repository held in slates as §4.17.1 states. Protocol v2's
@@ -67957,3 +67985,36 @@ Applied in the same change to:
   - **Pre-seqlock Wave-2 quiesced reference (historical record, `bb511e4f0b`, `overloaded_rounds = 0`):** `hg heads` `N = 16`: `73.8 → 11,040 req/s` (`p99 = 1.6 ms`, `149×` `main` / `88×` `stock hg serve`); `N = 64`: `74.4 → 9,756 req/s` (`p99 = 5.5 ms`, `130×` `main` / `79×` `stock hg serve`); `hg_pull_inc_server_s`: `5.5 ms → 3.7 ms` (`p = 0.0286`); `ci/interop/hg-matrix.sh`: 30/30 PASS (peak RSS 81 MiB on synthetic matrix repo).
 - **Verification:** `cargo fmt --check`, `slates-hg --lib` (`507/507`), `slates-server --lib` (`vcs_http::hg` `29/29`, `vcs_ssh::tests::hg` `16/16`, `repository::hg_` `58/58`, `vcs_store::hg_` `37/37`), and `ci/interop/hg-matrix.sh` (`30/30` PASS on 57,036-changeset `hg-src`).
 - **Applied in the same change to:** `crates/hg/src/{index.rs,render.rs,serve/{discovery.rs,indexed.rs,mod.rs}}`, `crates/server/src/{readmission.rs,repository.rs,takeover.rs,vcs_http.rs,vcs_http/{hg.rs,hg_cache.rs},vcs_store/{hg_import.rs,hg_made.rs,hg_sized.rs,hg_view.rs}}`, `docs/wip/{SLATES_DESIGN.md,GAPS.md,BENCHMARKS.md}`.
+
+---
+
+### A-954 — Git HTTP Read-Anywhere `EdgeCache`, pre-framed wire replies, zero-copy warm pack streaming, fresh `depth=1` delta-search bypass, synchronous pre-reply generation invalidation, loopback buffer reservation, and balanced accept with seat spill (2026-12-06; §4.17.2, R1–R4, D-7, D-8, D-11; Leap G5/S6b/G3)
+
+- **Design:**
+  1. **Lock-free Read-Anywhere `EdgeCache` (`crates/server/src/vcs_http/git/{cache.rs,cache_wire.rs,upload.rs}`, `crates/server/src/vcs_http/{mod.rs,git.rs}`):**
+     - At `daemon_edge::start`, allocates one shared `slates_mem::SparseObject` per HTTP edge sized by `derive_edge_sizing` from `DaemonConfig` (`large_class_bytes`, `copy_slice_bytes`, `region.total_bytes`, `region.slots`, `page`, `clients_per_shard`, `reserve_per_shard`, `metadata_class_bytes`, and `gitprotocol-v2` canonical clone shapes `CANONICAL_CLONE_SHAPES = 3`, `MIN_PACK_SLOTS = 4`, `MAX_PACK_SLOTS_PER_RESERVE = 7`), opens one independent handle per shard kept in `Kept<EdgeCache>` on each shard thread, and immediately unlinks the macOS shm name (R1, R2, R3, zero `Arc`/`Rc`/`Mutex`/`RwLock`, zero new `unsafe`).
+     - Each ref-snapshot slot and pack wire-image slot uses an ABA-free wait-free-read / lock-free-write state machine packing `(epoch << 2) | tag` (`EMPTY = 0`, `WRITING = 1`, `READY = 2`, `RETIRING = 3`) beside a `readers` pin counter (`SeqCst` pin + re-verify before reading payload; `READY -> RETIRING` + `readers == 0` wait before claiming `WRITING`), with RAII drop guards (`PackReadGuard`, `PackWriteGuard`) guaranteeing cancellation safety.
+     - Per-shard L1 caches store ref snapshots (`with_ref_snapshot` zero-clone lookup), pre-rendered `ls-refs` wire replies (byte-bounded to `ref_slot_bytes` with whole-map clear at the cap), and positive token-credential entries keyed by `token_id` hash and bound to the credential partition's generation.
+     - `ShardRepositories::{locate,find}` remains strictly authoritative for SSH, Mercurial, Subversion, receive-pack, and Git LFS; Git HTTP read-anywhere serving routes exclusively via `Repositories::{has_fresh_git_read_cache, cached_git_read_record}` and `Site::can_serve_cached_read` (preserving `A-953` Mercurial untouched).
+  2. **Pre-framed wire replies, explicit `WireFraming` keys, and zero-copy warm pack streaming (`cache_wire.rs`, `cache.rs`, `upload.rs`, `git.rs`, `vcs_http.rs`, `vcs_store/upload.rs`):**
+     - `PackCacheKey` (`PACK_KEY_MAGIC = 2`) carries an explicit `WireFraming` discriminant (`v2` standard, `v2 sideband-all`, `v0/v1 side-band-64k`, `v0/v1 side-band`, `v0/v1 raw`) plus per-principal `visible_refs_digest` isolation; `parse_cacheable_post` and `PackCacheKey::parse_with_visibility` reject uncacheable incremental fetches (`have`, `shallow`, unsupported filters) before scanning refs or computing `visible_refs_digest`, and `ls-refs` uses `all_refs_visible` without hashing.
+     - Warm cached packs stream through pre-initialized shard-local `PACK_READ_SCRATCH` and `Exchange::reply_into` directly into `Connection::reply` (zero per-chunk memset, zero intermediate buffer copy), emitting up to `min(large_class_bytes, copy_slice_bytes).max(edge_room)` bytes per warm turn, flushing ready socket bytes before `yield_reply_run()`, and applying `SO_SNDBUF`/`SO_RCVBUF` buffer reservation strictly on loopback sockets (`is_loopback()`, counting refusals under `vcs_http.buffer_reserve_refused`).
+     - Eliminates cold-clone cross-shard forwarding regressions in `vcs_store/upload.rs` (`run_remote_upload_on_owner`) by suppressing empty mid-stream `RemoteReply::Chunk(vec![], true)` frames during choosing/negotiation, coalescing streaming pack output up to `edge_room` after immediate first non-empty flush or stall, and using a single-slot bounded `channel(1)` in `spawn_remote_upload`.
+  3. **Fresh `depth=1` shallow delta-search bypass and deferred full-history derive/encode (`crates/git/src/store/upload.rs`, `crates/git/src/upload/{answer.rs,fetch.rs,fragments.rs,mod.rs,v0.rs}`, `crates/server/src/vcs_http/git/upload.rs`, `crates/server/src/vcs_ssh/git.rs`):**
+     - Fresh single-tip `depth=1` shallow fetches (`deepen 1`, non-relative, empty `have`/`shallow`, no `deepen-since`/`deepen-not`, single distinct want) carry at most one revision of every path: `PackPlan::shallow_snapshot` / `Answered::shallow_snapshot` sets `store::Upload` delta-search depth to `0` while keeping raw pack reuse (`reused_as_kept`) active, and `vcs_http::git::upload::needs_encode` (shared by HTTP and SSH) defers full-history `derive_for_read` + `encode_for_fetch` until subsequent `--deepen` or full clones.
+  4. **Synchronous pre-reply generation invalidation across all mutation paths (`crates/server/src/{verbs.rs,repository.rs,state.rs}`, `crates/server/src/vcs_http/git/{cache.rs,receive.rs}`):**
+     - Each partition owns a cache-line-padded (`128`-byte stride) `AtomicU64` generation word in the shared header; reads use only `Ordering::Acquire` loads (zero shared writes on read hits).
+     - `sync_this_shard_generation_in(&ShardState)` (backed by copyable `KeptEdge` TLS metadata, zero nested `STATE` borrow, ~1 ns no-op without an active HTTP edge) synchronously advances the owner partition's generation (`Ordering::Release`) before any reply leaves on every mutation path: transactional client-ring DB commits (`verbs::commit_settled`, before `send_reply` on `SetRepositoryPolicy`, `CreateBranch`, `DestroyRepository`, etc.), landing commits (`repository::recorded_after_landing`), direct `verbs::dispatch`, shard borrow close (`state::try_with_state` — covering SSH/HTTP pushes via `ThisShard::lend`, `RequestBody::RevokeCredential` via `credentials::revoke_in_region`, `RequestBody::Revoke` via `revoke_everywhere`, and takeover yields), and HTTP push completion (`vcs_http/git/receive.rs`).
+     - A per-shard `ShardContext::register_poller` zero-timer backstop observes `(db.next_seq, yielded_repositories.len)` and cleanly cancels and unregisters any prior poller via `clear_generation_poller` on edge restart so pollers never duplicate.
+  5. **Balanced accept with non-blocking seat spill (`crates/server/src/vcs_http/daemon_edge.rs`):**
+     - On macOS/non-Linux, `serve_balanced` distributes accepted TCP connections round-robin across shards via `send_control_or_return` + `seat_arrival`, claiming local seats non-blockingly (`try_seat_now`) and spilling to sibling shards when local seats are full (dropping with counted `SPAWN_REFUSED` only when all shards refuse).
+- **Measured evidence (Apple M5 Max, 18 cores, 128 GiB RAM, macOS arm64, `git-git.git` 325 MiB / 86,386 commits / 424,984 objects / 1,027 refs, stock `git 2.56.1` `git-http-backend` under Apache `httpd` 2.4.66 with `git repack -adb` bitmaps, `2026-12-06`; full tables in `docs/wip/BENCHMARKS.md`):**
+  - **Strictly quiesced `git-ops` (`w3_mega3_git_ops_a954_2026_12_06_19_17_06.json`, `overloaded_rounds = 0`, `n = 4`):**
+    - `git_clone_warm_server_s`: `3.1052 ± 0.2787 s` (`main_1a8f`) → **`0.0624 ± 0.0055 s`** (**`49.76×` `main`**, **`6.45×` `stock_http` `0.4026 s`**, `50.7×` tighter σ, MWU `p = 0.0286`).
+    - `git_ls_remote_server_s`: `0.0060 s` → **`0.0031 s`** (**`1.93×` `main`**, **`8.88×` `stock_http` `0.0276 s`**, `p = 0.0286`).
+    - `git_clone_shallow_server_s`: `0.3226 s` → **`0.1996 s`** (**`1.62×` `main`**, **`3.56×` `stock_http` `0.7106 s`**, `p = 0.0286`).
+    - `git_clone_cold_server_s`: `5.9694 s` → **`5.7651 s`** (cold regression eliminated); `git_clone_partial_server_s`: `2.1989 s` → **`2.0426 s`**.
+  - **Concurrent Git HTTP (`w3_mega4_concurrent_git_a954_2026_12_06_19_35_30.json`, `n = 3`, `err = 0`; `overloaded_rounds = 2` disclosed):** `N = 16/64 ls_refs` **`9,422 / 7,664 req/s`** (`~17× / 12.5×` `stock_http`); `N = 16/64 fetch_depth1` **`54.5 / 55.6 req/s`** (`~18×` `main`, `~4.5×` `stock_http`, `~6.5×` lower `p99`).
+  - **Post-R1-remediation `git_fast_r2` (`1fbd281297`, `w4_fest5_git_ops_a954r2_w4b_2026_12_06_21_20_37.json`, `n = 4`; `overloaded_rounds = 13` disclosed):** `0.0690 s` warm (`50.4×` `main`, `7.31×` `stock_http`), `0.0031 s` `ls-remote` (`13.2×` `stock_http`), `0.2440 s` shallow (`3.29×` `stock_http`), `0.0091 s` `fetch_inc` (`11.2×` `stock_http`); **`27/27` `ci/interop/git-matrix.sh`** PASS, **`30/30` `ci/interop/hg-matrix.sh`** PASS, R1 revocation repro **`3/3` EXIT `0`**, blind R2 review **`VERDICT: CLEAR`**.
+- **Verification:** `cargo fmt --all -- --check`, `cargo xtask check` (structural 43/43, literals ok, unsafe ok: `slates-git 0/0`, `slates-server 11/11`), `cargo clippy --offline -p slates-git -p slates-server --all-targets -- -D warnings` (0 warnings), `slates-git` (`670` passed), `slates-server --lib vcs_http::git::cache` (`14/14` passed, including transactional `commit_settled` hook guard killing `mutant_commit_settled_hook.sh` with `12 passed; 2 failed`, `credentials::revoke_in_region`, `RequestBody::Revoke` channel revocation, and observable poller-termination / daemon edge-restart tests), `astack-check-gates 1a8fc75eacb1..HEAD` (`GATES CLEAN`), `27/27` `git-matrix`, `30/30` `hg-matrix`.
+- **Applied in the same change to:** `crates/git/src/{store/upload.rs,upload/{answer.rs,fetch.rs,fragments.rs,mod.rs,v0.rs,tests/fragments.rs}}`, `crates/server/src/{repository.rs,state.rs,verbs.rs,vcs_http.rs,vcs_http/{daemon_edge.rs,git.rs,git/{cache.rs,cache_tests.rs,cache_wire.rs,receive.rs,upload.rs}},vcs_ssh/git.rs,vcs_store/upload.rs}`, `docs/wip/{SLATES_DESIGN.md,GAPS.md,BENCHMARKS.md}`.

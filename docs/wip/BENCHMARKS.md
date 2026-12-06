@@ -20575,3 +20575,70 @@ zstd sparse-revlog store, 57,036 changesets, 308 tags; stream clone = 4,279 file
 - **Keyed `FirstBase` collision immunity (`render::first_base_tests::keyed_first_base_resists_colliding_low_bits_and_matches_oracle`):**
   1,024 distinct 32-byte `ContentId`s sharing all-zero low 8 bytes (which previously forced `524,800` linear probes)
   now resolve in `< 4,096` total probes (`< 4` probes/lookup, matching Knuth TAOCP Vol. 3 §6.4 load factor <= 0.5).
+
+---
+
+## Git HTTP Read-Anywhere `EdgeCache`, Zero-Copy Warm Pack Streaming, Fresh `depth=1` Delta-Search Bypass, and Balanced Accept (A-954; 2026-12-06)
+
+**Hardware & environment:** Apple M5 Max (`18` cores: `6 Super + 12 Performance`, `128 GiB` RAM, macOS arm64), Rust 1.98.1
+(`--release`), stock `git 2.56.1` (`git-http-backend` CGI under Apache `httpd` 2.4.66 with `git repack -adb` bitmaps
+enabled on a scratch hardlinked copy vs `slates` loopback HTTP edge). Dataset: `git-git.git` (325 MiB, 86,386 commits,
+424,984 objects, 1,027 refs).
+
+### 1. Strictly Quiesced Counterbalanced `git-ops` (`w3_mega3_git_ops_a954_2026_12_06_19_17_06.json`, `overloaded_rounds = 0`, `n = 4`, 2026-12-06)
+
+- **Command & discipline:** `clamber_bench.py --suite git-ops --rounds 4` (counterbalanced `base_first = 2`,
+  `cand_first = 2`, `bitmap_stock = true`, **`overloaded_rounds = 0`**, `invalid_load_probes = 0`,
+  `load_start = { 11.75 9.44 9.79 }`, `load_end = { 9.60 10.72 10.22 }`).
+- **Arms:** `git_fast` (`A-954` binary `slates-git-fast-3c22ba75`) vs `main_1a8f` (`main @ 1a8fc75eacb1`) vs `stock_http`
+  (tuned Apache + `git-http-backend` with bitmaps).
+
+| Metric | `main_1a8f` all 4 rounds (median ± σ) | `git_fast` (`A-954`) all 4 rounds (median ± σ) | `stock_http` median ± σ | Speedup vs `main_1a8f` (MWU `p`) | Speedup vs `stock_http` (MWU `p`) |
+|---|---|---|---|---|---|
+| `git_clone_warm_server_s` (s) | `3.5361`, `3.1014`, `3.1090`, `2.8673` (`3.1052 ± 0.2787`) | `0.0603`, `0.0572`, `0.0645`, `0.0698` (**`0.0624 ± 0.0055`**) | `0.4026 ± 0.0820` | **`49.76×`** (`50.7×` tighter σ, `p = 0.0286`) | **`6.45×`** (`p = 0.0286`) |
+| `git_clone_warm` E2E (s) | `8.5808`, `7.3730`, `7.1923`, `6.5671` (`7.2827 ± 0.8424`) | `5.8019`, `5.3352`, `5.8296`, `6.1036` (**`5.8157 ± 0.3188`**) | `6.0341 ± 0.6506` | **`1.25×`** (`p = 0.0286`) | `1.04×` (client `index-pack` floored) |
+| `git_ls_remote_server_s` (s) | `0.0068`, `0.0061`, `0.0059`, `0.0050` (`0.0060 ± 0.0007`) | `0.0030`, `0.0027`, `0.0043`, `0.0032` (**`0.0031 ± 0.0007`**) | `0.0276 ± 0.0072` | **`1.93×`** (`p = 0.0286`) | **`8.88×`** (`p = 0.0286`) |
+| `git_clone_shallow_server_s` (s) | `0.3635`, `0.3185`, `0.3268`, `0.3110` (`0.3226 ± 0.0233`) | `0.1946`, `0.1858`, `0.2565`, `0.2046` (**`0.1996 ± 0.0317`**) | `0.7106 ± 0.0344` | **`1.62×`** (`p = 0.0286`) | **`3.56×`** (`p = 0.0286`) |
+| `git_clone_cold_server_s` (s) | `6.3144`, `5.7456`, `6.1222`, `5.8167` (`5.9694 ± 0.2659`) | `5.6838`, `5.6902`, `6.1172`, `5.8400` (**`5.7651 ± 0.2029`**) | `0.3653 ± 0.0461` | `1.04×` (cold regression eliminated, `p = 0.3429`) | `0.06×` (cold build, separate lane) |
+| `git_clone_partial_server_s` (s) | `2.4543`, `2.1801`, `2.2177`, `2.0891` (`2.1989 ± 0.1557`) | `2.0262`, `2.0391`, `2.3936`, `2.0461` (**`2.0426 ± 0.1784`**) | `0.2813 ± 0.0604` | `1.08×` (`p = 0.2000`) | `0.14×` (cold partial, separate lane) |
+| `git_fetch_inc_server_s` (s) | `0.0084`, `0.0075`, `0.0083`, `0.0080` (`0.0081 ± 0.0004`) | `0.0091`, `0.0082`, `0.0093`, `0.0095` (`0.0092 ± 0.0005`) | `0.0803 ± 0.0126` | `0.89×` (`p = 0.1143`) | **`8.76×`** (`p = 0.0286`) |
+| Peak daemon RSS (MiB) | `1,820.0`, `1,803.4`, `1,796.7`, `1,779.6` (`1,800.0`) | `1,994.8`, `1,952.6`, `1,952.3`, `1,983.8` (`1,968.2`) | n/a | `+168.2 MiB` (shared sparse warm pack pool holding ~158 MiB `git-git` wire pack) | n/a |
+
+- **Daemon FD deltas:** `git_fast` `[30, 28, 30, 25]` vs `main_1a8f` `[26, 37, 23, 25]`.
+
+### 2. Concurrent Git HTTP (`w3_mega4_concurrent_git_a954_2026_12_06_19_35_30.json`, `n = 3`, `err = 0`, 2026-12-06)
+
+- **Command & load disclosure:** `concurrent_bench.py --protocols git --levels 1,16,64 --rounds 3` (`reqs_per_client = 4`,
+  counterbalanced, `err = 0` across every round and level; `overloaded_rounds = 2`, `load_start = { 6.10 8.35 9.29 }`,
+  `load_end = { 14.16 13.05 11.14 }`, disclosed honestly).
+
+| Operation & Concurrency | `main_1a8f` all 3 rounds (median ± σ) | `stock_http` all 3 rounds (median ± σ) | `git_fast` (`A-954`) all 3 rounds (median ± σ) | `git_fast` R3 `p99` & errors | Speedup vs `main_1a8f` | Speedup vs `stock_http` |
+|---|---|---|---|---|---|---|
+| `ls_refs` `N = 1` (req/s) | `505.0`, `644.3`, `481.7` (`505.0 ± 87.9`) | `72.6`, `55.4`, `73.3` (`72.6 ± 10.1`) | `995.8`, `911.6`, `730.7` (**`911.6 ± 135.5`**) | `2.51 ms`, `err = 0` | `1.81×` | **`12.6×`** |
+| `ls_refs` `N = 16` (req/s) | `2,636.0`, `2,263.0`, `2,487.3` (`2,487.3 ± 187.8`) | `633.3`, `488.7`, `550.9` (`550.9 ± 72.5`) | `10,917.9`, `9,422.0`, `5,139.5` (**`9,422.0 ± 2,999.1`**) | `5.50 ms`, `err = 0` | **`3.79×`** | **`17.1×`** (`~17×`) |
+| `ls_refs` `N = 64` (req/s) | `2,717.1`, `2,698.1`, `2,488.7` (`2,698.1 ± 126.7`) | `757.3`, `593.6`, `611.4` (`611.4 ± 89.8`) | `8,242.7`, `7,664.4`, `7,151.4` (**`7,664.4 ± 546.0`**) | `13.20 ms`, `err = 0` | **`2.84×`** | **`12.5×`** |
+| `fetch_depth1` `N = 16` (req/s) | `2.20`, `2.98`, `2.95` (`2.95 ± 0.44`) | `11.50`, `11.23`, `14.51` (`11.50 ± 1.82`) | `54.45`, `60.56`, `43.62` (**`54.45 ± 8.58`**) | `400.7 ms`, `err = 0` | **`18.4×`** (`~18×`) | **`4.73×`** (`~4.5×`) |
+| `fetch_depth1` `N = 64` (req/s) | `2.40`, `3.34`, `3.23` (`3.23 ± 0.52`) | `13.81`, `11.72`, `14.57` (`13.81 ± 1.47`) | `55.56`, `56.93`, `50.59` (**`55.56 ± 3.34`**) | `1,253.6 ms`, `err = 0` | **`17.2×`** (`~18×`, `16.0×` lower `p99`) | **`4.02×`** (`~4.5×`, **`~6.2×–6.5×` lower `p99`** vs `7,776.2 ms`) |
+
+- **Concurrent daemon peak RSS:** `git_fast` `1,894.9 MiB` median (`1,906.5`, `1,753.2`, `1,894.9 MiB`) vs `main_1a8f`
+  `1,781.0 MiB` median (`1,778.3`, `1,781.0`, `1,789.8 MiB`).
+
+### 3. Post-R1-Remediation `git_fast_r2` (`1fbd281297`), Compliance Matrices, & Review Proofs (2026-12-06)
+
+- **Command & load disclosure:** `w4_fest5_git_ops_a954r2_w4b_2026_12_06_21_20_37.json` (`clamber_bench.py --suite git-ops
+  --rounds 4` on post-R1-remediation `git_fast_r2` @ `1fbd281297` vs `main_1a8f` vs `stock_http`; `overloaded_rounds = 13`
+  under concurrent wave load, `load_start = { 16.56 19.66 19.49 }`, `load_end = { 13.84 18.55 20.29 }`, disclosed honestly):
+
+| Metric | `main_1a8f` median ± σ | `git_fast_r2` (`1fbd281297`) all 4 rounds (median ± σ) | `stock_http` median ± σ | Speedup vs `main_1a8f` / `stock_http` |
+|---|---|---|---|---|
+| `git_clone_warm_server_s` (s) | `3.4806 ± 0.4104` | `0.0604`, `0.0670`, `0.0710`, `0.0718` (**`0.0690 ± 0.0052`**) | `0.5045 ± 0.1397` | **`50.4×`** `main` / **`7.31×`** `stock_http` |
+| `git_ls_remote_server_s` (s) | `0.0065 ± 0.0002` | `0.0030`, `0.0029`, `0.0033`, `0.0032` (**`0.0031 ± 0.0002`**) | `0.0409 ± 0.0043` | **`2.10×`** `main` / **`13.2×`** `stock_http` |
+| `git_clone_shallow_server_s` (s) | `0.3455 ± 0.0106` | `0.2266`, `0.2614`, `0.3363`, `0.2259` (**`0.2440 ± 0.0519`**) | `0.8027 ± 0.0441` | **`1.42×`** `main` / **`3.29×`** `stock_http` |
+| `git_fetch_inc_server_s` (s) | `0.0082 ± 0.0008` | `0.0090`, `0.0086`, `0.0097`, `0.0092` (**`0.0091 ± 0.0005`**) | `0.1022 ± 0.0022` | `0.90×` `main` / **`11.2×`** `stock_http` |
+| Peak daemon RSS (MiB) | `1,770.4` | `1,977.4`, `1,877.9`, `1,858.9`, `1,969.2` (`1,923.5`) | n/a | `+153.1 MiB` (shared sparse warm pack pool) |
+
+- **Compliance & review proofs (`1fbd281297` + R2 polish):**
+  - `ci/interop/git-matrix.sh`: **`27 / 27` PASS** (86,282 commits, peak daemon RSS `1,879 MiB`).
+  - `ci/interop/hg-matrix.sh`: **`30 / 30` PASS** (57,036 changesets, peak daemon RSS `1,105 MiB`, proving `A-953` untouched).
+  - R1 synchronous revocation repro (`r1-claude/repro.sh`): **`3 / 3` PASS, `EXIT=0`** (policy change `gen 5->6 fresh_after=false`, in-step `[None×4]` then `403`; token revocation in-step `[None×4]` then `401`).
+  - Blind R2 review (`git-fast-r2-claude.md`): **`VERDICT: CLEAR`** (`0` blocking findings); R2 polish (`14/14` `vcs_http::git::cache` PASS) adds red-first mutation guard for `verbs::commit_settled` (`mutant_commit_settled_hook.sh` killed: `12 passed; 2 failed`, `gen 2->2`/`gen 7->7`, `fresh_after=true`, `EXIT=0`), `credentials::revoke_in_region` + `RequestBody::Revoke` (`revoke_everywhere`) coverage, and R5 observable poller-termination + live daemon edge-restart verification.

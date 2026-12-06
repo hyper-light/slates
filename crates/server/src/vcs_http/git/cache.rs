@@ -12,12 +12,13 @@
 //! **Generation-validated coherence.**
 //! Each partition owns a cache-line-padded (`128`-byte stride) `AtomicU64` generation word in the
 //! shared header. Reads perform only `Ordering::Acquire` loads (zero shared writes on read hits).
-//! Every DB commit (`verbs::commit_settled`, `repository::recorded_after_landing`), direct verb
-//! dispatch (`verbs::dispatch`), shard borrow close (`state::try_with_state` — covering pushes,
-//! `SetRepositoryPolicy`, `RevokeCredential`, `RevokeConsumer`, `CreateBranch`, `DestroyRepository`,
-//! and takeover yields), and HTTP push completion synchronously bumps its owner partition's
-//! generation (`Ordering::Release`) before any reply leaves so non-owner shards observe zero stale
-//! window. A lightweight per-shard runtime poller (`ShardContext::register_poller`) remains as a
+//! Every DB commit (`verbs::commit_settled` — before `send_reply` on client-ring verbs such as
+//! `SetRepositoryPolicy`, `CreateBranch`, and `DestroyRepository` — plus
+//! `repository::recorded_after_landing`), direct verb dispatch (`verbs::dispatch`), shard borrow
+//! close (`state::try_with_state` — covering pushes, `RequestBody::RevokeCredential`,
+//! `RequestBody::Revoke`, and takeover yields), and HTTP push completion synchronously bumps its
+//! owner partition's generation (`Ordering::Release`) before any reply leaves so non-owner shards
+//! observe zero stale window. A lightweight per-shard runtime poller (`ShardContext::register_poller`) remains as a
 //! zero-timer backstop and cleanly unregisters and cancels any prior poller on edge restart.
 //!
 //! **ABA-free wait-free-read / lock-free-write slot state machine.**
