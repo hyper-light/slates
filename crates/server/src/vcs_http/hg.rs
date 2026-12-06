@@ -77,6 +77,7 @@ use slates_http_edge::connection::{Fields, StatusMode};
 use slates_http_edge::credential;
 
 use super::git::{Authenticator, Located, Repositories, Unproven};
+use super::hg_cache::{self, BulkKey, BulkKind, BulkLease, SmallEntry, WireCmd, WireKey};
 use super::{Answer, ClientGone, Decided, Exchange, Failed, Site};
 use crate::repository::hg_push::Pushing;
 use crate::vcs_policy::{self, Right};
@@ -200,6 +201,19 @@ pub(crate) trait HgStores {
   /// Stores that learn nothing do nothing.
   fn wrote(&mut self, _hold: &Self::Hold, _bytes: u64) {}
 
+  /// Returns every topological head node newest-first in O(H) when the repository has zero
+  /// non-public phase roots (so the unfiltered index's maintained `topo_heads` is exact). `None`
+  /// falls back to the full served-view walk.
+  fn fast_heads(&mut self, _id: RepositoryId) -> Option<Vec<slates_hg::Node>> {
+    None
+  }
+
+  /// Cache context `(namespace, small_cap_bytes, bulk_cap_bytes)` for Read-Anywhere small wire
+  /// caching and owner-shard bulk clone caching; `None` disables caching for isolated mock stores.
+  fn cache_context(&self) -> Option<(u64, usize, usize)> {
+    None
+  }
+
   /// Answers what a streamed answer asks of the changeset store before its next step (`slates_hg::render::StoreWants`;
   /// A-767 C1): by default from what `hold`'s view reads at once (a test's lender,
   /// `slates_hg::serve::getbundle::Store::stored_now`), within `room`; the daemon's lender asks the node's changeset
@@ -227,12 +241,54 @@ pub(crate) trait HgStores {
   }
 }
 
-/// An exchange's answer once made: whole, or a `getbundle`'s, made a turn at a time (A-745).
+/// An exchange's answer once made: whole, streamed from the store, or streamed from a pinned
+/// owner-shard bulk cache lease (A-745, S7d2).
 enum Made {
   /// The media type and the whole body.
   Whole(&'static [u8], Vec<u8>),
-  /// A `getbundle`'s answer, streamed.
+  /// A `getbundle` or `stream_out` answer, streamed from the store.
   Streamed(Box<hg_http::Streamed>),
+  /// A cached `stream_out`, `stream2`, or full-clone `bundle2` payload streamed straight from RAM.
+  CachedBulk {
+    /// RAII lease keeping the immutable owner-shard payload pinned without copying it.
+    lease: BulkLease,
+    /// Next byte offset to emit.
+    offset: usize,
+    /// Derived write chunk size (`reply_write_window`).
+    chunk_bytes: usize,
+  },
+}
+
+/// Bounded recorder teeing a streaming bulk clone answer (`stream_out`, `stream2`, full `bundle2`)
+/// so a clean completion at an unchanged epoch populates the owner-shard bulk cache.
+struct BulkRecorder {
+  key: BulkKey,
+  epoch: u64,
+  policy_version: u64,
+  media_type: &'static [u8],
+  body: Vec<u8>,
+  limit: usize,
+}
+
+impl BulkRecorder {
+  /// Appends `slice` while total length stays within `self.limit`; returns `false` if exceeded.
+  fn extend(&mut self, slice: &[u8]) -> bool {
+    let next = self.body.len().saturating_add(slice.len());
+    if next > self.limit {
+      return false;
+    }
+    self.body.extend_from_slice(slice);
+    true
+  }
+}
+
+/// Derived: reply write chunk target when uncontended: the edge's per-request client region room
+/// (`RegionGeometry::total_bytes`), floored by `slates_http::MAX_LINE`, avoiding tens of thousands
+/// of tiny 8 KiB HTTP chunked frames on bulk stream and bundle2 clones.
+fn reply_write_window(request_room: u64) -> usize {
+  usize::try_from(request_room)
+    .unwrap_or(usize::MAX)
+    .max(slates_http::MAX_LINE)
 }
 
 /// Format: bytes remembered by the per-shard link and engine statistics before both sums are halved, matching
@@ -650,6 +706,88 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> Site for HgSite<A, 
       .answer_with_principal(head, routed, proven.principal.clone())
       .await
   }
+
+  fn decide_cached_proven(
+    &mut self,
+    head: &Head<'_>,
+    proven: &super::git::Proven,
+  ) -> Option<Decided<Self::Exchange>> {
+    self.try_serve_cached(head, &proven.principal)
+  }
+}
+
+impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
+  /// Serves a cacheable read-only `GET` Mercurial wire command directly on the accepting shard
+  /// after proving credentials and enforcing live repository ACLs (`vcs_policy::reaches`), avoiding
+  /// `Answer::Move` on Read-Anywhere hits. On the owner shard itself, validates live existence,
+  /// takeover state, and policy version before hitting cache.
+  fn try_serve_cached(
+    &self,
+    head: &Head<'_>,
+    principal: &Principal,
+  ) -> Option<Decided<HgExchange<S>>> {
+    if head.method != GET {
+      return None;
+    }
+    let (namespace, _, _) = self.stores.cache_context()?;
+    let routed = route(head, self.room).ok()?;
+    if routed.command != CommandKind::Wire(Permission::Pull) {
+      return None;
+    }
+    let key = head_small_wire_key(namespace, &routed.name, head, self.room)?;
+    let (cached_repo, media_type, body, cached_policy_ver) = hg_cache::lookup_small(&key)?;
+    let policy_repo = self.validate_cached_repo(&routed.name, cached_repo, cached_policy_ver)?;
+    if let Some(refused) = judged(&policy_repo, principal, head, routed.command) {
+      return Some(refused);
+    }
+    hg_cache::record_wire_hit();
+    let exchange = HgExchange::cached_whole(
+      self.stores.clone(),
+      policy_repo,
+      media_type,
+      body,
+      self.room,
+    );
+    Some(Decided {
+      answer: Answer::Serve {
+        fields: Fields::new(),
+        head_only: false,
+        status: StatusMode::Streamed,
+        exchange,
+      },
+      proven: true,
+    })
+  }
+
+  /// Validates a cached repository snapshot: off the owner shard returns the snapshot (epoch already
+  /// verified); on the owner shard cross-checks live existence, tool, takeover state, store
+  /// availability, and policy version, invalidating immediately if any changed.
+  fn validate_cached_repo(
+    &self,
+    name: &str,
+    cached_repo: RepositoryRecord,
+    cached_policy_ver: u64,
+  ) -> Option<RepositoryRecord> {
+    if matches!(self.repositories.locate(name), Located::Elsewhere(_)) {
+      return Some(cached_repo);
+    }
+    let live = self
+      .repositories
+      .find(name)
+      .filter(|repo| repo.tool == VcsTool::Mercurial && repo.id == cached_repo.id);
+    let Some(live) = live else {
+      hg_cache::invalidate_repo(cached_repo.id);
+      return None;
+    };
+    if self.repositories.moved_here(&live)
+      || !self.stores.holds(live.id)
+      || live.policy.version != cached_policy_ver
+    {
+      hg_cache::invalidate_repo(live.id);
+      return None;
+    }
+    Some(live)
+  }
 }
 
 /// The policy's refusal for a push wire command (`unbundle`, `pushkey`): method must be `POST` (`405`), and the
@@ -850,9 +988,40 @@ pub(crate) struct HgExchange<S: HgStores> {
   /// When a streamed answer began, until it ends: its span counted then
   /// ([`crate::vcs_store::hg_view::STREAM_SPAN_NS`]).
   streamed_since: Option<u64>,
+  /// Bounded recorder teeing a bulk clone stream (`stream_out`, `stream2`, full `bundle2`) into
+  /// the owner-shard bulk cache upon clean completion.
+  bulk_recorder: Option<BulkRecorder>,
 }
 
 impl<S: HgStores> HgExchange<S> {
+  /// Constructs a pre-answered exchange for a Read-Anywhere small wire-cache hit.
+  fn cached_whole(
+    stores: S,
+    repository: RepositoryRecord,
+    media_type: &'static [u8],
+    body: Vec<u8>,
+    room: u64,
+  ) -> Self {
+    Self {
+      stores,
+      repository,
+      pusher: None,
+      pushkey: false,
+      batcher: None,
+      query: Vec::new(),
+      fields: Vec::new(),
+      body: Vec::new(),
+      room: Admission::new(room),
+      answered: Some(Made::Whole(media_type, body)),
+      generation: None,
+      request_room: room,
+      past_room: false,
+      pacing: crate::vcs_store::upload::Pacing::default(),
+      streamed_since: None,
+      bulk_recorder: None,
+    }
+  }
+
   /// The exchange for `head` on `repository`, by `pusher` where it is a push, its arguments copied and charged to
   /// `room`; none past it.
   fn new(
@@ -900,6 +1069,7 @@ impl<S: HgStores> HgExchange<S> {
       past_room: false,
       pacing: crate::vcs_store::upload::Pacing::default(),
       streamed_since: None,
+      bulk_recorder: None,
     })
   }
 }
@@ -933,18 +1103,22 @@ impl<S: HgStores> Exchange for HgExchange<S> {
   }
 
   async fn body_end(&mut self, _gone: ClientGone<'_>) -> Result<(), Failed> {
-    let fields: Vec<(&[u8], &[u8])> = self
-      .fields
+    if self.answered.is_some() {
+      return Ok(());
+    }
+    let query = core::mem::take(&mut self.query);
+    let raw_fields = core::mem::take(&mut self.fields);
+    let body = core::mem::take(&mut self.body);
+    let fields: Vec<(&[u8], &[u8])> = raw_fields
       .iter()
       .map(|(name, value)| (name.as_slice(), value.as_slice()))
       .collect();
     let request = slates_hg::http::Request {
-      query: &self.query,
+      query: &query,
       headers: &fields,
-      body: &self.body,
+      body: &body,
     };
     let mut admission = self.room;
-    let id = self.repository.id;
     if self.past_room {
       let answered = hg_http::pushed(&Outcome::Unprocessed(PAST_ROOM.to_vec()), &mut admission);
       self.answered = Some(Made::Whole(answered.media_type, answered.body));
@@ -955,61 +1129,22 @@ impl<S: HgStores> Exchange for HgExchange<S> {
     // reads each head's manifest for its `.hgtags` (179,155 bytes), refused with 85,302 left.
     let mut answering = self
       .stores
-      .fetch_turn(id)
+      .fetch_turn(self.repository.id)
       .map_or(self.room, |(room, _)| Admission::new(room));
-    if let Some((principal, posted)) = &self.batcher {
-      let batching = (id, principal, *posted);
-      let answered = answered_batch(&mut self.stores, batching, &request, &mut answering).await?;
-      let answered = answered.ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
-      self.answered = Some(Made::Whole(answered.media_type, answered.body));
-      return Ok(());
+    if self.batcher.is_some() {
+      return self.finish_batch(&request, &mut answering).await;
     }
-    let made = match &self.pusher {
-      Some(principal) if self.pushkey => {
-        answered_pushkey(&mut self.stores, (id, principal), &request, &mut admission)
-          .await
-          .map(|answered| Made::Whole(answered.media_type, answered.body))
-      }
-      Some(principal) => answered_push(&mut self.stores, (id, principal), &request, &mut admission)
-        .await
-        .map(|answered| Made::Whole(answered.media_type, answered.body)),
-      None => self.stores.lend(id, &mut answering, |store, room| {
-        match hg_http::begin(store, &request, header_line(), &mut LearnedCompressor, room) {
-          hg_http::Begun::Answered(answered) => Made::Whole(answered.media_type, answered.body),
-          hg_http::Begun::Streamed(streamed) => Made::Streamed(streamed),
-        }
-      }),
+    if self.pusher.is_some() {
+      return self.finish_push(&request, &mut admission).await;
     }
-    .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
-    let mut made = made;
-    if let Made::Streamed(ref mut streamed) = made {
-      self.streamed_since = Some(slates_rt::futures::now_ns());
-      // Taken in the turn the answer began, with no wait between, so every later turn reads what this one read.
-      let mut held = Admission::new(self.request_room);
-      let generation = self
-        .stores
-        .hold(id, &mut held)
-        .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
-      // Answer any initial store wants before `reply_fields` commits HTTP 200 so a store refusal answers 503
-      // cleanly instead of truncating a 200 body.
-      if slates_hg::render::StoreWants::wants(&**streamed).is_some()
-        && !self
-          .stores
-          .answer_wants((&generation, id, self.request_room), &mut **streamed)
-          .await
-      {
-        return Err(Failed(Status::SERVICE_UNAVAILABLE));
-      }
-      self.generation = Some(generation);
-    }
-    self.answered = Some(made);
-    Ok(())
+    self.finish_read(&request, &mut answering).await
   }
 
   async fn reply_fields(&mut self) -> Result<Fields, Failed> {
     let media_type = match self.answered.as_ref() {
       Some(Made::Whole(media_type, _)) => *media_type,
       Some(Made::Streamed(streamed)) => streamed.media_type(),
+      Some(Made::CachedBulk { lease, .. }) => lease.media_type(),
       None => return Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     };
     Ok(vec![(CONTENT_TYPE.to_vec(), media_type.to_vec())])
@@ -1021,57 +1156,354 @@ impl<S: HgStores> Exchange for HgExchange<S> {
         out.append(&mut body);
         Ok(false)
       }
-      Some(Made::Streamed(mut streamed)) => {
-        let before_out = out.len();
-        let started = slates_rt::futures::now_ns();
-        let quantum = self
-          .stores
-          .fetch_turn(self.repository.id)
-          .map_or(0, |(_, quantum)| quantum);
-        loop {
-          // What the answer's next step asks of the node's changeset store, answered before its turn (a stream's rows
-          // and chunks, read where the store keeps them).
-          let answered = match self.generation.as_ref() {
-            Some(generation) => {
-              self
-                .stores
-                .answer_wants(
-                  (generation, self.repository.id, self.request_room),
-                  &mut *streamed,
-                )
-                .await
-            }
-            None => false,
-          };
-          if !answered {
-            return Err(Failed(Status::SERVICE_UNAVAILABLE));
-          }
-          let more = self.turn(&mut streamed, out)?;
-          if !more {
-            self.generation = None;
-            if let Some(since) = self.streamed_since.take() {
-              crate::vcs_store::hg_view::stream_spanned(
-                slates_rt::futures::now_ns().saturating_sub(since),
-              );
-            }
-            return Ok(false);
-          }
-          let elapsed = slates_rt::futures::now_ns().saturating_sub(started);
-          if out.len() > before_out
-            || slates_hg::render::StoreWants::wants(&*streamed).is_none()
-            || (quantum > 0 && elapsed >= quantum)
-          {
-            self.answered = Some(Made::Streamed(streamed));
-            return Ok(true);
-          }
+      Some(Made::CachedBulk {
+        lease,
+        offset,
+        chunk_bytes,
+      }) => {
+        let next = lease.copy_chunk(offset, chunk_bytes, out);
+        if next < lease.total_len() {
+          self.answered = Some(Made::CachedBulk {
+            lease,
+            offset: next,
+            chunk_bytes,
+          });
+          Ok(true)
+        } else {
+          Ok(false)
         }
       }
+      Some(Made::Streamed(streamed)) => self.reply_streamed(streamed, out).await,
       None => Ok(false),
     }
   }
 }
 
 impl<S: HgStores> HgExchange<S> {
+  /// Serves an `unbundle` or `pushkey` exchange.
+  async fn finish_push(
+    &mut self,
+    request: &hg_wire::Request<'_>,
+    admission: &mut Admission,
+  ) -> Result<(), Failed> {
+    let Some(principal) = self.pusher.clone() else {
+      return Err(Failed(Status::INTERNAL_SERVER_ERROR));
+    };
+    let id = self.repository.id;
+    let answered = if self.pushkey {
+      answered_pushkey(&mut self.stores, (id, &principal), request, admission).await
+    } else {
+      answered_push(&mut self.stores, (id, &principal), request, admission).await
+    }
+    .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
+    self.answered = Some(Made::Whole(answered.media_type, answered.body));
+    Ok(())
+  }
+
+  /// Serves a `batch` exchange: hits the small wire cache for cacheable read-only batches, uses
+  /// the O(H) `fast_heads` path when unfiltered, and caches clean read-only batch replies.
+  async fn finish_batch(
+    &mut self,
+    request: &hg_wire::Request<'_>,
+    answering: &mut Admission,
+  ) -> Result<(), Failed> {
+    let Some((principal, posted)) = self.batcher.clone() else {
+      return Err(Failed(Status::INTERNAL_SERVER_ERROR));
+    };
+    let cache_ctx = self.stores.cache_context();
+    let cache_key = cache_ctx.and_then(|(ns, _, _)| {
+      request_small_wire_key(ns, &self.repository.name, request, self.request_room)
+    });
+    let epoch = self.try_local_small_hit(cache_key.as_ref());
+    if self.answered.is_some() {
+      return Ok(());
+    }
+    if cache_key.is_some() {
+      hg_cache::record_wire_miss();
+    }
+    let fast = try_fast_read_batch(&mut self.stores, self.repository.id, request, answering);
+    let answered = match fast {
+      Some(answered) => answered,
+      None => answered_batch(
+        &mut self.stores,
+        (self.repository.id, &principal, posted),
+        request,
+        answering,
+      )
+      .await?
+      .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?,
+    };
+    self.maybe_publish_small(
+      cache_ctx,
+      cache_key,
+      epoch,
+      answered.media_type,
+      &answered.body,
+    );
+    self.answered = Some(Made::Whole(answered.media_type, answered.body));
+    Ok(())
+  }
+
+  /// Serves a read-only wire exchange (`heads`, `capabilities`, `branchmap`, `listkeys`, `known`,
+  /// `stream_out`, `getbundle`, `lookup`, etc.) with small wire caching, O(H) unfiltered `heads`,
+  /// and owner-shard pinned bulk caching.
+  async fn finish_read(
+    &mut self,
+    request: &hg_wire::Request<'_>,
+    answering: &mut Admission,
+  ) -> Result<(), Failed> {
+    let cache_ctx = self.stores.cache_context();
+    let small_key = cache_ctx.and_then(|(ns, _, _)| {
+      request_small_wire_key(ns, &self.repository.name, request, self.request_room)
+    });
+    let epoch = self.try_local_small_hit(small_key.as_ref());
+    if self.answered.is_some() {
+      return Ok(());
+    }
+    if small_key.is_some() {
+      hg_cache::record_wire_miss();
+    }
+    if small_key
+      .as_ref()
+      .is_some_and(|key| key.cmd == WireCmd::Heads)
+      && let Some(nodes) = self.stores.fast_heads(self.repository.id)
+    {
+      let body = encode_heads_body(&nodes);
+      self.maybe_publish_small(cache_ctx, small_key, epoch, hg_wire::MEDIA_TYPE_V1, &body);
+      self.answered = Some(Made::Whole(hg_wire::MEDIA_TYPE_V1, body));
+      return Ok(());
+    }
+    let id = self.repository.id;
+    let bulk_key = self.try_bulk_hit(request, cache_ctx, epoch);
+    if self.answered.is_some() {
+      return Ok(());
+    }
+    let made = self
+      .stores
+      .lend(id, answering, |store, room| {
+        match hg_http::begin(store, request, header_line(), &mut LearnedCompressor, room) {
+          hg_http::Begun::Answered(answered) => Made::Whole(answered.media_type, answered.body),
+          hg_http::Begun::Streamed(streamed) => Made::Streamed(streamed),
+        }
+      })
+      .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
+    match made {
+      Made::Whole(media_type, body) => {
+        self.maybe_publish_small(cache_ctx, small_key, epoch, media_type, &body);
+        self.answered = Some(Made::Whole(media_type, body));
+        Ok(())
+      }
+      Made::Streamed(streamed) => {
+        self
+          .begin_streamed(streamed, bulk_key, cache_ctx, epoch)
+          .await
+      }
+      Made::CachedBulk { .. } => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+    }
+  }
+
+  /// Checks the owner-shard bulk cache for a cacheable full-clone request before invoking
+  /// `hg_http::begin`, skipping graph discovery and compressor setup entirely on hit.
+  fn try_bulk_hit(
+    &mut self,
+    request: &hg_wire::Request<'_>,
+    cache_ctx: Option<(u64, usize, usize)>,
+    epoch: u64,
+  ) -> Option<BulkKey> {
+    let id = self.repository.id;
+    let bulk_key = cache_ctx.and_then(|(ns, _, bulk_cap)| {
+      (bulk_cap > 0).then_some(()).and_then(|()| {
+        let fast_heads = self.stores.fast_heads(id);
+        bulk_wire_key(ns, id, request, fast_heads.as_deref(), self.request_room)
+      })
+    })?;
+    if let Some(lease) = hg_cache::lease_bulk(&bulk_key, epoch, self.repository.policy.version) {
+      hg_cache::record_bulk_hit();
+      self.answered = Some(Made::CachedBulk {
+        lease,
+        offset: 0,
+        chunk_bytes: reply_write_window(self.request_room),
+      });
+      return None;
+    }
+    Some(bulk_key)
+  }
+
+  /// Checks this shard's small wire cache for `key`, setting `self.answered` on a live hit; if
+  /// the live repository policy version moved past the cached entry, invalidates immediately.
+  /// Always returns the fresh repository epoch captured before rendering.
+  fn try_local_small_hit(&mut self, key: Option<&WireKey>) -> u64 {
+    let id = self.repository.id;
+    let mut epoch = hg_cache::current_epoch(id);
+    let Some(key) = key else {
+      return epoch;
+    };
+    if let Some((_, media_type, body, policy_ver)) = hg_cache::lookup_small(key) {
+      if policy_ver == self.repository.policy.version {
+        hg_cache::record_wire_hit();
+        self.answered = Some(Made::Whole(media_type, body));
+      } else {
+        hg_cache::invalidate_repo(id);
+        epoch = hg_cache::current_epoch(id);
+      }
+    }
+    epoch
+  }
+
+  /// Publishes a non-error `application/mercurial-0.1` wire reply into the small cache and fans it
+  /// to sibling shards when within the derived per-entry fan-out room.
+  fn maybe_publish_small(
+    &self,
+    cache_ctx: Option<(u64, usize, usize)>,
+    key: Option<WireKey>,
+    epoch: u64,
+    media_type: &'static [u8],
+    body: &[u8],
+  ) {
+    let (Some((_, small_cap, _)), Some(key)) = (cache_ctx, key) else {
+      return;
+    };
+    if media_type != hg_wire::MEDIA_TYPE_V1 {
+      return;
+    }
+    let entry = SmallEntry::new(
+      &key,
+      self.repository.id,
+      epoch,
+      self.repository.clone(),
+      media_type,
+      body.to_vec(),
+    );
+    let max_fanout = usize::try_from(self.request_room).unwrap_or(usize::MAX);
+    hg_cache::publish_small(key, entry, small_cap, max_fanout);
+  }
+
+  /// Starts a streamed reply (`stream_out`, `stream2`, `getbundle`, `lookup`) on a bulk cache
+  /// miss, holding a generation, answering initial store wants, and attaching a bounded
+  /// [`BulkRecorder`] when the stream is cacheable.
+  async fn begin_streamed(
+    &mut self,
+    mut streamed: Box<hg_http::Streamed>,
+    bulk_key: Option<BulkKey>,
+    cache_ctx: Option<(u64, usize, usize)>,
+    epoch: u64,
+  ) -> Result<(), Failed> {
+    let id = self.repository.id;
+    let policy_ver = self.repository.policy.version;
+    if bulk_key.is_some() {
+      hg_cache::record_bulk_miss();
+    }
+    self.streamed_since = Some(slates_rt::futures::now_ns());
+    // Taken in the turn the answer began, with no wait between, so every later turn reads what this one read.
+    let mut held = Admission::new(self.request_room);
+    let generation = self
+      .stores
+      .hold(id, &mut held)
+      .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
+    // Answer any initial store wants before `reply_fields` commits HTTP 200 so a store refusal answers 503
+    // cleanly instead of truncating a 200 body.
+    if slates_hg::render::StoreWants::wants(&*streamed).is_some()
+      && !self
+        .stores
+        .answer_wants((&generation, id, self.request_room), &mut *streamed)
+        .await
+    {
+      return Err(Failed(Status::SERVICE_UNAVAILABLE));
+    }
+    if let (Some(key), Some((_, _, bulk_cap))) = (bulk_key, cache_ctx) {
+      self.bulk_recorder = Some(BulkRecorder {
+        key,
+        epoch,
+        policy_version: policy_ver,
+        media_type: streamed.media_type(),
+        body: Vec::new(),
+        limit: bulk_cap,
+      });
+    }
+    self.generation = Some(generation);
+    self.answered = Some(Made::Streamed(streamed));
+    Ok(())
+  }
+
+  /// Advances a streamed store-backed reply by one reply run, teeing bytes into `bulk_recorder`
+  /// and committing completed cacheable payloads into the owner-shard bulk cache.
+  async fn reply_streamed(
+    &mut self,
+    mut streamed: Box<hg_http::Streamed>,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Failed> {
+    let before_out = out.len();
+    let started = slates_rt::futures::now_ns();
+    let quantum = self
+      .stores
+      .fetch_turn(self.repository.id)
+      .map_or(0, |(_, quantum)| quantum);
+    loop {
+      let answered = match self.generation.as_ref() {
+        Some(generation) => {
+          self
+            .stores
+            .answer_wants(
+              (generation, self.repository.id, self.request_room),
+              &mut *streamed,
+            )
+            .await
+        }
+        None => false,
+      };
+      if !answered {
+        self.bulk_recorder = None;
+        return Err(Failed(Status::SERVICE_UNAVAILABLE));
+      }
+      let more = self.turn(&mut streamed, out)?;
+      if !more {
+        self.record_streamed_slice(out.get(before_out..).unwrap_or_default(), true);
+        self.generation = None;
+        if let Some(since) = self.streamed_since.take() {
+          crate::vcs_store::hg_view::stream_spanned(
+            slates_rt::futures::now_ns().saturating_sub(since),
+          );
+        }
+        return Ok(false);
+      }
+      let elapsed = slates_rt::futures::now_ns().saturating_sub(started);
+      if out.len() > before_out
+        || slates_hg::render::StoreWants::wants(&*streamed).is_none()
+        || (quantum > 0 && elapsed >= quantum)
+      {
+        self.record_streamed_slice(out.get(before_out..).unwrap_or_default(), false);
+        self.answered = Some(Made::Streamed(streamed));
+        return Ok(true);
+      }
+    }
+  }
+
+  /// Tees emitted reply bytes into `bulk_recorder`, dropping it on overflow and committing to the
+  /// owner-shard bulk cache when `done` is true.
+  fn record_streamed_slice(&mut self, slice: &[u8], done: bool) {
+    let Some(mut recorder) = self.bulk_recorder.take() else {
+      return;
+    };
+    if !recorder.extend(slice) {
+      return;
+    }
+    if !done {
+      self.bulk_recorder = Some(recorder);
+      return;
+    }
+    if recorder.key.kind == BulkKind::StreamOut && recorder.body == b"1\n" {
+      return;
+    }
+    let _ = hg_cache::insert_bulk(
+      recorder.key,
+      recorder.epoch,
+      recorder.policy_version,
+      recorder.media_type,
+      recorder.body,
+      recorder.limit,
+    );
+  }
+
   /// One turn of a streamed answer (A-745, §4.17.1 "A fetch's answer"): the repository's view lent for the turn alone,
   /// steps taken within the room the lender names until one shard quantum elapses while other tasks wait (so accept
   /// loops and sibling requests are never starved), or until one derived content window of reply bytes is ready when
@@ -1082,6 +1514,7 @@ impl<S: HgStores> HgExchange<S> {
     let id = self.repository.id;
     let (room, quantum) = self.stores.fetch_turn(id).unwrap_or((self.request_room, 0));
     let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum);
+    let write_window = reply_write_window(self.request_room);
     let mut admission = Admission::new(room);
     let start = slates_rt::futures::now_ns();
     let generation = self
@@ -1111,7 +1544,7 @@ impl<S: HgStores> HgExchange<S> {
               }
               let elapsed = slates_rt::futures::now_ns().saturating_sub(start);
               let stop_waiting = slates_rt::futures::others_waiting()
-                || out.len().saturating_sub(before_out) >= slates_http::MAX_LINE;
+                || out.len().saturating_sub(before_out) >= write_window;
               if elapsed >= quantum && (stop_waiting || elapsed >= ceiling) {
                 at_ceiling = !stop_waiting;
                 break Ok(true);
@@ -1251,6 +1684,313 @@ async fn answered_pushkey<S: HgStores>(
     .push(id, (principal, &HeadsArgument::Force, &bundle), admission)
     .await?;
   Some(hg_http::pushkeyed(&outcome, admission))
+}
+
+/// Format: 40 ASCII hex zeros encoding Mercurial's `NULL_NODE` in `getbundle` `common` arguments.
+const NULL_NODE_HEX: &[u8] = b"0000000000000000000000000000000000000000";
+
+/// Format: read-only Mercurial wire commands allowed inside a cacheable `batch` request (never
+/// `pushkey` or `unbundle`).
+const CACHEABLE_BATCH_COMMANDS: &[&[u8]] = &[
+  b"between",
+  b"branches",
+  b"branchmap",
+  b"capabilities",
+  b"heads",
+  b"hello",
+  b"known",
+  b"listkeys",
+  b"lookup",
+  b"protocaps",
+];
+
+/// Format: read-only string commands eligible for the fast O(H)-`heads` batch path without
+/// `StoreWants`.
+const FAST_BATCH_COMMANDS: &[&[u8]] = &[b"branchmap", b"capabilities", b"known", b"listkeys"];
+
+/// Builds a [`WireKey`] from a `GET` request head (no body) for Read-Anywhere small-cache lookup.
+fn head_small_wire_key(
+  namespace: u64,
+  repo_name: &str,
+  head: &Head<'_>,
+  room: u64,
+) -> Option<WireKey> {
+  let query = match head.target {
+    Target::Path { query, .. } => query.unwrap_or_default(),
+    Target::Asterisk => &[],
+  };
+  let headers: Vec<(&[u8], &[u8])> = head
+    .fields
+    .iter()
+    .filter(|(name, _)| {
+      name
+        .get(..HG_FIELDS.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(HG_FIELDS))
+    })
+    .copied()
+    .collect();
+  let request = hg_wire::Request {
+    query,
+    headers: &headers,
+    body: &[],
+  };
+  request_small_wire_key(namespace, repo_name, &request, room)
+}
+
+/// Builds a [`WireKey`] from a parsed Mercurial HTTP request when the command is a cacheable
+/// small read-only wire command.
+fn request_small_wire_key(
+  namespace: u64,
+  repo_name: &str,
+  request: &hg_wire::Request<'_>,
+  room: u64,
+) -> Option<WireKey> {
+  let mut admission = Admission::new(room);
+  let mut buf = Vec::new();
+  let fields = hg_wire::fields(request, &mut admission, &mut buf).ok()?;
+  let (cmd, args) = match fields.command()? {
+    b"heads" => (WireCmd::Heads, Vec::new()),
+    b"capabilities" => (WireCmd::Capabilities, Vec::new()),
+    b"branchmap" => (WireCmd::Branchmap, Vec::new()),
+    b"listkeys" => (WireCmd::Listkeys, fields.value(b"namespace")?.to_vec()),
+    b"known" => (WireCmd::Known, fields.value(b"nodes")?.to_vec()),
+    b"batch" => {
+      let cmds = fields.value(b"cmds").unwrap_or_default();
+      if !is_cacheable_batch(cmds, room) {
+        return None;
+      }
+      (WireCmd::Batch, cmds.to_vec())
+    }
+    _ => return None,
+  };
+  Some(WireKey {
+    namespace,
+    repo_name: repo_name.to_owned(),
+    cmd,
+    args,
+  })
+}
+
+/// Whether every sub-call in a `batch` `cmds` payload is a read-only cacheable wire command.
+fn is_cacheable_batch(cmds: &[u8], room: u64) -> bool {
+  let mut admission = Admission::new(room);
+  let mut buf = Vec::new();
+  let Ok(calls) = slates_hg::batch::calls(cmds, &mut admission, &mut buf) else {
+    return false;
+  };
+  !calls.is_empty()
+    && calls
+      .iter()
+      .all(|call| CACHEABLE_BATCH_COMMANDS.contains(&call.command))
+}
+
+/// Encodes newest-first topological head nodes as Mercurial's `heads` wire reply (`hex ... \n`,
+/// or `0000...0000\n` for an empty repository), bit-identical to `slates_hg::serve::discovery::heads`.
+fn encode_heads_body(nodes: &[slates_hg::Node]) -> Vec<u8> {
+  let per_node = slates_hg::NODE_LEN.saturating_mul(2).saturating_add(1);
+  let mut out = Vec::with_capacity(nodes.len().max(1).saturating_mul(per_node));
+  if nodes.is_empty() {
+    slates_hg::pushkey::encode_hex(&slates_hg::NULL_NODE, &mut out);
+  }
+  for (position, node) in nodes.iter().enumerate() {
+    if position > 0 {
+      out.push(b' ');
+    }
+    slates_hg::pushkey::encode_hex(node, &mut out);
+  }
+  out.push(b'\n');
+  out
+}
+
+/// Fast path for read-only `batch` requests containing `heads` on an unfiltered repository:
+/// answers `heads` in O(H) via `HgStores::fast_heads` and answers sibling read-only string
+/// commands (`capabilities`, `branchmap`, `listkeys`, `known`) in one `stores.lend`, falling back
+/// to `answered_batch` (`None`) for any push, `lookup`, or error case.
+fn try_fast_read_batch<S: HgStores>(
+  stores: &mut S,
+  id: RepositoryId,
+  request: &hg_wire::Request<'_>,
+  admission: &mut Admission,
+) -> Option<Answered> {
+  let mut parse_room = Admission::new(admission.left());
+  let mut fbuf = Vec::new();
+  let fields = hg_wire::fields(request, &mut parse_room, &mut fbuf).ok()?;
+  let cmds = fields.value(b"cmds").unwrap_or_default();
+  let mut cbuf = Vec::new();
+  let calls = slates_hg::batch::calls(cmds, &mut parse_room, &mut cbuf).ok()?;
+  let has_heads = calls.iter().any(|call| call.command == b"heads");
+  if !has_heads
+    || !calls
+      .iter()
+      .all(|call| call.command == b"heads" || FAST_BATCH_COMMANDS.contains(&call.command))
+  {
+    return None;
+  }
+  let head_nodes = stores.fast_heads(id)?;
+  let heads_answer = encode_heads_body(&head_nodes);
+  let results = stores.lend(id, admission, |store, room| {
+    let mut answers = Vec::with_capacity(calls.len());
+    for call in &calls {
+      if call.command == b"heads" {
+        answers.push(heads_answer.clone());
+        continue;
+      }
+      let answered = run_fast_subcall(store, call.command, &call.arguments, room)?;
+      answers.push(answered);
+    }
+    Some(answers)
+  })??;
+  let slices: Vec<&[u8]> = results.iter().map(Vec::as_slice).collect();
+  let mut encoded = Vec::new();
+  slates_hg::batch::encode_results(&slices, &mut encoded);
+  Some(Answered {
+    media_type: hg_wire::MEDIA_TYPE_V1,
+    body: encoded,
+    refused: None,
+  })
+}
+
+/// Evaluates one non-`heads` read-only batch sub-call against a lent store; returns `None` if it
+/// refuses or streams so the caller falls back to `answered_batch`.
+fn run_fast_subcall(
+  store: &impl Store,
+  command: &[u8],
+  arguments: &[(&[u8], &[u8])],
+  room: &mut Admission,
+) -> Option<Vec<u8>> {
+  let mut form = Vec::with_capacity(arguments.len().saturating_add(1));
+  form.push((b"cmd".as_slice(), command));
+  form.extend_from_slice(arguments);
+  let mut query = Vec::new();
+  hg_wire::encode_form(&form, &mut query);
+  let sub = hg_wire::Request {
+    query: &query,
+    headers: &[],
+    body: &[],
+  };
+  match hg_http::begin(store, &sub, header_line(), &mut LearnedCompressor, room) {
+    hg_http::Begun::Answered(answered)
+      if answered.refused.is_none() && answered.media_type == hg_wire::MEDIA_TYPE_V1 =>
+    {
+      Some(answered.body)
+    }
+    _ => None,
+  }
+}
+
+/// Builds a [`BulkKey`] for cacheable full-clone streams (`stream_out`, `stream2`, or full-history
+/// `getbundle`), encoding canonical sorted request arguments and `X-HgProto-*` capability headers
+/// so cached bytes are bit-identical for matching clients without running `hg_http::begin` on hit.
+fn bulk_wire_key(
+  namespace: u64,
+  repo_id: RepositoryId,
+  request: &hg_wire::Request<'_>,
+  fast_heads: Option<&[slates_hg::Node]>,
+  room: u64,
+) -> Option<BulkKey> {
+  let mut admission = Admission::new(room);
+  let mut buf = Vec::new();
+  let fields = hg_wire::fields(request, &mut admission, &mut buf).ok()?;
+  let command = fields.command()?;
+  let mut variant = encode_proto_headers(request.headers);
+  if command == b"stream_out" {
+    return Some(BulkKey {
+      namespace,
+      repo_id,
+      kind: BulkKind::StreamOut,
+      variant,
+    });
+  }
+  if command != b"getbundle" {
+    return None;
+  }
+  let args = fields
+    .arguments(slates_hg::wire::Spec(b"*"), &mut admission)
+    .ok()?;
+  let kind = classify_getbundle_bulk(&args, fast_heads)?;
+  let mut sorted: Vec<(&[u8], &[u8])> = args.dictionary.clone();
+  sorted.sort_unstable();
+  for (name, value) in sorted {
+    variant.push(0);
+    variant.extend_from_slice(name);
+    variant.push(b'=');
+    variant.extend_from_slice(value);
+  }
+  Some(BulkKey {
+    namespace,
+    repo_id,
+    kind,
+    variant,
+  })
+}
+
+/// Encodes all `X-HgProto-*` request headers in canonical sorted lowercase order for bulk cache keys.
+fn encode_proto_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
+  /// Format: Mercurial HTTP protocol negotiation header prefix (`internals.wireprotocol` [B]).
+  const HG_PROTO_PREFIX: &[u8] = b"x-hgproto-";
+  let mut proto: Vec<(Vec<u8>, &[u8])> = headers
+    .iter()
+    .filter(|(name, _)| {
+      name
+        .get(..HG_PROTO_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(HG_PROTO_PREFIX))
+    })
+    .map(|(name, value)| (name.to_ascii_lowercase(), *value))
+    .collect();
+  proto.sort_unstable();
+  let mut out = Vec::new();
+  for (name, value) in proto {
+    out.extend_from_slice(&name);
+    out.push(b':');
+    out.extend_from_slice(value);
+    out.push(0);
+  }
+  out
+}
+
+/// Classifies a `getbundle` request as cacheable `Stream2` (`stream=1`) or `FullBundle2` (`common`
+/// empty/null and `heads` absent/empty or matching every topological head).
+fn classify_getbundle_bulk(
+  args: &slates_hg::wire::Arguments<'_>,
+  fast_heads: Option<&[slates_hg::Node]>,
+) -> Option<BulkKind> {
+  if args.entry(b"stream") == Some(b"1") {
+    return Some(BulkKind::Stream2);
+  }
+  if !common_is_empty_or_null(args.entry(b"common")) {
+    return None;
+  }
+  let heads = args.entry(b"heads").unwrap_or_default();
+  if !heads.is_empty() && !heads_match_all(heads, fast_heads?) {
+    return None;
+  }
+  Some(BulkKind::FullBundle2)
+}
+
+/// Whether `common` is absent, empty, or the single 40-hex-zero `NULL_NODE`.
+fn common_is_empty_or_null(common: Option<&[u8]>) -> bool {
+  matches!(common, None | Some(b"") | Some(NULL_NODE_HEX))
+}
+
+/// Whether the space-separated hex `heads` argument matches the exact set of `expected` heads.
+fn heads_match_all(heads: &[u8], expected: &[slates_hg::Node]) -> bool {
+  let mut asked = Vec::with_capacity(expected.len());
+  for item in heads.split(|byte| *byte == b' ') {
+    if item.len() != slates_hg::NODE_LEN.saturating_mul(2) {
+      return false;
+    }
+    let Ok(Some(node)) = slates_hg::pushkey::hex_node(item) else {
+      return false;
+    };
+    asked.push(node);
+  }
+  if asked.len() != expected.len() {
+    return false;
+  }
+  asked.sort_unstable();
+  let mut want = expected.to_vec();
+  want.sort_unstable();
+  asked == want
 }
 
 #[cfg(test)]

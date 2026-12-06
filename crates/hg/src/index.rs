@@ -882,6 +882,10 @@ pub struct HgIndex {
   rows: Index,
   /// Every branch's heads in its changelog, kept as it grows.
   branch_heads: BranchHeads,
+  /// Every topological head in the unfiltered changelog (revisions with no child on any branch),
+  /// maintained in O(log H) on every changelog append so `?cmd=heads` answers in O(H) instead of
+  /// scanning every changelog row.
+  topo_heads: BTreeSet<u32>,
   /// Exact revision count of the changelog (maintained on every changelog append; O(1) for `Indexed::new`).
   changelog_len: u32,
   /// Exact revision count of the manifest log (maintained on every manifest append).
@@ -966,6 +970,7 @@ impl HgIndex {
     HgIndex {
       rows: Index::new(),
       branch_heads: BranchHeads::default(),
+      topo_heads: BTreeSet::new(),
       changelog_len: 0,
       manifest_len: 0,
       markers_len: 0,
@@ -989,6 +994,23 @@ impl HgIndex {
   /// Every branch's heads in its changelog, kept as it grows ([`BranchHeads`]).
   pub fn branch_heads(&self) -> &BranchHeads {
     &self.branch_heads
+  }
+
+  /// Every topological head revision in the unfiltered changelog, oldest first, maintained in
+  /// O(log H) per append.
+  pub fn topological_head_revs(&self) -> Vec<u32> {
+    self.topo_heads.iter().copied().collect()
+  }
+
+  /// Every topological head node in the unfiltered changelog, newest first (matching Mercurial
+  /// 7.2's `localrepo.heads` / wire `heads` ordering), read in O(H) lookups; `None` if a head row
+  /// cannot be read.
+  pub fn topological_head_nodes(&self, store: &ContentStore) -> Option<Vec<Node>> {
+    let mut nodes = Vec::with_capacity(self.topo_heads.len());
+    for &rev in self.topo_heads.iter().rev() {
+      nodes.push(self.changeset(store, rev)?.node);
+    }
+    Some(nodes)
   }
 
   /// Inserts `rows` as one batch and seals the tail where it is due: the one place every append's rows go in (an
@@ -1029,6 +1051,7 @@ impl HgIndex {
         answered: core::cell::Cell::new(0),
         longest_walk: self.branch_heads.longest_walk,
       },
+      topo_heads: self.topo_heads.clone(),
       changelog_len: self.changelog_len,
       manifest_len: self.manifest_len,
       markers_len: self.markers_len,
@@ -1575,16 +1598,25 @@ impl HgIndex {
     if let Some(last) = planned.last() {
       self.changelog_len = self.changelog_len.max(last.rev.saturating_add(1));
     }
-    // Each changeset written, oldest first, noted in the branch heads, its parents' rows read back from the index.
+    // Each changeset written, oldest first, noted in the branch heads and topological heads, its parents' rows read back from the index.
     let mut heads = core::mem::take(&mut self.branch_heads);
+    let mut topo = core::mem::take(&mut self.topo_heads);
     let noted = planned.iter().try_for_each(|written| {
       let row = self
         .changeset(store, written.rev)
         .ok_or(Refused::Unread { rev: written.rev })?;
+      if row.p1 != NONE {
+        topo.remove(&row.p1);
+      }
+      if row.p2 != NONE {
+        topo.remove(&row.p2);
+      }
+      topo.insert(written.rev);
       heads.add((self, store), (written.rev, row.branch, [row.p1, row.p2]))
     });
     let sealing = heads.endings.take_full_chunks(endings_a_chunk(store));
     self.branch_heads = heads;
+    self.topo_heads = topo;
     noted?;
     // Each full chunk of the endings sealed into a row of its own (`Endings`).
     let keys: Vec<Vec<u8>> = sealing
@@ -2522,4 +2554,134 @@ fn read_revision(row: &RowRef<'_>) -> Option<RevisionRow> {
     stored: u64::from_le_bytes(*stored),
     chain: u64::from_le_bytes(*chain),
   })
+}
+
+#[cfg(test)]
+mod topo_heads_tests {
+  use slates_vcs::{ContentId, ContentStore};
+
+  use super::{HgIndex, NewChangeset};
+  use crate::serve::indexed::{Indexed, State};
+  use crate::{Admission, NULL_NODE, Node};
+
+  fn node_of(tag: u8) -> Node {
+    let mut node = [0u8; 20];
+    node[0] = tag;
+    node[19] = tag.wrapping_mul(37).wrapping_add(1);
+    node
+  }
+
+  fn put_text(store: &mut ContentStore, tag: u8) -> ContentId {
+    let body = format!("commit-{tag}\n");
+    store.put(body.as_bytes()).expect("store admits text")
+  }
+
+  fn oracle_head_revs_and_nodes(index: &HgIndex, store: &ContentStore) -> (Vec<u32>, Vec<Node>) {
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut room = Admission::new(1 << 22);
+    let view = Indexed::new(
+      index,
+      store,
+      state,
+      (crate::render::StepCopy::unlearned(1 << 20, 64), &mut room),
+    )
+    .expect("unfiltered view");
+    let revs = crate::serve::discovery::head_revs(&view, &mut room).expect("oracle head revs");
+    let nodes = revs
+      .iter()
+      .rev()
+      .map(|&rev| crate::serve::Repository::node(&view, rev).expect("head node"))
+      .collect();
+    (revs, nodes)
+  }
+
+  /// Leap H3: do build an HgIndex through empty, linear, branching, closed-branch, duplicate-push,
+  /// merge, and forked histories. Expect `topological_head_revs` (oldest-first) and
+  /// `topological_head_nodes` (newest-first, matching `serve::discovery::heads`) to equal the
+  /// full-scan discovery oracle at every step.
+  #[test]
+  fn maintained_topological_heads_match_discovery_oracle_across_dag_shapes() {
+    let mut store = ContentStore::new(1 << 24, 1 << 12).expect("content store");
+    let mut index = HgIndex::new();
+    let assert_matches = |idx: &HgIndex, st: &ContentStore| {
+      let (revs, nodes) = oracle_head_revs_and_nodes(idx, st);
+      assert_eq!(idx.topological_head_revs(), revs);
+      assert_eq!(idx.topological_head_nodes(st), Some(nodes));
+    };
+    assert_matches(&index, &store);
+
+    let n0 = node_of(1);
+    let n1 = node_of(2);
+    let n2 = node_of(3);
+    let n3 = node_of(4);
+    let n4 = node_of(5);
+    let n5 = node_of(6);
+
+    let t0 = put_text(&mut store, 1);
+    let t1 = put_text(&mut store, 2);
+    let t2 = put_text(&mut store, 3);
+    let t3 = put_text(&mut store, 4);
+    let t4 = put_text(&mut store, 5);
+    let t5 = put_text(&mut store, 6);
+
+    let mk = |node, p1, p2, text, branch: &'static [u8], closed| NewChangeset {
+      node,
+      p1,
+      p2,
+      flags: 0,
+      len: 9,
+      text,
+      manifest: NULL_NODE,
+      closed,
+      branch,
+    };
+
+    // Linear root + child, plus a duplicate of root that must be ignored without corrupting heads.
+    index
+      .append_changesets(
+        &mut store,
+        &[
+          mk(n0, NULL_NODE, NULL_NODE, t0, b"default", false),
+          mk(n1, n0, NULL_NODE, t1, b"default", false),
+          mk(n0, NULL_NODE, NULL_NODE, t0, b"default", false),
+        ],
+      )
+      .expect("linear append");
+    assert_eq!(index.topological_head_revs(), vec![1]);
+    assert_matches(&index, &store);
+
+    // Fork a second head on a named branch and a closed branch head from n0.
+    index
+      .append_changesets(
+        &mut store,
+        &[
+          mk(n2, n0, NULL_NODE, t2, b"feat", false),
+          mk(n3, n0, NULL_NODE, t3, b"closed-br", true),
+        ],
+      )
+      .expect("branching append");
+    assert_eq!(index.topological_head_revs(), vec![1, 2, 3]);
+    assert_matches(&index, &store);
+
+    // Fork the index before merging; parent and fork must diverge independently.
+    let mut forked = index.fork(&mut store).expect("fork");
+    index
+      .append_changesets(&mut store, &[mk(n4, n1, n2, t4, b"default", false)])
+      .expect("merge on parent");
+    assert_eq!(index.topological_head_revs(), vec![3, 4]);
+    assert_matches(&index, &store);
+
+    // Fork still sees [1, 2, 3] until it merges n2 and n3 itself.
+    assert_eq!(forked.topological_head_revs(), vec![1, 2, 3]);
+    forked
+      .append_changesets(&mut store, &[mk(n5, n2, n3, t5, b"feat", false)])
+      .expect("merge on fork");
+    assert_eq!(forked.topological_head_revs(), vec![1, 4]);
+    assert_matches(&forked, &store);
+  }
 }

@@ -95,6 +95,9 @@ impl HgStores for ServedViews {
       return None;
     }
     let outcome = hg_push::unbundle(id, pushing, room).await;
+    if matches!(outcome, Some(Outcome::Accepted(_))) {
+      crate::vcs_http::hg_cache::invalidate_repo(id);
+    }
     if outcome.is_none() {
       crate::state::with_state(|state| {
         crate::fleet::count_refusal_in(state, UNMADE);
@@ -102,6 +105,20 @@ impl HgStores for ServedViews {
       .unwrap_or_default();
     }
     outcome
+  }
+
+  fn fast_heads(&mut self, id: RepositoryId) -> Option<Vec<Node>> {
+    crate::state::with_state(|state| fast_topological_heads_in(state, id)).flatten()
+  }
+
+  fn cache_context(&self) -> Option<(u64, usize, usize)> {
+    crate::state::with_state(|state| {
+      (
+        crate::vcs_http::hg_cache::daemon_namespace(state),
+        crate::vcs_http::hg_cache::small_cache_cap_bytes(state),
+        crate::vcs_http::hg_cache::bulk_cache_cap_bytes(state),
+      )
+    })
   }
 
   fn push_room(&self, id: RepositoryId) -> Option<u64> {
@@ -981,6 +998,23 @@ pub(crate) const MANIFEST_STORED_FALLBACK: &str = "vcs_store.hg_fetch_manifest_s
 /// delta its row keeps (`slates_hg::serve::indexed::Lends::rebuilt`; main's churn at fed0b8164: `object_text` under
 /// `revision_text`, 30.7% of a 57k clone's 40.89 GB). Format: a counter name in the status report.
 pub(crate) const MANIFESTS_REBUILT: &str = "vcs_store.hg_fetch_manifests_rebuilt";
+
+/// Returns every topological head node of repository `id` newest-first in O(H) when the
+/// repository has zero non-public phase roots (so every changeset is public and served, making
+/// `HgIndex::topological_head_nodes` exact without scanning the changelog). Returns `None` when
+/// the repository has phase roots or its store is unavailable, so callers fall back to full
+/// served-view filtering.
+pub(crate) fn fast_topological_heads_in(state: &ShardState, id: RepositoryId) -> Option<Vec<Node>> {
+  if !held(state, id) {
+    return None;
+  }
+  let repositories = state.db.partition().repositories();
+  if repositories.phase_roots(id).next().is_some() || repositories.markers(id).next().is_some() {
+    return None;
+  }
+  let (content, store) = state.vcs_stores.mercurial_ref(id)?;
+  store.index.topological_head_nodes(content)
+}
 
 /// Whether repository `id`'s Mercurial store is held here with no import filling it.
 fn held(state: &ShardState, id: RepositoryId) -> bool {

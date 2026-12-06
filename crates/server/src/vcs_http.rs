@@ -81,6 +81,7 @@ mod daemon_edge;
 pub(crate) use daemon_edge::tests as daemon_edge_tests;
 pub(crate) mod git;
 pub(crate) mod hg;
+pub(crate) mod hg_cache;
 pub(crate) mod seats;
 pub(crate) mod svn;
 pub(crate) mod waits;
@@ -453,6 +454,16 @@ pub(crate) trait Site {
     _refused: git::Refused,
   ) -> Decided<Self::Exchange> {
     self.decide(head, secure).await
+  }
+
+  /// Attempts to serve an already-authenticated read-only request directly from this shard's
+  /// generation-validated cache without moving the connection to the repository's owner shard.
+  fn decide_cached_proven(
+    &mut self,
+    _head: &Head<'_>,
+    _proven: &git::Proven,
+  ) -> Option<Decided<Self::Exchange>> {
+    None
   }
 
   /// Current cross-shard routing stage carried across [`Answer::Move`].
@@ -1078,6 +1089,9 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
     secure: bool,
     proven: &git::Proven,
   ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
+    if let Some(decided) = self.hg.decide_cached_proven(head, proven) {
+      return decided.map(ToolExchange::Hg);
+    }
     if let Some(name) = exact_hg_multi_segment_candidate(head, self.room) {
       if let git::Located::Elsewhere(shard) = self.svn.locate_repository(&name) {
         return Decided {

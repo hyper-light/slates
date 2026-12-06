@@ -28,7 +28,7 @@
 //! and a send pass ([`Streaming`]), until the changeset store keeps each revision's chunk as 7.2 stores it from its
 //! arrival (w-hg's piece (b)), which [`crate::revlog_chunk`] serves alike.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use slates_vcs::ContentStore;
 
@@ -643,24 +643,72 @@ pub fn answer_want(
   Ok(true)
 }
 
-/// First-revision map for delta base resolution: allocated only for logs that contain at least
-/// one delta revision (`row.base.is_some()`), avoiding per-file `BTreeMap` allocations on
-/// single-revision and snapshot-only logs.
+/// Derived: open-addressed hash table capacity multiplier (load factor <= 0.5 per Knuth TAOCP
+/// Vol. 3 §6.4, bounding average linear probes <= 1.5 and guaranteeing at least one empty slot).
+const FIRST_BASE_LOAD_FACTOR: usize = 2;
+
+/// Flat open-addressed delta-base lookup table indexed directly by BLAKE3 content-id prefix
+/// (uniformly distributed, zero SipHash and zero per-entry tree-node allocations), allocated only
+/// for logs that contain at least one delta revision (`row.base.is_some()`).
 #[derive(Debug)]
 enum FirstBase {
   /// No revision in this log carries a delta base.
   None,
-  /// First revision index holding each full text identity.
-  Map(BTreeMap<[u8; 32], u32>),
+  /// Power-of-two flat probe table mapping full-text BLAKE3 id to its first revision (`NONE` = empty).
+  Table(Vec<([u8; 32], u32)>),
+}
+
+/// Maps a 32-byte BLAKE3 content id to its starting slot in a power-of-two table of size `mask + 1`.
+fn first_base_slot(key: &[u8; 32], mask: usize) -> usize {
+  let word = u64::from_le_bytes(
+    key
+      .first_chunk::<{ core::mem::size_of::<u64>() }>()
+      .copied()
+      .unwrap_or_default(),
+  );
+  usize::try_from(word & u64::try_from(mask).unwrap_or(u64::MAX)).unwrap_or(0)
+}
+
+/// Inserts `(key, rev)` into open-addressed `table` only if `key` is not already present.
+fn insert_first_base(table: &mut [([u8; 32], u32)], key: [u8; 32], rev: u32) {
+  let Some(mask) = table.len().checked_sub(1) else {
+    return;
+  };
+  let mut slot = first_base_slot(&key, mask);
+  for _ in 0..table.len() {
+    let Some(entry) = table.get_mut(slot) else {
+      return;
+    };
+    if entry.1 == NONE {
+      *entry = (key, rev);
+      return;
+    }
+    if entry.0 == key {
+      return;
+    }
+    slot = slot.wrapping_add(1) & mask;
+  }
 }
 
 impl FirstBase {
   /// Looks up the first revision holding `base` text identity.
   fn get(&self, base: &[u8; 32]) -> Option<u32> {
-    match self {
-      Self::None => None,
-      Self::Map(map) => map.get(base).copied(),
+    let Self::Table(table) = self else {
+      return None;
+    };
+    let mask = table.len().checked_sub(1)?;
+    let mut slot = first_base_slot(base, mask);
+    for _ in 0..table.len() {
+      let (key, rev) = table.get(slot)?;
+      if *rev == NONE {
+        return None;
+      }
+      if key == base {
+        return Some(*rev);
+      }
+      slot = slot.wrapping_add(1) & mask;
     }
+    None
   }
 }
 
@@ -1930,16 +1978,23 @@ fn changelog_servable(stored: &StoredLog) -> bool {
   })
 }
 
-/// Builds the delta base lookup map only when at least one revision in the log carries a base.
+/// Builds the flat open-addressed delta base lookup table only when at least one revision in the
+/// log carries a base.
 fn build_first_base(revisions: &[StoredRevision], any_based: bool) -> FirstBase {
-  if !any_based {
+  if !any_based || revisions.is_empty() {
     return FirstBase::None;
   }
-  let mut map = BTreeMap::new();
+  let cap = revisions
+    .len()
+    .saturating_mul(FIRST_BASE_LOAD_FACTOR)
+    .checked_next_power_of_two()
+    .unwrap_or(FIRST_BASE_LOAD_FACTOR)
+    .max(FIRST_BASE_LOAD_FACTOR);
+  let mut table = vec![([0u8; 32], NONE); cap];
   for (rev, row) in (0_u32..).zip(revisions) {
-    map.entry(row.text).or_insert(rev);
+    insert_first_base(&mut table, row.text, rev);
   }
-  FirstBase::Map(map)
+  FirstBase::Table(table)
 }
 
 /// The first log the walk writes: the first file log, else the manifest log, else the changelog; none for an empty

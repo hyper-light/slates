@@ -653,6 +653,7 @@ fn apply_made(state: &mut ShardState, made: &Made, guarded: GuardedHg) {
     stores.index_changed(repository);
     old
   });
+  crate::vcs_http::hg_cache::invalidate_repo(repository);
   let released = super::name_holds::freeing(state, |content| {
     content.map_or(Ok(()), |content| to_release.release(content))
   });

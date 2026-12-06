@@ -115,6 +115,7 @@ fn to_u64(count: usize) -> u64 {
 /// Repository `id`'s index was just rebuilt (module docs, "After a rebuild"): its recount begun on a task of its own,
 /// unless one runs.
 pub(crate) fn rebuilt(state: &mut ShardState, id: RepositoryId) {
+  crate::vcs_http::hg_cache::invalidate_repo(id);
   if state.vcs_stores.mercurial_ref(id).is_none() || !state.vcs_stores.hg_recounts.0.insert(id) {
     return;
   }
@@ -218,6 +219,9 @@ fn slice(state: &mut ShardState, id: RepositoryId, generation: u64, walk: &mut R
     match (stepped, kept) {
       (Some(Ok(true)), Some(Ok(_))) => {}
       (Some(Ok(false)), Some(Ok(_))) => {
+        if !walk.ended_short() {
+          crate::vcs_http::hg_cache::invalidate_repo(id);
+        }
         state.count(
           if walk.ended_short() {
             RECOUNT_SHORT

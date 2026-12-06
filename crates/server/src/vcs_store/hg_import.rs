@@ -824,6 +824,7 @@ pub(crate) fn place_imported(
         state.count(RELEASE_REFUSED, 1);
       }
       settle(state);
+      crate::vcs_http::hg_cache::invalidate_repo(id);
       // An imported index is built whole: its runs merged a slice at a time (goal 93's pull).
       super::index_upkeep::built(state, id);
       Ok(())
@@ -856,6 +857,7 @@ fn end(state: &mut ShardState, id: RepositoryId) {
 /// Gives back repository `id`'s import, under way or waiting to land, if there is one (the module doc's cancellation):
 /// its index's holds and its room, its host closed. What freeing the repository does first (the map's `free`).
 pub(crate) fn abandon(state: &mut ShardState, id: RepositoryId) {
+  crate::vcs_http::hg_cache::invalidate_repo(id);
   let Some(Importing {
     stage,
     reserved,
