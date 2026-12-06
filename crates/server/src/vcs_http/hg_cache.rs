@@ -9,20 +9,25 @@
 //! `rules`, `hooks`, `hooks_env`, and `signers`). To serve Read-Anywhere hits from EVERY shard
 //! without `Control::Spawn` fan-out, detached tasks, `Arc`/`Mutex`/`RwLock`, per-shard RAM
 //! duplication, or `unsafe`, the owner shard synchronously publishes one wire-encoded copy into a
-//! bounded 4-way set-associative lock-free seqlock table ([`SHARED_SMALL`]) using the Boehm 2012
-//! fence-to-fence protocol (`AtomicU64` payload words). Accepting shards read lock-free with zero
-//! shared cache-line writes, validate [`REPO_EPOCHS`] in ~2 ns via one cache-line-padded
-//! `AtomicU64::load(Ordering::Acquire)`, and STILL enforce full live `vcs_policy::reaches` ACL
-//! checks on the cached [`RepositoryRecord`] after live credential authentication before answering
-//! directly without `Answer::Move`.
+//! lazily sized 4-way set-associative lock-free seqlock table ([`SHARED_SMALL`], set count derived
+//! from host CPUs and effective RAM via `slates-machine`, indexed by Lemire multiply-high) using
+//! the Boehm 2012 fence-to-fence protocol (`AtomicU64` payload words). Owner local hits and
+//! refreshes check `has_shared_small` (header-only, zero allocation) and republish if set pressure
+//! evicted the shared copy. Accepting shards read lock-free with zero shared cache-line writes,
+//! validate [`REPO_EPOCHS`] (full SplitMix64 + Lemire multiply-high over all 16 `RepositoryId`
+//! bytes) in ~2 ns via one cache-line-padded `AtomicU64::load(Ordering::Acquire)`, and STILL
+//! enforce full live `vcs_policy::reaches` ACL checks on the cached [`RepositoryRecord`] after
+//! live credential authentication before answering directly without `Answer::Move`.
 //!
 //! **Bulk payloads (`stream_out`, `stream2`, full-clone `bundle2`).** Stored once on the
 //! repository's owner shard (never duplicated across shards so RSS stays bounded), charged against
 //! both the shard's derived bulk cap (`min(reserve_per_shard, admittable + held)`) and live
 //! `ShardBudget` (`Store::grow` / `budget.release`) for BOTH cached slots and in-flight
-//! [`BulkRecorder`] buffers, with at most ONE active [`BulkRecorder`] per [`BulkKey`] so
-//! concurrent cold clones never duplicate buffering. In-flight readers pin slots via `!Send` RAII
-//! [`BulkLease`] handles returning explicit [`BulkLeaseError`] on missing slot or busy borrow.
+//! [`BulkRecorder`] buffers, with at most ONE active [`BulkRecorder`] per epoch-qualified
+//! [`BulkKey`] so concurrent cold clones at the same epoch never duplicate buffering while a
+//! stale pre-push recorder never blocks recording of the first clone after a push. In-flight
+//! readers pin slots via `!Send` RAII [`BulkLease`] handles returning explicit [`BulkLeaseError`]
+//! on missing slot or busy borrow.
 //!
 //! **Invalidation.** Every Hg push (`unbundle`, `pushkey`, `batch(pushkey)`), import, made commit,
 //! rebuild, recount, live policy update (`SetRepositoryPolicy`), bookmark namespace change,
@@ -77,16 +82,16 @@ pub(crate) const HG_BULK_CACHE_DEDUP_SKIPPED: &str = "vcs_http.hg_bulk_cache_ded
 /// repositories onto independent 128-byte cache lines while rare collisions only force a safe miss.
 const EPOCH_SLOTS: usize = slates_rt::registry::MAX_SHARDS;
 
-/// Format: SplitMix64 first mixing multiplier (Steele et al., OOPSLA'14) spreading host,
-/// partition, and counter bits uniformly across [`EPOCH_SLOTS`].
-const SPLITMIX_MULT: u64 = 0xbf58_476d_1ce4_e5b9;
-/// Format: SplitMix64 second mixing multiplier (Steele et al., OOPSLA'14) preventing periodic
-/// repeated-byte ids from cancelling across the two 64-bit halves.
+/// Format: SplitMix64 `mix64` first shift (Steele, Lea, Flood, OOPSLA 2014 [A]).
+const SPLITMIX_SHIFT_1: u32 = 30;
+/// Format: SplitMix64 `mix64` first mixing multiplier (Steele, Lea, Flood, OOPSLA 2014 [A]).
+const SPLITMIX_MULT_1: u64 = 0xbf58_476d_1ce4_e5b9;
+/// Format: SplitMix64 `mix64` second shift (Steele, Lea, Flood, OOPSLA 2014 [A]).
+const SPLITMIX_SHIFT_2: u32 = 27;
+/// Format: SplitMix64 `mix64` second mixing multiplier (Steele, Lea, Flood, OOPSLA 2014 [A]).
 const SPLITMIX_MULT_2: u64 = 0x94d0_49bb_1331_11eb;
-/// Format: half the width of a `u64` (32 bits) used to rotate the partition/counter half before add.
-const HALF_U64_BITS: u32 = 32;
-/// Format: SplitMix64 high-bit avalanche shift (Steele et al., OOPSLA'14).
-const SPLITMIX_SHIFT: u32 = 30;
+/// Format: SplitMix64 `mix64` final avalanche shift (Steele, Lea, Flood, OOPSLA 2014 [A]).
+const SPLITMIX_SHIFT_3: u32 = 31;
 
 /// Format: bytes in one 64-bit atomic word of a shared seqlock payload slot.
 const WORD_BYTES: usize = core::mem::size_of::<u64>();
@@ -99,12 +104,6 @@ const SHARED_SLOT_BYTES: usize = SHARED_SLOT_WORDS * WORD_BYTES;
 /// Shape: 4-way set associativity matching CPU L1/L2 cache associativity to avoid conflict misses
 /// across repositories hashing to the same bucket while bounding lookup probes to 4 cache lines.
 const SHARED_WAYS: usize = 4;
-/// Derived: set count (`MAX_SHARDS / SHARED_WAYS²`, 64 sets × 4 ways = 256 shared slots ≈ 2 MiB
-/// allocated lazily on first Mercurial HTTP publish), bounding process-wide Read-Anywhere RAM to
-/// one shared copy across all shards.
-const SHARED_SETS: usize = slates_rt::registry::MAX_SHARDS / (SHARED_WAYS * SHARED_WAYS);
-/// Derived: total shared Read-Anywhere seqlock slots (`SHARED_SETS * SHARED_WAYS`).
-const SHARED_TOTAL_SLOTS: usize = SHARED_SETS * SHARED_WAYS;
 /// Format: even seqlock increment between successive published snapshots (`0` = empty, odd = write
 /// in progress, even `>= 2` = readable).
 const SEQLOCK_STEP: u64 = 2;
@@ -186,17 +185,30 @@ fn join_repo_id(hi: u64, lo: u64) -> RepositoryId {
   RepositoryId { bytes }
 }
 
-/// Maps `id` to its generation bucket in [`REPO_EPOCHS`], mixing all 16 bytes (creator host,
-/// partition, and counter) so distinct repositories minted on one host never collapse to one slot.
+/// Full SplitMix64 `mix64` avalanche finalizer (Steele, Lea, Flood, OOPSLA 2014 [A]): bijective
+/// over `u64` so every input bit influences every output bit.
+const fn splitmix64(mut z: u64) -> u64 {
+  z = (z ^ (z >> SPLITMIX_SHIFT_1)).wrapping_mul(SPLITMIX_MULT_1);
+  z = (z ^ (z >> SPLITMIX_SHIFT_2)).wrapping_mul(SPLITMIX_MULT_2);
+  z ^ (z >> SPLITMIX_SHIFT_3)
+}
+
+/// Reduces a full-avalanche 64-bit hash `mixed` uniformly into `0..bound` without division
+/// (Lemire 2019 multiply-high [A]).
+fn lemire_reduce(mixed: u64, bound: usize) -> usize {
+  let bound_u128 = u128::try_from(bound.max(1)).unwrap_or(1);
+  let product = u128::from(mixed).wrapping_mul(bound_u128);
+  usize::try_from(product >> u64::BITS).unwrap_or(0)
+}
+
+/// Maps `id` to its generation bucket in [`REPO_EPOCHS`], avalanching all 16 bytes (creator host,
+/// partition, and counter) via full SplitMix64 + Lemire multiply-high so distinct repositories
+/// minted on one host — including counters stepped by powers of 256 or varying top host bytes —
+/// spread uniformly across independent 128-byte cache lines.
 fn epoch_slot(id: RepositoryId) -> usize {
   let (hi, lo) = split_repo_id(id);
-  let mixed = hi
-    .wrapping_mul(SPLITMIX_MULT)
-    .wrapping_add(lo.rotate_left(HALF_U64_BITS))
-    .wrapping_mul(SPLITMIX_MULT_2);
-  let spread = mixed ^ (mixed >> SPLITMIX_SHIFT);
-  let slots = u64::try_from(EPOCH_SLOTS).unwrap_or(1);
-  usize::try_from(spread.checked_rem(slots).unwrap_or(0)).unwrap_or(0)
+  let mixed = splitmix64(lo ^ splitmix64(hi));
+  lemire_reduce(mixed, EPOCH_SLOTS)
 }
 
 /// Current monotonic generation of repository `id` (`Acquire` load, ~2 ns, zero cache-line writes).
@@ -581,6 +593,9 @@ impl SmallEntry {
 struct SmallNode {
   key: WireKey,
   entry: SmallEntry,
+  /// Whether this entry is eligible for Read-Anywhere sharing in [`SHARED_SMALL`] (`false` when
+  /// opted out via `max_shared_bytes` or permanently exceeding `SHARED_SLOT_BYTES`).
+  share_eligible: bool,
   prev: Option<usize>,
   next: Option<usize>,
 }
@@ -698,13 +713,20 @@ impl ShardSmallCache {
     slot
   }
 
-  /// Inserts `entry` under `key` within `cap`, returning whether it was newly inserted for this
-  /// `(repo_id, epoch, policy_version)`.
-  fn insert(&mut self, key: WireKey, entry: SmallEntry, cap: usize) -> bool {
+  /// Inserts `entry` under `key` within `cap`, returning `(stored, newly_stored)` where `stored`
+  /// is whether the entry is now held locally for this epoch and `newly_stored` is whether it was
+  /// newly inserted for this `(repo_id, epoch, policy_version)`.
+  fn insert(
+    &mut self,
+    key: WireKey,
+    entry: SmallEntry,
+    cap: usize,
+    share_eligible: bool,
+  ) -> (bool, bool) {
     #[cfg(test)]
     let cap = self.cap_override.unwrap_or(cap);
     if entry.bytes > cap || current_epoch(entry.repo_id) != entry.epoch {
-      return false;
+      return (false, false);
     }
     let already_fresh = self.index.get(&key).is_some_and(|&slot| {
       self
@@ -720,13 +742,14 @@ impl ShardSmallCache {
     self.remove_key(&key);
     self.make_room(entry.bytes, cap);
     if self.used_bytes.saturating_add(entry.bytes) > cap {
-      return false;
+      return (false, false);
     }
     let repo_id = entry.repo_id;
     let bytes = entry.bytes;
     let node = SmallNode {
       key: key.clone(),
       entry,
+      share_eligible,
       prev: None,
       next: None,
     };
@@ -735,7 +758,36 @@ impl ShardSmallCache {
     self.index.insert(key, slot);
     self.by_repo.insert((repo_id, slot));
     self.push_front(slot);
-    !already_fresh
+    (true, !already_fresh)
+  }
+
+  /// Marks `key` ineligible for [`SHARED_SMALL`] republishing after proving its encoded record
+  /// exceeds [`SHARED_SLOT_BYTES`], preventing repeated encode attempts on subsequent local hits.
+  fn mark_unshareable(&mut self, key: &WireKey) {
+    if let Some(&slot) = self.index.get(key)
+      && let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut)
+    {
+      node.share_eligible = false;
+    }
+  }
+
+  /// Clones the live local [`SmallEntry`] for `key` ONLY when it is `share_eligible`, still at its
+  /// current epoch, and absent from [`SHARED_SMALL`] (avoiding any clone on steady-state hits).
+  fn missing_shared_entry(&self, key: &WireKey) -> Option<SmallEntry> {
+    let slot = *self.index.get(key)?;
+    let node = self.nodes.get(slot).and_then(Option::as_ref)?;
+    if !node.share_eligible || current_epoch(node.entry.repo_id) != node.entry.epoch {
+      return None;
+    }
+    if has_shared_small(
+      key,
+      node.entry.repo_id,
+      node.entry.epoch,
+      node.entry.policy_version,
+    ) {
+      return None;
+    }
+    Some(node.entry.clone())
   }
 
   /// Looks up `key` in O(1), lazily dropping generation-stale entries on access.
@@ -828,18 +880,40 @@ impl Drop for SlotWriteGuard<'_> {
   }
 }
 
+/// Derives the 4-way set count for [`SHARED_SMALL`] from host concurrency (`cpus`) and effective
+/// memory (`effective_mem_bytes`, respecting cgroup/rlimit caps via `slates-machine`): gives each
+/// active core [`SHARED_WAYS`] sets (`SHARED_WAYS²` = 16 slots/core, holding hot repos' low-cardinality
+/// wire replies), bounded by `effective_mem_bytes / MAX_SHARDS` (~0.1% of RAM) and `MAX_SHARDS`.
+fn derive_shared_sets(cpus: usize, effective_mem_bytes: u64) -> usize {
+  let slot_bytes = core::mem::size_of::<SharedSmallSlot>().saturating_add(SHARED_SLOT_BYTES);
+  let set_bytes = slot_bytes.saturating_mul(SHARED_WAYS).max(1);
+  let by_cores = cpus.max(1).saturating_mul(SHARED_WAYS);
+  let max_shards_u64 = u64::try_from(slates_rt::registry::MAX_SHARDS).unwrap_or(1);
+  let mem_budget = usize::try_from(effective_mem_bytes.checked_div(max_shards_u64).unwrap_or(0))
+    .unwrap_or(usize::MAX);
+  let by_mem = mem_budget.checked_div(set_bytes).unwrap_or(0).max(1);
+  by_cores
+    .min(by_mem)
+    .clamp(1, slates_rt::registry::MAX_SHARDS)
+}
+
 /// Process-wide lazily allocated 4-way set-associative Read-Anywhere small-cache table.
 struct SharedSmallTable {
+  sets: usize,
   slots: Box<[SharedSmallSlot]>,
   write_clock: PaddedEpoch,
 }
 
 impl SharedSmallTable {
   fn new() -> Self {
-    let slots: Vec<SharedSmallSlot> = (0..SHARED_TOTAL_SLOTS)
-      .map(|_| SharedSmallSlot::new())
-      .collect();
+    let facts = slates_machine::facts::Facts::query();
+    let effective_mem =
+      slates_machine::facts::effective_capacity(facts.memory.total, facts.memory.limit);
+    let sets = derive_shared_sets(facts.cpus_at_once(), effective_mem);
+    let total_slots = sets.saturating_mul(SHARED_WAYS);
+    let slots: Vec<SharedSmallSlot> = (0..total_slots).map(|_| SharedSmallSlot::new()).collect();
     Self {
+      sets,
       slots: slots.into_boxed_slice(),
       write_clock: PaddedEpoch(AtomicU64::new(1)),
     }
@@ -858,11 +932,20 @@ fn shared_key_hash(key: &WireKey) -> u64 {
     .hash_one(key)
 }
 
-/// Returns the first slot index of the 4-way set for `key_hash`.
-fn shared_set_start(key_hash: u64) -> usize {
-  let sets = u64::try_from(SHARED_SETS).unwrap_or(1);
-  let set = usize::try_from(key_hash.checked_rem(sets).unwrap_or(0)).unwrap_or(0);
-  set.saturating_mul(SHARED_WAYS)
+/// Returns the first slot index of the 4-way set for `key_hash` within `sets` sets.
+fn shared_set_start(key_hash: u64, sets: usize) -> usize {
+  lemire_reduce(key_hash, sets).saturating_mul(SHARED_WAYS)
+}
+
+/// Outcome of attempting to publish one entry into [`SHARED_SMALL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharedPublish {
+  /// Published cleanly into one slot of the key's 4-way set.
+  Published,
+  /// Permanently ineligible (`media_type` non-v1 or wire-encoded size exceeds [`SHARED_SLOT_BYTES`]).
+  Oversized,
+  /// Transiently skipped (stale epoch or all ways contended by concurrent writers).
+  Skipped,
 }
 
 /// Copies `len` bytes out of `slot.payload` via `Relaxed` 64-bit atomic loads.
@@ -943,11 +1026,52 @@ fn read_shared_slot(
   decode_shared_record(&bytes, key, repo_id, policy_version)
 }
 
+/// Wait-free header-only check verifying `slot` holds a consistent snapshot matching
+/// `(key_hash, repo_id, epoch, policy_version)` without copying or decoding payload bytes.
+fn slot_matches_header(
+  slot: &SharedSmallSlot,
+  key_hash: u64,
+  repo_id: RepositoryId,
+  epoch: u64,
+  policy_version: u64,
+) -> bool {
+  let s1 = slot.seq.load(Ordering::Acquire);
+  if s1 == 0 || (s1 & 1) != 0 || slot.key_hash.load(Ordering::Relaxed) != key_hash {
+    return false;
+  }
+  let slot_repo = join_repo_id(
+    slot.repo_id_hi.load(Ordering::Relaxed),
+    slot.repo_id_lo.load(Ordering::Relaxed),
+  );
+  let matched = slot_repo == repo_id
+    && slot.epoch.load(Ordering::Relaxed) == epoch
+    && slot.policy_version.load(Ordering::Relaxed) == policy_version
+    && slot.payload_len.load(Ordering::Relaxed) > 0;
+  core::sync::atomic::fence(Ordering::Acquire);
+  let s2 = slot.seq.load(Ordering::Relaxed);
+  matched && s1 == s2 && current_epoch(repo_id) == epoch
+}
+
+/// Wait-free, zero-allocation presence probe in [`SHARED_SMALL`] (header words only, zero writes).
+fn has_shared_small(key: &WireKey, repo_id: RepositoryId, epoch: u64, policy_version: u64) -> bool {
+  let Some(table) = SHARED_SMALL.get() else {
+    return false;
+  };
+  let key_hash = shared_key_hash(key);
+  let start = shared_set_start(key_hash, table.sets);
+  let Some(ways) = table.slots.get(start..start.saturating_add(SHARED_WAYS)) else {
+    return false;
+  };
+  ways
+    .iter()
+    .any(|slot| slot_matches_header(slot, key_hash, repo_id, epoch, policy_version))
+}
+
 /// Wait-free Read-Anywhere lookup across the 4-way set in [`SHARED_SMALL`] (zero shared writes).
 fn lookup_shared_small(key: &WireKey) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
   let table = SHARED_SMALL.get()?;
   let key_hash = shared_key_hash(key);
-  let start = shared_set_start(key_hash);
+  let start = shared_set_start(key_hash, table.sets);
   let ways = table.slots.get(start..start.saturating_add(SHARED_WAYS))?;
   for slot in ways {
     if let Some(hit) = read_shared_slot(slot, key, key_hash) {
@@ -1007,11 +1131,44 @@ fn try_claim_slot(slot: &SharedSmallSlot) -> Option<SlotWriteGuard<'_>> {
   Some(SlotWriteGuard { slot, done_seq })
 }
 
+/// Writes `encoded` and header metadata into a claimed [`SharedSmallSlot`] using the Boehm-2012
+/// writer release-fence sequence.
+fn write_claimed_slot(
+  slot: &SharedSmallSlot,
+  table: &SharedSmallTable,
+  key_hash: u64,
+  entry: &SmallEntry,
+  encoded: &[u8],
+) {
+  // Boehm 2012 §4: writer release fence between odd `seq` store and relaxed payload writes
+  // synchronizes-with the reader's acquire fence before its second `seq` load.
+  core::sync::atomic::fence(Ordering::Release);
+  let (hi, lo) = split_repo_id(entry.repo_id);
+  let order = table.write_clock.0.fetch_add(1, Ordering::Relaxed);
+  slot.payload_len.store(0, Ordering::Relaxed);
+  slot.key_hash.store(key_hash, Ordering::Relaxed);
+  slot.repo_id_hi.store(hi, Ordering::Relaxed);
+  slot.repo_id_lo.store(lo, Ordering::Relaxed);
+  slot.epoch.store(entry.epoch, Ordering::Relaxed);
+  slot
+    .policy_version
+    .store(entry.policy_version, Ordering::Relaxed);
+  slot.write_order.store(order, Ordering::Relaxed);
+  write_slot_bytes(slot, encoded);
+  if current_epoch(entry.repo_id) == entry.epoch {
+    let len = u64::try_from(encoded.len()).unwrap_or(0);
+    slot.payload_len.store(len, Ordering::Relaxed);
+  }
+}
+
 /// Synchronously publishes one wire-encoded entry into [`SHARED_SMALL`] with zero `Control::Spawn`,
 /// zero blocking, and zero per-shard duplication.
-fn publish_shared_small(key: &WireKey, entry: &SmallEntry) {
+fn publish_shared_small(key: &WireKey, entry: &SmallEntry) -> SharedPublish {
   if entry.media_type != slates_hg::http::MEDIA_TYPE_V1 {
-    return;
+    return SharedPublish::Oversized;
+  }
+  if current_epoch(entry.repo_id) != entry.epoch {
+    return SharedPublish::Skipped;
   }
   let record = SharedWireRecord {
     key: key.clone(),
@@ -1022,14 +1179,14 @@ fn publish_shared_small(key: &WireKey, entry: &SmallEntry) {
   record.encode(&mut encoded);
   if encoded.is_empty() || encoded.len() > SHARED_SLOT_BYTES {
     record_wire_shared_skipped();
-    return;
+    return SharedPublish::Oversized;
   }
   let table = SHARED_SMALL.get_or_init(SharedSmallTable::new);
   let key_hash = shared_key_hash(key);
-  let start = shared_set_start(key_hash);
+  let start = shared_set_start(key_hash, table.sets);
   let Some(ways) = table.slots.get(start..start.saturating_add(SHARED_WAYS)) else {
     record_wire_shared_skipped();
-    return;
+    return SharedPublish::Skipped;
   };
   let mut candidates: Vec<((u8, u64), usize)> = ways
     .iter()
@@ -1046,28 +1203,11 @@ fn publish_shared_small(key: &WireKey, entry: &SmallEntry) {
     let Some(_guard) = try_claim_slot(slot) else {
       continue;
     };
-    // Boehm 2012 §4: writer release fence between odd `seq` store and relaxed payload writes
-    // synchronizes-with the reader's acquire fence before its second `seq` load.
-    core::sync::atomic::fence(Ordering::Release);
-    let (hi, lo) = split_repo_id(entry.repo_id);
-    let order = table.write_clock.0.fetch_add(1, Ordering::Relaxed);
-    slot.payload_len.store(0, Ordering::Relaxed);
-    slot.key_hash.store(key_hash, Ordering::Relaxed);
-    slot.repo_id_hi.store(hi, Ordering::Relaxed);
-    slot.repo_id_lo.store(lo, Ordering::Relaxed);
-    slot.epoch.store(entry.epoch, Ordering::Relaxed);
-    slot
-      .policy_version
-      .store(entry.policy_version, Ordering::Relaxed);
-    slot.write_order.store(order, Ordering::Relaxed);
-    write_slot_bytes(slot, &encoded);
-    if current_epoch(entry.repo_id) == entry.epoch {
-      let len = u64::try_from(encoded.len()).unwrap_or(0);
-      slot.payload_len.store(len, Ordering::Relaxed);
-    }
-    return;
+    write_claimed_slot(slot, table, key_hash, entry, &encoded);
+    return SharedPublish::Published;
   }
   record_wire_shared_skipped();
+  SharedPublish::Skipped
 }
 
 /// Kind of bulk Mercurial clone payload cached on the owner shard.
@@ -1088,6 +1228,9 @@ pub(crate) struct BulkKey {
   pub(crate) namespace: u64,
   /// Repository id owning this payload.
   pub(crate) repo_id: RepositoryId,
+  /// Repository generation epoch in [`REPO_EPOCHS`] so a recorder streaming from before a push
+  /// or policy change never blocks recording of the first clone at the new epoch.
+  pub(crate) epoch: u64,
   /// Payload kind.
   pub(crate) kind: BulkKind,
   /// Canonical wire variant (sorted request arguments + negotiated media type / compression).
@@ -1108,7 +1251,6 @@ pub(crate) enum BulkLeaseError {
 /// One pinned immutable bulk clone payload on the owner shard.
 struct BulkSlot {
   key: BulkKey,
-  epoch: u64,
   policy_version: u64,
   media_type: &'static [u8],
   body: Vec<u8>,
@@ -1248,7 +1390,7 @@ impl ShardBulkCache {
         self
           .slots
           .get(slot_id)
-          .is_some_and(|slot| current_epoch(slot.key.repo_id) != slot.epoch)
+          .is_some_and(|slot| current_epoch(slot.key.repo_id) != slot.key.epoch)
       })
       .map(|(key, slot_id)| (key.clone(), *slot_id))
       .collect();
@@ -1312,7 +1454,7 @@ impl ShardBulkCache {
   fn store_charged_slot(
     &mut self,
     key: BulkKey,
-    (epoch, policy_version, media_type): (u64, u64, &'static [u8]),
+    (policy_version, media_type): (u64, &'static [u8]),
     body: Vec<u8>,
     (charged, shard_charged): (usize, u64),
   ) {
@@ -1328,7 +1470,6 @@ impl ShardBulkCache {
       slot_id,
       BulkSlot {
         key,
-        epoch,
         policy_version,
         media_type,
         body,
@@ -1346,7 +1487,6 @@ impl ShardBulkCache {
   fn insert(
     &mut self,
     key: BulkKey,
-    epoch: u64,
     policy_version: u64,
     media_type: &'static [u8],
     mut body: Vec<u8>,
@@ -1355,7 +1495,7 @@ impl ShardBulkCache {
     let cap = self.effective_cap(cap);
     body.shrink_to_fit();
     let charged = body.capacity();
-    if charged > cap || current_epoch(key.repo_id) != epoch {
+    if charged > cap || current_epoch(key.repo_id) != key.epoch {
       return false;
     }
     if let Some(old_slot) = self.live_index.remove(&key) {
@@ -1373,7 +1513,7 @@ impl ShardBulkCache {
     };
     self.store_charged_slot(
       key,
-      (epoch, policy_version, media_type),
+      (policy_version, media_type),
       body,
       (charged, shard_charged),
     );
@@ -1385,7 +1525,7 @@ impl ShardBulkCache {
   fn commit_recorder(
     &mut self,
     key: BulkKey,
-    (epoch, policy_version, media_type, limit): (u64, u64, &'static [u8], usize),
+    (policy_version, media_type, limit): (u64, &'static [u8], usize),
     mut body: Vec<u8>,
     (charged, shard_charged): (usize, u64),
   ) -> bool {
@@ -1407,7 +1547,7 @@ impl ShardBulkCache {
     } else {
       0
     };
-    if final_cap > cap || current_epoch(key.repo_id) != epoch {
+    if final_cap > cap || current_epoch(key.repo_id) != key.epoch {
       self.queue_shard_release(final_shard);
       self.flush_shard_releases();
       record_bulk_refused();
@@ -1425,7 +1565,7 @@ impl ShardBulkCache {
     }
     self.store_charged_slot(
       key,
-      (epoch, policy_version, media_type),
+      (policy_version, media_type),
       body,
       (final_cap, final_shard),
     );
@@ -1433,19 +1573,14 @@ impl ShardBulkCache {
   }
 
   /// Pins a live matching slot and returns `(slot_id, media_type, body_len)`.
-  fn lease(
-    &mut self,
-    key: &BulkKey,
-    epoch: u64,
-    policy_version: u64,
-  ) -> Option<(u64, &'static [u8], usize)> {
+  fn lease(&mut self, key: &BulkKey, policy_version: u64) -> Option<(u64, &'static [u8], usize)> {
     self.flush_shard_releases();
     let slot_id = *self.live_index.get(key)?;
     let valid = self.slots.get(&slot_id).is_some_and(|slot| {
       !slot.retired
-        && slot.epoch == epoch
+        && slot.key.epoch == key.epoch
         && slot.policy_version == policy_version
-        && current_epoch(slot.key.repo_id) == epoch
+        && current_epoch(slot.key.repo_id) == key.epoch
     });
     if !valid {
       self.live_index.remove(key);
@@ -1478,7 +1613,6 @@ impl ShardBulkCache {
 /// live `ShardBudget` capacity accounting, and automatic rollback on drop.
 pub(crate) struct BulkRecorder {
   key: BulkKey,
-  epoch: u64,
   policy_version: u64,
   media_type: &'static [u8],
   body: Vec<u8>,
@@ -1541,7 +1675,7 @@ impl BulkRecorder {
     if slice.is_empty() {
       return true;
     }
-    if current_epoch(self.key.repo_id) != self.epoch {
+    if current_epoch(self.key.repo_id) != self.key.epoch {
       record_bulk_refused();
       return false;
     }
@@ -1571,21 +1705,33 @@ impl BulkRecorder {
   }
 
   /// Commits the recorded bulk payload into [`HG_BULK_CACHE`] (releasing its active-recorder slot
-  /// and reconciling its budget charge); returns whether the payload was cached.
+  /// and reconciling its budget charge); returns whether the payload was cached. Leaves
+  /// `self.active` set and logs explicitly if `HG_BULK_CACHE` is already borrowed so failures are
+  /// never silently swallowed.
   pub(crate) fn finish(mut self) -> bool {
-    self.active = false;
-    let key = self.key.clone();
-    let meta = (self.epoch, self.policy_version, self.media_type, self.limit);
-    let body = core::mem::take(&mut self.body);
-    let charges = (self.charged, self.shard_charged);
-    self.charged = 0;
-    self.shard_charged = 0;
-    HG_BULK_CACHE.with(|cell| {
-      cell
-        .try_borrow_mut()
-        .ok()
-        .is_some_and(|mut c| c.commit_recorder(key, meta, body, charges))
-    })
+    let committed = HG_BULK_CACHE.with(|cell| {
+      let Ok(mut cache) = cell.try_borrow_mut() else {
+        return None;
+      };
+      self.active = false;
+      let key = self.key.clone();
+      let meta = (self.policy_version, self.media_type, self.limit);
+      let body = core::mem::take(&mut self.body);
+      let charges = (self.charged, self.shard_charged);
+      self.charged = 0;
+      self.shard_charged = 0;
+      Some(cache.commit_recorder(key, meta, body, charges))
+    });
+    match committed {
+      Some(ok) => ok,
+      None => {
+        record_bulk_refused();
+        slates_machine::log_line!(
+          "slates-server: hg bulk recorder finish skipped because HG_BULK_CACHE is borrowed"
+        );
+        false
+      }
+    }
   }
 }
 
@@ -1594,17 +1740,25 @@ impl Drop for BulkRecorder {
     if !self.active {
       return;
     }
-    self.active = false;
-    let charged = self.charged;
-    let shard_charged = self.shard_charged;
-    self.charged = 0;
-    self.shard_charged = 0;
-    HG_BULK_CACHE.with(|cell| {
-      if let Ok(mut cache) = cell.try_borrow_mut() {
-        cache.active_recorders.remove(&self.key);
-        cache.release_recording(charged, shard_charged);
-      }
+    let released = HG_BULK_CACHE.with(|cell| {
+      let Ok(mut cache) = cell.try_borrow_mut() else {
+        return false;
+      };
+      self.active = false;
+      let charged = self.charged;
+      let shard_charged = self.shard_charged;
+      self.charged = 0;
+      self.shard_charged = 0;
+      cache.active_recorders.remove(&self.key);
+      cache.release_recording(charged, shard_charged);
+      true
     });
+    if !released {
+      record_bulk_refused();
+      slates_machine::log_line!(
+        "slates-server: hg bulk recorder drop skipped because HG_BULK_CACHE is borrowed"
+      );
+    }
   }
 }
 
@@ -1659,11 +1813,19 @@ impl BulkLease {
 impl Drop for BulkLease {
   fn drop(&mut self) {
     let slot_id = self.slot_id;
-    HG_BULK_CACHE.with(|cell| {
-      if let Ok(mut cache) = cell.try_borrow_mut() {
+    let released = HG_BULK_CACHE.with(|cell| match cell.try_borrow_mut() {
+      Ok(mut cache) => {
         cache.release(slot_id);
+        true
       }
+      Err(_) => false,
     });
+    if !released {
+      record_bulk_refused();
+      slates_machine::log_line!(
+        "slates-server: hg bulk lease drop skipped because HG_BULK_CACHE is borrowed"
+      );
+    }
   }
 }
 
@@ -1689,41 +1851,76 @@ pub(crate) fn lookup_small(
   local.or_else(|| lookup_shared_small(key))
 }
 
-/// Inserts `(key, entry)` into this shard's small wire cache and, when newly published for this
-/// epoch and within `max_shared_bytes`, publishes one copy into [`SHARED_SMALL`] synchronously so
-/// future reads on ANY shard hit lock-free with zero `Control::Spawn` fan-out.
+/// Restores `key` into [`SHARED_SMALL`] from this owner shard's local [`HG_SMALL_CACHE`] when a
+/// share-eligible entry was evicted by set-associative pressure. Zero heap allocations and zero
+/// shared writes when the entry is already present in [`SHARED_SMALL`].
+pub(crate) fn ensure_shared_small(key: &WireKey) {
+  let missing = HG_SMALL_CACHE.with(|cell| {
+    let cache = cell.try_borrow().ok()?;
+    if cache.index.is_empty() {
+      return None;
+    }
+    cache.missing_shared_entry(key)
+  });
+  let Some(entry) = missing else {
+    return;
+  };
+  if publish_shared_small(key, &entry) == SharedPublish::Oversized {
+    HG_SMALL_CACHE.with(|cell| {
+      if let Ok(mut cache) = cell.try_borrow_mut() {
+        cache.mark_unshareable(key);
+      }
+    });
+  }
+}
+
+/// Inserts `(key, entry)` into this shard's small wire cache and, when share-eligible and either
+/// newly stored or missing from [`SHARED_SMALL`] (e.g. after set-associative eviction), publishes
+/// one copy into [`SHARED_SMALL`] synchronously with zero `Control::Spawn` fan-out.
 pub(crate) fn publish_small(
   key: WireKey,
   entry: SmallEntry,
   cap_bytes: usize,
   max_shared_bytes: usize,
 ) {
-  let shared_eligible = entry.bytes <= max_shared_bytes;
-  let shared_payload = shared_eligible.then(|| (key.clone(), entry.clone()));
-  let newly_stored = HG_SMALL_CACHE.with(|cell| {
-    cell
-      .try_borrow_mut()
-      .ok()
-      .is_some_and(|mut c| c.insert(key, entry, cap_bytes))
+  let share_eligible =
+    entry.bytes <= max_shared_bytes && entry.media_type == slates_hg::http::MEDIA_TYPE_V1;
+  let shared_payload = share_eligible.then(|| (key.clone(), entry.clone()));
+  let (stored, newly_stored) = HG_SMALL_CACHE.with(|cell| {
+    cell.try_borrow_mut().ok().map_or((false, false), |mut c| {
+      c.insert(key, entry, cap_bytes, share_eligible)
+    })
   });
-  if !newly_stored {
+  if !stored {
     return;
   }
-  if let Some((shared_key, shared_entry)) = shared_payload {
-    publish_shared_small(&shared_key, &shared_entry);
+  if let Some((shared_key, shared_entry)) = shared_payload
+    && (newly_stored
+      || !has_shared_small(
+        &shared_key,
+        shared_entry.repo_id,
+        shared_entry.epoch,
+        shared_entry.policy_version,
+      ))
+    && publish_shared_small(&shared_key, &shared_entry) == SharedPublish::Oversized
+  {
+    HG_SMALL_CACHE.with(|cell| {
+      if let Ok(mut cache) = cell.try_borrow_mut() {
+        cache.mark_unshareable(&shared_key);
+      }
+    });
   }
 }
 
 /// Starts a budgeted [`BulkRecorder`] for `key` on this owner shard when no other concurrent
-/// stream is already recording `key` and `cap_bytes > 0`.
+/// stream is already recording `key` (at `key.epoch`) and `cap_bytes > 0`.
 pub(crate) fn begin_bulk_recorder(
   key: BulkKey,
-  epoch: u64,
   policy_version: u64,
   media_type: &'static [u8],
   cap_bytes: usize,
 ) -> Option<BulkRecorder> {
-  if cap_bytes == 0 || current_epoch(key.repo_id) != epoch {
+  if cap_bytes == 0 || current_epoch(key.repo_id) != key.epoch {
     return None;
   }
   let claimed = HG_BULK_CACHE.with(|cell| {
@@ -1743,7 +1940,6 @@ pub(crate) fn begin_bulk_recorder(
   }
   Some(BulkRecorder {
     key,
-    epoch,
     policy_version,
     media_type,
     body: Vec::new(),
@@ -1755,11 +1951,11 @@ pub(crate) fn begin_bulk_recorder(
   })
 }
 
-/// Leases a pinned bulk clone payload matching `(key, epoch, policy_version)` on this owner shard.
-pub(crate) fn lease_bulk(key: &BulkKey, epoch: u64, policy_version: u64) -> Option<BulkLease> {
+/// Leases a pinned bulk clone payload matching `(key, policy_version)` on this owner shard.
+pub(crate) fn lease_bulk(key: &BulkKey, policy_version: u64) -> Option<BulkLease> {
   HG_BULK_CACHE.with(|cell| {
     let mut cache = cell.try_borrow_mut().ok()?;
-    let (slot_id, media_type, total_len) = cache.lease(key, epoch, policy_version)?;
+    let (slot_id, media_type, total_len) = cache.lease(key, policy_version)?;
     Some(BulkLease {
       slot_id,
       media_type,
@@ -1774,7 +1970,6 @@ pub(crate) fn lease_bulk(key: &BulkKey, epoch: u64, policy_version: u64) -> Opti
 #[cfg(test)]
 pub(crate) fn insert_bulk(
   key: BulkKey,
-  epoch: u64,
   policy_version: u64,
   media_type: &'static [u8],
   body: Vec<u8>,
@@ -1784,7 +1979,7 @@ pub(crate) fn insert_bulk(
     cell
       .try_borrow_mut()
       .ok()
-      .is_some_and(|mut c| c.insert(key, epoch, policy_version, media_type, body, cap_bytes))
+      .is_some_and(|mut c| c.insert(key, policy_version, media_type, body, cap_bytes))
   });
   if !ok {
     record_bulk_refused();
@@ -2748,29 +2943,34 @@ mod tests {
     let bk1 = BulkKey {
       namespace: 0xca9e_u64,
       repo_id,
+      epoch,
       kind: BulkKind::StreamOut,
       variant: b"v1".to_vec(),
-    };
-    let bk2 = BulkKey {
-      namespace: 0xca9e_u64,
-      repo_id,
-      kind: BulkKind::FullBundle2,
-      variant: b"v2".to_vec(),
     };
     let payload_a: Vec<u8> = (0..300usize)
       .map(|n| u8::try_from(n % 251).unwrap_or(0))
       .collect();
     assert!(insert_bulk(
       bk1.clone(),
-      epoch,
       1,
       slates_hg::http::MEDIA_TYPE_V1,
       payload_a.clone(),
       bulk_cap,
     ));
-    let lease_a = lease_bulk(&bk1, epoch, 1).expect("active bulk lease on A");
+    let lease_a = lease_bulk(&bk1, 1).expect("active bulk lease on A");
     invalidate_repo(repo_id);
     let new_epoch = current_epoch(repo_id);
+    let bk2 = BulkKey {
+      namespace: 0xca9e_u64,
+      repo_id,
+      epoch: new_epoch,
+      kind: BulkKind::FullBundle2,
+      variant: b"v2".to_vec(),
+    };
+    let bk1_new = BulkKey {
+      epoch: new_epoch,
+      ..bk1.clone()
+    };
     let mut streamed = Vec::new();
     let mut off = 0;
     while off < lease_a.total_len() {
@@ -2782,7 +2982,6 @@ mod tests {
     drop(lease_a);
     let ok_b = insert_bulk(
       bk2,
-      new_epoch,
       1,
       slates_hg::http::MEDIA_TYPE_V1,
       vec![b'B'; 300],
@@ -2790,8 +2989,7 @@ mod tests {
     );
     let refused_before = super::hg_bulk_cache_refused();
     let oversized = insert_bulk(
-      bk1.clone(),
-      new_epoch,
+      bk1_new.clone(),
       1,
       slates_hg::http::MEDIA_TYPE_V1,
       vec![b'Z'; bulk_cap.saturating_add(1)],
@@ -2799,8 +2997,8 @@ mod tests {
     );
     assert_eq!(
       (
-        lease_bulk(&bk1, epoch, 1).is_none(),
-        lease_bulk(&bk1, new_epoch, 1).is_none(),
+        lease_bulk(&bk1, 1).is_none(),
+        lease_bulk(&bk1_new, 1).is_none(),
         streamed == payload_a,
         used_while_leased == payload_a.len(),
         ok_b,
@@ -3167,7 +3365,7 @@ mod tests {
       slates_hg::http::MEDIA_TYPE_V1,
       b"1\n".to_vec(),
     );
-    let _ = cache.insert(key, entry, usize::MAX);
+    let _ = cache.insert(key, entry, usize::MAX, true);
   }
 
   fn build_heavy_policy_record(repo: RepositoryId) -> RepositoryRecord {
@@ -3228,7 +3426,7 @@ mod tests {
       b"head\n".to_vec(),
     );
     let expected_b_bytes = entry_b.bytes;
-    let inserted_b = cache.insert(key_b.clone(), entry_b, usize::MAX);
+    let (inserted_b, _) = cache.insert(key_b.clone(), entry_b, usize::MAX, true);
     cache.evict_repo(repo_a);
 
     let heavy_key = WireKey {
@@ -3247,7 +3445,7 @@ mod tests {
     );
     let heavy_bytes = heavy_entry.bytes;
     let tight_cap = heavy_bytes.saturating_sub(1);
-    let heavy_accepted = cache.insert(heavy_key, heavy_entry, tight_cap);
+    let (heavy_accepted, _) = cache.insert(heavy_key, heavy_entry, tight_cap, true);
 
     assert_eq!(
       (
@@ -3289,19 +3487,19 @@ mod tests {
     let key = BulkKey {
       namespace: 0x1ea5_e001,
       repo_id,
+      epoch,
       kind: BulkKind::StreamOut,
       variant: b"err-check".to_vec(),
     };
     let payload = b"0123456789abcdef".to_vec();
     assert!(insert_bulk(
       key.clone(),
-      epoch,
       1,
       slates_hg::http::MEDIA_TYPE_V1,
       payload.clone(),
       4096,
     ));
-    let lease = lease_bulk(&key, epoch, 1).expect("lease succeeds");
+    let lease = lease_bulk(&key, 1).expect("lease succeeds");
     let mut out = Vec::new();
     assert_eq!(lease.copy_chunk(0, 8, &mut out), Ok(8));
     assert_eq!(out, b"01234567");
@@ -3337,6 +3535,7 @@ mod tests {
     let key = BulkKey {
       namespace: 0xde00_b001,
       repo_id,
+      epoch,
       kind: BulkKind::FullBundle2,
       variant: b"clone".to_vec(),
     };
@@ -3345,12 +3544,10 @@ mod tests {
     let dedup_before = super::hg_bulk_cache_dedup_skipped();
     let refused_before = super::hg_bulk_cache_refused();
 
-    let mut rec1 =
-      super::begin_bulk_recorder(key.clone(), epoch, 1, slates_hg::http::MEDIA_TYPE_V1, cap)
-        .expect("first recorder claims key");
+    let mut rec1 = super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V1, cap)
+      .expect("first recorder claims key");
     let dup_none =
-      super::begin_bulk_recorder(key.clone(), epoch, 1, slates_hg::http::MEDIA_TYPE_V1, cap)
-        .is_none();
+      super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V1, cap).is_none();
     let dedup_moved = super::hg_bulk_cache_dedup_skipped() > dedup_before;
     let first_ok = rec1.extend(&[b'A'; 128]);
     let rec_bytes_mid = super::bulk_recording_bytes_for_test();
@@ -3359,12 +3556,11 @@ mod tests {
     drop(rec1);
     let rec_bytes_after_drop = super::bulk_recording_bytes_for_test();
 
-    let mut rec2 =
-      super::begin_bulk_recorder(key.clone(), epoch, 1, slates_hg::http::MEDIA_TYPE_V1, cap)
-        .expect("key unlocked after previous recorder dropped");
+    let mut rec2 = super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V1, cap)
+      .expect("key unlocked after previous recorder dropped");
     let committed = rec2.extend(b"hello-") && rec2.extend(b"recorded-bundle2") && rec2.finish();
     let rec_bytes_after_commit = super::bulk_recording_bytes_for_test();
-    let lease = lease_bulk(&key, epoch, 1).expect("committed recorder payload is leaseable");
+    let lease = lease_bulk(&key, 1).expect("committed recorder payload is leaseable");
     let mut got = Vec::new();
     let end = lease
       .copy_chunk(0, lease.total_len(), &mut got)
@@ -3470,6 +3666,405 @@ mod tests {
       repeated_slots.len() >= 48,
       "64 repeated-byte repo ids should spread across >= 48 epoch slots, got {}",
       repeated_slots.len()
+    );
+  }
+
+  /// Reads from `stream` until `needle` appears in the buffer and returns all bytes read.
+  fn read_until_bytes(stream: &mut TcpStream, needle: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !buf.windows(needle.len()).any(|w| w == needle) {
+      let n = stream.read(&mut chunk).expect("read from loopback socket");
+      assert!(n > 0, "socket closed before {:?}: {:?}", needle, buf);
+      buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
+    }
+    buf
+  }
+
+  /// Probes off-owner shard 0's `decide_cached_proven` for `path_and_query` as `(principal, token)`.
+  fn probe_off_owner_get(
+    daemon: &Daemon,
+    name: &str,
+    path_and_query: &str,
+    principal: Principal,
+    token: &str,
+  ) -> Option<u16> {
+    let name_owned = name.to_owned();
+    let req = format!(
+      "GET {path_and_query} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_at(daemon, 0, move |_state| {
+      let task = slates_rt::futures::spawn(async move {
+        assert!(
+          matches!(
+            crate::vcs_http::daemon_edge::ShardRepositories.locate(&name_owned),
+            Located::Elsewhere(_)
+          ),
+          "shard 0 must be off-owner for this repository"
+        );
+        let mut site = daemon_hg_site();
+        let proven = Proven {
+          principal,
+          bearer_expires_ns: None,
+        };
+        let status = site
+          .decide_cached_proven(&parse_head(req.as_bytes()), &proven)
+          .map(|decided| match decided.answer {
+            Answer::Serve { .. } => 200u16,
+            Answer::Refuse { status, .. } | Answer::RefuseWithBody { status, .. } => status.code,
+            Answer::Move { .. } => 307u16,
+          });
+        let _ = tx.send(status);
+      })
+      .expect("spawn off-owner get probe");
+      let _ = slates_rt::futures::detach(task);
+    });
+    rx.recv_timeout(IO_TIMEOUT)
+      .expect("off-owner get probe result")
+  }
+
+  /// A-953 R3 (POST `batch` stale-permission-record race): do start a `POST ?cmd=batch` carrying
+  /// `Expect: 100-continue` for a cacheable read-only batch (`cmds=heads+;capabilities+`) as a
+  /// principal currently granted `Read`, wait for `100 Continue` (proving `answer_with_principal`
+  /// snapshotted policy v1), execute live `SetRepositoryPolicy` revoking that principal (advancing
+  /// policy to v2 and bumping the repo epoch), then send the POST body to trigger `finish_batch`.
+  /// Expect the pre-revoke `RepositoryRecord` NEVER to be published under the post-revoke epoch,
+  /// so off-owner shard 0 misses `SHARED_SMALL` and every subsequent HTTP request by the revoked
+  /// principal gets `403`.
+  #[test]
+  fn post_batch_does_not_cache_stale_policy_after_live_revoke() {
+    let (daemon, port, name) = start_daemon();
+    let made = history_of(&[("c0", "a.txt", b"acl-race\n", None, "default")]);
+    hg_unbundle_post(port, &name, &history_bundle(&made, &[0]));
+    set_repo_policy(
+      &daemon,
+      &name,
+      0,
+      vec![stranger_read_rule(
+        slates_ipc::protocol::PolicyEffect::Allow,
+      )],
+    );
+
+    let batch_body = b"cmds=heads+%3Bcapabilities+";
+    let mut stream = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+      .expect("connect loopback http edge");
+    stream
+      .set_read_timeout(Some(IO_TIMEOUT))
+      .expect("read timeout");
+    stream
+      .set_write_timeout(Some(IO_TIMEOUT))
+      .expect("write timeout");
+    let head = format!(
+      "POST /{name}?cmd=batch HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+       Authorization: Bearer {STRANGER_TOKEN}\r\nExpect: 100-continue\r\n\
+       Accept: application/mercurial-0.1\r\nX-HgArgs-Post: {}\r\nContent-Length: {}\r\n\r\n",
+      batch_body.len(),
+      batch_body.len(),
+    );
+    stream.write_all(head.as_bytes()).expect("write post head");
+    let interim = read_until_bytes(&mut stream, b"\r\n\r\n");
+    assert!(
+      interim.starts_with(b"HTTP/1.1 100 "),
+      "expected 100 Continue after decide, got {:?}",
+      String::from_utf8_lossy(&interim)
+    );
+
+    // Revoke stranger between decide (policy v1 snapshot) and body completion (`finish_batch`).
+    set_repo_policy(
+      &daemon,
+      &name,
+      1,
+      vec![stranger_read_rule(slates_ipc::protocol::PolicyEffect::Deny)],
+    );
+
+    stream.write_all(batch_body).expect("write post batch body");
+    let mut post_resp = Vec::new();
+    stream
+      .read_to_end(&mut post_resp)
+      .expect("read post batch response");
+    let (post_status, _, _) = parse_http_response(&post_resp);
+    assert_eq!(post_status, 200, "in-flight pre-revoke POST finished");
+
+    let get_query = format!("/{name}?cmd=batch&cmds=heads+%3Bcapabilities+");
+    let off_owner = probe_off_owner_get(
+      &daemon,
+      &name,
+      &get_query,
+      stranger_principal(),
+      STRANGER_TOKEN,
+    );
+    let mut statuses = Vec::new();
+    for _ in 0..8u32 {
+      statuses.push(hg_get(port, &get_query, Some(STRANGER_TOKEN), &[]).0);
+    }
+    daemon.stop();
+    assert_eq!(
+      off_owner, None,
+      "stale pre-revoke policy must NEVER be cached under post-revoke epoch (got off-owner {off_owner:?})"
+    );
+    assert!(
+      statuses.iter().all(|&code| code == 403),
+      "revoked principal must receive 403 on every subsequent GET batch, got {statuses:?}"
+    );
+  }
+
+  /// Evicts `target_key` from `SHARED_SMALL` by publishing `SHARED_WAYS` distinct live keys into
+  /// its exact 4-way set, without touching any shard's local `HG_SMALL_CACHE`.
+  fn evict_key_from_shared_set(target_key: &WireKey, namespace: u64) {
+    let sets = super::SHARED_SMALL
+      .get()
+      .expect("SHARED_SMALL initialized before eviction")
+      .sets;
+    let set = super::shared_set_start(super::shared_key_hash(target_key), sets);
+    let mut evicted = 0usize;
+    let mut serial = 0u32;
+    while evicted < super::SHARED_WAYS && serial < 2_000_000 {
+      serial = serial.saturating_add(1);
+      let other_name = format!("r3-evict/other-{serial}");
+      let other_key = WireKey {
+        namespace,
+        repo_name: other_name.clone(),
+        cmd: WireCmd::Heads,
+        args: Vec::new(),
+      };
+      if super::shared_set_start(super::shared_key_hash(&other_key), sets) != set {
+        continue;
+      }
+      let mut bytes = [0x7b; 16];
+      bytes[12..16].copy_from_slice(&serial.to_be_bytes());
+      let other_id = RepositoryId { bytes };
+      let other_entry = SmallEntry::new(
+        &other_key,
+        other_id,
+        current_epoch(other_id),
+        test_record(other_id, &other_name),
+        slates_hg::http::MEDIA_TYPE_V1,
+        b"evictor\n".to_vec(),
+      );
+      let _ = super::publish_shared_small(&other_key, &other_entry);
+      evicted = evicted.saturating_add(1);
+    }
+    assert_eq!(evicted, super::SHARED_WAYS, "filled all ways of target set");
+  }
+
+  /// A-953 R3 (evicted `SHARED_SMALL` republish on owner local hit): do warm a repository's
+  /// `heads` reply on a two-shard daemon, evict its shared copy from `SHARED_SMALL` via
+  /// set-associative pressure while keeping the owner's local `HG_SMALL_CACHE` intact, confirm
+  /// off-owner shard 0 misses, serve one owner local hit, and expect `SHARED_SMALL` to be
+  /// restored so subsequent off-owner shard 0 requests hit directly without `Answer::Move`.
+  #[test]
+  fn evicted_shared_small_entry_is_restored_by_owner_local_hit() {
+    let (daemon, port, name) = start_daemon();
+    let made = history_of(&[("c0", "a.txt", b"shared-restore\n", None, "default")]);
+    hg_unbundle_post(port, &name, &history_bundle(&made, &[0]));
+    let expected_body = format!("{}\n", crate::verbs::hex_of(&made[0].node)).into_bytes();
+
+    let warm = hg_get(port, &format!("/{name}?cmd=heads"), Some(OWNER_TOKEN), &[]);
+    assert_eq!((warm.0, warm.2), (200, expected_body.clone()));
+    let _repo_id = wait_off_owner_warm(&daemon, &name);
+    assert_eq!(
+      probe_off_owner_heads(&daemon, &name, owner_principal(), OWNER_TOKEN),
+      Some(expected_body.clone())
+    );
+
+    let ns = crate::daemon::observe_at(&daemon, REPO_PARTITION, |state| {
+      super::daemon_namespace(state)
+    });
+    let key = WireKey {
+      namespace: ns,
+      repo_name: name.clone(),
+      cmd: WireCmd::Heads,
+      args: Vec::new(),
+    };
+    evict_key_from_shared_set(&key, ns);
+    assert_eq!(
+      probe_off_owner_heads(&daemon, &name, owner_principal(), OWNER_TOKEN),
+      None,
+      "evicted key must miss on off-owner shard 0 before owner local hit"
+    );
+
+    let misses_before = daemon_counter_sum(&daemon, super::HG_WIRE_CACHE_MISSES);
+    let hits_before = daemon_counter_sum(&daemon, HG_WIRE_CACHE_HITS);
+    let owner_hit = hg_get(port, &format!("/{name}?cmd=heads"), Some(OWNER_TOKEN), &[]);
+    assert_eq!((owner_hit.0, owner_hit.2), (200, expected_body.clone()));
+    let misses_after = daemon_counter_sum(&daemon, super::HG_WIRE_CACHE_MISSES);
+    let hits_after = daemon_counter_sum(&daemon, HG_WIRE_CACHE_HITS);
+
+    let off_owner_restored = probe_off_owner_heads(&daemon, &name, owner_principal(), OWNER_TOKEN);
+    assert_eq!(
+      (
+        misses_after,
+        hits_after > hits_before,
+        off_owner_restored == Some(expected_body)
+      ),
+      (misses_before, true, true),
+      "owner GET local hit must restore evicted SHARED_SMALL copy without re-rendering from store"
+    );
+
+    assert_post_batch_local_hit_restores_shared(&daemon, port, &name, ns);
+    daemon.stop();
+  }
+
+  /// Exercises `HgExchange::try_local_small_hit` (via `POST ?cmd=batch`) and `publish_small`
+  /// refresh restoration after `SHARED_SMALL` eviction.
+  fn assert_post_batch_local_hit_restores_shared(daemon: &Daemon, port: u16, name: &str, ns: u64) {
+    let batch_body = b"cmds=heads+%3Bbranchmap+";
+    let post_req = format!(
+      "POST /{name}?cmd=batch HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+       Authorization: Bearer {OWNER_TOKEN}\r\nAccept: application/mercurial-0.1\r\n\
+       X-HgArgs-Post: {}\r\nContent-Length: {}\r\n\r\n{}",
+      batch_body.len(),
+      batch_body.len(),
+      core::str::from_utf8(batch_body).expect("utf8 batch body"),
+    );
+    let first = http_exchange(port, post_req.as_bytes());
+    assert_eq!(first.0, 200);
+    let batch_key = WireKey {
+      namespace: ns,
+      repo_name: name.to_owned(),
+      cmd: WireCmd::Batch,
+      args: b"heads ;branchmap ".to_vec(),
+    };
+    let get_query = format!("/{name}?cmd=batch&cmds=heads+%3Bbranchmap+");
+    assert_eq!(
+      probe_off_owner_get(daemon, name, &get_query, owner_principal(), OWNER_TOKEN),
+      Some(200),
+      "POST batch must populate SHARED_SMALL initially"
+    );
+    evict_key_from_shared_set(&batch_key, ns);
+    assert_eq!(
+      probe_off_owner_get(daemon, name, &get_query, owner_principal(), OWNER_TOKEN),
+      None,
+      "evicted batch key must miss off-owner before owner POST local hit"
+    );
+    let second = http_exchange(port, post_req.as_bytes());
+    assert_eq!((second.0, second.2), (200, first.2));
+    assert_eq!(
+      probe_off_owner_get(daemon, name, &get_query, owner_principal(), OWNER_TOKEN),
+      Some(200),
+      "owner POST batch local hit (try_local_small_hit) must restore evicted SHARED_SMALL copy"
+    );
+  }
+
+  /// A-953 R3 (`epoch_slot` mixes bytes 12–14 / counter bits 8–31 and host bytes 0–2): do mint
+  /// 1,024 `RepositoryId`s on one host and partition whose per-host counters step by 256 (varying
+  /// bytes 12–14) and 1,024 ids varying creator-host bytes 0–2. Expect both families to spread
+  /// across > 500 of the 1,024 `REPO_EPOCHS` slots (the prior hash collapsed all 1,024 to 1 slot).
+  #[test]
+  fn epoch_slot_spreads_256_spaced_counters_and_high_host_bytes() {
+    let mut counter_slots = std::collections::BTreeSet::new();
+    let mut host_slots = std::collections::BTreeSet::new();
+    for k in 0..1024u64 {
+      let mut bytes = [0u8; 16];
+      bytes[..8].copy_from_slice(&2u64.to_be_bytes());
+      bytes[8..10].copy_from_slice(&1u16.to_be_bytes());
+      let counter = 5u64.saturating_add(k.saturating_mul(256));
+      let counter_be = counter.to_be_bytes();
+      bytes[10..16].copy_from_slice(&counter_be[2..8]);
+      counter_slots.insert(super::epoch_slot(RepositoryId { bytes }));
+
+      let mut host_bytes = [0u8; 16];
+      let shifted_host = k << 40;
+      host_bytes[..8].copy_from_slice(&shifted_host.to_be_bytes());
+      host_bytes[8..].copy_from_slice(&0x0001_0000_0000_0005_u64.to_be_bytes());
+      host_slots.insert(super::epoch_slot(RepositoryId { bytes: host_bytes }));
+    }
+    assert!(
+      counter_slots.len() > 500,
+      "1,024 256-spaced same-host counters must spread across > 500 slots, got {}",
+      counter_slots.len()
+    );
+    assert!(
+      host_slots.len() > 500,
+      "1,024 ids varying top host bytes 0..2 must spread across > 500 slots, got {}",
+      host_slots.len()
+    );
+  }
+
+  /// A-953 R3 (`BulkKey` carries repo `epoch` + `BulkRecorder::finish` borrow order): do keep an
+  /// active `BulkRecorder` open at pre-push epoch `E1`, invalidate the repository to advance to
+  /// `E2`, and immediately start and complete a fresh recorder for the same clone variant at `E2`.
+  /// Expect the post-push recorder NOT to be dedup-blocked by the stale `E1` recorder and to serve
+  /// exact bytes via `lease_bulk`. Also confirm a busy `HG_BULK_CACHE` borrow during `finish()`
+  /// counts a refusal instead of silently claiming success.
+  #[test]
+  fn bulk_key_epoch_unblocks_post_push_recorder_and_finish_checks_borrow() {
+    clear_local_for_test();
+    let repo_id = RepositoryId { bytes: [0x9a; 16] };
+    let epoch1 = current_epoch(repo_id);
+    let key1 = BulkKey {
+      namespace: 0x0e90_c001,
+      repo_id,
+      epoch: epoch1,
+      kind: BulkKind::Stream2,
+      variant: b"stream=1".to_vec(),
+    };
+    let mut rec1 = super::begin_bulk_recorder(key1, 1, slates_hg::http::MEDIA_TYPE_V1, 1024)
+      .expect("pre-push recorder starts");
+    assert!(rec1.extend(b"old-stream-prefix"));
+
+    // Push advances epoch while `rec1` is still held open by a slow client.
+    invalidate_repo(repo_id);
+    let epoch2 = current_epoch(repo_id);
+    assert_ne!(epoch2, epoch1);
+    let key2 = BulkKey {
+      namespace: 0x0e90_c001,
+      repo_id,
+      epoch: epoch2,
+      kind: BulkKind::Stream2,
+      variant: b"stream=1".to_vec(),
+    };
+    let mut rec2 =
+      super::begin_bulk_recorder(key2.clone(), 1, slates_hg::http::MEDIA_TYPE_V1, 1024)
+        .expect("post-push recorder must NOT be blocked by stale pre-push recorder");
+    assert!(rec2.extend(b"fresh-after-push") && rec2.finish());
+
+    let lease = lease_bulk(&key2, 1).expect("post-push payload leaseable immediately");
+    let mut out = Vec::new();
+    assert_eq!(lease.copy_chunk(0, lease.total_len(), &mut out), Ok(16));
+    assert_eq!(out, b"fresh-after-push");
+    drop(lease);
+    // Stale pre-push recorder sees moved epoch on next chunk and rolls back cleanly on drop.
+    assert!(!rec1.extend(b"more-old-bytes"));
+    drop(rec1);
+
+    // Busy-borrow check on `BulkRecorder::finish`: counts refusal instead of silent drop.
+    let key3 = BulkKey {
+      namespace: 0x0e90_c001,
+      repo_id,
+      epoch: epoch2,
+      kind: BulkKind::FullBundle2,
+      variant: b"busy-finish".to_vec(),
+    };
+    let rec3 = super::begin_bulk_recorder(key3, 1, slates_hg::http::MEDIA_TYPE_V1, 1024)
+      .expect("recorder starts");
+    let refused_before = super::hg_bulk_cache_refused();
+    let finish_ok = super::HG_BULK_CACHE.with(|cell| {
+      let _busy = cell.borrow_mut();
+      rec3.finish()
+    });
+    assert!(!finish_ok);
+    assert!(
+      super::hg_bulk_cache_refused() > refused_before,
+      "busy borrow on BulkRecorder::finish must be counted, never silently swallowed"
+    );
+    clear_local_for_test();
+  }
+
+  /// A-953 R3 (`derive_shared_sets` derived from hardware geometry with zero magic constants): do
+  /// evaluate `derive_shared_sets` across constrained container, 4-core CI, 18-core workstation,
+  /// and 128-core server profiles. Expect monotonic scaling bounded by effective RAM and
+  /// `MAX_SHARDS`.
+  #[test]
+  fn derived_shared_sets_scales_with_host_cpus_and_bounds_by_effective_memory() {
+    let tiny = super::derive_shared_sets(4, 64 << 20);
+    let ci = super::derive_shared_sets(4, 7 << 30);
+    let m5 = super::derive_shared_sets(18, 128 << 30);
+    let big = super::derive_shared_sets(512, 1 << 40);
+    assert_eq!(
+      (tiny, ci, m5, big),
+      (2, 16, 72, slates_rt::registry::MAX_SHARDS)
     );
   }
 }

@@ -20486,23 +20486,52 @@ files, 308 tags).
 57,036 changesets, 308 tags; stream clone = 4,279 files / 77.25 MB). Load discipline: dead-quiet Wave-2 counterbalanced
 runs (`overloaded_rounds = 0`).
 
-### 1. Concurrent `hg heads` & Incremental Pull Server Latency (Wave-2, 2026-12-06)
+### 1. Pre-Seqlock Wave-2 Reference (`84ab267ce`, 2026-12-06; post-seqlock re-measurement pending Lead verification)
 
-| Workload | Baseline (`main`) | Candidate (`A-953`) | Speedup vs `main` | Speedup vs tuned `stock_hg` | Tail / Significance |
+> **Provenance note (CLAUDE.md §5):** The throughput, latency, and `hg-matrix.sh` numbers below were
+> measured on the pre-seqlock Wave-2 candidate (`84ab267ce`, per-shard cache + `Control::Spawn`
+> fan-out). The lock-free seqlock `SHARED_SMALL` redesign (`18ab694a07`) and R3 hardening (pre-snapshot
+> epoch capture, evicted `SHARED_SMALL` republish, hardware-derived `derive_shared_sets`, full
+> SplitMix64 + Lemire `epoch_slot`, epoch-keyed `BulkKey`) replaced the cross-shard read path; a fresh
+> strictly quiesced counterbalanced re-run with full recorded commands and all N rounds is pending Lead
+> verification before merging `A-953` to `main`.
+
+| Workload | Baseline (`main`) | Pre-seqlock Candidate (`84ab267ce`) | Speedup vs `main` | Speedup vs tuned `stock_hg` | Tail / Significance |
 |---|---|---|---|---|---|
 | Concurrent `hg heads` (`N = 16`) | `73.8 req/s` | **`11,040 req/s`** | **`149x`** | **`88x`** | `p99 = 1.6 ms` |
 | Concurrent `hg heads` (`N = 64`) | `74.4 req/s` | **`9,756 req/s`** | **`130x`** | **`79x`** | `p99 = 5.5 ms` |
 | Incremental pull server time (`hg_pull_inc_server_s`) | `5.5 ms` | **`3.7 ms`** | **`1.49x`** | — | `p = 0.0286` |
 
-### 2. Compliance Matrix & Memory Footprint (`A-953`, 2026-12-06)
+### 2. Compliance Matrix & Memory Footprint (Pre-seqlock `84ab267ce`, 2026-12-06; seqlock re-run pending)
 
-- **Command:** `ci/interop/hg-matrix.sh` against the release `slates` binary.
-- **Result:** **30 / 30 PASS**, peak daemon RSS **81 MiB** (lock-free shared 4-way seqlock small cache bounded to
-  256 × 8,000 B `AtomicU64` slots ≈ 2 MiB lazily allocated across all 18 shards; owner-shard bulk clone cache
-  budgeted against `ShardBudget` with single-recorder-per-key deduplication).
+- **Command:** `ci/interop/hg-matrix.sh` against the `84ab267ce` release `slates` binary.
+- **Result (`84ab267ce`):** **30 / 30 PASS**, peak daemon RSS **81 MiB**.
+- **Post-seqlock `SHARED_SMALL` geometry (`18ab694a07` + R3):** lazily allocated 4-way seqlock table
+  derived from host CPUs and effective RAM via `derive_shared_sets` (72 sets × 4 ways = 288 × 8,000 B
+  `AtomicU64` slots ≈ 2.23 MiB on 18-core M5 Max; 16 sets ≈ 512 KiB on 4-core CI), plus owner-shard
+  `HG_BULK_CACHE` budgeted against live `ShardBudget` with single-recorder-per-`(key, epoch)`
+  deduplication.
 
 ### 3. Algorithmic & Review-Hardening Proofs (`A-953`, 2026-12-06)
 
+- **POST `batch` stale-permission-record race (`post_batch_does_not_cache_stale_policy_after_live_revoke`):**
+  reproduced RED over real loopback TCP + `Expect: 100-continue` on a two-shard daemon before
+  `HgExchange::snapshot_epoch` captured `current_epoch(repository.id)` synchronously alongside `find`
+  (off-owner shard 0 returned `Some(200)` to a principal revoked between `100 Continue` and POST body
+  completion); GREEN after fix (`None` on off-owner shard 0 and `403` on 8/8 subsequent GETs).
+- **Evicted `SHARED_SMALL` restoration (`evicted_shared_small_entry_is_restored_by_owner_local_hit`):**
+  reproduced RED after filling all 4 ways of the hot key's set in `SHARED_SMALL` (owner local hit kept
+  `misses` flat while off-owner shard 0 stayed `None`); GREEN after adding zero-allocation header-only
+  `has_shared_small` + `ensure_shared_small` republish on authorized owner local hits (`try_serve_cached`
+  for `GET` and `try_local_small_hit` for `POST ?cmd=batch`) and `publish_small` refreshes.
+- **Full 16-byte `epoch_slot` avalanche (`epoch_slot_spreads_256_spaced_counters_and_high_host_bytes`):**
+  reproduced RED before full SplitMix64 + Lemire multiply-high (1,024 same-host `RepositoryId`s with
+  256-spaced counters varying bytes 12–14 collapsed into **1** of 1,024 slots); GREEN after fix
+  (`> 500` distinct slots for both 256-spaced counters and high host bytes 0–2).
+- **Epoch-scoped `BulkKey` & borrow-ordered `BulkRecorder::finish` (`bulk_key_epoch_unblocks_post_push_recorder_and_finish_checks_borrow`):**
+  confirms a pre-push streaming `BulkRecorder` never blocks recording of the first post-push clone at
+  the new epoch and a busy `HG_BULK_CACHE` borrow during `finish()` counts `HG_BULK_CACHE_REFUSED`
+  instead of silently clearing `active`.
 - **Readmission owner-shard yield race (`owner_shard_yield_without_off_owner_install_immediately_invalidates_off_owner_cache`):**
   reproduced RED before `readmission::yield_repositories` called `hg_cache::invalidate_repo_in` (off-owner shard 0
   served cached `heads` after owner shard 1 installed `host_epoch + 1`); GREEN after fix (`None` immediately on shard 0).

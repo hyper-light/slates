@@ -589,6 +589,10 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
     else {
       return refused_with(Status::NOT_FOUND, Fields::new(), true);
     };
+    // Capture the repository's epoch synchronously alongside the `RepositoryRecord` snapshot,
+    // before any `.await` or socket body read, so a concurrent `SetRepositoryPolicy` or push can
+    // never cause this pre-mutation snapshot to be published under a newer epoch (A-953 R3).
+    let snapshot_epoch = hg_cache::current_epoch(repository.id);
     // A repository a takeover moved from this node is answered with where it went (A-921 part 2): Mercurial follows a
     // `307` at its first request, as git does (measured, hg 7.2.4).
     if let Some(elsewhere) = self.repositories.elsewhere(&repository).await {
@@ -608,7 +612,7 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
       Some(_) => self.stores.push_room(repository.id).unwrap_or(self.room),
       None => self.room,
     };
-    let pushing = (repository, pusher, routed.pushkey);
+    let pushing = (repository, snapshot_epoch, pusher, routed.pushkey);
     match HgExchange::new(self.stores.clone(), pushing, head, room) {
       Some(mut exchange) => {
         exchange.batcher = batcher;
@@ -715,9 +719,13 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
     }
     let key = head_small_wire_key(namespace, &routed.name, head, self.room)?;
     let (cached_repo, media_type, body, cached_policy_ver) = hg_cache::lookup_small(&key)?;
-    let policy_repo = self.validate_cached_repo(&routed.name, cached_repo, cached_policy_ver)?;
+    let (policy_repo, is_owner) =
+      self.validate_cached_repo(&routed.name, cached_repo, cached_policy_ver)?;
     if let Some(refused) = judged(&policy_repo, principal, head, routed.command) {
       return Some(refused);
+    }
+    if is_owner {
+      hg_cache::ensure_shared_small(&key);
     }
     hg_cache::record_wire_hit();
     let exchange = HgExchange::cached_whole(
@@ -738,17 +746,18 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
     })
   }
 
-  /// Validates a cached repository snapshot: off the owner shard returns the snapshot (epoch already
-  /// verified); on the owner shard cross-checks live existence, tool, takeover state, store
-  /// availability, and policy version, invalidating immediately if any changed.
+  /// Validates a cached repository snapshot: off the owner shard returns `(snapshot, false)` (epoch
+  /// already verified); on the owner shard cross-checks live existence, tool, takeover state, store
+  /// availability, and policy version, invalidating immediately if any changed and returning
+  /// `(live, true)` on success.
   fn validate_cached_repo(
     &self,
     name: &str,
     cached_repo: RepositoryRecord,
     cached_policy_ver: u64,
-  ) -> Option<RepositoryRecord> {
+  ) -> Option<(RepositoryRecord, bool)> {
     if matches!(self.repositories.locate(name), Located::Elsewhere(_)) {
-      return Some(cached_repo);
+      return Some((cached_repo, false));
     }
     let live = self
       .repositories
@@ -765,7 +774,7 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
       hg_cache::invalidate_repo(live.id);
       return None;
     }
-    Some(live)
+    Some((live, true))
   }
 }
 
@@ -939,6 +948,9 @@ pub(crate) struct HgExchange<S: HgStores> {
   stores: S,
   /// The repository.
   repository: RepositoryRecord,
+  /// Repository generation epoch captured synchronously alongside `repository` before any `.await`
+  /// or body read so stale snapshots can never be published under a newer epoch.
+  snapshot_epoch: u64,
   /// Who pushes, where the request is an `unbundle` or a `pushkey` (the module doc's push).
   pusher: Option<Principal>,
   /// Whether the push is a `pushkey`'s, answered as that command's string (A-758).
@@ -984,6 +996,7 @@ impl<S: HgStores> HgExchange<S> {
     Self {
       stores,
       repository,
+      snapshot_epoch: 0,
       pusher: None,
       pushkey: false,
       batcher: None,
@@ -1005,7 +1018,7 @@ impl<S: HgStores> HgExchange<S> {
   /// `room`; none past it.
   fn new(
     stores: S,
-    (repository, pusher, pushkey): (RepositoryRecord, Option<Principal>, bool),
+    (repository, snapshot_epoch, pusher, pushkey): (RepositoryRecord, u64, Option<Principal>, bool),
     head: &Head<'_>,
     room: u64,
   ) -> Option<Self> {
@@ -1035,6 +1048,7 @@ impl<S: HgStores> HgExchange<S> {
     Some(Self {
       stores,
       repository,
+      snapshot_epoch,
       pusher,
       pushkey,
       batcher: None,
@@ -1195,7 +1209,7 @@ impl<S: HgStores> HgExchange<S> {
     let cache_key = cache_ctx.and_then(|(ns, _, _)| {
       request_small_wire_key(ns, &self.repository.name, request, self.request_room)
     });
-    let epoch = self.try_local_small_hit(cache_key.as_ref());
+    self.try_local_small_hit(cache_key.as_ref());
     if self.answered.is_some() {
       return Ok(());
     }
@@ -1214,13 +1228,7 @@ impl<S: HgStores> HgExchange<S> {
       .await?
       .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?,
     };
-    self.maybe_publish_small(
-      cache_ctx,
-      cache_key,
-      epoch,
-      answered.media_type,
-      &answered.body,
-    );
+    self.maybe_publish_small(cache_ctx, cache_key, answered.media_type, &answered.body);
     self.answered = Some(Made::Whole(answered.media_type, answered.body));
     Ok(())
   }
@@ -1237,7 +1245,7 @@ impl<S: HgStores> HgExchange<S> {
     let small_key = cache_ctx.and_then(|(ns, _, _)| {
       request_small_wire_key(ns, &self.repository.name, request, self.request_room)
     });
-    let epoch = self.try_local_small_hit(small_key.as_ref());
+    self.try_local_small_hit(small_key.as_ref());
     if self.answered.is_some() {
       return Ok(());
     }
@@ -1250,12 +1258,12 @@ impl<S: HgStores> HgExchange<S> {
       && let Some(nodes) = self.stores.fast_heads(self.repository.id)
     {
       let body = encode_heads_body(&nodes);
-      self.maybe_publish_small(cache_ctx, small_key, epoch, hg_wire::MEDIA_TYPE_V1, &body);
+      self.maybe_publish_small(cache_ctx, small_key, hg_wire::MEDIA_TYPE_V1, &body);
       self.answered = Some(Made::Whole(hg_wire::MEDIA_TYPE_V1, body));
       return Ok(());
     }
     let id = self.repository.id;
-    let bulk_key = self.try_bulk_hit(request, cache_ctx, epoch);
+    let bulk_key = self.try_bulk_hit(request, cache_ctx);
     if self.answered.is_some() {
       return Ok(());
     }
@@ -1270,15 +1278,11 @@ impl<S: HgStores> HgExchange<S> {
       .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
     match made {
       Made::Whole(media_type, body) => {
-        self.maybe_publish_small(cache_ctx, small_key, epoch, media_type, &body);
+        self.maybe_publish_small(cache_ctx, small_key, media_type, &body);
         self.answered = Some(Made::Whole(media_type, body));
         Ok(())
       }
-      Made::Streamed(streamed) => {
-        self
-          .begin_streamed(streamed, bulk_key, cache_ctx, epoch)
-          .await
-      }
+      Made::Streamed(streamed) => self.begin_streamed(streamed, bulk_key, cache_ctx).await,
       Made::CachedBulk { .. } => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     }
   }
@@ -1289,16 +1293,26 @@ impl<S: HgStores> HgExchange<S> {
     &mut self,
     request: &hg_wire::Request<'_>,
     cache_ctx: Option<(u64, usize, usize)>,
-    epoch: u64,
   ) -> Option<BulkKey> {
     let id = self.repository.id;
+    let epoch = self.snapshot_epoch;
+    if hg_cache::current_epoch(id) != epoch {
+      return None;
+    }
     let bulk_key = cache_ctx.and_then(|(ns, _, bulk_cap)| {
       (bulk_cap > 0).then_some(()).and_then(|()| {
         let fast_heads = self.stores.fast_heads(id);
-        bulk_wire_key(ns, id, request, fast_heads.as_deref(), self.request_room)
+        bulk_wire_key(
+          ns,
+          id,
+          epoch,
+          request,
+          fast_heads.as_deref(),
+          self.request_room,
+        )
       })
     })?;
-    if let Some(lease) = hg_cache::lease_bulk(&bulk_key, epoch, self.repository.policy.version) {
+    if let Some(lease) = hg_cache::lease_bulk(&bulk_key, self.repository.policy.version) {
       hg_cache::record_bulk_hit();
       self.answered = Some(Made::CachedBulk {
         lease,
@@ -1310,35 +1324,36 @@ impl<S: HgStores> HgExchange<S> {
     Some(bulk_key)
   }
 
-  /// Checks this shard's small wire cache for `key`, setting `self.answered` on a live hit; if
-  /// the live repository policy version moved past the cached entry, invalidates immediately.
-  /// Always returns the fresh repository epoch captured before rendering.
-  fn try_local_small_hit(&mut self, key: Option<&WireKey>) -> u64 {
+  /// Checks this shard's small wire cache for `key`, setting `self.answered` on a live hit and
+  /// restoring `SHARED_SMALL` if set-associative pressure evicted the shared copy. Skips the cache
+  /// completely when `self.snapshot_epoch` is already stale so an in-flight exchange carrying a
+  /// pre-mutation `RepositoryRecord` can never evict a newer entry or publish under a newer epoch.
+  fn try_local_small_hit(&mut self, key: Option<&WireKey>) {
     let id = self.repository.id;
-    let mut epoch = hg_cache::current_epoch(id);
     let Some(key) = key else {
-      return epoch;
+      return;
     };
+    if hg_cache::current_epoch(id) != self.snapshot_epoch {
+      return;
+    }
     if let Some((_, media_type, body, policy_ver)) = hg_cache::lookup_small(key) {
       if policy_ver == self.repository.policy.version {
+        hg_cache::ensure_shared_small(key);
         hg_cache::record_wire_hit();
         self.answered = Some(Made::Whole(media_type, body));
       } else {
         hg_cache::invalidate_repo(id);
-        epoch = hg_cache::current_epoch(id);
       }
     }
-    epoch
   }
 
-  /// Publishes a non-error `application/mercurial-0.1` wire reply into the shard's small cache
-  /// and synchronously publishes one Read-Anywhere copy into the lock-free shared seqlock table
-  /// when within the derived per-entry room.
+  /// Publishes a non-error `application/mercurial-0.1` wire reply under `self.snapshot_epoch` into
+  /// the shard's small cache and synchronously publishes one Read-Anywhere copy into the lock-free
+  /// shared seqlock table when within the derived per-entry room.
   fn maybe_publish_small(
     &self,
     cache_ctx: Option<(u64, usize, usize)>,
     key: Option<WireKey>,
-    epoch: u64,
     media_type: &'static [u8],
     body: &[u8],
   ) {
@@ -1351,7 +1366,7 @@ impl<S: HgStores> HgExchange<S> {
     let entry = SmallEntry::new(
       &key,
       self.repository.id,
-      epoch,
+      self.snapshot_epoch,
       self.repository.clone(),
       media_type,
       body.to_vec(),
@@ -1368,7 +1383,6 @@ impl<S: HgStores> HgExchange<S> {
     mut streamed: Box<hg_http::Streamed>,
     bulk_key: Option<BulkKey>,
     cache_ctx: Option<(u64, usize, usize)>,
-    epoch: u64,
   ) -> Result<(), Failed> {
     let id = self.repository.id;
     let policy_ver = self.repository.policy.version;
@@ -1394,7 +1408,7 @@ impl<S: HgStores> HgExchange<S> {
     }
     if let (Some(key), Some((_, _, bulk_cap))) = (bulk_key, cache_ctx) {
       self.bulk_recorder =
-        hg_cache::begin_bulk_recorder(key, epoch, policy_ver, streamed.media_type(), bulk_cap);
+        hg_cache::begin_bulk_recorder(key, policy_ver, streamed.media_type(), bulk_cap);
     }
     self.generation = Some(generation);
     self.answered = Some(Made::Streamed(streamed));
@@ -1852,6 +1866,7 @@ fn run_fast_subcall(
 fn bulk_wire_key(
   namespace: u64,
   repo_id: RepositoryId,
+  epoch: u64,
   request: &hg_wire::Request<'_>,
   fast_heads: Option<&[slates_hg::Node]>,
   room: u64,
@@ -1865,6 +1880,7 @@ fn bulk_wire_key(
     return Some(BulkKey {
       namespace,
       repo_id,
+      epoch,
       kind: BulkKind::StreamOut,
       variant,
     });
@@ -1887,6 +1903,7 @@ fn bulk_wire_key(
   Some(BulkKey {
     namespace,
     repo_id,
+    epoch,
     kind,
     variant,
   })
