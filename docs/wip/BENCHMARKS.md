@@ -20422,37 +20422,57 @@ HTTP with full SHA-1DC, fsck, BLAKE3 content homing, and Mantle `F_FULLFSYNC` du
 
 ## Mercurial Full Push Parallelization & Zero-RSS-Regression Bounding (A-952; 2026-12-06)
 
-**Hardware & environment:** Apple M5 Max, 18 cores, 128 GiB RAM, macOS arm64, Rust 1.98.1 (`--release`), stock `hg 7.2.4`,
-57,036-changeset Mercurial repository (`hg-src`, 86 MiB zstd sparse-revlog store, 4,279 files, 308 tags).
+**Hardware & environment:** Apple M5 Max (`18` cores: `6 Super + 12 Performance`, `128 GiB` RAM, macOS arm64), Rust 1.98.1
+(`--release`), stock `hg 7.2.4`, 57,036-changeset Mercurial repository (`hg-src`, 86 MiB zstd sparse-revlog store, 4,279
+files, 308 tags).
 
-### 1. Wave-2 Counterbalanced `hg-ops` Baseline (`n = 4`, pre-polish `7387b77a9563` vs `main @ f40ceff6faf3`)
+### 1. Final Post-Polish Quiesced Counterbalanced `hg-ops` Certification (`n = 4`, 2026-12-06)
 
-- **Command:** `clamber_bench.py --suite hg-ops --rounds 4` (counterbalanced arms over loopback HTTP with full SHA-1DC,
-  BLAKE3, revlog verification, manifest delta encoding, revlog zstd chunking, and `F_FULLFSYNC` store durability; 2 of 4
-  rounds exceeded quiesce load bound).
-- **`hg_push_full_server_s`:**
-  - `main @ f40ceff6faf3`: median **`41.289 s`** (`±0.606 s`, min `40.266 s`, max `41.651 s`; E2E `44.284 s`).
-  - `hg-push-parallel` (`7387b77a9563`, pre-polish): median **`14.321 s`** (`±0.522 s`, min `13.780 s`, max `14.986 s`;
-    E2E `17.368 s`) — **`2.88×` faster** (`-26.968 s`, MWU `p = 0.0286`).
-- **Peak RSS regression identified on pre-polish `7387b77a9563`:** median `1,054.9 MiB` (`main`: `1,045.1 / 1,043.0 /
-  1,064.7 / 1,158.9 MiB`) rose to **`1,449.2 MiB`** (`1,425.0 / 1,411.3 / 1,473.5 / 1,481.9 MiB`, `+394.3 MiB`,
-  `p = 0.0286`), driven by unbounded delta-to-text expansion in `prepare_file_groups_batch` (`+256 MiB` arena extents and
-  `+246 MiB` `MALLOC_SMALL` cross-thread magazine retention), uncharged `InFlightSegment` buffers, 16 MiB `BaseCache`, and
-  unbounded whole-segment scatter copies.
+- **Command:** `clamber_bench.py --suite hg-ops --rounds 4` (counterbalanced arms over loopback HTTP,
+  `hg_compression = none`, full SHA-1DC, BLAKE3, revlog verification, manifest delta encoding, revlog zstd chunking, and
+  `F_FULLFSYNC` store durability; `0/4` overloaded rounds on `A-952`, `main @ b08866d1`, and `stock hg serve`).
+- **Arms:** `A-952` (`2e0ec0c3a3`, rebased onto `main @ 9b11c29cd` with byte-identical Rust code to the pre-rebase
+  release binary measured on `c4adede78`) vs `main @ b08866d1` (`A-951`) vs `stock hg serve` (`hg 7.2.4`).
 
-### 2. Post-Polish Single-Run Release Attribution (`hg push` + `vmmap -summary` + `slates status`, 2026-12-06)
+| Metric | `main @ b08866d1` all 4 rounds | `main` median ± σ | `A-952` all 4 rounds | `A-952` median ± σ | Delta (`A-952` vs `main`) | `stock hg serve` median ± σ | Mann-Whitney U `p` (vs `main`) |
+|---|---|---|---|---|---|---|---|
+| `hg_push_full_server_s` (s) | `39.605`, `38.665`, `38.689`, `41.641` | **`39.1474 ± 1.3975`** | `11.262`, `11.077`, `11.762`, `11.448` | **`11.3552 ± 0.2919`** | **`-27.792 s`** (**`3.45×` faster**, `4.8×` tighter σ, `19.89σ`) | `8.0422 ± 1.1097` (`7.995`, `6.629`, `9.345`, `8.090`) | **`0.0286`** |
+| `hg_push_full` E2E (s) | `42.666`, `42.068`, `42.179`, `45.778` | **`42.4224 ± 1.7559`** | `15.234`, `14.336`, `15.161`, `15.141` | **`15.1512 ± 0.4233`** | **`-27.271 s`** (**`2.80×` faster**, `15.53σ`) | `11.8370 ± 1.6903` (`12.076`, `9.583`, `13.686`, `11.598`) | **`0.0286`** |
+| `hg_identify_server_s` (s) | `0.000722`, `0.000691`, `0.000845`, `0.000551` | **`0.0007`** (`0.000706 ± 0.000121`) | `0.000453`, `0.000467`, `0.000439`, `0.000444` | **`0.0004`** (`0.000448 ± 0.000012`) | **`-0.000258 s`** (**`1.58×`**, **`11.29×`** vs `stock`) | `0.0051 ± 0.0005` (`0.005421`, `0.004332`, `0.005117`, `0.005003`) | **`0.0286`** |
+| Peak daemon RSS (MiB) | `1,139.2`, `1,079.1`, `1,212.5`, `1,053.9` | **`1,109.1`** (range `1,053.9–1,212.5`) | `1,108.4`, `1,096.7`, `1,092.7`, `1,105.5` | **`1,101.1`** (range `1,092.7–1,108.4`) | **`-8.0 MiB`** (`0.993×`, zero RSS regression) | n/a | `1.0000` |
+| Daemon FD delta | `+5`, `+5`, `+6`, `+5` | `+5` | `+5`, `+5`, `+5`, `+5` | `+5` (`57 -> 62`) | `0` (zero FD regression) | n/a | n/a |
 
-- **Single-run attribution under concurrent build load (non-quiesced; formal quiesced multi-round `hg-ops` re-measurement
-  pending on Lead lane before merge to `origin/main`):**
-  - `main @ f40ceff6faf3`: peak RSS **`1,087.5 MiB`**, end RSS `870.0 MiB`, `arenas` reserved **`320.0 MiB`** (5 × 64 MiB
-    extents), `MALLOC_SMALL` resident `257.7 MiB` + `4.8 MiB` empty, end `Physical footprint` `543.4 MiB` (peak `999.1 MiB`),
-    E2E `50.28 s`.
-  - Pre-polish `7387b77a9563`: peak RSS **`1,529.7 MiB`**, end RSS `1,285.9 MiB`, `arenas` reserved **`576.0 MiB`** (9 × 64 MiB
-    extents), `MALLOC_SMALL` resident `410.7 MiB` + `97.5 MiB` empty, end `Physical footprint` `741.9 MiB` (peak `1.4 GiB`),
-    E2E `20.67 s` (`~15.5 s` server).
-  - Post-polish `clamber/hg-push-parallel` (`A-952`): peak RSS **`1,105.3 MiB`** (`-424.4 MiB` vs pre-polish, `1.016×` vs
-    `main`), end RSS `895.0 MiB`, `arenas` reserved **`320.0 MiB`** (5 × 64 MiB extents, exact `main` parity),
-    `MALLOC_SMALL` resident `288.2 MiB` + **`1.0 MiB`** empty, end `Physical footprint` **`489.2 MiB`** (`-54.2 MiB` below
-    `main`, peak `1.0 GiB`), E2E `21.70 s` (`~15.1 s` server).
-- **Pending gate:** Lead runs formal quiesced counterbalanced `clamber_bench.py --suite hg-ops` post-polish to certify peak
-  RSS parity (`<= 1.15×` / zero regression) and preserved `2.88×` server speedup before merging `A-952` to `origin/main`.
+- **Secondary `hg-ops` server-side parity (all statistically neutral vs `main @ b08866d1`):**
+  - `hg_push_inc_server_s`: `0.0665 s -> 0.0646 s` (`1.03×`, MWU `p = 1.0`; E2E `0.2576 s -> 0.2492 s`).
+  - `hg_pull_inc_server_s`: `0.0060 s -> 0.0068 s` (`p = 0.4857`; `2.17×` faster than `stock hg serve` `0.0148 s`).
+  - `hg_clone_u_server_s`: `6.6875 s -> 6.5620 s` (`1.02×`, `p = 0.8857`).
+  - `hg_clone_stream_server_s`: `0.2876 s -> 0.3387 s` (`p = 0.4857`).
+- **Compliance (`ci/interop/hg-matrix.sh` on 57,036-changeset `hg-src`, 2026-12-06):** **`30/30` PASS** (`push-all` `20 s`,
+  daemon peak RSS `1,083 MiB`).
+
+### 2. Pre-Polish Regression Diagnosis & Post-Polish Memory Attribution (Historical Record, 2026-12-06)
+
+- **Pre-polish counterbalanced `hg-ops` (`n = 4`, commit `d90c3f5af2` — measured on its earlier pre-A-950 parent
+  `f40ceff6faf3`; 2 of 4 rounds exceeded quiesce load bound):**
+  - `hg_push_full_server_s`: `main @ f40ceff6faf3` median `41.289 ± 0.606 s` (min `40.266 s`, max `41.651 s`; E2E `44.284 s`)
+    -> pre-polish `d90c3f5af2` median `14.321 ± 0.522 s` (min `13.780 s`, max `14.986 s`; E2E `17.368 s`; `2.88×`, `-26.968 s`,
+    MWU `p = 0.0286`).
+  - Peak RSS regression on pre-polish `d90c3f5af2`: median `1,054.9 MiB` (`1,045.1 / 1,043.0 / 1,064.7 / 1,158.9 MiB`) rose
+    by **`+394.3 MiB`** to `1,449.2 MiB` (`1,425.0 / 1,411.3 / 1,473.5 / 1,481.9 MiB`, `p = 0.0286`), driven by unbounded
+    delta-to-text expansion in `prepare_file_groups_batch` (`+256 MiB` arena extents and `+246 MiB` `MALLOC_SMALL`
+    cross-thread magazine retention), uncharged `InFlightSegment` buffers, 16 MiB `BaseCache`, and unbounded whole-segment
+    scatter copies.
+- **Single-run non-quiesced diagnostic attribution (`hg push` + `vmmap -summary` + `slates status`, single run under
+  concurrent build load):**
+  - `main @ f40ceff6faf3`: peak RSS `1,087.5 MiB`, end RSS `870.0 MiB`, `arenas` reserved `320.0 MiB` (5 × 64 MiB extents),
+    `MALLOC_SMALL` resident `257.7 MiB` + `4.8 MiB` empty, end `Physical footprint` `543.4 MiB` (peak `999.1 MiB`), E2E
+    `50.28 s`.
+  - Pre-polish `d90c3f5af2` (on `f40ceff6faf3`): peak RSS `1,529.7 MiB` (**`+442.2 MiB`** vs `main` in the matched single
+    run), end RSS `1,285.9 MiB`, `arenas` reserved `576.0 MiB` (9 × 64 MiB extents), `MALLOC_SMALL` resident `410.7 MiB` +
+    `97.5 MiB` empty, end `Physical footprint` `741.9 MiB` (peak `1.4 GiB`), E2E `20.67 s` (`~15.5 s` server).
+  - Post-polish `2e0ec0c3a3`: peak RSS `1,105.3 MiB` (**`-424.4 MiB`** vs pre-polish, `1.016×` vs `main`), end RSS
+    `895.0 MiB`, `arenas` reserved **`320.0 MiB`** (5 × 64 MiB extents, exact `main` parity), `MALLOC_SMALL` resident
+    `288.2 MiB` + **`1.0 MiB`** empty, end `Physical footprint` **`489.2 MiB`** (`-54.2 MiB` below `main`, peak `1.0 GiB`),
+    E2E `21.70 s` (`~15.1 s` server). The formal quiesced `n = 4` certification in §1 above confirms zero RSS regression
+    (`1,101.1 MiB` median, `-8.0 MiB` below `main @ b08866d1`, down `-428.6 MiB` from the pre-polish `1,529.7 MiB`
+    single-run peak and `-348.1 MiB` below the pre-polish `1,449.2 MiB` `n = 4` median).
