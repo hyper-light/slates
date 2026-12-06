@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::mem::size_of;
+use std::ops::Bound;
 
 use slates_vcs::{ContentId, ContentRefused, ContentStore, Index, IndexRefused};
 
@@ -1277,6 +1278,23 @@ impl Repository {
   pub fn kind_at(&self, position: u64) -> Option<Kind> {
     let (_, (end, kind)) = self.kinds.range(..=position).next_back()?;
     (position < *end).then_some(*kind)
+  }
+
+  /// The run of positions of one type that holds `position`, read from its landing's runs as [`Repository::kind_at`]
+  /// reads its type: the position past the run's last, and the type; none for a position no landing gave. The run ends
+  /// where the next landing's begins at the latest, so every position in it from `position` on is of the type
+  /// [`Repository::kind_at`] reads for it.
+  pub fn kind_run_at(&self, position: u64) -> Option<(u64, Kind)> {
+    let (_, (end, kind)) = self.kinds.range(..=position).next_back()?;
+    if position >= *end {
+      return None;
+    }
+    let next = self
+      .kinds
+      .range((Bound::Excluded(position), Bound::Unbounded))
+      .next()
+      .map_or(*end, |(start, _)| *start);
+    Some(((*end).min(next), *kind))
   }
 
   /// The id of the object at `position`.

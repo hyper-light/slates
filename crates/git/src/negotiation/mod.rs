@@ -134,6 +134,13 @@ pub trait Graph {
   fn size(&self, blob: Self::Node) -> u64;
   /// What an annotated tag names, when the store holds it.
   fn target(&self, tag: Self::Node) -> Option<Self::Node>;
+  /// The run of positions of one type that holds `node`: the position past its last, and its type (A-639: a landing
+  /// gives each type's objects one run). A per-object filter decides such a run by its type alone, a window of it a
+  /// unit (the `objects` module's `FilterReached`), where an object a unit read each object's type. By default a run of
+  /// one: `node` alone, of [`Graph::kind`].
+  fn kind_run(&self, node: Self::Node) -> (u64, Kind) {
+    (node.into().saturating_add(1), self.kind(node))
+  }
   /// A sent commit's trees begin to be walked: a graph that learns from the walk's work measures it here, what it holds
   /// for that charged to `admission` (A-911: the ids one commit's trees resolve size its cache of positions). Nothing
   /// by default.
@@ -308,6 +315,10 @@ pub struct Counters {
   pub one_round: u64,
   /// Wants answered directly from a precomputed reachability set without walking commits or trees.
   pub reached: u64,
+  /// Windows of a precomputed reachability set a per-object filter kept whole by the type of their run, each read a
+  /// run, a listed position or a word at a time ([`Graph::kind_run`]; A-639): a `blob:none` clone's commits, trees and
+  /// tags, a few windows a landing rather than a unit an object.
+  pub blobless_set_intersections: u64,
   /// Commits the walk took from its queue.
   pub walked: u64,
   /// Commits the search for `ready` visited.
@@ -504,11 +515,23 @@ impl Held {
     positions: Positions,
     admission: &mut Admission,
   ) -> Result<Held, Refusal> {
+    Held::from_charged(positions, 0, admission)
+  }
+
+  /// A `Held` of `positions` whose making charged `charged` bytes to `admission` already (a sieve charges what it keeps
+  /// as it keeps it): only what the set costs past that is charged now.
+  pub(super) fn from_charged(
+    positions: Positions,
+    charged: u64,
+    admission: &mut Admission,
+  ) -> Result<Held, Refusal> {
     let bytes = positions.bytes();
-    admission.charge(bytes).map_err(Refusal::PastAdmission)?;
+    admission
+      .charge(bytes.saturating_sub(charged))
+      .map_err(Refusal::PastAdmission)?;
     Ok(Held {
       form: Form::Runs(positions),
-      charged: bytes,
+      charged: bytes.max(charged),
     })
   }
 

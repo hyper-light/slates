@@ -35,7 +35,7 @@ use super::shallow::Cut;
 use super::sparse::Verdict;
 use super::{Counters, Filter, Graph, Held, Patterns, Peak, Refusal, Request, Run, charge};
 use crate::object_name::{Kind, ObjectId};
-use crate::positions::Positions;
+use crate::positions::{Positions, Sieve};
 use crate::{Admission, Hold};
 
 /// Format: the byte between a path's segments.
@@ -143,6 +143,10 @@ pub(super) struct Selecting<N, G> {
   gathered: Positions,
   /// Bytes of `gathered` charged to the admission so far.
   gathered_charged: u64,
+  /// `gathered` being filtered a window at a time ([`Stage::FilterReached`]), and what the filter kept of it.
+  sieve: Sieve,
+  /// Bytes of what `sieve` kept charged to the admission so far.
+  kept_charged: u64,
 }
 
 /// Where a selection is (the stages of [`Selecting`]).
@@ -158,9 +162,9 @@ enum Stage {
     /// The next entry in `reached_targets`.
     at: usize,
   },
-  /// Filtering the gathered reachability set by a per-object filter.
+  /// Filtering the gathered reachability set by a per-object filter, a run of one type's window a unit.
   FilterReached {
-    /// The next position in `gathered` to examine.
+    /// The next position in the sieve to examine.
     next: u64,
   },
   /// Ensuring wanted tags, trees and blobs themselves are included regardless of the filter.
@@ -402,6 +406,8 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
       reached_targets: Vec::new(),
       gathered: Positions::new(),
       gathered_charged: 0,
+      sieve: Sieve::default(),
+      kept_charged: 0,
       chosen: Sets {
         objects: Held::default(),
         opened: if depth_decides {
@@ -516,7 +522,9 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     match self.stage {
       Stage::CheckReached { at } => self.step_check_reached(graph, at, admission)?,
       Stage::Reached { at } => self.step_reached(graph, at, admission, counters)?,
-      Stage::FilterReached { next } => self.step_filter_reached(graph, next, admission)?,
+      Stage::FilterReached { next } => {
+        self.step_filter_reached(graph, next, admission, counters)?;
+      }
       Stage::WantsReached { at } => self.step_wants_reached(graph, at, admission)?,
       Stage::Tips { at } => self.paint_tip(graph, at, admission)?,
       Stage::Commits => {
@@ -651,6 +659,7 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
           Stage::Done
         };
       } else {
+        self.sieve = Sieve::of(core::mem::take(&mut self.gathered));
         self.stage = Stage::FilterReached { next: 0 };
       }
       return Ok(());
@@ -673,31 +682,63 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     Ok(())
   }
 
-  /// One unit of [`Stage::FilterReached`]: admits the next position in `self.gathered` that passes
-  /// the per-object filter.
+  /// One unit of [`Stage::FilterReached`]: the gathered set's next position and the window of its run of one type
+  /// ([`Graph::kind_run`]), kept whole or left out whole by the run's type, a container at most (A-639); a blob alone
+  /// where the filter reads blobs' sizes. Once none is left, what was kept is the objects chosen.
   fn step_filter_reached<S: Graph<Node = N, Green = G>>(
     &mut self,
     graph: &S,
     next: u64,
     admission: &mut Admission,
+    counters: &mut Counters,
   ) -> Result<(), Refusal> {
-    let Some(position) = self.gathered.next_from(next) else {
-      self.gathered = Positions::new();
+    let Some(position) = self.sieve.next_from(next) else {
+      let kept = core::mem::take(&mut self.sieve).finish();
+      self.chosen.objects = Held::from_charged(kept, self.kept_charged, admission)?;
       self.stage = Stage::WantsReached { at: 0 };
       return Ok(());
     };
-    if let Ok(node) = N::try_from(position) {
-      let kind = graph.kind(node);
-      let filter = self.asked.filter.as_ref();
+    let end = match N::try_from(position) {
+      Ok(node) => self.filter_window(graph, node, position, counters),
+      Err(_) => position.saturating_add(1),
+    };
+    let bytes = self.sieve.kept_bytes();
+    if bytes > self.kept_charged {
+      admission
+        .charge(bytes.saturating_sub(self.kept_charged))
+        .map_err(Refusal::PastAdmission)?;
+      self.kept_charged = bytes;
+    }
+    self.stage = Stage::FilterReached { next: end };
+    Ok(())
+  }
+
+  /// Filters the window of the sieve from `node`, at `position`, to the end of its run of one type: kept or left out
+  /// whole by the type where the filter decides by type alone, as it decides each object of it (a size is read for a
+  /// blob alone, under a filter that reads sizes, [`size_for`]); the blob alone otherwise. Where the window ends.
+  fn filter_window<S: Graph<Node = N, Green = G>>(
+    &mut self,
+    graph: &S,
+    node: N,
+    position: u64,
+    counters: &mut Counters,
+  ) -> u64 {
+    let after = position.saturating_add(1);
+    let (run_end, kind) = graph.kind_run(node);
+    let filter = self.asked.filter.as_ref();
+    if kind == Kind::Blob && filter.is_some_and(Filter::reads_size) {
       let size = size_for(filter, graph, node, kind);
       if filter.is_none_or(|filter| filter.admits(kind, size, 0)) {
-        self.chosen.objects.insert(node, admission)?;
+        self.sieve.keep(position, after);
       }
+      return after;
     }
-    self.stage = Stage::FilterReached {
-      next: position.saturating_add(1),
-    };
-    Ok(())
+    let to = run_end.max(after);
+    if filter.is_none_or(|filter| filter.admits(kind, 0, 0)) {
+      counters.blobless_set_intersections = counters.blobless_set_intersections.saturating_add(1);
+      return self.sieve.keep(position, to);
+    }
+    to
   }
 
   /// One unit of [`Stage::WantsReached`]: ensures each wanted tag chain, tree or blob is sent

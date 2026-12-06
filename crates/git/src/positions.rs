@@ -755,13 +755,202 @@ impl Positions {
   /// git/git clone's loose stage asking a table from its start for each object, quadratic in its span).
   pub fn next_from(&self, from: u64) -> Option<u64> {
     match &self.form {
-      Form::Runs(runs) => {
-        let at = runs.partition_point(|run| run.1 <= from);
-        runs.get(at).map(|run| run.0.max(from))
-      }
-      Form::List(list) => list.get(list.partition_point(|held| *held < from)).copied(),
+      Form::Runs(runs) => runs_next_from(runs, from),
+      Form::List(list) => list_next_from(list, from),
       Form::Bits { start, words } => bit_from(*start, words, from),
     }
+  }
+}
+
+/// Derived: the most positions one window of a [`Sieve`] spans: Roaring's container, the 2^16 positions that share their
+/// high bits [A: Lemire, Ssi-Yan-Kai and Kaser 2016, the module docs' citation], so a window reads 1,024 words of a bit
+/// table (8 KiB) or 2^15 runs at most, whatever the set's size (CLAUDE.md §3: a unit's work is bounded, never the set's).
+pub(crate) const WINDOW_POSITIONS: u64 = 1 << 16;
+
+/// The position past the container `position` lies in ([`WINDOW_POSITIONS`]).
+fn container_end(position: u64) -> u64 {
+  position
+    .saturating_sub(position % WINDOW_POSITIONS)
+    .saturating_add(WINDOW_POSITIONS)
+}
+
+/// A set's positions kept a window at a time (A-639: a per-object filter decides a run of one type whole, and a landing
+/// gives each type's objects one run): the set, owned, and what is kept of it so far, both in the set's own form, so a
+/// window is read and kept a run, a listed position or a word at a time as the set keeps them. A window spans one
+/// container at most ([`WINDOW_POSITIONS`]) and begins past every window kept before; [`Sieve::finish`] gives what was
+/// kept, settled in its cheapest form, as every made set is.
+#[derive(Debug, Default)]
+pub(crate) struct Sieve {
+  form: Sieving,
+}
+
+/// A [`Sieve`]'s set and what is kept of it: one form for both, so the two can never disagree.
+#[derive(Debug)]
+enum Sieving {
+  /// Runs `[start, end)` of each.
+  Runs {
+    /// The set's runs.
+    source: Vec<(u64, u64)>,
+    /// The runs kept.
+    kept: Vec<(u64, u64)>,
+  },
+  /// Positions of each, ascending.
+  List {
+    /// The set's positions.
+    source: Vec<u64>,
+    /// The positions kept.
+    kept: Vec<u64>,
+  },
+  /// Bit tables from one `start`, a word's first position, so a word of one is the same word of the other.
+  Bits {
+    /// The position of both tables' first word's lowest bit.
+    start: u64,
+    /// The set's words.
+    source: Vec<u64>,
+    /// The words kept, as far as the last window kept reaches.
+    kept: Vec<u64>,
+  },
+}
+
+impl Default for Sieving {
+  fn default() -> Sieving {
+    Sieving::Runs {
+      source: Vec::new(),
+      kept: Vec::new(),
+    }
+  }
+}
+
+impl Sieve {
+  /// The sieve of `source`, nothing kept yet.
+  pub(crate) fn of(source: Positions) -> Sieve {
+    let form = match source.form {
+      Form::Runs(source) => Sieving::Runs {
+        source,
+        kept: Vec::new(),
+      },
+      Form::List(source) => Sieving::List {
+        source,
+        kept: Vec::new(),
+      },
+      Form::Bits { start, words } => Sieving::Bits {
+        start,
+        source: words,
+        kept: Vec::new(),
+      },
+    };
+    Sieve { form }
+  }
+
+  /// The least position of the set at `from` or after it.
+  pub(crate) fn next_from(&self, from: u64) -> Option<u64> {
+    match &self.form {
+      Sieving::Runs { source, .. } => runs_next_from(source, from),
+      Sieving::List { source, .. } => list_next_from(source, from),
+      Sieving::Bits { start, source, .. } => bit_from(*start, source, from),
+    }
+  }
+
+  /// Keeps the set's positions from `from` up to `to`, or up to the end of `from`'s container where that comes first;
+  /// `from` is past every position kept before. The position the window ends at, where the next one begins.
+  pub(crate) fn keep(&mut self, from: u64, to: u64) -> u64 {
+    let end = to.min(container_end(from));
+    match &mut self.form {
+      Sieving::Runs { source, kept } => keep_runs(source, kept, (from, end)),
+      Sieving::List { source, kept } => {
+        let low = source.partition_point(|held| *held < from);
+        let high = source.partition_point(|held| *held < end);
+        kept.extend_from_slice(source.get(low..high).unwrap_or_default());
+      }
+      Sieving::Bits {
+        start,
+        source,
+        kept,
+      } => keep_words(*start, source, kept, (from, end)),
+    }
+    end
+  }
+
+  /// The bytes what is kept costs so far.
+  pub(crate) fn kept_bytes(&self) -> u64 {
+    match &self.form {
+      Sieving::Runs { kept, .. } => RUN_BYTES.saturating_mul(crate::to_u64(kept.len())),
+      Sieving::List { kept, .. } | Sieving::Bits { kept, .. } => {
+        WORD_BYTES.saturating_mul(crate::to_u64(kept.len()))
+      }
+    }
+  }
+
+  /// What was kept, the set given up, settled in its cheapest form.
+  pub(crate) fn finish(self) -> Positions {
+    let form = match self.form {
+      Sieving::Runs { kept, .. } => Form::Runs(kept),
+      Sieving::List { kept, .. } => Form::List(kept),
+      Sieving::Bits { start, kept, .. } => Form::Bits { start, words: kept },
+    };
+    let mut set = Positions { form };
+    set.settle();
+    set
+  }
+}
+
+/// The least position at `from` or after it of the runs `runs`, found by halving them.
+fn runs_next_from(runs: &[(u64, u64)], from: u64) -> Option<u64> {
+  let at = runs.partition_point(|run| run.1 <= from);
+  runs.get(at).map(|run| run.0.max(from))
+}
+
+/// The least position at `from` or after it of the ascending `list`, found by halving it.
+fn list_next_from(list: &[u64], from: u64) -> Option<u64> {
+  list.get(list.partition_point(|held| *held < from)).copied()
+}
+
+/// Appends to `kept` the runs `source` holds within `[from, to)`, clipped to it, a run at a time from the first that
+/// ends past `from`; a run that begins where `kept`'s last ends extends it, so the runs stay apart.
+fn keep_runs(source: &[(u64, u64)], kept: &mut Vec<(u64, u64)>, (from, to): (u64, u64)) {
+  let first = source.partition_point(|run| run.1 <= from);
+  let within = source.get(first..).unwrap_or_default();
+  for &(start, end) in within.iter().take_while(|run| run.0 < to) {
+    let (low, high) = (start.max(from), end.min(to));
+    match kept.last_mut() {
+      _ if high <= low => {}
+      Some(last) if last.1 == low => last.1 = high,
+      _ => kept.push((low, high)),
+    }
+  }
+}
+
+/// Ors into `kept` the words of the table `source` from `start` within `[from, to)`, masked at its two ends, a word at a
+/// time; `kept` grows to the window's last word, the words it skipped left clear.
+fn keep_words(start: u64, source: &[u64], kept: &mut Vec<u64>, (from, to): (u64, u64)) {
+  let past = start.saturating_add(crate::to_u64(source.len()).saturating_mul(WORD_BITS));
+  let (from, to) = (from.max(start), to.min(past));
+  if to <= from {
+    return;
+  }
+  let (first, last) = (
+    from.saturating_sub(start),
+    to.saturating_sub(1).saturating_sub(start),
+  );
+  let (Ok(word_low), Ok(word_high)) = (
+    usize::try_from(first / WORD_BITS),
+    usize::try_from(last / WORD_BITS),
+  ) else {
+    return;
+  };
+  if kept.len() <= word_high {
+    kept.resize(word_high.saturating_add(1), 0);
+  }
+  let words = source.get(word_low..=word_high).unwrap_or_default();
+  let slots = kept.get_mut(word_low..=word_high).unwrap_or_default();
+  for (at, (slot, word)) in (word_low..).zip(slots.iter_mut().zip(words)) {
+    let low = if at == word_low { first % WORD_BITS } else { 0 };
+    let high = if at == word_high {
+      last % WORD_BITS
+    } else {
+      WORD_BITS.saturating_sub(1)
+    };
+    *slot |= word & mask(low, high);
   }
 }
 
@@ -1251,6 +1440,60 @@ mod tests {
       let set = Positions::of(model.iter().copied().collect());
       for from in 0..700 {
         prop_assert_eq!(set.next_from(from), model.range(from..).next().copied(), "from {}", from);
+      }
+    }
+
+    /// Step 6a (A-639: a per-object filter keeps a run of one type whole, a window at a time). Do: sieve a set of
+    /// scattered positions and dense runs across four containers, kept as runs, as a list and as a bit table, through
+    /// windows cut at random points, some kept and some left out, each kept window taken up to its container's end at a
+    /// time as the filter takes it. Expect: in every form, what is kept is the ordered set's positions within the kept
+    /// windows and nothing else, every window ends within its container, and the sieve finds the set's next position
+    /// from any point.
+    #[test]
+    fn step6a_a_sieve_keeps_exactly_the_kept_windows_in_every_form(
+      drawn in proptest::collection::vec(0u64..200_000, 0..300),
+      runs in proptest::collection::vec((0u64..200_000, 1u64..3_000), 0..12),
+      cuts in proptest::collection::vec((0u64..200_100, any::<bool>()), 0..24),
+    ) {
+      let mut model: BTreeSet<u64> = drawn.into_iter().collect();
+      for (start, length) in runs {
+        model.extend(start..start + length);
+      }
+      let mut cuts = cuts;
+      cuts.sort_unstable();
+      cuts.dedup_by_key(|cut| cut.0);
+      let windows: Vec<(u64, u64, bool)> = cuts
+        .windows(2)
+        .map(|pair| (pair[0].0, pair[1].0, pair[0].1))
+        .collect();
+      let expected: Vec<u64> = windows
+        .iter()
+        .filter(|window| window.2)
+        .flat_map(|&(from, to, _)| model.range(from..to).copied())
+        .collect();
+      let forms = [
+        Positions { form: super::Form::Runs(runs_of(&model)) },
+        Positions { form: super::Form::List(model.iter().copied().collect()) },
+        as_table(&model),
+      ];
+      for set in forms {
+        let mut sieve = super::Sieve::of(set);
+        for from in [0, 65_535, 65_536, 131_071, 199_999] {
+          prop_assert_eq!(sieve.next_from(from), model.range(from..).next().copied());
+        }
+        for &(from, to, kept) in windows.iter().filter(|window| window.2) {
+          let mut at = from;
+          while at < to {
+            let end = sieve.keep(at, to);
+            prop_assert!(at < end && end <= to && end - at <= super::WINDOW_POSITIONS, "{} {} {}", at, end, to);
+            if end < to {
+              prop_assert_eq!(end % super::WINDOW_POSITIONS, 0);
+            }
+            at = end;
+          }
+          prop_assert!(kept);
+        }
+        prop_assert_eq!(sieve.finish().iter().collect::<Vec<_>>(), expected.clone());
       }
     }
   }

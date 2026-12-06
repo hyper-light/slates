@@ -777,6 +777,15 @@ impl Graph for StoreGraph<'_> {
     })
   }
 
+  fn kind_run(&self, node: u64) -> (u64, Kind) {
+    // The landing's run by type, as `kind` reads one, with the same fault where no landing gave the position: a filter
+    // decides the run by its type (A-639), never each object's.
+    self.repository.kind_run_at(node).unwrap_or_else(|| {
+      self.failed(GraphFault::NoRow { position: node });
+      (node.saturating_add(1), Kind::Blob)
+    })
+  }
+
   fn commit(&self, node: u64) -> Option<CommitRow<u64>> {
     if let Some((tree, date, generation)) = self.repository.commit_header_at(self.store, node) {
       return Some(CommitRow {
