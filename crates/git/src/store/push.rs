@@ -119,9 +119,10 @@ pub enum CommitParents {
   Many(Box<[ObjectId]>),
 }
 
-impl CommitParents {
+impl core::iter::FromIterator<ObjectId> for CommitParents {
   /// Collects `parents` into the most compact [`CommitParents`] variant.
-  pub fn from_iter(mut parents: impl Iterator<Item = ObjectId>) -> Self {
+  fn from_iter<T: IntoIterator<Item = ObjectId>>(parents: T) -> Self {
+    let mut parents = parents.into_iter();
     let Some(first) = parents.next() else {
       return Self::Zero;
     };
@@ -134,7 +135,9 @@ impl CommitParents {
     all.extend(parents);
     Self::Many(all.into_boxed_slice())
   }
+}
 
+impl CommitParents {
   /// Borrows the parents in header order.
   pub fn as_slice(&self) -> &[ObjectId] {
     match self {
@@ -2482,41 +2485,27 @@ mod tests {
     paced_repo.release(&mut paced_store).unwrap();
   }
 
-  /// Wave-3 RSS compact-layout & eager-drop gate:
-  /// 1. Asserts compact per-object layouts (`Placed <= 64 B`, `Arrived <= 64 B`,
-  ///    `FreshItem <= 48 B`) — preventing per-object bloat across 424k-object pushes.
-  /// 2. Exercises `CommitParents` (`Zero`, `One`, `Many`), flat `Push::commit_parents` pool,
-  ///    `EntryTag::DeltaBack` (zero `delta_bases` spill on OFS_DELTA), `EntryTag::DeltaSpilled`
-  ///    (thin REF_DELTA round-trip), and `large_raw_lens` (`> u32::MAX` raw length spill).
-  /// 3. Steps `Repository::stage_turn` unit-by-unit and asserts `staging.transient_bytes() > 0`
-  ///    during `Generations`/`Fresh`/`Rows` and `== 0` upon entering `Step::Sealing`.
-  #[test]
-  fn compact_layouts_flat_parent_pool_entry_spills_and_staging_eager_drop() {
-    use super::{Arrived, EntryTag, Placed};
+  /// Object ids built by [`seed_compact_layout_fixture`].
+  struct CompactLayoutIds {
+    blob_a: ObjectId,
+    tree: ObjectId,
+    commit0: ObjectId,
+    commit1: ObjectId,
+    commit2: ObjectId,
+    merge: ObjectId,
+  }
+
+  /// Seeds a repository with a root commit (`commit0`) and admits 1-parent and 3-parent follow-up
+  /// commits into a [`Push`] via [`Push::admit_precomputed`].
+  fn seed_compact_layout_fixture(
+    store: &mut ContentStore,
+    repo: &mut Repository,
+    push: &mut Push,
+    blob_b: &[u8],
+  ) -> CompactLayoutIds {
     use crate::object_name::name_of;
 
-    assert!(
-      core::mem::size_of::<Placed>() <= 64,
-      "Placed regressed above 64 B: {}",
-      core::mem::size_of::<Placed>()
-    );
-    assert!(
-      core::mem::size_of::<Arrived>() <= 64,
-      "Arrived regressed above 64 B: {}",
-      core::mem::size_of::<Arrived>()
-    );
-    assert!(
-      crate::store::repository::staging::FRESH_ITEM_SIZE <= 48,
-      "FreshItem regressed above 48 B: {}",
-      crate::store::repository::staging::FRESH_ITEM_SIZE
-    );
-
-    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
-    let mut repo = Repository::new(ObjectFormat::Sha1);
-    let mut push = Push::new(ObjectFormat::Sha1);
-
     let blob_a = b"base blob payload for compact layout test\n";
-    let blob_b = b"base blob payload for compact layout test - delta\n";
     let blob_a_id = name_of(ObjectFormat::Sha1, Kind::Blob, blob_a).unwrap();
     let blob_b_id = name_of(ObjectFormat::Sha1, Kind::Blob, blob_b).unwrap();
     let mut tree = Vec::new();
@@ -2558,7 +2547,7 @@ mod tests {
       .into_iter(),
     )
     .unwrap();
-    seed.extend_pack(&mut store, &seed_pack).unwrap();
+    seed.extend_pack(store, &seed_pack).unwrap();
     for (kind, id, bytes) in [
       (Kind::Blob, blob_a_id, blob_a.as_slice()),
       (Kind::Tree, tree_id, tree.as_slice()),
@@ -2566,7 +2555,7 @@ mod tests {
     ] {
       seed
         .admit::<_, Infallible>(
-          &mut store,
+          store,
           &repo.naming(),
           Incoming {
             kind,
@@ -2577,16 +2566,15 @@ mod tests {
         )
         .unwrap();
     }
-    repo.seal(&store, &mut seed).unwrap();
-    repo.stage(&mut store, &mut seed).unwrap();
-    let seed_mv = repo.admit(&store, &seed, 1, Some(commit0_id)).unwrap();
-    repo.commit(&mut store, &mut seed, &[seed_mv]).unwrap();
+    repo.seal(store, &mut seed).unwrap();
+    repo.stage(store, &mut seed).unwrap();
+    let seed_mv = repo.admit(store, &seed, 1, Some(commit0_id)).unwrap();
+    repo.commit(store, &mut seed, &[seed_mv]).unwrap();
 
-    // Build pack with whole objects and admit via `admit_precomputed`.
     let push_pack = crate::pack::of_whole(
       ObjectFormat::Sha1,
       [
-        (Kind::Blob, blob_b.as_slice()),
+        (Kind::Blob, blob_b),
         (Kind::Commit, commit1.as_slice()),
         (Kind::Commit, commit2.as_slice()),
         (Kind::Commit, merge.as_slice()),
@@ -2594,14 +2582,13 @@ mod tests {
       .into_iter(),
     )
     .unwrap();
-    push.extend_pack(&mut store, &push_pack).unwrap();
-    let pack_entries = [
-      (Kind::Blob, blob_b_id, blob_b.as_slice(), 12u64),
+    push.extend_pack(store, &push_pack).unwrap();
+    for (kind, id, bytes, offset) in [
+      (Kind::Blob, blob_b_id, blob_b, 12u64),
       (Kind::Commit, commit1_id, commit1.as_slice(), 64u64),
       (Kind::Commit, commit2_id, commit2.as_slice(), 128u64),
       (Kind::Commit, merge_id, merge.as_slice(), 192u64),
-    ];
-    for (kind, id, bytes, offset) in pack_entries {
+    ] {
       let meta = super::parse_meta(ObjectFormat::Sha1, kind, bytes, u64::MAX);
       let placed = PrecomputedPlaced {
         kind,
@@ -2618,21 +2605,28 @@ mod tests {
       };
       push.admit_precomputed::<Infallible>(placed).unwrap();
     }
-    assert_eq!(
-      push.delta_bases.len(),
-      0,
-      "whole entries must not spill delta_bases"
-    );
-    assert_eq!(
-      push.large_raw_lens.len(),
-      0,
-      "small entries must not spill large_raw_lens"
-    );
 
-    // Verify `encode_entry` / `decode_entry` for `DeltaBack`, `DeltaSpilled`, and `large_raw_lens`.
+    CompactLayoutIds {
+      blob_a: blob_a_id,
+      tree: tree_id,
+      commit0: commit0_id,
+      commit1: commit1_id,
+      commit2: commit2_id,
+      merge: merge_id,
+    }
+  }
+
+  /// Exercises `encode_entry`/`decode_entry` for inline `DeltaBack` + `large_raw_lens` spill.
+  fn assert_delta_back_and_large_raw_len_spill(
+    push: &mut Push,
+    blob_b: &[u8],
+    ids: &CompactLayoutIds,
+  ) {
+    use super::{EntryTag, Placed};
+
     let huge_len = u64::from(u32::MAX).saturating_add(17);
     let (raw_len, crc, delta_back, entry_tag) =
-      push.encode_entry(192, Some((huge_len, 0xabcd, Some(commit1_id), Some(64))));
+      push.encode_entry(192, Some((huge_len, 0xabcd, Some(ids.commit1), Some(64))));
     assert_eq!(entry_tag, EntryTag::DeltaBack);
     assert_eq!(
       push.delta_bases.len(),
@@ -2656,11 +2650,17 @@ mod tests {
     };
     assert_eq!(
       push.decode_entry(&synthetic_back),
-      Some((huge_len, 0xabcd, Some(commit1_id)))
+      Some((huge_len, 0xabcd, Some(ids.commit1)))
     );
+  }
+
+  /// Exercises `encode_entry`/`decode_entry` for external `REF_DELTA` (`DeltaSpilled`) and clears
+  /// the synthetic spill entries before real staging.
+  fn assert_delta_spilled_round_trip(push: &mut Push, blob_b: &[u8], ids: &CompactLayoutIds) {
+    use super::{EntryTag, Placed};
 
     let (raw_len, crc, delta_back, entry_tag) =
-      push.encode_entry(256, Some((99, 0xbeef, Some(blob_a_id), None)));
+      push.encode_entry(256, Some((99, 0xbeef, Some(ids.blob_a), None)));
     assert_eq!(entry_tag, EntryTag::DeltaSpilled);
     assert_eq!(
       push.delta_bases.len(),
@@ -2679,67 +2679,63 @@ mod tests {
     };
     assert_eq!(
       push.decode_entry(&synthetic_spilled),
-      Some((99, 0xbeef, Some(blob_a_id)))
+      Some((99, 0xbeef, Some(ids.blob_a)))
     );
-    // Clean up synthetic spill entries before real staging.
     push.delta_bases.clear();
     push.large_raw_lens.clear();
+  }
 
-    // Verify flat `commit_parents` pool & `pushed_meta` for 1-parent and 3-parent commits.
-    assert_eq!(
-      push.commit_parents.len(),
-      5,
-      "1 + 1 + 3 parents in flat pool"
-    );
-    assert_eq!(
-      push.pushed_meta(&commit1_id),
-      Some(crate::unpack::PushedMeta::Commit {
-        tree: tree_id,
-        parents: core::slice::from_ref(&commit0_id),
-      })
-    );
-    assert_eq!(
-      push.pushed_meta(&merge_id),
-      Some(crate::unpack::PushedMeta::Commit {
-        tree: tree_id,
-        parents: &[commit0_id, commit1_id, commit2_id],
-      })
-    );
-
-    // Verify `Staging::transient_bytes()` is non-zero during `Generations`/`Fresh`/`Rows` and
-    // drops to `0` once `Step::Sealing` is reached.
-    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+  /// Drives `Repository::stage_turn` unit-by-unit (`ns = 0`) and returns
+  /// `(saw_transient, saw_sealing_zero, max_sealing_bytes, final_bytes)`.
+  fn drive_staging_tracking_transient_bytes(
+    store: &mut ContentStore,
+    repo: &mut Repository,
+    push: &mut Push,
+  ) -> (bool, bool, u64, u64) {
+    let mut staging = repo.sealing(store, push).unwrap();
     let mut clock = CountingClock::new();
     let mut saw_transient = false;
     let mut saw_sealing_zero = false;
+    let mut max_sealing_bytes = 0u64;
     loop {
       let bytes = staging.transient_bytes();
-      if bytes > 0 {
-        saw_transient = true;
-      }
+      saw_transient |= bytes > 0;
       if staging.is_sealing() {
-        assert_eq!(
-          bytes, 0,
-          "Staging transient buffers must be 0 in Step::Sealing"
-        );
         saw_sealing_zero = true;
+        max_sealing_bytes = max_sealing_bytes.max(bytes);
       }
-      let done = repo
+      if repo
         .stage_turn(
-          &mut store,
-          &mut push,
+          store,
+          push,
           &mut staging,
           Quantum {
             clock: &mut clock,
             ns: 0,
           },
         )
-        .unwrap();
-      if done {
-        assert_eq!(staging.transient_bytes(), 0);
-        break;
+        .unwrap()
+      {
+        return (
+          saw_transient,
+          saw_sealing_zero,
+          max_sealing_bytes,
+          staging.transient_bytes(),
+        );
       }
     }
+  }
+
+  /// Asserts `Staging::transient_bytes()` is non-zero during build and drops to `0` upon
+  /// `Step::Sealing` and completion.
+  fn assert_staging_eager_drop(store: &mut ContentStore, repo: &mut Repository, push: &mut Push) {
+    let (saw_transient, saw_sealing_zero, max_sealing_bytes, final_bytes) =
+      drive_staging_tracking_transient_bytes(store, repo, push);
+    assert_eq!(
+      max_sealing_bytes, 0,
+      "Staging transient buffers must be 0 in Step::Sealing"
+    );
+    assert_eq!(final_bytes, 0);
     assert!(
       saw_transient,
       "non-vacuity: Staging held transient buffers during build"
@@ -2748,6 +2744,76 @@ mod tests {
       saw_sealing_zero,
       "non-vacuity: Staging entered Step::Sealing with 0 transient bytes"
     );
+  }
+
+  /// Wave-3 RSS compact-layout & eager-drop gate:
+  /// 1. Asserts compact per-object layouts (`Placed <= 64 B`, `Arrived <= 64 B`,
+  ///    `FreshItem <= 48 B`) — preventing per-object bloat across 424k-object pushes.
+  /// 2. Exercises `CommitParents` (`Zero`, `One`, `Many`), flat `Push::commit_parents` pool,
+  ///    `EntryTag::DeltaBack` (zero `delta_bases` spill on OFS_DELTA), `EntryTag::DeltaSpilled`
+  ///    (thin REF_DELTA round-trip), and `large_raw_lens` (`> u32::MAX` raw length spill).
+  /// 3. Steps `Repository::stage_turn` unit-by-unit and asserts `staging.transient_bytes() > 0`
+  ///    during `Generations`/`Fresh`/`Rows` and `== 0` upon entering `Step::Sealing`.
+  #[test]
+  fn compact_layouts_flat_parent_pool_entry_spills_and_staging_eager_drop() {
+    use super::{Arrived, Placed};
+
+    const {
+      assert!(
+        core::mem::size_of::<Placed>() <= 64,
+        "Placed regressed above 64 B"
+      );
+      assert!(
+        core::mem::size_of::<Arrived>() <= 64,
+        "Arrived regressed above 64 B"
+      );
+      assert!(
+        crate::store::repository::staging::FRESH_ITEM_SIZE <= 48,
+        "FreshItem regressed above 48 B"
+      );
+    }
+
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = Push::new(ObjectFormat::Sha1);
+    let blob_b = b"base blob payload for compact layout test - delta\n";
+    let ids = seed_compact_layout_fixture(&mut store, &mut repo, &mut push, blob_b);
+
+    assert_eq!(
+      push.delta_bases.len(),
+      0,
+      "whole entries must not spill delta_bases"
+    );
+    assert_eq!(
+      push.large_raw_lens.len(),
+      0,
+      "small entries must not spill large_raw_lens"
+    );
+    assert_delta_back_and_large_raw_len_spill(&mut push, blob_b, &ids);
+    assert_delta_spilled_round_trip(&mut push, blob_b, &ids);
+
+    // Verify flat `commit_parents` pool & `pushed_meta` for 1-parent and 3-parent commits.
+    assert_eq!(
+      push.commit_parents.len(),
+      5,
+      "1 + 1 + 3 parents in flat pool"
+    );
+    assert_eq!(
+      push.pushed_meta(&ids.commit1),
+      Some(crate::unpack::PushedMeta::Commit {
+        tree: ids.tree,
+        parents: core::slice::from_ref(&ids.commit0),
+      })
+    );
+    assert_eq!(
+      push.pushed_meta(&ids.merge),
+      Some(crate::unpack::PushedMeta::Commit {
+        tree: ids.tree,
+        parents: &[ids.commit0, ids.commit1, ids.commit2],
+      })
+    );
+
+    assert_staging_eager_drop(&mut store, &mut repo, &mut push);
 
     push.abandon(&mut store).unwrap();
     repo.release(&mut store).unwrap();

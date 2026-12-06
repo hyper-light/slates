@@ -10235,9 +10235,16 @@ fn compressible_tagged_blob(tag: u32, len: usize) -> Vec<u8> {
   blob
 }
 
+/// Commit tip, pack bytes, and sorted expected files built by [`multi_blob_pack`].
+struct MultiBlobPack {
+  tip: ObjectId,
+  pack: Vec<u8>,
+  files: Vec<(String, Vec<u8>)>,
+}
+
 /// Builds a valid multi-blob commit + tree pack (blobs first, then tree and commit) for
 /// pipelined memory-bound testing.
-fn multi_blob_pack(blob_sizes: &[(u32, usize)]) -> (ObjectId, Vec<u8>, Vec<(String, Vec<u8>)>) {
+fn multi_blob_pack(blob_sizes: &[(u32, usize)]) -> MultiBlobPack {
   use slates_git::object_name::{Kind, name_of};
   let mut objects = Vec::with_capacity(blob_sizes.len() + 2);
   let mut tree_entries = Vec::with_capacity(blob_sizes.len());
@@ -10267,7 +10274,11 @@ fn multi_blob_pack(blob_sizes: &[(u32, usize)]) -> (ObjectId, Vec<u8>, Vec<(Stri
   let commit_id = name_of(ObjectFormat::Sha1, Kind::Commit, &commit).unwrap();
   objects.push((Kind::Tree, tree));
   objects.push((Kind::Commit, commit));
-  (commit_id, pack_of_objects(&objects), expected_files)
+  MultiBlobPack {
+    tip: commit_id,
+    pack: pack_of_objects(&objects),
+    files: expected_files,
+  }
 }
 
 /// Drives a pipelined push in `chunk_len`-byte pieces and returns
@@ -10338,6 +10349,107 @@ async fn drive_pipelined_measured(
   }
 }
 
+/// Runs [`drive_pipelined_measured`] on shard 0 of `daemon` in 128-byte chunks and returns its
+/// `(received, window_budget, peak_pipeline_bytes, queue_cap_at_answer)` measurements.
+fn run_pipelined_measured(
+  daemon: &crate::Daemon,
+  repository: RepositoryId,
+  req: Vec<u8>,
+) -> (Received, u64, u64, usize) {
+  let (sent, got) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(daemon, move |_| {
+    let task = slates_rt::futures::spawn(async move {
+      let _ = sent.send(drive_pipelined_measured(repository, &req, 128).await);
+    })
+    .expect("spawn pipelined measured");
+    slates_rt::futures::detach(task).expect("detached");
+  });
+  got
+    .recv_timeout(std::time::Duration::from_secs(60))
+    .expect("pipelined measured recv")
+    .expect("pipelined measured push succeeded")
+}
+
+/// Drives case (a) of the Wave-3 RSS gate: 16 blobs across multiple overlapped pipelined batches,
+/// asserting bounded simultaneous peak, zero retained `queue_bytes`, and parity vs serial intake.
+/// Returns the observed `window_budget` for case (b).
+fn assert_wave3_multi_batch_overlap(
+  daemon: &crate::Daemon,
+  repo_multi: RepositoryId,
+  repo_serial: RepositoryId,
+  blob_len: usize,
+) -> u64 {
+  let normal_specs: Vec<(u32, usize)> = (0..16).map(|idx| (idx, blob_len)).collect();
+  let built = multi_blob_pack(&normal_specs);
+  let normal_req = request(
+    &[("", &built.tip.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &built.pack,
+  );
+  let (rec_a, budget_a, peak_a, queue_cap_a) =
+    run_pipelined_measured(daemon, repo_multi, normal_req.clone());
+  assert_eq!(reasons(&rec_a), [b"ok"]);
+  assert_eq!(queue_cap_a, 0, "queue_bytes must drop before Sealing");
+  let blob_len_u64 = u64::try_from(blob_len).unwrap();
+  let half_a = budget_a / 2;
+  assert!(
+    peak_a > half_a,
+    "non-vacuity: multi-batch push must overlap in_flight + pending ({peak_a} <= {half_a})"
+  );
+  assert!(
+    peak_a <= budget_a + blob_len_u64 * 2,
+    "overlapped peak must stay bounded to <= 1x single_window ({peak_a} > {budget_a} + 2*blob)"
+  );
+
+  let (_, serial_rec) =
+    pushed_sync_path_in_steps(daemon, repo_serial, &normal_req).expect("serial push");
+  assert_eq!(reasons(&serial_rec), [b"ok"]);
+  let piped_files =
+    crate::daemon::observe_first(daemon, move |state| files(state, repo_multi, "main"));
+  let serial_files =
+    crate::daemon::observe_first(daemon, move |state| files(state, repo_serial, "main"));
+  assert_eq!(piped_files, built.files);
+  assert_eq!(piped_files, serial_files);
+  budget_a
+}
+
+/// Drives case (b) of the Wave-3 RSS gate: one oversized blob (`> single_window`) followed by 8
+/// trailing blobs, asserting `flush_oversized_in_flight` prevents overlapping the next batch.
+fn assert_wave3_oversized_flush(
+  daemon: &crate::Daemon,
+  repo_oversized: RepositoryId,
+  budget_a: u64,
+  window_bytes: usize,
+  blob_len: usize,
+) {
+  let oversized_len = usize::try_from(budget_a).unwrap() + window_bytes;
+  let mut oversized_specs = vec![(0u32, oversized_len)];
+  oversized_specs.extend((1..=8u32).map(|idx| (idx, blob_len)));
+  let built = multi_blob_pack(&oversized_specs);
+  let over_req = request(
+    &[("", &built.tip.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &built.pack,
+  );
+  let (rec_b, budget_b, peak_b, queue_cap_b) =
+    run_pipelined_measured(daemon, repo_oversized, over_req);
+  assert_eq!(reasons(&rec_b), [b"ok"]);
+  assert_eq!(queue_cap_b, 0, "queue_bytes must drop before Sealing");
+  let oversized_u64 = u64::try_from(oversized_len).unwrap();
+  assert!(
+    peak_b >= oversized_u64,
+    "non-vacuity: oversized blob passed through pipeline ({peak_b} < {oversized_u64})"
+  );
+  assert!(
+    peak_b < oversized_u64 + budget_b / 2,
+    "oversized in_flight must flush before accumulating next half ({peak_b} >= {})",
+    oversized_u64 + budget_b / 2
+  );
+  let over_files =
+    crate::daemon::observe_first(daemon, move |state| files(state, repo_oversized, "main"));
+  assert_eq!(over_files, built.files);
+}
+
 /// Wave-3 RSS end-to-end pipelined memory-bound & parity gate:
 /// Do: on a 4-shard store-backed daemon (rate tuned so `single_window == 4 * window_bytes`),
 /// drive two multi-batch pipelined pushes:
@@ -10374,89 +10486,8 @@ fn wave3_rss_pipelined_push_bounds_in_flight_bytes_and_drops_queue_into_sealing(
       .map_or(65_536, slates_vcs::ContentStore::window)
   });
   let blob_len = window_bytes / 2;
-  let normal_specs: Vec<(u32, usize)> = (0..16).map(|idx| (idx, blob_len)).collect();
-  let (normal_tip, normal_pack, expected_normal) = multi_blob_pack(&normal_specs);
-  let normal_req = request(
-    &[("", &normal_tip.to_string(), b"refs/heads/main")],
-    CAPABILITIES,
-    &normal_pack,
-  );
-
-  // (a) Multi-batch overlapped pipelined push vs serial reference.
-  let (sent_a, got_a) = std::sync::mpsc::sync_channel(1);
-  let req_a = normal_req.clone();
-  crate::daemon::observe_first(&daemon, move |_| {
-    let task = slates_rt::futures::spawn(async move {
-      let _ = sent_a.send(drive_pipelined_measured(repo_multi, &req_a, 128).await);
-    })
-    .expect("spawn normal");
-    slates_rt::futures::detach(task).expect("detached");
-  });
-  let (rec_a, budget_a, peak_a, queue_cap_a) = got_a
-    .recv_timeout(std::time::Duration::from_secs(60))
-    .expect("normal recv")
-    .expect("normal push succeeded");
-  assert_eq!(reasons(&rec_a), [b"ok"]);
-  assert_eq!(queue_cap_a, 0, "queue_bytes must drop before Sealing");
-  let blob_len_u64 = u64::try_from(blob_len).unwrap();
-  let half_a = budget_a / 2;
-  assert!(
-    peak_a > half_a,
-    "non-vacuity: multi-batch push must overlap in_flight + pending ({peak_a} <= {half_a})"
-  );
-  assert!(
-    peak_a <= budget_a + blob_len_u64 * 2,
-    "overlapped peak must stay bounded to <= 1x single_window ({peak_a} > {} + 2*blob)",
-    budget_a
-  );
-
-  let (_, serial_rec) =
-    pushed_sync_path_in_steps(&daemon, repo_serial, &normal_req).expect("serial push");
-  assert_eq!(reasons(&serial_rec), [b"ok"]);
-  let piped_files =
-    crate::daemon::observe_first(&daemon, move |state| files(state, repo_multi, "main"));
-  let serial_files =
-    crate::daemon::observe_first(&daemon, move |state| files(state, repo_serial, "main"));
-  assert_eq!(piped_files, expected_normal);
-  assert_eq!(piped_files, serial_files);
-
-  // (b) Single oversized blob (> single_window) followed by 8 blobs must flush before overlap.
-  let oversized_len = usize::try_from(budget_a).unwrap() + window_bytes;
-  let mut oversized_specs = vec![(0u32, oversized_len)];
-  oversized_specs.extend((1..=8u32).map(|idx| (idx, blob_len)));
-  let (over_tip, over_pack, expected_over) = multi_blob_pack(&oversized_specs);
-  let over_req = request(
-    &[("", &over_tip.to_string(), b"refs/heads/main")],
-    CAPABILITIES,
-    &over_pack,
-  );
-  let (sent_b, got_b) = std::sync::mpsc::sync_channel(1);
-  crate::daemon::observe_first(&daemon, move |_| {
-    let task = slates_rt::futures::spawn(async move {
-      let _ = sent_b.send(drive_pipelined_measured(repo_oversized, &over_req, 128).await);
-    })
-    .expect("spawn oversized");
-    slates_rt::futures::detach(task).expect("detached");
-  });
-  let (rec_b, budget_b, peak_b, queue_cap_b) = got_b
-    .recv_timeout(std::time::Duration::from_secs(60))
-    .expect("oversized recv")
-    .expect("oversized push succeeded");
-  assert_eq!(reasons(&rec_b), [b"ok"]);
-  assert_eq!(queue_cap_b, 0, "queue_bytes must drop before Sealing");
-  let oversized_u64 = u64::try_from(oversized_len).unwrap();
-  assert!(
-    peak_b >= oversized_u64,
-    "non-vacuity: oversized blob passed through pipeline ({peak_b} < {oversized_u64})"
-  );
-  assert!(
-    peak_b < oversized_u64 + budget_b / 2,
-    "oversized in_flight must flush before accumulating next half ({peak_b} >= {})",
-    oversized_u64 + budget_b / 2
-  );
-  let over_files =
-    crate::daemon::observe_first(&daemon, move |state| files(state, repo_oversized, "main"));
-  assert_eq!(over_files, expected_over);
+  let budget_a = assert_wave3_multi_batch_overlap(&daemon, repo_multi, repo_serial, blob_len);
+  assert_wave3_oversized_flush(&daemon, repo_oversized, budget_a, window_bytes, blob_len);
 
   let meta_judged = sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::PUSH_CONNECT_META_JUDGED);
   let targets_verified = sum_daemon_counter(

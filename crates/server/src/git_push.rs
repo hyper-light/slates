@@ -1003,6 +1003,48 @@ impl<P> ReceivePack<P> {
     self.queue_bytes.capacity()
   }
 
+  /// Launches `self.pending_batch` (if non-empty) including the origin shard and awaits settlement.
+  async fn flush_pending_blocking<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    meta: &DispatchMeta,
+  ) -> Option<()> {
+    if !self.pending_batch.is_empty() {
+      let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
+      self.launch_pending(meta, scatter_remote, true);
+      self.flush_in_flight(lender).await?;
+    }
+    Some(())
+  }
+
+  /// Dispatches a full `pending_batch` after awaiting any prior `in_flight` scatter.
+  async fn dispatch_more_batch<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    meta: &DispatchMeta,
+  ) -> Option<Result<bool, PushFailed>> {
+    self.flush_in_flight(lender).await?;
+    if meta.shards.len() > 1 {
+      self.launch_pending(meta, true, false);
+    } else {
+      self.flush_pending_blocking(lender, meta).await?;
+    }
+    Some(Ok(false))
+  }
+
+  /// Flushes all in-flight and buffered batches at pack end and finishes deferred intake on shard.
+  async fn finish_pipelined_pack<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    read: Result<(), slates_git::unpack::Refusal>,
+    meta: &DispatchMeta,
+  ) -> Option<Result<bool, PushFailed>> {
+    self.flush_in_flight(lender).await?;
+    self.flush_pending_blocking(lender, meta).await?;
+    let read = self.deferred_error.take().map_or(read, Err);
+    lender.lend(|state| self.finish_deferred_on_shard(state, read))
+  }
+
   /// Hands the push the client's next `bytes`, pipelining multi-shard SHA-1DC + BLAKE3 + fsck +
   /// commit/tag verification across all daemon shards while the owner shard inflates incoming pack
   /// bytes (R2, R3, R8). Returns `None` if `lender` could not lend the shard or a remote shard
@@ -1023,29 +1065,9 @@ impl<P> ReceivePack<P> {
     match step {
       DeferredStep::Ready => Some(Ok(true)),
       DeferredStep::More(None) => Some(Ok(false)),
-      DeferredStep::More(Some(meta)) => {
-        self.flush_in_flight(lender).await?;
-        if meta.shards.len() > 1 {
-          self.launch_pending(&meta, true, false);
-        } else {
-          let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-          self.launch_pending(&meta, scatter_remote, true);
-          self.flush_in_flight(lender).await?;
-        }
-        Some(Ok(false))
-      }
+      DeferredStep::More(Some(meta)) => self.dispatch_more_batch(lender, &meta).await,
       DeferredStep::PackEnded { read, meta } => {
-        self.flush_in_flight(lender).await?;
-        if !self.pending_batch.is_empty() {
-          let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-          self.launch_pending(&meta, scatter_remote, true);
-          self.flush_in_flight(lender).await?;
-        }
-        let read = match (self.deferred_error.take(), read) {
-          (Some(err), _) => Err(err),
-          (None, other) => other,
-        };
-        lender.lend(|state| self.finish_deferred_on_shard(state, read))
+        self.finish_pipelined_pack(lender, read, &meta).await
       }
     }
   }
@@ -1058,9 +1080,7 @@ impl<P> ReceivePack<P> {
     self.flush_in_flight(lender).await?;
     if !self.pending_batch.is_empty() {
       let meta = lender.lend(|state| self.dispatch_meta(state))?;
-      let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-      self.launch_pending(&meta, scatter_remote, true);
-      self.flush_in_flight(lender).await?;
+      self.flush_pending_blocking(lender, &meta).await?;
     }
     if let Some(err) = self.deferred_error.take() {
       return lender.lend(|state| self.finish_deferred_on_shard(state, Err(err)));

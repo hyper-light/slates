@@ -1850,6 +1850,111 @@ fn double_buffered_deferred_resolve_matches_serial_and_preserves_pack_order_erro
   );
 }
 
+/// Feeds `request` in 67-byte pieces through group-deferred intake and finishes the pack read.
+fn feed_group_deferred_request(
+  session: &mut Session<'static, &'static super::HideRefs>,
+  site: &mut MetaCountingSite<'_, Repo>,
+  admission: &mut crate::Admission,
+  batch: &mut crate::unpack::DeferredBatch,
+  request: &[u8],
+) -> Option<crate::unpack::Refusal> {
+  let mut deferred_error = None;
+  for piece in request.chunks(67) {
+    match session
+      .input_deferred(piece, site, admission, batch)
+      .unwrap()
+    {
+      crate::receive::DeferredInput::More => {
+        flush_group_batch(session, site, admission, batch, &mut deferred_error);
+      }
+      crate::receive::DeferredInput::PackEnded(read) => {
+        flush_group_batch(session, site, admission, batch, &mut deferred_error);
+        let read = deferred_error.take().map_or(read, Err);
+        assert!(session.finish_deferred(read, site, admission).unwrap());
+        break;
+      }
+      crate::receive::DeferredInput::Ready => break,
+    }
+  }
+  deferred_error
+}
+
+/// Drains `Session::resolve_turn_deferred` with `flush_group_batch` until resolving finishes.
+fn drain_group_deferred_resolve(
+  session: &mut Session<'static, &'static super::HideRefs>,
+  site: &mut MetaCountingSite<'_, Repo>,
+  admission: &mut crate::Admission,
+  batch: &mut crate::unpack::DeferredBatch,
+  deferred_error: &mut Option<crate::unpack::Refusal>,
+) {
+  let mut clock = Still;
+  while session.is_resolving() {
+    let quantum = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
+    let step = session
+      .resolve_turn_deferred(site, admission, batch, (u64::MAX, quantum))
+      .unwrap();
+    flush_group_batch(session, site, admission, batch, deferred_error);
+    if step == crate::unpack::DeferredResolve::Done {
+      break;
+    }
+  }
+}
+
+/// Steps `check_turn_with` one unit at a time (`ns = 0`) and reports whether `TreeEdgeSet` dropped
+/// its hash table while verifying and then dropped all retained bytes before `Checking` completed.
+fn step_checking_tracking_tree_edge_drops(
+  session: &mut Session<'static, &'static super::HideRefs>,
+  repository: &Repo,
+  site: &MetaCountingSite<'_, Repo>,
+  admission: &mut crate::Admission,
+) -> (bool, bool) {
+  let mut clock = Still;
+  let mut saw_table_dropped_while_verifying = false;
+  let mut saw_empty_before_checked = false;
+  while session.is_checking() {
+    let quantum = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: 0,
+    };
+    let done = session
+      .check_turn_with((repository, site), admission, quantum)
+      .unwrap();
+    let (total, table) = session.tree_edges_retained_bytes();
+    saw_table_dropped_while_verifying |= total > 0 && table == 0;
+    saw_empty_before_checked |= !done && total == 0 && table == 0;
+    if done {
+      break;
+    }
+  }
+  (saw_table_dropped_while_verifying, saw_empty_before_checked)
+}
+
+/// Asserts non-vacuity zero-reinflate walk counters and byte-identical reply against `serial`.
+fn assert_zero_reinflate_counters_and_reply(
+  session: &mut Session<'static, &'static super::HideRefs>,
+  repository: &Repo,
+  site: &MetaCountingSite<'_, Repo>,
+  admission: &mut crate::Admission,
+  serial: &Answered,
+) {
+  let counters = session.walk_counters();
+  assert!(counters.meta_judged > 0);
+  assert!(counters.tree_targets_verified > 0);
+  assert!(counters.trees_skipped > 0);
+  assert_eq!(site.content_calls.get(), 0);
+
+  let mut written = Vec::new();
+  let mut policy = git_policy(repository);
+  let received = session
+    .answer_with(&mut policy, Some(site), &mut written, admission)
+    .unwrap();
+  assert_eq!(written, serial.written);
+  assert_eq!(Ok(received), serial.result);
+}
+
 /// Wave-3 RSS eager-drop gate: do drive a deferred multi-tree push (`create`) through
 /// `input_deferred` + `verify_unpacked_group` + `settle_deferred_group`, then step
 /// `check_turn_with` one unit at a time (`ns = 0`).
@@ -1871,61 +1976,21 @@ fn tree_edge_set_drops_hash_table_before_verify_and_holds_zero_bytes_into_sealin
   let mut session = Session::new(&ADVERTISED, &HIDDEN);
   let mut site = MetaCountingSite::new(&repository);
   let mut batch = crate::unpack::DeferredBatch::default();
-  let mut deferred_error = None;
 
-  for piece in scenario.request.chunks(67) {
-    match session
-      .input_deferred(piece, &mut site, &mut admission, &mut batch)
-      .unwrap()
-    {
-      crate::receive::DeferredInput::More => {
-        flush_group_batch(
-          &mut session,
-          &mut site,
-          &mut admission,
-          &mut batch,
-          &mut deferred_error,
-        );
-      }
-      crate::receive::DeferredInput::PackEnded(read) => {
-        flush_group_batch(
-          &mut session,
-          &mut site,
-          &mut admission,
-          &mut batch,
-          &mut deferred_error,
-        );
-        let read = deferred_error.take().map_or(read, Err);
-        assert!(
-          session
-            .finish_deferred(read, &mut site, &mut admission)
-            .unwrap()
-        );
-        break;
-      }
-      crate::receive::DeferredInput::Ready => break,
-    }
-  }
-  let mut clock = Still;
-  while session.is_resolving() {
-    let quantum = crate::store::hook_view::Quantum {
-      clock: &mut clock,
-      ns: u64::MAX,
-    };
-    let step = session
-      .resolve_turn_deferred(&mut site, &mut admission, &mut batch, (u64::MAX, quantum))
-      .unwrap();
-    flush_group_batch(
-      &mut session,
-      &mut site,
-      &mut admission,
-      &mut batch,
-      &mut deferred_error,
-    );
-    if step == crate::unpack::DeferredResolve::Done {
-      break;
-    }
-  }
+  let mut deferred_error = feed_group_deferred_request(
+    &mut session,
+    &mut site,
+    &mut admission,
+    &mut batch,
+    scenario.request,
+  );
+  drain_group_deferred_resolve(
+    &mut session,
+    &mut site,
+    &mut admission,
+    &mut batch,
+    &mut deferred_error,
+  );
   let (before_total, before_table) = session.tree_edges_retained_bytes();
   assert!(
     before_total > 0 && before_table > 0,
@@ -1933,27 +1998,8 @@ fn tree_edge_set_drops_hash_table_before_verify_and_holds_zero_bytes_into_sealin
   );
 
   site.counting.set(true);
-  let mut saw_table_dropped_while_verifying = false;
-  let mut saw_empty_before_checked = false;
-  while session.is_checking() {
-    let quantum = crate::store::hook_view::Quantum {
-      clock: &mut clock,
-      ns: 0,
-    };
-    let done = session
-      .check_turn_with((&repository, &site), &mut admission, quantum)
-      .unwrap();
-    let (total, table) = session.tree_edges_retained_bytes();
-    if total > 0 && table == 0 {
-      saw_table_dropped_while_verifying = true;
-    }
-    if !done && total == 0 && table == 0 {
-      saw_empty_before_checked = true;
-    }
-    if done {
-      break;
-    }
-  }
+  let (saw_table_dropped_while_verifying, saw_empty_before_checked) =
+    step_checking_tracking_tree_edge_drops(&mut session, &repository, &site, &mut admission);
   site.counting.set(false);
 
   assert!(
@@ -1969,24 +2015,19 @@ fn tree_edge_set_drops_hash_table_before_verify_and_holds_zero_bytes_into_sealin
     (0, 0),
     "zero TreeEdgeSet bytes may be retained entering Checked/Sealing"
   );
-  let counters = session.walk_counters();
-  assert!(counters.meta_judged > 0);
-  assert!(counters.tree_targets_verified > 0);
-  assert!(counters.trees_skipped > 0);
-  assert_eq!(site.content_calls.get(), 0);
-
-  let mut written = Vec::new();
-  let mut policy = git_policy(&repository);
-  let received = session
-    .answer_with(&mut policy, Some(&site), &mut written, &mut admission)
-    .unwrap();
-  assert_eq!(written, serial.written);
-  assert_eq!(Ok(received), serial.result);
+  assert_zero_reinflate_counters_and_reply(
+    &mut session,
+    &repository,
+    &site,
+    &mut admission,
+    &serial,
+  );
 }
 
 /// Wave-3 RSS error-path eager-drop & fsck parity gate: do drive a deferred pack containing valid
-/// trees followed by an invalid-fsck commit (malformed author line) through `verify_unpacked_group`
-/// + `settle_deferred_group` + `check_turn_with`.
+/// trees followed by an invalid-fsck commit (malformed author line) through
+/// `verify_unpacked_group` + `settle_deferred_group` + `check_turn_with`.
+///
 /// Expect: byte-identical refusal to serial `Session::input` AND `tree_edges_retained_bytes() == (0, 0)`
 /// after the fsck refusal (no retained edge set on rejected packs).
 #[test]
@@ -2025,40 +2066,13 @@ fn tree_edge_set_releases_all_bytes_on_fsck_refusal_matching_serial() {
   let mut session = Session::new(&ADVERTISED, &HIDDEN);
   let mut site = MetaCountingSite::new(&repository);
   let mut batch = crate::unpack::DeferredBatch::default();
-  let mut deferred_error = None;
-  for piece in request.chunks(67) {
-    match session
-      .input_deferred(piece, &mut site, &mut admission, &mut batch)
-      .unwrap()
-    {
-      crate::receive::DeferredInput::More => {
-        flush_group_batch(
-          &mut session,
-          &mut site,
-          &mut admission,
-          &mut batch,
-          &mut deferred_error,
-        );
-      }
-      crate::receive::DeferredInput::PackEnded(read) => {
-        flush_group_batch(
-          &mut session,
-          &mut site,
-          &mut admission,
-          &mut batch,
-          &mut deferred_error,
-        );
-        let read = deferred_error.take().map_or(read, Err);
-        assert!(
-          session
-            .finish_deferred(read, &mut site, &mut admission)
-            .unwrap()
-        );
-        break;
-      }
-      crate::receive::DeferredInput::Ready => break,
-    }
-  }
+  let _ = feed_group_deferred_request(
+    &mut session,
+    &mut site,
+    &mut admission,
+    &mut batch,
+    &request,
+  );
   finish_group_resolve_and_check(
     &mut session,
     &mut site,

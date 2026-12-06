@@ -53,8 +53,8 @@ enum Stage {
   Walk {
     /// Open-addressed O(1) index from [`ObjectId`] to pack position.
     by_id: IdIndex,
-    /// The walk.
-    walk: Walk,
+    /// The walk (boxed to keep [`Stage`] compact outside the connectivity pass).
+    walk: Box<Walk>,
   },
   /// Verifies every non-delete `refs/heads/*` command resolves to a [`Kind::Commit`], one command
   /// a unit so repository lookups hitting a let-go pack window can pause and retry cleanly.
@@ -343,7 +343,12 @@ impl Checking {
     };
     self.stage = if self.special.is_empty() {
       let tree_edges = core::mem::take(&mut self.tree_edges);
-      let walk = Walk::new_with_trees(&self.request, &pushed, tree_edges, admission)?;
+      let walk = Box::new(Walk::new_with_trees(
+        &self.request,
+        &pushed,
+        tree_edges,
+        admission,
+      )?);
       Stage::Walk {
         by_id: pushed.by_id,
         walk,
@@ -382,7 +387,12 @@ impl Checking {
         contents: Some(contents),
       };
       let tree_edges = core::mem::take(&mut self.tree_edges);
-      let walk = Walk::new_with_trees(&self.request, &pushed, tree_edges, admission)?;
+      let walk = Box::new(Walk::new_with_trees(
+        &self.request,
+        &pushed,
+        tree_edges,
+        admission,
+      )?);
       self.stage = Stage::Walk {
         by_id: pushed.by_id,
         walk,
