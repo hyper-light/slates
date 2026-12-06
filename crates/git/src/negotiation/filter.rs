@@ -150,6 +150,18 @@ impl Filter {
     }
   }
 
+  /// Whether the filter rejects every blob unconditionally (`blob:none`, `blob:limit=0`,
+  /// `object:type=` non-blob, or a `combine:` containing any such sub-filter), so fallback tree
+  /// walks can skip non-directory entries before probing the object index.
+  pub fn skips_all_blobs(&self) -> bool {
+    match self {
+      Filter::BlobNone | Filter::BlobLimit(0) => true,
+      Filter::ObjectType(kind) => *kind != Kind::Blob,
+      Filter::Combine(filters) => filters.iter().any(Filter::skips_all_blobs),
+      Filter::BlobLimit(_) | Filter::TreeDepth(_) | Filter::SparseOid(_) => false,
+    }
+  }
+
   /// Whether the filter sends an object of `kind` and `size`, met `depth` below its commit's root tree (trees and blobs;
   /// commits and tags take any depth).
   pub fn admits(&self, kind: Kind, size: u64, depth: u64) -> bool {

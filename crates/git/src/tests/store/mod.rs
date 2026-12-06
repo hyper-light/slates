@@ -2620,3 +2620,177 @@ fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all
   assert_eq!(o_bl_ids, [t1.id, c1.id].into_iter().collect());
   repo_o.release(&mut st_o).unwrap();
 }
+
+/// R4 / Wave-4B Commit 3 (Trap 4). Do: clone a single branch (`--single-branch --filter=blob:none`)
+/// from a multi-branch repository whose trees hold 60 distinct blobs across root and subdirectory
+/// commits, exercising both plain tree reads and tree-diff reads. Expect: whole-repo fast paths stay
+/// inactive, the pack contains the exact commit/tree subset with zero blobs and zero objects from
+/// other branches, and `StoreGraph::take_position_counts().lookups` stays strictly bounded by
+/// subtrees (skipping all 60 blobs before probing the object index).
+#[test]
+fn single_branch_blobless_clone_skips_blob_entries_before_index_lookup() {
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+  let mut pack_objs: Vec<(Kind, Vec<u8>)> = Vec::new();
+  let mut sub1_entries = Vec::new();
+  let mut sub1_names: Vec<Vec<u8>> = Vec::new();
+  for idx in 0..15_u32 {
+    let b = blob(format, format!("sub-blob-{idx:03}\n").as_bytes());
+    pack_objs.push((Kind::Blob, b.content));
+    sub1_names.push(format!("s{idx:03}.txt").into_bytes());
+    sub1_entries.push((Mode::File, idx as usize, b.id));
+  }
+  let sub1_refs: Vec<(Mode, &[u8], ObjectId)> = sub1_entries
+    .iter()
+    .map(|(m, i, id)| (*m, sub1_names[*i].as_slice(), *id))
+    .collect();
+  let sub1 = tree(format, &sub1_refs);
+  pack_objs.push((Kind::Tree, sub1.content.clone()));
+
+  let mut root1_blobs = Vec::new();
+  let mut root1_names: Vec<Vec<u8>> = Vec::new();
+  for idx in 0..40_u32 {
+    let b = blob(format, format!("root-blob-{idx:03}\n").as_bytes());
+    pack_objs.push((Kind::Blob, b.content));
+    root1_names.push(format!("f{idx:03}.txt").into_bytes());
+    root1_blobs.push((Mode::File, idx as usize, b.id));
+  }
+  let mut root1_refs: Vec<(Mode, &[u8], ObjectId)> = root1_blobs
+    .iter()
+    .map(|(m, i, id)| (*m, root1_names[*i].as_slice(), *id))
+    .collect();
+  root1_refs.push((Mode::Directory, b"sub", sub1.id));
+  let root1 = tree(format, &root1_refs);
+  pack_objs.push((Kind::Tree, root1.content.clone()));
+  let c1 = commit(format, root1.id, &[], 1_700_000_000);
+  pack_objs.push((Kind::Commit, c1.content.clone()));
+
+  // Second commit on main modifies one blob in `sub/` and adds 5 blobs in root (exercises diff).
+  let sub_changed = blob(format, b"sub-blob-changed\n");
+  pack_objs.push((Kind::Blob, sub_changed.content));
+  let mut sub2_refs = sub1_refs.clone();
+  sub2_refs[0].2 = sub_changed.id;
+  let sub2 = tree(format, &sub2_refs);
+  pack_objs.push((Kind::Tree, sub2.content.clone()));
+  let mut extra_names: Vec<Vec<u8>> = Vec::new();
+  let mut extra_ids = Vec::new();
+  for idx in 0..5_u32 {
+    let b = blob(format, format!("extra-blob-{idx:03}\n").as_bytes());
+    pack_objs.push((Kind::Blob, b.content));
+    extra_names.push(format!("z{idx:03}.txt").into_bytes());
+    extra_ids.push(b.id);
+  }
+  let mut root2_refs: Vec<(Mode, &[u8], ObjectId)> = root1_blobs
+    .iter()
+    .map(|(m, i, id)| (*m, root1_names[*i].as_slice(), *id))
+    .collect();
+  root2_refs.push((Mode::Directory, b"sub", sub2.id));
+  for (name, id) in extra_names.iter().zip(extra_ids.iter()) {
+    root2_refs.push((Mode::File, name.as_slice(), *id));
+  }
+  let root2 = tree(format, &root2_refs);
+  pack_objs.push((Kind::Tree, root2.content.clone()));
+  let c2 = commit(format, root2.id, &[c1.id], 1_700_000_010);
+  pack_objs.push((Kind::Commit, c2.content.clone()));
+
+  // Second branch `other` so requesting only `main` is a partial `--single-branch` clone.
+  let b_other = blob(format, b"other-branch-only\n");
+  pack_objs.push((Kind::Blob, b_other.content));
+  let t_other = tree(format, &[(Mode::File, b"other.txt", b_other.id)]);
+  pack_objs.push((Kind::Tree, t_other.content.clone()));
+  let c_other = commit(format, t_other.id, &[c1.id], 1_700_000_020);
+  pack_objs.push((Kind::Commit, c_other.content.clone()));
+
+  let pack_slices: Vec<(Kind, &[u8])> = pack_objs.iter().map(|(k, b)| (*k, b.as_slice())).collect();
+  let pack = test_pack_bytes(format, &pack_slices, &[]);
+  let mut st = store_with_budget();
+  let mut repo = Repository::new(format);
+  let (_, mut push) = check_and_load_pack(
+    &mut st,
+    &repo,
+    &pack,
+    vec![
+      crate::receive::Command {
+        old: zero,
+        new: c2.id,
+        name: b"refs/heads/main".to_vec(),
+      },
+      crate::receive::Command {
+        old: zero,
+        new: c_other.id,
+        name: b"refs/heads/other".to_vec(),
+      },
+    ],
+  );
+  repo.seal(&st, &mut push).unwrap();
+  let mv1 = repo.admit(&st, &push, 1, Some(c2.id)).unwrap();
+  let mv2 = repo.admit(&st, &push, 2, Some(c_other.id)).unwrap();
+  repo.commit(&mut st, &mut push, &[mv1, mv2]).unwrap();
+
+  let refs = [
+    crate::store::NamedRef {
+      name: b"refs/heads/main",
+      green: 1,
+    },
+    crate::store::NamedRef {
+      name: b"refs/heads/other",
+      green: 2,
+    },
+  ];
+  let (single_pack, single_counters) = run_v2_clone(
+    &repo,
+    &st,
+    &refs,
+    &v2_fetch_request(&[c2.id], Some("blob:none"), true),
+  );
+  assert_eq!(single_counters.direct_pack_streams, 0);
+  assert_eq!(
+    single_counters.whole_repo_filtered_clones, 0,
+    "partial wants must fall back to Selecting"
+  );
+  let single_objs = unpack_ids_and_kinds(format, &single_pack);
+  assert!(
+    single_objs.iter().all(|(_, kind)| *kind != Kind::Blob),
+    "blobless single-branch pack must contain zero blobs"
+  );
+  let single_ids: BTreeSet<ObjectId> = single_objs.into_iter().map(|(id, _)| id).collect();
+  assert_eq!(
+    single_ids,
+    [c1.id, c2.id, root1.id, sub1.id, root2.id, sub2.id]
+      .into_iter()
+      .collect()
+  );
+
+  // Non-vacuity check on fallback tree-walk index lookups: `blob:none` skips all 60 blobs before
+  // `Index::get`, whereas `blob:limit=1024` resolves them.
+  let run_selecting_lookups = |filter: crate::negotiation::Filter| -> u64 {
+    let graph = crate::store::StoreGraph::new(&repo, &st, &refs);
+    let wants = [c2.id];
+    let request = crate::negotiation::Request {
+      wants: &wants,
+      haves: &[],
+      done: true,
+      wait_for_done: false,
+      shallow: &[],
+      deepen: None,
+      filter: Some(&filter),
+      sparse: None,
+      thin: false,
+      include_tag: false,
+    };
+    let mut admission = Admission::new(u64::MAX);
+    let _ = crate::negotiation::negotiate(&graph, &request, &mut admission).unwrap();
+    graph.take_position_counts().lookups
+  };
+  let blob_none_lookups = run_selecting_lookups(crate::negotiation::Filter::BlobNone);
+  let blob_limit_lookups = run_selecting_lookups(crate::negotiation::Filter::BlobLimit(1024));
+  assert!(
+    blob_none_lookups <= 8,
+    "blob:none must skip blob entries before Index::get; got {blob_none_lookups} lookups"
+  );
+  assert!(
+    blob_limit_lookups >= 55,
+    "non-vacuity: blob:limit must still resolve blob entries; got {blob_limit_lookups} lookups"
+  );
+  repo.release(&mut st).unwrap();
+}

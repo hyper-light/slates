@@ -1048,6 +1048,7 @@ impl Repository {
         store,
         (tree_id, tree_row, tree_content),
         (&base_row, base_content),
+        false,
       )?;
       let mut resolved = Vec::with_capacity(pairs.len());
       for (child_oid, counterpart_oid) in pairs {
@@ -1066,7 +1067,7 @@ impl Repository {
       row: tree_row.clone(),
       content: tree_content,
     };
-    let ids = self.tree_references(store, tree_id, &place)?;
+    let ids = self.tree_references(store, tree_id, &place, false)?;
     let mut resolved = Vec::with_capacity(ids.len());
     for child_oid in ids {
       let child_pos = self

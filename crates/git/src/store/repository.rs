@@ -1559,7 +1559,7 @@ impl Repository {
           Ok(named)
         }
       },
-      Kind::Tree => self.tree_references(store, id, place),
+      Kind::Tree => self.tree_references(store, id, place, false),
       Kind::Tag => self
         .tag_reference(store, id, place)
         .map(|target| vec![target]),
@@ -1721,12 +1721,15 @@ impl Repository {
     })
   }
 
-  /// A tree's entries' objects, a submodule's commit left out.
+  /// A tree's entries' objects, a submodule's commit left out; when `trees_only` is true, validates
+  /// every entry while emitting only subdirectory trees so blob-excluding filters skip blobs before
+  /// index lookups.
   fn tree_references(
     &self,
     store: &ContentStore,
     id: &ObjectId,
     place: &Place,
+    trees_only: bool,
   ) -> Result<Vec<ObjectId>, StoreRefused> {
     /// Format: shortest valid git tree entry overhead before the raw object id (`"0 a\0"`).
     const MIN_TREE_ENTRY_OVERHEAD: usize = 4;
@@ -1743,7 +1746,12 @@ impl Repository {
         admission
           .charge_items::<crate::objects::tree::Entry<'_>>(1)
           .map_err(|_| malformed)?;
-        if entry.kind() != Kind::Commit {
+        let include = if trees_only {
+          entry.is_dir()
+        } else {
+          entry.kind() != Kind::Commit
+        };
+        if include {
           let object = entry.object_id(self.format).ok_or(malformed)?;
           refs.push(object);
         }
@@ -1755,16 +1763,18 @@ impl Repository {
   /// Exact structural diff of indexed tree `row`/`content` against already-visited indexed tree
   /// `base_row`/`base_content`: validates every entry of `tree`, skips entries with identical
   /// `(name, kind, id)` in `base` (avoiding index lookups for unchanged subtrees and blobs), and
-  /// pairs changed subdirectories with their counterpart in `base`. Because `base` was already
-  /// validated when first opened, any entry-aligned prefix or suffix of `tree` that is byte-for-byte
-  /// identical to `base` is skipped directly in word-sized chunks without re-parsing octal modes or
-  /// comparing names. If `base` cannot be read without pausing on a let-go window, falls back cleanly
-  /// to reading `tree` alone.
+  /// pairs changed subdirectories with their counterpart in `base`. When `trees_only` is true,
+  /// non-directory entries are validated and skipped before returning so blob-excluding filters avoid
+  /// index lookups for blobs. Because `base` was already validated when first opened, any
+  /// entry-aligned prefix or suffix of `tree` that is byte-for-byte identical to `base` is skipped
+  /// directly in word-sized chunks without re-parsing octal modes or comparing names. If `base`
+  /// cannot be read without pausing on a let-go window, falls back cleanly to reading `tree` alone.
   fn tree_diff_references(
     &self,
     store: &ContentStore,
     (id, row, content): (&ObjectId, &ObjectRow, ContentId),
     (base_row, base_content): (&ObjectRow, ContentId),
+    trees_only: bool,
   ) -> Result<Vec<(ObjectId, Option<ObjectId>)>, StoreRefused> {
     let stored = self.stored_of(row, content);
     let base_stored = self.stored_of(base_row, base_content);
@@ -1773,7 +1783,13 @@ impl Repository {
     let format = self.format;
     let room = store.room();
     let diff = |tree_bytes: &[u8], base_bytes: &[u8]| {
-      diff_tree_bytes(tree_bytes, base_bytes, format, room, malformed)
+      diff_tree_bytes(
+        tree_bytes,
+        base_bytes,
+        (format, trees_only),
+        room,
+        malformed,
+      )
     };
     match (stored, base_stored) {
       (StoredAt::InPack(place), StoredAt::InPack(base_place)) => {
@@ -1817,7 +1833,7 @@ impl Repository {
           content,
         };
         self
-          .tree_references(store, id, &place)
+          .tree_references(store, id, &place, trees_only)
           .map(|ids| ids.into_iter().map(|oid| (oid, None)).collect())
       }
       (stored, base_stored) => {
@@ -1829,7 +1845,7 @@ impl Repository {
             content,
           };
           return self
-            .tree_references(store, id, &place)
+            .tree_references(store, id, &place, trees_only)
             .map(|ids| ids.into_iter().map(|oid| (oid, None)).collect());
         };
         self
@@ -4208,7 +4224,7 @@ fn advance_base_to<'a>(
 fn diff_tree_bytes(
   tree_bytes: &[u8],
   base_bytes: &[u8],
-  format: ObjectFormat,
+  (format, trees_only): (ObjectFormat, bool),
   room: u64,
   malformed: StoreRefused,
 ) -> Result<Vec<(ObjectId, Option<ObjectId>)>, StoreRefused> {
@@ -4257,7 +4273,7 @@ fn diff_tree_bytes(
     admission
       .charge_items::<crate::objects::tree::Entry<'_>>(1)
       .map_err(|_| malformed)?;
-    if entry.kind() == Kind::Commit {
+    if entry.kind() == Kind::Commit || (trees_only && !entry.is_dir()) {
       continue;
     }
     advance_base_to(base_bytes, &mut base_pos, &mut base_next, &entry, format);

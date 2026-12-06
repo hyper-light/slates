@@ -390,15 +390,16 @@ impl<'r> StoreGraph<'r> {
   /// The objects the object at `position` names, read from its bytes: a tree's entries or a tag's object.
   fn named(&self, position: u64) -> Vec<u64> {
     self
-      .ids_named(position)
+      .ids_named(position, false)
       .iter()
       .filter_map(|id| self.position_of(id))
       .collect()
   }
 
-  /// The ids the object at `position` names, read from its bytes: a tree's entries or a tag's object (the tree's
-  /// bytes counted, [`PositionCounts::tree_bytes_most`]); none, a fault kept, where it cannot be read.
-  fn ids_named(&self, position: u64) -> Vec<ObjectId> {
+  /// The ids the object at `position` names, read from its bytes: a tree's entries (only subtrees
+  /// when `trees_only` is true) or a tag's object (the tree's bytes counted,
+  /// [`PositionCounts::tree_bytes_most`]); none, a fault kept, where it cannot be read.
+  fn ids_named(&self, position: u64, trees_only: bool) -> Vec<ObjectId> {
     let Some((id, row, content)) = self.indexed_at(position) else {
       return Vec::new();
     };
@@ -407,7 +408,9 @@ impl<'r> StoreGraph<'r> {
     let place = Place::Indexed { row, content };
     let named = match kind {
       Kind::Tree => {
-        let named = self.repository.tree_references(self.store, &id, &place);
+        let named = self
+          .repository
+          .tree_references(self.store, &id, &place, trees_only);
         self.record_tree_read(row_len);
         named
       }
@@ -427,8 +430,14 @@ impl<'r> StoreGraph<'r> {
   }
 
   /// Unresolved entry ids of `tree` that differ from already-visited tree `against`, paired with matching-name
-  /// changed subtree ids so unchanged entries skip index lookups completely.
-  fn diff_ids_named(&self, tree: u64, against: u64) -> Vec<(ObjectId, Option<ObjectId>)> {
+  /// changed subtree ids so unchanged entries skip index lookups completely. When `trees_only` is
+  /// true, non-directory entries are skipped before returning.
+  fn diff_ids_named(
+    &self,
+    tree: u64,
+    against: u64,
+    trees_only: bool,
+  ) -> Vec<(ObjectId, Option<ObjectId>)> {
     let Some((id, row, content)) = self.indexed_at(tree) else {
       return Vec::new();
     };
@@ -442,7 +451,7 @@ impl<'r> StoreGraph<'r> {
       .filter(|(base_row, _)| base_row.kind == Kind::Tree);
     let Some((base_row, base_content)) = base else {
       return self
-        .ids_named(tree)
+        .ids_named(tree, trees_only)
         .into_iter()
         .map(|oid| (oid, None))
         .collect();
@@ -452,6 +461,7 @@ impl<'r> StoreGraph<'r> {
       self.store,
       (&id, &row, content),
       (&base_row, base_content),
+      trees_only,
     );
     self.record_tree_read(row_len);
     match diff {
@@ -467,7 +477,7 @@ impl<'r> StoreGraph<'r> {
   /// changed subtrees so unchanged entries skip index lookups completely.
   fn diff_named(&self, tree: u64, against: u64) -> Vec<(u64, Option<u64>)> {
     self
-      .diff_ids_named(tree, against)
+      .diff_ids_named(tree, against, false)
       .iter()
       .filter_map(|(oid, counterpart)| {
         let pos = self.position_of(oid)?;
@@ -809,11 +819,19 @@ impl Graph for StoreGraph<'_> {
   }
 
   fn diff_entry_ids(&self, tree: u64, against: u64) -> Vec<(ObjectId, Option<ObjectId>)> {
-    self.diff_ids_named(tree, against)
+    self.diff_ids_named(tree, against, false)
+  }
+
+  fn diff_tree_entry_ids(&self, tree: u64, against: u64) -> Vec<(ObjectId, Option<ObjectId>)> {
+    self.diff_ids_named(tree, against, true)
   }
 
   fn entry_ids(&self, tree: u64) -> Vec<ObjectId> {
-    self.ids_named(tree)
+    self.ids_named(tree, false)
+  }
+
+  fn tree_entry_ids(&self, tree: u64) -> Vec<ObjectId> {
+    self.ids_named(tree, true)
   }
 
   fn entry_node(&self, id: &ObjectId) -> Option<u64> {

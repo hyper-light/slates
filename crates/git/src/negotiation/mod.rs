@@ -80,6 +80,12 @@ pub trait Graph {
   fn entry_ids(&self, tree: Self::Node) -> Vec<ObjectId> {
     self.entries(tree).map(|entry| self.id(entry)).collect()
   }
+  /// Unresolved subtree-only entry ids of `tree` (validating every entry while skipping
+  /// non-directory blob and gitlink entries before index lookups when the active filter rejects all
+  /// blobs). By default, [`Graph::entry_ids`].
+  fn tree_entry_ids(&self, tree: Self::Node) -> Vec<ObjectId> {
+    self.entry_ids(tree)
+  }
   /// Before `tree`'s ids are read ([`Graph::entry_ids`]): room a store's reads may keep for the walk's next trees,
   /// charged to `admission` (main 01a20182's ruling of 2026-11-25: a fetch's tree reads rebuilt every chain from its
   /// base). By default, nothing.
@@ -126,6 +132,16 @@ pub trait Graph {
       .into_iter()
       .map(|(entry, base)| (self.id(entry), base.map(|base| self.id(base))))
       .collect()
+  }
+  /// Unresolved changed subtree-only entry ids of `tree` against an already-visited `against` tree,
+  /// skipping non-directory blob and gitlink entries before index lookups when the active filter
+  /// rejects all blobs. By default, [`Graph::diff_entry_ids`].
+  fn diff_tree_entry_ids(
+    &self,
+    tree: Self::Node,
+    against: Self::Node,
+  ) -> Vec<(ObjectId, Option<ObjectId>)> {
+    self.diff_entry_ids(tree, against)
   }
   /// The same entries, in the tree's order, each with its name: what a sparse filter asks its patterns of (A-640
   /// part 4).

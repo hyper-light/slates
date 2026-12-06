@@ -1162,9 +1162,12 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
       _ => None,
     };
     graph.opening_tree(tree, admission);
-    let entries = match can_diff {
-      Some(base) => TakingEntries::Diff(graph.diff_entry_ids(tree, base)),
-      None => TakingEntries::Plain(graph.entry_ids(tree)),
+    let trees_only = view.filter.is_some_and(Filter::skips_all_blobs);
+    let entries = match (can_diff, trees_only) {
+      (Some(base), true) => TakingEntries::Diff(graph.diff_tree_entry_ids(tree, base)),
+      (Some(base), false) => TakingEntries::Diff(graph.diff_entry_ids(tree, base)),
+      (None, true) => TakingEntries::Plain(graph.tree_entry_ids(tree)),
+      (None, false) => TakingEntries::Plain(graph.entry_ids(tree)),
     };
     if graph.is_waiting() {
       self.open.push((tree, depth, against));
