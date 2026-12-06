@@ -1081,13 +1081,14 @@ fn read_section_verifies_inline_bytes_at_boundary() {
 
 /// S4 (A-904): Do: drive `StoreOwner` / `StoreHandle` / `SlicedLanding` with
 /// `SlicedLanding::commit_buffered`, `StoreHandle::land_buffered`, `StoreHandle::sync` (including
-/// a `sync()` submitted concurrently while a sliced landing is open), and
-/// `StoreHandle::buffered_landings_synced`, plus an unsynced trailing buffered landing across
-/// `StoreOwner::stop` followed by simulated power-loss truncation of the unsynced tail.
+/// a `sync()` submitted concurrently while a sliced landing is open), `StoreHandle::forget` on a
+/// buffered landing, and `StoreHandle::buffered_landings_synced`, plus a trailing buffered landing
+/// across clean `StoreOwner::stop`.
 /// Expect: buffered landings stay invisible before `sync()`, become durable and readable after one
 /// `sync()` with `buffered_landings_synced == 3`, the concurrent `sync()` waits cleanly until the
-/// open sliced landing commits, and `StoreOwner::stop()` checkpoints strictly at `durable_end` so
-/// losing the unsynced trailing record reopens cleanly with zero phantom rows.
+/// open sliced landing commits, `forget` of a buffered landing syncs+forgets without resurrection,
+/// and clean `StoreOwner::stop()` syncs and checkpoints the trailing buffered landing so reopening
+/// recovers `[1, 2, 3, 4]` intact.
 #[test]
 fn s4_owner_buffered_sliced_and_whole_landings_sync_barrier_and_stop_fence() {
   let dir = scratch("s4-owner-buffered");
@@ -1184,25 +1185,39 @@ fn s4_owner_buffered_sliced_and_whole_landings_sync_barrier_and_stop_fence() {
           Some(&vec![0xC3u8; 2_048][..])
         );
 
-        // 4. Unsynced trailing buffered landing right before StoreOwner::stop().
-        let _r4 = handle
+        // 4. Forget of a buffered landing syncs+forgets cleanly without resurrection (B2).
+        let _r_forgot = handle
+          .land_buffered(header(99), vec![(SectionKind::Payload, vec![0xEEu8; 512])])
+          .await
+          .unwrap();
+        assert!(handle.forget(11, 99).await.unwrap() > 0);
+        let _ = handle.sync().await.unwrap();
+        let seqs_after_forget: Vec<u64> = handle
+          .changesets(11, 0, 10)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|row| row.sequence)
+          .collect();
+        assert_eq!(seqs_after_forget, vec![1, 2, 3]);
+
+        // 5. Trailing buffered landing right before clean StoreOwner::stop() is synced+checkpointed (S2).
+        let r4 = handle
           .land_buffered(header(4), vec![(SectionKind::Payload, p_unsynced)])
           .await
           .unwrap();
-        (durable_end, synced_count)
+        (r4.end(), synced_count)
       }
     })
     .unwrap();
   assert_eq!(synced_count, 3);
   owner.stop().unwrap();
 
-  // Simulate power loss dropping unsynced seq=4 bytes past durable_end.
+  // Clean stop synced and checkpointed seq=4: reopen must recover [1, 2, 3, 4] and p4 intact!
   let log_path = dir.join("changesets");
   let bytes = std::fs::read(&log_path).unwrap();
-  assert!(u64::try_from(bytes.len()).unwrap() > durable_end);
-  std::fs::write(&log_path, &bytes[..usize::try_from(durable_end).unwrap()]).unwrap();
+  assert_eq!(u64::try_from(bytes.len()).unwrap(), durable_end);
 
-  // Reopen fresh StoreOwner and verify strictly [1, 2, 3], zero phantom seq=4!
   let reopened = start(&dir);
   let handle = reopened.handle();
   let (seqs, p4_found) = runtime
@@ -1213,8 +1228,8 @@ fn s4_owner_buffered_sliced_and_whole_landings_sync_barrier_and_stop_fence() {
       (seqs, p4)
     })
     .unwrap();
-  assert_eq!(seqs, vec![1, 2, 3]);
-  assert_eq!(p4_found, None);
+  assert_eq!(seqs, vec![1, 2, 3, 4]);
+  assert_eq!(p4_found.as_deref(), Some(p_unsynced.as_slice()));
   reopened.stop().unwrap();
   let _ = std::fs::remove_dir_all(&dir);
 }

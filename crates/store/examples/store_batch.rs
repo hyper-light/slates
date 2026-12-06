@@ -18,9 +18,10 @@ use slates_store::log::{FORMAT, Header, Located, SectionKind, Tool};
 use slates_store::staging::{Identity, Staging};
 use slates_store::store::{Contents, PIECE_BYTES, Sizing, Store};
 
-/// Shape: engine memtable and cache loan for batch indexing (32 MiB holds multi-thousand-segment
-/// `C`/`P`/`B` rows without premature memtable thrashing).
-const ENGINE_MEMORY: usize = 32 << 20;
+/// Derived: engine memtable and pending-buffered memory loan (`512 * PIECE_BYTES` = 32 MiB), sized
+/// so batch runs stay bounded while holding multi-thousand-segment `C`/`P`/`B` rows without
+/// premature memtable thrashing.
+const ENGINE_MEMORY: usize = 512 * PIECE_BYTES;
 /// Shape: engine disk allowance for the benchmark store (1 GiB).
 const ENGINE_DISK: u64 = 1 << 30;
 /// Shape: engine extent size matching existing `slates-store` benchmarks and tests (128 KiB).
@@ -108,6 +109,45 @@ fn parse_mode(raw: &str) -> Result<Mode, String> {
   }
 }
 
+/// Validates parsed CLI bounds against [`ENGINE_MEMORY`] and [`ENGINE_DISK`] so hostile or
+/// oversized arguments fail cleanly before any buffer reservation.
+fn validate_args(
+  dir: PathBuf,
+  segments: usize,
+  seg_bytes: usize,
+  mode: Mode,
+) -> Result<Args, String> {
+  if seg_bytes > ENGINE_MEMORY {
+    return Err(format!(
+      "--bytes {seg_bytes} exceeds engine memory budget {ENGINE_MEMORY}"
+    ));
+  }
+  let record_vec_bytes = segments
+    .checked_mul(size_of::<(Located, Identity)>())
+    .ok_or_else(|| format!("--segments {segments} overflows record table size"))?;
+  if record_vec_bytes > ENGINE_MEMORY {
+    return Err(format!(
+      "--segments {segments} record index ({record_vec_bytes} B) exceeds engine memory budget {ENGINE_MEMORY}"
+    ));
+  }
+  let seg_u64 = u64::try_from(segments).map_err(|_| "--segments past u64".to_owned())?;
+  let bytes_u64 = u64::try_from(seg_bytes).map_err(|_| "--bytes past u64".to_owned())?;
+  let total_bytes = seg_u64
+    .checked_mul(bytes_u64)
+    .ok_or_else(|| "total payload size (--segments * --bytes) overflows u64".to_owned())?;
+  if total_bytes > ENGINE_DISK {
+    return Err(format!(
+      "total payload size {total_bytes} B exceeds engine disk allowance {ENGINE_DISK} B"
+    ));
+  }
+  Ok(Args {
+    dir,
+    segments,
+    seg_bytes,
+    mode,
+  })
+}
+
 /// Parses and validates CLI arguments into [`Args`].
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
   let mut dir: Option<PathBuf> = None;
@@ -130,12 +170,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
       other => return Err(format!("unknown argument: {other}")),
     }
   }
-  Ok(Args {
-    dir: dir.ok_or_else(|| "missing required --dir <PATH>".to_owned())?,
-    segments: segments.ok_or_else(|| "missing required --segments <N>".to_owned())?,
-    seg_bytes: seg_bytes.ok_or_else(|| "missing required --bytes <SIZE>".to_owned())?,
+  validate_args(
+    dir.ok_or_else(|| "missing required --dir <PATH>".to_owned())?,
+    segments.ok_or_else(|| "missing required --segments <N>".to_owned())?,
+    seg_bytes.ok_or_else(|| "missing required --bytes <SIZE>".to_owned())?,
     mode,
-  })
+  )
 }
 
 /// Advances one deterministic splitmix64 word.
@@ -185,8 +225,15 @@ fn run_batch(dir: &Path, args: &Args) -> Result<BatchRun, String> {
   let mut store = open_bench_store(dir)?;
   let grant_id = store.grant().id;
   let staging = Staging::new(0);
-  let mut payload = vec![0u8; args.seg_bytes];
-  let mut records = Vec::with_capacity(args.segments);
+  let mut payload = Vec::new();
+  payload
+    .try_reserve_exact(args.seg_bytes)
+    .map_err(|_| format!("cannot reserve payload buffer of {} bytes", args.seg_bytes))?;
+  payload.resize(args.seg_bytes, 0);
+  let mut records = Vec::new();
+  records
+    .try_reserve_exact(args.segments)
+    .map_err(|_| format!("cannot reserve record table for {} segments", args.segments))?;
 
   for idx in 0..args.segments {
     let sequence =
@@ -234,7 +281,32 @@ fn run_batch(dir: &Path, args: &Args) -> Result<BatchRun, String> {
   })
 }
 
-/// Verifies first-piece payload readback on `store` for the segment at index `idx`.
+/// Verifies one [`PIECE_BYTES`] window at `offset` against `expected` on `store`.
+fn verify_piece_at(
+  store: &mut Store,
+  staging: &Staging,
+  (sequence, expected_id): (u64, &Identity),
+  expected: &[u8],
+  offset: usize,
+) -> Result<(), String> {
+  let len_u64 = u64::try_from(expected.len()).map_err(|_| "seg_bytes past u64".to_owned())?;
+  let offset_u64 = u64::try_from(offset).map_err(|_| "piece offset past u64".to_owned())?;
+  let piece = store
+    .piece(staging, expected_id, len_u64, offset_u64)
+    .map_err(|error| format!("readback piece {sequence}@{offset}: {error}"))?
+    .ok_or_else(|| format!("missing payload piece {sequence}@{offset}"))?;
+  let end = offset.saturating_add(PIECE_BYTES).min(expected.len());
+  let expected_slice = expected
+    .get(offset..end)
+    .ok_or_else(|| "sample piece out of bounds".to_owned())?;
+  if piece.as_ref() != expected_slice {
+    return Err(format!("payload mismatch on segment {sequence}@{offset}"));
+  }
+  Ok(())
+}
+
+/// Verifies first-piece (and, for multi-piece segments `> PIECE_BYTES`, final-block) payload
+/// readback on `store` for the segment at index `idx`.
 fn verify_sample_payload(
   store: &mut Store,
   staging: &Staging,
@@ -245,22 +317,32 @@ fn verify_sample_payload(
   let Some((located, expected_id)) = run.records.get(idx) else {
     return Err(format!("missing recorded segment at index {idx}"));
   };
-  let mut expected = vec![0u8; seg_bytes];
+  let mut expected = Vec::new();
+  expected
+    .try_reserve_exact(seg_bytes)
+    .map_err(|_| format!("cannot reserve verify buffer of {seg_bytes} bytes"))?;
+  expected.resize(seg_bytes, 0);
   fill_segment_payload(located.header.sequence, &mut expected);
-  let len_u64 = u64::try_from(seg_bytes).map_err(|_| "seg_bytes past u64".to_owned())?;
-  let piece = store
-    .piece(staging, expected_id, len_u64, 0)
-    .map_err(|error| format!("readback piece {}: {error}", located.header.sequence))?
-    .ok_or_else(|| format!("missing payload piece {}", located.header.sequence))?;
-  let check_len = seg_bytes.min(PIECE_BYTES);
-  let expected_head = expected
-    .get(..check_len)
-    .ok_or_else(|| "sample prefix out of bounds".to_owned())?;
-  if piece.as_ref() != expected_head {
-    return Err(format!(
-      "payload mismatch on segment {}",
-      located.header.sequence
-    ));
+  verify_piece_at(
+    store,
+    staging,
+    (located.header.sequence, expected_id),
+    &expected,
+    0,
+  )?;
+  if seg_bytes > PIECE_BYTES {
+    let tail_offset = seg_bytes
+      .saturating_sub(1)
+      .checked_div(PIECE_BYTES)
+      .unwrap_or(0)
+      .saturating_mul(PIECE_BYTES);
+    verify_piece_at(
+      store,
+      staging,
+      (located.header.sequence, expected_id),
+      &expected,
+      tail_offset,
+    )?;
   }
   Ok(())
 }

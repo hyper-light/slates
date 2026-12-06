@@ -5439,16 +5439,20 @@ mod sim_tests {
       stream_misaligned_multipiece(&mut log, &mut open_payloads, seal, &payload_bytes);
 
     let reads_before_commit = log.file().reads();
-    let (mut value, mut skipped) = (Vec::new(), 0u64);
+    let (mut value, mut skipped, mut synced) = (Vec::new(), 0u64, 0u64);
     let mut pending = super::super::PendingBuffered::default();
-    let (located, _) = super::super::commit_open_landing_in(
+    let located = super::super::commit_open_landing_in(
       &mut log,
       &mut live_rows,
       (&mut open_payloads, &mut pending),
       crate::log::SyncPolicy::Sync,
-      (MIN_PAGE, usize::MAX),
+      (MIN_PAGE, usize::MAX, usize::MAX),
       &mut value,
-      (&mut skipped, &mut super::super::StoreIndexState::default()),
+      (
+        &mut skipped,
+        &mut super::super::StoreIndexState::default(),
+        &mut synced,
+      ),
     )
     .unwrap();
     assert_eq!(
@@ -14758,6 +14762,7 @@ struct S4SimStore {
   buffered_landings_synced: u64,
   page_size: usize,
   memory_budget: usize,
+  pending_memory_budget: usize,
 }
 
 impl S4SimStore {
@@ -14804,6 +14809,7 @@ impl S4SimStore {
       buffered_landings_synced: 0,
       page_size,
       memory_budget: 1 << 24,
+      pending_memory_budget: 1 << 20,
     }
   }
 
@@ -14855,17 +14861,26 @@ impl S4SimStore {
       self.log.open_piece(bytes).unwrap();
       open_payloads.push_bytes(bytes);
     }
-    let (located, flushed) = super::commit_open_landing_in(
+    let synced_before = self.buffered_landings_synced;
+    let located = super::commit_open_landing_in(
       &mut self.log,
       &mut self.rows,
       (&mut open_payloads, &mut self.pending),
       crate::log::SyncPolicy::Buffered,
-      (self.page_size, self.memory_budget),
+      (
+        self.page_size,
+        self.memory_budget,
+        self.pending_memory_budget,
+      ),
       &mut self.value,
-      (&mut self.corrupt_rows_skipped, &mut self.index_state),
+      (
+        &mut self.corrupt_rows_skipped,
+        &mut self.index_state,
+        &mut self.buffered_landings_synced,
+      ),
     )
     .unwrap();
-    assert_eq!(flushed, 0);
+    assert_eq!(self.buffered_landings_synced, synced_before);
     (located, text_id)
   }
 
@@ -14888,29 +14903,6 @@ impl S4SimStore {
     let fence = self.pending.checkpoint_fence(&self.log);
     super::checkpoint_at_fence(&mut self.rows, fence, &mut self.index_state).unwrap();
     self.index_state.settle(Ok(())).unwrap();
-  }
-
-  fn forget(&mut self, repository: u128, sequence: u64) -> u64 {
-    let mut buffer = Vec::new();
-    self.index_state.settle(Ok(())).unwrap();
-    let mut staged = super::StagedRows::new(
-      &mut self.rows,
-      super::committed_log_bounds(self.log.end()).unwrap(),
-      self.memory_budget,
-    );
-    let ran = super::forget_changeset(
-      &mut staged,
-      &self.log,
-      (repository, sequence),
-      self.page_size,
-      (&mut self.value, &mut buffer, &mut self.index_state),
-    )
-    .and_then(|changed| Ok(staged.commit_to_base().map(|()| changed)?));
-    let changed = self.index_state.settle(ran).unwrap();
-    if changed > 0 {
-      self.checkpoint();
-    }
-    changed
   }
 
   fn record_second_grant(&mut self, other_grant_dir: &Path) {
@@ -15051,7 +15043,7 @@ fn s4_verify_reopen_agreement(
 /// Pre-barrier checkpoint interleaving operations exercised by the S4 checkpoint-fence oracle.
 #[derive(Clone, Copy, Debug)]
 enum S4Interleaving {
-  Forget,
+  Scrub,
   RecordGrant,
   ExplicitCheckpoint,
   Shutdown,
@@ -15064,7 +15056,10 @@ fn s4_apply_interleaving(
   other_grant_dir: &Path,
 ) {
   match interleaving {
-    S4Interleaving::Forget => assert!(sim_store.forget(7, 1) > 0),
+    S4Interleaving::Scrub => {
+      sim_store.scrub();
+      sim_store.checkpoint();
+    }
     S4Interleaving::RecordGrant => sim_store.record_second_grant(other_grant_dir),
     S4Interleaving::ExplicitCheckpoint => sim_store.checkpoint(),
     S4Interleaving::Shutdown => {
@@ -15075,13 +15070,12 @@ fn s4_apply_interleaving(
   }
 }
 
-/// Computes `(expected_log_seqs, expected_store_seqs)` after `crash` under `forgot_1`.
+/// Computes `(expected_log_seqs, expected_store_seqs)` after `crash`.
 fn s4_expected_post_crash_seqs(
   seed: u64,
   seal: [u8; SEAL_BYTES],
   log_bytes: &[u8],
   crash: hyper_block::sim::Crash,
-  forgot_1: bool,
 ) -> (Vec<u64>, Vec<u64>) {
   let log_seqs = match crash {
     hyper_block::sim::Crash::LoseAll => vec![1],
@@ -15104,12 +15098,7 @@ fn s4_expected_post_crash_seqs(
       found
     }
   };
-  let store_seqs = log_seqs
-    .iter()
-    .copied()
-    .filter(|&seq| !(forgot_1 && seq == 1))
-    .collect();
-  (log_seqs, store_seqs)
+  (log_seqs.clone(), log_seqs)
 }
 
 /// Runs one `(interleaving, crash)` scenario of the S4 pre-barrier checkpoint-fence oracle.
@@ -15150,8 +15139,7 @@ fn s4_run_fence_case(seed: u64, interleaving: S4Interleaving, crash: hyper_block
   let log_bytes = s4_read_sim_bytes(&log_sim);
 
   let reopen_dir = ScratchDir::new("s4-fence-reopen");
-  let forgot_1 = matches!(interleaving, S4Interleaving::Forget);
-  let (log_seqs, store_seqs) = s4_expected_post_crash_seqs(seed, seal, &log_bytes, crash, forgot_1);
+  let (log_seqs, store_seqs) = s4_expected_post_crash_seqs(seed, seal, &log_bytes, crash);
   s4_verify_reopen_agreement(
     reopen_dir.path(),
     seal,
@@ -15164,15 +15152,15 @@ fn s4_run_fence_case(seed: u64, interleaving: S4Interleaving, crash: hyper_block
 
 /// S4 Power-Loss + Pre-Barrier Checkpoint-Fence Oracle Case 4 (A-904):
 /// Do: `land_buffered(seq=1)`, `sync()`, `land_buffered(seq=2)`, then EVERY ONE of
-/// `{Forget, RecordGrant, ExplicitCheckpoint, Shutdown}` BEFORE `sync()`, then power loss
+/// `{Scrub, RecordGrant, ExplicitCheckpoint, Shutdown}` BEFORE `sync()`, then power loss
 /// (`LoseAll`, `KeepAll`, and `Random` across seeds).
 /// Expect: BOTH unmodified `FORMAT=3` `ChangesetLog::recover_sealed` AND fresh `Store::open`
-/// agree strictly on `[1]` (or `[]` post-forget) when `seq=2` is lost, replay `[1, 2]` (or `[2]`)
-/// when `seq=2` survived, and NEVER return phantom `[2]` or fail with `BadRow`/anchor mismatch.
+/// agree strictly on `[1]` when `seq=2` is lost, replay `[1, 2]` when `seq=2` survived, and
+/// NEVER return phantom `[2]` or fail with `BadRow`/anchor mismatch.
 #[test]
 fn s4_sim_pre_barrier_checkpoint_fence_oracle_all_four_interleavings() {
   let interleavings = [
-    S4Interleaving::Forget,
+    S4Interleaving::Scrub,
     S4Interleaving::RecordGrant,
     S4Interleaving::ExplicitCheckpoint,
     S4Interleaving::Shutdown,
@@ -15504,4 +15492,394 @@ fn s4_real_store_buffered_batch_matches_cold_replay_and_enforces_record_grant_fe
     s4_non_grant_rows(&s4_dump_all_rows(&mut replayed))
   );
   s4_verify_real_record_grant_fence(&p2, &p3);
+}
+
+/// Returns a standard S4 test `Header` with causal `judged_over = sequence.saturating_sub(1)`.
+fn s4_header(grant: u64, repository: u128, sequence: u64, sections: u16) -> Header {
+  Header {
+    tool: Tool::Mercurial,
+    repository,
+    sequence,
+    judged_over: sequence.saturating_sub(1),
+    grant,
+    work: 500 + sequence,
+    time_ns: sequence,
+    sections,
+  }
+}
+
+/// Encodes `count` synthetic `TextEntry` records referencing `payload` for memory-budget and
+/// tight-store fold tests.
+fn s4_many_texts(sequence: u64, payload: &[u8], count: usize, path_pad: &str) -> Vec<u8> {
+  let payload_id = *blake3::hash(payload).as_bytes();
+  let mut entries = Vec::with_capacity(count);
+  for idx in 0..count {
+    let mut tag = [0u8; 16];
+    tag[..8].copy_from_slice(&sequence.to_le_bytes());
+    tag[8..].copy_from_slice(&to_u64(idx).to_le_bytes());
+    let text_id = *blake3::hash(&tag).as_bytes();
+    entries.push(TextEntry {
+      path: format!("repo/deep/path/{path_pad}-{sequence:06}-{idx:04}.rs").into_bytes(),
+      tool_id: format!("tool-{sequence:08}-{idx:04}").into_bytes(),
+      text: text_id,
+      len: 16,
+      base: None,
+      place: Place {
+        payload: payload_id,
+        offset: 0,
+        len: 16,
+      },
+      form: texts::Form::Raw,
+    });
+  }
+  texts::encode(&entries)
+}
+
+/// Verifies `Store::open` enforces strict causal prefix recovery when unsynced buffered record 3
+/// is zeroed while record 4 (`judged_over = 3`) and independent sibling repo 2 survive.
+#[test]
+fn s4_power_loss_reordered_buffered_records_preserve_causal_prefix() {
+  let dir = ScratchDir::new("s4-r2-b1-prefix");
+  let staging = Staging::new(0);
+  let payloads: Vec<Vec<u8>> = (1u8..=5).map(|byte| vec![byte; 6_000]).collect();
+  let (offset3, len3) = {
+    let mut store = open_store(dir.path());
+    let grant = store.grant().id;
+    let _ = store
+      .land(
+        s4_header(grant, 1, 1, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[0]))],
+        &staging,
+      )
+      .unwrap();
+    let _ = store
+      .land(
+        s4_header(grant, 1, 2, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[1]))],
+        &staging,
+      )
+      .unwrap();
+    let r3 = store
+      .land_buffered(
+        s4_header(grant, 1, 3, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[2]))],
+        &staging,
+      )
+      .unwrap();
+    let _ = store
+      .land_buffered(
+        s4_header(grant, 1, 4, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[3]))],
+        &staging,
+      )
+      .unwrap();
+    let _ = store
+      .land_buffered(
+        s4_header(grant, 2, 1, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[4]))],
+        &staging,
+      )
+      .unwrap();
+    (r3.offset, r3.len)
+  };
+  let log_path = dir.path().join(LOG_FILE);
+  let mut raw = std::fs::read(&log_path).unwrap();
+  raw[usize::try_from(offset3).unwrap()..usize::try_from(offset3 + len3).unwrap()].fill(0);
+  s4_write_file_bytes(&log_path, &raw);
+
+  // Reopen 1: repo 1 strictly [1, 2] (no [1, 2, 4] hole!), repo 2 sibling intact, scrub clean.
+  let mut reopened = open_store(dir.path());
+  let seqs1: Vec<u64> = reopened
+    .changesets(1, 0, 16)
+    .unwrap()
+    .into_iter()
+    .map(|row| row.sequence)
+    .collect();
+  let seqs2: Vec<u64> = reopened
+    .changesets(2, 0, 16)
+    .unwrap()
+    .into_iter()
+    .map(|row| row.sequence)
+    .collect();
+  assert_eq!((seqs1, seqs2), (vec![1, 2], vec![1]));
+  assert_eq!(reopened.corrupt_rows_skipped(), 1);
+  assert_eq!(read_piece_whole(&mut reopened, &payloads[3]), None);
+  assert_eq!(
+    read_piece_whole(&mut reopened, &payloads[4]).as_deref(),
+    Some(payloads[4].as_slice())
+  );
+  reopened.scrub().unwrap();
+  drop(reopened);
+
+  // Cold rebuild from LOG_FILE alone must produce identical prefix [1, 2] and [1].
+  let cold_dir = ScratchDir::new("s4-r2-b1-cold");
+  s4_write_file_bytes(&cold_dir.path().join(LOG_FILE), &raw);
+  let mut cold = open_store(cold_dir.path());
+  let cold_seqs: Vec<u64> = cold
+    .changesets(1, 0, 16)
+    .unwrap()
+    .into_iter()
+    .map(|row| row.sequence)
+    .collect();
+  assert_eq!(cold_seqs, vec![1, 2]);
+  assert_eq!(cold.corrupt_rows_skipped(), 1);
+  cold.scrub().unwrap();
+
+  // Partial 512B-sector power-loss tear inside unsynced r3 (leaving r3's header non-zero while an
+  // interior aligned 512B sector of r3 is unpersisted/zeroed and r4 survived) must also keep [1, 2].
+  let partial_dir = ScratchDir::new("s4-r2-b1-partial-sector");
+  let orig = {
+    let mut store = open_store(partial_dir.path());
+    let grant = store.grant().id;
+    let _ = store
+      .land(
+        s4_header(grant, 1, 1, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[0]))],
+        &staging,
+      )
+      .unwrap();
+    let _ = store
+      .land(
+        s4_header(grant, 1, 2, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[1]))],
+        &staging,
+      )
+      .unwrap();
+    let r3 = store
+      .land_buffered(
+        s4_header(grant, 1, 3, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[2]))],
+        &staging,
+      )
+      .unwrap();
+    let _ = store
+      .land_buffered(
+        s4_header(grant, 1, 4, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[3]))],
+        &staging,
+      )
+      .unwrap();
+    r3.offset
+  };
+  let partial_path = partial_dir.path().join(LOG_FILE);
+  let mut torn = std::fs::read(&partial_path).unwrap();
+  let aligned_mid = usize::try_from(((orig / 512) + 2) * 512).unwrap();
+  torn[aligned_mid..aligned_mid + 512].fill(0);
+  s4_write_file_bytes(&partial_path, &torn);
+  let mut torn_open = open_store(partial_dir.path());
+  let torn_seqs: Vec<u64> = torn_open
+    .changesets(1, 0, 16)
+    .unwrap()
+    .into_iter()
+    .map(|row| row.sequence)
+    .collect();
+  assert_eq!(torn_seqs, vec![1, 2]);
+  assert_eq!(torn_open.corrupt_rows_skipped(), 1);
+  torn_open.scrub().unwrap();
+}
+
+/// S4 R2 regression (Claude B2): Do: `land_buffered(1, 1)` then `forget(1, 1)`, followed by
+/// `sync()` and reopen.
+/// Expect: `forget(1, 1)` syncs and removes the buffered changeset (`Ok(3)`), `changesets(1)` is
+/// empty both live and after reopen, and `sync()` never resurrects `(1, 1)`.
+#[test]
+fn s4_forget_of_buffered_landing_syncs_and_never_resurrects() {
+  let dir = ScratchDir::new("s4-r2-b2-forget");
+  let staging = Staging::new(0);
+  {
+    let mut store = open_store(dir.path());
+    let grant = store.grant().id;
+    let sections = [
+      (SectionKind::Record, Contents::Bytes(b"refs")),
+      (SectionKind::Payload, Contents::Bytes(b"payload-one")),
+    ];
+    let r1 = store
+      .land_buffered(s4_header(grant, 1, 1, 0), &sections, &staging)
+      .unwrap();
+    assert_eq!(store.forget(1, 1).unwrap(), 3);
+    assert_eq!(store.buffered_landings_pending(), 0);
+    assert_eq!(store.buffered_landings_synced(), 1);
+    assert_eq!(store.sync().unwrap(), r1.end());
+    assert!(store.changesets(1, 0, 16).unwrap().is_empty());
+    store.scrub().unwrap();
+  }
+  let mut reopened = open_store(dir.path());
+  assert!(reopened.changesets(1, 0, 16).unwrap().is_empty());
+  reopened.scrub().unwrap();
+}
+
+/// S4 R2 regression (Gemini B1): Do: exercise (1A) `land_buffered` -> `begin().commit()` ->
+/// `applied()` -> `checkpoint()` -> reopen, (1B) `begin().commit_buffered()` -> `land_buffered()`
+/// -> `sync()` -> `checkpoint()` -> reopen, and (1C) `applied()` on an unsynced buffered record.
+/// Expect: (1A) reopens cleanly with `[1, 2, 3]` and `scrub() == Ok(())`; (1B) adopts `seq=1` so
+/// reopen sees `[1, 2]` and `p1` readable; (1C) refuses `OutOfOrder`.
+#[test]
+fn s4_begin_commit_and_commit_buffered_stay_unified_with_pending_buffered() {
+  let staging = Staging::new(0);
+  let p0 = vec![0x10u8; 1_024];
+  let p1 = vec![0x21u8; 1_024];
+  let p2 = vec![0x32u8; 1_024];
+
+  // 1A: land_buffered -> begin().commit() -> applied() -> checkpoint() -> reopen.
+  let dir_a = ScratchDir::new("s4-r2-b1a-begin");
+  {
+    let mut store = open_store(dir_a.path());
+    let g = store.grant().id;
+    let _ = store
+      .land(
+        s4_header(g, 1, 1, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&p0))],
+        &staging,
+      )
+      .unwrap();
+    let _ = store
+      .land_buffered(
+        s4_header(g, 1, 2, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&p1))],
+        &staging,
+      )
+      .unwrap();
+    let mut app = store.begin(s4_header(g, 1, 3, 1)).unwrap();
+    app.section(SectionKind::Payload, to_u64(p2.len())).unwrap();
+    app.piece(&p2).unwrap();
+    let r2 = app.commit().unwrap();
+    store.applied(&r2).unwrap();
+    store.checkpoint().unwrap();
+  }
+  let mut reopened_a = open_store(dir_a.path());
+  let seqs_a: Vec<u64> = reopened_a
+    .changesets(1, 0, 10)
+    .unwrap()
+    .into_iter()
+    .map(|row| row.sequence)
+    .collect();
+  assert_eq!(seqs_a, vec![1, 2, 3]);
+  reopened_a.scrub().unwrap();
+
+  // 1B + 1C: begin().commit_buffered() -> applied() refused -> land_buffered() -> sync() -> reopen.
+  let dir_b = ScratchDir::new("s4-r2-b1b-commit-buf");
+  {
+    let mut store = open_store(dir_b.path());
+    let g = store.grant().id;
+    let mut app = store.begin(s4_header(g, 1, 1, 1)).unwrap();
+    app.section(SectionKind::Payload, to_u64(p1.len())).unwrap();
+    app.piece(&p1).unwrap();
+    let r1 = app.commit_buffered().unwrap();
+    assert!(matches!(
+      store.applied(&r1),
+      Err(StoreError::Log(LogError::OutOfOrder(_)))
+    ));
+    let r2 = store
+      .land_buffered(
+        s4_header(g, 1, 2, 0),
+        &[(SectionKind::Payload, Contents::Bytes(&p2))],
+        &staging,
+      )
+      .unwrap();
+    assert_eq!(store.sync().unwrap(), r2.end());
+    store.checkpoint().unwrap();
+  }
+  let mut reopened_b = open_store(dir_b.path());
+  let seqs_b: Vec<u64> = reopened_b
+    .changesets(1, 0, 10)
+    .unwrap()
+    .into_iter()
+    .map(|row| row.sequence)
+    .collect();
+  assert_eq!(seqs_b, vec![1, 2]);
+  assert_eq!(
+    read_piece_whole(&mut reopened_b, &p1).as_deref(),
+    Some(p1.as_slice())
+  );
+  reopened_b.scrub().unwrap();
+}
+
+/// S4 R2 regression (Claude S1 + Gemini B3): Do: (a) open a store with `Sizing::memory = 64 KiB`
+/// and `Sizing::disk = 32 MiB` and push buffered landings carrying 50 `TextEntry`s each; (b) on a
+/// tight-extent store (`64 * 8 KiB` extents, `Sizing::memory = 512 KiB`), buffer a multi-landing
+/// batch on twin stores and compare `sync() + land()` vs direct `land()` over the same state.
+/// Expect: (a) refuses with `LimitExceeded(BUFFERED_LANDINGS)` well under 200 landings; (b) direct
+/// `land()` succeeds identically to `sync() + land()` via per-entry `commit_to_base_with_fold`.
+#[test]
+fn s4_pending_buffered_respects_sizing_memory_and_tight_sync_land_folds() {
+  let staging = Staging::new(0);
+  let payload = vec![0x5Au8; 64];
+
+  // (a) Sizing::memory = 64 KiB strictly bounds PendingBuffered despite 32 MiB disk allowance.
+  let dir_mem = ScratchDir::new("s4-r2-s1-mem-bound");
+  let mut store_mem = try_open_store_with(
+    dir_mem.path(),
+    Sizing {
+      memory: 64 << 10,
+      disk: 32 << 20,
+      extent_bytes: 16 << 10,
+      fanout: 4,
+    },
+  )
+  .unwrap();
+  let g = store_mem.grant().id;
+  let mut refused = None;
+  for seq in 1u64..=200 {
+    let txt = s4_many_texts(seq, &payload, 50, "mem");
+    if let Err(err) = store_mem.land_buffered(
+      s4_header(g, 1, seq, 0),
+      &[
+        (SectionKind::Payload, Contents::Bytes(&payload)),
+        (SectionKind::Texts, Contents::Bytes(&txt)),
+      ],
+      &staging,
+    ) {
+      refused = Some((seq, err));
+      break;
+    }
+  }
+  assert!(
+    matches!(
+      refused,
+      Some((
+        seq,
+        StoreError::Engine(mantle_engine::error::Error::LimitExceeded {
+          what: super::BUFFERED_LANDINGS,
+          limit: 65_536,
+        })
+      )) if seq < 32
+    ),
+    "expected early Sizing::memory refusal, got {refused:?}"
+  );
+
+  // (b) Tight-extent store: direct land() after buffered batch folds just like sync() + land().
+  let tight_sizing = Sizing {
+    memory: 512 << 10,
+    disk: 64 * (8 << 10),
+    extent_bytes: 8 << 10,
+    fanout: 4,
+  };
+  let dir_t1 = ScratchDir::new("s4-r2-b3-twin1");
+  let dir_t2 = ScratchDir::new("s4-r2-b3-twin2");
+  let mut s1 = try_open_store_with(dir_t1.path(), tight_sizing).unwrap();
+  let mut s2 = try_open_store_with(dir_t2.path(), tight_sizing).unwrap();
+  let (g1, g2) = (s1.grant().id, s2.grant().id);
+  let pad = "a".repeat(96);
+  for step in 1u64..=40 {
+    let mut body = vec![0u8; 64];
+    body[..8].copy_from_slice(&step.to_le_bytes());
+    let txt = s4_many_texts(step, &body, 15, &pad);
+    let secs = [
+      (SectionKind::Payload, Contents::Bytes(&body)),
+      (SectionKind::Texts, Contents::Bytes(&txt)),
+    ];
+    s1.land_buffered(s4_header(g1, 100, step, 0), &secs, &staging)
+      .unwrap();
+    s2.land_buffered(s4_header(g2, 100, step, 0), &secs, &staging)
+      .unwrap();
+  }
+  let repo_b = [(SectionKind::Payload, Contents::Bytes(&[0xEEu8; 32]))];
+  s1.sync().unwrap();
+  s1.land(s4_header(g1, 200, 1, 0), &repo_b, &staging)
+    .unwrap();
+  s2.land(s4_header(g2, 200, 1, 0), &repo_b, &staging)
+    .unwrap();
+  assert_eq!(s2.buffered_landings_pending(), 0);
+  assert_eq!(s2.buffered_landings_synced(), 40);
+  s2.scrub().unwrap();
 }

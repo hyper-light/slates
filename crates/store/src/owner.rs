@@ -1134,13 +1134,19 @@ fn serve(
     timer.log_if_longest(&mut longest_ns);
   }
   store.abandon_landing();
+  let synced = store.sync();
+  if let Err(error) = &synced {
+    slates_machine::log_line!(
+      "slates-store: the version-control store at {at} failed to sync buffered landings on stop: {error}"
+    );
+  }
   let checkpointed = store.checkpoint();
   if let Err(error) = &checkpointed {
     slates_machine::log_line!(
       "slates-store: the version-control store at {at} ended without its checkpoint: {error}; a restart replays its log"
     );
   }
-  checkpointed
+  synced.map(|_| ()).and(checkpointed)
 }
 
 /// Commits the store's open landing using `sync` policy.

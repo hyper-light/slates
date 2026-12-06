@@ -169,6 +169,10 @@ const MIN_STORE_EXTENTS: u64 = 5;
 const SEAL_CHECK_SCAN_LIMIT: usize = 2;
 /// What names the pending-buffered landing queue's refusal at its memory bound.
 const BUFFERED_LANDINGS: &str = "buffered store landings";
+/// Format: standard 512-byte storage sector atomicity width used during `Store::open` replay to
+/// distinguish unpersisted power-loss gaps (all-zero leading or aligned sectors) from post-commit
+/// single-bit media faults (A-946 vs S4 / A-904).
+const POWER_LOSS_SECTOR_BYTES: u64 = 512;
 
 /// What the store may hold, from its caller: the memory its shard lends it and the disk its grant allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -599,8 +603,9 @@ impl SectionReader {
 
 /// Row data carried by a queued [`BufferedLanding`]: pre-validated digests and decoded `Texts`
 /// entries on the normal path (zero log read-back on [`Store::sync`]), or [`Self::FromLog`] after
-/// a rare extent-short apply retry where the record is already durable in [`LOG_FILE`].
-#[derive(Clone, Debug)]
+/// a rare extent-short apply retry or adoption of an untracked `Appending::commit_buffered` span
+/// where the record is already written in [`LOG_FILE`].
+#[derive(Debug)]
 enum PendingRowData {
   Prepared(PreparedRecordRows),
   FromLog,
@@ -608,28 +613,34 @@ enum PendingRowData {
 
 /// One buffered landing whose sealed `SLCC` trailer was written to [`LOG_FILE`] without yet
 /// passing `sync_data` (or awaiting `rows` indexing after `sync()`).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct BufferedLanding {
   located: Located,
   data: PendingRowData,
   bytes: usize,
+  /// `true` for landings that entered via the buffered path (counted in
+  /// `buffered_landings_synced`); `false` for a trailing synchronous landing drained alongside a
+  /// buffered batch under one barrier.
+  was_buffered: bool,
 }
 
 impl BufferedLanding {
-  fn prepared(located: Located, prepared: PreparedRecordRows) -> Self {
+  fn prepared(located: Located, prepared: PreparedRecordRows, was_buffered: bool) -> Self {
     let bytes = Self::estimate_bytes(&prepared);
     Self {
       located,
       data: PendingRowData::Prepared(prepared),
       bytes,
+      was_buffered,
     }
   }
 
-  fn from_log(located: Located) -> Self {
+  fn from_log(located: Located, was_buffered: bool) -> Self {
     Self {
       located,
       data: PendingRowData::FromLog,
       bytes: size_of::<Self>(),
+      was_buffered,
     }
   }
 
@@ -660,8 +671,8 @@ impl BufferedLanding {
 
 /// Bounded FIFO queue of buffered landings awaiting [`Store::sync`] (or `rows` application),
 /// paired with the durable checkpoint fence `(end, last_frame)` immediately preceding the queue's
-/// head entry so `Store::checkpoint`, `Store::forget`, `Store::record_grant`, and shutdown never
-/// persist `rows`, `A`, or `applied` past `durable_end` (S4 / A-904).
+/// head entry so `Store::checkpoint`, `Store::record_grant`, `Store::scrub`, and un-synced
+/// checkpoints never persist `rows`, `A`, or `applied` past `durable_end` (S4 / A-904).
 #[derive(Debug, Default)]
 struct PendingBuffered {
   entries: std::collections::VecDeque<BufferedLanding>,
@@ -670,8 +681,19 @@ struct PendingBuffered {
 }
 
 impl PendingBuffered {
+  fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+
   fn len(&self) -> usize {
     self.entries.len()
+  }
+
+  fn tracked_end<F: BlockFile>(&self, log: &ChangesetLog<F>) -> u64 {
+    self
+      .entries
+      .back()
+      .map_or_else(|| log.durable_end(), |entry| entry.located.end())
   }
 
   fn check_room(&self, added: usize, budget: usize) -> Result<(), StoreError> {
@@ -711,14 +733,6 @@ impl PendingBuffered {
   fn restore_front(&mut self, entry: BufferedLanding) {
     self.bytes = self.bytes.saturating_add(entry.bytes);
     self.entries.push_front(entry);
-  }
-
-  fn clear_all(&mut self) -> u64 {
-    let count = u64::try_from(self.entries.len()).unwrap_or(u64::MAX);
-    self.entries.clear();
-    self.bytes = 0;
-    self.fence = None;
-    count
   }
 
   fn checkpoint_fence<F: BlockFile>(&self, log: &ChangesetLog<F>) -> (u64, Option<(u64, u64)>) {
@@ -776,6 +790,10 @@ pub struct Store {
   /// already), so the bound refuses no landing the engine could take; the engine's memtable share
   /// (`Sizing::memory`) refused a test landing of 2000 tool versions that the engine holds.
   memory_budget: usize,
+  /// Derived: maximum RAM bytes the pending-buffered landing queue ([`PendingBuffered`]) may hold
+  /// before refusing with `LimitExceeded`, bounded strictly by the caller's `Sizing::memory` loan
+  /// (never `Sizing::disk`; S4 / A-904).
+  pending_memory_budget: usize,
 }
 
 /// Verified metadata and precomputed per-block keyed digests for one keyed section (`Payload`,
@@ -1077,15 +1095,41 @@ impl Store {
     &self.root
   }
 
+  /// Whether any buffered landings await [`Store::sync`] or `rows` indexing (either queued in
+  /// `pending_buffered` or written directly to [`LOG_FILE`] via [`Appending::commit_buffered`]).
+  fn has_pending_buffered(&self) -> bool {
+    !self.pending_buffered.is_empty() || self.log.buffered_end() > self.log.durable_end()
+  }
+
   /// Begins a landing: the record is appended a section and a piece at a time ([`Appending`]), then committed, then its
-  /// rows applied ([`Store::applied`]).
+  /// rows applied ([`Store::applied`]). Any pending buffered landings are synced and indexed first so
+  /// direct [`Appending`] commits can never split-brain `rows` or [`PendingBuffered`]'s checkpoint fence.
   pub fn begin(&mut self, header: Header) -> Result<Appending<'_, DeviceFile>, StoreError> {
+    if self.has_pending_buffered() {
+      self.sync()?;
+    }
     Ok(self.log.begin(header)?)
   }
 
   /// Opens a landing whose steps come over many requests (the owner's sliced landing): the record's header written
   /// where the log ends, nothing visible until [`Store::commit_landing`]. Refused while one is open.
   pub fn open_landing(&mut self, header: Header) -> Result<(), StoreError> {
+    if !self.log.is_open() && !self.log.is_sync_failed() {
+      let tracked_end = self.pending_buffered.tracked_end(&self.log);
+      let buffered_end = self.log.buffered_end();
+      if buffered_end > tracked_end {
+        let seal = self.log.seal();
+        let fence = self.pending_buffered.checkpoint_fence(&self.log);
+        adopt_untracked_span(
+          self.log.file(),
+          (tracked_end, buffered_end),
+          &seal,
+          &mut self.pending_buffered,
+          fence,
+          Some(self.pending_memory_budget),
+        )?;
+      }
+    }
     self.log.open_record(header)?;
     self.open_payloads = OpenPayloads::default();
     Ok(())
@@ -1128,29 +1172,24 @@ impl Store {
 
   /// Unified implementation of [`Store::commit_landing`] and [`Store::commit_landing_buffered`].
   fn commit_landing_with(&mut self, policy: SyncPolicy) -> Result<Located, StoreError> {
-    let skipped_before = self.corrupt_rows_skipped;
     self.index_state.settle(Ok(()))?;
-    let committed = commit_open_landing_in(
+    commit_open_landing_in(
       &mut self.log,
       &mut self.rows,
       (&mut self.open_payloads, &mut self.pending_buffered),
       policy,
-      (self.page_size, self.memory_budget),
+      (
+        self.page_size,
+        self.memory_budget,
+        self.pending_memory_budget,
+      ),
       &mut self.value,
-      (&mut self.corrupt_rows_skipped, &mut self.index_state),
-    );
-    match committed {
-      Ok((located, flushed_buffered)) => {
-        self.buffered_landings_synced = self
-          .buffered_landings_synced
-          .saturating_add(flushed_buffered);
-        self.index_state.settle(Ok(located))
-      }
-      Err(error) => {
-        self.corrupt_rows_skipped = skipped_before;
-        self.index_state.settle(Err(error))
-      }
-    }
+      (
+        &mut self.corrupt_rows_skipped,
+        &mut self.index_state,
+        &mut self.buffered_landings_synced,
+      ),
+    )
   }
 
   /// Executes one durable flush barrier (`sync_data`) on [`LOG_FILE`], advances
@@ -1186,6 +1225,14 @@ impl Store {
   /// it finished: a damaged row anywhere it reads refuses [`StoreError::BadRow`] with no row and no
   /// in-memory index state changed (A-946 R19).
   pub fn applied(&mut self, located: &Located) -> Result<(), StoreError> {
+    if located.end() > self.log.durable_end() {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "a record is not yet durable",
+      )));
+    }
+    if self.has_pending_buffered() {
+      self.sync()?;
+    }
     let mut buffer = Vec::new();
     let seal = self.log.seal();
     let log_ctx = (self.log.end(), &seal, self.page_size);
@@ -1457,6 +1504,9 @@ impl Store {
   /// # Errors
   /// [`StoreError::BadRow`] for a row or section that does not decode; the log's and the engine's refusals.
   pub fn forget(&mut self, repository: u128, sequence: u64) -> Result<u64, StoreError> {
+    if self.has_pending_buffered() {
+      self.sync()?;
+    }
     let mut buffer = Vec::new();
     self.index_state.settle(Ok(()))?;
     let mut staged = StagedRows::new(
@@ -2823,6 +2873,7 @@ struct ReplayedStore {
   corrupt_rows_skipped: u64,
   index_state: StoreIndexState,
   memory_budget: usize,
+  pending_memory_budget: usize,
   repair_preamble: bool,
   preamble_sync_barriers: u64,
   index_needs_checkpoint: bool,
@@ -2945,6 +2996,134 @@ fn try_consolidate_if_room<F: BlockFile>(rows: &mut ShardDb<F>) -> Result<bool, 
   }
 }
 
+/// Returns `true` when `[offset, offset + len)` in `file` consists solely of zero bytes, reading
+/// into `buffer` in one bounded read (`len <= POWER_LOSS_SECTOR_BYTES`).
+fn sector_slice_all_zero<F: BlockFile>(
+  file: &F,
+  offset: u64,
+  len: u64,
+  buffer: &mut Vec<u8>,
+) -> Result<bool, StoreError> {
+  let take = usize::try_from(len).map_err(|_| LogError::TooLarge)?;
+  buffer.resize(take, 0);
+  file.read_exact_at(buffer, offset)?;
+  Ok(buffer.iter().all(|byte| *byte == 0))
+}
+
+/// Returns `true` when skipped span `[gap_start, gap_end)` contains an unpersisted zeroed sector
+/// characteristic of power-loss write reordering of unsynced buffered records: either its leading
+/// sector slice `[gap_start, min(gap_end, next_sector_boundary(gap_start)))` is all zero, or any
+/// complete [`POWER_LOSS_SECTOR_BYTES`]-aligned sector inside `[gap_start, gap_end)` is all zero.
+/// Post-commit single-bit media faults in headers, section heads, or payloads leave the leading
+/// `SLCS` byte and sectors non-zero, preserving A-946 media-fault isolation.
+fn span_has_unpersisted_zero_sector<F: BlockFile>(
+  file: &F,
+  (gap_start, gap_end): (u64, u64),
+  buffer: &mut Vec<u8>,
+) -> Result<bool, StoreError> {
+  if gap_end <= gap_start {
+    return Ok(false);
+  }
+  let next_boundary = gap_start
+    .checked_div(POWER_LOSS_SECTOR_BYTES)
+    .and_then(|idx| idx.checked_add(1))
+    .and_then(|next| next.checked_mul(POWER_LOSS_SECTOR_BYTES))
+    .ok_or(LogError::TooLarge)?;
+  let lead_end = gap_end.min(next_boundary);
+  let lead_len = lead_end.saturating_sub(gap_start);
+  if sector_slice_all_zero(file, gap_start, lead_len, buffer)? {
+    return Ok(true);
+  }
+  let mut at = lead_end;
+  while at
+    .checked_add(POWER_LOSS_SECTOR_BYTES)
+    .is_some_and(|end| end <= gap_end)
+  {
+    if sector_slice_all_zero(file, at, POWER_LOSS_SECTOR_BYTES, buffer)? {
+      return Ok(true);
+    }
+    at = at
+      .checked_add(POWER_LOSS_SECTOR_BYTES)
+      .ok_or(LogError::TooLarge)?;
+  }
+  Ok(false)
+}
+
+/// Returns `true` when `located` declares no prior changeset (`judged_over == 0`) or its
+/// declared predecessor `(repository, judged_over)` is already indexed in `rows`.
+fn has_causal_predecessor(rows: &mut dyn RowStore, located: &Located) -> Result<bool, StoreError> {
+  if located.header.judged_over == 0 {
+    return Ok(true);
+  }
+  let key = changeset_key(located.header.repository, located.header.judged_over);
+  Ok(changeset_row(rows, &key)?.is_some())
+}
+
+/// Mutable state threaded through [`replay_one_record`] during [`open_and_replay`].
+struct ReplayCursor<'a> {
+  value: &'a mut Vec<u8>,
+  buffer: &'a mut Vec<u8>,
+  corrupt_rows_skipped: &'a mut u64,
+  index_state: &'a mut StoreIndexState,
+  last_consolidated: &'a mut Option<u64>,
+  next_cut: &'a mut Option<u64>,
+  expected_next_offset: &'a mut u64,
+  saw_unpersisted_gap: &'a mut bool,
+}
+
+/// Applies one recovered record during [`open_and_replay`]: when recovery crossed an unpersisted
+/// zeroed power-loss gap (`saw_unpersisted_gap`), rejects any record whose declared `judged_over`
+/// predecessor is missing from `rows` (preserving per-repository causal prefixes under unsynced
+/// power-loss reordering while keeping A-946 post-commit media-fault isolation intact).
+fn replay_one_record<F: BlockFile>(
+  file: &F,
+  rows: &mut ShardDb<F>,
+  located: &Located,
+  (applied, seal, page_size, memory_budget): (u64, &[u8; SEAL_BYTES], usize, usize),
+  consolidate_until: Option<u64>,
+  cursor: &mut ReplayCursor<'_>,
+) -> Result<(), StoreError> {
+  let expected = *cursor.expected_next_offset;
+  *cursor.expected_next_offset = located.end();
+  if !*cursor.saw_unpersisted_gap
+    && located.offset > expected
+    && span_has_unpersisted_zero_sector(file, (expected, located.offset), cursor.buffer)?
+  {
+    *cursor.saw_unpersisted_gap = true;
+  }
+  if *cursor.saw_unpersisted_gap && !has_causal_predecessor(rows, located)? {
+    slates_machine::log_line!(
+      "slates-store: skipped ungrounded record repo={} seq={} judged_over={} at offset {} after unpersisted power-loss gap",
+      located.header.repository,
+      located.header.sequence,
+      located.header.judged_over,
+      located.offset
+    );
+    *cursor.corrupt_rows_skipped = cursor.corrupt_rows_skipped.saturating_add(1);
+    return Ok(());
+  }
+  let end = applied.max(located.end());
+  let bounds = committed_log_bounds(end)?;
+  let mut staged = StagedRows::new(rows, bounds, memory_budget);
+  put_rows_from_log(
+    &mut staged,
+    file,
+    (end, seal, page_size),
+    located,
+    (cursor.value, cursor.buffer),
+    None,
+    (cursor.corrupt_rows_skipped, cursor.index_state),
+  )?;
+  staged.commit_to_base()?;
+  if consolidate_until.is_some_and(|at| located.offset < at) {
+    *cursor.last_consolidated = Some(located.offset);
+    if !try_consolidate_if_room(rows)? {
+      cursor.next_cut.get_or_insert(located.offset);
+    }
+  }
+  Ok(())
+}
+
 /// Opens both store files, persists any new seal or grant row at `replay_from`, and replays the
 /// committed tail of [`LOG_FILE`] into `rows`. When `consolidate_until` is `Some(offset)`, folds
 /// the memtable into the trunk before the tail ([`fold_memtable`]) and consolidates after each
@@ -2992,32 +3171,32 @@ fn open_and_replay(
   }
   let mut last_consolidated: Option<u64> = None;
   let mut tail_replayed = false;
+  let mut expected_next_offset = replay_from;
+  let mut saw_unpersisted_gap = false;
   let mut buffer = Vec::new();
   let memory_budget = usize::try_from(sizing.disk).unwrap_or(usize::MAX);
+  let pending_memory_budget = sizing.memory;
   let log = ChangesetLog::recover_sealed(log_file, replay_from, seal, |file, located| {
     if replayed.is_ok() {
       tail_replayed = true;
-      let end = applied.max(located.end());
-      replayed = committed_log_bounds(end).and_then(|bounds| {
-        let mut staged = StagedRows::new(&mut rows, bounds, memory_budget);
-        put_rows_from_log(
-          &mut staged,
-          file,
-          (end, &seal, page_size),
-          located,
-          (&mut value, &mut buffer),
-          None,
-          (&mut corrupt_rows_skipped, &mut index_state),
-        )?;
-        staged.commit_to_base()?;
-        if consolidate_until.is_some_and(|at| located.offset < at) {
-          last_consolidated = Some(located.offset);
-          if !try_consolidate_if_room(&mut rows)? {
-            next_cut.get_or_insert(located.offset);
-          }
-        }
-        Ok(())
-      });
+      let mut cursor = ReplayCursor {
+        value: &mut value,
+        buffer: &mut buffer,
+        corrupt_rows_skipped: &mut corrupt_rows_skipped,
+        index_state: &mut index_state,
+        last_consolidated: &mut last_consolidated,
+        next_cut: &mut next_cut,
+        expected_next_offset: &mut expected_next_offset,
+        saw_unpersisted_gap: &mut saw_unpersisted_gap,
+      };
+      replayed = replay_one_record(
+        file,
+        &mut rows,
+        located,
+        (applied, &seal, page_size, memory_budget),
+        consolidate_until,
+        &mut cursor,
+      );
       if let Err(StoreError::Engine(ref error)) = replayed
         && error.wants_extents()
       {
@@ -3053,6 +3232,7 @@ fn open_and_replay(
     corrupt_rows_skipped,
     index_state,
     memory_budget,
+    pending_memory_budget,
     repair_preamble,
     preamble_sync_barriers,
     index_needs_checkpoint,
@@ -3081,6 +3261,7 @@ fn finish_open(root: StoreRoot, replayed: ReplayedStore) -> Result<Store, StoreE
     preamble_sync_barriers: replayed.preamble_sync_barriers,
     index_state: replayed.index_state,
     memory_budget: replayed.memory_budget,
+    pending_memory_budget: replayed.pending_memory_budget,
     grant: GrantRow {
       id: 0,
       issued_ns: 0,
@@ -4901,20 +5082,23 @@ fn apply_buffered_data<F: BlockFile>(
   }
 }
 
-/// Outcome of the pre-`SLCC` check inside [`commit_open_landing_in`].
-enum CommitPlan<'a, F: BlockFile> {
-  /// Buffered commit: validated rows queued until [`Store::sync`] (nothing written to `ShardDb`).
-  Buffer(BufferedLanding),
-  /// Synchronous commit: `ShardDb` batch prepared and ready for infallible commit after `sync_data`.
-  Apply(Box<staged::PreparedStaged<'a, F>>),
+/// Validates existing `C` and `P` rows in `rows` against `pre.end` before writing `SLCC`.
+fn validate_existing_record_slots<F: BlockFile>(
+  rows: &mut ShardDb<F>,
+  pre: &crate::log::PreCommit<'_, F>,
+  ready: &PreparedRecordRows,
+  value: &mut Vec<u8>,
+) -> Result<(), StoreError> {
+  let _ = existing_changeset_slot(rows, pre.located, pre.end, value)?;
+  let _ = validate_existing_payload_rows(rows, pre.end, &ready.keyed, value)?;
+  Ok(())
 }
 
-/// Stages any queued buffered landings plus the incoming synchronous landing onto one
-/// [`StagedRows`] and prepares the batch in `rows` before the `SLCC` trailer and `sync_data` run.
-fn prepare_sync_landing<'a, F: BlockFile>(
+/// Prepares a single synchronous landing (when `pending_buffered` is empty) in `rows` before the
+/// `SLCC` trailer and `sync_data` run.
+fn prepare_direct_sync_landing<'a, F: BlockFile>(
   rows: &'a mut ShardDb<F>,
   pre: &crate::log::PreCommit<'_, F>,
-  pending_buffered: &PendingBuffered,
   prepared: PreparedRecordRows,
   (preamble_len, page_size, memory_budget): (u64, usize, usize),
   (value, corrupt_rows_skipped, index_state): (&mut Vec<u8>, &mut u64, &mut StoreIndexState),
@@ -4929,16 +5113,6 @@ fn prepare_sync_landing<'a, F: BlockFile>(
     },
     memory_budget,
   );
-  for pending in &pending_buffered.entries {
-    apply_buffered_data(
-      &mut staged,
-      pre.file,
-      (pending.located.end(), pre.seal, page_size),
-      &pending.located,
-      pending.data.clone(),
-      (value, corrupt_rows_skipped, index_state),
-    )?;
-  }
   apply_prevalidated_record(
     &mut staged,
     pre.file,
@@ -4950,70 +5124,143 @@ fn prepare_sync_landing<'a, F: BlockFile>(
   Ok(staged.prepare()?)
 }
 
-/// Generic unified implementation of [`Store::commit_landing`] and
-/// [`Store::commit_landing_buffered`] over any [`BlockFile`]: checks open-record completeness,
-/// decodes every `SectionKind::Texts` section, validates keyed digests and pre-existing rows
-/// BEFORE writing the `SLCC` trailer, and either queues the validated [`BufferedLanding`]
-/// (`SyncPolicy::Buffered`, keeping `rows` fenced at `durable_end`) or prepares + syncs + commits
-/// all rows atomically (`SyncPolicy::Sync`). Returns `(located, flushed_buffered_count)`.
-fn commit_open_landing_in<F: BlockFile>(
+/// Verifies and queues every contiguous committed record in `[from, end)` (written directly to
+/// [`LOG_FILE`] via [`Appending::commit_buffered`]) into `pending_buffered` as `FromLog` entries.
+fn adopt_untracked_span<F: BlockFile>(
+  file: &F,
+  span: (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  pending_buffered: &mut PendingBuffered,
+  fence_before: (u64, Option<(u64, u64)>),
+  budget: Option<usize>,
+) -> Result<(), StoreError> {
+  let records = crate::log::collect_committed_span(file, span, seal)?;
+  for located in records {
+    let entry = BufferedLanding::from_log(located, true);
+    if let Some(limit) = budget {
+      pending_buffered.check_room(entry.bytes, limit)?;
+    }
+    pending_buffered.push(entry, fence_before);
+  }
+  Ok(())
+}
+
+/// Synchronous commit with an empty `pending_buffered` queue: prepares the single record's
+/// [`StagedRows`] pre-`SLCC` (refusing before advancing the log on `wants_extents` or `BadRow`),
+/// writes `SLCC` + `sync_data`, and performs the infallible `PreparedStaged::commit()`.
+fn commit_direct_sync_landing_in<F: BlockFile>(
   log: &mut ChangesetLog<F>,
   rows: &mut ShardDb<F>,
-  (open_payloads, pending_buffered): (&mut OpenPayloads, &mut PendingBuffered),
-  policy: SyncPolicy,
-  (page_size, memory_budget): (usize, usize),
+  known_keyed: Vec<KnownKeyedSection>,
+  (preamble_len, page_size, memory_budget): (u64, usize, usize),
   value: &mut Vec<u8>,
   (corrupt_rows_skipped, index_state): (&mut u64, &mut StoreIndexState),
-) -> Result<(Located, u64), StoreError> {
-  let known_keyed = open_payloads.finish();
-  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
-  let pending_ref: &PendingBuffered = pending_buffered;
-  let (located, plan) = log.commit_open_checked_with(
-    policy,
-    move |pre, texts| {
+) -> Result<Located, StoreError> {
+  let skipped_before = *corrupt_rows_skipped;
+  let checked = log.commit_open_checked_with(
+    SyncPolicy::Sync,
+    |pre, texts| {
       let texts_sections = pre
         .sections
         .iter()
         .filter(|section| section.kind == SectionKind::Texts)
         .count();
       let prepared = prepare_record_rows_known(pre.sections, known_keyed, (texts_sections, texts))?;
-      match policy {
-        SyncPolicy::Buffered => {
-          let entry = BufferedLanding::prepared(*pre.located, prepared);
-          pending_ref.check_room(entry.bytes, memory_budget)?;
-          let _ = existing_changeset_slot(rows, pre.located, pre.end, value)?;
-          if let PendingRowData::Prepared(ref ready) = entry.data {
-            let _ = validate_existing_payload_rows(rows, pre.end, &ready.keyed, value)?;
-          }
-          Ok::<_, StoreError>(CommitPlan::Buffer(entry))
-        }
-        SyncPolicy::Sync => Ok(CommitPlan::Apply(Box::new(prepare_sync_landing(
-          rows,
-          &pre,
-          pending_ref,
-          prepared,
-          (preamble_len, page_size, memory_budget),
-          (value, corrupt_rows_skipped, index_state),
-        )?))),
-      }
+      prepare_direct_sync_landing(
+        rows,
+        &pre,
+        prepared,
+        (preamble_len, page_size, memory_budget),
+        (value, corrupt_rows_skipped, index_state),
+      )
     },
-    |plan| match plan {
-      CommitPlan::Buffer(_) => Ok(()),
-      CommitPlan::Apply(prepared) => Ok(prepared.abort()?),
-    },
-  )?;
-  match plan {
-    CommitPlan::Buffer(mut entry) => {
-      entry.located = located;
-      pending_buffered.push(entry, (log.durable_end(), log.last_frame()));
-      Ok((located, 0))
-    }
-    CommitPlan::Apply(prepared) => {
+    |prepared| Ok(prepared.abort()?),
+  );
+  match checked {
+    Ok((located, prepared)) => {
       prepared.commit()?;
-      let flushed = pending_buffered.clear_all();
-      Ok((located, flushed))
+      index_state.settle(Ok(located))
+    }
+    Err(error) => {
+      *corrupt_rows_skipped = skipped_before;
+      index_state.settle(Err(error))
     }
   }
+}
+
+/// Generic unified implementation of [`Store::commit_landing`] and
+/// [`Store::commit_landing_buffered`] over any [`BlockFile`]: checks open-record completeness,
+/// decodes every `SectionKind::Texts` section, validates keyed digests and pre-existing rows
+/// BEFORE writing the `SLCC` trailer, and either prepares + syncs + commits directly
+/// (`SyncPolicy::Sync` with empty queue), queues the validated [`BufferedLanding`]
+/// (`SyncPolicy::Buffered`, bounded by `pending_memory_budget = Sizing::memory`), or flushes once
+/// and drains all pending entries plus the new landing record-by-record through
+/// [`drain_pending_entries`] (zero cloning, automatic memtable folding on tight stores).
+fn commit_open_landing_in<F: BlockFile>(
+  log: &mut ChangesetLog<F>,
+  rows: &mut ShardDb<F>,
+  (open_payloads, pending_buffered): (&mut OpenPayloads, &mut PendingBuffered),
+  policy: SyncPolicy,
+  (page_size, memory_budget, pending_memory_budget): (usize, usize, usize),
+  value: &mut Vec<u8>,
+  (corrupt_rows_skipped, index_state, buffered_landings_synced): (
+    &mut u64,
+    &mut StoreIndexState,
+    &mut u64,
+  ),
+) -> Result<Located, StoreError> {
+  let known_keyed = open_payloads.finish();
+  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
+  if policy == SyncPolicy::Sync && pending_buffered.is_empty() {
+    return commit_direct_sync_landing_in(
+      log,
+      rows,
+      known_keyed,
+      (preamble_len, page_size, memory_budget),
+      value,
+      (corrupt_rows_skipped, index_state),
+    );
+  }
+  let was_buffered = policy == SyncPolicy::Buffered;
+  let pending_ref: &PendingBuffered = pending_buffered;
+  let checked = log.commit_open_checked_with(
+    policy,
+    |pre, texts| {
+      let texts_sections = pre
+        .sections
+        .iter()
+        .filter(|section| section.kind == SectionKind::Texts)
+        .count();
+      let prepared = prepare_record_rows_known(pre.sections, known_keyed, (texts_sections, texts))?;
+      let entry = BufferedLanding::prepared(*pre.located, prepared, was_buffered);
+      if was_buffered {
+        pending_ref.check_room(entry.bytes, pending_memory_budget)?;
+      }
+      if let PendingRowData::Prepared(ref ready) = entry.data {
+        validate_existing_record_slots(rows, &pre, ready, value)?;
+      }
+      Ok::<_, StoreError>(entry)
+    },
+    |_| Ok(()),
+  );
+  let (located, mut entry) = match checked {
+    Ok(committed) => committed,
+    Err(error) => return index_state.settle(Err(error)),
+  };
+  entry.located = located;
+  pending_buffered.push(entry, (log.durable_end(), log.last_frame()));
+  if was_buffered {
+    return index_state.settle(Ok(located));
+  }
+  drain_pending_entries(
+    log,
+    rows,
+    pending_buffered,
+    (preamble_len, page_size, memory_budget),
+    value,
+    (corrupt_rows_skipped, index_state, buffered_landings_synced),
+  )?;
+  Ok(located)
 }
 
 /// Applies one already-durable buffered landing `entry` onto `rows` inside a [`StagedRows`]
@@ -5072,10 +5319,52 @@ fn apply_one_pending_entry<F: BlockFile>(
   Ok(located)
 }
 
+/// Drains every queued entry in `pending_buffered` onto `rows` in exact log order using
+/// [`apply_one_pending_entry`], advancing the checkpoint fence and incrementing
+/// `buffered_landings_synced` for buffered entries as each commits.
+fn drain_pending_entries<F: BlockFile>(
+  log: &ChangesetLog<F>,
+  rows: &mut ShardDb<F>,
+  pending_buffered: &mut PendingBuffered,
+  (preamble_len, page_size, memory_budget): (u64, usize, usize),
+  value: &mut Vec<u8>,
+  (corrupt_rows_skipped, index_state, buffered_landings_synced): (
+    &mut u64,
+    &mut StoreIndexState,
+    &mut u64,
+  ),
+) -> Result<(), StoreError> {
+  let seal = log.seal();
+  while let Some(entry) = pending_buffered.pop_front_for_apply() {
+    let located = entry.located;
+    let was_buffered = entry.was_buffered;
+    let prev_end = pending_buffered.checkpoint_fence(log).0;
+    match apply_one_pending_entry(
+      log.file(),
+      rows,
+      entry,
+      (preamble_len, prev_end, &seal, page_size, memory_budget),
+      (value, corrupt_rows_skipped, index_state),
+    ) {
+      Ok(applied) => {
+        pending_buffered.note_applied(&applied);
+        if was_buffered {
+          *buffered_landings_synced = buffered_landings_synced.saturating_add(1);
+        }
+      }
+      Err(error) => {
+        pending_buffered.restore_front(BufferedLanding::from_log(located, was_buffered));
+        return Err(error);
+      }
+    }
+  }
+  Ok(())
+}
+
 /// Generic implementation of [`Store::sync`] over any [`BlockFile`]: executes the single log
-/// `sync_data` barrier, then applies every queued [`BufferedLanding`] into `rows` in exact log
-/// order with zero log read-back, updating `pending_buffered`'s fence and incrementing
-/// `buffered_landings_synced` after each record commits.
+/// `sync_data` barrier, adopts any untracked buffered records written via
+/// [`Appending::commit_buffered`], and drains every queued [`BufferedLanding`] into `rows` in
+/// exact log order with zero log read-back for tracked entries.
 fn sync_pending_in<F: BlockFile>(
   log: &mut ChangesetLog<F>,
   rows: &mut ShardDb<F>,
@@ -5088,29 +5377,29 @@ fn sync_pending_in<F: BlockFile>(
     &mut u64,
   ),
 ) -> Result<u64, StoreError> {
+  let fence_before = pending_buffered.checkpoint_fence(log);
+  let tracked_end = pending_buffered.tracked_end(log);
   let durable_end = log.sync()?;
   let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
   let seal = log.seal();
-  while let Some(entry) = pending_buffered.pop_front_for_apply() {
-    let located = entry.located;
-    let prev_end = pending_buffered.checkpoint_fence(log).0;
-    match apply_one_pending_entry(
+  if durable_end > tracked_end {
+    adopt_untracked_span(
       log.file(),
-      rows,
-      entry,
-      (preamble_len, prev_end, &seal, page_size, memory_budget),
-      (value, corrupt_rows_skipped, index_state),
-    ) {
-      Ok(applied) => {
-        pending_buffered.note_applied(&applied);
-        *buffered_landings_synced = buffered_landings_synced.saturating_add(1);
-      }
-      Err(error) => {
-        pending_buffered.restore_front(BufferedLanding::from_log(located));
-        return Err(error);
-      }
-    }
+      (tracked_end, durable_end),
+      &seal,
+      pending_buffered,
+      fence_before,
+      None,
+    )?;
   }
+  drain_pending_entries(
+    log,
+    rows,
+    pending_buffered,
+    (preamble_len, page_size, memory_budget),
+    value,
+    (corrupt_rows_skipped, index_state, buffered_landings_synced),
+  )?;
   Ok(durable_end)
 }
 

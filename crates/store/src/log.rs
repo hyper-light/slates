@@ -506,6 +506,17 @@ pub enum SyncPolicy {
   Buffered,
 }
 
+/// Start offset, normalized header (`sections >= 1`), and first section kind of a synchronous
+/// commit whose `sync_data` failed while prior buffered records awaited [`ChangesetLog::sync`]:
+/// written back as an authenticated [`UNWRITTEN_TAIL_LEN`] open-section head at `start` before
+/// any retry flush succeeds so the refused commit can never resurrect on recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AbandonedTail {
+  start: u64,
+  header: Header,
+  first_kind: SectionKind,
+}
+
 /// Explicit durability state of [`ChangesetLog`] relative to its last completed `sync_data`
 /// barrier (`end`): tracks buffered records past `end` and fences a failed flush (Rebello et al.,
 /// ATC 2020) so a retry re-verifies and re-dirties `[end, buffered_end)` before trusting a
@@ -524,12 +535,16 @@ enum SyncState {
   },
   /// A `sync_data` barrier over buffered records failed: the page cache may have dropped dirty
   /// bits, so further appends are refused until [`ChangesetLog::sync`] re-verifies and re-dirties
-  /// the span and succeeds, or the log is reopened from disk.
+  /// the span (and durably neutralizes any refused trailing synchronous commit) and succeeds, or
+  /// the log is reopened from disk.
   SyncFailed {
     /// Offset immediately after the last buffered record in the failed sync span.
     end: u64,
     /// `(offset, len)` of the last buffered record ending at `end`.
     last_frame: (u64, u64),
+    /// Refused synchronous commit appended past `end` that must be neutralized as an
+    /// `UnwrittenTail` before [`ChangesetLog::sync`] completes.
+    abandoned_tail: Option<AbandonedTail>,
   },
 }
 
@@ -683,6 +698,11 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// Count of completed `sync_data` barriers executed on this log since open.
   pub fn sync_barriers(&self) -> u64 {
     self.sync_barriers
+  }
+
+  /// Whether a prior `sync_data` barrier over buffered records failed and awaits retry or reopen.
+  pub(crate) fn is_sync_failed(&self) -> bool {
+    matches!(self.sync_state, SyncState::SyncFailed { .. })
   }
 
   /// `(offset, len)` of the last durably committed record frame ending at [`ChangesetLog::end`],
@@ -986,18 +1006,26 @@ impl<F: BlockFile> ChangesetLog<F> {
     if self.open.is_some() {
       return Err(LogError::OutOfOrder("a sync with a record open"));
     }
-    let (target_end, target_frame) = match self.sync_state {
+    let (target_end, target_frame, abandoned_tail) = match self.sync_state {
       SyncState::Synced => return Ok(self.end),
-      SyncState::Buffered { end, last_frame } => (end, last_frame),
-      SyncState::SyncFailed { end, last_frame } => {
+      SyncState::Buffered { end, last_frame } => (end, last_frame, None),
+      SyncState::SyncFailed {
+        end,
+        last_frame,
+        abandoned_tail,
+      } => {
         reverify_and_redirty_span(&self.file, (self.end, end), &self.seal.0)?;
-        (end, last_frame)
+        if let Some(tail) = abandoned_tail {
+          self.write_abandoned_tail(tail)?;
+        }
+        (end, last_frame, abandoned_tail)
       }
     };
     if let Err(error) = self.file.sync_data() {
       self.sync_state = SyncState::SyncFailed {
         end: target_end,
         last_frame: target_frame,
+        abandoned_tail,
       };
       return Err(error.into());
     }
@@ -1042,9 +1070,12 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// Writes the checked open record's trailer for `located`, then either buffers (`SyncPolicy::Buffered`)
   /// or flushes (`SyncPolicy::Sync`) and advances the log cursors accordingly. A refused trailer
   /// write lets the record go ([`Self::abandon_record`]): the commit is refused, so the record must
-  /// read uncommitted whatever part of the trailer reached the file. A refused flush does not: its
-  /// trailer was written whole and may already be durable, so its first section's closed head stays
-  /// as written, and any prior buffered span transitions to [`SyncState::SyncFailed`].
+  /// read uncommitted whatever part of the trailer reached the file. On a refused flush while
+  /// [`SyncState::Synced`], the trailer reached the file and may already be durable so the first
+  /// section's closed head stays as written (A-946 R22). On a refused flush while
+  /// [`SyncState::Buffered`], the refused synchronous record past `end` is neutralized as an
+  /// authenticated `UnwrittenTail` and recorded in [`SyncState::SyncFailed`] so [`ChangesetLog::sync`]
+  /// durably invalidates it alongside `[durable_end, end)` and never resurrects the failed commit.
   fn write_commit(
     &mut self,
     mut located: Located,
@@ -1079,9 +1110,7 @@ impl<F: BlockFile> ChangesetLog<F> {
       SyncPolicy::Sync => {
         let flushing = slates_machine::clock::monotonic_ns();
         if let Err(error) = self.file.sync_data() {
-          if let SyncState::Buffered { end, last_frame } = self.sync_state {
-            self.sync_state = SyncState::SyncFailed { end, last_frame };
-          }
+          self.note_failed_sync_commit(&record);
           return Err(error.into());
         }
         located.flush_ns = slates_machine::clock::monotonic_ns().saturating_sub(flushing);
@@ -1092,6 +1121,49 @@ impl<F: BlockFile> ChangesetLog<F> {
         Ok(located)
       }
     }
+  }
+
+  /// Transitions a buffered log to [`SyncState::SyncFailed`] when a trailing synchronous commit's
+  /// `sync_data` fails, writing an authenticated `UnwrittenTail` marker over `record`'s header
+  /// and first section head and recording it so [`ChangesetLog::sync`] re-writes and flushes it.
+  fn note_failed_sync_commit(&mut self, record: &OpenRecord) {
+    let SyncState::Buffered { end, last_frame } = self.sync_state else {
+      return;
+    };
+    let tail = abandoned_tail_for(record);
+    if let Err(mark_error) = self.write_abandoned_tail(tail) {
+      slates_machine::log_line!(
+        "slates-store: failed to neutralize refused sync commit at offset {} ({mark_error})",
+        tail.start
+      );
+    }
+    self.sync_state = SyncState::SyncFailed {
+      end,
+      last_frame,
+      abandoned_tail: Some(tail),
+    };
+  }
+
+  /// Writes `tail`'s normalized `(start, seal)` header (`sections >= 1`) followed immediately by an
+  /// authenticated [`UNWRITTEN_TAIL_LEN`] open-section head so recovery stops cleanly at
+  /// `tail.start` even if `record`'s `SLCC` trailer reached media during a failed flush.
+  fn write_abandoned_tail(&self, tail: AbandonedTail) -> Result<(), LogError> {
+    let head_at = offset_after(tail.start, HEADER_BYTES)?;
+    let mut header_bytes = [0u8; HEADER_BYTES];
+    encode_header(&tail.header, tail.start, &self.seal.0, &mut header_bytes);
+    let mut open_head = [0u8; SECTION_HEAD_BYTES];
+    encode_open_section_head(
+      tail.first_kind,
+      UNWRITTEN_TAIL_LEN,
+      head_at,
+      &self.seal.0,
+      &mut open_head,
+    );
+    let mut marker = [0u8; HEADER_BYTES + SECTION_HEAD_BYTES];
+    put_bytes(&mut marker, 0, &header_bytes);
+    put_bytes(&mut marker, HEADER_BYTES, &open_head);
+    self.file.write_all_at(&marker, tail.start)?;
+    Ok(())
   }
 
   /// Lets the open record go uncommitted: the log's end stays where it was, and the next record overwrites its bytes.
@@ -1266,16 +1338,38 @@ impl<F: BlockFile> Appending<'_, F> {
   }
 }
 
-/// Verifies every contiguous sealed record in `[from, end)` against `(offset, seal)` in one linear
-/// pass (no skipped spans), refusing if any page was lost or corrupted after a prior failed flush.
-fn verify_buffered_span<F: BlockFile>(
+/// Extracts the normalized [`AbandonedTail`] metadata needed to neutralize `record` on disk.
+fn abandoned_tail_for(record: &OpenRecord) -> AbandonedTail {
+  let mut header = record.header;
+  if header.sections == 0 {
+    header.sections = 1;
+  }
+  let first_kind = record
+    .closed_sections
+    .first()
+    .map(|section| section.kind)
+    .or_else(|| record.section.map(|section| section.kind))
+    .unwrap_or(SectionKind::Payload);
+  AbandonedTail {
+    start: record.start,
+    header,
+    first_kind,
+  }
+}
+
+/// Walks every contiguous sealed record in `[from, end)` against `(offset, seal)` in one linear
+/// pass (no skipped spans), invoking `each` for every verified record and refusing `corrupt_msg`
+/// if any page is missing or fails verification.
+fn visit_contiguous_span<F: BlockFile>(
   file: &F,
   (from, end): (u64, u64),
   seal: &[u8; SEAL_BYTES],
   buffer: &mut Vec<u8>,
+  corrupt_msg: &'static str,
+  mut each: impl FnMut(Located),
 ) -> Result<(), LogError> {
   if file.len()? < end {
-    return Err(LogError::Corrupt("a failed sync lost buffered pages"));
+    return Err(LogError::Corrupt(corrupt_msg));
   }
   let mut cursor = from;
   let mut budget = ResyncBudget::for_span(from, end)?;
@@ -1283,11 +1377,51 @@ fn verify_buffered_span<F: BlockFile>(
     match verify_at(file, (cursor, end), seal, &mut budget, buffer)? {
       Verify::Valid(located) if located.end() > cursor && located.end() <= end => {
         cursor = located.end();
+        each(located);
       }
-      _ => return Err(LogError::Corrupt("a failed sync lost buffered pages")),
+      _ => return Err(LogError::Corrupt(corrupt_msg)),
     }
   }
   Ok(())
+}
+
+/// Verifies and collects every contiguous sealed record in `[from, end)` against `(offset, seal)`
+/// without mutating the log (used by `Store` to reconcile records committed via
+/// [`Appending::commit_buffered`] with its `PendingBuffered` queue).
+pub(crate) fn collect_committed_span<F: BlockFile>(
+  file: &F,
+  span: (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+) -> Result<Vec<Located>, LogError> {
+  let mut buffer = Vec::new();
+  let mut found = Vec::new();
+  visit_contiguous_span(
+    file,
+    span,
+    seal,
+    &mut buffer,
+    "an untracked buffered span is corrupt",
+    |located| found.push(located),
+  )?;
+  Ok(found)
+}
+
+/// Verifies every contiguous sealed record in `[from, end)` against `(offset, seal)` in one linear
+/// pass (no skipped spans), refusing if any page was lost or corrupted after a prior failed flush.
+fn verify_buffered_span<F: BlockFile>(
+  file: &F,
+  span: (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  buffer: &mut Vec<u8>,
+) -> Result<(), LogError> {
+  visit_contiguous_span(
+    file,
+    span,
+    seal,
+    buffer,
+    "a failed sync lost buffered pages",
+    |_| {},
+  )
 }
 
 /// Re-writes `[from, end)` back to `file` in bounded [`VERIFY_PIECE`] chunks so every page in a

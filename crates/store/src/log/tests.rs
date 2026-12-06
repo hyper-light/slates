@@ -4600,7 +4600,9 @@ fn s4_seed_two_synced_two_buffered(
   (log, [r1, r2, r3, r4])
 }
 
-/// Verifies `Crash::Random` across 32 seeds preserves `[r1, r2]` and leaves the log appendable.
+/// Verifies `Crash::Random` across 32 seeds preserves `[r1, r2]`, flags `skipped >= 1` whenever
+/// `r4` survived past a torn `r3` (so `Store::open` enforces causal prefix continuity), and leaves
+/// the log appendable.
 fn s4_check_random_crash_seeds(seal: [u8; SEAL_BYTES], bodies: (&[u8], &[u8], &[u8], &[u8])) {
   for seed in 420u64..452 {
     let (log, [r1, r2, r3, r4]) = s4_seed_two_synced_two_buffered(seed, seal, bodies);
@@ -4615,6 +4617,10 @@ fn s4_check_random_crash_seeds(seal: [u8; SEAL_BYTES], bodies: (&[u8], &[u8], &[
       found[2..].iter().all(|item| *item == r3 || *item == r4),
       "seed {seed}"
     );
+    if found.contains(&r4) && !found.contains(&r3) {
+      assert!(rec.skipped() >= 1, "seed {seed}: gap must be flagged");
+      assert!(r4.offset > r2.end(), "seed {seed}: non-contiguous offset");
+    }
     let r5 = append_buffered(&mut rec, 5, bodies.0, 512);
     assert_eq!(rec.sync().unwrap(), r5.end());
     let sim = rec.into_file();
@@ -4624,7 +4630,10 @@ fn s4_check_random_crash_seeds(seal: [u8; SEAL_BYTES], bodies: (&[u8], &[u8], &[
   }
 }
 
-/// Verifies explicit post-sync reorder (record 4 persists while record 3 is dropped/zeroed).
+/// Verifies frame-level signaling on post-sync reorder (record 4 persists while record 3 is
+/// dropped/zeroed): `ChangesetLog::recover_sealed` flags the skipped gap (`skipped() == 1` and
+/// non-contiguous `r4.offset > r2.end()`) while preserving synced `[r1, r2]` intact, so
+/// `Store::open` rejects ungrounded `r4` (`judged_over == 3` missing) and keeps prefix `[1, 2]`.
 fn s4_check_reordered_post_sync(seal: [u8; SEAL_BYTES], bodies: (&[u8], &[u8], &[u8], &[u8])) {
   let (log, [r1, r2, r3, r4]) = s4_seed_two_synced_two_buffered(455, seal, bodies);
   let mut full = vec![0u8; usize::try_from(r4.end()).unwrap()];
@@ -4634,14 +4643,12 @@ fn s4_check_reordered_post_sync(seal: [u8; SEAL_BYTES], bodies: (&[u8], &[u8], &
   reordered.write_all_at(&full, 0).unwrap();
   reordered.sync_data().unwrap();
   let (rec, found) = s4_recover_sealed(reordered, seal);
-  assert_eq!((found, rec.end()), (vec![r1, r2, r4], r4.end()));
+  assert_eq!(rec.skipped(), 1);
+  assert!(r4.offset > r2.end());
+  assert_eq!((found[0], found[1]), (r1, r2));
   assert_eq!(
-    (
-      read_payload(&rec, &r1),
-      read_payload(&rec, &r2),
-      read_payload(&rec, &r4)
-    ),
-    (bodies.0.to_vec(), bodies.1.to_vec(), bodies.3.to_vec())
+    (read_payload(&rec, &r1), read_payload(&rec, &r2)),
+    (bodies.0.to_vec(), bodies.1.to_vec())
   );
 }
 
@@ -4805,4 +4812,120 @@ fn s4_buffered_cancellation_invalid_texts_and_failed_sync_recover_cleanly() {
   s4_check_sync_error_loss(seal);
   s4_check_sync_error_retry(seal);
   s4_check_sync_error_corrupted_retry(seal);
+}
+
+/// `BlockFile` wrapper that fails one `sync_data()` while preserving dirty page cache (modeling
+/// transient `ENOSPC`/`EIO` where buffered pages remain in memory for a subsequent retry).
+struct ToggleSyncFailFile {
+  inner: SimFile,
+  fail_next_sync: core::cell::Cell<bool>,
+}
+
+impl BlockFile for ToggleSyncFailFile {
+  fn alignment(&self) -> Alignment {
+    self.inner.alignment()
+  }
+
+  fn len(&self) -> Result<u64, DiskError> {
+    self.inner.len()
+  }
+
+  fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), DiskError> {
+    self.inner.read_exact_at(buf, offset)
+  }
+
+  fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), DiskError> {
+    self.inner.write_all_at(buf, offset)
+  }
+
+  fn sync_data(&self) -> Result<(), DiskError> {
+    if self.fail_next_sync.replace(false) {
+      return Err(DiskError::Io {
+        op: "sync_data",
+        path: std::path::PathBuf::from("toggle-sync-fail"),
+        source: std::io::Error::from(std::io::ErrorKind::StorageFull),
+      });
+    }
+    self.inner.sync_data()
+  }
+}
+
+/// Runs one `ToggleSyncFailFile` sync-commit-while-buffered failure (with `payload_len = None`
+/// testing a 0-section record) and asserts `log.sync()` recovers strictly `[r1]` without
+/// resurrecting the refused `r2`.
+fn s4_assert_toggle_sync_commit_never_resurrects(
+  seal: [u8; SEAL_BYTES],
+  payload_len: Option<usize>,
+) {
+  let sim = file(480);
+  sim.write_all_at(&encode_seal_preamble(&seal), 0).unwrap();
+  sim.sync_data().unwrap();
+  let start = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+  let wrapped = ToggleSyncFailFile {
+    inner: sim,
+    fail_next_sync: core::cell::Cell::new(false),
+  };
+  let mut log = ChangesetLog::recover_sealed(wrapped, start, seal, |_, _| {}).unwrap();
+  let p1 = payload(41, 2_048);
+  let r1 = {
+    let mut rec = log.begin(header(1, 1)).unwrap();
+    rec.section(SectionKind::Payload, 2_048).unwrap();
+    rec.piece(&p1).unwrap();
+    rec.commit_buffered().unwrap()
+  };
+  log.file().fail_next_sync.set(true);
+  let err = {
+    let sections = u16::from(payload_len.is_some());
+    let mut rec = log.begin(header(2, sections)).unwrap();
+    if let Some(len) = payload_len {
+      let body = payload(42, len);
+      rec
+        .section(SectionKind::Payload, u64::try_from(len).unwrap())
+        .unwrap();
+      rec.piece(&body).unwrap();
+    }
+    rec.commit()
+  };
+  assert!(matches!(err, Err(LogError::Disk(_))));
+  assert_eq!(log.sync().unwrap(), r1.end());
+  let sim = log.into_file().inner;
+  sim.crash(Crash::LoseAll).unwrap();
+  let (rec, found) = s4_recover_sealed(sim, seal);
+  assert_eq!((found, rec.end()), (vec![r1], r1.end()));
+}
+
+/// S4 R2 regression (Gemini B2): Do: buffer `r1`, attempt a synchronous `commit()` of `r2` whose
+/// `sync_data()` fails under (a) transient page-cache-preserving `ENOSPC` (both with sections and
+/// with 0 sections) and (b) 128 native `SimFile` `Fault::SyncError` seeds; then call `log.sync()`,
+/// crash `Crash::LoseAll`, and recover.
+/// Expect: `log.sync()` succeeds at `r1.end()` and durably neutralizes `r2` as `UnwrittenTail`,
+/// so durable recovery finds strictly `[r1]` with `rec.end() == r1.end()` and never resurrects `r2`.
+#[test]
+fn s4_sync_commit_flush_failure_while_buffered_never_resurrects_on_sync_retry() {
+  let seal = [0x45u8; SEAL_BYTES];
+  s4_assert_toggle_sync_commit_never_resurrects(seal, Some(4_096));
+  s4_assert_toggle_sync_commit_never_resurrects(seal, None);
+
+  let p1 = payload(51, 1_024);
+  let p2 = payload(52, 128);
+  for seed in 0u64..128 {
+    let (mut log, _) = s4_sealed_sim(seed, seal);
+    let r1 = append_buffered(&mut log, 1, &p1, 512);
+    log.file().inject(Fault::SyncError).unwrap();
+    let res = {
+      let mut rec = log.begin(header(2, 1)).unwrap();
+      rec
+        .section(SectionKind::Payload, u64::try_from(p2.len()).unwrap())
+        .unwrap();
+      rec.piece(&p2).unwrap();
+      rec.commit()
+    };
+    assert!(matches!(res, Err(LogError::Disk(_))), "seed {seed}");
+    let synced_end = log.sync().unwrap();
+    assert_eq!(synced_end, r1.end(), "seed {seed}");
+    let sim = log.into_file();
+    sim.crash(Crash::LoseAll).unwrap();
+    let (rec, found) = s4_recover_sealed(sim, seal);
+    assert_eq!((found, rec.end()), (vec![r1], r1.end()), "seed {seed}");
+  }
 }
