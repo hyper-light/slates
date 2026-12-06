@@ -4461,3 +4461,308 @@ fn r22_a_refused_trailer_write_reopens_the_record_and_a_refused_flush_keeps_it()
   let (end, _) = r22_refused_commit(seal, u64::MAX, true);
   assert_eq!(end, committed_end);
 }
+
+/// Appends one record of two sections (`Record` + `Payload`) via `commit_buffered`.
+fn append_buffered(
+  log: &mut ChangesetLog<SimFile>,
+  sequence: u64,
+  body: &[u8],
+  piece: usize,
+) -> Located {
+  let mut record = log.begin(header(sequence, 2)).unwrap();
+  record.section(SectionKind::Record, 5).unwrap();
+  record.piece(b"heads").unwrap();
+  record
+    .section(SectionKind::Payload, u64::try_from(body.len()).unwrap())
+    .unwrap();
+  for chunk in body.chunks(piece.max(1)) {
+    record.piece(chunk).unwrap();
+  }
+  record.commit_buffered().unwrap()
+}
+
+/// Opens a sealed `SimFile` with 512-byte sector tearing and an `SLSE` preamble synced at offset 0.
+fn s4_sealed_sim(seed: u64, seal: [u8; SEAL_BYTES]) -> (ChangesetLog<SimFile>, u64) {
+  let sim = SimFile::new(Alignment::BYTE, Alignment::BYTE, seed).unwrap();
+  sim.write_all_at(&encode_seal_preamble(&seal), 0).unwrap();
+  sim.sync_data().unwrap();
+  let start = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+  let log = ChangesetLog::recover_sealed(sim, start, seal, |_, _| {}).unwrap();
+  (log, start)
+}
+
+/// Recovers a sealed `SimFile` from `SEAL_PREAMBLE_BYTES` using `ChangesetLog::recover_sealed`.
+fn s4_recover_sealed(
+  sim: SimFile,
+  seal: [u8; SEAL_BYTES],
+) -> (ChangesetLog<SimFile>, Vec<Located>) {
+  let start = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+  let mut found = Vec::new();
+  let log = ChangesetLog::recover_sealed(sim, start, seal, |_, located| {
+    found.push(*located);
+  })
+  .unwrap();
+  (log, found)
+}
+
+/// S4 (A-904): Do: write 8 records using `commit_buffered` + one `sync()` vs 8 synchronous
+/// `commit_open` records on twin sealed files.
+/// Expect: identical byte-for-byte `FORMAT = 3` durable disk image, identical `Located` outputs
+/// and verified payloads, and `sync_barriers() == 1` (1 OS `sync_data` for the batch) vs 8.
+#[test]
+fn s4_buffered_batch_matches_sync_wire_layout_byte_for_byte_with_single_barrier() {
+  let seal = [0x41u8; SEAL_BYTES];
+  let (mut sync_log, start) = s4_sealed_sim(401, seal);
+  let (mut buf_log, _) = s4_sealed_sim(402, seal);
+  let payloads: Vec<Vec<u8>> = (1u64..=8)
+    .map(|seq| {
+      payload(
+        u8::try_from(seq).unwrap(),
+        1_024 + usize::try_from(seq * 137).unwrap(),
+      )
+    })
+    .collect();
+  let mut sync_locs = Vec::new();
+  let mut buf_locs = Vec::new();
+  for (idx, body) in payloads.iter().enumerate() {
+    let seq = u64::try_from(idx + 1).unwrap();
+    sync_locs.push(append(&mut sync_log, seq, body, 512));
+    buf_locs.push(append_buffered(&mut buf_log, seq, body, 512));
+    assert_eq!(buf_log.durable_end(), start);
+    assert_eq!(buf_log.end(), start);
+    assert_eq!(buf_log.buffered_end(), buf_locs[idx].end());
+    assert_eq!(buf_log.sync_barriers(), 0);
+  }
+  assert_eq!(buf_log.file().stats().unwrap().syncs, 1);
+  let synced_end = buf_log.sync().unwrap();
+  assert_eq!(synced_end, sync_log.end());
+  assert_eq!(buf_log.durable_end(), synced_end);
+  assert_eq!(buf_log.buffered_end(), synced_end);
+  assert_eq!(buf_log.sync_barriers(), 1);
+  assert_eq!(buf_log.file().stats().unwrap().syncs, 2);
+  // Idempotent second sync executes zero additional flushes.
+  assert_eq!(buf_log.sync().unwrap(), synced_end);
+  assert_eq!(buf_log.sync_barriers(), 1);
+  assert_eq!(buf_log.file().stats().unwrap().syncs, 2);
+  assert_eq!(buf_locs, sync_locs);
+  assert_eq!(
+    buf_log.file().durable_image().unwrap(),
+    sync_log.file().durable_image().unwrap(),
+    "buffered batch must produce byte-identical FORMAT=3 wire image"
+  );
+  // Every synced record survives Crash::LoseAll with exact payloads.
+  let sim = buf_log.into_file();
+  sim.crash(Crash::LoseAll).unwrap();
+  let (recovered, found) = s4_recover_sealed(sim, seal);
+  assert_eq!(found, buf_locs);
+  assert_eq!(recovered.end(), synced_end);
+  for (loc, expected) in found.iter().zip(&payloads) {
+    assert_eq!(read_payload(&recovered, loc), *expected);
+  }
+}
+
+/// S4 Power-Loss Case 1 & 3 (A-904): Do: sync records `[1, 2]`, buffer `[3, 4]` without `sync()`,
+/// then simulate power loss (`LoseAll`, `KeepAll`, and 32 `Random` sector-tearing seeds).
+/// Expect: `[1, 2]` ALWAYS survive intact with exact payloads; `LoseAll` drops `[3, 4]` cleanly;
+/// `Random` never corrupts `[1, 2]` and leaves the log cleanly appendable; `KeepAll` keeps all 4.
+#[test]
+fn s4_power_loss_drops_reorders_tears_post_sync_writes_while_preserving_synced_records() {
+  let seal = [0x42u8; SEAL_BYTES];
+  let p1 = payload(1, 2_048);
+  let p2 = payload(2, 3_072);
+  let p3 = payload(3, 4_096);
+  let p4 = payload(4, 2_560);
+  // LoseAll: only synced [1, 2] survive.
+  let (mut log, _) = s4_sealed_sim(410, seal);
+  let r1 = append_buffered(&mut log, 1, &p1, 512);
+  let r2 = append_buffered(&mut log, 2, &p2, 512);
+  assert_eq!(log.sync().unwrap(), r2.end());
+  let _r3 = append_buffered(&mut log, 3, &p3, 512);
+  let _r4 = append_buffered(&mut log, 4, &p4, 512);
+  let sim = log.into_file();
+  sim.crash(Crash::LoseAll).unwrap();
+  let (rec, found) = s4_recover_sealed(sim, seal);
+  assert_eq!(found, vec![r1, r2]);
+  assert_eq!(rec.end(), r2.end());
+  assert_eq!(read_payload(&rec, &r1), p1);
+  assert_eq!(read_payload(&rec, &r2), p2);
+
+  // KeepAll: all 4 survive.
+  let (mut log, _) = s4_sealed_sim(411, seal);
+  let r1 = append_buffered(&mut log, 1, &p1, 512);
+  let r2 = append_buffered(&mut log, 2, &p2, 512);
+  assert_eq!(log.sync().unwrap(), r2.end());
+  let r3 = append_buffered(&mut log, 3, &p3, 512);
+  let r4 = append_buffered(&mut log, 4, &p4, 512);
+  let sim = log.into_file();
+  sim.crash(Crash::KeepAll).unwrap();
+  let (rec, found) = s4_recover_sealed(sim, seal);
+  assert_eq!(found, vec![r1, r2, r3, r4]);
+  assert_eq!(rec.end(), r4.end());
+
+  // Random tear/reorder across 32 seeds: synced [1, 2] always survive; post-crash append works.
+  for seed in 420u64..452 {
+    let (mut log, _) = s4_sealed_sim(seed, seal);
+    let r1 = append_buffered(&mut log, 1, &p1, 512);
+    let r2 = append_buffered(&mut log, 2, &p2, 512);
+    assert_eq!(log.sync().unwrap(), r2.end());
+    let r3 = append_buffered(&mut log, 3, &p3, 512);
+    let r4 = append_buffered(&mut log, 4, &p4, 512);
+    let sim = log.into_file();
+    sim.crash(Crash::Random).unwrap();
+    let (mut rec, found) = s4_recover_sealed(sim, seal);
+    assert!(
+      found.len() >= 2 && found[0] == r1 && found[1] == r2,
+      "seed {seed}"
+    );
+    for item in &found[2..] {
+      assert!(
+        *item == r3 || *item == r4,
+        "seed {seed}: unexpected {item:?}"
+      );
+    }
+    let r5 = append_buffered(&mut rec, 5, &p1, 512);
+    assert_eq!(rec.sync().unwrap(), r5.end());
+    let sim = rec.into_file();
+    sim.crash(Crash::LoseAll).unwrap();
+    let (_, after) = s4_recover_sealed(sim, seal);
+    assert_eq!(after.last(), Some(&r5), "seed {seed}");
+  }
+
+  // Explicit post-sync reorder: record 4 reaches disk while record 3's header/sectors are dropped
+  // (zeroed). Synced [1, 2] survive intact and valid trailing r4 resynchronizes cleanly.
+  let (mut log, _) = s4_sealed_sim(455, seal);
+  let r1 = append_buffered(&mut log, 1, &p1, 512);
+  let r2 = append_buffered(&mut log, 2, &p2, 512);
+  assert_eq!(log.sync().unwrap(), r2.end());
+  let r3 = append_buffered(&mut log, 3, &p3, 512);
+  let r4 = append_buffered(&mut log, 4, &p4, 512);
+  let mut full = vec![0u8; usize::try_from(r4.end()).unwrap()];
+  log.file().read_exact_at(&mut full, 0).unwrap();
+  let r3_start = usize::try_from(r3.offset).unwrap();
+  let r3_end = usize::try_from(r3.end()).unwrap();
+  full[r3_start..r3_end].fill(0);
+  let reordered = file(456);
+  reordered.write_all_at(&full, 0).unwrap();
+  reordered.sync_data().unwrap();
+  let (rec, found) = s4_recover_sealed(reordered, seal);
+  assert_eq!(found, vec![r1, r2, r4]);
+  assert_eq!(rec.end(), r4.end());
+  assert_eq!(read_payload(&rec, &r1), p1);
+  assert_eq!(read_payload(&rec, &r2), p2);
+  assert_eq!(read_payload(&rec, &r4), p4);
+}
+
+/// S4 Power-Loss Case 2 (A-904): Do: sync record 1, buffer record 2, then cut the file at every
+/// byte across record 2 (including partial unsynced trailer bytes).
+/// Expect: every cut short of `r2.end()` recovers strictly `[r1]` with `end == r1.end()`.
+#[test]
+fn s4_partial_unsynced_trailer_stops_cleanly_at_last_synced_record() {
+  let seal = [0x43u8; SEAL_BYTES];
+  let (mut log, _) = s4_sealed_sim(460, seal);
+  let r1 = append_buffered(&mut log, 1, &payload(11, 512), 256);
+  assert_eq!(log.sync().unwrap(), r1.end());
+  let r2 = append_buffered(&mut log, 2, &payload(12, 700), 256);
+  let full_len = usize::try_from(r2.end()).unwrap();
+  let mut full = vec![0u8; full_len];
+  log.file().read_exact_at(&mut full, 0).unwrap();
+  let trailer_start = r2.end() - u64::try_from(TRAILER_BYTES).unwrap();
+  for cut in (r1.end()..r2.end())
+    .step_by(17)
+    .chain(trailer_start..=r2.end())
+  {
+    let copy = file(461);
+    copy
+      .write_all_at(&full[..usize::try_from(cut).unwrap()], 0)
+      .unwrap();
+    copy.sync_data().unwrap();
+    let (rec, found) = s4_recover_sealed(copy, seal);
+    if cut == r2.end() {
+      assert_eq!(found, vec![r1, r2]);
+      assert_eq!(rec.end(), r2.end());
+    } else {
+      assert_eq!(found, vec![r1], "cut={cut}");
+      assert_eq!(rec.end(), r1.end(), "cut={cut}");
+    }
+  }
+}
+
+/// S4 Power-Loss Case 5 (A-904): Do: (a) refuse invalid `Texts` pre-`SLCC` on buffered commit,
+/// (b) abandon an open record after a buffered record, (c) inject `Fault::SyncError` on `sync()`
+/// and test BOTH power-loss recovery AND Rebello-ATC-2020-safe retry + corruption fail-closed.
+/// Expect: invalid `Texts` leaves `buffered_end` unmoved; abandoned tail stops cleanly; failed
+/// `sync()` leaves `durable_end` unmoved, refuses new appends while `SyncFailed`, recovers cleanly
+/// on power loss, persists all buffered bytes on retry even across `Crash::LoseAll`, and fails
+/// closed if buffered pages were lost before retry.
+#[test]
+fn s4_buffered_cancellation_invalid_texts_and_failed_sync_recover_cleanly() {
+  let seal = [0x44u8; SEAL_BYTES];
+  let (mut log, _) = s4_sealed_sim(470, seal);
+  let r1 = append_buffered(&mut log, 1, &payload(21, 1_024), 512);
+  assert_eq!(log.sync().unwrap(), r1.end());
+  let r2 = append_buffered(&mut log, 2, &payload(22, 1_024), 512);
+
+  // (a) Invalid Texts section is rejected before SLCC on commit_buffered.
+  let mut bad = log.begin(header(3, 1)).unwrap();
+  bad.section(SectionKind::Texts, 3).unwrap();
+  bad.piece(&[0xFF, 0xFF, 0xFF]).unwrap();
+  let err = bad.commit_buffered();
+  assert!(matches!(
+    err,
+    Err(LogError::Corrupt("an invalid texts section"))
+  ));
+  assert_eq!(log.buffered_end(), r2.end());
+  assert_eq!(log.durable_end(), r1.end());
+
+  // (b) Abandoned open record after buffered r2 leaves r2 intact on sync + reopen.
+  {
+    let mut dropped = log.begin(header(3, 2)).unwrap();
+    dropped.section(SectionKind::Record, 5).unwrap();
+    dropped.piece(b"heads").unwrap();
+    dropped.section(SectionKind::Payload, 1_024).unwrap();
+    dropped.piece(&payload(23, 512)).unwrap();
+  }
+  assert_eq!(log.buffered_end(), r2.end());
+
+  // (c1) Failed sync leaves durable_end unchanged, blocks open_record, survives Crash::LoseAll.
+  log.file().inject(Fault::SyncError).unwrap();
+  assert!(matches!(log.sync(), Err(LogError::Disk(_))));
+  assert_eq!(log.durable_end(), r1.end());
+  assert_eq!(log.buffered_end(), r2.end());
+  assert!(matches!(
+    log.open_record(header(4, 1)),
+    Err(LogError::OutOfOrder(_))
+  ));
+  let sim_lost = log.into_file();
+  sim_lost.crash(Crash::LoseAll).unwrap();
+  let (rec, found) = s4_recover_sealed(sim_lost, seal);
+  assert_eq!(found, vec![r1]);
+  assert_eq!(rec.end(), r1.end());
+
+  // (c2) Retry sync after transient Fault::SyncError re-dirties [durable_end, buffered_end)
+  // so Crash::LoseAll keeps r2 intact (Rebello et al. ATC 2020).
+  let (mut log, _) = s4_sealed_sim(471, seal);
+  let r1 = append_buffered(&mut log, 1, &payload(24, 1_024), 512);
+  assert_eq!(log.sync().unwrap(), r1.end());
+  let r2 = append_buffered(&mut log, 2, &payload(25, 2_048), 512);
+  log.file().inject(Fault::SyncError).unwrap();
+  assert!(matches!(log.sync(), Err(LogError::Disk(_))));
+  assert_eq!(log.sync().unwrap(), r2.end());
+  assert_eq!(log.durable_end(), r2.end());
+  let sim_retried = log.into_file();
+  sim_retried.crash(Crash::LoseAll).unwrap();
+  let (rec, found) = s4_recover_sealed(sim_retried, seal);
+  assert_eq!(found, vec![r1, r2]);
+  assert_eq!(read_payload(&rec, &r2), payload(25, 2_048));
+
+  // (c3) If a failed sync lost buffered pages before retry, retry refuses Corrupt fail-closed.
+  let (mut log, _) = s4_sealed_sim(472, seal);
+  let r1 = append_buffered(&mut log, 1, &payload(26, 1_024), 512);
+  assert_eq!(log.sync().unwrap(), r1.end());
+  let r2 = append_buffered(&mut log, 2, &payload(27, 1_024), 512);
+  log.file().inject(Fault::SyncError).unwrap();
+  assert!(matches!(log.sync(), Err(LogError::Disk(_))));
+  log.file().write_all_at(&[0u8; 32], r2.offset).unwrap();
+  assert!(matches!(log.sync(), Err(LogError::Corrupt(_))));
+  assert_eq!(log.durable_end(), r1.end());
+}

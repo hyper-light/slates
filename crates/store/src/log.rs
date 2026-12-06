@@ -495,17 +495,60 @@ impl fmt::Debug for Seal {
   }
 }
 
+/// Whether a record commit flushes the log to durable media immediately or buffers the flush
+/// until an explicit [`ChangesetLog::sync`] barrier (S4 / A-904).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncPolicy {
+  /// Flush the log (`sync_data`) before returning from commit.
+  Sync,
+  /// Write the sealed `SLCC` trailer without calling `sync_data`; call [`ChangesetLog::sync`] to
+  /// make buffered records durable.
+  Buffered,
+}
+
+/// Explicit durability state of [`ChangesetLog`] relative to its last completed `sync_data`
+/// barrier (`end`): tracks buffered records past `end` and fences a failed flush (Rebello et al.,
+/// ATC 2020) so a retry re-verifies and re-dirties `[end, buffered_end)` before trusting a
+/// subsequent `sync_data`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncState {
+  /// Every committed record up to `end` is durable on media (`buffered_end == durable_end`).
+  Synced,
+  /// One or more records were committed with [`SyncPolicy::Buffered`] past `end` and await
+  /// [`ChangesetLog::sync`].
+  Buffered {
+    /// Offset immediately after the last buffered record.
+    end: u64,
+    /// `(offset, len)` of the last buffered record ending at `end`.
+    last_frame: (u64, u64),
+  },
+  /// A `sync_data` barrier over buffered records failed: the page cache may have dropped dirty
+  /// bits, so further appends are refused until [`ChangesetLog::sync`] re-verifies and re-dirties
+  /// the span and succeeds, or the log is reopened from disk.
+  SyncFailed {
+    /// Offset immediately after the last buffered record in the failed sync span.
+    end: u64,
+    /// `(offset, len)` of the last buffered record ending at `end`.
+    last_frame: (u64, u64),
+  },
+}
+
 /// The changeset log over the block file `F`.
 #[derive(Debug)]
 pub struct ChangesetLog<F: BlockFile> {
   file: F,
   /// Per-store 32-byte seal mixed into every record header CRC, section-head tag, and BLAKE3 identity.
   seal: Seal,
-  /// Where the committed records end: the next append's offset.
+  /// Where the durably committed records end (`durable_end <= buffered_end`).
   end: u64,
-  /// `(offset, len)` of the last committed record frame ending at `end` (applied or skipped), if
-  /// any record was committed or recovered past the starting offset.
+  /// `(offset, len)` of the last durably committed record frame ending at `end` (applied or
+  /// skipped), if any record was committed or recovered past the starting offset.
   last_frame: Option<(u64, u64)>,
+  /// Durability state past `end`: synced, buffered awaiting [`ChangesetLog::sync`], or failed
+  /// flush awaiting retry/reopen.
+  sync_state: SyncState,
+  /// Count of completed `sync_data` barriers executed on this log since open.
+  sync_barriers: u64,
   /// Damaged committed records or broken mid-file spans skipped during recovery (non-vacuity counter).
   skipped: u64,
   /// Whether recovery stopped early because its linear read budget ran out before EOF.
@@ -604,6 +647,8 @@ impl<F: BlockFile> ChangesetLog<F> {
       seal: Seal(seal),
       end: progress.end,
       last_frame: progress.last_frame,
+      sync_state: SyncState::Synced,
+      sync_barriers: 0,
       skipped: progress.skipped,
       budget_exhausted: progress.budget_exhausted,
       open: None,
@@ -616,13 +661,32 @@ impl<F: BlockFile> ChangesetLog<F> {
     self.seal.0
   }
 
-  /// Where the committed records end.
+  /// Where the durably committed records end (equal to [`ChangesetLog::durable_end`]).
   pub fn end(&self) -> u64 {
     self.end
   }
 
-  /// `(offset, len)` of the last committed record frame ending at [`ChangesetLog::end`], when at
-  /// least one record was committed or recovered past the log's starting offset.
+  /// Where the durably synced records end (`durable_end <= buffered_end`).
+  pub fn durable_end(&self) -> u64 {
+    self.end
+  }
+
+  /// Where the next record will append: past any buffered records awaiting [`ChangesetLog::sync`],
+  /// or equal to [`ChangesetLog::durable_end`] when synced.
+  pub fn buffered_end(&self) -> u64 {
+    match self.sync_state {
+      SyncState::Synced => self.end,
+      SyncState::Buffered { end, .. } | SyncState::SyncFailed { end, .. } => end,
+    }
+  }
+
+  /// Count of completed `sync_data` barriers executed on this log since open.
+  pub fn sync_barriers(&self) -> u64 {
+    self.sync_barriers
+  }
+
+  /// `(offset, len)` of the last durably committed record frame ending at [`ChangesetLog::end`],
+  /// when at least one record was durably committed or recovered past the log's starting offset.
   pub(crate) fn last_frame(&self) -> Option<(u64, u64)> {
     self.last_frame
   }
@@ -653,12 +717,17 @@ impl<F: BlockFile> ChangesetLog<F> {
     Ok(Appending { log: self })
   }
 
-  /// Opens a record with `header` where the log ends, its header written. Refused while another record is open.
+  /// Opens a record with `header` where the log's buffered cursor ends, its header written.
+  /// Refused while another record is open or while a prior [`ChangesetLog::sync`] failure awaits
+  /// retry or reopen.
   pub fn open_record(&mut self, header: Header) -> Result<(), LogError> {
     if self.open.is_some() {
       return Err(LogError::OutOfOrder("a record is already open"));
     }
-    let start = self.end;
+    if matches!(self.sync_state, SyncState::SyncFailed { .. }) {
+      return Err(LogError::OutOfOrder("a prior sync failed"));
+    }
+    let start = self.buffered_end();
     let at = offset_after(start, HEADER_BYTES)?;
     let mut closed_sections = Vec::new();
     closed_sections
@@ -837,22 +906,43 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// with nothing committed and the record let go, when a section is not whole, fewer sections were written than the
   /// header names, or a `Texts` section does not decode (`Corrupt("an invalid texts section")`).
   pub fn commit_open(&mut self) -> Result<Located, LogError> {
+    self.commit_open_with(SyncPolicy::Sync)
+  }
+
+  /// Commits the open record's sealed `SLCC` trailer without calling `sync_data`, advancing
+  /// [`ChangesetLog::buffered_end`] while keeping [`ChangesetLog::durable_end`] unchanged until
+  /// [`ChangesetLog::sync`] completes. Runs the exact same pre-`SLCC` completeness and `Texts`
+  /// validation as [`ChangesetLog::commit_open`].
+  pub fn commit_open_buffered(&mut self) -> Result<Located, LogError> {
+    self.commit_open_with(SyncPolicy::Buffered)
+  }
+
+  /// Unified commit helper for [`ChangesetLog::commit_open`] and
+  /// [`ChangesetLog::commit_open_buffered`].
+  fn commit_open_with(&mut self, policy: SyncPolicy) -> Result<Located, LogError> {
     self
-      .commit_open_checked(|_, _| Ok::<(), LogError>(()), |()| Ok(()))
+      .commit_open_checked_with(policy, |_, _| Ok::<(), LogError>(()), |()| Ok(()))
       .map(|(located, ())| located)
   }
 
-  /// Commits the open record as [`ChangesetLog::commit_open`] does once `check` approves it. The one path every commit
-  /// takes ([`Appending::commit`], [`crate::store::Store::commit_landing`], and [`ChangesetLog::commit_open`]): the
-  /// record's open section is closed and its `Texts` sections are decoded, then `check` sees the record as it will be
-  /// committed (its [`Located`], its sections and its decoded entries, the record's bytes readable in the file as a
-  /// committed record's are) before the trailer is written. A refusal, the preview's or `check`'s, lets the record go
-  /// with the log's end unmoved ([`Self::abandon_open`]), so the next open finds the unwritten tail it passes in one
-  /// step (A-946 R21). Returns what `check` returned, so a landing applies the rows it staged once the trailer is durable,
-  /// with no read-back and no second decode (A-946 R19); when the trailer's write is refused, `abandon` gives back what
-  /// `check` returned, and the write's refusal is returned, or `abandon`'s if it too refuses.
+  /// Synchronous wrapper over [`ChangesetLog::commit_open_checked_with`].
   pub(crate) fn commit_open_checked<E: From<LogError>, T>(
     &mut self,
+    check: impl FnOnce(PreCommit<'_, F>, Vec<crate::texts::TextEntry>) -> Result<T, E>,
+    abandon: impl FnOnce(T) -> Result<(), E>,
+  ) -> Result<(Located, T), E> {
+    self.commit_open_checked_with(SyncPolicy::Sync, check, abandon)
+  }
+
+  /// The single unified commit path for synchronous and buffered commits
+  /// ([`Appending::commit`], [`Appending::commit_buffered`], [`crate::store::Store::commit_landing`],
+  /// [`crate::store::Store::commit_landing_buffered`], [`ChangesetLog::commit_open`], and
+  /// [`ChangesetLog::commit_open_buffered`]): closes the open section and decodes every `Texts`
+  /// section, invokes `check` before writing `SLCC`, abandons cleanly on any refusal, and writes
+  /// the `SLCC` trailer according to `policy`.
+  pub(crate) fn commit_open_checked_with<E: From<LogError>, T>(
+    &mut self,
+    policy: SyncPolicy,
     check: impl FnOnce(PreCommit<'_, F>, Vec<crate::texts::TextEntry>) -> Result<T, E>,
     abandon: impl FnOnce(T) -> Result<(), E>,
   ) -> Result<(Located, T), E> {
@@ -883,13 +973,48 @@ impl<F: BlockFile> ChangesetLog<F> {
         return Err(error);
       }
     };
-    match self.write_commit(located) {
+    match self.write_commit(located, policy) {
       Ok(located) => Ok((located, approved)),
       Err(error) => {
         abandon(approved)?;
         Err(error.into())
       }
     }
+  }
+
+  /// Executes one durable flush barrier (`sync_data`: `F_FULLFSYNC` on macOS, `fdatasync` on
+  /// Linux, `FlushFileBuffers` on Windows) covering every buffered record written since the last
+  /// barrier, advancing [`ChangesetLog::durable_end`] (`end`) to [`ChangesetLog::buffered_end`]
+  /// and returning the new durable end offset.
+  ///
+  /// Idempotent when already synced (zero flush syscalls). Refused while a record is open. After a
+  /// failed flush (Rebello et al., ATC 2020), a retry re-verifies every buffered record in
+  /// `[durable_end, buffered_end)` against `(offset, seal)` and re-writes those pages dirty in
+  /// bounded chunks before calling `sync_data`, failing closed if any page was lost.
+  pub fn sync(&mut self) -> Result<u64, LogError> {
+    if self.open.is_some() {
+      return Err(LogError::OutOfOrder("a sync with a record open"));
+    }
+    let (target_end, target_frame) = match self.sync_state {
+      SyncState::Synced => return Ok(self.end),
+      SyncState::Buffered { end, last_frame } => (end, last_frame),
+      SyncState::SyncFailed { end, last_frame } => {
+        reverify_and_redirty_span(&self.file, (self.end, end), &self.seal.0)?;
+        (end, last_frame)
+      }
+    };
+    if let Err(error) = self.file.sync_data() {
+      self.sync_state = SyncState::SyncFailed {
+        end: target_end,
+        last_frame: target_frame,
+      };
+      return Err(error.into());
+    }
+    self.sync_barriers = self.sync_barriers.saturating_add(1);
+    self.end = target_end;
+    self.last_frame = Some(target_frame);
+    self.sync_state = SyncState::Synced;
+    Ok(self.end)
   }
 
   /// The open record checked whole, its `Texts` sections decoded and its last section closed ([`Self::preview_open`]):
@@ -923,11 +1048,17 @@ impl<F: BlockFile> ChangesetLog<F> {
     Ok(located)
   }
 
-  /// Writes the checked open record's trailer for `located`, flushes, and moves the log's end past it. A refused trailer
-  /// write lets the record go ([`Self::abandon_record`]): the commit is refused, so the record must read uncommitted
-  /// whatever part of the trailer reached the file. A refused flush does not: its trailer was written whole and may
-  /// already be durable, so its first section's closed head stays as written.
-  fn write_commit(&mut self, mut located: Located) -> Result<Located, LogError> {
+  /// Writes the checked open record's trailer for `located`, then either buffers (`SyncPolicy::Buffered`)
+  /// or flushes (`SyncPolicy::Sync`) and advances the log cursors accordingly. A refused trailer
+  /// write lets the record go ([`Self::abandon_record`]): the commit is refused, so the record must
+  /// read uncommitted whatever part of the trailer reached the file. A refused flush does not: its
+  /// trailer was written whole and may already be durable, so its first section's closed head stays
+  /// as written, and any prior buffered span transitions to [`SyncState::SyncFailed`].
+  fn write_commit(
+    &mut self,
+    mut located: Located,
+    policy: SyncPolicy,
+  ) -> Result<Located, LogError> {
     let record = self
       .open
       .take()
@@ -945,12 +1076,31 @@ impl<F: BlockFile> ChangesetLog<F> {
         return Err(error);
       }
     };
-    let flushing = slates_machine::clock::monotonic_ns();
-    self.file.sync_data()?;
-    located.flush_ns = slates_machine::clock::monotonic_ns().saturating_sub(flushing);
-    self.end = past;
-    self.last_frame = Some((record.start, located.len));
-    Ok(located)
+    let frame = (record.start, located.len);
+    match policy {
+      SyncPolicy::Buffered => {
+        self.sync_state = SyncState::Buffered {
+          end: past,
+          last_frame: frame,
+        };
+        Ok(located)
+      }
+      SyncPolicy::Sync => {
+        let flushing = slates_machine::clock::monotonic_ns();
+        if let Err(error) = self.file.sync_data() {
+          if let SyncState::Buffered { end, last_frame } = self.sync_state {
+            self.sync_state = SyncState::SyncFailed { end, last_frame };
+          }
+          return Err(error.into());
+        }
+        located.flush_ns = slates_machine::clock::monotonic_ns().saturating_sub(flushing);
+        self.sync_barriers = self.sync_barriers.saturating_add(1);
+        self.end = past;
+        self.last_frame = Some(frame);
+        self.sync_state = SyncState::Synced;
+        Ok(located)
+      }
+    }
   }
 
   /// Lets the open record go uncommitted: the log's end stays where it was, and the next record overwrites its bytes.
@@ -1116,6 +1266,70 @@ impl<F: BlockFile> Appending<'_, F> {
   pub fn commit(self) -> Result<Located, LogError> {
     self.log.commit_open()
   }
+
+  /// Commits the record's sealed `SLCC` trailer without calling `sync_data`
+  /// ([`ChangesetLog::commit_open_buffered`]); call [`ChangesetLog::sync`] to make buffered
+  /// records durable.
+  pub fn commit_buffered(self) -> Result<Located, LogError> {
+    self.log.commit_open_buffered()
+  }
+}
+
+/// Verifies every contiguous sealed record in `[from, end)` against `(offset, seal)` in one linear
+/// pass (no skipped spans), refusing if any page was lost or corrupted after a prior failed flush.
+fn verify_buffered_span<F: BlockFile>(
+  file: &F,
+  (from, end): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+  buffer: &mut Vec<u8>,
+) -> Result<(), LogError> {
+  if file.len()? < end {
+    return Err(LogError::Corrupt("a failed sync lost buffered pages"));
+  }
+  let mut cursor = from;
+  let mut budget = ResyncBudget::for_span(from, end)?;
+  while cursor < end {
+    match verify_at(file, (cursor, end), seal, &mut budget, buffer)? {
+      Verify::Valid(located) if located.end() > cursor && located.end() <= end => {
+        cursor = located.end();
+      }
+      _ => return Err(LogError::Corrupt("a failed sync lost buffered pages")),
+    }
+  }
+  Ok(())
+}
+
+/// Re-writes `[from, end)` back to `file` in bounded [`VERIFY_PIECE`] chunks so every page in a
+/// failed-sync span is marked dirty again before retrying `sync_data` (Rebello et al., ATC 2020).
+fn redirty_span<F: BlockFile>(
+  file: &F,
+  (from, end): (u64, u64),
+  buffer: &mut Vec<u8>,
+) -> Result<(), LogError> {
+  let piece_cap = u64::try_from(VERIFY_PIECE).map_err(|_| LogError::TooLarge)?;
+  let mut at = from;
+  while at < end {
+    let take =
+      usize::try_from(end.saturating_sub(at).min(piece_cap)).map_err(|_| LogError::TooLarge)?;
+    buffer.resize(take, 0);
+    file.read_exact_at(buffer, at)?;
+    file.write_all_at(buffer, at)?;
+    let step = u64::try_from(take).map_err(|_| LogError::TooLarge)?;
+    at = at.checked_add(step).ok_or(LogError::TooLarge)?;
+  }
+  Ok(())
+}
+
+/// Re-verifies every record in `[from, end)` and re-dirties every page before retrying `sync_data`
+/// after a prior flush error (Rebello et al., ATC 2020).
+fn reverify_and_redirty_span<F: BlockFile>(
+  file: &F,
+  span: (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+) -> Result<(), LogError> {
+  let mut buffer = Vec::new();
+  verify_buffered_span(file, span, seal, &mut buffer)?;
+  redirty_span(file, span, &mut buffer)
 }
 
 impl<F: BlockFile> Drop for Appending<'_, F> {
