@@ -210,6 +210,16 @@ pub(crate) trait StoreLender {
   /// lender whose store needs nothing made does nothing.
   async fn encode(&mut self, _id: RepositoryId) {}
 
+  /// Whether repository `id` holds committed objects stored whole outside a pack (e.g., VFS-authored
+  /// commits) that require synchronous fragment encoding before serving non-depth-1 fetches.
+  fn has_unpacked_objects(&self, _id: RepositoryId) -> bool {
+    false
+  }
+
+  /// Spawns bounded background derivation (`git_derive::derive_behind`) for repository `id` so a
+  /// fresh packed clone proceeds immediately without blocking on foreground `derive_for_read`.
+  fn derive_behind(&mut self, _id: RepositoryId) {}
+
   /// Builds and publishes a generation-validated [`RefSnapshot`] for repository `id` into the
   /// active HTTP edge's lock-free read-anywhere cache (Leap G5/S6b/G3). Returns `None` for lenders
   /// without an edge cache.
@@ -351,16 +361,92 @@ fn is_fresh_depth_one_v2_fetch(version: Version, request: &[u8], room: u64) -> b
   arguments.iter().all(|line| scan.apply(line.value)) && scan.is_fresh_depth_one()
 }
 
-/// Whether `request` requires deriving full-history reachability bitmaps (`derive_for_read`) and
-/// encoding pack fragments (`encode_for_fetch`) before serving.
+/// Format: protocol v0/v1 pkt-line prefix for a `want` line.
+const V0_WANT_PREFIX: &[u8] = b"want ";
+
+/// Format: protocol v0/v1 pkt-line prefix for a `have` line.
+const V0_HAVE_PREFIX: &[u8] = b"have ";
+
+/// Returns `true` when `request` is a valid protocol v2 `fetch` with no `have` lines (a fresh
+/// clone, filtered clone, shallow clone, or deepening without haves).
+fn is_fresh_v2_fetch(request: &[u8], room: u64) -> bool {
+  use slates_git::v2::fetch::Argument;
+  use slates_git::v2::request::{Arguments, Command, Request};
+
+  let mut admission = Admission::new(room);
+  let Ok(Request::Command(command)) = slates_git::v2::request::decode(request, &mut admission)
+  else {
+    return false;
+  };
+  if command.command() != Command::Fetch {
+    return false;
+  }
+  let Arguments::Fetch(arguments) = command.arguments else {
+    return false;
+  };
+  !arguments
+    .iter()
+    .any(|line| matches!(line.value, Argument::Have(_)))
+}
+
+/// Returns `true` when `request` is a valid protocol v0/v1 upload-pack request with at least one
+/// `want` line and zero `have` lines.
+fn is_fresh_v0_fetch(request: &[u8]) -> bool {
+  use slates_git::pktline::{self, Packet};
+
+  let mut rest = request;
+  let mut offset = 0_u64;
+  let mut has_want = false;
+  while !rest.is_empty() {
+    let Ok(Some((packet, consumed))) = pktline::read(rest, offset) else {
+      return false;
+    };
+    if let Packet::Data(line) = packet {
+      if line.starts_with(V0_HAVE_PREFIX) {
+        return false;
+      }
+      if line.starts_with(V0_WANT_PREFIX) {
+        has_want = true;
+      }
+    }
+    let Some(next) = rest.get(consumed..) else {
+      return false;
+    };
+    offset = offset.saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
+    rest = next;
+  }
+  has_want
+}
+
+/// Returns `true` when `request` at `version` is a fetch with empty `haves`.
+fn is_fresh_fetch(version: Version, request: &[u8], room: u64) -> bool {
+  match version {
+    Version::V2 => is_fresh_v2_fetch(request, room),
+    Version::V0 | Version::V1 => is_fresh_v0_fetch(request),
+  }
+}
+
+/// Whether `request` requires synchronous `derive_for_read` + `encode_for_fetch` before serving.
 ///
-/// A fresh single-tip `depth=1` protocol v2 fetch walks only the tip commit and its tree, never
-/// reads full-history `D(k)` reachability sets, and skips delta search
-/// (`PackPlan::shallow_snapshot`). Deferring `encode` avoids paying multi-second full-history
-/// derivation on initial shallow clones while any subsequent non-shallow or deepening fetch
-/// derives and encodes normally.
-pub(crate) fn needs_encode(version: Version, request: &[u8], room: u64) -> bool {
-  fetches(version, request) && !is_fresh_depth_one_v2_fetch(version, request, room)
+/// A fresh single-tip `depth=1` protocol v2 fetch walks only the tip commit and its tree.
+/// On packed repositories (`!has_unpacked_objects`), ALL fresh fetches (`haves.is_empty()` — full
+/// clones, blobless/filtered clones, shallow clones, single-branch clones) skip foreground
+/// derivation and trigger bounded background `derive_behind` instead (`git_encode` is already a
+/// no-op when every object lies packed); incremental fetches (`haves` non-empty) and repos with
+/// unpacked objects still wait on `encode`.
+pub(crate) fn needs_encode(
+  version: Version,
+  request: &[u8],
+  room: u64,
+  has_unpacked_objects: bool,
+) -> bool {
+  if !fetches(version, request) {
+    return false;
+  }
+  if is_fresh_depth_one_v2_fetch(version, request, room) {
+    return false;
+  }
+  has_unpacked_objects || !is_fresh_fetch(version, request, room)
 }
 
 /// A window an answer's read-through brought back or pinned (A-864 piece 3): its pack, where it ends there, and its
@@ -1399,8 +1485,11 @@ impl<L: StoreLender> Upload<L> {
         self.install_pack_hit(guard);
         return Ok(None);
       }
-      if needs_encode(self.version, &self.request, self.admitted) {
+      let unpacked = self.lender.has_unpacked_objects(self.repository);
+      if needs_encode(self.version, &self.request, self.admitted, unpacked) {
         self.lender.encode(self.repository).await;
+      } else {
+        self.lender.derive_behind(self.repository);
       }
     }
     let Self {

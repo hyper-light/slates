@@ -71,8 +71,8 @@ fn best_run<S: Graph>(graph: &S, want: S::Node, common: &[S::Node]) -> Option<Ru
         .flat_map(|have| graph.versions_at(green, *have))
         .filter(|version| *version <= through)
         .max()?;
-      let forward =
-        (after.saturating_add(1)..=through).all(|version| graph.fast_forward(green, version));
+      let forward = (after.saturating_add(1)..=through)
+        .all(|version| graph.fast_forward(green, version) && graph.brought_ready(green, version));
       forward.then_some(Run {
         green,
         after,

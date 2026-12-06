@@ -20,7 +20,7 @@ use super::learn::{Clock, Depth, Exchange, Levels, Rebuild, Window};
 use super::naming::{GitNaming, kind_of};
 use super::packed::{self, Base, Bases, InPack, Scratch};
 use super::positions::Positions;
-use super::push::{Push, Staged, StoredAt, stored_bytes};
+use super::push::{PackMeta, Push, PushReachability, Staged, StoredAt, stored_bytes};
 use super::rows::{self, CommitRow, ObjectRow};
 use reach::Sets;
 
@@ -673,6 +673,42 @@ pub struct RepositoryHeld {
   pub charged: u64,
 }
 
+/// Exact whole-repository reachability state maintained incrementally across [`Repository::commit`]
+/// without walking the object graph.
+///
+/// Invariant for `Exact { uncovered }`: every committed object in `0..next_position` is reachable
+/// from `live_heads ∪ uncovered`, where `live_heads` is the set of current head positions of all
+/// live refs in [`Repository::heads`]. When `uncovered` is empty, every object in the repository
+/// is proven reachable from live refs; during a non-atomic multi-ref push whose first ref lands
+/// the pack and whose remaining refs commit one by one, `uncovered` holds the yet-uncommitted tips
+/// so whole-repo fast paths stay closed until the final tip lands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WholeRepoReachable {
+  /// Every object in `0..next_position` is reachable from `live_heads ∪ uncovered`.
+  Exact { uncovered: BTreeSet<ObjectId> },
+  /// At least one ref delete, non-fast-forward rewrite, or push with unreachable objects occurred.
+  Unknown,
+}
+
+impl WholeRepoReachable {
+  /// Empty-repository initial state: zero objects exist, so `uncovered` is empty.
+  fn empty() -> Self {
+    Self::Exact {
+      uncovered: BTreeSet::new(),
+    }
+  }
+
+  /// Whether every object in `0..next_position` is proven reachable from live refs right now.
+  fn is_exact_and_covered(&self) -> bool {
+    matches!(self, Self::Exact { uncovered } if uncovered.is_empty())
+  }
+
+  /// Whether subsequent commits can still reach `is_exact_and_covered() == true`.
+  fn is_exact(&self) -> bool {
+    matches!(self, Self::Exact { .. })
+  }
+}
+
 /// A repository's records a commit changes, and the bytes its store holds ([`Repository::commit_state`]).
 #[cfg(test)]
 #[derive(Debug, PartialEq)]
@@ -692,7 +728,8 @@ pub(crate) struct CommitState {
   landings_charged: u64,
   unsettled: VecDeque<u64>,
   kinds: BTreeMap<u64, (u64, Kind)>,
-  packs: BTreeMap<ContentId, u64>,
+  packs: BTreeMap<ContentId, PackMeta>,
+  whole_repo_reachable: WholeRepoReachable,
   used: u64,
 }
 
@@ -731,9 +768,12 @@ pub struct Repository {
   /// that green's version (A-722: kept beside the rows, which no longer carry it, so a push can write its rows before it
   /// lands).
   /// The packs its rows name (A-722's record v4: an object a push brought is read where it lies in the push's pack,
-  /// held once as content), each one's length by its identity: what a row's offset is read against. One entry a
-  /// landing that brought a pack.
-  packs: BTreeMap<ContentId, u64>,
+  /// held once as content), each with its immutable [`PackMeta`]. One entry a landing that brought a pack.
+  packs: BTreeMap<ContentId, PackMeta>,
+  /// Exact whole-repository reachability state across committed landings (starts exact/empty on an
+  /// empty repository; stays exact while only Create/Fast-Forward moves land with zero unreachable
+  /// objects).
+  whole_repo_reachable: WholeRepoReachable,
   /// The buffers its objects are read from their packs with, and the objects read lately (`packed::Scratch`), held to
   /// its largest pack's length; in a cell because a read is a look, not a change.
   reading: RefCell<Scratch>,
@@ -817,6 +857,7 @@ impl Repository {
       landings: BTreeMap::new(),
       kinds: BTreeMap::new(),
       packs: BTreeMap::new(),
+      whole_repo_reachable: WholeRepoReachable::empty(),
       reading: RefCell::new(Scratch::default()),
       last_deltas: std::cell::Cell::new(0),
       last_found_kept: std::cell::Cell::new(false),
@@ -1036,7 +1077,7 @@ impl Repository {
     match row.pack {
       Some(packed) => StoredAt::InPack(InPack {
         pack: content,
-        len: self.packs.get(&content).copied().unwrap_or(0),
+        len: self.packs.get(&content).map_or(0, |meta| meta.len),
         offset: packed.offset,
       }),
       None => StoredAt::Whole(content),
@@ -1183,6 +1224,7 @@ impl Repository {
       unsettled: self.unsettled.clone(),
       kinds: self.kinds.clone(),
       packs: self.packs.clone(),
+      whole_repo_reachable: self.whole_repo_reachable.clone(),
       used: store.used(),
     }
   }
@@ -1280,7 +1322,44 @@ impl Repository {
   /// The packs the repository's objects lie in, each with its length (goal 93 item 2a: what a fetch or an encoding
   /// reads, made resident before it begins).
   pub fn packs(&self) -> impl Iterator<Item = (ContentId, u64)> + '_ {
-    self.packs.iter().map(|(pack, len)| (*pack, *len))
+    self.packs.iter().map(|(pack, meta)| (*pack, meta.len))
+  }
+
+  /// The packs the repository's objects lie in, each with its immutable [`PackMeta`].
+  pub fn pack_metas(&self) -> impl Iterator<Item = (ContentId, PackMeta)> + '_ {
+    self.packs.iter().map(|(pack, meta)| (*pack, *meta))
+  }
+
+  /// When the repository's packed objects live in exactly one packfile, returns its content id and
+  /// [`PackMeta`]; returns `None` for zero or multiple packs.
+  pub fn single_pack(&self) -> Option<(ContentId, PackMeta)> {
+    if self.packs.len() != 1 {
+      return None;
+    }
+    self.packs.iter().next().map(|(pack, meta)| (*pack, *meta))
+  }
+
+  /// Whether every committed object in `0..next_position` is proven reachable from the
+  /// repository's live ref heads with zero deletions, non-fast-forward rewrites, or unreachable
+  /// objects.
+  pub fn whole_repo_reachable(&self) -> bool {
+    self.whole_repo_reachable.is_exact_and_covered()
+  }
+
+  /// Whether subsequent commits can still reach `whole_repo_reachable() == true` (false once any
+  /// ref delete, non-fast-forward rewrite, or unreachable object has occurred).
+  pub fn can_be_whole_repo_reachable(&self) -> bool {
+    self.whole_repo_reachable.is_exact()
+  }
+
+  /// Number of live refs currently pointing to an object head across all greens (`head_entries`).
+  pub fn live_ref_count(&self) -> usize {
+    self.head_entries
+  }
+
+  /// Distinct object positions currently pointed to by at least one live ref.
+  pub fn live_head_positions(&self) -> impl Iterator<Item = u64> + '_ {
+    self.heads.keys().copied()
   }
 
   /// The bytes of the indexed object whose row is `row`, naming `content` ([`Repository::read_stored`]).
@@ -2125,6 +2204,7 @@ impl Repository {
       self.landings.insert(base, landed);
     }
     self.record_push_packs(push, positions.len());
+    self.update_whole_repo_reachable(push, moves, positions.is_empty());
     self.kinds.extend(
       kinds
         .into_iter()
@@ -2317,10 +2397,10 @@ impl Repository {
     if positions == 0 {
       return;
     }
-    if let Some((pack, len)) = push.stored_pack() {
-      self.packs.insert(pack, len);
+    if let Some((pack, meta)) = push.pack_meta() {
+      self.packs.insert(pack, meta);
       self.largest = self.largest.max(push.largest());
-      self.largest_pack = self.largest_pack.max(len);
+      self.largest_pack = self.largest_pack.max(meta.len);
       let budget = self.largest_pack_budget();
       self.reading.get_mut().recent().set_budget(budget);
     } else {
@@ -2328,6 +2408,35 @@ impl Repository {
     }
     if push.has_loose() {
       self.unpacked_objects = self.unpacked_objects.saturating_add(1);
+    }
+  }
+
+  /// Updates [`Self::whole_repo_reachable`] after a commit's rows have been adopted: any Delete or
+  /// non-fast-forward Rewrite flips to [`WholeRepoReachable::Unknown`]; new positions merge their
+  /// zero-indegree roots into `uncovered` (or flip to `Unknown` on `HasUnreachable`); committed
+  /// ref tips are then removed from `uncovered`.
+  fn update_whole_repo_reachable(&mut self, push: &Push, moves: &[Move], positions_empty: bool) {
+    let WholeRepoReachable::Exact { uncovered } = &mut self.whole_repo_reachable else {
+      return;
+    };
+    let only_create_or_ff = moves
+      .iter()
+      .all(|mv| mv.to().is_some() && (mv.from_head().is_none() || mv.is_fast_forward()));
+    if !only_create_or_ff {
+      self.whole_repo_reachable = WholeRepoReachable::Unknown;
+      return;
+    }
+    if !positions_empty {
+      match push.reachability() {
+        PushReachability::Roots(roots) => uncovered.extend(roots.iter().copied()),
+        PushReachability::HasUnreachable => {
+          self.whole_repo_reachable = WholeRepoReachable::Unknown;
+          return;
+        }
+      }
+    }
+    for tip in moves.iter().filter_map(Move::to) {
+      uncovered.remove(&tip);
     }
   }
 
@@ -2980,6 +3089,7 @@ impl Repository {
       landings: self.landings.clone(),
       kinds: self.kinds.clone(),
       packs: self.packs.clone(),
+      whole_repo_reachable: self.whole_repo_reachable.clone(),
       reading: RefCell::new(Scratch::default()),
       last_deltas: std::cell::Cell::new(0),
       last_found_kept: std::cell::Cell::new(false),
@@ -3937,7 +4047,7 @@ impl Repository {
 
   /// The position the next object new to the repository gets: every position below it is given
   /// (A-665: the hook's view shows every object the repository holds).
-  pub(super) fn next_position(&self) -> u64 {
+  pub fn next_position(&self) -> u64 {
     self.next_position
   }
 

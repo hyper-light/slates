@@ -234,6 +234,22 @@ impl StoreLender for ShardStores {
     super::git_encode::encode_for_fetch(id).await;
   }
 
+  fn has_unpacked_objects(&self, id: RepositoryId) -> bool {
+    crate::state::with_state_counted(|state| {
+      state
+        .vcs_stores
+        .git_ref(id)
+        .is_some_and(|(_, store)| store.repository.has_unpacked_objects())
+    })
+    .unwrap_or(false)
+  }
+
+  fn derive_behind(&mut self, id: RepositoryId) {
+    let _ = crate::state::with_state_counted(|state| {
+      super::git_derive::derive_behind(state, id);
+    });
+  }
+
   fn publish_ref_snapshot(
     &mut self,
     id: RepositoryId,

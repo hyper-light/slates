@@ -27,7 +27,7 @@ use slates_vcs::{ContentId, ContentStore, Index, NewRow};
 use super::super::hook_view::Quantum;
 use super::super::learn::Clock;
 use super::super::naming::kind_of;
-use super::super::push::{Push, Staged, StoredAt};
+use super::super::push::{PrecomputedEntry, Push, Staged, StoredAt};
 use super::super::rows::{self, ObjectRow};
 use super::{GenerationMap, ObjectIdBuildHasher, Repository, StoreRefused};
 use crate::object_name::{Kind, ObjectId};
@@ -474,18 +474,18 @@ impl Repository {
     Ok(BatchOutcome::Transitioned)
   }
 
-  /// Resolves `(raw_len, crc, base)` for a pack-placed entry, recording any away window before
-  /// returning `Malformed`.
+  /// Resolves `(InPackFresh, external_ref)` for a pack-placed entry, recording any away window
+  /// before returning `Malformed`.
   fn entry_for_placed(
     &self,
     store: &ContentStore,
     push: &Push,
     id: &ObjectId,
     offset: u64,
-    precomputed: Option<(u64, u32, Option<ObjectId>)>,
-  ) -> Result<InPackFresh, StoreRefused> {
+    precomputed: Option<PrecomputedEntry>,
+  ) -> Result<(InPackFresh, bool), StoreRefused> {
     match push.entry_of_placed(store, id, offset, precomputed) {
-      Ok(Some((len, crc, base))) => Ok((offset, len, crc, base)),
+      Ok(Some((len, crc, base, external_ref))) => Ok(((offset, len, crc, base), external_ref)),
       Ok(None) => Err(StoreRefused::Malformed { id: *id }),
       Err(waited) => {
         self.wait_for(waited);
@@ -501,13 +501,16 @@ impl Repository {
   fn stored_for_row(
     &self,
     store: &ContentStore,
-    push: &Push,
+    push: &mut Push,
     id: &ObjectId,
   ) -> Result<(ContentId, Option<InPackFresh>), StoreRefused> {
     match push.stored(id) {
       Some(StoredAt::Whole(content)) => Ok((content, None)),
       Some(StoredAt::InPack(place)) => match push.entry_of(store, id) {
-        Ok(Some((len, crc, base))) => Ok((place.pack, Some((place.offset, len, crc, base)))),
+        Ok(Some((len, crc, base, external_ref))) => {
+          push.note_external_ref_deltas(external_ref);
+          Ok((place.pack, Some((place.offset, len, crc, base))))
+        }
         Ok(None) => Err(StoreRefused::Malformed { id: *id }),
         Err(waited) => {
           self.wait_for(waited);
@@ -643,7 +646,7 @@ impl Repository {
   fn rows_batch(
     &self,
     store: &mut ContentStore,
-    push: &Push,
+    push: &mut Push,
     step: &mut Step,
     stride: usize,
   ) -> Result<BatchOutcome, StoreRefused> {
@@ -691,7 +694,7 @@ impl Repository {
   fn rows_placed_batch(
     &self,
     store: &mut ContentStore,
-    push: &Push,
+    push: &mut Push,
     pack_id: ContentId,
     (fresh, at, positions, fork): (
       &[FreshItem],
@@ -705,27 +708,35 @@ impl Repository {
       .checked_sub(1)
       .and_then(|prev| fresh.get(prev))
       .map(|item| item.id);
-    let mut placed_iter = push.placed_after(cursor.as_ref());
     let mut ran = 0usize;
-    while ran < stride {
-      let Some(item) = fresh.get(*at).copied() else {
-        break;
-      };
-      let Some((_, _, len, offset, precomputed)) =
-        placed_iter.find(|(placed_id, ..)| *placed_id == item.id)
-      else {
-        return Err(StoreRefused::Unreadable { id: item.id });
-      };
-      let entry = self.entry_for_placed(store, push, &item.id, offset, precomputed)?;
-      self.rows_of(
-        store,
-        push,
-        positions,
-        (item, pack_id, len, Some(entry)),
-        fork,
-      )?;
-      *at = at.saturating_add(1);
-      ran = ran.saturating_add(1);
+    let mut has_external = false;
+    {
+      let mut placed_iter = push.placed_after(cursor.as_ref());
+      while ran < stride {
+        let Some(item) = fresh.get(*at).copied() else {
+          break;
+        };
+        let Some((_, _, len, offset, precomputed)) =
+          placed_iter.find(|(placed_id, ..)| *placed_id == item.id)
+        else {
+          return Err(StoreRefused::Unreadable { id: item.id });
+        };
+        let (entry, external_ref) =
+          self.entry_for_placed(store, push, &item.id, offset, precomputed)?;
+        has_external |= external_ref;
+        self.rows_of(
+          store,
+          push,
+          positions,
+          (item, pack_id, len, Some(entry)),
+          fork,
+        )?;
+        *at = at.saturating_add(1);
+        ran = ran.saturating_add(1);
+      }
+    }
+    if has_external {
+      push.note_external_ref_deltas(true);
     }
     Ok(ran)
   }
@@ -734,7 +745,7 @@ impl Repository {
   fn rows_mixed_batch(
     &self,
     store: &mut ContentStore,
-    push: &Push,
+    push: &mut Push,
     (fresh, at, positions, fork): (
       &[FreshItem],
       &mut usize,

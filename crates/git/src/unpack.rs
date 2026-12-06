@@ -270,6 +270,8 @@ pub struct Unpacked {
   pub objects: Vec<Object>,
   /// Its trailer.
   pub checksum: ObjectId,
+  /// Whether any `REF_DELTA` entry resolved against an external base outside the pack (thin pack).
+  pub has_external_ref_deltas: bool,
 }
 
 /// Where a reader's objects go as each resolves, and where a delta's base is read back from (A-719 part 2; §4.17.1, a
@@ -451,6 +453,7 @@ impl Unpacked {
       Kept {
         objects,
         checksum: self.checksum,
+        has_external_ref_deltas: self.has_external_ref_deltas,
       },
       held,
     )
@@ -479,6 +482,8 @@ pub struct Kept {
   pub objects: Vec<Placed>,
   /// Its trailer.
   pub checksum: ObjectId,
+  /// Whether any `REF_DELTA` entry resolved against an external base outside the pack (thin pack).
+  pub has_external_ref_deltas: bool,
 }
 
 /// Why bytes are not a pack, or not one this reader could resolve within its admission. Each names where it stopped,
@@ -905,6 +910,8 @@ pub struct Reader<'index, L: Locate + ?Sized = NoIndex> {
   /// The hasher every object is named with, made fresh in place for each ([`Hasher::name`]); in a cell, since naming is
   /// a look at what was read.
   naming: core::cell::RefCell<Hasher>,
+  /// Whether any `REF_DELTA` in this pack resolved against an outside base (thin pack).
+  used_outside: bool,
 }
 
 /// A clock that never moves: a turn under it is never spent, so it resolves to the end ([`Reader::finish_into`]).
@@ -978,6 +985,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       inflating: Vec::new(),
       making: Vec::new(),
       naming: core::cell::RefCell::new(Hasher::raw(format)),
+      used_outside: false,
     }
   }
 
@@ -1038,6 +1046,11 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     matches!(self.stage, Stage::Done(_))
   }
 
+  /// Whether any `REF_DELTA` entry resolved against an external base outside the pack (thin pack).
+  pub fn has_external_ref_deltas(&self) -> bool {
+    self.used_outside
+  }
+
   /// Ends the pack: refused unless its trailer has been read; then resolves the waiting deltas and answers every object
   /// in pack order. Every base must be one of the pack's own objects.
   pub fn finish(self, admission: &mut Admission) -> Result<Unpacked, Refusal> {
@@ -1068,6 +1081,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     Ok(Unpacked {
       objects,
       checksum: kept.checksum,
+      has_external_ref_deltas: kept.has_external_ref_deltas,
     })
   }
 
@@ -1131,7 +1145,11 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         chain: resolved.chain,
       });
     }
-    Ok(Kept { objects, checksum })
+    Ok(Kept {
+      objects,
+      checksum,
+      has_external_ref_deltas: self.used_outside,
+    })
   }
 
   /// [`Reader::read_into`] deferring SHA-1DC/SHA-256 naming of `Whole` and `OfsDelta` entries into
@@ -2284,6 +2302,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       admission.release(hold);
       return Ok(false);
     };
+    self.used_outside = true;
     let prev = core::mem::replace(
       &mut record.state,
       State::PendingName(PendingName {
@@ -2406,6 +2425,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let Some((kind, content)) = keep.object(&id) else {
       return Ok(false);
     };
+    self.used_outside = true;
     let (content, hold) = held_while(admission, |admission| {
       admission
         .charge(to_u64(content.len()))

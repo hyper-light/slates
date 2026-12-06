@@ -46,6 +46,157 @@ std::thread_local! {
 /// store, so no store identity names it.
 const OWN_PACK: ContentId = ContentId([0; 32]);
 
+/// Format: 12-byte Git packfile header (`"PACK"`, 4-byte version, 4-byte object count).
+const PACK_HEADER_LEN: usize = 12;
+
+/// Format: byte offset of the big-endian `u32` entry count within a Git packfile header.
+const PACK_COUNT_OFFSET: usize = 8;
+
+/// Format: byte width of the big-endian `u32` entry count within a Git packfile header.
+const PACK_COUNT_LEN: usize = core::mem::size_of::<u32>();
+
+/// Derived: bit width of each word in a compact 1-bit-per-object reachability bitset.
+const BITSET_WORD_BITS: usize = u64::BITS as usize;
+
+/// Immutable facts of a landed Git packfile needed to decide whether its raw bytes can be streamed
+/// verbatim without re-packing (R1/R4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackMeta {
+  /// Total byte length of the stored packfile (header + entries + trailer).
+  pub len: u64,
+  /// Entry count declared in the packfile's 12-byte header.
+  pub entry_count: u64,
+  /// Whether any entry in the packfile resolved a `REF_DELTA` against an external base outside the
+  /// packfile (thin pack).
+  pub has_external_ref_deltas: bool,
+}
+
+/// Exact DAG zero-indegree reachability summary of the new objects carried by a [`Push`].
+///
+/// Because Git objects form a finite cryptographic DAG (SHA-1DC / SHA-256), every new object in a
+/// push is reachable from a set of committed ref tips `T` if and only if every zero-indegree new
+/// object belongs to `T`. Defaults to [`PushReachability::HasUnreachable`] so any unverified push
+/// fails closed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PushReachability {
+  /// Every new object in the push is reachable from `roots` (the zero-indegree new objects).
+  Roots(Vec<ObjectId>),
+  /// At least one new object is unreachable from the push's target tips, or reachability was not
+  /// proven.
+  #[default]
+  HasUnreachable,
+}
+
+/// Marks bit `index` in a compact `u64` bitset.
+fn mark_bit(bits: &mut [u64], index: usize) {
+  let word = index / BITSET_WORD_BITS;
+  let bit = index % BITSET_WORD_BITS;
+  if let Some(slot) = bits.get_mut(word) {
+    *slot |= 1_u64 << bit;
+  }
+}
+
+/// Returns whether bit `index` is set in a compact `u64` bitset.
+fn is_bit_set(bits: &[u64], index: usize) -> bool {
+  let word = index / BITSET_WORD_BITS;
+  let bit = index % BITSET_WORD_BITS;
+  bits
+    .get(word)
+    .is_some_and(|slot| (*slot & (1_u64 << bit)) != 0)
+}
+
+/// Stepped 1-bit-per-object zero-indegree reachability scan over a [`Push`]'s newly placed objects
+/// for deterministic replay recovery (`GitReplay::Stage::Reachability`), reading one tree per unit.
+#[derive(Debug)]
+pub struct PushReachabilityScan {
+  /// Sorted ids of all new objects placed in the push.
+  ids: Vec<ObjectId>,
+  /// Compact 1-bit-per-object bitset marking every object in `ids` referenced by another object in
+  /// the push.
+  referenced: Vec<u64>,
+  /// Tree object ids remaining to scan from the push's pack, one per unit.
+  trees: Vec<ObjectId>,
+  /// Next index in `trees`.
+  next_tree: usize,
+  /// Maximum bytes that may be allocated for the resulting `roots` list.
+  room: u64,
+  /// Set when reading or parsing any tree fails, forcing a fail-closed `HasUnreachable` result.
+  failed: bool,
+}
+
+impl PushReachabilityScan {
+  /// Marks `target` as referenced if it belongs to `self.ids`.
+  fn mark_target(&mut self, target: &ObjectId) {
+    if let Ok(index) = self.ids.binary_search(target) {
+      mark_bit(&mut self.referenced, index);
+    }
+  }
+
+  /// Advances the scan by one tree object, returning `Some(reachability)` once every tree has been
+  /// scanned (or immediately on failure).
+  pub fn step(
+    &mut self,
+    push: &Push,
+    store: &ContentStore,
+    outside: &dyn Bases,
+  ) -> Option<PushReachability> {
+    if self.failed {
+      return Some(PushReachability::HasUnreachable);
+    }
+    let Some(tree_id) = self.trees.get(self.next_tree).copied() else {
+      return Some(self.finish());
+    };
+    self.next_tree = self.next_tree.saturating_add(1);
+    let Some(Ok(bytes)) = push.bytes(store, outside, &tree_id) else {
+      self.failed = true;
+      return Some(PushReachability::HasUnreachable);
+    };
+    if !mark_tree_object_edges(self, &bytes, push.format()) {
+      self.failed = true;
+      return Some(PushReachability::HasUnreachable);
+    }
+    None
+  }
+
+  /// Collects all unreferenced ids from `self.ids`, bounded by `self.room`.
+  fn finish(&self) -> PushReachability {
+    let mut admission = Admission::new(self.room);
+    let mut roots = Vec::new();
+    for (index, id) in self.ids.iter().enumerate() {
+      if is_bit_set(&self.referenced, index) {
+        continue;
+      }
+      if admission.charge_items::<ObjectId>(1).is_err() {
+        return PushReachability::HasUnreachable;
+      }
+      roots.push(*id);
+    }
+    PushReachability::Roots(roots)
+  }
+}
+
+/// Scans every non-submodule entry of `bytes` and marks targets present in `scan`; returns `false`
+/// on any malformed tree entry.
+fn mark_tree_object_edges(
+  scan: &mut PushReachabilityScan,
+  bytes: &[u8],
+  format: ObjectFormat,
+) -> bool {
+  for entry in crate::objects::tree::entries(bytes, format) {
+    let Ok(entry) = entry else {
+      return false;
+    };
+    if entry.kind() == Kind::Commit {
+      continue;
+    }
+    let Some(target) = entry.object_id(format) else {
+      return false;
+    };
+    scan.mark_target(&target);
+  }
+  true
+}
+
 /// Objects coming into a repository from outside (module docs): a pack as a reader resolves it (A-608's `unpack`), an
 /// import's loose objects (piece 15). The store depends on this trait and on no reader's module.
 pub trait Entries {
@@ -301,8 +452,9 @@ pub struct HeldObject {
   pub at: HeldAt,
 }
 
-/// Precomputed raw entry span, IEEE CRC32, and optional delta base id for a placed pack object.
-pub(crate) type PrecomputedEntry = (u64, u32, Option<ObjectId>);
+/// Precomputed raw entry span, IEEE CRC32, optional delta base id, and whether the delta base lies
+/// outside the packfile (thin-pack `REF_DELTA`) for a placed pack object.
+pub(crate) type PrecomputedEntry = (u64, u32, Option<ObjectId>, bool);
 
 /// One placed pack object yielded by [`Push::placed_after`].
 pub(crate) type PlacedRecord = (ObjectId, u8, u64, u64, Option<PrecomputedEntry>);
@@ -442,6 +594,17 @@ pub struct Push {
   pack: Option<slates_vcs::Writing>,
   /// The bytes of the pack put so far.
   pack_len: u64,
+  /// Leading 12 bytes of the incoming packfile captured in [`Push::extend_pack`] so the pack
+  /// header's entry count is known without re-reading the first window.
+  pack_header: [u8; PACK_HEADER_LEN],
+  /// Valid prefix length captured in [`Push::pack_header`], up to [`PACK_HEADER_LEN`].
+  pack_header_len: usize,
+  /// Whether any entry in this push's pack resolved a `REF_DELTA` against an external base outside
+  /// the packfile.
+  has_external_ref_deltas: bool,
+  /// Exact zero-indegree DAG reachability summary of this push's new objects; defaults to
+  /// [`PushReachability::HasUnreachable`] until proven by connectivity checking or replay scan.
+  reachability: PushReachability,
   /// Whether its pack's put brings back each window the store holds let go ([`Push::bringing_back`]).
   pack_whole: bool,
   /// The objects of `pack`, by name. One entry an object: what names it to where it lies.
@@ -496,6 +659,10 @@ impl Push {
       staged: None,
       pack: None,
       pack_len: 0,
+      pack_header: [0; PACK_HEADER_LEN],
+      pack_header_len: 0,
+      has_external_ref_deltas: false,
+      reachability: PushReachability::HasUnreachable,
       pack_whole: false,
       placed: BTreeMap::new(),
       entries: BTreeMap::new(),
@@ -619,8 +786,8 @@ impl Push {
     (raw_len_u32, crc, 0, EntryTag::DeltaSpilled)
   }
 
-  /// Decodes precomputed `(raw_len, crc, base)` from a compact [`Placed`] record, returning `None`
-  /// for `EntryTag::Fallback` or if a spilled side-map entry is absent.
+  /// Decodes precomputed `(raw_len, crc, base, external_ref)` from a compact [`Placed`] record,
+  /// returning `None` for `EntryTag::Fallback` or if a spilled side-map entry is absent.
   fn decode_entry(&self, placed: &Placed) -> Option<PrecomputedEntry> {
     if placed.entry_tag == EntryTag::Fallback {
       return None;
@@ -630,16 +797,21 @@ impl Push {
     } else {
       u64::from(placed.raw_len)
     };
-    let base = match placed.entry_tag {
+    let (base, external_ref) = match placed.entry_tag {
       EntryTag::Fallback => return None,
-      EntryTag::Whole => None,
+      EntryTag::Whole => (None, false),
       EntryTag::DeltaBack => {
         let base_off = placed.offset.checked_sub(u64::from(placed.delta_back))?;
-        Some(*self.entries.get(&base_off)?)
+        (Some(*self.entries.get(&base_off)?), false)
       }
-      EntryTag::DeltaSpilled => Some(*self.delta_bases.get(&placed.offset)?),
+      EntryTag::DeltaSpilled => {
+        let base_id = *self.delta_bases.get(&placed.offset)?;
+        let external =
+          !self.placed.contains_key(&base_id) && !self.passed_over.contains_key(&base_id);
+        (Some(base_id), external)
+      }
     };
-    Some((raw_len, placed.crc, base))
+    Some((raw_len, placed.crc, base, external_ref))
   }
 
   /// Stores a parsed commit in `self.commits`, appending its parent ids to the flat
@@ -857,6 +1029,19 @@ impl Push {
       }
     });
     store.put_window(writing, bytes)?;
+    if self.pack_header_len < PACK_HEADER_LEN {
+      let take = PACK_HEADER_LEN
+        .saturating_sub(self.pack_header_len)
+        .min(bytes.len());
+      let end = self.pack_header_len.saturating_add(take);
+      if let (Some(dst), Some(src)) = (
+        self.pack_header.get_mut(self.pack_header_len..end),
+        bytes.get(..take),
+      ) {
+        dst.copy_from_slice(src);
+        self.pack_header_len = end;
+      }
+    }
     self.pack_len = self.pack_len.saturating_add(crate::to_u64(bytes.len()));
     let kept = writing
       .kept_windows()
@@ -1280,8 +1465,100 @@ impl Push {
   }
 
   /// Whether the push holds an object of its own pack.
-  pub(crate) fn has_placed(&self) -> bool {
+  pub fn has_placed(&self) -> bool {
     !self.placed.is_empty()
+  }
+
+  /// Notes whether this push's incoming pack resolved any `REF_DELTA` against an external base
+  /// outside the packfile (thin pack).
+  pub fn note_external_ref_deltas(&mut self, external: bool) {
+    self.has_external_ref_deltas |= external;
+  }
+
+  /// Records the exact zero-indegree DAG reachability summary proven for this push's new objects.
+  pub fn set_reachability(&mut self, reachability: PushReachability) {
+    self.reachability = reachability;
+  }
+
+  /// The exact zero-indegree DAG reachability summary proven for this push's new objects.
+  pub fn reachability(&self) -> &PushReachability {
+    &self.reachability
+  }
+
+  /// Entry count declared in this push's 12-byte packfile header, falling back to `entries.len()`.
+  fn pack_entry_count(&self) -> u64 {
+    if self.pack_header_len < PACK_HEADER_LEN {
+      return crate::to_u64(self.entries.len());
+    }
+    let count_bytes: [u8; PACK_COUNT_LEN] = self
+      .pack_header
+      .get(PACK_COUNT_OFFSET..PACK_HEADER_LEN)
+      .and_then(|slice| slice.try_into().ok())
+      .unwrap_or([0; PACK_COUNT_LEN]);
+    u64::from(u32::from_be_bytes(count_bytes))
+  }
+
+  /// Stored pack identity and immutable [`PackMeta`] once [`Push::finish_pack`] has finalized it.
+  pub fn pack_meta(&self) -> Option<(ContentId, PackMeta)> {
+    let (pack, len) = self.stored_pack?;
+    Some((
+      pack,
+      PackMeta {
+        len,
+        entry_count: self.pack_entry_count(),
+        has_external_ref_deltas: self.has_external_ref_deltas,
+      },
+    ))
+  }
+
+  /// Begins a stepped 1-bit-per-object zero-indegree reachability scan over this push's newly
+  /// placed objects (used by deterministic replay recovery).
+  pub fn reachability_scan(&self, room: u64) -> PushReachabilityScan {
+    let ids: Vec<ObjectId> = self.placed.keys().copied().collect();
+    let words = ids.len().div_ceil(BITSET_WORD_BITS);
+    let mut scan = PushReachabilityScan {
+      ids,
+      referenced: vec![0_u64; words],
+      trees: self
+        .placed
+        .iter()
+        .filter(|(_, placed)| super::kind_of(placed.number) == Some(Kind::Tree))
+        .map(|(id, _)| *id)
+        .collect(),
+      next_tree: 0,
+      room,
+      failed: false,
+    };
+    for arrived in self.commits.values() {
+      scan.mark_target(&arrived.tree);
+      for parent in self.commit_parents(arrived) {
+        scan.mark_target(parent);
+      }
+    }
+    for (target, _) in self.tags.values() {
+      scan.mark_target(target);
+    }
+    scan
+  }
+
+  /// Computes exact zero-indegree DAG reachability over this push's newly placed objects directly
+  /// from already-inflated unpacked objects (used by single-pass `replay_pack` without re-reading
+  /// trees from the pack).
+  pub fn reachability_from_objects(
+    &self,
+    objects: &[crate::unpack::Object],
+    room: u64,
+  ) -> PushReachability {
+    let mut scan = self.reachability_scan(room);
+    for object in objects {
+      if object.kind != Kind::Tree || !self.placed.contains_key(&object.id) {
+        continue;
+      }
+      if !mark_tree_object_edges(&mut scan, &object.content, self.format) {
+        return PushReachability::HasUnreachable;
+      }
+    }
+    scan.finish()
   }
 
   /// Where the object held under `id` is in the content store: its own content, for one held whole; where its entry
@@ -1325,25 +1602,35 @@ impl Push {
     Some((offset, raw_len))
   }
 
-  /// Resolves the base object id named by `representation` within the push's pack.
-  fn entry_base(&self, representation: crate::entry::Representation) -> Option<Option<ObjectId>> {
+  /// Resolves the base object id named by `representation` within the push's pack, paired with
+  /// whether it is a `REF_DELTA` whose base lies outside the packfile.
+  fn entry_base(
+    &self,
+    representation: crate::entry::Representation,
+  ) -> Option<(Option<ObjectId>, bool)> {
     match representation {
-      crate::entry::Representation::Whole(_) => Some(None),
-      crate::entry::Representation::OfsDelta { base } => Some(Some(*self.entries.get(&base)?)),
-      crate::entry::Representation::RefDelta { base } => Some(Some(base)),
+      crate::entry::Representation::Whole(_) => Some((None, false)),
+      crate::entry::Representation::OfsDelta { base } => {
+        Some((Some(*self.entries.get(&base)?), false))
+      }
+      crate::entry::Representation::RefDelta { base } => {
+        let external = !self.placed.contains_key(&base) && !self.passed_over.contains_key(&base);
+        Some((Some(base), external))
+      }
     }
   }
 
   /// What a row keeps of placed object `id`'s entry in the push's pack (A-864, `rows::PackedRow`): its raw length, to the
-  /// next entry or the pack's trailer; the CRC32 of those raw bytes; and for a delta, the object it is a delta against
-  /// (an offset delta's by the entry it names, a reference delta's by its name). Returns `Err(waited)` when any window
-  /// spanning `[offset, end)` (header or body) is let go in the content store, and `Ok(None)` for an unplaced object or
-  /// genuinely missing/malformed pack bytes.
+  /// next entry or the pack's trailer; the CRC32 of those raw bytes; for a delta, the object it is a delta against
+  /// (an offset delta's by the entry it names, a reference delta's by its name); and whether a `REF_DELTA` names an
+  /// external base outside the packfile. Returns `Err(waited)` when any window spanning `[offset, end)` (header or
+  /// body) is let go in the content store, and `Ok(None)` for an unplaced object or genuinely missing/malformed pack
+  /// bytes.
   pub(crate) fn entry_of(
     &self,
     store: &ContentStore,
     id: &ObjectId,
-  ) -> Result<Option<(u64, u32, Option<ObjectId>)>, packed::Waited> {
+  ) -> Result<Option<PrecomputedEntry>, packed::Waited> {
     let Some(placed) = self.placed.get(id) else {
       return Ok(None);
     };
@@ -1351,19 +1638,19 @@ impl Push {
     self.entry_of_placed(store, id, placed.offset, entry)
   }
 
-  /// Resolves `(raw_len, crc, base)` for a known placed entry `(id, offset, precomputed)`: serves
-  /// directly from `precomputed` without reading pack windows or re-hashing raw bytes, while
-  /// preserving let-go window detection on landed packs and fallback computation for callers that
-  /// did not unpack through `unpack::Reader`.
+  /// Resolves `(raw_len, crc, base, external_ref)` for a known placed entry
+  /// `(id, offset, precomputed)`: serves directly from `precomputed` without reading pack windows
+  /// or re-hashing raw bytes, while preserving let-go window detection on landed packs and fallback
+  /// computation for callers that did not unpack through `unpack::Reader`.
   pub(crate) fn entry_of_placed(
     &self,
     store: &ContentStore,
     id: &ObjectId,
     offset: u64,
-    precomputed: Option<(u64, u32, Option<ObjectId>)>,
-  ) -> Result<Option<(u64, u32, Option<ObjectId>)>, packed::Waited> {
+    precomputed: Option<PrecomputedEntry>,
+  ) -> Result<Option<PrecomputedEntry>, packed::Waited> {
     let resolved = match precomputed {
-      Some((raw_len, crc, base)) => {
+      Some((raw_len, crc, base, external_ref)) => {
         if self.unlanded.is_empty()
           && let Some((pack, len)) = self.stored_pack
         {
@@ -1372,7 +1659,7 @@ impl Push {
         self
           .precomputed_entry_crcs
           .set(self.precomputed_entry_crcs.get().saturating_add(1));
-        (raw_len, crc, base)
+        (raw_len, crc, base, external_ref)
       }
       None => {
         let Some(computed) = self.compute_entry_of(store, id)? else {
@@ -1386,6 +1673,7 @@ impl Push {
       resolved.0,
       resolved.1 ^ u32::from(MISKEEP_NEXT_CRC.with(|next| next.replace(false))),
       resolved.2,
+      resolved.3,
     );
     Ok(Some(resolved))
   }
@@ -1424,13 +1712,14 @@ impl Push {
     Ok(())
   }
 
-  /// Fallback computation of `(raw_len, crc, base)` by reading the entry's header and hashing its
-  /// raw pack bytes for callers that admitted placed objects without unpack-time metadata.
+  /// Fallback computation of `(raw_len, crc, base, external_ref)` by reading the entry's header
+  /// and hashing its raw pack bytes for callers that admitted placed objects without unpack-time
+  /// metadata.
   fn compute_entry_of(
     &self,
     store: &ContentStore,
     id: &ObjectId,
-  ) -> Result<Option<(u64, u32, Option<ObjectId>)>, packed::Waited> {
+  ) -> Result<Option<PrecomputedEntry>, packed::Waited> {
     let Some((offset, raw_len)) = self.entry_span(id) else {
       return Ok(None);
     };
@@ -1442,14 +1731,14 @@ impl Push {
     let Some(header) = read_entry_header(source, place, raw_len, self.format)? else {
       return Ok(None);
     };
-    let Some(base) = self.entry_base(header.representation) else {
+    let Some((base, external_ref)) = self.entry_base(header.representation) else {
       return Ok(None);
     };
     let crc = match packed::raw_crc(source, place, raw_len) {
       Ok(crc) => crc,
       Err(refused) => return refused.waited().map_or(Ok(None), Err),
     };
-    Ok(Some((raw_len, crc, base)))
+    Ok(Some((raw_len, crc, base, external_ref)))
   }
 
   /// The longest object of the push's own pack.
@@ -1492,6 +1781,7 @@ impl Push {
       store.abandon_object(writing);
     }
     self.pack_len = 0;
+    self.pack_header_len = 0;
     self.placed = BTreeMap::new();
     self.entries = BTreeMap::new();
     self.passed_over = BTreeMap::new();
@@ -1570,6 +1860,7 @@ impl Push {
         store.abandon_object(writing);
       }
       self.pack_len = 0;
+      self.pack_header_len = 0;
       self.entries = BTreeMap::new();
       self.passed_over = BTreeMap::new();
       self.delta_bases = BTreeMap::new();
@@ -2337,7 +2628,7 @@ mod tests {
     let exact = push.compute_entry_of(&store, &first).unwrap().unwrap();
     MISKEEP_NEXT_CRC.with(|next| next.set(true));
     let corrupted = push.entry_of(&store, &first).unwrap().unwrap();
-    assert_eq!(corrupted, (exact.0, exact.1 ^ 1, exact.2));
+    assert_eq!(corrupted, (exact.0, exact.1 ^ 1, exact.2, exact.3));
     assert_eq!(push.precomputed_entry_crcs(), 1);
     let restored = push.entry_of(&store, &first).unwrap().unwrap();
     assert_eq!(restored, exact);

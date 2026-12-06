@@ -2342,3 +2342,214 @@ fn assert_out_of_range_settle_refused(
     )
   );
 }
+
+/// Runs `request` through worker-grouped deferred checking (`TreeEdgeSet` + `PushedMeta`),
+/// returning `(reachability, walk_counters, content_reads)`.
+fn run_group_reachability(
+  advertised: &crate::receive::Advertised<'_>,
+  request: &[u8],
+  repository: &Repo,
+) -> (
+  crate::store::PushReachability,
+  crate::receive::WalkCounters,
+  u64,
+) {
+  let mut admission = unbounded();
+  let mut session = Session::new(advertised, &HIDDEN);
+  let mut site = MetaCountingSite::new(repository);
+  let mut batch = crate::unpack::DeferredBatch::default();
+  let mut deferred_error = None;
+  let mut checked = false;
+  for piece in request.chunks(67) {
+    match session
+      .input_deferred(piece, &mut site, &mut admission, &mut batch)
+      .unwrap()
+    {
+      crate::receive::DeferredInput::More => {
+        flush_group_batch(
+          &mut session,
+          &mut site,
+          &mut admission,
+          &mut batch,
+          &mut deferred_error,
+        );
+      }
+      crate::receive::DeferredInput::Ready => {
+        checked = true;
+        break;
+      }
+      crate::receive::DeferredInput::PackEnded(read) => {
+        flush_group_batch(
+          &mut session,
+          &mut site,
+          &mut admission,
+          &mut batch,
+          &mut deferred_error,
+        );
+        let read = deferred_error.take().map_or(read, Err);
+        checked = session
+          .finish_deferred(read, &mut site, &mut admission)
+          .unwrap();
+        break;
+      }
+    }
+  }
+  assert!(checked, "deferred push must finish into checking");
+  finish_group_resolve_and_check(
+    &mut session,
+    &mut site,
+    repository,
+    &mut admission,
+    &mut batch,
+  );
+  let reachability = session.checked().expect("checked").reachability.clone();
+  (
+    reachability,
+    session.walk_counters(),
+    site.content_calls.get(),
+  )
+}
+
+/// Runs `request` through serial `Session::input` (no `TreeEdgeSet`), returning `reachability`.
+fn run_serial_reachability(
+  advertised: &crate::receive::Advertised<'_>,
+  request: &[u8],
+  repository: &Repo,
+) -> crate::store::PushReachability {
+  let mut admission = unbounded();
+  let mut session = Session::new(advertised, &HIDDEN);
+  let ready = session.input(request, repository, &mut admission).unwrap();
+  assert!(ready, "serial push must finish pack");
+  while session.is_checking() {
+    let mut clock = Still;
+    session
+      .check_turn(
+        repository,
+        &mut admission,
+        crate::store::hook_view::Quantum {
+          clock: &mut clock,
+          ns: u64::MAX,
+        },
+      )
+      .unwrap();
+  }
+  session.checked().expect("checked").reachability.clone()
+}
+
+/// Asserts that worker-grouped `Pass::TreeTargets` + `PushedMeta` checking produces `expected`
+/// reachability matching serial fallback with zero object body reads and expected counters.
+fn assert_group_reachability_parity(
+  advertised: &crate::receive::Advertised<'_>,
+  request: &[u8],
+  repo: &Repo,
+  expected: crate::store::PushReachability,
+  min_trees: u64,
+) {
+  let (reach, counters, reads) = run_group_reachability(advertised, request, repo);
+  assert_eq!(
+    (reads, counters.meta_judged, counters.trees_skipped, reach),
+    (0, 2, min_trees, expected.clone())
+  );
+  assert!(counters.tree_targets_verified >= min_trees);
+  assert_eq!(run_serial_reachability(advertised, request, repo), expected);
+}
+
+/// W4-B × A-956 parity gate: do run clean, orphan-tree, and orphan-blob pushes through
+/// worker-grouped `Pass::TreeTargets` (`TreeEdgeSet`) + `PushedMeta` zero-reinflate checking and
+/// compare `Checked::reachability` against serial fallback checking. Expect: non-zero
+/// `meta_judged`, `tree_targets_verified`, and `trees_skipped`, zero `content()` reads, exact
+/// `Roots([tag_id])` on the clean push, and `HasUnreachable` on both orphan packs matching serial.
+#[test]
+fn tree_edge_set_reachability_matches_fallback_for_clean_and_orphan_pushes() {
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+  use crate::store::PushReachability;
+
+  let format = ObjectFormat::Sha1;
+  let advertised = crate::receive::Advertised {
+    format,
+    ..ADVERTISED
+  };
+  let empty_pack = crate::pack::of_whole(format, core::iter::empty()).unwrap();
+  let repo = Repo::from_pack(&empty_pack);
+  let zero = ObjectId::null(format);
+
+  let blob = b"leaf blob\n".to_vec();
+  let blob_id = name_of(format, Kind::Blob, &blob).unwrap();
+  let sub_tree = make_tree(&[(b"100644", b"a.txt", blob_id)]);
+  let sub_tree_id = name_of(format, Kind::Tree, &sub_tree).unwrap();
+  let root_tree = make_tree(&[(b"40000", b"dir", sub_tree_id)]);
+  let root_tree_id = name_of(format, Kind::Tree, &root_tree).unwrap();
+  let commit = make_commit(root_tree_id, &[], "clean\n");
+  let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
+  let tag = make_tag(commit_id, "commit", "v1");
+  let tag_id = name_of(format, Kind::Tag, &tag).unwrap();
+
+  let clean_req = build_push_request(
+    format,
+    &[],
+    &[
+      (zero, commit_id, b"refs/heads/main"),
+      (zero, tag_id, b"refs/tags/v1"),
+    ],
+    &[
+      (Kind::Blob, &blob),
+      (Kind::Tree, &sub_tree),
+      (Kind::Tree, &root_tree),
+      (Kind::Commit, &commit),
+      (Kind::Tag, &tag),
+    ],
+  );
+  assert_group_reachability_parity(
+    &advertised,
+    &clean_req,
+    &repo,
+    PushReachability::Roots(vec![tag_id]),
+    2,
+  );
+
+  let orphan_blob = b"orphan blob\n".to_vec();
+  let orphan_blob_id = name_of(format, Kind::Blob, &orphan_blob).unwrap();
+  let orphan_tree = make_tree(&[(b"100644", b"orphan.txt", orphan_blob_id)]);
+  let orphan_tree_req = build_push_request(
+    format,
+    &[],
+    &[(zero, tag_id, b"refs/tags/v1")],
+    &[
+      (Kind::Blob, &blob),
+      (Kind::Tree, &sub_tree),
+      (Kind::Tree, &root_tree),
+      (Kind::Commit, &commit),
+      (Kind::Tag, &tag),
+      (Kind::Blob, &orphan_blob),
+      (Kind::Tree, &orphan_tree),
+    ],
+  );
+  assert_group_reachability_parity(
+    &advertised,
+    &orphan_tree_req,
+    &repo,
+    PushReachability::HasUnreachable,
+    3,
+  );
+
+  let orphan_blob_req = build_push_request(
+    format,
+    &[],
+    &[(zero, tag_id, b"refs/tags/v1")],
+    &[
+      (Kind::Blob, &blob),
+      (Kind::Tree, &sub_tree),
+      (Kind::Tree, &root_tree),
+      (Kind::Commit, &commit),
+      (Kind::Tag, &tag),
+      (Kind::Blob, &orphan_blob),
+    ],
+  );
+  assert_group_reachability_parity(
+    &advertised,
+    &orphan_blob_req,
+    &repo,
+    PushReachability::HasUnreachable,
+    2,
+  );
+}

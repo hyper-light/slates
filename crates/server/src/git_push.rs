@@ -3058,12 +3058,16 @@ fn prepare(
     return Ok(Prepared::Declined(Declining::unadmitted(&refused)));
   }
   let judged = checked.early.iter().any(Option::is_none);
-  let push = if judged {
+  let mut push = if judged {
     quarantine
   } else {
     quarantine.abandon(state);
     GitPush::begin(&state.vcs_stores, record.id).ok_or(PushFailed::NoStore)?
   };
+  if judged {
+    push.set_reachability(checked.reachability.clone());
+    push.note_external_ref_deltas(checked.has_external_ref_deltas());
+  }
   match push.sealing(state) {
     Ok(sealing) => Ok(Prepared::Sealing {
       sealing: Box::new(sealing),

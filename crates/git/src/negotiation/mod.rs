@@ -148,6 +148,11 @@ pub trait Graph {
   fn versions_at(&self, green: Self::Green, head: Self::Node) -> impl Iterator<Item = u64>;
   /// Whether version `version` of `green` fast-forwarded the version before it: its head descends from that one's.
   fn fast_forward(&self, green: Self::Green, version: u64) -> bool;
+  /// Whether version `version` of `green` already has its `D(k)` (`brought`) set derived and
+  /// readable without returning a deferred error.
+  fn brought_ready(&self, _green: Self::Green, _version: u64) -> bool {
+    true
+  }
   /// D(k): the objects version `version` of `green` brought, reachable from its head and not from the head before.
   fn brought(&self, green: Self::Green, version: u64) -> impl Iterator<Item = Self::Node>;
   /// The same, as runs of positions (A-745: `include-tag` asks a run's objects whether they hold a tag's end, a version

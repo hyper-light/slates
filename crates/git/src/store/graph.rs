@@ -922,6 +922,13 @@ impl Graph for StoreGraph<'_> {
     }
   }
 
+  fn brought_ready(&self, green: u64, version: u64) -> bool {
+    usize::try_from(version)
+      .ok()
+      .and_then(|index| self.repository.value_of(green, index).ok().flatten())
+      .is_some()
+  }
+
   fn brought(&self, green: u64, version: u64) -> impl Iterator<Item = u64> {
     self
       .brought_set(green, version)

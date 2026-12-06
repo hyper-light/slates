@@ -40,6 +40,7 @@ use super::{Pushed, Refusal, Repository, Request, reserve};
 use crate::away::WaitOnce;
 use crate::object_name::{Kind, MAX_RAW_LEN, ObjectFormat, ObjectId, SHA1_RAW_LEN};
 use crate::objects::{self, ObjectRefused, commit::Commit, tag::Tag};
+use crate::store::PushReachability;
 use crate::store::hook_view::Quantum;
 use crate::store::learn::Clock;
 use crate::unpack::{Placed, PushedMeta};
@@ -717,6 +718,29 @@ impl WalkPace {
   }
 }
 
+/// Derived: bit width of each word in [`Walk::referenced`].
+const REFERENCED_WORD_BITS: usize = u64::BITS as usize;
+
+/// Marks pushed object index `pos` as having in-degree >= 1 from another pushed object.
+#[inline]
+fn mark_referenced(bits: &mut [u64], pos: usize) {
+  let word = pos / REFERENCED_WORD_BITS;
+  let bit = pos % REFERENCED_WORD_BITS;
+  if let Some(slot) = bits.get_mut(word) {
+    *slot |= 1_u64 << bit;
+  }
+}
+
+/// Returns whether pushed object index `pos` was referenced by another pushed object.
+#[inline]
+fn is_referenced(bits: &[u64], pos: usize) -> bool {
+  let word = pos / REFERENCED_WORD_BITS;
+  let bit = pos % REFERENCED_WORD_BITS;
+  bits
+    .get(word)
+    .is_some_and(|slot| (*slot & (1_u64 << bit)) != 0)
+}
+
 /// Whether a command's new tip is connected; worse states order later.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Connected {
@@ -837,6 +861,9 @@ pub(crate) struct Walk {
   shallow: Vec<ObjectId>,
   /// Each pushed object's state, in pack order: its own until the propagation, then final for every object it reached.
   states: Vec<Connected>,
+  /// Compact 1-bit-per-pushed-object bitset recording whether each pushed object is targeted by an
+  /// edge from another pushed object (in-degree >= 1 in the pushed DAG), populated during Pass 1.
+  referenced: Vec<u64>,
   /// Whether the first pass found an object incomplete of its own.
   incomplete: bool,
   /// Deduplicated unique tree targets from worker verification groups; released as soon as
@@ -892,18 +919,8 @@ impl Walk {
       Pass::States
     };
     let count = pushed.objects().len();
-    admission.charge_items::<Connected>(count).map_err(|past| {
-      tree_edges.release(admission);
-      Refusal::PastAdmission(past)
-    })?;
-    let mut states = Vec::new();
-    if let Err(refusal) = reserve(&mut states, count) {
-      tree_edges.release(admission);
-      return Err(refusal);
-    }
-    states.resize(count, Connected::Complete);
-    let shallow = match sorted(&request.shallow, admission) {
-      Ok(shallow) => shallow,
+    let (states, referenced, shallow) = match alloc_walk_tables(request, count, admission) {
+      Ok(tables) => tables,
       Err(refusal) => {
         tree_edges.release(admission);
         return Err(refusal);
@@ -912,6 +929,7 @@ impl Walk {
     Ok(Walk {
       shallow,
       states,
+      referenced,
       incomplete: false,
       tree_edges,
       trees_verified: false,
@@ -1009,7 +1027,7 @@ impl Walk {
       self.at = 0;
       return WalkStep::More;
     };
-    match check_tree_target(target, pushed, repository) {
+    match check_tree_target(target, pushed, repository, &mut self.referenced) {
       TargetVerdict::Complete => {
         self.wait.answered();
         self.counters.tree_targets_verified = self.counters.tree_targets_verified.saturating_add(1);
@@ -1020,6 +1038,7 @@ impl Walk {
       TargetVerdict::Missing | TargetVerdict::Away(_) => {
         self.wait.answered();
         self.trees_verified = false;
+        self.referenced.fill(0);
         self.tree_edges.release(admission);
         self.pass = Pass::States;
         self.at = 0;
@@ -1049,12 +1068,17 @@ impl Walk {
       return Ok(WalkStep::More);
     }
     let judged = if object.kind == Kind::Tree {
-      judge_tree(self.at, (request.format, pushed, repository))
+      judge_tree(
+        self.at,
+        (request.format, pushed, repository),
+        &mut self.referenced,
+      )
     } else {
       let shallow = self.is_shallow(object);
       let (judged, used_meta) = judge_object(
         (self.at, object, shallow),
         (request.format, pushed, repository),
+        &mut self.referenced,
       )?;
       if used_meta {
         self.counters.meta_judged = self.counters.meta_judged.saturating_add(1);
@@ -1278,6 +1302,65 @@ impl Walk {
     }
     Ok(connected)
   }
+
+  /// Exact zero-indegree DAG reachability summary over the pack's newly pushed objects once the
+  /// first pass completes: every unreferenced new object must be a non-delete command target tip;
+  /// the first orphan bails immediately to [`PushReachability::HasUnreachable`].
+  pub(crate) fn reachability<R: Repository + ?Sized>(
+    &self,
+    request: &Request,
+    pushed: &Pushed<'_>,
+    repository: &R,
+    admission: &mut Admission,
+  ) -> Result<PushReachability, Refusal> {
+    if pushed.objects().is_empty() {
+      return Ok(PushReachability::Roots(Vec::new()));
+    }
+    if self.incomplete {
+      return Ok(PushReachability::HasUnreachable);
+    }
+    let tips = command_tips(request, admission)?;
+    let mut roots = Vec::new();
+    for (at, object) in pushed.objects().iter().enumerate() {
+      if is_referenced(&self.referenced, at)
+        || pushed.position(&object.id) != Some(at)
+        || repository.holds(&object.id)
+      {
+        continue;
+      }
+      if tips.binary_search(&object.id).is_err() {
+        return Ok(PushReachability::HasUnreachable);
+      }
+      admission
+        .charge_items::<ObjectId>(1)
+        .map_err(Refusal::PastAdmission)?;
+      reserve(&mut roots, 1)?;
+      roots.push(object.id);
+    }
+    Ok(PushReachability::Roots(roots))
+  }
+}
+
+/// Sorted, deduplicated target ids of all non-delete commands in `request`, charged to `admission`.
+fn command_tips(request: &Request, admission: &mut Admission) -> Result<Vec<ObjectId>, Refusal> {
+  let count = request
+    .commands
+    .iter()
+    .filter(|command| !command.is_delete())
+    .count();
+  admission
+    .charge_items::<ObjectId>(count)
+    .map_err(Refusal::PastAdmission)?;
+  let mut tips = Vec::new();
+  reserve(&mut tips, count)?;
+  for command in &request.commands {
+    if !command.is_delete() {
+      tips.push(command.new);
+    }
+  }
+  tips.sort_unstable();
+  tips.dedup();
+  Ok(tips)
 }
 
 /// Verdict for one deduplicated tree target in `Pass::TreeTargets`.
@@ -1290,14 +1373,41 @@ enum TargetVerdict {
   Away(u64),
 }
 
-/// Checks one deduplicated tree target against `pushed` then `repository`.
+/// Allocates and admission-charges the per-object state, zero-indegree bitset, and sorted shallow
+/// tables for [`Walk::new_with_trees`].
+fn alloc_walk_tables(
+  request: &Request,
+  count: usize,
+  admission: &mut Admission,
+) -> Result<(Vec<Connected>, Vec<u64>, Vec<ObjectId>), Refusal> {
+  let words = count.div_ceil(REFERENCED_WORD_BITS);
+  admission
+    .charge_items::<Connected>(count)
+    .map_err(Refusal::PastAdmission)?;
+  admission
+    .charge_items::<u64>(words)
+    .map_err(Refusal::PastAdmission)?;
+  let mut states = Vec::new();
+  reserve(&mut states, count)?;
+  states.resize(count, Connected::Complete);
+  let mut referenced = Vec::new();
+  reserve(&mut referenced, words)?;
+  referenced.resize(words, 0);
+  let shallow = sorted(&request.shallow, admission)?;
+  Ok((states, referenced, shallow))
+}
+
+/// Checks one deduplicated tree target against `pushed` then `repository`, marking `referenced`
+/// when the target is in `pushed` with matching [`Kind`].
 fn check_tree_target<R: Repository + ?Sized>(
   target: TreeTarget,
   pushed: &Pushed<'_>,
   repository: &R,
+  referenced: &mut [u64],
 ) -> TargetVerdict {
   if let Some(pos) = pushed.position_raw(target.id.as_bytes()) {
     return if pushed.kind_at(pos) == Some(target.kind) {
+      mark_referenced(referenced, pos);
       TargetVerdict::Complete
     } else {
       TargetVerdict::Missing
@@ -1337,10 +1447,12 @@ enum Judge {
 }
 
 /// Judges a pushed commit or tag at `at` by checking every outgoing edge's presence and expected
-/// [`Kind`] against `pushed` then `repository`, returning `(judge, used_preparsed_meta)`.
+/// [`Kind`] against `pushed` then `repository`, marking targets in `pushed` inside `referenced`
+/// and returning `(judge, used_preparsed_meta)`.
 fn judge_object<R: Repository + ?Sized>(
   (at, object, shallow_commit): (usize, &Placed, bool),
   (format, pushed, repository): (ObjectFormat, &Pushed<'_>, &R),
+  referenced: &mut [u64],
 ) -> Result<(Judge, bool), Refusal> {
   let mut state = Connected::Complete;
   let mut repo_away = None;
@@ -1348,7 +1460,14 @@ fn judge_object<R: Repository + ?Sized>(
     if repo_away.is_some() {
       return;
     }
-    match judge_edge(target, expected, shallow_commit, pushed, repository) {
+    match judge_edge(
+      target,
+      expected,
+      shallow_commit,
+      pushed,
+      repository,
+      referenced,
+    ) {
       Ok(edge_state) => state = state.max(edge_state),
       Err(away) => repo_away = Some(away),
     }
@@ -1362,7 +1481,8 @@ fn judge_object<R: Repository + ?Sized>(
   Ok((Judge::State(state), used_meta))
 }
 
-/// Checks one outgoing edge `(target, expected)` against `pushed` then `repository`.
+/// Checks one outgoing edge `(target, expected)` against `pushed` then `repository`, marking
+/// `referenced` when `target` is in `pushed` with matching `expected` kind.
 /// Returns `Err(away)` when the lookup met a let-go pack window in `repository`.
 fn judge_edge<R: Repository + ?Sized>(
   target: ObjectId,
@@ -1370,9 +1490,11 @@ fn judge_edge<R: Repository + ?Sized>(
   shallow_commit: bool,
   pushed: &Pushed<'_>,
   repository: &R,
+  referenced: &mut [u64],
 ) -> Result<Connected, u64> {
   if let Some(pos) = pushed.position(&target) {
     return Ok(if pushed.kind_at(pos) == Some(expected) {
+      mark_referenced(referenced, pos);
       Connected::Complete
     } else {
       Connected::Missing
@@ -1391,10 +1513,11 @@ fn judge_edge<R: Repository + ?Sized>(
 
 /// Judges one pushed tree at `at` directly from raw entry digests against `pushed` before
 /// constructing an [`ObjectId`] or probing `repository`, avoiding 40M enum copies on large pushes
-/// while enforcing exact entry-kind, malformed-tree, and gitlink handling.
+/// while enforcing exact entry-kind, malformed-tree, and gitlink handling and marking `referenced`.
 fn judge_tree<R: Repository + ?Sized>(
   at: usize,
   (format, pushed, repository): (ObjectFormat, &Pushed<'_>, &R),
+  referenced: &mut [u64],
 ) -> Judge {
   let Some(content) = pushed.content(at) else {
     return pushed.away().map_or(Judge::Missing, Judge::Away);
@@ -1404,7 +1527,7 @@ fn judge_tree<R: Repository + ?Sized>(
     let Ok(entry) = entry else {
       return Judge::Missing;
     };
-    match judge_tree_entry(entry, format, pushed, repository) {
+    match judge_tree_entry(entry, format, pushed, repository, referenced) {
       Ok(entry_state) => state = state.max(entry_state),
       Err(away) => return away.map_or(Judge::Missing, Judge::Away),
     }
@@ -1413,13 +1536,15 @@ fn judge_tree<R: Repository + ?Sized>(
 }
 
 /// Checks one raw tree entry against `pushed` then `repository`, skipping gitlinks
-/// (`Kind::Commit`). Returns `Err(None)` on a malformed digest or `Err(Some(away))` on a let-go
-/// window in `repository`.
+/// (`Kind::Commit`) and marking `referenced` when the target is in `pushed` with matching kind.
+/// Returns `Err(None)` on a malformed digest or `Err(Some(away))` on a let-go window in
+/// `repository`.
 fn judge_tree_entry<R: Repository + ?Sized>(
   entry: crate::objects::tree::Entry<'_>,
   format: ObjectFormat,
   pushed: &Pushed<'_>,
   repository: &R,
+  referenced: &mut [u64],
 ) -> Result<Connected, Option<u64>> {
   let expected = entry.kind();
   if expected == Kind::Commit {
@@ -1427,6 +1552,7 @@ fn judge_tree_entry<R: Repository + ?Sized>(
   }
   if let Some(pos) = pushed.position_raw(entry.id) {
     return Ok(if pushed.kind_at(pos) == Some(expected) {
+      mark_referenced(referenced, pos);
       Connected::Complete
     } else {
       Connected::Missing

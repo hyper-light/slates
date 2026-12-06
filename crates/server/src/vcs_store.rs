@@ -2619,6 +2619,17 @@ impl GitPush {
     &self.push
   }
 
+  /// Notes whether the push's incoming pack resolved any `REF_DELTA` against an external base
+  /// outside the packfile.
+  pub(crate) fn note_external_ref_deltas(&mut self, external: bool) {
+    self.push.note_external_ref_deltas(external);
+  }
+
+  /// Records the exact zero-indegree DAG reachability summary proven during connectivity checking.
+  pub(crate) fn set_reachability(&mut self, reachability: slates_git::store::PushReachability) {
+    self.push.set_reachability(reachability);
+  }
+
   /// Puts the pack the client sent as far as `sent` bytes in the content store as it arrives, the push's objects' one
   /// copy (`Push::extend_pack`; main's order of 2026-11-26, C3: content once on arrival): what it lacks of it is the end
   /// of `input`, the bytes of the call that brought them, put within the room the shard lends the step. The most the
@@ -4114,6 +4125,7 @@ fn replay_pack(
   // Each object is held where it lies in the record's pack, as the live push held it (A-722's record v4: rows by pack
   // place), so the store made again from the log is the live one; its windows a landed push let go brought back.
   push.bringing_back();
+  push.note_external_ref_deltas(unpacked.has_external_ref_deltas);
   push
     .extend_pack(content, pack)
     .map_err(|refused| ReplayRefused::Git(content_refused(refused)))?;
@@ -4131,6 +4143,10 @@ fn replay_pack(
       (incoming, Some(object.offset), Named::ByReader),
     )
     .map_err(ReplayRefused::Git)?;
+  }
+  if store.repository.can_be_whole_repo_reachable() && push.has_placed() {
+    let reachability = push.reachability_from_objects(&unpacked.objects, content.room());
+    push.set_reachability(reachability);
   }
   Ok(())
 }

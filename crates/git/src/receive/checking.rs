@@ -17,6 +17,7 @@ use crate::Admission;
 use crate::away::WaitOnce;
 use crate::object_name::Kind;
 use crate::object_name::ObjectId;
+use crate::store::PushReachability;
 use crate::store::hook_view::Quantum;
 use crate::unpack::{Contents, Kept};
 
@@ -63,6 +64,8 @@ enum Stage {
     by_id: IdIndex,
     /// Each command's connectivity, in the order sent.
     connected: Vec<Connected>,
+    /// Exact zero-indegree DAG reachability summary over the pack's new objects.
+    reachability: PushReachability,
     /// Whether each command is a non-delete `refs/heads/*` pointing to a non-commit.
     non_commit: Vec<bool>,
     /// The next command index to inspect.
@@ -74,6 +77,8 @@ enum Stage {
     by_id: IdIndex,
     /// Each command's connectivity, in the order sent.
     connected: Vec<Connected>,
+    /// Exact zero-indegree DAG reachability summary over the pack's new objects.
+    reachability: PushReachability,
     /// Whether each command is a non-delete `refs/heads/*` pointing to a non-commit.
     non_commit: Vec<bool>,
   },
@@ -240,6 +245,7 @@ impl Checking {
     let Stage::BranchTargets {
       by_id,
       connected,
+      reachability,
       non_commit,
       at,
     } = stage
@@ -251,6 +257,7 @@ impl Checking {
       *stage = Stage::Connected {
         by_id: core::mem::take(by_id),
         connected: core::mem::take(connected),
+        reachability: core::mem::take(reachability),
         non_commit: core::mem::take(non_commit),
       };
       return false;
@@ -444,10 +451,18 @@ impl Checking {
       contents: Some(contents),
     };
     let done = walk.turn((&self.request, &pushed, repository), admission, left);
-    let (paused, connected, counters) = match done {
+    let (paused, outcome, counters) = match done {
       Ok(WalkStep::Done) => (
         false,
-        Some(walk.connected(&self.request, &pushed, repository)),
+        Some(
+          walk
+            .connected(&self.request, &pushed, repository)
+            .and_then(|connected| {
+              let reachability =
+                walk.reachability(&self.request, &pushed, repository, admission)?;
+              Ok((connected, reachability))
+            }),
+        ),
         Some(walk.counters()),
       ),
       Ok(WalkStep::Away) => (true, None, None),
@@ -458,14 +473,15 @@ impl Checking {
     if let Some(counters) = counters {
       self.walk_counters = counters;
     }
-    if let Some(connected) = connected {
-      let connected = connected?;
+    if let Some(outcome) = outcome {
+      let (connected, reachability) = outcome?;
       let count = self.request.commands.len();
       let mut non_commit = charged_vec(count, admission)?;
       non_commit.resize(count, false);
       self.stage = Stage::BranchTargets {
         by_id: core::mem::take(by_id),
         connected,
+        reachability,
         non_commit,
         at: 0,
       };
@@ -490,10 +506,11 @@ impl Checking {
     while !self.turn((repository, contents), admission, unbounded(&mut stopped))? {}
     let count = self.request.commands.len();
     let mut early = charged_vec(count, admission)?;
-    let by_id = match self.stage {
+    let (by_id, reachability) = match self.stage {
       Stage::Connected {
         by_id,
         connected,
+        reachability,
         non_commit,
       } => {
         early.extend(
@@ -507,7 +524,7 @@ impl Checking {
               early_refusal(command, *connected, *non_commit, hidden)
             }),
         );
-        by_id
+        (by_id, reachability)
       }
       Stage::Refused
       | Stage::Fsck { .. }
@@ -515,13 +532,14 @@ impl Checking {
       | Stage::Walk { .. }
       | Stage::BranchTargets { .. } => {
         early.extend((0..count).map(|_| Some(refused(UNPACKER_ERROR, None))));
-        IdIndex::default()
+        (IdIndex::default(), PushReachability::HasUnreachable)
       }
     };
     Ok(Checked {
       request: self.request,
       unpacked: self.unpacked,
       early,
+      reachability,
       by_id,
     })
   }

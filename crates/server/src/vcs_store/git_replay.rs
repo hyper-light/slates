@@ -73,6 +73,7 @@ impl core::fmt::Debug for GitReplay {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let stage = match &self.stage {
       Stage::Reading { read, .. } => format!("reading at {read}"),
+      Stage::Reachability { .. } => "reachability".to_owned(),
       Stage::Sealing { .. } => "sealing".to_owned(),
       Stage::Resolving { .. } => "resolving".to_owned(),
       Stage::Moving { admitted, .. } => {
@@ -103,6 +104,12 @@ enum Stage {
     reader: Box<Reader<'static, NoIndex>>,
     /// What the reading holds.
     admission: Admission,
+  },
+  /// Stepped 1-bit-per-object zero-indegree reachability scan over newly placed objects so replay
+  /// recovers `Repository::whole_repo_reachable` deterministically without changing `Record` v6.
+  Reachability {
+    /// Scan state (boxed to keep `Stage` compact).
+    scan: Box<slates_git::store::PushReachabilityScan>,
   },
   /// The push sealed and staged a unit at a time, once every object is in and the names compared.
   Sealing {
@@ -418,28 +425,46 @@ impl GitReplay {
           self.stage = Stage::Resolving { reader, admission };
           return Ok(UnitDone::Next);
         }
-        let queue = {
+        let (kept, queue) = {
           let reused = core::mem::take(&mut self.queue_bytes);
           let mut site = self.site((content, store), reused);
-          reader
+          let kept = reader
             .finish_into(&mut admission, &mut site)
             .map_err(ReplayRefused::Pack)?;
-          site.queue
+          (kept, site.queue)
         };
+        self
+          .push
+          .note_external_ref_deltas(kept.has_external_ref_deltas);
         self.admit_queued((content, store), queue, &mut admission)?;
         if !names_alike(content, store, &self.remade, &self.names) {
           return Err(ReplayRefused::Diverged);
         }
-        let staging = store
-          .repository
-          .sealing(content, &mut self.push)
-          .map_err(|refused| ReplayRefused::Git(GitRefused::Store(refused)))?;
-        (
-          Stage::Sealing {
-            staging: Box::new(staging),
-          },
-          None,
-        )
+        if store.repository.can_be_whole_repo_reachable() && self.push.has_placed() {
+          let scan = self.push.reachability_scan(content.room());
+          (
+            Stage::Reachability {
+              scan: Box::new(scan),
+            },
+            None,
+          )
+        } else {
+          (self.begin_sealing(content, store)?, None)
+        }
+      }
+      Stage::Reachability { mut scan } => {
+        let outside = slates_git::store::IndexBases {
+          repository: &store.repository,
+          store: content,
+        };
+        let next = match scan.step(&self.push, content, &outside) {
+          Some(reachability) => {
+            self.push.set_reachability(reachability);
+            self.begin_sealing(content, store)?
+          }
+          None => Stage::Reachability { scan },
+        };
+        (next, None)
       }
       Stage::Sealing { mut staging } => {
         let mut still = Still;
@@ -490,6 +515,21 @@ impl GitReplay {
     };
     self.stage = stage;
     Ok(done.map_or(UnitDone::Next, UnitDone::Moved))
+  }
+
+  /// Begins [`Stage::Sealing`] for `self.push`.
+  fn begin_sealing(
+    &mut self,
+    content: &mut ContentStore,
+    store: &GitStore,
+  ) -> Result<Stage, ReplayRefused> {
+    let staging = store
+      .repository
+      .sealing(content, &mut self.push)
+      .map_err(|refused| ReplayRefused::Git(GitRefused::Store(refused)))?;
+    Ok(Stage::Sealing {
+      staging: Box::new(staging),
+    })
   }
 
   /// The record's hold on its pack where it is owed ([`GitReplay::pack_hold_owed`]): taken once the staging has put the

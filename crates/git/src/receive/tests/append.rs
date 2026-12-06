@@ -1059,6 +1059,7 @@ fn drive_atomic_steps(
     Some(Ok(crate::unpack::Kept {
       objects: Vec::new(),
       checksum: empty_pack_trailer,
+      has_external_ref_deltas: false,
     })),
     (&repo, &crate::unpack::Held::default()),
     &NoneHidden,
@@ -1414,6 +1415,7 @@ fn start_atomic_deciding(
     Some(Ok(crate::unpack::Kept {
       objects: Vec::new(),
       checksum: empty_pack_trailer,
+      has_external_ref_deltas: false,
     })),
     (&repo, &crate::unpack::Held::default()),
     &NoneHidden,

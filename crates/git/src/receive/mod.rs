@@ -856,6 +856,8 @@ pub struct Checked {
   pub unpacked: Option<Result<Kept, PackRefused>>,
   /// Each command's refusal by the checks, in the order sent; `None` for one they passed.
   pub early: Vec<Option<Outcome>>,
+  /// Exact zero-indegree DAG reachability summary over the pack's new objects.
+  pub reachability: crate::store::PushReachability,
   /// Open-addressed O(1) index from pushed [`ObjectId`] to pack position, charged once by [`check`].
   by_id: IdIndex,
 }
@@ -868,6 +870,12 @@ impl Checked {
       Some(Ok(unpacked)) => unpacked.objects.as_slice(),
       _ => &[],
     }
+  }
+
+  /// Whether the pushed pack resolved any `REF_DELTA` against an external base outside the
+  /// packfile (thin pack).
+  pub fn has_external_ref_deltas(&self) -> bool {
+    matches!(&self.unpacked, Some(Ok(kept)) if kept.has_external_ref_deltas)
   }
 }
 
@@ -1065,6 +1073,7 @@ impl<A> Deciding<A> {
       request,
       unpacked,
       early,
+      reachability: _,
       by_id,
     } = checked;
     let count = request.commands.len();

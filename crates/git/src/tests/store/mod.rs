@@ -1729,3 +1729,427 @@ fn a_stale_move_and_a_commit_past_the_budget_change_nothing() {
   repository.release(&mut store).unwrap();
   assert!(store.is_empty());
 }
+
+/// Builds a packfile of whole entries (`(Kind, &[u8])`) plus optional `REF_DELTA` entries
+/// (`(base_id, base_bytes, target_bytes)`) for reachability and `PackMeta` tests.
+fn test_pack_bytes(
+  format: ObjectFormat,
+  whole: &[(Kind, &[u8])],
+  ref_deltas: &[(ObjectId, &[u8], &[u8])],
+) -> Vec<u8> {
+  use std::io::Write as _;
+  let count = u32::try_from(whole.len() + ref_deltas.len()).unwrap();
+  let mut pack = Vec::new();
+  crate::pack::put_header(count, &mut pack);
+  for &(kind, content) in whole {
+    let mut header = Vec::new();
+    crate::entry::write(
+      crate::entry::Header {
+        representation: crate::entry::Representation::Whole(kind),
+        size: u64::try_from(content.len()).unwrap(),
+      },
+      u64::try_from(pack.len()).unwrap(),
+      &mut header,
+    )
+    .unwrap();
+    pack.extend_from_slice(&header);
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(content).unwrap();
+    pack.extend_from_slice(&enc.finish().unwrap());
+  }
+  for &(base_id, base_bytes, target_bytes) in ref_deltas {
+    let delta = crate::store::delta_of(base_bytes, target_bytes).expect("delta");
+    let mut header = Vec::new();
+    crate::entry::write(
+      crate::entry::Header {
+        representation: crate::entry::Representation::RefDelta { base: base_id },
+        size: u64::try_from(delta.len()).unwrap(),
+      },
+      u64::try_from(pack.len()).unwrap(),
+      &mut header,
+    )
+    .unwrap();
+    pack.extend_from_slice(&header);
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&delta).unwrap();
+    pack.extend_from_slice(&enc.finish().unwrap());
+  }
+  let mut hasher = Hasher::pack_checksum(format);
+  hasher.update(&pack);
+  let trailer = hasher.finish().unwrap();
+  pack.extend_from_slice(trailer.as_bytes());
+  pack
+}
+
+/// Runs `receive::check` on a pack with `commands` against `repository`, admits every unpacked
+/// object into a `Push`, transfers `Checked::reachability` and `has_external_ref_deltas`, and
+/// returns `(checked, push)`.
+fn check_and_load_pack(
+  store: &mut ContentStore,
+  repository: &Repository,
+  pack: &[u8],
+  commands: Vec<crate::receive::Command>,
+) -> (crate::receive::Checked, Push) {
+  let format = repository.format();
+  let mut admission = Admission::new(u64::MAX);
+  let mut reader = crate::unpack::Reader::new(format, &crate::unpack::NoIndex);
+  reader.read(pack, &mut admission).unwrap();
+  struct OutsideView<'a>(crate::store::views::IndexedObjects<'a>);
+  impl crate::unpack::Outside for OutsideView<'_> {
+    fn object(&self, id: &ObjectId) -> Option<(Kind, &[u8])> {
+      crate::receive::Repository::object(&self.0, id)
+    }
+  }
+  impl crate::receive::Repository for OutsideView<'_> {
+    fn object(&self, id: &ObjectId) -> Option<(Kind, &[u8])> {
+      crate::receive::Repository::object(&self.0, id)
+    }
+  }
+  struct TestContents(Vec<Vec<u8>>);
+  impl crate::unpack::Contents for TestContents {
+    fn content(&self, at: usize, _id: &ObjectId) -> Option<std::borrow::Cow<'_, [u8]>> {
+      self
+        .0
+        .get(at)
+        .map(|b| std::borrow::Cow::Borrowed(b.as_slice()))
+    }
+  }
+  let unpacked = {
+    let outside = OutsideView(crate::store::views::IndexedObjects::new(
+      repository,
+      store,
+      store.room(),
+    ));
+    reader.finish_with(&outside, &mut admission).unwrap()
+  };
+  let mut contents = TestContents(Vec::with_capacity(unpacked.objects.len()));
+  let mut placed = Vec::with_capacity(unpacked.objects.len());
+  let mut push = Push::new(format);
+  push.extend_pack(store, pack).unwrap();
+  for object in &unpacked.objects {
+    placed.push(crate::unpack::Placed {
+      offset: object.offset,
+      kind: object.kind,
+      id: object.id,
+      stored: object.stored,
+      chain: object.chain,
+    });
+    contents.0.push(object.content.clone());
+    if repository.object(store, &object.id).is_some() {
+      push.entry_at(object.offset, object.id);
+    } else {
+      let incoming = Incoming {
+        kind: object.kind,
+        claimed: Some(object.id),
+        content: &object.content,
+        depth: object.chain.as_ref().map_or(0, |c| c.depth),
+      };
+      push
+        .admit_placed_named::<Infallible>(store, (incoming, object.offset), object.id)
+        .unwrap();
+    }
+  }
+  let kept = crate::unpack::Kept {
+    objects: placed,
+    checksum: unpacked.checksum,
+    has_external_ref_deltas: unpacked.has_external_ref_deltas,
+  };
+  let request = crate::receive::Request {
+    format,
+    commands,
+    requested: crate::receive::Requested::default(),
+    shallow: Vec::new(),
+    options: Vec::new(),
+  };
+  let outside = OutsideView(crate::store::views::IndexedObjects::new(
+    repository,
+    store,
+    store.room(),
+  ));
+  let checked = crate::receive::check(
+    request,
+    Some(Ok(kept)),
+    (&outside, &contents),
+    &crate::receive::NoneHidden,
+    &mut admission,
+  )
+  .unwrap();
+  push.set_reachability(checked.reachability.clone());
+  push.note_external_ref_deltas(checked.has_external_ref_deltas());
+  (checked, push)
+}
+
+/// R4 / Wave-4B Commit 1. Do: push a clean pack, a fast-forward thin pack with an external
+/// `REF_DELTA`, a non-atomic two-ref pack committed one green at a time, then test orphan blob,
+/// orphan tree, orphan commit, non-FF rewrite, and delete. Expect: `whole_repo_reachable` stays
+/// true across clean/FF/completed non-atomic pushes (false mid-non-atomic push), `PackMeta`
+/// records exact `entry_count` and `has_external_ref_deltas`, and any orphan, non-FF rewrite, or
+/// delete flips `whole_repo_reachable` to false.
+#[test]
+fn whole_repo_reachable_and_pack_meta_track_clean_non_atomic_orphan_and_rewrite() {
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+
+  // 1. Clean initial push + fast-forward thin push + non-atomic 2-ref push.
+  let mut store = store();
+  let mut repository = Repository::new(format);
+  assert!(repository.whole_repo_reachable());
+  let b1 = blob(
+    format,
+    b"alpha-content-0123456789abcdefghijklmnopqrstuvwxyz\n",
+  );
+  let t1 = tree(format, &[(Mode::File, b"a.txt", b1.id)]);
+  let c1 = commit(format, t1.id, &[], 1_700_000_000);
+  let pack1 = test_pack_bytes(
+    format,
+    &[
+      (Kind::Blob, &b1.content),
+      (Kind::Tree, &t1.content),
+      (Kind::Commit, &c1.content),
+    ],
+    &[],
+  );
+  let (checked1, mut push1) = check_and_load_pack(
+    &mut store,
+    &repository,
+    &pack1,
+    vec![crate::receive::Command {
+      old: zero,
+      new: c1.id,
+      name: b"refs/heads/main".to_vec(),
+    }],
+  );
+  assert_eq!(
+    checked1.reachability,
+    crate::store::PushReachability::Roots(vec![c1.id])
+  );
+  assert!(!checked1.has_external_ref_deltas());
+  repository.seal(&store, &mut push1).unwrap();
+  let mv1 = repository.admit(&store, &push1, 1, Some(c1.id)).unwrap();
+  repository.commit(&mut store, &mut push1, &[mv1]).unwrap();
+  assert!(repository.whole_repo_reachable());
+  let (_, meta1) = repository.single_pack().expect("single pack");
+  assert_eq!(meta1.entry_count, 3);
+  assert!(!meta1.has_external_ref_deltas);
+
+  // Fast-forward thin pack with REF_DELTA against b1 in repo.
+  let b2 = blob(
+    format,
+    b"alpha-content-0123456789abcdefghijklmnopqrstuvwxyz+2\n",
+  );
+  let t2 = tree(format, &[(Mode::File, b"a.txt", b2.id)]);
+  let c2 = commit(format, t2.id, &[c1.id], 1_700_000_010);
+  let pack2 = test_pack_bytes(
+    format,
+    &[(Kind::Tree, &t2.content), (Kind::Commit, &c2.content)],
+    &[(b1.id, &b1.content, &b2.content)],
+  );
+  let (checked2, mut push2) = check_and_load_pack(
+    &mut store,
+    &repository,
+    &pack2,
+    vec![crate::receive::Command {
+      old: c1.id,
+      new: c2.id,
+      name: b"refs/heads/main".to_vec(),
+    }],
+  );
+  assert!(checked2.has_external_ref_deltas());
+  repository.seal(&store, &mut push2).unwrap();
+  let mv2 = repository.admit(&store, &push2, 1, Some(c2.id)).unwrap();
+  repository.commit(&mut store, &mut push2, &[mv2]).unwrap();
+  assert!(repository.whole_repo_reachable());
+  assert!(repository.single_pack().is_none());
+  assert!(
+    repository
+      .pack_metas()
+      .any(|(_, meta)| meta.has_external_ref_deltas && meta.entry_count == 3)
+  );
+
+  // Non-atomic 2-ref push: ref A commits the pack, ref B commits later with empty push.
+  let b3 = blob(format, b"branch-a");
+  let t3 = tree(format, &[(Mode::File, b"a", b3.id)]);
+  let c3 = commit(format, t3.id, &[c2.id], 1_700_000_020);
+  let b4 = blob(format, b"branch-b");
+  let t4 = tree(format, &[(Mode::File, b"b", b4.id)]);
+  let c4 = commit(format, t4.id, &[c2.id], 1_700_000_030);
+  let pack3 = test_pack_bytes(
+    format,
+    &[
+      (Kind::Blob, &b3.content),
+      (Kind::Tree, &t3.content),
+      (Kind::Commit, &c3.content),
+      (Kind::Blob, &b4.content),
+      (Kind::Tree, &t4.content),
+      (Kind::Commit, &c4.content),
+    ],
+    &[],
+  );
+  let (_, mut push3) = check_and_load_pack(
+    &mut store,
+    &repository,
+    &pack3,
+    vec![
+      crate::receive::Command {
+        old: zero,
+        new: c3.id,
+        name: b"refs/heads/a".to_vec(),
+      },
+      crate::receive::Command {
+        old: zero,
+        new: c4.id,
+        name: b"refs/heads/b".to_vec(),
+      },
+    ],
+  );
+  repository.seal(&store, &mut push3).unwrap();
+  let mv_a = repository.admit(&store, &push3, 2, Some(c3.id)).unwrap();
+  repository.commit(&mut store, &mut push3, &[mv_a]).unwrap();
+  assert!(
+    !repository.whole_repo_reachable(),
+    "mid non-atomic push must stay false while ref b's tip is still uncovered"
+  );
+  let mv_b = repository.admit(&store, &push3, 3, Some(c4.id)).unwrap();
+  repository.commit(&mut store, &mut push3, &[mv_b]).unwrap();
+  assert!(
+    repository.whole_repo_reachable(),
+    "completed non-atomic push must recover whole_repo_reachable == true"
+  );
+
+  // Force-push (non-FF rewrite) flips to false permanently.
+  let mv_rewrite = repository.admit(&store, &push3, 2, Some(c1.id)).unwrap();
+  repository
+    .commit(&mut store, &mut push3, &[mv_rewrite])
+    .unwrap();
+  assert!(!repository.whole_repo_reachable());
+  repository.release(&mut store).unwrap();
+
+  // 2. Delete flips clean repo to false.
+  let mut store_del = store_with_budget();
+  let mut repo_del = Repository::new(format);
+  let (_, mut push_d) = check_and_load_pack(
+    &mut store_del,
+    &repo_del,
+    &pack1,
+    vec![crate::receive::Command {
+      old: zero,
+      new: c1.id,
+      name: b"refs/heads/main".to_vec(),
+    }],
+  );
+  repo_del.seal(&store_del, &mut push_d).unwrap();
+  let mv_c = repo_del.admit(&store_del, &push_d, 1, Some(c1.id)).unwrap();
+  repo_del
+    .commit(&mut store_del, &mut push_d, &[mv_c])
+    .unwrap();
+  assert!(repo_del.whole_repo_reachable());
+  let mv_del = repo_del.admit(&store_del, &push_d, 1, None).unwrap();
+  repo_del
+    .commit(&mut store_del, &mut push_d, &[mv_del])
+    .unwrap();
+  assert!(!repo_del.whole_repo_reachable());
+  repo_del.release(&mut store_del).unwrap();
+
+  // 3. Single unreachable orphan blob / tree / commit in pushed pack flips to false.
+  let orphan_blob = blob(format, b"secret-orphan-blob");
+  let orphan_tree = tree(format, &[(Mode::File, b"o", b1.id)]);
+  let orphan_commit = commit(format, t1.id, &[], 1_700_000_999);
+  for orphan in [&orphan_blob, &orphan_tree, &orphan_commit] {
+    let mut st = store_with_budget();
+    let mut rp = Repository::new(format);
+    let pack = test_pack_bytes(
+      format,
+      &[
+        (Kind::Blob, &b1.content),
+        (Kind::Tree, &t1.content),
+        (Kind::Commit, &c1.content),
+        (orphan.kind, &orphan.content),
+      ],
+      &[],
+    );
+    let (checked, mut push) = check_and_load_pack(
+      &mut st,
+      &rp,
+      &pack,
+      vec![crate::receive::Command {
+        old: zero,
+        new: c1.id,
+        name: b"refs/heads/main".to_vec(),
+      }],
+    );
+    assert_eq!(
+      checked.reachability,
+      crate::store::PushReachability::HasUnreachable,
+      "orphan {:?} must be detected by zero-indegree check",
+      orphan.kind
+    );
+    rp.seal(&st, &mut push).unwrap();
+    let mv = rp.admit(&st, &push, 1, Some(c1.id)).unwrap();
+    rp.commit(&mut st, &mut push, &[mv]).unwrap();
+    assert!(!rp.whole_repo_reachable());
+    rp.release(&mut st).unwrap();
+  }
+}
+
+fn store_with_budget() -> ContentStore {
+  ContentStore::new(BUDGET, WINDOW).expect("store")
+}
+
+/// R4 / Wave-4B Commit 1. Do: negotiate an incremental fetch (`have c1`, `want c2`) before
+/// `derive_for_read` has derived version 0/1's `D(k)` sets. Expect: `one_round` skips underived
+/// versions (`one_round == 0`) without failing `Deferred`, falling back to `Selecting` and
+/// returning the exact objects after `c1`.
+#[test]
+fn one_round_skips_underived_versions_and_falls_back_cleanly() {
+  let format = ObjectFormat::Sha1;
+  let mut store = store();
+  let mut repository = Repository::new(format);
+  let [first, second, ..] = line_and_branch(format);
+  let mut p1 = sealed(&repository, &mut store, first.clone());
+  let mv1 = repository.admit(&store, &p1, 1, Some(first[0].id)).unwrap();
+  repository.commit(&mut store, &mut p1, &[mv1]).unwrap();
+  let mut p2 = sealed(&repository, &mut store, second.clone());
+  let mv2 = repository
+    .admit(&store, &p2, 1, Some(second[0].id))
+    .unwrap();
+  repository.commit(&mut store, &mut p2, &[mv2]).unwrap();
+  assert!(
+    repository.derivations_due(),
+    "versions must still be underived before incremental fetch"
+  );
+  let refs = [crate::store::NamedRef {
+    name: b"refs/heads/main",
+    green: 1,
+  }];
+  let graph = crate::store::StoreGraph::new(&repository, &store, &refs);
+  let request = crate::negotiation::Request {
+    wants: &[second[0].id],
+    haves: &[first[0].id],
+    done: true,
+    wait_for_done: false,
+    shallow: &[],
+    deepen: None,
+    filter: None,
+    sparse: None,
+    include_tag: false,
+    thin: false,
+  };
+  let outcome =
+    crate::negotiation::negotiate(&graph, &request, &mut Admission::new(u64::MAX)).unwrap();
+  assert!(
+    graph.fault().is_none(),
+    "no Deferred fault on underived graph"
+  );
+  assert_eq!(outcome.counters.one_round, 0);
+  let crate::negotiation::Answer::Pack(pack) = outcome.answer else {
+    panic!("expected Pack answer");
+  };
+  let sent_ids: BTreeSet<ObjectId> = pack
+    .objects
+    .iter()
+    .map(|pos| repository.id_at(&store, pos).unwrap())
+    .collect();
+  let expected: BTreeSet<ObjectId> = second.iter().map(|m| m.id).collect();
+  assert_eq!(sent_ids, expected);
+  repository.release(&mut store).unwrap();
+}

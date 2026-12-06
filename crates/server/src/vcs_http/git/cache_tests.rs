@@ -1715,6 +1715,27 @@ impl StoreLender for CountingStores {
     let _ = self.encoded.send(());
     self.inner.encode(id).await;
   }
+
+  fn has_unpacked_objects(&self, id: RepositoryId) -> bool {
+    self.inner.has_unpacked_objects(id)
+  }
+
+  fn derive_behind(&mut self, id: RepositoryId) {
+    self.inner.derive_behind(id);
+  }
+}
+
+fn fetch_incremental_body(want: ObjectId, have: ObjectId) -> Vec<u8> {
+  let mut req = Vec::new();
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut req).expect("cmd");
+  pktline::write(Packet::Data(b"object-format=sha1\n"), &mut req).expect("fmt");
+  pktline::write(Packet::Delim, &mut req).expect("delim");
+  pktline::write(Packet::Data(b"ofs-delta\n"), &mut req).expect("ofs-delta");
+  pktline::write(Packet::Data(format!("want {want}\n").as_bytes()), &mut req).expect("want");
+  pktline::write(Packet::Data(format!("have {have}\n").as_bytes()), &mut req).expect("have");
+  pktline::write(Packet::Data(b"done\n"), &mut req).expect("done");
+  pktline::write(Packet::Flush, &mut req).expect("flush");
+  req
 }
 
 fn fetch_deepen_relative_body(want: ObjectId, shallow: ObjectId, depth: u32) -> Vec<u8> {
@@ -1777,9 +1798,10 @@ async fn run_counting_http_fetch(
   }
 }
 
-/// Fresh single-tip `depth=1` HTTP and SSH fetches must skip full-history `derive_for_read` +
-/// `encode_for_fetch` (`StoreLender::encode`), while subsequent `--deepen` and full clones still
-/// invoke `encode` and return exact object sets.
+/// Fresh fetches with empty `haves` (`depth=1`, `--deepen` without haves, full clone) on a packed
+/// repository must skip blocking foreground `derive_for_read` + `encode_for_fetch`
+/// (`StoreLender::encode`), spawning background `derive_behind` instead, while incremental fetches
+/// carrying `have` lines still invoke `encode` and return exact object sets.
 #[test]
 fn fresh_depth_one_fetch_skips_encode_while_deepen_and_full_clone_encode() {
   let daemon = start_daemon();
@@ -1814,6 +1836,7 @@ fn fresh_depth_one_fetch_skips_encode_while_deepen_and_full_clone_encode() {
   let req_d1 = fetch_body(&[c2_id], Some(1), false);
   let req_deepen = fetch_deepen_relative_body(c2_id, c2_id, 1);
   let req_full = fetch_body(&[c2_id], None, false);
+  let req_inc = fetch_incremental_body(c2_id, c1_id);
 
   let (tx_res, rx_res) = std::sync::mpsc::channel();
   let shard = daemon.shards()[REPO_PARTITION];
@@ -1831,15 +1854,19 @@ fn fresh_depth_one_fetch_skips_encode_while_deepen_and_full_clone_encode() {
         let enc_after_d1 = rx_enc.try_iter().count();
         let wire_deepen = run_counting_http_fetch(&record, lender.clone(), &req_deepen).await;
         let enc_after_deepen = rx_enc.try_iter().count();
-        let wire_full = run_counting_http_fetch(&record, lender, &req_full).await;
+        let wire_full = run_counting_http_fetch(&record, lender.clone(), &req_full).await;
         let enc_after_full = rx_enc.try_iter().count();
+        let wire_inc = run_counting_http_fetch(&record, lender, &req_inc).await;
+        let enc_after_inc = rx_enc.try_iter().count();
         let _ = tx_res.send((
           enc_after_d1,
           enc_after_deepen,
           enc_after_full,
+          enc_after_inc,
           wire_d1,
           wire_deepen,
           wire_full,
+          wire_inc,
         ));
       })
       .expect("spawn local counting fetch task");
@@ -1849,7 +1876,7 @@ fn fresh_depth_one_fetch_skips_encode_while_deepen_and_full_clone_encode() {
   );
   slates_rt::registry::send_control(shard.0, slates_rt::control::Control::Spawn(Box::new(req)))
     .expect("spawn on owner shard");
-  let (enc_d1, enc_deepen, enc_full, wire_d1, wire_deepen, wire_full) = rx_res
+  let (enc_d1, enc_deepen, enc_full, enc_inc, wire_d1, wire_deepen, wire_full, wire_inc) = rx_res
     .recv_timeout(SOCKET_TIMEOUT)
     .expect("counting fetches completed");
   daemon.stop();
@@ -1859,12 +1886,16 @@ fn fresh_depth_one_fetch_skips_encode_while_deepen_and_full_clone_encode() {
     "fresh single-tip depth=1 fetch must NOT invoke derive_for_read/encode_for_fetch"
   );
   assert_eq!(
-    enc_deepen, 1,
-    "deepening fetch must still invoke encode_for_fetch"
+    enc_deepen, 0,
+    "fresh deepening fetch with empty haves on packed repo must NOT block on foreground encode"
   );
   assert_eq!(
-    enc_full, 1,
-    "full clone fetch must still invoke encode_for_fetch"
+    enc_full, 0,
+    "fresh full clone on packed repo must NOT block on foreground encode"
+  );
+  assert_eq!(
+    enc_inc, 1,
+    "incremental fetch carrying have lines must invoke encode"
   );
   let d1_ids: std::collections::BTreeSet<ObjectId> =
     unpack_objects(&extract_pack_from_v2_fetch(&wire_d1))
@@ -1887,6 +1918,15 @@ fn fresh_depth_one_fetch_skips_encode_while_deepen_and_full_clone_encode() {
       .into_iter()
       .collect(),
     "full clone pack must contain all 6 objects"
+  );
+  let inc_ids: std::collections::BTreeSet<ObjectId> =
+    unpack_objects(&extract_pack_from_v2_fetch(&wire_inc))
+      .into_keys()
+      .collect();
+  assert_eq!(
+    inc_ids,
+    [c2_id, t2_id, b2_id].into_iter().collect(),
+    "incremental fetch pack must contain strictly the 3 objects after c1"
   );
 }
 
