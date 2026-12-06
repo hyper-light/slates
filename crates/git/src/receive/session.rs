@@ -75,6 +75,8 @@ pub struct VerifiedObject {
   pub offset: u64,
   /// Stored byte length in the pack.
   pub stored: u64,
+  /// IEEE CRC32 of the raw entry bytes (`[offset, offset + stored)`).
+  pub crc: u32,
   /// Object kind.
   pub kind: crate::object_name::Kind,
   /// Delta chain depth (`0` for whole).
@@ -132,6 +134,7 @@ pub fn verify_unpacked(
     at: object.at,
     offset: object.offset,
     stored: object.stored,
+    crc: object.crc,
     kind: object.kind,
     depth: object.depth,
     hold: object.hold,
@@ -338,7 +341,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
           continue;
         }
       };
-      let _ = reader.settle_named(item.at, body.id);
+      let chain = reader.settle_named(item.at, body.id).flatten();
       if self.refused.is_none()
         && item.kind != crate::object_name::Kind::Blob
         && !repository.holds(&body.id)
@@ -358,6 +361,9 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
           identity: body.content_id,
           len,
           depth: item.depth,
+          raw_len: item.stored,
+          crc: item.crc,
+          base: chain.map(|resolved| resolved.base),
           meta: body.meta,
         },
         content: body.content,

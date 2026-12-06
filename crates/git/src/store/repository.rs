@@ -63,6 +63,55 @@ const RUN_BYTES: usize = size_of::<(u64, u64)>();
 /// Shape: what one entry of the head map costs the budget, a position and a green. Derived from the type.
 const HEAD_BYTES: usize = size_of::<(u64, u64)>();
 
+/// Derived: Knuth's 64-bit golden-ratio multiplier for hashing cryptographic `ObjectId` prefixes
+/// without SipHash overhead.
+const OID_HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Format: bytes of a SHA-1/SHA-256 object id prefix folded into one 64-bit hash word.
+const OID_HASH_WORD_BYTES: usize = size_of::<u64>();
+
+/// Deterministic zero-SipHash hasher for [`ObjectId`] keys (already cryptographic SHA-1/SHA-256
+/// digests) used inside commit generation numbering.
+#[derive(Default)]
+pub(super) struct ObjectIdHasher(u64);
+
+impl std::hash::Hasher for ObjectIdHasher {
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    let word = bytes
+      .first_chunk::<OID_HASH_WORD_BYTES>()
+      .map_or(0_u64, |head| u64::from_le_bytes(*head));
+    self.0 = self.0.wrapping_mul(OID_HASH_MIX) ^ word;
+  }
+
+  #[inline]
+  fn write_u8(&mut self, value: u8) {
+    self.0 = self.0.wrapping_mul(OID_HASH_MIX) ^ u64::from(value);
+  }
+
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0 ^ (self.0 >> u32::BITS)
+  }
+}
+
+/// Deterministic [`std::hash::BuildHasher`] for [`ObjectIdHasher`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ObjectIdBuildHasher;
+
+impl std::hash::BuildHasher for ObjectIdBuildHasher {
+  type Hasher = ObjectIdHasher;
+
+  #[inline]
+  fn build_hasher(&self) -> ObjectIdHasher {
+    ObjectIdHasher::default()
+  }
+}
+
+/// Generation lookup table keyed by [`ObjectId`], avoiding `BTreeMap` tree search cost during
+/// commit sealing.
+pub(super) type GenerationMap = std::collections::HashMap<ObjectId, u64, ObjectIdBuildHasher>;
+
 /// Why the store refused. Each changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreRefused {
@@ -1699,12 +1748,14 @@ impl Repository {
   /// the push or the repository's commit rows. Refused at a parent neither holds, or one that is no commit.
   pub fn seal(&self, store: &ContentStore, push: &mut Push) -> Result<(), StoreRefused> {
     self.same_format(push)?;
-    let mut generations: BTreeMap<ObjectId, u64> = BTreeMap::new();
+    let mut generations = GenerationMap::with_hasher(ObjectIdBuildHasher);
+    let _ = generations.try_reserve(push.commits().len());
+    let mut stack = Vec::new();
     let ids: Vec<ObjectId> = push.commits().keys().copied().collect();
     for id in ids {
-      self.generations_from(store, push, id, &mut generations)?;
+      self.generations_from(store, push, id, &mut generations, &mut stack)?;
     }
-    push.seal_with(&generations);
+    push.seal_with_lookup(|id| generations.get(id).copied().unwrap_or(0));
     Ok(())
   }
 
@@ -1714,9 +1765,14 @@ impl Repository {
     store: &ContentStore,
     push: &Push,
     start: ObjectId,
-    done: &mut BTreeMap<ObjectId, u64>,
+    done: &mut GenerationMap,
+    stack: &mut Vec<(ObjectId, bool)>,
   ) -> Result<(), StoreRefused> {
-    let mut stack = vec![(start, false)];
+    if done.contains_key(&start) {
+      return Ok(());
+    }
+    stack.clear();
+    stack.push((start, false));
     while let Some((id, parents_done)) = stack.pop() {
       let Some(arrived) = push.commits().get(&id).filter(|_| !done.contains_key(&id)) else {
         continue;
@@ -1741,7 +1797,7 @@ impl Repository {
     &self,
     store: &ContentStore,
     parents: &[ObjectId],
-    done: &BTreeMap<ObjectId, u64>,
+    done: &GenerationMap,
   ) -> Result<u64, StoreRefused> {
     let mut greatest: u64 = 0;
     for parent in parents {

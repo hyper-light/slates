@@ -9,6 +9,10 @@
 //! order and counted by type first, so each type's run starts where the types before it end and each object takes its
 //! type's next position.
 //!
+//! **Pacing.** Within one turn, units of a step run in place in adaptive batches sized from the measured clock rate so
+//! the shard clock is sampled O(log N) times per turn rather than once per object, while `quantum.ns == 0` still runs
+//! strictly one unit per turn and every phase transition resets the batch stride to one.
+//!
 //! **One layout.** Rows inserted one at a time make the tail an insert of them all at once makes, and a tail sealed a
 //! table a step makes the run a whole seal makes, so a push staged in many turns or in one ([`Repository::stage`] runs
 //! the same units to their end) leaves the same tables: a store made again from the log is the live one.
@@ -25,16 +29,132 @@ use super::super::learn::Clock;
 use super::super::naming::kind_of;
 use super::super::push::{Push, Staged, StoredAt};
 use super::super::rows::{self, ObjectRow};
-use super::{Repository, StoreRefused};
+use super::{GenerationMap, ObjectIdBuildHasher, Repository, StoreRefused};
 use crate::object_name::{Kind, ObjectId};
 
+/// Derived: binary halving so each adaptive clock batch targets half the remaining quantum,
+/// converging in O(log N) clock calls without overshooting the turn deadline.
+const QUANTUM_HALF_DIVISOR: u128 = 2;
+
+/// Format: git's four object kinds (`Commit`, `Tree`, `Blob`, `Tag`).
+const KIND_COUNT: usize = 4;
+
 /// A new object as staging meets it: its id, type, the content its row names (its own, or the pack it lies in), its
-/// length, and for one read from a pack, its entry there ([`InPackFresh`]).
-type Fresh = (ObjectId, Kind, ContentId, u64, Option<InPackFresh>);
+/// length, its assigned position (once positioned), and for one read from a pack, its entry there ([`InPackFresh`]).
+#[derive(Clone, Copy, Debug)]
+struct FreshItem {
+  id: ObjectId,
+  kind: Kind,
+  content: ContentId,
+  len: u64,
+  position: u64,
+  pack: Option<InPackFresh>,
+}
 
 /// A new object's entry in the pack it lies in, as staging meets it (A-864): where it begins, its raw length, the CRC32
 /// of its raw bytes, and a delta's base by name, its position given once the rows are written.
 type InPackFresh = (u64, u64, u32, Option<ObjectId>);
+
+/// Per-kind counters or cursors in `Kind`'s canonical order (`Commit`, `Tree`, `Blob`, `Tag`),
+/// avoiding `BTreeMap<Kind, u64>` lookups on the per-object staging path.
+#[derive(Clone, Copy, Debug, Default)]
+struct KindSlots {
+  commit: u64,
+  tree: u64,
+  blob: u64,
+  tag: u64,
+}
+
+impl KindSlots {
+  /// Returns a mutable reference to `kind`'s slot.
+  fn slot_mut(&mut self, kind: Kind) -> &mut u64 {
+    match kind {
+      Kind::Commit => &mut self.commit,
+      Kind::Tree => &mut self.tree,
+      Kind::Blob => &mut self.blob,
+      Kind::Tag => &mut self.tag,
+    }
+  }
+
+  /// Increments `kind`'s count by one.
+  fn add(&mut self, kind: Kind) {
+    let slot = self.slot_mut(kind);
+    *slot = slot.saturating_add(1);
+  }
+
+  /// Returns the four `(Kind, value)` pairs in `Kind`'s derived ascending order.
+  fn ordered(self) -> [(Kind, u64); KIND_COUNT] {
+    [
+      (Kind::Commit, self.commit),
+      (Kind::Tree, self.tree),
+      (Kind::Blob, self.blob),
+      (Kind::Tag, self.tag),
+    ]
+  }
+}
+
+/// Adaptive per-turn clock pacer: starts at stride 1 so `quantum.ns == 0` executes strictly one
+/// unit, and scales batch sizes from measured elapsed time while resetting on phase transitions.
+struct TurnPace {
+  deadline: u64,
+  last_sample: u64,
+  stride: usize,
+}
+
+impl TurnPace {
+  /// Starts pacing a turn from `start` until `deadline`.
+  fn new(start: u64, deadline: u64) -> TurnPace {
+    TurnPace {
+      deadline,
+      last_sample: start,
+      stride: 1,
+    }
+  }
+
+  /// Samples `clock`, updates `stride`, and returns `true` once the turn's deadline has been met.
+  fn check(&mut self, clock: &mut dyn Clock, outcome: BatchOutcome) -> bool {
+    let now = clock.now_ns();
+    if now >= self.deadline {
+      return true;
+    }
+    let elapsed = now.saturating_sub(self.last_sample);
+    self.last_sample = now;
+    match outcome {
+      BatchOutcome::Worked(ran) => self.adapt(ran, elapsed, self.deadline.saturating_sub(now)),
+      BatchOutcome::Transitioned => self.stride = 1,
+      BatchOutcome::Ended => return true,
+    }
+    false
+  }
+
+  /// Updates `stride` from the last batch's `ran` count, `elapsed` ns, and `remaining` ns.
+  fn adapt(&mut self, ran: usize, elapsed: u64, remaining: u64) {
+    let doubled = self.stride.saturating_add(self.stride).max(1);
+    if elapsed == 0 {
+      self.stride = doubled;
+      return;
+    }
+    let target = u128::from(remaining)
+      .checked_div(QUANTUM_HALF_DIVISOR)
+      .unwrap_or(0);
+    let units = u128::from(crate::to_u64(ran))
+      .saturating_mul(target)
+      .checked_div(u128::from(elapsed))
+      .unwrap_or(1);
+    let next = usize::try_from(units).unwrap_or(usize::MAX);
+    self.stride = next.clamp(1, doubled);
+  }
+}
+
+/// Outcome of one in-place step batch.
+enum BatchOutcome {
+  /// Executed `usize` units inside the current phase without transitioning.
+  Worked(usize),
+  /// Executed one phase-transition unit (or one seal/pack/fork unit).
+  Transitioned,
+  /// Staging reached [`Step::Ended`].
+  Ended,
+}
 
 /// A push's seal and stage under way (module docs).
 #[derive(Debug)]
@@ -53,7 +173,9 @@ enum Step {
     /// The next to number.
     next: usize,
     /// The numbers so far.
-    done: BTreeMap<ObjectId, u64>,
+    done: GenerationMap,
+    /// Reused iterative DFS stack across commits.
+    stack: Vec<(ObjectId, bool)>,
   },
   /// The push's pack, put in the content store as one content as it arrived, finished (A-722's record v4: each
   /// object's row names where it lies there, never a second copy inflated); none for a push whose pack brought no
@@ -73,9 +195,9 @@ enum Step {
     /// The last object checked.
     after: Option<ObjectId>,
     /// The new objects, in their ids' order.
-    fresh: Vec<Fresh>,
+    fresh: Vec<FreshItem>,
     /// The new objects of each type.
-    kinds: BTreeMap<Kind, u64>,
+    kinds: KindSlots,
   },
   /// Each new object given its position, an object a unit.
   Positions {
@@ -84,11 +206,11 @@ enum Step {
     /// The next position as the fork was made.
     base: u64,
     /// The new objects.
-    fresh: Vec<Fresh>,
+    fresh: Vec<FreshItem>,
     /// The next one to place.
     at: usize,
     /// Each type's next position.
-    next_of: BTreeMap<Kind, u64>,
+    next_of: KindSlots,
     /// The positions given.
     positions: BTreeMap<ObjectId, u64>,
   },
@@ -99,7 +221,7 @@ enum Step {
     /// The runs of positions given each type (`Staged::kinds`).
     kinds: Vec<(u64, u64, Kind)>,
     /// The new objects.
-    fresh: Vec<Fresh>,
+    fresh: Vec<FreshItem>,
     /// The next one to write.
     at: usize,
     /// The positions given.
@@ -133,19 +255,24 @@ impl Clock for Unbounded {
 
 impl Staging {
   /// Gives back what a staging ended before its end holds: its fork.
-  pub fn abandon(self, store: &mut ContentStore) -> Result<(), StoreRefused> {
-    match self.step {
-      Step::Fresh { fork, .. }
-      | Step::Positions { fork, .. }
-      | Step::Rows { fork, .. }
-      | Step::Sealing { fork, .. } => fork.release(store).map_err(StoreRefused::from),
-      _ => Ok(()),
-    }
+  pub fn abandon(mut self, store: &mut ContentStore) -> Result<(), StoreRefused> {
+    abandon_step(&mut self.step, store)
   }
 
   /// Whether the staging has ended.
   pub fn is_ended(&self) -> bool {
     matches!(self.step, Step::Ended)
+  }
+}
+
+/// Releases any fork held by `step` and transitions it to [`Step::Ended`].
+fn abandon_step(step: &mut Step, store: &mut ContentStore) -> Result<(), StoreRefused> {
+  match core::mem::replace(step, Step::Ended) {
+    Step::Fresh { fork, .. }
+    | Step::Positions { fork, .. }
+    | Step::Rows { fork, .. }
+    | Step::Sealing { fork, .. } => fork.release(store).map_err(StoreRefused::from),
+    _ => Ok(()),
   }
 }
 
@@ -161,11 +288,14 @@ impl Repository {
     if let Some(old) = push.take_staged() {
       old.fork.release(store)?;
     }
+    let mut done = GenerationMap::with_hasher(ObjectIdBuildHasher);
+    let _ = done.try_reserve(push.commits().len());
     Ok(Staging {
       step: Step::Generations {
         ids: push.commits().keys().copied().collect(),
         next: 0,
-        done: BTreeMap::new(),
+        done,
+        stack: Vec::new(),
       },
     })
   }
@@ -198,15 +328,20 @@ impl Repository {
     staging: &mut Staging,
     quantum: Quantum<'_>,
   ) -> Result<bool, StoreRefused> {
-    let deadline = quantum.clock.now_ns().saturating_add(quantum.ns);
+    let start = quantum.clock.now_ns();
+    let mut pace = TurnPace::new(start, start.saturating_add(quantum.ns));
     loop {
-      let step = core::mem::replace(&mut staging.step, Step::Ended);
-      match self.unit(store, push, step) {
-        Ok(Step::Ended) => return Ok(true),
-        Ok(next) => staging.step = next,
-        Err(refused) => return Err(refused),
+      let outcome = match self.step_batch(store, push, &mut staging.step, pace.stride) {
+        Ok(outcome) => outcome,
+        Err(refused) => {
+          abandon_step(&mut staging.step, store)?;
+          return Err(refused);
+        }
+      };
+      if matches!(outcome, BatchOutcome::Ended) {
+        return Ok(true);
       }
-      if quantum.clock.now_ns() >= deadline {
+      if pace.check(quantum.clock, outcome) {
         return Ok(false);
       }
     }
@@ -230,6 +365,99 @@ impl Repository {
       },
     )? {}
     Ok(())
+  }
+
+  /// Runs up to `stride` units of `step` in place, or executes one transition unit at phase end.
+  fn step_batch(
+    &mut self,
+    store: &mut ContentStore,
+    push: &mut Push,
+    step: &mut Step,
+    stride: usize,
+  ) -> Result<BatchOutcome, StoreRefused> {
+    match step {
+      Step::Generations { .. } => self.generations_batch(store, push, step, stride),
+      Step::Packing => packing_step(store, push, step),
+      Step::Forking => self.forking_step(store, push, step),
+      Step::Fresh { .. } => self.fresh_batch(store, push, step, stride),
+      Step::Positions { .. } => positions_batch(step, stride),
+      Step::Rows { .. } => self.rows_batch(store, push, step, stride),
+      Step::Sealing { .. } => sealing_step(store, push, step),
+      Step::Ended => Ok(BatchOutcome::Ended),
+    }
+  }
+
+  /// Executes up to `stride` commit generation units in place, or seals `push` when complete.
+  fn generations_batch(
+    &self,
+    store: &ContentStore,
+    push: &mut Push,
+    step: &mut Step,
+    stride: usize,
+  ) -> Result<BatchOutcome, StoreRefused> {
+    let Step::Generations {
+      ids,
+      next,
+      done,
+      stack,
+    } = step
+    else {
+      return Ok(BatchOutcome::Ended);
+    };
+    let mut ran = 0usize;
+    while ran < stride {
+      let Some(id) = ids.get(*next).copied() else {
+        break;
+      };
+      self.generations_from(store, push, id, done, stack)?;
+      *next = next.saturating_add(1);
+      ran = ran.saturating_add(1);
+    }
+    if ran > 0 {
+      return Ok(BatchOutcome::Worked(ran));
+    }
+    push.seal_with_lookup(|id| done.get(id).copied().unwrap_or(0));
+    *step = Step::Packing;
+    Ok(BatchOutcome::Transitioned)
+  }
+
+  /// Creates the staging fork and pre-reserves the fresh-object buffer for `push.len()`.
+  fn forking_step(
+    &mut self,
+    store: &mut ContentStore,
+    push: &Push,
+    step: &mut Step,
+  ) -> Result<BatchOutcome, StoreRefused> {
+    let mut fresh = Vec::new();
+    let _ = fresh.try_reserve(push.len());
+    *step = Step::Fresh {
+      fork: self.index.fork(store)?,
+      base: self.next_position,
+      after: None,
+      fresh,
+      kinds: KindSlots::default(),
+    };
+    Ok(BatchOutcome::Transitioned)
+  }
+
+  /// Resolves `(raw_len, crc, base)` for a pack-placed entry, recording any away window before
+  /// returning `Malformed`.
+  fn entry_for_placed(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    id: &ObjectId,
+    offset: u64,
+    precomputed: Option<(u64, u32, Option<ObjectId>)>,
+  ) -> Result<InPackFresh, StoreRefused> {
+    match push.entry_of_placed(store, id, offset, precomputed) {
+      Ok(Some((len, crc, base))) => Ok((offset, len, crc, base)),
+      Ok(None) => Err(StoreRefused::Malformed { id: *id }),
+      Err(waited) => {
+        self.wait_for(waited);
+        Err(StoreRefused::Malformed { id: *id })
+      }
+    }
   }
 
   /// The content the row of the push's object `id` names and its entry there: its own content, held whole; or the push's
@@ -256,176 +484,185 @@ impl Repository {
     }
   }
 
-  /// One unit of the fresh objects' census: the next object the push holds after `after`, kept with its kind when the
-  /// store has not indexed it; the positions begun once none is left. Refused, the fork is given back.
-  fn fresh_unit(
-    &mut self,
-    store: &mut ContentStore,
-    push: &mut Push,
-    (fork, base, after): (Index, u64, Option<ObjectId>),
-    (mut fresh, mut kinds): (Vec<Fresh>, BTreeMap<Kind, u64>),
-  ) -> Result<Step, StoreRefused> {
-    let Some((id, held)) = push.held_after(after.as_ref()) else {
-      return self.positions_begun((fork, base), fresh, &kinds);
-    };
-    if self.indexed(store, &id).is_none() {
-      let Some(kind) = kind_of(held.number) else {
-        fork.release(store)?;
-        return Err(StoreRefused::Malformed { id });
-      };
-      // An object of the push's pack is named by where it lies in the pack its staging put in the store (A-722's
-      // record v4); one held whole, by its own content.
-      let (content, offset) = match self.stored_for_row(store, push, &id) {
-        Ok(stored) => stored,
-        Err(refused) => {
-          fork.release(store)?;
-          return Err(refused);
-        }
-      };
-      fresh.push((id, kind, content, held.len, offset));
-      let count = kinds.entry(kind).or_insert(0);
-      *count = count.saturating_add(1);
-    }
-    Ok(Step::Fresh {
-      fork,
-      base,
-      after: Some(id),
+  /// Executes up to `stride` fresh-object census units in place, or begins [`Step::Positions`].
+  fn fresh_batch(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    step: &mut Step,
+    stride: usize,
+  ) -> Result<BatchOutcome, StoreRefused> {
+    let Step::Fresh {
+      after,
       fresh,
       kinds,
-    })
-  }
-
-  /// One unit of `step`: the step after it. Refused, what the step held is given back.
-  fn unit(
-    &mut self,
-    store: &mut ContentStore,
-    push: &mut Push,
-    step: Step,
-  ) -> Result<Step, StoreRefused> {
-    match step {
-      Step::Generations {
-        ids,
-        next,
-        mut done,
-      } => {
-        let Some(id) = ids.get(next).copied() else {
-          push.seal_with(&done);
-          return Ok(Step::Packing);
-        };
-        self.generations_from(store, push, id, &mut done)?;
-        Ok(Step::Generations {
-          ids,
-          next: next.saturating_add(1),
-          done,
-        })
+      ..
+    } = step
+    else {
+      return Ok(BatchOutcome::Ended);
+    };
+    let ran = match (!push.has_loose(), push.stored_pack()) {
+      (true, Some((pack_id, _))) => {
+        self.fresh_placed_batch(store, push, pack_id, (after, fresh, kinds), stride)?
       }
-      Step::Packing => packing_unit(store, push),
-      Step::Forking => Ok(Step::Fresh {
-        fork: self.index.fork(store)?,
-        base: self.next_position,
-        after: None,
-        fresh: Vec::new(),
-        kinds: BTreeMap::new(),
-      }),
-      Step::Fresh {
-        fork,
-        base,
-        after,
-        fresh,
-        kinds,
-      } => self.fresh_unit(store, push, (fork, base, after), (fresh, kinds)),
-      Step::Positions {
-        fork,
-        base,
-        fresh,
-        at,
-        next_of,
-        positions,
-      } => positions_unit(store, (fork, base), (fresh, at), (next_of, positions)),
-      Step::Rows {
-        base,
-        kinds,
-        fresh,
-        at,
-        positions,
-        mut fork,
-      } => {
-        let Some(object) = fresh.get(at).copied() else {
-          return Ok(Step::Sealing {
-            base,
-            kinds,
-            positions,
-            fork,
-          });
-        };
-        if let Err(refused) = self.rows_of(store, push, &positions, object, &mut fork) {
-          fork.release(store)?;
-          return Err(refused);
-        }
-        Ok(Step::Rows {
-          base,
-          kinds,
-          fresh,
-          at: at.saturating_add(1),
-          positions,
-          fork,
-        })
-      }
-      Step::Sealing {
-        base,
-        kinds,
-        positions,
-        mut fork,
-      } => match fork.seal_step(store) {
-        Ok(false) => Ok(Step::Sealing {
-          base,
-          kinds,
-          positions,
-          fork,
-        }),
-        Ok(true) => {
-          push.set_staged(Staged {
-            fork,
-            positions,
-            base,
-            kinds,
-          });
-          Ok(Step::Ended)
-        }
-        Err(refused) => {
-          fork.release(store)?;
-          Err(refused.into())
-        }
-      },
-      Step::Ended => Ok(Step::Ended),
+      _ => self.fresh_mixed_batch(store, push, (after, fresh, kinds), stride)?,
+    };
+    if ran > 0 {
+      return Ok(BatchOutcome::Worked(ran));
     }
+    self.transition_to_positions(step)
   }
 
-  /// The positions step begun over `fresh`: each type's run starting where the types before it, in their order, end,
-  /// from the next position as the fork was made (A-639: by type, then id).
-  fn positions_begun(
+  /// Pack-only fast path for [`Self::fresh_batch`]: streams `stride` placed objects in a single
+  /// `BTreeMap` range walk and reads precomputed `(raw_len, crc, base)` directly without per-object
+  /// `placed` / `stored` lookups.
+  fn fresh_placed_batch(
     &self,
-    (fork, base): (Index, u64),
-    fresh: Vec<Fresh>,
-    kinds: &BTreeMap<Kind, u64>,
-  ) -> Result<Step, StoreRefused> {
-    let mut next_of = BTreeMap::new();
-    let mut start = base;
-    for (kind, count) in kinds {
-      next_of.insert(*kind, start);
-      start = start
-        .checked_add(*count)
-        .filter(|end| *end < u64::MAX)
-        .ok_or(StoreRefused::PositionsExhausted)?;
+    store: &ContentStore,
+    push: &Push,
+    pack_id: ContentId,
+    (after, fresh, kinds): (&mut Option<ObjectId>, &mut Vec<FreshItem>, &mut KindSlots),
+    stride: usize,
+  ) -> Result<usize, StoreRefused> {
+    let mut ran = 0usize;
+    let cursor = *after;
+    for (id, number, len, offset, precomputed) in push.placed_after(cursor.as_ref()).take(stride) {
+      ran = ran.saturating_add(1);
+      *after = Some(id);
+      if self.indexed(store, &id).is_some() {
+        continue;
+      }
+      let kind = kind_of(number).ok_or(StoreRefused::Malformed { id })?;
+      let entry = self.entry_for_placed(store, push, &id, offset, precomputed)?;
+      fresh.push(FreshItem {
+        id,
+        kind,
+        content: pack_id,
+        len,
+        position: 0,
+        pack: Some(entry),
+      });
+      kinds.add(kind);
     }
-    Ok(Step::Positions {
+    Ok(ran)
+  }
+
+  /// General fallback for [`Self::fresh_batch`] when loose quarantine objects are present.
+  fn fresh_mixed_batch(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    (after, fresh, kinds): (&mut Option<ObjectId>, &mut Vec<FreshItem>, &mut KindSlots),
+    stride: usize,
+  ) -> Result<usize, StoreRefused> {
+    let mut ran = 0usize;
+    while ran < stride {
+      let Some((id, held)) = push.held_after(after.as_ref()) else {
+        break;
+      };
+      ran = ran.saturating_add(1);
+      *after = Some(id);
+      if self.indexed(store, &id).is_some() {
+        continue;
+      }
+      let kind = kind_of(held.number).ok_or(StoreRefused::Malformed { id })?;
+      let (content, pack) = self.stored_for_row(store, push, &id)?;
+      fresh.push(FreshItem {
+        id,
+        kind,
+        content,
+        len: held.len,
+        position: 0,
+        pack,
+      });
+      kinds.add(kind);
+    }
+    Ok(ran)
+  }
+
+  /// Transitions `step` from [`Step::Fresh`] to [`Step::Positions`] once every held object is seen.
+  fn transition_to_positions(&self, step: &mut Step) -> Result<BatchOutcome, StoreRefused> {
+    let Step::Fresh {
+      fork,
+      base,
+      fresh,
+      kinds,
+      ..
+    } = core::mem::replace(step, Step::Ended)
+    else {
+      return Ok(BatchOutcome::Ended);
+    };
+    let next_of = match compute_kind_starts(base, kinds) {
+      Ok(next_of) => next_of,
+      Err(refused) => {
+        *step = Step::Fresh {
+          fork,
+          base,
+          after: None,
+          fresh,
+          kinds,
+        };
+        return Err(refused);
+      }
+    };
+    *step = Step::Positions {
       fork,
       base,
       fresh,
       at: 0,
       next_of,
       positions: BTreeMap::new(),
-    })
+    };
+    Ok(BatchOutcome::Transitioned)
+  }
+
+  /// Executes up to `stride` row-insertion units in place, or begins [`Step::Sealing`].
+  fn rows_batch(
+    &self,
+    store: &mut ContentStore,
+    push: &Push,
+    step: &mut Step,
+    stride: usize,
+  ) -> Result<BatchOutcome, StoreRefused> {
+    let Step::Rows {
+      fresh,
+      at,
+      positions,
+      fork,
+      ..
+    } = step
+    else {
+      return Ok(BatchOutcome::Ended);
+    };
+    let mut ran = 0usize;
+    while ran < stride {
+      let Some(object) = fresh.get(*at).copied() else {
+        break;
+      };
+      self.rows_of(store, push, positions, object, fork)?;
+      *at = at.saturating_add(1);
+      ran = ran.saturating_add(1);
+    }
+    if ran > 0 {
+      return Ok(BatchOutcome::Worked(ran));
+    }
+    let Step::Rows {
+      base,
+      kinds,
+      positions,
+      fork,
+      ..
+    } = core::mem::replace(step, Step::Ended)
+    else {
+      return Ok(BatchOutcome::Ended);
+    };
+    *step = Step::Sealing {
+      base,
+      kinds,
+      positions,
+      fork,
+    };
+    Ok(BatchOutcome::Transitioned)
   }
 
   /// Inserts `object`'s rows into `fork`: its object row, with a commit's part, and its position row.
@@ -434,10 +671,17 @@ impl Repository {
     store: &mut ContentStore,
     push: &Push,
     positions: &BTreeMap<ObjectId, u64>,
-    (id, kind, content, len, offset): Fresh,
+    object: FreshItem,
     fork: &mut Index,
   ) -> Result<(), StoreRefused> {
-    let position = self.position_of(store, positions, &id)?;
+    let FreshItem {
+      id,
+      kind,
+      content,
+      len,
+      position,
+      pack: offset,
+    } = object;
     let pack = match offset {
       Some((offset, raw, crc, base)) => Some(rows::PackedRow {
         offset,
@@ -488,56 +732,122 @@ impl Repository {
   }
 }
 
-/// One unit of [`Step::Packing`]: the push's pack, put in the content store a piece at a time as it arrived
-/// (`Push::extend_pack`), finished and kept as the push's stored pack (`Push::finish_pack`), and the fork made next. A
-/// push whose pack brought no object, or whose pack is finished, finishes none. Refused, the put is given back.
-fn packing_unit(store: &mut ContentStore, push: &mut Push) -> Result<Step, StoreRefused> {
+/// Computes each kind's starting position run from `base` and per-kind counts (A-639: by type,
+/// then id), refusing on position-space exhaustion.
+fn compute_kind_starts(base: u64, counts: KindSlots) -> Result<KindSlots, StoreRefused> {
+  let mut next_of = KindSlots::default();
+  let mut start = base;
+  for (kind, count) in counts.ordered() {
+    *next_of.slot_mut(kind) = start;
+    start = start
+      .checked_add(count)
+      .filter(|end| *end < u64::MAX)
+      .ok_or(StoreRefused::PositionsExhausted)?;
+  }
+  Ok(next_of)
+}
+
+/// One unit of [`Step::Packing`]: finishes the push's pack if placed objects exist, then advances
+/// to [`Step::Forking`].
+fn packing_step(
+  store: &mut ContentStore,
+  push: &mut Push,
+  step: &mut Step,
+) -> Result<BatchOutcome, StoreRefused> {
   if push.has_placed() {
     push.finish_pack(store)?;
   }
-  Ok(Step::Forking)
+  *step = Step::Forking;
+  Ok(BatchOutcome::Transitioned)
 }
 
-/// One unit of [`Step::Positions`]: the fresh object at `at` given its kind's next position, or, past the last, the
-/// rows begun. An object of a kind the push did not count is malformed, and the fork is given back.
-fn positions_unit(
-  store: &mut ContentStore,
-  (fork, base): (Index, u64),
-  (fresh, at): (Vec<Fresh>, usize),
-  (mut next_of, mut positions): (BTreeMap<Kind, u64>, BTreeMap<ObjectId, u64>),
-) -> Result<Step, StoreRefused> {
-  let Some((id, kind, ..)) = fresh.get(at).copied() else {
-    // Each type's positions run from where the types before it, in their order, end to its own next (A-639).
-    let mut start = base;
-    let kinds = next_of
-      .iter()
-      .filter_map(|(kind, end)| {
-        let run = (start < *end).then_some((start, *end, *kind));
-        start = *end;
-        run
-      })
-      .collect();
-    return Ok(Step::Rows {
-      base,
-      kinds,
-      fresh,
-      at: 0,
-      positions,
-      fork,
-    });
+/// Executes up to `stride` position-assignment units in place, or begins [`Step::Rows`].
+fn positions_batch(step: &mut Step, stride: usize) -> Result<BatchOutcome, StoreRefused> {
+  let Step::Positions {
+    fresh,
+    at,
+    next_of,
+    positions,
+    ..
+  } = step
+  else {
+    return Ok(BatchOutcome::Ended);
   };
-  let Some(next) = next_of.get_mut(&kind) else {
-    fork.release(store)?;
-    return Err(StoreRefused::Malformed { id });
-  };
-  positions.insert(id, *next);
-  *next = next.saturating_add(1);
-  Ok(Step::Positions {
+  let mut ran = 0usize;
+  while ran < stride {
+    let Some(item) = fresh.get_mut(*at) else {
+      break;
+    };
+    let next = next_of.slot_mut(item.kind);
+    item.position = *next;
+    positions.insert(item.id, *next);
+    *next = next.saturating_add(1);
+    *at = at.saturating_add(1);
+    ran = ran.saturating_add(1);
+  }
+  if ran > 0 {
+    return Ok(BatchOutcome::Worked(ran));
+  }
+  let Step::Positions {
     fork,
     base,
     fresh,
-    at: at.saturating_add(1),
     next_of,
     positions,
-  })
+    ..
+  } = core::mem::replace(step, Step::Ended)
+  else {
+    return Ok(BatchOutcome::Ended);
+  };
+  // Each type's positions run from where the types before it, in their order, end to its own next (A-639).
+  let mut start = base;
+  let kinds = next_of
+    .ordered()
+    .into_iter()
+    .filter_map(|(kind, end)| {
+      let run = (start < end).then_some((start, end, kind));
+      start = end;
+      run
+    })
+    .collect();
+  *step = Step::Rows {
+    base,
+    kinds,
+    fresh,
+    at: 0,
+    positions,
+    fork,
+  };
+  Ok(BatchOutcome::Transitioned)
+}
+
+/// One unit of [`Step::Sealing`]: seals one table of the fork's tail, publishing [`Staged`] when
+/// finished.
+fn sealing_step(
+  store: &mut ContentStore,
+  push: &mut Push,
+  step: &mut Step,
+) -> Result<BatchOutcome, StoreRefused> {
+  let Step::Sealing { fork, .. } = step else {
+    return Ok(BatchOutcome::Ended);
+  };
+  if !fork.seal_step(store)? {
+    return Ok(BatchOutcome::Transitioned);
+  }
+  let Step::Sealing {
+    base,
+    kinds,
+    positions,
+    fork,
+  } = core::mem::replace(step, Step::Ended)
+  else {
+    return Ok(BatchOutcome::Ended);
+  };
+  push.set_staged(Staged {
+    fork,
+    positions,
+    base,
+    kinds,
+  });
+  Ok(BatchOutcome::Ended)
 }

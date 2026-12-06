@@ -2716,11 +2716,16 @@ impl GitPush {
           content: object.content,
           depth: object.chain.as_ref().map_or(0, |chain| chain.depth),
         };
-        admit_object(
+        let entry = (
+          object.stored,
+          object.crc,
+          object.chain.map(|chain| chain.base),
+        );
+        admit_object_with_entry(
           content,
           store,
           (&mut self.push, &mut self.record),
-          (incoming, Some(object.offset), Named::ByReader),
+          (incoming, Some(object.offset), Some(entry), Named::ByReader),
         )?;
         self
           .push
@@ -2875,20 +2880,26 @@ impl SealingPush {
     });
     match turned {
       Ok(false) => Ok(SealTurn::More(Box::new(self))),
-      Ok(true) => Ok(SealTurn::Sealed(Box::new(SealedPush {
-        repository,
-        push: self.push.push,
-        moves: Vec::new(),
-        keyed: Vec::new(),
-        objects: self.push.record,
-        prepared: Vec::new(),
-        admission_seen: slates_git::away::WaitOnce::default(),
-        restage_seen: slates_git::away::WaitOnce::default(),
-        named: None,
-        packed: None,
-        landed: 0,
-        attempt: homes::AttemptHolds::default(),
-      }))),
+      Ok(true) => {
+        state.count(
+          PUSH_PRECOMPUTED_ENTRY_CRCS,
+          self.push.push.precomputed_entry_crcs(),
+        );
+        Ok(SealTurn::Sealed(Box::new(SealedPush {
+          repository,
+          push: self.push.push,
+          moves: Vec::new(),
+          keyed: Vec::new(),
+          objects: self.push.record,
+          prepared: Vec::new(),
+          admission_seen: slates_git::away::WaitOnce::default(),
+          restage_seen: slates_git::away::WaitOnce::default(),
+          named: None,
+          packed: None,
+          landed: 0,
+          attempt: homes::AttemptHolds::default(),
+        })))
+      }
       Err(refused) => {
         self.abandon(state);
         Err(refused)
@@ -2979,6 +2990,27 @@ fn admit_object(
   (push, record): (&mut Push, &mut RecordWriter),
   (incoming, offset, named): (Incoming<'_>, Option<u64>, Named),
 ) -> Result<(), GitRefused> {
+  admit_object_with_entry(
+    content,
+    store,
+    (push, record),
+    (incoming, offset, None, named),
+  )
+}
+
+/// Inner implementation of [`admit_object`] optionally carrying unpack-captured `(raw_len, crc32,
+/// base)` pack metadata so sealing does not re-read headers or re-hash raw entry bytes.
+fn admit_object_with_entry(
+  content: &mut ContentStore,
+  store: &GitStore,
+  (push, record): (&mut Push, &mut RecordWriter),
+  (incoming, offset, entry, named): (
+    Incoming<'_>,
+    Option<u64>,
+    Option<(u64, u32, Option<ObjectId>)>,
+    Named,
+  ),
+) -> Result<(), GitRefused> {
   if let Some(claimed) = incoming.claimed
     && store.repository.object(content, &claimed).is_some()
   {
@@ -2991,15 +3023,18 @@ fn admit_object(
   let naming = store.repository.naming();
   // An object of the push's own pack is held where it lies there (`slates_git::store::Push::admit_placed`); one no pack
   // brought (the server's own commits, a replay's) in the content store.
-  let (id, admitted) = match (offset, named, incoming.claimed) {
-    // Named by the pack's reader from these bytes: not hashed again (`Push::admit_placed_named`).
-    (Some(offset), Named::ByReader, Some(id)) => {
+  let (id, admitted) = match (offset, named, incoming.claimed, entry) {
+    // Named by the pack's reader from these bytes: not hashed again (`Push::admit_placed_named_with_entry`).
+    (Some(offset), Named::ByReader, Some(id), Some(entry)) => {
+      push.admit_placed_named_with_entry::<Infallible>(content, (incoming, offset), id, entry)
+    }
+    (Some(offset), Named::ByReader, Some(id), None) => {
       push.admit_placed_named::<Infallible>(content, (incoming, offset), id)
     }
-    (Some(offset), _, _) => {
+    (Some(offset), _, _, _) => {
       push.admit_placed::<_, Infallible>(content, &naming, (incoming, offset))
     }
-    (None, _, _) => push.admit::<_, Infallible>(content, &naming, incoming),
+    (None, _, _, _) => push.admit::<_, Infallible>(content, &naming, incoming),
   }
   .map_err(GitRefused::Object)?;
   if admitted == Admitted::New {
@@ -4878,6 +4913,9 @@ pub(crate) const PUSH_READ_CACHE_WIDENED: &str = "git_push.read_cache_widened";
 pub(crate) const PUSH_READ_CACHE_REFUSED: &str = "git_push.read_cache_refused";
 /// Counted most: the most bytes a git push's read cache was allowed to keep. Format: a counter name.
 pub(crate) const PUSH_READ_CACHE_BUDGET_MOST: &str = "git_push.read_cache_budget_most";
+/// Counter: pack entries staged from unpack-captured `(raw_len, crc32, base)` metadata without
+/// re-reading pack headers or re-hashing raw entry bytes during sealing. Format: a counter name.
+pub(crate) const PUSH_PRECOMPUTED_ENTRY_CRCS: &str = "git_push.precomputed_entry_crcs";
 
 /// Counted most: the most bytes of its record's pack a git replay held at once while reading it from the node's store
 /// (C2 of w-git's close list, main's order of 2026-11-26: read whole, one buffer as long as the pack, a working set

@@ -17,7 +17,7 @@
 //! before then gives the put back, and nothing is named.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::ops::Bound;
@@ -177,6 +177,12 @@ pub struct PrecomputedPlaced {
   pub len: u64,
   /// Delta chain depth (`0` for whole).
   pub depth: u64,
+  /// Raw byte length of the pack entry (header + compressed stream).
+  pub raw_len: u64,
+  /// IEEE CRC32 of the raw pack entry bytes (`[offset, offset + raw_len)`).
+  pub crc: u32,
+  /// Delta base object id (`None` for whole entries).
+  pub base: Option<ObjectId>,
   /// Pre-parsed commit/tag metadata from [`parse_meta`].
   pub meta: Option<ParsedMeta>,
 }
@@ -231,6 +237,18 @@ pub struct HeldObject {
   pub at: HeldAt,
 }
 
+/// Precomputed raw pack entry metadata captured once while unpacking (`unpack::Reader`) so
+/// staging serves `(raw_len, crc, base)` without re-reading headers or re-hashing the packfile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryMeta {
+  /// Raw byte length of the entry in the pack (header + compressed stream).
+  raw_len: u64,
+  /// IEEE CRC32 of the raw entry bytes.
+  crc: u32,
+  /// Delta base object id (`None` for whole objects).
+  base: Option<ObjectId>,
+}
+
 /// An object of the push's own pack (module docs, "Read in place while judged").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Placed {
@@ -242,6 +260,8 @@ struct Placed {
   len: u64,
   /// Its content identity.
   identity: ContentId,
+  /// Precomputed raw length, IEEE CRC32, and delta base captured during unpack, when available.
+  entry: Option<EntryMeta>,
 }
 
 /// A landed push's maps by object, given up by its landing ([`Push::release_holds`]) and freed after the landing's
@@ -359,6 +379,9 @@ pub struct Push {
   reading: RefCell<Scratch>,
   /// What its landing gave up, to be freed after the landing's step ([`Shedding`]); empty until it lands.
   shedding: Shedding,
+  /// Non-vacuity counter: entries served directly from precomputed `(raw_len, crc, base)` without
+  /// re-reading pack headers or re-hashing raw pack bytes in [`Push::entry_of`].
+  precomputed_entry_crcs: Cell<u64>,
 }
 
 impl Push {
@@ -384,7 +407,14 @@ impl Push {
       largest: 0,
       reading: RefCell::new(Scratch::default()),
       shedding: Shedding::default(),
+      precomputed_entry_crcs: Cell::new(0),
     }
+  }
+
+  /// Non-vacuity count of pack entries served from precomputed unpack-time `(raw_len, crc, base)`
+  /// during staging instead of re-reading headers and re-hashing raw pack bytes.
+  pub fn precomputed_entry_crcs(&self) -> u64 {
+    self.precomputed_entry_crcs.get()
   }
 
   /// The repository's format.
@@ -510,6 +540,11 @@ impl Push {
         offset: object.offset,
         len: object.len,
         identity: object.identity,
+        entry: Some(EntryMeta {
+          raw_len: object.raw_len,
+          crc: object.crc,
+          base: object.base,
+        }),
       },
     );
     self.sealed = false;
@@ -527,6 +562,34 @@ impl Push {
     store: &ContentStore,
     (incoming, offset): (Incoming<'_>, u64),
     id: ObjectId,
+  ) -> Result<(ObjectId, Admitted), PushRefused<R>> {
+    self.admit_placed_inner(store, (incoming, offset), id, None)
+  }
+
+  /// Like [`Push::admit_placed_named`], recording the entry's unpack-time `(raw_len, crc, base)`
+  /// so staging serves it without re-reading pack headers or re-hashing the raw packfile.
+  pub fn admit_placed_named_with_entry<R>(
+    &mut self,
+    store: &ContentStore,
+    (incoming, offset): (Incoming<'_>, u64),
+    id: ObjectId,
+    (raw_len, crc, base): (u64, u32, Option<ObjectId>),
+  ) -> Result<(ObjectId, Admitted), PushRefused<R>> {
+    self.admit_placed_inner(
+      store,
+      (incoming, offset),
+      id,
+      Some(EntryMeta { raw_len, crc, base }),
+    )
+  }
+
+  /// Shared implementation for [`Push::admit_placed_named`] and [`Push::admit_placed_named_with_entry`].
+  fn admit_placed_inner<R>(
+    &mut self,
+    store: &ContentStore,
+    (incoming, offset): (Incoming<'_>, u64),
+    id: ObjectId,
+    entry: Option<EntryMeta>,
   ) -> Result<(ObjectId, Admitted), PushRefused<R>> {
     if id.format() != self.format {
       return Err(PushRefused::IdMismatch { id });
@@ -561,6 +624,7 @@ impl Push {
         offset,
         len,
         identity,
+        entry,
       },
     );
     self.sealed = false;
@@ -936,12 +1000,30 @@ impl Push {
     (self.commits.len(), self.parents_held)
   }
 
-  /// Seals the push with every commit's generation number.
-  pub(crate) fn seal_with(&mut self, generations: &BTreeMap<ObjectId, u64>) {
+  /// Seals the push with every commit's generation number looked up via `generation_of`.
+  pub(crate) fn seal_with_lookup(&mut self, generation_of: impl Fn(&ObjectId) -> u64) {
     for (id, arrived) in &mut self.commits {
-      arrived.generation = generations.get(id).copied().unwrap_or(0);
+      arrived.generation = generation_of(id);
     }
     self.sealed = true;
+  }
+
+  /// Iterates placed pack objects strictly after `after` (from the start when `None`) in `ObjectId`
+  /// order, returning `(id, number, len, offset, precomputed_entry)` without per-item tree descents.
+  pub(crate) fn placed_after(
+    &self,
+    after: Option<&ObjectId>,
+  ) -> impl Iterator<Item = (ObjectId, u8, u64, u64, Option<(u64, u32, Option<ObjectId>)>)> + '_ {
+    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+    self.placed.range((from, Bound::Unbounded)).map(|(id, p)| {
+      (
+        *id,
+        p.number,
+        p.len,
+        p.offset,
+        p.entry.map(|e| (e.raw_len, e.crc, e.base)),
+      )
+    })
   }
 
   /// Every object held, in its ids' order.
@@ -1050,6 +1132,93 @@ impl Push {
     store: &ContentStore,
     id: &ObjectId,
   ) -> Result<Option<(u64, u32, Option<ObjectId>)>, packed::Waited> {
+    let Some(placed) = self.placed.get(id) else {
+      return Ok(None);
+    };
+    let entry = placed.entry.map(|meta| (meta.raw_len, meta.crc, meta.base));
+    self.entry_of_placed(store, id, placed.offset, entry)
+  }
+
+  /// Resolves `(raw_len, crc, base)` for a known placed entry `(id, offset, precomputed)`: serves
+  /// directly from `precomputed` without reading pack windows or re-hashing raw bytes, while
+  /// preserving let-go window detection on landed packs and fallback computation for callers that
+  /// did not unpack through `unpack::Reader`.
+  pub(crate) fn entry_of_placed(
+    &self,
+    store: &ContentStore,
+    id: &ObjectId,
+    offset: u64,
+    precomputed: Option<(u64, u32, Option<ObjectId>)>,
+  ) -> Result<Option<(u64, u32, Option<ObjectId>)>, packed::Waited> {
+    let resolved = match precomputed {
+      Some((raw_len, crc, base)) => {
+        if self.unlanded.is_empty()
+          && let Some((pack, len)) = self.stored_pack
+        {
+          self.check_pack_span_resident(store, pack, len, offset, raw_len)?;
+        }
+        self
+          .precomputed_entry_crcs
+          .set(self.precomputed_entry_crcs.get().saturating_add(1));
+        (raw_len, crc, base)
+      }
+      None => {
+        let Some(computed) = self.compute_entry_of(store, id)? else {
+          return Ok(None);
+        };
+        computed
+      }
+    };
+    #[cfg(test)]
+    let resolved = (
+      resolved.0,
+      resolved.1 ^ u32::from(MISKEEP_NEXT_CRC.with(|next| next.replace(false))),
+      resolved.2,
+    );
+    Ok(Some(resolved))
+  }
+
+  /// Checks whether any window spanning `[offset, offset + raw_len)` of a landed (unpinned)
+  /// stored pack has been let go, returning `Err(Waited)` on the first away window.
+  fn check_pack_span_resident(
+    &self,
+    store: &ContentStore,
+    pack: ContentId,
+    len: u64,
+    offset: u64,
+    raw_len: u64,
+  ) -> Result<(), packed::Waited> {
+    let window = crate::to_u64(store.window()).max(1);
+    let end = offset.saturating_add(raw_len).min(len);
+    let mut at = offset;
+    while at < end {
+      if store.away(&pack, len, at) {
+        return Err(packed::Waited {
+          pack,
+          len,
+          offset: at,
+        });
+      }
+      let next = at
+        .checked_div(window)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .saturating_mul(window);
+      if next <= at {
+        break;
+      }
+      at = next;
+    }
+    Ok(())
+  }
+
+  /// Fallback computation of `(raw_len, crc, base)` by reading the entry's header and hashing its
+  /// raw pack bytes for callers that admitted placed objects without unpack-time metadata.
+  fn compute_entry_of(
+    &self,
+    store: &ContentStore,
+    id: &ObjectId,
+  ) -> Result<Option<(u64, u32, Option<ObjectId>)>, packed::Waited> {
     let Some((offset, raw_len)) = self.entry_span(id) else {
       return Ok(None);
     };
@@ -1068,8 +1237,6 @@ impl Push {
       Ok(crc) => crc,
       Err(refused) => return refused.waited().map_or(Ok(None), Err),
     };
-    #[cfg(test)]
-    let crc = crc ^ u32::from(MISKEEP_NEXT_CRC.with(|next| next.replace(false)));
     Ok(Some((raw_len, crc, base)))
   }
 
@@ -1349,4 +1516,714 @@ pub fn stored_bytes<'s>(
     return Some(window);
   }
   store.object_bytes(content, len).map(Cow::Owned)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::borrow::Cow;
+  use std::cell::Cell;
+  use std::collections::BTreeMap;
+  use std::convert::Infallible;
+
+  use slates_vcs::ContentStore;
+
+  use super::{Incoming, MISKEEP_NEXT_CRC, PrecomputedPlaced, Push};
+  use crate::Admission;
+  use crate::delta::{self, Sizes};
+  use crate::entry::{self, Header, Representation};
+  use crate::object_name::{Kind, ObjectFormat, ObjectId};
+  use crate::out::Out;
+  use crate::receive::verify_unpacked;
+  use crate::store::Repository;
+  use crate::store::hook_view::Quantum;
+  use crate::store::learn::Clock;
+  use crate::unpack::{self, Contents, DeferredBatch, Keep, NoIndex, ObjectRef, Outside, Reader};
+
+  /// Shape: test content store budget for CRC oracle and staging pacing tests.
+  const TEST_BUDGET: u64 = 16 << 20;
+
+  /// Shape: small window so pack entries straddle window boundaries in CRC oracle tests.
+  const TEST_WINDOW: usize = 256;
+
+  /// Shape: synthetic ticking clock step (ns) for adaptive staging pacing tests.
+  const TEST_TICK_NS: u64 = 1;
+
+  /// Shape: multi-unit quantum (ns) for adaptive staging pacing comparison.
+  const TEST_ADAPTIVE_QUANTUM_NS: u64 = 50;
+
+  /// Captured real stock-git push packs (whole, `OFS_DELTA`, `REF_DELTA`, thin deltas).
+  const CAPTURED_PUSHES: [(&str, &[u8], &[u8]); 6] = [
+    (
+      "create",
+      include_bytes!("../../fixtures/push/create.request.bin"),
+      include_bytes!("../../fixtures/push/create.before.pack"),
+    ),
+    (
+      "update",
+      include_bytes!("../../fixtures/push/update.request.bin"),
+      include_bytes!("../../fixtures/push/update.before.pack"),
+    ),
+    (
+      "non-ff",
+      include_bytes!("../../fixtures/push/non-ff.request.bin"),
+      include_bytes!("../../fixtures/push/non-ff.before.pack"),
+    ),
+    (
+      "atomic",
+      include_bytes!("../../fixtures/push/atomic.request.bin"),
+      include_bytes!("../../fixtures/push/atomic.before.pack"),
+    ),
+    (
+      "hidden",
+      include_bytes!("../../fixtures/push/hidden.request.bin"),
+      include_bytes!("../../fixtures/push/hidden.before.pack"),
+    ),
+    (
+      "fsck",
+      include_bytes!("../../fixtures/push/fsck.request.bin"),
+      include_bytes!("../../fixtures/push/fsck.before.pack"),
+    ),
+  ];
+
+  /// In-memory keeper + outside-base site for unpack CRC oracle tests.
+  struct OracleSite {
+    outside: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    kept: BTreeMap<ObjectId, Vec<u8>>,
+    entries: Vec<(
+      u64,
+      u64,
+      u32,
+      Kind,
+      ObjectId,
+      Option<ObjectId>,
+      u64,
+      Vec<u8>,
+    )>,
+  }
+
+  impl Outside for OracleSite {
+    fn object(&self, id: &ObjectId) -> Option<(Kind, &[u8])> {
+      self.outside.get(id).map(|(k, b)| (*k, b.as_slice()))
+    }
+  }
+
+  impl Contents for OracleSite {
+    fn content(&self, _at: usize, id: &ObjectId) -> Option<Cow<'_, [u8]>> {
+      self.kept.get(id).map(|b| Cow::Borrowed(b.as_slice()))
+    }
+  }
+
+  impl Keep for OracleSite {
+    fn keep(
+      &mut self,
+      _at: usize,
+      object: ObjectRef<'_>,
+      hold: crate::Hold,
+      admission: &mut Admission,
+    ) -> Result<(), unpack::Refusal> {
+      self.kept.insert(object.id, object.content.to_vec());
+      self.entries.push((
+        object.offset,
+        object.stored,
+        object.crc,
+        object.kind,
+        object.id,
+        object.chain.map(|c| c.base),
+        object.chain.map_or(0, |c| c.depth),
+        object.content.to_vec(),
+      ));
+      admission.release(hold);
+      Ok(())
+    }
+
+    fn release(&mut self, hold: crate::Hold, admission: &mut Admission) {
+      admission.release(hold);
+    }
+  }
+
+  /// Counting clock that advances by `TEST_TICK_NS` on every call and records total samples.
+  struct CountingClock {
+    now: u64,
+    calls: Cell<u64>,
+  }
+
+  impl CountingClock {
+    fn new() -> Self {
+      Self {
+        now: 0,
+        calls: Cell::new(0),
+      }
+    }
+  }
+
+  impl Clock for CountingClock {
+    fn now_ns(&mut self) -> u64 {
+      let current = self.now;
+      self.now = self.now.saturating_add(TEST_TICK_NS);
+      self.calls.set(self.calls.get().saturating_add(1));
+      current
+    }
+  }
+
+  fn extract_pack(request: &[u8]) -> &[u8] {
+    let at = request
+      .windows(4)
+      .position(|magic| magic == b"PACK")
+      .unwrap();
+    &request[at..]
+  }
+
+  struct EmptyOutside;
+
+  impl Outside for EmptyOutside {
+    fn object(&self, _id: &ObjectId) -> Option<(Kind, &[u8])> {
+      None
+    }
+  }
+
+  fn read_outside(pack: &[u8]) -> BTreeMap<ObjectId, (Kind, Vec<u8>)> {
+    let mut admission = Admission::new(u64::MAX);
+    let mut reader = Reader::new(ObjectFormat::Sha1, &NoIndex);
+    reader.read(pack, &mut admission).unwrap();
+    let unpacked = reader.finish_with(&EmptyOutside, &mut admission).unwrap();
+    unpacked
+      .objects
+      .into_iter()
+      .map(|object| (object.id, (object.kind, object.content)))
+      .collect()
+  }
+
+  /// Builds a valid delta copying the first `prefix_len` bytes of `base` and inserting `suffix`.
+  fn make_simple_delta(base: &[u8], prefix_len: usize, suffix: &[u8]) -> Vec<u8> {
+    let mut delta = Vec::new();
+    let target_len = prefix_len.saturating_add(suffix.len());
+    delta::write_sizes(
+      Sizes {
+        source: crate::to_u64(base.len()),
+        target: crate::to_u64(target_len),
+      },
+      &mut delta,
+    );
+    delta::write_copy(0, crate::to_u64(prefix_len), &mut delta).unwrap();
+    delta::write_insert(suffix, &mut delta);
+    delta
+  }
+
+  /// Writes a custom pack carrying whole, `OFS_DELTA`, in-pack `REF_DELTA`, thin `REF_DELTA`,
+  /// and duplicate entries so every representation is covered by the CRC oracle.
+  fn build_mixed_pack(format: ObjectFormat) -> (Vec<u8>, BTreeMap<ObjectId, (Kind, Vec<u8>)>) {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let base_bytes = b"shared prefix for delta testing in slates push crc oracle\n".to_vec();
+    let base_id = crate::object_name::name_of(format, Kind::Blob, &base_bytes).unwrap();
+    let mut outside = BTreeMap::new();
+    outside.insert(base_id, (Kind::Blob, base_bytes.clone()));
+
+    let whole_bytes = b"whole blob content inside mixed pack with extra bytes\n".to_vec();
+    let whole_id = crate::object_name::name_of(format, Kind::Blob, &whole_bytes).unwrap();
+    let ofs_delta = make_simple_delta(&whole_bytes, 32, b"OFS delta change\n");
+    let ref_delta = make_simple_delta(&whole_bytes, 32, b"REF delta change\n");
+    let thin_delta = make_simple_delta(&base_bytes, 32, b"thin delta!\n");
+
+    let deflate = |raw: &[u8]| -> Vec<u8> {
+      let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+      enc.write_all(raw).unwrap();
+      enc.finish().unwrap()
+    };
+
+    let mut out = Vec::new();
+    // 5 entries: whole, OFS_DELTA, duplicate whole, in-pack REF_DELTA, thin REF_DELTA.
+    let mut writer = crate::pack::Writer::new(format, 5, &mut out);
+    let mut written = 12u64;
+    let mut hdr = Vec::new();
+
+    let whole_offset = written;
+    entry::write(
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: crate::to_u64(whole_bytes.len()),
+      },
+      whole_offset,
+      &mut hdr,
+    )
+    .unwrap();
+    let body = deflate(&whole_bytes);
+    writer.put(&hdr);
+    writer.put(&body);
+    written = written
+      .saturating_add(crate::to_u64(hdr.len()))
+      .saturating_add(crate::to_u64(body.len()));
+
+    let ofs_offset = written;
+    hdr.clear();
+    entry::write(
+      Header {
+        representation: Representation::OfsDelta { base: whole_offset },
+        size: crate::to_u64(ofs_delta.len()),
+      },
+      ofs_offset,
+      &mut hdr,
+    )
+    .unwrap();
+    let body = deflate(&ofs_delta);
+    writer.put(&hdr);
+    writer.put(&body);
+    written = written
+      .saturating_add(crate::to_u64(hdr.len()))
+      .saturating_add(crate::to_u64(body.len()));
+
+    // Duplicate of `whole_bytes`.
+    hdr.clear();
+    entry::write(
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: crate::to_u64(whole_bytes.len()),
+      },
+      written,
+      &mut hdr,
+    )
+    .unwrap();
+    let body = deflate(&whole_bytes);
+    writer.put(&hdr);
+    writer.put(&body);
+    written = written
+      .saturating_add(crate::to_u64(hdr.len()))
+      .saturating_add(crate::to_u64(body.len()));
+
+    // In-pack REF_DELTA referencing `whole_id`.
+    hdr.clear();
+    entry::write(
+      Header {
+        representation: Representation::RefDelta { base: whole_id },
+        size: crate::to_u64(ref_delta.len()),
+      },
+      written,
+      &mut hdr,
+    )
+    .unwrap();
+    let body = deflate(&ref_delta);
+    writer.put(&hdr);
+    writer.put(&body);
+    written = written
+      .saturating_add(crate::to_u64(hdr.len()))
+      .saturating_add(crate::to_u64(body.len()));
+
+    // Thin REF_DELTA referencing `base_id` outside the pack.
+    hdr.clear();
+    entry::write(
+      Header {
+        representation: Representation::RefDelta { base: base_id },
+        size: crate::to_u64(thin_delta.len()),
+      },
+      written,
+      &mut hdr,
+    )
+    .unwrap();
+    let body = deflate(&thin_delta);
+    writer.put(&hdr);
+    writer.put(&body);
+
+    writer.finish().unwrap();
+    (out, outside)
+  }
+
+  /// Asserts that every placed object in `push` has byte-identical `(raw_len, crc32, base)`
+  /// between the unpack-precomputed fast path (`entry_of`) and the reference pack re-read
+  /// (`compute_entry_of`), and that the non-vacuity counter advances for every placed object.
+  fn assert_push_crc_oracle(label: &str, store: &ContentStore, push: &Push) {
+    let before = push.precomputed_entry_crcs();
+    let ids: Vec<ObjectId> = push.placed.keys().copied().collect();
+    for id in &ids {
+      let fast = push.entry_of(store, id).unwrap().unwrap();
+      let oracle = push.compute_entry_of(store, id).unwrap().unwrap();
+      assert_eq!(fast, oracle, "{label}: mismatch for object {id}");
+    }
+    assert_eq!(
+      push.precomputed_entry_crcs().saturating_sub(before),
+      crate::to_u64(ids.len()),
+      "{label}: non-vacuity counter must advance once per placed object"
+    );
+  }
+
+  /// Runs synchronous `read_into` (optionally 1-byte chunked) and verifies the CRC oracle.
+  fn verify_sync_unpack_oracle(
+    label: &str,
+    pack: &[u8],
+    outside: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    chunk_size: usize,
+  ) {
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut push = Push::new(ObjectFormat::Sha1);
+    push.extend_pack(&mut store, pack).unwrap();
+
+    let mut site = OracleSite {
+      outside,
+      kept: BTreeMap::new(),
+      entries: Vec::new(),
+    };
+    let mut admission = Admission::new(u64::MAX);
+    let mut reader = Reader::new(ObjectFormat::Sha1, &NoIndex);
+    for chunk in pack.chunks(chunk_size) {
+      reader.read_into(chunk, &mut admission, &mut site).unwrap();
+    }
+    reader.finish_into(&mut admission, &mut site).unwrap();
+    for (offset, stored, crc, kind, id, base, depth, content) in site.entries {
+      let incoming = Incoming {
+        kind,
+        claimed: Some(id),
+        content: &content,
+        depth,
+      };
+      push
+        .admit_placed_named_with_entry::<Infallible>(
+          &mut store,
+          (incoming, offset),
+          id,
+          (stored, crc, base),
+        )
+        .unwrap();
+    }
+    push.finish_pack(&mut store).unwrap();
+    assert_push_crc_oracle(label, &store, &push);
+    push.abandon(&mut store).unwrap();
+  }
+
+  /// Runs deferred `read_deferred` + `resolve_turn_deferred` + `verify_unpacked` + `settle_named`
+  /// + `admit_precomputed` and verifies the CRC oracle.
+  fn verify_deferred_unpack_oracle(
+    label: &str,
+    pack: &[u8],
+    outside: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    chunk_size: usize,
+  ) {
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut push = Push::new(ObjectFormat::Sha1);
+    push.extend_pack(&mut store, pack).unwrap();
+
+    let mut site = OracleSite {
+      outside,
+      kept: BTreeMap::new(),
+      entries: Vec::new(),
+    };
+    let mut admission = Admission::new(u64::MAX);
+    let mut reader = Reader::new(ObjectFormat::Sha1, &NoIndex);
+    let mut batch = DeferredBatch::default();
+
+    let flush = |reader: &mut Reader<'_, NoIndex>,
+                 site: &mut OracleSite,
+                 push: &mut Push,
+                 admission: &mut Admission,
+                 batch: &mut DeferredBatch| {
+      for unverified in batch.take() {
+        let verified = verify_unpacked(ObjectFormat::Sha1, u64::MAX, unverified);
+        let body = verified.outcome.unwrap();
+        let chain = reader.settle_named(verified.at, body.id).flatten();
+        site.kept.insert(body.id, body.content.clone());
+        let placed = PrecomputedPlaced {
+          offset: verified.offset,
+          kind: verified.kind,
+          id: body.id,
+          identity: body.content_id,
+          len: crate::to_u64(body.content.len()),
+          depth: verified.depth,
+          raw_len: verified.stored,
+          crc: verified.crc,
+          base: chain.map(|c| c.base),
+          meta: body.meta,
+        };
+        push.admit_precomputed::<Infallible>(placed).unwrap();
+        admission.release(verified.hold);
+      }
+    };
+
+    for chunk in pack.chunks(chunk_size) {
+      reader
+        .read_deferred(chunk, &mut admission, &mut site, &mut batch)
+        .unwrap();
+      flush(
+        &mut reader,
+        &mut site,
+        &mut push,
+        &mut admission,
+        &mut batch,
+      );
+    }
+    loop {
+      let mut clock = CountingClock::new();
+      let quantum = Quantum {
+        clock: &mut clock,
+        ns: u64::MAX,
+      };
+      let step = reader
+        .resolve_turn_deferred(&mut admission, &mut site, &mut batch, (u64::MAX, quantum))
+        .unwrap();
+      flush(
+        &mut reader,
+        &mut site,
+        &mut push,
+        &mut admission,
+        &mut batch,
+      );
+      if step == unpack::DeferredResolve::Done {
+        break;
+      }
+    }
+    push.finish_pack(&mut store).unwrap();
+    assert_push_crc_oracle(label, &store, &push);
+    push.abandon(&mut store).unwrap();
+  }
+
+  /// A-864 / Wave-3 zero-reCRC oracle: do unpack captured stock-git packs and a synthetic mixed
+  /// pack (whole, `OFS_DELTA`, in-pack `REF_DELTA`, thin `REF_DELTA`, duplicate, and 1-byte
+  /// streaming) through both synchronous and deferred paths, plus hostile truncated/corrupt packs.
+  /// Expect: precomputed `(raw_len, crc32, base)` matches `compute_entry_of` (`read_entry_header`
+  /// + `packed::raw_crc`) byte-for-byte on every object, non-vacuity counter advances for every
+  /// placed object, and corrupt/truncated packs are refused cleanly.
+  #[test]
+  fn unpack_captured_entry_crc_matches_raw_crc_oracle_across_all_representations() {
+    for (name, request, before) in CAPTURED_PUSHES {
+      let pack = extract_pack(request);
+      let outside = read_outside(before);
+      verify_sync_unpack_oracle(name, pack, outside.clone(), pack.len().max(1));
+      verify_deferred_unpack_oracle(name, pack, outside, 1);
+    }
+
+    let (mixed_pack, outside) = build_mixed_pack(ObjectFormat::Sha1);
+    verify_sync_unpack_oracle("mixed-sync-1byte", &mixed_pack, outside.clone(), 1);
+    verify_deferred_unpack_oracle("mixed-deferred-1byte", &mixed_pack, outside.clone(), 1);
+
+    // Hostile: truncated pack and bit-flipped pack body are refused cleanly.
+    let mut truncated = mixed_pack.clone();
+    truncated.truncate(mixed_pack.len().saturating_sub(25));
+    let mut site = OracleSite {
+      outside: outside.clone(),
+      kept: BTreeMap::new(),
+      entries: Vec::new(),
+    };
+    let mut admission = Admission::new(u64::MAX);
+    let mut reader = Reader::new(ObjectFormat::Sha1, &NoIndex);
+    let mut batch = DeferredBatch::default();
+    let read_res = reader.read_deferred(&truncated, &mut admission, &mut site, &mut batch);
+    let res = read_res.and_then(|_| {
+      let mut clock = CountingClock::new();
+      reader.resolve_turn_deferred(
+        &mut admission,
+        &mut site,
+        &mut batch,
+        (
+          u64::MAX,
+          Quantum {
+            clock: &mut clock,
+            ns: u64::MAX,
+          },
+        ),
+      )
+    });
+    assert!(res.is_err(), "truncated pack must be refused");
+    batch.release_all(&mut admission);
+
+    let mut flipped = mixed_pack;
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0x01;
+    let mut reader = Reader::new(ObjectFormat::Sha1, &NoIndex);
+    let read_res = reader.read_deferred(&flipped, &mut admission, &mut site, &mut batch);
+    let res = read_res.and_then(|_| {
+      let mut clock = CountingClock::new();
+      reader.resolve_turn_deferred(
+        &mut admission,
+        &mut site,
+        &mut batch,
+        (
+          u64::MAX,
+          Quantum {
+            clock: &mut clock,
+            ns: u64::MAX,
+          },
+        ),
+      )
+    });
+    assert!(res.is_err(), "bit-flipped pack must be refused");
+    batch.release_all(&mut admission);
+  }
+
+  /// A-864 fault injection parity: do flip the next CRC via `miskeep_next_crc()` on a push whose
+  /// entries were precomputed during unpack. Expect: the next `entry_of` returns `crc ^ 1` via
+  /// the precomputed fast path and subsequent reads return the exact CRC.
+  #[test]
+  fn precomputed_entry_crc_honors_miskeep_fault_injection() {
+    let (mixed_pack, outside) = build_mixed_pack(ObjectFormat::Sha1);
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut push = Push::new(ObjectFormat::Sha1);
+    push.extend_pack(&mut store, &mixed_pack).unwrap();
+    let mut site = OracleSite {
+      outside,
+      kept: BTreeMap::new(),
+      entries: Vec::new(),
+    };
+    let mut admission = Admission::new(u64::MAX);
+    let mut reader = Reader::new(ObjectFormat::Sha1, &NoIndex);
+    reader
+      .read_into(&mixed_pack, &mut admission, &mut site)
+      .unwrap();
+    reader.finish_into(&mut admission, &mut site).unwrap();
+    for (offset, stored, crc, kind, id, base, depth, content) in site.entries {
+      let incoming = Incoming {
+        kind,
+        claimed: Some(id),
+        content: &content,
+        depth,
+      };
+      push
+        .admit_placed_named_with_entry::<Infallible>(
+          &mut store,
+          (incoming, offset),
+          id,
+          (stored, crc, base),
+        )
+        .unwrap();
+    }
+    push.finish_pack(&mut store).unwrap();
+    let first = *push.placed.keys().next().unwrap();
+    let exact = push.compute_entry_of(&store, &first).unwrap().unwrap();
+    MISKEEP_NEXT_CRC.with(|next| next.set(true));
+    let corrupted = push.entry_of(&store, &first).unwrap().unwrap();
+    assert_eq!(corrupted, (exact.0, exact.1 ^ 1, exact.2));
+    assert_eq!(push.precomputed_entry_crcs(), 1);
+    let restored = push.entry_of(&store, &first).unwrap().unwrap();
+    assert_eq!(restored, exact);
+    assert_eq!(push.precomputed_entry_crcs(), 2);
+    push.abandon(&mut store).unwrap();
+  }
+
+  /// Wave-3 staging determinism & clock-pacing gate: do stage the same captured pack push under
+  /// `quantum.ns == 0` (1-unit stepping) and `quantum.ns == TEST_ADAPTIVE_QUANTUM_NS` (adaptive
+  /// batch pacing). Expect: byte-identical positions, rows, store usage, non-zero precomputed
+  /// entry CRCs, and strictly fewer clock samples under adaptive pacing.
+  #[test]
+  fn stage_turn_adaptive_pacing_matches_unit_stepping_and_reduces_clock_calls() {
+    let (_, request, before) = CAPTURED_PUSHES[1];
+    let before_pack = before;
+    let push_pack = extract_pack(request);
+
+    let stage_with = |quantum_ns: u64| -> (Repository, ContentStore, u64, u64, Vec<ObjectId>) {
+      let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+      let mut repo = Repository::new(ObjectFormat::Sha1);
+      // Seed `before` objects into `repo`.
+      let before_objs = read_outside(before_pack);
+      if !before_objs.is_empty() {
+        let mut seed = Push::new(ObjectFormat::Sha1);
+        for (id, (kind, bytes)) in &before_objs {
+          seed
+            .admit::<_, Infallible>(
+              &mut store,
+              &repo.naming(),
+              Incoming {
+                kind: *kind,
+                claimed: Some(*id),
+                content: bytes,
+                depth: 0,
+              },
+            )
+            .unwrap();
+        }
+        repo.seal(&store, &mut seed).unwrap();
+        repo.stage(&mut store, &mut seed).unwrap();
+        let head = before_objs
+          .iter()
+          .find_map(|(id, (k, _))| (*k == Kind::Commit).then_some(*id))
+          .unwrap();
+        let mv = repo.admit(&store, &seed, 1, Some(head)).unwrap();
+        repo.commit(&mut store, &mut seed, &[mv]).unwrap();
+      }
+
+      // Unpack `push_pack` with precomputed CRCs.
+      let mut push = Push::new(ObjectFormat::Sha1);
+      push.extend_pack(&mut store, push_pack).unwrap();
+      let mut site = OracleSite {
+        outside: before_objs,
+        kept: BTreeMap::new(),
+        entries: Vec::new(),
+      };
+      let mut admission = Admission::new(u64::MAX);
+      let mut reader = Reader::new(ObjectFormat::Sha1, &NoIndex);
+      reader
+        .read_into(push_pack, &mut admission, &mut site)
+        .unwrap();
+      reader.finish_into(&mut admission, &mut site).unwrap();
+      let mut pushed_ids = Vec::new();
+      for (offset, stored, crc, kind, id, base, depth, content) in site.entries {
+        if repo.object(&store, &id).is_some() {
+          push.entry_at(offset, id);
+          continue;
+        }
+        pushed_ids.push(id);
+        let incoming = Incoming {
+          kind,
+          claimed: Some(id),
+          content: &content,
+          depth,
+        };
+        push
+          .admit_placed_named_with_entry::<Infallible>(
+            &mut store,
+            (incoming, offset),
+            id,
+            (stored, crc, base),
+          )
+          .unwrap();
+      }
+      let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+      let mut clock = CountingClock::new();
+      loop {
+        let done = repo
+          .stage_turn(
+            &mut store,
+            &mut push,
+            &mut staging,
+            Quantum {
+              clock: &mut clock,
+              ns: quantum_ns,
+            },
+          )
+          .unwrap();
+        if done {
+          break;
+        }
+      }
+      let crc_hits = push.precomputed_entry_crcs();
+      let tip = pushed_ids
+        .iter()
+        .copied()
+        .find(|id| push.object(id).is_some_and(|h| h.number == 1))
+        .unwrap();
+      let mv = repo.admit(&store, &push, 2, Some(tip)).unwrap();
+      repo.commit(&mut store, &mut push, &[mv]).unwrap();
+      (repo, store, clock.calls.get(), crc_hits, pushed_ids)
+    };
+
+    let (unit_repo, mut unit_store, unit_clocks, unit_crcs, ids) = stage_with(0);
+    let (paced_repo, mut paced_store, paced_clocks, paced_crcs, _) =
+      stage_with(TEST_ADAPTIVE_QUANTUM_NS);
+    assert!(unit_crcs > 0, "non-vacuity: precomputed entry CRCs ran");
+    assert_eq!(unit_crcs, paced_crcs);
+    assert!(
+      paced_clocks < unit_clocks,
+      "adaptive pacing must reduce clock samples ({paced_clocks} vs {unit_clocks})"
+    );
+    assert_eq!(
+      (unit_store.used(), unit_store.charged()),
+      (paced_store.used(), paced_store.charged())
+    );
+    for id in &ids {
+      assert_eq!(
+        unit_repo.object(&unit_store, id),
+        paced_repo.object(&paced_store, id),
+        "staged row mismatch for {id}"
+      );
+    }
+    unit_repo.release(&mut unit_store).unwrap();
+    paced_repo.release(&mut paced_store).unwrap();
+  }
 }

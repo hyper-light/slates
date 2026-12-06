@@ -142,6 +142,8 @@ pub struct ObjectRef<'b> {
   pub offset: u64,
   /// The bytes its entry takes in the pack: its header and its compressed data.
   pub stored: u64,
+  /// IEEE CRC32 of the raw entry bytes (`[offset, offset + stored)`).
+  pub crc: u32,
   /// Its type; a delta's is its base's.
   pub kind: Kind,
   /// Its name.
@@ -184,6 +186,7 @@ pub struct Queued {
 pub struct QueuedObject {
   offset: u64,
   stored: u64,
+  crc: u32,
   kind: Kind,
   id: ObjectId,
   chain: Option<Chain>,
@@ -198,6 +201,7 @@ impl QueuedObject {
     ObjectRef {
       offset: self.offset,
       stored: self.stored,
+      crc: self.crc,
       kind: self.kind,
       id: self.id,
       content: bytes.get(self.at..end).unwrap_or_default(),
@@ -235,6 +239,7 @@ impl Queued {
     let queued = QueuedObject {
       offset: object.offset,
       stored: object.stored,
+      crc: object.crc,
       kind: object.kind,
       id: object.id,
       chain: object.chain,
@@ -598,6 +603,8 @@ struct Data {
   size: usize,
   /// What its size holds of the admission.
   hold: Hold,
+  /// Streaming IEEE CRC32 over the raw entry bytes (header + compressed stream).
+  crc: crc32fast::Hasher,
 }
 
 /// An entry read.
@@ -606,6 +613,8 @@ struct Record {
   offset: u64,
   /// The bytes it takes.
   stored: u64,
+  /// IEEE CRC32 of the raw entry bytes (`[offset, offset + stored)`).
+  crc: u32,
   /// Its object, or its delta waiting for its base.
   state: State,
 }
@@ -679,6 +688,8 @@ pub struct Unverified {
   pub offset: u64,
   /// Stored byte length in the pack.
   pub stored: u64,
+  /// IEEE CRC32 of the raw entry bytes (`[offset, offset + stored)`).
+  pub crc: u32,
   /// Object kind.
   pub kind: Kind,
   /// Delta chain depth (`0` for whole).
@@ -1188,6 +1199,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let took = usize::try_from(inflated.took).unwrap_or(usize::MAX);
     let piece = rest.get(..took).unwrap_or_default();
     self.checksum.update(piece);
+    data.crc.update(piece);
     self.at = self.at.saturating_add(inflated.took);
     if !inflated.ended {
       return Ok((took > 0).then_some(took));
@@ -1221,8 +1233,10 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       began,
       content,
       hold,
+      crc,
       ..
     } = data;
+    let crc = crc.finalize();
     let (state, unverified) = match header.representation {
       Representation::Whole(kind) => (
         State::PendingName(PendingName {
@@ -1234,6 +1248,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
           at,
           offset: began,
           stored,
+          crc,
           kind,
           depth: 0,
           content,
@@ -1245,7 +1260,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
           .entry_at(base)
           .ok_or(Refusal::BaseNotAnEntry { at: began, base })?;
         self.ofs_delta_deferred(
-          (at, began, stored),
+          (at, began, stored, crc),
           (entry, content, hold),
           (admission, keep, batch),
         )?
@@ -1278,6 +1293,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       Record {
         offset: began,
         stored,
+        crc,
         state,
       },
       unverified,
@@ -1289,7 +1305,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
   /// waiting or currently in flight on remote worker shards.
   fn ofs_delta_deferred<K: Keep + ?Sized>(
     &self,
-    (at, began, stored): (usize, u64, u64),
+    (at, began, stored, crc): (usize, u64, u64, u32),
     (base_idx, delta, hold): (usize, Vec<u8>, Hold),
     (admission, keep, batch): (&mut Admission, &mut K, &DeferredBatch),
   ) -> Result<(State, Option<Unverified>), Refusal> {
@@ -1347,6 +1363,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         at,
         offset: began,
         stored,
+        crc,
         kind,
         depth,
         content,
@@ -1437,6 +1454,8 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     };
     let mine = len.saturating_sub(begun);
     self.consume(rest.get(..mine).unwrap_or_default());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(self.partial.get(..len).unwrap_or_default());
     self.partial.clear();
     let size = usize::try_from(header.size)
       .map_err(|_| Refusal::AllocationRefused { bytes: header.size })?;
@@ -1454,6 +1473,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       content,
       size,
       hold,
+      crc,
     });
     Ok(mine)
   }
@@ -1477,6 +1497,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let took = usize::try_from(inflated.took).unwrap_or(usize::MAX);
     let piece = rest.get(..took).unwrap_or_default();
     self.checksum.update(piece);
+    data.crc.update(piece);
     self.at = self.at.saturating_add(inflated.took);
     if !inflated.ended {
       return Ok((took > 0).then_some(took));
@@ -1493,10 +1514,10 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       self.give_back(spent);
     }
     let at = self.entries.len();
-    let offset = record.offset;
+    let (offset, crc) = (record.offset, record.crc);
     self.entries.push(record);
     if let Some(made) = made {
-      let buffer = self.kept(at, (offset, stored), made, admission, keep)?;
+      let buffer = self.kept(at, (offset, stored, crc), made, admission, keep)?;
       self.give_back(buffer);
     }
     self.remaining = self.remaining.saturating_sub(1);
@@ -1518,8 +1539,10 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       began,
       content,
       hold,
+      crc,
       ..
     } = data;
+    let crc = crc.finalize();
     let (state, made, spent) = match header.representation {
       Representation::Whole(kind) => {
         let named = Resolved {
@@ -1567,17 +1590,18 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let record = Record {
       offset: began,
       stored,
+      crc,
       state,
     };
     Ok((record, made, spent))
   }
 
-  /// Hands `made`, the object of the entry at position `at` (its offset and stored length `place`), to `keep`, its
-  /// bytes lent: the buffer they lie in, for the reader to reuse.
+  /// Hands `made`, the object of the entry at position `at` (its offset, stored length, and raw
+  /// CRC32 `place`), to `keep`, its bytes lent: the buffer they lie in, for the reader to reuse.
   fn kept<K: Keep + ?Sized>(
     &self,
     at: usize,
-    (offset, stored): (u64, u64),
+    (offset, stored, crc): (u64, u64, u32),
     made: Made,
     admission: &mut Admission,
     keep: &mut K,
@@ -1590,6 +1614,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let object = ObjectRef {
       offset,
       stored,
+      crc,
       kind: named.kind,
       id: named.id,
       content: &content,
@@ -2022,12 +2047,13 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let Some(Record {
       offset,
       stored,
+      crc,
       state: State::Waiting(waiting),
     }) = self.entries.get(child)
     else {
       return Ok(ChildDeferred::Skipped);
     };
-    let (offset, stored, expected) = (*offset, *stored, waiting.expected);
+    let (offset, stored, crc, expected) = (*offset, *stored, *crc, waiting.expected);
     let applied = self.apply_parent_deferred(
       parent,
       (&waiting.delta, expected, offset),
@@ -2061,6 +2087,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       at: child,
       offset,
       stored,
+      crc,
       kind,
       depth,
       content,
@@ -2144,10 +2171,11 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let Key::Id(id) = key else {
       return Ok(false);
     };
-    let (kind, offset, stored, content, hold) = {
+    let (kind, offset, stored, crc, content, hold) = {
       let Some(Record {
         offset,
         stored,
+        crc,
         state: State::Waiting(waiting),
       }) = self.entries.get(child)
       else {
@@ -2162,7 +2190,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
           refusal,
         })
       })?;
-      (kind, *offset, *stored, content, hold)
+      (kind, *offset, *stored, *crc, content, hold)
     };
     let Some(record) = self.entries.get_mut(child) else {
       admission.release(hold);
@@ -2183,6 +2211,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       at: child,
       offset,
       stored,
+      crc,
       kind,
       depth: 1,
       content,
@@ -2376,7 +2405,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let Some(record) = self.entries.get_mut(child) else {
       return Ok(());
     };
-    let place = (record.offset, record.stored);
+    let place = (record.offset, record.stored, record.crc);
     let state = core::mem::replace(&mut record.state, State::Resolved(made.named));
     if let State::Waiting(waiting) = state {
       keep.release(waiting.hold, admission);
