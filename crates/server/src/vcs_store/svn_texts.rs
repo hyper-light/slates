@@ -21,6 +21,7 @@
 //! from where the records keep it.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use slates_db::catalog::{RepositoryId, VolumeId as DbVolumeId};
 use slates_merge::engine::Green;
@@ -40,30 +41,140 @@ pub(crate) const REFUSED: &str = "vcs_store.svn_texts.refused";
 const ENTRY_BYTES: u64 =
   (size_of::<ContentIdentity>() + 2 * size_of::<u64>() + 3 * size_of::<usize>()) as u64;
 
+/// One retained historical base-text piece in [`Pieces::cached`], stamped for LRU eviction.
+#[derive(Debug)]
+struct CachedPiece {
+  /// The cached text bytes starting at the map key's offset.
+  bytes: Vec<u8>,
+  /// Monotonic insertion tick for O(log N) LRU eviction.
+  tick: u64,
+}
+
 /// Text pieces read through the node's changeset store for drives waiting on them (C2 stage B part 2; module docs,
-/// "Reading"): each piece by its text and the offset it starts at, with how many waiting readers hold it. Bounded by
-/// the readers waiting on the shard: a reader puts the piece it waited for ([`fetch_piece`]) and lets it go
-/// ([`let_go`]) once it moves on from it: it waits for another, or its read ends (`svn_view::FetchedPiece`, A-876).
+/// "Reading"): active reader holds live in `pinned` (counted by [`Pieces::len`]), while recently released and
+/// directory-prefetched non-HEAD base texts live in bounded LRU `cached`, evicted immediately under admission pressure
+/// (`piece_cache_cap`).
 #[derive(Debug, Default)]
-pub(crate) struct Pieces(std::collections::BTreeMap<(ContentIdentity, u64), (Vec<u8>, usize)>);
+pub(crate) struct Pieces {
+  /// Pieces pinned by an active waiting reader (`FetchedPiece`), keyed by `(identity, offset)`.
+  pinned: BTreeMap<(ContentIdentity, u64), (Vec<u8>, usize)>,
+  /// Bounded LRU pool of retained/prefetched historical base texts, keyed by `(identity, offset)`.
+  cached: BTreeMap<(ContentIdentity, u64), CachedPiece>,
+  /// Eviction order `(tick, identity, offset)` matching `cached`.
+  lru: BTreeSet<(u64, ContentIdentity, u64)>,
+  /// Total payload bytes currently retained in `cached`.
+  cached_bytes: u64,
+  /// Monotonic tick counter for LRU ordering.
+  tick: u64,
+}
 
 impl Pieces {
-  /// How many pieces are held.
+  /// How many pieces are actively pinned by waiting readers (`svn_pieces_held`).
   #[cfg(test)]
   pub(crate) fn len(&self) -> usize {
-    self.0.len()
+    self.pinned.len()
   }
 
-  /// The piece of `identity` holding `offset`, from `offset` on; none where no reader fetched it.
+  /// The piece of `identity` holding `offset`, from `offset` on, checking pinned holds then the
+  /// bounded base-text cache.
   pub(super) fn at(&self, identity: &ContentIdentity, offset: u64) -> Option<&[u8]> {
-    let ((_, start), (bytes, _)) = self
-      .0
-      .range(..=(*identity, offset))
-      .next_back()
-      .filter(|((text, _), _)| text == identity)?;
-    let skip = usize::try_from(offset.checked_sub(*start)?).ok()?;
-    bytes.get(skip..).filter(|rest| !rest.is_empty())
+    lookup_piece_in(&self.pinned, identity, offset, |(bytes, _)| {
+      bytes.as_slice()
+    })
+    .or_else(|| {
+      lookup_piece_in(&self.cached, identity, offset, |entry| {
+        entry.bytes.as_slice()
+      })
+    })
   }
+
+  /// Whether `identity` at offset 0 is already resident in `pinned` or `cached`.
+  fn holds_start(&self, identity: &ContentIdentity) -> bool {
+    self.pinned.contains_key(&(*identity, 0)) || self.cached.contains_key(&(*identity, 0))
+  }
+
+  /// Promotes an exact cached `(identity, offset)` piece into `pinned` if present, avoiding a store
+  /// round-trip.
+  fn promote_cached(&mut self, identity: ContentIdentity, offset: u64) -> bool {
+    let key = (identity, offset);
+    let Some(entry) = self.cached.remove(&key) else {
+      return false;
+    };
+    self.lru.remove(&(entry.tick, identity, offset));
+    self.cached_bytes = self
+      .cached_bytes
+      .saturating_sub(u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX));
+    self.pin(key, entry.bytes);
+    true
+  }
+
+  /// Pins `bytes` at `key` for one waiting reader.
+  fn pin(&mut self, key: (ContentIdentity, u64), bytes: Vec<u8>) {
+    let held = self.pinned.entry(key).or_insert((bytes, 0));
+    held.1 = held.1.saturating_add(1);
+  }
+
+  /// Retains `bytes` at `key` inside the bounded LRU cache under `cap` bytes, evicting oldest
+  /// entries first and dropping `bytes` if it exceeds `cap`.
+  fn insert_cached(&mut self, key: (ContentIdentity, u64), bytes: Vec<u8>, cap: u64) {
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if size == 0 || size > cap {
+      self.evict_to(cap);
+      return;
+    }
+    if let Some(old) = self.cached.remove(&key) {
+      self.lru.remove(&(old.tick, key.0, key.1));
+      self.cached_bytes = self
+        .cached_bytes
+        .saturating_sub(u64::try_from(old.bytes.len()).unwrap_or(u64::MAX));
+    }
+    self.evict_to(cap.saturating_sub(size));
+    self.tick = self.tick.saturating_add(1);
+    let tick = self.tick;
+    self.cached.insert(key, CachedPiece { bytes, tick });
+    self.lru.insert((tick, key.0, key.1));
+    self.cached_bytes = self.cached_bytes.saturating_add(size);
+  }
+
+  /// Evicts oldest cached entries until `cached_bytes <= target`.
+  fn evict_to(&mut self, target: u64) {
+    while self.cached_bytes > target {
+      let Some((tick, identity, offset)) = self.lru.pop_first() else {
+        self.cached_bytes = 0;
+        break;
+      };
+      if let Some(removed) = self.cached.remove(&(identity, offset)) {
+        debug_assert_eq!(removed.tick, tick);
+        self.cached_bytes = self
+          .cached_bytes
+          .saturating_sub(u64::try_from(removed.bytes.len()).unwrap_or(u64::MAX));
+      }
+    }
+  }
+}
+
+/// Looks up the latest entry for `identity` starting at or before `offset` in `map` and returns the
+/// non-empty tail starting at `offset`.
+fn lookup_piece_in<'a, V>(
+  map: &'a BTreeMap<(ContentIdentity, u64), V>,
+  identity: &ContentIdentity,
+  offset: u64,
+  bytes_of: impl FnOnce(&'a V) -> &'a [u8],
+) -> Option<&'a [u8]> {
+  let ((_, start), value) = map
+    .range(..=(*identity, offset))
+    .next_back()
+    .filter(|((text, _), _)| text == identity)?;
+  let skip = usize::try_from(offset.checked_sub(*start)?).ok()?;
+  bytes_of(value).get(skip..).filter(|rest| !rest.is_empty())
+}
+
+/// Derived byte ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): capped by both
+/// live shard admission headroom (`store.admittable()`) and one slab region (`region.total_bytes()`),
+/// collapsing to 0 under admission pressure.
+fn piece_cache_cap(state: &ShardState) -> u64 {
+  let region = u64::try_from(state.config.region.total_bytes()).unwrap_or(u64::MAX);
+  state.store.admittable().min(region)
 }
 
 /// Counter: a text piece a waiting drive read through the node's changeset store (C2 stage B part 2). Format: a counter
@@ -72,20 +183,45 @@ pub(crate) const PIECE_FETCHED: &str = "vcs_store.svn_texts.piece_fetched";
 /// Counter: a piece the node's store could not give (no store, its owner gone, no such text): the waiting drive's
 /// connection ends. Format: a counter name.
 pub(crate) const PIECE_UNFETCHED: &str = "vcs_store.svn_texts.piece_unfetched";
+/// Counter: a waiting drive served directly from the bounded base-text cache without a store
+/// round-trip. Format: a counter name in the status report.
+pub(crate) const PIECE_CACHE_HITS: &str = "vcs_store.svn_texts.piece_cache_hits";
+/// Counter: non-HEAD historical base texts loaded in a single directory batch prefetch. Format: a
+/// counter name in the status report.
+pub(crate) const BASE_PREFETCHED: &str = "vcs_store.svn_texts.base_prefetched";
 
-/// Reads the text piece `wanted` of repository `repository` through the node's changeset store and puts it where the
-/// repository's views read it ([`Pieces`]), held once more for the reader that waited; whether it did. A busy owner is
-/// asked again after a yield. Counted.
+/// Reads the text piece `wanted` of repository `repository` through the node's changeset store (or
+/// promotes it from the bounded base-text cache) and pins it for the waiting reader; whether it did.
+/// Fetches up to `WINDOW_LIMIT` (102,400 B) in one round-trip so a full svndiff window never needs
+/// two serial store reads. A busy owner is asked again after a yield. Counted.
 pub(crate) async fn fetch_piece(
   repository: slates_db::catalog::RepositoryId,
   wanted: slates_svn::reads::Wanted,
 ) -> bool {
+  let cached = crate::state::with_state(|state| {
+    if state
+      .vcs_stores
+      .svn_pieces
+      .promote_cached(wanted.text, wanted.offset)
+    {
+      state.count(PIECE_CACHE_HITS, 1);
+      return Some(true);
+    }
+    None
+  });
+  if let Some(Some(true)) = cached {
+    return true;
+  }
   let Some(Some(disk)) = crate::state::with_state(|state| state.vcs_disk.clone()) else {
     return false;
   };
   let from = u128::from_be_bytes(repository.bytes);
+  let slice_len = slates_svn::svndiff::WINDOW_LIMIT;
   let piece = loop {
-    match disk.text(from, wanted.text, wanted.offset).await {
+    match disk
+      .text_slice(from, wanted.text, (wanted.offset, slice_len))
+      .await
+    {
       Ok(Some(piece)) if !piece.is_empty() => break Some(piece),
       Err(slates_store::owner::OwnerError::Busy) => slates_rt::futures::yield_now().await,
       _ => break None,
@@ -96,17 +232,140 @@ pub(crate) async fn fetch_piece(
       state.count(PIECE_UNFETCHED, 1);
       return false;
     };
-    let held = state
+    state
       .vcs_stores
       .svn_pieces
-      .0
-      .entry((wanted.text, wanted.offset))
-      .or_insert((piece, 0));
-    held.1 = held.1.saturating_add(1);
+      .pin((wanted.text, wanted.offset), piece);
     state.count(PIECE_FETCHED, 1);
     true
   })
   .unwrap_or(false)
+}
+
+/// Batch-prefetches `wanted` together with upcoming sibling non-HEAD texts in one `StoreHandle::texts`
+/// round-trip when `wanted` is at offset 0 and not already resident, populating [`Pieces::cached`]
+/// within the derived cache cap so subsequent sibling files avoid serial store round-trips.
+pub(crate) async fn prefetch_batch(
+  repository: slates_db::catalog::RepositoryId,
+  wanted: slates_svn::reads::Wanted,
+  upcoming: Vec<ContentIdentity>,
+) {
+  if wanted.offset != 0 || upcoming.is_empty() {
+    return;
+  }
+  let plan =
+    crate::state::with_state(|state| plan_prefetch(state, repository, wanted, upcoming)).flatten();
+  let Some((disk, identities, batch_cap)) = plan else {
+    return;
+  };
+  let from = u128::from_be_bytes(repository.bytes);
+  let made = loop {
+    match disk.texts(from, identities.clone(), batch_cap).await {
+      Ok(slates_store::owner::MadeTexts::Made(made)) => break Some(made),
+      Err(slates_store::owner::OwnerError::Busy) => slates_rt::futures::yield_now().await,
+      _ => break None,
+    }
+  };
+  let Some(texts) = made else {
+    return;
+  };
+  let _ = crate::state::with_state(|state| {
+    let cap = piece_cache_cap(state);
+    let mut added = 0u64;
+    for (identity, bytes) in identities.into_iter().zip(texts) {
+      if !bytes.is_empty() {
+        state
+          .vcs_stores
+          .svn_pieces
+          .insert_cached((identity, 0), bytes, cap);
+        added = added.saturating_add(1);
+      }
+    }
+    if added > 0 {
+      state.count(PIECE_FETCHED, 1);
+      state.count(BASE_PREFETCHED, added);
+    }
+  });
+}
+
+/// Plans a bounded batch prefetch on the owner shard, filtering out texts already resident in the
+/// green, content store, or piece cache.
+fn plan_prefetch(
+  state: &ShardState,
+  repository: slates_db::catalog::RepositoryId,
+  wanted: slates_svn::reads::Wanted,
+  upcoming: Vec<ContentIdentity>,
+) -> Option<(slates_store::owner::StoreHandle, Vec<ContentIdentity>, u64)> {
+  if state.vcs_stores.svn_pieces.holds_start(&wanted.text) {
+    return None;
+  }
+  let disk = state.vcs_disk.clone()?;
+  let cap = piece_cache_cap(state);
+  let batch_cap = cap.min(
+    state
+      .config
+      .copy_slice_bytes()
+      .saturating_mul(u64::from(state.config.region.slots.max(1))),
+  );
+  if batch_cap == 0 {
+    return None;
+  }
+  let records = state.vcs_stores.subversion_records(repository)?;
+  let wanted_len = records.stored_len(&wanted.text)?;
+  if wanted_len == 0 || wanted_len > batch_cap {
+    return None;
+  }
+  let green = crate::repository::svn_commit::green_of(state, repository)
+    .ok()
+    .and_then(|id| state.greens.get(&id));
+  let content = state.vcs_stores.content();
+  let mut identities = vec![wanted.text];
+  let mut total = wanted_len;
+  for candidate in upcoming {
+    if candidate == wanted.text || identities.contains(&candidate) {
+      continue;
+    }
+    if !is_prefetch_candidate(
+      state,
+      (records, green.as_deref(), content),
+      &candidate,
+      &mut total,
+      batch_cap,
+    ) {
+      continue;
+    }
+    identities.push(candidate);
+  }
+  (identities.len() > 1).then_some((disk, identities, batch_cap))
+}
+
+/// Returns true and charges `total` when `candidate` is a stored non-resident text fitting within
+/// `batch_cap`.
+fn is_prefetch_candidate(
+  state: &ShardState,
+  (records, green, content): (
+    &SvnRecords,
+    Option<&Green>,
+    Option<&slates_vcs::ContentStore>,
+  ),
+  candidate: &ContentIdentity,
+  total: &mut u64,
+  batch_cap: u64,
+) -> bool {
+  let Some(len) = records.stored_len(candidate) else {
+    return false;
+  };
+  if len == 0 || total.saturating_add(len) > batch_cap {
+    return false;
+  }
+  let in_ram = green.is_some_and(|g| held_bytes(g, candidate).is_some())
+    || content.is_some_and(|c| c.holds_whole(&slates_vcs::ContentId(*candidate)))
+    || state.vcs_stores.svn_pieces.holds_start(candidate);
+  if in_ram {
+    return false;
+  }
+  *total = total.saturating_add(len);
+  true
 }
 
 /// Reads text `identity` of `len` bytes of repository `repository` whole through the node's changeset store into the
@@ -477,15 +736,20 @@ fn named_texts(state: &ShardState, green: slates_db::catalog::VolumeId) -> Vec<N
 /// report.
 pub(crate) const BYTES_BROUGHT: &str = "vcs_store.svn_texts.bytes_brought";
 
-/// Lets go the reader's hold on the piece `wanted` it fetched ([`fetch_piece`]), the piece gone with its last hold.
+/// Lets go the reader's hold on the piece `wanted` it fetched ([`fetch_piece`]), demoting the last
+/// hold into the bounded LRU base-text cache under live admission headroom.
 pub(crate) fn let_go(state: &mut ShardState, wanted: slates_svn::reads::Wanted) {
-  let pieces = &mut state.vcs_stores.svn_pieces.0;
+  let cap = piece_cache_cap(state);
+  let pieces = &mut state.vcs_stores.svn_pieces;
   let key = (wanted.text, wanted.offset);
-  if let Some(held) = pieces.get_mut(&key) {
+  let remove = if let Some(held) = pieces.pinned.get_mut(&key) {
     held.1 = held.1.saturating_sub(1);
-    if held.1 == 0 {
-      pieces.remove(&key);
-    }
+    held.1 == 0
+  } else {
+    false
+  };
+  if remove && let Some((bytes, _)) = pieces.pinned.remove(&key) {
+    pieces.insert_cached(key, bytes, cap);
   }
 }
 

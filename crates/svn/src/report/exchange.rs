@@ -349,6 +349,19 @@ impl Exchange {
     self.copy_step = copy_step;
   }
 
+  /// Peeks at upcoming file text identities needed by an active report drive so callers can
+  /// batch-prefetch evicted non-HEAD texts from the changeset store.
+  pub fn upcoming_texts(
+    &self,
+    max_items: usize,
+    max_bytes: u64,
+  ) -> Vec<crate::index::ContentIdentity> {
+    match &self.phase {
+      Phase::Driving(drive, _) => drive.upcoming_texts(max_items, max_bytes),
+      _ => Vec::new(),
+    }
+  }
+
   /// What the exchange waits on its client for now.
   pub fn awaiting(&self) -> Awaiting {
     if !self.held.is_empty() {

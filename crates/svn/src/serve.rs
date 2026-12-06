@@ -801,6 +801,46 @@ impl Connection {
     }
   }
 
+  /// Whether caller-supplied per-path read and commit rules are currently installed on the
+  /// established session (becomes `false` on initial establishment or mid-session re-auth until
+  /// the caller refreshes them).
+  pub fn has_policy_rules(&self) -> bool {
+    match &self.phase {
+      Phase::Handshake(_) | Phase::Ended => false,
+      Phase::Commands(established)
+      | Phase::Streaming(established, _)
+      | Phase::Replaying(established, _)
+      | Phase::Reporting(established, _)
+      | Phase::CommitAsked(established, _)
+      | Phase::Authenticating(established, _, _)
+      | Phase::Resuming(established, _)
+      | Phase::Committing(established, _)
+      | Phase::Hooked(established, _)
+      | Phase::Accepted(established)
+      | Phase::Dropping(established)
+      | Phase::LockAsked(established, _, _)
+      | Phase::LockHooking(established, _)
+      | Phase::Locking(established, _)
+      | Phase::LockFinishing(established, _)
+      | Phase::RevisionProperty(established, _) => {
+        established.policy_read_rules.is_some() && established.policy_commit_rules.is_some()
+      }
+    }
+  }
+
+  /// Peeks at upcoming non-HEAD file text identities from an active report exchange so the server
+  /// can batch-prefetch them from the changeset store.
+  pub fn upcoming_texts(
+    &self,
+    max_items: usize,
+    max_bytes: u64,
+  ) -> Vec<crate::index::ContentIdentity> {
+    match &self.phase {
+      Phase::Reporting(_, exchange) => exchange.upcoming_texts(max_items, max_bytes),
+      _ => Vec::new(),
+    }
+  }
+
   /// Sets or clears caller-supplied per-path commit rules for this session (live `SvnPolicy`
   /// compiled into [`commit_drive::CommitRules`]), also updating any in-flight commit drive so
   /// mid-edit policy revocations take effect on the very next editor command.

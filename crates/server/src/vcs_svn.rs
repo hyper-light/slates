@@ -187,6 +187,12 @@ const READ_WAIT_NS: &str = "vcs_svn.read_wait_ns";
 /// Counter: the nanoseconds the conversations waited to be polled again after yielding a turn ([`go_on`]): the shard's
 /// other work.
 const YIELD_WAIT_NS: &str = "vcs_svn.yield_wait_ns";
+/// Counter: per-session Subversion policy rules reused without recompiling because the repository's
+/// live `policy.version` and session principal were unchanged. Format: a counter name.
+const POLICY_RULES_CACHED: &str = "vcs_svn.policy_rules_cached";
+/// Counter: per-session Subversion policy rules compiled from the live catalog record on first turn
+/// or after a policy generation change (`A-947`). Format: a counter name.
+const POLICY_RULES_COMPILED: &str = "vcs_svn.policy_rules_compiled";
 
 /// Adds the nanoseconds since `since` (the shard's clock, [`now_ns`]) to counter `kind`: one phase of a conversation.
 fn count_since(kind: &'static str, since: u64) {
@@ -718,6 +724,22 @@ enum Next {
   End,
 }
 
+/// Stamp identifying the live catalog policy generation currently installed on a session.
+#[derive(Clone, PartialEq, Eq)]
+enum RulesStamp {
+  /// The repository record was absent or replaced when rules were installed (fail-closed `deny_all`).
+  Absent,
+  /// Rules were compiled for `(repository, policy_version, principal)`.
+  Live {
+    /// Repository id the rules belong to.
+    repository: RepositoryId,
+    /// Monotonic `RepositoryPolicy::version` at compilation time.
+    policy_version: u64,
+    /// Authenticated principal the rules were compiled for.
+    principal: Principal,
+  },
+}
+
 /// A connection's state that moves with it to its repository's owner (the module doc): plain data, so it moves whole.
 struct Conversation {
   /// The connection, its answer read.
@@ -732,6 +754,8 @@ struct Conversation {
   opened: Option<Opened>,
   /// The principal the client's token proved, once it authenticated.
   principal: Option<Principal>,
+  /// Policy generation stamp for the rules currently installed on `connection`.
+  rules_stamp: Option<RulesStamp>,
   /// The commits the connection began, which name their transactions.
   commits: u64,
   /// A read's hold on the generation of the records it began on, while its answer is under way over many calls
@@ -797,6 +821,7 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
     bound_ns,
     opened: None,
     principal: None,
+    rules_stamp: None,
     commits: 0,
     held: None,
     fetched: None,
@@ -1005,8 +1030,9 @@ async fn end_store_missing(
   Stepped::End
 }
 
-/// Fetches the next text piece a read drive waited on from the node's changeset store, emitting
-/// typed `E160004` before closing if the store cannot supply it.
+/// Fetches the next text piece a read drive waited on from the node's changeset store, batch-
+/// prefetching upcoming sibling non-HEAD base texts on offset-0 misses, and emitting typed
+/// `E160004` before closing if the store cannot supply it.
 async fn fetch_piece(
   stream: &TcpStream,
   conversation: &mut Conversation,
@@ -1022,6 +1048,14 @@ async fn fetch_piece(
   };
   conversation.fetched = None;
   let fetching = now_ns();
+  if wanted.offset == 0
+    && let Some((max_items, max_bytes)) = prefetch_limits()
+  {
+    let upcoming = conversation.connection.upcoming_texts(max_items, max_bytes);
+    if !upcoming.is_empty() {
+      crate::vcs_store::svn_texts::prefetch_batch(repository, wanted, upcoming).await;
+    }
+  }
   let fetched = FetchedPiece::fetch(repository, wanted).await;
   count_since(FETCH_WAIT_NS, fetching);
   let Some(piece) = fetched else {
@@ -1029,6 +1063,21 @@ async fn fetch_piece(
   };
   conversation.fetched = Some(piece);
   Stepped::Go
+}
+
+/// Derived prefetch batch limits `(max_items, max_bytes)` from the shard's slab slots and copy
+/// slice size (R3).
+fn prefetch_limits() -> Option<(usize, u64)> {
+  crate::state::with_state(|state| {
+    let slots = state.config.region.slots.max(1);
+    let max_items = usize::try_from(slots).unwrap_or(usize::MAX);
+    let max_bytes = state
+      .config
+      .copy_slice_bytes()
+      .saturating_mul(u64::from(slots))
+      .min(state.store.admittable());
+    (max_items, max_bytes)
+  })
 }
 
 /// If `went` continues the conversation with no buffered client bytes left and no streamed fetch in
@@ -1112,22 +1161,67 @@ pub(crate) fn timed(budget: Budget) -> Budget {
   }
 }
 
+/// Derived A-783 adaptive pacing parameters `(flush_bytes, quantum_ns, ceiling_ns)` for a single
+/// `vcs_svn::answer` turn on the live shard (R3): coalesces streaming `Next::Again` output until
+/// `out.len() >= copy_slice_bytes` while yielding at `quantum_ns` whenever another task waits on
+/// the shard (`others_waiting()`) and never exceeding `step_ceiling_ns()`.
+fn answer_pacing(fallback_room: usize) -> (usize, u64, u64) {
+  crate::state::with_state(|state| {
+    let flush_bytes = usize::try_from(state.config.copy_slice_bytes())
+      .unwrap_or(fallback_room)
+      .max(1);
+    let quantum_ns = crate::vcs_store::hg_import::quantum_of(state);
+    let ceiling_ns = futures::step_ceiling_ns().unwrap_or(quantum_ns);
+    (flush_bytes, quantum_ns, ceiling_ns)
+  })
+  .unwrap_or((fallback_room.max(1), 0, 0))
+}
+
+/// Runs `connection.receive` over `sources` under A-783 adaptive pacing, coalescing consecutive
+/// streaming `Next::Again` slices into `out` until `flush_bytes` is reached, another task is
+/// waiting past `quantum_ns`, or `ceiling_ns` elapses.
+fn receive_paced(
+  connection: &mut Connection,
+  sources: &Sources<'_, SvnView<'_>>,
+  input: &[u8],
+  out: &mut Vec<u8>,
+  budget: Budget,
+  (flush_bytes, quantum_ns, ceiling_ns): (usize, u64, u64),
+) -> Next {
+  let began = now_ns();
+  loop {
+    let turn = connection.receive(Some(sources), input, out, budget);
+    let next = next_of(connection, turn, out);
+    if !matches!(next, Next::Again) || out.len() >= flush_bytes {
+      return next;
+    }
+    let elapsed = now_ns().saturating_sub(began);
+    if elapsed >= ceiling_ns || (elapsed >= quantum_ns && futures::others_waiting()) {
+      return next;
+    }
+  }
+}
+
 /// What the conversation's connection makes of the client's bytes, its output appended to `out` (the module doc):
 /// before a session is established the handshake asks for more bytes, hands over the client's answer, whose URL is
 /// resolved, or asks for a CRAM-MD5 challenge or key; once the client authenticated, each call is handed its
-/// repository's sources, lent afresh on the owner ([`lend_in`]). A commit, and any refusal, ends the connection, the
-/// refusal's words already in `out`.
+/// repository's sources, lent afresh on the owner ([`lend_in`]), under A-783 adaptive pacing and `out` coalescing.
+/// Policy rules are cached per `(repository, policy.version, principal)` and recompiled immediately whenever the live
+/// policy generation changes (`A-947`). A commit, and any refusal, ends the connection, the refusal's words already in
+/// `out`.
 fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> Next {
   let budget = timed(Budget {
     room: conversation.limits.item_bytes,
     steps: conversation.limits.most_open,
     quantum: None,
   });
+  let pacing = answer_pacing(conversation.limits.item_bytes);
   let Conversation {
     connection,
     input,
     opened,
     principal,
+    rules_stamp,
     held,
     ..
   } = conversation;
@@ -1135,12 +1229,9 @@ fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> Next {
     let turn = connection.receive(None::<&Sources<'_, Unresolved>>, input, out, budget);
     return next_of(connection, turn, out);
   };
-  let (read_rules, commit_rules) = live_session_rules(opened, principal);
-  connection.set_read_rules(Some(read_rules));
-  connection.set_commit_rules(Some(commit_rules));
+  sync_session_rules(connection, opened, principal, rules_stamp);
   let lent = held_sources(opened, principal, held.as_ref(), |sources| {
-    let turn = connection.receive(Some(sources), input, out, budget);
-    next_of(connection, turn, out)
+    receive_paced(connection, sources, input, out, budget, pacing)
   });
   // A read whose answer goes on past this call holds the records this call read, in the same step (A-749 rule 4).
   if !connection.fetching() {
@@ -1154,33 +1245,47 @@ fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> Next {
   })
 }
 
-/// Compiles live per-path Subversion read and commit-drive rules from the shard's current catalog
-/// record for `opened` and `principal`, failing closed when the record is absent or replaced.
-fn live_session_rules(
+/// Ensures `connection` holds live per-path Subversion read and commit-drive rules matching the
+/// shard's current catalog record (`policy.version`) for `(opened, principal)`. Reuses the
+/// installed rules when the live policy generation and principal are unchanged; immediately
+/// recompiles (or fails closed to `deny_all` if absent/replaced) on any change (`A-947`).
+fn sync_session_rules(
+  connection: &mut Connection,
   opened: &Opened,
   principal: &Principal,
-) -> (
-  slates_svn::authz::PrincipalRules,
-  slates_svn::commit::drive::CommitRules,
+  rules_stamp: &mut Option<RulesStamp>,
 ) {
-  crate::state::with_state(|state| {
+  let updated = crate::state::with_state(|state| {
     let record = state
       .db
       .partition()
       .repositories()
       .repository_named(&opened.name)
       .filter(|record| record.id == opened.id);
-    (
-      crate::vcs_policy::svn_read_rules_for(record, principal),
-      crate::vcs_policy::svn_commit_rules_for(record, principal),
-    )
-  })
-  .unwrap_or_else(|| {
-    (
-      slates_svn::authz::PrincipalRules::deny_all(),
-      slates_svn::commit::drive::CommitRules::deny_all(),
-    )
-  })
+    let current = match record {
+      Some(record) => RulesStamp::Live {
+        repository: record.id,
+        policy_version: record.policy.version,
+        principal: principal.clone(),
+      },
+      None => RulesStamp::Absent,
+    };
+    if rules_stamp.as_ref() == Some(&current) && connection.has_policy_rules() {
+      state.count(POLICY_RULES_CACHED, 1);
+      return;
+    }
+    let read_rules = crate::vcs_policy::svn_read_rules_for(record, principal);
+    let commit_rules = crate::vcs_policy::svn_commit_rules_for(record, principal);
+    connection.set_read_rules(Some(read_rules));
+    connection.set_commit_rules(Some(commit_rules));
+    *rules_stamp = Some(current);
+    state.count(POLICY_RULES_COMPILED, 1);
+  });
+  if updated.is_none() {
+    connection.set_read_rules(Some(slates_svn::authz::PrincipalRules::deny_all()));
+    connection.set_commit_rules(Some(slates_svn::commit::drive::CommitRules::deny_all()));
+    *rules_stamp = None;
+  }
 }
 
 /// Counts an unrecovered/missing backing store and encodes a typed `SVN_ERR_FS_CORRUPT` (`E160004`)
@@ -1383,6 +1488,7 @@ fn begin_commit(conversation: &mut Conversation, out: &mut Vec<u8>) -> bool {
     connection,
     opened,
     principal,
+    rules_stamp,
     ..
   } = conversation;
   let (Some(opened), Some(principal)) = (opened.as_ref(), principal.as_ref()) else {
@@ -1390,9 +1496,7 @@ fn begin_commit(conversation: &mut Conversation, out: &mut Vec<u8>) -> bool {
   };
   // A drive that ended without landing (an abort, a refusal) leaves its texts: given back as the next commit starts.
   opened.texts.clear();
-  let (read_rules, commit_rules) = live_session_rules(opened, principal);
-  connection.set_read_rules(Some(read_rules));
-  connection.set_commit_rules(Some(commit_rules));
+  sync_session_rules(connection, opened, principal, rules_stamp);
   let begun = lent_sources(opened, principal, |sources| {
     let start = CommitStart {
       transaction: crate::vcs_ssh::svn::transaction_name(sources.index.youngest(), commits),
@@ -2224,6 +2328,7 @@ async fn answer_hook(
     connection,
     opened,
     principal,
+    rules_stamp,
     ..
   } = &mut *conversation;
   let (Some(opened), Some(principal)) = (opened.as_ref(), principal.as_ref()) else {
@@ -2231,9 +2336,7 @@ async fn answer_hook(
   };
   // Refresh live read and commit rules after the hook/base wait before resuming the drive so
   // `Drive::judge` evaluates against the latest shard policy (`A-947` Round 17 `R16-S3`).
-  let (read_rules, commit_rules) = live_session_rules(opened, principal);
-  connection.set_read_rules(Some(read_rules));
-  connection.set_commit_rules(Some(commit_rules));
+  sync_session_rules(connection, opened, principal, rules_stamp);
   let answered = lent_sources(opened, principal, |sources| {
     connection.answer_hook(answer, sources, out)
   });
@@ -5801,5 +5904,136 @@ mod redteam_tests {
         "live shard commit_meta_room ({meta_room}) must not exceed shard metadata_class_bytes ({cap})"
       );
     });
+  }
+
+  /// Behavioral non-vacuity & `A-947` live revocation test for policy-generation-cached
+  /// `sync_session_rules`: Do send multiple read commands over one `svn://` session on a shared
+  /// repository, observe `POLICY_RULES_CACHED > 0` without recompiling, then revoke `Read`
+  /// mid-session via `SetRepositoryPolicy` (bumping `policy.version`). Expect: the very next read
+  /// command recompiles (`POLICY_RULES_COMPILED` increases) and immediately refuses with `E170001`
+  /// (`Authorization failed`).
+  #[test]
+  fn cached_session_rules_reuse_on_same_version_and_revoke_immediately_on_policy_change() {
+    use slates_ipc::protocol::{
+      PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho, ReplyBody, RequestBody,
+    };
+
+    let daemon = start_daemon();
+    let port = daemon.vcs_svn_port().expect("listener port");
+    let user = enroll_token(&daemon, STRANGER, STRANGER_TOKEN);
+    let name = name_on("svn-polcache-", OTHER);
+    let asked = (
+      name.as_str(),
+      VcsTool::Subversion,
+      ObjectFormat::Revisions,
+      "trunk",
+    );
+    let (id, _) = crate::test_store::create_on(&daemon, OTHER, &uid_principal(OWNER), asked);
+    let committed = crate::test_store::run_at(
+      &daemon,
+      OTHER,
+      move || async move {
+        crate::repository::svn_commit::tests::commit(
+          (&uid_principal(OWNER), id),
+          seed_policy_tree_revision(),
+          None,
+        )
+        .await
+      },
+      Duration::from_secs(60),
+    );
+    assert!(committed.is_ok(), "{committed:?}");
+
+    let set_read = |read: u64, allow_read: bool| {
+      let rules = if allow_read {
+        vec![PolicyRule {
+          names: PolicyNames::Paths,
+          pattern: "/".to_owned(),
+          right: PolicyRight::Read,
+          effect: PolicyEffect::Allow,
+          who: PolicyWho::Anyone,
+        }]
+      } else {
+        Vec::new()
+      };
+      let repo = name.clone();
+      let reply = crate::daemon::observe_at(&daemon, OTHER, move |state| {
+        crate::verbs::dispatch(
+          state,
+          1,
+          &uid_principal(OWNER),
+          RequestBody::SetRepositoryPolicy {
+            repository: repo,
+            read,
+            rules,
+            hooks: Vec::new(),
+            hooks_env: Vec::new(),
+            signers: Vec::new(),
+            hg_publishing: true,
+          },
+        )
+      });
+      assert_eq!(reply, ReplyBody::Acknowledged);
+    };
+    set_read(0, true);
+
+    let url = format!("svn://127.0.0.1:{port}/{name}");
+    let mut stream = establish_cram(port, &url, &user, STRANGER_TOKEN);
+
+    // Send 3 read commands under policy version 1: first compiles, subsequent reuse cache.
+    for _ in 0..3 {
+      stream
+        .write_all(b"( check-path ( 10:pub/ok.txt ( 1 ) ) ) ")
+        .unwrap();
+      let reply = read_items(&mut stream, 2);
+      assert!(
+        reply.contains("( success ( file ) )"),
+        "authorized read must succeed: {reply}"
+      );
+    }
+    let (cached_before, compiled_before) = crate::daemon::observe_at(&daemon, OTHER, |state| {
+      (
+        state
+          .refusals
+          .get(super::POLICY_RULES_CACHED)
+          .copied()
+          .unwrap_or(0),
+        state
+          .refusals
+          .get(super::POLICY_RULES_COMPILED)
+          .copied()
+          .unwrap_or(0),
+      )
+    });
+    assert!(
+      cached_before >= 2,
+      "repeated turns on unchanged policy version must hit cache (got {cached_before})"
+    );
+    assert!(
+      compiled_before >= 1,
+      "initial turn must compile policy rules (got {compiled_before})"
+    );
+
+    // Revoke Read mid-session (bumps policy.version 1 -> 2): very next command MUST deny E170001.
+    set_read(1, false);
+    stream
+      .write_all(b"( check-path ( 10:pub/ok.txt ( 1 ) ) ) ")
+      .unwrap();
+    let denied = read_items(&mut stream, 1);
+    assert!(
+      denied.contains("170001") && denied.contains("Authorization failed"),
+      "live policy revocation mid-session must deny immediately: {denied}"
+    );
+    let compiled_after = crate::daemon::observe_at(&daemon, OTHER, |state| {
+      state
+        .refusals
+        .get(super::POLICY_RULES_COMPILED)
+        .copied()
+        .unwrap_or(0)
+    });
+    assert!(
+      compiled_after > compiled_before,
+      "policy version bump must trigger immediate recompilation ({compiled_before} -> {compiled_after})"
+    );
   }
 }

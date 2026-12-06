@@ -466,6 +466,20 @@ impl PrincipalRules {
     Self::from_read_rules(false, &[])
   }
 
+  /// Whether every path in the repository (`/` and every descendant beneath it) is guaranteed at
+  /// least [`Access::Read`]. Returns `false` whenever `/` itself is unreadable or any narrower
+  /// rule (literal or glob) denies or restricts any path beneath `/`.
+  pub fn grants_all(&self) -> bool {
+    if let Some(uniform) = self.uniform {
+      return uniform >= Access::Read;
+    }
+    let Some(root) = self.nodes.get(ROOT) else {
+      return false;
+    };
+    let root_access = root.rule.map_or(Access::None, |mark| mark.access);
+    root_access >= Access::Read && root.least >= Access::Read
+  }
+
   /// What the principal may do at `path`.
   pub fn access(&self, path: RepositoryPath<'_>) -> Access {
     if let Some(uniform) = self.uniform_answer() {
@@ -2501,5 +2515,77 @@ mod read_rules_tests {
         ("/secret/a/b", false),
       ],
     );
+  }
+
+  /// Exactness of `PrincipalRules::grants_all()`: true only when `/` and every path beneath it
+  /// carry at least `Access::Read`, and false whenever `/` is unreadable or any subpath/glob
+  /// denies or restricts access.
+  #[test]
+  fn grants_all_is_exact_across_uniform_subpath_and_glob_rules() {
+    let lit = |segment: &str| PolicySegment::Literal(segment.as_bytes().into());
+    let cases = [
+      (true, Vec::new(), true),
+      (
+        false,
+        vec![ReadPathRule {
+          segments: Vec::new(),
+          allow: true,
+        }],
+        true,
+      ),
+      (
+        true,
+        vec![ReadPathRule {
+          segments: vec![lit("trunk")],
+          allow: true,
+        }],
+        true,
+      ),
+      (false, Vec::new(), false),
+      (
+        false,
+        vec![ReadPathRule {
+          segments: vec![lit("trunk")],
+          allow: true,
+        }],
+        false,
+      ),
+      (
+        true,
+        vec![ReadPathRule {
+          segments: vec![lit("secret")],
+          allow: false,
+        }],
+        false,
+      ),
+      (
+        true,
+        vec![ReadPathRule {
+          segments: vec![lit("branches"), PolicySegment::AnyOne, lit("private")],
+          allow: false,
+        }],
+        false,
+      ),
+      (
+        true,
+        vec![ReadPathRule {
+          segments: vec![PolicySegment::AnyMany, lit("keys")],
+          allow: false,
+        }],
+        false,
+      ),
+    ];
+    for (default_read, rules, expected) in cases {
+      assert_eq!(
+        PrincipalRules::from_read_rules(default_read, &rules).grants_all(),
+        expected
+      );
+    }
+    let bounds = crate::authz::Bounds { file_bytes: 4096 };
+    let allow_model =
+      Model::parse(b"[/]\nalice = r\n[/trunk]\nalice = rw\n", None, bounds).unwrap();
+    let deny_model = Model::parse(b"[/]\nalice = r\n[/secret]\nalice =\n", None, bounds).unwrap();
+    assert!(PrincipalRules::compile(&allow_model, b"", Principal::User(b"alice")).grants_all());
+    assert!(!PrincipalRules::compile(&deny_model, b"", Principal::User(b"alice")).grants_all());
   }
 }

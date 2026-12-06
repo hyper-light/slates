@@ -47,10 +47,64 @@ use super::{
 };
 use crate::index::{Action, ChangedPath, Revision};
 use crate::mergeinfo::Mergeinfo;
-use crate::ra_svn::{ItemError, Value, write};
+use crate::ra_svn::{ITEM_END, ItemError, Value, write, write_string_head};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Non-vacuity counter: `ra_svn` log entries serialized through the zero-allocation direct wire
+/// writer (`write_items_entry_direct`).
+pub static DIRECT_LOG_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
 /// One revision's `(name, value)` property pairs borrowed from the repository.
 type BorrowedRevprops<'value> = Vec<(&'value [u8], &'value [u8])>;
+
+/// Resolved revision properties for one log entry, avoiding heap allocation for standard-only
+/// requests (`svn log -q`, `svn log`, `svn log -v`).
+enum EntryRevprops<'value> {
+  /// No properties requested or revision unreadable (`RevisionAccess::Nothing`).
+  Empty,
+  /// Only standard `svn:author`, `svn:date`, `svn:log` properties (zero heap allocation).
+  Standard {
+    author: Option<&'value [u8]>,
+    date: Option<&'value [u8]>,
+    message: Option<&'value [u8]>,
+  },
+  /// Arbitrary or `all-revprops` property list.
+  Listed(BorrowedRevprops<'value>),
+}
+
+/// Which standard revision properties a `Revprops::Named` request asks for.
+#[derive(Clone, Copy)]
+struct StandardMask {
+  author: bool,
+  date: bool,
+  message: bool,
+}
+
+impl StandardMask {
+  /// Returns `Some(mask)` when every requested name is a distinct standard revprop (`svn:author`,
+  /// `svn:date`, `svn:log`). Duplicate names return `None` so `fill_log_entry`'s exact count-match
+  /// quirk (`log.c`) is preserved.
+  fn of(names: &[Vec<u8>]) -> Option<Self> {
+    let mut mask = Self {
+      author: false,
+      date: false,
+      message: false,
+    };
+    for name in names {
+      let slot = match name.as_slice() {
+        AUTHOR_PROPERTY => &mut mask.author,
+        DATE_PROPERTY => &mut mask.date,
+        LOG_PROPERTY => &mut mask.message,
+        _ => return None,
+      };
+      if *slot {
+        return None;
+      }
+      *slot = true;
+    }
+    Some(mask)
+  }
+}
 use merged::{
   MergeinfoChanges, PathListRange, combine, outside_history, reduce_search, store_search,
 };
@@ -679,16 +733,16 @@ impl LogStream {
     sending: Sending,
   ) -> Result<(), Stop> {
     let judged = sending.handling && !self.history.is_empty();
-    let inspected =
-      if revision > 0 && (self.request.changed_paths || judged || reads.authz.is_some()) {
-        self.inspect_changed(reads, revision, judged)?
-      } else {
-        InspectedChanges {
-          outside: false,
-          access: RevisionAccess::Full,
-          visible: Vec::new(),
-        }
-      };
+    let needs_authz = reads.authz.is_some_and(|rules| !rules.grants_all());
+    let inspected = if revision > 0 && (self.request.changed_paths || judged || needs_authz) {
+      self.inspect_changed(reads, revision, judged)?
+    } else {
+      InspectedChanges {
+        outside: false,
+        access: RevisionAccess::Full,
+        visible: Vec::new(),
+      }
+    };
     let properties = self.entry_properties(reads, revision, inspected.access)?;
     for (change, source_readable) in inspected.visible {
       self.changed_path(reads, change, source_readable)?;
@@ -776,7 +830,7 @@ impl LogStream {
       invalid: true,
       subtractive: false,
     };
-    self.entry(reads, 0, flags, None)
+    self.entry(reads, 0, flags, EntryRevprops::Empty)
   }
 
   /// `path_change_receiver`: one changed path, the entry's two lists opened first; its copy source written when the
@@ -799,63 +853,37 @@ impl LogStream {
       reads.out.extend_from_slice(LIST_OPEN);
       *started = true;
     }
-    let action = match change.action {
-      Action::Modify => "M",
-      Action::Add => "A",
-      Action::Delete => "D",
-      Action::Replace => "R",
-    };
-    let copy = change
-      .copy_from
-      .iter()
-      .filter(|_| source_readable)
-      .flat_map(|source| {
-        [
-          Value::String(source.path.as_bytes()),
-          Value::Number(source.revision),
-        ]
-      })
-      .collect();
-    let flags = Value::List(vec![
-      Value::String(kind_word(change.kind).as_bytes()),
-      Value::Word(super::bool_word(change.text.is_some())),
-      Value::Word(super::bool_word(change.properties.is_some())),
-    ]);
-    write(
-      &Value::List(vec![
-        Value::String(change.path.as_bytes()),
-        Value::Word(action),
-        Value::List(copy),
-        flags,
-      ]),
-      reads.out,
-    )
+    write_changed_path_direct(reads.out, change, source_readable)
   }
 
   /// `fill_log_entry`'s revision properties: none when none are wanted or the session may read none of the revision;
-  /// every one; or, when the names asked match the revision's own one for one, every one; else those named that the
-  /// revision has. Where the session may read the revision in part, the author and the date alone of those, the names
-  /// asked always matched one by one.
+  /// direct single-key lookups when only standard revprops (`svn:author`, `svn:date`, `svn:log`) are asked;
+  /// else every one or those named. Always verifies revprop storage exists before framing (`A-947`).
   fn entry_properties<'value, R: Repository + ?Sized>(
     &self,
     reads: &Reads<'value, R>,
     revision: Revision,
     access: RevisionAccess,
-  ) -> Result<Option<BorrowedRevprops<'value>>, Failure> {
+  ) -> Result<EntryRevprops<'value>, Failure> {
     if access == RevisionAccess::Nothing {
-      return Ok(None);
+      return Ok(EntryRevprops::Empty);
     }
     let wanted = match &self.request.revprops {
       Revprops::All => None,
-      Revprops::Named(names) if names.is_empty() => return Ok(None),
+      Revprops::Named(names) if names.is_empty() => return Ok(EntryRevprops::Empty),
       Revprops::Named(names) => Some(names),
     };
+    if let Some(names) = wanted
+      && let Some(mask) = StandardMask::of(names)
+    {
+      return standard_revprops(reads.repository, revision, access, mask);
+    }
     let all = reads
       .repository
       .revision_properties(revision)
       .ok_or_else(Failure::corrupt)?;
     let Some(names) = wanted else {
-      return Ok(Some(
+      return Ok(EntryRevprops::Listed(
         all
           .into_iter()
           .filter(|(name, _)| access.shows(name))
@@ -868,7 +896,7 @@ impl LogStream {
         .iter()
         .all(|name| all.iter().any(|(held, _)| *held == name.as_slice()));
     if matched {
-      return Ok(Some(all));
+      return Ok(EntryRevprops::Listed(all));
     }
     let mut chosen: Vec<(&[u8], &[u8])> = Vec::new();
     for name in names.iter().filter(|name| access.shows(name)) {
@@ -878,7 +906,7 @@ impl LogStream {
         chosen.push((held, value));
       }
     }
-    Ok(Some(chosen))
+    Ok(EntryRevprops::Listed(chosen))
   }
 
   /// `revision_receiver`, or a `log-report`'s writer's `log_revision_receiver`: the entry written, then one more entry
@@ -888,12 +916,13 @@ impl LogStream {
     reads: &mut Reads<'_, R>,
     revision: Revision,
     flags: EntryFlags,
-    properties: Option<Vec<(&[u8], &[u8])>>,
+    properties: EntryRevprops<'_>,
   ) -> Result<(), ItemError> {
-    let properties = properties.unwrap_or_default();
     match &mut self.receiver.writer {
-      Writer::Items { started } => items_entry(reads.out, started, revision, flags, &properties)?,
-      Writer::Dav(writer) => writer.entry(reads.out, revision, flags, &properties),
+      Writer::Items { started } => {
+        write_entry_revprops(reads.out, started, revision, flags, &properties)?;
+      }
+      Writer::Dav(writer) => write_dav_revprops(writer, reads.out, revision, flags, &properties),
     }
     if flags.has_children {
       self.receiver.stack_depth = self.receiver.stack_depth.saturating_add(1);
@@ -923,51 +952,243 @@ impl LogStream {
   }
 }
 
-/// `revision_receiver` (`serve.c`): the entry's changed-path list closed (opened first when it holds none, as `started`
-/// says), then the revision, the author, date and message in their places, the flags, the other revision properties
-/// counted and listed, and whether it is a reverse merge.
-fn items_entry(
+/// Resolves requested standard revprops (`svn:author`, `svn:date`, `svn:log`) via single-key
+/// lookups without allocating a property list, still probing storage to fail closed with
+/// `SVN_ERR_FS_CORRUPT` (`A-947`) if revision properties are missing.
+fn standard_revprops<'value, R: Repository + ?Sized>(
+  repository: &'value R,
+  revision: Revision,
+  access: RevisionAccess,
+  mask: StandardMask,
+) -> Result<EntryRevprops<'value>, Failure> {
+  let mut probed = false;
+  let author = if mask.author && access.shows(AUTHOR_PROPERTY) {
+    probed = true;
+    repository
+      .revision_property(revision, AUTHOR_PROPERTY)
+      .ok_or_else(Failure::corrupt)?
+  } else {
+    None
+  };
+  let date = if mask.date && access.shows(DATE_PROPERTY) {
+    probed = true;
+    repository
+      .revision_property(revision, DATE_PROPERTY)
+      .ok_or_else(Failure::corrupt)?
+  } else {
+    None
+  };
+  let message = if mask.message && access.shows(LOG_PROPERTY) {
+    probed = true;
+    repository
+      .revision_property(revision, LOG_PROPERTY)
+      .ok_or_else(Failure::corrupt)?
+  } else {
+    None
+  };
+  if !probed {
+    let _ = repository
+      .revision_property(revision, DATE_PROPERTY)
+      .ok_or_else(Failure::corrupt)?;
+  }
+  Ok(EntryRevprops::Standard {
+    author,
+    date,
+    message,
+  })
+}
+
+/// Writes an `ra_svn` string directly without constructing a [`Value`].
+fn write_bytes_item(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), ItemError> {
+  let len = u64::try_from(bytes.len()).map_err(|_| ItemError::ItemTooLarge { at: out.len() })?;
+  write_string_head(len, out);
+  out.extend_from_slice(bytes);
+  out.push(ITEM_END);
+  Ok(())
+}
+
+/// Writes an `ra_svn` optional string `( [ value ] )` directly into `out`.
+fn write_optional_bytes(value: Option<&[u8]>, out: &mut Vec<u8>) -> Result<(), ItemError> {
+  out.extend_from_slice(LIST_OPEN);
+  if let Some(bytes) = value {
+    write_bytes_item(bytes, out)?;
+  }
+  out.extend_from_slice(LIST_CLOSE);
+  Ok(())
+}
+
+/// Writes an `ra_svn` boolean word directly into `out`.
+fn write_bool_item(value: bool, out: &mut Vec<u8>) {
+  out.extend_from_slice(if value { b"true " } else { b"false " });
+}
+
+/// Writes one changed-path tuple directly into `out` with zero temporary `Vec` allocations.
+fn write_changed_path_direct(
+  out: &mut Vec<u8>,
+  change: &ChangedPath,
+  source_readable: bool,
+) -> Result<(), ItemError> {
+  let action = match change.action {
+    Action::Modify => b"M ",
+    Action::Add => b"A ",
+    Action::Delete => b"D ",
+    Action::Replace => b"R ",
+  };
+  out.extend_from_slice(LIST_OPEN);
+  write_bytes_item(change.path.as_bytes(), out)?;
+  out.extend_from_slice(action);
+  out.extend_from_slice(LIST_OPEN);
+  if source_readable && let Some(source) = &change.copy_from {
+    write_bytes_item(source.path.as_bytes(), out)?;
+    write(&Value::Number(source.revision), out)?;
+  }
+  out.extend_from_slice(LIST_CLOSE);
+  out.extend_from_slice(LIST_OPEN);
+  write_bytes_item(kind_word(change.kind).as_bytes(), out)?;
+  write_bool_item(change.text.is_some(), out);
+  write_bool_item(change.properties.is_some(), out);
+  out.extend_from_slice(LIST_CLOSE);
+  out.extend_from_slice(LIST_CLOSE);
+  Ok(())
+}
+
+/// Standard `svn:author`, `svn:date`, `svn:log` values borrowed for one log entry.
+#[derive(Clone, Copy, Default)]
+struct StandardFields<'value> {
+  author: Option<&'value [u8]>,
+  date: Option<&'value [u8]>,
+  message: Option<&'value [u8]>,
+}
+
+/// Dispatches `EntryRevprops` to the direct zero-alloc `ra_svn` log entry writer.
+fn write_entry_revprops(
   out: &mut Vec<u8>,
   started: &mut bool,
   revision: Revision,
   flags: EntryFlags,
-  properties: &[(&[u8], &[u8])],
+  properties: &EntryRevprops<'_>,
 ) -> Result<(), ItemError> {
-  let find = |name: &[u8]| {
-    properties
-      .iter()
-      .find(|(held, _)| *held == name)
-      .map(|(_, value)| *value)
-  };
-  let (author, date, message) = (
-    find(AUTHOR_PROPERTY),
-    find(DATE_PROPERTY),
-    find(LOG_PROPERTY),
-  );
-  let rest: Vec<(&[u8], &[u8])> = properties
-    .iter()
-    .copied()
-    .filter(|(name, _)| !STANDARD_REVPROPS.contains(name))
-    .collect();
+  match properties {
+    EntryRevprops::Empty => write_items_entry_direct(
+      out,
+      started,
+      revision,
+      flags,
+      StandardFields::default(),
+      &[],
+    ),
+    EntryRevprops::Standard {
+      author,
+      date,
+      message,
+    } => write_items_entry_direct(
+      out,
+      started,
+      revision,
+      flags,
+      StandardFields {
+        author: *author,
+        date: *date,
+        message: *message,
+      },
+      &[],
+    ),
+    EntryRevprops::Listed(list) => {
+      let find = |name: &[u8]| {
+        list
+          .iter()
+          .find(|(held, _)| *held == name)
+          .map(|(_, value)| *value)
+      };
+      let standard = StandardFields {
+        author: find(AUTHOR_PROPERTY),
+        date: find(DATE_PROPERTY),
+        message: find(LOG_PROPERTY),
+      };
+      write_items_entry_direct(out, started, revision, flags, standard, list)
+    }
+  }
+}
+
+/// Dispatches `EntryRevprops` to the DAV log-report writer without heap allocation for standard-only
+/// entries.
+fn write_dav_revprops(
+  writer: &mut dav::DavWriter,
+  out: &mut Vec<u8>,
+  revision: Revision,
+  flags: EntryFlags,
+  properties: &EntryRevprops<'_>,
+) {
+  match properties {
+    EntryRevprops::Empty => writer.entry(out, revision, flags, &[]),
+    EntryRevprops::Standard {
+      author,
+      date,
+      message,
+    } => {
+      let mut stack: [(&[u8], &[u8]); 3] = [(b"", b""); 3];
+      let mut len = 0usize;
+      for (name, value) in [
+        (AUTHOR_PROPERTY, *author),
+        (DATE_PROPERTY, *date),
+        (LOG_PROPERTY, *message),
+      ] {
+        if let Some(bytes) = value
+          && let Some(slot) = stack.get_mut(len)
+        {
+          *slot = (name, bytes);
+          len = len.saturating_add(1);
+        }
+      }
+      writer.entry(out, revision, flags, stack.get(..len).unwrap_or_default());
+    }
+    EntryRevprops::Listed(list) => writer.entry(out, revision, flags, list),
+  }
+}
+
+/// `revision_receiver` (`serve.c`): writes one `ra_svn` log entry directly into `out` with zero
+/// temporary `Vec` or `Value::List` allocations.
+fn write_items_entry_direct(
+  out: &mut Vec<u8>,
+  started: &mut bool,
+  revision: Revision,
+  flags: EntryFlags,
+  standard: StandardFields<'_>,
+  all_properties: &[(&[u8], &[u8])],
+) -> Result<(), ItemError> {
+  DIRECT_LOG_ENTRIES.fetch_add(1, Ordering::Relaxed);
   if !*started {
     out.extend_from_slice(LIST_OPEN);
     out.extend_from_slice(LIST_OPEN);
   }
   out.extend_from_slice(LIST_CLOSE);
   *started = false;
-  for item in [
-    Value::Number(revision),
-    optional_string(author),
-    optional_string(date),
-    optional_string(message),
-    Value::Word(super::bool_word(flags.has_children)),
-    Value::Word(super::bool_word(flags.invalid)),
-    Value::Number(u64::try_from(rest.len()).unwrap_or(u64::MAX)),
-    super::proplist(rest),
-    Value::Word(super::bool_word(flags.subtractive)),
-  ] {
-    write(&item, out)?;
+  write(&Value::Number(revision), out)?;
+  write_optional_bytes(standard.author, out)?;
+  write_optional_bytes(standard.date, out)?;
+  write_optional_bytes(standard.message, out)?;
+  write_bool_item(flags.has_children, out);
+  write_bool_item(flags.invalid, out);
+  let rest_count = all_properties
+    .iter()
+    .filter(|(name, _)| !STANDARD_REVPROPS.contains(name))
+    .count();
+  write(
+    &Value::Number(u64::try_from(rest_count).unwrap_or(u64::MAX)),
+    out,
+  )?;
+  out.extend_from_slice(LIST_OPEN);
+  for (name, value) in all_properties
+    .iter()
+    .filter(|(name, _)| !STANDARD_REVPROPS.contains(name))
+  {
+    out.extend_from_slice(LIST_OPEN);
+    write_bytes_item(name, out)?;
+    write_bytes_item(value, out)?;
+    out.extend_from_slice(LIST_CLOSE);
   }
+  out.extend_from_slice(LIST_CLOSE);
+  write_bool_item(flags.subtractive, out);
   out.extend_from_slice(LIST_CLOSE);
   Ok(())
 }
@@ -1136,11 +1357,6 @@ fn missing(failure: &Failure) -> bool {
       | super::SVN_ERR_FS_NOT_DIRECTORY
       | super::SVN_ERR_FS_NO_SUCH_REVISION
   )
-}
-
-/// A string in a list of its own, or an empty list (`write_tuple_string_opt_list`).
-fn optional_string(value: Option<&[u8]>) -> Value<'_> {
-  Value::List(value.map(Value::String).into_iter().collect())
 }
 
 /// `next_history_rev`: the youngest revision a history not yet done is at; `None` when every one is done.

@@ -72,6 +72,7 @@ use crate::lock::{AprTime, LockTable};
 use crate::mergeinfo::{self, Contents, MergeinfoInheritance, QueryRefusal};
 use crate::ra_svn::{ItemError, Value, write};
 use crate::report::drive::history as copies;
+pub use log::DIRECT_LOG_ENTRIES;
 
 /// `SVN_ERR_BAD_DATE`, "Bogus date".
 /// Format: the bad-input category's start, 120,000 + 1 × 5,000 = 125,000, plus 3 (`svn_error_codes.h` 107-108, 177-178).
@@ -589,7 +590,7 @@ pub(crate) fn revision_access(
   authz: Option<&PrincipalRules>,
   revision: Revision,
 ) -> Result<RevisionAccess, IndexRefusal> {
-  if authz.is_none() {
+  if authz.is_none_or(PrincipalRules::grants_all) {
     return Ok(RevisionAccess::Full);
   }
   let changes = index.changes(revision)?;

@@ -837,6 +837,22 @@ impl Drive {
     self
   }
 
+  /// Peeks at upcoming file base/target content identities in open directory frames so the server
+  /// can batch-prefetch evicted historical base texts from the changeset store in one round-trip.
+  pub fn upcoming_texts(&self, max_items: usize, max_bytes: u64) -> Vec<ContentIdentity> {
+    let mut out = Vec::new();
+    let mut bytes = 0u64;
+    for frame in self.frames.iter().rev() {
+      if let Frame::Directory(dir) = frame {
+        collect_dir_upcoming(dir, (max_items, max_bytes), &mut out, &mut bytes);
+        if out.len() >= max_items || bytes >= max_bytes {
+          break;
+        }
+      }
+    }
+    out
+  }
+
   /// The next call, made within `steps` steps of the walk; [`Next::Paused`] when they are spent
   /// first, [`Next::Ended`] after the last call.
   pub fn next<'a, R: Repository + ?Sized>(
@@ -1817,6 +1833,52 @@ fn advance_directory_past_properties(directory: &mut DirectoryFrame) {
   } else {
     directory.phase = DirectoryPhase::Close;
   }
+}
+
+/// Collects upcoming changed-file base and target text identities from `dir` within `(max_items,
+/// max_bytes)` for batch prefetching.
+fn collect_dir_upcoming(
+  dir: &DirectoryFrame,
+  (max_items, max_bytes): (usize, u64),
+  out: &mut Vec<ContentIdentity>,
+  bytes: &mut u64,
+) {
+  for (name, t_entry) in &dir.t_entries {
+    if out.len() >= max_items || *bytes >= max_bytes {
+      return;
+    }
+    if t_entry.kind != NodeKind::File {
+      continue;
+    }
+    let s_entry = dir.s_entries.get(name).filter(|s| s.kind == NodeKind::File);
+    if s_entry.is_some_and(|s| s.text == t_entry.text) {
+      continue;
+    }
+    for candidate in [s_entry.and_then(|s| s.text), t_entry.text]
+      .into_iter()
+      .flatten()
+    {
+      push_upcoming(candidate, (max_items, max_bytes), out, bytes);
+    }
+  }
+}
+
+/// Appends `candidate` to `out` if non-empty, unique, and within `(max_items, max_bytes)`.
+fn push_upcoming(
+  candidate: Text,
+  (max_items, max_bytes): (usize, u64),
+  out: &mut Vec<ContentIdentity>,
+  bytes: &mut u64,
+) {
+  if candidate.size == 0
+    || out.len() >= max_items
+    || bytes.saturating_add(candidate.size) > max_bytes
+    || out.contains(&candidate.identity)
+  {
+    return;
+  }
+  out.push(candidate.identity);
+  *bytes = bytes.saturating_add(candidate.size);
 }
 
 /// Revision date and author prepared for [`Call::EntryProperties`].
