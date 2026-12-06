@@ -752,7 +752,10 @@ fn recorded_after_landing(
     _ => reply,
   };
   match state.db.commit(&mut state.segment) {
-    Ok(_) => (reply, held),
+    Ok(_) => {
+      crate::vcs_http::git::cache::sync_this_shard_generation_in(state);
+      (reply, held)
+    }
     Err(error) => {
       crate::verbs::reconcile_unpublished_effects(state);
       (refused(refusal_of_db(&error)), None)

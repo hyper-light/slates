@@ -159,20 +159,6 @@ fn enroll_token(daemon: &Daemon, token: &str, uid: u32, expires_ns: Option<u64>)
   id
 }
 
-fn revoke_token(daemon: &Daemon, id: [u8; 32]) {
-  let partition = usize::from(crate::credentials::owner_of(&id, usize::from(SHARDS)));
-  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
-    let proof = crate::credentials::revoke_proof(&state.issuer_secret, &id);
-    crate::verbs::dispatch(
-      state,
-      2,
-      &owner_principal(),
-      RequestBody::RevokeCredential { id, proof },
-    )
-  });
-  assert_eq!(reply, ReplyBody::CredentialRevoked);
-}
-
 fn set_policy(daemon: &Daemon, repo: &str, read_version: u64, rules: Vec<PolicyRule>) {
   let repo = repo.to_owned();
   let reply = crate::daemon::observe_at(daemon, REPO_PARTITION, move |state| {
@@ -741,10 +727,93 @@ fn allow_reader_rule(pattern: &str) -> Vec<PolicyRule> {
   }]
 }
 
-/// Immediate invalidation across push, `CreateBranch`, `SetRepositoryPolicy`, and
-/// `DestroyRepository`.
+/// One bounded HTTP `POST /git-upload-pack` probe used inside same-step shard checks where a
+/// request routed to the held owner shard times out rather than hanging the test.
+fn try_upload_pack_bounded(
+  port: u16,
+  repo: &str,
+  token: &str,
+  body: &[u8],
+  wait: Duration,
+) -> Option<(u16, Vec<u8>)> {
+  let mut stream = ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).ok()?;
+  stream.set_read_timeout(Some(wait)).ok()?;
+  stream.set_write_timeout(Some(wait)).ok()?;
+  let head = format!(
+    "POST /{repo}/git-upload-pack HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\nAuthorization: Bearer {token}\r\n\
+     Git-Protocol: version=2\r\nContent-Length: {}\r\n\r\n",
+    body.len()
+  );
+  stream.write_all(head.as_bytes()).ok()?;
+  stream.write_all(body).ok()?;
+  stream.flush().ok()?;
+  let mut raw = Vec::new();
+  stream.read_to_end(&mut raw).ok()?;
+  raw
+    .windows(4)
+    .any(|w| w == b"\r\n\r\n")
+    .then(|| parse_http_response(&raw))
+}
+
+/// Runs `body` on `partition` inside one shard step, asserting the partition generation advanced
+/// and `repo`'s cached ref snapshot became stale immediately before returning from `dispatch`
+/// (before any next-step poller tick), while optionally probing live HTTP requests in-step.
+fn assert_same_step_invalidation(
+  daemon: &Daemon,
+  port: u16,
+  repo: &str,
+  body: RequestBody,
+  probe: Option<(&str, &[u8], &str)>,
+) -> ReplyBody {
+  let repo_in_step = repo.to_owned();
+  let probe_owned =
+    probe.map(|(tok, req, marker)| (tok.to_owned(), req.to_vec(), marker.to_owned()));
+  let (reply, gen_before, gen_after, fresh_before, fresh_after, stale_hits) =
+    crate::daemon::observe_at(daemon, REPO_PARTITION, move |state| {
+      let gen_before = super::partition_gen(REPO_PARTITION);
+      let fresh_before = has_fresh_ref_snapshot(&repo_in_step);
+      let reply = crate::verbs::dispatch(state, 11, &owner_principal(), body);
+      let gen_after = super::partition_gen(REPO_PARTITION);
+      let fresh_after = has_fresh_ref_snapshot(&repo_in_step);
+      let stale_hits = probe_owned.map_or(0, |(tok, req, marker)| {
+        (0..4)
+          .filter_map(|_| {
+            try_upload_pack_bounded(port, &repo_in_step, &tok, &req, Duration::from_millis(120))
+          })
+          .filter(|(st, out)| *st == 200 && String::from_utf8_lossy(out).contains(&marker))
+          .count()
+      });
+      (
+        reply,
+        gen_before,
+        gen_after,
+        fresh_before,
+        fresh_after,
+        stale_hits,
+      )
+    });
+  assert!(
+    fresh_before,
+    "non-vacuity: ref snapshot must be warm before mutation"
+  );
+  assert!(
+    gen_after > gen_before && !fresh_after,
+    "mutation must invalidate cache synchronously in the same step: gen {gen_before}->{gen_after}, fresh_after={fresh_after}"
+  );
+  assert_eq!(
+    stale_hits, 0,
+    "non-owner shards must serve zero stale 200 responses in the same step after mutation"
+  );
+  reply
+}
+
+/// Immediate synchronous invalidation across push, `CreateBranch`, `SetRepositoryPolicy`, and
+/// `DestroyRepository` (holding the owner shard during each check to prove zero stale window even
+/// before the next poller tick).
 /// Do: warm `ls-refs` and `depth 1` caches across shards, then mutate the repo via each path.
-/// Expect: every mutation invalidates all shards immediately with zero stale reads.
+/// Expect: every mutation bumps the partition generation and invalidates all shards synchronously
+/// before replying with zero stale HTTP reads.
 #[test]
 fn mutations_immediately_invalidate_cached_refs_and_packs() {
   let daemon = start_daemon();
@@ -793,44 +862,56 @@ fn mutations_immediately_invalidate_cached_refs_and_packs() {
   assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push2).0, 200);
   assert_ls_refs_contains_all_shards(port, &repo, OWNER_TOKEN, &ls_all, &c2_hex, Some(&c1_hex));
 
-  let repo_for_branch = repo.clone();
-  let branch_reply = crate::daemon::observe_at(&daemon, REPO_PARTITION, move |state| {
-    crate::verbs::dispatch(
-      state,
-      11,
-      &owner_principal(),
-      RequestBody::CreateBranch {
-        repository: repo_for_branch,
-        name: "release".to_owned(),
-        from: "main".to_owned(),
-        version: None,
-      },
-    )
-  });
+  let branch_reply = assert_same_step_invalidation(
+    &daemon,
+    port,
+    &repo,
+    RequestBody::CreateBranch {
+      repository: repo.clone(),
+      name: "release".to_owned(),
+      from: "main".to_owned(),
+      version: None,
+    },
+    None,
+  );
   assert!(matches!(branch_reply, ReplyBody::GreenCreated { .. }));
   assert_ls_refs_contains_all_shards(
     port,
     &repo,
-    OWNER_TOKEN,
+    READER_TOKEN,
     &ls_all,
     "refs/heads/release",
     None,
   );
 
-  set_policy(&daemon, &repo, 1, Vec::new());
+  let policy_reply = assert_same_step_invalidation(
+    &daemon,
+    port,
+    &repo,
+    RequestBody::SetRepositoryPolicy {
+      repository: repo.clone(),
+      read: 1,
+      rules: Vec::new(),
+      hooks: Vec::new(),
+      hooks_env: Vec::new(),
+      signers: Vec::new(),
+      hg_publishing: true,
+    },
+    Some((READER_TOKEN, &ls_all, &c2_hex)),
+  );
+  assert_eq!(policy_reply, ReplyBody::Acknowledged);
   assert_ls_refs_status_all_shards(port, &repo, READER_TOKEN, &ls_all, 403);
+  assert_ls_refs_contains_all_shards(port, &repo, OWNER_TOKEN, &ls_all, &c2_hex, None);
 
-  let repo_for_destroy = repo.clone();
-  let delete_reply = crate::daemon::observe_at(&daemon, REPO_PARTITION, move |state| {
-    crate::verbs::dispatch(
-      state,
-      13,
-      &owner_principal(),
-      RequestBody::DestroyRepository {
-        repository: repo_for_destroy,
-      },
-    )
-  });
+  let delete_reply = assert_same_step_invalidation(
+    &daemon,
+    port,
+    &repo,
+    RequestBody::DestroyRepository {
+      repository: repo.clone(),
+    },
+    Some((OWNER_TOKEN, &ls_all, &c2_hex)),
+  );
   assert_eq!(delete_reply, ReplyBody::Destroyed);
   assert_ls_refs_status_all_shards(port, &repo, OWNER_TOKEN, &ls_all, 404);
   daemon.stop();
@@ -855,6 +936,70 @@ fn assert_auth_refusals_while_hot(port: u16, repo: &str, ls_all: &[u8]) {
   );
 }
 
+fn non_control_reader_token() -> String {
+  (0u32..)
+    .map(|n| format!("{READER_TOKEN}_{n}"))
+    .find(|tok| {
+      let id = crate::credentials::token_id(tok.as_bytes());
+      usize::from(crate::credentials::owner_of(&id, usize::from(SHARDS))) != 0
+    })
+    .expect("token off control partition")
+}
+
+/// Revokes `cred_id` on its owning partition inside one shard step and proves the credential
+/// partition generation advances synchronously with zero stale `200` HTTP acceptances in-step.
+fn assert_same_step_token_revocation(
+  daemon: &Daemon,
+  port: u16,
+  repo: &str,
+  token: &str,
+  cred_id: [u8; 32],
+  ls_all: &[u8],
+) {
+  let cred_partition = usize::from(crate::credentials::owner_of(&cred_id, usize::from(SHARDS)));
+  assert_ne!(
+    cred_partition, 0,
+    "non-vacuity: test token must live off the control partition so accept stays live in-step"
+  );
+  let repo_in_step = repo.to_owned();
+  let token_in_step = token.to_owned();
+  let ls_in_step = ls_all.to_vec();
+  let (revoke_reply, gen_before, gen_after, accepted_in_step) =
+    crate::daemon::observe_at(daemon, cred_partition, move |state| {
+      let gen_before = super::partition_gen(cred_partition);
+      let proof = crate::credentials::revoke_proof(&state.issuer_secret, &cred_id);
+      let reply = crate::verbs::dispatch(
+        state,
+        2,
+        &owner_principal(),
+        RequestBody::RevokeCredential { id: cred_id, proof },
+      );
+      let gen_after = super::partition_gen(cred_partition);
+      let accepted = (0..4)
+        .filter_map(|_| {
+          try_upload_pack_bounded(
+            port,
+            &repo_in_step,
+            &token_in_step,
+            &ls_in_step,
+            Duration::from_millis(120),
+          )
+        })
+        .filter(|(st, _)| *st == 200)
+        .count();
+      (reply, gen_before, gen_after, accepted)
+    });
+  assert_eq!(revoke_reply, ReplyBody::CredentialRevoked);
+  assert!(
+    gen_after > gen_before,
+    "RevokeCredential must bump cred partition gen synchronously: {gen_before}->{gen_after}"
+  );
+  assert_eq!(
+    accepted_in_step, 0,
+    "revoked token must never be accepted in the same step before the next poller tick"
+  );
+}
+
 /// Auth `401`/`403` enforcement, per-principal hidden-ref isolation, and credential revocation
 /// invalidation while ref, pack, and L1 credential caches are hot.
 #[test]
@@ -864,7 +1009,8 @@ fn auth_401_and_403_enforced_while_cache_is_hot_and_revocation_invalidates_cred_
   let repo = repo_name_on(REPO_PARTITION);
   create_repo(&daemon, REPO_PARTITION, &repo);
   enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
-  let reader_cred_id = enroll_token(&daemon, READER_TOKEN, READER_UID, None);
+  let reader_token = non_control_reader_token();
+  let reader_cred_id = enroll_token(&daemon, &reader_token, READER_UID, None);
   enroll_token(&daemon, STRANGER_TOKEN, STRANGER_UID, None);
   enroll_token(&daemon, EXPIRED_TOKEN, OWNER_UID, Some(EXPIRED_AT_NS));
   set_policy(&daemon, &repo, 0, allow_reader_rule("refs/heads/main"));
@@ -904,7 +1050,7 @@ fn auth_401_and_403_enforced_while_cache_is_hot_and_revocation_invalidates_cred_
   assert_ls_refs_contains_all_shards(
     port,
     &repo,
-    READER_TOKEN,
+    &reader_token,
     &ls_all,
     "refs/heads/main",
     Some("refs/heads/secret"),
@@ -925,7 +1071,7 @@ fn auth_401_and_403_enforced_while_cache_is_hot_and_revocation_invalidates_cred_
   let (st_reader_secret, body_reader_secret) = upload_pack(
     port,
     &repo,
-    Some(READER_TOKEN),
+    Some(reader_token.as_str()),
     Some("version=2"),
     &secret_fetch,
   );
@@ -937,10 +1083,17 @@ fn auth_401_and_403_enforced_while_cache_is_hot_and_revocation_invalidates_cred_
 
   assert_auth_refusals_while_hot(port, &repo, &ls_all);
 
-  revoke_token(&daemon, reader_cred_id);
+  assert_same_step_token_revocation(&daemon, port, &repo, &reader_token, reader_cred_id, &ls_all);
   for _ in 0..8 {
     assert_eq!(
-      upload_pack(port, &repo, Some(READER_TOKEN), Some("version=2"), &ls_all).0,
+      upload_pack(
+        port,
+        &repo,
+        Some(reader_token.as_str()),
+        Some("version=2"),
+        &ls_all
+      )
+      .0,
       401
     );
   }
@@ -2001,4 +2154,132 @@ fn remote_upload_suppresses_empty_choosing_chunks_and_populates_edge_cache() {
       .into_keys()
       .collect();
   assert_eq!(ids, [c_id, t_id, b_id].into_iter().collect());
+}
+
+/// R1 remediation P4 check:
+/// Do: parse an incremental v2 fetch (with a `have` line) and a fresh v2 fetch via
+/// `PackCacheKey::parse_with_visibility` while counting visibility callback invocations.
+/// Expect: incremental fetch calls `visibility` 0 times while fresh fetch calls it once.
+#[test]
+fn incremental_fetch_skips_visibility_digest() {
+  let repo_id = RepositoryId { bytes: [42u8; 16] };
+  let want_id = Hasher::raw(GitFormat::Sha1)
+    .name(Kind::Blob, b"want")
+    .expect("want");
+  let have_id = Hasher::raw(GitFormat::Sha1)
+    .name(Kind::Blob, b"have")
+    .expect("have");
+
+  let mut inc_req = Vec::new();
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut inc_req).expect("cmd");
+  pktline::write(Packet::Data(b"object-format=sha1\n"), &mut inc_req).expect("fmt");
+  pktline::write(Packet::Delim, &mut inc_req).expect("delim");
+  pktline::write(
+    Packet::Data(format!("want {want_id}\n").as_bytes()),
+    &mut inc_req,
+  )
+  .expect("want");
+  pktline::write(
+    Packet::Data(format!("have {have_id}\n").as_bytes()),
+    &mut inc_req,
+  )
+  .expect("have");
+  pktline::write(Packet::Data(b"done\n"), &mut inc_req).expect("done");
+  pktline::write(Packet::Flush, &mut inc_req).expect("flush");
+
+  let mut vis_calls = 0usize;
+  let inc_key = PackCacheKey::parse_with_visibility(
+    repo_id,
+    slates_git::http::Version::V2,
+    GitFormat::Sha1,
+    &inc_req,
+    ORACLE_ROOM,
+    || {
+      vis_calls += 1;
+      Some(ALL_REFS_VISIBLE)
+    },
+  );
+  assert!(
+    inc_key.is_none(),
+    "incremental fetch with have must not cache"
+  );
+  assert_eq!(
+    vis_calls, 0,
+    "uncacheable incremental fetch must reject before scanning/hashing visible_refs_digest"
+  );
+
+  let fresh_req = fetch_body(&[want_id], Some(1), false);
+  let fresh_key = PackCacheKey::parse_with_visibility(
+    repo_id,
+    slates_git::http::Version::V2,
+    GitFormat::Sha1,
+    &fresh_req,
+    ORACLE_ROOM,
+    || {
+      vis_calls += 1;
+      Some(ALL_REFS_VISIBLE)
+    },
+  );
+  assert!(
+    fresh_key.is_some(),
+    "fresh shallow fetch must build a cache key"
+  );
+  assert_eq!(
+    vis_calls, 1,
+    "cacheable fresh fetch must compute visibility digest once"
+  );
+}
+
+/// R1 remediation P3 + poller lifecycle checks:
+/// Do: construct `EdgeCache::create_for_edge` across 1-shard and 4-shard derived `DaemonConfig`s
+/// and restart an edge's cache and generation poller on the same shard twice.
+/// Expect: derived edge sizing produces positive slot counts and capacities scaling with config
+/// without picked magic numbers, and poller replacement leaves no duplicate stale poller behind.
+#[test]
+fn derived_edge_sizing_and_poller_restart_hold() {
+  let profile = crate::daemon::test_profile();
+  let cfg_one = crate::DaemonConfig::derive(&profile, "cache-size-1", Some(1));
+  let cfg_four = crate::DaemonConfig::derive(&profile, "cache-size-4", Some(4));
+  let cfg_eight = crate::DaemonConfig::derive(&profile, "cache-size-8", Some(8));
+  let one = EdgeCache::create_for_edge(1, &cfg_one).expect("1-shard edge cache");
+  let four = EdgeCache::create_for_edge(4, &cfg_four).expect("4-shard edge cache");
+  let eight = EdgeCache::create_for_edge(8, &cfg_eight).expect("8-shard edge cache");
+  assert_eq!(one.len(), 1);
+  assert_eq!(four.len(), 4);
+  assert_eq!(eight.len(), 8);
+  assert!(four[0].layout.ref_slots >= 4);
+  assert!(four[0].layout.pack_slots >= super::MIN_PACK_SLOTS);
+  assert!(eight[0].layout.pack_slots > four[0].layout.pack_slots);
+  assert!(four[0].layout.ref_slot_bytes >= cfg_four.region.total_bytes());
+  assert!(four[0].layout.pack_slot_bytes >= cfg_four.region.total_bytes());
+
+  let mut rt_cfg =
+    slates_rt::RuntimeConfig::from_profile(&profile, 32, 32, crate::daemon::LIVENESS_BUDGET_NS);
+  rt_cfg.shards = 1;
+  let rt = slates_rt::Runtime::start(&rt_cfg).expect("runtime");
+  let shard = rt.shard_ids()[0];
+  let (tx, rx) = std::sync::mpsc::channel();
+  let c1 = EdgeCache::create_sized(1, (2, 4096), (2, 4096), 4096, 4)
+    .expect("c1")
+    .remove(0);
+  let c2 = EdgeCache::create_sized(1, (2, 4096), (2, 4096), 4096, 4)
+    .expect("c2")
+    .remove(0);
+  rt.spawn_on(shard, async move {
+    let _ = super::keep_cache_here(c1);
+    super::spawn_generation_poller(0);
+    slates_rt::futures::yield_now().await;
+    let first_task = super::POLLER_TASK.with(std::cell::Cell::get);
+    let _ = super::keep_cache_here(c2);
+    super::spawn_generation_poller(0);
+    slates_rt::futures::yield_now().await;
+    let second_task = super::POLLER_TASK.with(std::cell::Cell::get);
+    let _ = tx.send((first_task, second_task));
+  })
+  .expect("spawn poller restart test");
+  let (first_task, second_task) = rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("poller check");
+  rt.shutdown().expect("shutdown");
+  assert!(first_task.is_some() && second_task.is_some() && first_task != second_task);
 }

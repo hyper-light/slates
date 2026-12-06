@@ -153,6 +153,18 @@ pub(crate) struct PackCacheKey {
   pub(crate) encoded: Vec<u8>,
 }
 
+/// Returns `Some(true)` when every ref in `snapshot` is readable by `principal`, `Some(false)`
+/// when at least one ref is hidden (without hashing), or `None` when the policy cannot be read.
+pub(crate) fn all_refs_visible(snapshot: &RefSnapshot, principal: &Principal) -> Option<bool> {
+  let hidden = PolicyHidden::of(&snapshot.record, principal).ok()?;
+  Some(
+    !snapshot
+      .refs
+      .iter()
+      .any(|entry| hidden.is_hidden(&entry.name)),
+  )
+}
+
 /// Computes the policy visibility digest for `principal` on `snapshot`: [`ALL_REFS_VISIBLE`] when
 /// every ref in `snapshot` is readable, or a domain-separated BLAKE3 digest of the sorted visible
 /// ref names when any ref is hidden.
@@ -312,6 +324,7 @@ fn build_v0_capabilities<'a>(
 /// Parses a protocol v2 `ls-refs` request and validates its capabilities and object format against
 /// `format`. Returns `None` for non-`ls-refs` commands, malformed requests, or capability/format
 /// mismatches so the live `Upload` path emits exact protocol error frames.
+#[cfg(test)]
 pub(crate) fn parse_v2_ls_refs(
   request_bytes: &[u8],
   format: ObjectFormat,
@@ -324,7 +337,12 @@ pub(crate) fn parse_v2_ls_refs(
   if !check_v2_command(&command, Command::LsRefs, format) {
     return None;
   }
-  let Arguments::LsRefs(arguments) = command.arguments else {
+  parse_v2_ls_refs_arguments(command.arguments)
+}
+
+/// Extracts a normalized [`LsRefsQuery`] from validated protocol v2 command arguments.
+fn parse_v2_ls_refs_arguments(arguments: Arguments<'_>) -> Option<LsRefsQuery> {
+  let Arguments::LsRefs(arguments) = arguments else {
     return None;
   };
   let mut prefixes: Vec<&[u8]> = v2_ls_refs::prefixes(&arguments).collect();
@@ -712,20 +730,19 @@ fn apply_v0_want_line(
   }
 }
 
-/// Parses a cacheable fresh protocol v2 `fetch` request.
-fn parse_v2_fetch<'a>(
-  format: ObjectFormat,
-  request_bytes: &'a [u8],
-  room: u64,
-) -> Option<CacheableFetch<'a>> {
-  let mut admission = Admission::new(room);
-  let Request::Command(command) = v2_request::decode(request_bytes, &mut admission).ok()? else {
-    return None;
-  };
-  if !check_v2_command(&command, Command::Fetch, format) {
-    return None;
-  }
-  let Arguments::Fetch(arguments) = command.arguments else {
+/// Single-pass classification of a protocol v2 `POST /git-upload-pack` request body.
+pub(crate) enum ParsedPost {
+  /// Validated `ls-refs` command query.
+  LsRefs(LsRefsQuery),
+  /// Cacheable fresh `fetch` command with its canonical pack key.
+  PackKey(PackCacheKey),
+  /// Uncacheable or malformed command (incremental fetch with `have`, unsupported filter, etc.).
+  Plain,
+}
+
+/// Parses a protocol v2 `fetch` command's validated arguments into a [`CacheableFetch`].
+fn parse_v2_fetch_arguments(arguments: Arguments<'_>) -> Option<CacheableFetch<'_>> {
+  let Arguments::Fetch(arguments) = arguments else {
     return None;
   };
   let mut parsed = CacheableFetch::new(WireFraming::V2PackfileSideband64k);
@@ -740,10 +757,96 @@ fn parse_v2_fetch<'a>(
   Some(parsed)
 }
 
+/// Parses a cacheable fresh protocol v2 `fetch` request.
+fn parse_v2_fetch<'a>(
+  format: ObjectFormat,
+  request_bytes: &'a [u8],
+  room: u64,
+) -> Option<CacheableFetch<'a>> {
+  let mut admission = Admission::new(room);
+  let Request::Command(command) = v2_request::decode(request_bytes, &mut admission).ok()? else {
+    return None;
+  };
+  if !check_v2_command(&command, Command::Fetch, format) {
+    return None;
+  }
+  parse_v2_fetch_arguments(command.arguments)
+}
+
+/// Classifies a `POST /git-upload-pack` request in a single wire decode and invokes `visibility`
+/// only after confirming a cacheable fresh fetch so uncacheable incremental fetches reject in O(1)
+/// without scanning refs or hashing visibility digests.
+pub(crate) fn parse_cacheable_post(
+  repository: RepositoryId,
+  version: Version,
+  format: ObjectFormat,
+  request_bytes: &[u8],
+  room: u64,
+  visibility: impl FnOnce() -> Option<[u8; 32]>,
+) -> ParsedPost {
+  if version != Version::V2 {
+    return PackCacheKey::parse_with_visibility(
+      repository,
+      version,
+      format,
+      request_bytes,
+      room,
+      visibility,
+    )
+    .map_or(ParsedPost::Plain, ParsedPost::PackKey);
+  }
+  let mut admission = Admission::new(room);
+  let Ok(Request::Command(command)) = v2_request::decode(request_bytes, &mut admission) else {
+    return ParsedPost::Plain;
+  };
+  if !command
+    .capabilities()
+    .all(|capability| V2_CLIENT_CAPABILITIES.contains(&capability.key))
+    || command.object_format() != Some(format)
+  {
+    return ParsedPost::Plain;
+  }
+  match command.command() {
+    Command::LsRefs => {
+      parse_v2_ls_refs_arguments(command.arguments).map_or(ParsedPost::Plain, ParsedPost::LsRefs)
+    }
+    Command::Fetch => {
+      let Some(parsed) = parse_v2_fetch_arguments(command.arguments) else {
+        return ParsedPost::Plain;
+      };
+      let Some(vis) = visibility() else {
+        return ParsedPost::Plain;
+      };
+      encode_pack_key(repository, format, vis, &parsed)
+        .map_or(ParsedPost::Plain, ParsedPost::PackKey)
+    }
+    Command::ObjectInfo | Command::BundleUri => ParsedPost::Plain,
+  }
+}
+
 impl PackCacheKey {
-  /// Parses a Git HTTP upload-pack request and builds a canonical [`PackCacheKey`] when the
-  /// request is a cacheable fresh protocol v0, v1, or v2 `fetch` (`have` empty, `shallow` empty,
-  /// no time/ref shallow cuts, no unsupported filter, valid capabilities/format, non-empty wants).
+  /// Parses a Git HTTP upload-pack request first and invokes `visibility` only when the request is
+  /// a cacheable fresh protocol v0, v1, or v2 `fetch` (`have` empty, `shallow` empty, no time/ref
+  /// shallow cuts, no unsupported filter, valid capabilities/format, non-empty wants).
+  pub(crate) fn parse_with_visibility(
+    repository: RepositoryId,
+    version: Version,
+    format: ObjectFormat,
+    request_bytes: &[u8],
+    room: u64,
+    visibility: impl FnOnce() -> Option<[u8; 32]>,
+  ) -> Option<Self> {
+    let parsed = match version {
+      Version::V2 => parse_v2_fetch(format, request_bytes, room)?,
+      Version::V0 | Version::V1 => parse_v0_fetch(version, format, request_bytes)?,
+    };
+    let visible_refs_digest = visibility()?;
+    encode_pack_key(repository, format, visible_refs_digest, &parsed)
+  }
+
+  /// Parses a Git HTTP upload-pack request and builds a canonical [`PackCacheKey`] with a known
+  /// visibility digest.
+  #[cfg(test)]
   pub(crate) fn parse(
     repository: RepositoryId,
     version: Version,
@@ -752,11 +855,9 @@ impl PackCacheKey {
     request_bytes: &[u8],
     room: u64,
   ) -> Option<Self> {
-    let parsed = match version {
-      Version::V2 => parse_v2_fetch(format, request_bytes, room)?,
-      Version::V0 | Version::V1 => parse_v0_fetch(version, format, request_bytes)?,
-    };
-    encode_pack_key(repository, format, visible_refs_digest, &parsed)
+    Self::parse_with_visibility(repository, version, format, request_bytes, room, || {
+      Some(visible_refs_digest)
+    })
   }
 }
 

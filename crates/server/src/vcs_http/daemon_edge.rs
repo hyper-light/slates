@@ -53,8 +53,8 @@ use super::svn::SvnSite;
 use super::waits::Tracker;
 use super::{
   Bounds, EdgeRefused, EdgeState, Listening, NO_ROUND_TRIP, NO_SESSION, NOT_DETACHED, RouteStage,
-  SPAWN_REFUSED, Site, ToolSites, admits_cleartext, drive, here, keep_here, seat_arrival, seat_for,
-  serve,
+  SPAWN_REFUSED, Seat, Site, ToolSites, admits_cleartext, drive, here, keep_here, seat_arrival,
+  serve, try_seat_now,
 };
 use crate::config::DaemonConfig;
 use crate::lfs::LfsCall;
@@ -578,17 +578,13 @@ where
     let idx = next_index.checked_rem(len).unwrap_or(0);
     next_index = next_index.wrapping_add(1);
     let target = shard_ids.get(idx).copied().unwrap_or(self_shard);
-    if target == self_shard {
-      serve_local_accepted(stream, round_trip, state, site.clone()).await?;
-    } else {
-      dispatch_balanced(
-        stream,
-        Tracker::new(round_trip),
-        site.clone(),
-        &shard_ids,
-        idx,
-      );
-    }
+    route_balanced_stream(
+      stream,
+      round_trip,
+      state,
+      site.clone(),
+      (self_shard, target, idx, &shard_ids),
+    )?;
     if futures::step_budget_ns()
       .is_some_and(|budget| futures::now_ns().saturating_sub(batch_start_ns) >= budget)
     {
@@ -598,11 +594,43 @@ where
   }
 }
 
-/// Serves an accepted stream locally on the accepting shard (identical to [`serve`]).
-async fn serve_local_accepted<S, M>(
+/// Routes one accepted stream in [`serve_balanced`]: when `target == self_shard` and a local seat
+/// is immediately free, serves locally with zero cross-shard hop; otherwise hands off via
+/// [`dispatch_balanced`] (starting at the next sibling shard when `self_shard`'s seats are full)
+/// so local seat saturation never stalls accepting connections for other shards.
+fn route_balanced_stream<S, M>(
   stream: TcpStream,
   round_trip: RoundTrip,
   state: Kept<EdgeState>,
+  site: M,
+  (self_shard, target, idx, shard_ids): (u16, u16, usize, &[u16]),
+) -> Result<(), EdgeRefused>
+where
+  S: Site + 'static,
+  M: Fn() -> S + Clone + Send + 'static,
+{
+  if target == self_shard {
+    if let Some(seat) = try_seat_now(state)? {
+      return serve_local_seated(stream, round_trip, state, seat, site);
+    }
+    let next_idx = idx
+      .wrapping_add(1)
+      .checked_rem(shard_ids.len().max(1))
+      .unwrap_or(0);
+    dispatch_balanced(stream, Tracker::new(round_trip), site, shard_ids, next_idx);
+    return Ok(());
+  }
+  dispatch_balanced(stream, Tracker::new(round_trip), site, shard_ids, idx);
+  Ok(())
+}
+
+/// Serves an accepted stream locally on the accepting shard using an already-claimed free [`Seat`]
+/// without blocking the balanced accept loop.
+fn serve_local_seated<S, M>(
+  stream: TcpStream,
+  round_trip: RoundTrip,
+  state: Kept<EdgeState>,
+  seat: Seat,
   site: M,
 ) -> Result<(), EdgeRefused>
 where
@@ -617,7 +645,6 @@ where
     crate::fleet::count_refusal(NO_SESSION);
     return Ok(());
   };
-  let seat = seat_for(state).await?;
   let slot = seat.slot;
   let tracker = Tracker::new(round_trip);
   match futures::spawn_child(drive(

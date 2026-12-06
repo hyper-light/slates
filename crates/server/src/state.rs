@@ -1817,6 +1817,9 @@ pub fn try_with_state<R>(f: impl FnOnce(&mut ShardState) -> R) -> Result<R, Stat
     crate::idle_sweep::after_borrow(state);
     // An open staging buffer goes with its attachment, however the borrow ended it (A-880).
     crate::staging::after_borrow(state);
+    // Any DB commit or repository yield in this borrow invalidates the HTTP edge read cache
+    // synchronously before releasing the shard state (A-954).
+    crate::vcs_http::git::cache::sync_this_shard_generation_in(state);
     crate::retention::retain(state).map_err(StateAccess::Retention)?;
     Ok(result)
   });

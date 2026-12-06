@@ -250,17 +250,15 @@ impl StoreLender for ShardStores {
   }
 }
 
-/// Derived: double-buffered chunk pipe (2 chunks in flight so the owner shard prepares the next
-/// chunk while the accepting shard flushes the previous one to TCP, bounded to ~2 client regions).
-const REMOTE_UPLOAD_CHANNEL_SLOTS: usize = 2;
-
 /// Spawns a live upload-pack exchange on `owner_shard` for a cache-miss request received on a
-/// non-owner shard, streaming framed reply chunks over a bounded backpressured channel.
+/// non-owner shard, streaming framed reply chunks over a single-slot bounded channel (one queued
+/// chunk on the channel while the accepting shard flushes the current chunk to TCP, matching every
+/// other cross-shard stream pipe in the server).
 fn spawn_remote_upload(
   owner_shard: u16,
   spec: crate::vcs_http::git::upload::RemoteUploadSpec,
 ) -> Option<slates_rt::sync::ChannelReceiver<crate::vcs_http::git::upload::RemoteReply>> {
-  let (sender, receiver) = slates_rt::sync::channel(REMOTE_UPLOAD_CHANNEL_SLOTS).ok()?;
+  let (sender, receiver) = slates_rt::sync::channel(1).ok()?;
   let task = slates_rt::task::SpawnRequest::new(
     Box::pin(async move {
       if let Ok(child) = slates_rt::futures::spawn(run_remote_upload_on_owner(spec, sender)) {

@@ -5791,6 +5791,17 @@ pub(crate) fn dispatch(
   principal: &Principal,
   body: RequestBody,
 ) -> ReplyBody {
+  let reply = dispatch_guarded(state, client_id, principal, body);
+  crate::vcs_http::git::cache::sync_this_shard_generation_in(state);
+  reply
+}
+
+fn dispatch_guarded(
+  state: &mut ShardState,
+  client_id: u32,
+  principal: &Principal,
+  body: RequestBody,
+) -> ReplyBody {
   let republish = mutates_shard_image(&body);
   if let Some(refusal) = refused_before_dispatch(state, &body, republish) {
     return refused(refusal);
@@ -12039,7 +12050,11 @@ pub(crate) fn commit_settled(state: &mut ShardState) -> Result<Option<u64>, slat
         .abandon(&state.segment, slates_db::DbError::DependentUnpublished),
     );
   }
-  state.db.commit(&mut state.segment)
+  let committed = state.db.commit(&mut state.segment);
+  if committed.is_ok() {
+    crate::vcs_http::git::cache::sync_this_shard_generation_in(state);
+  }
+  committed
 }
 
 /// Zero-allocation version of [`Op::GreenAdvanced`] admission, checking green-chain byte room directly from

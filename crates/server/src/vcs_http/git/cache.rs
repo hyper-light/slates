@@ -12,11 +12,13 @@
 //! **Generation-validated coherence.**
 //! Each partition owns a cache-line-padded (`128`-byte stride) `AtomicU64` generation word in the
 //! shared header. Reads perform only `Ordering::Acquire` loads (zero shared writes on read hits).
-//! Every HTTP push synchronously bumps its owner partition's generation before answering, and a
-//! lightweight per-shard runtime poller (`ShardContext::register_poller`) checks `(db.next_seq,
-//! yielded_repositories.len)` on every active shard step (zero timers, zero idle wakeups) so CLI
-//! verbs (`DeleteRepository`, `SetRepositoryPolicy`, `CreateBranch`, `RepositoryDefaultSet`), SSH
-//! pushes, credential/consumer revocations, and takeovers invalidate all shards immediately.
+//! Every DB commit (`verbs::commit_settled`, `repository::recorded_after_landing`), direct verb
+//! dispatch (`verbs::dispatch`), shard borrow close (`state::try_with_state` — covering pushes,
+//! `SetRepositoryPolicy`, `RevokeCredential`, `RevokeConsumer`, `CreateBranch`, `DestroyRepository`,
+//! and takeover yields), and HTTP push completion synchronously bumps its owner partition's
+//! generation (`Ordering::Release`) before any reply leaves so non-owner shards observe zero stale
+//! window. A lightweight per-shard runtime poller (`ShardContext::register_poller`) remains as a
+//! zero-timer backstop and cleanly unregisters and cancels any prior poller on edge restart.
 //!
 //! **ABA-free wait-free-read / lock-free-write slot state machine.**
 //! Each ref-snapshot slot and pack wire-image slot packs `(epoch << 2) | tag` (`EMPTY = 0`,
@@ -39,8 +41,8 @@ use slates_rt::shard::Kept;
 
 use crate::config::DaemonConfig;
 use crate::vcs_http::git::cache_wire::{
-  ALL_REFS_VISIBLE, LsRefsQuery, PackCacheKey, RefSnapshot, decode_snapshot, encode_snapshot,
-  hash_128, parse_v2_ls_refs, render_v2_ls_refs, visible_refs_digest,
+  LsRefsQuery, PackCacheKey, ParsedPost, RefSnapshot, all_refs_visible, decode_snapshot,
+  encode_snapshot, hash_128, parse_cacheable_post, render_v2_ls_refs, visible_refs_digest,
 };
 
 /// Counter: Git protocol v2 `ls-refs` requests answered from the read-anywhere cache. Format: counter name.
@@ -73,23 +75,19 @@ const SLOT_RETIRING: u64 = 3;
 /// Format: initial partition generation value (zero is reserved as never-valid).
 const INITIAL_PARTITION_GEN: u64 = 1;
 
-/// Shape: bounded shared ref-snapshot slots per HTTP edge (concurrent hot Git repositories with
-/// deterministic LRU eviction).
-pub(crate) const REF_CACHE_SLOTS: usize = 16;
+/// Format: orthogonal fresh-clone shapes cached per Git repository in `gitprotocol-v2`
+/// (`full`, `shallow deepen`, and `filter blob:none`).
+const CANONICAL_CLONE_SHAPES: usize = 3;
 
-/// Shape: bounded shared pack wire-image slots per HTTP edge (holds canonical depth-1 tip, warm
-/// full clone, blobless partial clone, and an active secondary ref/in-flight slot without
-/// duplicating multi-hundred-MiB buffers per shard).
-pub(crate) const PACK_CACHE_SLOTS: usize = 4;
+/// Shape: minimum pack slots per HTTP edge — one slot per canonical Git clone shape plus one
+/// replacement slot so an active pinned reader never blocks capturing a new shape.
+const MIN_PACK_SLOTS: usize = CANONICAL_CLONE_SHAPES + 1;
 
-/// Shape: client regions reserved per ref-snapshot slot (4 × 256 KiB = 1 MiB, holding ~12,000
-/// resolved refs with peeled tag OIDs).
-const REF_SLOT_REGIONS: usize = 4;
-
-/// Shape: bounded pre-rendered `ls-refs` wire responses retained per cached repository on a shard's
-/// L1 cache (covers common distinct query shapes — full refs, `refs/heads/`, `HEAD` — with FIFO/LRU
-/// clearing past the cap).
-const L1_RENDERED_QUERIES_CAP: usize = 8;
+/// Shape: upper slot divisor for one shard's shared pack pool — a primary repository's full
+/// replacement set (`MIN_PACK_SLOTS`) plus a second concurrent repository's canonical clone shapes
+/// (`CANONICAL_CLONE_SHAPES`), preventing high shard counts from fragmenting slots below large
+/// repository packs while scaling past a single repository's working set on multi-shard hosts.
+const MAX_PACK_SLOTS_PER_RESERVE: usize = MIN_PACK_SLOTS + CANONICAL_CLONE_SHAPES;
 
 /// Format: domain separator hashing repository names into 64-bit directory tags.
 const REPO_NAME_DOMAIN: &[u8] = b"slates.git-cache.repo-name.v1";
@@ -341,22 +339,75 @@ pub(crate) struct EdgeCache {
   sparse: RefCell<SparseObject>,
 }
 
+/// Derives `((ref_slots, ref_slot_bytes), (pack_slots, pack_slot_bytes))` for an HTTP edge from
+/// `shards` and `config` (R3, D-11):
+/// - `ref_slot_bytes = clamp(min(large_class_bytes, copy_slice_bytes), region_bytes, ..)` so every
+///   ref snapshot fits in one shard arena region and one cooperative memcpy slice while always
+///   covering at least one client edge region.
+/// - `ref_slots = clamp(max(shards, region.slots), 1, min(page / CACHE_LINE_BYTES, clients_per_shard, metadata_class_bytes / ref_slot_bytes))`
+///   so ref headers stay inside one base host OS page and one shard's metadata class.
+/// - `pack_slots = clamp(max(shards, MIN_PACK_SLOTS), 1, min(reserve_per_shard / pack_slot_floor, page / CACHE_LINE_BYTES, clients_per_shard))`
+///   where `pack_slot_floor = max(reserve_per_shard / MAX_PACK_SLOTS_PER_RESERVE, ref_slot_bytes)`,
+///   and `pack_slot_bytes = max(reserve_per_shard / pack_slots, region_bytes)` so multi-shard hosts
+///   scale concurrent warm packs without fragmenting slots below large repository pack sizes or
+///   exceeding one shard's reserve across the shared edge pool.
+fn derive_edge_sizing(shards: usize, config: &DaemonConfig) -> ((usize, usize), (usize, usize)) {
+  let region_bytes = config.region.total_bytes();
+  let copy_slice = usize::try_from(config.copy_slice_bytes()).unwrap_or(region_bytes);
+  let arena_region = usize::try_from(config.large_class_bytes).unwrap_or(region_bytes);
+  let ref_slot_bytes = arena_region.min(copy_slice).max(region_bytes);
+
+  let metadata_bytes = usize::try_from(config.store.metadata_class_bytes).unwrap_or(ref_slot_bytes);
+  let by_metadata = metadata_bytes
+    .checked_div(ref_slot_bytes)
+    .unwrap_or(1)
+    .max(1);
+  let header_page_slots = config
+    .page
+    .checked_div(CACHE_LINE_BYTES)
+    .unwrap_or(1)
+    .max(1);
+  let ring_slots = usize::try_from(config.region.slots).unwrap_or(1).max(1);
+  let client_cap = config.clients_per_shard.max(1);
+  let ref_slots = shards
+    .max(ring_slots)
+    .min(header_page_slots)
+    .min(client_cap)
+    .min(by_metadata)
+    .max(1);
+
+  let reserve_bytes = usize::try_from(config.reserve_per_shard).unwrap_or(usize::MAX);
+  let pack_slot_floor = reserve_bytes
+    .checked_div(MAX_PACK_SLOTS_PER_RESERVE)
+    .unwrap_or(ref_slot_bytes)
+    .max(ref_slot_bytes);
+  let by_pack_floor = reserve_bytes
+    .checked_div(pack_slot_floor)
+    .unwrap_or(1)
+    .max(1);
+  let pack_slots = shards
+    .max(MIN_PACK_SLOTS)
+    .min(by_pack_floor)
+    .min(header_page_slots)
+    .min(client_cap)
+    .max(1);
+  let pack_slot_bytes = reserve_bytes
+    .checked_div(pack_slots)
+    .unwrap_or(region_bytes)
+    .max(region_bytes);
+  ((ref_slots, ref_slot_bytes), (pack_slots, pack_slot_bytes))
+}
+
 impl EdgeCache {
   /// Creates one shared [`SparseObject`] for an HTTP edge serving `shards` shards and opens one
   /// independent [`EdgeCache`] handle per shard, deriving capacities from `config`. Immediately
   /// unlinks any OS shm name on macOS after all shard handles are opened.
   pub(crate) fn create_for_edge(shards: usize, config: &DaemonConfig) -> Option<Vec<Self>> {
-    let region_bytes = config.region.total_bytes();
-    let ref_slot_bytes = region_bytes.saturating_mul(REF_SLOT_REGIONS);
-    let reserve_bytes = usize::try_from(config.reserve_per_shard).unwrap_or(usize::MAX);
-    let pack_slot_bytes = reserve_bytes
-      .checked_div(PACK_CACHE_SLOTS)
-      .unwrap_or(region_bytes)
-      .max(region_bytes);
+    let (ref_spec, pack_spec) = derive_edge_sizing(shards, config);
     Self::create_sized(
       shards,
-      (REF_CACHE_SLOTS, ref_slot_bytes),
-      (PACK_CACHE_SLOTS, pack_slot_bytes),
+      ref_spec,
+      pack_spec,
       config.page,
       config.clients_per_shard.max(1),
     )
@@ -1149,12 +1200,15 @@ impl Drop for PackWriteGuard {
 }
 
 /// One shard-local L1 cached [`RefSnapshot`] with pre-rendered unrestricted `ls-refs` wire answers.
+/// The rendered query map is bounded in total bytes by the edge's derived `ref_slot_bytes`, clearing
+/// the whole map when adding a new rendered query would exceed that byte ceiling.
 struct L1RefEntry {
   edge_id: u64,
   owner_partition: usize,
   owner_part_gen: u64,
   snapshot: RefSnapshot,
   rendered_ls_refs: BTreeMap<LsRefsQuery, Vec<u8>>,
+  rendered_ls_refs_bytes: usize,
   last_use: u64,
 }
 
@@ -1192,9 +1246,23 @@ struct L1CredTable {
   entries: BTreeMap<[u8; 32], L1CredEntry>,
 }
 
+/// Shard-local copyable metadata paired with the active [`Kept<EdgeCache>`] handle so hot borrow
+/// hooks (`sync_this_shard_generation_in`) and L1 eviction checks avoid borrowing `EdgeCache`.
+#[derive(Clone, Copy)]
+struct KeptEdge {
+  kept: Kept<EdgeCache>,
+  edge_id: u64,
+  partition_index: usize,
+  ref_slots: usize,
+  ref_slot_bytes: usize,
+}
+
 thread_local! {
-  /// This shard's kept handle to the active HTTP edge's shared [`EdgeCache`].
-  static CACHE_HERE: Cell<Option<Kept<EdgeCache>>> = const { Cell::new(None) };
+  /// This shard's kept handle and derived sizing for the active HTTP edge's shared [`EdgeCache`].
+  static CACHE_HERE: Cell<Option<KeptEdge>> = const { Cell::new(None) };
+  /// Active generation-sync backstop poller task on this shard (unregistered and cancelled on edge
+  /// restart so repeated starts in one process never accumulate duplicate pollers).
+  static POLLER_TASK: Cell<Option<slates_rt::TaskId>> = const { Cell::new(None) };
   /// This shard's L1 deserialized ref-snapshot cache (zero shared atomic RMWs on hits).
   static L1_REFS: RefCell<L1RefTable> = RefCell::new(L1RefTable::default());
   /// This shard's L1 positive credential cache (validated against partition generations + expiry).
@@ -1206,12 +1274,33 @@ thread_local! {
   static PACK_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Keeps `cache` on this shard for its life and resets any prior shard-local L1 tables.
+/// Cancels and unregisters any active generation-sync poller previously registered on this shard.
+fn clear_generation_poller() {
+  if let Some(prev) = POLLER_TASK.with(|cell| cell.replace(None))
+    && slates_rt::futures::cancel(prev).is_ok()
+  {
+    let _ = slates_rt::registry::with_current(|ctx| ctx.unregister_poller(prev));
+  }
+}
+
+/// Keeps `cache` on this shard for its life and resets any prior shard-local L1 tables and poller.
 pub(crate) fn keep_cache_here(cache: EdgeCache) -> Result<Kept<EdgeCache>, RtError> {
+  clear_generation_poller();
   let edge_id = cache.edge_id;
+  let partition_index = cache.shard_index;
+  let ref_slots = cache.layout.ref_slots.max(1);
+  let ref_slot_bytes = cache.layout.ref_slot_bytes;
   let kept = slates_rt::registry::with_current(|context| context.keep(cache))
     .ok_or(RtError::NotOnShardThread)??;
-  CACHE_HERE.with(|cell| cell.set(Some(kept)));
+  CACHE_HERE.with(|cell| {
+    cell.set(Some(KeptEdge {
+      kept,
+      edge_id,
+      partition_index,
+      ref_slots,
+      ref_slot_bytes,
+    }))
+  });
   L1_REFS.with(|table| {
     if let Ok(mut guard) = table.try_borrow_mut() {
       guard.entries.clear();
@@ -1229,10 +1318,11 @@ pub(crate) fn keep_cache_here(cache: EdgeCache) -> Result<Kept<EdgeCache>, RtErr
   Ok(kept)
 }
 
-/// Registers a zero-timer runtime poller on this shard that observes `(db.next_seq,
-/// yielded_repositories.len)` on every active shard step and bumps this partition's shared
-/// generation word immediately whenever any DB mutation or takeover yield lands.
+/// Registers a zero-timer backstop runtime poller on this shard that observes `(db.next_seq,
+/// yielded_repositories.len)` on every active shard step. Replaces any previous poller cleanly on
+/// edge restart so duplicate pollers never accumulate.
 pub(crate) fn spawn_generation_poller(partition_index: usize) {
+  clear_generation_poller();
   let spawned = slates_rt::futures::spawn(async move {
     if let Some(task) = slates_rt::futures::current_task() {
       let _ = slates_rt::registry::with_current(|ctx| {
@@ -1248,54 +1338,72 @@ pub(crate) fn spawn_generation_poller(partition_index: usize) {
     slates_rt::futures::idle().await;
   });
   if let Ok(task) = spawned {
+    POLLER_TASK.with(|cell| cell.set(Some(task)));
     let _ = slates_rt::futures::detach(task);
   }
 }
 
-/// Checks whether this shard's DB sequence or yielded-repository count advanced since the last
-/// check; bumps `partition_gen[partition_index]` (`Release`) only when mutated.
+/// Synchronously checks whether `state`'s DB sequence or yielded-repository count advanced since
+/// the last observation on this shard and bumps this partition's shared generation word (`Release`)
+/// immediately before any reply leaves. Safe to call while `ShardState` is already borrowed.
+#[inline]
+pub(crate) fn sync_this_shard_generation_in(state: &crate::state::ShardState) {
+  let Some(edge) = CACHE_HERE.with(Cell::get) else {
+    return;
+  };
+  let seq = state.db.next_seq();
+  let yielded = u64::try_from(state.yielded_repositories.len()).unwrap_or(u64::MAX);
+  let prev = SHARD_OBSERVED.with(Cell::get);
+  if prev == (edge.edge_id, seq, yielded) {
+    return;
+  }
+  SHARD_OBSERVED.with(|cell| cell.set((edge.edge_id, seq, yielded)));
+  if prev.0 == edge.edge_id {
+    let _ = edge
+      .kept
+      .with(|cache| cache.bump_partition_gen(edge.partition_index));
+  }
+}
+
+/// Backstop poller entry point checking whether this shard's DB sequence or yielded-repository
+/// count advanced since the last observation; bumps `partition_gen[partition_index]` (`Release`)
+/// only when mutated.
 pub(crate) fn sync_this_shard_generation(partition_index: usize) {
-  let Some(kept) = cache_here() else {
+  let Some(edge) = CACHE_HERE.with(Cell::get) else {
     return;
   };
   let Some((seq, yielded)) = current_shard_fingerprint() else {
     return;
   };
-  let Some(edge_id) = kept.with(|cache| cache.edge_id) else {
+  let prev = SHARD_OBSERVED.with(Cell::get);
+  if prev == (edge.edge_id, seq, yielded) {
     return;
-  };
-  let changed = SHARD_OBSERVED.with(|cell| {
-    let prev = cell.get();
-    if prev == (edge_id, seq, yielded) {
-      return false;
-    }
-    cell.set((edge_id, seq, yielded));
-    prev.0 == edge_id
-  });
-  if changed {
-    let _ = kept.with(|cache| cache.bump_partition_gen(partition_index));
+  }
+  SHARD_OBSERVED.with(|cell| cell.set((edge.edge_id, seq, yielded)));
+  if prev.0 == edge.edge_id {
+    let _ = edge
+      .kept
+      .with(|cache| cache.bump_partition_gen(partition_index));
   }
 }
 
-/// Synchronously invalidates the current owner shard's partition generation (called on HTTP and
-/// SSH `git-receive-pack` commits before flushing the push reply so readers see zero stale window).
+/// Synchronously invalidates the current owner shard's partition generation (called on HTTP
+/// `git-receive-pack` completion before flushing the push reply so readers see zero stale window).
 pub(crate) fn invalidate_this_partition() {
-  let Some(kept) = cache_here() else {
-    return;
-  };
-  let Some((edge_id, partition_index)) = kept.with(|cache| (cache.edge_id, cache.shard_index))
-  else {
+  let Some(edge) = CACHE_HERE.with(Cell::get) else {
     return;
   };
   if let Some((seq, yielded)) = current_shard_fingerprint() {
-    SHARD_OBSERVED.with(|cell| cell.set((edge_id, seq, yielded)));
+    SHARD_OBSERVED.with(|cell| cell.set((edge.edge_id, seq, yielded)));
   }
-  let _ = kept.with(|cache| cache.bump_partition_gen(partition_index));
+  let _ = edge
+    .kept
+    .with(|cache| cache.bump_partition_gen(edge.partition_index));
 }
 
 /// Returns this shard's kept [`EdgeCache`] handle, if an HTTP edge initialized one here.
 pub(crate) fn cache_here() -> Option<Kept<EdgeCache>> {
-  CACHE_HERE.with(Cell::get)
+  CACHE_HERE.with(Cell::get).map(|edge| edge.kept)
 }
 
 /// Returns the current generation of `partition` on the active edge, or `0` when no edge cache is
@@ -1371,67 +1479,72 @@ pub(crate) fn publish_ref_snapshot(
   owner_part_gen: u64,
   snapshot: RefSnapshot,
 ) {
-  let Some(kept) = cache_here() else {
+  let Some(edge) = CACHE_HERE.with(Cell::get) else {
     return;
   };
-  let Some(edge_id) = kept.with(|cache| {
-    let _ = cache.publish_ref_snapshot(owner_partition, owner_part_gen, &snapshot);
-    cache.edge_id
-  }) else {
+  if edge
+    .kept
+    .with(|cache| cache.publish_ref_snapshot(owner_partition, owner_part_gen, &snapshot))
+    .is_none()
+  {
     return;
-  };
-  insert_l1_ref(edge_id, owner_partition, owner_part_gen, snapshot);
+  }
+  insert_l1_ref(
+    edge.edge_id,
+    edge.ref_slots,
+    owner_partition,
+    owner_part_gen,
+    snapshot,
+  );
 }
 
 /// Whether a generation-validated [`RefSnapshot`] for `repo_name` is available for read-anywhere
 /// serving on this shard.
 pub(crate) fn has_fresh_ref_snapshot(repo_name: &str) -> bool {
-  let Some(kept) = cache_here() else {
+  let Some(edge) = CACHE_HERE.with(Cell::get) else {
     return false;
   };
-  let Some(edge_id) = kept.with(|cache| cache.edge_id) else {
-    return false;
-  };
-  if l1_ref_is_fresh(kept, edge_id, repo_name) {
+  if l1_ref_is_fresh(edge.kept, edge.edge_id, repo_name) {
     return true;
   }
-  kept
+  edge
+    .kept
     .with(|cache| cache.has_ref_snapshot_in_shared(repo_name))
     .unwrap_or(false)
 }
 
 /// Returns the cached [`RepositoryRecord`] for `repo_name` if a fresh snapshot exists.
 pub(crate) fn cached_record(repo_name: &str) -> Option<RepositoryRecord> {
-  with_fresh_ref_snapshot(repo_name, |_, _, entry| entry.snapshot.record.clone())
+  with_fresh_ref_snapshot(repo_name, |_, _, _, entry| entry.snapshot.record.clone())
 }
 
 /// Runs `f` with a fresh L1 [`RefSnapshot`] entry for `repo_name`, loading it from the shared
 /// [`EdgeCache`] into L1 on an L1 miss.
 fn with_fresh_ref_snapshot<R>(
   repo_name: &str,
-  f: impl FnOnce(usize, u64, &mut L1RefEntry) -> R,
+  f: impl FnOnce(usize, u64, usize, &mut L1RefEntry) -> R,
 ) -> Option<R> {
-  let kept = cache_here()?;
-  let edge_id = kept.with(|cache| cache.edge_id)?;
-  if !l1_ref_is_fresh(kept, edge_id, repo_name) {
-    let (owner_p, owner_gen, snapshot) = kept
+  let edge = CACHE_HERE.with(Cell::get)?;
+  if !l1_ref_is_fresh(edge.kept, edge.edge_id, repo_name) {
+    let (owner_p, owner_gen, snapshot) = edge
+      .kept
       .with(|cache| cache.load_ref_snapshot(repo_name))
       .flatten()?;
-    insert_l1_ref(edge_id, owner_p, owner_gen, snapshot);
+    insert_l1_ref(edge.edge_id, edge.ref_slots, owner_p, owner_gen, snapshot);
   }
   L1_REFS.with(|table| {
     let mut guard = table.try_borrow_mut().ok()?;
     guard.clock = guard.clock.saturating_add(1);
     let now = guard.clock;
     let entry = guard.entries.get_mut(repo_name)?;
-    if entry.edge_id != edge_id
-      || kept.with(|c| c.partition_gen(entry.owner_partition)) != Some(entry.owner_part_gen)
+    if entry.edge_id != edge.edge_id
+      || edge.kept.with(|c| c.partition_gen(entry.owner_partition)) != Some(entry.owner_part_gen)
     {
       return None;
     }
     entry.last_use = now;
     let (owner_p, owner_gen) = (entry.owner_partition, entry.owner_part_gen);
-    Some(f(owner_p, owner_gen, entry))
+    Some(f(owner_p, owner_gen, edge.ref_slot_bytes, entry))
   })
 }
 
@@ -1441,7 +1554,7 @@ pub(crate) fn with_ref_snapshot<R>(
   repo_name: &str,
   f: impl FnOnce(usize, u64, &RefSnapshot) -> R,
 ) -> Option<R> {
-  with_fresh_ref_snapshot(repo_name, |owner_p, owner_gen, entry| {
+  with_fresh_ref_snapshot(repo_name, |owner_p, owner_gen, _, entry| {
     f(owner_p, owner_gen, &entry.snapshot)
   })
 }
@@ -1461,55 +1574,64 @@ pub(crate) enum PostLookup {
   Plain,
 }
 
-/// Evaluates `ls-refs` and fresh-fetch [`PackCacheKey`] lookup directly against `entry` without
-/// cloning [`RefSnapshot`].
+/// Evaluates `ls-refs` and fresh-fetch [`PackCacheKey`] lookup directly against `entry` in a
+/// single wire decode without cloning [`RefSnapshot`]. `PackCacheKey` rejects uncacheable fetches
+/// before computing [`visible_refs_digest`] so incremental fetches avoid O(refs) scans and hashing.
 fn evaluate_l1_post(
   entry: &mut L1RefEntry,
   principal: &Principal,
   (repository, version, request, room): (RepositoryId, Version, &[u8], u64),
+  rendered_budget_bytes: usize,
 ) -> PostLookup {
-  if version == Version::V2
-    && let Some(query) = parse_v2_ls_refs(request, entry.snapshot.format, room)
-    && let Some(data) = render_or_reuse_ls_refs(entry, principal, &query, room)
-  {
-    return PostLookup::LsRefs(data);
-  }
-  let Some(vis) = visible_refs_digest(&entry.snapshot, principal) else {
-    return PostLookup::Plain;
-  };
-  let Some(key) = PackCacheKey::parse(
+  match parse_cacheable_post(
     repository,
     version,
     entry.snapshot.format,
-    vis,
     request,
     room,
-  ) else {
-    return PostLookup::Plain;
-  };
-  PostLookup::PackKey {
-    owner_p: entry.owner_partition,
-    owner_gen: entry.owner_part_gen,
-    key,
+    || visible_refs_digest(&entry.snapshot, principal),
+  ) {
+    ParsedPost::LsRefs(query) => {
+      render_or_reuse_ls_refs(entry, principal, &query, room, rendered_budget_bytes)
+        .map_or(PostLookup::Plain, PostLookup::LsRefs)
+    }
+    ParsedPost::PackKey(key) => PostLookup::PackKey {
+      owner_p: entry.owner_partition,
+      owner_gen: entry.owner_part_gen,
+      key,
+    },
+    ParsedPost::Plain => PostLookup::Plain,
   }
 }
 
-/// Renders or reuses a shard-local pre-rendered `ls-refs` wire response directly from `entry`.
+/// Renders or reuses a shard-local pre-rendered `ls-refs` wire response directly from `entry`,
+/// clearing `entry.rendered_ls_refs` whole whenever caching a new unrestricted answer would exceed
+/// `rendered_budget_bytes` (derived from `CacheLayout::ref_slot_bytes`).
 fn render_or_reuse_ls_refs(
   entry: &mut L1RefEntry,
   principal: &Principal,
   query: &LsRefsQuery,
   room: u64,
+  rendered_budget_bytes: usize,
 ) -> Option<Vec<u8>> {
-  let unrestricted = visible_refs_digest(&entry.snapshot, principal) == Some(ALL_REFS_VISIBLE);
+  let unrestricted = all_refs_visible(&entry.snapshot, principal) == Some(true);
   if unrestricted && let Some(cached) = entry.rendered_ls_refs.get(query) {
     return Some(cached.clone());
   }
   let rendered = render_v2_ls_refs(&entry.snapshot, principal, query, room)?;
-  if unrestricted {
-    if entry.rendered_ls_refs.len() >= L1_RENDERED_QUERIES_CAP {
+  if unrestricted && rendered.len() <= rendered_budget_bytes {
+    let existing = entry.rendered_ls_refs.get(query).map_or(0, Vec::len);
+    let projected = entry
+      .rendered_ls_refs_bytes
+      .saturating_sub(existing)
+      .saturating_add(rendered.len());
+    if projected > rendered_budget_bytes {
       entry.rendered_ls_refs.clear();
+      entry.rendered_ls_refs_bytes = 0;
+    } else {
+      entry.rendered_ls_refs_bytes = entry.rendered_ls_refs_bytes.saturating_sub(existing);
     }
+    entry.rendered_ls_refs_bytes = entry.rendered_ls_refs_bytes.saturating_add(rendered.len());
     entry
       .rendered_ls_refs
       .insert(query.clone(), rendered.clone());
@@ -1524,8 +1646,8 @@ pub(crate) fn lookup_cached_post(
   principal: &Principal,
   req: (RepositoryId, Version, &[u8], u64),
 ) -> Option<PostLookup> {
-  with_fresh_ref_snapshot(repo_name, |_, _, entry| {
-    evaluate_l1_post(entry, principal, req)
+  with_fresh_ref_snapshot(repo_name, |_, _, rendered_budget_bytes, entry| {
+    evaluate_l1_post(entry, principal, req, rendered_budget_bytes)
   })
 }
 
@@ -1641,13 +1763,20 @@ fn l1_ref_is_fresh(kept: Kept<EdgeCache>, edge_id: u64, repo_name: &str) -> bool
   })
 }
 
-/// Inserts `snapshot` into this shard's bounded L1 ref table, evicting the oldest entry at capacity.
-fn insert_l1_ref(edge_id: u64, owner_partition: usize, owner_part_gen: u64, snapshot: RefSnapshot) {
+/// Inserts `snapshot` into this shard's bounded L1 ref table, evicting the oldest entry at
+/// `ref_slots` (derived from [`CacheLayout::ref_slots`]).
+fn insert_l1_ref(
+  edge_id: u64,
+  ref_slots: usize,
+  owner_partition: usize,
+  owner_part_gen: u64,
+  snapshot: RefSnapshot,
+) {
   L1_REFS.with(|table| {
     let Ok(mut guard) = table.try_borrow_mut() else {
       return;
     };
-    if guard.entries.len() >= REF_CACHE_SLOTS
+    if guard.entries.len() >= ref_slots.max(1)
       && !guard.entries.contains_key(&snapshot.record.name)
       && let Some(oldest) = guard
         .entries
@@ -1668,6 +1797,7 @@ fn insert_l1_ref(edge_id: u64, owner_partition: usize, owner_part_gen: u64, snap
         owner_part_gen,
         snapshot,
         rendered_ls_refs: BTreeMap::new(),
+        rendered_ls_refs_bytes: 0,
         last_use: tick,
       },
     );

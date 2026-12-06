@@ -1451,6 +1451,20 @@ impl Drop for SeatWaitGuard {
   }
 }
 
+/// Counter: a loopback HTTP stream whose kernel send/receive buffer reservation was refused.
+/// Format: a counter name.
+const BUFFER_RESERVE_REFUSED: &str = "vcs_http.buffer_reserve_refused";
+
+/// Claims a free seat on `state` immediately without waiting or reaping; returns `Ok(None)` when
+/// every seat on this shard is currently occupied so a multi-shard balanced accept loop can spill
+/// the connection to a sibling shard without stalling acceptance across all shards.
+fn try_seat_now(state: Kept<EdgeState>) -> Result<Option<Seat>, EdgeRefused> {
+  let claimed = state
+    .with(EdgeState::claim_free)
+    .ok_or(EdgeRefused::StateGone)?;
+  Ok(claimed.map(|slot| Seat::from_claimed(state, slot)))
+}
+
 /// Waits, holding an accepted connection, until a seat is claimed for it (the module doc): at once below the bound;
 /// with every seat taken, by reaping the most overdue connection, or once a seat comes back or a connection becomes
 /// overdue.
@@ -2227,14 +2241,23 @@ impl<S: Site> Parts<S> {
     }
   }
 
-  /// Sizes the socket's kernel send/receive buffers to one derived client region (`Bounds::room`)
-  /// once when a connection enters multi-turn reply streaming so large cached pack chunks write
-  /// without mid-chunk `EAGAIN` splits on hosts with smaller default loopback buffers.
+  /// Sizes a loopback socket's kernel send/receive buffers to one derived client region
+  /// (`Bounds::room`) once when a connection enters multi-turn reply streaming so large cached pack
+  /// chunks write without mid-chunk `EAGAIN` splits on hosts with smaller default loopback buffers.
+  /// Non-loopback connections are left untouched so macOS/Windows kernel WAN TCP buffer autosizing
+  /// stays active; failures are counted rather than discarded.
   fn reserve_stream_buffers(&self) {
+    let Ok(local) = self.socket.stream.local_addr() else {
+      return;
+    };
+    if !local.ip().is_loopback() {
+      return;
+    }
     if let Some(room) = self.state.with(|state| state.bounds.room)
       && let Ok(bytes) = usize::try_from(room)
+      && self.socket.stream.reserve_buffers(bytes).is_err()
     {
-      let _ = self.socket.stream.reserve_buffers(bytes);
+      crate::fleet::count_refusal(BUFFER_RESERVE_REFUSED);
     }
   }
 

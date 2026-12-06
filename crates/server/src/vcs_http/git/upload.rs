@@ -73,11 +73,6 @@ pub(crate) enum RequestChargeRefused {
   StateUnlent,
 }
 
-/// Derived: client regions streamed per warm cached pack turn (`2 × Bounds::room = 512 KiB`),
-/// halving HTTP chunk-framing and yield round-trips while bounding peak per-connection memory under
-/// concurrent fan-out.
-const CACHED_PACK_CHUNK_REGIONS: usize = 2;
-
 /// How long a fetch held past its room waits for its repository's shard to give it more (A-855): the daemon's
 /// observation budget, the longest it waits on any party before judging it, git's keepalive written meanwhile; past it
 /// the refusal is answered as it was before.
@@ -796,13 +791,21 @@ impl<L: StoreLender> Upload<L> {
     }
   }
 
-  /// Derived chunk ceiling for cached wire streaming: [`CACHED_PACK_CHUNK_REGIONS`] client edge
-  /// regions (`Bounds::room`), floored at one full Git pkt-line (`MAX_LEN`).
+  /// Derived chunk ceiling for cached wire streaming: one cooperative shard copy slice
+  /// (`DaemonConfig::copy_slice_bytes`, derived from measured `memcpy_bytes_per_second` × half
+  /// step quantum) bounded by one shard arena region (`DaemonConfig::large_class_bytes`, derived
+  /// from measured syscall/fault amortization) and floored at one client edge region
+  /// (`Bounds::room`, at least one full Git pkt-line `MAX_LEN`).
   fn cached_chunk_bytes(&self) -> usize {
-    usize::try_from(self.edge_room)
+    let floor = usize::try_from(self.edge_room)
       .unwrap_or(MAX_LEN)
-      .max(MAX_LEN)
-      .saturating_mul(CACHED_PACK_CHUNK_REGIONS)
+      .max(MAX_LEN);
+    crate::state::with_state(|state| {
+      let copy_slice = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(floor);
+      let arena_region = usize::try_from(state.config.large_class_bytes).unwrap_or(floor);
+      arena_region.min(copy_slice).max(floor)
+    })
+    .unwrap_or(floor)
   }
 
   /// Resolves `GET info/refs?service=git-upload-pack` from `EdgeCache`, remote owner, or live store.
