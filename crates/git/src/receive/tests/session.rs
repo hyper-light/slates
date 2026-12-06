@@ -185,14 +185,299 @@ fn assert_bytes_after_are_not_read(scenario: &Scenario, after: &[u8]) {
   assert_eq!(written, answer_to(&alone), "{}", scenario.name);
 }
 
+/// Keeps each unpacked object in pack order so a framing test can admit by offset (`input_into`)
+/// or through deferred settlement (`input_deferred`).
+struct FramingSite<'a> {
+  repository: &'a Repo,
+  entries: Vec<crate::unpack::Object>,
+}
+
+impl crate::receive::Repository for FramingSite<'_> {
+  fn object(&self, id: &crate::object_name::ObjectId) -> Option<(crate::object_name::Kind, &[u8])> {
+    self.repository.object(id)
+  }
+
+  fn holds(&self, id: &crate::object_name::ObjectId) -> bool {
+    self.repository.holds(id)
+  }
+}
+
+impl crate::unpack::Contents for FramingSite<'_> {
+  fn content(
+    &self,
+    _at: usize,
+    id: &crate::object_name::ObjectId,
+  ) -> Option<std::borrow::Cow<'_, [u8]>> {
+    self
+      .entries
+      .iter()
+      .find(|object| &object.id == id)
+      .map(|object| std::borrow::Cow::Borrowed(object.content.as_slice()))
+  }
+}
+
+impl crate::unpack::Keep for FramingSite<'_> {
+  fn keep(
+    &mut self,
+    _at: usize,
+    object: crate::unpack::ObjectRef<'_>,
+    hold: crate::Hold,
+    admission: &mut crate::Admission,
+  ) -> Result<(), crate::unpack::Refusal> {
+    self.entries.push(object.to_object());
+    admission.release(hold);
+    Ok(())
+  }
+
+  fn release(&mut self, hold: crate::Hold, admission: &mut crate::Admission) {
+    admission.release(hold);
+  }
+}
+
+/// Persisted pack extent, final pack entry row, and non-vacuity counters from one framed push.
+#[derive(Debug, PartialEq, Eq)]
+struct FramedObservation {
+  session_pack_len: u64,
+  stored_pack_len: u64,
+  final_entry_len: u64,
+  final_entry_crc: u32,
+  intake_hits: u64,
+  rereads: u64,
+  trailing_pack_bytes: usize,
+  admission_charged: u64,
+}
+
+/// Independent oracle for `scenario`: exact pack byte length, object count, commit id, and the
+/// final entry's id, stored byte length, and CRC32 hashed directly over its clean pack slice.
+fn framing_oracle(
+  scenario: &Scenario,
+) -> (
+  u64,
+  u64,
+  crate::object_name::ObjectId,
+  crate::object_name::ObjectId,
+  u64,
+  u32,
+) {
+  let mut req_reader = crate::receive::RequestReader::new(&ADVERTISED);
+  let pack_start = req_reader.read(scenario.request, &mut unbounded()).unwrap();
+  let pack = &scenario.request[pack_start..];
+  let unpacked = crate::unpack::read_whole(
+    pack,
+    crate::object_name::ObjectFormat::Sha1,
+    &crate::unpack::NoIndex,
+    &mut unbounded(),
+  )
+  .unwrap();
+  let count = crate::to_u64(unpacked.objects.len());
+  let commit = unpacked
+    .objects
+    .iter()
+    .find(|object| object.kind == crate::object_name::Kind::Commit)
+    .unwrap()
+    .id;
+  let last = unpacked.objects.last().unwrap();
+  let start = usize::try_from(last.offset).unwrap();
+  let end = start + usize::try_from(last.stored).unwrap();
+  let crc = crc32fast::hash(&pack[start..end]);
+  (
+    crate::to_u64(pack.len()),
+    count,
+    commit,
+    last.id,
+    last.stored,
+    crc,
+  )
+}
+
+/// Drives `chunks` through `Session::input_into` (offset-only) or `Session::input_deferred`
+/// (precomputed), persisting only the pack subrange returned by each call, and commits into a fresh
+/// `store::Repository`.
+fn observe_framed_push(
+  chunks: &[&[u8]],
+  deferred: bool,
+  repository: &Repo,
+  (commit, final_id): (crate::object_name::ObjectId, crate::object_name::ObjectId),
+) -> FramedObservation {
+  let mut session = Session::new(&ADVERTISED, &HIDDEN);
+  let mut admission = unbounded();
+  let mut site = FramingSite {
+    repository,
+    entries: Vec::new(),
+  };
+  let mut storage = slates_vcs::ContentStore::new(1 << 20, 4096).unwrap();
+  let mut push = crate::store::Push::new(crate::object_name::ObjectFormat::Sha1);
+  let trailing_pack_bytes = if deferred {
+    drive_framed_deferred(
+      chunks,
+      &mut session,
+      &mut site,
+      &mut admission,
+      (&mut storage, &mut push),
+    )
+  } else {
+    drive_framed_offset(
+      chunks,
+      &mut session,
+      &mut site,
+      &mut admission,
+      (&mut storage, &mut push),
+    )
+  };
+  let mut store_repo = crate::store::Repository::new(crate::object_name::ObjectFormat::Sha1);
+  store_repo.seal(&storage, &mut push).unwrap();
+  store_repo.stage(&mut storage, &mut push).unwrap();
+  let (_, stored_pack_len) = push.stored_pack().unwrap();
+  let moved = store_repo.admit(&storage, &push, 1, Some(commit)).unwrap();
+  store_repo
+    .commit(&mut storage, &mut push, &[moved])
+    .unwrap();
+  let row = store_repo
+    .object(&storage, &final_id)
+    .unwrap()
+    .pack
+    .unwrap();
+  FramedObservation {
+    session_pack_len: session.pack_len(),
+    stored_pack_len,
+    final_entry_len: row.len,
+    final_entry_crc: row.crc,
+    intake_hits: push.intake_crc_hits(),
+    rereads: push.entry_rereads(),
+    trailing_pack_bytes,
+    admission_charged: u64::MAX - admission.left(),
+  }
+}
+
+/// Feeds `chunks` through `Session::input_into` and offset-only `Push::admit_placed_named`.
+fn drive_framed_offset(
+  chunks: &[&[u8]],
+  session: &mut Session<'_, &super::HideRefs>,
+  site: &mut FramingSite<'_>,
+  admission: &mut crate::Admission,
+  (storage, push): (&mut slates_vcs::ContentStore, &mut crate::store::Push),
+) -> usize {
+  let mut pack_done = false;
+  let mut trailing_pack_bytes = 0usize;
+  for chunk in chunks {
+    let (done, range) = session.input_into(chunk, site, admission).unwrap();
+    if pack_done {
+      trailing_pack_bytes = trailing_pack_bytes.saturating_add(range.len());
+    }
+    push.extend_pack(storage, &chunk[range]).unwrap();
+    pack_done |= done;
+  }
+  assert!(pack_done);
+  for object in &site.entries {
+    let incoming = crate::store::Incoming {
+      kind: object.kind,
+      claimed: Some(object.id),
+      content: &object.content,
+      depth: 0,
+    };
+    push
+      .admit_placed_named::<core::convert::Infallible>(
+        storage,
+        (incoming, object.offset),
+        object.id,
+      )
+      .unwrap();
+  }
+  trailing_pack_bytes
+}
+
+/// Feeds `chunks` through `Session::input_deferred`, settles every verified object, and admits via
+/// `Push::admit_precomputed`.
+fn drive_framed_deferred(
+  chunks: &[&[u8]],
+  session: &mut Session<'_, &super::HideRefs>,
+  site: &mut FramingSite<'_>,
+  admission: &mut crate::Admission,
+  (storage, push): (&mut slates_vcs::ContentStore, &mut crate::store::Push),
+) -> usize {
+  let mut batch = crate::unpack::DeferredBatch::default();
+  let mut pack_done = false;
+  let mut trailing_pack_bytes = 0usize;
+  for chunk in chunks {
+    let (status, range) = session
+      .input_deferred(chunk, site, admission, &mut batch)
+      .unwrap();
+    if pack_done {
+      trailing_pack_bytes = trailing_pack_bytes.saturating_add(range.len());
+    }
+    push.extend_pack(storage, &chunk[range]).unwrap();
+    if status == crate::receive::DeferredInput::PackEnded(Ok(())) {
+      let verified = batch
+        .take()
+        .into_iter()
+        .map(|obj| {
+          crate::receive::verify_unpacked(
+            crate::object_name::ObjectFormat::Sha1,
+            admission.left(),
+            obj,
+          )
+        })
+        .collect();
+      let (settled, err) = session.settle_deferred(verified, site.repository, admission);
+      assert_eq!(err, None);
+      for item in settled {
+        push
+          .admit_precomputed::<core::convert::Infallible>(item.placed)
+          .unwrap();
+        admission.release(item.hold);
+      }
+      assert_eq!(session.finish_deferred(Ok(()), site, admission), Ok(true));
+      pack_done = true;
+    }
+  }
+  assert!(pack_done);
+  trailing_pack_bytes
+}
+
 /// A-620 (bytes after a push are not the push's). Do: feed a session each captured push with a
 /// flush, a pack's signature and other bytes after it in the same piece, then those bytes again,
-/// then answer it and end its input. Expect: checked by the first piece; the answer the push alone
-/// is answered with, nothing refused, and nothing more written.
+/// then answer it and end its input; also drive the `create` push through both `input_into`
+/// (offset-only) and `input_deferred` (precomputed) with a trailing `0000` flush delivered in a
+/// separate read, in the same read, and after a mid-pack split. Expect: checked by the first piece
+/// with the push's alone answer; and on every split and both admission paths, exact stored pack
+/// length, exact final entry length and CRC32 matching the independent hash of the clean pack
+/// slice, and zero pack bytes taken from post-pack reads.
 #[test]
 fn bytes_after_a_push_are_not_read() {
   for scenario in scenarios() {
     assert_bytes_after_are_not_read(&scenario, b"0000PACK and more");
+  }
+  let create = scenario("create");
+  let repository = Repo::from_pack(create.before_pack);
+  let (pack_len, count, commit, final_id, final_len, final_crc) = framing_oracle(&create);
+  let together = [create.request, b"0000"].concat();
+  let mid = create.request.len() / 2;
+  let split_tail = [&create.request[mid..], b"0000"].concat();
+  let splits: [(&str, Vec<&[u8]>); 3] = [
+    ("separate", vec![create.request, b"0000"]),
+    ("same_read", vec![&together]),
+    (
+      "mid_split_with_flush",
+      vec![&create.request[..mid], &split_tail],
+    ),
+  ];
+  for deferred in [false, true] {
+    let clean = observe_framed_push(&[create.request], deferred, &repository, (commit, final_id));
+    let expected = FramedObservation {
+      session_pack_len: pack_len,
+      stored_pack_len: pack_len,
+      final_entry_len: final_len,
+      final_entry_crc: final_crc,
+      intake_hits: if deferred { count } else { 0 },
+      rereads: if deferred { 0 } else { count },
+      trailing_pack_bytes: 0,
+      admission_charged: clean.admission_charged,
+    };
+    assert_eq!(clean, expected, "deferred={deferred} split=clean");
+    for (label, chunks) in &splits {
+      let observed = observe_framed_push(chunks, deferred, &repository, (commit, final_id));
+      assert_eq!(observed, expected, "deferred={deferred} split={label}");
+    }
   }
 }
 
@@ -557,11 +842,11 @@ fn fed_deferred(bytes: &[u8], piece: usize, batch_limit: usize, repository: &Rep
   let mut checked = Ok(false);
   for chunk in bytes.chunks(piece) {
     match session.input_deferred(chunk, &mut site, &mut admission, &mut batch) {
-      Ok(crate::receive::DeferredInput::Ready) => {
+      Ok((crate::receive::DeferredInput::Ready, _)) => {
         checked = Ok(true);
         break;
       }
-      Ok(crate::receive::DeferredInput::More) if batch.len() >= batch_limit => {
+      Ok((crate::receive::DeferredInput::More, _)) if batch.len() >= batch_limit => {
         flush_deferred_batch(
           &mut session,
           &mut site,
@@ -570,8 +855,8 @@ fn fed_deferred(bytes: &[u8], piece: usize, batch_limit: usize, repository: &Rep
           &mut deferred_error,
         );
       }
-      Ok(crate::receive::DeferredInput::More) => {}
-      Ok(crate::receive::DeferredInput::PackEnded(read)) => {
+      Ok((crate::receive::DeferredInput::More, _)) => {}
+      Ok((crate::receive::DeferredInput::PackEnded(read), _)) => {
         flush_deferred_batch(
           &mut session,
           &mut site,
@@ -654,11 +939,11 @@ fn fed_pipelined_overlap(request: &[u8], repository: &Repo) -> Answered {
   let mut checked = Ok(false);
   for chunk in request.chunks(19) {
     match session.input_deferred(chunk, &mut site, &mut admission, &mut pending) {
-      Ok(crate::receive::DeferredInput::Ready) => {
+      Ok((crate::receive::DeferredInput::Ready, _)) => {
         checked = Ok(true);
         break;
       }
-      Ok(crate::receive::DeferredInput::More) if !pending.is_empty() => {
+      Ok((crate::receive::DeferredInput::More, _)) if !pending.is_empty() => {
         let prev = core::mem::replace(&mut in_flight, pending.take());
         settle_items(
           &mut session,
@@ -668,8 +953,8 @@ fn fed_pipelined_overlap(request: &[u8], repository: &Repo) -> Answered {
           &mut deferred_error,
         );
       }
-      Ok(crate::receive::DeferredInput::More) => {}
-      Ok(crate::receive::DeferredInput::PackEnded(read)) => {
+      Ok((crate::receive::DeferredInput::More, _)) => {}
+      Ok((crate::receive::DeferredInput::PackEnded(read), _)) => {
         settle_items(
           &mut session,
           &mut site,

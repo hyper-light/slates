@@ -192,6 +192,33 @@ fn settled_object<R: Repository + ?Sized>(
   })
 }
 
+/// Outcome of advancing a [`Session`] past its request header on one input buffer.
+enum RequestStep {
+  /// More request bytes are needed, or the session is already past pack intake.
+  Waiting,
+  /// Delete-only request checked immediately; no pack follows.
+  Ready,
+  /// Session is in [`State::Pack`] and pack bytes begin at this offset in the current buffer.
+  PackAt(usize),
+}
+
+/// Exact number of pack bytes consumed from the slice handed to [`unpack::Reader::read_into`] or
+/// [`unpack::Reader::read_deferred`]: `used` on `Ok`, or the bytes `reader` advanced before
+/// stopping on `Err` (never past `limit` or the pack trailer).
+fn pack_consumed(
+  before: u64,
+  after: u64,
+  read: &Result<usize, unpack::Refusal>,
+  limit: usize,
+) -> usize {
+  match read {
+    Ok(used) => *used,
+    Err(_) => usize::try_from(after.saturating_sub(before))
+      .unwrap_or(limit)
+      .min(limit),
+  }
+}
+
 /// What a session reads or does next.
 enum State<'s> {
   /// The request, as its bytes arrive.
@@ -282,7 +309,9 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       repository,
       held: &mut held,
     };
-    let taken = self.input_into(bytes, &mut site, admission);
+    let taken = self
+      .input_into(bytes, &mut site, admission)
+      .map(|(done, _)| done);
     self.held = held;
     taken
   }
@@ -294,19 +323,61 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
 
   /// [`Session::input_into`] in deferred-naming mode: unpacks entries into `batch` without running
   /// synchronous SHA-1DC, `fsck`, or BLAKE3 on the owner shard so the caller can pipeline
-  /// [`verify_unpacked`] across all shards.
+  /// [`verify_unpacked`] across all shards. Returns the deferred intake outcome together with the
+  /// exact byte subrange of `bytes` consumed as pack data in this call (empty when no pack bytes
+  /// were consumed; never including trailing bytes after the pack trailer, A-620).
   pub fn input_deferred<S: Keep + Repository>(
     &mut self,
     bytes: &[u8],
     site: &mut S,
     admission: &mut Admission,
     batch: &mut unpack::DeferredBatch,
-  ) -> Result<DeferredInput, Refusal> {
+  ) -> Result<(DeferredInput, core::ops::Range<usize>), Refusal> {
     let taken = self.take_deferred(bytes, site, admission, batch);
     if taken.is_err() {
       self.state = State::Done;
     }
     taken
+  }
+
+  /// Advances `self` past [`State::Request`] if needed, reporting where pack bytes begin inside
+  /// `bytes` once [`State::Pack`] is active.
+  fn advance_to_pack<S: Keep + Repository>(
+    &mut self,
+    bytes: &[u8],
+    site: &mut S,
+    admission: &mut Admission,
+  ) -> Result<RequestStep, Refusal> {
+    if let State::Request(reader) = &mut self.state {
+      let took = reader.read(bytes, admission)?;
+      if !reader.is_whole() {
+        return Ok(RequestStep::Waiting);
+      }
+      let State::Request(reader) = core::mem::replace(&mut self.state, State::Done) else {
+        return Ok(RequestStep::Waiting);
+      };
+      let request = reader.request()?;
+      if !request.wants_pack() {
+        let checked = check(request, None, (&*site, &*site), &self.hidden, admission)?;
+        self.state = State::Checked(checked);
+        return Ok(RequestStep::Ready);
+      }
+      let reader = unpack::Reader::new(self.advertised.format, &NO_INDEX);
+      self.state = State::Pack { request, reader };
+      return Ok(RequestStep::PackAt(took));
+    }
+    match self.state {
+      State::Pack { .. } => Ok(RequestStep::PackAt(0)),
+      _ => Ok(RequestStep::Waiting),
+    }
+  }
+
+  /// Charges `consumed` pack bytes to `admission` and records them in `self.pack_len`.
+  fn charge_pack(&mut self, consumed: usize, admission: &mut Admission) -> Result<(), Refusal> {
+    let bytes = crate::to_u64(consumed);
+    admission.charge(bytes).map_err(Refusal::PastAdmission)?;
+    self.pack_len = self.pack_len.saturating_add(bytes);
+    Ok(())
   }
 
   /// [`Session::input_deferred`]'s inner body before a refusal ends the session.
@@ -316,51 +387,44 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     site: &mut S,
     admission: &mut Admission,
     batch: &mut unpack::DeferredBatch,
-  ) -> Result<DeferredInput, Refusal> {
-    let mut rest = bytes;
-    if let State::Request(reader) = &mut self.state {
-      let took = reader.read(rest, admission)?;
-      if !reader.is_whole() {
-        return Ok(DeferredInput::More);
-      }
-      rest = rest.get(took..).unwrap_or_default();
-      let State::Request(reader) = core::mem::replace(&mut self.state, State::Done) else {
-        return Ok(DeferredInput::More);
-      };
-      let request = reader.request()?;
-      if !request.wants_pack() {
-        let checked = check(request, None, (&*site, &*site), &self.hidden, admission)?;
-        self.state = State::Checked(checked);
-        return Ok(DeferredInput::Ready);
-      }
-      let reader = unpack::Reader::new(self.advertised.format, &NO_INDEX);
-      self.state = State::Pack { request, reader };
-    }
-    let State::Pack { reader, .. } = &mut self.state else {
-      return Ok(DeferredInput::More);
+  ) -> Result<(DeferredInput, core::ops::Range<usize>), Refusal> {
+    let pack_start = match self.advance_to_pack(bytes, site, admission)? {
+      RequestStep::Waiting => return Ok((DeferredInput::More, 0..0)),
+      RequestStep::Ready => return Ok((DeferredInput::Ready, 0..0)),
+      RequestStep::PackAt(start) => start,
     };
-    admission
-      .charge(crate::to_u64(rest.len()))
-      .map_err(Refusal::PastAdmission)?;
-    self.pack_len = self.pack_len.saturating_add(crate::to_u64(rest.len()));
+    let rest = bytes.get(pack_start..).unwrap_or_default();
+    let State::Pack { reader, .. } = &mut self.state else {
+      return Ok((DeferredInput::More, 0..0));
+    };
+    let before = reader.bytes_read();
     let mut fscking = Fscking {
       site: &mut *site,
       format: self.advertised.format,
       refused: &mut self.refused,
       special: &mut self.special,
     };
-    let read = reader
-      .read_deferred(rest, admission, &mut fscking, batch)
-      .map(|_| ());
-    if read.is_ok() && !reader.is_whole() {
-      return Ok(DeferredInput::More);
-    }
-    Ok(DeferredInput::PackEnded(read))
+    let read = reader.read_deferred(rest, admission, &mut fscking, batch);
+    let consumed = pack_consumed(before, reader.bytes_read(), &read, rest.len());
+    let whole = reader.is_whole();
+    self.charge_pack(consumed, admission)?;
+    let range = pack_start..pack_start.saturating_add(consumed);
+    let outcome = match read {
+      Ok(_) if !whole => DeferredInput::More,
+      Ok(_) => DeferredInput::PackEnded(Ok(())),
+      Err(refusal) => DeferredInput::PackEnded(Err(refusal)),
+    };
+    Ok((outcome, range))
   }
 
   /// Settles a batch of worker-verified [`VerifiedObject`] entries in exact pack order into the
-  /// active pack reader and session fsck state: returns `(settled, first_collision_error)` while
-  /// ensuring any holds past a collision error are released back to `admission`.
+  /// active pack reader and session fsck state: returns `(settled, first_refusal)`, where
+  /// `first_refusal` is the first unpack or settlement refusal encountered (such as worker-detected
+  /// [`unpack::Refusal::Collision`] or [`unpack::Refusal::Cycle`] when an entry cannot be settled
+  /// because its base was not resolved before it). On any refusal, that entry's hold and every
+  /// remaining hold in `verified` after it are released back to `admission` without settling
+  /// further entries; if the session is outside `State::Pack` / `State::Resolving`, all holds
+  /// in `verified` are released and `(Vec::new(), None)` is returned.
   pub fn settle_deferred<R: Repository + ?Sized>(
     &mut self,
     verified: Vec<VerifiedObject>,
@@ -412,12 +476,15 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
 
   /// [`Session::input`], the pack read into `site` (A-719 part 3): its keeper, which a server's
   /// quarantine is, and the repository its thin bases and a push of deletes' checks are read from.
+  /// Returns whether the push is now read whole together with the exact byte subrange of `bytes`
+  /// consumed as pack data in this call (empty when no pack bytes were consumed; never including
+  /// trailing bytes after the pack trailer, A-620).
   pub fn input_into<S: Keep + Repository>(
     &mut self,
     bytes: &[u8],
     site: &mut S,
     admission: &mut Admission,
-  ) -> Result<bool, Refusal> {
+  ) -> Result<(bool, core::ops::Range<usize>), Refusal> {
     let taken = self.take(bytes, site, admission);
     if taken.is_err() {
       self.state = State::Done;
@@ -431,44 +498,33 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     bytes: &[u8],
     site: &mut S,
     admission: &mut Admission,
-  ) -> Result<bool, Refusal> {
-    let mut rest = bytes;
-    if let State::Request(reader) = &mut self.state {
-      let took = reader.read(rest, admission)?;
-      if !reader.is_whole() {
-        return Ok(false);
-      }
-      rest = rest.get(took..).unwrap_or_default();
-      let State::Request(reader) = core::mem::replace(&mut self.state, State::Done) else {
-        return Ok(false);
-      };
-      let request = reader.request()?;
-      if !request.wants_pack() {
-        let checked = check(request, None, (&*site, &*site), &self.hidden, admission)?;
-        self.state = State::Checked(checked);
-        return Ok(true);
-      }
-      let reader = unpack::Reader::new(self.advertised.format, &NO_INDEX);
-      self.state = State::Pack { request, reader };
-    }
-    let State::Pack { reader, .. } = &mut self.state else {
-      return Ok(false);
+  ) -> Result<(bool, core::ops::Range<usize>), Refusal> {
+    let pack_start = match self.advance_to_pack(bytes, site, admission)? {
+      RequestStep::Waiting => return Ok((false, 0..0)),
+      RequestStep::Ready => return Ok((true, 0..0)),
+      RequestStep::PackAt(start) => start,
     };
-    admission
-      .charge(crate::to_u64(rest.len()))
-      .map_err(Refusal::PastAdmission)?;
-    self.pack_len = self.pack_len.saturating_add(crate::to_u64(rest.len()));
+    let rest = bytes.get(pack_start..).unwrap_or_default();
+    let State::Pack { reader, .. } = &mut self.state else {
+      return Ok((false, 0..0));
+    };
+    let before = reader.bytes_read();
     let mut fscking = Fscking {
       site: &mut *site,
       format: self.advertised.format,
       refused: &mut self.refused,
       special: &mut self.special,
     };
-    let read = reader.read_into(rest, admission, &mut fscking).map(|_| ());
-    if read.is_ok() && !reader.is_whole() {
-      return Ok(false);
+    let read = reader.read_into(rest, admission, &mut fscking);
+    let consumed = pack_consumed(before, reader.bytes_read(), &read, rest.len());
+    let whole = reader.is_whole();
+    self.charge_pack(consumed, admission)?;
+    let range = pack_start..pack_start.saturating_add(consumed);
+    if read.is_ok() && !whole {
+      return Ok((false, range));
     }
-    self.check_pack(read, site, admission)
+    let done = self.check_pack(read.map(|_| ()), site, admission)?;
+    Ok((done, range))
   }
 
   /// The client's bytes have ended: whether the push is now read whole, checked or with its pack's
@@ -598,9 +654,11 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     decide(checked, contents, judge, admission).map(Some)
   }
 
-  /// How many of the client's bytes so far were the pack's: the pack is the last of each call's bytes, so a caller that
-  /// keeps it takes the bytes past what it kept from the end of the call's (A-723: its record keeps them durably,
-  /// compressed and with their deltas, so a push's objects are never recorded inflated).
+  /// How many of the client's bytes so far were the pack's (never including trailing bytes past
+  /// the pack trailer, A-620). A caller that keeps the pack persists the exact byte subrange
+  /// returned by each [`Session::input_into`] or [`Session::input_deferred`] call (A-723: its
+  /// record keeps them durably, compressed and with their deltas, so a push's objects are never
+  /// recorded inflated).
   pub fn pack_len(&self) -> u64 {
     self.pack_len
   }
@@ -766,8 +824,8 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     Ok(unpack::DeferredResolve::Done)
   }
 
-  /// Transitions `State::Resolving` to `State::Checking` with a worker-detected collision refusal
-  /// encountered while settling a deferred resolution batch.
+  /// Transitions `State::Resolving` to `State::Checking` with a worker or settlement unpack
+  /// refusal encountered while settling a deferred resolution batch.
   pub fn finish_resolving_with_error<S: Keep + Repository>(
     &mut self,
     err: unpack::Refusal,

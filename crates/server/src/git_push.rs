@@ -1128,11 +1128,15 @@ impl<P> ReceivePack<P> {
         Ok::<_, PushFailed>((called, site.queue))
       })?
     };
-    self.admit_deferred_queue(state, bytes, queue);
+    let pack = deferred
+      .as_ref()
+      .ok()
+      .map(|(_, range)| bytes.get(range.clone()).unwrap_or_default());
+    self.admit_deferred_queue(state, pack, queue);
     let bytes_in = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     self.read_bytes = self.read_bytes.saturating_add(bytes_in);
     charge_step(state, self.repository, began, bytes_in);
-    let outcome = deferred
+    let (outcome, _) = deferred
       .map_err(PushFailed::Exchange)
       .map_err(|failed| self.bounded(failed))?;
     self
@@ -1150,19 +1154,22 @@ impl<P> ReceivePack<P> {
     })
   }
 
-  /// Keeps `bytes` in the quarantine pack and admits any synchronously resolved `queue` entries
-  /// for [`Self::input_deferred_on_shard`], releasing all holds on refusal.
+  /// Keeps `pack` (the exact pack subrange consumed by the session) in the quarantine pack and
+  /// admits any synchronously resolved `queue` entries for [`Self::input_deferred_on_shard`],
+  /// releasing all holds on refusal.
   fn admit_deferred_queue(
     &mut self,
     state: &mut ShardState,
-    bytes: &[u8],
+    pack: Option<&[u8]>,
     queue: slates_git::unpack::Queued,
   ) {
-    let (Some(quarantine), false) = (self.quarantine.as_mut(), self.unadmitted.is_some()) else {
+    let (Some(pack), Some(quarantine), false) =
+      (pack, self.quarantine.as_mut(), self.unadmitted.is_some())
+    else {
       self.queue_bytes = intake::released(queue, &mut self.admission);
       return;
     };
-    let admitted = match quarantine.keep_pack_to(state, self.session.pack_len(), bytes) {
+    let admitted = match quarantine.keep_pack_to(state, pack) {
       Ok(()) => {
         let (admitted, bytes) = intake::admit_queued(state, quarantine, queue, &mut self.admission);
         self.queue_bytes = bytes;
@@ -1233,7 +1240,9 @@ impl<P> ReceivePack<P> {
   ) -> Result<bool, PushFailed> {
     let began = slates_rt::futures::now_ns();
     let finished = self.intake(state, &[], |session, site, admission| {
-      session.finish_deferred(read, site, admission)
+      session
+        .finish_deferred(read, site, admission)
+        .map(|done| (done, 0..0))
     });
     charge_step(state, self.repository, began, 0);
     let finished = finished.map_err(|failed| self.bounded(failed))?;
@@ -1326,7 +1335,7 @@ impl<P> ReceivePack<P> {
   pub(crate) fn end(&mut self, state: &mut ShardState) -> Result<bool, PushFailed> {
     let began = slates_rt::futures::now_ns();
     let ended = self.intake(state, &[], |session, site, admission| {
-      session.end_into(site, admission)
+      session.end_into(site, admission).map(|done| (done, 0..0))
     });
     charge_step(state, self.repository, began, 0);
     let ended = ended.map_err(|failed| self.bounded(failed))?;
@@ -1348,7 +1357,7 @@ impl<P> ReceivePack<P> {
       &mut Session<'static, PolicyHidden>,
       &mut intake::Intake<'_>,
       &mut Admission,
-    ) -> Result<bool, receive::Refusal>,
+    ) -> Result<(bool, core::ops::Range<usize>), receive::Refusal>,
   ) -> Result<bool, PushFailed> {
     let Self {
       repository,
@@ -1377,9 +1386,13 @@ impl<P> ReceivePack<P> {
       let called = call(session, &mut site, admission);
       Ok::<_, PushFailed>((called, site.queue))
     })?;
-    match (quarantine.as_mut(), self.unadmitted.is_some()) {
-      (Some(quarantine), false) => {
-        let admitted = match quarantine.keep_pack_to(state, session.pack_len(), input) {
+    let pack = called
+      .as_ref()
+      .ok()
+      .map(|(_, range)| input.get(range.clone()).unwrap_or_default());
+    match (pack, quarantine.as_mut(), self.unadmitted.is_some()) {
+      (Some(pack), Some(quarantine), false) => {
+        let admitted = match quarantine.keep_pack_to(state, pack) {
           Ok(()) => {
             let (admitted, bytes) = intake::admit_queued(state, quarantine, queue, admission);
             *queue_bytes = bytes;
@@ -1396,7 +1409,7 @@ impl<P> ReceivePack<P> {
       }
       _ => *queue_bytes = intake::released(queue, admission),
     }
-    called.map_err(PushFailed::Exchange)
+    called.map(|(done, _)| done).map_err(PushFailed::Exchange)
   }
 
   /// One turn of the pack's checks (A-719), for the shard's step quantum and at least one object,
@@ -1415,7 +1428,9 @@ impl<P> ReceivePack<P> {
           clock: &mut clock,
           ns,
         };
-        session.resolve_turn_into(site, admission, quantum)
+        session
+          .resolve_turn_into(site, admission, quantum)
+          .map(|done| (done, 0..0))
       })?;
       return Ok(false);
     }

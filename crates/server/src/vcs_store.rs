@@ -2619,20 +2619,17 @@ impl GitPush {
     &self.push
   }
 
-  /// Puts the pack the client sent as far as `sent` bytes in the content store as it arrives, the push's objects' one
-  /// copy (`Push::extend_pack`; main's order of 2026-11-26, C3: content once on arrival): what it lacks of it is the end
-  /// of `input`, the bytes of the call that brought them, put within the room the shard lends the step. The most the
-  /// push itself held of its pack then counted ([`PUSH_PACK_BUFFER_MOST`]). Refused (the budget, the storage), the push
-  /// keeps what it put, for its caller to abandon.
+  /// Puts `piece`, the exact pack byte slice consumed in the current call, in the content store as
+  /// it arrives, the push's objects' one copy (`Push::extend_pack`; main's order of 2026-11-26, C3:
+  /// content once on arrival), within the room the shard lends the step (never trailing bytes
+  /// belonging to a following frame, A-620). The most the push itself held of its pack then counted
+  /// ([`PUSH_PACK_BUFFER_MOST`]). Refused (the budget, the storage), the push keeps what it put,
+  /// for its caller to abandon.
   pub(crate) fn keep_pack_to(
     &mut self,
     state: &mut ShardState,
-    sent: u64,
-    input: &[u8],
+    piece: &[u8],
   ) -> Result<(), GitRefused> {
-    let owed = usize::try_from(sent.saturating_sub(self.push.pack_len())).unwrap_or(usize::MAX);
-    let from = input.len().saturating_sub(owed);
-    let piece = input.get(from..).unwrap_or_default();
     let push = &mut self.push;
     let put = within_budget(
       state,
@@ -2752,8 +2749,7 @@ impl GitPush {
     )
     .map_err(|_| GitRefused::Allocation)?;
     let base = self.push.pack_len();
-    let sent = base.saturating_add(u64::try_from(pack.len()).unwrap_or(u64::MAX));
-    self.keep_pack_to(state, sent, &pack)?;
+    self.keep_pack_to(state, &pack)?;
     within_budget(state, 0, |stores| {
       let (content, store) = stores.git(self.repository).ok_or(GitRefused::NoStore)?;
       for (incoming, offset) in objects.iter().zip(offsets) {

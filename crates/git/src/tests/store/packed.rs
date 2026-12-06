@@ -655,22 +655,46 @@ fn landed_create() -> (Repository, ContentStore, Vec<unpack::Object>) {
   (repository, store, objects)
 }
 
-/// [`landed_create`] in a content store of `window`-byte windows, with the pack as pushed.
-fn landed_create_in(window: usize) -> (Repository, ContentStore, Vec<unpack::Object>, Vec<u8>) {
+/// [`landed_create`] in a content store of `window`-byte windows, with the pack as pushed,
+/// admitting via precomputed intake (`Push::admit_precomputed`) when `precomputed_intake` is true
+/// or offset-only (`Push::admit_placed`) when false.
+fn landed_create_mode(
+  window: usize,
+  precomputed_intake: bool,
+) -> (Repository, ContentStore, Vec<unpack::Object>, Vec<u8>) {
   let (_, request, before) = PUSHES[0];
   let (pack, held) = captured(request, before);
   let intaken = read_intaken(&pack, &held);
+  let admitted = crate::to_u64(intaken.len());
   let mut store = ContentStore::new(1 << 26, window).unwrap();
   let mut repository = Repository::new(ObjectFormat::Sha1);
+  let naming = GitNaming {
+    format: ObjectFormat::Sha1,
+  };
   let mut push = Push::new(ObjectFormat::Sha1);
   push.extend_pack(&mut store, &pack).unwrap();
   for object in &intaken {
-    push
-      .admit_precomputed::<Infallible>(precomputed(object))
-      .unwrap();
+    if precomputed_intake {
+      push
+        .admit_precomputed::<Infallible>(precomputed(object))
+        .unwrap();
+    } else {
+      push
+        .admit_placed::<_, Infallible>(&store, &naming, (incoming(&object.0), object.0.offset))
+        .unwrap();
+    }
   }
   repository.seal(&store, &mut push).unwrap();
   repository.stage(&mut store, &mut push).unwrap();
+  let expected_counts = if precomputed_intake {
+    (admitted, 0)
+  } else {
+    (0, admitted)
+  };
+  assert_eq!(
+    (push.intake_crc_hits(), push.entry_rereads()),
+    expected_counts
+  );
   let commit = intaken
     .iter()
     .find(|(object, _)| object.kind == Kind::Commit)
@@ -683,6 +707,11 @@ fn landed_create_in(window: usize) -> (Repository, ContentStore, Vec<unpack::Obj
   push.abandon(&mut store).unwrap();
   let objects = intaken.into_iter().map(|(object, _)| object).collect();
   (repository, store, objects, pack)
+}
+
+/// [`landed_create`] in a content store of `window`-byte windows, with the pack as pushed.
+fn landed_create_in(window: usize) -> (Repository, ContentStore, Vec<unpack::Object>, Vec<u8>) {
+  landed_create_mode(window, true)
 }
 
 /// The objects of `pack`, read whole as `index-pack` reads one, by name with their bytes.
@@ -717,27 +746,50 @@ fn a864_a_clone_sends_each_pushed_entry_on_by_its_kept_crc_rebuilding_none() {
   assert_eq!(objects_of(&pack), expected);
 }
 
-/// A-864's hostile red (main 01a20182's ruling of 2026-11-22 07:31: a reused entry whose raw bytes do not match its kept
-/// CRC32 is rebuilt, as git's `write_no_reuse_object` is). Do: land the `create` push with its first entry's kept CRC32
-/// one bit off its raw bytes (`push::MISKEEP_NEXT_CRC`), as a bit flipped in its stored bytes would leave it, then stream
-/// its clone. Expect: one CRC32 missed and that one object rebuilt to be checked, every other sent on by its CRC32; the
-/// clone's objects the push's, each once, byte for byte.
-#[test]
-fn a864_an_entry_whose_crc_misses_is_rebuilt_and_the_clone_is_whole() {
+/// Cloned output and expected objects from a `MISKEEP_NEXT_CRC` clone run.
+struct MiskeptClone {
+  counters: crate::store::UploadCounters,
+  got: BTreeMap<ObjectId, Vec<u8>>,
+  expected: BTreeMap<ObjectId, Vec<u8>>,
+}
+
+/// Lands the `create` push under `precomputed_intake` (`admit_precomputed` vs `admit_placed`)
+/// with `MISKEEP_NEXT_CRC` armed, then streams its clone: returns upload counters, cloned objects,
+/// and expected pushed objects.
+fn run_miskept_crc_clone(precomputed_intake: bool) -> MiskeptClone {
   crate::store::push::MISKEEP_NEXT_CRC.with(|next| next.set(true));
-  let (repository, store, objects) = landed_create();
+  let (repository, store, objects, _) = landed_create_mode(1 << 12, precomputed_intake);
   let clone = super::Answer::objects(&super::reached_now(&repository, &store, 1));
   let (pack, counters) = super::streamed(&repository, &store, clone, u64::MAX);
-  assert_eq!(
-    (counters.reuse_crc_missed, counters.reuse_rebuilt),
-    (1, 1),
-    "{counters:?}"
-  );
   let expected: BTreeMap<ObjectId, Vec<u8>> = objects
     .into_iter()
     .map(|object| (object.id, object.content))
     .collect();
-  assert_eq!(objects_of(&pack), expected);
+  MiskeptClone {
+    counters,
+    got: objects_of(&pack),
+    expected,
+  }
+}
+
+/// A-864's hostile red (main 01a20182's ruling of 2026-11-22 07:31: a reused entry whose raw bytes do not match its kept
+/// CRC32 is rebuilt, as git's `write_no_reuse_object` is). Do: land the `create` push under both
+/// offset-only (`admit_placed`) and precomputed (`admit_precomputed`) admission with its first
+/// entry's kept CRC32 one bit off its raw bytes (`push::MISKEEP_NEXT_CRC`), then stream its clone.
+/// Expect: one CRC32 missed and that one object rebuilt to be checked on both paths, every other
+/// sent on by its CRC32; the clone's objects the push's, each once, byte for byte.
+#[test]
+fn a864_an_entry_whose_crc_misses_is_rebuilt_and_the_clone_is_whole() {
+  for precomputed_intake in [false, true] {
+    let run = run_miskept_crc_clone(precomputed_intake);
+    assert_eq!(
+      (run.counters.reuse_crc_missed, run.counters.reuse_rebuilt),
+      (1, 1),
+      "precomputed={precomputed_intake}: {:?}",
+      run.counters
+    );
+    assert_eq!(run.got, run.expected, "precomputed={precomputed_intake}");
+  }
 }
 
 /// `clone` streamed from `repository` within `room` bytes of admission, a turn at a time, bringing back before the next
@@ -833,22 +885,26 @@ fn a864_a_turn_that_meets_a_let_go_window_stops_cleanly_and_the_clone_is_byte_id
   );
 }
 
-/// Main 01a20182's r165 (git/git's mirror clone after the push's let-go, 16,270,345 bytes in: `Pack(Store(Unreadable))`,
-/// stock git's "possible repository corruption"): every read of an object the stream makes, not only a reused entry's,
-/// stops cleanly at a let-go window. Do: land the `create` push in a store of 64-byte windows with one entry's CRC32
-/// kept a bit off (`push::MISKEEP_NEXT_CRC`), so that object is read and rebuilt, not sent on as it lies; stream its
-/// clone; then let every window of the pack go and stream the clone again, a turn at a time, bringing back each window
-/// a turn stopped at. Expect: the second clone stopped at least once and is the first byte for byte. A guard, green
-/// before and after the fix: the rebuild's own reads stop already.
-#[test]
-fn r165_an_object_read_to_be_rebuilt_from_a_let_go_window_stops_and_the_clone_is_byte_identical() {
+/// Cloned outputs and stop count from a `MISKEEP_NEXT_CRC` let-go window clone run.
+struct MiskeptLetGoClone {
+  counters: crate::store::UploadCounters,
+  stops: usize,
+  out: Vec<u8>,
+  whole: Vec<u8>,
+  expected: BTreeMap<ObjectId, Vec<u8>>,
+}
+
+/// Lands the `create` push in 64-byte windows under `precomputed_intake` (`admit_precomputed` vs
+/// `admit_placed`) with `MISKEEP_NEXT_CRC` armed, streams its resident clone, lets go every pack
+/// window, and streams the clone again bringing back each window stopped at.
+fn run_miskept_crc_let_go_clone(precomputed_intake: bool) -> MiskeptLetGoClone {
   crate::store::push::MISKEEP_NEXT_CRC.with(|next| next.set(true));
-  let (repository, mut store, _, pack) = landed_create_in(PIECE2_WINDOW);
+  let (repository, mut store, objects, pack) =
+    landed_create_mode(PIECE2_WINDOW, precomputed_intake);
   let clone = super::Answer::objects(&super::reached_now(&repository, &store, 1));
   let mut measured = Admission::new(u64::MAX);
   let (whole, counters) =
     super::streamed_within(&repository, &store, clone.clone(), u64::MAX, &mut measured);
-  assert_eq!(counters.reuse_crc_missed, 1, "{counters:?}");
   let room = u64::MAX - measured.left();
   let root = repository.packs().next().unwrap();
   for window in pack.chunks(PIECE2_WINDOW).map(ContentId::of) {
@@ -857,13 +913,54 @@ fn r165_an_object_read_to_be_rebuilt_from_a_let_go_window_stops_and_the_clone_is
   }
   let (out, stops) =
     streamed_bringing_back(&repository, &mut store, (clone, room), (&pack, root, true));
-  assert!(stops > 0, "a let-go window met");
-  assert!(
-    out == whole,
-    "the clone byte for byte, {} against {} bytes",
-    out.len(),
-    whole.len()
-  );
+  let expected: BTreeMap<ObjectId, Vec<u8>> = objects
+    .into_iter()
+    .map(|object| (object.id, object.content))
+    .collect();
+  MiskeptLetGoClone {
+    counters,
+    stops,
+    out,
+    whole,
+    expected,
+  }
+}
+
+/// Main 01a20182's r165 (git/git's mirror clone after the push's let-go, 16,270,345 bytes in: `Pack(Store(Unreadable))`,
+/// stock git's "possible repository corruption"): every read of an object the stream makes, not only a reused entry's,
+/// stops cleanly at a let-go window. Do: land the `create` push in a store of 64-byte windows under
+/// both offset-only (`admit_placed`) and precomputed (`admit_precomputed`) admission with one
+/// entry's CRC32 kept a bit off (`push::MISKEEP_NEXT_CRC`), so that object is read and rebuilt,
+/// not sent on as it lies; stream its clone; then let every window of the pack go and stream the
+/// clone again, a turn at a time, bringing back each window a turn stopped at. Expect: one CRC32
+/// miss and one rebuild on both paths, the second clone stopped at least once, byte-identical to
+/// the first, and carrying the exact pushed objects.
+#[test]
+fn r165_an_object_read_to_be_rebuilt_from_a_let_go_window_stops_and_the_clone_is_byte_identical() {
+  for precomputed_intake in [false, true] {
+    let run = run_miskept_crc_let_go_clone(precomputed_intake);
+    assert_eq!(
+      (run.counters.reuse_crc_missed, run.counters.reuse_rebuilt),
+      (1, 1),
+      "precomputed={precomputed_intake}: {:?}",
+      run.counters
+    );
+    assert!(
+      run.stops > 0,
+      "precomputed={precomputed_intake}: a let-go window met"
+    );
+    assert!(
+      run.out == run.whole,
+      "precomputed={precomputed_intake}: the clone byte for byte, {} against {} bytes",
+      run.out.len(),
+      run.whole.len()
+    );
+    assert_eq!(
+      objects_of(&run.out),
+      run.expected,
+      "precomputed={precomputed_intake}"
+    );
+  }
 }
 
 /// Stock git's captured offset-delta pack (`pack_fixtures`, "ofs") landed as a push's in a store of `window`-byte
@@ -1871,4 +1968,73 @@ fn a950_staging_takes_every_entry_from_the_intake_with_no_read_back() {
     let read_back = reread.entry_of(&reread_store, &object.id).unwrap();
     assert_eq!(read_back, expected, "read back at {offset}");
   }
+}
+
+/// Stages stock git's `create` push via offset-only `admit_placed` in a single-window store.
+fn staged_offset_only_create() -> (Repository, ContentStore, Push, Vec<u8>, Vec<Intaken>) {
+  let (_, request, before) = PUSHES[0];
+  let (pack, held) = captured(request, before);
+  let intaken = read_intaken(&pack, &held);
+  let mut store = ContentStore::new(1 << 26, 1 << 12).unwrap();
+  let mut repository = Repository::new(ObjectFormat::Sha1);
+  let naming = GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  let mut push = Push::new(ObjectFormat::Sha1);
+  push.extend_pack(&mut store, &pack).unwrap();
+  for (object, _) in &intaken {
+    push
+      .admit_placed::<_, Infallible>(&store, &naming, (incoming(object), object.offset))
+      .unwrap();
+  }
+  repository.seal(&store, &mut push).unwrap();
+  repository.stage(&mut store, &mut push).unwrap();
+  (repository, store, push, pack, intaken)
+}
+
+/// A-950 (reread counter semantics): `Push::entry_rereads` counts only completed `entry_read`
+/// rereads returning `Ok(Some(_))`, never attempts that pause on a let-go pack window or return
+/// `Ok(None)`. Do: stage the captured `create` push via offset-only `admit_placed`, let go its
+/// pack window, restage (pausing on the absent window), then bring the window back and restage;
+/// also call `entry_of` on an offset-only push whose pack bytes were never extended. Expect:
+/// `entry_rereads()` equals `admitted` after the first stage, stays `admitted` across the paused
+/// restage (never incremented on `Err(waited)`), reaches `2 * admitted` after recovery, and stays
+/// `0` when `entry_read` returns `Ok(None)`.
+#[test]
+fn a950_entry_rereads_counts_only_completed_reads_not_waits_or_misses() {
+  let (mut repository, mut store, mut push, pack, intaken) = staged_offset_only_create();
+  let admitted = crate::to_u64(intaken.len());
+  let initial = push.entry_rereads();
+  push.landed(&mut store);
+  let window = ContentId::of(&pack);
+  let marked = store.mark_landed(&window);
+  store.let_go_landed(&window, None).unwrap();
+  let paused = repository.stage(&mut store, &mut push);
+  let waited = repository.waiting().is_some();
+  let after_wait = push.entry_rereads();
+  store.bring_back(&window, &pack).unwrap();
+  repository.stage(&mut store, &mut push).unwrap();
+  let after_retry = push.entry_rereads();
+  let mut empty_pack = Push::new(ObjectFormat::Sha1);
+  let first = &intaken[0].0;
+  let naming = GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  empty_pack
+    .admit_placed::<_, Infallible>(&store, &naming, (incoming(first), first.offset))
+    .unwrap();
+  let none_entry = empty_pack.entry_of(&store, &first.id);
+  assert_eq!(
+    (
+      marked,
+      matches!(paused, Err(crate::store::StoreRefused::Malformed { .. })),
+      waited,
+      none_entry,
+    ),
+    (true, true, true, Ok(None))
+  );
+  assert_eq!(
+    (initial, after_wait, after_retry, empty_pack.entry_rereads()),
+    (admitted, admitted, admitted.saturating_mul(2), 0)
+  );
 }

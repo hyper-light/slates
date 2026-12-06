@@ -993,6 +993,11 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     self.objects
   }
 
+  /// The bytes of the pack read so far.
+  pub fn bytes_read(&self) -> u64 {
+    self.at
+  }
+
   /// Whether the pack is whole: its trailer read, and it holds.
   pub fn is_whole(&self) -> bool {
     matches!(self.stage, Stage::Done(_))

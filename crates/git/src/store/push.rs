@@ -1110,10 +1110,13 @@ impl Push {
         Some((intake.raw_len, intake.crc, intake.base))
       }
       None => {
-        self
-          .entry_rereads
-          .set(self.entry_rereads.get().saturating_add(1));
-        self.entry_read(store, id)?
+        let entry = self.entry_read(store, id)?;
+        if entry.is_some() {
+          self
+            .entry_rereads
+            .set(self.entry_rereads.get().saturating_add(1));
+        }
+        entry
       }
     };
     #[cfg(test)]
