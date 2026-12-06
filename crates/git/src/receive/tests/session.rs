@@ -2093,3 +2093,252 @@ fn tree_edge_set_releases_all_bytes_on_fsck_refusal_matching_serial() {
   assert_eq!(written, serial.written);
   assert_eq!(Ok(received), serial.result);
 }
+
+/// Builds a two-entry pack (`at = 0`: whole blob, `at = 1`: `OFS_DELTA` based on `at = 0`)
+/// wrapped in a `receive-pack` request, returning `(request, base_offset, child_offset)`.
+fn ofs_delta_pair_request() -> (Vec<u8>, u64, u64) {
+  use crate::out::Out as _;
+  use flate2::Compression;
+  use flate2::write::ZlibEncoder;
+  use std::io::Write;
+
+  let base = b"shared prefix for settle_named refusal test in session\n";
+  let suffix = b"delta tail\n";
+  let prefix_len = 24usize;
+  let mut delta = Vec::new();
+  crate::delta::write_sizes(
+    crate::delta::Sizes {
+      source: crate::to_u64(base.len()),
+      target: crate::to_u64(prefix_len + suffix.len()),
+    },
+    &mut delta,
+  );
+  crate::delta::write_copy(0, crate::to_u64(prefix_len), &mut delta).unwrap();
+  crate::delta::write_insert(suffix, &mut delta);
+
+  let deflate = |raw: &[u8]| -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw).unwrap();
+    enc.finish().unwrap()
+  };
+
+  let mut pack = Vec::new();
+  let mut writer = crate::pack::Writer::new(crate::object_name::ObjectFormat::Sha1, 2, &mut pack);
+  let mut written = 12u64;
+  let base_offset = written;
+  let mut hdr = Vec::new();
+  crate::entry::write(
+    crate::entry::Header {
+      representation: crate::entry::Representation::Whole(crate::object_name::Kind::Blob),
+      size: crate::to_u64(base.len()),
+    },
+    base_offset,
+    &mut hdr,
+  )
+  .unwrap();
+  let body = deflate(base);
+  writer.put(&hdr);
+  writer.put(&body);
+  written = written + crate::to_u64(hdr.len()) + crate::to_u64(body.len());
+
+  let child_offset = written;
+  hdr.clear();
+  crate::entry::write(
+    crate::entry::Header {
+      representation: crate::entry::Representation::OfsDelta { base: base_offset },
+      size: crate::to_u64(delta.len()),
+    },
+    child_offset,
+    &mut hdr,
+  )
+  .unwrap();
+  let body = deflate(&delta);
+  writer.put(&hdr);
+  writer.put(&body);
+  writer.finish().unwrap();
+
+  let mut child_bytes = base[..prefix_len].to_vec();
+  child_bytes.extend_from_slice(suffix);
+  let child_id = crate::object_name::name_of(
+    crate::object_name::ObjectFormat::Sha1,
+    crate::object_name::Kind::Blob,
+    &child_bytes,
+  )
+  .unwrap();
+  let zero = crate::object_name::ObjectId::null(crate::object_name::ObjectFormat::Sha1);
+  let line = format!("{zero} {child_id} refs/heads/main\0report-status\n");
+  let mut request = Vec::new();
+  crate::pktline::write(crate::pktline::Packet::Data(line.as_bytes()), &mut request).unwrap();
+  crate::pktline::write(crate::pktline::Packet::Flush, &mut request).unwrap();
+  request.extend_from_slice(&pack);
+  (request, base_offset, child_offset)
+}
+
+/// R1 `[P4]` (`no-hidden-flow-control`): Do: feed a two-entry pack (`at = 0` whole blob, `at = 1`
+/// `OFS_DELTA` child) through `Session::input_deferred` and try to settle the child before its
+/// base, settle an already-settled entry twice, and settle an out-of-range entry index.
+/// Expect: `settle_deferred_group` / `settle_deferred` returns a typed
+/// `unpack::Refusal::UnsettledEntry` instead of silently turning `None` into a whole object, emits
+/// zero bogus `SettledObject`s, releases every admission hold, and `finish_deferred` refuses the
+/// push cleanly without looping in `NeedSettle`.
+#[test]
+fn settle_named_failure_returns_typed_refusal_and_stops_push_cleanly() {
+  let (request, base_offset, child_offset) = ofs_delta_pair_request();
+  let repository = Repo::default();
+  let refusal =
+    assert_out_of_order_settle_refused(&request, (base_offset, child_offset), &repository);
+  assert_eq!(
+    refusal,
+    crate::unpack::Refusal::UnsettledEntry { at: child_offset }
+  );
+  assert_duplicate_and_out_of_range_settle_refused(&request, base_offset, &repository);
+}
+
+/// Feeds `request` through deferred intake into a fresh `Session` and returns
+/// `(admission, session, site, group, before_holds, held_bytes)`.
+fn deferred_pair_session<'r>(
+  request: &[u8],
+  repository: &'r Repo,
+) -> (
+  crate::Admission,
+  Session<'static, &'static super::HideRefs>,
+  MetaCountingSite<'r, Repo>,
+  crate::receive::VerifiedGroup,
+  u64,
+  u64,
+) {
+  let mut admission = crate::Admission::new(1 << 20);
+  let mut session = Session::new(&ADVERTISED, &HIDDEN);
+  let mut site = MetaCountingSite::new(repository);
+  let mut batch = crate::unpack::DeferredBatch::default();
+  let outcome = session
+    .input_deferred(request, &mut site, &mut admission, &mut batch)
+    .unwrap();
+  assert_eq!(outcome, super::super::DeferredInput::PackEnded(Ok(())));
+  let before_holds = admission.left();
+  let held_bytes = batch.bytes();
+  let group = crate::receive::verify_unpacked_group(session.format(), u64::MAX, batch.take());
+  (admission, session, site, group, before_holds, held_bytes)
+}
+
+/// Asserts settling an `OFS_DELTA` child before its in-pack base returns
+/// `Refusal::UnsettledEntry { at: child_offset }`, emits zero settled objects, releases all holds,
+/// and finishes cleanly with that refusal instead of looping in `NeedSettle`.
+fn assert_out_of_order_settle_refused(
+  request: &[u8],
+  (base_offset, child_offset): (u64, u64),
+  repository: &Repo,
+) -> crate::unpack::Refusal {
+  let (mut admission, mut session, mut site, mut group, before_holds, held_bytes) =
+    deferred_pair_session(request, repository);
+  assert_eq!(
+    (
+      group.items.len(),
+      group.items[0].offset,
+      group.items[1].offset
+    ),
+    (2, base_offset, child_offset)
+  );
+  group.items.reverse();
+
+  let (settled, err) = session.settle_deferred_group(group, repository, &mut admission);
+  let expected = crate::unpack::Refusal::UnsettledEntry { at: child_offset };
+  assert_eq!(
+    (err, settled.is_empty(), admission.left()),
+    (Some(expected), true, before_holds + held_bytes)
+  );
+
+  let finished = session
+    .finish_deferred(Err(expected), &mut site, &mut admission)
+    .unwrap();
+  let mut clock = Still;
+  let quantum = crate::store::hook_view::Quantum {
+    clock: &mut clock,
+    ns: u64::MAX,
+  };
+  let checked_done = session
+    .check_turn_with((repository, &site), &mut admission, quantum)
+    .unwrap();
+  assert_eq!(
+    (finished, session.is_resolving(), checked_done),
+    (true, false, true)
+  );
+  assert!(matches!(
+    session.checked().expect("checked refusal").unpacked,
+    Some(Err(crate::receive::PackRefused {
+      why: crate::receive::PackRefusal::Unpack(got),
+      ..
+    })) if got == expected
+  ));
+  expected
+}
+
+/// Asserts that settling an already-settled entry or an out-of-range entry index returns
+/// `Some(unpack::Refusal::UnsettledEntry { .. })` with zero settled objects and zero leaked holds.
+fn assert_duplicate_and_out_of_range_settle_refused(
+  request: &[u8],
+  base_offset: u64,
+  repository: &Repo,
+) {
+  let (mut admission, mut session, _, group, _, _) = deferred_pair_session(request, repository);
+  let mut verified = group.items;
+  let mut dup = verified.pop().unwrap();
+  let base = verified.pop().unwrap();
+
+  let (settled_base, err_base) = session.settle_deferred(vec![base], repository, &mut admission);
+  assert_eq!((err_base, settled_base.len()), (None, 1));
+  for item in settled_base {
+    admission.release(item.hold);
+  }
+
+  let before_dup = admission.left();
+  let dup_hold_bytes = dup.hold.bytes();
+  dup.at = 0;
+  let (settled_dup, err_dup) = session.settle_deferred(vec![dup], repository, &mut admission);
+  assert_eq!(
+    (err_dup, settled_dup.is_empty(), admission.left()),
+    (
+      Some(crate::unpack::Refusal::UnsettledEntry { at: base_offset }),
+      true,
+      before_dup + dup_hold_bytes,
+    )
+  );
+  assert_out_of_range_settle_refused(&mut session, repository, &mut admission);
+}
+
+/// Asserts that settling an out-of-range entry index returns `UnsettledEntry { at: 0 }` and
+/// releases its admission hold cleanly.
+fn assert_out_of_range_settle_refused(
+  session: &mut Session<'static, &'static super::HideRefs>,
+  repository: &Repo,
+  admission: &mut crate::Admission,
+) {
+  let oob_hold = admission.hold(8).unwrap();
+  let before_oob = admission.left();
+  let oob = crate::receive::VerifiedObject {
+    at: 99,
+    offset: 123,
+    stored: 8,
+    crc: 0,
+    kind: crate::object_name::Kind::Blob,
+    depth: 0,
+    hold: oob_hold,
+    outcome: Ok(crate::receive::VerifiedBody {
+      id: crate::object_name::ObjectId::null(crate::object_name::ObjectFormat::Sha1),
+      content_id: slates_vcs::ContentId::of(b""),
+      content: Vec::new(),
+      fsck_refusal: None,
+      special: Vec::new(),
+      meta: None,
+    }),
+  };
+  let (settled_oob, err_oob) = session.settle_deferred(vec![oob], repository, admission);
+  assert_eq!(
+    (err_oob, settled_oob.is_empty(), admission.left()),
+    (
+      Some(crate::unpack::Refusal::UnsettledEntry { at: 0 }),
+      true,
+      before_oob + 8,
+    )
+  );
+}

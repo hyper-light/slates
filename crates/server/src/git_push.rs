@@ -383,6 +383,20 @@ type GitVerifyScatter = crate::xshard::ComputeScatter<
   fn(VerifyGroup) -> slates_git::receive::VerifiedGroup,
 >;
 
+/// Active remote verification scatter together with its byte-budget snapshot: keeping `bytes` and
+/// `window` inside the `Option<InFlight>` payload enforces "zero when idle" in the type system
+/// instead of manual bookkeeping across flush/clear/launch transitions.
+struct InFlight {
+  /// Active remote scatter handle.
+  scatter: GitVerifyScatter,
+  /// Uncompressed bytes held by `scatter` on remote workers, subtracted from the single-window
+  /// budget when sizing the concurrent `pending_batch`.
+  bytes: u64,
+  /// Single-window byte budget snapshotted when `scatter` launched: if an oversized single object
+  /// pushed `bytes >= window`, the next step flushes `self` before accumulating a new batch.
+  window: u64,
+}
+
 /// Routing and pacing context snapshot read on the owner shard before launching a scatter batch.
 struct DispatchMeta {
   origin: u16,
@@ -457,16 +471,9 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   /// scatter target or the pack ends.
   pending_batch: slates_git::unpack::DeferredBatch,
   /// Previous batch currently running SHA-1DC + BLAKE3 + fsck + commit/tag parse across remote
-  /// shards while the owner shard inflates the next batch.
-  in_flight: Option<GitVerifyScatter>,
-  /// Uncompressed bytes currently held by `in_flight` on remote workers (`0` when `in_flight` is
-  /// `None`), subtracted from the single-window budget when sizing the concurrent `pending_batch`.
-  in_flight_bytes: u64,
-  /// Single-window byte budget snapshotted when `in_flight` was launched: if an oversized single
-  /// object pushed `in_flight_bytes >= in_flight_window`, the next step flushes `in_flight` before
-  /// accumulating a new `pending_batch`.
-  in_flight_window: u64,
-  /// Maximum simultaneous `in_flight_bytes + pending_batch.bytes()` observed across pipelined
+  /// shards while the owner shard inflates the next batch, together with its byte-budget snapshot.
+  in_flight: Option<InFlight>,
+  /// Maximum simultaneous `in_flight.bytes + pending_batch.bytes()` observed across pipelined
   /// intake and delta resolution (test non-vacuity and memory-bound assertion).
   #[cfg(test)]
   peak_pipeline_bytes: u64,
@@ -934,8 +941,6 @@ impl<P> ReceivePack<P> {
       refusal_names: None,
       pending_batch: slates_git::unpack::DeferredBatch::default(),
       in_flight: None,
-      in_flight_bytes: 0,
-      in_flight_window: 0,
       #[cfg(test)]
       peak_pipeline_bytes: 0,
       deferred_error: None,
@@ -974,8 +979,6 @@ impl<P> ReceivePack<P> {
   /// Drops any in-flight scatter handle and releases all buffered pending holds on fatal error.
   fn clear_pipeline(&mut self) {
     self.in_flight = None;
-    self.in_flight_bytes = 0;
-    self.in_flight_window = 0;
     self.pending_batch.release_all(&mut self.admission);
   }
 
@@ -985,7 +988,11 @@ impl<P> ReceivePack<P> {
     &mut self,
     lender: &mut L,
   ) -> Option<()> {
-    if self.in_flight.is_some() && self.in_flight_bytes >= self.in_flight_window {
+    if self
+      .in_flight
+      .as_ref()
+      .is_some_and(|active| active.bytes >= active.window)
+    {
       self.flush_in_flight(lender).await?;
     }
     Some(())
@@ -994,13 +1001,12 @@ impl<P> ReceivePack<P> {
   /// Records the combined in-flight and pending pipeline bytes for test memory-bound checks.
   #[cfg(test)]
   fn record_pipeline_peak(&mut self) {
-    let live = self
-      .in_flight_bytes
-      .saturating_add(self.pending_batch.bytes());
+    let in_flight_bytes = self.in_flight.as_ref().map_or(0, |active| active.bytes);
+    let live = in_flight_bytes.saturating_add(self.pending_batch.bytes());
     self.peak_pipeline_bytes = self.peak_pipeline_bytes.max(live);
   }
 
-  /// Peak simultaneous `in_flight_bytes + pending_batch.bytes()` observed across this push.
+  /// Peak simultaneous `in_flight.bytes + pending_batch.bytes()` observed across this push.
   #[cfg(test)]
   pub(crate) fn peak_pipeline_bytes(&self) -> u64 {
     self.peak_pipeline_bytes
@@ -1103,14 +1109,14 @@ impl<P> ReceivePack<P> {
     &mut self,
     lender: &mut L,
   ) -> Option<()> {
-    let Some(scatter) = self.in_flight.take() else {
+    #[cfg(test)]
+    if self.in_flight.is_some() {
+      self.record_pipeline_peak();
+    }
+    let Some(active) = self.in_flight.take() else {
       return Some(());
     };
-    #[cfg(test)]
-    self.record_pipeline_peak();
-    self.in_flight_bytes = 0;
-    self.in_flight_window = 0;
-    let verified = scatter.finish().await?;
+    let verified = active.scatter.finish().await?;
     lender.lend(|state| self.settle_on_shard(state, verified))?;
     Some(())
   }
@@ -1153,9 +1159,11 @@ impl<P> ReceivePack<P> {
         meta.quantum_ns,
       )
     };
-    self.in_flight = Some(scatter);
-    self.in_flight_bytes = batch_bytes;
-    self.in_flight_window = meta.window_budget;
+    self.in_flight = Some(InFlight {
+      scatter,
+      bytes: batch_bytes,
+      window: meta.window_budget,
+    });
   }
 
   /// Snapshots routing and pacing metadata from `state` for [`Self::launch_pending`].
@@ -1211,7 +1219,8 @@ impl<P> ReceivePack<P> {
   /// Derived per-half target bytes for `self.pending_batch` so two concurrent pipelined halves
   /// (`in_flight` + `pending_batch`) stay within one single-window budget (`meta.window_budget`).
   fn deferred_batch_target(&self, meta: &DispatchMeta) -> u64 {
-    pipeline_half_target(meta.window_budget, self.in_flight_bytes, meta.window_bytes)
+    let in_flight_bytes = self.in_flight.as_ref().map_or(0, |active| active.bytes);
+    pipeline_half_target(meta.window_budget, in_flight_bytes, meta.window_bytes)
   }
 
   /// Runs one double-buffered multi-shard step of deferred waiting-delta resolution: applies ready

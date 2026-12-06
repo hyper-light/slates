@@ -566,6 +566,12 @@ pub enum Refusal {
     /// The attack, named by its plain SHA-1.
     attack: CollisionAttack,
   },
+  /// A deferred-naming entry could not be settled in pack order (it was not awaiting a name, or
+  /// its in-pack delta base had not yet settled).
+  UnsettledEntry {
+    /// Where the entry begins in the pack (`0` when the entry index is out of range).
+    at: u64,
+  },
   /// The records of the objects the header counts, or a table of waiting deltas, or the answer, would take more than
   /// the admission had left.
   PastAdmission(PastAdmission),
@@ -1157,37 +1163,24 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
 
   /// Settles one entry previously placed in [`State::PendingName`] by [`Reader::read_deferred`] or
   /// [`Reader::resolve_turn_deferred`] once its worker-computed [`ObjectId`] is known, in exact
-  /// pack order: returns `(chain, base_offset)` (with `base_offset = Some(offset)` for in-pack
-  /// bases and `None` for outside thin bases), and if deferred delta resolution is under way,
-  /// queues any `REF_DELTA` children waiting on `Key::Id(id)`.
-  pub fn settle_named(&mut self, at: usize, id: ObjectId) -> Option<Option<(Chain, Option<u64>)>> {
-    let pending = match self.entries.get(at).map(|record| &record.state) {
-      Some(State::PendingName(pending)) => *pending,
-      _ => return None,
+  /// pack order: returns `Ok(Some((chain, base_offset)))` for deltas (`base_offset = Some(offset)`
+  /// for in-pack bases and `None` for outside thin bases), `Ok(None)` for whole entries, or
+  /// `Err(Refusal::UnsettledEntry { at })` if `at` is out of range, not awaiting a name, or its
+  /// in-pack delta base has not yet settled. If deferred delta resolution is under way, queues any
+  /// `REF_DELTA` children waiting on `Key::Id(id)`.
+  pub fn settle_named(
+    &mut self,
+    at: usize,
+    id: ObjectId,
+  ) -> Result<Option<(Chain, Option<u64>)>, Refusal> {
+    let Some(record) = self.entries.get(at) else {
+      return Err(Refusal::UnsettledEntry { at: 0 });
     };
-    let settled = match pending.base {
-      PendingBase::Whole => None,
-      PendingBase::Entry(base_idx) => {
-        let base_record = self.entries.get(base_idx)?;
-        let State::Resolved(resolved) = &base_record.state else {
-          return None;
-        };
-        Some((
-          Chain {
-            base: resolved.id,
-            depth: pending.depth,
-          },
-          Some(base_record.offset),
-        ))
-      }
-      PendingBase::Outside(base_id) => Some((
-        Chain {
-          base: base_id,
-          depth: pending.depth,
-        },
-        None,
-      )),
+    let record_offset = record.offset;
+    let State::PendingName(pending) = record.state else {
+      return Err(Refusal::UnsettledEntry { at: record_offset });
     };
+    let settled = self.resolve_pending_base(record_offset, pending)?;
     let chain = settled.map(|(chain, _)| chain);
     if let Some(record) = self.entries.get_mut(at) {
       record.state = State::Resolved(Resolved {
@@ -1206,7 +1199,42 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         &mut resolving.pending,
       );
     }
-    Some(settled)
+    Ok(settled)
+  }
+
+  /// Resolves `pending.base` to `(Chain, base_offset)` while settling a [`State::PendingName`]
+  /// entry at `record_offset`, refusing `Refusal::UnsettledEntry` if an in-pack base is missing or
+  /// not yet [`State::Resolved`].
+  fn resolve_pending_base(
+    &self,
+    record_offset: u64,
+    pending: PendingName,
+  ) -> Result<Option<(Chain, Option<u64>)>, Refusal> {
+    match pending.base {
+      PendingBase::Whole => Ok(None),
+      PendingBase::Entry(base_idx) => {
+        let Some(base_record) = self.entries.get(base_idx) else {
+          return Err(Refusal::UnsettledEntry { at: record_offset });
+        };
+        let State::Resolved(resolved) = &base_record.state else {
+          return Err(Refusal::UnsettledEntry { at: record_offset });
+        };
+        Ok(Some((
+          Chain {
+            base: resolved.id,
+            depth: pending.depth,
+          },
+          Some(base_record.offset),
+        )))
+      }
+      PendingBase::Outside(base_id) => Ok(Some((
+        Chain {
+          base: base_id,
+          depth: pending.depth,
+        },
+        None,
+      ))),
+    }
   }
 
   /// Number of pack entries currently in [`State::PendingName`] awaiting [`Reader::settle_named`].

@@ -20642,3 +20642,97 @@ enabled on a scratch hardlinked copy vs `slates` loopback HTTP edge). Dataset: `
   - `ci/interop/hg-matrix.sh`: **`30 / 30` PASS** (57,036 changesets, peak daemon RSS `1,105 MiB`, proving `A-953` untouched).
   - R1 synchronous revocation repro (`r1-claude/repro.sh`): **`3 / 3` PASS, `EXIT=0`** (policy change `gen 5->6 fresh_after=false`, in-step `[None×4]` then `403`; token revocation in-step `[None×4]` then `401`).
   - Blind R2 review (`git-fast-r2-claude.md`): **`VERDICT: CLEAR`** (`0` blocking findings); R2 polish (`14/14` `vcs_http::git::cache` PASS) adds red-first mutation guard for `verbs::commit_settled` (`mutant_commit_settled_hook.sh` killed: `12 passed; 2 failed`, `gen 2->2`/`gen 7->7`, `fresh_after=true`, `EXIT=0`), `credentials::revoke_in_region` + `RequestBody::Revoke` (`revoke_everywhere`) coverage, and R5 observable poller-termination + live daemon edge-restart verification.
+
+---
+
+## Wave-3 Git Push Zero-Reinflate, Zero-ReCRC, Deduplicated Tree Connectivity, Double-Buffered Pipelining, and Compact Intake Layouts (A-956; 2026-12-06)
+
+**Hardware & environment:** Apple M5 Max, 18 cores (6 Super + 12 Performance), 128 GiB RAM, macOS arm64, Rust 1.98.1
+(`--release`), stock `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with bitmap repack vs `slates`
+loopback smart-HTTP edge). Dataset: `git/git` (`86,282` commits, `424,984` objects, `2,041` refs, `153 MiB` wire pack).
+
+**Recorded 4-arm command (`<program>/bench/clamber_bench.py`, out-of-repo program benchmark harness):**
+
+`clamber_bench.py` is an out-of-repo program harness (not tracked in this repository). The `w4_fest3` sweep ran 4
+counterbalanced arms (`stock_http`, `main_1a8f`, `git_push_w3`, and `w5a_bulk` with `--candidate-arm w5a_bulk` and
+`--base-arm main_1a8f`); §1 extracts the `main_1a8f`, `git_push_w3`, and `stock_http` arms from
+`<program>/bench/results/w4_fest3_git_push_w3_w5a_2026_12_06_21_20_37.json` (`w5a_bulk` is tracked in its own lane):
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <program>/bench/clamber_bench.py \
+  --suite git-push --rounds 6 --bitmap-stock --no-amdahl-check \
+  --arm stock_http=stock-http \
+  --arm main_1a8f=slates:<program>/bench/bin/slates-main-1a8fc75e \
+  --arm git_push_w3=slates:<program>/bench/bin/slates-git-push-w3-tuned \
+  --arm w5a_bulk=slates:<program>/bench/bin/slates-w5a-bulk-pool \
+  --base-arm main_1a8f --candidate-arm w5a_bulk --competitor-arm stock_http \
+  --out <program>/bench/results/w4_fest3_git_push_w3_w5a_2026_12_06_21_20_37.json
+```
+
+### 1. Tuned Wave-3 vs `main @ 1a8fc75eacb1` and Tuned `stock_http` (`slates-git-push-w3-tuned` built from pre-rebase `c6bce08fda` on `b08866d1f2`, `w4_fest3_git_push_w3_w5a_2026_12_06_21_20_37.json`, `n = 6`, 2026-12-06)
+
+> **Binary provenance disclosure:** The measured binary `slates-git-push-w3-tuned`
+> (`sha256: 97482f5393dda567b774d6c3d798ad77e113efcfb66730ab8cc9cfab8e886881`) was compiled from the pre-rebase tree
+> (`c6bce08fda` based on `b08866d1f2`), whose 6 commits share `6/6` identical patch-ids with the rebased commits
+> (`4e76595a15` on `1a8fc75eacb1` and `8c86f6de4a` on `108165697de9`), prior to the R1 polish commit. The 9 commits in
+> `b08866d1f2..1a8fc75eacb1` (`A-946`, `A-952`, `A-953`) sit between the binary's base and the `main_1a8f` arm (and
+> `A-954` in `1a8fc75eacb1..108165697de9` merged afterward), so the vs-`main_1a8f` deltas below include that base
+> difference; strictly quiesced (`overloaded_rounds = 0`) runs on the two bases show a small base difference on
+> `git_push_full_server_s` (`main @ b08866d1f2 = 8.2484 ± 0.0973 s` in §2 vs `main @ 1a8fc75eacb1 = 8.2889 ± 0.1389 s`
+> in §3, `+0.0405 s`).
+>
+> **Load disclosure (`CLAUDE.md §5`):** This 6-round counterbalanced 4-arm run recorded `overloaded_rounds = 11` (all 4
+> arms in rounds 1–2 plus `stock_http`, `main_1a8f`, and `git_push_w3` in round 3, where `git_push_w3` had
+> `overloaded = true` at load `20.33 -> 19.93`) as unrelated host load dropped from `37.94` to `13.96`. The
+> non-overloaded (`overloaded = false`) rounds for `git_push_w3` are rounds **4–6**, which ran `git_push_full_server_s`
+> in **`6.8922`, `6.9218`, and `8.0619 s`** (load `15.20 -> 13.96`; rounds 4–5 aligned with the quiesced
+> `overloaded_rounds = 0` Wave-3 intake reference `6.9316 s` in §2, while quiet round 6 ran `8.0619 s`, still below
+> `main`'s round 6 `8.2925 s` on server time and `+0.0258 s` above `main` on client E2E).
+
+| Metric (`n = 6`) | `main @ 1a8fc75eacb1` (all 6) | `main` median ± σ | `git_push_w3` (`c6bce08fda`, all 6) | `git_push_w3` median ± σ | Delta vs `main` | `stock_http` median ± σ |
+|---|---|---|---|---|---|---|
+| `git_push_full_server_s` (s) | `8.9016`, `8.4996`, `8.6939`, `9.1632`, `8.3776`, `8.2925` | **`8.5967 ± 0.3326`** (`CI95 [8.3350, 9.0324]`) | `7.4550`, `8.0470`, `6.9858`, `6.8922`, `6.9218`, `8.0619` | **`7.2204 ± 0.5509`** (`min 6.8922`, `CI95 [6.9070, 8.0544]`) | **`-1.3763 s`** (`1.19×`, `6/6` faster) | `6.6368 ± 0.3248` |
+| `git_push_full` client E2E (s) | `11.8779`, `11.6080`, `12.5454`, `12.2378`, `11.1844`, `11.0668` | **`11.7430 ± 0.5820`** (`CI95 [11.1256, 12.3916]`) | `10.5749`, `11.2471`, `10.4907`, `9.6202`, `9.7975`, `11.0926` | **`10.5328 ± 0.6599`** (`min 9.6202`, `CI95 [9.7088, 11.1699]`) | **`-1.2102 s`** (`1.11×`, `5/6` faster; round 6 `11.0926 s` vs `11.0668 s`) | `9.9217 ± 0.5084` |
+| `git_ls_remote_server_s` (s) | `0.0046`, `0.0050`, `0.0055`, `0.0062`, `0.0060`, `0.0052` | `0.0054 ± 0.0006` | `0.0071`, `0.0053`, `0.0052`, `0.0043`, `0.0048`, `0.0048` | **`0.0050 ± 0.0010`** | `-0.0004 s` (parity) | `0.0357 ± 0.0011` (`7.1×`) |
+| `peak_rss_mib` (MiB) | `1785.34`, `1778.36`, `1773.72`, `1786.77`, `1781.61`, `1786.77` | **`1,783.48`** (`1,785.34` r1, range `1,774–1,787`) | `1522.41`, `1551.34`, `1516.97`, `1561.58`, `1502.06`, `1506.81` | **`1,519.69`** (`1,522.41` r1, range `1,502–1,562`) | **`-263.79 MiB`** (`6/6` strictly lower) | — |
+| Daemon FD delta | `[49, 49, 48, 47, 45, 48]` | max `49` | `[49, 49, 49, 49, 45, 47]` | max `49` | `0` leak | — |
+
+### 2. Quiesced `overloaded_rounds = 0` Wave-3 Intake Speed Reference (pre-rebase `9b6bc74ee3` on `b08866d1f2`, identical patch-ids to rebased `39cf17e080` / `615d8c3bb5`, `w3_git_push_w3_2026_12_06_17_08_33.json`, `n = 6`, 2026-12-06)
+
+- Counterbalanced, strictly quiesced (`overloaded_rounds = 0`, load `16.55 -> 9.99`) run on matched base `b08866d1f2`
+  before the compact-layout and budget-split pass (pre-rebase `2490bfb906` + `c6bce08fda`, rebased `020690d82e` +
+  `8c86f6de4a`):
+  - `git_push_full_server_s`: `main @ b08866d1f2` **`8.2484 ± 0.0973 s`** (all 6: `8.2535, 8.2474, 8.1891, 8.4196, 8.1283, 8.2494 s`) -> `git_push_w3` **`6.9316 ± 0.1729 s`** (all 6: `6.9045, 6.8551, 7.0037, 7.3129, 6.8525, 6.9587 s`; `min 6.8525 s`, `CI95 [6.8538, 7.1583] s`; **`-1.3168 s`**, **`1.19×`**, `13.54σ`, MWU `p = 0.0022`).
+  - `git_push_full` (client E2E): `10.9479 ± 0.2249 s` -> **`9.4482 ± 0.3095 s`** (`-1.4997 s`, `1.16×`, `p = 0.0022`).
+  - `peak_rss_mib`: `1,821.21 MiB` -> `2,072.34 MiB` (`+251.1 MiB`, `p = 0.0022`) — this `+251 MiB` spike from unbounded
+    double-buffering and `104 B` `Placed` / `Vec` per-commit parents motivated the compact layouts, eager drops, and
+    budget-split pipelining below.
+
+### 3. Measured-and-Rejected (`AGENTS.md §5`): `1 ms × shards` `wave_cap` Pipeline Clamp (pre-rebase `2490bfb906` on `b08866d1f2`, identical patch-ids to rebased `7620cbbdf6` / `020690d82e`, `w3_mega1_git_push_rss_w4c_2026_12_06_19_11_06.json`, `n = 6`, `overloaded_rounds = 0`, 2026-12-06)
+
+- **Hypothesis tested:** clamp `compute_pipeline_window` with `wave_cap = LOADED_LATENCY_BAR (1 ms) × shards` in
+  addition to compact layouts (`Placed <= 64 B`, `Arrived <= 64 B`, `FreshItem <= 48 B`, `Sha1Target = 21 B`, flat
+  `Push::commit_parents` pool, eager phase drops).
+- **Measured result (`overloaded_rounds = 0`, load `6.68 -> 7.68`, `n = 6`, 4-arm sweep including `stock_http`, `main_1a8f`, `w4c_17s`, and pre-rebase `git_push_w3` @ `2490bfb906` on `b08866d1f2`):**
+  - `peak_rss_mib`: `main @ 1a8fc75eacb1` median `1,790.52 MiB` (`[1795.28, 1757.34, 1778.36, 1785.75, 1819.44, 1798.95]`) -> **`1,082.10 MiB`** (`[1117.55, 1081.69, 1082.66, 1080.91, 1082.52, 1080.81]`, `-708.4 MiB`, `p = 0.0022`).
+  - `git_push_full_server_s`: `main @ 1a8fc75eacb1` median `8.2889 ± 0.1389 s` (`[8.4106, 8.2065, 8.3589, 8.2189, 8.0642, 8.4123]`) -> **`8.3978 ± 0.0827 s`** (`[8.4357, 8.4903, 8.3599, 8.3320, 8.4590, 8.2759]`, `+0.1089 s` slower than `main`, `+1.47 s` slower than `6.9316 s`).
+- **Why rejected & replacement:** on the 5-shard M5 Max daemon, `1 ms × 5` crushed the single-window budget to
+  `12.5 MiB` (`6.25 MiB` per half), fragmenting a 424k-object push into `1,400+` tiny scatter waves and losing all
+  Wave-3 pipelining gains. Replaced in pre-rebase `c6bce08fda` (rebased `4e76595a15` / `8c86f6de4a`) by dropping the
+  `1 ms × shards` clamp, deriving `single_window` directly from `rate_batch = archive_slice_bytes_within(step_ceiling_ns)`
+  capped at `admission_left / PIPELINE_ROOM_DIVISOR` (`PIPELINE_ROOM_DIVISOR = 2`, split across `PIPELINE_BUFFERS = 2`),
+  and sizing each worker `VerifyGroup` from `archive_slice_bytes_within(STEP_QUANTUM_CEILING_NS)` capped at
+  `single_window / (PIPELINE_BUFFERS * shards)` — keeping all compact layouts and eager drops while recovering the full
+  `-1.38 s` push speedup and cutting peak RSS `-263.8 MiB` (`-441 MiB` in `git-matrix.sh`).
+
+### 4. Compliance (`ci/interop/git-matrix.sh` on `86,282`-commit `git/git`, pre-rebase `c6bce08fda` / `slates-git-push-w3-tuned`, 2026-12-06)
+
+- **Provenance & reproducible command:** Executed during the `w-git-push-w3-tune` verification pass (2026-12-06) using
+  the in-repo compliance script (`PATH="/opt/homebrew/bin:$PATH" ci/interop/git-matrix.sh <program>/bench/bin/slates-git-push-w3-tuned <git-git-mirror> <work-dir>`)
+  against release binary `slates-git-push-w3-tuned` (`sha256: 97482f5393dda567b774d6c3d798ad77e113efcfb66730ab8cc9cfab8e886881`,
+  built from pre-rebase `c6bce08fda` on `b08866d1f2` with `6/6` identical patch-ids to rebased `4e76595a15` /
+  `8c86f6de4a`). Summary figures are recorded in commit `c6bce08fda` (preserved in `8c86f6de4a`) and `<program>/LANES.md`
+  (`2026-12-06T20:14Z`); the ephemeral raw matrix stdout was not archived separately under `<program>/bench/results/`:
+  - **`27 / 27` PASS** (`ci/interop/git-matrix.sh`).
+  - `push-all`: `20 s`, **`1,309 MiB` RSS** (vs `main` `1,793 MiB`, `-484 MiB`).
+  - Daemon peak RSS across all 27 rows: **`1,447 MiB`** vs `main` `1,888 MiB` (**`-441 MiB`** below `main`).

@@ -54,8 +54,10 @@ const TARGET_HASH_WORD_BYTES: usize = core::mem::size_of::<u64>();
 /// Derived: minimum power-of-two slot count for open-addressed tree-target deduplication tables.
 const MIN_TARGET_TABLE_SLOTS: usize = 64;
 
-/// Derived: cap the optional deduplicated tree-target set to a quarter of remaining admission room
-/// (matching `PIPELINE_ROOM_DIVISOR`) so mandatory pack and connectivity tables always have room.
+/// Derived: cap the optional deduplicated tree-target set to one quarter (`1 / 4`) of remaining
+/// admission room so mandatory pack, delta-application, and connectivity structures always retain
+/// at least three-quarters of admission headroom; overflowing cleanly drops the set to `0` bytes
+/// and falls back to exact per-tree checking.
 const TREE_EDGE_ROOM_DIVISOR: u64 = 4;
 
 /// Derived: linear-probing max load divisor (`1 / 2` => <= 50% load factor).

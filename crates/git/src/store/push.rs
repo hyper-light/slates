@@ -2156,7 +2156,7 @@ mod tests {
       for unverified in batch.take() {
         let verified = verify_unpacked(ObjectFormat::Sha1, u64::MAX, unverified);
         let body = verified.outcome.unwrap();
-        let settled_chain = reader.settle_named(verified.at, body.id).flatten();
+        let settled_chain = reader.settle_named(verified.at, body.id).unwrap();
         site.kept.insert(body.id, body.content.clone());
         let placed = PrecomputedPlaced {
           offset: verified.offset,

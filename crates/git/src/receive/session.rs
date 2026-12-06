@@ -432,43 +432,16 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
         admission.release(item.hold);
         continue;
       }
-      let body = match item.outcome {
-        Ok(body) => body,
-        Err(refusal) => {
-          admission.release(item.hold);
-          first_error = Some(refusal);
-          continue;
-        }
-      };
-      let settled_chain = reader.settle_named(item.at, body.id).flatten();
-      if self.refused.is_none()
-        && item.kind != crate::object_name::Kind::Blob
-        && !repository.holds(&body.id)
-      {
-        if let Some(finding) = body.fsck_refusal {
-          self.refused = Some((body.id, finding));
-        } else {
-          self.special.extend(body.special);
-        }
+      match settle_one_verified(
+        reader,
+        repository,
+        (&mut self.refused, &mut self.special),
+        item,
+        admission,
+      ) {
+        Ok(object) => settled.push(object),
+        Err(refusal) => first_error = Some(refusal),
       }
-      let len = crate::to_u64(body.content.len());
-      settled.push(SettledObject {
-        placed: crate::store::PrecomputedPlaced {
-          offset: item.offset,
-          kind: item.kind,
-          id: body.id,
-          identity: body.content_id,
-          len,
-          depth: item.depth,
-          raw_len: item.stored,
-          crc: item.crc,
-          base: settled_chain.map(|(resolved, _)| resolved.base),
-          base_offset: settled_chain.and_then(|(_, base_offset)| base_offset),
-          meta: body.meta,
-        },
-        content: body.content,
-        hold: item.hold,
-      });
     }
     (settled, first_error)
   }
@@ -928,6 +901,61 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     self.state = State::Checked(checked);
     Ok(true)
   }
+}
+
+/// Settles one worker-verified object into `reader` and the session's `fsck` state, releasing
+/// `item.hold` and returning the typed [`unpack::Refusal`] if verification failed or
+/// [`unpack::Reader::settle_named`] refused settlement.
+fn settle_one_verified<R: Repository + ?Sized>(
+  reader: &mut unpack::Reader<'static, NoIndex>,
+  repository: &R,
+  (refused, special): (
+    &mut Option<(ObjectId, crate::objects::FsckId)>,
+    &mut Vec<super::fsck::SpecialBlob>,
+  ),
+  item: VerifiedObject,
+  admission: &mut Admission,
+) -> Result<SettledObject, unpack::Refusal> {
+  let body = match item.outcome {
+    Ok(body) => body,
+    Err(refusal) => {
+      admission.release(item.hold);
+      return Err(refusal);
+    }
+  };
+  let settled_chain = match reader.settle_named(item.at, body.id) {
+    Ok(chain) => chain,
+    Err(refusal) => {
+      admission.release(item.hold);
+      return Err(refusal);
+    }
+  };
+  if refused.is_none() && item.kind != crate::object_name::Kind::Blob && !repository.holds(&body.id)
+  {
+    if let Some(finding) = body.fsck_refusal {
+      *refused = Some((body.id, finding));
+    } else {
+      special.extend(body.special);
+    }
+  }
+  let len = crate::to_u64(body.content.len());
+  Ok(SettledObject {
+    placed: crate::store::PrecomputedPlaced {
+      offset: item.offset,
+      kind: item.kind,
+      id: body.id,
+      identity: body.content_id,
+      len,
+      depth: item.depth,
+      raw_len: item.stored,
+      crc: item.crc,
+      base: settled_chain.map(|(resolved, _)| resolved.base),
+      base_offset: settled_chain.and_then(|(_, base_offset)| base_offset),
+      meta: body.meta,
+    },
+    content: body.content,
+    hold: item.hold,
+  })
 }
 
 /// The caller's site as the session reads a pack into it, every object checked as git checks a push

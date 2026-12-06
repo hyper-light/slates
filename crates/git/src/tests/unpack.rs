@@ -368,6 +368,7 @@ fn kind_of(refusal: &Refusal) -> &'static str {
     Refusal::Cycle { .. } => "Cycle",
     Refusal::Delta { .. } => "Delta",
     Refusal::Collision { .. } => "Collision",
+    Refusal::UnsettledEntry { .. } => "UnsettledEntry",
     Refusal::PastAdmission(_) => "PastAdmission",
     Refusal::AllocationRefused { .. } => "AllocationRefused",
   }
