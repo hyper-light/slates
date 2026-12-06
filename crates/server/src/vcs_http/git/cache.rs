@@ -900,7 +900,8 @@ impl EdgeCache {
     })
   }
 
-  /// Claims an empty, stale, or LRU pack slot; returns `(slot, new_epoch, evicted_live_entry)`.
+  /// Claims a stale or same-key slot first (reusing already-faulted physical pages), then an empty
+  /// or retired slot, and finally the oldest live LRU victim; returns `(slot, new_epoch, evicted)`.
   fn claim_pack_slot(
     &self,
     sparse: &SparseObject,
@@ -909,11 +910,6 @@ impl EdgeCache {
   ) -> Option<(usize, u64, bool)> {
     let hdr = self.runs.pack_headers;
     let target_owner = u64::try_from(owner_partition).ok()?;
-    if let Some((slot, epoch)) =
-      claim_empty_or_retired(sparse, hdr.state, hdr.readers, self.layout.pack_slots)
-    {
-      return Some((slot, epoch, false));
-    }
     let mut victim: Option<(usize, u64, u64)> = None;
     for slot in 0..self.layout.pack_slots {
       match self.classify_pack_slot(sparse, slot, key, target_owner) {
@@ -930,6 +926,11 @@ impl EdgeCache {
           }
         }
       }
+    }
+    if let Some((slot, epoch)) =
+      claim_empty_or_retired(sparse, hdr.state, hdr.readers, self.layout.pack_slots)
+    {
+      return Some((slot, epoch, false));
     }
     let (slot, s0, _) = victim?;
     let (claimed, epoch) = retire_and_claim(sparse, hdr.state, hdr.readers, slot, s0)?;

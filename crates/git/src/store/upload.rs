@@ -237,12 +237,17 @@ pub struct UploadCounters {
   pub direct_pack_streams: u64,
   /// Cold filtered clones planned directly from `Repository::kinds` without commit/tree walks (Path B).
   pub whole_repo_filtered_clones: u64,
+  /// Packed entries reused in a single turn step directly from a cached `ContentStore` window
+  /// without heap allocation or a follow-up `Pending::Copy` step.
+  pub single_window_reused: u64,
 }
 
 /// What the loose stage does with an object's pushed entry (A-859).
 enum Reuse {
   /// Sent on as it lies: its header written, what copies its data.
   Sent(Pending),
+  /// Sent whole in one step: header and compressed bytes already emitted from a single window.
+  Emitted,
   /// A delta whose base, still wanted, is placed first: the base's position.
   BaseFirst(u64),
   /// Encoded instead.
@@ -486,6 +491,15 @@ enum Pending {
   Search(Box<Searching>),
 }
 
+/// Cached single `ContentStore` window reused across consecutive entries within one
+/// [`Upload::advance`] turn, eliminating repeated window-table lookups during pack reuse.
+struct CachedWindow<'c> {
+  pack: ContentId,
+  len: u64,
+  index: u64,
+  bytes: Cow<'c, [u8]>,
+}
+
 /// What a turn's units read: the repository, the store, the owner's clock and exchange, and the request's admission.
 struct Context<'c> {
   repository: &'c Repository,
@@ -493,6 +507,134 @@ struct Context<'c> {
   clock: &'c mut dyn Clock,
   exchange: Exchange,
   admission: &'c mut Admission,
+  cached_window: Option<CachedWindow<'c>>,
+}
+
+impl<'c> Context<'c> {
+  /// Loads window `index` of `(pack, len)` into the turn-local cache when not already loaded,
+  /// returning whether the window is available in `self.cached_window`.
+  fn load_window(&mut self, pack: ContentId, len: u64, index: u64) -> bool {
+    let hit = self
+      .cached_window
+      .as_ref()
+      .is_some_and(|cached| cached.pack == pack && cached.len == len && cached.index == index);
+    if !hit {
+      let Some(bytes) = self.store.window_at(&pack, len, index) else {
+        return false;
+      };
+      self.cached_window = Some(CachedWindow {
+        pack,
+        len,
+        index,
+        bytes,
+      });
+    }
+    true
+  }
+
+  /// Bytes of the window last loaded by [`Self::load_window`].
+  fn cached_bytes(&self) -> &[u8] {
+    self
+      .cached_window
+      .as_ref()
+      .map_or(&[], |cached| cached.bytes.as_ref())
+  }
+}
+
+/// Where each object the loose stage sent begins in the pack, keyed by its position (A-859: a
+/// reused delta names a base the loose stage sent by its offset back). Uses a dense array
+/// (`at + 1`, with `0` absent) when the loose set is dense relative to `Repository::next_position`,
+/// falling back to a `BTreeMap` for sparse fetches so admission stays bounded.
+enum LoosePlacement {
+  Dense(Vec<u64>),
+  Sparse(BTreeMap<u64, u64>),
+}
+
+impl LoosePlacement {
+  fn new() -> Self {
+    Self::Sparse(BTreeMap::new())
+  }
+
+  fn is_dense(&self) -> bool {
+    matches!(self, Self::Dense(_))
+  }
+
+  /// Switches to a dense position-indexed array when the loose set exceeds one content window of
+  /// position words (`min_dense_entries`) and the dense array uses no more admission bytes than
+  /// per-item `(u64, u64)` map charges and fits the request's remaining admission.
+  fn try_dense(
+    &mut self,
+    next_position: u64,
+    (loose_count, min_dense_entries): (usize, usize),
+    admission: &mut Admission,
+  ) {
+    if self.is_dense() || loose_count < min_dense_entries {
+      return;
+    }
+    let Ok(slots) = usize::try_from(next_position) else {
+      return;
+    };
+    let dense_bytes = slots.saturating_mul(size_of::<u64>());
+    let sparse_bytes = loose_count.saturating_mul(size_of::<(u64, u64)>());
+    if slots == 0 || dense_bytes > sparse_bytes {
+      return;
+    }
+    if admission.charge_items::<u64>(slots).is_ok() {
+      *self = Self::Dense(vec![0u64; slots]);
+    }
+  }
+
+  fn contains(&self, position: u64) -> bool {
+    match self {
+      Self::Dense(slots) => usize::try_from(position)
+        .ok()
+        .and_then(|idx| slots.get(idx))
+        .is_some_and(|val| *val != 0),
+      Self::Sparse(map) => map.contains_key(&position),
+    }
+  }
+
+  fn get(&self, position: u64) -> Option<u64> {
+    match self {
+      Self::Dense(slots) => usize::try_from(position)
+        .ok()
+        .and_then(|idx| slots.get(idx).copied())
+        .and_then(|val| val.checked_sub(1)),
+      Self::Sparse(map) => map.get(&position).copied(),
+    }
+  }
+
+  fn insert(&mut self, position: u64, at: u64) {
+    match self {
+      Self::Dense(slots) => {
+        if let Some(slot) = usize::try_from(position)
+          .ok()
+          .and_then(|idx| slots.get_mut(idx))
+        {
+          *slot = at.saturating_add(1);
+        }
+      }
+      Self::Sparse(map) => {
+        map.insert(position, at);
+      }
+    }
+  }
+
+  fn remove(&mut self, position: u64) {
+    match self {
+      Self::Dense(slots) => {
+        if let Some(slot) = usize::try_from(position)
+          .ok()
+          .and_then(|idx| slots.get_mut(idx))
+        {
+          *slot = 0;
+        }
+      }
+      Self::Sparse(map) => {
+        map.remove(&position);
+      }
+    }
+  }
 }
 
 /// upload-pack's pack, streamed (module docs).
@@ -526,8 +668,8 @@ pub struct Upload<A> {
   /// For each kind, the objects past a window a later one's search may try, the nearest last.
   large: BTreeMap<Kind, VecDeque<Large>>,
   /// Where each object the loose stage sent begins in the pack, by its position (A-859: a reused delta names a base
-  /// the loose stage sent by its offset back), a word an object, charged to the request's admission as it grows.
-  loose_at: BTreeMap<u64, u64>,
+  /// the loose stage sent by its offset back), charged to the request's admission.
+  loose_at: LoosePlacement,
   /// The positions the loose stage places before it goes on, the last first (A-859, git's `write_one`: a delta's base
   /// written before it): a pushed delta whose base is still wanted and not yet placed, and its base above it; as deep
   /// as the deepest chain any push carried (`Repository::learned_depth`), a word an object charged with the stage's.
@@ -611,6 +753,76 @@ enum CrcChecked {
   Missed,
 }
 
+/// Outcome of attempting single-window zero-allocation reuse in [`Upload::reused_as_kept_meta`].
+enum SingleWindowReuse {
+  /// Header and compressed payload were verified and emitted directly in one step.
+  Emitted,
+  /// Hit a let-go window and recorded the stop for bring-back.
+  Stopped,
+  /// Entry spans windows or needs multi-window handling; fall through to [`Upload::check_kept_crc`].
+  Fallback,
+  /// Header parse or CRC32 verification failed; fall back to full object rebuild.
+  Missed,
+}
+
+/// Returns `(window_index, rel_start, rel_end)` when the entire raw entry `[place.offset,
+/// place.offset + raw_len)` fits within a single `ContentStore` window of `place.pack`.
+fn single_window_span(
+  store: &ContentStore,
+  place: InPack,
+  raw_len: u64,
+) -> Option<(u64, usize, usize)> {
+  if raw_len == 0 {
+    return None;
+  }
+  let end = place.offset.checked_add(raw_len)?;
+  if end > place.len {
+    return None;
+  }
+  let window = to_u64(store.window()).max(1);
+  let index = place.offset.checked_div(window).unwrap_or(0);
+  let last_index = end.saturating_sub(1).checked_div(window).unwrap_or(0);
+  if index != last_index {
+    return None;
+  }
+  let win_start = index.saturating_mul(window);
+  let rel_start = usize::try_from(place.offset.saturating_sub(win_start)).ok()?;
+  let rel_end = usize::try_from(end.saturating_sub(win_start)).ok()?;
+  Some((index, rel_start, rel_end))
+}
+
+/// For a two-window packed entry (`last_index == start_index + 1`), returns the `Waited` offset of
+/// its second window when that window is currently let go (`Away`). Stopping before starting
+/// `check_kept_crc` keeps `reading_next` in the first window so `let_go_behind` does not evict the
+/// first window right before `Pending::Copy` needs to copy the entry's prefix from it.
+fn two_window_away_tail(
+  store: &ContentStore,
+  place: InPack,
+  raw_len: u64,
+) -> Option<packed::Waited> {
+  if raw_len == 0 {
+    return None;
+  }
+  let end = place.offset.checked_add(raw_len)?;
+  if end > place.len {
+    return None;
+  }
+  let window = to_u64(store.window()).max(1);
+  let start_index = place.offset.checked_div(window).unwrap_or(0);
+  let last_index = end.saturating_sub(1).checked_div(window).unwrap_or(0);
+  if last_index != start_index.saturating_add(1) {
+    return None;
+  }
+  let tail_offset = last_index.saturating_mul(window);
+  store
+    .away_window(&place.pack, place.len, tail_offset)
+    .map(|_| packed::Waited {
+      pack: place.pack,
+      len: place.len,
+      offset: tail_offset,
+    })
+}
+
 impl<A: Answered> Upload<A> {
   /// The stream of the pack that answers `answer` from `repository`, encoding with a copy of the repository's learned
   /// rules.
@@ -652,7 +864,7 @@ impl<A: Answered> Upload<A> {
       depth,
       encoder,
       large: BTreeMap::new(),
-      loose_at: BTreeMap::new(),
+      loose_at: LoosePlacement::new(),
       ahead: Vec::new(),
       order: Vec::new(),
       packs: BTreeMap::new(),
@@ -705,6 +917,7 @@ impl<A: Answered> Upload<A> {
       clock,
       exchange,
       admission,
+      cached_window: None,
     };
     loop {
       match self.step(&mut context, out) {
@@ -875,9 +1088,9 @@ impl<A: Answered> Upload<A> {
   /// The header, counting the wanted objects; the runs next.
   fn header(&mut self, out: &mut impl Out) -> Result<Stage, StoreRefused> {
     let count = u32::try_from(self.counted).map_err(|_| StoreRefused::PackTooLarge)?;
-    let mut header = Vec::new();
+    let mut header = entry::StackHeader::new();
     pack::put_header(count, &mut header);
-    self.emit(&header, out);
+    self.emit(header.as_slice(), out);
     Ok(self.run_from(0))
   }
 
@@ -1057,18 +1270,18 @@ impl<A: Answered> Upload<A> {
     };
     by_entry.moved.push((index, self.at));
     self.entries = self.entries.saturating_add(1);
-    let mut written = Vec::new();
+    let mut written = entry::StackHeader::new();
     let header = Header {
       representation,
       size: header.size,
     };
     entry::write(header, self.at, &mut written).map_err(entry_refused)?;
-    if written == kept_header {
+    if written.as_slice() == kept_header.as_slice() {
       self.counters.entries_copied = self.counters.entries_copied.saturating_add(1);
     } else {
       self.counters.headers_rewritten = self.counters.headers_rewritten.saturating_add(1);
     }
-    self.emit(&written, out);
+    self.emit(written.as_slice(), out);
     self.pending = Some(Pending::Copy {
       content: kept.content,
       len: kept.len,
@@ -1147,7 +1360,7 @@ impl<A: Answered> Upload<A> {
     (id, row, stored): (ObjectId, ObjectRow, StoredAt),
     out: &mut impl Out,
   ) -> Result<Option<Pending>, StoreRefused> {
-    let mut written = Vec::new();
+    let mut written = entry::StackHeader::new();
     let header = Header {
       representation: Representation::Whole(row.kind),
       size: row.len,
@@ -1184,7 +1397,7 @@ impl<A: Answered> Upload<A> {
     if !had_level && self.levels.has_kind(row.kind) {
       cx.repository.note_levels(&self.levels);
     }
-    self.emit(&written, out);
+    self.emit(written.as_slice(), out);
     Ok(Some(Pending::Deflate(Deflating {
       from,
       len: row.len,
@@ -1669,8 +1882,21 @@ impl<A: Answered> Upload<A> {
       let missing = self.first_missing_ordered();
       return Err(StoreRefused::NoPosition { position: missing });
     }
+    Ok(self.finish_order(cx))
+  }
+
+  /// Sorts `self.order` by `(pack, offset, position)` and upgrades `self.loose_at` to a dense
+  /// position array when the loose set exceeds one window of position words and is dense relative
+  /// to `repository.next_position()`.
+  fn finish_order(&mut self, cx: &mut Context<'_>) -> Stage {
     self.order.sort_unstable();
-    Ok(Stage::Loose { from: 0 })
+    let min_dense = handles(cx.store).max(1);
+    self.loose_at.try_dense(
+      cx.repository.next_position(),
+      (self.order.len(), min_dense),
+      cx.admission,
+    );
+    Stage::Loose { from: 0 }
   }
 
   /// Returns the first wanted position absent from `self.order` when `order_scan_unit` finds a gap.
@@ -1689,8 +1915,7 @@ impl<A: Answered> Upload<A> {
   /// and decodes each object row without heap allocations (`rows::decode_order_meta`).
   fn order_unit(&mut self, cx: &mut Context<'_>, from: u64) -> Result<Stage, StoreRefused> {
     let Some(first) = self.wanted.next_from(from) else {
-      self.order.sort_unstable();
-      return Ok(Stage::Loose { from: 0 });
+      return Ok(self.finish_order(cx));
     };
     let limit = to_u64(handles(cx.store).max(1));
     let mut run_end = first.saturating_add(1);
@@ -1732,7 +1957,7 @@ impl<A: Answered> Upload<A> {
   /// The loose stage after the object at `position`, taken at `from` with `next` after it, stopped at a let-go window
   /// (A-864 piece 2; r165): nothing of it written or kept, it is taken again next, its charge kept for it.
   fn retaken(&mut self, position: u64, (from, next): (u64, Stage)) -> Stage {
-    self.loose_at.remove(&position);
+    self.loose_at.remove(position);
     self.prepaid.insert(position);
     if matches!(next, Stage::Loose { from: after } if after == from) {
       self.ahead.push(position);
@@ -1751,7 +1976,7 @@ impl<A: Answered> Upload<A> {
       return Err(Stage::Trailer);
     };
     let next_from = from.saturating_add(1);
-    if self.loose_at.contains_key(&entry.position) {
+    if self.loose_at.contains(entry.position) {
       return Err(Stage::Loose { from: next_from });
     }
     Ok((entry.position, Some(entry), next_from))
@@ -1798,6 +2023,10 @@ impl<A: Answered> Upload<A> {
         self.pending = Some(pending);
         Ok(FastReuse::Done(next))
       }
+      Some(Reuse::Emitted) => {
+        self.entries = self.entries.saturating_add(1);
+        Ok(FastReuse::Done(next))
+      }
       Some(Reuse::BaseFirst(base)) => Ok(FastReuse::Done(self.defer_for_base(
         entry.position,
         base,
@@ -1811,7 +2040,7 @@ impl<A: Answered> Upload<A> {
 
   /// Puts `position` back behind its still-wanted delta `base` on `self.ahead`.
   fn defer_for_base(&mut self, position: u64, base: u64, from: u64) -> Stage {
-    self.loose_at.remove(&position);
+    self.loose_at.remove(position);
     self.prepaid.insert(position);
     self.ahead.push(position);
     self.ahead.push(base);
@@ -1868,6 +2097,10 @@ impl<A: Answered> Upload<A> {
           self.pending = Some(pending);
           return Ok(next);
         }
+        Reuse::Emitted => {
+          self.entries = self.entries.saturating_add(1);
+          return Ok(next);
+        }
         Reuse::BaseFirst(base) => return Ok(self.defer_for_base(position, base, from)),
         Reuse::Stopped => return Ok(self.retaken(position, (from, next))),
         Reuse::Encode => {}
@@ -1917,6 +2150,9 @@ impl<A: Answered> Upload<A> {
     cx: &mut Context<'_>,
     position: u64,
   ) -> Result<(), StoreRefused> {
+    if self.loose_at.is_dense() {
+      return Ok(());
+    }
     if !self.prepaid.remove(&position) {
       cx.admission
         .charge_items::<(u64, u64)>(1)
@@ -2059,7 +2295,7 @@ impl<A: Answered> Upload<A> {
         }
       }
     };
-    let mut header = Vec::new();
+    let mut header = entry::StackHeader::new();
     entry::write(
       Header {
         representation,
@@ -2101,7 +2337,7 @@ impl<A: Answered> Upload<A> {
     } else {
       self.counters.reused_deltas = self.counters.reused_deltas.saturating_add(1);
     }
-    self.emit(&header, out);
+    self.emit(header.as_slice(), out);
     Ok(Reuse::Sent(Pending::Copy {
       content: place.pack,
       len: place.len,
@@ -2127,7 +2363,7 @@ impl<A: Answered> Upload<A> {
   fn reuse_base_gate(&self, cx: &Context<'_>, base: Option<u64>) -> Option<Reuse> {
     let base = base?;
     let placed =
-      self.sent.contains(base) || self.loose_at.contains_key(&base) || self.client_holds(base);
+      self.sent.contains(base) || self.loose_at.contains(base) || self.client_holds(base);
     if placed {
       return None;
     }
@@ -2202,8 +2438,8 @@ impl<A: Answered> Upload<A> {
         Ok(Some(Representation::Whole(kind)))
       }
       (Representation::OfsDelta { .. } | Representation::RefDelta { .. }, Some(base)) => {
-        let representation = match self.loose_at.get(&base) {
-          Some(base_at) if self.answer.ofs_delta() => Representation::OfsDelta { base: *base_at },
+        let representation = match self.loose_at.get(base) {
+          Some(base_at) if self.answer.ofs_delta() => Representation::OfsDelta { base: base_at },
           _ => Representation::RefDelta {
             base: cx
               .repository
@@ -2217,11 +2453,112 @@ impl<A: Answered> Upload<A> {
     }
   }
 
+  /// Parses an entry header and verifies its raw CRC32 inside one cached window slice, counting
+  /// CRC32 mismatches identically to [`Self::check_kept_crc`].
+  fn verify_single_window_entry(
+    &mut self,
+    raw: &[u8],
+    (offset, obj_len, crc, room): (u64, u64, u32, u64),
+  ) -> Option<(Header, usize)> {
+    let mut admission = Admission::new(room.max(obj_len));
+    let (header, header_len) = entry::read(raw, offset, self.format, &mut admission)
+      .ok()
+      .flatten()?;
+    if header_len > raw.len() {
+      return None;
+    }
+    if crc32fast::hash(raw) != crc {
+      self.counters.reuse_crc_missed = self.counters.reuse_crc_missed.saturating_add(1);
+      return None;
+    }
+    Some((header, header_len))
+  }
+
+  /// Fast single-window reuse path for [`Self::reused_as_kept_meta`]: reads header, checks raw
+  /// CRC32, encodes the outgoing header on the stack, and emits header + compressed payload from
+  /// the turn-local cached window in one step with zero heap allocation.
+  fn try_single_window_reuse(
+    &mut self,
+    cx: &mut Context<'_>,
+    (kind, obj_len, place, packed): (Kind, u64, InPack, rows::PackedRow),
+    out: &mut impl Out,
+  ) -> Result<SingleWindowReuse, StoreRefused> {
+    if self.checking.is_some() {
+      return Ok(SingleWindowReuse::Fallback);
+    }
+    let Some((index, rel_start, rel_end)) = single_window_span(cx.store, place, packed.len) else {
+      return Ok(SingleWindowReuse::Fallback);
+    };
+    if !cx.load_window(place.pack, place.len, index) {
+      let waited = packed::Waited {
+        pack: place.pack,
+        len: place.len,
+        offset: place.offset,
+      };
+      let stopped = cx
+        .store
+        .away_window(&place.pack, place.len, place.offset)
+        .is_some()
+        && self.stop_at(cx.store, waited);
+      return Ok(if stopped {
+        SingleWindowReuse::Stopped
+      } else {
+        SingleWindowReuse::Fallback
+      });
+    }
+    let Some(raw) = cx.cached_bytes().get(rel_start..rel_end) else {
+      return Ok(SingleWindowReuse::Fallback);
+    };
+    let room = cx.repository.largest_object();
+    let Some((header, header_len)) =
+      self.verify_single_window_entry(raw, (place.offset, obj_len, packed.crc, room))
+    else {
+      return Ok(SingleWindowReuse::Missed);
+    };
+    let Some(representation) =
+      self.reused_representation(cx, kind, header.representation, packed.base)?
+    else {
+      return Ok(SingleWindowReuse::Missed);
+    };
+    let mut written = entry::StackHeader::new();
+    entry::write(
+      Header {
+        representation,
+        size: header.size,
+      },
+      self.at,
+      &mut written,
+    )
+    .map_err(entry_refused)?;
+    let Some(payload) = cx
+      .cached_bytes()
+      .get(rel_start.saturating_add(header_len)..rel_end)
+    else {
+      return Ok(SingleWindowReuse::Fallback);
+    };
+    self.count_reused(representation, true);
+    self.emit(written.as_slice(), out);
+    self.emit(payload, out);
+    Ok(SingleWindowReuse::Emitted)
+  }
+
+  /// Counts a reused whole or delta entry, and whether it completed via single-window fast reuse.
+  fn count_reused(&mut self, representation: Representation, single_window: bool) {
+    if matches!(representation, Representation::Whole(_)) {
+      self.counters.reused_whole = self.counters.reused_whole.saturating_add(1);
+    } else {
+      self.counters.reused_deltas = self.counters.reused_deltas.saturating_add(1);
+    }
+    if single_window {
+      self.counters.single_window_reused = self.counters.single_window_reused.saturating_add(1);
+    }
+  }
+
   /// Sends a pushed entry on as it lies using only cached `(kind, obj_len, place, packed)`
   /// metadata (A-864, `rows::PackedRow`; git's `write_reuse_object`): checks the base gate,
-  /// verifies raw CRC32 against `packed.crc`, writes the header, and schedules raw copy without
-  /// touching the LSM index. Returns `None` on CRC32 miss or unreadable header so the caller
-  /// falls back to rebuilding and verifying the object.
+  /// verifies raw CRC32 against `packed.crc`, writes the header, and emits or schedules raw copy
+  /// without touching the LSM index. Returns `None` on CRC32 miss or unreadable header so the
+  /// caller falls back to rebuilding and verifying the object.
   fn reused_as_kept_meta(
     &mut self,
     cx: &mut Context<'_>,
@@ -2230,6 +2567,18 @@ impl<A: Answered> Upload<A> {
   ) -> Result<Option<Reuse>, StoreRefused> {
     if let Some(early) = self.reuse_base_gate(cx, packed.base) {
       return Ok(Some(early));
+    }
+    match self.try_single_window_reuse(cx, (kind, obj_len, place, packed), out)? {
+      SingleWindowReuse::Emitted => return Ok(Some(Reuse::Emitted)),
+      SingleWindowReuse::Stopped => return Ok(Some(Reuse::Stopped)),
+      SingleWindowReuse::Missed => return Ok(None),
+      SingleWindowReuse::Fallback => {}
+    }
+    if self.checking.is_none()
+      && let Some(tail) = two_window_away_tail(cx.store, place, packed.len)
+      && self.stop_at(cx.store, tail)
+    {
+      return Ok(Some(Reuse::Stopped));
     }
     let (header, data) = match self.check_kept_crc(cx, (obj_len, place, packed)) {
       CrcChecked::Matched(header, data) => (header, data),
@@ -2241,7 +2590,7 @@ impl<A: Answered> Upload<A> {
     else {
       return Ok(None);
     };
-    let mut written = Vec::new();
+    let mut written = entry::StackHeader::new();
     entry::write(
       Header {
         representation,
@@ -2251,12 +2600,8 @@ impl<A: Answered> Upload<A> {
       &mut written,
     )
     .map_err(entry_refused)?;
-    if matches!(representation, Representation::Whole(_)) {
-      self.counters.reused_whole = self.counters.reused_whole.saturating_add(1);
-    } else {
-      self.counters.reused_deltas = self.counters.reused_deltas.saturating_add(1);
-    }
-    self.emit(&written, out);
+    self.count_reused(representation, false);
+    self.emit(written.as_slice(), out);
     Ok(Some(Reuse::Sent(Pending::Copy {
       content: place.pack,
       len: place.len,
@@ -2312,7 +2657,7 @@ impl<A: Answered> Upload<A> {
       return Ok(DeltaReuse::No);
     };
     let before = self.sent.contains(base_row.position)
-      || self.loose_at.contains_key(&base_row.position)
+      || self.loose_at.contains(base_row.position)
       || self.client_holds(base_row.position);
     if !before {
       let first = self.wanted.contains(base_row.position)
@@ -2335,12 +2680,10 @@ impl<A: Answered> Upload<A> {
       self.counters.reuse_refused = self.counters.reuse_refused.saturating_add(1);
       return Ok(DeltaReuse::No);
     }
-    Ok(DeltaReuse::As(
-      match self.loose_at.get(&base_row.position) {
-        Some(base_at) if self.answer.ofs_delta() => Representation::OfsDelta { base: *base_at },
-        _ => Representation::RefDelta { base },
-      },
-    ))
+    Ok(DeltaReuse::As(match self.loose_at.get(base_row.position) {
+      Some(base_at) if self.answer.ofs_delta() => Representation::OfsDelta { base: base_at },
+      _ => Representation::RefDelta { base },
+    }))
   }
 
   /// An object past a window (module docs, **What it sends** 3): searched when it has candidates and the request's
@@ -2525,7 +2868,7 @@ impl<A: Answered> Upload<A> {
       representation,
       size: to_u64(delta.len()),
     };
-    let mut written = Vec::new();
+    let mut written = entry::StackHeader::new();
     entry::write(header, self.at, &mut written).map_err(entry_refused)?;
     let first = delta.get(..cx.store.window()).unwrap_or(delta.as_slice());
     if !self.levels.has_kind(row.kind) {
@@ -2550,7 +2893,7 @@ impl<A: Answered> Upload<A> {
       at: self.at,
       depth: base.depth.saturating_add(1),
     };
-    self.emit(&written, out);
+    self.emit(written.as_slice(), out);
     self.counters.loose_deltas = self.counters.loose_deltas.saturating_add(1);
     self.remember_large(large, cx.exchange);
     Ok(Pending::Deflate(Deflating {

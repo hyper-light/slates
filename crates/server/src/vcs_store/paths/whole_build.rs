@@ -127,6 +127,9 @@ struct Build {
   /// The windows let go that its puts brought back to read a file whole (`super::put_file`), let go again at its end,
   /// a refusal or an abandon (`super::let_go_again_after_build`).
   brought: Vec<slates_vcs::AwayAt>,
+  /// Waker of [`drive`] while parked event-driven because a live Git fetch holds a generation fork
+  /// on `repository` and no VFS submits are parked waiting on this build.
+  fetch_waker: Option<std::task::Waker>,
 }
 
 /// Whether `green`'s map is being built whole: a submit to it is parked ([`park`]).
@@ -178,6 +181,7 @@ pub(crate) fn start(
     before: None,
     removed: std::collections::BTreeSet::new(),
     brought: Vec::new(),
+    fetch_waker: None,
   };
   state.vcs_stores.whole_builds.0.insert(green, build);
   state.count(BEGUN, 1);
@@ -215,6 +219,7 @@ pub(crate) fn start_change(
     before: Some(before),
     removed: std::collections::BTreeSet::new(),
     brought: Vec::new(),
+    fetch_waker: None,
   };
   state.vcs_stores.whole_builds.0.insert(green, build);
   state.count(CHANGE_BEGUN, 1);
@@ -261,16 +266,66 @@ fn head_paths(engine: &slates_merge::engine::Green) -> Vec<String> {
   paths.into_values().collect()
 }
 
+/// Wakes any background whole/change build for `repository` parked while a live Git fetch held a
+/// generation fork on this shard.
+pub(crate) fn wake_for_repo(state: &mut ShardState, repository: RepositoryId) {
+  for build in state.vcs_stores.whole_builds.0.values_mut() {
+    if build.repository == repository
+      && let Some(waker) = build.fetch_waker.take()
+    {
+      waker.wake();
+    }
+  }
+}
+
+/// Parks [`drive`] event-driven while a live Git fetch holds a generation fork on the build's
+/// repository and no VFS submits are parked waiting on `green`'s build.
+async fn wait_while_fetch_live(green: DbVolumeId) {
+  std::future::poll_fn(|cx| {
+    let ready = crate::state::with_state_counted(|state| {
+      if driven_by_test(state, green).is_some() {
+        return true;
+      }
+      let Some(repo) = state
+        .vcs_stores
+        .whole_builds
+        .0
+        .get(&green)
+        .filter(|build| build.parked.is_empty())
+        .map(|build| build.repository)
+      else {
+        return true;
+      };
+      let defer = state.vcs_stores.git_forks.contains_key(&repo);
+      if let Some(build) = state.vcs_stores.whole_builds.0.get_mut(&green) {
+        build.fetch_waker = defer.then(|| cx.waker().clone());
+      }
+      !defer
+    })
+    .unwrap_or(true);
+    if ready {
+      std::task::Poll::Ready(())
+    } else {
+      std::task::Poll::Pending
+    }
+  })
+  .await;
+}
+
 /// Drives `green`'s build a slice at a time, yielding between slices, until it ends or is replaced.
 async fn drive(green: DbVolumeId) {
-  while crate::state::with_state_counted(|state| {
-    if let Some(standing) = driven_by_test(state, green) {
-      return standing;
+  loop {
+    wait_while_fetch_live(green).await;
+    let more = crate::state::with_state_counted(|state| {
+      if let Some(standing) = driven_by_test(state, green) {
+        return standing;
+      }
+      let budget = slates_rt::futures::step_budget_ns().unwrap_or(0);
+      slice(state, green, budget)
+    });
+    if more != Some(true) {
+      break;
     }
-    let budget = slates_rt::futures::step_budget_ns().unwrap_or(0);
-    slice(state, green, budget)
-  }) == Some(true)
-  {
     slates_rt::futures::yield_now().await;
   }
 }
@@ -491,6 +546,7 @@ pub(crate) fn preview_change(
     before,
     removed: std::collections::BTreeSet::new(),
     brought: Vec::new(),
+    fetch_waker: None,
   })
 }
 
@@ -668,6 +724,9 @@ pub(crate) fn park(
     return Err(Refusal::Overloaded { shard });
   }
   build.parked.push(submit);
+  if let Some(waker) = build.fetch_waker.take() {
+    waker.wake();
+  }
   state.count(PARKED, 1);
   Ok(())
 }
@@ -694,6 +753,9 @@ pub(crate) fn abandon(state: &mut ShardState, repository: RepositoryId) {
 /// A build of `green` given up: what its puts brought back let go again, its holds given back and its task ended; its
 /// parked submits, for the caller.
 fn retire(state: &mut ShardState, green: DbVolumeId, mut build: Build) -> Vec<ParkedSubmit> {
+  if let Some(waker) = build.fetch_waker.take() {
+    waker.wake();
+  }
   super::let_go_again_after_build(state, green, std::mem::take(&mut build.brought));
   give_back(&mut state.vcs_stores, build.repository, &build.held);
   if let Some(task) = build.task

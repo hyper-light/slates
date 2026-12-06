@@ -1117,8 +1117,35 @@ pub fn entry_header(
   (place, format): (InPack, ObjectFormat),
   room: u64,
 ) -> Result<(entry::Header, u64), PackedRefused> {
-  let mut header = Vec::new();
-  header_at(store, place, format, (&mut header, room))
+  let mut buf = [0u8; entry::MAX_HEADER_BYTES];
+  let mut len = 0usize;
+  let longest = entry::longest_header(format).min(buf.len());
+  each_window_from(store, place, |piece| {
+    let want = longest.saturating_sub(len);
+    let take = piece.len().min(want);
+    if let (Some(src), Some(dst)) = (
+      piece.get(..take),
+      buf.get_mut(len..len.saturating_add(take)),
+    ) {
+      dst.copy_from_slice(src);
+      len = len.saturating_add(take);
+    }
+    len < longest
+  })?;
+  let bytes = buf.get(..len).unwrap_or_default();
+  let mut admission = Admission::new(room);
+  let read =
+    entry::read(bytes, place.offset, format, &mut admission).map_err(|refused| match refused {
+      entry::Refusal::PastAdmission(_) => PackedRefused::PastRoom { size: room },
+      other => PackedRefused::Entry(other),
+    })?;
+  let (found, header_len) = read.ok_or(PackedRefused::Unread { at: place.offset })?;
+  Ok((
+    found,
+    place
+      .offset
+      .saturating_add(u64::try_from(header_len).unwrap_or(u64::MAX)),
+  ))
 }
 
 /// The CRC32 of the `len` raw bytes at `place` in a held pack (A-864): what git's pack index keeps of an entry, its

@@ -2409,6 +2409,10 @@ fn assert_single_pack_paths_and_no_ofs_delta(
     blobless_counters.whole_repo_filtered_clones, 1,
     "Path B must fire on cold blobless clone"
   );
+  assert!(
+    blobless_counters.single_window_reused > 0,
+    "single-window fast reuse must fire on cold blobless clone; got {blobless_counters:?}"
+  );
   let blobless_objs = unpack_ids_and_kinds(fx.format, &blobless_pack);
   assert!(
     blobless_objs.iter().all(|(_, kind)| *kind != Kind::Blob),

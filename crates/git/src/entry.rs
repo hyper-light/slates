@@ -352,6 +352,50 @@ fn write_offset(offset: u64, out: &mut impl Out) {
   out.put(bytes.get(first..).unwrap_or_default());
 }
 
+/// Format: maximum number of varint bytes encoding an entry's type and 60-bit size (1 first byte
+/// carrying 4 size bits plus 8 continuation bytes of 7 bits each, `gitformat-pack.adoc` 83-93).
+const MAX_TYPE_SIZE_BYTES: usize = 9;
+
+/// Derived: maximum byte length of any pack entry header across all supported object formats
+/// (varint type+size plus the wider of an `OFS_DELTA` offset or a SHA-256 `REF_DELTA` base id).
+pub(crate) const MAX_HEADER_BYTES: usize = MAX_TYPE_SIZE_BYTES
+  + if OFFSET_BYTES_MAX > crate::object_name::MAX_RAW_LEN {
+    OFFSET_BYTES_MAX
+  } else {
+    crate::object_name::MAX_RAW_LEN
+  };
+
+/// Stack-allocated [`Out`] buffer holding one encoded pack entry header with zero heap allocation.
+pub(crate) struct StackHeader {
+  bytes: [u8; MAX_HEADER_BYTES],
+  len: usize,
+}
+
+impl StackHeader {
+  /// Empty stack header buffer.
+  pub(crate) fn new() -> Self {
+    Self {
+      bytes: [0u8; MAX_HEADER_BYTES],
+      len: 0,
+    }
+  }
+
+  /// Bytes written so far.
+  pub(crate) fn as_slice(&self) -> &[u8] {
+    self.bytes.get(..self.len).unwrap_or_default()
+  }
+}
+
+impl Out for StackHeader {
+  fn put(&mut self, slice: &[u8]) {
+    let end = self.len.saturating_add(slice.len());
+    if let Some(dst) = self.bytes.get_mut(self.len..end) {
+      dst.copy_from_slice(slice);
+      self.len = end;
+    }
+  }
+}
+
 /// The most bytes an entry's header takes in a pack whose objects are named in `format`: its type and size (one byte,
 /// then one for each shift git reads a group at), then the longer of the two bases, an offset's ten bytes or a name.
 /// A reader that holds this many bytes of a header has it whole or refused.

@@ -344,9 +344,7 @@ async fn run_remote_upload_on_owner(
       return;
     }
   };
-  let target_bytes = usize::try_from(spec.edge_room)
-    .unwrap_or(slates_git::pktline::MAX_LEN)
-    .max(slates_git::pktline::MAX_LEN);
+  let target_bytes = exchange.cached_chunk_bytes();
   let mut batch = Vec::new();
   let mut sent_first = false;
   loop {
@@ -442,20 +440,69 @@ pub(crate) async fn read_ahead(
   if reads.next.is_some() {
     let _ = crate::state::with_state_counted(|state| let_go_behind(state, resident, reads.next));
   }
-  // The window a read stopped at is pinned to the object under way (`Brought::pinned`): its read may need it wherever
-  // it lies.
-  if let Some(stopped) = reads.stopped
-    && brought_one(stopped, resident, reads.next)
+  let needed = collect_ahead_needed(reads.next, resident);
+  let (stopped_n, ahead_n) = match reads.stopped {
+    Some(stopped) => read_ahead_stopped(stopped, reads.next, needed, resident).await,
+    None => (0, read_ahead_needed(needed, resident).await),
+  };
+  if stopped_n > 0 {
+    let _ = crate::state::with_state_counted(|state| state.count(STOPPED_BROUGHT, stopped_n));
+  }
+  if ahead_n > 0 {
+    let _ = crate::state::with_state_counted(|state| state.count(AHEAD_BROUGHT, ahead_n));
+  }
+  note_peak(resident);
+}
+
+/// Brings back a stopped window together with any look-ahead windows `needed`.
+async fn read_ahead_stopped(
+  stopped: slates_git::store::packed::Waited,
+  next: Option<slates_git::store::packed::Waited>,
+  needed: Vec<slates_git::store::packed::Waited>,
+  resident: &mut crate::vcs_http::git::upload::Resident,
+) -> (u64, u64) {
+  if !needed.is_empty() {
+    return brought_batch_with_stopped(stopped, next, needed, resident).await;
+  }
+  let brought = u64::from(
+    brought_one(stopped, resident, next)
+      .await
+      .is_some_and(|bytes| bytes > 0),
+  );
+  (brought, 0)
+}
+
+/// Brings back look-ahead windows `needed`, pipelining them concurrently when multiple windows are
+/// absent.
+async fn read_ahead_needed(
+  needed: Vec<slates_git::store::packed::Waited>,
+  resident: &mut crate::vcs_http::git::upload::Resident,
+) -> u64 {
+  if needed.len() > 1 {
+    return brought_batch(needed, resident).await;
+  }
+  let mut brought = 0_u64;
+  for waited in needed {
+    if brought_one(waited, resident, None)
       .await
       .is_some_and(|bytes| bytes > 0)
-  {
-    let _ = crate::state::with_state_counted(|state| state.count(STOPPED_BROUGHT, 1));
+    {
+      brought = brought.saturating_add(1);
+    }
   }
-  let Some(next) = reads.next else {
-    note_peak(resident);
-    return;
+  brought
+}
+
+/// Collects the up-to-[`LOOK_AHEAD_WINDOWS`] windows starting at `next` that are not yet tracked
+/// in `resident`.
+fn collect_ahead_needed(
+  next: Option<slates_git::store::packed::Waited>,
+  resident: &crate::vcs_http::git::upload::Resident,
+) -> Vec<slates_git::store::packed::Waited> {
+  let Some(next) = next else {
+    return Vec::new();
   };
-  let needed = crate::state::with_state(|state| {
+  crate::state::with_state(|state| {
     let content = state.vcs_stores.content()?;
     let window = to_u64(content.window()).max(1);
     let first = next.offset.checked_div(window).unwrap_or(0);
@@ -472,20 +519,236 @@ pub(crate) async fn read_ahead(
     )
   })
   .flatten()
-  .unwrap_or_default();
-  let mut windows = 0_u64;
-  for waited in needed {
-    if brought_one(waited, resident, None)
-      .await
-      .is_some_and(|bytes| bytes > 0)
-    {
-      windows = windows.saturating_add(1);
+  .unwrap_or_default()
+}
+
+/// Brings back a stopped window together with look-ahead windows in one concurrent batch, pinning
+/// the stopped window to `next` and counting stopped vs look-ahead bring-backs separately.
+async fn brought_batch_with_stopped(
+  stopped: slates_git::store::packed::Waited,
+  next: Option<slates_git::store::packed::Waited>,
+  mut needed: Vec<slates_git::store::packed::Waited>,
+  resident: &mut crate::vcs_http::git::upload::Resident,
+) -> (u64, u64) {
+  let mut all = Vec::with_capacity(needed.len().saturating_add(1));
+  all.push(stopped);
+  all.append(&mut needed);
+  let plans = plan_ahead_batch(all, resident);
+  if plans.is_empty() {
+    return (0, 0);
+  }
+  let futures: Vec<Option<BringBackFuture>> = plans
+    .iter()
+    .map(|plan| {
+      plan
+        .away
+        .then(|| Box::pin(bring_back_window_within(plan.waited)) as BringBackFuture)
+    })
+    .collect();
+  let results = poll_ahead_futures(futures).await;
+  let (mut stopped_n, mut ahead_n) = (0_u64, 0_u64);
+  for (idx, (plan, res)) in plans.into_iter().zip(results).enumerate() {
+    let AheadFetched::Ready(bytes, pin) = finish_ahead_result(plan.window, plan.pre_pin, res)
+    else {
+      continue;
+    };
+    let is_stopped = idx == 0 && plan.waited == stopped;
+    let again = resident.push(
+      crate::vcs_http::git::upload::Brought {
+        pack: plan.waited.pack,
+        end: plan.end,
+        window: plan.window,
+        pinned: is_stopped.then_some(next).flatten(),
+      },
+      pin,
+    );
+    if bytes > 0 {
+      if is_stopped {
+        stopped_n = stopped_n.saturating_add(1);
+      } else {
+        ahead_n = ahead_n.saturating_add(1);
+      }
+      if again {
+        let _ = crate::state::with_state_counted(|state| state.count(BROUGHT_AGAIN, 1));
+      }
     }
   }
-  if windows > 0 {
-    let _ = crate::state::with_state_counted(|state| state.count(AHEAD_BROUGHT, windows));
+  (stopped_n, ahead_n)
+}
+
+/// Planned look-ahead window pre-pinned before concurrent bring-back in [`brought_batch`].
+struct AheadPlan {
+  waited: slates_git::store::packed::Waited,
+  window: slates_vcs::ContentId,
+  end: u64,
+  away: bool,
+  pre_pin: super::named_objects::ReadPin,
+}
+
+/// Result of fetching one planned look-ahead window.
+enum AheadFetched {
+  Ready(u64, super::named_objects::ReadPin),
+  Refused,
+}
+
+/// Type alias for one in-flight `bring_back_window_within` future in [`brought_batch`].
+type BringBackFuture = core::pin::Pin<
+  Box<
+    dyn core::future::Future<
+        Output = Result<
+          Option<super::read_through::BroughtWindow>,
+          super::read_through::ReadThroughRefused,
+        >,
+      > + Send,
+  >,
+>;
+
+/// Resolves and pre-pins every distinct look-ahead window in `needed` in a single shard state pass
+/// so concurrent bring-back cannot race with eviction.
+fn plan_ahead_batch(
+  needed: Vec<slates_git::store::packed::Waited>,
+  resident: &crate::vcs_http::git::upload::Resident,
+) -> Vec<AheadPlan> {
+  let meta = crate::state::with_state(|state| {
+    let content = state.vcs_stores.content()?;
+    let mut rows = Vec::with_capacity(needed.len());
+    for waited in needed {
+      let Some((window, start, len)) =
+        content.window_holding(&waited.pack, waited.len, waited.offset)
+      else {
+        continue;
+      };
+      if resident.iter().any(|held| held.window == window)
+        || rows.iter().any(|(_, seen, _, _)| *seen == window)
+      {
+        continue;
+      }
+      let away = content.is_away(&window);
+      rows.push((waited, window, start.saturating_add(len), away));
+    }
+    Some(rows)
+  })
+  .flatten()
+  .unwrap_or_default();
+  meta
+    .into_iter()
+    .map(|(waited, window, end, away)| AheadPlan {
+      waited,
+      window,
+      end,
+      away,
+      pre_pin: super::named_objects::pin_windows(vec![window]),
+    })
+    .collect()
+}
+
+/// Polls all in-flight look-ahead window futures concurrently so every window's `PIECE_BYTES`
+/// requests land in `slates-store` in a single batch.
+async fn poll_ahead_futures(
+  mut futures: Vec<Option<BringBackFuture>>,
+) -> Vec<
+  Option<
+    Result<Option<super::read_through::BroughtWindow>, super::read_through::ReadThroughRefused>,
+  >,
+> {
+  let mut results: Vec<
+    Option<
+      Result<Option<super::read_through::BroughtWindow>, super::read_through::ReadThroughRefused>,
+    >,
+  > = (0..futures.len()).map(|_| None).collect();
+  let mut remaining = futures.iter().filter(|slot| slot.is_some()).count();
+  core::future::poll_fn(|cx| {
+    for (idx, slot) in futures.iter_mut().enumerate() {
+      let Some(fut) = slot.as_mut() else {
+        continue;
+      };
+      if let core::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
+        *slot = None;
+        if let Some(dst) = results.get_mut(idx) {
+          *dst = Some(out);
+        }
+        remaining = remaining.saturating_sub(1);
+      }
+    }
+    if remaining == 0 {
+      core::task::Poll::Ready(())
+    } else {
+      core::task::Poll::Pending
+    }
+  })
+  .await;
+  results
+}
+
+/// Finalizes one fetched look-ahead window into [`AheadFetched`], counting refusals identically to
+/// [`bring_back_pinned`].
+fn finish_ahead_result(
+  window: slates_vcs::ContentId,
+  pre_pin: super::named_objects::ReadPin,
+  result: Option<
+    Result<Option<super::read_through::BroughtWindow>, super::read_through::ReadThroughRefused>,
+  >,
+) -> AheadFetched {
+  match result {
+    None => AheadFetched::Ready(0, pre_pin),
+    Some(Ok(Some(brought))) => AheadFetched::Ready(brought.len, brought.pin),
+    Some(Ok(None)) => {
+      if window_resident(&window) {
+        AheadFetched::Ready(0, pre_pin)
+      } else {
+        AheadFetched::Refused
+      }
+    }
+    Some(Err(_)) => {
+      let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
+      AheadFetched::Refused
+    }
   }
-  note_peak(resident);
+}
+
+/// Brings back multiple look-ahead windows (`LOOK_AHEAD_WINDOWS = 2`) concurrently, pipelining
+/// their `slates-store` piece reads into a single cross-thread round-trip, then records them in
+/// `resident` in order.
+async fn brought_batch(
+  needed: Vec<slates_git::store::packed::Waited>,
+  resident: &mut crate::vcs_http::git::upload::Resident,
+) -> u64 {
+  let plans = plan_ahead_batch(needed, resident);
+  if plans.is_empty() {
+    return 0;
+  }
+  let futures: Vec<Option<BringBackFuture>> = plans
+    .iter()
+    .map(|plan| {
+      plan
+        .away
+        .then(|| Box::pin(bring_back_window_within(plan.waited)) as BringBackFuture)
+    })
+    .collect();
+  let results = poll_ahead_futures(futures).await;
+  let mut windows = 0_u64;
+  for (plan, res) in plans.into_iter().zip(results) {
+    let AheadFetched::Ready(bytes, pin) = finish_ahead_result(plan.window, plan.pre_pin, res)
+    else {
+      continue;
+    };
+    let again = resident.push(
+      crate::vcs_http::git::upload::Brought {
+        pack: plan.waited.pack,
+        end: plan.end,
+        window: plan.window,
+        pinned: None,
+      },
+      pin,
+    );
+    if bytes > 0 {
+      windows = windows.saturating_add(1);
+      if again {
+        let _ = crate::state::with_state_counted(|state| state.count(BROUGHT_AGAIN, 1));
+      }
+    }
+  }
+  windows
 }
 
 /// Format: the most windows one fetch's answer held brought back at once (A-864 piece 3: a turn's look-ahead and the
@@ -1340,6 +1603,8 @@ fn release_fork(state: &mut ShardState, id: RepositoryId, stamp: (u64, u64)) {
   let fork = forks.remove(at);
   if forks.is_empty() {
     state.vcs_stores.git_forks.remove(&id);
+    super::git_derive::wake_behind(state, id);
+    super::paths::whole_build::wake_for_repo(state, id);
   }
   // Propagate any newly-learned zlib levels back to the live repository so subsequent generations
   // inherit them without re-sampling all ten zlib levels.
@@ -1651,11 +1916,14 @@ pub(crate) const DIRECT_PACK_STREAMS: &str = "vcs_store.git_upload.direct_pack_s
 /// Counter: cold filtered clones planned directly from `Repository::kinds` (Path B). Format: a counter name.
 pub(crate) const WHOLE_REPO_FILTERED_CLONES: &str =
   "vcs_store.git_upload.whole_repo_filtered_clones";
+/// Counter: packed entries reused in one step directly from a cached `ContentStore` window.
+/// Format: a counter name.
+pub(crate) const SINGLE_WINDOW_REUSED: &str = "vcs_store.git_upload.single_window_reused";
 
 /// Counters: the paths a fetch's stream sent its objects by (`slates_git::store::UploadCounters`, A-859; main 01a20182's
 /// order of 2026-11-22 04:53), counted on its shard as each step of its answer writes, so the daemon's status says which
 /// path a clone's objects took, a clone cut short too. Format: each a counter name and the stream's count it adds.
-pub(crate) const STREAM_COUNTED: [StreamCount; 20] = [
+pub(crate) const STREAM_COUNTED: [StreamCount; 21] = [
   ("vcs_store.git_upload.parts_copied", |c| c.parts_copied),
   ("vcs_store.git_upload.parts_by_entry", |c| c.parts_by_entry),
   ("vcs_store.git_upload.entries_judged", |c| c.entries_judged),
@@ -1682,6 +1950,7 @@ pub(crate) const STREAM_COUNTED: [StreamCount; 20] = [
   ("vcs_store.git_upload.stops", |c| c.stops),
   (DIRECT_PACK_STREAMS, |c| c.direct_pack_streams),
   (WHOLE_REPO_FILTERED_CLONES, |c| c.whole_repo_filtered_clones),
+  (SINGLE_WINDOW_REUSED, |c| c.single_window_reused),
 ];
 
 /// Counter: deflate states the shard's thread made, none kept to take (A-868, `slates_git::store::deflaters`): O(the

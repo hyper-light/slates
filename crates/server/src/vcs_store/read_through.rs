@@ -224,6 +224,150 @@ impl BroughtBack {
   }
 }
 
+/// Computes `(offset, expected_len)` for every [`slates_store::store::PIECE_BYTES`] chunk
+/// covering `start..end`.
+fn piece_offsets(start: u64, end: u64) -> Vec<(u64, usize)> {
+  let step = u64::try_from(slates_store::store::PIECE_BYTES)
+    .unwrap_or(1)
+    .max(1);
+  let mut offsets = Vec::new();
+  let mut at = start;
+  while at < end {
+    let want = usize::try_from(end.saturating_sub(at).min(step)).unwrap_or(usize::MAX);
+    offsets.push((at, want));
+    at = at.saturating_add(step);
+  }
+  offsets
+}
+
+/// Type alias for one in-flight `StoreHandle::piece` future.
+type PieceFuture<'a> = core::pin::Pin<
+  Box<
+    dyn core::future::Future<Output = Result<Option<Vec<u8>>, slates_store::owner::OwnerError>>
+      + Send
+      + 'a,
+  >,
+>;
+
+/// Polls every still-pending piece future once, recording ready pieces into `out` and returning an
+/// error immediately on any owner error or missing/empty piece.
+fn poll_pending_pieces(
+  pending: &mut [Option<PieceFuture<'_>>],
+  offsets: &[(u64, usize)],
+  out: &mut [Option<Vec<u8>>],
+  remaining: &mut usize,
+  cx: &mut core::task::Context<'_>,
+) -> Result<(), ReadThroughRefused> {
+  for (idx, slot) in pending.iter_mut().enumerate() {
+    let Some(fut) = slot.as_mut() else {
+      continue;
+    };
+    let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) else {
+      continue;
+    };
+    *slot = None;
+    let at = offsets.get(idx).map_or(0, |(offset, _)| *offset);
+    let piece = res
+      .map_err(|refused| ReadThroughRefused::Owner(format!("{refused:?}")))?
+      .filter(|piece| !piece.is_empty())
+      .ok_or(ReadThroughRefused::Missing { at })?;
+    if let Some(dst) = out.get_mut(idx) {
+      *dst = Some(piece);
+    }
+    *remaining = remaining.saturating_sub(1);
+  }
+  Ok(())
+}
+
+/// Fetches all pieces in `offsets` concurrently over `disk` so all `<= 4` piece requests for a
+/// 256 KiB window land in `slates-store` in a single batch instead of 4 sequential round-trips.
+async fn fetch_pieces_concurrent(
+  disk: &slates_store::owner::StoreHandle,
+  (identity, total_len): (slates_vcs::ContentId, u64),
+  offsets: &[(u64, usize)],
+) -> Result<Vec<Vec<u8>>, ReadThroughRefused> {
+  #[cfg(test)]
+  if TEST_UNANSWERED.with(core::cell::Cell::get) {
+    std::future::pending::<()>().await;
+  }
+  let mut pending: Vec<Option<PieceFuture<'_>>> = offsets
+    .iter()
+    .map(|&(at, _)| Some(Box::pin(disk.piece(identity.0, total_len, at)) as PieceFuture<'_>))
+    .collect();
+  let mut out: Vec<Option<Vec<u8>>> = vec![None; offsets.len()];
+  let mut remaining = offsets.len();
+  core::future::poll_fn(|cx| {
+    if let Err(err) = poll_pending_pieces(&mut pending, offsets, &mut out, &mut remaining, cx) {
+      return core::task::Poll::Ready(Err(err));
+    }
+    if remaining == 0 {
+      let pieces = core::mem::take(&mut out).into_iter().flatten().collect();
+      core::task::Poll::Ready(Ok(pieces))
+    } else {
+      core::task::Poll::Pending
+    }
+  })
+  .await
+}
+
+/// Assembles concurrently fetched pieces into `bytes`, returning the first byte offset that still
+/// needs reading if any piece came back shorter than expected (or `end` when complete).
+fn assemble_pieces(
+  pieces: &[Vec<u8>],
+  offsets: &[(u64, usize)],
+  start: u64,
+  bytes: &mut Vec<u8>,
+) -> u64 {
+  let mut at = start;
+  for (piece, &(_, want)) in pieces.iter().zip(offsets) {
+    let take = want.min(piece.len());
+    bytes.extend_from_slice(piece.get(..take).unwrap_or_default());
+    at = at.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+    if take < want {
+      break;
+    }
+  }
+  at
+}
+
+/// Reads `[start, start + len)` of landed pack `identity` (`total_len` bytes) from `disk`,
+/// pipelining all `PIECE_BYTES` chunks concurrently under one [`patience_ns`] budget and falling
+/// back to sequential [`piece_within`] only if a piece returns short.
+async fn read_window_bytes(
+  disk: &slates_store::owner::StoreHandle,
+  (identity, total_len): (slates_vcs::ContentId, u64),
+  (start, len): (u64, u64),
+) -> Result<Vec<u8>, ReadThroughRefused> {
+  let end = start.saturating_add(len);
+  let mut bytes = Vec::new();
+  bytes
+    .try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX))
+    .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted))?;
+  let offsets = piece_offsets(start, end);
+  let pieces = match slates_rt::futures::within(
+    patience_ns(),
+    fetch_pieces_concurrent(disk, (identity, total_len), &offsets),
+  )
+  .await
+  {
+    Ok(Some(res)) => res?,
+    Ok(None) => {
+      let _ = with_state(|state| state.count(UNANSWERED, 1));
+      return Err(ReadThroughRefused::Unanswered { at: start });
+    }
+    Err(refused) => return Err(ReadThroughRefused::Owner(format!("{refused:?}"))),
+  };
+  let mut at = assemble_pieces(&pieces, &offsets, start, &mut bytes);
+  while at < end {
+    let piece = piece_within(disk, (identity, total_len, at)).await?;
+    let want = usize::try_from(end.saturating_sub(at)).unwrap_or(usize::MAX);
+    let taken = piece.get(..want.min(piece.len())).unwrap_or_default();
+    bytes.extend_from_slice(taken);
+    at = at.saturating_add(u64::try_from(taken.len()).unwrap_or(u64::MAX));
+  }
+  Ok(bytes)
+}
+
 /// [`bring_back`], naming the window it brought back, its bytes and its reader's pin; none where it is back already. A
 /// window brought back is cached by the repository whose git store holds its pack, within its grant
 /// (`vcs_share::read_backs`), pinned first so no let-go there takes it before its reader reads it (module docs, "Held
@@ -245,19 +389,7 @@ pub(crate) async fn bring_back_window(
   let Some((disk, identity, (window, start, len))) = found else {
     return Ok(None);
   };
-  let end = start.saturating_add(len);
-  let mut bytes = Vec::new();
-  bytes
-    .try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX))
-    .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted))?;
-  let mut at = start;
-  while at < end {
-    let piece = piece_within(&disk, (identity, waited.len, at)).await?;
-    let want = usize::try_from(end.saturating_sub(at)).unwrap_or(usize::MAX);
-    let taken = piece.get(..want.min(piece.len())).unwrap_or_default();
-    bytes.extend_from_slice(taken);
-    at = at.saturating_add(u64::try_from(taken.len()).unwrap_or(u64::MAX));
-  }
+  let bytes = read_window_bytes(&disk, (identity, waited.len), (start, len)).await?;
   with_state(|state| {
     let put = crate::vcs_store::within_budget(state, len, |stores| {
       let content = stores.content_mut().ok_or(ReadThroughRefused::NoStore)?;

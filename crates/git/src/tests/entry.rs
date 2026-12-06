@@ -430,3 +430,45 @@ proptest! {
     prop_assert_eq!(admission.left(), 0);
   }
 }
+
+/// R4 / R5: do encode the largest whole, OFS_DELTA, and SHA-256 REF_DELTA headers into
+/// [`StackHeader`] and compare against `Vec<u8>` output. Expect: [`MAX_HEADER_BYTES`] equals
+/// `longest_header(ObjectFormat::Sha256)` and every encoded header is byte-identical.
+#[test]
+fn stack_header_matches_longest_sha256_header_and_encodes_all_forms() {
+  assert_eq!(
+    super::MAX_HEADER_BYTES,
+    super::longest_header(ObjectFormat::Sha256)
+  );
+  let sha256_base = ObjectId::from_bytes(ObjectFormat::Sha256, &[0xAB; 32]).unwrap();
+  let cases = [
+    (
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: (1 << 60) - 1,
+      },
+      PACK_HEADER_LEN,
+    ),
+    (
+      Header {
+        representation: Representation::OfsDelta {
+          base: PACK_HEADER_LEN,
+        },
+        size: (1 << 60) - 1,
+      },
+      u64::MAX,
+    ),
+    (
+      Header {
+        representation: Representation::RefDelta { base: sha256_base },
+        size: (1 << 60) - 1,
+      },
+      PACK_HEADER_LEN,
+    ),
+  ];
+  for (header, at) in cases {
+    let mut stack = super::StackHeader::new();
+    write(header, at, &mut stack).unwrap();
+    assert_eq!(stack.as_slice(), written(header, at).as_slice());
+  }
+}

@@ -882,7 +882,7 @@ impl<L: StoreLender> Upload<L> {
   /// step quantum) bounded by one shard arena region (`DaemonConfig::large_class_bytes`, derived
   /// from measured syscall/fault amortization) and floored at one client edge region
   /// (`Bounds::room`, at least one full Git pkt-line `MAX_LEN`).
-  fn cached_chunk_bytes(&self) -> usize {
+  pub(crate) fn cached_chunk_bytes(&self) -> usize {
     let floor = usize::try_from(self.edge_room)
       .unwrap_or(MAX_LEN)
       .max(MAX_LEN);
@@ -892,6 +892,25 @@ impl<L: StoreLender> Upload<L> {
       arena_region.min(copy_slice).max(floor)
     })
     .unwrap_or(floor)
+  }
+
+  /// Derived live-turn byte ceiling aligned to whole Git pkt-lines (`MAX_LEN`): matches the
+  /// `LOOK_AHEAD_WINDOWS` content-store window batch brought resident ahead of each turn (e.g.
+  /// `2 × 256 KiB = 524,288 B` -> `8 × 65,520 B = 524,160 B` so a turn drains both look-ahead
+  /// windows without overrunning by 128 B into an unfetched 3rd window), falling back to
+  /// [`Self::cached_chunk_bytes`] when no shard content store is mounted.
+  fn live_turn_target_bytes(&self) -> usize {
+    let look_ahead_bytes = crate::state::with_state(|state| {
+      state.vcs_stores.content().map(|content| {
+        usize::try_from(crate::vcs_store::upload::LOOK_AHEAD_WINDOWS)
+          .unwrap_or(1)
+          .saturating_mul(content.window())
+      })
+    })
+    .flatten()
+    .unwrap_or_else(|| self.cached_chunk_bytes());
+    let target_packets = look_ahead_bytes.checked_div(MAX_LEN).unwrap_or(1).max(1);
+    target_packets.saturating_mul(MAX_LEN)
   }
 
   /// Resolves `GET info/refs?service=git-upload-pack` from `EdgeCache`, remote owner, or live store.
@@ -1136,6 +1155,7 @@ impl<L: StoreLender> Upload<L> {
   /// Runs one live owner-shard upload-pack reply turn, teeing raw framed bytes into `pack_capture`
   /// when capturing a cacheable fresh fetch.
   async fn reply_live(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
+    let target_bytes = self.live_turn_target_bytes();
     let Self {
       lender,
       repository,
@@ -1158,11 +1178,15 @@ impl<L: StoreLender> Upload<L> {
     let streaming_pack = made.pack_source().is_some();
     let start = slates_rt::futures::now_ns();
     let quantum = slates_rt::futures::step_budget_ns().unwrap_or(0);
+    let ceiling = slates_rt::futures::step_ceiling_ns()
+      .unwrap_or(quantum)
+      .min(*keepalive_ns)
+      .max(quantum);
     let step = |served: &Served<'_>, packs: &mut L::Packs| {
       step_within_quantum::<L>(
         (made, served, packs),
         (admission, out, before),
-        (start, quantum),
+        (start, quantum, ceiling, target_bytes),
       )
     };
     let written = match generation.as_ref() {
@@ -1245,9 +1269,10 @@ fn settle_pack_capture(capture: &mut Option<super::cache::PackWriteGuard>, succe
   }
 }
 
-/// Drives `made.write_within` inside one shard lend until `out` reaches a full pkt-line
-/// (`MAX_LEN`), one shard quantum elapses (so accept loops and sibling tasks are never starved
-/// behind multi-millisecond bursts), or the answer ends/pauses for room or a let-go window.
+/// Drives `made.write_within` inside one shard lend until `out` reaches `target_bytes`
+/// (`cached_chunk_bytes`), one shard quantum elapses while another task waits on the shard (so
+/// accept loops and sibling requests are never starved), `ceiling` elapses, or the answer
+/// ends/pauses for room or a let-go window (A-783 pacing, matching `vcs_http/hg.rs`).
 fn step_within_quantum<L: StoreLender>(
   (made, served, packs): (
     &mut Answer<<L::Packs as PackSource>::Pack>,
@@ -1255,11 +1280,11 @@ fn step_within_quantum<L: StoreLender>(
     &mut L::Packs,
   ),
   (admission, out, before): (&mut Admission, &mut Vec<u8>, usize),
-  (start, quantum): (u64, u64),
+  (start, quantum, ceiling, target_bytes): (u64, u64, u64, usize),
 ) -> Written {
   let _waiting = crate::vcs_store::WaitingScope::enter(served.repository);
   loop {
-    let left = MAX_LEN.saturating_sub(out.len().saturating_sub(before));
+    let left = target_bytes.saturating_sub(out.len().saturating_sub(before));
     if left == 0 {
       return Written::More;
     }
@@ -1271,15 +1296,18 @@ fn step_within_quantum<L: StoreLender>(
       || made.held_away().is_some()
       || stopped_pack
       || quantum == 0
-      || slates_rt::futures::now_ns().saturating_sub(start) >= quantum
     {
+      return written;
+    }
+    let elapsed = slates_rt::futures::now_ns().saturating_sub(start);
+    if elapsed >= quantum && (slates_rt::futures::others_waiting() || elapsed >= ceiling) {
       return written;
     }
   }
 }
 
 /// Before an answer's next turn (A-864 pieces 2 and 3): the windows its pack reads next brought back first, off the
-/// turn, so the turn never meets one let go; those its cursor has passed let go again.
+/// turn, so the turn never meets one let go; those its cursor has passed let go again inside `lender.read_ahead`.
 async fn read_ahead_of<L: StoreLender>(
   lender: &mut L,
   made: &Answer<<L::Packs as PackSource>::Pack>,
@@ -1287,8 +1315,8 @@ async fn read_ahead_of<L: StoreLender>(
 ) {
   if let Some(pack) = made.pack_source() {
     let reads = L::pack_reads(pack);
-    if reads.next.is_some() {
-      lender.let_go_behind(resident, reads.next);
+    if reads.next.is_none() && reads.stopped.is_none() {
+      return;
     }
     lender.read_ahead(reads, resident).await;
   }

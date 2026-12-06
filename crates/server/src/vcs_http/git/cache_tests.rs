@@ -2861,3 +2861,78 @@ fn derived_edge_sizing_and_poller_restart_hold() {
   assert_ls_refs_status_all_shards(port, &repo, READER_TOKEN, &ls_all, 403);
   daemon.stop();
 }
+
+/// R4 / R5 (W4-B v2 RSS): do fill slot 0 of a two-slot `EdgeCache` at `gen0`, advance the
+/// partition generation (simulating an incremental push invalidating slot 0), then capture a new
+/// pack key at `gen1`. Expect: the stale slot 0 is reclaimed in place instead of faulting in
+/// virgin slot 1, zero live evictions are counted, and the new pack reads back byte-identical.
+#[test]
+fn stale_pack_slot_is_reclaimed_before_virgin_empty_slot() {
+  let caches = EdgeCache::create_sized(1, (2, 4096), (2, 4096), 4096, 4).expect("edge cache");
+  let cache = caches.into_iter().next().expect("shard 0");
+  let gen0 = cache.partition_gen(0);
+  let repo_id = RepositoryId { bytes: [9u8; 16] };
+  let make_key = |seed: u8| {
+    let oid = Hasher::raw(GitFormat::Sha1)
+      .name(Kind::Blob, &[seed])
+      .expect("hash");
+    let req = fetch_body(&[oid], Some(1), false);
+    PackCacheKey::parse(
+      repo_id,
+      slates_git::http::Version::V2,
+      GitFormat::Sha1,
+      ALL_REFS_VISIBLE,
+      &req,
+      ORACLE_ROOM,
+    )
+    .expect("cacheable key")
+  };
+  let k1 = make_key(1);
+  let k2 = make_key(2);
+
+  let profile = crate::daemon::test_profile();
+  let mut rt_config =
+    slates_rt::RuntimeConfig::from_profile(&profile, 32, 32, crate::daemon::LIVENESS_BUDGET_NS);
+  rt_config.shards = 1;
+  let rt = slates_rt::Runtime::start(&rt_config).expect("runtime");
+  let s0 = rt.shard_ids()[0];
+  let (tx, rx) = std::sync::mpsc::channel();
+  rt.spawn_on(s0, async move {
+    let _ = super::keep_cache_here(cache);
+    let mut g1 = super::try_begin_pack(&k1, 0, gen0).expect("slot for k1");
+    let slot1 = g1.slot;
+    g1.append(b"stale-pack");
+    assert!(g1.finish());
+
+    let gen1 = super::cache_here()
+      .expect("cache")
+      .with(|c| c.bump_partition_gen(0))
+      .expect("gen1");
+    assert!(gen1 > gen0);
+
+    let mut g2 = super::try_begin_pack(&k2, 0, gen1).expect("slot for k2");
+    let slot2 = g2.slot;
+    g2.append(b"fresh-pack-v2");
+    assert!(g2.finish());
+
+    let read = super::try_open_pack(&k2, 0, gen1).expect("k2 readable");
+    let mut out = Vec::new();
+    let _ = read.copy_chunk(0, 1024, &mut out).expect("copy k2");
+    drop(read);
+    let evictions = counters_here().git_pack_cache_evictions;
+    let _ = tx.send((slot1, slot2, out, evictions));
+  })
+  .expect("spawn");
+  let (slot1, slot2, out, evictions) = rx.recv_timeout(SOCKET_TIMEOUT).expect("done");
+  let _ = rt.shutdown();
+
+  assert_eq!(
+    slot2, slot1,
+    "stale slot must be reclaimed before faulting a virgin empty slot"
+  );
+  assert_eq!(
+    evictions, 0,
+    "reclaiming a stale slot is not a live eviction"
+  );
+  assert_eq!(out, b"fresh-pack-v2");
+}

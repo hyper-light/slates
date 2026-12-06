@@ -55,14 +55,21 @@ pub(crate) const TURNS_YIELDED: &str = "vcs_store.git_derive.turns_yielded";
 /// it gave the shard's other tasks, which a slow host's tasks ask more of. Format: a counter name.
 pub(crate) const READ_TURNS_YIELDED: &str = "vcs_store.git_derive.read_turns_yielded";
 
-/// The derivations under way, one a repository (the module doc's bounds), and the repositories a task derives behind a
-/// push ([`derive_behind`]).
+/// The derivations under way, one a repository (the module doc's bounds), the repositories a task
+/// derives behind a push ([`derive_behind`]), active foreground readers, and wakers of background
+/// derivations parked while a live fetch holds a generation fork on the same repository.
 #[derive(Default)]
 pub(crate) struct Derivings(
   BTreeMap<RepositoryId, Deriving>,
   BTreeSet<RepositoryId>,
   BTreeMap<RepositoryId, u64>,
+  BTreeMap<RepositoryId, std::task::Waker>,
 );
+
+/// Counter: background [`derive_behind`] runs parked event-driven while a live fetch held a
+/// generation fork on the same repository, preventing shard contention on cold clones.
+/// Format: a counter name.
+pub(crate) const BEHIND_DEFERRED: &str = "vcs_store.git_derive.behind_deferred";
 
 /// Counter: a derivation behind a push that stopped because a reader came to drive it ([`derive_behind`]): the reader
 /// turns the derivation kept under way alone. Format: a counter name.
@@ -306,9 +313,38 @@ pub(crate) fn progress_epoch(state: &ShardState, id: RepositoryId) -> Option<u64
     .map(Deriving::progress_epoch)
 }
 
+/// Wakes a background [`derive_behind`] task parked while a live fetch held a generation fork on
+/// `id`.
+pub(crate) fn wake_behind(state: &mut ShardState, id: RepositoryId) {
+  if let Some(waker) = state.vcs_stores.derivings.3.remove(&id) {
+    waker.wake();
+  }
+}
+
 /// Drops repository `id`'s derivation under way, if any: its repository is freed.
 pub(crate) fn abandon(state: &mut ShardState, id: RepositoryId) {
   state.vcs_stores.derivings.0.remove(&id);
+  wake_behind(state, id);
+}
+
+/// Gives back the repository's delta-base cache populated by [`derive_behind`] once the background
+/// derivation ends with no active foreground reader, encoding, or push intake on `id`, preventing
+/// idle `reading.recent` memory from inflating peak RSS on subsequent clones.
+fn release_behind_recent(state: &mut ShardState, id: RepositoryId) {
+  if state.vcs_stores.derivings.2.contains_key(&id)
+    || super::git_encode::ahead_under_way(state, id)
+    || super::git_encode::claim_under_way(state, id)
+    || crate::vcs_share::intakes_live(id) > 0
+  {
+    return;
+  }
+  let recent = state.vcs_stores.git(id).map_or(0, |(content, store)| {
+    store.repository.let_go_recent(content)
+  });
+  if recent > 0 {
+    state.count(super::git_encode::GIVEN_BACK_IDLE, recent);
+  }
+  super::settle(state);
 }
 
 /// Derives repository `id`'s versions behind a push of it as the push ends (main 01a20182's order of 2026-11-25: a first
@@ -335,8 +371,10 @@ pub(crate) fn derive_behind(state: &mut ShardState, id: RepositoryId) {
     derive_bringing_back(id, &mut brought, Driver::Behind).await;
     brought.let_go();
     let _ = crate::state::with_state_counted(|state| {
-      super::release_excess_extents(state);
       state.vcs_stores.derivings.1.remove(&id);
+      state.vcs_stores.derivings.3.remove(&id);
+      release_behind_recent(state, id);
+      super::release_excess_extents(state);
     });
   };
   match slates_rt::futures::spawn(behind) {
@@ -361,6 +399,7 @@ pub(crate) async fn derive_for_read(id: RepositoryId) {
   let _ = crate::state::with_state_counted(|state| {
     let readers = state.vcs_stores.derivings.2.entry(id).or_default();
     *readers = readers.saturating_add(1);
+    wake_behind(state, id);
   });
   let mut brought = super::read_through::BroughtBack::default();
   derive_bringing_back(id, &mut brought, Driver::Reader).await;
@@ -396,8 +435,47 @@ enum Driver {
   Behind,
 }
 
+/// Parks a background [`derive_behind`] task event-driven while any live fetch holds a generation
+/// fork (`git_forks`) on `id`, waking via [`wake_behind`] when the last fetch's fork drops, a
+/// foreground [`derive_for_read`] arrives, or the repository is abandoned.
+async fn wait_for_live_fetches(id: RepositoryId) {
+  let mut counted = false;
+  std::future::poll_fn(|cx| {
+    let ready = crate::state::with_state_counted(|state| {
+      let handed = state
+        .vcs_stores
+        .derivings
+        .2
+        .get(&id)
+        .is_some_and(|readers| *readers > 0);
+      if handed || state.vcs_stores.git_ref(id).is_none() {
+        state.vcs_stores.derivings.3.remove(&id);
+        return true;
+      }
+      if state.vcs_stores.git_forks.contains_key(&id) {
+        if !counted {
+          state.count(BEHIND_DEFERRED, 1);
+          counted = true;
+        }
+        state.vcs_stores.derivings.3.insert(id, cx.waker().clone());
+        return false;
+      }
+      state.vcs_stores.derivings.3.remove(&id);
+      true
+    })
+    .unwrap_or(true);
+    if ready {
+      std::task::Poll::Ready(())
+    } else {
+      std::task::Poll::Pending
+    }
+  })
+  .await;
+}
+
 /// [`derive_for_read`]'s and [`derive_behind`]'s turns, each window brought back kept in `brought`; the task behind a push
-/// stopping before a turn where a reader drives the repository, counted [`BEHIND_HANDED`].
+/// stopping before a turn where a reader drives the repository, counted [`BEHIND_HANDED`], and parking event-driven
+/// while a live fetch holds a generation fork on the repository.
 async fn derive_bringing_back(
   id: RepositoryId,
   brought: &mut super::read_through::BroughtBack,
@@ -406,6 +484,9 @@ async fn derive_bringing_back(
   // The window the last bring-back put back, pinned until the next turn has read it (`read_through::Reading`).
   let mut reading = super::read_through::Reading::default();
   loop {
+    if driver == Driver::Behind {
+      wait_for_live_fetches(id).await;
+    }
     let step = crate::state::with_state_counted(|state| {
       if driver == Driver::Behind
         && state
