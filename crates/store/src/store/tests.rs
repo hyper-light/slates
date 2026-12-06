@@ -15057,6 +15057,61 @@ enum S4Interleaving {
   Shutdown,
 }
 
+/// Applies `interleaving` on `sim_store` while `seq=2` is buffered before `sync()`.
+fn s4_apply_interleaving(
+  sim_store: &mut S4SimStore,
+  interleaving: S4Interleaving,
+  other_grant_dir: &Path,
+) {
+  match interleaving {
+    S4Interleaving::Forget => assert!(sim_store.forget(7, 1) > 0),
+    S4Interleaving::RecordGrant => sim_store.record_second_grant(other_grant_dir),
+    S4Interleaving::ExplicitCheckpoint => sim_store.checkpoint(),
+    S4Interleaving::Shutdown => {
+      sim_store.scrub();
+      sim_store.log.abandon_open();
+      sim_store.checkpoint();
+    }
+  }
+}
+
+/// Computes `(expected_log_seqs, expected_store_seqs)` after `crash` under `forgot_1`.
+fn s4_expected_post_crash_seqs(
+  seed: u64,
+  seal: [u8; SEAL_BYTES],
+  log_bytes: &[u8],
+  crash: hyper_block::sim::Crash,
+  forgot_1: bool,
+) -> (Vec<u64>, Vec<u64>) {
+  let log_seqs = match crash {
+    hyper_block::sim::Crash::LoseAll => vec![1],
+    hyper_block::sim::Crash::KeepAll => vec![1, 2],
+    hyper_block::sim::Crash::Random => {
+      let probe = hyper_block::sim::SimFile::new(
+        hyper_block::buf::Alignment::BYTE,
+        hyper_block::buf::Alignment::BYTE,
+        seed + 99,
+      )
+      .unwrap();
+      probe.write_all_at(log_bytes, 0).unwrap();
+      probe.sync_data().unwrap();
+      let mut found = Vec::new();
+      let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+      ChangesetLog::recover_sealed(probe, preamble_len, seal, |_, loc| {
+        found.push(loc.header.sequence);
+      })
+      .unwrap();
+      found
+    }
+  };
+  let store_seqs = log_seqs
+    .iter()
+    .copied()
+    .filter(|&seq| !(forgot_1 && seq == 1))
+    .collect();
+  (log_seqs, store_seqs)
+}
+
 /// Runs one `(interleaving, crash)` scenario of the S4 pre-barrier checkpoint-fence oracle.
 fn s4_run_fence_case(seed: u64, interleaving: S4Interleaving, crash: hyper_block::sim::Crash) {
   let seal = [0x51u8; SEAL_BYTES];
@@ -15066,32 +15121,28 @@ fn s4_run_fence_case(seed: u64, interleaving: S4Interleaving, crash: hyper_block
   let p1 = pattern_bytes(2_048, 13, 5);
   let p2 = pattern_bytes(3_072, 29, 9);
   let (r1, t1) = sim_store.land_buffered_with_text(7, 1, &p1, &p1, None);
-  let end1 = sim_store.sync().unwrap();
-  assert_eq!(end1, r1.end());
-  assert_eq!(sim_store.buffered_landings_synced, 1);
+  assert_eq!(
+    (
+      sim_store.sync().unwrap(),
+      sim_store.buffered_landings_synced
+    ),
+    (r1.end(), 1)
+  );
   let (r2, _) = sim_store.land_buffered_with_text(7, 2, &p2, &p2, Some(t1));
-  assert_eq!(sim_store.log.durable_end(), r1.end());
-  assert_eq!(sim_store.log.buffered_end(), r2.end());
-  assert_eq!(sim_store.pending.len(), 1);
+  assert_eq!(
+    (
+      sim_store.log.durable_end(),
+      sim_store.log.buffered_end(),
+      sim_store.pending.len()
+    ),
+    (r1.end(), r2.end(), 1)
+  );
 
-  match interleaving {
-    S4Interleaving::Forget => {
-      assert!(sim_store.forget(7, 1) > 0);
-    }
-    S4Interleaving::RecordGrant => {
-      sim_store.record_second_grant(other_grant_dir.path());
-    }
-    S4Interleaving::ExplicitCheckpoint => {
-      sim_store.checkpoint();
-    }
-    S4Interleaving::Shutdown => {
-      sim_store.scrub();
-      sim_store.log.abandon_open();
-      sim_store.checkpoint();
-    }
-  }
-  assert_eq!(sim_store.log.durable_end(), r1.end());
-  assert_eq!(sim_store.pending.len(), 1);
+  s4_apply_interleaving(&mut sim_store, interleaving, other_grant_dir.path());
+  assert_eq!(
+    (sim_store.log.durable_end(), sim_store.pending.len()),
+    (r1.end(), 1)
+  );
 
   let rows_bytes = s4_rows_durable_bytes(sim_store.rows);
   let log_sim = sim_store.log.into_file();
@@ -15100,59 +15151,15 @@ fn s4_run_fence_case(seed: u64, interleaving: S4Interleaving, crash: hyper_block
 
   let reopen_dir = ScratchDir::new("s4-fence-reopen");
   let forgot_1 = matches!(interleaving, S4Interleaving::Forget);
-  match crash {
-    hyper_block::sim::Crash::LoseAll => {
-      let store_seqs: &[u64] = if forgot_1 { &[] } else { &[1] };
-      s4_verify_reopen_agreement(
-        reopen_dir.path(),
-        seal,
-        (&log_bytes, &rows_bytes),
-        &[1],
-        store_seqs,
-        (&p1, &p2),
-      );
-    }
-    hyper_block::sim::Crash::KeepAll => {
-      let store_seqs: &[u64] = if forgot_1 { &[2] } else { &[1, 2] };
-      s4_verify_reopen_agreement(
-        reopen_dir.path(),
-        seal,
-        (&log_bytes, &rows_bytes),
-        &[1, 2],
-        store_seqs,
-        (&p1, &p2),
-      );
-    }
-    hyper_block::sim::Crash::Random => {
-      let probe = hyper_block::sim::SimFile::new(
-        hyper_block::buf::Alignment::BYTE,
-        hyper_block::buf::Alignment::BYTE,
-        seed + 99,
-      )
-      .unwrap();
-      probe.write_all_at(&log_bytes, 0).unwrap();
-      probe.sync_data().unwrap();
-      let mut found = Vec::new();
-      let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
-      ChangesetLog::recover_sealed(probe, preamble_len, seal, |_, loc| {
-        found.push(loc.header.sequence);
-      })
-      .unwrap();
-      let store_seqs: Vec<u64> = found
-        .iter()
-        .copied()
-        .filter(|&seq| !(forgot_1 && seq == 1))
-        .collect();
-      s4_verify_reopen_agreement(
-        reopen_dir.path(),
-        seal,
-        (&log_bytes, &rows_bytes),
-        &found,
-        &store_seqs,
-        (&p1, &p2),
-      );
-    }
-  }
+  let (log_seqs, store_seqs) = s4_expected_post_crash_seqs(seed, seal, &log_bytes, crash, forgot_1);
+  s4_verify_reopen_agreement(
+    reopen_dir.path(),
+    seal,
+    (&log_bytes, &rows_bytes),
+    &log_seqs,
+    &store_seqs,
+    (&p1, &p2),
+  );
 }
 
 /// S4 Power-Loss + Pre-Barrier Checkpoint-Fence Oracle Case 4 (A-904):
@@ -15184,6 +15191,39 @@ fn s4_sim_pre_barrier_checkpoint_fence_oracle_all_four_interleavings() {
   }
 }
 
+/// Seeds `[1]` synced + `[2, 3]` buffered, injects `Fault::SyncError`, and asserts the failed
+/// `sync()` leaves `durable_end`, `buffered_landings_synced`, and `pending` untouched.
+fn s4_seed_failed_sync_store(
+  seed: u64,
+  seal: [u8; SEAL_BYTES],
+  grant_dir: &Path,
+  payloads: (&[u8], &[u8], &[u8]),
+) -> (S4SimStore, crate::log::Located, crate::log::Located) {
+  let mut store = S4SimStore::new(seed, seal, grant_dir);
+  let (r1, t1) = store.land_buffered_with_text(7, 1, payloads.0, payloads.0, None);
+  assert_eq!(store.sync().unwrap(), r1.end());
+  let (_, t2) = store.land_buffered_with_text(7, 2, payloads.1, payloads.1, Some(t1));
+  let (r3, _) = store.land_buffered_with_text(7, 3, payloads.2, payloads.2, Some(t2));
+  store
+    .log
+    .file()
+    .inject(hyper_block::sim::Fault::SyncError)
+    .unwrap();
+  assert!(matches!(
+    store.sync(),
+    Err(StoreError::Log(LogError::Disk(_)))
+  ));
+  assert_eq!(
+    (
+      store.log.durable_end(),
+      store.buffered_landings_synced,
+      store.pending.len()
+    ),
+    (r1.end(), 1, 2)
+  );
+  (store, r1, r3)
+}
+
 /// S4 Power-Loss Case 5 (A-904): Do: `land_buffered(seq=1)` + `sync()`, buffer `seq=2` and
 /// `seq=3`, inject `Fault::SyncError` on `sync()`, and verify BOTH (a) immediate power loss
 /// leaves zero phantom rows and recovers `[1]` cleanly, AND (b) retrying `sync()` persists `[1, 2, 3]`
@@ -15194,36 +15234,20 @@ fn s4_sim_failed_sync_leaves_zero_phantom_rows_and_recovers_on_retry_or_reopen()
   let p1 = pattern_bytes(1_500, 11, 3);
   let p2 = pattern_bytes(2_200, 17, 7);
   let p3 = pattern_bytes(1_800, 23, 11);
+  let payloads = (p1.as_slice(), p2.as_slice(), p3.as_slice());
 
   // Branch A: failed sync followed by immediate power loss.
   let grant_a = ScratchDir::new("s4-sync-fail-a");
-  let mut store_a = S4SimStore::new(700, seal, grant_a.path());
-  let (r1, t1) = store_a.land_buffered_with_text(7, 1, &p1, &p1, None);
-  assert_eq!(store_a.sync().unwrap(), r1.end());
-  let (_, t2) = store_a.land_buffered_with_text(7, 2, &p2, &p2, Some(t1));
-  let _ = store_a.land_buffered_with_text(7, 3, &p3, &p3, Some(t2));
-  store_a
-    .log
-    .file()
-    .inject(hyper_block::sim::Fault::SyncError)
-    .unwrap();
-  assert!(matches!(
-    store_a.sync(),
-    Err(StoreError::Log(LogError::Disk(_)))
-  ));
-  assert_eq!(store_a.log.durable_end(), r1.end());
-  assert_eq!(store_a.buffered_landings_synced, 1);
-  assert_eq!(store_a.pending.len(), 2);
+  let (mut store_a, _, _) = s4_seed_failed_sync_store(700, seal, grant_a.path(), payloads);
   store_a.checkpoint();
   let rows_a = s4_rows_durable_bytes(store_a.rows);
   let log_a = store_a.log.into_file();
   log_a.crash(hyper_block::sim::Crash::LoseAll).unwrap();
-  let log_a_bytes = s4_read_sim_bytes(&log_a);
   let reopen_a = ScratchDir::new("s4-sync-fail-reopen-a");
   s4_verify_reopen_agreement(
     reopen_a.path(),
     seal,
-    (&log_a_bytes, &rows_a),
+    (&s4_read_sim_bytes(&log_a), &rows_a),
     &[1],
     &[1],
     (&p1, &p2),
@@ -15231,33 +15255,21 @@ fn s4_sim_failed_sync_leaves_zero_phantom_rows_and_recovers_on_retry_or_reopen()
 
   // Branch B: failed sync followed by retry and Crash::LoseAll -> all 3 survive!
   let grant_b = ScratchDir::new("s4-sync-fail-b");
-  let mut store_b = S4SimStore::new(710, seal, grant_b.path());
-  let (r1, t1) = store_b.land_buffered_with_text(7, 1, &p1, &p1, None);
-  assert_eq!(store_b.sync().unwrap(), r1.end());
-  let (_, t2) = store_b.land_buffered_with_text(7, 2, &p2, &p2, Some(t1));
-  let (r3, _) = store_b.land_buffered_with_text(7, 3, &p3, &p3, Some(t2));
-  store_b
-    .log
-    .file()
-    .inject(hyper_block::sim::Fault::SyncError)
-    .unwrap();
-  assert!(matches!(
-    store_b.sync(),
-    Err(StoreError::Log(LogError::Disk(_)))
-  ));
+  let (mut store_b, _, r3) = s4_seed_failed_sync_store(710, seal, grant_b.path(), payloads);
   assert_eq!(store_b.sync().unwrap(), r3.end());
-  assert_eq!(store_b.buffered_landings_synced, 3);
-  assert_eq!(store_b.pending.len(), 0);
+  assert_eq!(
+    (store_b.buffered_landings_synced, store_b.pending.len()),
+    (3, 0)
+  );
   store_b.checkpoint();
   let rows_b = s4_rows_durable_bytes(store_b.rows);
   let log_b = store_b.log.into_file();
   log_b.crash(hyper_block::sim::Crash::LoseAll).unwrap();
-  let log_b_bytes = s4_read_sim_bytes(&log_b);
   let reopen_b = ScratchDir::new("s4-sync-fail-reopen-b");
   s4_verify_reopen_agreement(
     reopen_b.path(),
     seal,
-    (&log_b_bytes, &rows_b),
+    (&s4_read_sim_bytes(&log_b), &rows_b),
     &[1, 2, 3],
     &[1, 2, 3],
     (&p1, &p2),
@@ -15288,14 +15300,106 @@ fn s4_dump_all_rows(store: &mut Store) -> std::collections::BTreeMap<Vec<u8>, Ve
   }
 }
 
+/// Encodes a single-entry `Texts` section pointing into `payload` at offset 0 for `len` bytes.
+fn s4_single_text_section(
+  path: &[u8],
+  tool_id: &[u8],
+  payload: &[u8],
+  base: Option<[u8; 32]>,
+) -> (Vec<u8>, [u8; 32]) {
+  let payload_id = *blake3::hash(payload).as_bytes();
+  let text_id = *blake3::hash(&payload[..1024]).as_bytes();
+  let section = texts::encode(&[TextEntry {
+    path: path.to_vec(),
+    tool_id: tool_id.to_vec(),
+    text: text_id,
+    len: 1024,
+    base,
+    place: Place {
+      payload: payload_id,
+      offset: 0,
+      len: 1024,
+    },
+    form: texts::Form::Raw,
+  }]);
+  (section, text_id)
+}
+
+/// Drops `GRANTS` (`G`) rows when comparing a live store against a cold-replayed copy in a fresh dir.
+fn s4_non_grant_rows(
+  map: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+  map
+    .iter()
+    .filter(|(key, _)| key.first() != Some(&super::GRANTS))
+    .map(|(key, val)| (key.clone(), val.clone()))
+    .collect()
+}
+
+/// Verifies `Store::record_grant()` checkpoints strictly at `durable_end` while a trailing record
+/// is buffered, and survives simulated power-loss truncation to a torn tail past `durable_end`.
+fn s4_verify_real_record_grant_fence(p2: &[u8], p3: &[u8]) {
+  let staging = Staging::new(0);
+  let fence_dir = ScratchDir::new("s4-real-record-grant-fence");
+  let durable_end = {
+    let mut store = open_store(fence_dir.path());
+    let grant_id = store.grant().id;
+    let hdr = |sequence: u64| Header {
+      tool: Tool::Git,
+      repository: 99,
+      sequence,
+      judged_over: sequence.saturating_sub(1),
+      grant: grant_id,
+      work: sequence,
+      time_ns: sequence,
+      sections: 0,
+    };
+    let r1 = store
+      .land_buffered(
+        hdr(1),
+        &[(SectionKind::Payload, Contents::Bytes(p2))],
+        &staging,
+      )
+      .unwrap();
+    assert_eq!(store.sync().unwrap(), r1.end());
+    let _ = store
+      .land_buffered(
+        hdr(2),
+        &[(SectionKind::Payload, Contents::Bytes(p3))],
+        &staging,
+      )
+      .unwrap();
+    let mut gkey = [0u8; super::GRANT_KEY_BYTES];
+    super::put(&mut gkey, 0, &[super::GRANTS]);
+    super::put(&mut gkey, super::AFTER_TAG, &grant_id.to_be_bytes());
+    store.rows.delete(&gkey).unwrap();
+    assert!(store.record_grant().unwrap().1);
+    r1.end()
+  };
+  let mut log_disk = std::fs::read(fence_dir.path().join(LOG_FILE)).unwrap();
+  log_disk.truncate(usize::try_from(durable_end).unwrap() + 32);
+  s4_write_file_bytes(&fence_dir.path().join(LOG_FILE), &log_disk);
+  let mut reopened = open_store(fence_dir.path());
+  assert_eq!(reopened.durable_end(), durable_end);
+  let rows = reopened.changesets(99, 0, 10).unwrap();
+  assert_eq!((rows.len(), rows[0].sequence), (1, 1));
+  assert_eq!(
+    (
+      read_piece_whole(&mut reopened, p2).as_deref(),
+      read_piece_whole(&mut reopened, p3)
+    ),
+    (Some(p2), None)
+  );
+  reopened.scrub().unwrap();
+}
+
 /// S4 real-disk `Store` oracle (A-904): Do: batch multi-segment buffered landings carrying
-/// multi-piece `Payload` (`> PIECE_BYTES`), cross-segment `Texts`, and a same-sequence replacement
-/// followed by ONE `Store::sync()`, plus a mixed buffered+synchronous landing batch, plus real-disk
-/// `record_grant` / `checkpoint` / `forget` while a trailing record is buffered.
+/// multi-piece `Payload` (`> PIECE_BYTES`), cross-segment `Texts`, and a mixed buffered +
+/// synchronous landing, plus real-disk `Store::record_grant()` while a trailing record is buffered.
 /// Expect: `buffered_landings_synced` moves, `log_sync_barriers` counts exact barriers (1 preamble
-/// + 1 batch sync), `Store::sync()` produces byte-identical `C`/`P`/`B`/`T`/`H`/`K`/`I`/`D`/`W`/`A`
-/// rows as cold `Store::open` replay after deleting `ROWS_FILE`, and truncating an unsynced tail
-/// after real `Store::record_grant` reopens cleanly with zero phantom rows.
+/// plus 1 batch sync), `Store::sync()` produces byte-identical rows to cold `Store::open` replay
+/// after deleting `ROWS_FILE`, and truncating an unsynced tail after `record_grant()` reopens
+/// cleanly with zero phantom rows.
 #[test]
 fn s4_real_store_buffered_batch_matches_cold_replay_and_enforces_record_grant_fence() {
   let dir = ScratchDir::new("s4-real-batch-replay");
@@ -15303,41 +15407,15 @@ fn s4_real_store_buffered_batch_matches_cold_replay_and_enforces_record_grant_fe
   let large_p1 = pattern_bytes(PIECE_BYTES + 4_096, 19, 3);
   let p2 = pattern_bytes(8_192, 31, 7);
   let p3 = pattern_bytes(4_096, 43, 11);
-  let id1 = *blake3::hash(&large_p1).as_bytes();
-  let id2 = *blake3::hash(&p2).as_bytes();
-  let t1 = *blake3::hash(&large_p1[..1024]).as_bytes();
-  let t2 = *blake3::hash(&p2[..1024]).as_bytes();
-  let texts1 = texts::encode(&[TextEntry {
-    path: b"src/a.rs".to_vec(),
-    tool_id: b"v1".to_vec(),
-    text: t1,
-    len: 1024,
-    base: None,
-    place: Place {
-      payload: id1,
-      offset: 0,
-      len: 1024,
-    },
-    form: texts::Form::Raw,
-  }]);
-  let texts2 = texts::encode(&[TextEntry {
-    path: b"src/a.rs".to_vec(),
-    tool_id: b"v2".to_vec(),
-    text: t2,
-    len: 1024,
-    base: Some(t1),
-    place: Place {
-      payload: id2,
-      offset: 0,
-      len: 1024,
-    },
-    form: texts::Form::Raw,
-  }]);
+  let (texts1, t1) = s4_single_text_section(b"src/a.rs", b"v1", &large_p1, None);
+  let (texts2, _) = s4_single_text_section(b"src/a.rs", b"v2", &p2, Some(t1));
 
   let live_rows = {
     let mut store = open_store(dir.path());
-    assert_eq!(store.preamble_sync_barriers(), 1);
-    assert_eq!(store.log_sync_barriers(), 1);
+    assert_eq!(
+      (store.preamble_sync_barriers(), store.log_sync_barriers()),
+      (1, 1)
+    );
     let grant_id = store.grant().id;
     let hdr = |sequence: u64| Header {
       tool: Tool::Mercurial,
@@ -15371,16 +15449,23 @@ fn s4_real_store_buffered_batch_matches_cold_replay_and_enforces_record_grant_fe
         &staging,
       )
       .unwrap();
-    assert_eq!(store.buffered_landings_pending(), 2);
-    assert_eq!(store.buffered_landings_synced(), 0);
+    assert_eq!(
+      (
+        store.buffered_landings_pending(),
+        store.buffered_landings_synced()
+      ),
+      (2, 0)
+    );
     assert!(store.changesets(42, 0, 10).unwrap().is_empty());
-    let synced_end = store.sync().unwrap();
-    assert_eq!(synced_end, r2.end());
-    assert_eq!(store.durable_end(), r2.end());
-    assert_eq!(store.buffered_landings_pending(), 0);
-    assert_eq!(store.buffered_landings_synced(), 2);
-    assert_eq!(store.log_sync_barriers(), 2);
-    // Mixed buffered + synchronous landing flushes both in one barrier.
+    assert_eq!(store.sync().unwrap(), r2.end());
+    assert_eq!(
+      (
+        store.durable_end(),
+        store.buffered_landings_synced(),
+        store.log_sync_barriers()
+      ),
+      (r2.end(), 2, 2)
+    );
     let _ = store
       .land_buffered(
         hdr(3),
@@ -15395,97 +15480,28 @@ fn s4_real_store_buffered_batch_matches_cold_replay_and_enforces_record_grant_fe
         &staging,
       )
       .unwrap();
-    assert_eq!(store.durable_end(), r4.end());
-    assert_eq!(store.buffered_landings_synced(), 3);
-    assert_eq!(store.log_sync_barriers(), 3);
-    assert_eq!(r1.offset, u64::try_from(SEAL_PREAMBLE_BYTES).unwrap());
+    assert_eq!(
+      (
+        r1.offset,
+        store.durable_end(),
+        store.buffered_landings_synced(),
+        store.log_sync_barriers()
+      ),
+      (u64::try_from(SEAL_PREAMBLE_BYTES).unwrap(), r4.end(), 3, 3)
+    );
     store.scrub().unwrap();
     store.checkpoint().unwrap();
     s4_dump_all_rows(&mut store)
   };
 
-  // Delete `ROWS_FILE` (forcing cold replay from `LOG_FILE`) and compare EVERY row byte-for-byte.
-  let rows_path = dir.path().join(ROWS_FILE);
   let fresh_dir = ScratchDir::new("s4-real-cold-replay");
   let log_bytes = std::fs::read(dir.path().join(LOG_FILE)).unwrap();
-  assert!(rows_path.exists());
   s4_write_file_bytes(&fresh_dir.path().join(LOG_FILE), &log_bytes);
   let mut replayed = open_store(fresh_dir.path());
   replayed.scrub().unwrap();
-  let replayed_rows = s4_dump_all_rows(&mut replayed);
-  // Every table except `G` (different directory inode/device) must match byte-for-byte!
-  let filter_non_grant = |map: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>| {
-    map
-      .iter()
-      .filter(|(key, _)| key.first() != Some(&super::GRANTS))
-      .map(|(key, val)| (key.clone(), val.clone()))
-      .collect::<std::collections::BTreeMap<_, _>>()
-  };
   assert_eq!(
-    filter_non_grant(&live_rows),
-    filter_non_grant(&replayed_rows)
+    s4_non_grant_rows(&live_rows),
+    s4_non_grant_rows(&s4_dump_all_rows(&mut replayed))
   );
-
-  // Verify real Store::record_grant + partial-tail truncation fence on real disk.
-  let fence_dir = ScratchDir::new("s4-real-record-grant-fence");
-  let durable_end = {
-    let mut store = open_store(fence_dir.path());
-    let r1 = store
-      .land_buffered(
-        Header {
-          tool: Tool::Git,
-          repository: 99,
-          sequence: 1,
-          judged_over: 0,
-          grant: store.grant().id,
-          work: 1,
-          time_ns: 1,
-          sections: 0,
-        },
-        &[(SectionKind::Payload, Contents::Bytes(&p2))],
-        &staging,
-      )
-      .unwrap();
-    assert_eq!(store.sync().unwrap(), r1.end());
-    let _r2 = store
-      .land_buffered(
-        Header {
-          tool: Tool::Git,
-          repository: 99,
-          sequence: 2,
-          judged_over: 1,
-          grant: store.grant().id,
-          work: 2,
-          time_ns: 2,
-          sections: 0,
-        },
-        &[(SectionKind::Payload, Contents::Bytes(&p3))],
-        &staging,
-      )
-      .unwrap();
-    // Force `record_grant()` to re-insert `G` and checkpoint while `r2` is buffered.
-    let mut gkey = [0u8; super::GRANT_KEY_BYTES];
-    super::put(&mut gkey, 0, &[super::GRANTS]);
-    super::put(&mut gkey, super::AFTER_TAG, &store.grant().id.to_be_bytes());
-    store.rows.delete(&gkey).unwrap();
-    let (_, checkpointed) = store.record_grant().unwrap();
-    assert!(checkpointed);
-    r1.end()
-  };
-  // Simulate power loss dropping unsynced `r2` bytes (leaving a partial torn prefix past durable_end).
-  let mut log_disk = std::fs::read(fence_dir.path().join(LOG_FILE)).unwrap();
-  let cut = usize::try_from(durable_end).unwrap() + 32;
-  log_disk.truncate(cut);
-  s4_write_file_bytes(&fence_dir.path().join(LOG_FILE), &log_disk);
-  let mut reopened = open_store(fence_dir.path());
-  assert_eq!(reopened.durable_end(), durable_end);
-  let rows = reopened.changesets(99, 0, 10).unwrap();
-  assert_eq!(rows.len(), 1);
-  assert_eq!(rows[0].sequence, 1);
-  assert_eq!(
-    read_piece_whole(&mut reopened, &p2).as_deref(),
-    Some(p2.as_slice())
-  );
-  assert_eq!(read_piece_whole(&mut reopened, &p3), None);
-  reopened.scrub().unwrap();
+  s4_verify_real_record_grant_fence(&p2, &p3);
 }

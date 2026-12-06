@@ -4906,7 +4906,7 @@ enum CommitPlan<'a, F: BlockFile> {
   /// Buffered commit: validated rows queued until [`Store::sync`] (nothing written to `ShardDb`).
   Buffer(BufferedLanding),
   /// Synchronous commit: `ShardDb` batch prepared and ready for infallible commit after `sync_data`.
-  Apply(staged::PreparedStaged<'a, F>),
+  Apply(Box<staged::PreparedStaged<'a, F>>),
 }
 
 /// Stages any queued buffered landings plus the incoming synchronous landing onto one
@@ -4987,14 +4987,14 @@ fn commit_open_landing_in<F: BlockFile>(
           }
           Ok::<_, StoreError>(CommitPlan::Buffer(entry))
         }
-        SyncPolicy::Sync => Ok(CommitPlan::Apply(prepare_sync_landing(
+        SyncPolicy::Sync => Ok(CommitPlan::Apply(Box::new(prepare_sync_landing(
           rows,
           &pre,
           pending_ref,
           prepared,
           (preamble_len, page_size, memory_budget),
           (value, corrupt_rows_skipped, index_state),
-        )?)),
+        )?))),
       }
     },
     |plan| match plan {
