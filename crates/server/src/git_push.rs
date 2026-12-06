@@ -465,35 +465,40 @@ struct DecidingPush {
 }
 
 /// Where the homing of a push's names and pack, and their landing on the node's changeset store, stands (A-724 piece
-/// 8c; A-722's record v4; A-767 C5; main's rulings of 2026-11-20: content durable at `f + 1` in the region before the
-/// record that names it, and the changeset landed durable before the register's entry names its sequence). The
-/// decision's first turn puts the names the record would carry as one content and asks the edge to home them
-/// ([`ReceivePack::take_homing`]); the decision waits, a turn at a time, until the edge hands back the outcome
-/// ([`ReceivePack::homed`]); then it asks the same of the pack its staging put in the store; both homed, the edge lands
-/// them on the node's store as one changeset (`Names` and `Payload`, the bytes the homing gave back moved in), its
-/// sequence taken now; landed, the record is written as version 5 naming the contents and the sequence. A push that
-/// brings no object the repository lacks homes nothing and names none. Any shortfall (a homing short, a pack not held, no
-/// store, a refused landing, an ask no edge took by the turn after) refuses the push ([`PushFailed::Unlanded`], C5 part
-/// 2b), never a record naming its objects inline.
+/// 8c; A-722's record v4; A-767 C5; S5c2/S5d: pre-hashed names and pack homed concurrently before landing; main's
+/// rulings of 2026-11-20: content durable at `f + 1` in the region before the record that names it, and the changeset
+/// landed durable before the register's entry names its sequence). The decision's first turn hashes and puts the names
+/// the record would carry, allocates the attempt owner, holds the staged pack for the record, and asks the edge to home
+/// BOTH concurrently ([`ReceivePack::take_homing`] -> [`Carry::HomePair`]); the decision waits, a turn at a time, until
+/// the edge hands back both outcomes ([`ReceivePack::homed`]); only once BOTH are durable under their expected
+/// identities does the edge land them on the node's store as one changeset (`Names` and `Payload`, the names bytes
+/// returned by move-and-return without cloning), its sequence taken now; landed, the record is written as version 5
+/// naming the contents and the sequence. A push that brings no object the repository lacks homes nothing and names
+/// none. Any shortfall (either homing short, a pack not held, no store, a refused landing, an ask no edge took by the
+/// turn after) refuses the push ([`PushFailed::Unlanded`], C5 part 2b), never runs `Land` on partial homing failure,
+/// and releases every local and region hold.
 #[derive(Debug)]
 enum Homing {
   /// Not yet asked.
   Due,
-  /// Asked: the names' rows, for the edge to take, their identity and count.
-  Asked(Vec<u8>, (slates_vcs::ContentId, u64)),
-  /// Taken by the edge, its outcome awaited.
-  Waiting((slates_vcs::ContentId, u64)),
-  /// The names homed, their rows given back for the landing: the pack is asked next.
-  PackDue(Vec<u8>),
-  /// Asked: the pack, held whole in the content store it was put in as it arrived (b2a: its bytes read only where a
-  /// home needs them), for the edge to take, its identity and length (held for the record), and the names' rows.
-  PackAsked(
-    crate::vcs_store::homes::HomeSource,
-    (slates_vcs::ContentId, u64),
-    Vec<u8>,
-  ),
-  /// The pack taken by the edge, its outcome awaited, with the names' rows.
-  PackWaiting((slates_vcs::ContentId, u64), Vec<u8>),
+  /// Asked: pre-hashed names and held pack ready for the edge to home concurrently (S5c2, S5d).
+  PairAsked {
+    /// Local-origin pre-hashed names rows, moved into homing and returned intact for `landing_of`.
+    names: slates_vcs::Hashed<Vec<u8>>,
+    /// The names' verified identity and row count.
+    named: (slates_vcs::ContentId, u64),
+    /// The pack held whole in the origin content store (`HomeSource::Held`).
+    pack: crate::vcs_store::homes::HomeSource,
+    /// The pack's verified identity and length (held for the record).
+    packed: (slates_vcs::ContentId, u64),
+  },
+  /// Taken by the edge: both homings in flight, awaited together before `Land`.
+  PairWaiting {
+    /// The names' expected identity and row count.
+    named: (slates_vcs::ContentId, u64),
+    /// The pack's expected identity and length.
+    packed: (slates_vcs::ContentId, u64),
+  },
   /// Both homed: the changeset to ask of the edge at the decision's next turn.
   LandDue(Box<Landing>),
   /// Asked: the changeset for the edge to land.
@@ -531,12 +536,21 @@ impl Landing {
 /// What a push asks its edge to carry off the shard's step ([`ReceivePack::take_homing`]).
 #[derive(Debug)]
 pub(crate) enum Carry {
-  /// Content to home in the region (its names' bytes, then its pack held whole where it was put), held there for the
-  /// push's attempt (A-727 (d1a)).
+  /// Single content to home in the region (used by server-made commits in `vcs_store::commits`),
+  /// held there for the attempt (A-727 (d1a)).
   Home(
     crate::vcs_store::homes::HomeSource,
     slates_cluster::homes::HomeOwner,
   ),
+  /// A git push's names and pack homed concurrently in the region strictly before `Land` (S5d).
+  HomePair {
+    /// Local-origin pre-hashed names rows.
+    names: crate::vcs_store::homes::HomeSource,
+    /// The staged pack held in the origin content store.
+    pack: crate::vcs_store::homes::HomeSource,
+    /// Attempt owner for both region holds.
+    owner: slates_cluster::homes::HomeOwner,
+  },
   /// Its changeset to land on the node's store.
   Land(Box<Landing>),
 }
@@ -544,15 +558,57 @@ pub(crate) enum Carry {
 /// What the edge hands back of a [`Carry`] ([`ReceivePack::homed`]).
 #[derive(Debug)]
 pub(crate) enum Carried {
-  /// The homing's outcome, and its bytes given back.
+  /// A single homing's outcome, and its bytes given back.
   Homed(crate::vcs_store::homes::Homed),
+  /// Both outcomes of an overlapped `Home(Names) || Home(Pack)` pair (S5d).
+  HomedPair {
+    /// Names homing outcome and zero-clone returned buffer.
+    names: crate::vcs_store::homes::Homed,
+    /// Pack homing outcome.
+    pack: crate::vcs_store::homes::Homed,
+  },
   /// The store's answer.
   Landed(Result<slates_store::log::Located, slates_store::owner::OwnerError>),
 }
 
+/// Drives two futures concurrently on the current task without allocation, spawning, or locks
+/// (R2, R6), resolving only once both complete. Cancellation-safe: dropping the returned future
+/// drops both inner futures in place.
+async fn join_two<A, B, FA, FB>(first: FA, second: FB) -> (A, B)
+where
+  FA: core::future::Future<Output = A>,
+  FB: core::future::Future<Output = B>,
+{
+  let mut first = core::pin::pin!(first);
+  let mut second = core::pin::pin!(second);
+  let mut first_done: Option<A> = None;
+  let mut second_done: Option<B> = None;
+  core::future::poll_fn(|cx| {
+    if first_done.is_none()
+      && let core::task::Poll::Ready(value) = first.as_mut().poll(cx)
+    {
+      first_done = Some(value);
+    }
+    if second_done.is_none()
+      && let core::task::Poll::Ready(value) = second.as_mut().poll(cx)
+    {
+      second_done = Some(value);
+    }
+    if first_done.is_some()
+      && second_done.is_some()
+      && let (Some(a), Some(b)) = (first_done.take(), second_done.take())
+    {
+      return core::task::Poll::Ready((a, b));
+    }
+    core::task::Poll::Pending
+  })
+  .await
+}
+
 /// Carries `carry` off the shard's step, asked from shard `origin` of the node's `shards`: content homed in the region
-/// (`crate::vcs_store::homes::home_in_region`), or a changeset landed on the node's store, answered once durable. The one
-/// way every edge (HTTP, SSH, the tests' driver) runs a push's homing.
+/// (`crate::vcs_store::homes::home_in_region`), a git push's overlapped `Home(Names) || Home(Pack)` pair joined until
+/// both are durable (S5d), or a changeset landed on the node's store, answered once durable. The one way every edge
+/// (HTTP, SSH, the tests' driver) runs a push's homing.
 pub(crate) async fn carry(origin: u16, shards: &[u16], carry: Carry) -> Carried {
   match carry {
     Carry::Home(source, owner) => Carried::Homed(
@@ -564,6 +620,16 @@ pub(crate) async fn carry(origin: u16, shards: &[u16], carry: Carry) -> Carried 
       )
       .await,
     ),
+    Carry::HomePair { names, pack, owner } => {
+      let _ = crate::state::with_state(|state| state.count(OVERLAPPED_HOME_PAIRS, 1));
+      let budget = crate::fleet::homing_budget();
+      let (names, pack) = join_two(
+        crate::vcs_store::homes::home_in_region(origin, shards, (names, owner), budget),
+        crate::vcs_store::homes::home_in_region(origin, shards, (pack, owner), budget),
+      )
+      .await;
+      Carried::HomedPair { names, pack }
+    }
     Carry::Land(landing) => Carried::Landed(landed_in_pieces(*landing).await),
   }
 }
@@ -1585,9 +1651,17 @@ impl<P> ReceivePack<P> {
     state: &mut ShardState,
     mut decision: DecidingPush,
   ) -> Result<Option<(Received, Then)>, PushFailed> {
-    if !self.homing_turn(state, &mut decision)? {
-      self.answer = AnswerState::Deciding(Box::new(decision));
-      return Ok(None);
+    match self.homing_turn(state, &mut decision) {
+      Ok(true) => {}
+      Ok(false) => {
+        self.answer = AnswerState::Deciding(Box::new(decision));
+        return Ok(None);
+      }
+      Err(failed) => {
+        decision.ahead.give_back(state);
+        decision.sealed.abandon(state);
+        return Err(failed);
+      }
     }
     let done = {
       let DecidingPush {
@@ -1648,10 +1722,108 @@ impl<P> ReceivePack<P> {
   }
 }
 
+/// Puts a push's already-hashed names rows into the shard's content store without re-hashing
+/// whole-object bytes (S5a/S5c2), held for the record.
+fn put_names_hashed(
+  state: &mut ShardState,
+  hashed: slates_vcs::Hashed<&[u8]>,
+) -> Option<slates_vcs::ContentId> {
+  let need = u64::try_from(hashed.bytes().len()).unwrap_or(u64::MAX);
+  crate::vcs_store::within_budget(state, need, |stores| {
+    stores
+      .content_mut()
+      .and_then(|content| content.put_object_hashed(hashed).ok())
+  })
+}
+
+/// Starts the overlapped `Home(Names) || Home(Pack)` phase from `Homing::Due` (S5c2, S5d):
+/// hashes names once, puts them in the origin store, allocates the attempt owner, and takes a
+/// record hold on the staged pack before asking the edge to home both concurrently. Returns
+/// `Ok(true)` when the push brings no new objects, `Ok(false)` once `PairAsked` is queued.
+fn begin_homing_pair(
+  state: &mut ShardState,
+  decision: &mut DecidingPush,
+) -> Result<bool, PushFailed> {
+  let names = {
+    let lent = crate::vcs_store::Lent::new(&mut state.store, &mut state.vcs_stores);
+    decision.sealed.names_now(lent.stores).ok()
+  };
+  // A push that brings no object the repository lacks homes and lands nothing: its records name
+  // none (C5 part 2b). One that brings some must home and land them, or it is refused.
+  let Some((bytes, count)) = names.filter(|(_, count)| *count > 0) else {
+    return Ok(true);
+  };
+  let hashed_names = slates_vcs::Hashed::of(bytes);
+  let Some(identity) = put_names_hashed(state, hashed_names.as_ref()) else {
+    return Err(PushFailed::Unlanded(Unlanded::NamesNotPut));
+  };
+  // The attempt its holds in the region are for until its record commits (A-727 (d1a)); refused
+  // where the shard's attempts and settles owed are at their bound, before anything is homed.
+  if decision.sealed.home_owner(state).is_err() {
+    crate::vcs_store::release_names(state, &identity);
+    return Err(PushFailed::Unlanded(Unlanded::AttemptsAtBound));
+  }
+  let Some((pack, packed)) = decision
+    .sealed
+    .pack_to_home()
+    .filter(|(_, packed)| crate::vcs_store::hold_for_record(state, &packed.0))
+  else {
+    crate::vcs_store::release_names(state, &identity);
+    decision.sealed.release_homed(state);
+    return Err(PushFailed::Unlanded(Unlanded::PackNotHeld));
+  };
+  decision.homing = Homing::PairAsked {
+    names: hashed_names,
+    named: (identity, count),
+    pack,
+    packed,
+  };
+  Ok(false)
+}
+
+/// Handles completion of an overlapped `Home(Names) || Home(Pack)` pair (S5d): advances to
+/// `Homing::LandDue` ONLY when BOTH homings succeeded under their expected identities; if either
+/// failed, records any partial success for batched region release, releases the failed hold(s),
+/// and transitions to `Homing::Unlanded(Unlanded::HomedShort)` so `Land` never runs.
+fn apply_homed_pair(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  decision: &mut DecidingPush,
+  (named, packed): ((slates_vcs::ContentId, u64), (slates_vcs::ContentId, u64)),
+  (names, pack): (
+    crate::vcs_store::homes::Homed,
+    crate::vcs_store::homes::Homed,
+  ),
+) -> Homing {
+  let names_ok = names.outcome.as_ref().is_ok_and(|id| *id == named.0);
+  let pack_ok = pack.outcome.as_ref().is_ok_and(|id| *id == packed.0);
+  if names_ok && pack_ok {
+    decision.sealed.homed_as(named);
+    decision.sealed.pack_homed_as(packed);
+    return match landing_of(state, repository, (names.bytes, packed)) {
+      Some(landing) => Homing::LandDue(Box::new(landing)),
+      None => Homing::Unlanded(Unlanded::NoLanding),
+    };
+  }
+  if names_ok {
+    decision.sealed.homed_as(named);
+  } else {
+    log_homed_short(state, "names", &names.outcome);
+    decision.sealed.release_unhomed(state, &named.0);
+  }
+  if pack_ok {
+    decision.sealed.pack_homed_as(packed);
+  } else {
+    log_homed_short(state, "pack", &pack.outcome);
+    decision.sealed.release_unhomed(state, &packed.0);
+  }
+  Homing::Unlanded(Unlanded::HomedShort)
+}
+
 impl<P> ReceivePack<P> {
   /// The homing of the decision's names and pack and their landing ([`Homing`]): whether the decision may go on. Due,
-  /// the names the record would carry are put as one content (held for the record) and asked of the edge; a push that
-  /// brings no object, or whose names are not put, goes on as version 2. Refused where the store refused the landing.
+  /// the names and held pack are prepared and asked of the edge as one overlapped pair (`S5d`); a push that brings no
+  /// object goes on at once. Refused where either homing or the landing falls short.
   fn homing_turn(
     &mut self,
     state: &mut ShardState,
@@ -1659,50 +1831,21 @@ impl<P> ReceivePack<P> {
   ) -> Result<bool, PushFailed> {
     match core::mem::replace(&mut decision.homing, Homing::Done) {
       Homing::Done => Ok(true),
-      Homing::Due => {
-        let names = {
-          let lent = crate::vcs_store::Lent::new(&mut state.store, &mut state.vcs_stores);
-          decision.sealed.names_now(lent.stores).ok()
-        };
-        // A push that brings no object the repository lacks homes and lands nothing: its records name none (C5 part
-        // 2b). One that brings some must home and land them, or it is refused.
-        let Some((bytes, count)) = names.filter(|(_, count)| *count > 0) else {
-          return Ok(true);
-        };
-        let Some(identity) = crate::vcs_store::put_names(state, &bytes) else {
-          return Err(PushFailed::Unlanded(Unlanded::NamesNotPut));
-        };
-        // The attempt its holds in the region are for until its record commits (A-727 (d1a)); refused where the shard's
-        // attempts and settles owed are at their bound, before anything is homed.
-        if decision.sealed.home_owner(state).is_err() {
-          crate::vcs_store::release_names(state, &identity);
-          return Err(PushFailed::Unlanded(Unlanded::AttemptsAtBound));
-        }
-        decision.homing = Homing::Asked(bytes, (identity, count));
-        Ok(false)
-      }
-      // Asked and not taken by the turn after: no edge carries it (a driver that never asks), so the content is given
-      // back and the push refused (C5 part 2b), never a decision waiting for a homing nobody runs, nor a record naming
-      // its objects inline.
-      Homing::Asked(_, (identity, _)) | Homing::PackAsked(_, (identity, _), _) => {
-        decision.sealed.release_unhomed(state, &identity);
+      Homing::Due => begin_homing_pair(state, decision),
+      // Asked and not taken by the turn after: no edge carries it, so both holds are given back
+      // and the push refused (C5 part 2b).
+      Homing::PairAsked {
+        named: (names_id, _),
+        packed: (pack_id, _),
+        ..
+      } => {
+        decision.sealed.release_unhomed(state, &names_id);
+        decision.sealed.release_unhomed(state, &pack_id);
         crate::vcs_store::homes::count_untaken(state);
         decision.sealed.release_homed(state);
         Err(PushFailed::Unlanded(Unlanded::HomingUntaken))
       }
-      // The pack the staging put in the store, held once more for the record (A-722's record v4), and asked of the edge;
-      // a push whose pack is not held is refused (C5 part 2b).
-      Homing::PackDue(names) => match decision.sealed.pack_to_home() {
-        Some((source, packed)) if crate::vcs_store::hold_for_record(state, &packed.0) => {
-          decision.homing = Homing::PackAsked(source, packed, names);
-          Ok(false)
-        }
-        _ => {
-          decision.sealed.release_homed(state);
-          Err(PushFailed::Unlanded(Unlanded::PackNotHeld))
-        }
-      },
-      // The changeset asked of the edge, as the names and the pack are, in the turn before the edge takes it.
+      // The changeset asked of the edge once BOTH homings succeeded, in the turn before the edge takes it.
       Homing::LandDue(landing) => {
         decision.homing = Homing::LandAsked(landing);
         Ok(false)
@@ -1717,7 +1860,7 @@ impl<P> ReceivePack<P> {
         decision.sealed.release_homed(state);
         Err(PushFailed::Unlanded(why))
       }
-      waiting @ (Homing::Waiting(_) | Homing::PackWaiting(..) | Homing::LandWaiting(_)) => {
+      waiting @ (Homing::PairWaiting { .. } | Homing::LandWaiting(_)) => {
         decision.homing = waiting;
         Ok(false)
       }
@@ -1732,7 +1875,7 @@ impl<P> ReceivePack<P> {
       AnswerState::Deciding(decision)
         if matches!(
           decision.homing,
-          Homing::Asked(..) | Homing::PackAsked(..) | Homing::LandAsked(..)
+          Homing::PairAsked { .. } | Homing::LandAsked(..)
         )
     );
     homing_asked || self.waits.peek().is_some()
@@ -1745,18 +1888,27 @@ impl<P> ReceivePack<P> {
       return None;
     };
     match core::mem::replace(&mut decision.homing, Homing::Done) {
-      Homing::Asked(bytes, named) => {
-        let owner = decision.sealed.owner_now()?;
-        decision.homing = Homing::Waiting(named);
-        Some(Carry::Home(
-          crate::vcs_store::homes::HomeSource::Bytes(bytes),
+      Homing::PairAsked {
+        names,
+        named,
+        pack,
+        packed,
+      } => {
+        let Some(owner) = decision.sealed.owner_now() else {
+          decision.homing = Homing::PairAsked {
+            names,
+            named,
+            pack,
+            packed,
+          };
+          return None;
+        };
+        decision.homing = Homing::PairWaiting { named, packed };
+        Some(Carry::HomePair {
+          names: crate::vcs_store::homes::HomeSource::Hashed(names),
+          pack,
           owner,
-        ))
-      }
-      Homing::PackAsked(source, packed, names) => {
-        let owner = decision.sealed.owner_now()?;
-        decision.homing = Homing::PackWaiting(packed, names);
-        Some(Carry::Home(source, owner))
+        })
       }
       Homing::LandAsked(landing) => {
         decision.homing = Homing::LandWaiting(landing.header.sequence);
@@ -1769,10 +1921,11 @@ impl<P> ReceivePack<P> {
     }
   }
 
-  /// What the edge carried of what [`Self::take_homing`] gave: the names homed under their identity, the pack is asked
-  /// next; the pack homed too, the changeset is asked of the edge where the daemon holds a store, its sequence taken now,
-  /// else the record is written as version 5 naming no changeset; landed, it names the sequence. A homing that fell
-  /// short gives its content's hold back and the record is version 2; a refused landing refuses the push.
+  /// What the edge carried of what [`Self::take_homing`] gave: once BOTH names and pack are homed
+  /// under their expected identities (`S5d`), the changeset is asked of the edge where the daemon
+  /// holds a store, its sequence taken now; landed, it names the sequence. If EITHER homing falls
+  /// short, `Land` never runs and every hold is released (`Unlanded::HomedShort`); a refused
+  /// landing refuses the push (`Unlanded::StoreRefused`).
   pub(crate) fn homed(&mut self, state: &mut ShardState, carried: Carried) {
     let repository = self.repository;
     let AnswerState::Deciding(decision) = &mut self.answer else {
@@ -1782,29 +1935,9 @@ impl<P> ReceivePack<P> {
       core::mem::replace(&mut decision.homing, Homing::Done),
       carried,
     ) {
-      // A homing that fell short refuses the push (C5 part 2b: no record names objects inline).
-      (Homing::Waiting((identity, count)), Carried::Homed(homed)) => {
-        if homed.outcome.as_ref().is_ok_and(|homed| *homed == identity) {
-          decision.sealed.homed_as((identity, count));
-          decision.homing = Homing::PackDue(homed.bytes);
-          return;
-        }
-        log_homed_short(state, "names", &homed.outcome);
-        decision.sealed.release_unhomed(state, &identity);
-        decision.homing = Homing::Unlanded(Unlanded::HomedShort);
-      }
-      (Homing::PackWaiting((identity, len), names), Carried::Homed(homed)) => {
-        if !homed.outcome.as_ref().is_ok_and(|homed| *homed == identity) {
-          log_homed_short(state, "pack", &homed.outcome);
-          decision.sealed.release_unhomed(state, &identity);
-          decision.homing = Homing::Unlanded(Unlanded::HomedShort);
-          return;
-        }
-        decision.sealed.pack_homed_as((identity, len));
-        decision.homing = match landing_of(state, repository, (names, (identity, len))) {
-          Some(landing) => Homing::LandDue(Box::new(landing)),
-          None => Homing::Unlanded(Unlanded::NoLanding),
-        };
+      (Homing::PairWaiting { named, packed }, Carried::HomedPair { names, pack }) => {
+        decision.homing =
+          apply_homed_pair(state, repository, decision, (named, packed), (names, pack));
       }
       (Homing::LandWaiting(sequence), Carried::Landed(landed)) => {
         state.count(
@@ -1844,6 +1977,9 @@ fn log_homed_short(
   );
 }
 
+/// Counter: git pushes whose names and pack homings ran concurrently (`Home(Names) || Home(Pack)`)
+/// strictly before `Land` (S5d). Format: a counter name.
+pub(crate) const OVERLAPPED_HOME_PAIRS: &str = "git_push.overlapped_home_pairs";
 /// Counter: git pushes landed as one changeset on the node's changeset store before their entry (A-767 C5). Format: a
 /// counter name.
 pub(crate) const PUSH_LANDED: &str = "git_push.landed";
@@ -2162,11 +2298,12 @@ impl<P> Drop for ReceivePack<P> {
       AnswerState::Sealing(sealing) => Some(Held::Sealing(Box::new(sealing.sealing))),
       AnswerState::Deciding(decision) => {
         let decision = *decision;
-        Some(Held::Sealed(Box::new((
-          decision.sealed,
-          decision.restaging,
-          decision.ahead,
-        ))))
+        Some(Held::Sealed(Box::new(HeldSealed {
+          sealed: decision.sealed,
+          restaging: decision.restaging,
+          ahead: decision.ahead,
+          homing: decision.homing,
+        })))
       }
       #[cfg(unix)]
       other => {
@@ -2180,7 +2317,13 @@ impl<P> Drop for ReceivePack<P> {
       let given = crate::state::with_state(|state| match held {
         Held::Sealing(sealing) => sealing.abandon(state),
         Held::Sealed(held) => {
-          let (sealed, restaging, ahead) = *held;
+          let HeldSealed {
+            mut sealed,
+            restaging,
+            ahead,
+            homing,
+          } = *held;
+          release_homing_on_drop(state, &mut sealed, homing);
           if let Some(staging) = restaging {
             SealedPush::abandon_staging(state, staging);
           }
@@ -2208,13 +2351,37 @@ impl<P> Drop for ReceivePack<P> {
   }
 }
 
+/// Releases local and region holds owned by an in-flight `Homing` when a push is dropped before
+/// reaching `Homing::Done` (S5d): `Due` holds nothing and `Done` may already have committed its
+/// record holds, so neither is touched.
+fn release_homing_on_drop(state: &mut ShardState, sealed: &mut SealedPush, homing: Homing) {
+  match homing {
+    Homing::PairAsked { named, packed, .. } | Homing::PairWaiting { named, packed } => {
+      sealed.release_unhomed(state, &named.0);
+      sealed.release_unhomed(state, &packed.0);
+      sealed.release_homed(state);
+    }
+    Homing::LandDue(_) | Homing::LandAsked(_) | Homing::LandWaiting(_) | Homing::Unlanded(_) => {
+      sealed.release_homed(state);
+    }
+    Homing::Due | Homing::Done => {}
+  }
+}
+
+/// A push's sealed decision state dropped mid-answer.
+struct HeldSealed {
+  sealed: SealedPush,
+  restaging: Option<slates_git::store::Staging>,
+  ahead: JudgedAhead,
+  homing: Homing,
+}
+
 /// What a push dropped mid-answer still holds of the shard.
 enum Held {
   /// Its seal under way (boxed, as each of them: the two differ by hundreds of bytes).
   Sealing(Box<SealingPush>),
-  /// Its sealed push, its commands being decided, its stage being made again (A-722 part 4e), and its updates judged
-  /// ahead (A-752 part 3c Unit B).
-  Sealed(Box<(SealedPush, Option<slates_git::store::Staging>, JudgedAhead)>),
+  /// Its sealed push, restaging, updates judged ahead, and in-flight homing state.
+  Sealed(Box<HeldSealed>),
 }
 
 /// A git push's updates judged ahead of their landings (A-752 part 3c Unit B, B1; main's ruling of 2026-11-28 05:15,

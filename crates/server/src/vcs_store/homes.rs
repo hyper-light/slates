@@ -67,6 +67,17 @@ pub(crate) const HOMED: &str = "vcs_store.homes.homed";
 pub(crate) const READ: &str = "vcs_store.homes.read";
 /// Counter: windows a home let go for a holder. Format: a counter name.
 pub(crate) const LET_GO: &str = "vcs_store.homes.let_go";
+/// Counter: bytes homed on this node without cloning the payload buffer (move-and-return or
+/// held-in-place, S5c1). Format: a counter name.
+pub(crate) const ZERO_CLONE_HOMED_BYTES: &str = "vcs_store.homes.zero_clone_homed_bytes";
+/// Counter: local-origin homings that skipped redundant whole-object BLAKE3 re-hashing via
+/// pre-hashed `Hashed` / `HashedWindows` / local held identity (S5c2). Never incremented for
+/// remote-node inbound puts (`serve_remote`). Format: a counter name.
+pub(crate) const LOCAL_ORIGIN_PREHASHED_HOMES: &str =
+  "vcs_store.homes.local_origin_prehashed_homes";
+/// Counter: multi-window objects hashed across shards via safe `blake3::hazmat` and
+/// `xshard::scatter_compute` (S5e). Format: a counter name.
+pub(crate) const PARALLEL_HASHED_OBJECTS: &str = "vcs_store.homes.parallel_hashed_objects";
 
 /// Why a window was not homed, read or let go (module docs, "Refused").
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,6 +412,250 @@ pub(crate) fn home_of(shards: &[u16], identity: &ContentId) -> Option<u16> {
   crate::vcs_share::place::first_by_place(shards, &identity.0)
 }
 
+/// Verified object bytes moved into a home shard and returned intact with zero cloning (S5c1/S5c2).
+enum PreparedHome {
+  Hashed(slates_vcs::Hashed<Vec<u8>>),
+  Windows(slates_vcs::content::HashedWindows),
+}
+
+impl PreparedHome {
+  fn identity(&self) -> ContentId {
+    match self {
+      PreparedHome::Hashed(hashed) => hashed.identity(),
+      PreparedHome::Windows(windows) => windows.identity(),
+    }
+  }
+
+  fn len(&self) -> usize {
+    match self {
+      PreparedHome::Hashed(hashed) => hashed.bytes().len(),
+      PreparedHome::Windows(windows) => windows.len(),
+    }
+  }
+
+  fn into_source(self) -> HomeSource {
+    match self {
+      PreparedHome::Hashed(hashed) => HomeSource::Hashed(hashed),
+      PreparedHome::Windows(windows) => HomeSource::Windows(windows),
+    }
+  }
+
+  fn into_bytes(self) -> Vec<u8> {
+    match self {
+      PreparedHome::Hashed(hashed) => hashed.into_bytes(),
+      PreparedHome::Windows(windows) => windows.into_bytes(),
+    }
+  }
+}
+
+/// Derived: minimum two-way fan-in required before cross-shard parallel wave hashing pays for
+/// dispatch and keeps transient wave copies at or below half the object's size (`window_count / 2`).
+const PARALLEL_WAVE_MIN: usize = 2;
+
+/// One single-window span dispatched to a worker shard for parallel BLAKE3 + `hazmat` hashing.
+struct HashSpanItem {
+  start_offset: u64,
+  window: usize,
+  bytes: Vec<u8>,
+}
+
+/// Stateless worker entry point passed to [`crate::xshard::scatter_compute`] (S5e).
+fn run_hash_span(item: HashSpanItem) -> Option<slates_vcs::content::HashedSubtree> {
+  slates_vcs::content::HashedSubtree::of_aligned_span(item.start_offset, item.bytes, item.window)
+}
+
+/// Derived parallel wave width (windows per scatter wave) for contiguous `bytes`: capped at both
+/// `shard_count` (one window per shard per wave) and `window_count / PARALLEL_WAVE_MIN` so
+/// transient wave copies stay strictly below `2×` and approach `1×` as object size grows (R3).
+fn parallel_wave_windows(window_count: usize, shard_count: usize, window: usize) -> usize {
+  if shard_count < PARALLEL_WAVE_MIN || !slates_vcs::content::is_blake3_subtree_window(window) {
+    return 0;
+  }
+  shard_count.min(window_count / PARALLEL_WAVE_MIN)
+}
+
+/// Cooperative step pacer mirroring `xshard::run_compute_chunk_paced`: yields between single windows
+/// whenever the shard's step ceiling expires or another task waits past the derived pacing quantum.
+struct StepPacer {
+  ceiling_ns: u64,
+  ask_ns: u64,
+  turn_began: u64,
+  next_ask: u64,
+}
+
+impl StepPacer {
+  fn start(quantum_ns: u64) -> Self {
+    let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum_ns);
+    let ask_ns = slates_rt::futures::wake_cost_ns()
+      .unwrap_or(quantum_ns)
+      .max(quantum_ns);
+    let turn_began = slates_rt::futures::now_ns();
+    Self {
+      ceiling_ns,
+      ask_ns,
+      turn_began,
+      next_ask: turn_began.saturating_add(ask_ns),
+    }
+  }
+
+  async fn maybe_yield(&mut self) {
+    if self.ceiling_ns == 0 {
+      return;
+    }
+    let now = slates_rt::futures::now_ns();
+    if self.should_yield(now) {
+      slates_rt::futures::yield_now().await;
+      self.turn_began = slates_rt::futures::now_ns();
+      self.next_ask = self.turn_began.saturating_add(self.ask_ns);
+    }
+  }
+
+  fn should_yield(&mut self, now: u64) -> bool {
+    if now.saturating_sub(self.turn_began) >= self.ceiling_ns {
+      return true;
+    }
+    if now < self.next_ask {
+      return false;
+    }
+    let waiting = slates_rt::futures::others_waiting();
+    let after_ask = slates_rt::futures::now_ns();
+    let ask_cost = after_ask.saturating_sub(now);
+    self.next_ask = after_ask.saturating_add(self.ask_ns.max(ask_cost));
+    waiting
+  }
+}
+
+/// Wraps already-window-aligned `chunks` into single-window [`HashSpanItem`]s by moving each chunk
+/// directly with zero byte copies.
+fn chunk_items(chunks: Vec<Vec<u8>>, window: usize) -> Option<Vec<HashSpanItem>> {
+  let mut items = Vec::with_capacity(chunks.len());
+  let mut offset = 0u64;
+  for chunk in chunks {
+    let chunk_len = u64::try_from(chunk.len()).ok()?;
+    items.push(HashSpanItem {
+      start_offset: offset,
+      window,
+      bytes: chunk,
+    });
+    offset = offset.checked_add(chunk_len)?;
+  }
+  Some(items)
+}
+
+/// Hashes single-window `items` cooperatively on the current shard, yielding between windows.
+async fn hash_spans_paced(
+  items: Vec<HashSpanItem>,
+  quantum_ns: u64,
+) -> Option<Vec<slates_vcs::content::HashedSubtree>> {
+  let mut pacer = StepPacer::start(quantum_ns);
+  let mut parts = Vec::with_capacity(items.len());
+  for item in items {
+    parts.push(run_hash_span(item)?);
+    pacer.maybe_yield().await;
+  }
+  Some(parts)
+}
+
+/// Hashes remaining windows of `hasher` in place on the current shard with zero byte copies,
+/// yielding cooperatively between windows.
+async fn hash_in_place_paced(
+  hasher: &mut slates_vcs::content::ParallelWindowHasher,
+  quantum_ns: u64,
+) -> Option<()> {
+  let mut pacer = StepPacer::start(quantum_ns);
+  while hasher.hash_next_in_place()? {
+    pacer.maybe_yield().await;
+  }
+  Some(())
+}
+
+/// Hashes `hasher` in bounded single-window waves across `shards` via
+/// [`crate::xshard::scatter_compute`], keeping transient copies bounded to `wave_windows` windows
+/// while preserving the contiguous buffer intact (A-951 / S5e).
+async fn hash_waves_parallel(
+  origin: u16,
+  shards: &[u16],
+  hasher: &mut slates_vcs::content::ParallelWindowHasher,
+  wave_windows: usize,
+  quantum_ns: u64,
+) -> Option<()> {
+  let mut scattered = false;
+  while hasher.remaining_windows() >= PARALLEL_WAVE_MIN {
+    let batch = hasher.next_batch(wave_windows)?;
+    let weight =
+      |work: &slates_vcs::content::WindowWork| u64::try_from(work.len()).unwrap_or(u64::MAX).max(1);
+    let work: fn(slates_vcs::content::WindowWork) -> slates_vcs::content::WindowDigest =
+      slates_vcs::content::WindowWork::hash;
+    let digests =
+      crate::xshard::scatter_compute(origin, shards, batch, weight, work, quantum_ns).await?;
+    hasher.commit_batch(digests)?;
+    scattered = true;
+  }
+  hash_in_place_paced(hasher, quantum_ns).await?;
+  if scattered {
+    let _ = crate::state::with_state(|state| state.count(PARALLEL_HASHED_OBJECTS, 1));
+  }
+  Some(())
+}
+
+/// Hashes already-window-aligned `chunks` (e.g. from [`stage_part`]) with zero byte copies and
+/// single-window pacing across shards (when multi-shard `blake3::hazmat` applies) or cooperatively
+/// on `origin` (A-951 / S5e, R8).
+async fn prepare_chunks(
+  origin: u16,
+  shards: &[u16],
+  mut chunks: Vec<Vec<u8>>,
+  window: usize,
+) -> Option<PreparedHome> {
+  if chunks.is_empty() {
+    return Some(PreparedHome::Hashed(slates_vcs::Hashed::of(Vec::new())));
+  }
+  if chunks.len() == 1 {
+    return Some(PreparedHome::Hashed(slates_vcs::Hashed::of(chunks.pop()?)));
+  }
+  let quantum_ns = crate::state::with_state(|state| state.config.step_quantum_ns())?;
+  let items = chunk_items(chunks, window)?;
+  let parts =
+    if shards.len() >= PARALLEL_WAVE_MIN && slates_vcs::content::is_blake3_subtree_window(window) {
+      let weight = |item: &HashSpanItem| u64::try_from(item.bytes.len()).unwrap_or(u64::MAX).max(1);
+      let work: fn(HashSpanItem) -> Option<slates_vcs::content::HashedSubtree> = run_hash_span;
+      let results =
+        crate::xshard::scatter_compute(origin, shards, items, weight, work, quantum_ns).await?;
+      let parts: Vec<slates_vcs::content::HashedSubtree> =
+        results.into_iter().collect::<Option<_>>()?;
+      let _ = crate::state::with_state(|state| state.count(PARALLEL_HASHED_OBJECTS, 1));
+      parts
+    } else {
+      hash_spans_paced(items, quantum_ns).await?
+    };
+  let hashed = slates_vcs::content::HashedWindows::from_subtrees(parts, window)?;
+  Some(PreparedHome::Windows(hashed))
+}
+
+/// Hashes raw contiguous `bytes` into a verified [`PreparedHome`]: uses bounded single-window
+/// parallel waves via [`slates_vcs::content::ParallelWindowHasher`] and
+/// [`crate::xshard::scatter_compute`] whenever multi-shard wave hashing fits below half the
+/// payload, and cooperates in place with zero copies otherwise (A-951 / S5e, R8).
+async fn prepare_bytes(origin: u16, shards: &[u16], bytes: Vec<u8>) -> Option<PreparedHome> {
+  let (window, quantum_ns) = crate::state::with_state(|state| {
+    (
+      state.store.content.chunk_bytes(),
+      state.config.step_quantum_ns(),
+    )
+  })?;
+  if bytes.len() <= window {
+    return Some(PreparedHome::Hashed(slates_vcs::Hashed::of(bytes)));
+  }
+  let mut hasher = slates_vcs::content::ParallelWindowHasher::new(bytes, window)?;
+  let wave_windows = parallel_wave_windows(hasher.window_count(), shards.len(), window);
+  if wave_windows >= PARALLEL_WAVE_MIN {
+    hash_waves_parallel(origin, shards, &mut hasher, wave_windows, quantum_ns).await?;
+  } else {
+    hash_in_place_paced(&mut hasher, quantum_ns).await?;
+  }
+  Some(PreparedHome::Windows(hasher.finish()?))
+}
+
 /// Keeps the object `bytes` on this shard, its home, held once more for its sender (cut at the store's windows, named by
 /// the BLAKE3 of its bytes, the identity rule): its identity, and the ticket an
 /// entry naming it waits on (module docs, "Durable before named"). The shard's content
@@ -410,12 +665,21 @@ pub(crate) fn keep_here(
   state: &mut ShardState,
   bytes: &[u8],
 ) -> Result<(ContentId, HomeTicket), HomeRefused> {
+  keep_here_hashed(state, slates_vcs::Hashed::of(bytes))
+}
+
+/// [`keep_here`] for bytes already paired with their verified plain BLAKE3 identity inside
+/// `slates-vcs` (S5a/S5c2): skips redundant whole-object re-hashing.
+fn keep_here_hashed(
+  state: &mut ShardState,
+  hashed: slates_vcs::Hashed<&[u8]>,
+) -> Result<(ContentId, HomeTicket), HomeRefused> {
   let window = state.store.content.chunk_bytes();
   state
     .vcs_stores
     .content_made(window)
     .map_err(HomeRefused::Content)?;
-  let need = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+  let need = u64::try_from(hashed.bytes().len()).unwrap_or(u64::MAX);
   super::lend(&mut state.store, &mut state.vcs_stores, need);
   let kept = {
     let lent = super::Lent::new(&mut state.store, &mut state.vcs_stores);
@@ -423,9 +687,42 @@ pub(crate) fn keep_here(
       .stores
       .content
       .as_mut()
-      .map(|content| content.put_object(bytes))
+      .map(|content| content.put_object_hashed(hashed))
   };
   super::settle(state);
+  kept_outcome(state, kept)
+}
+
+/// [`keep_here`] for a verified [`PreparedHome`], avoiding both whole-object and (when
+/// [`PreparedHome::Windows`]) per-window BLAKE3 re-hashing.
+fn keep_here_prepared(
+  state: &mut ShardState,
+  prepared: &PreparedHome,
+) -> Result<(ContentId, HomeTicket), HomeRefused> {
+  let window = state.store.content.chunk_bytes();
+  state
+    .vcs_stores
+    .content_made(window)
+    .map_err(HomeRefused::Content)?;
+  let need = u64::try_from(prepared.len()).unwrap_or(u64::MAX);
+  super::lend(&mut state.store, &mut state.vcs_stores, need);
+  let kept = {
+    let lent = super::Lent::new(&mut state.store, &mut state.vcs_stores);
+    lent.stores.content.as_mut().map(|content| match prepared {
+      PreparedHome::Hashed(hashed) => content.put_object_hashed(hashed.as_ref()),
+      PreparedHome::Windows(windows) => content.put_object_hashed_windows(windows),
+    })
+  };
+  super::settle(state);
+  kept_outcome(state, kept)
+}
+
+/// Translates a `ContentStore` put outcome on a home shard into `(ContentId, HomeTicket)` or
+/// [`HomeRefused`], counting [`HOMED`] on success.
+fn kept_outcome(
+  state: &mut ShardState,
+  kept: Option<Result<ContentId, ContentRefused>>,
+) -> Result<(ContentId, HomeTicket), HomeRefused> {
   match kept {
     Some(Ok(identity)) => {
       state.count(HOMED, 1);
@@ -1364,9 +1661,27 @@ pub(crate) fn keep_for_region(
   bytes: &[u8],
   owners: &[HomeOwner],
 ) -> Result<(ContentId, HomeTicket), HomeRefused> {
-  keep_for_region_by(state, ContentId::of(bytes), owners, |state| {
-    keep_here(state, bytes)
+  let hashed = slates_vcs::Hashed::of(bytes);
+  keep_for_region_by(state, hashed.identity(), owners, |state| {
+    keep_here_hashed(state, hashed)
   })
+}
+
+/// [`keep_for_region`] for a verified [`PreparedHome`], counting [`LOCAL_ORIGIN_PREHASHED_HOMES`]
+/// only when `local_prehashed` is true (never on remote-node inbound puts).
+fn keep_for_region_prepared(
+  state: &mut ShardState,
+  prepared: &PreparedHome,
+  owners: &[HomeOwner],
+  local_prehashed: bool,
+) -> Result<(ContentId, HomeTicket), HomeRefused> {
+  let kept = keep_for_region_by(state, prepared.identity(), owners, |state| {
+    keep_here_prepared(state, prepared)
+  })?;
+  if local_prehashed {
+    state.count(LOCAL_ORIGIN_PREHASHED_HOMES, 1);
+  }
+  Ok(kept)
 }
 
 /// [`keep_for_region`] of the object `identity` this shard's content store holds whole already (a push's pack, put
@@ -1665,24 +1980,67 @@ pub(crate) const REMOTE_ASKED: &str = "vcs_store.homes.remote_asked";
 /// Counter: home exchanges a member served from the region (module docs, "From the region"). Format: a counter name.
 pub(crate) const REMOTE_SERVED: &str = "vcs_store.homes.remote_served";
 
+/// Inbound remote put payload: either a single message's bytes (`<= PART_BYTES`) or already
+/// staged window-aligned chunks from [`stage_part`] (zero copy into parallel hashing).
+enum PutPayload {
+  Bytes(Vec<u8>),
+  Chunks { chunks: Vec<Vec<u8>>, window: usize },
+}
+
+async fn prepare_put_payload(
+  origin: u16,
+  shards: &[u16],
+  payload: PutPayload,
+) -> Option<PreparedHome> {
+  match payload {
+    PutPayload::Bytes(bytes) => prepare_bytes(origin, shards, bytes).await,
+    PutPayload::Chunks { chunks, window } => prepare_chunks(origin, shards, chunks, window).await,
+  }
+}
+
 /// A whole put from the region kept at its home ([`serve_remote`]): only where the configuration ranks this node among
-/// the object's homes and its bytes hash to their name, answered `Kept` once the home's image holding it is published.
+/// the object's homes and its bytes hash to their name (`slates_cluster::homes::{admits_home, admits_hashed}`),
+/// answered `Kept` once the home's image holding it is published.
 async fn keep_put(
   origin: u16,
   shards: &[u16],
-  (local, members, f): (slates_db::HostId, &[slates_db::HostId], usize),
-  (identity, owners, bytes): ([u8; 32], Vec<HomeOwner>, Vec<u8>),
+  membership: (slates_db::HostId, &[slates_db::HostId], usize),
+  (identity, owners, payload): ([u8; 32], Vec<HomeOwner>, PutPayload),
   (durable, budget_ns): (bool, u64),
 ) -> slates_cluster::homes::HomeOutcome {
-  use slates_cluster::homes::{HomeOutcome, HomeRefusal, admits};
-  if let Err(refusal) = admits(&identity, &bytes, (local, members, f)) {
+  use slates_cluster::homes::{HomeOutcome, HomeRefusal};
+  if let Err(refusal) = slates_cluster::homes::admits_home(&identity, membership) {
     return HomeOutcome::Refused(refusal);
   }
+  // Remote-node boundary (A-951 / S5c2): inbound bytes MUST ALWAYS be hashed and verified through
+  // `slates_cluster::homes::admits_hashed` before keeping on any home shard.
+  let Some(prepared) = prepare_put_payload(origin, shards, payload).await else {
+    return HomeOutcome::Refused(HomeRefusal::Unanswered);
+  };
+  if let Err(refusal) =
+    slates_cluster::homes::admits_hashed(&identity, &prepared.identity().0, membership)
+  {
+    return HomeOutcome::Refused(refusal);
+  }
+  let (result, _) =
+    keep_region_at_home_prepared(origin, shards, (prepared, owners, false), budget_ns).await;
+  keep_put_outcome(origin, shards, result, (durable, budget_ns)).await
+}
+
+/// Maps the local home keep outcome of [`keep_put`] to the wire [`HomeOutcome`], awaiting the home
+/// shard's durability barrier whenever `durable` is true.
+async fn keep_put_outcome(
+  origin: u16,
+  shards: &[u16],
+  result: Result<(ContentId, HomeTicket), HomeRefused>,
+  (durable, budget_ns): (bool, u64),
+) -> slates_cluster::homes::HomeOutcome {
+  use slates_cluster::homes::{HomeOutcome, HomeRefusal};
   let kept = |ticket: HomeTicket| HomeOutcome::Kept {
     place: place_of(shards, ticket.shard),
     generation: ticket.generation,
   };
-  match keep_region_at_home(origin, shards, (bytes, owners), budget_ns).await {
+  match result {
     // Asked at once (version 0x87): kept, its durability the sender's one barrier at this home ([`durable_answer`]).
     Ok((_, ticket)) if !durable => kept(ticket),
     Ok((_, ticket)) if published(origin, ticket, budget_ns).await => kept(ticket),
@@ -1732,12 +2090,19 @@ enum Staged {
   Refused(slates_cluster::homes::HomeRefusal),
   /// Taken: the bytes received so far.
   Taken(u64),
-  /// The object whole, to keep.
-  Whole(Vec<u8>),
+  /// The object whole as window-aligned chunks, ready for zero-copy hashing.
+  Whole { chunks: Vec<Vec<u8>>, window: usize },
 }
 
-/// An object being staged from the region a part at a time: its length and the bytes received, in order.
-type RegionStaging = (u64, Vec<u8>);
+/// An object being staged from the region a part at a time: declared length, bytes received so
+/// far, content window size, and window-aligned chunks filled in order (`<= window` each) so
+/// hashing on completion needs zero extra byte copies.
+struct RegionStaging {
+  total: u64,
+  received: u64,
+  window: usize,
+  chunks: Vec<Vec<u8>>,
+}
 
 std::thread_local! {
   /// The objects put from the region a part at a time and not yet whole, on this serving shard (A-724 piece 8c): each its
@@ -1749,59 +2114,123 @@ std::thread_local! {
   static READING: std::cell::RefCell<Option<(ContentId, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Opens a new multi-part staging entry at `offset == 0`, enforcing placement ([`slates_cluster::homes::admits_home`])
+/// and shard room before reserving the chunk vector.
+fn begin_staging(
+  staging: &mut std::collections::BTreeMap<[u8; 32], RegionStaging>,
+  membership: (slates_db::HostId, &[slates_db::HostId], usize),
+  (identity, total, room, window): ([u8; 32], u64, u64, usize),
+) -> Result<(), slates_cluster::homes::HomeRefusal> {
+  use slates_cluster::homes::HomeRefusal;
+  staging.remove(&identity);
+  slates_cluster::homes::admits_home(&identity, membership)?;
+  let staged: u64 = staging.values().map(|entry| entry.received).sum();
+  if total.saturating_add(staged) > room || window == 0 {
+    return Err(HomeRefusal::Room);
+  }
+  let total_usize = usize::try_from(total).map_err(|_| HomeRefusal::Room)?;
+  let mut chunks = Vec::new();
+  chunks
+    .try_reserve_exact(total_usize.div_ceil(window))
+    .map_err(|_| HomeRefusal::Room)?;
+  staging.insert(
+    identity,
+    RegionStaging {
+      total,
+      received: 0,
+      window,
+      chunks,
+    },
+  );
+  Ok(())
+}
+
+/// Appends `rest` into `entry.chunks` on exact `entry.window` boundaries using `try_reserve_exact`.
+/// Returns `false` if allocation fails.
+fn append_staged_bytes(entry: &mut RegionStaging, mut rest: &[u8]) -> bool {
+  let mut written = entry.received;
+  if let Some(last) = entry.chunks.last_mut()
+    && last.len() < entry.window
+    && !rest.is_empty()
+  {
+    let take = entry.window.saturating_sub(last.len()).min(rest.len());
+    let Some((head, tail)) = rest.split_at_checked(take) else {
+      return false;
+    };
+    last.extend_from_slice(head);
+    written = written.saturating_add(u64::try_from(head.len()).unwrap_or(u64::MAX));
+    rest = tail;
+  }
+  while !rest.is_empty() {
+    let take = entry.window.min(rest.len());
+    let Some((head, tail)) = rest.split_at_checked(take) else {
+      return false;
+    };
+    let remaining = entry.total.saturating_sub(written);
+    let cap = entry
+      .window
+      .min(usize::try_from(remaining).unwrap_or(entry.window));
+    let mut chunk = Vec::new();
+    if chunk.try_reserve_exact(cap).is_err() {
+      return false;
+    }
+    chunk.extend_from_slice(head);
+    entry.chunks.push(chunk);
+    written = written.saturating_add(u64::try_from(head.len()).unwrap_or(u64::MAX));
+    rest = tail;
+  }
+  entry.received = written;
+  true
+}
+
 /// Stages a put's part (A-724 piece 8c): the first part (offset 0) only where the configuration ranks this node among
 /// the object's homes and the object's length fits what the shard can admit beside what is staged already; each next
 /// part only at the offset the staging has reached and within the length. Whole once every byte is in, its BLAKE3
 /// checked by [`keep_put`].
 fn stage_part(
-  (local, members, f): (slates_db::HostId, &[slates_db::HostId], usize),
+  membership: (slates_db::HostId, &[slates_db::HostId], usize),
   (identity, total, offset): ([u8; 32], u64, u64),
   bytes: Vec<u8>,
 ) -> Staged {
   use slates_cluster::homes::HomeRefusal;
-  let room = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
+  let Some((room, window)) =
+    crate::state::with_state(|state| (state.store.admittable(), state.store.content.chunk_bytes()))
+  else {
+    return Staged::Refused(HomeRefusal::Unanswered);
+  };
   STAGING.with(|staging| {
     let Ok(mut staging) = staging.try_borrow_mut() else {
       return Staged::Refused(HomeRefusal::Unanswered);
     };
-    if offset == 0 {
-      staging.remove(&identity);
-      if !slates_db::identity_homes::homes(&identity, members, f).contains(&local) {
-        return Staged::Refused(HomeRefusal::NotAHome);
-      }
-      let staged: u64 = staging
-        .values()
-        .map(|(_, got)| u64::try_from(got.len()).unwrap_or(u64::MAX))
-        .sum();
-      if total.saturating_add(staged) > room {
-        return Staged::Refused(HomeRefusal::Room);
-      }
-      let mut got = Vec::new();
-      if got
-        .try_reserve_exact(usize::try_from(total).unwrap_or(usize::MAX))
-        .is_err()
-      {
-        return Staged::Refused(HomeRefusal::Room);
-      }
-      staging.insert(identity, (total, got));
+    if offset == 0
+      && let Err(refusal) = begin_staging(&mut staging, membership, (identity, total, room, window))
+    {
+      return Staged::Refused(refusal);
     }
-    let Some((length, got)) = staging.get_mut(&identity) else {
+    let Some(entry) = staging.get_mut(&identity) else {
       return Staged::Refused(HomeRefusal::NotHeld);
     };
-    let at = u64::try_from(got.len()).unwrap_or(u64::MAX);
-    let end = at.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-    if *length != total || at != offset || end > total {
+    let end = entry
+      .received
+      .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    if entry.total != total || entry.received != offset || end > total {
       staging.remove(&identity);
       return Staged::Refused(HomeRefusal::NotHeld);
     }
-    got.extend_from_slice(&bytes);
+    if !append_staged_bytes(entry, &bytes) {
+      staging.remove(&identity);
+      return Staged::Refused(HomeRefusal::Room);
+    }
     if end < total {
       return Staged::Taken(end);
     }
     staging
       .remove(&identity)
-      .map_or(Staged::Refused(HomeRefusal::NotHeld), |(_, got)| {
-        Staged::Whole(got)
+      .map_or(Staged::Refused(HomeRefusal::NotHeld), |done| {
+        Staged::Whole {
+          chunks: done.chunks,
+          window: done.window,
+        }
       })
   })
 }
@@ -1974,7 +2403,7 @@ async fn outcome_of(
         origin,
         shards,
         (local, members, f),
-        (identity, owners, bytes),
+        (identity, owners, PutPayload::Bytes(bytes)),
         (durable, budget_ns),
       )
       .await,
@@ -2108,12 +2537,12 @@ async fn part_answer(
   match stage_part((local, members, f), (identity, total, offset), bytes) {
     Staged::Refused(refusal) => HomeOutcome::Refused(refusal),
     Staged::Taken(received) => HomeOutcome::Taken { received },
-    Staged::Whole(bytes) => {
+    Staged::Whole { chunks, window } => {
       keep_put(
         origin,
         shards,
         (local, members, f),
-        (identity, owners, bytes),
+        (identity, owners, PutPayload::Chunks { chunks, window }),
         (durable, budget_ns),
       )
       .await
@@ -2217,23 +2646,49 @@ async fn settle_answer(
   slates_cluster::homes::HomeOutcome::Settled { settled }
 }
 
+/// Moves `prepared` to its home shard among `shards`, keeps it for `owners`, and returns the owned
+/// `prepared` buffer intact with zero cloning (S5c1).
+async fn keep_region_at_home_prepared(
+  origin: u16,
+  shards: &[u16],
+  (prepared, owners, local_prehashed): (PreparedHome, Vec<HomeOwner>, bool),
+  budget_ns: u64,
+) -> (
+  Result<(ContentId, HomeTicket), HomeRefused>,
+  Option<PreparedHome>,
+) {
+  let identity = prepared.identity();
+  let Some(target) = home_of(shards, &identity) else {
+    return (Err(HomeRefused::Unanswered), Some(prepared));
+  };
+  match crate::xshard::call_in_shard_time(
+    origin,
+    target,
+    move |state| {
+      let outcome = keep_for_region_prepared(state, &prepared, &owners, local_prehashed);
+      (outcome, prepared)
+    },
+    budget_ns,
+  )
+  .await
+  {
+    Some((outcome, returned)) => (outcome, Some(returned)),
+    None => (Err(HomeRefused::Unanswered), None),
+  }
+}
+
 /// [`keep_for_region`] on the home shard among `shards` of the window `bytes`, asked from shard `origin`.
+#[cfg(test)]
 async fn keep_region_at_home(
   origin: u16,
   shards: &[u16],
   (bytes, owners): (Vec<u8>, Vec<HomeOwner>),
   budget_ns: u64,
 ) -> Result<(ContentId, HomeTicket), HomeRefused> {
-  let identity = ContentId::of(&bytes);
-  let target = home_of(shards, &identity).ok_or(HomeRefused::Unanswered)?;
-  crate::xshard::call_in_shard_time(
-    origin,
-    target,
-    move |state| keep_for_region(state, &bytes, &owners),
-    budget_ns,
-  )
-  .await
-  .ok_or(HomeRefused::Unanswered)?
+  let prepared = PreparedHome::Hashed(slates_vcs::Hashed::of(bytes));
+  keep_region_at_home_prepared(origin, shards, (prepared, owners, false), budget_ns)
+    .await
+    .0
 }
 
 /// [`let_go_for_region`] on the home shard among `shards` of the window `identity`, asked from shard `origin`.
@@ -3277,6 +3732,16 @@ pub(crate) async fn barrier_published(
   true
 }
 
+/// Normalizes a raw [`HomeSource::Bytes`] source into a verified pre-hashed [`HomeSource`] once at
+/// the homing boundary (parallel across shards via `blake3::hazmat` for multi-window payloads,
+/// S5e), leaving already-hashed and held sources untouched.
+async fn normalize_source(origin: u16, shards: &[u16], source: HomeSource) -> Option<HomeSource> {
+  match source {
+    HomeSource::Bytes(bytes) => Some(prepare_bytes(origin, shards, bytes).await?.into_source()),
+    other => Some(other),
+  }
+}
+
 /// [`home_in_region`]'s body: this node's keep waited for durable, or its ticket kept in `deferred`.
 async fn homed_in_region(
   origin: u16,
@@ -3285,14 +3750,22 @@ async fn homed_in_region(
   budget: slates_cluster::CommitBudget,
   deferred: Option<&mut Barrier>,
 ) -> Homed {
+  let local_prehashed = source.is_local_prehashed();
+  let held = matches!(source, HomeSource::Held(..));
+  let Some(source) = normalize_source(origin, shards, source).await else {
+    return Homed {
+      outcome: Err(HomeRefused::Unanswered),
+      bytes: Vec::new(),
+    };
+  };
   let identity = source.identity();
   let start_ns = budget.max_deadline_ns();
   let began = slates_rt::futures::now_ns();
-  let held = matches!(source, HomeSource::Held(..));
   let mut homing = Homing {
     kept_by: Vec::new(),
     source,
     held,
+    local_prehashed,
     ranked: Vec::new(),
     reranked: false,
     other_version: false,
@@ -3409,6 +3882,8 @@ struct Homing<'h> {
   /// Whether it was handed content held whole ([`HomeSource::Held`]): the buffers of it it makes are counted
   /// ([`CARRY_BUFFER_MOST`]).
   held: bool,
+  /// Whether the local caller supplied already-hashed or held content (S5c2), counted on keep.
+  local_prehashed: bool,
   ranked: Vec<slates_db::HostId>,
   reranked: bool,
   /// A home answered as a member of another home wire version: no install changes that (A-727 (d1a)).
@@ -3461,7 +3936,7 @@ impl Homing<'_> {
     let deferred = self.deferred.is_some();
     if !others.is_empty() {
       let control = shards.first().copied().unwrap_or(origin);
-      let bytes = self.bytes_now()?;
+      let bytes = self.prepared_now(origin, shards).await?.into_bytes();
       // The bytes go to the control shard's task and come back with its answer, so a caller that moves them on (a push's
       // pack into the changeset store, A-767 C5) makes no copy; a task that never answered took them with it.
       let answered = crate::xshard::task_in_shard_time(
@@ -3501,8 +3976,8 @@ impl Homing<'_> {
   }
 
   /// This node's keep of the content as one of its homes, once durable: by its identity on the origin where it is the
-  /// content's home shard and holds it whole ([`keep_held_for_region`], no bytes copied); else its bytes put on the
-  /// home shard ([`keep_region_at_home`]), read from the origin's content store first where only it held them.
+  /// content's home shard and holds it whole ([`keep_held_for_region`], no bytes copied); else its owned pre-hashed
+  /// buffer moved into the home shard and returned back with zero cloning ([`keep_region_at_home_prepared`], S5c1/S5c2).
   async fn kept_here(
     &mut self,
     origin: u16,
@@ -3512,21 +3987,40 @@ impl Homing<'_> {
   ) -> Result<(usize, Option<super::durable::BarrierRefused>), HomeRefused> {
     let identity = self.source.identity();
     let ticket = match (&self.source, home_of(shards, &identity)) {
-      (HomeSource::Held(..), Some(home)) if home == origin => {
-        crate::state::with_state(|state| keep_held_for_region(state, identity, &[owner]))
-          .ok_or(HomeRefused::Unanswered)??
-          .1
+      (HomeSource::Held(_, len), Some(home)) if home == origin => {
+        let len = *len;
+        crate::state::with_state(|state| {
+          let kept = keep_held_for_region(state, identity, &[owner])?;
+          state.count(LOCAL_ORIGIN_PREHASHED_HOMES, 1);
+          state.count(ZERO_CLONE_HOMED_BYTES, len);
+          Ok(kept.1)
+        })
+        .ok_or(HomeRefused::Unanswered)??
       }
       _ => {
-        let bytes = self.bytes_now()?;
-        let copy = bytes.clone();
-        self.source = HomeSource::Bytes(bytes);
+        let prepared = self.prepared_now(origin, shards).await?;
+        let len = prepared.len();
         if self.held {
-          count_carried(copy.len().saturating_mul(2));
+          count_carried(len);
         }
-        keep_region_at_home(origin, shards, (copy, vec![owner]), budget_ns)
-          .await?
-          .1
+        let (result, returned) = keep_region_at_home_prepared(
+          origin,
+          shards,
+          (prepared, vec![owner], self.local_prehashed),
+          budget_ns,
+        )
+        .await;
+        if let Some(returned) = returned {
+          self.source = returned.into_source();
+        }
+        let (_, ticket) = result?;
+        let _ = crate::state::with_state(|state| {
+          state.count(
+            ZERO_CLONE_HOMED_BYTES,
+            u64::try_from(len).unwrap_or(u64::MAX),
+          );
+        });
+        ticket
       }
     };
     // Kept; its durability the caller's one barrier, a home shard's latest ticket kept.
@@ -3542,18 +4036,27 @@ impl Homing<'_> {
     )
   }
 
-  /// The content's bytes, taken out of the homing: its own, or read whole from the origin's content store where it held
-  /// them (the homing's one buffer of them, counted [`CARRY_BUFFER_MOST`]). Refused `NotHeld` where the store no longer
-  /// holds them whole.
-  fn bytes_now(&mut self) -> Result<Vec<u8>, HomeRefused> {
+  /// Moves the homing's verified bytes out as a [`PreparedHome`] with zero cloning: uses
+  /// already-hashed sources directly, reads held content with its verified window identities via
+  /// [`held_hashed_windows`] (zero re-hash), or hashes raw bytes once (parallel across shards for
+  /// multi-window payloads, S5e). Refused `NotHeld` where the origin store no longer holds it.
+  async fn prepared_now(
+    &mut self,
+    origin: u16,
+    shards: &[u16],
+  ) -> Result<PreparedHome, HomeRefused> {
     match core::mem::replace(&mut self.source, HomeSource::Bytes(Vec::new())) {
-      HomeSource::Bytes(bytes) => Ok(bytes),
+      HomeSource::Hashed(hashed) => Ok(PreparedHome::Hashed(hashed)),
+      HomeSource::Windows(windows) => Ok(PreparedHome::Windows(windows)),
+      HomeSource::Bytes(bytes) => prepare_bytes(origin, shards, bytes)
+        .await
+        .ok_or(HomeRefused::Unanswered),
       HomeSource::Held(identity, len) => {
-        let bytes = crate::state::with_state(|state| held_bytes(state, (identity, len)))
+        let windows = crate::state::with_state(|state| held_hashed_windows(state, (identity, len)))
           .flatten()
           .ok_or(HomeRefused::NotHeld)?;
-        count_carried(bytes.len());
-        Ok(bytes)
+        count_carried(windows.len());
+        Ok(PreparedHome::Windows(windows))
       }
     }
   }
@@ -3641,13 +4144,17 @@ pub(crate) struct Homed {
   pub(crate) bytes: Vec<u8>,
 }
 
-/// What a homing puts in the region ([`home_in_region`]): content's bytes, or content the origin shard's content store
-/// holds whole, by its identity and length (a push's pack, put there as it arrived: main's order of 2026-11-26, b2a),
-/// its bytes read only where a home needs them (another shard of this node, a remote home).
+/// What a homing puts in the region ([`home_in_region`]): raw bytes, local-origin pre-hashed bytes
+/// (`Hashed` / `HashedWindows`, S5c2), or content the origin shard's content store holds whole by
+/// identity and length (b2a: its bytes read only where a home needs them).
 #[derive(Debug)]
 pub(crate) enum HomeSource {
-  /// The content's bytes.
+  /// Raw content bytes (hashed once at the homing boundary).
   Bytes(Vec<u8>),
+  /// Local-origin bytes already paired with their verified plain BLAKE3 identity (S5c2).
+  Hashed(slates_vcs::Hashed<Vec<u8>>),
+  /// Local-origin bytes already paired with their verified whole-object and window identities.
+  Windows(slates_vcs::content::HashedWindows),
   /// The content held whole on the origin: its identity and length.
   Held(ContentId, u64),
 }
@@ -3657,14 +4164,26 @@ impl HomeSource {
   pub(crate) fn identity(&self) -> ContentId {
     match self {
       HomeSource::Bytes(bytes) => ContentId::of(bytes),
+      HomeSource::Hashed(hashed) => hashed.identity(),
+      HomeSource::Windows(windows) => windows.identity(),
       HomeSource::Held(identity, _) => *identity,
     }
+  }
+
+  /// Whether this source already carries a verified local-origin identity (S5c2).
+  pub(crate) fn is_local_prehashed(&self) -> bool {
+    matches!(
+      self,
+      HomeSource::Hashed(_) | HomeSource::Windows(_) | HomeSource::Held(..)
+    )
   }
 
   /// Its bytes given back once homed: none for content held whole.
   pub(crate) fn into_given_back(self) -> Vec<u8> {
     match self {
       HomeSource::Bytes(bytes) => bytes,
+      HomeSource::Hashed(hashed) => hashed.into_bytes(),
+      HomeSource::Windows(windows) => windows.into_bytes(),
       HomeSource::Held(..) => Vec::new(),
     }
   }
@@ -3699,15 +4218,16 @@ pub(crate) fn held_piece_into(
   true
 }
 
-/// The object `identity`, `len` bytes, read whole from this shard's content store, its chunk store lent; none where it
-/// does not hold it whole.
-pub(crate) fn held_bytes(
+/// The object `identity`, `len` bytes, read whole from this shard's content store with its verified
+/// whole-object and per-window identities (`ContentStore::object_hashed_windows`), skipping all
+/// BLAKE3 re-hashing when homing to another shard on this node; none where not held whole.
+fn held_hashed_windows(
   state: &mut ShardState,
   (identity, len): (ContentId, u64),
-) -> Option<Vec<u8>> {
+) -> Option<slates_vcs::content::HashedWindows> {
   let lent = super::Lent::new(&mut state.store, &mut state.vcs_stores);
   let content = lent.stores.content()?;
-  content.object_bytes(&content.root_of(&identity), len)
+  content.object_hashed_windows(&identity, len)
 }
 
 /// The object `identity` read from the region (A-724 piece 8c: a version-3 record's names, read where its replay runs):

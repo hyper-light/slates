@@ -12,9 +12,10 @@
 //! answers each with [`HomeMessage::Answer`]: kept (with the image generation the window is first durable in, sent only
 //! once that image is published), its bytes, let go, or refused by kind ([`HomeRefusal`]).
 //!
-//! **The rule at the door** ([`admits`]). A member keeps a window only if the configuration it knows ranks it among
-//! the window's homes (`slates_db::identity_homes::homes`), and only bytes that hash to the identity they were sent
-//! under: authority is the configuration alone, so no owner event can make a member hold or drop one.
+//! **The rule at the door** ([`admits`], [`admits_hashed`], [`admits_home`]). A member keeps a window only if the
+//! configuration it knows ranks it among the window's homes (`slates_db::identity_homes::homes`), and only bytes that
+//! hash to the identity they were sent under: authority is the configuration alone, so no owner event can make a member
+//! hold or drop one.
 //!
 //! **Owners (A-727 (d1a), main 01a20182's rulings of 2026-11-23).** A hold is for its owners ([`HomeOwner`]): the attempt
 //! in flight that homed it (its repository, the node and process that run it, its number there), then the records that name
@@ -441,20 +442,43 @@ pub enum HomeWireError {
   },
 }
 
-/// Whether member `me` keeps a window named `identity` whose bytes are `bytes`, among `members` with `f` (module docs,
-/// "The rule at the door"): a refusal by kind when not.
-pub fn admits(
+/// Whether member `me` is ranked among the homes of `identity` in `members` with `f` (the placement half of the rule
+/// at the door, checked before staging or hashing bytes): refuses [`HomeRefusal::NotAHome`] when not.
+pub fn admits_home(
   identity: &[u8; 32],
-  bytes: &[u8],
   (me, members, f): (HostId, &[HostId], usize),
 ) -> Result<(), HomeRefusal> {
   if !homes(identity, members, f).contains(&me) {
     return Err(HomeRefusal::NotAHome);
   }
-  if blake3::hash(bytes).as_bytes() != identity {
+  Ok(())
+}
+
+/// Whether member `me` keeps an object claimed under `claimed` whose bytes hashed to `actual`, among `members` with `f`
+/// (module docs, "The rule at the door"): enforces both placement ([`admits_home`]) and identity match
+/// (`actual == claimed`), refusing [`HomeRefusal::NotAHome`] or [`HomeRefusal::Misnamed`] when not.
+pub fn admits_hashed(
+  claimed: &[u8; 32],
+  actual: &[u8; 32],
+  membership: (HostId, &[HostId], usize),
+) -> Result<(), HomeRefusal> {
+  admits_home(claimed, membership)?;
+  if actual != claimed {
     return Err(HomeRefusal::Misnamed);
   }
   Ok(())
+}
+
+/// Whether member `me` keeps a window named `identity` whose bytes are `bytes`, among `members` with `f` (module docs,
+/// "The rule at the door"): a refusal by kind when not. Checks placement before hashing so non-homes never hash
+/// rejected bytes.
+pub fn admits(
+  identity: &[u8; 32],
+  bytes: &[u8],
+  membership: (HostId, &[HostId], usize),
+) -> Result<(), HomeRefusal> {
+  admits_home(identity, membership)?;
+  admits_hashed(identity, blake3::hash(bytes).as_bytes(), membership)
 }
 
 impl HomeMessage {
@@ -884,7 +908,10 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-  use super::{HomeMessage, HomeOutcome, HomeOwner, HomeRefusal, HomeWireError, VERSION, admits};
+  use super::{
+    HomeMessage, HomeOutcome, HomeOwner, HomeRefusal, HomeWireError, VERSION, admits,
+    admits_hashed, admits_home,
+  };
   use proptest::prelude::*;
   use slates_db::identity_homes::homes;
   use slates_db::register::HostId;
@@ -1111,6 +1138,24 @@ mod tests {
         (placed[0], &members, 1)
       ),
       Err(HomeRefusal::Misnamed)
+    );
+    let wrong_identity = *blake3::hash(b"other bytes under its name").as_bytes();
+    assert_eq!(admits_home(&identity, (placed[0], &members, 1)), Ok(()));
+    assert_eq!(
+      admits_home(&identity, (outsider, &members, 1)),
+      Err(HomeRefusal::NotAHome)
+    );
+    assert_eq!(
+      admits_hashed(&identity, &identity, (placed[0], &members, 1)),
+      Ok(())
+    );
+    assert_eq!(
+      admits_hashed(&identity, &wrong_identity, (placed[0], &members, 1)),
+      Err(HomeRefusal::Misnamed)
+    );
+    assert_eq!(
+      admits_hashed(&identity, &wrong_identity, (outsider, &members, 1)),
+      Err(HomeRefusal::NotAHome)
     );
   }
 

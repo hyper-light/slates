@@ -1278,3 +1278,517 @@ fn a_home_behind_its_senders_configuration_answers_behind_at_once_and_keeps_once
   );
   assert!(outcome.is_empty(), "{outcome:#?}");
 }
+
+/// Sums a shard counter named `name` across all `shards` of a running daemon.
+async fn sum_counter(origin: u16, shards: &[u16], name: &'static str, budget: u64) -> u64 {
+  let mut total = 0u64;
+  for &shard in shards {
+    total += crate::xshard::call_in_shard_time(
+      origin,
+      shard,
+      move |state| state.refusals.get(name).copied().unwrap_or(0),
+      budget,
+    )
+    .await
+    .unwrap_or(0);
+  }
+  total
+}
+
+/// Sums `ContentCounters::prehashed_object_puts` across all `shards`.
+async fn sum_prehashed_puts(origin: u16, shards: &[u16], budget: u64) -> u64 {
+  let mut total = 0u64;
+  for &shard in shards {
+    total += crate::xshard::call_in_shard_time(
+      origin,
+      shard,
+      |state| {
+        state
+          .vcs_stores
+          .content()
+          .map_or(0, |content| content.counters().prehashed_object_puts)
+      },
+      budget,
+    )
+    .await
+    .unwrap_or(0);
+  }
+  total
+}
+
+/// Builds a deterministic multi-window payload of `len` bytes whose home shard among `shards` is
+/// strictly different from `origin`.
+fn multi_window_for_remote_shard(
+  origin: u16,
+  shards: &[u16],
+  len: usize,
+  start_seed: u8,
+) -> Vec<u8> {
+  for seed in start_seed..=u8::MAX {
+    let mut bytes = vec![0u8; len];
+    for (idx, slot) in bytes.iter_mut().enumerate() {
+      *slot = seed.wrapping_add(u8::try_from(idx % 251).unwrap());
+    }
+    let id = ContentId::of(&bytes);
+    if home_of(shards, &id).is_some_and(|home| home != origin) {
+      return bytes;
+    }
+  }
+  panic!("no payload hashed to a shard other than {origin}");
+}
+
+/// Runs the S5c1/S5c2 multi-shard homing check on a shard task and returns
+/// `(all_ok, (zero_clone, prehashed_homes, carry_most, prehashed_puts, held_len))`.
+async fn run_s5c_local_origin_checks(
+  origin: u16,
+  shards: Vec<u16>,
+  window_bytes: usize,
+) -> (bool, (u64, u64, u64, u64, u64)) {
+  let budget = crate::fleet::homing_budget();
+  let budget_ns = budget.max_deadline_ns();
+  let len = window_bytes * 2 + 313;
+  let payload = multi_window_for_remote_shard(origin, &shards, len, 1);
+  let expected = payload.clone();
+  let expected_id = ContentId::of(&expected);
+  let original_ptr = payload.as_ptr() as usize;
+  let homed = super::home_in_region(
+    origin,
+    &shards,
+    (
+      super::HomeSource::Hashed(slates_vcs::Hashed::of(payload)),
+      super::TEST_OWNER,
+    ),
+    budget,
+  )
+  .await;
+  let first_ok = homed.outcome == Ok(expected_id)
+    && homed.bytes == expected
+    && homed.bytes.as_ptr() as usize == original_ptr
+    && read(origin, &shards, expected_id, budget_ns).await == Ok(expected);
+
+  let held_payload = multi_window_for_remote_shard(origin, &shards, len, 64);
+  let held_len = u64::try_from(held_payload.len()).unwrap();
+  let held_id = crate::state::with_state(|state| {
+    let window = state.store.content.chunk_bytes();
+    let _ = state.vcs_stores.content_made(window);
+    crate::vcs_store::within_budget(state, held_len, |stores| {
+      stores
+        .content_mut()
+        .and_then(|content| content.put_object(&held_payload).ok())
+    })
+  })
+  .flatten()
+  .unwrap();
+  let homed_held = super::home_in_region(
+    origin,
+    &shards,
+    (
+      super::HomeSource::Held(held_id, held_len),
+      super::TEST_OWNER,
+    ),
+    budget,
+  )
+  .await;
+  let second_ok = homed_held.outcome == Ok(held_id)
+    && read(origin, &shards, held_id, budget_ns).await == Ok(held_payload);
+  let zero_clone = sum_counter(origin, &shards, super::ZERO_CLONE_HOMED_BYTES, budget_ns).await;
+  let prehashed_homes = sum_counter(
+    origin,
+    &shards,
+    super::LOCAL_ORIGIN_PREHASHED_HOMES,
+    budget_ns,
+  )
+  .await;
+  let carry_most = sum_counter(origin, &shards, super::CARRY_BUFFER_MOST, budget_ns).await;
+  let prehashed_puts = sum_prehashed_puts(origin, &shards, budget_ns).await;
+  (
+    first_ok && second_ok,
+    (
+      zero_clone,
+      prehashed_homes,
+      carry_most,
+      prehashed_puts,
+      held_len,
+    ),
+  )
+}
+
+/// S5c1 & S5c2: Do: on a 4-shard daemon, home a multi-window `HomeSource::Hashed(Vec<u8>)` whose
+/// home shard is not `origin`, then put a second multi-window object into `origin`'s content store
+/// and home it via `HomeSource::Held` to another shard. Expect: identical heap pointer returned
+/// for `Hashed` (zero clone), bit-exact readback for both, `CARRY_BUFFER_MOST` bounded by 1× the
+/// held payload (no 2× clone), and `ZERO_CLONE_HOMED_BYTES`, `LOCAL_ORIGIN_PREHASHED_HOMES`, and
+/// `prehashed_object_puts` all moved.
+#[test]
+fn s5c1_s5c2_local_origin_prehashed_homing_moves_buffer_without_cloning_and_reads_back() {
+  let daemon = crate::daemon::audit_daemon_of(4);
+  let (sent, got) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(&daemon, move |state| {
+    let origin = state.shard;
+    let shards = state.shards.clone();
+    let window_bytes = state.store.content.chunk_bytes();
+    let task = slates_rt::futures::spawn(async move {
+      let _ = sent.send(run_s5c_local_origin_checks(origin, shards, window_bytes).await);
+    })
+    .unwrap();
+    slates_rt::futures::detach(task).unwrap();
+  });
+  let (ok, (zero_clone, prehashed_homes, carry_most, prehashed_puts, held_len)) =
+    got.recv().unwrap();
+  daemon.stop();
+  assert!(ok);
+  assert!(zero_clone >= held_len * 2);
+  assert_eq!(prehashed_homes, 2);
+  assert!(
+    carry_most <= held_len,
+    "zero 2x clone: {carry_most} vs {held_len}"
+  );
+  assert!(prehashed_puts >= 2);
+}
+
+/// Sends `payload` under `claimed` via `HomeMessage::PutPart` to `serve_remote`, returning the
+/// final decoded [`HomeOutcome`].
+async fn serve_put_parts(
+  (origin, sender): (u16, slates_db::HostId),
+  claimed: [u8; 32],
+  payload: &[u8],
+  budget_ns: u64,
+) -> Option<slates_cluster::homes::HomeOutcome> {
+  use slates_cluster::homes::{HomeMessage, PART_BYTES};
+  let part_size = usize::try_from(PART_BYTES).unwrap();
+  let total = u64::try_from(payload.len()).unwrap();
+  let mut last = None;
+  for (idx, chunk) in payload.chunks(part_size).enumerate() {
+    let offset = u64::try_from(idx * part_size).unwrap();
+    let msg = HomeMessage::PutPart {
+      identity: claimed,
+      configuration: 0,
+      owners: vec![super::TEST_OWNER],
+      durable: true,
+      total,
+      offset,
+      bytes: chunk.to_vec(),
+    }
+    .encode();
+    let reply = super::serve_remote((origin, sender), &msg, budget_ns).await;
+    last = match HomeMessage::decode(&reply) {
+      Ok(HomeMessage::Answer { outcome, .. }) => Some(outcome),
+      _ => None,
+    };
+  }
+  last
+}
+
+/// Runs corrupted single-window + corrupted multi-window + valid multi-window remote `serve_remote`
+/// checks on a 4-shard daemon.
+async fn run_s5c2_remote_corruption_checks(
+  (origin, local): (u16, slates_db::HostId),
+  shards: Vec<u16>,
+  window_bytes: usize,
+) -> (bool, u64) {
+  use slates_cluster::homes::{HomeMessage, HomeOutcome, HomeRefusal};
+  let budget_ns = crate::daemon::LIVENESS_BUDGET_NS;
+  let good_small = b"remote single-window payload".to_vec();
+  let claimed_small = ContentId::of(&good_small);
+  let mut bad_small = good_small;
+  bad_small[0] ^= 0x01;
+  let small_req = HomeMessage::Put {
+    identity: claimed_small.0,
+    configuration: 0,
+    owners: vec![super::TEST_OWNER],
+    durable: true,
+    bytes: bad_small,
+  }
+  .encode();
+  let small_reply = super::serve_remote((origin, local), &small_req, budget_ns).await;
+  let small_ok = matches!(
+    HomeMessage::decode(&small_reply),
+    Ok(HomeMessage::Answer {
+      outcome: HomeOutcome::Refused(HomeRefusal::Misnamed),
+      ..
+    })
+  ) && read(origin, &shards, claimed_small, budget_ns)
+    .await
+    .is_err();
+
+  let good_big = multi_window_for_remote_shard(origin, &shards, window_bytes * 2 + 199, 9);
+  let claimed_big = ContentId::of(&good_big);
+  let mut bad_big = good_big.clone();
+  bad_big[window_bytes + 17] ^= 0x80;
+  let bad_big_ok = serve_put_parts((origin, local), claimed_big.0, &bad_big, budget_ns).await
+    == Some(HomeOutcome::Refused(HomeRefusal::Misnamed))
+    && read(origin, &shards, claimed_big, budget_ns).await.is_err();
+
+  let good_big_ok = matches!(
+    serve_put_parts((origin, local), claimed_big.0, &good_big, budget_ns).await,
+    Some(HomeOutcome::Kept { .. })
+  ) && read(origin, &shards, claimed_big, budget_ns).await == Ok(good_big);
+  let local_prehashed = sum_counter(
+    origin,
+    &shards,
+    super::LOCAL_ORIGIN_PREHASHED_HOMES,
+    budget_ns,
+  )
+  .await;
+  (small_ok && bad_big_ok && good_big_ok, local_prehashed)
+}
+
+/// S5c2 remote boundary security: Do: on a 4-shard daemon, send a 1-bit-corrupted single-window
+/// `Put` and a 1-bit-corrupted multi-window `PutPart` through `serve_remote`, then send the
+/// uncorrupted multi-window `PutPart`. Expect: both corrupted remote puts are refused
+/// `HomeRefusal::Misnamed` and stored nowhere, the valid multi-window remote put succeeds and
+/// reads back bit-identically, and `LOCAL_ORIGIN_PREHASHED_HOMES` stays 0 across all shards.
+#[test]
+fn s5c2_remote_node_corrupted_bytes_are_hashed_and_refused_misnamed_never_prehashed() {
+  let daemon = crate::daemon::audit_daemon_of(4);
+  let (sent, got) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(&daemon, move |state| {
+    let origin = state.shard;
+    let local = state.fleet.host();
+    let shards = state.shards.clone();
+    let window_bytes = state.store.content.chunk_bytes();
+    let task = slates_rt::futures::spawn(async move {
+      let _ =
+        sent.send(run_s5c2_remote_corruption_checks((origin, local), shards, window_bytes).await);
+    })
+    .unwrap();
+    slates_rt::futures::detach(task).unwrap();
+  });
+  let (all_ok, local_prehashed) = got.recv().unwrap();
+  daemon.stop();
+  assert!(all_ok);
+  assert_eq!(
+    local_prehashed, 0,
+    "remote inbound puts must never increment LOCAL_ORIGIN_PREHASHED_HOMES"
+  );
+}
+
+/// Runs the S5e multi-shard parallel `blake3::hazmat` homing check on a shard task.
+async fn run_s5e_parallel_homing_check(
+  origin: u16,
+  shards: Vec<u16>,
+  window_bytes: usize,
+) -> (bool, (u64, u64, u64, u64, u64)) {
+  let budget = crate::fleet::homing_budget();
+  let budget_ns = budget.max_deadline_ns();
+  let payload = multi_window_for_remote_shard(origin, &shards, window_bytes * 4 + 137, 21);
+  let original_ptr = payload.as_ptr() as usize;
+  let expected = payload.clone();
+  let oracle = ContentId(*blake3::hash(&expected).as_bytes());
+  let homed = super::home_in_region(
+    origin,
+    &shards,
+    (super::HomeSource::Bytes(payload), super::TEST_OWNER),
+    budget,
+  )
+  .await;
+  let read_back = read(origin, &shards, oracle, budget_ns).await;
+  let parallel = sum_counter(origin, &shards, super::PARALLEL_HASHED_OBJECTS, budget_ns).await;
+  let zero_clone = sum_counter(origin, &shards, super::ZERO_CLONE_HOMED_BYTES, budget_ns).await;
+  let local_pre = sum_counter(
+    origin,
+    &shards,
+    super::LOCAL_ORIGIN_PREHASHED_HOMES,
+    budget_ns,
+  )
+  .await;
+  let prehashed_puts = sum_prehashed_puts(origin, &shards, budget_ns).await;
+  let len = u64::try_from(homed.bytes.len()).unwrap();
+  (
+    homed.outcome == Ok(oracle)
+      && homed.bytes == expected
+      && homed.bytes.as_ptr() as usize == original_ptr
+      && read_back == Ok(expected),
+    (parallel, zero_clone, local_pre, prehashed_puts, len),
+  )
+}
+
+/// S5e multi-shard parallel BLAKE3: Do: on a 4-shard daemon, home a 5-window raw `HomeSource::Bytes`
+/// payload (2 parallel waves + 1 in-place tail) across shards. Expect: bit-exact `blake3::hash`
+/// identity, identical heap pointer returned (zero reallocation), exact readback, zero-clone bytes
+/// counted, `PARALLEL_HASHED_OBJECTS >= 1`, `prehashed_object_puts >= 1`, and
+/// `LOCAL_ORIGIN_PREHASHED_HOMES == 0` (since raw `HomeSource::Bytes` was passed).
+#[test]
+fn s5e_parallel_hazmat_homing_matches_blake3_and_counts_parallel_hashed_objects() {
+  let daemon = crate::daemon::audit_daemon_of(4);
+  let (sent, got) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(&daemon, move |state| {
+    let origin = state.shard;
+    let shards = state.shards.clone();
+    let window_bytes = state.store.content.chunk_bytes();
+    let task = slates_rt::futures::spawn(async move {
+      let _ = sent.send(run_s5e_parallel_homing_check(origin, shards, window_bytes).await);
+    })
+    .unwrap();
+    slates_rt::futures::detach(task).unwrap();
+  });
+  let (ok, (parallel, zero_clone, local_pre, prehashed_puts, len)) = got.recv().unwrap();
+  daemon.stop();
+  assert!(ok);
+  assert!(parallel >= 1);
+  assert!(zero_clone >= len);
+  assert_eq!(local_pre, 0);
+  assert!(prehashed_puts >= 1);
+}
+
+/// Sends `payload` under `claimed` via `HomeMessage::PutPart` split at `part_size` bytes per part.
+async fn serve_put_parts_sized(
+  (origin, sender): (u16, slates_db::HostId),
+  claimed: [u8; 32],
+  payload: &[u8],
+  part_size: usize,
+  budget_ns: u64,
+) -> Option<slates_cluster::homes::HomeOutcome> {
+  use slates_cluster::homes::HomeMessage;
+  let total = u64::try_from(payload.len()).unwrap();
+  let mut last = None;
+  for (idx, chunk) in payload.chunks(part_size).enumerate() {
+    let offset = u64::try_from(idx * part_size).unwrap();
+    let msg = HomeMessage::PutPart {
+      identity: claimed,
+      configuration: 0,
+      owners: vec![super::TEST_OWNER],
+      durable: true,
+      total,
+      offset,
+      bytes: chunk.to_vec(),
+    }
+    .encode();
+    let reply = super::serve_remote((origin, sender), &msg, budget_ns).await;
+    last = match HomeMessage::decode(&reply) {
+      Ok(HomeMessage::Answer { outcome, .. }) => Some(outcome),
+      _ => None,
+    };
+  }
+  last
+}
+
+/// Verifies one non-aligned `PutPart` length: corrupted tail refused `Misnamed`, valid stream kept
+/// and read back bit-identically.
+async fn check_non_aligned_put_part_len(
+  (origin, local): (u16, slates_db::HostId),
+  shards: &[u16],
+  (len, part_size, seed): (usize, usize, u8),
+  budget_ns: u64,
+) -> bool {
+  use slates_cluster::homes::{HomeOutcome, HomeRefusal};
+  let payload = multi_window_for_remote_shard(origin, shards, len, seed);
+  let oracle = ContentId(*blake3::hash(&payload).as_bytes());
+  let mut bad = payload.clone();
+  if let Some(last) = bad.last_mut() {
+    *last ^= 0x40;
+  }
+  let bad_ok = serve_put_parts_sized((origin, local), oracle.0, &bad, part_size, budget_ns).await
+    == Some(HomeOutcome::Refused(HomeRefusal::Misnamed))
+    && read(origin, shards, oracle, budget_ns).await.is_err();
+  let good_ok = matches!(
+    serve_put_parts_sized((origin, local), oracle.0, &payload, part_size, budget_ns).await,
+    Some(HomeOutcome::Kept { .. })
+  ) && read(origin, shards, oracle, budget_ns).await == Ok(payload);
+  bad_ok && good_ok
+}
+
+/// Verifies one single-frame `HomeMessage::Put` payload of `len` bytes through `serve_remote`.
+async fn check_single_frame_put_len(
+  (origin, local): (u16, slates_db::HostId),
+  shards: &[u16],
+  (len, seed): (usize, u8),
+  budget_ns: u64,
+) -> bool {
+  use slates_cluster::homes::{HomeMessage, HomeOutcome};
+  let payload = multi_window_for_remote_shard(origin, shards, len, seed);
+  let oracle = ContentId(*blake3::hash(&payload).as_bytes());
+  let req = HomeMessage::Put {
+    identity: oracle.0,
+    configuration: 0,
+    owners: vec![super::TEST_OWNER],
+    durable: true,
+    bytes: payload.clone(),
+  }
+  .encode();
+  let reply = super::serve_remote((origin, local), &req, budget_ns).await;
+  matches!(
+    HomeMessage::decode(&reply),
+    Ok(HomeMessage::Answer {
+      outcome: HomeOutcome::Kept { .. },
+      ..
+    })
+  ) && read(origin, shards, oracle, budget_ns).await == Ok(payload)
+}
+
+/// Runs A-951 window-paced `PutPart` (non-aligned part sizes) and `Put` (2..=4 windows) checks on
+/// a 4-shard daemon.
+async fn run_a951_window_paced_remote_checks(
+  (origin, local): (u16, slates_db::HostId),
+  shards: Vec<u16>,
+  window_bytes: usize,
+) -> (bool, u64) {
+  use slates_cluster::homes::PART_BYTES;
+  let budget_ns = crate::daemon::LIVENESS_BUDGET_NS;
+  let part_size = (window_bytes / 2).saturating_add(137);
+  let lengths = [
+    window_bytes - 13,
+    window_bytes,
+    window_bytes * 2,
+    window_bytes * 3 + 17,
+    window_bytes * 5 + 313,
+  ];
+  for (idx, &len) in lengths.iter().enumerate() {
+    let seed = 40 + u8::try_from(idx).unwrap();
+    if !check_non_aligned_put_part_len((origin, local), &shards, (len, part_size, seed), budget_ns)
+      .await
+    {
+      return (false, 0);
+    }
+  }
+  let max_put = usize::try_from(PART_BYTES).unwrap();
+  for (idx, &len) in [window_bytes * 2, (window_bytes * 4).min(max_put)]
+    .iter()
+    .enumerate()
+  {
+    let seed = 90 + u8::try_from(idx).unwrap();
+    if !check_single_frame_put_len((origin, local), &shards, (len, seed), budget_ns).await {
+      return (false, 0);
+    }
+  }
+  let parallel = sum_counter(origin, &shards, super::PARALLEL_HASHED_OBJECTS, budget_ns).await;
+  (true, parallel)
+}
+
+/// A-951 (`s5-r1-claude` [P4]): Do: send single- and multi-window `PutPart` streams with
+/// non-window-aligned part boundaries and multi-window `Put` frames through `serve_remote` on a
+/// 4-shard daemon, plus check `parallel_wave_windows` bounds. Expect: exact `blake3::hash`
+/// bit-identity and readback, `Misnamed` refusal on 1-bit tail corruption, `PARALLEL_HASHED_OBJECTS`
+/// moved on multi-window puts, and transient waves strictly bounded below half the object.
+#[test]
+fn a951_window_paced_remote_put_parts_and_wave_bounds() {
+  let w = blake3::CHUNK_LEN * 256;
+  assert_eq!(super::parallel_wave_windows(1, 18, w), 0);
+  assert_eq!(super::parallel_wave_windows(2, 18, w), 1);
+  assert_eq!(super::parallel_wave_windows(4, 18, w), 2);
+  assert_eq!(super::parallel_wave_windows(1240, 18, w), 18);
+  assert_eq!(super::parallel_wave_windows(1240, 1, w), 0);
+  assert_eq!(super::parallel_wave_windows(1240, 18, 3000), 0);
+
+  let daemon = crate::daemon::audit_daemon_of(4);
+  let (sent, got) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(&daemon, move |state| {
+    let origin = state.shard;
+    let local = state.fleet.host();
+    let shards = state.shards.clone();
+    let window_bytes = state.store.content.chunk_bytes();
+    let task = slates_rt::futures::spawn(async move {
+      let _ =
+        sent.send(run_a951_window_paced_remote_checks((origin, local), shards, window_bytes).await);
+    })
+    .unwrap();
+    slates_rt::futures::detach(task).unwrap();
+  });
+  let (ok, parallel) = got.recv().unwrap();
+  daemon.stop();
+  assert!(ok);
+  assert!(
+    parallel >= 3,
+    "expected multi-window PutPart payloads to trigger parallel window-paced hashing, got {parallel}"
+  );
+}

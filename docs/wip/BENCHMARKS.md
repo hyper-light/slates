@@ -20388,3 +20388,32 @@ producing 2 truncated HTTP responses); daemon had 0 crashes/restarts and peak Gi
   check` (all 6 gates; `unsafe-budget.toml` unchanged), `slates-rt` (86/86 + 5/5 pacing), `slates-git receive::` (52/52),
   `slates-hg --lib` (443/443), `slates-land --test oracle` (33/33), `slates-merge` sliced oracles (2/2), `slates-server`
   checkpoint tests (15/15).
+
+---
+
+## Pre-Hashed Local Puts, Zero-Clone Pack Homing, Overlapped `Home(Names) || Home(Pack)`, and Window-Paced Parallel `blake3::hazmat` (`A-951` / `S5a–S5e`; 2026-12-06)
+
+**Hardware & environment:** Apple M5 Max (`Mac17,6`, 18 cores, 128 GiB RAM, macOS arm64), Rust 1.98.1 (`--release`),
+stock `git 2.56.1` (`SHA1_DC`). Counterbalanced interleaved Wave-2 harness (`clamber_bench.py --suite git-push --rounds 6`,
+receipt `w2_git_push_s2a_s3_s5_2026_12_06_13_48_55.json`, `n = 6`, `base_first = 3`, `cand_first = 3`,
+`overloaded_rounds = 0`, `invalid_load_probes = 0`, host `vm.loadavg` `8.65 -> 7.50` across 18 cores).
+
+**Dataset:** `git/git` full push (`git-git.git`, 424,984 objects, 153,070 KiB wire pack, 2,041 refs) over loopback smart
+HTTP with full SHA-1DC, fsck, BLAKE3 content homing, and Mantle `F_FULLFSYNC` durability (`main` @ `f40ceff6` vs `s5` @
+`2e2ff230`, pre-polish S5a–S5e code).
+
+### Wave-2 Counterbalanced `git-push` Results (`n = 6`, all 6 rounds shown)
+
+| Metric | `main` (`f40ceff6`) all 6 rounds | `main` median ± σ | `s5` (`2e2ff230`) all 6 rounds | `s5` median ± σ | Delta (s5 vs main) | Mann-Whitney U `p` |
+|---|---|---|---|---|---|---|
+| `git_push_full_server_s` (s) | `8.6205`, `8.3131`, `8.5115`, `8.7539`, `8.6750`, `8.9265` | **`8.6478 ± 0.2097`** (`CI95 [8.4123, 8.8402]`) | `8.4690`, `8.2322`, `8.6515`, `8.1997`, `8.4407`, `8.3021` | **`8.3714 ± 0.1707`** (`CI95 [8.2160, 8.5603]`) | **`-0.2764 s`** (`1.033×`, `1.32σ`, `CI95 [1.0014, 1.0634]`) | **`0.0411`** |
+| `git_push_full` client e2e (s) | `11.4094`, `10.8152`, `11.1277`, `11.7258`, `11.2428`, `11.3414` | **`11.2921 ± 0.3033`** (`CI95 [10.9714, 11.5676]`) | `10.9978`, `10.7209`, `11.2550`, `11.0948`, `10.9907`, `10.7463` | **`10.9942 ± 0.2050`** (`CI95 [10.7336, 11.1749]`) | **`-0.2979 s`** (`1.027×`, `0.98σ`) | `0.0649` |
+| `peak_rss_mib` (MiB) | `1,948.7`, `1,955.4`, `1,932.7`, `1,930.8`, `1,932.3`, `1,955.0` | **`1,940.7`** (mean `1,942.5`, range `1,930.8–1,955.4`) | `1,800.9`, `1,777.8`, `1,774.4`, `1,788.7`, `1,801.7`, `1,795.1` | **`1,791.9`** (mean `1,789.8`, range `1,774.4–1,801.7`) | **`-148.8 MiB`** (`1.083×`, `12.57σ`, `CI95 [-171.8, -131.6]`, 6/6 strictly lower) | **`0.0022`** |
+| `git_ls_remote_server_s` (ms) | `4.842`, `3.287`, `4.712`, `5.575`, `3.615`, `4.116` | `4.414 ± 0.848` | `5.360`, `3.397`, `4.670`, `4.140`, `5.303`, `4.154` | `4.412 ± 0.759` | `-0.002 ms` (`1.000×`, neutral) | `0.8182` |
+
+- **Notes & scope:** Single-node daemon (`f = 0`) origin measurement; `peak_rss_mib` dropped across 6/6 rounds (`-148.8 MiB`
+  median / `-152.7 MiB` mean, matching the eliminated ~150 MiB full-pack clone during pack homing). Follow-up A-951 polish
+  (same branch before merge) further converts `PutPart` staging to window-aligned chunks (`1.0×` memory, zero extra copy
+  on fleet receivers) and replaces monolithic per-shard `split_aligned_spans` with wave-batched single-window
+  `ParallelWindowHasher` pacing so no shard stalls mid-hash and contiguous `HomeSource::Bytes` returns without reallocation.
+  Multi-node (`f >= 1`) fleet receiver peak RSS and per-shard parallel-hash step latency remain unmeasured in this wave.

@@ -4822,6 +4822,14 @@ pub(crate) async fn homed_drive(
             crate::git_push::Carried::Homed(homed) if homed.outcome.is_err() => {
               return Err(format!("not homed: {:?}", homed.outcome));
             }
+            crate::git_push::Carried::HomedPair { names, pack }
+              if names.outcome.is_err() || pack.outcome.is_err() =>
+            {
+              return Err(format!(
+                "not homed: names={:?} pack={:?}",
+                names.outcome, pack.outcome
+              ));
+            }
             crate::git_push::Carried::Landed(Err(refused)) => {
               return Err(format!("not landed: {refused:?}"));
             }
@@ -4895,11 +4903,30 @@ async fn short_homing_drive(repository: RepositoryId, request: &[u8]) -> Result<
       Answering::Answered(_) => return Ok(answer),
       Answering::Turned => {
         slates_rt::futures::yield_now().await;
-        if let Some(crate::git_push::Carry::Home(source, _)) = push.take_homing() {
-          let fallen = crate::git_push::Carried::Homed(crate::vcs_store::homes::Homed {
-            outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
-            bytes: source.into_given_back(),
-          });
+        if let Some(asked) = push.take_homing() {
+          let fallen = match asked {
+            crate::git_push::Carry::Home(source, _) => {
+              crate::git_push::Carried::Homed(crate::vcs_store::homes::Homed {
+                outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
+                bytes: source.into_given_back(),
+              })
+            }
+            crate::git_push::Carry::HomePair { names, pack, .. } => {
+              crate::git_push::Carried::HomedPair {
+                names: crate::vcs_store::homes::Homed {
+                  outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
+                  bytes: names.into_given_back(),
+                },
+                pack: crate::vcs_store::homes::Homed {
+                  outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
+                  bytes: pack.into_given_back(),
+                },
+              }
+            }
+            crate::git_push::Carry::Land(_) => {
+              return Err("Land asked after homing fell short".to_owned());
+            }
+          };
           with_state(|state| push.homed(state, fallen)).ok_or("no state")?;
         }
       }
@@ -6668,23 +6695,47 @@ async fn half_homed_drive(repository: RepositoryId, request: &[u8]) -> Result<Ve
           continue;
         };
         homings += 1;
-        let carried = match asked {
-          crate::git_push::Carry::Home(source, _) if homings > 1 => {
-            crate::git_push::Carried::Homed(crate::vcs_store::homes::Homed {
-              outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
-              bytes: source.into_given_back(),
-            })
-          }
-          asked => {
-            let (origin, shards) =
-              with_state(|state| (state.shard, state.shards.clone())).ok_or("no state")?;
-            crate::git_push::carry(origin, &shards, asked).await
-          }
-        };
+        let carried = carry_half_homed(asked, homings).await?;
         with_state(|state| push.homed(state, carried)).ok_or("no state")?;
       }
       #[cfg(unix)]
       step @ Answering::Hook(_) => return Err(format!("no hook runs here: {step:?}")),
+    }
+  }
+}
+
+/// Runs `asked` while failing the pack half of `HomePair` (or the second `Carry::Home`): used by
+/// [`half_homed_drive`].
+async fn carry_half_homed(
+  asked: crate::git_push::Carry,
+  homings: usize,
+) -> Result<crate::git_push::Carried, String> {
+  use crate::state::with_state;
+  match asked {
+    crate::git_push::Carry::Home(source, _) if homings > 1 => Ok(crate::git_push::Carried::Homed(
+      crate::vcs_store::homes::Homed {
+        outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
+        bytes: source.into_given_back(),
+      },
+    )),
+    crate::git_push::Carry::HomePair { names, pack, owner } => {
+      let (origin, shards) =
+        with_state(|state| (state.shard, state.shards.clone())).ok_or("no state")?;
+      let budget = crate::fleet::homing_budget();
+      let homed_names =
+        crate::vcs_store::homes::home_in_region(origin, &shards, (names, owner), budget).await;
+      Ok(crate::git_push::Carried::HomedPair {
+        names: homed_names,
+        pack: crate::vcs_store::homes::Homed {
+          outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
+          bytes: pack.into_given_back(),
+        },
+      })
+    }
+    asked => {
+      let (origin, shards) =
+        with_state(|state| (state.shard, state.shards.clone())).ok_or("no state")?;
+      Ok(crate::git_push::carry(origin, &shards, asked).await)
     }
   }
 }
@@ -9802,4 +9853,304 @@ fn t_rt_git_push_restage_turn_notes_letgo_wait_and_respects_wait_once() {
     HISTORY_PATIENCE,
   );
   daemon.stop();
+}
+
+/// Shape: shard count for multi-shard S5 overlapped-homing and partial-failure tests.
+const S5_TEST_SHARDS: u16 = 4;
+
+/// Sums counter `name` across all `shards` partitions of `daemon`.
+fn sum_daemon_counter(daemon: &crate::Daemon, shards: u16, name: &'static str) -> u64 {
+  let mut total = 0u64;
+  for shard in 0..usize::from(shards) {
+    total += crate::daemon::observe_at(daemon, shard, move |state| {
+      state.refusals.get(name).copied().unwrap_or(0)
+    });
+  }
+  total
+}
+
+/// Sums `ContentStore::counters().prehashed_object_puts` across all `shards` partitions of `daemon`.
+fn sum_daemon_prehashed_puts(daemon: &crate::Daemon, shards: u16) -> u64 {
+  let mut total = 0u64;
+  for shard in 0..usize::from(shards) {
+    total += crate::daemon::observe_at(daemon, shard, |state| {
+      state
+        .vcs_stores
+        .content()
+        .map_or(0, |content| content.counters().prehashed_object_puts)
+    });
+  }
+  total
+}
+
+/// Counts all region-held identities across all `shards` partitions of `daemon`.
+fn total_region_held(daemon: &crate::Daemon, shards: u16) -> usize {
+  let mut total = 0usize;
+  for shard in 0..usize::from(shards) {
+    total += crate::daemon::observe_at(daemon, shard, |_| {
+      crate::vcs_store::homes::region_held_here().len()
+    });
+  }
+  total
+}
+
+/// Carries one `Carry` while injecting a partial failure into `Carry::HomePair` (`fail_names`: fail
+/// `Names` and home `Pack`; `!fail_names`: home `Names` and fail `Pack`) and counting any `Land`
+/// requests.
+async fn partial_pair_carry(
+  asked: crate::git_push::Carry,
+  fail_names: bool,
+  land_asks: &mut u64,
+) -> Result<crate::git_push::Carried, String> {
+  use crate::state::with_state;
+  match asked {
+    crate::git_push::Carry::Land(_) => {
+      *land_asks += 1;
+      Err("Land must never run after partial homing failure".to_owned())
+    }
+    crate::git_push::Carry::HomePair { names, pack, owner } => {
+      let (origin, shards) =
+        with_state(|state| (state.shard, state.shards.clone())).ok_or("no state")?;
+      let budget = crate::fleet::homing_budget();
+      let failed = |source: crate::vcs_store::homes::HomeSource| crate::vcs_store::homes::Homed {
+        outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
+        bytes: source.into_given_back(),
+      };
+      let (homed_names, homed_pack) = if fail_names {
+        let ok_pack =
+          crate::vcs_store::homes::home_in_region(origin, &shards, (pack, owner), budget).await;
+        (failed(names), ok_pack)
+      } else {
+        let ok_names =
+          crate::vcs_store::homes::home_in_region(origin, &shards, (names, owner), budget).await;
+        (ok_names, failed(pack))
+      };
+      Ok(crate::git_push::Carried::HomedPair {
+        names: homed_names,
+        pack: homed_pack,
+      })
+    }
+    other => {
+      let (origin, shards) =
+        with_state(|state| (state.shard, state.shards.clone())).ok_or("no state")?;
+      Ok(crate::git_push::carry(origin, &shards, other).await)
+    }
+  }
+}
+
+/// Drives a git push with a partial homing failure injected into `Carry::HomePair`; returns
+/// `(push_outcome, land_asks)`.
+async fn partial_pair_drive(
+  repository: RepositoryId,
+  request: &[u8],
+  fail_names: bool,
+) -> (Result<Vec<u8>, String>, u64) {
+  use crate::state::with_state;
+  let mut land_asks = 0u64;
+  let started = with_state(|state| {
+    ReceivePack::start(
+      state,
+      (&owner(), repository),
+      false,
+      &mut Vec::new(),
+      Unpresented,
+    )
+  });
+  let mut push = match started {
+    Some(Ok(push)) => push,
+    Some(Err(failed)) => return (Err(format!("{failed:?}")), land_asks),
+    None => return (Err("no state".to_owned()), land_asks),
+  };
+  if let Some(Err(failed)) = with_state(|state| push.input(state, request)) {
+    return (Err(format!("{failed:?}")), land_asks);
+  }
+  if let Some(Err(failed)) = with_state(|state| push.end(state)) {
+    return (Err(format!("{failed:?}")), land_asks);
+  }
+  let mut answer = Vec::new();
+  loop {
+    let step = match with_state(|state| push.answer_step(state, &mut answer)) {
+      Some(Ok(step)) => step,
+      Some(Err(failed)) => return (Err(format!("{failed:?}")), land_asks),
+      None => return (Err("no state".to_owned()), land_asks),
+    };
+    match step {
+      Answering::Answered(_) => return (Ok(answer), land_asks),
+      Answering::Turned => {
+        slates_rt::futures::yield_now().await;
+        let Some(asked) = push.take_homing() else {
+          continue;
+        };
+        let carried = match partial_pair_carry(asked, fail_names, &mut land_asks).await {
+          Ok(carried) => carried,
+          Err(err) => return (Err(err), land_asks),
+        };
+        let _ = with_state(|state| push.homed(state, carried));
+      }
+      #[cfg(unix)]
+      step @ Answering::Hook(_) => return (Err(format!("unexpected hook: {step:?}")), land_asks),
+    }
+  }
+}
+
+/// Observable results of one S5d partial-failure scenario.
+struct PartialCaseResult {
+  outcome: Result<Vec<u8>, String>,
+  land_asks: u64,
+  settled_ok: bool,
+  records: usize,
+  before_store: (usize, u64),
+  after_store: (usize, u64),
+  unanswered: u64,
+}
+
+/// Runs one S5d partial-failure scenario (`fail_names` selects which half fails) on `daemon`.
+fn run_s5d_partial_case(
+  daemon: &crate::Daemon,
+  repository: RepositoryId,
+  request: Vec<u8>,
+  fail_names: bool,
+  target_settles: u64,
+) -> PartialCaseResult {
+  let (sent, got) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(daemon, move |state| {
+    let before_store = state
+      .vcs_stores
+      .content()
+      .map_or((0, 0), |c| (c.len(), c.charged()));
+    let task = slates_rt::futures::spawn(async move {
+      let (outcome, land_asks) = partial_pair_drive(repository, &request, fail_names).await;
+      let settled_ok = settled(target_settles).await;
+      let (records, after_store, unanswered) = crate::state::with_state(|state| {
+        let records = crate::vcs_store::tests::records(state, repository).len();
+        let after = state
+          .vcs_stores
+          .content()
+          .map_or((0, 0), |c| (c.len(), c.charged()));
+        let unanswered = state
+          .refusals
+          .get(crate::vcs_store::homes::SETTLE_UNANSWERED)
+          .copied()
+          .unwrap_or(0);
+        (records, after, unanswered)
+      })
+      .unwrap();
+      let _ = sent.send(PartialCaseResult {
+        outcome,
+        land_asks,
+        settled_ok,
+        records,
+        before_store,
+        after_store,
+        unanswered,
+      });
+    })
+    .expect("partial failure task");
+    slates_rt::futures::detach(task).expect("detached");
+  });
+  got.recv().expect("partial failure completed")
+}
+
+/// S5c1, S5c2 & S5d: Do: on a 4-shard store-backed daemon, drive stock git's `create` push through
+/// the edge homing path (`homed_drive`). Expect: push succeeds with byte-exact ref update,
+/// `OVERLAPPED_HOME_PAIRS == 1`, `PUSH_LANDED == 1`, `ZERO_CLONE_HOMED_BYTES > 0`,
+/// `LOCAL_ORIGIN_PREHASHED_HOMES >= 2`, and `prehashed_object_puts >= 2`.
+#[test]
+fn s5c_s5d_git_push_overlaps_prehashed_homing_before_land_and_moves_all_counters() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(S5_TEST_SHARDS);
+  let repository = git_repository_on(&daemon, "s5-overlap");
+  let request = chain()
+    .into_iter()
+    .next()
+    .map(|(scenario, _)| scenario.request.to_vec())
+    .expect("create");
+  let (sent, got) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(&daemon, move |_| {
+    let task = slates_rt::futures::spawn(async move {
+      let outcome = homed_drive(repository, &request).await;
+      let records =
+        crate::state::with_state(|state| crate::vcs_store::tests::records(state, repository).len());
+      let _ = sent.send((outcome.is_ok(), records));
+    })
+    .expect("push task");
+    slates_rt::futures::detach(task).expect("detached");
+  });
+  let (ok, records) = got.recv().expect("push finished");
+  let overlapped = sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::OVERLAPPED_HOME_PAIRS);
+  let landed = sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::PUSH_LANDED);
+  let zero_clone = sum_daemon_counter(
+    &daemon,
+    S5_TEST_SHARDS,
+    crate::vcs_store::homes::ZERO_CLONE_HOMED_BYTES,
+  );
+  let prehashed_homes = sum_daemon_counter(
+    &daemon,
+    S5_TEST_SHARDS,
+    crate::vcs_store::homes::LOCAL_ORIGIN_PREHASHED_HOMES,
+  );
+  let prehashed_puts = sum_daemon_prehashed_puts(&daemon, S5_TEST_SHARDS);
+  daemon.stop();
+
+  assert!(ok, "overlapped pre-hashed git push must succeed");
+  assert_eq!(records, Some(1), "one durable record committed");
+  assert_eq!(overlapped, 1, "OVERLAPPED_HOME_PAIRS must move");
+  assert_eq!(landed, 1, "PUSH_LANDED must move strictly after pair");
+  assert!(zero_clone > 0, "ZERO_CLONE_HOMED_BYTES must move");
+  assert!(
+    prehashed_homes >= 2,
+    "LOCAL_ORIGIN_PREHASHED_HOMES must count both Names and Pack: {prehashed_homes}"
+  );
+  assert!(
+    prehashed_puts >= 2,
+    "prehashed_object_puts must count pre-hashed puts: {prehashed_puts}"
+  );
+}
+
+/// Asserts that one S5d partial-failure run refused `HomedShort`, never requested `Land`, wrote
+/// zero records, settled cleanly with zero region holds, and leaked zero content-store holds.
+fn assert_s5d_partial_case(result: &PartialCaseResult, region_held: usize, label: &str) {
+  assert_eq!(
+    result.outcome,
+    Err("Unlanded(HomedShort)".to_owned()),
+    "{label}"
+  );
+  assert_eq!(result.land_asks, 0, "Land must never run: {label}");
+  assert_eq!(result.records, 0, "no register records written: {label}");
+  assert!(result.settled_ok, "failure settle completed: {label}");
+  assert_eq!(result.unanswered, 0, "every home answered release: {label}");
+  assert_eq!(region_held, 0, "zero leaked region holds: {label}");
+  assert_eq!(
+    result.after_store, result.before_store,
+    "zero leaked content-store holds: {label}"
+  );
+}
+
+/// S5d partial-failure gate: Do: on a 4-shard store-backed daemon, drive a git push twice with
+/// opposite halves of `Home(Names) || Home(Pack)` failing (`Names` OK + `Pack` fail, then `Names`
+/// fail + `Pack` OK). Expect: in BOTH cases the push is refused `Unlanded(HomedShort)`, `Land` is
+/// NEVER requested (`land_asks == 0`, `PUSH_LANDED == 0`), 0 records commit, every region hold
+/// settles to empty across all 4 shards, and origin `ContentStore` count and charged bytes return
+/// to their pre-push baseline (zero leaks).
+#[test]
+fn s5d_partial_homing_failure_never_runs_land_and_leaks_zero_holds() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(S5_TEST_SHARDS);
+  let repo_pack_fail = git_repository_on(&daemon, "s5-pack-fail");
+  let repo_names_fail = git_repository_on(&daemon, "s5-names-fail");
+  let request = chain()
+    .into_iter()
+    .next()
+    .map(|(scenario, _)| scenario.request.to_vec())
+    .expect("create");
+
+  let pack_fail = run_s5d_partial_case(&daemon, repo_pack_fail, request.clone(), false, 1);
+  let held_after_a = total_region_held(&daemon, S5_TEST_SHARDS);
+
+  let names_fail = run_s5d_partial_case(&daemon, repo_names_fail, request, true, 2);
+  let held_after_b = total_region_held(&daemon, S5_TEST_SHARDS);
+  let total_landed = sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::PUSH_LANDED);
+  daemon.stop();
+
+  assert_s5d_partial_case(&pack_fail, held_after_a, "Pack fails / Names OK");
+  assert_s5d_partial_case(&names_fail, held_after_b, "Names fails / Pack OK");
+  assert_eq!(total_landed, 0, "no changeset landed on partial failure");
 }

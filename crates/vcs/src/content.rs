@@ -286,6 +286,572 @@ impl<B> Hashed<B> {
   }
 }
 
+/// Format: two child chaining values combined per parent compression in BLAKE3's binary tree.
+const BLAKE3_PAIR: usize = 2;
+
+/// Whether `window` is a valid fixed subtree size for BLAKE3 `hazmat` parallel tree hashing:
+/// a power-of-two multiple of [`blake3::CHUNK_LEN`] so every window boundary aligns to a
+/// complete BLAKE3 subtree (`blake3::hazmat::max_subtree_len`).
+pub fn is_blake3_subtree_window(window: usize) -> bool {
+  window >= blake3::CHUNK_LEN && window.is_power_of_two()
+}
+
+/// Verified hashes for one contiguous window-aligned span of an object, produced inside
+/// `slates-vcs` ([`HashedSubtree::of_aligned_span`]).
+///
+/// All fields are private so callers cannot forge an offset, window identity, or BLAKE3 subtree
+/// chaining value, or detach them from the bytes that were hashed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashedSubtree {
+  /// Byte offset of this span within the whole object (a multiple of `window`).
+  start_offset: u64,
+  /// Window size used to split this span.
+  window: usize,
+  /// The span's bytes (`1..=k*window`), kept owned so bytes and hashes cannot diverge.
+  bytes: Vec<u8>,
+  /// Per-window standalone plain BLAKE3 identities (`ContentId::of(piece)`).
+  window_ids: Vec<ContentId>,
+  /// Per-window non-root BLAKE3 subtree chaining values at each window's input offset;
+  /// `Some` iff `is_blake3_subtree_window(window)`.
+  subtree_cvs: Option<Vec<blake3::hazmat::ChainingValue>>,
+}
+
+impl HashedSubtree {
+  /// Hashes one contiguous window-aligned span `bytes` beginning at `start_offset` into per-window
+  /// identities and (when [`is_blake3_subtree_window`] holds) non-root BLAKE3 subtree chaining
+  /// values using safe `blake3::hazmat`. Returns `None` if `bytes` is empty, `window` is zero, or
+  /// `start_offset` is not a multiple of `window`.
+  pub fn of_aligned_span(start_offset: u64, bytes: Vec<u8>, window: usize) -> Option<Self> {
+    let window = NonZeroUsize::new(window)?.get();
+    let window_u64 = u64::try_from(window).ok()?;
+    if bytes.is_empty() || start_offset.checked_rem(window_u64) != Some(0) {
+      return None;
+    }
+    let count = bytes.len().div_ceil(window);
+    let use_hazmat = is_blake3_subtree_window(window);
+    let mut window_ids = Vec::with_capacity(count);
+    let mut subtree_cvs = use_hazmat.then(|| Vec::with_capacity(count));
+    for (index, piece) in bytes.chunks(window).enumerate() {
+      let offset = start_offset.checked_add(u64::try_from(index).ok()?.checked_mul(window_u64)?)?;
+      let (window_id, cv) = hash_window_piece(offset, piece, use_hazmat);
+      window_ids.push(window_id);
+      if let (Some(cvs), Some(cv)) = (subtree_cvs.as_mut(), cv) {
+        cvs.push(cv);
+      }
+    }
+    Some(Self {
+      start_offset,
+      window,
+      bytes,
+      window_ids,
+      subtree_cvs,
+    })
+  }
+}
+
+/// Computes a window piece's standalone plain BLAKE3 identity and, when `use_hazmat` holds, its
+/// non-root BLAKE3 subtree chaining value at `offset`. At `offset == 0`, both derive from one pass.
+fn hash_window_piece(
+  offset: u64,
+  piece: &[u8],
+  use_hazmat: bool,
+) -> (ContentId, Option<blake3::hazmat::ChainingValue>) {
+  use blake3::hazmat::HasherExt as _;
+  if !use_hazmat {
+    return (ContentId::of(piece), None);
+  }
+  if offset == 0 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(piece);
+    return (
+      ContentId(*hasher.finalize().as_bytes()),
+      Some(hasher.finalize_non_root()),
+    );
+  }
+  let window_id = ContentId::of(piece);
+  let mut hasher = blake3::Hasher::new();
+  hasher.set_input_offset(offset);
+  hasher.update(piece);
+  (window_id, Some(hasher.finalize_non_root()))
+}
+
+/// Merges two or more contiguous power-of-two-aligned BLAKE3 subtree chaining values into the
+/// exact root [`ContentId`] matching [`blake3::hash`] (§2.1 of the BLAKE3 specification).
+fn merge_blake3_cvs(mut cvs: Vec<blake3::hazmat::ChainingValue>) -> Option<ContentId> {
+  if cvs.len() < BLAKE3_PAIR {
+    return None;
+  }
+  while cvs.len() > BLAKE3_PAIR {
+    let (pairs, remainder) = cvs.as_chunks::<BLAKE3_PAIR>();
+    let mut next = Vec::with_capacity(pairs.len().saturating_add(remainder.len()));
+    for [left, right] in pairs {
+      next.push(blake3::hazmat::merge_subtrees_non_root(
+        left,
+        right,
+        blake3::hazmat::Mode::Hash,
+      ));
+    }
+    if let Some(&tail) = remainder.first() {
+      next.push(tail);
+    }
+    cvs = next;
+  }
+  let [left, right] = cvs.as_slice() else {
+    return None;
+  };
+  let root = blake3::hazmat::merge_subtrees_root(left, right, blake3::hazmat::Mode::Hash);
+  Some(ContentId(*root.as_bytes()))
+}
+
+/// How [`HashedWindows`] owns its object bytes: one contiguous buffer (e.g. read from a local
+/// [`ContentStore`]) or contiguous window-aligned spans from parallel multi-shard hashing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WindowBacking {
+  Contiguous(Vec<u8>),
+  Spans(Vec<Vec<u8>>),
+}
+
+/// An object's bytes paired with both its plain BLAKE3 whole-object [`ContentId`] and every
+/// window's standalone plain BLAKE3 [`ContentId`] at `window` bytes, verified inside `slates-vcs`.
+///
+/// Constructible only by [`ContentStore::object_hashed_windows`] or
+/// [`HashedWindows::from_subtrees`]; all fields are private so no caller can forge bytes,
+/// whole-object identity, or window identities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashedWindows {
+  backing: WindowBacking,
+  len: usize,
+  identity: ContentId,
+  window: usize,
+  window_ids: Vec<ContentId>,
+}
+
+impl HashedWindows {
+  /// Joins contiguous verified [`HashedSubtree`] spans covering `0..total_len` into a
+  /// [`HashedWindows`], merging BLAKE3 subtree chaining values into the whole-object [`ContentId`]
+  /// without re-hashing the object bytes. Returns `None` if spans are empty, non-contiguous,
+  /// misaligned, or built for another window size.
+  pub fn from_subtrees(parts: Vec<HashedSubtree>, window: usize) -> Option<Self> {
+    let window = NonZeroUsize::new(window)?.get();
+    if parts.is_empty() {
+      return None;
+    }
+    let last_index = parts.len().checked_sub(1)?;
+    let (spans, len, window_ids, cvs) = validate_and_collect_subtrees(parts, window, last_index)?;
+    let identity = resolve_subtree_identity(&spans, &window_ids, cvs)?;
+    Some(Self {
+      backing: WindowBacking::Spans(spans),
+      len,
+      identity,
+      window,
+      window_ids,
+    })
+  }
+
+  /// The plain BLAKE3 identity of the whole object.
+  pub fn identity(&self) -> ContentId {
+    self.identity
+  }
+
+  /// The window size at which per-window identities were computed.
+  pub fn window(&self) -> usize {
+    self.window
+  }
+
+  /// Total byte length of the object.
+  pub fn len(&self) -> usize {
+    self.len
+  }
+
+  /// Whether the object is empty.
+  pub fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  /// Unwraps the object's contiguous bytes, flattening spans only when multiple spans exist.
+  pub fn into_bytes(self) -> Vec<u8> {
+    match self.backing {
+      WindowBacking::Contiguous(bytes) => bytes,
+      WindowBacking::Spans(mut spans) => {
+        if spans.len() == 1
+          && let Some(only) = spans.pop()
+        {
+          return only;
+        }
+        let mut out = Vec::with_capacity(self.len);
+        for span in spans {
+          out.extend_from_slice(&span);
+        }
+        out
+      }
+    }
+  }
+
+  /// Converts into [`Hashed<Vec<u8>>`] without re-hashing the object bytes.
+  pub fn into_hashed(self) -> Hashed<Vec<u8>> {
+    let identity = self.identity;
+    Hashed {
+      bytes: self.into_bytes(),
+      identity,
+    }
+  }
+
+  /// Borrows every `(window_slice, window_id)` pair in object order.
+  fn window_nodes(&self) -> Option<Vec<Node<'_>>> {
+    let mut nodes = Vec::with_capacity(self.window_ids.len());
+    match &self.backing {
+      WindowBacking::Contiguous(bytes) if bytes.is_empty() => {
+        let &identity = self.window_ids.first()?;
+        nodes.push(Node {
+          identity,
+          bytes: NodeBytes::Window(bytes.as_slice()),
+        });
+      }
+      WindowBacking::Contiguous(bytes) => {
+        let mut chunks = bytes.chunks(self.window);
+        for &identity in &self.window_ids {
+          let piece = chunks.next()?;
+          nodes.push(Node {
+            identity,
+            bytes: NodeBytes::Window(piece),
+          });
+        }
+        if chunks.next().is_some() {
+          return None;
+        }
+      }
+      WindowBacking::Spans(spans) => {
+        let mut chunks = spans.iter().flat_map(|span| span.chunks(self.window));
+        for &identity in &self.window_ids {
+          let piece = chunks.next()?;
+          nodes.push(Node {
+            identity,
+            bytes: NodeBytes::Window(piece),
+          });
+        }
+        if chunks.next().is_some() {
+          return None;
+        }
+      }
+    }
+    Some(nodes)
+  }
+
+  /// Borrows the object's bytes as one slice if already contiguous.
+  fn as_contiguous(&self) -> Option<&[u8]> {
+    match &self.backing {
+      WindowBacking::Contiguous(bytes) => Some(bytes.as_slice()),
+      WindowBacking::Spans(spans) if spans.len() == 1 => spans.first().map(Vec::as_slice),
+      WindowBacking::Spans(_) => None,
+    }
+  }
+}
+
+/// Validates contiguity, alignment, and window consistency of `parts`, collecting their spans,
+/// total length, window identities, and (when all spans carried them) BLAKE3 chaining values.
+type CollectedSubtrees = (
+  Vec<Vec<u8>>,
+  usize,
+  Vec<ContentId>,
+  Option<Vec<blake3::hazmat::ChainingValue>>,
+);
+
+fn validate_and_collect_subtrees(
+  parts: Vec<HashedSubtree>,
+  window: usize,
+  last_index: usize,
+) -> Option<CollectedSubtrees> {
+  let mut expected_offset = 0u64;
+  let mut total_len = 0usize;
+  let mut spans = Vec::with_capacity(parts.len());
+  let mut window_ids = Vec::new();
+  let mut all_cvs = Some(Vec::new());
+  for (index, part) in parts.into_iter().enumerate() {
+    if part.window != window
+      || part.start_offset != expected_offset
+      || part.bytes.is_empty()
+      || (index < last_index && part.bytes.len().checked_rem(window) != Some(0))
+      || part.window_ids.len() != part.bytes.len().div_ceil(window)
+    {
+      return None;
+    }
+    let span_len = part.bytes.len();
+    expected_offset = expected_offset.checked_add(u64::try_from(span_len).ok()?)?;
+    total_len = total_len.checked_add(span_len)?;
+    window_ids.extend(part.window_ids);
+    match (all_cvs.as_mut(), part.subtree_cvs) {
+      (Some(cvs), Some(part_cvs)) => cvs.extend(part_cvs),
+      _ => all_cvs = None,
+    }
+    spans.push(part.bytes);
+  }
+  Some((spans, total_len, window_ids, all_cvs))
+}
+
+/// Resolves the whole-object plain BLAKE3 identity from `window_ids` and optional `hazmat` CVs,
+/// falling back to streaming `spans` only for non-power-of-two test windows.
+fn resolve_subtree_identity(
+  spans: &[Vec<u8>],
+  window_ids: &[ContentId],
+  cvs: Option<Vec<blake3::hazmat::ChainingValue>>,
+) -> Option<ContentId> {
+  if window_ids.len() == 1 {
+    return window_ids.first().copied();
+  }
+  if let Some(cvs) = cvs {
+    return merge_blake3_cvs(cvs);
+  }
+  let mut hasher = blake3::Hasher::new();
+  for span in spans {
+    hasher.update(span);
+  }
+  Some(ContentId(*hasher.finalize().as_bytes()))
+}
+
+std::thread_local! {
+  /// Per-thread monotonic counter paired with `std::thread::current().id()` to stamp each
+  /// [`ParallelWindowHasher`] uniquely across the process without global atomics (R2).
+  static NEXT_HASHER_STAMP: core::cell::Cell<u64> = const { core::cell::Cell::new(1) };
+}
+
+/// Process-unique unforgeable stamp binding a [`WindowWork`] / [`WindowDigest`] pair to the exact
+/// [`ParallelWindowHasher`] instance that created it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HasherStamp {
+  thread: std::thread::ThreadId,
+  sequence: u64,
+}
+
+impl HasherStamp {
+  fn next() -> Option<Self> {
+    let sequence = NEXT_HASHER_STAMP.with(|cell| {
+      let current = cell.get();
+      let next = current.checked_add(1)?;
+      cell.set(next);
+      Some(current)
+    })?;
+    Some(Self {
+      thread: std::thread::current().id(),
+      sequence,
+    })
+  }
+}
+
+/// One single-window slice handed out by [`ParallelWindowHasher::next_batch`] for off-shard
+/// parallel BLAKE3 hashing; [`WindowWork::hash`] drops `bytes` immediately on completion so peak
+/// memory stays bounded to one wave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowWork {
+  stamp: HasherStamp,
+  window_index: usize,
+  start_offset: u64,
+  window: usize,
+  bytes: Vec<u8>,
+}
+
+impl WindowWork {
+  /// Byte length of this single window (`1..=window`).
+  pub fn len(&self) -> usize {
+    self.bytes.len()
+  }
+
+  /// Whether this window is empty (always false for valid work items).
+  pub fn is_empty(&self) -> bool {
+    self.bytes.is_empty()
+  }
+
+  /// Computes this window's standalone identity and optional non-root BLAKE3 chaining value,
+  /// dropping the owned window slice immediately.
+  pub fn hash(self) -> WindowDigest {
+    let use_hazmat = is_blake3_subtree_window(self.window);
+    let (window_id, subtree_cv) = hash_window_piece(self.start_offset, &self.bytes, use_hazmat);
+    WindowDigest {
+      stamp: self.stamp,
+      window_index: self.window_index,
+      len: self.bytes.len(),
+      window: self.window,
+      window_id,
+      subtree_cv,
+    }
+  }
+}
+
+/// Verified per-window hash produced by [`WindowWork::hash`]. All fields are private so digests
+/// cannot be forged or mixed across [`ParallelWindowHasher`] instances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowDigest {
+  stamp: HasherStamp,
+  window_index: usize,
+  len: usize,
+  window: usize,
+  window_id: ContentId,
+  subtree_cv: Option<blake3::hazmat::ChainingValue>,
+}
+
+/// Wave-paced parallel window hasher that owns contiguous `bytes` immutably inside `slates-vcs`:
+/// callers dispatch bounded waves of single-window [`WindowWork`] items across shards (or step
+/// in place with zero copies via [`ParallelWindowHasher::hash_next_in_place`]) and obtain a
+/// contiguous [`HashedWindows`] whose [`HashedWindows::into_bytes`] returns the original buffer
+/// without reallocation.
+#[derive(Debug)]
+pub struct ParallelWindowHasher {
+  stamp: HasherStamp,
+  bytes: Vec<u8>,
+  window: usize,
+  window_count: usize,
+  dispatched: usize,
+  window_ids: Vec<ContentId>,
+  subtree_cvs: Option<Vec<blake3::hazmat::ChainingValue>>,
+}
+
+impl ParallelWindowHasher {
+  /// Begins wave-paced window hashing of non-empty `bytes` at `window` bytes per window.
+  /// Returns `None` if `bytes` is empty or `window` is zero.
+  pub fn new(bytes: Vec<u8>, window: usize) -> Option<Self> {
+    let window = NonZeroUsize::new(window)?.get();
+    if bytes.is_empty() {
+      return None;
+    }
+    let stamp = HasherStamp::next()?;
+    let window_count = bytes.len().div_ceil(window);
+    let use_hazmat = is_blake3_subtree_window(window);
+    Some(Self {
+      stamp,
+      bytes,
+      window,
+      window_count,
+      dispatched: 0,
+      window_ids: Vec::with_capacity(window_count),
+      subtree_cvs: use_hazmat.then(|| Vec::with_capacity(window_count)),
+    })
+  }
+
+  /// Total number of windows in the owned payload.
+  pub fn window_count(&self) -> usize {
+    self.window_count
+  }
+
+  /// Windows not yet committed.
+  pub fn remaining_windows(&self) -> usize {
+    self.window_count.saturating_sub(self.window_ids.len())
+  }
+
+  /// Copies at most `max_windows` next windows into owned single-window [`WindowWork`] items.
+  /// Returns `None` if a previous batch is still uncommitted or `max_windows == 0`.
+  pub fn next_batch(&mut self, max_windows: usize) -> Option<Vec<WindowWork>> {
+    if max_windows == 0 || self.dispatched != self.window_ids.len() {
+      return None;
+    }
+    let take = max_windows.min(self.window_count.saturating_sub(self.dispatched));
+    let mut batch = Vec::with_capacity(take);
+    for offset_idx in 0..take {
+      let window_index = self.dispatched.checked_add(offset_idx)?;
+      let (start_offset, slice) = self.window_slice(window_index)?;
+      batch.push(WindowWork {
+        stamp: self.stamp,
+        window_index,
+        start_offset,
+        window: self.window,
+        bytes: slice.to_vec(),
+      });
+    }
+    self.dispatched = self.dispatched.checked_add(take)?;
+    Some(batch)
+  }
+
+  /// Validates and commits the exact [`WindowDigest`] batch returned for the in-flight wave.
+  /// Leaves state unchanged and returns `None` on any stamp, order, length, or count mismatch.
+  pub fn commit_batch(&mut self, digests: Vec<WindowDigest>) -> Option<()> {
+    let expected = self.dispatched.checked_sub(self.window_ids.len())?;
+    if digests.len() != expected {
+      return None;
+    }
+    let base = self.window_ids.len();
+    for (offset_idx, digest) in digests.iter().enumerate() {
+      let expected_index = base.checked_add(offset_idx)?;
+      let (_, slice) = self.window_slice(expected_index)?;
+      if !self.digest_matches(digest, expected_index, slice.len()) {
+        return None;
+      }
+    }
+    for digest in digests {
+      self.window_ids.push(digest.window_id);
+      if let (Some(cvs), Some(cv)) = (self.subtree_cvs.as_mut(), digest.subtree_cv) {
+        cvs.push(cv);
+      }
+    }
+    Some(())
+  }
+
+  /// Hashes the next window directly from `self.bytes` in place with zero copying, advancing by
+  /// one window. Returns `Some(true)` if a window was hashed, `Some(false)` when complete, or
+  /// `None` if an uncommitted wave is still in flight.
+  pub fn hash_next_in_place(&mut self) -> Option<bool> {
+    if self.dispatched != self.window_ids.len() {
+      return None;
+    }
+    if self.dispatched >= self.window_count {
+      return Some(false);
+    }
+    let (start_offset, slice) = self.window_slice(self.dispatched)?;
+    let use_hazmat = self.subtree_cvs.is_some();
+    let (window_id, cv) = hash_window_piece(start_offset, slice, use_hazmat);
+    self.window_ids.push(window_id);
+    if let (Some(cvs), Some(cv)) = (self.subtree_cvs.as_mut(), cv) {
+      cvs.push(cv);
+    }
+    self.dispatched = self.dispatched.checked_add(1)?;
+    Some(true)
+  }
+
+  /// Finalizes all committed windows into a contiguous [`HashedWindows`], merging BLAKE3 subtree
+  /// chaining values without re-hashing the bytes. Returns `None` if any window is missing.
+  pub fn finish(self) -> Option<HashedWindows> {
+    if self.window_ids.len() != self.window_count || self.dispatched != self.window_count {
+      return None;
+    }
+    let identity = if self.window_ids.len() == 1 {
+      self.window_ids.first().copied()?
+    } else if let Some(cvs) = self.subtree_cvs {
+      merge_blake3_cvs(cvs)?
+    } else {
+      ContentId::of(&self.bytes)
+    };
+    let len = self.bytes.len();
+    Some(HashedWindows {
+      backing: WindowBacking::Contiguous(self.bytes),
+      len,
+      identity,
+      window: self.window,
+      window_ids: self.window_ids,
+    })
+  }
+
+  fn window_slice(&self, index: usize) -> Option<(u64, &[u8])> {
+    let start = index.checked_mul(self.window)?;
+    let end = start.saturating_add(self.window).min(self.bytes.len());
+    let slice = self.bytes.get(start..end)?;
+    if slice.is_empty() {
+      return None;
+    }
+    let start_offset = u64::try_from(start).ok()?;
+    Some((start_offset, slice))
+  }
+
+  fn digest_matches(
+    &self,
+    digest: &WindowDigest,
+    expected_index: usize,
+    expected_len: usize,
+  ) -> bool {
+    digest.stamp == self.stamp
+      && digest.window == self.window
+      && digest.window_index == expected_index
+      && digest.len == expected_len
+      && digest.subtree_cv.is_some() == self.subtree_cvs.is_some()
+  }
+}
+
 /// What a content's bytes are, which decides how its identity is hashed and what freeing it gives back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
@@ -572,6 +1138,12 @@ pub struct ContentCounters {
   /// Windows found let go as their unlanded holder pinned them ([`ContentStore::pin_unlanded`]): its bytes gone before
   /// it landed, the very fault the pin exists against, so a named bug signal and never a later unknown base.
   pub pinned_away: u64,
+  /// Objects kept through a pre-computed [`Hashed`] or [`HashedWindows`] identity without whole-object
+  /// BLAKE3 re-hashing (`put_object_hashed`, `put_object_whole_hashed`, `put_object_hashed_windows`).
+  pub prehashed_object_puts: u64,
+  /// Full aligned windows kept directly in [`ContentStore::put_window`] without copying through
+  /// `writing.pending`.
+  pub direct_window_writes: u64,
 }
 
 /// What a put did: the content's identity, and whether its bytes were stored new or were held already.
@@ -627,9 +1199,6 @@ pub struct Writing {
   hasher: blake3::Hasher,
   /// The identities kept so far, in order.
   windows: Vec<ContentId>,
-  /// Whether each window it keeps that the store holds let go is brought back from its bytes
-  /// ([`ContentStore::begin_object_whole`]).
-  whole: bool,
 }
 
 impl Writing {
@@ -834,6 +1403,21 @@ impl<'b> Tree<'b> {
         bytes: NodeBytes::Window(bytes),
       });
     }
+    Tree::from_windows(windows, fanout)
+  }
+
+  /// The tree of `hashed`'s pre-hashed windows and lists of at most `fanout` identities, skipping
+  /// all per-window BLAKE3 hashing.
+  fn plan_prehashed(hashed: &'b HashedWindows, fanout: NonZeroUsize) -> Option<Tree<'b>> {
+    let windows = hashed.window_nodes()?;
+    if windows.is_empty() {
+      return None;
+    }
+    Some(Tree::from_windows(windows, fanout))
+  }
+
+  /// Builds list levels above `windows`, `fanout` identities per list, up to one root node.
+  fn from_windows(windows: Vec<Node<'b>>, fanout: NonZeroUsize) -> Tree<'b> {
     let mut levels = vec![windows];
     while let Some(below) = levels.last().filter(|below| below.len() > 1) {
       let above = Tree::lists_over(below, fanout);
@@ -1038,7 +1622,7 @@ impl ContentStore {
     if self.entries.contains_key(&identity) {
       // A window let go is brought back by its own bytes put again (A-724 piece 4).
       if self.is_away(&identity) {
-        self.bring_back(&identity, bytes)?;
+        self.bring_back_verified(&identity, bytes)?;
       }
       self.hold(&identity)?;
       self.counters.deduplicated = self.counters.deduplicated.saturating_add(1);
@@ -1144,8 +1728,44 @@ impl ContentStore {
   /// keeps nothing below it, so a record's replay after a warm restart takes its holds and leaves the windows the image
   /// let go out of RAM (A-767 C1 step 2b). A put that must read whole is [`ContentStore::put_object_whole`].
   pub fn put_object(&mut self, bytes: &[u8]) -> Result<ContentId, ContentRefused> {
-    let root = self.put_object_root(bytes, false)?;
-    Ok(self.named_object(ContentId::of(bytes), root))
+    self.put_object_inner(bytes, None, false)
+  }
+
+  /// [`ContentStore::put_object`] for bytes already hashed inside `slates-vcs` ([`Hashed::of`]):
+  /// skips redundant whole-object BLAKE3 re-hashing and deduplicates already-held multi-window
+  /// objects without re-hashing their windows.
+  pub fn put_object_hashed(&mut self, hashed: Hashed<&[u8]>) -> Result<ContentId, ContentRefused> {
+    self.put_object_inner(hashed.bytes, Some(hashed.identity), false)
+  }
+
+  /// [`ContentStore::put_object`] for an object whose whole-object and per-window identities were
+  /// already verified inside `slates-vcs` ([`HashedWindows`]): when `hashed.window()` matches this
+  /// store's window, skips both whole-object and per-window BLAKE3 hashing; otherwise re-windows
+  /// while still reusing the window-independent whole-object identity (R8).
+  pub fn put_object_hashed_windows(
+    &mut self,
+    hashed: &HashedWindows,
+  ) -> Result<ContentId, ContentRefused> {
+    if hashed.window != self.window.get() {
+      if let Some(bytes) = hashed.as_contiguous() {
+        return self.put_object_inner(bytes, Some(hashed.identity), false);
+      }
+      let joined = hashed.clone().into_bytes();
+      return self.put_object_inner(&joined, Some(hashed.identity), false);
+    }
+    if hashed.len <= self.window.get() {
+      let slice = hashed.as_contiguous().ok_or(ContentRefused::NotHeld)?;
+      let stored = self.keep_with_id(hashed.identity, Form::Window, slice)?;
+      self.counters.prehashed_object_puts = self.counters.prehashed_object_puts.saturating_add(1);
+      return Ok(stored.identity);
+    }
+    if let Some(deduped) = self.try_dedup_multi_window(hashed.identity, false)? {
+      return Ok(deduped);
+    }
+    let tree = Tree::plan_prehashed(hashed, self.fanout).ok_or(ContentRefused::NotHeld)?;
+    let root = self.admit_and_keep_tree(&tree, false)?;
+    self.counters.prehashed_object_puts = self.counters.prehashed_object_puts.saturating_add(1);
+    Ok(self.named_object(hashed.identity, root))
   }
 
   /// [`ContentStore::put_object`], and each of its windows the store holds let go brought back from `bytes`, which are
@@ -1153,8 +1773,7 @@ impl ContentStore {
   /// reads whole by its identity, as a put that answers its identity promises. The windows are brought back first, so a
   /// refusal takes no hold.
   pub fn put_object_whole(&mut self, bytes: &[u8]) -> Result<ContentId, ContentRefused> {
-    let root = self.put_object_root(bytes, true)?;
-    Ok(self.named_object(ContentId::of(bytes), root))
+    self.put_object_inner(bytes, None, true)
   }
 
   /// [`ContentStore::put_object_whole`] for bytes already hashed inside `slates-vcs`
@@ -1164,15 +1783,62 @@ impl ContentStore {
     &mut self,
     hashed: Hashed<&[u8]>,
   ) -> Result<ContentId, ContentRefused> {
-    let identity = hashed.identity;
-    let bytes = hashed.bytes;
+    self.put_object_inner(hashed.bytes, Some(hashed.identity), true)
+  }
+
+  /// Unified object put path: handles single-window puts without double-hashing, deduplicates
+  /// pre-hashed multi-window objects when already held, and skips whole-object re-hashing when
+  /// `prehashed` is supplied.
+  fn put_object_inner(
+    &mut self,
+    bytes: &[u8],
+    prehashed: Option<ContentId>,
+    whole: bool,
+  ) -> Result<ContentId, ContentRefused> {
     if bytes.len() <= self.window.get() {
-      return self
-        .keep_with_id(identity, Form::Window, bytes)
-        .map(|stored| stored.identity);
+      return match prehashed {
+        Some(identity) => {
+          let stored = self.keep_with_id(identity, Form::Window, bytes)?;
+          self.counters.prehashed_object_puts =
+            self.counters.prehashed_object_puts.saturating_add(1);
+          Ok(stored.identity)
+        }
+        None => self.put(bytes),
+      };
     }
-    let root = self.put_object_root(bytes, true)?;
+    if let Some(identity) = prehashed
+      && let Some(deduped) = self.try_dedup_multi_window(identity, whole)?
+    {
+      return Ok(deduped);
+    }
+    let root = self.put_object_root(bytes, whole)?;
+    let identity = match prehashed {
+      Some(identity) => {
+        self.counters.prehashed_object_puts = self.counters.prehashed_object_puts.saturating_add(1);
+        identity
+      }
+      None => ContentId::of(bytes),
+    };
     Ok(self.named_object(identity, root))
+  }
+
+  /// Fast path for a pre-hashed multi-window object already present in this store: skips window
+  /// re-hashing and tree planning whenever its root is held (and, if `whole`, no window is away).
+  fn try_dedup_multi_window(
+    &mut self,
+    identity: ContentId,
+    whole: bool,
+  ) -> Result<Option<ContentId>, ContentRefused> {
+    let Some(&root) = self.objects.get(&identity) else {
+      return Ok(None);
+    };
+    if !self.entries.contains_key(&root) || (whole && !self.holds_whole(&identity)) {
+      return Ok(None);
+    }
+    self.hold(&root)?;
+    self.counters.deduplicated = self.counters.deduplicated.saturating_add(1);
+    self.counters.prehashed_object_puts = self.counters.prehashed_object_puts.saturating_add(1);
+    Ok(Some(identity))
   }
 
   /// [`ContentStore::put_object`]'s tree: its root; `whole`, each of its windows held let go brought back from `bytes`
@@ -1182,6 +1848,16 @@ impl ContentStore {
       return self.put(bytes);
     }
     let tree = Tree::plan(bytes, self.window, self.fanout);
+    self.admit_and_keep_tree(&tree, whole)
+  }
+
+  /// Brings back any away windows (when `whole`), admits every new node of `tree` against the
+  /// budget, and inserts the tree, returning its root identity.
+  fn admit_and_keep_tree(
+    &mut self,
+    tree: &Tree<'_>,
+    whole: bool,
+  ) -> Result<ContentId, ContentRefused> {
     let top = tree.levels.len().saturating_sub(1);
     let root = tree.root().ok_or(ContentRefused::NotHeld)?.identity;
     // A window the store holds let go comes back from these bytes, which are its own, where the put must read whole: a
@@ -1189,11 +1865,11 @@ impl ContentStore {
     // after a recovery put back only its new windows and read none of the rest (codex-review, 2026-11-22). First, so a
     // refusal here leaves no hold taken.
     if whole {
-      self.bring_back_planned(&tree)?;
+      self.bring_back_planned(tree)?;
     }
-    let need = self.new_bytes(&tree, top)?;
+    let need = self.new_bytes(tree, top)?;
     self.admit(need, 0)?;
-    self.keep_tree(&tree, top)?;
+    self.keep_tree(tree, top)?;
     Ok(root)
   }
 
@@ -1202,7 +1878,7 @@ impl ContentStore {
   fn bring_back_planned(&mut self, tree: &Tree<'_>) -> Result<(), ContentRefused> {
     for node in tree.levels.first().into_iter().flatten() {
       if self.is_away(&node.identity) {
-        self.bring_back(&node.identity, node.bytes())?;
+        self.bring_back_verified(&node.identity, node.bytes())?;
       }
     }
     Ok(())
@@ -1220,11 +1896,9 @@ impl ContentStore {
   /// Starts an object put a window at a time as [`ContentStore::begin_object`] does, each window it keeps that the store
   /// holds let go brought back from the bytes it is handed, as [`ContentStore::put_object_whole`] brings one back: what a
   /// replay reading a let-go pack from the node's store puts, so the object it names reads whole by its identity.
+  /// (`keep_with_id` brings back let-go windows on put unconditionally.)
   pub fn begin_object_whole(&self) -> Writing {
-    Writing {
-      whole: true,
-      ..Writing::default()
-    }
+    Writing::default()
   }
 
   /// The bytes of `writing`, an object put a window at a time and not yet finished, from `offset` to the end of the
@@ -1280,22 +1954,33 @@ impl ContentStore {
   }
 
   /// Takes `bytes`, the object's next piece of any length: every window it fills is kept at once (one holder, which the
-  /// list naming it takes over), the rest held for the next piece, so the writer holds less than a window. Refused (the
-  /// budget, the storage), what the object kept so far stays held by `writing`, for [`ContentStore::abandon_object`].
+  /// list naming it takes over), the rest held for the next piece, so the writer holds less than a window. When
+  /// `writing.pending` is empty and `bytes` starts with one or more full windows, each full window is hashed and kept
+  /// directly from `bytes` without copying through `writing.pending` ([`ContentCounters::direct_window_writes`]).
+  /// Refused (the budget, the storage), what the object kept so far stays held by `writing`, for
+  /// [`ContentStore::abandon_object`].
   ///
   /// # Errors
   /// [`ContentStore::put`]'s.
   pub fn put_window(&mut self, writing: &mut Writing, bytes: &[u8]) -> Result<(), ContentRefused> {
     let window = self.window.get();
-    writing.hasher.update(bytes);
     let mut rest = bytes;
     while !rest.is_empty() {
+      if writing.pending.is_empty() && rest.len() >= window {
+        let (full, left) = rest.split_at(window);
+        let identity = self.put_stream_direct(writing, full)?;
+        writing.windows.push(identity);
+        self.counters.direct_window_writes = self.counters.direct_window_writes.saturating_add(1);
+        rest = left;
+        continue;
+      }
       let room = window.saturating_sub(writing.pending.len());
       let (taken, left) = rest.split_at(room.min(rest.len()));
       writing.pending.extend_from_slice(taken);
+      writing.hasher.update(taken);
       rest = left;
       if writing.pending.len() == window {
-        let identity = self.put_kept(&writing.pending, writing.whole)?;
+        let identity = self.put_stream_pending(writing)?;
         writing.windows.push(identity);
         writing.pending.clear();
       }
@@ -1303,16 +1988,33 @@ impl ContentStore {
     Ok(())
   }
 
-  /// [`ContentStore::put`] of a writer's window, brought back first where the store holds it let go and the writer is
-  /// whole ([`ContentStore::begin_object_whole`]).
-  fn put_kept(&mut self, bytes: &[u8], whole: bool) -> Result<ContentId, ContentRefused> {
-    if whole {
-      let identity = ContentId::of(bytes);
-      if self.is_away(&identity) {
-        self.bring_back(&identity, bytes)?;
-      }
+  /// Keeps one aligned full window directly from `full` without copying through `writing.pending`,
+  /// reusing `writing.hasher` for window 0 to avoid hashing the first window twice.
+  fn put_stream_direct(
+    &mut self,
+    writing: &mut Writing,
+    full: &[u8],
+  ) -> Result<ContentId, ContentRefused> {
+    writing.hasher.update(full);
+    if writing.windows.is_empty() {
+      let identity = ContentId(*writing.hasher.finalize().as_bytes());
+      return self
+        .keep_with_id(identity, Form::Window, full)
+        .map(|stored| stored.identity);
     }
-    self.put(bytes)
+    self.put(full)
+  }
+
+  /// Keeps the full window buffered in `writing.pending`, reusing `writing.hasher` for window 0
+  /// to avoid hashing the first window twice.
+  fn put_stream_pending(&mut self, writing: &Writing) -> Result<ContentId, ContentRefused> {
+    if writing.windows.is_empty() {
+      let identity = ContentId(*writing.hasher.finalize().as_bytes());
+      return self
+        .keep_with_id(identity, Form::Window, &writing.pending)
+        .map(|stored| stored.identity);
+    }
+    self.put(&writing.pending)
   }
 
   /// Ends the object: its last window kept, then the lists naming its windows, `fanout` a list, level by level, as
@@ -1323,14 +2025,24 @@ impl ContentStore {
   /// [`ContentStore::put`]'s; refused, what was kept stays held by `writing`'s identities, which the caller abandons.
   pub fn finish_object(&mut self, writing: &mut Writing) -> Result<ContentId, ContentRefused> {
     let identity = ContentId(*writing.hasher.finalize().as_bytes());
-    let root = self.finish_root(writing)?;
+    let root = self.finish_root(writing, identity)?;
     Ok(self.named_object(identity, root))
   }
 
   /// [`ContentStore::finish_object`]'s tree: its root.
-  fn finish_root(&mut self, writing: &mut Writing) -> Result<ContentId, ContentRefused> {
-    if !writing.pending.is_empty() || writing.windows.is_empty() {
-      let identity = self.put_kept(&writing.pending, writing.whole)?;
+  fn finish_root(
+    &mut self,
+    writing: &mut Writing,
+    object_identity: ContentId,
+  ) -> Result<ContentId, ContentRefused> {
+    if writing.windows.is_empty() {
+      let identity = self
+        .keep_with_id(object_identity, Form::Window, &writing.pending)?
+        .identity;
+      writing.windows.push(identity);
+      writing.pending.clear();
+    } else if !writing.pending.is_empty() {
+      let identity = self.put(&writing.pending)?;
       writing.windows.push(identity);
       writing.pending.clear();
     }
@@ -2026,6 +2738,34 @@ impl ContentStore {
     if bytes.len() != len || ContentId::named(Form::Window, bytes) != identity {
       return Err(ContentRefused::NotHeld);
     }
+    self.bring_back_checked(identity, (len, number), bytes)
+  }
+
+  /// [`ContentStore::bring_back`] when `identity` was already computed as `ContentId::of(bytes)`
+  /// inside `slates-vcs`: checks length and away state without re-hashing `bytes`.
+  fn bring_back_verified(
+    &mut self,
+    identity: &ContentId,
+    bytes: &[u8],
+  ) -> Result<(), ContentRefused> {
+    let identity = self.resolve(identity);
+    let (len, number) = match self.entries.get(&identity).map(|held| &held.kept) {
+      Some(Kept::Away { len, number }) => (*len, *number),
+      _ => return Err(ContentRefused::NotHeld),
+    };
+    if bytes.len() != len {
+      return Err(ContentRefused::NotHeld);
+    }
+    self.bring_back_checked(identity, (len, number), bytes)
+  }
+
+  /// Inserts verified `bytes` back into storage for an away window `(len, number)`.
+  fn bring_back_checked(
+    &mut self,
+    identity: ContentId,
+    (len, number): (usize, u64),
+    bytes: &[u8],
+  ) -> Result<(), ContentRefused> {
     let need = width(len)?;
     self.admit(need, 0)?;
     let window = self.storage.put(bytes)?;
@@ -2882,6 +3622,62 @@ impl ContentStore {
     (u64::try_from(bytes.len()).ok()? == len).then_some(bytes)
   }
 
+  /// Whether `identity` is a plain-BLAKE3 object identity in this store (either a named
+  /// multi-window object or a held single window), never a raw `List`/`Table`/`Derived` key.
+  fn is_plain_object_identity(&self, identity: &ContentId) -> bool {
+    self.objects.contains_key(identity)
+      || self
+        .entries
+        .get(identity)
+        .is_some_and(|held| held.form == Form::Window)
+  }
+
+  /// Reads the whole object named by plain BLAKE3 `identity` (`len` bytes) together with its
+  /// verified [`ContentId`] as [`Hashed<Vec<u8>>`], skipping any whole-object BLAKE3 re-hash.
+  /// Returns `None` if `identity` is not a plain-BLAKE3 object identity held whole in this store
+  /// or its length does not equal `len`.
+  pub fn object_hashed(&self, identity: &ContentId, len: u64) -> Option<Hashed<Vec<u8>>> {
+    if !self.is_plain_object_identity(identity) {
+      return None;
+    }
+    let bytes = self.object_bytes(&self.resolve(identity), len)?;
+    Some(Hashed {
+      bytes,
+      identity: *identity,
+    })
+  }
+
+  /// Reads the whole object named by plain BLAKE3 `identity` (`len` bytes) together with its
+  /// verified whole-object [`ContentId`] and every window's verified [`ContentId`] at this store's
+  /// window size as [`HashedWindows`], skipping both whole-object and per-window BLAKE3 re-hashing
+  /// when transferring the object to another shard on the same node.
+  pub fn object_hashed_windows(&self, identity: &ContentId, len: u64) -> Option<HashedWindows> {
+    if !self.is_plain_object_identity(identity) {
+      return None;
+    }
+    let expected = usize::try_from(len).ok()?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(expected).ok()?;
+    let window_size = self.window.get();
+    let mut window_ids = Vec::with_capacity(expected.div_ceil(window_size).max(1));
+    let mut walk = self.windows(identity);
+    while let Some(step) = walk.next_with_id() {
+      let (window_id, piece) = step.ok()?;
+      bytes.extend_from_slice(&piece);
+      window_ids.push(window_id);
+    }
+    if bytes.len() != expected || window_ids.is_empty() {
+      return None;
+    }
+    Some(HashedWindows {
+      backing: WindowBacking::Contiguous(bytes),
+      len: expected,
+      identity: *identity,
+      window: window_size,
+      window_ids,
+    })
+  }
+
   /// The windows of the object `identity` names, in order, each with its offset in the object (itself at 0 where it is
   /// one window), let go or not: where a home that holds the object finds each window in the pack it landed in (goal 93
   /// item 2b(b)).
@@ -3169,24 +3965,46 @@ impl<'s> Iterator for Windows<'s> {
   }
 }
 
+/// One window yielded by [`Windows`] together with its verified window identity.
+type WindowWithId<'s> = Result<(ContentId, Cow<'s, [u8]>), WindowMiss>;
+
 impl<'s> Windows<'s> {
+  /// The next window's identity and bytes, or the miss at the first node of the tree it cannot read;
+  /// none once every list is read or after a miss.
+  fn next_with_id(&mut self) -> Option<WindowWithId<'s>> {
+    if self.missed {
+      return None;
+    }
+    let read = self.read_next_with_id()?;
+    self.missed = read.is_err();
+    Some(read)
+  }
+
   /// The next window's bytes, or the miss at the first node of the tree it cannot read; none once every list is read.
   fn read_next(&mut self) -> Option<Result<Cow<'s, [u8]>, WindowMiss>> {
+    self
+      .read_next_with_id()
+      .map(|res| res.map(|(_, bytes)| bytes))
+  }
+
+  /// The next window's `(identity, bytes)`, or the miss at the first unreadable node.
+  fn read_next_with_id(&mut self) -> Option<WindowWithId<'s>> {
     loop {
       let identity = self.next_identity()?;
       let Some(held) = self.store.entries.get(&identity) else {
         return Some(Err(WindowMiss::Unread(identity)));
       };
       if held.form != Form::List {
-        return Some(match &held.kept {
-          Kept::Here(bytes) => Ok(Cow::Borrowed(bytes)),
+        let piece = match &held.kept {
+          Kept::Here(bytes) => Ok(Cow::Borrowed(&**bytes)),
           Kept::Stored { window, .. } => self
             .store
             .storage
             .read(*window)
             .ok_or(WindowMiss::Unread(identity)),
           Kept::Away { .. } => Err(WindowMiss::Away(identity)),
-        });
+        };
+        return Some(piece.map(|bytes| (identity, bytes)));
       }
       let Some(list) = held.here() else {
         return Some(Err(WindowMiss::Unread(identity)));
@@ -4786,5 +5604,536 @@ mod tests {
       .unwrap();
     assert_eq!(brought, id);
     assert_eq!(store.bytes_of(&id).as_deref(), Some(away.as_slice()));
+    assert!(store.counters().prehashed_object_puts >= 4);
+  }
+
+  /// Verifies one `payload` through `put_object_hashed` + deduplication + `object_hashed*`
+  /// against an independent `put_object` store and plain `blake3::hash`.
+  fn assert_s5a_case(
+    reference: &mut ContentStore,
+    prehashed: &mut ContentStore,
+    payload: &[u8],
+    window: usize,
+    expected_puts: &mut u64,
+  ) {
+    let oracle_id = ContentId(*blake3::hash(payload).as_bytes());
+    let ref_id = reference.put_object(payload).unwrap();
+    let fast_id = prehashed.put_object_hashed(Hashed::of(payload)).unwrap();
+    *expected_puts += 1;
+    assert_eq!((fast_id, fast_id), (oracle_id, ref_id));
+    assert_eq!(
+      (
+        prehashed.counters().prehashed_object_puts,
+        prehashed.root_of(&fast_id),
+        prehashed.used(),
+      ),
+      (*expected_puts, reference.root_of(&ref_id), reference.used())
+    );
+    assert_eq!(
+      (prehashed.object_layout(&fast_id), held(prehashed)),
+      (reference.object_layout(&ref_id), held(reference))
+    );
+    let ref_dup = reference.put_object(payload).unwrap();
+    let fast_dup = prehashed.put_object_hashed(Hashed::of(payload)).unwrap();
+    *expected_puts += 1;
+    assert_eq!(
+      (
+        fast_dup,
+        prehashed.counters().prehashed_object_puts,
+        prehashed.counters().deduplicated,
+      ),
+      (ref_dup, *expected_puts, reference.counters().deduplicated)
+    );
+    let len = u64::try_from(payload.len()).unwrap();
+    let read_hashed = prehashed.object_hashed(&fast_id, len).unwrap();
+    let read_windows = prehashed.object_hashed_windows(&fast_id, len).unwrap();
+    assert_eq!(
+      (
+        read_hashed.identity(),
+        read_hashed.bytes(),
+        read_windows.identity(),
+        read_windows.window(),
+        read_windows.into_bytes(),
+        prehashed.object_hashed(&fast_id, len + 1),
+      ),
+      (
+        oracle_id,
+        payload,
+        oracle_id,
+        window,
+        payload.to_vec(),
+        None
+      )
+    );
+  }
+
+  /// S5a oracle: Do: put empty, 1 B, partial, exact-window, window+1, and multi-window objects via
+  /// `Hashed::of` + `put_object_hashed` (including deduplication and `object_hashed*` round-trips)
+  /// alongside an independent `put_object` store and plain `blake3::hash`. Expect: bit-exact
+  /// `ContentId`, identical window trees and byte accounting, and exact `prehashed_object_puts`.
+  #[test]
+  fn s5a_put_object_hashed_oracle_matches_put_object_across_all_boundaries() {
+    let window = 4 * IDENTITY_BYTES;
+    let cases = [
+      Vec::new(),
+      vec![0xAB],
+      patterned(window / 2),
+      patterned(window - 1),
+      patterned(window),
+      patterned(window + 1),
+      patterned(window * 2),
+      [patterned(window), patterned(window), patterned(17)].concat(),
+      patterned(window * 6 + 5),
+    ];
+    let mut reference = ContentStore::new(1 << 22, window).unwrap();
+    let mut prehashed = ContentStore::new(1 << 22, window).unwrap();
+    let mut expected_puts = 0u64;
+    for payload in &cases {
+      assert_s5a_case(
+        &mut reference,
+        &mut prehashed,
+        payload,
+        window,
+        &mut expected_puts,
+      );
+    }
+    assert_eq!(
+      prehashed.counters().prehashed_object_puts,
+      u64::try_from(cases.len() * 2).unwrap()
+    );
+  }
+
+  /// S5a refusal & bring-back: Do: refuse `put_object_hashed` over budget, query `object_hashed*`
+  /// on non-object forms (`Table`, raw `List` root), and bring back a multi-window away object via
+  /// `put_object_whole_hashed`. Expect: refusal leaves `prehashed_object_puts` unchanged, non-object
+  /// forms return `None`, and bring-back restores whole readback.
+  #[test]
+  fn s5a_put_object_hashed_refusals_non_objects_and_multi_window_bring_back() {
+    let window = 4 * IDENTITY_BYTES;
+    let mut store = ContentStore::new(1 << 22, window).unwrap();
+    let table_id = store.put_tables(&[b"table-row-bytes"], 0, 0).unwrap()[0].identity;
+    let multi = patterned(window * 2 + 11);
+    let multi_id = store.put_object(&multi).unwrap();
+    let raw_list_root = store.root_of(&multi_id);
+    assert_ne!(raw_list_root, multi_id);
+    assert_eq!(
+      (
+        store.object_hashed(&table_id, 15),
+        store.object_hashed_windows(&table_id, 15),
+        store.object_hashed(&raw_list_root, u64::try_from(multi.len()).unwrap()),
+      ),
+      (None, None, None)
+    );
+    let before = store.counters().prehashed_object_puts;
+    store.set_budget(store.used());
+    let fresh = patterned(window + 33);
+    assert!(matches!(
+      store.put_object_hashed(Hashed::of(fresh.as_slice())),
+      Err(ContentRefused::OverBudget { .. })
+    ));
+    assert_eq!(store.counters().prehashed_object_puts, before);
+    store.set_budget(1 << 22);
+    let whole_payload: Vec<u8> = patterned(window * 3 + 9)
+      .into_iter()
+      .map(|b| b ^ 0xA5)
+      .collect();
+    let whole_id = store.put_object_whole(&whole_payload).unwrap();
+    let first_window = store.object_layout(&whole_id)[0].0;
+    assert!(store.mark_landed(&first_window));
+    store.let_go(&first_window).unwrap();
+    let brought = store
+      .put_object_whole_hashed(Hashed::of(whole_payload.as_slice()))
+      .unwrap();
+    assert_eq!(
+      (
+        brought,
+        store.holds_whole(&whole_id),
+        store.object_bytes(&whole_id, u64::try_from(whole_payload.len()).unwrap()),
+      ),
+      (whole_id, true, Some(whole_payload))
+    );
+  }
+
+  /// Verifies streaming `payload` in `window`-aligned slices through `put_window` against
+  /// `put_object`, asserting `direct_window_writes` and zero `pending` allocation when aligned.
+  fn assert_s5b_aligned_case(payload: &[u8], window: usize) {
+    let mut reference = ContentStore::new(1 << 22, window).unwrap();
+    let mut streamed = ContentStore::new(1 << 22, window).unwrap();
+    let ref_id = reference.put_object(payload).unwrap();
+    let mut writing = streamed.begin_object();
+    for piece in payload.chunks(window) {
+      streamed.put_window(&mut writing, piece).unwrap();
+    }
+    if payload.len().is_multiple_of(window) {
+      assert_eq!(writing.pending.capacity(), 0);
+    }
+    let got_id = streamed.finish_object(&mut writing).unwrap();
+    let expected_direct = u64::try_from(payload.len() / window).unwrap();
+    assert_eq!(
+      (
+        got_id,
+        streamed.counters().direct_window_writes,
+        streamed.used(),
+        held(&streamed),
+      ),
+      (ref_id, expected_direct, reference.used(), held(&reference))
+    );
+  }
+
+  /// S5b oracle: Do: stream empty, 1 B, partial, exact-window, and multi-window objects in aligned
+  /// slices via `put_window` alongside an independent `put_object` oracle. Expect: bit-exact
+  /// `ContentId`, identical store trees, zero `writing.pending` allocation on exact multiples, and
+  /// exact `direct_window_writes` counts.
+  #[test]
+  fn s5b_put_window_direct_aligned_oracle_across_all_chunk_and_window_boundaries() {
+    let window = 4 * IDENTITY_BYTES;
+    let cases = [
+      Vec::new(),
+      vec![0x5A],
+      patterned(window - 1),
+      patterned(window),
+      patterned(window + 1),
+      patterned(window * 2),
+      patterned(window * 3 + 19),
+      patterned(window * 5),
+    ];
+    for payload in &cases {
+      assert_s5b_aligned_case(payload, window);
+    }
+    let mixed = patterned(window * 4 + 13);
+    let mut reference = ContentStore::new(1 << 22, window).unwrap();
+    let ref_id = reference.put_object(&mixed).unwrap();
+    let mut single_call = ContentStore::new(1 << 22, window).unwrap();
+    let mut writing = single_call.begin_object();
+    single_call.put_window(&mut writing, &mixed).unwrap();
+    assert_eq!(
+      (
+        single_call.finish_object(&mut writing).unwrap(),
+        single_call.counters().direct_window_writes,
+        held(&single_call),
+      ),
+      (ref_id, 4, held(&reference))
+    );
+  }
+
+  /// S5b mixed alignment, bring-back & OverBudget: Do: mix misaligned prefix with aligned middle
+  /// windows, replay a let-go window under `begin_object_whole`, and hit `OverBudget` mid-aligned
+  /// stream. Expect: exact `direct_window_writes`, bit-exact store match, away window restored,
+  /// and clean `abandon_object` leaving zero entries/bytes.
+  #[test]
+  fn s5b_put_window_mixed_alignment_bring_back_and_over_budget_abandon() {
+    let window = 4 * IDENTITY_BYTES;
+    let mixed = patterned(window * 4 + 13);
+    let mut reference = ContentStore::new(1 << 22, window).unwrap();
+    let ref_id = reference.put_object(&mixed).unwrap();
+    let mut store = ContentStore::new(1 << 22, window).unwrap();
+    let mut writing = store.begin_object();
+    store.put_window(&mut writing, &mixed[..7]).unwrap();
+    store.put_window(&mut writing, &mixed[7..window]).unwrap();
+    let before_direct = store.counters().direct_window_writes;
+    store
+      .put_window(&mut writing, &mixed[window..window * 3])
+      .unwrap();
+    store
+      .put_window(&mut writing, &mixed[window * 3..])
+      .unwrap();
+    assert_eq!(
+      (
+        before_direct,
+        store.counters().direct_window_writes,
+        store.finish_object(&mut writing).unwrap(),
+        held(&store),
+      ),
+      (0, 3, ref_id, held(&reference))
+    );
+
+    let replay: Vec<u8> = patterned(window * 2)
+      .into_iter()
+      .map(|b| b ^ 0x5C)
+      .collect();
+    let replay_id = store.put_object(&replay).unwrap();
+    let second_win = store.object_layout(&replay_id)[1].0;
+    assert!(store.mark_landed(&second_win));
+    store.let_go(&second_win).unwrap();
+    let mut whole_write = store.begin_object_whole();
+    store.put_window(&mut whole_write, &replay).unwrap();
+    assert_eq!(
+      (
+        store.finish_object(&mut whole_write).unwrap(),
+        store.holds_whole(&replay_id),
+      ),
+      (replay_id, true)
+    );
+
+    let mut tight = ContentStore::new(u64::try_from(window).unwrap(), window).unwrap();
+    let mut writing = tight.begin_object();
+    assert!(matches!(
+      tight.put_window(&mut writing, &mixed[..window * 2]),
+      Err(ContentRefused::OverBudget { .. })
+    ));
+    assert_eq!(
+      (
+        writing.windows_kept(),
+        tight.counters().direct_window_writes
+      ),
+      (1, 1)
+    );
+    tight.abandon_object(writing);
+    assert_eq!((tight.len(), tight.used()), (0, 0));
+  }
+
+  /// Splits `payload` into `span_target` aligned `HashedSubtree` spans at `window`, merges via
+  /// `HashedWindows::from_subtrees`, and asserts bit-exact parity with `blake3::hash` and
+  /// `ContentStore::put_object`.
+  fn assert_s5e_span_case(payload: &[u8], window: usize, span_target: usize) {
+    let oracle = ContentId(*blake3::hash(payload).as_bytes());
+    let window_count = payload.len().div_ceil(window);
+    let span_count = window_count.min(span_target);
+    let span_bytes = window_count.div_ceil(span_count) * window;
+    let mut parts = Vec::new();
+    let mut offset = 0usize;
+    while offset < payload.len() {
+      let end = (offset + span_bytes).min(payload.len());
+      let sub = HashedSubtree::of_aligned_span(
+        u64::try_from(offset).unwrap(),
+        payload[offset..end].to_vec(),
+        window,
+      )
+      .expect("valid aligned span");
+      parts.push(sub);
+      offset = end;
+    }
+    let hw = HashedWindows::from_subtrees(parts, window).expect("valid merge");
+    let mut reference = ContentStore::new(1 << 24, window).unwrap();
+    let mut fast = ContentStore::new(1 << 24, window).unwrap();
+    let ref_id = reference.put_object(payload).unwrap();
+    let fast_id = fast.put_object_hashed_windows(&hw).unwrap();
+    assert_eq!(
+      (
+        hw.identity(),
+        fast_id,
+        fast.counters().prehashed_object_puts,
+        fast.used(),
+        held(&fast),
+        hw.into_bytes(),
+      ),
+      (
+        oracle,
+        ref_id,
+        1,
+        reference.used(),
+        held(&reference),
+        payload.to_vec(),
+      )
+    );
+  }
+
+  /// S5e oracle: Do: split inputs across every BLAKE3 tree boundary into 1..=4 aligned
+  /// `HashedSubtree` spans using safe `blake3::hazmat`, merge via `HashedWindows::from_subtrees`,
+  /// and store via `put_object_hashed_windows`. Expect: bit-exact equality with `blake3::hash` and
+  /// `ContentStore::put_object` across all tree shapes and `prehashed_object_puts` moved.
+  #[test]
+  fn s5e_hashed_subtrees_blake3_hazmat_oracle_and_store_parity() {
+    for window in [blake3::CHUNK_LEN, 4 * blake3::CHUNK_LEN] {
+      assert!(is_blake3_subtree_window(window));
+      let lengths = [
+        1,
+        blake3::CHUNK_LEN - 1,
+        blake3::CHUNK_LEN,
+        blake3::CHUNK_LEN + 1,
+        window - 1,
+        window,
+        window + 1,
+        2 * window - 1,
+        2 * window,
+        2 * window + 1,
+        3 * window + 7,
+        4 * window,
+        5 * window + 13,
+        7 * window + blake3::CHUNK_LEN + 1,
+        11 * window + 1,
+      ];
+      for len in lengths {
+        let payload = patterned(len);
+        for span_target in [1usize, 2, 3, 4] {
+          assert_s5e_span_case(&payload, window, span_target);
+        }
+      }
+    }
+  }
+
+  /// S5e R8 heterogeneous window & hostile subtree rejection: Do: put 4 KiB `HashedWindows` into a
+  /// 1 KiB store, and feed empty, misaligned, gapped, short-middle, and out-of-order spans to
+  /// `HashedSubtree::of_aligned_span` / `HashedWindows::from_subtrees`. Expect: bit-exact R8
+  /// re-windowing and `None` on every invalid span.
+  #[test]
+  fn s5e_hashed_subtrees_heterogeneous_window_and_hostile_rejection() {
+    let w = blake3::CHUNK_LEN;
+    let hetero_payload = patterned(4 * w * 2 + 55);
+    let sub = HashedSubtree::of_aligned_span(0, hetero_payload.clone(), 4 * w).unwrap();
+    let hw = HashedWindows::from_subtrees(vec![sub], 4 * w).unwrap();
+    let mut small_ref = ContentStore::new(1 << 22, w).unwrap();
+    let mut small_fast = ContentStore::new(1 << 22, w).unwrap();
+    let ref_id = small_ref.put_object(&hetero_payload).unwrap();
+    let fast_id = small_fast.put_object_hashed_windows(&hw).unwrap();
+    assert_eq!(
+      (
+        fast_id,
+        small_fast.counters().prehashed_object_puts,
+        held(&small_fast),
+      ),
+      (ref_id, 1, held(&small_ref))
+    );
+
+    let s0 = HashedSubtree::of_aligned_span(0, vec![1u8; w], w).unwrap();
+    let s1 = HashedSubtree::of_aligned_span(u64::try_from(w).unwrap(), vec![2u8; w], w).unwrap();
+    let s2 =
+      HashedSubtree::of_aligned_span(u64::try_from(2 * w).unwrap(), vec![3u8; w], w).unwrap();
+    let short_first = HashedSubtree::of_aligned_span(0, vec![1u8; w - 1], w).unwrap();
+    assert_eq!(
+      (
+        HashedSubtree::of_aligned_span(0, Vec::new(), w),
+        HashedSubtree::of_aligned_span(1, vec![1u8; w], w),
+        HashedSubtree::of_aligned_span(0, vec![1u8; w], 0),
+        HashedWindows::from_subtrees(Vec::new(), w),
+        HashedWindows::from_subtrees(vec![s0.clone(), s2], w),
+        HashedWindows::from_subtrees(vec![short_first, s1.clone()], w),
+        HashedWindows::from_subtrees(vec![s1, s0], w),
+      ),
+      (None, None, None, None, None, None, None)
+    );
+  }
+
+  /// A-951 (`s5-r1-claude` [P5]): Do: construct a single-window-length `HashedWindows` backed by
+  /// multiple spans (`as_contiguous() == None`) and pass it to `put_object_hashed_windows`.
+  /// Expect: typed `Err(ContentRefused::NotHeld)` refusal and nothing stored under its identity.
+  #[test]
+  fn s5_put_object_hashed_windows_refuses_non_contiguous_single_window_not_held() {
+    let window = blake3::CHUNK_LEN;
+    let payload = patterned(window / 2);
+    let identity = ContentId::of(&payload);
+    let malformed = HashedWindows {
+      backing: WindowBacking::Spans(vec![payload[..16].to_vec(), payload[16..].to_vec()]),
+      len: payload.len(),
+      identity,
+      window,
+      window_ids: vec![identity],
+    };
+    let mut store = ContentStore::new(1 << 20, window).unwrap();
+    assert_eq!(
+      store.put_object_hashed_windows(&malformed),
+      Err(ContentRefused::NotHeld)
+    );
+    assert!(!store.contains(&identity));
+    assert_eq!((store.len(), store.used()), (0, 0));
+  }
+
+  /// Drives `ParallelWindowHasher` over `payload` at `window` in waves of `wave_windows` (or pure
+  /// in-place when `wave_windows == 0`), asserting bit-exact parity with `blake3::hash`,
+  /// `ContentStore::put_object`, and identical heap pointer returned by `into_bytes()`.
+  fn assert_parallel_window_hasher_case(payload: &[u8], window: usize, wave_windows: usize) {
+    let oracle = ContentId(*blake3::hash(payload).as_bytes());
+    let owned = payload.to_vec();
+    let original_ptr = owned.as_ptr() as usize;
+    let mut hasher = ParallelWindowHasher::new(owned, window).expect("non-empty payload");
+    if wave_windows == 0 {
+      while hasher.hash_next_in_place().unwrap() {}
+    } else {
+      while hasher.remaining_windows() >= 2 {
+        let batch = hasher.next_batch(wave_windows).expect("batch");
+        assert!(batch.len() <= wave_windows);
+        assert!(
+          batch
+            .iter()
+            .all(|work| !work.is_empty() && work.len() <= window)
+        );
+        let digests: Vec<WindowDigest> = batch.into_iter().map(WindowWork::hash).collect();
+        hasher.commit_batch(digests).expect("commit wave");
+      }
+      while hasher.hash_next_in_place().unwrap() {}
+    }
+    let hw = hasher.finish().expect("finish");
+    let mut reference = ContentStore::new(1 << 24, window).unwrap();
+    let mut fast = ContentStore::new(1 << 24, window).unwrap();
+    let ref_id = reference.put_object(payload).unwrap();
+    let fast_id = fast.put_object_hashed_windows(&hw).unwrap();
+    let returned = hw.into_bytes();
+    assert_eq!(returned.as_ptr() as usize, original_ptr);
+    assert_eq!(
+      (
+        fast_id,
+        fast.counters().prehashed_object_puts,
+        fast.used(),
+        held(&fast),
+        returned
+      ),
+      (
+        oracle,
+        1,
+        reference.used(),
+        held(&reference),
+        payload.to_vec()
+      )
+    );
+    assert_eq!(fast_id, ref_id);
+  }
+
+  /// Asserts that `ParallelWindowHasher` atomically refuses empty/zero inputs, cross-hasher stamp
+  /// mismatches, wrong-length or reordered batches, concurrent uncommitted calls, and early finish.
+  fn assert_parallel_window_hasher_hostile_rejections() {
+    let w = blake3::CHUNK_LEN;
+    let mut a = ParallelWindowHasher::new(patterned(3 * w + 5), w).unwrap();
+    let mut b = ParallelWindowHasher::new(patterned(3 * w + 5), w).unwrap();
+    let zero_batch = a.next_batch(0);
+    let batch_a = a.next_batch(2).unwrap();
+    let double_batch = a.next_batch(1);
+    let in_place_while_busy = a.hash_next_in_place();
+    let batch_b = b.next_batch(2).unwrap();
+    let digests_a: Vec<WindowDigest> = batch_a.into_iter().map(WindowWork::hash).collect();
+    let digests_b: Vec<WindowDigest> = batch_b.into_iter().map(WindowWork::hash).collect();
+    let rejected = (
+      ParallelWindowHasher::new(Vec::new(), w).is_none(),
+      ParallelWindowHasher::new(vec![1u8; w], 0).is_none(),
+      zero_batch.is_none(),
+      double_batch.is_none(),
+      in_place_while_busy.is_none(),
+      a.commit_batch(digests_b).is_none(),
+      a.commit_batch(vec![digests_a[0]]).is_none(),
+      a.commit_batch(vec![digests_a[1], digests_a[0]]).is_none(),
+      a.commit_batch(digests_a).is_some(),
+      a.finish().is_none(),
+    );
+    assert_eq!(
+      rejected,
+      (true, true, true, true, true, true, true, true, true, true)
+    );
+  }
+
+  /// A-951 (`s5-r1-claude` [P4]): Do: hash single- and multi-window inputs (power-of-two and
+  /// non-power-of-two windows) via `ParallelWindowHasher` in bounded waves and in place, and feed
+  /// cross-hasher, reordered, truncated, and uncommitted hostile batches. Expect: bit-exact
+  /// `blake3::hash` and `ContentStore::put_object` parity, zero-reallocation pointer return, and
+  /// `None` on every hostile misuse.
+  #[test]
+  fn s5e_parallel_window_hasher_wave_and_in_place_oracle_and_hostile_rejection() {
+    for window in [blake3::CHUNK_LEN, 4 * blake3::CHUNK_LEN, 3000] {
+      for len in [
+        1,
+        window - 1,
+        window,
+        window + 1,
+        2 * window,
+        3 * window + 17,
+        4 * window,
+        5 * window + 13,
+        9 * window + 1,
+      ] {
+        let payload = patterned(len);
+        for wave in [0usize, 1, 2, 4] {
+          assert_parallel_window_hasher_case(&payload, window, wave);
+        }
+      }
+    }
+    assert_parallel_window_hasher_hostile_rejections();
   }
 }
