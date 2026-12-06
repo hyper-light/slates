@@ -71,6 +71,20 @@ pub struct PackMeta {
   pub has_external_ref_deltas: bool,
 }
 
+/// Metadata kept per placed object entry in a [`Push`]'s packfile (A-864, `rows::PackedRow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackEntry {
+  /// Raw byte length of the entry, up to the next entry or the packfile's trailer.
+  pub(crate) raw_len: u64,
+  /// CRC32 of those raw packfile bytes.
+  pub(crate) crc: u32,
+  /// For a delta entry, the base object id (resolved by offset for `OFS_DELTA`, or by name for
+  /// `REF_DELTA`).
+  pub(crate) base: Option<ObjectId>,
+  /// Whether the entry is a `REF_DELTA` whose base object lies outside the push's packfile.
+  pub(crate) external_ref: bool,
+}
+
 /// Exact DAG zero-indegree reachability summary of the new objects carried by a [`Push`].
 ///
 /// Because Git objects form a finite cryptographic DAG (SHA-1DC / SHA-256), every new object in a
@@ -452,12 +466,8 @@ pub struct HeldObject {
   pub at: HeldAt,
 }
 
-/// Precomputed raw entry span, IEEE CRC32, optional delta base id, and whether the delta base lies
-/// outside the packfile (thin-pack `REF_DELTA`) for a placed pack object.
-pub(crate) type PrecomputedEntry = (u64, u32, Option<ObjectId>, bool);
-
 /// One placed pack object yielded by [`Push::placed_after`].
-pub(crate) type PlacedRecord = (ObjectId, u8, u64, u64, Option<PrecomputedEntry>);
+pub(crate) type PlacedRecord = (ObjectId, u8, u64, u64, Option<PackEntry>);
 
 /// Encoding tag for a [`Placed`] object's unpack-captured entry metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -786,9 +796,9 @@ impl Push {
     (raw_len_u32, crc, 0, EntryTag::DeltaSpilled)
   }
 
-  /// Decodes precomputed `(raw_len, crc, base, external_ref)` from a compact [`Placed`] record,
-  /// returning `None` for `EntryTag::Fallback` or if a spilled side-map entry is absent.
-  fn decode_entry(&self, placed: &Placed) -> Option<PrecomputedEntry> {
+  /// Decodes precomputed [`PackEntry`] metadata from a compact [`Placed`] record, returning `None`
+  /// for `EntryTag::Fallback` or if a spilled side-map entry is absent.
+  fn decode_entry(&self, placed: &Placed) -> Option<PackEntry> {
     if placed.entry_tag == EntryTag::Fallback {
       return None;
     }
@@ -811,7 +821,12 @@ impl Push {
         (Some(base_id), external)
       }
     };
-    Some((raw_len, placed.crc, base, external_ref))
+    Some(PackEntry {
+      raw_len,
+      crc: placed.crc,
+      base,
+      external_ref,
+    })
   }
 
   /// Stores a parsed commit in `self.commits`, appending its parent ids to the flat
@@ -1630,7 +1645,7 @@ impl Push {
     &self,
     store: &ContentStore,
     id: &ObjectId,
-  ) -> Result<Option<PrecomputedEntry>, packed::Waited> {
+  ) -> Result<Option<PackEntry>, packed::Waited> {
     let Some(placed) = self.placed.get(id) else {
       return Ok(None);
     };
@@ -1638,28 +1653,28 @@ impl Push {
     self.entry_of_placed(store, id, placed.offset, entry)
   }
 
-  /// Resolves `(raw_len, crc, base, external_ref)` for a known placed entry
-  /// `(id, offset, precomputed)`: serves directly from `precomputed` without reading pack windows
-  /// or re-hashing raw bytes, while preserving let-go window detection on landed packs and fallback
-  /// computation for callers that did not unpack through `unpack::Reader`.
+  /// Resolves [`PackEntry`] for a known placed entry `(id, offset, precomputed)`: serves directly
+  /// from `precomputed` without reading pack windows or re-hashing raw bytes, while preserving
+  /// let-go window detection on landed packs and fallback computation for callers that did not
+  /// unpack through `unpack::Reader`.
   pub(crate) fn entry_of_placed(
     &self,
     store: &ContentStore,
     id: &ObjectId,
     offset: u64,
-    precomputed: Option<PrecomputedEntry>,
-  ) -> Result<Option<PrecomputedEntry>, packed::Waited> {
+    precomputed: Option<PackEntry>,
+  ) -> Result<Option<PackEntry>, packed::Waited> {
     let resolved = match precomputed {
-      Some((raw_len, crc, base, external_ref)) => {
+      Some(entry) => {
         if self.unlanded.is_empty()
           && let Some((pack, len)) = self.stored_pack
         {
-          self.check_pack_span_resident(store, pack, len, offset, raw_len)?;
+          self.check_pack_span_resident(store, pack, len, offset, entry.raw_len)?;
         }
         self
           .precomputed_entry_crcs
           .set(self.precomputed_entry_crcs.get().saturating_add(1));
-        (raw_len, crc, base, external_ref)
+        entry
       }
       None => {
         let Some(computed) = self.compute_entry_of(store, id)? else {
@@ -1669,12 +1684,10 @@ impl Push {
       }
     };
     #[cfg(test)]
-    let resolved = (
-      resolved.0,
-      resolved.1 ^ u32::from(MISKEEP_NEXT_CRC.with(|next| next.replace(false))),
-      resolved.2,
-      resolved.3,
-    );
+    let resolved = PackEntry {
+      crc: resolved.crc ^ u32::from(MISKEEP_NEXT_CRC.with(|next| next.replace(false))),
+      ..resolved
+    };
     Ok(Some(resolved))
   }
 
@@ -1712,14 +1725,13 @@ impl Push {
     Ok(())
   }
 
-  /// Fallback computation of `(raw_len, crc, base, external_ref)` by reading the entry's header
-  /// and hashing its raw pack bytes for callers that admitted placed objects without unpack-time
-  /// metadata.
+  /// Fallback computation of [`PackEntry`] by reading the entry's header and hashing its raw pack
+  /// bytes for callers that admitted placed objects without unpack-time metadata.
   fn compute_entry_of(
     &self,
     store: &ContentStore,
     id: &ObjectId,
-  ) -> Result<Option<PrecomputedEntry>, packed::Waited> {
+  ) -> Result<Option<PackEntry>, packed::Waited> {
     let Some((offset, raw_len)) = self.entry_span(id) else {
       return Ok(None);
     };
@@ -1738,7 +1750,12 @@ impl Push {
       Ok(crc) => crc,
       Err(refused) => return refused.waited().map_or(Ok(None), Err),
     };
-    Ok(Some((raw_len, crc, base, external_ref)))
+    Ok(Some(PackEntry {
+      raw_len,
+      crc,
+      base,
+      external_ref,
+    }))
   }
 
   /// The longest object of the push's own pack.
@@ -2039,7 +2056,7 @@ mod tests {
 
   use slates_vcs::ContentStore;
 
-  use super::{Incoming, MISKEEP_NEXT_CRC, PrecomputedPlaced, Push};
+  use super::{Incoming, MISKEEP_NEXT_CRC, PackEntry, PrecomputedPlaced, Push};
   use crate::Admission;
   use crate::delta::{self, Sizes};
   use crate::entry::{self, Header, Representation};
@@ -2628,7 +2645,13 @@ mod tests {
     let exact = push.compute_entry_of(&store, &first).unwrap().unwrap();
     MISKEEP_NEXT_CRC.with(|next| next.set(true));
     let corrupted = push.entry_of(&store, &first).unwrap().unwrap();
-    assert_eq!(corrupted, (exact.0, exact.1 ^ 1, exact.2, exact.3));
+    assert_eq!(
+      corrupted,
+      PackEntry {
+        crc: exact.crc ^ 1,
+        ..exact
+      }
+    );
     assert_eq!(push.precomputed_entry_crcs(), 1);
     let restored = push.entry_of(&store, &first).unwrap().unwrap();
     assert_eq!(restored, exact);
@@ -2941,7 +2964,12 @@ mod tests {
     };
     assert_eq!(
       push.decode_entry(&synthetic_back),
-      Some((huge_len, 0xabcd, Some(ids.commit1)))
+      Some(PackEntry {
+        raw_len: huge_len,
+        crc: 0xabcd,
+        base: Some(ids.commit1),
+        external_ref: false,
+      })
     );
   }
 
@@ -2970,7 +2998,12 @@ mod tests {
     };
     assert_eq!(
       push.decode_entry(&synthetic_spilled),
-      Some((99, 0xbeef, Some(ids.blob_a)))
+      Some(PackEntry {
+        raw_len: 99,
+        crc: 0xbeef,
+        base: Some(ids.blob_a),
+        external_ref: true,
+      })
     );
     push.delta_bases.clear();
     push.large_raw_lens.clear();

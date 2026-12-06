@@ -1879,6 +1879,225 @@ fn check_and_load_pack(
   (checked, push)
 }
 
+/// Commits a single-ref pack and returns the checked verdict plus committed [`Push`].
+fn commit_single_ref_pack(
+  store: &mut ContentStore,
+  repository: &mut Repository,
+  pack: &[u8],
+  green: u64,
+  command: crate::receive::Command,
+) -> (crate::receive::Checked, Push) {
+  let tip = command.new;
+  let (checked, mut push) = check_and_load_pack(store, repository, pack, vec![command]);
+  repository.seal(store, &mut push).unwrap();
+  let mv = repository.admit(store, &push, green, Some(tip)).unwrap();
+  repository.commit(store, &mut push, &[mv]).unwrap();
+  (checked, push)
+}
+
+/// Checks clean initial push metadata and `whole_repo_reachable == true`.
+fn assert_initial_clean_push(
+  store: &mut ContentStore,
+  repository: &mut Repository,
+  c1: &Made,
+  pack1: &[u8],
+) {
+  let zero = ObjectId::null(c1.id.format());
+  let (checked1, _) = commit_single_ref_pack(
+    store,
+    repository,
+    pack1,
+    1,
+    crate::receive::Command {
+      old: zero,
+      new: c1.id,
+      name: b"refs/heads/main".to_vec(),
+    },
+  );
+  assert_eq!(
+    checked1.reachability,
+    crate::store::PushReachability::Roots(vec![c1.id])
+  );
+  assert!(!checked1.has_external_ref_deltas());
+  assert!(repository.whole_repo_reachable());
+  let (_, meta1) = repository.single_pack().expect("single pack");
+  assert_eq!(meta1.entry_count, 3);
+  assert!(!meta1.has_external_ref_deltas);
+}
+
+/// Checks a fast-forward thin push with an external `REF_DELTA` against `b1`, returning `c2.id`.
+fn assert_ff_thin_push_records_external_ref_delta(
+  store: &mut ContentStore,
+  repository: &mut Repository,
+  b1: &Made,
+  c1: &Made,
+) -> ObjectId {
+  let format = c1.id.format();
+  let b2 = blob(
+    format,
+    b"alpha-content-0123456789abcdefghijklmnopqrstuvwxyz+2\n",
+  );
+  let t2 = tree(format, &[(Mode::File, b"a.txt", b2.id)]);
+  let c2 = commit(format, t2.id, &[c1.id], 1_700_000_010);
+  let pack2 = test_pack_bytes(
+    format,
+    &[(Kind::Tree, &t2.content), (Kind::Commit, &c2.content)],
+    &[(b1.id, &b1.content, &b2.content)],
+  );
+  let (checked2, _) = commit_single_ref_pack(
+    store,
+    repository,
+    &pack2,
+    1,
+    crate::receive::Command {
+      old: c1.id,
+      new: c2.id,
+      name: b"refs/heads/main".to_vec(),
+    },
+  );
+  assert!(checked2.has_external_ref_deltas());
+  assert!(repository.whole_repo_reachable());
+  assert!(repository.single_pack().is_none());
+  assert!(
+    repository
+      .pack_metas()
+      .any(|(_, meta)| meta.has_external_ref_deltas && meta.entry_count == 3)
+  );
+  c2.id
+}
+
+/// Checks a non-atomic two-ref push (false mid-push, true on completion) and force-push rewrite.
+fn assert_non_atomic_push_and_force_rewrite(
+  store: &mut ContentStore,
+  repository: &mut Repository,
+  c1_id: ObjectId,
+  c2_id: ObjectId,
+) {
+  let format = c1_id.format();
+  let zero = ObjectId::null(format);
+  let b3 = blob(format, b"branch-a");
+  let t3 = tree(format, &[(Mode::File, b"a", b3.id)]);
+  let c3 = commit(format, t3.id, &[c2_id], 1_700_000_020);
+  let b4 = blob(format, b"branch-b");
+  let t4 = tree(format, &[(Mode::File, b"b", b4.id)]);
+  let c4 = commit(format, t4.id, &[c2_id], 1_700_000_030);
+  let pack3 = test_pack_bytes(
+    format,
+    &[
+      (Kind::Blob, &b3.content),
+      (Kind::Tree, &t3.content),
+      (Kind::Commit, &c3.content),
+      (Kind::Blob, &b4.content),
+      (Kind::Tree, &t4.content),
+      (Kind::Commit, &c4.content),
+    ],
+    &[],
+  );
+  let (_, mut push3) = check_and_load_pack(
+    store,
+    repository,
+    &pack3,
+    vec![
+      crate::receive::Command {
+        old: zero,
+        new: c3.id,
+        name: b"refs/heads/a".to_vec(),
+      },
+      crate::receive::Command {
+        old: zero,
+        new: c4.id,
+        name: b"refs/heads/b".to_vec(),
+      },
+    ],
+  );
+  repository.seal(store, &mut push3).unwrap();
+  let mv_a = repository.admit(store, &push3, 2, Some(c3.id)).unwrap();
+  repository.commit(store, &mut push3, &[mv_a]).unwrap();
+  assert!(
+    !repository.whole_repo_reachable(),
+    "mid non-atomic push must stay false while ref b's tip is still uncovered"
+  );
+  let mv_b = repository.admit(store, &push3, 3, Some(c4.id)).unwrap();
+  repository.commit(store, &mut push3, &[mv_b]).unwrap();
+  assert!(
+    repository.whole_repo_reachable(),
+    "completed non-atomic push must recover whole_repo_reachable == true"
+  );
+
+  // Force-push (non-FF rewrite) flips to false permanently.
+  let mv_rewrite = repository.admit(store, &push3, 2, Some(c1_id)).unwrap();
+  repository.commit(store, &mut push3, &[mv_rewrite]).unwrap();
+  assert!(!repository.whole_repo_reachable());
+}
+
+/// Checks that deleting a ref flips a clean repository's `whole_repo_reachable` to false.
+fn assert_delete_flips_whole_repo_reachable(format: ObjectFormat, c1_id: ObjectId, pack1: &[u8]) {
+  let zero = ObjectId::null(format);
+  let mut store_del = store_with_budget();
+  let mut repo_del = Repository::new(format);
+  let (_, mut push_d) = commit_single_ref_pack(
+    &mut store_del,
+    &mut repo_del,
+    pack1,
+    1,
+    crate::receive::Command {
+      old: zero,
+      new: c1_id,
+      name: b"refs/heads/main".to_vec(),
+    },
+  );
+  assert!(repo_del.whole_repo_reachable());
+  let mv_del = repo_del.admit(&store_del, &push_d, 1, None).unwrap();
+  repo_del
+    .commit(&mut store_del, &mut push_d, &[mv_del])
+    .unwrap();
+  assert!(!repo_del.whole_repo_reachable());
+  repo_del.release(&mut store_del).unwrap();
+}
+
+/// Checks that a single unreachable orphan object in a pushed pack flips `whole_repo_reachable` to
+/// false.
+fn assert_orphan_object_flips_whole_repo_reachable(
+  format: ObjectFormat,
+  b1: &Made,
+  t1: &Made,
+  c1: &Made,
+  orphan: &Made,
+) {
+  let zero = ObjectId::null(format);
+  let mut st = store_with_budget();
+  let mut rp = Repository::new(format);
+  let pack = test_pack_bytes(
+    format,
+    &[
+      (Kind::Blob, &b1.content),
+      (Kind::Tree, &t1.content),
+      (Kind::Commit, &c1.content),
+      (orphan.kind, &orphan.content),
+    ],
+    &[],
+  );
+  let (checked, _) = commit_single_ref_pack(
+    &mut st,
+    &mut rp,
+    &pack,
+    1,
+    crate::receive::Command {
+      old: zero,
+      new: c1.id,
+      name: b"refs/heads/main".to_vec(),
+    },
+  );
+  assert_eq!(
+    checked.reachability,
+    crate::store::PushReachability::HasUnreachable,
+    "orphan {:?} must be detected by zero-indegree check",
+    orphan.kind
+  );
+  assert!(!rp.whole_repo_reachable());
+  rp.release(&mut st).unwrap();
+}
+
 /// R4 / Wave-4B Commit 1. Do: push a clean pack, a fast-forward thin pack with an external
 /// `REF_DELTA`, a non-atomic two-ref pack committed one green at a time, then test orphan blob,
 /// orphan tree, orphan commit, non-FF rewrite, and delete. Expect: `whole_repo_reachable` stays
@@ -1888,9 +2107,8 @@ fn check_and_load_pack(
 #[test]
 fn whole_repo_reachable_and_pack_meta_track_clean_non_atomic_orphan_and_rewrite() {
   let format = ObjectFormat::Sha1;
-  let zero = ObjectId::null(format);
 
-  // 1. Clean initial push + fast-forward thin push + non-atomic 2-ref push.
+  // 1. Clean initial push + fast-forward thin push + non-atomic 2-ref push + force-push rewrite.
   let mut store = store();
   let mut repository = Repository::new(format);
   assert!(repository.whole_repo_reachable());
@@ -1909,185 +2127,21 @@ fn whole_repo_reachable_and_pack_meta_track_clean_non_atomic_orphan_and_rewrite(
     ],
     &[],
   );
-  let (checked1, mut push1) = check_and_load_pack(
-    &mut store,
-    &repository,
-    &pack1,
-    vec![crate::receive::Command {
-      old: zero,
-      new: c1.id,
-      name: b"refs/heads/main".to_vec(),
-    }],
-  );
-  assert_eq!(
-    checked1.reachability,
-    crate::store::PushReachability::Roots(vec![c1.id])
-  );
-  assert!(!checked1.has_external_ref_deltas());
-  repository.seal(&store, &mut push1).unwrap();
-  let mv1 = repository.admit(&store, &push1, 1, Some(c1.id)).unwrap();
-  repository.commit(&mut store, &mut push1, &[mv1]).unwrap();
-  assert!(repository.whole_repo_reachable());
-  let (_, meta1) = repository.single_pack().expect("single pack");
-  assert_eq!(meta1.entry_count, 3);
-  assert!(!meta1.has_external_ref_deltas);
-
-  // Fast-forward thin pack with REF_DELTA against b1 in repo.
-  let b2 = blob(
-    format,
-    b"alpha-content-0123456789abcdefghijklmnopqrstuvwxyz+2\n",
-  );
-  let t2 = tree(format, &[(Mode::File, b"a.txt", b2.id)]);
-  let c2 = commit(format, t2.id, &[c1.id], 1_700_000_010);
-  let pack2 = test_pack_bytes(
-    format,
-    &[(Kind::Tree, &t2.content), (Kind::Commit, &c2.content)],
-    &[(b1.id, &b1.content, &b2.content)],
-  );
-  let (checked2, mut push2) = check_and_load_pack(
-    &mut store,
-    &repository,
-    &pack2,
-    vec![crate::receive::Command {
-      old: c1.id,
-      new: c2.id,
-      name: b"refs/heads/main".to_vec(),
-    }],
-  );
-  assert!(checked2.has_external_ref_deltas());
-  repository.seal(&store, &mut push2).unwrap();
-  let mv2 = repository.admit(&store, &push2, 1, Some(c2.id)).unwrap();
-  repository.commit(&mut store, &mut push2, &[mv2]).unwrap();
-  assert!(repository.whole_repo_reachable());
-  assert!(repository.single_pack().is_none());
-  assert!(
-    repository
-      .pack_metas()
-      .any(|(_, meta)| meta.has_external_ref_deltas && meta.entry_count == 3)
-  );
-
-  // Non-atomic 2-ref push: ref A commits the pack, ref B commits later with empty push.
-  let b3 = blob(format, b"branch-a");
-  let t3 = tree(format, &[(Mode::File, b"a", b3.id)]);
-  let c3 = commit(format, t3.id, &[c2.id], 1_700_000_020);
-  let b4 = blob(format, b"branch-b");
-  let t4 = tree(format, &[(Mode::File, b"b", b4.id)]);
-  let c4 = commit(format, t4.id, &[c2.id], 1_700_000_030);
-  let pack3 = test_pack_bytes(
-    format,
-    &[
-      (Kind::Blob, &b3.content),
-      (Kind::Tree, &t3.content),
-      (Kind::Commit, &c3.content),
-      (Kind::Blob, &b4.content),
-      (Kind::Tree, &t4.content),
-      (Kind::Commit, &c4.content),
-    ],
-    &[],
-  );
-  let (_, mut push3) = check_and_load_pack(
-    &mut store,
-    &repository,
-    &pack3,
-    vec![
-      crate::receive::Command {
-        old: zero,
-        new: c3.id,
-        name: b"refs/heads/a".to_vec(),
-      },
-      crate::receive::Command {
-        old: zero,
-        new: c4.id,
-        name: b"refs/heads/b".to_vec(),
-      },
-    ],
-  );
-  repository.seal(&store, &mut push3).unwrap();
-  let mv_a = repository.admit(&store, &push3, 2, Some(c3.id)).unwrap();
-  repository.commit(&mut store, &mut push3, &[mv_a]).unwrap();
-  assert!(
-    !repository.whole_repo_reachable(),
-    "mid non-atomic push must stay false while ref b's tip is still uncovered"
-  );
-  let mv_b = repository.admit(&store, &push3, 3, Some(c4.id)).unwrap();
-  repository.commit(&mut store, &mut push3, &[mv_b]).unwrap();
-  assert!(
-    repository.whole_repo_reachable(),
-    "completed non-atomic push must recover whole_repo_reachable == true"
-  );
-
-  // Force-push (non-FF rewrite) flips to false permanently.
-  let mv_rewrite = repository.admit(&store, &push3, 2, Some(c1.id)).unwrap();
-  repository
-    .commit(&mut store, &mut push3, &[mv_rewrite])
-    .unwrap();
+  assert_initial_clean_push(&mut store, &mut repository, &c1, &pack1);
+  let c2_id = assert_ff_thin_push_records_external_ref_delta(&mut store, &mut repository, &b1, &c1);
+  assert_non_atomic_push_and_force_rewrite(&mut store, &mut repository, c1.id, c2_id);
   assert!(!repository.whole_repo_reachable());
   repository.release(&mut store).unwrap();
 
   // 2. Delete flips clean repo to false.
-  let mut store_del = store_with_budget();
-  let mut repo_del = Repository::new(format);
-  let (_, mut push_d) = check_and_load_pack(
-    &mut store_del,
-    &repo_del,
-    &pack1,
-    vec![crate::receive::Command {
-      old: zero,
-      new: c1.id,
-      name: b"refs/heads/main".to_vec(),
-    }],
-  );
-  repo_del.seal(&store_del, &mut push_d).unwrap();
-  let mv_c = repo_del.admit(&store_del, &push_d, 1, Some(c1.id)).unwrap();
-  repo_del
-    .commit(&mut store_del, &mut push_d, &[mv_c])
-    .unwrap();
-  assert!(repo_del.whole_repo_reachable());
-  let mv_del = repo_del.admit(&store_del, &push_d, 1, None).unwrap();
-  repo_del
-    .commit(&mut store_del, &mut push_d, &[mv_del])
-    .unwrap();
-  assert!(!repo_del.whole_repo_reachable());
-  repo_del.release(&mut store_del).unwrap();
+  assert_delete_flips_whole_repo_reachable(format, c1.id, &pack1);
 
   // 3. Single unreachable orphan blob / tree / commit in pushed pack flips to false.
   let orphan_blob = blob(format, b"secret-orphan-blob");
   let orphan_tree = tree(format, &[(Mode::File, b"o", b1.id)]);
   let orphan_commit = commit(format, t1.id, &[], 1_700_000_999);
   for orphan in [&orphan_blob, &orphan_tree, &orphan_commit] {
-    let mut st = store_with_budget();
-    let mut rp = Repository::new(format);
-    let pack = test_pack_bytes(
-      format,
-      &[
-        (Kind::Blob, &b1.content),
-        (Kind::Tree, &t1.content),
-        (Kind::Commit, &c1.content),
-        (orphan.kind, &orphan.content),
-      ],
-      &[],
-    );
-    let (checked, mut push) = check_and_load_pack(
-      &mut st,
-      &rp,
-      &pack,
-      vec![crate::receive::Command {
-        old: zero,
-        new: c1.id,
-        name: b"refs/heads/main".to_vec(),
-      }],
-    );
-    assert_eq!(
-      checked.reachability,
-      crate::store::PushReachability::HasUnreachable,
-      "orphan {:?} must be detected by zero-indegree check",
-      orphan.kind
-    );
-    rp.seal(&st, &mut push).unwrap();
-    let mv = rp.admit(&st, &push, 1, Some(c1.id)).unwrap();
-    rp.commit(&mut st, &mut push, &[mv]).unwrap();
-    assert!(!rp.whole_repo_reachable());
-    rp.release(&mut st).unwrap();
+    assert_orphan_object_flips_whole_repo_reachable(format, &b1, &t1, &c1, orphan);
   }
 }
 
@@ -2265,133 +2319,161 @@ fn unpack_ids_and_kinds(format: ObjectFormat, pack: &[u8]) -> Vec<(ObjectId, Kin
     .collect()
 }
 
-/// R4 / Wave-4B Commit 2 (Traps 1, 2, 3, 5, 6, 7). Do: exercise Path A (direct verified pack
-/// stream), Path B (`--filter=blob:none` via `Repository::kinds` + sequential `OrderScan` + 0-lookup
-/// `Stage::Loose`), multi-pack, `!ofs-delta`, evicted `Away` pack window, orphan object, force-push,
-/// ref delete, and `PolicyHidden` ref omission. Expect: exact object sets and non-vacuity counters
-/// on every path with zero leaks.
-#[test]
-fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all_traps() {
-  let format = ObjectFormat::Sha1;
-  let zero = ObjectId::null(format);
-  let b1 = blob(format, b"hello-world-file-body-0123456789\n");
-  let t1 = tree(format, &[(Mode::File, b"readme.txt", b1.id)]);
-  let c1 = commit(format, t1.id, &[], 1_700_000_000);
-  let b2 = blob(format, b"hello-world-file-body-0123456789-v2\n");
-  let t2 = tree(format, &[(Mode::File, b"readme.txt", b2.id)]);
-  let c2 = commit(format, t2.id, &[c1.id], 1_700_000_010);
-  let pack1 = test_pack_bytes(
-    format,
-    &[
-      (Kind::Blob, &b1.content),
-      (Kind::Tree, &t1.content),
-      (Kind::Commit, &c1.content),
-      (Kind::Blob, &b2.content),
-      (Kind::Tree, &t2.content),
-      (Kind::Commit, &c2.content),
-    ],
-    &[],
-  );
+/// Unpacks raw pack bytes and returns the set of object ids.
+fn unpacked_id_set(format: ObjectFormat, pack: &[u8]) -> BTreeSet<ObjectId> {
+  unpack_ids_and_kinds(format, pack)
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect()
+}
 
-  // Trap 5 & Trap 6: clean single-pack repo -> Path A on full clone, Path B on blob:none!
-  let mut st = store_with_budget();
-  let mut repo = Repository::new(format);
-  let (_, mut push1) = check_and_load_pack(
-    &mut st,
-    &repo,
-    &pack1,
-    vec![crate::receive::Command {
-      old: zero,
-      new: c2.id,
-      name: b"refs/heads/main".to_vec(),
-    }],
-  );
-  repo.seal(&st, &mut push1).unwrap();
-  let mv1 = repo.admit(&st, &push1, 1, Some(c2.id)).unwrap();
-  repo.commit(&mut st, &mut push1, &[mv1]).unwrap();
-  let visible_all = [crate::store::NamedRef {
-    name: b"refs/heads/main",
-    green: 1,
-  }];
+/// Shared two-commit clean fixture for Wave-4B Path A / Path B trap verification.
+struct TrapFixture {
+  format: ObjectFormat,
+  b1: Made,
+  t1: Made,
+  c1: Made,
+  c2: Made,
+  pack1: Vec<u8>,
+  full_objs: BTreeSet<ObjectId>,
+  blobless_ids: BTreeSet<ObjectId>,
+}
 
-  // Path A: cold full clone with ofs-delta.
+impl TrapFixture {
+  fn build(format: ObjectFormat) -> Self {
+    let b1 = blob(format, b"hello-world-file-body-0123456789\n");
+    let t1 = tree(format, &[(Mode::File, b"readme.txt", b1.id)]);
+    let c1 = commit(format, t1.id, &[], 1_700_000_000);
+    let b2 = blob(format, b"hello-world-file-body-0123456789-v2\n");
+    let t2 = tree(format, &[(Mode::File, b"readme.txt", b2.id)]);
+    let c2 = commit(format, t2.id, &[c1.id], 1_700_000_010);
+    let pack1 = test_pack_bytes(
+      format,
+      &[
+        (Kind::Blob, &b1.content),
+        (Kind::Tree, &t1.content),
+        (Kind::Commit, &c1.content),
+        (Kind::Blob, &b2.content),
+        (Kind::Tree, &t2.content),
+        (Kind::Commit, &c2.content),
+      ],
+      &[],
+    );
+    let full_objs = [b1.id, t1.id, c1.id, b2.id, t2.id, c2.id]
+      .into_iter()
+      .collect();
+    let blobless_ids = [t1.id, c1.id, t2.id, c2.id].into_iter().collect();
+    Self {
+      format,
+      b1,
+      t1,
+      c1,
+      c2,
+      pack1,
+      full_objs,
+      blobless_ids,
+    }
+  }
+}
+
+/// Verifies Path A (verbatim direct pack stream), Path B (`--filter=blob:none`), and Trap 7a
+/// (`!ofs-delta` fallback) on a clean single-pack repository.
+fn assert_single_pack_paths_and_no_ofs_delta(
+  fx: &TrapFixture,
+  repo: &Repository,
+  st: &ContentStore,
+  visible_all: &[crate::store::NamedRef<'_>],
+) {
   let (full_pack, full_counters) = run_v2_clone(
-    &repo,
-    &st,
-    &visible_all,
-    &v2_fetch_request(&[c2.id], None, true),
+    repo,
+    st,
+    visible_all,
+    &v2_fetch_request(&[fx.c2.id], None, true),
   );
   assert_eq!(full_counters.direct_pack_streams, 1, "Path A must fire");
   assert_eq!(full_counters.whole_repo_filtered_clones, 0);
   assert_eq!(
-    full_pack, pack1,
+    full_pack, fx.pack1,
     "Path A streams verified pack bytes verbatim"
   );
-  let full_objs: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &full_pack)
-    .into_iter()
-    .map(|(id, _)| id)
-    .collect();
-  assert_eq!(
-    full_objs,
-    [b1.id, t1.id, c1.id, b2.id, t2.id, c2.id]
-      .into_iter()
-      .collect()
-  );
+  assert_eq!(unpacked_id_set(fx.format, &full_pack), fx.full_objs);
 
-  // Path B: cold --filter=blob:none clone.
   let (blobless_pack, blobless_counters) = run_v2_clone(
-    &repo,
-    &st,
-    &visible_all,
-    &v2_fetch_request(&[c2.id], Some("blob:none"), true),
+    repo,
+    st,
+    visible_all,
+    &v2_fetch_request(&[fx.c2.id], Some("blob:none"), true),
   );
   assert_eq!(blobless_counters.direct_pack_streams, 0);
   assert_eq!(
     blobless_counters.whole_repo_filtered_clones, 1,
     "Path B must fire on cold blobless clone"
   );
-  let blobless_objs = unpack_ids_and_kinds(format, &blobless_pack);
+  let blobless_objs = unpack_ids_and_kinds(fx.format, &blobless_pack);
   assert!(
     blobless_objs.iter().all(|(_, kind)| *kind != Kind::Blob),
     "blobless pack must contain zero blobs"
   );
   let blobless_ids: BTreeSet<ObjectId> = blobless_objs.into_iter().map(|(id, _)| id).collect();
-  assert_eq!(
-    blobless_ids,
-    [t1.id, c1.id, t2.id, c2.id].into_iter().collect()
-  );
+  assert_eq!(blobless_ids, fx.blobless_ids);
+}
 
-  // Trap 7a: !ofs-delta must NOT hit Path A, emits valid pack via Path B.
+/// Verifies Trap 7a: `!ofs-delta` bypasses Path A while still emitting every object.
+fn assert_no_ofs_delta_bypasses_path_a(
+  fx: &TrapFixture,
+  repo: &Repository,
+  st: &ContentStore,
+  visible_all: &[crate::store::NamedRef<'_>],
+) {
   let (no_ofs_pack, no_ofs_counters) = run_v2_clone(
-    &repo,
-    &st,
-    &visible_all,
-    &v2_fetch_request(&[c2.id], None, false),
+    repo,
+    st,
+    visible_all,
+    &v2_fetch_request(&[fx.c2.id], None, false),
   );
   assert_eq!(no_ofs_counters.direct_pack_streams, 0);
-  let no_ofs_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &no_ofs_pack)
-    .into_iter()
-    .map(|(id, _)| id)
-    .collect();
-  assert_eq!(no_ofs_ids, full_objs);
+  assert_eq!(unpacked_id_set(fx.format, &no_ofs_pack), fx.full_objs);
+}
 
-  // Trap 7b: Evicted Away pack window on Path A stops cleanly and resumes once brought back!
+/// Drains `answer` into `wire` until `Written::End`.
+fn drain_v2_answer<P: crate::upload::PackSource>(
+  answer: &mut crate::upload::Answer<P::Pack>,
+  served: &crate::upload::Served<'_>,
+  packs: &mut P,
+  admission: &mut Admission,
+  wire: &mut Vec<u8>,
+) {
+  loop {
+    let mut chunk = Vec::new();
+    let written = answer.write(served, packs, admission, &mut chunk, 1 << 20);
+    wire.extend_from_slice(&chunk);
+    if written == crate::upload::Written::End {
+      break;
+    }
+  }
+}
+
+/// Verifies Trap 7b: an evicted `Away` pack window stops Path A cleanly and resumes verbatim once
+/// brought back.
+fn assert_evicted_away_window_resumes_path_a(
+  fx: &TrapFixture,
+  repo: &Repository,
+  st: &mut ContentStore,
+  visible_all: &[crate::store::NamedRef<'_>],
+) {
   let (pack_id, pack_meta) = repo.single_pack().expect("single pack");
-  let (first_win, first_bytes) = {
-    let layout = st.object_layout(&pack_id);
-    let win_id = layout[0].0;
-    let bytes = st
-      .window_at(&pack_id, pack_meta.len, 0)
-      .unwrap()
-      .into_owned();
-    (win_id, bytes)
-  };
+  let first_win = st.object_layout(&pack_id)[0].0;
+  let first_bytes = st
+    .window_at(&pack_id, pack_meta.len, 0)
+    .unwrap()
+    .into_owned();
   assert!(st.mark_landed(&first_win));
   st.let_go_landed(&first_win, None).unwrap();
+
   let served_away = crate::upload::Served {
-    repository: &repo,
-    store: &st,
-    refs: &visible_all,
+    repository: repo,
+    store: st,
+    refs: visible_all,
     head: b"refs/heads/main",
   };
   let mut clock = Ticks(0);
@@ -2401,7 +2483,7 @@ fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all
     quantum_ns: u64::MAX,
   };
   let mut admission = Admission::new(u64::MAX);
-  let req_away = v2_fetch_request(&[c2.id], None, true);
+  let req_away = v2_fetch_request(&[fx.c2.id], None, true);
   let mut answer_away = crate::upload::serve_in_turns(
     &served_away,
     crate::http::Version::V2,
@@ -2410,7 +2492,6 @@ fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all
     &mut admission,
   );
   let mut wire_away = Vec::new();
-  let mut saw_away = false;
   let mut chunk = Vec::new();
   let status = answer_away.write(
     &served_away,
@@ -2420,48 +2501,48 @@ fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all
     1 << 20,
   );
   wire_away.extend_from_slice(&chunk);
-  if status != crate::upload::Written::End
-    && let Some(pack_stream) = answer_away.pack_source()
-    && pack_stream.is_waiting()
-  {
-    let (_next, stopped) = pack_stream.pack_reads();
-    assert!(stopped.is_some(), "Path A must report Away Waited token");
-    saw_away = true;
-  }
+  let stopped = (status != crate::upload::Written::End)
+    .then(|| answer_away.pack_source())
+    .flatten()
+    .filter(|pack_stream| pack_stream.is_waiting())
+    .and_then(|pack_stream| pack_stream.pack_reads().1);
   assert!(
-    saw_away,
-    "evicted pack window must trigger Away stop on Path A"
+    stopped.is_some(),
+    "evicted pack window must trigger Away stop and Waited token on Path A"
   );
+
   st.bring_back(&first_win, &first_bytes).unwrap();
   let served_back = crate::upload::Served {
-    repository: &repo,
-    store: &st,
-    refs: &visible_all,
+    repository: repo,
+    store: st,
+    refs: visible_all,
     head: b"refs/heads/main",
   };
-  loop {
-    let mut chunk = Vec::new();
-    let written = answer_away.write(
-      &served_back,
-      &mut packs_away,
-      &mut admission,
-      &mut chunk,
-      1 << 20,
-    );
-    wire_away.extend_from_slice(&chunk);
-    if written == crate::upload::Written::End {
-      break;
-    }
-  }
+  drain_v2_answer(
+    &mut answer_away,
+    &served_back,
+    &mut packs_away,
+    &mut admission,
+    &mut wire_away,
+  );
   assert_eq!(answer_away.refusal(), None);
-  assert_eq!(extract_v2_pack_bytes(&wire_away), pack1);
+  assert_eq!(extract_v2_pack_bytes(&wire_away), fx.pack1);
+}
 
-  // Trap 7c & Trap 3: Multi-pack clean FF + second branch `secret` hidden by PolicyHidden!
-  let b_sec = blob(format, b"top-secret-branch-data");
-  let t_sec = tree(format, &[(Mode::File, b"secret.txt", b_sec.id)]);
-  let c_sec = commit(format, t_sec.id, &[c2.id], 1_700_000_020);
+/// Verifies Traps 7c, 3, and 2: multi-pack clean FF, `PolicyHidden` ref isolation on full and
+/// blobless clones, and force-push orphan exclusion.
+fn assert_multipack_hidden_ref_and_force_push_traps(
+  fx: &TrapFixture,
+  repo: &mut Repository,
+  st: &mut ContentStore,
+  visible_all: &[crate::store::NamedRef<'_>],
+) {
+  let zero = ObjectId::null(fx.format);
+  let b_sec = blob(fx.format, b"top-secret-branch-data");
+  let t_sec = tree(fx.format, &[(Mode::File, b"secret.txt", b_sec.id)]);
+  let c_sec = commit(fx.format, t_sec.id, &[fx.c2.id], 1_700_000_020);
   let pack2 = test_pack_bytes(
-    format,
+    fx.format,
     &[
       (Kind::Blob, &b_sec.content),
       (Kind::Tree, &t_sec.content),
@@ -2469,22 +2550,19 @@ fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all
     ],
     &[],
   );
-  let (_, mut push2) = check_and_load_pack(
-    &mut st,
-    &repo,
+  let (_, mut push2) = commit_single_ref_pack(
+    st,
+    repo,
     &pack2,
-    vec![crate::receive::Command {
+    2,
+    crate::receive::Command {
       old: zero,
       new: c_sec.id,
       name: b"refs/heads/secret".to_vec(),
-    }],
+    },
   );
-  repo.seal(&st, &mut push2).unwrap();
-  let mv2 = repo.admit(&st, &push2, 2, Some(c_sec.id)).unwrap();
-  repo.commit(&mut st, &mut push2, &[mv2]).unwrap();
   assert!(repo.whole_repo_reachable());
 
-  // Multi-pack with all refs visible -> Path B (direct_pack_streams == 0), emits all 9 objects!
   let visible_both = [
     crate::store::NamedRef {
       name: b"refs/heads/main",
@@ -2496,129 +2574,159 @@ fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all
     },
   ];
   let (multi_pack, multi_counters) = run_v2_clone(
-    &repo,
-    &st,
+    repo,
+    st,
     &visible_both,
-    &v2_fetch_request(&[c2.id, c_sec.id], None, true),
+    &v2_fetch_request(&[fx.c2.id, c_sec.id], None, true),
   );
   assert_eq!(multi_counters.direct_pack_streams, 0);
-  let multi_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &multi_pack)
-    .into_iter()
-    .map(|(id, _)| id)
-    .collect();
-  assert_eq!(multi_ids.len(), 9);
+  assert_eq!(unpacked_id_set(fx.format, &multi_pack).len(), 9);
 
-  // Trap 3 (PolicyHidden): only `main` visible in `served.refs` -> fast path MUST NOT fire and
-  // `secret` objects MUST NOT leak on full OR blobless clone!
+  assert_hidden_ref_isolation(fx, repo, st, visible_all);
+
+  // Trap 2: Force-push resets `secret` back to c1 -> c_sec/t_sec/b_sec must not be emitted.
+  let mv_ff_back = repo.admit(st, &push2, 2, Some(fx.c1.id)).unwrap();
+  repo.commit(st, &mut push2, &[mv_ff_back]).unwrap();
+  assert!(!repo.whole_repo_reachable());
+  let (post_fp, post_fp_c) = run_v2_clone(
+    repo,
+    st,
+    &visible_both,
+    &v2_fetch_request(&[fx.c2.id, fx.c1.id], None, true),
+  );
+  assert_eq!(post_fp_c.direct_pack_streams, 0);
+  assert_eq!(
+    unpacked_id_set(fx.format, &post_fp),
+    fx.full_objs,
+    "orphaned post-force-push objects must not be emitted"
+  );
+}
+
+/// Verifies Trap 3 (`PolicyHidden`): omitting `secret` from `served.refs` disables whole-repo fast
+/// paths and never leaks hidden objects on full or blobless clones.
+fn assert_hidden_ref_isolation(
+  fx: &TrapFixture,
+  repo: &Repository,
+  st: &ContentStore,
+  visible_all: &[crate::store::NamedRef<'_>],
+) {
   let (hid_full, hid_full_c) = run_v2_clone(
-    &repo,
-    &st,
-    &visible_all,
-    &v2_fetch_request(&[c2.id], None, true),
+    repo,
+    st,
+    visible_all,
+    &v2_fetch_request(&[fx.c2.id], None, true),
   );
   assert_eq!(hid_full_c.direct_pack_streams, 0);
-  let hid_full_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &hid_full)
-    .into_iter()
-    .map(|(id, _)| id)
-    .collect();
   assert_eq!(
-    hid_full_ids, full_objs,
+    unpacked_id_set(fx.format, &hid_full),
+    fx.full_objs,
     "hidden ref objects must never leak"
   );
   let (hid_bl, hid_bl_c) = run_v2_clone(
-    &repo,
-    &st,
-    &visible_all,
-    &v2_fetch_request(&[c2.id], Some("blob:none"), true),
+    repo,
+    st,
+    visible_all,
+    &v2_fetch_request(&[fx.c2.id], Some("blob:none"), true),
   );
   assert_eq!(hid_bl_c.whole_repo_filtered_clones, 0);
-  let hid_bl_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &hid_bl)
-    .into_iter()
-    .map(|(id, _)| id)
-    .collect();
   assert_eq!(
-    hid_bl_ids, blobless_ids,
+    unpacked_id_set(fx.format, &hid_bl),
+    fx.blobless_ids,
     "hidden ref trees/commits must never leak"
   );
+}
 
-  // Trap 2: Force-push (non-FF) resets `secret` back to c1 -> c_sec/t_sec/b_sec are unreachable
-  // and MUST NOT be emitted!
-  let mv_ff_back = repo.admit(&st, &push2, 2, Some(c1.id)).unwrap();
-  repo.commit(&mut st, &mut push2, &[mv_ff_back]).unwrap();
-  assert!(!repo.whole_repo_reachable());
-  let (post_fp, post_fp_c) = run_v2_clone(
-    &repo,
-    &st,
-    &visible_both,
-    &v2_fetch_request(&[c2.id, c1.id], None, true),
-  );
-  assert_eq!(post_fp_c.direct_pack_streams, 0);
-  let post_fp_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &post_fp)
-    .into_iter()
-    .map(|(id, _)| id)
-    .collect();
-  assert_eq!(
-    post_fp_ids, full_objs,
-    "orphaned post-force-push objects must not be emitted"
-  );
-  repo.release(&mut st).unwrap();
-
-  // Trap 1: Unreachable orphan blob + orphan commit in pushed pack -> NEVER emitted on full OR
-  // blobless clone!
-  let orphan_blob = blob(format, b"orphan-secret-blob");
-  let orphan_commit = commit(format, t1.id, &[], 1_700_000_999);
+/// Verifies Trap 1: unreachable orphan blob and commit in a pushed pack are never emitted on full
+/// or blobless clones.
+fn assert_orphan_pack_exclusion(fx: &TrapFixture, visible_all: &[crate::store::NamedRef<'_>]) {
+  let zero = ObjectId::null(fx.format);
+  let orphan_blob = blob(fx.format, b"orphan-secret-blob");
+  let orphan_commit = commit(fx.format, fx.t1.id, &[], 1_700_000_999);
   let pack_orphan = test_pack_bytes(
-    format,
+    fx.format,
     &[
-      (Kind::Blob, &b1.content),
-      (Kind::Tree, &t1.content),
-      (Kind::Commit, &c1.content),
+      (Kind::Blob, &fx.b1.content),
+      (Kind::Tree, &fx.t1.content),
+      (Kind::Commit, &fx.c1.content),
       (Kind::Blob, &orphan_blob.content),
       (Kind::Commit, &orphan_commit.content),
     ],
     &[],
   );
   let mut st_o = store_with_budget();
-  let mut repo_o = Repository::new(format);
-  let (_, mut push_o) = check_and_load_pack(
+  let mut repo_o = Repository::new(fx.format);
+  let _ = commit_single_ref_pack(
     &mut st_o,
-    &repo_o,
+    &mut repo_o,
     &pack_orphan,
-    vec![crate::receive::Command {
+    1,
+    crate::receive::Command {
       old: zero,
-      new: c1.id,
+      new: fx.c1.id,
       name: b"refs/heads/main".to_vec(),
-    }],
+    },
   );
-  repo_o.seal(&st_o, &mut push_o).unwrap();
-  let mv_o = repo_o.admit(&st_o, &push_o, 1, Some(c1.id)).unwrap();
-  repo_o.commit(&mut st_o, &mut push_o, &[mv_o]).unwrap();
   assert!(!repo_o.whole_repo_reachable());
   let (o_full, o_full_c) = run_v2_clone(
     &repo_o,
     &st_o,
-    &visible_all,
-    &v2_fetch_request(&[c1.id], None, true),
+    visible_all,
+    &v2_fetch_request(&[fx.c1.id], None, true),
   );
   assert_eq!(o_full_c.direct_pack_streams, 0);
-  let o_full_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &o_full)
-    .into_iter()
-    .map(|(id, _)| id)
-    .collect();
-  assert_eq!(o_full_ids, [b1.id, t1.id, c1.id].into_iter().collect());
+  assert_eq!(
+    unpacked_id_set(fx.format, &o_full),
+    [fx.b1.id, fx.t1.id, fx.c1.id].into_iter().collect()
+  );
   let (o_bl, o_bl_c) = run_v2_clone(
     &repo_o,
     &st_o,
-    &visible_all,
-    &v2_fetch_request(&[c1.id], Some("blob:none"), true),
+    visible_all,
+    &v2_fetch_request(&[fx.c1.id], Some("blob:none"), true),
   );
   assert_eq!(o_bl_c.whole_repo_filtered_clones, 0);
-  let o_bl_ids: BTreeSet<ObjectId> = unpack_ids_and_kinds(format, &o_bl)
-    .into_iter()
-    .map(|(id, _)| id)
-    .collect();
-  assert_eq!(o_bl_ids, [t1.id, c1.id].into_iter().collect());
+  assert_eq!(
+    unpacked_id_set(fx.format, &o_bl),
+    [fx.t1.id, fx.c1.id].into_iter().collect()
+  );
   repo_o.release(&mut st_o).unwrap();
+}
+
+/// R4 / Wave-4B Commit 2 (Traps 1, 2, 3, 5, 6, 7). Do: exercise Path A (direct verified pack
+/// stream), Path B (`--filter=blob:none` via `Repository::kinds` + sequential `OrderScan` + 0-lookup
+/// `Stage::Loose`), multi-pack, `!ofs-delta`, evicted `Away` pack window, orphan object, force-push,
+/// ref delete, and `PolicyHidden` ref omission. Expect: exact object sets and non-vacuity counters
+/// on every path with zero leaks.
+#[test]
+fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all_traps() {
+  let fx = TrapFixture::build(ObjectFormat::Sha1);
+  let zero = ObjectId::null(fx.format);
+  let mut st = store_with_budget();
+  let mut repo = Repository::new(fx.format);
+  let _ = commit_single_ref_pack(
+    &mut st,
+    &mut repo,
+    &fx.pack1,
+    1,
+    crate::receive::Command {
+      old: zero,
+      new: fx.c2.id,
+      name: b"refs/heads/main".to_vec(),
+    },
+  );
+  assert!(repo.whole_repo_reachable());
+  let visible_all = [crate::store::NamedRef {
+    name: b"refs/heads/main",
+    green: 1,
+  }];
+
+  assert_single_pack_paths_and_no_ofs_delta(&fx, &repo, &st, &visible_all);
+  assert_no_ofs_delta_bypasses_path_a(&fx, &repo, &st, &visible_all);
+  assert_evicted_away_window_resumes_path_a(&fx, &repo, &mut st, &visible_all);
+  assert_multipack_hidden_ref_and_force_push_traps(&fx, &mut repo, &mut st, &visible_all);
+  assert!(!repo.whole_repo_reachable());
+  repo.release(&mut st).unwrap();
+  assert_orphan_pack_exclusion(&fx, &visible_all);
 }
 
 /// R4 / Wave-4B Commit 3 (Trap 4). Do: clone a single branch (`--single-branch --filter=blob:none`)
@@ -2630,6 +2738,75 @@ fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all
 #[test]
 fn single_branch_blobless_clone_skips_blob_entries_before_index_lookup() {
   let format = ObjectFormat::Sha1;
+  let (mut st, repo, main_tip, expected_ids) = build_single_branch_blobless_repo(format);
+  let refs = [
+    crate::store::NamedRef {
+      name: b"refs/heads/main",
+      green: 1,
+    },
+    crate::store::NamedRef {
+      name: b"refs/heads/other",
+      green: 2,
+    },
+  ];
+  let (single_pack, single_counters) = run_v2_clone(
+    &repo,
+    &st,
+    &refs,
+    &v2_fetch_request(&[main_tip], Some("blob:none"), true),
+  );
+  assert_eq!(single_counters.direct_pack_streams, 0);
+  assert_eq!(
+    single_counters.whole_repo_filtered_clones, 0,
+    "partial wants must fall back to Selecting"
+  );
+  let single_objs = unpack_ids_and_kinds(format, &single_pack);
+  assert!(
+    single_objs.iter().all(|(_, kind)| *kind != Kind::Blob),
+    "blobless single-branch pack must contain zero blobs"
+  );
+  let single_ids: BTreeSet<ObjectId> = single_objs.into_iter().map(|(id, _)| id).collect();
+  assert_eq!(single_ids, expected_ids);
+
+  // Non-vacuity check on fallback tree-walk index lookups: `blob:none` skips all 60 blobs before
+  // `Index::get`, whereas `blob:limit=1024` resolves them.
+  let run_selecting_lookups = |filter: crate::negotiation::Filter| -> u64 {
+    let graph = crate::store::StoreGraph::new(&repo, &st, &refs);
+    let wants = [main_tip];
+    let request = crate::negotiation::Request {
+      wants: &wants,
+      haves: &[],
+      done: true,
+      wait_for_done: false,
+      shallow: &[],
+      deepen: None,
+      filter: Some(&filter),
+      sparse: None,
+      thin: false,
+      include_tag: false,
+    };
+    let mut admission = Admission::new(u64::MAX);
+    let _ = crate::negotiation::negotiate(&graph, &request, &mut admission).unwrap();
+    graph.take_position_counts().lookups
+  };
+  let blob_none_lookups = run_selecting_lookups(crate::negotiation::Filter::BlobNone);
+  let blob_limit_lookups = run_selecting_lookups(crate::negotiation::Filter::BlobLimit(1024));
+  assert!(
+    blob_none_lookups <= 8,
+    "blob:none must skip blob entries before Index::get; got {blob_none_lookups} lookups"
+  );
+  assert!(
+    blob_limit_lookups >= 55,
+    "non-vacuity: blob:limit must still resolve blob entries; got {blob_limit_lookups} lookups"
+  );
+  repo.release(&mut st).unwrap();
+}
+
+/// Builds a two-branch repository holding 60 blobs across root and `sub/` commits on `main` plus a
+/// separate `other` branch, returning `(store, repo, main_tip, expected_blobless_ids)`.
+fn build_single_branch_blobless_repo(
+  format: ObjectFormat,
+) -> (ContentStore, Repository, ObjectId, BTreeSet<ObjectId>) {
   let zero = ObjectId::null(format);
   let mut pack_objs: Vec<(Kind, Vec<u8>)> = Vec::new();
   let mut sub1_entries = Vec::new();
@@ -2726,71 +2903,8 @@ fn single_branch_blobless_clone_skips_blob_entries_before_index_lookup() {
   let mv1 = repo.admit(&st, &push, 1, Some(c2.id)).unwrap();
   let mv2 = repo.admit(&st, &push, 2, Some(c_other.id)).unwrap();
   repo.commit(&mut st, &mut push, &[mv1, mv2]).unwrap();
-
-  let refs = [
-    crate::store::NamedRef {
-      name: b"refs/heads/main",
-      green: 1,
-    },
-    crate::store::NamedRef {
-      name: b"refs/heads/other",
-      green: 2,
-    },
-  ];
-  let (single_pack, single_counters) = run_v2_clone(
-    &repo,
-    &st,
-    &refs,
-    &v2_fetch_request(&[c2.id], Some("blob:none"), true),
-  );
-  assert_eq!(single_counters.direct_pack_streams, 0);
-  assert_eq!(
-    single_counters.whole_repo_filtered_clones, 0,
-    "partial wants must fall back to Selecting"
-  );
-  let single_objs = unpack_ids_and_kinds(format, &single_pack);
-  assert!(
-    single_objs.iter().all(|(_, kind)| *kind != Kind::Blob),
-    "blobless single-branch pack must contain zero blobs"
-  );
-  let single_ids: BTreeSet<ObjectId> = single_objs.into_iter().map(|(id, _)| id).collect();
-  assert_eq!(
-    single_ids,
-    [c1.id, c2.id, root1.id, sub1.id, root2.id, sub2.id]
-      .into_iter()
-      .collect()
-  );
-
-  // Non-vacuity check on fallback tree-walk index lookups: `blob:none` skips all 60 blobs before
-  // `Index::get`, whereas `blob:limit=1024` resolves them.
-  let run_selecting_lookups = |filter: crate::negotiation::Filter| -> u64 {
-    let graph = crate::store::StoreGraph::new(&repo, &st, &refs);
-    let wants = [c2.id];
-    let request = crate::negotiation::Request {
-      wants: &wants,
-      haves: &[],
-      done: true,
-      wait_for_done: false,
-      shallow: &[],
-      deepen: None,
-      filter: Some(&filter),
-      sparse: None,
-      thin: false,
-      include_tag: false,
-    };
-    let mut admission = Admission::new(u64::MAX);
-    let _ = crate::negotiation::negotiate(&graph, &request, &mut admission).unwrap();
-    graph.take_position_counts().lookups
-  };
-  let blob_none_lookups = run_selecting_lookups(crate::negotiation::Filter::BlobNone);
-  let blob_limit_lookups = run_selecting_lookups(crate::negotiation::Filter::BlobLimit(1024));
-  assert!(
-    blob_none_lookups <= 8,
-    "blob:none must skip blob entries before Index::get; got {blob_none_lookups} lookups"
-  );
-  assert!(
-    blob_limit_lookups >= 55,
-    "non-vacuity: blob:limit must still resolve blob entries; got {blob_limit_lookups} lookups"
-  );
-  repo.release(&mut st).unwrap();
+  let expected_ids = [c1.id, c2.id, root1.id, sub1.id, root2.id, sub2.id]
+    .into_iter()
+    .collect();
+  (st, repo, c2.id, expected_ids)
 }

@@ -4357,30 +4357,24 @@ fn replay_git_stepped(
   }
 }
 
-/// R4 / Wave-4B Commit 1. Do: replay (both single-pass `replay_git` and stepped `GitReplay`) a
-/// clean single-ref push, a clean non-atomic 2-ref push, a push carrying an unreachable orphan
-/// blob, and a push followed by a ref delete. Expect: both replay paths recover identical exact
-/// `whole_repo_reachable` (`true` on clean single-ref and completed non-atomic push, `false`
-/// mid-non-atomic push, `false` on orphan blob or delete) and exact `PackMeta` (`entry_count` and
-/// `has_external_ref_deltas`).
-#[test]
-fn replay_recovers_whole_repo_reachable_and_pack_meta_deterministically() {
-  // 1. Clean single-ref push -> true + exact PackMeta.
-  let mut live = Live::new();
-  let (objects, head) = commit_of(&[(b"a".to_vec(), b"bytes".to_vec())], &[], FIRST_DATE);
-  live
-    .push(&objects, vec![(0, Some(head))], 0)
-    .expect("pushed");
+/// Replays one persisted record through either single-pass `replay_git` or stepped `GitReplay`.
+fn replay_one(content: &mut ContentStore, store: &mut GitStore, record: &[u8], stepped: bool) {
+  if stepped {
+    replay_git_stepped(content, store, record).expect("stepped replay");
+  } else {
+    replay_git(content, store, record).expect("single-pass replay");
+  }
+}
+
+/// Checks single-ref clean push replay recovers `whole_repo_reachable == true` and exact
+/// `PackMeta` across both single-pass and stepped replay paths.
+fn assert_replay_clean_single_ref(live: &Live, entry_count: u64) {
   let v5 = live.records.first().expect("record").clone();
   for stepped in [false, true] {
     let mut content = empty_content();
     live.fetched_into(&mut content, &v5);
     let mut store = GitStore::new(FORMAT);
-    if stepped {
-      replay_git_stepped(&mut content, &mut store, &v5).expect("stepped replay");
-    } else {
-      replay_git(&mut content, &mut store, &v5).expect("single-pass replay");
-    }
+    replay_one(&mut content, &mut store, &v5, stepped);
     assert!(
       store.repository.whole_repo_reachable(),
       "clean push replay (stepped={stepped}) must recover whole_repo_reachable == true"
@@ -4389,11 +4383,13 @@ fn replay_recovers_whole_repo_reachable_and_pack_meta_deterministically() {
       .repository
       .single_pack()
       .expect("single pack after replay");
-    assert_eq!(meta.entry_count, u64::try_from(objects.len()).unwrap());
+    assert_eq!(meta.entry_count, entry_count);
     assert!(!meta.has_external_ref_deltas);
   }
+}
 
-  // 2. Non-atomic 2-ref push (record 1 lands pack + ref 0, record 2 lands ref 1 with empty pack).
+/// Checks non-atomic 2-ref push replay stays `false` mid-push and recovers `true` once complete.
+fn assert_replay_non_atomic_two_ref() {
   let mut live_na = Live::new();
   let (mut objs_a, head_a) = commit_of(&[(b"a".to_vec(), b"alpha".to_vec())], &[], FIRST_DATE);
   let (objs_b, head_b) = commit_of(&[(b"b".to_vec(), b"beta".to_vec())], &[], FIRST_DATE + 10);
@@ -4410,27 +4406,21 @@ fn replay_recovers_whole_repo_reachable_and_pack_meta_deterministically() {
       live_na.fetched_into(&mut content, rec);
     }
     let mut store = GitStore::new(FORMAT);
-    if stepped {
-      replay_git_stepped(&mut content, &mut store, &live_na.records[0]).expect("rec 0");
-    } else {
-      replay_git(&mut content, &mut store, &live_na.records[0]).expect("rec 0");
-    }
+    replay_one(&mut content, &mut store, &live_na.records[0], stepped);
     assert!(
       !store.repository.whole_repo_reachable(),
       "mid non-atomic replay (stepped={stepped}) must stay false while ref 1 is uncovered"
     );
-    if stepped {
-      replay_git_stepped(&mut content, &mut store, &live_na.records[1]).expect("rec 1");
-    } else {
-      replay_git(&mut content, &mut store, &live_na.records[1]).expect("rec 1");
-    }
+    replay_one(&mut content, &mut store, &live_na.records[1], stepped);
     assert!(
       store.repository.whole_repo_reachable(),
       "completed non-atomic replay (stepped={stepped}) must recover whole_repo_reachable == true"
     );
   }
+}
 
-  // 3. Push with one unreachable orphan blob -> false on both replay paths.
+/// Checks a push containing one unreachable orphan blob replays to `whole_repo_reachable == false`.
+fn assert_replay_orphan_blob() {
   let mut live_orphan = Live::new();
   let (mut objs_orphan, head_o) = commit_of(&[(b"a".to_vec(), b"ok".to_vec())], &[], FIRST_DATE);
   let orphan_bytes = b"unreachable-orphan-blob".to_vec();
@@ -4443,19 +4433,16 @@ fn replay_recovers_whole_repo_reachable_and_pack_meta_deterministically() {
     let mut content = empty_content();
     live_orphan.fetched_into(&mut content, &live_orphan.records[0]);
     let mut store = GitStore::new(FORMAT);
-    if stepped {
-      replay_git_stepped(&mut content, &mut store, &live_orphan.records[0]).expect("orphan replay");
-    } else {
-      replay_git(&mut content, &mut store, &live_orphan.records[0]).expect("orphan replay");
-    }
+    replay_one(&mut content, &mut store, &live_orphan.records[0], stepped);
     assert!(
       !store.repository.whole_repo_reachable(),
       "orphan blob replay (stepped={stepped}) must yield whole_repo_reachable == false"
     );
   }
+}
 
-  // 4. Clean push followed by ref delete -> false on both replay paths.
-  live.push(&[], vec![(0, None)], 0).expect("delete");
+/// Checks a clean push followed by a ref delete replays to `whole_repo_reachable == false`.
+fn assert_replay_after_delete(live: &Live) {
   for stepped in [false, true] {
     let mut content = empty_content();
     for rec in &live.records {
@@ -4463,15 +4450,34 @@ fn replay_recovers_whole_repo_reachable_and_pack_meta_deterministically() {
     }
     let mut store = GitStore::new(FORMAT);
     for rec in &live.records {
-      if stepped {
-        replay_git_stepped(&mut content, &mut store, rec).expect("replay");
-      } else {
-        replay_git(&mut content, &mut store, rec).expect("replay");
-      }
+      replay_one(&mut content, &mut store, rec, stepped);
     }
     assert!(
       !store.repository.whole_repo_reachable(),
       "delete replay (stepped={stepped}) must yield whole_repo_reachable == false"
     );
   }
+}
+
+/// R4 / Wave-4B Commit 1. Do: replay (both single-pass `replay_git` and stepped `GitReplay`) a
+/// clean single-ref push, a clean non-atomic 2-ref push, a push carrying an unreachable orphan
+/// blob, and a push followed by a ref delete. Expect: both replay paths recover identical exact
+/// `whole_repo_reachable` (`true` on clean single-ref and completed non-atomic push, `false`
+/// mid-non-atomic push, `false` on orphan blob or delete) and exact `PackMeta` (`entry_count` and
+/// `has_external_ref_deltas`).
+#[test]
+fn replay_recovers_whole_repo_reachable_and_pack_meta_deterministically() {
+  let mut live = Live::new();
+  let (objects, head) = commit_of(&[(b"a".to_vec(), b"bytes".to_vec())], &[], FIRST_DATE);
+  live
+    .push(&objects, vec![(0, Some(head))], 0)
+    .expect("pushed");
+  assert_eq!(live.records.len(), 1);
+  assert_replay_clean_single_ref(&live, u64::try_from(objects.len()).unwrap());
+  assert_replay_non_atomic_two_ref();
+  assert_replay_orphan_blob();
+
+  live.push(&[], vec![(0, None)], 0).expect("delete");
+  assert_eq!(live.records.len(), 2);
+  assert_replay_after_delete(&live);
 }

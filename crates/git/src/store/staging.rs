@@ -27,7 +27,7 @@ use slates_vcs::{ContentId, ContentStore, Index, NewRow};
 use super::super::hook_view::Quantum;
 use super::super::learn::Clock;
 use super::super::naming::kind_of;
-use super::super::push::{PrecomputedEntry, Push, Staged, StoredAt};
+use super::super::push::{PackEntry, Push, Staged, StoredAt};
 use super::super::rows::{self, ObjectRow};
 use super::{GenerationMap, ObjectIdBuildHasher, Repository, StoreRefused};
 use crate::object_name::{Kind, ObjectId};
@@ -482,10 +482,13 @@ impl Repository {
     push: &Push,
     id: &ObjectId,
     offset: u64,
-    precomputed: Option<PrecomputedEntry>,
+    precomputed: Option<PackEntry>,
   ) -> Result<(InPackFresh, bool), StoreRefused> {
     match push.entry_of_placed(store, id, offset, precomputed) {
-      Ok(Some((len, crc, base, external_ref))) => Ok(((offset, len, crc, base), external_ref)),
+      Ok(Some(entry)) => Ok((
+        (offset, entry.raw_len, entry.crc, entry.base),
+        entry.external_ref,
+      )),
       Ok(None) => Err(StoreRefused::Malformed { id: *id }),
       Err(waited) => {
         self.wait_for(waited);
@@ -507,9 +510,12 @@ impl Repository {
     match push.stored(id) {
       Some(StoredAt::Whole(content)) => Ok((content, None)),
       Some(StoredAt::InPack(place)) => match push.entry_of(store, id) {
-        Ok(Some((len, crc, base, external_ref))) => {
-          push.note_external_ref_deltas(external_ref);
-          Ok((place.pack, Some((place.offset, len, crc, base))))
+        Ok(Some(entry)) => {
+          push.note_external_ref_deltas(entry.external_ref);
+          Ok((
+            place.pack,
+            Some((place.offset, entry.raw_len, entry.crc, entry.base)),
+          ))
         }
         Ok(None) => Err(StoreRefused::Malformed { id: *id }),
         Err(waited) => {
