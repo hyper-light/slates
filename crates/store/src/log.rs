@@ -577,8 +577,8 @@ struct OpenRecord {
   texts: Vec<Vec<u8>>,
 }
 
-/// What a pre-commit check sees of the record [`ChangesetLog::commit_open_checked`] is about to
-/// commit: the log's committed prefix and the record's sections and place in the log.
+/// What a pre-commit check sees of the record [`ChangesetLog::commit_open_checked_with`] is about
+/// to commit: the log's committed prefix and the record's sections and place in the log.
 pub(crate) struct PreCommit<'a, F> {
   /// The block file under the log.
   pub(crate) file: &'a F,
@@ -923,15 +923,6 @@ impl<F: BlockFile> ChangesetLog<F> {
     self
       .commit_open_checked_with(policy, |_, _| Ok::<(), LogError>(()), |()| Ok(()))
       .map(|(located, ())| located)
-  }
-
-  /// Synchronous wrapper over [`ChangesetLog::commit_open_checked_with`].
-  pub(crate) fn commit_open_checked<E: From<LogError>, T>(
-    &mut self,
-    check: impl FnOnce(PreCommit<'_, F>, Vec<crate::texts::TextEntry>) -> Result<T, E>,
-    abandon: impl FnOnce(T) -> Result<(), E>,
-  ) -> Result<(Located, T), E> {
-    self.commit_open_checked_with(SyncPolicy::Sync, check, abandon)
   }
 
   /// The single unified commit path for synchronous and buffered commits

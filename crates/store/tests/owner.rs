@@ -1078,3 +1078,143 @@ fn read_section_verifies_inline_bytes_at_boundary() {
   owner.stop().unwrap();
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// S4 (A-904): Do: drive `StoreOwner` / `StoreHandle` / `SlicedLanding` with
+/// `SlicedLanding::commit_buffered`, `StoreHandle::land_buffered`, `StoreHandle::sync` (including
+/// a `sync()` submitted concurrently while a sliced landing is open), and
+/// `StoreHandle::buffered_landings_synced`, plus an unsynced trailing buffered landing across
+/// `StoreOwner::stop` followed by simulated power-loss truncation of the unsynced tail.
+/// Expect: buffered landings stay invisible before `sync()`, become durable and readable after one
+/// `sync()` with `buffered_landings_synced == 3`, the concurrent `sync()` waits cleanly until the
+/// open sliced landing commits, and `StoreOwner::stop()` checkpoints strictly at `durable_end` so
+/// losing the unsynced trailing record reopens cleanly with zero phantom rows.
+#[test]
+fn s4_owner_buffered_sliced_and_whole_landings_sync_barrier_and_stop_fence() {
+  let dir = scratch("s4-owner-buffered");
+  let p1 = vec![0xA1u8; 4_096];
+  let p2 = vec![0xB2u8; 8_192];
+  let p3 = vec![0xC3u8; 2_048];
+  let p_unsynced = vec![0xD4u8; 3_072];
+  let id1 = *blake3::hash(&p1).as_bytes();
+  let id2 = *blake3::hash(&p2).as_bytes();
+  let id3 = *blake3::hash(&p3).as_bytes();
+  let id_unsynced = *blake3::hash(&p_unsynced).as_bytes();
+
+  let owner = start(&dir);
+  let handle = owner.handle();
+  let runtime = runtime();
+  let (durable_end, synced_count) = runtime
+    .block_on({
+      let p1 = p1.clone();
+      let p2 = p2.clone();
+      let p3 = p3.clone();
+      let p_unsynced = p_unsynced.clone();
+      async move {
+        // 1. SlicedLanding::commit_buffered
+        let mut sliced = handle
+          .begin(Header {
+            sections: 1,
+            ..header(1)
+          })
+          .await
+          .unwrap();
+        sliced
+          .section(SectionKind::Payload, u64::try_from(p1.len()).unwrap())
+          .await
+          .unwrap();
+        let _ = sliced.part(p1).await.unwrap();
+        let r1 = sliced.commit_buffered().await.unwrap();
+        assert_eq!(r1.flush_ns, 0);
+
+        // 2. StoreHandle::land_buffered
+        let _r2 = handle
+          .land_buffered(header(2), vec![(SectionKind::Payload, p2)])
+          .await
+          .unwrap();
+
+        // Still invisible in rows before sync().
+        assert!(handle.changesets(11, 0, 10).await.unwrap().is_empty());
+        assert_eq!(handle.buffered_landings_synced().await.unwrap(), 0);
+
+        // 3. Open sliced landing 3, spawn concurrent handle.sync() while it is open (held in
+        // Landings::hold_while_open), then commit_buffered() and await the held sync!
+        let mut sliced3 = handle
+          .begin(Header {
+            sections: 1,
+            ..header(3)
+          })
+          .await
+          .unwrap();
+        let (sync_tx, mut sync_rx) = slates_rt::sync::channel(1).unwrap();
+        let sync_handle = handle.clone();
+        let sync_task = slates_rt::futures::spawn(async move {
+          let res = sync_handle.sync().await;
+          let _ = sync_tx.try_send(res);
+        })
+        .unwrap();
+        slates_rt::futures::yield_now().await;
+        sliced3
+          .section(SectionKind::Payload, u64::try_from(p3.len()).unwrap())
+          .await
+          .unwrap();
+        let _ = sliced3.part(p3).await.unwrap();
+        let r3 = sliced3.commit_buffered().await.unwrap();
+
+        let durable_end = sync_rx.recv().await.unwrap().unwrap();
+        slates_rt::futures::join(sync_task).await.unwrap();
+        assert_eq!(durable_end, r3.end());
+        let synced_count = handle.buffered_landings_synced().await.unwrap();
+        assert_eq!(synced_count, 3);
+
+        let rows = handle.changesets(11, 0, 10).await.unwrap();
+        assert_eq!(
+          rows.iter().map(|row| row.sequence).collect::<Vec<_>>(),
+          vec![1, 2, 3]
+        );
+        assert_eq!(
+          handle.piece(id1, 4_096, 0).await.unwrap().as_deref(),
+          Some(&vec![0xA1u8; 4_096][..])
+        );
+        assert_eq!(
+          handle.piece(id2, 8_192, 0).await.unwrap().as_deref(),
+          Some(&vec![0xB2u8; 8_192][..])
+        );
+        assert_eq!(
+          handle.piece(id3, 2_048, 0).await.unwrap().as_deref(),
+          Some(&vec![0xC3u8; 2_048][..])
+        );
+
+        // 4. Unsynced trailing buffered landing right before StoreOwner::stop().
+        let _r4 = handle
+          .land_buffered(header(4), vec![(SectionKind::Payload, p_unsynced)])
+          .await
+          .unwrap();
+        (durable_end, synced_count)
+      }
+    })
+    .unwrap();
+  assert_eq!(synced_count, 3);
+  owner.stop().unwrap();
+
+  // Simulate power loss dropping unsynced seq=4 bytes past durable_end.
+  let log_path = dir.join("changesets");
+  let bytes = std::fs::read(&log_path).unwrap();
+  assert!(u64::try_from(bytes.len()).unwrap() > durable_end);
+  std::fs::write(&log_path, &bytes[..usize::try_from(durable_end).unwrap()]).unwrap();
+
+  // Reopen fresh StoreOwner and verify strictly [1, 2, 3], zero phantom seq=4!
+  let reopened = start(&dir);
+  let handle = reopened.handle();
+  let (seqs, p4_found) = runtime
+    .block_on(async move {
+      let rows = handle.changesets(11, 0, 10).await.unwrap();
+      let seqs: Vec<u64> = rows.iter().map(|row| row.sequence).collect();
+      let p4 = handle.piece(id_unsynced, 3_072, 0).await.unwrap();
+      (seqs, p4)
+    })
+    .unwrap();
+  assert_eq!(seqs, vec![1, 2, 3]);
+  assert_eq!(p4_found, None);
+  reopened.stop().unwrap();
+  let _ = std::fs::remove_dir_all(&dir);
+}

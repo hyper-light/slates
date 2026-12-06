@@ -61,7 +61,7 @@ use std::fmt;
 use slates_land::store_root::StoreRoot;
 use slates_rt::sync::{self, ChannelReceiver, Sender, SyncError};
 
-use crate::log::{Header, Located, Section, SectionKind};
+use crate::log::{Header, Located, Section, SectionKind, SyncPolicy};
 use crate::staging::{Identity, Staging};
 use crate::store::{Changeset, Contents, PIECE_BYTES, Sizing, Store, StoreError};
 use crate::texts::{Place, TextCache, TextCacheFigures, TextRow};
@@ -106,7 +106,16 @@ enum Request {
   },
   Commit {
     landing: u64,
+    sync: SyncPolicy,
     answer: Sender<Result<Located, StoreError>>,
+  },
+  /// Explicit durability barrier covering all buffered landings since the last sync (S4 / A-904).
+  Sync {
+    answer: Sender<Result<u64, StoreError>>,
+  },
+  /// Non-vacuity counter of buffered landings synced through the store's sync barrier (S4 / A-904).
+  BufferedSynced {
+    answer: Sender<Result<u64, StoreError>>,
   },
   /// The daemon stops the owner ([`StoreOwner::stop`]): it ends now, whatever handles are still held.
   Stop,
@@ -115,6 +124,7 @@ enum Request {
   Land {
     header: Header,
     parts: Vec<Part>,
+    sync: SyncPolicy,
     answer: Sender<Result<Landed, StoreError>>,
   },
   Piece {
@@ -190,6 +200,8 @@ impl Request {
       Request::Section { .. } => "section",
       Request::Part { .. } => "part",
       Request::Commit { .. } => "commit",
+      Request::Sync { .. } => "sync",
+      Request::BufferedSynced { .. } => "buffered synced",
       Request::Stop => "stop",
       Request::Dropped => "dropped",
       Request::Land { .. } => "land",
@@ -538,16 +550,25 @@ impl fmt::Debug for Request {
         .field("landing", landing)
         .field("len", &bytes.len())
         .finish_non_exhaustive(),
-      Request::Commit { landing, .. } => f
+      Request::Commit { landing, sync, .. } => f
         .debug_struct("Commit")
         .field("landing", landing)
+        .field("sync", sync)
         .finish_non_exhaustive(),
+      Request::Sync { .. } => f.write_str("Sync"),
+      Request::BufferedSynced { .. } => f.write_str("BufferedSynced"),
       Request::Stop => f.write_str("Stop"),
       Request::Dropped => f.write_str("Dropped"),
-      Request::Land { header, parts, .. } => f
+      Request::Land {
+        header,
+        parts,
+        sync,
+        ..
+      } => f
         .debug_struct("Land")
         .field("header", header)
         .field("parts", &parts.len())
+        .field("sync", sync)
         .finish_non_exhaustive(),
       Request::Piece { len, offset, .. } => f
         .debug_struct("Piece")
@@ -812,6 +833,9 @@ fn refuse_all(incoming: &mut ChannelReceiver<Asked>, reason: &str) {
       Request::Section { answer, .. } => drop(answer.try_send(unopened(reason))),
       Request::Part { answer, .. } => drop(answer.try_send(unopened(reason))),
       Request::Commit { answer, .. } => drop(answer.try_send(unopened(reason))),
+      Request::Sync { answer } | Request::BufferedSynced { answer } => {
+        drop(answer.try_send(unopened(reason)))
+      }
       Request::Land { answer, .. } => drop(answer.try_send(unopened(reason))),
       Request::Stop => return,
       Request::Dropped => {}
@@ -963,13 +987,25 @@ fn serve(
         let answered = given;
         timer.reply((&store, &texts), &answer, answered);
       }
-      Request::Commit { landing, answer } => {
+      Request::Commit {
+        landing,
+        sync,
+        answer,
+      } => {
         // A commit that fails lets the record go (`commit_open` took it); a stranger's commit touches nothing.
         let committed = landings.check(landing).and_then(|()| {
           landings.open = None;
-          store.commit_landing()
+          commit_open_with(&mut store, sync)
         });
         let answered = committed;
+        timer.reply((&store, &texts), &answer, answered);
+      }
+      Request::Sync { answer } => {
+        let answered = store.sync();
+        timer.reply((&store, &texts), &answer, answered);
+      }
+      Request::BufferedSynced { answer } => {
+        let answered = Ok(store.buffered_landings_synced());
         timer.reply((&store, &texts), &answer, answered);
       }
       // The daemon's stop: the loop ends here, and the open landing is let go and the checkpoint written below.
@@ -978,20 +1014,10 @@ fn serve(
       Request::Land {
         header,
         parts,
+        sync,
         answer,
       } => {
-        let sections: Vec<(SectionKind, Contents<'_>)> = parts
-          .iter()
-          .map(|(kind, bytes)| (*kind, Contents::Bytes(bytes)))
-          .collect();
-        // Stamped as the answer goes, on this thread: what tells its asker whether the landing ended before it began to
-        // wait for it (`Landed::sent_ns`).
-        let answered = store
-          .land(header, &sections, &staging)
-          .map(|located| Landed {
-            located,
-            sent_ns: slates_machine::clock::monotonic_ns(),
-          });
+        let answered = land_parts_with(&mut store, header, &parts, &staging, sync);
         timer.reply((&store, &texts), &answer, answered);
       }
       Request::Piece {
@@ -1117,6 +1143,36 @@ fn serve(
   checkpointed
 }
 
+/// Commits the store's open landing using `sync` policy.
+fn commit_open_with(store: &mut Store, sync: SyncPolicy) -> Result<Located, StoreError> {
+  match sync {
+    SyncPolicy::Sync => store.commit_landing(),
+    SyncPolicy::Buffered => store.commit_landing_buffered(),
+  }
+}
+
+/// Lands `parts` on `store` under `sync` policy and stamps when the answer leaves the owner.
+fn land_parts_with(
+  store: &mut Store,
+  header: Header,
+  parts: &[Part],
+  staging: &Staging,
+  sync: SyncPolicy,
+) -> Result<Landed, StoreError> {
+  let sections: Vec<(SectionKind, Contents<'_>)> = parts
+    .iter()
+    .map(|(kind, bytes)| (*kind, Contents::Bytes(bytes)))
+    .collect();
+  let landed = match sync {
+    SyncPolicy::Sync => store.land(header, &sections, staging),
+    SyncPolicy::Buffered => store.land_buffered(header, &sections, staging),
+  };
+  landed.map(|located| Landed {
+    located,
+    sent_ns: slates_machine::clock::monotonic_ns(),
+  })
+}
+
 /// The owner's sliced landing, if one is open, and the landings held behind it.
 struct Landings {
   /// The open landing: its number and the liveness channel whose sender its client holds.
@@ -1150,10 +1206,15 @@ impl Landings {
     self.held.pop_front()
   }
 
-  /// `request`, to serve now; or `None` when it is a landing that must wait for the open one: held, or, when the
-  /// queue is full, answered [`StoreError::Held`] (its asker's [`OwnerError::Busy`]).
+  /// `request`, to serve now; or `None` when it is a landing or sync that must wait for the open
+  /// one: held, or, when the queue is full, answered [`StoreError::Held`] (its asker's
+  /// [`OwnerError::Busy`]).
   fn hold_while_open(&mut self, asked: Asked) -> Option<Asked> {
-    if self.open.is_none() || !matches!(asked.request, Request::Land { .. } | Request::Begin { .. })
+    if self.open.is_none()
+      || !matches!(
+        asked.request,
+        Request::Land { .. } | Request::Begin { .. } | Request::Sync { .. }
+      )
     {
       return Some(asked);
     }
@@ -1166,6 +1227,9 @@ impl Landings {
         let _ = answer.try_send(Err(StoreError::Held));
       }
       Request::Begin { answer, .. } => {
+        let _ = answer.try_send(Err(StoreError::Held));
+      }
+      Request::Sync { answer } => {
         let _ = answer.try_send(Err(StoreError::Held));
       }
       _ => {}
@@ -1346,21 +1410,74 @@ impl StoreHandle {
   /// meanwhile compares with when it began to wait (an import's pipelined segment landing, `slates-server`'s
   /// `vcs_store::hg_import`).
   pub async fn land_stamped(&self, header: Header, parts: Vec<Part>) -> Result<Landed, OwnerError> {
+    self.land_with(header, parts, SyncPolicy::Sync).await
+  }
+
+  /// Lands a changeset without calling `sync_data` ([`Store::land_buffered`]): its sealed `SLCC`
+  /// trailer is written and validated while rows stay fenced behind [`StoreHandle::sync`]
+  /// (S4 / A-904).
+  pub async fn land_buffered(
+    &self,
+    header: Header,
+    parts: Vec<Part>,
+  ) -> Result<Located, OwnerError> {
+    self
+      .land_buffered_stamped(header, parts)
+      .await
+      .map(|landed| landed.located)
+  }
+
+  /// [`StoreHandle::land_buffered`], stamped with when the owner sent its answer.
+  pub async fn land_buffered_stamped(
+    &self,
+    header: Header,
+    parts: Vec<Part>,
+  ) -> Result<Landed, OwnerError> {
+    self.land_with(header, parts, SyncPolicy::Buffered).await
+  }
+
+  /// Unified landing request for synchronous and buffered landings.
+  async fn land_with(
+    &self,
+    header: Header,
+    parts: Vec<Part>,
+    sync: SyncPolicy,
+  ) -> Result<Landed, OwnerError> {
     let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
     let landed = self
       .ask(
         Request::Land {
           header,
           parts,
+          sync,
           answer,
         },
         answers,
       )
       .await;
-    if let Ok(landed) = &landed {
+    if sync == SyncPolicy::Sync
+      && let Ok(landed) = &landed
+    {
       landed_flush(&landed.located);
     }
     landed
+  }
+
+  /// Executes one durable flush barrier (`Store::sync`) covering every buffered landing queued on
+  /// the store, indexing their rows in exact log order and returning the new durable end offset
+  /// (S4 / A-904).
+  pub async fn sync(&self) -> Result<u64, OwnerError> {
+    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
+    self.ask(Request::Sync { answer }, answers).await
+  }
+
+  /// Non-vacuity counter of buffered landings synced through the store's sync barrier so far
+  /// ([`Store::buffered_landings_synced`], S4 / A-904).
+  pub async fn buffered_landings_synced(&self) -> Result<u64, OwnerError> {
+    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
+    self
+      .ask_read(Request::BufferedSynced { answer }, answers)
+      .await
   }
 
   /// The landed content `identity` (of `len` bytes) from `offset`, as far as one piece reaches ([`Store::piece`]).
@@ -1668,16 +1785,31 @@ impl SlicedLanding {
   }
 
   /// Commits the landing (one flush) and applies its rows; answered once it is durable.
-  pub async fn commit(mut self) -> Result<Located, OwnerError> {
+  pub async fn commit(self) -> Result<Located, OwnerError> {
+    self.commit_with(SyncPolicy::Sync).await
+  }
+
+  /// Commits the landing's sealed `SLCC` trailer without calling `sync_data`, queuing its rows
+  /// until [`StoreHandle::sync`] completes (S4 / A-904).
+  pub async fn commit_buffered(self) -> Result<Located, OwnerError> {
+    self.commit_with(SyncPolicy::Buffered).await
+  }
+
+  /// Unified commit implementation for [`SlicedLanding::commit`] and
+  /// [`SlicedLanding::commit_buffered`].
+  async fn commit_with(mut self, sync: SyncPolicy) -> Result<Located, OwnerError> {
     let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
     let request = Request::Commit {
       landing: self.number,
+      sync,
       answer,
     };
     let committed = self.handle.ask(request, answers).await;
     // Committed or refused, the owner let the record go: the drop has nothing to wake it for.
     self.alive = None;
-    if let Ok(located) = &committed {
+    if sync == SyncPolicy::Sync
+      && let Ok(located) = &committed
+    {
       landed_flush(located);
     }
     committed

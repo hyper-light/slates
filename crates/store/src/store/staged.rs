@@ -165,6 +165,27 @@ impl<'a, F: BlockFile> StagedRows<'a, F> {
   pub(crate) fn commit_to_base(self) -> Result<(), Error> {
     self.prepare()?.commit()
   }
+
+  /// Writes the staged rows into the engine at once, calling `fold` once and retrying when
+  /// preparation is refused for want of extents (used by [`super::Store::sync`] when applying a
+  /// buffered batch onto a tight store).
+  pub(crate) fn commit_to_base_with_fold(
+    self,
+    fold: impl FnOnce(&mut ShardDb<F>) -> Result<bool, Error>,
+  ) -> Result<(), Error> {
+    let StagedRows { base, writes, .. } = self;
+    let prepared = match base.prepare_batch(&writes) {
+      Ok(prepared) => prepared,
+      Err(error) if error.wants_extents() => {
+        if !fold(base)? {
+          return Err(error);
+        }
+        base.prepare_batch(&writes)?
+      }
+      Err(error) => return Err(error),
+    };
+    base.commit_batch(prepared, &writes)
+  }
 }
 
 /// Staged rows the engine made ready to take ([`StagedRows::prepare`]): committed, or given back

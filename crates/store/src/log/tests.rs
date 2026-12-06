@@ -4239,7 +4239,8 @@ fn r21_let_go(
 ) {
   r21_open_whole(log, order, bodies);
   let decodes = crate::texts::decode(bodies.1).is_ok();
-  let refused = log.commit_open_checked(
+  let refused = log.commit_open_checked_with(
+    SyncPolicy::Sync,
     |_, _| Err::<(), _>(LogError::OutOfOrder("r21: refused by the check")),
     |()| Ok(()),
   );
