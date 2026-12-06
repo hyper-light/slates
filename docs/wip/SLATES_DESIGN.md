@@ -10842,18 +10842,28 @@ entry either old or new, never torn).
    holds, so the change takes a new wire major (3: a major-2 peer is refused, never decoded; D-15, as A-237's took 2)
    and a new anchor layout (11: a segment whose completion records keep replies a layout-10 daemon wrote is refused,
    never misread); a ring body's schema hash moves with its appended variants on its own (§4.9 "Framing").
-7. *Batches inside the landing (A-130).* A file is staged — written, given its mode and mtime, and
-   written out — and waits, open at its hidden name, for its batch's barrier; then the batch's files
-   are placed. A batch holds at most one copy window of pages (`chunk_bytes`), each file counted as at
-   least one page, so its barrier's work and the temporaries it holds open are bounded as every unit's
-   work is (AUD-29-25), and it closes before an entry of another class, before a file it has no room
-   for, at the end of the entries, and at a crash (abandoned: its temporaries removed, its entries left
-   for the resume). Its boundaries depend only on the manifest, the page and the window, never on where
-   a slice ends. The barrier per platform is step 8's. No disk is probed at boot.
+7. *Batches inside the landing (A-130, A-950).* A file is staged — written, given its mode and mtime,
+   and written out — and waits, open at its hidden name, for its batch's barrier; then the batch's
+   files are placed. A batch's size is bounded by its derived `BatchBudget` (`derive_batch_budget`,
+   R3, A-950): `max_pages` is the shard's 1% share of the 20% dirty-writeback budget
+   (`memory_total / (5 × 100 × cores × page)`), floored at one copy window (`chunk_bytes / page`),
+   and `max_files` is `min(max_pages, floor(RLIMIT_NOFILE / (2 × 2 × cores)))`, floored at `1`, each
+   file counted as at least one page. The batch closes before an entry of another class, before a
+   file that would exceed `max_files` or `max_pages`, at the end of the entries, and at a crash.
+   Every batch-draining phase (`BatchDrain::{Placing, Settling, Abandoning}`) processes at most one
+   staged file or metadata entry per cooperative unit, so shard work stays strictly O(1) per unit
+   (AUD-29-25) even on large batches (e.g. 932 files on a 128 GiB 18-core host or 2,097 files on a
+   16 GiB 4-core Linux runner) while collapsing 256 × 16 KiB landings into a single barrier on
+   hosts with >= 2 GiB RAM per core (and proportionally splitting on smaller laptops, e.g. 131
+   files/batch on an 8 GiB 8-core M1). Batch boundaries depend only on the manifest and the derived
+   `BatchBudget`, never on where a slice ends. The barrier per platform is step 8's. No disk is
+   probed at boot.
 8. *Sync.* A file's data is durable before it is placed: its write-out, then its batch's barrier
-   (A-130; macOS each file's `fsync` and then one `F_BARRIERFSYNC` per device, the device's barrier ordering
-   every earlier sync; Linux the files' `fdatasync`s on ⌈√n⌉ streams for n files, so journal group commit
-   merges the syncs in flight into few commits and flushes; the other unixes each file's `fdatasync`). The
+   (A-130; macOS each file's `fsync` and then one `F_BARRIERFSYNC` per device — using per-directory
+   cached `st_dev` keys to avoid per-file `fstat` syscalls, A-950 — the device's barrier ordering
+   every earlier sync; Linux the files' `fdatasync`s on ⌈√n⌉ streams clamped to host parallelism
+   for n files, so journal group commit merges the syncs in flight into few commits and flushes;
+   the other unixes each file's `fdatasync`). The
    barrier waits on the device and on every other writer of the filesystem, so it never runs on the shard
    (A-132): it is a job over its own descriptors of the batch's files, run on a thread the landing's task
    owns, and the run steps nothing until its outcome is back while the shard serves its other clients. The
@@ -10861,9 +10871,11 @@ entry either old or new, never torn).
    nothing, and the barrier's sync covers the file). After the last entry, one directory sync per touched
    directory, one a unit (Linux `fsync` on the directory descriptors — never `syncfs`, which also flushes every other
    writer's dirty data on the filesystem: beside one busy writer a `syncfs` took up to 3.7 s, A-130;
-   macOS one `F_FULLFSYNC` after the barriers when the grant asked for media durability, otherwise the
-   barriers only; Windows `FlushFileBuffers` on the directory handles). The directory syncs and the media
-   barrier still run on the shard: A-132's measured residual, the next piece (GAPS). A metadata entry (a mode, bits or
+   macOS one `F_FULLFSYNC` after the barriers when `media_durability` is enabled — the one unified
+   daemon landing default per A-950 — otherwise the barriers only for explicit non-media engine
+   callers; Windows `FlushFileBuffers` on the directory handles). The directory syncs and the media
+   barrier (4.3–9.8 ms on APFS) still run on the shard: A-132's measured residual, the next piece
+   (GAPS). A metadata entry (a mode, bits or
    time change alone, A-458, A-466, A-501; a base directory's, A-501) is durable before it is reported, through its
    file's or directory's own handle in the same batch (a directory's descriptor is its own file's, which fsync(2) and
    Apple's fsync(2) name; Windows opens it with `FILE_ADD_FILE`, a directory's `FILE_WRITE_DATA`, as the writer's
@@ -10958,8 +10970,8 @@ until its term (A-47). Target escapes, not owned, or inside a
 slates mount: Refused before the lease is taken. Exchange unsupported on the filesystem: Degraded
 (the fallback, with the window the name was absent reported). Crash mid-landing: Degraded (old-or-new per entry; resume by
 hash; hidden siblings swept). Power loss after the report: Masked (data and directory syncs
-preceded the report; on macOS only if media durability was requested, otherwise Degraded and so
-stated in the report). Disk full mid-landing: the entry fails `ENOSPC`, its sibling is removed
+preceded the report; on macOS daemon landings run `media_durability: true` by default per A-950,
+and explicit non-media engine callers report `Degraded(BarriersOnly)`). Disk full mid-landing: the entry fails `ENOSPC`, its sibling is removed
 (or, when that removal fails, reported `Leftover`), the landing continues to `Partial` (the human sees
 exactly what landed). A directory that cannot be opened or synced, or a media barrier asked for that
 fails without a crash: Degraded (`Unsynced`, `MediaUnsynced`), the landing `Partial`, the entries it
@@ -10972,8 +10984,8 @@ with every finished entry listed.
 
 | Constant | Formula | Anchors |
 |---|---|---|
-| Files per landing batch (A-130) | at most one copy window of pages, each file counted as at least one page (`chunk_bytes / page`, 16) | the content store's page and window |
-| Barrier streams (Linux, A-130) | ⌈√n⌉ for a batch of n files: k streams cost about a·k (threads started and joined) plus b·n/k (each stream's chain of syncs), least at √(b·n/a), with a ≈ b measured | the batch's file count |
+| Files per landing batch (A-130, A-950) | `BatchBudget`: `max_pages = max(memory_total / (5 × 100 × cores × page), chunk_bytes / page)`, `max_files = min(max_pages, floor(RLIMIT_NOFILE / (2 × 2 × cores)))`, floored at `1`, each file counted as >= 1 page | live `RLIMIT_NOFILE`, physical RAM, process-wide CPU parallelism (`MachineProfile::facts.cpus_at_once()`, or process-leader affinity), content store page and chunk window |
+| Barrier streams (A-130, A-950) | `⌈√n⌉` clamped to `[1, min(n, host_parallelism)]` for a batch of n files (shared across Unix and Windows): k streams cost about a·k (threads started and joined) plus b·n/k (each stream's chain of syncs), least at √(b·n/a), with a ≈ b measured | the batch's file count; process-wide CPU parallelism |
 | Landing pool size (macOS thread pool) | the batch bound, bounded by measured free cores | the batch rule; the profile's core classes |
 | Directory sync strategy (Linux) | per-directory `fsync`; never `syncfs`, which flushes every writer's dirty data (measured, A-130) | — |
 | Racy window | filesystem timestamp granularity (cited table by filesystem type) + measured clock resolution | `statfs` type; `clock_getres` |
@@ -22587,7 +22599,8 @@ the seam's docs, this entry, GAPS, BENCHMARKS).
     the entries left unwritten for the resume.
   - **Room.** A batch holds at most one copy window of pages (`chunk_bytes`, 16 pages), each file counted as at least
     one page. Its barrier's work and the temporaries it holds open are then bounded as every unit's work is
-    (AUD-29-25).
+    (AUD-29-25). *(Updated 2026-12-06 by A-950 to derived `BatchBudget` with O(1) per-unit `BatchDrain` settling and
+    abandoning.)*
   - **Deterministic.** Batch boundaries depend only on the manifest, the page and the window. A sliced landing
     batches exactly as the one call does, and the crash oracle's write steps are the same on every run.
   - **The lease fence.** Nothing is placed after the grant or lease ends. The barrier and each placement check the
@@ -67784,3 +67797,31 @@ Applied in the same change to:
   `crates/hg/{Cargo.toml,src/{node.rs,push/intake_batch.rs},examples/sha1_ab.rs}`,
   `crates/cli/{src/{args,main}.rs,tests/cli.rs}`,
   `docs/cli.md`, `docs/wip/{SLATES_DESIGN.md,GAPS.md}`.
+
+### A-950 — Derived landing `BatchBudget`, bounded per-unit `BatchDrain`, and unified `media_durability: true` daemon default (2026-12-06; §4.15 steps 7–8; updates A-130, A-45)
+
+- **Design (`crates/vfs/src/host/mod.rs`, `crates/land/src/{engine.rs,os.rs,os_windows.rs}`, `crates/server/src/{daemon.rs,landing.rs}`):**
+  1. **Derived `BatchBudget` (R3, ban #8):** replaces the fixed one-copy-window batch ceiling (`chunk_bytes / page`, 16 files on macOS) with `BatchBudget { max_files, max_pages }` derived in `derive_batch_budget` / `batch_budget` from physical RAM (`Facts::memory_total`), process-wide CPU capacity (`host_parallelism()`), live descriptor ceiling (`slates_machine::descriptors::ceiling`), and store geometry (`page`, `chunk_bytes`):
+     - `max_pages = max(memory_total / (5 × 100 × cores × page), chunk_bytes / page)` (1% of a shard's 20% `vm.dirty_ratio` share, keeping all shards' combined in-flight dirty batches <= 0.2% of RAM while flooring tiny-RAM containers at one chunk window).
+     - `max_files = min(max_pages, floor(RLIMIT_NOFILE / (2 × 2 × cores)))` floored at `1` (reserving half the process descriptor ceiling for rings, sockets, base directories, and direct maps, with `DESCRIPTORS_PER_STAGED = 2` descriptors per staged entry across `begin_barrier`).
+     - Collapses a 256 × 16 KiB (4 MiB) landing from 16 barriers to **1 barrier** on hosts with >= 2 GiB/core (M5 Max: `932` files/batch; macOS arm64 CI runner: `305`; 16 GiB 8-core laptop: `262`; Linux 16 GiB 4-core CI: `2,097`), while scaling proportionally on smaller laptops (e.g. 8 GiB 8-core M1: `131` files/batch -> 2 barriers) and low-FD shells/containers.
+     - `Daemon::start_with_fleet` installs boot-measured `profile.facts.cpus_at_once().max(1)` via `slates_land::engine::install_host_parallelism` (`Ordering::Release` / `Ordering::Acquire`) before shard pinning; standalone Linux callers dynamically query the process leader's affinity (`sched_getaffinity(Some(getpid()))`, clamped by cgroup `cpu_budget`) without caching a pinned thread's single-core mask.
+  2. **O(1) bounded per-unit batch draining, unified pre-dup barrier handoff, and 1-FD-per-step abandonment (`crates/vfs/src/host/mod.rs`, `crates/land/src/{engine.rs,os.rs}`, `crates/server/src/landing.rs`):**
+     - Replaces `WriteProgress::placing: bool` and whole-batch loops in `settle_batch`/`abandon_batch` (which could unlink/close up to 932 temporaries = 182–341 ms in a single shard unit on APFS) with `BatchDrain::{Staging, Placing, Settling(Result<Outcome, HostError>), Abandoning}`, handling at most one staged file or metadata entry per cooperative unit while preserving exact crash/resume, audit, and entry-outcome semantics.
+     - Unifies descriptor handoff across macOS, Linux, and other Unixes: every staged temporary (`write_out`) and metadata handle (`open_meta`, also capturing `st_dev` once on macOS) pre-duplicates `barrier_fd` one entry per staging unit (within `DESCRIPTORS_PER_STAGED = 2`), while keeping its own real `fd: OwnedFd` live for the handle's entire lifetime (matching `SimHost` and POSIX open-descriptor semantics across repeated barriers, restricted modes `0444`/`0000`/`0111`, renames, and outsider FIFO substitution without ever reopening by path). `begin_barrier` moves those pre-duplicated `barrier_fd`s into `OsBarrier` with `0` FDs opened (`FDs_added == 0` across 256 files) and `0` per-file `fstat`s (using `dir_devices` for temporaries and open-time `MetaHandle::dev` for metadata handles), falling back to `fd.try_clone()` on a repeated barrier.
+     - Adds `LandFs::close_file_step` (defaulting to `close_file(); true` for single-FD hosts) and incremental `LandingRun::abandon_step(budget_ns)`, wired into `crates/server/src/landing.rs` (`Stepped::Abandon` / `FinishStepped::Abandon`, `abandon_slice`). The barrier is taken from the host only when the driver calls `LandingRun::take_barrier` (`BarrierState::Pending`), `abandon_step` leaves a run with a lent host unended until its host returns (and `Away::release_one` releases one descriptor per slice if the host is gone for good), and `OsLand::close_file_step` / `Away::release_one` drop `barrier_fd` on one step and close `fd` on the next — bounding `abandon_step(0)` and `BatchDrain::{Settling, Abandoning}` to strictly `<= 1` FD closed per cooperative unit on **both** macOS and Linux (pre-barrier, post-barrier, and lent-host; zero Linux 2-FD residual). Synchronous `LandingRun::abandon()` drains all remaining live handles in one call (analogous to `run_through()` / `finish()`), while the daemon uses incremental `abandon_step()`.
+  3. **Per-landing syscall and allocation reductions (`crates/land/src/{engine.rs,os.rs,os_windows.rs}`):**
+     - Reuses one `Landing::scratch` buffer across all file reads and copies (`scratch_allocs == 1`, `scratch_reuses == files - 1`).
+     - Caches per-directory `st_dev` in `OsLand::dir_devices: BTreeMap<u64, DeviceKey>` (`type DeviceKey = i128`, preserving negative `dev_t` values without colliding at `0`), seeded from `walk_target_with_dev` and evicted on `close_dir`, and captures `MetaHandle::dev` at open time, eliminating per-file `fstat` calls in macOS `begin_barrier` (`barrier_fstats == 0` for target-root temporary and metadata batches).
+     - Verifies each individual temporary's actual mode via `fstat` when `TEMP_MODE` is requested before eliding `fchmod` (`fchmod_skipped`), with no directory-level mode cache so mid-landing `umask` changes never leave a landed file at the wrong mode.
+     - Shares `barrier_streams` (`⌈√n⌉` clamped to `[1, min(n, host_parallelism())]`) in `engine.rs` across both Unix (`os.rs`) and Windows (`os_windows.rs`).
+  4. **Unified `media_durability: true` daemon default and multi-device media flush (`crates/land/src/engine.rs`, `crates/server/src/landing.rs`):** sets `media_durability: true` on both presentation (`:782`) and granted execution (`:1857`) in `slates-server`, making media-durable landing (`F_FULLFSYNC` on macOS, `fsync` on Linux, `FlushFileBuffers` on Windows) the single unified daemon path (R8, zero mode switches). `Phase::Sync` tracks and flushes every distinct touched device (deduplicated by `Fingerprint::dev`, covering every advancing entry including `AcceptedIdentical`/`AlreadyThere` retries and standalone/nested `ChmodDir` targets, one device flush per cooperative unit). Directory `dev` ids are recorded during `Phase::Validate` (and refreshed in `set_meta_through` before `fchmod`) into `dir_devs` so `Phase::Sync` deduplicates same-device `ChmodDir` targets beneath unsearchable (`000`/`400`/`600`) parents without calling `fstatat`; for any cross-device `ChmodDir` mountpoint (`fp.dev != parent_dev`), at most one `HostDir` per distinct extra device is retained in `media_dev_dirs` before `fchmod` removes `+r` or parent `+x`, flushed via `MediaTarget::Retained(dev)`, and released cleanly in `close_dirs` / `close_one_dir`. Any failed device flush records `MediaUnsynced`, holds all entries, and never reports `Done` or `durability.media == true`. Two residuals remain honestly tracked in `GAPS.md`: (a) `F_FULLFSYNC` still executes on the shard (4.3–9.8 ms measured on APFS; A-132 off-shard media-barrier follow-up), and (b) targets incapable of the media barrier currently hold entries (`MediaUnsynced`) until capability-based refusal closes `GAPS.md` AUD-29-05.
+- **Measured evidence (Apple M5 Max, macOS arm64, 2026-12-06):**
+  - Post-R5 strictly quiesced counterbalanced landing benchmark on `3cffbf18cd` (`vfs_merge_land_bench.py --scope land --rounds 6`, 256 × 16 KiB [4 MiB] files on Apple M5 Max APFS, `n = 6`, `overloaded_rounds = 0`, `gate_failures = []`, 2026-12-06):
+    - `s10b` (`3cffbf18cd`, `media_durability: true`, single barrier): median **`0.0940 s`** (`±0.0344 s`, min `0.0852 s`, max `0.1751 s`, `n = 6`).
+    - `main` (`f40ceff6faf3`, `media_durability: false`): median **`0.1116 s`** (`±0.0644 s`, min `0.0889 s`, max `0.2450 s`, `n = 6`) — `s10b` is **1.19x faster** with **1.87x tighter σ** while enabling full `F_FULLFSYNC` media durability by default.
+    - `stock-fs` (`F_FULLFSYNC` reference): median **`0.0903 s`** (`±0.0332 s`, min `0.0871 s`, max `0.1723 s`, `n = 6`).
+  - On-shard `F_FULLFSYNC` residual on APFS (4 MiB landing): `4.3–9.8 ms` (`8/8` returning `rc = 0`).
+  - Whole-batch `settle_batch`/`abandon_batch` loop before `BatchDrain`: `182–341 ms` in one unit at 932 files on APFS; now strictly `<= 1` FD closed per cooperative unit across `BatchDrain::{Settling, Abandoning}` and `abandon_step(0)` on both macOS and Linux (pre-barrier, post-barrier, and lent-host), with `0` FDs added in `begin_barrier` across 256 files.
+- **Verification:** `cargo fmt --all -- --check`, `cargo xtask check` (`structural`, `literals`, `unsafe` 0 new, `version`, `toolchain`, `capabilities`), native `cargo clippy --offline -p slates-vfs -p slates-land -p slates-server --all-targets -- -D warnings` and Windows cross-target `cargo xwin clippy --target x86_64-pc-windows-msvc` (0 warnings), `astack-check-gates main..HEAD` (`GATES CLEAN`), `slates-vfs` tests, `slates-land` full suite (`lib` 52/52 [1 ignored], `durability` 16/16 including deterministic-budget `BatchDrain`, multi-device media flush, cross-device `ChmodDir` `0111`/`0000` under POSIX permission checks, and incremental `abandon_step`, `oracle` 33/33 total tests including all 5 exhaustive crash-at-every-write-instruction tests with the sliced case, and real-disk `os` 20/20 including mid-landing umask flip, nested unsearchable-parent `ChmodDir`, live post-barrier handle/rename/FIFO/restricted-mode survival, and 64-file handoff/abandon `<= 1` FD/step checks), all active `s10b-r4-gemini`, `s10b-r3-codex` (including QEMU Linux `linux_os_test.py` native + `after-32` + `32` with `<= 1` FD/call), and `s10b-r2-codex` (including `limited.py 256 drain/os-mode` and 4-CPU QEMU `linux_affinity.py`) repros, `slates-server --test daemon land`, and `slates-server --test landing_fairness`.
+- **Applied in the same change to:** `crates/vfs/src/host/mod.rs`, `crates/land/src/{engine.rs,os.rs,os_windows.rs}`, `crates/land/tests/{durability.rs,os.rs}`, `crates/server/src/{daemon.rs,landing.rs}`, `crates/server/tests/daemon.rs`, `docs/wip/{SLATES_DESIGN.md,GAPS.md}`.

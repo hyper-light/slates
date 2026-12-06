@@ -1489,22 +1489,21 @@ fn grant_scenario() {
 }
 
 /// AUD-29-05: the reply carries what the landing achieved, not the counts alone — its durability (synced,
-/// media neither asked for nor reached), its Degraded cells (barriers only: the supported level, since the
-/// verb asks for no media barrier), nothing held, and the batch barriers it took (A-130: none when nothing was
-/// written, else at least one and at most one a written file). Until 2026-09-29 the reply
-/// dropped all of it. (This scenario's plan is the grant's: its content is the engine tests' to check,
-/// `crates/land/tests/durability.rs`; here, that the facts cross the wire.)
+/// media requested and reached on the one unified durable path), empty `degraded`, nothing held, and the
+/// batch barriers it took (A-130: none when nothing was written, else at least one and at most one a written
+/// file). Until 2026-09-29 the reply dropped all of it. (This scenario's plan is the grant's: its content is
+/// the engine tests' to check, `crates/land/tests/durability.rs`; here, that the facts cross the wire.)
 fn assert_landed_reply_carries_what_it_achieved(outcome: &slates_ipc::protocol::LandingOutcome) {
   assert_eq!(outcome.state, "done", "{outcome:?}");
   assert!(
     outcome.durability.data_synced && outcome.durability.dirs_synced,
     "{outcome:?}"
   );
-  assert!(!outcome.durability.media_requested && !outcome.durability.media);
-  assert_eq!(
-    outcome.degraded,
-    vec![slates_ipc::protocol::LandingDegradation::BarriersOnly]
+  assert!(
+    outcome.durability.media_requested && outcome.durability.media,
+    "{outcome:?}"
   );
+  assert!(outcome.degraded.is_empty(), "{outcome:?}");
   assert_eq!(outcome.held, 0);
   assert_eq!(
     outcome.barriers == 0,
@@ -1645,6 +1644,124 @@ fn a_granted_landing_consumes_its_presentation() {
     );
   }
   drop(daemon);
+}
+
+/// Asserts that `outcome.barriers` matches the daemon's derived [`slates_land::engine::BatchBudget`] on any host
+/// (including lower RAM-per-core laptops where 256 × 16 KiB splits across 2+ batches) and collapses to `1` whenever
+/// the host budget accommodates all `files` and their pages in one batch (R3, A-130, A-950).
+fn assert_daemon_batch_barriers(
+  outcome: &slates_ipc::protocol::LandingOutcome,
+  files: usize,
+  file_bytes: usize,
+) {
+  let profile = common::machine_profile();
+  let page = DaemonConfig::derive(&profile, "budget-probe", Some(TEST_SHARDS)).page;
+  let cores = u64::try_from(profile.facts.cpus_at_once().max(1)).unwrap_or(u64::MAX);
+  let budget = slates_land::engine::derive_batch_budget(
+    slates_machine::descriptors::ceiling(),
+    slates_machine::facts::Facts::memory_total(),
+    cores,
+    page,
+    slates_vfs::content::chunk_bytes(page).get(),
+  );
+  let pages_per_file = u64::try_from(file_bytes.div_ceil(page).max(1)).unwrap();
+  let files_by_pages = usize::try_from(budget.max_pages / pages_per_file)
+    .unwrap_or(usize::MAX)
+    .max(1);
+  let files_per_batch = budget.max_files.min(files_by_pages).max(1);
+  let expected_barriers = u64::try_from(files.div_ceil(files_per_batch)).unwrap();
+  assert_eq!(
+    outcome.barriers, expected_barriers,
+    "256 × 16 KiB daemon landing must match derived barrier count (budget {budget:?}, page {page}): {outcome:?}"
+  );
+  if budget.max_files >= files && budget.max_pages >= u64::try_from(files).unwrap() * pages_per_file
+  {
+    assert_eq!(
+      outcome.barriers, 1,
+      "256 × 16 KiB daemon landing must run in 1 barrier batch under budget {budget:?}: {outcome:?}"
+    );
+  }
+}
+
+/// R3, A-130, A-950 (equal media-durability default): land 256 × 16 KiB files through a real daemon under a verified
+/// grant. Expect: `state == "done"`, `written == 256`, `held == 0`, `durability.media && media_requested &&
+/// data_synced && dirs_synced`, `degraded.is_empty()`, `barriers` matching the host's derived [`BatchBudget`] (and
+/// `barriers == 1` whenever `budget` fits 256 files and their pages), and every landed file byte-identical on disk.
+#[test]
+fn a_granted_256_file_16kib_landing_is_media_durable_in_one_barrier() {
+  const FILES: usize = 256;
+  const FILE_BYTES: usize = 16_384;
+  let (daemon, instance) = daemon("land256");
+  let target = common::target::target_dir();
+  let mut client = Client::connect(&instance);
+  let ReplyBody::Created { id } = client.call(&RequestBody::Create {
+    name: "land-256".to_owned(),
+    size: SizeClass::Bounded { limit: 16 << 20 },
+    names: NamePolicy::Exact,
+    require_locked: false,
+    base: None,
+  }) else {
+    panic!("create");
+  };
+  let nfs_port = daemon.nfs_port().expect("daemon serves NFS");
+  let capability = daemon.mount_capability("land-256").unwrap().unwrap();
+  let mut stream = std::net::TcpStream::connect(("127.0.0.1", nfs_port)).unwrap();
+  let root = common::nfs::mount(&mut stream, &capability, 1);
+  let mut xid = 2u32;
+  let mut expected = Vec::with_capacity(FILES);
+  for n in 0..FILES {
+    let name = format!("file-{n:04}.bin");
+    let mut payload = vec![u8::try_from(n % 251).unwrap(); FILE_BYTES];
+    payload[0] = u8::try_from(n & 0xFF).unwrap();
+    let fh = common::nfs::create(&mut stream, &root, &name, xid);
+    common::nfs::write(&mut stream, &fh, &payload, xid + 1);
+    xid += 2;
+    expected.push((name, payload));
+  }
+  drop(stream);
+  let ReplyBody::Snapshotted { id: snapshot, .. } =
+    client.call(&RequestBody::Snapshot { volume: id })
+  else {
+    panic!("snapshot");
+  };
+  let ReplyBody::GrantRequired {
+    landing, manifest, ..
+  } = client.call(&RequestBody::Land {
+    volume: id,
+    snapshot: Some(snapshot),
+    target: target.path.clone(),
+    filter: Filter::default(),
+    grant: None,
+    signature: None,
+  })
+  else {
+    panic!("present");
+  };
+  let secret = daemon.segment().issuer_secret().unwrap();
+  let grant = verified_approval_issues(&mut client, &secret, landing, manifest);
+  let ReplyBody::Landed { outcome } = client.call(&RequestBody::Land {
+    volume: id,
+    snapshot: Some(snapshot),
+    target: target.path.clone(),
+    filter: Filter::default(),
+    grant: Some(grant),
+    signature: None,
+  }) else {
+    panic!("landed");
+  };
+  assert_landed_reply_carries_what_it_achieved(&outcome);
+  assert_eq!(
+    outcome.written,
+    u64::try_from(FILES).unwrap(),
+    "{outcome:?}"
+  );
+  assert_daemon_batch_barriers(&outcome, FILES, FILE_BYTES);
+  for (name, payload) in &expected {
+    let path = std::path::Path::new(&target.path).join(name);
+    let actual = std::fs::read(&path).unwrap();
+    assert_eq!(actual, *payload, "{name}");
+  }
+  daemon.stop();
 }
 
 /// §4.15 (AC-1.12, D-27): a granted landing over a base an outsider changed refuses as a conflict, names only the

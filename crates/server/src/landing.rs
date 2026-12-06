@@ -779,7 +779,7 @@ fn defer_presentation(state: &mut ShardState, prepared: Prepared) -> ReplyBody {
     filter: prepared.filter.clone(),
     // Read as the beginning starts: its clock counts from `Beginning::new`.
     now_ns: state.clock.monotonic_ns(),
-    media_durability: false,
+    media_durability: true,
     large_class_bytes: state.config.large_class_bytes,
   };
   let beginning = match landing_beginning(slot, &land_target, &request, against) {
@@ -1277,6 +1277,8 @@ enum Stepped {
   Barrier(Box<dyn Barrier>),
   /// Only the finish remains.
   Ready,
+  /// The run must abandon open handles incrementally across shard slices before completing with this refusal (A-950).
+  Abandon(Box<Result<LandingReport, LandingRefusal>>),
   /// The run ended early with this outcome (a refusal).
   Ended(Box<Result<LandingReport, LandingRefusal>>),
 }
@@ -1323,11 +1325,66 @@ async fn drive_granted_landing(
           complete_landing_with(s, request, cause, |s| complete_finish(s, *granted, outcome))
         });
       }
+      Stepped::Abandon(ended) => {
+        abandon_granted(&mut granted).await?;
+        return crate::state::with_state(move |s| {
+          complete_landing_with(s, request, cause, |s| complete_finish(s, *granted, *ended))
+        });
+      }
       Stepped::Ended(ended) => {
         return crate::state::with_state(move |s| {
           complete_landing_with(s, request, cause, |s| complete_finish(s, *granted, *ended))
         });
       }
+    }
+  }
+}
+
+/// Abandons `granted`'s run incrementally across shard slices so closing staged descriptors and opened directories
+/// never stalls a shard turn (A-950). `None` when the shard's state is gone (shutdown).
+async fn abandon_granted(granted: &mut GrantedRun) -> Option<()> {
+  loop {
+    let done = crate::state::with_state(|s| abandon_slice(s, granted))?;
+    if done {
+      return Some(());
+    }
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// One slice of [`abandon_granted`]. An overlay's writer releases its handles only through its base host, so the host is
+/// taken back from the volume's slot for the slice and lent back after; a base host gone for good (its volume destroyed,
+/// or away) leaves the writer's own state with the run, released a descriptor a slice ([`Away::release_one`]) before
+/// the run ends. A run holding no host and no state of its own has nothing to release and ends. Whether it has ended.
+fn abandon_slice(state: &mut ShardState, granted: &mut GrantedRun) -> bool {
+  let budget_ns = state
+    .config
+    .step_quantum_ns()
+    .saturating_mul(LANDING_SLICE_PERMILLE)
+    / PERMILLE;
+  if granted.was_overlay && granted.away.is_some() {
+    if let Ok(slot) = state.volumes.get_mut(granted.handle)
+      && take_for_slice(slot, granted)
+    {
+      let done = granted.run.abandon_step(budget_ns);
+      lend_back(slot, granted);
+      return done;
+    }
+    if granted.away.as_mut().is_some_and(Away::release_one) {
+      return false;
+    }
+    granted.away = None;
+    granted.run.abandon();
+    return true;
+  }
+  match granted.run.take_host() {
+    Some(host) => {
+      granted.run.put_host(host);
+      granted.run.abandon_step(budget_ns)
+    }
+    None => {
+      granted.run.abandon();
+      true
     }
   }
 }
@@ -1349,6 +1406,10 @@ async fn advance_granted(
       FinishStepped::More => {
         keep_lease_alive(granted, renew, key).await;
         slates_rt::futures::yield_now().await;
+      }
+      FinishStepped::Abandon(outcome) => {
+        abandon_granted(granted).await?;
+        return Some(*outcome);
       }
       FinishStepped::Done(outcome) => return Some(*outcome),
     }
@@ -1793,7 +1854,7 @@ fn begin_granted(
     filter: prepared.filter.clone(),
     // Read as the beginning starts: its clock counts from `Beginning::new`, the plan included.
     now_ns: state.clock.monotonic_ns(),
-    media_durability: false,
+    media_durability: true,
     large_class_bytes: state.config.large_class_bytes,
   };
   let beginning = match landing_beginning(slot, &land_target, &request, against) {
@@ -2180,14 +2241,12 @@ fn step_granted_lent(state: &mut ShardState, granted: &mut GrantedRun) -> Steppe
     .saturating_mul(LANDING_SLICE_PERMILLE)
     / PERMILLE;
   let Ok(slot) = state.volumes.get_mut(granted.handle) else {
-    granted.run.abandon();
-    return Stepped::Ended(Box::new(Err(LandingRefusal::Volume(
+    return Stepped::Abandon(Box::new(Err(LandingRefusal::Volume(
       slates_vfs::error::VfsError::StaleHandle,
     ))));
   };
   if granted.was_overlay && !take_for_slice(slot, granted) {
-    granted.run.abandon();
-    return Stepped::Ended(Box::new(Err(LandingRefusal::HostAway)));
+    return Stepped::Abandon(Box::new(Err(LandingRefusal::HostAway)));
   }
   let began = state.clock.monotonic_ns();
   // A green's landing view reads its files from the green, lent beside the writer (A-774 part 3).
@@ -2212,6 +2271,11 @@ fn step_granted_lent(state: &mut ShardState, granted: &mut GrantedRun) -> Steppe
     budget_ns,
     base,
   );
+  // A closed batch's barrier is taken from the writer while the run still holds its host (A-950).
+  let barrier = stepped
+    .is_none()
+    .then(|| granted.run.take_barrier())
+    .flatten();
   if granted.was_overlay {
     lend_back(slot, granted);
   }
@@ -2222,13 +2286,11 @@ fn step_granted_lent(state: &mut ShardState, granted: &mut GrantedRun) -> Steppe
   if granted.run.last_step_ns() > budget_ns.saturating_add(granted.run.last_unit_ns()) {
     state.landing.slices_past_budget = state.landing.slices_past_budget.saturating_add(1);
   }
-  match stepped {
-    Some(ended) => Stepped::Ended(Box::new(ended)),
-    None => match granted.run.take_barrier() {
-      Some(barrier) => Stepped::Barrier(barrier),
-      None if granted.run.ready_to_finish() => Stepped::Ready,
-      None => Stepped::More,
-    },
+  match (stepped, barrier) {
+    (Some(ended), _) => Stepped::Ended(Box::new(ended)),
+    (None, Some(barrier)) => Stepped::Barrier(barrier),
+    (None, None) if granted.run.ready_to_finish() => Stepped::Ready,
+    (None, None) => Stepped::More,
   }
 }
 
@@ -2239,6 +2301,8 @@ fn step_granted_lent(state: &mut ShardState, granted: &mut GrantedRun) -> Steppe
 enum FinishStepped {
   /// The advance has more entries; the caller yields and steps again.
   More,
+  /// The run must abandon open handles incrementally before returning this refusal (A-950).
+  Abandon(Box<Result<LandingReport, LandingRefusal>>),
   /// The finish is done (or failed), with this outcome to complete.
   Done(Box<Result<LandingReport, LandingRefusal>>),
 }
@@ -2254,14 +2318,12 @@ fn step_finish(state: &mut ShardState, granted: &mut GrantedRun) -> FinishSteppe
     .saturating_mul(LANDING_SLICE_PERMILLE)
     / PERMILLE;
   let Ok(slot) = state.volumes.get_mut(granted.handle) else {
-    granted.run.abandon();
-    return FinishStepped::Done(Box::new(Err(LandingRefusal::Volume(
+    return FinishStepped::Abandon(Box::new(Err(LandingRefusal::Volume(
       slates_vfs::error::VfsError::StaleHandle,
     ))));
   };
   if granted.was_overlay && !take_for_slice(slot, granted) {
-    granted.run.abandon();
-    return FinishStepped::Done(Box::new(Err(LandingRefusal::HostAway)));
+    return FinishStepped::Abandon(Box::new(Err(LandingRefusal::HostAway)));
   }
   let began = state.clock.monotonic_ns();
   let finished = granted.run.finish_step(

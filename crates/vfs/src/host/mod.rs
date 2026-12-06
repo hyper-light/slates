@@ -300,6 +300,14 @@ pub trait LandFs: HostFs {
     files: &[HostFile],
     ran: Result<(), HostError>,
   ) -> Result<(), HostError>;
+  /// Releases at most one OS descriptor owned by a staged temporary or metadata handle during incremental teardown
+  /// (`LandingRun::abandon_step`, A-950). Returns `true` once the handle itself has been closed and removed, or `false`
+  /// when a pre-duplicated barrier descriptor was released first and one more call is needed to close the handle's own
+  /// descriptor. Hosts holding a single descriptor per handle keep the default implementation.
+  fn close_file_step(&mut self, file: HostFile) -> bool {
+    self.close_file(file);
+    true
+  }
   /// The existing file `name` under `dir`, opened so its mode and Windows bits can be set and nothing else (a landing's
   /// metadata entry, A-458): never through a link, and refused `NotFile` for anything but a regular file. Unix opens it
   /// to read, since `fchmod` asks for ownership, not write access; Windows asks its attributes and `FILE_WRITE_DATA`,

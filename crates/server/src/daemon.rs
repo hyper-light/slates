@@ -1087,6 +1087,9 @@ impl Daemon {
     // The changeset store reads a text kept as a revlog chunk through Mercurial's own decoder (goal 93, main's ruling (b)
     // of 2026-11-25), which the store cannot build; a second daemon in this process finds it installed.
     let _ = slates_store::texts::install_chunk_decoder(slates_hg::revlog_chunk::decode_within);
+    // Process-wide CPU capacity measured at boot before any shard pins itself (A-950): prevents a core-pinned Linux
+    // shard from observing an affinity count of 1 when sizing landing batches and barrier streams.
+    slates_land::engine::install_host_parallelism(profile.facts.cpus_at_once().max(1));
     let listener = Listener::open(&config.instance, adoption.as_ref())?;
     let mut segment = Self::segment_from(source, &identity, &config)?;
     // The start beats from here until the watchdog takes the beat over (§2.6 boot step 2, A-312; [`StartBeat`]).

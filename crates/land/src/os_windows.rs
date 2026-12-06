@@ -178,6 +178,17 @@ pub struct Away {
   through: BTreeSet<u64>,
 }
 
+impl Away {
+  /// The writer's own state let go for a run ending while its host is gone for good (A-950, as the Unix writer's
+  /// `Away::release_one`): here it holds names alone, its temporaries' handles being the host's, so nothing closes and
+  /// none remains to release; always `false`.
+  pub fn release_one(&mut self) -> bool {
+    self.temps.clear();
+    self.through.clear();
+    false
+  }
+}
+
 impl std::fmt::Debug for OsLand {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("OsLand")
@@ -1044,11 +1055,7 @@ struct OsBarrier {
 impl Barrier for OsBarrier {
   fn run(self: Box<Self>) -> Result<(), HostError> {
     let handles: Vec<BorrowedHandle<'_>> = self.files.iter().map(AsHandle::as_handle).collect();
-    let root = handles.len().isqrt();
-    let square = root.checked_mul(root) == Some(handles.len());
-    let streams = root
-      .saturating_add(usize::from(!square))
-      .clamp(1, handles.len().max(1));
+    let streams = crate::engine::barrier_streams(handles.len());
     std::thread::scope(|scope| {
       let mut started = Vec::with_capacity(streams.saturating_sub(1));
       let mut refused = Vec::new();

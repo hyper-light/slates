@@ -29,10 +29,10 @@
 //!   siblings lists those parents only.
 //!
 //! Phase 1 shape (the design's Phase 2 and 4 pieces named where they replace this): entries
-//! run one at a time; files are staged in batches of at most one copy window of pages and placed
-//! after one durability barrier each (A-130: macOS 3–5× faster than a barrier per file; on Linux,
-//! where no barrier covers a batch without flushing other writers' data, each write-out is the
-//! file's `fdatasync` and the batch barrier adds nothing); bytes are
+//! run one at a time; files are staged in batches bounded by [`BatchBudget`] (derived from host
+//! descriptor headroom, physical memory, parallelism and store geometry; A-130, A-950) and placed
+//! after one durability barrier each (with placing, settling and abandoning each removing at most
+//! one staged entry per cooperative unit); bytes are
 //! read from the volume into a buffer and written through the seam (arena pages through
 //! io_uring in Phase 4); grants, leases and the audit log are the in-process records of
 //! [`crate::grant`] and [`Audit`]. Every temporary stays inside the granted directory; replacing
@@ -40,6 +40,8 @@
 //! (the probe is recorded as `false`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use slates_vfs::base::{BaseConfig, Landed};
@@ -74,6 +76,10 @@ const ASIDE_MARK: &str = "-aside-";
 const KEPT_PREFIX: &str = ".slates-kept-";
 /// Format: the radix of the numbers in a hidden name (the landing id, the aside path hash), written `{:016x}`.
 const HIDDEN_NAME_RADIX: u32 = 16;
+/// Format: lowercase hex digits per byte (`{:016x}`).
+const HEX_DIGITS_PER_BYTE: usize = 2;
+/// Format: lowercase hex digits of a `u64` formatted as `{:016x}`.
+const HIDDEN_ID_HEX_LEN: usize = size_of::<u64>().saturating_mul(HEX_DIGITS_PER_BYTE);
 /// Format: the leading bytes of a manifest path's BLAKE3 that an aside name carries: one `u64`.
 const PATH_HASH_BYTES: usize = size_of::<u64>();
 /// Format: the mode of a temporary directory before the entry's own mode is applied: owner
@@ -295,6 +301,12 @@ pub struct LandingReport {
   /// The batch barriers the landing took (A-130): each made a batch of written-out files durable before any of them
   /// was placed, so fewer than the files written whenever a batch held more than one.
   pub barriers: usize,
+  /// Allocations of the landing engine's reusable copy/hash scratch buffer: at most one across an entire landing of
+  /// same-window chunks (zero when no file bytes are copied or hashed), proving no per-file heap churn.
+  pub scratch_allocs: usize,
+  /// Reuses of the landing engine's scratch buffer without allocating or growing: the buffer-reuse fast path's
+  /// non-vacuity counter (`files - 1` for a single-window multi-file create landing).
+  pub scratch_reuses: usize,
   /// The files whose bytes were shared with an identical file their batch had already staged rather than written
   /// (§4.15 step 6, A-445): the clone path's own count, so a landing that never clones where it could shows it.
   pub cloned: usize,
@@ -457,7 +469,8 @@ pub struct LandingRequest {
   pub filter: Filter,
   /// Now, monotonic ns.
   pub now_ns: u64,
-  /// Whether the grant asked for media durability.
+  /// Whether the landing runs the media barrier (`F_FULLFSYNC` on macOS, `fsync` on Linux) after directory syncs:
+  /// `true` by default on all daemon landings (A-950); `false` is used only by non-media unit/benchmark callers.
   pub media_durability: bool,
   /// Derived: the large-class boundary a scratch volume's new base uses (`BaseConfig`).
   pub large_class_bytes: u64,
@@ -537,6 +550,14 @@ struct Landing<'a, 'b, H: LandFs> {
   root: HostDir,
   /// Directories opened beneath the root, by volume path (`"/"` is the root itself).
   dirs: BTreeMap<Box<str>, HostDir>,
+  /// Observed device ids for directories inspected during validation or metadata writes, keyed by volume path,
+  /// so `Phase::Sync` deduplicates same-device `ChmodDir` entries without calling `fstatat` through an unsearchable
+  /// parent whose `+x` was cleared in `Phase::Write` (A-950).
+  dir_devs: BTreeMap<Box<str>, u64>,
+  /// Retained directory handles for cross-device `ChmodDir` mountpoints (at most one handle per distinct extra
+  /// device), opened before `fchmod` removes owner read (`+r`) or parent search (`+x`) permissions so `Phase::Sync`
+  /// can issue `sync_media` on every touched device (A-950). Closed by `close_dirs` / `close_one_dir`.
+  media_dev_dirs: BTreeMap<u64, (Box<str>, HostDir)>,
   /// Directories a write touched (synced at the end).
   touched: BTreeSet<Box<str>>,
   /// Whether the exchange path is still believed to work (flipped by the first `EINVAL`).
@@ -556,6 +577,12 @@ struct Landing<'a, 'b, H: LandFs> {
   costs: CostSamples,
   /// The batch barriers taken (A-130).
   barriers: usize,
+  /// Reusable scratch buffer for file copies and disk hashes, owned across chunks so copying N files allocates once.
+  scratch: Vec<u8>,
+  /// Count of heap allocations/growths of `scratch` (non-vacuity for [`LandingReport::scratch_allocs`]).
+  scratch_allocs: usize,
+  /// Count of buffer reuses of `scratch` without growing (non-vacuity for [`LandingReport::scratch_reuses`]).
+  scratch_reuses: usize,
   /// The host's code that ended the landing, when one did (A-539: typed by its numbering).
   crashed: Option<OsCode>,
   /// Touched directories that could not be opened or synced: entries in them are not advanced.
@@ -621,21 +648,38 @@ struct WriteProgress {
   /// The file being copied, a window per unit, when the entry is a file past one window.
   copy: Option<FileCopy>,
   /// The files written out and waiting for their batch's barrier, in entry order; once the barrier has returned
-  /// (`placing`), the ones still to place. At most [`batch_pages`] of them.
+  /// (`placing`), the ones still to place. Bounded by [`BatchBudget::max_files`] and [`BatchBudget::max_pages`].
   staged: VecDeque<Staged>,
   /// The metadata entries set in place and waiting for the same barrier to sync their files (A-472), in entry order;
-  /// once it has returned, the ones still to report. Each counts one page against [`batch_pages`].
+  /// once it has returned, the ones still to report. Each counts one file and one page against `budget`.
   metas: VecDeque<StagedMeta>,
-  /// The pages the staged files count for ([`file_pages`]): at most [`batch_pages`], unless one file alone is larger.
+  /// The pages the staged files count for ([`file_pages`]): at most `budget.max_pages`, unless one file alone is larger.
   staged_pages: u64,
-  /// Whether the staged batch's barrier has returned: its files are being placed, one per unit.
-  placing: bool,
+  /// The derived descriptor and dirty-writeback ceiling of one batch ([`batch_budget`]).
+  budget: BatchBudget,
+  /// What the write phase is doing with the staged batch: accumulating entries, placing after a succeeded barrier,
+  /// settling after a fenced/refused barrier, or abandoning after a crash — one staged entry per cooperative unit
+  /// (A-130, A-950).
+  drain: BatchDrain,
   /// The staged batch's barrier while it is away from the host (A-132).
   barrier: BarrierState,
 }
 
+/// What the write phase is doing with the currently staged batch (A-130, A-950): every draining arm pops at most one
+/// staged file or metadata entry per cooperative unit so shard work stays O(1) regardless of batch size (AUD-29-25).
+enum BatchDrain {
+  /// Staging entries until `batch_closes` takes the barrier.
+  Staging,
+  /// Barrier succeeded: placing staged files and reporting metadata entries, one per unit.
+  Placing,
+  /// Grant/lease ended or barrier refused: closing/removing staged temporaries and recording `refused`, one per unit.
+  Settling(Result<Outcome, HostError>),
+  /// Landing crashed: closing/removing staged temporaries without recording outcomes (left for resume), one per unit.
+  Abandoning,
+}
+
 impl WriteProgress {
-  fn start(began: Instant) -> Self {
+  fn start(began: Instant, budget: BatchBudget) -> Self {
     Self {
       started: began,
       class: None,
@@ -644,23 +688,23 @@ impl WriteProgress {
       staged: VecDeque::new(),
       metas: VecDeque::new(),
       staged_pages: 0,
-      placing: false,
+      budget,
+      drain: BatchDrain::Staging,
       barrier: BarrierState::Idle,
     }
   }
 }
 
-/// Where the staged batch's barrier is (A-132): taken from the host, it runs wherever the run's driver puts it — a
-/// thread of its own under the server, in place under the one-call landing — and the run steps nothing until its
-/// outcome is back, so nothing of the batch is placed before its files are durable.
+/// Where the staged batch's barrier is (A-132): taken from the host when its driver takes it, it runs wherever the
+/// driver puts it — a thread of its own under the server, in place under the one-call landing — and the run steps
+/// nothing until its outcome is back, so nothing of the batch is placed before its files are durable.
 enum BarrierState {
   /// No barrier is out.
   Idle,
-  /// Taken ([`LandFs::begin_barrier`]), waiting for the driver ([`LandingRun::take_barrier`]).
-  Taken {
-    barrier: Box<dyn Barrier>,
-    began: Instant,
-  },
+  /// The batch is closed and waits for the driver ([`LandingRun::take_barrier`]), which takes the barrier from the
+  /// host ([`LandFs::begin_barrier`]) only then: until it does, every descriptor of the batch stays with its own handle,
+  /// so a run abandoned here releases them one per unit like any staged batch (A-950).
+  Pending { began: Instant },
   /// With the driver, running.
   Running { began: Instant },
   /// Run, its outcome waiting for the next unit to end it ([`LandFs::end_barrier`]).
@@ -671,11 +715,11 @@ enum BarrierState {
 }
 
 impl BarrierState {
-  /// Whether the run waits on the barrier: taken or running, its outcome not yet back.
+  /// Whether the run waits on the barrier: pending or running, its outcome not yet back.
   fn awaited(&self) -> bool {
     matches!(
       self,
-      BarrierState::Taken { .. } | BarrierState::Running { .. }
+      BarrierState::Pending { .. } | BarrierState::Running { .. }
     )
   }
 }
@@ -749,11 +793,23 @@ struct FileCopy {
   started: Instant,
 }
 
-/// The sync phase's tally across the directories it syncs, kept between slices.
+/// One device target scheduled for `sync_media` in [`Phase::Sync`]: either a directory path opened through `dirs`
+/// or a cross-device `ChmodDir` handle retained in `media_dev_dirs` before `fchmod` removed permissions (A-950).
+#[derive(Clone)]
+enum MediaTarget {
+  Path(Box<str>),
+  Retained(u64),
+}
+
+/// The sync phase's tally across the directories and devices it syncs, kept between slices.
 #[derive(Default)]
 struct SyncProgress {
   dirs: usize,
   total_ns: u64,
+  /// Distinct device ids already scheduled for `sync_media` (deduplicates multiple directories on one device).
+  media_devices: BTreeSet<u64>,
+  /// One representative per distinct touched device to flush with `sync_media` when `media_durability` is requested.
+  media_targets: Vec<MediaTarget>,
 }
 
 /// The result of writing one entry.
@@ -771,7 +827,17 @@ impl<H: LandFs> Landing<'_, '_, H> {
   }
 
   fn is_own_hidden(&self, name: &str) -> bool {
-    name.starts_with(&format!("{HIDDEN_PREFIX}{:016x}-", self.request.landing_id))
+    let Some(rest) = name.strip_prefix(HIDDEN_PREFIX) else {
+      return false;
+    };
+    let Some((hex, _)) = rest.split_once('-') else {
+      return false;
+    };
+    hex.len() == HIDDEN_ID_HEX_LEN
+      && hex
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+      && u64::from_str_radix(hex, HIDDEN_NAME_RADIX).ok() == Some(self.request.landing_id)
   }
 
   /// The name the entry at `path` is moved aside to while it is checked (AUD-29-04): this landing's hidden
@@ -855,10 +921,11 @@ impl<H: LandFs> Landing<'_, '_, H> {
 
   /// Forgets a cached directory beneath `path` (after it was removed or renamed).
   fn forget_dirs_under(&mut self, path: &str) {
+    let prefix = format!("{path}/");
     let stale: Vec<Box<str>> = self
       .dirs
       .keys()
-      .filter(|k| k.as_ref() == path || k.starts_with(&format!("{path}/")))
+      .filter(|k| k.as_ref() == path || k.starts_with(&prefix))
       .cloned()
       .collect();
     for k in stale {
@@ -866,6 +933,53 @@ impl<H: LandFs> Landing<'_, '_, H> {
         self.host.close_dir(d);
       }
     }
+    let stale_devs: Vec<u64> = self
+      .media_dev_dirs
+      .iter()
+      .filter(|(_, (p, _))| p.as_ref() == path || p.starts_with(&prefix))
+      .map(|(dev, _)| *dev)
+      .collect();
+    for dev in stale_devs {
+      if let Some((_, d)) = self.media_dev_dirs.remove(&dev) {
+        self.host.close_dir(d);
+      }
+    }
+  }
+
+  /// Returns `dir`'s device id, caching it under `dir_path` so repeated checks make one `fingerprint_dir`.
+  fn dir_device_of(&mut self, dir_path: &str, dir: HostDir) -> Result<u64, HostError> {
+    if let Some(&dev) = self.dir_devs.get(dir_path) {
+      return Ok(dev);
+    }
+    let fp = self.host.fingerprint_dir(dir)?;
+    self.dir_devs.insert(dir_path.into(), fp.dev);
+    Ok(fp.dev)
+  }
+
+  /// Retains `child` in `media_dev_dirs` when this granted media-durable landing is validating a `ChmodDir` on a
+  /// distinct device from its parent (before `fchmod` removes `+r` or parent `+x`). Returns whether `child` was
+  /// retained (so the caller leaves it open for `Phase::Sync` / `close_dirs`).
+  fn retain_cross_device_dir(
+    &mut self,
+    path: &str,
+    (dir_path, parent): (&str, HostDir),
+    child: HostDir,
+    fp: Fingerprint,
+  ) -> bool {
+    if !self.request.media_durability
+      || self.request.grant.is_none()
+      || self.media_dev_dirs.contains_key(&fp.dev)
+    {
+      return false;
+    }
+    let Ok(parent_dev) = self.dir_device_of(dir_path, parent) else {
+      return false;
+    };
+    if fp.dev == parent_dev {
+      return false;
+    }
+    self.media_dev_dirs.insert(fp.dev, (path.into(), child));
+    true
   }
 
   // ------------------------------------------------------------- validation
@@ -901,17 +1015,19 @@ impl<H: LandFs> Landing<'_, '_, H> {
         })
       }
       Err(HostError::NotFound) => Ok(DiskState::Absent),
-      Err(HostError::NotFile) => self.disk_state_not_file(dir, name, path, ours),
+      Err(HostError::NotFile) => {
+        self.disk_state_not_file((dir_path, dir), (name, path), ours, false)
+      }
       Err(e) => Err(e),
     }
   }
 
   fn disk_state_not_file(
     &mut self,
-    dir: HostDir,
-    name: &str,
-    path: &str,
+    (dir_path, dir): (&str, HostDir),
+    (name, path): (&str, &str),
     ours: Option<&BTreeSet<String>>,
+    retain_for_media: bool,
   ) -> Result<DiskState, HostError> {
     match self.host.open_dir(dir, name) {
       Ok(d) => {
@@ -923,10 +1039,20 @@ impl<H: LandFs> Landing<'_, '_, H> {
             .map(|entries| entries.iter().all(|e| ours.contains(&join(path, &e.name)))),
           None => Ok(false),
         };
-        self.host.close_dir(d);
+        let (fp, only_ours) = match (fingerprint, holds_only_ours) {
+          (Ok(fp), Ok(only_ours)) => (fp, only_ours),
+          (Err(err), _) | (_, Err(err)) => {
+            self.host.close_dir(d);
+            return Err(err);
+          }
+        };
+        self.dir_devs.insert(path.into(), fp.dev);
+        if !retain_for_media || !self.retain_cross_device_dir(path, (dir_path, dir), d, fp) {
+          self.host.close_dir(d);
+        }
         Ok(DiskState::Dir {
-          fingerprint: fingerprint?,
-          holds_only_ours: holds_only_ours?,
+          fingerprint: fp,
+          holds_only_ours: only_ours,
         })
       }
       Err(HostError::NotDirectory | HostError::NotFile) => Ok(DiskState::Symlink),
@@ -947,22 +1073,46 @@ impl<H: LandFs> Landing<'_, '_, H> {
     }
   }
 
+  /// Records `dir_path` as touched without allocating when it is already recorded.
+  fn touch_dir(&mut self, dir_path: &str) {
+    if !self.touched.contains(dir_path) {
+      self.touched.insert(dir_path.into());
+    }
+  }
+
+  /// Ensures `self.scratch` holds at least `len` addressable bytes, allocating once up to `len.max(reserve_hint)` on
+  /// first use and reusing that backing buffer across subsequent chunks without reallocating.
+  fn prepare_scratch(&mut self, len: usize, reserve_hint: usize) {
+    if self.scratch.capacity() < len {
+      let target = len.max(reserve_hint);
+      self
+        .scratch
+        .reserve_exact(target.saturating_sub(self.scratch.len()));
+      self.scratch_allocs = self.scratch_allocs.saturating_add(1);
+    } else {
+      self.scratch_reuses = self.scratch_reuses.saturating_add(1);
+    }
+    if self.scratch.len() < len {
+      self.scratch.resize(len, 0);
+    }
+  }
+
   /// Hash at most the captured length, so an outsider growing the file cannot extend the work.
   fn hash_file(&mut self, file: HostFile, length: u64) -> Result<[u8; 32], HostError> {
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; HASH_READ_BYTES];
     let mut off = 0u64;
     while off < length {
       let take = usize::try_from(length.saturating_sub(off))
-        .unwrap_or(buf.len())
-        .min(buf.len());
+        .unwrap_or(HASH_READ_BYTES)
+        .min(HASH_READ_BYTES);
+      self.prepare_scratch(take, HASH_READ_BYTES);
       let n = self
         .host
-        .read_at(file, off, buf.get_mut(..take).unwrap_or_default())?;
+        .read_at(file, off, self.scratch.get_mut(..take).unwrap_or_default())?;
       if n == 0 {
         break;
       }
-      hasher.update(buf.get(..n).unwrap_or_default());
+      hasher.update(self.scratch.get(..n).unwrap_or_default());
       off = off.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
     }
     Ok(*hasher.finalize().as_bytes())
@@ -1041,7 +1191,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
       let hash = self.needs_hash(entry)?;
       // Every entry's directory is synced at the end, written or not, so a resumed landing
       // makes the previous attempt's entries durable too.
-      self.touched.insert(split(&entry.path).0.into());
+      self.touch_dir(split(&entry.path).0);
       // A clear's own fresh directory holds only what the manifest makes beneath it; a directory a content manifest
       // removes may hold only what the manifest removes beneath it.
       let check_ours = match (&entry.action, entry.judged) {
@@ -1174,29 +1324,12 @@ impl<H: LandFs> Landing<'_, '_, H> {
       return false;
     }
     if matches!(progress.barrier, BarrierState::Ran { .. }) {
-      self.end_barrier_unit(manifest, reports, cx, progress);
+      self.end_barrier_unit(progress);
       return false;
     }
-    if progress.placing {
-      if self.crashed.is_some() {
-        self.abandon_batch(manifest, progress);
-      } else if let Some(staged) = progress.staged.pop_front() {
-        self.place_staged(manifest, reports, staged, cx, progress);
-        if progress.staged.is_empty() && progress.metas.is_empty() {
-          progress.placing = false;
-          progress.staged_pages = 0;
-        }
-        return false;
-      } else if let Some(meta) = progress.metas.pop_front() {
-        self.report_meta(manifest, reports, meta, cx, progress);
-        if progress.metas.is_empty() {
-          progress.placing = false;
-          progress.staged_pages = 0;
-        }
-        return false;
-      }
-      progress.placing = false;
-      progress.staged_pages = 0;
+    if !matches!(progress.drain, BatchDrain::Staging) {
+      self.drain_batch_unit(manifest, reports, cx, progress);
+      return false;
     }
     let entry = manifest.entries.get(*next);
     if progress.copy.is_none()
@@ -1390,9 +1523,8 @@ impl<H: LandFs> Landing<'_, '_, H> {
 
   /// Whether the staged batch takes its barrier before `entry` (none: the entries are done) (A-130): the landing
   /// crashed (its batch is then abandoned), the entries are done, the entry opens another class (a class starts only
-  /// when the one before it is placed, §4.15 step 5), or it is a file the batch has no room for. A batch holds at most
-  /// a copy window of pages, each file counted as at least one: its barrier's work is bounded by the window, as every
-  /// other unit's is (AUD-29-25), and so are the temporaries it holds open.
+  /// when the one before it is placed, §4.15 step 5), or the batch has reached its derived file-descriptor or
+  /// dirty-writeback ceiling ([`BatchBudget`]).
   fn batch_closes(
     &self,
     entry: Option<&LandingEntry>,
@@ -1412,7 +1544,9 @@ impl<H: LandFs> Landing<'_, '_, H> {
     let Some(pages) = self.batch_pages_of(entry, report, store) else {
       return false;
     };
-    progress.staged_pages.saturating_add(pages) > batch_pages(store)
+    let staged_files = progress.staged.len().saturating_add(progress.metas.len());
+    staged_files >= progress.budget.max_files
+      || progress.staged_pages.saturating_add(pages) > progress.budget.max_pages
   }
 
   /// The pages `entry` would take in a batch: a staged file's ([`file_pages`]), one for a metadata entry, whose file
@@ -1453,34 +1587,25 @@ impl<H: LandFs> Landing<'_, '_, H> {
     progress: &mut WriteProgress,
   ) {
     if self.crashed.is_some() {
-      self.abandon_batch(manifest, progress);
+      progress.staged_pages = 0;
+      progress.drain = BatchDrain::Abandoning;
+      self.drain_batch_unit(manifest, reports, cx, progress);
       return;
     }
-    let refused = match self.fence(cx, progress.started) {
-      Some(skipped) => Ok(skipped),
-      None => {
-        let began = Instant::now();
-        match self.host.begin_barrier(&batch_files(progress)) {
-          Ok(barrier) => {
-            progress.barrier = BarrierState::Taken { barrier, began };
-            return;
-          }
-          Err(error) => Err(error),
-        }
-      }
+    if let Some(skipped) = self.fence(cx, progress.started) {
+      progress.staged_pages = 0;
+      progress.drain = BatchDrain::Settling(Ok(skipped));
+      self.drain_batch_unit(manifest, reports, cx, progress);
+      return;
+    }
+    progress.barrier = BarrierState::Pending {
+      began: Instant::now(),
     };
-    self.settle_batch(manifest, reports, cx, progress, &refused);
   }
 
   /// The staged batch's barrier ended once its outcome is back (A-132): placed from the next unit on when every file is
-  /// durable, its entries failed when the barrier was refused.
-  fn end_barrier_unit(
-    &mut self,
-    manifest: &Manifest,
-    reports: &mut [EntryReport],
-    cx: &mut WriteContext<'_, H>,
-    progress: &mut WriteProgress,
-  ) {
+  /// durable, its entries settled (one per unit, A-950) when the barrier was refused.
+  fn end_barrier_unit(&mut self, progress: &mut WriteProgress) {
     let BarrierState::Ran { ran, began } =
       std::mem::replace(&mut progress.barrier, BarrierState::Idle)
     else {
@@ -1490,15 +1615,61 @@ impl<H: LandFs> Landing<'_, '_, H> {
       Ok(()) => {
         self.costs.barrier_ns.push(elapsed_ns(began));
         self.barriers = self.barriers.saturating_add(1);
-        progress.placing = true;
+        progress.drain = BatchDrain::Placing;
       }
-      Err(error) => self.settle_batch(manifest, reports, cx, progress, &Err(error)),
+      Err(error) => {
+        progress.staged_pages = 0;
+        progress.drain = BatchDrain::Settling(Err(error));
+      }
     }
   }
 
-  /// A staged batch that will not be placed: each temporary closed and removed, each metadata entry's file closed (A-472),
-  /// each entry given `refused` — skipped (its grant or lease ended) or failed (its barrier refused).
-  fn settle_batch(
+  /// One cooperative unit of draining a closed batch (§4.15 step 7, A-130, A-950): pops and processes at most one
+  /// staged file or metadata entry so shard work stays O(1) regardless of batch size (AUD-29-25).
+  fn drain_batch_unit(
+    &mut self,
+    manifest: &Manifest,
+    reports: &mut [EntryReport],
+    cx: &mut WriteContext<'_, H>,
+    progress: &mut WriteProgress,
+  ) {
+    if matches!(progress.drain, BatchDrain::Placing) && self.crashed.is_some() {
+      progress.drain = BatchDrain::Abandoning;
+      progress.staged_pages = 0;
+    }
+    match &progress.drain {
+      BatchDrain::Staging => {}
+      BatchDrain::Placing => self.place_batch_one(manifest, reports, cx, progress),
+      BatchDrain::Settling(refused) => {
+        let refused = refused.clone();
+        self.settle_batch_one(manifest, reports, cx, progress, &refused);
+      }
+      BatchDrain::Abandoning => self.abandon_batch_one(manifest, progress),
+    }
+    if progress.staged.is_empty() && progress.metas.is_empty() {
+      progress.drain = BatchDrain::Staging;
+      progress.staged_pages = 0;
+    }
+  }
+
+  /// Places one staged file or reports one metadata entry after a succeeded barrier.
+  fn place_batch_one(
+    &mut self,
+    manifest: &Manifest,
+    reports: &mut [EntryReport],
+    cx: &mut WriteContext<'_, H>,
+    progress: &mut WriteProgress,
+  ) {
+    if let Some(staged) = progress.staged.pop_front() {
+      self.place_staged(manifest, reports, staged, cx, progress);
+    } else if let Some(meta) = progress.metas.pop_front() {
+      self.report_meta(manifest, reports, meta, cx, progress);
+    }
+  }
+
+  /// One unit of settling a batch that will not be placed (A-950): releases at most one open descriptor per unit
+  /// (`close_file_step`) and unlinks/records once the handle's final descriptor closes.
+  fn settle_batch_one(
     &mut self,
     manifest: &Manifest,
     reports: &mut [EntryReport],
@@ -1506,69 +1677,89 @@ impl<H: LandFs> Landing<'_, '_, H> {
     progress: &mut WriteProgress,
     refused: &Result<Outcome, HostError>,
   ) {
-    progress.staged_pages = 0;
-    while let Some(staged) = progress.staged.pop_front() {
+    if let Some(staged) = progress.staged.front() {
+      if !self.host.close_file_step(staged.copy.temp) {
+        return;
+      }
+      let Some(staged) = progress.staged.pop_front() else {
+        return;
+      };
       let path = manifest
         .entries
         .get(staged.index)
         .map_or("/", |entry| entry.path.as_ref());
-      self.drop_copy(path, staged.copy);
-      let written = match refused {
-        Ok(skipped) => Written {
-          outcome: skipped.clone(),
-          window_ns: None,
-        },
-        Err(error) => self.written_of(Err((*error).into())),
-      };
-      if let Some(report) = reports.get_mut(staged.index) {
-        self.record_entry(
-          manifest,
-          report,
-          written,
-          cx,
-          progress.started,
-          staged.entry_start_ns,
-        );
+      self.unlink_temp(staged.copy.dir, split(path).0, &staged.copy.created);
+      self.record_settled_entry(
+        manifest,
+        reports,
+        (staged.index, staged.entry_start_ns),
+        cx,
+        progress.started,
+        refused,
+      );
+    } else if let Some(meta) = progress.metas.front() {
+      if !self.host.close_file_step(meta.file) {
+        return;
       }
-    }
-    // A metadata entry's fields are already set: unsynced, it is recorded as its batch is (skipped or failed), which
-    // never advances it, so the volume keeps it and the next landing judges the file again (A-472).
-    while let Some(meta) = progress.metas.pop_front() {
-      self.host.close_file(meta.file);
-      let written = match refused {
-        Ok(skipped) => Written {
-          outcome: skipped.clone(),
-          window_ns: None,
-        },
-        Err(error) => self.written_of(Err((*error).into())),
+      let Some(meta) = progress.metas.pop_front() else {
+        return;
       };
-      if let Some(report) = reports.get_mut(meta.index) {
-        self.record_entry(
-          manifest,
-          report,
-          written,
-          cx,
-          progress.started,
-          meta.entry_start_ns,
-        );
-      }
+      // A metadata entry's fields are already set: unsynced, it is recorded as its batch is (skipped or failed),
+      // which never advances it, so the volume keeps it and the next landing judges the file again (A-472).
+      self.record_settled_entry(
+        manifest,
+        reports,
+        (meta.index, meta.entry_start_ns),
+        cx,
+        progress.started,
+        refused,
+      );
     }
   }
 
-  /// A crashed landing's batch abandoned: each staged temporary closed and removed (a removal the host refuses is
-  /// reported, as any temporary left behind is); its entries stay unwritten, and the resume lands them.
-  fn abandon_batch(&mut self, manifest: &Manifest, progress: &mut WriteProgress) {
-    progress.placing = false;
-    progress.staged_pages = 0;
-    while let Some(staged) = progress.staged.pop_front() {
+  /// Records one settled batch entry's `refused` outcome and audit record.
+  fn record_settled_entry(
+    &mut self,
+    manifest: &Manifest,
+    reports: &mut [EntryReport],
+    (index, entry_start_ns): (usize, u64),
+    cx: &mut WriteContext<'_, H>,
+    started: Instant,
+    refused: &Result<Outcome, HostError>,
+  ) {
+    let written = match refused {
+      Ok(skipped) => Written {
+        outcome: skipped.clone(),
+        window_ns: None,
+      },
+      Err(error) => self.written_of(Err((*error).into())),
+    };
+    if let Some(report) = reports.get_mut(index) {
+      self.record_entry(manifest, report, written, cx, started, entry_start_ns);
+    }
+  }
+
+  /// One unit of abandoning a crashed landing's batch (A-950): releases at most one open descriptor per unit
+  /// (`close_file_step`) and removes the temporary once its final descriptor closes; its entry stays unwritten for
+  /// resume.
+  fn abandon_batch_one(&mut self, manifest: &Manifest, progress: &mut WriteProgress) {
+    if let Some(staged) = progress.staged.front() {
+      if !self.host.close_file_step(staged.copy.temp) {
+        return;
+      }
+      let Some(staged) = progress.staged.pop_front() else {
+        return;
+      };
       let path = manifest
         .entries
         .get(staged.index)
         .map_or("/", |entry| entry.path.as_ref());
-      self.drop_copy(path, staged.copy);
-    }
-    while let Some(meta) = progress.metas.pop_front() {
-      self.host.close_file(meta.file);
+      self.unlink_temp(staged.copy.dir, split(path).0, &staged.copy.created);
+    } else if let Some(meta) = progress.metas.front() {
+      if !self.host.close_file_step(meta.file) {
+        return;
+      }
+      progress.metas.pop_front();
     }
   }
 
@@ -1618,23 +1809,33 @@ impl<H: LandFs> Landing<'_, '_, H> {
     }
   }
 
-  /// The write phase's open temporaries closed when its run is abandoned: the file being copied and every staged one,
-  /// none placed. A named one stays at its hidden name for the resume's sweep, the state a crash leaves; before
-  /// 2026-10-10 an abandoned run left the copy's descriptor open in the host for as long as the host lived.
-  fn release_write(&mut self, progress: &mut WriteProgress) {
+  /// Releases at most one open write-phase file descriptor (an in-progress copy, one staged temporary's barrier
+  /// duplicate or own descriptor, or one staged metadata handle's barrier duplicate or own descriptor) when a run is
+  /// abandoned incrementally (A-950). Returns whether a descriptor was released.
+  fn release_write_one(&mut self, progress: &mut WriteProgress) -> bool {
     // A barrier still with the run goes unrun: its own descriptors close with it.
     progress.barrier = BarrierState::Idle;
-    if let Some(copy) = progress.copy.take() {
-      self.host.close_file(copy.temp);
+    if let Some(copy) = progress.copy.as_ref() {
+      if self.host.close_file_step(copy.temp) {
+        progress.copy = None;
+      }
+      return true;
     }
-    while let Some(staged) = progress.staged.pop_front() {
-      self.host.close_file(staged.copy.temp);
+    if let Some(staged) = progress.staged.front() {
+      if self.host.close_file_step(staged.copy.temp) {
+        progress.staged.pop_front();
+      }
+      return true;
     }
-    while let Some(meta) = progress.metas.pop_front() {
-      self.host.close_file(meta.file);
+    if let Some(meta) = progress.metas.front() {
+      if self.host.close_file_step(meta.file) {
+        progress.metas.pop_front();
+      }
+      return true;
     }
-    progress.placing = false;
+    progress.drain = BatchDrain::Staging;
     progress.staged_pages = 0;
+    false
   }
 
   /// An entry's outcome recorded: its `land.entry` span (from `entry_start_ns` to now, on the clock started at
@@ -1724,7 +1925,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
       Action::Mkdir => {
         let dir = self.open_dir_path(dir_path)?;
         let mode = entry.overlay.map_or(STAGE_MODE, |o| o.mode);
-        self.touched.insert(dir_path.into());
+        self.touch_dir(dir_path);
         match self.host.mkdir(dir, name, mode, entry.windows.bits()) {
           Ok(()) => Outcome::Written,
           Err(HostError::Exists(_)) => self.existing_directory(dir, name)?,
@@ -1733,7 +1934,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
       }
       Action::Symlink { target } => {
         let dir = self.open_dir_path(dir_path)?;
-        self.touched.insert(dir_path.into());
+        self.touch_dir(dir_path);
         // Where a writer that makes a link in two steps stages it (Windows, A-438): this landing's own hidden name,
         // which its sweep removes after a crash between the steps.
         let staged = self.hidden_name();
@@ -1831,7 +2032,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
     let (dir_path, _) = split(&entry.path);
     let located = self.request.source.resolve(vol, store, &entry.path)?;
     let dir = self.open_dir_path(dir_path)?;
-    self.touched.insert(dir_path.into());
+    self.touch_dir(dir_path);
     let created = self.hidden_name();
     let started = Instant::now();
     let temp = match self.host.clone_temp(dir, &created, from, overlay.size) {
@@ -1864,7 +2065,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
       .ok_or(WriteFailure::Volume(VfsError::Invalid))?;
     let located = self.request.source.resolve(vol, store, &entry.path)?;
     let dir = self.open_dir_path(dir_path)?;
-    self.touched.insert(dir_path.into());
+    self.touch_dir(dir_path);
     let created = self.hidden_name();
     let temp = self.host.create_temp(dir, &created)?;
     Ok(FileCopy {
@@ -1880,7 +2081,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
 
   /// One window of the file read from the volume (which may read a large-class file's unwritten windows from
   /// the base) and written into the temporary: whether more remain. A file the volume holds shorter than its
-  /// manifest's size is refused, never padded.
+  /// manifest's size is refused, never padded. Reuses `self.scratch` across chunks so copying N files allocates once.
   fn copy_chunk(
     &mut self,
     copy: &mut FileCopy,
@@ -1893,16 +2094,21 @@ impl<H: LandFs> Landing<'_, '_, H> {
       return Ok(false);
     }
     let len = usize::try_from(remaining).unwrap_or(usize::MAX).min(window);
-    let mut bytes = vec![0u8; len];
-    let reader: &mut dyn HostFs = match self.base.as_deref_mut() {
-      Some(base) => base,
-      None => self.host,
+    self.prepare_scratch(len, window);
+    let read = {
+      let reader: &mut dyn HostFs = match self.base.as_deref_mut() {
+        Some(base) => base,
+        None => self.host,
+      };
+      let Some(buf) = self.scratch.get_mut(..len) else {
+        return Err(WriteFailure::Volume(VfsError::Invalid));
+      };
+      self
+        .request
+        .source
+        .read_at(vol, store, reader, copy.inode, copy.next, buf)?
     };
-    let read = self
-      .request
-      .source
-      .read_at(vol, store, reader, copy.inode, copy.next, &mut bytes)?;
-    let Some(chunk) = bytes.get(..read).filter(|chunk| !chunk.is_empty()) else {
+    let Some(chunk) = self.scratch.get(..read).filter(|chunk| !chunk.is_empty()) else {
       return Err(WriteFailure::Volume(VfsError::Invalid));
     };
     self.host.write_at(copy.temp, copy.next, chunk)?;
@@ -2027,6 +2233,11 @@ impl<H: LandFs> Landing<'_, '_, H> {
   /// (`NotFound`); a named one that stays is reported, never dropped (AUD-29-05).
   fn give_up_temp(&mut self, dir: HostDir, dir_path: &str, hidden: &str, temp: HostFile) {
     self.host.close_file(temp);
+    self.unlink_temp(dir, dir_path, hidden);
+  }
+
+  /// Removes a closed temporary at its hidden name, reporting `Leftover` on refusal.
+  fn unlink_temp(&mut self, dir: HostDir, dir_path: &str, hidden: &str) {
     match self.host.unlink(dir, hidden) {
       Ok(()) | Err(HostError::NotFound) => {}
       Err(error) => self.degraded.push(Degradation::Leftover {
@@ -2305,7 +2516,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
     witnessed: Option<&Witness>,
   ) -> Result<Outcome, WriteFailure> {
     let dir = self.open_dir_path(dir_path)?;
-    self.touched.insert(dir_path.into());
+    self.touch_dir(dir_path);
     let current = match self.host.entry_fingerprint(dir, name) {
       Ok(current) => current,
       Err(HostError::NotFound) => return Ok(Outcome::Skipped(SkipReason::AlreadyThere)),
@@ -2382,7 +2593,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
     change: MetaChange,
   ) -> Result<MetaSet, WriteFailure> {
     let dir = self.open_dir_path(dir_path)?;
-    self.touched.insert(dir_path.into());
+    self.touch_dir(dir_path);
     let opened = if change.directory {
       self.host.open_dir_to_chmod(dir, name)
     } else {
@@ -2405,21 +2616,48 @@ impl<H: LandFs> Landing<'_, '_, H> {
         };
       }
     };
-    let set = self.set_meta_through(file, change);
+    let set = self.set_meta_through((dir_path, dir, name), file, change);
     if !matches!(set, Ok(MetaSet::Staged(_))) {
       self.host.close_file(file);
     }
     set
   }
 
+  /// Ensures a cross-device `ChmodDir` target's device id is recorded and its flush handle retained before `fchmod`
+  /// removes owner read permissions (catching mounts that changed between validation and write; A-950).
+  fn retain_chmod_dir_if_cross_device(
+    &mut self,
+    (dir_path, dir, name): (&str, HostDir, &str),
+    found_dev: u64,
+  ) {
+    let path: Box<str> = join(dir_path, name).into();
+    self.dir_devs.insert(path.clone(), found_dev);
+    if !self.request.media_durability || self.media_dev_dirs.contains_key(&found_dev) {
+      return;
+    }
+    let Ok(parent_dev) = self.dir_device_of(dir_path, dir) else {
+      return;
+    };
+    if found_dev == parent_dev {
+      return;
+    }
+    if let Ok(opened) = self.host.open_dir(dir, name) {
+      self.media_dev_dirs.insert(found_dev, (path, opened));
+    }
+  }
+
   /// [`Landing::set_meta`] through its open file. The time is set first, so a mode set after it never stands between
   /// the handle and its time.
   fn set_meta_through(
     &mut self,
+    location: (&str, HostDir, &str),
     file: HostFile,
     change: MetaChange,
   ) -> Result<MetaSet, WriteFailure> {
     let found = self.host.fstat(file)?;
+    if change.directory {
+      self.retain_chmod_dir_if_cross_device(location, found.dev);
+    }
     let disk = if change.directory {
       FileMeta::of_dir_fingerprint(&found)
     } else {
@@ -2515,7 +2753,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
     witnessed: Option<&Witness>,
   ) -> Result<Outcome, WriteFailure> {
     let dir = self.open_dir_path(dir_path)?;
-    self.touched.insert(dir_path.into());
+    self.touch_dir(dir_path);
     match self.set_aside(dir, dir_path, name, witnessed)? {
       Ok(aside) => {
         self.remove_named_tree(dir, &aside)?;
@@ -2530,7 +2768,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
   /// recursive removal: what the capture never held is not this landing's to remove.
   fn remove_emptied_dir(&mut self, dir_path: &str, name: &str) -> Result<Outcome, WriteFailure> {
     let dir = self.open_dir_path(dir_path)?;
-    self.touched.insert(dir_path.into());
+    self.touch_dir(dir_path);
     // The handles this landing holds beneath it are closed first: a host may refuse to remove a directory held open.
     self.forget_dirs_under(&join(dir_path, name));
     match self.host.rmdir(dir, name) {
@@ -2554,7 +2792,7 @@ impl<H: LandFs> Landing<'_, '_, H> {
     entry: &LandingEntry,
   ) -> Result<Written, WriteFailure> {
     let dir = self.open_dir_path(dir_path)?;
-    self.touched.insert(dir_path.into());
+    self.touch_dir(dir_path);
     let mode = entry.overlay.map_or(STAGE_MODE, |o| o.mode);
     match self.verify_dir(dir, name, entry.witnessed.as_ref())? {
       None => {
@@ -2862,17 +3100,42 @@ impl<H: LandFs> Landing<'_, '_, H> {
 
   // ------------------------------------------------------------- syncing
 
-  /// One sync per touched directory, then the media barrier when asked. Every failure is recorded
-  /// (AUD-29-05): a directory that cannot be opened or synced is `Unsynced` and its entries are held in the
-  /// overlay; a failed media barrier the grant asked for is `MediaUnsynced` and holds every entry. Before
-  /// 2026-09-29 a directory that failed to open was skipped with the landing still reporting its
-  /// directories synced, and a sync failure other than a crash-like errno still let every entry advance.
-  /// Syncs one touched directory (the unit a sliced landing syncs per step).
-  fn sync_one(&mut self, path: Box<str>, progress: &mut SyncProgress) {
+  /// Records `dir` (`path`) for the final media flush when `media_durability` is requested, deduplicating by device id
+  /// when `deduplicate` is true so multiple subdirectories on one device flush once while every distinct mounted device
+  /// receives its own `sync_media` (A-950). A failed `fingerprint_dir` fails safe by scheduling `path` unconditionally.
+  fn record_media_device(
+    &mut self,
+    dir: HostDir,
+    path: Box<str>,
+    progress: &mut SyncProgress,
+    deduplicate: bool,
+  ) {
+    if !deduplicate {
+      if progress.media_targets.is_empty() {
+        progress.media_targets.push(MediaTarget::Path(path));
+      }
+      return;
+    }
+    match self.host.fingerprint_dir(dir) {
+      Ok(fp) => {
+        if progress.media_devices.insert(fp.dev) {
+          progress.media_targets.push(MediaTarget::Path(path));
+        }
+      }
+      Err(_) => progress.media_targets.push(MediaTarget::Path(path)),
+    }
+  }
+
+  /// Syncs one touched directory (the unit a sliced landing syncs per step) and records its device for the final media
+  /// flush when `media_durability` is requested.
+  fn sync_one(&mut self, path: Box<str>, progress: &mut SyncProgress, deduplicate: bool) {
     let started = Instant::now();
-    let synced = self
-      .open_dir_path(&path)
-      .and_then(|dir| self.host.sync_dir(dir));
+    let synced = self.open_dir_path(&path).and_then(|dir| {
+      if self.request.media_durability {
+        self.record_media_device(dir, path.clone(), progress, deduplicate);
+      }
+      self.host.sync_dir(dir)
+    });
     let ns = elapsed_ns(started);
     progress.total_ns = progress.total_ns.saturating_add(ns);
     self.costs.dir_sync_ns.push(ns);
@@ -2889,10 +3152,74 @@ impl<H: LandFs> Landing<'_, '_, H> {
     }
   }
 
-  /// Ends the sync phase: the media barrier the grant asked for, and the durability reached.
+  /// Records the device of one extra media-flush candidate ([`media_extra_dirs`]). Uses the device id captured before
+  /// `Phase::Write` removed directory permissions (`dir_devs` / `placed`, falling back to `device_by_name`) so a
+  /// same-device directory beneath an unsearchable (`000`/`400`/`600`) parent skips `fstatat`/`open_dir`, and a
+  /// cross-device `ChmodDir` mountpoint flushes through its pre-`fchmod` retained handle (`media_dev_dirs`; A-950).
+  fn record_media_extra(&mut self, path: Box<str>, progress: &mut SyncProgress) {
+    let device = self
+      .dir_devs
+      .get(&path)
+      .copied()
+      .or_else(|| self.placed.get(&path).map(|fp| fp.dev))
+      .or_else(|| self.device_by_name(&path).ok());
+    if let Some(device) = device {
+      if progress.media_devices.contains(&device) {
+        return;
+      }
+      if self.media_dev_dirs.contains_key(&device) {
+        progress.media_devices.insert(device);
+        progress.media_targets.push(MediaTarget::Retained(device));
+        return;
+      }
+    }
+    match self.open_dir_path(&path) {
+      Ok(dir) => self.record_media_device(dir, path, progress, true),
+      Err(error) => {
+        self.note_crash(error);
+        self.degraded.push(Degradation::MediaUnsynced { error });
+        self.media_failed = true;
+      }
+    }
+  }
+
+  /// The device of the directory at `path`, read through its parent's entry, never by opening the directory itself.
+  fn device_by_name(&mut self, path: &str) -> Result<u64, HostError> {
+    if path == "/" || path.is_empty() {
+      return self.host.fingerprint_dir(self.root).map(|found| found.dev);
+    }
+    let (parent, name) = split(path);
+    let parent = self.open_dir_path(parent)?;
+    self
+      .host
+      .entry_fingerprint(parent, name)
+      .map(|found| found.dev)
+  }
+
+  /// Flushes the media of one touched device's representative directory (`sync_media`, one per cooperative unit). A
+  /// failure on any device is `MediaUnsynced` and holds every entry in the overlay.
+  fn sync_media_one(&mut self, target: &MediaTarget) {
+    let flushed = match target {
+      MediaTarget::Path(path) => self
+        .open_dir_path(path)
+        .and_then(|dir| self.host.sync_media(dir)),
+      MediaTarget::Retained(dev) => match self.media_dev_dirs.get(dev) {
+        Some((_, dir)) => self.host.sync_media(*dir),
+        None => Err(HostError::StaleHandle),
+      },
+    };
+    if let Err(error) = flushed {
+      self.note_crash(error);
+      self.degraded.push(Degradation::MediaUnsynced { error });
+      self.media_failed = true;
+    }
+  }
+
+  /// Ends the sync phase: records the durability reached after all touched directories and requested device media
+  /// barriers have run.
   fn finish_sync(&mut self, progress: &SyncProgress) -> Durability {
     let (dirs, total_ns) = (progress.dirs, progress.total_ns);
-    let media = self.request.media_durability && self.media_barrier();
+    let media = self.request.media_durability && !self.media_failed;
     if !self.request.media_durability {
       self.degraded.push(Degradation::BarriersOnly);
     }
@@ -2903,20 +3230,6 @@ impl<H: LandFs> Landing<'_, '_, H> {
       media_requested: self.request.media_durability,
       dirs,
       dir_sync_ns: total_ns,
-    }
-  }
-
-  /// The media barrier the grant asked for: whether it held. A failure is `MediaUnsynced`, and holds every
-  /// entry in the overlay.
-  fn media_barrier(&mut self) -> bool {
-    match self.host.sync_media(self.root) {
-      Ok(()) => true,
-      Err(error) => {
-        self.note_crash(error);
-        self.degraded.push(Degradation::MediaUnsynced { error });
-        self.media_failed = true;
-        false
-      }
     }
   }
 
@@ -3134,13 +3447,33 @@ impl<H: LandFs> Landing<'_, '_, H> {
     Ok(())
   }
 
-  /// Closes every directory opened beneath the root (never the root: the caller's).
+  /// Closes every directory opened beneath the root (never the root: the caller's), including any retained
+  /// cross-device `ChmodDir` flush handles.
   fn close_dirs(&mut self) {
-    let opened: Vec<HostDir> = self.dirs.values().copied().collect();
+    let opened: Vec<HostDir> = self
+      .dirs
+      .values()
+      .copied()
+      .chain(self.media_dev_dirs.values().map(|(_, dir)| *dir))
+      .collect();
     self.dirs.clear();
+    self.media_dev_dirs.clear();
     for d in opened {
       self.host.close_dir(d);
     }
+  }
+
+  /// Closes at most one non-root opened directory handle (incremental teardown for [`LandingRun::abandon_step`]).
+  fn close_one_dir(&mut self) -> bool {
+    if let Some((_, dir)) = self.dirs.pop_first() {
+      self.host.close_dir(dir);
+      return true;
+    }
+    if let Some((_, (_, dir))) = self.media_dev_dirs.pop_first() {
+      self.host.close_dir(dir);
+      return true;
+    }
+    false
   }
 }
 
@@ -3198,7 +3531,61 @@ fn directories_to_sync(
   manifest: &Manifest,
   reports: &[EntryReport],
 ) -> Vec<Box<str>> {
-  let gone: Vec<&str> = manifest
+  let gone = removed_dirs(manifest, reports);
+  touched
+    .iter()
+    .filter(|dir| !within_any(dir, &gone))
+    .cloned()
+    .collect()
+}
+
+/// The directories beyond `touched` whose devices a requested media flush must reach (A-950): where every entry that
+/// leaves the overlay lives ([`advances`]: written, identical, or already there), its rename's origin, and a
+/// `ChmodDir`'s directory itself (a mountpoint's own device). An entry this attempt found identical or already there
+/// may be an earlier attempt's write whose flush failed or never ran, so the flush is owed whichever attempt wrote it.
+/// Directories this landing removed are left out, as [`directories_to_sync`] leaves them. Empty when no media flush
+/// was asked for.
+fn media_extra_dirs(
+  touched: &[Box<str>],
+  manifest: &Manifest,
+  reports: &[EntryReport],
+  media_durability: bool,
+) -> Vec<Box<str>> {
+  if !media_durability {
+    return Vec::new();
+  }
+  let synced: BTreeSet<&str> = touched.iter().map(AsRef::as_ref).collect();
+  let gone = removed_dirs(manifest, reports);
+  let mut extras: BTreeSet<&str> = BTreeSet::new();
+  for (entry, report) in manifest.entries.iter().zip(reports) {
+    if !advances(report.outcome.as_ref()) {
+      continue;
+    }
+    for dir in media_dirs_of(entry) {
+      if !synced.contains(dir) && !within_any(dir, &gone) {
+        extras.insert(dir);
+      }
+    }
+  }
+  extras.into_iter().map(Into::into).collect()
+}
+
+/// The directories whose devices hold what `entry` changed: its parent, its rename's origin, and a `ChmodDir`'s
+/// directory itself.
+fn media_dirs_of(entry: &LandingEntry) -> impl Iterator<Item = &str> {
+  let origin = match &entry.action {
+    Action::Rename { from } => Some(split(from).0),
+    _ => None,
+  };
+  let itself = matches!(entry.action, Action::ChmodDir { .. }).then_some(entry.path.as_ref());
+  std::iter::once(split(&entry.path).0)
+    .chain(origin)
+    .chain(itself)
+}
+
+/// The directories this landing's removals took away or found gone.
+fn removed_dirs<'m>(manifest: &'m Manifest, reports: &[EntryReport]) -> Vec<&'m str> {
+  manifest
     .entries
     .iter()
     .zip(reports)
@@ -3210,19 +3597,17 @@ fn directories_to_sync(
         )
     })
     .map(|(entry, _)| entry.path.as_ref())
-    .collect();
-  touched
-    .iter()
-    .filter(|dir| {
-      !gone.iter().any(|removed| {
-        dir.as_ref() == *removed
-          || dir
-            .strip_prefix(*removed)
-            .is_some_and(|rest| rest.starts_with('/'))
-      })
-    })
-    .cloned()
     .collect()
+}
+
+/// Whether `dir` is one of `removed` or lies beneath one.
+fn within_any(dir: &str, removed: &[&str]) -> bool {
+  removed.iter().any(|gone| {
+    dir == *gone
+      || dir
+        .strip_prefix(*gone)
+        .is_some_and(|rest| rest.starts_with('/'))
+  })
 }
 
 /// The reason an entry with verdict `Skip` was skipped.
@@ -3317,15 +3702,159 @@ fn file_pages(size: u64, store: &Store) -> u64 {
   size.div_ceil(page).max(1)
 }
 
-/// The pages one batch holds at most (A-130): the copy window's (`chunk_bytes`, the bound on every unit's work,
-/// AUD-29-25), so at most that many files.
-fn batch_pages(store: &Store) -> u64 {
-  let pages = store
-    .content
-    .chunk_bytes()
-    .checked_div(store.content.page().max(1))
-    .unwrap_or(0);
-  u64::try_from(pages).unwrap_or(u64::MAX).max(1)
+/// Derived: Linux's default `vm.dirty_ratio` is 20% of physical RAM
+/// (`Documentation/admin-guide/sysctl/vm.rst`): the synchronous dirty page-cache ceiling (`100% / 20% = 5`).
+const DIRTY_RATIO_DIVISOR: u64 = 5;
+/// Derived: one percent of a shard's dirty-ratio share per batch (the same 1% amortization bound
+/// `slates_machine::profile::TIMER_OVERHEAD_FACTOR` applies to arena regions), keeping all shards' concurrent dirty
+/// batches combined at <= 0.2% of physical RAM (50× below `vm.dirty_background_ratio`) while amortizing one
+/// `F_BARRIERFSYNC` across hundreds of files on laptops, CI runners, and servers.
+const WRITEBACK_BATCH_DIVISOR: u64 = 100;
+/// Format: descriptors one staged file holds concurrently across its barrier: its open temporary or metadata handle
+/// in `LandFs` plus the duplicate handed to `Barrier` (`OsLand::begin_barrier`).
+const DESCRIPTORS_PER_STAGED: u64 = 2;
+/// Derived: half the process descriptor ceiling stays free for rings, sockets, base directories and direct maps (the
+/// same half rule as `slates_server::config::DIRECT_MAP_LIMIT_SHARE_PERMILLE`), with the other half split across
+/// concurrent shards.
+const DESCRIPTOR_HALF_DIVISOR: u64 = 2;
+
+/// The derived bounds of one staged landing batch (§4.15 step 8, A-130, R3): both the most open files/metadata
+/// entries a batch may hold simultaneously and the most content pages its staged writes may accumulate before taking
+/// its durability barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchBudget {
+  /// Maximum staged files and metadata entries held open concurrently in one batch, bounded by live descriptor
+  /// headroom (`slates_machine::descriptors::ceiling`) and the writeback window.
+  pub max_files: usize,
+  /// Maximum content pages (`store.content.page()`) accumulated in one batch before taking its durability barrier
+  /// (at least one page per staged file).
+  pub max_pages: u64,
+}
+
+/// Process-invariant physical memory total, cached once so per-landing budget derivation makes no repeated sysctl.
+fn host_memory_total() -> u64 {
+  static TOTAL: OnceLock<u64> = OnceLock::new();
+  *TOTAL.get_or_init(slates_machine::facts::Facts::memory_total)
+}
+
+/// Boot-installed process-wide CPU capacity (`MachineProfile::facts.cpus_at_once()`), installed once by the daemon
+/// before any shard thread pins itself (0 = not explicitly installed; query process-wide capacity dynamically).
+static INSTALLED_PARALLELISM: AtomicUsize = AtomicUsize::new(0);
+
+/// Installs the process-wide CPU capacity measured at daemon boot from `MachineProfile` before shard threads are
+/// pinned (A-950), so batch sizing and barrier stream caps never observe a single-CPU pinned shard affinity mask.
+pub fn install_host_parallelism(cores: usize) {
+  INSTALLED_PARALLELISM.store(cores.max(1), Ordering::Release);
+}
+
+/// Process-wide logical CPU capacity used to split descriptor/writeback budgets across concurrent shards and cap
+/// parallel barrier streams. Uses the boot-installed `MachineProfile` capacity when present; otherwise queries
+/// process-wide capacity dynamically without caching a pinned thread's affinity mask.
+pub(crate) fn host_parallelism() -> usize {
+  let installed = INSTALLED_PARALLELISM.load(Ordering::Acquire);
+  if installed > 0 {
+    return installed;
+  }
+  detect_process_parallelism()
+}
+
+/// Queries process-wide CPU parallelism without letting a core-pinned Linux worker thread poison the result to `1`.
+#[cfg(target_os = "linux")]
+fn detect_process_parallelism() -> usize {
+  let thread_cpus = std::thread::available_parallelism()
+    .map_or(1, std::num::NonZeroUsize::get)
+    .max(1);
+  let leader_cpus = rustix::thread::sched_getaffinity(Some(rustix::process::getpid()))
+    .ok()
+    .map(|set| {
+      (0..rustix::thread::CpuSet::MAX_CPU)
+        .filter(|&cpu| set.is_set(cpu))
+        .count()
+    })
+    .filter(|&count| count > 0);
+  let Some(leader) = leader_cpus.filter(|&leader| leader > thread_cpus) else {
+    return thread_cpus;
+  };
+  let quota_cap = slates_machine::facts::Facts::query()
+    .cpu_budget
+    .map_or(usize::MAX, |budget| {
+      usize::try_from(budget.whole_cpus())
+        .unwrap_or(usize::MAX)
+        .max(1)
+    });
+  leader.min(quota_cap).max(1)
+}
+
+/// Queries process-wide CPU parallelism on platforms where thread pinning does not narrow `available_parallelism`.
+#[cfg(not(target_os = "linux"))]
+fn detect_process_parallelism() -> usize {
+  std::thread::available_parallelism()
+    .map_or(1, std::num::NonZeroUsize::get)
+    .max(1)
+}
+
+/// Parallel barrier sync streams for `files` descriptors under `cores` available CPUs: `⌈√n⌉` clamped to
+/// `[1, min(n, cores)]`, shared across Unix and Windows (A-130, A-950).
+pub(crate) fn barrier_streams_for(files: usize, cores: usize) -> usize {
+  let root = files.isqrt();
+  let square = root.checked_mul(root) == Some(files);
+  root
+    .saturating_add(usize::from(!square))
+    .clamp(1, files.max(1).min(cores.max(1)))
+}
+
+/// Parallel barrier sync streams for `files` descriptors on this host (A-130, A-950).
+pub(crate) fn barrier_streams(files: usize) -> usize {
+  barrier_streams_for(files, host_parallelism())
+}
+
+/// Pure derivation of one batch's file and page bounds from live descriptor headroom, physical memory, parallelism,
+/// and the store's page and chunk geometry (R3, ban #8).
+pub fn derive_batch_budget(
+  descriptor_ceiling: Option<u64>,
+  memory_total: u64,
+  cores: u64,
+  page: usize,
+  chunk_bytes: usize,
+) -> BatchBudget {
+  let page_u64 = u64::try_from(page).unwrap_or(u64::MAX).max(1);
+  let chunk_u64 = u64::try_from(chunk_bytes).unwrap_or(u64::MAX).max(page_u64);
+  let chunk_pages = chunk_u64.checked_div(page_u64).unwrap_or(1).max(1);
+  let cores = cores.max(1);
+  let dirty_divisor = DIRTY_RATIO_DIVISOR
+    .saturating_mul(WRITEBACK_BATCH_DIVISOR)
+    .saturating_mul(cores);
+  let writeback_bytes = memory_total.checked_div(dirty_divisor).unwrap_or(0);
+  let max_pages = writeback_bytes
+    .checked_div(page_u64)
+    .unwrap_or(0)
+    .max(chunk_pages);
+  let fd_divisor = DESCRIPTORS_PER_STAGED.saturating_mul(cores);
+  let fd_files = descriptor_ceiling.map_or(max_pages, |limit| {
+    limit
+      .checked_div(DESCRIPTOR_HALF_DIVISOR)
+      .and_then(|half| half.checked_div(fd_divisor))
+      .unwrap_or(1)
+      .max(1)
+  });
+  let max_files = usize::try_from(fd_files.min(max_pages))
+    .unwrap_or(usize::MAX)
+    .max(1);
+  BatchBudget {
+    max_files,
+    max_pages,
+  }
+}
+
+/// The derived batch ceiling for `store` under this process's live descriptor ceiling and host memory (A-130, R3).
+pub fn batch_budget(store: &Store) -> BatchBudget {
+  derive_batch_budget(
+    slates_machine::descriptors::ceiling(),
+    host_memory_total(),
+    u64::try_from(host_parallelism()).unwrap_or(u64::MAX),
+    store.content.page(),
+    store.content.chunk_bytes(),
+  )
 }
 
 /// The code of a refusal the host named a code for, of any kind (A-539): a name that exists, no room, a verb the
@@ -3348,8 +3877,8 @@ fn named_code(error: HostError) -> Option<OsCode> {
 }
 
 /// The staged temporary a file with `overlay`'s bytes may be cloned from (A-445): the first of the batch's staged files
-/// with the same BLAKE3 and length, each complete and written out. The batch is the index: bounded by its pages
-/// ([`batch_pages`]), and its temporaries are held open until it is placed, so the one found is still this landing's.
+/// with the same BLAKE3 and length, each complete and written out. The batch is the index: bounded by its derived budget
+/// ([`BatchBudget`]), and its temporaries are held open until it is placed, so the one found is still this landing's.
 fn clone_source(staged: &VecDeque<Staged>, overlay: &OverlayIdentity) -> Option<HostFile> {
   staged
     .iter()
@@ -3832,6 +4361,8 @@ fn binding_of<H: LandFs>(
 struct Saved {
   root: HostDir,
   dirs: BTreeMap<Box<str>, HostDir>,
+  dir_devs: BTreeMap<Box<str>, u64>,
+  media_dev_dirs: BTreeMap<u64, (Box<str>, HostDir)>,
   touched: BTreeSet<Box<str>>,
   exchange: bool,
   unnamed_temporaries: bool,
@@ -3843,6 +4374,9 @@ struct Saved {
   degraded: Vec<Degradation>,
   costs: CostSamples,
   barriers: usize,
+  scratch: Vec<u8>,
+  scratch_allocs: usize,
+  scratch_reuses: usize,
   crashed: Option<OsCode>,
   unsynced: BTreeSet<Box<str>>,
   media_failed: bool,
@@ -3858,6 +4392,8 @@ impl Saved {
     Self {
       root: target.dir,
       dirs: BTreeMap::new(),
+      dir_devs: BTreeMap::new(),
+      media_dev_dirs: BTreeMap::new(),
       touched: BTreeSet::new(),
       exchange: caps.exchange,
       unnamed_temporaries: caps.unnamed_temporaries,
@@ -3869,6 +4405,9 @@ impl Saved {
       degraded: Vec::new(),
       costs: CostSamples::default(),
       barriers: 0,
+      scratch: Vec::new(),
+      scratch_allocs: 0,
+      scratch_reuses: 0,
       crashed: None,
       unsynced: BTreeSet::new(),
       media_failed: false,
@@ -3889,6 +4428,8 @@ impl<'a, 'b, H: LandFs> Landing<'a, 'b, H> {
       request,
       root: saved.root,
       dirs: saved.dirs,
+      dir_devs: saved.dir_devs,
+      media_dev_dirs: saved.media_dev_dirs,
       touched: saved.touched,
       exchange: saved.exchange,
       unnamed_temporaries: saved.unnamed_temporaries,
@@ -3900,6 +4441,9 @@ impl<'a, 'b, H: LandFs> Landing<'a, 'b, H> {
       degraded: saved.degraded,
       costs: saved.costs,
       barriers: saved.barriers,
+      scratch: saved.scratch,
+      scratch_allocs: saved.scratch_allocs,
+      scratch_reuses: saved.scratch_reuses,
       crashed: saved.crashed,
       unsynced: saved.unsynced,
       media_failed: saved.media_failed,
@@ -3915,6 +4459,8 @@ impl<'a, 'b, H: LandFs> Landing<'a, 'b, H> {
     Saved {
       root: self.root,
       dirs: self.dirs,
+      dir_devs: self.dir_devs,
+      media_dev_dirs: self.media_dev_dirs,
       touched: self.touched,
       exchange: self.exchange,
       unnamed_temporaries: self.unnamed_temporaries,
@@ -3926,6 +4472,9 @@ impl<'a, 'b, H: LandFs> Landing<'a, 'b, H> {
       degraded: self.degraded,
       costs: self.costs,
       barriers: self.barriers,
+      scratch: self.scratch,
+      scratch_allocs: self.scratch_allocs,
+      scratch_reuses: self.scratch_reuses,
       crashed: self.crashed,
       unsynced: self.unsynced,
       media_failed: self.media_failed,
@@ -3987,20 +4536,21 @@ impl<'a, 'b, H: LandFs> Landing<'a, 'b, H> {
     ours: &Ours,
   ) -> Result<ValidateStep, HostError> {
     let hash = self.needs_hash(entry)?;
-    self.touched.insert(split(&entry.path).0.into());
+    self.touch_dir(split(&entry.path).0);
     let check_ours = match (&entry.action, entry.judged) {
       (Action::Clear, _) => Some(&ours.created),
       (Action::Rmdir, Judged::Content) => Some(&ours.removed),
       _ => None,
     };
     if let Action::Rename { from } = &entry.action {
-      self.touched.insert(split(from).0.into());
+      self.touch_dir(split(from).0);
       let disk = self.rename_state(from, &entry.path)?;
       return self
         .finish_validate_entry(entry, disk)
         .map(ValidateStep::Done);
     }
-    match self.disk_state_step(&entry.path, hash, check_ours)? {
+    let retain_for_media = matches!(entry.action, Action::ChmodDir { .. });
+    match self.disk_state_step(&entry.path, hash, check_ours, retain_for_media)? {
       DiskStep::Ready(disk) => self
         .finish_validate_entry(entry, disk)
         .map(ValidateStep::Done),
@@ -4066,17 +4616,19 @@ impl<'a, 'b, H: LandFs> Landing<'a, 'b, H> {
     if fh.off >= fh.length {
       return Ok(true);
     }
-    let mut buf = vec![0u8; HASH_READ_BYTES];
     let take = usize::try_from(fh.length.saturating_sub(fh.off))
-      .unwrap_or(buf.len())
-      .min(buf.len());
-    let n = self
-      .host
-      .read_at(fh.file, fh.off, buf.get_mut(..take).unwrap_or_default())?;
+      .unwrap_or(HASH_READ_BYTES)
+      .min(HASH_READ_BYTES);
+    self.prepare_scratch(take, HASH_READ_BYTES);
+    let n = self.host.read_at(
+      fh.file,
+      fh.off,
+      self.scratch.get_mut(..take).unwrap_or_default(),
+    )?;
     if n == 0 {
       return Ok(true);
     }
-    fh.hasher.update(buf.get(..n).unwrap_or_default());
+    fh.hasher.update(self.scratch.get(..n).unwrap_or_default());
     fh.off = fh.off.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
     Ok(fh.off >= fh.length)
   }
@@ -4088,6 +4640,7 @@ impl<'a, 'b, H: LandFs> Landing<'a, 'b, H> {
     path: &str,
     hash: bool,
     ours: Option<&BTreeSet<String>>,
+    retain_for_media: bool,
   ) -> Result<DiskStep, HostError> {
     let (dir_path, name) = split(path);
     let dir = match self.open_dir_path(dir_path) {
@@ -4137,7 +4690,7 @@ impl<'a, 'b, H: LandFs> Landing<'a, 'b, H> {
       }
       Err(HostError::NotFound) => Ok(DiskStep::Ready(DiskState::Absent)),
       Err(HostError::NotFile) => self
-        .disk_state_not_file(dir, name, path, ours)
+        .disk_state_not_file((dir_path, dir), (name, path), ours, retain_for_media)
         .map(DiskStep::Ready),
       Err(e) => Err(e),
     }
@@ -4169,10 +4722,14 @@ enum Phase {
     next: usize,
     progress: Box<WriteProgress>,
   },
-  /// Syncing the touched directories, one per unit.
+  /// Syncing the touched directories and, when `media_durability` is requested, each distinct touched device's media
+  /// barrier — one directory or device flush per cooperative unit.
   Sync {
     touched: Vec<Box<str>>,
     next: usize,
+    media_extras: Vec<Box<str>>,
+    media_extra_next: usize,
+    media_next: usize,
     progress: SyncProgress,
   },
   /// Advancing the overlay and reporting.
@@ -4231,6 +4788,8 @@ pub struct LandingRun<'h, H: LandFs> {
   /// The instant the run's request clock (`request.now_ns`) stands for: taken as [`begin_landing`] starts, which its
   /// caller calls as it reads the clock. The fences count the run's time from here.
   began: Instant,
+  /// Optional caller-supplied derived batch budget; when `None`, derived from the live host ceiling via [`batch_budget`].
+  budget: Option<BatchBudget>,
 }
 
 impl<'h, H: LandFs> LandingRun<'h, H> {
@@ -4265,7 +4824,19 @@ impl<'h, H: LandFs> LandingRun<'h, H> {
       last_unit_ns: 0,
       last_step_ns: 0,
       began,
+      budget: None,
     })
+  }
+
+  /// Overrides this run's batch ceiling with a caller-derived [`BatchBudget`] (for deterministic `SimHost` fixtures
+  /// and callers deriving budgets from an explicit `MachineProfile`).
+  #[must_use]
+  pub fn with_batch_budget(mut self, budget: BatchBudget) -> Self {
+    self.budget = Some(BatchBudget {
+      max_files: budget.max_files.max(1),
+      max_pages: budget.max_pages.max(1),
+    });
+    self
   }
 
   /// Runs units until the landing ends early, reaches its finish, waits on a barrier (A-132), or `budget_ns` of this
@@ -4347,19 +4918,30 @@ impl<'h, H: LandFs> LandingRun<'h, H> {
     matches!(&self.phase, Phase::Write { progress, .. } if progress.barrier.awaited())
   }
 
-  /// The batch barrier the run has taken (A-132), for its driver to run where waiting costs nothing — a thread of its
-  /// own, never the shard that owns the landing — and to hand the outcome back with [`LandingRun::barrier_ran`].
-  /// `None` when the run has no barrier to give (none taken, or this one already given out).
+  /// The closed batch's barrier, taken from the host now ([`LandFs::begin_barrier`], A-132), for its driver to run where
+  /// waiting costs nothing — a thread of its own, never the shard that owns the landing — and to hand the outcome back
+  /// with [`LandingRun::barrier_ran`]. `None` when the run has no barrier to give (no batch closed, this one already
+  /// given out, or the run's host away: the driver gives it back first), and when the host refused the barrier: the run
+  /// then settles the batch as refused, one entry per unit, and is stepped as before.
   pub fn take_barrier(&mut self) -> Option<Box<dyn Barrier>> {
     let Phase::Write { progress, .. } = &mut self.phase else {
       return None;
     };
-    let BarrierState::Taken { began, .. } = progress.barrier else {
+    let BarrierState::Pending { began } = progress.barrier else {
       return None;
     };
-    match std::mem::replace(&mut progress.barrier, BarrierState::Running { began }) {
-      BarrierState::Taken { barrier, .. } => Some(barrier),
-      _ => None,
+    let host = self.host.get()?;
+    match host.begin_barrier(&batch_files(progress)) {
+      Ok(barrier) => {
+        progress.barrier = BarrierState::Running { began };
+        Some(barrier)
+      }
+      Err(error) => {
+        progress.barrier = BarrierState::Idle;
+        progress.staged_pages = 0;
+        progress.drain = BatchDrain::Settling(Err(error));
+        None
+      }
     }
   }
 
@@ -4435,10 +5017,14 @@ impl<'h, H: LandFs> LandingRun<'h, H> {
       if let Some(ended) = self.step(vol, store, audit, observer, u64::MAX) {
         return ended;
       }
-      // The one-call driver has nothing else to do while a barrier waits: it runs it in place.
-      match self.take_barrier() {
-        Some(barrier) => self.barrier_ran(barrier.run()),
-        None => return self.finish(vol, store, audit, observer),
+      // The one-call driver has nothing else to do while a barrier waits: it runs it in place. A barrier the host
+      // refused leaves the batch settling, which the next step drives.
+      if let Some(barrier) = self.take_barrier() {
+        self.barrier_ran(barrier.run());
+      } else if self.awaiting_barrier() {
+        return Err(LandingRefusal::HostAway);
+      } else if self.ready_to_finish() || self.advancing() {
+        return self.finish(vol, store, audit, observer);
       }
     }
   }
@@ -4494,27 +5080,72 @@ impl<'h, H: LandFs> LandingRun<'h, H> {
     self.host = HostSlot::Owned(host);
   }
 
+  /// Releases at most one open file or directory descriptor owned by this run: `Some(true)` once nothing remains and
+  /// the run has transitioned to `Phase::Ended`, `Some(false)` after one release, `None` while its host is away (the
+  /// handles are the host's to close, so nothing is released and the run is not ended).
+  fn abandon_unit(&mut self) -> Option<bool> {
+    let host = self.host.get()?;
+    let Some(saved) = self.saved.take() else {
+      self.phase = Phase::Ended;
+      return Some(true);
+    };
+    let mut landing = Landing::resume(host, &self.request, saved);
+    let closed_file = match &mut self.phase {
+      Phase::Validate { hashing, .. } => match hashing.take() {
+        Some(fh) => {
+          landing.host.close_file(fh.file);
+          true
+        }
+        None => false,
+      },
+      Phase::Write { progress, .. } => landing.release_write_one(progress),
+      _ => false,
+    };
+    let more = closed_file || landing.close_one_dir();
+    self.saved = Some(landing.suspend());
+    if !more {
+      self.phase = Phase::Ended;
+    }
+    Some(!more)
+  }
+
+  /// Incrementally abandons a run within `budget_ns` (A-950), closing at most one open temporary, metadata handle, or
+  /// directory per cooperative unit so abandoning a large mid-staging batch never stalls a shard. Returns `true` once
+  /// teardown is complete and [`LandingRun::ended`] holds; `false` while more remains, and while the run's host is away
+  /// ([`LandingRun::take_host`]): its driver gives the host back ([`LandingRun::put_host`]) for the next step, since the
+  /// run's handles can only be released through it.
+  pub fn abandon_step(&mut self, budget_ns: u64) -> bool {
+    if self.ended() {
+      return true;
+    }
+    let began = Instant::now();
+    loop {
+      match self.abandon_unit() {
+        Some(true) => return true,
+        None => return false,
+        Some(false) => {}
+      }
+      if nanos_between(began, Instant::now()) >= budget_ns {
+        return false;
+      }
+    }
+  }
+
   /// Ends a run that will not be stepped again (its client went, the shard is stopping): the directories it
   /// opened are closed and nothing is advanced, so its entries stay in the overlay and a later landing
-  /// resumes them, sweeping whatever this attempt left — the same state a crash leaves.
+  /// resumes them, sweeping whatever this attempt left — the same state a crash leaves. A run whose host is away ends
+  /// without closing anything: whoever holds the host holds its handles.
   pub fn abandon(&mut self) {
-    if let (Some(host), Some(saved)) = (self.host.get(), self.saved.take()) {
-      let mut landing = Landing::resume(host, &self.request, saved);
-      match &mut self.phase {
-        Phase::Validate { hashing, .. } => {
-          if let Some(fh) = hashing.take() {
-            landing.host.close_file(fh.file);
-          }
+    loop {
+      match self.abandon_unit() {
+        Some(true) => return,
+        Some(false) => {}
+        None => {
+          self.phase = Phase::Ended;
+          return;
         }
-        Phase::Write { progress, .. } => {
-          landing.release_write(progress);
-        }
-        _ => {}
       }
-      landing.close_dirs();
-      self.saved = Some(landing.suspend());
     }
-    self.phase = Phase::Ended;
   }
 
   /// One unit of the current phase; `Some` when the landing has ended with that outcome.
@@ -4540,6 +5171,7 @@ impl<'h, H: LandFs> LandingRun<'h, H> {
       last_unit_ns: _,
       last_step_ns: _,
       began,
+      budget,
     } = self;
     let Some(host) = host.get() else {
       return Some(Err(LandingRefusal::HostAway));
@@ -4589,9 +5221,10 @@ impl<'h, H: LandFs> LandingRun<'h, H> {
             landing.close_dirs();
             ended = Some(Err(LandingRefusal::Conflict(std::mem::take(reports))));
           } else {
+            let resolved = budget.unwrap_or_else(|| batch_budget(store));
             next_phase = Some(Phase::Write {
               next: 0,
-              progress: Box::new(WriteProgress::start(*began)),
+              progress: Box::new(WriteProgress::start(*began, resolved)),
             });
           }
         }
@@ -4612,9 +5245,15 @@ impl<'h, H: LandFs> LandingRun<'h, H> {
           progress,
         );
         if done {
+          let touched = directories_to_sync(&landing.touched, manifest, reports);
+          let media_extras =
+            media_extra_dirs(&touched, manifest, reports, request.media_durability);
           next_phase = Some(Phase::Sync {
-            touched: directories_to_sync(&landing.touched, manifest, reports),
+            touched,
             next: 0,
+            media_extras,
+            media_extra_next: 0,
+            media_next: 0,
             progress: SyncProgress::default(),
           });
         }
@@ -4622,18 +5261,18 @@ impl<'h, H: LandFs> LandingRun<'h, H> {
       Phase::Sync {
         touched,
         next,
+        media_extras,
+        media_extra_next,
+        media_next,
         progress,
-      } => match touched.get(*next) {
-        Some(path) => {
-          landing.sync_one(path.clone(), progress);
-          *next = next.saturating_add(1);
-        }
-        None => {
-          next_phase = Some(Phase::Finish {
-            durability: landing.finish_sync(progress),
-          });
-        }
-      },
+      } => {
+        next_phase = sync_unit(
+          &mut landing,
+          (touched.as_slice(), next),
+          (media_extras.as_slice(), media_extra_next),
+          (media_next, progress),
+        );
+      }
       Phase::Finish { durability } => {
         match begin_advance(&mut landing, vol, target, request, *durability) {
           Ok(advance) => next_phase = Some(Phase::Advance(Box::new(advance))),
@@ -4682,6 +5321,43 @@ impl<'h, H: LandFs> LandingRun<'h, H> {
     }
     ended
   }
+}
+
+/// Advances one cooperative unit of [`Phase::Sync`]: first one touched directory sync, then one extra `ChmodDir`
+/// device discovery (when `media_durability` is requested), then one distinct-device `sync_media` flush; returns
+/// `Some(Phase::Finish { .. })` once all directory syncs and required device flushes have completed.
+fn sync_unit<H: LandFs>(
+  landing: &mut Landing<'_, '_, H>,
+  (touched, next): (&[Box<str>], &mut usize),
+  (media_extras, media_extra_next): (&[Box<str>], &mut usize),
+  (media_next, progress): (&mut usize, &mut SyncProgress),
+) -> Option<Phase> {
+  if let Some(path) = touched.get(*next) {
+    let deduplicate = touched.len() > 1 || !media_extras.is_empty();
+    landing.sync_one(path.clone(), progress, deduplicate);
+    *next = next.saturating_add(1);
+    return None;
+  }
+  if landing.request.media_durability
+    && let Some(path) = media_extras.get(*media_extra_next)
+  {
+    landing.record_media_extra(path.clone(), progress);
+    *media_extra_next = media_extra_next.saturating_add(1);
+    return None;
+  }
+  if landing.request.media_durability {
+    if progress.media_targets.is_empty() {
+      progress.media_targets.push(MediaTarget::Path("/".into()));
+    }
+    if let Some(target) = progress.media_targets.get(*media_next).cloned() {
+      landing.sync_media_one(&target);
+      *media_next = media_next.saturating_add(1);
+      return None;
+    }
+  }
+  Some(Phase::Finish {
+    durability: landing.finish_sync(progress),
+  })
 }
 
 /// Advances one unit of [`Phase::Validate`]: begins or continues chunked hashing of an existing
@@ -4946,6 +5622,8 @@ fn finish_report<H: LandFs>(
     durability,
     degraded: landing.degraded,
     barriers: landing.barriers,
+    scratch_allocs: landing.scratch_allocs,
+    scratch_reuses: landing.scratch_reuses,
     cloned: landing.cloned,
     costs,
     swept,
@@ -5049,5 +5727,183 @@ mod tests {
       "a hash the batch does not hold"
     );
     assert_eq!(clone_source(&VecDeque::new(), &wanted(0xAA, 10)), None);
+  }
+
+  struct BudgetCase {
+    name: &'static str,
+    fd_ceiling: Option<u64>,
+    ram: u64,
+    cores: u64,
+    page: usize,
+    chunk: usize,
+    expected: BatchBudget,
+    min_files: usize,
+    min_pages: u64,
+  }
+
+  fn assert_budget_cases(cases: &[BudgetCase]) {
+    for case in cases {
+      let actual =
+        derive_batch_budget(case.fd_ceiling, case.ram, case.cores, case.page, case.chunk);
+      assert_eq!(actual, case.expected, "{}", case.name);
+      assert!(
+        actual.max_files >= case.min_files && actual.max_pages >= case.min_pages,
+        "{}: {actual:?}",
+        case.name
+      );
+    }
+  }
+
+  /// R3, A-130, A-950 (derived batch budget across host descriptor and memory regimes). Do: derive batch bounds for an
+  /// M5 Max daemon (245,760 FDs, 128 GiB, 18 cores, 16 KiB page), a macOS CI runner (245,760 FDs, 7 GiB, 3 cores,
+  /// 16 KiB page), a 16 GiB 8-core laptop, an 8 GiB 8-core M1 laptop, a Linux CI daemon (1,048,576 FDs, 16 GiB, 4
+  /// cores, 4 KiB page), an unraised Linux container (1,024 FDs, 4 GiB, 2 cores, 4 KiB page), an unraised macOS shell
+  /// (256 FDs), a tiny 64 MiB container, and unlimited descriptors. Expect: daemons and CI runners with >= 2 GiB/core
+  /// fit 256 × 16 KiB (4 MiB) in one batch, lower RAM-per-core laptops (e.g. 8 GiB 8-core M1 -> 131 files/batch) split
+  /// cleanly across 2 batches, low-FD regimes stay strictly within half the per-shard FD budget, and tiny-RAM regimes
+  /// stay floored at one chunk window.
+  #[test]
+  fn derived_batch_budget_fits_256_files_on_daemons_and_bounds_low_fd_and_low_ram_hosts() {
+    let gib = 1u64 << 30;
+    let linux_ci = BatchBudget {
+      max_files: 2_097,
+      max_pages: 2_097,
+    };
+    let cases = [
+      BudgetCase {
+        name: "m5",
+        fd_ceiling: Some(245_760),
+        ram: 128 * gib,
+        cores: 18,
+        page: 16_384,
+        chunk: 262_144,
+        expected: BatchBudget {
+          max_files: 932,
+          max_pages: 932,
+        },
+        min_files: 256,
+        min_pages: 256,
+      },
+      BudgetCase {
+        name: "macos_ci",
+        fd_ceiling: Some(245_760),
+        ram: 7 * gib,
+        cores: 3,
+        page: 16_384,
+        chunk: 262_144,
+        expected: BatchBudget {
+          max_files: 305,
+          max_pages: 305,
+        },
+        min_files: 256,
+        min_pages: 256,
+      },
+      BudgetCase {
+        name: "laptop_16g",
+        fd_ceiling: Some(245_760),
+        ram: 16 * gib,
+        cores: 8,
+        page: 16_384,
+        chunk: 262_144,
+        expected: BatchBudget {
+          max_files: 262,
+          max_pages: 262,
+        },
+        min_files: 256,
+        min_pages: 256,
+      },
+      BudgetCase {
+        name: "laptop_8g_m1",
+        fd_ceiling: Some(245_760),
+        ram: 8 * gib,
+        cores: 8,
+        page: 16_384,
+        chunk: 262_144,
+        expected: BatchBudget {
+          max_files: 131,
+          max_pages: 131,
+        },
+        min_files: 131,
+        min_pages: 131,
+      },
+      BudgetCase {
+        name: "linux_ci",
+        fd_ceiling: Some(1_048_576),
+        ram: 16 * gib,
+        cores: 4,
+        page: 4_096,
+        chunk: 65_536,
+        expected: linux_ci,
+        min_files: 256,
+        min_pages: 1_024,
+      },
+      BudgetCase {
+        name: "container",
+        fd_ceiling: Some(1_024),
+        ram: 4 * gib,
+        cores: 2,
+        page: 4_096,
+        chunk: 65_536,
+        expected: BatchBudget {
+          max_files: 128,
+          max_pages: 1_048,
+        },
+        min_files: 128,
+        min_pages: 1_048,
+      },
+      BudgetCase {
+        name: "mac_shell",
+        fd_ceiling: Some(256),
+        ram: 128 * gib,
+        cores: 18,
+        page: 16_384,
+        chunk: 262_144,
+        expected: BatchBudget {
+          max_files: 3,
+          max_pages: 932,
+        },
+        min_files: 3,
+        min_pages: 932,
+      },
+      BudgetCase {
+        name: "tiny",
+        fd_ceiling: Some(1_024),
+        ram: 64 << 20,
+        cores: 4,
+        page: 4_096,
+        chunk: 65_536,
+        expected: BatchBudget {
+          max_files: 16,
+          max_pages: 16,
+        },
+        min_files: 16,
+        min_pages: 16,
+      },
+      BudgetCase {
+        name: "unlimited",
+        fd_ceiling: None,
+        ram: 16 * gib,
+        cores: 4,
+        page: 4_096,
+        chunk: 65_536,
+        expected: linux_ci,
+        min_files: 256,
+        min_pages: 1_024,
+      },
+    ];
+    assert_budget_cases(&cases);
+  }
+
+  /// A-130, A-950 (cross-platform CPU-bounded barrier stream count): `⌈√n⌉` clamped to `[1, min(n, cores)]` on Unix
+  /// and Windows alike, so a 256-file batch on a 4-CPU host selects 4 streams instead of 16.
+  #[test]
+  fn barrier_streams_are_bounded_by_cpu_parallelism() {
+    assert_eq!(barrier_streams_for(256, 4), 4);
+    assert_eq!(barrier_streams_for(256, 18), 16);
+    assert_eq!(barrier_streams_for(16, 18), 4);
+    assert_eq!(barrier_streams_for(17, 18), 5);
+    assert_eq!(barrier_streams_for(1, 18), 1);
+    assert_eq!(barrier_streams_for(0, 4), 1);
+    assert_eq!(barrier_streams_for(256, 0), 1);
   }
 }

@@ -20,14 +20,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use slates_land::engine::LandingReport;
-use slates_land::engine::{Degradation, LandingState, Outcome};
+#[cfg(unix)]
+use slates_land::engine::{
+  BatchBudget, HostSlot, LandingRequest, Observer, Unobserved, batch_budget, begin_landing,
+};
+use slates_land::engine::{Degradation, LandingReport, LandingState, Outcome};
+#[cfg(unix)]
+use slates_land::grant::{GrantScope, Surface};
+#[cfg(unix)]
+use slates_land::manifest::LandingEntry;
 use slates_land::os::{OsLand, TargetRefusal};
+#[cfg(unix)]
+use slates_mem::arena::ChunkArena;
+#[cfg(unix)]
+use slates_mem::region::Region;
 use slates_vfs::base::BaseConfig;
 #[cfg(windows)]
 use slates_vfs::host::OsCode;
 use slates_vfs::host::{HostError, HostFs, LandFs};
+#[cfg(unix)]
+use slates_vfs::volume::StoreConfig;
 use slates_vfs::volume::{Store, Volume};
 #[cfg(unix)]
 use slates_vfs::xattr::XattrSet;
@@ -39,9 +51,9 @@ use common::{
 };
 // A link in the volume, which the Unix tests and the Windows link test land (A-438).
 use common::symlink;
-// The piece only the Unix tests use (a directory's recorded mode).
+// The pieces only the Unix tests use.
 #[cfg(unix)]
-use common::mkdir_with_mode;
+use common::{LEASE_HOLDER, TERM_NS, mkdir_with_mode, target_lease_key};
 
 /// Format: the environment variable that turns this binary into the kill test's child.
 const CHILD_DIR: &str = "SLATES_LAND_CHILD_DIR";
@@ -1363,4 +1375,783 @@ fn assert_siblings_swept_or_kept(root: &Path, degraded: &[Degradation], last: u6
     );
     eprintln!("t_1_15: kept {name}, reported, holding a whole round");
   }
+}
+
+/// Widens a platform `st_mode` (`u16` on macOS, `u32` on Linux) to `u32` and returns the permission bits.
+#[cfg(unix)]
+fn landed_mode(path: &Path) -> u32 {
+  fn mode_word<T: Into<u32>>(mode: T) -> u32 {
+    mode.into()
+  }
+  mode_word(rustix::fs::stat(path).unwrap().st_mode) & 0o7777
+}
+
+#[cfg(unix)]
+fn durable_256_store(files: usize, file_bytes: usize) -> Store {
+  let mut arena = ChunkArena::new(file_bytes);
+  arena
+    .add_region(Region::map(file_bytes * files * 2, file_bytes, false).unwrap())
+    .unwrap();
+  Store::new(
+    &StoreConfig {
+      page: file_bytes,
+      cache_line: 64,
+      max_dirs: 1 << 14,
+      max_inodes: 1 << 14,
+      max_chunks: 1 << 14,
+      max_dir_blocks: 1 << 14,
+      dir_cutover: 4,
+    },
+    arena,
+    0,
+  )
+}
+
+#[cfg(unix)]
+fn populate_256_mode_files(
+  vol: &mut Volume,
+  host: &mut OsLand,
+  store: &mut Store,
+  files: usize,
+  file_bytes: usize,
+) -> Vec<(String, Vec<u8>, u32)> {
+  let mode_private: u32 = 0o100_600;
+  let mode_shared: u32 = 0o100_644;
+  let mut expected = Vec::with_capacity(files);
+  for n in 0..files {
+    let mut bytes = vec![u8::try_from(n % 251).unwrap(); file_bytes];
+    bytes[0] = u8::try_from(n & 0xFF).unwrap();
+    let mode = if n % 2 == 0 {
+      mode_private
+    } else {
+      mode_shared
+    };
+    let name = format!("f{n:04}.bin");
+    common::write_file_with_mode(vol, host, store, &format!("/{name}"), &bytes, mode);
+    expected.push((name, bytes, mode & 0o7777));
+  }
+  expected
+}
+
+#[cfg(unix)]
+fn assert_durable_256_outcome(report: &LandingReport, files: usize) {
+  assert_eq!(report.state, LandingState::Done, "{report:?}");
+  assert_eq!(report.written, files, "{report:?}");
+  assert_eq!(report.held, 0, "{report:?}");
+  assert!(report.durability.data_synced && report.durability.dirs_synced);
+  assert!(report.durability.media_requested && report.durability.media);
+  assert!(report.degraded.is_empty(), "{:?}", report.degraded);
+}
+
+#[cfg(unix)]
+fn assert_durable_256_batch_and_host(
+  report: &LandingReport,
+  host: &OsLand,
+  budget: BatchBudget,
+  files: usize,
+) {
+  let files_per_batch = budget
+    .max_files
+    .min(usize::try_from(budget.max_pages).unwrap_or(usize::MAX))
+    .max(1);
+  let expected_barriers = files.div_ceil(files_per_batch);
+  assert_eq!(
+    report.barriers, expected_barriers,
+    "budget {budget:?}: {report:?}"
+  );
+  if budget.max_files >= files && budget.max_pages >= u64::try_from(files).unwrap() {
+    assert_eq!(report.barriers, 1, "budget {budget:?}: {report:?}");
+  }
+  assert_eq!(report.scratch_allocs, 1, "{report:?}");
+  assert_eq!(report.scratch_reuses, files - 1, "{report:?}");
+  assert_eq!(
+    host.barrier_fstats(),
+    0,
+    "target root st_dev already captured by walk_target; zero fstat calls in begin_barrier"
+  );
+  assert!(
+    host.fchmod_skipped() >= files / 2,
+    "expected >= {} skipped fchmod calls for 0o600 temps, got {}",
+    files / 2,
+    host.fchmod_skipped()
+  );
+}
+
+#[cfg(unix)]
+fn assert_landed_files_and_modes(out: &Path, expected: &[(String, Vec<u8>, u32)]) {
+  for (name, bytes, mode) in expected {
+    let path = out.join(name);
+    assert_eq!(read(&path).as_ref(), Some(bytes), "{name}");
+    let actual = landed_mode(&path);
+    assert_eq!(actual, *mode, "{name} mode {actual:o} != {mode:o}");
+  }
+}
+
+/// Real-disk durable 256 × 16 KiB landing on Unix (R3, A-130, media durability): land 256 files of 16 KiB each (half
+/// `0o600` matching `TEMP_MODE`, half `0o644`) into a fresh target directory with `media_durability: true`. Expect:
+/// `Done`, `durability.media && media_requested && data_synced && dirs_synced`, empty `degraded`, `held == 0`,
+/// `barriers == 1` under daemon-level descriptor headroom, `scratch_allocs == 1`, `scratch_reuses == 255`, zero
+/// per-file `fstat` calls in `begin_barrier` (`barrier_fstats() == 0`), redundant `fchmod` skipped for the `0o600`
+/// temporaries (`fchmod_skipped() >= 128` under non-owner-masking umask), and every file on disk matching its exact
+/// bytes and permission mode.
+#[cfg(unix)]
+#[test]
+fn a_256_file_real_disk_landing_takes_one_barrier_zero_barrier_fstats_and_skips_matching_fchmod() {
+  let _ = slates_machine::facts::raise_descriptor_limit();
+  let files: usize = 256;
+  let file_bytes: usize = 16_384;
+
+  let ram = build_output();
+  let ws = Workspace::new(&ram, "durable256");
+  seed_dir(&ws.path.join("out"));
+  let (mut host, target) = OsLand::open_target(&ws.path.join("out")).unwrap();
+  let mut store = durable_256_store(files, file_bytes);
+  let budget = batch_budget(&store);
+  let mut vol = scratch(&mut store);
+  let expected = populate_256_mode_files(&mut vol, &mut host, &mut store, files, file_bytes);
+  let mut session = Session::new();
+  let req = LandingRequest {
+    media_durability: true,
+    ..request(1)
+  };
+  let report = Setup {
+    host: &mut host,
+    target: &target,
+    vol: &mut vol,
+    store: &mut store,
+    session: &mut session,
+  }
+  .land(req)
+  .unwrap();
+  assert_durable_256_outcome(&report, files);
+  assert_durable_256_batch_and_host(&report, &host, budget, files);
+  assert_landed_files_and_modes(&ws.path.join("out"), &expected);
+}
+
+/// Format: environment variable selecting the isolated child role for Unix process-global tests (umask and FD counts).
+#[cfg(unix)]
+const ISOLATED_CHILD_ENV: &str = "SLATES_LAND_ISOLATED_CHILD";
+
+#[cfg(unix)]
+struct FlipMaskBetweenFiles;
+
+#[cfg(unix)]
+impl Observer<OsLand> for FlipMaskBetweenFiles {
+  fn before_write(&mut self, _host: &mut OsLand, entry: &LandingEntry) {
+    let mask = if entry.path.as_ref() == "/b" {
+      0o222
+    } else {
+      0o022
+    };
+    let _ = rustix::process::umask(rustix::fs::Mode::from_raw_mode(mask));
+  }
+}
+
+#[cfg(unix)]
+fn run_isolated_child(test_name: &str, dir: &Path) -> std::process::Output {
+  let exe = std::env::current_exe().unwrap();
+  Command::new(exe)
+    .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
+    .env(ISOLATED_CHILD_ENV, dir)
+    .output()
+    .unwrap()
+}
+
+#[cfg(unix)]
+fn open_fd_count() -> usize {
+  let fd_dir = if cfg!(target_os = "linux") {
+    "/proc/self/fd"
+  } else {
+    "/dev/fd"
+  };
+  std::fs::read_dir(fd_dir).unwrap().count()
+}
+
+/// Child role for [`a_umask_change_between_files_in_one_directory_still_lands_exact_modes`].
+#[cfg(unix)]
+#[test]
+fn umask_change_child_role() {
+  let Ok(dir) = std::env::var(ISOLATED_CHILD_ENV) else {
+    return;
+  };
+  let out = PathBuf::from(dir);
+  let (mut host, target) = OsLand::open_target(&out).unwrap();
+  let mut store = store();
+  let mut vol = scratch(&mut store);
+  for name in ["/a", "/b"] {
+    common::write_file_with_mode(&mut vol, &mut host, &mut store, name, b"private", 0o100_600);
+  }
+  let report = Setup {
+    host: &mut host,
+    target: &target,
+    vol: &mut vol,
+    store: &mut store,
+    session: &mut Session::sliced(),
+  }
+  .land_with(request(1), &mut FlipMaskBetweenFiles)
+  .unwrap();
+  assert_eq!(report.state, LandingState::Done, "{report:?}");
+  assert_eq!(report.written, 2, "{report:?}");
+  assert_eq!(landed_mode(&out.join("a")), 0o600, "first file mode");
+  assert_eq!(landed_mode(&out.join("b")), 0o600, "second file mode");
+}
+
+/// §4.15 step 6, A-950 (per-temporary mode verification): a process `umask` change between two `0o600` files in the
+/// same directory must never leave the second file read-only (`0o400`) from a stale directory-level mode cache.
+#[cfg(unix)]
+#[test]
+fn a_umask_change_between_files_in_one_directory_still_lands_exact_modes() {
+  let ram = build_output();
+  let ws = Workspace::new(&ram, "umask-flip");
+  let out = ws.path.join("out");
+  seed_dir(&out);
+  let output = run_isolated_child("umask_change_child_role", &out);
+  assert!(
+    output.status.success(),
+    "umask_change_child_role failed:\nstdout:\n{}\nstderr:\n{}",
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr)
+  );
+  assert_eq!(landed_mode(&out.join("a")), 0o600, "first file mode");
+  assert_eq!(landed_mode(&out.join("b")), 0o600, "second file mode");
+}
+
+/// The seam's handle contract across a barrier (`LandFs`, A-950): a temporary's handle stays valid while the barrier
+/// that took its descriptor runs and after it ends, so it is written, written out and synced by a second barrier, then
+/// placed with every byte.
+#[cfg(unix)]
+#[test]
+fn a_handle_stays_valid_across_its_barrier_and_a_second_one() {
+  let ram = build_output();
+  let ws = Workspace::new(&ram, "handle-lifetime");
+  let out = ws.path.join("out");
+  seed_dir(&out);
+  let (mut host, target) = OsLand::open_target(&out).unwrap();
+  let file = host.create_temp(target.dir, "first").unwrap();
+  host.write_at(file, 0, b"one").unwrap();
+  host.write_out(file).unwrap();
+  let running = host.begin_barrier(&[file]).unwrap();
+  host.write_at(file, 3, b"two").unwrap();
+  let ran = running.run();
+  host.end_barrier(&[file], ran).unwrap();
+  host.write_at(file, 6, b"!").unwrap();
+  host.write_out(file).unwrap();
+  let second = host.begin_barrier(&[file]).unwrap().run();
+  host.end_barrier(&[file], second).unwrap();
+  host.place(file, target.dir, "landed").unwrap();
+  host.close_file(file);
+  assert_eq!(read(&out.join("landed")).unwrap(), b"onetwo!");
+}
+
+/// §4.15 step 8, A-501, A-950: a base directory's mode set to one its owner may not open (`0111`, `0000`) lands `Done`
+/// and media-durable, as `0700` does: the landing learns the directory's device through its parent, never by opening
+/// the directory after its mode is set.
+#[cfg(unix)]
+#[test]
+fn a_directory_mode_its_owner_cannot_open_lands_media_durable() {
+  let ram = build_output();
+  for bits in [0o700, 0o111, 0o000] {
+    let ws = Workspace::new(&ram, &format!("directory-mode-{bits:o}"));
+    let out = ws.path.join("out");
+    let folder = out.join("folder");
+    seed_dir(&folder);
+    let (mut host, target) = OsLand::open_target(&out).unwrap();
+    let mut store = store();
+    let mut vol = Volume::create_overlay(
+      &mut store,
+      config(),
+      BaseConfig {
+        root: target.dir,
+        facts: host.facts(target.dir).unwrap(),
+        large_class_bytes: LARGE,
+      },
+    )
+    .unwrap();
+    {
+      let mut view = vol.with_host(&mut host);
+      let inode = view.resolve(&mut store, "/folder").unwrap().inode;
+      view.chmod(&mut store, inode, 0o040_000 | bits).unwrap();
+    }
+    let report = Setup {
+      host: &mut host,
+      target: &target,
+      vol: &mut vol,
+      store: &mut store,
+      session: &mut Session::sliced(),
+    }
+    .land(LandingRequest {
+      media_durability: true,
+      ..request(1)
+    })
+    .unwrap();
+    let landed = landed_mode(&folder);
+    // The workspace's removal walks the directory, so it is given its owner's access back first.
+    rustix::fs::chmod(&folder, rustix::fs::Mode::RWXU).unwrap();
+    assert_eq!(landed, bits, "{report:?}");
+    assert_eq!(report.state, LandingState::Done, "{bits:o}: {report:?}");
+    assert!(report.durability.media, "{bits:o}: {report:?}");
+    assert_eq!(
+      (report.held, report.written),
+      (0, 1),
+      "{bits:o}: {report:?}"
+    );
+  }
+}
+
+#[cfg(unix)]
+fn begin_n_file_run(
+  out: &Path,
+  files: usize,
+) -> (
+  Store,
+  Volume,
+  Session,
+  slates_land::engine::LandingRun<'static, OsLand>,
+) {
+  let (mut host, target) = OsLand::open_target(out).unwrap();
+  let mut store = store();
+  let mut vol = scratch(&mut store);
+  for n in 0..files {
+    write_file(&mut vol, &mut host, &mut store, &format!("/f-{n:04}"), b"x");
+  }
+  let mut session = Session::sliced();
+  let mut req = request(1);
+  let presented = Setup {
+    host: &mut host,
+    target: &target,
+    vol: &mut vol,
+    store: &mut store,
+    session: &mut session,
+  }
+  .present(&req);
+  req.grant = session.grants.issue(
+    Surface::Cli,
+    presented.manifest.hash,
+    presented.binding.clone(),
+    GrantScope::Once,
+    req.now_ns,
+    TERM_NS,
+  );
+  let lease = session
+    .leases
+    .take(
+      &target_lease_key(&mut host, &target),
+      LEASE_HOLDER,
+      req.now_ns,
+      TERM_NS,
+    )
+    .unwrap();
+  let run = begin_landing(
+    HostSlot::Owned(host),
+    &target,
+    &mut vol,
+    &mut store,
+    &mut session.grants,
+    Some(&lease),
+    &mut session.audit,
+    &req,
+  )
+  .unwrap_or_else(|_| panic!("begin_landing"));
+  (store, vol, session, run)
+}
+
+#[cfg(unix)]
+fn measure_barrier_handoff_jump(out: &Path, files: usize) -> isize {
+  let (mut store, mut vol, mut session, mut run) = begin_n_file_run(out, files);
+  let mut max_jump = 0isize;
+  let report = loop {
+    let before = open_fd_count();
+    let ended = run.step(&mut vol, &mut store, &mut session.audit, &mut Unobserved, 0);
+    // The server takes a closed batch's barrier in the same shard turn as the step (`step_granted`), so the handoff's
+    // turn is the step and the take together.
+    if let Some(barrier) = run.take_barrier() {
+      let after = open_fd_count();
+      let jump = isize::try_from(after).unwrap() - isize::try_from(before).unwrap();
+      max_jump = max_jump.max(jump);
+      run.barrier_ran(barrier.run());
+    }
+    if let Some(ended) = ended {
+      break ended.unwrap();
+    }
+    if run.ready_to_finish() {
+      break run
+        .finish(&mut vol, &mut store, &mut session.audit, &mut Unobserved)
+        .unwrap();
+    }
+  };
+  assert_eq!(report.state, LandingState::Done, "{report:?}");
+  assert_eq!(report.written, files, "{report:?}");
+  max_jump
+}
+
+/// Abandons `run` one unit a call (`abandon_step(0)`), as the server does a slice at a time: the most descriptors any
+/// one call closed, and how many all of them closed together.
+#[cfg(unix)]
+fn abandon_per_call(run: &mut slates_land::engine::LandingRun<'static, OsLand>) -> (usize, usize) {
+  let start = open_fd_count();
+  let (mut most, mut previous) = (0, start);
+  while !run.abandon_step(0) {
+    let now = open_fd_count();
+    most = most.max(previous.saturating_sub(now));
+    previous = now;
+  }
+  let now = open_fd_count();
+  most = most.max(previous.saturating_sub(now));
+  assert!(run.ended(), "run must be ended after abandon");
+  (most, start.saturating_sub(now))
+}
+
+/// Steps a landing of `files` files until its batch's barrier is pending, then abandons it a unit a call: (most
+/// closed in one call, closed in all, files in the first batch under the live descriptor limit).
+#[cfg(unix)]
+fn measure_pending_abandon_closed(out: &Path, files: usize) -> (usize, usize, usize) {
+  let (mut store, mut vol, mut session, mut run) = begin_n_file_run(out, files);
+  let batch_files = batch_budget(&store).max_files.min(files);
+  while !run.awaiting_barrier() {
+    let ended = run.step(&mut vol, &mut store, &mut session.audit, &mut Unobserved, 0);
+    assert!(ended.is_none(), "unexpected early end: {ended:?}");
+    assert!(!run.ready_to_finish(), "finished without a barrier");
+  }
+  let (most, all) = abandon_per_call(&mut run);
+  (most, all, batch_files)
+}
+
+/// Steps a landing of `files` files until its barrier ran, then abandons it a unit a call: the most closed in one call.
+#[cfg(unix)]
+fn measure_post_barrier_abandon_closed(out: &Path, files: usize) -> usize {
+  let (mut store, mut vol, mut session, mut run) = begin_n_file_run(out, files);
+  loop {
+    let ended = run.step(&mut vol, &mut store, &mut session.audit, &mut Unobserved, 0);
+    assert!(ended.is_none(), "unexpected early end: {ended:?}");
+    if let Some(barrier) = run.take_barrier() {
+      run.barrier_ran(barrier.run());
+      return abandon_per_call(&mut run).0;
+    }
+    assert!(!run.ready_to_finish(), "finished without a barrier");
+  }
+}
+
+/// Lends a landing's host away mid-staging (`OsLand::lend`, as the server lends an overlay's base host between slices)
+/// and abandons: nothing is closed and the run is not ended while the host is away; given back, the run releases its
+/// staged files a unit a call. Sizes the mid-staging target to the live `batch_budget` so the test also passes under
+/// default `RLIMIT_NOFILE = 256` without assuming `raise_descriptor_limit` raised above 256.
+#[cfg(unix)]
+fn measure_lent_abandon_closed(out: &Path, files: usize) -> (usize, usize, usize) {
+  let (mut store, mut vol, mut session, mut run) = begin_n_file_run(out, files);
+  let batch_files = batch_budget(&store).max_files.min(files);
+  let target_files = (batch_files / 2).max(1);
+  let start = open_fd_count();
+  while open_fd_count() < start + target_files * 2 && !run.awaiting_barrier() {
+    let ended = run.step(&mut vol, &mut store, &mut session.audit, &mut Unobserved, 0);
+    assert!(ended.is_none(), "{ended:?}");
+  }
+  let staged_fds = open_fd_count().saturating_sub(start);
+  assert!(
+    staged_fds >= target_files * 2,
+    "expected >= {} staged FDs before lending host, got {staged_fds}",
+    target_files * 2
+  );
+  let (base, away) = run.take_host().unwrap().lend();
+  let before = open_fd_count();
+  assert!(
+    !run.abandon_step(0),
+    "a run whose host is away cannot have released its handles"
+  );
+  assert_eq!(
+    open_fd_count(),
+    before,
+    "nothing closes while the host is away"
+  );
+  run.put_host(OsLand::resume(base, away));
+  let (most, all) = abandon_per_call(&mut run);
+  (most, all, staged_fds)
+}
+
+/// Child role for [`barrier_handoff_and_post_barrier_abandon_bound_descriptor_churn_per_step`].
+#[cfg(unix)]
+#[test]
+fn barrier_handoff_and_abandon_child_role() {
+  let Ok(dir) = std::env::var(ISOLATED_CHILD_ENV) else {
+    return;
+  };
+  let _ = slates_machine::facts::raise_descriptor_limit();
+  let root = PathBuf::from(dir);
+  let files: usize = 64;
+  seed_dir(&root.join("handoff"));
+  let max_jump = measure_barrier_handoff_jump(&root.join("handoff"), files);
+  assert!(
+    max_jump <= 1,
+    "barrier handoff opened {max_jump} descriptors in one step (expected <= 1)"
+  );
+  seed_dir(&root.join("cancel"));
+  let closed = measure_post_barrier_abandon_closed(&root.join("cancel"), files);
+  assert!(
+    closed <= 1,
+    "post-barrier abandon closed {closed} descriptors in one call (expected <= 1)"
+  );
+  seed_dir(&root.join("pending"));
+  let (most, all, batch_files) = measure_pending_abandon_closed(&root.join("pending"), files);
+  assert!(
+    most <= 1,
+    "pending-barrier abandon closed {most} descriptors in one call (expected <= 1)"
+  );
+  assert!(
+    all >= batch_files * 2,
+    "all staged descriptors were released: {all} of {}",
+    batch_files * 2
+  );
+  seed_dir(&root.join("lent"));
+  let (most, all, staged_fds) = measure_lent_abandon_closed(&root.join("lent"), files);
+  assert!(
+    most <= 1,
+    "lent-host abandon closed {most} descriptors in one call (expected <= 1)"
+  );
+  assert!(
+    all >= staged_fds,
+    "the staged files' descriptors were released: {all} of {staged_fds}"
+  );
+}
+
+/// §4.15 step 7–8, A-950 (bounded descriptor churn per shard turn): preparing a multi-file batch's barrier must not
+/// open an entire batch of duplicate descriptors in one shard turn, and abandoning after the barrier ran must not
+/// close an entire batch of descriptors in one shard call.
+#[cfg(unix)]
+#[test]
+fn barrier_handoff_and_post_barrier_abandon_bound_descriptor_churn_per_step() {
+  let ram = build_output();
+  let ws = Workspace::new(&ram, "handoff-cancel");
+  let output = run_isolated_child("barrier_handoff_and_abandon_child_role", &ws.path);
+  assert!(
+    output.status.success(),
+    "barrier_handoff_and_abandon_child_role failed:\nstdout:\n{}\nstderr:\n{}",
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr)
+  );
+  assert_eq!(std::fs::read(ws.path.join("handoff/f-0063")).unwrap(), b"x");
+}
+
+/// §4.15 step 8, A-501, A-950 (nested `ChmodDir` when parent loses search `+x`):
+/// Do: land `ChmodDir` setting `/parent` to `000`/`400`/`600` (each removing `+x`) and `/parent/child` to `700`
+/// with `media_durability: true`.
+/// Expect: `Done`, `durability.media == true`, `held == 0`, `written == 2`, empty `degraded`, and exact on-disk modes
+/// without aborting `MediaUnsynced(EACCES)` during `Phase::Sync`.
+#[cfg(unix)]
+#[test]
+fn nested_directory_modes_with_unsearchable_parent_land_media_durable() {
+  let ram = build_output();
+  for parent_mode in [0o000, 0o400, 0o600] {
+    let ws = Workspace::new(&ram, &format!("nested-chmod-{parent_mode:o}"));
+    let out = ws.path.join("out");
+    let parent = out.join("parent");
+    let child = parent.join("child");
+    seed_dir(&child);
+    let (mut host, target) = OsLand::open_target(&out).unwrap();
+    let mut store = store();
+    let mut vol = overlay_over(&mut host, target.dir, &mut store);
+    {
+      let mut view = vol.with_host(&mut host);
+      let p_ino = view.resolve(&mut store, "/parent").unwrap().inode;
+      let c_ino = view.resolve(&mut store, "/parent/child").unwrap().inode;
+      view.chmod(&mut store, c_ino, 0o040_700).unwrap();
+      view
+        .chmod(&mut store, p_ino, 0o040_000 | parent_mode)
+        .unwrap();
+    }
+    let report = Setup {
+      host: &mut host,
+      target: &target,
+      vol: &mut vol,
+      store: &mut store,
+      session: &mut Session::sliced(),
+    }
+    .land(LandingRequest {
+      media_durability: true,
+      ..request(1)
+    })
+    .unwrap();
+    let actual_parent = landed_mode(&parent);
+    rustix::fs::chmod(&parent, rustix::fs::Mode::RWXU).unwrap();
+    let actual_child = landed_mode(&child);
+    rustix::fs::chmod(&child, rustix::fs::Mode::RWXU).unwrap();
+    assert_eq!((actual_parent, actual_child), (parent_mode, 0o700));
+    assert_eq!(
+      report.state,
+      LandingState::Done,
+      "{parent_mode:o}: {report:?}"
+    );
+    assert!(
+      report.durability.media && report.degraded.is_empty(),
+      "{parent_mode:o}: {report:?}"
+    );
+    assert_eq!(
+      (report.held, report.written),
+      (0, 2),
+      "{parent_mode:o}: {report:?}"
+    );
+  }
+}
+
+#[cfg(unix)]
+fn assert_meta_second_barrier_and_zero_fstats(out: &Path) {
+  seed_file(&out.join("f"), b"hello");
+  seed_dir(&out.join("d"));
+  let (mut host, target) = OsLand::open_target(out).unwrap();
+  for handle in [
+    host.open_to_chmod(target.dir, "f").unwrap(),
+    host.open_dir_to_chmod(target.dir, "d").unwrap(),
+  ] {
+    let b1 = host.begin_barrier(&[handle]).unwrap();
+    host.end_barrier(&[handle], b1.run()).unwrap();
+    let b2 = host.begin_barrier(&[handle]).unwrap();
+    host.end_barrier(&[handle], b2.run()).unwrap();
+    host.close_file(handle);
+  }
+  assert_eq!(
+    host.barrier_fstats(),
+    0,
+    "MetaHandle device id captured at open time: zero fstats in begin_barrier"
+  );
+}
+
+#[cfg(unix)]
+fn assert_restricted_mode_handles_survive_barrier(out: &Path) {
+  let (mut host, target) = OsLand::open_target(out).unwrap();
+  for (name, mode) in [("ro444", 0o444u32), ("ro000", 0o000u32)] {
+    let f = host.create_temp(target.dir, name).unwrap();
+    host.write_at(f, 0, b"payload").unwrap();
+    host.set_mode(f, mode).unwrap();
+    host.write_out(f).unwrap();
+    let b1 = host.begin_barrier(&[f]).unwrap();
+    host.end_barrier(&[f], b1.run()).unwrap();
+    host.set_mtime(f, 1_700_000_000_000_000_000).unwrap();
+    host.set_mode(f, 0o600).unwrap();
+    let b2 = host.begin_barrier(&[f]).unwrap();
+    host.end_barrier(&[f], b2.run()).unwrap();
+    host.close_file(f);
+  }
+  seed_dir(&out.join("md"));
+  let md = host.open_dir_to_chmod(target.dir, "md").unwrap();
+  host.set_mode(md, 0o111).unwrap();
+  let b1 = host.begin_barrier(&[md]).unwrap();
+  host.end_barrier(&[md], b1.run()).unwrap();
+  host.set_mode(md, 0o700).unwrap();
+  host.close_file(md);
+
+  seed_file(&out.join("mf"), b"hi");
+  let mf = host.open_to_chmod(target.dir, "mf").unwrap();
+  host.set_mode(mf, 0o000).unwrap();
+  let b2 = host.begin_barrier(&[mf]).unwrap();
+  host.end_barrier(&[mf], b2.run()).unwrap();
+  host.set_mode(mf, 0o644).unwrap();
+  host.close_file(mf);
+}
+
+#[cfg(unix)]
+fn assert_meta_rename_and_temp_name_reuse(out: &Path) {
+  let (mut host, target) = OsLand::open_target(out).unwrap();
+  seed_file(&out.join("a"), b"hello");
+  let m = host.open_to_chmod(target.dir, "a").unwrap();
+  let b = host.begin_barrier(&[m]).unwrap();
+  host.end_barrier(&[m], b.run()).unwrap();
+  host
+    .rename_noreplace(target.dir, "a", target.dir, "b")
+    .unwrap();
+  seed_file(&out.join("b"), b"hello world!");
+  assert_eq!(host.fstat(m).unwrap().size, 12);
+  host.set_mode(m, 0o600).unwrap();
+  host.close_file(m);
+
+  let f1 = host.create_temp(target.dir, "t").unwrap();
+  let _ = host.unlink(target.dir, "t");
+  let f2 = host.create_temp(target.dir, "t").unwrap();
+  host.write_at(f2, 0, b"hi").unwrap();
+  host.write_out(f2).unwrap();
+  host.close_file(f1);
+  let b2 = host.begin_barrier(&[f2]).unwrap();
+  host.end_barrier(&[f2], b2.run()).unwrap();
+  host.place(f2, target.dir, "final").unwrap();
+  host.write_at(f2, 2, b"!").unwrap();
+  assert_eq!(host.fstat(f2).unwrap().size, 3);
+  host.close_file(f2);
+  assert_eq!(read(&out.join("final")).unwrap(), b"hi!");
+}
+
+#[cfg(unix)]
+fn create_fifo(path: &Path) {
+  let status = Command::new("mkfifo")
+    .args(["-m", "600"])
+    .arg(path)
+    .status()
+    .unwrap();
+  assert!(status.success(), "mkfifo failed for {path:?}: {status}");
+}
+
+#[cfg(unix)]
+fn assert_fifo_substitution_never_blocks_or_touches_outsider(out: &Path) {
+  let (mut host, target) = OsLand::open_target(out).unwrap();
+  let f = host.create_temp(target.dir, "tfifo").unwrap();
+  host.write_at(f, 0, b"hi").unwrap();
+  host.write_out(f).unwrap();
+  let b = host.begin_barrier(&[f]).unwrap();
+  host.end_barrier(&[f], b.run()).unwrap();
+  let _ = rustix::fs::unlink(out.join("tfifo"));
+  create_fifo(&out.join("tfifo"));
+  let (tx, rx) = std::sync::mpsc::channel();
+  let handle_dir = target.dir;
+  let out_owned = out.to_path_buf();
+  let worker = std::thread::spawn(move || {
+    let wr = host.write_at(f, 2, b"!");
+    host.close_file(f);
+    seed_file(&out_owned.join("mfifo"), b"hi");
+    let m = host.open_to_chmod(handle_dir, "mfifo").unwrap();
+    let bm = host.begin_barrier(&[m]).unwrap();
+    host.end_barrier(&[m], bm.run()).unwrap();
+    rustix::fs::unlink(out_owned.join("mfifo")).unwrap();
+    create_fifo(&out_owned.join("mfifo"));
+    let ch = host.set_mode(m, 0o600);
+    host.close_file(m);
+    let _ = tx.send((wr, ch));
+  });
+  let (wr, ch) = rx
+    .recv_timeout(Duration::from_secs(2))
+    .expect("post-barrier handle verbs must never block on an outsider FIFO");
+  worker.join().unwrap();
+  assert!(wr.is_ok() && ch.is_ok(), "wr={wr:?} ch={ch:?}");
+
+  // Outsider replaces a temp's path with a different file: post-barrier set_mode/set_mtime act only
+  // on the handle's original open inode and never alter the outsider's file.
+  let (mut host, target) = OsLand::open_target(out).unwrap();
+  let f = host.create_temp(target.dir, "replaced").unwrap();
+  host.set_mode(f, 0o600).unwrap();
+  host.write_out(f).unwrap();
+  let b = host.begin_barrier(&[f]).unwrap();
+  host.end_barrier(&[f], b.run()).unwrap();
+  let _ = rustix::fs::unlink(out.join("replaced"));
+  seed_file(&out.join("replaced"), b"outsider");
+  rustix::fs::chmod(out.join("replaced"), rustix::fs::Mode::from_raw_mode(0o644)).unwrap();
+  host.set_mode(f, 0o600).unwrap();
+  host.set_mode(f, 0o640).unwrap();
+  host.set_mtime(f, 1_700_000_000_000_000_000).unwrap();
+  host.close_file(f);
+  assert_eq!(landed_mode(&out.join("replaced")), 0o644);
+  assert_eq!(read(&out.join("replaced")).unwrap(), b"outsider");
+}
+
+/// §4.15 step 8, A-950 (live open-descriptor handle contract across barriers):
+/// Do: exercise `MetaHandle` 2nd barrier (with zero barrier `fstat`s), restricted-mode (`0444`/`0000`/`0111`)
+/// post-barrier `set_mtime`/`set_mode`/2nd-barrier, `MetaHandle` across `rename_noreplace`, temp name reuse,
+/// outsider FIFO substitution (non-blocking), and outsider file replacement (original inode isolated from outsider).
+/// Expect: every verb acts directly on the handle's live open descriptor without touching the filesystem by name.
+#[cfg(unix)]
+#[test]
+fn metadata_and_restricted_handles_survive_barriers_renames_and_fifo_substitution() {
+  let ram = build_output();
+  let ws = Workspace::new(&ram, "live-handles");
+  for sub in ["meta2", "ro", "rename", "fifo"] {
+    seed_dir(&ws.path.join(sub));
+  }
+  assert_meta_second_barrier_and_zero_fstats(&ws.path.join("meta2"));
+  assert_restricted_mode_handles_survive_barrier(&ws.path.join("ro"));
+  assert_meta_rename_and_temp_name_reuse(&ws.path.join("rename"));
+  assert_fifo_substitution_never_blocks_or_touches_outsider(&ws.path.join("fifo"));
 }
