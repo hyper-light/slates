@@ -80,13 +80,26 @@ pub(crate) trait ShardLender {
 }
 
 /// The daemon's lender: the state of the shard the exchange runs on, the repository's own once the site has moved its
-/// connection there (A-625 part 3).
+/// connection there (A-625 part 3). Whenever a lent step advances this partition's DB sequence or yielded-repository
+/// count (e.g., an HTTP or SSH `git-receive-pack` commit), the owner partition's shared read-cache generation is
+/// invalidated synchronously before returning so no concurrent reader on any shard observes pre-push refs or packs.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ThisShard;
 
 impl ShardLender for ThisShard {
   fn lend<R>(&mut self, step: impl FnOnce(&mut ShardState) -> R) -> Option<R> {
-    crate::state::with_state(step)
+    let mut mutated = false;
+    let out = crate::state::with_state(|state| {
+      let before = (state.db.next_seq(), state.yielded_repositories.len());
+      let out = step(state);
+      let after = (state.db.next_seq(), state.yielded_repositories.len());
+      mutated = after != before;
+      out
+    })?;
+    if mutated {
+      super::cache::invalidate_this_partition();
+    }
+    Some(out)
   }
 }
 

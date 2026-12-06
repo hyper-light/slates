@@ -1245,3 +1245,200 @@ fn warm_edge_cache_keeps_shard_repositories_locate_authoritative_while_http_read
 
   daemon.stop();
 }
+
+/// Runs a complete SSH `git-receive-pack` push on `owner_part`, pauses inside the same shard poll
+/// turn immediately when `Command::step` returns `Next::Exited(0)` (before `spawn_generation_poller`
+/// can run), notifies `tx_ready` with the owner partition generation, and waits for `rx_release`.
+fn run_ssh_push_and_hold_before_yield(
+  daemon: &Daemon,
+  owner_part: usize,
+  repo: String,
+  push_wire: Vec<u8>,
+  tx_ready: std::sync::mpsc::Sender<(u64, String)>,
+  rx_release: std::sync::mpsc::Receiver<()>,
+) {
+  use crate::vcs_http::git::ThisShard;
+  use crate::vcs_ssh::site::{ClientGone, Command, Next, Service, Services, Start, ToolServices};
+
+  let shard = daemon.shards()[owner_part];
+  let req = slates_rt::task::SpawnRequest::new(
+    Box::pin(async move {
+      let task = slates_rt::futures::spawn(async move {
+        let record = ShardRepositories
+          .find(&repo)
+          .expect("owner shard holds repo record");
+        let principal = owner_principal();
+        let mut services = ToolServices::new(
+          ShardStores,
+          crate::vcs_store::hg_view::ServedViews,
+          ThisShard,
+          ORACLE_ROOM,
+        );
+        let mut cmd = services
+          .start(&Start {
+            service: Service::GitReceivePack,
+            repository: Some(&record),
+            principal: &principal,
+            git_protocol: None,
+          })
+          .expect("start SSH git-receive-pack");
+        // First step emits the ref advertisement.
+        let first = cmd
+          .step(ClientGone::never())
+          .await
+          .expect("SSH advertisement step");
+        assert_eq!(first.next, Next::Input);
+        let adv_len = cmd.output().1.len();
+        cmd.sent(0, adv_len);
+        cmd.input(&push_wire).expect("feed SSH push wire");
+        cmd.input_end();
+        let mut reply = Vec::new();
+        loop {
+          let stepped = cmd.step(ClientGone::never()).await.expect("SSH push step");
+          let out = cmd.output().1.to_vec();
+          cmd.sent(0, out.len());
+          reply.extend_from_slice(&out);
+          match stepped.next {
+            Next::More => {
+              slates_rt::futures::yield_now().await;
+            }
+            Next::Exited(0) => {
+              // Immediately before yielding to the shard loop (and before flushing the SSH reply
+              // or letting `spawn_generation_poller` tick), report the live generation.
+              let gen_now = super::partition_gen(owner_part);
+              let _ = tx_ready.send((gen_now, String::from_utf8_lossy(&reply).into_owned()));
+              let _ = rx_release.recv_timeout(SOCKET_TIMEOUT);
+              break;
+            }
+            other => panic!("unexpected SSH receive-pack next state: {other:?}"),
+          }
+        }
+      })
+      .expect("spawn local SSH push task");
+      let _ = slates_rt::futures::detach(task);
+    }),
+    None,
+  );
+  slates_rt::registry::send_control(shard.0, slates_rt::control::Control::Spawn(Box::new(req)))
+    .expect("spawn SSH push task on owner shard");
+}
+
+/// Regression: SSH `git-receive-pack` (`vcs_ssh::receive::ReceiveCommand` via `ThisShard`) must
+/// synchronously invalidate `EdgeCache` for the owner partition BEFORE flushing its push reply,
+/// never relying on the asynchronous next-tick `spawn_generation_poller`.
+/// Do: warm HTTP `EdgeCache` (refs + pack) for commit C1 across shards, push commit C2 through
+/// SSH `git-receive-pack`, hold the owner shard right at `Next::Exited(0)` before yielding, inspect
+/// a non-owner shard's `EdgeCache` immediately, then issue immediate HTTP `ls-refs` and `fetch`.
+/// Expect: BEFORE the owner shard ever yields after `Next::Exited(0)`, the owner partition's
+/// generation has already bumped and the non-owner shard reports stale refs & cached pack evicted
+/// (`has_fresh_ref_snapshot == false` and `try_open_pack == None`); immediate HTTP `ls-refs` and
+/// `fetch` observe C2, never stale C1.
+#[test]
+fn ssh_receive_pack_synchronously_invalidates_edge_cache_before_reply_flushes() {
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+
+  // Push C1 over HTTP and warm EdgeCache (refs + pack) on non-owner shards.
+  let (b1_id, b1) = git_object(Kind::Blob, b"ssh-sync-v1\n");
+  let (t1_id, t1) = git_object(Kind::Tree, &tree_body(&[("s.txt", b1_id)]));
+  let (c1_id, c1) = git_object(Kind::Commit, &commit_body(t1_id, None, 1_700_060_000, "c1"));
+  let c1_hex = c1_id.to_string();
+  let push1 = build_push_request(
+    &[(ZERO_SHA1, &c1_hex, "refs/heads/main")],
+    &[(Kind::Blob, &b1), (Kind::Tree, &t1), (Kind::Commit, &c1)],
+  );
+  assert_eq!(receive_pack(port, &repo, OWNER_TOKEN, &push1).0, 200);
+
+  let ls_all = ls_refs_body(&[b"symrefs\n"]);
+  for _ in 0..8 {
+    let (st, body) = upload_pack(port, &repo, Some(OWNER_TOKEN), Some("version=2"), &ls_all);
+    assert!(st == 200 && String::from_utf8_lossy(&body).contains(&c1_hex));
+  }
+  let fetch_c1 = fetch_body(&[c1_id], Some(1), false);
+  for _ in 0..3 {
+    let (st, _) = upload_pack(port, &repo, Some(OWNER_TOKEN), Some("version=2"), &fetch_c1);
+    assert_eq!(st, 200);
+  }
+  let (_, _, pack_hits_warm, _) = edge_counters(&daemon);
+  assert!(
+    pack_hits_warm >= 1,
+    "non-vacuity: pack cache must be warm before SSH push"
+  );
+
+  let non_owner = (REPO_PARTITION + 1) % usize::from(SHARDS);
+  let (gen_before, warm_before) = run_on_shard(&daemon, non_owner, {
+    let repo_check = repo.clone();
+    move || {
+      (
+        super::partition_gen(REPO_PARTITION),
+        has_fresh_ref_snapshot(&repo_check),
+      )
+    }
+  });
+  assert!(
+    warm_before,
+    "non-owner must see warm EdgeCache before SSH push"
+  );
+
+  // Push C2 over SSH `git-receive-pack` and inspect non-owner BEFORE owner yields.
+  let (b2_id, b2) = git_object(Kind::Blob, b"ssh-sync-v2\n");
+  let (t2_id, t2) = git_object(Kind::Tree, &tree_body(&[("s.txt", b2_id)]));
+  let (c2_id, c2) = git_object(
+    Kind::Commit,
+    &commit_body(t2_id, Some(c1_id), 1_700_060_001, "c2"),
+  );
+  let c2_hex = c2_id.to_string();
+  let push2 = build_push_request(
+    &[(&c1_hex, &c2_hex, "refs/heads/main")],
+    &[(Kind::Blob, &b2), (Kind::Tree, &t2), (Kind::Commit, &c2)],
+  );
+
+  let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+  let (tx_release, rx_release) = std::sync::mpsc::channel();
+  run_ssh_push_and_hold_before_yield(
+    &daemon,
+    REPO_PARTITION,
+    repo.clone(),
+    push2,
+    tx_ready,
+    rx_release,
+  );
+  let (gen_at_exit, ssh_reply) = rx_ready
+    .recv_timeout(SOCKET_TIMEOUT)
+    .expect("SSH push reached Exited(0)");
+  let non_owner_fresh_before_yield = run_on_shard(&daemon, non_owner, {
+    let repo_check = repo.clone();
+    move || has_fresh_ref_snapshot(&repo_check)
+  });
+  let _ = tx_release.send(());
+
+  assert!(
+    ssh_reply.contains("ok refs/heads/main"),
+    "expected successful SSH push report, got: {ssh_reply}"
+  );
+
+  assert!(
+    gen_at_exit > gen_before,
+    "SSH receive-pack must bump owner partition generation synchronously before returning \
+     Exited(0) (before={gen_before}, at_exit={gen_at_exit})"
+  );
+  assert!(
+    !non_owner_fresh_before_yield,
+    "non-owner shard must synchronously see EdgeCache invalidated before SSH reply flushes"
+  );
+
+  // End-to-end check: immediate HTTP ls-refs across all shards must see C2, never stale C1.
+  for _ in 0..8 {
+    let (st, body) = upload_pack(port, &repo, Some(OWNER_TOKEN), Some("version=2"), &ls_all);
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(st, 200);
+    assert!(
+      text.contains(&c2_hex) && !text.contains(&c1_hex),
+      "expected immediate HTTP ls-refs to return C2 ({c2_hex}), got: {text}"
+    );
+  }
+  daemon.stop();
+}

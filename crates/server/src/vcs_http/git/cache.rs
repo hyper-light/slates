@@ -1253,8 +1253,8 @@ pub(crate) fn sync_this_shard_generation(partition_index: usize) {
   }
 }
 
-/// Synchronously invalidates the current owner shard's partition generation (called on HTTP
-/// `git-receive-pack` commits before flushing the push reply so readers see zero stale window).
+/// Synchronously invalidates the current owner shard's partition generation (called on HTTP and
+/// SSH `git-receive-pack` commits before flushing the push reply so readers see zero stale window).
 pub(crate) fn invalidate_this_partition() {
   let Some(kept) = cache_here() else {
     return;
