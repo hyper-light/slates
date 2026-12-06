@@ -307,6 +307,10 @@ pub struct Exchange {
   /// A call's bytes that would have taken the last turn past its room after others: written first
   /// by the next.
   held: Vec<u8>,
+  /// Whether the underlying transport is a loopback link (selects uncompressed `svndiff0`).
+  is_loopback: bool,
+  /// Derived copy-slice byte step for delta reads and piece writes; none uses `STEP_WORK`.
+  copy_step: Option<usize>,
 }
 
 impl Exchange {
@@ -328,9 +332,21 @@ impl Exchange {
         item_bytes: context.item_bytes,
         most_open: context.most_open,
         held: Vec::new(),
+        is_loopback: false,
+        copy_step: None,
       })),
       Begun::Failed(failure) => Opened::Failed(failure),
     })
+  }
+
+  /// Configures whether the underlying connection is loopback (derived from the transport socket).
+  pub fn set_loopback(&mut self, is_loopback: bool) {
+    self.is_loopback = is_loopback;
+  }
+
+  /// Configures the derived copy-slice step size for delta window reads and piece writes.
+  pub fn set_copy_step(&mut self, copy_step: Option<usize>) {
+    self.copy_step = copy_step;
   }
 
   /// What the exchange waits on its client for now.
@@ -397,9 +413,12 @@ impl Exchange {
         Ok(Turn::Took { consumed })
       }
       Progress::Finished { report, consumed } => {
-        let (version, compression) = super::editor::encoding_of(&self.capabilities);
-        let drive = Drive::new(*report, &self.uuid).with_encoding(version, compression);
-        let writer = EditorWriter::new(&self.capabilities, self.most_open);
+        let encoding = super::editor::encoding_of(&self.capabilities, self.is_loopback);
+        let mut drive = Drive::new(*report, &self.uuid).with_encoding(encoding.0, encoding.1);
+        if let Some(copy_step) = self.copy_step {
+          drive = drive.with_copy_step(copy_step);
+        }
+        let writer = EditorWriter::with_encoding(&self.capabilities, self.most_open, encoding);
         self.phase = Phase::Driving(Box::new(drive), writer);
         Ok(Turn::Took { consumed })
       }

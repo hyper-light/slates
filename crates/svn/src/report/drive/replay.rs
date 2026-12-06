@@ -35,13 +35,13 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use super::{
-  Call, Delta, DriveFailure, Halt, LIST_STEP, Owned, OwnedFacts, WindowWork, property_changes,
-  property_list, window_unit,
+  Call, Delta, DriveFailure, Halt, LIST_STEP, Owned, OwnedFacts, STEP_WORK, WindowWork,
+  property_changes, property_list, window_unit_with,
 };
 use crate::authz::{PrincipalRules, may_read};
 use crate::index::{Action, ChangedPath, Index, NodeKind, Revision, Text};
 use crate::reads::{Repository, Wanted};
-use crate::svndiff::{Compression, Version};
+use crate::svndiff::{Compression, Version, WINDOW_LIMIT};
 
 /// A step of `add_subdir`'s listing (A-759): the source's next [`LIST_STEP`] entries in name order, read through the
 /// index's cursor after the last one read, so no step lists a large directory whole.
@@ -134,6 +134,8 @@ pub struct Replay {
   given: Option<Owned>,
   /// The svndiff version and compression its deltas are encoded in (A-751).
   encoding: (Version, Compression),
+  /// Derived copy-slice byte step for delta reads and piece writes (`1..=WINDOW_LIMIT`).
+  copy_step: usize,
 }
 
 /// What [`Replay::next_within`] made.
@@ -170,6 +172,7 @@ impl Replay {
       pending: VecDeque::new(),
       given: None,
       encoding: (Version::Zero, Compression::Stored),
+      copy_step: STEP_WORK,
     }
   }
 
@@ -177,6 +180,13 @@ impl Replay {
   /// stored, unless set).
   pub fn with_encoding(mut self, version: Version, compression: Compression) -> Self {
     self.encoding = (version, compression);
+    self
+  }
+
+  /// Configures the derived copy-slice step size for delta window reads and piece writes.
+  pub fn with_copy_step(mut self, bytes: usize) -> Self {
+    let limit = usize::try_from(WINDOW_LIMIT).unwrap_or(usize::MAX);
+    self.copy_step = bytes.clamp(1, limit);
     self
   }
 
@@ -518,10 +528,11 @@ impl Replay {
       header_sent: &mut sending.header_sent,
     };
     let pending = &mut self.pending;
-    let stepped = window_unit(
+    let stepped = window_unit_with(
       &mut sending.window,
       delta,
       (self.encoding, repository),
+      self.copy_step,
       &mut |write, at, piece| pending.push_back(Owned::DeltaPiece(write, at, piece)),
     );
     // A wait keeps the text being sent, its window's work back in it.

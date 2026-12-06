@@ -35,12 +35,13 @@
 #[cfg(test)]
 mod tests;
 
-use super::drive::Call;
+use super::drive::{COMMITTED_DATE, COMMITTED_REV, Call, ENTRY_UUID, LAST_AUTHOR};
 use crate::handshake::ClientCapabilities;
 use crate::index::{NodeKind, Revision};
 use crate::ra_svn::{self, ItemError, Value};
 use crate::svndiff::{
-  Compression, Encoder, HEADER_LEN, INTEGER_LIMIT, Instruction, SvndiffError, Version, Window,
+  Compression, Encoder, HEADER_LEN, INTEGER_LIMIT, Instruction, SvndiffError, Version,
+  WINDOW_LIMIT, Window,
 };
 
 /// The first letter of a directory's token.
@@ -161,6 +162,173 @@ const GROUP_BITS: u32 = 7;
 /// Format: `notes/svndiff` 37-43, the window header.
 pub(super) const WINDOW_HEADER_INTEGERS: usize = 5;
 
+/// The selector bits for a new-data copy instruction (`0b10 << 6`).
+/// Format: `notes/svndiff` 49, instruction action 2 (copy from new data).
+const NEW_SELECTOR: u8 = 0x80;
+
+/// The maximum inline instruction length encoded in the selector byte's low six bits.
+/// Format: `notes/svndiff` 50-51, 6-bit length field under 64.
+const SHORT_LENGTH_MASK: u8 = 0x3f;
+
+/// The low seven value bits of one svndiff integer byte.
+/// Format: `notes/svndiff` 25-27, seven-bit base-128 groups.
+const GROUP_MASK: u8 = 0x7f;
+
+/// Decimal radix for formatting revision numbers and tokens on the stack.
+/// Format: base-10 ASCII digits `0..=9`.
+const DECIMAL_BASE: u64 = 10;
+
+/// Most decimal digits in a `u64` (`u64::MAX` has 20 digits).
+/// Shape: `floor(log10(u64::MAX)) + 1 = 20`.
+pub(crate) const DECIMAL_DIGITS: usize = 20;
+
+/// Most bytes in a stack-allocated node token (`'d'`/`'c'` + up to 20 decimal digits).
+/// Shape: 1 letter prefix + [`DECIMAL_DIGITS`].
+const TOKEN_BYTES: usize = 1 + DECIMAL_DIGITS;
+
+/// Upper bound on an uncompressed `svndiff0` simple-insertion header chunk: 4-byte `SVN\0` header,
+/// five window header varints (at most 17 bytes for lengths up to [`WINDOW_LIMIT`]), and one
+/// `Instruction::New` (at most 4 bytes), padded to 32 bytes.
+/// Shape: `4 + 17 + 4 = 25 <= 32`.
+pub(crate) const SIMPLE_PREFIX_LIMIT: usize = 32;
+
+/// The `svndiff0` four-byte stream magic header.
+/// Format: `notes/svndiff` 14-16, `"SVN\0"` for version 0.
+const SVNDIFF0_HEADER: [u8; HEADER_LEN] = *b"SVN\0";
+
+/// Stack-allocated editor node token (`'d'` or `'c'` followed by decimal counter), avoiding per-node
+/// heap allocation on checkout and update drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Token {
+  /// UTF-8 ASCII bytes of the token in `bytes[..len]`.
+  bytes: [u8; TOKEN_BYTES],
+  /// Valid byte length (`2..=TOKEN_BYTES`).
+  len: u8,
+}
+
+impl Token {
+  /// Builds `letter` followed by `number` in decimal on the stack.
+  fn new(letter: char, number: u64) -> Self {
+    let mut digits = [0u8; DECIMAL_DIGITS];
+    let formatted = format_decimal(number, &mut digits);
+    let mut bytes = [0u8; TOKEN_BYTES];
+    if let Some(first) = bytes.first_mut() {
+      *first = u8::try_from(letter).unwrap_or(b'd');
+    }
+    let tail_end = 1usize.saturating_add(formatted.len());
+    if let Some(tail) = bytes.get_mut(1..tail_end) {
+      tail.copy_from_slice(formatted);
+    }
+    Self {
+      bytes,
+      len: u8::try_from(tail_end).unwrap_or(1),
+    }
+  }
+
+  /// Token bytes as a slice.
+  fn as_bytes(&self) -> &[u8] {
+    self.bytes.get(..usize::from(self.len)).unwrap_or_default()
+  }
+}
+
+/// Formats `value` in shortest base-10 ASCII inside `digits` and returns the formatted tail slice.
+pub(crate) fn format_decimal(value: u64, digits: &mut [u8; DECIMAL_DIGITS]) -> &[u8] {
+  let mut rest = value;
+  let mut used = 0usize;
+  for slot in digits.iter_mut().rev() {
+    let [low, ..] = rest.wrapping_rem(DECIMAL_BASE).to_le_bytes();
+    *slot = b'0' | low;
+    used = used.saturating_add(1);
+    rest = rest.wrapping_div(DECIMAL_BASE);
+    if rest == 0 {
+      break;
+    }
+  }
+  digits
+    .get(DECIMAL_DIGITS.saturating_sub(used)..)
+    .unwrap_or_default()
+}
+
+/// Encodes `value` in svndiff's big-endian 7-bit continuation format into `buf` at `*len`.
+fn push_svndiff_int(value: u64, buf: &mut [u8], len: &mut usize) -> bool {
+  let mut encoded = [0u8; INTEGER_LIMIT];
+  let mut rest = value;
+  let mut used = 0usize;
+  for slot in encoded.iter_mut().rev() {
+    let [low, ..] = rest.to_le_bytes();
+    *slot = low & GROUP_MASK;
+    used = used.saturating_add(1);
+    rest = rest.wrapping_shr(GROUP_BITS);
+    if rest == 0 {
+      break;
+    }
+  }
+  let slice = encoded
+    .get(INTEGER_LIMIT.saturating_sub(used)..)
+    .unwrap_or_default();
+  let last = slice.len().saturating_sub(1);
+  for (index, &digit) in slice.iter().enumerate() {
+    let Some(slot) = buf.get_mut(*len) else {
+      return false;
+    };
+    *slot = if index < last {
+      digit | CONTINUATION_BIT
+    } else {
+      digit
+    };
+    *len = len.saturating_add(1);
+  }
+  true
+}
+
+/// Encodes the first write of an `svndiff0` simple-insertion window of `length` new bytes
+/// Encodes a single `svndiff0` `Instruction::New` of `target_len` bytes onto the stack.
+fn encode_new_instruction(target_len: u64) -> Option<([u8; INTEGER_LIMIT + 1], usize)> {
+  let mut inst = [0u8; INTEGER_LIMIT + 1];
+  let mut inst_len = 1usize;
+  match u8::try_from(target_len) {
+    Ok(short) if short <= SHORT_LENGTH_MASK => {
+      *inst.first_mut()? = NEW_SELECTOR | short;
+    }
+    _ => {
+      *inst.first_mut()? = NEW_SELECTOR;
+      push_svndiff_int(target_len, &mut inst, &mut inst_len).then_some(())?;
+    }
+  }
+  Some((inst, inst_len))
+}
+
+/// Encodes the `svndiff0` prefix for a single fulltext simple-insertion window of `length` bytes
+/// (`1..=WINDOW_LIMIT`): optional `SVN\0` header, five window integers, and the single
+/// `Instruction::New`, all on the stack with zero heap allocation (`svndiff.c`
+/// `send_simple_insertion_window`).
+pub(crate) fn simple_insertion_prefix(
+  header: bool,
+  length: usize,
+) -> Option<([u8; SIMPLE_PREFIX_LIMIT], usize)> {
+  let target_len = u64::try_from(length)
+    .ok()
+    .filter(|&n| n > 0 && n <= WINDOW_LIMIT)?;
+  let (inst, inst_len) = encode_new_instruction(target_len)?;
+  let mut prefix = [0u8; SIMPLE_PREFIX_LIMIT];
+  let mut prefix_len = 0usize;
+  if header {
+    prefix
+      .get_mut(..HEADER_LEN)?
+      .copy_from_slice(&SVNDIFF0_HEADER);
+    prefix_len = HEADER_LEN;
+  }
+  let inst_len_u64 = u64::try_from(inst_len).ok()?;
+  for field in [0u64, 0u64, target_len, inst_len_u64, target_len] {
+    push_svndiff_int(field, &mut prefix, &mut prefix_len).then_some(())?;
+  }
+  let end = prefix_len.checked_add(inst_len)?;
+  prefix
+    .get_mut(prefix_len..end)?
+    .copy_from_slice(inst.get(..inst_len)?);
+  Some((prefix, end))
+}
+
 /// Why a call could not be written; nothing was appended to the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorRefused {
@@ -193,12 +361,12 @@ enum Phase {
 }
 
 /// A node open now and the token that names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OpenNode {
   /// A directory or a file.
   kind: NodeKind,
   /// Its token, `d` or `c` and its number.
-  token: String,
+  token: Token,
 }
 
 /// Writes one drive's calls as ra_svn's editor commands, holding the tokens of the nodes open.
@@ -228,7 +396,15 @@ impl EditorWriter {
   /// A writer for a client that announced `capabilities`, holding at most `most_open` nodes open at
   /// once (the caller's bound: the depth its drive reaches).
   pub fn new(capabilities: &ClientCapabilities, most_open: usize) -> Self {
-    let (version, compression) = encoding_of(capabilities);
+    Self::with_encoding(capabilities, most_open, encoding_of(capabilities, false))
+  }
+
+  /// A writer using explicit svndiff `encoding` (matching the drive's link-aware encoding choice).
+  pub fn with_encoding(
+    capabilities: &ClientCapabilities,
+    most_open: usize,
+    (version, compression): (Version, Compression),
+  ) -> Self {
     Self {
       version,
       compression,
@@ -272,9 +448,16 @@ impl EditorWriter {
       Call::Delete { path, revision } => self.delete_entry(path, revision, out),
       Call::Absent { kind, path } => self.absent_entry(kind, path, out),
       Call::ChangeProperty { name, value } => self.change_property(name, value, out),
+      Call::EntryProperties {
+        committed_rev,
+        committed_date,
+        last_author,
+        uuid,
+      } => self.entry_properties(committed_rev, committed_date, last_author, uuid, out),
       Call::ApplyTextDelta { base_md5 } => self.apply_text_delta(base_md5, out),
       Call::Window(window) => self.window(window, out),
       Call::DeltaPiece { write, at, bytes } => self.delta_piece((write, at, bytes), out),
+      Call::SimpleInsertion { header, bytes } => self.simple_insertion(header, bytes, out),
       Call::TextDeltaEnd => self.text_delta_end(out),
       Call::CloseFile { md5 } => self.close_file(&md5, out),
       Call::CloseDirectory => self.close_directory(out),
@@ -426,6 +609,28 @@ impl EditorWriter {
     Ok(())
   }
 
+  /// Writes the four `svn:entry:*` properties directly onto the innermost open node with static
+  /// property names and stack decimal formatting (zero heap allocations).
+  fn entry_properties(
+    &self,
+    committed_rev: Revision,
+    committed_date: Option<Option<&[u8]>>,
+    last_author: Option<Option<&[u8]>>,
+    uuid: &[u8],
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let mut digits = [0u8; DECIMAL_DIGITS];
+    let rev_bytes = format_decimal(committed_rev, &mut digits);
+    self.change_property(COMMITTED_REV, Some(rev_bytes), out)?;
+    if let Some(date) = committed_date {
+      self.change_property(COMMITTED_DATE, date, out)?;
+    }
+    if let Some(author) = last_author {
+      self.change_property(LAST_AUTHOR, author, out)?;
+    }
+    self.change_property(ENTRY_UUID, Some(uuid), out)
+  }
+
   /// `apply-textdelta` on the innermost open node, a file, with the base text's MD5 if any.
   fn apply_text_delta(
     &mut self,
@@ -461,9 +666,38 @@ impl EditorWriter {
       .window(window, self.compression, &mut self.window_bytes)
       .map_err(EditorRefused::Window)?;
     for write in window_writes.iter() {
-      chunk(&file.token, write, out)?;
+      chunk(file.token.as_bytes(), write, out)?;
     }
     *delta = writes;
+    Ok(())
+  }
+
+  /// Writes an uncompressed `svndiff0` simple-insertion window directly as `send_simple_insertion_window`'s
+  /// two `textdelta-chunk`s (stack header chunk + raw borrowed `bytes`), avoiding all intermediate
+  /// window buffers and per-piece allocations.
+  fn simple_insertion(
+    &mut self,
+    header: bool,
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let (Phase::Rooted, Some(file), Some(delta)) =
+      (self.phase, self.open.last(), self.delta.as_mut())
+    else {
+      return Err(EditorRefused::OutOfOrder);
+    };
+    if file.kind != NodeKind::File {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    let (prefix, prefix_len) =
+      simple_insertion_prefix(header && !delta.header_written, bytes.len())
+        .ok_or(EditorRefused::Window(SvndiffError::WindowTooLarge))?;
+    let header_chunk = prefix
+      .get(..prefix_len)
+      .ok_or(EditorRefused::Window(SvndiffError::CorruptWindowHeader))?;
+    chunk(file.token.as_bytes(), header_chunk, out)?;
+    chunk(file.token.as_bytes(), bytes, out)?;
+    delta.header_written = true;
     Ok(())
   }
 
@@ -510,7 +744,7 @@ impl EditorWriter {
       return Err(EditorRefused::OutOfOrder);
     }
     if let Some(header) = delta.end() {
-      chunk(&file.token, &header, out)?;
+      chunk(file.token.as_bytes(), &header, out)?;
     }
     out.extend_from_slice(TEXTDELTA_END);
     string(file.token.as_bytes(), out)?;
@@ -577,7 +811,7 @@ impl EditorWriter {
     };
     Ok(OpenNode {
       kind,
-      token: format!("{letter}{}", self.next_token),
+      token: Token::new(letter, self.next_token),
     })
   }
 
@@ -596,19 +830,19 @@ impl EditorWriter {
   }
 
   /// The innermost open node's token when it is a directory, outside a delta.
-  fn directory(&self) -> Result<&str, EditorRefused> {
+  fn directory(&self) -> Result<Token, EditorRefused> {
     let node = self.innermost()?;
     match node.kind {
-      NodeKind::Directory => Ok(&node.token),
+      NodeKind::Directory => Ok(node.token),
       NodeKind::File => Err(EditorRefused::OutOfOrder),
     }
   }
 
   /// The innermost open node's token when it is a file, outside a delta.
-  fn file(&self) -> Result<&str, EditorRefused> {
+  fn file(&self) -> Result<Token, EditorRefused> {
     let node = self.innermost()?;
     match node.kind {
-      NodeKind::File => Ok(&node.token),
+      NodeKind::File => Ok(node.token),
       NodeKind::Directory => Err(EditorRefused::OutOfOrder),
     }
   }
@@ -634,10 +868,15 @@ fn optional_revision(revision: Option<Revision>, out: &mut Vec<u8>) -> Result<()
   Ok(())
 }
 
-/// The svndiff version and compression a client that announced `capabilities` is sent (module documentation, "The
-/// svndiff version"): the drive encodes its deltas in it (A-751) and this writer frames them.
-pub(crate) fn encoding_of(capabilities: &ClientCapabilities) -> (Version, Compression) {
-  if capabilities.accepts_svndiff2 {
+/// The svndiff version and compression a client that announced `capabilities` is sent (module
+/// documentation, "The svndiff version"): uncompressed version 0 on loopback links (where loopback
+/// bandwidth far exceeds LZ4 encode throughput, matching `svnserve -c 0`), and version 2 with LZ4
+/// on non-loopback links when the client accepts `svndiff2` (`svn_ra_svn__svndiff_version`).
+pub(crate) fn encoding_of(
+  capabilities: &ClientCapabilities,
+  is_loopback: bool,
+) -> (Version, Compression) {
+  if !is_loopback && capabilities.accepts_svndiff2 {
     (Version::Two, Compression::Lz4)
   } else {
     (Version::Zero, Compression::Stored)
@@ -645,9 +884,9 @@ pub(crate) fn encoding_of(capabilities: &ClientCapabilities) -> (Version, Compre
 }
 
 /// Appends one `textdelta-chunk` of the file named `token`.
-fn chunk(token: &str, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+fn chunk(token: &[u8], bytes: &[u8], out: &mut Vec<u8>) -> Result<(), EditorRefused> {
   out.extend_from_slice(TEXTDELTA_CHUNK);
-  string(token.as_bytes(), out)?;
+  string(token, out)?;
   string(bytes, out)?;
   out.extend_from_slice(END_COMMAND);
   Ok(())

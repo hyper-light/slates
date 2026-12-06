@@ -773,9 +773,20 @@ enum Stepped {
 /// past `bound_ns` from the greeting, and waited on.
 async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) {
   let mut out = Vec::new();
-  let Ok(connection) = Connection::new(limits, &mut out) else {
+  let Ok(mut connection) = Connection::new(limits, &mut out) else {
     return;
   };
+  let is_loopback = stream
+    .local_addr()
+    .is_ok_and(|addr| addr.ip().is_loopback());
+  connection.set_loopback(is_loopback);
+  if let Some(copy_step) = crate::state::with_state(|state| {
+    usize::try_from(state.config.copy_slice_bytes())
+      .unwrap_or(usize::MAX)
+      .max(1)
+  }) {
+    connection.set_copy_step(copy_step);
+  }
   if stream.write_all(&out).await.is_err() {
     return;
   }

@@ -404,6 +404,20 @@ pub trait Repository: Contents {
   /// Revision `revision`'s properties, every one, in any order; `None` for a revision the green does not hold.
   fn revision_properties(&self, revision: Revision) -> Option<Vec<(&[u8], &[u8])>>;
 
+  /// The value of a single revision property `name` on `revision`, without allocating the whole
+  /// property list when the implementation stores properties indexed by name: `None` when the
+  /// green does not hold `revision`, `Some(None)` when `revision` exists without `name`, and
+  /// `Some(Some(value))` when present.
+  fn revision_property(&self, revision: Revision, name: &[u8]) -> Option<Option<&[u8]>> {
+    let properties = self.revision_properties(revision)?;
+    Some(
+      properties
+        .into_iter()
+        .find(|(held, _)| *held == name)
+        .map(|(_, value)| value),
+    )
+  }
+
   /// The property list held as `identity`, every property, in any order; `None` when the green does not hold it.
   fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>>;
 

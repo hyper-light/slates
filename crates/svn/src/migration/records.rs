@@ -1177,6 +1177,11 @@ impl ReadSource for Repository {
     )
   }
 
+  fn revision_property(&self, revision: Revision, name: &[u8]) -> Option<Option<&[u8]>> {
+    let properties = Repository::revision_properties(self, revision)?;
+    Some(properties.get(name).map(Vec::as_slice))
+  }
+
   fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {
     self.content(identity).and_then(entries)
   }
@@ -1349,6 +1354,10 @@ impl<T: TextSource + ?Sized> Contents for WithTexts<'_, T> {
 impl<T: TextSource + ?Sized> ReadSource for WithTexts<'_, T> {
   fn revision_properties(&self, revision: Revision) -> Option<Vec<(&[u8], &[u8])>> {
     ReadSource::revision_properties(self.records, revision)
+  }
+
+  fn revision_property(&self, revision: Revision, name: &[u8]) -> Option<Option<&[u8]>> {
+    ReadSource::revision_property(self.records, revision, name)
   }
 
   fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {

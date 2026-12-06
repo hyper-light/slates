@@ -56,7 +56,8 @@ use super::response::Body;
 use super::xml::{Base64Stream, base64_lines, is_xml_safe, quote};
 use super::{DavRefusal, RevisionArg};
 use crate::index::{NodeKind, Revision};
-use crate::report::drive::{Call, Facts};
+use crate::report::drive::{COMMITTED_DATE, COMMITTED_REV, Call, ENTRY_UUID, Facts, LAST_AUTHOR};
+use crate::report::editor::{DECIMAL_DIGITS, format_decimal, simple_insertion_prefix};
 use crate::svndiff::{Compression, Encoder, Version, Window};
 
 /// The XML declaration and `DEBUG_CR` an answer begins with.
@@ -253,9 +254,16 @@ impl Drive {
       Call::Delete { path, revision } => self.delete_entry(path, revision),
       Call::Absent { kind, path } => self.absent(kind, path),
       Call::ChangeProperty { name, value } => self.change_property(name, value),
+      Call::EntryProperties {
+        committed_rev,
+        committed_date,
+        last_author,
+        uuid,
+      } => self.entry_properties(committed_rev, committed_date, last_author, uuid),
       Call::ApplyTextDelta { base_md5 } => self.apply_textdelta(base_md5),
       Call::Window(window) => self.window(window),
       Call::DeltaPiece { bytes, .. } => self.delta_piece(bytes),
+      Call::SimpleInsertion { header, bytes } => self.simple_insertion(header, bytes),
       Call::TextDeltaEnd => self.textdelta_end(),
       Call::CloseFile { md5 } => self.close_file(md5),
       Call::CloseDirectory => self.close_directory(),
@@ -371,6 +379,38 @@ impl Drive {
       )),
       Answer::Replay => Ok(()),
     }
+  }
+
+  /// Emits the four `svn:entry:*` properties on the innermost open node via stack decimal
+  /// formatting, matching [`Self::change_property`] byte for byte.
+  fn entry_properties(
+    &mut self,
+    committed_rev: Revision,
+    committed_date: Option<Option<&[u8]>>,
+    last_author: Option<Option<&[u8]>>,
+    uuid: &[u8],
+  ) -> Result<(), DavRefusal> {
+    let mut digits = [0u8; DECIMAL_DIGITS];
+    let rev_bytes = format_decimal(committed_rev, &mut digits);
+    self.change_property(COMMITTED_REV, Some(rev_bytes))?;
+    if let Some(date) = committed_date {
+      self.change_property(COMMITTED_DATE, date)?;
+    }
+    if let Some(author) = last_author {
+      self.change_property(LAST_AUTHOR, author)?;
+    }
+    self.change_property(ENTRY_UUID, Some(uuid))
+  }
+
+  /// Writes one uncompressed `svndiff0` simple-insertion window directly into the base64 stream.
+  fn simple_insertion(&mut self, header: bool, bytes: &[u8]) -> Result<(), DavRefusal> {
+    let (prefix, prefix_len) =
+      simple_insertion_prefix(header, bytes.len()).ok_or_else(|| DavRefusal::Unwritable {
+        what: "svndiff simple insertion",
+        value: bytes.len().to_string(),
+      })?;
+    self.delta_piece(prefix.get(..prefix_len).unwrap_or_default())?;
+    self.delta_piece(bytes)
   }
 
   /// Sets a property of the node open last, or removes it when there is no value (`change_dir_prop`,

@@ -190,15 +190,18 @@ impl Connection {
               }
             }
           }
-          let (version, compression) = crate::report::editor::encoding_of(&capabilities);
-          let replay = Replay::new(
+          let encoding = crate::report::editor::encoding_of(&capabilities, self.is_loopback);
+          let mut replay = Replay::new(
             replaying.next,
             &base,
             replaying.low_water_mark,
             replaying.send_deltas,
           )
-          .with_encoding(version, compression);
-          let writer = EditorWriter::new(&capabilities, most_open);
+          .with_encoding(encoding.0, encoding.1);
+          if let Some(copy_step) = self.copy_step {
+            replay = replay.with_copy_step(copy_step);
+          }
+          let writer = EditorWriter::with_encoding(&capabilities, most_open, encoding);
           replaying.stage = Stage::Drive(Box::new((replay, writer)));
         }
         Stage::Drive(mut driving) => {

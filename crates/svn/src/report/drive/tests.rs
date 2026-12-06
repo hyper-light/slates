@@ -59,13 +59,59 @@ fn run(drive: &mut Drive, index: &Index, green: &Green, locks: &LockTable) -> Ve
     match call {
       Call::ApplyTextDelta { base_md5 } => delta = Some((base_md5, Vec::new())),
       Call::DeltaPiece { bytes, .. } => delta.as_mut().unwrap().1.extend_from_slice(bytes),
+      Call::SimpleInsertion { header, bytes } => {
+        let (prefix, len) =
+          crate::report::editor::simple_insertion_prefix(header, bytes.len()).unwrap();
+        let stream = &mut delta.as_mut().unwrap().1;
+        stream.extend_from_slice(&prefix[..len]);
+        stream.extend_from_slice(bytes);
+      }
       Call::TextDeltaEnd => {
         let (base, stream) = delta.take().unwrap();
         calls.push(Written::Delta(base, 0, windows_of(&stream)));
       }
+      Call::EntryProperties {
+        committed_rev,
+        committed_date,
+        last_author,
+        uuid,
+      } => {
+        push_entry_props(&mut calls, committed_rev, committed_date, last_author, uuid);
+      }
       other => calls.push(owned(other)),
     }
   }
+}
+
+/// Expands [`Call::EntryProperties`] into its four equivalent `ChangeProperty` records for oracle
+/// comparison against stock `svnserve` recordings.
+fn push_entry_props(
+  calls: &mut Vec<Written>,
+  committed_rev: Revision,
+  committed_date: Option<Option<&[u8]>>,
+  last_author: Option<Option<&[u8]>>,
+  uuid: &[u8],
+) {
+  calls.push(Written::ChangeProperty(
+    COMMITTED_REV.to_owned(),
+    Some(committed_rev.to_string().into_bytes()),
+  ));
+  if let Some(date) = committed_date {
+    calls.push(Written::ChangeProperty(
+      COMMITTED_DATE.to_owned(),
+      date.map(<[u8]>::to_vec),
+    ));
+  }
+  if let Some(author) = last_author {
+    calls.push(Written::ChangeProperty(
+      LAST_AUTHOR.to_owned(),
+      author.map(<[u8]>::to_vec),
+    ));
+  }
+  calls.push(Written::ChangeProperty(
+    ENTRY_UUID.to_owned(),
+    Some(uuid.to_vec()),
+  ));
 }
 
 /// The windows of a delta's svndiff stream as the drive sent it in pieces (A-751): none for a delta
@@ -370,9 +416,24 @@ fn run_paused(
       Next::Call(Call::DeltaPiece { bytes, .. }) => {
         delta.as_mut().unwrap().1.extend_from_slice(bytes);
       }
+      Next::Call(Call::SimpleInsertion { header, bytes }) => {
+        let (prefix, len) =
+          crate::report::editor::simple_insertion_prefix(header, bytes.len()).unwrap();
+        let stream = &mut delta.as_mut().unwrap().1;
+        stream.extend_from_slice(&prefix[..len]);
+        stream.extend_from_slice(bytes);
+      }
       Next::Call(Call::TextDeltaEnd) => {
         let (base, stream) = delta.take().unwrap();
         calls.push(Written::Delta(base, 0, windows_of(&stream)));
+      }
+      Next::Call(Call::EntryProperties {
+        committed_rev,
+        committed_date,
+        last_author,
+        uuid,
+      }) => {
+        push_entry_props(&mut calls, committed_rev, committed_date, last_author, uuid);
       }
       Next::Call(call) => calls.push(owned(call)),
     }
@@ -578,6 +639,7 @@ fn a_large_texts_windows_are_driven_with_no_step_past_its_budget() {
         Drive::new(trunk_report(from, 6, false), b"u").with_encoding(encoding.0, encoding.1);
       let (mut most, mut window_steps, mut largest_piece) = (0usize, 0usize, 0usize);
       let (mut streams, mut stream) = (Vec::new(), None::<Vec<u8>>);
+      let direct_before = DIRECT_SVNDIFF0_WINDOWS.load(Ordering::Relaxed);
       take_most_window_units();
       loop {
         let next = drive.next(&sources, 1);
@@ -591,23 +653,48 @@ fn a_large_texts_windows_are_driven_with_no_step_past_its_budget() {
             largest_piece = largest_piece.max(bytes.len());
             stream.as_mut().unwrap().extend_from_slice(bytes);
           }
+          Next::Call(Call::SimpleInsertion { header, bytes }) => {
+            let (prefix, len) =
+              crate::report::editor::simple_insertion_prefix(header, bytes.len()).unwrap();
+            let buf = stream.as_mut().unwrap();
+            buf.extend_from_slice(&prefix[..len]);
+            buf.extend_from_slice(bytes);
+          }
           Next::Call(Call::TextDeltaEnd) => streams.push(stream.take().unwrap()),
           _ => {}
         }
       }
-      assert!(
-        streams.contains(&expected),
-        "r{from}, {encoding:?}: big.txt's stream"
-      );
-      assert_eq!(
-        (
-          most <= WINDOW_STEP_UNITS,
-          largest_piece <= STEP_WORK,
-          window_steps >= six.len() / STEP_WORK
-        ),
-        (true, true, true),
-        "r{from}, {encoding:?}: most units {most}, largest piece {largest_piece}, window steps {window_steps}"
-      );
+      let direct_after = DIRECT_SVNDIFF0_WINDOWS.load(Ordering::Relaxed);
+      if base.is_none() && encoding == (Version::Zero, Compression::Stored) {
+        assert!(
+          direct_after > direct_before,
+          "r{from}, {encoding:?}: direct svndiff0 fulltext fast path must fire"
+        );
+        assert!(
+          streams.iter().any(|s| {
+            crate::svndiff::decode_all(s)
+              .ok()
+              .filter(|(ver, _)| *ver == Version::Zero)
+              .and_then(|(_, wins)| crate::svndiff::apply_all(&[], &wins).ok())
+              .is_some_and(|plain| plain == six)
+          }),
+          "r{from}, {encoding:?}: direct svndiff0 fulltext must decode to big.txt byte-for-byte"
+        );
+      } else {
+        assert!(
+          streams.contains(&expected),
+          "r{from}, {encoding:?}: big.txt's stream"
+        );
+        assert_eq!(
+          (
+            most <= WINDOW_STEP_UNITS,
+            largest_piece <= STEP_WORK,
+            window_steps >= six.len() / STEP_WORK
+          ),
+          (true, true, true),
+          "r{from}, {encoding:?}: most units {most}, largest piece {largest_piece}, window steps {window_steps}"
+        );
+      }
     }
   }
 }
@@ -927,13 +1014,195 @@ fn a_drive_that_waits_for_its_texts_pieces_makes_the_same_calls() {
     match call {
       Call::ApplyTextDelta { base_md5 } => delta = Some((base_md5, Vec::new())),
       Call::DeltaPiece { bytes, .. } => delta.as_mut().unwrap().1.extend_from_slice(bytes),
+      Call::SimpleInsertion { header, bytes } => {
+        let (prefix, len) =
+          crate::report::editor::simple_insertion_prefix(header, bytes.len()).unwrap();
+        let stream = &mut delta.as_mut().unwrap().1;
+        stream.extend_from_slice(&prefix[..len]);
+        stream.extend_from_slice(bytes);
+      }
       Call::TextDeltaEnd => {
         let (base, stream) = delta.take().unwrap();
         calls.push(Written::Delta(base, 0, windows_of(&stream)));
+      }
+      Call::EntryProperties {
+        committed_rev,
+        committed_date,
+        last_author,
+        uuid,
+      } => {
+        push_entry_props(&mut calls, committed_rev, committed_date, last_author, uuid);
       }
       other => calls.push(owned(other)),
     }
   }
   assert!(waits >= 2, "the drive waited {waits} times");
   assert_eq!(calls, whole);
+}
+
+/// Commit 1 parity & non-vacuity test: direct `svndiff0` fulltext streaming decodes to byte-exact
+/// parity with `svndiff2` + LZ4, increments `DIRECT_SVNDIFF0_WINDOWS`, and loopback `encoding_of`
+/// One streamed file delta captured in tests: optional base MD5 and raw svndiff bytes.
+type CapturedStream = (Option<[u8; 16]>, Vec<u8>);
+
+/// Drives a `trunk_report(from, 6, false)` with `encoding` and optional `copy_step`, returning the
+/// encoded editor wire bytes and each file's `(base_md5, raw_svndiff_stream)`.
+fn collect_svndiff_streams(
+  sources: &Sources<'_, Green>,
+  caps: &crate::handshake::ClientCapabilities,
+  from: Revision,
+  encoding: (Version, Compression),
+  copy_step: Option<usize>,
+) -> (Vec<u8>, Vec<CapturedStream>) {
+  let mut drive =
+    Drive::new(trunk_report(from, 6, false), b"u").with_encoding(encoding.0, encoding.1);
+  if let Some(step) = copy_step {
+    drive = drive.with_copy_step(step);
+  }
+  let mut writer = EditorWriter::with_encoding(caps, MOST_OPEN, encoding);
+  let mut wire = Vec::new();
+  let mut streams: Vec<CapturedStream> = Vec::new();
+  let mut cur: Option<CapturedStream> = None;
+  loop {
+    match drive.next(sources, 1) {
+      Next::Ended => break,
+      Next::Paused => continue,
+      Next::Waiting(w) => panic!("unexpected wait {w:?}"),
+      Next::Call(call) => {
+        writer.write(&call, &mut wire).unwrap();
+        match call {
+          Call::ApplyTextDelta { base_md5 } => cur = Some((base_md5, Vec::new())),
+          Call::DeltaPiece { bytes, .. } => cur.as_mut().unwrap().1.extend_from_slice(bytes),
+          Call::SimpleInsertion { header, bytes } => {
+            let (prefix, len) =
+              crate::report::editor::simple_insertion_prefix(header, bytes.len()).unwrap();
+            let buf = &mut cur.as_mut().unwrap().1;
+            buf.extend_from_slice(&prefix[..len]);
+            buf.extend_from_slice(bytes);
+          }
+          Call::TextDeltaEnd => streams.push(cur.take().unwrap()),
+          _ => {}
+        }
+      }
+    }
+  }
+  (wire, streams)
+}
+
+/// Decodes and asserts byte-for-byte parity between two sets of svndiff streams (`v0` vs `v2`).
+fn assert_stream_parity(
+  by_md5: &std::collections::BTreeMap<[u8; 16], Vec<u8>>,
+  streams_v0: &[(Option<[u8; 16]>, Vec<u8>)],
+  streams_v2: &[(Option<[u8; 16]>, Vec<u8>)],
+  expected_fulltext: &[u8],
+) {
+  assert_eq!(streams_v0.len(), streams_v2.len());
+  let mut saw_fulltext = false;
+  for ((b0, s0), (b2, s2)) in streams_v0.iter().zip(streams_v2) {
+    assert_eq!(b0, b2);
+    let base_bytes = b0.map_or(&[][..], |md5| by_md5[&md5].as_slice());
+    let (v0, w0) = crate::svndiff::decode_all(s0).unwrap();
+    let (v2, w2) = crate::svndiff::decode_all(s2).unwrap();
+    assert_eq!(v0, Version::Zero);
+    assert_eq!(v2, Version::Two);
+    let plain0 = crate::svndiff::apply_all(base_bytes, &w0).unwrap();
+    let plain2 = crate::svndiff::apply_all(base_bytes, &w2).unwrap();
+    assert_eq!(plain0, plain2);
+    if b0.is_none() && plain0 == expected_fulltext {
+      saw_fulltext = true;
+    }
+  }
+  assert!(
+    saw_fulltext,
+    "must stream big.txt fulltext with exact parity"
+  );
+}
+
+/// selects `(Version::Zero, Compression::Stored)` while non-loopback keeps `(Version::Two, Lz4)`.
+/// Also verifies slice-sized delta steps (`with_copy_step`) match the 1 KiB path byte-for-byte.
+#[test]
+fn direct_svndiff0_fulltext_and_slice_deltas_match_svndiff2_byte_for_byte() {
+  use crate::handshake::ClientCapabilities;
+  use crate::report::editor::encoding_of;
+
+  let svndiff2_caps = ClientCapabilities {
+    accepts_svndiff2: true,
+    ..ClientCapabilities::default()
+  };
+  assert_eq!(
+    encoding_of(&svndiff2_caps, true),
+    (Version::Zero, Compression::Stored)
+  );
+  assert_eq!(
+    encoding_of(&svndiff2_caps, false),
+    (Version::Two, Compression::Lz4)
+  );
+  assert_eq!(
+    encoding_of(&ClientCapabilities::default(), false),
+    (Version::Zero, Compression::Stored)
+  );
+
+  let (index, green, five, six) = big_texts();
+  let locks = LockTable::new();
+  let sources = Sources {
+    index: &index,
+    repository: &green,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let by_md5 = texts_by_md5(&green);
+
+  // Fulltext + mixed report (r4 -> r6): direct svndiff0 vs svndiff2+LZ4 decoded payload parity + non-vacuity.
+  let before = DIRECT_SVNDIFF0_WINDOWS.load(Ordering::Relaxed);
+  let (_, streams_v0) = collect_svndiff_streams(
+    &sources,
+    &svndiff2_caps,
+    4,
+    (Version::Zero, Compression::Stored),
+    Some(65_536),
+  );
+  assert!(
+    DIRECT_SVNDIFF0_WINDOWS.load(Ordering::Relaxed) > before,
+    "DIRECT_SVNDIFF0_WINDOWS must increment on fulltext svndiff0 checkout"
+  );
+  let (_, streams_v2) = collect_svndiff_streams(
+    &sources,
+    &svndiff2_caps,
+    4,
+    (Version::Two, Compression::Lz4),
+    Some(65_536),
+  );
+  assert_stream_parity(&by_md5, &streams_v0, &streams_v2, &six);
+
+  // Delta (r5 -> r6): slice-sized copy_step (65536) produces byte-exact wire output matching 1 KiB.
+  let (wire_1k, streams_1k) = collect_svndiff_streams(
+    &sources,
+    &svndiff2_caps,
+    5,
+    (Version::Zero, Compression::Stored),
+    None,
+  );
+  let (wire_64k, streams_64k) = collect_svndiff_streams(
+    &sources,
+    &svndiff2_caps,
+    5,
+    (Version::Zero, Compression::Stored),
+    Some(65_536),
+  );
+  assert_eq!(streams_1k, streams_64k);
+  assert_eq!(wire_1k, wire_64k);
+  let (_, w_delta) = crate::svndiff::decode_all(
+    &streams_64k
+      .iter()
+      .find(|(b, s)| {
+        b.is_some()
+          && crate::svndiff::apply_all(&five, &crate::svndiff::decode_all(s).unwrap().1).ok()
+            == Some(six.clone())
+      })
+      .expect("delta stream for big.txt")
+      .1,
+  )
+  .unwrap();
+  assert_eq!(crate::svndiff::apply_all(&five, &w_delta).unwrap(), six);
 }

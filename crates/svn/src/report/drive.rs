@@ -72,8 +72,14 @@ use crate::reads::{Repository, Wanted};
 use crate::svndiff::{
   Compression, Encoder, Instruction, Made, Version, WINDOW_LIMIT, Window, WindowMaking,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Non-vacuity counter: uncompressed `svndiff0` fulltext simple-insertion windows streamed directly
+/// from borrowed repository bytes without intermediate `WindowWork` / `piece_of` copies.
+pub static DIRECT_SVNDIFF0_WINDOWS: AtomicU64 = AtomicU64::new(0);
 
 /// The facts of the node an [`Call::OpenRoot`], [`Call::Open`] or [`Call::Add`] names, as the
 /// repository holds them in the drive's target revision: what a protocol derives its own words from
@@ -147,6 +153,19 @@ pub enum Call<'a> {
     /// Its new value; none removes it.
     value: Option<&'a [u8]>,
   },
+  /// The four `svn:entry:*` properties of the innermost open node (`committed-rev`,
+  /// `committed-date`, `last-author`, `uuid`), emitted together without per-property heap
+  /// allocation.
+  EntryProperties {
+    /// `svn:entry:committed-rev`.
+    committed_rev: Revision,
+    /// `svn:entry:committed-date`: `Some(Some)` sets, `Some(None)` removes, `None` omits.
+    committed_date: Option<Option<&'a [u8]>>,
+    /// `svn:entry:last-author`: `Some(Some)` sets, `Some(None)` removes, `None` omits.
+    last_author: Option<Option<&'a [u8]>>,
+    /// `svn:entry:uuid`.
+    uuid: &'a [u8],
+  },
   /// `apply_textdelta` on the innermost open node, a file: its windows follow.
   ApplyTextDelta {
     /// The MD5 of the text the delta applies to; none for an added file's first text.
@@ -168,6 +187,14 @@ pub enum Call<'a> {
     /// The piece.
     bytes: &'a [u8],
   },
+  /// One uncompressed `svndiff0` simple-insertion window of a fulltext file, emitted directly from
+  /// borrowed repository bytes without intermediate copying or per-1KiB fragmentation.
+  SimpleInsertion {
+    /// Whether the 4-byte `SVN\0` svndiff0 stream header precedes the window.
+    header: bool,
+    /// The raw target bytes (`1..=WINDOW_LIMIT`).
+    bytes: &'a [u8],
+  },
   /// The end of the open delta: the window handler's last call, with no window.
   TextDeltaEnd,
   /// `close_file` on the innermost open node, a file.
@@ -185,19 +212,19 @@ pub enum Call<'a> {
 
 /// `svn:entry:committed-rev`, the revision a node was created in.
 /// Format: `svn_props.h` `SVN_PROP_ENTRY_COMMITTED_REV`.
-const COMMITTED_REV: &str = "svn:entry:committed-rev";
+pub(crate) const COMMITTED_REV: &str = "svn:entry:committed-rev";
 
 /// `svn:entry:committed-date`, that revision's date.
 /// Format: `svn_props.h` `SVN_PROP_ENTRY_COMMITTED_DATE`.
-const COMMITTED_DATE: &str = "svn:entry:committed-date";
+pub(crate) const COMMITTED_DATE: &str = "svn:entry:committed-date";
 
 /// `svn:entry:last-author`, that revision's author.
 /// Format: `svn_props.h` `SVN_PROP_ENTRY_LAST_AUTHOR`.
-const LAST_AUTHOR: &str = "svn:entry:last-author";
+pub(crate) const LAST_AUTHOR: &str = "svn:entry:last-author";
 
 /// `svn:entry:uuid`, the repository's identity.
 /// Format: `svn_props.h` `SVN_PROP_ENTRY_UUID`.
-const ENTRY_UUID: &str = "svn:entry:uuid";
+pub(crate) const ENTRY_UUID: &str = "svn:entry:uuid";
 
 /// `svn:entry:lock-token`, removed from a file whose lock is gone.
 /// Format: `svn_props.h` `SVN_PROP_ENTRY_LOCK_TOKEN`.
@@ -524,8 +551,10 @@ struct EntryUpdate {
 /// Where a directory's comparison stands (`delta_dirs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectoryPhase {
-  /// Its properties are next.
-  Properties,
+  /// Its `svn:entry:*` properties are next (emitted zero-alloc via [`Call::EntryProperties`]).
+  EntryProperties,
+  /// Its own user properties are next.
+  UserProperties,
   /// Its entries are being read, [`LIST_STEP`] a step (A-759).
   Listing,
   /// The report's paths beneath it are next.
@@ -580,7 +609,7 @@ impl DirectoryFrame {
       start_empty,
       wc_depth: entry.wc_depth,
       requested_depth: entry.requested_depth,
-      phase: DirectoryPhase::Properties,
+      phase: DirectoryPhase::EntryProperties,
       s_entries: BTreeMap::new(),
       t_entries: BTreeMap::new(),
       deleted_after: None,
@@ -593,8 +622,10 @@ impl DirectoryFrame {
 /// Where a file's sending stands (`delta_files`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilePhase {
-  /// Its properties are next.
-  Properties,
+  /// Its `svn:entry:*` properties are next (emitted zero-alloc via [`Call::EntryProperties`]).
+  EntryProperties,
+  /// Its lock-token removal and user properties are next.
+  UserProperties,
   /// Whether its text is sent is next.
   Text,
   /// Its next window is next.
@@ -741,6 +772,24 @@ pub struct Drive {
   failure: Option<DriveFailure>,
   /// The svndiff version and compression its deltas are encoded in.
   encoding: (Version, Compression),
+  /// Derived copy-slice size (`1..=WINDOW_LIMIT`) for delta reads and piece writes.
+  copy_step: usize,
+  /// Reusable scratch buffer for owned fulltext runs or multi-part delta writes, eliminating
+  /// per-piece `Vec` heap allocations.
+  direct_scratch: Vec<u8>,
+}
+
+/// Direct zero-allocation call available at the top frame of [`Drive::frames`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectStep {
+  /// File `svn:entry:*` properties borrowed directly from repository and UUID.
+  FileEntryProperties,
+  /// Directory `svn:entry:*` properties borrowed directly from repository and UUID.
+  DirectoryEntryProperties,
+  /// Uncompressed `svndiff0` fulltext window borrowed directly from repository bytes.
+  SimpleInsertion,
+  /// Piece of an already-made delta window emitted into [`Drive::direct_scratch`].
+  MadeDeltaPiece,
 }
 
 impl Drive {
@@ -767,6 +816,8 @@ impl Drive {
       ended: false,
       failure: None,
       encoding: (Version::Zero, Compression::Stored),
+      copy_step: STEP_WORK,
+      direct_scratch: Vec::new(),
     }
   }
 
@@ -777,13 +828,22 @@ impl Drive {
     self
   }
 
+  /// Sets the derived copy-slice byte step (clamped to `1..=WINDOW_LIMIT`) for delta window reads
+  /// and piece writes, replacing the 1 KiB default when a live shard supplies its measured copy
+  /// slice.
+  pub fn with_copy_step(mut self, bytes: usize) -> Self {
+    let limit = usize::try_from(WINDOW_LIMIT).unwrap_or(usize::MAX);
+    self.copy_step = bytes.clamp(1, limit);
+    self
+  }
+
   /// The next call, made within `steps` steps of the walk; [`Next::Paused`] when they are spent
   /// first, [`Next::Ended`] after the last call.
-  pub fn next<R: Repository + ?Sized>(
-    &mut self,
-    sources: &Sources<'_, R>,
+  pub fn next<'a, R: Repository + ?Sized>(
+    &'a mut self,
+    sources: &'a Sources<'a, R>,
     steps: usize,
-  ) -> Next<'_> {
+  ) -> Next<'a> {
     self.current = None;
     let mut left = steps;
     while self.pending.is_empty() && !self.ended {
@@ -791,6 +851,10 @@ impl Drive {
         return Next::Paused;
       };
       left = rest;
+      self.advance_empty_fulltext_window();
+      if let Some(kind) = self.peek_direct_step() {
+        return self.emit_direct_step(kind, sources);
+      }
       match self.step(sources) {
         Ok(()) => {}
         Err(Halt::Failed(failure)) => self.fail(failure),
@@ -802,6 +866,230 @@ impl Drive {
       .current
       .as_ref()
       .map_or(Next::Ended, |owned| Next::Call(owned.lent()))
+  }
+
+  /// Transitions an active fulltext file whose text has reached its end to [`FilePhase::End`] so
+  /// [`Self::peek_direct_step`] only advertises non-empty windows.
+  fn advance_empty_fulltext_window(&mut self) {
+    if let Some(Frame::File(file)) = self.frames.last_mut()
+      && file.phase == FilePhase::Windows
+      && file.window.is_none()
+      && file.target.text.is_none_or(|text| file.sent >= text.size)
+    {
+      file.phase = FilePhase::End;
+    }
+  }
+
+  /// Inspects the top frame for a direct zero-allocation call ([`DirectStep`]).
+  fn peek_direct_step(&self) -> Option<DirectStep> {
+    match self.frames.last()? {
+      Frame::Directory(dir) if dir.phase == DirectoryPhase::EntryProperties => {
+        Some(DirectStep::DirectoryEntryProperties)
+      }
+      Frame::File(file) if file.phase == FilePhase::EntryProperties => {
+        Some(DirectStep::FileEntryProperties)
+      }
+      Frame::File(file) if file.phase == FilePhase::Windows => self.peek_file_window_step(file),
+      _ => None,
+    }
+  }
+
+  /// Checks whether `file` at [`FilePhase::Windows`] can emit a direct simple-insertion window or a
+  /// zero-alloc made delta piece.
+  fn peek_file_window_step(&self, file: &FileFrame) -> Option<DirectStep> {
+    if file.source.is_none()
+      && self.encoding == (Version::Zero, Compression::Stored)
+      && file.window.is_none()
+      && file.target.text.is_some_and(|text| file.sent < text.size)
+    {
+      return Some(DirectStep::SimpleInsertion);
+    }
+    if file
+      .window
+      .as_ref()
+      .and_then(|work| work.making.as_ref())
+      .and_then(WindowMaking::made)
+      .is_some()
+    {
+      return Some(DirectStep::MadeDeltaPiece);
+    }
+    None
+  }
+
+  /// Executes the direct zero-allocation step selected by [`Self::peek_direct_step`].
+  fn emit_direct_step<'a, R: Repository + ?Sized>(
+    &'a mut self,
+    kind: DirectStep,
+    sources: &'a Sources<'a, R>,
+  ) -> Next<'a> {
+    match kind {
+      DirectStep::FileEntryProperties => self.emit_file_entry_properties(sources),
+      DirectStep::DirectoryEntryProperties => self.emit_directory_entry_properties(sources),
+      DirectStep::SimpleInsertion => self.emit_simple_insertion(sources),
+      DirectStep::MadeDeltaPiece => self.emit_made_delta_piece(),
+    }
+  }
+
+  /// Fails the drive and yields [`Call::AbortEdit`] directly from a direct step.
+  fn fail_direct(&mut self, failure: DriveFailure) -> Next<'_> {
+    self.fail(failure);
+    self.current = self.pending.pop_front();
+    self
+      .current
+      .as_ref()
+      .map_or(Next::Ended, |owned| Next::Call(owned.lent()))
+  }
+
+  /// Emits [`Call::EntryProperties`] for the top file frame with zero heap allocations.
+  fn emit_file_entry_properties<'a, R: Repository + ?Sized>(
+    &'a mut self,
+    sources: &'a Sources<'a, R>,
+  ) -> Next<'a> {
+    let Some(Frame::File(file)) = self.frames.last_mut() else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let created = file.target.created;
+    let has_source = file.s_path.is_some();
+    let Ok(revprops) = entry_revprops(sources, created, has_source) else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let (committed_date, last_author) = (revprops.committed_date, revprops.last_author);
+    file.phase = if !has_source
+      && file.lock_token.is_none()
+      && file.target.properties == PropertyList::Empty
+    {
+      FilePhase::Text
+    } else {
+      FilePhase::UserProperties
+    };
+    Next::Call(Call::EntryProperties {
+      committed_rev: created,
+      committed_date,
+      last_author,
+      uuid: &self.uuid,
+    })
+  }
+
+  /// Emits [`Call::EntryProperties`] for the top directory frame with zero heap allocations.
+  fn emit_directory_entry_properties<'a, R: Repository + ?Sized>(
+    &'a mut self,
+    sources: &'a Sources<'a, R>,
+  ) -> Next<'a> {
+    let Some(Frame::Directory(directory)) = self.frames.last_mut() else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let target = match dirent(sources, &directory.t_path, self.target_revision) {
+      Ok(Some(target)) => target,
+      Ok(None) => return self.fail_direct(DriveFailure::corrupt()),
+      Err(failure) => return self.fail_direct(failure),
+    };
+    let has_source = !directory.start_empty && directory.s_path.is_some();
+    let Ok(revprops) = entry_revprops(sources, target.created, has_source) else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let (committed_date, last_author) = (revprops.committed_date, revprops.last_author);
+    if !has_source && target.properties == PropertyList::Empty {
+      advance_directory_past_properties(directory);
+    } else {
+      directory.phase = DirectoryPhase::UserProperties;
+    }
+    Next::Call(Call::EntryProperties {
+      committed_rev: target.created,
+      committed_date,
+      last_author,
+      uuid: &self.uuid,
+    })
+  }
+
+  /// Streams one `svndiff0` fulltext window directly from `sources.repository.text` without
+  /// `WindowWork`, `WindowMaking::Fresh`, or per-1KiB `piece_of` allocations.
+  fn emit_simple_insertion<'a, R: Repository + ?Sized>(
+    &'a mut self,
+    sources: &'a Sources<'a, R>,
+  ) -> Next<'a> {
+    let Some(Frame::File(file)) = self.frames.last_mut() else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let Some(text) = file.target.text.filter(|text| file.sent < text.size) else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let Some(run) = sources
+      .repository
+      .text(&text.identity, file.sent)
+      .filter(|run| !run.is_empty())
+    else {
+      if sources.repository.fetchable(&text.identity, file.sent) {
+        return Next::Waiting(Wanted {
+          text: text.identity,
+          offset: file.sent,
+        });
+      }
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let remaining = usize::try_from(text.size.saturating_sub(file.sent)).unwrap_or(usize::MAX);
+    let cap = usize::try_from(WINDOW_LIMIT).unwrap_or(usize::MAX);
+    let take = run.len().min(remaining).min(cap);
+    let Ok(take_u64) = u64::try_from(take) else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let header = !file.header_sent;
+    file.header_sent = true;
+    file.sent = file.sent.saturating_add(take_u64);
+    if file.sent >= text.size {
+      file.phase = FilePhase::End;
+    }
+    DIRECT_SVNDIFF0_WINDOWS.fetch_add(1, Ordering::Relaxed);
+    match run {
+      Cow::Borrowed(slice) => Next::Call(Call::SimpleInsertion {
+        header,
+        bytes: slice.get(..take).unwrap_or_default(),
+      }),
+      Cow::Owned(bytes) => {
+        self.direct_scratch.clear();
+        self
+          .direct_scratch
+          .extend_from_slice(bytes.get(..take).unwrap_or_default());
+        Next::Call(Call::SimpleInsertion {
+          header,
+          bytes: &self.direct_scratch,
+        })
+      }
+    }
+  }
+
+  /// Emits up to `self.copy_step` bytes of a made delta window's current write directly via
+  /// [`Self::direct_scratch`] with zero per-piece heap allocation.
+  fn emit_made_delta_piece(&mut self) -> Next<'_> {
+    let Some(Frame::File(file)) = self.frames.last_mut() else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let Some(work) = file.window.as_mut() else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    let version = self.encoding.0;
+    let copy_step = self.copy_step;
+    let Ok(Some((total, at, done))) = send_piece_into(
+      work,
+      &mut file.header_sent,
+      version,
+      copy_step,
+      &mut self.direct_scratch,
+    ) else {
+      return self.fail_direct(DriveFailure::corrupt());
+    };
+    note_units(self.direct_scratch.len());
+    if done {
+      let Ok(length) = u64::try_from(work.target_len) else {
+        return self.fail_direct(DriveFailure::corrupt());
+      };
+      file.sent = file.sent.saturating_add(length);
+      file.window = None;
+    }
+    Next::Call(Call::DeltaPiece {
+      write: total,
+      at,
+      bytes: &self.direct_scratch,
+    })
   }
 
   /// The refusal the drive met, once it has made its [`Call::AbortEdit`].
@@ -830,8 +1118,8 @@ impl Drive {
         self.pending.push_back(Owned::CloseDirectory);
         Ok(())
       }
-      Some(Frame::Directory(directory)) => Ok(self.step_directory(*directory, sources)?),
-      Some(Frame::File(file)) => self.step_file(*file, sources),
+      Some(Frame::Directory(directory)) => Ok(self.step_directory(directory, sources)?),
+      Some(Frame::File(file)) => self.step_file(file, sources),
     }
   }
 
@@ -946,11 +1234,13 @@ impl Drive {
   /// One step of a directory's comparison.
   fn step_directory<R: Repository + ?Sized>(
     &mut self,
-    directory: DirectoryFrame,
+    directory: Box<DirectoryFrame>,
     sources: &Sources<'_, R>,
   ) -> Result<(), DriveFailure> {
     match directory.phase {
-      DirectoryPhase::Properties => self.directory_properties(directory, sources),
+      DirectoryPhase::EntryProperties | DirectoryPhase::UserProperties => {
+        self.directory_properties(directory, sources)
+      }
       DirectoryPhase::Listing => self.list_entries(directory, sources),
       DirectoryPhase::Report => self.report_entry(directory, sources),
       DirectoryPhase::Deletions => self.deletion(directory, sources),
@@ -962,26 +1252,20 @@ impl Drive {
     }
   }
 
-  /// `delta_dirs`' start: the properties compared, all of them when the directory starts empty,
-  /// then both revisions' entries read when the depth asked reaches them.
+  /// `delta_dirs`' user properties compared (entry properties already emitted via
+  /// [`Call::EntryProperties`]), then both revisions' entries read when the depth asked reaches
+  /// them.
   fn directory_properties<R: Repository + ?Sized>(
     &mut self,
-    mut directory: DirectoryFrame,
+    mut directory: Box<DirectoryFrame>,
     sources: &Sources<'_, R>,
   ) -> Result<(), DriveFailure> {
     let source = (!directory.start_empty)
       .then_some(directory.s_path.as_deref())
       .flatten();
-    self.properties(sources, directory.s_rev, source, &directory.t_path, None)?;
-    let deeper = directory.requested_depth > Depth::Empty;
-    if deeper || directory.requested_depth == Depth::Unknown {
-      directory.listing_target = directory.s_path.is_none() || directory.start_empty;
-      directory.listed_after = None;
-      directory.phase = DirectoryPhase::Listing;
-    } else {
-      directory.phase = DirectoryPhase::Close;
-    }
-    self.frames.push(Frame::Directory(Box::new(directory)));
+    self.user_properties(sources, directory.s_rev, source, &directory.t_path, None)?;
+    advance_directory_past_properties(&mut directory);
+    self.frames.push(Frame::Directory(directory));
     Ok(())
   }
 
@@ -990,7 +1274,7 @@ impl Drive {
   /// report's paths next.
   fn list_entries<R: Repository + ?Sized>(
     &mut self,
-    mut directory: DirectoryFrame,
+    mut directory: Box<DirectoryFrame>,
     sources: &Sources<'_, R>,
   ) -> Result<(), DriveFailure> {
     let target = directory.listing_target;
@@ -1030,7 +1314,7 @@ impl Drive {
         directory.listing_target = true;
       }
     }
-    self.frames.push(Frame::Directory(Box::new(directory)));
+    self.frames.push(Frame::Directory(directory));
     Ok(())
   }
 
@@ -1038,12 +1322,12 @@ impl Drive {
   /// noted, every other path updated, its name then done in both revisions' entries.
   fn report_entry<R: Repository + ?Sized>(
     &mut self,
-    mut directory: DirectoryFrame,
+    mut directory: Box<DirectoryFrame>,
     sources: &Sources<'_, R>,
   ) -> Result<(), DriveFailure> {
     let Some((name, info)) = self.fetch_path_info(&directory.e_path) else {
       directory.phase = DirectoryPhase::Deletions;
-      self.frames.push(Frame::Directory(Box::new(directory)));
+      self.frames.push(Frame::Directory(directory));
       return Ok(());
     };
     let deleted = info
@@ -1051,11 +1335,11 @@ impl Drive {
       .is_some_and(|info| info.revision.is_none() && info.depth != Depth::Exclude);
     if deleted {
       directory.s_entries.remove(&name);
-      self.frames.push(Frame::Directory(Box::new(directory)));
+      self.frames.push(Frame::Directory(directory));
       return Ok(());
     }
     let entry = reported_entry(&mut directory, name, info);
-    self.frames.push(Frame::Directory(Box::new(directory)));
+    self.frames.push(Frame::Directory(directory));
     match entry {
       Some(entry) => self.update_entry(entry, sources),
       None => Ok(()),
@@ -1066,7 +1350,7 @@ impl Drive {
   /// holds, within the working copy's depth, deleted with the revision it was deleted in.
   fn deletion<R: Repository + ?Sized>(
     &mut self,
-    mut directory: DirectoryFrame,
+    mut directory: Box<DirectoryFrame>,
     sources: &Sources<'_, R>,
   ) -> Result<(), DriveFailure> {
     let next = match &directory.deleted_after {
@@ -1079,7 +1363,7 @@ impl Drive {
     .map(|(name, entry)| (name.clone(), *entry));
     let Some((name, s_entry)) = next else {
       directory.phase = DirectoryPhase::Targets;
-      self.frames.push(Frame::Directory(Box::new(directory)));
+      self.frames.push(Frame::Directory(directory));
       return Ok(());
     };
     let doomed = !directory.t_entries.contains_key(&name)
@@ -1092,7 +1376,7 @@ impl Drive {
       )
     });
     directory.deleted_after = Some(name);
-    self.frames.push(Frame::Directory(Box::new(directory)));
+    self.frames.push(Frame::Directory(directory));
     if let Some((e_path, t_path, s_rev)) = deleted {
       let revision =
         history::deleted_revision(sources.index, &t_path, s_rev, self.target_revision)?;
@@ -1105,16 +1389,16 @@ impl Drive {
   /// within the depths updated, its source forgotten when the working copy is being made deeper.
   fn target_entry<R: Repository + ?Sized>(
     &mut self,
-    mut directory: DirectoryFrame,
+    mut directory: Box<DirectoryFrame>,
     sources: &Sources<'_, R>,
   ) -> Result<(), DriveFailure> {
     let Some((name, t_entry)) = directory.t_entries.pop_first() else {
       directory.phase = DirectoryPhase::Close;
-      self.frames.push(Frame::Directory(Box::new(directory)));
+      self.frames.push(Frame::Directory(directory));
       return Ok(());
     };
     let entry = target_update(&directory, &name, t_entry);
-    self.frames.push(Frame::Directory(Box::new(directory)));
+    self.frames.push(Frame::Directory(directory));
     match entry {
       Some(entry) => self.update_entry(entry, sources),
       None => Ok(()),
@@ -1325,7 +1609,7 @@ impl Drive {
       t_path: entry.t_path,
       target: t_entry,
       lock_token: entry.info.and_then(|info| info.lock_token),
-      phase: FilePhase::Properties,
+      phase: FilePhase::EntryProperties,
       source: None,
       sent: 0,
       window: None,
@@ -1363,13 +1647,13 @@ impl Drive {
   /// One step of a file's sending.
   fn step_file<R: Repository + ?Sized>(
     &mut self,
-    mut file: FileFrame,
+    mut file: Box<FileFrame>,
     sources: &Sources<'_, R>,
   ) -> Result<(), Halt> {
     match file.phase {
-      FilePhase::Properties => {
+      FilePhase::EntryProperties | FilePhase::UserProperties => {
         let token = file.lock_token.as_deref();
-        self.properties(
+        self.user_properties(
           sources,
           file.s_rev,
           file.s_path.as_deref(),
@@ -1383,7 +1667,7 @@ impl Drive {
         if let Err(halt) = self.window(&mut file, sources) {
           // A wait keeps the file where it was: its window's work is back in `file.window`.
           if matches!(halt, Halt::Waiting(_)) {
-            self.frames.push(Frame::File(Box::new(file)));
+            self.frames.push(Frame::File(file));
           }
           return Err(halt);
         }
@@ -1397,7 +1681,7 @@ impl Drive {
         return Ok(());
       }
     }
-    self.frames.push(Frame::File(Box::new(file)));
+    self.frames.push(Frame::File(file));
     Ok(())
   }
 
@@ -1429,8 +1713,8 @@ impl Drive {
     Ok(())
   }
 
-  /// One step of the delta's next window, `txdelta_next_window`'s ([`window_unit`]); at the text's
-  /// end, the delta's end next.
+  /// One step of the delta's next window, `txdelta_next_window`'s ([`window_unit_with`]); at the
+  /// text's end, the delta's end next.
   fn window<R: Repository + ?Sized>(
     &mut self,
     file: &mut FileFrame,
@@ -1447,17 +1731,19 @@ impl Drive {
       header_sent: &mut file.header_sent,
     };
     let pending = &mut self.pending;
-    window_unit(
+    window_unit_with(
       &mut file.window,
       delta,
       (self.encoding, sources.repository),
+      self.copy_step,
       &mut |write, at, piece| pending.push_back(Owned::DeltaPiece(write, at, piece)),
     )
   }
 
-  /// `delta_proplists`: the entry properties, the lock token's removal when the lock is gone, then
-  /// the node's own properties against the source's, or all of them when there is no source.
-  fn properties<R: Repository + ?Sized>(
+  /// `delta_proplists` after [`Call::EntryProperties`]: the lock token's removal when the lock is
+  /// gone, then the node's own properties against the source's, or all of them when there is no
+  /// source.
+  fn user_properties<R: Repository + ?Sized>(
     &mut self,
     sources: &Sources<'_, R>,
     s_rev: Revision,
@@ -1467,7 +1753,6 @@ impl Drive {
   ) -> Result<(), DriveFailure> {
     let target =
       dirent(sources, t_path, self.target_revision)?.ok_or_else(DriveFailure::corrupt)?;
-    self.entry_properties(sources, target.created, s_path.is_some())?;
     if let Some(token) = lock_token
       && held_token(sources, t_path) != Some(token)
     {
@@ -1489,46 +1774,6 @@ impl Drive {
     for (name, value) in property_changes(&source, &target) {
       self.pending.push_back(Owned::ChangeProperty(name, value));
     }
-    Ok(())
-  }
-
-  /// The entry properties of a node created in `created`: its revision, then that revision's date
-  /// and author (each removed when the revision has none and a source holds one), then the UUID.
-  fn entry_properties<R: Repository + ?Sized>(
-    &mut self,
-    sources: &Sources<'_, R>,
-    created: Revision,
-    has_source: bool,
-  ) -> Result<(), DriveFailure> {
-    let properties = sources
-      .repository
-      .revision_properties(created)
-      .ok_or_else(DriveFailure::corrupt)?;
-    let value = |wanted: &[u8]| {
-      properties
-        .iter()
-        .find(|(name, _)| *name == wanted)
-        .map(|(_, value)| value.to_vec())
-    };
-    let (date, author) = (value(REVISION_DATE), value(REVISION_AUTHOR));
-    self.pending.push_back(Owned::ChangeProperty(
-      COMMITTED_REV.to_owned(),
-      Some(created.to_string().into_bytes()),
-    ));
-    if date.is_some() || has_source {
-      self
-        .pending
-        .push_back(Owned::ChangeProperty(COMMITTED_DATE.to_owned(), date));
-    }
-    if author.is_some() || has_source {
-      self
-        .pending
-        .push_back(Owned::ChangeProperty(LAST_AUTHOR.to_owned(), author));
-    }
-    self.pending.push_back(Owned::ChangeProperty(
-      ENTRY_UUID.to_owned(),
-      Some(self.uuid.clone()),
-    ));
     Ok(())
   }
 
@@ -1559,6 +1804,49 @@ impl Drive {
       .front()
       .is_some_and(|next| beneath(&next.path, prefix).is_some())
   }
+}
+
+/// Advances `directory` past its properties into [`DirectoryPhase::Listing`] or
+/// [`DirectoryPhase::Close`] according to its requested depth.
+fn advance_directory_past_properties(directory: &mut DirectoryFrame) {
+  let deeper = directory.requested_depth > Depth::Empty;
+  if deeper || directory.requested_depth == Depth::Unknown {
+    directory.listing_target = directory.s_path.is_none() || directory.start_empty;
+    directory.listed_after = None;
+    directory.phase = DirectoryPhase::Listing;
+  } else {
+    directory.phase = DirectoryPhase::Close;
+  }
+}
+
+/// Revision date and author prepared for [`Call::EntryProperties`].
+struct EntryRevProps<'a> {
+  /// `svn:entry:committed-date`: `Some(Some)` set, `Some(None)` delete, `None` omit.
+  committed_date: Option<Option<&'a [u8]>>,
+  /// `svn:entry:last-author`: `Some(Some)` set, `Some(None)` delete, `None` omit.
+  last_author: Option<Option<&'a [u8]>>,
+}
+
+/// Looks up `svn:date` and `svn:author` of `created` without allocating the full property list,
+/// formatted for [`Call::EntryProperties`] (`Some(Some)` set, `Some(None)` delete when `has_source`,
+/// `None` omit).
+fn entry_revprops<'a, R: Repository + ?Sized>(
+  sources: &'a Sources<'a, R>,
+  created: Revision,
+  has_source: bool,
+) -> Result<EntryRevProps<'a>, DriveFailure> {
+  let date = sources
+    .repository
+    .revision_property(created, REVISION_DATE)
+    .ok_or_else(DriveFailure::corrupt)?;
+  let author = sources
+    .repository
+    .revision_property(created, REVISION_AUTHOR)
+    .ok_or_else(DriveFailure::corrupt)?;
+  Ok(EntryRevProps {
+    committed_date: (date.is_some() || has_source).then_some(date),
+    last_author: (author.is_some() || has_source).then_some(author),
+  })
 }
 
 /// `relevant`: what of `path` lies beneath `prefix` (all of it beneath the anchor's `""`); none
@@ -1817,17 +2105,25 @@ pub(crate) struct Delta<'a> {
   pub(crate) header_sent: &'a mut bool,
 }
 
-/// One step of a delta's next window, `txdelta_next_window`'s (A-751), for the update drive and the
-/// replay drive alike: the target's next piece of up to [`WINDOW_LIMIT`] bytes and the source's
-/// piece at the same place read, the window made by Subversion's deltifier ([`WindowMaking`]), or
-/// as new data once the source has run out, its view where the source ended, then its writes sent
-/// a piece at a time to `sink` (the write's length, the piece's start in it, the piece: a drive's
-/// [`Call::DeltaPiece`], a `get-file-revs` string), each part [`STEP_WORK`] at most a step. Once the
-/// window's last write is sent, `delta.sent` moves past it and `work` is empty again.
+/// One step of a delta's next window, `txdelta_next_window`'s (A-751), using the default
+/// [`STEP_WORK`] slice for callers without a derived shard copy slice.
 pub(crate) fn window_unit<R: Repository + ?Sized>(
   work_held: &mut Option<Box<WindowWork>>,
   delta: Delta<'_>,
+  encoding_and_repo: ((Version, Compression), &R),
+  sink: &mut dyn FnMut(usize, usize, Vec<u8>),
+) -> Result<(), Halt> {
+  window_unit_with(work_held, delta, encoding_and_repo, STEP_WORK, sink)
+}
+
+/// One step of a delta's next window, `txdelta_next_window`'s (A-751), reading and writing up to
+/// `copy_step` bytes per step (derived from the shard's copy slice up to [`WINDOW_LIMIT`]) while
+/// keeping xdelta CPU work bounded by [`STEP_WORK`].
+pub(crate) fn window_unit_with<R: Repository + ?Sized>(
+  work_held: &mut Option<Box<WindowWork>>,
+  delta: Delta<'_>,
   (encoding, repository): ((Version, Compression), &R),
+  copy_step: usize,
   sink: &mut dyn FnMut(usize, usize, Vec<u8>),
 ) -> Result<(), Halt> {
   let mut work = match work_held.take() {
@@ -1840,6 +2136,7 @@ pub(crate) fn window_unit<R: Repository + ?Sized>(
       repository,
       &delta.text,
       piece,
+      copy_step,
       (&mut work.target, &mut work.target_cache),
     ))
   } else if work.source.len() < work.source_len {
@@ -1849,6 +2146,7 @@ pub(crate) fn window_unit<R: Repository + ?Sized>(
       repository,
       &source,
       piece,
+      copy_step,
       (&mut work.source, &mut work.source_cache),
     ))
   } else {
@@ -1867,7 +2165,7 @@ pub(crate) fn window_unit<R: Repository + ?Sized>(
   } else if work.making.as_ref().and_then(WindowMaking::made).is_none() {
     make_window(&mut work, encoding)?
   } else {
-    let (sent, done) = send_piece(&mut work, delta.header_sent, encoding.0, sink)?;
+    let (sent, done) = send_piece(&mut work, delta.header_sent, encoding.0, copy_step, sink)?;
     note_units(sent);
     if done {
       let length = u64::try_from(work.target_len).map_err(|_| DriveFailure::corrupt())?;
@@ -1933,15 +2231,16 @@ fn make_window(
   usize::try_from(making.units_taken().saturating_sub(before)).map_err(|_| DriveFailure::corrupt())
 }
 
-/// The made window's next piece, [`STEP_WORK`] bytes at most of its current write, the delta's
-/// header in its first write where it is owed. The bytes sent, and whether the window's last write
-/// is sent.
-fn send_piece(
+/// The made window's next piece, up to `copy_step` bytes of its current write, written into
+/// `scratch` (cleared first, reusing its allocation across pieces). Returns `Some((total, at, done))`
+/// or `None` when no non-empty write remains.
+fn send_piece_into(
   work: &mut WindowWork,
   header_sent: &mut bool,
   version: Version,
-  sink: &mut dyn FnMut(usize, usize, Vec<u8>),
-) -> Result<(usize, bool), DriveFailure> {
+  copy_step: usize,
+  scratch: &mut Vec<u8>,
+) -> Result<Option<(usize, usize, bool)>, DriveFailure> {
   let made = work
     .making
     .as_ref()
@@ -1951,19 +2250,36 @@ fn send_piece(
   let owed = *work.header.get_or_insert(!*header_sent);
   let writes = window_writes(&made, owed.then_some(&header[..]), version);
   let Some(write) = writes.get(work.write) else {
-    return Ok((0, true));
+    return Ok(None);
   };
   let total = write.iter().map(|part| part.len()).sum::<usize>();
-  let piece = piece_of(write, work.at, STEP_WORK);
-  let sent = piece.len();
-  sink(total, work.at, piece);
+  let at = work.at;
+  piece_into(write, at, copy_step.max(1), scratch);
   *header_sent = true;
-  work.at = work.at.saturating_add(STEP_WORK).min(total);
+  work.at = work.at.saturating_add(copy_step.max(1)).min(total);
   if work.at >= total {
     work.write = work.write.saturating_add(1);
     work.at = 0;
   }
-  Ok((sent, work.write >= writes.len()))
+  Ok(Some((total, at, work.write >= writes.len)))
+}
+
+/// The made window's next piece, up to `copy_step` bytes of its current write, passed to `sink`.
+fn send_piece(
+  work: &mut WindowWork,
+  header_sent: &mut bool,
+  version: Version,
+  copy_step: usize,
+  sink: &mut dyn FnMut(usize, usize, Vec<u8>),
+) -> Result<(usize, bool), DriveFailure> {
+  let mut piece = Vec::new();
+  let Some((total, at, done)) = send_piece_into(work, header_sent, version, copy_step, &mut piece)?
+  else {
+    return Ok((0, true));
+  };
+  let sent = piece.len();
+  sink(total, at, piece);
+  Ok((sent, done))
 }
 
 /// The window `txdelta_next_window` makes next of `text` with `sent` bytes of it sent: its target
@@ -1992,11 +2308,13 @@ fn begun_window(sent: u64, source: Option<Text>, text: &Text) -> Result<WindowWo
   })
 }
 
-/// Up to [`STEP_WORK`] more bytes of `text`'s piece from `offset` read into `piece`, short of `want`: the bytes read.
+/// Up to `copy_step` more bytes of `text`'s piece from `offset` read into `piece`, short of `want`:
+/// the bytes read.
 fn read_piece<R: Repository + ?Sized>(
   repository: &R,
   text: &Text,
   (offset, want): (u64, usize),
+  copy_step: usize,
   (piece, cache): (&mut Vec<u8>, &mut crate::reads::WindowCache),
 ) -> Result<usize, Halt> {
   let at = u64::try_from(piece.len())
@@ -2019,47 +2337,82 @@ fn read_piece<R: Repository + ?Sized>(
   let take = run
     .len()
     .min(want.saturating_sub(piece.len()))
-    .min(STEP_WORK);
+    .min(copy_step.max(1));
   piece.extend_from_slice(run.get(..take).ok_or_else(DriveFailure::corrupt)?);
   Ok(take)
 }
 
-/// A made window's writes as `svndiff.c` makes them (`crate::report::editor`'s `DeltaWrites`): a
-/// version-0 window of new data alone in two, its integers and instruction after the stream's
-/// `header` where one is owed, then its new data (`send_simple_insertion_window`); any other as
-/// `window_handler` writes it, the header alone where owed, its integers, its instruction section
-/// and its new-data section. Each write is its parts in order; an empty write is none.
+/// Maximum writes emitted per svndiff window (header, integers, instructions, new data).
+/// Shape: `svndiff.c` `window_handler` issues at most four stream writes per window.
+const MAX_WINDOW_WRITES: usize = 4;
+
+/// Maximum slice parts concatenated into one svndiff write (header + integers + prefix + body).
+/// Shape: `send_simple_insertion_window`'s first write joins up to four slices.
+const MAX_WRITE_PARTS: usize = 4;
+
+/// Stack-allocated non-empty stream writes for one made svndiff window (zero heap allocations).
+struct WindowWrites<'a> {
+  /// Non-empty writes in order, each padded with empty trailing slices.
+  writes: [[&'a [u8]; MAX_WRITE_PARTS]; MAX_WINDOW_WRITES],
+  /// Count of populated writes (`0..=MAX_WINDOW_WRITES`).
+  len: usize,
+}
+
+impl<'a> WindowWrites<'a> {
+  /// Returns the `index`-th non-empty write's parts slice, if present.
+  fn get(&self, index: usize) -> Option<&[&'a [u8]]> {
+    (index < self.len)
+      .then(|| {
+        self
+          .writes
+          .get(index)
+          .map(<[&[u8]; MAX_WRITE_PARTS]>::as_slice)
+      })
+      .flatten()
+  }
+
+  /// Appends `parts` when at least one slice is non-empty.
+  fn push(&mut self, parts: [&'a [u8]; MAX_WRITE_PARTS]) {
+    if parts.iter().any(|part| !part.is_empty())
+      && let Some(slot) = self.writes.get_mut(self.len)
+    {
+      *slot = parts;
+      self.len = self.len.saturating_add(1);
+    }
+  }
+}
+
+/// A made window's writes as `svndiff.c` makes them (`crate::report::editor`'s `DeltaWrites`),
+/// assembled on the stack with zero heap allocations.
 fn window_writes<'a>(
   made: &Made<'a>,
   header: Option<&'a [u8]>,
   version: Version,
-) -> Vec<Vec<&'a [u8]>> {
+) -> WindowWrites<'a> {
   let header = header.unwrap_or_default();
   let [instruction_prefix, instructions] = made.instructions;
   let [new_prefix, new_data] = made.new_data;
   let simple = version == Version::Zero && matches!(made.ops, [Instruction::New { .. }]);
-  let writes = if simple {
-    vec![
-      vec![header, made.integers, instruction_prefix, instructions],
-      vec![new_prefix, new_data],
-    ]
-  } else {
-    vec![
-      vec![header],
-      vec![made.integers],
-      vec![instruction_prefix, instructions],
-      vec![new_prefix, new_data],
-    ]
+  let mut writes = WindowWrites {
+    writes: [[&[]; MAX_WRITE_PARTS]; MAX_WINDOW_WRITES],
+    len: 0,
   };
+  if simple {
+    writes.push([header, made.integers, instruction_prefix, instructions]);
+    writes.push([new_prefix, new_data, &[], &[]]);
+  } else {
+    writes.push([header, &[], &[], &[]]);
+    writes.push([made.integers, &[], &[], &[]]);
+    writes.push([instruction_prefix, instructions, &[], &[]]);
+    writes.push([new_prefix, new_data, &[], &[]]);
+  }
   writes
-    .into_iter()
-    .filter(|write| write.iter().any(|part| !part.is_empty()))
-    .collect()
 }
 
-/// Up to `most` bytes of the write made of `parts`, from `at`.
-fn piece_of(parts: &[&[u8]], at: usize, most: usize) -> Vec<u8> {
-  let mut piece = Vec::with_capacity(most);
+/// Copies up to `most` bytes of the write made of `parts`, starting at `at`, into `piece` (cleared
+/// first so callers reuse capacity across delta pieces).
+fn piece_into(parts: &[&[u8]], at: usize, most: usize, piece: &mut Vec<u8>) {
+  piece.clear();
   let mut skip = at;
   for part in parts {
     if piece.len() >= most {
@@ -2074,5 +2427,4 @@ fn piece_of(parts: &[&[u8]], at: usize, most: usize) -> Vec<u8> {
     piece.extend_from_slice(rest.get(..take).unwrap_or_default());
     skip = 0;
   }
-  piece
 }

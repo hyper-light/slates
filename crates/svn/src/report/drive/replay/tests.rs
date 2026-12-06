@@ -101,7 +101,7 @@ pub(crate) fn recorded_drives(server: &[u8]) -> Vec<Vec<&[u8]>> {
 
 /// Our replay of `revision`, written as the connection writes it for a stock 1.15 client.
 fn replayed(fixture: &Fixture, (revision, low, deltas): (u64, u64, bool)) -> Vec<u8> {
-  let (version, compression) = crate::report::editor::encoding_of(&stock_capabilities());
+  let (version, compression) = crate::report::editor::encoding_of(&stock_capabilities(), false);
   let mut replay = Replay::new(revision, "/", low, deltas).with_encoding(version, compression);
   let mut writer = EditorWriter::new(&stock_capabilities(), MOST_OPEN);
   let mut out = Vec::new();

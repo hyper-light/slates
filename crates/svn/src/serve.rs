@@ -752,6 +752,10 @@ pub struct Connection {
   pending_read_rules: Option<authz::PrincipalRules>,
   /// Per-path commit rules set before establishment, moved into [`Established::policy_commit_rules`].
   pending_commit_rules: Option<commit_drive::CommitRules>,
+  /// Whether the underlying transport is a loopback link (derived from socket address).
+  is_loopback: bool,
+  /// Derived copy-slice step size for delta window reads and piece writes (`copy_slice_bytes`).
+  copy_step: Option<usize>,
 }
 
 impl Connection {
@@ -769,7 +773,22 @@ impl Connection {
       drive_refused: None,
       pending_read_rules: None,
       pending_commit_rules: None,
+      is_loopback: false,
+      copy_step: None,
     })
+  }
+
+  /// Configures whether the underlying transport is a loopback link (derived from the accepted
+  /// socket's local address). Loopback links send uncompressed `svndiff0`; non-loopback links use
+  /// `svndiff2` + LZ4 when the client advertises `accepts_svndiff2`.
+  pub fn set_loopback(&mut self, is_loopback: bool) {
+    self.is_loopback = is_loopback;
+  }
+
+  /// Configures the derived copy-slice step size (`copy_slice_bytes`) used by report and replay
+  /// drives for delta reads and piece writes.
+  pub fn set_copy_step(&mut self, copy_step: usize) {
+    self.copy_step = Some(copy_step.max(1));
   }
 
   /// Sets or clears caller-supplied per-path read rules for this session (`SvnPolicy` compiled via
@@ -1719,7 +1738,11 @@ impl Connection {
     };
     Ok(
       match Exchange::begin(&context, request, out).map_err(Refused::Report)? {
-        Opened::Reporting(exchange) => Some(exchange),
+        Opened::Reporting(mut exchange) => {
+          exchange.set_loopback(self.is_loopback);
+          exchange.set_copy_step(self.copy_step);
+          Some(exchange)
+        }
         Opened::Failed(_) => None,
       },
     )
