@@ -158,16 +158,21 @@ pub(crate) enum Elsewhere {
 
 /// Where a repository is found by its name.
 pub(crate) trait Repositories {
-  /// Where the repository named `name` lives (may return [`Located::Here`] on a non-owner shard
-  /// when a fresh read-anywhere edge cache snapshot is available for Git smart HTTP reads).
+  /// Where the repository named `name` authoritatively lives.
   fn locate(&self, name: &str) -> Located;
-  /// Where the repository named `name` authoritatively lives (always its owner shard, ignoring
-  /// read-anywhere caches). Defaults to [`Self::locate`].
-  fn locate_owner(&self, name: &str) -> Located {
-    self.locate(name)
-  }
   /// The repository named `name` on this shard, if one is.
   fn find(&self, name: &str) -> Option<RepositoryRecord>;
+  /// Whether a fresh read-anywhere Git smart HTTP cache snapshot is available for `name` on this
+  /// shard. Strictly for Git smart HTTP `upload-pack` reads; never consulted by SSH, Mercurial,
+  /// Subversion, Git `receive-pack`, or Git LFS.
+  fn has_fresh_git_read_cache(&self, _name: &str) -> bool {
+    false
+  }
+  /// The cached [`RepositoryRecord`] for `name` when serving a Git smart HTTP `upload-pack` read
+  /// off-owner from a fresh edge cache snapshot.
+  fn cached_git_read_record(&self, _name: &str) -> Option<RepositoryRecord> {
+    None
+  }
   /// Where `repository` went, where this node holds it but no longer owns it (A-921 part 2); `None` where it serves it.
   fn elsewhere(
     &self,
@@ -865,23 +870,22 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     }
   }
 
-  /// Resolves `(owner, RepositoryRecord)` for a Git smart HTTP request, moving non-`upload-pack`
-  /// traffic or cache misses to the authoritative owner shard.
+  /// Resolves `(owner, RepositoryRecord)` for a Git smart HTTP request. On the owner shard,
+  /// resolves strictly from this shard's partition; on a non-owner shard, serves `upload-pack`
+  /// reads directly when a fresh edge cache snapshot exists and moves everything else to `owner`.
   fn resolve_git_repository(&self, asked: &Asked) -> ResolvedGitRepo<SiteExchange<S::Exchange, L>> {
-    let owner = self.repositories.locate_owner(&asked.repository);
-    if asked.service != Service::UploadPack
-      && let Located::Elsewhere(shard) = owner
-    {
-      return ResolvedGitRepo::Decided(move_proven(shard));
-    }
-    if let Located::Elsewhere(shard) = self.repositories.locate(&asked.repository) {
-      return ResolvedGitRepo::Decided(move_proven(shard));
-    }
-    let Some(repository) = self
-      .repositories
-      .find(&asked.repository)
-      .filter(|repository| repository.tool == VcsTool::Git)
-    else {
+    let owner = self.repositories.locate(&asked.repository);
+    let repository = match owner {
+      Located::Here => self.repositories.find(&asked.repository),
+      Located::Elsewhere(shard) if asked.service == Service::UploadPack => {
+        match self.repositories.cached_git_read_record(&asked.repository) {
+          Some(record) => Some(record),
+          None => return ResolvedGitRepo::Decided(move_proven(shard)),
+        }
+      }
+      Located::Elsewhere(shard) => return ResolvedGitRepo::Decided(move_proven(shard)),
+    };
+    let Some(repository) = repository.filter(|repository| repository.tool == VcsTool::Git) else {
       return ResolvedGitRepo::Decided(self.refuse_or_move(owner, Refused::NoRepository));
     };
     ResolvedGitRepo::Found(owner, repository)
@@ -978,7 +982,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
       }
       return routed;
     }
-    if matches!(self.repositories.locate_owner(&routed.repo), Located::Here)
+    if matches!(self.repositories.locate(&routed.repo), Located::Here)
       && self.repositories.find(&routed.repo).is_none()
     {
       self.lfs_strip_if_bare_known(&mut routed);
@@ -992,7 +996,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     let Some(bare) = routed.repo.strip_suffix(".git") else {
       return;
     };
-    match self.repositories.locate_owner(bare) {
+    match self.repositories.locate(bare) {
       Located::Elsewhere(_) => {
         self.stage = RouteStage::LfsBareFallback;
         routed.repo = bare.to_owned();
@@ -1005,7 +1009,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
   }
 
   fn lfs_gate(&self, name: &str, principal: &Principal) -> Gate {
-    if let Located::Elsewhere(shard) = self.repositories.locate_owner(name) {
+    if let Located::Elsewhere(shard) = self.repositories.locate(name) {
       return Gate::Elsewhere(shard);
     }
     let found = self.repositories.find(name);
@@ -1159,6 +1163,29 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> S
   fn set_route_stage(&mut self, stage: RouteStage) {
     self.stage = stage;
   }
+
+  fn can_serve_cached_read(&self, name: &str) -> bool {
+    self.repositories.has_fresh_git_read_cache(name)
+  }
+}
+
+/// Whether `head` parses as a valid Git smart HTTP `upload-pack` request (advertisement or
+/// service POST) targeting repository `repo` within `room`.
+pub(crate) fn is_upload_pack_for(head: &Head<'_>, room: u64, repo: &str) -> bool {
+  matches!(
+    http::route(head, &mut Admission::new(room)),
+    Ok(
+      Route::Advertise {
+        repo: routed,
+        service: Service::UploadPack,
+        ..
+      } | Route::Serve {
+        repo: routed,
+        service: Service::UploadPack,
+        ..
+      }
+    ) if routed == repo
+  )
 }
 
 /// Decodes `head`'s path without its leading slash within `room`, rejecting malformed escapes and

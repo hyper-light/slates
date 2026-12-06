@@ -474,6 +474,12 @@ pub(crate) trait Site {
   /// Sets the cross-shard routing stage (restored on arrival after [`Answer::Move`] and reset to
   /// [`RouteStage::Initial`] once a request is served or refused).
   fn set_route_stage(&mut self, _stage: RouteStage) {}
+
+  /// Whether this site holds a fresh read-anywhere cache snapshot for `name` that lets it serve
+  /// eligible Git smart HTTP `upload-pack` reads directly on a non-owner shard without moving.
+  fn can_serve_cached_read(&self, _name: &str) -> bool {
+    false
+  }
 }
 
 /// Credential and repository catalog lookups [`ToolSites`] reads before dispatching by registered
@@ -982,6 +988,12 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
     decided
   }
 
+  /// Whether `head` is a Git smart HTTP `upload-pack` read for `name` that `self.git` can serve
+  /// directly on this non-owner shard from a fresh read-anywhere edge cache.
+  fn can_serve_git_read_here(&self, head: &Head<'_>, name: &str) -> bool {
+    self.git.can_serve_cached_read(name) && git::is_upload_pack_for(head, self.room, name)
+  }
+
   /// Stage `ExactAbsent` (or `Initial` without a multi-segment candidate): resolves the first path
   /// segment on its owning shard, advancing to `FirstAbsent` if absent or redirected onward.
   async fn decide_first_segment_proven(
@@ -994,6 +1006,11 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
       return self.dispatch_after_first_absent(head, secure, proven).await;
     };
     if let git::Located::Elsewhere(shard) = self.svn.locate_repository(&first) {
+      if self.can_serve_git_read_here(head, &first) {
+        return self
+          .dispatch_for_tool(VcsTool::Git, head, secure, proven)
+          .await;
+      }
       return Decided {
         answer: Answer::Move { shard },
         proven: true,
@@ -1057,6 +1074,11 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
       return self.decide_first_segment_proven(head, secure, proven).await;
     };
     if let git::Located::Elsewhere(shard) = self.svn.locate_repository(&candidate.name) {
+      if candidate.kind == ExactKind::Git && self.can_serve_git_read_here(head, &candidate.name) {
+        return self
+          .dispatch_exact_git_match(candidate.kind, head, secure, proven)
+          .await;
+      }
       return Decided {
         answer: Answer::Move { shard },
         proven: true,

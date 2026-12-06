@@ -149,20 +149,13 @@ async fn check_consumer_live(principal: &Principal) -> Result<Option<(usize, u64
   Ok(Some((partition, part_gen)))
 }
 
-/// Locates and finds repositories on the partitions their names route to (the module doc),
-/// serving cached Git repositories read-anywhere on the accepting shard when fresh.
+/// Locates and finds repositories on the partitions their names route to (the module doc), and
+/// exposes fresh read-anywhere [`cache::EdgeCache`] metadata strictly for Git smart HTTP reads.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ShardRepositories;
 
 impl Repositories for ShardRepositories {
   fn locate(&self, name: &str) -> Located {
-    if cache::has_fresh_ref_snapshot(name) {
-      return Located::Here;
-    }
-    self.locate_owner(name)
-  }
-
-  fn locate_owner(&self, name: &str) -> Located {
     crate::state::with_state(|state| {
       let partition = crate::verbs::owner_of_name(name, state.shards.len());
       match crate::verbs::shard_of_partition(state, partition) {
@@ -175,17 +168,22 @@ impl Repositories for ShardRepositories {
   }
 
   fn find(&self, name: &str) -> Option<RepositoryRecord> {
-    if matches!(self.locate_owner(name), Located::Here) {
-      return crate::state::with_state(|state| {
-        state
-          .db
-          .partition()
-          .repositories()
-          .repository_named(name)
-          .cloned()
-      })
-      .flatten();
-    }
+    crate::state::with_state(|state| {
+      state
+        .db
+        .partition()
+        .repositories()
+        .repository_named(name)
+        .cloned()
+    })
+    .flatten()
+  }
+
+  fn has_fresh_git_read_cache(&self, name: &str) -> bool {
+    cache::has_fresh_ref_snapshot(name)
+  }
+
+  fn cached_git_read_record(&self, name: &str) -> Option<RepositoryRecord> {
     cache::cached_record(name)
   }
 

@@ -28,19 +28,19 @@ use slates_rt::tcp::{Ipv4Addr, SocketAddrV4};
 use super::{
   EdgeCache, GIT_INFO_REFS_CACHE_HITS, GIT_LS_REFS_CACHE_HITS, GIT_PACK_CACHE_EVICTIONS,
   GIT_PACK_CACHE_HITS, GIT_PACK_CACHE_MISSES, counters_here, git_ls_refs_cache_hits,
-  git_pack_cache_hits, git_pack_cache_misses,
+  git_pack_cache_hits, git_pack_cache_misses, has_fresh_ref_snapshot,
 };
 use crate::config::VcsHttpConfig;
 use crate::daemon::{Daemon, SegmentSource};
 use crate::test_patience::serving_at;
 use crate::test_store::StoredDaemon;
 use crate::vcs_http::daemon_edge_tests::stored_pack;
-use crate::vcs_http::git::StoreLender;
 use crate::vcs_http::git::cache_wire::{
   ALL_REFS_VISIBLE, PackCacheKey, parse_v2_ls_refs, render_v0_advertisement,
   render_v2_advertisement, render_v2_ls_refs,
 };
-use crate::vcs_http::{Counts, here};
+use crate::vcs_http::git::{Located, Repositories, StoreLender};
+use crate::vcs_http::{Counts, ShardRepositories, here};
 use crate::vcs_store::upload::ShardStores;
 
 /// Shape: four shards so requests accepted on non-owner shards exercise read-anywhere serving and
@@ -1108,4 +1108,140 @@ fn balanced_accept_distributes_connections_across_shards() {
     "expected connections accepted across shards, got {accepted:?}"
   );
   assert!(ls_hits >= 24, "expected >= 24 ls-refs hits, got {ls_hits}");
+}
+
+fn push_one_commit_and_warm(daemon: &Daemon, port: u16, repo: &str, payload: &[u8]) -> usize {
+  let owner_part = usize::from(crate::verbs::owner_of_name(repo, usize::from(SHARDS)));
+  create_repo(daemon, owner_part, repo);
+  let (b_id, b) = git_object(Kind::Blob, payload);
+  let (t_id, t) = git_object(Kind::Tree, &tree_body(&[("f.txt", b_id)]));
+  let (c_id, c) = git_object(Kind::Commit, &commit_body(t_id, None, 1_700_050_000, repo));
+  let c_hex = c_id.to_string();
+  let push = build_push_request(
+    &[(ZERO_SHA1, &c_hex, "refs/heads/main")],
+    &[(Kind::Blob, &b), (Kind::Tree, &t), (Kind::Commit, &c)],
+  );
+  assert_eq!(receive_pack(port, repo, OWNER_TOKEN, &push).0, 200);
+  assert_eq!(
+    info_refs(port, repo, Some(OWNER_TOKEN), Some("version=2")).0,
+    200
+  );
+  let ls_all = ls_refs_body(&[b"symrefs\n"]);
+  for _ in 0..8 {
+    let (st, body) = upload_pack(port, repo, Some(OWNER_TOKEN), Some("version=2"), &ls_all);
+    assert!(st == 200 && String::from_utf8_lossy(&body).contains(&c_hex));
+  }
+  owner_part
+}
+
+fn run_on_shard<T: Send + 'static>(
+  daemon: &Daemon,
+  part: usize,
+  f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+  let (tx, rx) = std::sync::mpsc::channel();
+  let shard = daemon.shards()[part];
+  let req = slates_rt::task::SpawnRequest::new(
+    Box::pin(async move {
+      let _ = tx.send(f());
+    }),
+    None,
+  );
+  slates_rt::registry::send_control(shard.0, slates_rt::control::Control::Spawn(Box::new(req)))
+    .expect("spawn on shard");
+  rx.recv_timeout(SOCKET_TIMEOUT).expect("shard reply")
+}
+
+fn assert_locate_authoritative_while_edge_cache_warm(
+  daemon: &Daemon,
+  repo: &str,
+  owner_part: usize,
+) {
+  let owner_shard = daemon.shards()[owner_part].0;
+  for part in 0..usize::from(SHARDS) {
+    let name = repo.to_owned();
+    let (warm, located, found) = run_on_shard(daemon, part, move || {
+      (
+        has_fresh_ref_snapshot(&name),
+        ShardRepositories.locate(&name),
+        ShardRepositories.find(&name).is_some(),
+      )
+    });
+    assert!(
+      warm,
+      "non-vacuity: EdgeCache must be warm for {repo} on part {part}"
+    );
+    if part == owner_part {
+      assert_eq!(located, Located::Here);
+      assert!(found, "owner shard must find {repo} locally");
+    } else {
+      assert_eq!(
+        located,
+        Located::Elsewhere(owner_shard),
+        "non-owner part {part} must locate {repo} at owner shard {owner_shard}, not Here"
+      );
+      assert!(
+        !found,
+        "non-owner part {part} must not return cached {repo} from authoritative find()"
+      );
+    }
+  }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sum_non_owner_ls_hits(daemon: &Daemon, owner_part: usize) -> u64 {
+  (0..usize::from(SHARDS))
+    .filter(|&part| part != owner_part)
+    .fold(0u64, |acc, part| {
+      acc.saturating_add(crate::daemon::observe_at(daemon, part, |state| {
+        state
+          .refusals
+          .get(GIT_LS_REFS_CACHE_HITS)
+          .copied()
+          .unwrap_or(0)
+      }))
+    })
+}
+
+/// Regression: `ShardRepositories::locate` is shared with `vcs_ssh::ToolSite`, `HgSite`, and
+/// `SvnSite`, so warming HTTP `EdgeCache` must NEVER make a non-owner shard report `Located::Here`
+/// or return another shard's record from `find()`, while Git HTTP `upload-pack` reads still hit
+/// `EdgeCache` directly on non-owner shards without `Answer::Move`.
+/// Do: warm `EdgeCache` via HTTP for both single-segment `"project"` and multi-segment
+/// `"org/project"`, then inspect `ShardRepositories::{locate,find}` and non-owner `ls-refs` hits.
+/// Expect: every non-owner shard locates both repos at `Located::Elsewhere(owner)` with
+/// `find() == None`, owner shards locate `Located::Here`, and non-owner shards serve `ls-refs`
+/// hits locally.
+#[test]
+fn warm_edge_cache_keeps_shard_repositories_locate_authoritative_while_http_reads_stay_local() {
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+
+  let project_owner = push_one_commit_and_warm(&daemon, port, "project", b"single-seg\n");
+  assert_locate_authoritative_while_edge_cache_warm(&daemon, "project", project_owner);
+  #[cfg(not(target_os = "linux"))]
+  assert!(
+    sum_non_owner_ls_hits(&daemon, project_owner) > 0,
+    "single-segment HTTP ls-refs must still serve on non-owner shards without Answer::Move"
+  );
+
+  let nested_owner = usize::from(crate::verbs::owner_of_name(
+    "org/project",
+    usize::from(SHARDS),
+  ));
+  #[cfg(not(target_os = "linux"))]
+  let non_owner_before_nested = sum_non_owner_ls_hits(&daemon, nested_owner);
+  assert_eq!(
+    push_one_commit_and_warm(&daemon, port, "org/project", b"multi-seg\n"),
+    nested_owner
+  );
+  assert_locate_authoritative_while_edge_cache_warm(&daemon, "org/project", nested_owner);
+  #[cfg(not(target_os = "linux"))]
+  assert!(
+    sum_non_owner_ls_hits(&daemon, nested_owner) > non_owner_before_nested,
+    "multi-segment HTTP ls-refs must still serve on non-owner shards without Answer::Move"
+  );
+
+  daemon.stop();
 }
