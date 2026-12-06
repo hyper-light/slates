@@ -29,7 +29,9 @@
 //! **Key filters.** Each run keeps a filter of its keys ([`crate::filter`]), written with its tables by the seal or
 //! merge that writes them and charged with its fences, so a lookup passes over a run whose filter says no without
 //! resolving its table through the store (goal 93, r536: under load a push's lookups, its duplicate checks nearly all
-//! misses, spent their time resolving a table a run). A key's hash is taken once a lookup.
+//! misses, spent their time resolving a table a run). Each key's [`KeyHash`] is computed once directly as its row is
+//! cut into a table during sealing or merging (never by reopening finished table bytes), and a lookup takes its key's
+//! hash once.
 //!
 //! **A fork** seals its parent's whole tail, holds each of the parent's tables once more, copies the runs' fences (not
 //! their key filters, so a fork costs its fences and no copy of rows' worth; its lookups resolve the runs it shares as
@@ -180,6 +182,9 @@ pub struct IndexCounters {
   /// The runs those lookups passed over on their key filter's word, resolving nothing: the filter's non-vacuity
   /// counter.
   pub filter_rejections: u64,
+  /// Key hashes computed directly while cutting rows into tables during seals and merges (without
+  /// reopening finished table bytes): the direct-hashing path's non-vacuity counter.
+  pub seal_direct_hashes: u64,
 }
 
 /// One table of a run: its identity, the byte ranges of its first and last keys inside its [`Run`]'s
@@ -419,13 +424,60 @@ struct FirstTable {
   kept_from: Option<Box<[u8]>>,
 }
 
-/// Rows cut into one table: its bytes, its first and last keys and its rows.
+/// Rows cut into one table: its bytes, its first and last keys, its rows, and each key's filter
+/// hash computed directly as its rows were pushed (never reopening `bytes` to hash them).
 #[derive(Debug)]
 struct Cut {
   bytes: Vec<u8>,
   first: Box<[u8]>,
   last: Box<[u8]>,
   rows: u64,
+  hashes: Vec<KeyHash>,
+}
+
+/// Accumulates sorted rows into one [`Cut`] while recording each key's [`KeyHash`] directly in
+/// hand, so sealing and merging never reopen finished table bytes to hash their keys.
+#[derive(Default)]
+struct CutBuilder<'a> {
+  table: TableBuilder,
+  first: Option<&'a [u8]>,
+  last: Option<&'a [u8]>,
+  hashes: Vec<KeyHash>,
+}
+
+impl<'a> CutBuilder<'a> {
+  /// Whether no row has been pushed into this table yet.
+  fn is_empty(&self) -> bool {
+    self.table.is_empty()
+  }
+
+  /// Whether pushing a row of `row_len` bytes would pass `window` on a non-empty table.
+  fn would_exceed(&self, row_len: usize, window: usize) -> bool {
+    !self.table.is_empty() && self.table.len().saturating_add(row_len) > window
+  }
+
+  /// Appends one row to the table and records its [`KeyHash`] directly from `key`.
+  fn push(&mut self, key: &'a [u8], body: &[u8]) -> Result<(), IndexRefused> {
+    self.table.push(key, body)?;
+    if self.first.is_none() {
+      self.first = Some(key);
+    }
+    self.last = Some(key);
+    self.hashes.push(KeyHash::of(key));
+    Ok(())
+  }
+
+  /// Finishes the table into a [`Cut`], boxing the first and last fence keys once.
+  fn finish(self) -> Result<Cut, IndexRefused> {
+    let rows = self.table.rows();
+    Ok(Cut {
+      bytes: self.table.finish()?,
+      first: self.first.map_or_default(Box::from),
+      last: self.last.map_or_default(Box::from),
+      rows,
+      hashes: self.hashes,
+    })
+  }
 }
 
 /// A merge under way ([`Index::merge_begin`]), made a table at a time ([`Index::merge_step`]): which of the index's
@@ -488,6 +540,8 @@ struct MergeWork {
   /// The merged run's key filter, sized for the rows of the runs it merges ([`crate::filter`]), charged with its first
   /// table and noting each table's keys as it is put.
   filter: KeyFilter,
+  /// Direct key hashes noted into `filter` across the tables cut so far.
+  direct_hashes: u64,
   /// Once the merged run is admitted: its rows, and the merged runs' tables left to give back.
   admitted: Option<(u64, Vec<ContentId>)>,
 }
@@ -653,73 +707,46 @@ fn tail_rows(tail: &BTreeMap<Box<[u8]>, Box<[u8]>>) -> impl Iterator<Item = RowR
 }
 
 /// Rows in key order cut into tables of at most `window` bytes, greedily: a table takes rows until the next would pass
-/// the window. A row too long for a table alone gets one of its own, which the store then refuses.
+/// the window. When `keep_last` is set, the final partial table is omitted so its rows stay in the tail. A row too
+/// long for a table alone gets one of its own, which the store then refuses.
 fn cut<'a>(
   rows: impl Iterator<Item = RowRef<'a>>,
   window: usize,
+  keep_last: bool,
 ) -> Result<Vec<Cut>, IndexRefused> {
   let mut cuts = Vec::new();
-  let mut builder = TableBuilder::new();
-  let mut first: Option<Box<[u8]>> = None;
-  let mut last: Option<Box<[u8]>> = None;
+  let mut builder = CutBuilder::default();
   for row in rows {
     let bytes = row_bytes(row.key(), row.body()).ok_or(TableRefused::TooLarge)?;
-    if !builder.is_empty() && builder.len().saturating_add(bytes) > window {
-      cuts.push(finish(take(&mut builder), (first.take(), last.take()))?);
-    }
-    if builder.is_empty() {
-      first = Some(Box::from(row.key()));
+    if builder.would_exceed(bytes, window) {
+      cuts.push(take(&mut builder).finish()?);
     }
     builder.push(row.key(), row.body())?;
-    last = Some(Box::from(row.key()));
   }
-  if !builder.is_empty() {
-    cuts.push(finish(builder, (first, last))?);
+  if !keep_last && !builder.is_empty() {
+    cuts.push(builder.finish()?);
   }
   Ok(cuts)
 }
 
-/// A table cut from rows: its cut, and its first key (none: no row was left).
-type OneTable = (Option<Cut>, Option<Box<[u8]>>);
-
-/// A table's first and last keys as its rows were pushed (none: no row pushed yet).
-type KeySpan = (Option<Box<[u8]>>, Option<Box<[u8]>>);
-
-/// The first table of `rows` (in key order) cut as [`cut`] cuts each, at most `window` bytes, and its last key; none when
-/// no row is left.
+/// The first table of `rows` (in key order) cut as [`cut`] cuts each, at most `window` bytes; none when no row is
+/// left.
 fn one_table<'a>(
   rows: impl Iterator<Item = RowRef<'a>>,
   window: usize,
-) -> Result<OneTable, IndexRefused> {
-  let mut builder = TableBuilder::new();
-  let mut first: Option<Box<[u8]>> = None;
-  let mut last: Option<Box<[u8]>> = None;
+) -> Result<Option<Cut>, IndexRefused> {
+  let mut builder = CutBuilder::default();
   for row in rows {
     let bytes = row_bytes(row.key(), row.body()).ok_or(TableRefused::TooLarge)?;
-    if !builder.is_empty() && builder.len().saturating_add(bytes) > window {
+    if builder.would_exceed(bytes, window) {
       break;
     }
-    if builder.is_empty() {
-      first = Some(Box::from(row.key()));
-    }
     builder.push(row.key(), row.body())?;
-    last = Some(Box::from(row.key()));
   }
   if builder.is_empty() {
-    return Ok((None, None));
+    return Ok(None);
   }
-  Ok((Some(finish(builder, (first, last.clone()))?), last))
-}
-
-/// A finished table's cut, its first and last keys.
-fn finish(builder: TableBuilder, (first, last): KeySpan) -> Result<Cut, IndexRefused> {
-  let rows = builder.rows();
-  Ok(Cut {
-    bytes: builder.finish()?,
-    first: first.unwrap_or_default(),
-    last: last.unwrap_or_default(),
-    rows,
-  })
+  Ok(Some(builder.finish()?))
 }
 
 /// What one fence charges: its first and last keys and its slot.
@@ -787,23 +814,19 @@ fn run_of(cuts: Vec<Cut>, stored: &[Stored], charged: u64, filter: KeyFilter) ->
   }
 }
 
-/// The hashes of the keys of the table of `bytes`, taken before the table changes anything, so its run's key filter
-/// ([`KeyFilter::add`]) notes every key or the step is refused with nothing changed: a filter missing a key would say no
-/// to a row its run holds.
-fn table_hashes(bytes: &[u8]) -> Result<Vec<KeyHash>, IndexRefused> {
-  Ok(
-    TableView::open_known(bytes)?
-      .iter()
-      .map(|row| KeyHash::of(row.key()))
-      .collect(),
-  )
-}
-
-/// Notes `hashes` in `filter`.
-fn note_all(filter: &mut KeyFilter, hashes: &[KeyHash]) {
+/// Notes `hashes` in `filter` and returns how many direct hashes were added.
+fn note_all(filter: &mut KeyFilter, hashes: &[KeyHash]) -> u64 {
   for hash in hashes {
     filter.add(hash);
   }
+  u64::try_from(hashes.len()).unwrap_or(u64::MAX)
+}
+
+/// Notes every cut's direct key hashes in `filter` and returns the total added.
+fn note_cuts(filter: &mut KeyFilter, cuts: &[Cut]) -> u64 {
+  cuts.iter().fold(0_u64, |noted, cut| {
+    noted.saturating_add(note_all(filter, &cut.hashes))
+  })
 }
 
 /// A row of a batch as planned: its body and its charge when it is new, `None` when the index holds it.
@@ -1133,6 +1156,9 @@ impl Index {
   /// last written as one new run, the last one's rows kept in the tail; the rows sealed. Nothing is sealed until the
   /// tail is due. Refused, nothing changed.
   pub fn seal(&mut self, store: &mut ContentStore) -> Result<u64, IndexRefused> {
+    if !self.seal_due(store) {
+      return Ok(0);
+    }
     self.seal_rows(store, true)
   }
 
@@ -1169,7 +1195,6 @@ impl Index {
       )),
     };
     let filter_bytes = filter.as_ref().map_or(0, KeyFilter::bytes);
-    let hashes = table_hashes(&table.cut.bytes)?;
     let stored = store.put_tables(
       &[table.cut.bytes.as_slice()],
       table.discharged,
@@ -1201,8 +1226,9 @@ impl Index {
       });
     }
     let rows = table.cut.rows;
+    let mut direct_hashes = 0_u64;
     if let Some(run) = self.runs.last_mut() {
-      note_all(&mut run.filter, &hashes);
+      direct_hashes = note_all(&mut run.filter, &table.cut.hashes);
       Run::push_fence(
         &mut run.fences,
         &mut run.prefixes,
@@ -1220,6 +1246,10 @@ impl Index {
     }
     self.counters.tables_built = self.counters.tables_built.saturating_add(1);
     self.counters.rows_written = self.counters.rows_written.saturating_add(rows);
+    self.counters.seal_direct_hashes = self
+      .counters
+      .seal_direct_hashes
+      .saturating_add(direct_hashes);
     if !put.fresh {
       self.counters.tables_deduplicated = self.counters.tables_deduplicated.saturating_add(1);
     }
@@ -1233,21 +1263,16 @@ impl Index {
   /// The tail's first table as [`cut`] cuts it: its rows that fit a window, what they charged as tail rows and take
   /// in tables, and the first key past them; none for an empty tail.
   fn first_table(&self, window: usize) -> Result<Option<FirstTable>, IndexRefused> {
-    let mut builder = TableBuilder::new();
-    let (mut first, mut last): KeySpan = (None, None);
+    let mut builder = CutBuilder::default();
     let (mut discharged, mut bytes) = (0_u64, 0_usize);
     let mut kept_from = None;
     for row in tail_rows(&self.tail) {
       let row_len = row_bytes(row.key(), row.body()).ok_or(TableRefused::TooLarge)?;
-      if !builder.is_empty() && builder.len().saturating_add(row_len) > window {
+      if builder.would_exceed(row_len, window) {
         kept_from = Some(Box::from(row.key()));
         break;
       }
-      if builder.is_empty() {
-        first = Some(Box::from(row.key()));
-      }
       builder.push(row.key(), row.body())?;
-      last = Some(Box::from(row.key()));
       discharged = discharged.saturating_add(tail_cost(row.key(), row.body())?);
       bytes = bytes.saturating_add(row_len);
     }
@@ -1255,7 +1280,7 @@ impl Index {
       return Ok(None);
     }
     Ok(Some(FirstTable {
-      cut: finish(builder, (first, last))?,
+      cut: builder.finish()?,
       discharged,
       bytes,
       kept_from,
@@ -1277,10 +1302,7 @@ impl Index {
 
   /// Cuts the tail and writes its tables as one run, all of them or all but the last (`keep_last`).
   fn seal_rows(&mut self, store: &mut ContentStore, keep_last: bool) -> Result<u64, IndexRefused> {
-    let mut cuts = cut(tail_rows(&self.tail), store.window())?;
-    if keep_last {
-      cuts.pop();
-    }
+    let cuts = cut(tail_rows(&self.tail), store.window(), keep_last)?;
     if cuts.is_empty() {
       return Ok(0);
     }
@@ -1292,12 +1314,10 @@ impl Index {
     }
     let kept_from: Option<Box<[u8]>> = self.tail.keys().nth(sealed).cloned();
     let mut filter = KeyFilter::sized(cut_rows(&cuts), store.budget());
-    for cut in &cuts {
-      note_all(&mut filter, &table_hashes(&cut.bytes)?);
-    }
     let fences = fences_charge(&cuts)?.saturating_add(filter.bytes());
     let tables: Vec<&[u8]> = cuts.iter().map(|cut| cut.bytes.as_slice()).collect();
     let stored = store.put_tables(&tables, discharged, fences)?;
+    let direct_hashes = note_cuts(&mut filter, &cuts);
     let mut given_back = Ok(());
     for (cut, put) in cuts.iter().zip(&stored) {
       if !put.fresh {
@@ -1310,22 +1330,34 @@ impl Index {
     };
     self.tail_charged = self.tail_charged.saturating_sub(discharged);
     self.tail_bytes = self.tail_bytes.saturating_sub(bytes);
-    let rows = self.add_run(cuts, &stored, fences, filter);
+    let rows = self.add_run(cuts, &stored, fences, filter, direct_hashes);
     self.counters.seals = self.counters.seals.saturating_add(1);
     given_back.map(|()| rows)
   }
 
   /// Records a run a seal wrote, its key filter `filter`, on top; its rows.
-  fn add_run(&mut self, cuts: Vec<Cut>, stored: &[Stored], charged: u64, filter: KeyFilter) -> u64 {
+  fn add_run(
+    &mut self,
+    cuts: Vec<Cut>,
+    stored: &[Stored],
+    charged: u64,
+    filter: KeyFilter,
+    direct_hashes: u64,
+  ) -> u64 {
     let tables = u64::try_from(cuts.len()).unwrap_or(u64::MAX);
     let deduplicated = stored.iter().filter(|put| !put.fresh).count();
     let run = run_of(cuts, stored, charged, filter);
-    self.admit_run(run, tables, u64::try_from(deduplicated).unwrap_or(u64::MAX))
+    self.admit_run(
+      run,
+      tables,
+      u64::try_from(deduplicated).unwrap_or(u64::MAX),
+      direct_hashes,
+    )
   }
 
-  /// Records `run`, of `tables` tables of which `deduplicated` were found held already, on top: a seal's or a merge's;
-  /// its rows.
-  fn admit_run(&mut self, run: Run, tables: u64, deduplicated: u64) -> u64 {
+  /// Records `run`, of `tables` tables of which `deduplicated` were found held already and whose
+  /// filter noted `direct_hashes` directly hashed keys, on top: a seal's or a merge's; its rows.
+  fn admit_run(&mut self, run: Run, tables: u64, deduplicated: u64, direct_hashes: u64) -> u64 {
     let rows = run.rows;
     let compactable = self.compactable();
     let own = !run.shared;
@@ -1340,6 +1372,10 @@ impl Index {
       .counters
       .tables_deduplicated
       .saturating_add(deduplicated);
+    self.counters.seal_direct_hashes = self
+      .counters
+      .seal_direct_hashes
+      .saturating_add(direct_hashes);
     rows
   }
 
@@ -1549,7 +1585,7 @@ impl Index {
     merge: &mut Merge,
     merging: &[usize],
   ) -> Result<bool, IndexRefused> {
-    let (cut, last) = {
+    let cut = {
       let mut sources: Vec<Source<'_>> = Vec::with_capacity(merging.len());
       for run in merging.iter().filter_map(|at| self.runs.get(*at)) {
         let rows: Box<dyn Iterator<Item = RowRef<'_>> + '_> = match &merge.after {
@@ -1570,14 +1606,13 @@ impl Index {
     let Some(cut) = cut else {
       return Ok(false);
     };
-    let hashes = table_hashes(&cut.bytes)?;
     // The merged run's key filter is charged with its first table.
     let filter_bytes = if self.merge_work.fences.is_empty() {
       self.merge_work.filter.bytes()
     } else {
       0
     };
-    let fence = fences_charge(std::slice::from_ref(&cut))?.saturating_add(filter_bytes);
+    let fence = fence_charge(&cut)?.saturating_add(filter_bytes);
     let stored = store.put_tables(&[cut.bytes.as_slice()], 0, fence)?;
     let put = stored.first().ok_or(IndexRefused::LayerMissing)?;
     if put.fresh
@@ -1589,7 +1624,9 @@ impl Index {
       return Err(refused);
     }
     let work = &mut self.merge_work;
-    note_all(&mut work.filter, &hashes);
+    work.direct_hashes = work
+      .direct_hashes
+      .saturating_add(note_all(&mut work.filter, &cut.hashes));
     Run::push_fence(
       &mut work.fences,
       &mut work.prefixes,
@@ -1604,7 +1641,7 @@ impl Index {
       .saturating_add(u64::try_from(cut.bytes.len()).unwrap_or(u64::MAX));
     work.charged = work.charged.saturating_add(fence);
     work.deduplicated = work.deduplicated.saturating_add(u64::from(!put.fresh));
-    merge.after = last;
+    merge.after = Some(cut.last);
     merge.tables_cut = merge.tables_cut.saturating_add(1);
     Ok(true)
   }
@@ -1636,7 +1673,7 @@ impl Index {
       shared: work.deduplicated > 0,
       filter: work.filter,
     };
-    let rows = self.admit_run(run, built, work.deduplicated);
+    let rows = self.admit_run(run, built, work.deduplicated, work.direct_hashes);
     self.merge_work = MergeWork {
       begun: work.begun,
       admitted: Some((rows, tables)),
@@ -1990,5 +2027,634 @@ impl Index {
   /// The merge rule's state.
   pub fn rule(&self) -> &Compaction {
     &self.rule
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Shape: store budget large enough for every oracle fixture without tripping admission.
+  const TEST_BUDGET: u64 = 1 << 20;
+
+  /// Shape: fixed key width for exact-window-boundary fixtures (4-byte big-endian sequence id).
+  const FIXED_KEY_BYTES: usize = size_of::<u32>();
+
+  /// Shape: fixed payload width chosen with [`FIXED_KEY_BYTES`] so each row is 20 encoded bytes
+  /// (`8` offset + `4` key_len + `4` key + `1` count + `3` payload).
+  const FIXED_PAYLOAD_BYTES: usize = 3;
+
+  /// Shape: rows that pack into one exact window in the boundary fixtures.
+  const ROWS_PER_BOUNDARY_WINDOW: usize = 4;
+
+  /// Derived: exact byte width of [`ROWS_PER_BOUNDARY_WINDOW`] fixed rows plus [`TABLE_FRAME_BYTES`]
+  /// (`24 + 4 * 20 = 104 >= 2 * IDENTITY_BYTES`), so 4 rows fill one table to the exact byte.
+  const BOUNDARY_WINDOW: usize = TABLE_FRAME_BYTES
+    + ROWS_PER_BOUNDARY_WINDOW
+      * (size_of::<u64>() + size_of::<u32>() + FIXED_KEY_BYTES + 1 + FIXED_PAYLOAD_BYTES);
+
+  /// Shape: absent keys probed around every sealed fixture to verify miss accuracy and filter rejections.
+  const ABSENT_PROBES: u32 = 128;
+
+  /// Independent oracle: reopens `bytes` with [`TableView::open_known`] and hashes each decoded key.
+  fn oracle_table_hashes(bytes: &[u8]) -> Vec<KeyHash> {
+    TableView::open_known(bytes)
+      .expect("table bytes must open cleanly")
+      .iter()
+      .map(|row| KeyHash::of(row.key()))
+      .collect()
+  }
+
+  /// Bit-exact representation of a [`KeyHash`] sequence via its derived `Debug` output (which prints
+  /// both private `u64` fields verbatim).
+  fn hash_bits(hashes: &[KeyHash]) -> Vec<String> {
+    hashes.iter().map(|hash| format!("{hash:?}")).collect()
+  }
+
+  /// Independent oracle [`KeyFilter`] built solely by reopening each stored table of `run` with
+  /// [`TableView::open_known`].
+  fn oracle_run_filter(store: &ContentStore, run: &Run, sized_rows: u64) -> KeyFilter {
+    let mut filter = KeyFilter::sized(sized_rows, store.budget());
+    for fence in &run.fences {
+      let bytes = store.get_table(&fence.table).expect("table stored");
+      for hash in oracle_table_hashes(bytes) {
+        filter.add(&hash);
+      }
+    }
+    filter
+  }
+
+  /// Collects raw stored table bytes for every table in `index`, in run/fence order.
+  fn stored_table_bytes(index: &Index, store: &ContentStore) -> Vec<Vec<u8>> {
+    index
+      .tables()
+      .map(|table| store.get_table(&table).expect("table stored").to_vec())
+      .collect()
+  }
+
+  /// Inserts `count` fixed-size rows (`20` bytes each in a table) with even keys `2 * at` so odd
+  /// keys fall strictly between adjacent present keys across every window boundary.
+  fn insert_fixed_rows(
+    index: &mut Index,
+    store: &mut ContentStore,
+    count: u32,
+  ) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut expected = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for at in 0..count {
+      let key = (at * 2 + 2).to_be_bytes().to_vec();
+      let payload = vec![
+        u8::try_from(at & 0xff).unwrap(),
+        0xA5,
+        u8::try_from((at >> 8) & 0xff).unwrap(),
+      ];
+      assert_eq!(
+        index.insert(
+          store,
+          NewRow {
+            key: &key,
+            contents: &[],
+            payload: &payload,
+          },
+        ),
+        Ok(Inserted::New)
+      );
+      expected.push((key, payload));
+    }
+    expected
+  }
+
+  /// Inserts variable-length keys and payloads (some referencing stored content) spanning many windows.
+  fn insert_variable_rows(
+    index: &mut Index,
+    store: &mut ContentStore,
+    count: u32,
+  ) -> Vec<(Vec<u8>, Vec<u8>, Vec<ContentId>)> {
+    let mut expected = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for at in 0..count {
+      let mut key = (at * 2 + 2).to_be_bytes().to_vec();
+      let extra_key = usize::try_from(at % 5).unwrap();
+      key.extend(std::iter::repeat_n(b'k', extra_key));
+      let payload: Vec<u8> = (0..usize::try_from((at % 7) + 1).unwrap())
+        .map(|byte| u8::try_from((usize::try_from(at).unwrap() + byte) & 0xff).unwrap())
+        .collect();
+      let contents = if at.is_multiple_of(4) {
+        vec![store.put(&key).unwrap()]
+      } else {
+        Vec::new()
+      };
+      assert_eq!(
+        index.insert(
+          store,
+          NewRow {
+            key: &key,
+            contents: &contents,
+            payload: &payload,
+          },
+        ),
+        Ok(Inserted::New)
+      );
+      for id in &contents {
+        store.release(id).unwrap();
+      }
+      expected.push((key, payload, contents));
+    }
+    expected
+  }
+
+  /// Verifies that every `cut` produced directly has bit-exact `hashes` matching `TableView::open_known`.
+  fn assert_cuts_match_oracle(cuts: &[Cut]) {
+    for cut in cuts {
+      let oracle = oracle_table_hashes(&cut.bytes);
+      assert_eq!(cut.hashes.len(), usize::try_from(cut.rows).unwrap());
+      assert_eq!(hash_bits(&cut.hashes), hash_bits(&oracle));
+    }
+  }
+
+  /// Verifies present lookups match `expected` and absent lookups (below, between, above) miss.
+  fn assert_lookups_exact(
+    index: &Index,
+    store: &ContentStore,
+    expected: &[(Vec<u8>, Vec<u8>)],
+    require_filter_rejections: bool,
+  ) {
+    for (key, payload) in expected {
+      let row = index.get(store, key).expect("present key must resolve");
+      assert_eq!(row.key(), key.as_slice());
+      assert_eq!(row.payload(), payload.as_slice());
+    }
+    let before = index.counters().filter_rejections;
+    // Probe key 0 (below first), odd keys (between every pair), and keys past the end.
+    assert!(index.get(store, &0_u32.to_be_bytes()).is_none());
+    for probe in 0..ABSENT_PROBES {
+      let absent = (probe * 2 + 1).to_be_bytes();
+      assert!(index.get(store, &absent).is_none());
+    }
+    if require_filter_rejections {
+      assert!(
+        index.counters().filter_rejections > before,
+        "direct-hashed filter must reject absent keys"
+      );
+    }
+  }
+
+  /// Seals `index` one table at a time via [`Index::seal_step`] and returns the number of steps.
+  fn drain_seal_step(index: &mut Index, store: &mut ContentStore) -> usize {
+    let mut steps = 0_usize;
+    loop {
+      steps += 1;
+      if index.seal_step(store).unwrap() {
+        return steps;
+      }
+    }
+  }
+
+  /// Appends fixed-size rows for keys in `range` (`2 * at + 2`) to `index` and `expected`.
+  fn insert_fixed_row_range(
+    index: &mut Index,
+    store: &mut ContentStore,
+    range: std::ops::Range<u32>,
+    expected: &mut Vec<(Vec<u8>, Vec<u8>)>,
+  ) {
+    for at in range {
+      let key = (at * 2 + 2).to_be_bytes().to_vec();
+      let payload = vec![u8::try_from(at).unwrap(), 0xA5, 0];
+      index
+        .insert(
+          store,
+          NewRow {
+            key: &key,
+            contents: &[],
+            payload: &payload,
+          },
+        )
+        .unwrap();
+      expected.push((key, payload));
+    }
+  }
+
+  /// Verifies that `first_table` and `one_table` agree byte- and hash-for-hash with `expected`.
+  fn assert_first_table_matches_cut(
+    first: Option<&FirstTable>,
+    one: Option<&Cut>,
+    expected: Option<&Cut>,
+  ) {
+    if let Some(first_cut) = expected {
+      let first_table = first.expect("non-empty tail yields first_table");
+      let one_cut = one.expect("non-empty tail yields one_table");
+      assert_eq!(first_table.cut.bytes, first_cut.bytes);
+      assert_eq!(
+        hash_bits(&first_table.cut.hashes),
+        hash_bits(&first_cut.hashes)
+      );
+      assert_eq!(one_cut.bytes, first_cut.bytes);
+      assert_eq!(hash_bits(&one_cut.hashes), hash_bits(&first_cut.hashes));
+    } else {
+      assert!(first.is_none());
+      assert!(one.is_none());
+    }
+  }
+
+  /// Checks `cut`, `first_table`, and `one_table` against the oracle before sealing mutates tails.
+  fn assert_pre_seal_cuts(
+    whole: &Index,
+    stepped: &Index,
+    expected_tables: usize,
+    exact_window_tables: usize,
+  ) {
+    let cuts = cut(tail_rows(&whole.tail), BOUNDARY_WINDOW, false).unwrap();
+    assert_eq!(cuts.len(), expected_tables);
+    assert_cuts_match_oracle(&cuts);
+    for table_cut in cuts.iter().take(exact_window_tables) {
+      assert_eq!(table_cut.bytes.len(), BOUNDARY_WINDOW);
+    }
+    let first = stepped.first_table(BOUNDARY_WINDOW).unwrap();
+    let one = one_table(tail_rows(&whole.tail), BOUNDARY_WINDOW).unwrap();
+    assert_first_table_matches_cut(first.as_ref(), one.as_ref(), cuts.first());
+  }
+
+  /// Verifies sealed counters, direct hash counts, and run filters match between `stepped`,
+  /// `whole`, and the [`TableView::open_known`] oracle.
+  fn assert_sealed_counters_and_filters(
+    stepped: &Index,
+    stepped_store: &ContentStore,
+    whole: &Index,
+    count: u32,
+  ) {
+    assert_eq!(stepped.counters(), whole.counters());
+    assert_eq!(stepped.counters().seal_direct_hashes, u64::from(count));
+    if count > 0 {
+      assert!(stepped.counters().seal_direct_hashes > 0);
+      assert_eq!(
+        stepped.runs[0].filter,
+        oracle_run_filter(stepped_store, &stepped.runs[0], u64::from(count))
+      );
+      assert_eq!(stepped.runs[0].filter, whole.runs[0].filter);
+    }
+  }
+
+  /// Compares `seal_step` and `seal_all` on identical `count` fixed-size rows against the
+  /// [`TableView::open_known`] oracle for `KeyHash`es, `KeyFilter`, sealed table bytes, lookups,
+  /// and `seal_direct_hashes`.
+  fn check_fixed_regime(count: u32, expected_tables: usize, exact_window_tables: usize) {
+    let mut whole_store = ContentStore::new(TEST_BUDGET, BOUNDARY_WINDOW).unwrap();
+    let mut stepped_store = ContentStore::new(TEST_BUDGET, BOUNDARY_WINDOW).unwrap();
+    let mut whole = Index::new();
+    let mut stepped = Index::new();
+    let expected = insert_fixed_rows(&mut whole, &mut whole_store, count);
+    let _ = insert_fixed_rows(&mut stepped, &mut stepped_store, count);
+
+    assert_pre_seal_cuts(&whole, &stepped, expected_tables, exact_window_tables);
+
+    assert_eq!(whole.seal_all(&mut whole_store).unwrap(), u64::from(count));
+    let steps = drain_seal_step(&mut stepped, &mut stepped_store);
+    assert_eq!(steps, expected_tables.max(1));
+    assert_eq!(stepped.run_tables(), whole.run_tables());
+    assert_eq!(
+      stored_table_bytes(&stepped, &stepped_store),
+      stored_table_bytes(&whole, &whole_store)
+    );
+    assert_sealed_counters_and_filters(&stepped, &stepped_store, &whole, count);
+    assert_lookups_exact(&stepped, &stepped_store, &expected, count > 0);
+    assert_lookups_exact(&whole, &whole_store, &expected, count > 0);
+
+    stepped.release(&mut stepped_store).unwrap();
+    whole.release(&mut whole_store).unwrap();
+    assert_eq!((stepped_store.used(), stepped_store.len()), (0, 0));
+    assert_eq!((whole_store.used(), whole_store.len()), (0, 0));
+  }
+
+  /// §4.17.1, A-722 part 4, Step 3 direct KeyHash oracle. Do: run `cut`, `one_table`, `first_table`,
+  /// `seal_step`, and `seal_all` across empty (`0`), single-window (`3`), exact-window-boundary (`4`,
+  /// `5`, `8`), and multi-window (`15`) fixed-size tails. Expect: bit-for-bit identical `KeyHash`
+  /// vectors and `KeyFilter`s against `TableView::open_known`, byte-identical sealed tables, exact
+  /// present/absent lookups, and `seal_direct_hashes == row_count` (`> 0` for non-empty seals).
+  #[test]
+  fn direct_key_hashes_match_reopened_table_oracle_across_empty_single_boundary_and_multi_window() {
+    // Empty (0 rows): 0 tables, 0 direct hashes.
+    check_fixed_regime(0, 0, 0);
+    // Single window (3 rows < 4-row window): 1 partial table.
+    check_fixed_regime(3, 1, 0);
+    // Exact single-window boundary (4 rows == 104-byte window): 1 exact full table.
+    check_fixed_regime(4, 1, 1);
+    // Exact boundary + 1 spillover row (5 rows): 1 exact full table + 1 single-row table.
+    check_fixed_regime(5, 2, 1);
+    // Exact two-window boundary (8 rows == 2 * 104-byte window): 2 exact full tables.
+    check_fixed_regime(8, 2, 2);
+    // Multi-window (15 rows): 3 exact full tables + 1 partial table.
+    check_fixed_regime(15, 4, 3);
+  }
+
+  /// Verifies present variable-row lookups (payload and content handles) and absent filter probes.
+  fn assert_variable_lookups_exact(
+    index: &Index,
+    store: &ContentStore,
+    expected: &[(Vec<u8>, Vec<u8>, Vec<ContentId>)],
+  ) {
+    for (key, payload, contents) in expected {
+      let row = index.get(store, key).expect("present variable key");
+      assert_eq!(row.payload(), payload.as_slice());
+      assert_eq!(row.contents().collect::<Vec<_>>(), *contents);
+    }
+    let before_rejects = index.counters().filter_rejections;
+    for probe in 0..ABSENT_PROBES {
+      assert!(index.get(store, &(probe * 2 + 1).to_be_bytes()).is_none());
+    }
+    assert!(index.counters().filter_rejections > before_rejects);
+  }
+
+  /// Verifies that a row inserted between `seal_step` calls seals cleanly with exact direct hashes.
+  fn check_mid_seal_insert_matches_oracle() {
+    let mut live_store = ContentStore::new(TEST_BUDGET, BOUNDARY_WINDOW).unwrap();
+    let mut live = Index::new();
+    let mut live_expected = insert_fixed_rows(&mut live, &mut live_store, 10);
+    assert!(!live.seal_step(&mut live_store).unwrap());
+    let late_key = 999_u32.to_be_bytes().to_vec();
+    let late_payload = vec![0xEE, 0x11, 0x22];
+    assert_eq!(
+      live.insert(
+        &mut live_store,
+        NewRow {
+          key: &late_key,
+          contents: &[],
+          payload: &late_payload,
+        },
+      ),
+      Ok(Inserted::New)
+    );
+    live_expected.push((late_key, late_payload));
+    drain_seal_step(&mut live, &mut live_store);
+    assert_eq!(live.counters().seal_direct_hashes, 11);
+    assert_eq!(
+      live.runs[0].filter,
+      oracle_run_filter(&live_store, &live.runs[0], 10)
+    );
+    assert_lookups_exact(&live, &live_store, &live_expected, true);
+    live.release(&mut live_store).unwrap();
+    assert_eq!(live_store.used(), 0);
+  }
+
+  /// §4.17.1, Step 3 multi-window variable-row + mid-seal insert oracle. Do: insert 25 variable-key
+  /// / variable-payload rows (some naming stored content) spanning many windows, seal one index via
+  /// `seal_step` and one via `seal_all`, and also insert a row between steps of a third `seal_step`
+  /// index. Expect: byte-identical tables, bit-exact `KeyHash`es and `KeyFilter` against
+  /// `TableView::open_known`, `seal_direct_hashes == rows`, and exact present/absent lookups.
+  #[test]
+  fn multi_window_variable_rows_and_mid_seal_insert_match_table_view_oracle() {
+    let mut whole_store = ContentStore::new(TEST_BUDGET, BOUNDARY_WINDOW).unwrap();
+    let mut stepped_store = ContentStore::new(TEST_BUDGET, BOUNDARY_WINDOW).unwrap();
+    let mut whole = Index::new();
+    let mut stepped = Index::new();
+    let expected = insert_variable_rows(&mut whole, &mut whole_store, 25);
+    let _ = insert_variable_rows(&mut stepped, &mut stepped_store, 25);
+
+    let cuts = cut(tail_rows(&whole.tail), BOUNDARY_WINDOW, false).unwrap();
+    assert!(
+      cuts.len() >= 6,
+      "variable rows must span multiple windows: {}",
+      cuts.len()
+    );
+    assert_cuts_match_oracle(&cuts);
+
+    whole.seal_all(&mut whole_store).unwrap();
+    let steps = drain_seal_step(&mut stepped, &mut stepped_store);
+    assert_eq!(steps, cuts.len());
+    assert_eq!(
+      stored_table_bytes(&stepped, &stepped_store),
+      stored_table_bytes(&whole, &whole_store)
+    );
+    assert_eq!(stepped.counters(), whole.counters());
+    assert_eq!(stepped.counters().seal_direct_hashes, 25);
+    assert_eq!(
+      stepped.runs[0].filter,
+      oracle_run_filter(&stepped_store, &stepped.runs[0], 25)
+    );
+    assert_variable_lookups_exact(&stepped, &stepped_store, &expected);
+
+    // Mid-seal insert during `seal_step`: new row arrives after step 1 and is sealed cleanly.
+    check_mid_seal_insert_matches_oracle();
+
+    stepped.release(&mut stepped_store).unwrap();
+    whole.release(&mut whole_store).unwrap();
+    assert_eq!((stepped_store.used(), whole_store.used()), (0, 0));
+  }
+
+  /// Verifies that `seal` leaves an exact-window tail untouched until one extra row crosses the
+  /// window boundary, then seals 4 rows and keeps the trailing row in the tail.
+  fn check_keep_last_boundary_seal(
+    index: &mut Index,
+    store: &mut ContentStore,
+    all_expected: &mut Vec<(Vec<u8>, Vec<u8>)>,
+  ) {
+    assert!(!index.seal_due(store));
+    assert_eq!(index.seal(store), Ok(0));
+    assert_eq!(index.counters().seal_direct_hashes, 0);
+
+    // One more row crosses the exact boundary: `seal` seals 4 rows (1 exact table) and keeps 1 in tail.
+    let key5 = 10_u32.to_be_bytes().to_vec();
+    let payload5 = vec![5, 0xA5, 0];
+    index
+      .insert(
+        store,
+        NewRow {
+          key: &key5,
+          contents: &[],
+          payload: &payload5,
+        },
+      )
+      .unwrap();
+    all_expected.push((key5, payload5));
+    assert_eq!(index.seal(store), Ok(4));
+    assert_eq!(index.tail_len(), 1);
+    assert_eq!(index.counters().seal_direct_hashes, 4);
+    assert_eq!(
+      index.runs[0].filter,
+      oracle_run_filter(store, &index.runs[0], 4)
+    );
+  }
+
+  /// Compacts both runs across multiple windows and verifies direct hashes, filters, and lookups.
+  fn check_compaction_direct_hashes(
+    index: &mut Index,
+    store: &mut ContentStore,
+    all_expected: &[(Vec<u8>, Vec<u8>)],
+  ) {
+    assert_eq!(index.compact(store, usize::MAX), Ok(14));
+    assert_eq!(index.runs.len(), 1);
+    assert_eq!(index.counters().seal_direct_hashes, 28);
+    assert_eq!(
+      index.counters().seal_direct_hashes,
+      index.counters().rows_written
+    );
+    assert_eq!(
+      index.runs[0].filter,
+      oracle_run_filter(store, &index.runs[0], 14)
+    );
+    assert_lookups_exact(index, store, all_expected, true);
+  }
+
+  /// Forces `OverBudget` on `seal_step` and `seal_all` and verifies counters and state do not move.
+  fn check_seal_budget_refusal_atomicity(
+    index: &mut Index,
+    store: &mut ContentStore,
+    all_expected: &mut Vec<(Vec<u8>, Vec<u8>)>,
+  ) {
+    let key_extra = 200_u32.to_be_bytes().to_vec();
+    let payload_extra = vec![0x77, 0x88, 0x99];
+    index
+      .insert(
+        store,
+        NewRow {
+          key: &key_extra,
+          contents: &[],
+          payload: &payload_extra,
+        },
+      )
+      .unwrap();
+    all_expected.push((key_extra, payload_extra));
+    let saved_counters = index.counters();
+    let saved_runs = index.runs.len();
+    store.set_budget(store.used());
+    assert!(matches!(
+      index.seal_step(store),
+      Err(IndexRefused::Content(ContentRefused::OverBudget { .. }))
+    ));
+    assert!(matches!(
+      index.seal_all(store),
+      Err(IndexRefused::Content(ContentRefused::OverBudget { .. }))
+    ));
+    assert_eq!(index.counters(), saved_counters);
+    assert_eq!(index.runs.len(), saved_runs);
+    assert_eq!(index.tail_len(), 1);
+  }
+
+  /// §4.17.1, Step 3 sibling build sites (`seal` with `keep_last = true` and `compact`/`merge_step`)
+  /// plus `OverBudget` refusal atomicity. Do: verify `seal` leaves an exact-window tail untouched and
+  /// seals full tables when due, compact multiple runs via `merge_step`, and force `OverBudget` on
+  /// `seal_step` and `seal_all`. Expect: direct hashes match the `TableView::open_known` oracle on
+  /// every run, `seal_direct_hashes == rows_written`, and refused calls leave counters and state
+  /// completely unchanged.
+  #[test]
+  fn seal_keep_last_compaction_and_budget_refusal_preserve_direct_hash_oracle() {
+    let mut store = ContentStore::new(TEST_BUDGET, BOUNDARY_WINDOW).unwrap();
+    let mut index = Index::new();
+    let mut all_expected = insert_fixed_rows(&mut index, &mut store, 4);
+    check_keep_last_boundary_seal(&mut index, &mut store, &mut all_expected);
+
+    // Add a second batch and `seal_all`, then compact both runs across multiple windows.
+    insert_fixed_row_range(&mut index, &mut store, 5..14, &mut all_expected);
+    assert_eq!(index.seal_all(&mut store), Ok(10));
+    assert_eq!(index.runs.len(), 2);
+    assert_eq!(index.counters().seal_direct_hashes, 14);
+    check_compaction_direct_hashes(&mut index, &mut store, &all_expected);
+
+    // Budget refusal atomicity: `seal_step` and `seal_all` must leave counters unchanged on `OverBudget`.
+    check_seal_budget_refusal_atomicity(&mut index, &mut store, &mut all_expected);
+
+    // Restoring budget lets `seal_step` finish cleanly and match the oracle.
+    store.set_budget(TEST_BUDGET);
+    assert_eq!(index.seal_step(&mut store), Ok(true));
+    assert_eq!(index.counters().seal_direct_hashes, 29);
+    assert_eq!(
+      index.runs[1].filter,
+      oracle_run_filter(&store, &index.runs[1], 1)
+    );
+    assert_lookups_exact(&index, &store, &all_expected, true);
+
+    index.release(&mut store).unwrap();
+    assert_eq!((store.used(), store.len()), (0, 0));
+  }
+
+  /// §4.17.1, Step 3 deduplicated-table seal oracle. Do: seal the same multi-window rows in two
+  /// indexes sharing one `ContentStore` (`seal_all` then `seal_step`). Expect: every table of the
+  /// second index deduplicates (`tables_deduplicated > 0`), its filter still populates directly
+  /// (`seal_direct_hashes == rows`) matching the `TableView::open_known` oracle, and lookups agree.
+  #[test]
+  fn deduplicated_tables_populate_filter_directly_matching_oracle() {
+    let mut store = ContentStore::new(TEST_BUDGET, BOUNDARY_WINDOW).unwrap();
+    let mut first = Index::new();
+    let mut second = Index::new();
+    let expected = insert_fixed_rows(&mut first, &mut store, 10);
+    let _ = insert_fixed_rows(&mut second, &mut store, 10);
+
+    assert_eq!(first.seal_all(&mut store), Ok(10));
+    let steps = drain_seal_step(&mut second, &mut store);
+    assert_eq!(steps, 3);
+    assert_eq!(second.counters().tables_deduplicated, 3);
+    assert_eq!(second.counters().seal_direct_hashes, 10);
+    assert_eq!(second.runs[0].filter, first.runs[0].filter);
+    assert_eq!(
+      second.runs[0].filter,
+      oracle_run_filter(&store, &second.runs[0], 10)
+    );
+    assert_lookups_exact(&second, &store, &expected, true);
+
+    first.release(&mut store).unwrap();
+    second.release(&mut store).unwrap();
+    assert_eq!((store.used(), store.len()), (0, 0));
+  }
+
+  /// Forces `OverBudget` after table 1 of a multi-table merge and checks `index.counters()` stays fixed.
+  fn check_merge_budget_refusal_atomicity(
+    index: &mut Index,
+    store: &mut ContentStore,
+    before: &IndexCounters,
+  ) {
+    let mut merge = index.merge_begin(store, 2).unwrap().unwrap();
+    assert_eq!(index.merge_step(store, &mut merge), Ok(MergeStep::More));
+    store.set_budget(store.used());
+    assert!(matches!(
+      index.merge_step(store, &mut merge),
+      Err(IndexRefused::Content(ContentRefused::OverBudget { .. }))
+    ));
+    assert_eq!(index.counters(), *before);
+  }
+
+  /// Forces `GivenUp` via a mid-merge fork and checks `index.counters()` stays fixed.
+  fn check_merge_fork_give_up_atomicity(
+    index: &mut Index,
+    store: &mut ContentStore,
+    before: &IndexCounters,
+  ) {
+    store.set_budget(TEST_BUDGET);
+    let mut merge = index.merge_begin(store, 2).unwrap().unwrap();
+    assert_eq!(index.merge_step(store, &mut merge), Ok(MergeStep::More));
+    let fork = index.fork(store).unwrap();
+    assert_eq!(index.merge_step(store, &mut merge), Ok(MergeStep::GivenUp));
+    assert_eq!(index.counters(), *before);
+    fork.release(store).unwrap();
+  }
+
+  /// §4.17.1, Step 3 merge refusal and give-up atomicity. Do: build two multi-window runs, start a
+  /// stepped merge, force `OverBudget` mid-merge on one run and fork mid-merge (`GivenUp`) on the
+  /// next. Expect: neither aborted merge advances `seal_direct_hashes`, both leave the store clean,
+  /// and a subsequent uninterrupted merge commits exact direct hashes matching `TableView::open_known`.
+  #[test]
+  fn refused_or_given_up_merge_leaves_seal_direct_hashes_unchanged() {
+    let mut store = ContentStore::new(TEST_BUDGET, BOUNDARY_WINDOW).unwrap();
+    let mut index = Index::new();
+    let mut expected = insert_fixed_rows(&mut index, &mut store, 6);
+    assert_eq!(index.seal_all(&mut store), Ok(6));
+    insert_fixed_row_range(&mut index, &mut store, 6..12, &mut expected);
+    assert_eq!(index.seal_all(&mut store), Ok(6));
+    let before = index.counters();
+    assert_eq!(before.seal_direct_hashes, 12);
+
+    // Budget refusal after cutting table 1 of a multi-table merge must not advance `seal_direct_hashes`.
+    check_merge_budget_refusal_atomicity(&mut index, &mut store, &before);
+
+    // A fork sharing the merging runs forces `GivenUp` and leaves `seal_direct_hashes` unchanged.
+    check_merge_fork_give_up_atomicity(&mut index, &mut store, &before);
+
+    // Once the fork is released, a full compaction commits 12 direct hashes matching the oracle.
+    assert_eq!(index.compact(&mut store, 2), Ok(12));
+    assert_eq!(index.counters().seal_direct_hashes, 24);
+    assert_eq!(
+      index.runs[0].filter,
+      oracle_run_filter(&store, &index.runs[0], 12)
+    );
+    assert_lookups_exact(&index, &store, &expected, true);
+
+    index.release(&mut store).unwrap();
+    assert_eq!((store.used(), store.len()), (0, 0));
   }
 }
