@@ -10155,54 +10155,66 @@ fn s5d_partial_homing_failure_never_runs_land_and_leaks_zero_holds() {
   assert_eq!(total_landed, 0, "no changeset landed on partial failure");
 }
 
-/// Wave-3 RSS budget-split & group-sizing gate:
-/// 1. Asserts `compute_pipeline_window` caps the combined two-buffer window by one
-///    `LOADED_LATENCY_BAR` wave across shards (`wave_per_shard * shards`) rather than a 100 ms
-///    burst (`rate_batch`), preventing +250 MiB double-buffered spikes on 18-shard hosts.
-/// 2. Asserts `pipeline_half_target` splits the single-window budget across `PIPELINE_BUFFERS = 2`
-///    and trims the concurrent `pending_batch` whenever `in_flight_bytes` overshoots its half,
-///    keeping `in_flight_bytes + pending_target <= single_window`.
-/// 3. Asserts `ReceivePack::dispatch_meta` derives `group_bytes` from `STEP_QUANTUM_CEILING_NS`
-///    (capped by `window_bytes`) rather than the tiny quiet `step_quantum_ns`.
-#[test]
-fn wave3_rss_pipeline_window_budget_splits_buffers_and_uses_quantum_ceiling_groups() {
-  // 18-shard Apple M5 Max profile: 5 GB/s BLAKE3, 256 KiB window, 2 GiB admission.
+/// Verifies `compute_pipeline_window`, `pipeline_half_target`, and `compute_group_bytes` under
+/// ample admission and single-batch overshoot trimming.
+fn assert_pipeline_window_ample_and_overshoot() {
+  // 5-shard Apple M5 Max profile: ~5 GB/s BLAKE3 (rate_batch ~250 MB), 256 KiB window, 2 GiB admission.
   let window_bytes = 256 * 1024;
   let rate_batch = 250_000_000;
-  let wave_per_shard = 2_500_000;
-  let shards = 18;
+  let quantum_group = 1_250_000;
+  let shards = 5;
   let admission = 2 * 1024 * 1024 * 1024;
 
-  let single_window =
-    super::compute_pipeline_window(rate_batch, wave_per_shard, shards, window_bytes, admission);
-  assert_eq!(single_window, wave_per_shard * shards);
+  let single_window = super::compute_pipeline_window(rate_batch, shards, window_bytes, admission);
+  assert_eq!(single_window, rate_batch);
   let first_half = super::pipeline_half_target(single_window, 0, window_bytes);
   let second_half = super::pipeline_half_target(single_window, first_half, window_bytes);
-  assert!(
-    first_half.saturating_add(second_half) <= single_window,
-    "two concurrent halves must fit within 1x single_window: {first_half} + {second_half} > {single_window}"
-  );
-
-  // If batch 1 overshoots its half by 5.5 MB (e.g. a large blob), batch 2 trims to stay <= 1x.
-  let overshot = first_half + 5_500_000;
-  let trimmed = super::pipeline_half_target(single_window, overshot, window_bytes);
+  assert_eq!(first_half, 125_000_000);
+  assert_eq!(second_half, 125_000_000);
+  assert!(first_half.saturating_add(second_half) <= single_window);
   assert_eq!(
-    overshot + trimmed,
-    single_window,
-    "second half must trim overshoot to keep combined in-flight <= single_window"
+    super::compute_group_bytes(quantum_group, single_window, shards),
+    quantum_group
   );
 
-  // Tight admission: single_window respects admission / 2 and half stays bounded.
-  let tight_window = super::compute_pipeline_window(rate_batch, wave_per_shard, 4, 4096, 64 * 1024);
+  // Overshoot trim: if batch 1 exceeds its half by 25 MB, batch 2 trims to stay <= 1x single_window.
+  let overshot = first_half + 25_000_000;
+  let trimmed = super::pipeline_half_target(single_window, overshot, window_bytes);
+  assert_eq!(overshot + trimmed, single_window);
+}
+
+/// Verifies the small-rate shard floor and tight-admission caps on `compute_pipeline_window`,
+/// `pipeline_half_target`, and `compute_group_bytes`.
+fn assert_pipeline_window_floor_and_tight_admission() {
+  let window_bytes = 256 * 1024;
+  let rate_batch = 250_000_000;
+  let quantum_group = 1_250_000;
+  let shards = 5;
+  let admission = 2 * 1024 * 1024 * 1024;
+
+  // Small rate floor: rate_batch below window_bytes * shards floors at one window per shard.
+  let floored = super::compute_pipeline_window(64 * 1024, shards, window_bytes, admission);
+  assert_eq!(floored, window_bytes * shards);
+
+  // Tight admission: single_window respects admission / 2, half stays bounded, and group_bytes
+  // clamps to single_window / (PIPELINE_BUFFERS * shards) so every shard receives balanced work.
+  let tight_window = super::compute_pipeline_window(rate_batch, 4, 4096, 64 * 1024);
   assert_eq!(tight_window, 32 * 1024);
   let tight_half = super::pipeline_half_target(tight_window, 0, 4096);
   assert_eq!(tight_half, 16 * 1024);
   assert!(tight_half * 2 <= tight_window);
+  assert_eq!(
+    super::compute_group_bytes(quantum_group, tight_window, 4),
+    4096
+  );
+}
 
-  // Live ShardState check: group_bytes uses STEP_QUANTUM_CEILING_NS capped by window_bytes.
+/// Verifies `ReceivePack::dispatch_meta` on a live multi-shard daemon matches the derived
+/// `window_budget` and `group_bytes` formulas.
+fn assert_live_dispatch_meta_formulas() {
   let (_store, daemon) = crate::test_store::audit_daemon_of_stored(S5_TEST_SHARDS);
   let repository = git_repository_on(&daemon, "w3-meta");
-  let (group_bytes, expected_group, live_window_budget) =
+  let (live_window, expected_window, live_group, expected_group) =
     crate::daemon::observe_first(&daemon, move |state| {
       let push = ReceivePack::start(
         state,
@@ -10213,16 +10225,47 @@ fn wave3_rss_pipeline_window_budget_splits_buffers_and_uses_quantum_ceiling_grou
       )
       .expect("started");
       let meta = push.dispatch_meta(state);
-      let expected = state
+      let shard_count = u64::try_from(state.shards.len().max(1)).unwrap_or(1);
+      let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(meta.quantum_ns);
+      let expected_rate = state.config.archive_slice_bytes_within(ceiling_ns);
+      let expected_win = expected_rate
+        .max(meta.window_bytes.saturating_mul(shard_count))
+        .min((push.admission.left() / 2).max(meta.window_bytes));
+      let per_shard_half = (expected_win / (2 * shard_count)).max(1);
+      let expected_grp = state
         .config
         .archive_slice_bytes_within(crate::config::STEP_QUANTUM_CEILING_NS)
-        .min(meta.window_bytes)
+        .min(per_shard_half)
         .max(1);
-      (meta.group_bytes, expected, meta.window_budget)
+      (
+        meta.window_budget,
+        expected_win,
+        meta.group_bytes,
+        expected_grp,
+      )
     });
   daemon.stop();
-  assert_eq!(group_bytes, expected_group);
-  assert!(live_window_budget > 0);
+  assert_eq!(live_window, expected_window);
+  assert_eq!(live_group, expected_group);
+  assert!(live_window > 0);
+}
+
+/// Wave-3 RSS budget-split & group-sizing gate:
+/// 1. Asserts `compute_pipeline_window` derives the combined two-buffer window directly from
+///    `rate_batch` (floored at `window_bytes * shards`, capped at `admission / 2`) without
+///    crushing multi-shard pushes into tiny 1 ms scatter waves.
+/// 2. Asserts `pipeline_half_target` splits the single-window budget across `PIPELINE_BUFFERS = 2`
+///    and trims the concurrent `pending_batch` whenever `in_flight_bytes` overshoots its half,
+///    keeping `in_flight_bytes + pending_target <= single_window` (`<= 1x` single-window budget).
+/// 3. Asserts `compute_group_bytes` and `ReceivePack::dispatch_meta` derive `group_bytes` from
+///    `STEP_QUANTUM_CEILING_NS` capped at `single_window / (PIPELINE_BUFFERS * shards)` so groups
+///    maximize worker-side tree deduplication while keeping every remote shard balanced under
+///    tight admission.
+#[test]
+fn wave3_rss_pipeline_window_budget_splits_buffers_and_uses_quantum_ceiling_groups() {
+  assert_pipeline_window_ample_and_overshoot();
+  assert_pipeline_window_floor_and_tight_admission();
+  assert_live_dispatch_meta_formulas();
 }
 
 /// Builds a distinct compressible blob of `len` bytes tagged with `tag` so each blob has a unique
@@ -10470,9 +10513,9 @@ fn wave3_rss_pipelined_push_bounds_in_flight_bytes_and_drops_queue_into_sealing(
   let handle = store.handle();
   let daemon = crate::daemon::audit_daemon_of_configured(S5_TEST_SHARDS, move |config| {
     config.vcs_disk = Some(handle);
-    // Keep `wave_per_shard <= window_bytes` so `single_window == 4 * window_bytes` on 4 shards,
+    // Keep `rate_batch <= 4 * window_bytes` so `single_window == 4 * window_bytes` on 4 shards,
     // allowing fast deterministic multi-batch overlap tests without allocating tens of MiB.
-    config.blake3_bytes_per_second = 64 * 1024 * 1024;
+    config.blake3_bytes_per_second = 4 * 1024 * 1024;
   });
   crate::test_store::keep_landed(&daemon);
   let repo_multi = git_repository_on(&daemon, "w3-multi");

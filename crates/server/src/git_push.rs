@@ -254,28 +254,37 @@ const PIPELINE_BUFFERS: u64 = 2;
 const PIPELINE_ROOM_DIVISOR: u64 = 2;
 
 /// Pure derivation of the single-window byte budget across both concurrent Git push pipeline
-/// buffers (`in_flight` + `pending_batch`): bounded by the smaller of one shard's throughput over
-/// `step_ceiling_ns` (`rate_batch`) and one `LOADED_LATENCY_BAR` verification wave across all
-/// `shards` (`wave_per_shard.max(window_bytes) * shards`), floored at one `window_bytes` per
-/// shard, and capped to `admission_left / PIPELINE_ROOM_DIVISOR` (floored at one `window_bytes`).
+/// buffers (`in_flight` + `pending_batch`): sized from one shard's measured throughput over
+/// `step_ceiling_ns` (`rate_batch`), floored at one `window_bytes` per shard, and capped to
+/// `admission_left / PIPELINE_ROOM_DIVISOR` (floored at one `window_bytes`).
 fn compute_pipeline_window(
   rate_batch: u64,
-  wave_per_shard: u64,
   shards: u64,
   window_bytes: u64,
   admission_left: u64,
 ) -> u64 {
   let shards = shards.max(1);
   let window_bytes = window_bytes.max(1);
-  let wave_cap = wave_per_shard.max(window_bytes).saturating_mul(shards);
   let min_batch = window_bytes.saturating_mul(shards);
   let room_cap = admission_left
     .checked_div(PIPELINE_ROOM_DIVISOR)
     .unwrap_or(0);
-  rate_batch
-    .min(wave_cap)
-    .max(min_batch)
-    .min(room_cap.max(window_bytes))
+  rate_batch.max(min_batch).min(room_cap.max(window_bytes))
+}
+
+/// Pure derivation of the target byte size for one worker [`VerifyGroup`]: sized from one step
+/// quantum ceiling at the machine's measured BLAKE3 throughput
+/// (`archive_slice_bytes_within(STEP_QUANTUM_CEILING_NS)`) so each group completes within the
+/// shard's latency bar while deduplicating adjacent trees on the worker, and capped at one shard's
+/// share of a pipeline half (`single_window / (PIPELINE_BUFFERS * shards)`) so every remote shard
+/// stays balanced even under tight admission or small single-window budgets.
+fn compute_group_bytes(quantum_group: u64, single_window: u64, shards: u64) -> u64 {
+  let shards = shards.max(1);
+  let per_shard_half = single_window
+    .checked_div(PIPELINE_BUFFERS.saturating_mul(shards))
+    .unwrap_or(0)
+    .max(1);
+  quantum_group.min(per_shard_half).max(1)
 }
 
 /// Pure derivation of the per-half target bytes for `pending_batch` given the single-window
@@ -1157,21 +1166,17 @@ impl<P> ReceivePack<P> {
       .map_or(1, |content| u64::try_from(content.window()).unwrap_or(1))
       .max(1);
     let quantum_ns = state.config.step_quantum_ns();
-    // Size each worker verification group from the step quantum ceiling (not the quiet minimum
-    // quantum, which drops below a single tree's bytes) capped at one content window so adjacent
-    // tree revisions share worker-local deduplication without holding more than one window per
-    // group or exceeding the shard's quantum ceiling.
-    let group_bytes = state
+    let shards = u64::try_from(state.shards.len().max(1)).unwrap_or(1);
+    let window_budget = self.pipeline_window_budget(state, window_bytes, quantum_ns, shards);
+    let quantum_group = state
       .config
-      .archive_slice_bytes_within(crate::config::STEP_QUANTUM_CEILING_NS)
-      .min(window_bytes)
-      .max(1);
+      .archive_slice_bytes_within(crate::config::STEP_QUANTUM_CEILING_NS);
+    let group_bytes = compute_group_bytes(quantum_group, window_budget, shards);
     let room = state
       .vcs_stores
       .content()
       .map_or(0, ContentStore::room)
       .max(self.admission.left());
-    let window_budget = self.pipeline_window_budget(state, window_bytes, quantum_ns);
     DispatchMeta {
       origin: state.shard,
       shards: state.shards.clone(),
@@ -1191,20 +1196,16 @@ impl<P> ReceivePack<P> {
 
   /// Derived single-window byte budget across both concurrent pipeline buffers (`in_flight` and
   /// `pending_batch`).
-  fn pipeline_window_budget(&self, state: &ShardState, window_bytes: u64, quantum_ns: u64) -> u64 {
+  fn pipeline_window_budget(
+    &self,
+    state: &ShardState,
+    window_bytes: u64,
+    quantum_ns: u64,
+    shards: u64,
+  ) -> u64 {
     let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum_ns);
     let rate_batch = state.config.archive_slice_bytes_within(ceiling_ns);
-    let wave_per_shard = state
-      .config
-      .archive_slice_bytes_within(crate::config::LOADED_LATENCY_BAR.get());
-    let shards = u64::try_from(state.shards.len().max(1)).unwrap_or(1);
-    compute_pipeline_window(
-      rate_batch,
-      wave_per_shard,
-      shards,
-      window_bytes,
-      self.admission.left(),
-    )
+    compute_pipeline_window(rate_batch, shards, window_bytes, self.admission.left())
   }
 
   /// Derived per-half target bytes for `self.pending_batch` so two concurrent pipelined halves
