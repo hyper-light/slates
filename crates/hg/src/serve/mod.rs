@@ -72,6 +72,14 @@ pub trait Repository {
     None
   }
 
+  /// Every topological head, lowest first, where the view serves the whole unfiltered changelog
+  /// (`crate::index::HgIndex::topological_head_revs`, Leap H3): what `discovery::head_revs`
+  /// answers in O(H) in place of scanning every revision's parents. `None` when any changeset is
+  /// filtered out or the view keeps no maintained topological heads, which falls back to the walk.
+  fn maintained_topological_heads(&self) -> Option<Vec<Rev>> {
+    None
+  }
+
   /// The served changesets whose node begins with `bytes` and then, where given, the high four bits `nibble`, at most
   /// `most`, where the view finds them by node (`crate::index::HgIndex::changesets_prefixed`, goal 93): what a
   /// `lookup` of a node prefix reads in place of its walk of every node. None for a view that cannot, which is walked.

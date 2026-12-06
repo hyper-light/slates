@@ -510,6 +510,16 @@ impl Repository for Indexed<'_> {
     served.into_iter().map(|rev| self.served_rev(rev)).collect()
   }
 
+  /// Every topological head maintained by the index, oldest first, when this view serves the whole
+  /// unfiltered changelog (no hidden/obsolete or secret changesets left out). Returns `None` when
+  /// any changeset is filtered out so `discovery::head_revs` walks the filtered served DAG.
+  fn maintained_topological_heads(&self) -> Option<Vec<Rev>> {
+    if self.left_out.is_empty() && self.count() == self.index.len(self.store, Log::Changelog) {
+      return Some(self.index.topological_head_revs());
+    }
+    None
+  }
+
   fn node(&self, rev: Rev) -> Option<Node> {
     self.row(rev).map(|row| row.node)
   }

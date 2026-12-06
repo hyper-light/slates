@@ -1033,6 +1033,14 @@ fn hex(node: &slates_hg::Node) -> String {
   String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Invalidates Mercurial HTTP Read-Anywhere and bulk caches for `record` when it is a Mercurial
+/// repository so policy, destroy, and bookmark namespace changes take effect on every shard at once.
+fn invalidate_mercurial_cache(record: &RepositoryRecord) {
+  if record.tool == slates_db::catalog::VcsTool::Mercurial {
+    crate::vcs_http::hg_cache::invalidate_repo(record.id);
+  }
+}
+
 /// `CreateBranch` (module docs): branch `name` of `repository` at `version` of branch `from`, made without a walk.
 /// Answered `GreenCreated` with the new member.
 pub(crate) fn create_branch(
@@ -1081,6 +1089,7 @@ pub(crate) fn create_branch(
     Ok(id) => id,
     Err(refusal) => return refused(refusal),
   };
+  invalidate_mercurial_cache(&record);
   // Checked above on this single-threaded shard, so it is made; a lineage that refuses it is counted, never served.
   if state.greens.branch(&source, version, id).is_err() {
     state.count(BRANCH_UNINSTALLED, 1);
@@ -1171,7 +1180,10 @@ pub(crate) fn bind_branch(
     entry
   });
   match entry.and_then(|entry| self::record(state, &Op::RepositoryAdvanced { entry })) {
-    Ok(()) => ReplyBody::Acknowledged,
+    Ok(()) => {
+      invalidate_mercurial_cache(&record);
+      ReplyBody::Acknowledged
+    }
     Err(refusal) => refused(refusal),
   }
 }
@@ -1220,7 +1232,10 @@ pub(crate) fn retire_branch(
     entry
   });
   match entry.and_then(|entry| self::record(state, &Op::RepositoryAdvanced { entry })) {
-    Ok(()) => ReplyBody::Acknowledged,
+    Ok(()) => {
+      invalidate_mercurial_cache(&record);
+      ReplyBody::Acknowledged
+    }
     Err(refusal) => refused(refusal),
   }
 }
@@ -1274,6 +1289,7 @@ pub(crate) fn destroy_repository(
   if let Err(refusal) = self::record(state, &destroyed) {
     return refused(refusal);
   }
+  invalidate_mercurial_cache(&record);
   for green in members {
     match crate::merge_service::destroy_merge_volume(state, principal, to_wire_volume(green)) {
       Some(ReplyBody::Destroyed) => {}
@@ -1339,7 +1355,10 @@ pub(crate) fn set_policy(
     policy,
   };
   match self::record(state, &op) {
-    Ok(()) => ReplyBody::Acknowledged,
+    Ok(()) => {
+      invalidate_mercurial_cache(&record);
+      ReplyBody::Acknowledged
+    }
     Err(refusal) => refused(refusal),
   }
 }
@@ -1605,6 +1624,15 @@ pub(crate) fn retire_member(state: &mut ShardState, id: DbVolumeId) -> bool {
     Some(Ok(start)) => {
       if let Some(repository) = lineage {
         crate::vcs_store::paths::forget(state, repository, id);
+        if state
+          .db
+          .partition()
+          .repositories()
+          .repository(repository)
+          .is_some_and(|record| record.tool == slates_db::catalog::VcsTool::Mercurial)
+        {
+          crate::vcs_http::hg_cache::invalidate_repo(repository);
+        }
       }
       if start {
         let spawned =

@@ -18,9 +18,12 @@
 //! full-payload copy per reader and keeping in-flight clones consistent across concurrent pushes.
 //!
 //! **Invalidation.** Every Hg push (`unbundle`, `pushkey`, `batch(pushkey)`), import, made commit,
-//! rebuild, recount, or repository destroy bumps the repository's [`REPO_EPOCHS`] slot with
-//! `AcqRel` ordering and immediately retires owner-shard bulk and local small entries for that
-//! repository.
+//! rebuild, recount, live policy update (`SetRepositoryPolicy`), bookmark namespace change,
+//! repository destroy, or shard takeover bumps the repository's [`REPO_EPOCHS`] slot with `AcqRel`
+//! ordering and immediately retires owner-shard bulk and local small entries so dead payloads drop
+//! from RSS right away. Host re-admission (`readmission::install_placement`, which advances
+//! `host_epoch` and marks repositories yielded) also rotates [`daemon_namespace`], immediately
+//! invalidating all prior shard-local cache entries.
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -205,10 +208,15 @@ pub(crate) fn hg_bulk_cache_misses() -> u64 {
     .fold(0, u64::saturating_add)
 }
 
-/// Stable namespace hash identifying the active daemon instance so sequential or concurrent
-/// in-process test daemons sharing repository names never cross-contaminate shard-local caches.
+/// Stable namespace hash identifying the active daemon instance and host epoch so sequential or
+/// concurrent in-process test daemons sharing repository names never cross-contaminate shard-local
+/// caches, and a host re-admission (`readmission::install_placement`, which advances `host_epoch`
+/// and populates `yielded_repositories`) immediately invalidates all prior shard-local entries.
 pub(crate) fn daemon_namespace(state: &ShardState) -> u64 {
-  let digest = blake3::hash(state.config.instance.as_bytes());
+  let mut hasher = blake3::Hasher::new();
+  hasher.update(state.config.instance.as_bytes());
+  hasher.update(&state.fleet.configuration().host_epoch.0.to_le_bytes());
+  let digest = hasher.finalize();
   u64::from_le_bytes(
     digest
       .as_bytes()
@@ -1778,5 +1786,284 @@ mod tests {
     verify_small_lru_eviction(repo_id, epoch);
     verify_bulk_cap_and_pinned_lease(repo_id, epoch);
     clear_local_for_test();
+  }
+
+  fn stranger_principal() -> Principal {
+    Principal::Uid {
+      host: HostId(0),
+      uid: STRANGER,
+    }
+  }
+
+  fn stranger_read_rule(
+    effect: slates_ipc::protocol::PolicyEffect,
+  ) -> slates_ipc::protocol::PolicyRule {
+    slates_ipc::protocol::PolicyRule {
+      names: slates_ipc::protocol::PolicyNames::Branches,
+      pattern: "*".to_owned(),
+      right: slates_ipc::protocol::PolicyRight::Read,
+      effect,
+      who: slates_ipc::protocol::PolicyWho::AnyOf {
+        entries: vec![slates_ipc::protocol::PolicyEntry::Is {
+          principal: slates_ipc::protocol::Principal::Uid {
+            host: 0,
+            uid: STRANGER,
+          },
+        }],
+      },
+    }
+  }
+
+  fn set_repo_policy(
+    daemon: &Daemon,
+    name: &str,
+    read_ver: u64,
+    rules: Vec<slates_ipc::protocol::PolicyRule>,
+  ) {
+    let repo = name.to_owned();
+    let reply = crate::daemon::observe_at(daemon, REPO_PARTITION, move |state| {
+      crate::verbs::dispatch(
+        state,
+        1,
+        &owner_principal(),
+        RequestBody::SetRepositoryPolicy {
+          repository: repo,
+          read: read_ver,
+          rules,
+          hooks: Vec::new(),
+          hooks_env: Vec::new(),
+          signers: Vec::new(),
+          hg_publishing: true,
+        },
+      )
+    });
+    assert_eq!(reply, ReplyBody::Acknowledged);
+  }
+
+  fn daemon_hg_site() -> crate::vcs_http::daemon_edge::DaemonHgSite {
+    HgSite::new(
+      "slates",
+      1 << 20,
+      crate::vcs_http::daemon_edge::RecordedCredentials,
+      crate::vcs_http::daemon_edge::ShardRepositories,
+      crate::vcs_store::hg_view::ServedViews,
+    )
+  }
+
+  fn wait_off_owner_warm(daemon: &Daemon, name: &str) -> RepositoryId {
+    let repo_id = crate::daemon::observe_at(daemon, REPO_PARTITION, {
+      let name = name.to_owned();
+      move |state| {
+        state
+          .db
+          .partition()
+          .repositories()
+          .repository_named(&name)
+          .expect("repo exists on owner partition")
+          .id
+      }
+    });
+    for _ in 0..2_000u32 {
+      let name_owned = name.to_owned();
+      let warmed = crate::daemon::observe_at(daemon, 0, move |state| {
+        let key = WireKey {
+          namespace: super::daemon_namespace(state),
+          repo_name: name_owned,
+          cmd: WireCmd::Heads,
+          args: Vec::new(),
+        };
+        lookup_small(&key).is_some()
+      });
+      if warmed {
+        return repo_id;
+      }
+      std::thread::yield_now();
+    }
+    panic!("off-owner shard 0 cache never received fan-out entry");
+  }
+
+  fn probe_off_owner_heads(
+    daemon: &Daemon,
+    name: &str,
+    principal: Principal,
+    token: &str,
+  ) -> Option<Vec<u8>> {
+    let name_owned = name.to_owned();
+    let req = format!(
+      "GET /{name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_at(daemon, 0, move |_state| {
+      let task = slates_rt::futures::spawn(async move {
+        assert!(
+          matches!(
+            crate::vcs_http::daemon_edge::ShardRepositories.locate(&name_owned),
+            Located::Elsewhere(_)
+          ),
+          "shard 0 must be off-owner for this repository"
+        );
+        let mut site = daemon_hg_site();
+        let proven = Proven {
+          principal,
+          bearer_expires_ns: None,
+        };
+        let result = match site.decide_cached_proven(&parse_head(req.as_bytes()), &proven) {
+          None => None,
+          Some(decided) => match decided.answer {
+            Answer::Serve { mut exchange, .. } => {
+              let mut out = Vec::new();
+              let more = exchange
+                .reply(&mut out, ClientGone::never())
+                .await
+                .expect("cached reply succeeds");
+              assert!(!more);
+              Some(out)
+            }
+            Answer::Refuse { status, .. } => {
+              panic!("expected Answer::Serve on warm hit, got Answer::Refuse({status:?})")
+            }
+            Answer::RefuseWithBody { status, .. } => {
+              panic!("expected Answer::Serve on warm hit, got Answer::RefuseWithBody({status:?})")
+            }
+            Answer::Move { shard, .. } => {
+              panic!("expected Answer::Serve on warm hit, got Answer::Move({shard})")
+            }
+          },
+        };
+        let _ = tx.send(result);
+      })
+      .expect("spawn off-owner probe");
+      let _ = slates_rt::futures::detach(task);
+    });
+    rx.recv_timeout(IO_TIMEOUT).expect("off-owner probe result")
+  }
+
+  /// Leap H3 security parity: do warm an off-owner shard's Read-Anywhere `HG_SMALL_CACHE` for a
+  /// principal granted `Read` via `SetRepositoryPolicy`, verify the warm off-owner hit answers
+  /// `200`, execute a live `SetRepositoryPolicy` denying that principal, and immediately query
+  /// both the off-owner shard and loopback HTTP. Expect immediate cache invalidation on the
+  /// off-owner shard and `403 Forbidden` on every subsequent request.
+  #[test]
+  fn live_set_policy_immediately_invalidates_off_owner_read_anywhere_cache() {
+    let (daemon, port, name) = start_daemon();
+    let made = history_of(&[("c0", "a.txt", b"policy-live\n", None, "default")]);
+    hg_unbundle_post(port, &name, &history_bundle(&made, &[0]));
+    let expected_body = format!("{}\n", crate::verbs::hex_of(&made[0].node)).into_bytes();
+
+    set_repo_policy(
+      &daemon,
+      &name,
+      0,
+      vec![stranger_read_rule(
+        slates_ipc::protocol::PolicyEffect::Allow,
+      )],
+    );
+    let warm_http = hg_get(
+      port,
+      &format!("/{name}?cmd=heads"),
+      Some(STRANGER_TOKEN),
+      &[],
+    );
+    assert_eq!((warm_http.0, warm_http.2), (200, expected_body.clone()));
+    let _repo_id = wait_off_owner_warm(&daemon, &name);
+
+    let hits_before = hg_wire_cache_hits();
+    let off_owner_hit = probe_off_owner_heads(&daemon, &name, stranger_principal(), STRANGER_TOKEN);
+    assert_eq!(off_owner_hit, Some(expected_body));
+    assert!(
+      hg_wire_cache_hits() > hits_before,
+      "off-owner Read-Anywhere hit must move non-vacuity counter"
+    );
+
+    set_repo_policy(
+      &daemon,
+      &name,
+      1,
+      vec![stranger_read_rule(slates_ipc::protocol::PolicyEffect::Deny)],
+    );
+
+    let off_owner_after =
+      probe_off_owner_heads(&daemon, &name, stranger_principal(), STRANGER_TOKEN);
+    assert_eq!(
+      off_owner_after, None,
+      "off-owner Read-Anywhere cache must invalidate immediately on SetRepositoryPolicy"
+    );
+
+    for attempt in 0..8u32 {
+      let reply = hg_get(
+        port,
+        &format!("/{name}?cmd=heads"),
+        Some(STRANGER_TOKEN),
+        &[],
+      );
+      assert_eq!(
+        reply.0, 403,
+        "attempt {attempt}: denied principal must receive 403 immediately"
+      );
+    }
+    daemon.stop();
+  }
+
+  /// Leap H3 takeover parity: do warm an off-owner shard's Read-Anywhere cache, then trigger
+  /// takeover owner tracking, owner forgetting, and host re-admission (`host_epoch` advance).
+  /// Expect immediate off-owner cache invalidation after each ownership transition.
+  #[test]
+  fn takeover_and_readmission_immediately_invalidate_off_owner_read_anywhere_cache() {
+    let (daemon, port, name) = start_daemon();
+    let made = history_of(&[("c0", "a.txt", b"takeover-live\n", None, "default")]);
+    hg_unbundle_post(port, &name, &history_bundle(&made, &[0]));
+    let expected_body = format!("{}\n", crate::verbs::hex_of(&made[0].node)).into_bytes();
+
+    let warm = hg_get(port, &format!("/{name}?cmd=heads"), Some(OWNER_TOKEN), &[]);
+    assert_eq!((warm.0, warm.2), (200, expected_body.clone()));
+    let repo_id = wait_off_owner_warm(&daemon, &name);
+    assert_eq!(
+      probe_off_owner_heads(&daemon, &name, owner_principal(), OWNER_TOKEN),
+      Some(expected_body.clone())
+    );
+
+    crate::daemon::observe_at(&daemon, 0, move |state| {
+      crate::takeover::track_owner_on_every_shard(
+        state,
+        slates_db::register::ObjectId(repo_id.bytes),
+        HostId(2),
+      );
+    });
+    assert_eq!(
+      probe_off_owner_heads(&daemon, &name, owner_principal(), OWNER_TOKEN),
+      None,
+      "track_owner_on_every_shard must invalidate off-owner cache"
+    );
+
+    let rewarm = hg_get(port, &format!("/{name}?cmd=heads"), Some(OWNER_TOKEN), &[]);
+    assert_eq!(rewarm.0, 200);
+    let _ = wait_off_owner_warm(&daemon, &name);
+    crate::daemon::observe_at(&daemon, 0, move |state| {
+      crate::takeover::forget_owner_on_every_shard(
+        state,
+        slates_db::register::ObjectId(repo_id.bytes),
+      );
+    });
+    assert_eq!(
+      probe_off_owner_heads(&daemon, &name, owner_principal(), OWNER_TOKEN),
+      None,
+      "forget_owner_on_every_shard must invalidate off-owner cache"
+    );
+
+    let rewarm2 = hg_get(port, &format!("/{name}?cmd=heads"), Some(OWNER_TOKEN), &[]);
+    assert_eq!(rewarm2.0, 200);
+    let _ = wait_off_owner_warm(&daemon, &name);
+    crate::daemon::observe_at(&daemon, 0, |state| {
+      let mut next = state.fleet.configuration().clone();
+      next.host_epoch = slates_db::register::HostEpoch(next.host_epoch.0.saturating_add(1));
+      let members = state.fleet.members().to_vec();
+      crate::readmission::install_placement(state, next, &members);
+    });
+    assert_eq!(
+      probe_off_owner_heads(&daemon, &name, owner_principal(), OWNER_TOKEN),
+      None,
+      "readmission host_epoch advance must invalidate off-owner cache"
+    );
+    daemon.stop();
   }
 }

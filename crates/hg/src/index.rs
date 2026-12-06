@@ -2591,7 +2591,8 @@ mod topo_heads_tests {
       (crate::render::StepCopy::unlearned(1 << 20, 64), &mut room),
     )
     .expect("unfiltered view");
-    let revs = crate::serve::discovery::head_revs(&view, &mut room).expect("oracle head revs");
+    let revs =
+      crate::serve::discovery::walked_head_revs(&view, &mut room).expect("oracle head revs");
     let nodes = revs
       .iter()
       .rev()
