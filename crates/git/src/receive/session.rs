@@ -24,6 +24,7 @@
 //! request cut short is refused, as receive-pack dies on it; a refusal ends the session with
 //! nothing written. Bytes after the push's end are not the push's: the session takes none of them.
 
+use super::connect::{ChunkTreeTargets, LocalTargetDedup, TreeEdgeSet, WalkCounters};
 use super::{
   Advertised, Checked, Checking, HiddenRefs, InMemory, Judge, NO_INDEX, Received, Refusal,
   Repository, Request, RequestReader, check, decide, finished_pack, visible, write_advertisement,
@@ -142,6 +143,42 @@ pub fn verify_unpacked(
   }
 }
 
+/// Result of verifying a group of [`unpack::Unverified`] entries on a worker shard
+/// ([`verify_unpacked_group`]): the verified objects plus worker-deduplicated tree targets.
+#[derive(Debug)]
+pub struct VerifiedGroup {
+  /// Verified objects in exact input order.
+  pub items: Vec<VerifiedObject>,
+  /// Deduplicated non-gitlink `(Kind, ObjectId)` targets extracted from valid trees in `items`.
+  pub trees: ChunkTreeTargets,
+}
+
+/// Pure stateless worker function executed across shards via `xshard::ComputeScatter`: verifies a
+/// group of unpacked objects via [`verify_unpacked`] and deduplicates valid non-gitlink tree
+/// targets locally on the worker shard before shipping the compact result back to the owner shard.
+pub fn verify_unpacked_group(
+  format: crate::object_name::ObjectFormat,
+  room: u64,
+  objects: Vec<unpack::Unverified>,
+) -> VerifiedGroup {
+  let mut items = Vec::with_capacity(objects.len());
+  let mut dedup = LocalTargetDedup::new(room);
+  for object in objects {
+    let verified = verify_unpacked(format, room, object);
+    if verified.kind == crate::object_name::Kind::Tree {
+      match &verified.outcome {
+        Ok(body) if body.fsck_refusal.is_none() => dedup.record_tree(format, &body.content),
+        _ => dedup.mark_malformed(),
+      }
+    }
+    items.push(verified);
+  }
+  VerifiedGroup {
+    items,
+    trees: dedup.finish(),
+  }
+}
+
 /// What a session reads or does next.
 enum State<'s> {
   /// The request, as its bytes arrive.
@@ -186,6 +223,11 @@ pub struct Session<'s, H> {
   /// Any `.gitmodules` and `.gitattributes` entries referenced by pushed trees, checked once the pack
   /// is unpacked.
   special: Vec<super::fsck::SpecialBlob>,
+  /// Bounded deduplicated tree targets accumulated during deferred worker verification, handed to
+  /// [`Checking`] when entering connectivity checks.
+  tree_edges: TreeEdgeSet,
+  /// Non-vacuity counters captured when connectivity checks finish.
+  walk_counters: WalkCounters,
   /// How many of the client's bytes were the pack's, each charged to the admission as it arrived: what the caller keeps
   /// of them is its own (a server's push holds the pack as its objects' one copy, A-723 and main's ruling B part 2), so
   /// the session keeps none ([`Session::pack_len`]).
@@ -202,7 +244,17 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       held: Held::default(),
       refused: None,
       special: Vec::new(),
+      tree_edges: TreeEdgeSet::default(),
+      walk_counters: WalkCounters::default(),
       pack_len: 0,
+    }
+  }
+
+  /// Non-vacuity counters for zero-reinflate connectivity paths.
+  pub fn walk_counters(&self) -> WalkCounters {
+    match &self.state {
+      State::Checking(checking) => checking.walk_counters(),
+      _ => self.walk_counters,
     }
   }
 
@@ -312,6 +364,40 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
   /// active pack reader and session fsck state: returns `(settled, first_collision_error)` while
   /// ensuring any holds past a collision error are released back to `admission`.
   pub fn settle_deferred<R: Repository + ?Sized>(
+    &mut self,
+    verified: Vec<VerifiedObject>,
+    repository: &R,
+    admission: &mut Admission,
+  ) -> (Vec<SettledObject>, Option<unpack::Refusal>) {
+    if verified
+      .iter()
+      .any(|item| item.kind == crate::object_name::Kind::Tree)
+    {
+      self.tree_edges.invalidate(admission);
+    }
+    self.settle_verified_items(verified, repository, admission)
+  }
+
+  /// Settles one worker-verified [`VerifiedGroup`] (objects + worker-deduplicated tree targets) in
+  /// exact pack order into the active pack reader, session fsck state, and bounded [`TreeEdgeSet`].
+  pub fn settle_deferred_group<R: Repository + ?Sized>(
+    &mut self,
+    group: VerifiedGroup,
+    repository: &R,
+    admission: &mut Admission,
+  ) -> (Vec<SettledObject>, Option<unpack::Refusal>) {
+    let active = matches!(self.state, State::Pack { .. } | State::Resolving { .. });
+    let (settled, first_error) = self.settle_verified_items(group.items, repository, admission);
+    if active && first_error.is_none() && self.refused.is_none() {
+      self.tree_edges.merge_chunk(group.trees, admission);
+    } else {
+      self.tree_edges.invalidate(admission);
+    }
+    (settled, first_error)
+  }
+
+  /// Shared settlement loop for [`Session::settle_deferred`] and [`Session::settle_deferred_group`].
+  fn settle_verified_items<R: Repository + ?Sized>(
     &mut self,
     verified: Vec<VerifiedObject>,
     repository: &R,
@@ -633,10 +719,15 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       (unpacked, _) => unpacked,
     };
     let special = core::mem::take(&mut self.special);
-    self.state = State::Checking(Checking::fscked_with_special(
+    let mut tree_edges = core::mem::take(&mut self.tree_edges);
+    if unpacked.is_err() {
+      tree_edges.release(admission);
+    }
+    self.state = State::Checking(Checking::fscked_with_trees(
       request,
       Some(unpacked),
       special,
+      tree_edges,
     ));
   }
 
@@ -811,6 +902,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     let State::Checking(checking) = core::mem::replace(&mut self.state, State::Done) else {
       return Ok(false);
     };
+    self.walk_counters = checking.walk_counters();
     let checked = checking.checked((repository, contents), &self.hidden, admission)?;
     self.state = State::Checked(checked);
     Ok(true)
@@ -856,6 +948,10 @@ impl<S: Contents + Repository + ?Sized> Contents for Fscking<'_, S> {
 
   fn content_away(&self) -> Option<u64> {
     self.site.content_away()
+  }
+
+  fn pushed_meta(&self, at: usize, id: &ObjectId) -> Option<unpack::PushedMeta<'_>> {
+    self.site.pushed_meta(at, id)
   }
 }
 

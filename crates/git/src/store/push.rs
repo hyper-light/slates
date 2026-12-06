@@ -116,10 +116,12 @@ pub enum ParsedMeta {
   },
   /// Commit failed `Commit::parse` or lacked a valid tree/committer date.
   BadCommit,
-  /// Annotated tag target object id.
+  /// Annotated tag target object id and declared target kind.
   Tag {
     /// Target object id.
     target: ObjectId,
+    /// Declared target kind from the tag's `type` header, when valid.
+    kind: Option<Kind>,
   },
 }
 
@@ -155,8 +157,8 @@ pub fn parse_meta(
     }
     Kind::Tag => crate::objects::tag::Tag::parse(content, &mut Admission::new(room))
       .ok()
-      .and_then(|tag| tag.object(format))
-      .map(|target| ParsedMeta::Tag { target }),
+      .and_then(|tag| tag.object(format).map(|target| (target, tag.kind())))
+      .map(|(target, kind)| ParsedMeta::Tag { target, kind }),
     Kind::Tree | Kind::Blob => None,
   }
 }
@@ -272,7 +274,7 @@ struct Placed {
 #[derive(Debug, Default)]
 pub struct Shedding {
   commits: BTreeMap<ObjectId, Arrived>,
-  tags: BTreeMap<ObjectId, ObjectId>,
+  tags: BTreeMap<ObjectId, (ObjectId, Option<Kind>)>,
   placed: BTreeMap<ObjectId, Placed>,
   entries: BTreeMap<u64, ObjectId>,
   passed_over: BTreeMap<ObjectId, u64>,
@@ -331,9 +333,10 @@ pub struct Push {
   format: ObjectFormat,
   quarantine: Quarantine,
   commits: BTreeMap<ObjectId, Arrived>,
-  /// Each admitted annotated tag's target object id, by tag id: stored in the tag's `ObjectRow` at
-  /// staging time so peeling never inflates pack data after let-go.
-  tags: BTreeMap<ObjectId, ObjectId>,
+  /// Each admitted annotated tag's target object id and declared target kind, by tag id: stored in
+  /// the tag's `ObjectRow` at staging time so peeling never inflates pack data after let-go, and
+  /// served to connectivity checks without re-inflating tags.
+  tags: BTreeMap<ObjectId, (ObjectId, Option<Kind>)>,
   /// The parents the held commits name, all together: what their rows' parts take beside their count
   /// ([`Push::commit_parts`], `Repository::stage_room`), kept as each commit arrives so no step of a push's decision
   /// counts them again (it did, every step: git/git's whole history, about 75,000 commits, decided at about 0.5 ms a
@@ -527,8 +530,8 @@ impl Push {
         self.parents_held = self.parents_held.saturating_sub(gone).saturating_add(named);
       }
       Some(ParsedMeta::BadCommit) => return Err(PushRefused::BadCommit { id: object.id }),
-      Some(ParsedMeta::Tag { target }) => {
-        self.tags.insert(object.id, target);
+      Some(ParsedMeta::Tag { target, kind }) => {
+        self.tags.insert(object.id, (target, kind));
       }
       None => {}
     }
@@ -897,18 +900,37 @@ impl Push {
     Ok(new)
   }
 
-  /// Records an admitted annotated tag's target object id when it parses cleanly.
+  /// Records an admitted annotated tag's target object id and declared target kind when it parses
+  /// cleanly.
   fn read_tag(&mut self, id: ObjectId, content: &[u8], room: u64) {
     if let Ok(tag) = crate::objects::tag::Tag::parse(content, &mut Admission::new(room))
       && let Some(target) = tag.object(self.format)
     {
-      self.tags.insert(id, target);
+      self.tags.insert(id, (target, tag.kind()));
     }
   }
 
   /// The target object id of an admitted annotated tag, if parsed at admission.
   pub(crate) fn tag_target(&self, id: &ObjectId) -> Option<ObjectId> {
-    self.tags.get(id).copied()
+    self.tags.get(id).map(|(target, _)| *target)
+  }
+
+  /// Pre-parsed connectivity metadata for admitted commit or tag `id`, avoiding pack re-inflation
+  /// and header re-parsing during connectivity checks.
+  pub fn pushed_meta(&self, id: &ObjectId) -> Option<crate::unpack::PushedMeta<'_>> {
+    if let Some(commit) = self.commits.get(id) {
+      return Some(crate::unpack::PushedMeta::Commit {
+        tree: commit.tree,
+        parents: &commit.parents,
+      });
+    }
+    if let Some((target, Some(kind))) = self.tags.get(id) {
+      return Some(crate::unpack::PushedMeta::Tag {
+        target: *target,
+        kind: *kind,
+      });
+    }
+    None
   }
 
   /// Whether this push holds any object admitted loose (outside a pack) in its quarantine.

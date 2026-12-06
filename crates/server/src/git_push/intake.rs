@@ -72,6 +72,10 @@ impl Contents for Intake<'_> {
   fn content_away(&self) -> Option<u64> {
     self.quarantined.content_away()
   }
+
+  fn pushed_meta(&self, at: usize, id: &ObjectId) -> Option<unpack::PushedMeta<'_>> {
+    self.quarantined.pushed_meta(at, id)
+  }
 }
 
 impl Keep for Intake<'_> {
@@ -173,6 +177,10 @@ impl Contents for Quarantined<'_> {
 
   fn content_away(&self) -> Option<u64> {
     self.away.get()
+  }
+
+  fn pushed_meta(&self, _at: usize, id: &ObjectId) -> Option<unpack::PushedMeta<'_>> {
+    self.push.and_then(|push| push.pushed_meta(id))
   }
 }
 

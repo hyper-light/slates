@@ -12,36 +12,480 @@
 //! `Missing` otherwise. An object that cannot be read is `Missing`, since what it names cannot be
 //! known.
 //!
+//! **Zero-reinflate acceleration (Wave-3).** Commits and annotated tags are read from pre-parsed
+//! metadata via [`crate::unpack::Contents::pushed_meta`] when available, falling back to
+//! [`crate::unpack::Contents::content`] otherwise. For trees, worker-shard verification groups
+//! deduplicate valid non-gitlink `(Kind, ObjectId)` targets into [`ChunkTreeTargets`], merged on
+//! the owner shard into a strictly admission-bounded [`TreeEdgeSet`] (capped at one quarter of
+//! remaining admission, released immediately once tree targets finish or overflow). When every tree
+//! in the pack is covered and every unique target exists with matching [`Kind`] in `pushed` or
+//! `repository`, `Pass::TreeTargets` proves every pushed tree complete without re-inflating evicted
+//! trees; any missing/wrong-kind target, malformed tree, or memory-cap overflow releases
+//! `TreeEdgeSet` immediately and runs the exact per-tree `judge_tree` + `Pass::Propagate` path.
+//!
 //! **A let-go window** (goal 93 item 2b; w-git's read sweep, precondition B1 of the landed let-go's lift, main's order
 //! of 2026-11-26). A pushed object's bytes may be read through a base in a window of a landed pack that is let go (a
 //! thin pack's REF_DELTA against the repository's object), and the read answers none with the window named
 //! ([`crate::unpack::Contents::content_away`]). The walk then stops its turn at that object, in either pass, so the
 //! push's driver brings the window back, and reads it again next turn; met again with nothing read between, the object
-//! is `Missing`, as one that cannot be read is ([`crate::away`]'s one rule). Before, such an object was `Missing` at
-//! once in the first pass, and in the second its edges were taken as none, which could leave a tip `Complete` over an
-//! object nothing holds.
+//! is `Missing`, as one that cannot be read is ([`crate::away`]'s one rule).
 //!
-//! **Bounds** (A-719: a push's working set is the slice in flight, never its history). The first pass reads every
-//! pushed object once and judges its own edges out of the pack. When no object is incomplete, no tip can reach one, so
-//! every pushed tip is complete and the walk ends there, its one table a state an object: the common case, every push
-//! of a complete history. Otherwise the worst state is carried back from each pushed tip depth first: an object is read
-//! once more as it is opened, each child's state folded into the frame of the object that opened it, so no table of
-//! the pack's edges is made. The stack holds the open path's frames and the children they wait on, charged as it
-//! grows, so it is bounded by the history's depth times its widest object, never by its edges; a mark an object is
-//! charged once when that walk begins. The table of edges this replaced was a `usize` for every tree entry in the pack:
-//! git/git's whole history asked 485,230,824 bytes for it with 300,809,433 left, and its push was refused (w-interop,
-//! 2026-11-21). A read's own transient structures (A-590's header and entry lists) are a small multiple of the object's
-//! bytes, which the pack's admission already charged, and are freed before the next read, so they are not charged
-//! again.
+//! **Bounds** (A-719: a push's working set is the slice in flight, never its history). No per-entry
+//! edge table is ever built: `TreeEdgeSet` stores only unique `(Kind, ObjectId)` targets (at most
+//! the pack's distinct objects, ~16 MiB for git/git vs 485 MiB for an edge table) and drops to 0
+//! bytes on overflow or completion. The propagation stack is bounded by history depth times widest
+//! object and charged as it grows.
 
 use super::{Pushed, Refusal, Repository, Request, reserve};
-use crate::Admission;
 use crate::away::WaitOnce;
 use crate::object_name::{Kind, ObjectFormat, ObjectId};
 use crate::objects::{self, ObjectRefused, commit::Commit, tag::Tag};
 use crate::store::hook_view::Quantum;
 use crate::store::learn::Clock;
-use crate::unpack::Placed;
+use crate::unpack::{Placed, PushedMeta};
+use crate::{Admission, Hold};
+
+/// Derived: Knuth's 64-bit golden-ratio multiplier for hashing `(Kind, ObjectId)` tree targets.
+const TARGET_HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Format: bytes of a SHA-1/SHA-256 object id prefix folded into one 64-bit hash word.
+const TARGET_HASH_WORD_BYTES: usize = core::mem::size_of::<u64>();
+
+/// Derived: minimum power-of-two slot count for open-addressed tree-target deduplication tables.
+const MIN_TARGET_TABLE_SLOTS: usize = 64;
+
+/// Derived: cap the optional deduplicated tree-target set to a quarter of remaining admission room
+/// (matching `PIPELINE_ROOM_DIVISOR`) so mandatory pack and connectivity tables always have room.
+const TREE_EDGE_ROOM_DIVISOR: u64 = 4;
+
+/// Derived: linear-probing max load divisor (`1 / 2` => <= 50% load factor).
+const TARGET_LOAD_DIVISOR: usize = 2;
+
+/// Derived: binary halving for adaptive clock pacing inside [`Walk::turn`], converging in O(log N)
+/// clock samples without overshooting the turn quantum.
+const WALK_QUANTUM_HALF_DIVISOR: u128 = 2;
+
+/// Non-vacuity counters proving zero-reinflate connectivity paths executed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalkCounters {
+  /// Pushed commits and annotated tags judged directly from [`PushedMeta`] without reading bytes.
+  pub meta_judged: u64,
+  /// Unique deduplicated `(Kind, ObjectId)` tree targets verified in `Pass::TreeTargets`.
+  pub tree_targets_verified: u64,
+  /// Pushed trees skipped in `Pass::States` after `Pass::TreeTargets` proved all targets valid.
+  pub trees_skipped: u64,
+}
+
+/// One unique non-gitlink target `(Kind, ObjectId)` referenced by a valid pushed tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TreeTarget {
+  /// Expected target object kind implied by the tree entry's mode (`Tree` or `Blob`).
+  pub(crate) kind: Kind,
+  /// Target object id.
+  pub(crate) id: ObjectId,
+}
+
+/// Deduplicated non-gitlink `(Kind, ObjectId)` tree targets extracted on a worker shard for one
+/// verification group (`verify_unpacked_group`).
+#[derive(Debug, Default)]
+pub struct ChunkTreeTargets {
+  /// Unique `(Kind, ObjectId)` targets referenced by valid trees in this group.
+  pub(crate) targets: Vec<TreeTarget>,
+  /// Count of valid tree entries in this group covered by `targets` (duplicates included).
+  pub(crate) trees_covered: usize,
+  /// True when any tree failed parsing or exceeded the worker-local dedup memory cap.
+  pub(crate) malformed: bool,
+}
+
+/// Hashes `(kind, id)` using the cryptographic `ObjectId` prefix without SipHash overhead.
+#[inline]
+fn hash_target(kind: Kind, id: &ObjectId) -> u64 {
+  let head = id
+    .as_bytes()
+    .first_chunk::<TARGET_HASH_WORD_BYTES>()
+    .map_or(0_u64, |chunk| u64::from_le_bytes(*chunk));
+  let mixed = (head ^ u64::from(kind.pack_number())).wrapping_mul(TARGET_HASH_MIX);
+  mixed ^ (mixed >> u32::BITS)
+}
+
+/// Returns the slot index in `table` holding `target` (or the first empty slot where it belongs).
+fn probe_slot(table: &[u32], targets: &[TreeTarget], target: TreeTarget) -> Option<(usize, bool)> {
+  let mask = table.len().checked_sub(1)?;
+  let mut slot = usize::try_from(hash_target(target.kind, &target.id)).unwrap_or(0) & mask;
+  for _ in 0..table.len() {
+    let entry = *table.get(slot)?;
+    if entry == 0 {
+      return Some((slot, false));
+    }
+    let idx = usize::try_from(entry.saturating_sub(1)).ok()?;
+    if targets.get(idx).copied() == Some(target) {
+      return Some((slot, true));
+    }
+    slot = slot.wrapping_add(1) & mask;
+  }
+  None
+}
+
+/// Rebuilds an open-addressed `u32` slot table of `new_slots` (power of two) for `targets`.
+fn rehash_table(targets: &[TreeTarget], new_slots: usize) -> Option<Vec<u32>> {
+  let mut table = Vec::new();
+  table.try_reserve_exact(new_slots).ok()?;
+  table.resize(new_slots, 0);
+  let mask = new_slots.checked_sub(1)?;
+  for (idx, target) in targets.iter().enumerate() {
+    let code = u32::try_from(idx.saturating_add(1)).ok()?;
+    let mut slot = usize::try_from(hash_target(target.kind, &target.id)).unwrap_or(0) & mask;
+    for _ in 0..new_slots {
+      let cell = table.get_mut(slot)?;
+      if *cell == 0 {
+        *cell = code;
+        break;
+      }
+      slot = slot.wrapping_add(1) & mask;
+    }
+  }
+  Some(table)
+}
+
+/// Computes the byte footprint of `targets` and `table` capacities.
+fn table_bytes(target_cap: usize, table_cap: usize) -> u64 {
+  let targets_bytes =
+    crate::to_u64(target_cap).saturating_mul(crate::to_u64(core::mem::size_of::<TreeTarget>()));
+  let slots_bytes =
+    crate::to_u64(table_cap).saturating_mul(crate::to_u64(core::mem::size_of::<u32>()));
+  targets_bytes.saturating_add(slots_bytes)
+}
+
+/// Worker-local bounded deduplicator used inside `verify_unpacked_group` before shipping only the
+/// compact unique `Vec<TreeTarget>` back to the owner shard.
+pub(crate) struct LocalTargetDedup {
+  targets: Vec<TreeTarget>,
+  table: Vec<u32>,
+  trees_covered: usize,
+  malformed: bool,
+  byte_cap: u64,
+}
+
+impl LocalTargetDedup {
+  /// Starts a worker-local deduplicator bounded to `room / TREE_EDGE_ROOM_DIVISOR` bytes.
+  pub(crate) fn new(room: u64) -> Self {
+    Self {
+      targets: Vec::new(),
+      table: Vec::new(),
+      trees_covered: 0,
+      malformed: false,
+      byte_cap: room.checked_div(TREE_EDGE_ROOM_DIVISOR).unwrap_or(0),
+    }
+  }
+
+  /// Marks this group unable to accelerate tree connectivity (fallback to exact `judge_tree`).
+  pub(crate) fn mark_malformed(&mut self) {
+    self.malformed = true;
+    self.targets = Vec::new();
+    self.table = Vec::new();
+  }
+
+  /// Extracts and deduplicates all non-gitlink `(Kind, ObjectId)` targets of one raw tree object.
+  pub(crate) fn record_tree(&mut self, format: ObjectFormat, content: &[u8]) {
+    if self.malformed {
+      return;
+    }
+    for entry in crate::objects::tree::entries(content, format) {
+      let Ok(entry) = entry else {
+        self.mark_malformed();
+        return;
+      };
+      let kind = entry.kind();
+      if kind == Kind::Commit {
+        continue;
+      }
+      let Some(id) = entry.object_id(format) else {
+        self.mark_malformed();
+        return;
+      };
+      if !self.insert(TreeTarget { kind, id }) {
+        self.mark_malformed();
+        return;
+      }
+    }
+    self.trees_covered = self.trees_covered.saturating_add(1);
+  }
+
+  /// Inserts `target` into the worker-local table, returning `false` if the byte cap is exceeded.
+  fn insert(&mut self, target: TreeTarget) -> bool {
+    let next_len = self.targets.len().saturating_add(1);
+    if !self.ensure_capacity(next_len) {
+      return false;
+    }
+    let Some((slot, present)) = probe_slot(&self.table, &self.targets, target) else {
+      return false;
+    };
+    if present {
+      return true;
+    }
+    let Ok(code) = u32::try_from(next_len) else {
+      return false;
+    };
+    self.targets.push(target);
+    if let Some(cell) = self.table.get_mut(slot) {
+      *cell = code;
+      true
+    } else {
+      false
+    }
+  }
+
+  /// Grows `targets` and `table` within `self.byte_cap`.
+  fn ensure_capacity(&mut self, needed: usize) -> bool {
+    let want_table = self.needed_table_slots(needed);
+    let want_targets = self.needed_target_cap(needed);
+    if want_table == self.table.len() && want_targets == self.targets.capacity() {
+      return true;
+    }
+    if table_bytes(want_targets, want_table) > self.byte_cap {
+      return false;
+    }
+    if want_targets > self.targets.capacity()
+      && self
+        .targets
+        .try_reserve_exact(want_targets.saturating_sub(self.targets.len()))
+        .is_err()
+    {
+      return false;
+    }
+    if want_table > self.table.len() {
+      let Some(rehashed) = rehash_table(&self.targets, want_table) else {
+        return false;
+      };
+      self.table = rehashed;
+    }
+    true
+  }
+
+  /// Target power-of-two slot count keeping load <= 50%.
+  fn needed_table_slots(&self, needed: usize) -> usize {
+    let min_slots = needed
+      .saturating_mul(TARGET_LOAD_DIVISOR)
+      .max(MIN_TARGET_TABLE_SLOTS);
+    if self.table.len() >= min_slots {
+      self.table.len()
+    } else {
+      min_slots.checked_next_power_of_two().unwrap_or(usize::MAX)
+    }
+  }
+
+  /// Target `Vec<TreeTarget>` capacity (doubling from `MIN_TARGET_TABLE_SLOTS`).
+  fn needed_target_cap(&self, needed: usize) -> usize {
+    if self.targets.capacity() >= needed {
+      self.targets.capacity()
+    } else {
+      needed
+        .max(MIN_TARGET_TABLE_SLOTS)
+        .checked_next_power_of_two()
+        .unwrap_or(needed)
+    }
+  }
+
+  /// Drops the hash index and returns only the compact deduplicated targets to ship across shards.
+  pub(crate) fn finish(self) -> ChunkTreeTargets {
+    ChunkTreeTargets {
+      targets: self.targets,
+      trees_covered: self.trees_covered,
+      malformed: self.malformed,
+    }
+  }
+}
+
+/// Bounded, admission-charged deduplicated set of all unique `(Kind, ObjectId)` targets referenced
+/// by pushed trees across all verified worker groups.
+#[derive(Debug, Default)]
+pub(crate) struct TreeEdgeSet {
+  targets: Vec<TreeTarget>,
+  table: Vec<u32>,
+  trees_covered: usize,
+  invalidated: bool,
+  charged_bytes: u64,
+  holds: Vec<Hold>,
+}
+
+impl TreeEdgeSet {
+  /// Merges one worker group's deduplicated [`ChunkTreeTargets`] into this set within admission
+  /// bounds; any malformed tree or memory-cap overflow releases all holds and marks the set
+  /// invalidated so `Walk` falls back cleanly to exact per-tree `judge_tree`.
+  pub(crate) fn merge_chunk(&mut self, chunk: ChunkTreeTargets, admission: &mut Admission) {
+    if self.invalidated {
+      return;
+    }
+    if chunk.malformed {
+      self.invalidate(admission);
+      return;
+    }
+    for target in chunk.targets {
+      if !self.insert(target, admission) {
+        self.invalidate(admission);
+        return;
+      }
+    }
+    self.trees_covered = self.trees_covered.saturating_add(chunk.trees_covered);
+  }
+
+  /// Invalidates this set, freeing all buffers and returning every admission hold immediately.
+  pub(crate) fn invalidate(&mut self, admission: &mut Admission) {
+    self.invalidated = true;
+    self.release(admission);
+  }
+
+  /// Frees all buffers and returns every admission hold to `admission`.
+  pub(crate) fn release(&mut self, admission: &mut Admission) {
+    for hold in self.holds.drain(..) {
+      admission.release(hold);
+    }
+    self.targets = Vec::new();
+    self.table = Vec::new();
+    self.charged_bytes = 0;
+  }
+
+  /// Whether this set covers all `total_trees` tree objects in the pack without invalidation.
+  fn covers_all(&self, total_trees: usize) -> bool {
+    !self.invalidated && total_trees > 0 && self.trees_covered == total_trees
+  }
+
+  /// Returns the unique target at cursor `at`.
+  fn get(&self, at: usize) -> Option<TreeTarget> {
+    self.targets.get(at).copied()
+  }
+
+  /// Inserts `target`, charging incremental growth against `admission` up to
+  /// `admission.left() / TREE_EDGE_ROOM_DIVISOR`.
+  fn insert(&mut self, target: TreeTarget, admission: &mut Admission) -> bool {
+    let next_len = self.targets.len().saturating_add(1);
+    if !self.ensure_capacity(next_len, admission) {
+      return false;
+    }
+    let Some((slot, present)) = probe_slot(&self.table, &self.targets, target) else {
+      return false;
+    };
+    if present {
+      return true;
+    }
+    let Ok(code) = u32::try_from(next_len) else {
+      return false;
+    };
+    self.targets.push(target);
+    if let Some(cell) = self.table.get_mut(slot) {
+      *cell = code;
+      true
+    } else {
+      false
+    }
+  }
+
+  /// Grows `targets` and `table` while holding the incremental byte delta against `admission`.
+  fn ensure_capacity(&mut self, needed: usize, admission: &mut Admission) -> bool {
+    let min_slots = needed
+      .saturating_mul(TARGET_LOAD_DIVISOR)
+      .max(MIN_TARGET_TABLE_SLOTS);
+    let want_table = if self.table.len() >= min_slots {
+      self.table.len()
+    } else {
+      let Some(pow) = min_slots.checked_next_power_of_two() else {
+        return false;
+      };
+      pow
+    };
+    let want_targets = if self.targets.capacity() >= needed {
+      self.targets.capacity()
+    } else {
+      needed
+        .max(MIN_TARGET_TABLE_SLOTS)
+        .checked_next_power_of_two()
+        .unwrap_or(needed)
+    };
+    if want_table == self.table.len() && want_targets == self.targets.capacity() {
+      return true;
+    }
+    let want_bytes = table_bytes(want_targets, want_table);
+    let delta = want_bytes.saturating_sub(self.charged_bytes);
+    let cap = admission
+      .left()
+      .checked_div(TREE_EDGE_ROOM_DIVISOR)
+      .unwrap_or(0);
+    if delta > cap {
+      return false;
+    }
+    if delta > 0 {
+      let Ok(hold) = admission.hold(delta) else {
+        return false;
+      };
+      self.holds.push(hold);
+      self.charged_bytes = self.charged_bytes.saturating_add(delta);
+    }
+    if want_targets > self.targets.capacity()
+      && self
+        .targets
+        .try_reserve_exact(want_targets.saturating_sub(self.targets.len()))
+        .is_err()
+    {
+      return false;
+    }
+    if want_table > self.table.len() {
+      let Some(rehashed) = rehash_table(&self.targets, want_table) else {
+        return false;
+      };
+      self.table = rehashed;
+    }
+    true
+  }
+}
+
+/// Adaptive per-turn clock pacer for [`Walk::turn`]: starts at stride 1 so `quantum.ns == 0`
+/// executes strictly one unit, and scales batch sizes from measured elapsed time while resetting
+/// on pass transitions.
+struct WalkPace {
+  deadline: u64,
+  last_sample: u64,
+  stride: usize,
+}
+
+impl WalkPace {
+  /// Starts pacing a turn from `start` until `deadline`.
+  fn new(start: u64, deadline: u64) -> Self {
+    Self {
+      deadline,
+      last_sample: start,
+      stride: 1,
+    }
+  }
+
+  /// Samples `clock`, updates `stride`, and returns `true` once `deadline` has been reached.
+  fn check(&mut self, clock: &mut dyn Clock, ran: usize, transitioned: bool) -> bool {
+    let now = clock.now_ns();
+    if now >= self.deadline {
+      return true;
+    }
+    let elapsed = now.saturating_sub(self.last_sample);
+    self.last_sample = now;
+    if transitioned {
+      self.stride = 1;
+      return false;
+    }
+    let doubled = self.stride.saturating_add(self.stride).max(1);
+    if elapsed == 0 {
+      self.stride = doubled;
+      return false;
+    }
+    let target = u128::from(self.deadline.saturating_sub(now))
+      .checked_div(WALK_QUANTUM_HALF_DIVISOR)
+      .unwrap_or(0);
+    let units = u128::from(crate::to_u64(ran))
+      .saturating_mul(target)
+      .checked_div(u128::from(elapsed))
+      .unwrap_or(1);
+    let next = usize::try_from(units).unwrap_or(usize::MAX);
+    self.stride = next.clamp(1, doubled);
+    false
+  }
+}
 
 /// Whether a command's new tip is connected; worse states order later.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,6 +555,8 @@ impl Clock for Stopped {
 /// Where a walk stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pass {
+  /// Deduplicated unique `(Kind, ObjectId)` tree targets verified before scanning per-object states.
+  TreeTargets,
   /// Each object's own edges out of the pack judged.
   States,
   /// The worst state carried back from each pushed tip, depth first.
@@ -151,10 +597,10 @@ pub(crate) enum WalkStep {
   Done,
 }
 
-/// The connectivity check made a turn at a time (A-719; the module docs): every pushed object read once in pack order,
-/// each turn for its quantum and at least one object; then, only when some object is incomplete, the worst state
-/// carried back from each pushed tip. Its tables are charged to the admission before they are made, the stack as it
-/// grows.
+/// The connectivity check made a turn at a time (A-719; the module docs): optionally verifies all
+/// deduplicated unique tree targets in `Pass::TreeTargets`, then judges pushed commits/tags (and
+/// trees on fallback) in pack order, then propagates worst states only when some object is
+/// incomplete.
 #[derive(Debug)]
 pub(crate) struct Walk {
   /// The commits the client called shallow, sorted.
@@ -163,9 +609,14 @@ pub(crate) struct Walk {
   states: Vec<Connected>,
   /// Whether the first pass found an object incomplete of its own.
   incomplete: bool,
+  /// Deduplicated unique tree targets from worker verification groups; released as soon as
+  /// `Pass::TreeTargets` finishes or falls back.
+  tree_edges: TreeEdgeSet,
+  /// True once `Pass::TreeTargets` verified every unique target across all pushed trees.
+  trees_verified: bool,
   /// The pass under way.
   pass: Pass,
-  /// The next object of the first pass, or the next command whose tip the propagation starts from.
+  /// The next target/object/command cursor of the active pass.
   at: usize,
   /// The propagation's stack: the open path's exit frames and the children they wait on.
   stack: Vec<Frame>,
@@ -173,33 +624,76 @@ pub(crate) struct Walk {
   marks: Vec<Mark>,
   /// The let-go window the walk last stopped at, kept across its turns ([`crate::away`]'s one rule).
   wait: WaitOnce<u64>,
+  /// Non-vacuity counters for zero-reinflate connectivity paths.
+  counters: WalkCounters,
 }
 
 impl Walk {
-  /// A walk of `pushed`, the objects `request`'s pack brought, its state table and the sorted
-  /// shallow commits charged to `admission` first.
+  /// A walk of `pushed`, the objects `request`'s pack brought, without pre-collected tree targets.
   pub(crate) fn new(
     request: &Request,
     pushed: &Pushed<'_>,
     admission: &mut Admission,
   ) -> Result<Walk, Refusal> {
+    Walk::new_with_trees(request, pushed, TreeEdgeSet::default(), admission)
+  }
+
+  /// A walk of `pushed` using pre-collected deduplicated `tree_edges` when they cover every tree
+  /// object in `pushed`; otherwise `tree_edges` is released immediately before entering
+  /// `Pass::States`.
+  pub(crate) fn new_with_trees(
+    request: &Request,
+    pushed: &Pushed<'_>,
+    mut tree_edges: TreeEdgeSet,
+    admission: &mut Admission,
+  ) -> Result<Walk, Refusal> {
+    let total_trees = pushed
+      .objects()
+      .iter()
+      .filter(|object| object.kind == Kind::Tree)
+      .count();
+    let pass = if tree_edges.covers_all(total_trees) {
+      Pass::TreeTargets
+    } else {
+      tree_edges.release(admission);
+      Pass::States
+    };
     let count = pushed.objects().len();
-    admission
-      .charge_items::<Connected>(count)
-      .map_err(Refusal::PastAdmission)?;
+    admission.charge_items::<Connected>(count).map_err(|past| {
+      tree_edges.release(admission);
+      Refusal::PastAdmission(past)
+    })?;
     let mut states = Vec::new();
-    reserve(&mut states, count)?;
+    if let Err(refusal) = reserve(&mut states, count) {
+      tree_edges.release(admission);
+      return Err(refusal);
+    }
     states.resize(count, Connected::Complete);
+    let shallow = match sorted(&request.shallow, admission) {
+      Ok(shallow) => shallow,
+      Err(refusal) => {
+        tree_edges.release(admission);
+        return Err(refusal);
+      }
+    };
     Ok(Walk {
-      shallow: sorted(&request.shallow, admission)?,
+      shallow,
       states,
       incomplete: false,
-      pass: Pass::States,
+      tree_edges,
+      trees_verified: false,
+      pass,
       at: 0,
       stack: Vec::new(),
       marks: Vec::new(),
       wait: WaitOnce::default(),
+      counters: WalkCounters::default(),
     })
+  }
+
+  /// Non-vacuity counters collected during this connectivity walk.
+  pub(crate) fn counters(&self) -> WalkCounters {
+    self.counters
   }
 
   /// One turn of the walk over `request`'s `pushed` objects and `repository`, for `quantum` and at
@@ -211,13 +705,21 @@ impl Walk {
     quantum: Quantum<'_>,
   ) -> Result<WalkStep, Refusal> {
     let Quantum { clock, ns } = quantum;
-    let begun = clock.now_ns();
+    let start = clock.now_ns();
+    let mut pace = WalkPace::new(start, start.saturating_add(ns));
     while self.pass != Pass::Done {
-      // A unit that met a let-go window ends the turn, for the window to be brought back (the module docs).
-      if self.unit((request, pushed, repository), admission)? == WalkStep::Away {
-        return Ok(WalkStep::Away);
+      let before_pass = self.pass;
+      let mut ran = 0usize;
+      while ran < pace.stride && self.pass == before_pass {
+        if self.unit((request, pushed, repository), admission)? == WalkStep::Away {
+          return Ok(WalkStep::Away);
+        }
+        ran = ran.saturating_add(1);
       }
-      if clock.now_ns().saturating_sub(begun) >= ns {
+      if self.pass == Pass::Done {
+        return Ok(WalkStep::Done);
+      }
+      if pace.check(clock, ran, self.pass != before_pass) {
         break;
       }
     }
@@ -228,14 +730,15 @@ impl Walk {
     })
   }
 
-  /// One unit of the walk: one object of the first pass, its end, or a frame of the propagation; `WalkStep::Away`
-  /// when stopped at an object whose read met a let-go window (the module docs).
+  /// One unit of the walk: one deduplicated tree target, one object of the first pass, its end,
+  /// or a frame of the propagation; `WalkStep::Away` when stopped at a let-go window.
   fn unit<R: Repository + ?Sized>(
     &mut self,
     (request, pushed, repository): (&Request, &Pushed<'_>, &R),
     admission: &mut Admission,
   ) -> Result<WalkStep, Refusal> {
     match self.pass {
+      Pass::TreeTargets => Ok(self.tree_target_unit(pushed, repository, admission)),
       Pass::States => match pushed.objects().get(self.at) {
         Some(object) => self.judge(object, (request, pushed, repository)),
         None => {
@@ -248,6 +751,41 @@ impl Walk {
     }
   }
 
+  /// Verifies one deduplicated unique tree target in `Pass::TreeTargets`, pausing on a let-go
+  /// repository window, falling back cleanly to per-tree `Pass::States` on any missing/wrong-kind
+  /// target, and releasing `tree_edges` as soon as the pass ends.
+  fn tree_target_unit<R: Repository + ?Sized>(
+    &mut self,
+    pushed: &Pushed<'_>,
+    repository: &R,
+    admission: &mut Admission,
+  ) -> WalkStep {
+    let Some(target) = self.tree_edges.get(self.at) else {
+      self.trees_verified = true;
+      self.tree_edges.release(admission);
+      self.pass = Pass::States;
+      self.at = 0;
+      return WalkStep::More;
+    };
+    match check_tree_target(target, pushed, repository) {
+      TargetVerdict::Complete => {
+        self.wait.answered();
+        self.counters.tree_targets_verified = self.counters.tree_targets_verified.saturating_add(1);
+        self.at = self.at.saturating_add(1);
+        WalkStep::More
+      }
+      TargetVerdict::Away(away) if self.wait.waits(Some(away)) => WalkStep::Away,
+      TargetVerdict::Missing | TargetVerdict::Away(_) => {
+        self.wait.answered();
+        self.trees_verified = false;
+        self.tree_edges.release(admission);
+        self.pass = Pass::States;
+        self.at = 0;
+        WalkStep::More
+      }
+    }
+  }
+
   /// The first pass's object: its own edges out of the pack judged; or, its read stopped at a let-go window to wait
   /// for, nothing judged and `WalkStep::Away` (the module docs).
   fn judge<R: Repository + ?Sized>(
@@ -255,6 +793,12 @@ impl Walk {
     object: &Placed,
     (request, pushed, repository): (&Request, &Pushed<'_>, &R),
   ) -> Result<WalkStep, Refusal> {
+    if object.kind == Kind::Tree && self.trees_verified {
+      self.wait.answered();
+      self.counters.trees_skipped = self.counters.trees_skipped.saturating_add(1);
+      self.at = self.at.saturating_add(1);
+      return Ok(WalkStep::More);
+    }
     // Blobs name no edges, and an object whose collision-checked identity already lives in
     // `repository` is already complete (matching `connected()` and out-of-pack edge checks).
     if object.kind == Kind::Blob || repository.holds(&object.id) {
@@ -266,10 +810,14 @@ impl Walk {
       judge_tree(self.at, (request.format, pushed, repository))
     } else {
       let shallow = self.is_shallow(object);
-      judge_object(
+      let (judged, used_meta) = judge_object(
         (self.at, object, shallow),
         (request.format, pushed, repository),
-      )?
+      )?;
+      if used_meta {
+        self.counters.meta_judged = self.counters.meta_judged.saturating_add(1);
+      }
+      judged
     };
     let state = match judged {
       Judge::State(state) => {
@@ -413,7 +961,7 @@ impl Walk {
       states,
       ..
     } = self;
-    let read = edges_of((node, object), (format, pushed), &mut |target, _| {
+    let (read, _) = edges_of((node, object), (format, pushed), &mut |target, _| {
       let Some(child) = pushed.position(&target) else {
         return;
       };
@@ -490,6 +1038,38 @@ impl Walk {
   }
 }
 
+/// Verdict for one deduplicated tree target in `Pass::TreeTargets`.
+enum TargetVerdict {
+  /// Target exists in `pushed` or `repository` with matching [`Kind`].
+  Complete,
+  /// Target is absent or has a different [`Kind`].
+  Missing,
+  /// Lookup in `repository` met a let-go pack window.
+  Away(u64),
+}
+
+/// Checks one deduplicated tree target against `pushed` then `repository`.
+fn check_tree_target<R: Repository + ?Sized>(
+  target: TreeTarget,
+  pushed: &Pushed<'_>,
+  repository: &R,
+) -> TargetVerdict {
+  if let Some(pos) = pushed.position_raw(target.id.as_bytes()) {
+    return if pushed.kind_at(pos) == Some(target.kind) {
+      TargetVerdict::Complete
+    } else {
+      TargetVerdict::Missing
+    };
+  }
+  match repository.kind(&target.id) {
+    Some(actual) if actual == target.kind => TargetVerdict::Complete,
+    Some(_) => TargetVerdict::Missing,
+    None => repository
+      .away()
+      .map_or(TargetVerdict::Missing, TargetVerdict::Away),
+  }
+}
+
 /// Room for one more frame on `stack`: when it is full, its capacity doubled (one frame at least), the growth charged
 /// to `admission` before it is made.
 fn grown(stack: &mut Vec<Frame>, admission: &mut Admission) -> Result<(), Refusal> {
@@ -515,14 +1095,14 @@ enum Judge {
 }
 
 /// Judges a pushed commit or tag at `at` by checking every outgoing edge's presence and expected
-/// [`Kind`] against `pushed` then `repository`.
+/// [`Kind`] against `pushed` then `repository`, returning `(judge, used_preparsed_meta)`.
 fn judge_object<R: Repository + ?Sized>(
   (at, object, shallow_commit): (usize, &Placed, bool),
   (format, pushed, repository): (ObjectFormat, &Pushed<'_>, &R),
-) -> Result<Judge, Refusal> {
+) -> Result<(Judge, bool), Refusal> {
   let mut state = Connected::Complete;
   let mut repo_away = None;
-  let read = edges_of((at, object), (format, pushed), &mut |target, expected| {
+  let (read, used_meta) = edges_of((at, object), (format, pushed), &mut |target, expected| {
     if repo_away.is_some() {
       return;
     }
@@ -532,12 +1112,12 @@ fn judge_object<R: Repository + ?Sized>(
     }
   })?;
   if let Some(away) = repo_away {
-    return Ok(Judge::Away(away));
+    return Ok((Judge::Away(away), used_meta));
   }
   if !read {
-    return Ok(pushed.away().map_or(Judge::Missing, Judge::Away));
+    return Ok((pushed.away().map_or(Judge::Missing, Judge::Away), used_meta));
   }
-  Ok(Judge::State(state))
+  Ok((Judge::State(state), used_meta))
 }
 
 /// Checks one outgoing edge `(target, expected)` against `pushed` then `repository`.
@@ -621,20 +1201,33 @@ fn judge_tree_entry<R: Repository + ?Sized>(
   }
 }
 
-/// The edges of the object at position `at`, as `pushed` lends its bytes, handed to `each` with
-/// the expected target [`Kind`]: whether it could be read. A blob names nothing, so its bytes are
-/// not read; an object whose bytes are not lent could not be read.
+/// The edges of the object at position `at`, served from pre-parsed [`PushedMeta`] for commits and
+/// annotated tags when available, else from `pushed.content(at)`: returns `(read, used_meta)`.
 fn edges_of(
   (at, placed): (usize, &Placed),
   (format, pushed): (ObjectFormat, &Pushed<'_>),
   each: &mut impl FnMut(ObjectId, Kind),
-) -> Result<bool, Refusal> {
+) -> Result<(bool, bool), Refusal> {
   if placed.kind == Kind::Blob {
-    return Ok(true);
+    return Ok((true, false));
+  }
+  match (placed.kind, pushed.meta(at)) {
+    (Kind::Commit, Some(PushedMeta::Commit { tree, parents })) => {
+      each(tree, Kind::Tree);
+      for parent in parents {
+        each(*parent, Kind::Commit);
+      }
+      return Ok((true, true));
+    }
+    (Kind::Tag, Some(PushedMeta::Tag { target, kind })) => {
+      each(target, kind);
+      return Ok((true, true));
+    }
+    _ => {}
   }
   match pushed.content(at) {
-    Some(content) => for_each_edge((placed.kind, &content), format, each),
-    None => Ok(false),
+    Some(content) => Ok((for_each_edge((placed.kind, &content), format, each)?, false)),
+    None => Ok((false, false)),
   }
 }
 

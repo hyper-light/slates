@@ -247,24 +247,76 @@ pub(crate) enum Unlanded {
 /// working headroom for delta application share the push's remaining admission (`2 × 2 = 4`).
 const PIPELINE_ROOM_DIVISOR: u64 = 4;
 
-/// One unpacked Git pack object plus session context moved to a worker shard for parallel
-/// SHA-1DC/SHA-256 naming, BLAKE3 content hashing, strict `fsck`, and commit/tag parsing.
-struct VerifyItem {
+/// Counter: pushed commits and tags judged in `Checking::turn` from pre-parsed `PushedMeta`
+/// without re-inflating pack bytes. Format: a counter name.
+pub(crate) const PUSH_CONNECT_META_JUDGED: &str = "git_push.connect_meta_judged";
+
+/// Counter: unique deduplicated `(Kind, ObjectId)` tree targets verified in `Pass::TreeTargets`.
+/// Format: a counter name.
+pub(crate) const PUSH_CONNECT_TREE_TARGETS_VERIFIED: &str =
+  "git_push.connect_tree_targets_verified";
+
+/// Counter: pushed trees skipped in `Pass::States` after `Pass::TreeTargets` proved all tree
+/// targets valid without re-inflating evicted trees. Format: a counter name.
+pub(crate) const PUSH_CONNECT_TREES_SKIPPED: &str = "git_push.connect_trees_skipped";
+
+/// One quantum-sized group of unpacked Git pack objects moved to a worker shard for parallel
+/// SHA-1DC/SHA-256 naming, BLAKE3 content hashing, strict `fsck`, commit/tag parsing, and
+/// worker-local tree-target deduplication.
+struct VerifyGroup {
   format: slates_git::object_name::ObjectFormat,
   room: u64,
-  object: slates_git::unpack::Unverified,
+  bytes: u64,
+  objects: Vec<slates_git::unpack::Unverified>,
 }
 
 /// Stateless worker entry point passed to [`crate::xshard::ComputeScatter`].
-fn run_verify_item(item: VerifyItem) -> slates_git::receive::VerifiedObject {
-  slates_git::receive::verify_unpacked(item.format, item.room, item.object)
+fn run_verify_group(group: VerifyGroup) -> slates_git::receive::VerifiedGroup {
+  slates_git::receive::verify_unpacked_group(group.format, group.room, group.objects)
+}
+
+/// Groups consecutive unpacked objects into quantum-sized [`VerifyGroup`]s (at least one object
+/// per group, bounded by `meta.group_bytes` so each group completes within one shard step quantum
+/// and deduplicates adjacent tree revisions on the worker shard).
+fn group_unverified(
+  raw: Vec<slates_git::unpack::Unverified>,
+  meta: &DispatchMeta,
+) -> Vec<VerifyGroup> {
+  let mut groups = Vec::new();
+  let mut current = Vec::new();
+  let mut current_bytes = 0u64;
+  for object in raw {
+    let size = u64::try_from(object.content.len())
+      .unwrap_or(u64::MAX)
+      .max(1);
+    if !current.is_empty() && current_bytes.saturating_add(size) > meta.group_bytes {
+      groups.push(VerifyGroup {
+        format: meta.format,
+        room: meta.room,
+        bytes: current_bytes,
+        objects: core::mem::take(&mut current),
+      });
+      current_bytes = 0;
+    }
+    current_bytes = current_bytes.saturating_add(size);
+    current.push(object);
+  }
+  if !current.is_empty() {
+    groups.push(VerifyGroup {
+      format: meta.format,
+      room: meta.room,
+      bytes: current_bytes,
+      objects: current,
+    });
+  }
+  groups
 }
 
 /// In-flight multi-shard verification scatter for a pipelined Git push.
 type GitVerifyScatter = crate::xshard::ComputeScatter<
-  VerifyItem,
-  slates_git::receive::VerifiedObject,
-  fn(VerifyItem) -> slates_git::receive::VerifiedObject,
+  VerifyGroup,
+  slates_git::receive::VerifiedGroup,
+  fn(VerifyGroup) -> slates_git::receive::VerifiedGroup,
 >;
 
 /// Routing and pacing context snapshot read on the owner shard before launching a scatter batch.
@@ -273,6 +325,7 @@ struct DispatchMeta {
   shards: Vec<u16>,
   quantum_ns: u64,
   window_bytes: u64,
+  group_bytes: u64,
   format: slates_git::object_name::ObjectFormat,
   room: u64,
 }
@@ -919,32 +972,19 @@ impl<P> ReceivePack<P> {
     if raw.is_empty() {
       return;
     }
-    let format = meta.format;
-    let room = meta.room;
-    let items: Vec<VerifyItem> = raw
-      .into_iter()
-      .map(|object| VerifyItem {
-        format,
-        room,
-        object,
-      })
-      .collect();
+    let groups = group_unverified(raw, meta);
     let targets: &[u16] = if scatter_remote {
       &meta.shards
     } else {
       core::slice::from_ref(&meta.origin)
     };
-    let weight = |item: &VerifyItem| {
-      u64::try_from(item.object.content.len())
-        .unwrap_or(u64::MAX)
-        .max(1)
-    };
-    let work: fn(VerifyItem) -> slates_git::receive::VerifiedObject = run_verify_item;
+    let weight = |group: &VerifyGroup| group.bytes.max(1);
+    let work: fn(VerifyGroup) -> slates_git::receive::VerifiedGroup = run_verify_group;
     let scatter = if scatter_remote && !include_origin {
       crate::xshard::ComputeScatter::launch_remote(
         meta.origin,
         targets,
-        items,
+        groups,
         weight,
         work,
         meta.quantum_ns,
@@ -953,7 +993,7 @@ impl<P> ReceivePack<P> {
       crate::xshard::ComputeScatter::launch(
         meta.origin,
         targets,
-        items,
+        groups,
         weight,
         work,
         meta.quantum_ns,
@@ -969,6 +1009,12 @@ impl<P> ReceivePack<P> {
       .content()
       .map_or(1, |content| u64::try_from(content.window()).unwrap_or(1))
       .max(1);
+    let quantum_ns = state.config.step_quantum_ns();
+    let group_bytes = state
+      .config
+      .archive_slice_bytes_within(quantum_ns)
+      .min(window_bytes)
+      .max(1);
     let room = state
       .vcs_stores
       .content()
@@ -977,8 +1023,9 @@ impl<P> ReceivePack<P> {
     DispatchMeta {
       origin: state.shard,
       shards: state.shards.clone(),
-      quantum_ns: state.config.step_quantum_ns(),
+      quantum_ns,
       window_bytes,
+      group_bytes,
       format: self.session.format(),
       room,
     }
@@ -1249,7 +1296,7 @@ impl<P> ReceivePack<P> {
   fn settle_on_shard(
     &mut self,
     state: &mut ShardState,
-    verified: Vec<slates_git::receive::VerifiedObject>,
+    verified: Vec<slates_git::receive::VerifiedGroup>,
   ) {
     let began = slates_rt::futures::now_ns();
     let settled = {
@@ -1262,13 +1309,30 @@ impl<P> ReceivePack<P> {
       } = self;
       with_room(state, |state| {
         let Some((content, git)) = state.vcs_stores.git_ref(*repository) else {
-          for item in verified {
-            admission.release(item.hold);
+          for group in verified {
+            for item in group.items {
+              admission.release(item.hold);
+            }
           }
           return (Vec::new(), None);
         };
         let indexed = IndexedObjects::new(&git.repository, content, admission.left()).noting(waits);
-        session.settle_deferred(verified, &indexed, admission)
+        let mut all_settled = Vec::new();
+        let mut first_error = None;
+        for group in verified {
+          if first_error.is_some() {
+            for item in group.items {
+              admission.release(item.hold);
+            }
+            continue;
+          }
+          let (group_settled, err) = session.settle_deferred_group(group, &indexed, admission);
+          all_settled.extend(group_settled);
+          if first_error.is_none() {
+            first_error = err;
+          }
+        }
+        (all_settled, first_error)
       })
     };
     let (settled, err) = settled;
@@ -1497,7 +1561,7 @@ impl<P> ReceivePack<P> {
       waits,
       ..
     } = self;
-    with_room(state, |state| {
+    let done = with_room(state, |state| {
       let (content, git) = state
         .vcs_stores
         .git_ref(*repository)
@@ -1516,7 +1580,17 @@ impl<P> ReceivePack<P> {
       session
         .check_turn_with((&indexed, &quarantined), admission, quantum)
         .map_err(PushFailed::Exchange)
-    })
+    })?;
+    if done {
+      let counters = self.session.walk_counters();
+      state.count(PUSH_CONNECT_META_JUDGED, counters.meta_judged);
+      state.count(
+        PUSH_CONNECT_TREE_TARGETS_VERIFIED,
+        counters.tree_targets_verified,
+      );
+      state.count(PUSH_CONNECT_TREES_SKIPPED, counters.trees_skipped);
+    }
+    Ok(done)
   }
 
   /// Gives back the quarantine the push's pack was read into, holding nothing of the shard after.

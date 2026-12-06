@@ -75,14 +75,15 @@ pub mod works;
 
 pub use advertisement::{Advertised, write_advertisement};
 pub use checking::Checking;
-pub use connect::{Connected, connectivity};
+pub use connect::{ChunkTreeTargets, Connected, WalkCounters, connectivity};
 pub use report::{
   message, write_hook_words, write_refused_report, write_report, write_report_end,
   write_report_held,
 };
 pub use request::{Command, Request, RequestReader, Requested};
 pub use session::{
-  DeferredInput, Session, SettledObject, VerifiedBody, VerifiedObject, verify_unpacked,
+  DeferredInput, Session, SettledObject, VerifiedBody, VerifiedGroup, VerifiedObject,
+  verify_unpacked, verify_unpacked_group,
 };
 
 use crate::object_name::{Kind, ObjectId};
@@ -552,6 +553,12 @@ impl<'a> Pushed<'a> {
   pub fn content(&self, at: usize) -> Option<Cow<'a, [u8]>> {
     let placed = self.objects.get(at)?;
     self.contents?.content(at, &placed.id)
+  }
+
+  /// Pre-parsed connectivity metadata for the pushed commit or tag at position `at`, if available.
+  pub(crate) fn meta(&self, at: usize) -> Option<crate::unpack::PushedMeta<'a>> {
+    let placed = self.objects.get(at)?;
+    self.contents?.pushed_meta(at, &placed.id)
   }
 
   /// The let-go, by the store's number for it, of the window the last read of these objects to answer none met, if one

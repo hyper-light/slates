@@ -293,6 +293,26 @@ pub trait Keep: Contents {
   fn release(&mut self, hold: Hold, admission: &mut Admission);
 }
 
+/// Pre-parsed connectivity metadata for a pushed commit or tag, allowing [`crate::receive`]
+/// connectivity checks to avoid re-inflating and re-parsing objects already parsed at intake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushedMeta<'a> {
+  /// A valid pushed commit's tree and parent commits.
+  Commit {
+    /// Root tree object id.
+    tree: ObjectId,
+    /// Parent commit object ids in header order.
+    parents: &'a [ObjectId],
+  },
+  /// A valid pushed annotated tag's target object id and declared target [`Kind`].
+  Tag {
+    /// Tagged object id.
+    target: ObjectId,
+    /// Expected target kind from the tag's `type` header.
+    kind: Kind,
+  },
+}
+
 /// Where a pack's objects are read back from once kept: a delta's base as the reader resolves the delta, and each
 /// object as a push's checks and verdicts read it (A-719 part 3).
 pub trait Contents {
@@ -303,6 +323,13 @@ pub trait Contents {
   /// [`Contents::content`] to answer none met (goal 93 item 2b, held on the node's store, its owner to bring it back:
   /// [`crate::away`]); none where it met none, as keepers in memory never do.
   fn content_away(&self) -> Option<u64> {
+    None
+  }
+
+  /// Pre-parsed connectivity metadata for pushed commit/tag `id` at pack position `at`, avoiding
+  /// re-inflation and re-parsing during connectivity checks; defaults to `None` so callers without
+  /// pre-parsed metadata fall back to [`Contents::content`].
+  fn pushed_meta(&self, _at: usize, _id: &ObjectId) -> Option<PushedMeta<'_>> {
     None
   }
 }

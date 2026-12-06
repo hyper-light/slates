@@ -881,3 +881,726 @@ fn turned_still(
   };
   session.check_turn_with((repository, contents), &mut unbounded(), quantum)
 }
+
+/// Site serving both object bytes (counting every `content()` call once `counting` is armed) and
+/// pre-parsed [`crate::unpack::PushedMeta`] from worker verification groups.
+struct MetaCountingSite<'r, R> {
+  repository: &'r R,
+  kept: std::collections::BTreeMap<crate::object_name::ObjectId, Vec<u8>>,
+  commits: std::collections::BTreeMap<
+    crate::object_name::ObjectId,
+    (
+      crate::object_name::ObjectId,
+      Vec<crate::object_name::ObjectId>,
+    ),
+  >,
+  tags: std::collections::BTreeMap<
+    crate::object_name::ObjectId,
+    (crate::object_name::ObjectId, crate::object_name::Kind),
+  >,
+  counting: core::cell::Cell<bool>,
+  content_calls: core::cell::Cell<u64>,
+}
+
+impl<'r, R> MetaCountingSite<'r, R> {
+  fn new(repository: &'r R) -> Self {
+    Self {
+      repository,
+      kept: std::collections::BTreeMap::new(),
+      commits: std::collections::BTreeMap::new(),
+      tags: std::collections::BTreeMap::new(),
+      counting: core::cell::Cell::new(false),
+      content_calls: core::cell::Cell::new(0),
+    }
+  }
+
+  fn record_settled(&mut self, settled: Vec<crate::receive::SettledObject>) {
+    for item in settled {
+      let id = item.placed.id;
+      match item.placed.meta {
+        Some(crate::store::ParsedMeta::Commit { tree, parents, .. }) => {
+          self.commits.insert(id, (tree, parents));
+        }
+        Some(crate::store::ParsedMeta::Tag {
+          target,
+          kind: Some(kind),
+        }) => {
+          self.tags.insert(id, (target, kind));
+        }
+        _ => {}
+      }
+      self.kept.insert(id, item.content);
+    }
+  }
+}
+
+impl<R: crate::receive::Repository> crate::receive::Repository for MetaCountingSite<'_, R> {
+  fn object(&self, id: &crate::object_name::ObjectId) -> Option<(crate::object_name::Kind, &[u8])> {
+    self.repository.object(id)
+  }
+
+  fn holds(&self, id: &crate::object_name::ObjectId) -> bool {
+    self.repository.holds(id)
+  }
+
+  fn kind(&self, id: &crate::object_name::ObjectId) -> Option<crate::object_name::Kind> {
+    self.repository.kind(id)
+  }
+
+  fn away(&self) -> Option<u64> {
+    self.repository.away()
+  }
+}
+
+impl<R: crate::receive::Repository> crate::unpack::Contents for MetaCountingSite<'_, R> {
+  fn content(
+    &self,
+    _at: usize,
+    id: &crate::object_name::ObjectId,
+  ) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if self.counting.get() {
+      self
+        .content_calls
+        .set(self.content_calls.get().saturating_add(1));
+    }
+    self
+      .kept
+      .get(id)
+      .map(|bytes| std::borrow::Cow::Borrowed(bytes.as_slice()))
+  }
+
+  fn pushed_meta(
+    &self,
+    _at: usize,
+    id: &crate::object_name::ObjectId,
+  ) -> Option<crate::unpack::PushedMeta<'_>> {
+    if let Some((tree, parents)) = self.commits.get(id) {
+      return Some(crate::unpack::PushedMeta::Commit {
+        tree: *tree,
+        parents,
+      });
+    }
+    if let Some((target, kind)) = self.tags.get(id) {
+      return Some(crate::unpack::PushedMeta::Tag {
+        target: *target,
+        kind: *kind,
+      });
+    }
+    None
+  }
+}
+
+impl<R: crate::receive::Repository> crate::unpack::Keep for MetaCountingSite<'_, R> {
+  fn keep(
+    &mut self,
+    _at: usize,
+    object: crate::unpack::ObjectRef<'_>,
+    hold: crate::Hold,
+    admission: &mut crate::Admission,
+  ) -> Result<(), crate::unpack::Refusal> {
+    self.kept.insert(object.id, object.content.to_vec());
+    admission.release(hold);
+    Ok(())
+  }
+
+  fn release(&mut self, hold: crate::Hold, admission: &mut crate::Admission) {
+    admission.release(hold);
+  }
+}
+
+/// Runs a full push request through `input_deferred` + `verify_unpacked_group` +
+/// `settle_deferred_group` + `resolve_turn_deferred` + `check_turn_with`, returning the wire
+/// report, `Received`, `WalkCounters`, and `Contents::content()` call count during checking.
+fn run_group_deferred<R: crate::receive::Repository>(
+  advertised: &crate::receive::Advertised<'_>,
+  request: &[u8],
+  repository: &R,
+  admission: &mut crate::Admission,
+  repo_for_policy: &Repo,
+) -> (Answered, crate::receive::WalkCounters, u64) {
+  let mut session = Session::new(advertised, &HIDDEN);
+  let mut site = MetaCountingSite::new(repository);
+  let mut batch = crate::unpack::DeferredBatch::default();
+  let mut deferred_error = None;
+  let flush = |session: &mut Session<'_, &super::HideRefs>,
+               site: &mut MetaCountingSite<'_, R>,
+               admission: &mut crate::Admission,
+               batch: &mut crate::unpack::DeferredBatch,
+               deferred_error: &mut Option<crate::unpack::Refusal>| {
+    let raw = batch.take();
+    if raw.is_empty() {
+      return;
+    }
+    let group = crate::receive::verify_unpacked_group(session.format(), admission.left(), raw);
+    let (settled, err) = session.settle_deferred_group(group, site.repository, admission);
+    if deferred_error.is_none() {
+      *deferred_error = err;
+    }
+    let holds: Vec<_> = settled.iter().map(|s| s.hold.bytes()).collect();
+    let _ = holds;
+    let mut to_record = Vec::with_capacity(settled.len());
+    for item in settled {
+      let hold = item.hold;
+      to_record.push(crate::receive::SettledObject {
+        placed: item.placed,
+        content: item.content,
+        hold: admission.hold(0).unwrap(),
+      });
+      admission.release(hold);
+    }
+    site.record_settled(to_record);
+  };
+
+  let mut checked = Ok(false);
+  for piece in request.chunks(67) {
+    match session.input_deferred(piece, &mut site, admission, &mut batch) {
+      Ok(crate::receive::DeferredInput::More) => {
+        flush(
+          &mut session,
+          &mut site,
+          admission,
+          &mut batch,
+          &mut deferred_error,
+        );
+      }
+      Ok(crate::receive::DeferredInput::Ready) => {
+        checked = Ok(true);
+        break;
+      }
+      Ok(crate::receive::DeferredInput::PackEnded(read)) => {
+        flush(
+          &mut session,
+          &mut site,
+          admission,
+          &mut batch,
+          &mut deferred_error,
+        );
+        let read = deferred_error.take().map_or(read, Err);
+        checked = session.finish_deferred(read, &mut site, admission);
+        break;
+      }
+      Err(err) => {
+        batch.release_all(admission);
+        checked = Err(err);
+        break;
+      }
+    }
+  }
+  if checked == Ok(false) {
+    flush(
+      &mut session,
+      &mut site,
+      admission,
+      &mut batch,
+      &mut deferred_error,
+    );
+    checked = match deferred_error.take() {
+      Some(err) => session.finish_deferred(Err(err), &mut site, admission),
+      None => session.end_into(&mut site, admission),
+    };
+  }
+  if checked == Ok(true) {
+    while session.is_resolving() {
+      let mut clock = Still;
+      let quantum = crate::store::hook_view::Quantum {
+        clock: &mut clock,
+        ns: u64::MAX,
+      };
+      let step = session
+        .resolve_turn_deferred(&mut site, admission, &mut batch, (u64::MAX, quantum))
+        .unwrap();
+      flush(
+        &mut session,
+        &mut site,
+        admission,
+        &mut batch,
+        &mut deferred_error,
+      );
+      if let Some(err) = deferred_error.take() {
+        session.finish_resolving_with_error(err, &mut site, admission);
+        break;
+      }
+      if step == crate::unpack::DeferredResolve::Done {
+        break;
+      }
+    }
+    site.counting.set(true);
+    while session.is_checking() {
+      let mut clock = Still;
+      let quantum = crate::store::hook_view::Quantum {
+        clock: &mut clock,
+        ns: u64::MAX,
+      };
+      if session
+        .check_turn_with((repository, &site), admission, quantum)
+        .unwrap()
+      {
+        break;
+      }
+    }
+    site.counting.set(false);
+  }
+  let counters = session.walk_counters();
+  let reads = site.content_calls.get();
+  let mut written = Vec::new();
+  let result = checked.and_then(|_| {
+    let mut policy = git_policy(repo_for_policy);
+    session.answer_with(&mut policy, Some(&site), &mut written, admission)
+  });
+  (Answered { result, written }, counters, reads)
+}
+
+/// Wave-3 zero-reinflate oracle & non-vacuity gate: do run all 11 captured stock-git push
+/// scenarios through worker-grouped deferred verification (`verify_unpacked_group` +
+/// `settle_deferred_group`) with `PushedMeta` enabled and a counting `Contents` wrapper.
+/// Expect: byte-identical wire replies and `Received` verdicts against serial `Session::input` on
+/// all 11 scenarios, ZERO `Contents::content()` calls during connectivity checking on clean packs,
+/// and non-zero `meta_judged`, `tree_targets_verified`, and `trees_skipped` counters.
+#[test]
+fn zero_reinflate_connectivity_matches_serial_with_zero_object_reads_across_all_scenarios() {
+  for scenario in scenarios() {
+    let repository = Repo::from_pack(scenario.before_pack);
+    let serial = fed_in_pieces(scenario.request, 61, &repository);
+    let mut admission = unbounded();
+    let (accel, counters, content_reads) = run_group_deferred(
+      &ADVERTISED,
+      scenario.request,
+      &repository,
+      &mut admission,
+      &repository,
+    );
+    assert_eq!(accel.written, serial.written, "accel {}", scenario.name);
+    assert_eq!(accel.result, serial.result, "accel {}", scenario.name);
+    if matches!(
+      scenario.name,
+      "create" | "update" | "non-ff" | "atomic" | "hidden"
+    ) {
+      assert_eq!(
+        content_reads, 0,
+        "{}: zero commits/tags/trees may be re-inflated during checking",
+        scenario.name
+      );
+      assert!(
+        counters.meta_judged > 0,
+        "{}: non-vacuity meta_judged must advance",
+        scenario.name
+      );
+      assert!(
+        counters.tree_targets_verified > 0,
+        "{}: non-vacuity tree_targets_verified must advance",
+        scenario.name
+      );
+      assert!(
+        counters.trees_skipped > 0,
+        "{}: non-vacuity trees_skipped must advance",
+        scenario.name
+      );
+    }
+  }
+}
+
+/// Builds a push request wire buffer with `commands`, optional `shallow` lines, and a whole-object
+/// pack carrying `objects`.
+fn build_push_request(
+  format: crate::object_name::ObjectFormat,
+  shallow: &[crate::object_name::ObjectId],
+  commands: &[(
+    crate::object_name::ObjectId,
+    crate::object_name::ObjectId,
+    &[u8],
+  )],
+  objects: &[(crate::object_name::Kind, &[u8])],
+) -> Vec<u8> {
+  use crate::pktline;
+
+  let mut out = Vec::new();
+  for id in shallow {
+    let line = format!("shallow {id}\n");
+    pktline::write(pktline::Packet::Data(line.as_bytes()), &mut out).unwrap();
+  }
+  for (idx, (old, new, name)) in commands.iter().enumerate() {
+    let mut line = format!("{old} {new} ").into_bytes();
+    line.extend_from_slice(name);
+    if idx == 0 {
+      line.push(0);
+      line.extend_from_slice(b"report-status");
+      if format == crate::object_name::ObjectFormat::Sha256 {
+        line.extend_from_slice(b" object-format=sha256");
+      }
+    }
+    line.push(b'\n');
+    pktline::write(pktline::Packet::Data(&line), &mut out).unwrap();
+  }
+  pktline::write(pktline::Packet::Flush, &mut out).unwrap();
+  let pack = crate::pack::of_whole(format, objects.iter().copied()).unwrap();
+  out.extend_from_slice(&pack);
+  out
+}
+
+/// Builds raw git tree bytes from `(mode, name, id)` entries.
+fn make_tree(entries: &[(&[u8], &[u8], crate::object_name::ObjectId)]) -> Vec<u8> {
+  let mut out = Vec::new();
+  for (mode, name, id) in entries {
+    out.extend_from_slice(mode);
+    out.push(b' ');
+    out.extend_from_slice(name);
+    out.push(0);
+    out.extend_from_slice(id.as_bytes());
+  }
+  out
+}
+
+/// Builds raw valid git commit bytes.
+fn make_commit(
+  tree: crate::object_name::ObjectId,
+  parents: &[crate::object_name::ObjectId],
+  msg: &str,
+) -> Vec<u8> {
+  let mut s = format!("tree {tree}\n");
+  for parent in parents {
+    s.push_str(&format!("parent {parent}\n"));
+  }
+  s.push_str("author Test <t@example.com> 1700000000 +0000\n");
+  s.push_str("committer Test <t@example.com> 1700000000 +0000\n\n");
+  s.push_str(msg);
+  s.into_bytes()
+}
+
+/// Builds raw valid git annotated tag bytes.
+fn make_tag(target: crate::object_name::ObjectId, target_type: &str, name: &str) -> Vec<u8> {
+  format!(
+    "object {target}\ntype {target_type}\ntag {name}\ntagger Test <t@example.com> 1700000000 +0000\n\nmsg\n"
+  )
+  .into_bytes()
+}
+
+/// Wrapper repository that simulates one let-go window on `repository.kind(&away_id)` until
+/// `back` is flipped to `true`, testing `Pass::TreeTargets` away-window pause & resume.
+struct RepoAwayOnce<'r> {
+  inner: &'r Repo,
+  away_id: crate::object_name::ObjectId,
+  back: core::cell::Cell<bool>,
+  last_away: core::cell::Cell<Option<u64>>,
+}
+
+impl crate::receive::Repository for RepoAwayOnce<'_> {
+  fn object(&self, id: &crate::object_name::ObjectId) -> Option<(crate::object_name::Kind, &[u8])> {
+    self.last_away.set(None);
+    if *id == self.away_id && !self.back.get() {
+      self.last_away.set(Some(LET_GO));
+      return None;
+    }
+    self.inner.object(id)
+  }
+
+  fn holds(&self, id: &crate::object_name::ObjectId) -> bool {
+    self.inner.holds(id)
+  }
+
+  fn kind(&self, id: &crate::object_name::ObjectId) -> Option<crate::object_name::Kind> {
+    self.last_away.set(None);
+    if *id == self.away_id && !self.back.get() {
+      self.last_away.set(Some(LET_GO));
+      return None;
+    }
+    self.inner.kind(id)
+  }
+
+  fn away(&self) -> Option<u64> {
+    self.last_away.get()
+  }
+}
+
+/// Wave-3 edge-case oracle: verifies zero-reinflate connectivity matches naive `Session::input`
+/// across submodules/gitlinks, annotated tags (valid and wrong-kind), multi-command partial
+/// missing-blob fallback, wrong-kind tree entries, shallow commits, SHA-256 repos, `TreeEdgeSet`
+/// admission-overflow fallback, and `repository.away()` pause/resume inside `Pass::TreeTargets`.
+#[test]
+fn zero_reinflate_connectivity_handles_submodules_tags_partial_missing_shallow_away_and_overflow() {
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+
+  for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+    let zero = ObjectId::null(format);
+    let advertised = crate::receive::Advertised {
+      format,
+      ..ADVERTISED
+    };
+    let blob = b"hello world\n".to_vec();
+    let blob_id = name_of(format, Kind::Blob, &blob).unwrap();
+    let absent_submodule = name_of(format, Kind::Commit, b"absent submodule commit").unwrap();
+    let empty_tree: Vec<u8> = Vec::new();
+    let empty_tree_id = name_of(format, Kind::Tree, &empty_tree).unwrap();
+    let tree = make_tree(&[
+      (b"100644", b"a.txt", blob_id),
+      (b"40000", b"empty", empty_tree_id),
+      (b"160000", b"sub", absent_submodule),
+    ]);
+    let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
+    let commit = make_commit(tree_id, &[], "root\n");
+    let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
+    let tag = make_tag(commit_id, "commit", "v1");
+    let tag_id = name_of(format, Kind::Tag, &tag).unwrap();
+
+    // 1. Complete push with commit + tree + empty tree + gitlink + annotated tag: 0 reads!
+    let empty_pack = crate::pack::of_whole(ObjectFormat::Sha1, core::iter::empty()).unwrap();
+    let repo = Repo::from_pack(&empty_pack);
+    let req = build_push_request(
+      format,
+      &[],
+      &[
+        (zero, commit_id, b"refs/heads/main"),
+        (zero, tag_id, b"refs/tags/v1"),
+      ],
+      &[
+        (Kind::Blob, &blob),
+        (Kind::Tree, &empty_tree),
+        (Kind::Tree, &tree),
+        (Kind::Commit, &commit),
+        (Kind::Tag, &tag),
+      ],
+    );
+    let mut admission = unbounded();
+    let (accel, counters, reads) =
+      run_group_deferred(&advertised, &req, &repo, &mut admission, &repo);
+    assert_eq!(
+      reads, 0,
+      "{format:?}: complete push must read 0 object bytes"
+    );
+    assert_eq!(
+      counters.meta_judged, 2,
+      "{format:?}: commit + tag via PushedMeta"
+    );
+    assert_eq!(counters.trees_skipped, 2, "{format:?}: both trees skipped");
+    assert!(counters.tree_targets_verified >= 2);
+    assert!(
+      accel
+        .result
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .outcomes
+        .iter()
+        .all(|o| matches!(o, crate::receive::Outcome::Ok(_)))
+    );
+
+    // 2. Multi-command partial push: cmd 1 Complete, cmd 2 reaches tree missing a blob.
+    let missing_blob_id = name_of(format, Kind::Blob, b"missing blob").unwrap();
+    let bad_tree = make_tree(&[(b"100644", b"gone.txt", missing_blob_id)]);
+    let bad_tree_id = name_of(format, Kind::Tree, &bad_tree).unwrap();
+    let bad_commit = make_commit(bad_tree_id, &[], "broken\n");
+    let bad_commit_id = name_of(format, Kind::Commit, &bad_commit).unwrap();
+    let partial_req = build_push_request(
+      format,
+      &[],
+      &[
+        (zero, commit_id, b"refs/heads/good"),
+        (zero, bad_commit_id, b"refs/heads/bad"),
+      ],
+      &[
+        (Kind::Blob, &blob),
+        (Kind::Tree, &empty_tree),
+        (Kind::Tree, &tree),
+        (Kind::Commit, &commit),
+        (Kind::Tree, &bad_tree),
+        (Kind::Commit, &bad_commit),
+      ],
+    );
+    let mut serial_sess = Session::new(&advertised, &HIDDEN);
+    assert_eq!(
+      serial_sess.input(&partial_req, &repo, &mut unbounded()),
+      Ok(true)
+    );
+    while serial_sess.is_checking() {
+      let mut clock = Still;
+      serial_sess
+        .check_turn(
+          &repo,
+          &mut unbounded(),
+          crate::store::hook_view::Quantum {
+            clock: &mut clock,
+            ns: u64::MAX,
+          },
+        )
+        .unwrap();
+    }
+    let mut serial_out = Vec::new();
+    let serial_res = serial_sess.answer(&mut git_policy(&repo), &mut serial_out, &mut unbounded());
+    let (accel_partial, partial_counters, _) =
+      run_group_deferred(&advertised, &partial_req, &repo, &mut unbounded(), &repo);
+    assert_eq!(accel_partial.written, serial_out, "{format:?} partial push");
+    assert_eq!(accel_partial.result, serial_res, "{format:?} partial push");
+    assert_eq!(
+      partial_counters.trees_skipped, 0,
+      "partial missing target must fall back to exact per-tree judge_tree"
+    );
+
+    // 3. Wrong-kind tree entry (100644 pointing to a Tree) + wrong-kind tag (type blob -> commit).
+    let wrong_tree = make_tree(&[(b"100644", b"dir_as_file", empty_tree_id)]);
+    let wrong_tree_id = name_of(format, Kind::Tree, &wrong_tree).unwrap();
+    let wrong_commit = make_commit(wrong_tree_id, &[], "wrong kind\n");
+    let wrong_commit_id = name_of(format, Kind::Commit, &wrong_commit).unwrap();
+    let wrong_tag = make_tag(commit_id, "blob", "badtag");
+    let wrong_tag_id = name_of(format, Kind::Tag, &wrong_tag).unwrap();
+    let wrong_req = build_push_request(
+      format,
+      &[],
+      &[
+        (zero, wrong_commit_id, b"refs/heads/wrong"),
+        (zero, wrong_tag_id, b"refs/tags/badtag"),
+      ],
+      &[
+        (Kind::Blob, &blob),
+        (Kind::Tree, &empty_tree),
+        (Kind::Tree, &tree),
+        (Kind::Commit, &commit),
+        (Kind::Tree, &wrong_tree),
+        (Kind::Commit, &wrong_commit),
+        (Kind::Tag, &wrong_tag),
+      ],
+    );
+    let (accel_wrong, _, _) =
+      run_group_deferred(&advertised, &wrong_req, &repo, &mut unbounded(), &repo);
+    let outcomes = &accel_wrong.result.unwrap().unwrap().outcomes;
+    assert!(
+      outcomes
+        .iter()
+        .all(|o| !matches!(o, crate::receive::Outcome::Ok(_))),
+      "{format:?} wrong kinds must fail"
+    );
+
+    // 4. Shallow commit missing parent -> Shallow refusal matching naive.
+    let missing_parent = name_of(format, Kind::Commit, b"missing parent").unwrap();
+    let shallow_commit = make_commit(empty_tree_id, &[missing_parent], "shallow\n");
+    let shallow_id = name_of(format, Kind::Commit, &shallow_commit).unwrap();
+    let shallow_req = build_push_request(
+      format,
+      &[shallow_id],
+      &[(zero, shallow_id, b"refs/heads/shallow")],
+      &[(Kind::Tree, &empty_tree), (Kind::Commit, &shallow_commit)],
+    );
+    let (accel_shallow, _, _) =
+      run_group_deferred(&advertised, &shallow_req, &repo, &mut unbounded(), &repo);
+    assert!(
+      String::from_utf8_lossy(&accel_shallow.written).contains("shallow update not allowed"),
+      "{format:?} shallow commit must report shallow refusal"
+    );
+  }
+
+  // 5. `repository.away()` inside `Pass::TreeTargets`: pauses and resumes cleanly when back!
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+  let repo_blob = b"existing repo blob\n".to_vec();
+  let repo_blob_id = name_of(format, Kind::Blob, &repo_blob).unwrap();
+  let seed_pack =
+    crate::pack::of_whole(format, [(Kind::Blob, repo_blob.as_slice())].into_iter()).unwrap();
+  let repo = Repo::from_pack(&seed_pack);
+  let thin_tree = make_tree(&[(b"100644", b"from_repo.txt", repo_blob_id)]);
+  let thin_tree_id = name_of(format, Kind::Tree, &thin_tree).unwrap();
+  let thin_commit = make_commit(thin_tree_id, &[], "thin\n");
+  let thin_commit_id = name_of(format, Kind::Commit, &thin_commit).unwrap();
+  let thin_req = build_push_request(
+    format,
+    &[],
+    &[(zero, thin_commit_id, b"refs/heads/thin")],
+    &[(Kind::Tree, &thin_tree), (Kind::Commit, &thin_commit)],
+  );
+  let away_repo = RepoAwayOnce {
+    inner: &repo,
+    away_id: repo_blob_id,
+    back: core::cell::Cell::new(false),
+    last_away: core::cell::Cell::new(None),
+  };
+  let mut session = Session::new(&ADVERTISED, &HIDDEN);
+  let mut site = MetaCountingSite::new(&away_repo);
+  let mut batch = crate::unpack::DeferredBatch::default();
+  let mut admission = unbounded();
+  let res = session
+    .input_deferred(&thin_req, &mut site, &mut admission, &mut batch)
+    .unwrap();
+  let crate::receive::DeferredInput::PackEnded(read) = res else {
+    panic!("expected PackEnded");
+  };
+  let group = crate::receive::verify_unpacked_group(format, admission.left(), batch.take());
+  let (settled, err) = session.settle_deferred_group(group, &away_repo, &mut admission);
+  assert!(err.is_none());
+  for item in settled {
+    let hold = item.hold;
+    site.record_settled(vec![crate::receive::SettledObject {
+      placed: item.placed,
+      content: item.content,
+      hold: admission.hold(0).unwrap(),
+    }]);
+    admission.release(hold);
+  }
+  assert_eq!(
+    session.finish_deferred(read, &mut site, &mut admission),
+    Ok(true)
+  );
+  while session.is_resolving() {
+    let mut clock = Still;
+    session
+      .resolve_turn_deferred(
+        &mut site,
+        &mut admission,
+        &mut batch,
+        (
+          u64::MAX,
+          crate::store::hook_view::Quantum {
+            clock: &mut clock,
+            ns: u64::MAX,
+          },
+        ),
+      )
+      .unwrap();
+  }
+  site.counting.set(true);
+  let mut clock = Still;
+  assert_eq!(
+    session.check_turn_with(
+      (&away_repo, &site),
+      &mut admission,
+      crate::store::hook_view::Quantum {
+        clock: &mut clock,
+        ns: u64::MAX,
+      }
+    ),
+    Ok(false),
+    "Pass::TreeTargets must pause on repository.away()"
+  );
+  away_repo.back.set(true);
+  assert_eq!(
+    session.check_turn_with(
+      (&away_repo, &site),
+      &mut admission,
+      crate::store::hook_view::Quantum {
+        clock: &mut clock,
+        ns: u64::MAX,
+      }
+    ),
+    Ok(true),
+    "Pass::TreeTargets must resume and complete once window is back"
+  );
+  assert_eq!(site.content_calls.get(), 0);
+  assert_eq!(session.walk_counters().trees_skipped, 1);
+  assert_eq!(session.walk_counters().tree_targets_verified, 1);
+
+  // 6. Tight admission budget forcing `TreeEdgeSet` overflow -> graceful release & exact fallback!
+  let mut tight = crate::Admission::new(4096);
+  let (tight_res, tight_counters, _) =
+    run_group_deferred(&ADVERTISED, &thin_req, &repo, &mut tight, &repo);
+  assert!(
+    tight_res
+      .result
+      .unwrap()
+      .unwrap()
+      .outcomes
+      .iter()
+      .all(|o| matches!(o, crate::receive::Outcome::Ok(_))),
+    "overflow fallback must still verify and accept valid push"
+  );
+  assert_eq!(
+    tight_counters.trees_skipped, 0,
+    "tight admission must trigger TreeEdgeSet overflow fallback"
+  );
+}

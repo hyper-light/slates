@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use super::connect::{Connected, Stopped, Walk, WalkStep, unbounded};
+use super::connect::{Connected, Stopped, TreeEdgeSet, Walk, WalkCounters, WalkStep, unbounded};
 use super::fsck::{self, SpecialBlob};
 use super::{
   Checked, HiddenRefs, IdIndex, PackRefusal, PackRefused, Pushed, Refusal, Repository, Request,
@@ -90,6 +90,11 @@ pub struct Checking {
   unpacked: Option<Result<Kept, PackRefused>>,
   /// Special dotfile entries collected while checking trees, validated in `Stage::SpecialBlobs`.
   special: Vec<SpecialBlob>,
+  /// Optional bounded deduplicated tree-target set accumulated during deferred worker verification,
+  /// moved into [`Walk`] when entering `Stage::Walk`.
+  tree_edges: TreeEdgeSet,
+  /// Non-vacuity counters captured once [`Walk`] finishes.
+  walk_counters: WalkCounters,
   /// Where the checks stand.
   stage: Stage,
   /// Where the check last stopped for a let-go window `(stage, at, away_number)` so a failed
@@ -115,6 +120,8 @@ impl Checking {
       request,
       unpacked,
       special: Vec::new(),
+      tree_edges: TreeEdgeSet::default(),
+      walk_counters: WalkCounters::default(),
       stage,
       stopped: WaitOnce::default(),
     }
@@ -123,22 +130,32 @@ impl Checking {
   /// The checks of `request` and its pack, `unpacked`, whose every object was checked as git checks
   /// a push as it was kept (the session's, A-719 part 3): the connectivity walk alone to make.
   pub fn fscked(request: Request, unpacked: Option<Result<Kept, PackRefused>>) -> Checking {
-    Checking::fscked_with_special(request, unpacked, Vec::new())
+    Checking::fscked_with_trees(request, unpacked, Vec::new(), TreeEdgeSet::default())
   }
 
-  /// Like [`Checking::fscked`], carrying any `.gitmodules` and `.gitattributes` entries collected
-  /// from trees as they were kept so they are checked once the whole pack is unpacked.
-  pub(crate) fn fscked_with_special(
+  /// Like [`Checking::fscked`], carrying `.gitmodules`/`.gitattributes` entries and any bounded
+  /// deduplicated [`TreeEdgeSet`] collected during deferred worker verification.
+  pub(crate) fn fscked_with_trees(
     request: Request,
     unpacked: Option<Result<Kept, PackRefused>>,
     special: Vec<SpecialBlob>,
+    tree_edges: TreeEdgeSet,
   ) -> Checking {
     let mut checking = Checking::new(request, unpacked);
     checking.special = special;
+    checking.tree_edges = tree_edges;
     if let (Stage::Fsck { at }, Some(Ok(kept))) = (&mut checking.stage, &checking.unpacked) {
       *at = kept.objects.len();
     }
     checking
+  }
+
+  /// Non-vacuity counters for the connectivity walk (zero before `Stage::Walk`).
+  pub fn walk_counters(&self) -> WalkCounters {
+    match &self.stage {
+      Stage::Walk { walk, .. } => walk.counters(),
+      _ => self.walk_counters,
+    }
   }
 
   /// Whether every check is made.
@@ -306,7 +323,8 @@ impl Checking {
     self.stopped.answered();
     let pushed = Pushed::new(objects, Some(contents), admission)?;
     self.stage = if self.special.is_empty() {
-      let walk = Walk::new(&self.request, &pushed, admission)?;
+      let tree_edges = core::mem::take(&mut self.tree_edges);
+      let walk = Walk::new_with_trees(&self.request, &pushed, tree_edges, admission)?;
       Stage::Walk {
         by_id: pushed.by_id,
         walk,
@@ -343,7 +361,8 @@ impl Checking {
         by_id: core::mem::take(by_id),
         contents: Some(contents),
       };
-      let walk = Walk::new(&self.request, &pushed, admission)?;
+      let tree_edges = core::mem::take(&mut self.tree_edges);
+      let walk = Walk::new_with_trees(&self.request, &pushed, tree_edges, admission)?;
       self.stage = Stage::Walk {
         by_id: pushed.by_id,
         walk,
@@ -359,6 +378,7 @@ impl Checking {
     }
     self.stopped.answered();
     if let Some(finding) = finding {
+      self.tree_edges.release(admission);
       let count = objects.len();
       refuse_pack(
         &mut self.unpacked,
@@ -394,16 +414,20 @@ impl Checking {
       contents: Some(contents),
     };
     let done = walk.turn((&self.request, &pushed, repository), admission, left);
-    let (paused, connected) = match done {
+    let (paused, connected, counters) = match done {
       Ok(WalkStep::Done) => (
         false,
         Some(walk.connected(&self.request, &pushed, repository)),
+        Some(walk.counters()),
       ),
-      Ok(WalkStep::Away) => (true, None),
-      Ok(WalkStep::More) => (false, None),
-      Err(refusal) => (false, Some(Err(refusal))),
+      Ok(WalkStep::Away) => (true, None, None),
+      Ok(WalkStep::More) => (false, None, None),
+      Err(refusal) => (false, Some(Err(refusal)), None),
     };
     *by_id = pushed.by_id;
+    if let Some(counters) = counters {
+      self.walk_counters = counters;
+    }
     if let Some(connected) = connected {
       let connected = connected?;
       let count = self.request.commands.len();
