@@ -3774,6 +3774,26 @@ fn run_batched(
   )
 }
 
+/// Independent oracle assertions for a changegroup with a hostile repeated file group: serial and
+/// batched intake must keep the exact same revisions and texts as the clean changegroup without the
+/// repeat, while passing over `dup_revs` duplicated revisions.
+fn assert_duplicate_file_group_matches_clean_oracle(
+  plain_intaken: &super::Intaken,
+  serial_intaken: &super::Intaken,
+  batch_intaken: &super::Intaken,
+  dup_revs: u64,
+) {
+  assert_eq!(plain_intaken.passed_over, 0);
+  assert_eq!(serial_intaken.kept, plain_intaken.kept);
+  assert_eq!(batch_intaken.kept, plain_intaken.kept);
+  assert_eq!(serial_intaken.texts.len(), plain_intaken.texts.len());
+  assert_eq!(batch_intaken.texts.len(), plain_intaken.texts.len());
+  assert_eq!(serial_intaken.passed_over, dup_revs);
+  assert_eq!(batch_intaken.passed_over, dup_revs);
+  assert_eq!(batch_intaken.changesets, serial_intaken.changesets);
+  assert_eq!(batch_intaken.texts, serial_intaken.texts);
+}
+
 /// S7c1 behavioral test: `repo_empty_at_start()` is true on an empty index and false after a push
 /// lands, and a hostile changegroup repeating the same file path in two file groups on an empty
 /// repo still deduplicates identically on both serial and batched paths without storing duplicates.
@@ -3793,7 +3813,8 @@ fn repo_empty_at_start_flag_and_duplicate_hostile_file_groups_on_empty_repo() {
   assert!(first.repo_empty_at_start());
   drop(first);
 
-  let (mut landed_fork, _, _) = intake(&part, &mut index, &mut st, &mut room()).unwrap();
+  let (mut landed_fork, plain_intaken, _) =
+    intake(&part, &mut index, &mut st, &mut room()).unwrap();
   let mut r2 = room();
   let second = Intake::begin(
     (part.version, part.payload.as_slice()),
@@ -3809,8 +3830,9 @@ fn repo_empty_at_start_flag_and_duplicate_hostile_file_groups_on_empty_repo() {
   // Hostile duplicate file group: clone the first file group and append it again.
   let mut decoded =
     crate::changegroup::Changegroup::decode(&part.payload, part.version, &mut room()).unwrap();
-  assert!(!decoded.files.is_empty());
   let duplicate = decoded.files[0].clone();
+  let dup_revs = u64::try_from(duplicate.revisions.len()).unwrap();
+  assert!(dup_revs > 0);
   decoded.files.push(duplicate);
   let mut dup_payload = Vec::new();
   decoded.encode(&mut dup_payload).unwrap();
@@ -3837,9 +3859,12 @@ fn repo_empty_at_start_flag_and_duplicate_hostile_file_groups_on_empty_repo() {
   .unwrap();
 
   assert!(batches > 0 && items > 0);
-  assert_eq!(batch_intaken.changesets, serial_intaken.changesets);
-  assert_eq!(batch_intaken.kept, serial_intaken.kept);
-  assert_eq!(batch_intaken.texts, serial_intaken.texts);
+  assert_duplicate_file_group_matches_clean_oracle(
+    &plain_intaken,
+    &serial_intaken,
+    &batch_intaken,
+    dup_revs,
+  );
   serial_fork.release(&mut serial_store).unwrap();
   batch_fork.release(&mut batch_store).unwrap();
 }
@@ -4045,4 +4070,115 @@ fn serial_manifest_finish_preserves_last_so_subsequent_manifests_batch() {
   assert_eq!(batch_intaken.texts, serial_intaken.texts);
   serial_fork.release(&mut serial_st).unwrap();
   batch_fork.release(&mut st).unwrap();
+}
+
+/// Admission accounting for push-local sets (`known_changesets`, `known_manifests`,
+/// `prior_file_paths`): an empty-repo push charges within `Intake::bookkeeping()`, and passed-over
+/// revisions on a duplicate push refuse `PastAdmission` when remaining admission cannot cover their
+/// `known_changesets`/`known_manifests` entries.
+#[test]
+fn push_local_sets_charge_admission_within_bookkeeping() {
+  let part = stock();
+  let mut empty_idx = HgIndex::new();
+  let mut empty_st = store();
+  let mut empty_room = Admission::new(1 << 30);
+  let mut empty_intake = Intake::begin(
+    (part.version, part.payload.as_slice()),
+    &mut empty_idx,
+    &mut empty_st,
+    &mut empty_room,
+  )
+  .unwrap();
+  let empty_after_begin = empty_room.left();
+  let empty_told = empty_intake.bookkeeping();
+  while more(
+    &empty_intake
+      .step(&part.payload, &mut empty_st, &mut empty_room)
+      .unwrap(),
+  ) {}
+  let empty_kept = empty_after_begin - empty_room.left();
+  assert!(
+    empty_kept <= empty_told,
+    "empty kept {empty_kept} past bookkeeping {empty_told}"
+  );
+  let (mut landed_fork, _) = finished(empty_intake);
+
+  // Re-taking the exact same changegroup on the landed repo must charge `known_changesets` /
+  // `known_manifests` / `held_changesets` on `record_passed_over`, refusing `PastAdmission` with
+  // zero remaining room after begin.
+  let mut tight_room = Admission::new(1 << 30);
+  let mut replay = Intake::begin(
+    (part.version, part.payload.as_slice()),
+    &mut landed_fork,
+    &mut empty_st,
+    &mut tight_room,
+  )
+  .unwrap();
+  let mut zero_room = Admission::new(0);
+  let refused = replay.step(&part.payload, &mut empty_st, &mut zero_room);
+  assert!(
+    refused
+      .as_ref()
+      .is_err_and(|err| err.past_admission().is_some()),
+    "passed-over revision must charge admission and refuse PastAdmission at zero room: {refused:?}"
+  );
+  replay.abandon(&mut empty_st).unwrap();
+  landed_fork.release(&mut empty_st).unwrap();
+}
+
+/// Unpacked delta-expansion bounding in `prepare_file_groups_batch`: a multi-revision file whose
+/// raw deltas are small (~13 KiB) but whose reconstructed texts expand past `shard_share` /
+/// `max_bytes` (~192 KiB) must split into `BatchWork::FileRev` items bounded by `max_bytes`
+/// instead of shipping an unbounded `FileGroupWork` to a single shard.
+#[test]
+fn prepare_file_groups_batch_splits_delta_expanding_multi_rev_files() {
+  let base_len = 12 * 1024;
+  let mut texts: Vec<Vec<u8>> = Vec::with_capacity(16);
+  for rev in 0..16_usize {
+    let mut buf = vec![b'x'; base_len];
+    let mark = format!("rev-{rev:04}\n");
+    buf[rev * 32..rev * 32 + mark.len()].copy_from_slice(mark.as_bytes());
+    texts.push(buf);
+  }
+  let specs: Vec<(&[u8], Option<usize>)> = texts
+    .iter()
+    .enumerate()
+    .map(|(idx, bytes)| (bytes.as_slice(), idx.checked_sub(1)))
+    .collect();
+  let (payload, _) = file_push(&specs, ([0; 20], [0; 20], &[]));
+
+  let mut idx = HgIndex::new();
+  let mut st = store();
+  let mut r = room();
+  let mut taking = Intake::begin(
+    (crate::changegroup::Version::V03, payload.as_slice()),
+    &mut idx,
+    &mut st,
+    &mut r,
+  )
+  .unwrap();
+  // Advance past changelog and manifests to `Stage::Files { file: 0, at: 0 }`.
+  while taking.stage_tag() != super::StageTag::File(0) {
+    assert_eq!(
+      taking.step(&payload, &mut st, &mut r).unwrap(),
+      Stepped::More
+    );
+  }
+  // `max_bytes = 64 KiB` across 4 shards (`shard_share = 16 KiB` floored at window); raw deltas
+  // are ~13 KiB, while unpacked texts are ~192 KiB > `max_bytes`.
+  let batch = taking
+    .prepare_batch(&payload, &st, &r, (64 * 1024, 256, 4))
+    .expect("expanding multi-rev file must still batch via FileRev split");
+  assert!(
+    batch
+      .iter()
+      .all(|item| matches!(item, super::BatchWork::FileRev(_))),
+    "delta-expanding multi-rev file must split into FileRev items, not one FileGroup"
+  );
+  assert!(
+    batch.len() < 16,
+    "64 KiB budget must bound unpacked FileRev batch count below all 16 x 12 KiB revs, got {}",
+    batch.len()
+  );
+  taking.abandon(&mut st).unwrap();
 }

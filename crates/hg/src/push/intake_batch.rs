@@ -66,14 +66,25 @@ impl BatchWork {
     match self {
       BatchWork::Changelog(work) => to_u64(work.text.len()).max(1),
       BatchWork::Manifest(work) => to_u64(work.text.len()).max(1),
-      BatchWork::FileGroup(work) => work
-        .revisions
-        .iter()
-        .fold(0u64, |acc, rev| acc.saturating_add(to_u64(rev.delta.len())))
-        .max(1),
+      BatchWork::FileGroup(work) => work.max_group_bytes.max(1),
       BatchWork::FileRev(work) => to_u64(work.text.len()).max(1),
     }
   }
+}
+
+/// Shape: minimum items required to form a multi-shard batch (`prepare_*_batch` returns `None`
+/// below two items); a single item larger than `max_bytes / MIN_BATCH_ITEMS` cannot pair with a
+/// second equally-sized item within `max_bytes`.
+const MIN_BATCH_ITEMS: usize = 2;
+
+/// Derived: minimum per-item heap footprint across one boxed work input and its verified output
+/// (`BatchWork` + `ChangelogWork` + `BatchDone` + `ChangelogDone`), used to derive the batch
+/// item-count cap from a batch's byte budget (R3).
+pub const fn batch_item_overhead() -> usize {
+  core::mem::size_of::<BatchWork>()
+    .saturating_add(core::mem::size_of::<ChangelogWork>())
+    .saturating_add(core::mem::size_of::<BatchDone>())
+    .saturating_add(core::mem::size_of::<ChangelogDone>())
 }
 
 /// Worker input for one changelog revision.
@@ -453,15 +464,9 @@ fn verify_file_group(work: FileGroupWork) -> FileGroupDone {
   let mut last_later = false;
   let mut cache: BTreeMap<Node, (Vec<u8>, [u8; 32])> = BTreeMap::new();
   let mut accumulated: u64 = 0;
-  let total = work.revisions.len();
-  for idx in 0..total {
-    let Some(spec) = work.revisions.get(idx) else {
-      break;
-    };
-    let next_base = work
-      .revisions
-      .get(idx.saturating_add(1))
-      .map(|next| next.meta.base);
+  let mut iter = work.revisions.into_iter().peekable();
+  while let Some(spec) = iter.next() {
+    let next_base = iter.peek().map(|next| next.meta.base);
     let keep_for_later = spec.based_later || next_base == Some(spec.meta.node);
     let (base_slice, base_identity) = match find_local_base(spec.meta.base, &last, &cache) {
       Some(found) => found,
@@ -529,7 +534,7 @@ fn verify_file_group(work: FileGroupWork) -> FileGroupDone {
         }
       }
     } else {
-      spec.place.clone()
+      spec.place
     };
     if let Err(fault) = node::check(&spec.meta.node, &spec.meta.p1, &spec.meta.p2, &text) {
       let log = LogOf::File(work.path.clone());
@@ -657,16 +662,79 @@ fn whole_place(base: Node, delta: &[u8], place: Range<u64>) -> Option<Range<u64>
   Some(place.start.saturating_add(to_u64(start))..place.end)
 }
 
-/// Derives the single-item byte cap for batched multi-shard intake from the batch's total byte
-/// budget (`max_bytes`) and the content store's `window` (R3: half of `max_bytes`, at least one
-/// store window, never above `max_bytes`). Items past this cap stream window-by-window on the
-/// serial path.
+/// Derived: single-item byte cap for batched multi-shard intake (R3). At most
+/// `max_bytes / MIN_BATCH_ITEMS` so two equally-sized items can pair within `max_bytes`, floored
+/// at one content-store `window` (the serial streaming unit) and clamped to `max_bytes`. Items past
+/// this cap stream window-by-window on the serial path.
 fn batch_item_cap(max_bytes: u64, window: usize) -> u64 {
   max_bytes
-    .checked_div(2)
+    .checked_div(to_u64(MIN_BATCH_ITEMS))
     .unwrap_or(0)
     .max(to_u64(window))
     .min(max_bytes)
+}
+
+/// Upper bound on one revision's unpacked text length in a Mercurial mpatch delta stream: a
+/// null-base revision carries its whole text past the hunk header, while a delta revision can grow
+/// by at most `delta_len` bytes over its base.
+fn revision_unpacked_bound(
+  base: Node,
+  delta_len: usize,
+  seen_max: &BTreeMap<Node, u64>,
+  seed_base: &Option<(Node, Vec<u8>, [u8; 32])>,
+) -> u64 {
+  if base == NULL_NODE {
+    return to_u64(delta_len.saturating_sub(delta::HUNK_HEADER_LEN));
+  }
+  let base_len = seen_max.get(&base).copied().unwrap_or_else(|| {
+    seed_base
+      .as_ref()
+      .map_or(0, |(_, text, _)| to_u64(text.len()))
+  });
+  base_len.saturating_add(to_u64(delta_len))
+}
+
+/// Derived: per-item heap struct overhead for one manifest work/done pair.
+fn manifest_item_overhead() -> u64 {
+  to_u64(
+    core::mem::size_of::<BatchWork>()
+      .saturating_add(core::mem::size_of::<ManifestWork>())
+      .saturating_add(core::mem::size_of::<BatchDone>())
+      .saturating_add(core::mem::size_of::<ManifestDone>()),
+  )
+}
+
+/// Derived: per-item heap struct overhead for one file-revision work/done pair.
+fn file_rev_item_overhead() -> u64 {
+  to_u64(
+    core::mem::size_of::<BatchWork>()
+      .saturating_add(core::mem::size_of::<FileRevWork>())
+      .saturating_add(core::mem::size_of::<BatchDone>())
+      .saturating_add(core::mem::size_of::<FileRevDone>()),
+  )
+}
+
+/// Footprint estimate (bytes) of one [`FileGroupWork`] across its copied input deltas, optional
+/// seed base, path copies, struct overhead, and upper-bounded unpacked output (`unpacked_cap`).
+fn file_group_memory(
+  (raw_bytes, unpacked_cap, rev_count): (u64, u64, usize),
+  (path_len, seed_len): (usize, usize),
+) -> u64 {
+  let rev_overhead = to_u64(rev_count).saturating_mul(to_u64(
+    core::mem::size_of::<FileDeltaSpec>().saturating_add(core::mem::size_of::<FileGroupRevDone>()),
+  ));
+  let group_overhead = to_u64(
+    core::mem::size_of::<BatchWork>()
+      .saturating_add(core::mem::size_of::<FileGroupWork>())
+      .saturating_add(core::mem::size_of::<BatchDone>())
+      .saturating_add(core::mem::size_of::<FileGroupDone>()),
+  );
+  raw_bytes
+    .saturating_add(to_u64(seed_len))
+    .saturating_add(unpacked_cap)
+    .saturating_add(to_u64(path_len).saturating_mul(2))
+    .saturating_add(group_overhead)
+    .saturating_add(rev_overhead)
 }
 
 impl Intake {
@@ -774,12 +842,13 @@ impl Intake {
       let Some(place) = whole_place(revision.base, revision.data, place) else {
         break;
       };
-      if !items.is_empty() && total_bytes.saturating_add(text_u64) > max_bytes {
+      let work_bytes = text_u64.saturating_add(to_u64(batch_item_overhead()));
+      if !items.is_empty() && total_bytes.saturating_add(work_bytes) > max_bytes {
         break;
       }
       let idx_in_batch = items.len();
       batch_idx.insert(revision.node, idx_in_batch);
-      total_bytes = total_bytes.saturating_add(text_u64);
+      total_bytes = total_bytes.saturating_add(work_bytes);
       items.push(ChangelogWork {
         meta: rev_meta(&revision),
         place,
@@ -790,7 +859,7 @@ impl Intake {
       });
       at = at.saturating_add(1);
     }
-    (items.len() >= 2).then(|| {
+    (items.len() >= MIN_BATCH_ITEMS).then(|| {
       items
         .into_iter()
         .map(|work| BatchWork::Changelog(Box::new(work)))
@@ -839,25 +908,31 @@ impl Intake {
       let Some(place) = whole_place(revision.base, revision.data, place) else {
         break;
       };
-      if !items.is_empty() && total_bytes.saturating_add(text_u64) > max_bytes {
-        break;
-      }
       let base_matches_prev = prev_node.is_some_and(|prev| prev == revision.base);
-      let prev_for_delta = if !base_matches_prev {
+      let prev_slice = if !base_matches_prev {
         prev_node.and_then(|pnode| {
           let bytes = items
             .last()
             .map(|w| w.text.as_slice())
             .or_else(|| initial_prev.as_ref().map(|(_, text)| text.as_ref()))?;
-          Some((pnode, bytes.to_vec()))
+          Some((pnode, bytes))
         })
       } else {
         None
       };
+      let prev_bytes = prev_slice.map_or(0, |(_, bytes)| to_u64(bytes.len()));
+      let work_bytes = text_u64
+        .saturating_add(to_u64(revision.data.len()))
+        .saturating_add(prev_bytes)
+        .saturating_add(manifest_item_overhead());
+      if !items.is_empty() && total_bytes.saturating_add(work_bytes) > max_bytes {
+        break;
+      }
+      let prev_for_delta = prev_slice.map(|(pnode, bytes)| (pnode, bytes.to_vec()));
       let idx_in_batch = items.len();
       batch_idx.insert(revision.node, idx_in_batch);
       prev_node = Some(revision.node);
-      total_bytes = total_bytes.saturating_add(text_u64);
+      total_bytes = total_bytes.saturating_add(work_bytes);
       items.push(ManifestWork {
         meta: rev_meta(&revision),
         place,
@@ -873,7 +948,7 @@ impl Intake {
       });
       at = at.saturating_add(1);
     }
-    (items.len() >= 2).then(|| {
+    (items.len() >= MIN_BATCH_ITEMS).then(|| {
       items
         .into_iter()
         .map(|work| BatchWork::Manifest(Box::new(work)))
@@ -901,7 +976,8 @@ impl Intake {
     Some(Some((row.node, Cow::Owned(text))))
   }
 
-  /// Prepares consecutive self-contained file groups for parallel delta-apply + SHA-1DC + BLAKE3.
+  /// Prepares consecutive self-contained file groups for parallel delta-apply + SHA-1DC + BLAKE3,
+  /// keeping combined input and upper-bounded unpacked output strictly within `max_bytes`.
   fn prepare_file_groups_batch<S: Source + ?Sized>(
     &self,
     payload: &S,
@@ -912,7 +988,7 @@ impl Intake {
   ) -> Option<Vec<BatchWork>> {
     let mut groups: Vec<BatchWork> = Vec::new();
     let mut batch_paths: BTreeSet<&[u8]> = BTreeSet::new();
-    let mut raw_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
     let mut file = start_file;
     while groups.len() < max_items {
       let Some((name, revisions)) = self.frame.0.files.get(file).cloned() else {
@@ -924,7 +1000,7 @@ impl Intake {
       if audit(path).is_err() || revisions.is_empty() || !batch_paths.insert(path) {
         break;
       }
-      let Some((work, group_raw)) = self.build_file_group_work(
+      let Some((work, unpacked_cap, work_mem)) = self.build_file_group_work(
         payload,
         store,
         admission.left(),
@@ -933,15 +1009,17 @@ impl Intake {
       ) else {
         break;
       };
-      // A multi-revision file whose deltas exceed one shard's share splits better across all
-      // shards via `prepare_file_revs_batch` than running serially on one worker shard.
-      if work.revisions.len() >= 2 && group_raw > shard_share {
+      // A multi-revision file whose unpacked texts exceed one shard's share (or the batch budget)
+      // splits across all shards via `prepare_file_revs_batch` rather than running on one shard.
+      if work.revisions.len() >= MIN_BATCH_ITEMS
+        && (unpacked_cap > shard_share || work_mem > max_bytes)
+      {
         break;
       }
-      if !groups.is_empty() && raw_bytes.saturating_add(group_raw) > max_bytes {
+      if !groups.is_empty() && total_bytes.saturating_add(work_mem) > max_bytes {
         break;
       }
-      raw_bytes = raw_bytes.saturating_add(group_raw);
+      total_bytes = total_bytes.saturating_add(work_mem);
       groups.push(BatchWork::FileGroup(Box::new(work)));
       file = file.saturating_add(1);
     }
@@ -951,7 +1029,7 @@ impl Intake {
     let single_rev_only = groups.len() == 1
       && matches!(
         groups.first(),
-        Some(BatchWork::FileGroup(group)) if group.revisions.len() < 2
+        Some(BatchWork::FileGroup(group)) if group.revisions.len() < MIN_BATCH_ITEMS
       );
     (!single_rev_only).then_some(groups)
   }
@@ -962,12 +1040,12 @@ impl Intake {
     &self,
     log: Log<'_>,
     revision: &Revision<'_>,
-    seen: &BTreeSet<Node>,
+    seen: &BTreeMap<Node, u64>,
     log_empty: bool,
     store: &ContentStore,
   ) -> bool {
     if revision.flags != 0
-      || seen.contains(&revision.node)
+      || seen.contains_key(&revision.node)
       || (!log_empty && self.taker.fork.rev(store, log, &revision.node).is_some())
       || !self.taker.has_changelog_link(&revision.link, store)
     {
@@ -975,13 +1053,14 @@ impl Intake {
     }
     [revision.p1, revision.p2].into_iter().all(|parent| {
       parent == NULL_NODE
-        || seen.contains(&parent)
+        || seen.contains_key(&parent)
         || (!log_empty && self.taker.fork.rev(store, log, &parent).is_some())
     })
   }
 
   /// Packages one file group into [`FileGroupWork`] if every revision in it is new, well-linked,
-  /// and resolves cleanly within the group (or against one resident fork base).
+  /// and resolves cleanly within the group (or against one resident fork base). Returns the work
+  /// item, its exact mpatch unpacked output upper bound, and its total memory footprint.
   fn build_file_group_work<S: Source + ?Sized>(
     &self,
     payload: &S,
@@ -989,19 +1068,20 @@ impl Intake {
     room_left: u64,
     (file_idx, path, revisions): (usize, &[u8], &Range<usize>),
     (max_item_bytes, max_group_bytes): (u64, u64),
-  ) -> Option<(FileGroupWork, u64)> {
+  ) -> Option<(FileGroupWork, u64, u64)> {
     let log = Log::File(path);
     let log_empty = self.taker.log_empty_at_start(log);
-    let mut seen: BTreeSet<Node> = BTreeSet::new();
+    let mut seen_max: BTreeMap<Node, u64> = BTreeMap::new();
     let mut specs: Vec<FileDeltaSpec> = Vec::with_capacity(revisions.len());
     let mut seed_base: Option<(Node, Vec<u8>, [u8; 32])> = None;
     let mut raw_bytes: u64 = 0;
+    let mut unpacked_cap: u64 = 0;
     for at in 0..revisions.len() {
       let (revision, place) = self.frame.placed(payload, revisions, at).ok()??;
-      if !self.file_group_rev_eligible(log, &revision, &seen, log_empty, store) {
+      if !self.file_group_rev_eligible(log, &revision, &seen_max, log_empty, store) {
         return None;
       }
-      if revision.base != NULL_NODE && !seen.contains(&revision.base) {
+      if revision.base != NULL_NODE && !seen_max.contains_key(&revision.base) {
         if log_empty {
           return None;
         }
@@ -1016,7 +1096,10 @@ impl Intake {
           seed_base = Some((revision.base, text, id));
         }
       }
-      seen.insert(revision.node);
+      let rev_bound =
+        revision_unpacked_bound(revision.base, revision.data.len(), &seen_max, &seed_base);
+      seen_max.insert(revision.node, rev_bound);
+      unpacked_cap = unpacked_cap.saturating_add(rev_bound);
       raw_bytes = raw_bytes.saturating_add(to_u64(revision.data.len()));
       specs.push(FileDeltaSpec {
         at,
@@ -1027,17 +1110,23 @@ impl Intake {
         last_on_base: self.frame.last_on_base(revisions, at),
       });
     }
+    let seed_len = seed_base.as_ref().map_or(0, |(_, text, _)| text.len());
+    let work_mem = file_group_memory(
+      (raw_bytes, unpacked_cap, specs.len()),
+      (path.len(), seed_len),
+    );
     Some((
       FileGroupWork {
         file_idx,
         path: path.to_vec(),
         max_item_bytes,
-        max_group_bytes,
+        max_group_bytes: unpacked_cap.min(max_group_bytes),
         room_left,
         seed_base,
         revisions: specs,
       },
-      raw_bytes,
+      unpacked_cap,
+      work_mem,
     ))
   }
 
@@ -1088,13 +1177,18 @@ impl Intake {
       let Some(place) = whole_place(revision.base, revision.data, place) else {
         break;
       };
-      if !items.is_empty() && total_bytes.saturating_add(text_u64) > max_bytes {
+      let based_later = self.frame.based_later(revisions, at);
+      let extra_kept = if based_later { text_u64 } else { 0 };
+      let work_bytes = text_u64
+        .saturating_add(extra_kept)
+        .saturating_add(to_u64(path.len()))
+        .saturating_add(file_rev_item_overhead());
+      if !items.is_empty() && total_bytes.saturating_add(work_bytes) > max_bytes {
         break;
       }
-      let based_later = self.frame.based_later(revisions, at);
       let idx_in_batch = items.len();
       batch_idx.insert(revision.node, idx_in_batch);
-      total_bytes = total_bytes.saturating_add(text_u64);
+      total_bytes = total_bytes.saturating_add(work_bytes);
       let is_last_in_group = at.saturating_add(1) >= revisions.len();
       items.push(FileRevWork {
         file_idx,
@@ -1118,7 +1212,7 @@ impl Intake {
     for (idx, item) in items.iter_mut().enumerate() {
       item.keep_text = item.based_later || (idx == last_idx && !item.is_last_in_group);
     }
-    (items.len() >= 2).then(|| {
+    (items.len() >= MIN_BATCH_ITEMS).then(|| {
       items
         .into_iter()
         .map(|work| BatchWork::FileRev(Box::new(work)))
@@ -1278,6 +1372,9 @@ impl Taker {
   ) -> Result<(), Refused> {
     let mut trial = *admission;
     trial.charge_items::<(Node, Node)>(2)?;
+    if !self.known_changesets.contains(&done.meta.node) {
+      trial.charge_items::<Node>(1)?;
+    }
     let next_rev = self
       .next_rev
       .unwrap_or_else(|| self.fork.len(store, Log::Changelog));
@@ -1359,6 +1456,9 @@ impl Taker {
       .unwrap_or_else(|| self.fork.len(store, Log::Manifest));
     let logged = self.logged_of(Log::Manifest, next_rev, &mut trial)?;
     trial.charge_items::<Node>(1)?;
+    if !self.known_manifests.contains(&done.meta.node) {
+      trial.charge_items::<Node>(1)?;
+    }
     trial.charge_items::<KeptText>(1)?;
     trial.charge(to_u64(MANIFEST_PATH.len()))?;
     let base = resolve_base_identity(done.meta.base, done.base_identity, batch_identities);
@@ -1432,6 +1532,7 @@ impl Taker {
           prev_node,
           prev_text,
           prev_id.filter(|(n, _)| *n == prev_node).map(|(_, id)| id),
+          admission.left(),
           &mut self.spares,
         );
       } else {
@@ -1456,7 +1557,7 @@ impl Taker {
     (store, admission): (&mut ContentStore, &mut Admission),
   ) -> Result<bool, Refused> {
     if self.path.is_none() {
-      admission.charge(to_u64(group.path.len()))?;
+      self.charge_open_file_path(&group.path, admission)?;
       self.path = Some(group.path.clone());
     }
     let log = Log::File(&group.path);
@@ -1522,7 +1623,7 @@ impl Taker {
       return Err(fault);
     }
     if let Some(resume) = group.resume {
-      self.restore_file_resume(resume, group.file_idx);
+      self.restore_file_resume(resume, group.file_idx, admission.left());
       return Ok(false);
     }
     self.enter(Stage::Files {
@@ -1533,7 +1634,7 @@ impl Taker {
   }
 
   /// Restores `self.last` and `self.cache` when a worker file group stops early mid-file.
-  fn restore_file_resume(&mut self, resume: FileGroupResume, file_idx: usize) {
+  fn restore_file_resume(&mut self, resume: FileGroupResume, file_idx: usize, room_left: u64) {
     if let Some((_, old)) = self.last.take() {
       self.spares.give(old);
     }
@@ -1548,7 +1649,7 @@ impl Taker {
     for (node, text, id) in resume.cached {
       self
         .cache
-        .put_with_identity(node, text, Some(id), &mut self.spares);
+        .put_with_identity(node, text, Some(id), room_left, &mut self.spares);
     }
     self.stage = Stage::Files {
       file: file_idx,
@@ -1564,7 +1665,7 @@ impl Taker {
     (store, admission): (&mut ContentStore, &mut Admission),
   ) -> Result<(), Refused> {
     if self.path.is_none() {
-      admission.charge(to_u64(done.path.len()))?;
+      self.charge_open_file_path(&done.path, admission)?;
       self.path = Some(done.path.clone());
     }
     let path = done.path;
@@ -1638,6 +1739,7 @@ impl Taker {
           prev_node,
           prev_text,
           prev_id.filter(|(n, _)| *n == prev_node).map(|(_, id)| id),
+          admission.left(),
           &mut self.spares,
         );
       } else {

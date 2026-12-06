@@ -54,7 +54,7 @@ use crate::{Admission, NULL_NODE, Node, changeset, delta, filerev, manifest, nod
 #[path = "intake_batch.rs"]
 mod batch;
 
-pub use batch::{BatchDone, BatchWork, verify_batch_item};
+pub use batch::{BatchDone, BatchWork, batch_item_overhead, verify_batch_item};
 
 /// Why an intake was refused; its caller gives its fork back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,9 +441,10 @@ impl Intake {
     }
   }
 
-  /// Raises the batched base-cache bound once the server has admitted the push's known need.
-  pub fn grow_cache_bound(&mut self, bound: u64) {
-    self.taker.cache.grow_bound(bound);
+  /// Bounds the batched base-cache to `bound` bytes once the server has sized the push's segment
+  /// and admission budget.
+  pub fn set_cache_bound(&mut self, bound: u64) {
+    self.taker.cache.set_bound(bound, &mut self.taker.spares);
   }
 
   /// Whether the target index held zero rows when this intake began (`S7c1`).
@@ -466,10 +467,15 @@ impl Intake {
     let each = to_u64(size_of::<Node>().saturating_add(size_of::<KeptText>()));
     let kept = |count: usize, path: u64| to_u64(count).saturating_mul(each.saturating_add(path));
     let changelog = framed.changelog.len();
-    let changesets = kept(changelog, to_u64(CHANGELOG_PATH.len())).saturating_add(
-      to_u64(changelog).saturating_mul(to_u64(size_of::<(Node, Node)>().saturating_mul(2))),
-    );
-    let manifests = kept(framed.manifests.len(), to_u64(MANIFEST_PATH.len()));
+    let changesets = kept(changelog, to_u64(CHANGELOG_PATH.len()))
+      .saturating_add(
+        to_u64(changelog).saturating_mul(to_u64(size_of::<(Node, Node)>().saturating_mul(2))),
+      )
+      // Push-local `known_changesets` membership entry per changeset.
+      .saturating_add(to_u64(changelog).saturating_mul(to_u64(size_of::<Node>())));
+    let manifests = kept(framed.manifests.len(), to_u64(MANIFEST_PATH.len()))
+      // Push-local `known_manifests` membership entry per manifest.
+      .saturating_add(to_u64(framed.manifests.len()).saturating_mul(to_u64(size_of::<Node>())));
     let logs = to_u64(2usize.saturating_add(framed.files.len()))
       .saturating_mul(to_u64(size_of::<(LogOf, u32)>()));
     // Each file revision once more for the new manifests awaiting it ([`Taker::awaited`]): its path and node, however
@@ -484,8 +490,10 @@ impl Intake {
         .saturating_add(
           to_u64(revisions.len()).saturating_mul(awaited.saturating_add(path.saturating_mul(2))),
         )
-        // Its path twice: as its group opens (`Taker::files`) and as its log is noted (`logged_of`).
+        // Its path twice: as its group opens (`Taker::files`) and as its log is noted (`logged_of`),
+        // plus one `prior_file_paths` entry (`Vec<u8>` header + path bytes) when `repo_empty_at_start`.
         .saturating_add(path.saturating_mul(2))
+        .saturating_add(to_u64(size_of::<Vec<u8>>()).saturating_add(path))
     });
     changesets
       .saturating_add(manifests)
@@ -814,31 +822,15 @@ impl BaseCache {
     }
   }
 
-  /// Raises the byte bound when the push's admission grows after `Intake::begin`.
-  fn grow_bound(&mut self, bound: u64) {
-    self.bound = self.bound.max(bound);
+  /// Sets the byte bound and evicts oldest entries if already above `bound`.
+  fn set_bound(&mut self, bound: u64, spares: &mut Spares) {
+    self.bound = bound;
+    self.evict_to(bound, spares);
   }
 
-  /// Pre-computed BLAKE3 identity of a cached node, if kept.
-  fn identity(&self, node: &Node) -> Option<[u8; 32]> {
-    self.identities.get(node).copied()
-  }
-
-  /// Keeps `text` as `node`'s with an optional pre-computed BLAKE3 identity, letting the oldest go
-  /// until it fits, each text let go handed to `spares`; a text past the bound alone is not kept.
-  fn put_with_identity(
-    &mut self,
-    node: Node,
-    text: Vec<u8>,
-    identity: Option<[u8; 32]>,
-    spares: &mut Spares,
-  ) {
-    let len = to_u64(text.len());
-    if len > self.bound || self.held.contains_key(&node) {
-      spares.give(text);
-      return;
-    }
-    while self.bytes.saturating_add(len) > self.bound {
+  /// Evicts oldest cached entries until `self.bytes <= limit`.
+  fn evict_to(&mut self, limit: u64, spares: &mut Spares) {
+    while self.bytes > limit {
       let Some(oldest) = self.order.pop_front() else {
         break;
       };
@@ -848,6 +840,31 @@ impl BaseCache {
         spares.give(gone);
       }
     }
+  }
+
+  /// Pre-computed BLAKE3 identity of a cached node, if kept.
+  fn identity(&self, node: &Node) -> Option<[u8; 32]> {
+    self.identities.get(node).copied()
+  }
+
+  /// Keeps `text` as `node`'s with an optional pre-computed BLAKE3 identity within
+  /// `self.bound.min(room_left)`, letting the oldest go until it fits, each text let go handed to
+  /// `spares`; a text past the bound alone is not kept.
+  fn put_with_identity(
+    &mut self,
+    node: Node,
+    text: Vec<u8>,
+    identity: Option<[u8; 32]>,
+    room_left: u64,
+    spares: &mut Spares,
+  ) {
+    let limit = self.bound.min(room_left);
+    let len = to_u64(text.len());
+    if len > limit || self.held.contains_key(&node) {
+      spares.give(text);
+      return;
+    }
+    self.evict_to(limit.saturating_sub(len), spares);
     self.bytes = self.bytes.saturating_add(len);
     self.order.push_back(node);
     self.held.insert(node, text);
@@ -1621,7 +1638,7 @@ impl Taker {
         Err(wanted) => return Ok(Stepped::Wanted(wanted.range)),
       };
       audit(path)?;
-      admission.charge(to_u64(path.len()))?;
+      self.charge_open_file_path(path, admission)?;
       self.path = Some(path.to_vec());
       return Ok(Stepped::More);
     };
@@ -1774,6 +1791,20 @@ impl Taker {
     }
   }
 
+  /// Charges `admission` for opening file group `path`, including its `prior_file_paths` entry
+  /// (`Vec<u8>` header plus path bytes) when `repo_empty_at_start` is true and `path` has not been
+  /// recorded yet.
+  fn charge_open_file_path(&self, path: &[u8], admission: &mut Admission) -> Result<(), Refused> {
+    let mut trial = *admission;
+    trial.charge(to_u64(path.len()))?;
+    if self.repo_empty_at_start && !self.prior_file_paths.contains(path) {
+      trial.charge_items::<Vec<u8>>(1)?;
+      trial.charge(to_u64(path.len()))?;
+    }
+    *admission = trial;
+    Ok(())
+  }
+
   /// Records a passed-over revision (from `seen_revision`): `held == true` means it was already in
   /// the fork before this push (a changelog node is noted among `held_changesets`).
   fn record_passed_over(
@@ -1783,6 +1814,16 @@ impl Taker {
     held: bool,
     admission: &mut Admission,
   ) -> Result<(), Refused> {
+    let mut trial = *admission;
+    let charge_known = (log == Log::Changelog && !self.known_changesets.contains(&node))
+      || (log == Log::Manifest && !self.known_manifests.contains(&node));
+    if charge_known {
+      trial.charge_items::<Node>(1)?;
+    }
+    if held && log == Log::Changelog {
+      trial.charge_items::<Node>(1)?;
+    }
+    *admission = trial;
     self.intaken.passed_over = self.intaken.passed_over.saturating_add(1);
     if log == Log::Changelog {
       self.known_changesets.insert(node);
@@ -1790,7 +1831,6 @@ impl Taker {
       self.known_manifests.insert(node);
     }
     if held && log == Log::Changelog {
-      admission.charge_items::<Node>(1)?;
       self.intaken.held_changesets.push(node);
     }
     Ok(())
@@ -2124,6 +2164,9 @@ impl Taker {
       Log::File(path) => path,
     };
     trial.charge_items::<Node>(1)?;
+    if log == Log::Manifest && !self.known_manifests.contains(&revision.node) {
+      trial.charge_items::<Node>(1)?;
+    }
     trial.charge_items::<KeptText>(1)?;
     trial.charge(to_u64(path.len()))?;
     // A file revision taken a window a step carries its framing alone: its length is the whole text's.
@@ -2290,8 +2333,8 @@ impl Taker {
   }
 
   /// Reads `text` as `log`'s reader reads it, charging `admission` what noting it will hold: a changeset's manifest; a
-  /// manifest's or a file revision's link a changeset the fork holds, a manifest's entries read, a file revision's block
-  /// split. Nothing is noted until [`Taker::apply_read`] takes what it found.
+  /// manifest's entries read; a file revision's block split. Callers validate non-changelog links first via
+  /// [`Taker::charge_read`]. Nothing is noted until [`Taker::apply_read`] takes what it found.
   fn read_of(
     &self,
     log: Log<'_>,
@@ -2306,17 +2349,10 @@ impl Taker {
         .and_then(|read| read.manifest_node())
         .map_err(|fault| Unverified::Changeset { node, fault })?;
       admission.charge_items::<(Node, Node)>(2)?;
+      if !self.known_changesets.contains(&node) {
+        admission.charge_items::<Node>(1)?;
+      }
       return Ok(ReadAs::Changeset { node, manifest });
-    }
-    if !self.has_changelog_link(&revision.link, store) {
-      return Err(
-        Unverified::UnknownLink {
-          log: log_of(log),
-          node,
-          link: revision.link,
-        }
-        .into(),
-      );
     }
     match log {
       Log::File(path) => {

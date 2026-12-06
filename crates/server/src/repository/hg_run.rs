@@ -246,7 +246,7 @@ pub(crate) struct Run {
   /// The bytes of its landed segments' file texts still in the content store (kept, less what their let-go freed): what
   /// `hg_push::PUSH_HELD_HIGH_BYTES` adds to the push's admission held.
   texts_resident: u64,
-  /// The push's admission held as its latest segment landed (`hg_push::segments_landed`).
+  /// The push's admission held as its latest segment landed (`hg_push::segments_pipelined`).
   admission_held: u64,
   /// Each landed segment as its segment list names it (ruling R): its sequence, and its `Record` and `Payload` by
   /// identity and length, each homed in the region before the segment landed.
@@ -753,10 +753,19 @@ impl HeldSegment {
       .disk
       .forget(self.header.repository, self.header.sequence)
       .await;
-    let _ = crate::state::with_state(|state| match forgot {
+    if crate::state::with_state(|state| match forgot {
       Ok(dropped) => state.count(RUN_ROWS_FORGOTTEN, dropped),
       Err(_) => state.count(RUN_ROWS_UNFORGOTTEN, 1),
-    });
+    })
+    .is_none()
+    {
+      slates_machine::log_line!(
+        "slates-server: detached hg segment forget ended after shard state went away \
+         (sequence={}, ok={})",
+        self.header.sequence,
+        forgot.is_ok()
+      );
+    }
   }
 }
 

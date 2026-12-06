@@ -146,7 +146,7 @@ pub fn compute_prefixed(
 }
 
 /// Decodes forty hexadecimal digits against `lut` without branching per digit.
-fn decode_hex(field: &[u8], lut: &[u8; 256]) -> Option<Node> {
+fn decode_hex(field: &[u8], lut: &[u8; HEX_TABLE_LEN]) -> Option<Node> {
   let (pairs, odd) = field.as_chunks::<2>();
   if !odd.is_empty() || pairs.len() != NODE_LEN {
     return None;

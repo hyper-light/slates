@@ -5,7 +5,7 @@
 //! about 3.8 s of a 15.4 s stream, main's run 1 of 2026-11-27 19:39).
 //!
 //! **Where it lands.** A push's fork just before its landing ([`size_fork`] from `hg_push::land`, after any re-base, so
-//! the rows are the fork's own), its segments' chunk lengths noted as each lands (`hg_push::segment_landed`) and the
+//! the rows are the fork's own), its segments' chunk lengths noted as each lands (`hg_push::sized_noted`) and the
 //! rest compressed once there; a made changeset's fork before its changeset is made (`hg_made::prepared`); an import's
 //! index before it is placed, its segments' chunk lengths noted as each lands (`hg_import::land`).
 //!
