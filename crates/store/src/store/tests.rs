@@ -16741,6 +16741,67 @@ fn s4_r6_open_readonly_checked(dir: &Path, expected_seqs: &[u64]) -> Store {
   store
 }
 
+/// Reopens `dir` cleanly (`0` barriers on open, `scrub()`, idle `sync()`, and `land_buffered()`),
+/// lands `next_seq` with `payload`, and asserts `1` barrier on batch `Store::sync()`, returning
+/// the new durable end.
+fn s4_r6_assert_clean_reopen_and_land(
+  dir: &Path,
+  expected_seqs: &[u64],
+  expected_end: u64,
+  next_seq: u64,
+  payload: &[u8],
+  staging: &Staging,
+) -> u64 {
+  let mut store = s4_r6_open_readonly_checked(dir, expected_seqs);
+  let gid = store.grant().id;
+  assert_eq!(store.durable_end(), expected_end);
+  assert_eq!(store.sync().unwrap(), expected_end);
+  assert_eq!(store.log_sync_barriers(), 0);
+  let landed = store
+    .land_buffered(
+      s4_header(gid, 1, next_seq, 1),
+      &[(SectionKind::Payload, Contents::Bytes(payload))],
+      staging,
+    )
+    .unwrap();
+  assert_eq!(
+    (landed.offset, store.log_sync_barriers()),
+    (expected_end, 0)
+  );
+  assert_eq!(store.sync().unwrap(), landed.end());
+  assert_eq!(store.log_sync_barriers(), 1);
+  landed.end()
+}
+
+/// Corrupts the final byte of `LOG_FILE` in `dir` to a non-zero value and asserts that reopening
+/// stays read-only while the first `land_buffered()` pays `1` clearing barrier before the batch
+/// `Store::sync()` barrier (`2` total).
+fn s4_r6_assert_partial_tail_clears_before_write(
+  dir: &Path,
+  expected_seqs: &[u64],
+  next_seq: u64,
+  staging: &Staging,
+) {
+  let log_path = dir.join(LOG_FILE);
+  let mut partial = s4_read_file_bytes(&log_path);
+  let last = partial.len() - 1;
+  partial[last] = 0x42;
+  s4_write_file_bytes(&log_path, &partial);
+
+  let mut store = s4_r6_open_readonly_checked(dir, expected_seqs);
+  let gid = store.grant().id;
+  let landed = store
+    .land_buffered(
+      s4_header(gid, 1, next_seq, 1),
+      &[(SectionKind::Payload, Contents::Bytes(&[0xAAu8; 64]))],
+      staging,
+    )
+    .unwrap();
+  assert_eq!(store.log_sync_barriers(), 1);
+  assert_eq!(store.sync().unwrap(), landed.end());
+  assert_eq!(store.log_sync_barriers(), 2);
+}
+
 /// Verifies the cleared 48-byte stale-fence case at the `Store` level: corrupting 1 byte of the
 /// EOF `SLSF` fence clears once (`1` barrier -> 48 zero bytes), and reopening pays `0` on idle
 /// `Store::sync()` and `1` on `land_buffered + Store::sync()`.
@@ -16791,20 +16852,8 @@ fn s4_r6_assert_store_cleared_stale_fence(staging: &Staging) {
   );
 
   // Session 3 reopens the all-zero 48-byte tail with 0 idle barriers and 1 batch barrier.
-  let mut store3 = s4_r6_open_readonly_checked(dir.path(), &[1, 2]);
-  let gid = store3.grant().id;
-  assert_eq!(store3.sync().unwrap(), synced_end);
-  assert_eq!(store3.log_sync_barriers(), 0);
-  let r3 = store3
-    .land_buffered(
-      s4_header(gid, 1, 3, 1),
-      &[(SectionKind::Payload, Contents::Bytes(&[0x33u8; 128]))],
-      staging,
-    )
-    .unwrap();
-  assert_eq!((r3.offset, store3.log_sync_barriers()), (synced_end, 0));
-  assert_eq!(store3.sync().unwrap(), r3.end());
-  assert_eq!(store3.log_sync_barriers(), 1);
+  let _ =
+    s4_r6_assert_clean_reopen_and_land(dir.path(), &[1, 2], synced_end, 3, &[0x33u8; 128], staging);
 }
 
 /// S4 R6 Store-level polish (P3 — `restale_store`): Do: seed a faulted stale post-cut tail, clear
@@ -16845,44 +16894,19 @@ fn s4_r6_store_reopen_after_cleared_stale_tail_is_clean_and_readonly() {
 
   // Sessions 3..=5: 0 barriers on open+scrub, 0 on idle sync(), 1 on land_buffered + sync().
   let mut expected = vec![1u64, 2, 3, 4];
+  let mut end = r5_offset;
   for next_seq in 5u64..=7 {
-    let mut store = s4_r6_open_readonly_checked(dir.path(), &expected);
-    let gid = store.grant().id;
-    let end = store.durable_end();
-    assert_eq!(store.sync().unwrap(), end);
-    assert_eq!(store.log_sync_barriers(), 0);
-    let landed = store
-      .land_buffered(
-        s4_header(gid, 1, next_seq, 1),
-        &[(SectionKind::Payload, Contents::Bytes(&[0x99u8; 64]))],
-        &staging,
-      )
-      .unwrap();
-    assert_eq!((landed.offset, store.log_sync_barriers()), (end, 0));
-    assert_eq!(store.sync().unwrap(), landed.end());
-    assert_eq!(store.log_sync_barriers(), 1);
+    end = s4_r6_assert_clean_reopen_and_land(
+      dir.path(),
+      &expected,
+      end,
+      next_seq,
+      &[0x99u8; 64],
+      &staging,
+    );
     expected.push(next_seq);
   }
 
-  // Partially zeroed tail (single non-zero byte at EOF - 1) still clears before write.
-  let mut partial = s4_read_file_bytes(&log_path);
-  let last = partial.len() - 1;
-  partial[last] = 0x42;
-  s4_write_file_bytes(&log_path, &partial);
-  {
-    let mut store = s4_r6_open_readonly_checked(dir.path(), &expected);
-    let gid = store.grant().id;
-    let landed = store
-      .land_buffered(
-        s4_header(gid, 1, 8, 1),
-        &[(SectionKind::Payload, Contents::Bytes(&[0xAAu8; 64]))],
-        &staging,
-      )
-      .unwrap();
-    assert_eq!(store.log_sync_barriers(), 1);
-    assert_eq!(store.sync().unwrap(), landed.end());
-    assert_eq!(store.log_sync_barriers(), 2);
-  }
-
+  s4_r6_assert_partial_tail_clears_before_write(dir.path(), &expected, 8, &staging);
   s4_r6_assert_store_cleared_stale_fence(&staging);
 }
