@@ -231,129 +231,233 @@ impl BroughtBack {
   }
 }
 
-/// Computes `(offset, expected_len)` for every [`slates_store::store::PIECE_BYTES`] chunk
-/// covering `start..end`.
-fn piece_offsets(start: u64, end: u64) -> Vec<(u64, usize)> {
+/// Derived: maximum concurrent `StoreHandle::piece` requests kept in flight while bringing back
+/// one content window — one full window's worth of [`slates_store::store::PIECE_BYTES`] chunks,
+/// capped at [`slates_archive::format::CHUNK_PAGES`] so oversized custom windows never flood the
+/// store owner's bounded queue or hold unbounded ready pieces in channel buffers (R3).
+fn piece_pipeline_bound(window_bytes: usize) -> usize {
+  let cap = usize::try_from(slates_archive::format::CHUNK_PAGES)
+    .unwrap_or(1)
+    .max(1);
+  let per_window = window_bytes
+    .div_ceil(slates_store::store::PIECE_BYTES.max(1))
+    .max(1);
+  slates_machine::derived!(
+    per_window.min(cap),
+    "min(ceil(window_bytes / PIECE_BYTES), CHUNK_PAGES)",
+    [
+      "ContentStore::window",
+      "slates_store::store::PIECE_BYTES",
+      "slates_archive::format::CHUNK_PAGES"
+    ]
+  )
+  .value
+}
+
+/// One scheduled piece within a window read: absolute pack offset, destination offset inside the
+/// pre-sized window buffer, and expected byte length.
+#[derive(Clone, Copy)]
+struct PieceSpec {
+  at: u64,
+  dst: usize,
+  want: usize,
+}
+
+/// Computes [`PieceSpec`] entries for every [`slates_store::store::PIECE_BYTES`] chunk covering
+/// `start..end`.
+fn piece_specs(start: u64, end: u64) -> Vec<PieceSpec> {
   let step = u64::try_from(slates_store::store::PIECE_BYTES)
     .unwrap_or(1)
     .max(1);
-  let mut offsets = Vec::new();
+  let mut specs = Vec::new();
   let mut at = start;
+  let mut dst = 0_usize;
   while at < end {
     let want = usize::try_from(end.saturating_sub(at).min(step)).unwrap_or(usize::MAX);
-    offsets.push((at, want));
+    specs.push(PieceSpec { at, dst, want });
     at = at.saturating_add(step);
+    dst = dst.saturating_add(want);
   }
-  offsets
+  specs
 }
 
-/// Type alias for one in-flight `StoreHandle::piece` future.
-type PieceFuture<'a> = core::pin::Pin<
-  Box<
-    dyn core::future::Future<Output = Result<Option<Vec<u8>>, slates_store::owner::OwnerError>>
-      + Send
-      + 'a,
-  >,
->;
+/// One currently in-flight piece future paired with its index in `specs`.
+struct InFlight<Fut> {
+  spec_idx: usize,
+  future: core::pin::Pin<Box<Fut>>,
+}
 
-/// Polls every still-pending piece future once, recording ready pieces into `out` and returning an
-/// error immediately on any owner error or missing/empty piece.
-fn poll_pending_pieces(
-  pending: &mut [Option<PieceFuture<'_>>],
-  offsets: &[(u64, usize)],
-  out: &mut [Option<Vec<u8>>],
-  remaining: &mut usize,
-  cx: &mut core::task::Context<'_>,
-) -> Result<(), ReadThroughRefused> {
-  for (idx, slot) in pending.iter_mut().enumerate() {
-    let Some(fut) = slot.as_mut() else {
-      continue;
+/// Bounded-concurrency direct-into-slot driver for [`fetch_pieces_into`].
+struct PieceFetchState<'a, Fut> {
+  specs: &'a [PieceSpec],
+  active: Vec<InFlight<Fut>>,
+  next_launch: usize,
+  max_in_flight: usize,
+  /// Earliest `(spec_idx, relative_byte_offset)` where a piece returned fewer bytes than `want`.
+  short: Option<(usize, usize)>,
+}
+
+impl<'a, Fut> PieceFetchState<'a, Fut>
+where
+  Fut: core::future::Future<Output = Result<Option<Vec<u8>>, slates_store::owner::OwnerError>>,
+{
+  fn new(specs: &'a [PieceSpec], max_in_flight: usize) -> Self {
+    let bound = max_in_flight.max(1);
+    Self {
+      specs,
+      active: Vec::with_capacity(bound.min(specs.len())),
+      next_launch: 0,
+      max_in_flight: bound,
+      short: None,
+    }
+  }
+
+  /// Upper bound on spec indices that still need to run (shrinks to `short.0` on a short piece).
+  fn launch_limit(&self) -> usize {
+    self.short.map_or(self.specs.len(), |(idx, _)| idx)
+  }
+
+  /// Launches pending piece futures until `active.len() == max_in_flight` or no specs remain.
+  fn launch_up_to_bound<F>(&mut self, spawn: &mut F)
+  where
+    F: FnMut(u64) -> Fut,
+  {
+    let limit = self.launch_limit();
+    while self.active.len() < self.max_in_flight && self.next_launch < limit {
+      if let Some(spec) = self.specs.get(self.next_launch) {
+        self.active.push(InFlight {
+          spec_idx: self.next_launch,
+          future: Box::pin(spawn(spec.at)),
+        });
+      }
+      self.next_launch = self.next_launch.saturating_add(1);
+    }
+  }
+
+  /// Polls every active piece future once, copying each completed piece directly into its exact
+  /// byte range inside `bytes` and dropping the piece immediately so no second window copy lives
+  /// in memory.
+  fn poll_active(
+    &mut self,
+    bytes: &mut [u8],
+    cx: &mut core::task::Context<'_>,
+  ) -> Result<(), ReadThroughRefused> {
+    let mut idx = 0;
+    while idx < self.active.len() {
+      let Some(slot) = self.active.get_mut(idx) else {
+        break;
+      };
+      let core::task::Poll::Ready(res) = slot.future.as_mut().poll(cx) else {
+        idx = idx.saturating_add(1);
+        continue;
+      };
+      let finished = self.active.swap_remove(idx);
+      self.apply_piece(finished.spec_idx, res, bytes)?;
+    }
+    if let Some((short_idx, _)) = self.short {
+      self.active.retain(|slot| slot.spec_idx < short_idx);
+    }
+    Ok(())
+  }
+
+  /// Copies one ready piece directly into `bytes` at `spec.dst`, recording the earliest short read.
+  fn apply_piece(
+    &mut self,
+    spec_idx: usize,
+    res: Result<Option<Vec<u8>>, slates_store::owner::OwnerError>,
+    bytes: &mut [u8],
+  ) -> Result<(), ReadThroughRefused> {
+    let Some(&spec) = self.specs.get(spec_idx) else {
+      return Ok(());
     };
-    let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) else {
-      continue;
-    };
-    *slot = None;
-    let at = offsets.get(idx).map_or(0, |(offset, _)| *offset);
     let piece = res
       .map_err(|refused| ReadThroughRefused::Owner(format!("{refused:?}")))?
       .filter(|piece| !piece.is_empty())
-      .ok_or(ReadThroughRefused::Missing { at })?;
-    if let Some(dst) = out.get_mut(idx) {
-      *dst = Some(piece);
+      .ok_or(ReadThroughRefused::Missing { at: spec.at })?;
+    let take = spec.want.min(piece.len());
+    if let (Some(dst), Some(src)) = (
+      bytes.get_mut(spec.dst..spec.dst.saturating_add(take)),
+      piece.get(..take),
+    ) {
+      dst.copy_from_slice(src);
     }
-    *remaining = remaining.saturating_sub(1);
+    if take < spec.want {
+      let short_rel = spec.dst.saturating_add(take);
+      self.short = Some(match self.short {
+        Some((prev_idx, prev_rel)) if prev_idx < spec_idx => (prev_idx, prev_rel),
+        _ => (spec_idx, short_rel),
+      });
+    }
+    Ok(())
   }
-  Ok(())
 }
 
-/// Fetches all pieces in `offsets` concurrently over `disk` so all `<= 4` piece requests for a
-/// 256 KiB window land in `slates-store` in a single batch instead of 4 sequential round-trips.
-async fn fetch_pieces_concurrent(
-  disk: &slates_store::owner::StoreHandle,
-  (identity, total_len): (slates_vcs::ContentId, u64),
-  offsets: &[(u64, usize)],
-) -> Result<Vec<Vec<u8>>, ReadThroughRefused> {
+/// Fetches every piece in `specs` directly into its exact byte range inside `bytes` with at most
+/// `max_in_flight` concurrent futures, returning `Ok(None)` when every piece arrived full or
+/// `Ok(Some(short_rel))` with the earliest short-read relative offset so the caller can truncate
+/// and resume sequentially.
+async fn fetch_pieces_into<F, Fut>(
+  specs: &[PieceSpec],
+  bytes: &mut [u8],
+  max_in_flight: usize,
+  mut spawn: F,
+) -> Result<Option<usize>, ReadThroughRefused>
+where
+  F: FnMut(u64) -> Fut,
+  Fut: core::future::Future<Output = Result<Option<Vec<u8>>, slates_store::owner::OwnerError>>,
+{
   #[cfg(test)]
   if TEST_UNANSWERED.with(core::cell::Cell::get) {
     std::future::pending::<()>().await;
   }
-  let mut pending: Vec<Option<PieceFuture<'_>>> = offsets
-    .iter()
-    .map(|&(at, _)| Some(Box::pin(disk.piece(identity.0, total_len, at)) as PieceFuture<'_>))
-    .collect();
-  let mut out: Vec<Option<Vec<u8>>> = vec![None; offsets.len()];
-  let mut remaining = offsets.len();
+  let mut state = PieceFetchState::new(specs, max_in_flight);
   core::future::poll_fn(|cx| {
-    if let Err(err) = poll_pending_pieces(&mut pending, offsets, &mut out, &mut remaining, cx) {
-      return core::task::Poll::Ready(Err(err));
-    }
-    if remaining == 0 {
-      let pieces = core::mem::take(&mut out).into_iter().flatten().collect();
-      core::task::Poll::Ready(Ok(pieces))
-    } else {
-      core::task::Poll::Pending
+    loop {
+      let launched_before = state.next_launch;
+      state.launch_up_to_bound(&mut spawn);
+      let active_before = state.active.len();
+      if let Err(err) = state.poll_active(bytes, cx) {
+        return core::task::Poll::Ready(Err(err));
+      }
+      let limit = state.launch_limit();
+      if state.active.is_empty() && state.next_launch >= limit {
+        return core::task::Poll::Ready(Ok(state.short.map(|(_, rel)| rel)));
+      }
+      let completed_any = state.active.len() < active_before;
+      let can_launch_more = state.active.len() < state.max_in_flight && state.next_launch < limit;
+      if (!completed_any && state.next_launch == launched_before) || !can_launch_more {
+        return core::task::Poll::Pending;
+      }
     }
   })
   .await
 }
 
-/// Assembles concurrently fetched pieces into `bytes`, returning the first byte offset that still
-/// needs reading if any piece came back shorter than expected (or `end` when complete).
-fn assemble_pieces(
-  pieces: &[Vec<u8>],
-  offsets: &[(u64, usize)],
-  start: u64,
-  bytes: &mut Vec<u8>,
-) -> u64 {
-  let mut at = start;
-  for (piece, &(_, want)) in pieces.iter().zip(offsets) {
-    let take = want.min(piece.len());
-    bytes.extend_from_slice(piece.get(..take).unwrap_or_default());
-    at = at.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
-    if take < want {
-      break;
-    }
-  }
-  at
-}
-
 /// Reads `[start, start + len)` of landed pack `identity` (`total_len` bytes) from `disk`,
-/// pipelining all `PIECE_BYTES` chunks concurrently under one [`patience_ns`] budget and falling
+/// writing each `PIECE_BYTES` chunk directly into its final slot in one pre-sized window buffer
+/// under bounded concurrency ([`piece_pipeline_bound`]) and one [`patience_ns`] budget, falling
 /// back to sequential [`piece_within`] only if a piece returns short.
 async fn read_window_bytes(
   disk: &slates_store::owner::StoreHandle,
   (identity, total_len): (slates_vcs::ContentId, u64),
   (start, len): (u64, u64),
+  window_bytes: usize,
 ) -> Result<Vec<u8>, ReadThroughRefused> {
   let end = start.saturating_add(len);
+  let window_len = usize::try_from(len)
+    .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted))?;
   let mut bytes = Vec::new();
   bytes
-    .try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX))
+    .try_reserve_exact(window_len)
     .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted))?;
-  let offsets = piece_offsets(start, end);
-  let pieces = match slates_rt::futures::within(
+  bytes.resize(window_len, 0);
+  let specs = piece_specs(start, end);
+  let max_in_flight = piece_pipeline_bound(window_bytes);
+  let short_rel = match slates_rt::futures::within(
     patience_ns(),
-    fetch_pieces_concurrent(disk, (identity, total_len), &offsets),
+    fetch_pieces_into(&specs, &mut bytes, max_in_flight, |at| {
+      disk.piece(identity.0, total_len, at)
+    }),
   )
   .await
   {
@@ -364,7 +468,11 @@ async fn read_window_bytes(
     }
     Err(refused) => return Err(ReadThroughRefused::Owner(format!("{refused:?}"))),
   };
-  let mut at = assemble_pieces(&pieces, &offsets, start, &mut bytes);
+  let Some(short_rel) = short_rel else {
+    return Ok(bytes);
+  };
+  bytes.truncate(short_rel);
+  let mut at = start.saturating_add(u64::try_from(short_rel).unwrap_or(u64::MAX));
   while at < end {
     let piece = piece_within(disk, (identity, total_len, at)).await?;
     let want = usize::try_from(end.saturating_sub(at)).unwrap_or(usize::MAX);
@@ -390,13 +498,20 @@ pub(crate) async fn bring_back_window(
       .content()
       .ok_or(ReadThroughRefused::NoStore)?;
     let away = content.away_window(&waited.pack, waited.len, waited.offset);
-    Ok(away.map(|window| (disk, content.object_identity(&waited.pack), window)))
+    Ok(away.map(|window| {
+      (
+        disk,
+        content.object_identity(&waited.pack),
+        content.window(),
+        window,
+      )
+    }))
   })
   .ok_or(ReadThroughRefused::NoStore)??;
-  let Some((disk, identity, (window, start, len))) = found else {
+  let Some((disk, identity, window_bytes, (window, start, len))) = found else {
     return Ok(None);
   };
-  let bytes = read_window_bytes(&disk, (identity, waited.len), (start, len)).await?;
+  let bytes = read_window_bytes(&disk, (identity, waited.len), (start, len), window_bytes).await?;
   with_state(|state| {
     let put = crate::vcs_store::within_budget(state, len, |stores| {
       let content = stores.content_mut().ok_or(ReadThroughRefused::NoStore)?;
@@ -953,5 +1068,207 @@ mod tests {
     assert!(owed_under_push, "its let-go still owed under the push");
     assert!(let_go_after > 0, "its let-go run once the push ended");
     assert!(!owed_after, "owed no more");
+  }
+
+  /// Scripted deterministic piece broker for [`fetch_pieces_into`] unit tests: tracks live and
+  /// peak concurrent in-flight piece futures without locks or `Arc`, releasing pieces in a
+  /// caller-chosen out-of-order schedule.
+  struct ScriptedBroker {
+    data: Vec<u8>,
+    start: u64,
+    in_flight: usize,
+    peak_in_flight: usize,
+    cancelled: usize,
+    /// Per-piece remaining poll budget before becoming ready, plus optional byte truncation cap.
+    schedule: std::collections::BTreeMap<u64, (usize, Option<usize>)>,
+  }
+
+  impl ScriptedBroker {
+    fn piece_bytes(&self, at: u64) -> Vec<u8> {
+      let step = slates_store::store::PIECE_BYTES;
+      let rel = usize::try_from(at.saturating_sub(self.start)).unwrap_or(self.data.len());
+      let cap = self
+        .schedule
+        .get(&at)
+        .and_then(|(_, trunc)| *trunc)
+        .unwrap_or(step);
+      let end = rel.saturating_add(cap).min(self.data.len());
+      self.data.get(rel..end).unwrap_or_default().to_vec()
+    }
+  }
+
+  struct ScriptedPieceFuture<'a> {
+    broker: &'a core::cell::RefCell<ScriptedBroker>,
+    at: u64,
+    done: bool,
+  }
+
+  impl<'a> ScriptedPieceFuture<'a> {
+    fn launch(broker: &'a core::cell::RefCell<ScriptedBroker>, at: u64) -> Self {
+      let mut state = broker.borrow_mut();
+      state.in_flight = state.in_flight.saturating_add(1);
+      state.peak_in_flight = state.peak_in_flight.max(state.in_flight);
+      Self {
+        broker,
+        at,
+        done: false,
+      }
+    }
+  }
+
+  impl core::future::Future for ScriptedPieceFuture<'_> {
+    type Output = Result<Option<Vec<u8>>, slates_store::owner::OwnerError>;
+
+    fn poll(
+      mut self: core::pin::Pin<&mut Self>,
+      _cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+      let mut state = self.broker.borrow_mut();
+      if let Some((polls_left, _)) = state.schedule.get_mut(&self.at)
+        && *polls_left > 0
+      {
+        *polls_left -= 1;
+        return core::task::Poll::Pending;
+      }
+      let bytes = state.piece_bytes(self.at);
+      state.in_flight = state.in_flight.saturating_sub(1);
+      drop(state);
+      self.done = true;
+      core::task::Poll::Ready(Ok(Some(bytes)))
+    }
+  }
+
+  impl Drop for ScriptedPieceFuture<'_> {
+    fn drop(&mut self) {
+      if !self.done {
+        let mut state = self.broker.borrow_mut();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        state.cancelled = state.cancelled.saturating_add(1);
+      }
+    }
+  }
+
+  /// Drives a single-threaded future to completion using the standard no-op waker.
+  fn drive_local<F: core::future::Future>(future: F) -> F::Output {
+    let mut future = Box::pin(future);
+    let waker = std::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    loop {
+      if let core::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+        return out;
+      }
+    }
+  }
+
+  /// Verifies out-of-order completion over 7 pieces bounded to `max_in_flight = 3` writes exact
+  /// bytes directly into `out` and hits `peak_in_flight == 3`.
+  fn assert_out_of_order_bounded_fetch(
+    specs: &[super::PieceSpec],
+    start: u64,
+    expected: &[u8],
+  ) -> usize {
+    let mut schedule = std::collections::BTreeMap::new();
+    for (idx, spec) in specs.iter().enumerate() {
+      // Piece 2 finishes before 1 before 0 inside each wave so completions arrive out of order.
+      let delay = 3 - (idx % 3);
+      schedule.insert(spec.at, (delay, None));
+    }
+    let broker = core::cell::RefCell::new(ScriptedBroker {
+      data: expected.to_vec(),
+      start,
+      in_flight: 0,
+      peak_in_flight: 0,
+      cancelled: 0,
+      schedule,
+    });
+    let mut out = vec![0_u8; expected.len()];
+    let short = drive_local(super::fetch_pieces_into(specs, &mut out, 3, |at| {
+      ScriptedPieceFuture::launch(&broker, at)
+    }))
+    .expect("direct piece assembly succeeds");
+    assert_eq!(short, None);
+    assert_eq!(out, expected, "out-of-order pieces assemble bit-for-bit");
+    let stats = broker.borrow();
+    assert_eq!(stats.in_flight, 0);
+    assert_eq!(stats.cancelled, 0);
+    stats.peak_in_flight
+  }
+
+  /// Verifies a short read at piece 1 cancels in-flight piece 2 immediately while still waiting
+  /// for slower piece 0 to populate the prefix before returning the exact truncation offset.
+  fn assert_short_piece_cancels_trailing(
+    specs: &[super::PieceSpec],
+    start: u64,
+    expected: &[u8],
+    short_bytes: usize,
+  ) -> (Option<usize>, usize) {
+    let mut short_schedule = std::collections::BTreeMap::new();
+    short_schedule.insert(specs[0].at, (3, None));
+    short_schedule.insert(specs[1].at, (1, Some(short_bytes)));
+    short_schedule.insert(specs[2].at, (4, None));
+    let short_broker = core::cell::RefCell::new(ScriptedBroker {
+      data: expected.to_vec(),
+      start,
+      in_flight: 0,
+      peak_in_flight: 0,
+      cancelled: 0,
+      schedule: short_schedule,
+    });
+    let mut short_out = vec![0_u8; expected.len()];
+    let short_at = drive_local(super::fetch_pieces_into(specs, &mut short_out, 3, |at| {
+      ScriptedPieceFuture::launch(&short_broker, at)
+    }))
+    .expect("short piece returns truncation offset cleanly");
+    if let Some(trunc) = short_at {
+      short_out.truncate(trunc);
+      assert_eq!(
+        short_out.as_slice(),
+        &expected[..trunc],
+        "prefix before short read (including slower piece 0) is bit-exact"
+      );
+    }
+    let stats = short_broker.borrow();
+    assert_eq!(stats.in_flight, 0);
+    (short_at, stats.cancelled)
+  }
+
+  /// S2 (`w4b-r2-claude` / `A-958`): Do: fetch a 7-piece window directly into a pre-sized buffer
+  /// under `max_in_flight = 3` with pieces completing out of order, then repeat with piece 1
+  /// returning short while piece 0 is still pending and piece 2 is in flight, and verify
+  /// [`piece_pipeline_bound`] across small, standard, and oversized windows. Expect: bit-exact
+  /// window assembly, `peak_in_flight == 3` (strictly bounded and non-vacuous), immediate drop of
+  /// in-flight pieces past the short read with exact truncation offset, and derived pipeline
+  /// bounds capped at `CHUNK_PAGES`.
+  #[test]
+  fn fetch_pieces_into_assembles_out_of_order_bounds_concurrency_and_handles_short_pieces() {
+    let step = slates_store::store::PIECE_BYTES;
+    let total_len = step * 6 + 137;
+    let expected: Vec<u8> = (0..total_len)
+      .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(17)) % 251).unwrap())
+      .collect();
+    let start = 4096_u64;
+    let end = start + u64::try_from(total_len).unwrap();
+    let specs = super::piece_specs(start, end);
+    assert_eq!(specs.len(), 7);
+
+    let peak = assert_out_of_order_bounded_fetch(&specs, start, &expected);
+    assert_eq!(
+      peak, 3,
+      "non-vacuity & bound: concurrency hit and never exceeded max_in_flight=3"
+    );
+
+    let short_bytes = 512_usize;
+    let (short_at, cancelled) =
+      assert_short_piece_cancels_trailing(&specs, start, &expected, short_bytes);
+    assert_eq!(short_at, Some(step + short_bytes));
+    assert_eq!(
+      cancelled, 1,
+      "in-flight piece 2 past short piece 1 must be dropped immediately"
+    );
+
+    let cap = usize::try_from(slates_archive::format::CHUNK_PAGES).unwrap();
+    assert_eq!(super::piece_pipeline_bound(step), 1);
+    assert_eq!(super::piece_pipeline_bound(step * 4), 4);
+    assert_eq!(super::piece_pipeline_bound(step * (cap + 8)), cap);
   }
 }

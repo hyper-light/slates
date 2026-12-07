@@ -18,7 +18,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::ops::Bound;
 
@@ -57,6 +57,10 @@ const PACK_COUNT_LEN: usize = core::mem::size_of::<u32>();
 
 /// Derived: bit width of each word in a compact 1-bit-per-object reachability bitset.
 const BITSET_WORD_BITS: usize = u64::BITS as usize;
+
+/// Format: static fail-closed [`PushReachability::HasUnreachable`] returned by
+/// [`Push::reachability`] before reachability has been explicitly proven or finalized on seal.
+const HAS_UNREACHABLE: PushReachability = PushReachability::HasUnreachable;
 
 /// Immutable facts of a landed Git packfile needed to decide whether its raw bytes can be streamed
 /// verbatim without re-packing (R1/R4).
@@ -178,19 +182,81 @@ impl PushReachabilityScan {
   /// `uncovered` set because `Record` v6 splits non-atomic multi-ref pushes across one pack-bearing
   /// record plus subsequent pack-less move records.
   fn finish(&self) -> PushReachability {
-    let mut admission = Admission::new(self.room);
-    let mut roots = Vec::new();
-    for (index, id) in self.ids.iter().enumerate() {
-      if is_bit_set(&self.referenced, index) {
+    collect_unreferenced_roots(&self.ids, &self.referenced, self.room)
+  }
+}
+
+/// Collects every id in `ids` whose bit in `referenced` is clear, bounded by `room`.
+fn collect_unreferenced_roots(ids: &[ObjectId], referenced: &[u64], room: u64) -> PushReachability {
+  let mut admission = Admission::new(room);
+  let mut roots = Vec::new();
+  for (index, id) in ids.iter().enumerate() {
+    if is_bit_set(referenced, index) {
+      continue;
+    }
+    if admission.charge_items::<ObjectId>(1).is_err() {
+      return PushReachability::HasUnreachable;
+    }
+    roots.push(*id);
+  }
+  PushReachability::Roots(roots)
+}
+
+/// Tree-child targets gathered during [`Push::admit`] and [`Push::admit_placed`] while every
+/// admitted object passed its full bytes through the push, bounded by the content store's room.
+#[derive(Debug, Default)]
+struct DirectReachability {
+  /// Non-submodule child object ids referenced by admitted trees.
+  tree_targets: BTreeSet<ObjectId>,
+  /// Estimated byte charge of `tree_targets`, checked against `room`.
+  charged: u64,
+  /// High-water content store room budget observed during admission.
+  room: u64,
+}
+
+impl DirectReachability {
+  /// Records non-submodule targets of one admitted tree; returns `false` on any malformed entry or
+  /// when `tree_targets` would exceed `room`, forcing fail-closed [`ReachabilityState::Unproven`].
+  fn record_tree(&mut self, bytes: &[u8], format: ObjectFormat, room: u64) -> bool {
+    self.room = self.room.max(room);
+    let item_bytes = crate::to_u64(core::mem::size_of::<ObjectId>());
+    for entry in crate::objects::tree::entries(bytes, format) {
+      let Ok(entry) = entry else {
+        return false;
+      };
+      if entry.kind() == Kind::Commit {
         continue;
       }
-      if admission.charge_items::<ObjectId>(1).is_err() {
-        return PushReachability::HasUnreachable;
+      let Some(target) = entry.object_id(format) else {
+        return false;
+      };
+      if self.tree_targets.contains(&target) {
+        continue;
       }
-      roots.push(*id);
+      let next = self.charged.saturating_add(item_bytes);
+      if next > self.room {
+        return false;
+      }
+      self.charged = next;
+      self.tree_targets.insert(target);
     }
-    PushReachability::Roots(roots)
+    true
   }
+}
+
+/// Explicit lifecycle of a [`Push`]'s zero-indegree DAG reachability summary.
+#[derive(Debug)]
+enum ReachabilityState {
+  /// Every new object admitted so far entered via [`Push::admit`] or [`Push::admit_placed`] with
+  /// full bytes available; finalized into [`Self::Decided`] at [`Push::seal_with_lookup`].
+  Tracking(DirectReachability),
+  /// At least one object entered without full-byte edge tracking (`admit_placed_named`,
+  /// `admit_precomputed`), or tracking hit a malformed object or room bound; remains fail-closed
+  /// [`PushReachability::HasUnreachable`] unless proven via [`Push::set_reachability`].
+  Unproven,
+  /// Finalized reachability summary (set explicitly via [`Push::set_reachability`] or derived
+  /// from [`Self::Tracking`] at [`Push::seal_with_lookup`]).
+  Decided(PushReachability),
 }
 
 /// Scans every non-submodule entry of `bytes` and marks targets present in `scan`; returns `false`
@@ -616,9 +682,10 @@ pub struct Push {
   /// Whether any entry in this push's pack resolved a `REF_DELTA` against an external base outside
   /// the packfile.
   has_external_ref_deltas: bool,
-  /// Exact zero-indegree DAG reachability summary of this push's new objects; defaults to
-  /// [`PushReachability::HasUnreachable`] until proven by connectivity checking or replay scan.
-  reachability: PushReachability,
+  /// Lifecycle state of this push's zero-indegree DAG reachability summary; fails closed to
+  /// [`PushReachability::HasUnreachable`] until proven by connectivity checking, replay scan, or
+  /// full-byte tracking finalized at [`Push::seal_with_lookup`].
+  reachability: ReachabilityState,
   /// Whether its pack's put brings back each window the store holds let go ([`Push::bringing_back`]).
   pack_whole: bool,
   /// The objects of `pack`, by name. One entry an object: what names it to where it lies.
@@ -676,7 +743,7 @@ impl Push {
       pack_header: [0; PACK_HEADER_LEN],
       pack_header_len: 0,
       has_external_ref_deltas: false,
-      reachability: PushReachability::HasUnreachable,
+      reachability: ReachabilityState::Tracking(DirectReachability::default()),
       pack_whole: false,
       placed: BTreeMap::new(),
       entries: BTreeMap::new(),
@@ -723,15 +790,27 @@ impl Push {
     {
       return Err(PushRefused::IdMismatch { id: claimed });
     }
+    let room_before = store.room();
     let admitted = self
       .quarantine
       .hold_named(store, id.as_bytes(), number, incoming.content)
       .map_err(|refused| held_refused(refused, id))?;
-    if incoming.kind == Kind::Commit && admitted == Admitted::New {
+    if admitted == Admitted::New {
       let room = store.room();
-      self.read_commit(id, incoming.content, room)?;
-    } else if incoming.kind == Kind::Tag && admitted == Admitted::New {
-      self.read_tag(id, incoming.content, store.room());
+      let tag_ok = match incoming.kind {
+        Kind::Commit => {
+          self.read_commit(id, incoming.content, room)?;
+          true
+        }
+        Kind::Tag => self.read_tag(id, incoming.content, room),
+        Kind::Tree | Kind::Blob => true,
+      };
+      self.note_direct_object(
+        incoming.kind,
+        incoming.content,
+        room_before.max(room),
+        tag_ok,
+      );
     }
     self.sealed = false;
     self.deepest = self.deepest.max(incoming.depth);
@@ -759,7 +838,7 @@ impl Push {
     {
       return Err(PushRefused::IdMismatch { id: claimed });
     }
-    self.admit_placed_named(store, (incoming, offset), id)
+    self.admit_placed_inner(store, (incoming, offset), id, None, true)
   }
 
   /// Encodes optional unpack-time `(raw_len, crc, base, base_offset)` into `Placed`'s compact
@@ -936,6 +1015,7 @@ impl Push {
         entry_tag,
       },
     );
+    self.reachability = ReachabilityState::Unproven;
     self.sealed = false;
     self.deepest = self.deepest.max(object.depth);
     Ok((object.id, Admitted::New))
@@ -952,7 +1032,7 @@ impl Push {
     (incoming, offset): (Incoming<'_>, u64),
     id: ObjectId,
   ) -> Result<(ObjectId, Admitted), PushRefused<R>> {
-    self.admit_placed_inner(store, (incoming, offset), id, None)
+    self.admit_placed_inner(store, (incoming, offset), id, None, false)
   }
 
   /// Like [`Push::admit_placed_named`], recording the entry's unpack-time `(raw_len, crc, base)`
@@ -969,16 +1049,19 @@ impl Push {
       (incoming, offset),
       id,
       Some((raw_len, crc, base, None)),
+      false,
     )
   }
 
-  /// Shared implementation for [`Push::admit_placed_named`] and [`Push::admit_placed_named_with_entry`].
+  /// Shared implementation for [`Push::admit_placed`], [`Push::admit_placed_named`], and
+  /// [`Push::admit_placed_named_with_entry`].
   fn admit_placed_inner<R>(
     &mut self,
     store: &ContentStore,
     (incoming, offset): (Incoming<'_>, u64),
     id: ObjectId,
     entry: Option<(u64, u32, Option<ObjectId>, Option<u64>)>,
+    track_edges: bool,
   ) -> Result<(ObjectId, Admitted), PushRefused<R>> {
     if id.format() != self.format {
       return Err(PushRefused::IdMismatch { id });
@@ -1000,11 +1083,15 @@ impl Push {
     }
     let len = u64::try_from(incoming.content.len())
       .map_err(|_| PushRefused::Content(ContentRefused::CountExhausted))?;
-    if incoming.kind == Kind::Commit {
-      self.read_commit(id, incoming.content, store.room())?;
-    } else if incoming.kind == Kind::Tag {
-      self.read_tag(id, incoming.content, store.room());
-    }
+    let room = store.room();
+    let tag_ok = match incoming.kind {
+      Kind::Commit => {
+        self.read_commit(id, incoming.content, room)?;
+        true
+      }
+      Kind::Tag => self.read_tag(id, incoming.content, room),
+      Kind::Tree | Kind::Blob => true,
+    };
     let (raw_len, crc, delta_back, entry_tag) = self.encode_entry(offset, entry);
     self.largest = self.largest.max(len);
     self.placed.insert(
@@ -1020,6 +1107,11 @@ impl Push {
         entry_tag,
       },
     );
+    if track_edges {
+      self.note_direct_object(incoming.kind, incoming.content, room, tag_ok);
+    } else {
+      self.reachability = ReachabilityState::Unproven;
+    }
     self.sealed = false;
     self.deepest = self.deepest.max(incoming.depth);
     Ok((id, Admitted::New))
@@ -1304,12 +1396,34 @@ impl Push {
   }
 
   /// Records an admitted annotated tag's target object id and declared target kind when it parses
-  /// cleanly.
-  fn read_tag(&mut self, id: ObjectId, content: &[u8], room: u64) {
+  /// cleanly; returns `false` on any malformed tag so direct reachability fails closed.
+  fn read_tag(&mut self, id: ObjectId, content: &[u8], room: u64) -> bool {
     if let Ok(tag) = crate::objects::tag::Tag::parse(content, &mut Admission::new(room))
       && let Some(target) = tag.object(self.format)
     {
       self.tags.insert(id, (target, tag.kind()));
+      return true;
+    }
+    false
+  }
+
+  /// Updates direct reachability tracking for one newly admitted object whose full bytes passed
+  /// through [`Push::admit`] or [`Push::admit_placed`]. Fails closed to
+  /// [`ReachabilityState::Unproven`] on any malformed tree/tag, room overflow, or post-decision
+  /// admission.
+  fn note_direct_object(&mut self, kind: Kind, content: &[u8], room: u64, tag_ok: bool) {
+    let ReachabilityState::Tracking(direct) = &mut self.reachability else {
+      self.reachability = ReachabilityState::Unproven;
+      return;
+    };
+    direct.room = direct.room.max(room);
+    let ok = match kind {
+      Kind::Tree => direct.record_tree(content, self.format, room),
+      Kind::Tag => tag_ok,
+      Kind::Commit | Kind::Blob => true,
+    };
+    if !ok {
+      self.reachability = ReachabilityState::Unproven;
     }
   }
 
@@ -1413,12 +1527,52 @@ impl Push {
     (self.commits.len(), self.parents_held)
   }
 
-  /// Seals the push with every commit's generation number looked up via `generation_of`.
+  /// Seals the push with every commit's generation number looked up via `generation_of`, finalizing
+  /// exact zero-indegree reachability when every admitted object entered through direct full-byte
+  /// admission ([`Push::admit`] / [`Push::admit_placed`]).
   pub(crate) fn seal_with_lookup(&mut self, generation_of: impl Fn(&ObjectId) -> u64) {
     for (id, arrived) in &mut self.commits {
       arrived.generation = generation_of(id);
     }
+    if let ReachabilityState::Tracking(direct) = &self.reachability {
+      let computed = self.finish_direct_reachability(direct);
+      self.reachability = ReachabilityState::Decided(computed);
+    }
     self.sealed = true;
+  }
+
+  /// Derives exact zero-indegree DAG reachability over every held object (quarantine + placed)
+  /// from commit, tag, and direct tree edges captured during admission.
+  fn finish_direct_reachability(&self, direct: &DirectReachability) -> PushReachability {
+    if self.is_empty() {
+      return PushReachability::Roots(Vec::new());
+    }
+    let mut ids = Vec::with_capacity(self.len());
+    for (id, _) in self.held() {
+      if ids.last() != Some(&id) {
+        ids.push(id);
+      }
+    }
+    let words = ids.len().div_ceil(BITSET_WORD_BITS);
+    let mut referenced = vec![0_u64; words];
+    let mut mark = |target: &ObjectId| {
+      if let Ok(index) = ids.binary_search(target) {
+        mark_bit(&mut referenced, index);
+      }
+    };
+    for arrived in self.commits.values() {
+      mark(&arrived.tree);
+      for parent in self.commit_parents(arrived) {
+        mark(parent);
+      }
+    }
+    for (target, _) in self.tags.values() {
+      mark(target);
+    }
+    for target in &direct.tree_targets {
+      mark(target);
+    }
+    collect_unreferenced_roots(&ids, &referenced, direct.room)
   }
 
   /// Iterates placed pack objects strictly after `after` (from the start when `None`) in `ObjectId`
@@ -1496,12 +1650,15 @@ impl Push {
 
   /// Records the exact zero-indegree DAG reachability summary proven for this push's new objects.
   pub fn set_reachability(&mut self, reachability: PushReachability) {
-    self.reachability = reachability;
+    self.reachability = ReachabilityState::Decided(reachability);
   }
 
   /// The exact zero-indegree DAG reachability summary proven for this push's new objects.
   pub fn reachability(&self) -> &PushReachability {
-    &self.reachability
+    match &self.reachability {
+      ReachabilityState::Decided(reachability) => reachability,
+      ReachabilityState::Tracking(_) | ReachabilityState::Unproven => &HAS_UNREACHABLE,
+    }
   }
 
   /// Entry count declared in this push's 12-byte packfile header, falling back to `entries.len()`.

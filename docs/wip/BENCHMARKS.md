@@ -20806,3 +20806,110 @@ PATH="/opt/homebrew/bin:$PATH" python3 <program>/bench/clamber_bench.py \
   - **`27 / 27` PASS** (`ci/interop/git-matrix.sh`).
   - `push-all`: `20 s`, **`1,309 MiB` RSS** (vs `main` `1,793 MiB`, `-484 MiB`).
   - Daemon peak RSS across all 27 rows: **`1,447 MiB`** vs `main` `1,888 MiB` (**`-441 MiB`** below `main`).
+
+---
+
+## Festival #2: `A-957` (`S4 FORMAT = 4` Store Batch Sync), `A-958` (`W4-B` Git Cold Full & Partial Clone), and Measured-and-Rejected Wave-4/5 Candidates (2026-12-07)
+
+**Hardware & environment:** Apple M5 Max (`Mac17,6`, 18 cores: 6 Super + 12 Performance, 128 GiB RAM, macOS arm64), Rust
+`1.98.1` (`--release`), Homebrew `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with bitmap repack),
+`hg 7.2.4` (`hg serve`), and macOS `libbarrier_trace.dylib` `F_FULLFSYNC` interposer (`<program>/bench/clamber_bench.py`).
+Datasets: `git/git` (`86,282` commits, `424,984` objects, `2,041` refs, `153 MiB` pack), `hg-src` (`57,036` changesets),
+and `store_batch` (`293 × 64 KiB` segments).
+
+### 1. `A-958` (`W4-B` Git Cold Full & Blobless Partial Clone) — Festival #2 Stage 5 (`festival2_stage5_git_ops_2026_12_07_03_45_42.json`, `n = 4`, 2026-12-07)
+
+**Recorded command (out-of-repo `<program>/bench/clamber_bench.py`, 4 counterbalanced arms):**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <program>/bench/clamber_bench.py \
+  --suite git-ops --rounds 4 --bitmap-stock \
+  --arm stock_http=stock-http \
+  --arm slates_main=slates:<program>/bench/bin/slates-main-ca5de0cb \
+  --arm slates_w4b=slates:<program>/bench/bin/slates-w4b-cold-clone-rebased \
+  --arm slates_w5b=slates:<program>/bench/bin/slates-w5b-http-roofline \
+  --base-arm slates_main --candidate-arm slates_w4b --competitor-arm stock_http \
+  --out ~/.astack/slates/logging/metrics/festival2_stage5_git_ops_2026_12_07_03_45_42.json
+```
+
+> **Binary provenance & load disclosure (`AGENTS.md §5`):** Measured on `slates-w4b-cold-clone-rebased` built from
+> `35c88bee60f6` (`sha256: 4c21bfb4…`, after R1 remediation, prior to final R2 S1/S2/N1/N3 polish — in particular prior
+> to S2's direct piece-into-slot `read_window_bytes`, which eliminates the `+105.66 MiB` transient peak RSS spike below;
+> the post-S2 binary has not yet been re-benchmarked). This 4-round 4-arm sweep recorded `overloaded = 5/16` (rounds
+> 3–4 on `slates_main` and `slates_w4b`, round 4 on `stock_http`; rounds 1–2 on `slates_main`/`slates_w4b` were quiet).
+
+| Metric (`n = 4`) | `slates_main` (all 4, med ± σ) | `slates_w4b` (`A-958`, all 4, med ± σ) | `stock_http` (bitmapped, med ± σ) | Speedup vs `main` (`MWU p`) | Speedup vs `stock_http` (`MWU p`) |
+|---|---|---|---|---|---|
+| `git_clone_cold_server_s` (s) | `5.9084, 5.7640, 6.6794, 5.6486` (`5.8362 ± 0.4652`) | `0.2657, 0.2643, 0.2748, 0.2829` (**`0.2703 ± 0.0087`**) | `0.3926 ± 0.0531` | **`21.59×`** (`p = 0.0286`, `CI95 [20.42, 24.71]`) | **`1.45×`** (`p = 0.0286`, `CI95 [1.20, 1.62]`) |
+| `git_clone_cold` E2E (s) | `10.2700, 11.2083, 15.2963, 9.4363` (`10.7391 ± 2.5986`) | `5.6276, 6.1108, 8.5125, 5.3169` (**`5.8692 ± 1.4509`**) | `5.9123 ± 0.8588` | **`1.83×`** (`p = 0.0286`) | `1.01×` (client-floored) |
+| `git_clone_partial_server_s` (s) | `2.0985, 2.3092, 2.4674, 2.1685` (`2.2389 ± 0.1632`) | `0.4355, 0.3446, 0.5097, 0.3803` (**`0.4079 ± 0.0719`**) | `0.2843 ± 0.0642` | **`5.49×`** (`p = 0.0286`, `CI95 [4.39, 6.59]`) | `0.70×` (`p = 0.1143`) |
+| `git_clone_partial` E2E (s) | `4.4114, 4.7106, 5.4495, 7.4071` (`5.0801 ± 1.3476`) | `3.1636, 2.9315, 2.8975, 2.7734` (**`2.9145 ± 0.1629`**) | `3.9435 ± 0.6242` | **`1.74×`** (`p = 0.0286`) | **`1.35×`** (`p = 0.0286`, `CI95 [1.17, 1.66]`) |
+| `git_clone_shallow_server_s` (s) | `0.2387, 0.2291, 0.3209, 0.2677` (`0.2532 ± 0.0413`) | `0.2222, 0.2099, 0.2426, 0.3415` (**`0.2324 ± 0.0598`**) | `0.7045 ± 0.0838` | `1.09×` (`p = 0.6857`) | **`3.03×`** (`p = 0.0286`, `CI95 [2.06, 3.62]`) |
+| `git_clone_warm_server_s` (s) | `0.0609, 0.0665, 0.0488, 0.0664` (`0.0636 ± 0.0083`) | `0.0632, 0.0706, 0.0762, 0.0601` (`0.0669 ± 0.0073`) | `0.3288 ± 0.0566` | `0.95×` (`p = 0.4857`, parity) | **`4.91×`** (`p = 0.0286`) |
+| `git_push_inc_server_s` (s) | `0.0248, 0.0232, 0.0276, 0.0164` (`0.0240 ± 0.0048`) | `0.0182, 0.0152, 0.0138, 0.0216` (**`0.0167 ± 0.0035`**) | `0.1030 ± 0.0452` | **`1.44×`** (`p = 0.1143`) | **`6.15×`** (`p = 0.0286`, `CI95 [4.20, 10.82]`) |
+| `git_fetch_inc_server_s` (s) | `0.0092, 0.0094, 0.0096, 0.0084` (`0.0093 ± 0.0005`) | `0.0076, 0.0088, 0.0074, 0.0089` (**`0.0082 ± 0.0008`**) | `0.0792 ± 0.0262` | `1.14×` (`p = 0.1143`) | **`9.70×`** (`p = 0.0286`) |
+| `peak_rss_mib` (MiB) | `1694.75, 1729.09, 1676.89, 1780.47` (`1,711.92`) | `1833.47, 1755.36, 1844.91, 1801.70` (`1,817.59`, pre-S2) | — | `+105.66 MiB` (`p = 0.0571`; addressed by S2) | — |
+| Daemon FD delta | `[37, 23, 25, 29]` | `[36, 36, 10, 35]` | — | max `36` vs `37` | — |
+
+- **Compliance (`ci/interop/git-matrix.sh` on `86,282`-commit `git/git`, `35c88bee60f6`, 2026-12-07):**
+  `PATH="/opt/homebrew/bin:$PATH" ci/interop/git-matrix.sh <program>/bench/bin/slates-w4b-cold-clone-rebased <git-git-mirror> <work-dir>` -> **`27 / 27` PASS** (daemon peak RSS **`1,652 MiB`**, `clone 6 s`, `shallow-clone 0 s`, `partial-clone 5 s`, `fsck PASS`).
+
+### 2. `A-957` (`S4 FORMAT = 4` Changeset Log Buffered Batch Sync) — Festival #2 Stage 2 (`festival2_stage2_store_a957_2026_12_07_03_28_25.json`, `n = 8`, 2026-12-07)
+
+**Recorded command (`clamber_bench.py --suite store`, 293 × 64 KiB segments, `libbarrier_trace.dylib` `F_FULLFSYNC` interposer):**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <program>/bench/clamber_bench.py \
+  --suite store --rounds 8 --segments 293 --seg-bytes 65536 \
+  --arm parent=store-sync:<program>/bench/bin/store_batch-ca5de0cb \
+  --arm a957_f4=store-buffered:<program>/bench/bin/store_batch-ca5de0cb \
+  --arm stock_fs=stock-fs \
+  --base-arm parent --candidate-arm a957_f4 --competitor-arm stock_fs \
+  --out ~/.astack/slates/logging/metrics/festival2_stage2_store_a957_2026_12_07_03_28_25.json
+```
+
+> **Load & dual-comparator disclosure (`RULES.md` Rev 5):** Festival #2 recorded `overloaded = 24/24` under concurrent
+> background host load; the earlier strictly quiesced Festival #1 run (`w4_fest2_s4_format4_2026_12_06_22_21_41.json`,
+> `n = 6`, `overloaded = 0`) matched tightly at `0.0842 ± 0.0056 s` vs `1.4168 ± 0.1350 s` (`16.83×`, `MWU p = 0.0022`).
+> Raw unchecksummed `stock_fs` is reported beside the per-segment `parent` comparator per `RULES.md` Rev 5.
+
+| Arm (`n = 8`) | `store_batch_wall_s` (all 8, s) | Median ± σ (s) | OS-traced landing `F_FULLFSYNC` barriers | Median RSS (MiB) | Reopen verified | Comparison (`MWU p`) |
+|---|---|---|---|---|---|---|
+| `parent` (per-segment `F_FULLFSYNC`) | `1.3379, 1.3506, 1.3527, 1.3388, 1.5897, 1.3555, 1.3934, 1.3505` | `1.3517 ± 0.0850` | `293` (`8/8`) | `8.86` | `8/8` | baseline |
+| `a957_f4` (`FORMAT = 4` buffered + `SLSF`) | `0.0849, 0.0782, 0.0874, 0.0756, 0.0844, 0.0850, 0.1170, 0.1306` | **`0.0850 ± 0.0198`** | **`1`** (`8/8`) | **`8.98`** (`[8.88..9.03]`) | `8/8` | **`15.91×`** vs `parent` (`p = 0.000155`, `CI95 [11.56, 17.30]`) |
+| `stock_fs` (raw unchecksummed write + 1 flush) | `0.0102, 0.0119, 0.0091, 0.0068, 0.0083, 0.0096, 0.0086, 0.0131` | `0.0093 ± 0.0020` | `1` (`8/8`) | — | — | `0.110×` (`p = 0.000155`; Rev 5 physical floor) |
+
+### 3. Measured-and-Rejected Experiments (`AGENTS.md §5`, 2026-12-07)
+
+All three candidates below were measured head-to-head on Apple M5 Max and **dropped** (never merged to `main`; branches
+preserved on record):
+
+1. **`W5-A` Credit-1 `BulkPool` (`clamber/w5a-bulk-pool @ 63076506`) — REJECTED:**
+   - **Hypothesis:** offload SHA-1DC / BLAKE3 bulk hashing to 12 parked non-spinning Performance-core helper threads
+     using Credit-1 dynamic work pulling without hurting R9 `< 50 µs` provisioning.
+   - **Measured results:**
+     - R9 (`festival2_stage1_r9_2026_12_07_03_28_25.txt`, 3 rounds × 3 runs): `provision.spinning_1_p99` **`48.38 µs`**
+       median (`47.88, 49.21, 48.38 µs`, `3/3 < 50 µs`) vs `main` **`49.04 µs`** (`49.04, 49.42, 47.83 µs`) — R9 passed.
+     - Git push (`festival2_stage6_git_push_2026_12_07_04_07_12.json`, `n = 4`, `overloaded = 3/12`): `git_push_full_server_s`
+       regressed **`7.0204 ± 0.2971 s`** (`main`: `7.4162, 6.8669, 6.7636, 7.1738 s`) -> **`8.1694 ± 0.8800 s`**
+       (`w5a`: `9.1850, 8.4072, 7.9315, 7.0831 s`, `+1.149 s`, `0.859×`, `CI95 [0.764, 0.991]`, RSS `1,538.24` vs `1,527.38 MiB`).
+     - Hg push (`festival2_stage7_hg_ops_2026_12_07_04_09_51.json`, `n = 4`): `hg_push_full_server_s` regressed
+       **`11.7665 ± 0.3670 s`** (`main`: `11.7622, 11.4873, 12.3586, 11.7707 s`) -> **`13.5177 ± 2.2142 s`**
+       (`w5a`: `10.0869, 15.3865, 13.3526, 13.6828 s`, `+1.751 s`).
+   - **Decision:** Dropped — dynamic helper wake/handoff overhead and cache-line traffic regressed both full-push
+     workloads despite preserving R9.
+2. **`W4-A` v1 Buffered Mercurial Push Sync (`clamber/w4a-hg-buffered-sync @ f60fd7bf`) — REJECTED:**
+   - **Hypothesis:** batch `hg_push_full`'s 292 segment landings behind a single `A-957` `FORMAT = 4` buffered `sync()`
+     barrier.
+   - **Measured results (`festival2_stage7_hg_ops_2026_12_07_04_09_51.json`, `n = 4`, `57,036`-changeset `hg-src`):**
+     `hg_push_full_server_s` **`12.2378 ± 2.2368 s`** (`11.4848, 12.2264, 16.4037, 12.2491 s`) vs `main`
+     **`11.7665 ± 0.3670 s`** (`11.7622, 11.4873, 12.3586, 11.7707 s`, dead-even / `+0.471 s` slower; client E2E
+     `17.0247 s` vs `14.8915 s`; RSS `1,132.34` vs `1,124.39 MiB`).
+   - **Decision:** Dropped — `2 MiB` `PendingBuffered` `LimitExceeded` forced segment re-streaming while `A-952`'s
+     detached per-segment `InFlightSegment` sync was already overlapped behind CPU verification.
+3. **`W4-C` M5 Max Harvest (`5055ad6f`) — REJECTED:**
+   - **Hypothesis:** machine-profile tuning for Apple M5 Max Super/Performance topology to tighten R9 provisioning.
+   - **Measured results (Festival #1 Stage 1 `provision_bench`, 2026-12-06):** `provision.spinning_1_p99` **`47.04 µs`**
+     (`p50 = 25.67 µs`) vs `main` **`46.29 µs`** (`p50 = 25.75 µs`) — dead-even within noise (`AGENTS.md §5`: a dead-even
+     A/B does not land).
+   - **Decision:** Dropped.

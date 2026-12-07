@@ -2828,6 +2828,88 @@ fn assert_object_type_wanted_tag_peels_to_sent_commit(fx: &TrapFixture) {
     "have c2 must omit peeled commit even when wanted via tag"
   );
   repo.release(&mut st).unwrap();
+  assert_object_type_nested_tag_peels_to_sent_commit(fx);
+}
+
+/// N3 (`w4b-r2-claude`): verifies `object:type=blob` parity for a nested annotated tag chain
+/// (`v2 -> v1 -> c2`): Path B and the slow path both send `{b1, b2, c2, v1, v2}`, whereas adding
+/// `have c2` sends only `{v1, v2}` and omits `c2` (matching real `git 2.56.1` `pack-objects
+/// --revs`).
+fn assert_object_type_nested_tag_peels_to_sent_commit(fx: &TrapFixture) {
+  let zero = ObjectId::null(fx.format);
+  let v1_text = format!(
+    "object {}\ntype commit\ntag v1\ntagger A U Thor <author@example.com> 1700000030 +0000\n\ninner\n",
+    fx.c2.id
+  );
+  let v1 = made(fx.format, Kind::Tag, v1_text.into_bytes());
+  let v2_text = format!(
+    "object {}\ntype tag\ntag v2\ntagger A U Thor <author@example.com> 1700000040 +0000\n\nouter\n",
+    v1.id
+  );
+  let v2 = made(fx.format, Kind::Tag, v2_text.into_bytes());
+  let pack = test_pack_bytes(
+    fx.format,
+    &[
+      (Kind::Blob, &fx.b1.content),
+      (Kind::Tree, &fx.t1.content),
+      (Kind::Commit, &fx.c1.content),
+      (Kind::Blob, &fx.b2.content),
+      (Kind::Tree, &fx.t2.content),
+      (Kind::Commit, &fx.c2.content),
+      (Kind::Tag, &v1.content),
+      (Kind::Tag, &v2.content),
+    ],
+    &[],
+  );
+  let mut st = store_with_budget();
+  let mut repo = Repository::new(fx.format);
+  let _ = commit_single_ref_pack(
+    &mut st,
+    &mut repo,
+    &pack,
+    1,
+    crate::receive::Command {
+      old: zero,
+      new: v2.id,
+      name: b"refs/tags/v2".to_vec(),
+    },
+  );
+  let refs = [crate::store::NamedRef {
+    name: b"refs/tags/v2",
+    green: 1,
+  }];
+  let unknown = blob(fx.format, b"unknown-nested-tag-have\n").id;
+  let (fast, fast_c) = run_v2_clone(
+    &repo,
+    &st,
+    &refs,
+    &v2_fetch_request(&[v2.id], Some("object:type=blob"), true),
+  );
+  let (slow, slow_c) = run_v2_clone(
+    &repo,
+    &st,
+    &refs,
+    &v2_fetch_request_with_haves(&[v2.id], &[unknown], Some("object:type=blob"), true),
+  );
+  let (had, _) = run_v2_clone(
+    &repo,
+    &st,
+    &refs,
+    &v2_fetch_request_with_haves(&[v2.id], &[fx.c2.id], Some("object:type=blob"), true),
+  );
+  let expected: BTreeSet<ObjectId> = [fx.b1.id, fx.b2.id, fx.c2.id, v1.id, v2.id]
+    .into_iter()
+    .collect();
+  assert_eq!(fast_c.whole_repo_filtered_clones, 1);
+  assert_eq!(slow_c.whole_repo_filtered_clones, 0);
+  assert_eq!(unpacked_id_set(fx.format, &fast), expected);
+  assert_eq!(unpacked_id_set(fx.format, &slow), expected);
+  assert_eq!(
+    unpacked_id_set(fx.format, &had),
+    [v1.id, v2.id].into_iter().collect(),
+    "nested tag V2 ^C2 must send only tags V2 and V1, omitting C2 (git 2.56.1 parity)"
+  );
+  repo.release(&mut st).unwrap();
 }
 
 /// R4 / Wave-4B Commit 2 (Traps 1, 2, 3, 5, 6, 7). Do: exercise Path A (direct verified pack
@@ -3046,4 +3128,98 @@ fn build_single_branch_blobless_repo(
     .into_iter()
     .collect();
   (st, repo, c2.id, expected_ids)
+}
+
+/// S1 (`w4b-r2-claude` / `A-958`): Do: seed a clean wire-pushed repository (`c1 <- c2`), then
+/// commit (1) a clean server-sealed loose fast-forward commit `c3`, (2) a loose fast-forward commit
+/// carrying an extra dangling blob, and (3) a loose fast-forward commit carrying a malformed tree.
+/// Expect: (1) preserves `whole_repo_reachable() == true` and `can_be_whole_repo_reachable() ==
+/// true`, (2) yields `whole_repo_reachable() == false`, and (3) fails closed to
+/// `(false, false)`.
+#[test]
+fn server_sealed_loose_fast_forward_keeps_reachability_and_refuses_dangling_or_malformed() {
+  let fx = TrapFixture::build(ObjectFormat::Sha1);
+  let zero = ObjectId::null(fx.format);
+  let seed_repo = || {
+    let mut st = store_with_budget();
+    let mut repo = Repository::new(fx.format);
+    let _ = commit_single_ref_pack(
+      &mut st,
+      &mut repo,
+      &fx.pack1,
+      1,
+      crate::receive::Command {
+        old: zero,
+        new: fx.c2.id,
+        name: b"refs/heads/main".to_vec(),
+      },
+    );
+    assert!(repo.whole_repo_reachable());
+    assert!(repo.can_be_whole_repo_reachable());
+    (st, repo)
+  };
+
+  // 1. Clean loose fast-forward preserves whole-repo reachability.
+  let (mut st, mut repo) = seed_repo();
+  let b3 = blob(fx.format, b"clean-loose-ff-body\n");
+  let t3 = tree(fx.format, &[(Mode::File, b"readme.txt", b3.id)]);
+  let c3 = commit(fx.format, t3.id, &[fx.c2.id], 1_700_000_020);
+  assert!(
+    push_and_move(
+      &mut repo,
+      &mut st,
+      vec![b3, t3, c3.clone()],
+      &[(1, Some(c3.id))]
+    )
+    .is_ok()
+  );
+  assert!(
+    repo.whole_repo_reachable(),
+    "clean sealed loose fast-forward must keep whole_repo_reachable == true"
+  );
+  assert!(repo.can_be_whole_repo_reachable());
+  repo.release(&mut st).unwrap();
+
+  // 2. Dangling extra loose blob keeps whole_repo_reachable == false.
+  let (mut st, mut repo) = seed_repo();
+  let b4 = blob(fx.format, b"dangling-ff-body\n");
+  let t4 = tree(fx.format, &[(Mode::File, b"readme.txt", b4.id)]);
+  let c4 = commit(fx.format, t4.id, &[fx.c2.id], 1_700_000_025);
+  let dangling = blob(fx.format, b"dangling-extra-loose-object\n");
+  assert!(
+    push_and_move(
+      &mut repo,
+      &mut st,
+      vec![b4, t4, c4.clone(), dangling],
+      &[(1, Some(c4.id))],
+    )
+    .is_ok()
+  );
+  assert!(
+    !repo.whole_repo_reachable(),
+    "dangling extra loose object must keep whole_repo_reachable == false"
+  );
+  repo.release(&mut st).unwrap();
+
+  // 3. Malformed tree in a loose push fails closed to HasUnreachable / Unknown (cannot recover).
+  let (mut st, mut repo) = seed_repo();
+  let bad_tree = made(
+    fx.format,
+    Kind::Tree,
+    b"100644 truncated-no-nul-or-oid".to_vec(),
+  );
+  let c5 = commit(fx.format, bad_tree.id, &[fx.c2.id], 1_700_000_030);
+  let mut bad_push = sealed(&repo, &mut st, vec![bad_tree, c5.clone()]);
+  assert_eq!(
+    bad_push.reachability(),
+    &crate::store::PushReachability::HasUnreachable,
+    "malformed loose tree must seal to HasUnreachable"
+  );
+  let mv = repo.admit(&st, &bad_push, 1, Some(c5.id)).unwrap();
+  repo.commit(&mut st, &mut bad_push, &[mv]).unwrap();
+  assert!(
+    !repo.whole_repo_reachable() && !repo.can_be_whole_repo_reachable(),
+    "malformed loose tree must fail closed to Unknown"
+  );
+  repo.release(&mut st).unwrap();
 }

@@ -130,8 +130,12 @@ struct Build {
   /// Waker of [`drive`] while parked event-driven because a live Git fetch holds a generation fork
   /// on `repository` and no VFS submits or made commits are waiting on this build.
   fetch_waker: Option<std::task::Waker>,
-  /// Waker of a made-commit task awaiting [`wait_until_built`] for this build to finish or retire.
-  /// While present, [`wait_while_fetch_live`] never parks [`drive`] behind live Git fetches.
+  /// Waker of the made-commit task awaiting [`wait_until_built`] for this build to finish or
+  /// retire. While present, [`wait_while_fetch_live`] never parks [`drive`] behind live Git
+  /// fetches. A single waker slot per green is sound because the repository's landing turn
+  /// (`crate::repository::svn_commit::landing::Turn`, acquired in `vcs_store::commits::make_deferred`
+  /// and released only at the end of `made_step`) serializes made commits, so at most one
+  /// made-commit task can await [`wait_until_built`] for a given green at a time.
   made_waiter: Option<std::task::Waker>,
 }
 
